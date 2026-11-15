@@ -65,6 +65,9 @@ int64_t ray_parquet_test_cert_levels(void);
 void    ray_parquet_test_slices(bool on);
 /* The slice units the partitioned imports planned since the hook was last set. */
 int64_t ray_parquet_test_sliced(void);
+void    ray_parquet_test_delta_interrupt_after(int64_t nth);
+int64_t ray_parquet_test_delta_values(void);
+void    ray_parquet_test_import_seam(int64_t col, int64_t* mode, int64_t* encoding, int64_t* grouped);
 #endif
 
 /* Returns NULL for a non-Parquet source; otherwise an owned table/error.
