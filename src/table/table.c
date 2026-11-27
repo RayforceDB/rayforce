@@ -137,8 +137,23 @@ ray_t* ray_table_new(int64_t ncols) {
  * internally so the caller keeps its own ref.
  * -------------------------------------------------------------------------- */
 
+#ifdef DEBUG
+static int g_add_col_fail_test;   /* the nth next call fails; 0: none */
+/* Test seam: the nth next ray_table_add_col fails as an allocation in it
+ * would — the table released, "oom" returned.  0 disarms; the count left
+ * reads back (0 once the failing call ran). */
+void ray_table_add_col_fail_for_test(int nth) { g_add_col_fail_test = nth; }
+int  ray_table_add_col_fail_left_for_test(void) { return g_add_col_fail_test; }
+#endif
+
 ray_t* ray_table_add_col(ray_t* tbl, int64_t name_id, ray_t* col_vec) {
     if (!tbl || RAY_IS_ERR(tbl)) return tbl;
+#ifdef DEBUG
+    if (g_add_col_fail_test > 0 && --g_add_col_fail_test == 0) {
+        ray_release(tbl);
+        return ray_error("oom", NULL);
+    }
+#endif
     /* Unlike the accessors, this consumes `tbl` and owns its result, so the
      * wrong-tag answer has to be a typed error rather than an empty one —
      * same consume-and-error contract as the bad-column path below.  Without
