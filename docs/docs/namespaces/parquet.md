@@ -142,7 +142,9 @@ destination. They write to `<destination>.parquet-partial`, sync the completed
 output, and publish it without replacing an existing destination. Failed staging
 data is retained; existing staging directories are rejected. Imports do not
 support resume or append. Format or conversion failures return `parquet`
-errors; argument, I/O, allocation, and cancellation errors also propagate.
+errors; argument, I/O, allocation, and cancellation errors also propagate. A
+failed allocation returns `oom`, also while the file's metadata, pages or
+values are being read, so it is never reported as a bad file.
 
 The options dict also takes `compress`: `true` writes generation-2
 (compressed) column files where the column is eligible, `false` (or no
