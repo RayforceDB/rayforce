@@ -13437,8 +13437,8 @@ static ray_t* select_if_coded(ray_t* v, ray_t* tbl, const int64_t* names, ray_t*
     /* The arms' texts as a text domain in arm order, the bytes the rows
      * take; put in first-seen order below when the rows show them in
      * another. */
-    const char* ptrs[IFC_MAX_ARMS];
-    uint32_t    lens[IFC_MAX_ARMS];
+    const char* ptrs[IFC_MAX_ARMS] = { 0 };   /* entries 0..k set below (k >= 1) */
+    uint32_t    lens[IFC_MAX_ARMS] = { 0 };
     for (int a = 0; a <= k; a++) {
         ptrs[a] = ray_str_ptr(arms[a]);
         lens[a] = (uint32_t)ray_str_len(arms[a]);
@@ -13546,8 +13546,8 @@ static ray_t* select_if_coded(ray_t* v, ray_t* tbl, const int64_t* names, ray_t*
     bool keep = m == ray_sym_domain_count(ray_sym_vec_domain(syms));
     for (int j = 0; j < m && keep; j++) keep = order[j] == p0 + j;
     if (!keep) {
-        const char* tp[256];
-        uint32_t    tl[256];
+        const char* tp[256] = { 0 };   /* entries 0..m-1 set below, all the call reads */
+        uint32_t    tl[256] = { 0 };
         for (int j = 0; j < m; j++) {
             int a = 0;
             while (c.val[a] != order[j]) a++;
