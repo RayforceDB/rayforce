@@ -1921,9 +1921,10 @@ static ray_t* pq_afail_run(int shape, const char* dir, ray_t* types, ray_t* opts
     return n;
 }
 /* A Parquet import under a failure at every position it reaches: each run
- * answers its rows or an error, and keeps no memory.  A failed allocation's
+ * answers its rows or oom, and keeps no memory.  A failed allocation's
  * error was released, not freed (a release leaves an error), keeping 128
- * bytes a failure (#1916).  Shapes 0 to 4 and 6 (pq_afail_run) fail each
+ * bytes a failure (#1916); and many answered a message naming the file, as
+ * if it were bad (#1918).  Shapes 0 to 4, 6 and 7 (pq_afail_run) fail each
  * allocation of the calling thread in turn; shape 5 fails each column add
  * of a read's table (ray_table_add_col), whose error the batch builder's
  * failure path then holds in place of the table. */
@@ -1976,10 +1977,11 @@ static test_result_t test_pq_parted_alloc_fail(void) {
             }
             bool ok;
             if (got && RAY_IS_ERR(got)) {
-                /* an error of any class: some reader failures still name
-                 * the file, not the allocation, which is not what this
-                 * checks */
-                ok = true;
+                /* a failed allocation answers oom, not a message naming the
+                 * file (#1918) */
+                ok = strcmp(ray_err_code(got),"oom") == 0;
+                if (!ok) fprintf(stderr,"  shape %d, failure %lld: %s: %s, not oom\n",shape,(long long)n,
+                                 ray_err_code(got),ray_err_msg(got) ? ray_err_msg(got) : "");
                 ray_error_free(got);
                 ooms++;
             } else {
@@ -1999,7 +2001,7 @@ static test_result_t test_pq_parted_alloc_fail(void) {
             if (!fired) break;
         }
         TEST_ASSERT_TRUE(ooms > 0);
-        fprintf(stderr,"  shape %d: %lld failure positions, %lld answered an error\n",shape,(long long)n,(long long)ooms);
+        fprintf(stderr,"  shape %d: %lld failure positions, %lld answered oom\n",shape,(long long)n,(long long)ooms);
     }
     ray_release(types); ray_release(opts); ray_release(iopts);
     ray_pool_destroy();
@@ -5537,7 +5539,7 @@ static void pq_lang_teardown(void) { ray_runtime_destroy(__RUNTIME); }
 #include "lang/parse.h"    /* ray_parse */
 /* A select over a Parquet source dict (ray_parquet_select_source) under an
  * allocation failure at every position its evaluation reaches: each run
- * answers the unfailed answer or an error, and keeps no memory.  Its
+ * answers the unfailed answer or oom, and keeps no memory.  Its
  * lookups of the source's path and options, the options' types and the
  * query's where: (pq_option) answered a failed key allocation's error,
  * which was released (#1916).  The query is parsed once, outside the
@@ -5571,7 +5573,13 @@ static test_result_t test_pq_select_source_alloc_fail(void) {
             ray_alloc_fail_set_for_test(0, 0);
             ray_clear_error_trace();
             bool ok = true;
-            if (got && RAY_IS_ERR(got)) { ray_error_free(got); errs++; }
+            if (got && RAY_IS_ERR(got)) {
+                /* a failed allocation answers oom (#1918) */
+                ok = strcmp(ray_err_code(got), "oom") == 0;
+                if (!ok) fprintf(stderr, "  query %zu, failure %lld: %s: %s, not oom\n", q, (long long)n,
+                                 ray_err_code(got), ray_err_msg(got) ? ray_err_msg(got) : "");
+                ray_error_free(got); errs++;
+            }
             else {
                 ray_t* gf = got ? ray_fmt(got, 1) : NULL;
                 ok = gf && !RAY_IS_ERR(gf) && ray_str_len(gf) == ray_str_len(rf) &&
@@ -5591,7 +5599,7 @@ static test_result_t test_pq_select_source_alloc_fail(void) {
             if (!fired) break;
         }
         TEST_ASSERT_TRUE(errs > 0);
-        fprintf(stderr, "  query %zu: %lld failure positions, %lld answered an error\n", q, (long long)n, (long long)errs);
+        fprintf(stderr, "  query %zu: %lld failure positions, %lld answered oom\n", q, (long long)n, (long long)errs);
         ray_release(rf); ray_release(parsed);
     }
     ray_pool_destroy();
