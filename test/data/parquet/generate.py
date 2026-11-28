@@ -122,7 +122,7 @@ def page(kind, header, body, codec=1, prefix=b'', compressed=True, crc=False):
     header_bytes = fields(f)
     return Page(header_bytes+payload,len(header_bytes)+len(prefix)+len(body))
 
-def write(path, specs, groups, codec=1, v2=False, dictionary=True, crc=False, legacy=False, statistics=True, compress_v2=True, indexes=False, bloom=False, bad_index=False, bad_bloom=False, mismatched=False, corrupt_column=None, rle_ids=False, rle_bools=False, all_dict=False):
+def write(path, specs, groups, codec=1, v2=False, dictionary=True, crc=False, legacy=False, statistics=True, compress_v2=True, indexes=False, bloom=False, bad_index=False, bad_bloom=False, mismatched=False, corrupt_column=None, corrupt_group=None, rle_ids=False, rle_bools=False, all_dict=False):
     data = bytearray(b'PAR1')
     schema = [[(3,I32,0),(4,BINARY,'schema'),(5,I32,len(specs))]]
     for name,pt,optional,converted in specs:
@@ -141,7 +141,7 @@ def write(path, specs, groups, codec=1, v2=False, dictionary=True, crc=False, le
         elif converted is not None: s.append((6,I32,converted))
         schema.append(s)
     rowgroups=[]
-    for group in groups:
+    for gi, group in enumerate(groups):
         cols=[]; rgsize=0
         for ci, ((name,pt,optional,converted), values) in enumerate(zip(specs,group)):
             pages=[]; start=len(data); dict_off=None
@@ -191,7 +191,7 @@ def write(path, specs, groups, codec=1, v2=False, dictionary=True, crc=False, le
                     h=[(1,I32,len(vals)),(2,I32,enc),(3,I32,3),(4,I32,3)]
                     pages.append(page(0,h,body,codec,crc=crc))
             chunk=b''.join(pages); data+=chunk
-            if name == corrupt_column: data[start+len(pages[0])-1] ^= 0x80
+            if name == corrupt_column and corrupt_group in (None, gi): data[start+len(pages[0])-1] ^= 0x80
             raw_size=sum(p.uncompressed for p in pages); rgsize+=raw_size
             md=[(1,I32,pt),(2,LIST,(I32,[0,3,2 if legacy else 8] if use_dict else [3] if pt==0 and rle_bools else [0,3])),(3,LIST,(BINARY,[name])),(4,I32,codec),(5,I64,len(values)),(6,I64,raw_size),(7,I64,len(chunk)),(9,I64,data_off)]
             if dict_off is not None: md.append((11,I64,dict_off))
@@ -291,6 +291,14 @@ if __name__ == '__main__':
           [[list(range(n)),[i*10000000001 for i in range(n)],['s'+str(i%11) for i in range(n)]]],dictionary=False)
 
     write(root/'projection.parquet',specs,[rows],crc=True,corrupt_column='name')
+    # Columns named like builtins, and a payload that is corrupt only in the
+    # second row group (x 101..109): a query the reader plans reads only the
+    # columns it names and prunes that group by x's statistics, any other
+    # decodes the corrupt pages and fails (#1921).
+    write(root/'heads.parquet',[('x',2,False,None),('sum',2,False,None),('max',2,False,None),('and',2,False,None),('like',6,False,0),('tag',6,False,0),('pad',6,False,0)],
+          [[list(range(1,10)),list(range(10,19)),list(range(20,29)),[0]*9,['l']*9,['ab','b','ac','c','ad','d','ae','e','af'],['p']*9],
+           [list(range(101,110)),list(range(10,19)),list(range(20,29)),[0]*9,['l']*9,['ab','b','ac','c','ad','d','ae','e','af'],['p']*9]],
+          crc=True,corrupt_column='pad',corrupt_group=1)
     write(root/'simd-sentinels.parquet',[('x',1,False,None),('y',2,False,None)],
           [[[(-2**31 if i%7==0 else i) for i in range(39)],[(-2**63 if i%5==0 else i) for i in range(39)]]],dictionary=False)
     # Distinct row groups, pooled strings and nulls expose ordering/merge bugs.

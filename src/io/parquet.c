@@ -6238,13 +6238,53 @@ ray_t* ray_parquet_scan_fn(ray_t** args, int64_t n) {
     if (n == 2) { ray_retain(args[0]); ((ray_t**)ray_data(vals))[1] = args[0]; vals->len = 2; }   /* not-a-table */
     return ray_dict_new(keys,vals);
 }
-static const char* pq_symbol_name(ray_t* x) {
-    return x && x->type == -RAY_SYM ? ray_str_ptr(ray_sym_str(x->i64)) : NULL;
+/* The function a call's head `x` names, as evaluation resolves it: a
+ * parameter or let, else the global; a source column does not hide it
+ * (#1814).  NULL for no name, a quoted one or nothing bound. */
+static ray_t* pq_head(ray_t* x) {
+    if (!x || x->type != -RAY_SYM || (x->attrs & ATTR_QUOTED)) return NULL;
+    ray_t* fn = ray_query_head_fn(x->i64);
+    return fn && !RAY_IS_ERR(fn) ? fn : NULL;
 }
-static const char* pq_builtin_name(ray_t* x) {
-    const char* name = pq_symbol_name(x);
-    ray_t* value = name ? ray_env_get(x->i64) : NULL;
-    return value && value->type == RAY_LAMBDA ? NULL : name;
+/* What the reader knows of a head, by the builtin it holds, never by its
+ * spelling (#1921): an alias of a builtin is that builtin, a name rebound
+ * to another function is that function. */
+enum { PQ_UNKNOWN, PQ_ROWWISE, PQ_LET, PQ_AND, PQ_WITHIN, PQ_LIKE,
+       PQ_EQ, PQ_LT, PQ_LE, PQ_GT, PQ_GE };
+static int pq_head_role(ray_t* x) {
+    ray_t* fn = pq_head(x);
+    if (!fn || (fn->type != RAY_UNARY && fn->type != RAY_BINARY && fn->type != RAY_VARY))
+        return PQ_UNKNOWN;
+    /* The calls that read only the columns their arguments name. */
+    static const struct { const void* fn; int8_t type; uint8_t role; } known[] = {
+        { (const void*)ray_add_fn, RAY_BINARY, PQ_ROWWISE }, { (const void*)ray_sub_fn, RAY_BINARY, PQ_ROWWISE },
+        { (const void*)ray_mul_fn, RAY_BINARY, PQ_ROWWISE }, { (const void*)ray_div_fn, RAY_BINARY, PQ_ROWWISE },
+        { (const void*)ray_mod_fn, RAY_BINARY, PQ_ROWWISE }, { (const void*)ray_idiv_fn, RAY_BINARY, PQ_ROWWISE },
+        { (const void*)ray_neq_fn, RAY_BINARY, PQ_ROWWISE }, { (const void*)ray_or_vary_fn, RAY_VARY, PQ_ROWWISE },
+        { (const void*)ray_not_fn, RAY_UNARY, PQ_ROWWISE },
+        { (const void*)ray_sum_fn, RAY_UNARY, PQ_ROWWISE }, { (const void*)ray_count_fn, RAY_UNARY, PQ_ROWWISE },
+        { (const void*)ray_avg_fn, RAY_UNARY, PQ_ROWWISE }, { (const void*)ray_min_fn, RAY_UNARY, PQ_ROWWISE },
+        { (const void*)ray_max_fn, RAY_UNARY, PQ_ROWWISE }, { (const void*)ray_first_fn, RAY_UNARY, PQ_ROWWISE },
+        { (const void*)ray_last_fn, RAY_UNARY, PQ_ROWWISE }, { (const void*)ray_distinct_fn, RAY_UNARY, PQ_ROWWISE },
+        { (const void*)ray_all_fn, RAY_UNARY, PQ_ROWWISE }, { (const void*)ray_any_fn, RAY_UNARY, PQ_ROWWISE },
+        { (const void*)ray_abs_fn, RAY_UNARY, PQ_ROWWISE }, { (const void*)ray_sqrt_fn, RAY_UNARY, PQ_ROWWISE },
+        { (const void*)ray_floor_fn, RAY_UNARY, PQ_ROWWISE }, { (const void*)ray_ceil_fn, RAY_UNARY, PQ_ROWWISE },
+        { (const void*)ray_round_fn, RAY_UNARY, PQ_ROWWISE }, { (const void*)ray_log_fn, RAY_UNARY, PQ_ROWWISE },
+        { (const void*)ray_exp_fn, RAY_UNARY, PQ_ROWWISE }, { (const void*)ray_in_eval_fn, RAY_BINARY, PQ_ROWWISE },
+        { (const void*)ray_strlen_fn, RAY_UNARY, PQ_ROWWISE }, { (const void*)ray_lower_fn, RAY_UNARY, PQ_ROWWISE },
+        { (const void*)ray_upper_fn, RAY_UNARY, PQ_ROWWISE }, { (const void*)ray_xbar_fn, RAY_BINARY, PQ_ROWWISE },
+        { (const void*)ray_cond_fn, RAY_VARY, PQ_ROWWISE }, { (const void*)ray_nil_fn, RAY_UNARY, PQ_ROWWISE },
+        { (const void*)ray_substr_fn, RAY_VARY, PQ_ROWWISE }, { (const void*)ray_str_find_fn, RAY_BINARY, PQ_ROWWISE },
+        { (const void*)ray_let_fn, RAY_BINARY, PQ_LET }, { (const void*)ray_and_vary_fn, RAY_VARY, PQ_AND },
+        { (const void*)ray_within_fn, RAY_BINARY, PQ_WITHIN }, { (const void*)ray_like_fn, RAY_BINARY, PQ_LIKE },
+        { (const void*)ray_eq_fn, RAY_BINARY, PQ_EQ }, { (const void*)ray_lt_fn, RAY_BINARY, PQ_LT },
+        { (const void*)ray_lte_fn, RAY_BINARY, PQ_LE }, { (const void*)ray_gt_fn, RAY_BINARY, PQ_GT },
+        { (const void*)ray_gte_fn, RAY_BINARY, PQ_GE },
+    };
+    const void* f = (const void*)(uintptr_t)fn->i64;
+    for (size_t i = 0; i < sizeof known / sizeof *known; i++)
+        if (known[i].fn == f && known[i].type == fn->type) return known[i].role;
+    return PQ_UNKNOWN;
 }
 static bool pq_reserved(const char* k) {
     return !strcmp(k,"from") || !strcmp(k,"where") || !strcmp(k,"by") ||
@@ -6259,8 +6299,8 @@ static int64_t pq_column_id(ray_parquet_t* r, ray_t* x) {
  * the function the name `x` holds, not its spelling: it reads only its
  * argument, row by row. */
 static bool pq_temporal_part(ray_t* x) {
-    ray_t* fn = x && x->type == -RAY_SYM ? ray_env_get(x->i64) : NULL;
-    if (!fn || RAY_IS_ERR(fn) || fn->type != RAY_UNARY) return false;
+    ray_t* fn = pq_head(x);
+    if (!fn || fn->type != RAY_UNARY) return false;
     ray_unary_fn f = (ray_unary_fn)(uintptr_t)fn->i64;
     return f == ray_extract_yyyy_fn || f == ray_extract_mm_fn || f == ray_extract_dd_fn ||
            f == ray_extract_hh_fn || f == ray_extract_minute_fn || f == ray_extract_ss_fn ||
@@ -6293,29 +6333,24 @@ static bool pq_references(ray_parquet_t* r, ray_t* e, uint8_t* keep, unsigned de
     }
     if (e->type == RAY_LIST) {
         if (!e->len) return true;
-        const char* fn = pq_builtin_name(ray_list_get(e,0));
-        static const char* const transparent[] = {
-            "+","-","*","/","mod","%","div","==","!=","<","<=",">",">=","and","or","not",
-            "sum","count","avg","min","max","first","last","distinct","all","any",
-            "abs","sqrt","floor","ceil","round","log","exp","like","within","in",
-            "strlen","lower","upper","xbar",
-            "if","nil?","substr","str-find"
-        };
-        if (fn && !strcmp(fn,"let")) {
+        ray_t* head = ray_list_get(e,0);
+        int role = pq_head_role(head);
+        if (role == PQ_LET) {
+            /* The body runs with the binding in scope, which is not in scope
+             * here: a binding over a name this walk knows as a function
+             * would be read as that function in the body. */
             if (e->len != 4) return false;
-            const char* binding = pq_symbol_name(ray_list_get(e,1));
-            if (!binding || !strcmp(binding,"let") || pq_temporal_part(ray_list_get(e,1))) return false;
-            for (size_t i = 0; i < sizeof(transparent)/sizeof(*transparent); i++)
-                if (!strcmp(binding,transparent[i])) return false;
+            ray_t* binding = ray_list_get(e,1);
+            if (!binding || binding->type != -RAY_SYM || (binding->attrs & ATTR_QUOTED) ||
+                pq_head_role(binding) != PQ_UNKNOWN || pq_temporal_part(binding)) return false;
             return pq_references(r,ray_list_get(e,2),keep,depth+1) &&
                 pq_references(r,ray_list_get(e,3),keep,depth+1);
         }
-        bool known = fn && pq_temporal_part(ray_list_get(e,0));
-        for (size_t i = 0; fn && !known && i < sizeof(transparent)/sizeof(*transparent); i++)
-            if (!strcmp(fn,transparent[i])) { known = true; break; }
-        if (!known) return false;
-        /* A source column shadows a function name in query scope. */
-        if (pq_column_id(r,ray_list_get(e,0)) >= 0) return false;
+        if (role == PQ_UNKNOWN && !pq_temporal_part(head)) return false;
+        /* A source column of the head's name does not hide the function;
+         * it is read all the same, so the projection holds whatever the
+         * name is taken for. */
+        int64_t hc = pq_column_id(r,head); if (hc >= 0) keep[hc] = 1;
         for (int64_t i = 1; i < e->len; i++)
             if (!pq_references(r,ray_list_get(e,i),keep,depth+1)) return false;
         return true;
@@ -6326,9 +6361,8 @@ static bool pq_references(ray_parquet_t* r, ray_t* e, uint8_t* keep, unsigned de
  * prefiltering an aggregate/vector-dependent predicate changes its meaning. */
 static bool pq_query_range(ray_parquet_t* r, ray_t* e, int64_t* column, int64_t* lo, int64_t* hi, unsigned depth) {
     if (!e || e->type != RAY_LIST || e->len < 3 || depth > 64) return false;
-    const char* fn = pq_builtin_name(ray_list_get(e,0));
-    if (!fn || pq_column_id(r,ray_list_get(e,0)) >= 0) return false;
-    if (!strcmp(fn,"and")) {
+    int role = pq_head_role(ray_list_get(e,0));
+    if (role == PQ_AND) {
         for (int64_t i = 1; i < e->len; i++)
             if (!pq_query_range(r,ray_list_get(e,i),column,lo,hi,depth+1)) return false;
         return true;
@@ -6337,7 +6371,7 @@ static bool pq_query_range(ray_parquet_t* r, ray_t* e, int64_t* column, int64_t*
     ray_t* a = ray_list_get(e,1); ray_t* b = ray_list_get(e,2);
     int64_t c = pq_column_id(r,a); bool reverse = false;
     if (c < 0) { c = pq_column_id(r,b); b = a; reverse = true; }
-    bool within = !strcmp(fn,"within") && !reverse && b->type == RAY_I64 && b->len == 2;
+    bool within = role == PQ_WITHIN && !reverse && b->type == RAY_I64 && b->len == 2;
     if (c < 0 || (!within && (b->type != -RAY_I64 || b->i64 == INT64_MIN))) return false;
     pq_schema* s = &r->schema[c];
     if ((s->type != RAY_I16 && s->type != RAY_I32 && s->type != RAY_I64) ||
@@ -6346,11 +6380,11 @@ static bool pq_query_range(ray_parquet_t* r, ray_t* e, int64_t* column, int64_t*
     if (within) {
         l = ((int64_t*)ray_data(b))[0]; h = ((int64_t*)ray_data(b))[1];
         if (l == INT64_MIN || h == INT64_MIN || l > h) return false;
-    } else if (!strcmp(fn,"==")) l = h = x;
-    else if (!strcmp(fn,reverse ? ">=" : "<=")) h = x;
-    else if (!strcmp(fn,reverse ? ">" : "<")) h = x-1;
-    else if (!strcmp(fn,reverse ? "<=" : ">=")) l = x;
-    else if (!strcmp(fn,reverse ? "<" : ">")) { if (x == INT64_MAX) return false; l = x+1; }
+    } else if (role == PQ_EQ) l = h = x;
+    else if (role == (reverse ? PQ_GE : PQ_LE)) h = x;
+    else if (role == (reverse ? PQ_GT : PQ_LT)) h = x-1;
+    else if (role == (reverse ? PQ_LE : PQ_GE)) l = x;
+    else if (role == (reverse ? PQ_LT : PQ_GT)) { if (x == INT64_MAX) return false; l = x+1; }
     else return false;
     if (*column < 0) *column = c;
     if (*column == c) { if (l > *lo) *lo = l; if (h < *hi) *hi = h; }
@@ -6368,8 +6402,7 @@ typedef struct {
 static bool pq_exact_range(ray_parquet_t* r, ray_t* where) {
     if (!where) return true;
     if (r->filter_pos < 0 || where->type != RAY_LIST) return false;
-    const char* fn = pq_symbol_name(ray_list_get(where,0));
-    if (fn && !strcmp(fn,"and")) {
+    if (pq_head_role(ray_list_get(where,0)) == PQ_AND) {
         for (int64_t i = 1; i < where->len; i++) if (!pq_exact_range(r,ray_list_get(where,i))) return false;
         return true;
     }
@@ -6380,8 +6413,7 @@ typedef struct { int64_t pos, lo, hi; } pq_predicate;
 static bool pq_predicates(ray_parquet_t* r, ray_t* where, pq_predicate* predicates, int64_t* n) {
     if (!where) return true;
     if (where->type != RAY_LIST) return false;
-    const char* fn = pq_symbol_name(ray_list_get(where,0));
-    if (fn && !strcmp(fn,"and")) {
+    if (pq_head_role(ray_list_get(where,0)) == PQ_AND) {
         for (int64_t i = 1; i < where->len; i++)
             if (!pq_predicates(r,ray_list_get(where,i),predicates,n)) return false;
         return true;
@@ -6514,11 +6546,11 @@ static ray_t* pq_stream_aggregates(ray_parquet_t* r, ray_t* query, ray_t* where)
         if (pq_reserved(k)) goto done;
         ray_t* e = ray_list_get(vals,i);
         if (!e || e->type != RAY_LIST || e->len != 2) goto done;
-        const char* fn = pq_builtin_name(ray_list_get(e,0));
+        ray_t* head = ray_list_get(e,0);
         int64_t col = pq_column_id(r,ray_list_get(e,1));
-        if (!fn || col < 0 || pq_column_id(r,ray_list_get(e,0)) >= 0) goto done;
-        uint16_t op = !strcmp(fn,"count") ? OP_COUNT : !strcmp(fn,"sum") ? OP_SUM :
-            !strcmp(fn,"avg") ? OP_AVG : !strcmp(fn,"min") ? OP_MIN : !strcmp(fn,"max") ? OP_MAX : 0;
+        if (!pq_head(head) || col < 0) goto done;
+        uint16_t op = ray_query_agg_opcode(head->i64);
+        if (op != OP_COUNT && op != OP_SUM && op != OP_AVG && op != OP_MIN && op != OP_MAX) goto done;
         int8_t type = (int8_t)r->schema[col].type;
         /* Compact dictionary ids are not raw STR slots or runtime SYM ids.
          * Count is representation-independent; lexical extrema use the
@@ -6631,11 +6663,9 @@ ray_t* ray_parquet_select_source(ray_t* source, ray_t* query, bool* complete) {
     /* A standalone LIKE is row-local. Retain the ordinary WHERE as well so
      * all later query stages use the same language semantics. */
     if (!err && where && where->type == RAY_LIST && where->len == 3) {
-        const char* fn = pq_builtin_name(ray_list_get(where,0));
         int64_t c = pq_column_id(r,ray_list_get(where,1));
         ray_t* pat = ray_list_get(where,2);
-        if (fn && !strcmp(fn,"like") && pq_column_id(r,ray_list_get(where,0)) < 0 &&
-            c >= 0 && r->schema[c].type == RAY_STR && pat && pat->type == -RAY_STR) {
+        if (pq_head_role(ray_list_get(where,0)) == PQ_LIKE && c >= 0 && r->schema[c].type == RAY_STR && pat && pat->type == -RAY_STR) {
             for (int64_t i = 0; i < r->nselected; i++) if (r->selected[i] == c) {
                 r->text_pos = i; r->text_pattern = pat; ray_retain(pat); break;
             }
