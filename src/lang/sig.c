@@ -853,7 +853,7 @@ static const ray_sig_entry_t own_sigs[] = {
     /* docs: ; a value that [repeats its parts](../data-types/collections.md#values-that-repeat-their-parts) beyond 1 GiB of extra output fails with `limit` */
     {"println", "(println <x: any>...) or (println <template: str, each % marks a value> <value: any>...)",
      "Print values with newline"},
-    /* docs: ; a value that [repeats its parts](../data-types/collections.md#values-that-repeat-their-parts) beyond 1 GiB of extra output fails with `limit` */
+    /* docs: ; a table prints as its dimensions, `<table 3x2>`: `show` prints its grid and `(format "%" t)` its contents (see [Printing a table](../data-types/collections.md#printing-a-table)); a value that [repeats its parts](../data-types/collections.md#values-that-repeat-their-parts) beyond 1 GiB of extra output fails with `limit` */
     {"show", "(show <x: any>...)",
      "Pretty-print a value (tables formatted)"},
     /* docs: ; a value that [repeats its parts](../data-types/collections.md#values-that-repeat-their-parts) beyond 1 GiB of extra output fails with `limit` */

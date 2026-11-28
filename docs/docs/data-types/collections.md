@@ -143,6 +143,29 @@ ray> (set t (table [sym price qty] (list [AAPL GOOG MSFT] [150.0 140.0 380.0] [1
 ray> (select {from:t where: (> price 145.0)})
 ```
 
+### Printing a table
+
+`println` prints a table as its dimensions, rows by columns, not its contents. `show` prints the grid the REPL shows for a table, and `(format "%" t)` gives the contents as an expression, with the symbols bare:
+
+```lisp
+(set t (table [a b] (list [1 2 3] ['x 'y 'z])))
+(println t)               ;; <table 3x2>
+(show t)
+;; ┌─────┬───────────────────────────────┐
+;; │  a  │               b               │
+;; │ I64 │              SYM              │
+;; ├─────┼───────────────────────────────┤
+;; │ 1   │ x                             │
+;; │ 2   │ y                             │
+;; │ 3   │ z                             │
+;; ├─────┴───────────────────────────────┤
+;; │ 3 rows (3 shown) 2 columns (2 shown)│
+;; └─────────────────────────────────────┘
+(println (format "%" t))  ;; (table [a b] (list [1 2 3] [x y z]))
+```
+
+A dictionary prints with its contents: `(println (dict ['a 'b] (list 1 2)))` prints `{a:1 b:2}`.
+
 ### Internal Structure
 
 A table is a `ray_t` with `type = RAY_TABLE` (98). Internally it contains:
