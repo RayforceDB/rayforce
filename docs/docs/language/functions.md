@@ -565,7 +565,7 @@ not collide between two processes writing into the same table, use `guid`.
 
 | Function | Type | Description | Example |
 |---|---|---|---|
-| `println` | variadic | Print values with newline; a value that [repeats its parts](../data-types/collections.md#values-that-repeat-their-parts) beyond 1 GiB of extra output fails with `limit` | `(println "hello" 42)` |
+| `println` | variadic | Print values with newline; a table prints as its dimensions, `<table 3x2>`: `show` prints its grid and `(format "%" t)` its contents (see [Printing a table](../data-types/collections.md#printing-a-table)); a value that [repeats its parts](../data-types/collections.md#values-that-repeat-their-parts) beyond 1 GiB of extra output fails with `limit` | `(println "hello" 42)` |
 | `print` | unary | Print value without newline; a value that [repeats its parts](../data-types/collections.md#values-that-repeat-their-parts) beyond 1 GiB of extra output fails with `limit` | `(print "hello")` |
 | `show` | variadic | Pretty-print a value (tables formatted); a value that [repeats its parts](../data-types/collections.md#values-that-repeat-their-parts) beyond 1 GiB of extra output fails with `limit` | `(show trades)` |
 | `format` | variadic | Format value to string (% as placeholder); a value that [repeats its parts](../data-types/collections.md#values-that-repeat-their-parts) beyond 1 GiB of extra output fails with `limit`; in a query element-wise: one string per row of a column, on every route | `(format "val=%" 42)` → `"val=42"` |
