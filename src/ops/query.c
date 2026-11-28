@@ -1122,6 +1122,11 @@ static uint16_t resolve_agg_opcode(int64_t sym_id) {
     return op;
 }
 
+/* The two above, for the readers that plan a query over their source
+ * (io/parquet.c): a head is judged by the function it names there too. */
+ray_t* ray_query_head_fn(int64_t sym_id) { return agg_head_fn(sym_id); }
+uint16_t ray_query_agg_opcode(int64_t sym_id) { return resolve_agg_opcode(sym_id); }
+
 /* Column presence by name, from metadata: an encoded column stays encoded. */
 static bool tbl_has_col(ray_t* tbl, int64_t sym) {
     ray_col_meta_t m;

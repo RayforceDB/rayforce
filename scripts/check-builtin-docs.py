@@ -83,14 +83,15 @@ ALSO_BINARY = ("min", "max")
 ARITIES = ("Unary", "Binary", "Variadic / Special")
 
 
-# The names the planner and the evaluator recognise by spelling: the
-# comparisons with a head's name and the spelling tables below.  Each must be
+# The names the planner, the evaluator and the Parquet reader's query
+# pushdown (#1921) recognise by spelling: the comparisons with a head's name
+# and the spelling tables below.  Each must be
 # a registered builtin, so that no second name for one behaviour is only
 # known to the planner (#1814, `median`), unless it is listed here with a
 # reason.  A listed name that no longer occurs fails the check too, so
 # removing one is deleting its line.
 SPELLING_FILES = tuple(sorted(str(p.relative_to(ROOT)) for p in (ROOT / "src" / "ops").glob("*.c"))) + \
-    ("src/lang/compile.c", "src/lang/eval.c")
+    ("src/lang/compile.c", "src/lang/eval.c", "src/io/parquet.c")
 # Tables of strings that are no head names at all: they are left out.
 SPELLING_SKIP_TABLES = {("src/ops/agg_engine.c", "names"): "the group engine's route labels"}
 TYPE_NAMES = ("B8", "U8", "I16", "I32", "I64", "INT", "F32", "F64", "DATE", "TIME", "TIMESTAMP",

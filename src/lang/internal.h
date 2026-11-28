@@ -793,6 +793,13 @@ ray_t* ray_within_fn(ray_t* vals, ray_t* range);
 
 /* Query bridge builtins (formerly in eval.c, now in ops/query.c) */
 ray_t* ray_select_fn(ray_t** args, int64_t n);
+/* The function a call's head names, as the planner resolves it: a lexical
+ * local, else the global; the query's column frame does not hide it
+ * (#1814).  NULL when nothing is bound. */
+ray_t* ray_query_head_fn(int64_t sym_id);
+/* The aggregate opcode (OP_SUM, OP_COUNT, ...) of the function the name
+ * holds, 0 for none. */
+uint16_t ray_query_agg_opcode(int64_t sym_id);
 #ifdef DEBUG
 /* What a `try` handler receives for an engine error with this code and
  * message (lang/eval.c try_error_value): the {code msg} dict, or null

@@ -81,6 +81,12 @@ the query itself. Creation does not read or validate the file.
 Simple global aggregates can stream. Grouping, distinct and ordering currently
 materialize candidate rows and selected columns before ordinary query execution.
 
+A call is recognised by the function its head holds, as evaluation resolves
+it, never by its spelling: an alias of a builtin (`(set total sum)`) streams,
+prunes and projects like the builtin, a parameter or global spelled like a
+builtin but holding another function is that function, and a column named
+like a builtin (`sum`, `max`) does not hide it.
+
 ## `.parquet.each` { #parquet-each }
 
 Call a function with consecutive batches of at most 65,536 rows. Read options
