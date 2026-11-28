@@ -1335,7 +1335,7 @@ static const char* pq_put_value(ray_t** vp, int64_t row, pq_schema* s, const uin
         if (s->physical == 7) return PQ_PUT_FAIL;
         if (s->strict && s->converted == 0 && !pq_utf8(p,len)) return PQ_PUT_FAIL;
         ray_t* next = ray_str_vec_set(v,row,(const char*)p,len);
-        if (!next || RAY_IS_ERR(next)) { if (next) ray_release(next); return PQ_PUT_FAIL; }
+        if (!next || RAY_IS_ERR(next)) { if (next) ray_error_free(next); return PQ_PUT_FAIL; }
         *vp = v = next; break;
     }
     default: return PQ_PUT_FAIL;
@@ -1433,7 +1433,7 @@ static const char* pq_decode_symbols(pq_column* c, pq_schema* s, ray_t** out, in
     pq_symbol_scratch* scratch = pq_symbols(c);
     if (!scratch) return "symbol scratch allocation failed";
     ray_t* v = ray_sym_vec_new(RAY_SYM_W32,rows);
-    if (!v || RAY_IS_ERR(v)) { if (v) ray_release(v); return "symbol vector allocation failed"; }
+    if (!v || RAY_IS_ERR(v)) { if (v) ray_error_free(v); return "symbol vector allocation failed"; }
     v->sym_domain = s->import_domain; ray_sym_domain_retain(v->sym_domain);
     v->len = rows; *out = v; uint32_t* dst = ray_data(v);
     if (c->pre) {   /* seeded: the rows' positions, the pages read already */
@@ -1508,7 +1508,7 @@ static const char* pq_decode_symbols(pq_column* c, pq_schema* s, ray_t** out, in
 static const char* pq_decode(pq_column* c, pq_schema* s, ray_t** out, int64_t rows) {
     if (s->import_domain) return pq_decode_symbols(c,s,out,rows);
     ray_t* v = ray_vec_new((int8_t)s->type,rows);
-    if (!v || RAY_IS_ERR(v)) { if (v) ray_release(v); return "vector allocation failed"; }
+    if (!v || RAY_IS_ERR(v)) { if (v) ray_error_free(v); return "vector allocation failed"; }
     v->len = rows; *out = v;
     if (v->type == RAY_STR) memset(ray_data(v),0,(size_t)rows*sizeof(ray_str_t));
     for (int64_t i = 0; i < rows; i++) {
@@ -1664,7 +1664,7 @@ static const char* pq_intern_selected(pq_column* c, ray_t** vector, ray_sym_doma
     if (!scratch) return "symbol scratch allocation failed";
     ray_t* src = *vector;
     ray_t* dst = ray_sym_vec_new(RAY_SYM_W32,src->len);
-    if (!dst || RAY_IS_ERR(dst)) { if (dst) ray_release(dst); return "symbol allocation failed"; }
+    if (!dst || RAY_IS_ERR(dst)) { if (dst) ray_error_free(dst); return "symbol allocation failed"; }
     dst->sym_domain = domain; ray_sym_domain_retain(domain); dst->len = src->len;
     const char** strings = scratch->strings; size_t* lengths = scratch->lengths;
     uint64_t* hashes = scratch->hashes; int64_t* ids = scratch->ids;
@@ -1801,7 +1801,8 @@ ray_t* ray_parquet_next(ray_parquet_t* r) {
 fail:
     for (int64_t c = 0; c < r->nselected; c++) if (cols[c]) ray_release(cols[c]);
     ray_free_raw(cols); ray_free_raw(keep); ray_free_raw(errors);
-    if (tbl) ray_release(tbl);
+    if (tbl && RAY_IS_ERR(tbl)) ray_error_free(tbl);   /* a failed add_col: its error, the table consumed */
+    else if (tbl) ray_release(tbl);
     r->failed = true;
     if (ray_interrupted()) return ray_error("cancel","parquet scan interrupted");
     return pq_col_error(r,err,bad_col >= 0 ? r->selected[bad_col] : -1);
@@ -1814,10 +1815,17 @@ static ray_t* pq_option(ray_t* options, const char* name) {
     if (!key || RAY_IS_ERR(key)) return key;
     ray_t* result = ray_dict_get(options,key); ray_release(key); return result;
 }
+/* An option's value let go: a value released, or the error of a failed key
+ * allocation freed (a release leaves an error, #1916). */
+static void pq_drop(ray_t* v) {
+    if (v && RAY_IS_ERR(v)) ray_error_free(v);
+    else if (v) ray_release(v);
+}
 static ray_t* pq_import_types(ray_parquet_t* r, ray_t* types);
 static ray_t* pq_strict_option(ray_parquet_t* r, ray_t* options) {
     ray_t* strict = pq_option(options,"strict");
     if (!strict) return NULL;
+    if (RAY_IS_ERR(strict)) return strict;   /* the lookup itself failed: its error, owned here */
     bool valid = strict->type == -RAY_BOOL;
     if (valid) for (int64_t c = 0; c < r->ncols; c++) r->schema[c].strict = strict->b8 != 0;
     ray_release(strict);
@@ -1857,13 +1865,9 @@ static ray_t* pq_open_options(const char* path, ray_t* options, ray_parquet_t** 
     if (!name || !lo || !hi || name->type != -RAY_SYM || lo->type != -RAY_I64 || hi->type != -RAY_I64)
         err = pq_error("range expects a symbol column and two I64 bounds");
     else err = ray_parquet_range(*out,name->i64,lo->i64,hi->i64);
-    if (name) ray_release(name);
-    if (lo) ray_release(lo);
-    if (hi) ray_release(hi);
+    pq_drop(name); pq_drop(lo); pq_drop(hi);
 done:
-    if (columns) ray_release(columns);
-    if (range) ray_release(range);
-    if (types) ray_release(types);
+    pq_drop(columns); pq_drop(range); pq_drop(types);
     if (err && *out) { ray_parquet_close(*out); *out = NULL; }
     return err;
 }
@@ -2132,6 +2136,10 @@ static ray_t* pq_import_types(ray_parquet_t* r, ray_t* types) {
             if (!err) r->symcol = layout == RAY_SYMFILE_COLUMN;
         }
         ray_t* schema = pq_option(types,"types");
+        if (schema && RAY_IS_ERR(schema)) {      /* the lookup itself failed */
+            if (!err) err = schema; else ray_error_free(schema);
+            schema = NULL;
+        }
         if (!err && schema && schema->type != RAY_SYM) err = pq_error("types must be a symbol vector");
         if (!err) err = pq_import_types(r,schema);
         if (schema) ray_release(schema);
@@ -2545,7 +2553,7 @@ static ray_err_t pq_save_partition(ray_parquet_t* r, ray_t* batch, const char* l
                                 : ray_splay_save_staged_bulk_mode(batch,leaf,sym,mode);
     ray_err_t e = ray_mkdir_p(leaf); if (e != RAY_OK) return e;
     ray_t* schema = ray_vec_new(RAY_STR,r->ncols);
-    if (!schema || RAY_IS_ERR(schema)) { if (schema) ray_release(schema); return RAY_ERR_OOM; }
+    if (!schema || RAY_IS_ERR(schema)) { if (schema) ray_error_free(schema); return RAY_ERR_OOM; }
     char path[1600];
     for (int64_t c = 0; c < r->ncols; c++) {
         ray_t* name = ray_sym_str(r->schema[c].name);
@@ -2567,7 +2575,7 @@ static ray_err_t pq_save_partition(ray_parquet_t* r, ray_t* batch, const char* l
         ray_col_src_release(&cw.src);
         if (e != RAY_OK) break;
         ray_t* next = ray_str_vec_append(schema,ray_str_ptr(name),ray_str_len(name));
-        if (!next || RAY_IS_ERR(next)) { if (next) ray_release(next); e = RAY_ERR_OOM; break; }
+        if (!next || RAY_IS_ERR(next)) { if (next) ray_error_free(next); e = RAY_ERR_OOM; break; }
         schema = next;
     }
     if (e == RAY_OK) {
@@ -4011,7 +4019,11 @@ static bool pq_dedup_init(pq_dedup* d, int64_t alim, bool counts) {
     d->slot = ray_calloc_raw((size_t)(d->mask+1)*sizeof(*d->slot));
     d->arena = ray_alloc_raw((size_t)(d->acap > 0 ? d->acap : 1));
     if (counts) d->cnt = ray_calloc_raw((size_t)(d->cap+1)*sizeof(*d->cnt));
-    return d->fp && d->aoff && d->slot && d->arena && (!counts || d->cnt);
+    bool ok = d->fp && d->aoff && d->slot && d->arena && (!counts || d->cnt);
+    /* a part allocated is freed: the next reset inits again (no fp) and
+     * clears the struct, which kept the other buffers' last pointers */
+    if (!ok) pq_dedup_free(d);
+    return ok;
 }
 /* A worker's dedupe for its next chunk, the buffers its earlier chunks grew
  * kept (warm pages, no allocation a task).  The ids depend only on the
@@ -4498,7 +4510,7 @@ static void pq_g2_task(void* ptr, uint32_t worker, int64_t start, int64_t end) {
         if (ws && !ws->vec) {
             ray_t* v = ray_sym_vec_new(RAY_SYM_W32,PQ_BATCH);
             if (v && !RAY_IS_ERR(v)) { v->sym_domain = dw->writers[w->c].dom; ray_sym_domain_retain(v->sym_domain); ws->vec = v; }
-            else if (v) ray_release(v);
+            else if (v) ray_error_free(v);
         }
         if (ws && !ws->wbuf) ws->wbuf = ray_alloc_raw((size_t)PQ_GWBUF*2);
         if (ws && ws->rcap >= n+1) { k.res = ws->res; k.map = ws->map; k.pfx = w->sb ? ws->pfx : NULL; }
@@ -5929,6 +5941,7 @@ ray_t* ray_parquet_select_source(ray_t* source, ray_t* query, bool* complete) {
     if (!source || source->type != RAY_DICT || ray_dict_len(source) < 1 || ray_dict_len(source) > 2) return NULL;
     ray_t* path = pq_option(source,".parquet.source");
     if (!path) return NULL;
+    if (RAY_IS_ERR(path)) return path;   /* the lookup itself failed: its error */
     if (ray_eval_get_restricted()) { ray_release(path); return ray_error("access","restricted"); }
     const char* p = pq_path_arg(path);
     if (!p) { ray_release(path); return pq_error("invalid lazy source path"); }
@@ -5936,9 +5949,11 @@ ray_t* ray_parquet_select_source(ray_t* source, ray_t* query, bool* complete) {
     ray_t* err = pq_open_impl(p,NULL,PQ_BATCH,&r,true); ray_release(path);
     if (err) return err;
     ray_t* options = pq_option(source,".parquet.options");
+    if (options && RAY_IS_ERR(options)) { ray_parquet_close(r); return options; }   /* the lookup failed */
     if (options) {
         ray_t* types = options->type == RAY_DICT ? pq_option(options,"types") : NULL;
-        err = options->type == RAY_DICT ? pq_scan_types(r,types) : pq_error("invalid lazy scan options");
+        if (types && RAY_IS_ERR(types)) { err = types; types = NULL; }        /* the lookup failed */
+        else err = options->type == RAY_DICT ? pq_scan_types(r,types) : pq_error("invalid lazy scan options");
         if (!err) err = pq_strict_option(r,options);
         if (types) ray_release(types);
         ray_release(options);
@@ -5972,6 +5987,7 @@ ray_t* ray_parquet_select_source(ray_t* source, ray_t* query, bool* complete) {
     err = pq_check_selected(r);
     if (err) { ray_parquet_close(r); return err; }
     ray_t* where = pq_option(query,"where");
+    if (where && RAY_IS_ERR(where)) { ray_parquet_close(r); return where; }   /* the lookup failed */
     int64_t col = -1, lo = INT64_MIN, hi = INT64_MAX;
     if (pq_query_range(r,where,&col,&lo,&hi,0) && col >= 0 && lo <= hi) {
         err = ray_parquet_range(r,r->schema[col].name,lo,hi);

@@ -397,3 +397,8 @@ if __name__ == '__main__':
     inf_specs=[('d',5,False,None),('f',4,False,None),('od',5,True,None),('of',4,True,None)]
     for dictionary in (False,True):
         write(root/f'infinities-{int(dictionary)}.parquet',inf_specs,[inf_rows],codec=0,dictionary=dictionary)
+    # Column names longer than a string cell holds inline (12 bytes), so a
+    # text vector of them takes its pool: the parted import's schema of
+    # names (#1916), with a text column to import as SYM.
+    write(root/'long-names.parquet',[('a_long_integer_column',1,False,None),('a_long_text_column',6,False,0)],
+          [[[1,2,3,4],['alpha','beta','alpha','gamma']]],codec=0)
