@@ -374,6 +374,27 @@ static bool if_val_has_null(ray_t* v) {
     return RAY_ATOM_IS_NULL(v);
 }
 
+/* Whether the output of `op` may hold a null, from its sides' values.  The
+ * else side's nulls do not reach the output of (if (nil? x) k x), the shape
+ * a fill lowers to: x's null rows take k, and its other rows are not null.
+ * An else side that is not a column arrives as its own rows' cells only,
+ * flagged by what those hold, so only a scan of x's column is matched. */
+static bool if_out_has_null(ray_graph_t* g, ray_op_t* op, ray_op_t* else_op,
+                            ray_t* then_v, ray_t* else_v) {
+    if (if_val_has_null(then_v)) return true;
+    if (!if_val_has_null(else_v)) return false;
+    ray_op_t* c = op_child(g, op, 0);
+    if (!c || c->opcode != OP_ISNULL || !else_op) return true;
+    ray_op_t* x = op_child(g, c, 0);
+    if (!x) return true;
+    if (x->opcode == OP_SCAN && else_op->opcode == OP_SCAN) {
+        ray_op_ext_t* xe = find_ext(g, x->id);
+        ray_op_ext_t* ee = find_ext(g, else_op->id);
+        if (xe && ee && xe->sym == ee->sym) return false;
+    }
+    return true;
+}
+
 static int64_t if_vec_i64(ray_t* v, int64_t idx) {
     if (v->type == RAY_F64) return if_f64_to_i64(((double*)ray_data(v))[idx]);
     if (v->type == RAY_F32) return if_f64_to_i64((double)((float*)ray_data(v))[idx]);
@@ -1123,7 +1144,7 @@ static __attribute__((noinline)) ray_t* exec_if_selected(ray_graph_t* g, ray_op_
         return result;
     }
     result->len = nrows;
-    if (if_val_has_null(then_v) || if_val_has_null(else_v))
+    if (if_out_has_null(g, op, else_op, then_v, else_v))
         result->attrs |= RAY_ATTR_HAS_NULLS;
     if (out_type == RAY_STR)
         memset(ray_data(result), 0, (size_t)nrows * sizeof(ray_str_t));
@@ -1779,7 +1800,7 @@ static ray_t* exec_if_eager(ray_graph_t* g, ray_op_t* op, ray_t* cond_in) {
     /* Same reason as the selected arm: an atom null is the sentinel value and
      * carries no attr of its own, so without this the sentinel is rendered as
      * an ordinary date or timestamp. */
-    if (if_val_has_null(then_v) || if_val_has_null(else_v))
+    if (if_out_has_null(g, op, op_node(g, else_id), then_v, else_v))
         result->attrs |= RAY_ATTR_HAS_NULLS;
 
     uint8_t* cond_p = (uint8_t*)ray_data(cond_v);
