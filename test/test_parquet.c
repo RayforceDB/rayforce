@@ -1869,6 +1869,143 @@ static test_result_t test_pq_writebehind_failed(void) {
     PASS();
 #endif
 }
+#if defined(DEBUG)
+void ray_table_add_col_fail_for_test(int nth);   /* src/lang/internal.h */
+int  ray_table_add_col_fail_left_for_test(void);
+/* One import of the sweep below, by `shape`, of flat-1-v2.parquet (18 rows;
+ * x, name, flag, wide, day, ts, f), into `dir` when it writes one:
+ *   0 a parted import as the file types it (`name` STR);
+ *   1 a read into memory;
+ *   2 a parted import typed with `name` SYM: the column takes the import
+ *     domain, so it decodes as symbols (pq_decode_symbols) and each partition
+ *     is written by pq_save_partition with its schema vector;
+ *   3 the typed read with a range filter: the domain is dropped at decode
+ *     and the kept rows interned after it (pq_intern_selected), 14 rows;
+ *   4 a splayed import typed with `name` SYM in the grouped symbol mode,
+ *     whose dictionary writer makes a symbol vector per task (pq_g2_task);
+ *     on the sweep's one-thread pool its tasks run on this thread, where
+ *     the failure is injected;
+ *   6 long-names.parquet (4 rows; I32, text), a parted import typed SYM:
+ *     its column names pass a string cell's 12 inline bytes, so the
+ *     partition's schema of names grows its pool (pq_save_partition's
+ *     append), which flat-1-v2's short names never do.
+ *   7 the typed parted import of 2 with its types in an options dict,
+ *     {types: rows: compress: reproducible:}: pq_import_types' lookups.
+ * The answer's row count, or the error. */
+static ray_t* pq_afail_run(int shape, const char* dir, ray_t* types, ray_t* opts, int64_t* rows) {
+    ray_t* got;
+    *rows = 18;
+    if (shape == 0) return ray_parquet_parted(FIX "flat-1-v2.parquet",dir,"hits");
+    if (shape == 7) return ray_parquet_parted_typed(FIX "flat-1-v2.parquet",dir,"hits",opts);
+    if (shape == 6) {
+        int64_t ids[] = {ray_sym_intern("I32",3),ray_sym_intern("SYM",3)};
+        ray_t* t2 = ray_vec_from_raw(RAY_SYM,ids,2);
+        if (!t2 || RAY_IS_ERR(t2)) return t2 ? t2 : ray_error("oom",NULL);
+        *rows = 4;
+        got = ray_parquet_parted_typed(FIX "long-names.parquet",dir,"hits",t2);
+        ray_release(t2);
+        return got;
+    }
+    if (shape == 1) got = ray_parquet_read(FIX "flat-1-v2.parquet",NULL);
+    else if (shape == 2) return ray_parquet_parted_typed(FIX "flat-1-v2.parquet",dir,"hits",types);
+    else if (shape == 3) { got = ray_parquet_read(FIX "flat-1-v2.parquet",opts); *rows = 14; }
+    else {
+        pq_set_symmode("grouped");
+        got = ray_parquet_splayed_typed(FIX "flat-1-v2.parquet",dir,types);
+        pq_set_symmode(NULL);
+        return got;
+    }
+    if (!got || RAY_IS_ERR(got)) return got;
+    ray_t* n = ray_i64(ray_table_nrows(got));
+    ray_release(got);
+    return n;
+}
+/* A Parquet import under a failure at every position it reaches: each run
+ * answers its rows or an error, and keeps no memory.  A failed allocation's
+ * error was released, not freed (a release leaves an error), keeping 128
+ * bytes a failure (#1916).  Shapes 0 to 4 and 6 (pq_afail_run) fail each
+ * allocation of the calling thread in turn; shape 5 fails each column add
+ * of a read's table (ray_table_add_col), whose error the batch builder's
+ * failure path then holds in place of the table. */
+static test_result_t test_pq_parted_alloc_fail(void) {
+    int64_t ids[] = {ray_sym_intern("I32",3),ray_sym_intern("SYM",3),ray_sym_intern("I16",3),
+        ray_sym_intern("I64",3),ray_sym_intern("DATE",4),ray_sym_intern("TIMESTAMP",9),ray_sym_intern("F64",3)};
+    ray_t* types = ray_vec_from_raw(RAY_SYM,ids,7);
+    /* {types: types range: {column: 'x min: 0 max: 1000}} */
+    int64_t rk[] = {ray_sym_intern("column",6),ray_sym_intern("min",3),ray_sym_intern("max",3)};
+    ray_t* rv = ray_list_new(3);
+    ray_t* items[] = {ray_sym(ray_sym_intern("x",1)),ray_i64(0),ray_i64(1000)};
+    for (int i = 0; i < 3; i++) { rv = ray_list_append(rv,items[i]); ray_release(items[i]); }
+    ray_t* range = ray_dict_new(ray_vec_from_raw(RAY_SYM,rk,3),rv);
+    int64_t ok_[] = {ray_sym_intern("types",5),ray_sym_intern("range",5)};
+    ray_t* ov = ray_list_new(2);
+    ov = ray_list_append(ov,types); ov = ray_list_append(ov,range); ray_release(range);
+    ray_t* opts = ray_dict_new(ray_vec_from_raw(RAY_SYM,ok_,2),ov);
+    /* {types: types rows: 9 compress: false reproducible: true} */
+    int64_t ik[] = {ray_sym_intern("types",5),ray_sym_intern("rows",4),ray_sym_intern("compress",8),
+                    ray_sym_intern("reproducible",12)};
+    ray_t* iv = ray_list_new(4);
+    ray_t* iitems[] = {types,ray_i64(9),ray_bool(false),ray_bool(true)};
+    for (int i = 0; i < 4; i++) { iv = ray_list_append(iv,iitems[i]); if (i) ray_release(iitems[i]); }
+    ray_t* iopts = ray_dict_new(ray_vec_from_raw(RAY_SYM,ik,4),iv);
+    TEST_ASSERT_TRUE(types && !RAY_IS_ERR(types) && opts && !RAY_IS_ERR(opts) && iopts && !RAY_IS_ERR(iopts));
+    char dir[128]; snprintf(dir,sizeof(dir),"/tmp/rayforce-pq-afail-%d",(int)getpid());
+    char partial[200]; snprintf(partial,sizeof(partial),"%s.parquet-partial",dir);
+    /* one thread in all, whatever the machine: every task runs here,
+     * where the failure is injected */
+    TEST_ASSERT_EQ_I(pq_pool(1), RAY_OK);
+    for (int shape = 0; shape < 8; shape++) {
+        pq_rm_rf(dir); pq_rm_rf(partial);
+        int64_t ooms = 0, n = 1;
+        for (; n <= 100000; n++) {
+            ray_heap_gc();
+            bool traced = ray_mem_trace_begin();
+            int64_t rows = 0;
+            ray_t* got;
+            bool fired;
+            if (shape != 5) {
+                ray_alloc_fail_set_for_test(n, 1);
+                got = pq_afail_run(shape,dir,types,shape == 7 ? iopts : opts,&rows);
+                fired = ray_alloc_fail_armed_for_test() == 0;
+                ray_alloc_fail_set_for_test(0, 0);
+            } else {
+                ray_table_add_col_fail_for_test((int)n);
+                got = pq_afail_run(1,dir,types,opts,&rows);
+                fired = ray_table_add_col_fail_left_for_test() == 0;
+                ray_table_add_col_fail_for_test(0);
+            }
+            bool ok;
+            if (got && RAY_IS_ERR(got)) {
+                /* an error of any class: some reader failures still name
+                 * the file, not the allocation, which is not what this
+                 * checks */
+                ok = true;
+                ray_error_free(got);
+                ooms++;
+            } else {
+                ok = got && got->i64 == rows;
+                if (!ok) fprintf(stderr,"  shape %d, failure %lld: an answer, not %lld rows\n",shape,(long long)n,(long long)rows);
+                if (got) ray_release(got);
+            }
+            pq_rm_rf(dir); pq_rm_rf(partial);
+            ray_heap_gc();
+            ray_mem_trace_t tr = {0};
+            if (traced) ray_mem_trace_end(&tr);
+            if (ok && tr.net_bytes != 0) {
+                fprintf(stderr,"  shape %d, failure %lld: %lld bytes kept\n",shape,(long long)n,(long long)tr.net_bytes);
+                ok = false;
+            }
+            TEST_ASSERT_TRUE(ok);
+            if (!fired) break;
+        }
+        TEST_ASSERT_TRUE(ooms > 0);
+        fprintf(stderr,"  shape %d: %lld failure positions, %lld answered an error\n",shape,(long long)n,(long long)ooms);
+    }
+    ray_release(types); ray_release(opts); ray_release(iopts);
+    ray_pool_destroy();
+    PASS();
+}
+#endif
 static test_result_t test_pq_native_edges(void) {
     int64_t ids[] = {ray_sym_intern("I32",3),ray_sym_intern("I64",3),ray_sym_intern("SYM",3)};
     ray_t* types = ray_vec_from_raw(RAY_SYM,ids,3);
@@ -5394,6 +5531,73 @@ static test_result_t test_pq_sk4_grouped_message(void) {
  * (the worker's message carried to the thread that reports the error). */
 static void pq_lang_setup(void) { ray_runtime_create(0, NULL); }
 static void pq_lang_teardown(void) { ray_runtime_destroy(__RUNTIME); }
+#if defined(DEBUG)
+#include "lang/eval.h"     /* ray_eval_request_end, ray_clear_error_trace, ray_raise_clear */
+#include "lang/format.h"   /* ray_fmt */
+#include "lang/parse.h"    /* ray_parse */
+/* A select over a Parquet source dict (ray_parquet_select_source) under an
+ * allocation failure at every position its evaluation reaches: each run
+ * answers the unfailed answer or an error, and keeps no memory.  Its
+ * lookups of the source's path and options, the options' types and the
+ * query's where: (pq_option) answered a failed key allocation's error,
+ * which was released (#1916).  The query is parsed once, outside the
+ * sweep. */
+static test_result_t test_pq_select_source_alloc_fail(void) {
+    static const char* const qs[] = {
+        "(select {from: {.parquet.source: \"" FIX "flat-1-v2.parquet\"} c: (count x)})",
+        "(select {from: {.parquet.source: \"" FIX "flat-1-v2.parquet\" "
+        ".parquet.options: {types: ['I32 'SYM 'I16 'I64 'DATE 'TIMESTAMP 'F64]}} c: (count name)})",
+        "(select {from: {.parquet.source: \"" FIX "flat-1-v2.parquet\"} c: (count x) where: (> x 2)})",
+        "(select {from: {.parquet.source: \"" FIX "flat-1-v2.parquet\" "
+        ".parquet.options: {types: ['I32 'SYM 'I16 'I64 'DATE 'TIMESTAMP 'F64]}} n: name where: (> x 2)})",
+    };
+    TEST_ASSERT_EQ_I(pq_pool(1), RAY_OK);   /* every task on this thread, where the failure is injected */
+    for (size_t q = 0; q < sizeof qs / sizeof *qs; q++) {
+        ray_t* parsed = ray_parse(qs[q]);
+        TEST_ASSERT_TRUE(parsed && !RAY_IS_ERR(parsed));
+        ray_t* ref = ray_eval(parsed); ray_eval_request_end();
+        TEST_ASSERT_FMT(ref && !RAY_IS_ERR(ref), "%s: no reference", qs[q]);
+        ray_t* rf = ray_fmt(ref, 1); ray_release(ref);
+        TEST_ASSERT_TRUE(rf && !RAY_IS_ERR(rf));
+        int64_t n = 1, errs = 0;
+        for (; n <= 100000; n++) {
+            ray_heap_gc();
+            bool traced = ray_mem_trace_begin();
+            ray_clear_error_trace(); ray_raise_clear();
+            ray_alloc_fail_set_for_test(n, 1);
+            ray_t* got = ray_eval(parsed);
+            ray_eval_request_end();
+            bool fired = ray_alloc_fail_armed_for_test() == 0;
+            ray_alloc_fail_set_for_test(0, 0);
+            ray_clear_error_trace();
+            bool ok = true;
+            if (got && RAY_IS_ERR(got)) { ray_error_free(got); errs++; }
+            else {
+                ray_t* gf = got ? ray_fmt(got, 1) : NULL;
+                ok = gf && !RAY_IS_ERR(gf) && ray_str_len(gf) == ray_str_len(rf) &&
+                     !memcmp(ray_str_ptr(gf), ray_str_ptr(rf), ray_str_len(rf));
+                if (!ok) fprintf(stderr, "  query %zu, failure %lld: an answer, not the reference\n", q, (long long)n);
+                if (gf && RAY_IS_ERR(gf)) ray_error_free(gf); else if (gf) ray_release(gf);
+                if (got) ray_release(got);
+            }
+            ray_heap_gc();
+            ray_mem_trace_t tr = {0};
+            if (traced) ray_mem_trace_end(&tr);
+            if (ok && tr.net_bytes != 0) {
+                fprintf(stderr, "  query %zu, failure %lld: %lld bytes kept\n", q, (long long)n, (long long)tr.net_bytes);
+                ok = false;
+            }
+            TEST_ASSERT_TRUE(ok);
+            if (!fired) break;
+        }
+        TEST_ASSERT_TRUE(errs > 0);
+        fprintf(stderr, "  query %zu: %lld failure positions, %lld answered an error\n", q, (long long)n, (long long)errs);
+        ray_release(rf); ray_release(parsed);
+    }
+    ray_pool_destroy();
+    PASS();
+}
+#endif
 static test_result_t test_pq_worker_messages(void) {
     char src[160];
     snprintf(src, sizeof(src), "/tmp/rayforce-pqwm-%d.parquet", (int)getpid());
@@ -5909,6 +6113,10 @@ const test_entry_t parquet_entries[] = {
     {"parquet/read_metadata",test_pq_read_meta,pq_setup,pq_teardown},
     {"parquet/corrupt",test_pq_corrupt,pq_setup,pq_teardown},
     {"parquet/native",test_pq_native,pq_setup,pq_teardown},
+#if defined(DEBUG)
+    {"parquet/parted_alloc_fail",test_pq_parted_alloc_fail,pq_setup,pq_teardown},
+    {"parquet/select_source_alloc_fail",test_pq_select_source_alloc_fail,pq_lang_setup,pq_lang_teardown},
+#endif
     {"parquet/indexes",test_pq_indexes,pq_setup,pq_teardown},
     {"parquet/bloom",test_pq_bloom,pq_setup,pq_teardown},
     {"parquet/native_edges",test_pq_native_edges,pq_setup,pq_teardown},
