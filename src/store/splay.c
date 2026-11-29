@@ -376,6 +376,12 @@ static void splay_remove_tree_best_effort(const char* path) {
     (void)rmdir(path);
 }
 
+/* The same, for the native imports' failed staging directories
+ * (io/parquet.c, #1298). */
+void ray_splay_remove_tree(const char* path) {
+    splay_remove_tree_best_effort(path);
+}
+
 static bool splay_generation_is_current(const ray_splay_write_t* write) {
     char current[1024];
     bool active = false;

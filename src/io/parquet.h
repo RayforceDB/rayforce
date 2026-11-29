@@ -68,6 +68,12 @@ int64_t ray_parquet_test_sliced(void);
 void    ray_parquet_test_delta_interrupt_after(int64_t nth);
 int64_t ray_parquet_test_delta_values(void);
 void    ray_parquet_test_import_seam(int64_t col, int64_t* mode, int64_t* encoding, int64_t* grouped);
+/* Test seam: on, a failed import keeps its staging directory, as if its
+ * removal failed, so the error names it. */
+void    ray_parquet_test_unstage_keep(bool keep);
+/* Test seam: on, a publication fails its destination's directory sync after
+ * the rename, so the import answers an error with its output in place. */
+void    ray_parquet_test_publish_sync_fail(bool fail);
 #endif
 
 /* Returns NULL for a non-Parquet source; otherwise an owned table/error.

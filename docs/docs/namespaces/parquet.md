@@ -175,8 +175,11 @@ a single on-disk table:
 
 Both native conversions require an existing parent directory and a new
 destination. They write to `<destination>.parquet-partial`, sync the completed
-output, and publish it without replacing an existing destination. Failed staging
-data is retained; existing staging directories are rejected. Imports do not
+output, and publish it without replacing an existing destination. A failed
+import leaves nothing behind: its staging directory is removed with the error,
+so the same import can be retried; if it cannot be removed, the error names it.
+A staging directory the import did not create (another import's, or one left by
+hand) is rejected and kept. Imports do not
 support resume or append. Format or conversion failures return `parquet`
 errors; argument, I/O, allocation, and cancellation errors also propagate. A
 failed allocation returns `oom`, also while the file's metadata, pages or

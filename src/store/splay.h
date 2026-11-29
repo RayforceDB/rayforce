@@ -83,6 +83,10 @@ ray_err_t ray_splay_resolve_dir(const char* dir, char* out, size_t out_sz);
 /* Does dir hold a published table (a schema in its selected generation)? */
 bool ray_splay_has_schema(const char* dir);
 
+/* Removes the directory tree `path`, best effort: a link is removed, never
+ * what it points to.  Whether it went is the caller's to check. */
+void ray_splay_remove_tree(const char* path);
+
 /* Splayed table I/O.
  *
  * sym_path names the table's symfile (domain): save distinct-merges the

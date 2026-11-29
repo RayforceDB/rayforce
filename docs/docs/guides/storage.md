@@ -470,14 +470,16 @@ durability at publication.
 
 Parquet conversions write to `<destination>.parquet-partial` and publish the
 result after successful writes. Existing destinations or staging directories
-are rejected; failed staging data is retained for inspection. The destination's
+are rejected. A failed import removes the staging directory it created, so
+nothing is left and the import can be retried (a directory that cannot be
+removed is named in the error). The destination's
 parent must already exist. Column names must be safe native filenames; parted
 imports also reject an input `part` column. These imports are not resumable.
 Publication uses the host's exclusive rename primitive so a destination
 created during the import cannot be overwritten. Linux uses
 [`RENAME_NOREPLACE`](https://man7.org/linux/man-pages/man2/renameat2.2.html);
 macOS uses [`RENAME_EXCL`](https://developer.apple.com/documentation/foundation/urlresourcevalues/volumesupportsexclusiverenaming).
-An unsupported host or filesystem returns an error and retains the staging
+An unsupported host or filesystem returns an error and removes the staging
 directory; it does not fall back to an overwrite-capable rename.
 
 CSV parted imports into a new root use `<destination>.csv-partial` and publish
