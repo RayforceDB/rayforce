@@ -112,6 +112,12 @@ bool ray_symimp_write(ray_symimp_t* m, int64_t off, const void* buf, size_t n);
 /* Start writing back file bytes [off, off + len): records the caller has
  * written, ray_symimp_sync covering everything reserved at once. */
 void ray_symimp_writeback(ray_symimp_t* m, int64_t off, int64_t len);
+/* Positions [lo, hi) hold their final records, written (a caller's
+ * reserved run, or part of it, continuing the part reported before): the
+ * hashes of their index blocks are taken now, from the pages just written,
+ * for the file's hash sidecar.  Not reporting a run only leaves its blocks
+ * to be read when the file is finished.  Thread-safe. */
+void ray_symimp_final(ray_symimp_t* m, int64_t lo, int64_t hi);
 /* Record `pos` of the file, written: its bytes (in the mapping) and length,
  * and the offset of its length prefix. */
 const char* ray_symimp_get(const ray_symimp_t* m, int64_t pos, uint32_t* len);

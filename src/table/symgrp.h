@@ -165,6 +165,11 @@ int64_t ray_symgrp_override(const ray_symgrp_t* g, int64_t t, uint32_t local);
 /* After the window and its codes written again: start the writeback of the
  * records it wrote (and of those its collisions added). */
 void ray_symgrp_writeback(ray_symgrp_t* g, int64_t ta, int64_t tb);
+/* RAY_SYMGRP_ROWS, ROWS_FLAT: task t has written every new record of its
+ * own (its two runs): they are final, and the hashes of their index blocks
+ * are taken from the pages just written (ray_symimp_final).  Thread-safe;
+ * once a task, not for a redo. */
+void ray_symgrp_task_written(ray_symgrp_t* g, int64_t t);
 /* Step 3's own comparisons, for the counts. */
 void ray_symgrp_note(ray_symgrp_t* g, int64_t compares, int64_t bytes);
 /* End of the pass: its state freed, the logs kept for the next. */

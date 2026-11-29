@@ -3716,7 +3716,7 @@ static test_result_t test_domain_sk4_reserve_kept_freed(void) {
 /* ---- the symfile's record index (<symfile>.ix) --------------------------- */
 
 #define TMP_IX_PATH ray_test_tmp(TMP_DOM_SYM_PATH_LIT ".ix")
-#define IX_MAXN 4096
+#define IX_MAXN 16384
 
 /* A test vocabulary: "" at 0, then strings of varying length, so the
  * checkpoints fall at irregular offsets; entries may be replaced. */
@@ -3774,7 +3774,7 @@ static long ix_read(const char* path, uint8_t* buf, size_t cap) {
 }
 static bool ix_exists(const char* path) { struct stat st; return stat(path, &st) == 0; }
 
-static uint8_t ix_sym[1 << 18], ix_sym2[1 << 18], ix_buf[1 << 16], ix_buf2[1 << 16];
+static uint8_t ix_sym[1 << 20], ix_sym2[1 << 20], ix_buf[1 << 16], ix_buf2[1 << 16];   /* ix_sym: up to IX_MAXN records of 48 bytes */
 static uint64_t ix_offs[IX_MAXN];
 
 static bool ix_write_vocab(const char* path, const ix_vocab_t* v, int64_t n) {
@@ -4555,9 +4555,9 @@ static test_result_t test_domain_ixh_sidecar(void) {
     struct stat ixst0;
     TEST_ASSERT_EQ_I(stat(TMP_IX_PATH, &ixst0), 0);
 
-    /* each damage the header shows: not trusted, hashed once, written
-     * anew; the index kept (a damaged hash under an intact header is the
-     * remount's to find: test_domain_ixh_lazy) */
+    /* each sidecar the header does not claim for this image: not trusted,
+     * hashed once, written anew; the index kept (a slot written over under
+     * an intact header is the remount's to refuse: test_domain_ixh_lazy) */
     for (int v = 0; v < 3; v++) {
         if (v == 0) unlink(hp);
         if (v == 1) TEST_ASSERT_TRUE(spit(hp, h0, hl / 2));
@@ -4618,10 +4618,12 @@ static test_result_t test_domain_ixh_sidecar(void) {
     PASS();
 }
 
-/* An open takes the sidecar on its header alone (it reads no hashes); a
- * remount that sees growth checks the hashes then (review of #1734):
- *  - hashes that no longer sum to the header's sum (a damaged cache) are
- *    not used, and a real append is still taken: never an error;
+/* An open takes the sidecar when its slots sum to its header (it reads no
+ * records); a remount that sees growth sums them again:
+ *  - a sidecar written over in place since the open, at its size, with
+ *    slots that do not sum to what the open read (a half-copied one, or one
+ *    of another format): the remount is refused, though the file is no
+ *    sidecar by itself;
  *  - a sidecar written into since the open (a copy of a whole rebuilt root
  *    over the live one, `cp -r new/. root/`: no writer does that, they
  *    rename) refuses the remount, here on an old image that ends on a
@@ -4638,25 +4640,32 @@ static test_result_t test_domain_ixh_lazy(void) {
         ray_sym_domain_t* dom = ray_sym_domain_open(TMP_DOM_SYM_PATH);   /* walks, writes .ix and .ixh */
         TEST_ASSERT_NOT_NULL(dom);
         ray_sym_domain_release(dom);
-        if (v == 0) {   /* one hash changed, the header intact */
-            size_t hl = 0;
-            uint8_t* h = slurp(hp, &hl);
-            TEST_ASSERT_TRUE(h && hl > 80);
-            h[64 + 8] ^= 1;
-            TEST_ASSERT_TRUE(spit(hp, h, hl));
-            free(h);
-        }
         int64_t c0 = ray_sym_domain_test_ixh_hashed();
         dom = ray_sym_domain_open(TMP_DOM_SYM_PATH);   /* takes .ix and .ixh: reads no hashes */
         TEST_ASSERT_NOT_NULL(dom);
         TEST_ASSERT_EQ_I(ray_sym_domain_test_ixh_hashed(), c0);
         if (v == 0) {
-            /* a real append, in place: taken */
+            /* one slot written over in place, the size and header kept */
+            size_t hl = 0;
+            uint8_t* h = slurp(hp, &hl);
+            TEST_ASSERT_TRUE(h && hl > 72);
+            h[72] ^= 1;   /* the first block's slot */
+            TEST_ASSERT_TRUE(spit(hp, h, hl));
+            free(h);
             TEST_ASSERT(ix_write_vocab(TMP_DOM_SYM_PATH, &ix_va, N + 3), "appended in place");
+#if defined(RAY_OS_MACOS)
+            /* A private mapping is a copy-on-write snapshot on macOS: the
+             * holder still reads the slots it summed at the open, the hashes
+             * of the image it read, so the write cannot reach them, and the
+             * records' append is taken against them.  Elsewhere the mapping
+             * shows the file as it is now: the slot written over refuses it. */
             ray_sym_domain_t* again = ray_sym_domain_open(TMP_DOM_SYM_PATH);
-            TEST_ASSERT_FMT(again == dom, "an append refused over a damaged sidecar");
+            TEST_ASSERT_TRUE(again == dom);
             TEST_ASSERT(ix_check_all(dom, &ix_va, N + 3), "appended read");
             ray_sym_domain_release(again);
+#else
+            TEST_ASSERT_NULL(ray_sym_domain_open(TMP_DOM_SYM_PATH));
+#endif
         } else {
             /* another root, of the same lengths, copied over this one in
              * place, its index and sidecar with it */
@@ -4681,6 +4690,273 @@ static test_result_t test_domain_ixh_lazy(void) {
             unlink(other); unlink(oix); unlink(oixh);
             snprintf(oix, sizeof oix, "%s.lk", other); unlink(oix);
         }
+        ray_sym_domain_release(dom);
+    }
+    unsetenv("RAY_SYM_INDEX_MIN");
+    ix_unlink_all();
+    PASS();
+}
+
+/* Whether sidecar bytes a (la) and b (lb) hold the same hashes for the
+ * same image: the header's count, end, inode, stamp, sum and last block's
+ * hash, and the slots of the blocks before the last one (the rest of a
+ * sidecar is room: unspecified). */
+static bool ixh_same(const uint8_t* a, size_t la, const uint8_t* b, size_t lb) {
+    if (!a || !b || la < 72 || lb < 72) return false;
+    int64_t count;
+    memcpy(&count, a + 16, 8);
+    size_t slots = (size_t)((count + 27) / 28 - 1) * 8;
+    return count > 0 && la >= 72 + slots && lb >= 72 + slots &&
+           memcmp(a + 16, b + 16, 32) == 0 && memcmp(a + 56, b + 56, 16) == 0 &&
+           memcmp(a + 72, b + 72, slots) == 0;
+}
+/* Whether the sidecar at `hp` is the one an open derives from the records
+ * of the symfile: it is removed, the open hashes the image once and writes
+ * it anew, and the two hold the same hashes. */
+static bool ixh_is_images(const char* hp) {
+    size_t la = 0, lb = 0;
+    uint8_t* a = slurp(hp, &la);
+    unlink(hp);
+    int64_t c0 = ray_sym_domain_test_ixh_hashed();
+    ray_sym_domain_t* dom = ray_sym_domain_open(TMP_DOM_SYM_PATH);
+    bool ok = dom && ray_sym_domain_test_ixh_hashed() == c0 + 1;
+    if (dom) ray_sym_domain_release(dom);
+    uint8_t* b = slurp(hp, &lb);
+    ok = ok && ixh_same(a, la, b, lb);
+    free(a); free(b);
+    return ok;
+}
+/* Entries [from, to) of `v` interned into `dom` and flushed as an append. */
+static bool ixh_append(ray_sym_domain_t* dom, const ix_vocab_t* v, int64_t from, int64_t to) {
+    for (int64_t i = from; i < to; i++)
+        if (ray_sym_domain_intern(dom, v->s[i], v->l[i]) != i) return false;
+    return ray_sym_domain_flush_append(dom, false) == RAY_OK;
+}
+
+/* An append writes into the sidecar, at the cost of what it appended: the
+ * same few bytes whether the file holds a thousand entries or three
+ * thousand, into the same file; out of slots it is written whole, once,
+ * with room again.  Either way it holds the hashes of the file's records.
+ * One that is not the image's this process last wrote is not appended
+ * to: written whole from the records. */
+static test_result_t test_domain_ixh_append(void) {
+    setenv("RAY_SYM_INDEX_MIN", "0", 1);
+    ix_unlink_all();
+    enum { N = 1000, STEP = 10, BIG = 2100, TOP = 4000 };
+    ix_gen(&ix_va, "ap", TOP);
+    TEST_ASSERT(ix_write_vocab(TMP_DOM_SYM_PATH, &ix_va, N), "symfile");
+    const char* hp = ray_test_tmp(TMP_DOM_SYM_PATH_LIT ".ixh");
+    ray_sym_domain_t* dom = ray_sym_domain_open(TMP_DOM_SYM_PATH);   /* walks: index and sidecar */
+    TEST_ASSERT_NOT_NULL(dom);
+    ray_sym_domain_release(dom);
+    dom = ray_sym_domain_open(TMP_DOM_SYM_PATH);
+    TEST_ASSERT_NOT_NULL(dom);
+    struct stat st0, st1;
+    TEST_ASSERT_EQ_I(stat(hp, &st0), 0);
+    /* small appends: a header and the slots of the blocks they touch */
+    int64_t at = N, small = 0;
+    for (int r = 0; r < 3; r++, at += STEP) {
+        int64_t w0 = ray_sym_domain_test_ixh_written();
+        TEST_ASSERT(ixh_append(dom, &ix_va, at, at + STEP), "append");
+        small = ray_sym_domain_test_ixh_written() - w0;
+        TEST_ASSERT_FMT(small > 0 && small <= 72 + 2 * 8, "an append of %d entries wrote %lld sidecar bytes",
+                        (int)STEP, (long long)small);
+    }
+    TEST_ASSERT_EQ_I(stat(hp, &st1), 0);
+    TEST_ASSERT_TRUE(st1.st_ino == st0.st_ino && st1.st_size == st0.st_size);   /* the same file */
+    /* a large one runs it out of slots: written whole, once */
+    TEST_ASSERT(ixh_append(dom, &ix_va, at, at + BIG), "large append");
+    at += BIG;
+    TEST_ASSERT_EQ_I(stat(hp, &st0), 0);
+    TEST_ASSERT_TRUE(st0.st_ino != st1.st_ino && st0.st_size > st1.st_size);
+    size_t l1 = 0;
+    uint8_t* s1 = slurp(hp, &l1);   /* this image's, with room */
+    TEST_ASSERT_NOT_NULL(s1);
+    /* and the small appends cost what they did, on a file three times the size */
+    for (int r = 0; r < 3; r++, at += STEP) {
+        int64_t w0 = ray_sym_domain_test_ixh_written();
+        TEST_ASSERT(ixh_append(dom, &ix_va, at, at + STEP), "append");
+        TEST_ASSERT_FMT(ray_sym_domain_test_ixh_written() - w0 <= 72 + 2 * 8,
+                        "an append to the grown file wrote %lld sidecar bytes, %lld before",
+                        (long long)(ray_sym_domain_test_ixh_written() - w0), (long long)small);
+    }
+    TEST_ASSERT_EQ_I(stat(hp, &st1), 0);
+    TEST_ASSERT_TRUE(st1.st_ino == st0.st_ino);
+    TEST_ASSERT(ix_check_all(dom, &ix_va, at), "appended read");
+    /* appended to in place, it holds the hashes of the file's records, and
+     * the next open takes it without hashing any */
+    ray_sym_domain_release(dom);
+    int64_t c0 = ray_sym_domain_test_ixh_hashed();
+    dom = ray_sym_domain_open(TMP_DOM_SYM_PATH);
+    TEST_ASSERT_NOT_NULL(dom);
+    ray_sym_domain_release(dom);
+    TEST_ASSERT_EQ_I(ray_sym_domain_test_ixh_hashed(), c0);
+    TEST_ASSERT(ixh_is_images(hp), "the sidecar appended to in place does not hold the records' hashes");
+    dom = ray_sym_domain_open(TMP_DOM_SYM_PATH);
+    TEST_ASSERT_NOT_NULL(dom);
+    /* a sidecar that is not the one this process last wrote is not
+     * appended to, though it has the room: an earlier image's put back
+     * (0), or one of these very entries written for another file (1) */
+    for (int v = 0; v < 2; v++) {
+        size_t lc = 0;
+        uint8_t* cur = slurp(hp, &lc);
+        TEST_ASSERT_NOT_NULL(cur);
+        if (v == 1) {
+            cur[32] ^= 1;   /* the inode */
+        }
+        TEST_ASSERT_TRUE(v == 0 ? spit(hp, s1, l1) : spit(hp, cur, lc));
+        free(cur);
+        TEST_ASSERT_EQ_I(stat(hp, &st0), 0);
+        TEST_ASSERT(ixh_append(dom, &ix_va, at, at + STEP), "append over another sidecar");
+        at += STEP;
+        TEST_ASSERT_EQ_I(stat(hp, &st1), 0);
+        TEST_ASSERT_FMT(st1.st_ino != st0.st_ino, "case %d: appended to a sidecar that is not this image's", v);
+    }
+    ray_sym_domain_release(dom);
+    /* the next open takes it without a hash, and its hashes are the records' */
+    c0 = ray_sym_domain_test_ixh_hashed();
+    dom = ray_sym_domain_open(TMP_DOM_SYM_PATH);
+    TEST_ASSERT_NOT_NULL(dom);
+    TEST_ASSERT(ix_check_all(dom, &ix_va, at), "reopened read");
+    ray_sym_domain_release(dom);
+    TEST_ASSERT_EQ_I(ray_sym_domain_test_ixh_hashed(), c0);
+    TEST_ASSERT(ixh_is_images(hp), "the appended sidecar's hashes are not the records'");
+    free(s1);
+    unsetenv("RAY_SYM_INDEX_MIN");
+    ix_unlink_all();
+    PASS();
+}
+
+/* A sidecar that is not the image's when a process opens it, under a
+ * header that claims the image, is not trusted, and an append does not
+ * write into it:
+ *  0 a slot that does not sum to the header (left so by a crash: the
+ *    header reached the disk, the slot did not): the open hashes the
+ *    records once and writes the sidecar anew, and a later append by
+ *    another writer and the holder's remount are taken;
+ *  1 a sidecar cut short of the room its header claims under the holder:
+ *    the holder's append writes it whole (another file), not into it. */
+static test_result_t test_domain_ixh_stale_open(void) {
+    setenv("RAY_SYM_INDEX_MIN", "0", 1);
+    const char* hp = ray_test_tmp(TMP_DOM_SYM_PATH_LIT ".ixh");
+    for (int v = 0; v < 2; v++) {
+        ix_unlink_all();
+        ix_gen(&ix_va, "rv", 120);
+        TEST_ASSERT(ix_write_vocab(TMP_DOM_SYM_PATH, &ix_va, 56), "symfile");
+        ray_sym_domain_t* dom = ray_sym_domain_open(TMP_DOM_SYM_PATH);   /* writes .ix and .ixh */
+        TEST_ASSERT_NOT_NULL(dom);
+        ray_sym_domain_release(dom);
+        size_t hl = 0;
+        uint8_t* h = slurp(hp, &hl);
+        TEST_ASSERT_TRUE(h && hl > 72 + 2 * 8);
+        if (v == 0) {
+            h[72] ^= 1;   /* slot 0 */
+            TEST_ASSERT_TRUE(spit(hp, h, hl));
+            h[72] ^= 1;   /* h: the sidecar as written */
+        }
+        int64_t c0 = ray_sym_domain_test_ixh_hashed();
+        dom = ray_sym_domain_open(TMP_DOM_SYM_PATH);
+        TEST_ASSERT_NOT_NULL(dom);
+        struct stat st0, st1;
+        if (v == 1) TEST_ASSERT_TRUE(spit(hp, h, 72 + 2 * 8));   /* cut in place, the header kept */
+        TEST_ASSERT_EQ_I(stat(hp, &st0), 0);
+        if (v == 0) {
+            TEST_ASSERT_FMT(ray_sym_domain_test_ixh_hashed() == c0 + 1, "case 0: the open hashed %lld times",
+                            (long long)(ray_sym_domain_test_ixh_hashed() - c0));
+            size_t nl = 0;
+            uint8_t* now = slurp(hp, &nl);
+            bool same = ixh_same(h, hl, now, nl);
+            free(now);
+            TEST_ASSERT(same, "case 0: the open did not write the sidecar anew");
+            TEST_ASSERT(ix_write_vocab(TMP_DOM_SYM_PATH, &ix_va, 59), "another writer appends");
+            ray_sym_domain_t* again = ray_sym_domain_open(TMP_DOM_SYM_PATH);
+            TEST_ASSERT_FMT(again == dom, "case 0: the holder's remount was refused");
+            TEST_ASSERT(ix_check_all(dom, &ix_va, 59), "case 0: appended read");
+            ray_sym_domain_release(again);
+        } else {
+            TEST_ASSERT(ixh_append(dom, &ix_va, 56, 60), "case 1: append");
+            TEST_ASSERT_EQ_I(stat(hp, &st1), 0);
+            TEST_ASSERT_FMT(st1.st_ino != st0.st_ino, "case 1: appended into a sidecar cut short");
+        }
+        ray_sym_domain_release(dom);
+        free(h);
+        if (v == 1) TEST_ASSERT(ixh_is_images(hp), "case 1: the sidecar written whole is not the records'");
+    }
+    unsetenv("RAY_SYM_INDEX_MIN");
+    ix_unlink_all();
+    PASS();
+}
+
+/* What a holder of the sidecar, mapped, makes of a file a writer appends
+ * to in place:
+ *  0 the slot of its image's last block holds anything (an append writes
+ *    it): the header's copy is used, and a real append is taken;
+ *  1 another root of as many blocks copied over this one in place, index
+ *    and sidecar with it (the file keeps its size): refused, the slots no
+ *    longer sum to what the holder read;
+ *  2 the sidecar, over a page of slots, cut in place under the holder to
+ *    its header and one slot: refused by its size before a slot past its
+ *    end is read (a read there would fault). */
+static test_result_t test_domain_ixh_held(void) {
+    setenv("RAY_SYM_INDEX_MIN", "0", 1);
+    const char* hp = ray_test_tmp(TMP_DOM_SYM_PATH_LIT ".ixh");
+    for (int v = 0; v < 3; v++) {
+        const int64_t N = v == 2 ? 16000 : 100;   /* 571 full blocks and 12 (4.6 KB of slots); three and 16 */
+        ix_unlink_all();
+        ix_gen(&ix_va, "hd", N + 10);
+        TEST_ASSERT(ix_write_vocab(TMP_DOM_SYM_PATH, &ix_va, N), "symfile");
+        ray_sym_domain_t* dom = ray_sym_domain_open(TMP_DOM_SYM_PATH);   /* walks, writes .ix and .ixh */
+        TEST_ASSERT_NOT_NULL(dom);
+        ray_sym_domain_release(dom);
+        size_t hl = 0;
+        uint8_t* h = slurp(hp, &hl);
+        TEST_ASSERT_TRUE(h && hl > 72 + 4 * 8);
+        if (v == 0) {
+            memset(h + 72 + 3 * 8, 0xA5, 8);   /* the last block's slot */
+            TEST_ASSERT_TRUE(spit(hp, h, hl));
+        }
+        int64_t c0 = ray_sym_domain_test_ixh_hashed();
+        dom = ray_sym_domain_open(TMP_DOM_SYM_PATH);
+        TEST_ASSERT_NOT_NULL(dom);
+        TEST_ASSERT_FMT(ray_sym_domain_test_ixh_hashed() == c0, "case %d: hashed %lld times", v,
+                        (long long)(ray_sym_domain_test_ixh_hashed() - c0));
+        if (v == 0 || v == 2) {
+            if (v == 2) TEST_ASSERT_TRUE(spit(hp, h, 72 + 8));   /* cut in place */
+            /* a real append, in place */
+            TEST_ASSERT(ix_write_vocab(TMP_DOM_SYM_PATH, &ix_va, N + 3), "appended in place");
+            ray_sym_domain_t* again = ray_sym_domain_open(TMP_DOM_SYM_PATH);
+            if (v == 0) {
+                TEST_ASSERT_FMT(again == dom, "an append refused over the last block's slot");
+                TEST_ASSERT(ix_check_all(dom, &ix_va, N + 3), "appended read");
+                ray_sym_domain_release(again);
+            } else {
+                TEST_ASSERT_FMT(again == NULL, "a remount over a sidecar cut in place was taken");
+            }
+        }
+        if (v == 1) {
+            char other[300];
+            snprintf(other, sizeof other, "%s", ray_test_tmp(TMP_DOM_SYM_PATH_LIT "_other"));
+            ix_gen(&ix_vb, "HD", N + 10);   /* other strings, same lengths */
+            TEST_ASSERT(ix_write_vocab(other, &ix_vb, N + 3), "other root");   /* as many blocks */
+            ray_sym_domain_t* od = ray_sym_domain_open(other);
+            TEST_ASSERT_NOT_NULL(od);
+            ray_sym_domain_release(od);
+            char oix[320], oixh[320];
+            snprintf(oix, sizeof oix, "%s.ix", other);
+            snprintf(oixh, sizeof oixh, "%s.ixh", other);
+            size_t l1 = 0, l2 = 0, l3 = 0;
+            uint8_t* a = slurp(other, &l1);
+            uint8_t* b = slurp(oix, &l2);
+            uint8_t* c = slurp(oixh, &l3);
+            TEST_ASSERT_TRUE(a && b && c);
+            TEST_ASSERT_EQ_I((int64_t)l3, (int64_t)hl);   /* the sidecar keeps its size */
+            TEST_ASSERT_TRUE(spit(TMP_DOM_SYM_PATH, a, l1) && spit(TMP_IX_PATH, b, l2) && spit(hp, c, l3));
+            free(a); free(b); free(c);
+            TEST_ASSERT_NULL(ray_sym_domain_open(TMP_DOM_SYM_PATH));
+            unlink(other); unlink(oix); unlink(oixh);
+            snprintf(oix, sizeof oix, "%s.lk", other); unlink(oix);
+        }
+        free(h);
         ray_sym_domain_release(dom);
     }
     unsetenv("RAY_SYM_INDEX_MIN");
@@ -4786,6 +5062,9 @@ const test_entry_t domain_entries[] = {
     { "domain/inplace_rewrite",         test_domain_inplace_rewrite,         domain_setup, domain_teardown },
     { "domain/ixh_sidecar",             test_domain_ixh_sidecar,             domain_setup, domain_teardown },
     { "domain/ixh_lazy",                test_domain_ixh_lazy,                domain_setup, domain_teardown },
+    { "domain/ixh_append",              test_domain_ixh_append,              domain_setup, domain_teardown },
+    { "domain/ixh_held",                test_domain_ixh_held,                domain_setup, domain_teardown },
+    { "domain/ixh_stale_open",          test_domain_ixh_stale_open,          domain_setup, domain_teardown },
     { "domain/index_scenarios",         test_domain_index_scenarios,         domain_setup, domain_teardown },
     { "domain/private", test_domain_private, domain_setup, domain_teardown },
     { "domain/flush_append", test_domain_flush_append, domain_setup, domain_teardown },

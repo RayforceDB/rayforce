@@ -35,6 +35,17 @@
 (count Q2) -- 100002
 (last (at Q2 's)) -- 'newb
 (first (at Q 's)) -- '1000000
+;; The writer appends to the sidecar in place from then on, and the holder
+;; holds it by what it read of it, not by the file's times: a hard link to
+;; the sidecar (a snapshot by `cp -al` makes one, and moves its change
+;; time) and another append leave the remount as it was.
+(.sys.exec "ln /tmp/rf_sym_inplace/big/.sym.ixh /tmp/rf_sym_inplace/ixh.snap") -- 0
+(.sys.exec "printf '%s\n' '(.db.splayed.set \"/tmp/rf_sym_inplace/big/2024.01.03/t\" (table [s] (list [newc newd])) \"/tmp/rf_sym_inplace/big/.sym\")' > /tmp/rf_sym_inplace/app2.rfl && ./rayforce -f /tmp/rf_sym_inplace/app2.rfl > /dev/null") -- 0
+(set Q3 (.db.parted.get "/tmp/rf_sym_inplace/big" 't))
+(count Q3) -- 100004
+(last (at Q3 's)) -- 'newd
+(first (at Q 's)) -- '1000000
+(set Q3 0)
 ;; The issue's case 2 (review of #1734): a rebuilt root copied over the
 ;; live one in place, `cp -r new/. root/`, while the holder took its hashes
 ;; from the sidecar (an open after another process wrote the index and the
