@@ -443,16 +443,6 @@ static const char* repl_error_detail(ray_t* err, char* buf, size_t cap) {
  * with "...". */
 #define SNIPPET_CONTEXT 160
 
-/* Byte length of the UTF-8 character at `c`, never past `end`; a malformed
- * byte counts as one character of its own. */
-static size_t snippet_char_len(const char* c, const char* end) {
-    unsigned char b = (unsigned char)*c;
-    size_t n = b < 0x80 ? 1 : b >= 0xF0 && b < 0xF8 ? 4 : b >= 0xE0 ? 3 : b >= 0xC0 ? 2 : 1;
-    if ((size_t)(end - c) < n) return 1;
-    for (size_t i = 1; i < n; i++)
-        if (((unsigned char)c[i] & 0xC0) != 0x80) return 1;
-    return n;
-}
 
 /* Code point ranges a terminal shows in no cell (combining marks: the
  * main nonspacing and enclosing ranges, variation selectors, zero-width
@@ -550,56 +540,23 @@ static void fmt_error_with_trace(FILE* fp, ray_t* err, ray_t* trace, bool use_co
 
     for (int64_t fi = 0; fi < show; fi++) {
         ray_t* frame = ((ray_t**)ray_data(trace))[fi];
-        if (!frame || frame->type != RAY_LIST || ray_len(frame) < 4) continue;
+        /* Where it points: the same computation `try` gives a handler
+         * its frames by (ray_error_frame_locate). */
+        ray_frame_loc_t loc;
+        if (!ray_error_frame_locate(frame, &loc)) continue;
         ray_t** felems = (ray_t**)ray_data(frame);
-
-        ray_span_t span;
-        span.id = felems[0] ? felems[0]->i64 : 0;
-        if (span.id == 0) continue;
-
-        const char* fname = "repl";
-        size_t fname_len = 4;
-        if (felems[1] && !RAY_IS_ERR(felems[1])) {
-            fname = ray_str_ptr(felems[1]);
-            fname_len = ray_str_len(felems[1]);
-        }
-
-        const char* source = "";
-        size_t src_len = 0;
-        if (felems[3] && !RAY_IS_ERR(felems[3])) {
-            source = ray_str_ptr(felems[3]);
-            src_len = ray_str_len(felems[3]);
-        }
-
-        /* Locate the failing position: by the frame's byte offset when it
-         * has one (a parse frame; the span's 16-bit fields saturate on
-         * very long lines and sources), else by the span. */
-        const char* src_end = source + src_len;
-        const char* line_start = source;
-        const char* at;
-        int64_t line_num = 0;
-        if (ray_len(frame) >= 5 && felems[4] && felems[4]->type == -RAY_I64 &&
-            felems[4]->i64 >= 0 && (size_t)felems[4]->i64 <= src_len) {
-            at = source + felems[4]->i64;
-            for (const char* c = source; c < at; c++)
-                if (*c == '\n') { line_num++; line_start = c + 1; }
-        } else {
-            line_num = span.start_line;
-            int64_t current_line = 0;
-            while (current_line < line_num && line_start < src_end) {
-                if (*line_start == '\n') current_line++;
-                line_start++;
-            }
-            at = line_start;
-            for (int i = 0; i < span.start_col && at < src_end && *at != '\n'; i++) at++;
-        }
+        const char* fname = loc.file;
+        size_t fname_len = loc.file_len;
+        const char* src_end = loc.source + loc.src_len;
+        const char* line_start = loc.line_start;
+        const char* at = loc.at;
+        int64_t line_num = loc.line;
         const char* line_end = at;
         while (line_end < src_end && *line_end != '\n') line_end++;
 
         /* The header's column counts characters (a tab is one); the
          * snippet shows a window of a very long line. */
-        int64_t char_col = 0;
-        for (const char* c = line_start; c < at; c += snippet_char_len(c, at)) char_col++;
+        int64_t char_col = loc.col;
         const char* win_start = line_start;
         if (at - line_start > SNIPPET_CONTEXT) {
             win_start = at - SNIPPET_CONTEXT / 2;
@@ -642,7 +599,7 @@ static void fmt_error_with_trace(FILE* fp, ray_t* err, ray_t* trace, bool use_co
             fprintf(fp, " %*s \xe2\x94\x82 ", gutter, "");
             if (cut_left) fputs("   ", fp);
             for (const char* c = win_start; c < at; ) {
-                size_t n = snippet_char_len(c, at);
+                size_t n = ray_nfo_char_len(c, at);
                 if (*c == '\t') fputc('\t', fp);
                 else for (int w = snippet_char_width(c, n); w > 0; w--) fputc(' ', fp);
                 c += n;

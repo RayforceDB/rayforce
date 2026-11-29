@@ -315,6 +315,9 @@ void   ray_eval_set_nfo(ray_t* nfo);
  * a VM error propagates without a trap.  Cleared at the start of ray_eval_str. */
 ray_t* ray_get_error_trace(void);
 void   ray_clear_error_trace(void);
+/* Drop the keys vector a caught error's frame dicts share (one per thread,
+ * see try_frame_keys): before the thread's heap is handed on or torn down. */
+void   ray_try_trace_keys_clear(void);
 
 /* Pending uncaught (raise x) value.  ray_raise_clear drops it — call at each
  * top-level evaluation boundary (ray_eval_str does).  ray_raise_render

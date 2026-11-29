@@ -80,4 +80,42 @@ ray_span_t ray_nfo_get(ray_t* nfo, ray_t* node);
  * a source past 65535 lines).  -1 adds no offset. */
 void ray_error_frame_add(ray_t* nfo, ray_span_t span, const char* name, int64_t offset);
 
+/* Where an error trace frame points, as the uncaught-error report shows it
+ * and as `try` hands it to a handler (the frame's `file line col`).  One
+ * computation serves both, so the two never disagree. */
+typedef struct {
+    const char* file;        /* the frame's file name (not NUL-terminated) */
+    size_t      file_len;
+    const char* source;      /* the text the span is in ("" when none) */
+    size_t      src_len;
+    const char* line_start;  /* the start of the failing line in source */
+    const char* at;          /* the failing position in source */
+    int64_t     line;        /* 0-based line of the failing position */
+    int64_t     col;         /* 0-based column, counted in characters */
+} ray_frame_loc_t;
+
+/* The byte length of the UTF-8 character at `c`, 1 for a byte that does
+ * not start a well-formed one before `end`. */
+size_t ray_nfo_char_len(const char* c, const char* end);
+
+/* Locate a position given by `span` (and by `offset`, the failing byte's
+ * offset in the source, when >= 0) in `source` (a string, or NULL for no
+ * text), the text of `file`.  Fills `loc`; the line and column come from
+ * the offset when it is in the source, else from the span's start (its
+ * column counts bytes, `loc`'s characters).  A line far into a long text
+ * is found through a per-thread index of the text's line starts, built
+ * once per text (a handler catching in a loop does not rescan it). */
+void ray_nfo_locate(const char* file, size_t file_len, ray_t* source,
+                    ray_span_t span, int64_t offset, ray_frame_loc_t* loc);
+
+/* Drop this thread's line-start indexes and the references they hold to
+ * their texts.  Called before the thread's heap is handed on or torn
+ * down, with the error trace. */
+void ray_nfo_line_cache_clear(void);
+
+/* Locate an error trace frame ([span file name source] with an optional
+ * fifth element, the byte offset).  False, `loc` untouched, for a frame
+ * that is not one or has no span: it is not shown. */
+bool ray_error_frame_locate(ray_t* frame, ray_frame_loc_t* loc);
+
 #endif /* RAY_NFO_H */
