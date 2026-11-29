@@ -28,6 +28,7 @@
 #include "core/profile.h"
 #include "core/qlog.h"
 #include "core/crash.h"
+#include "core/termesc.h"   /* argv, paths and hosts printed escaped (#1935) */
 #include "app/repl.h"
 #include "core/runtime.h"
 #include "store/journal.h"
@@ -105,12 +106,12 @@ static bool arg_is_known_flag(const char* tok) {
  * printed.  Advances *i past the value it returns. */
 static const char* flag_value(int argc, char** argv, int* i, const char* name) {
     if (*i + 1 >= argc) {
-        fprintf(stderr, "error: %s expects a value\n", name);
+        ray_esc_fprintf(stderr, "error: %s expects a value\n", name);
         return NULL;
     }
     const char* v = argv[*i + 1];
     if (arg_is_known_flag(v)) {
-        fprintf(stderr, "error: %s expects a value, got flag '%s'\n", name, v);
+        ray_esc_fprintf(stderr, "error: %s expects a value, got flag '%s'\n", name, v);
         return NULL;
     }
     ++*i;
@@ -173,7 +174,7 @@ int main(int argc, char** argv) {
             if (colon) {
                 size_t hlen = (size_t)(colon - parg);
                 if (hlen == 0 || hlen >= sizeof(bind_host)) {
-                    fprintf(stderr, "bad -p bind address: %s\n", parg);
+                    ray_esc_fprintf(stderr, "bad -p bind address: %s\n", parg);
                     ray_runtime_destroy(rt);
                     return 2;
                 }
@@ -185,7 +186,7 @@ int main(int argc, char** argv) {
             errno = 0;
             long pv = strtol(pstr, &endp, 10);
             if (endp == pstr || *endp != '\0' || errno == ERANGE || pv <= 0 || pv > 65535) {
-                fprintf(stderr, "bad -p port (must be 1..65535): %s\n", parg);
+                ray_esc_fprintf(stderr, "bad -p port (must be 1..65535): %s\n", parg);
                 ray_runtime_destroy(rt);
                 return 2;
             }
@@ -197,7 +198,7 @@ int main(int argc, char** argv) {
             if (!cv) { ray_runtime_destroy(rt); return 2; }
             int64_t parsed;
             if (!parse_sys_int_arg(cv, true, true, &parsed)) {
-                fprintf(stderr, "error: %s expects a worker count in 0..%u, got '%s'\n",
+                ray_esc_fprintf(stderr, "error: %s expects a worker count in 0..%u, got '%s'\n",
                         flag, (unsigned)(RAY_HEAP_ID_BITS - 1), cv);
                 ray_runtime_destroy(rt);
                 return 2;
@@ -210,7 +211,7 @@ int main(int argc, char** argv) {
             if (!v) { ray_runtime_destroy(rt); return 2; }
             int64_t parsed;
             if (!parse_sys_int_arg(v, false, false, &parsed)) {
-                fprintf(stderr, "error: %s expects an integer, got '%s'\n", flag, v);
+                ray_esc_fprintf(stderr, "error: %s expects an integer, got '%s'\n", flag, v);
                 ray_runtime_destroy(rt);
                 return 2;
             }
@@ -222,7 +223,7 @@ int main(int argc, char** argv) {
             if (!v) { ray_runtime_destroy(rt); return 2; }
             int64_t parsed;
             if (!parse_sys_int_arg(v, false, false, &parsed)) {
-                fprintf(stderr, "error: %s expects an integer, got '%s'\n", flag, v);
+                ray_esc_fprintf(stderr, "error: %s expects an integer, got '%s'\n", flag, v);
                 ray_runtime_destroy(rt);
                 return 2;
             }
@@ -248,7 +249,7 @@ int main(int argc, char** argv) {
             if (!v) { ray_runtime_destroy(rt); return 2; }
             int64_t parsed;
             if (!parse_sys_int_arg(v, false, false, &parsed)) {
-                fprintf(stderr, "error: %s expects an integer, got '%s'\n", flag, v);
+                ray_esc_fprintf(stderr, "error: %s expects an integer, got '%s'\n", flag, v);
                 ray_runtime_destroy(rt);
                 return 2;
             }
@@ -318,7 +319,7 @@ int main(int argc, char** argv) {
              * below, so a typo'd option was silently swallowed as the script
              * name and then overwritten by the real one — the flag simply
              * did nothing (#600).  A lone "-" stays a positional. */
-            fprintf(stderr, "error: unknown option '%s'\n", argv[i]);
+            ray_esc_fprintf(stderr, "error: unknown option '%s'\n", argv[i]);
             ray_runtime_destroy(rt);
             return 2;
         }
@@ -381,7 +382,7 @@ int main(int argc, char** argv) {
     if (log_base) {
         ray_err_t le = ray_journal_open(log_base, log_mode);
         if (le != RAY_OK) {
-            fprintf(stderr, "log: open failed for base=%s (rc=%d)\n",
+            ray_esc_fprintf(stderr, "log: open failed for base=%s (rc=%d)\n",
                     log_base, (int)le);
             if (poll) ray_poll_destroy(poll);
             ray_runtime_destroy(rt);
@@ -400,13 +401,13 @@ int main(int argc, char** argv) {
     if (port > 0) {
         const char* bh = bind_host[0] ? bind_host : NULL;
         if (poll && ray_ipc_listen_at(poll, bh, port) >= 0) {
-            fprintf(stderr, "listening on %s:%u\n", bh ? bh : "*", port);
+            ray_esc_fprintf(stderr, "listening on %s:%u\n", bh ? bh : "*", port);
         } else {
             /* The process was asked to serve.  Carrying on would run the
              * script and exit 0 (or sit on its timers) with no listener,
              * and a supervisor would learn of it from the first client's
              * ECONNREFUSED.  Fail like every other server does. */
-            fprintf(stderr, "failed to listen on %s:%u: %s\n",
+            ray_esc_fprintf(stderr, "failed to listen on %s:%u: %s\n",
                     bh ? bh : "*", port, strerror(errno));
             rc = 1;
             goto done;
@@ -424,7 +425,7 @@ int main(int argc, char** argv) {
          * evaluate is fatal; the listener goes down with the process.
          * With -i the REPL stays up for the user to look around. */
         if (rc != 0 && !interactive && port > 0) {
-            fprintf(stderr, "startup script %s failed; closing listener on %s:%u and exiting\n",
+            ray_esc_fprintf(stderr, "startup script %s failed; closing listener on %s:%u and exiting\n",
                     file, bind_host[0] ? bind_host : "*", port);
             goto done;
         }

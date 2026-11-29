@@ -79,6 +79,7 @@
 #  define _GNU_SOURCE       /* realpath */
 #endif
 
+#include "core/termesc.h"   /* paths printed escaped (#1935) */
 #include "domain.h"
 #include "core/profile.h"   /* phase ticks of the batch intern */
 #include "core/platform.h"  /* ray_vm_map_file / ray_vm_unmap_file */
@@ -1939,7 +1940,7 @@ static bool dom_extend_from_file_locked(ray_sym_domain_t* d, size_t st_size) {
              * clean undo). */
             if (d->buckets) {
                 if (!dom_drop_buckets_locked(d, d->buckets)) {
-                    fprintf(stderr, "rayforce: sym domain '%s': OOM retiring "
+                    ray_esc_fprintf(stderr, "rayforce: sym domain '%s': OOM retiring "
                                     "reverse index after external extend\n",
                             d->path ? d->path : "?");
                     abort();
@@ -1950,7 +1951,7 @@ static bool dom_extend_from_file_locked(ray_sym_domain_t* d, size_t st_size) {
             if (lut) {
                 atomic_store_explicit(&d->runtime_lut, NULL, memory_order_release);
                 if (!dom_drop_locked(d, lut)) {
-                    fprintf(stderr, "rayforce: sym domain '%s': OOM retiring "
+                    ray_esc_fprintf(stderr, "rayforce: sym domain '%s': OOM retiring "
                                     "runtime LUT after external extend — cannot "
                                     "keep id translation consistent\n",
                             d->path ? d->path : "?");
@@ -2024,7 +2025,7 @@ void ray_sym_domain_preload(ray_sym_domain_t* d, int64_t headroom) {
     if (mode < 0 && (lim <= 0 || left < headroom)) {
         atomic_fetch_sub_explicit(&g_dom_preloaded, (int64_t)size, memory_order_relaxed);
         if (trace)
-            fprintf(stderr, "sym preload %s: lazy (%zu B; would leave %lld B, needs %lld B)\n",
+            ray_esc_fprintf(stderr, "sym preload %s: lazy (%zu B; would leave %lld B, needs %lld B)\n",
                     d->path, size, (long long)left, (long long)headroom);
         return;
     }
@@ -2044,7 +2045,7 @@ void ray_sym_domain_preload(ray_sym_domain_t* d, int64_t headroom) {
         dom_preload_fn(&x, 0, 0, nc);
     close(fd);
     if (trace)
-        fprintf(stderr, "sym preload %s: read %zu B in %.2f s (leaves %lld B, needs %lld B)\n",
+        ray_esc_fprintf(stderr, "sym preload %s: read %zu B in %.2f s (leaves %lld B, needs %lld B)\n",
                 d->path, size, (double)(ray_profile_now_ns() - t0) / 1e9,
                 (long long)left, (long long)headroom);
 #else
@@ -2807,7 +2808,7 @@ static int64_t dom_append_locked(ray_sym_domain_t* d, uint32_t h,
     int64_t* lut = atomic_load_explicit(&d->runtime_lut, memory_order_relaxed);
     if (lut) {
         if (!dom_retire(d, lut)) {
-            fprintf(stderr, "rayforce: sym domain '%s': OOM retiring runtime "
+            ray_esc_fprintf(stderr, "rayforce: sym domain '%s': OOM retiring runtime "
                             "LUT after append — cannot keep id translation "
                             "consistent\n", d->path ? d->path : "?");
             abort();
@@ -3324,7 +3325,7 @@ bool ray_sym_domain_intern_batch(ray_sym_domain_t* dom, int64_t n,
                 int64_t* lut = atomic_load_explicit(&dom->runtime_lut, memory_order_relaxed);
                 if (lut) {
                     if (!dom_retire(dom, lut)) {
-                        fprintf(stderr, "rayforce: sym domain '%s': OOM retiring runtime "
+                        ray_esc_fprintf(stderr, "rayforce: sym domain '%s': OOM retiring runtime "
                                         "LUT after batch append\n", dom->path ? dom->path : "?");
                         abort();
                     }

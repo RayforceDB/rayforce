@@ -24,6 +24,7 @@
 /**   I/O builtins, type casting, and misc builtins extracted from eval.c.
  */
 
+#include "core/termesc.h"   /* paths in traces printed escaped (#1935) */
 #include "table/domain.h"   /* symbols a print must resolve */
 #include "core/timespan.h"
 #include "core/numparse.h"    /* ray_strtod_c, ray_snprintf_c */
@@ -1272,7 +1273,7 @@ ray_t* ray_read_csv_parted_fn(ray_t** args, int64_t n) {
 
     ray_t* out = ray_read_parted(root, table_name);
     if (ray_env_flag("RAY_CSV_TRACE") && out && RAY_IS_ERR(out)) {
-        fprintf(stderr, "csv.parted: read_parted failure root=%s table=%s err=%s\n",
+        ray_esc_fprintf(stderr, "csv.parted: read_parted failure root=%s table=%s err=%s\n",
                 root, table_name, ray_err_code(out));
     }
     return out;

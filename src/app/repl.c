@@ -39,6 +39,7 @@
 #include "lang/eval.h"
 #include "lang/internal.h"
 #include "lang/nfo.h"
+#include "core/termesc.h"   /* every error line and report is escaped (#1935) */
 #include "lang/parse.h"
 #include "lang/syscmd.h"
 #include "mem/heap.h"
@@ -532,7 +533,8 @@ static void fmt_error_with_trace(FILE* fp, ray_t* err, ray_t* trace, bool use_co
 
     fprintf(fp, "\n");
     if (use_color) fprintf(fp, "\033[1;31m");
-    fprintf(fp, "  \xc3\x97 Error: %s", err_code);
+    fputs("  \xc3\x97 Error: ", fp);
+    ray_esc_puts(fp, err_code);
     if (use_color) fprintf(fp, "\033[0m");
     fprintf(fp, "\n");
 
@@ -578,7 +580,7 @@ static void fmt_error_with_trace(FILE* fp, ray_t* err, ray_t* trace, bool use_co
         if (use_color) fprintf(fp, "\033[90m");
         fprintf(fp, "   \xe2\x95\xad\xe2\x94\x80[");
         if (use_color) fprintf(fp, "\033[36m");
-        fprintf(fp, "%.*s", (int)fname_len, fname);
+        ray_esc_write(fp, fname, fname_len, false);
         if (use_color) fprintf(fp, "\033[33m");
         fprintf(fp, ":%" PRId64 ":%" PRId64, display_line, char_col + 1);
         if (use_color) fprintf(fp, "\033[90m");
@@ -589,19 +591,24 @@ static void fmt_error_with_trace(FILE* fp, ray_t* err, ray_t* trace, bool use_co
         if (use_color) fprintf(fp, "\033[90m");
         fprintf(fp, " \xe2\x94\x82 ");
         if (use_color) fprintf(fp, "\033[0m");
-        fprintf(fp, "%s%.*s%s\n", cut_left ? "..." : "", (int)(win_end - win_start),
-                win_start, cut_right ? "..." : "");
+        fputs(cut_left ? "..." : "", fp);
+        ray_esc_write(fp, win_start, (size_t)(win_end - win_start), true);
+        fputs(cut_right ? "...\n" : "\n", fp);
 
-        /* The marker sits under the failing character: the text before it
-         * is echoed as its tabs and, for everything else, as many spaces
-         * as cells it takes on a terminal. */
+        /* The marker sits under the failing character as the line is
+         * printed: the text before it is echoed as its tabs and, for
+         * everything else, as many spaces as cells it takes on a terminal,
+         * an escaped byte as many as its spelling (ray_esc_unit). */
         for (int row = 0; row < 2; row++) {
             if (use_color) fprintf(fp, "\033[90m");
             fprintf(fp, " %*s \xe2\x94\x82 ", gutter, "");
             if (cut_left) fputs("   ", fp);
             for (const char* c = win_start; c < at; ) {
-                size_t n = ray_nfo_char_len(c, at);
-                if (*c == '\t') fputc('\t', fp);
+                char esc[RAY_ESC_UNIT_MAX];
+                bool escaped;
+                size_t n = ray_esc_unit(c, at, true, esc, &escaped);
+                if (escaped) for (size_t w = strlen(esc); w > 0; w--) fputc(' ', fp);
+                else if (*c == '\t') fputc('\t', fp);
                 else for (int w = snippet_char_width(c, n); w > 0; w--) fputc(' ', fp);
                 c += n;
             }
@@ -613,9 +620,9 @@ static void fmt_error_with_trace(FILE* fp, ray_t* err, ray_t* trace, bool use_co
         fprintf(fp, "\xe2\x95\xb0\xe2\x94\x80 ");
         if (use_color) fprintf(fp, "\033[1;31m");
         if (fi == 0) {
-            fprintf(fp, "%s", err_code);
-            if (detail) fprintf(fp, ": %s", detail);
-            if (ray_error_usage()) fprintf(fp, "; usage: %s", ray_error_usage());
+            ray_esc_puts(fp, err_code);
+            if (detail) { fputs(": ", fp); ray_esc_puts(fp, detail); }
+            if (ray_error_usage()) { fputs("; usage: ", fp); ray_esc_puts(fp, ray_error_usage()); }
         }
         if (use_color) fprintf(fp, "\033[0m");
         fprintf(fp, "\n");
@@ -624,7 +631,7 @@ static void fmt_error_with_trace(FILE* fp, ray_t* err, ray_t* trace, bool use_co
         fprintf(fp, "   \xe2\x95\xb0\xe2\x94\x80 in ");
         if (felems[2] && !RAY_IS_ERR(felems[2])) {
             if (use_color) fprintf(fp, "\033[32m");
-            fprintf(fp, "%.*s", (int)ray_str_len(felems[2]), ray_str_ptr(felems[2]));
+            ray_esc_write(fp, ray_str_ptr(felems[2]), ray_str_len(felems[2]), false);
         } else {
             if (use_color) fprintf(fp, "\033[32m");
             fprintf(fp, "\xce\xbb");
@@ -650,22 +657,6 @@ static ray_t* repl_frame_at(ray_t* d, const char* key) {
     return ((ray_t**)ray_data(vals))[i];
 }
 
-/* Write a file name a server sent, its control bytes escaped as a
- * string's are inside a printed dict or list (\n, \r, \t, \NNN, and a
- * backslash doubled): a server cannot put terminal control sequences on
- * the client's screen through it. */
-static void repl_put_escaped(FILE* fp, const char* p, size_t n) {
-    for (size_t i = 0; i < n; i++) {
-        unsigned char c = (unsigned char)p[i];
-        if (c == '\\') fputs("\\\\", fp);
-        else if (c == '\n') fputs("\\n", fp);
-        else if (c == '\r') fputs("\\r", fp);
-        else if (c == '\t') fputs("\\t", fp);
-        else if (c < 0x20 || c == 0x7f) fprintf(fp, "\\%03o", c);
-        else fputc((int)c, fp);
-    }
-}
-
 /* Under the line of an error that came back from a server, the server's
  * frames (ray_err_trace): where it was raised there, innermost first. */
 static void repl_print_remote_trace(FILE* fp, ray_t* err, bool use_color) {
@@ -682,7 +673,7 @@ static void repl_print_remote_trace(FILE* fp, ray_t* err, bool use_color) {
         bool ints = line && line->type == -RAY_I64 && col && col->type == -RAY_I64;
         if (file && file->type == -RAY_STR && ints) {
             fputs("  on server: ", fp);
-            repl_put_escaped(fp, ray_str_ptr(file), ray_str_len(file));
+            ray_esc_write(fp, ray_str_ptr(file), ray_str_len(file), false);
             fprintf(fp, ":%" PRId64 ":%" PRId64 "\n", line->i64, col->i64);
         }
         else if (more && more->type == -RAY_I64)
@@ -706,11 +697,12 @@ static void repl_print_result(FILE* fp, ray_t* val, bool use_color) {
             char err_code[8] = {0};
             memcpy(err_code, val->sdata, val->slen < 7 ? val->slen : 7);
             if (use_color) fprintf(fp, "\033[1;31m");
-            fprintf(fp, "error: %s", err_code);
+            fputs("error: ", fp);
+            ray_esc_puts(fp, err_code);
             char raised[512];
             const char* detail = repl_error_detail(val, raised, sizeof(raised));
-            if (detail) fprintf(fp, ": %s", detail);
-            if (ray_error_usage()) fprintf(fp, "; usage: %s", ray_error_usage());
+            if (detail) { fputs(": ", fp); ray_esc_puts(fp, detail); }
+            if (ray_error_usage()) { fputs("; usage: ", fp); ray_esc_puts(fp, ray_error_usage()); }
             if (use_color) fprintf(fp, "\033[0m");
             fprintf(fp, "\n");
         }
@@ -910,7 +902,9 @@ static void eval_and_print_remote(const char* input) {
     }
     if (RAY_IS_ERR(resp)) {
         const char* what = ray_err_code(resp);
-        fprintf(stderr, "error: %s\n", what && *what ? what : "ipc");
+        fputs("error: ", stderr);
+        ray_esc_puts(stderr, what && *what ? what : "ipc");
+        fputc('\n', stderr);
         repl_print_remote_trace(stderr, resp, false);
         /* Do NOT auto-disconnect on error — most rayfall errors (type,
          * domain, parse, etc.) are recoverable at the REPL level.  The
@@ -937,7 +931,9 @@ static void eval_and_print_remote(const char* input) {
         ray_lang_print(stdout, result);
         fputc('\n', stdout);
     } else if (result && RAY_IS_ERR(result)) {
-        fprintf(stderr, "error: %s\n", ray_err_code(result));
+        fputs("error: ", stderr);
+        ray_esc_puts(stderr, ray_err_code(result));
+        fputc('\n', stderr);
         repl_print_remote_trace(stderr, result, false);
     }
     fflush(stdout);
@@ -1094,7 +1090,7 @@ static bool handle_command(ray_repl_t* repl, const char* str, size_t len) {
             /* Unknown command — keep the v1-style hint so muscle memory
              * for `:?` and `:t` still works on typos. */
             if (color) fprintf(stdout, "\033[1;33m");
-            fprintf(stdout, ". Unknown command: %.*s.", (int)len, str);
+            ray_esc_fprintf(stdout, ". Unknown command: %.*s.", (int)len, str);
             if (color) fprintf(stdout, "\033[0m");
             fprintf(stdout, "\n");
             if (color) fprintf(stdout, "\033[90m");
@@ -1649,7 +1645,9 @@ int ray_repl_run_file(const char* path) {
     bool from_stdin = path[0] == '-' && path[1] == '\0';
     FILE* f = from_stdin ? stdin : fopen(path, "r");
     if (!f) {
-        fprintf(stderr, "error: cannot open '%s'\n", path);
+        fputs("error: cannot open '", stderr);
+        ray_esc_puts(stderr, path);
+        fputs("'\n", stderr);
         return 1;
     }
     if (from_stdin) path = "<stdin>";
@@ -1678,7 +1676,11 @@ int ray_repl_run_file(const char* path) {
     }
     if (!from_stdin) fclose(f);
     if (!block) {
-        if (too_big) fprintf(stderr, "error: script '%s' is larger than %zu MiB\n", path, REPL_SCRIPT_MAX >> 20);
+        if (too_big) {
+            fputs("error: script '", stderr);
+            ray_esc_puts(stderr, path);
+            fprintf(stderr, "' is larger than %zu MiB\n", (size_t)(REPL_SCRIPT_MAX >> 20));
+        }
         else fprintf(stderr, "error: out of memory\n");
         return 1;
     }

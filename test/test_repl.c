@@ -1283,6 +1283,112 @@ static test_result_t test_repl_run_file_error_with_trace(void) {
     PASS();
 }
 
+#ifndef RAY_OS_WINDOWS
+/* No byte an error line may not pass raw (#1935): below 0x20 but line
+ * breaks, DEL, a C1 byte alone or as U+0080..U+009F, a byte that is not
+ * well-formed UTF-8.  Independent of the escaper. */
+static bool repl_esc_clean(const char* s, size_t n) {
+    const unsigned char* u = (const unsigned char*)s;
+    for (size_t i = 0; i < n; i++) {
+        unsigned char b = u[i];
+        if (b == '\n') continue;
+        if (b < 0x20 || b == 0x7f) return false;
+        if (b < 0x80) continue;
+        size_t k = b >= 0xF0 && b <= 0xF4 ? 4 : b >= 0xE0 && b <= 0xEF ? 3 : b >= 0xC2 && b <= 0xDF ? 2 : 0;
+        if (k == 0 || i + k > n) return false;
+        for (size_t j = 1; j < k; j++) if ((u[i + j] & 0xC0) != 0x80) return false;
+        if (b == 0xC2 && u[i + 1] <= 0x9F) return false;
+        i += k - 1;
+    }
+    return true;
+}
+
+/* Run the script at `path` with stderr, where its errors go, captured. */
+static int32_t repl_run_file_stderr(const char* path, char* out, int32_t cap, int* rc) {
+    char cpath[128];
+    snprintf(cpath, sizeof cpath, "/tmp/ray_test_repl_err_%d", (int)getpid());
+    fflush(stderr);
+    int saved = dup(fileno(stderr));
+    int fd = open(cpath, O_RDWR | O_CREAT | O_TRUNC, 0600);
+    if (fd < 0) return -1;
+    dup2(fd, fileno(stderr));
+    *rc = ray_repl_run_file(path);
+    fflush(stderr);
+    dup2(saved, fileno(stderr));
+    close(saved);
+    lseek(fd, 0, SEEK_SET);
+    ssize_t n = read(fd, out, (size_t)cap - 1);
+    out[n > 0 ? n : 0] = '\0';
+    close(fd);
+    unlink(cpath);
+    return (int32_t)(n > 0 ? n : 0);
+}
+
+/* The one-line error of a raised string holding an escape sequence, a
+ * bare CR, a C1 control and a stray byte: escaped, nothing raw gets
+ * through. */
+static test_result_t test_repl_error_line_escaped(void) {
+    TEST_ASSERT_EQ_I(write_rfl("(raise \"red\\033[31m\\rcsi\\302\\233 bad\\377\")\n"), 0);
+    char out[4096];
+    int rc = 0;
+    int32_t n = repl_run_file_stderr(tmp_rfl_path(), out, sizeof out, &rc);
+    unlink_rfl();
+    TEST_ASSERT_EQ_I(rc, 1);
+    TEST_ASSERT_NOT_NULL(strstr(out, "error: domain: red\\033[31m\\rcsi\\302\\233 bad\\377"));
+    TEST_ASSERT_TRUE(repl_esc_clean(out, (size_t)n));
+    PASS();
+}
+
+/* The report of an error in a file whose name holds an escape sequence,
+ * at a line holding raw control and stray bytes before the failing call:
+ * name and line escaped, the marker under the failing call as the line is
+ * printed, and valid text (é, 日) as it is. */
+static test_result_t test_repl_report_escaped(void) {
+    char path[128];
+    snprintf(path, sizeof path, "/tmp/ray_test_repl_%d_\033[31m.rfl", (int)getpid());
+    FILE* f = fopen(path, "w");
+    TEST_ASSERT_NOT_NULL(f);
+    fputs("(set f (fn [x] (do \"\033[2J\377\001 caf\303\251 \346\227\245\" (+ x 'a))))\n(f 1)\n", f);
+    fclose(f);
+    char out[8192];
+    int rc = 0;
+    int32_t n = repl_run_file_stderr(path, out, sizeof out, &rc);
+    unlink(path);
+    TEST_ASSERT_EQ_I(rc, 1);
+    TEST_ASSERT_TRUE(repl_esc_clean(out, (size_t)n));
+    TEST_ASSERT_NOT_NULL(strstr(out, "_\\033[31m.rfl:1:"));
+    const char* line = strstr(out, "(set f (fn [x] (do \"\\033[2J\\377\\001 caf\303\251 \346\227\245\" (+ x 'a))))");
+    TEST_ASSERT_NOT_NULL(line);
+    /* The marker row follows the source row; both begin with the same
+     * gutter, so the marker's offset is the failing call's. */
+    const char* row = line;
+    while (row > out && row[-1] != '\n') row--;
+    const char* mrow = strchr(line, '\n');
+    TEST_ASSERT_NOT_NULL(mrow);
+    mrow++;
+    const char* caret = strstr(mrow, "\xe2\x96\xb2");
+    TEST_ASSERT_NOT_NULL(caret);
+    /* Columns in cells: é and 日 are one and two cells, and their bytes
+     * are 2 and 3, so count the source row's prefix by cells. */
+    const char* call = strstr(line, "(+ x 'a)");
+    int cells = 0;
+    for (const char* c = row; c < call; ) {
+        unsigned char b = (unsigned char)*c;
+        size_t k = b < 0x80 ? 1 : b >= 0xF0 ? 4 : b >= 0xE0 ? 3 : 2;
+        cells += k == 3 && b == 0xE6 ? 2 : 1;   /* 日 is wide; the gutter's │ is not */
+        c += k;
+    }
+    int mcells = 0;
+    for (const char* c = mrow; c < caret; ) {
+        unsigned char b = (unsigned char)*c;
+        c += b < 0x80 ? 1 : b >= 0xF0 ? 4 : b >= 0xE0 ? 3 : 2;
+        mcells++;
+    }
+    TEST_ASSERT_FMT(cells == mcells, "marker at cell %d, the call at %d", mcells, cells);
+    PASS();
+}
+#endif
+
 /* Same trace path but driven through the piped REPL — eval_and_print
  * path's repl_print_result(stdout, ...) call sees the trace and
  * pretty-prints it to stdout (REPL semantics, errors don't kill the
@@ -3561,6 +3667,10 @@ const test_entry_t repl_entries[] = {
     { "repl/run_file/lazy_result",      test_repl_run_file_lazy_result,      repl_setup, repl_teardown },
     { "repl/run_file/profile_active",   test_repl_run_file_profile_active,   repl_setup, repl_teardown },
     { "repl/run_file/error_trace",      test_repl_run_file_error_with_trace, repl_setup, repl_teardown },
+#ifndef RAY_OS_WINDOWS
+    { "repl/error_line_escaped",        test_repl_error_line_escaped,        repl_setup, repl_teardown },
+    { "repl/report_escaped",            test_repl_report_escaped,            repl_setup, repl_teardown },
+#endif
     { "repl/run/piped/error_trace",     test_repl_run_piped_error_with_trace, repl_setup, repl_teardown },
 
     /* lifecycle */
