@@ -169,6 +169,7 @@ extern const test_entry_t progress_entries[];
 extern const test_entry_t shm_entries[];
 extern const test_entry_t rdma_entries[];
 extern const test_entry_t public_api_entries[];
+extern const test_entry_t ownership_entries[];
 extern const test_entry_t repl_entries[];
 extern const test_entry_t rowsel_entries[];
 extern const test_entry_t runtime_entries[];
@@ -243,6 +244,7 @@ static const test_entry_t* const compiled_groups[] = {
     pipe_entries,     platform_entries,
     pool_entries,     progress_entries, shm_entries,      rdma_entries,
     public_api_entries,
+    ownership_entries,
     repl_entries,     rowsel_entries,   runtime_entries,  sel_entries, select_merge_entries,
     sort_entries,     splay_entries,    srccheck_entries, builtin_names_entries, store_entries,    enc_entries,
     encfmt_entries,   encidx_entries,   encfloat_entries, encstr_entries, enconce_entries,   enccol_entries,
