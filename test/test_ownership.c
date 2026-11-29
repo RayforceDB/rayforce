@@ -240,13 +240,15 @@ static test_result_t test_own_fmt(void) {
     PASS();
 }
 
-/* ray_err_code's text is the caller's to copy before the next call. */
+/* ray_err_code's text is static (#1943): two answers held at once. */
 static test_result_t test_own_err_code(void) {
     ray_t* a = ray_error("type", NULL);
     ray_t* b = ray_error("domain", NULL);
     char kept[8];
     snprintf(kept, sizeof kept, "%s", ray_err_code(a));
+    const char* held = ray_err_code(a);
     TEST_ASSERT_TRUE(strcmp(ray_err_code(b), "domain") == 0);
+    TEST_ASSERT_TRUE(strcmp(held, "type") == 0);   /* not overwritten */
     TEST_ASSERT_TRUE(strcmp(kept, "type") == 0);
     TEST_ASSERT_TRUE(ray_err_code(RAY_NULL_OBJ) == NULL);
     /* an error given where a value is expected comes back as it is */

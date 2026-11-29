@@ -584,7 +584,7 @@ return ray_error("type", "expected I64, got F64");
 
 ### ray_err_code / ray_err_msg
 
-`ray_err_code(err)` is the error's code, NUL-terminated, or `NULL` when `err` is not an error. The text is in one thread-local buffer, which the next `ray_err_code` call on the same thread overwrites: copy it before asking for another error's code ([#1943](https://github.com/RayforceDB/rayforce/issues/1943)). `ray_err_msg(err)` is the message the error was raised with: NUL-terminated, owned by `err` and valid while `err` is. It is `NULL` when the error has none, when `err` is not an error, and for `RAY_OOM_OBJ`, the static error returned when there was no memory to make one.
+`ray_err_code(err)` is the error's code, NUL-terminated, or `NULL` when `err` is not an error. The text is static: one copy of each distinct code, never freed and valid for the life of the process, also after the error is freed and on any thread. Two answers can be held at once (`strcmp(ray_err_code(a), ray_err_code(b))` compares the two codes), and equal codes answer the same pointer. There is no limit on the number of distinct codes: a peer can send any over IPC, and each costs 32 to 64 bytes, kept for the process. Only when no memory is left to keep a new code does `ray_err_code` answer the static `"error"`. `ray_err_msg(err)` is the message the error was raised with: NUL-terminated, owned by `err` and valid while `err` is. It is `NULL` when the error has none, when `err` is not an error, and for `RAY_OOM_OBJ`, the static error returned when there was no memory to make one.
 
 ```c
 const char* ray_err_code(ray_t* err);

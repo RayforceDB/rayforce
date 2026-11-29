@@ -314,9 +314,12 @@ ray_t* ray_error(const char* code, const char* fmt, ...);   /* owned error */
 const char* ray_err_code_str(ray_err_t e);   /* static, NUL-terminated */
 ray_err_t ray_err_from_obj(ray_t* err);      /* borrows err */
 /* The error's code, NUL-terminated, or NULL when `err` is not an error.
- * Borrows err.  The text is in one thread-local buffer that the next
- * ray_err_code call on this thread overwrites (#1943): copy it before asking
- * for another error's code. */
+ * Borrows err.  The text is static: one copy per distinct code, never freed
+ * and valid for the life of the process, after the error is freed and on
+ * any thread; two answers can be held at once, and equal codes answer the
+ * same pointer.  There is no limit on the number of codes (a peer can send
+ * any over IPC; each costs 32 to 64 bytes, kept); only when no memory is
+ * left to keep a new code does it answer the static "error". */
 const char* ray_err_code(ray_t* err);
 /* The message `err` was raised with, NUL-terminated, owned by `err` and valid
  * while it is; NULL when it has none, when `err` is not an error, and for
