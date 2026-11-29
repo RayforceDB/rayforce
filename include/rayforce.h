@@ -754,7 +754,8 @@ ray_t* ray_sym_vec_new(uint8_t sym_width, int64_t capacity);  /* RAY_SYM with ad
 
 /* The growing writes: ray_vec_append, ray_vec_append_raw, ray_vec_set,
  * ray_vec_insert_at, ray_str_vec_append, ray_str_vec_set,
- * ray_str_vec_compact, ray_list_append, ray_list_set and ray_list_insert_at.
+ * ray_str_vec_insert_at, ray_str_vec_compact, ray_list_append,
+ * ray_list_set and ray_list_insert_at.
  *   On success they take the caller's reference to `vec` (or `list`) and
  *   answer an owned vector: the same block, or a copy or a grown block when
  *   it was shared or full.
@@ -774,7 +775,8 @@ ray_t* ray_sym_vec_new(uint8_t sym_width, int64_t capacity);  /* RAY_SYM with ad
  *       if (RAY_IS_ERR(v)) return v;
  * loses nothing.  They are ray_vec_append_take, ray_vec_append_raw_take,
  * ray_vec_insert_at_take, ray_str_vec_append_take, ray_str_vec_set_take,
- * ray_list_append_take and ray_list_insert_at_take; ray_table_add_col,
+ * ray_str_vec_insert_at_take, ray_list_append_take and
+ * ray_list_insert_at_take; ray_table_add_col,
  * ray_dict_upsert and ray_dict_remove consume their input the same way.
  *
  * A consuming write is right only where `v` holds the only live reference
@@ -828,8 +830,9 @@ ray_t* ray_str_vec_from_parts(const char* const* ptrs, const uint32_t* lens, con
  * for a non-STR vector or an index out of range. */
 const char* ray_str_vec_get(ray_t* vec, int64_t idx, size_t* out_len);
 ray_t* ray_str_vec_set(ray_t* vec, int64_t idx, const char* s, size_t len);   /* growing write; s copied */
-/* Not a growing write, unlike ray_vec_insert_at (#1942): borrows vec and
- * answers an owned new vector; the caller still releases vec. */
+/* Growing write (#1942), as ray_vec_insert_at: on success it takes vec
+ * (release the answer, not vec); on failure an owned error, vec untouched
+ * and still the caller's.  s copied.  It borrowed vec before. */
 ray_t* ray_str_vec_insert_at(ray_t* vec, int64_t idx, const char* s, size_t len);
 ray_t* ray_str_vec_compact(ray_t* vec);   /* growing write */
 
@@ -887,6 +890,11 @@ static inline ray_t* ray_str_vec_append_take(ray_t* v, const char* s, size_t len
 }
 static inline ray_t* ray_str_vec_set_take(ray_t* v, int64_t idx, const char* s, size_t len) {
     ray_t* r = ray_str_vec_set(v, idx, s, len);
+    if (RAY_TAKE_FAILED_(v, r)) ray_release(v);
+    return r ? r : ray_error("oom", NULL);
+}
+static inline ray_t* ray_str_vec_insert_at_take(ray_t* v, int64_t idx, const char* s, size_t len) {
+    ray_t* r = ray_str_vec_insert_at(v, idx, s, len);
     if (RAY_TAKE_FAILED_(v, r)) ray_release(v);
     return r ? r : ray_error("oom", NULL);
 }

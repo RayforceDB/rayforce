@@ -1531,6 +1531,12 @@ fail_range:
  *
  * Wraps (s, len) into a 1-element RAY_STR vector and delegates to
  * ray_vec_insert_vec_at, which handles pool merging via ray_vec_concat.
+ *
+ * A growing write, as ray_vec_insert_at and the other ray_str_vec_* writes
+ * (#1942): on success it takes the caller's reference to vec, released here
+ * once the new vector is made; on failure it answers an owned error and
+ * leaves vec untouched, the caller's.  It used to borrow vec, so a caller
+ * written as `v = ray_str_vec_insert_at(v, ...)` leaked the old vector.
  * -------------------------------------------------------------------------- */
 
 ray_t* ray_str_vec_insert_at(ray_t* vec, int64_t idx, const char* s, size_t len) {
@@ -1546,6 +1552,8 @@ ray_t* ray_str_vec_insert_at(ray_t* vec, int64_t idx, const char* s, size_t len)
 
     ray_t* result = ray_vec_insert_vec_at(vec, idx, tmp2);
     ray_release(tmp2);
+    if (!result) return ray_error("oom", NULL);   /* vec untouched */
+    if (!RAY_IS_ERR(result) && result != vec) ray_release(vec);   /* taken */
     return result;
 }
 

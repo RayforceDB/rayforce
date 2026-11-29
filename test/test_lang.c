@@ -17161,11 +17161,58 @@ static test_result_t test_env_set_same_value_rayfall(void) {
     PASS();
 }
 
+/* insert into a STR vector reaches ray_str_vec_insert_at, a growing write
+ * since #1942: the query takes the vector it inserts into and must not
+ * release it again.  A functional insert into a bound vector leaves the
+ * binding's vector as it was, with its one reference; an in-place insert
+ * replaces it.  Releasing the vector after the call, as the query did when
+ * the write borrowed, freed the binding's vector. */
+static bool insq_is(ray_t* v, int64_t i, const char* want) {
+    size_t n = 0;
+    const char* p = ray_str_vec_get(v, i, &n);
+    return p && n == strlen(want) && memcmp(p, want, n) == 0;
+}
+static test_result_t test_insert_str_vec_takes(void) {
+    int64_t name = ray_sym_intern("insq_v", 6);
+    ray_t* r = ray_eval_str("(set insq_v (as 'STR (list \"aa\" \"a pooled string past twelve\")))");
+    TEST_ASSERT_FALSE(RAY_IS_ERR(r));
+    ray_release(r);
+    ray_t* v = ray_env_get(name);
+    TEST_ASSERT_EQ_I(v->rc, 1);
+
+    /* functional: a new vector answered, the bound one untouched */
+    r = ray_eval_str("(insert insq_v 1 \"inserted long string value\")");
+    TEST_ASSERT_FALSE(RAY_IS_ERR(r));
+    TEST_ASSERT_EQ_I(r->type, RAY_STR);
+    TEST_ASSERT_EQ_I(r->len, 3);
+    TEST_ASSERT_TRUE(insq_is(r, 1, "inserted long string value"));
+    ray_release(r);
+    TEST_ASSERT_TRUE(ray_env_get(name) == v);
+    TEST_ASSERT_EQ_I(v->rc, 1);
+    TEST_ASSERT_EQ_I(v->len, 2);
+    TEST_ASSERT_TRUE(insq_is(v, 1, "a pooled string past twelve"));
+
+    /* in place: the binding replaced by the new vector, read again */
+    r = ray_eval_str("(insert 'insq_v 0 \"front string long enough\")");
+    TEST_ASSERT_FALSE(RAY_IS_ERR(r));
+    ray_release(r);
+    ray_t* w = ray_env_get(name);
+    TEST_ASSERT_EQ_I(w->rc, 1);
+    TEST_ASSERT_EQ_I(w->len, 3);
+    TEST_ASSERT_TRUE(insq_is(w, 0, "front string long enough"));
+    TEST_ASSERT_TRUE(insq_is(w, 2, "a pooled string past twelve"));
+    r = ray_eval_str("(count insq_v)");
+    TEST_ASSERT_EQ_I(r->i64, 3);
+    ray_release(r);
+    PASS();
+}
+
 const test_entry_t lang_entries[] = {
     { "lang/env/set_same_value", test_env_set_same_value, lang_setup, lang_teardown },
     { "lang/env/set_local_same_value", test_env_set_local_same_value, lang_setup, lang_teardown },
     { "lang/env/set_same_value_rayfall", test_env_set_same_value_rayfall, lang_setup, lang_teardown },
     { "lang/raise/same_value", test_raise_same_value, lang_setup, lang_teardown },
+    { "lang/query/insert_str_vec_takes", test_insert_str_vec_takes, lang_setup, lang_teardown },
     { "lang/query/group_wide_null_masks", test_group_wide_null_masks, lang_setup, lang_teardown },
     { "lang/callprof/error_unwinds", test_callprof_error_unwinds, lang_setup, lang_teardown },
     { "lang/query/like_pattern_probe_leaves_no_trace", test_like_pattern_probe_leaves_no_trace, lang_setup, lang_teardown },

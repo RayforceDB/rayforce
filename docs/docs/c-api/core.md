@@ -19,7 +19,7 @@ Use `ray_table_col` / `ray_table_col_idx` to obtain an owned `RAY_ERROR` on a fa
 
 Every value is a reference-counted `ray_t`. `include/rayforce.h` states, next to each function, who releases what; where a function's comment says nothing, these rules hold:
 
-- **Arguments are borrowed.** The function neither keeps nor releases the caller's reference. A function that stores the value (a list item, a table column, an environment binding) takes a reference of its own, so the caller still releases its own. An argument marked *consumes* is taken: the caller does not use or release it afterwards. The growing writes take theirs on success only, and leave it untouched on failure: `ray_vec_append`, `ray_vec_append_raw`, `ray_vec_set`, `ray_vec_insert_at`, `ray_str_vec_append`, `ray_str_vec_set`, `ray_str_vec_compact`, `ray_list_append`, `ray_list_set` and `ray_list_insert_at`. Release their answer, not the input, and keep the input until the answer is checked.
+- **Arguments are borrowed.** The function neither keeps nor releases the caller's reference. A function that stores the value (a list item, a table column, an environment binding) takes a reference of its own, so the caller still releases its own. An argument marked *consumes* is taken: the caller does not use or release it afterwards. The growing writes take theirs on success only, and leave it untouched on failure: `ray_vec_append`, `ray_vec_append_raw`, `ray_vec_set`, `ray_vec_insert_at`, `ray_str_vec_append`, `ray_str_vec_set`, `ray_str_vec_insert_at`, `ray_str_vec_compact`, `ray_list_append`, `ray_list_set` and `ray_list_insert_at`. Release their answer, not the input, and keep the input until the answer is checked.
 - **Results are owned.** The caller holds one reference and ends it with `ray_release`. A result marked *borrowed* points into a value the caller already holds, or into process state. It is not released, and it is valid while what it points into lives and is not changed; `ray_retain` keeps it longer. Each such comment says what it points into.
 - **Errors are owned and freed with `ray_error_free`.** `ray_release` is a no-op on an error. `RAY_OOM_OBJ`, the error made when there is no memory for one, needs no freeing, and `ray_error_free` ignores it. Given an error where they expect a value, the writes and the functions that answer an owned value built from their argument (`ray_vec_slice`, `ray_vec_concat`, the inserts, `ray_table_add_col`, `ray_dict_new`, `ray_dict_upsert`, `ray_dict_remove`) answer that same error, not a copy: free it once. The getters (`ray_vec_get`, `ray_list_get`, `ray_table_col`, `ray_table_get_col`, `ray_table_schema`, `ray_dict_keys`, `ray_dict_vals`, `ray_dict_get`) answer `NULL`. In every case the caller still frees its own error once. Three treat it otherwise, as their comments say:
     - `ray_table_validate_rectangular` answers a new error with the input's code, so both are freed;
@@ -433,7 +433,18 @@ if (s) printf("%.*s\n", (int)len, s);
 
 Replaces the string at index `idx`. Uses COW if the vector is shared, and has the growing writes' contract (the vector taken on success, untouched on failure). The old pool data is not reclaimed immediately; use `ray_str_vec_compact()` to reclaim unused pool space.
 
-`ray_str_vec_insert_at` is not a growing write, unlike `ray_vec_insert_at`: it borrows the vector and answers an owned new one, so the caller still releases the input ([#1942](https://github.com/RayforceDB/rayforce/issues/1942)).
+### ray_str_vec_insert_at
+
+Inserts a string at index `idx` (in `[0, len]`), copied from `s`. A growing write, like `ray_vec_insert_at`: on success it takes the caller's vector and answers the new one, so release the answer and not the input. On a failure (a vector that is not RAY_STR, an index out of range, no memory) it answers an owned error and leaves the vector untouched and still the caller's. `ray_str_vec_insert_at_take` releases it on a failure instead.
+
+Until [#1942](https://github.com/RayforceDB/rayforce/issues/1942) it borrowed the vector. A caller that released the vector itself after the call must stop: that release is now a stale one.
+
+```c
+ray_t* ray_str_vec_insert_at(ray_t* vec, int64_t idx, const char* s, size_t len);
+
+v = ray_str_vec_insert_at_take(v, 0, "front", 5);
+if (RAY_IS_ERR(v)) return v;
+```
 
 ```c
 ray_t* ray_str_vec_set(ray_t* vec, int64_t idx, const char* s, size_t len);
