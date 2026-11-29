@@ -990,10 +990,13 @@ int64_t ray_sym_find(const char* str, size_t len) {
  * ray_sym_str
  * -------------------------------------------------------------------------- */
 
-/* Returned pointer is valid only while no concurrent ray_sym_intern occurs.
- * Safe during read-only execution phase (after all interning is complete).
- * Caller must not store the pointer across sym table mutations (ht_grow
- * or strings realloc). */
+/* The table's own string atom, borrowed (include/rayforce.h): it lives in
+ * the table's arena, so ray_release is a no-op on it and the caller releases
+ * nothing.  It stays valid until ray_sym_destroy: interning grows the hash
+ * table and reallocates the strings array, but arena chunks never move, so
+ * the atom itself survives every later intern, on any thread (the lookup
+ * takes the lock).  What a concurrent intern can move is the array that
+ * ray_sym_strings_borrow hands out. */
 ray_t* ray_sym_str(int64_t id) {
     if (!atomic_load_explicit(&g_sym_inited, memory_order_acquire)) return NULL;
 
