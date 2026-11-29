@@ -1564,7 +1564,7 @@ static ray_t* ipc_accept(ray_poll_t* poll, ray_selector_t* sel)
     cd->phase = RAY_IPC_PHASE_HANDSHAKE;
     cd->listener_id = sel->id;
     cd->opened_ns = ray_timestamp_now_ns();
-    cd->auth_required = (poll->auth_secret[0] != '\0');
+    cd->auth_required = ray_poll_auth_required(poll);
     cd->restricted    = poll->restricted;
     cd->compress_threshold = ray_ipc_link_threshold(new_fd);
 
@@ -2905,6 +2905,20 @@ static int64_t connect_fail_code(int err) {
     return RAY_IPC_ERR_SOCKET;
 }
 
+/* A failed read or write of the handshake (the greeting, the credentials,
+ * the auth result).  The server closing the connection there, an end of
+ * stream or a reset, is RAY_IPC_ERR_HANDSHAKE with errno ECONNRESET: the
+ * handshake was cut short, which is neither a refused connection nor a
+ * rejected login.  Everything else as connect_fail_code (a stall is
+ * RAY_IPC_ERR_TIMEOUT). */
+static int64_t handshake_fail_code(int err) {
+    if (err == ECONNRESET || err == EPIPE) {
+        errno = ECONNRESET;
+        return RAY_IPC_ERR_HANDSHAKE;
+    }
+    return connect_fail_code(err);
+}
+
 int64_t ray_ipc_connect(const char* host, uint16_t port,
                          const char* user, const char* password,
                          int timeout_ms)
@@ -2953,14 +2967,14 @@ int64_t ray_ipc_connect_with(const char* host, uint16_t port,
     if (ray_sock_send(fd, hs, 2) < 0) {
         int e = errno;                  /* close() may clobber it */
         ray_sock_close(fd);
-        return connect_fail_code(e);
+        return handshake_fail_code(e);
     }
 
     uint8_t resp[2];
     if (recv_full(fd, resp, 2) < 0) {
         int e = errno;
         ray_sock_close(fd);
-        return connect_fail_code(e);
+        return handshake_fail_code(e);
     }
 
     /* Refuse a peer that speaks a different wire version.  This gives
@@ -2989,7 +3003,10 @@ int64_t ray_ipc_connect_with(const char* host, uint16_t port,
             cred_len = snprintf(cred, sizeof(cred), "%s:%s", user, password);
         else
             cred_len = snprintf(cred, sizeof(cred), ":%s", password);
-        if (cred_len < 0 || cred_len >= (int)sizeof(cred)) {
+        /* One length byte carries the credentials and their NUL: 254
+         * bytes at most.  (255 passed this check before and wrapped the
+         * length byte to 0, #1947.) */
+        if (cred_len < 0 || cred_len > 254) {
             ray_sock_close(fd);
             return RAY_IPC_ERR_CREDENTIALS;
         }
@@ -2999,15 +3016,23 @@ int64_t ray_ipc_connect_with(const char* host, uint16_t port,
             ray_sock_send(fd, cred, cred_len) < 0) {
             int e = errno;
             ray_sock_close(fd);
-            return connect_fail_code(e);
+            return handshake_fail_code(e);
         }
+        /* A rejection is the byte 0x01 (ipc_read_creds).  No byte at all
+         * is no answer: a stall (timeout) or a close (handshake). */
         uint8_t auth_result;
-        if (recv_full(fd, &auth_result, 1) < 0 || auth_result != 0x00) {
+        if (recv_full(fd, &auth_result, 1) < 0) {
+            int e = errno;
+            ray_sock_close(fd);
+            return handshake_fail_code(e);
+        }
+        if (auth_result != 0x00) {
             ray_sock_close(fd);
             return RAY_IPC_ERR_AUTH_FAILED;
         }
     } else if (resp[1] != 0x00) {
         ray_sock_close(fd);
+        errno = 0;                      /* not a close: an unexpected byte */
         return RAY_IPC_ERR_HANDSHAKE;   /* an auth byte this client does not know */
     }
 

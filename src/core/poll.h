@@ -182,6 +182,8 @@ struct ray_poll {
     uint32_t         n_live;   /* registered selectors right now */
     uint32_t         sel_cap;
     char             auth_secret[256]; /* password from -u/-U, empty = no auth */
+    bool             auth_unmatchable; /* a password past RAY_POLL_PASSWORD_MAX was set:
+                                        * every login is refused (fails closed) */
     bool             restricted;       /* true if -U (read-only IPC mode) */
     void*            timers;           /* opaque ray_timers_t*; lazily allocated */
     void*            mcast;            /* opaque ray_mcast_t*; lazily allocated */
@@ -204,6 +206,9 @@ void            ray_poll_destroy(ray_poll_t* poll);
 void            ray_poll_set_restricted(ray_poll_t* poll, bool restricted);
 void            ray_poll_auth_set(ray_poll_t* poll, const char* password, bool restricted);
 bool            ray_poll_auth_check(const ray_poll_t* poll, const uint8_t* credentials, size_t len);
+/* Whether a login is asked for: a password is set (or one too long to
+ * match, which refuses every login). */
+bool            ray_poll_auth_required(const ray_poll_t* poll);
 bool            ray_poll_auth_restricted(const ray_poll_t* poll);
 int64_t         ray_poll_register(ray_poll_t* poll, ray_poll_reg_t* reg);
 void            ray_poll_deregister(ray_poll_t* poll, int64_t id);

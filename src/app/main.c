@@ -235,8 +235,17 @@ int main(int argc, char** argv) {
         }
         else if (strcmp(argv[i], "-u") == 0 || strcmp(argv[i], "-U") == 0) {
             auth_restricted = (argv[i][1] == 'U');
-            auth_pw = flag_value(argc, argv, &i, argv[i]);
+            const char* flag = argv[i];
+            auth_pw = flag_value(argc, argv, &i, flag);
             if (!auth_pw) { ray_runtime_destroy(rt); return 2; }
+            /* No client can send a longer one, and the server never
+             * matches a prefix of it (#1947): refuse it here. */
+            if (strlen(auth_pw) > RAY_POLL_PASSWORD_MAX) {
+                ray_esc_fprintf(stderr, "error: %s password is %zu bytes, at most %d\n",
+                                flag, strlen(auth_pw), RAY_POLL_PASSWORD_MAX);
+                ray_runtime_destroy(rt);
+                return 2;
+            }
         }
         else if (strcmp(argv[i], "-l") == 0 || strcmp(argv[i], "-L") == 0) {
             log_mode = (argv[i][1] == 'L') ? RAY_JOURNAL_SYNC : RAY_JOURNAL_ASYNC;

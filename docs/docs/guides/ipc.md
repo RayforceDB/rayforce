@@ -202,7 +202,7 @@ Clients must supply the password when connecting:
 (set h (.ipc.open "127.0.0.1:5000:user:secretpass"))
 ```
 
-The connection string format is `host:port:user:password`. The username is transmitted but not validated on the server — only the password is checked.
+The connection string format is `host:port:user:password`. The username is transmitted but not validated on the server — only the password is checked. The user ends at its `:` and cannot contain one; the password is everything after it, `:` included, so `"127.0.0.1:5000:admin:p:w"` sends the password `p:w`. Any other punctuation (`@`, `!`) stays as written in either. Each of the user and the password is at most 127 bytes in `.ipc.open`, and the two together, as `user:password`, at most 254 bytes (so a 127-byte user with a 127-byte password is refused: `credentials too long`); a server's password is at most 253 bytes (`-u` and `-U` refuse a longer one at startup), the most the handshake carries.
 
 ### Read-Only Mode
 
@@ -323,7 +323,7 @@ If the server is not running or the port is wrong, `.ipc.open` returns an error:
 ;; => error: io: connection refused: 127.0.0.1:9999
 ```
 
-Each other way a connect can fail has its own message: `connection timed out` (no answer within the timeout), `wire version mismatch`, `handshake failed`, `transport ... unavailable`, `connect failed: <reason>` for any other socket error, and, in a program that embeds Rayforce and has not attached an event loop, `no event loop to connect to HOST:PORT from: attach a poll with ray_poll_create and ray_runtime_set_poll before connecting` (see [C API](#9-c-api)).
+Each other way a connect can fail has its own message: `connection timed out` (no answer within the timeout, the answer to a login included), `wire version mismatch`, `handshake failed: the server closed the connection` (it closed before the handshake finished) or `handshake failed: unexpected reply`, `transport ... unavailable`, `connect failed: <reason>` for any other socket error, and, in a program that embeds Rayforce and has not attached an event loop, `no event loop to connect to HOST:PORT from: attach a poll with ray_poll_create and ray_runtime_set_poll before connecting` (see [C API](#9-c-api)).
 
 ### Authentication Errors
 

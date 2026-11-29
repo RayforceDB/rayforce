@@ -66,7 +66,7 @@ Across hosts the link was the limit and the transport removes it; on one host lo
 
 ## Authentication
 
-The `-u` and `-U` flags enable password authentication for IPC connections. Clients must provide valid credentials during the handshake or the connection is rejected.
+The `-u` and `-U` flags enable password authentication for IPC connections. Clients must provide valid credentials during the handshake or the connection is rejected. The password is at most 253 bytes (`RAY_POLL_PASSWORD_MAX`), the most a client's handshake carries: the server refuses to start with a longer one rather than check a prefix of it, and it compares the whole password a client sends, its length included, in constant time over a fixed 256-byte buffer: only the exact password matches (one trailing NUL, as a client sends, is ignored; more bytes after it, NULs included, are not). A password may contain `:`; the client's user may not, since the credentials are split at their first `:`.
 
 ### -u (password required)
 

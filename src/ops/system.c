@@ -2111,13 +2111,15 @@ ray_t* ray_hopen_fn(ray_t** args, int64_t n) {
     const char* s = ray_str_ptr(x);
     size_t slen = ray_str_len(x);
 
-    /* Split on colons */
+    /* Split on colons: host, port and user end at the next ':', and the
+     * password is the rest of the string, colons and all (#1947).  A user
+     * holds no ':' (the server splits the credentials at the first one). */
     const char* parts[4] = {0};
     size_t part_lens[4] = {0};
     int n_parts = 0;
     const char* start = s;
     for (size_t i = 0; i <= slen && n_parts < 4; i++) {
-        if (i == slen || s[i] == ':') {
+        if (i == slen || (s[i] == ':' && n_parts < 3)) {
             parts[n_parts] = start;
             part_lens[n_parts] = (size_t)(&s[i] - start);
             n_parts++;
@@ -2187,9 +2189,13 @@ ray_t* ray_hopen_fn(ray_t** args, int64_t n) {
         return ray_error("io", "no event loop to connect to %s:%d from: attach a poll with "
                          "ray_poll_create and ray_runtime_set_poll before connecting", host, port);
     case RAY_IPC_ERR_HANDSHAKE:
+        /* errno says which: ECONNRESET when the server closed the
+         * connection during the handshake, else an unexpected reply. */
+        if (errno == ECONNRESET)
+            return ray_error("io", "handshake failed: the server closed the connection: %s:%d", host, port);
         return ray_error("io", "handshake failed: unexpected reply from %s:%d", host, port);
     case RAY_IPC_ERR_CREDENTIALS:
-        return ray_error("domain", "credentials too long for %s:%d (255 bytes at most)", host, port);
+        return ray_error("domain", "credentials too long for %s:%d: user:password is at most 254 bytes", host, port);
     case RAY_IPC_ERR_RESOURCES:
         return ray_error("io", "connect failed: out of memory or connection slots: %s:%d", host, port);
     case RAY_IPC_ERR_UPGRADE:
