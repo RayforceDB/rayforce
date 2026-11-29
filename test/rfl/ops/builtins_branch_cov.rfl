@@ -754,11 +754,12 @@
 ;; I32 vec (lines 3089-3093)
 (within [1i 5i 10i] [3i 7i]) -- [false true false]
 
-;; Error: unsupported type (lines 3094-3096)
-(within [true false true] [false true]) !- type
+;; Other types and atoms: the comparisons' answer (#1931)
+(within [true false true] [false true]) -- [true true true]
+(within 42 [1 10]) -- false
 
-;; Error: wrong input (line 3072)
-(within 42 [1 10]) !- type
+;; Error: a pair the comparisons reject
+(within [2026.01.05] [1 10]) !- type
 
 ;; ═════════════════════════════════════════════════════════════════════
 ;; 21. ray_type_fn — type queries (lines 1711-1716)

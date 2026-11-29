@@ -1,0 +1,64 @@
+;; (within x [lo hi]) is (and (>= x lo) (<= x hi)) on every route (#1931):
+;; every pair of types the comparisons accept answers as they answer it
+;; (mixed widths, an integer against a float, a DATE against a TIMESTAMP, a
+;; TIMESPAN), a null ranks as they rank it, a reversed range holds nothing,
+;; and a pair they reject raises their error, outside a query and in one.
+(set code (fn [e] (at e 'code)))
+(set V (list [false true true false true false] (as 'U8 [0 1 2 3 4 255]) [-1h 1h 2h 3h 4h 0Nh] [-1i 1i 2i 3i 4i 0Ni] [-1 1 2 3 4 0Nl] (as 'F32 [-1.0 1.0 2.5 3.0 4.0 0Nf]) [-1.0 1.0 2.5 3.0 4.0 0Nf] [2026.01.04 2026.01.05 2026.01.06 2026.01.07 2026.01.08 0Nd] [2026.01.04D00:00:00.000 2026.01.05D12:00:00.000 2026.01.06D00:00:00.000 2026.01.07D00:00:00.000 2026.01.08D00:00:00.000 0Np] [00:00:01.000 01:00:00.000 02:00:00.000 03:00:00.000 04:00:00.000 0Nt] (as 'TIMESPAN [1000000000 3600000000000 7200000000000 10800000000000 14400000000000 0Nl])))
+;; each range type forward, reversed, and with a null lo, a null hi or both
+(set B (list (list false true) (list 0x02 0x03) (list 2h 3h 0Nh) (list 2i 3i 0Ni) (list 2 3 0Nl) (list (as 'F32 2.0) (as 'F32 3.0) (as 'F32 0Nf)) (list 2.0 3.0 0Nf) (list 2026.01.05 2026.01.07 0Nd) (list 2026.01.05D12:00:00.000 2026.01.07D00:00:00.000 0Np) (list 01:00:00.000 03:00:00.000 0Nt) (list (as 'TIMESPAN 3600000000000) (as 'TIMESPAN 10800000000000) (as 'TIMESPAN 0Nl))))
+(set rng (fn [a b] (concat (enlist a) (enlist b))))
+(set forms (fn [x] (if (== (count x) 2) (list (rng (at x 0) (at x 1)) (rng (at x 1) (at x 0))) (list (rng (at x 0) (at x 1)) (rng (at x 1) (at x 0)) (rng (at x 2) (at x 1)) (rng (at x 0) (at x 2)) (rng (at x 2) (at x 2))))))
+(set R (raze (map forms B)))
+(count R) -- 49
+(set pair (fn [v r] (try (and (>= v (at r 0)) (<= v (at r 1))) code)))
+(set eager (fn [v r] (try (within v r) code)))
+(set ids (fn [b] (if (== (type b) 'sym) b (where b))))
+(set planned (fn [v r] (try (at (select {from: (table [id x] (list (til 6) v)) where: (within x r)}) 'id) code)))
+(set out (fn [v r] (try (at (select {w: (within x r) from: (table [x] (list v))}) 'w) code)))
+;; outside a query, on each vector and on its first element
+(sum (raze (map (fn [v] (map (fn [r] (if (identical (eager v r) (pair v r)) 0 1)) R)) V))) -- 0
+(sum (raze (map (fn [v] (map (fn [r] (if (identical (eager (at v 1) r) (pair (at v 1) r)) 0 1)) R)) V))) -- 0
+;; in a query, a range bound to a lambda's argument, in where: and an output
+(sum (raze (map (fn [v] (map (fn [r] (if (identical (planned v r) (ids (pair v r))) 0 1)) R)) V))) -- 0
+(sum (raze (map (fn [v] (map (fn [r] (if (identical (out v r) (pair v r)) 0 1)) R)) V))) -- 0
+;; ranges of another type than the values: read as the comparisons read them
+(within [1 2 3] [2h 3h]) -- [false true true]
+(within [1 2 3] [2i 3i]) -- [false true true]
+(within [1.0 2.0 3.0] [2 3]) -- [false true true]
+(within [1 2 3] [2.0 3.0]) -- [false true true]
+(within [1 2 3] [1.5 2.5]) -- [false true false]
+(within [2026.01.05 2026.01.06 2026.01.07] [2026.01.06D00:00:00.000 2026.01.07D00:00:00.000]) -- [false true true]
+(within [2026.01.05D00:00:00.000 2026.01.06D00:00:00.000 2026.01.06D12:00:00.000] [2026.01.06 2026.01.07]) -- [false true true]
+;; values the eager within refused: I16, U8, F32, TIMESTAMP, TIMESPAN, an atom
+(within (as 'I16 [1 2 3]) [2h 3h]) -- [false true true]
+(within (as 'U8 [1 2 3]) [2 3]) -- [false true true]
+(within (as 'F32 [1.0 2.5 3.5]) [2.0 3.0]) -- [false true false]
+(within [2026.01.05D00:00:00.000 2026.01.06D00:00:00.000] [2026.01.05D12:00:00.000 2026.01.06D00:00:00.000]) -- [false true]
+(within (as 'TIMESPAN [1 2 3]) (as 'TIMESPAN [2 3])) -- [false true true]
+(within 2h [2h 3h]) -- true
+(within 2026.01.06D00:00:00.000 [2026.01.05D12:00:00.000 2026.01.07D00:00:00.000]) -- true
+(within 4 [2 3]) -- false
+(within [1 2 3] (list 2 3.0)) -- [false true true]
+;; nulls rank below every value; a reversed range holds nothing
+(within [0Nl 1 5] [0Nl 3]) -- [true true false]
+(within [0Nl 1 5] [1 0Nl]) -- [false false false]
+(within [0Nf 1.0 5.0] [0Nf 3.0]) -- [true true false]
+(within [0Nf 1.0 5.0] [1.0 3.0]) -- [false true false]
+(within [1 2 3] [3 1]) -- [false false false]
+(within [1.0 2.0 3.0] [3 1]) -- [false false false]
+;; a pair the comparisons reject raises their error, in a query too
+(within [2026.01.05] [1 2]) !- type
+(within [1 2] [2026.01.05 2026.01.06]) !- type
+(within [2026.01.05] (as 'TIMESPAN [1 2])) !- type
+(set T (table [id j h d p s] (list (til 3) [1 2 3] (as 'I16 [1 2 3]) [2026.01.05 2026.01.06 2026.01.07] [2026.01.05D00:00:00.000 2026.01.06D00:00:00.000 2026.01.07D00:00:00.000] (as 'TIMESPAN [1 2 3]))))
+(at (select {from: T where: (within j [2h 3h])}) 'id) -- [1 2]
+(at (select {from: T where: (within h [2 3])}) 'id) -- [1 2]
+(at (select {from: T where: (within d [2026.01.06D00:00:00.000 2026.01.07D00:00:00.000])}) 'id) -- [1 2]
+(at (select {from: T where: (within p [2026.01.06 2026.01.07])}) 'id) -- [1 2]
+(at (select {from: T where: (within s (as 'TIMESPAN [2 3]))}) 'id) -- [1 2]
+(at (select {from: T where: (within j [3 1])}) 'id) -- []
+(at (select {w: (within j [1.5 2.5]) from: T}) 'w) -- [false true false]
+(select {from: T where: (within d [1 2])}) !- type
+(select {from: T where: (within j [2026.01.05 2026.01.06])}) !- type
+(select {w: (within d [1 2]) from: T}) !- type

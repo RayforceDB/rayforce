@@ -188,10 +188,11 @@
 (identical (ids (select {from: P where: (and (>= ts (as 'TIMESTAMP 820962000000000000)) (< ts (as 'DATE 2026.01.07)) (!= h (as 'I16 0Nl)))})) (at (at F 'id) (where (and (>= (at F 'ts) (as 'TIMESTAMP 820962000000000000)) (< (at F 'ts) (as 'DATE 2026.01.07)) (!= (at F 'h) (as 'I16 0Nl)))))) -- true
 (identical (ids (select {from: P where: (or (< d (as 'DATE 9480)) (> j (as 'I64 15.5)))})) (at (at F 'id) (where (or (< (at F 'd) (as 'DATE 9480)) (> (at F 'j) (as 'I64 15.5)))))) -- true
 ;; an in set and a within range are left as written: the answers they gave
+;; (a within range is the comparison pair since #1931)
 (ids (select {from: F where: (in h (as 'I16 -1000))})) -- [19]
-(select {from: F where: (within ts (as 'TIMESTAMP [820962000000000000 820972800000000000]))}) !- type
+(ids (select {from: F where: (within ts (as 'TIMESTAMP [820962000000000000 820972800000000000]))})) -- [17 18 19 20]
 (ids (select {from: P where: (in h (as 'I16 -1000))})) -- [19]
-(select {from: P where: (within ts (as 'TIMESTAMP [820962000000000000 820972800000000000]))}) !- type
+(ids (select {from: P where: (within ts (as 'TIMESTAMP [820962000000000000 820972800000000000]))})) -- [17 18 19 20]
 ;; the cast is the builtin the head holds, not its spelling: an alias of as
 ;; is the cast; a parameter named as holding a lambda, and a column named as,
 ;; are left as written, and answer as the evaluator does

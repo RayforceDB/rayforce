@@ -266,7 +266,7 @@ Every builtin registered in `src/` in this checkout, by arity, with its one-line
 | `union` | Set union: distinct elements of the left operand, then those of the right it lacks, in order of first appearance |
 | `union-all` | Concatenate two tables (all rows, no dedup). A parted operand (`.db.parted.get`) is read into memory first: the result is a plain table, and the partition key becomes a column |
 | `wavg` | Weighted average, `wsum / sum(weights)`; null for zero total weight |
-| `within` | Check which elements fall within an inclusive `[lo hi]` range |
+| `within` | Check which elements fall within an inclusive `[lo hi]` range: `(and (>= x lo) (<= x hi))`, for every pair of types the comparisons accept, nulls ranked as they rank them |
 | `write` | Write a string to a file |
 | `write-bytes` | Write a `U8` byte vector to a file |
 | `wsum` | Weighted sum, `sum(weights * values)`, skipping null pairs |
@@ -483,7 +483,7 @@ All comparison operators are **atomic** and return boolean results.
 | `<=` | binary | atomic | Less than or equal | `(<= 3 5)` → `true` |
 | `==` | binary | atomic | Equal | `(== 3 3)` → `true` |
 | `!=` | binary | atomic | Not equal | `(!= 3 4)` → `true` |
-| `within` | binary | — | Check which elements fall within an inclusive `[lo hi]` range | `(within [1 5 10] [3 7])` → `[false true false]` |
+| `within` | binary | — | Check which elements fall within an inclusive `[lo hi]` range: `(and (>= x lo) (<= x hi))`, for every pair of types the comparisons accept, nulls ranked as they rank them | `(within [1 5 10] [3 7])` → `[false true false]` |
 | `identical` | binary | — | Whole-value equality: same type, shape and contents; returns one boolean | `(identical [1 2] [1 2])` → `true` |
 
 ```lisp

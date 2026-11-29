@@ -364,12 +364,22 @@ Greater than or equal.
 (>= 5 5)  ; true
 ```
 
-### `(within vec [lo hi])`
+### `(within x [lo hi])`
 
-Check if each element of a vector is within a range (inclusive). The second argument is a 2-element vector `[lo hi]`.
+Check whether each element of `x` (or `x` itself, an atom) lies in the inclusive range `[lo hi]`. The range is a two-element vector or list. `within` is `(and (>= x lo) (<= x hi))`, in a query and outside one. So it accepts every pair of types `>=` and `<=` accept and answers as they do:
+
+- mixed widths, and an integer against a float;
+- a `DATE` against a `TIMESTAMP` range, and a `TIMESPAN`;
+- a null ranks below every value;
+- a reversed range (`lo` above `hi`) holds nothing.
+
+A pair the comparisons reject, such as a `DATE` against an integer range, raises their `type` error.
 
 ```lisp
 (within [1 5 9] [3 7])  ; [false true false]
+(within [1 2 3] [2h 3h])  ; [false true true]
+(within 2.5 [2 3])  ; true
+(within [2026.01.05 2026.01.06] [2026.01.06D00:00:00.000 2026.01.07D00:00:00.000])  ; [false true]
 ```
 
 ## Logic

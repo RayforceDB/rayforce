@@ -3311,6 +3311,22 @@ static ray_op_t* compile_expr_dag_node(ray_graph_t* g, ray_t* expr) {
                 hi_id = hi->id;
             }
 
+            /* The two comparisons take the operand rule `>=` and `<=` take
+             * (dag_cmp_operands_ok): a pair they reject is rejected here
+             * with their error, as the evaluator's within does (#1931),
+             * rather than compared by stored value (a DATE's day count
+             * against an integer). */
+            {
+                ray_op_t* cn = &g->nodes[col_id];
+                int8_t cvt = dag_operand_type(g, cn);
+                if (!dag_cmp_operands_ok(g, ">=", 2, cn, &g->nodes[lo_id], cvt,
+                                         dag_operand_type(g, &g->nodes[lo_id]),
+                                         g->if_arm_depth > 0) ||
+                    !dag_cmp_operands_ok(g, "<=", 2, &g->nodes[col_id], &g->nodes[hi_id], cvt,
+                                         dag_operand_type(g, &g->nodes[hi_id]),
+                                         g->if_arm_depth > 0))
+                    return NULL;
+            }
             /* Build (and (>= col lo) (<= col hi)).  Snapshot IDs and
              * re-resolve after each graph alloc — the node array may
              * realloc between constructor calls. */
