@@ -18950,6 +18950,7 @@ enum {
     SELECT_NO_PRUNE            = 16,  /* read every partition: the rows feed a by: key
                                        * with an effect (#1661) */
     SELECT_HEADS_NAMED         = 32,  /* computed call heads named (#1815) */
+    SELECT_CAST_BOUNDS_FOLDED  = 64,  /* cast bounds of where: folded (#1745) */
 };
 static ray_t* ray_select_impl(ray_t** args, int64_t n, unsigned plan);
 ray_t* ray_update(ray_t** args, int64_t n);
@@ -29460,6 +29461,149 @@ static bool select_by_text_key(ray_t* by_expr, ray_t* tbl) {
     return false;
 }
 
+/* ── Cast-of-a-literal bounds in a where: (#1745) ────────────────────────────
+ *
+ * A where: comparison whose bound is a cast of a literal, (> ts (as 'TIMESTAMP
+ * n)), compares a column with the one atom the cast denotes, as the typed
+ * literal does, but the query compiler has no DAG node for a temporal cast,
+ * so the where: was evaluated as one eager mask: partitions were pruned
+ * (#1743) but no chunk inside them skipped.  The where: is rewritten once,
+ * after from: is evaluated, with each such bound replaced by that atom, so
+ * every route (the partition mask, the scan gate, the filter's statistics
+ * and index routes) reads it as the typed literal.
+ *
+ * Only a comparison's bound (==, !=, <, <=, >, >=, either side), under
+ * canonical and/or.  An `in` set is left as written, as it is for the
+ * partition mask: an `in` of a narrow typed atom answers differently from
+ * the cast's.  So is a `within` range: the evaluator's `within` refuses
+ * TIMESTAMP, TIMESPAN, I16 and U8 values a planned one reads, so a folded
+ * range would answer where the query raised.  Only a scalar cast of a
+ * scalar literal to a fixed-width numeric or temporal type, whose head holds the native `as`
+ * (by the object, whatever it is spelled; a name rebound to anything else,
+ * a lexical local, a column or an output of the name is not it), with the
+ * type a literal symbol no local, column or output names.  The value is the
+ * cast's own, computed once as the evaluator computes it for the whole
+ * column; a cast that raises is left as written, so the where: raises as
+ * before.  A where: with an effect is left as written. */
+static bool wfold_output_named(ray_t* dict, int64_t sym) {
+    ray_t* keys = ray_dict_keys(dict);
+    if (!keys || keys->type != RAY_SYM) return true;   /* unknown: decline */
+    for (int64_t i = 0; i < keys->len; i++)
+        if (sym_cell_runtime_id(keys, i) == sym) return true;
+    return false;
+}
+
+/* The head's builtin: prune_head_fn's (a local or column of the name holds
+ * none), and no output of the select named like it. */
+static ray_t* wfold_head_fn(ray_t* head, ray_t* tbl, ray_t* dict) {
+    ray_t* fn = prune_head_fn(head, tbl);
+    return fn && !wfold_output_named(dict, head->i64) ? fn : NULL;
+}
+
+/* The atom the cast `x` denotes, owned; NULL when `x` is not such a cast or
+ * the cast raises. */
+static ray_t* wfold_cast(ray_t* x, ray_t* tbl, ray_t* dict) {
+    if (!x || x->type != RAY_LIST || (x->attrs & ATTR_QUOTED) || ray_len(x) != 3) return NULL;
+    ray_t** el = (ray_t**)ray_data(x);
+    ray_t* fn = wfold_head_fn(el[0], tbl, dict);
+    if (!fn || fn->type != RAY_BINARY || (fn->attrs & RAY_FN_SPECIAL_FORM) ||
+        (ray_binary_fn)(uintptr_t)fn->i64 != ray_cast_fn || !el[1]) return NULL;
+    int64_t t;
+    if (el[1]->type == -RAY_SYM && (el[1]->attrs & ATTR_QUOTED) && !ray_table_slot(tbl, el[1]->i64))
+        t = el[1]->i64;
+    else if (prune_quote_sym(el[1], tbl))
+        t = ((ray_t**)ray_data(el[1]))[1]->i64;   /* not-a-table */
+    else return NULL;
+    if (ray_env_has_lexical_local(t) || ray_table_slot(tbl, t) || wfold_output_named(dict, t)) return NULL;
+    ray_t* lit = el[2];
+    if (!lit || (lit->attrs & ATTR_QUOTED) || lit->type >= 0 || lit->type == -RAY_SYM) return NULL;
+    ray_t* tn = ray_sym_str(t);
+    if (!tn) return NULL;
+    static const struct { const char* n; int8_t ty; } targets[] = {
+        { "BOOL", RAY_BOOL }, { "U8", RAY_U8 }, { "I16", RAY_I16 }, { "I32", RAY_I32 },
+        { "I64", RAY_I64 }, { "F32", RAY_F32 }, { "F64", RAY_F64 }, { "DATE", RAY_DATE },
+        { "TIME", RAY_TIME }, { "TIMESTAMP", RAY_TIMESTAMP }, { "TIMESPAN", RAY_TIMESPAN },
+    };
+    int8_t want = 0;
+    for (size_t i = 0; i < sizeof targets / sizeof *targets && !want; i++)
+        if (ray_str_len(tn) == strlen(targets[i].n) &&
+            memcmp(ray_str_ptr(tn), targets[i].n, ray_str_len(tn)) == 0) want = targets[i].ty;
+    if (!want) return NULL;
+    ray_error_state_t es;
+    ray_error_state_save(&es);
+    ray_t* ty = ray_sym(t);
+    ray_t* out = ty && !RAY_IS_ERR(ty) ? ray_cast_fn(ty, lit) : NULL;
+    if (ty) { if (RAY_IS_ERR(ty)) ray_error_free(ty); else ray_release(ty); }
+    if (!out || RAY_IS_ERR(out)) {
+        if (out) ray_error_free(out);
+        ray_error_state_restore(&es);
+        return NULL;
+    }
+    if (out->type != -want) { ray_release(out); return NULL; }   /* an atom of the type named */
+    return out;
+}
+
+/* `e` with element `i` replaced by `v` (borrowed), as a fresh list; `e` is
+ * left as it is.  NULL when an allocation fails. */
+static ray_t* wfold_with(ray_t* e, int64_t i, ray_t* v) {
+    int64_t n = ray_len(e);
+    ray_t* out = ray_list_new(n);
+    if (!out || RAY_IS_ERR(out)) { if (out) ray_error_free(out); return NULL; }
+    ray_t** src = (ray_t**)ray_data(e);
+    ray_t** dst = (ray_t**)ray_data(out);
+    for (int64_t k = 0; k < n; k++) { dst[k] = k == i ? v : src[k]; if (dst[k]) ray_retain(dst[k]); }
+    out->len = n;
+    return out;
+}
+
+/* The where: `e` with its cast bounds folded, owned; NULL when nothing is
+ * folded (or an allocation fails: the where: then runs as written). */
+static ray_t* wfold_where(ray_t* e, ray_t* tbl, ray_t* dict, int depth) {
+    if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || depth > 64) return NULL;
+    int64_t n = ray_len(e);
+    if (n < 2) return NULL;
+    ray_t** el = (ray_t**)ray_data(e);
+    ray_t* fn = wfold_head_fn(el[0], tbl, dict);
+    if (!fn) return NULL;
+    bool logic = fn->type == RAY_VARY && (fn->attrs & RAY_FN_SPECIAL_FORM) &&
+                 ((ray_vary_fn)(uintptr_t)fn->i64 == ray_and_vary_fn ||
+                  (ray_vary_fn)(uintptr_t)fn->i64 == ray_or_vary_fn);
+    bool cmp = false;
+    if (fn->type == RAY_BINARY && !(fn->attrs & RAY_FN_SPECIAL_FORM) && n == 3) {
+        ray_binary_fn f = (ray_binary_fn)(uintptr_t)fn->i64;
+        cmp = f == ray_lt_fn || f == ray_gt_fn || f == ray_eq_fn || f == ray_neq_fn ||
+              f == ray_lte_fn || f == ray_gte_fn;
+    }
+    if (!logic && !cmp) return NULL;
+    ray_t* cur = NULL;   /* the rewritten form, once a part changes */
+    for (int64_t i = 1; i < n; i++) {
+        ray_t* part = ((ray_t**)ray_data(cur ? cur : e))[i];
+        ray_t* nv = logic ? wfold_where(part, tbl, dict, depth + 1) : wfold_cast(part, tbl, dict);
+        if (!nv) continue;
+        ray_t* next = wfold_with(cur ? cur : e, i, nv);
+        ray_release(nv);
+        if (cur) ray_release(cur);
+        if (!next) return NULL;
+        cur = next;
+    }
+    return cur;
+}
+
+/* The select `dict` with its where: cast bounds folded and from: the table
+ * `tbl` it evaluated to, owned; NULL when nothing is folded. */
+static ray_t* select_fold_cast_bounds(ray_t* dict, ray_t* tbl, ray_t* where) {
+    if (!where || where->type != RAY_LIST || !query_expr_effect_free(where)) return NULL;
+    ray_t* nw = wfold_where(where, tbl, dict, 0);
+    if (!nw) return NULL;
+    const int64_t* rid = select_clause_ids();
+    ray_t* engine = dict; ray_retain(engine);
+    engine = named_heads_upsert(engine, dict_key_id(dict, "where"), nw);
+    ray_release(nw);
+    if (!engine || RAY_IS_ERR(engine)) return engine ? engine : ray_error("oom", NULL);
+    engine = named_heads_upsert(engine, rid[0], tbl);
+    return engine ? engine : ray_error("oom", NULL);
+}
+
 static ray_t* ray_select_impl(ray_t** args, int64_t n, unsigned plan) {
     select_owned_t own = {0};
     ray_t* r = ray_select_body(args, n, plan, &own);
@@ -29550,6 +29694,18 @@ static ray_t* ray_select_body(ray_t** args, int64_t n, unsigned plan,
         if (RAY_IS_ERR(tbl)) return tbl;
     }
     if (tbl->type != RAY_TABLE) { int8_t tbl_t = tbl->type; ray_release(tbl); return ray_error("type", "select: `from:` must evaluate to a table, got %s", ray_type_name(tbl_t)); }
+    /* A cast of a literal as a comparison's bound is the atom it denotes,
+     * for every route below (#1745). */
+    if (!(plan & SELECT_CAST_BOUNDS_FOLDED) && where_expr) {
+        ray_t* engine = select_fold_cast_bounds(dict, tbl, where_expr);
+        if (engine) {
+            ray_release(tbl);
+            if (RAY_IS_ERR(engine)) return engine;
+            ray_t* r = ray_select_impl(&engine, 1, plan | SELECT_CAST_BOUNDS_FOLDED);
+            ray_release(engine);
+            return r;
+        }
+    }
     select_scan_register(args, dict, tbl, where_expr);
 
     /* A computed head giving a function is its named call (#1815). */
