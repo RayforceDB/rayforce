@@ -209,9 +209,10 @@ int64_t ray_ipc_listen_at(ray_poll_t* poll, const char* host, uint16_t port);
  * interleaved async/sync frames from the peer. */
 
 /* timeout_ms > 0 bounds the TCP connect and the handshake I/O; <= 0 uses
- * the default budget.  Returns the handle (>= 0) or a negative code:
- * -1 refused/error, -2 auth required, -3 auth failed, -4 wire mismatch,
- * -5 connect timed out. */
+ * the default budget.  Returns the handle (>= 0) or a negative code, one
+ * of RAY_IPC_ERR_* (-1 .. -12): the table is next to ray_ipc_connect in
+ * include/rayforce.h, the public header, and every connect below returns
+ * only those. */
 int64_t   ray_ipc_connect(const char* host, uint16_t port,
                            const char* user, const char* password,
                            int timeout_ms);
@@ -234,9 +235,9 @@ typedef struct {
     int    transport;
 } ray_ipc_open_opts_t;
 
-/* As ray_ipc_connect_opts, with every option; additionally returns -7
+/* As ray_ipc_connect_opts, with every option.  RAY_IPC_ERR_TRANSPORT (-7)
  * when the connection's transport policy names a transport the link
- * cannot take (the peer refused it, or it is not available here) — the
+ * cannot take (the peer refused it, or it is not available here): the
  * connection is then closed rather than silently left on TCP. */
 int64_t   ray_ipc_connect_with(const char* host, uint16_t port,
                                const char* user, const char* password,

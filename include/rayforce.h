@@ -1049,6 +1049,55 @@ ray_t* ray_fmt(ray_t* obj, int mode);
  * ray_ipc_close. ray_ipc_send performs a synchronous request/response
  * exchange; ray_ipc_send_async sends a fire-and-forget frame. */
 
+/* ray_ipc_connect opens a connection and returns its handle (>= 0).  The
+ * connection lives in the poll attached to the runtime (or the poll of
+ * the hook or request running on this thread): an embedder creates one
+ * and attaches it before connecting, and keeps it attached while the
+ * handle is in use:
+ *
+ *     ray_poll_t* poll = ray_poll_create();
+ *     ray_runtime_set_poll(poll);
+ *     int64_t h = ray_ipc_connect("127.0.0.1", 5000, NULL, NULL, 0);
+ *
+ * timeout_ms > 0 bounds the TCP connect and the handshake; <= 0 takes the
+ * default (5 s).  A failure is one of these negative codes (each keeps its
+ * value from one release to the next; new causes get new codes):
+ *
+ *   -1  RAY_IPC_ERR_REFUSED     the server refused the connection
+ *                               (nothing listens on the port)
+ *   -2  RAY_IPC_ERR_AUTH_NEEDED the server requires a password; none given
+ *   -3  RAY_IPC_ERR_AUTH_FAILED the server rejected the credentials
+ *   -4  RAY_IPC_ERR_WIRE        the server speaks another wire version
+ *   -5  RAY_IPC_ERR_TIMEOUT     no connection or no handshake within the
+ *                               timeout (a server busy evaluating, or a
+ *                               host that does not answer)
+ *   -6  RAY_IPC_ERR_SOCKET      any other socket error; errno holds it
+ *   -7  RAY_IPC_ERR_TRANSPORT   the transport policy (.ipc.transport, or
+ *                               a connection's own) names a transport the
+ *                               link cannot take; the connection is closed
+ *   -8  RAY_IPC_ERR_NO_POLL     no poll is attached: create one with
+ *                               ray_poll_create and attach it with
+ *                               ray_runtime_set_poll before connecting
+ *   -9  RAY_IPC_ERR_HANDSHAKE   the server's handshake reply is not one
+ *                               this client knows
+ *   -10 RAY_IPC_ERR_CREDENTIALS user and password are longer than the
+ *                               handshake carries (255 bytes in all)
+ *   -11 RAY_IPC_ERR_RESOURCES   out of memory, or the poll took no more
+ *                               connections
+ *   -12 RAY_IPC_ERR_UPGRADE     moving the connection off TCP failed
+ *                               midway; the connection is closed */
+#define RAY_IPC_ERR_REFUSED      (-1)
+#define RAY_IPC_ERR_AUTH_NEEDED  (-2)
+#define RAY_IPC_ERR_AUTH_FAILED  (-3)
+#define RAY_IPC_ERR_WIRE         (-4)
+#define RAY_IPC_ERR_TIMEOUT      (-5)
+#define RAY_IPC_ERR_SOCKET       (-6)
+#define RAY_IPC_ERR_TRANSPORT    (-7)
+#define RAY_IPC_ERR_NO_POLL      (-8)
+#define RAY_IPC_ERR_HANDSHAKE    (-9)
+#define RAY_IPC_ERR_CREDENTIALS  (-10)
+#define RAY_IPC_ERR_RESOURCES    (-11)
+#define RAY_IPC_ERR_UPGRADE      (-12)
 int64_t   ray_ipc_connect(const char* host, uint16_t port,
                           const char* user, const char* password,
                           int timeout_ms);

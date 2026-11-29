@@ -2890,18 +2890,19 @@ static int64_t conn_write_msg(ray_selector_t* sel, ray_t* msg, uint8_t msgtype,
  * EWOULDBLOCK — a server that is alive and listening but inside a long
  * evaluation.  That must not read as "refused", which is what a dead
  * port says, instantly.
- *   -5  no answer within the budget (ETIMEDOUT, EAGAIN, EWOULDBLOCK)
- *   -1  ECONNREFUSED
- *   -6  anything else; errno is left holding it for the caller's
- *       strerror. */
+ *   RAY_IPC_ERR_TIMEOUT  no answer within the budget (ETIMEDOUT, EAGAIN,
+ *                        EWOULDBLOCK)
+ *   RAY_IPC_ERR_REFUSED  ECONNREFUSED
+ *   RAY_IPC_ERR_SOCKET   anything else; errno is left holding it for the
+ *                        caller's strerror. */
 static int64_t connect_fail_code(int err) {
-    if (err == ETIMEDOUT || err == EAGAIN) return -5;
+    if (err == ETIMEDOUT || err == EAGAIN) return RAY_IPC_ERR_TIMEOUT;
 #if defined(EWOULDBLOCK) && EWOULDBLOCK != EAGAIN
-    if (err == EWOULDBLOCK) return -5;
+    if (err == EWOULDBLOCK) return RAY_IPC_ERR_TIMEOUT;
 #endif
-    if (err == ECONNREFUSED) return -1;
+    if (err == ECONNREFUSED) return RAY_IPC_ERR_REFUSED;
     errno = err;
-    return -6;
+    return RAY_IPC_ERR_SOCKET;
 }
 
 int64_t ray_ipc_connect(const char* host, uint16_t port,
@@ -2936,10 +2937,11 @@ int64_t ray_ipc_connect_with(const char* host, uint16_t port,
     int    want = opts->transport == RAY_IPC_XPORT_AUTO ? g_xport_policy : opts->transport;
 
     /* The connection lives in the active poll's selector table — its
-     * selector id IS the handle.  No poll, no handle namespace: refuse
-     * up front rather than hand out an integer nothing can resolve. */
+     * selector id IS the handle.  No poll, no handle namespace: say so up
+     * front, before any socket, rather than hand out an integer nothing
+     * can resolve (or a code that reads as a refused connection, #1939). */
     ray_poll_t* poll = ray_ipc_active_poll();
-    if (!poll) return -1;
+    if (!poll) return RAY_IPC_ERR_NO_POLL;
 
     /* Default the connect/handshake budget to 5s when the caller gives
      * no explicit timeout, matching the long-standing handshake timeout. */
@@ -2967,7 +2969,7 @@ int64_t ray_ipc_connect_with(const char* host, uint16_t port,
      * every atom. */
     if (resp[0] != RAY_SERDE_WIRE_VERSION) {
         ray_sock_close(fd);
-        return -4; /* wire version mismatch */
+        return RAY_IPC_ERR_WIRE;
     }
 
     /* The high bits are the capabilities both sides share; an older
@@ -2979,7 +2981,7 @@ int64_t ray_ipc_connect_with(const char* host, uint16_t port,
     if (resp[1] == 0x01) {
         if (!password) {
             ray_sock_close(fd);
-            return -2; /* auth required but no creds */
+            return RAY_IPC_ERR_AUTH_NEEDED;
         }
         char cred[256];
         int cred_len;
@@ -2989,23 +2991,24 @@ int64_t ray_ipc_connect_with(const char* host, uint16_t port,
             cred_len = snprintf(cred, sizeof(cred), ":%s", password);
         if (cred_len < 0 || cred_len >= (int)sizeof(cred)) {
             ray_sock_close(fd);
-            return -1;
+            return RAY_IPC_ERR_CREDENTIALS;
         }
         cred_len++; /* include null terminator */
         uint8_t len_byte = (uint8_t)cred_len;
         if (ray_sock_send(fd, &len_byte, 1) < 0 ||
             ray_sock_send(fd, cred, cred_len) < 0) {
+            int e = errno;
             ray_sock_close(fd);
-            return -1;
+            return connect_fail_code(e);
         }
         uint8_t auth_result;
         if (recv_full(fd, &auth_result, 1) < 0 || auth_result != 0x00) {
             ray_sock_close(fd);
-            return -3; /* auth rejected */
+            return RAY_IPC_ERR_AUTH_FAILED;
         }
     } else if (resp[1] != 0x00) {
         ray_sock_close(fd);
-        return -1;
+        return RAY_IPC_ERR_HANDSHAKE;   /* an auth byte this client does not know */
     }
 
 #ifdef RAY_OS_WINDOWS
@@ -3032,7 +3035,7 @@ int64_t ray_ipc_connect_with(const char* host, uint16_t port,
      * from the server dispatchable on this side. */
     ray_ipc_conn_data_t* cd = (ray_ipc_conn_data_t*)ray_sys_alloc(
                                     sizeof(ray_ipc_conn_data_t));
-    if (!cd) { ray_sock_close(fd); return -1; }
+    if (!cd) { ray_sock_close(fd); return RAY_IPC_ERR_RESOURCES; }
     memset(cd, 0, sizeof(*cd));
     cd->phase       = RAY_IPC_PHASE_HEADER;
     cd->listener_id = -1;               /* outbound: on.open never fires, on.close does */
@@ -3059,7 +3062,7 @@ int64_t ray_ipc_connect_with(const char* host, uint16_t port,
     if (id < 0) {
         ray_sock_close(fd);
         ray_sys_free(cd);
-        return -1;
+        return RAY_IPC_ERR_RESOURCES;
     }
     ray_selector_t* ns = ray_poll_get(poll, id);
     if (ns) ray_poll_rx_request(poll, ns, sizeof(ray_ipc_header_t));
@@ -3073,7 +3076,7 @@ int64_t ray_ipc_connect_with(const char* host, uint16_t port,
         if (rc < 0) {
             ray_selector_t* cur = ray_poll_get(poll, id);
             if (cur && cur->data == (void*)cd) ray_poll_deregister(poll, id);
-            return rc == -7 ? -7 : -1;
+            return rc == RAY_IPC_ERR_TRANSPORT ? RAY_IPC_ERR_TRANSPORT : RAY_IPC_ERR_UPGRADE;
         }
     }
 
