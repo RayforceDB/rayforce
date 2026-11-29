@@ -2146,33 +2146,57 @@ ray_t* ray_hopen_fn(ray_t** args, int64_t n) {
         return ray_error("domain", ".ipc.open port must be in 1..65535, got \"%s\"", port_str);
     int port = (int)port_l;
 
+    /* A user or password longer than its field is refused, as the host
+     * and port are: left empty, a long password was sent as no password
+     * at all (#1939). */
     char user[128] = "";
     char password[128] = "";
     if (n_parts >= 4) {
-        if (part_lens[2] < sizeof(user)) {
-            memcpy(user, parts[2], part_lens[2]);
-            user[part_lens[2]] = '\0';
-        }
-        if (part_lens[3] < sizeof(password)) {
-            memcpy(password, parts[3], part_lens[3]);
-            password[part_lens[3]] = '\0';
-        }
+        if (part_lens[2] >= sizeof(user))
+            return ray_error("domain", ".ipc.open user too long, got %lld bytes (at most %d)",
+                             (long long)part_lens[2], (int)sizeof(user) - 1);
+        if (part_lens[3] >= sizeof(password))
+            return ray_error("domain", ".ipc.open password too long, got %lld bytes (at most %d)",
+                             (long long)part_lens[3], (int)sizeof(password) - 1);
+        memcpy(user, parts[2], part_lens[2]);
+        user[part_lens[2]] = '\0';
+        memcpy(password, parts[3], part_lens[3]);
+        password[part_lens[3]] = '\0';
     }
 
     const char* pw_ptr = (n_parts >= 4) ? password : NULL;
     const char* us_ptr = (n_parts >= 4) ? user : NULL;
 
     int64_t h = ray_ipc_connect_with(host, (uint16_t)port, us_ptr, pw_ptr, &opts);
-    if (h == -7) return ray_error("io", "transport %s unavailable: %s:%d",
-                                  ray_ipc_xport_policy_name(opts.transport == RAY_IPC_XPORT_AUTO
-                                                            ? ray_ipc_xport_policy_get() : opts.transport),
-                                  host, port);
-    if (h == -2) return ray_error("access", "server requires authentication");
-    if (h == -3) return ray_error("access", "authentication failed");
-    if (h == -4) return ray_error("io", "wire version mismatch: %s:%d", host, port);
-    if (h == -5) return ray_error("io", "connection timed out: %s:%d", host, port);
-    if (h == -6) return ray_error("io", "connect failed: %s:%d: %s", host, port, strerror(errno));
-    if (h < 0) return ray_error("io", "connection refused: %s:%d", host, port);
+    /* One message per code (include/rayforce.h lists them): "refused" only
+     * for a refused connection, and a code this build does not name says
+     * its number rather than guess (#1939). */
+    switch (h) {
+    case RAY_IPC_ERR_TRANSPORT:
+        return ray_error("io", "transport %s unavailable: %s:%d",
+                         ray_ipc_xport_policy_name(opts.transport == RAY_IPC_XPORT_AUTO
+                                                   ? ray_ipc_xport_policy_get() : opts.transport),
+                         host, port);
+    case RAY_IPC_ERR_AUTH_NEEDED: return ray_error("access", "server requires authentication");
+    case RAY_IPC_ERR_AUTH_FAILED: return ray_error("access", "authentication failed");
+    case RAY_IPC_ERR_WIRE:    return ray_error("io", "wire version mismatch: %s:%d", host, port);
+    case RAY_IPC_ERR_TIMEOUT: return ray_error("io", "connection timed out: %s:%d", host, port);
+    case RAY_IPC_ERR_SOCKET:  return ray_error("io", "connect failed: %s:%d: %s", host, port, strerror(errno));
+    case RAY_IPC_ERR_REFUSED: return ray_error("io", "connection refused: %s:%d", host, port);
+    case RAY_IPC_ERR_NO_POLL:
+        return ray_error("io", "no event loop to connect to %s:%d from: attach a poll with "
+                         "ray_poll_create and ray_runtime_set_poll before connecting", host, port);
+    case RAY_IPC_ERR_HANDSHAKE:
+        return ray_error("io", "handshake failed: unexpected reply from %s:%d", host, port);
+    case RAY_IPC_ERR_CREDENTIALS:
+        return ray_error("domain", "credentials too long for %s:%d (255 bytes at most)", host, port);
+    case RAY_IPC_ERR_RESOURCES:
+        return ray_error("io", "connect failed: out of memory or connection slots: %s:%d", host, port);
+    case RAY_IPC_ERR_UPGRADE:
+        return ray_error("io", "transport upgrade failed: %s:%d", host, port);
+    default:
+        if (h < 0) return ray_error("io", "connect failed (code %lld): %s:%d", (long long)h, host, port);
+    }
 
     return make_i64(h);
 }

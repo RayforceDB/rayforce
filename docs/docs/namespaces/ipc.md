@@ -30,7 +30,7 @@ Returns: an `i64` handle. Negative handles never escape — errors are surfaced 
 - `rank` — called with fewer than 1 or more than 2 arguments.
 - `domain` — malformed address (missing port, port out of `(0, 65535]`, oversized host/user/password), a negative timeout, an unknown option key, or an out-of-range option value.
 - `access` — server requires auth and you didn't supply credentials, **or** the password is wrong.
-- `io` — connection refused / network error, or `connection timed out` when the connect did not complete within the timeout.
+- `io` — `connection refused` (nothing listens on the port), `connection timed out` when the connect or the handshake did not complete within the timeout, `wire version mismatch`, `handshake failed`, `transport ... unavailable`, `transport upgrade failed`, `connect failed: <reason>` for any other socket error, or, where no event loop is attached (a program embedding Rayforce that has not called `ray_poll_create` and `ray_runtime_set_poll`), `no event loop to connect to HOST:PORT from`.
 
 The optional timeout bounds **both** the TCP connect and the handshake I/O. A blocking `connect()` ignores socket send/receive timeouts, so without an explicit bound a dead or packet-filtered peer would otherwise hang for the operating-system default (often minutes). When omitted, a default budget of 5 seconds applies.
 

@@ -3912,6 +3912,155 @@ static test_result_t test_ipc_etrace_restricted(void) {
 }
 #endif
 
+/* ---- connect failures each with their own code (#1939) ---------------- */
+
+/* No poll attached: RAY_IPC_ERR_NO_POLL before any socket (not the -1 of a
+ * refused connection), and .ipc.open says what to attach.  A server is up,
+ * so a refusal cannot be the cause. */
+static test_result_t test_ipc_connect_no_poll(void) {
+    ray_test_server_t srv;
+    RAY_TEST_SERVER_START(srv);
+    ray_poll_t* mine = (ray_poll_t*)ray_runtime_get_poll();
+    ray_runtime_set_poll(NULL);
+    int64_t h = ray_ipc_connect("127.0.0.1", srv.port, NULL, NULL, 2000);
+    char src[96];
+    snprintf(src, sizeof src, "(.ipc.open \"127.0.0.1:%u\")", (unsigned)srv.port);
+    ray_t* e = ray_eval_str(src);
+    ray_runtime_set_poll(mine);
+    bool msg_ok = e && RAY_IS_ERR(e) && strcmp(ray_err_code(e), "io") == 0 && ray_err_msg(e) &&
+                  strstr(ray_err_msg(e), "no event loop") &&
+                  strstr(ray_err_msg(e), "ray_runtime_set_poll") &&
+                  !strstr(ray_err_msg(e), "refused");
+    if (e && RAY_IS_ERR(e)) ray_error_free(e); else if (e) ray_release(e);
+    /* With the poll back, the same connect succeeds. */
+    int64_t h2 = ray_ipc_connect("127.0.0.1", srv.port, NULL, NULL, 2000);
+    if (h2 >= 0) ray_ipc_close(h2);
+    ray_test_server_stop(&srv);
+    TEST_ASSERT_EQ_I(h, RAY_IPC_ERR_NO_POLL);
+    TEST_ASSERT_EQ_I(RAY_IPC_ERR_NO_POLL, -8);
+    TEST_ASSERT_TRUE(msg_ok);
+    TEST_ASSERT_TRUE(h2 >= 0);
+    PASS();
+}
+
+/* The codes are the documented values: a public C API, so each keeps its
+ * number. */
+static test_result_t test_ipc_connect_codes_stable(void) {
+    TEST_ASSERT_EQ_I(RAY_IPC_ERR_REFUSED, -1);
+    TEST_ASSERT_EQ_I(RAY_IPC_ERR_AUTH_NEEDED, -2);
+    TEST_ASSERT_EQ_I(RAY_IPC_ERR_AUTH_FAILED, -3);
+    TEST_ASSERT_EQ_I(RAY_IPC_ERR_WIRE, -4);
+    TEST_ASSERT_EQ_I(RAY_IPC_ERR_TIMEOUT, -5);
+    TEST_ASSERT_EQ_I(RAY_IPC_ERR_SOCKET, -6);
+    TEST_ASSERT_EQ_I(RAY_IPC_ERR_TRANSPORT, -7);
+    TEST_ASSERT_EQ_I(RAY_IPC_ERR_NO_POLL, -8);
+    TEST_ASSERT_EQ_I(RAY_IPC_ERR_HANDSHAKE, -9);
+    TEST_ASSERT_EQ_I(RAY_IPC_ERR_CREDENTIALS, -10);
+    TEST_ASSERT_EQ_I(RAY_IPC_ERR_RESOURCES, -11);
+    TEST_ASSERT_EQ_I(RAY_IPC_ERR_UPGRADE, -12);
+    /* Nothing listens on port 1: refused, as before. */
+    TEST_ASSERT_EQ_I(ray_ipc_connect("127.0.0.1", 1, NULL, NULL, 2000), RAY_IPC_ERR_REFUSED);
+    /* user:password past the 255 bytes the handshake carries. */
+    ray_test_server_t srv;
+    RAY_TEST_SERVER_START_OPTS(srv, "pw", false);
+    char longpw[300];
+    memset(longpw, 'p', sizeof longpw - 1);
+    longpw[sizeof longpw - 1] = '\0';
+    int64_t h = ray_ipc_connect("127.0.0.1", srv.port, "u", longpw, 2000);
+    ray_test_server_stop(&srv);
+    TEST_ASSERT_EQ_I(h, RAY_IPC_ERR_CREDENTIALS);
+    PASS();
+}
+
+/* .ipc.open's user and password at their field's bound: 127 bytes are
+ * sent as written, 128 and 300 are the documented domain error, never a
+ * field left empty and sent as no credential (#1939). */
+static test_result_t test_ipc_open_credential_bounds(void) {
+    ray_test_server_t srv;
+    RAY_TEST_SERVER_START_OPTS(srv, "pw", false);
+    static const int lens[] = { 127, 128, 300 };
+    int bad = 0;
+    for (int f = 0; f < 2; f++) {             /* 0: user, 1: password */
+        for (int i = 0; i < 3; i++) {
+            char field[301];
+            memset(field, 'u', (size_t)lens[i]);
+            field[lens[i]] = '\0';
+            char src[900];
+            if (f == 0)
+                snprintf(src, sizeof src, "(.ipc.open \"127.0.0.1:%u:%s:pw\")", (unsigned)srv.port, field);
+            else
+                snprintf(src, sizeof src, "(.ipc.open \"127.0.0.1:%u:u:%s\")", (unsigned)srv.port, field);
+            ray_t* r = ray_eval_str(src);
+            const char* want;
+            bool ok;
+            if (lens[i] <= 127) {
+                /* A 127-byte user with the right password connects; a
+                 * 127-byte password is sent and is the wrong one. */
+                want = f == 0 ? "a handle" : "access";
+                ok = f == 0 ? (r && !RAY_IS_ERR(r) && r->type == -RAY_I64)
+                            : (r && RAY_IS_ERR(r) && strcmp(ray_err_code(r), "access") == 0);
+                if (f == 0 && ok) ray_ipc_close(r->i64);
+            } else {
+                want = "domain";
+                ok = r && RAY_IS_ERR(r) && strcmp(ray_err_code(r), "domain") == 0 && ray_err_msg(r) &&
+                     strstr(ray_err_msg(r), f == 0 ? "user too long" : "password too long");
+            }
+            if (!ok) {
+                fprintf(stderr, "%s of %d bytes: want %s, got %s %s\n", f == 0 ? "user" : "password",
+                        lens[i], want, r && RAY_IS_ERR(r) ? ray_err_code(r) : "value",
+                        r && RAY_IS_ERR(r) && ray_err_msg(r) ? ray_err_msg(r) : "");
+                bad++;
+            }
+            if (r && RAY_IS_ERR(r)) ray_error_free(r); else if (r) ray_release(r);
+        }
+    }
+    ray_test_server_stop(&srv);
+    TEST_ASSERT_EQ_I(bad, 0);
+    PASS();
+}
+
+#ifndef RAY_OS_WINDOWS
+/* A peer whose handshake reply carries an auth byte this client does not
+ * know: RAY_IPC_ERR_HANDSHAKE, and .ipc.open says the handshake failed
+ * rather than "refused". */
+typedef struct { ray_sock_t lfd; uint16_t port; int conns; ray_thread_t tid; } odd_peer_t;
+static void odd_peer_thread(void* arg) {
+    odd_peer_t* p = (odd_peer_t*)arg;
+    for (int i = 0; i < p->conns; i++) {
+        ray_sock_t c = ray_sock_accept(p->lfd);
+        if (c == RAY_INVALID_SOCK) return;
+        ray_sock_set_blocking(c);
+        uint8_t hs[2];
+        if (recv((int)c, hs, 2, MSG_WAITALL) == 2) {
+            uint8_t resp[2] = { RAY_SERDE_WIRE_VERSION, 0x05 };
+            send((int)c, resp, 2, 0);
+            char drain[16];
+            while (recv((int)c, drain, sizeof drain, 0) > 0) {}
+        }
+        ray_sock_close(c);
+    }
+}
+
+static test_result_t test_ipc_connect_handshake_code(void) {
+    odd_peer_t p = { .conns = 2 };
+    p.lfd = ray_sock_listen(0);
+    TEST_ASSERT_TRUE(p.lfd != RAY_INVALID_SOCK);
+    p.port = ray_test_listen_port(p.lfd);
+    ray_thread_create(&p.tid, odd_peer_thread, &p);
+    int64_t h = ray_ipc_connect("127.0.0.1", p.port, NULL, NULL, 2000);
+    char src[96];
+    snprintf(src, sizeof src, "(.ipc.open \"127.0.0.1:%u\")", (unsigned)p.port);
+    ray_t* e = ray_eval_str(src);
+    ray_thread_join(p.tid);
+    ray_sock_close(p.lfd);
+    bool msg_ok = e && RAY_IS_ERR(e) && ray_err_msg(e) && strstr(ray_err_msg(e), "handshake failed");
+    if (e && RAY_IS_ERR(e)) ray_error_free(e); else if (e) ray_release(e);
+    TEST_ASSERT_EQ_I(h, RAY_IPC_ERR_HANDSHAKE);
+    TEST_ASSERT_TRUE(msg_ok);
+    PASS();
+}
+#endif
+
 /* Every field of a RESP header, byte for byte. */
 static test_result_t test_ipc_wire_resp_header_fields(void) {
     ray_poll_t* poll; ray_vm_t* vm; uint16_t port; ray_thread_t tid;
@@ -5352,6 +5501,12 @@ static test_result_t test_ipc_error_message_roundtrip(void) {
 
 const test_entry_t ipc_entries[] = {
     { "ipc/error_message_roundtrip", test_ipc_error_message_roundtrip, ipc_setup, ipc_teardown },
+    { "ipc/connect/no_poll", test_ipc_connect_no_poll, ipc_setup, ipc_teardown },
+    { "ipc/connect/codes_stable", test_ipc_connect_codes_stable, ipc_setup, ipc_teardown },
+    { "ipc/connect/open_credential_bounds", test_ipc_open_credential_bounds, ipc_setup, ipc_teardown },
+#ifndef RAY_OS_WINDOWS
+    { "ipc/connect/handshake_code", test_ipc_connect_handshake_code, ipc_setup, ipc_teardown },
+#endif
     { "ipc/etrace/decoder", test_ipc_etrace_decoder, ipc_setup, ipc_teardown },
     { "ipc/etrace/gate", test_ipc_etrace_gate, ipc_setup, ipc_teardown },
 #ifndef RAY_OS_WINDOWS
