@@ -999,15 +999,24 @@ void ray_poll_set_restricted(ray_poll_t* poll, bool restricted);
 /* Embedders can require this API before starting a password-protected
  * listener on an older core. */
 #define RAY_POLL_AUTH_API 1
+/* The longest password a server can be given and a client can send: the
+ * native handshake carries the credentials in one length byte, NUL
+ * included, as "user:password" (at least ":password"), so 253 bytes. */
+#define RAY_POLL_PASSWORD_MAX 253
 /* Configure one optional password for every listener on the poll, native IPC
  * and embedder-provided wire protocols alike. A NULL/empty password disables
- * authentication. The same password is truncated to 255 bytes as before.
+ * authentication. A password longer than RAY_POLL_PASSWORD_MAX can never be
+ * sent, so it is not cut to a prefix: the poll then refuses every login
+ * (it fails closed), and the server's -u / -U refuse to start with one.
  * A NULL password with restricted=true still selects the restricted role. */
 void ray_poll_auth_set(ray_poll_t* poll, const char* password, bool restricted);
 /* Check "user:password" (or a bare password) against the poll's secret in
  * constant time. With no configured password, any credentials are accepted.
- * A single trailing NUL (as on a q or native login) is ignored. No secret is
- * returned. */
+ * The password is everything after the first ':' (a user holds none; the
+ * password may). A single trailing NUL (as on a q or native login) is
+ * ignored. The whole password is compared: a longer one than
+ * RAY_POLL_PASSWORD_MAX never matches, and none is matched by a prefix.
+ * No secret is returned. */
 bool ray_poll_auth_check(const ray_poll_t* poll, const uint8_t* credentials, size_t len);
 /* The evaluation role selected by the poll's password option. Embedders
  * should snapshot it on accepted connections, as ray_poll_set_restricted. */
@@ -1066,11 +1075,13 @@ ray_t* ray_fmt(ray_t* obj, int mode);
  *   -1  RAY_IPC_ERR_REFUSED     the server refused the connection
  *                               (nothing listens on the port)
  *   -2  RAY_IPC_ERR_AUTH_NEEDED the server requires a password; none given
- *   -3  RAY_IPC_ERR_AUTH_FAILED the server rejected the credentials
+ *   -3  RAY_IPC_ERR_AUTH_FAILED the server rejected the credentials (it
+ *                               answered with a rejection)
  *   -4  RAY_IPC_ERR_WIRE        the server speaks another wire version
  *   -5  RAY_IPC_ERR_TIMEOUT     no connection or no handshake within the
  *                               timeout (a server busy evaluating, or a
- *                               host that does not answer)
+ *                               host that does not answer), the auth
+ *                               result included
  *   -6  RAY_IPC_ERR_SOCKET      any other socket error; errno holds it
  *   -7  RAY_IPC_ERR_TRANSPORT   the transport policy (.ipc.transport, or
  *                               a connection's own) names a transport the
@@ -1078,10 +1089,14 @@ ray_t* ray_fmt(ray_t* obj, int mode);
  *   -8  RAY_IPC_ERR_NO_POLL     no poll is attached: create one with
  *                               ray_poll_create and attach it with
  *                               ray_runtime_set_poll before connecting
- *   -9  RAY_IPC_ERR_HANDSHAKE   the server's handshake reply is not one
- *                               this client knows
- *   -10 RAY_IPC_ERR_CREDENTIALS user and password are longer than the
- *                               handshake carries (255 bytes in all)
+ *   -9  RAY_IPC_ERR_HANDSHAKE   the handshake was cut short: the server
+ *                               closed the connection before it finished
+ *                               (errno ECONNRESET), or its reply is not one
+ *                               this client knows (errno 0)
+ *   -10 RAY_IPC_ERR_CREDENTIALS "user:password" is longer than the
+ *                               handshake carries: 254 bytes (so a
+ *                               password of RAY_POLL_PASSWORD_MAX, 253
+ *                               bytes, with no user)
  *   -11 RAY_IPC_ERR_RESOURCES   out of memory, or the poll took no more
  *                               connections
  *   -12 RAY_IPC_ERR_UPGRADE     moving the connection off TCP failed

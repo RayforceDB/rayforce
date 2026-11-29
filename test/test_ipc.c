@@ -4019,6 +4019,175 @@ static test_result_t test_ipc_open_credential_bounds(void) {
     PASS();
 }
 
+/* .ipc.open's password is everything after the user's ':', colons
+ * included, so a server whose password holds ':' (or '@', or any other
+ * punctuation) is reachable; the user ends at its ':'.  The 127-byte
+ * bound applies to the password as parsed, colons counted (#1947). */
+static test_result_t test_ipc_open_password_colons(void) {
+    ray_test_server_t srv;
+    RAY_TEST_SERVER_START_OPTS(srv, "p:w@!x:", false);
+    char src[512];
+    int bad = 0;
+    static const struct { const char* cred; const char* want; } cases[] = {
+        { "u:p:w@!x:", "handle" },       /* the whole password */
+        { ":p:w@!x:",  "handle" },       /* no user */
+        { "u@h:p:w@!x:", "handle" },     /* '@' in the user stays */
+        { "u:p",       "access" },       /* what dev sent for the first */
+        { "u:p:w@!x",  "access" },       /* one byte short */
+    };
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        snprintf(src, sizeof src, "(.ipc.open \"127.0.0.1:%u:%s\")", (unsigned)srv.port, cases[i].cred);
+        ray_t* r = ray_eval_str(src);
+        bool handle = r && !RAY_IS_ERR(r) && r->type == -RAY_I64;
+        bool ok = strcmp(cases[i].want, "handle") == 0 ? handle
+                : (r && RAY_IS_ERR(r) && strcmp(ray_err_code(r), cases[i].want) == 0);
+        if (handle) ray_ipc_close(r->i64);
+        if (!ok) { fprintf(stderr, "credentials %s: want %s\n", cases[i].cred, cases[i].want); bad++; }
+        if (r && RAY_IS_ERR(r)) ray_error_free(r); else if (r) ray_release(r);
+    }
+    /* The bound counts the colons: 127 bytes are sent, 128 refused. */
+    for (int len = 127; len <= 128; len++) {
+        char pw[200];
+        for (int k = 0; k < len; k++) pw[k] = (k % 3 == 2) ? ':' : 'q';
+        pw[len] = '\0';
+        snprintf(src, sizeof src, "(.ipc.open \"127.0.0.1:%u:u:%s\")", (unsigned)srv.port, pw);
+        ray_t* r = ray_eval_str(src);
+        const char* code = r && RAY_IS_ERR(r) ? ray_err_code(r) : "value";
+        if (strcmp(code, len == 127 ? "access" : "domain") != 0) {
+            fprintf(stderr, "password of %d bytes with colons: %s\n", len, code);
+            bad++;
+        }
+        if (r && RAY_IS_ERR(r)) ray_error_free(r); else if (r) ray_release(r);
+    }
+    ray_test_server_stop(&srv);
+    TEST_ASSERT_EQ_I(bad, 0);
+    PASS();
+}
+
+/* .ipc.open's user and password together, as user:password, are at most
+ * 254 bytes: 127 + 126 is sent, 127 + 127 the domain error saying so. */
+static test_result_t test_ipc_open_credentials_combined(void) {
+    ray_test_server_t srv;
+    RAY_TEST_SERVER_START_OPTS(srv, "pw", false);
+    char user[128], pw[128], src[512];
+    memset(user, 'u', 127); user[127] = '\0';
+    int bad = 0;
+    for (int plen = 126; plen <= 127; plen++) {
+        memset(pw, 'p', (size_t)plen); pw[plen] = '\0';
+        snprintf(src, sizeof src, "(.ipc.open \"127.0.0.1:%u:%s:%s\")", (unsigned)srv.port, user, pw);
+        ray_t* r = ray_eval_str(src);
+        bool ok = plen == 126
+            ? (r && RAY_IS_ERR(r) && strcmp(ray_err_code(r), "access") == 0)       /* sent, wrong */
+            : (r && RAY_IS_ERR(r) && strcmp(ray_err_code(r), "domain") == 0 && ray_err_msg(r) &&
+               strstr(ray_err_msg(r), "credentials too long") && strstr(ray_err_msg(r), "at most 254 bytes"));
+        if (!ok) {
+            fprintf(stderr, "127 + %d: %s %s\n", plen, r && RAY_IS_ERR(r) ? ray_err_code(r) : "value",
+                    r && RAY_IS_ERR(r) && ray_err_msg(r) ? ray_err_msg(r) : "");
+            bad++;
+        }
+        if (r && RAY_IS_ERR(r)) ray_error_free(r); else if (r) ray_release(r);
+    }
+    ray_test_server_stop(&srv);
+    TEST_ASSERT_EQ_I(bad, 0);
+    PASS();
+}
+
+#ifndef RAY_OS_WINDOWS
+/* A raw client logging in with `creds` (cred_len bytes as sent): the
+ * server's answer byte, or -1. */
+static int raw_login(uint16_t port, const char* creds, uint8_t cred_len) {
+    ray_sock_t s = ray_sock_connect("127.0.0.1", port, 2000);
+    if (s == RAY_INVALID_SOCK) return -1;
+    uint8_t hs[2] = { RAY_SERDE_WIRE_VERSION, 0x00 }, resp[2], ans = 0xff;
+    int r = -1;
+    if (ray_sock_send(s, hs, 2) >= 0 && wire_recv_exact(s, resp, 2) == 0 && resp[1] == 0x01 &&
+        ray_sock_send(s, &cred_len, 1) >= 0 && ray_sock_send(s, creds, cred_len) >= 0 &&
+        wire_recv_exact(s, &ans, 1) == 0)
+        r = ans;
+    ray_sock_close(s);
+    return r;
+}
+
+/* The right password with more after it, NULs included, is refused: only
+ * the exact password, with at most the one NUL a client ends it with. */
+static test_result_t test_ipc_auth_exact_length(void) {
+    ray_test_server_t srv;
+    RAY_TEST_SERVER_START_OPTS(srv, "pw", false);
+    int exact = raw_login(srv.port, "u:pw", 4);
+    int one_nul = raw_login(srv.port, "u:pw\0", 5);
+    int two_nul = raw_login(srv.port, "u:pw\0\0", 6);
+    int many_nul = raw_login(srv.port, "u:pw\0\0\0\0\0\0\0\0", 12);
+    int inner_nul = raw_login(srv.port, "u:p\0w", 5);
+    int bare_nuls = raw_login(srv.port, "pw\0\0", 4);
+    ray_test_server_stop(&srv);
+    TEST_ASSERT_EQ_I(exact, 0x00);
+    TEST_ASSERT_EQ_I(one_nul, 0x00);
+    TEST_ASSERT_EQ_I(two_nul, 0x01);
+    TEST_ASSERT_EQ_I(many_nul, 0x01);
+    TEST_ASSERT_EQ_I(inner_nul, 0x01);
+    TEST_ASSERT_EQ_I(bare_nuls, 0x01);
+    /* The check itself, as an embedder calls it. */
+    ray_poll_t* p = ray_poll_create();
+    ray_poll_auth_set(p, "pw", false);
+    bool a = ray_poll_auth_check(p, (const uint8_t*)"u:pw\0\0", 6);
+    bool b = ray_poll_auth_check(p, (const uint8_t*)"u:pw\0", 5);
+    ray_poll_destroy(p);
+    TEST_ASSERT_FALSE(a);
+    TEST_ASSERT_TRUE(b);
+    PASS();
+}
+#endif
+
+/* The server compares the whole password, never a prefix, and takes none
+ * longer than a client can send (RAY_POLL_PASSWORD_MAX, 253 bytes): set
+ * longer, it refuses every login rather than match on a cut (#1947). */
+static test_result_t test_ipc_auth_whole_password(void) {
+    ray_poll_t* p = ray_poll_create();
+    TEST_ASSERT_NOT_NULL(p);
+    char max[RAY_POLL_PASSWORD_MAX + 2], cred[RAY_POLL_PASSWORD_MAX + 4];
+    memset(max, 'a', RAY_POLL_PASSWORD_MAX);
+    max[RAY_POLL_PASSWORD_MAX] = '\0';
+    ray_poll_auth_set(p, "abc", false);
+    TEST_ASSERT_TRUE(ray_poll_auth_check(p, (const uint8_t*)"u:abc", 5));
+    TEST_ASSERT_TRUE(ray_poll_auth_check(p, (const uint8_t*)"abc", 3));
+    TEST_ASSERT_TRUE(ray_poll_auth_check(p, (const uint8_t*)"u:abc", 6));   /* its NUL */
+    TEST_ASSERT_FALSE(ray_poll_auth_check(p, (const uint8_t*)"u:abcd", 6));
+    TEST_ASSERT_FALSE(ray_poll_auth_check(p, (const uint8_t*)"u:ab", 4));
+    /* A secret of the most bytes: matched whole, and not by one byte more. */
+    ray_poll_auth_set(p, max, false);
+    cred[0] = ':';
+    memset(cred + 1, 'a', RAY_POLL_PASSWORD_MAX + 1);
+    TEST_ASSERT_TRUE(ray_poll_auth_check(p, (const uint8_t*)cred, 1 + RAY_POLL_PASSWORD_MAX));
+    TEST_ASSERT_FALSE(ray_poll_auth_check(p, (const uint8_t*)cred, 2 + RAY_POLL_PASSWORD_MAX));
+    TEST_ASSERT_FALSE(ray_poll_auth_check(p, (const uint8_t*)cred, RAY_POLL_PASSWORD_MAX));
+    /* One byte longer than a client can send: every login refused, the
+     * cut included, and a login is still asked for. */
+    char over[RAY_POLL_PASSWORD_MAX + 2];
+    memset(over, 'a', RAY_POLL_PASSWORD_MAX + 1);
+    over[RAY_POLL_PASSWORD_MAX + 1] = '\0';
+    ray_poll_auth_set(p, over, false);
+    TEST_ASSERT_TRUE(ray_poll_auth_required(p));
+    TEST_ASSERT_FALSE(ray_poll_auth_check(p, (const uint8_t*)cred, 1 + RAY_POLL_PASSWORD_MAX));
+    TEST_ASSERT_FALSE(ray_poll_auth_check(p, (const uint8_t*)cred, 2 + RAY_POLL_PASSWORD_MAX));
+    TEST_ASSERT_FALSE(ray_poll_auth_check(p, (const uint8_t*)"", 0));
+    ray_poll_auth_set(p, NULL, false);
+    TEST_ASSERT_FALSE(ray_poll_auth_required(p));
+    ray_poll_destroy(p);
+
+    /* End to end: a 253-byte password reaches a server set with it, over
+     * the C API (no user: ":" and the password fill the handshake). */
+    ray_test_server_t srv;
+    RAY_TEST_SERVER_START(srv);
+    ray_poll_auth_set(srv.poll, max, false);
+    int64_t h = ray_ipc_connect("127.0.0.1", srv.port, NULL, max, 2000);
+    int64_t h2 = ray_ipc_connect("127.0.0.1", srv.port, "u", max, 2000);   /* too long with a user */
+    if (h >= 0) ray_ipc_close(h);
+    ray_test_server_stop(&srv);
+    TEST_ASSERT_TRUE(h >= 0);
+    TEST_ASSERT_EQ_I(h2, RAY_IPC_ERR_CREDENTIALS);
+    PASS();
+}
+
 #ifndef RAY_OS_WINDOWS
 /* A peer whose handshake reply carries an auth byte this client does not
  * know: RAY_IPC_ERR_HANDSHAKE, and .ipc.open says the handshake failed
@@ -4057,6 +4226,84 @@ static test_result_t test_ipc_connect_handshake_code(void) {
     if (e && RAY_IS_ERR(e)) ray_error_free(e); else if (e) ray_release(e);
     TEST_ASSERT_EQ_I(h, RAY_IPC_ERR_HANDSHAKE);
     TEST_ASSERT_TRUE(msg_ok);
+    PASS();
+}
+
+/* A peer that stops at one step of the handshake (#1947): it closes, or
+ * stalls (holds the connection open, silent), before its greeting, or,
+ * asking for a login, after reading the credentials; or it answers the
+ * login with a rejection. */
+enum { HS_CLOSE_GREETING, HS_STALL_GREETING, HS_CLOSE_AUTH, HS_STALL_AUTH, HS_REJECT_AUTH };
+typedef struct { ray_sock_t lfd; uint16_t port; int mode; ray_thread_t tid; } hs_peer_t;
+static void hs_peer_thread(void* arg) {
+    hs_peer_t* p = (hs_peer_t*)arg;
+    ray_sock_t c = ray_sock_accept(p->lfd);
+    if (c == RAY_INVALID_SOCK) return;
+    ray_sock_set_blocking(c);
+    struct timeval tv = { 3, 0 };
+    setsockopt((int)c, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    uint8_t hs[2];
+    char drain[300];
+    if (recv((int)c, hs, 2, MSG_WAITALL) == 2) {
+        if (p->mode == HS_STALL_GREETING) {
+            while (recv((int)c, drain, sizeof drain, 0) > 0) {}   /* until the client gives up */
+        } else if (p->mode != HS_CLOSE_GREETING) {
+            uint8_t resp[2] = { RAY_SERDE_WIRE_VERSION, 0x01 };   /* a login is required */
+            send((int)c, resp, 2, 0);
+            uint8_t n = 0;
+            if (recv((int)c, &n, 1, MSG_WAITALL) == 1 && recv((int)c, drain, n, MSG_WAITALL) == n) {
+                if (p->mode == HS_REJECT_AUTH) {
+                    uint8_t no = 0x01;
+                    send((int)c, &no, 1, 0);
+                } else if (p->mode == HS_STALL_AUTH) {
+                    while (recv((int)c, drain, sizeof drain, 0) > 0) {}
+                }
+            }
+        }
+    }
+    ray_sock_close(c);
+}
+
+/* What .ipc.open and ray_ipc_connect say for each step: a close is the
+ * handshake cut short (-9, "the server closed the connection"), a stall a
+ * timeout (-5), only a rejection "authentication failed" (-3). */
+static test_result_t test_ipc_connect_handshake_steps(void) {
+    static const struct { int mode; int64_t code; const char* msg; } cases[] = {
+        { HS_CLOSE_GREETING, RAY_IPC_ERR_HANDSHAKE,   "handshake failed: the server closed the connection" },
+        { HS_STALL_GREETING, RAY_IPC_ERR_TIMEOUT,     "connection timed out" },
+        { HS_CLOSE_AUTH,     RAY_IPC_ERR_HANDSHAKE,   "handshake failed: the server closed the connection" },
+        { HS_STALL_AUTH,     RAY_IPC_ERR_TIMEOUT,     "connection timed out" },
+        { HS_REJECT_AUTH,    RAY_IPC_ERR_AUTH_FAILED, "authentication failed" },
+    };
+    int bad = 0;
+    for (size_t k = 0; k < sizeof cases / sizeof cases[0]; k++) {
+        for (int via_open = 0; via_open < 2; via_open++) {
+            hs_peer_t p = { .mode = cases[k].mode };
+            p.lfd = ray_sock_listen(0);
+            TEST_ASSERT_TRUE(p.lfd != RAY_INVALID_SOCK);
+            p.port = ray_test_listen_port(p.lfd);
+            ray_thread_create(&p.tid, hs_peer_thread, &p);
+            bool ok;
+            char got[256] = "";
+            if (!via_open) {
+                int64_t h = ray_ipc_connect("127.0.0.1", p.port, "u", "pw", 300);
+                ok = h == cases[k].code;
+                snprintf(got, sizeof got, "code %lld", (long long)h);
+                if (h >= 0) ray_ipc_close(h);
+            } else {
+                char src[96];
+                snprintf(src, sizeof src, "(.ipc.open \"127.0.0.1:%u:u:pw\" 300)", (unsigned)p.port);
+                ray_t* e = ray_eval_str(src);
+                ok = e && RAY_IS_ERR(e) && ray_err_msg(e) && strstr(ray_err_msg(e), cases[k].msg);
+                snprintf(got, sizeof got, "%s", e && RAY_IS_ERR(e) && ray_err_msg(e) ? ray_err_msg(e) : "(no error)");
+                if (e && RAY_IS_ERR(e)) ray_error_free(e); else if (e) ray_release(e);
+            }
+            ray_thread_join(p.tid);
+            ray_sock_close(p.lfd);
+            if (!ok) { fprintf(stderr, "step %zu via %s: %s\n", k, via_open ? ".ipc.open" : "C", got); bad++; }
+        }
+    }
+    TEST_ASSERT_EQ_I(bad, 0);
     PASS();
 }
 #endif
@@ -5504,8 +5751,15 @@ const test_entry_t ipc_entries[] = {
     { "ipc/connect/no_poll", test_ipc_connect_no_poll, ipc_setup, ipc_teardown },
     { "ipc/connect/codes_stable", test_ipc_connect_codes_stable, ipc_setup, ipc_teardown },
     { "ipc/connect/open_credential_bounds", test_ipc_open_credential_bounds, ipc_setup, ipc_teardown },
+    { "ipc/connect/open_password_colons", test_ipc_open_password_colons, ipc_setup, ipc_teardown },
+    { "ipc/connect/auth_whole_password", test_ipc_auth_whole_password, ipc_setup, ipc_teardown },
+    { "ipc/connect/open_credentials_combined", test_ipc_open_credentials_combined, ipc_setup, ipc_teardown },
+#ifndef RAY_OS_WINDOWS
+    { "ipc/connect/auth_exact_length", test_ipc_auth_exact_length, ipc_setup, ipc_teardown },
+#endif
 #ifndef RAY_OS_WINDOWS
     { "ipc/connect/handshake_code", test_ipc_connect_handshake_code, ipc_setup, ipc_teardown },
+    { "ipc/connect/handshake_steps", test_ipc_connect_handshake_steps, ipc_setup, ipc_teardown },
 #endif
     { "ipc/etrace/decoder", test_ipc_etrace_decoder, ipc_setup, ipc_teardown },
     { "ipc/etrace/gate", test_ipc_etrace_gate, ipc_setup, ipc_teardown },
