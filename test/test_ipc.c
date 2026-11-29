@@ -76,6 +76,9 @@
 #include "mem/sys.h"
 #include "store/journal.h"
 #include "lang/env.h"
+#include "lang/nfo.h"
+#include "lang/parse.h"
+#include "lang/eval.h"
 #include "ops/ops.h"
 
 /* `.ipc.post` C wrapper — declared in src/lang/internal.h; forward-
@@ -3480,6 +3483,435 @@ static int wire_send(ray_sock_t s, uint8_t msgtype, ray_t* obj) {
     return rc;
 }
 
+/* ---- errors with the server's frames (#1789) ----------------------------
+ * The trace record after an error record (store/serde.c), the handshake
+ * bit that asks for it (RAY_IPC_CAP_ETRACE), and the restricted rule. */
+
+/* An error record body (after the type byte is the record itself): code
+ * "name", message "boom", the trace flag and record `tr` (n bytes) when
+ * given.  Returns the record's length. */
+static size_t etrace_record(uint8_t* buf, const uint8_t* tr, size_t n) {
+    size_t at = 0;
+    buf[at++] = (uint8_t)RAY_ERROR;
+    memset(buf + at, 0, 8);
+    memcpy(buf + at, "name", 4);
+    buf[at + 7] = tr ? 0x01 : 0x00;
+    at += 8;
+    buf[at++] = 4;
+    memcpy(buf + at, "boom", 4);
+    at += 4;
+    if (tr) { memcpy(buf + at, tr, n); at += n; }
+    return at;
+}
+
+/* A valid trace record: a frame in "a.rfl" at 3:7, {hidden: 2}, {more: 5}. */
+static size_t etrace_valid(uint8_t* tr) {
+    size_t at = 0;
+    tr[at++] = 3;
+    tr[at++] = 0;                               /* a frame */
+    uint16_t fl = 5; memcpy(tr + at, &fl, 2); at += 2;
+    memcpy(tr + at, "a.rfl", 5); at += 5;
+    uint32_t v = 3; memcpy(tr + at, &v, 4); at += 4;
+    v = 7; memcpy(tr + at, &v, 4); at += 4;
+    tr[at++] = 2; v = 2; memcpy(tr + at, &v, 4); at += 4;   /* hidden */
+    tr[at++] = 1; v = 5; memcpy(tr + at, &v, 4); at += 4;   /* more */
+    return at;
+}
+
+static int64_t etrace_int(ray_t* d, const char* key) {
+    ray_t* k = ray_sym(ray_sym_intern(key, strlen(key)));
+    ray_t* v = ray_dict_get(d, k);
+    ray_release(k);
+    int64_t r = v && v->type == -RAY_I64 ? v->i64 : -1;
+    if (v) ray_release(v);
+    return r;
+}
+
+static bool etrace_file_is(ray_t* d, const char* want) {
+    ray_t* k = ray_sym(ray_sym_intern("file", 4));
+    ray_t* v = ray_dict_get(d, k);
+    ray_release(k);
+    bool ok = v && v->type == -RAY_STR && ray_str_len(v) == strlen(want) &&
+              memcmp(ray_str_ptr(v), want, strlen(want)) == 0;
+    if (v) ray_release(v);
+    return ok;
+}
+
+static size_t etrace_heap_bytes(void) {
+    ray_mem_stats_t s;
+    ray_mem_stats(&s);
+    return s.bytes_allocated;
+}
+
+/* The decoder with and without the record, every way the record can be
+ * wrong, every cut of it, and every allocation failing. */
+static test_result_t test_ipc_etrace_decoder(void) {
+    uint8_t rec[256], tr[128];
+    /* No record: the error as before. */
+    size_t n = etrace_record(rec, NULL, 0);
+    int64_t len = (int64_t)n;
+    ray_t* e = ray_de_raw(rec, &len);
+    TEST_ASSERT_TRUE(RAY_IS_ERR(e));
+    TEST_ASSERT_STR_EQ(ray_err_code(e), "name");
+    TEST_ASSERT_STR_EQ(ray_err_msg(e), "boom");
+    TEST_ASSERT_NULL(ray_err_trace(e));
+    TEST_ASSERT_EQ_I(len, 0);
+    ray_error_free(e);
+
+    /* With it: the entries as dicts, in order. */
+    size_t tn = etrace_valid(tr);
+    n = etrace_record(rec, tr, tn);
+    len = (int64_t)n;
+    e = ray_de_raw(rec, &len);
+    TEST_ASSERT_TRUE(RAY_IS_ERR(e));
+    TEST_ASSERT_EQ_I(len, 0);
+    TEST_ASSERT_STR_EQ(ray_err_msg(e), "boom");
+    ray_t* t = ray_err_trace(e);
+    TEST_ASSERT_NOT_NULL(t);
+    TEST_ASSERT_EQ_I(t->type, RAY_LIST);
+    TEST_ASSERT_EQ_I(t->len, 3);
+    ray_t** es = (ray_t**)ray_data(t);
+    TEST_ASSERT_TRUE(etrace_file_is(es[0], "a.rfl"));
+    TEST_ASSERT_EQ_I(etrace_int(es[0], "line"), 3);
+    TEST_ASSERT_EQ_I(etrace_int(es[0], "col"), 7);
+    TEST_ASSERT_EQ_I(etrace_int(es[1], "hidden"), 2);
+    TEST_ASSERT_EQ_I(etrace_int(es[2], "more"), 5);
+    ray_error_free(e);   /* releases the trace with it */
+
+    /* Every shorter cut of the record is refused, never read past. */
+    for (size_t cut = 0; cut < tn; cut++) {
+        n = etrace_record(rec, tr, cut);
+        len = (int64_t)n;
+        e = ray_de_raw(rec, &len);
+        TEST_ASSERT_TRUE(RAY_IS_ERR(e));
+        TEST_ASSERT_FMT(strcmp(ray_err_code(e), "domain") == 0, "cut %zu: %s", cut, ray_err_code(e));
+        TEST_ASSERT_NULL(ray_err_trace(e));
+        ray_error_free(e);
+    }
+    /* Bad counts, kinds, lengths and flags. */
+    uint8_t bad[64];
+    for (int k = 0; k < 5; k++) {
+        size_t bn = etrace_valid(bad);
+        if (k == 0) bad[0] = 0;                              /* no entries */
+        if (k == 1) bad[0] = 19;                             /* past the most */
+        if (k == 2) bad[1] = 3;                              /* unknown kind */
+        if (k == 3) { uint16_t fl = 4097; memcpy(bad + 2, &fl, 2); }   /* file too long */
+        if (k == 4) { uint16_t fl = 60; memcpy(bad + 2, &fl, 2); }     /* runs past the end */
+        n = etrace_record(rec, bad, bn);
+        len = (int64_t)n;
+        e = ray_de_raw(rec, &len);
+        TEST_ASSERT_TRUE(RAY_IS_ERR(e));
+        TEST_ASSERT_FMT(strcmp(ray_err_code(e), "domain") == 0, "case %d: %s", k, ray_err_code(e));
+        ray_error_free(e);
+    }
+    n = etrace_record(rec, NULL, 0);
+    rec[8] = 0x02;                                           /* an unknown flag */
+    len = (int64_t)n;
+    e = ray_de_raw(rec, &len);
+    TEST_ASSERT_TRUE(RAY_IS_ERR(e));
+    TEST_ASSERT_STR_EQ(ray_err_code(e), "domain");
+    ray_error_free(e);
+
+#ifdef DEBUG
+    /* An allocation failing anywhere costs the trace, or the error's
+     * message, and leaks nothing. */
+    n = etrace_record(rec, tr, tn);
+    for (int64_t nth = 1; nth <= 24; nth++) {
+        size_t before = etrace_heap_bytes();
+        len = (int64_t)n;
+        ray_alloc_fail_set_for_test(nth, 1);
+        e = ray_de_raw(rec, &len);
+        ray_alloc_fail_set_for_test(0, 0);
+        TEST_ASSERT_TRUE(RAY_IS_ERR(e));
+        ray_error_free(e);
+        ray_error_clear();
+        TEST_ASSERT_FMT(etrace_heap_bytes() == before, "allocation %lld: %zu, then %zu",
+                        (long long)nth, before, etrace_heap_bytes());
+    }
+#endif
+    PASS();
+}
+
+/* The record is written only with the gate on: what an IPC reply to a
+ * client that asked turns it on for.  .ser (ray_ser) never writes it. */
+static test_result_t test_ipc_etrace_gate(void) {
+    uint8_t rec[256], tr[128];
+    size_t tn = etrace_valid(tr);
+    size_t n = etrace_record(rec, tr, tn);
+    int64_t len = (int64_t)n;
+    ray_t* e = ray_de_raw(rec, &len);
+    TEST_ASSERT_NOT_NULL(ray_err_trace(e));
+    int64_t plain = 1 + 8 + 1 + 4;
+    TEST_ASSERT_EQ_I(ray_serde_size(e), plain);              /* off by default */
+    ray_t* bytes = ray_ser(e);
+    TEST_ASSERT_FALSE(RAY_IS_ERR(bytes));
+    TEST_ASSERT_EQ_I(bytes->len, (int64_t)sizeof(ray_ipc_header_t) + plain);
+    TEST_ASSERT_EQ_I(((uint8_t*)ray_data(bytes))[sizeof(ray_ipc_header_t) + 8], 0);
+    ray_release(bytes);
+
+    bool prev = ray_serde_error_trace(true);
+    int64_t sz = ray_serde_size(e);
+    TEST_ASSERT_EQ_I(sz, (int64_t)n);
+    uint8_t out[256];
+    TEST_ASSERT_EQ_I(ray_ser_raw(out, e), sz);
+    ray_serde_error_trace(prev);
+    TEST_ASSERT_MEM_EQ(n, out, rec);                         /* the same bytes back */
+    ray_error_free(e);
+    PASS();
+}
+
+#ifndef RAY_OS_WINDOWS
+/* Send a SYNC string request on a raw socket and read the reply's body
+ * (owned, ray_alloc_raw) into *body / *blen. */
+static int etrace_roundtrip(ray_sock_t s, const char* text, uint8_t** body, int64_t* blen) {
+    ray_t* q = ray_str(text, strlen(text));
+    int rc = wire_send(s, RAY_IPC_MSG_SYNC, q);
+    ray_release(q);
+    if (rc) return -1;
+    ray_ipc_header_t hdr;
+    if (wire_recv_exact(s, &hdr, sizeof hdr) || hdr.size <= 0 || hdr.size > 65536) return -1;
+    *body = (uint8_t*)ray_alloc_raw((size_t)hdr.size);
+    if (!*body || wire_recv_exact(s, *body, (size_t)hdr.size)) return -1;
+    *blen = hdr.size;
+    return 0;
+}
+
+/* A client that does not advertise the bit (an older one) gets the error
+ * record as before: no flag, no bytes after the message.  One that does
+ * gets the record. */
+static test_result_t test_ipc_etrace_old_client(void) {
+    ray_test_server_t srv;
+    RAY_TEST_SERVER_START(srv);
+    for (int asks = 0; asks < 2; asks++) {
+        ray_sock_t s = ray_sock_connect("127.0.0.1", srv.port, 2000);
+        TEST_ASSERT_TRUE(s != RAY_INVALID_SOCK);
+        uint8_t hs[2] = { RAY_SERDE_WIRE_VERSION, asks ? RAY_IPC_CAP_ETRACE : 0x00 };
+        TEST_ASSERT_TRUE(ray_sock_send(s, hs, 2) >= 0);
+        uint8_t resp[2];
+        TEST_ASSERT_EQ_I(wire_recv_exact(s, resp, 2), 0);
+        TEST_ASSERT_EQ_I(resp[1], asks ? RAY_IPC_CAP_ETRACE : 0x00);
+        uint8_t* body = NULL;
+        int64_t blen = 0;
+        TEST_ASSERT_EQ_I(etrace_roundtrip(s, "((fn [x] (+ x 'a)) 1)", &body, &blen), 0);
+        TEST_ASSERT_EQ_I(body[0], (uint8_t)RAY_ERROR);
+        TEST_ASSERT_EQ_I(body[8], asks ? 0x01 : 0x00);
+        if (!asks) TEST_ASSERT_EQ_I(blen, 1 + 8 + 1 + (int64_t)body[9]);
+        int64_t left = blen;
+        ray_t* e = ray_de_raw(body, &left);
+        ray_free_raw(body);
+        TEST_ASSERT_TRUE(RAY_IS_ERR(e));
+        TEST_ASSERT_EQ_I(left, 0);
+        ray_t* t = ray_err_trace(e);
+        if (asks) {
+            TEST_ASSERT_NOT_NULL(t);
+            TEST_ASSERT_EQ_I(t->len, 2);             /* the lambda's body, the call */
+            TEST_ASSERT_TRUE(etrace_file_is(((ray_t**)ray_data(t))[0], "repl"));
+            TEST_ASSERT_EQ_I(etrace_int(((ray_t**)ray_data(t))[0], "col"), 10);
+        } else TEST_ASSERT_NULL(t);
+        ray_error_free(e);
+        ray_sock_close(s);
+    }
+    ray_test_server_stop(&srv);
+    PASS();
+}
+
+/* A server that answers with no capability (an older one), or with the
+ * bit and then `reply` as its answer to the request. */
+typedef struct {
+    ray_sock_t   lfd;
+    uint16_t     port;
+    uint8_t      caps;          /* its handshake answer's second byte */
+    uint8_t      reply[256];
+    size_t       reply_len;
+    _Atomic int  asked;         /* the client advertised the bit */
+    ray_thread_t tid;
+} etrace_peer_t;
+
+static void etrace_peer_thread(void* arg) {
+    etrace_peer_t* p = (etrace_peer_t*)arg;
+    ray_sock_t c = ray_sock_accept(p->lfd);
+    if (c == RAY_INVALID_SOCK) return;
+    ray_sock_set_blocking(c);
+    struct timeval tv = { 5, 0 };
+    setsockopt((int)c, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    uint8_t hs[2];
+    if (recv((int)c, hs, 2, MSG_WAITALL) == 2) {
+        atomic_store_explicit(&p->asked, (hs[1] & RAY_IPC_CAP_ETRACE) != 0, memory_order_release);
+        uint8_t resp[2] = { RAY_SERDE_WIRE_VERSION, p->caps };
+        send((int)c, resp, 2, 0);
+        ray_ipc_header_t h;
+        if (recv((int)c, &h, sizeof h, MSG_WAITALL) == (ssize_t)sizeof h && h.size > 0 && h.size < 4096) {
+            uint8_t req[4096];
+            if (recv((int)c, req, (size_t)h.size, MSG_WAITALL) == (ssize_t)h.size) {
+                ray_ipc_header_t r = { .prefix = RAY_SERDE_PREFIX, .version = RAY_SERDE_WIRE_VERSION,
+                                       .endian = RAY_SERDE_ENDIAN, .msgtype = RAY_IPC_MSG_RESP,
+                                       .size = (int64_t)p->reply_len };
+                send((int)c, &r, sizeof r, 0);
+                send((int)c, p->reply, p->reply_len, 0);
+                char drain[64];
+                while (recv((int)c, drain, sizeof drain, 0) > 0) {}
+            }
+        }
+    }
+    ray_sock_close(c);
+}
+
+static ray_t* etrace_send_to_peer(etrace_peer_t* p, bool* asked) {
+    p->lfd = ray_sock_listen(0);
+    if (p->lfd == RAY_INVALID_SOCK) return NULL;
+    p->port = ray_test_listen_port(p->lfd);
+    ray_thread_create(&p->tid, etrace_peer_thread, p);
+    int64_t h = ray_ipc_connect("127.0.0.1", p->port, NULL, NULL, 2000);
+    ray_t* r = NULL;
+    if (h >= 0) {
+        ray_t* q = ray_str("(f 1)", 5);
+        r = ray_ipc_send_timeout(h, q, 2000);
+        ray_release(q);
+        ray_ipc_close(h);
+    }
+    ray_thread_join(p->tid);
+    ray_sock_close(p->lfd);
+    *asked = atomic_load_explicit(&p->asked, memory_order_acquire);
+    return r;
+}
+
+/* A new client against a server that does not know the bit: it asks, is
+ * not answered, and gets the error as it always did.  Against a server
+ * that answers it and then sends a broken record: a clean domain error. */
+static test_result_t test_ipc_etrace_old_server(void) {
+    etrace_peer_t p;
+    memset(&p, 0, sizeof p);
+    p.caps = 0x00;
+    p.reply_len = etrace_record(p.reply, NULL, 0);
+    bool asked = false;
+    ray_t* r = etrace_send_to_peer(&p, &asked);
+    TEST_ASSERT_TRUE(asked);
+    TEST_ASSERT_TRUE(r && RAY_IS_ERR(r));
+    TEST_ASSERT_STR_EQ(ray_err_code(r), "name");
+    TEST_ASSERT_STR_EQ(ray_err_msg(r), "boom");
+    TEST_ASSERT_NULL(ray_err_trace(r));
+    ray_error_free(r);
+
+    uint8_t bad[64];
+    size_t bn = etrace_valid(bad);
+    bad[0] = 200;                                            /* a count past the bound */
+    memset(&p, 0, sizeof p);
+    p.caps = RAY_IPC_CAP_ETRACE;
+    p.reply_len = etrace_record(p.reply, bad, bn);
+    r = etrace_send_to_peer(&p, &asked);
+    TEST_ASSERT_TRUE(r && RAY_IS_ERR(r));
+    TEST_ASSERT_NULL(ray_err_trace(r));
+    ray_error_free(r);
+    PASS();
+}
+
+/* A builtin the restricted test's request calls: the first time, it
+ * evaluates on the server text equal to the request's own, named "repl"
+ * too, which calls it again; the second time it fails.  The frames of
+ * that server-side text must stay hidden however equal it is. */
+static const char* etrace_same_text = "((fn [x] (etrace_again x)) 1)";
+static int etrace_again_depth;
+static ray_t* etrace_again(ray_t* x) {
+    (void)x;
+    if (etrace_again_depth++ > 0) return ray_error("domain", "again");
+    ray_t* r = ray_eval_str(etrace_same_text);
+    etrace_again_depth = 0;
+    return r;
+}
+
+/* The frames a server keeps or leaves out.  A function defined from a
+ * server-side file: an unrestricted server (-u) sends its file, line and
+ * column; a restricted one (-U) sends the frames in the request's own
+ * text and one {hidden: n} for the rest, so nothing of the file reaches
+ * the client.  A request that is no text has only the marker. */
+static test_result_t test_ipc_etrace_restricted(void) {
+    static const char* src = "(set etrace_srv (fn [x] (+ x 'a)))";
+    ray_t* nfo = ray_nfo_create("/srv/secret/app.rfl", 19, src, strlen(src));
+    ray_t* ast = ray_parse_with_nfo(src, nfo);
+    TEST_ASSERT_FALSE(RAY_IS_ERR(ast));
+    ray_t* prev_nfo = ray_eval_get_nfo();
+    ray_eval_set_nfo(nfo);
+    ray_t* d = ray_eval(ast);
+    ray_eval_set_nfo(prev_nfo);
+    TEST_ASSERT_FALSE(RAY_IS_ERR(d));
+    ray_release(d);
+    ray_release(ast);
+    ray_release(nfo);
+    ray_t* again = ray_fn_unary("etrace_again", 0, etrace_again);
+    TEST_ASSERT_FALSE(RAY_IS_ERR(again));
+    TEST_ASSERT_EQ_I(ray_env_set(ray_sym_intern("etrace_again", 12), again), RAY_OK);
+    ray_release(again);
+
+    for (int restricted = 0; restricted < 2; restricted++) {
+        ray_test_server_t srv;
+        RAY_TEST_SERVER_START_OPTS(srv, "pw", restricted);
+        int64_t h = ray_ipc_connect("127.0.0.1", srv.port, "u", "pw", 2000);
+        TEST_ASSERT_TRUE(h >= 0);
+        ray_t* q = ray_str("(etrace_srv 1)", 14);
+        ray_t* r = ray_ipc_send_timeout(h, q, 2000);
+        ray_release(q);
+        TEST_ASSERT_TRUE(r && RAY_IS_ERR(r));
+        ray_t* t = ray_err_trace(r);
+        TEST_ASSERT_NOT_NULL(t);
+        TEST_ASSERT_EQ_I(t->len, 2);
+        ray_t** es = (ray_t**)ray_data(t);
+        if (restricted) {
+            TEST_ASSERT_EQ_I(etrace_int(es[0], "hidden"), 1);
+            TEST_ASSERT_EQ_I(etrace_int(es[0], "line"), -1);  /* no line, no file */
+            TEST_ASSERT_FALSE(etrace_file_is(es[0], "/srv/secret/app.rfl"));
+        } else {
+            TEST_ASSERT_TRUE(etrace_file_is(es[0], "/srv/secret/app.rfl"));
+            TEST_ASSERT_EQ_I(etrace_int(es[0], "line"), 1);
+            TEST_ASSERT_EQ_I(etrace_int(es[0], "col"), 25);
+        }
+        TEST_ASSERT_TRUE(etrace_file_is(es[1], "repl"));       /* the request's own call */
+        TEST_ASSERT_EQ_I(etrace_int(es[1], "col"), 1);
+        ray_error_free(r);
+
+        /* No text: a parsed expression sent as a list. */
+        ray_t* ast2 = ray_parse("(etrace_srv 1)");
+        r = ray_ipc_send_timeout(h, ast2, 2000);
+        ray_release(ast2);
+        TEST_ASSERT_TRUE(r && RAY_IS_ERR(r));
+        t = ray_err_trace(r);
+        if (restricted) {
+            TEST_ASSERT_NOT_NULL(t);
+            TEST_ASSERT_EQ_I(t->len, 1);
+            TEST_ASSERT_EQ_I(etrace_int(((ray_t**)ray_data(t))[0], "hidden"), 1);
+        } else {
+            TEST_ASSERT_NOT_NULL(t);
+            TEST_ASSERT_TRUE(etrace_file_is(((ray_t**)ray_data(t))[0], "/srv/secret/app.rfl"));
+        }
+        ray_error_free(r);
+
+        /* Server-side text equal to the request's, and named "repl" like
+         * it: under -U its two frames (its lambda, its call) are hidden,
+         * and only the request's own two are sent. */
+        etrace_again_depth = 0;
+        q = ray_str(etrace_same_text, strlen(etrace_same_text));
+        r = ray_ipc_send_timeout(h, q, 2000);
+        ray_release(q);
+        TEST_ASSERT_TRUE(r && RAY_IS_ERR(r));
+        t = ray_err_trace(r);
+        TEST_ASSERT_NOT_NULL(t);
+        es = (ray_t**)ray_data(t);
+        if (restricted) {
+            TEST_ASSERT_EQ_I(t->len, 3);
+            TEST_ASSERT_EQ_I(etrace_int(es[0], "hidden"), 2);
+            TEST_ASSERT_EQ_I(etrace_int(es[1], "col"), 10);
+            TEST_ASSERT_EQ_I(etrace_int(es[2], "col"), 1);
+        } else {
+            TEST_ASSERT_EQ_I(t->len, 4);
+            for (int i = 0; i < 4; i++) TEST_ASSERT_TRUE(etrace_file_is(es[i], "repl"));
+        }
+        ray_error_free(r);
+        ray_ipc_close(h);
+        ray_test_server_stop(&srv);
+    }
+    PASS();
+}
+#endif
+
 /* Every field of a RESP header, byte for byte. */
 static test_result_t test_ipc_wire_resp_header_fields(void) {
     ray_poll_t* poll; ray_vm_t* vm; uint16_t port; ray_thread_t tid;
@@ -4920,6 +5352,13 @@ static test_result_t test_ipc_error_message_roundtrip(void) {
 
 const test_entry_t ipc_entries[] = {
     { "ipc/error_message_roundtrip", test_ipc_error_message_roundtrip, ipc_setup, ipc_teardown },
+    { "ipc/etrace/decoder", test_ipc_etrace_decoder, ipc_setup, ipc_teardown },
+    { "ipc/etrace/gate", test_ipc_etrace_gate, ipc_setup, ipc_teardown },
+#ifndef RAY_OS_WINDOWS
+    { "ipc/etrace/old_client", test_ipc_etrace_old_client, ipc_setup, ipc_teardown },
+    { "ipc/etrace/old_server", test_ipc_etrace_old_server, ipc_setup, ipc_teardown },
+    { "ipc/etrace/restricted", test_ipc_etrace_restricted, ipc_setup, ipc_teardown },
+#endif
     { "ipc/oversize_response_error", test_ipc_oversize_response_error, ipc_setup, ipc_teardown },
     { "ipc/size_admission_boundaries", test_ipc_size_admission_boundaries, ipc_setup, ipc_teardown },
     { "ipc/oversize_shared_value_refused", test_ipc_oversize_shared_value_refused, ipc_setup, ipc_teardown },

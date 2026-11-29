@@ -36,6 +36,7 @@
 
 static int64_t ser_size(ray_t* obj);   /* the size pass, below */
 #include "table/table.h"
+#include "table/dict.h"   /* ray_dict_find_sym: an error trace record */
 #include "vec/str.h"
 #include "vec/vec.h"
 #include "ops/ops.h"
@@ -750,6 +751,215 @@ static size_t ser_error_msg(ray_t* err, const char** out) {
     return len > UINT8_MAX ? UINT8_MAX : len;
 }
 
+/* ===== The trace record of an error (#1789) =====
+ *
+ * An error answered over IPC to a client that asked for them (the
+ * handshake's RAY_IPC_CAP_ETRACE) carries the server's frames.  The record
+ * follows the message: byte 7 of the code field, zero otherwise, is
+ * RAY_SERDE_ERR_TRACE, and then
+ *   count(1)                          entries, at most RAY_SERDE_TRACE_MAX
+ *   per entry: kind(1), then
+ *     kind 0, a frame: file_len(2) file(file_len) line(4) col(4)
+ *     kind 1, {more: n}: n(4)         frames past the cap
+ *     kind 2, {hidden: n}: n(4)       server-side frames a restricted
+ *                                     server leaves out
+ * Lengths and numbers are in the frame's byte order, as everything else.
+ * Only a writer with the gate on (ray_serde_error_trace) writes it: an IPC
+ * reply to such a client.  .ser, saved objects and the journal never do,
+ * so a reader that does not know the record never meets one. */
+#define RAY_SERDE_ERR_TRACE      0x01
+#define RAY_SERDE_TRACE_MAX      18      /* 16 frames, a {hidden} and a {more} */
+#define RAY_SERDE_TRACE_FILE_MAX 4096
+enum { TRACE_FRAME = 0, TRACE_MORE = 1, TRACE_HIDDEN = 2 };
+
+static _Thread_local bool g_ser_err_trace;
+
+bool ray_serde_error_trace(bool on) {
+    bool prev = g_ser_err_trace;
+    g_ser_err_trace = on;
+    return prev;
+}
+
+static int64_t trace_key(const char* name) { return ray_sym_intern(name, strlen(name)); }
+
+/* The value of `key` in the dict `d`, borrowed, or NULL. */
+static ray_t* trace_dict_at(ray_t* d, int64_t key) {
+    if (!d || RAY_IS_ERR(d) || d->type != RAY_DICT || key < 0) return NULL;
+    int64_t i = ray_dict_find_sym(d, key);
+    if (i < 0) return NULL;
+    ray_t* vals = ray_dict_vals(d);
+    if (!vals || vals->type != RAY_LIST || i >= vals->len) return NULL;
+    return ((ray_t**)ray_data(vals))[i];
+}
+
+static uint32_t trace_u32(ray_t* v) {
+    if (!v || RAY_IS_ERR(v) || v->type != -RAY_I64 || v->i64 < 0) return 0;
+    return v->i64 > (int64_t)UINT32_MAX ? UINT32_MAX : (uint32_t)v->i64;
+}
+
+/* Size of the trace record of `err` (0: none to write), and, with buf,
+ * the record written there.  The entries come from the {file line col},
+ * {more: n} and {hidden: n} dicts hung on the error; anything else in the
+ * list is left out. */
+static int64_t ser_error_trace(uint8_t* buf, ray_t* err) {
+    ray_t* t = g_ser_err_trace ? ray_err_trace(err) : NULL;
+    if (!t || t->type != RAY_LIST || t->len == 0) return 0;
+    int64_t kfile = trace_key("file"), kline = trace_key("line"), kcol = trace_key("col");
+    int64_t kmore = trace_key("more"), khidden = trace_key("hidden");
+    int64_t at = 1, n = 0;
+    ray_t** es = (ray_t**)ray_data(t);
+    for (int64_t i = 0; i < t->len && n < RAY_SERDE_TRACE_MAX; i++) {
+        ray_t* f = trace_dict_at(es[i], kfile);
+        ray_t* m = trace_dict_at(es[i], kmore);
+        ray_t* h = trace_dict_at(es[i], khidden);
+        if (f && f->type == -RAY_STR) {
+            size_t fl = ray_str_len(f);
+            if (fl > RAY_SERDE_TRACE_FILE_MAX) fl = RAY_SERDE_TRACE_FILE_MAX;
+            if (buf) {
+                uint16_t l16 = (uint16_t)fl;
+                uint32_t line = trace_u32(trace_dict_at(es[i], kline));
+                uint32_t col = trace_u32(trace_dict_at(es[i], kcol));
+                buf[at] = TRACE_FRAME;
+                memcpy(buf + at + 1, &l16, 2);
+                memcpy(buf + at + 3, ray_str_ptr(f), fl);
+                memcpy(buf + at + 3 + fl, &line, 4);
+                memcpy(buf + at + 7 + fl, &col, 4);
+            }
+            at += 1 + 2 + (int64_t)fl + 4 + 4;
+        } else if (m || h) {
+            if (buf) {
+                uint32_t c = trace_u32(m ? m : h);
+                buf[at] = m ? TRACE_MORE : TRACE_HIDDEN;
+                memcpy(buf + at + 1, &c, 4);
+            }
+            at += 1 + 4;
+        } else continue;
+        n++;
+    }
+    if (n == 0) return 0;
+    if (buf) buf[0] = (uint8_t)n;
+    return at;
+}
+
+/* An error record: type(1) code(8) msg_len(1) msg, then the trace record
+ * when there is one to write.  Its size, and with buf, the record. */
+static int64_t ser_error(uint8_t* buf, ray_t* obj) {
+    const char* msg = NULL;
+    size_t msg_len = ser_error_msg(obj, &msg);
+    int64_t head = 1 + 8 + 1 + (int64_t)msg_len;
+    int64_t tr = ser_error_trace(buf ? buf + head : NULL, obj);
+    if (buf) {
+        buf[0] = (uint8_t)RAY_ERROR;
+        memcpy(buf + 1, obj->sdata, 7);
+        buf[8] = tr ? RAY_SERDE_ERR_TRACE : 0;
+        buf[9] = (uint8_t)msg_len;
+        if (msg_len) memcpy(buf + 10, msg, msg_len);
+    }
+    return head + tr;
+}
+
+/* A dict of `n` symbol keys and values (taken over); NULL on a failure,
+ * everything released. */
+static ray_t* trace_dict(const int64_t* keys, ray_t** vals, int n) {
+    ray_t* k = ray_sym_vec_new(RAY_SYM_W64, n);
+    ray_t* v = ray_list_new(n);
+    bool ok = !RAY_IS_ERR(k) && !RAY_IS_ERR(v);
+    for (int i = 0; i < n; i++) ok = ok && vals[i] && !RAY_IS_ERR(vals[i]) && keys[i] >= 0;
+    if (!ok) {
+        for (int i = 0; i < n; i++) {
+            if (vals[i] && RAY_IS_ERR(vals[i])) ray_error_free(vals[i]);
+            else if (vals[i]) ray_release(vals[i]);
+        }
+        if (RAY_IS_ERR(k)) ray_error_free(k); else ray_release(k);
+        if (RAY_IS_ERR(v)) ray_error_free(v); else ray_release(v);
+        return NULL;
+    }
+    for (int i = 0; i < n; i++) {
+        ((int64_t*)ray_data(k))[i] = keys[i];
+        ((ray_t**)ray_data(v))[i] = vals[i];
+    }
+    k->len = n;
+    v->len = n;
+    ray_t* d = ray_dict_new(k, v);   /* consumes both, failing too */
+    if (RAY_IS_ERR(d)) { ray_error_free(d); return NULL; }
+    return d;
+}
+
+/* Read a trace record at buf (*len bytes left): the list of its entries
+ * as dicts, owned, in *out (NULL when memory ran out: the error goes
+ * without it).  An error for a record that is cut short or out of bounds:
+ * every count and length is checked against the bounds and the bytes left
+ * before anything is read or allocated. */
+static ray_t* de_error_trace(uint8_t* buf, int64_t* len, ray_t** out) {
+    *out = NULL;
+    if (*len < 1) return ray_error("domain", "deserialize error: truncated trace record");
+    int n = buf[0];
+    if (n == 0 || n > RAY_SERDE_TRACE_MAX)
+        return ray_error("domain", "deserialize error: trace record of %d entries, at most %d",
+                         n, RAY_SERDE_TRACE_MAX);
+    int64_t at = 1;
+    /* The record is checked whole first, so a bad one allocates nothing. */
+    for (int i = 0; i < n; i++) {
+        if (*len - at < 1) return ray_error("domain", "deserialize error: truncated trace record");
+        uint8_t kind = buf[at];
+        if (kind == TRACE_FRAME) {
+            if (*len - at < 3) return ray_error("domain", "deserialize error: truncated trace frame");
+            uint16_t fl;
+            memcpy(&fl, buf + at + 1, 2);
+            if (fl > RAY_SERDE_TRACE_FILE_MAX)
+                return ray_error("domain", "deserialize error: trace file name of %u bytes, at most %d",
+                                 (unsigned)fl, RAY_SERDE_TRACE_FILE_MAX);
+            if (*len - at < 3 + (int64_t)fl + 8)
+                return ray_error("domain", "deserialize error: truncated trace frame");
+            at += 3 + (int64_t)fl + 8;
+        } else if (kind == TRACE_MORE || kind == TRACE_HIDDEN) {
+            if (*len - at < 5) return ray_error("domain", "deserialize error: truncated trace marker");
+            at += 5;
+        } else {
+            return ray_error("domain", "deserialize error: unknown trace entry kind %u", (unsigned)kind);
+        }
+    }
+    int64_t kf[3] = { trace_key("file"), trace_key("line"), trace_key("col") };
+    int64_t km = trace_key("more"), kh = trace_key("hidden");
+    ray_t* list = ray_list_new(n);
+    bool ok = !RAY_IS_ERR(list);
+    int64_t p = 1;
+    for (int i = 0; i < n; i++) {
+        uint8_t kind = buf[p];
+        ray_t* d = NULL;
+        if (kind == TRACE_FRAME) {
+            uint16_t fl;
+            uint32_t line, col;
+            memcpy(&fl, buf + p + 1, 2);
+            memcpy(&line, buf + p + 3 + fl, 4);
+            memcpy(&col, buf + p + 7 + fl, 4);
+            if (ok) {
+                ray_t* v[3] = { ray_str((const char*)buf + p + 3, fl),
+                                ray_i64((int64_t)line), ray_i64((int64_t)col) };
+                d = trace_dict(kf, v, 3);
+            }
+            p += 3 + (int64_t)fl + 8;
+        } else {
+            uint32_t c;
+            memcpy(&c, buf + p + 1, 4);
+            if (ok) {
+                ray_t* v[1] = { ray_i64((int64_t)c) };
+                d = trace_dict(kind == TRACE_MORE ? &km : &kh, v, 1);
+            }
+            p += 5;
+        }
+        if (ok && !d) ok = false;
+        if (ok) { ((ray_t**)ray_data(list))[i] = d; list->len = i + 1; }
+    }
+    *len -= at;
+    if (!ok) {
+        if (RAY_IS_ERR(list)) ray_error_free(list); else ray_release(list);
+        return NULL;
+    }
+    *out = list;
+    return NULL;
+}
+
 /* What ser writes, de reads (#1591): ray_de_raw counts one level per
  * object it reads and refuses past RAY_DE_MAX_DEPTH, so the size and write
  * phases count the same way and refuse a value nested deeper, with a limit
@@ -854,11 +1064,7 @@ int64_t ray_ser_raw(uint8_t* buf, ray_t* obj) {
 
 static int64_t serde_size_impl(ray_t* obj) {
     if (!obj) return 1; /* RAY_SERDE_NULL marker */
-    if (RAY_IS_ERR(obj)) {
-        const char* msg = NULL;
-        size_t msg_len = ser_error_msg(obj, &msg);
-        return 1 + 8 + 1 + (int64_t)msg_len;
-    }
+    if (RAY_IS_ERR(obj)) return ser_error(NULL, obj);
     if (RAY_IS_NULL(obj)) return 1; /* just the null type byte */
 
     int8_t type = obj->type;
@@ -972,11 +1178,8 @@ static int64_t serde_size_impl(ray_t* obj) {
         (void)serde_builtin_name(obj, &nlen);
         return 1 + (int64_t)nlen + 1; /* type + name + null terminator */
     }
-    case RAY_ERROR: {
-        const char* msg = NULL;
-        size_t msg_len = ser_error_msg(obj, &msg);
-        return 1 + 8 + 1 + (int64_t)msg_len; /* type + sdata + message */
-    }
+    case RAY_ERROR:
+        return ser_error(NULL, obj);   /* type + code + message (+ trace) */
     default:
         return 0;
     }
@@ -991,16 +1194,7 @@ static int64_t ser_raw_impl(uint8_t* buf, ray_t* obj) {
         buf[0] = RAY_SERDE_NULL;
         return 1;
     }
-    if (RAY_IS_ERR(obj)) {
-        const char* msg = NULL;
-        size_t msg_len = ser_error_msg(obj, &msg);
-        buf[0] = (uint8_t)RAY_ERROR;
-        memcpy(buf + 1, obj->sdata, 7);
-        buf[8] = 0;
-        buf[9] = (uint8_t)msg_len;
-        if (msg_len) memcpy(buf + 10, msg, msg_len);
-        return 1 + 8 + 1 + (int64_t)msg_len;
-    }
+    if (RAY_IS_ERR(obj)) return ser_error(buf, obj);
     /* RAY_NULL_OBJ — ray_serde_size mirrors this with `return 1`.
      * Without this branch, ser_raw fell through to the vec path,
      * wrote `obj->type` (= 126 = RAY_SERDE_NULL on the wire) plus
@@ -1250,15 +1444,8 @@ static int64_t ser_raw_impl(uint8_t* buf, ray_t* obj) {
         return 1 + (int64_t)nlen + 1;
     }
 
-    case RAY_ERROR: {
-        const char* msg = NULL;
-        size_t msg_len = ser_error_msg(obj, &msg);
-        memcpy(buf, obj->sdata, 7);
-        buf[7] = 0;
-        buf[8] = (uint8_t)msg_len;
-        if (msg_len) memcpy(buf + 9, msg, msg_len);
-        return 1 + 8 + 1 + (int64_t)msg_len;
-    }
+    case RAY_ERROR:
+        return ser_error(buf - 1, obj);   /* the record from its type byte */
 
     default:
         return 0;
@@ -1835,14 +2022,25 @@ static ray_t* de_raw_inner(uint8_t* buf, int64_t* len) {
          * strlen cannot read past the field. */
         char code[9];
         memcpy(code, buf, 8);
+        uint8_t eflags = (uint8_t)code[7];   /* RAY_SERDE_ERR_TRACE, or 0 */
+        code[7] = '\0';
         code[8] = '\0';
+        if (eflags & ~RAY_SERDE_ERR_TRACE)
+            return ray_error("domain", "deserialize error: unknown error record flags 0x%02x", (unsigned)eflags);
         uint8_t msg_len = buf[8];
         if (*len - 9 < (int64_t)msg_len)
             return ray_error("domain", "deserialize error: truncated message, need %u bytes", (unsigned)msg_len);
+        int64_t rest = *len - 9 - (int64_t)msg_len;
+        ray_t* trace = NULL;
+        if (eflags & RAY_SERDE_ERR_TRACE) {
+            ray_t* bad = de_error_trace(buf + 9 + msg_len, &rest, &trace);
+            if (bad) return bad;
+        }
         ray_t* err = msg_len
             ? ray_error(code, "%.*s", (int)msg_len, (const char*)buf + 9)
             : ray_error(code, NULL);
-        *len -= 9 + (int64_t)msg_len;
+        ray_err_set_trace(err, trace);   /* RAY_OOM_OBJ releases it */
+        *len = rest;
         return err;
     }
 

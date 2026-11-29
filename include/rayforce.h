@@ -193,8 +193,11 @@ typedef union ray_t {
             /* RAY_ERROR: the length of the error's own message, which is
              * stored NUL-terminated in data[] right after the header; 0 is
              * no message (the block then has no data).  Read it with
-             * ray_err_msg. */
-            struct { uint16_t err_msg_len;       uint8_t _err_aux[14]; };
+             * ray_err_msg.  Bytes 8-15: the frames that travel with the
+             * error over IPC (ray_err_trace), owned, NULL for a local
+             * error. */
+            struct { uint16_t err_msg_len;       uint8_t _err_aux[6];
+                     union ray_t* err_trace; };
         };
         /* Bytes 16-31: metadata + value */
         /* Where this block's memory came from, and who ends it:
@@ -277,6 +280,15 @@ const char* ray_err_code(ray_t* err);
  * while it is; NULL when it has none, when `err` is not an error, and for
  * RAY_OOM_OBJ (made when there was no memory for a message). */
 const char* ray_err_msg(ray_t* err);
+/* The frames that travel with an error over IPC (#1789), borrowed: on a
+ * server, its own frames, hung on the error it answers a request with; on
+ * the client, the server's frames received with it, which `try` hands a
+ * handler as `remote`.  A RAY_LIST of {file line col} dicts and markers,
+ * or NULL (a local error, not an error, RAY_OOM_OBJ). */
+ray_t* ray_err_trace(ray_t* err);
+/* Hang `trace` (owned, taken over; NULL to drop) on `err`, releasing what
+ * it held.  On anything but a heap error object the trace is released. */
+void   ray_err_set_trace(ray_t* err, ray_t* trace);
 /* Free a RAY_ERROR object.  ray_release() is a deliberate no-op for
  * error ray_t* (see src/mem/cow.c), so callers that hold the sole
  * reference and want the block reclaimed must use this helper instead —

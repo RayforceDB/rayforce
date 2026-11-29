@@ -580,8 +580,8 @@ static int conn_tx_drain_blocking(ray_poll_t* poll, ray_selector_t* sel,
     return 0;
 }
 
-static void send_response(ray_selector_t* sel, ray_t* result, size_t threshold,
-                          uint8_t extra_flags)
+static void send_response_impl(ray_selector_t* sel, ray_t* result, size_t threshold,
+                               uint8_t extra_flags)
 {
     ray_serde_fail_clear();
     int64_t ser_size = ray_serde_size(result);
@@ -744,9 +744,25 @@ static ray_err_t journal_lift_note(int64_t gen, int64_t off, const int64_t* ids,
  * single inbound payload.  The wrapper eval_payload() below decides
  * whether to capture stdout/stderr (RAY_IPC_FLAG_VERBOSE) and whether
  * to wrap the result in a [captured_str, result] list. */
+/* The request being evaluated on this thread is a sync request from a
+ * client that takes errors with the server's frames (RAY_IPC_CAP_ETRACE),
+ * and whether its connection is restricted.  Set by the read pump around
+ * eval_payload; eval_payload_core hangs the frames on the error it
+ * answers with (ray_err_set_trace). */
+typedef struct { bool want; bool restricted; } ipc_reply_trace_t;
+static _Thread_local ipc_reply_trace_t g_reply_trace;
+
 static ray_t* eval_payload_core(uint8_t* payload, size_t payload_len,
                                 ray_ipc_header_t* hdr)
 {
+    /* The frames the reply carries are this request's: none an earlier
+     * evaluation left behind. */
+    ipc_reply_trace_t reply_trace = g_reply_trace;
+    g_reply_trace = (ipc_reply_trace_t){0};
+    if (reply_trace.want) ray_clear_error_trace();
+    ray_t* req_source = NULL; /* the source object made for the request's text, owned */
+    bool eval_error = false;  /* result is the evaluation's own error */
+
     /* An inbound frame is a top-level evaluation boundary even when its
      * payload is a raw expression LIST (which bypasses ray_eval_str's
      * boundary cleanup).  Detach any outer/nested evaluation's pending
@@ -878,7 +894,9 @@ static ray_t* eval_payload_core(uint8_t* payload, size_t payload_len,
                 if (tmp) {
                     memcpy(tmp, str, slen);
                     tmp[slen] = '\0';
-                    result = ray_eval_str(tmp);
+                    /* The source object of the request's text: the frames
+                     * recorded from it are the request's own. */
+                    result = ray_eval_str_source(tmp, reply_trace.want ? &req_source : NULL);
                     ray_sys_free(tmp);
                 }
             }
@@ -904,6 +922,7 @@ static ray_t* eval_payload_core(uint8_t* payload, size_t payload_len,
      * client blocks forever waiting for a reply (issue #285). */
     if (result && ray_is_lazy(result))
         result = ray_lazy_materialize(result);  /* consumes the retain */
+    eval_error = result && RAY_IS_ERR(result);
 
     if (record_lifts) {
         ray_err_t ne = lifts.n > 0 ? journal_lift_note(req_gen, req_off, lifts.ids, lifts.n) : RAY_OK;
@@ -914,6 +933,7 @@ static ray_t* eval_payload_core(uint8_t* payload, size_t payload_len,
             if (result && RAY_IS_ERR(result)) ray_error_free(result);
             else if (result) ray_release(result);
             result = ray_error("io", "journal write failed; the trusted calls of this request will not replay");
+            eval_error = false;   /* not raised where the frames say */
         }
     }
 
@@ -933,6 +953,12 @@ static ray_t* eval_payload_core(uint8_t* payload, size_t payload_len,
             }
         }
     }
+
+    /* The frames the client asked for, on the error it gets back.  A raise
+     * made again above keeps the frames of the raise. */
+    if (reply_trace.want && eval_error && result && RAY_IS_ERR(result) && result != RAY_OOM_OBJ)
+        ray_err_set_trace(result, ray_error_reply_trace(req_source, reply_trace.restricted));
+    if (req_source) ray_release(req_source);
 
     ray_qlog_end(&qc, qsrc, qsrc_len, result);
     if (__VM) {
@@ -1097,6 +1123,18 @@ typedef struct {
     int64_t          opened_ns;
 } ray_ipc_conn_data_t;
 
+/* Send `result` as the reply on `sel`.  An error goes with the frames hung
+ * on it only to a client that asked for them (RAY_IPC_CAP_ETRACE). */
+static void send_response(ray_selector_t* sel, ray_t* result, size_t threshold,
+                          uint8_t extra_flags)
+{
+    ray_ipc_conn_data_t* cd = (ray_ipc_conn_data_t*)sel->data;
+    bool prev = ray_serde_error_trace(cd && (cd->peer_caps & RAY_IPC_CAP_ETRACE));
+    send_response_impl(sel, result, threshold, extra_flags);
+    ray_serde_error_trace(prev);
+}
+
+
 #ifdef RAY_IPC_XPORT
 static void rdma_pending_forget(ray_ipc_conn_data_t* cd);
 #endif
@@ -1144,15 +1182,16 @@ int ray_ipc_xport_policy_parse(const char* s, size_t n)
     return -1;
 }
 
-/* What this process puts in its greeting: the upgrade capability, when
- * the policy allows any transport and the build has them. */
+/* What this process puts in its greeting: errors with the server's frames,
+ * always, and the upgrade capability, when the policy allows any transport
+ * and the build has them. */
 static uint8_t our_caps(int policy)
 {
 #ifdef RAY_IPC_XPORT
-    return policy == RAY_IPC_XPORT_TCP ? 0 : RAY_IPC_CAP_XPORT;
+    return (uint8_t)(RAY_IPC_CAP_ETRACE | (policy == RAY_IPC_XPORT_TCP ? 0 : RAY_IPC_CAP_XPORT));
 #else
     (void)policy;
-    return 0;
+    return RAY_IPC_CAP_ETRACE;
 #endif
 }
 
@@ -1787,7 +1826,12 @@ static ray_t* ipc_read_payload(ray_poll_t* poll, ray_selector_t* sel)
          * (ipc_request_enter says in what order, and why). */
         ipc_req_ctx_t rc;
         ipc_request_enter(&rc, (int)sel->fd, cancel_seq, (int)hdr.msgtype);
+        g_reply_trace = (ipc_reply_trace_t){
+            .want = hdr.msgtype == RAY_IPC_MSG_SYNC && (cd->peer_caps & RAY_IPC_CAP_ETRACE),
+            .restricted = cd->restricted,
+        };
         result = eval_payload(payload->data, (size_t)payload->offset, &hdr);
+        g_reply_trace = (ipc_reply_trace_t){0};
         if (ipc_request_leave(&rc)) taken = 1;
     }
 

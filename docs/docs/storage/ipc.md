@@ -35,6 +35,8 @@ Every IPC connection opens with a 2-byte exchange before any framed payload flow
 
 The high four bits of the second byte are capabilities. A client that can move a connection off TCP sets `0x10` (`RAY_IPC_CAP_XPORT`); a server that can too answers with the bit set, in the same byte as the auth flag. A server only ever sets capability bits when the client advertised some, so an older client, which sends a zero and refuses any reply byte but `0x00` or `0x01`, never sees one; an older server ignores the client's byte and answers as before, so a newer client simply stays on TCP. See [Transports](#transports).
 
+Every client also sets `0x20` (`RAY_IPC_CAP_ETRACE`): it takes errors with the server's frames. A server that knows the bit answers it, and then an error it replies with carries a trace record (see [Errors with the server's frames](#errors-with-the-servers-frames)). A server that does not know the bit leaves it out of its answer and sends errors as before, and a client that does not set it (an older one, or a peer that sends a zero) gets errors as before from any server. No version changes: both directions keep working with peers on either side of the change.
+
 ## Transports { #transports }
 
 A connection between two Rayforce processes starts on TCP and, once the handshake has shown that both sides can, moves to a faster road for its bytes. The frames stay exactly the same — header, serialised payload, sync/async/response semantics, hooks, journaling, restricted mode — only where the bytes travel changes. The TCP socket stays open and carries nothing more; it is how either side learns that the peer has gone.
@@ -400,6 +402,44 @@ Version 4 extends an error payload from its eight-byte category field to
 error's own message, the text it was raised with. Version
 3 error records remain readable as category-only errors so persisted objects
 and journals survive the upgrade.
+
+### Errors with the server's frames { #errors-with-the-servers-frames }
+
+An error a server answers with may carry its frames, where it was raised
+there (the frames `try` hands a handler as `trace`). Only a server that
+agreed `RAY_IPC_CAP_ETRACE` with the client writes them, and only in a
+reply: `ser`, saved objects, `.qdb` snapshots and the journal never do. The
+record follows the message. Byte 7 of the category field, zero otherwise,
+is `0x01`, and then come a one-byte count of entries (1 to 18) and the
+entries, each a kind byte followed by its fields, in the frame's byte order:
+
+| Kind | Fields | The entry |
+|---|---|---|
+| `0` | `file_len` (2 bytes, at most 4096), `file`, `line` (4), `col` (4) | a frame, `{file line col}` |
+| `1` | `n` (4) | `{more: n}`, the frames past the first 16 |
+| `2` | `n` (4) | `{hidden: n}`, server-side frames a restricted server leaves out |
+
+The client checks the whole record against these bounds and the bytes it
+has before it reads or allocates anything; a record that breaks one is a
+`domain` error in place of the reply.
+
+A server started with `-U` keeps only the frames that lie in the
+request's own text, the text the client sent, and puts one `{hidden: n}`
+in place of all the others, so no file name, line or function of its own
+code reaches the client. A frame is the request's own when it was
+recorded from the text object the server made when it parsed the
+request: server-side text that merely equals the request, or has the
+same name (`repl`), stays hidden, so the rule cannot be used to test a
+guess of a server file's text. A request sent as a parsed expression
+rather than text has no text of its own: all its frames are hidden.
+
+A file name a server sends is shown with its control bytes escaped, as a
+string is inside a printed dict or list (`\033` for ESC, `\n`,
+`\t`): in the REPL's `on server:` lines and in a printed `remote`. A
+server cannot put terminal control sequences on the client's screen
+through it. A server
+started with `-u` (a password only) is not restricted and sends every
+frame, its file names as they were given.
 
 The compatibility is one way. Journals, `.qdb` snapshots and serialized
 objects written by a version 4 binary cannot be read by a version 3 binary,

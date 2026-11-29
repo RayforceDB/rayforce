@@ -649,7 +649,7 @@ static const ray_sig_entry_t own_sigs[] = {
      "Bind value to global variable"},
     /* docs: . Returns the value it binds, so a large value assigned through `.ipc.send` comes back whole as the reply: `(.ipc.send h "(do (set x expr) null)")` assigns it and replies `null` (see [Remote assignments](../namespaces/ipc.md#remote-assignments)) */
     {"try", "(try <expr> <handler: fn of the error, or a fallback value>)",
-     "Error handling: (try expr handler-fn-or-fallback-value); the handler gets the raised value, or `{code msg}` for an engine error (`usage` when it is about a builtin's call, `trace`, its frames, when it was raised inside a function)"},
+     "Error handling: (try expr handler-fn-or-fallback-value); the handler gets the raised value, or `{code msg}` for an engine error (`usage` when it is about a builtin's call, `trace`, its frames, when it was raised inside a function, `remote`, the frames of a server it came back from)"},
     {"eval", "(eval <expr: a parsed expression>)",
      "Evaluate a parsed Rayfall expression"},
     {"load", "(load <path: str>)",

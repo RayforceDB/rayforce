@@ -57,7 +57,33 @@ A function a builtin calls back (the function given to `map`, `fold` or `pmap`) 
 
 There is no `trace` key when nothing was raised inside a function: an error in an expression at the top level, such as `(try (+ 1 'a) (fn [e] e))`, gives `{code msg usage}` only, and an error inside a function that was built without its source text (`(eval (parse "(fn ...)"))`) has a frame only for the call site that called it. A `raise` hands the handler the raised value itself, so it has no trace. A handler that is a plain value builds no dict and no trace, so a `try` used as a fallback in a loop costs nothing more than before.
 
-The frames stay on this process: an error that comes back from a server over IPC has its code and message only.
+### Errors From a Server
+
+An error that comes back from a server over IPC has the server's frames as `remote`, next to `trace` (the frames on this side, when `.ipc.send` was called inside a function). They have the same shape as `trace`: where the server raised it, then each call up to the request, ending with the request's own text (`repl`, line 1):
+
+```lisp
+(set h (.ipc.open "127.0.0.1:5100"))
+(try (.ipc.send h "(outer 5)") (fn [e] (at e 'remote)))
+; (list {file:"srv.rfl" line:1 col:20} {file:"srv.rfl" line:2 col:32} {file:"repl" line:1 col:1})
+```
+
+A server started with `-U` sends only the frames in the request's own text (the text it parsed for this request, not other text that is the same), and one `{hidden: n}` in place of the frames of its own code, with no file, line or name of them:
+
+```lisp
+(try (.ipc.send h "(+ 1 (outer 5))") (fn [e] (at e 'remote)))
+; (list {hidden:2} {file:"repl" line:1 col:6})
+```
+
+The REPL prints the server's frames under the error line, a file name's control bytes escaped (`\033`):
+
+```text
+error: name: 'column' undefined
+  on server: srv.rfl:1:20
+  on server: srv.rfl:2:32
+  on server: repl:1:1
+```
+
+A server that predates this sends no frames, and the error has no `remote` key. The wire details are in [IPC & Serialization](../storage/ipc.md#errors-with-the-servers-frames).
 
 !!! note "Division by zero is not an error"
 
@@ -238,7 +264,7 @@ An error raised inside a function, and any error the parser reports, also prints
    ╰─ in parse
 ```
 
-The same applies to a script run with `rayforce file.rfl`, a file read with `load`, and the text given to `parse`. A client that sends text over IPC receives the error's kind and message, as for any other error.
+The same applies to a script run with `rayforce file.rfl`, a file read with `load`, and the text given to `parse`. A client that sends text over IPC receives the error's kind and message, and the server's frames (see [Errors From a Server](#errors-from-a-server)).
 
 Lines and columns count from 1, and a column counts characters, so a tab or a character such as `é` or `日` is one column. The marker keeps its place under the point whatever comes before it on the line: the line's tabs are repeated, a wide character such as `日` or `🚀` takes two cells, and a combining mark such as the accent in `é` written as `e` and U+0301 takes none. The width of each character comes from a table of the standard wide and zero-width Unicode ranges, one character at a time: a sequence that a terminal draws as one symbol, such as an emoji joined with U+200D, may still shift the marker. A very long line is shown as the part around the point, cut with `...`, and its column is still exact; a parse error has its line and column however long the line or the file.
 
@@ -491,7 +517,7 @@ If a computed column expression fails inside `select`, the entire select produce
 
 | Pattern | Syntax | Behavior |
 |---|---|---|
-| Catch errors | `(try expr handler)` | On failure, calls handler with the raised value, or `{code msg}` for an engine error (`usage` for a bad call of a builtin, `trace` when raised inside a function) |
+| Catch errors | `(try expr handler)` | On failure, calls handler with the raised value, or `{code msg}` for an engine error (`usage` for a bad call of a builtin, `trace` when raised inside a function, `remote` for a server's frames) |
 | Raise error | `(raise value)` | Triggers error, value passed to nearest try handler |
 | Test for null | `(nil? x)` | Returns `true` for any null form, `false` otherwise |
 | Typed null int | `0Ni` | Propagates through arithmetic |

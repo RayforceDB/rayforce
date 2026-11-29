@@ -47,6 +47,7 @@
 #include "core/profile.h"
 #include "core/qlog.h"
 #include "table/sym.h"
+#include "table/dict.h"
 #include <inttypes.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -640,6 +641,58 @@ static void fmt_error_with_trace(FILE* fp, ray_t* err, ray_t* trace, bool use_co
     fprintf(fp, "\n");
 }
 
+/* The integer or string under `key` in the dict `d`, or NULL (borrowed). */
+static ray_t* repl_frame_at(ray_t* d, const char* key) {
+    if (!d || RAY_IS_ERR(d) || d->type != RAY_DICT) return NULL;
+    int64_t i = ray_dict_find_sym(d, ray_sym_intern(key, strlen(key)));
+    ray_t* vals = ray_dict_vals(d);
+    if (i < 0 || !vals || vals->type != RAY_LIST || i >= vals->len) return NULL;
+    return ((ray_t**)ray_data(vals))[i];
+}
+
+/* Write a file name a server sent, its control bytes escaped as a
+ * string's are inside a printed dict or list (\n, \r, \t, \NNN, and a
+ * backslash doubled): a server cannot put terminal control sequences on
+ * the client's screen through it. */
+static void repl_put_escaped(FILE* fp, const char* p, size_t n) {
+    for (size_t i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)p[i];
+        if (c == '\\') fputs("\\\\", fp);
+        else if (c == '\n') fputs("\\n", fp);
+        else if (c == '\r') fputs("\\r", fp);
+        else if (c == '\t') fputs("\\t", fp);
+        else if (c < 0x20 || c == 0x7f) fprintf(fp, "\\%03o", c);
+        else fputc((int)c, fp);
+    }
+}
+
+/* Under the line of an error that came back from a server, the server's
+ * frames (ray_err_trace): where it was raised there, innermost first. */
+static void repl_print_remote_trace(FILE* fp, ray_t* err, bool use_color) {
+    ray_t* t = ray_err_trace(err);
+    if (!t || t->type != RAY_LIST) return;
+    for (int64_t i = 0; i < t->len; i++) {
+        ray_t* f = ((ray_t**)ray_data(t))[i];
+        ray_t* file = repl_frame_at(f, "file");
+        ray_t* line = repl_frame_at(f, "line");
+        ray_t* col = repl_frame_at(f, "col");
+        ray_t* more = repl_frame_at(f, "more");
+        ray_t* hidden = repl_frame_at(f, "hidden");
+        if (use_color) fprintf(fp, "\033[90m");
+        bool ints = line && line->type == -RAY_I64 && col && col->type == -RAY_I64;
+        if (file && file->type == -RAY_STR && ints) {
+            fputs("  on server: ", fp);
+            repl_put_escaped(fp, ray_str_ptr(file), ray_str_len(file));
+            fprintf(fp, ":%" PRId64 ":%" PRId64 "\n", line->i64, col->i64);
+        }
+        else if (more && more->type == -RAY_I64)
+            fprintf(fp, "  on server: ... %" PRId64 " more frames\n", more->i64);
+        else if (hidden && hidden->type == -RAY_I64)
+            fprintf(fp, "  on server: %" PRId64 " frames of the server's own code\n", hidden->i64);
+        if (use_color) fprintf(fp, "\033[0m");
+    }
+}
+
 /* Pretty-print a result value */
 static void repl_print_result(FILE* fp, ray_t* val, bool use_color) {
     RAY_ASSERT_VALUE(val);
@@ -661,6 +714,7 @@ static void repl_print_result(FILE* fp, ray_t* val, bool use_color) {
             if (use_color) fprintf(fp, "\033[0m");
             fprintf(fp, "\n");
         }
+        repl_print_remote_trace(fp, val, use_color);
         return;
     }
     ray_fmt_pp_print(fp, val);
@@ -855,11 +909,13 @@ static void eval_and_print_remote(const char* input) {
         return;
     }
     if (RAY_IS_ERR(resp)) {
-        const char* what = (const char*)resp->sdata;
+        const char* what = ray_err_code(resp);
         fprintf(stderr, "error: %s\n", what && *what ? what : "ipc");
+        repl_print_remote_trace(stderr, resp, false);
         /* Do NOT auto-disconnect on error — most rayfall errors (type,
          * domain, parse, etc.) are recoverable at the REPL level.  The
          * user can call (.repl.disconnect) explicitly if they prefer. */
+        ray_error_free(resp);   /* not reference counted: freed, not released */
         return;
     }
 
@@ -881,9 +937,17 @@ static void eval_and_print_remote(const char* input) {
         ray_lang_print(stdout, result);
         fputc('\n', stdout);
     } else if (result && RAY_IS_ERR(result)) {
-        fprintf(stderr, "error: %s\n", (const char*)result->sdata);
+        fprintf(stderr, "error: %s\n", ray_err_code(result));
+        repl_print_remote_trace(stderr, result, false);
     }
     fflush(stdout);
+    /* An error cell is not reference counted: freed, not released with
+     * the list. */
+    if (resp->type == RAY_LIST && resp->rc == 1)
+        for (int64_t i = 0; i < resp->len; i++) {
+            ray_t** cells = (ray_t**)ray_data(resp);
+            if (cells[i] && RAY_IS_ERR(cells[i])) { ray_error_free(cells[i]); cells[i] = NULL; }
+        }
     ray_release(resp);
 }
 

@@ -262,6 +262,11 @@ ray_t* ray_eval(ray_t* obj);
 
 /* Parse + eval convenience. */
 ray_t* ray_eval_str(const char* source);
+/* As ray_eval_str, and *source_out (when given) is a reference to the
+ * source object made for `source` (its nfo's text), owned by the caller,
+ * or NULL: the object every frame recorded from this text holds, so a
+ * caller can tell those frames by identity (ray_error_reply_trace). */
+ray_t* ray_eval_str_source(const char* source, ray_t** source_out);
 
 /* Compile a lambda's body to bytecode. Called lazily on first invocation. */
 void ray_compile(ray_t* lambda);
@@ -318,6 +323,12 @@ void   ray_clear_error_trace(void);
 /* Drop the keys vector a caught error's frame dicts share (one per thread,
  * see try_frame_keys): before the thread's heap is handed on or torn down. */
 void   ray_try_trace_keys_clear(void);
+/* The frames a server sends back with the error its request raised: from
+ * the error trace, as a `try` handler gets them; under restricted only
+ * those whose source is `own` (the object ray_eval_str_source made for the
+ * request's text, compared by identity; NULL when it was no text), the
+ * rest one {hidden: n}.  Owned, or NULL when there is no frame. */
+ray_t* ray_error_reply_trace(ray_t* own, bool restricted);
 
 /* Pending uncaught (raise x) value.  ray_raise_clear drops it — call at each
  * top-level evaluation boundary (ray_eval_str does).  ray_raise_render
