@@ -1997,6 +1997,67 @@ static test_result_t test_str_vec_guards(void) {
 
 /* ---- str_vec_insert_at: middle + boundaries ---------------------------- */
 
+/* ray_str_vec_insert_at is a growing write (#1942): on success it takes the
+ * caller's vector, so the caller releases the answer, not the input; on a
+ * failure the vector is untouched, the caller's, and the _take form releases
+ * it.  It used to borrow the vector: `v = ray_str_vec_insert_at(v, ...)`
+ * leaked the old one, and a caller that released v itself afterwards is now
+ * a stale release.  The heap trace balances on every path. */
+static test_result_t test_str_vec_insert_at_takes(void) {
+    ray_heap_gc();
+    TEST_ASSERT_TRUE(ray_mem_trace_begin());
+    ray_t* v = ray_vec_new(RAY_STR, 2);
+    v = ray_str_vec_append_take(v, "aa", 2);
+    v = ray_str_vec_append_take(v, "a pooled string past twelve bytes", 33);
+    TEST_ASSERT_FALSE(RAY_IS_ERR(v));
+
+    /* success on an unshared vector: v taken, the answer owned */
+    ray_t* r = ray_str_vec_insert_at(v, 1, "mid", 3);
+    TEST_ASSERT_FALSE(RAY_IS_ERR(r));
+    TEST_ASSERT_EQ_I(r->len, 3);
+    v = r;                                      /* nothing else to release */
+
+    /* success on a shared vector: the other holder keeps its vector */
+    ray_t* keep = v; ray_retain(keep);
+    r = ray_str_vec_insert_at(v, 0, "front", 5);
+    TEST_ASSERT_FALSE(RAY_IS_ERR(r));
+    TEST_ASSERT_TRUE(r != keep);
+    TEST_ASSERT_EQ_I(keep->rc, 1);              /* the reference v gave up */
+    TEST_ASSERT_EQ_I(keep->len, 3);
+    TEST_ASSERT_EQ_I(r->len, 4);
+    size_t l = 0;
+    TEST_ASSERT_MEM_EQ(5, ray_str_vec_get(r, 0, &l), "front");
+    ray_release(keep);
+    v = r;
+
+    /* a failure on an unshared vector: v untouched, still the caller's */
+    ray_t* e = ray_str_vec_insert_at(v, 99, "x", 1);
+    TEST_ASSERT_TRUE(RAY_IS_ERR(e));
+    ray_error_free(e);
+    TEST_ASSERT_EQ_I(v->rc, 1);
+    TEST_ASSERT_EQ_I(v->len, 4);
+
+    /* a failure on a shared vector: both references as they were */
+    ray_retain(v);
+    e = ray_str_vec_insert_at(v, -1, "x", 1);
+    TEST_ASSERT_TRUE(RAY_IS_ERR(e));
+    ray_error_free(e);
+    TEST_ASSERT_EQ_I(v->rc, 2);
+    ray_release(v);
+
+    /* the _take form releases the input on a failure */
+    ray_retain(v);                              /* watch it */
+    e = ray_str_vec_insert_at_take(v, 99, "x", 1);
+    TEST_ASSERT_TRUE(RAY_IS_ERR(e));
+    ray_error_free(e);
+    TEST_ASSERT_EQ_I(v->rc, 1);                 /* the take's reference went */
+    ray_release(v);
+    ray_heap_gc();
+    ray_mem_trace_t tr; ray_mem_trace_end(&tr);
+    TEST_ASSERT_EQ_I(tr.net_bytes, 0);
+    PASS();
+}
+
 static test_result_t test_str_vec_insert_at_paths(void) {
     ray_t* v = ray_vec_new(RAY_STR, 3);
     v = ray_str_vec_append(v, "aa", 2);
@@ -3455,6 +3516,7 @@ const test_entry_t vec_entries[] = {
     { "vec/str_set_paths", test_str_vec_set_paths, vec_setup, vec_teardown },
     { "vec/str_guards", test_str_vec_guards, vec_setup, vec_teardown },
     { "vec/str_insert_at_paths", test_str_vec_insert_at_paths, vec_setup, vec_teardown },
+    { "vec/str_insert_at_takes", test_str_vec_insert_at_takes, vec_setup, vec_teardown },
     { "vec/str_compact_paths", test_str_vec_compact_paths, vec_setup, vec_teardown },
     { "vec/str_compact_all_dead", test_str_vec_compact_all_dead, vec_setup, vec_teardown },
     { "vec/copy_nulls_paths", test_vec_copy_nulls_paths, vec_setup, vec_teardown },

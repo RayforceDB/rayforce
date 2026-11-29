@@ -41094,9 +41094,10 @@ ray_t* ray_insert(ray_t** args, int64_t n) {
                     int64_t i = idx_arg->i64;
                     if (val->type == -tt) {
                         if (tt == RAY_STR) {
-                            result = ray_str_vec_insert_at(tbl, i,
+                            /* a growing write: tbl is taken on success,
+                             * released here on failure (#1942) */
+                            result = ray_str_vec_insert_at_take(tbl, i,
                                         ray_str_ptr(val), ray_str_len(val));
-                            ray_release(tbl);
                         } else if (tt == RAY_SYM) {
                             int64_t s = val->i64;
                             tbl = ray_vec_insert_at_take(tbl, i, &s);

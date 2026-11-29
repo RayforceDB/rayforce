@@ -116,8 +116,9 @@ static test_result_t test_own_list_items(void) {
     PASS();
 }
 
-/* ray_list_insert_many and ray_str_vec_insert_at borrow their vector and
- * answer a new one: the caller releases both. */
+/* ray_str_vec_insert_at is a growing write (#1942): it takes its vector,
+ * so the caller releases only the answer.  ray_list_insert_many borrows its
+ * list and answers a new one: the caller releases both. */
 static test_result_t test_own_insert_borrows(void) {
     ray_heap_gc();
     TEST_ASSERT_TRUE(ray_mem_trace_begin());
@@ -127,11 +128,9 @@ static test_result_t test_own_insert_borrows(void) {
     v = nv;
     ray_t* r = ray_str_vec_insert_at(v, 0, "a", 1);
     TEST_ASSERT_FALSE(RAY_IS_ERR(r));
-    TEST_ASSERT_TRUE(r != v);
-    TEST_ASSERT_EQ_I(v->rc, 1);
-    TEST_ASSERT_EQ_I(v->len, 1);
     TEST_ASSERT_EQ_I(r->len, 2);
-    ray_release(r); ray_release(v);
+    TEST_ASSERT_EQ_I(r->rc, 1);
+    ray_release(r);                       /* not v: the write took it */
 
     ray_t* l = ray_list_new(1);
     ray_t* a = ray_i64(1);
