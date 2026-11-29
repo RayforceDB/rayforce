@@ -265,9 +265,23 @@ symbol against a number. `==` and `!=` against a null answer without
 looking at the other type: `(== 2024.01.02 0N)` is `false`.
 
 The same rule holds inside a query, with the same errors. The one difference
-is a string literal, which a query reads as a symbol, so `(== sym "AAPL")`
-compares a `SYM` column with the symbol `AAPL`, and `in` reads a set of
-strings the same way: `(in sym (list "AAPL" "MSFT"))` and
+is a string, which a query reads as a symbol, so `(== sym "AAPL")`
+compares a `SYM` column with the symbol `AAPL`. This holds for every
+comparison (`==` `!=` `<` `<=` `>` `>=`, and `within`, their pair) and
+for every string atom, written or computed while the query runs, against
+any `SYM` value, whether the planner runs the comparison or the evaluator
+does (a mapped column, a lambda's result, an output, `by:`, `update`).
+`==` and `!=` look the string up in the value's own symbols: a string no
+symbol spells matches nothing, and `""` is the null symbol. `<` `<=` `>`
+`>=` order a symbol by its text against the string's bytes, the order of
+`asc` on symbols, so `(>= sym "c")` keeps `kiwi` and `zoo` but not `Kiwi`.
+Nothing is interned: a string that is not yet a symbol stays one. A string
+vector, or a string column, against a symbol is still a `type` error, as
+outside a query. A list of strings is compared cell by cell, each string as
+the symbol it spells, as a list of symbols would be, on both routes; a cell
+that is not a string compares as itself (a number is a `type` error), and
+outside a query a list of strings against a symbol stays a `type` error. `min` and `max` of a symbol and a string stay a `type`
+error too. `in` reads a set of strings the same way: `(in sym (list "AAPL" "MSFT"))` and
 `(in sym ["AAPL" "MSFT"])` keep the rows holding either symbol. Each string
 is looked up in the column's own symbols, so a string no row holds matches
 nothing, and `""` selects the null rows, as `(== sym "")` does. A set

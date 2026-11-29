@@ -395,6 +395,8 @@ ray_t* ray_max2_fn(ray_t* a, ray_t* b);
 ray_t* ray_eq_fn(ray_t* a, ray_t* b);
 ray_t* ray_identical_fn(ray_t* a, ray_t* b);
 ray_t* ray_neq_fn(ray_t* a, ray_t* b);
+/* In a query, a SYM against a string atom by the symbol it spells (#1936); NULL otherwise */
+ray_t* ray_cmp_sym_text(uint16_t op, ray_t* a, ray_t* b);
 
 /* Logic */
 ray_t* ray_and_fn(ray_t* a, ray_t* b);
