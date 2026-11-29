@@ -128,13 +128,15 @@ ray_t* ray_list_set(ray_t* list, int64_t idx, ray_t* item) {
 
     ray_t** slots = (ray_t**)ray_data(list);
 
-    /* Release old item */
+    /* The new item is retained before the old one is released (#1941): the
+     * old one's release may end the new one, when the slot holds the only
+     * reference to it (the same item set again) or holds the only reference
+     * to a value that holds it.  The same item is a no-op. */
     ray_t* old = slots[idx];
-    if (old) ray_release(old);
-
-    /* Store new item and retain it */
+    if (item == old) return list;
     slots[idx] = item;
     if (item) ray_retain(item);
+    if (old) ray_release(old);
 
     return list;
 }
