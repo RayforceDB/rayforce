@@ -930,9 +930,16 @@ static ray_err_t env_bind_global_impl(int64_t sym_id, ray_t* val, int is_user) {
             env_unlock();
             return RAY_OK;
         }
-        if (g_env.vals[i]) ray_release(g_env.vals[i]);
-        ray_retain(val);
-        g_env.vals[i] = val;
+        /* The new value is retained before the old one is released (#1946):
+         * the old one's release may end the new one, when the binding holds
+         * the only reference to it (the same value bound again) or to a value
+         * that holds it.  The same value is a no-op. */
+        ray_t* old = g_env.vals[i];
+        if (old != val) {
+            g_env.vals[i] = val;
+            ray_retain(val);
+            if (old) ray_release(old);
+        }
         /* User write upgrades a builtin slot to user-defined, so a
          * (set + 42) override survives snapshot/restore.  A builtin
          * re-bind (e.g. theoretical hot reload) leaves the existing
@@ -987,9 +994,13 @@ static ray_err_t env_frame_bind_rows(ray_scope_frame_t* f, int64_t sym_id, ray_t
                 f->count--;
                 return RAY_OK;
             }
-            if (f->vals[i]) ray_release(f->vals[i]);
-            ray_retain(val);
-            f->vals[i] = val;
+            /* Retain before release, as the global binder (#1946). */
+            ray_t* old = f->vals[i];
+            if (old != val) {
+                f->vals[i] = val;
+                ray_retain(val);
+                if (old) ray_release(old);
+            }
             f->rows[i] = rows;
             return RAY_OK;
         }

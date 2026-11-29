@@ -17006,7 +17006,166 @@ static test_result_t test_col_file_messages(void) {
     PASS();
 }
 
+/* ---- #1946: a binding given the value it holds ----
+ * The env binders released the old value before they retained the new one.
+ * When the two were one value and the binding held its only reference
+ * (ray_env_set(n, ray_env_get(n))), or the new value was held only inside
+ * the old one, the release freed it and the retain then touched the freed
+ * block, which the binding kept.  The heap trace shows what a rebinding
+ * frees: nothing still referenced may go. */
+#define ES_TEXT "a string longer than seven bytes"
+static bool es_is(ray_t* s, const char* want) {
+    return s && !RAY_IS_ERR(s) && s->type == -RAY_STR && ray_str_len(s) == strlen(want) &&
+           memcmp(ray_str_ptr(s), want, strlen(want)) == 0;
+}
+static test_result_t test_env_set_same_value(void) {
+    ray_mem_trace_t tr;
+    int64_t n = ray_sym_intern("env_same_x", 10);
+    ray_t* v = ray_str(ES_TEXT, strlen(ES_TEXT));
+    TEST_ASSERT_EQ_I(ray_env_set(n, v), RAY_OK);
+    ray_release(v);                            /* the binding holds the only reference */
+    TEST_ASSERT_EQ_I(v->rc, 1);
+
+    /* the value the binding already holds: nothing freed */
+    ray_heap_gc();
+    TEST_ASSERT_TRUE(ray_mem_trace_begin());
+    TEST_ASSERT_EQ_I(ray_env_set(n, ray_env_get(n)), RAY_OK);
+    ray_mem_trace_end(&tr);
+    TEST_ASSERT_EQ_I(tr.free_count, 0);
+    TEST_ASSERT_TRUE(ray_env_get(n) == v);
+    TEST_ASSERT_EQ_I(v->rc, 1);
+    TEST_ASSERT_TRUE(es_is(v, ES_TEXT));
+
+    /* a value held only inside the old binding: the old value goes, the
+     * new one stays */
+    ray_t* c = ray_str("inner " ES_TEXT, strlen("inner " ES_TEXT));
+    ray_t* l = ray_list_new(1);
+    l = ray_list_append_take(l, c);
+    TEST_ASSERT_FALSE(RAY_IS_ERR(l));
+    ray_release(c);
+    TEST_ASSERT_EQ_I(ray_env_set(n, l), RAY_OK);
+    ray_release(l);                            /* the binding holds l, l holds c */
+    TEST_ASSERT_EQ_I(ray_env_set(n, ray_list_get(ray_env_get(n), 0)), RAY_OK);
+    TEST_ASSERT_TRUE(ray_env_get(n) == c);
+    TEST_ASSERT_EQ_I(c->rc, 1);
+    TEST_ASSERT_TRUE(es_is(c, "inner " ES_TEXT));
+    PASS();
+}
+
+/* The local-frame binder (env_frame_bind_rows, behind ray_env_set_local)
+ * had the same order: the same two cases on a pushed scope.  The Rayfall
+ * local case above cannot reach it (the evaluated value carries the stack's
+ * own reference), so this is the frame binder's test. */
+static test_result_t test_env_set_local_same_value(void) {
+    ray_mem_trace_t tr;
+    TEST_ASSERT_EQ_I(ray_env_push_scope(), RAY_OK);
+    int64_t n = ray_sym_intern("frame_same_x", 12);
+    ray_t* v = ray_str(ES_TEXT, strlen(ES_TEXT));
+    TEST_ASSERT_EQ_I(ray_env_set_local(n, v), RAY_OK);
+    ray_release(v);                            /* the frame holds the only reference */
+    TEST_ASSERT_EQ_I(v->rc, 1);
+
+    /* the value the frame already holds: nothing freed */
+    ray_heap_gc();
+    TEST_ASSERT_TRUE(ray_mem_trace_begin());
+    TEST_ASSERT_EQ_I(ray_env_set_local(n, ray_env_get_local(n)), RAY_OK);
+    ray_mem_trace_end(&tr);
+    TEST_ASSERT_EQ_I(tr.free_count, 0);
+    TEST_ASSERT_TRUE(ray_env_get_local(n) == v);
+    TEST_ASSERT_EQ_I(v->rc, 1);
+    TEST_ASSERT_TRUE(es_is(v, ES_TEXT));
+
+    /* a value held only inside the old one: the old value goes, it stays */
+    ray_t* c = ray_str("inner " ES_TEXT, strlen("inner " ES_TEXT));
+    ray_t* l = ray_list_new(1);
+    l = ray_list_append_take(l, c);
+    TEST_ASSERT_FALSE(RAY_IS_ERR(l));
+    ray_release(c);
+    TEST_ASSERT_EQ_I(ray_env_set_local(n, l), RAY_OK);
+    ray_release(l);                            /* the frame holds l, l holds c */
+    TEST_ASSERT_EQ_I(ray_env_set_local(n, ray_list_get(ray_env_get_local(n), 0)), RAY_OK);
+    TEST_ASSERT_TRUE(ray_env_get_local(n) == c);
+    TEST_ASSERT_EQ_I(c->rc, 1);
+    TEST_ASSERT_TRUE(es_is(c, "inner " ES_TEXT));
+    ray_env_pop_scope();
+    PASS();
+}
+
+/* ray_raise_fn kept the raised value the same way (#1946): it released the
+ * value the VM held before it retained the new one, so raising again the
+ * value it already holds, its only reference, freed it.  Not reachable from
+ * Rayfall, which passes an evaluated value of its own; a C caller can. */
+static test_result_t test_raise_same_value(void) {
+    ray_mem_trace_t tr;
+    ray_t* v = ray_str(ES_TEXT, strlen(ES_TEXT));
+    ray_t* e = ray_raise_fn(v);
+    TEST_ASSERT_TRUE(RAY_IS_ERR(e));
+    ray_error_free(e);
+    ray_release(v);                            /* the VM holds the only reference */
+    TEST_ASSERT_TRUE(__VM->raise_val == v);
+    TEST_ASSERT_EQ_I(v->rc, 1);
+    ray_heap_gc();
+    TEST_ASSERT_TRUE(ray_mem_trace_begin());
+    e = ray_raise_fn(__VM->raise_val);         /* the value it holds */
+    ray_mem_trace_end(&tr);
+    TEST_ASSERT_TRUE(RAY_IS_ERR(e));
+    ray_error_free(e);
+    TEST_ASSERT_EQ_I(tr.free_count, 0);
+    TEST_ASSERT_TRUE(__VM->raise_val == v);
+    TEST_ASSERT_EQ_I(v->rc, 1);
+    TEST_ASSERT_TRUE(es_is(v, ES_TEXT));
+    /* a new value replaces it: the old one goes */
+    ray_t* w = ray_i64(5);
+    e = ray_raise_fn(w);
+    ray_error_free(e);
+    ray_release(w);
+    TEST_ASSERT_TRUE(__VM->raise_val == w);
+    ray_release(__VM->raise_val);
+    __VM->raise_val = NULL;
+    PASS();
+}
+
+/* The same through Rayfall: a closure that answers the name it is bound to,
+ * rebound to that answer; a function that rebinds its own name while it
+ * runs; and a local rebound to its own value.  Each answers its value, and
+ * the heap trace balances once the names are unbound. */
+static test_result_t test_env_set_same_value_rayfall(void) {
+    static const struct { const char* src; const char* want; } cases[] = {
+        /* the closure reads the name it is bound to; rebinding f to (f) is
+         * binding it to itself */
+        { "(do (set envsv-f (fn [] envsv-f)) (set envsv-f (envsv-f)) (envsv-f) \"" ES_TEXT "\")", ES_TEXT },
+        /* rebinding the function's own name from inside it, while it runs */
+        { "(do (set envsv-g (fn [] (set envsv-g \"" ES_TEXT "\") \"done\")) (envsv-g))", "done" },
+        /* a local rebound to its own value */
+        { "((fn [] (let envsv-y (concat \"" ES_TEXT "\" \"\")) (set envsv-y envsv-y) envsv-y))", ES_TEXT },
+    };
+    /* The first pass warms what evaluation keeps for a source it has seen;
+     * the second is traced. */
+    for (int pass = 0; pass < 2; pass++) {
+        if (pass) { ray_heap_gc(); TEST_ASSERT_TRUE(ray_mem_trace_begin()); }
+        for (size_t k = 0; k < sizeof cases / sizeof cases[0]; k++) {
+            ray_t* r = ray_eval_str(cases[k].src);
+            if (!es_is(r, cases[k].want))
+                fprintf(stderr, "  case %zu: %s\n", k, RAY_IS_ERR(r) ? ray_err_msg(r) : "a different value");
+            TEST_ASSERT_TRUE(es_is(r, cases[k].want));
+            ray_release(r);
+        }
+        ray_t* g = ray_env_get(ray_sym_intern("envsv-g", 7));
+        TEST_ASSERT_TRUE(es_is(g, ES_TEXT));  /* the rebinding the body made */
+        TEST_ASSERT_EQ_I(ray_env_set(ray_sym_intern("envsv-f", 7), RAY_NULL_OBJ), RAY_OK);
+        TEST_ASSERT_EQ_I(ray_env_set(ray_sym_intern("envsv-g", 7), RAY_NULL_OBJ), RAY_OK);
+    }
+    ray_heap_gc();
+    ray_mem_trace_t tr; ray_mem_trace_end(&tr);
+    TEST_ASSERT_EQ_I(tr.net_bytes, 0);
+    PASS();
+}
+
 const test_entry_t lang_entries[] = {
+    { "lang/env/set_same_value", test_env_set_same_value, lang_setup, lang_teardown },
+    { "lang/env/set_local_same_value", test_env_set_local_same_value, lang_setup, lang_teardown },
+    { "lang/env/set_same_value_rayfall", test_env_set_same_value_rayfall, lang_setup, lang_teardown },
+    { "lang/raise/same_value", test_raise_same_value, lang_setup, lang_teardown },
     { "lang/query/group_wide_null_masks", test_group_wide_null_masks, lang_setup, lang_teardown },
     { "lang/callprof/error_unwinds", test_callprof_error_unwinds, lang_setup, lang_teardown },
     { "lang/query/like_pattern_probe_leaves_no_trace", test_like_pattern_probe_leaves_no_trace, lang_setup, lang_teardown },

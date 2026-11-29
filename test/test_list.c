@@ -38,6 +38,17 @@ static void list_teardown(void) {
     ray_heap_destroy();
 }
 
+/* For the tests that intern symbols: a symbol table as well. */
+static void list_sym_setup(void) {
+    ray_heap_init();
+    (void)ray_sym_init();
+}
+
+static void list_sym_teardown(void) {
+    ray_sym_destroy();
+    ray_heap_destroy();
+}
+
 /* ---- list_new ---------------------------------------------------------- */
 
 static test_result_t test_list_new(void) {
@@ -899,6 +910,7 @@ static test_result_t test_list_set_same_item_dict_table(void) {
     ray_heap_gc();
     ray_mem_trace_t tr;
     int64_t kid = ray_sym_intern("k", 1);
+    TEST_ASSERT_TRUE(kid >= 0);
     ray_t* keys = ray_sym_vec_new(RAY_SYM_W64, 1);
     keys = ray_vec_append_take(keys, &kid); TEST_ASSERT_FALSE(RAY_IS_ERR(keys));
     ray_t* vals = ray_list_new(1);
@@ -924,7 +936,9 @@ static test_result_t test_list_set_same_item_dict_table(void) {
     ray_t* t = ray_table_new(1);
     int64_t xs[] = {1, 2, 3};
     ray_t* col = ray_vec_from_raw(RAY_I64, xs, 3);
-    t = ray_table_add_col(t, ray_sym_intern("x", 1), col);
+    int64_t xid = ray_sym_intern("x", 1);
+    TEST_ASSERT_TRUE(xid >= 0);
+    t = ray_table_add_col(t, xid, col);
     TEST_ASSERT_FALSE(RAY_IS_ERR(t));
     ray_release(col);
     TEST_ASSERT_EQ_I(col->rc, 1);
@@ -943,7 +957,7 @@ const test_entry_t list_entries[] = {
     { "list/new", test_list_new, list_setup, list_teardown },
     { "list/append_get", test_list_append_get, list_setup, list_teardown },
     { "list/set_same_item", test_list_set_same_item, list_setup, list_teardown },
-    { "list/set_same_item_dict_table", test_list_set_same_item_dict_table, list_setup, list_teardown },
+    { "list/set_same_item_dict_table", test_list_set_same_item_dict_table, list_sym_setup, list_sym_teardown },
     { "list/set", test_list_set, list_setup, list_teardown },
     { "list/grow", test_list_grow, list_setup, list_teardown },
     { "list/empty", test_list_empty, list_setup, list_teardown },
