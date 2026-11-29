@@ -2578,6 +2578,18 @@ static inline __attribute__((always_inline)) ray_t* atomic_map_binary_op_c(ray_b
     int right_coll = is_collection(right);
 
     if (!left_coll && !right_coll) return fn(left, right);
+    /* A SYM value against a string in a query: the whole operand at once, by
+     * the symbol the string spells (ray_cmp_sym_text, #1936) */
+    if (RAY_UNLIKELY(left->type == RAY_SYM || right->type == RAY_SYM ||
+                     left->type == -RAY_SYM || right->type == -RAY_SYM)) {
+        uint16_t sop = fn == ray_eq_fn ? OP_EQ : fn == ray_neq_fn ? OP_NE :
+                       fn == ray_lt_fn ? OP_LT : fn == ray_lte_fn ? OP_LE :
+                       fn == ray_gt_fn ? OP_GT : fn == ray_gte_fn ? OP_GE : 0;
+        if (sop) {
+            ray_t* r = ray_cmp_sym_text(sop, left, right);
+            if (r) return r;
+        }
+    }
     /* A list's cells are mapped through here again (atomic_map_unary). */
     if ((left->type == RAY_LIST || right->type == RAY_LIST) && RAY_UNLIKELY(ray_stack_short()))
         return ray_error("limit", "value nested too deep for this thread's stack");

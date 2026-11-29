@@ -27,6 +27,7 @@
 #include "ops/walkmemo.h"
 #include "lang/format.h"   /* ray_type_name (error context) */
 #include "core/platform.h" /* ray_stack_short: the depth guard */
+#include "lang/env.h"       /* ray_env_query_scope_above */
 
 #include <assert.h>
 #include "ops/hash.h"
@@ -86,6 +87,51 @@ static inline int both_int_atoms(const ray_t* a, const ray_t* b) {
     return ia && ib;
 }
 
+/* In a query, a SYM value compared with a string atom reads the string as
+ * the symbol it spells (#1936), as the planned comparisons and `in` do
+ * (#1493): `==` and `!=` look the string up in the value's own symbols
+ * (ray_in_vec_exec: a string no cell holds matches nothing, "" is the
+ * null symbol), and `<` `<=` `>` `>=` order by the symbols' text against
+ * the string's bytes (exec_sym_order, the planned kernel).  Nothing is
+ * interned.  A string VECTOR (or a STR column) against a SYM is the
+ * planned route's type error, which a query keeps.  NULL when the pair is
+ * not a SYM and a string, or outside a query: the caller's own error. */
+static inline bool cmp_sym_val(const ray_t* x) { return x->type == RAY_SYM || x->type == -RAY_SYM; }
+
+ray_t* ray_cmp_sym_text(uint16_t op, ray_t* a, ray_t* b) {
+    bool as = cmp_sym_val(a), bs = cmp_sym_val(b);
+    if (!(as && (b->type == -RAY_STR || b->type == RAY_STR)) &&
+        !(bs && (a->type == -RAY_STR || a->type == RAY_STR)))
+        return NULL;
+    if (!ray_env_query_scope_above(0)) return NULL;
+    if (a->type == RAY_STR || b->type == RAY_STR) {
+        const char* an = ray_type_name((int8_t)(a->type < 0 ? a->type : -a->type));
+        const char* bn = ray_type_name((int8_t)(b->type < 0 ? b->type : -b->type));
+        if (op == OP_EQ || op == OP_NE)
+            return ray_error("type", "%s: incomparable operand types, got %s and %s",
+                             op == OP_EQ ? "=" : "<>", an, bn);
+        return ray_error("type", "cannot compare %s and %s", an, bn);
+    }
+    ray_t* sym = as ? a : b;
+    ray_t* r;
+    if (op == OP_EQ || op == OP_NE) {
+        r = ray_in_vec_exec(sym, as ? b : a, false);
+        if (!r) return NULL;
+        if (!RAY_IS_ERR(r) && op == OP_NE && r->type == RAY_BOOL) {
+            uint8_t* d = (uint8_t*)ray_data(r);
+            for (int64_t i = 0; i < r->len; i++) d[i] = !d[i];
+        }
+    } else {
+        r = exec_sym_order(op, a, b, ray_is_atom(a), ray_is_atom(b));
+    }
+    if (r && !RAY_IS_ERR(r) && ray_is_atom(sym) && r->type == RAY_BOOL && r->len == 1) {
+        bool v = ((uint8_t*)ray_data(r))[0] != 0;
+        ray_release(r);
+        return make_bool(v ? 1 : 0);
+    }
+    return r;
+}
+
 /* Comparison */
 ray_t* ray_gt_fn(ray_t* a, ray_t* b) {
     if (ray_has_timespan(a) || ray_has_timespan(b)) return ray_timespan_binary(OP_GT, a, b);
@@ -100,9 +146,12 @@ ray_t* ray_gt_fn(ray_t* a, ray_t* b) {
             return make_bool(RAY_ATOM_IS_NULL(b) && !RAY_ATOM_IS_NULL(a) ? 1 : 0);
         return make_bool(temporal_as_ns(a) > temporal_as_ns(b) ? 1 : 0);
     }
-    if (!is_numeric(a) || !is_numeric(b))
+    if (!is_numeric(a) || !is_numeric(b)) {
+        ray_t* st_ = ray_cmp_sym_text(OP_GT, a, b);
+        if (st_) return st_;
         return ray_error("type", "cannot compare %s and %s",
                          ray_type_name(a->type), ray_type_name(b->type));
+    }
     int na = RAY_ATOM_IS_NULL(a), nb = RAY_ATOM_IS_NULL(b);
     if (na && nb) return make_bool(0);       /* null == null → not > */
     if (na) return make_bool(0);             /* null > X → false */
@@ -123,9 +172,12 @@ ray_t* ray_lt_fn(ray_t* a, ray_t* b) {
             return make_bool(RAY_ATOM_IS_NULL(a) && !RAY_ATOM_IS_NULL(b) ? 1 : 0);
         return make_bool(temporal_as_ns(a) < temporal_as_ns(b) ? 1 : 0);
     }
-    if (!is_numeric(a) || !is_numeric(b))
+    if (!is_numeric(a) || !is_numeric(b)) {
+        ray_t* st_ = ray_cmp_sym_text(OP_LT, a, b);
+        if (st_) return st_;
         return ray_error("type", "cannot compare %s and %s",
                          ray_type_name(a->type), ray_type_name(b->type));
+    }
     int na = RAY_ATOM_IS_NULL(a), nb = RAY_ATOM_IS_NULL(b);
     if (na && nb) return make_bool(0);       /* null == null → not < */
     if (na) return make_bool(1);             /* null < X → true */
@@ -147,9 +199,12 @@ ray_t* ray_gte_fn(ray_t* a, ray_t* b) {
         if (RAY_ATOM_IS_NULL(b)) return make_bool(1);
         return make_bool(temporal_as_ns(a) >= temporal_as_ns(b) ? 1 : 0);
     }
-    if (!is_numeric(a) || !is_numeric(b))
+    if (!is_numeric(a) || !is_numeric(b)) {
+        ray_t* st_ = ray_cmp_sym_text(OP_GE, a, b);
+        if (st_) return st_;
         return ray_error("type", "cannot compare %s and %s",
                          ray_type_name(a->type), ray_type_name(b->type));
+    }
     int na = RAY_ATOM_IS_NULL(a), nb = RAY_ATOM_IS_NULL(b);
     if (na && nb) return make_bool(1);       /* null == null → >= true */
     if (na) return make_bool(0);             /* null >= X → false */
@@ -171,9 +226,12 @@ ray_t* ray_lte_fn(ray_t* a, ray_t* b) {
         if (RAY_ATOM_IS_NULL(b)) return make_bool(0);
         return make_bool(temporal_as_ns(a) <= temporal_as_ns(b) ? 1 : 0);
     }
-    if (!is_numeric(a) || !is_numeric(b))
+    if (!is_numeric(a) || !is_numeric(b)) {
+        ray_t* st_ = ray_cmp_sym_text(OP_LE, a, b);
+        if (st_) return st_;
         return ray_error("type", "cannot compare %s and %s",
                          ray_type_name(a->type), ray_type_name(b->type));
+    }
     int na = RAY_ATOM_IS_NULL(a), nb = RAY_ATOM_IS_NULL(b);
     if (na && nb) return make_bool(1);       /* null == null → <= true */
     if (na) return make_bool(1);             /* null <= X → true */
@@ -236,12 +294,20 @@ bool ray_minmax_span_number(ray_t* a, ray_t* b) {
     return (as && minmax_number_type(b->type)) || (bs && minmax_number_type(a->type));
 }
 
+static bool minmax_sym_text(const ray_t* a, const ray_t* b) {
+    return (cmp_sym_val(a) && b->type == -RAY_STR) || (cmp_sym_val(b) && a->type == -RAY_STR);
+}
+
 ray_t* ray_min2_fn(ray_t* a, ray_t* b) {
     if (ray_minmax_span_number(a, b)) return ray_timespan_binary(OP_MIN2, a, b);
+    if (minmax_sym_text(a, b))   /* not a comparison: no symbol-string pick (#1936) */
+        return ray_error("type", "cannot compare %s and %s", ray_type_name(a->type), ray_type_name(b->type));
     return minmax_pick(a, b, ray_lte_fn(a, b));
 }
 ray_t* ray_max2_fn(ray_t* a, ray_t* b) {
     if (ray_minmax_span_number(a, b)) return ray_timespan_binary(OP_MAX2, a, b);
+    if (minmax_sym_text(a, b))   /* not a comparison: no symbol-string pick (#1936) */
+        return ray_error("type", "cannot compare %s and %s", ray_type_name(a->type), ray_type_name(b->type));
     return minmax_pick(a, b, ray_gte_fn(a, b));
 }
 
@@ -452,7 +518,11 @@ ray_t* ray_eq_fn(ray_t* a, ray_t* b) {
     /* Temporal comparison (same or cross-temporal via nanosecond conversion) */
     if (is_temporal(a) && is_temporal(b))
         return make_bool(temporal_as_ns(a) == temporal_as_ns(b) ? 1 : 0);
-    if (!is_numeric(a) || !is_numeric(b)) return ray_error("type", "=: incomparable operand types, got %s and %s", ray_type_name(a->type), ray_type_name(b->type));
+    if (!is_numeric(a) || !is_numeric(b)) {
+        ray_t* st_ = ray_cmp_sym_text(OP_EQ, a, b);
+        if (st_) return st_;
+        return ray_error("type", "=: incomparable operand types, got %s and %s", ray_type_name(a->type), ray_type_name(b->type));
+    }
     if (is_float_op(a, b))
         return make_bool(as_f64(a) == as_f64(b) ? 1 : 0);
     return make_bool(as_i64(a) == as_i64(b) ? 1 : 0);
@@ -475,7 +545,11 @@ ray_t* ray_neq_fn(ray_t* a, ray_t* b) {
     /* Temporal comparison (same or cross-temporal via nanosecond conversion) */
     if (is_temporal(a) && is_temporal(b))
         return make_bool(temporal_as_ns(a) != temporal_as_ns(b) ? 1 : 0);
-    if (!is_numeric(a) || !is_numeric(b)) return ray_error("type", "<>: incomparable operand types, got %s and %s", ray_type_name(a->type), ray_type_name(b->type));
+    if (!is_numeric(a) || !is_numeric(b)) {
+        ray_t* st_ = ray_cmp_sym_text(OP_NE, a, b);
+        if (st_) return st_;
+        return ray_error("type", "<>: incomparable operand types, got %s and %s", ray_type_name(a->type), ray_type_name(b->type));
+    }
     if (is_float_op(a, b))
         return make_bool(as_f64(a) != as_f64(b) ? 1 : 0);
     return make_bool(as_i64(a) != as_i64(b) ? 1 : 0);
