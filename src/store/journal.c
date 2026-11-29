@@ -25,6 +25,7 @@
 #  define _GNU_SOURCE   /* fileno(), gmtime_r() */
 #endif
 
+#include "core/termesc.h"   /* paths and codes printed escaped (#1935) */
 #include "journal.h"
 #include "fileio.h"
 #include "serde.h"
@@ -118,7 +119,7 @@ static ray_err_t journal_lock(const char* base, bool* missing) {
             if (fd == RAY_FD_INVALID) {
                 /* Only a missing directory means nobody can hold it. */
                 if (missing) *missing = e == ENOENT;
-                fprintf(stderr, "log: ERROR  cannot open %s: %s\n", path, strerror(e));
+                ray_esc_fprintf(stderr, "log: ERROR  cannot open %s: %s\n", path, strerror(e));
                 return RAY_ERR_IO;
             }
         }
@@ -136,10 +137,10 @@ static ray_err_t journal_lock(const char* base, bool* missing) {
 #endif
             ray_file_close(fd);
             if (held)
-                fprintf(stderr, "log: ERROR  journal %s is open in another process\n", base);
+                ray_esc_fprintf(stderr, "log: ERROR  journal %s is open in another process\n", base);
 #ifndef RAY_OS_WINDOWS
             else
-                fprintf(stderr, "log: ERROR  cannot lock %s: %s\n", path, strerror(e));
+                ray_esc_fprintf(stderr, "log: ERROR  cannot lock %s: %s\n", path, strerror(e));
 #endif
             return RAY_ERR_IO;
         }
@@ -156,7 +157,7 @@ static ray_err_t journal_lock(const char* base, bool* missing) {
         return RAY_OK;
     }
     if (open_err)
-        fprintf(stderr, "log: ERROR  cannot open %s: %s\n", path, strerror(open_err));
+        ray_esc_fprintf(stderr, "log: ERROR  cannot open %s: %s\n", path, strerror(open_err));
     return RAY_ERR_IO;
 }
 
@@ -613,7 +614,7 @@ static ray_err_t journal_replay_from(const char*           path,
 
         if (result && RAY_IS_ERR(result)) {
             const char* code = ray_err_code(result);
-            fprintf(stderr, "log: WARN  chunk %lld raised: %s (during replay)\n",
+            ray_esc_fprintf(stderr, "log: WARN  chunk %lld raised: %s (during replay)\n",
                     (long long)chunks, code ? code : "?");
             errs++;
             ray_error_free(result);
@@ -784,13 +785,13 @@ ray_err_t ray_journal_recover(const char* base) {
 
         if (!snap || RAY_IS_ERR(snap)) {
             const char* code = (snap && RAY_IS_ERR(snap)) ? ray_err_code(snap) : "io";
-            fprintf(stderr, "log: ERROR  failed to load snapshot %s (%s)\n",
+            ray_esc_fprintf(stderr, "log: ERROR  failed to load snapshot %s (%s)\n",
                     qdb_path, code ? code : "io");
             if (snap) ray_error_free(snap);
             return RAY_ERR_IO;
         }
         if (snap->type != RAY_DICT) {
-            fprintf(stderr, "log: ERROR  snapshot %s is not a dict\n", qdb_path);
+            ray_esc_fprintf(stderr, "log: ERROR  snapshot %s is not a dict\n", qdb_path);
             ray_release(snap);
             return RAY_ERR_DOMAIN;
         }
@@ -850,7 +851,7 @@ ray_err_t ray_journal_recover(const char* base) {
             bound++;
         }
         ray_release(snap);
-        fprintf(stderr, "log: loaded snapshot %s (%lld bound, %lld skipped, %lld errors)\n",
+        ray_esc_fprintf(stderr, "log: loaded snapshot %s (%lld bound, %lld skipped, %lld errors)\n",
                 qdb_path, (long long)bound, (long long)skipped, (long long)bind_errs);
         if (bind_errs > 0) {
             /* Partial state is a footgun.  The caller should treat this as
@@ -880,7 +881,7 @@ ray_err_t ray_journal_recover(const char* base) {
         journal_replay_from(log_path, start, &chunks, &errs, &status);
         switch (status) {
         case RAY_JREPLAY_OK: {
-            fprintf(stderr, "log: replayed %lld entries (%lld eval errors) from %s\n",
+            ray_esc_fprintf(stderr, "log: replayed %lld entries (%lld eval errors) from %s\n",
                     (long long)chunks, (long long)errs, log_path);
             break;
         }
@@ -908,7 +909,7 @@ ray_err_t ray_journal_recover(const char* base) {
         }
         case RAY_JREPLAY_OOM:
         case RAY_JREPLAY_IO: {
-            fprintf(stderr, "log: ERROR replay aborted at chunk %lld in %s (%s)\n",
+            ray_esc_fprintf(stderr, "log: ERROR replay aborted at chunk %lld in %s (%s)\n",
                     (long long)chunks, log_path,
                     status == RAY_JREPLAY_OOM ? "out of memory" : "I/O failure");
             return RAY_ERR_IO;
@@ -916,7 +917,7 @@ ray_err_t ray_journal_recover(const char* base) {
         case RAY_JREPLAY_CANCEL: {
             /* Interrupted: the log is intact and partially applied.  Report a
              * clean abort — must NOT advise truncation like BADTAIL. */
-            fprintf(stderr, "log: replay interrupted after %lld entries in %s "
+            ray_esc_fprintf(stderr, "log: replay interrupted after %lld entries in %s "
                     "(log intact, partially applied)\n",
                     (long long)chunks, log_path);
             return RAY_ERR_CANCEL;
@@ -1154,7 +1155,7 @@ ray_err_t ray_journal_roll(void) {
         /* Rename failed but the log file is still on disk under its
          * original name.  Reopen for append so we don't silently
          * disable journaling for the rest of the process. */
-        fprintf(stderr, "log: ERROR  roll: rename %s -> %s failed\n",
+        ray_esc_fprintf(stderr, "log: ERROR  roll: rename %s -> %s failed\n",
                 g_journal.log_path, archive);
         (void)open_log_for_append();
         return RAY_ERR_IO;

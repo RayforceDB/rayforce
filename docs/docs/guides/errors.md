@@ -74,7 +74,7 @@ A server started with `-U` sends only the frames in the request's own text (the 
 ; (list {hidden:2} {file:"repl" line:1 col:6})
 ```
 
-The REPL prints the server's frames under the error line, a file name's control bytes escaped (`\033`):
+The REPL prints the server's frames under the error line, escaped as every error line is (see [Text from elsewhere in an error line](#text-from-elsewhere-in-an-error-line)):
 
 ```text
 error: name: 'column' undefined
@@ -267,6 +267,23 @@ An error raised inside a function, and any error the parser reports, also prints
 The same applies to a script run with `rayforce file.rfl`, a file read with `load`, and the text given to `parse`. A client that sends text over IPC receives the error's kind and message, and the server's frames (see [Errors From a Server](#errors-from-a-server)).
 
 Lines and columns count from 1, and a column counts characters, so a tab or a character such as `é` or `日` is one column. The marker keeps its place under the point whatever comes before it on the line: the line's tabs are repeated, a wide character such as `日` or `🚀` takes two cells, and a combining mark such as the accent in `é` written as `e` and U+0301 takes none. The width of each character comes from a table of the standard wide and zero-width Unicode ranges, one character at a time: a sequence that a terminal draws as one symbol, such as an emoji joined with U+200D, may still shift the marker. A very long line is shown as the part around the point, cut with `...`, and its column is still exact; a parse error has its line and column however long the line or the file.
+
+### Text from elsewhere in an error line { #text-from-elsewhere-in-an-error-line }
+
+What an error line or report prints comes partly from elsewhere: the error's message (a server's, or a string given to `raise`), the usage, a file name, a line of source. So that none of it can drive the terminal (move the cursor, change colours, set the title), the REPL, a script, a timer's error and the remote session (`.repl.connect`) write it escaped, the same on a terminal, in a file and down a pipe. So do the other diagnostics that print text from outside: the command line's errors (an unknown option, a bad value, a script or bind address that fails), the journal's messages (its paths, a replayed request's error), an unknown REPL command as typed, the names `:env` and `:h` show, and the developer traces:
+
+- a control byte (below 0x20) or DEL as `\n`, `\r`, `\t` or `\NNN` in octal, as a string inside a printed list or dict spells it;
+- a byte that is not part of well-formed UTF-8, and a C1 control character (U+0080 to U+009F, which some terminals act on), as `\NNN` for each byte;
+- everything else as it is: text in any script, emoji, combining marks, and backslashes.
+
+```text
+rf> (raise "red\033[31m alert\r")
+error: domain: red\033[31m alert\r
+```
+
+The tabs of a source line are kept, and the marker under it counts an escaped byte as the width of its spelling, so it still points at the failing character. The header's column is the character's column in the source, as `try` reports it.
+
+Values are not error lines: a string shown at the prompt, `println` and `show` print text as it is, as before, and so does the output a server's request printed in a remote session.
 
 ## 3. Null Propagation
 

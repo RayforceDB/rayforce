@@ -35,7 +35,9 @@
 #include "lang/format.h"    /* ray_fmt for eval_err */
 #include "lang/eval.h"      /* ray_raise_render */
 #include "lang/env.h"       /* ray_fn_unary */
+#include "core/termesc.h"   /* ray_esc_write: error lines escaped (#1935) */
 #include <stdio.h>
+#include <inttypes.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -1368,6 +1370,210 @@ static test_result_t test_timer_callback_raise(void) {
     PASS();
 }
 
+/* What an error line may not pass to a terminal raw (#1935): no byte
+ * below 0x20 but the line breaks (and tabs when `tabs`), no DEL, no C1
+ * byte 0x80..0x9f standing alone or spelt as U+0080..U+009F, no byte that
+ * is not part of well-formed UTF-8.  Checked byte by byte, independently
+ * of the escaper. */
+static bool esc_clean(const char* s, size_t n, bool tabs) {
+    const unsigned char* u = (const unsigned char*)s;
+    for (size_t i = 0; i < n; i++) {
+        unsigned char b = u[i];
+        if (b == '\n' || (tabs && b == '\t')) continue;
+        if (b < 0x20 || b == 0x7f) return false;
+        if (b < 0x80) continue;
+        size_t k = b >= 0xF0 && b <= 0xF4 ? 4 : b >= 0xE0 && b <= 0xEF ? 3 : b >= 0xC2 && b <= 0xDF ? 2 : 0;
+        if (k == 0 || i + k > n) return false;
+        for (size_t j = 1; j < k; j++) if ((u[i + j] & 0xC0) != 0x80) return false;
+        if (b == 0xC2 && u[i + 1] <= 0x9F) return false;
+        i += k - 1;
+    }
+    return true;
+}
+
+/* Escape `in` into `out` unit by unit (ray_esc_unit, which
+ * ray_esc_write writes with). */
+static size_t esc_to(const char* in, size_t n, bool keep_tab, char* out, size_t cap) {
+    size_t r = 0;
+    for (const char* c = in; c < in + n; ) {
+        char buf[RAY_ESC_UNIT_MAX];
+        bool esc;
+        size_t k = ray_esc_unit(c, in + n, keep_tab, buf, &esc);
+        const char* p = esc ? buf : c;
+        size_t len = esc ? strlen(buf) : k;
+        if (r + len >= cap) break;
+        memcpy(out + r, p, len);
+        r += len;
+        c += k;
+    }
+    out[r] = '\0';
+    return r;
+}
+
+/* The escaper: control bytes as compact formatting spells them, stray and
+ * C1 bytes as \NNN, valid text and backslashes unchanged. */
+static test_result_t test_termesc_rules(void) {
+    char out[512];
+#define ESC_CASE(in, want) { in, sizeof in - 1, want }
+    static const struct { const char* in; size_t n; const char* want; } cases[] = {
+        ESC_CASE("plain text", "plain text"),
+        ESC_CASE("back\\slash", "back\\slash"),
+        ESC_CASE("a\033[31mb", "a\\033[31mb"),
+        ESC_CASE("line\nnext\rret\ttab\001\177", "line\\nnext\\rret\\ttab\\001\\177"),
+        ESC_CASE("x\233[2Jy", "x\\233[2Jy"),                  /* the 8-bit CSI, alone */
+        ESC_CASE("x\302\233y", "x\\302\\233y"),                /* U+009B, spelt in UTF-8 */
+        ESC_CASE("x\302\240y", "x\302\240y"),                  /* U+00A0 is text */
+        ESC_CASE("\377\376", "\\377\\376"),                    /* never UTF-8 */
+        ESC_CASE("\300\200", "\\300\\200"),                    /* overlong NUL */
+        ESC_CASE("\355\240\200", "\\355\\240\\200"),           /* a surrogate */
+        ESC_CASE("\364\220\200\200", "\\364\\220\\200\\200"),  /* past U+10FFFF */
+        ESC_CASE("\344\270", "\\344\\270"),                    /* cut short */
+        ESC_CASE("caf\303\251 \346\227\245 \360\237\232\200 e\314\201",
+          "caf\303\251 \346\227\245 \360\237\232\200 e\314\201"),   /* é 日 🚀 e+accent */
+    };
+#undef ESC_CASE
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        size_t r = esc_to(cases[i].in, cases[i].n, false, out, sizeof out);
+        TEST_ASSERT_FMT(r == strlen(cases[i].want) && memcmp(out, cases[i].want, r) == 0,
+                        "case %zu: got \"%s\"", i, out);
+        TEST_ASSERT_FMT(esc_clean(out, r, false), "case %zu passes a control byte", i);
+    }
+    /* A source line keeps its tabs, nothing else. */
+    size_t r = esc_to("\tx\033", 3, true, out, sizeof out);
+    TEST_ASSERT_EQ_I((int)r, 6);
+    TEST_ASSERT_MEM_EQ(6, out, "\tx\\033");
+    /* Every byte value, alone and after a lead byte: nothing gets through. */
+    for (int b = 0; b < 256; b++) {
+        char in[3] = { (char)b, (char)0xC2, (char)b };
+        r = esc_to(in, 3, false, out, sizeof out);
+        TEST_ASSERT_FMT(esc_clean(out, r, false), "byte %d gets through", b);
+    }
+    PASS();
+}
+
+/* What `print` writes to a file, read back into out (NUL-terminated). */
+static size_t esc_capture(void (*print)(FILE*, const char*), const char* arg, char* out, size_t cap) {
+    char path[96];
+    snprintf(path, sizeof path, "/tmp/ray_test_escf_%d", (int)getpid());
+    FILE* f = fopen(path, "w+b");
+    if (!f) return 0;
+    print(f, arg);
+    fflush(f);
+    rewind(f);
+    size_t r = fread(out, 1, cap - 1, f);
+    out[r] = '\0';
+    fclose(f);
+    remove(path);
+    return r;
+}
+static void escf_plain(FILE* f, const char* s) {
+    fprintf(f, "a %s|%-6s|%6s|%.3s|%.*s|%d %u %x %lld %zu %.1f %c %% %5.2f %-4d|%" PRId64 "\n",
+            s, "ab", "cd", s, 2, s, -3, 7u, 255u, -9LL, (size_t)42, 2.25, 'q', 3.14159, 5, (int64_t)-77);
+}
+static void escf_ours(FILE* f, const char* s) {
+    ray_esc_fprintf(f, "a %s|%-6s|%6s|%.3s|%.*s|%d %u %x %lld %zu %.1f %c %% %5.2f %-4d|%" PRId64 "\n",
+            s, "ab", "cd", s, 2, s, -3, 7u, 255u, -9LL, (size_t)42, 2.25, 'q', 3.14159, 5, (int64_t)-77);
+}
+static void escf_long(FILE* f, const char* s) { ray_esc_fprintf(f, "cannot open %s: x\n", s); }
+
+/* ray_esc_fprintf prints as fprintf does when nothing needs escaping,
+ * every conversion the diagnostics use included, and a %s argument whole
+ * at any length (#1935). */
+static test_result_t test_termesc_fprintf(void) {
+    static char want[8192], got[8192];
+    size_t a = esc_capture(escf_plain, "path/to/file.rfl", want, sizeof want);
+    size_t b = esc_capture(escf_ours, "path/to/file.rfl", got, sizeof got);
+    TEST_ASSERT_TRUE(a > 0);
+    TEST_ASSERT_FMT(a == b && memcmp(want, got, a) == 0, "fprintf wrote %zu bytes, ray_esc_fprintf %zu", a, b);
+    /* A 3000-byte path, nothing to escape: whole. */
+    static char path[3001];
+    for (int i = 0; i < 3000; i++) path[i] = (char)('a' + i % 26);
+    path[3000] = '\0';
+    b = esc_capture(escf_long, path, got, sizeof got);
+    TEST_ASSERT_EQ_I((int)b, (int)(strlen("cannot open ") + 3000 + strlen(": x\n")));
+    TEST_ASSERT_MEM_EQ(3000, got + 12, path);
+    /* And with an ESC in it: whole, escaped. */
+    path[1500] = '\033';
+    b = esc_capture(escf_long, path, got, sizeof got);
+    TEST_ASSERT_EQ_I((int)b, (int)(strlen("cannot open ") + 3003 + strlen(": x\n")));
+    TEST_ASSERT_NOT_NULL(strstr(got, "\\033"));
+    TEST_ASSERT_NULL(strchr(got, '\033'));
+    PASS();
+}
+
+/* %.*s over an exact-length heap buffer with no terminator: read up to the
+ * precision and no further (ASan reports any byte past it). */
+static const char* escf_unterminated;
+static void escf_prec(FILE* f, const char* s) { (void)s; ray_esc_fprintf(f, "[%.*s]", 6, escf_unterminated); }
+
+/* Formats ray_esc_fprintf does not take, through a variable so the
+ * compiler's format check lets them by: each is written as it stands and
+ * no argument is read, so none can be taken for another. */
+static const char* escf_bad_fmt;
+static void escf_bad(FILE* f, const char* s) {
+    int n = 0;
+    ray_esc_fprintf(f, escf_bad_fmt, &n, s, 7, s);
+}
+
+static test_result_t test_termesc_fprintf_bounds(void) {
+    char got[512];
+    char* buf = (char*)malloc(6);
+    TEST_ASSERT_NOT_NULL(buf);
+    memcpy(buf, "ab\033cde", 6);            /* six bytes, no terminator */
+    escf_unterminated = buf;
+    size_t b = esc_capture(escf_prec, "", got, sizeof got);
+    free(buf);
+    TEST_ASSERT_EQ_I((int)b, 11);
+    TEST_ASSERT_MEM_EQ(11, got, "[ab\\033cde]");
+
+    static const char* bad[] = {
+        "x %n y %s\n",            /* %n */
+        "x %1$s y\n",             /* a positional argument */
+        "x %q y %s\n",            /* an unknown conversion */
+        "x %Ld y %s\n",           /* L before an integer */
+        "x %hs y %d\n",           /* a length before %s */
+        "x %lllld y\n",           /* too long a length */
+        "x %s y %",               /* ends in % */
+    };
+    for (size_t i = 0; i < sizeof bad / sizeof bad[0]; i++) {
+        escf_bad_fmt = bad[i];
+        b = esc_capture(escf_bad, "arg", got, sizeof got);
+        TEST_ASSERT_FMT(b == strlen(bad[i]) && memcmp(got, bad[i], b) == 0,
+                        "format %zu written as \"%s\"", i, got);
+    }
+    PASS();
+}
+
+/* A timer callback's error line, from a raised string holding an escape
+ * sequence, a bare CR, a C1 control and a stray byte: written escaped. */
+static test_result_t test_timer_callback_error_escaped(void) {
+    ray_poll_t* poll = (ray_poll_t*)ray_runtime_get_poll();
+    TEST_ASSERT_NOT_NULL(poll);
+    char path[96];
+    snprintf(path, sizeof path, "/tmp/ray_test_timer_esc_%d", (int)getpid());
+    fflush(stderr);
+    int saved = dup(STDERR_FILENO);
+    int fd = open(path, O_RDWR | O_CREAT | O_TRUNC, 0600);
+    TEST_ASSERT_TRUE(fd >= 0);
+    dup2(fd, STDERR_FILENO);
+    ray_t* id = ray_eval_str(
+        "(.time.timer.set 1 1 (fn [t] (raise \"red\\033[31m\\rcsi\\302\\233 bad\\377\")))");
+    ray_timers_pump_for((ray_timers_t*)poll->timers, 60);
+    fflush(stderr);
+    if (saved >= 0) { dup2(saved, STDERR_FILENO); close(saved); }
+    char out[2048];
+    lseek(fd, 0, SEEK_SET);
+    ssize_t n = read(fd, out, sizeof out - 1);
+    out[n > 0 ? n : 0] = '\0';
+    close(fd);
+    unlink(path);
+    TEST_ASSERT_FALSE(RAY_IS_ERR(id));
+    ray_release(id);
+    TEST_ASSERT_NOT_NULL(strstr(out, "error: domain: red\\033[31m\\rcsi\\302\\233 bad\\377"));
+    TEST_ASSERT_TRUE(esc_clean(out, (size_t)(n > 0 ? n : 0), false));
+    PASS();
+}
+
 /* ray_timers_pump_for guard rails: NULL ptr + non-positive budget. */
 static test_result_t test_timer_pump_for_guards(void) {
     /* Both early-return; nothing crashes. */
@@ -1637,6 +1843,10 @@ const test_entry_t runtime_entries[] = {
     { "runtime/timer_forever_rearm",         test_timer_forever_rearm,         sys_setup_with_poll, sys_teardown_with_poll },
     { "runtime/timer_callback_error",        test_timer_callback_error,        sys_setup_with_poll, sys_teardown_with_poll },
     { "runtime/timer_callback_raise",        test_timer_callback_raise,        sys_setup_with_poll, sys_teardown_with_poll },
+    { "runtime/timer_callback_error_escaped", test_timer_callback_error_escaped, sys_setup_with_poll, sys_teardown_with_poll },
+    { "runtime/termesc_rules",               test_termesc_rules,               NULL, NULL },
+    { "runtime/termesc_fprintf",             test_termesc_fprintf,             NULL, NULL },
+    { "runtime/termesc_fprintf_bounds",      test_termesc_fprintf_bounds,      NULL, NULL },
     { "runtime/timer_pump_for_guards",       test_timer_pump_for_guards,       sys_setup_with_poll, sys_teardown_with_poll },
     { "runtime/timer_create_destroy_paths",  test_timer_create_destroy_paths,  sys_setup_with_poll, sys_teardown_with_poll },
     { "runtime/syscov_env",                  test_syscov_env,                  sys_setup, sys_teardown },

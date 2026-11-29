@@ -433,12 +433,16 @@ same name (`repl`), stays hidden, so the rule cannot be used to test a
 guess of a server file's text. A request sent as a parsed expression
 rather than text has no text of its own: all its frames are hidden.
 
-A file name a server sends is shown with its control bytes escaped, as a
-string is inside a printed dict or list (`\033` for ESC, `\n`,
-`\t`): in the REPL's `on server:` lines and in a printed `remote`. A
-server cannot put terminal control sequences on the client's screen
-through it. A server
-started with `-u` (a password only) is not restricted and sends every
+A file name a server sends, like the message of its error, is shown
+escaped in the REPL's error line and its `on server:` lines: control
+bytes, C1 controls and bytes that are not UTF-8 are written `\033`,
+`\r`, `\302\233` and the like (see [Text from elsewhere in an error
+line](../guides/errors.md#text-from-elsewhere-in-an-error-line)), and a
+printed `remote` escapes them as any string inside a list is. A server
+cannot put terminal control sequences on the client's screen through
+them.
+
+A server started with `-u` (a password only) is not restricted and sends every
 frame, its file names as they were given.
 
 The compatibility is one way. Journals, `.qdb` snapshots and serialized

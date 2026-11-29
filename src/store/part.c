@@ -26,6 +26,7 @@
 #elif !defined(RAY_OS_WINDOWS)
 #define _GNU_SOURCE
 #endif
+#include "core/termesc.h"   /* paths in traces printed escaped (#1935) */
 #include "part.h"
 #include "core/platform.h"   /* ray_env_flag */
 #include "table/table.h"
@@ -787,7 +788,7 @@ ray_t* ray_read_parted(const char* db_root, const char* table_name) {
     if (!db_root || !table_name) return ray_error("io", "parted load: no root or table name");
     bool trace = ray_env_flag("RAY_CSV_TRACE");
     if (trace)
-        fprintf(stderr, "parted.get: root=%s table=%s\n", db_root, table_name);
+        ray_esc_fprintf(stderr, "parted.get: root=%s table=%s\n", db_root, table_name);
 
     /* Validate table_name: no path separators or traversal */
     if (strchr(table_name, '/') || strchr(table_name, '\\') ||
@@ -877,7 +878,7 @@ ray_t* ray_read_parted(const char* db_root, const char* table_name) {
         if (reused) reused_n++;
         if (!part_tables[p] || RAY_IS_ERR(part_tables[p])) {
             if (trace)
-                fprintf(stderr, "parted.get: splayed load failed part=%" PRId64 " path=%s err=%s\n",
+                ray_esc_fprintf(stderr, "parted.get: splayed load failed part=%" PRId64 " path=%s err=%s\n",
                         p, path,
                         part_tables[p] && RAY_IS_ERR(part_tables[p])
                             ? ray_err_code(part_tables[p]) : "io");

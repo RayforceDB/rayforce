@@ -24,6 +24,7 @@
  *   SOFTWARE.
  */
 
+#include "core/termesc.h"   /* paths in traces printed escaped (#1935) */
 #include "splay.h"
 #include "core/platform.h"   /* ray_env_flag */
 #include "core/runtime.h"
@@ -1877,7 +1878,7 @@ static ray_t* splay_load_dom_impl(const char* dir, ray_sym_domain_t* dom,
     if (!dir) return ray_error("io", "splayed load: no directory");
     bool trace = ray_env_flag("RAY_CSV_TRACE");
     if (trace)
-        fprintf(stderr, "splayed.get: dir=%s mmap=%d\n", dir, use_mmap ? 1 : 0);
+        ray_esc_fprintf(stderr, "splayed.get: dir=%s mmap=%d\n", dir, use_mmap ? 1 : 0);
 
     /* Load .d schema */
     char path[1024];
@@ -1887,7 +1888,7 @@ static ray_t* splay_load_dom_impl(const char* dir, ray_sym_domain_t* dom,
     ray_t* schema = ray_col_load(path);
     if (!schema || RAY_IS_ERR(schema)) {
         if (trace)
-            fprintf(stderr, "splayed.get: schema load failed path=%s err=%s\n",
+            ray_esc_fprintf(stderr, "splayed.get: schema load failed path=%s err=%s\n",
                     path, schema && RAY_IS_ERR(schema) ? ray_err_code(schema) : "io");
         /* the directory, then the loader's own reason (#1886) */
         char codebuf[8];
@@ -2007,7 +2008,7 @@ static ray_t* splay_load_dom_impl(const char* dir, ray_sym_domain_t* dom,
         if (cdom) ray_sym_domain_release(cdom);   /* the column holds its own */
         if (!col || RAY_IS_ERR(col)) {
             if (trace)
-                fprintf(stderr, "splayed.get: col load failed path=%s err=%s\n",
+                ray_esc_fprintf(stderr, "splayed.get: col load failed path=%s err=%s\n",
                         path, col && RAY_IS_ERR(col) ? ray_err_code(col) : "io");
             ray_release(schema);
             ray_release(tbl);

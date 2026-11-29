@@ -34,6 +34,7 @@
 #include "ops/internal.h"
 #include "mem/heap.h"
 #include "core/numparse.h"
+#include "core/termesc.h"   /* an error line is escaped (#1935) */
 #include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
@@ -2178,7 +2179,9 @@ static void fmt_print_result(FILE* fp, ray_t* s) {
     if (!s) return;
     if (RAY_IS_ERR(s)) {
         const char* msg = ray_err_msg(s);
-        fprintf(fp, "error: %s%s%s", ray_err_code(s), msg ? ": " : "", msg ? msg : "");
+        fputs("error: ", fp);
+        ray_esc_puts(fp, ray_err_code(s));
+        if (msg) { fputs(": ", fp); ray_esc_puts(fp, msg); }
         ray_error_free(s);
         return;
     }

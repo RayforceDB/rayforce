@@ -37,6 +37,7 @@
   #define _GNU_SOURCE
 #endif
 
+#include "core/termesc.h"   /* paths and column names in traces printed escaped (#1935) */
 #include "core/timespan.h"
 #include "csv.h"
 #include "mem/heap.h"
@@ -4999,7 +5000,7 @@ static ray_err_t csv_save_splayed_to_dir(const char* path, char delimiter, bool 
      * symfile doesn't persist (sym-first crash ordering). */
     int64_t tr_loop_end = ray_profile_now_ns();
     if (trace) {
-        fprintf(stderr, "csv.splayed: file=%s ncols=%d chunks=%" PRId64 " setup=%.1fms scan=%.1fms parse=%.1fms append=%.1fms loop=%.1fms\n",
+        ray_esc_fprintf(stderr, "csv.splayed: file=%s ncols=%d chunks=%" PRId64 " setup=%.1fms scan=%.1fms parse=%.1fms append=%.1fms loop=%.1fms\n",
                 path, ncols, tr_chunks, TR_MS(tr_setup), TR_MS(tr_scan), TR_MS(tr_parse), TR_MS(tr_append),
                 TR_MS(tr_loop_end - tr_t0 - tr_setup));
         /* the three columns whose append tasks took the longest in total:
@@ -5010,7 +5011,7 @@ static ray_err_t csv_save_splayed_to_dir(const char* path, char delimiter, bool 
                 if (tr_col_ns[c] > 0 && (best < 0 || tr_col_ns[c] > tr_col_ns[best])) best = c;
             if (best < 0) break;
             ray_t* na = ray_sym_str(col_name_ids[best]);
-            fprintf(stderr, "csv.splayed: append_top%d col=%s type=%d total=%.1fms\n", k + 1,
+            ray_esc_fprintf(stderr, "csv.splayed: append_top%d col=%s type=%d total=%.1fms\n", k + 1,
                     na ? ray_str_ptr(na) : "?", (int)resolved_types[best], TR_MS(tr_col_ns[best]));
             tr_col_ns[best] = -tr_col_ns[best];
         }
@@ -5033,7 +5034,7 @@ static ray_err_t csv_save_splayed_to_dir(const char* path, char delimiter, bool 
         int64_t mx = 0; int mxc = -1;
         for (int c = 0; c < ncols; c++) if (tr_col_ns[c] > mx) { mx = tr_col_ns[c]; mxc = c; }
         ray_t* na = mxc >= 0 ? ray_sym_str(col_name_ids[mxc]) : NULL;
-        fprintf(stderr, "csv.splayed: finish+publish=%.1fms longest_finish=%s %.1fms\n",
+        ray_esc_fprintf(stderr, "csv.splayed: finish+publish=%.1fms longest_finish=%s %.1fms\n",
                 TR_MS(tr_close_end - tr_flush_end),
                 na ? ray_str_ptr(na) : "-", TR_MS(mx));
     }
@@ -5371,7 +5372,7 @@ static ray_err_t csv_save_parted_impl(const char* path, char delimiter, bool hea
         }
 
         if (trace)
-            fprintf(stderr, "csv.parted: save part=%" PRId64 " rows=%" PRId64 " leaf=%s\n",
+            ray_esc_fprintf(stderr, "csv.parted: save part=%" PRId64 " rows=%" PRId64 " leaf=%s\n",
                     part, cnt, leaf);
         /* Every partition encodes against the parted root's shared
          * symfile (root/.sym) — one domain for the whole table. */

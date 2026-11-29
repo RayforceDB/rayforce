@@ -32,6 +32,7 @@
 #include "core/runtime.h"   /* ray_error_msg */
 #include "lang/internal.h"
 #include "mem/sys.h"
+#include "core/termesc.h"   /* the error line is escaped (#1935) */
 #include <stdio.h>
 #include <string.h>
 #if defined(RAY_OS_WINDOWS)
@@ -238,9 +239,10 @@ uint32_t ray_timers_fire_expired(ray_timers_t* t) {
                 memcpy(code, result->sdata, result->slen < 7 ? result->slen : 7);
                 const char* detail = ray_err_msg(result);
                 if (!detail && ray_raise_render(raised, sizeof raised)) detail = raised;
-                fprintf(stderr, "timer %lld: error: %s%s%s\n",
-                        (long long)timer->id, code,
-                        detail ? ": " : "", detail ? detail : "");
+                fprintf(stderr, "timer %lld: error: ", (long long)timer->id);
+                ray_esc_puts(stderr, code);
+                if (detail) { fputs(": ", stderr); ray_esc_puts(stderr, detail); }
+                fputc('\n', stderr);
                 ray_raise_clear();
                 ray_error_free(result);
             } else {

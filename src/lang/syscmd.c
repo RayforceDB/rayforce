@@ -21,6 +21,7 @@
  *   SOFTWARE.
  */
 
+#include "core/termesc.h"   /* names printed escaped (#1935) */
 #include "lang/syscmd.h"
 /* We don't need the VM internals here — only the runtime accessors
  * and the lang-side builtins.  The runtime exposes its main poll via
@@ -244,7 +245,7 @@ static ray_t* h_env(ray_t* arg, ray_syscmd_ctx_t* ctx) {
         for (int32_t i = 0; i < n; i++) {
             ray_t* s = ray_sym_str(sym_ids[i]);
             const char* name = s ? ray_str_ptr(s) : "?";
-            fprintf(stdout, "  %-20s %s\n", name, type_label_short(vals[i]));
+            ray_esc_fprintf(stdout, "  %-20s %s\n", name, type_label_short(vals[i]));
         }
         fprintf(stdout, "(%d entries)\n", n);
         return NULL;
@@ -284,7 +285,7 @@ static bool sig_flag(ray_t* d, const char* key) {
 /* Prints a symbol's name. */
 static void print_sym(int64_t id) {
     ray_t* s = ray_sym_str(id);
-    if (s) fwrite(ray_str_ptr(s), 1, ray_str_len(s), stdout);
+    if (s) ray_esc_write(stdout, ray_str_ptr(s), ray_str_len(s), false);
 }
 
 /* `:h name` — what (.repl.signature name) reports, for a person: the kind,
@@ -319,7 +320,7 @@ static ray_t* help_name(const char* p, size_t len, ray_syscmd_ctx_t* ctx) {
     bool color = ctx && ctx->color;
 
     if (color) fprintf(stdout, "\033[1;33m");
-    fwrite(p, 1, len, stdout);
+    ray_esc_write(stdout, p, len, false);   /* the name as typed */
     if (color) fprintf(stdout, "\033[0m");
     if (builtin) {
         fprintf(stdout, ": builtin");
@@ -376,7 +377,7 @@ static ray_t* help_name(const char* p, size_t len, ray_syscmd_ctx_t* ctx) {
         fprintf(stdout, ": lambda\n");
         if (color) fprintf(stdout, "\033[90m");
         fprintf(stdout, "  (");
-        fwrite(p, 1, len, stdout);
+        ray_esc_write(stdout, p, len, false);
         if (params && !RAY_IS_ERR(params) && params->type == RAY_SYM)
             for (int64_t i = 0; i < params->len; i++) {
                 fputc(' ', stdout);
@@ -388,7 +389,7 @@ static ray_t* help_name(const char* p, size_t len, ray_syscmd_ctx_t* ctx) {
         ray_t* ns = ray_inspect_lookup(id);
         ray_t* nk = ns && ns->type == RAY_DICT ? ray_dict_keys(ns) : NULL;
         fprintf(stdout, ": namespace of %lld names; :h ", (long long)(nk ? nk->len : 0));
-        fwrite(p, 1, len, stdout);
+        ray_esc_write(stdout, p, len, false);
         fprintf(stdout, ".<name> for one of them\n");
         if (ns) ray_release(ns);
     } else if (strcmp(k, "literal") == 0) {
