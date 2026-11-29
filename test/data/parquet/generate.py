@@ -122,7 +122,7 @@ def page(kind, header, body, codec=1, prefix=b'', compressed=True, crc=False):
     header_bytes = fields(f)
     return Page(header_bytes+payload,len(header_bytes)+len(prefix)+len(body))
 
-def write(path, specs, groups, codec=1, v2=False, dictionary=True, crc=False, legacy=False, statistics=True, compress_v2=True, indexes=False, bloom=False, bad_index=False, bad_bloom=False, mismatched=False, corrupt_column=None, corrupt_group=None, rle_ids=False, rle_bools=False, all_dict=False):
+def write(path, specs, groups, codec=1, v2=False, dictionary=True, crc=False, legacy=False, statistics=True, compress_v2=True, indexes=False, bloom=False, bad_index=False, bad_bloom=False, mismatched=False, corrupt_column=None, corrupt_group=None, rle_ids=False, rle_bools=False, all_dict=False, one_page=False, hybrid=None):
     data = bytearray(b'PAR1')
     schema = [[(3,I32,0),(4,BINARY,'schema'),(5,I32,len(specs))]]
     for name,pt,optional,converted in specs:
@@ -156,6 +156,7 @@ def write(path, specs, groups, codec=1, v2=False, dictionary=True, crc=False, le
             # Three pages force dictionary->plain fallback and independent
             # page boundaries between columns; last page is always PLAIN.
             cuts=[0,max(1,len(values)//3),max(2,2*len(values)//3),len(values)]
+            if one_page: cuts=[0,len(values)]
             if mismatched and ci: cuts=[0,2,7,len(values)]
             cuts=sorted(set(min(x,len(values)) for x in cuts))
             vocab=list(dict.fromkeys(x for x in values if x is not None))
@@ -178,11 +179,11 @@ def write(path, specs, groups, codec=1, v2=False, dictionary=True, crc=False, le
                     from itertools import groupby
                     bits=[int(x) for x in valid]
                     half=len(bits)//2
-                    hybrid=b''.join(var(len(list(run))*2)+bytes([v]) for v,run in groupby(bits[:half]))+packed(bits[half:],1)
-                    body=struct.pack('<I',len(hybrid))+hybrid; enc=3
+                    stream=hybrid(bits,1) if hybrid else b''.join(var(len(list(run))*2)+bytes([v]) for v,run in groupby(bits[:half]))+packed(bits[half:],1)
+                    body=struct.pack('<I',len(stream))+stream; enc=3
                 else:
-                    body=bytes([width])+packed([vocab.index(x) for x in valid],width) if enc else plain(pt,valid)
-                levels=packed([int(x is not None) for x in vals],1) if optional else b''
+                    body=bytes([width])+(hybrid or packed)([vocab.index(x) for x in valid],width) if enc else plain(pt,valid)
+                levels=(hybrid if hybrid and not enc else packed)([int(x is not None) for x in vals],1) if optional else b''
                 if v2:
                     h=[(1,I32,len(vals)),(2,I32,len(vals)-len(valid)),(3,I32,len(vals)),(4,I32,enc),(5,I32,len(levels)),(6,I32,0),(7,TRUE if compress_v2 else FALSE,compress_v2)]
                     pages.append(page(3,h,body,codec,prefix=levels,crc=crc,compressed=compress_v2))
@@ -291,6 +292,35 @@ if __name__ == '__main__':
           [[list(range(n)),[i*10000000001 for i in range(n)],['s'+str(i%11) for i in range(n)]]],dictionary=False)
 
     write(root/'projection.parquet',specs,[rows],crc=True,corrupt_column='name')
+    # Hybrid RLE/bit-packed streams whose end is the question (#1658), as
+    # one page of one column: the dictionary ids of a required column, or
+    # the definition levels of an optional PLAIN one.  Each `shape` writes
+    # the page's values as the stream, then shapes its end.
+    def hybrid_end(shape):
+        def stream(values, width):
+            n=len(values)
+            if shape == 'padded':     # the final run declares 3 groups: 24 values for n <= 7
+                return var(3*2+1) + sum(v << (i*width) for i,v in enumerate(values)).to_bytes(3*width,'little')
+            if shape == 'truncated':  # 3 groups declared, the bytes of one
+                return var(3*2+1) + sum(v << (i*width) for i,v in enumerate(values)).to_bytes(width,'little')
+            if shape == 'long-rle':   # the last value as an RLE run of 9
+                return packed(values[:-1],width) + var(9*2) + values[-1].to_bytes((width+7)//8,'little')
+            if shape == 'zero-run':   # a run of no values first
+                return var(0) + packed(values,width)
+            if shape == 'run-after':  # a run once the values are complete
+                return packed(values,width) + rle([values[0]],width)
+            raise ValueError(shape)
+        return stream
+    (root/'hybrid').mkdir(exist_ok=True)
+    ids=['alpha','beta','gamma','beta','alpha']
+    levels=['one',None,'three',None,'five','six']
+    for shape in ('padded','truncated','long-rle','zero-run','run-after'):
+        write(root/'hybrid'/f'ids-{shape}.parquet',[('s',6,False,0)],[[ids]],codec=0,all_dict=True,one_page=True,hybrid=hybrid_end(shape))
+        write(root/'hybrid'/f'bools-{shape}.parquet',[('b',0,False,None)],[[[True,False,True,True,False]]],codec=0,v2=True,
+              one_page=True,rle_bools=True,hybrid=hybrid_end(shape))
+        for v2 in (False,True):
+            write(root/'hybrid'/f'defs-{shape}-v{2 if v2 else 1}.parquet',[('s',6,True,0)],[[levels]],codec=0,v2=v2,
+                  dictionary=False,one_page=True,hybrid=hybrid_end(shape))
     # Columns named like builtins, and a payload that is corrupt only in the
     # second row group (x 101..109): a query the reader plans reads only the
     # columns it names and prunes that group by x's statistics, any other

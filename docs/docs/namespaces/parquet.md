@@ -75,6 +75,14 @@ values, `DELTA_BINARY_PACKED` on `INT32` and `INT64`, and
 other value encoding fails the read with `unsupported value encoding`, followed
 by the supported list.
 
+Definition levels, dictionary ids and RLE `BOOLEAN` values are RLE/bit-packed
+hybrid streams. The final bit-packed run of a page may be padded to its whole
+length, any number of 8-value groups past the page's values, as the format
+allows: the padding is ignored. A run whose bytes end past the page's data, an
+RLE run longer than the values left, a run of no values, or a run after the
+page's values are complete fails the read (`excess definition levels`,
+`excess dictionary indices`, or an invalid-levels or invalid-index message).
+
 A page decodes to at most 64 MiB. For `DELTA_BYTE_ARRAY` the bound covers the
 page's reconstructed total, so a page whose prefix chain would rebuild past it
 is refused with `delta byte array page expands past the 64 MiB page limit`, on
