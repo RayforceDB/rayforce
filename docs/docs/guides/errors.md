@@ -26,7 +26,7 @@ Both arguments are passed unevaluated (`try` is a special form). The handler is 
 ; caught: {code:type msg:"cannot add i64 and str" usage:"(+ <left: num, date, time, timestamp or timespan> <right: the same kinds>)"}
 ```
 
-When an error occurs without an explicit `raise`, the handler receives a dict of what the engine raised: `code`, the error's class as a symbol (`'type`, `'io`, `'name`, ...), and `msg`, its message as a string (`""` when the error carries none). An error from a builtin called with the wrong arguments also has `usage`, the call shape as a string (see [Usage Lines](#usage-lines)): a field of its own, so `msg` is exactly what the builtin wrote and nothing has to be cut off it to compare it. The REPL prints the same error as `error: type: cannot add i64 and str; usage: (+ <left: num, date, time, timestamp or timespan> <right: the same kinds>)`. Inside a function the handler gets the same dict as at the top level, so a long-running process can report what failed and carry on:
+When an error occurs without an explicit `raise`, the handler receives a dict of what the engine raised: `code`, the error's class as a symbol (`'type`, `'io`, `'name`, ...), and `msg`, its message as a string (`""` when the error carries none). An error from a builtin called with the wrong arguments also has `usage`, the call shape as a string (see [Usage Lines](#usage-lines)): a field of its own, so `msg` is exactly what the builtin wrote and nothing has to be cut off it to compare it. The REPL prints the same error as `error: type: cannot add i64 and str; usage: (+ <left: num, date, time, timestamp or timespan> <right: the same kinds>)`. An error raised inside a function also has `trace`, where it was raised (see [Where It Was Raised](#where-it-was-raised)). So a long-running process can report what failed and carry on:
 
 ```lisp
 (set safe (fn [f x]
@@ -37,6 +37,27 @@ When an error occurs without an explicit `raise`, the handler receives a dict of
 ```
 
 If the dict itself can't be built because memory has run out, the handler gets `null` instead.
+
+### Where It Was Raised
+
+An error raised inside a function carries its frames in `trace`: a list of dicts `{file line col}`, innermost first, the same frames the uncaught report prints (see [How Errors Display in the REPL](#how-errors-display-in-the-repl)). The first is the point in the body that failed, then each call that led to it, up to the `try`: the call site in the body that holds the `try`, or the top-level call when the `try` is at the top level. `file` is the script's path as it was given, or `repl` for text typed or sent without one; `line` and `col` count from 1, as in the report.
+
+In a script `report.rfl`, run with `rayforce report.rfl`:
+
+```lisp
+(set inner (fn [x] (+ x 'a)))
+(set outer (fn [x] (+ 1 (inner x))))
+(println (try (outer 5) (fn [e] (at e 'trace))))
+; [{file:"report.rfl" line:1 col:20} {file:"report.rfl" line:2 col:25} {file:"report.rfl" line:3 col:15}]
+```
+
+Each line typed at the REPL is a text of its own, so there every frame is on line 1 of `repl`.
+
+A function a builtin calls back (the function given to `map`, `fold` or `pmap`) adds its frames the same way. At most 16 frames are kept; when there are more, a last element `{more: n}` gives the count of the rest. The frames hold no source text and no function names.
+
+There is no `trace` key when nothing was raised inside a function: an error in an expression at the top level, such as `(try (+ 1 'a) (fn [e] e))`, gives `{code msg usage}` only, and an error inside a function that was built without its source text (`(eval (parse "(fn ...)"))`) has a frame only for the call site that called it. A `raise` hands the handler the raised value itself, so it has no trace. A handler that is a plain value builds no dict and no trace, so a `try` used as a fallback in a loop costs nothing more than before.
+
+The frames stay on this process: an error that comes back from a server over IPC has its code and message only.
 
 !!! note "Division by zero is not an error"
 
@@ -470,7 +491,7 @@ If a computed column expression fails inside `select`, the entire select produce
 
 | Pattern | Syntax | Behavior |
 |---|---|---|
-| Catch errors | `(try expr handler)` | On failure, calls handler with the raised value, or `{code msg}` for an engine error |
+| Catch errors | `(try expr handler)` | On failure, calls handler with the raised value, or `{code msg}` for an engine error (`usage` for a bad call of a builtin, `trace` when raised inside a function) |
 | Raise error | `(raise value)` | Triggers error, value passed to nearest try handler |
 | Test for null | `(nil? x)` | Returns `true` for any null form, `false` otherwise |
 | Typed null int | `0Ni` | Propagates through arithmetic |

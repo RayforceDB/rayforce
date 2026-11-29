@@ -3354,6 +3354,11 @@ void ray_heap_init(void) {
  * subsequent ray_eval_str → ray_clear_error_trace call when the next
  * heap takes over.  Lives in src/lang/eval.c. */
 extern void ray_clear_error_trace(void);
+/* The line-start indexes hold references to texts: dropped with the trace
+ * (src/lang/nfo.c). */
+extern void ray_nfo_line_cache_clear(void);
+/* And the keys a caught error's frames share (src/lang/eval.c). */
+extern void ray_try_trace_keys_clear(void);
 
 void ray_heap_abandon(void) {
     ray_heap_t* h = ray_tl_heap;
@@ -3363,6 +3368,8 @@ void ray_heap_abandon(void) {
      * it, or the next ray_eval_str on the adopting thread would release a
      * trace this thread already handed on. */
     ray_clear_error_trace();
+    ray_nfo_line_cache_clear();
+    ray_try_trace_keys_clear();
     ray_parted_cache_clear();
 
     /* Take back whatever was freed to us while we ran, so the heap is
@@ -3394,6 +3401,8 @@ void ray_heap_destroy(void) {
      * memory is still mapped; once the for-loop below munmap's the
      * pools, dereferencing g_error_trace becomes UB. */
     ray_clear_error_trace();
+    ray_nfo_line_cache_clear();
+    ray_try_trace_keys_clear();
     ray_parted_cache_clear();
 
     /* FILE sym-domain string atoms used to live on the per-thread buddy

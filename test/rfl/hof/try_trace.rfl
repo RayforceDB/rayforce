@@ -1,0 +1,58 @@
+;; A caught error's frames (#1789): the `trace` key of the dict a `try`
+;; handler gets, present only when the error was raised inside a function.
+;; Each frame is {file line col}, innermost first, the ones the uncaught
+;; report prints; at most 16, then {more: n}.  Each test line is its own
+;; text, named "repl".
+(set inner (fn [x] (+ x 'a)))
+(set mid (fn [x] (+ 1 (inner x))))
+(set outer (fn [x] (+ 1 (count (mid x)))))
+
+;; Outside any function: no trace key.
+(try (+ 1 'a) (fn [e] (key e))) -- [code msg usage]
+(try (+ 1 'a) (fn [e] (in 'trace (key e)))) -- false
+;; One frame: the function's own body, at the failing call.
+((fn [i] (try (+ i 'a) (fn [e] (at e 'trace)))) 1) -- (list (dict [file line col] (list "repl" 1 15)))
+;; Three lambdas deep, caught at the top level: the body that failed, each
+;; call up to the `try`, and the top-level call site.
+(count (try (outer 5) (fn [e] (at e 'trace)))) -- 4
+(at (try (outer 5) (fn [e] (at e 'trace))) 0) -- (dict [file line col] (list "repl" 1 20))
+(at (at (try (outer 5) (fn [e] (at e 'trace))) 3) 'col) -- 14
+;; Caught inside a function: the frames end at the `try`'s own body.
+(count ((fn [] (try (outer 5) (fn [e] (at e 'trace)))))) -- 4
+(at (at ((fn [] (try (outer 5) (fn [e] (at e 'trace))))) 3) 'col) -- 22
+
+;; Inside a builtin's callback: the callback's frame, then the call site.
+(count (try (map inner [1 2]) (fn [e] (at e 'trace)))) -- 1
+(count ((fn [] (try (map inner [1 2]) (fn [e] (at e 'trace)))))) -- 2
+(count (try (fold (fn [a b] (+ a (inner b))) 0 [1 2]) (fn [e] (at e 'trace)))) -- 2
+(at (at (try (pmap inner (til 100)) (fn [e] (at e 'trace))) 0) 'line) -- 1
+;; A try inside a callback run on pool workers: each its own frames.
+(pmap (fn [i] (try (inner i) (fn [e] (count (at e 'trace))))) (til 64)) -- (take 2 64)
+
+;; A raise hands the handler its value: no dict, no trace.
+(try ((fn [] (raise 5))) (fn [e] e)) -- 5
+(try ((fn [] (raise {a: 1}))) (fn [e] (key e))) -- [a]
+;; A plain-value handler is the result.
+(try (outer 5) 0) -- 0
+
+;; Nested: the inner try takes the frames; the outer sees only its own error.
+(try (try (outer 5) (fn [e] (count (at e 'trace)))) (fn [e] -1)) -- 4
+(count (at (try (try (outer 5) (fn [e] e)) (fn [e] -1)) 'trace)) -- 4
+;; A handler that raises again: the new error's frames, from the handler.
+(count (try (try (inner 1) (fn [e] (inner 2))) (fn [e] (at e 'trace)))) -- 2
+(at (at (try (try (inner 1) (fn [e] (inner 2))) (fn [e] (at e 'trace))) 1) 'col) -- 37
+(try (try (inner 1) (fn [e] (raise 'again))) (fn [e] e)) -- 'again
+
+;; A lambda with no source information has no frame of its own; the call
+;; site that called it is still one, at the top level or in a body.
+(set nosrc (eval (parse "(fn [x] (+ x (quote a)))")))
+(count (try (nosrc 1) (fn [e] (at e 'trace)))) -- 1
+(count ((fn [] (try (nosrc 1) (fn [e] (at e 'trace)))))) -- 1
+(try (nosrc 1) 0) -- 0
+
+;; Recursion past the cap: 16 frames, then the count of the rest.
+(set rec (fn [n] (if (== n 0) (+ 1 'a) (+ 1 (rec (- n 1))))))
+(count (try (rec 40) (fn [e] (at e 'trace)))) -- 17
+(at (try (rec 40) (fn [e] (at e 'trace))) 16) -- {more: 26}
+(at (try (rec 14) (fn [e] (at e 'trace))) 15) -- (dict [file line col] (list "repl" 1 10))
+(count ((fn [] (try (rec 100) (fn [e] (at e 'trace)))))) -- 17

@@ -10440,10 +10440,18 @@ static test_result_t test_eval_try_catch_releases(void) {
         "    (set rn (fn [] (try (raise (list 1 \"abcdefghijk\")) hlam)))"
         "    (set ev (fn [] (try (+ 1 'a) 0)))"
         "    (set el (fn [] (try (+ 1 'a) (fn [e] e))))"
-        "    (set en (fn [] (try try_catch_no_such_name (fn [e] e)))))");
+        "    (set en (fn [] (try try_catch_no_such_name (fn [e] e))))"
+        /* Errors with frames (the dict's trace), the handler ignoring them. */
+        "    (set tin (fn [x] (+ x 'a)))"
+        "    (set tl (fn [] (try (tin 1) (fn [e] 0))))"
+        "    (set tm (fn [] (try (map tin [1]) (fn [e] 0))))"
+        "    (set trec (fn [n] (if (== n 0) (+ 1 'a) (+ 1 (trec (- n 1))))))"
+        "    (set tr (fn [] (try (trec 40) (fn [e] 0)))))");
     TEST_ASSERT_FALSE(RAY_IS_ERR(setup));
     ray_release(setup);
     static const char* src[] = {
+        "(try (tin 1) (fn [e] 0))", "(try (map tin [1]) (fn [e] e))", "(try (trec 40) (fn [e] e))",
+        "(tl)", "(tm)", "(tr)",
         "(try (raise (list 1 \"abcdefghijk\")) 0)",
         "(try (raise (list 1 \"abcdefghijk\")) (fn [e] 0))",
         "(try (raise (list 1 \"abcdefghijk\")) hlam)",
@@ -10470,6 +10478,152 @@ static test_result_t test_eval_try_catch_releases(void) {
         ray_release(ast);
     }
     PASS();
+}
+
+/* The `file:line:col` of each frame in `trace`, a try dict's (frames
+ * dicts) or the VM's ([span file name source]), joined with spaces, into
+ * buf; the count of frames past the shown ones as "+n". */
+static ray_t* lang_dict_at(ray_t* d, const char* name) {
+    ray_t* k = ray_sym(ray_sym_intern(name, strlen(name)));
+    ray_t* v = ray_dict_get(d, k);
+    ray_release(k);
+    return v;
+}
+
+static void lang_trace_text(ray_t* trace, bool dict, char* buf, size_t cap) {
+    size_t at = 0;
+    buf[0] = '\0';
+    if (!trace) return;
+    int64_t shown = 0, n = ray_len(trace);
+    for (int64_t i = 0; i < n; i++) {
+        ray_t* f = ((ray_t**)ray_data(trace))[i];
+        char one[512];
+        if (dict) {
+            ray_t* more = lang_dict_at(f, "more");
+            if (more) {
+                snprintf(one, sizeof one, "+%lld", (long long)more->i64);
+                ray_release(more);
+            } else {
+                ray_t* file = lang_dict_at(f, "file");
+                ray_t* line = lang_dict_at(f, "line");
+                ray_t* col = lang_dict_at(f, "col");
+                snprintf(one, sizeof one, "%.*s:%lld:%lld", (int)ray_str_len(file), ray_str_ptr(file),
+                         (long long)line->i64, (long long)col->i64);
+                ray_release(file); ray_release(line); ray_release(col);
+            }
+        } else {
+            ray_frame_loc_t loc;
+            if (!ray_error_frame_locate(f, &loc)) continue;
+            if (shown == 16) { snprintf(one, sizeof one, "+%lld", (long long)(n - i)); i = n; }
+            else snprintf(one, sizeof one, "%.*s:%lld:%lld", (int)loc.file_len, loc.file,
+                          (long long)loc.line + 1, (long long)loc.col + 1);
+            shown++;
+        }
+        at += (size_t)snprintf(buf + at, at < cap ? cap - at : 0, "%s%s", at ? " " : "", one);
+        if (at >= cap) break;
+    }
+}
+
+/* A handler sees the frames the uncaught report prints for the same
+ * failure: the report's frames (ray_error_frame_locate over the VM's
+ * trace) and the dict's trace agree, through compiled code, the tree
+ * walker, a builtin's callback, a source-less lambda and a recursion past
+ * the cap; an error outside any function has no trace key, a raise hands
+ * the handler its value. */
+static test_result_t test_eval_try_trace_matches_report(void) {
+    ray_t* setup = ray_eval_str(
+        "(do (set inner (fn [x] (column x 'a)))\n"
+        "    (set mid (fn [x] (+ 1 (inner x))))\n"
+        "    (set outer (fn [x] (+ 1 (count (mid x)))))\n"
+        "    (set viamap (fn [x] (map inner [x])))\n"
+        "    (set nosrc (eval (parse \"(fn [x] (+ x (quote a)))\")))\n"
+        "    (set rec (fn [n] (if (== n 0) (+ 1 'a) (+ 1 (rec (- n 1)))))))");
+    TEST_ASSERT_FALSE(RAY_IS_ERR(setup));
+    ray_release(setup);
+    /* A function deep in a long text: its line is found through the line
+     * index (nfo.c), and must be the one a scan finds. */
+    char far[1024];
+    int at = 0;
+    for (int i = 0; i < 200; i++) far[at++] = '\n';
+    snprintf(far + at, sizeof far - (size_t)at, "  (set far (fn [x] (+ x 'a)))");
+    ray_t* fr = ray_eval_str(far);
+    TEST_ASSERT_FALSE(RAY_IS_ERR(fr));
+    ray_release(fr);
+    ray_t* fl = ray_eval_str("(try (far 1) (fn [e] (at (at e 'trace) 0)))");
+    TEST_ASSERT_FALSE(RAY_IS_ERR(fl));
+    ray_t* fline = lang_dict_at(fl, "line");
+    ray_t* fcol = lang_dict_at(fl, "col");
+    TEST_ASSERT_EQ_I(fline->i64, 201);
+    TEST_ASSERT_EQ_I(fcol->i64, 20);
+    ray_release(fline); ray_release(fcol); ray_release(fl);
+    static const char* fail[] = { "(outer 5)", "(viamap 5)", "(nosrc 1)", "(rec 30)",
+                                  "((fn [y] (mid y)) 2)", "(far 1)" };
+    for (size_t i = 0; i < sizeof(fail) / sizeof(fail[0]); i++) {
+        char want[900], got[900], src[256];
+        /* The failure at the same column of both texts. */
+        snprintf(src, sizeof src, "(do  %s)", fail[i]);
+        ray_t* r = ray_eval_str(src);
+        TEST_ASSERT_TRUE(RAY_IS_ERR(r));
+        ray_error_free(r);
+        lang_trace_text(ray_get_error_trace(), false, want, sizeof want);
+        ray_clear_error_trace();
+        TEST_ASSERT_FMT(want[0] != '\0', "%s: the report has no frame", fail[i]);
+        /* The same failure caught, at the top level and inside a lambda:
+         * a lambda's frame is its own, so only the top level compares. */
+        snprintf(src, sizeof src, "(try %s (fn [e] (at e 'trace)))", fail[i]);
+        ray_t* t = ray_eval_str(src);
+        TEST_ASSERT_FALSE(RAY_IS_ERR(t));
+        TEST_ASSERT_EQ_I(t->type, RAY_LIST);
+        lang_trace_text(t, true, got, sizeof got);
+        ray_release(t);
+        TEST_ASSERT_FMT(strcmp(want, got) == 0, "%s:\n report %s\n try    %s", fail[i], want, got);
+    }
+    /* No function: no trace key.  A raise: its value. */
+    ray_t* k = ray_eval_str("(try (+ 1 'a) (fn [e] (key e)))");
+    TEST_ASSERT_FALSE(RAY_IS_ERR(k));
+    TEST_ASSERT_EQ_I(ray_len(k), 3);   /* code msg usage */
+    ray_release(k);
+    k = ray_eval_str("(try (raise 7) (fn [e] e))");
+    TEST_ASSERT_FALSE(RAY_IS_ERR(k));
+    TEST_ASSERT_EQ_I(k->type, -RAY_I64);
+    TEST_ASSERT_EQ_I(k->i64, 7);
+    ray_release(k);
+    PASS();
+}
+
+/* An allocation failing anywhere in building the trace costs the handler
+ * the trace (or the whole dict) and leaks nothing. */
+static test_result_t test_eval_try_trace_oom(void) {
+#ifndef DEBUG
+    SKIP("allocation injection requires DEBUG");
+#else
+    ray_t* setup = ray_eval_str(
+        "(do (set oin (fn [x] (+ x 'a)))"
+        "    (set omid (fn [x] (+ 1 (oin x))))"
+        "    (set ol (fn [] (try (omid 1) (fn [e] e))))"
+        "    (set orec (fn [n] (if (== n 0) (+ 1 'a) (+ 1 (orec (- n 1)))))))");
+    TEST_ASSERT_FALSE(RAY_IS_ERR(setup));
+    ray_release(setup);
+    static const char* src[] = { "(ol)", "(try (omid 1) (fn [e] e))", "(try (orec 20) (fn [e] e))" };
+    for (size_t i = 0; i < sizeof(src) / sizeof(src[0]); i++) {
+        ray_t* ast = ray_parse(src[i]);
+        TEST_ASSERT_FALSE(RAY_IS_ERR(ast));
+        int64_t allocs = lang_eval_allocs(ast);
+        for (int64_t nth = 1; nth <= allocs; nth++) {
+            size_t before = lang_heap_bytes();
+            ray_alloc_fail_set_for_test(nth, 1);
+            ray_t* r = ray_eval(ast);
+            ray_alloc_fail_set_for_test(0, 0);
+            if (RAY_IS_ERR(r)) ray_error_free(r); else ray_release(r);
+            ray_clear_error_trace();
+            ray_error_clear();
+            TEST_ASSERT_FMT(lang_heap_bytes() == before, "%s, allocation %lld fails: %zu bytes, then %zu",
+                            src[i], (long long)nth, before, lang_heap_bytes());
+        }
+        ray_release(ast);
+    }
+    PASS();
+#endif
 }
 
 /* The handler dict's keys are cached by symbol id.  A runtime restart
@@ -17177,6 +17331,8 @@ const test_entry_t lang_entries[] = {
     { "lang/eval/select_by_str_alloc_sweep", test_select_by_str_alloc_sweep, lang_setup, lang_teardown },
     { "lang/eval/try_error_value_oom", test_eval_try_error_value_oom, lang_setup, lang_teardown },
     { "lang/eval/try_value_handler_builds_nothing", test_eval_try_value_handler_builds_nothing, lang_setup, lang_teardown },
+    { "lang/eval/try_trace_matches_report", test_eval_try_trace_matches_report, lang_setup, lang_teardown },
+    { "lang/eval/try_trace_oom", test_eval_try_trace_oom, lang_setup, lang_teardown },
     { "lang/eval/try_catch_releases", test_eval_try_catch_releases, lang_setup, lang_teardown },
     { "lang/eval/try_error_keys_reinit", test_eval_try_error_keys_reinit, lang_setup, lang_teardown },
     { "lang/eval/dotted_table_not_found", test_eval_dotted_table_not_found, lang_setup, lang_teardown },

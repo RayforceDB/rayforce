@@ -1083,25 +1083,203 @@ static void try_drop(ray_t* v) {
     else ray_release(v);
 }
 
+/* ===== A caught error's frames: the try dict's `trace` =====
+ *
+ * The frames the uncaught report would have printed for the error, from
+ * its point up to the `try`, innermost first: the frames inner unwinds
+ * recorded on the VM (lambdas a builtin called back, call sites the tree
+ * walker saw), then, at a compiled trap, the trapping body's own frame
+ * and the calls made inside the `try`.  Each is the dict
+ * {file: "f.rfl" line: 3 col: 12}, located as the report locates it
+ * (ray_nfo_locate); at most TRY_TRACE_MAX of them, and then {more: n} for
+ * the n left out.  Built only for a handler that is a function: nothing
+ * runs before an error, and a plain-value handler reads no error value. */
+#define TRY_TRACE_MAX 16
+
+/* The keys' ids hold for the symbol table's lifetime: one lookup each per
+ * table, not per catch.  An epoch of 0 is no table yet. */
+static _Thread_local struct {
+    uint64_t epoch;
+    int64_t code, msg, usage, trace, file, line, col, more;
+} try_keys;
+
+static bool try_key_id(int64_t* id, const char* name) {
+    *id = ray_sym_intern(name, strlen(name));
+    return *id >= 0;
+}
+
+static bool try_keys_ready(void) {
+    uint64_t epoch = ray_sym_epoch();
+    if (try_keys.epoch == epoch && epoch) return true;
+    bool ok = try_key_id(&try_keys.code, "code") && try_key_id(&try_keys.msg, "msg") &&
+              try_key_id(&try_keys.usage, "usage") && try_key_id(&try_keys.trace, "trace") &&
+              try_key_id(&try_keys.file, "file") && try_key_id(&try_keys.line, "line") &&
+              try_key_id(&try_keys.col, "col") && try_key_id(&try_keys.more, "more");
+    try_keys.epoch = ok ? epoch : 0;
+    return ok;
+}
+
+/* The keys [file line col] every frame dict shares: one vector per thread,
+ * made again when the symbol table is (its ids change), and dropped when
+ * the thread's heap is handed on or torn down (ray_try_trace_keys_clear).
+ * A reference to it, owned, or NULL. */
+static _Thread_local ray_t*   try_frame_keys_vec;
+static _Thread_local uint64_t try_frame_keys_epoch;
+
+void ray_try_trace_keys_clear(void) {
+    if (try_frame_keys_vec) ray_release(try_frame_keys_vec);
+    try_frame_keys_vec = NULL;
+    try_frame_keys_epoch = 0;
+}
+
+static ray_t* try_frame_keys(void) {
+    if (!try_keys_ready()) return NULL;
+    if (!try_frame_keys_vec || try_frame_keys_epoch != try_keys.epoch) {
+        ray_t* k = ray_sym_vec_new(RAY_SYM_W64, 3);
+        if (RAY_IS_ERR(k)) { ray_error_free(k); return NULL; }
+        int64_t* id = (int64_t*)ray_data(k);
+        id[0] = try_keys.file; id[1] = try_keys.line; id[2] = try_keys.col;
+        k->len = 3;
+        ray_try_trace_keys_clear();
+        try_frame_keys_vec = k;
+        try_frame_keys_epoch = try_keys.epoch;
+    }
+    ray_retain(try_frame_keys_vec);
+    return try_frame_keys_vec;
+}
+
+typedef struct {
+    ray_t*  frames;   /* RAY_LIST of up to TRY_TRACE_MAX + 1 dicts, NULL before the first */
+    ray_t*  keys;     /* [file line col], shared by the frame dicts */
+    int64_t more;     /* frames past TRY_TRACE_MAX */
+    bool    failed;   /* an allocation failed: the error goes without a trace */
+} try_trace_t;
+
+/* A dict of `n` keys and values, the values taken over; NULL (everything
+ * released) on a failure. */
+static ray_t* try_trace_dict(ray_t* keys, ray_t** v, int n) {
+    ray_t* vals = ray_list_new(n);
+    bool ok = vals && !RAY_IS_ERR(vals);
+    for (int i = 0; i < n; i++) ok = ok && v[i] && !RAY_IS_ERR(v[i]);
+    if (!ok) {
+        for (int i = 0; i < n; i++) try_drop(v[i]);
+        try_drop(vals);
+        ray_release(keys);
+        return NULL;
+    }
+    for (int i = 0; i < n; i++) ((ray_t**)ray_data(vals))[i] = v[i];
+    vals->len = n;
+    ray_t* d = ray_dict_new(keys, vals);   /* consumes keys and vals, failing too */
+    if (RAY_IS_ERR(d)) { ray_error_free(d); return NULL; }
+    return d;
+}
+
+/* Add the frame at `loc`.  `file` (borrowed) is its file name's string
+ * when there is one, which the frame then holds a reference to; else the
+ * name is copied from loc. */
+static void try_trace_add(try_trace_t* t, ray_t* file, const ray_frame_loc_t* loc) {
+    if (t->failed) return;
+    int64_t n = t->frames ? t->frames->len : 0;
+    if (n >= TRY_TRACE_MAX) { t->more++; return; }
+    if (!t->frames) {
+        t->frames = ray_list_new(TRY_TRACE_MAX + 1);
+        t->keys = try_frame_keys();
+        if (RAY_IS_ERR(t->frames) || !t->keys) { t->failed = true; return; }
+    }
+    ray_t* v[3];
+    if (file && !RAY_IS_ERR(file) && file->type == -RAY_STR) { ray_retain(file); v[0] = file; }
+    else v[0] = ray_str(loc->file, loc->file_len);
+    v[1] = ray_i64(loc->line + 1);
+    v[2] = ray_i64(loc->col + 1);
+    ray_retain(t->keys);
+    ray_t* d = try_trace_dict(t->keys, v, 3);
+    if (!d) { t->failed = true; return; }
+    ((ray_t**)ray_data(t->frames))[n] = d;
+    t->frames->len = n + 1;
+}
+
+/* Add the frames an unwind recorded (__VM->trace, borrowed). */
+static void try_trace_add_recorded(try_trace_t* t, ray_t* trace) {
+    if (!trace || trace->type != RAY_LIST) return;
+    ray_t** fs = (ray_t**)ray_data(trace);
+    for (int64_t i = 0; i < trace->len && !t->failed; i++) {
+        ray_t* f = fs[i];
+        if (!f || f->type != RAY_LIST || ray_len(f) < 4) continue;
+        ray_t** fe = (ray_t**)ray_data(f);   /* not-a-table: a frame */
+        if (!fe[0] || fe[0]->i64 == 0) continue;
+        /* Past the cap only the count is wanted. */
+        if (t->frames && t->frames->len >= TRY_TRACE_MAX) { t->more++; continue; }
+        ray_frame_loc_t loc;
+        if (ray_error_frame_locate(f, &loc)) try_trace_add(t, fe[1], &loc);
+    }
+}
+
+/* Add the frame of lambda `fn` stopped at bytecode `ip`, as add_error_frame
+ * would record it for the report. */
+static void try_trace_add_fn(try_trace_t* t, ray_t* fn, int32_t ip) {
+    if (t->failed || !fn || fn->type != RAY_LAMBDA) return;
+    ray_t* dbg = LAMBDA_DBG(fn);
+    ray_t* nfo = LAMBDA_NFO(fn);
+    if (!dbg && !nfo) return;
+    ray_span_t span = {0};
+    if (dbg) span = ray_bc_dbg_get(dbg, ip);
+    if (span.id == 0) return;
+    if (t->frames && t->frames->len >= TRY_TRACE_MAX) { t->more++; return; }
+    ray_t* file = nfo ? NFO_FILENAME(nfo) : NULL;
+    bool has_file = file && !RAY_IS_ERR(file);
+    ray_frame_loc_t loc;
+    ray_nfo_locate(has_file ? ray_str_ptr(file) : "<unknown>", has_file ? ray_str_len(file) : 9,
+                   nfo ? NFO_SOURCE(nfo) : NULL, span, -1, &loc);
+    try_trace_add(t, has_file ? file : NULL, &loc);
+}
+
+/* The trace list, owned, or NULL when there is no frame (or no memory for
+ * one: the handler then gets the error without it). */
+static ray_t* try_trace_finish(try_trace_t* t) {
+    ray_t* frames = t->frames;
+    if (!t->failed && frames && t->more > 0) {
+        ray_t* keys = ray_sym_vec_new(RAY_SYM_W64, 1);
+        ray_t* v[1] = { ray_i64(t->more) };
+        ray_t* d = NULL;
+        if (!RAY_IS_ERR(keys)) {
+            ((int64_t*)ray_data(keys))[0] = try_keys.more;
+            keys->len = 1;
+            d = try_trace_dict(keys, v, 1);
+        } else {
+            try_drop(v[0]);
+            ray_error_free(keys);
+        }
+        if (d) {
+            ((ray_t**)ray_data(frames))[frames->len] = d;
+            frames->len++;
+        } else t->failed = true;
+    }
+    if (t->keys) try_drop(t->keys);
+    if (t->failed || !frames || RAY_IS_ERR(frames) || frames->len == 0) {
+        if (frames) try_drop(frames);
+        return NULL;
+    }
+    return frames;
+}
+
 /* The value a `try` handler receives for an error the engine raised
  * itself (a (raise x) hands it x): the dict
  * {code: 'type msg: "cannot add i64 and sym"}, the code and message the
  * REPL prints for the error, msg "" when it carries none.  An error from a
  * builtin called with the wrong arguments also has `usage`, the call shape,
  * "(take <collection: ...> <count: ...>)": a field of its own, so that the
- * message is what the builtin wrote and nobody matches on a suffix.  Called before
- * the error is freed or the handler runs, since msg is usually
- * ray_error_msg(), the thread's last error message.  null, which takes no
- * allocation, if the dict cannot be built. */
-static ray_t* try_error_value(const char* code, const char* msg, const char* usage) {
+ * message is what the builtin wrote and nobody matches on a suffix.  An
+ * error raised inside a function has `trace`, its frames (try_trace_t):
+ * `trace`, owned, is taken over, and released if the dict cannot be built.
+ * Called before the error is freed or the handler runs, since msg is
+ * usually ray_error_msg(), the thread's last error message.  null, which
+ * takes no allocation, if the dict cannot be built. */
+static ray_t* try_error_value(const char* code, const char* msg, const char* usage,
+                              ray_t* trace) {
     if (!code) code = "error";
     if (!msg) msg = "";
     if (usage && !*usage) usage = NULL;
-    int nkeys = usage ? 3 : 2;
-    /* The keys' ids hold for the symbol table's lifetime: one lookup each
-     * per table, not per catch.  An epoch of 0 is no table yet. */
-    static _Thread_local uint64_t key_epoch;
-    static _Thread_local int64_t kc, km, ku;
+    int nkeys = 2 + (usage ? 1 : 0) + (trace ? 1 : 0);
     ray_t *sm, *su = NULL, *sc = NULL, *keys = NULL, *vals = NULL, *d;
     int64_t kv;
     /* The message first: a failure below makes an error of its own,
@@ -1110,16 +1288,9 @@ static ray_t* try_error_value(const char* code, const char* msg, const char* usa
     if (RAY_IS_ERR(sm)) goto fail;
     if (usage) {
         su = ray_str(usage, strlen(usage));
-        if (RAY_IS_ERR(su)) { su = NULL; goto fail; }
+        if (RAY_IS_ERR(su)) goto fail;   /* try_drop frees the error */
     }
-    uint64_t epoch = ray_sym_epoch();
-    if (key_epoch != epoch || !epoch) {
-        kc = ray_sym_intern("code", 4);
-        km = ray_sym_intern("msg", 3);
-        ku = ray_sym_intern("usage", 5);
-        if (kc < 0 || km < 0 || ku < 0) { key_epoch = 0; goto fail; }
-        key_epoch = epoch;
-    }
+    if (!try_keys_ready()) goto fail;
     kv = ray_sym_intern(code, strlen(code));
     if (kv < 0) goto fail;
     sc = ray_sym(kv);
@@ -1128,17 +1299,15 @@ static ray_t* try_error_value(const char* code, const char* msg, const char* usa
     if (RAY_IS_ERR(keys)) goto fail;
     vals = ray_list_new(nkeys);
     if (RAY_IS_ERR(vals)) goto fail;
-    /* Filled in place, vals taking sc and sm over: nothing between the
-     * allocations above and the dict's own can fail. */
-    ((int64_t*)ray_data(keys))[0] = kc;
-    ((int64_t*)ray_data(keys))[1] = km;
-    ((ray_t**)ray_data(vals))[0] = sc;
-    ((ray_t**)ray_data(vals))[1] = sm;   /* not-a-table */
-    if (usage) {
-        ((int64_t*)ray_data(keys))[2] = ku;
-        ((ray_t**)ray_data(vals))[2] = su;
-        su = NULL;   /* vals owns it now */
-    }
+    /* Filled in place, vals taking sc, sm, su and trace over: nothing
+     * between the allocations above and the dict's own can fail. */
+    int64_t* kd = (int64_t*)ray_data(keys);
+    ray_t** vd = (ray_t**)ray_data(vals);
+    int k = 0;
+    kd[k] = try_keys.code; vd[k++] = sc;
+    kd[k] = try_keys.msg;  vd[k++] = sm;   /* not-a-table */
+    if (usage) { kd[k] = try_keys.usage; vd[k++] = su; su = NULL; }
+    if (trace) { kd[k] = try_keys.trace; vd[k++] = trace; trace = NULL; }
     keys->len = nkeys;
     vals->len = nkeys;
     d = ray_dict_new(keys, vals);   /* consumes keys and vals, failing too */
@@ -1151,12 +1320,13 @@ fail:
     try_drop(sc);
     try_drop(keys);
     try_drop(vals);
+    if (trace) ray_release(trace);
     return RAY_NULL_OBJ;
 }
 
 #ifdef DEBUG
 ray_t* ray_try_error_value_for_test(const char* code, const char* msg) {
-    return try_error_value(code, msg, NULL);
+    return try_error_value(code, msg, NULL, NULL);
 }
 #endif
 
@@ -1228,12 +1398,20 @@ ray_t* ray_try_finish(ray_t* result, ray_t* handler_expr) {
      * message, which a plain-value handler never reads) */
     ray_t* err_val = __VM->raise_val;
     __VM->raise_val = NULL;
-    if (!err_val)
-        err_val = ray_try_handler_is_value(handler_expr) ? RAY_NULL_OBJ
-                : try_error_value(ray_err_code(result), ray_err_msg(result), ray_error_usage());
+    if (!err_val && ray_try_handler_is_value(handler_expr))
+        err_val = RAY_NULL_OBJ;
+    else if (!err_val) {
+        /* The frames are the ones its unwind recorded: the lambdas it
+         * left, the call sites the walk saw. */
+        const char* usage = ray_error_usage();   /* a failure below would clear it */
+        try_trace_t tt = {0};
+        try_trace_add_recorded(&tt, __VM->trace);
+        err_val = try_error_value(ray_err_code(result), ray_err_msg(result), usage,
+                                  try_trace_finish(&tt));
+    }
     /* The caught error itself goes no further: errors are not refcounted,
      * so ray_release would leave it allocated.  Nor does the trace its
-     * unwind recorded. */
+     * unwind recorded, which the handler's value holds its own copy of. */
     ray_error_free(result);
     ray_clear_error_trace();
 
@@ -6676,6 +6854,23 @@ vm_error_cleanup: {
         vm.tp--;
         vm_trap_t trap = vm.ts[vm.tp];
 
+        /* The frames the handler sees, taken before the calls made inside
+         * the `try` are let go: those an inner unwind recorded, this
+         * body's own, then each call above the trap's, innermost first,
+         * as the untrapped exit below would record them.  Only for a
+         * handler that is a function and an error the engine raised. */
+        ray_t *trace_val = NULL;
+        const char *usage = ray_error_usage();   /* a failure below would clear it */
+        if (!trap.value && !__VM->raise_val) {
+            try_trace_t tt = {0};
+            try_trace_add_recorded(&tt, __VM->trace);
+            try_trace_add_fn(&tt, vm.fn, ip > 0 ? ip - 1 : 0);
+            for (int32_t i = vm.rp - 1; i >= trap.rp; i--)
+                if (vm.rs[i].fn)
+                    try_trace_add_fn(&tt, vm.rs[i].fn, vm.rs[i].ip > 0 ? vm.rs[i].ip - 1 : 0);
+            trace_val = try_trace_finish(&tt);
+        }
+
         /* Clean up return frames above trap point */
         while (vm.rp > trap.rp) {
             vm.rp--;
@@ -6711,8 +6906,10 @@ vm_error_cleanup: {
             err_val = NULL;
         } else if (!err_val)
             err_val = vm_err_obj && RAY_IS_ERR(vm_err_obj)
-                ? try_error_value(ray_err_code(vm_err_obj), ray_err_msg(vm_err_obj), ray_error_usage())
-                : try_error_value(vm_err_str, vm_err_detail, NULL);
+                ? try_error_value(ray_err_code(vm_err_obj), ray_err_msg(vm_err_obj), usage, trace_val)
+                : try_error_value(vm_err_str, vm_err_detail, NULL, trace_val);
+        else if (trace_val)
+            ray_release(trace_val);
         if (vm_err_obj) {
             if (RAY_IS_ERR(vm_err_obj)) ray_error_free(vm_err_obj);
             else ray_release(vm_err_obj);

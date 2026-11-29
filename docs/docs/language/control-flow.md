@@ -404,6 +404,14 @@ An error the engine raises itself reaches the handler as a dict of its code and 
 
 Match on `code`, the class of the error; `msg` is for people, and `usage` shows the call shape (see [Error Handling](../guides/errors.md#usage-lines)). An error that is not about a call, such as a bad value, has only `code` and `msg`.
 
+An error raised inside a function also has `trace`, where it was raised: a list of `{file line col}` dicts, innermost first, the frames the uncaught report prints, at most 16 and then `{more: n}` (see [Where It Was Raised](../guides/errors.md#where-it-was-raised)). `raise` hands the handler its value, which has no trace:
+
+```lisp
+‣ (set f (fn [x] (+ x 'a)))
+‣ (try (f 1) (fn [e] (at e 'trace)))
+({file:"repl" line:1 col:16} {file:"repl" line:1 col:6})
+```
+
 If no error is raised, `try` returns the result of the body expression normally. Works inside lambdas compiled to bytecode.
 
 ### Fallback value
