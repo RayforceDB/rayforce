@@ -1100,7 +1100,7 @@ static void try_drop(ray_t* v) {
  * table, not per catch.  An epoch of 0 is no table yet. */
 static _Thread_local struct {
     uint64_t epoch;
-    int64_t code, msg, usage, trace, file, line, col, more;
+    int64_t code, msg, usage, trace, remote, file, line, col, more, hidden;
 } try_keys;
 
 static bool try_key_id(int64_t* id, const char* name) {
@@ -1114,7 +1114,8 @@ static bool try_keys_ready(void) {
     bool ok = try_key_id(&try_keys.code, "code") && try_key_id(&try_keys.msg, "msg") &&
               try_key_id(&try_keys.usage, "usage") && try_key_id(&try_keys.trace, "trace") &&
               try_key_id(&try_keys.file, "file") && try_key_id(&try_keys.line, "line") &&
-              try_key_id(&try_keys.col, "col") && try_key_id(&try_keys.more, "more");
+              try_key_id(&try_keys.col, "col") && try_key_id(&try_keys.more, "more") &&
+              try_key_id(&try_keys.remote, "remote") && try_key_id(&try_keys.hidden, "hidden");
     try_keys.epoch = ok ? epoch : 0;
     return ok;
 }
@@ -1149,9 +1150,11 @@ static ray_t* try_frame_keys(void) {
 }
 
 typedef struct {
-    ray_t*  frames;   /* RAY_LIST of up to TRY_TRACE_MAX + 1 dicts, NULL before the first */
+    ray_t*  frames;   /* RAY_LIST of up to TRY_TRACE_MAX + 2 dicts, NULL before the first */
     ray_t*  keys;     /* [file line col], shared by the frame dicts */
     int64_t more;     /* frames past TRY_TRACE_MAX */
+    int64_t hidden;   /* frames a restricted server leaves out (ray_error_reply_trace) */
+    int64_t hidden_at;/* where their marker goes: the first one's place */
     bool    failed;   /* an allocation failed: the error goes without a trace */
 } try_trace_t;
 
@@ -1182,7 +1185,7 @@ static void try_trace_add(try_trace_t* t, ray_t* file, const ray_frame_loc_t* lo
     int64_t n = t->frames ? t->frames->len : 0;
     if (n >= TRY_TRACE_MAX) { t->more++; return; }
     if (!t->frames) {
-        t->frames = ray_list_new(TRY_TRACE_MAX + 1);
+        t->frames = ray_list_new(TRY_TRACE_MAX + 2);
         t->keys = try_frame_keys();
         if (RAY_IS_ERR(t->frames) || !t->keys) { t->failed = true; return; }
     }
@@ -1235,20 +1238,39 @@ static void try_trace_add_fn(try_trace_t* t, ray_t* fn, int32_t ip) {
 
 /* The trace list, owned, or NULL when there is no frame (or no memory for
  * one: the handler then gets the error without it). */
+/* A one-key marker {key: n}, or NULL. */
+static ray_t* try_trace_marker(int64_t key, int64_t n) {
+    ray_t* keys = ray_sym_vec_new(RAY_SYM_W64, 1);
+    ray_t* v[1] = { ray_i64(n) };
+    if (RAY_IS_ERR(keys)) {
+        try_drop(v[0]);
+        ray_error_free(keys);
+        return NULL;
+    }
+    ((int64_t*)ray_data(keys))[0] = key;
+    keys->len = 1;
+    return try_trace_dict(keys, v, 1);
+}
+
 static ray_t* try_trace_finish(try_trace_t* t) {
     ray_t* frames = t->frames;
+    if (!frames && t->hidden > 0 && !t->failed) {
+        /* Only hidden frames: the list holds just their marker. */
+        frames = t->frames = ray_list_new(TRY_TRACE_MAX + 2);
+        if (RAY_IS_ERR(frames) || !try_keys_ready()) t->failed = true;
+    }
+    if (!t->failed && frames && t->hidden > 0) {
+        ray_t* d = try_trace_marker(try_keys.hidden, t->hidden);
+        if (d) {
+            ray_t** fs = (ray_t**)ray_data(frames);
+            int64_t at = t->hidden_at < frames->len ? t->hidden_at : frames->len;
+            memmove(fs + at + 1, fs + at, (size_t)(frames->len - at) * sizeof(ray_t*));
+            fs[at] = d;
+            frames->len++;
+        } else t->failed = true;
+    }
     if (!t->failed && frames && t->more > 0) {
-        ray_t* keys = ray_sym_vec_new(RAY_SYM_W64, 1);
-        ray_t* v[1] = { ray_i64(t->more) };
-        ray_t* d = NULL;
-        if (!RAY_IS_ERR(keys)) {
-            ((int64_t*)ray_data(keys))[0] = try_keys.more;
-            keys->len = 1;
-            d = try_trace_dict(keys, v, 1);
-        } else {
-            try_drop(v[0]);
-            ray_error_free(keys);
-        }
+        ray_t* d = try_trace_marker(try_keys.more, t->more);
         if (d) {
             ((ray_t**)ray_data(frames))[frames->len] = d;
             frames->len++;
@@ -1262,6 +1284,41 @@ static ray_t* try_trace_finish(try_trace_t* t) {
     return frames;
 }
 
+/* The frames a server sends back with the error a request raised (#1789):
+ * the error trace its evaluation recorded, as `try` would hand them over.
+ * A restricted server keeps only the frames in the request's own text and
+ * puts one {hidden: n} in place of the rest, with no file, line or name of
+ * the server's own code.  A frame is the request's own when its source is
+ * `own`, the very object made for the request's text when it was parsed
+ * (ray_eval_str_source; NULL for a request that was no text): by
+ * identity, never by comparing text, so server-side text equal to the
+ * request's stays hidden.  NULL when there is no frame. */
+ray_t* ray_error_reply_trace(ray_t* own, bool restricted) {
+    ray_t* trace = __VM ? __VM->trace : NULL;
+    if (!trace || trace->type != RAY_LIST) return NULL;
+    try_trace_t tt = {0};
+    ray_t** fs = (ray_t**)ray_data(trace);
+    for (int64_t i = 0; i < trace->len && !tt.failed; i++) {
+        ray_t* f = fs[i];
+        if (!f || f->type != RAY_LIST || ray_len(f) < 4) continue;
+        ray_t** fe = (ray_t**)ray_data(f);   /* not-a-table: a frame */
+        if (!fe[0] || fe[0]->i64 == 0) continue;
+        if (restricted) {
+            /* fe[3] holds a reference to the frame's source, and `own` is
+             * held by the caller: two live objects, so equal addresses are
+             * the same object. */
+            if (!own || fe[3] != own) {
+                if (tt.hidden++ == 0) tt.hidden_at = tt.frames ? tt.frames->len : 0;
+                continue;
+            }
+        }
+        if (tt.frames && tt.frames->len >= TRY_TRACE_MAX) { tt.more++; continue; }
+        ray_frame_loc_t loc;
+        if (ray_error_frame_locate(f, &loc)) try_trace_add(&tt, fe[1], &loc);
+    }
+    return try_trace_finish(&tt);
+}
+
 /* The value a `try` handler receives for an error the engine raised
  * itself (a (raise x) hands it x): the dict
  * {code: 'type msg: "cannot add i64 and sym"}, the code and message the
@@ -1271,15 +1328,17 @@ static ray_t* try_trace_finish(try_trace_t* t) {
  * message is what the builtin wrote and nobody matches on a suffix.  An
  * error raised inside a function has `trace`, its frames (try_trace_t):
  * `trace`, owned, is taken over, and released if the dict cannot be built.
+ * An error received from a server over IPC has `remote`, the server's
+ * frames (ray_err_trace; borrowed, the dict takes a reference).
  * Called before the error is freed or the handler runs, since msg is
  * usually ray_error_msg(), the thread's last error message.  null, which
  * takes no allocation, if the dict cannot be built. */
 static ray_t* try_error_value(const char* code, const char* msg, const char* usage,
-                              ray_t* trace) {
+                              ray_t* trace, ray_t* remote) {
     if (!code) code = "error";
     if (!msg) msg = "";
     if (usage && !*usage) usage = NULL;
-    int nkeys = 2 + (usage ? 1 : 0) + (trace ? 1 : 0);
+    int nkeys = 2 + (usage ? 1 : 0) + (trace ? 1 : 0) + (remote ? 1 : 0);
     ray_t *sm, *su = NULL, *sc = NULL, *keys = NULL, *vals = NULL, *d;
     int64_t kv;
     /* The message first: a failure below makes an error of its own,
@@ -1308,6 +1367,7 @@ static ray_t* try_error_value(const char* code, const char* msg, const char* usa
     kd[k] = try_keys.msg;  vd[k++] = sm;   /* not-a-table */
     if (usage) { kd[k] = try_keys.usage; vd[k++] = su; su = NULL; }
     if (trace) { kd[k] = try_keys.trace; vd[k++] = trace; trace = NULL; }
+    if (remote) { kd[k] = try_keys.remote; vd[k++] = remote; ray_retain(remote); }
     keys->len = nkeys;
     vals->len = nkeys;
     d = ray_dict_new(keys, vals);   /* consumes keys and vals, failing too */
@@ -1326,7 +1386,7 @@ fail:
 
 #ifdef DEBUG
 ray_t* ray_try_error_value_for_test(const char* code, const char* msg) {
-    return try_error_value(code, msg, NULL, NULL);
+    return try_error_value(code, msg, NULL, NULL, NULL);
 }
 #endif
 
@@ -1407,7 +1467,7 @@ ray_t* ray_try_finish(ray_t* result, ray_t* handler_expr) {
         try_trace_t tt = {0};
         try_trace_add_recorded(&tt, __VM->trace);
         err_val = try_error_value(ray_err_code(result), ray_err_msg(result), usage,
-                                  try_trace_finish(&tt));
+                                  try_trace_finish(&tt), ray_err_trace(result));
     }
     /* The caught error itself goes no further: errors are not refcounted,
      * so ray_release would leave it allocated.  Nor does the trace its
@@ -6906,8 +6966,9 @@ vm_error_cleanup: {
             err_val = NULL;
         } else if (!err_val)
             err_val = vm_err_obj && RAY_IS_ERR(vm_err_obj)
-                ? try_error_value(ray_err_code(vm_err_obj), ray_err_msg(vm_err_obj), usage, trace_val)
-                : try_error_value(vm_err_str, vm_err_detail, NULL, trace_val);
+                ? try_error_value(ray_err_code(vm_err_obj), ray_err_msg(vm_err_obj), usage, trace_val,
+                                  ray_err_trace(vm_err_obj))
+                : try_error_value(vm_err_str, vm_err_detail, NULL, trace_val, NULL);
         else if (trace_val)
             ray_release(trace_val);
         if (vm_err_obj) {
@@ -8353,9 +8414,18 @@ out:
 }
 
 ray_t* ray_eval_str(const char* source) {
+    return ray_eval_str_source(source, NULL);
+}
+
+ray_t* ray_eval_str_source(const char* source, ray_t** source_out) {
+    if (source_out) *source_out = NULL;
     ray_clear_error_trace();
     ray_raise_clear();
     ray_t* nfo = ray_nfo_create(RAY_NFO_REPL_NAME, strlen(RAY_NFO_REPL_NAME), source, strlen(source));
+    if (source_out && nfo && NFO_SOURCE(nfo) && !RAY_IS_ERR(NFO_SOURCE(nfo))) {
+        *source_out = NFO_SOURCE(nfo);
+        ray_retain(*source_out);
+    }
     ray_t* parsed = ray_parse_with_nfo(source, nfo);
     if (RAY_IS_ERR(parsed)) { ray_release(nfo); return parsed; }
 

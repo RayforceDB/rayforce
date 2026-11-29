@@ -261,7 +261,7 @@ Every builtin registered in `src/` in this checkout, by arity, with its one-line
 | `take` | Take first N elements (negative N takes from end); past the length it cycles |
 | `top` | Largest N elements (descending) |
 | `trunc` | Floor a DATE, TIME or TIMESTAMP (atom or vector) to the start of the calendar or clock unit that holds it |
-| `try` | Error handling: (try expr handler-fn-or-fallback-value); the handler gets the raised value, or `{code msg}` for an engine error (`usage` when it is about a builtin's call, `trace`, its frames, when it was raised inside a function) |
+| `try` | Error handling: (try expr handler-fn-or-fallback-value); the handler gets the raised value, or `{code msg}` for an engine error (`usage` when it is about a builtin's call, `trace`, its frames, when it was raised inside a function, `remote`, the frames of a server it came back from) |
 | `unify` | A two-element list of both values, as given (no merge, no type coercion) |
 | `union` | Set union: distinct elements of the left operand, then those of the right it lacks, in order of first appearance |
 | `union-all` | Concatenate two tables (all rows, no dedup). A parted operand (`.db.parted.get`) is read into memory first: the result is a plain table, and the partition key becomes a column |
@@ -789,7 +789,7 @@ Special forms receive their arguments unevaluated. These are the core language p
 | `while` | variadic | special | Iterate while cond is truthy; returns null. A vector condition is one truth value (non-empty is true); in a query, a vector as long as the rows (or the group) is true or false when every cell agrees and otherwise raises `nyi`, whatever computes it ([control flow](../language/control-flow.md#iteration-while)) | `(while (> n 0) (set n (- n 1)))` |
 | `times` | variadic | special | Run body exactly n times (count evaluated once); `(times [i n] ...)` binds `i` to 0..n-1, one per pass (at the top level a global, refused for a restricted caller); returns null | `(times 5 (set n (+ n 1)))`, `(times [i 3] (println i))` |
 | `fn` | variadic | special | Create lambda function | `(fn [x y] (+ x y))` |
-| `try` | binary | special | Error handling: (try expr handler-fn-or-fallback-value); the handler gets the raised value, or `{code msg}` for an engine error (`usage` when it is about a builtin's call, `trace`, its frames, when it was raised inside a function) | `(try (+ 1 'a) (fn [e] (at e 'code)))` → `'type` |
+| `try` | binary | special | Error handling: (try expr handler-fn-or-fallback-value); the handler gets the raised value, or `{code msg}` for an engine error (`usage` when it is about a builtin's call, `trace`, its frames, when it was raised inside a function, `remote`, the frames of a server it came back from) | `(try (+ 1 'a) (fn [e] (at e 'code)))` → `'type` |
 | `raise` | unary | — | Throw an error with message | `(raise "bad input")` |
 | `return` | unary | — | Early return from the enclosing lambda; with no argument it returns null | `(return 42)` |
 | `quote` | variadic | special | Return argument unevaluated; a bare name yields a literal symbol (`(quote x)` ≡ `'x`) | `(quote (+ 1 2))` → `(+ 1 2)` |

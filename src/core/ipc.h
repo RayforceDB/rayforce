@@ -110,6 +110,12 @@ size_t ray_ipc_decompress(const uint8_t* src, size_t clen,
  * memory on one host, RDMA across hosts, else TCP), TCP (never upgrade),
  * SHM or RDMA (that one, else refuse / fail the open). */
 #define RAY_IPC_CAP_XPORT 0x10
+/* The client takes errors with the server's frames (#1789): a reply that
+ * is an error then carries a trace record (store/serde.h), which `try`
+ * hands a handler as `remote` and the REPL prints.  Every client asks for
+ * it; a server that does not know the bit leaves it out of its answer, and
+ * then sends errors as before. */
+#define RAY_IPC_CAP_ETRACE 0x20
 #define RAY_IPC_CAP_MASK  0xF0
 
 #define RAY_IPC_XPORT_AUTO 0

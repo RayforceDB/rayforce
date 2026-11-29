@@ -42,7 +42,15 @@
  *               trips (previously decoded as ray_i64(0) and dropped the
  *               null bit).
  *   Version 4 — errors: code(8) + message-length(1) + message bytes, so IPC
- *               callers receive the diagnostic text as well as its code. */
+ *               callers receive the diagnostic text as well as its code.
+ *
+ *   Not a version: an error record may carry the frames of the server
+ *   that raised it (#1789).  Byte 7 of its code field, always zero
+ *   before, is then 0x01 and a trace record follows the message (the
+ *   layout is in serde.c, ser_error_trace).  A server writes one only to
+ *   a client that advertised RAY_IPC_CAP_ETRACE in the handshake, so a
+ *   peer that does not know it never receives one; .ser, saved objects
+ *   and the journal never write it. */
 #define RAY_SERDE_WIRE_VERSION_MIN 3
 #define RAY_SERDE_ERROR_MESSAGE_VERSION 4
 #define RAY_SERDE_WIRE_VERSION 4
@@ -113,6 +121,11 @@ void ray_serde_fail_clear(void);              /* call before ray_serde_size */
  * no wire form, so ray_ser refuses it; the journal snapshot uses this to
  * leave the binding out instead of failing as a whole. */
 bool ray_serde_holds_handle(ray_t* obj);
+
+/* While on, an error record carries the trace record of the frames hung on
+ * the error (ray_err_trace): the IPC reply to a client that asked for
+ * them.  Off by default, per thread; returns the previous setting. */
+bool ray_serde_error_trace(bool on);
 
 /* Whether the server-internal marks are written and read, on this thread:
  * a lambda's .sys.trust mark, and a list's literal-fallback mark (a request

@@ -221,6 +221,7 @@ void ray_error_free(ray_t* err) {
     /* The static OOM sentinel lives in BSS, not the heap.  Freeing it
      * would corrupt the buddy allocator's bookkeeping. */
     if (err == RAY_OOM_OBJ) return;
+    if (err->err_trace) { ray_release(err->err_trace); err->err_trace = NULL; }
     /* Both ray_free and ray_release_owned_refs short-circuit on RAY_IS_ERR
      * as a safety default (the refcount system deliberately does not track
      * error objects).  Retype the block to a leaf atom (-RAY_I64) so those
@@ -249,6 +250,20 @@ const char* ray_error_msg(void) {
 const char* ray_err_msg(ray_t* err) {
     if (!err || !RAY_IS_ERR(err) || err == RAY_OOM_OBJ || !err->err_msg_len) return NULL;
     return (const char*)err->data;
+}
+
+ray_t* ray_err_trace(ray_t* err) {
+    if (!err || !RAY_IS_ERR(err) || err == RAY_OOM_OBJ) return NULL;
+    return err->err_trace;
+}
+
+void ray_err_set_trace(ray_t* err, ray_t* trace) {
+    if (!err || !RAY_IS_ERR(err) || err == RAY_OOM_OBJ) {
+        if (trace) ray_release(trace);
+        return;
+    }
+    if (err->err_trace) ray_release(err->err_trace);
+    err->err_trace = trace;
 }
 
 const char* ray_error_usage(void) {
