@@ -5596,40 +5596,86 @@ ray_t* ray_ungroup_fn(ray_t* x) {
     return out;
 }
 
-/* (within vals [lo hi]) -> bool vector, true where lo <= val <= hi */
+/* (within vals [lo hi]): (and (>= vals lo) (<= vals hi)), the inclusive
+ * range by the comparisons (#1931).  So every pair of types `>=` and `<=`
+ * accept is answered as they answer it (mixed widths, an integer against
+ * a float, a DATE against a TIMESTAMP, a TIMESPAN), a null ranks as they
+ * rank it (below every value), a reversed range holds nothing, and a pair
+ * they reject raises their error.  The planned within builds the same two
+ * comparisons.  The range is a two-element vector or list: its cells are
+ * lo and hi.
+ *
+ * A range of the values' own type, I64, F64 or a 32-bit I32/DATE/TIME,
+ * keeps the typed loop it always had: a null there is the type's least
+ * value, so the loop ranks it as the comparisons do.  An F64 null is a
+ * NaN, which a loop compare never passes, so a null F64 bound takes the
+ * comparisons. */
+static ray_t* within_cmp(ray_binary_fn fn, uint16_t op, ray_t* a, ray_t* b) {
+    return ray_is_atom(a) ? fn(a, b) : atomic_map_binary_op(fn, op, a, b);
+}
+
 ray_t* ray_within_fn(ray_t* vals, ray_t* range) {
-    if (!ray_is_vec(vals) || !ray_is_vec(range)) {
+    bool rvec = ray_is_vec(range) || range->type == RAY_LIST;
+    if (vals->type == RAY_LIST && vals->len == 0 && ray_is_vec(range)) {
         /* (list) values: as the empty vector of the range's type (#1790) */
-        ray_t* el_ = ray_is_vec(range) ? ray_empty_list_as(vals, range->type) : NULL;
+        ray_t* el_ = ray_empty_list_as(vals, range->type);
         if (el_) { ray_t* r_ = ray_within_fn(el_, range); ray_release(el_); return r_; }
-        return ray_error("type", "within: vals and range must be vectors, got %s and %s", ray_type_name(vals->type), ray_type_name(range->type));
     }
+    if (!rvec)
+        return ray_error("type", "within: the range must be a [lo hi] vector, got %s", ray_type_name(range->type));
     if (range->len != 2)
         return ray_error("length", "within: range must have 2 elements, got %lld", (long long)range->len);
-    int64_t n = vals->len;
-    ray_t* result = ray_vec_new(RAY_BOOL, n);
-    if (RAY_IS_ERR(result)) return result;
-    bool* out = (bool*)ray_data(result);
 
-    if (vals->type == RAY_I64) {
-        int64_t* d = (int64_t*)ray_data(vals);
-        int64_t* r = (int64_t*)ray_data(range);
-        int64_t lo = r[0], hi = r[1];
-        for (int64_t i = 0; i < n; i++) out[i] = (d[i] >= lo && d[i] <= hi);
-    } else if (vals->type == RAY_F64) {
-        double* d = (double*)ray_data(vals);
-        double* r = (double*)ray_data(range);
-        double lo = r[0], hi = r[1];
-        for (int64_t i = 0; i < n; i++) out[i] = (d[i] >= lo && d[i] <= hi);
-    } else if (vals->type == RAY_I32 || vals->type == RAY_DATE || vals->type == RAY_TIME) {
-        int32_t* d = (int32_t*)ray_data(vals);
-        int32_t* r = (int32_t*)ray_data(range);
-        int32_t lo = r[0], hi = r[1];
-        for (int64_t i = 0; i < n; i++) out[i] = (d[i] >= lo && d[i] <= hi);
-    } else {
-        ray_free(result);
-        return ray_error("type", "within: unsupported value type %s", ray_type_name(vals->type));
+    int8_t vt = vals->type;
+    if (ray_is_vec(vals) && vt == range->type &&
+        (vt == RAY_I64 || vt == RAY_I32 || vt == RAY_DATE || vt == RAY_TIME ||
+         (vt == RAY_F64 && !ray_vec_is_null(range, 0) && !ray_vec_is_null(range, 1)))) {
+        int64_t n = vals->len;
+        ray_t* result = ray_vec_new(RAY_BOOL, n);
+        if (RAY_IS_ERR(result)) return result;
+        bool* out = (bool*)ray_data(result);
+        if (vt == RAY_I64) {
+            int64_t* d = (int64_t*)ray_data(vals);
+            int64_t* r = (int64_t*)ray_data(range);
+            int64_t lo = r[0], hi = r[1];
+            for (int64_t i = 0; i < n; i++) out[i] = (d[i] >= lo && d[i] <= hi);
+        } else if (vt == RAY_F64) {
+            double* d = (double*)ray_data(vals);
+            double* r = (double*)ray_data(range);
+            double lo = r[0], hi = r[1];
+            for (int64_t i = 0; i < n; i++) out[i] = (d[i] >= lo && d[i] <= hi);
+        } else {
+            int32_t* d = (int32_t*)ray_data(vals);
+            int32_t* r = (int32_t*)ray_data(range);
+            int32_t lo = r[0], hi = r[1];
+            for (int64_t i = 0; i < n; i++) out[i] = (d[i] >= lo && d[i] <= hi);
+        }
+        result->len = n;
+        return result;
     }
-    result->len = n;
-    return result;
+
+    ray_t* i0 = ray_i64(0);
+    ray_t* i1 = ray_i64(1);
+    ray_t* lo = (i0 && !RAY_IS_ERR(i0)) ? ray_at_fn(range, i0) : i0;
+    ray_t* hi = (i1 && !RAY_IS_ERR(i1)) ? ray_at_fn(range, i1) : i1;
+    if (i0 && !RAY_IS_ERR(i0)) ray_release(i0);
+    if (i1 && !RAY_IS_ERR(i1)) ray_release(i1);
+    ray_t* r = NULL;
+    if (!lo || RAY_IS_ERR(lo)) r = lo ? lo : ray_error("oom", NULL);
+    else if (!hi || RAY_IS_ERR(hi)) r = hi ? hi : ray_error("oom", NULL);
+    if (r) {
+        if (lo && !RAY_IS_ERR(lo)) ray_release(lo);
+        if (hi && !RAY_IS_ERR(hi)) ray_release(hi);
+        return r;
+    }
+    ray_t* ge = within_cmp(ray_gte_fn, OP_GE, vals, lo);
+    ray_release(lo);
+    if (!ge || RAY_IS_ERR(ge)) { ray_release(hi); return ge ? ge : ray_error("oom", NULL); }
+    ray_t* le = within_cmp(ray_lte_fn, OP_LE, vals, hi);
+    ray_release(hi);
+    if (!le || RAY_IS_ERR(le)) { ray_release(ge); return le ? le : ray_error("oom", NULL); }
+    r = ray_and_fn(ge, le);
+    ray_release(ge);
+    ray_release(le);
+    return r;
 }

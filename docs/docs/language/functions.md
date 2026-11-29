@@ -62,7 +62,7 @@ All comparison operators are **atomic** and return boolean results.
 | `identical` | binary | Whole-value equality: same type, shape and contents; returns one boolean | `(identical 1 1i)` → `false` |
 | `==` | binary | Equal | `(== 3 3)` → `true` |
 | `!=` | binary | Not equal | `(!= 3 4)` → `true` |
-| `within` | binary | Check which elements fall within an inclusive `[lo hi]` range | `(within [1 5 10] [3 7])` → `[false true false]` |
+| `within` | binary | Check which elements fall within an inclusive `[lo hi]` range: `(and (>= x lo) (<= x hi))`, for every pair of types the comparisons accept, nulls ranked as they rank them | `(within [1 5 10] [3 7])` → `[false true false]` |
 
 ## Logic
 

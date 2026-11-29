@@ -13548,18 +13548,31 @@ static test_result_t test_builtin_within_fn(void) {
     ray_release(fvals);
     ray_release(frange);
 
-    /* Type error */
+    /* A BOOL vector against an I64 range: the comparisons' answer (#1931),
+     * true is 1, below 3 */
     ray_t* sv = ray_vec_new(RAY_BOOL, 1);
     bool bv = true;
     sv = ray_vec_append(sv, &bv);
-    ray_t* badrange = ray_vec_new(RAY_I64, 2);
-    badrange = ray_vec_append(badrange, &rv[0]);
-    badrange = ray_vec_append(badrange, &rv[1]);
-    ray_t* err = ray_within_fn(sv, badrange);
+    ray_t* irange = ray_vec_new(RAY_I64, 2);
+    irange = ray_vec_append(irange, &rv[0]);
+    irange = ray_vec_append(irange, &rv[1]);
+    ray_t* r3 = ray_within_fn(sv, irange);
+    TEST_ASSERT_FALSE(RAY_IS_ERR(r3));
+    TEST_ASSERT_EQ_I(r3->type, RAY_BOOL);
+    TEST_ASSERT_EQ_I(r3->len, 1);
+    TEST_ASSERT_FALSE(((bool*)ray_data(r3))[0]);
+    ray_release(r3);
+    ray_release(sv);
+
+    /* Type error: a DATE against an I64 range, which the comparisons reject */
+    ray_t* dv = ray_vec_new(RAY_DATE, 1);
+    int32_t d0 = 9500;
+    dv = ray_vec_append(dv, &d0);
+    ray_t* err = ray_within_fn(dv, irange);
     TEST_ASSERT_TRUE(RAY_IS_ERR(err));
     ray_error_free(err);
-    ray_release(sv);
-    ray_release(badrange);
+    ray_release(dv);
+    ray_release(irange);
 
     PASS();
 }
