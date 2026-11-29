@@ -970,9 +970,14 @@ static ray_t* ray_take_return(ray_t* marker) {
 
 /* (raise value) — raise an error with the given value */
 ray_t* ray_raise_fn(ray_t* val) {
-    if (__VM->raise_val) ray_release(__VM->raise_val);
-    ray_retain(val);
-    __VM->raise_val = val;
+    /* Retain before release (#1946): re-raising the value the VM holds, its
+     * only reference, would free it first. */
+    ray_t* old = __VM->raise_val;
+    if (old != val) {
+        __VM->raise_val = val;
+        ray_retain(val);
+        if (old) ray_release(old);
+    }
     return ray_error("domain", NULL);
 }
 
