@@ -6159,6 +6159,56 @@ static test_result_t test_parted_group_null_i64_estimate(void) {
     PASS();
 }
 
+/* A cast of a literal used as a comparison's bound skips the chunks inside
+ * the kept partitions the literal skips (#1745): the encoded columns' chunk
+ * statistics see the atom the cast denotes, so the kept partition's
+ * columns are decoded as far as for the literal, a chunk at most (the cast
+ * decoded both columns whole before, 3.2 MB).  The same for each spelling
+ * of the cast, an alias of `as` included, and the same rows. */
+static test_result_t test_select_parted_cast_bound_skips_chunks(void) {
+    char root[256], q[2048];
+    snprintf(root, sizeof root, "%.200s/cast_chunks", ray_test_tmp(CS_TMP));
+    (void)ray_test_rm_rf(root);
+    snprintf(q, sizeof q,
+             "(do (set _cc_n 200000)"
+             " (set _cc_mk (fn [d] (table [ts s v] (list (+ d (* 60000000000 (til _cc_n))) (at ['x 'y 'z] (%% (til _cc_n) 3)) (til _cc_n)))))"
+             " (.db.splayed.set \"%s/2026.01.05/t/\" (_cc_mk 2026.01.05D00:00:00.000) \"%s/.sym\" {compress: true})"
+             " (.db.splayed.set \"%s/2026.01.06/t/\" (_cc_mk 2026.01.06D00:00:00.000) \"%s/.sym\" {compress: true})"
+             " (set _cc_p (.db.parted.get \"%s/\" 't)) (set _cc_as as) 0)", root, root, root, root, root);
+    ray_t* mk = ray_eval_str(q);
+    bool made = mk && !RAY_IS_ERR(mk);
+    drop_out(mk);
+    TEST_ASSERT_TRUE(made);
+    /* 2026.01.06D10:00:00 and 11:00:00 are these ns from 2000.01.01 */
+    static const char* bounds[] = {
+        "(>= ts 2026.01.06D10:00:00.000) (< ts 2026.01.06D11:00:00.000)",
+        "(>= ts (as 'TIMESTAMP 821008800000000000)) (< ts (as 'TIMESTAMP 821012400000000000))",
+        "(>= ts (as (quote TIMESTAMP) 821008800000000000)) (< ts (as (quote TIMESTAMP) 821012400000000000))",
+        "(>= ts (_cc_as 'TIMESTAMP 821008800000000000)) (> (_cc_as 'TIMESTAMP 821012400000000000) ts)",
+    };
+    ray_t* lit = NULL;
+    uint64_t lit_vecs = 0, lit_bytes = 0;
+    bool ok = true;
+    for (size_t i = 0; i < sizeof bounds / sizeof *bounds && ok; i++) {
+        snprintf(q, sizeof q, "(select {from:_cc_p where:(and (== s 'x) %s) c:(count v) m:(max v)})", bounds[i]);
+        ray_enc_counters_t e0, e1;
+        ray_enc_counters_get(&e0);
+        ray_t* r = ray_eval_str(q);
+        ray_enc_counters_get(&e1);
+        uint64_t vecs = e1.materialized - e0.materialized, bytes = e1.decoded_bytes - e0.decoded_bytes;
+        ok = r && !RAY_IS_ERR(r);
+        if (i == 0) { lit = r; lit_vecs = vecs; lit_bytes = bytes; ok = ok && bytes < 1048576; }
+        else { ok = ok && vecs == lit_vecs && bytes == lit_bytes && sp_same(r, lit); drop_out(r); }
+        if (!ok) fprintf(stderr, "  bound %zu: %llu vectors, %llu bytes decoded; the literal %llu, %llu\n",
+                         i, (unsigned long long)vecs, (unsigned long long)bytes,
+                         (unsigned long long)lit_vecs, (unsigned long long)lit_bytes);
+    }
+    drop_out(lit);
+    (void)ray_test_rm_rf(root);
+    TEST_ASSERT_TRUE(ok);
+    PASS();
+}
+
 const test_entry_t compress_entries[] = {
     { "compress/select_planning_no_materialize", test_select_planning_no_materialize, rt_setup, rt_teardown },
     { "compress/stream_matches_resident", test_stream_matches_resident, cs_setup, cs_teardown },
@@ -6284,5 +6334,6 @@ const test_entry_t compress_entries[] = {
     { "compress/select_parted_bydict_streams", test_select_parted_bydict_streams, rt_setup, rt_teardown },
     { "compress/select_parted_empty_nullable", test_select_parted_empty_nullable, rt_setup, rt_teardown },
     { "compress/parted_group_null_i64_estimate", test_parted_group_null_i64_estimate, rt_setup, rt_teardown },
+    { "compress/select_parted_cast_bound_skips_chunks", test_select_parted_cast_bound_skips_chunks, rt_setup, rt_teardown },
     { NULL, NULL, NULL, NULL },
 };
