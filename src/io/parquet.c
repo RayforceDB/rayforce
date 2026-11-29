@@ -3573,7 +3573,48 @@ static ray_t* pq_stage(ray_parquet_t* r, const char* root, char* staging, size_t
 #endif
     return created ? NULL : ray_error("parquet","cannot create staging directory %s (the parent must exist; one left by an earlier failed import is not overwritten, remove it to retry)",staging);
 }
-static ray_t* pq_publish(const char* staging, const char* root, int64_t rows) {
+/* A failed import leaves nothing (#1298), as .csv.splayed does: the staging
+ * directory it created goes on every error exit, once its files are closed.
+ * Nothing in it is usable on its own: a splayed table is one unit, and a
+ * parted import's partitions are written by row group in any order and name
+ * a symbol file flushed only before publication, so none could be read; a
+ * leftover would also block every later import into the destination
+ * (pq_stage).  If the directory cannot be removed, the error names it. */
+#if defined(DEBUG)
+/* Test seam: the next failed imports keep their staging directory, as if
+ * its removal failed (pq_unstage).  Debug builds only. */
+static _Atomic(int) g_unstage_keep;
+void ray_parquet_test_unstage_keep(bool keep) {
+    atomic_store_explicit(&g_unstage_keep,keep ? 1 : 0,memory_order_relaxed);
+}
+#endif
+static ray_t* pq_unstage(ray_t* err, const char* staging) {
+#if defined(DEBUG)
+    if (!atomic_load_explicit(&g_unstage_keep,memory_order_relaxed))
+#endif
+    ray_splay_remove_tree(staging);
+    struct stat st;
+    if (stat(staging,&st) != 0) return err;
+    const char* code = ray_err_code(err);
+    const char* msg = ray_err_msg(err);
+    ray_t* left = ray_error(code && *code ? code : "io","%s%sstaging directory %s is left: remove it to retry",
+                            msg ? msg : "",msg && *msg ? "; " : "",staging);
+    ray_error_free(err);
+    return left;
+}
+#if defined(DEBUG)
+/* Test seam: the next publications fail the destination's directory sync
+ * after their rename (pq_publish), with a directory made at the vacated
+ * staging name meanwhile, as another process could.  Debug builds only. */
+static _Atomic(int) g_publish_sync_fail;
+void ray_parquet_test_publish_sync_fail(bool fail) {
+    atomic_store_explicit(&g_publish_sync_fail,fail ? 1 : 0,memory_order_relaxed);
+}
+#endif
+/* Renames the staging directory into place.  *staged is cleared the moment
+ * the rename succeeds: the staging name is vacated, and nothing after it
+ * (a failed sync of the destination) may remove what is there then. */
+static ray_t* pq_publish(const char* staging, const char* root, int64_t rows, bool* staged) {
     struct stat st;
     if (ray_interrupted()) return ray_error("cancel","parquet conversion interrupted");
     char child[1100];
@@ -3581,8 +3622,14 @@ static ray_t* pq_publish(const char* staging, const char* root, int64_t rows) {
     if (n < 0 || (size_t)n >= sizeof(child) || ray_file_sync_dir(child) != RAY_OK)
         return pq_error("cannot sync staging directory; native destination not published");
     if (stat(root,&st) == 0 || ray_file_rename_new(staging,root) != RAY_OK)
-        return pq_error("cannot publish native destination; staging directory retained");
-    if (ray_file_sync_dir(root) != RAY_OK) return pq_error("native destination published but directory sync failed");
+        return pq_error("cannot publish native destination");
+    *staged = false;
+    bool synced = ray_file_sync_dir(root) == RAY_OK;
+#if defined(DEBUG)
+    /* and a directory made at the vacated staging name in the meantime */
+    if (atomic_load_explicit(&g_publish_sync_fail,memory_order_relaxed)) { synced = false; (void)ray_mkdir(staging); }
+#endif
+    if (!synced) return pq_error("native destination published but directory sync failed");
     return ray_i64(rows);
 }
 /* Make the staged tree durable before it is published. `tree` is the handle
@@ -3674,6 +3721,7 @@ ray_t* ray_parquet_parted_files(const char* const* paths, size_t npaths, const c
     root = dest;
     ray_parquet_t* first = NULL; ray_t* err = NULL;
     char staging[1100] = "", sym[1200] = ""; int64_t parts = 0, rows = 0;
+    bool staged = false;   /* this import made `staging` */
     int tree = RAY_SYNC_TREE_NONE;   /* the flush of the staged tree, opened before its first write */
     ray_sym_domain_t* domain = NULL;
     /* The files go in batches: a batch's readers are open together and the row
@@ -3699,7 +3747,7 @@ ray_t* ray_parquet_parted_files(const char* const* paths, size_t npaths, const c
             if (!err && r->symcol) err = ray_error("domain","parquet: symfile 'column is supported by .parquet.splayed only");
             if (!err && !i) {
                 err = pq_stage(r,root,staging,sizeof(staging),true);
-                if (!err) tree = ray_file_sync_tree_begin(staging);
+                if (!err) { staged = true; tree = ray_file_sync_tree_begin(staging); }
             }
             if (!err && i) err = pq_same_schema(first,r);
             if (!err) {
@@ -3737,9 +3785,10 @@ ray_t* ray_parquet_parted_files(const char* const* paths, size_t npaths, const c
     }
     if (!err) err = pq_sync_partitions(first,staging,table,parts,&tree);
     ray_file_sync_tree_abort(tree);   /* still open: an error before the flush */
-    if (!err) err = pq_publish(staging,root,rows);
+    if (!err) err = pq_publish(staging,root,rows,&staged);
     if (domain) ray_sym_domain_release(domain);
     if (first) ray_parquet_close(first);
+    if (err && RAY_IS_ERR(err) && staged) err = pq_unstage(err,staging);
     return err;
 }
 ray_t* ray_parquet_parted_typed(const char* path, const char* root, const char* table, ray_t* types) {
@@ -5991,11 +6040,13 @@ ray_t* ray_parquet_splayed_typed(const char* path, const char* dir, ray_t* types
     ray_col_stream_t* writers = NULL; int64_t opened = 0, parts = 0;
     ray_err_t e = RAY_OK; ray_sym_domain_t* domain = NULL;
     ray_sym_domain_t** cdoms = NULL;   /* symfile 'column: column c's own domain, or NULL */
+    bool staged = false;   /* this import made `staging` */
     int64_t wb_errs = ray_file_writeback_errors();   /* the write-behinds' failures before */
     err = pq_import_types(r,types);
     if (err) goto done;
     err = pq_stage(r,dir,staging,sizeof(staging),false);
     if (err) goto done;
+    staged = true;
     writers = ray_calloc_raw((size_t)r->ncols*sizeof(*writers));
     if (!writers) { err = ray_error("oom",NULL); goto done; }
     if (r->symcol) {
@@ -6139,14 +6190,16 @@ finish_columns:
     if (trace) { fprintf(stderr,"parquet phase: schema+sync=%.1fms\n",(double)(ray_profile_now_ns()-tp)/1e6); tp = ray_profile_now_ns(); }
     e = ray_file_sync_dir(file);
     if (e != RAY_OK) goto io_fail;
-    err = pq_publish(staging,dir,r->rows);
+    err = pq_publish(staging,dir,r->rows,&staged);
     goto done;
 io_fail:
-    err = ray_error(ray_err_code_str(e),"parquet: splayed write failed; staging directory retained");
+    err = ray_error(ray_err_code_str(e),"parquet: splayed write failed");
 done:
     for (int64_t c = 0; c < opened; c++) ray_col_stream_abort(&writers[c]);
     ray_free_raw(writers); if (domain) ray_sym_domain_release(domain);
-    pq_release_doms(cdoms,r ? r->ncols : 0); ray_parquet_close(r); return err;
+    pq_release_doms(cdoms,r ? r->ncols : 0); ray_parquet_close(r);
+    if (err && RAY_IS_ERR(err) && staged) err = pq_unstage(err,staging);
+    return err;
 }
 
 ray_t* ray_parquet_splayed(const char* path, const char* dir) {

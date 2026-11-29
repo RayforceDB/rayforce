@@ -587,7 +587,8 @@ static test_result_t test_pq_parted_many_files(void) {
 }
 /* A corrupt file in the middle of a pack is named: four small files land in one
  * partition, the third is damaged, and the error says file 3 whatever file the
- * pack began with. The staging directory is left behind, as for any failed import. */
+ * pack began with. Nothing is left behind, as for any failed import (#1298):
+ * the staging directory goes, and the good files import after it. */
 static test_result_t test_pq_parted_pack_error(void) {
     int64_t ids[] = {ray_sym_intern("I32",3),ray_sym_intern("SYM",3),ray_sym_intern("I16",3),
         ray_sym_intern("I64",3),ray_sym_intern("DATE",4),ray_sym_intern("TIMESTAMP",9),ray_sym_intern("F64",3)};
@@ -611,8 +612,12 @@ static test_result_t test_pq_parted_pack_error(void) {
     const char* msg = ray_error_msg();
     TEST_ASSERT_TRUE(msg && strstr(msg,"file 3 (") && strstr(msg,"f2.parquet") && !strstr(msg,"file 1 ("));
     ray_error_free(n);
-    TEST_ASSERT_TRUE(access(partial,F_OK) == 0);     /* kept for inspection */
+    TEST_ASSERT_TRUE(access(partial,F_OK) != 0);     /* nothing left (#1298) */
     TEST_ASSERT_TRUE(access(root,F_OK) != 0);        /* nothing published */
+    /* ...so the same import of the good files can be retried */
+    const char* good[] = {files[0],files[1],files[3]};
+    n = ray_parquet_parted_files(good,3,root,"hits",types);
+    TEST_ASSERT_FALSE(RAY_IS_ERR(n)); TEST_ASSERT_EQ_I(n->i64,54); ray_release(n);
     pq_rm_rf(dir); ray_release(types);
     PASS();
 }
@@ -1866,7 +1871,7 @@ static test_result_t test_pq_writebehind_failed(void) {
     ray_pool_destroy();
     TEST_ASSERT(err, "the import fails");
     TEST_ASSERT(!published, "nothing published");
-    TEST_ASSERT(staged, "the staging directory retained");
+    TEST_ASSERT(!staged, "no staging directory left (#1298)");
     TEST_ASSERT(ok, "the same import succeeds without the hook");
     PASS();
 #endif
@@ -1929,7 +1934,8 @@ static ray_t* pq_afail_run(int shape, const char* dir, ray_t* types, ray_t* opts
  * if it were bad (#1918).  Shapes 0 to 4, 6 and 7 (pq_afail_run) fail each
  * allocation of the calling thread in turn; shape 5 fails each column add
  * of a read's table (ray_table_add_col), whose error the batch builder's
- * failure path then holds in place of the table. */
+ * failure path then holds in place of the table.  A failed import leaves
+ * no <destination>.parquet-partial (#1298). */
 static test_result_t test_pq_parted_alloc_fail(void) {
     int64_t ids[] = {ray_sym_intern("I32",3),ray_sym_intern("SYM",3),ray_sym_intern("I16",3),
         ray_sym_intern("I64",3),ray_sym_intern("DATE",4),ray_sym_intern("TIMESTAMP",9),ray_sym_intern("F64",3)};
@@ -1986,6 +1992,11 @@ static test_result_t test_pq_parted_alloc_fail(void) {
                                  ray_err_code(got),ray_err_msg(got) ? ray_err_msg(got) : "");
                 ray_error_free(got);
                 ooms++;
+                /* a failed import leaves no staging directory (#1298) */
+                if (ok && access(partial,F_OK) == 0) {
+                    fprintf(stderr,"  shape %d, failure %lld: %s left behind\n",shape,(long long)n,partial);
+                    ok = false;
+                }
             } else {
                 ok = got && got->i64 == rows;
                 if (!ok) fprintf(stderr,"  shape %d, failure %lld: an answer, not %lld rows\n",shape,(long long)n,(long long)rows);
@@ -2053,14 +2064,18 @@ static test_result_t test_pq_native_edges(void) {
     snprintf(sym,sizeof(sym),"%s/.sym",dir);
     t = ray_read_splayed(dir,sym); TEST_ASSERT_FALSE(RAY_IS_ERR(t)); TEST_ASSERT_EQ_I(ray_table_nrows(t),0); ray_release(t);
     const char* enames[] = {"x","name","flag","wide","day","ts","f"}; pq_remove_native(dir,enames,7);
-    /* A corrupt worker must join the others and leave the final name absent. */
+    /* A corrupt worker must join the others and leave the final name absent,
+     * and the import nothing behind (#1298). */
     char partial[200];
     for (int grouped = 0; grouped < 2; grouped++) {
         pq_set_symmode(grouped ? "grouped" : NULL);
         t = ray_parquet_splayed_typed(FIX "projection.parquet",dir,types);
         pq_set_symmode(NULL);
         TEST_ASSERT_TRUE(RAY_IS_ERR(t)); ray_release(t); TEST_ASSERT_TRUE(access(dir,F_OK) != 0);
-        snprintf(partial,sizeof(partial),"%s.parquet-partial",dir); pq_remove_native(partial,enames,7);
+        snprintf(partial,sizeof(partial),"%s.parquet-partial",dir);
+        bool left = access(partial,F_OK) == 0;   /* nothing left (#1298) */
+        pq_remove_native(partial,enames,7);
+        TEST_ASSERT_FALSE(left);
     }
     /* Typed partition import uses the same native epoch/width contract. */
     snprintf(dir,sizeof(dir),"/tmp/rayforce-pq-typed-parts-%d",(int)getpid());
@@ -4501,6 +4516,118 @@ static test_result_t test_pq_hybrid_end_import(void) {
     pq_sym_env_clear();
     PASS();
 }
+/* A failed import leaves nothing behind (#1298), as .csv.splayed does: the
+ * staging directory <destination>.parquet-partial it made goes on every error
+ * exit, so the same import can be retried; before, it stayed and refused
+ * every later import into the destination.  A page that fails to decode
+ * midway (the splayed import, direct and grouped, and the parted one) and an
+ * unwritable destination; a staging directory this import did not make is
+ * refused and kept, and one that cannot be removed is named in the error.
+ * Once the rename has published the destination, a later failure (its
+ * directory sync) removes nothing. */
+static bool pq_unstage_failed(ray_t* res, const char* code, const char* names) {
+    bool ok = res && RAY_IS_ERR(res) && (!code || !strcmp(ray_err_code(res), code));
+    const char* msg = ok ? ray_err_msg(res) : NULL;
+    if (ok && names) ok = msg && strstr(msg, names) && strstr(msg, "is left");
+    else if (ok) ok = !msg || (!strstr(msg, "retained") && !strstr(msg, "is left"));
+    if (!ok) fprintf(stderr, "  %s: %s\n", res && RAY_IS_ERR(res) ? ray_err_code(res) : "an answer",
+                     res && RAY_IS_ERR(res) && ray_err_msg(res) ? ray_err_msg(res) : "");
+    if (res) { if (RAY_IS_ERR(res)) ray_error_free(res); else ray_release(res); }
+    return ok;
+}
+static ray_t* pq_unstage_import(int k, const char* src, const char* dir, ray_t* types) {
+    pq_set_symmode(k == 1 ? "grouped" : k == 0 ? "direct" : NULL);
+    ray_t* res = k < 2 ? ray_parquet_splayed_typed(src, dir, types)
+                       : ray_parquet_parted_typed(src, dir, "t", types);
+    pq_set_symmode(NULL);
+    return res;
+}
+static test_result_t test_pq_failed_import_leaves_nothing(void) {
+    pq_sym_env_clear();
+    int64_t ids[] = {ray_sym_intern("I32",3),ray_sym_intern("SYM",3),ray_sym_intern("I16",3),
+        ray_sym_intern("I64",3),ray_sym_intern("DATE",4),ray_sym_intern("TIMESTAMP",9),ray_sym_intern("F64",3)};
+    ray_t* types = ray_vec_from_raw(RAY_SYM, ids, 7);
+    char dir[256], partial[300];
+    snprintf(dir, sizeof(dir), "%s", ray_test_tmp("/tmp/rayforce-pq-unstage"));
+    snprintf(partial, sizeof(partial), "%s.parquet-partial", dir);
+    pq_rm_rf(dir); pq_rm_rf(partial);
+    int bad = 0;
+    for (int k = 0; k < 3; k++) {   /* splayed direct, splayed grouped, parted */
+        if (!pq_unstage_failed(pq_unstage_import(k, FIX "projection.parquet", dir, types), "parquet", NULL)) bad++;
+        if (access(partial, F_OK) == 0) { fprintf(stderr, "  import %d: %s left\n", k, partial); bad++; }
+        if (access(dir, F_OK) == 0) { fprintf(stderr, "  import %d: published\n", k); bad++; }
+        pq_rm_rf(partial);
+        /* the retry into the same destination */
+        ray_t* res = pq_unstage_import(k, FIX "flat-1-v2.parquet", dir, types);
+        if (!res || RAY_IS_ERR(res) || res->i64 != 18) { fprintf(stderr, "  import %d: the retry failed\n", k); bad++; }
+        if (res) { if (RAY_IS_ERR(res)) ray_error_free(res); else ray_release(res); }
+        pq_rm_rf(dir);
+    }
+    /* a staging directory this import did not make (an earlier failure's,
+     * or another import's under way) is refused and kept */
+    TEST_ASSERT_EQ_I(mkdir(partial, 0755), 0);
+    for (int k = 0; k < 3; k += 2) {
+        ray_t* res = pq_unstage_import(k, FIX "flat-1-v2.parquet", dir, types);
+        bool named = res && RAY_IS_ERR(res) && ray_err_msg(res) && strstr(ray_err_msg(res), partial);
+        if (!named) { fprintf(stderr, "  import %d: a leftover staging directory not named\n", k); bad++; }
+        if (res) { if (RAY_IS_ERR(res)) ray_error_free(res); else ray_release(res); }
+        if (access(partial, F_OK) != 0) { fprintf(stderr, "  import %d: removed a staging directory not its own\n", k); bad++; }
+        if (access(dir, F_OK) == 0) { fprintf(stderr, "  import %d: published\n", k); bad++; }
+    }
+    pq_rm_rf(partial);
+#if defined(DEBUG)
+    /* a staging directory that cannot be removed is named, with the error's
+     * own code and message */
+    ray_parquet_test_unstage_keep(true);
+    for (int k = 0; k < 3; k++) {
+        if (!pq_unstage_failed(pq_unstage_import(k, FIX "projection.parquet", dir, types), "parquet", partial)) bad++;
+        if (access(partial, F_OK) != 0) { fprintf(stderr, "  import %d: the kept directory is gone\n", k); bad++; }
+        pq_rm_rf(partial);
+    }
+    ray_parquet_test_unstage_keep(false);
+    /* a failure after the rename (the destination's sync): the finished
+     * destination stays, and nothing is removed, not even a directory made
+     * at the vacated staging name meanwhile (the seam makes one) */
+    ray_parquet_test_publish_sync_fail(true);
+    for (int k = 0; k < 3; k++) {
+        ray_t* res = pq_unstage_import(k, FIX "flat-1-v2.parquet", dir, types);
+        bool synced_err = res && RAY_IS_ERR(res) && ray_err_msg(res) && strstr(ray_err_msg(res), "directory sync failed") &&
+                          !strstr(ray_err_msg(res), "is left");
+        if (!synced_err) { fprintf(stderr, "  import %d: not the sync's error\n", k); bad++; }
+        if (res) { if (RAY_IS_ERR(res)) ray_error_free(res); else ray_release(res); }
+        if (access(partial, F_OK) != 0) { fprintf(stderr, "  import %d: removed a directory after the rename\n", k); bad++; }
+        char symp[300]; snprintf(symp, sizeof(symp), "%s/.sym", dir);
+        ray_t* t = k < 2 ? ray_read_splayed(dir, symp) : ray_read_parted(dir, "t");
+        if (!t || RAY_IS_ERR(t) || ray_table_nrows(t) != 18) { fprintf(stderr, "  import %d: the destination is not intact\n", k); bad++; }
+        if (t) { if (RAY_IS_ERR(t)) ray_error_free(t); else ray_release(t); }
+        pq_rm_rf(partial); pq_rm_rf(dir);
+    }
+    ray_parquet_test_publish_sync_fail(false);
+#endif
+#if !defined(RAY_OS_WINDOWS)
+    /* an unwritable destination: nothing is staged, nothing left */
+    if (geteuid() != 0) {
+        char parent[256], dest[300], dpart[340];
+        snprintf(parent, sizeof(parent), "%s", ray_test_tmp("/tmp/rayforce-pq-unstage-ro"));
+        snprintf(dest, sizeof(dest), "%s/out", parent);
+        snprintf(dpart, sizeof(dpart), "%s.parquet-partial", dest);
+        pq_rm_rf(parent);
+        TEST_ASSERT_EQ_I(mkdir(parent, 0755), 0);
+        TEST_ASSERT_EQ_I(chmod(parent, 0555), 0);
+        for (int k = 0; k < 3; k++) {
+            ray_t* res = pq_unstage_import(k, FIX "flat-1-v2.parquet", dest, types);
+            if (!pq_unstage_failed(res, NULL, NULL)) bad++;
+            if (access(dpart, F_OK) == 0 || access(dest, F_OK) == 0) { fprintf(stderr, "  import %d: left output\n", k); bad++; }
+        }
+        TEST_ASSERT_EQ_I(chmod(parent, 0755), 0);
+        pq_rm_rf(parent);
+    }
+#endif
+    ray_release(types);
+    pq_sym_env_clear();
+    TEST_ASSERT_EQ_I(bad, 0);
+    PASS();
+}
 static test_result_t test_pq_sym_grouped_empty(void) {
 #if !defined(DEBUG)
     SKIP("failure injection is a debug-build knob");
@@ -5191,7 +5318,11 @@ static test_result_t test_pq_sk_codec_message(void) {
             TEST_ASSERT_EQ_I(pq_pool(cores), RAY_OK);
             if (mixed) pq_set_env("RAY_PQ_SYM_RAM", ramv); else pq_set_symmode("direct");
             ray_error_clear();
+            /* a failed import removes its staging (#1298): the bad page's
+             * case keeps it, to read what the seeding put in its .sym */
+            if (cases[v].flags & PQX_CRCFLIP) ray_parquet_test_unstage_keep(true);
             ray_t* res = pq_traced_import(src, dir, types, trace, cap);
+            ray_parquet_test_unstage_keep(false);
             pq_sym_env_clear();
             const char* msg = ray_error_msg();
             bool failed = !res || RAY_IS_ERR(res);
@@ -7742,14 +7873,15 @@ static test_result_t test_pq_delta_arena_bound(void) {
                    ray_error_msg() &&
                    strstr(ray_error_msg(), "delta byte array expansion exceeds the memory budget");
     if (res) { if (RAY_IS_ERR(res)) ray_error_free(res); else ray_release(res); }
+    /* A failed import stages into <destination>.parquet-partial and
+     * removes it (#1298): nothing is left behind. */
+    bool left = access(partial, F_OK) == 0;
     pq_rm_rf(dir);
     pq_rm_rf(partial);
     unlink(src);
     ray_release(types);
     TEST_ASSERT_TRUE(refused);
-    /* A failed import stages into <destination>.parquet-partial; the cell
-     * leaves no staging residue behind. */
-    TEST_ASSERT_TRUE(access(partial, F_OK) != 0);
+    TEST_ASSERT_FALSE(left);
     PASS();
 }
 /* The arena floor: a budget below 16 bytes divides to 0, which must not read as
@@ -7773,9 +7905,11 @@ static test_result_t test_pq_delta_arena_floor(void) {
                    ray_error_msg() &&
                    strstr(ray_error_msg(), "delta byte array expansion exceeds the memory budget");
     if (res) { if (RAY_IS_ERR(res)) ray_error_free(res); else ray_release(res); }
+    bool left = access(partial, F_OK) == 0;   /* nothing left (#1298) */
     pq_rm_rf(dir);
     pq_rm_rf(partial);
     TEST_ASSERT_TRUE(refused);
+    TEST_ASSERT_FALSE(left);
     TEST_ASSERT_TRUE(pq_dba_synth(small, 8, 65540, false));
     ray_heap_set_anon_watermark(15);
     res = ray_parquet_splayed_typed(small, dir, types);
@@ -8522,6 +8656,7 @@ const test_entry_t parquet_entries[] = {
     {"parquet/sym_vocab_bound",test_pq_sym_vocab_bound,pq_setup,pq_teardown},
     {"parquet/sym_grouped_empty",test_pq_sym_grouped_empty,pq_setup,pq_teardown},
     {"parquet/hybrid_end_import",test_pq_hybrid_end_import,pq_setup,pq_teardown},
+    {"parquet/failed_import_leaves_nothing",test_pq_failed_import_leaves_nothing,pq_setup,pq_teardown},
     {"parquet/sym_direct_caps",test_pq_sym_direct_caps,pq_setup,pq_teardown},
     {"parquet/sym_seeded_chunked",test_pq_sym_seeded_chunked,pq_setup,pq_teardown},
     {"parquet/writebehind_failed",test_pq_writebehind_failed,pq_setup,pq_teardown},
