@@ -726,6 +726,24 @@ static inline int in_set_has_f(const in_worker_ctx_t* c, double v) {
     return 0;
 }
 
+/* An atom's value as the kernel reads a cell of its type: an I16 or I32
+ * atom holds its payload in the low bytes of the union (ray_i16 sets i16),
+ * and an F32 atom keeps its value in f64, so reading i64 whole would see
+ * -1h as 65535 and an F32 atom's double as an integer.  A set atom is read
+ * through these; an atom value side through in_atom_norm. */
+static inline int64_t in_atom_i64(const ray_t* a) {
+    switch (a->type) {
+    case -RAY_BOOL: case -RAY_U8: return a->u8;
+    case -RAY_I16: return a->i16;
+    case -RAY_I32: return a->i32;
+    default:       return a->i64;
+    }
+}
+
+static inline double in_atom_f64(const ray_t* a) {
+    return (a->type == -RAY_F64 || a->type == -RAY_F32) ? a->f64 : (double)in_atom_i64(a);
+}
+
 /* The worker body, specialized on `rng` (a range-read view in cd, else
  * the plain column): exec_in_worker instantiates it twice, so the plain
  * path compiles to loops with no view offset or view null test. */
@@ -1162,7 +1180,7 @@ static in_ctx_status_t in_build_ctx_core(ray_t* atom, int8_t ct, bool may_null,
     if (use_double) {
         if (set_len > 0 && ray_is_atom(set)) {
             if (!RAY_ATOM_IS_NULL(set)) {
-                svf[0] = (st == RAY_F64) ? set->f64 : (double)set->i64;
+                svf[0] = in_atom_f64(set);
                 sv_len = 1;
             }
         } else if (set_len > 0) {
@@ -1198,7 +1216,7 @@ static in_ctx_status_t in_build_ctx_core(ray_t* atom, int8_t ct, bool may_null,
                                           ray_str_ptr(s), ray_str_len(s)) : -1;
                     if (xid >= 0) { svi[0] = xid; sv_len = 1; }
                 } else {
-                    svi[0] = set->i64; sv_len = 1;
+                    svi[0] = in_atom_i64(set); sv_len = 1;
                 }
             }
         } else if (set_len > 0) {
@@ -1356,12 +1374,36 @@ static in_ctx_status_t in_build_worker_ctx_meta(int8_t ct, uint8_t attrs, bool m
     return st;
 }
 
+/* The kernel's loops read an atom value side whole (i64, or f64 for a
+ * float), as a cell of its type is read widened.  An I16 or I32 atom whose
+ * payload the low bytes hold (a negative value or a null) is given the
+ * kernel as the same atom with i64 its signed value, and an F32 atom as the
+ * F64 atom of its value; both are owned by the caller.  NULL when the atom
+ * already reads right (or for a vector). */
+static ray_t* in_atom_norm(ray_t* a) {
+    if (!a || RAY_IS_ERR(a) || !ray_is_atom(a)) return NULL;
+    if (a->type == -RAY_F32) return ray_f64(a->f64);
+    if ((a->type != -RAY_I16 && a->type != -RAY_I32) || a->i64 == in_atom_i64(a)) return NULL;
+    ray_t* w = ray_alloc(0);
+    if (!w || RAY_IS_ERR(w)) return w ? w : ray_error("oom", NULL);
+    w->type = a->type;
+    w->i64 = in_atom_i64(a);
+    return w;
+}
+
 /* Public entry for the typed membership kernel — the eval-level `in`
  * routes typed vec/set shapes here so a bare (in vec set) gets the same
  * verdict-LUT / SIMD / pool-parallel treatment as the fused WHERE path
  * instead of a serial per-row hashset probe.  Returns NULL when the shape
  * is unsupported (STR etc.) — caller falls back. */
 ray_t* ray_in_vec_exec(ray_t* col, ray_t* set, bool negate) {
+    ray_t* nc = in_atom_norm(col);
+    if (nc) {
+        if (RAY_IS_ERR(nc)) { ray_error_free(nc); return NULL; }   /* caller falls back */
+        ray_t* r = ray_in_vec_exec(nc, set, negate);
+        ray_release(nc);
+        return r;
+    }
     /* A string set reads as symbols against a SYM column inside a query
      * only (in_build_ctx_core); the bare `in` compares a symbol with a
      * string as different values and answers no match: its own path. */
@@ -4849,6 +4891,12 @@ static ray_t* exec_node_inner(ray_graph_t* g, ray_op_t* op) {
             if (!col || RAY_IS_ERR(col)) return col;
             ray_t* set = exec_node(g, op_child(g, op, 1));
             if (!set || RAY_IS_ERR(set)) { ray_release(col); return set; }
+            ray_t* nc = in_atom_norm(col);
+            if (nc) {
+                ray_release(col);
+                if (RAY_IS_ERR(nc)) { ray_release(set); return nc; }
+                col = nc;
+            }
             ray_t* result = exec_in(g, op, col, set);
             ray_release(col);
             ray_release(set);
