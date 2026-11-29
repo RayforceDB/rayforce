@@ -327,7 +327,8 @@ table operations.
   dictionary tag and dictionary-to-plain fallback within a chunk; RLE-encoded
   BOOLEAN values (the v2 default of common writers). Zero-row row groups are
   skipped.
-- RLE/bit-packed definition levels and dictionary IDs; page CRC32 validation
+- RLE/bit-packed definition levels and dictionary IDs, a final bit-packed run
+  padded past the page's values included; page CRC32 validation
   when a checksum is present on a decoded page. Pruned pages are not read for
   checksum validation.
 - BOOLEAN, INT32, INT64, FLOAT, DOUBLE, and BYTE_ARRAY physical types. Strings

@@ -416,8 +416,15 @@ static bool pq_rle_next(pq_rle* r, uint32_t* out) {
     } else *out = r->value;
     r->left--; return true;
 }
+/* A page's stream is complete once its values are taken: every byte read
+ * and no run left over, except the rest of a final bit-packed run, whose
+ * bytes were all inside the stream when it began (pq_take).  The format
+ * lets a writer pad that run to its whole length, any number of groups,
+ * so its unused values are ignored (#1658).  An RLE run longer than the
+ * values, a run of no values (pq_rle_next) and any run after the values
+ * are complete stay refused. */
 static bool pq_rle_done(const pq_rle* r) {
-    return !r->c.bad && r->c.p == r->c.end && (!r->left || (r->packed && r->left < 8));
+    return !r->c.bad && r->c.p == r->c.end && (!r->left || r->packed);
 }
 #if defined(DEBUG)
 /* Test seams for the certification phase: the nth coarse checkpoint from now

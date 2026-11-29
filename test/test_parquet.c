@@ -4432,6 +4432,75 @@ static test_result_t test_pq_sym_seeded_chunked(void) {
 /* A file of no row groups, forced grouped: imported, no rows; a step
  * failing (resolve still runs, over no tasks) reports its error, publishes
  * nothing and keeps no memory, run after run. */
+/* The end of a hybrid RLE/bit-packed stream through the symbol import
+ * (#1658), the direct and the grouped one: a final bit-packed run padded
+ * past the page's values imports, as on .parquet.read
+ * (rfl/system/parquet_hybrid_end); a run whose bytes end past the stream, an
+ * over-long RLE run, a run of no values and a run after the values are
+ * refused, publishing nothing.  Dictionary ids of a required column, and the
+ * definition levels of an optional one on v1 and v2 pages. */
+static test_result_t test_pq_hybrid_end_import(void) {
+    pq_sym_env_clear();
+    char dir[256], partial[300], sym[300], path[300];
+    snprintf(dir, sizeof(dir), "%s", ray_test_tmp("/tmp/rayforce-pq-hybrid"));
+    snprintf(partial, sizeof(partial), "%s.parquet-partial", dir);
+    snprintf(sym, sizeof(sym), "%s/.sym", dir);
+    const char* names[] = {"s"};
+    const char* files[] = {"ids-%s.parquet", "defs-%s-v1.parquet", "defs-%s-v2.parquet"};
+    const char* shapes[] = {"padded", "truncated", "long-rle", "zero-run", "run-after"};
+    const char* ids[] = {"alpha", "beta", "gamma", "beta", "alpha"};
+    const char* defs[] = {"one", "", "three", "", "five", "six"};
+    int64_t tid = ray_sym_intern("SYM", 3);
+    ray_t* types = ray_vec_from_raw(RAY_SYM, &tid, 1);
+    pq_remove_native(dir, names, 1); pq_remove_native(partial, names, 1);
+    for (int grouped = 0; grouped < 2; grouped++)
+        for (int f = 0; f < 3; f++)
+            for (int k = 0; k < 5; k++) {
+                char name[64];
+                snprintf(name, sizeof(name), files[f], shapes[k]);
+                snprintf(path, sizeof(path), FIX "hybrid/%s", name);
+                pq_set_symmode(grouped ? "grouped" : "direct");
+                ray_t* res = ray_parquet_splayed_typed(path, dir, types);
+                pq_set_symmode(NULL);
+                bool failed = !res || RAY_IS_ERR(res);
+                if (failed != (k != 0)) {
+                    fprintf(stderr, "  %s, %s import: %s\n", name, grouped ? "grouped" : "direct",
+                            failed ? (res ? ray_err_code(res) : "null") : "imported");
+                    if (res) ray_release(res);
+                    pq_remove_native(dir, names, 1); pq_remove_native(partial, names, 1);
+                    ray_release(types);
+                    FAIL("padded runs import, the other shapes are refused");
+                }
+#if defined(DEBUG)
+                int64_t m = -1, e = -1, g = -1;
+                ray_parquet_test_import_seam(0, &m, &e, &g);
+                TEST_ASSERT_EQ_I(g, grouped);
+#endif
+                if (failed) {
+                    if (res) ray_release(res);
+                    TEST_ASSERT_TRUE(access(dir, F_OK) != 0);
+                } else {
+                    int64_t n = f ? 6 : 5;
+                    TEST_ASSERT_EQ_I(res->i64, n);
+                    ray_release(res);
+                    ray_t* t = ray_read_splayed(dir, sym);
+                    TEST_ASSERT_FALSE(RAY_IS_ERR(t));
+                    ray_t* col = ray_table_get_col_idx(t, 0);
+                    TEST_ASSERT_EQ_I(col->type, RAY_SYM);
+                    for (int64_t i = 0; i < n; i++) {
+                        ray_t* text = ray_sym_vec_cell(col, i);
+                        const char* want = f ? defs[i] : ids[i];
+                        TEST_ASSERT_EQ_I((int64_t)ray_str_len(text), (int64_t)strlen(want));
+                        TEST_ASSERT_TRUE(memcmp(ray_str_ptr(text), want, strlen(want)) == 0);
+                    }
+                    ray_release(t);
+                }
+                pq_remove_native(dir, names, 1); pq_remove_native(partial, names, 1);
+            }
+    ray_release(types);
+    pq_sym_env_clear();
+    PASS();
+}
 static test_result_t test_pq_sym_grouped_empty(void) {
 #if !defined(DEBUG)
     SKIP("failure injection is a debug-build knob");
@@ -8452,6 +8521,7 @@ const test_entry_t parquet_entries[] = {
     {"parquet/symgrp_mixed_columns",test_pq_symgrp_mixed_columns,pq_setup,pq_teardown},
     {"parquet/sym_vocab_bound",test_pq_sym_vocab_bound,pq_setup,pq_teardown},
     {"parquet/sym_grouped_empty",test_pq_sym_grouped_empty,pq_setup,pq_teardown},
+    {"parquet/hybrid_end_import",test_pq_hybrid_end_import,pq_setup,pq_teardown},
     {"parquet/sym_direct_caps",test_pq_sym_direct_caps,pq_setup,pq_teardown},
     {"parquet/sym_seeded_chunked",test_pq_sym_seeded_chunked,pq_setup,pq_teardown},
     {"parquet/writebehind_failed",test_pq_writebehind_failed,pq_setup,pq_teardown},
