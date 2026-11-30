@@ -79,7 +79,7 @@ static ray_t* jp_sym_vec(uint8_t w, const int64_t* ids, int64_t n) {
     if (!v || RAY_IS_ERR(v)) return v;
     v->len = n;
     for (int64_t i = 0; i < n; i++)
-        ray_write_sym(ray_data(v), i, (uint64_t)ids[i], RAY_SYM, v->attrs);
+        ray_write_sym(ray_data(v), i, (uint64_t)ids[i], RAY_SYM, ray_sym_w(v));
     return v;
 }
 
@@ -403,7 +403,7 @@ static test_result_t test_jp_file_domain(void) {
     for (int64_t i = 0; i < nl; i++)
         ray_write_sym(ray_data(w64), i,
                       (uint64_t)ray_read_sym(ray_data(lv), i, RAY_SYM, ray_sym_w(lv)),
-                      RAY_SYM, w64->attrs);
+                      RAY_SYM, ray_sym_w(w64));
     ray_sym_vec_adopt_domain(w64, lv);
     TEST_ASSERT(ray_sym_vec_domain(w64) == ray_sym_vec_domain(lv), "W64 keeps the file domain");
     ray_t* lw = jp_add(ray_table_new(1), "instrument", w64);

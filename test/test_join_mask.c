@@ -101,8 +101,8 @@ static ray_t* jm_table(const jm_spec_t* sp) {
         int64_t iv = (int64_t)(jm_rng(&s) % (uint64_t)sp->nv);
         int64_t ii = (int64_t)(jm_rng(&s) % (uint64_t)sp->ni);
         int64_t is = (int64_t)(jm_rng(&s) % (uint64_t)sp->ns);
-        ray_write_sym(ray_data(v), r, nv ? 0 : (uint64_t)jm_sym("V", iv), RAY_SYM, v->attrs);
-        ray_write_sym(ray_data(in), r, ni ? 0 : (uint64_t)jm_sym("INST", ii), RAY_SYM, in->attrs);
+        ray_write_sym(ray_data(v), r, nv ? 0 : (uint64_t)jm_sym("V", iv), RAY_SYM, ray_sym_w(v));
+        ray_write_sym(ray_data(in), r, ni ? 0 : (uint64_t)jm_sym("INST", ii), RAY_SYM, ray_sym_w(in));
         switch (sp->sid_t) {
         case RAY_I16: ((int16_t*)ray_data(sid))[r] = (int16_t)is; break;
         case RAY_I32: ((int32_t*)ray_data(sid))[r] = (int32_t)is; break;
