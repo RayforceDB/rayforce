@@ -21,8 +21,9 @@ truth for the version** — no version literal is ever hand-edited in source.
    - The **Version Guard** check validates the title: it must be a clean
      `vX.Y.Z`, must not already be tagged, and must be strictly greater than the
      latest release.
-3. Once CI and Version Guard are green, **merge** the PR (or enable
-   auto-merge so it merges itself when checks pass). The `rayforce-audit`
+3. Once CI and Version Guard are green, **merge** the PR **with a merge
+   commit** (`gh pr merge <n> --merge`, or **Create a merge commit**), never
+   squash or rebase. The `rayforce-audit`
    check reports success on the release PR without auditing: every commit in
    it was audited on its own pull request before it entered `dev`.
 4. On merge, the **Release** workflow automatically:
@@ -32,44 +33,22 @@ truth for the version** — no version literal is ever hand-edited in source.
    - packages `rayforce-X.Y.Z-<os>-<arch>.tar.gz` + a `.sha256` checksum,
    - publishes a GitHub Release with a feature-oriented changelog and the
      artifacts,
-   - merges the release commit back into `dev`, without changing any files.
+   - checks that the release commit merged the PR head (the **ancestry** job).
 
-### Merge-back into `dev`
+### Why a merge commit
 
-Merging the release PR leaves a squash or merge commit on `master` that `dev`
-doesn't contain. `master` requires branches to be up to date before merging, so
-without a merge-back the next release PR is blocked as "out of date with the
-base". After a squash, it also shows conflicts that aren't real. Copying the
-release commit onto `dev` doesn't help: only a merge makes `master`'s commit an
-ancestor of `dev`. It also has to happen *after* the release PR merges, because
-the commit doesn't exist before then.
+A merge commit's second parent is the PR head, the `dev` commit the release was
+cut from. `dev` keeps growing from that commit, so the next release PR's merge
+base is that same commit, and it shows only the new work, with no conflicts.
+(`master` does not require a PR to be up to date with it, so the merge commit
+`dev` doesn't contain is no obstacle.)
 
-The Release workflow's **merge-back** job does this with
-`.github/release-merge-back.sh`, run from the release commit and pushing with the
-`PAT` secret. A manual dispatch skips the job. If the job failed only because it
-could not push, or was skipped, run the same helper by hand with the release PR's
-own SHAs, so it applies the same checks:
-
-```sh
-pr=N                      # the release PR
-ver=X.Y.Z
-release=$(gh pr view "$pr" --json mergeCommit -q .mergeCommit.oid)
-head=$(gh pr view "$pr" --json headRefOid -q .headRefOid)
-git fetch origin
-git worktree add --detach /tmp/merge-back "$release"
-cp /tmp/merge-back/.github/release-merge-back.sh /tmp/merge-back.sh
-(cd /tmp/merge-back && bash /tmp/merge-back.sh "$ver" "$pr" "$release" "$head")
-git worktree remove /tmp/merge-back
-```
-
-The helper does a `-s ours` merge, which is correct only when `dev` already
-contains everything the release shipped. It checks that first: the release
-commit must have the same tree as the PR head, and `dev` must contain the PR
-head. If either check fails (the error annotation says which), `master` carries
-changes of its own, such as a hotfix, and a `-s ours` merge would silently drop
-them. Do not work around it: merge `master` into `dev` normally through a PR,
-review the diff, and land it with a merge commit, since a squash loses the
-ancestry.
+A squash or rebase leaves `master` with a commit `dev` never contains, and the
+next release PR then shows conflicts that aren't real. `dev` can't take a push
+to repair that, because every change reaches it through the merge queue, and
+the queue squashes. The Release workflow's **ancestry** job goes red when this
+happens. The release itself has shipped; to repair the history, open a
+maintainer issue before the next release.
 
 That's the whole ritual. **Never edit the version in source to make a release** —
 the tag is authoritative.
