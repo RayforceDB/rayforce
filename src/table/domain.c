@@ -239,14 +239,24 @@ typedef struct dom_blk_s {
      * allocation's own (computed from the records); NULL when none */
     const uint64_t* bh;
     uint64_t*      own_bh;
-    /* bh is the mapped sidecar's (taken at open on its header alone): its
-     * file's identity then and the sum its header gave, so a remount can
-     * tell whether anything wrote into it since (a writer renames a new
-     * one over it, never writes into it) and check its hashes then */
+    /* bh is the mapped sidecar's (its slots summed to its header at open).  A
+     * writer appends to that file in place, so of its slots only those of
+     * the blocks before the last one are this image's for good; the last
+     * block's hash and the sum of them all are the header's as it was
+     * read, kept here, and a remount holds the slots to that sum
+     * (dom_blk_bh_usable).  Its inode and size tell a file cut or grown in
+     * place, which no writer does. */
     bool           bh_mapped;
-    ray_file_id_t  bh_id;
+    uint64_t       bh_ino;
+    size_t         bh_msz;
     uint64_t       bh_sum;
+    uint64_t       bh_last;
 } dom_blk_t;
+
+/* Block k's hash (b->bh set). */
+static inline uint64_t dom_blk_bh(const dom_blk_t* b, int64_t k) {
+    return b->bh_mapped && k == b->n - 1 ? b->bh_last : b->bh[k];
+}
 
 typedef struct dom_raw_snap_s {
     const unsigned char* map;
@@ -743,8 +753,10 @@ static dom_blk_t* dom_blk_new(int64_t count, bool own, bool hashes) {
     b->own_bh = hashes ? (uint64_t*)(p + ibb) : NULL;
     b->bh = b->own_bh;
     b->bh_mapped = false;
-    memset(&b->bh_id, 0, sizeof b->bh_id);
+    b->bh_ino = 0;
+    b->bh_msz = 0;
     b->bh_sum = 0;
+    b->bh_last = 0;
     return b;
 }
 
@@ -769,6 +781,7 @@ static dom_blk_t* dom_blk_with_hashes(dom_blk_t* b) {
 static inline uint64_t dom_bh_of(const uint8_t* p, uint64_t len) {
     return ray_hash_bytes(p, (size_t)len) ^ (len * UINT64_C(0x9E3779B97F4A7C15));
 }
+uint64_t ray_sym_domain_block_hash(const uint8_t* p, uint64_t len) { return dom_bh_of(p, len); }
 
 /* Hashes of blocks [k0, k1) of the image `map` whose blocks start at ck[k]
  * (n blocks, records ending at `end`), into out[k]. */
@@ -1233,29 +1246,48 @@ static dom_blk_t* dom_ix_load(const char* path, const uint8_t* map, size_t size,
  * index).  Taken only for the very image it was written for, as the index
  * is (inode, stamp, entry count, size), with room for its hashes;
  * anything else is never trusted, never an error: the open hashes the
- * records and writes it anew.  An open reads the header only; the hashes
- * are summed against the header's checksum when a remount first uses them
- * (dom_blk_bh_usable), and a sidecar written into since the open refuses
- * the remount.  A cache, written to a
- * temporary file renamed over it (never written into: a reader keeps the
- * sidecar it opened mapped, and with it the hashes of the image it read),
- * never synced.
+ * records and writes it anew.  A cache, never synced.
+ *
+ * Written whole to a temporary file renamed over it; an append then
+ * writes into it, at the cost of what was appended (dom_ixh_append): the
+ * slots from the block the old entries ended in, then the header.  So a
+ * reader that keeps it mapped sees later appends, and holds to what cannot
+ * change under an append: the slots of the blocks before its image's last
+ * one.  The last block's hash, which an append replaces, is in the header,
+ * with the sum of all the hashes: an open sums the slots against it and
+ * keeps both; a remount sums them again (dom_blk_bh_usable), so a mismatch
+ * there is a write over the file since the open.  The slot of the last
+ * block is never read.
+ *
+ * A process that dies between the slots and the header leaves the header
+ * of the image before: stale for the file, which has its new count by then,
+ * so the next open hashes the records anew.
  *
  *   0  u32 "STRH"   4 u32 version   8 u32 stride (28)   12 u32 0
  *  16  i64 count    24 u64 end (the image's size)   32 u64 inode   40 u64 stamp
- *  48  u64 cap: hash slots   56 u64 sum over the blocks k < n of
- *      dom_ixh_term(k, hash k)
- *  64  cap u64 hashes, n = ceil(count / 28) of them, then zeros */
+ *  48  u64 cap: hash slots
+ *  56  u64 sum: over the blocks k < n - 1 of dom_ixh_term(k, slot k), and
+ *      dom_ixh_term(n - 1, last)
+ *  64  u64 last: the hash of block n - 1
+ *  72  cap u64 slots: the hashes of blocks [0, n - 1), n = ceil(count / 28);
+ *      the rest unspecified */
 #define DOM_IXH_MAGIC   0x48525453U   /* "STRH" */
-#define DOM_IXH_VERSION 1u
-#define DOM_IXH_HDR     64
+#define DOM_IXH_VERSION 2u
+#define DOM_IXH_HDR     72
 
-typedef struct { int64_t count; uint64_t end, ino, stamp, cap, sum; } dom_ixhh_t;
+typedef struct { int64_t count; uint64_t end, ino, stamp, cap, sum, last; } dom_ixhh_t;
 
 static inline uint64_t dom_ixh_term(int64_t k, uint64_t h) {
     uint64_t x = h ^ ((uint64_t)k * UINT64_C(0xD6E8FEB86659FD93));
     x ^= x >> 32; x *= UINT64_C(0xD6E8FEB86659FD93); x ^= x >> 29;
     return x;
+}
+
+/* The sum a header holds for n blocks: slots bh[0, n - 1) and `last`. */
+static uint64_t dom_ixh_sum(const uint64_t* bh, int64_t n, uint64_t last) {
+    uint64_t sum = dom_ixh_term(n - 1, last);
+    for (int64_t k = 0; k < n - 1; k++) sum += dom_ixh_term(k, bh[k]);
+    return sum;
 }
 
 static void dom_ixhh_put(uint8_t* h, const dom_ixhh_t* x) {
@@ -1266,6 +1298,7 @@ static void dom_ixhh_put(uint8_t* h, const dom_ixhh_t* x) {
     memcpy(h + 16, &x->count, 8); memcpy(h + 24, &x->end, 8);
     memcpy(h + 32, &x->ino, 8);   memcpy(h + 40, &x->stamp, 8);
     memcpy(h + 48, &x->cap, 8);   memcpy(h + 56, &x->sum, 8);
+    memcpy(h + 64, &x->last, 8);
 }
 
 static bool dom_ixhh_get(const uint8_t* h, dom_ixhh_t* x) {
@@ -1274,20 +1307,25 @@ static bool dom_ixhh_get(const uint8_t* h, dom_ixhh_t* x) {
         return false;
     memcpy(&x->count, h + 16, 8);
     x->end = dom_rd64(h + 24); x->ino = dom_rd64(h + 32); x->stamp = dom_rd64(h + 40);
-    x->cap = dom_rd64(h + 48); x->sum = dom_rd64(h + 56);
+    x->cap = dom_rd64(h + 48); x->sum = dom_rd64(h + 56); x->last = dom_rd64(h + 64);
     return x->count > 0 && x->cap >= (uint64_t)dom_ck_count(x->count) &&
            x->cap <= (uint64_t)dom_ck_count(x->count) * 2 + 4096;
 }
 
 static _Atomic(int64_t) g_ixh_hashed;   /* test hook: images hashed whole for want of a sidecar */
 int64_t ray_sym_domain_test_ixh_hashed(void) { return atomic_load(&g_ixh_hashed); }
+static _Atomic(int64_t) g_ixh_written;  /* test hook: bytes written to sidecars */
+int64_t ray_sym_domain_test_ixh_written(void) { return atomic_load(&g_ixh_written); }
 
 /* The hashes the sidecar of `path` holds for the image of `count` entries
- * and identity `id` (whose size is the records' end): the mapped sidecar
- * (*m / *msz, for the caller to keep while the hashes are used), or NULL. */
+ * and identity `id` (whose size is the records' end): the mapped sidecar's
+ * slots (*m / *msz, for the caller to keep while the hashes are used) and
+ * its header (*x: the last block's hash and the sum), or NULL.  The slots
+ * are held to the header's sum here: a sidecar that does not sum when it
+ * is opened is not this image's, and the records are hashed anew. */
 static const uint64_t* dom_ixh_load(const char* path, int64_t count, const ray_file_id_t* id,
-                                    void** m, size_t* msz, bool sum_now,
-                                    ray_file_id_t* hid_out, uint64_t* sum_out) {
+                                    void** m, size_t* msz,
+                                    ray_file_id_t* hid_out, dom_ixhh_t* x) {
     char hp[PATH_MAX];
     *m = NULL; *msz = 0;
     if (count <= 0 || !path || !id || !id->valid || !dom_ix_name(hp, sizeof(hp), path, "h"))
@@ -1296,55 +1334,56 @@ static const uint64_t* dom_ixh_load(const char* path, int64_t count, const ray_f
     ray_file_id_t hid;
     uint8_t* map = (uint8_t*)ray_vm_map_file_id(hp, &sz, &hid);
     if (!map) return NULL;
-    dom_ixhh_t x;
     int64_t n = dom_ck_count(count);
-    bool ok = sz >= DOM_IXH_HDR && dom_ixhh_get(map, &x) && x.count == count &&
-              x.end == id->size && (x.ino | x.stamp) != 0 && x.ino == id->ino &&
-              x.stamp == dom_id_stamp(id) && x.cap >= (uint64_t)n &&
-              (sz - DOM_IXH_HDR) / sizeof(uint64_t) >= x.cap;
+    bool ok = sz >= DOM_IXH_HDR && dom_ixhh_get(map, x) && x->count == count &&
+              x->end == id->size && (x->ino | x->stamp) != 0 && x->ino == id->ino &&
+              x->stamp == dom_id_stamp(id) && x->cap >= (uint64_t)n &&
+              (sz - DOM_IXH_HDR) / sizeof(uint64_t) >= x->cap;
     const uint64_t* bh = (const uint64_t*)(map + DOM_IXH_HDR);
-    /* the hashes are summed now (sum_now), or when they are first used (an
-     * open reads the header only: dom_blk_bh_usable) */
-    uint64_t sum = 0;
-    for (int64_t k = 0; ok && sum_now && k < n; k++) sum += dom_ixh_term(k, bh[k]);
-    if (!ok || (sum_now && sum != x.sum)) { ray_vm_unmap_file(map, sz); return NULL; }
+    if (ok) ok = dom_ixh_sum(bh, n, x->last) == x->sum;
+    if (!ok) { ray_vm_unmap_file(map, sz); return NULL; }
     if (hid_out) *hid_out = hid;
-    if (sum_out) *sum_out = x.sum;
     *m = map; *msz = sz;
     return bh;
 }
 
-static ray_file_id_t dom_stat_id(const struct stat* st);
-static bool dom_file_id_changed(const ray_file_id_t* old, const ray_file_id_t* now);
+/* b's hashes are the mapped sidecar's, read by its header `x`. */
+static void dom_blk_bh_mapped(dom_blk_t* b, const uint64_t* bh, const ray_file_id_t* hid,
+                              size_t msz, const dom_ixhh_t* x) {
+    b->bh = bh;
+    b->bh_mapped = true;
+    b->bh_ino = hid->ino;
+    b->bh_msz = msz;
+    b->bh_sum = x->sum;
+    b->bh_last = x->last;
+}
 
 /* Before a remount compares against the hashes of the image a domain
- * read: 1 when they can be used; 0 when they cannot be checked (the
- * mapped sidecar's hashes do not sum to what its header said at open: a
- * damaged cache, the comparison then goes without them); -1 when the
- * sidecar the domain mapped was written into since it was opened, which
- * no writer does (they rename a new one over it), so a copy in place went
- * over the root: the remount is refused.  Hashes of the domain's own (a
- * walk, or computed for want of a sidecar) are always usable. */
-static int dom_blk_bh_usable(const char* path, const dom_blk_t* b) {
-    if (!b || !b->bh) return 0;
-    if (!b->bh_mapped) return 1;
+ * read: false when the sidecar the domain mapped was written over in place
+ * since it was opened, which no writer does: the remount is refused.  An
+ * append leaves the slots of the blocks before the image's last one as
+ * they were, so they and the last block's hash still sum to what the
+ * header said at open.  When they do not, the file was written over (a
+ * copy in place over the root; a damaged disk is no case of its own).  A
+ * file cut or grown under the mapping is that too, told by its size before
+ * a slot past its end could be read.  Hashes of the domain's own (a walk,
+ * or computed for want of a sidecar) are always usable. */
+static bool dom_blk_bh_usable(const char* path, const dom_blk_t* b) {
+    if (!b->bh_mapped) return true;
     char hp[PATH_MAX];
     struct stat st;
     if (dom_ix_name(hp, sizeof(hp), path, "h") && stat(hp, &st) == 0 &&
-        (uint64_t)st.st_ino == b->bh_id.ino) {
-        ray_file_id_t now = dom_stat_id(&st);
-        if (dom_file_id_changed(&b->bh_id, &now)) return -1;
-    }
-    /* the mapped file is as it was opened (or renamed over: its inode is
-     * no one else's to write): its hashes, summed once */
-    uint64_t sum = 0;
-    for (int64_t k = 0; k < b->n; k++) sum += dom_ixh_term(k, b->bh[k]);
-    return sum == b->bh_sum ? 1 : 0;
+        (uint64_t)st.st_ino == b->bh_ino && (size_t)st.st_size != b->bh_msz)
+        return false;
+    return dom_ixh_sum(b->bh, b->n, b->bh_last) == b->bh_sum;
 }
+
+static bool dom_write_zeros(FILE* f, uint64_t bytes);
 
 /* Write the sidecar whole: hashes bh[0..n) of the image of `count`
  * entries of identity `id` (stamped: no sidecar for an image an index
- * would not claim either).  Best effort. */
+ * would not claim either), to a temporary file renamed over it.  Best
+ * effort. */
 static void dom_ixh_save(const char* path, const uint64_t* bh, int64_t n, int64_t count,
                          const ray_file_id_t* id) {
     if (!path || !bh || count <= 0 || n != dom_ck_count(count) || !id || !id->valid) return;
@@ -1352,20 +1391,18 @@ static void dom_ixh_save(const char* path, const uint64_t* bh, int64_t n, int64_
     snprintf(sfx, sizeof(sfx), "h.%llu.tmp", dom_pid());
     if (!dom_ix_name(hp, sizeof(hp), path, "h") || !dom_ix_name(tp, sizeof(tp), path, sfx)) return;
     dom_ixhh_t x = { .count = count, .end = id->size, .ino = id->ino, .stamp = dom_id_stamp(id),
-                     .cap = (uint64_t)n + (uint64_t)n / 4 + 64, .sum = 0 };
-    for (int64_t k = 0; k < n; k++) x.sum += dom_ixh_term(k, bh[k]);
+                     .cap = (uint64_t)n + (uint64_t)n / 4 + 64,
+                     .sum = dom_ixh_sum(bh, n, bh[n - 1]), .last = bh[n - 1] };
     uint8_t h[DOM_IXH_HDR];
     dom_ixhh_put(h, &x);
     FILE* f = fopen(tp, "wb");
     bool ok = f && fwrite(h, 1, DOM_IXH_HDR, f) == DOM_IXH_HDR &&
-              fwrite(bh, sizeof(uint64_t), (size_t)n, f) == (size_t)n;
-    for (uint64_t z = (uint64_t)n; ok && z < x.cap; z++) {
-        static const uint64_t zero = 0;
-        ok = fwrite(&zero, sizeof zero, 1, f) == 1;
-    }
+              fwrite(bh, sizeof(uint64_t), (size_t)n, f) == (size_t)n &&
+              dom_write_zeros(f, (x.cap - (uint64_t)n) * sizeof(uint64_t));
     if (f && fclose(f) != 0) ok = false;
     if (ok) ok = ray_file_rename(tp, hp) == RAY_OK;
     if (!ok && f) remove(tp);
+    if (ok) atomic_fetch_add(&g_ixh_written, (int64_t)(DOM_IXH_HDR + x.cap * sizeof(uint64_t)));
 }
 
 /* The sidecar of the image `map` (blocks starting at ck[0..n), records
@@ -1381,19 +1418,66 @@ static void dom_ixh_write_image(const char* path, const uint8_t* map, const uint
     ray_sys_free(bh);
 }
 
-/* A writer's refresh of the sidecar after it appended: a new file renamed
- * over it, never a write into it, since a reader holds the hashes of the
- * image it read mapped from the sidecar it opened.  When the sidecar on
- * disk is the one for the image this process last read or wrote
- * (`ix_count` entries ending at `ix_end`), the hashes of the blocks before
- * the one the old entries ended in are taken from it and only the rest
- * are hashed (the cost of what was appended, plus a copy of the hashes);
- * otherwise every block is hashed.  Under the symfile's `.lk` flock.
- * Best effort. */
+/* A writer's append to the sidecar on disk, in place, when it is the one
+ * for the image this process last read or wrote (`ix_count` entries ending
+ * at `ix_end`, of this file) and has slots for the new blocks: the hashes
+ * of the block the old entries ended in and of the new blocks are taken
+ * from the records just written and go into their slots, then the header
+ * with the new image's identity, the last block's hash and the sum, which
+ * follows from the old header's: none of the old slots is read.  False
+ * when the sidecar is not that one or a write failed (the caller writes it
+ * whole). */
+static bool dom_ixh_append(const char* path, const uint8_t* map, const uint64_t* ck, int64_t n,
+                           int64_t count, uint64_t end, int64_t ix_count, uint64_t ix_end,
+                           const ray_file_id_t* id) {
+    char hp[PATH_MAX];
+    if (ix_count <= 0 || !dom_ix_name(hp, sizeof(hp), path, "h")) return false;
+    FILE* f = fopen(hp, "r+b");
+    if (!f) return false;
+    uint8_t h[DOM_IXH_HDR];
+    dom_ixhh_t x;
+    struct stat st;
+    bool ok = fread(h, 1, DOM_IXH_HDR, f) == DOM_IXH_HDR && dom_ixhh_get(h, &x) &&
+              x.count == ix_count && x.end == ix_end && x.ino == id->ino && x.count <= count &&
+              (uint64_t)n <= x.cap && fstat(fileno(f), &st) == 0 &&
+              (uint64_t)st.st_size >= DOM_IXH_HDR + x.cap * sizeof(uint64_t);   /* a file cut short is written whole */
+    int64_t k0 = ok ? dom_ck_count(x.count) - 1 : 0, m = n - k0;
+    uint64_t* nh = ok ? (uint64_t*)ray_sys_alloc((size_t)m * sizeof(uint64_t)) : NULL;
+    if (!nh) ok = false;
+    if (ok) {
+        uint64_t sum = x.sum - dom_ixh_term(k0, x.last);
+        for (int64_t k = k0; k < n; k++) {
+            uint64_t lo = ck[k], hi = k + 1 < n ? ck[k + 1] : end;
+            nh[k - k0] = dom_bh_of(map + lo, hi - lo);
+            sum += dom_ixh_term(k, nh[k - k0]);
+        }
+        x.count = count;
+        x.end = end;
+        x.stamp = dom_id_stamp(id);
+        x.sum = sum;
+        x.last = nh[m - 1];
+        dom_ixhh_put(h, &x);
+        ok = dom_fseek_ix(f, DOM_IXH_HDR + k0 * (int64_t)sizeof(uint64_t)) &&
+             fwrite(nh, sizeof(uint64_t), (size_t)m, f) == (size_t)m && fflush(f) == 0 &&
+             dom_fseek_ix(f, 0) && fwrite(h, 1, DOM_IXH_HDR, f) == DOM_IXH_HDR;
+    }
+    ray_sys_free(nh);
+    if (fclose(f) != 0) ok = false;
+    if (ok) atomic_fetch_add(&g_ixh_written, (int64_t)(DOM_IXH_HDR + (uint64_t)m * sizeof(uint64_t)));
+    return ok;
+}
+
+/* A writer's refresh of the sidecar after it appended: into the one on
+ * disk (dom_ixh_append), else every block is hashed and the sidecar
+ * written whole.  Under the symfile's `.lk` flock.  Best effort. */
 static void dom_ixh_refresh(const char* path, const uint8_t* map, const uint64_t* ck, int64_t n,
                             int64_t count, uint64_t end, int64_t ix_count, uint64_t ix_end,
                             const ray_file_id_t* id) {
     if (!id || !id->valid || id->size != end) return;
+    if (dom_ixh_append(path, map, ck, n, count, end, ix_count, ix_end, id)) return;
+    /* out of slots: written whole with room again, the old blocks' hashes
+     * copied from it when they sum (one read of the sidecar, not of the
+     * records) */
     char hp[PATH_MAX];
     uint64_t* bh = (uint64_t*)ray_sys_alloc((size_t)n * sizeof(uint64_t));
     if (!bh) return;
@@ -1405,13 +1489,11 @@ static void dom_ixh_refresh(const char* path, const uint8_t* map, const uint64_t
         hm = ray_vm_map_file_id(hp, &hs, &hid);
     dom_ixhh_t x;
     if (hm && hs >= DOM_IXH_HDR && dom_ixhh_get((const uint8_t*)hm, &x) && x.count == ix_count &&
-        x.end == ix_end && x.count <= count &&
-        (hs - DOM_IXH_HDR) / sizeof(uint64_t) >= (uint64_t)dom_ck_count(x.count)) {
+        x.end == ix_end && x.ino == id->ino && x.count <= count &&
+        (hs - DOM_IXH_HDR) / sizeof(uint64_t) >= x.cap) {
         const uint64_t* old = (const uint64_t*)((const uint8_t*)hm + DOM_IXH_HDR);
         int64_t n0 = dom_ck_count(x.count);
-        uint64_t sum = 0;
-        for (int64_t k = 0; k < n0; k++) sum += dom_ixh_term(k, old[k]);
-        if (sum == x.sum) {
+        if (dom_ixh_sum(old, n0, x.last) == x.sum) {
             k0 = n0 - 1;
             memcpy(bh, old, (size_t)k0 * sizeof(uint64_t));
         }
@@ -1473,18 +1555,17 @@ static bool dom_write_blocks(FILE* f, const uint64_t* ck, const dom_lsrc_t* ls, 
  * of identity `id` when given (and of the size `end`); with room for a
  * quarter more blocks; to a temporary file renamed over the index.  Best
  * effort: the index is a cache. */
-static void dom_ix_save(const char* path, const uint8_t* map, size_t map_size,
-                        const uint64_t* ck, int64_t n, const dom_lsrc_t* ls,
-                        int64_t count, uint64_t end, const ray_file_id_t* id,
-                        const uint64_t* bh) {
+static bool dom_ix_save_only(const char* path, const uint8_t* map, size_t map_size,
+                             const uint64_t* ck, int64_t n, const dom_lsrc_t* ls,
+                             int64_t count, uint64_t end, const ray_file_id_t* id) {
     if (!path || count <= 0 || n != dom_ck_count(count) || end > map_size || map_size < 12 ||
         ck[0] != dom_rec0_of(map) ||
         ck[n - 1] >= end || (ls->na > 0 && !ls->pb) || (ls->na < count && !ls->lb))
-        return;
+        return false;
     char ip[PATH_MAX], tp[PATH_MAX];
     char sfx[32];
     snprintf(sfx, sizeof(sfx), ".%llu.tmp", dom_pid());
-    if (!dom_ix_name(ip, sizeof(ip), path, "") || !dom_ix_name(tp, sizeof(tp), path, sfx)) return;
+    if (!dom_ix_name(ip, sizeof(ip), path, "") || !dom_ix_name(tp, sizeof(tp), path, sfx)) return false;
     dom_ixh_t x;
     memset(&x, 0, sizeof(x));
     x.count = count;
@@ -1505,11 +1586,19 @@ static void dom_ix_save(const char* path, const uint8_t* map, size_t map_size,
     if (f && fclose(f) != 0) ok = false;
     if (ok) ok = ray_file_rename(tp, ip) == RAY_OK;
     if (!ok && f) remove(tp);
-    /* its sidecar, for the same image (claimed only where the index is) */
-    if (ok && x.stamp) {
-        if (bh) dom_ixh_save(path, bh, n, count, id);
-        else    dom_ixh_write_image(path, map, ck, n, count, end, id);
-    }
+    return ok && x.stamp;   /* claimed: its sidecar may be written for the same image */
+}
+
+/* The index written whole (dom_ix_save_only) and its sidecar for the same
+ * image (claimed only where the index is): the hashes `bh`, or NULL: the
+ * image's records are read for them. */
+static void dom_ix_save(const char* path, const uint8_t* map, size_t map_size,
+                        const uint64_t* ck, int64_t n, const dom_lsrc_t* ls,
+                        int64_t count, uint64_t end, const ray_file_id_t* id,
+                        const uint64_t* bh) {
+    if (!dom_ix_save_only(path, map, map_size, ck, n, ls, count, end, id)) return;
+    if (bh) dom_ixh_save(path, bh, n, count, id);
+    else    dom_ixh_write_image(path, map, ck, n, count, end, id);
 }
 
 /* A writer's refresh of the index of `path` after it appended (`count`
@@ -1549,20 +1638,23 @@ static void dom_ix_refresh(const char* path, const uint64_t* ck, int64_t n,
               fflush(f) == 0 && dom_fseek_ix(f, 0) && fwrite(h, 1, DOM_IX_HDR, f) == DOM_IX_HDR;
     }
     if (f && fclose(f) != 0) app = false;
-    if (!app) dom_ix_save(path, map, size, ck, n, ls, count, end, stamp ? &id : NULL, NULL);
-    else if (stamp) dom_ixh_refresh(path, map, ck, n, count, end, ix_count, ix_end, &id);
+    /* the index out of slots, or not this process's: written whole; the
+     * sidecar is refreshed by itself either way, from its own old hashes */
+    if (!app) app = dom_ix_save_only(path, map, size, ck, n, ls, count, end, stamp ? &id : NULL);
+    if (app && stamp) dom_ixh_refresh(path, map, ck, n, count, end, ix_count, ix_end, &id);
     ray_vm_unmap_file(map, size);
 }
 
 static void dom_ix_save_file(const char* path, const uint64_t* ck, int64_t n,
-                             const uint16_t* lens, int64_t count, uint64_t end) {
+                             const uint16_t* lens, int64_t count, uint64_t end,
+                             const uint64_t* bh) {
     if (end < dom_ix_min()) return;
     size_t size = 0;
     ray_file_id_t id;
     void* map = ray_vm_map_file_id(path, &size, &id);
     if (!map) return;
     dom_lsrc_t ls = { NULL, 0, lens };
-    dom_ix_save(path, (const uint8_t*)map, size, ck, n, &ls, count, end, &id, NULL);
+    dom_ix_save(path, (const uint8_t*)map, size, ck, n, &ls, count, end, &id, bh);
     ray_vm_unmap_file(map, size);
 }
 
@@ -1578,8 +1670,9 @@ static void dom_blk_save(const char* path, const uint8_t* map, size_t map_size,
 }
 
 void ray_sym_domain_index_save(const char* path, const uint64_t* ckpt, int64_t n,
-                               const uint16_t* lens, int64_t count, uint64_t end) {
-    if (path && ckpt && lens) dom_ix_save_file(path, ckpt, n, lens, count, end);
+                               const uint16_t* lens, int64_t count, uint64_t end,
+                               const uint64_t* bh) {
+    if (path && ckpt && lens) dom_ix_save_file(path, ckpt, n, lens, count, end, bh);
 }
 
 void ray_sym_domain_index_remove(const char* path) {
@@ -1654,13 +1747,10 @@ static bool dom_index_image(ray_sym_domain_t* d, int64_t count) {
         void* hm = NULL;
         size_t hs = 0;
         ray_file_id_t hid;
-        uint64_t hsum = 0;
-        const uint64_t* bh = dom_ixh_load(d->path, count, &d->map_id, &hm, &hs, false, &hid, &hsum);
+        dom_ixhh_t hh;
+        const uint64_t* bh = dom_ixh_load(d->path, count, &d->map_id, &hm, &hs, &hid, &hh);
         if (bh) {
-            b->bh = bh;
-            b->bh_mapped = true;
-            b->bh_id = hid;
-            b->bh_sum = hsum;
+            dom_blk_bh_mapped(b, bh, &hid, hs, &hh);
             dom_keep_map(d, hm, hs);
         } else {
             b = dom_blk_with_hashes(b);
@@ -1760,10 +1850,9 @@ static bool dom_extend_from_file_locked(ray_sym_domain_t* d, size_t st_size) {
      * with the index is tried once more with a walk. */
     dom_blk_t* ob = d->blk;
     const uint8_t* obase = (const uint8_t*)d->map;
-    /* the hashes of the image read: usable, unusable (a damaged cache: the
-     * checks go without them, as before them), or the sidecar written
-     * into since: refused (dom_blk_bh_usable) */
-    int ob_bh = d->base_count > 0 ? dom_blk_bh_usable(d->path, ob) : 1;
+    /* the hashes of the image read, or the sidecar written into since:
+     * refused (dom_blk_bh_usable) */
+    bool ob_bh = d->base_count <= 0 || dom_blk_bh_usable(d->path, ob);
     dom_dir_t* cur = atomic_load_explicit(&d->atoms, memory_order_relaxed);
     dom_blk_t* nb = NULL;
     bool from_ix = false;
@@ -1783,13 +1872,10 @@ static bool dom_extend_from_file_locked(ray_sym_domain_t* d, size_t st_size) {
             void* hm = NULL;
             size_t hs = 0;
             ray_file_id_t hid;
-            uint64_t hsum = 0;
-            const uint64_t* bh = dom_ixh_load(d->path, fresh_count, &nid, &hm, &hs, true, &hid, &hsum);
+            dom_ixhh_t hh;
+            const uint64_t* bh = dom_ixh_load(d->path, fresh_count, &nid, &hm, &hs, &hid, &hh);
             if (bh) {
-                nb->bh = bh;
-                nb->bh_mapped = true;
-                nb->bh_id = hid;
-                nb->bh_sum = hsum;
+                dom_blk_bh_mapped(nb, bh, &hid, hs, &hh);
                 if (nixh) ray_vm_unmap_file(nixh, nixhs);
                 nixh = hm; nixhs = hs;
             } else {
@@ -1839,11 +1925,11 @@ static bool dom_extend_from_file_locked(ray_sym_domain_t* d, size_t st_size) {
              * the hashes taken of the old image instead.  Every full block
              * the old image held hashes the same in the new one, and the
              * old last, partial block's records hash as they did. */
-            good = good && ob_bh >= 0 && (ob_bh == 0 || nb->bh);
-            for (int64_t k = 0; good && ob_bh > 0 && k < full; k++) good = nb->bh[k] == ob->bh[k];
-            if (good && ob_bh > 0 && full < ob->n) {
+            good = good && ob_bh && nb->bh;
+            for (int64_t k = 0; good && k < full; k++) good = dom_blk_bh(nb, k) == dom_blk_bh(ob, k);
+            if (good && full < ob->n) {
                 uint64_t lo = ob->ib[full].off;
-                good = dom_bh_of(nbase + lo, d->map_end - lo) == ob->bh[full];
+                good = dom_bh_of(nbase + lo, d->map_end - lo) == dom_blk_bh(ob, full);
             }
         }
         /* the entries this process flushed past the mapping, in order */
@@ -3895,6 +3981,7 @@ typedef struct {
     size_t*                 cap;
     size_t*                 olen;
     uint64_t**              rel;
+    uint64_t*               bh;    /* [n]: the coded blocks' content hashes, or NULL */
     _Atomic(bool)           oom;
 } dom_zc_ctx_t;
 
@@ -3918,6 +4005,12 @@ static void dom_zc_chunk_fn(void* vctx, uint32_t wid, int64_t c0, int64_t c1) {
             p += 4 + l;
         }
         x->olen[c] = o;
+        /* the coded blocks' hashes, from the buffer: the file written from
+         * it is not read again for its sidecar */
+        for (int64_t k = ka; x->bh && k < kb; k++) {
+            uint64_t a = x->rel[c][k - ka], b = k + 1 < kb ? x->rel[c][k + 1 - ka] : o;
+            x->bh[k] = dom_bh_of(out + a, b - a);
+        }
     }
 }
 
@@ -3992,6 +4085,7 @@ ray_err_t ray_sym_domain_compress(const char* path) {
 
     char tp[PATH_MAX];
     uint64_t* ck = code ? (uint64_t*)ray_sys_alloc((size_t)n * sizeof(uint64_t)) : NULL;
+    uint64_t* zbh = code ? (uint64_t*)ray_sys_alloc((size_t)n * sizeof(uint64_t)) : NULL;   /* best effort */
     if (code && (!ck || snprintf(tp, sizeof(tp), "%s.z.%llu.tmp", rpath, dom_pid()) >= (int)sizeof(tp)))
         err = ck ? RAY_ERR_IO : RAY_ERR_OOM;
     FILE* f = code && err == RAY_OK ? fopen(tp, "wb") : NULL;
@@ -4013,7 +4107,7 @@ ray_err_t ray_sym_domain_compress(const char* path) {
         dom_zc_ctx_t x;
         memset(&x, 0, sizeof(x));
         x.map = map; x.ib = b->ib; x.n = n; x.count = count; x.cb = cb; x.end = b->end;
-        x.t = t; x.ix = tix;
+        x.t = t; x.ix = tix; x.bh = zbh;
         x.out = (uint8_t**)ray_sys_alloc((size_t)wn * sizeof(uint8_t*));
         x.cap = (size_t*)ray_sys_alloc((size_t)wn * sizeof(size_t));
         x.olen = (size_t*)ray_sys_alloc((size_t)wn * sizeof(size_t));
@@ -4051,11 +4145,12 @@ ray_err_t ray_sym_domain_compress(const char* path) {
         if (zmap) {
             /* the lengths are the strings', as before: the old table's */
             dom_lsrc_t ls = { b->ib, count, NULL };
-            dom_ix_save(rpath, zmap, zsize, ck, n, &ls, count, zsize, &zid, NULL);
+            dom_ix_save(rpath, zmap, zsize, ck, n, &ls, count, zsize, &zid, zbh);
             ray_vm_unmap_file((void*)zmap, zsize);
         }
     }
     ray_sys_free(ck);
+    ray_sys_free(zbh);
     ray_sys_free(t);
     ray_sys_free(tix);
     ray_sys_free(b);

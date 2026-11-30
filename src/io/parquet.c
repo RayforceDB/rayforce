@@ -5174,6 +5174,7 @@ static void pq_g2_task(void* ptr, uint32_t worker, int64_t start, int64_t end) {
             if (err) bad = w->c;
         }
         if (!err && !pq_g_wflush(&k)) err = "symbol file write failed";
+        if (!err && !w->redo) ray_symgrp_task_written(w->g,g);
         if (!err) pq_g_bound_merge(&k);
         io2 = pq_tio_now(w->trace);
         if (!err && !pq_g_flush(&k)) err = "native column write failed";
