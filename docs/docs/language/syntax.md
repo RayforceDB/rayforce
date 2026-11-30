@@ -17,6 +17,24 @@ Atoms are scalar values. Rayfall supports a wide range of types, each with a dis
 1000000     ; no separators needed
 ```
 
+I64 `+`, `-`, `*`, `sum`, and `sums` use wrapping arithmetic, including their
+vector and query forms. The result wraps modulo 2^64 and is interpreted as a
+signed I64; it does not raise an overflow error. The minimum I64 bit pattern
+is reserved for the null sentinel. For atoms, a wrapped result equal to that
+pattern is the null `0Nl`: `(+ 9223372036854775807 2)` is
+`-9223372036854775807`, while `(+ 9223372036854775807 1)` is `0Nl`. Vector and
+query results (including `sums` and a `select` column) land on the same bit
+pattern but are not flagged as null: `(nil? (+ [9223372036854775807] 1))` is
+`[false]` even though the element prints as `-9223372036854775808`. Do not
+rely on `nil?` to detect overflow in vectors; see
+[#841](https://github.com/RayforceDB/rayforce/issues/841).
+
+Casting an out-of-range F64 with `as 'I64` clamps to the nearest non-null I64
+bound: `(as 'I64 1e19)` is `9223372036854775807`, and
+`(as 'I64 -1e19)` is `-9223372036854775807`. These operations do not detect
+overflow; check bounds explicitly when a wrapped or clamped value is not
+acceptable for the application.
+
 ### Floats
 
 64-bit IEEE 754 double-precision floating point.
@@ -27,6 +45,37 @@ Atoms are scalar values. Rayfall supports a wide range of types, each with a dis
 1e6         ; scientific notation
 2.5e-3      ; small value
 ```
+
+F64 and F32 have no infinity values or infinity literals. Non-finite results
+(positive or negative infinity and NaN) become the floating null, `0Nf` or
+`0Ne`; for atoms and the element-wise vector kernels `nil?` reports true for
+them. For example, `(/ 1 0)` and `(exp 1000)` both return `0Nf`, and
+`(+ 3e38e 3e38e)` returns `0Ne`. The same holds for a constant output of a
+`select` or `update`: `(select {r: (log 0.0) from: t})` gives a column of
+`0Nf`. An aggregate whose answer overflows although its inputs are finite
+gives the null too, in a direct call and in a `select` alike:
+`(med [1e308 1e308])` and `(quantile [-1e308 1e308] 0.5)` are `0Nf`. An overflow therefore cannot be distinguished
+from missing data after the operation. Check inputs or bounds before the
+operation if that distinction matters.
+
+An infinity that arrives from outside becomes the null where it enters: in `de`
+and everything that reads serialized data (an IPC message, the journal, an
+object file), and in the Parquet reader (`.parquet.read`, `.parquet.scan`,
+`.parquet.each` and the `.parquet.splayed` / `.parquet.parted` imports). F64
+gives `0Nf`, F32 `0Ne`, and the vector is flagged as holding nulls. CSV import
+and casts from text already read `inf` and an out-of-range number as the null.
+Splayed and parted column files, LIST columns included, are read as stored,
+so one written by an older build can still hold an infinity: a direct call
+and a `select` over it see the infinity. Re-importing or rewriting the table
+cleans it (see
+[Float infinity compatibility](../storage/index.md#float-infinity-compatibility)).
+
+One exception: not every vector kernel flags the null it produces.
+`(sums [1e308 1e308])` prints `[1.00e+308 nan]` and
+`(nil? (sums [1e308 1e308]))` is `[false false]`, although
+`(nil? (at (sums [1e308 1e308]) 1))` is true. This is the same class of
+problem as the I64 case in
+[#841](https://github.com/RayforceDB/rayforce/issues/841).
 
 ### Booleans
 
@@ -160,7 +209,7 @@ projections.
 
 ## Vectors
 
-Vectors are homogeneous, typed, columnar arrays. Created with square brackets. The type is inferred from the first element.
+Vectors are homogeneous, typed, columnar arrays. Created with square brackets. The type comes from the element literals (see [Typed vector literals](#typed-vector-literals)).
 
 ```lisp
 [1 2 3 4 5]         ; i64 vector
@@ -171,6 +220,46 @@ Vectors are homogeneous, typed, columnar arrays. Created with square brackets. T
 ```
 
 Vector operations are morsel-driven, processing 1024 elements at a time for cache efficiency.
+
+### Typed vector literals
+
+Each element of a vector literal is parsed as its own literal, so `[1h 2h 3h]`
+is an `I16` vector. Two rules let a literal mix element spellings:
+
+- Unsuffixed integers and floats promote to `F64`: `[1 2 3.0]` and `[1.5 2 3]`
+  are `F64` vectors.
+- A final `h`, `i` or `e` suffix types the whole vector: `[1 2 3h]` is
+  `[1h 2h 3h]`, `[1 2 3i]` is `[1i 2i 3i]`, and `[1 2 3e]` is `[1e 2e 3e]`.
+  The last element may be a typed null: `[1 0Nh]` is `[1h 0Nh]`.
+
+Under a final suffix every earlier element is an unsuffixed integer or float,
+the bare null `0N`, or a literal of the suffix's own type (`[1h 2 3h]`,
+`[1 0Nh 3h]`). Anything else is a `domain` error. The comments show each
+result as `repr` writes it:
+
+```lisp
+[1 2 3h]        ; I16 [1h 2h 3h]
+[1 0N 3i]       ; I32 [1i 0Ni 3i]
+[1.5 2 3e]      ; F32 [1.5e 2e 3e]
+[1h 2i]         ; error: 1h conflicts with the final i
+[1i 2 3h]       ; error: 1i conflicts with the final h
+[1 0Nl 3h]      ; error: 0Nl is an I64 null
+[40000 1h]      ; error: 40000 is out of the I16 range
+[-9223372036854775808 1h] ; error: out of range (the I64 null bit pattern)
+[1.5 2h]        ; error: a float literal under h or i
+[1 2h 3]        ; error: the suffix must be on the last element
+```
+
+Under `h` and `i` an integer must fit the type (`-32767..32767` for `I16`,
+`-2147483647..2147483647` for `I32`) and a float literal, `2.0` or `1e3`
+included, is an error. Under `e` integers and floats narrow as `(as 'F32 ...)`
+does, so `[1e39 1e]` saturates its first element to `3.40e+38e`. The suffix is
+read on input only: `repr` and the REPL display keep a suffix on every element
+(`[1h 2h 3h]`), so saved text reads back with the same type; `format` and
+`println` print `h` and `i` elements bare (`[1 2 3]`) and `e` elements with
+their suffix (`[1.0e 2.5e]`). `read-value` accepts the same vector grammar
+but, as for its scalars, rejects a lossy element: a float past the F32 range
+under `e`, or an integer past the I64 range.
 
 ### Vector Arithmetic
 
@@ -193,7 +282,10 @@ Lists are heterogeneous collections of vectors. Created with the `list` function
     The parser caps recursive nesting of container literals and calls at
     1024 levels. A pathologically deep input (e.g. thousands of nested
     `[` or `(`) is rejected with `parse: nesting too deep, limit 1024`
-    rather than overflowing the stack. Real queries never approach this.
+    rather than overflowing the stack. On a thread whose stack runs out
+    first (a small secondary thread, or a sanitizer build, whose frames are
+    larger), the parse stops earlier with `parse: nesting too deep for this
+    thread's stack`. Real queries never approach this.
 
 ## Tables
 
@@ -309,12 +401,21 @@ Evaluates multiple expressions in order, returning the last result:
   (+ x y))    ; 30
 ```
 
+Inside a query, a `do` of several forms runs its earlier forms once per query,
+in order, over the selected rows (after `where:`), and its last form is planned
+as if it stood alone, seeing the names their `let`s bind. A `do` in an `if` arm,
+a later `and`/`or` argument, a `try` or a helper's body is evaluated where it
+stands, each time that code runs (see
+[`do` inside a query](control-flow.md#do-inside-a-query)).
+
 ### Variable Binding: `set` and `let`
 
 ```lisp
 (set x 42)        ; global binding
 (let y (+ x 1))   ; local binding
 ```
+
+Both return the value they bind: `(set x 42)` is `42`. Over IPC that value is the reply to `.ipc.send`, so a remote assignment of a large value sends it back whole; `(do (set x expr) null)` replies `null` instead (see [Remote assignments](../namespaces/ipc.md#remote-assignments)).
 
 ### Dotted Namespaces
 
@@ -358,7 +459,9 @@ ds.doy           ; [1 167 366]
 (select {from: ts_table by: Ts.hh})     ; group by hour of day
 ```
 
-Recognised temporal segments: `yyyy`, `mm`, `dd`, `hh`, `minute`, `ss`, `dow`, `doy`, plus the two truncations `date` (drop time-of-day) and `time` (drop date). Null input rows propagate to null output rows — the null sentinel bit pattern is not decoded as a bogus calendar value.
+Recognised temporal segments: `yyyy`, `mm`, `dd`, `hh`, `minute`, `ss`, `dow`, `doy`, plus `date` and `time`, which answer the whole `date` and the whole `time` of a `timestamp` (a `date` for `.date`, a `time` for `.time`; a `date` is its own `.date` and a `time` its own `.time`; a `.time` of a `date` and a `.date` of a `time` are type errors). Null input rows propagate to null output rows — the null sentinel bit pattern is not decoded as a bogus calendar value.
+
+Inside a query, the truncation units are dotted segments too: `ts.year`, `ts.quarter`, `ts.month`, `ts.week`, `ts.day`, `ts.hour` and `ts.second` floor to the start of the unit and keep the column's type (see [Calendar/Clock Truncation](functions.md#calendarclock-truncation)). At top level, `(trunc 'month d)` is the spelling.
 
 ### Reserved `.*` Namespace
 
@@ -416,7 +519,7 @@ User-defined functions are created with `fn`. Lambdas compile lazily to bytecode
 
 The VM supports trap frames for `try`/`raise` error handling, ensuring exceptions unwind cleanly through compiled code.
 
-A lambda made inside another function is a closure over the locals visible where it was made. A `fn` literal inside a compiled body is compiled once, as a template, when the enclosing function compiles; every closure made from it shares that bytecode and captures only the enclosing locals its body mentions (all of them when the body uses `eval` or `resolve`), so making a closure costs no compilation and its recursion depth does not shrink with the bindings in scope. Its captures are locals of its own body: a `let` of a captured name rebinds it for that call, a capture (or a parameter or `let`) named like a builtin or a special form is the callee, a parameter shadows a capture of its name, `self` inside a closure is the closure itself, and a caller's local of the same name never stands in for a capture. A `let` that has not run leaves its name unbound, in the body and in a closure made after it, so a read can find a visible interpreted caller's local, the global of that name, or raise a name error. Capture is lexical: a closure captures the bindings of the function it is written in, never a caller's locals. A closure body resolves the names it does not capture when it runs, so a global rebound after the closure was made is seen, and an ordinary local in an interpreted caller's frame can also be seen; a lambda made with nothing captured keeps the builtins it names as they were when it compiled. `eval` and `resolve` inside a compiled body see its locals and captures; their arguments run as part of the body. A lazy value is materialized when captured. A body nested deeper than 2048 levels (built at run time; parsed text stops at 1024) is not compiled and runs on the interpreter, whose own depth limit of 512 nested evaluations applies. A closure made by interpreted code (at the top level, by `eval`, or inside a special form the compiler hands to the tree walker) shares a template too, kept per literal and capture set in a per-thread table of 256 entries, so it is born compiled as well; one written inside a query stays on the tree walker and keeps the query's rule for quoted symbols.
+A lambda made inside another function is a closure over the locals visible where it was made. A `fn` literal inside a compiled body is compiled once, as a template, when the enclosing function compiles; every closure made from it shares that bytecode and captures only the enclosing locals its body mentions (all of them when the body uses `eval` or `resolve`), so making a closure costs no compilation and its recursion depth does not shrink with the bindings in scope. Its captures are locals of its own body: a `let` of a captured name rebinds it for that call, a capture (or a parameter or `let`) named like a builtin or a special form is the callee, a parameter shadows a capture of its name, `self` inside a closure is the closure itself, and a caller's local of the same name never stands in for a capture. A `let` that has not run leaves its name unbound, in the body and in a closure made after it, so a read can find a visible interpreted caller's local, the global of that name, or raise a name error. Capture is lexical: a closure captures the bindings of the function it is written in, never a caller's locals. A closure body resolves the names it does not capture when it runs, so a global rebound after the closure was made is seen, and an ordinary local in an interpreted caller's frame can also be seen; a lambda made with nothing captured keeps the builtins it names as they were when it compiled. `eval` and `resolve` inside a compiled body see its locals and captures; their arguments run as part of the body. A lazy value is materialized when captured. A body nested deeper than 2048 levels (built at run time; parsed text stops at 1024), or deeper than what is left of the running thread's stack, is not compiled and runs on the interpreter, whose own depth limit of 512 nested evaluations applies. Every nested evaluation, and every call a builtin such as `map` makes back into a function, also stops with a `limit` error once the running thread's stack is nearly used up, so recursion through a builtin, which no level count covers, ends in that error instead of a crash. A closure made by interpreted code (at the top level, by `eval`, or inside a special form the compiler hands to the tree walker) shares a template too, kept per literal and capture set in a per-thread table of 256 entries, so it is born compiled as well. An entry holds the source text its literal was read from, such as the function that contains it, never the text of a request that only ran that function, and it is dropped when the request that read the literal ends (a string evaluated by the API, a REPL line, a script file, an IPC message), unless a function still holds the literal; one written inside a query stays on the tree walker and keeps the query's rule for quoted symbols.
 
 ## Select & Update
 

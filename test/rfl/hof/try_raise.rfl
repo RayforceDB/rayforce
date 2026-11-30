@@ -22,23 +22,25 @@
 (try (neg null) (fn [e] -2)) -- -2
 ;; The error's code as a symbol and its message as a string: what the REPL
 ;; prints for it, "type: cannot add i64 and sym".
-(try (+ 1 'a) (fn [e] e)) -- (dict [code msg] (list 'type "cannot add i64 and sym"))
+(try (+ 1 'a) (fn [e] (take e 2))) -- (dict [code msg] (list 'type "cannot add i64 and sym"))
 (try (+ 1 'a) (fn [e] (type (at e 'code)))) -- 'sym
 (try (+ 1 'a) (fn [e] (format "%: %" (at e 'code) (at e 'msg)))) -- "type: cannot add i64 and sym"
 (try (1 2) (fn [e] e)) -- (dict [code msg] (list 'type "head is not callable, got i64"))
-((fn [] (try (1 2) (fn [e] e)))) -- (dict [code msg] (list 'type "head is not callable, got i64"))
+((fn [] (try (1 2) (fn [e] (take e 2))))) -- (dict [code msg] (list 'type "head is not callable, got i64"))
+;; Raised inside a function, the dict has `trace` too: where it was raised.
+((fn [] (try (1 2) (fn [e] (at e 'trace))))) -- (list (dict [file line col] (list "repl" 1 14)))
 (try (.db.splayed.get "/no-such-dir-try-raise/t/") (fn [e] (at e 'code))) -- 'io
 (try (.db.splayed.get "/no-such-dir-try-raise/t/") (fn [e] (> (count (at e 'msg)) 0))) -- true
 ;; A unary builtin handler gets the dict too.
 (try (+ 1 'a) type) -- 'DICT
 ;; The same inside a function (the compiled path), from the function's own
 ;; body or from a callee.
-((fn [x] (try (+ x 'a) (fn [e] e))) 1) -- (dict [code msg] (list 'type "cannot add i64 and sym"))
+((fn [x] (try (+ x 'a) (fn [e] (take e 2)))) 1) -- (dict [code msg] (list 'type "cannot add i64 and sym"))
 (set add_sym (fn [x] (+ x 'b)))
-((fn [x] (try (add_sym x) (fn [e] e))) 1) -- (dict [code msg] (list 'type "cannot add i64 and sym"))
+((fn [x] (try (add_sym x) (fn [e] (take e 2)))) 1) -- (dict [code msg] (list 'type "cannot add i64 and sym"))
 ((fn [] (try (.db.splayed.get "/no-such-dir-try-raise/t/") (fn [e] (at e 'code))))) -- 'io
 (set add2 (fn [a b] (+ a b)))
-((fn [] (try (add2 1 2 3) (fn [e] e)))) -- (dict [code msg] (list 'arity "expected 2 args, got 3"))
+((fn [] (try (add2 1 2 3) (fn [e] (take e 2))))) -- (dict [code msg] (list 'arity "expected 2 args, got 3"))
 (try (map (fn [x] (+ x 'a)) [1 2]) (fn [e] (at e 'code))) -- 'type
 ((fn [] (try (map (fn [x] (+ x 'a)) [1 2]) (fn [e] (at e 'msg))))) -- "cannot add i64 and sym"
 ;; A handler sees its own error, not one an earlier try caught.
@@ -51,14 +53,14 @@
 (try undefined_name_xyz (fn [e] 0)) -- 0
 (try undefined_name_xyz (fn [e] e)) -- (dict [code msg] (list 'name "'undefined_name_xyz' undefined"))
 ;; Compiled code gives the same message, for a name read as a value or called.
-((fn [] (try undefined_name_xyz (fn [e] e)))) -- (dict [code msg] (list 'name "'undefined_name_xyz' undefined"))
+((fn [] (try undefined_name_xyz (fn [e] (take e 2))))) -- (dict [code msg] (list 'name "'undefined_name_xyz' undefined"))
 (try (undefined_name_xyz 1) (fn [e] e)) -- (dict [code msg] (list 'name "'undefined_name_xyz' undefined"))
-((fn [] (try (undefined_name_xyz 1) (fn [e] e)))) -- (dict [code msg] (list 'name "'undefined_name_xyz' undefined"))
+((fn [] (try (undefined_name_xyz 1) (fn [e] (take e 2))))) -- (dict [code msg] (list 'name "'undefined_name_xyz' undefined"))
 ;; A dotted name, rooted in a global and in a local.
 (set try_d {a: 1})
 (try try_d.nope (fn [e] e)) -- (dict [code msg] (list 'name "'try_d.nope' undefined"))
-((fn [] (try try_d.nope (fn [e] e)))) -- (dict [code msg] (list 'name "'try_d.nope' undefined"))
-((fn [] (let try_l {a: 1}) (try try_l.nope (fn [e] e)))) -- (dict [code msg] (list 'name "'try_l.nope' undefined"))
+((fn [] (try try_d.nope (fn [e] (take e 2))))) -- (dict [code msg] (list 'name "'try_d.nope' undefined"))
+((fn [] (let try_l {a: 1}) (try try_l.nope (fn [e] (take e 2))))) -- (dict [code msg] (list 'name "'try_l.nope' undefined"))
 
 ;; ── handler expression itself fails → propagates that error ─────────────────
 (try (raise 1) no_such_fn) !- name

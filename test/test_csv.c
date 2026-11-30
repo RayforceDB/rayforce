@@ -1608,9 +1608,9 @@ static void csv_progress_probe_cb(const ray_progress_t* p, void* user) {
 }
 
 /* Cancellation must be observed while pool workers are inside the CSV row
- * loop, and cleanup must only inspect initialized strrefs.  Sparse escaped
- * fields exercise ownership cleanup without turning the fixture into an
- * allocation benchmark. */
+ * loop, and cleanup must free the escaped copies the workers kept (#1890).
+ * Sparse escaped fields exercise that cleanup without turning the fixture
+ * into an allocation benchmark. */
 static test_result_t test_csv_interrupt_mid_parse(void) {
     ray_heap_init();
     (void)ray_sym_init();
@@ -2469,6 +2469,445 @@ static test_result_t test_csv_splayed_cancel_symfile(void) {
     PASS();
 }
 
+/* Strict mode (#1885): every rule, for every column type, on the first row,
+ * a middle row and the last one, in a file the serial parse reads and one
+ * the parallel parse reads, with a header and without.  Each case swaps one
+ * line of a valid file for a bad one and expects the error to name its line
+ * and say why; the valid file itself must read. */
+typedef struct {
+    int8_t      type;
+    const char* good;
+    const char* not_type;    /* text that is not the type; NULL: any text is */
+    const char* range;       /* a value past the type's range, or NULL */
+    const char* nullv;       /* text that reads as the type's null, or NULL */
+    const char* precision;   /* digits past the type's precision, or NULL */
+    const char* underflow;   /* a non-zero text that stores as zero, and */
+    const char* underflow_neg; /* its negative, or NULL */
+} csv_strict_case_t;
+
+static const csv_strict_case_t csv_strict_cases[] = {
+    { RAY_BOOL,      "true", "yes", NULL, NULL, NULL, NULL, NULL },
+    { RAY_U8,        "7", "x", "300", NULL, NULL, NULL, NULL },
+    { RAY_I16,       "7", "x", "40000", "-32768", NULL, NULL, NULL },
+    { RAY_I32,       "7", "x", "3000000000", "-2147483648", NULL, NULL, NULL },
+    { RAY_I64,       "7", "x", "9223372036854775808", "-9223372036854775808", NULL, NULL, NULL },
+    { RAY_F32,       "1.5", "x", "1e39", NULL, NULL, "1e-50", "-1e-46" },
+    { RAY_F64,       "1.5", "x", "1e400", NULL, NULL, "1e-400", "-2e-324" },
+    { RAY_DATE,      "2024-01-02", "2024-13-01", NULL, NULL, NULL, NULL, NULL },
+    { RAY_TIME,      "10:00:00", "10:99:00", NULL, "-596:31:23.648", "10:00:00.1234", NULL, NULL },
+    { RAY_TIMESPAN,  "0D00:00:01", "1", "106752D00:00:00", "0Nn", "0D00:00:01.1234567891", NULL, NULL },
+    { RAY_TIMESTAMP, "2024-01-02T10:00:00", "noon", "9999-01-01T00:00:00",
+                     "1707-09-22T00:12:43.145224192", "2024-01-02T10:00:00.1234567891", NULL, NULL },
+    { RAY_SYM,       "s", NULL, NULL, NULL, NULL, NULL, NULL },
+    { RAY_STR,       "s", NULL, NULL, NULL, NULL, NULL, NULL },
+    { RAY_GUID,      "0a0b0c0d-0102-0304-0506-0708090a0b0c", "0a0b", NULL,
+                     "00000000-0000-0000-0000-000000000000", NULL, NULL, NULL },
+};
+
+/* Write `rows` rows "<i>,<good>" (after a "k,v" header when `header`), with
+ * row `bad_row` replaced by `bad` (no replacement when bad is NULL). */
+static bool csv_strict_write(const char* path, bool header, int rows,
+                             const char* good, int bad_row, const char* bad) {
+    FILE* f = fopen(path, "wb");
+    if (!f) return false;
+    if (header) fputs("k,v\n", f);
+    for (int i = 0; i < rows; i++) {
+        if (bad && i == bad_row) fprintf(f, "%s\n", bad);
+        else fprintf(f, "%d,%s\n", i, good);
+    }
+    return fclose(f) == 0;
+}
+
+static test_result_t test_csv_strict_matrix(void) {
+    ray_heap_init();
+    (void)ray_sym_init();
+    const char* path = TMP_CSV;
+    int64_t names[2] = { ray_sym_intern("k", 1), ray_sym_intern("v", 1) };
+    static const int sizes[2] = { 10, 8300 };   /* serial; parallel (> 8192 rows) */
+    char bad[160], want[256], err[512];
+    int checked = 0;
+    for (size_t t = 0; t < sizeof csv_strict_cases / sizeof csv_strict_cases[0]; t++) {
+        const csv_strict_case_t* tc = &csv_strict_cases[t];
+        int8_t types[2] = { RAY_I64, tc->type };
+        for (int hdr = 0; hdr < 2; hdr++) {
+            for (int z = 0; z < 2; z++) {
+                int rows = sizes[z];
+                ray_csv_opts_t opts = { .strict = true, .op = ".csv.read" };
+                /* the valid file reads */
+                TEST_ASSERT_TRUE(csv_strict_write(path, hdr, rows, tc->good, -1, NULL));
+                ray_t* ok = ray_read_csv_ex(path, ',', hdr, types, 2, hdr ? NULL : names, hdr ? 0 : 2, &opts);
+                if (!ok || RAY_IS_ERR(ok)) {
+                    snprintf(err, sizeof err, "type %d %s %d rows: the valid file fails: %s",
+                             tc->type, hdr ? "header" : "headerless", rows,
+                             ok ? ray_err_msg(ok) : "NULL");
+                    ray_error_free(ok);
+                    FAIL(strdup(err));
+                }
+                TEST_ASSERT_EQ_I(ray_table_nrows(ok), rows);
+                ray_release(ok);
+                /* each rule at each place */
+                for (int rule = 0; rule < 11; rule++) {
+                    const char* why = NULL;
+                    switch (rule) {
+                    case 0: if (!tc->not_type) continue;
+                            snprintf(bad, sizeof bad, "%%d,%s", tc->not_type);
+                            snprintf(want, sizeof want, "column v: \"%s\" is not ", tc->not_type); break;
+                    case 1: if (!tc->range) continue;
+                            snprintf(bad, sizeof bad, "%%d,%s", tc->range);
+                            snprintf(want, sizeof want, "column v: \"%s\" is out of range for ", tc->range); break;
+                    case 2: if (!tc->nullv) continue;
+                            snprintf(bad, sizeof bad, "%%d,%s", tc->nullv);
+                            snprintf(want, sizeof want, "column v: \"%s\" reads as a null ", tc->nullv); break;
+                    case 3: if (!tc->precision) continue;
+                            snprintf(bad, sizeof bad, "%%d,%s", tc->precision);
+                            snprintf(want, sizeof want, "column v: \"%s\" has more fraction digits", tc->precision); break;
+                    case 4: snprintf(bad, sizeof bad, "%%d");
+                            why = ": expected 2 cells, got 1"; break;
+                    case 5: snprintf(bad, sizeof bad, "%%d,%s,9", tc->good);
+                            why = ": expected 2 cells, got 3"; break;
+                    case 6: snprintf(bad, sizeof bad, "%%d,\"%s\"x", tc->good);
+                            why = ", column v: text after the closing quote"; break;
+                    case 7: snprintf(bad, sizeof bad, "%%d,\"%s", tc->good);
+                            why = ", column v: a quoted cell with no closing quote"; break;
+                    case 8: /* a lone CR ends the row (#1891): "junk" is the next, one cell */
+                            snprintf(bad, sizeof bad, "%%d,%s\rjunk", tc->good);
+                            why = ": expected 2 cells, got 1"; break;
+                    case 9: case 10: {
+                            const char* u = rule == 9 ? tc->underflow : tc->underflow_neg;
+                            if (!u) continue;
+                            snprintf(bad, sizeof bad, "%%d,%s", u);
+                            snprintf(want, sizeof want, "column v: \"%s\" underflows to zero for ", u); break;
+                    }
+                    }
+                    if (why) snprintf(want, sizeof want, "%s", why + (why[0] == ',' ? 2 : 0));
+                    int places[3] = { 0, rows / 2, rows - 1 };
+                    for (int pl = 0; pl < 3; pl++) {
+                        int r = places[pl];
+                        char line[200];
+                        snprintf(line, sizeof line, bad, r);
+                        TEST_ASSERT_TRUE(csv_strict_write(path, hdr, rows, tc->good, r, line));
+                        ray_t* res = ray_read_csv_ex(path, ',', hdr, types, 2,
+                                                     hdr ? NULL : names, hdr ? 0 : 2, &opts);
+                        char head[128];
+                        snprintf(head, sizeof head, ".csv.read \"%s\": line %d", path,
+                                 r + 1 + hdr + (rule == 8));
+                        const char* msg = res && RAY_IS_ERR(res) ? ray_err_msg(res) : NULL;
+                        bool good = msg && strcmp(ray_err_code(res), "parse") == 0 &&
+                                    strncmp(msg, head, strlen(head)) == 0 && strstr(msg, want);
+                        if (!good) {
+                            snprintf(err, sizeof err, "type %d %s %d rows, rule %d at row %d: got %s; want \"%s\" ... \"%s\"",
+                                     tc->type, hdr ? "header" : "headerless", rows, rule, r,
+                                     msg ? msg : "no error", head, want);
+                            if (res && RAY_IS_ERR(res)) ray_error_free(res); else if (res) ray_release(res);
+                            FAIL(strdup(err));
+                        }
+                        ray_error_free(res);
+                        checked++;
+                    }
+                }
+            }
+        }
+    }
+    unlink(path);
+    ray_sym_destroy();
+    ray_heap_destroy();
+    TEST_ASSERT_EQ_I(checked, 1248);
+    PASS();
+}
+
+/* A failed allocation of a block for escaped text cells (#1894) fails the
+ * load with oom, freeing what it kept, in every route: the serial and the
+ * parallel parse, lenient and strict, and the splayed and parted imports.
+ * Each shape is run once to count its block allocations, then once with
+ * each of them failing in turn; after each run no block is live. */
+static void csv_escoom_write(const char* path, int rows) {
+    FILE* f = fopen(path, "wb");
+    if (!f) return;
+    fputs("id,note\n", f);
+    for (int i = 0; i < rows; i++) {
+        if (i == 3 || i == rows / 2 || i == rows - 1) {
+            /* a cell too big for the rest of a block: a block of its own */
+            fprintf(f, "%d,\"", i);
+            for (int k = 0; k < 350000; k++) fputs("ab", f);
+            fputs("\"\"\"\n", f);
+        } else {
+            fprintf(f, "%d,\"n,%d\"\"x\"\n", i, i);
+        }
+    }
+    fclose(f);
+}
+
+/* shape: 0 read, 1 splayed, 2 parted; returns the error code (NULL: ok) */
+static const char* csv_escoom_run(int shape, bool strict, const char* path,
+                                  const char* dir, char* code, size_t code_sz) {
+    int8_t types[2] = { RAY_I64, RAY_STR };
+    ray_csv_opts_t opts = { .strict = strict, .op = ".csv.read" };
+    if (shape == 0) {
+        ray_t* r = ray_read_csv_ex(path, ',', true, types, 2, NULL, 0, &opts);
+        if (r && !RAY_IS_ERR(r)) { ray_release(r); return NULL; }
+        snprintf(code, code_sz, "%s", r ? ray_err_code(r) : "null");
+        ray_error_free(r);
+        return code;
+    }
+    char rm[400];
+    snprintf(rm, sizeof rm, "rm -rf '%s' '%s.csv-partial'", dir, dir);
+    if (system(rm) != 0) { snprintf(code, code_sz, "rm"); return code; }
+    ray_err_t e = shape == 1
+        ? ray_csv_save_splayed_ex(path, ',', true, types, 2, NULL, 0, dir, 6000,
+                                  RAY_COMPRESS_ABSENT, &opts)
+        : ray_csv_save_parted_ex(path, ',', true, types, 2, NULL, 0, dir, "t", 6000,
+                                 RAY_COMPRESS_ABSENT, &opts);
+    if (opts.err) ray_error_free(opts.err);
+    if (system(rm) != 0) { snprintf(code, code_sz, "rm"); return code; }
+    if (e == RAY_OK) return NULL;
+    snprintf(code, code_sz, "%s", ray_err_code_str(e));
+    return code;
+}
+
+static test_result_t test_csv_escaped_alloc_fail(void) {
+    ray_heap_init();
+    (void)ray_sym_init();
+    char path[96], dir[96], code[32], msg[256];
+    snprintf(path, sizeof path, "/tmp/rayforce_escoom_%d.csv", (int)getpid());
+    snprintf(dir, sizeof dir, "/tmp/rayforce_escoom_%d", (int)getpid());
+    static const int sizes[2] = { 50, 20000 };          /* serial; parallel */
+    int failed = 0;
+    for (int z = 0; z < 2; z++) {
+        csv_escoom_write(path, sizes[z]);
+        for (int shape = 0; shape < 3; shape++) {
+            for (int strict = 0; strict < 2; strict++) {
+                /* armed past them: count the blocks, and a warm-up for the
+                 * heap and the symbol table */
+                ray_csv_esc_fail_for_test(INT64_MAX);
+                const char* rc = csv_escoom_run(shape, strict, path, dir, code, sizeof code);
+                int64_t total = ray_csv_esc_allocs_for_test();
+                ray_csv_esc_fail_for_test(0);
+                if (rc) { snprintf(msg, sizeof msg, "rows %d shape %d strict %d: unarmed run failed: %s", sizes[z], shape, strict, rc); FAIL(strdup(msg)); }
+                if (total < 3) { snprintf(msg, sizeof msg, "rows %d shape %d: %lld blocks", sizes[z], shape, (long long)total); FAIL(strdup(msg)); }
+                if (ray_csv_esc_live_for_test() != 0) {
+                    snprintf(msg, sizeof msg, "rows %d shape %d strict %d: %lld blocks live after a success",
+                             sizes[z], shape, strict, (long long)ray_csv_esc_live_for_test());
+                    FAIL(strdup(msg));
+                }
+                for (int64_t n = 1; n <= total; n++) {
+                    ray_csv_esc_fail_for_test(n);
+                    rc = csv_escoom_run(shape, strict, path, dir, code, sizeof code);
+                    ray_csv_esc_fail_for_test(0);
+                    if (!rc || strcmp(rc, "oom") != 0) {
+                        snprintf(msg, sizeof msg, "rows %d shape %d strict %d, block %lld of %lld fails: %s, not oom",
+                                 sizes[z], shape, strict, (long long)n, (long long)total, rc ? rc : "success");
+                        FAIL(strdup(msg));
+                    }
+                    /* every block kept is freed: the blocks are mapped pages,
+                     * which the leak checker does not see, so they are counted */
+                    int64_t live = ray_csv_esc_live_for_test();
+                    if (live != 0) {
+                        snprintf(msg, sizeof msg, "rows %d shape %d strict %d, block %lld of %lld fails: %lld blocks live",
+                                 sizes[z], shape, strict, (long long)n, (long long)total, (long long)live);
+                        FAIL(strdup(msg));
+                    }
+                    failed++;
+                }
+            }
+        }
+    }
+    unlink(path);
+    ray_sym_destroy();
+    ray_heap_destroy();
+    TEST_ASSERT_TRUE(failed > 30);
+    PASS();
+}
+
+/* The strict error's line counts line ends as the reader splits rows (#1895
+ * review): every pair and triple of LF, CRLF, CR and LFCR placed back to
+ * back between a valid row and a bad one, in a one-column file where each
+ * empty line is a row, so the bad row's line is the number of rows the
+ * lenient reader finds; with quotes in the file and without. */
+static test_result_t test_csv_strict_line_ends(void) {
+    ray_heap_init();
+    (void)ray_sym_init();
+    static const char* const ends[4] = { "\n", "\r\n", "\r", "\n\r" };
+    const char* path = TMP_CSV;
+    int64_t name = ray_sym_intern("v", 1);
+    int8_t i64[1] = { RAY_I64 }, str[1] = { RAY_STR };
+    char msg[512];
+    int checked = 0;
+    for (int k = 2; k <= 3; k++) {
+        int combos = k == 2 ? 16 : 64;
+        for (int c = 0; c < combos; c++) {
+            for (int quoted = 0; quoted < 2; quoted++) {
+                char text[64];
+                int o = snprintf(text, sizeof text, "%s", quoted ? "\"1\"" : "1");
+                for (int j = 0, x = c; j < k; j++, x /= 4)
+                    o += snprintf(text + o, sizeof text - (size_t)o, "%s", ends[x % 4]);
+                snprintf(text + o, sizeof text - (size_t)o, "x");
+                FILE* f = fopen(path, "wb");
+                TEST_ASSERT_TRUE(f != NULL);
+                fputs(text, f);
+                fclose(f);
+                ray_t* lenient = ray_read_csv_ex(path, ',', false, str, 1, &name, 1, NULL);
+                TEST_ASSERT_TRUE(lenient && !RAY_IS_ERR(lenient));
+                int64_t rows = ray_table_nrows(lenient);
+                ray_release(lenient);
+                ray_csv_opts_t opts = { .strict = true, .op = ".csv.read" };
+                ray_t* res = ray_read_csv_ex(path, ',', false, i64, 1, &name, 1, &opts);
+                char want[160];
+                snprintf(want, sizeof want, ".csv.read \"%s\": line %lld, column v: \"x\"",
+                         path, (long long)rows);
+                const char* got = res && RAY_IS_ERR(res) ? ray_err_msg(res) : "no error";
+                if (strncmp(got, want, strlen(want)) != 0) {
+                    char shown[128]; size_t so = 0;
+                    for (const char* q = text; *q && so + 4 < sizeof shown; q++)
+                        so += (size_t)snprintf(shown + so, sizeof shown - so, *q == '\n' ? "\\n" : *q == '\r' ? "\\r" : "%c", *q);
+                    snprintf(msg, sizeof msg, "%s: got %s; want %s", shown, got, want);
+                    if (res && RAY_IS_ERR(res)) ray_error_free(res); else if (res) ray_release(res);
+                    FAIL(strdup(msg));
+                }
+                ray_error_free(res);
+                checked++;
+            }
+        }
+    }
+    unlink(path);
+    ray_sym_destroy();
+    ray_heap_destroy();
+    TEST_ASSERT_EQ_I(checked, 160);
+    PASS();
+}
+
+/* Line ends against a reference written from the rule (#1895): "line ends
+ * are read greedily left to right, a CRLF or an LFCR whenever the byte at
+ * the position starts one, else the one byte".  Files of cells (digits,
+ * quoted digits, quoted text holding line ends) between runs of 1 to 4
+ * line-end bytes, every such run among them; read as one STR column, rows
+ * and cells must be the reference's, and a malformed last row must be
+ * reported at the reference's line.  Small files take the serial scan,
+ * larger ones the parallel one, whose 64-byte test chunks then split runs. */
+static size_t le_ref_len(const char* t, size_t i, size_t n) {
+    return (i + 1 < n && (t[i + 1] == '\n' || t[i + 1] == '\r') && t[i + 1] != t[i]) ? 2 : 1;
+}
+
+static uint32_t le_rand(uint32_t* s) { *s = *s * 1664525u + 1013904223u; return *s >> 8; }
+
+static test_result_t test_csv_line_end_reference(void) {
+    ray_heap_init();
+    (void)ray_sym_init();
+    const char* path = TMP_CSV;
+    int64_t name = ray_sym_intern("v", 1);
+    int8_t str[1] = { RAY_STR };
+    size_t cap = 1 << 20;
+    char* t = (char*)malloc(cap);
+    size_t* rs = (size_t*)malloc(sizeof(size_t) * 200000);
+    size_t* re = (size_t*)malloc(sizeof(size_t) * 200000);
+    char msg[512];
+    TEST_ASSERT_TRUE(t && rs && re);
+    int checked = 0;
+    /* big 0: serial; 1: parallel; 2: parallel with long runs (up to 3000
+     * bytes, alternating, of one byte, or random), so that several chunk
+     * boundaries fall inside one run */
+    for (int big = 0; big < 3; big++) {
+        for (int seed = 1; seed <= 20; seed++) {
+            for (int strict = 0; strict < 2; strict++) {
+                uint32_t st = (uint32_t)(seed * 7919 + big * 104729 + strict);
+                int rows = big == 2 ? 120 : big ? 3000 : 60;
+                size_t n = 0;
+                for (int r = 0; r < rows; r++) {
+                    uint32_t k = le_rand(&st) % 6;
+                    if (k < 3) n += (size_t)snprintf(t + n, cap - n, "%u", le_rand(&st) % 100000);
+                    else if (k < 5) n += (size_t)snprintf(t + n, cap - n, "\"%u\"", le_rand(&st) % 1000);
+                    else {                       /* quoted text with line ends in it */
+                        t[n++] = '"'; t[n++] = 'q';
+                        for (uint32_t j = 1 + le_rand(&st) % 4; j > 0; j--) t[n++] = (le_rand(&st) & 1) ? '\n' : '\r';
+                        t[n++] = 'q'; t[n++] = '"';
+                    }
+                    /* the run after the cell: each of the 30 runs of 1-4 bytes
+                     * in turn, then random ones */
+                    if (big == 2 && le_rand(&st) % 3 == 0) {
+                        uint32_t len = 1 + le_rand(&st) % 3000, kind = le_rand(&st) % 3;
+                        char first = (le_rand(&st) & 1) ? '\r' : '\n';
+                        for (uint32_t j = 0; j < len; j++)
+                            t[n++] = kind == 0 ? ((j & 1) ? (first == '\r' ? '\n' : '\r') : first)
+                                   : kind == 1 ? first
+                                   : ((le_rand(&st) & 1) ? '\r' : '\n');
+                        continue;
+                    }
+                    uint32_t len, bits;
+                    if (r < 30) { len = r < 2 ? 1 : r < 6 ? 2 : r < 14 ? 3 : 4;
+                                  bits = (uint32_t)(r - (len == 1 ? 0 : len == 2 ? 2 : len == 3 ? 6 : 14)); }
+                    else        { len = 1 + le_rand(&st) % 4; bits = le_rand(&st); }
+                    for (uint32_t j = 0; j < len; j++) t[n++] = ((bits >> j) & 1) ? '\r' : '\n';
+                }
+                size_t bad_at = n;
+                if (strict) n += (size_t)snprintf(t + n, cap - n, "\"x\"y");
+                else        n += (size_t)snprintf(t + n, cap - n, "%u", 7u);
+                /* the reference: rows, and the line of the last row */
+                size_t nr = 0, i = 0, start = 0;
+                bool inq = false;
+                while (i < n) {
+                    char c = t[i];
+                    if (c == '"') { inq = !inq; i++; }
+                    else if (!inq && (c == '\n' || c == '\r')) {
+                        rs[nr] = start; re[nr] = i; nr++;
+                        i += le_ref_len(t, i, n);
+                        start = i;
+                    } else i++;
+                }
+                if (start < n) { rs[nr] = start; re[nr] = n; nr++; }
+                int64_t line = 1;
+                for (size_t q = 0; q < bad_at; ) {
+                    if (t[q] == '\n' || t[q] == '\r') { line++; q += le_ref_len(t, q, n); } else q++;
+                }
+                FILE* f = fopen(path, "wb");
+                TEST_ASSERT_TRUE(f != NULL);
+                fwrite(t, 1, n, f);
+                fclose(f);
+                if (!strict) {
+                    ray_t* tb = ray_read_csv_ex(path, ',', false, str, 1, &name, 1, NULL);
+                    TEST_ASSERT_TRUE(tb && !RAY_IS_ERR(tb));
+                    bool same = ray_table_nrows(tb) == (int64_t)nr;
+                    ray_t* col = ray_table_get_col_idx(tb, 0);
+                    for (size_t r = 0; same && r < nr; r++) {
+                        const char* a = t + rs[r]; size_t al = re[r] - rs[r];
+                        if (al >= 2 && a[0] == '"' && a[al - 1] == '"') { a++; al -= 2; }
+                        size_t bl = 0;
+                        const char* b = ray_str_vec_get(col, (int64_t)r, &bl);
+                        same = bl == al && (al == 0 || memcmp(a, b, al) == 0);
+                        if (!same) {
+                            snprintf(msg, sizeof msg, "%s seed %d: row %zu differs from the reference (%zu rows)",
+                                     big == 2 ? "long runs" : big ? "parallel" : "serial", seed, r, nr);
+                        }
+                    }
+                    if (ray_table_nrows(tb) != (int64_t)nr)
+                        snprintf(msg, sizeof msg, "%s seed %d: %lld rows, reference %zu",
+                                 big == 2 ? "long runs" : big ? "parallel" : "serial", seed, (long long)ray_table_nrows(tb), nr);
+                    ray_release(tb);
+                    if (!same) FAIL(strdup(msg));
+                } else {
+                    ray_csv_opts_t opts = { .strict = true, .op = ".csv.read" };
+                    ray_t* res = ray_read_csv_ex(path, ',', false, str, 1, &name, 1, &opts);
+                    char want[160];
+                    snprintf(want, sizeof want, ".csv.read \"%s\": line %lld, column v: text after the closing quote",
+                             path, (long long)line);
+                    const char* got = res && RAY_IS_ERR(res) ? ray_err_msg(res) : "no error";
+                    if (strcmp(got, want) != 0) {
+                        snprintf(msg, sizeof msg, "%s seed %d: got %s; want %s", big == 2 ? "long runs" : big ? "parallel" : "serial", seed, got, want);
+                        if (res && RAY_IS_ERR(res)) ray_error_free(res); else if (res) ray_release(res);
+                        FAIL(strdup(msg));
+                    }
+                    ray_error_free(res);
+                }
+                checked++;
+            }
+        }
+    }
+    free(t); free(rs); free(re);
+    unlink(path);
+    ray_sym_destroy();
+    ray_heap_destroy();
+    TEST_ASSERT_EQ_I(checked, 120);
+    PASS();
+}
+
 const test_entry_t csv_entries[] = {
     { "csv/splayed_cancel", test_csv_splayed_cancel, NULL, NULL },
     { "csv/splayed_cancel_hash", test_csv_splayed_cancel_hash, NULL, NULL },
@@ -2536,5 +2975,9 @@ const test_entry_t csv_entries[] = {
     { "csv/scan_boundary_matrix", test_csv_scan_boundary_matrix,            NULL, NULL },
     { "csv/sym_id_order",         test_csv_sym_id_order,                    NULL, NULL },
     { "csv/streaming_infers_like_read", test_csv_streaming_infers_like_read, NULL, NULL },
+    { "csv/strict_matrix",        test_csv_strict_matrix,                   NULL, NULL },
+    { "csv/escaped_alloc_fail",   test_csv_escaped_alloc_fail,              NULL, NULL },
+    { "csv/strict_line_ends",     test_csv_strict_line_ends,                NULL, NULL },
+    { "csv/line_end_reference",   test_csv_line_end_reference,              NULL, NULL },
     { NULL, NULL, NULL, NULL },
 };

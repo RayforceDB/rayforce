@@ -1997,6 +1997,67 @@ static test_result_t test_str_vec_guards(void) {
 
 /* ---- str_vec_insert_at: middle + boundaries ---------------------------- */
 
+/* ray_str_vec_insert_at is a growing write (#1942): on success it takes the
+ * caller's vector, so the caller releases the answer, not the input; on a
+ * failure the vector is untouched, the caller's, and the _take form releases
+ * it.  It used to borrow the vector: `v = ray_str_vec_insert_at(v, ...)`
+ * leaked the old one, and a caller that released v itself afterwards is now
+ * a stale release.  The heap trace balances on every path. */
+static test_result_t test_str_vec_insert_at_takes(void) {
+    ray_heap_gc();
+    TEST_ASSERT_TRUE(ray_mem_trace_begin());
+    ray_t* v = ray_vec_new(RAY_STR, 2);
+    v = ray_str_vec_append_take(v, "aa", 2);
+    v = ray_str_vec_append_take(v, "a pooled string past twelve bytes", 33);
+    TEST_ASSERT_FALSE(RAY_IS_ERR(v));
+
+    /* success on an unshared vector: v taken, the answer owned */
+    ray_t* r = ray_str_vec_insert_at(v, 1, "mid", 3);
+    TEST_ASSERT_FALSE(RAY_IS_ERR(r));
+    TEST_ASSERT_EQ_I(r->len, 3);
+    v = r;                                      /* nothing else to release */
+
+    /* success on a shared vector: the other holder keeps its vector */
+    ray_t* keep = v; ray_retain(keep);
+    r = ray_str_vec_insert_at(v, 0, "front", 5);
+    TEST_ASSERT_FALSE(RAY_IS_ERR(r));
+    TEST_ASSERT_TRUE(r != keep);
+    TEST_ASSERT_EQ_I(keep->rc, 1);              /* the reference v gave up */
+    TEST_ASSERT_EQ_I(keep->len, 3);
+    TEST_ASSERT_EQ_I(r->len, 4);
+    size_t l = 0;
+    TEST_ASSERT_MEM_EQ(5, ray_str_vec_get(r, 0, &l), "front");
+    ray_release(keep);
+    v = r;
+
+    /* a failure on an unshared vector: v untouched, still the caller's */
+    ray_t* e = ray_str_vec_insert_at(v, 99, "x", 1);
+    TEST_ASSERT_TRUE(RAY_IS_ERR(e));
+    ray_error_free(e);
+    TEST_ASSERT_EQ_I(v->rc, 1);
+    TEST_ASSERT_EQ_I(v->len, 4);
+
+    /* a failure on a shared vector: both references as they were */
+    ray_retain(v);
+    e = ray_str_vec_insert_at(v, -1, "x", 1);
+    TEST_ASSERT_TRUE(RAY_IS_ERR(e));
+    ray_error_free(e);
+    TEST_ASSERT_EQ_I(v->rc, 2);
+    ray_release(v);
+
+    /* the _take form releases the input on a failure */
+    ray_retain(v);                              /* watch it */
+    e = ray_str_vec_insert_at_take(v, 99, "x", 1);
+    TEST_ASSERT_TRUE(RAY_IS_ERR(e));
+    ray_error_free(e);
+    TEST_ASSERT_EQ_I(v->rc, 1);                 /* the take's reference went */
+    ray_release(v);
+    ray_heap_gc();
+    ray_mem_trace_t tr; ray_mem_trace_end(&tr);
+    TEST_ASSERT_EQ_I(tr.net_bytes, 0);
+    PASS();
+}
+
 static test_result_t test_str_vec_insert_at_paths(void) {
     ray_t* v = ray_vec_new(RAY_STR, 3);
     v = ray_str_vec_append(v, "aa", 2);
@@ -3164,6 +3225,18 @@ static test_result_t test_vec_grow_slice_sym_widths(void) {
     PASS();
 }
 
+/* `v` (unsliced, no longer sorted) carries a complete hash index over its
+ * n rows {1, 2, 9} in some order, found through the index. */
+static bool grow_hash_extended(ray_t* v, int64_t n) {
+    if ((v->attrs & (RAY_ATTR_SLICE | RAY_ATTR_SORTED)) || ray_index_kind(v) != RAY_IDX_HASH ||
+        ray_index_payload(v->index)->built_for_len != n)
+        return false;
+    const int64_t* d = (const int64_t*)ray_data(v);
+    for (int64_t i = 0; i < n; i++)
+        if (ray_index_find_row(v, d[i]) != i) return false;
+    return ray_index_find_row(v, 7) == -1;
+}
+
 /* Header-reuse equivalence, not a guarantee about arena payload lifetimes. */
 static test_result_t test_vec_grow_ordinary_cow_modes(void) {
     bool saved_sync = ray_rc_sync;
@@ -3190,8 +3263,11 @@ static test_result_t test_vec_grow_ordinary_cow_modes(void) {
         /* len2 fits the original and copied block with one added cell, so a
          * successful shared COW cannot be followed by a second growth failure. */
         bool wrote = ok && grow_slice_owned(&v, op, 1, &extra, 1);
+        /* An append keeps the hash, extended over the new key (a shared one
+         * copied first); an insertion in the middle drops it.  Either way
+         * the sorted marker goes. */
         ok = wrote && grow_slice_values(v, op == 2 ? inserted : appended, 3) &&
-            set_slice_plain(v) && v->rc == 1 &&
+            (op == 2 ? set_slice_plain(v) : grow_hash_extended(v, 3)) && v->rc == 1 &&
             ((uintptr_t)v == old_address) == !shared;
         if (alias) ok = ok && alias->rc == 1 && grow_slice_values(alias, raw, 2) &&
             alias->attrs == attrs && (uintptr_t)alias->index == index_address;
@@ -3206,7 +3282,161 @@ static test_result_t test_vec_grow_ordinary_cow_modes(void) {
     PASS();
 }
 
+static test_result_t test_cast_unflagged_i32_temporal(void) {
+    if (ray_sym_init() != RAY_OK) FAIL("symbol setup");
+    ray_t* src = ray_vec_new(RAY_I32, 2);
+    bool ok = src && !RAY_IS_ERR(src);
+    if (ok) {
+        src->len = 2;
+        int32_t* data = ray_data(src);
+        data[0] = INT32_MIN;
+        data[1] = 5;
+        ok = !(src->attrs & RAY_ATTR_HAS_NULLS) && !ray_vec_is_null(src, 0);
+        const char* names[] = { "DATE", "TIME" };
+        const int8_t types[] = { RAY_DATE, RAY_TIME };
+        for (int i = 0; i < 2; i++) {
+            ray_t* sym = ray_sym(ray_sym_intern(names[i], 4));
+            ray_t* dst = ray_cast_fn(sym, src);
+            ok = ok && dst && !RAY_IS_ERR(dst) && dst->type == types[i] && dst->len == 2 &&
+                 (dst->attrs & RAY_ATTR_HAS_NULLS) && ray_vec_is_null(dst, 0) &&
+                 !ray_vec_is_null(dst, 1) && ((const int32_t*)ray_data(dst))[1] == 5 &&
+                 !(src->attrs & RAY_ATTR_HAS_NULLS);
+            ray_release(dst);
+            ray_release(sym);
+        }
+    }
+    ray_release(src);
+    ray_sym_destroy();
+    TEST_ASSERT_TRUE(ok);
+    PASS();
+}
+
+#ifdef DEBUG
+#include "lang/eval.h"
+#include "lang/parse.h"
+#include "core/runtime.h"
+
+/* The concat of every operand shape (each vector type, a vector and a
+ * list, two lists, mixed vectors, an atom and a vector, two atoms, tables,
+ * dicts, strings) with the nth allocation of the parsed call failing, for
+ * every n it reaches.  Each run answers the unfailed answer or `oom`,
+ * keeping nothing either way: a failed copy answered C NULL, which the
+ * evaluator took for a value. */
+static void vec_rt_setup(void) { ray_runtime_create(0, NULL); }
+static void vec_rt_teardown(void) { ray_runtime_destroy(__RUNTIME); }
+
+static test_result_t test_vec_concat_alloc_fail(void) {
+    ray_t* u = ray_eval_str("(set U9 (guid 2))");
+    TEST_ASSERT(u && !RAY_IS_ERR(u), "setup");
+    ray_release(u);
+    u = ray_eval_str("(set M9 (table [d t v] (list [2024.01.01 2024.01.02] [10:00:00.000 11:00:00.000] [1 9])))");
+    TEST_ASSERT(u && !RAY_IS_ERR(u), "setup");
+    ray_release(u);
+    static const char* const qs[] = {
+        "(concat (til 100) (til 50))",
+        "(concat (as 'F64 (til 30)) [1.5 2.5])",
+        "(concat U9 U9)",
+        "(concat ['a 'b] ['c])",
+        "(concat [\"abcdefghijklmnopq\" \"x\"] [\"bcdefghijklmnopqr\"])",
+        "(concat [true false] [true])",
+        "(concat [2024.01.01] [2024.01.02 2024.01.03])",
+        "(concat (til 3) (list \"a\" 'b))",
+        "(concat (list 1 \"a\") (til 2))",
+        "(concat (list 1 \"a\") (list 'b))",
+        "(concat (til 3) [1.5 2.5])",
+        "(concat 7 (til 5))",
+        "(concat (til 5) 7)",
+        "(concat 1 2)",
+        "(concat (table [a b] (list (til 3) [1.5 2.5 3.5])) (table [a b] (list (til 2) [4.5 5.5])))",
+        "(concat {a: 1} {b: 2})",
+        "(concat (dict [1.5] [1]) (dict [2.5] [2]))",
+        "(concat 1 (list 2 \"a\"))",
+        "(concat (list 2 \"a\") 1)",
+        "(concat 1 \"a\")",
+        "(concat \"ab\" \"cd\")",
+        "(concat [\"ab\" \"cd\"] \"ef\")",
+        "(raze (list (til 3) (list 1 \"a\") [1.5 2.5]))",
+        "(raze (list (til 3) (til 4)))",
+        "(raze (list (list 1 \"a\") (til 3) [1.5 2.5] (til 2)))",   /* a list's tail of vectors */
+        "(dict [1 2] [3 4])",
+        "(as 'STR [1 2 3])",
+        "(as 'F64 [1 2 3])",
+        /* an if whose arms mix two temporal types is refused, as the
+         * planner refuses it: never boxed cells (rw_if_mix_err) */
+        "(select {s: (count (enlist (if (> v 5) d t))) from: M9})",
+        "(split (til 6) [0 2])",                  /* a vector cut by positions */
+        "(split (list 1 \"a\" 2 3) (as 'I32 [0 2]))",   /* a list cut by I32 positions */
+    };
+    for (size_t q = 0; q < sizeof qs / sizeof *qs; q++) {
+        /* the reference: an answer, or an error whose code a run gives too */
+        ray_t* ref = ray_eval_str(qs[q]);
+        TEST_ASSERT(ref != NULL, "reference");
+        char ref_err[32] = "";
+        if (RAY_IS_ERR(ref)) {
+            snprintf(ref_err, sizeof ref_err, "%s", ray_err_code(ref));
+            ray_error_free(ref);
+            ray_clear_error_trace();
+            ref = ray_str("", 0);
+        }
+        ray_t* rf = ray_fmt(ref, 1);
+        ray_release(ref);
+        TEST_ASSERT(rf && !RAY_IS_ERR(rf), "fmt");
+        ray_t* parsed = ray_parse(qs[q]);
+        TEST_ASSERT(parsed && !RAY_IS_ERR(parsed), "parse");
+        int ooms = 0;
+        for (int64_t n = 1; n <= 20000; n++) {
+            ray_heap_gc();
+            TEST_ASSERT_TRUE(ray_mem_trace_begin());
+            ray_clear_error_trace();
+            ray_raise_clear();
+            ray_alloc_fail_set_for_test(n, 1);
+            ray_t* got = ray_eval(parsed);
+            ray_eval_request_end();
+            if (got && !RAY_IS_ERR(got) && ray_is_lazy(got)) got = ray_lazy_materialize(got);
+            bool fired = ray_alloc_fail_armed_for_test() == 0;
+            ray_alloc_fail_set_for_test(0, 0);
+            ray_clear_error_trace();
+            bool ok;
+            if (got && RAY_IS_ERR(got)) {
+                bool oom = strcmp(ray_err_code(got), "oom") == 0;
+                ok = oom || (ref_err[0] && strcmp(ray_err_code(got), ref_err) == 0);
+                if (!ok) fprintf(stderr, "  %s, allocation %lld fails: %s, not oom\n", qs[q], (long long)n, ray_err_code(got));
+                ray_error_free(got);
+                if (oom) ooms++;
+            } else if (ref_err[0]) {
+                ok = false;
+                fprintf(stderr, "  %s, allocation %lld fails: an answer, not %s\n", qs[q], (long long)n, ref_err);
+                if (got) ray_release(got);
+            } else {
+                ray_t* gf = got ? ray_fmt(got, 1) : NULL;
+                ok = gf && !RAY_IS_ERR(gf) && ray_str_len(gf) == ray_str_len(rf) &&
+                     memcmp(ray_str_ptr(gf), ray_str_ptr(rf), ray_str_len(rf)) == 0;
+                if (!ok) fprintf(stderr, "  %s, allocation %lld fails: %s\n", qs[q], (long long)n, got ? "an answer, not the reference" : "C NULL");
+                if (gf && RAY_IS_ERR(gf)) ray_error_free(gf); else if (gf) ray_release(gf);
+                if (got) ray_release(got);
+            }
+            ray_heap_gc();
+            ray_mem_trace_t tr;
+            ray_mem_trace_end(&tr);
+            if (ok && tr.net_bytes != 0) {
+                fprintf(stderr, "  %s, allocation %lld fails: %lld bytes kept\n", qs[q], (long long)n, (long long)tr.net_bytes);
+                ok = false;
+            }
+            if (!ok) { ray_release(rf); ray_release(parsed); FAIL("a failed allocation in concat answered other than the answer or oom keeping nothing"); }
+            if (!fired) break;
+        }
+        ray_release(rf);
+        ray_release(parsed);
+        TEST_ASSERT_FMT(ooms > 0, "%s: no allocation failure answered oom", qs[q]);
+    }
+    ray_t* z = ray_eval_str("(do (set U9 0) (set M9 0))");
+    if (z && !RAY_IS_ERR(z)) ray_release(z);
+    PASS();
+}
+#endif
+
 const test_entry_t vec_entries[] = {
+    { "vec/cast_unflagged_i32_temporal", test_cast_unflagged_i32_temporal, vec_setup, vec_teardown },
     { "vec/grow_ordinary_cow_modes", test_vec_grow_ordinary_cow_modes, vec_setup, vec_teardown },
     { "vec/grow_slice_isolation", test_vec_grow_slice_isolation, vec_setup, vec_teardown },
     { "vec/grow_slice_backing_source", test_vec_grow_slice_backing_source, vec_setup, vec_teardown },
@@ -3286,6 +3516,7 @@ const test_entry_t vec_entries[] = {
     { "vec/str_set_paths", test_str_vec_set_paths, vec_setup, vec_teardown },
     { "vec/str_guards", test_str_vec_guards, vec_setup, vec_teardown },
     { "vec/str_insert_at_paths", test_str_vec_insert_at_paths, vec_setup, vec_teardown },
+    { "vec/str_insert_at_takes", test_str_vec_insert_at_takes, vec_setup, vec_teardown },
     { "vec/str_compact_paths", test_str_vec_compact_paths, vec_setup, vec_teardown },
     { "vec/str_compact_all_dead", test_str_vec_compact_all_dead, vec_setup, vec_teardown },
     { "vec/copy_nulls_paths", test_vec_copy_nulls_paths, vec_setup, vec_teardown },
@@ -3298,6 +3529,9 @@ const test_entry_t vec_entries[] = {
     { "vec/from_raw_sym", test_vec_from_raw_sym, vec_setup, vec_teardown },
     { "vec/from_raw_sentinel_nulls", test_vec_from_raw_sentinel_nulls, vec_setup, vec_teardown },
     { "vec/slice_guards", test_vec_slice_guards, vec_setup, vec_teardown },
+#ifdef DEBUG
+    { "vec/concat_alloc_fail", test_vec_concat_alloc_fail, vec_rt_setup, vec_rt_teardown },
+#endif
     { NULL, NULL, NULL, NULL },
 };
 

@@ -31,6 +31,8 @@
 #include <string.h>
 #include <limits.h>
 #include <math.h>
+#include <locale.h>
+#include "io/json.h"
 
 /* __RUNTIME is internal test plumbing; runtime API declarations come from
  * <rayforce.h>. */
@@ -913,8 +915,11 @@ static test_result_t test_fmt_vec_i16(void) {
     ray_t* result = ray_fmt(vec, 1);
     TEST_ASSERT_NOT_NULL(result);
     TEST_ASSERT_FALSE(RAY_IS_ERR(result));
-    const char* s = ray_str_ptr(result);
-    TEST_ASSERT_NOT_NULL(strstr(s, "100"));
+    TEST_ASSERT_STR_EQ(ray_str_ptr(result), "[100h 200h 300h]");
+    ray_release(result);
+    /* The display keeps the suffix; the compact form stays bare. */
+    result = ray_fmt(vec, 0);
+    TEST_ASSERT_STR_EQ(ray_str_ptr(result), "[100 200 300]");
     ray_release(result);
     ray_release(vec);
     PASS();
@@ -928,8 +933,13 @@ static test_result_t test_fmt_vec_i32(void) {
     ray_t* result = ray_fmt(vec, 1);
     TEST_ASSERT_NOT_NULL(result);
     TEST_ASSERT_FALSE(RAY_IS_ERR(result));
-    const char* s = ray_str_ptr(result);
-    TEST_ASSERT_NOT_NULL(strstr(s, "10"));
+    TEST_ASSERT_STR_EQ(ray_str_ptr(result), "[10i 20i 30i]");
+    ray_release(result);
+    result = ray_fmt(vec, 2);
+    TEST_ASSERT_STR_EQ(ray_str_ptr(result), "[10i 20i 30i]");
+    ray_release(result);
+    result = ray_fmt(vec, 0);
+    TEST_ASSERT_STR_EQ(ray_str_ptr(result), "[10 20 30]");
     ray_release(result);
     ray_release(vec);
     PASS();
@@ -1746,7 +1756,7 @@ static test_result_t test_fmt_pp_scalar_passthrough(void) {
 static test_result_t test_fmt_times_binding(void) {
     ray_t* q = ray_eval_str("(quote (times [i 3] (set r (+ r i))))");
     TEST_ASSERT_FALSE(!q || RAY_IS_ERR(q));
-    for (int mode = 0; mode <= 2; mode++) {
+    for (int mode = RAY_FMT_COMPACT; mode <= RAY_FMT_SHOW; mode++) {
         ray_t* s = ray_fmt(q, mode);
         TEST_ASSERT_FALSE(!s || RAY_IS_ERR(s));
         TEST_ASSERT_NOT_NULL(strstr(ray_str_ptr(s), "[i 3]"));
@@ -1781,22 +1791,23 @@ static size_t fmt_write_to_buf(ray_t* obj, char* buf, size_t cap) {
 }
 
 static test_result_t test_fmt_table_parted(void) {
-    ray_t* r = ray_eval_str(
+    ray_t* r = ray_eval_str(ray_test_tmp(
         "(do (.sys.exec \"rm -rf /tmp/rfl_fmt_parted\")"
-        " (set T (table [i s t] (list (til 10) (take ['a 'b 'c] 10) (as 'STR (til 10)))))"
+        " (set g (as 'GUID \"01234567-89ab-cdef-0123-456789abcdef\"))"
+        " (set T (table [i s t g gl] (list (til 10) (take ['a 'b 'c] 10) (as 'STR (til 10)) (take g 10) (take (list g) 10))))"
         " (.db.splayed.set \"/tmp/rfl_fmt_parted/2024.01.01/t/\" T)"
         " (.db.splayed.set \"/tmp/rfl_fmt_parted/2024.01.02/t/\" (update {i: (+ i 10) from: T}))"
         " (.db.splayed.set \"/tmp/rfl_fmt_parted/2024.01.03/t/\" (update {i: (+ i 20) from: T}))"
-        " 0)");
+        " 0)"));
     TEST_ASSERT_FALSE(!r || RAY_IS_ERR(r));
     ray_release(r);
-    ray_t* parted = ray_eval_str("(.db.parted.get \"/tmp/rfl_fmt_parted/\" 't)");
+    ray_t* parted = ray_eval_str(ray_test_tmp("(.db.parted.get \"/tmp/rfl_fmt_parted/\" 't)"));
     TEST_ASSERT_FALSE(!parted || RAY_IS_ERR(parted));
-    ray_t* flat = ray_eval_str(
-        "(select {from: (.db.parted.get \"/tmp/rfl_fmt_parted/\" 't) where: (>= i 0)})");
+    ray_t* flat = ray_eval_str(ray_test_tmp(
+        "(select {from: (.db.parted.get \"/tmp/rfl_fmt_parted/\" 't) where: (>= i 0)})"));
     TEST_ASSERT_FALSE(!flat || RAY_IS_ERR(flat));
 
-    for (int mode = 0; mode <= 2; mode++) {
+    for (int mode = RAY_FMT_COMPACT; mode <= RAY_FMT_ROUNDTRIP; mode++) {
         ray_t* fp = ray_fmt(parted, mode);
         ray_t* ff = ray_fmt(flat, mode);
         TEST_ASSERT_FALSE(!fp || RAY_IS_ERR(fp));
@@ -1823,7 +1834,7 @@ static test_result_t test_fmt_table_parted(void) {
 
     ray_release(flat);
     ray_release(parted);
-    r = ray_eval_str("(.sys.exec \"rm -rf /tmp/rfl_fmt_parted\")");
+    r = ray_eval_str(ray_test_tmp("(.sys.exec \"rm -rf /tmp/rfl_fmt_parted\")"));
     if (r) ray_release(r);
     PASS();
 }
@@ -1850,10 +1861,10 @@ static test_result_t fmt_ragged_case(int64_t mid) {
         " (.db.splayed.set \"/tmp/rfl_fmt_ragged/2024.01.02/t/\" (table [a] (list RM)))"
         " (.db.splayed.set \"/tmp/rfl_fmt_ragged/2024.01.03/t/\" RC)"
         " 0)", (long long)mid);
-    ray_t* r = ray_eval_str(src);
+    ray_t* r = ray_eval_str(ray_test_tmp(src));
     TEST_ASSERT_FALSE(!r || RAY_IS_ERR(r));
     ray_release(r);
-    ray_t* parted = ray_eval_str("(.db.parted.get \"/tmp/rfl_fmt_ragged/\" 't)");
+    ray_t* parted = ray_eval_str(ray_test_tmp("(.db.parted.get \"/tmp/rfl_fmt_ragged/\" 't)"));
     TEST_ASSERT_FALSE(!parted || RAY_IS_ERR(parted));
     snprintf(src, sizeof(src),
         "(do (set n %lld)"
@@ -1893,7 +1904,7 @@ static test_result_t fmt_ragged_case(int64_t mid) {
 
     ray_release(flat);
     ray_release(parted);
-    r = ray_eval_str("(.sys.exec \"rm -rf /tmp/rfl_fmt_ragged\")");
+    r = ray_eval_str(ray_test_tmp("(.sys.exec \"rm -rf /tmp/rfl_fmt_ragged\")"));
     if (r) ray_release(r);
     PASS();
 }
@@ -1935,6 +1946,26 @@ static test_result_t test_lang_print_nulls(void) {
     PASS();
 }
 
+static test_result_t test_lang_print_values(void) {
+    static const uint8_t guid[16] = {
+        0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef,
+        0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef,
+    };
+    char buf[96];
+    ray_t* g = ray_guid(guid);
+    TEST_ASSERT_FALSE(!g || RAY_IS_ERR(g));
+    TEST_ASSERT_TRUE(lang_print_to_buf(g, buf, sizeof(buf)) > 0);
+    TEST_ASSERT_STR_EQ(buf, "01234567-89ab-cdef-0123-456789abcdef");
+    ray_release(g);
+
+    ray_t* i = ray_i32(5);
+    TEST_ASSERT_FALSE(!i || RAY_IS_ERR(i));
+    TEST_ASSERT_TRUE(lang_print_to_buf(i, buf, sizeof(buf)) > 0);
+    TEST_ASSERT_STR_EQ(buf, "5");
+    ray_release(i);
+    PASS();
+}
+
 static test_result_t test_fmt_table_parted_ragged(void) {
     test_result_t res = fmt_ragged_case(2);
     if (res.status != TEST_PASS) return res;
@@ -1942,6 +1973,139 @@ static test_result_t test_fmt_table_parted_ragged(void) {
 }
 
 /* ---- Suite definition ---- */
+
+
+/* .json.format writes '.' whatever decimal point the host's LC_NUMERIC
+ * uses (under a comma locale snprintf writes "1,5", which is not JSON),
+ * and the text it picks reads back to the same double: the hard values
+ * (subnormals, 17 significant digits, large exponents) give, under a comma
+ * locale, the text they give in the C locale. */
+static test_result_t test_json_format_locale(void) {
+    double xs[12] = { 1.5, 0.1, 1e300, -2.25,
+                      (1.0 + 14.0 * 7919.0) / 104729.0 * 1e-309,   /* subnormal */
+                      5e-324, 1.7976931348623157e308, 2.2250738585072014e-308,
+                      1.0 / 3.0, 2.0 / 3.0, 1e200 / 3.0, 0.1234567890123456789 };
+    ray_t* v = ray_vec_from_raw(RAY_F64, xs, 12);
+    ray_t* in_c = ray_json_format_fn(v);                  /* the C locale's text */
+    static const char* const comma[] = { "de_DE.UTF-8", "de_DE.utf8", "fr_FR.UTF-8", "ru_RU.UTF-8", "de_AT.utf8" };
+    const char* got_locale = NULL;
+    for (size_t i = 0; i < sizeof comma / sizeof *comma && !got_locale; i++)
+        got_locale = setlocale(LC_NUMERIC, comma[i]);
+    if (!got_locale || strcmp(localeconv()->decimal_point, ".") == 0) {
+        setlocale(LC_NUMERIC, "C");
+        if (in_c) ray_release(in_c);
+        ray_release(v);
+        SKIP("no locale with a comma decimal point");
+    }
+    ray_t* in_comma = ray_json_format_fn(v);
+    setlocale(LC_NUMERIC, "C");
+    static const char want[] = "[1.5,0.1,1e300,-2.25,1.058608408368267e-309,5e-324,"
+                               "1.7976931348623157e308,2.2250738585072014e-308,"
+                               "0.3333333333333333,0.6666666666666666,3.3333333333333334e199,"
+                               "0.12345678901234568]";
+    bool ok = in_c && !RAY_IS_ERR(in_c) && in_comma && !RAY_IS_ERR(in_comma) &&
+              ray_str_len(in_c) == sizeof want - 1 && memcmp(ray_str_ptr(in_c), want, sizeof want - 1) == 0 &&
+              ray_str_len(in_comma) == sizeof want - 1 && memcmp(ray_str_ptr(in_comma), want, sizeof want - 1) == 0;
+    if (in_c) ray_release(in_c);
+    if (in_comma) ray_release(in_comma);
+    ray_release(v);
+    TEST_ASSERT_TRUE(ok);
+    PASS();
+}
+
+/* Switch LC_NUMERIC to a locale whose decimal point is not '.': true on
+ * success, false (and back in the C locale) when none is installed. */
+static bool set_comma_locale(void) {
+    static const char* const comma[] = { "de_DE.UTF-8", "de_DE.utf8", "fr_FR.UTF-8", "fr_FR.utf8",
+                                         "ru_RU.UTF-8", "ru_RU.utf8", "de_AT.utf8", "de_DE" };
+    for (size_t i = 0; i < sizeof comma / sizeof *comma; i++)
+        if (setlocale(LC_NUMERIC, comma[i]) && strcmp(localeconv()->decimal_point, ".") != 0) return true;
+    setlocale(LC_NUMERIC, "C");
+    return false;
+}
+
+/* Each case's text, or NULL when it did not evaluate to a string. */
+#define LOCALE_NCASES 13
+static const char* const locale_src[LOCALE_NCASES] = {
+    "(repr 9007199254740993.0)",           /* ray_parse_f64's strtod lane */
+    "(repr 0.1234567890123456789)",
+    "(repr 1.5)",
+    "(repr [1.5 0.25])",
+    "(repr 1.5e)",
+    "(format \"%\" 1.5)",
+    "(format \"%\" [1.5 1e10 0.0])",
+    "(as 'STR 1.5)",
+    "(as 'STR (as 'F32 \"0.5\"))",
+    "(as 'STR (as 'SYM 1.5))",
+    "(repr (as 'F64 \"2.5\"))",            /* the STR -> F64 cast */
+    "(repr (as 'F32 \"2.5\"))",
+    "(repr (as 'F64 \"9007199254740993.0\"))",
+};
+static const char* const locale_want[LOCALE_NCASES] = {
+    "9007199254740992.0", "0.12345678901234568", "1.5", "[1.5 0.25]", "1.5e",
+    "1.5", "[1.5 1.00e+10 0.0]", "1.5", "0.5", "1.5", "2.5", "2.5e", "9007199254740992.0",
+};
+
+static void locale_cases(char out[LOCALE_NCASES][64]) {
+    for (int i = 0; i < LOCALE_NCASES; i++) {
+        ray_t* r = ray_eval_str(locale_src[i]);
+        if (!r || RAY_IS_ERR(r) || r->type != -RAY_STR || ray_str_len(r) >= 64) {
+            snprintf(out[i], 64, "<no string: %s>", locale_src[i]);
+            if (r && !RAY_IS_ERR(r)) ray_release(r);
+            continue;
+        }
+        memcpy(out[i], ray_str_ptr(r), ray_str_len(r));
+        out[i][ray_str_len(r)] = '\0';
+        ray_release(r);
+    }
+}
+
+/* The text println and a CSV file give a float: "<println>|<csv body>". */
+static bool locale_print_csv(char* out, size_t cap) {
+    out[0] = '\0';
+    ray_t* f = ray_f64(1.5);
+    char p[32];
+    size_t pn = lang_print_to_buf(f, p, sizeof p);
+    ray_release(f);
+    if (pn == 0) return false;
+    const char* path = ray_test_tmp("/tmp/rfl_fmt_locale.csv");
+    char src[256];
+    snprintf(src, sizeof src, "(.csv.write (table [a b] (list [1.5 -0.25] [1 2])) \"%s\")", path);
+    ray_t* w = ray_eval_str(src);
+    if (!w || RAY_IS_ERR(w)) { if (w && !RAY_IS_ERR(w)) ray_release(w); return false; }
+    ray_release(w);
+    FILE* fp = fopen(path, "rb");
+    if (!fp) return false;
+    char c[64];
+    size_t cn = fread(c, 1, sizeof c - 1, fp);
+    fclose(fp);
+    remove(path);
+    c[cn] = '\0';
+    snprintf(out, cap, "%s|%s", p, c);
+    return true;
+}
+
+/* Reading and printing a float do not depend on the host's LC_NUMERIC: an
+ * embedding process under a comma locale reads and prints the C locale's
+ * text (#1424).  Skipped where no comma locale is installed. */
+static test_result_t test_fmt_locale_independent(void) {
+    static char in_c[LOCALE_NCASES][64], in_comma[LOCALE_NCASES][64];
+    char pc[128], pcomma[128];
+    locale_cases(in_c);
+    TEST_ASSERT_TRUE(locale_print_csv(pc, sizeof pc));
+    if (!set_comma_locale()) SKIP("no locale with a comma decimal point");
+    locale_cases(in_comma);
+    bool ok = locale_print_csv(pcomma, sizeof pcomma);
+    setlocale(LC_NUMERIC, "C");
+    TEST_ASSERT_TRUE(ok);
+    for (int i = 0; i < LOCALE_NCASES; i++) {
+        TEST_ASSERT_STR_EQ(in_c[i], locale_want[i]);
+        TEST_ASSERT_STR_EQ(in_comma[i], locale_want[i]);
+    }
+    TEST_ASSERT_STR_EQ(pc, "1.5|a,b\n1.5,1\n-0.25,2\n");
+    TEST_ASSERT_STR_EQ(pcomma, "1.5|a,b\n1.5,1\n-0.25,2\n");
+    PASS();
+}
 
 const test_entry_t format_entries[] = {
     { "format/pp/dict_fits", test_fmt_pp_dict_fits, fmt_setup_full, fmt_teardown_full },
@@ -2054,5 +2218,8 @@ const test_entry_t format_entries[] = {
     { "format/table/parted", test_fmt_table_parted, fmt_setup_full, fmt_teardown_full },
     { "format/table/parted_ragged", test_fmt_table_parted_ragged, fmt_setup_full, fmt_teardown_full },
     { "format/lang_print/nulls", test_lang_print_nulls, fmt_setup_full, fmt_teardown_full },
+    { "format/lang_print/values", test_lang_print_values, fmt_setup_full, fmt_teardown_full },
+    { "format/json/locale", test_json_format_locale, fmt_setup_full, fmt_teardown_full },
+    { "format/locale/independent", test_fmt_locale_independent, fmt_setup_full, fmt_teardown_full },
     { NULL, NULL, NULL, NULL },
 };

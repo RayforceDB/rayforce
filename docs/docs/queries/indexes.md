@@ -3,39 +3,42 @@
 Per-column accelerator structures — `zone`, `hash`, `sort`, `bloom` — attached directly to numeric vectors.  Build once at user request; survive copy / refcount semantics; ride alongside the column through the pipeline.
 
 !!! note "v1 status"
-    The four index kinds, their build kernels, and the `(.idx.*)` Rayfall surface are shipped.  The executor consults indexes at five sites: filter comparisons, filter IN, ORDER BY, distinct, and find.  See the [routing table](#routing-table) below.
+    The four index kinds, their build kernels, and the `(.idx.*)` Rayfall surface are shipped.  The executor consults indexes at six sites: filter comparisons, filter IN, ORDER BY, distinct, find, and equi-joins.  See the [routing table](#routing-table) below.
 
 This page is the **reference** for the `.idx.*` family. For the broader index landscape (HNSW, linked columns, partition pruning, CSR), see [Indexes Overview](indexes-overview.md). For decision walk-throughs and worked workflows, see the [Indexes Guide](../guides/indexes.md).
 
 ## Routing Table
 
-The executor consults indexes at five sites.  Each site has a specific consumption point, eligibility contract, and fallback guarantee — results never differ from the scan path (verified by drop-differential tests in `test/rfl/ops/idx_route.rfl`).
+The executor consults indexes at six sites.  Each site has a specific consumption point, eligibility contract, and fallback guarantee — results never differ from the scan path (verified by drop-differential tests in `test/rfl/ops/idx_route.rfl`).
 
 | Index kind | Consumption site | What happens |
 |---|---|---|
 | `.idx.zone` | `filter` — comparison predicates (EQ/NE/LT/LE/GT/GE) | O(1) all/none short-circuit: if the constant falls outside the column's [min, max] range the filter returns 0 rows without scanning; if every row must pass the whole table is returned.  Integer and float families both supported. |
 | `.idx.bloom` | `filter` — EQ on integer-family columns | Definite-absent proof: if all k probe bits are clear the key is absent and the filter returns 0 rows without scanning.  False positives fall through to the scan; there are no false absences. |
-| `.idx.hash` | `filter` — EQ on integer-family columns | Direct rowsel from hash-chain probe: matching rows are collected in O(matches) without a full column scan.  Null-free columns only (HAS_NULLS → scan). |
+| `.idx.hash` | `filter` — EQ on integer-family, `SYM`, `STR` and `GUID` columns | Direct rowsel from hash-chain probe: matching rows are collected in O(matches) without a full column scan.  Integer columns must be null-free (HAS_NULLS → scan); a `SYM` or `STR` column may hold nulls, since a nonzero symbol or a non-empty string never matches one.  A `STR` probe hashes the literal's bytes and confirms each hit against them; `(== s "")` (the `STR` null, whose rows the index leaves out) scans.  A generation-2 (compressed) `STR` column's saved hash is probed where it is mapped: each hit is confirmed by reading that one cell, so the column is never decompressed or loaded whole.  A `GUID` probe hashes the literal's 16 bytes and confirms each hit against them; a null guid needle scans (the index keys null cells, but `==` and `in` in a `where:` never select them through it).  A generation-2 `GUID` column is materialized for its hash, as for `in`. |
+| `.idx.hash` on each partition's column | `filter` — EQ and IN on a column of a partitioned table (`.db.parted.get`), every type the unpartitioned sites take | After partition pruning, each remaining partition's own hash answers its rows, generation 0 or 2 (a generation-2 `GUID` partition is materialized for its hash, as unpartitioned), and the answers are joined in partition order, so rows come back as the scan returns them.  An empty partition adds no rows.  A partition whose column has no index, or whose index is stale (built for another length), is scanned for its own rows, read a vector at a time as the scan reads it (a compressed partition is never materialized), while the others still probe.  The whole filter falls back to the scan when no remaining partition has a usable index, when a partition is missing the column, when a partition must be scanned and a needle is null (`""`, the null guid, a null integer) or a `STR` or `GUID` set holds more than 64 values, or for a float column.  `(== s "")` always scans, as unpartitioned.  `.idx.uses` counts one use for each partition whose index answered. |
 | `part` backing (`.attr.set 'parted`) | `filter` — EQ predicates | Locate the value block and build the rowsel directly from its contiguous `[start, len)` span, including dense blocks. |
 | `.idx.sort` | `filter` — range predicates (EQ/LT/LE/GT/GE) | Binary search over the row-id permutation to identify the matching span, then a rowsel is built from that span.  NE (two disjoint spans) falls back.  A selectivity guard fires when the span exceeds n/128 (~0.78%) — see [Performance Characteristics](#performance-characteristics) for the measured rationale. |
-| `.idx.hash` | `filter` — IN predicates on integer-family columns | Hash-chain probe for each set element; result is the union rowsel over all matches. |
+| `.idx.hash` | `filter` — IN predicates on integer-family, `SYM`, `STR` and `GUID` columns | Hash-chain probe for each set element; result is the union rowsel over all matches.  A `STR` set probes by each element's bytes; a set holding `""` scans.  A `GUID` set probes by each element's 16 bytes; a set holding the null guid scans.  On a generation-2 `STR` column the saved hash is probed where it is mapped, as for EQ. |
 | `part` backing (`.attr.set 'parted`) | `filter` — IN predicates | Match partition keys once and build the rowsel from their contiguous physical spans. |
 | `.idx.hash` / `part` backing | `where key IN …` + `group by key` | Resolve only the requested key slices and aggregate them directly, skipping filter scan and group discovery. Part slices stream as contiguous ranges. |
 | `.idx.sort` | ORDER BY — single ascending key | The pre-built permutation is reused directly rather than re-sorting.  Descending ORDER BY falls back to recompute (reversing the perm would swap tie-group positions relative to stable DESC sort). |
 | `.idx.sort` | `distinct` | Walk the sort permutation once to collect first-occurrence row ids per distinct value — O(n) with no hash table.  SYM/GUID/STR columns fall back. |
-| `.idx.hash` | `find` | Hash-chain probe returns the minimum row id matching the needle, or a provably-absent signal.  Integer-family, `SYM` and `STR` needles against a column of the same family; float and cross-family needles fall through to the scan.  A **vector** of needles probes once per needle — nothing is built per call. |
+| `.idx.hash` | `find` | Hash-chain probe returns the minimum row id matching the needle, or a provably-absent signal.  Integer-family, `SYM`, `STR` and `GUID` needles against a column of the same family; float and cross-family needles fall through to the scan.  A `GUID` index keys every row by its bytes, the null guid included, so a `GUID` column with nulls keeps its index and a null needle finds a null cell, as on the scan.  A **vector** of needles probes once per needle — nothing is built per call. |
 | `.idx.hash` | `in` — `(in needles v)` with `v` indexed, and `(at d keys)` on a dict keyed by an indexed vector | One probe per needle, same type matrix as `find`.  Without an index, `find` / `in` hash whichever side is smaller and scan the other once. |
+| `.idx.hash` on a left key column | `inner-join`, `semi-mask`, `anti-mask` — integer-family and `SYM` keys, one key column or several | The left rows that can match are the index's rows for the values the right side holds on that column (an append's delta included; `SYM` values looked up in the left column's domain); the path is taken only when 32 × the right side's rows + r × its candidates stays below the left side's rows, r being 32 for a join and 8 for a mask (each right row costs a lookup in the index, each candidate a gathered and checked row).  It is decided in two steps.  First, at no cost, from sizes and the index's own row and group counts: a right side with a row for every 2048 left rows or more is not tried, and the rule is applied to the candidates the index's mean rows per value predicts; a join declined here looks up nothing.  Then the chosen column's right values are counted exactly from the index, before any row is read, stopping as soon as the count breaks the rule; a skewed index, whose mean underrates a heavy group, can be declined there, having looked up at most every right key, which the 2048 bound keeps within a fraction of a percent of the join.  The candidates, in row order, then go through the same hash, probe and whole-key equality as the scan, so the pairs or the mask, and their order, are the scan's.  With several indexed key columns the one with the fewest candidates is probed.  Otherwise the join runs as without the index (the bitmap prefilter or the plain probe): a left, full or anti join; a float, `STR` or `GUID` key; a numeric left column that may hold nulls; a `SYM` right column holding the null (a null key matches the left's null keys, which the index leaves out); for a join (not a mask), a right side over 65536 rows, which takes the join's radix path. |
+| `.idx.hash` | `distinct`, `count` of `distinct` — `GUID` columns | The hash's groups are the distinct guids and each group's first row is that guid's first occurrence: `distinct` gathers them in first-appearance order, `(count (distinct v))` is the group count.  Without an index a `GUID` `distinct` dedups on the 16 bytes (in parallel on large columns). |
 
 ### Eligibility conditions (uniform)
 
-All five sites apply the same prechecks before consulting an index:
+All six sites apply the same prechecks before consulting an index:
 
 - **Fresh:** the index's `built_for_len` must match the column's current length (mismatch → stale → fallback).
 - **No nulls (new paths):** `HAS_NULLS` set on the column → fallback for all paths except hash-EQ at the filter site, which also re-checks `HAS_NULLS` explicitly.
-- **Not parted / not MAPCOMMON:** parted and MAPCOMMON columns skip routing at the filter and IN sites.
+- **Partitioned columns:** a column of a partitioned table routes `==` and `in` through each partition's own hash, under the rules in the routing table; its other sites, and MAPCOMMON columns (the partition key), skip index routing.
 - **Default table:** filter and IN sites only route columns from the query's default table (non-default table references are skipped).
 
-Mutation auto-drops the attached index — the in-place mutators (`(insert 'v val)`, `(alter 'v set i val)`) call `ray_index_drop()` before writing, so a mutated column always has `HAS_INDEX` clear afterward.  Reattach explicitly after the write.  The one append that keeps a hash index is `concat` (and `(alter 'v concat vals)`, which rebinds to a `concat` result) when every appended key is new — see [Common Workflows](#common-workflows).
+A write to existing rows (`(alter 'v set i val)`, an `update`) drops the attached index, so the column has `HAS_INDEX` clear afterward; reattach explicitly after the write.  An append keeps a hash index and drops any other kind: `insert` (into a vector or a table's column, in place or not), `concat`, `(alter 'v concat vals)` and an `upsert` that adds keys extend the hash over the appended rows, a repeated key's rows in the hash's delta, which every site reads — see [Mutation Drops the Index](#mutation-drops-the-index).
 
 ### Fallback guarantee
 
@@ -53,7 +56,7 @@ Match the shape of your *query*, not the shape of the data.
 |---|---|---|
 | Constant predicate may fall outside the column's value range | `.idx.zone` | Yes — O(1) all/none short-circuit at the filter site |
 | Repeated `==` / `in` / `find` | `.idx.hash` | Yes — O(matches) hash probe at filter EQ, filter IN, and find sites |
-| Range queries, sorted output | `.idx.sort` | Yes — binary search at filter range site; permutation reuse at ORDER BY and distinct |
+| Range queries, sorted output | `.idx.sort` | Yes — binary search at filter range site; permutation reuse at ORDER BY; distinct walks the permutation instead of hashing |
 | Cheap probabilistic membership rejection | `.idx.bloom` | Yes — definite-absent proof at filter EQ site (integer-family only) |
 
 ## Why Per-Column Indexes
@@ -64,12 +67,12 @@ An **accelerator index** is a precomputed data structure attached to the column 
 
 - `zone` — min/max plus null count (~32 bytes per column).  Prunes whole-column filter work when a constant predicate falls outside the range.
 - `hash` — chained open-addressing table.  O(1) eq / in / find; stays useful for non-unique columns via the chain.
-- `sort` — ascending row-id permutation.  Binary search for range predicates; pre-sorted ORDER BY and distinct.
+- `sort` — ascending row-id permutation.  Binary search for range predicates; pre-sorted ORDER BY; distinct without a hash table.
 - `bloom` — m-bit probabilistic membership filter (k=3 hashes).  Cheap, small, no false negatives — EQ definite-absent rejection at the filter site.
 
 ## Observability
 
-Set `RAY_IDX_STATS=1` before running a process.  At exit, per-site consult and hit counters are printed to stderr in the form:
+Set `RAY_IDX_STATS=1` before running a process (any value but the empty string and `0` turns it on).  At exit, per-site consult and hit counters are printed to stderr in the form:
 
 ```
 idx_route filter_zone   consults=3 hits=2
@@ -94,7 +97,7 @@ Each kind has a one-arg attach builtin.  Attaching is idempotent — if a differ
 
 `(.idx.zone v)   (.idx.hash v)   (.idx.sort v)   (.idx.bloom v)`
 
-Attach an index of the named kind to a vector `v`.  Returns the column with the new index attached (the underlying values are unchanged).  All kinds accept the numeric/boolean types `RAY_BOOL`, `RAY_U8`, `RAY_I16`, `RAY_I32`, `RAY_I64`, `RAY_F32`, `RAY_F64`, `RAY_DATE`, `RAY_TIME`, `RAY_TIMESTAMP`; `.idx.hash` **additionally** accepts `RAY_SYM` (keyed on domain ids) and `RAY_STR` (keyed on a 64-bit hash of the bytes, payload compared on every hit).  `RAY_SYM` / `RAY_STR` on the non-hash kinds is deferred to v2.
+Attach an index of the named kind to a vector `v`.  Returns the column with the new index attached (the underlying values are unchanged).  All kinds accept the numeric/boolean types `RAY_BOOL`, `RAY_U8`, `RAY_I16`, `RAY_I32`, `RAY_I64`, `RAY_F32`, `RAY_F64`, `RAY_DATE`, `RAY_TIME`, `RAY_TIMESTAMP`, `RAY_TIMESPAN`; `.idx.hash` **additionally** accepts `RAY_SYM` (keyed on domain ids), `RAY_STR` and `RAY_GUID` (each keyed on a 64-bit hash of the bytes, payload compared on every hit).  `RAY_SYM` / `RAY_STR` / `RAY_GUID` on the non-hash kinds is deferred to v2.
 
 ### Examples
 
@@ -134,7 +137,9 @@ Indexed columns participate in normal operations transparently.  `(sum vh)`, `(a
 
 ### Mutation Drops the Index
 
-The Rayfall in-place mutators — `(insert 'v val)` for append and `(alter 'v set i val)` for set — invalidate the attached index.  The mutator paths drop the index transparently, restore the original nullmap bytes, and proceed with the write.  Subsequent `(.idx.has?)` calls return false; reattach the index after the write if you want index routing on the updated column.  `(alter 'v concat val)` rebinds `v` to `(concat v val)`, so a hash index survives it when every appended key is new (see below).
+A write to existing rows — `(alter 'v set i val)` — invalidates the attached index.  The mutator paths drop the index transparently, restore the original nullmap bytes, and proceed with the write.  Subsequent `(.idx.has?)` calls return false; reattach the index after the write if you want index routing on the updated column.
+
+An append keeps a **hash** index (any other kind is dropped): `(insert 'v x)` of one value, `(insert 't rows)` on a table's indexed column, their non-quoted forms, `concat` and `(alter 'v concat vals)` extend it over the new rows, probing each once — the old rows are not rehashed.  `(insert 'v vals)` of several values into a plain vector, quoted or not, builds a fresh vector without the index (`(alter 'v concat vals)` appends them and keeps it), and an insert at a position, `(insert 'v i vals)`, is a write that drops it.  A new key becomes a group of its own.  A row under a key the hash already holds goes to the hash's **delta**, a small side table of appended rows, instead of into the key's group (which would re-lay every row).  The hash stays complete: every site in the routing table reads a key's rows as its group followed by its delta rows, which are always later rows, so the answers and their order are those of a freshly built hash.  Once the delta holds more than 4096 rows and more than half the grouped rows, it is folded into the groups in one pass over the rows, about three row copies per appended row amortized; a single large append folds as it goes.  What that costs an append: a batch that does not fold costs what an append to a hash-indexed column cost before (on 900-row batches of repeated symbols into 351 000 and 2 000 000 rows, 11 µs and 15 µs against 13.5 µs and 15.1 µs), and a batch that folds pays one pass over the index's rows (1.2 ms at 351 000 rows, 2.7 ms at 2 000 000), so averaged over every batch an append to an indexed column costs about a sixth to a quarter more than when an append left the index first-row-only, and the queries after it read the index instead of scanning.  An append to a column without an index costs what it did.  A save writes the hash with its delta folded in.  `.idx.info` reports `n_keys` as every indexed row, delta included (the number a fresh `.idx.hash` reports), and `delta` as the rows waiting to be folded (0 when none); `.attr.get` keeps `grouped`, and drops `unique` as soon as an append repeats a key.  A null appended to a numeric column drops the hash; a `SYM` or `STR` null row is left out of it, as the build leaves it out.  An `upsert` that adds keys extends the hash on every column it appends to; one that rewrites matched cells drops the index of each column it rewrites, as any write does (its key columns are never rewritten).  An append to a column whose hash is shared (another binding holds it, or it was loaded from a file) copies it, delta included, once; the other holder keeps its own.
 
 ```lisp
 (set v [5 1 9 3 7])
@@ -142,6 +147,15 @@ The Rayfall in-place mutators — `(insert 'v val)` for append and `(alter 'v se
 (.idx.has? vz)              ; ⇒ true
 (alter 'vz set 0 100)
 (.idx.has? vz)              ; ⇒ false
+
+(set t (table [k] (list (.idx.hash [10 20 30]))))
+(insert 't (table [k] (list [40])))
+(.idx.has? (at t 'k))                          ; ⇒ true   — a new key: a group of its own
+(insert 't (table [k] (list [20])))
+(at (.idx.info (at t 'k)) 'delta)              ; ⇒ 1      — a repeat, in the delta
+(at (.idx.info (at t 'k)) 'n_keys)             ; ⇒ 5
+(find (at t 'k) [20 40])                       ; ⇒ [1 3]  — still through the hash
+(select {from: t where: (== k 20)})            ; both rows of 20, through the hash
 ```
 
 ### Coexistence with Linked Columns
@@ -163,7 +177,7 @@ An accelerator index uses bytes 0–7 of the column's [nullmap union](https://gi
 (set v (.idx.drop v))         ; optional early release; mutators auto-drop
 ```
 
-An append of new keys keeps the hash: `(concat v [7000 7007])` carries the index over (see [Attributes — Conservative Propagation](attributes.md#conservative-propagation)); an appended repeat drops it as before.
+An append keeps the hash: `(concat v [7000 7007])` carries the index over, and so does `(insert 'v 7014)` in place; an appended repeat goes to its delta, and every site keeps using it (see [Mutation Drops the Index](#mutation-drops-the-index)).
 
 ### Range scans on a stable column
 
@@ -210,9 +224,9 @@ This design has three useful properties:
 
 ## Caveats and Limits
 
-- **Type support.**  All four kinds accept `RAY_BOOL`, `RAY_U8`, `RAY_I16`, `RAY_I32`, `RAY_I64`, `RAY_F32`, `RAY_F64`, `RAY_DATE`, `RAY_TIME`, `RAY_TIMESTAMP`; `.idx.hash` additionally accepts `RAY_SYM` (indexing the symbol domain ids).  `RAY_STR` — and `RAY_SYM` on the zone/sort/bloom kinds — is not yet supported: the `sym_dict` / `str_pool` pointers in aux bytes 8–15 collide with the index layout and the displacement sweep is pending.
+- **Type support.**  All four kinds accept `RAY_BOOL`, `RAY_U8`, `RAY_I16`, `RAY_I32`, `RAY_I64`, `RAY_F32`, `RAY_F64`, `RAY_DATE`, `RAY_TIME`, `RAY_TIMESTAMP`, `RAY_TIMESPAN`; `.idx.hash` additionally accepts `RAY_SYM` (indexing the symbol domain ids), `RAY_STR` and `RAY_GUID` (indexing a hash of each row's bytes).  `RAY_SYM`, `RAY_STR` and `RAY_GUID` on the zone/sort/bloom kinds are not yet supported.
 - **One slot per column.**  A column carries at most one index kind at a time.  Calling a different kind's attach replaces the existing one.  Multiple indexes per column are deferred — the slot can point to a list-of-indexes in v2 if real workloads want both eq and range fast paths.
-- **In-memory only.**  Indexes do not persist across `ray_col_save` / `ray_col_load`; users rebuild explicitly after a load.  Unlike the HNSW handle (see [Vector Search](../graph/vector-search.md)), which has dedicated `hnsw-save` / `hnsw-load` builtins for explicit persistence, `.idx.*` has no on-disk format at all — rebuild is the only option.
+- **In-memory only.**  Indexes do not persist across `ray_col_save` / `ray_col_load`; users rebuild explicitly after a load.  Unlike the HNSW handle (see [Vector Search](../graph/vector-search.md)), which has dedicated `.emb.hnsw.set` / `.emb.hnsw.get` builtins for explicit persistence, `.idx.*` has no on-disk format at all — rebuild is the only option.
 - **Float equality not indexed.**  Hash-EQ and hash-IN routes are integer-family only — float equality has NaN / -0 semantics that the unfused compare kernel handles; the index paths intentionally don't replicate that.
 - **NE predicates fall back.**  The sort-index range site does not handle NE (two disjoint spans); the scan handles it.
 - **Null-bearing columns fall back.**  All new routing paths gate on `HAS_NULLS`; hash-EQ at the filter site also re-checks HAS_NULLS explicitly.  Null-bearing columns never receive index routing in v1.
@@ -221,10 +235,10 @@ This design has three useful properties:
 
 | Function | Syntax | Description |
 |---|---|---|
-| `.idx.zone` | `(.idx.zone v)` | Attach a min/max + null-count zonemap |
-| `.idx.hash` | `(.idx.hash v)` | Attach a chained hash table for eq lookups |
-| `.idx.sort` | `(.idx.sort v)` | Attach an ascending row-id permutation |
-| `.idx.bloom` | `(.idx.bloom v)` | Attach an *m*-bit Bloom filter |
-| `.idx.drop` | `(.idx.drop v)` | Remove any attached index |
-| `.idx.has?` | `(.idx.has? v)` | True iff `v` carries an index |
-| `.idx.info` | `(.idx.info v)` | Dict of kind + length + per-kind stats, or null |
+| `.idx.zone` | `(.idx.zone v)` | Attach a zone (min/max) index |
+| `.idx.hash` | `(.idx.hash v)` | Attach a hash-set index |
+| `.idx.sort` | `(.idx.sort v)` | Attach a sorted-permutation index |
+| `.idx.bloom` | `(.idx.bloom v)` | Attach a Bloom filter |
+| `.idx.drop` | `(.idx.drop v)` | Detach whatever index the vector carries |
+| `.idx.has?` | `(.idx.has? v)` | True if the vector carries any index |
+| `.idx.info` | `(.idx.info v)` | Dict describing the attached index, or a table column's format |

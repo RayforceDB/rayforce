@@ -132,10 +132,13 @@ ray> (as 'DATE "2024.01.15")
 | I64, F64 | BOOL | Non-zero → `true` |
 | Any scalar | STR | Formatted string representation |
 | STR | I64, F32, F64, DATE, TIME, TIMESTAMP | Parsed from standard format |
+| STR | GUID | The form `xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`, hex digits of either case; the empty string is `0Ng`, any other text a `domain` error. A STR vector casts each string as the atom cast does |
 | SYM | STR | Resolves interned string |
 | STR | SYM | Interns the string |
-| DATE | TIMESTAMP | Midnight on that date |
+| DATE, TIME, TIMESTAMP | Any numeric | The integer it holds (days, milliseconds, nanoseconds), narrowed as an integer is; an atom casts as a vector does |
+| DATE | TIMESTAMP | Midnight on that date; `0Nd` is `0Np`. A date whose nanoseconds do not fit `int64` (outside about 1708 to 2292) saturates to the largest or smallest timestamp, never the null; an atom casts as a vector does |
 | TIMESTAMP | DATE | Truncates to day |
+| Any typed vector | LIST | Boxes each cell into an atom (`(as 'LIST [1 2])` is a two-item `LIST` of `i64` atoms); null cells stay typed null atoms. A `LIST` is returned unchanged; an atom, dict or table is a `type` error. In a query it reads the whole column on every route: `select` boxes the column (the rows a `where:` keeps), `select ... by:` each group, `update` the whole column (`update ... where:` is a `type` error); see the [casting guide](../guides/types.md#as-function) |
 
 ## Temporal Types
 
@@ -156,7 +159,7 @@ ray> (+ 2024.01.15 30)
 
 ### RAY_TIME
 
-Stored as a 32-bit signed integer counting **milliseconds since midnight**. A time of day uses 0 to 86,399,999 ms, but values past 24 hours and negative values are valid, up to about ±596 hours (±2^31 ms). A result past that range keeps its low 32 bits, the same for an atom and for a vector cell: `(* 25 24:00:00.000)` is `-593:02:47.296`.
+Stored as a 32-bit signed integer counting **milliseconds since midnight**. A time of day uses 0 to 86,399,999 ms, but values past 24 hours and negative values are valid, up to about ±596 hours (±2^31 ms). A result of integer arithmetic past that range keeps its low 32 bits, the same for an atom and for a vector cell: `(* 25 24:00:00.000)` is `-593:02:47.296`. A time is a point in the day: the difference of two times is a TIMESPAN, a time plus or minus a TIMESPAN is a time (null past that range), and two times do not add.
 
 ```lisp
 ray> 09:30:00.000

@@ -55,6 +55,10 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#if !defined(_WIN32)
+#include <dirent.h>
+#include <sys/stat.h>
+#endif
 
 /* Every path below goes through ray_test_tmp (a per-process root). */
 /* Written as "/tmp/..." in the sources: every use goes through
@@ -1263,10 +1267,69 @@ static void sr_bind_f32(const char* name, int64_t n, int64_t null_every, float s
     ray_env_set(ray_sym_intern(name, strlen(name)), v);
     ray_release(v);
 }
+/* Copy directory `src` into `dst` (created), recursively: a generation-2
+ * table keeps its columns under .generations/.  False on any failure, and
+ * always on Windows. */
+static bool sr_copy_dir(const char* src, const char* dst) {
+#if defined(_WIN32)
+    (void)src; (void)dst;
+    return false;
+#else
+    if (ray_test_mkdir_p(dst) != 0) return false;
+    DIR* d = opendir(src);
+    if (!d) return false;
+    bool ok = true;
+    static char buf[1 << 16];
+    for (struct dirent* e; ok && (e = readdir(d)); ) {
+        if (strcmp(e->d_name, ".") == 0 || strcmp(e->d_name, "..") == 0) continue;
+        char ps[1024], pd[1024];
+        snprintf(ps, sizeof ps, "%s/%s", src, e->d_name);
+        snprintf(pd, sizeof pd, "%s/%s", dst, e->d_name);
+        struct stat st;
+        if (stat(ps, &st) != 0) { ok = false; break; }
+        if (S_ISDIR(st.st_mode)) { ok = sr_copy_dir(ps, pd); continue; }
+        FILE* in = fopen(ps, "rb");
+        FILE* out = in ? fopen(pd, "wb") : NULL;
+        ok = in && out;
+        for (size_t n; ok && (n = fread(buf, 1, sizeof buf, in)) > 0; ) ok = fwrite(buf, 1, n, out) == n;
+        if (in && ferror(in)) ok = false;
+        if (in) fclose(in);
+        if (out && fclose(out) != 0) ok = false;
+    }
+    closedir(d);
+    return ok;
+#endif
+}
+/* The g0 / g2 files are the same bytes in every test: the first srr_setup
+ * of a process writes them and keeps a copy outside sr_root (under the
+ * process's own scratch root, which the runner removes); later setups in
+ * the same process copy them back instead of building and encoding S
+ * again.  S itself is used by nothing else.  The symbols building and
+ * writing it interned are recorded and interned again, in order, so every
+ * later intern (and every table load) gets the same id as when S is
+ * built; a count that differs falls back to building it.  i and ef are
+ * bound in every runtime. */
+#define SR_GCACHE "/tmp/rayforce_scanrange_fixture"
+static char**   sr_s_names;   /* symbols S's evaluation interned, in order */
+static uint32_t sr_s_from, sr_s_to;   /* the symbol count before / after it */
 static void srr_setup(void) {
     sr_rt_setup();
     sr_eval_ok("(set i (til 200000))");
     sr_bind_f32("ef", 200000, 17, 0.5);
+    FILE* mark = fopen(ray_test_tmp(SR_GCACHE "/ok"), "rb");
+    if (mark) {
+        fclose(mark);
+        bool same = ray_sym_count() == sr_s_from;
+        for (uint32_t q = 0; same && q < sr_s_to - sr_s_from; q++)
+            (void)ray_sym_intern(sr_s_names[q], strlen(sr_s_names[q]));
+        same = same && ray_sym_count() == sr_s_to;
+        if (same && sr_copy_dir(ray_test_tmp(SR_GCACHE "/g2"), ray_test_tmp(SR_G2)) &&
+            sr_copy_dir(ray_test_tmp(SR_GCACHE "/g0"), ray_test_tmp(SR_G0)))
+            return;
+        (void)ray_test_rm_rf(ray_test_tmp(SR_G2));
+        (void)ray_test_rm_rf(ray_test_tmp(SR_G0));
+    }
+    uint32_t from = ray_sym_count();
     sr_eval_ok("(set S (table [k g v f d s b u h e] (list i (as 'I16 (% i 7)) "
                "(as 'I32 (map (fn [j] (if (== 0 (% j 10)) 0N (- (* 3 j) 7))) i)) "
                "(as 'F64 (map (fn [j] (if (== 0 (% j 13)) 0N j)) i)) (as 'DATE (% i 900)) "
@@ -1274,6 +1337,28 @@ static void srr_setup(void) {
                "ef)))");
     sr_eval_ok("(.db.splayed.set \"" SR_G2 "\" S {compress: true})");
     sr_eval_ok("(.db.splayed.set \"" SR_G0 "\" S {compress: false})");
+    uint32_t to = ray_sym_count();
+    if (mark) return;                         /* a fallback: keep the cache as it is */
+    char** names = (char**)calloc(to - from + 1, sizeof *names);
+    bool ok = names != NULL;
+    for (uint32_t q = from; ok && q < to; q++) {
+        ray_t* x = ray_sym_str(q);
+        size_t n = x ? ray_str_len(x) : 0;
+        ok = x && (names[q - from] = (char*)malloc(n + 1));
+        if (ok) { memcpy(names[q - from], ray_str_ptr(x), n); names[q - from][n] = '\0'; }
+    }
+    (void)ray_test_rm_rf(ray_test_tmp(SR_GCACHE));
+    if (ok && sr_copy_dir(ray_test_tmp(SR_G2), ray_test_tmp(SR_GCACHE "/g2")) &&
+        sr_copy_dir(ray_test_tmp(SR_G0), ray_test_tmp(SR_GCACHE "/g0")) &&
+        (mark = fopen(ray_test_tmp(SR_GCACHE "/ok"), "wb"))) {
+        fclose(mark);
+        for (uint32_t q = 0; sr_s_names && q < sr_s_to - sr_s_from; q++) free(sr_s_names[q]);
+        free(sr_s_names);
+        sr_s_names = names; sr_s_from = from; sr_s_to = to;
+    } else if (names) {
+        for (uint32_t q = 0; q < to - from; q++) free(names[q]);
+        free(names);
+    }
 }
 static void srr_teardown(void) { ray_idx_lazy_clear(); sr_rt_teardown(); }
 
@@ -1430,7 +1515,7 @@ static test_result_t test_count_fast_path(void) {
     SR_SAME("(count (select {from: T where: (== g 3)}))", 0);       /* I16 */
     SR_SAME("(count (select {from: T where: (> k 150000)}))", 0);   /* I64 */
     SR_SAME("(count (select {from: T where: (!= u 7)}))", 0);        /* U8 */
-    SR_SAME("(count (select {from: T where: (< d 100)}))", 0);       /* DATE, integer literal */
+    SR_SAME("(count (select {from: T where: (< d 2000.04.10)}))", 0); /* DATE */
     SR_SAME("(count (select {from: T where: (== s 'c)}))", 0);       /* file-domain SYM */
     SR_SAME("(count (select {from: T where: (== s 'zz)}))", 0);      /* absent symbol */
     TEST_ASSERT_EQ_U(ray_query_test_count_fast() - f0, 12);          /* 6 shapes x 2 generations */
@@ -1962,7 +2047,7 @@ static test_result_t test_zone_dir_nulls(void) {
     if ((r = sr_sel_same(pred_v_gt)).status != TEST_PASS) return r;
     SR_SAME("(count (select {from: T where: (> v 1000000)}))", 0);   /* every chunk all-fail */
     SR_SAME("(count (select {from: T where: (< v 1000000)}))", 0);   /* nulls pass < : mixed */
-    SR_SAME("(count (select {from: T where: (>= d 899)}))", 0);
+    SR_SAME("(count (select {from: T where: (>= d 2002.06.18)}))", 0);
     PASS();
 }
 
@@ -2738,9 +2823,11 @@ static test_result_t test_reduce_scan_ops(void) {
         "(count (at T 'd))", "(sum (at T 'e))", "(avg (at T 'e))", "(min (at T 'e))", "(max (at T 'e))",
         "(first (at T 'e))", "(last (at T 'e))", "(prod (at T 'e))", "(any (at T 'e))", NULL };
     for (int i = 0; q0[i]; i++) SR_SAME(q0[i], 0);
-    /* F32: the answers' types are the vector builtins' (F64 for every one) */
+    /* F32: additive reductions widen, while extrema and endpoints preserve
+     * the input type, through both the generation-0 and generation-2 paths. */
     static const char* const qf[] = { "(sum (at T 'e))", "(avg (at T 'e))", "(min (at T 'e))", "(max (at T 'e))",
                                       "(first (at T 'e))", "(last (at T 'e))", NULL };
+    static const int8_t qf_ty[] = { -RAY_F64, -RAY_F64, -RAY_F32, -RAY_F32, -RAY_F32, -RAY_F32 };
     for (int i = 0; qf[i]; i++) {
         int8_t ty[2];
         for (int gen = 0; gen < 2; gen++) {
@@ -2750,7 +2837,7 @@ static test_result_t test_reduce_scan_ops(void) {
             ty[gen] = r->type;
             sr_drop(r);
         }
-        TEST_ASSERT_FMT(ty[0] == ty[1] && ty[0] == -RAY_F64, "%s: types %d / %d", qf[i], ty[0], ty[1]);
+        TEST_ASSERT_FMT(ty[0] == ty[1] && ty[0] == qf_ty[i], "%s: types %d / %d", qf[i], ty[0], ty[1]);
     }
     /* a reduction after a selection reads the selected rows, not the column */
     SR_SAME("(select {s: (sum v) m: (min f) from: T where: (> k 150000)})", 0);   /* the scalar route on range reads (Task 10; was 2) */
@@ -3025,7 +3112,17 @@ static test_result_t test_scalar_route_shapes(void) {
     PASS();
 }
 
-/* The tight F64 kernel sums by explicit lanes (row mod 8, combined in one
+/* The lane reference: lanes 2k and 2k + 1 added, then those sums the same
+ * way down to one (group.c, sc_f64_lanes_total), each sum stored. */
+static double sr_lanes_ref(const volatile double* lane) {
+    volatile double t[32];
+    for (int k = 0; k < 32; k++) t[k] = lane[k];
+    for (int w = 16; w >= 1; w /= 2)
+        for (int k = 0; k < w; k++) t[k] = t[2 * k] + t[2 * k + 1];
+    return t[0];
+}
+
+/* The tight F64 kernel sums by explicit lanes (row mod 32, combined in one
  * fixed order) on both generations: a serial run (fewer rows than the
  * parallel threshold: one task, a deterministic order) over non-integral
  * values (whose sum depends on the order: a plain row-order sum differs)
@@ -3039,12 +3136,9 @@ static test_result_t test_scalar_route_f64_bits(void) {
     sr_eval_ok("(set R (table [x] (list (* (as 'F64 (% (* i 7919) 1000003)) 0.37))))");
     sr_eval_ok("(.db.splayed.set \"" SR_TMP "/sf0/\" R {compress: false})");
     sr_eval_ok("(.db.splayed.set \"" SR_TMP "/sf2/\" R {compress: true})");
-    volatile double lane[8] = { 0 };
-    for (int64_t r = 0; r < n; r++) lane[r & 7] += (double)((r * 7919) % 1000003) * 0.37;
-    volatile double ab = (lane[0] + lane[1]), cd = (lane[2] + lane[3]);
-    volatile double ef = (lane[4] + lane[5]), gh = (lane[6] + lane[7]);
-    volatile double lo = ab + cd, hi = ef + gh;
-    double ref = lo + hi;
+    volatile double lane[32] = { 0 };
+    for (int64_t r = 0; r < n; r++) lane[r & 31] += (double)((r * 7919) % 1000003) * 0.37;
+    double ref = sr_lanes_ref(lane);
     static const char* const q[] = { "(select {s: (sum x) from: T})",
                                      "(select {s: (sum (+ x 0.5)) from: T})",
                                      "(select {a: (avg (+ x 0.25)) from: T})", NULL };
@@ -3070,7 +3164,8 @@ static test_result_t test_scalar_route_f64_bits(void) {
 
 /* Fix round 2: the lanes' combine order is the fixed tree, never a fold:
  * x[0] = 2^53 and x[1..7] = 1.0 (every other row 0) sum to exactly
- * 2^53 + 6 (lane 0's 2^53 + 1 rounds to 2^53, the other pairs are exact);
+ * 2^53 + 6 (lanes 0 and 1: 2^53 + 1 rounds to 2^53, the other pairs are
+ * exact);
  * a left fold gives 2^53.  Both generations, serially. */
 static test_result_t test_scalar_route_f64_combine(void) {
     const int64_t n = 60000;
@@ -3091,34 +3186,116 @@ static test_result_t test_scalar_route_f64_combine(void) {
     PASS();
 }
 
-/* Fix round 2: a piece starting at a row not a multiple of 8 realigns
+#ifdef DEBUG
+/* #1628: a keyless sum, min, max, prod, first or last over a plain numeric
+ * column runs a typed loop, one per column type: no row of it goes through
+ * the scalar route's generic per-row path (scalar_accum_agg, which read
+ * every row through a type switch and dispatched the aggregate per row at
+ * 100 to 140 instructions a row).  The control, a prod over an integer
+ * column with a null, still takes that path, so the counter is live. */
+static test_result_t test_scalar_route_typed_loops(void) {
+    sr_eval_ok("(set KT (table [v fv h i32 i16 u8 ts] (list (- (% (* (til 100000) 7919) 1000003) 500000)"
+               " (/ (as 'F64 (% (* (til 100000) 7919) 1000003)) 7.0)"
+               " (as 'F32 (/ (as 'F64 (% (til 100000) 1000)) 4.0))"
+               " (as 'I32 (% (til 100000) 1000)) (as 'I16 (% (til 100000) 300)) (as 'U8 (% (til 100000) 200))"
+               " (as 'TIMESTAMP (til 100000)))))");
+    sr_eval_ok("(set KN (update {fv: 0Nf from: KT where: (== (% (til 100000) 97) 0)}))");
+    static const char* const cols[] = { "v", "fv", "h", "i32", "i16", "u8", "ts" };
+    static const char* const ops[] = { "sum", "min", "max", "prod", "first", "last" };
+    char q[256];
+    for (size_t c = 0; c < sizeof cols / sizeof cols[0]; c++)
+        for (size_t o = 0; o < sizeof ops / sizeof ops[0]; o++) {
+            if (!strcmp(cols[c], "ts") && (!strcmp(ops[o], "sum") || !strcmp(ops[o], "prod"))) continue;
+            for (int t = 0; t < 2; t++) {
+                if (t && strcmp(cols[c], "fv")) continue;      /* KN: the F64 column with nulls */
+                snprintf(q, sizeof q, "(select {s: (%s %s) from: %s})", ops[o], cols[c], t ? "KN" : "KT");
+                int64_t before = ray_group_test_scalar_generic_rows();
+                ray_t* r = ray_eval_str(q);
+                TEST_ASSERT_FMT(r && !RAY_IS_ERR(r), "%s failed", q);
+                ray_release(r);
+                int64_t rows = ray_group_test_scalar_generic_rows() - before;
+                TEST_ASSERT_FMT(rows == 0, "%s: %lld rows through the generic per-row path", q, (long long)rows);
+            }
+        }
+    sr_eval_ok("(set KI (update {v: 0Nl from: KT where: (== (% (til 100000) 97) 0)}))");
+    int64_t before = ray_group_test_scalar_generic_rows();
+    sr_eval_ok("(select {s: (prod v) from: KI})");
+    TEST_ASSERT_FMT(ray_group_test_scalar_generic_rows() - before >= 100000,
+                    "control: %lld rows", (long long)(ray_group_test_scalar_generic_rows() - before));
+    PASS();
+}
+#endif
+
+/* Fix round 2: a piece starting at a row not a multiple of 32 realigns
  * through the head loop; the cut sum equals the whole block's and the lane
  * reference, on lane-weighted data where any lane mix-up changes the bits.
  * (The engine's tasks and pieces start 1024-aligned: the hook drives the
  * staged piece function directly.) */
 static test_result_t test_scalar_route_f64_unaligned(void) {
     const int64_t n = 5000;
-    static const double m[8] = { -11, 11, -1, 1, 11, 1, -13, 1 };
+    static const double m[32] = { -11, 11, -1, 1, 11, 1, -13, 1, 7, -7, 3, -3, 13, -1, 5, -5,
+                                  -3, 3, -7, 7, 1, -11, 11, -13, 5, -5, 13, -1, -1, 1, 3, -3 };
     static double d[5000];
     static const int64_t row0s[] = { 0, 3, 1021 };
     static const int64_t cuts[] = { 5, 13, 1000, 1027, 2049, 4099 };
     for (size_t k = 0; k < sizeof row0s / sizeof row0s[0]; k++) {
         int64_t row0 = row0s[k];
-        volatile double lane[8] = { 0 };
+        volatile double lane[32] = { 0 };
         for (int64_t r = 0; r < n; r++) {
-            d[r] = 0.37 * (double)(((r + row0) * 7919) % 1000003) * m[(r + row0) & 7];
-            lane[(r + row0) & 7] += d[r];
+            d[r] = 0.37 * (double)(((r + row0) * 7919) % 1000003) * m[(r + row0) & 31];
+            lane[(r + row0) & 31] += d[r];
         }
-        volatile double ab = lane[0] + lane[1], cd = lane[2] + lane[3];
-        volatile double ef = lane[4] + lane[5], gh = lane[6] + lane[7];
-        volatile double lo = ab + cd, hi = ef + gh;
-        double ref = lo + hi, whole, cut;
+        double ref = sr_lanes_ref(lane), whole, cut;
         ray_group_test_f64_lanes(d, row0, n, cuts, (int)(sizeof cuts / sizeof cuts[0]), &whole, &cut);
         TEST_ASSERT_FMT(memcmp(&whole, &ref, sizeof ref) == 0, "row0 %lld: whole %.17g vs ref %.17g",
                         (long long)row0, whole, ref);
         TEST_ASSERT_FMT(memcmp(&cut, &ref, sizeof ref) == 0, "row0 %lld: cut %.17g vs ref %.17g",
                         (long long)row0, cut, ref);
     }
+    PASS();
+}
+
+/* #1363 review: the eager sum / avg of a float vector and the select's
+ * scalar route add the same lanes over the same chunks, so they give the
+ * same bits for F64 and F32, with nulls or without, one chunk or many, and
+ * at 8388609 rows, where a chunk holds two blocks (RED_MAX_CHUNKS chunks of
+ * RED_BLOCK rows end one row short).  The values are large and non-integral,
+ * so any other order shows in the low bits. */
+static test_result_t test_eager_select_float_bits(void) {
+    static const int64_t ns[] = { 1000, 70000, 8388609 };
+    static const char* const qs[][2] = {
+        { "(sum fx)", "(first (at (select {s: (sum fx) from: FT}) 's))" },
+        { "(avg fx)", "(first (at (select {s: (avg fx) from: FT}) 's))" },
+    };
+    for (size_t k = 0; k < sizeof ns / sizeof ns[0]; k++)
+        for (int shape = 0; shape < 4; shape++) {
+            const int64_t n = ns[k];
+            const bool f32 = shape & 1, nulls = shape & 2;
+            if (n > 70000 && shape) continue;                 /* the long one: F64 only */
+            ray_t* v = ray_vec_new(f32 ? RAY_F32 : RAY_F64, n); v->len = n;
+            for (int64_t r = 0; r < n; r++) {
+                double x = (double)((r * 7919) % 1000003) * 1.0000001e10 + 0.37 * (double)(r % 13);
+                bool nul = nulls && r % 7 == 0;
+                if (f32) ((float*)ray_data(v))[r] = nul ? NULL_F32 : (float)(x * 1e-12);
+                else ((double*)ray_data(v))[r] = nul ? NULL_F64 : x;
+            }
+            if (nulls) v->attrs |= RAY_ATTR_HAS_NULLS;
+            ray_env_set(ray_sym_intern("fx", 2), v); ray_release(v);
+            sr_eval_ok("(set FT (table [fx] (list fx)))");
+            for (size_t q = 0; q < sizeof qs / sizeof qs[0]; q++) {
+                ray_t* a = sr_eval(qs[q][0]);
+                ray_t* b = sr_eval(qs[q][1]);
+                TEST_ASSERT_FMT(a && !RAY_IS_ERR(a) && a->type == -RAY_F64 && b && !RAY_IS_ERR(b) && b->type == -RAY_F64,
+                                "n %lld shape %d: %s", (long long)n, shape, qs[q][0]);
+                bool same = memcmp(&a->f64, &b->f64, sizeof a->f64) == 0;
+                double av = a->f64, bv = b->f64;
+                sr_drop(a); sr_drop(b);
+                TEST_ASSERT_FMT(same, "n %lld %s%s: %s %a vs select %a", (long long)n, f32 ? "F32" : "F64",
+                                nulls ? " nulls" : "", qs[q][0], av, bv);
+            }
+        }
+    sr_eval_ok("(set FT 0)");
+    sr_eval_ok("(set fx 0)");
     PASS();
 }
 
@@ -3267,7 +3444,7 @@ static test_result_t test_da_route(void) {
 static test_result_t test_da_route_shapes(void) {
     ray_group_test_route(1);
     /* a SYM key: slots over the domain's ids (never ordered by raw id) */
-    SR_SAME("(select {c: (count k) s: (sum v) from: T by: s})", 0);
+    SR_SAME("(select {c: (count k) sv: (sum v) from: T by: s})", 0);
     /* SYM inputs (domain order, widths per piece), strlen, FIRST / LAST */
     SR_SAME("(select {mn: (min s) mx: (max s) l: (avg (strlen s)) f: (first v) z: (last f) from: T by: g})", 0);
     /* PROD, second moments, ALL / ANY, F32 / DATE / BOOL / U8 inputs */
@@ -3349,8 +3526,8 @@ static test_result_t test_sp_dyn_route(void) {
     static const char* const q2[] = {
         "(select {c: (count k) from: T by: s desc: c take: 3})",                     /* SYM, count only */
         "(select {c: (count k) s: (sum k) a: (avg g) from: T by: u desc: c take: 3})", /* sums, first pass */
-        "(select {c: (count k) s: (sum k) from: T by: s desc: c take: 3})",          /* SYM: the sum pass */
-        "(select {c: (count k) s: (sum h) from: T where: (> g 0) by: s desc: c take: 2})",
+        "(select {c: (count k) sv: (sum k) from: T by: s desc: c take: 3})",          /* SYM: the sum pass */
+        "(select {c: (count k) sv: (sum h) from: T where: (> g 0) by: s desc: c take: 2})",
         NULL };
     ray_group_test_route(2);                       /* skip v2 and the direct array */
     for (int i = 0; q2[i]; i++) SR_SAME(q2[i], 0);
@@ -3394,7 +3571,7 @@ static test_result_t test_radix_route_shapes(void) {
         { "(select {c: (count k) s: (sum h) from: T where: (> k 140000) by: {g: g u: u}})", 0 },
         { "(select {s: (sum h) a: (avg u) from: T where: (> k 50000) by: {d: d b: b}})", 0 },
         /* phase 1: a SYM key under a rowsel, every streaming op, strlen */
-        { "(select {s: (sum v) mx: (max f) mn: (min d) from: T where: (> g 2) by: s})", 0 },
+        { "(select {sv: (sum v) mx: (max f) mn: (min d) from: T where: (> g 2) by: s})", 0 },
         { "(select {f: (first v) l: (last f) vr: (var v) p: (prod b) mn: (min s) mx: (max s) "
           "n: (sum (strlen s)) e: (avg e) sd: (stddev g) from: T by: {g: g b: b}})", 0 },
         { "(select {p: (pearson_corr f k) w: (wavg k f) c: (cov h g) from: T by: {g: g u: u}})", 0 },
@@ -3475,13 +3652,13 @@ static test_result_t test_radix_route_sparse(void) {
         "(select {s: (sum h) a: (avg k) from: T by: h})",
         "(select {s: (sum h) from: T by: u})",
         "(select {c: (count k) s: (sum k) from: T where: (> k 100) by: h})",
-        "(select {c: (count k) s: (sum h) a: (avg u) from: T by: s})",              /* SYM key, by piece width */
+        "(select {c: (count k) sv: (sum h) a: (avg u) from: T by: s})",              /* SYM key, by piece width */
         /* the emit-filter key range under a sparse selection: bounds by a scan */
         "(select {c: (count k) s: (sum h) from: T where: (< k 1000) by: h desc: c take: 3})",
         "(select {c: (count k) s: (sum u) a: (avg h) from: T where: (> k 180000) by: h desc: c take: 3})",
         /* the emit-filter sparse table (a SYM key never takes the key range):
          * the count arm, then the heavy hitters' sums */
-        "(select {c: (count k) s: (sum h) from: T where: (< k 5) by: s desc: c take: 2})",
+        "(select {c: (count k) sv: (sum h) from: T where: (< k 5) by: s desc: c take: 2})",
         NULL };
     ray_group_test_route(2);
     for (int i = 0; qs[i]; i++) {
@@ -3573,9 +3750,9 @@ static test_result_t test_radix_route_serial(void) {
     sr_eval_ok("(.db.splayed.set \"" SR_TMP "/sm0/\" SM {compress: false})");
     sr_eval_ok("(.db.splayed.set \"" SR_TMP "/sm2/\" SM {compress: true})");
     static const struct { const char* q; uint64_t mat; } qs[] = {
-        { "(select {c: (count k) s: (sum v) a: (avg f) from: T by: {g: g s: s}})", 0 },
+        { "(select {c: (count k) sv: (sum v) a: (avg f) from: T by: {g: g s: s}})", 0 },
         { "(select {c: (count k) s: (sum v) from: T where: (> k 100) by: v})", 0 },
-        { "(select {m: (med v) s: (sum f) from: T by: s})", 1 },
+        { "(select {m: (med v) sv: (sum f) from: T by: s})", 1 },
         { "(select {m: (med f) from: T where: (> g 2) by: {g: g s: s}})", 1 },
         { "(select {s: (sum v) c: (count k) from: T by: t})", 0 },       /* STR key: string-domain ids */
         { "(select {m: (med v) a: (avg f) from: T by: {t: t g: g}})", 1 },
@@ -4089,8 +4266,8 @@ static test_result_t test_v2_sel_key_types(void) {
         sr_evalf_ok("(set T (.db.splayed.get \"%s\"))", gen ? SR_TMP "/kt2/" : SR_TMP "/kt0/");
         for (int i = 0; keys[i]; i++) {
             char a[256], b[256];
-            snprintf(a, sizeof a, "(select {c: (count h) s: (sum h) from: T where: (> h 500000) by: %s asc: %s})", keys[i], keys[i]);
-            snprintf(b, sizeof b, "(select {c: (count h) s: (sum h) from: (select {from: T where: (> h 500000)}) by: %s asc: %s})",
+            snprintf(a, sizeof a, "(select {c: (count h) sv: (sum h) from: T where: (> h 500000) by: %s asc: %s})", keys[i], keys[i]);
+            snprintf(b, sizeof b, "(select {c: (count h) sv: (sum h) from: (select {from: T where: (> h 500000)}) by: %s asc: %s})",
                      keys[i], keys[i]);
             agg_route_reset();
             ray_t* ra = sr_eval(a);
@@ -4120,9 +4297,9 @@ static test_result_t test_v2_sym_key_parted(void) {
             sr_evalf_ok("(.db.splayed.set \"" SR_TMP "/sp%d/2024.01.0%d/t/\" "
                         "(table [s v] (list (as 'SYMBOL (map (fn [j] (format \"w%%\" (%% j %d))) (til 70000))) (til 70000))) "
                         "\"" SR_TMP "/sp%d/.sym\" {compress: %s})", gen, p + 1, p ? 300 : 20, gen, gen ? "true" : "false");
-    ray_t* a = sr_eval("(select {c: (count v) s: (sum v) from: (.db.parted.get \"" SR_TMP "/sp0\" 't) by: s})");
+    ray_t* a = sr_eval("(select {c: (count v) sv: (sum v) from: (.db.parted.get \"" SR_TMP "/sp0\" 't) by: s})");
     ray_enc_counters_reset();
-    ray_t* b = sr_eval("(select {c: (count v) s: (sum v) from: (.db.parted.get \"" SR_TMP "/sp2\" 't) by: s})");
+    ray_t* b = sr_eval("(select {c: (count v) sv: (sum v) from: (.db.parted.get \"" SR_TMP "/sp2\" 't) by: s})");
     ray_enc_counters_t k; ray_enc_counters_get(&k);
     TEST_ASSERT_TRUE(a && b && !RAY_IS_ERR(a) && !RAY_IS_ERR(b));
     ray_t* fa = ray_fmt(a, 0); ray_t* fb = ray_fmt(b, 0);
@@ -4499,9 +4676,11 @@ static test_result_t test_v2_route_shapes(void) {
         { "(select {p: (pearson_corr f g) c: (count k) from: T by: {h: h g: g}})", R_RADIX },
         { "(select {c: (count k) s: (sum f) from: T by: {c1: c1 c2: c2}})", R_LOCAL },
         { "(select {c: (count k) s: (sum f) mn: (min n) from: T by: nk})", R_LOCAL },
-        { "(select {s: (sum f) v: (var n) from: T where: (> g 2) by: s})", R_LOCAL },
+        { "(select {sv: (sum f) v: (var n) from: T where: (> g 2) by: s})", R_LOCAL },
         { "(select {x: (max f) c: (count k) from: T where: (> k 1000) by: {d: d u: u}})", R_PART },
-        { "(select {x: (sum f) p: (pearson_corr f n) from: T by: {d: d u: u}})", R_PART },
+        { "(select {x: (sum f) p: (cov f n) from: T by: {d: d u: u}})", R_PART },
+        /* pearson_corr's 64-byte pivoted state (#1870): the tablestack strategy */
+        { "(select {x: (sum f) p: (pearson_corr f n) from: T by: {d: d u: u}})", R_TS },
         { "(select {c: (count k) a: (avg nk) from: T by: {nk: nk s: s}})", R_LOCAL },
         { "(select {p: (pearson_corr f g) w: (wavg g f) from: T by: g})", R_LOCAL },    /* binary inputs */
     };
@@ -4542,7 +4721,7 @@ static test_result_t test_v2_route_shapes(void) {
     sr_eval_ok("(.db.splayed.set \"" SR_TMP "/w50/\" W5 {compress: false})");
     sr_eval_ok("(.db.splayed.set \"" SR_TMP "/w52/\" W5 {compress: true})");
     test_result_t r = sr_same_on("(.db.splayed.get \"" SR_TMP "/w50/\")", "(.db.splayed.get \"" SR_TMP "/w52/\")",
-                                 "(select {c: (count k) s: (sum f) from: T by: {g: g s: s}})", UINT64_MAX);
+                                 "(select {c: (count k) sv: (sum f) from: T by: {g: g s: s}})", UINT64_MAX);
     if (r.status != TEST_PASS) return r;
     if ((r = sr_same_on(SR_W0, SR_W2, "(select {m: (med f) c: (count k) from: T by: g})", UINT64_MAX)).status != TEST_PASS) return r;
     if ((r = sr_same_on(SR_W0, SR_W2, "(select {c: (count k) s: (sum n) from: T by: h take: 5})", UINT64_MAX)).status != TEST_PASS) return r;
@@ -4571,7 +4750,7 @@ static test_result_t test_v2_sym_shared_dom(void) {
     sr_eval_ok("(.db.splayed.set \"" SR_TMP "/sd2/\" B \"" SR_TMP "/sd.sym\" {compress: true})");
     ray_pool_destroy(); TEST_ASSERT_EQ_I(ray_pool_init_total(3), RAY_OK);   /* dense at any core count */
     static const char* const qs[] = {
-        "(select {c: (count v) s: (sum v) from: T by: s})",
+        "(select {c: (count v) sv: (sum v) from: T by: s})",
         "(select {c: (count v) mx: (max v) from: T where: (> v 1000) by: s})",
         NULL };
     for (int i = 0; qs[i]; i++) {
@@ -5126,7 +5305,7 @@ static test_result_t test_v2_parted_segment(void) {
  * gate (Task 12) moved them here, at zero. */
 #define SR_Q18 "(select {c: (count h) from: T by: {h: h s: s} take: 10})"
 #define SR_Q35 "(select {one: 1 s: s c: (count s) from: T by: s desc: c take: 10})"
-#define SR_Q39 "(take (select {s: s p: (count s) from: T where: (and (== g 3) (>= d 100) (<= d 400) " \
+#define SR_Q39 "(take (select {s: s p: (count s) from: T where: (and (== g 3) (>= d 2000.04.10) (<= d 2001.02.04) " \
                "(== b false) (!= u 0)) by: s desc: p take: 1010}) -10)"
 #define SR_COMPACT_GROUP "(select {c: (count k) from: T where: (< k 1000) by: g})"
 #define SR_AND_COUNT "(count (select {from: T where: (and (== g 3) (!= u 0))}))"
@@ -5161,7 +5340,7 @@ static const char* const sr_clickbench_scan[] = {
     /* q41: TraficSourceID IN (-1, 6) later in a chain of == conjuncts: on a
      * parted table the `in` conjunct reads each segment by range and is
      * intersected with the selection (exec_in_parted_selection, P3 Task 12) */
-    "(select {h: h d: d c: (count h) from: T where: (and (== g 3) (>= d 100) (<= d 400) (== b false) "
+    "(select {h: h d: d c: (count h) from: T where: (and (== g 3) (>= d 2000.04.10) (<= d 2001.02.04) (== b false) "
     "(in u [1 6]) (!= h 0)) by: {h: h d: d} desc: c take: 10})",                         /* q41 */
     NULL,
 };
@@ -5315,6 +5494,16 @@ static test_result_t test_parted_eval_group_keep(void) {
         /* q12: the inner implicit group feeds an outer that reads g, s, h */
         { "(select {c: (count h) from: (select {from: T where: (!= u 0) by: {g: g s: s h: h}}) "
           "by: {g: g s: s} desc: c take: 10})", 0, "kvdb" },
+        /* A multi-key outer by: is a literal SYM vector; it must not
+         * disable the nested projection hint. */
+        { "(select {c: (count (distinct h)) from: (select {from: T where: (!= u 0) by: [g s h]}) "
+          "by: [g s] desc: c take: 10})", 0, "kvdb" },
+        /* An outer filter on a bound non-callable value (a lambda parameter,
+         * a global) cannot read a column: the nested hint stays narrow. */
+        { "((fn [thr] (select {c: (count h) from: (select {from: T where: (!= u 0) by: {g: g s: s h: h}}) "
+          "where: (>= h thr) by: {g: g s: s} desc: c take: 10})) 0)", 0, "kvdb" },
+        { "(do (set thr 0) (select {c: (count h) from: (select {from: T where: (!= u 0) by: {g: g s: s h: h}}) "
+          "where: (>= h thr) by: {g: g s: s} desc: c take: 10}))", 0, "kvdb" },
         /* q14: key g, distinct k; u in the where: only */
         { "(select {g: g u: (count (distinct k)) from: T where: (!= u 0) by: g desc: u take: 10})", 0, "vdsbh" },
         /* q23: four outputs over s, h, k; g and v in the where: only */
@@ -5341,6 +5530,18 @@ static test_result_t test_parted_eval_group_keep(void) {
         "(select {u: (count (distinct h)) from: T where: (> v 3) by: (% k 3)})",
         "(select {g: g u: (count (distinct k)) from: T where: (> u 250) by: g})",
         "(select {m: (max u) from: (select {from: T where: (> v 3) by: {g: g s: s}}) by: g})",
+        /* a callable bound to a name keeps every column: a global lambda, a
+         * builtin alias, a lambda parameter, eval, resolve, a quoted name */
+        "(do (set fu (fn [z] (+ z u))) (select {m: (sum (fu g)) from: (select {from: T where: (> v 3) by: {g: g s: s}})}))",
+        "(do (set cn count) (select {m: (cn k) from: (select {from: T where: (> v 3) by: {g: g s: s}})}))",
+        "((fn [f] (select {m: (sum (f g)) from: (select {from: T where: (> v 3) by: {g: g s: s}})})) (fn [z] (+ z u)))",
+        /* a container that holds a lambda is callable through first/at/value */
+        "(do (set fu (fn [z] (+ z u))) (set fs (list fu)) (select {m: (sum ((first fs) g)) from: (select {from: T where: (> v 3) by: {g: g s: s}})}))",
+        "(do (set fu (fn [z] (+ z u))) (set fs (list fu)) (select {m: (sum ((at fs 0) g)) from: (select {from: T where: (> v 3) by: {g: g s: s}})}))",
+        "(do (set fu (fn [z] (+ z u))) (set fd (dict [a] (list fu))) (select {m: (sum ((first (value fd)) g)) from: (select {from: T where: (> v 3) by: {g: g s: s}})}))",
+        "((fn [l] (select {m: (sum ((first l) g)) from: (select {from: T where: (> v 3) by: {g: g s: s}})})) (list (fn [z] (+ z u))))",
+        "(select {m: (sum (eval (quote (+ g u)))) from: (select {from: T where: (> v 3) by: {g: g s: s}})})",
+        "(select {m: (sum (resolve 'u)) from: (select {from: T where: (> v 3) by: {g: g s: s}})})",
         NULL,
     };
     for (int i = 0; all[i]; i++) {
@@ -5463,7 +5664,7 @@ static test_result_t test_count_and(void) {
     static const char* const splayed[] = {
         "(and (== g 3) (!= u 0))",
         "(and (> v 100) (< f 150000.0))",                    /* nullable I32 and F64 */
-        "(and (== g 3) (>= d 100) (<= d 400))",
+        "(and (== g 3) (>= d 2000.04.10) (<= d 2001.02.04))",
         "(and (== g 3) (== g 4))",                           /* all false */
         "(and (> k 199990) (== b true) (!= v 0))",
         NULL,
@@ -5595,7 +5796,7 @@ static test_result_t test_parted_nullable_stats(void) {
     static const char* const qs[] = {
         "(select {a: (avg x) b: (avg y) from: T by: g asc: g})",
         "(select {v: (var x) w: (var y) vp: (var_pop x) wp: (var_pop y) from: T by: g asc: g})",
-        "(select {d: (dev x) e: (dev y) s: (stddev x) t: (stddev y) sp: (stddev_pop y) from: T by: g asc: g})",
+        "(select {d: (dev x) e: (dev y) s: (stddev x) t: (stddev y) sp: (dev_pop y) from: T by: g asc: g})",
         "(select {a: (avg x) b: (avg y) v: (var x) d: (dev y) from: T where: (> y 100) by: g asc: g})",
         "(select {one: 1 a: (avg x) v: (var y) from: T by: g asc: g})",
         "(select {a: (avg x) v: (var x) d: (dev x) c: (count x) from: T where: (== 0 (% y 4)) by: g asc: g})",
@@ -6337,7 +6538,63 @@ static test_result_t test_chain_zone_prune(void) {
     PASS();
 }
 
+/* first / last of a stored I64 / F64 column are positional (#1420) and read
+ * the one row from the column's source: a null at that end is the answer,
+ * and nothing is materialized. */
+static test_result_t test_edge_positional_no_materialize(void) {
+    sr_evalf_ok("(.db.splayed.set \"%s/edge/\" (table [v f] (list (concat [0Nl] (til 140000)) "
+                "(concat (as 'F64 (til 140000)) [0Nf]))) {compress: true})", SR_TMP);
+    sr_evalf_ok("(set T (.db.splayed.get \"%s/edge/\"))", SR_TMP);
+    static const char* const q[] = { "(first (at T 'v))", "(last (at T 'f))", NULL };
+    for (int i = 0; q[i]; i++) {
+        ray_enc_counters_reset();
+        ray_t* r = sr_eval(q[i]);
+        TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r) && RAY_ATOM_IS_NULL(r));
+        ray_enc_counters_t k; ray_enc_counters_get(&k);
+        TEST_ASSERT_FMT(k.materialized == 0, "%s materialized %llu", q[i], (unsigned long long)k.materialized);
+        sr_drop(r);
+    }
+    PASS();
+}
+
+/* The directory of a generation-2 TIMESPAN column answers min/max of an
+ * all-null column with 0Nn, as every route does (#1419), and a column with
+ * values with its extremes.  No query reaches it for TIMESPAN today
+ * (reduce_src_type, select_aggs_from_metadata), so it is called directly. */
+static test_result_t test_dir_answer_timespan_null(void) {
+    char cmd[400];
+    snprintf(cmd, sizeof cmd, "(.db.splayed.set \"%s/\" (table [v w] (list (take [0Nn] 140000) "
+             "(as 'TIMESPAN (* (til 140000) (at [1 0N] (%% (til 140000) 2)))))) {compress: true})",
+             ray_test_tmp(SR_TMP "/span"));
+    ray_t* r = ray_eval_str(cmd);
+    TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r));
+    ray_release(r);
+    ray_t* t = ray_read_splayed(ray_test_tmp(SR_TMP "/span"), NULL);
+    TEST_ASSERT_TRUE(t && !RAY_IS_ERR(t));
+    ray_col_meta_t m;
+    TEST_ASSERT_TRUE(ray_table_col_meta(t, ray_sym_intern("v", 1), &m));
+    TEST_ASSERT_TRUE(m.enc != NULL && m.type == RAY_TIMESPAN);
+    for (int k = 0; k < 2; k++) {
+        ray_t* a = ray_dir_answer(m.enc, k ? OP_MAX : OP_MIN);
+        TEST_ASSERT_TRUE(a && !RAY_IS_ERR(a));
+        TEST_ASSERT_EQ_I(a->type, -RAY_TIMESPAN);
+        TEST_ASSERT_TRUE(RAY_ATOM_IS_NULL(a));
+        ray_release(a);
+    }
+    TEST_ASSERT_TRUE(ray_table_col_meta(t, ray_sym_intern("w", 1), &m));
+    TEST_ASSERT_TRUE(m.enc != NULL);
+    ray_t* lo = ray_dir_answer(m.enc, OP_MIN);
+    ray_t* hi = ray_dir_answer(m.enc, OP_MAX);
+    TEST_ASSERT_TRUE(lo && hi && !RAY_IS_ERR(lo) && !RAY_IS_ERR(hi));
+    TEST_ASSERT_EQ_I(lo->i64, 0);
+    TEST_ASSERT_EQ_I(hi->i64, 139998);
+    ray_release(lo); ray_release(hi); ray_release(t);
+    PASS();
+}
+
 const test_entry_t scanrange_entries[] = {
+    { "scanrange/dir_answer_timespan_null", test_dir_answer_timespan_null, sr_rt_setup, sr_rt_teardown },
+    { "scanrange/edge_positional_no_materialize", test_edge_positional_no_materialize, sr_rt_setup, sr_rt_teardown },
     { "scanrange/walk_gen0_zero_copy",     test_walk_gen0_zero_copy,     sr_setup,    sr_teardown },
     { "scanrange/walk_gen2_vectors",       test_walk_gen2_vectors,       sr_setup,    sr_teardown },
     { "scanrange/walk_decoded_cache",      test_walk_decoded_cache,      sr_setup,    sr_teardown },
@@ -6416,6 +6673,10 @@ const test_entry_t scanrange_entries[] = {
     { "scanrange/scalar_route_mixed", test_scalar_route_mixed, srr_setup, srr_teardown },
     { "scanrange/scalar_route_f64_combine", test_scalar_route_f64_combine, srr_setup, srr_teardown },
     { "scanrange/scalar_route_f64_unaligned", test_scalar_route_f64_unaligned, srr_setup, srr_teardown },
+#ifdef DEBUG
+    { "scanrange/scalar_route_typed_loops", test_scalar_route_typed_loops, sr_rt_setup, sr_rt_teardown },
+#endif
+    { "scanrange/eager_select_float_bits", test_eager_select_float_bits, srr_setup, srr_teardown },
     { "scanrange/da_route",           test_da_route,           srr_setup, srr_teardown },
     { "scanrange/da_route_shapes",    test_da_route_shapes,    srr_setup, srr_teardown },
     { "scanrange/da_route_parted",    test_da_route_parted,    srr_setup, srr_teardown },

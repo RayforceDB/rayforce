@@ -38,6 +38,7 @@
 #include "table/domain.h"
 #include "lang/eval.h"
 #include "store/hnsw.h"
+#include "store/embmodel.h"
 #include "store/csr.h"
 #include "store/part.h"
 #include "ops/datalog.h"
@@ -96,8 +97,7 @@ static atomic_flag  dfd_lock_flag = ATOMIC_FLAG_INIT;
 static bool dfd_enabled(void) {
     static int on = -1;
     if (on < 0) {
-        const char* e = getenv("RAY_DFD");
-        on = (e && *e && *e != '0') ? 1 : 0;
+        on = ray_env_flag("RAY_DFD") ? 1 : 0;
     }
     return on == 1;
 }
@@ -176,7 +176,7 @@ static void dfd_report(const char* who, const void* p) {
     backtrace_symbols_fd(frames, n, 2);
 #endif
     fflush(stderr);
-    if (!getenv("RAY_DFD_NO_ABORT")) abort();
+    if (!ray_env_flag("RAY_DFD_NO_ABORT")) abort();
 }
 
 /* Called from cow.c (ray_release / ray_retain). */
@@ -193,6 +193,58 @@ static void dfd_validate_freelists(void);
 #define dfd_add(p)              ((void)0)
 #define dfd_remove(p)           ((void)0)
 #define dfd_purge_range(lo, hi) ((void)0)
+#endif
+
+/* A spill mapping is MAP_SHARED over its file, so a fork()ed child that
+ * inherited it would write the parent's pages: its frees, allocations and
+ * reference counts would rewrite blocks and freelist links the parent still
+ * reads (#1138).  The runtime's contract is that a forked child execs (the
+ * process's own children do, through system() and popen()), so a spill
+ * mapping is not inherited at all: the child of a fork() has no mapping
+ * there, and a child that breaks the contract and reaches spilled memory
+ * faults at once instead of corrupting the parent.  Copying the spilled
+ * bytes into the child instead would put them back in RAM in every child,
+ * a fork()+exec() one included, which is what spilling avoids.  Linux
+ * marks the range MADV_DONTFORK; macOS and the BSDs give it no inheritance
+ * with minherit (VM_INHERIT_NONE from <mach/vm_inherit.h> on macOS,
+ * INHERIT_NONE or MAP_INHERIT_NONE from <sys/mman.h> on the BSDs).  A
+ * POSIX platform with none of these fails to compile rather than keep the
+ * shared inheritance silently; WebAssembly has no fork().  A call the
+ * kernel refuses is reported once on stderr: the mapping stays usable, only
+ * the guard is missing. */
+#if RAY_HEAP_FILE_SPILL
+#if defined(__APPLE__)
+#  include <mach/vm_inherit.h>   /* VM_INHERIT_NONE, for minherit */
+#endif
+#if defined(MADV_DONTFORK)
+#  define RAY_SPILL_NO_FORK(p, len)  madvise((p), (len), MADV_DONTFORK)
+#  define RAY_SPILL_NO_FORK_CALL     "madvise(MADV_DONTFORK)"
+#elif defined(__linux__)
+#  error "MADV_DONTFORK is needed: spill mappings must not be inherited by fork() (#1138)"
+#elif defined(__APPLE__) && defined(VM_INHERIT_NONE)
+#  define RAY_SPILL_NO_FORK(p, len)  minherit((p), (len), VM_INHERIT_NONE)
+#  define RAY_SPILL_NO_FORK_CALL     "minherit(VM_INHERIT_NONE)"
+#elif defined(INHERIT_NONE)
+#  define RAY_SPILL_NO_FORK(p, len)  minherit((p), (len), INHERIT_NONE)
+#  define RAY_SPILL_NO_FORK_CALL     "minherit(INHERIT_NONE)"
+#elif defined(MAP_INHERIT_NONE)
+#  define RAY_SPILL_NO_FORK(p, len)  minherit((p), (len), MAP_INHERIT_NONE)
+#  define RAY_SPILL_NO_FORK_CALL     "minherit(MAP_INHERIT_NONE)"
+#elif defined(RAY_OS_WASM) || defined(__EMSCRIPTEN__)
+#  define RAY_SPILL_NO_FORK(p, len)  ((void)(p), (void)(len), 0)   /* no fork() */
+#  define RAY_SPILL_NO_FORK_CALL     "none"
+#else
+#  error "no way to keep spill mappings from being inherited by fork() on this platform (#1138)"
+#endif
+static void heap_spill_no_fork(void* p, size_t len) {
+    if (RAY_SPILL_NO_FORK(p, len) != 0) {
+        static _Atomic(bool) warned = false;
+        if (!atomic_exchange_explicit(&warned, true, memory_order_relaxed))
+            fprintf(stderr, "rayforce: %s on a spill mapping failed (errno %d %s): "
+                            "a forked child would share spilled memory\n",
+                    RAY_SPILL_NO_FORK_CALL, errno, strerror(errno));
+    }
+}
 #endif
 
 /* Portable disk-block preallocation.  Returns 0 on success, errno-style
@@ -348,9 +400,9 @@ void ray_mem_trace_end(ray_mem_trace_t* out) {
  * never OOM-kill).  When a new anon mapping would push this past the
  * watermark, it is routed to a spill file instead — or, when no spill file can
  * be made, to RAM anyway: this never rejects work, it just picks disk over
- * RAM.  A spill mapping is MAP_SHARED: after fork() parent and child share
- * it instead of each having a copy, so a child that keeps running rayforce
- * code must not write blocks the parent spilled. */
+ * RAM.  A spill mapping is MAP_SHARED, and a fork()ed child does not inherit
+ * it (heap_spill_no_fork): a child that keeps running rayforce code faults on
+ * spilled memory rather than writing the parent's pages. */
 static _Atomic(int64_t) g_anon_committed = 0;
 static _Atomic(int64_t) g_anon_watermark = 0;   /* 0 = the default (heap_anon_watermark) */
 static _Atomic(int64_t) g_anon_peak      = 0;   /* high-water of g_anon_committed */
@@ -575,20 +627,19 @@ static void heap_unlock(void* p, size_t size) {
  * and the pages released plainly. */
 static void heap_release_block(ray_heap_t* h, int pidx, ray_t* blk, size_t bsize) {
     if (pidx < 0) {   /* a pool h does not track: its lock unknown */
-        (void)ray_vm_release_block_any(blk, bsize, false);
+        (void)ray_vm_release_block_any(blk, bsize);
         return;
     }
     ray_pool_entry_t* pe = &h->pools[pidx];
-    bool hp = pe->hugepage != 0;
-    if (!pe->locked) { ray_vm_release_block(blk, bsize, hp); return; }
-    int r = ray_vm_release_block_locked(blk, bsize, hp);
+    if (!pe->locked) { ray_vm_release_block(blk, bsize); return; }
+    int r = ray_vm_release_block_locked(blk, bsize);
     if (r == 0) return;
 #if defined(RAY_OS_LINUX)
     atomic_fetch_add_explicit(&g_lock_failed, 1, memory_order_relaxed);
 #endif
     heap_unlock(pe->base, BSIZEOF(pe->pool_order));
     pe->locked = 0;
-    if (r < 0) ray_vm_release_block(blk, bsize, hp);
+    if (r < 0) ray_vm_release_block(blk, bsize);
 }
 
 static void direct_cache_unlock_all(void);
@@ -798,7 +849,8 @@ static bool heap_unpark(ray_heap_t* h, bool spill, bool relock);
 static void heap_unpark_all(ray_heap_t* h);
 static bool heap_make_room(size_t bytes);
 static int64_t heap_decay_threshold_ms(void);
-static void heap_abandon_spill(ray_heap_t* h);
+static void heap_abandon_pools(ray_heap_t* h);
+static int64_t heap_release_free_pages(ray_heap_t* h);
 
 /* --------------------------------------------------------------------------
  * Freelist operations (circular sentinel via fl_prev/fl_next)
@@ -896,14 +948,59 @@ static void heap_coalesce(ray_heap_t* h, ray_t* blk,
  * heap_add_pool implementation
  * -------------------------------------------------------------------------- */
 
-static bool heap_add_pool(ray_heap_t* h, uint8_t order) {
-    if (h->pool_count >= RAY_MAX_POOLS) return false;
+/* The pools of a heap grow with it.  A heap holds at most RAY_MAX_POOLS
+ * pools, and with every pool the standard 32 MB that count was a ceiling of
+ * 16 GB of small blocks per heap, whatever RAM and disk had left: a query
+ * whose small blocks outgrew it (a boxed cell per row over 100M rows)
+ * spilled pool after pool and then failed a 16-byte allocation at the
+ * count, an `oom` with the disk half empty.  Now the first
+ * HEAP_POOL_GROW_EVERY pools are standard, the next that many twice the
+ * size, and so on for HEAP_POOL_GROW_MAX doublings (512 MB): the count then
+ * holds ~158 GB.  The doublings stop there because ray_pool_of finds a
+ * block's pool by walking 32 MB strides down to the header — up to 16 for
+ * a 512 MB pool, a fast path for the standard pool only — and because a
+ * pool past the watermark is a spill file of its size, preallocated.
+ * Nothing on the allocation or free path changes: the orders are read when
+ * a pool is added.  The test seam sets the count and the growth. */
+#define HEAP_POOL_GROW_EVERY 64u
+#define HEAP_POOL_GROW_MAX   4u
+static _Atomic(uint32_t) g_pool_max        = RAY_MAX_POOLS;
+static _Atomic(uint32_t) g_pool_grow_every = HEAP_POOL_GROW_EVERY;
+static _Atomic(uint32_t) g_pool_grow_max   = HEAP_POOL_GROW_MAX;
+#ifdef DEBUG
+void ray_heap_test_pool_growth(uint32_t max_pools, uint32_t grow_every, uint32_t grow_max) {
+    atomic_store_explicit(&g_pool_max, max_pools ? max_pools : RAY_MAX_POOLS, memory_order_relaxed);
+    atomic_store_explicit(&g_pool_grow_every, grow_every ? grow_every : HEAP_POOL_GROW_EVERY, memory_order_relaxed);
+    atomic_store_explicit(&g_pool_grow_max, grow_max == UINT32_MAX ? HEAP_POOL_GROW_MAX : grow_max, memory_order_relaxed);
+}
+static _Atomic(uint32_t) g_pool_refuse_over = 0;   /* 0: off */
+void ray_heap_test_pool_refuse(uint8_t max_order) {
+    atomic_store_explicit(&g_pool_refuse_over, max_order, memory_order_relaxed);
+}
+static bool heap_pool_refused_for_test(uint8_t pool_order) {
+    uint32_t max = atomic_load_explicit(&g_pool_refuse_over, memory_order_relaxed);
+    return max && pool_order > max;
+}
+#else
+#define heap_pool_refused_for_test(pool_order) ((void)(pool_order), false)
+#endif
+/* The order of the pool a heap of pool_count pools adds for a block of
+ * `order`: a block of a pool's own order or more takes a pool one order
+ * larger (its header and the block), a smaller one a standard pool grown by
+ * the heap's doublings so far. */
+static uint8_t heap_pool_order_for(const ray_heap_t* h, uint8_t order) {
+    if (order >= RAY_HEAP_POOL_ORDER) return (uint8_t)(order + 1);
+    uint32_t every = atomic_load_explicit(&g_pool_grow_every, memory_order_relaxed);
+    uint32_t k = h->pool_count / (every ? every : 1);
+    uint32_t cap = atomic_load_explicit(&g_pool_grow_max, memory_order_relaxed);
+    if (k > cap) k = cap;
+    return (uint8_t)(RAY_HEAP_POOL_ORDER + k);
+}
 
-    uint8_t pool_order;
-    if (order >= RAY_HEAP_POOL_ORDER)
-        pool_order = order + 1;  /* need one order larger for header + block */
-    else
-        pool_order = RAY_HEAP_POOL_ORDER;
+static bool heap_add_pool(ray_heap_t* h, uint8_t order) {
+    if (h->pool_count >= atomic_load_explicit(&g_pool_max, memory_order_relaxed)) return false;
+
+    uint8_t pool_order = heap_pool_order_for(h, order);
 
     if (pool_order > RAY_HEAP_MAX_ORDER) return false;
     size_t pool_size = BSIZEOF(pool_order);
@@ -911,18 +1008,31 @@ static bool heap_add_pool(ray_heap_t* h, uint8_t order) {
     void* mem = NULL;
     int   swap_fd  = -1;
     char* swap_path = NULL;
-
+    /* A grown pool that neither RAM nor a spill file can hold is tried
+     * once more at the standard size: a block that fits a 32 MB pool is not
+     * refused for the 512 MB one the heap's growth asked for. */
+    bool grown = order < RAY_HEAP_POOL_ORDER && pool_order > RAY_HEAP_POOL_ORDER;
+    bool over;
+retry:
     /* Proactively back this pool with a disk spill file if an anon mapping
      * would push our RAM footprint past the watermark — a file-backed pool
      * can't be OOM-killed.  Otherwise take the fast anon path (and still fall
      * back to a spill file below if the kernel refuses the mapping). */
-    bool over = heap_anon_would_exceed(pool_size);
+    over = heap_anon_would_exceed(pool_size);
+    if (heap_pool_refused_for_test(pool_order)) goto refused;
     if (!over)
         mem = ray_vm_alloc_aligned(pool_size, pool_size);
 
 #if !RAY_HEAP_FILE_SPILL
     /* No spill files here: past the watermark the pool comes from RAM. */
     if (!mem && over) mem = ray_vm_alloc_aligned(pool_size, pool_size);
+refused:
+    if (!mem && grown) {
+        grown = false;
+        pool_order = RAY_HEAP_POOL_ORDER;
+        pool_size = BSIZEOF(pool_order);
+        goto retry;
+    }
     if (!mem) return false;
 #else
     if (!mem) do {
@@ -1011,6 +1121,7 @@ static bool heap_add_pool(ray_heap_t* h, uint8_t order) {
             swap_path = NULL;
             break;
         }
+        heap_spill_no_fork(mapped, pool_size);
 
         /* Count the swap-backed pool as committed working set — it is a RAM
          * substitute with preallocated blocks, not an evictable file cache.
@@ -1032,30 +1143,28 @@ static bool heap_add_pool(ray_heap_t* h, uint8_t order) {
     /* No spill file (no writable spill directory, disk full): RAM past the
      * watermark rather than failing the allocation. */
     if (!mem && over) mem = ray_vm_alloc_aligned(pool_size, pool_size);
+refused:
+    if (!mem && grown) {
+        grown = false;
+        pool_order = RAY_HEAP_POOL_ORDER;
+        pool_size = BSIZEOF(pool_order);
+        goto retry;
+    }
     if (!mem) return false;
 #endif /* RAY_HEAP_FILE_SPILL */
-
-    /* Enable transparent huge pages on anon pools (Linux).  Self-aligned
-     * 32MB pools are 2MB-aligned, hence THP-eligible.  Never on file-backed
-     * swap mappings.  Env RAY_HEAP_HUGEPAGE=0 disables (THP-jitter-averse
-     * deployments). */
-    uint8_t pool_hugepage = 0;
-    if (swap_fd < 0) {  /* anon pool only */
-        const char* hp = getenv("RAY_HEAP_HUGEPAGE");
-        if (!(hp && hp[0] == '0'))
-            pool_hugepage = ray_vm_hugepage(mem, pool_size) ? 1 : 0;
-    }
 
     /* --- Write pool header at offset 0 --- */
     ray_t* hdr_block = (ray_t*)mem;
     memset(hdr_block, 0, BSIZEOF(RAY_ORDER_MIN));
     hdr_block->mmod  = 0;
     hdr_block->order = RAY_ORDER_MIN;
+    hdr_block->len   = RAY_POOL_HDR_LEN;  /* the signature's length (ray_pool_hdr_valid) */
     ray_atomic_store(&hdr_block->rc, 1);  /* sentinel: never free */
 
     ray_pool_hdr_t* hdr = (ray_pool_hdr_t*)hdr_block;  /* overlay on aux */
     hdr->heap_id    = h->id;
     hdr->pool_order = pool_order;
+    hdr->magic      = RAY_POOL_HDR_MAGIC;
     hdr->vm_base    = mem;  /* on POSIX, same as aligned base */
 
     /* --- Cascading split: split from pool_order down to RAY_ORDER_MIN.
@@ -1073,7 +1182,6 @@ static bool heap_add_pool(ray_heap_t* h, uint8_t order) {
         .base       = mem,
         .pool_order = pool_order,
         .backed     = (swap_fd >= 0) ? 1 : 0,
-        .hugepage   = pool_hugepage,
         .swap_fd    = swap_fd,
         .swap_path  = swap_path,  /* NULL when not backed */
     };
@@ -1209,10 +1317,14 @@ RAY_INLINE void ray_release_owned_refs(ray_t* v) {
         }
         if (v->type == RAY_LAZY) {
             ray_graph_t* g = RAY_LAZY_GRAPH(v);
-            if (g) {
+            if (g == RAY_LAZY_G_SETTLED && RAY_LAZY_OP(v))       /* its kept result (graph.c) */
+                ray_release((ray_t*)RAY_LAZY_OP(v));
+            else if (g == RAY_LAZY_G_FAILED && RAY_LAZY_OP(v))   /* its kept error */
+                ray_error_free((ray_t*)RAY_LAZY_OP(v));
+            else if (g && !RAY_LAZY_G_STATE(g))
                 ray_graph_free(g);
-                RAY_LAZY_GRAPH(v) = NULL;
-            }
+            if (RAY_LAZY_G_STATE(g)) RAY_LAZY_OP(v) = NULL;
+            RAY_LAZY_GRAPH(v) = NULL;
             if (v->attrs & RAY_LAZY_COLREF) {           /* a column reference holds its table */
                 ray_t** tp = (ray_t**)ray_data(v);
                 if (*tp) { ray_release(*tp); *tp = NULL; }
@@ -1237,6 +1349,13 @@ RAY_INLINE void ray_release_owned_refs(ray_t* v) {
             if (rel) ray_rel_free(rel);
             v->i64 = 0;
             v->attrs &= (uint8_t)~RAY_ATTR_GRAPH;
+            return;
+        }
+        /* I64 atom tagged as an embedding model holds one reference to it. */
+        if (v->type == -RAY_I64 && (v->attrs & RAY_ATTR_EMBMODEL)) {
+            ray_embmodel_release((ray_embmodel_t*)(uintptr_t)v->i64);
+            v->i64 = 0;
+            v->attrs &= (uint8_t)~RAY_ATTR_EMBMODEL;
             return;
         }
         /* I64 atom tagged as a Datalog program owns the program block.  The
@@ -1366,6 +1485,23 @@ bool ray_retain_owned_refs(ray_t* v) {
                 ray_t* t = *(ray_t**)ray_data(v);
                 if (t) ray_retain(t);
             }
+#ifdef DEBUG
+            /* A copy taken while another owner settles the handle would keep
+             * the SETTLING sentinel, and a read of it would wait for a
+             * publication that goes to the original only.  No path copies a
+             * lazy handle; this keeps one from doing so silently. */
+            if (RAY_LAZY_GRAPH(v) == RAY_LAZY_G_SETTLING) {
+                fprintf(stderr, "ray_retain_owned_refs: copy of a lazy handle while it settles\n");
+                abort();
+            }
+#endif
+            if (RAY_LAZY_OP(v) && RAY_LAZY_GRAPH(v) == RAY_LAZY_G_SETTLED)
+                ray_retain((ray_t*)RAY_LAZY_OP(v));      /* the copy keeps the result too */
+            if (RAY_LAZY_OP(v) && RAY_LAZY_GRAPH(v) == RAY_LAZY_G_FAILED) {   /* and its own error */
+                ray_t* e = (ray_t*)RAY_LAZY_OP(v);
+                const char* m = ray_err_msg(e);
+                RAY_LAZY_OP(v) = (ray_op_t*)(m ? ray_error(ray_err_code(e), "%s", m) : ray_error(ray_err_code(e), NULL));
+            }
             return true;
         }
         /* HNSW handle owns its ray_hnsw_t uniquely.  Deep-clone the index
@@ -1395,6 +1531,12 @@ bool ray_retain_owned_refs(ray_t* v) {
         if (v->type == -RAY_I64 && (v->attrs & RAY_ATTR_GRAPH)) {
             v->i64 = 0;
             v->attrs &= (uint8_t)~RAY_ATTR_GRAPH;
+            return true;
+        }
+        /* An embedding model is shared by count: the copy is an owner of
+         * its own, of the same model. */
+        if (v->type == -RAY_I64 && (v->attrs & RAY_ATTR_EMBMODEL)) {
+            ray_embmodel_retain((ray_embmodel_t*)(uintptr_t)v->i64);
             return true;
         }
         /* Datalog program handles follow the graph handle policy: the
@@ -1517,6 +1659,12 @@ static void ray_detach_owned_refs(ray_t* v) {
             v->attrs &= (uint8_t)~RAY_ATTR_GRAPH;
             return;
         }
+        /* The reference to an embedding model moved with the memcpy. */
+        if (v->type == -RAY_I64 && (v->attrs & RAY_ATTR_EMBMODEL)) {
+            v->i64 = 0;
+            v->attrs &= (uint8_t)~RAY_ATTR_EMBMODEL;
+            return;
+        }
         /* Datalog program ownership moved with the memcpy; keep the old
          * block's finalizer from freeing the program now owned by new_v. */
         if (v->type == -RAY_I64 && (v->attrs & RAY_ATTR_DLPROG)) {
@@ -1541,6 +1689,9 @@ static void ray_detach_owned_refs(ray_t* v) {
         case RAY_IDX_HASH:
             ix->u.hash.table = ix->u.hash.gkeys = NULL;
             ix->u.hash.offs  = ix->u.hash.rows  = NULL;
+            /* the delta moved with the header (ray_index_delta_slot) */
+            v->index = NULL;
+            ix->markers &= (uint8_t)~RAY_MARK_HASH_DELTA;
             break;
         case RAY_IDX_SORT:  ix->u.sort.perm = NULL; break;
         case RAY_IDX_BLOOM: ix->u.bloom.bits = NULL; break;
@@ -1644,6 +1795,7 @@ static void* heap_direct_map_file(ray_heap_t* h, size_t map_size,
     if (mapped == MAP_FAILED) {
         close(fd); unlink(path); ray_sys_free(path); return NULL;
     }
+    heap_spill_no_fork(mapped, map_size);
     /* Count as committed working set — a RAM substitute with preallocated
      * blocks (matches heap_add_pool's swap-pool accounting). */
     ray_sys_track_add((int64_t)map_size);
@@ -1749,14 +1901,14 @@ static void direct_cache_release(ray_direct_cache_node_t* node) {
 
 /* Best fitting cached block within the existing waste bound. Exact matches
  * stop the search; similar-sized analytical scratch is the common case. */
-static void* direct_cache_take(size_t need, size_t* out_size, bool* out_locked) {
+static void* direct_cache_take(size_t need, size_t maximum, size_t* out_size, bool* out_locked) {
     direct_cache_lock();
     size_t slack = need / 4;
     if (slack < (2u << 20)) slack = (2u << 20);
     ray_direct_cache_node_t* best = NULL;
     for (ray_direct_cache_node_t* node = g_direct_cache_head; node; node = node->next) {
         size_t bytes = node->map_size;
-        if (bytes >= need && bytes - need <= slack && (!best || bytes < best->map_size)) {
+        if (bytes >= need && bytes <= maximum && bytes - need <= slack && (!best || bytes < best->map_size)) {
             best = node;
             if (bytes == need) break;
         }
@@ -1863,9 +2015,111 @@ static int64_t direct_cache_bytes(void) {
     return (int64_t)b;
 }
 
+/* Transparent huge pages for the direct blocks the cache will not keep.
+ *
+ * A block over the cache's budget is mapped and unmapped by every query
+ * that needs it, and at that size the kernel's share of the query is page
+ * work: a fault per 4 KB page, each zeroing its page, and one
+ * single-threaded munmap walking every page-table entry — 3.5 s of a 13 s
+ * query for the 23 GB radix payload of a 1B-row grouping (6M faults, 5.6M
+ * entries).  Mapped PMD-aligned and advised MADV_HUGEPAGE, the same block
+ * takes 512 times fewer faults and entries; that query ran 13.1 → 8.5 s.
+ * A block the cache keeps pays its faults once and is never unmapped, so
+ * the advice is not given there — and not everywhere, as THP on every
+ * direct block was once a loss (compaction stalls on a fragmented box):
+ * the blocks here are few and large.  Only on a memory budget of 48 GB and
+ * up, whose cache budget is 3 GB at least: a smaller box keeps its direct
+ * blocks as they were, huge pages and early page release
+ * (ray_raw_transient_bytes) alike.  A 32 GB box ran the 100M-row random
+ * query set (4 clients) the same with the advice and without (165 s), so
+ * it gains nothing there for the risk it takes.
+ *
+ * And only where the kernel has the huge pages free now.  With THP defrag
+ * at "madvise" each fault of an advised range the kernel cannot give a
+ * huge page compacts synchronously first, in the faulting thread, and then
+ * falls back to small pages: on a 62 GB box whose free memory was
+ * fragmented the kernel refused ~10,400 of a grouping's huge pages and
+ * granted ~900, the process's system time rose 21 → 58 s and the query
+ * ran 15-40% slower than with no advice.  So the block is advised only if
+ * every NUMA node holds, in free blocks of a PMD page or larger
+ * (/proc/buddyinfo), half again its share of the block and of the advised
+ * blocks still live (g_direct_huge_outstanding) — the workers that fault
+ * the block in run on every node.  Read for each such block (a few per
+ * query, tens of microseconds each).  Whatever cannot be read, or an
+ * advice the kernel refuses, leaves the plain mapping.
+ *
+ * The alignment costs no memory — the surplus of the mapping is unmapped
+ * (ray_vm_alloc_aligned) and map_size stays page-rounded, so the cache
+ * fits such a block as any other should the budget rise before it is
+ * freed.  Linux only. */
+#define RAY_DIRECT_HUGE_MIN_BUDGET  (INT64_C(48) << 30)
+/* Bytes of the live direct blocks advised for huge pages. */
+static _Atomic(int64_t) g_direct_huge_outstanding;
+#ifdef DEBUG
+static _Atomic(int64_t) g_direct_huge_count, g_direct_transient_count;
+static _Atomic(int64_t) g_direct_huge_min_budget = RAY_DIRECT_HUGE_MIN_BUDGET;
+int64_t ray_heap_direct_huge_count(void) {
+    return atomic_load_explicit(&g_direct_huge_count, memory_order_relaxed);
+}
+int64_t ray_heap_direct_huge_outstanding(void) {
+    return atomic_load_explicit(&g_direct_huge_outstanding, memory_order_relaxed);
+}
+int64_t ray_heap_direct_transient_count(void) {
+    return atomic_load_explicit(&g_direct_transient_count, memory_order_relaxed);
+}
+void ray_heap_test_direct_huge_min_budget(int64_t bytes) {
+    atomic_store_explicit(&g_direct_huge_min_budget,
+                          bytes > 0 ? bytes : RAY_DIRECT_HUGE_MIN_BUDGET, memory_order_relaxed);
+}
+#define DIRECT_HUGE_MIN_BUDGET() atomic_load_explicit(&g_direct_huge_min_budget, memory_order_relaxed)
+static _Atomic(int) g_direct_thp_test = -1;   /* -1: the kernel's answer */
+void ray_heap_test_direct_thp(int on) {
+    atomic_store_explicit(&g_direct_thp_test, on < 0 ? -1 : on != 0, memory_order_relaxed);
+}
+#if defined(RAY_OS_LINUX)   /* its one caller, direct_huge_wanted, is Linux only */
+static bool direct_thp_enabled(void) {
+    int t = atomic_load_explicit(&g_direct_thp_test, memory_order_relaxed);
+    return t >= 0 ? t == 1 : ray_vm_thp_enabled();
+}
+#endif
+#else
+#define DIRECT_HUGE_MIN_BUDGET() RAY_DIRECT_HUGE_MIN_BUDGET
+#define direct_thp_enabled() ray_vm_thp_enabled()
+#endif
+/* A memory budget whose direct blocks over the cache budget take huge
+ * pages and an early page release. */
+static bool direct_big_budget(void) {
+    return ray_heap_mem_budget() >= DIRECT_HUGE_MIN_BUDGET();
+}
+/* A block that would take huge pages, should the kernel have them free. */
+static bool direct_huge_wanted(size_t map_size) {
+#if defined(RAY_OS_LINUX)
+    if (!direct_big_budget() || map_size <= direct_cache_budget()) return false;
+    return direct_thp_enabled() && ray_vm_pmd_size() != 0;
+#else
+    (void)map_size;
+    return false;
+#endif
+}
+#if defined(RAY_OS_LINUX)
+/* Whether every node's free blocks of a PMD page or larger hold half again
+ * its share of `want` bytes: 2·n·free >= 3·want.  False when buddyinfo
+ * cannot tell.  Out of line: its node array stays off the allocator's
+ * frame. */
+static __attribute__((noinline)) bool direct_huge_room(int64_t want) {
+    int64_t free_b[RAY_VM_MAX_NODES];
+    int n = ray_vm_free_huge_bytes(free_b, RAY_VM_MAX_NODES);
+    if (n <= 0 || want < 0) return false;
+    for (int i = 0; i < n; i++)
+        if ((unsigned __int128)free_b[i] * 2u * (unsigned)n < (unsigned __int128)want * 3u)
+            return false;
+    return true;
+}
+#endif
+
 /* Direct large allocation: mmap the exact page-rounded size instead of a
  * power-of-2 oversized buddy pool.  Returns a marked ray_t or NULL on failure. */
-static ray_t* heap_alloc_direct(ray_heap_t* h, size_t data_size) {
+static ray_t* heap_alloc_direct(ray_heap_t* h, size_t data_size, bool exact_cache) {
     if (data_size > SIZE_MAX - RAY_DIRECT_HDR - 32 - 4095) return NULL;
     size_t map_size = (RAY_DIRECT_HDR + 32 + data_size + 4095) & ~(size_t)4095;
 
@@ -1879,7 +2133,8 @@ static ray_t* heap_alloc_direct(ray_heap_t* h, size_t data_size) {
     size_t cached_size = 0;
     bool locked = false;
     bool fresh = true;
-    base = direct_cache_take(map_size, &cached_size, &locked);
+    bool hdr_huge = false;
+    base = direct_cache_take(map_size, exact_cache ? map_size : SIZE_MAX, &cached_size, &locked);
     if (base) {
         map_size = cached_size;
         fresh = false;
@@ -1897,7 +2152,23 @@ static ray_t* heap_alloc_direct(ray_heap_t* h, size_t data_size) {
          * Under pressure, give back what is free before deciding
          * (heap_make_room). */
         bool force_file = heap_anon_would_exceed(map_size) && heap_make_room(map_size);
-        if (!force_file)
+        bool huge = !force_file && direct_huge_wanted(map_size);
+#if defined(RAY_OS_LINUX)
+        if (huge) {
+            /* Counted before the kernel is asked, so blocks mapped at once
+             * see each other; given back below unless the advice is taken. */
+            int64_t want = atomic_fetch_add_explicit(&g_direct_huge_outstanding, (int64_t)map_size,
+                                                     memory_order_relaxed) + (int64_t)map_size;
+            /* anon RW, PMD-aligned, counted.  Refused the alignment's extra
+             * address space: the plain mapping below. */
+            if (direct_huge_room(want)) base = ray_vm_alloc_aligned(map_size, ray_vm_pmd_size());
+            if (!base) {
+                huge = false;
+                atomic_fetch_sub_explicit(&g_direct_huge_outstanding, (int64_t)map_size, memory_order_relaxed);
+            }
+        }
+#endif
+        if (!base && !force_file)
             base = ray_vm_alloc(map_size);   /* anon RW, page-aligned, counted */
         if (!base) {
             base = heap_direct_map_file(h, map_size, &swap_fd, &swap_path);
@@ -1906,6 +2177,16 @@ static ray_t* heap_alloc_direct(ray_heap_t* h, size_t data_size) {
             if (!base && force_file) base = ray_vm_alloc(map_size);
             if (!base) return NULL;
         }
+        if (huge) {   /* the aligned anonymous mapping */
+            huge = ray_vm_hugepage(base, map_size);
+            if (!huge)
+                atomic_fetch_sub_explicit(&g_direct_huge_outstanding, (int64_t)map_size, memory_order_relaxed);
+#ifdef DEBUG
+            else
+                atomic_fetch_add_explicit(&g_direct_huge_count, 1, memory_order_relaxed);
+#endif
+        }
+        hdr_huge = huge;
         if (swap_fd < 0 && !force_file)   /* under the watermark */
             locked = heap_lock(base, map_size);
         if (swap_fd < 0)   /* anonymous: counts toward the RAM watermark */
@@ -1920,6 +2201,7 @@ static ray_t* heap_alloc_direct(ray_heap_t* h, size_t data_size) {
     hdr->locked    = locked;
     hdr->swap_path = swap_path;
     hdr->fresh     = fresh;
+    hdr->huge      = hdr_huge;
 
     ray_t* v = (ray_t*)((char*)base + RAY_DIRECT_HDR);
     memset(v, 0, 32);
@@ -1945,12 +2227,46 @@ void ray_alloc_fail_set_for_test(int64_t nth, int64_t count) {
     g_alloc_fail_at    = count > 0 && nth > 0 ? nth : 0;
     g_alloc_fail_count = count;
 }
+int64_t ray_alloc_fail_armed_for_test(void) { return g_alloc_fail_at > 0 ? g_alloc_fail_at : 0; }
+/* Pool tasks the calling thread is running (pool.c raises it around each),
+ * and whether the armed failure skips their allocations: which tasks the
+ * calling thread steals varies from run to run, its own code does not. */
+_Thread_local int ray_test_in_pool_task;
+static _Thread_local bool g_alloc_fail_skip_tasks;
+void ray_alloc_fail_skip_tasks_for_test(bool skip) { g_alloc_fail_skip_tasks = skip; }
 static bool alloc_fails_for_test(void) {
     if (--g_alloc_fail_at > 0) return false;
     if (--g_alloc_fail_count > 0) g_alloc_fail_at = 1;   /* the next one too */
     return true;
 }
 #endif
+bool ray_alloc_charge(size_t data_size, size_t* charge) {
+    if (data_size > SIZE_MAX - RAY_DIRECT_HDR - 32 - 4095) return false;
+    uint8_t order = ray_order_for_size(data_size);
+    *charge = order >= RAY_HEAP_POOL_ORDER
+        ? (RAY_DIRECT_HDR + 32 + data_size + 4095) & ~(size_t)4095
+        : BSIZEOF(order);
+    return true;
+}
+
+ray_t* ray_alloc_admitted(size_t data_size, size_t limit, size_t* charge) {
+    size_t bytes;
+    if (!ray_alloc_charge(data_size, &bytes) || bytes > limit) return NULL;
+    ray_t* value;
+    if (ray_order_for_size(data_size) < RAY_HEAP_POOL_ORDER) {
+        value = ray_alloc(data_size);
+    } else {
+        /* No buddy fallback: its different charge was not admitted. */
+        ray_heap_t* h = ray_tl_heap;
+        if (!h) { ray_heap_init(); h = ray_tl_heap; }
+        if (!h) return NULL;
+        value = heap_alloc_direct(h, data_size, true);
+        if (value) mem_trace_note_alloc(bytes);
+    }
+    if (value) *charge = bytes;
+    return value;
+}
+
 
 /* Test hook (ray_heap_test_scribble): fresh blocks filled with 0xA5.
  * Test/debug objects only: a release ray_alloc carries no trace of it. */
@@ -1985,7 +2301,7 @@ static ray_t* heap_alloc_impl(size_t data_size, bool* fresh) {
      * mmap failure, fall through to the buddy pool only when the buddy model
      * can still represent the request. */
     if (RAY_UNLIKELY(order >= RAY_HEAP_POOL_ORDER)) {
-        ray_t* v = heap_alloc_direct(h, data_size);
+        ray_t* v = heap_alloc_direct(h, data_size, false);
         if (v) {
             ray_direct_hdr_t* hdr = (ray_direct_hdr_t*)((char*)v - RAY_DIRECT_HDR);
             mem_trace_note_alloc(hdr->map_size);
@@ -2090,7 +2406,8 @@ static ray_t* heap_alloc_impl(size_t data_size, bool* fresh) {
 
 ray_t* ray_alloc(size_t data_size) {
 #ifdef DEBUG
-    if (RAY_UNLIKELY(g_alloc_fail_at > 0) && alloc_fails_for_test()) return NULL;
+    if (RAY_UNLIKELY(g_alloc_fail_at > 0) &&
+        !(g_alloc_fail_skip_tasks && ray_test_in_pool_task) && alloc_fails_for_test()) return NULL;
 #endif
     bool fresh;
     ray_t* v = heap_alloc_impl(data_size, &fresh);
@@ -2241,6 +2558,9 @@ RAY_INLINE void ray_free_block(ray_t* v) {
         int    swap_fd   = hdr->swap_fd;
         bool   locked    = hdr->locked != 0;
         char*  swap_path = hdr->swap_path;
+        if (hdr->huge)   /* read before the cache's links overlay the header */
+            atomic_fetch_sub_explicit(&g_direct_huge_outstanding, (int64_t)map_size,
+                                      memory_order_relaxed);
         mem_trace_note_free(map_size);
         if (h) RAY_STAT(h->stats.free_count++);
         atomic_fetch_sub_explicit(&g_direct_bytes, (int64_t)map_size, memory_order_relaxed);
@@ -2500,11 +2820,13 @@ RAY_INLINE bool ray_free_walks(const ray_t* v) {
 
 /* How many leading data slots of a walked container are owned references:
  * the ones ray_release_owned_refs drops for its kind. */
-_Static_assert(LAMBDA_SLOT_CAPQ == LAMBDA_SLOTS - 1 &&
+_Static_assert(LAMBDA_SLOT_TRUSTED == LAMBDA_SLOTS - 1 &&
+               LAMBDA_SLOT_CAPQ == LAMBDA_SLOT_TRUSTED - 1 &&
                LAMBDA_SLOT_CAPROWS == LAMBDA_SLOT_CAPQ - 1 &&
                LAMBDA_SLOT_NLOCALS < LAMBDA_SLOT_CAPROWS,
                "the free walk drops lambda slots 0..CAPROWS except NLOCALS, "
-               "the references ray_release_owned_refs drops");
+               "the references ray_release_owned_refs drops; the slots after "
+               "CAPROWS hold none");
 
 RAY_INLINE int64_t ray_free_walk_width(const ray_t* v) {
     if (v->type == RAY_LIST)   return v->len;
@@ -2600,6 +2922,28 @@ void* ray_calloc_raw(size_t n) {
 void ray_free_raw(void* p) {
     if (!p) return;
     ray_free((ray_t*)((char*)p - 32));   /* 32 = ray_t header before the data */
+}
+
+size_t ray_raw_transient_bytes(const void* p) {
+    if (!p) return 0;
+    const ray_t* v = (const ray_t*)((const char*)p - 32);
+    if (!ray_is_direct(v) || ray_direct_file_backed(v)) return 0;
+    const ray_direct_hdr_t* hdr = (const ray_direct_hdr_t*)((const char*)v - RAY_DIRECT_HDR);
+    /* A locked block's pages go with munmap's own unlock walk, which a
+     * madvise cannot shorten (MADV_DONTNEED refuses a locked range).  A
+     * small budget's blocks are left to the free (direct_huge_wanted).
+     * A block advised for huge pages has its munmap short already (a 4 GB
+     * block: 18 ms) and the release would only add its dispatch (30-37 ms
+     * in all; a 1B-row grouping ran the same either way), so the release
+     * is for a block in small pages — transparent huge pages off, or too
+     * few free when it was mapped: there it cut a 4 GB block's free from
+     * 440 to 295 ms and the 1B-row grouping from 13.2 to 11 s. */
+    if (hdr->locked || hdr->huge || hdr->map_size <= direct_cache_budget() || !direct_big_budget())
+        return 0;
+#ifdef DEBUG
+    atomic_fetch_add_explicit(&g_direct_transient_count, 1, memory_order_relaxed);
+#endif
+    return ray_block_data_bytes(v);
 }
 
 bool ray_raw_discard(void* p, size_t from, size_t upto) {
@@ -2781,6 +3125,10 @@ ray_t* ray_scratch_realloc(ray_t* v, size_t new_data_size) {
  * ray_mem_stats
  * -------------------------------------------------------------------------- */
 
+void ray_mem_peak_reset_for_test(void) {
+    if (ray_tl_heap) RAY_STAT(ray_tl_heap->stats.peak_bytes = ray_tl_heap->stats.bytes_allocated);
+}
+
 void ray_mem_stats(ray_mem_stats_t* out) {
     if (ray_tl_heap)
         *out = ray_tl_heap->stats;
@@ -2806,8 +3154,9 @@ void ray_mem_stats(ray_mem_stats_t* out) {
  * -------------------------------------------------------------------------- */
 
 
-/* Heaps whose thread exited: still registered, pools intact, waiting for the
- * next thread to adopt them.  Guarded by the registry lock — pushed and
+/* Heaps whose thread exited: still registered, keeping the pools that hold a
+ * live or queued block (ray_heap_abandon unmaps the empty ones), waiting for
+ * the next thread to adopt them.  Guarded by the registry lock — pushed and
  * popped once per thread lifetime, never on an allocation path. */
 static ray_heap_t* g_heap_idle = NULL;
 
@@ -2857,6 +3206,7 @@ static void* heap_sys_map_file(size_t size) {
     if (heap_preallocate(fd, 0, (off_t)size) == 0) {
         p = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
         if (p == MAP_FAILED) p = NULL;
+        else heap_spill_no_fork(p, size);
     }
     unlink(path);
     close(fd);
@@ -2910,17 +3260,25 @@ void ray_heap_sys_unmap(void* p, size_t size, bool spilled, bool locked) {
 void ray_heap_init(void) {
     if (ray_tl_heap) return;
 
-    /* Adopt an abandoned heap before mapping a new one.  Its pools are
-     * already faulted in and its slab caches are warm, and — the reason this
-     * exists at all — a heap that is never destroyed can be looked up on the
-     * lock-free cross-thread free path without racing a munmap. */
+    /* Adopt an abandoned heap before mapping a new one: a heap that is never
+     * destroyed can be looked up on the lock-free cross-thread free path
+     * without racing a munmap.  It comes with only the pools that still hold
+     * a live block (heap_abandon_pools). */
     ray_registry_lock();
     ray_heap_t* reuse = g_heap_idle;
     if (reuse) g_heap_idle = reuse->idle_next;
     ray_registry_unlock();
     if (reuse) {
         reuse->idle_next = NULL;
+        /* Environment belongs to the adopting thread, not the old owner. */
+        heap_swap_dir(reuse->swap_path, sizeof(reuse->swap_path));
         ray_tl_heap = reuse;
+        /* Blocks of this heap freed by other threads while it was idle sat
+         * on its foreign list, which only an owner drains: take them back
+         * now, as its thread did when it left, so the adopter starts with
+         * that memory on its freelists rather than queued (and with nothing
+         * of the old owner's pending, for code that reads the list). */
+        heap_drain_foreign(reuse);
         return;
     }
 
@@ -2996,6 +3354,11 @@ void ray_heap_init(void) {
  * subsequent ray_eval_str → ray_clear_error_trace call when the next
  * heap takes over.  Lives in src/lang/eval.c. */
 extern void ray_clear_error_trace(void);
+/* The line-start indexes hold references to texts: dropped with the trace
+ * (src/lang/nfo.c). */
+extern void ray_nfo_line_cache_clear(void);
+/* And the keys a caught error's frames share (src/lang/eval.c). */
+extern void ray_try_trace_keys_clear(void);
 
 void ray_heap_abandon(void) {
     ray_heap_t* h = ray_tl_heap;
@@ -3005,13 +3368,15 @@ void ray_heap_abandon(void) {
      * it, or the next ray_eval_str on the adopting thread would release a
      * trace this thread already handed on. */
     ray_clear_error_trace();
+    ray_nfo_line_cache_clear();
+    ray_try_trace_keys_clear();
     ray_parted_cache_clear();
 
     /* Take back whatever was freed to us while we ran, so the heap is
      * handed on with its memory on its freelists rather than on a list the
      * adopter has to notice. */
     heap_drain_foreign(h);
-    heap_abandon_spill(h);
+    heap_abandon_pools(h);
 
     ray_registry_lock();
     h->idle_next = g_heap_idle;
@@ -3036,6 +3401,8 @@ void ray_heap_destroy(void) {
      * memory is still mapped; once the for-loop below munmap's the
      * pools, dereferencing g_error_trace becomes UB. */
     ray_clear_error_trace();
+    ray_nfo_line_cache_clear();
+    ray_try_trace_keys_clear();
     ray_parted_cache_clear();
 
     /* FILE sym-domain string atoms used to live on the per-thread buddy
@@ -3146,6 +3513,10 @@ static void dfd_validate_freelists(void) {
 #define RAY_RECLAIM_OVERSIZED  1u
 #define RAY_RECLAIM_SPILL      2u
 #define RAY_RECLAIM_ANON       4u
+/* With the above: the heap's last pool too, which a heap otherwise keeps —
+ * for a heap its thread is leaving (heap_abandon_pools), which may stay
+ * idle for the rest of the process. */
+#define RAY_RECLAIM_LAST       8u
 
 static bool heap_reclaim_admits(const ray_pool_entry_t* pe, unsigned mode) {
     return ((mode & RAY_RECLAIM_OVERSIZED) && pe->pool_order > RAY_HEAP_POOL_ORDER)
@@ -3169,7 +3540,7 @@ static bool heap_reclaim_admits(const ray_pool_entry_t* pe, unsigned mode) {
  * on no list. */
 static uint32_t heap_empty_pool_candidates(ray_heap_t* h, unsigned mode,
                                            uint32_t* out) {
-    if (h->pool_count <= 1) return 0;
+    if (h->pool_count <= ((mode & RAY_RECLAIM_LAST) ? 0u : 1u)) return 0;
     if (!(h->avail & (UINT64_MAX << (RAY_HEAP_POOL_ORDER - 1)))) return 0;
     uint32_t n = 0;
     for (uint32_t p = 0; p < h->pool_count; p++) {
@@ -3293,8 +3664,9 @@ static int64_t heap_pool_unmap(ray_heap_t* h, uint32_t p) {
 }
 
 /* Unmap the pools of h that `mode` admits and whose bytes are all free,
- * parked ones included, keeping h's last pool; returns the anonymous bytes
- * unmapped.  Same conditions as heap_find_empty_pools. */
+ * parked ones included, keeping h's last pool unless `mode` has
+ * RAY_RECLAIM_LAST; returns the anonymous bytes unmapped.  Same conditions
+ * as heap_find_empty_pools. */
 static int64_t heap_reclaim_empty_pools(ray_heap_t* h, unsigned mode) {
     uint8_t empty[RAY_MAX_POOLS];
     memset(empty, 0, h->pool_count);
@@ -3311,7 +3683,7 @@ static int64_t heap_reclaim_empty_pools(ray_heap_t* h, unsigned mode) {
     int64_t anon = 0;
     for (uint32_t p = h->pool_count; p-- > 0; ) {
         if (!empty[p]) continue;
-        if (h->pool_count <= 1) break;   /* a heap keeps its last pool */
+        if (h->pool_count <= 1 && !(mode & RAY_RECLAIM_LAST)) break;   /* a heap keeps its last pool */
         if (!h->pools[p].parked) heap_pool_unlist(h, p);
         anon += heap_pool_unmap(h, p);
     }
@@ -3395,16 +3767,19 @@ static void heap_relock_pools(ray_heap_t* h) {
     }
 }
 
-/* An abandoned heap is visited by no boundary (heap_each_quiescent), so its
- * empty spill pools would never age (heap_spill_pools_age): they go as its
- * thread leaves it, which still owns it then. */
-static void heap_abandon_spill(ray_heap_t* h) {
-    for (uint32_t p = 0; p < h->pool_count; p++)
-        if (h->pools[p].backed) {
-            heap_flush_slabs(h);
-            (void)heap_reclaim_empty_pools(h, RAY_RECLAIM_SPILL);
-            return;
-        }
+/* An abandoned heap is visited by no boundary (heap_each_quiescent) — not
+ * by the idle decay, a relief or (.sys.gc 1) — until a thread adopts it, so
+ * what it holds as its thread leaves it, which still owns it then, it holds
+ * for as long as the pool runs smaller: its empty spill pools would never age
+ * (heap_spill_pools_age), and its empty anonymous pools, the last one
+ * included, would stay committed and count against the anonymous watermark,
+ * every planner's room (#1461).  Unmap every empty pool, and give back the
+ * pages of the free blocks of the pools still holding a live block.  The
+ * adopter maps a pool as it allocates, as a fresh heap does. */
+static void heap_abandon_pools(ray_heap_t* h) {
+    heap_flush_slabs(h);
+    (void)heap_reclaim_empty_pools(h, RAY_RECLAIM_ANON | RAY_RECLAIM_SPILL | RAY_RECLAIM_LAST);
+    (void)heap_release_free_pages(h);
 }
 
 /* The heaps a maintenance point may work on from this thread: its own, and
@@ -3452,15 +3827,14 @@ void ray_heap_gc(void) {
          * order, and the collection runs far more often than the caches
          * are worth reclaiming. */
 
-        /* Pass 4: Reclaim OVERSIZED empty pools.
+        /* Pass 4: Reclaim empty pools larger than the standard size.
          * Standard pools (pool_order == RAY_HEAP_POOL_ORDER) are never
          * munmapped — physical pages released via madvise (phase 5)
-         * re-fault cheaply on next query.  (On THP-backed pools, phase 5
-         * only releases the 2MB-aligned interior of a free block, so
-         * sub-2MB free blocks keep their pages resident — the deliberate
-         * no-shatter tradeoff; disable per-deployment with RAY_HEAP_HUGEPAGE=0.)
-         * Only oversized pools (pool_order > RAY_HEAP_POOL_ORDER) are
-         * candidates — these are one-off large allocations.
+         * re-fault cheaply on next query.
+         * Only larger pools (pool_order > RAY_HEAP_POOL_ORDER) are
+         * candidates: the one-off pool of an oversized block, and the grown
+         * pools of a heap past its first 64 (heap_add_pool) — a peak of
+         * small blocks that has passed gives its pools back here.
          *
          * Emptiness is computed from the owning heap's freelists (see
          * heap_reclaim_empty_pools).  This avoids atomic live_count
@@ -3663,9 +4037,56 @@ static void heap_spill_pools_age(ray_heap_t* h, uint32_t now) {
  * ever cut from.  A statement that freed its pool temporaries and goes on to
  * large blocks would otherwise spill those while the pools sit empty and
  * counted, and no rule at the boundary can tell that the next statement
- * wants large blocks rather than its pools back.  Only the caller's heap:
- * any other, a worker's included, may be allocating right now.  Returns
- * whether `bytes` still crosses the watermark. */
+ * wants large blocks rather than its pools back.
+ *
+ * Then, if that was not enough, the parked pool workers' empty anonymous
+ * pools, one worker after another until the block fits — but only from the
+ * dispatcher's thread with no dispatch in flight (heap_make_room_workers_ok).
+ * A heavy query run again keeps its workers' pools from the run before,
+ * empty and counted, and without this its large blocks spill against them
+ * (#750): the boundary that could have given them back declines to, since
+ * a heap that spilled wants its pools for the next run.  Any other heap
+ * may be allocating right now: an embedding's own thread, a server's poll
+ * thread, a helper thread of an import.  Returns whether `bytes` still
+ * crosses the watermark. */
+typedef struct { size_t bytes; int64_t got; } make_room_t;
+
+static void heap_make_room_worker(ray_heap_t* h, void* ctx) {
+    make_room_t* m = ctx;
+    if (!heap_anon_would_exceed(m->bytes)) return;   /* fits: the rest keep theirs */
+    heap_drain_foreign(h);
+    heap_flush_slabs(h);
+    m->got += heap_reclaim_empty_pools(h, RAY_RECLAIM_ANON);
+}
+
+/* Whether the workers' heaps are this thread's to work on: it is bound to
+ * the runtime's main VM, and ray_parallel_flag is clear.
+ *
+ * Evaluation is single-threaded: the pool has one producer (see
+ * ray_pool_par_dispatch_ok), the thread that runs queries, which is the main
+ * VM's — so no dispatch opens while this thread is in here.  (A query run
+ * on another thread at the same time — an IPC hook on an embedder's thread
+ * under a temporary VM — is outside that rule, as for the pool itself.)
+ * The flag is clear on this thread outside pool_run_window: it raises
+ * it before it publishes a window and clears it only after an acquire of
+ * pending == 0, which every worker's last pending-- (acq_rel, after its last
+ * allocation and free of the window) is ordered before.  From there until
+ * the next window a worker claims nothing — one woken by a surplus token
+ * finds the window drained and waits again — so it allocates and frees
+ * nothing; the same ground pool_reclaim_worker_heaps, the relief and the
+ * decay stand on.  Inside a dispatch — this thread as worker 0, or any
+ * worker — the flag is up, and a pool worker's thread, a VM-less thread or
+ * an IPC hook's temporary VM (id -1) never qualifies.  What others may still
+ * do to a worker heap meanwhile is push onto its foreign list, which the
+ * drain takes in one exchange; a block on its way there is live in its pool
+ * until it is on a freelist, so the pool is not found empty under it.  No
+ * registry lock is needed: nothing here reads another heap's lists or the
+ * registry. */
+static bool heap_make_room_workers_ok(void) {
+    return __VM && __VM->id == 0
+        && atomic_load_explicit(&ray_parallel_flag, memory_order_acquire) == 0;
+}
+
 static bool heap_make_room(size_t bytes) {
     direct_cache_drain();
     if (!heap_anon_would_exceed(bytes)) return false;
@@ -3674,8 +4095,10 @@ static bool heap_make_room(size_t bytes) {
     if (!h) return true;
     heap_drain_foreign(h);
     heap_flush_slabs(h);
-    int64_t got = heap_reclaim_empty_pools(h, RAY_RECLAIM_ANON);
-    return got == 0 || heap_anon_would_exceed(bytes);
+    make_room_t m = { bytes, heap_reclaim_empty_pools(h, RAY_RECLAIM_ANON) };
+    if (heap_anon_would_exceed(bytes) && heap_make_room_workers_ok())
+        ray_pool_each_worker_heap(heap_make_room_worker, &m);
+    return m.got == 0 || heap_anon_would_exceed(bytes);
 #else
     return true;   /* past the watermark the block comes from RAM all the same */
 #endif
@@ -4392,8 +4815,8 @@ static size_t index_own_bytes(const ray_t* idx) {
     ray_index_t* ix = ray_index_payload((ray_t*)idx);
     if (ix->markers & RAY_MARK_MMAP) return 0;
     size_t n = block_own_bytes(idx);
-    ray_t* kids[4];
-    int k = ray_index_child_blocks(ix, kids, 4);
+    ray_t* kids[5];
+    int k = ray_index_child_blocks(ix, kids, 5);
     for (int i = 0; i < k; i++) n += block_own_bytes(kids[i]);
     return n;
 }
@@ -4447,58 +4870,88 @@ static bool ptrset_add(ptrset_t* s, const ray_t* p) {
     return true;
 }
 
-static size_t retained_walk(const ray_t* v, ptrset_t* seen) {
-    if (!v || RAY_IS_ERR(v)) return 0;
-    if (!ptrset_add(seen, v)) return 0;
-    size_t n = block_own_bytes(v);
+/* The values still to visit: a sum does not depend on the order, so the
+ * walk keeps them on a stack of its own instead of recursing per level (a
+ * value can be nested arbitrarily deep at run time, #1591).  Over
+ * ray_sys_alloc, as the set; a push that cannot grow skips that child,
+ * the walk then under-counts rather than fails. */
+typedef struct { const ray_t** v; size_t n, cap; const ray_t* local[64]; } rwstack_t;
+static void rw_push(rwstack_t* st, const ray_t* x) {
+    if (!x || RAY_IS_ERR(x)) return;
+    if (st->n == st->cap) {
+        size_t ncap = st->cap * 2;
+        const ray_t** g = (const ray_t**)ray_sys_alloc(ncap * sizeof *g);
+        if (!g) return;
+        memcpy(g, st->v, st->n * sizeof *g);
+        if (st->v != st->local) ray_sys_free((void*)st->v);
+        st->v = g;
+        st->cap = ncap;
+    }
+    st->v[st->n++] = x;
+}
 
-    if (ray_is_atom(v)) {
-        if (v->type == RAY_LAMBDA) {
-            ray_t*  lam   = (ray_t*)v;
-            ray_t** slots = (ray_t**)ray_data(lam);
-            for (int i = 0; i < 4; i++) n += retained_walk(slots[i], seen);
-            n += retained_walk(LAMBDA_NFO(lam), seen);
-            n += retained_walk(LAMBDA_DBG(lam), seen);
-            n += retained_walk(LAMBDA_CLOSURE(lam), seen);
-            n += retained_walk(LAMBDA_CAPROWS(lam), seen);
-            return n;
+static size_t retained_walk(const ray_t* root, ptrset_t* seen) {
+    rwstack_t st;
+    st.v = st.local; st.n = 0; st.cap = sizeof st.local / sizeof st.local[0];
+    size_t n = 0;
+    rw_push(&st, root);
+    while (st.n > 0) {
+        const ray_t* v = st.v[--st.n];
+        if (!ptrset_add(seen, v)) continue;
+        size_t own = block_own_bytes(v);
+
+        if (ray_is_atom(v)) {
+            n += own;
+            if (v->type == RAY_LAMBDA) {
+                ray_t*  lam   = (ray_t*)v;
+                ray_t** slots = (ray_t**)ray_data(lam);
+                for (int i = 0; i < 4; i++) rw_push(&st, slots[i]);
+                rw_push(&st, LAMBDA_NFO(lam));
+                rw_push(&st, LAMBDA_DBG(lam));
+                rw_push(&st, LAMBDA_CLOSURE(lam));
+                rw_push(&st, LAMBDA_CAPROWS(lam));
+                continue;
+            }
+            if (ray_atom_owns_obj(v)) rw_push(&st, v->obj);
+            continue;
         }
-        if (ray_atom_owns_obj(v)) n += retained_walk(v->obj, seen);
-        return n;
+        if (v->attrs & RAY_ATTR_SLICE) { n += own; rw_push(&st, v->slice_parent); continue; }
+        if (v->type == RAY_INDEX) {
+            ray_index_t* ix = ray_index_payload((ray_t*)v);
+            if (v->mmod == 1 || (ix->markers & RAY_MARK_MMAP)) continue;   /* a mapped index: none of it */
+            n += own;
+            ray_t* kids[5];
+            int k = ray_index_child_blocks(ix, kids, 5);
+            for (int i = 0; i < k; i++) rw_push(&st, kids[i]);
+            continue;
+        }
+        n += own;
+        if (v->type == RAY_ENCCOL) {
+            ray_t* kids[2];
+            int nk = ray_enccol_children((ray_t*)v, kids);
+            for (int i = 0; i < nk; i++) rw_push(&st, kids[i]);
+            continue;
+        }
+        if ((v->attrs & RAY_ATTR_HAS_INDEX) && v->index && !RAY_IS_ERR(v->index) &&
+            v->index->mmod != 1)
+            rw_push(&st, v->index);
+        if (v->type == RAY_STR) {
+            if (v->str_pool && !RAY_IS_ERR(v->str_pool)) rw_push(&st, v->str_pool);
+            continue;
+        }
+        if (v->type == RAY_SYM) continue;   /* the domain is not a ray_t */
+        if (RAY_IS_PARTED(v->type) || v->type == RAY_LIST) {
+            ray_t** ptrs = (ray_t**)ray_data((ray_t*)v);
+            for (int64_t i = 0; i < v->len; i++) rw_push(&st, ptrs[i]);
+            continue;
+        }
+        if (v->type == RAY_MAPCOMMON || v->type == RAY_TABLE || v->type == RAY_DICT) {
+            ray_t** slots = (ray_t**)ray_data((ray_t*)v);
+            rw_push(&st, slots[0]);
+            rw_push(&st, slots[1]);   /* plain-table */
+        }
     }
-    if (v->attrs & RAY_ATTR_SLICE) return n + retained_walk(v->slice_parent, seen);
-    if (v->type == RAY_INDEX) {
-        ray_index_t* ix = ray_index_payload((ray_t*)v);
-        if (v->mmod == 1 || (ix->markers & RAY_MARK_MMAP)) return 0;
-        ray_t* kids[4];
-        int k = ray_index_child_blocks(ix, kids, 4);
-        for (int i = 0; i < k; i++) n += retained_walk(kids[i], seen);
-        return n;
-    }
-    if (v->type == RAY_ENCCOL) {
-        ray_t* kids[2];
-        int nk = ray_enccol_children((ray_t*)v, kids);
-        for (int i = 0; i < nk; i++) n += retained_walk(kids[i], seen);
-        return n;
-    }
-    if ((v->attrs & RAY_ATTR_HAS_INDEX) && v->index && !RAY_IS_ERR(v->index) &&
-        v->index->mmod != 1)
-        n += retained_walk(v->index, seen);
-    if (v->type == RAY_STR) {
-        if (v->str_pool && !RAY_IS_ERR(v->str_pool)) n += retained_walk(v->str_pool, seen);
-        return n;
-    }
-    if (v->type == RAY_SYM) return n;   /* the domain is not a ray_t */
-    if (RAY_IS_PARTED(v->type) || v->type == RAY_LIST) {
-        ray_t** ptrs = (ray_t**)ray_data((ray_t*)v);
-        for (int64_t i = 0; i < v->len; i++) n += retained_walk(ptrs[i], seen);
-        return n;
-    }
-    if (v->type == RAY_MAPCOMMON || v->type == RAY_TABLE || v->type == RAY_DICT) {
-        ray_t** slots = (ray_t**)ray_data((ray_t*)v);
-        n += retained_walk(slots[0], seen);
-        n += retained_walk(slots[1], seen);   /* plain-table */
-    }
+    if (st.v != st.local) ray_sys_free((void*)st.v);
     return n;
 }
 

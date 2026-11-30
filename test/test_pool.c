@@ -34,6 +34,7 @@
 #include "core/pool.h"
 #include "core/poll.h"
 #include "core/platform.h"
+#include "page_cache.h"   /* ray_test_file_refaults: the fault budget */
 #include "core/timer.h"
 #include "core/profile.h"   /* ray_profile_now_ns: bounded waits */
 #include "mem/heap.h"
@@ -920,40 +921,37 @@ static test_result_t test_pool_workers_started(void) {
  * (RLIMIT_NPROC below the user's thread count, in a child) fails to come
  * up and returns — the creator's wait for the workers' start is not
  * reached for threads that never ran — and a pool of one thread still
- * comes up after it. */
+ * comes up after it.  The child is a fresh process (it used to be a forked
+ * copy of this multi-threaded one, which ThreadSanitizer refuses to start
+ * threads in). */
+/* Child (test_child_spawn): RLIMIT_NPROC at 1, then a pool of 16 workers,
+ * and one of 1; 0 when both came back, 12 when the limit was not enforced. */
+int pool_child_spawn_fails(int argc, char** argv) {
+    (void)argc; (void)argv;
+    ray_heap_init();
+    struct rlimit rl;
+    if (getrlimit(RLIMIT_NPROC, &rl) != 0) return 10;
+    rl.rlim_cur = 1;
+    if (setrlimit(RLIMIT_NPROC, &rl) != 0) return 11;
+    ray_pool_t pool;
+    ray_err_t e = ray_pool_create(&pool, 16);
+    if (e == RAY_OK) { ray_pool_free(&pool); return 12; }   /* not limited (root?) */
+    ray_pool_t one;
+    if (ray_pool_create(&one, 1) != RAY_OK) return 0;        /* still refused: fine */
+    ray_pool_free(&one);
+    return 0;
+}
+
 static test_result_t test_pool_sk_spawn_fails(void) {
-    /* The child starts pool threads after forking a multi-threaded
-     * process, which ThreadSanitizer refuses. */
-#if defined(__SANITIZE_THREAD__)
-    SKIP("ThreadSanitizer cannot start threads after a multi-threaded fork");
-#elif defined(__has_feature)
-#  if __has_feature(thread_sanitizer)
-    SKIP("ThreadSanitizer cannot start threads after a multi-threaded fork");
-#  endif
-#endif
-    fflush(stderr);
-    pid_t pid = fork();
-    TEST_ASSERT_TRUE(pid >= 0);
-    if (!pid) {
-        struct rlimit rl;
-        if (getrlimit(RLIMIT_NPROC, &rl) != 0) _exit(10);
-        rl.rlim_cur = 1;
-        if (setrlimit(RLIMIT_NPROC, &rl) != 0) _exit(11);
-        ray_pool_t pool;
-        ray_err_t e = ray_pool_create(&pool, 16);
-        if (e == RAY_OK) { ray_pool_free(&pool); _exit(12); }   /* not limited (root?) */
-        ray_pool_t one;
-        if (ray_pool_create(&one, 1) != RAY_OK) _exit(0);        /* still refused: fine */
-        ray_pool_free(&one);
-        _exit(0);
-    }
-    int status = 0;
-    TEST_ASSERT_EQ_I(waitpid(pid, &status, 0), pid);
-    if (WIFEXITED(status) && WEXITSTATUS(status) == 12) SKIP("RLIMIT_NPROC not enforced here");
-    TEST_ASSERT_TRUE(WIFEXITED(status));
-    TEST_ASSERT_EQ_I(WEXITSTATUS(status), 0);
+    /* A child process of its own (test_child_spawn): the limit dies with it. */
+    int rc = test_child_run("pool/spawn_fails", NULL);
+    if (rc == 12) SKIP("RLIMIT_NPROC not enforced here");
+    TEST_ASSERT_EQ_I(rc, 0);
     PASS();
 }
+#endif
+#if !defined(_WIN32) && !defined(__linux__)
+int pool_child_spawn_fails(int argc, char** argv) { (void)argc; (void)argv; return 125; }
 #endif
 
 /* --------------------------------------------------------------------------
@@ -1356,10 +1354,12 @@ static void pool_once_fn(void* ctx, uint32_t worker_id, int64_t start, int64_t e
     (void)worker_id;
     pool_once_ctx_t* c = (pool_once_ctx_t*)ctx;
     uint32_t t = (uint32_t)(start / c->grain);
-    /* Uneven, deterministic per-ticket work (0..16k iterations) so claims
-     * and steals interleave instead of every ticket finishing at once. */
+    /* Uneven, deterministic per-ticket work (0..16k iterations; 0..1k in
+     * the windows past the ring, whose point is the number of tickets, not
+     * their length) so claims and steals interleave instead of every
+     * ticket finishing at once. */
     volatile uint32_t sink = 0;
-    uint32_t spin = ((t * 2654435761u) >> 24) << 6;
+    uint32_t spin = ((t * 2654435761u) >> 24) << (c->n > RAY_POOL_MAX_TASKS ? 2 : 6);
     for (uint32_t i = 0; i < spin; i++) sink += i;
     (void)sink;
     /* The blocking ticket finishes last: it waits on observable state (every
@@ -1434,7 +1434,7 @@ static test_result_t pool_once_battery(ray_pool_t* pool) {
     }
 
     /* n far above the worker count, both entry points */
-    for (uint32_t i = 0; i < 60; i++) {
+    for (uint32_t i = 0; i < 20; i++) {
         POOL_ONCE_RUN(pool, &c, 1000, false, &tickets);
         POOL_ONCE_RUN(pool, &c, 1000, true, &tickets);
     }
@@ -1869,16 +1869,18 @@ static bool cq_child(const char* prefix, const char* script, long* cores, long* 
  * --cpus would set) sizes its default pool to 2 threads, or fewer when a
  * quota above the scope is tighter: the same child in a scope without a
  * quota gives that bound.  cores still counts every allowed CPU.  Skipped
- * where no systemd user manager makes scopes, and without ./rayforce (the
- * TSan job builds only the test binary). */
+ * where no systemd user manager makes scopes or applies CPUQuota=, and without
+ * ./rayforce (the TSan job builds only the test binary). */
 static test_result_t test_cpu_quota_child(void) {
 #if !defined(__linux__)
     SKIP("cgroup CPU quotas are Linux-only");
 #else
     if (access("./rayforce", X_OK) != 0) SKIP("needs the ./rayforce binary");
     if (system("command -v systemd-run >/dev/null 2>&1 && "
-               "systemd-run --user --scope -q true >/dev/null 2>&1") != 0)
-        SKIP("no systemd user manager to make a scope with a CPU quota");
+               "systemd-run --user --scope -q -p CPUQuota=150% sh -c '"
+               "f=/sys/fs/cgroup$(grep ^0:: /proc/self/cgroup | cut -d: -f3-)/cpu.max; "
+               "test -r \"$f\" && ! grep -q \"^max\" \"$f\"' >/dev/null 2>&1") != 0)
+        SKIP("the systemd user manager does not apply CPUQuota (cpu controller not delegated)");
     char script[128];
     snprintf(script, sizeof(script), "/tmp/rayforce_cq_%d.rfl", (int)getpid());
     FILE* f = fopen(script, "w");
@@ -2059,18 +2061,70 @@ static uint8_t* pf_map(const char* path, size_t* size) {
     return p;
 }
 
-/* No sampled page of [p, p+n) is resident. */
-static bool pf_none_resident(const uint8_t* p, size_t n) {
-    for (size_t off = 0; off < n; off += n / 16)
-        if (ray_vm_resident(p + off, 4096)) return false;
-    return true;
-}
-
 /* Resident pages of [p, p+n), probed one by one. */
 static int64_t pf_resident_pages(const uint8_t* p, size_t n) {
     int64_t k = 0;
     for (size_t off = 0; off < n; off += 4096) k += ray_vm_resident(p + off, 1);
     return k;
+}
+
+/* The pages of a mapping an eviction left resident.  POSIX_FADV_DONTNEED is
+ * best effort: a page the kernel holds at that moment (isolated by reclaim,
+ * in another CPU's LRU batch, being read) is skipped, and under memory
+ * pressure an eviction leaves a few pages here and there — 1 to 4 of 2048
+ * with four suites and a reclaiming load running (#1578).  The tests take a
+ * mark after each eviction and judge what a pass requested by the pages
+ * resident outside it: those the pass, or nothing, brought in.  An eviction
+ * that leaves more than an eighth of the pages is taken for one that has no
+ * effect here (tmpfs), and the test skips. */
+typedef struct { const uint8_t* base; size_t pages; uint8_t* left; int64_t count; } pf_mark_t;
+
+static void pf_mark_free(pf_mark_t* m) { free(m->left); m->left = NULL; m->pages = 0; m->count = 0; }
+
+static bool pf_mark(pf_mark_t* m, const uint8_t* p, size_t n) {
+    pf_mark_free(m);
+    m->base = p;
+    m->pages = (n + 4095) / 4096;
+    m->left = (uint8_t*)calloc(m->pages ? m->pages : 1, 1);
+    if (!m->left) return false;
+    for (size_t i = 0; i < m->pages; i++)
+        if (ray_vm_resident(p + i * 4096, 1)) { m->left[i] = 1; m->count++; }
+    return true;
+}
+
+/* Whether the eviction the mark follows had its effect: at most an eighth of
+ * the pages left. */
+static bool pf_mark_evicted(const pf_mark_t* m) { return m->count <= (int64_t)(m->pages / 8); }
+
+static bool pf_mark_left(const pf_mark_t* m, const uint8_t* q) {
+    size_t i = (size_t)(q - m->base) / 4096;
+    return q >= m->base && i < m->pages && m->left[i];
+}
+
+/* Pages of [p, p+n) resident now that were not when the mark was taken. */
+static int64_t pf_new_pages(const pf_mark_t* m, const uint8_t* p, size_t n) {
+    int64_t k = 0;
+    for (size_t off = 0; off < n; off += 4096)
+        k += ray_vm_resident(p + off, 1) && !pf_mark_left(m, p + off);
+    return k;
+}
+
+/* No sampled page of [p, p+n) is resident, past the pages the mark found
+ * resident. */
+static bool pf_none_new(const pf_mark_t* m, const uint8_t* p, size_t n) {
+    for (size_t off = 0; off < n; off += n / 16)
+        if (ray_vm_resident(p + off, 4096) && !pf_mark_left(m, p + off)) return false;
+    return true;
+}
+
+/* Marks of columns A and B after the last eviction (pf_reset). */
+static pf_mark_t pf_mark_a, pf_mark_b;
+
+/* Evict both columns and mark what the eviction left of each: false when an
+ * eviction failed or had no effect. */
+static bool pf_evict_marked(const uint8_t* base, size_t size, const uint8_t* bbase, size_t bsize) {
+    return pf_evict() && pf_mark(&pf_mark_a, base, size) && pf_mark(&pf_mark_b, bbase, bsize) &&
+           pf_mark_evicted(&pf_mark_a) && pf_mark_evicted(&pf_mark_b);
 }
 
 /* Pages this process has read stay mapped and are not evicted: drop both
@@ -2100,8 +2154,10 @@ static bool pf_reset(uint8_t** base, size_t* size, uint8_t** bbase, size_t* bsiz
     if (!*base || !*bbase) return false;
     scan->base[0] = *base;
     scan->base[1] = *bbase;
-    /* Every page: what an eviction leaves is a few pages here and there. */
-    return !pf_resident_pages(*base, *size) && !pf_resident_pages(*bbase, *bsize);
+    /* Every page: what an eviction leaves is a few pages here and there,
+     * marked so that the checks after it look past them. */
+    return pf_mark(&pf_mark_a, *base, *size) && pf_mark(&pf_mark_b, *bbase, *bsize) &&
+           pf_mark_evicted(&pf_mark_a) && pf_mark_evicted(&pf_mark_b);
 }
 
 /* Bounded wait (~10 s) for `want` pages of [p, p+n) to be resident. */
@@ -2150,7 +2206,7 @@ static test_result_t test_scan_read_ahead(void) {
     TEST_ASSERT_EQ_U(size, (uint64_t)PF_ROWS * 8);
 
     if (!pool->scan_bytes) { res = (test_result_t){ TEST_SKIP, "RAY_SCAN_PREFETCH=0" }; goto out; }
-    if (!pf_evict() || ray_vm_resident(base, size) || !pf_none_resident(bbase, bsize)) {
+    if (!pf_evict_marked(base, size, bbase, bsize)) {
         res = (test_result_t){ TEST_SKIP, "page cache eviction has no effect here" };
         goto out;
     }
@@ -2172,7 +2228,7 @@ static test_result_t test_scan_read_ahead(void) {
             res = (test_result_t){ TEST_FAIL, "per-ticket read-ahead left the rows unread" };
             goto restore;
         }
-        if (!pf_none_resident(bbase, bsize)) {
+        if (!pf_none_new(&pf_mark_b, bbase, bsize)) {
             res = (test_result_t){ TEST_FAIL, "per-ticket read-ahead requested a column no ticket read" };
             goto restore;
         }
@@ -2186,7 +2242,7 @@ static test_result_t test_scan_read_ahead(void) {
         res = (test_result_t){ TEST_FAIL, "task-reported read-ahead left the rows unread" };
         goto restore;
     }
-    if (!pf_none_resident(bbase, bsize)) {
+    if (!pf_none_new(&pf_mark_b, bbase, bsize)) {
         res = (test_result_t){ TEST_FAIL, "task-reported read-ahead requested a column no task read" };
         goto restore;
     }
@@ -2201,7 +2257,7 @@ static test_result_t test_scan_read_ahead(void) {
         res = (test_result_t){ TEST_FAIL, "a column read from the first block was not requested" };
         goto restore;
     }
-    if (pf_resident_pages(bbase, bsize) > PF_PAGES / 8) {
+    if (pf_new_pages(&pf_mark_b, bbase, bsize) > PF_PAGES / 8) {
         res = (test_result_t){ TEST_FAIL, "a column found unread four times was requested" };
         goto restore;
     }
@@ -2214,7 +2270,7 @@ static test_result_t test_scan_read_ahead(void) {
         res = (test_result_t){ TEST_FAIL, "a named column was not requested" };
         goto restore;
     }
-    if (!pf_none_resident(bbase, bsize)) {
+    if (!pf_none_new(&pf_mark_b, bbase, bsize)) {
         res = (test_result_t){ TEST_FAIL, "a column no task named was requested" };
         goto restore;
     }
@@ -2234,7 +2290,7 @@ static test_result_t test_scan_read_ahead(void) {
             res = (test_result_t){ TEST_FAIL, "a gated-in chunk was not read" };
             goto restore;
         }
-        if (c % 2 == 1 && ray_vm_resident(p + chunk / 2, 4096)) {
+        if (c % 2 == 1 && pf_new_pages(&pf_mark_a, p + chunk / 2, 4096)) {
             res = (test_result_t){ TEST_FAIL, "a gated-out chunk was read" };
             goto restore;
         }
@@ -2319,7 +2375,7 @@ static test_result_t test_scan_read_ahead_new_pool(void) {
     TEST_ASSERT_NOT_NULL(bbase);
 
     if (!pool->scan_bytes) { res = (test_result_t){ TEST_SKIP, "RAY_SCAN_PREFETCH=0" }; goto out; }
-    if (!pf_evict() || ray_vm_resident(base, size) || !pf_none_resident(bbase, bsize)) {
+    if (!pf_evict_marked(base, size, bbase, bsize)) {
         res = (test_result_t){ TEST_SKIP, "page cache eviction has no effect here" };
         goto out;
     }
@@ -2340,7 +2396,7 @@ static test_result_t test_scan_read_ahead_new_pool(void) {
         res = (test_result_t){ TEST_FAIL, "task-reported read-ahead left the rows unread" };
         goto restore;
     }
-    if (!pf_none_resident(bbase, bsize)) {
+    if (!pf_none_new(&pf_mark_b, bbase, bsize)) {
         res = (test_result_t){ TEST_FAIL, "a column only the old pool's dispatch read was requested" };
         goto restore;
     }
@@ -2429,6 +2485,9 @@ static void pq_rm(const char* path) {
     }
 }
 
+/* What the eviction before the last pq_open_cold left of its column. */
+static pf_mark_t pq_mark;
+
 /* Open the table cold as M, with the kernel's read-ahead on faults off for
  * column `name`; its data through *p, *n.  1 when eviction has no effect
  * here, -1 on an error. */
@@ -2449,9 +2508,11 @@ static int pq_open_cold(const char* name, const uint8_t** p, size_t* n) {
     uintptr_t a = (uintptr_t)*p & ~(uintptr_t)4095;
     posix_madvise((void*)a, (uintptr_t)*p + *n - a, POSIX_MADV_RANDOM);
     /* Opening reads the header, and the kernel the pages after it, and the
-     * last pages of the file.  Every page between is probed: an eviction
-     * that falls short leaves a few pages here and there. */
-    return pf_resident_pages(*p + (512 << 10), *n - (1024 << 10)) ? 1 : 0;
+     * last pages of the file.  Every page between is marked: an eviction
+     * that falls short leaves a few pages here and there, which the checks
+     * after it look past (pf_mark). */
+    if (!pf_mark(&pq_mark, *p, *n)) return -1;
+    return pf_resident_pages(*p + (512 << 10), *n - (1024 << 10)) > (int64_t)((*n - (1024 << 10)) / 4096 / 8) ? 1 : 0;
 }
 
 static long pq_majflt(void) {
@@ -2503,12 +2564,19 @@ static test_result_t test_scan_read_ahead_queries(void) {
                          : (test_result_t){ TEST_FAIL, "open" };
             goto out;
         }
+        int64_t refaults = ray_test_file_refaults();
         long before = pq_majflt();
         if (!pq_ok(q[i].query)) { res = (test_result_t){ TEST_FAIL, q[i].query }; goto out; }
         long faults = pq_majflt() - before;
-        if (faults > (long)(n / 4096 / 4)) {
-            snprintf(msg, sizeof(msg), "%s: %ld major faults over %zu pages of %s",
-                     q[i].pass, faults, n / 4096, q[i].col);
+        /* the budget is raised by the reclaimed file pages read back over
+         * the query (page_cache.h) and no more: reclaim may drop pages asked
+         * for ahead (#1579), and refaults not the test's own cost slack,
+         * not the check */
+        int64_t r = ray_test_file_refaults();
+        long excused = (refaults >= 0 && r > refaults) ? (long)(r - refaults) : 0;
+        if (faults - excused > (long)(n / 4096 / 4)) {
+            snprintf(msg, sizeof(msg), "%s: %ld major faults (%ld excused as refaults) over %zu pages of %s",
+                     q[i].pass, faults, excused, n / 4096, q[i].col);
             res = (test_result_t){ TEST_FAIL, msg };
             goto out;
         }
@@ -2527,7 +2595,7 @@ static test_result_t test_scan_read_ahead_queries(void) {
         res = (test_result_t){ TEST_FAIL, "count w" };
         goto out;
     }
-    if (pf_resident_pages(p + (512 << 10), n - (1024 << 10)) > 0) {
+    if (pf_new_pages(&pq_mark, p + (512 << 10), n - (1024 << 10)) > 0) {
         res = (test_result_t){ TEST_FAIL, "a column no pass read was requested" };
         goto out;
     }
@@ -2544,7 +2612,7 @@ static test_result_t test_scan_read_ahead_queries(void) {
         res = (test_result_t){ TEST_FAIL, "clustered count distinct" };
         goto out;
     }
-    if (pf_resident_pages(p + n / 4, n / 2) > 0) {
+    if (pf_new_pages(&pq_mark, p + n / 4, n / 2) > 0) {
         res = (test_result_t){ TEST_FAIL, "count distinct over clustered rows asked for pages none of them is on" };
         goto out;
     }

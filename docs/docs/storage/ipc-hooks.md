@@ -16,7 +16,7 @@ The server side exposes the inbound connection lifecycle to Rayfall code through
 | `.ipc.on.open` | `(fn [h] ...)` | Inbound connection fully handshaked (and authed when `-u`/`-U` is on), just before the first header read. | Ignored. |
 | `.ipc.on.close` | `(fn [h] ...)` | An established connection, inbound or outbound, about to close, before its socket is closed and per-conn state is freed. Fires exactly once per connection on any teardown: the peer's close or reset, a socket error, a local `.ipc.close`, or a multicast eviction seen from the subscriber's side. Never fires for a connection that died mid-handshake. Inbound closes pair 1-to-1 with `.ipc.on.open`; outbound ones have no open event. | Ignored. |
 | `.ipc.on.sync` | `(fn [m] ...)` | Inbound sync request, after the payload is deserialised into `m`. Replaces the default in-process `eval`. | Serialised and shipped to the client as the response. |
-| `.ipc.on.async` | `(fn [m] ...)` | Inbound async message. Same dispatch point as `on.sync`, but the wire produces no response. | Ignored (errors are logged to stderr). |
+| `.ipc.on.async` | `(fn [m] ...)` | Inbound async message. Same dispatch point as `on.sync`, but the wire produces no response. With a journal open and the [posts switch](../namespaces/log.md#log-posts) on, the message is journaled like a sync request, and replay evaluates it without the hook, as it does for `on.sync`; with the switch off, the default, it is not journaled. | Ignored (errors are logged to stderr). |
 | `.ipc.on.auth` | `(fn [u p] ...)` | After the constant-time secret compare in `-u`/`-U` auth passes. Servers started without auth never reach this hook. | Truthy = accept connection, falsy / error = reject and close. |
 | `.ipc.handle` | `(.ipc.handle)` | Builtin readable inside any of the five hooks above — returns the current connection's handle. | `-1` outside any hook. |
 
@@ -68,7 +68,7 @@ Anything that isn't a callable lambda is treated as "no hook installed", so a st
 
 ## Restricted Mode
 
-Hooks run under the same restricted-mode flag the inbound message would otherwise see — a `.ipc.on.sync` installed on a `-U` server cannot escalate privilege; the blocked-builtins list in [Authentication](ipc.md#authentication) applies inside the hook body too.
+`.ipc.on.sync` and `.ipc.on.async` run under the same restricted-mode flag the inbound message would otherwise see: on a `-U` server the blocked-builtins list in [Authentication](ipc.md#authentication) applies inside the hook body too. `.ipc.on.open`, `.ipc.on.close` and `.ipc.on.auth` run as server code, outside any request. On a `-U` server only the server itself can install a hook: a restricted request can run neither `set` nor a `let` outside a frame it opened itself, the only ways to bind a hook name where a hook is looked up. A `.ipc.on.sync` or `.ipc.on.async` hook that evaluates the message (`(eval (parse m))`) inside its own body runs it in the hook's frame, which the request may bind in: the message can rebind the hook's own locals, though not the server's globals. Bind what the hook relies on after evaluating the message, or evaluate it in a separate lambda. The exception is a hook marked with [`.sys.trust`](../namespaces/sys.md#sys-trust), which runs unrestricted like any trusted lambda; never trust a hook that evaluates the message it is given.
 
 ## Reading the Current Handle
 

@@ -52,7 +52,8 @@ release. Or build [from source](#quick-start) below — zero dependencies, just
 ```bash
 make            # debug build (ASan + UBSan)
 make release    # optimized build
-make test       # run full test suite
+make test       # fast suite: no sanitizers, parallel (dev loop, PRs into dev)
+make test-full  # every test under ASan + UBSan (release PRs)
 ./rayforce      # start the Rayfall REPL
 ```
 
@@ -171,6 +172,30 @@ for its own release links). On MinGW, link the winsock libraries as well:
 `-lws2_32 -lmswsock -lkernel32 -ladvapi32`, with the same section-GC flag
 the toolchain accepts.
 
+### Shared library (`make shared`)
+
+`make shared` links the same objects into a shared library,
+`librayforce.so` (`librayforce.dylib` on macOS), for a host that loads
+the engine at run time and cannot link an archive: a binding over a
+foreign-function interface from Python, a JavaScript runtime, the JVM
+and the like. It exports every public symbol and depends on nothing
+beyond libc and libm. The release archives carry it next to the binary
+and `rayforce.h`, all built from one commit.
+
+```sh
+make shared
+cc -O2 -Iinclude -Isrc examples/analytics.c -L. -lrayforce \
+   -lm -lpthread -o analytics
+LD_LIBRARY_PATH=. ./analytics
+```
+
+Like the staged headers below, it is one build of one revision and
+promises no ABI from one revision to the next: load the library and
+read the header of the same commit. A host that reads values through
+the header's layout rather than through accessor functions can check
+that with `ray_git_commit()`. The runtime belongs to the thread that
+created it, and a process has one. Not built on Windows yet.
+
 ### Staged headers (`make install-headers`)
 
 `make install-headers` copies the headers a C client needs into a staging
@@ -260,10 +285,12 @@ fit L2. Thread pool dispatches morsels in parallel.
 
 **Vector search**
 - Multi-metric HNSW index (cosine / L2 / inner-product) with save/load
-- Rayfall builtins: `cos-dist` / `l2-dist` / `inner-prod` / `norm` / `knn`
-  and the HNSW lifecycle `hnsw-build` / `ann` / `hnsw-save` / `hnsw-load` /
-  `hnsw-free` / `hnsw-info`
-- Filter-aware ANN via `select ... where ... nearest (ann handle query) take k`
+- Rayfall builtins: `.emb.cos-dist` / `.emb.l2-dist` / `.emb.inner-prod` / `norm` / `.emb.knn`
+  and the HNSW lifecycle `.emb.hnsw.build` / `.emb.ann` / `.emb.hnsw.set` / `.emb.hnsw.get` /
+  `.emb.hnsw.free` / `.emb.hnsw.info`
+- Text into vectors inside the engine: `.emb.model.get` opens an encoder as published
+  (`config.json`, `tokenizer.json`, `model.safetensors`), `.emb.encode` computes on the worker pool, on weights mapped from the file and never copied
+- Filter-aware ANN via `select ... where ... nearest (.emb.ann handle query) take k`
 - Iterative streaming scan: the `where` predicate is pushed into HNSW's
   beam loop so rejected candidates don't consume result slots
 

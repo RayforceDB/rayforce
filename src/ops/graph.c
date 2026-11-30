@@ -21,12 +21,16 @@
  *   SOFTWARE.
  */
 
+#include <sched.h>        /* sched_yield: a settling lazy handle */
+#include "core/platform.h"   /* RAY_CPU_RELAX */
 #include "ops/colbind.h"
+#include "ops/temporal.h"   /* ray_temporal_trunc_type */
 #include "graph.h"
 #include "internal.h"   /* EXT_TRAIL, graph_alloc_ext_node_ex */
 #include "store/csr.h"
 #include "table/table.h"   /* ray_table_col_meta */
 #include "store/hnsw.h"
+#include "lang/format.h"     /* ray_type_name */
 #include <string.h>
 
 /* --------------------------------------------------------------------------
@@ -34,6 +38,27 @@
  * -------------------------------------------------------------------------- */
 
 #define GRAPH_INIT_CAP 4096
+
+/* Keep the first owned failure. NULL here means a known allocation failed,
+ * not an unsupported lowering. Errors are not refcounted literals. */
+static void graph_compile_failure(ray_graph_t* g, ray_t* err) {
+    if (!g->compile_err)
+        g->compile_err = err ? err : ray_error("oom", NULL);
+    else if (err && err != g->compile_err)
+        ray_error_free(err);
+}
+
+/* Every builder refuses an input node it was handed NULL: a node that
+ * failed to build (its allocation failure recorded in g->compile_err, or a
+ * shape its builder declines) has no id to read.  The builder answers NULL
+ * in turn, so a plan built under a failure ends in a NULL root, which
+ * ray_execute answers with the recorded error (#1817).  An array of n
+ * inputs is checked element by element; a NULL array holds none. */
+static inline bool graph_ins_ok(ray_op_t* const* ins, uint32_t n) {
+    if (!ins) return n == 0;
+    for (uint32_t i = 0; i < n; i++) if (!ins[i]) return false;
+    return true;
+}
 
 /* Graph edges are stable uint32 node ids (indices into g->nodes), so a
    realloc of g->nodes needs no pointer fixups — the former graph_fix_ptr /
@@ -45,11 +70,14 @@ ray_op_t* graph_alloc_node(ray_graph_t* g) {
     if (g->node_count >= g->node_cap) {
         /* H2: Overflow guard — if node_cap is already > UINT32_MAX/2,
            doubling would wrap around to a smaller value. */
-        if (g->node_cap > UINT32_MAX / 2) return NULL;
+        if (g->node_cap > UINT32_MAX / 2) {
+            graph_compile_failure(g, ray_error("limit", "graph node capacity exhausted"));
+            return NULL;
+        }
         uint32_t new_cap = g->node_cap * 2;
         ray_op_t* new_nodes = (ray_op_t*)ray_realloc_raw(g->nodes,
                                                       new_cap * sizeof(ray_op_t));
-        if (!new_nodes) return NULL;
+        if (!new_nodes) { graph_compile_failure(g, NULL); return NULL; }
         g->nodes = new_nodes;
         g->node_cap = new_cap;
     }
@@ -64,17 +92,25 @@ ray_op_t* graph_alloc_node(ray_graph_t* g) {
 ray_op_ext_t* graph_alloc_ext_node_ex(ray_graph_t* g, size_t extra) {
     /* Extended nodes are 64 bytes; extra bytes appended for inline arrays */
     ray_op_ext_t* ext = (ray_op_ext_t*)ray_calloc_raw(sizeof(ray_op_ext_t) + extra);
-    if (!ext) return NULL;
+    if (!ext) { graph_compile_failure(g, NULL); return NULL; }
     ext->base.in_id[0] = ext->base.in_id[1] = RAY_OP_NONE;
     ext->third_in = RAY_OP_NONE;
 
     /* Also add a placeholder in the nodes array for ID tracking */
     if (g->node_count >= g->node_cap) {
-        if (g->node_cap > UINT32_MAX / 2) { ray_free_raw(ext); return NULL; }
+        if (g->node_cap > UINT32_MAX / 2) {
+            ray_free_raw(ext);
+            graph_compile_failure(g, ray_error("limit", "graph node capacity exhausted"));
+            return NULL;
+        }
         uint32_t new_cap = g->node_cap * 2;
         ray_op_t* new_nodes = (ray_op_t*)ray_realloc_raw(g->nodes,
                                                       new_cap * sizeof(ray_op_t));
-        if (!new_nodes) { ray_free_raw(ext); return NULL; }
+        if (!new_nodes) {
+            ray_free_raw(ext);
+            graph_compile_failure(g, NULL);
+            return NULL;
+        }
         g->nodes = new_nodes;
         g->node_cap = new_cap;
     }
@@ -88,11 +124,21 @@ ray_op_ext_t* graph_alloc_ext_node_ex(ray_graph_t* g, size_t extra) {
 
     /* Track ext node for cleanup */
     if (g->ext_count >= g->ext_cap) {
-        if (g->ext_cap > UINT32_MAX / 2) { g->node_count--; ray_free_raw(ext); return NULL; }
+        if (g->ext_cap > UINT32_MAX / 2) {
+            g->node_count--;
+            ray_free_raw(ext);
+            graph_compile_failure(g, ray_error("limit", "graph extended-node capacity exhausted"));
+            return NULL;
+        }
         uint32_t new_cap = g->ext_cap == 0 ? 16 : g->ext_cap * 2;
         ray_op_ext_t** new_exts = (ray_op_ext_t**)ray_realloc_raw(g->ext_nodes,
                                                                new_cap * sizeof(ray_op_ext_t*));
-        if (!new_exts) { g->node_count--; ray_free_raw(ext); return NULL; }
+        if (!new_exts) {
+            g->node_count--;
+            ray_free_raw(ext);
+            graph_compile_failure(g, NULL);
+            return NULL;
+        }
         g->ext_nodes = new_exts;
         g->ext_cap = new_cap;
     }
@@ -228,14 +274,16 @@ static int8_t scan_out_type(int8_t col_type) {
 }
 
 ray_op_t* ray_scan(ray_graph_t* g, const char* col_name) {
+    /* Intern the column name to get symbol ID */
+    return ray_scan_sym(g, ray_sym_intern(col_name, strlen(col_name)));
+}
+
+ray_op_t* ray_scan_sym(ray_graph_t* g, int64_t sym_id) {
     ray_op_ext_t* ext = graph_alloc_ext_node(g);
     if (!ext) return NULL;
 
     ext->base.opcode = OP_SCAN;
     ext->base.arity = 0;
-
-    /* Intern the column name to get symbol ID */
-    int64_t sym_id = ray_sym_intern(col_name, strlen(col_name));
     ext->sym = sym_id;
 
     /* Infer output type from the bound table */
@@ -252,6 +300,16 @@ ray_op_t* ray_scan(ray_graph_t* g, const char* col_name) {
     return &g->nodes[ext->base.id];
 }
 
+/* The ext stays tracked for graph_free, but must never own an error as
+ * a literal or publish a successful OP_CONST with a missing value. */
+static bool graph_literal_ok(ray_graph_t* g, ray_op_ext_t* ext) {
+    if (ext->literal && !RAY_IS_ERR(ext->literal)) return true;
+    ray_t* err = ext->literal;
+    ext->literal = NULL;
+    graph_compile_failure(g, err);
+    return false;
+}
+
 ray_op_t* ray_const_f64(ray_graph_t* g, double val) {
     ray_op_ext_t* ext = graph_alloc_ext_node(g);
     if (!ext) return NULL;
@@ -260,8 +318,7 @@ ray_op_t* ray_const_f64(ray_graph_t* g, double val) {
     ext->base.arity = 0;
     ext->base.out_type = RAY_F64;
     ext->literal = ray_f64(val);
-    /* L4: null/error check on allocation result */
-    if (!ext->literal || RAY_IS_ERR(ext->literal)) ext->literal = NULL;
+    if (!graph_literal_ok(g, ext)) return NULL;
 
     g->nodes[ext->base.id] = ext->base;
     return &g->nodes[ext->base.id];
@@ -275,8 +332,7 @@ ray_op_t* ray_const_i64(ray_graph_t* g, int64_t val) {
     ext->base.arity = 0;
     ext->base.out_type = RAY_I64;
     ext->literal = ray_i64(val);
-    /* L4: null/error check on allocation result */
-    if (!ext->literal || RAY_IS_ERR(ext->literal)) ext->literal = NULL;
+    if (!graph_literal_ok(g, ext)) return NULL;
 
     g->nodes[ext->base.id] = ext->base;
     return &g->nodes[ext->base.id];
@@ -290,8 +346,7 @@ ray_op_t* ray_const_bool(ray_graph_t* g, bool val) {
     ext->base.arity = 0;
     ext->base.out_type = RAY_BOOL;
     ext->literal = ray_bool(val);
-    /* L4: null/error check on allocation result */
-    if (!ext->literal || RAY_IS_ERR(ext->literal)) ext->literal = NULL;
+    if (!graph_literal_ok(g, ext)) return NULL;
 
     g->nodes[ext->base.id] = ext->base;
     return &g->nodes[ext->base.id];
@@ -305,8 +360,7 @@ ray_op_t* ray_const_str(ray_graph_t* g, const char* s, size_t len) {
     ext->base.arity = 0;
     ext->base.out_type = RAY_SYM;   /* string constants resolve to SYM at exec time */
     ext->literal = ray_str(s, len);
-    /* L4: null/error check on allocation result */
-    if (!ext->literal || RAY_IS_ERR(ext->literal)) ext->literal = NULL;
+    if (!graph_literal_ok(g, ext)) return NULL;
 
     g->nodes[ext->base.id] = ext->base;
     return &g->nodes[ext->base.id];
@@ -373,6 +427,7 @@ ray_op_t* ray_const_table(ray_graph_t* g, ray_t* tbl) {
  * -------------------------------------------------------------------------- */
 
 static ray_op_t* make_unary(ray_graph_t* g, uint16_t opcode, ray_op_t* a, int8_t out_type) {
+    if (!a) return NULL;   /* an input that failed to build */
     /* Save ID before alloc — realloc may invalidate the pointer */
     uint32_t a_id = a->id;
     uint32_t est = a->est_rows;
@@ -390,6 +445,7 @@ static ray_op_t* make_unary(ray_graph_t* g, uint16_t opcode, ray_op_t* a, int8_t
 
 static ray_op_t* make_unary_param(ray_graph_t* g, uint16_t opcode, ray_op_t* a,
                                   int8_t out_type, int64_t param) {
+    if (!a) return NULL;   /* an input that failed to build */
     uint32_t a_id = a->id;
     uint32_t est = a->est_rows;
     ray_op_ext_t* ext = graph_alloc_ext_node(g);
@@ -408,6 +464,7 @@ static ray_op_t* make_unary_param(ray_graph_t* g, uint16_t opcode, ray_op_t* a,
 }
 
 static ray_op_t* make_binary(ray_graph_t* g, uint16_t opcode, ray_op_t* a, ray_op_t* b, int8_t out_type) {
+    if (!a || !b) return NULL;   /* an input that failed to build */
     /* Save IDs before alloc — realloc may invalidate the pointers */
     uint32_t a_id = a->id;
     uint32_t b_id = b->id;
@@ -427,11 +484,14 @@ static ray_op_t* make_binary(ray_graph_t* g, uint16_t opcode, ray_op_t* a, ray_o
     return n;
 }
 
-/* Type promotion: BOOL < U8 < I16 < I32 < I64 < F32 < F64.
- * Two F32 operands retain F32 arithmetic and storage; mixing F32 with another
- * numeric width promotes to F64 so no integer precision is silently narrowed.
+/* Type promotion.  Two numeric types take the promotion table
+ * (ray_num_type, core/types.h: BOOL < U8 < I16 < I32 < I64 < F32 < F64,
+ * F32 beside another width is F64), the one the builtins use.  The rest
+ * folds SYM and the temporal types into their integer lanes.
  * RAY_STR is its own type class — not promotable to numeric types. */
 static int8_t promote(int8_t a, int8_t b) {
+    int8_t nt = ray_num_type(a, b);
+    if (nt) return nt;
     if (a == RAY_STR || b == RAY_STR) return RAY_STR;
     if (a == RAY_F64 || b == RAY_F64) return RAY_F64;
     if (a == RAY_F32 || b == RAY_F32)
@@ -445,18 +505,40 @@ static int8_t promote(int8_t a, int8_t b) {
     return RAY_BOOL;
 }
 
-static bool type_is_temporal(int8_t t) {
-    return t == RAY_DATE || t == RAY_TIME || t == RAY_TIMESTAMP;
+/* + - * div %: the promotion table with B8 beside B8 as I64, as the
+ * builtins answer (`(+ true true)` is 2).  min / max keep B8 (promote). */
+static int8_t arith_promote(int8_t a, int8_t b) {
+    return (a == RAY_BOOL && b == RAY_BOOL) ? RAY_I64 : promote(a, b);
 }
+
+static bool type_is_temporal(int8_t t) {
+    return t == RAY_DATE || t == RAY_TIME || t == RAY_TIMESTAMP || t == RAY_TIMESPAN;
+}
+
+/* No common type for an `if`'s two arms: ray_if raises `type`. */
+#define IF_TYPE_MIX (-2)
 
 /* GUID has no numeric promotion: two GUID branches keep the type, and a
  * GUID beside anything else has no column type.  promote() used to fall
  * through to BOOL for it, and the fill then read the 16-byte cells as
  * bytes (#691).  -1 for the mixed case so ray_if declines the node and
- * the projection falls back to the interpreter. */
+ * the projection falls back to the interpreter.  Two temporal arms keep
+ * their type; two different ones have none (#1337): promote() folded
+ * them into one integer lane and the fill blended days, ms and ns as
+ * raw counts.  Nor does a temporal arm beside a numeric one (#1485). */
+static bool type_is_if_numeric(int8_t t) {
+    return t == RAY_BOOL || t == RAY_U8 || t == RAY_I16 || t == RAY_I32 ||
+           t == RAY_I64 || t == RAY_F32 || t == RAY_F64;
+}
+
 static int8_t promote_if_type(int8_t a, int8_t b) {
     if (a == RAY_GUID || b == RAY_GUID) return a == b ? RAY_GUID : -1;
-    if (a == b && type_is_temporal(a)) return a;
+    if (type_is_temporal(a) && type_is_temporal(b)) return a == b ? a : IF_TYPE_MIX;
+    /* a temporal arm beside a numeric one has no common type either (#1485):
+     * the fill wrote the temporal arm's raw count (days, ms, ns) beside the
+     * numbers.  A null literal arm is excepted by ray_if before this. */
+    if ((type_is_temporal(a) && type_is_if_numeric(b)) ||
+        (type_is_temporal(b) && type_is_if_numeric(a))) return IF_TYPE_MIX;
     return promote(a, b);
 }
 
@@ -464,8 +546,8 @@ static int8_t promote_if_type(int8_t a, int8_t b) {
  * Unary element-wise ops
  * -------------------------------------------------------------------------- */
 
-ray_op_t* ray_neg(ray_graph_t* g, ray_op_t* a)     { return make_unary(g, OP_NEG, a, a->out_type); }
-ray_op_t* ray_abs(ray_graph_t* g, ray_op_t* a)     { return make_unary(g, OP_ABS, a, a->out_type); }
+ray_op_t* ray_neg(ray_graph_t* g, ray_op_t* a)     { return a ? make_unary(g, OP_NEG, a, a->out_type) : NULL; }
+ray_op_t* ray_abs(ray_graph_t* g, ray_op_t* a)     { return a ? make_unary(g, OP_ABS, a, a->out_type) : NULL; }
 ray_op_t* ray_not(ray_graph_t* g, ray_op_t* a)     { return make_unary(g, OP_NOT, a, RAY_BOOL); }
 ray_op_t* ray_sqrt_op(ray_graph_t* g, ray_op_t* a) { return make_unary(g, OP_SQRT, a, RAY_F64); }
 ray_op_t* ray_log_op(ray_graph_t* g, ray_op_t* a)  { return make_unary(g, OP_LOG, a, RAY_F64); }
@@ -478,9 +560,9 @@ ray_op_t* ray_tan_op(ray_graph_t* g, ray_op_t* a)  { return make_unary(g, OP_TAN
 ray_op_t* ray_atan_op(ray_graph_t* g, ray_op_t* a) { return make_unary(g, OP_ATAN, a, RAY_F64); }
 ray_op_t* ray_reciprocal_op(ray_graph_t* g, ray_op_t* a) { return make_unary(g, OP_RECIPROCAL, a, RAY_F64); }
 ray_op_t* ray_signum_op(ray_graph_t* g, ray_op_t* a) { return make_unary(g, OP_SIGNUM, a, RAY_I64); }
-ray_op_t* ray_ceil_op(ray_graph_t* g, ray_op_t* a) { return make_unary(g, OP_CEIL, a, a->out_type); }
-ray_op_t* ray_floor_op(ray_graph_t* g, ray_op_t* a){ return make_unary(g, OP_FLOOR, a, a->out_type); }
-ray_op_t* ray_round_op(ray_graph_t* g, ray_op_t* a){ return make_unary(g, OP_ROUND, a, a->out_type); }
+ray_op_t* ray_ceil_op(ray_graph_t* g, ray_op_t* a) { return a ? make_unary(g, OP_CEIL, a, a->out_type) : NULL; }
+ray_op_t* ray_floor_op(ray_graph_t* g, ray_op_t* a){ return a ? make_unary(g, OP_FLOOR, a, a->out_type) : NULL; }
+ray_op_t* ray_round_op(ray_graph_t* g, ray_op_t* a){ return a ? make_unary(g, OP_ROUND, a, a->out_type) : NULL; }
 ray_op_t* ray_isnull(ray_graph_t* g, ray_op_t* a)  { return make_unary(g, OP_ISNULL, a, RAY_BOOL); }
 
 ray_op_t* ray_cast(ray_graph_t* g, ray_op_t* a, int8_t target_type) {
@@ -508,13 +590,15 @@ static int8_t cmp_temporal_type(ray_graph_t* g, ray_op_t* x) {
     int8_t t = x->out_type;
     if (RAY_IS_PARTED(t)) t = (int8_t)RAY_PARTED_BASETYPE(t);
     if (t == RAY_DATE || t == RAY_TIME || t == RAY_TIMESTAMP) return t;
-    /* A date-partitioned table's key scans as MAPCOMMON over DATE values. */
+    /* A date- or timestamp-partitioned table's key scans as MAPCOMMON over
+     * DATE or TIMESTAMP values. */
     if (t == RAY_MAPCOMMON && x->opcode == OP_SCAN && g->table) {
         ray_op_ext_t* ext = find_ext(g, x->id);
         ray_col_meta_t m;
-        if (ext && ray_table_col_meta(g->table, ext->sym, &m)
-            && m.type == RAY_MAPCOMMON && m.attrs == RAY_MC_DATE)
-            return RAY_DATE;
+        if (ext && ray_table_col_meta(g->table, ext->sym, &m) && m.type == RAY_MAPCOMMON) {
+            if (m.attrs == RAY_MC_DATE) return RAY_DATE;
+            if (m.attrs == RAY_MC_TIMESTAMP) return RAY_TIMESTAMP;
+        }
     }
     return 0;
 }
@@ -581,6 +665,7 @@ static int cmp_is_symbol_value(ray_graph_t* g, ray_op_t* x) {
 }
 
 static ray_op_t* make_cmp(ray_graph_t* g, uint16_t opcode, ray_op_t* a, ray_op_t* b) {
+    if (!a || !b) return NULL;   /* an input that failed to build */
     int8_t a_type = a->out_type, b_type = b->out_type;
     if (RAY_IS_PARTED(a_type)) a_type = (int8_t)RAY_PARTED_BASETYPE(a_type);
     if (RAY_IS_PARTED(b_type)) b_type = (int8_t)RAY_PARTED_BASETYPE(b_type);
@@ -611,6 +696,7 @@ static ray_op_t* make_cmp(ray_graph_t* g, uint16_t opcode, ray_op_t* a, ray_op_t
 }
 
 ray_op_t* ray_binop(ray_graph_t* g, uint16_t opcode, ray_op_t* a, ray_op_t* b) {
+    if (!a || !b) return NULL;   /* an input that failed to build */
     int8_t out;
     switch (opcode) {
     case OP_EQ: case OP_NE: case OP_LT: case OP_LE:
@@ -620,18 +706,31 @@ ray_op_t* ray_binop(ray_graph_t* g, uint16_t opcode, ray_op_t* a, ray_op_t* b) {
         out = RAY_BOOL; break;
     case OP_DIV: case OP_POW:
         out = RAY_F64; break;
-    default:
+    case OP_MIN2: case OP_MAX2:
         out = promote(a->out_type, b->out_type); break;
+    case OP_IDIV:
+        out = ray_num_type(a->out_type, b->out_type)
+            ? arith_promote(a->out_type, b->out_type) : RAY_I64;
+        break;
+    default:
+        out = arith_promote(a->out_type, b->out_type); break;
     }
     return make_binary(g, opcode, a, b, out);
 }
 
-ray_op_t* ray_add(ray_graph_t* g, ray_op_t* a, ray_op_t* b) { return make_binary(g, OP_ADD, a, b, promote(a->out_type, b->out_type)); }
-ray_op_t* ray_sub(ray_graph_t* g, ray_op_t* a, ray_op_t* b) { return make_binary(g, OP_SUB, a, b, promote(a->out_type, b->out_type)); }
-ray_op_t* ray_mul(ray_graph_t* g, ray_op_t* a, ray_op_t* b) { return make_binary(g, OP_MUL, a, b, promote(a->out_type, b->out_type)); }
+ray_op_t* ray_add(ray_graph_t* g, ray_op_t* a, ray_op_t* b) { return a && b ? make_binary(g, OP_ADD, a, b, arith_promote(a->out_type, b->out_type)) : NULL; }
+ray_op_t* ray_sub(ray_graph_t* g, ray_op_t* a, ray_op_t* b) { return a && b ? make_binary(g, OP_SUB, a, b, arith_promote(a->out_type, b->out_type)) : NULL; }
+ray_op_t* ray_mul(ray_graph_t* g, ray_op_t* a, ray_op_t* b) { return a && b ? make_binary(g, OP_MUL, a, b, arith_promote(a->out_type, b->out_type)) : NULL; }
 ray_op_t* ray_div(ray_graph_t* g, ray_op_t* a, ray_op_t* b) { return make_binary(g, OP_DIV, a, b, RAY_F64); }
-ray_op_t* ray_idiv(ray_graph_t* g, ray_op_t* a, ray_op_t* b) { return make_binary(g, OP_IDIV, a, b, RAY_I64); }
-ray_op_t* ray_mod(ray_graph_t* g, ray_op_t* a, ray_op_t* b) { return make_binary(g, OP_MOD, a, b, promote(a->out_type, b->out_type)); }
+/* div takes the promotion table's type over numeric operands (#972);
+ * anything else (a temporal the projection hands to the builtin) keeps I64. */
+ray_op_t* ray_idiv(ray_graph_t* g, ray_op_t* a, ray_op_t* b) {
+    if (!a || !b) return NULL;   /* an input that failed to build */
+    int8_t out = ray_num_type(a->out_type, b->out_type)
+               ? arith_promote(a->out_type, b->out_type) : RAY_I64;
+    return make_binary(g, OP_IDIV, a, b, out);
+}
+ray_op_t* ray_mod(ray_graph_t* g, ray_op_t* a, ray_op_t* b) { return a && b ? make_binary(g, OP_MOD, a, b, arith_promote(a->out_type, b->out_type)) : NULL; }
 ray_op_t* ray_pow_op(ray_graph_t* g, ray_op_t* a, ray_op_t* b) { return make_binary(g, OP_POW, a, b, RAY_F64); }
 
 ray_op_t* ray_eq(ray_graph_t* g, ray_op_t* a, ray_op_t* b) { return make_cmp(g, OP_EQ, a, b); }
@@ -642,8 +741,8 @@ ray_op_t* ray_gt(ray_graph_t* g, ray_op_t* a, ray_op_t* b) { return make_cmp(g, 
 ray_op_t* ray_ge(ray_graph_t* g, ray_op_t* a, ray_op_t* b) { return make_cmp(g, OP_GE, a, b); }
 ray_op_t* ray_and(ray_graph_t* g, ray_op_t* a, ray_op_t* b){ return make_binary(g, OP_AND, a, b, RAY_BOOL); }
 ray_op_t* ray_or(ray_graph_t* g, ray_op_t* a, ray_op_t* b) { return make_binary(g, OP_OR, a, b, RAY_BOOL); }
-ray_op_t* ray_min2(ray_graph_t* g, ray_op_t* a, ray_op_t* b){ return make_binary(g, OP_MIN2, a, b, promote(a->out_type, b->out_type)); }
-ray_op_t* ray_max2(ray_graph_t* g, ray_op_t* a, ray_op_t* b){ return make_binary(g, OP_MAX2, a, b, promote(a->out_type, b->out_type)); }
+ray_op_t* ray_min2(ray_graph_t* g, ray_op_t* a, ray_op_t* b){ return a && b ? make_binary(g, OP_MIN2, a, b, promote(a->out_type, b->out_type)) : NULL; }
+ray_op_t* ray_max2(ray_graph_t* g, ray_op_t* a, ray_op_t* b){ return a && b ? make_binary(g, OP_MAX2, a, b, promote(a->out_type, b->out_type)) : NULL; }
 ray_op_t* ray_in(ray_graph_t* g, ray_op_t* col, ray_op_t* set){ return make_binary(g, OP_IN, col, set, RAY_BOOL); }
 ray_op_t* ray_not_in(ray_graph_t* g, ray_op_t* col, ray_op_t* set){ return make_binary(g, OP_NOT_IN, col, set, RAY_BOOL); }
 
@@ -664,7 +763,18 @@ static bool if_const_null_atom(ray_graph_t* g, uint32_t id) {
            RAY_ATOM_IS_NULL(bx->literal);
 }
 
+/* Is node `id` a string literal (`"a"`)?  ray_const_str types it SYM, the
+ * type it compares as beside a symbol column; standing as a column alone it
+ * is STR. */
+static bool if_const_str_atom(ray_graph_t* g, uint32_t id) {
+    ray_op_t* b = &g->nodes[id];
+    if (b->opcode != OP_CONST) return false;
+    ray_op_ext_t* bx = find_ext(g, id);
+    return bx && bx->literal && bx->literal->type == -RAY_STR;
+}
+
 ray_op_t* ray_if(ray_graph_t* g, ray_op_t* cond, ray_op_t* then_val, ray_op_t* else_val) {
+    if (!cond || !then_val || !else_val) return NULL;   /* an input that failed to build */
     /* 3-input node: cond, then, else — needs ext node */
     uint32_t cond_id = cond->id;
     uint32_t then_id = then_val->id;
@@ -677,13 +787,20 @@ ray_op_t* ray_if(ray_graph_t* g, ray_op_t* cond, ray_op_t* then_val, ray_op_t* e
      * promote() makes of DATE + I64, and `(if c ts 0Nd)` a TIMESTAMP one,
      * not the I64 the two widths fold to.  Same rule as the text null
      * below: the literal is then swapped for the typed null.  A non-null
-     * value beside a temporal still promotes, as before. */
+     * number beside a temporal has no common type (promote_if_type) and
+     * is refused below. */
     if (type_is_temporal(tt) && et != tt && et != RAY_STR && et != RAY_SYM &&
         et != RAY_GUID && if_const_null_atom(g, else_id))
         out_type = tt;
     else if (type_is_temporal(et) && tt != et && tt != RAY_STR && tt != RAY_SYM &&
              tt != RAY_GUID && if_const_null_atom(g, then_id))
         out_type = et;
+    if (out_type == IF_TYPE_MIX) {
+        g->if_refused = true;
+        graph_compile_failure(g, ray_error("type", "if: branches mix %s and %s",
+                                           ray_type_name(tt), ray_type_name(et)));
+        return NULL;
+    }
     if (out_type < 0) return NULL;
     /* A LIST column scans as the untyped node (out_type 0), which promote()
      * also folds to BOOL and the fill then reads the cell pointers as bytes.
@@ -695,6 +812,15 @@ ray_op_t* ray_if(ray_graph_t* g, ray_op_t* cond, ray_op_t* then_val, ray_op_t* e
     if (out_type != RAY_STR &&
         (then_val->out_type == RAY_SYM || else_val->out_type == RAY_SYM))
         out_type = RAY_SYM;
+    /* A string literal arm is not a symbol (#1495): `(if c "a" "b")` is a
+     * STR column, as `"a"` alone is in a select, so the two compare.  Only
+     * a real symbol arm (a SYM column, a `'b` literal, an expression typed
+     * SYM) keeps the result SYM. */
+    if (out_type == RAY_SYM) {
+        bool t_sym = then_val->out_type == RAY_SYM && !if_const_str_atom(g, then_id);
+        bool e_sym = else_val->out_type == RAY_SYM && !if_const_str_atom(g, else_id);
+        if (!t_sym && !e_sym) out_type = RAY_STR;
+    }
     uint32_t est = cond->est_rows;
 
     /* A null literal such as `0N` or `0Nf` beside a text branch is the text
@@ -751,15 +877,16 @@ ray_op_t* ray_ilike(ray_graph_t* g, ray_op_t* input, ray_op_t* pattern) {
 }
 
 /* String ops */
-ray_op_t* ray_upper(ray_graph_t* g, ray_op_t* a)   { return make_unary(g, OP_UPPER, a, a->out_type == RAY_STR ? RAY_STR : RAY_SYM); }
-ray_op_t* ray_lower(ray_graph_t* g, ray_op_t* a)   { return make_unary(g, OP_LOWER, a, a->out_type == RAY_STR ? RAY_STR : RAY_SYM); }
+ray_op_t* ray_upper(ray_graph_t* g, ray_op_t* a)   { return a ? make_unary(g, OP_UPPER, a, a->out_type == RAY_STR ? RAY_STR : RAY_SYM) : NULL; }
+ray_op_t* ray_lower(ray_graph_t* g, ray_op_t* a)   { return a ? make_unary(g, OP_LOWER, a, a->out_type == RAY_STR ? RAY_STR : RAY_SYM) : NULL; }
 ray_op_t* ray_strlen(ray_graph_t* g, ray_op_t* a)  { return make_unary(g, OP_STRLEN, a, RAY_I64); }
-ray_op_t* ray_trim_op(ray_graph_t* g, ray_op_t* a) { return make_unary(g, OP_TRIM, a, a->out_type == RAY_STR ? RAY_STR : RAY_SYM); }
+ray_op_t* ray_trim_op(ray_graph_t* g, ray_op_t* a) { return a ? make_unary(g, OP_TRIM, a, a->out_type == RAY_STR ? RAY_STR : RAY_SYM) : NULL; }
 ray_op_t* ray_str_find_op(ray_graph_t* g, ray_op_t* input, ray_op_t* pattern) {
     return make_binary(g, OP_STR_FIND, input, pattern, RAY_I64);
 }
 
 ray_op_t* ray_substr(ray_graph_t* g, ray_op_t* str, ray_op_t* start, ray_op_t* len) {
+    if (!str || !start || !len) return NULL;   /* an input that failed to build */
     /* 3-input: str=inputs[0], start=inputs[1], len stored via literal field */
     uint32_t s_id = str->id;
     uint32_t st_id = start->id;
@@ -784,6 +911,7 @@ ray_op_t* ray_substr(ray_graph_t* g, ray_op_t* str, ray_op_t* start, ray_op_t* l
 }
 
 ray_op_t* ray_replace(ray_graph_t* g, ray_op_t* str, ray_op_t* from, ray_op_t* to) {
+    if (!str || !from || !to) return NULL;   /* an input that failed to build */
     /* 3-input: str=inputs[0], from=inputs[1], to stored via literal field */
     uint32_t s_id = str->id;
     uint32_t f_id = from->id;
@@ -808,6 +936,7 @@ ray_op_t* ray_replace(ray_graph_t* g, ray_op_t* str, ray_op_t* from, ray_op_t* t
 }
 
 ray_op_t* ray_concat(ray_graph_t* g, ray_op_t** args, int n) {
+    if (!graph_ins_ok(args, (uint32_t)n)) return NULL;
     /* Variadic: first 2 in inputs[], rest in trailing IDs */
     if (!args || n < 2) return NULL;
     /* M4: Guard VLA upper bound */
@@ -850,66 +979,73 @@ ray_op_t* ray_concat(ray_graph_t* g, ray_op_t** args, int n) {
  * -------------------------------------------------------------------------- */
 
 ray_op_t* ray_sum(ray_graph_t* g, ray_op_t* a) {
+    if (!a) return NULL;   /* an input that failed to build */
     int8_t type = a->out_type;
     if (RAY_IS_PARTED(type)) type = (int8_t)RAY_PARTED_BASETYPE(type);
     int8_t out = type == RAY_F64 || type == RAY_F32 ? RAY_F64
                  : type == RAY_TIMESPAN ? RAY_TIMESPAN : RAY_I64;
     return make_unary(g, OP_SUM, a, out);
 }
-ray_op_t* ray_prod(ray_graph_t* g, ray_op_t* a)   { return make_unary(g, OP_PROD, a, (a->out_type == RAY_F64 || a->out_type == RAY_F32) ? RAY_F64 : RAY_I64); }
+ray_op_t* ray_prod(ray_graph_t* g, ray_op_t* a)   { return a ? make_unary(g, OP_PROD, a, (a->out_type == RAY_F64 || a->out_type == RAY_F32) ? RAY_F64 : RAY_I64) : NULL; }
 ray_op_t* ray_all(ray_graph_t* g, ray_op_t* a)    { return make_unary(g, OP_ALL, a, RAY_BOOL); }
 ray_op_t* ray_any(ray_graph_t* g, ray_op_t* a)    { return make_unary(g, OP_ANY, a, RAY_BOOL); }
-ray_op_t* ray_min_op(ray_graph_t* g, ray_op_t* a) { return make_unary(g, OP_MIN, a, a->out_type == RAY_F32 ? RAY_F64 : a->out_type); }
-ray_op_t* ray_max_op(ray_graph_t* g, ray_op_t* a) { return make_unary(g, OP_MAX, a, a->out_type == RAY_F32 ? RAY_F64 : a->out_type); }
+ray_op_t* ray_min_op(ray_graph_t* g, ray_op_t* a) { return a ? make_unary(g, OP_MIN, a, a->out_type) : NULL; }
+ray_op_t* ray_max_op(ray_graph_t* g, ray_op_t* a) { return a ? make_unary(g, OP_MAX, a, a->out_type) : NULL; }
 ray_op_t* ray_count(ray_graph_t* g, ray_op_t* a)  { return make_unary(g, OP_COUNT, a, RAY_I64); }
-ray_op_t* ray_avg(ray_graph_t* g, ray_op_t* a)    { return make_unary(g, OP_AVG, a, RAY_F64); }
-ray_op_t* ray_first(ray_graph_t* g, ray_op_t* a)  { return make_unary(g, OP_FIRST, a, a->out_type == RAY_F32 ? RAY_F64 : a->out_type); }
-ray_op_t* ray_last(ray_graph_t* g, ray_op_t* a)   { return make_unary(g, OP_LAST, a, a->out_type == RAY_F32 ? RAY_F64 : a->out_type); }
+ray_op_t* ray_avg(ray_graph_t* g, ray_op_t* a)    { return a ? make_unary(g, OP_AVG, a, mean_out_type(a->out_type)) : NULL; }
+ray_op_t* ray_first(ray_graph_t* g, ray_op_t* a)  { return a ? make_unary(g, OP_FIRST, a, a->out_type) : NULL; }
+ray_op_t* ray_last(ray_graph_t* g, ray_op_t* a)   { return a ? make_unary(g, OP_LAST, a, a->out_type) : NULL; }
 ray_op_t* ray_count_distinct(ray_graph_t* g, ray_op_t* a) { return make_unary(g, OP_COUNT_DISTINCT, a, RAY_I64); }
-ray_op_t* ray_distinct_op(ray_graph_t* g, ray_op_t* a)   { return make_unary(g, OP_DISTINCT, a, a->out_type); }
-ray_op_t* ray_asc_op(ray_graph_t* g, ray_op_t* a)       { return make_unary(g, OP_ASC, a, a->out_type); }
-ray_op_t* ray_desc_op(ray_graph_t* g, ray_op_t* a)      { return make_unary(g, OP_DESC, a, a->out_type); }
-ray_op_t* ray_reverse_op(ray_graph_t* g, ray_op_t* a)   { return make_unary(g, OP_REVERSE, a, a->out_type); }
-ray_op_t* ray_lag_op(ray_graph_t* g, ray_op_t* a)       { return make_unary(g, OP_LAG, a, a->out_type); }
-ray_op_t* ray_lead_op(ray_graph_t* g, ray_op_t* a)      { return make_unary(g, OP_LEAD, a, a->out_type); }
+ray_op_t* ray_distinct_op(ray_graph_t* g, ray_op_t* a)   { return a ? make_unary(g, OP_DISTINCT, a, a->out_type) : NULL; }
+ray_op_t* ray_asc_op(ray_graph_t* g, ray_op_t* a)       { return a ? make_unary(g, OP_ASC, a, a->out_type) : NULL; }
+ray_op_t* ray_desc_op(ray_graph_t* g, ray_op_t* a)      { return a ? make_unary(g, OP_DESC, a, a->out_type) : NULL; }
+ray_op_t* ray_reverse_op(ray_graph_t* g, ray_op_t* a)   { return a ? make_unary(g, OP_REVERSE, a, a->out_type) : NULL; }
+ray_op_t* ray_lag_op(ray_graph_t* g, ray_op_t* a)       { return a ? make_unary(g, OP_LAG, a, a->out_type) : NULL; }
+ray_op_t* ray_lead_op(ray_graph_t* g, ray_op_t* a)      { return a ? make_unary(g, OP_LEAD, a, a->out_type) : NULL; }
 ray_op_t* ray_deltas_op(ray_graph_t* g, ray_op_t* a) {
+    if (!a) return NULL;   /* an input that failed to build */
     int8_t t = a->out_type;
-    return make_unary(g, OP_DELTAS, a, (t == RAY_F64 || t == RAY_F32) ? RAY_F64 : RAY_I64);
+    return make_unary(g, OP_DELTAS, a, deltas_out_type(t));
 }
 ray_op_t* ray_ratios_op(ray_graph_t* g, ray_op_t* a)    { return make_unary(g, OP_RATIOS, a, RAY_F64); }
-ray_op_t* ray_fills_op(ray_graph_t* g, ray_op_t* a)     { return make_unary(g, OP_FILLS, a, a->out_type); }
+ray_op_t* ray_fills_op(ray_graph_t* g, ray_op_t* a)     { return a ? make_unary(g, OP_FILLS, a, a->out_type) : NULL; }
 ray_op_t* ray_sums_op(ray_graph_t* g, ray_op_t* a) {
+    if (!a) return NULL;   /* an input that failed to build */
     int8_t t = a->out_type;
-    return make_unary(g, OP_SUMS, a, (t == RAY_F64 || t == RAY_F32) ? RAY_F64 : RAY_I64);
+    return make_unary(g, OP_SUMS, a, (t == RAY_F64 || t == RAY_F32) ? RAY_F64 : scan_int_out_type(t));
 }
-ray_op_t* ray_avgs_op(ray_graph_t* g, ray_op_t* a)      { return make_unary(g, OP_AVGS, a, RAY_F64); }
+ray_op_t* ray_avgs_op(ray_graph_t* g, ray_op_t* a)      { return a ? make_unary(g, OP_AVGS, a, mean_out_type(a->out_type)) : NULL; }
 ray_op_t* ray_mins_op(ray_graph_t* g, ray_op_t* a) {
+    if (!a) return NULL;   /* an input that failed to build */
     int8_t t = a->out_type;
-    return make_unary(g, OP_MINS, a, (t == RAY_F64 || t == RAY_F32) ? RAY_F64 : t);
+    return make_unary(g, OP_MINS, a, t);
 }
 ray_op_t* ray_maxs_op(ray_graph_t* g, ray_op_t* a) {
+    if (!a) return NULL;   /* an input that failed to build */
     int8_t t = a->out_type;
-    return make_unary(g, OP_MAXS, a, (t == RAY_F64 || t == RAY_F32) ? RAY_F64 : t);
+    return make_unary(g, OP_MAXS, a, t);
 }
 ray_op_t* ray_prds_op(ray_graph_t* g, ray_op_t* a) {
+    if (!a) return NULL;   /* an input that failed to build */
     int8_t t = a->out_type;
     return make_unary(g, OP_PRDS, a, (t == RAY_F64 || t == RAY_F32) ? RAY_F64 : RAY_I64);
 }
 ray_op_t* ray_differ_op(ray_graph_t* g, ray_op_t* a)    { return make_unary(g, OP_DIFFER, a, RAY_BOOL); }
 ray_op_t* ray_msum_op(ray_graph_t* g, ray_op_t* a, int64_t window) {
+    if (!a) return NULL;   /* an input that failed to build */
     int8_t t = a->out_type;
-    return make_unary_param(g, OP_MSUM, a, (t == RAY_F64 || t == RAY_F32) ? RAY_F64 : RAY_I64, window);
+    return make_unary_param(g, OP_MSUM, a, (t == RAY_F64 || t == RAY_F32) ? RAY_F64 : scan_int_out_type(t), window);
 }
-ray_op_t* ray_mavg_op(ray_graph_t* g, ray_op_t* a, int64_t window) {
-    return make_unary_param(g, OP_MAVG, a, RAY_F64, window);
-}
+ray_op_t* ray_mavg_op(ray_graph_t* g, ray_op_t* a, int64_t window) { return a ? make_unary_param(g, OP_MAVG, a, mean_out_type(a->out_type), window) : NULL; }
 ray_op_t* ray_mmin_op(ray_graph_t* g, ray_op_t* a, int64_t window) {
+    if (!a) return NULL;   /* an input that failed to build */
     int8_t t = a->out_type;
-    return make_unary_param(g, OP_MMIN, a, (t == RAY_F64 || t == RAY_F32) ? RAY_F64 : t, window);
+    return make_unary_param(g, OP_MMIN, a, t, window);
 }
 ray_op_t* ray_mmax_op(ray_graph_t* g, ray_op_t* a, int64_t window) {
+    if (!a) return NULL;   /* an input that failed to build */
     int8_t t = a->out_type;
-    return make_unary_param(g, OP_MMAX, a, (t == RAY_F64 || t == RAY_F32) ? RAY_F64 : t, window);
+    return make_unary_param(g, OP_MMAX, a, t, window);
 }
 ray_op_t* ray_mcount_op(ray_graph_t* g, ray_op_t* a, int64_t window) {
     return make_unary_param(g, OP_MCOUNT, a, RAY_I64, window);
@@ -917,11 +1053,9 @@ ray_op_t* ray_mcount_op(ray_graph_t* g, ray_op_t* a, int64_t window) {
 ray_op_t* ray_mvar_op(ray_graph_t* g, ray_op_t* a, int64_t window) {
     return make_unary_param(g, OP_MVAR, a, RAY_F64, window);
 }
-ray_op_t* ray_mdev_op(ray_graph_t* g, ray_op_t* a, int64_t window) {
-    return make_unary_param(g, OP_MDEV, a, RAY_F64, window);
-}
-ray_op_t* ray_stddev(ray_graph_t* g, ray_op_t* a)     { return make_unary(g, OP_STDDEV, a, RAY_F64); }
-ray_op_t* ray_stddev_pop(ray_graph_t* g, ray_op_t* a)  { return make_unary(g, OP_STDDEV_POP, a, RAY_F64); }
+ray_op_t* ray_mdev_op(ray_graph_t* g, ray_op_t* a, int64_t window) { return a ? make_unary_param(g, OP_MDEV, a, mean_out_type(a->out_type), window) : NULL; }
+ray_op_t* ray_stddev(ray_graph_t* g, ray_op_t* a)     { return a ? make_unary(g, OP_STDDEV, a, mean_out_type(a->out_type)) : NULL; }
+ray_op_t* ray_stddev_pop(ray_graph_t* g, ray_op_t* a)  { return a ? make_unary(g, OP_STDDEV_POP, a, mean_out_type(a->out_type)) : NULL; }
 ray_op_t* ray_var(ray_graph_t* g, ray_op_t* a)         { return make_unary(g, OP_VAR, a, RAY_F64); }
 ray_op_t* ray_var_pop(ray_graph_t* g, ray_op_t* a)     { return make_unary(g, OP_VAR_POP, a, RAY_F64); }
 
@@ -937,6 +1071,7 @@ ray_op_t* ray_median(ray_graph_t* g, ray_op_t* a) {
  * -------------------------------------------------------------------------- */
 
 ray_op_t* ray_filter(ray_graph_t* g, ray_op_t* input, ray_op_t* predicate) {
+    if (!input || !predicate) return NULL;   /* an input that failed to build */
     uint32_t input_id = input->id;
     uint32_t pred_id = predicate->id;
     uint32_t est = input->est_rows / 2;  /* estimate: 50% selectivity */
@@ -959,11 +1094,13 @@ ray_op_t* ray_filter(ray_graph_t* g, ray_op_t* input, ray_op_t* predicate) {
 ray_op_t* ray_sort_op(ray_graph_t* g, ray_op_t* table_node,
                      ray_op_t** keys, uint8_t* descs, uint8_t* nulls_first,
                      uint32_t n_cols) {
+    if (!table_node) return NULL;   /* an input that failed to build */
+    if (!graph_ins_ok(keys, (uint32_t)n_cols)) return NULL;
     uint32_t table_id = table_node->id;
     ray_t* ids_hdr = NULL;
     uint32_t* key_ids = (uint32_t*)scratch_alloc(&ids_hdr,
                             (size_t)(n_cols ? n_cols : 1) * sizeof(uint32_t));
-    if (!key_ids) return NULL;
+    if (!key_ids) { graph_compile_failure(g, NULL); return NULL; }
     for (uint32_t i = 0; i < n_cols; i++) key_ids[i] = keys[i]->id;
 
     size_t keys_sz = (size_t)n_cols * sizeof(ray_op_t*);
@@ -1008,13 +1145,17 @@ ray_op_t* ray_group_build(ray_graph_t* g, ray_op_t** keys, uint32_t n_keys,
                           uint16_t* agg_ops, ray_op_t** agg_ins,
                           ray_op_t** agg_ins2, const int64_t* agg_k,
                           uint32_t n_aggs) {
+    /* An input node that failed to allocate (a NULL scan or expression)
+     * fails the group node too: the caller answers that failure. */
+    for (uint32_t i = 0; i < n_keys; i++) if (!keys[i]) return NULL;
+    for (uint32_t i = 0; i < n_aggs; i++) if (!agg_ins[i]) return NULL;
     /* One carve for all three id arrays (key_ids/agg_ids/agg_ids2 are all
      * uint32_t, so a single flat buffer sliced by offset suffices). */
     ray_t* ids_hdr = NULL;
     size_t ids_elems = (size_t)n_keys + (size_t)n_aggs * 2;
     uint32_t* ids_buf = (uint32_t*)scratch_alloc(&ids_hdr,
                             (ids_elems ? ids_elems : 1) * sizeof(uint32_t));
-    if (!ids_buf) return NULL;
+    if (!ids_buf) { graph_compile_failure(g, NULL); return NULL; }
     uint32_t* key_ids  = ids_buf;
     uint32_t* agg_ids  = ids_buf + n_keys;
     uint32_t* agg_ids2 = ids_buf + n_keys + n_aggs;  /* parallel to agg_ids; 0 when no second input */
@@ -1100,10 +1241,12 @@ ray_op_t* ray_pivot_op(ray_graph_t* g,
                        ray_op_t* pivot_col,
                        ray_op_t* value_col,
                        uint16_t agg_op) {
+    if (!pivot_col || !value_col) return NULL;   /* an input that failed to build */
+    if (!graph_ins_ok(index_cols, (uint32_t)n_index)) return NULL;
     ray_t* idx_hdr = NULL;
     uint32_t* idx_ids = (uint32_t*)scratch_alloc(&idx_hdr,
                             (size_t)(n_index ? n_index : 1) * sizeof(uint32_t));
-    if (!idx_ids) return NULL;
+    if (!idx_ids) { graph_compile_failure(g, NULL); return NULL; }
     for (uint32_t i = 0; i < n_index; i++) idx_ids[i] = index_cols[i]->id;
     uint32_t pcol_id = pivot_col->id;
     uint32_t vcol_id = value_col->id;
@@ -1135,13 +1278,16 @@ ray_op_t* ray_join(ray_graph_t* g,
                   ray_op_t* left_table, ray_op_t** left_keys,
                   ray_op_t* right_table, ray_op_t** right_keys,
                   uint32_t n_keys, uint8_t join_type) {
+    if (!left_table || !right_table) return NULL;   /* an input that failed to build */
+    if (!graph_ins_ok(left_keys, (uint32_t)n_keys)) return NULL;
+    if (!graph_ins_ok(right_keys, (uint32_t)n_keys)) return NULL;
     uint32_t left_table_id = left_table->id;
     uint32_t right_table_id = right_table->id;
     ray_t* keyids_hdr = NULL;
     size_t keyids_elems = (size_t)n_keys * 2;
     uint32_t* keyids_buf = (uint32_t*)scratch_alloc(&keyids_hdr,
                             (keyids_elems ? keyids_elems : 1) * sizeof(uint32_t));
-    if (!keyids_buf) return NULL;
+    if (!keyids_buf) { graph_compile_failure(g, NULL); return NULL; }
     uint32_t* lkey_ids = keyids_buf;
     uint32_t* rkey_ids = keyids_buf + n_keys;
     for (uint32_t i = 0; i < n_keys; i++) {
@@ -1183,13 +1329,16 @@ ray_op_t* ray_antijoin(ray_graph_t* g,
                       ray_op_t* left_table, ray_op_t** left_keys,
                       ray_op_t* right_table, ray_op_t** right_keys,
                       uint32_t n_keys) {
+    if (!left_table || !right_table) return NULL;   /* an input that failed to build */
+    if (!graph_ins_ok(left_keys, (uint32_t)n_keys)) return NULL;
+    if (!graph_ins_ok(right_keys, (uint32_t)n_keys)) return NULL;
     uint32_t left_table_id = left_table->id;
     uint32_t right_table_id = right_table->id;
     ray_t* keyids_hdr = NULL;
     size_t keyids_elems = (size_t)n_keys * 2;
     uint32_t* keyids_buf = (uint32_t*)scratch_alloc(&keyids_hdr,
                             (keyids_elems ? keyids_elems : 1) * sizeof(uint32_t));
-    if (!keyids_buf) return NULL;
+    if (!keyids_buf) { graph_compile_failure(g, NULL); return NULL; }
     uint32_t* lkey_ids = keyids_buf;
     uint32_t* rkey_ids = keyids_buf + n_keys;
     for (uint32_t i = 0; i < n_keys; i++) {
@@ -1231,13 +1380,15 @@ ray_op_t* ray_asof_join(ray_graph_t* g,
                        ray_op_t* time_key,
                        ray_op_t** eq_keys, uint32_t n_eq_keys,
                        uint8_t join_type) {
+    if (!left_table || !right_table || !time_key) return NULL;   /* an input that failed to build */
+    if (!graph_ins_ok(eq_keys, (uint32_t)n_eq_keys)) return NULL;
     uint32_t left_id  = left_table->id;
     uint32_t right_id = right_table->id;
     uint32_t time_id  = time_key->id;
     ray_t* eq_hdr = NULL;
     uint32_t* eq_ids = (uint32_t*)scratch_alloc(&eq_hdr,
                             (size_t)(n_eq_keys ? n_eq_keys : 1) * sizeof(uint32_t));
-    if (!eq_ids) return NULL;
+    if (!eq_ids) { graph_compile_failure(g, NULL); return NULL; }
     for (uint32_t i = 0; i < n_eq_keys; i++) eq_ids[i] = eq_keys[i]->id;
 
     /* Trailing: [eq_keys: n_eq_keys * ptr] */
@@ -1274,12 +1425,16 @@ ray_op_t* ray_window_op(ray_graph_t* g, ray_op_t* table_node,
                        int64_t* func_params, uint32_t n_funcs,
                        uint8_t frame_type, uint8_t frame_start, uint8_t frame_end,
                        int64_t frame_start_n, int64_t frame_end_n) {
+    if (!table_node) return NULL;   /* an input that failed to build */
+    if (!graph_ins_ok(part_keys, (uint32_t)n_part)) return NULL;
+    if (!graph_ins_ok(order_keys, (uint32_t)n_order)) return NULL;
+    if (!graph_ins_ok(func_inputs, (uint32_t)n_funcs)) return NULL;
     /* One carve for all three id arrays (all uint32_t; sliced by offset). */
     ray_t* ids_hdr = NULL;
     size_t ids_elems = (size_t)n_part + (size_t)n_order + (size_t)n_funcs;
     uint32_t* ids_buf = (uint32_t*)scratch_alloc(&ids_hdr,
                             (ids_elems ? ids_elems : 1) * sizeof(uint32_t));
-    if (!ids_buf) return NULL;
+    if (!ids_buf) { graph_compile_failure(g, NULL); return NULL; }
     uint32_t* part_ids  = ids_buf;
     uint32_t* order_ids = ids_buf + n_part;
     uint32_t* func_ids  = ids_buf + n_part + n_order;
@@ -1364,11 +1519,13 @@ ray_op_t* ray_window_op(ray_graph_t* g, ray_op_t* table_node,
 
 ray_op_t* ray_select_op(ray_graph_t* g, ray_op_t* input,
                         ray_op_t** cols, uint32_t n_cols) {
+    if (!input) return NULL;   /* an input that failed to build */
+    if (!graph_ins_ok(cols, (uint32_t)n_cols)) return NULL;
     uint32_t input_id = input->id;
     ray_t* ids_hdr = NULL;
     uint32_t* col_ids = (uint32_t*)scratch_alloc(&ids_hdr,
                             (size_t)(n_cols ? n_cols : 1) * sizeof(uint32_t));
-    if (!col_ids) return NULL;
+    if (!col_ids) { graph_compile_failure(g, NULL); return NULL; }
     for (uint32_t i = 0; i < n_cols; i++) col_ids[i] = cols[i]->id;
 
     size_t cols_sz = (size_t)n_cols * sizeof(ray_op_t*);
@@ -1397,6 +1554,7 @@ ray_op_t* ray_select_op(ray_graph_t* g, ray_op_t* input,
 /* L6: When n (stored as ext->sym) is 0, HEAD produces an empty result
    with the same schema as the input. */
 ray_op_t* ray_head(ray_graph_t* g, ray_op_t* input, int64_t n) {
+    if (!input) return NULL;   /* an input that failed to build */
     uint32_t input_id = input->id;
     ray_op_ext_t* ext = graph_alloc_ext_node(g);
     if (!ext) return NULL;
@@ -1415,6 +1573,7 @@ ray_op_t* ray_head(ray_graph_t* g, ray_op_t* input, int64_t n) {
 }
 
 ray_op_t* ray_tail(ray_graph_t* g, ray_op_t* input, int64_t n) {
+    if (!input) return NULL;   /* an input that failed to build */
     uint32_t input_id = input->id;
     ray_op_ext_t* ext = graph_alloc_ext_node(g);
     if (!ext) return NULL;
@@ -1433,6 +1592,7 @@ ray_op_t* ray_tail(ray_graph_t* g, ray_op_t* input, int64_t n) {
 }
 
 ray_op_t* ray_extract(ray_graph_t* g, ray_op_t* col, int64_t field) {
+    if (!col) return NULL;   /* an input that failed to build */
     uint32_t col_id = col->id;
     uint32_t est = col->est_rows;
 
@@ -1443,7 +1603,8 @@ ray_op_t* ray_extract(ray_graph_t* g, ray_op_t* col, int64_t field) {
     ext->base.opcode = OP_EXTRACT;
     ext->base.arity = 1;
     ext->base.in_id[0] = col->id;
-    ext->base.out_type = RAY_I64;
+    ext->base.out_type = field == RAY_EXTRACT_DATE ? RAY_DATE
+                       : field == RAY_EXTRACT_TIME ? RAY_TIME : RAY_I64;
     ext->base.est_rows = est;
     ext->sym = field;
 
@@ -1452,6 +1613,17 @@ ray_op_t* ray_extract(ray_graph_t* g, ray_op_t* col, int64_t field) {
 }
 
 ray_op_t* ray_date_trunc(ray_graph_t* g, ray_op_t* col, int64_t field) {
+    if (!col) return NULL;   /* an input that failed to build */
+    /* Not a truncation unit (a TIMESTAMP takes every real one): no op. */
+    if (!ray_temporal_trunc_type(RAY_TIMESTAMP, (int)field)) return NULL;
+    /* The result keeps the column's type.  A pairing the type does not allow
+     * (a clock unit on a DATE, a calendar unit on a TIME, a non-temporal
+     * column) is built anyway and fails at execution with the type error. */
+    int8_t in_t = col->out_type;
+    if (RAY_IS_PARTED(in_t)) in_t = (int8_t)RAY_PARTED_BASETYPE(in_t);
+    int8_t out_t = ray_temporal_trunc_type(in_t, (int)field);
+    if (!out_t) out_t = in_t;
+
     uint32_t col_id = col->id;
     uint32_t est = col->est_rows;
 
@@ -1462,7 +1634,7 @@ ray_op_t* ray_date_trunc(ray_graph_t* g, ray_op_t* col, int64_t field) {
     ext->base.opcode = OP_DATE_TRUNC;
     ext->base.arity = 1;
     ext->base.in_id[0] = col->id;
-    ext->base.out_type = RAY_TIMESTAMP;  /* returns timestamp (microseconds) */
+    ext->base.out_type = out_t;
     ext->base.est_rows = est;
     ext->sym = field;
 
@@ -1525,6 +1697,7 @@ ray_op_t* ray_scan_table(ray_graph_t* g, uint16_t table_id, const char* col_name
 
 ray_op_t* ray_expand(ray_graph_t* g, ray_op_t* src_nodes,
                     ray_rel_t* rel, uint8_t direction) {
+    if (!src_nodes) return NULL;   /* an input that failed to build */
     uint32_t src_id = src_nodes->id;
     uint32_t est = src_nodes->est_rows;
 
@@ -1551,6 +1724,7 @@ ray_op_t* ray_var_expand(ray_graph_t* g, ray_op_t* start_nodes,
                         ray_rel_t* rel, uint8_t direction,
                         uint8_t min_depth, uint8_t max_depth,
                         bool track_path) {
+    if (!start_nodes) return NULL;   /* an input that failed to build */
     uint32_t src_id = start_nodes->id;
     uint32_t est = start_nodes->est_rows;
 
@@ -1575,6 +1749,7 @@ ray_op_t* ray_var_expand(ray_graph_t* g, ray_op_t* start_nodes,
 
 ray_op_t* ray_shortest_path(ray_graph_t* g, ray_op_t* src, ray_op_t* dst,
                            ray_rel_t* rel, uint8_t max_depth) {
+    if (!src || !dst) return NULL;   /* an input that failed to build */
     uint32_t src_id = src->id;
     uint32_t dst_id = dst->id;
 
@@ -1964,6 +2139,12 @@ ray_op_t* ray_knn_rerank(ray_graph_t* g, ray_op_t* src,
 
 /* --------------------------------------------------------------------------
  * Lazy DAG handles
+ *
+ * A handle is single-use for one owner: ray_lazy_append extends it in place
+ * and ray_lazy_materialize consumes its graph.  A handle with more than one
+ * owner (rc > 1) stays readable for each (#1860): the first extension or
+ * materialization runs its graph once and the handle keeps the result, or
+ * the error, which every other owner reads again (lazy_settle, below).
  * -------------------------------------------------------------------------- */
 
 ray_op_t* ray_graph_input_vec(ray_graph_t* g, ray_t* vec) {
@@ -2030,7 +2211,124 @@ ray_t* ray_lazy_promote(ray_t* lazy) {
     return NULL;
 }
 
+/* ---- Shared lazy handles ---- */
+
+/* A graph lazy handle with more than one owner (rc > 1): a compiled
+ * frame's slot and the scope frame its window binds both hold a
+ * parameter's handle (#1860), and pool workers may each hold it (a pmap
+ * over a collection that repeats it).  A handle is single-use: extended in
+ * place or consumed by one owner, it would be a dead handle for the
+ * others.  So it settles, once: its graph runs and the handle keeps the
+ * result (GRAPH RAY_LAZY_G_SETTLED, OP holding the result, owned) or the
+ * error (RAY_LAZY_G_FAILED, OP holding the error, owned).  A settled handle is only
+ * read from then on: every owner gets the result retained, or a copy of the
+ * error, and an extension goes to a fresh handle over the result.
+ *
+ * Settling is claimed with one compare-and-swap of the GRAPH slot to
+ * RAY_LAZY_G_SETTLING (not attrs or rc: ray_retain reads those on any
+ * thread without atomics).  An owner that loses waits, yielding, until the
+ * winner publishes SETTLED or FAILED with a release store; the winner
+ * leaves SETTLING on every path.  The winner's graph never waits on the
+ * pool: a dispatch made while another is in flight (a pmap task) runs its
+ * tasks on the calling thread (pool_dispatch_at), so owners waiting on
+ * other workers cannot hold it up.  A single-owner handle never comes
+ * here: the fused path is unchanged. */
+static ray_t* lazy_error_copy(ray_t* e) {
+    const char* m = ray_err_msg(e);
+    return m ? ray_error(ray_err_code(e), "%s", m) : ray_error(ray_err_code(e), NULL);
+}
+
+/* Settle `lazy` (or find it settled).  NULL, with the result retained in
+ * `*out`; or an owned error: the value's own (a copy for each owner). */
+static ray_t* lazy_settle(ray_t* lazy, ray_t** out) {
+    ray_t* ctbl; int64_t csym;
+    if (ray_lazy_colref_get(lazy, &ctbl, &csym)) {
+        /* a column reference reads its table: no state to settle */
+        ray_t* r = ray_table_col_value(ctbl, csym);
+        if (!r || RAY_IS_ERR(r)) return r ? r : ray_error("oom", NULL);
+        *out = r;
+        return NULL;
+    }
+    ray_graph_t** slot = &RAY_LAZY_GRAPH(lazy);
+    ray_graph_t* g = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
+    uint32_t spins = 0;
+    for (;;) {
+        if (g == RAY_LAZY_G_SETTLED) {
+            ray_t* r = (ray_t*)RAY_LAZY_OP(lazy);
+            ray_retain(r);
+            *out = r;
+            return NULL;
+        }
+        if (g == RAY_LAZY_G_FAILED) return lazy_error_copy((ray_t*)RAY_LAZY_OP(lazy));
+        if (g == RAY_LAZY_G_SETTLING) {
+            RAY_CPU_RELAX();
+            if (++spins % 1024 == 0) sched_yield();
+            g = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
+            continue;
+        }
+        if (__atomic_compare_exchange_n(slot, &g, RAY_LAZY_G_SETTLING, false,
+                                        __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+            break;
+    }
+    ray_op_t* op = RAY_LAZY_OP(lazy);
+    ray_t* r;
+    if (!g || !op) r = ray_error("domain", "lazy handle already materialized");
+    else {
+        op = ray_optimize(g, op);
+        r = ray_execute(g, op);
+        ray_graph_free(g);
+    }
+    if (!r) r = ray_error("oom", NULL);
+    bool ok = !RAY_IS_ERR(r);
+    RAY_LAZY_OP(lazy) = (ray_op_t*)(ok ? r : lazy_error_copy(r));
+    __atomic_store_n(slot, ok ? RAY_LAZY_G_SETTLED : RAY_LAZY_G_FAILED, __ATOMIC_RELEASE);
+    if (!ok) return r;
+    ray_retain(r);                                /* the handle keeps one */
+    *out = r;
+    return NULL;
+}
+
+/* Whether `lazy` must settle before it is read or extended: shared, or
+ * settled already. */
+static inline bool lazy_needs_settle(ray_t* lazy) {
+    return __atomic_load_n(&lazy->rc, __ATOMIC_RELAXED) > 1 ||
+           RAY_LAZY_G_STATE(__atomic_load_n(&RAY_LAZY_GRAPH(lazy), __ATOMIC_ACQUIRE));
+}
+
+/* A fresh single-owner handle over the settled value of `lazy`: owned, or
+ * the error. */
+static ray_t* lazy_fresh(ray_t* lazy) {
+    ray_t* r = NULL;
+    ray_t* err = lazy_settle(lazy, &r);
+    if (err) return err;
+    ray_graph_t* g = ray_graph_new(NULL);
+    ray_op_t* c = !g ? NULL : r->type == RAY_TABLE ? ray_const_table(g, r)
+                : ray_is_atom(r) ? ray_const_atom(g, r) : ray_const_vec(g, r);
+    ray_release(r);
+    if (!c) { if (g) ray_graph_free(g); return ray_error("oom", NULL); }
+    return ray_lazy_wrap(g, c);                   /* frees g on failure */
+}
+
+ray_t* ray_lazy_own(ray_t* lazy) {
+    if (!lazy_needs_settle(lazy)) {
+        ray_t* perr = ray_lazy_promote(lazy);    /* one owner: in place */
+        return perr ? perr : lazy;
+    }
+    return lazy_fresh(lazy);
+}
+
+/* ray_lazy_append for a handle that must settle: the call extends a fresh
+ * handle over the value.  The result is the fresh handle, owned. */
+static ray_t* lazy_append_shared(ray_t* lazy, uint16_t opcode, bool param, int64_t p) {
+    ray_t* h = lazy_fresh(lazy);
+    if (!h || RAY_IS_ERR(h)) return h ? h : ray_error("oom", NULL);
+    ray_t* res = param ? ray_lazy_append_param(h, opcode, p) : ray_lazy_append(h, opcode);
+    ray_release(h);                               /* the append retained it for its caller */
+    return res;
+}
+
 ray_t* ray_lazy_append(ray_t* lazy, uint16_t opcode) {
+    if (__builtin_expect(lazy_needs_settle(lazy), 0)) return lazy_append_shared(lazy, opcode, false, 0);
     ray_t* perr = ray_lazy_promote(lazy);
     if (perr) return perr;
     ray_graph_t* g    = RAY_LAZY_GRAPH(lazy);
@@ -2052,6 +2350,8 @@ ray_t* ray_lazy_append(ray_t* lazy, uint16_t opcode) {
         case OP_STDDEV_POP:
         case OP_VAR:
         case OP_VAR_POP:
+        case OP_VAR_K:
+        case OP_VAR_D:
             out_type = RAY_F64; break;
         case OP_SUM:
         case OP_PROD:
@@ -2068,8 +2368,7 @@ ray_t* ray_lazy_append(ray_t* lazy, uint16_t opcode) {
         case OP_LEAD:
             out_type = prev->out_type; break;     /* shifts preserve type */
         case OP_DELTAS:
-            out_type = (prev->out_type == RAY_F64 || prev->out_type == RAY_F32) ? RAY_F64 : RAY_I64;
-            break;
+            out_type = deltas_out_type(prev->out_type); break;
         case OP_RATIOS:
             out_type = RAY_F64; break;
         case OP_FILLS:
@@ -2082,7 +2381,7 @@ ray_t* ray_lazy_append(ray_t* lazy, uint16_t opcode) {
             out_type = RAY_F64; break;
         case OP_MINS:
         case OP_MAXS:
-            out_type = (prev->out_type == RAY_F64 || prev->out_type == RAY_F32) ? RAY_F64 : prev->out_type;
+            out_type = prev->out_type;
             break;
         case OP_DIFFER:
             out_type = RAY_BOOL; break;
@@ -2102,6 +2401,7 @@ ray_t* ray_lazy_append(ray_t* lazy, uint16_t opcode) {
 }
 
 ray_t* ray_lazy_append_param(ray_t* lazy, uint16_t opcode, int64_t param) {
+    if (__builtin_expect(lazy_needs_settle(lazy), 0)) return lazy_append_shared(lazy, opcode, true, param);
     ray_t* perr = ray_lazy_promote(lazy);
     if (perr) return perr;
     ray_graph_t* g    = RAY_LAZY_GRAPH(lazy);
@@ -2122,7 +2422,7 @@ ray_t* ray_lazy_append_param(ray_t* lazy, uint16_t opcode, int64_t param) {
             break;
         case OP_MMIN:
         case OP_MMAX:
-            out_type = (prev->out_type == RAY_F64 || prev->out_type == RAY_F32) ? RAY_F64 : prev->out_type;
+            out_type = prev->out_type;
             break;
         default:
             out_type = prev->out_type; break;
@@ -2144,6 +2444,14 @@ ray_t* ray_lazy_materialize(ray_t* val) {
         ray_t* r = ray_table_col_value(ctbl, csym);
         ray_release(val);
         return r;
+    }
+
+    if (__builtin_expect(lazy_needs_settle(val), 0)) {
+        /* shared or settled: the settled value for this owner */
+        ray_t* r = NULL;
+        ray_t* err = lazy_settle(val, &r);
+        ray_release(val);
+        return err ? err : r;
     }
 
     ray_graph_t* g  = RAY_LAZY_GRAPH(val);

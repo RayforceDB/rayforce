@@ -28,6 +28,7 @@
 #include "table/sym.h"   /* ray_read_sym — capture names */
 #include "table/dict.h"  /* ray_dict_probe_sym_borrowed — captured heads */
 #include "core/block.h"  /* ray_block_size — a literal's weight */
+#include "core/platform.h"  /* ray_stack_short — the depth guard */
 #include <stdbool.h>
 #include <string.h>
 
@@ -64,6 +65,10 @@ typedef struct {
     int32_t  trap_depth;  /* open OP_TRAP frames in current lambda */
     int32_t  depth;       /* expression nesting; past the guard the lambda is
                            * left to the tree walker rather than the C stack */
+    ray_t   *if_sites;    /* RAY_LIST of (if AST, locals vector) pairs, one per `if` site,
+                           * appended to the pool last (OP_IFTREE) */
+    ray_t   *if_syms;     /* the locals vector the last site used: shared by the sites
+                           * that see the same locals */
     ray_t   *deps;        /* when set (an I64 vector): every call head looked
                            * up at compile time and the builtin it named (0
                            * for anything else), the bindings the bytecode
@@ -97,20 +102,32 @@ static void compiler_destroy(compiler_t *c) {
     for (int32_t i = 0; i < c->n_consts; i++)
         if (c->consts[i]) ray_release(c->consts[i]);
     ray_release(c->consts_obj);
+    if (c->if_sites) ray_release(c->if_sites);
+    if (c->if_syms) ray_release(c->if_syms);
     if (c->cindex_obj) ray_release(c->cindex_obj);
     ray_release(c->code_obj);
     if (c->deps) { ray_release(c->deps); c->deps = NULL; }
 }
 
 /* ── Debug info helpers ── */
+/* Debug spans are optional: one that fails to allocate drops them all (the
+ * vector, the compiler's, released; the error freed), never an error object
+ * kept as the spans (#1865).  A failed append leaves its input (#1857). */
 static void dbg_append(compiler_t* c, int32_t offset, int64_t span_id) {
     if (!c->dbg_obj) {
-        c->dbg_obj = ray_vec_new(RAY_I64, 0);
-        if (!c->dbg_obj) return;
+        ray_t* v = ray_vec_new(RAY_I64, 0);
+        if (!v || RAY_IS_ERR(v)) { ray_error_free(v); return; }
+        c->dbg_obj = v;
     }
-    int64_t off64 = (int64_t)offset;
-    c->dbg_obj = ray_vec_append(c->dbg_obj, &off64);
-    c->dbg_obj = ray_vec_append(c->dbg_obj, &span_id);
+    int64_t pair[2] = { (int64_t)offset, span_id };
+    ray_t* nv = ray_vec_append_raw(c->dbg_obj, pair, 2);
+    if (!nv || RAY_IS_ERR(nv)) {
+        ray_error_free(nv);
+        ray_release(c->dbg_obj);
+        c->dbg_obj = NULL;
+        return;
+    }
+    c->dbg_obj = nv;
 }
 
 #define EMIT_DBG(c, ast) do { \
@@ -289,6 +306,16 @@ static void write_jump_offset(compiler_t *c, int32_t pos, int32_t target) {
     c->code[pos + 1] = (uint8_t)(offset & 0xFF);
 }
 
+/* The same for an operand whose displacement counts from `base`, the end of
+ * its instruction (OP_JMPFV carries two offsets). */
+static void write_jump_offset_from(compiler_t *c, int32_t pos, int32_t base, int32_t target) {
+    int32_t raw = target - base;
+    if (raw > 32767 || raw < -32768) { c->error = true; return; }
+    int16_t offset = (int16_t)raw;
+    c->code[pos]     = (uint8_t)((uint16_t)offset >> 8);
+    c->code[pos + 1] = (uint8_t)(offset & 0xFF);
+}
+
 /* Resolve a forward jump emitted earlier, now that its target is here. */
 static void patch_jump(compiler_t *c, int32_t pos) {
     write_jump_offset(c, pos, c->code_len);
@@ -378,7 +405,7 @@ static bool ast_refs_locals(compiler_t *c, ray_t *ast) {
  * jumps to the end of the chain.  Recursing per pair keeps every end jump
  * local to its own frame.  No fallback: the chain yields 0, matching
  * ray_cond_fn. */
-static void compile_if_chain(compiler_t *c, ray_t **args, int64_t nargs) {
+static void compile_if_chain(compiler_t *c, ray_t *ast, ray_t **args, int64_t nargs) {
     if (nargs == 1) { compile_expr(c, args[0]); return; }
     if (nargs == 0) {
         ray_t *zero = ray_alloc(0);
@@ -393,12 +420,57 @@ static void compile_if_chain(compiler_t *c, ray_t **args, int64_t nargs) {
     /* Match ray_cond_fn: truthiness belongs to the materialized value,
      * not to the non-NULL lazy handle that happens to contain it. */
     emit(c, OP_FORCE);
-    int32_t jmpf_pos = emit_jump(c, OP_JMPF);
+    /* A boolean-vector condition chooses per row, which needs every arm
+     * evaluated.  It leaves for the tree walker's `if` (OP_IFTREE) with the
+     * chain as the AST holds it, so both engines share one implementation
+     * and no arm is compiled twice.  Any other condition takes the lazy
+     * jumps.  The site records the AST node and the locals to bind; both
+     * are shared or already at hand, so the scalar path pays one jump. */
+    int64_t start = args - (ray_t **)ray_data(ast);
+    if (start > 255) { c->error = true; return; }
+    int64_t k = c->if_sites ? c->if_sites->len / 2 : 0;
+    if (k > 0xFFFF) { c->error = true; return; }
+    int32_t nsyms = c->n_locals;
+    ray_t *syms = c->if_syms;
+    bool same = syms && syms->len == nsyms;
+    for (int32_t i = 0; same && i < nsyms; i++)
+        same = ((int64_t *)ray_data(syms))[i] == c->locals[i].sym_id;
+    if (!same) {
+        syms = ray_alloc((size_t)(nsyms > 0 ? nsyms : 1) * sizeof(int64_t));
+        if (!syms || RAY_IS_ERR(syms)) { c->error = true; return; }
+        syms->type = RAY_I64;
+        syms->len = nsyms;
+        for (int32_t i = 0; i < nsyms; i++)
+            ((int64_t *)ray_data(syms))[i] = c->locals[i].sym_id;
+        if (c->if_syms) ray_release(c->if_syms);
+        c->if_syms = syms;   /* the compiler's reference; the table retains its own */
+    }
+    if (!c->if_sites) {
+        c->if_sites = ray_list_new(8);
+        if (!c->if_sites || RAY_IS_ERR(c->if_sites)) { ray_error_free(c->if_sites); c->if_sites = NULL; c->error = true; return; }   /* its error, ours (#1865) */
+    }
+    ray_t *grown = ray_list_append(c->if_sites, ast);
+    if (grown && !RAY_IS_ERR(grown)) { c->if_sites = grown; grown = ray_list_append(c->if_sites, syms); }
+    if (!grown || RAY_IS_ERR(grown)) { c->error = true; return; }
+    c->if_sites = grown;
+
+    emit(c, OP_JMPFV);
+    int32_t jmpf_pos = c->code_len;
+    emit(c, 0); emit(c, 0); emit(c, 0); emit(c, 0);
     compile_expr(c, args[1]);
     int32_t jmp_pos = emit_jump(c, OP_JMP);
-    patch_jump(c, jmpf_pos);
-    compile_if_chain(c, args + 2, nargs - 2);
+    write_jump_offset_from(c, jmpf_pos + 2, jmpf_pos + 4, c->code_len);   /* the vector branch is next */
+    emit(c, OP_IFTREE);
+    emit(c, (uint8_t)((k >> 8) & 0xFF));
+    emit(c, (uint8_t)(k & 0xFF));
+    emit(c, (uint8_t)start);
+    int32_t iftree_pos = c->code_len;
+    emit(c, 0);
+    emit(c, 0);
+    write_jump_offset_from(c, jmpf_pos, jmpf_pos + 4, c->code_len);       /* false: the rest of the chain */
+    compile_if_chain(c, ast, args + 2, nargs - 2);
     patch_jump(c, jmp_pos);
+    write_jump_offset(c, iftree_pos, c->code_len);
 }
 
 /* (set name value) — bind in the global env.  Compile the value
@@ -732,8 +804,11 @@ static ray_t *call_head_fn(compiler_t *c, ray_t *head) {
         bool builtin = fn && (fn->type == RAY_UNARY || fn->type == RAY_BINARY || fn->type == RAY_VARY);
         int64_t pair[2] = { head->i64, builtin ? (int64_t)(uintptr_t)fn : 0 };
         for (int k = 0; k < 2 && !c->error; k++) {
-            c->deps = ray_vec_append(c->deps, &pair[k]);
-            if (!c->deps || RAY_IS_ERR(c->deps)) { c->deps = NULL; c->error = true; }
+            /* a failed append leaves c->deps, released with the compiler
+             * (#1857); its error is freed (#1865) */
+            ray_t* nd = ray_vec_append(c->deps, &pair[k]);
+            if (!nd || RAY_IS_ERR(nd)) { ray_error_free(nd); c->error = true; }
+            else c->deps = nd;
         }
     }
     return fn;
@@ -932,7 +1007,8 @@ static bool compile_dotted_local(compiler_t *c, ray_t *ast) {
  * every local of every arm: a single compile_list took 4.7 KB per level
  * under ASan, so an if chain nested within the 2048-level depth guard
  * overflowed an 8 MB stack.  Split, each nesting level carries only the
- * frame of the arm it passes through. */
+ * frame of the arm it passes through, and the guard in compile_expr also
+ * stops short of the end of the thread's stack, whatever a level costs. */
 static void compile_list(compiler_t *c, ray_t *ast) {
     if (c->error) return;
     EMIT_DBG(c, ast);
@@ -957,7 +1033,7 @@ static void compile_list(compiler_t *c, ray_t *ast) {
 
         if (sym_id == sf_set && n == 3) { compile_sf_set(c, ast, elems, n); return; }
         if (sym_id == sf_let && n == 3) { compile_sf_let(c, ast, elems, n); return; }
-        if (sym_id == sf_if && n >= 3) { compile_if_chain(c, elems + 1, n - 1); return; }
+        if (sym_id == sf_if && n >= 3) { compile_if_chain(c, ast, elems + 1, n - 1); return; }
         if (sym_id == sf_do && n >= 2) { compile_sf_do(c, ast, elems, n); return; }
         if (sym_id == sf_while && n >= 2) { compile_sf_while(c, ast, elems, n); return; }
         if (sym_id == sf_times && n >= 2) { compile_sf_times(c, ast, elems, n); return; }
@@ -970,10 +1046,19 @@ static void compile_list(compiler_t *c, ray_t *ast) {
 }
 
 /* ── Compile expression ── */
+/* The compiler recurses once per nesting level.  The guard is two bounds:
+ * at most 2048 levels, and never past the thread's stack reserve
+ * (ray_stack_short), whatever a level costs in this build and however
+ * small this thread's stack.  The capture walk (ast_collect_syms_at)
+ * recurses per level too and gives up at the reserve as well.  A body
+ * past either is left to the tree walker. */
+#define COMPILE_MAX_DEPTH 2048
 static void compile_expr_at(compiler_t *c, ray_t *ast);
 static void compile_expr(compiler_t *c, ray_t *ast) {
     if (c->error) return;
-    if (++c->depth > 2048) { c->error = true; c->depth--; return; }
+    if (++c->depth > COMPILE_MAX_DEPTH || ray_stack_short()) {
+        c->error = true; c->depth--; return;
+    }
     compile_expr_at(c, ast);
     c->depth--;
 }
@@ -1147,14 +1232,15 @@ static int64_t ast_node_bytes(ray_t *v, int64_t cap) {
 
 /* `weight` accumulates the bytes the text holds (ast_node_bytes of every
  * node), so a literal built around a large constant, a long string
- * included, is not kept in a template table; nesting past 1024 levels is
- * given up on (the literal then has no template and compiles when called). */
+ * included, is not kept in a template table; nesting past 1024 levels, or
+ * past what the thread's stack has left (ray_stack_short), is given up
+ * on (the literal then has no template and compiles when called). */
 /* `stop`: the walk serves only the template table, which will not keep a
  * literal past its bound, so it gives up (false) once the weight passes it. */
 static bool ast_collect_syms_at(ray_t *ast, ray_t **out, bool *dynamic, int depth, int64_t *weight,
                                 bool stop, int64_t *nodes) {
     if (!ast || !*out) return false;
-    if (depth > 1024) return false;
+    if (depth > 1024 || ray_stack_short()) return false;
     if (nodes && --*nodes < 0) return false;
     /* Past the template bound the exact weight does not matter. */
     *weight += ast_node_bytes(ast, RAY_CLOSURE_TMPL_MAX_BYTES - *weight);
@@ -1279,7 +1365,7 @@ static bool compile_fn_template_at(compiler_t *c, ray_t *ast) {
     bool own_params = false;
     if (params->len == 0 && params->type != RAY_SYM && params->type > 0) {
         ray_t *pv = ray_sym_vec_new(RAY_SYM_W64, 1);
-        if (!pv || RAY_IS_ERR(pv)) return false;
+        if (!pv || RAY_IS_ERR(pv)) { ray_error_free(pv); return false; }   /* its error, ours (#1865) */
         pv->len = 0;
         params = pv;
         own_params = true;
@@ -1288,7 +1374,7 @@ static bool compile_fn_template_at(compiler_t *c, ray_t *ast) {
         for (int64_t i = 0; i < params->len; i++)
             if (!pe[i] || pe[i]->type != -RAY_SYM) return false;
         ray_t *pv = ray_sym_vec_new(RAY_SYM_W64, params->len > 0 ? params->len : 1);
-        if (!pv || RAY_IS_ERR(pv)) return false;
+        if (!pv || RAY_IS_ERR(pv)) { ray_error_free(pv); return false; }   /* its error, ours (#1865) */
         for (int64_t i = 0; i < params->len; i++) ((int64_t*)ray_data(pv))[i] = pe[i]->i64;
         pv->len = params->len;
         params = pv;
@@ -1303,7 +1389,7 @@ static bool compile_fn_template_at(compiler_t *c, ray_t *ast) {
         }
 
     ray_t *mentioned = ray_vec_new(RAY_I64, 16);
-    if (!mentioned || RAY_IS_ERR(mentioned)) { if (own_params) ray_release(params); return false; }
+    if (!mentioned || RAY_IS_ERR(mentioned)) { ray_error_free(mentioned); if (own_params) ray_release(params); return false; }
     bool dynamic = false, ok = true;
     int64_t tweight = 0, tnodes = AST_NAME_NODES;
     for (int64_t i = 2; i < n && ok; i++)
@@ -1315,8 +1401,8 @@ static bool compile_fn_template_at(compiler_t *c, ray_t *ast) {
     ray_t *slots = ray_vec_new(RAY_I64, c->n_locals > 0 ? c->n_locals : 1);
     if (!names || RAY_IS_ERR(names) || !slots || RAY_IS_ERR(slots)) {
         ray_release(mentioned);
-        if (names && !RAY_IS_ERR(names)) ray_release(names);
-        if (slots && !RAY_IS_ERR(slots)) ray_release(slots);
+        if (names && RAY_IS_ERR(names)) ray_error_free(names); else if (names) ray_release(names);
+        if (slots && RAY_IS_ERR(slots)) ray_error_free(slots); else if (slots) ray_release(slots);
         if (own_params) ray_release(params);
         return false;
     }
@@ -1340,7 +1426,9 @@ static bool compile_fn_template_at(compiler_t *c, ray_t *ast) {
         ray_release(names); ray_release(slots);
         if (own_params) ray_release(params);
         if (body && !RAY_IS_ERR(body)) { body->type = RAY_LIST; body->len = 0; ray_release(body); }
+        else ray_error_free(body);
         if (tmpl && !RAY_IS_ERR(tmpl)) { tmpl->type = RAY_LAMBDA; memset(ray_data(tmpl), 0, LAMBDA_SLOTS * sizeof(ray_t*)); ray_release(tmpl); }
+        else ray_error_free(tmpl);
         return false;
     }
     body->type = RAY_LIST;
@@ -1380,7 +1468,7 @@ ray_t *ray_closure_capture_names(ray_t *lambda) { bool failed; return closure_ca
 ray_t *ray_closure_mentioned_syms(ray_t *body, bool *dynamic, int64_t *weight) {
     init_sf_syms();
     ray_t *mentioned = ray_vec_new(RAY_I64, 16);
-    if (!mentioned || RAY_IS_ERR(mentioned)) return NULL;
+    if (!mentioned || RAY_IS_ERR(mentioned)) { ray_error_free(mentioned); return NULL; }   /* NULL is the failure; its error is ours */
     *dynamic = false;
     *weight = 0;
     if (!ast_collect_syms_at(body, &mentioned, dynamic, 0, weight, true, NULL)) { if (mentioned) ray_release(mentioned); return NULL; }
@@ -1396,7 +1484,7 @@ ray_t *ray_closure_names_from(ray_t *closure, ray_t *mentioned, bool dynamic) {
     if (!keys || keys->len == 0) return NULL;
     init_sf_syms();
     ray_t *names = ray_sym_vec_new(RAY_SYM_W64, keys->len);
-    if (!names || RAY_IS_ERR(names)) return NULL;
+    if (!names || RAY_IS_ERR(names)) { ray_error_free(names); return NULL; }   /* NULL is the failure; its error is ours */
     int64_t *out = (int64_t*)ray_data(names);
     names->len = 0;
     for (int64_t i = 0; i < keys->len; i++) {
@@ -1462,7 +1550,7 @@ static bool compile_lambda_deps(ray_t *lambda, ray_t *capnames, bool dynamic_glo
     c.dynamic_globals = dynamic_globals;
     if (deps) {
         c.deps = ray_vec_new(RAY_I64, 16);
-        if (!c.deps || RAY_IS_ERR(c.deps)) { c.deps = NULL; compiler_destroy(&c); return false; }
+        if (!c.deps || RAY_IS_ERR(c.deps)) { ray_error_free(c.deps); c.deps = NULL; compiler_destroy(&c); return false; }   /* its error, ours (#1865) */
     }
 
     /* Register params as locals */
@@ -1525,16 +1613,31 @@ static bool compile_lambda_deps(ray_t *lambda, ray_t *capnames, bool dynamic_glo
         return false;
     }
 
+    /* The `if` sites table is the lambda's last constant (OP_IFTREE). */
+    if (c.if_sites) {
+        add_constant(&c, c.if_sites);
+        if (c.error) { if (c.dbg_obj) ray_release(c.dbg_obj); compiler_destroy(&c); return false; }
+    }
+
     /* Build bytecode vector */
     ray_t *bc = ray_alloc(c.code_len);
-    if (!bc) { compiler_destroy(&c); return false; }
+    if (!bc || RAY_IS_ERR(bc)) {   /* the spans are the compiler's until the lambda takes them (#1865) */
+        ray_error_free(bc);
+        if (c.dbg_obj) ray_release(c.dbg_obj);
+        compiler_destroy(&c); return false;
+    }
     bc->type = RAY_U8;
     bc->len = c.code_len;
     memcpy(ray_data(bc), c.code, c.code_len);
 
     /* Build constants list */
     ray_t *consts = ray_alloc(c.n_consts * sizeof(ray_t *));
-    if (!consts) { ray_release(bc); compiler_destroy(&c); return false; }
+    if (!consts || RAY_IS_ERR(consts)) {
+        ray_error_free(consts);
+        ray_release(bc);
+        if (c.dbg_obj) ray_release(c.dbg_obj);   /* the compiler's, as above */
+        compiler_destroy(&c); return false;
+    }
     consts->type = RAY_LIST;
     consts->len = c.n_consts;
     ray_t **cpool = (ray_t **)ray_data(consts);

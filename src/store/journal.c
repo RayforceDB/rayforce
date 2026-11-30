@@ -25,6 +25,7 @@
 #  define _GNU_SOURCE   /* fileno(), gmtime_r() */
 #endif
 
+#include "core/termesc.h"   /* paths and codes printed escaped (#1935) */
 #include "journal.h"
 #include "fileio.h"
 #include "serde.h"
@@ -118,7 +119,7 @@ static ray_err_t journal_lock(const char* base, bool* missing) {
             if (fd == RAY_FD_INVALID) {
                 /* Only a missing directory means nobody can hold it. */
                 if (missing) *missing = e == ENOENT;
-                fprintf(stderr, "log: ERROR  cannot open %s: %s\n", path, strerror(e));
+                ray_esc_fprintf(stderr, "log: ERROR  cannot open %s: %s\n", path, strerror(e));
                 return RAY_ERR_IO;
             }
         }
@@ -136,10 +137,10 @@ static ray_err_t journal_lock(const char* base, bool* missing) {
 #endif
             ray_file_close(fd);
             if (held)
-                fprintf(stderr, "log: ERROR  journal %s is open in another process\n", base);
+                ray_esc_fprintf(stderr, "log: ERROR  journal %s is open in another process\n", base);
 #ifndef RAY_OS_WINDOWS
             else
-                fprintf(stderr, "log: ERROR  cannot lock %s: %s\n", path, strerror(e));
+                ray_esc_fprintf(stderr, "log: ERROR  cannot lock %s: %s\n", path, strerror(e));
 #endif
             return RAY_ERR_IO;
         }
@@ -156,7 +157,7 @@ static ray_err_t journal_lock(const char* base, bool* missing) {
         return RAY_OK;
     }
     if (open_err)
-        fprintf(stderr, "log: ERROR  cannot open %s: %s\n", path, strerror(open_err));
+        ray_esc_fprintf(stderr, "log: ERROR  cannot open %s: %s\n", path, strerror(open_err));
     return RAY_ERR_IO;
 }
 
@@ -228,6 +229,22 @@ static int64_t jlog_probe(const char* path, int64_t* out_gen) {
     return RAY_JLOG_PREAMBLE;
 }
 
+/* The generation of an open log, 0 when it has no preamble; the position
+ * is left where it was.  False on a read or seek failure. */
+static bool jlog_gen_of(FILE* f, int64_t* out_gen) {
+    *out_gen = 0;
+    long pos = ftell(f);
+    if (pos < 0 || fseek(f, 0, SEEK_SET) != 0) return false;
+    uint8_t pre[RAY_JLOG_PREAMBLE];
+    size_t r = fread(pre, 1, sizeof(pre), f);
+    bool failed = ferror(f) != 0;
+    clearerr(f);
+    if (fseek(f, pos, SEEK_SET) != 0 || failed) return false;
+    if (r == sizeof(pre) && memcmp(pre, RAY_JLOG_MAGIC, 8) == 0)
+        memcpy(out_gen, pre + 8, sizeof(*out_gen));
+    return true;
+}
+
 /* Generation ids need only be distinct across the rolls of one journal;
  * wall-clock ms with a low sequence salt is ample. */
 static int64_t jlog_fresh_gen(void) {
@@ -288,6 +305,81 @@ static bool decompress_if_needed(const ray_ipc_header_t* hdr,
 
 /* Evaluate a deserialized message exactly as eval_payload would: string
  * payloads run through ray_eval_str, everything else through ray_eval. */
+/* The notes of a log (RAY_IPC_MSG_JNOTE): after a restricted request
+ * whose trusted calls ran lifted, the server writes an I64 vector of the
+ * log generation and offset of that request's frame, then the identities
+ * of those calls.  A note names its request, so frames logged between the
+ * two (requests a peer pushed back while a trusted body waited on it) do
+ * not come between them.  Collected in one pass before replay. */
+typedef struct { int64_t off; ray_t* note; } lift_note_t;
+typedef struct { lift_note_t* v; int64_t n, cap; } lift_notes_t;
+
+static void lift_notes_free(lift_notes_t* ns) {
+    for (int64_t i = 0; i < ns->n; i++) ray_release(ns->v[i].note);
+    if (ns->v) ray_sys_free(ns->v);
+    *ns = (lift_notes_t){0};
+}
+
+static int lift_note_cmp(const void* a, const void* b) {
+    int64_t x = ((const lift_note_t*)a)->off, y = ((const lift_note_t*)b)->off;
+    return x < y ? -1 : x > y;
+}
+
+/* Reads from the current position to the end, or to the first frame that
+ * does not parse, which the replay loop reports; leaves the position where
+ * it was.  False when memory ran out. */
+static bool lift_notes_collect(FILE* f, int64_t gen, lift_notes_t* ns) {
+    *ns = (lift_notes_t){0};
+    long start = ftell(f);
+    if (start < 0) return true;
+    bool ok = true;
+    for (;;) {
+        ray_ipc_header_t h;
+        if (read_full(f, &h, sizeof(h)) != sizeof(h)) break;
+        if (h.prefix != RAY_SERDE_PREFIX || !ray_serde_wire_version_supported(h.version) ||
+            h.endian != RAY_SERDE_ENDIAN || h.size <= 0 || h.size > 256LL*1024*1024) break;
+        if (h.msgtype != RAY_IPC_MSG_JNOTE || (h.flags & RAY_IPC_FLAG_COMPRESSED)) {
+            if (fseek(f, (long)h.size, SEEK_CUR) != 0) break;
+            continue;
+        }
+        uint8_t* buf = (uint8_t*)ray_sys_alloc((size_t)h.size);
+        if (!buf) { ok = false; break; }
+        if (read_full(f, buf, (size_t)h.size) != (size_t)h.size) { ray_sys_free(buf); break; }
+        int64_t len = h.size;
+        ray_t* v = ray_de_raw_version(buf, &len, h.version);
+        ray_sys_free(buf);
+        if (!v || RAY_IS_ERR(v)) { if (v) ray_error_free(v); continue; }
+        const int64_t* d = (const int64_t*)ray_data(v);
+        if (v->type != RAY_I64 || v->len < 2 || d[0] != gen) { ray_release(v); continue; }
+        if (ns->n == ns->cap) {
+            int64_t cap = ns->cap ? ns->cap * 2 : 16;
+            lift_note_t* nv = (lift_note_t*)ray_sys_alloc((size_t)cap * sizeof(lift_note_t));
+            if (!nv) { ray_release(v); ok = false; break; }
+            if (ns->n) memcpy(nv, ns->v, (size_t)ns->n * sizeof(lift_note_t));
+            if (ns->v) ray_sys_free(ns->v);
+            ns->v = nv;
+            ns->cap = cap;
+        }
+        ns->v[ns->n++] = (lift_note_t){ d[1], v };
+    }
+    if (fseek(f, start, SEEK_SET) != 0) ok = false;
+    if (!ok) lift_notes_free(ns);
+    /* By offset, for the lookup: a nested request's note precedes its
+     * outer request's, so the log does not hold them in that order. */
+    else if (ns->n > 1) qsort(ns->v, (size_t)ns->n, sizeof(lift_note_t), lift_note_cmp);
+    return ok;
+}
+
+/* The note of the request whose frame starts at `off` (borrowed), or NULL. */
+static ray_t* lift_notes_find(const lift_notes_t* ns, int64_t off) {
+    int64_t lo = 0, hi = ns->n;
+    while (lo < hi) {
+        int64_t mid = lo + (hi - lo) / 2;
+        if (ns->v[mid].off < off) lo = mid + 1; else hi = mid;
+    }
+    return lo < ns->n && ns->v[lo].off == off ? ns->v[lo].note : NULL;
+}
+
 static ray_t* eval_one(ray_t* msg) {
     if (!msg || RAY_IS_ERR(msg)) return msg;
     if (msg->type == -RAY_STR) {
@@ -309,6 +401,13 @@ static ray_t* eval_one(ray_t* msg) {
 
 bool ray_journal_is_open(void) { return g_journal.fp != NULL; }
 
+/* Whether async IPC requests are journaled (#1608).  A process setting, not
+ * part of a journal: it survives .log.close, .log.roll and .log.purge. */
+static bool g_journal_posts = false;
+
+bool ray_journal_posts(void) { return g_journal_posts; }
+void ray_journal_set_posts(bool on) { g_journal_posts = on; }
+
 void ray_journal_info(ray_journal_info_t* out) {
     out->open      = g_journal.fp != NULL;
     out->opened_ok = g_journal.opened_ok;
@@ -323,6 +422,23 @@ void ray_journal_info(ray_journal_info_t* out) {
         if (end >= 0) out->bytes = (int64_t)end;
         else out->bytes_ok = false;
     }
+}
+
+bool ray_journal_in_replay(void) { return g_journal.in_replay; }
+
+/* Where the next frame will be appended: the live log's generation and
+ * byte offset.  False when nothing would be written (no journal, or a
+ * replay in progress). */
+bool ray_journal_position(int64_t* gen, int64_t* off) {
+    if (!g_journal.fp || g_journal.in_replay) return false;
+    /* An append stream that has not been written since it was opened
+     * reports the start of the file on some platforms: go to the end. */
+    if (fseek(g_journal.fp, 0, SEEK_END) != 0) return false;
+    long pos = ftell(g_journal.fp);   /* the stream is unbuffered */
+    if (pos < 0) return false;
+    *gen = g_journal.log_gen;
+    *off = (int64_t)pos;
+    return true;
 }
 
 ray_err_t ray_journal_write_bytes(const ray_ipc_header_t* hdr,
@@ -354,12 +470,13 @@ ray_err_t ray_journal_write_bytes(const ray_ipc_header_t* hdr,
     if (g_journal.mode == RAY_JOURNAL_SYNC) {
         if (fflush(g_journal.fp) != 0) return RAY_ERR_IO;
 #ifndef RAY_OS_WINDOWS
-        if (fsync(fileno(g_journal.fp)) != 0) return RAY_ERR_IO;
+        if (ray_fsync_fd(fileno(g_journal.fp)) != 0) return RAY_ERR_IO;
 #else
         /* FlushFileBuffers returns 0 (FALSE) on failure — surface it as an I/O
          * error like the fsync path above, so SYNC mode's durability guarantee
          * isn't silently dropped on Windows. */
-        if (!FlushFileBuffers((HANDLE)_get_osfhandle(_fileno(g_journal.fp))))
+        if (!ray_fsync_disabled() &&
+            !FlushFileBuffers((HANDLE)_get_osfhandle(_fileno(g_journal.fp))))
             return RAY_ERR_IO;
 #endif
     }
@@ -391,6 +508,21 @@ static ray_err_t journal_replay_from(const char*           path,
         return RAY_ERR_IO;
     }
 
+    /* The generation the log's notes must name, read from the file being
+     * replayed; a log with no preamble is generation 0. */
+    int64_t log_gen = 0;
+    if (!jlog_gen_of(f, &log_gen)) {
+        fclose(f);
+        if (out_status) *out_status = RAY_JREPLAY_IO;
+        return RAY_ERR_IO;
+    }
+    lift_notes_t notes;
+    if (!lift_notes_collect(f, log_gen, &notes)) {
+        fclose(f);
+        if (out_status) *out_status = RAY_JREPLAY_OOM;
+        return RAY_ERR_OOM;
+    }
+
     bool prev_in_replay = g_journal.in_replay;
     g_journal.in_replay = true;
 
@@ -404,13 +536,15 @@ static ray_err_t journal_replay_from(const char*           path,
          * this must NOT be treated as a truncatable BADTAIL. */
         if (ray_interrupted()) { status = RAY_JREPLAY_CANCEL; break; }
 
+        long frame_off = ftell(f);
         ray_ipc_header_t hdr;
         size_t r = read_full(f, &hdr, sizeof(hdr));
         if (r == 0) break;                          /* clean EOF */
         if (r == SIZE_MAX)                          { status = RAY_JREPLAY_IO;      break; }
         if (r != sizeof(hdr))                       { status = RAY_JREPLAY_BADTAIL; break; }
         if (hdr.prefix  != RAY_SERDE_PREFIX)        { status = RAY_JREPLAY_BADTAIL; break; }
-        if (hdr.version != RAY_SERDE_WIRE_VERSION)  { status = RAY_JREPLAY_BADTAIL; break; }
+        if (!ray_serde_wire_version_supported(hdr.version))
+                                                    { status = RAY_JREPLAY_DESER;   break; }
         if (hdr.endian  != RAY_SERDE_ENDIAN)        { status = RAY_JREPLAY_BADTAIL; break; }
         if (hdr.size <= 0 || hdr.size > 256LL*1024*1024)
                                                     { status = RAY_JREPLAY_BADTAIL; break; }
@@ -439,7 +573,7 @@ static ray_err_t journal_replay_from(const char*           path,
         }
 
         int64_t consumed = pay_len;
-        ray_t*  msg      = ray_de_raw(payload, &consumed);
+        ray_t*  msg      = ray_de_raw_version(payload, &consumed, hdr.version);
         if (owned) ray_sys_free(payload);
         ray_sys_free(buf);
 
@@ -448,20 +582,39 @@ static ray_err_t journal_replay_from(const char*           path,
             status = RAY_JREPLAY_DESER;
             break;
         }
+        /* A note is not an entry: its request, if this log holds it,
+         * found it by offset. */
+        if (hdr.msgtype == RAY_IPC_MSG_JNOTE) { ray_release(msg); continue; }
 
         /* Re-impose the sender's restricted state for THIS frame.  Without
          * this a `-U` client's writes silently elevate to full privilege
          * across crash-restart, since replay runs in the main thread with
-         * no IPC connection context. */
-        bool prev_restricted = ray_eval_get_restricted();
-        ray_eval_set_restricted(hdr.flags & RAY_IPC_FLAG_RESTRICTED);
+         * no IPC connection context.  A restricted frame's trusted calls
+         * run lifted only as recorded live: its note lists them, and
+         * without one none does. */
+        bool restricted = hdr.flags & RAY_IPC_FLAG_RESTRICTED;
+        ray_t* note = restricted ? lift_notes_find(&notes, (int64_t)frame_off) : NULL;
+        ray_lift_log_t lifts;
+        if (restricted)
+            ray_eval_lift_check(&lifts, note ? (const int64_t*)ray_data(note) + 2 : NULL,
+                                note ? note->len - 2 : 0);
+        /* A SYNC frame is an IPC request, sync or async (#1608), journaled
+         * as it arrived: its arguments get the literal-fallback mark the
+         * live request gave them (ray_ipc_mark_request_args), so a data list
+         * whose head names a global that is not a function is data on replay
+         * as it was live.  A .log.write entry is an ASYNC frame, evaluated
+         * as written. */
+        if (hdr.msgtype == RAY_IPC_MSG_SYNC) ray_ipc_mark_request_args(msg);
+        ray_restrict_save_t prev_restricted;
+        ray_eval_restrict_enter(restricted, &prev_restricted);
         ray_t* result = eval_one(msg);
-        ray_eval_set_restricted(prev_restricted);
+        ray_eval_restrict_leave(&prev_restricted);
+        if (restricted) ray_eval_lift_done(&lifts);
         ray_release(msg);
 
         if (result && RAY_IS_ERR(result)) {
             const char* code = ray_err_code(result);
-            fprintf(stderr, "log: WARN  chunk %lld raised: %s (during replay)\n",
+            ray_esc_fprintf(stderr, "log: WARN  chunk %lld raised: %s (during replay)\n",
                     (long long)chunks, code ? code : "?");
             errs++;
             ray_error_free(result);
@@ -472,6 +625,7 @@ static ray_err_t journal_replay_from(const char*           path,
         chunks++;
     }
 
+    lift_notes_free(&notes);
     fclose(f);
     g_journal.in_replay = prev_in_replay;
 
@@ -527,7 +681,7 @@ ray_err_t ray_journal_validate(const char* path,
         if (r == 0) break;                                /* clean EOF */
         if (r != sizeof(hdr))                       break;
         if (hdr.prefix  != RAY_SERDE_PREFIX)        break;
-        if (hdr.version != RAY_SERDE_WIRE_VERSION)  break;
+        if (!ray_serde_wire_version_supported(hdr.version)) break;
         if (hdr.endian  != RAY_SERDE_ENDIAN)        break;
         if (hdr.size <= 0 || hdr.size > 256LL*1024*1024) break;
 
@@ -619,18 +773,25 @@ ray_err_t ray_journal_recover(const char* base) {
     if (file_exists(qdb_path)) {
         bool prev_in_replay = g_journal.in_replay;
         g_journal.in_replay = true;
+        /* The snapshot is the server's own data: its lambdas keep their
+         * .sys.trust marks, so a logged request that called a trusted
+         * verb replays as it ran, and a stored request argument keeps its
+         * literal-fallback mark, so it evaluates as it did live and as
+         * log recovery gives it (see ray_serde_keep_marks). */
+        bool prev_marks = ray_serde_keep_marks(true);
         ray_t* snap = ray_obj_load(qdb_path);
+        ray_serde_keep_marks(prev_marks);
         g_journal.in_replay = prev_in_replay;
 
         if (!snap || RAY_IS_ERR(snap)) {
             const char* code = (snap && RAY_IS_ERR(snap)) ? ray_err_code(snap) : "io";
-            fprintf(stderr, "log: ERROR  failed to load snapshot %s (%s)\n",
+            ray_esc_fprintf(stderr, "log: ERROR  failed to load snapshot %s (%s)\n",
                     qdb_path, code ? code : "io");
             if (snap) ray_error_free(snap);
             return RAY_ERR_IO;
         }
         if (snap->type != RAY_DICT) {
-            fprintf(stderr, "log: ERROR  snapshot %s is not a dict\n", qdb_path);
+            ray_esc_fprintf(stderr, "log: ERROR  snapshot %s is not a dict\n", qdb_path);
             ray_release(snap);
             return RAY_ERR_DOMAIN;
         }
@@ -678,6 +839,9 @@ ray_err_t ray_journal_recover(const char* base) {
              * env_bind_global_impl, so do NOT explicitly retain here
              * (would leak one ref per binding). */
             ray_err_t e = ray_env_set(sym_id, v);
+            /* A verb trusted by name: its identity includes that name. */
+            if (e == RAY_OK && v->type == RAY_LAMBDA && (LAMBDA_TRUSTED(v) & 1))
+                (void)ray_eval_lambda_trust(v, sym_id);
             if (e != RAY_OK) {
                 fprintf(stderr, "log: WARN  snapshot bind for sym %lld failed (%d)\n",
                         (long long)sym_id, (int)e);
@@ -687,7 +851,7 @@ ray_err_t ray_journal_recover(const char* base) {
             bound++;
         }
         ray_release(snap);
-        fprintf(stderr, "log: loaded snapshot %s (%lld bound, %lld skipped, %lld errors)\n",
+        ray_esc_fprintf(stderr, "log: loaded snapshot %s (%lld bound, %lld skipped, %lld errors)\n",
                 qdb_path, (long long)bound, (long long)skipped, (long long)bind_errs);
         if (bind_errs > 0) {
             /* Partial state is a footgun.  The caller should treat this as
@@ -717,7 +881,7 @@ ray_err_t ray_journal_recover(const char* base) {
         journal_replay_from(log_path, start, &chunks, &errs, &status);
         switch (status) {
         case RAY_JREPLAY_OK: {
-            fprintf(stderr, "log: replayed %lld entries (%lld eval errors) from %s\n",
+            ray_esc_fprintf(stderr, "log: replayed %lld entries (%lld eval errors) from %s\n",
                     (long long)chunks, (long long)errs, log_path);
             break;
         }
@@ -745,7 +909,7 @@ ray_err_t ray_journal_recover(const char* base) {
         }
         case RAY_JREPLAY_OOM:
         case RAY_JREPLAY_IO: {
-            fprintf(stderr, "log: ERROR replay aborted at chunk %lld in %s (%s)\n",
+            ray_esc_fprintf(stderr, "log: ERROR replay aborted at chunk %lld in %s (%s)\n",
                     (long long)chunks, log_path,
                     status == RAY_JREPLAY_OOM ? "out of memory" : "I/O failure");
             return RAY_ERR_IO;
@@ -753,7 +917,7 @@ ray_err_t ray_journal_recover(const char* base) {
         case RAY_JREPLAY_CANCEL: {
             /* Interrupted: the log is intact and partially applied.  Report a
              * clean abort — must NOT advise truncation like BADTAIL. */
-            fprintf(stderr, "log: replay interrupted after %lld entries in %s "
+            ray_esc_fprintf(stderr, "log: replay interrupted after %lld entries in %s "
                     "(log intact, partially applied)\n",
                     (long long)chunks, log_path);
             return RAY_ERR_CANCEL;
@@ -808,6 +972,8 @@ ray_err_t ray_journal_open(const char* base, ray_journal_mode_t mode) {
 static ray_err_t journal_close_fp(void);
 
 ray_err_t ray_journal_close(void) {
+    ray_t* why = ray_journal_take_error();   /* a snapshot error nobody took */
+    if (why) ray_error_free(why);
     ray_err_t r = journal_close_fp();
     journal_unlock();
     return r;
@@ -932,9 +1098,10 @@ ray_err_t ray_journal_sync(void) {
     if (g_journal.mode == RAY_JOURNAL_SYNC) return RAY_OK;
     if (fflush(g_journal.fp) != 0) return RAY_ERR_IO;
 #ifndef RAY_OS_WINDOWS
-    if (fsync(fileno(g_journal.fp)) != 0) return RAY_ERR_IO;
+    if (ray_fsync_fd(fileno(g_journal.fp)) != 0) return RAY_ERR_IO;
 #else
-    FlushFileBuffers((HANDLE)_get_osfhandle(_fileno(g_journal.fp)));
+    if (!ray_fsync_disabled())
+        FlushFileBuffers((HANDLE)_get_osfhandle(_fileno(g_journal.fp)));
 #endif
     return RAY_OK;
 }
@@ -988,7 +1155,7 @@ ray_err_t ray_journal_roll(void) {
         /* Rename failed but the log file is still on disk under its
          * original name.  Reopen for append so we don't silently
          * disable journaling for the rest of the process. */
-        fprintf(stderr, "log: ERROR  roll: rename %s -> %s failed\n",
+        ray_esc_fprintf(stderr, "log: ERROR  roll: rename %s -> %s failed\n",
                 g_journal.log_path, archive);
         (void)open_log_for_append();
         return RAY_ERR_IO;
@@ -1003,7 +1170,17 @@ ray_err_t ray_journal_roll(void) {
     return open_log_for_append();
 }
 
+/* Why the last snapshot failed, when the serializer gave a reason (its
+ * code and message): .log.snapshot reports it instead of a bare code. */
+static ray_t* g_snap_err;
+ray_t* ray_journal_take_error(void) {
+    ray_t* e = g_snap_err;
+    g_snap_err = NULL;
+    return e;
+}
+
 ray_err_t ray_journal_snapshot(void) {
+    if (g_snap_err) { ray_error_free(g_snap_err); g_snap_err = NULL; }
     if (!g_journal.fp) return RAY_ERR_DOMAIN;
 
     /* Enumerate ONLY user-defined globals (slots last written via
@@ -1020,7 +1197,38 @@ ray_err_t ray_journal_snapshot(void) {
         if (vals_buf) ray_sys_free(vals_buf);
         return RAY_ERR_OOM;
     }
-    int32_t kept = ray_env_list_user(sym_ids, vals_buf, cap);
+    int32_t listed = ray_env_list_user(sym_ids, vals_buf, cap);
+
+    /* #802: a binding that holds a process-local handle (any kind in
+     * RAY_HANDLE_ATTRS, alone or anywhere inside a list, dict or table)
+     * has no wire form: its pointer means nothing to the next
+     * process.  Leave that binding out with one warning per name and save
+     * the rest, so a bound handle never blocks the snapshot or the roll.
+     * The probe runs with the marks kept, as the save below does. */
+    int32_t kept = 0;
+    bool probe_marks = ray_serde_keep_marks(true);
+    /* The snapshot is the server's own data, written whole: a value bound
+     * under several names is written once per name, as it always was, and
+     * not charged to the budget of repeated output (#1627); the probe walks
+     * it the same way. */
+    bool charge = ray_serde_charge_repeats(false);
+    for (int32_t i = 0; i < listed; i++) {
+        if (ray_serde_holds_handle(vals_buf[i])) {
+            ray_t* ks = ray_sym_str(sym_ids[i]);   /* borrowed */
+            bool named = ks && !RAY_IS_ERR(ks);
+            fprintf(stderr,
+                    "log: WARN  snapshot skips '%.*s': it holds a process-local "
+                    "handle (graph, vector index, embedding model or Datalog program)\n",
+                    named ? (int)ray_str_len(ks) : 1,
+                    named ? ray_str_ptr(ks) : "?");
+            continue;
+        }
+        sym_ids[kept]  = sym_ids[i];
+        vals_buf[kept] = vals_buf[i];
+        kept++;
+    }
+    ray_serde_keep_marks(probe_marks);
+    (void)ray_serde_charge_repeats(charge);
 
     ray_t* keys = ray_sym_vec_new(RAY_SYM_W64, kept);
     if (!keys || RAY_IS_ERR(keys)) {
@@ -1042,7 +1250,7 @@ ray_err_t ray_journal_snapshot(void) {
          * owns the original pointer which is now stale.  Take the
          * pre-call pointer so we can release whichever survived. */
         ray_t* prev_keys = keys;
-        keys = ray_vec_append(keys, &sym_ids[i]);
+        keys = ray_vec_append(keys, &sym_ids[i]);   /* plain: keeps the input for its own failure path (#1864) */
         if (RAY_IS_ERR(keys)) {
             ray_error_free(keys);
             ray_release(prev_keys);
@@ -1051,7 +1259,7 @@ ray_err_t ray_journal_snapshot(void) {
             return RAY_ERR_OOM;
         }
         ray_t* prev_vals = vals;
-        vals = ray_list_append(vals, vals_buf[i]);
+        vals = ray_list_append(vals, vals_buf[i]);   /* plain: keeps the input for its own failure path (#1864) */
         if (RAY_IS_ERR(vals)) {
             ray_error_free(vals);
             ray_release(prev_vals);
@@ -1083,7 +1291,7 @@ ray_err_t ray_journal_snapshot(void) {
             int64_t mk = ray_sym_intern(RAY_JLOG_COVER_KEY,
                                         (int64_t)strlen(RAY_JLOG_COVER_KEY));
             ray_t* prev_keys = keys;
-            keys = ray_vec_append(keys, &mk);
+            keys = ray_vec_append(keys, &mk);   /* plain: keeps the input for its own failure path (#1864) */
             if (RAY_IS_ERR(keys)) {
                 ray_error_free(keys);
                 ray_release(prev_keys);
@@ -1092,7 +1300,7 @@ ray_err_t ray_journal_snapshot(void) {
                 return RAY_ERR_OOM;
             }
             ray_t* prev_vals = vals;
-            vals = ray_list_append(vals, mv);
+            vals = ray_list_append(vals, mv);   /* plain: keeps the input for its own failure path (#1864) */
             ray_release(mv);
             if (RAY_IS_ERR(vals)) {
                 ray_error_free(vals);
@@ -1117,8 +1325,14 @@ ray_err_t ray_journal_snapshot(void) {
         return RAY_ERR_DOMAIN;
     }
 
-    /* ray_obj_save writes prefix-headered bytes (same wire framing). */
-    ray_err_t e = ray_obj_save(snap, qdb_tmp);
+    /* ray_obj_save writes prefix-headered bytes (same wire framing).  The
+     * lambdas keep their .sys.trust marks and stored request arguments
+     * their literal-fallback marks, which recovery restores. */
+    bool prev_marks = ray_serde_keep_marks(true);
+    bool prev_charge = ray_serde_charge_repeats(false);
+    ray_err_t e = ray_obj_save_ex(snap, qdb_tmp, &g_snap_err);
+    (void)ray_serde_charge_repeats(prev_charge);
+    ray_serde_keep_marks(prev_marks);
     ray_release(snap);
     if (e != RAY_OK) {
         /* Don't leave a half-written .qdb.tmp behind to confuse the

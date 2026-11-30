@@ -9,7 +9,9 @@ that column.
 
 `set` binds a global name. `let` binds in the current frame: the top level, a
 function call, or an interpreted `do` block. Function parameters are local to
-that call.
+that call. At the top level `let` binds a global, so a restricted IPC request
+(`-U`) is refused it with `access`, as it is `set`; a restricted request
+binds only in frames it opens itself.
 
 ```lisp
 (set x 10)
@@ -35,7 +37,18 @@ value subsequent reads see.
 A source column takes precedence over a global of the same name. To use a
 global, bind it to a different local name before the query, or pass it as a
 parameter to a helper. A local parameter or `let` named like a column hides
-that column.
+that column. A call's head is the function its name holds, as outside a
+query: an aggregate is an aggregate under any name (an alias, a parameter, a
+`let`), and a name rebound to another function is that function. A column
+named like a builtin (`count`, `max`, `first`) does not hide the builtin a
+head names. A helper's body sees the source columns the same way, whether the
+query calls it directly or a higher-order builtin such as `map`, `fold` or
+`scan` calls it, and whether it is named or fetched at run time:
+
+```lisp
+(set f (fn [v] (+ v price)))
+(select {r: (map f [1 2]) from: trades})  ; r is (list [11 12] [21 22])
+```
 
 ```lisp
 (set price 100)
@@ -50,7 +63,9 @@ A later projection can read an earlier output alias in the same `select`:
 ```
 
 The alias is bound after its own expression. `where:` and `by:` use the source
-table rather than projection aliases; sort keys have their own scope rules.
+table rather than projection aliases. A sort key (`asc:`, `desc:`) names a
+column of the result: an output alias wins, and a source column is used only
+when no output has that name.
 A quoted symbol used as data can also name a column in query context. See
 [Select](../queries/select.md) for these query-specific rules.
 

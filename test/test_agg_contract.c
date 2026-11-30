@@ -8,8 +8,10 @@
 #include "test_rfl.h"
 #include "ops/agg_engine.h"
 #include "ops/agg_registry.h"
+#include "store/serde.h"      /* ray_ser: answers compared byte for byte */
 #include "core/pool.h"
 #include "core/platform.h"
+#include "page_cache.h"   /* ray_test_file_refaults: the fault budgets */
 #include "mem/heap.h"
 #include "ops/fused_pred.h"
 #include "ops/cdfuse.h"
@@ -18,6 +20,7 @@
 #include "lang/env.h"
 #include "table/sym.h"
 #include "store/enccol.h"   /* ray_enccol_of: decoded bytes of a generation-2 column */
+#include "store/col.h"      /* ray_col_save_gen */
 #include <math.h>
 #include <stdlib.h>
 
@@ -36,6 +39,7 @@ static void contract_teardown(void) {
     ray_agg_tablestack = true;
     ray_agg_radix_wave_bytes = 0;
     ray_agg_radix_spill = 0;
+    ray_select_if_coded_off_for_test(false);
     ray_runtime_destroy(contract_runtime);
     if (ray_pool_total_workers(ray_pool_get()) != contract_cores) {
         ray_pool_destroy();
@@ -45,7 +49,7 @@ static void contract_teardown(void) {
 
 static const char* const unary_names[] = {
     "count", "sum", "avg", "min", "max", "first", "last", "prod",
-    "var", "var_pop", "stddev", "stddev_pop", "all", "any", "med"
+    "var", "var_pop", "stddev", "dev_pop", "all", "any", "med"
 };
 static const struct {
     int8_t input;
@@ -56,7 +60,7 @@ static const struct {
     { RAY_I16, { RAY_I64, RAY_I64, RAY_F64, RAY_I16, RAY_I16, RAY_I16, RAY_I16, RAY_I64, RAY_F64, RAY_F64, RAY_F64, RAY_F64, RAY_BOOL, RAY_BOOL, RAY_F64 } },
     { RAY_I32, { RAY_I64, RAY_I64, RAY_F64, RAY_I32, RAY_I32, RAY_I32, RAY_I32, RAY_I64, RAY_F64, RAY_F64, RAY_F64, RAY_F64, RAY_BOOL, RAY_BOOL, RAY_F64 } },
     { RAY_I64, { RAY_I64, RAY_I64, RAY_F64, RAY_I64, RAY_I64, RAY_I64, RAY_I64, RAY_I64, RAY_F64, RAY_F64, RAY_F64, RAY_F64, RAY_BOOL, RAY_BOOL, RAY_F64 } },
-    { RAY_F32, { RAY_I64, RAY_F64, RAY_F64, RAY_F64, RAY_F64, RAY_F64, RAY_F64, RAY_F64, RAY_F64, RAY_F64, RAY_F64, RAY_F64, RAY_BOOL, RAY_BOOL, RAY_F64 } },
+    { RAY_F32, { RAY_I64, RAY_F64, RAY_F64, RAY_F32, RAY_F32, RAY_F32, RAY_F32, RAY_F64, RAY_F64, RAY_F64, RAY_F64, RAY_F64, RAY_BOOL, RAY_BOOL, RAY_F64 } },
     { RAY_F64, { RAY_I64, RAY_F64, RAY_F64, RAY_F64, RAY_F64, RAY_F64, RAY_F64, RAY_F64, RAY_F64, RAY_F64, RAY_F64, RAY_F64, RAY_BOOL, RAY_BOOL, RAY_F64 } },
     { RAY_DATE, { RAY_I64, 0, RAY_F64, RAY_DATE, RAY_DATE, RAY_DATE, RAY_DATE, 0, RAY_F64, RAY_F64, RAY_F64, RAY_F64, 0, 0, RAY_F64 } },
     { RAY_TIME, { RAY_I64, RAY_TIME, RAY_F64, RAY_TIME, RAY_TIME, RAY_TIME, RAY_TIME, 0, RAY_F64, RAY_F64, RAY_F64, RAY_F64, 0, 0, RAY_F64 } },
@@ -150,6 +154,184 @@ static test_result_t test_unary_contracts(void) {
             }
             ray_release(got);
         }
+    }
+    PASS();
+}
+
+/* F32 extrema keep their width through every grouped execution family, not
+ * only the default v2 route.  Routes 1 and 2 force the legacy direct-array
+ * and hash/radix ladders used by mapped, selected, and fallback queries. */
+static test_result_t test_f32_extrema_routes(void) {
+    ray_t* init = ray_eval_str(
+        "(set f32rt (table [g x] (list [0 0 1 1] (as 'F32 [2.5 0Nf -3.5 4.5]))))");
+    TEST_ASSERT_NOT_NULL(init); TEST_ASSERT_FALSE(RAY_IS_ERR(init)); ray_release(init);
+    const float expected[][2] = {{2.5f, -3.5f}, {2.5f, 4.5f},
+                                 {2.5f, -3.5f}, {2.5f, 4.5f}};
+    for (int route = 0; route <= 2; route++) {
+        ray_group_test_route(route);
+        ray_t* got = ray_eval_str(
+            "(select {mn:(min x) mx:(max x) f:(first x) l:(last x) "
+            "from:f32rt by:g asc:g})");
+        ray_group_test_route(0);
+        TEST_ASSERT_FMT(got && !RAY_IS_ERR(got), "F32 grouped route %d failed", route);
+        TEST_ASSERT_EQ_I(ray_table_nrows(got), 2);
+        for (int c = 0; c < 4; c++) {
+            ray_t* col = ray_table_get_col_idx(got, c + 1);
+            TEST_ASSERT_FMT(col && col->type == RAY_F32,
+                            "F32 grouped route %d column %d type", route, c);
+            const float* d = ray_data(col);
+            TEST_ASSERT_TRUE(d[0] == expected[c][0] && d[1] == expected[c][1]);
+        }
+        ray_release(got);
+    }
+    PASS();
+}
+
+/* The legacy direct-array loops under a where: prefetch the slot of a row
+ * ahead, which may be a row the selection drops (#1482).  The key range is
+ * planned over the kept rows only, so a dropped row's slot can lie outside
+ * it: the prefetch formed a pointer outside the slot arrays (UBSan: pointer
+ * overflow), and a dropped key far from the range overflowed the composite
+ * slot arithmetic (UBSan: signed overflow).  The slot is now computed
+ * modulo 2^64 and prefetched only when in range; the skipped prefetches are
+ * counted (agg_route_stats().da_prefetch_skipped), so a build without
+ * sanitizers checks it too.  Every dropped row's key lies outside the
+ * range: 0 in the single-key table (kept keys are 50000 or more), and
+ * -9e18 in the two-key one.  Route 1 forces the legacy route; its groups
+ * match the default route's. */
+static test_result_t test_dense_key_prefetch_where(void) {
+    ray_t* init = ray_eval_str(
+        "(set pfw (% (til 2000) 51)) "
+        "(set pfd (* (<= pfw 5) -9000000000000000000)) "
+        "(set pft (table [v k w] (list (til 2000) "
+        "(* (> pfw 5) (+ 50000 (% (* (til 2000) 7919) 60000))) pfw))) "
+        "(set pfm (table [v k k2 w] (list (til 2000) "
+        "(+ pfd (* (> pfw 5) (+ 50000 (% (* (til 2000) 7919) 3000)))) "
+        "(+ pfd (* (> pfw 5) (+ 100 (% (til 2000) 7)))) pfw)))");
+    TEST_ASSERT_NOT_NULL(init); TEST_ASSERT_FALSE(RAY_IS_ERR(init)); ray_release(init);
+    static const struct { const char* q; int nk; int64_t groups; } cases[] = {
+        { "(select {s: (sum v) from: pft by: k where: (> w 5)})", 1, 1760 },
+        { "(select {s: (sum v) from: pfm by: [k k2] where: (> w 5)})", 2, 1760 },
+    };
+    for (size_t t = 0; t < sizeof(cases) / sizeof(cases[0]); t++) {
+        ray_group_test_route(1);
+        agg_route_reset();
+        ray_t* got = ray_eval_str(cases[t].q);
+        agg_route_stats_t st = agg_route_stats();
+        ray_group_test_route(0);
+        TEST_ASSERT_FMT(got && !RAY_IS_ERR(got) && got->type == RAY_TABLE, "%s: error", cases[t].q);
+        TEST_ASSERT_FMT(st.routes[AGG_ROUTE_LEGACY] >= 1, "%s: legacy route did not run", cases[t].q);
+        TEST_ASSERT_FMT(st.da_prefetch_skipped > 0, "%s: no out-of-range prefetch skipped", cases[t].q);
+        ray_t* want = ray_eval_str(cases[t].q);
+        TEST_ASSERT_TRUE(want && !RAY_IS_ERR(want) && want->type == RAY_TABLE);
+        TEST_ASSERT_EQ_I(ray_table_nrows(got), cases[t].groups);
+        TEST_ASSERT_EQ_I(ray_table_nrows(want), cases[t].groups);
+        /* the same groups: the sums, and the sums weighted by each key */
+        int64_t gs = 0, ws = 0, gk[2] = { 0, 0 }, wk[2] = { 0, 0 };
+        const int64_t* gsd = ray_data(ray_table_get_col_idx(got, cases[t].nk));
+        const int64_t* wsd = ray_data(ray_table_get_col_idx(want, cases[t].nk));
+        for (int k = 0; k < cases[t].nk; k++) {
+            const int64_t* gkd = ray_data(ray_table_get_col_idx(got, k));
+            const int64_t* wkd = ray_data(ray_table_get_col_idx(want, k));
+            for (int64_t i = 0; i < cases[t].groups; i++) {
+                TEST_ASSERT_TRUE(gkd[i] >= 100);
+                gk[k] += gkd[i] * gsd[i]; wk[k] += wkd[i] * wsd[i];
+            }
+            TEST_ASSERT_EQ_I(gk[k], wk[k]);
+        }
+        for (int64_t i = 0; i < cases[t].groups; i++) { gs += gsd[i]; ws += wsd[i]; }
+        TEST_ASSERT_EQ_I(gs, ws);
+        ray_release(got); ray_release(want);
+    }
+    ray_release(ray_eval_str("(set pft 0) (set pfm 0) (set pfw 0) (set pfd 0)"));
+    PASS();
+}
+
+/* A NaN payload whose HAS_NULLS bit was lost (a producer that skipped the
+ * flag) must not pin an extreme at NaN: the reduction kernel itself skips
+ * it, so no scalar shortcut is needed in front of the DAG. */
+static test_result_t test_f32_extrema_unflagged_nan(void) {
+    const int64_t n = 20000;
+    ray_t* v = ray_vec_new(RAY_F32, n); v->len = n;
+    float* d = ray_data(v);
+    for (int64_t i = 0; i < n; i++) d[i] = (float)((i * 37) % 1000) - 400.0f;
+    d[0] = NAN; d[7] = NAN;
+    TEST_ASSERT_FALSE(v->attrs & RAY_ATTR_HAS_NULLS);
+    ray_env_set(ray_sym_intern("f32unflagged", 12), v);
+    ray_release(v);
+    ray_t* mn = ray_eval_str("(min f32unflagged)");
+    ray_t* mx = ray_eval_str("(max f32unflagged)");
+    TEST_ASSERT_FMT(mn && mn->type == -RAY_F32 && mn->f64 == -400.0, "min: %s", mn ? "wrong value" : "null");
+    TEST_ASSERT_FMT(mx && mx->type == -RAY_F32 && mx->f64 == 599.0, "max: %s", mx ? "wrong value" : "null");
+    ray_release(mn); ray_release(mx);
+    PASS();
+}
+
+/* Same F32 and F64 inputs at a size where route 2 takes the radix finalizer
+ * (radix_phase3_fn) and route 0 the v2 emitters: 400k rows, 100k groups.
+ * Every F32 answer must be an F32 column holding the F64 answer narrowed,
+ * with nulls in the same places.  The last two groups carry an infinite
+ * element: it is the null, never a value clamped to +-3.40e+38. */
+static test_result_t test_f32_extrema_large_routes(void) {
+    const int64_t n = 400000, groups = 100000;
+    ray_t* g = ray_vec_new(RAY_I64, n + 4); g->len = n + 4;
+    ray_t* xf = ray_vec_new(RAY_F32, n + 4); xf->len = n + 4;
+    ray_t* xd = ray_vec_new(RAY_F64, n + 4); xd->len = n + 4;
+    for (int64_t i = 0; i < n; i++) {
+        ((int64_t*)ray_data(g))[i] = (i * 7919) % groups;
+        double v = (double)((i * 31) % 2003) - 1000.0 + 0.25;
+        bool nul = i % 11 == 0;
+        ((float*)ray_data(xf))[i] = nul ? NAN : (float)v;
+        ((double*)ray_data(xd))[i] = nul ? NAN : v;
+        if (nul) { ray_vec_set_null(xf, i, true); ray_vec_set_null(xd, i, true); }
+    }
+    /* group `groups`: {+inf, 2.0}; group `groups + 1`: {-inf, +inf} */
+    const double tail[4] = { INFINITY, 2.0, -INFINITY, INFINITY };
+    for (int k = 0; k < 4; k++) {
+        ((int64_t*)ray_data(g))[n + k] = groups + k / 2;
+        ((float*)ray_data(xf))[n + k] = (float)tail[k];
+        ((double*)ray_data(xd))[n + k] = tail[k];
+    }
+    ray_t* tf = ray_table_new(2);
+    tf = ray_table_add_col(tf, ray_sym_intern("g", 1), g);
+    tf = ray_table_add_col(tf, ray_sym_intern("x", 1), xf);
+    ray_t* td = ray_table_new(2);
+    td = ray_table_add_col(td, ray_sym_intern("g", 1), g);
+    td = ray_table_add_col(td, ray_sym_intern("x", 1), xd);
+    ray_release(g); ray_release(xf); ray_release(xd);
+    ray_env_set(ray_sym_intern("f32big", 6), tf);
+    ray_env_set(ray_sym_intern("f64big", 6), td);
+    ray_release(tf); ray_release(td);
+    static const char* const names[] = { "min", "max", "first", "last" };
+    for (int route = 0; route <= 2; route++) {
+        ray_group_test_route(route);
+        ray_t* got[2];
+        for (int w = 0; w < 2; w++) {
+            ray_t* r = ray_eval_str(w == 0
+                ? "(select {mn:(min x) mx:(max x) f:(first x) l:(last x) from:f32big by:g asc:g})"
+                : "(select {mn:(min x) mx:(max x) f:(first x) l:(last x) from:f64big by:g asc:g})");
+            TEST_ASSERT_FMT(r && !RAY_IS_ERR(r), "route %d width %d failed", route, w);
+            got[w] = r;
+        }
+        ray_group_test_route(0);
+        TEST_ASSERT_EQ_I(ray_table_nrows(got[0]), groups + 2);
+        TEST_ASSERT_EQ_I(ray_table_nrows(got[1]), groups + 2);
+        int64_t bad = 0;
+        for (int c = 1; c <= 4; c++) {
+            ray_t* cf = ray_table_get_col_idx(got[0], c);
+            ray_t* cd = ray_table_get_col_idx(got[1], c);
+            TEST_ASSERT_FMT(cf && cf->type == RAY_F32, "route %d %s: type %d", route, names[c - 1], cf ? cf->type : -1);
+            TEST_ASSERT_EQ_I(cd->type, RAY_F64);
+            const float* df = ray_data(cf);
+            const double* dd = ray_data(cd);
+            for (int64_t i = 0; i < cf->len; i++) {
+                bool nf = ray_vec_is_null(cf, i), nd = ray_vec_is_null(cd, i);
+                if (nf != nd || (!nf && (double)df[i] != dd[i])) bad++;
+                if (c <= 2 && !nf && fabsf(df[i]) > 1.0e6f) bad++;   /* min/max: no clamped inf */
+            }
+        }
+        TEST_ASSERT_FMT(bad == 0, "route %d: %lld mismatches against the F64 answers", route, (long long)bad);
+        ray_release(got[0]); ray_release(got[1]);
     }
     PASS();
 }
@@ -318,16 +500,276 @@ static test_result_t test_derived_key_per_symbol_route(void) {
          * over the selected rows */
         { "(select {from: TU by: (substr u 0 2) c: (count v)})", 0 },
         { "(select {from: TU by: (substr u 0 2) c: (count v) where: (== w 0)})", 1 },
-        /* a selection below the row floor keeps the row path */
-        { "(select {from: TU by: (substr u 0 2) c: (count v) where: (and (== w 0) (< v 2))})", 0 },
+        /* a selection of a few rows is evaluated per value too: that many
+         * values cost nothing, the row-wise key would run over every row */
+        { "(select {from: TU by: (substr u 0 2) c: (count v) where: (and (== w 0) (< v 2))})", 1 },
+        /* the by-dict forms, with a second computed key and a count distinct */
+        { "(select {from: T by: {k: (substr s 0 2)} c: (count v)})", 1 },
+        { "(select {from: T by: {k: (substr s 0 2) m: (> v 3)} c: (count v) u: (count (distinct v)) where: (> v 1)})", 1 },
     };
     for (size_t c = 0; c < sizeof(cases)/sizeof(cases[0]); c++) {
         agg_route_reset();
         ray_t* out = ray_eval_str(cases[c].q);
         TEST_ASSERT_NOT_NULL(out); TEST_ASSERT_FALSE(RAY_IS_ERR(out));
         ray_release(out);
-        TEST_ASSERT_EQ_I(agg_route_stats().key_domain_evals, cases[c].evals);
+        TEST_ASSERT_FMT(agg_route_stats().key_domain_evals == cases[c].evals, "%s: %llu per-value evaluations",
+                        cases[c].q, (unsigned long long)agg_route_stats().key_domain_evals);
     }
+    /* The per-symbol STR key is the row-wise key: same type, same groups. */
+    agg_route_reset();
+    r = ray_eval_str("(set DK (select {from: T by: {k: (if (like s \"h1*\") \"one\" \"rest\") m: (substr s 0 2)} c: (count v) d: (count (distinct v)) asc: [k m]}))");
+    TEST_ASSERT_NOT_NULL(r); TEST_ASSERT_FALSE(RAY_IS_ERR(r)); ray_release(r);
+    /* the STR key was kept as positions of a text domain while the query
+     * grouped and sorted (agg_route_stats().key_text_syms), and came back
+     * as the STR column checked below */
+    TEST_ASSERT_EQ_I(agg_route_stats().key_text_syms, 1);
+    /* an inner select's text projection, which the outer reads as a key —
+     * per symbol too with no memory budget set (8192 rows, below the
+     * parallel threshold: one worker's share is every row, 16 symbols):
+     * one text key; and the row-wise oracle, the inner select materialized
+     * and grouped */
+    agg_route_reset();
+    r = ray_eval_str("(set RW (select {from: (select {from: T k: (if (like s \"h1*\") \"one\" \"rest\") m: (substr s 0 2) v: v}) by: [k m] c: (count v) d: (count (distinct v)) asc: [k m]}))");
+    TEST_ASSERT_NOT_NULL(r); TEST_ASSERT_FALSE(RAY_IS_ERR(r)); ray_release(r);
+    TEST_ASSERT_EQ_I(agg_route_stats().key_text_syms, 1);
+    r = ray_eval_str("(do (set MRM (select {from: T k: (if (like s \"h1*\") \"one\" \"rest\") m: (substr s 0 2) v: v})) "
+                     "(set RM (select {from: MRM by: [k m] c: (count v) d: (count (distinct v)) asc: [k m]})))");
+    TEST_ASSERT_NOT_NULL(r); TEST_ASSERT_FALSE(RAY_IS_ERR(r)); ray_release(r);
+    r = ray_eval_str("(and (== (type (at DK 'k)) 'STR) (== (type (at DK 'm)) 'SYM) (all (== (ser (map (fn [c] (as 'STR (at DK c))) (cols DK))) (ser (map (fn [c] (as 'STR (at RW c))) (cols RW))))) (all (== (ser (map (fn [c] (as 'STR (at RM c))) (cols RM))) (ser (map (fn [c] (as 'STR (at RW c))) (cols RW))))))");
+    TEST_ASSERT_NOT_NULL(r); TEST_ASSERT_FALSE(RAY_IS_ERR(r));
+    TEST_ASSERT(r->type == -RAY_BOOL && r->b8, "the by-dict keys evaluated per symbol give the row-wise result");
+    ray_release(r);
+    /* the distinct counts, exactly: the distinct (k, m, v) tuples counted per
+     * (k, m) — a grouping with no outputs, not the count-distinct kernel —
+     * and by hand: 10 groups (h1 and h10..h15 share the key (one, h1)), v
+     * the 7 residues of i mod 7, every group sees them all */
+    r = ray_eval_str("(set OD (select {from: (select {from: T by: {k: (if (like s \"h1*\") \"one\" \"rest\") m: (substr s 0 2) vv: v}}) by: [k m] d: (count vv) asc: [k m]}))");
+    TEST_ASSERT_NOT_NULL(r); TEST_ASSERT_FALSE(RAY_IS_ERR(r)); ray_release(r);
+    r = ray_eval_str("(and (== (count DK) 10) (== (count OD) 10) (all (== (at DK 'd) (at OD 'd))) (all (== (at DK 'd) 7)) (all (== (at DK 'k) (at OD 'k))))");
+    TEST_ASSERT_NOT_NULL(r); TEST_ASSERT_FALSE(RAY_IS_ERR(r));
+    TEST_ASSERT(r->type == -RAY_BOOL && r->b8, "the per-symbol keys' distinct counts are the oracle's: seven in each of the 10 groups");
+    ray_release(r);
+    /* The per-symbol route of a text projection from here on: the coded
+     * constant-arm if (test_if_coded_route) is off. */
+    ray_select_if_coded_off_for_test(true);
+    /* An inner select's text projection that is a function of one SYM column
+     * through its aliases (`kind` over `lu` over `s`), read by the outer
+     * select as a group key with a count distinct, under a memory budget
+     * its row-wise STR column (16 bytes a row: 128 KB here) takes more
+     * than an eighth of: evaluated once per symbol into a text domain
+     * (key_domain_evals, key_text_syms), the outer result STR, its groups
+     * and exact distinct counts those of the materialized inner select's
+     * distinct tuples.  With no budget set (the RAM's) too: 8192 rows are
+     * below the parallel threshold, one worker's share of them is every
+     * row, and the column uses 16 symbols.  The inner select alone and an
+     * outer that transforms the output (concat) take the row-wise
+     * projection. */
+    ray_derived_key_mem_budget_set_for_test(512 * 1024);
+    agg_route_reset();
+    r = ray_eval_str("(set P2 (select {from: (select {from: T lu: (lower s) kind: (if (like lu \"h1*\") \"one\" \"rest\") w: (as 'I64 (% v 2)) v: v}) by: [kind w] c: (count v) d: (count (distinct v)) asc: [kind w]}))");
+    ray_derived_key_mem_budget_set_for_test(0);
+    TEST_ASSERT_NOT_NULL(r); TEST_ASSERT_FALSE(RAY_IS_ERR(r)); ray_release(r);
+    TEST_ASSERT_EQ_I(agg_route_stats().key_domain_evals, 1);
+    TEST_ASSERT_EQ_I(agg_route_stats().key_text_syms, 1);
+    /* the same query with no budget set: per symbol, the same groups */
+    agg_route_reset();
+    r = ray_eval_str("(set P2N (select {from: (select {from: T lu: (lower s) kind: (if (like lu \"h1*\") \"one\" \"rest\") w: (as 'I64 (% v 2)) v: v}) by: [kind w] c: (count v) d: (count (distinct v)) asc: [kind w]}))");
+    TEST_ASSERT_NOT_NULL(r); TEST_ASSERT_FALSE(RAY_IS_ERR(r)); ray_release(r);
+    TEST_ASSERT_EQ_I(agg_route_stats().key_domain_evals, 1);
+    TEST_ASSERT_EQ_I(agg_route_stats().key_text_syms, 1);
+    /* the oracles over the materialized inner select: grouped row-wise,
+     * and its distinct (kind, w, v) tuples */
+    r = ray_eval_str("(do (set MP2 (select {from: T kind: (if (like (lower s) \"h1*\") \"one\" \"rest\") w: (as 'I64 (% v 2)) v: v})) "
+                     "(set P2R (select {from: MP2 by: [kind w] c: (count v) d: (count (distinct v)) asc: [kind w]})) "
+                     "(set P2O (select {from: (select {from: MP2 by: [kind w v]}) by: [kind w] d: (count v) asc: [kind w]})))");
+    TEST_ASSERT_NOT_NULL(r); TEST_ASSERT_FALSE(RAY_IS_ERR(r)); ray_release(r);
+    r = ray_eval_str("(and (== (type (at P2 'kind)) 'STR) (== (count P2) 4) (all (== (ser (map (fn [c] (as 'STR (at P2 c))) (cols P2))) (ser (map (fn [c] (as 'STR (at P2R c))) (cols P2R))))) (all (== (at P2 'd) (at P2O 'd))) (all (== (at P2 'd) [4 3 4 3])) (== (sum (at P2 'c)) 8192) (== (type (at P2N 'kind)) 'STR) (all (== (ser (map (fn [c] (as 'STR (at P2 c))) (cols P2))) (ser (map (fn [c] (as 'STR (at P2N c))) (cols P2N))))))");
+    TEST_ASSERT_NOT_NULL(r); TEST_ASSERT_FALSE(RAY_IS_ERR(r));
+    TEST_ASSERT(r->type == -RAY_BOOL && r->b8, "the per-symbol text projection groups as the row-wise one: STR key, 4 groups, the even and odd residues of v");
+    ray_release(r);
+    /* under the same budget: the inner select alone and an outer that
+     * transforms the output stay row-wise */
+    ray_derived_key_mem_budget_set_for_test(512 * 1024);
+    agg_route_reset();
+    r = ray_eval_str("(set P2A (select {from: T lu: (lower s) kind: (if (like lu \"h1*\") \"one\" \"rest\") v: v}))");
+    ray_derived_key_mem_budget_set_for_test(0);
+    TEST_ASSERT_NOT_NULL(r); TEST_ASSERT_FALSE(RAY_IS_ERR(r)); ray_release(r);
+    TEST_ASSERT_EQ_I(agg_route_stats().key_text_syms, 0);
+    r = ray_eval_str("(== (type (at P2A 'kind)) 'STR)");
+    TEST_ASSERT_NOT_NULL(r); TEST_ASSERT_FALSE(RAY_IS_ERR(r));
+    TEST_ASSERT(r->type == -RAY_BOOL && r->b8, "the inner select alone keeps its STR projection");
+    ray_release(r);
+    ray_derived_key_mem_budget_set_for_test(512 * 1024);
+    agg_route_reset();
+    r = ray_eval_str("(set P2C (select {from: (select {from: T lu: (lower s) kind: (if (like lu \"h1*\") \"one\" \"rest\") v: v}) by: (concat kind \"!\") c: (count v) asc: kind}))");
+    ray_derived_key_mem_budget_set_for_test(0);
+    TEST_ASSERT_NOT_NULL(r); TEST_ASSERT_FALSE(RAY_IS_ERR(r)); ray_release(r);
+    TEST_ASSERT_EQ_I(agg_route_stats().key_text_syms, 0);
+    r = ray_eval_str("(and (== (count P2C) 2) (== (type (at P2C 'kind)) 'STR) (== (as 'STR (at (at P2C 'kind) 0)) \"one!\"))");
+    TEST_ASSERT_NOT_NULL(r); TEST_ASSERT_FALSE(RAY_IS_ERR(r));
+    TEST_ASSERT(r->type == -RAY_BOOL && r->b8, "an outer select that transforms the output reads the row-wise STR projection");
+    ray_release(r);
+    /* Distinct counts of 1 and of 5 through the text projection: the "one"
+     * rows (s = h1.x: i = 1 mod 16, all odd) hold v = 3 alone, 512 times; the
+     * "rest" rows hold v = i mod 5, 3 among them (shared with "one"), split
+     * by w = i mod 2 into 4096 even and 3584 odd rows.  By hand, per
+     * (kind, w): (one 1) 512 rows 1 value, (rest 0) 4096 rows 5 values,
+     * (rest 1) 3584 rows 5 values; and by the distinct (kind, w, v) tuples
+     * of the materialized inner select.  Per symbol under the budget and
+     * without it (8192 rows, below the parallel threshold), the same
+     * answer. */
+    r = ray_eval_str("(do (set TD (table [s v w] (list s (map (fn [k] (if (== 1 (% k 16)) 3 (% k 5))) i) (% i 2)))) "
+                     "(set MQD (select {from: TD kind: (if (like (lower s) \"h1.*\") \"one\" \"rest\") w: w v: v})))");
+    TEST_ASSERT_NOT_NULL(r); TEST_ASSERT_FALSE(RAY_IS_ERR(r)); ray_release(r);
+    static const char* const qd =
+        "(set QD (select {from: (select {from: TD lu: (lower s) kind: (if (like lu \"h1.*\") \"one\" \"rest\") w: w v: v}) by: [kind w] c: (count v) d: (count (distinct v)) asc: [kind w]}))";
+    for (int budgeted = 1; budgeted >= 0; budgeted--) {
+        if (budgeted) ray_derived_key_mem_budget_set_for_test(512 * 1024);
+        agg_route_reset();
+        r = ray_eval_str(qd);
+        ray_derived_key_mem_budget_set_for_test(0);
+        TEST_ASSERT_NOT_NULL(r); TEST_ASSERT_FALSE(RAY_IS_ERR(r)); ray_release(r);
+        TEST_ASSERT_EQ_I(agg_route_stats().key_domain_evals, 1);
+        TEST_ASSERT_EQ_I(agg_route_stats().key_text_syms, 1);
+        r = ray_eval_str("(and (== (type (at QD 'kind)) 'STR) "
+                         "(all (== (as 'STR (at QD 'kind)) [\"one\" \"rest\" \"rest\"])) "
+                         "(all (== (at QD 'w) [1 0 1])) (all (== (at QD 'c) [512 4096 3584])) (all (== (at QD 'd) [1 5 5])) "
+                         "(all (== (at QD 'd) (at (select {from: (select {from: MQD by: [kind w v]}) by: [kind w] d: (count v) asc: [kind w]}) 'd))))");
+        TEST_ASSERT_NOT_NULL(r); TEST_ASSERT_FALSE(RAY_IS_ERR(r));
+        TEST_ASSERT_FMT(r->type == -RAY_BOOL && r->b8, "budgeted %d: groups (one 1) (rest 0) (rest 1), 512/4096/3584 rows, 1/5/5 distinct", budgeted);
+        ray_release(r);
+    }
+#ifndef RAY_OS_WINDOWS
+    /* A FILE-domain column whose first 65536 rows read as near-unique (the
+     * 50000 distinct values come first) over 240000 rows, in a symfile the
+     * table's other text column fills with 240000 words of its own (the
+     * domain is 290000 entries — more than the rows — as a shared symfile
+     * is behind a URL column of 18M values over 100M rows): the column USES
+     * under a quarter as many symbols as it has rows, so an inner select's
+     * text projection is evaluated per symbol without the probe — under a
+     * memory budget its row-wise STR column (3.84 MB) takes more than an
+     * eighth of.  With no budget set, per symbol only while the 50000
+     * symbols fit one worker's share of the rows: at 4 workers (60000
+     * rows), not at 8 (30000: row-wise), with the same groups.  Eight
+     * workers from here on, whatever the host's count. */
+    ray_pool_destroy();
+    TEST_ASSERT_EQ_I(ray_pool_init_total(8), RAY_OK);
+    r = ray_eval_str("(do (.sys.exec \"rm -rf /tmp/rf_agg_contract_dkgate\") "
+                     "(set j (til 240000)) "
+                     "(set uu (as 'SYMBOL (map (fn [k] (format (if (== 0 (% k 2)) \"http://a/%.html\" \"https://b/%.php\") (% k 50000))) j))) "
+                     "(set ww (as 'SYMBOL (map (fn [k] (format \"w%\" k)) j))) "
+                     "(.db.splayed.set \"/tmp/rf_agg_contract_dkgate/t\" (table [w u v] (list ww uu (% j 7)))) "
+                     "(set TF (.db.splayed.get \"/tmp/rf_agg_contract_dkgate/t\")) 0)");
+    TEST_ASSERT_NOT_NULL(r); TEST_ASSERT_FALSE(RAY_IS_ERR(r)); ray_release(r);
+    ray_derived_key_mem_budget_set_for_test(16 * 1024 * 1024);
+    agg_route_reset();
+    r = ray_eval_str("(set GF (select {from: (select {from: TF k: (if (like u \"*.html\") \"html\" \"php\") v: v}) by: [k] c: (count v) d: (count (distinct v)) asc: k}))");
+    ray_derived_key_mem_budget_set_for_test(0);
+    TEST_ASSERT_NOT_NULL(r); TEST_ASSERT_FALSE(RAY_IS_ERR(r)); ray_release(r);
+    TEST_ASSERT_EQ_I(agg_route_stats().key_domain_evals, 1);
+    TEST_ASSERT_EQ_I(agg_route_stats().key_text_syms, 1);
+    agg_route_reset();
+    r = ray_eval_str("(set GFN (select {from: (select {from: TF k: (if (like u \"*.html\") \"html\" \"php\") v: v}) by: [k] c: (count v) d: (count (distinct v)) asc: k}))");
+    TEST_ASSERT_NOT_NULL(r); TEST_ASSERT_FALSE(RAY_IS_ERR(r)); ray_release(r);
+    TEST_ASSERT_EQ_I(agg_route_stats().key_domain_evals, 0);
+    TEST_ASSERT_EQ_I(agg_route_stats().key_text_syms, 0);
+    ray_pool_destroy();
+    TEST_ASSERT_EQ_I(ray_pool_init_total(4), RAY_OK);
+    agg_route_reset();
+    r = ray_eval_str("(set GFP (select {from: (select {from: TF k: (if (like u \"*.html\") \"html\" \"php\") v: v}) by: [k] c: (count v) d: (count (distinct v)) asc: k}))");
+    TEST_ASSERT_NOT_NULL(r); TEST_ASSERT_FALSE(RAY_IS_ERR(r)); ray_release(r);
+    TEST_ASSERT_EQ_I(agg_route_stats().key_domain_evals, 1);
+    TEST_ASSERT_EQ_I(agg_route_stats().key_text_syms, 1);
+    ray_pool_destroy();
+    TEST_ASSERT_EQ_I(ray_pool_init_total(8), RAY_OK);
+    r = ray_eval_str("(and (== (type (at GFN 'k)) 'STR) (== (type (at GFP 'k)) 'STR) (all (== (ser (map (fn [c] (as 'STR (at GF c))) (cols GF))) (ser (map (fn [c] (as 'STR (at GFN c))) (cols GFN))))) "
+                     "(all (== (ser (map (fn [c] (as 'STR (at GF c))) (cols GF))) (ser (map (fn [c] (as 'STR (at GFP c))) (cols GFP))))))");
+    TEST_ASSERT_NOT_NULL(r); TEST_ASSERT_FALSE(RAY_IS_ERR(r));
+    TEST_ASSERT(r->type == -RAY_BOOL && r->b8, "with no budget, row-wise at 8 workers and per symbol at 4, the same groups");
+    ray_release(r);
+    r = ray_eval_str("(and (== (count GF) 2) (== (type (at GF 'k)) 'STR) (all (== (at GF 'c) [120000 120000])) (all (== (at GF 'd) [7 7])) (all (== (at GF 'd) (at (select {from: (select {from: TF by: {k: (if (like u \"*.html\") \"html\" \"php\") vv: v}}) by: [k] d: (count vv) asc: k}) 'd))))");
+    TEST_ASSERT_NOT_NULL(r); TEST_ASSERT_FALSE(RAY_IS_ERR(r));
+    TEST_ASSERT(r->type == -RAY_BOOL && r->b8, "the FILE-domain text projection groups exactly: two groups of 120000 rows, seven distinct values each");
+    ray_release(r);
+    /* The same key as a by-dict keeps the probe — `like` over SYM is
+     * already per distinct symbol row-wise — and reads the first rows as
+     * near-unique: row-wise. */
+    agg_route_reset();
+    r = ray_eval_str("(set GB (select {from: TF by: {k: (if (like u \"*.html\") \"html\" \"php\")} c: (count v) d: (count (distinct v)) asc: k}))");
+    TEST_ASSERT_NOT_NULL(r); TEST_ASSERT_FALSE(RAY_IS_ERR(r)); ray_release(r);
+    TEST_ASSERT_EQ_I(agg_route_stats().key_domain_evals, 0);
+    r = ray_eval_str("(and (all (== (at GB 'c) (at GF 'c))) (all (== (at GB 'd) (at GF 'd))) (all (== (as 'STR (at GB 'k)) (as 'STR (at GF 'k)))))");
+    TEST_ASSERT_NOT_NULL(r); TEST_ASSERT_FALSE(RAY_IS_ERR(r));
+    TEST_ASSERT(r->type == -RAY_BOOL && r->b8, "the by-dict key answers the same groups row-wise");
+    ray_release(r);
+    /* Under a memory budget the row-wise STR key column (16 bytes a row:
+     * 3.84 MB here) would take more than an eighth of, the by-dict key is
+     * evaluated per symbol — a byte a row — whatever the first rows read
+     * as; the groups are the same. */
+    ray_derived_key_mem_budget_set_for_test(16 * 1024 * 1024);
+    agg_route_reset();
+    r = ray_eval_str("(set GBm (select {from: TF by: {k: (if (like u \"*.html\") \"html\" \"php\")} c: (count v) d: (count (distinct v)) asc: k}))");
+    ray_derived_key_mem_budget_set_for_test(0);
+    TEST_ASSERT_NOT_NULL(r); TEST_ASSERT_FALSE(RAY_IS_ERR(r)); ray_release(r);
+    TEST_ASSERT_EQ_I(agg_route_stats().key_domain_evals, 1);
+    TEST_ASSERT_EQ_I(agg_route_stats().key_text_syms, 1);
+    r = ray_eval_str("(and (all (== (at GBm 'c) (at GF 'c))) (all (== (at GBm 'd) (at GF 'd))) (all (== (as 'STR (at GBm 'k)) (as 'STR (at GF 'k)))) (== (type (at GBm 'k)) 'STR))");
+    TEST_ASSERT_NOT_NULL(r); TEST_ASSERT_FALSE(RAY_IS_ERR(r));
+    TEST_ASSERT(r->type == -RAY_BOOL && r->b8, "under a small budget the by-dict key is per symbol with the same groups");
+    ray_release(r);
+    /* a budget the column fits in an eighth of: the probe decides, row-wise */
+    ray_derived_key_mem_budget_set_for_test((int64_t)64 * 1024 * 1024);
+    agg_route_reset();
+    r = ray_eval_str("(select {from: TF by: {k: (if (like u \"*.html\") \"html\" \"php\")} c: (count v) asc: k})");
+    ray_derived_key_mem_budget_set_for_test(0);
+    TEST_ASSERT_NOT_NULL(r); TEST_ASSERT_FALSE(RAY_IS_ERR(r)); ray_release(r);
+    TEST_ASSERT_EQ_I(agg_route_stats().key_domain_evals, 0);
+    /* The groups of an unsorted outer select come out in the first-seen
+     * order of the texts, as the materialized inner select's do: a kind
+     * the second half of the rows alone shows comes last, whatever task
+     * coded its rows. */
+    r = ray_eval_str("(do (set u3 (as 'SYMBOL (map (fn [k] (format (if (== 0 (% k 2)) \"http://a/%.html\" (< k 120000) \"https://b/%.php\" \"https://c/%.jpg\") (% k 25000))) j))) "
+                     "(.db.splayed.set \"/tmp/rf_agg_contract_dkgate/t3\" (table [w u v] (list ww u3 (% j 7)))) "
+                     "(set TF3 (.db.splayed.get \"/tmp/rf_agg_contract_dkgate/t3\")) 0)");
+    TEST_ASSERT_NOT_NULL(r); TEST_ASSERT_FALSE(RAY_IS_ERR(r)); ray_release(r);
+    ray_derived_key_mem_budget_set_for_test(16 * 1024 * 1024);
+    agg_route_reset();
+    r = ray_eval_str("(set G3 (select {from: (select {from: TF3 k: (if (like u \"*.html\") \"html\" (like u \"*.php\") \"php\" \"jpg\") v: v}) by: [k] c: (count v) d: (count (distinct v))}))");
+    ray_derived_key_mem_budget_set_for_test(0);
+    TEST_ASSERT_NOT_NULL(r); TEST_ASSERT_FALSE(RAY_IS_ERR(r)); ray_release(r);
+    TEST_ASSERT_EQ_I(agg_route_stats().key_domain_evals, 1);
+    TEST_ASSERT_EQ_I(agg_route_stats().key_text_syms, 1);
+    r = ray_eval_str("(set M3 (select {from: TF3 k: (if (like u \"*.html\") \"html\" (like u \"*.php\") \"php\" \"jpg\") v: v}))");
+    TEST_ASSERT_NOT_NULL(r); TEST_ASSERT_FALSE(RAY_IS_ERR(r)); ray_release(r);
+    r = ray_eval_str("(and (== (count G3) 3) (all (== (as 'STR (at G3 'k)) [\"html\" \"php\" \"jpg\"])) (all (== (at G3 'c) [120000 60000 60000])) (all (== (at G3 'd) [7 7 7])) (all (== (ser (map (fn [c] (as 'STR (at G3 c))) (cols G3))) (ser (map (fn [c] (as 'STR (at (select {from: M3 by: [k] c: (count v) d: (count (distinct v))}) c))) (cols G3))))))");
+    TEST_ASSERT_NOT_NULL(r); TEST_ASSERT_FALSE(RAY_IS_ERR(r));
+    TEST_ASSERT(r->type == -RAY_BOOL && r->b8, "the groups come out html, php, jpg — first-seen over the rows — with the materialized select's counts");
+    ray_release(r);
+    /* The bitmaps of the slot coding's tasks fit their budget together:
+     * under a budget of one byte the pass runs as one task, under one of
+     * two bitmaps as at most two, with the same groups in the same order. */
+    uint32_t slot_tasks = agg_route_stats().key_slot_tasks;
+    TEST_ASSERT(slot_tasks >= 1, "the slot coding ran");
+    static const uint64_t budgets[] = { 1, 2 * ((37501 + 7) / 8) };
+    for (size_t b = 0; b < 2; b++) {
+        ray_derived_key_slot_budget_set_for_test(budgets[b]);
+        ray_derived_key_mem_budget_set_for_test(16 * 1024 * 1024);
+        agg_route_reset();
+        r = ray_eval_str("(set G3b (select {from: (select {from: TF3 k: (if (like u \"*.html\") \"html\" (like u \"*.php\") \"php\" \"jpg\") v: v}) by: [k] c: (count v) d: (count (distinct v))}))");
+        ray_derived_key_mem_budget_set_for_test(0);
+        ray_derived_key_slot_budget_set_for_test(0);
+        TEST_ASSERT_NOT_NULL(r); TEST_ASSERT_FALSE(RAY_IS_ERR(r)); ray_release(r);
+        TEST_ASSERT_EQ_I(agg_route_stats().key_domain_evals, 1);
+        TEST_ASSERT_FMT(agg_route_stats().key_slot_tasks <= (b == 0 ? 1u : 2u), "budget %llu: %u slot-coding tasks",
+                        (unsigned long long)budgets[b], agg_route_stats().key_slot_tasks);
+        r = ray_eval_str("(all (== (ser (map (fn [c] (as 'STR (at G3b c))) (cols G3b))) (ser (map (fn [c] (as 'STR (at G3 c))) (cols G3)))))");
+        TEST_ASSERT_NOT_NULL(r); TEST_ASSERT_FALSE(RAY_IS_ERR(r));
+        TEST_ASSERT(r->type == -RAY_BOOL && r->b8, "the capped pass answers the same groups in the same order");
+        ray_release(r);
+    }
+    r = ray_eval_str("(.sys.exec \"rm -rf /tmp/rf_agg_contract_dkgate\")");
+    if (r) ray_release(r);
+#endif
     /* A user lambda shadowing `substr` is what the compiled key would call. */
     r = ray_eval_str("(set substr (fn [x a b] x))");
     TEST_ASSERT_NOT_NULL(r); TEST_ASSERT_FALSE(RAY_IS_ERR(r)); ray_release(r);
@@ -338,6 +780,500 @@ static test_result_t test_derived_key_per_symbol_route(void) {
     PASS();
 }
 
+/* Run `q` under a memory budget of 512 KB — the row-wise STR column of
+ * 6000 rows (96 KB) takes more than an eighth of it — and return how many
+ * keys were evaluated per symbol; -1 when the query fails. */
+static int64_t text_proj_evals_budgeted(const char* q) {
+    ray_derived_key_mem_budget_set_for_test(512 * 1024);
+    agg_route_reset();
+    ray_t* r = ray_eval_str(q);
+    ray_derived_key_mem_budget_set_for_test(0);
+    if (!r || RAY_IS_ERR(r)) { if (r) ray_error_free(r); return -1; }
+    ray_release(r);
+    return (int64_t)agg_route_stats().key_domain_evals;
+}
+
+/* An inner select's text projection read by the select above under a
+ * memory budget its row-wise STR column takes more than an eighth of, and
+ * with none (test/rfl/query/inner_select_pushdown.rfl holds the same
+ * queries with no budget): 6000 rows are below the parallel threshold, so
+ * one worker's share of them is every row, and the column uses 776
+ * symbols — the route is the same both ways.  Per symbol: a bare group
+ * key, a key over several arms of one alias, a comparison with a literal,
+ * a splayed FILE-domain column.
+ * Row-wise all the same: a comparison with a genuine STR column or with
+ * another output, an output named as an input column or twice, an alias
+ * whose helper has an effect, and a parted table.  Each answer exactly, by
+ * hand and against the materialized inner select.  Past the parallel
+ * threshold with no budget, the workers decide: 72000 rows using 12000
+ * symbols. */
+static test_result_t test_text_projection_budget_routes(void) {
+    ray_select_if_coded_off_for_test(true);   /* the per-symbol route: test_if_coded_route has the coded if */
+    static const char* const setup =
+        "(set N 6000) (set i (til N)) "
+        "(set hosts [\"Example.COM\" \"news.Site.org\" \"Shop.Market.NET\" \"Blog.Daily.com\"]) "
+        "(set U (as 'SYM (map (fn [k] (format (if (== 0 (% k 3)) \"http://www.%/p/%.html\" \"https://www.%/p/%.php\") (at hosts (% k 4)) (% k 97))) i))) "
+        "(set T (table [URL v w] (list U (% (* 7919 i) 2003) (% i 2)))) "
+        "(set MI (select {from: T lu: (lower URL) kind: (if (like lu \"*.html\") \"html\" \"php\") w: w v: v})) "
+        "(set s (at [\"html\" \"php\" \"x\"] (% i 3))) "
+        "(set Ts (table [URL s v] (list U s (% (* 7919 i) 2003)))) "
+        "(set Us (as 'SYM (map (fn [k] (format \"Http://X/%.Html\" (% k 50))) i))) "
+        "(set TSh (table [URL v] (list Us (% i 7)))) 0";
+    ray_t* r = ray_eval_str(setup);
+    TEST_ASSERT_NOT_NULL(r); TEST_ASSERT_FALSE(RAY_IS_ERR(r)); ray_release(r);
+    const struct { const char* q; int64_t evals; const char* check; } cases[] = {
+        /* per symbol: the groups and exact distinct counts of the
+         * materialized select (html rows k = 0 mod 3, v = 7919 k mod 2003:
+         * 1000 distinct per w over the 1000 rows of each html group) */
+        { "(set R (select {from: (select {from: T lu: (lower URL) x: (upper URL) kind: (if (like lu \"*.html\") \"html\" \"php\") w: w v: v}) by: [kind w] c: (count v) d: (count (distinct v)) asc: [kind w]}))", 1,
+          "(and (== (type (at R 'kind)) 'STR) (all (== (as 'STR (at R 'kind)) [\"html\" \"html\" \"php\" \"php\"])) (all (== (at R 'c) [1000 1000 2000 2000])) "
+          "(all (== (at R 'd) (at (select {from: (select {from: MI by: [kind w v]}) by: [kind w] d: (count v) asc: [kind w]}) 'd))) (all (== (take (at R 'd) 2) [1000 1000])))" },
+        { "(set R (select {from: (select {from: T lu: (lower URL) x: (upper URL) kind: (if (like lu \"*.html\") \"html\" \"php\") w: w v: v}) by: kind c: (count v) asc: kind}))", 1,
+          "(and (== (type (at R 'kind)) 'STR) (all (== (as 'STR (at R 'kind)) [\"html\" \"php\"])) (all (== (at R 'c) [2000 4000])))" },
+        { "(set R (select {from: (select {from: Ts lu: (lower URL) kind: (if (like lu \"*.html\") \"html\" \"php\") s: s v: v}) where: (== kind \"html\") c: (count v)}))", 1,
+          "(all (== (at R 'c) [2000]))" },
+        { "(set R (select {from: (select {from: T lu: (lower URL) kind: (if (like lu \"*.html\") \"html\" (like lu \"*.php\") \"php\" (like lu \"*.jpg\") \"jpg\" \"other\") v: v}) by: [kind] c: (count v) d: (count (distinct v)) asc: kind}))", 1,
+          "(and (all (== (as 'STR (at R 'kind)) [\"html\" \"php\"])) (all (== (at R 'c) [2000 4000])) "
+          "(all (== (at R 'd) (at (select {from: (select {from: MI by: [kind v]}) by: [kind] d: (count v) asc: kind}) 'd))))" },
+        /* row-wise: compared with a STR column (k = 0, 1 mod 3 match: 4000
+         * rows), with another output (every row), shadowed, named twice */
+        { "(set R (select {from: (select {from: Ts lu: (lower URL) kind: (if (like lu \"*.html\") \"html\" \"php\") s: s v: v}) where: (== kind s) c: (count v)}))", 0,
+          "(all (== (at R 'c) [4000]))" },
+        { "(set R (select {from: (select {from: Ts lu: (lower URL) kind: (if (like lu \"*.html\") \"html\" \"php\") k2: (if (like lu \"*.php\") \"php\" \"html\") v: v}) where: (== kind k2) c: (count v)}))", 0,
+          "(all (== (at R 'c) [6000]))" },
+        { "(set R (select {from: (select {from: TSh URL: (lower URL) kind: (if (like URL \"*7.html\") \"a\" \"b\") v: v}) by: kind c: (count v) asc: kind}))", 0,
+          "(and (all (== (as 'STR (at R 'kind)) [\"a\" \"b\"])) (all (== (at R 'c) [600 5400])))" },
+        { "(set R (select {from: (select {from: TSh lu: (lower URL) lu: (upper URL) kind: (if (like lu \"*7.HTML\") \"a\" \"b\") v: v}) by: kind c: (count v) asc: kind}))", 0,
+          "(and (all (== (as 'STR (at R 'kind)) [\"a\" \"b\"])) (all (== (at R 'c) [600 5400])))" },
+        /* an effect under the alias: once per row */
+        { "(do (set h3 0) (set tick (fn [x] (do (set h3 (+ h3 1)) (lower x)))) (set R (select {from: (select {from: T lu: (tick URL) kind: (if (like lu \"*.html\") \"html\" \"php\") v: v}) by: kind c: (count v) asc: kind})))", 0,
+          "(and (== h3 6000) (all (== (at R 'c) [2000 4000])))" },
+    };
+    for (size_t c = 0; c < sizeof(cases)/sizeof(cases[0]); c++) {
+        int64_t ev = text_proj_evals_budgeted(cases[c].q);
+        TEST_ASSERT_FMT(ev == cases[c].evals, "%s: %lld per-symbol evaluations", cases[c].q, (long long)ev);
+        r = ray_eval_str(cases[c].check);
+        TEST_ASSERT_NOT_NULL(r); TEST_ASSERT_FALSE(RAY_IS_ERR(r));
+        TEST_ASSERT_FMT(r->type == -RAY_BOOL && r->b8, "%s: %s", cases[c].q, cases[c].check);
+        ray_release(r);
+        /* with no budget set, the same route and the same answer */
+        r = ray_eval_str("(set RB R)");
+        TEST_ASSERT_NOT_NULL(r); TEST_ASSERT_FALSE(RAY_IS_ERR(r)); ray_release(r);
+        agg_route_reset();
+        r = ray_eval_str(cases[c].q);
+        TEST_ASSERT_NOT_NULL(r); TEST_ASSERT_FALSE(RAY_IS_ERR(r)); ray_release(r);
+        TEST_ASSERT_FMT((int64_t)agg_route_stats().key_domain_evals == cases[c].evals, "%s: %llu per-symbol evaluations with no budget",
+                        cases[c].q, (unsigned long long)agg_route_stats().key_domain_evals);
+        r = ray_eval_str("(all (== (ser (map (fn [c] (as 'STR (at R c))) (cols R))) (ser (map (fn [c] (as 'STR (at RB c))) (cols RB)))))");
+        TEST_ASSERT_NOT_NULL(r); TEST_ASSERT_FALSE(RAY_IS_ERR(r));
+        TEST_ASSERT_FMT(r->type == -RAY_BOOL && r->b8, "%s: the answers with and without a budget differ", cases[c].q);
+        ray_release(r);
+    }
+    /* Past the parallel threshold with no budget, per symbol while the
+     * column uses no more symbols than one worker's share of the rows:
+     * 72000 rows using 12000 symbols (k mod 12000 fixes the scheme and the
+     * host) — per symbol at 4 workers (18000 rows each), row-wise at 8
+     * (9000), per symbol at 8 under a budget the row-wise STR column
+     * (1.15 MB) takes more than an eighth of (a quarter of the rows).  The
+     * same answer each time, by hand: html rows k = 0 mod 3, 12000 per w;
+     * v = k mod 6000 holds the multiples of 6 (w 0) or 3 mod 6 (w 1) for
+     * html, 1000 values each, and the 2000 values 2 and 4 (w 0) or 1 and 5
+     * (w 1) mod 6 for php; and against the materialized inner select. */
+    r = ray_eval_str("(do (set iw (til 72000)) "
+                     "(set Uw (as 'SYM (map (fn [k] (format (if (== 0 (% k 3)) \"http://www.%/p/%.html\" \"https://www.%/p/%.php\") (at hosts (% k 4)) (% k 12000))) iw))) "
+                     "(set Tw (table [URL v w] (list Uw (% iw 6000) (% iw 2)))) "
+                     "(set MW (select {from: Tw kind: (if (like (lower URL) \"*.html\") \"html\" \"php\") w: w v: v})) "
+                     "(set OW (select {from: MW by: [kind w] c: (count v) asc: [kind w]})) "
+                     "(count (distinct Uw)))");
+    TEST_ASSERT_NOT_NULL(r); TEST_ASSERT_FALSE(RAY_IS_ERR(r));
+    TEST_ASSERT_EQ_I(r->i64, 12000);
+    ray_release(r);
+    static const struct { uint32_t workers; int64_t budget; uint64_t evals; } wruns[] = {
+        { 4, 0, 1 }, { 8, 0, 0 }, { 8, 512 * 1024, 1 },
+    };
+    for (size_t k = 0; k < sizeof(wruns)/sizeof(wruns[0]); k++) {
+        ray_pool_destroy();
+        TEST_ASSERT_EQ_I(ray_pool_init_total(wruns[k].workers), RAY_OK);
+        if (wruns[k].budget) ray_derived_key_mem_budget_set_for_test(wruns[k].budget);
+        agg_route_reset();
+        r = ray_eval_str("(set RW (select {from: (select {from: Tw lu: (lower URL) x: (upper URL) kind: (if (like lu \"*.html\") \"html\" \"php\") w: w v: v}) by: [kind w] c: (count v) d: (count (distinct v)) asc: [kind w]}))");
+        ray_derived_key_mem_budget_set_for_test(0);
+        TEST_ASSERT_NOT_NULL(r); TEST_ASSERT_FALSE(RAY_IS_ERR(r)); ray_release(r);
+        TEST_ASSERT_FMT(agg_route_stats().key_domain_evals == wruns[k].evals && agg_route_stats().key_text_syms == wruns[k].evals,
+                        "%u workers, budget %lld: %llu per-symbol evaluations", wruns[k].workers, (long long)wruns[k].budget,
+                        (unsigned long long)agg_route_stats().key_domain_evals);
+        r = ray_eval_str("(and (== (type (at RW 'kind)) 'STR) (all (== (as 'STR (at RW 'kind)) [\"html\" \"html\" \"php\" \"php\"])) "
+                         "(all (== (at RW 'w) [0 1 0 1])) (all (== (at RW 'c) [12000 12000 24000 24000])) (all (== (at RW 'd) [1000 1000 2000 2000])) "
+                         "(all (== (at RW 'c) (at OW 'c))) "
+                         "(all (== (at RW 'd) (at (select {from: (select {from: MW by: [kind w v]}) by: [kind w] d: (count v) asc: [kind w]}) 'd))))");
+        TEST_ASSERT_NOT_NULL(r); TEST_ASSERT_FALSE(RAY_IS_ERR(r));
+        TEST_ASSERT_FMT(r->type == -RAY_BOOL && r->b8, "%u workers, budget %lld: groups, counts and exact distinct counts",
+                        wruns[k].workers, (long long)wruns[k].budget);
+        ray_release(r);
+    }
+#ifndef RAY_OS_WINDOWS
+    /* A splayed table over its FILE domain, per symbol, and a parted table
+     * of two partitions, whose column is no one vector: row-wise.  Both
+     * the materialized select's groups (html rows 1000 per w, php 2000)
+     * and distinct counts. */
+    r = ray_eval_str("(do (.sys.exec \"rm -rf /tmp/rf_agg_contract_tpb\") "
+                     "(.db.splayed.set \"/tmp/rf_agg_contract_tpb/s/t/\" T \"/tmp/rf_agg_contract_tpb/s/.sym\") "
+                     "(set TS (.db.splayed.get \"/tmp/rf_agg_contract_tpb/s/t/\" \"/tmp/rf_agg_contract_tpb/s/.sym\")) "
+                     "(.db.splayed.set \"/tmp/rf_agg_contract_tpb/p/2024.01.01/t/\" (take T 3000) \"/tmp/rf_agg_contract_tpb/p/.sym\") "
+                     "(.db.splayed.set \"/tmp/rf_agg_contract_tpb/p/2024.01.02/t/\" (take T -3000) \"/tmp/rf_agg_contract_tpb/p/.sym\") "
+                     "(set TP (.db.parted.get \"/tmp/rf_agg_contract_tpb/p/\" 't)) "
+                     "(set OS (select {from: MI by: [kind w] c: (count v) d: (count (distinct v)) asc: [kind w]})) 0)");
+    TEST_ASSERT_NOT_NULL(r); TEST_ASSERT_FALSE(RAY_IS_ERR(r)); ray_release(r);
+    static const char* const stored[] = {
+        "(set R (select {from: (select {from: TS lu: (lower URL) kind: (if (like lu \"*.html\") \"html\" \"php\") w: w v: v}) by: [kind w] c: (count v) d: (count (distinct v)) asc: [kind w]}))",
+        "(set R (select {from: (select {from: TP lu: (lower URL) kind: (if (like lu \"*.html\") \"html\" \"php\") w: w v: v}) by: [kind w] c: (count v) d: (count (distinct v)) asc: [kind w]}))",
+    };
+    for (size_t c = 0; c < 2; c++) {
+        int64_t ev = text_proj_evals_budgeted(stored[c]);
+        TEST_ASSERT_FMT(ev == (c == 0 ? 1 : 0), "%s: %lld per-symbol evaluations", stored[c], (long long)ev);
+        r = ray_eval_str("(and (== (type (at R 'kind)) 'STR) (all (== (at R 'c) [1000 1000 2000 2000])) "
+                         "(all (== (ser (map (fn [c] (as 'STR (at R c))) (cols R))) (ser (map (fn [c] (as 'STR (at OS c))) (cols OS))))))");
+        TEST_ASSERT_NOT_NULL(r); TEST_ASSERT_FALSE(RAY_IS_ERR(r));
+        TEST_ASSERT_FMT(r->type == -RAY_BOOL && r->b8, "%s: the materialized select's groups", stored[c]);
+        ray_release(r);
+    }
+    r = ray_eval_str("(.sys.exec \"rm -rf /tmp/rf_agg_contract_tpb\")");
+    if (r) ray_release(r);
+#endif
+    PASS();
+}
+
+
+/* An inner select's projection the DAG types other than STR is no text key:
+ * it stays row-wise before the per-symbol route does any work — no
+ * slot coding (key_slot_tasks), no evaluation per symbol — under a memory
+ * budget its row-wise column takes more than an eighth of (6000 rows using
+ * 776 symbols).
+ * A SYM one (substr over SYM keeps the column's symbols), a BOOL one and a
+ * numeric one; each answer by hand and against the same query with no
+ * budget.  The same substr over the column as STR types STR: per value. */
+static test_result_t test_text_projection_typed_rowwise(void) {
+    static const char* const setup =
+        "(set N 6000) (set i (til N)) "
+        "(set hosts [\"Example.COM\" \"news.Site.org\" \"Shop.Market.NET\" \"Blog.Daily.com\"]) "
+        "(set U (as 'SYM (map (fn [k] (format (if (== 0 (% k 3)) \"http://www.%/p/%.html\" \"https://www.%/p/%.php\") (at hosts (% k 4)) (% k 97))) i))) "
+        "(set T (table [URL v w] (list U (% (* 7919 i) 2003) (% i 2)))) 0";
+    ray_t* r = ray_eval_str(setup);
+    TEST_ASSERT_NOT_NULL(r); TEST_ASSERT_FALSE(RAY_IS_ERR(r)); ray_release(r);
+    const struct { const char* q; const char* m; const char* check; } cases[] = {
+        /* html rows k = 0 mod 3: "http://www.exa" and the like, 500 rows
+         * a host; php "https://www.ex", 1000 a host: 8 prefixes */
+        { "(set R (select {from: (select {from: T kind: (substr (lower URL) 0 14) v: v}) by: kind c: (count v) asc: kind}))",
+          "(set M (select {from: (select {from: T kind: (substr (lower URL) 0 14) v: v}) by: kind c: (count v) asc: kind}))",
+          "(and (== (count R) 8) (all (== (at R 'c) [500 500 500 500 1000 1000 1000 1000])) (== (type (at R 'kind)) 'SYM) (all (== (at R 'kind) (at M 'kind))))" },
+        { "(set R (select {from: (select {from: T h: (like (lower URL) \"*.html\") v: v}) by: h c: (count v) asc: h}))",
+          "(set M (select {from: (select {from: T h: (like (lower URL) \"*.html\") v: v}) by: h c: (count v) asc: h}))",
+          "(and (all (== (at R 'h) [false true])) (all (== (at R 'c) [4000 2000])) (all (== (at R 'c) (at M 'c))))" },
+        { "(set R (select {from: (select {from: T n: (strlen (lower URL)) v: v}) by: n c: (count v) asc: n}))",
+          "(set M (select {from: (select {from: T n: (strlen (lower URL)) v: v}) by: n c: (count v) asc: n}))",
+          "(and (== (sum (at R 'c)) 6000) (all (== (at R 'n) (at M 'n))) (all (== (at R 'c) (at M 'c))))" },
+    };
+    for (size_t c = 0; c < sizeof(cases)/sizeof(cases[0]); c++) {
+        r = ray_eval_str(cases[c].m);   /* the oracle, no budget */
+        TEST_ASSERT_NOT_NULL(r); TEST_ASSERT_FALSE(RAY_IS_ERR(r)); ray_release(r);
+        ray_derived_key_mem_budget_set_for_test(512 * 1024);
+        agg_route_reset();
+        r = ray_eval_str(cases[c].q);
+        ray_derived_key_mem_budget_set_for_test(0);
+        TEST_ASSERT_NOT_NULL(r); TEST_ASSERT_FALSE(RAY_IS_ERR(r)); ray_release(r);
+        TEST_ASSERT_FMT(agg_route_stats().key_slot_tasks == 0 && agg_route_stats().key_domain_evals == 0,
+                        "%s: %u slot-coding tasks, %llu per-symbol evaluations", cases[c].q,
+                        agg_route_stats().key_slot_tasks, (unsigned long long)agg_route_stats().key_domain_evals);
+        r = ray_eval_str(cases[c].check);
+        TEST_ASSERT_NOT_NULL(r); TEST_ASSERT_FALSE(RAY_IS_ERR(r));
+        TEST_ASSERT_FMT(r->type == -RAY_BOOL && r->b8, "%s: %s", cases[c].q, cases[c].check);
+        ray_release(r);
+    }
+    /* the same substr over the column as STR types STR: per value */
+    ray_derived_key_mem_budget_set_for_test(512 * 1024);
+    agg_route_reset();
+    r = ray_eval_str("(do (set TS (table [URL v] (list (as 'STR U) (at T 'v)))) "
+                     "(set R (select {from: (select {from: TS kind: (substr (lower URL) 0 14) v: v}) by: kind c: (count v) asc: kind})))");
+    ray_derived_key_mem_budget_set_for_test(0);
+    TEST_ASSERT_NOT_NULL(r); TEST_ASSERT_FALSE(RAY_IS_ERR(r)); ray_release(r);
+    TEST_ASSERT_EQ_I(agg_route_stats().key_domain_evals, 1);
+    r = ray_eval_str("(and (== (type (at R 'kind)) 'STR) (all (== (at R 'c) [500 500 500 500 1000 1000 1000 1000])) "
+                     "(all (== (as 'STR (at R 'kind)) (as 'STR (at (select {from: (select {from: T kind: (substr (lower URL) 0 14) v: v}) by: kind c: (count v) asc: kind}) 'kind)))))");
+    TEST_ASSERT_NOT_NULL(r); TEST_ASSERT_FALSE(RAY_IS_ERR(r));
+    TEST_ASSERT(r->type == -RAY_BOOL && r->b8, "the STR column's 8 prefixes, as the SYM column's");
+    ray_release(r);
+    PASS();
+}
+
+/* An unsorted select grouping by an inner select's text projection held as
+ * text positions answers its groups in the order the materialized inner
+ * select's STR column gives them: the order the rows first show them, the
+ * composite keys interleaved and a where: deciding the first row (k = 27
+ * is the first zeta row, odd; k = 114 the first even one; past where:
+ * (> v 1000) the first row is k = 1, a mid one), not the order of the
+ * positions — past the parallel threshold, 72000 rows.  Coded a byte a
+ * row (select_if_coded), and per symbol under a memory budget and with
+ * none; the oracle is the materialized inner select grouped as STR. */
+static test_result_t test_text_projection_group_order(void) {
+    static const char* const setup =
+        "(set N 72000) (set i (til N)) "
+        "(set hosts [\"Example.COM\" \"news.Site.org\" \"Shop.Market.NET\" \"Blog.Daily.com\"]) "
+        "(set U (as 'SYM (map (fn [k] (format (if (== 0 (% k 3)) \"http://www.%/p/%.html\" \"https://www.%/p/%.php\") (at hosts (% k 4)) (% k 97))) i))) "
+        "(set T (table [URL v w] (list U (% (* 7919 i) 2003) (% i 2)))) "
+        "(set MI (select {from: T kind: (if (like (lower URL) \"*7.html\") \"zeta\" (like (lower URL) \"*.html\") \"alpha\" \"mid\") w: w v: v})) 0";
+    ray_t* r = ray_eval_str(setup);
+    TEST_ASSERT_NOT_NULL(r); TEST_ASSERT_FALSE(RAY_IS_ERR(r)); ray_release(r);
+    const struct { const char* q; const char* o; const char* hand; } cases[] = {
+        { "(set R (select {from: (select {from: T lu: (lower URL) kind: (if (like lu \"*7.html\") \"zeta\" (like lu \"*.html\") \"alpha\" \"mid\") w: w v: v}) by: [kind w] c: (count v) d: (count (distinct v))}))",
+          "(set O (select {from: MI by: [kind w] c: (count v) d: (count (distinct v))}))",
+          "(and (all (== (as 'STR (at R 'kind)) [\"alpha\" \"mid\" \"mid\" \"alpha\" \"zeta\" \"zeta\"])) (all (== (at R 'w) [0 1 0 1 1 0])) (== (sum (at R 'c)) 72000))" },
+        { "(set R (select {from: (select {from: T lu: (lower URL) kind: (if (like lu \"*7.html\") \"zeta\" (like lu \"*.html\") \"alpha\" \"mid\") v: v where: (> v 1000)}) by: kind c: (count v)}))",
+          "(set O (select {from: (select {from: MI where: (> v 1000)}) by: kind c: (count v)}))",
+          "(and (== (count R) 3) (== (as 'STR (at (at R 'kind) 0)) \"mid\"))" },
+    };
+    for (size_t c = 0; c < sizeof(cases)/sizeof(cases[0]); c++) {
+        r = ray_eval_str(cases[c].o);
+        TEST_ASSERT_NOT_NULL(r); TEST_ASSERT_FALSE(RAY_IS_ERR(r)); ray_release(r);
+        for (int budgeted = 2; budgeted >= 0; budgeted--) {
+            /* 2: the coded if; 1 and 0: per symbol, under a budget and not */
+            ray_select_if_coded_off_for_test(budgeted < 2);
+            if (budgeted == 1) ray_derived_key_mem_budget_set_for_test(512 * 1024);
+            agg_route_reset();
+            r = ray_eval_str(cases[c].q);
+            ray_derived_key_mem_budget_set_for_test(0);
+            ray_select_if_coded_off_for_test(false);
+            TEST_ASSERT_NOT_NULL(r); TEST_ASSERT_FALSE(RAY_IS_ERR(r)); ray_release(r);
+            TEST_ASSERT_FMT(agg_route_stats().key_text_syms == 1, "%s, budgeted %d: the key held as text positions", cases[c].q, budgeted);
+            TEST_ASSERT_FMT(agg_route_stats().key_if_coded == (budgeted == 2) && agg_route_stats().key_domain_evals == (budgeted < 2),
+                            "%s, budgeted %d: %llu coded, %llu per symbol", cases[c].q, budgeted,
+                            (unsigned long long)agg_route_stats().key_if_coded, (unsigned long long)agg_route_stats().key_domain_evals);
+            r = ray_eval_str("(and (== (type (at R 'kind)) 'STR) (== (count R) (count O)) "
+                             "(all (== (ser (map (fn [c] (as 'STR (at R c))) (cols R))) (ser (map (fn [c] (as 'STR (at O c))) (cols O))))))");
+            TEST_ASSERT_NOT_NULL(r); TEST_ASSERT_FALSE(RAY_IS_ERR(r));
+            TEST_ASSERT_FMT(r->type == -RAY_BOOL && r->b8, "%s, budgeted %d: the materialized select's groups in its order", cases[c].q, budgeted);
+            ray_release(r);
+            r = ray_eval_str(cases[c].hand);
+            TEST_ASSERT_NOT_NULL(r); TEST_ASSERT_FALSE(RAY_IS_ERR(r));
+            TEST_ASSERT_FMT(r->type == -RAY_BOOL && r->b8, "%s, budgeted %d: %s", cases[c].q, budgeted, cases[c].hand);
+            ray_release(r);
+        }
+    }
+    PASS();
+}
+
+/* A column the text projection adds to the inner select's table failing
+ * as an allocation would (ray_table_add_col consumes the table, also then):
+ * each add_col of the query fails in turn, through the coded if, the
+ * per-symbol projection over a SYM column, and over a STR column, whose
+ * aliases are bound to the table of its values (dk_bind_aliases), and a
+ * by-dict key added to the query's table.  The query answers as the
+ * materialized inner select does, or raises oom; it never reads the
+ * released table (ASan). */
+static test_result_t test_text_projection_add_col_fails(void) {
+    static const char* const setup =
+        "(set N 72000) (set i (til N)) "
+        "(set hosts [\"Example.COM\" \"news.Site.org\" \"Shop.Market.NET\" \"Blog.Daily.com\"]) "
+        "(set U (as 'SYM (map (fn [k] (format (if (== 0 (% k 3)) \"http://www.%/p/%.html\" \"https://www.%/p/%.php\") (at hosts (% k 4)) (% k 97))) i))) "
+        "(set T (table [URL v w] (list U (% (* 7919 i) 2003) (% i 2)))) "
+        "(set T2 (table [URL v w] (list (as 'STR U) (% (* 7919 i) 2003) (% i 2)))) "
+        "(set MI (select {from: T lu: (lower URL) kind: (if (like lu \"*7.html\") \"zeta\" (like lu \"*.html\") \"alpha\" \"mid\") w: w v: v})) "
+        "(set O (select {from: MI by: [kind w] c: (count v) d: (count (distinct v))})) 0";
+    ray_t* r = ray_eval_str(setup);
+    TEST_ASSERT_NOT_NULL(r); TEST_ASSERT_FALSE(RAY_IS_ERR(r)); ray_release(r);
+    static const char* const qf = "(set R (select {from: (select {from: %s lu: (lower URL) kind: (if (like lu \"*7.html\") \"zeta\" (like lu \"*.html\") \"alpha\" \"mid\") w: w v: v}) by: [kind w] c: (count v) d: (count (distinct v))}))";
+    char q[512];
+    for (int route = 0; route < 3; route++) {
+        /* 0: the coded if; 1: per symbol over the SYM column; 2: over the
+         * STR column, lu bound to the table of its values */
+        snprintf(q, sizeof q, qf, route == 2 ? "T2" : "T");
+        int failed = 0, oom = 0;
+        for (int nth = 1; nth <= 64; nth++) {
+            ray_select_if_coded_off_for_test(route > 0);
+            if (route > 0) ray_derived_key_mem_budget_set_for_test(512 * 1024);
+            agg_route_reset();
+            ray_table_add_col_fail_for_test(nth);
+            r = ray_eval_str(q);
+            int left = ray_table_add_col_fail_left_for_test();
+            ray_table_add_col_fail_for_test(0);
+            ray_derived_key_mem_budget_set_for_test(0);
+            ray_select_if_coded_off_for_test(false);
+            TEST_ASSERT_NOT_NULL(r);
+            if (RAY_IS_ERR(r)) {
+                TEST_ASSERT_FMT(left == 0, "route %d, add_col %d: an error with no add_col failed", route, nth);
+                ray_error_free(r); oom++; failed++;
+                continue;
+            }
+            ray_release(r);
+            if (left > 0) {   /* past the query's add_cols: it ran whole, on its route */
+                TEST_ASSERT_FMT(route == 0 ? agg_route_stats().key_if_coded == 1 : agg_route_stats().key_domain_evals == 1,
+                                "route %d: %llu coded, %llu per symbol", route,
+                                (unsigned long long)agg_route_stats().key_if_coded, (unsigned long long)agg_route_stats().key_domain_evals);
+                break;
+            }
+            failed++;
+            r = ray_eval_str("(and (== (type (at R 'kind)) 'STR) (== (count R) (count O)) "
+                             "(all (== (ser (map (fn [c] (as 'STR (at R c))) (cols R))) (ser (map (fn [c] (as 'STR (at O c))) (cols O))))))");
+            TEST_ASSERT_NOT_NULL(r); TEST_ASSERT_FALSE(RAY_IS_ERR(r));
+            TEST_ASSERT_FMT(r->type == -RAY_BOOL && r->b8, "route %d, add_col %d failing: the materialized select's groups", route, nth);
+            ray_release(r);
+        }
+        TEST_ASSERT_FMT(failed > 0 && failed < 64, "route %d: %d add_cols failed in turn", route, failed);
+        (void)oom;
+    }
+    /* a by-dict key added to the table: a failed add leaves the query's
+     * table released once, the global T intact */
+    r = ray_eval_str("(set OB (select {from: T by: {k: (lower URL)} c: (count v)})) 0");
+    TEST_ASSERT_NOT_NULL(r); TEST_ASSERT_FALSE(RAY_IS_ERR(r)); ray_release(r);
+    int bd_failed = 0;
+    for (int nth = 1; nth <= 64; nth++) {
+        ray_table_add_col_fail_for_test(nth);
+        r = ray_eval_str("(set R (select {from: T by: {k: (lower URL)} c: (count v)}))");
+        int left = ray_table_add_col_fail_left_for_test();
+        ray_table_add_col_fail_for_test(0);
+        TEST_ASSERT_NOT_NULL(r);
+        if (RAY_IS_ERR(r)) {
+            TEST_ASSERT_FMT(left == 0, "by-dict, add_col %d: an error with no add_col failed", nth);
+            ray_error_free(r); bd_failed++;
+            continue;
+        }
+        ray_release(r);
+        if (left > 0) break;
+        bd_failed++;
+        r = ray_eval_str("(all (== (ser R) (ser OB)))");
+        TEST_ASSERT_NOT_NULL(r); TEST_ASSERT_FALSE(RAY_IS_ERR(r));
+        TEST_ASSERT_FMT(r->type == -RAY_BOOL && r->b8, "by-dict, add_col %d failing: the groups of the query", nth);
+        ray_release(r);
+    }
+    TEST_ASSERT_FMT(bd_failed > 0 && bd_failed < 64, "by-dict: %d add_cols failed in turn", bd_failed);
+    r = ray_eval_str("(and (== (count T) 72000) (all (== (ser (select {from: T by: {k: (lower URL)} c: (count v)})) (ser OB))))");
+    TEST_ASSERT_NOT_NULL(r); TEST_ASSERT_FALSE(RAY_IS_ERR(r));
+    TEST_ASSERT_FMT(r->type == -RAY_BOOL && r->b8, "by-dict: T intact after the failed adds");
+    ray_release(r);
+    PASS();
+}
+
+/* An inner select's if over text literals, read by the select above as a
+ * key, and a by-dict key of one in a select with outputs, are coded a byte
+ * a row (key_if_coded) — not evaluated per symbol
+ * (key_domain_evals), whatever the budget — over a SYM column through an
+ * alias, a STR column, an else arm that is an if, conditions over several
+ * columns, and a table below the parallel threshold.  Row-wise: an empty
+ * text arm, a numeric condition, a condition reading a global, a then arm
+ * that is an if, a parted table.  Each answer against the materialized
+ * inner select, exactly. */
+static test_result_t test_if_coded_route(void) {
+    static const char* const setup =
+        "(set N 72000) (set i (til N)) "
+        "(set s (at (as 'SYM [\"a.html\" \"b.php\" \"c.jpg\" \"D.HTML\" \"e.txt\"]) (% i 5))) "
+        "(set T (table [s v w x] (list s (% i 7) (% i 2) (% i 20)))) "
+        "(set TS (table [s v w x] (list (as 'STR s) (% i 7) (% i 2) (% i 20)))) "
+        "(set lim 3) 0";
+    ray_t* r = ray_eval_str(setup);
+    TEST_ASSERT_NOT_NULL(r); TEST_ASSERT_FALSE(RAY_IS_ERR(r)); ray_release(r);
+    /* {from, the projection}: the outer select groups by [kind w] with a
+     * count and a count distinct; the oracle runs it over the
+     * materialized inner select */
+    const struct { const char* from; const char* proj; uint64_t coded; } cases[] = {
+        { "T", "lu: (lower s) kind: (if (like lu \"*.html\") \"html\" (like lu \"*.php\") \"php\" \"other\")", 1 },
+        { "TS", "lu: (lower s) kind: (if (like lu \"*.html\") \"html\" (like lu \"*.php\") \"php\" \"other\")", 1 },
+        { "T", "kind: (if (like s \"*.html\") \"html\" (if (> v 3) \"hi\" \"lo\"))", 1 },
+        { "T", "kind: (if (and (like s \"*.html\") (== w 0)) \"h0\" (> x 15) \"big\" \"rest\")", 1 },
+        { "(take T 100)", "kind: (if (> v 4) \"a\" (< v 1) \"a\" (== w 1) \"b\" \"a\")", 1 },
+        { "T", "kind: (if (like s \"*.php\") \"\" \"p\")", 0 },
+        { "T", "kind: (if v \"nz\" \"z\")", 0 },
+        { "T", "kind: (if (> v lim) \"a\" \"b\")", 0 },
+        { "T", "kind: (if (> v 3) (if (> v 5) \"a\" \"b\") \"c\")", 0 },
+    };
+    char q[1024], o[1024];
+    for (size_t c = 0; c < sizeof(cases)/sizeof(cases[0]); c++) {
+        snprintf(q, sizeof q, "(set R (select {from: (select {from: %s %s w: w x: x}) by: [kind w] c: (count x) d: (count (distinct x))}))",
+                 cases[c].from, cases[c].proj);
+        snprintf(o, sizeof o, "(do (set M (select {from: %s %s w: w x: x})) "
+                 "(set O (select {from: M by: [kind w] c: (count x) d: (count (distinct x))})) "
+                 "(set OD (select {from: (select {from: M by: [kind w x]}) by: [kind w] d: (count x)})) 0)",
+                 cases[c].from, cases[c].proj);
+        r = ray_eval_str(o);
+        TEST_ASSERT_NOT_NULL(r); TEST_ASSERT_FALSE(RAY_IS_ERR(r)); ray_release(r);
+        for (int budgeted = 1; budgeted >= 0; budgeted--) {
+            if (budgeted) ray_derived_key_mem_budget_set_for_test(512 * 1024);
+            agg_route_reset();
+            r = ray_eval_str(q);
+            ray_derived_key_mem_budget_set_for_test(0);
+            TEST_ASSERT_NOT_NULL(r); TEST_ASSERT_FALSE(RAY_IS_ERR(r)); ray_release(r);
+            TEST_ASSERT_FMT(agg_route_stats().key_if_coded == cases[c].coded, "%s, budgeted %d: %llu coded",
+                            q, budgeted, (unsigned long long)agg_route_stats().key_if_coded);
+            if (cases[c].coded)
+                TEST_ASSERT_FMT(agg_route_stats().key_domain_evals == 0 && agg_route_stats().key_text_syms == 1,
+                                "%s, budgeted %d: coded, not per symbol", q, budgeted);
+            r = ray_eval_str("(and (== (type (at R 'kind)) (type (at M 'kind))) "
+                             "(all (== (ser (map (fn [c] (as 'STR (at R c))) (cols R))) (ser (map (fn [c] (as 'STR (at O c))) (cols O))))) "
+                             "(all (== (at R 'd) (at OD 'd))) (== (sum (at R 'c)) (count M)))");
+            TEST_ASSERT_NOT_NULL(r); TEST_ASSERT_FALSE(RAY_IS_ERR(r));
+            TEST_ASSERT_FMT(r->type == -RAY_BOOL && r->b8, "%s, budgeted %d: the materialized select's groups, in its order", q, budgeted);
+            ray_release(r);
+        }
+    }
+    /* The same ifs as by-dict keys of a select with outputs: coded, the
+     * groups of the materialized select's [kind w] in its order; a by-dict
+     * of keys alone (the distinct) keeps the STR key, row-wise. */
+    for (size_t c = 0; c < sizeof(cases)/sizeof(cases[0]); c++) {
+        const char* pj = strstr(cases[c].proj, "kind: ");
+        if (!pj || strncmp(cases[c].proj, "lu:", 3) == 0) continue;   /* no aliases in a by-dict */
+        snprintf(q, sizeof q, "(set R (select {from: %s by: {%s w: w} c: (count x) d: (count (distinct x))}))", cases[c].from, pj);
+        snprintf(o, sizeof o, "(do (set M (select {from: %s %s w: w x: x})) "
+                 "(set O (select {from: M by: [kind w] c: (count x) d: (count (distinct x))})) "
+                 "(set OD (select {from: (select {from: M by: [kind w x]}) by: [kind w] d: (count x)})) 0)",
+                 cases[c].from, pj);
+        r = ray_eval_str(o);
+        TEST_ASSERT_NOT_NULL(r); TEST_ASSERT_FALSE(RAY_IS_ERR(r)); ray_release(r);
+        agg_route_reset();
+        r = ray_eval_str(q);
+        TEST_ASSERT_NOT_NULL(r); TEST_ASSERT_FALSE(RAY_IS_ERR(r)); ray_release(r);
+        TEST_ASSERT_FMT(agg_route_stats().key_if_coded == cases[c].coded, "%s: %llu coded",
+                        q, (unsigned long long)agg_route_stats().key_if_coded);
+        r = ray_eval_str("(and (== (type (at R 'kind)) (type (at M 'kind))) "
+                         "(all (== (ser (map (fn [c] (as 'STR (at R c))) (cols R))) (ser (map (fn [c] (as 'STR (at O c))) (cols O))))) "
+                         "(all (== (at R 'd) (at OD 'd))) (== (sum (at R 'c)) (count M)))");
+        TEST_ASSERT_NOT_NULL(r); TEST_ASSERT_FALSE(RAY_IS_ERR(r));
+        TEST_ASSERT_FMT(r->type == -RAY_BOOL && r->b8, "%s: the materialized select's groups, in its order", q);
+        ray_release(r);
+    }
+    agg_route_reset();
+    r = ray_eval_str("(set R (select {from: T by: {kind: (if (like s \"*.html\") \"html\" \"rest\")}}))");
+    TEST_ASSERT_NOT_NULL(r); TEST_ASSERT_FALSE(RAY_IS_ERR(r)); ray_release(r);
+    TEST_ASSERT_EQ_I(agg_route_stats().key_if_coded, 0);
+    r = ray_eval_str("(and (== (type (at R 'kind)) 'STR) (all (== (as 'STR (at R 'kind)) [\"html\" \"rest\"])))");
+    TEST_ASSERT_NOT_NULL(r); TEST_ASSERT_FALSE(RAY_IS_ERR(r));
+    TEST_ASSERT(r->type == -RAY_BOOL && r->b8, "the distinct keys, STR");
+    ray_release(r);
+    /* by hand, the first: html i = 0, 3 mod 5, php 1 mod 5, the rest
+     * other; two values of x per residue of i mod 10 */
+    r = ray_eval_str("(do (set R (select {from: (select {from: T lu: (lower s) kind: (if (like lu \"*.html\") \"html\" (like lu \"*.php\") \"php\" \"other\") w: w x: x}) by: [kind w] c: (count x) d: (count (distinct x))})) "
+                     "(and (all (== (as 'STR (at R 'kind)) [\"html\" \"php\" \"other\" \"html\" \"php\" \"other\"])) (all (== (at R 'w) [0 1 0 1 0 1])) "
+                     "(all (== (at R 'c) [14400 7200 14400 14400 7200 14400])) (all (== (at R 'd) [4 2 4 4 2 4]))))");
+    TEST_ASSERT_NOT_NULL(r); TEST_ASSERT_FALSE(RAY_IS_ERR(r));
+    TEST_ASSERT(r->type == -RAY_BOOL && r->b8, "six groups in first-seen order, 14400/7200 rows, 4/2 distinct x");
+    ray_release(r);
+#ifndef RAY_OS_WINDOWS
+    /* a parted table: row-wise, the same groups */
+    r = ray_eval_str("(do (.sys.exec \"rm -rf /tmp/rf_agg_contract_ifc\") "
+                     "(.db.splayed.set \"/tmp/rf_agg_contract_ifc/p/2024.01.01/t/\" (take T 36000) \"/tmp/rf_agg_contract_ifc/p/.sym\") "
+                     "(.db.splayed.set \"/tmp/rf_agg_contract_ifc/p/2024.01.02/t/\" (take T -36000) \"/tmp/rf_agg_contract_ifc/p/.sym\") "
+                     "(set TP (.db.parted.get \"/tmp/rf_agg_contract_ifc/p/\" 't)) 0)");
+    TEST_ASSERT_NOT_NULL(r); TEST_ASSERT_FALSE(RAY_IS_ERR(r)); ray_release(r);
+    agg_route_reset();
+    r = ray_eval_str("(set RP (select {from: (select {from: TP lu: (lower s) kind: (if (like lu \"*.html\") \"html\" (like lu \"*.php\") \"php\" \"other\") w: w x: x}) by: [kind w] c: (count x) asc: [kind w]}))");
+    TEST_ASSERT_NOT_NULL(r); TEST_ASSERT_FALSE(RAY_IS_ERR(r)); ray_release(r);
+    TEST_ASSERT_EQ_I(agg_route_stats().key_if_coded, 0);
+    r = ray_eval_str("(and (all (== (as 'STR (at RP 'kind)) [\"html\" \"html\" \"other\" \"other\" \"php\" \"php\"])) (all (== (at RP 'c) [14400 14400 14400 14400 7200 7200])))");
+    TEST_ASSERT_NOT_NULL(r); TEST_ASSERT_FALSE(RAY_IS_ERR(r));
+    TEST_ASSERT(r->type == -RAY_BOOL && r->b8, "the parted table's groups row-wise");
+    ray_release(r);
+    r = ray_eval_str("(.sys.exec \"rm -rf /tmp/rf_agg_contract_ifc\")");
+    if (r) ray_release(r);
+#endif
+    PASS();
+}
 
 /* The legacy dense-array grouping seeds the workers' sets lazily and its
  * parallel merge skips the chunks a worker never seeded.  agg_route_stats()
@@ -449,13 +1385,13 @@ static test_result_t test_sym_distinct_cancel_at_dispatch(void) {
 static test_result_t test_count_runs_route(void) {
     ray_pool_destroy();
     TEST_ASSERT_EQ_I(ray_pool_init_total(4), RAY_OK);
-    (void)ray_test_rm_rf("/tmp/rayforce_test_count_runs");
+    (void)ray_test_rm_rf(ray_test_tmp("/tmp/rayforce_test_count_runs"));
     /* 1.2M rows: runs of 5 over 60011 keys, each seen in 4 runs (the last
      * few keys in 3); k sparse 64-bit, h the same as I32, z zeros for the
      * radix twin, n a key with nulls, s a SYM of the key (the null symbol
      * among its 13 values), t a key of its own (3 values in runs of 7, so
      * a run of k holds two of t and a k meets every t), u keys without runs */
-    ray_t* r = ray_eval_str(
+    ray_t* r = ray_eval_str(ray_test_tmp(
         "(set ci (til 1200000))"
         "(set cg (% (div ci 5) 60011))"
         "(set cy (as 'SYMBOL (map (fn [j] (if (== j 4) \"\" (format \"y%\" j))) (til 13))))"
@@ -463,7 +1399,7 @@ static test_result_t test_count_runs_route(void) {
         " (* ci 0) (+ (* cg 7919000003) (at [0 0 0 0Nl 0 0 0] (% cg 7))) (at cy (% cg 13))"
         " (% (div ci 7) 3) (% (* ci 2654435761) 1000000007))))"
         "(.db.splayed.set \"" CRUN_DIR "\" CR {compress: true})"
-        "(set CM (.db.splayed.get \"" CRUN_DIR "\"))");
+        "(set CM (.db.splayed.get \"" CRUN_DIR "\"))"));
     TEST_ASSERT_NOT_NULL(r);
     TEST_ASSERT_FALSE(RAY_IS_ERR(r));
     ray_release(r);
@@ -529,7 +1465,7 @@ static test_result_t test_count_runs_route(void) {
         }
     r = ray_eval_str("(set CM 0)");
     if (r) ray_release(r);
-    (void)ray_test_rm_rf("/tmp/rayforce_test_count_runs");
+    (void)ray_test_rm_rf(ray_test_tmp("/tmp/rayforce_test_count_runs"));
     PASS();
 }
 
@@ -538,7 +1474,10 @@ static test_result_t test_count_runs_route(void) {
  * as a cancel request or the pool's flag alone, answers `cancel` over
  * blocks filled with garbage, never counts or keys from buffers the skipped
  * tasks did not write; armed past the last dispatch, the answer.  The
- * radix twin (a SUM beside the count) shares the emit. */
+ * radix twin (a SUM beside the count) shares the emit.  A cancel request
+ * is armed before each dispatch until the run that answers (the one armed
+ * past the last dispatch: every later one runs the same, uncancelled), the
+ * pool's flag alone before each of those dispatches and once past them. */
 static test_result_t test_count_runs_cancel_at_dispatch(void) {
     ray_pool_destroy();
     TEST_ASSERT_EQ_I(ray_pool_init_total(4), RAY_OK);
@@ -558,9 +1497,9 @@ static test_result_t test_count_runs_cancel_at_dispatch(void) {
     };
     ray_heap_test_scribble(true);
     for (size_t ci = 0; ci < sizeof(cases) / sizeof(cases[0]); ci++) {
-        int cancelled = 0, answered = 0;
+        int cancelled = 0, answered = 0, last = 24;
         for (int mode = 0; mode < 2; mode++)
-            for (int k = 1; k <= 24; k++) {
+            for (int k = 1; k <= last; k++) {
                 ray_pool_test_cancel_at((uint32_t)k, mode == 1);
                 ray_t* got = ray_eval_str(cases[ci].q);
                 ray_pool_test_cancel_at(0, false);
@@ -585,6 +1524,7 @@ static test_result_t test_count_runs_cancel_at_dispatch(void) {
                 TEST_ASSERT_FMT(ok, "case %zu mode %d, cancel before dispatch %d: %lld, want %lld", ci, mode, k,
                                 v, (long long)cases[ci].want);
                 answered++;
+                if (mode == 0) { last = k; break; }
             }
         if (cancelled == 0 || answered == 0) ray_heap_test_scribble(false);
         TEST_ASSERT_FMT(cancelled > 0 && answered > 0, "case %zu: %d cancelled, %d answered", ci, cancelled, answered);
@@ -602,6 +1542,74 @@ static test_result_t test_count_runs_cancel_at_dispatch(void) {
  * blocks filled with garbage (ray_heap_test_scribble): each run is `cancel`
  * or the answer, never one built from unwritten buffers (a prefix over
  * garbage lengths overflows under UBSan).  The plain retry answers. */
+/* A key over one STR column of few distinct strings is evaluated once per
+ * distinct string (agg_route_stats().key_domain_evals, the counter the
+ * per-symbol route shares), whether it is the by: itself or a by-dict
+ * value beside a second computed key; a two-column expression, a table
+ * below the row gate, a near-unique column and a shadowed builtin take the
+ * row-wise key.  A derived STR key beside an I64 one with a count(distinct)
+ * output stays on the DAG grouping (the indexed route, its row map probed
+ * through the composite key) instead of the eval-level grouping over boxed
+ * LIST cells, which records no route. */
+static test_result_t test_derived_key_per_str_value_route(void) {
+    static const char* const setup =
+        "(set i (til 100000)) "
+        "(set s (at [\"utf-8\" \"UTF-8\" \" koi8-r\" \"\" \"windows-1252 \" \"x-mac-cyrillic\"] (% (* i 5) 6))) "
+        "(set v (% (* i 31) 977)) "
+        "(set T (table [s v] (list s v))) "
+        "(set T3 (take T 3000)) "
+        "(set TU (table [s v] (list (concat \"u\" (as 'STR i)) v))) "
+        /* a near-unique column of 400000 rows: a where: keeping a fifth of
+         * them selects 80000 unique values, more than the probe reads */
+        "(set j (til 400000)) "
+        "(set TU2 (table [s v] (list (concat \"u\" (as 'STR j)) (% j 5))))";
+    ray_t* r = ray_eval_str(setup);
+    TEST_ASSERT_NOT_NULL(r); TEST_ASSERT_FALSE(RAY_IS_ERR(r)); ray_release(r);
+    /* `text`: a by-dict's STR key over the distinct values is kept as
+     * positions of a text domain while the query groups (key_text_syms) and
+     * takes the dense route; a lone by: expression, a key with "" among its
+     * values (T's where: drops those rows) and a row-wise key stay STR on
+     * the indexed route. */
+    const struct { const char* q; uint64_t evals; uint64_t indexed; uint64_t text; } cases[] = {
+        { "(select {from: T by: (upper (trim s)) c: (count v)})", 1, 1, 0 },
+        { "(select {from: T by: {k: (upper (trim s))} c: (count v) where: (!= s \"\")})", 1, 0, 1 },
+        { "(select {from: T by: {k: (upper (trim s)) m: (% v 2)} c: (count v)})", 1, 1, 0 },
+        { "(select {from: T by: {k: (upper (trim s)) m: (% v 2)} c: (count v) u: (count (distinct v)) where: (!= s \"\")})", 1, 0, 1 },
+        /* a selection within the probe's 65536 rows: per value whatever the
+         * distinct share (TU: ~4000 unique values); a sparse but large
+         * near-unique selection (TU2: 80000 unique values) keeps the row key */
+        { "(select {from: T by: (upper (trim s)) c: (count v) where: (< v 40)})", 1, 1, 0 },
+        { "(select {from: TU by: (upper (trim s)) c: (count v) where: (< v 40)})", 1, 1, 0 },
+        { "(select {from: TU2 by: (upper (trim s)) c: (count v) where: (== v 0)})", 0, 1, 0 },
+        { "(select {from: T by: (if (> v 3) (upper s) s) c: (count v)})", 0, 1, 0 },
+        { "(select {from: T3 by: (upper (trim s)) c: (count v)})", 0, 1, 0 },
+        { "(select {from: TU by: (upper (trim s)) c: (count v)})", 0, 1, 0 },
+    };
+    for (size_t c = 0; c < sizeof(cases)/sizeof(cases[0]); c++) {
+        agg_route_reset();
+        ray_t* out = ray_eval_str(cases[c].q);
+        TEST_ASSERT_NOT_NULL(out); TEST_ASSERT_FALSE(RAY_IS_ERR(out));
+        ray_release(out);
+        agg_route_stats_t st = agg_route_stats();
+        TEST_ASSERT_FMT(st.key_domain_evals == cases[c].evals, "%s: %llu per-value evaluations",
+                        cases[c].q, (unsigned long long)st.key_domain_evals);
+        TEST_ASSERT_FMT(st.routes[AGG_ROUTE_V2_INDEXED] == cases[c].indexed, "%s: indexed route %llu",
+                        cases[c].q, (unsigned long long)st.routes[AGG_ROUTE_V2_INDEXED]);
+        TEST_ASSERT_FMT(st.key_text_syms == cases[c].text, "%s: %llu text keys",
+                        cases[c].q, (unsigned long long)st.key_text_syms);
+        TEST_ASSERT_FMT(st.routes[AGG_ROUTE_V2_DENSE] == cases[c].text, "%s: dense route %llu",
+                        cases[c].q, (unsigned long long)st.routes[AGG_ROUTE_V2_DENSE]);
+    }
+    /* A user lambda shadowing `trim` is what the compiled key would call. */
+    r = ray_eval_str("(set trim (fn [x] x))");
+    TEST_ASSERT_NOT_NULL(r); TEST_ASSERT_FALSE(RAY_IS_ERR(r)); ray_release(r);
+    agg_route_reset();
+    r = ray_eval_str("(select {from: T by: (upper (trim s)) c: (count v)})");
+    TEST_ASSERT_NOT_NULL(r); TEST_ASSERT_FALSE(RAY_IS_ERR(r)); ray_release(r);
+    TEST_ASSERT_EQ_I(agg_route_stats().key_domain_evals, 0);
+    PASS();
+}
+
 static test_result_t test_derived_key_cancel_at_dispatch(void) {
     ray_pool_destroy();
     TEST_ASSERT_EQ_I(ray_pool_init_total(4), RAY_OK);
@@ -773,7 +1781,7 @@ static test_result_t test_group_routes_and_bool_outputs(void) {
     TEST_ASSERT_NOT_NULL(setup); TEST_ASSERT_FALSE(RAY_IS_ERR(setup)); ray_release(setup);
     const char* queries[] = {
         "(select {from:traffic_t by:k s:(min v)})",
-        "(select {from:traffic_t by:k s:(min v) where:(> v 100)})"
+        "(select {from:traffic_t by:k s:(min v) where:(> v 00:00:00.100)})"
     };
     for (int selected = 0; selected < 2; selected++) {
         agg_route_reset(); r = ray_eval_str(queries[selected]);
@@ -840,6 +1848,45 @@ static test_result_t test_narrow_extrema_limits(void) {
  * A frequent null key stresses contention/skew; one live key has no valid
  * aggregate values. Native widths, mixed COUNT, binary inputs, and repeated
  * scratch reuse all pass through the common output stage. */
+/* The group order of a dense grouping does not depend on the core count
+ * (#1154): partitioned across workers, it is the order one slab gives. */
+static test_result_t test_dense_partition_order(void) {
+    ray_t* setup = ray_eval_str("(set order_i (til 1000000)) (set order_g (% (* order_i 17) 80000)) "
+        "(set order_t (table [k b v] (list (as 'I32 (+ (* order_g 2) (div order_g 4))) (< order_g 3) (as 'TIME order_g))))");
+    TEST_ASSERT_NOT_NULL(setup); TEST_ASSERT_FALSE(RAY_IS_ERR(setup)); ray_release(setup);
+    const char* queries[] = {
+        "(select {from:order_t by:k s:(min v)})",
+        "(select {from:order_t by:{b:b k:k} s:(min v)})",
+        "(select {from:order_t by:{b:b k:k} s:(min v) where:(> v 00:00:00.100)})",
+    };
+    for (size_t q = 0; q < sizeof(queries) / sizeof(queries[0]); q++) {
+        ray_t* first = NULL;
+        /* 8 workers split into 32 partitions, 20 into 128 */
+        const uint32_t pools[] = {1, 8, 20};
+        for (size_t p = 0; p < 3; p++) {
+            ray_pool_destroy();
+            TEST_ASSERT_EQ_I(ray_pool_init_total(pools[p]), RAY_OK);
+            agg_route_reset();
+            ray_t* r = ray_eval_str(queries[q]);
+            TEST_ASSERT_NOT_NULL(r); TEST_ASSERT_FALSE(RAY_IS_ERR(r));
+            if (pools[p] > 1)
+                TEST_ASSERT_EQ_I(agg_route_stats().dense_strategy, AGG_DENSE_PARTITIONED);
+            if (!first) { first = r; continue; }
+            TEST_ASSERT_EQ_I(ray_table_nrows(r), ray_table_nrows(first));
+            for (int64_t c = 0; c < ray_table_ncols(r); c++) {
+                ray_t* a = ray_table_get_col_idx(first, c);
+                ray_t* b = ray_table_get_col_idx(r, c);
+                TEST_ASSERT_EQ_I(a->type, b->type);
+                TEST_ASSERT_FMT(memcmp(ray_data(a), ray_data(b), (size_t)a->len * col_esz(a)) == 0,
+                                "%s: column %lld differs between 1 and %u workers", queries[q], (long long)c, pools[p]);
+            }
+            ray_release(r);
+        }
+        ray_release(first);
+    }
+    PASS();
+}
+
 static test_result_t test_dense_strategies(void) {
     ray_pool_destroy();
     TEST_ASSERT_EQ_I(ray_pool_init_total(4), RAY_OK);
@@ -926,9 +1973,11 @@ static test_result_t test_dense_strategies(void) {
                     } else {
                         for (int a = 0; a < 2; a++) {
                             ray_t* col = ray_table_get_col_idx(out, a + 1);
-                            TEST_ASSERT_EQ_I(col->type, type == RAY_F32 ? RAY_F64 : type);
+                            TEST_ASSERT_EQ_I(col->type, type);
                             if (floating) {
-                                double got = ((double*)ray_data(col))[row];
+                                double got = type == RAY_F32
+                                    ? ((float*)ray_data(col))[row]
+                                    : ((double*)ray_data(col))[row];
                                 TEST_ASSERT_TRUE(mn[index] == INT64_MAX ? isnan(got) : got == (a ? mx[index] : mn[index]));
                                 continue;
                             }
@@ -1286,6 +2335,21 @@ static test_result_t test_dense_wide_after_worker_budget(void) {
     PASS();
 }
 
+/* #1461: the same, after a wider pool whose workers each mapped pools of
+ * their own.  Those workers' heaps go idle when the pool is rebuilt, and
+ * their empty pools must leave the anonymous watermark's count with them, or
+ * the room this test measures from would carry what ran before it. */
+static test_result_t test_dense_wide_after_wide_pool(void) {
+    ray_pool_destroy();
+    TEST_ASSERT_EQ_I(ray_pool_init_total(28), RAY_OK);
+    ray_t* r = ray_eval_str("(set wwp_t (table [k v] (list (% (* (til 16000000) 7919) 12000017) (til 16000000))))"
+                            "(count (select {c: (count v) s: (sum v) from: wwp_t by: k}))");
+    TEST_ASSERT_NOT_NULL(r); TEST_ASSERT_FALSE(RAY_IS_ERR(r)); ray_release(r);
+    r = ray_eval_str("(set wwp_t 0)");
+    TEST_ASSERT_NOT_NULL(r); TEST_ASSERT_FALSE(RAY_IS_ERR(r)); ray_release(r);
+    return test_dense_wide_after_worker_budget();
+}
+
 /* The same ordering under a where filter: the plan within the row count whose
  * per-worker slabs do not fit is promoted to the one shared slab, which
  * counts the selected rows only. */
@@ -1450,7 +2514,7 @@ static test_result_t test_timespan_rank_admission(void) {
     PASS();
 }
 
-/* Native F64 nanoseconds, NULL publication, empty groups, explicit reversed
+/* Median and quantile as durations, NULL publication, empty groups, explicit reversed
  * row indices and an actual offset SLICE (not merely a negative TAKE). */
 static test_result_t test_timespan_rank_slice(void) {
     ray_t* parent = ray_eval_str("(as 'TIMESPAN [123 0Nl 1 2 0Nl -4 -1 0Nl 0Nl 456])");
@@ -1468,10 +2532,12 @@ static test_result_t test_timespan_rank_slice(void) {
                 ? ray_quantile_per_group_buf(slice, indexed ? reversed : identity, offsets, counts, 4, 0.25)
                 : ray_median_per_group_buf(slice, indexed ? reversed : identity, offsets, counts, 4);
             TEST_ASSERT_FMT(out && !RAY_IS_ERR(out), "duration rank slice result");
-            TEST_ASSERT_EQ_I(out->type, RAY_F64);
+            /* a median or quantile of durations is a duration, rounded half
+             * away from zero (1.25 -> 1, 1.5 -> 2, -2.5 and -3.25 -> -3) */
+            TEST_ASSERT_EQ_I(out->type, RAY_TIMESPAN);
             TEST_ASSERT_EQ_I(out->len, 4);
-            TEST_ASSERT_EQ_F(((double*)ray_data(out))[0], quantile ? 1.25 : 1.5, 0.0);
-            TEST_ASSERT_EQ_F(((double*)ray_data(out))[1], quantile ? -3.25 : -2.5, 0.0);
+            TEST_ASSERT_EQ_I(((int64_t*)ray_data(out))[0], quantile ? 1 : 2);
+            TEST_ASSERT_EQ_I(((int64_t*)ray_data(out))[1], -3);
             TEST_ASSERT_TRUE(out->attrs & RAY_ATTR_HAS_NULLS);
             TEST_ASSERT_TRUE(ray_vec_is_null(out, 2));
             TEST_ASSERT_TRUE(ray_vec_is_null(out, 3));
@@ -1616,7 +2682,7 @@ static test_result_t test_native_binary_output(void) {
 
 static test_result_t test_nullable_differential(void) {
     const char* types[] = {"I16", "I32", "I64", "F32", "F64", "DATE", "TIME", "TIMESTAMP", "SYM", "STR"};
-    const char* operations[] = {"sum v", "min v", "max v", "avg v", "var v", "var_pop v", "stddev v", "stddev_pop v", "prod v", "first v", "last v", "med v", "mode v", "quantile v 0.25", "top v 2", "bot v 2"};
+    const char* operations[] = {"sum v", "min v", "max v", "avg v", "var v", "var_pop v", "stddev v", "dev_pop v", "prod v", "first v", "last v", "med v", "mode v", "quantile v 0.25", "top v 2", "bot v 2"};
     for (size_t t = 0; t < sizeof(types)/sizeof(types[0]); t++) {
         char source[512];
         if (t < 8) {
@@ -1722,7 +2788,7 @@ static test_result_t test_wide_key_routes(void) {
     ray_t* out = ray_eval_str("(select {from:(table [k a b] (list [0 0 1 1] (as 'TIME [1 2 3 4]) (as 'TIME [5 7 10 12]))) by:k s:(sum (- b a))})");
     TEST_ASSERT_NOT_NULL(out); TEST_ASSERT_FALSE(RAY_IS_ERR(out));
     TEST_ASSERT_EQ_I(agg_route_stats().routes[AGG_ROUTE_V2_SERIAL_DENSE], 1);
-    TEST_ASSERT_EQ_I(ray_table_get_col_idx(out, 1)->type, RAY_TIME);
+    TEST_ASSERT_EQ_I(ray_table_get_col_idx(out, 1)->type, RAY_TIMESPAN);
     ray_release(out);
     PASS();
 }
@@ -1830,6 +2896,61 @@ static test_result_t test_count_distinct_typed_routes(void) {
             TEST_ASSERT_TRUE(firsts[i] > previous); previous = firsts[i];
         }
         ray_release(result); ray_release(k); ray_release(v);
+    }
+    PASS();
+}
+
+/* Pairs that repeat on neighbouring rows (runs of 4, as in a column
+ * clustered by its key) but never at distant ones: the sample sees the runs
+ * and preaggregates; all-distinct pairs do not.  Counts and first rows are
+ * exact either way. */
+static test_result_t test_count_distinct_adjacent_runs(void) {
+    ray_pool_destroy(); TEST_ASSERT_EQ_I(ray_pool_init_total(2), RAY_OK);
+    const int64_t n = 262144, nk = 1024;
+    for (int runs = 0; runs < 2; runs++) {
+        ray_t* k = ray_vec_new(RAY_I64, n);
+        ray_t* v = ray_vec_new(RAY_I64, n);
+        TEST_ASSERT_NOT_NULL(k); TEST_ASSERT_NOT_NULL(v);
+        k->len = v->len = n;
+        for (int64_t i = 0; i < n; i++) {
+            int64_t g = runs ? i / 4 : i;
+            ((int64_t*)ray_data(k))[i] = g % nk;
+            ((int64_t*)ray_data(v))[i] = g;
+        }
+        uint64_t before = ray_cd_test_preaggregated();
+        ray_t* result = ray_cd_fused(k, v, n);
+        TEST_ASSERT_FMT(result && !RAY_IS_ERR(result), "count-distinct declined, runs %d", runs);
+        TEST_ASSERT_EQ_I(ray_cd_test_preaggregated() - before, (uint64_t)runs);
+        TEST_ASSERT_EQ_I(ray_table_nrows(result), nk);
+        int64_t* keys = ray_data(ray_table_get_col_idx(result, 0));
+        int64_t* counts = ray_data(ray_table_get_col_idx(result, 1));
+        int64_t* firsts = ray_data(ray_table_get_col_idx(result, 2));
+        for (int64_t i = 0; i < nk; i++) {
+            TEST_ASSERT_EQ_I(keys[i], i);
+            TEST_ASSERT_EQ_I(counts[i], (runs ? n / 4 : n) / nk);
+            TEST_ASSERT_EQ_I(firsts[i], runs ? 4 * i : i);
+        }
+        ray_release(result); ray_release(k); ray_release(v);
+    }
+    PASS();
+}
+
+/* The repetition sample reads each sampled row and the next, and takes its
+ * 1024 samples from equal shards of rows [0, nrows - 1): every sample leaves
+ * a next row inside the column.  A step of nrows / 1024 breaks that for the
+ * last shard (its jitter can reach row nrows - 1 when nrows = 1024 * step;
+ * with the fixed hash that needs step to divide ray_hash_i64(1023) + 1, a
+ * number no column here reaches, so the shard bound is what is pinned:
+ * the last sample lies inside the first 1024 * ((nrows - 1) / 1024) rows). */
+static test_result_t test_cd_sample_rows_in_bounds(void) {
+    for (int64_t n = 1025; n <= 1024 * 8192; n += (n < 70000) ? 1 : 1024) {
+        int64_t m = (n < 70000) ? n : n - n % 1024;
+        int64_t bound = 1024 * ((m - 1) / 1024);
+        for (int i = 1023; i >= 1022; i--) {
+            int64_t r = ray_cd_test_sample_row(m, i);
+            TEST_ASSERT_FMT(r >= 0 && r + 1 < m && r < bound,
+                            "nrows %lld sample %d row %lld", (long long)m, i, (long long)r);
+        }
     }
     PASS();
 }
@@ -2624,24 +3745,42 @@ static test_result_t test_dense_native_topn(void) {
         "(set dt_i (til 1000000)) "
         "(set dt_t (table [k v] (list (as 'I32 (% (* dt_i 7919) 50000)) (% dt_i 13))))");
     TEST_ASSERT_NOT_NULL(setup); TEST_ASSERT_FALSE(RAY_IS_ERR(setup)); ray_release(setup);
-    agg_route_reset();
-    ray_t* r = ray_eval_str("(select {from:dt_t by:k s:(sum v) c:(count v) desc:s take:5})");
-    TEST_ASSERT_NOT_NULL(r); TEST_ASSERT_FALSE(RAY_IS_ERR(r));
-    agg_route_stats_t stats = agg_route_stats();
-    TEST_ASSERT_EQ_I(stats.routes[AGG_ROUTE_V2_DENSE], 1);
-    TEST_ASSERT_EQ_I(stats.routes[AGG_ROUTE_LEGACY], 0);
-    TEST_ASSERT_TRUE(stats.topn_native);
     /* 50k groups sit below the parallel threshold (one selection task): the
-     * native selection must still cut the group set down to N plus ties —
-     * here every group whose sum equals the maximum (126), 3,846 of 50,000. */
-    TEST_ASSERT_EQ_I(stats.topn_kept, 3846);
-    TEST_ASSERT_EQ_I(ray_table_nrows(r), 5);
-    ray_t* check = ray_eval_str(
-        "(all (== (at (select {from:dt_t by:k s:(sum v) c:(count v) desc:s take:5}) 's) "
-        "(take (at (xdesc (select {from:dt_t by:k s:(sum v)}) 's) 's) 5)))");
-    TEST_ASSERT_NOT_NULL(check); TEST_ASSERT_FALSE(RAY_IS_ERR(check));
-    TEST_ASSERT_EQ_I(check->i64, 1);
-    ray_release(check); ray_release(r);
+     * native selection must still cut the group set down — every group
+     * whose sum equals the maximum (126) ties, 3,846 of 50,000.  A
+     * partitioned slab keeps the N of them the stable sort takes (in key-slot
+     * order, its unfiltered order); the other strategies keep every tie and
+     * leave the cut to the sort.  The strategy follows the worker count and
+     * the cache size, so each pool size checks the count of the strategy it
+     * took, and the answer is the full sort's first five, row for row. */
+    static const uint32_t pools[] = { 1, 2, 4, 28 };
+    for (size_t p = 0; p < sizeof pools / sizeof pools[0]; p++) {
+        ray_pool_destroy();
+        TEST_ASSERT_EQ_I(ray_pool_init_total(pools[p]), RAY_OK);
+        agg_route_reset();
+        ray_t* r = ray_eval_str("(select {from:dt_t by:k s:(sum v) c:(count v) desc:s take:5})");
+        TEST_ASSERT_NOT_NULL(r); TEST_ASSERT_FALSE(RAY_IS_ERR(r));
+        agg_route_stats_t stats = agg_route_stats();
+        TEST_ASSERT_EQ_I(stats.routes[AGG_ROUTE_V2_DENSE], 1);
+        TEST_ASSERT_EQ_I(stats.routes[AGG_ROUTE_LEGACY], 0);
+        TEST_ASSERT_TRUE(stats.topn_native);
+        bool part = stats.dense_strategy == AGG_DENSE_PARTITIONED;
+        TEST_ASSERT_FMT(stats.topn_kept == (part ? 5u : 3846u), "%u workers, strategy %d: %llu kept",
+                        pools[p], (int)stats.dense_strategy, (unsigned long long)stats.topn_kept);
+        TEST_ASSERT_EQ_I(ray_table_nrows(r), 5);
+        ray_t* full = ray_eval_str("(take (select {from:dt_t by:k s:(sum v) c:(count v) desc:s}) 5)");
+        TEST_ASSERT_NOT_NULL(full); TEST_ASSERT_FALSE(RAY_IS_ERR(full));
+        ray_t* fr = ray_fmt(r, 0);
+        ray_t* ff = ray_fmt(full, 0);
+        bool same = fr && ff && ray_str_len(fr) == ray_str_len(ff) &&
+                    memcmp(ray_str_ptr(fr), ray_str_ptr(ff), ray_str_len(fr)) == 0;
+        if (fr) ray_release(fr);
+        if (ff) ray_release(ff);
+        ray_release(full); ray_release(r);
+        TEST_ASSERT_FMT(same, "%u workers: not the full sort's first five", pools[p]);
+    }
+    ray_t* r;
+    ray_t* check;
     /* the asc direction on the count keeps the smallest groups */
     agg_route_reset();
     r = ray_eval_str("(select {from:dt_t by:k c:(count v) asc:c take:3})");
@@ -2997,6 +4136,111 @@ static test_result_t test_first_n_take(void) {
     PASS();
 }
 
+/* Unordered take: N under a where: (#736).  The HEAD(GROUP) arm hands the
+ * group the lazy selection, as OP_GROUP does, so the first-N pre-pass reads
+ * the selected rows in place instead of a copy of every column of the
+ * table.  A where: that keeps at least half of the first rows is not run
+ * over the table at all (#1695): the pre-pass tests it at the rows it
+ * reads, and no selection is built.  Each answer equals the unfused form
+ * (the where: materialized first, then grouped) and the full aggregation. */
+static test_result_t test_first_n_take_where(void) {
+    ray_pool_destroy();
+    TEST_ASSERT_EQ_I(ray_pool_init_total(8), RAY_OK);
+    ray_t* setup = ray_eval_str(
+        "(set fw_i (til 300000)) "
+        "(set fw_t (table [i u s y v f p q r] (list fw_i (% (* fw_i 7919) 50000) "
+        "(as 'SYM (as 'STR (% fw_i 5))) (as 'SYM (as 'STR (% (* fw_i 7919) 50000))) "
+        "(at (concat [0N] (til 1000)) (% fw_i 1001)) (* 0.5 (as 'F64 fw_i)) "
+        "(% fw_i 7) (% fw_i 11) (% fw_i 13))))");
+    TEST_ASSERT_NOT_NULL(setup); TEST_ASSERT_FALSE(RAY_IS_ERR(setup)); ray_release(setup);
+    /* query, its where: alone, the unfused query over fw_w, first-N runs
+     * that read the selection in place */
+    static const struct { const char* q; const char* w; const char* u; uint64_t fn, sel; } shapes[] = {
+        { "(select {from:fw_t where:(> v 500) by:[u s] c:(count u) sv:(sum v) take:10})",
+          "(> v 500)", "(select {from:fw_w by:[u s] c:(count u) sv:(sum v) take:10})", 1, 1 },
+        /* keeps 4 rows of 7: tested at the pre-pass's rows (#1695) */
+        { "(select {from:fw_t where:(> p 2) by:y c:(count i) mx:(max v) take:10})",
+          "(> p 2)", "(select {from:fw_w by:y c:(count i) mx:(max v) take:10})", 1, 0 },
+        /* a where: on the key itself, which keeps nearly every row */
+        { "(select {from:fw_t where:(!= u 0) by:u c:(count i) take:10})",
+          "(!= u 0)", "(select {from:fw_w by:u c:(count i) take:10})", 1, 0 },
+        { "(select {from:fw_t where:(!= y '7919) by:y c:(count i) take:25})",
+          "(!= y '7919)", "(select {from:fw_w by:y c:(count i) take:25})", 1, 0 },
+        /* a sparse where: (70k of 300k rows, contiguous) under an
+         * expression input gathers only the columns the group reads; the
+         * first-N pre-pass then runs over the gathered rows, no selection
+         * (the deferred where: of #1695 declines this group: it runs the
+         * where: as before) */
+        { "(select {from:fw_t where:(< i 70000) by:u c:(count i) sv:(sum (* v 2)) take:10})",
+          "(< i 70000)", "(select {from:fw_w by:u c:(count i) sv:(sum (* v 2)) take:10})", 1, 0 },
+        /* keyless, some rows kept: the group reads the selection itself */
+        { "(select {from:fw_t where:(> v 500) c:(count i) sv:(sum v) take:10})",
+          "(> v 500)", "(select {from:fw_w c:(count i) sv:(sum v) take:10})", 0, 0 },
+    };
+    for (size_t q = 0; q < sizeof(shapes) / sizeof(shapes[0]); q++) {
+        char buf[256];
+        snprintf(buf, sizeof(buf), "(set fw_w (select {from:fw_t where:%s}))", shapes[q].w);
+        ray_t* w = ray_eval_str(buf);
+        TEST_ASSERT_FMT(w && !RAY_IS_ERR(w), "%s: where: alone failed", shapes[q].w);
+        ray_release(w);
+        ray_t* unfused = ray_eval_str(shapes[q].u);
+        ray_agg_first_n = false;
+        ray_t* full = ray_eval_str(shapes[q].q);
+        ray_agg_first_n = true;
+        agg_route_reset();
+        ray_t* got = ray_eval_str(shapes[q].q);
+        agg_route_stats_t st = agg_route_stats();
+        TEST_ASSERT_FMT(unfused && !RAY_IS_ERR(unfused) && full && !RAY_IS_ERR(full) &&
+                        got && !RAY_IS_ERR(got), "%s: error", shapes[q].q);
+        TEST_ASSERT_FMT(st.first_n == shapes[q].fn, "%s: first-N ran %d times, expected %d",
+                        shapes[q].q, (int)st.first_n, (int)shapes[q].fn);
+        TEST_ASSERT_FMT(st.first_n_sel == shapes[q].sel,
+                        "%s: first-N read the selection %d times, expected %d",
+                        shapes[q].q, (int)st.first_n_sel, (int)shapes[q].sel);
+        TEST_ASSERT_FMT(first_n_same_table(unfused, got), "%s: differs from the unfused form",
+                        shapes[q].q);
+        TEST_ASSERT_FMT(first_n_same_table(full, got), "%s: differs from the full aggregation",
+                        shapes[q].q);
+        ray_release(unfused); ray_release(full); ray_release(got);
+    }
+    /* a keyless no-match where: still answers one row of zero (#679), with
+     * a plain, an expression and an order-dependent input */
+    static const char* nones[] = {
+        "(select {from:fw_t where:(> v 5000) c:(count i) take:10})",
+        "(select {from:fw_t where:(> v 5000) c:(count i) sv:(sum (* v 2)) take:10})",
+        "(select {from:fw_t where:(> v 5000) c:(count i) sv:(sum (* v 2))})",
+        "(select {from:fw_t where:(> v 5000) c:(count i) sv:(sum (deltas v)) take:10})",
+    };
+    for (size_t q = 0; q < sizeof(nones) / sizeof(nones[0]); q++) {
+        ray_t* none = ray_eval_str(nones[q]);
+        TEST_ASSERT_FMT(none && !RAY_IS_ERR(none) && none->type == RAY_TABLE, "%s: error", nones[q]);
+        TEST_ASSERT_FMT(ray_table_nrows(none) == 1, "%s: %d rows", nones[q], (int)ray_table_nrows(none));
+        for (int64_t c = 0; c < ray_table_ncols(none); c++)
+            TEST_ASSERT_FMT(((const int64_t*)ray_data(ray_table_get_col_idx(none, c)))[0] == 0,
+                            "%s: column %d not zero", nones[q], (int)c);
+        ray_release(none);
+    }
+    /* a vector constant under an aggregate stands for a column of the whole
+     * table: the group keeps the selection, and the answer equals the same
+     * sum over that column stored in the table */
+    setup = ray_eval_str("(set fw_x (table [u v x] (list (at fw_t 'u) (at fw_t 'v) (+ (at fw_t 'v) fw_i))))");
+    TEST_ASSERT_NOT_NULL(setup); TEST_ASSERT_FALSE(RAY_IS_ERR(setup)); ray_release(setup);
+    static const char* vecs[][2] = {
+        { "(select {from:fw_t where:(> v 500) by:u c:(sum (+ v fw_i)) take:10})",
+          "(select {from:fw_x where:(> v 500) by:u c:(sum x) take:10})" },
+        { "(select {from:fw_t where:(< v 100) by:u c:(sum (+ v fw_i)) take:10})",
+          "(select {from:fw_x where:(< v 100) by:u c:(sum x) take:10})" },
+    };
+    for (size_t q = 0; q < sizeof(vecs) / sizeof(vecs[0]); q++) {
+        ray_t* got = ray_eval_str(vecs[q][0]);
+        ray_t* want = ray_eval_str(vecs[q][1]);
+        TEST_ASSERT_FMT(first_n_same_table(want, got), "%s: differs from the stored column", vecs[q][0]);
+        ray_release(got); ray_release(want);
+    }
+    ray_release(ray_eval_str("(set fw_t 0) (set fw_w 0) (set fw_x 0) (set fw_i 0)"));
+    PASS();
+}
+
 /* A per-process directory name for the stores the wave test writes. */
 #if !defined(_WIN32)
 #include <unistd.h>
@@ -3016,6 +4260,397 @@ static int wave_open_fds(void) {
     return n;
 }
 #endif
+
+/* first_n_same_table, but F64 cells within a relative 1e-9: a parallel
+ * float sum may round its last bit differently from run to run. */
+static bool od_same_table(ray_t* a, ray_t* b) {
+    if (first_n_same_table(a, b)) return true;
+    if (!a || !b || RAY_IS_ERR(a) || RAY_IS_ERR(b)) return false;
+    if (a->type != RAY_TABLE || b->type != RAY_TABLE) return false;
+    int64_t nc = ray_table_ncols(a), nr = ray_table_nrows(a);
+    if (nc != ray_table_ncols(b) || nr != ray_table_nrows(b)) return false;
+    for (int64_t c = 0; c < nc; c++) {
+        ray_t* x = ray_table_get_col_idx(a, c);
+        ray_t* y = ray_table_get_col_idx(b, c);
+        if (!x || !y || x->type != y->type || x->len != y->len) return false;
+        if (x->type != RAY_F64) {
+            if (memcmp(ray_data(x), ray_data(y), (size_t)nr * col_esz(x)) != 0) return false;
+            continue;
+        }
+        const double* xv = (const double*)ray_data(x);
+        const double* yv = (const double*)ray_data(y);
+        for (int64_t r = 0; r < nr; r++) {
+            if (isnan(xv[r]) && isnan(yv[r])) continue;
+            if (!(fabs(xv[r] - yv[r]) <= 1e-9 * fmax(1.0, fabs(xv[r])))) return false;
+        }
+    }
+    return true;
+}
+
+/* A group input that reads other rows than its own (a running, moving or
+ * shift function) runs over the whole table, rows the where: drops
+ * included, and the group keeps the selected rows of it (#916; the docs'
+ * running functions under where:).  An unordered take must not change
+ * that: dev compacted the table first under a take, so `(max (sums i))`
+ * by k answered [21 30] with take: 2 and [36 45] without.  Every function,
+ * keyed and keyless, with and without a take, small and over the first-N
+ * threshold, against the same function stored as a column of the whole
+ * table first. */
+/* Every row of the keyed take `got` (keys in column 0, the aggregate in
+ * column 1) is the row of the same key in `all`, F64 within a relative
+ * 1e-9.  Which N groups a take keeps over such an input is not checked:
+ * it keeps the first N in key order, not in first-seen order, on dev too. */
+static bool od_take_rows_in(ray_t* got, ray_t* all, int64_t n) {
+    if (!got || !all || RAY_IS_ERR(got) || RAY_IS_ERR(all)) return false;
+    if (got->type != RAY_TABLE || all->type != RAY_TABLE || ray_table_nrows(got) != n) return false;
+    ray_t* gk = ray_table_get_col_idx(got, 0);
+    ray_t* gs = ray_table_get_col_idx(got, 1);
+    ray_t* ak = ray_table_get_col_idx(all, 0);
+    ray_t* as = ray_table_get_col_idx(all, 1);
+    if (gk->type != RAY_I64 || ak->type != RAY_I64 || gs->type != as->type ||
+        (gs->type != RAY_I64 && gs->type != RAY_F64)) return false;
+    for (int64_t r = 0; r < n; r++) {
+        int64_t k = ((const int64_t*)ray_data(gk))[r], j = 0;
+        while (j < ak->len && ((const int64_t*)ray_data(ak))[j] != k) j++;
+        if (j == ak->len) return false;
+        if (gs->type == RAY_I64) {
+            if (((const int64_t*)ray_data(gs))[r] != ((const int64_t*)ray_data(as))[j]) return false;
+        } else {
+            double x = ((const double*)ray_data(gs))[r], y = ((const double*)ray_data(as))[j];
+            if (!(isnan(x) && isnan(y)) && !(fabs(x - y) <= 1e-9 * fmax(1.0, fabs(x)))) return false;
+        }
+    }
+    return true;
+}
+
+static test_result_t test_group_where_order_dependent(void) {
+    ray_pool_destroy();
+    TEST_ASSERT_EQ_I(ray_pool_init_total(8), RAY_OK);
+    ray_t* setup = ray_eval_str(
+        "(set od_s (table [k i] (list [0 1 0 1 0 1 0 1 0 1] (til 10)))) "
+        "(set od_n (til 200000)) "
+        "(set od_b (table [k i] (list (% (* od_n 7919) 40) (+ 1 (% od_n 997)))))");
+    TEST_ASSERT_NOT_NULL(setup); TEST_ASSERT_FALSE(RAY_IS_ERR(setup)); ray_release(setup);
+    /* aggregate, the function it reads */
+    static const char* aggs[][2] = {
+        { "max", "(sums i)" }, { "sum", "(deltas i)" }, { "sum", "(mavg 2 i)" },
+        { "sum", "(msum 2 i)" }, { "sum", "(ratios i)" }, { "sum", "(mmin 2 i)" },
+        { "sum", "(mcount 2 i)" }, { "sum", "(mdev 2 i)" }, { "sum", "(* (sums i) 2)" },
+    };
+    static const char* tabs[][2] = {
+        { "od_s", "(> i 5)" },
+        { "od_b", "(> i 600)" },                 /* scattered, 40% */
+        { "od_b", "(< (% i 10) 2)" },            /* scattered, sparse */
+    };
+    /* keyed take, keyed (in key order), keyless take, keyless */
+    static const char* forms[] = {
+        "(select {from:%s where:%s by:k s:(%s %s) take:5})",
+        "(xasc (select {from:%s where:%s by:k s:(%s %s)}) 'k)",
+        "(select {from:%s where:%s s:(%s %s) take:1})",
+        "(select {from:%s where:%s s:(%s %s)})",
+    };
+    for (size_t t = 0; t < sizeof(tabs) / sizeof(tabs[0]); t++) {
+        for (size_t a = 0; a < sizeof(aggs) / sizeof(aggs[0]); a++) {
+            char buf[256];
+            snprintf(buf, sizeof buf, "(set od_x (update {from:%s x:%s}))", tabs[t][0], aggs[a][1]);
+            ray_t* x = ray_eval_str(buf);
+            TEST_ASSERT_FMT(x && !RAY_IS_ERR(x), "%s: failed", buf);
+            ray_release(x);
+            for (size_t f = 0; f < sizeof(forms) / sizeof(forms[0]); f++) {
+                char q[512], u[512];
+                snprintf(q, sizeof q, forms[f], tabs[t][0], tabs[t][1], aggs[a][0], aggs[a][1]);
+                snprintf(u, sizeof u, forms[f], "od_x", tabs[t][1], aggs[a][0], "x");
+                /* the keyed take against the keyed select without one */
+                if (f == 0) snprintf(u, sizeof u, forms[1], "od_x", tabs[t][1], aggs[a][0], "x");
+                ray_t* got = ray_eval_str(q);
+                ray_t* want = ray_eval_str(u);
+                TEST_ASSERT_FMT(got && !RAY_IS_ERR(got) && want && !RAY_IS_ERR(want), "%s: error", q);
+                TEST_ASSERT_FMT(f == 0 ? od_take_rows_in(got, want, t == 0 ? 2 : 5) : od_same_table(want, got),
+                                "%s: differs from the whole-table column", q);
+                ray_release(got); ray_release(want);
+            }
+        }
+    }
+    /* the reported shape itself: the take keeps the answer of the select
+     * without one */
+    ray_t* r = ray_eval_str("(at (select {from:od_s where:(> i 5) by:k s:(max (sums i)) take:2}) 's)");
+    TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r) && r->type == RAY_I64 && r->len == 2);
+    TEST_ASSERT_EQ_I(((const int64_t*)ray_data(r))[0], 36);
+    TEST_ASSERT_EQ_I(((const int64_t*)ray_data(r))[1], 45);
+    ray_release(r);
+    ray_release(ray_eval_str("(set od_s 0) (set od_b 0) (set od_x 0) (set od_n 0)"));
+    PASS();
+}
+
+/* An unordered keyed take keeps the first N groups in first-seen order
+ * (pipeline.md) when a group input is a running function or holds a
+ * one-element vector constant too (#1234).  Both used to fall to the legacy
+ * path, which emits the groups in key order: a running function because the
+ * expression bridge could not name its columns, a `[2]` under a sparse
+ * where: because the bridge evaluated it over the uncompacted table.  Flat
+ * and parted, with and without a where:, at sizes that take the parallel
+ * routes.  The kept keys are the first N distinct keys of the materialized
+ * where:, and each kept group's value is the whole-table answer (#916): the
+ * same function stored as a column first, then grouped. */
+static test_result_t test_first_n_take_running_input(void) {
+    ray_pool_destroy();
+    TEST_ASSERT_EQ_I(ray_pool_init_total(8), RAY_OK);
+    char dir[96];
+    snprintf(dir, sizeof dir, "/tmp/rf_agg_fs_run_%lld", wave_pid());
+    (void)ray_test_rm_rf(dir);
+    char src[1024];
+    snprintf(src, sizeof src,
+        "(set fs_n (til 200000)) "
+        "(set fs_t (table [k h v i] (list (%% (* fs_n 7919) 40) (%% (* fs_n 7919) 60000) "
+        "(%% fs_n 27) (+ 1 (%% fs_n 997))))) "
+        "(.db.splayed.set \"%s/1/t/\" (take fs_t 100000)) "
+        "(.db.splayed.set \"%s/2/t/\" (take fs_t -100000)) "
+        "(set fs_p (.db.parted.get \"%s/\" 't))", dir, dir, dir);
+    ray_t* setup = ray_eval_str(src);
+    TEST_ASSERT_NOT_NULL(setup); TEST_ASSERT_FALSE(RAY_IS_ERR(setup)); ray_release(setup);
+    /* aggregate, the input it reads, and whether that input is an integer
+     * (the first-N pre-pass serves integer inputs; a float sum regroups) */
+    static const struct { const char* agg; const char* in; bool ints; } aggs[] = {
+        { "max", "(sums i)", true }, { "sum", "(deltas i)", true }, { "sum", "(mavg 2 i)", false },
+        { "sum", "(* v [2])", true }, { "max", "(+ i [7])", true },
+    };
+    /* where: ("" for none), and whether the selected rows reach the first-N
+     * pre-pass's parallel threshold */
+    static const struct { const char* w; bool fn; } wh[] = {
+        { "", true }, { " where:(> i 600)", true }, { " where:(== v 5)", false },
+        { " where:(> k 3)", true },
+    };
+    static const char* keys[] = { "k", "h" };
+    static const char* tabs[] = { "fs_t", "fs_p" };
+    for (size_t a = 0; a < sizeof(aggs) / sizeof(aggs[0]); a++) {
+        char buf[512];
+        snprintf(buf, sizeof buf, "(set fs_x (update {from:fs_t x:%s}))", aggs[a].in);
+        ray_t* x = ray_eval_str(buf);
+        TEST_ASSERT_FMT(x && !RAY_IS_ERR(x), "%s: failed", buf);
+        ray_release(x);
+        for (size_t w = 0; w < sizeof(wh) / sizeof(wh[0]); w++)
+        for (size_t k = 0; k < sizeof(keys) / sizeof(keys[0]); k++) {
+            /* first-seen keys of the materialized where: */
+            snprintf(buf, sizeof buf,
+                "(set fs_w (select {from:fs_t%s})) "
+                "(set fs_w (update {from:fs_w rid:(til (count fs_w))})) "
+                "(take (at (xasc (select {from:fs_w by:%s f:(min rid)}) 'f) '%s) 5)",
+                wh[w].w, keys[k], keys[k]);
+            ray_t* first = ray_eval_str(buf);
+            TEST_ASSERT_FMT(first && !RAY_IS_ERR(first) && first->type == RAY_I64 && first->len == 5,
+                            "%s: oracle failed", buf);
+            /* the whole-table answer of every group */
+            snprintf(buf, sizeof buf, "(select {from:fs_x%s by:%s s:(%s x)})",
+                     wh[w].w, keys[k], aggs[a].agg);
+            ray_t* all = ray_eval_str(buf);
+            TEST_ASSERT_FMT(all && !RAY_IS_ERR(all), "%s: whole-table select failed", buf);
+            for (size_t t = 0; t < sizeof(tabs) / sizeof(tabs[0]); t++) {
+                char q[512];
+                snprintf(q, sizeof q, "(select {from:%s%s by:%s s:(%s %s) take:5})",
+                         tabs[t], wh[w].w, keys[k], aggs[a].agg, aggs[a].in);
+                agg_route_reset();
+                ray_t* got = ray_eval_str(q);
+                agg_route_stats_t st = agg_route_stats();
+                TEST_ASSERT_FMT(got && !RAY_IS_ERR(got) && got->type == RAY_TABLE, "%s: error", q);
+                TEST_ASSERT_FMT(od_take_rows_in(got, all, 5), "%s: differs from the whole-table column", q);
+                const int64_t* gk = (const int64_t*)ray_data(ray_table_get_col_idx(got, 0));
+                for (int r = 0; r < 5; r++)
+                    TEST_ASSERT_FMT(gk[r] == ((const int64_t*)ray_data(first))[r],
+                                    "%s: group %d is %lld, first-seen is %lld", q, r,
+                                    (long long)gk[r], (long long)((const int64_t*)ray_data(first))[r]);
+                uint64_t v2 = 0;
+                for (int r = AGG_ROUTE_V2_SERIAL_DENSE; r < AGG_ROUTE_COUNT; r++) v2 += st.routes[r];
+                TEST_ASSERT_FMT(st.routes[AGG_ROUTE_LEGACY] == 0 && v2 > 0, "%s: legacy path ran", q);
+                /* 40 groups hold too large a share of the rows for the
+                 * pre-pass: the full run selects their first N itself */
+                bool fn = wh[w].fn && k == 1 && aggs[a].ints;
+                TEST_ASSERT_FMT(!fn || st.first_n == 1, "%s: first-N ran %d times, expected 1",
+                                q, (int)st.first_n);
+                ray_release(got);
+            }
+            ray_release(all);
+            ray_release(first);
+        }
+    }
+    /* An encoded column keeps the legacy path (the bridge would decode the
+     * table's columns whole); its answer is still the whole-table one. */
+    snprintf(src, sizeof src,
+        "(.db.splayed.set \"%s/c/\" fs_t \"%s/c.sym\" {compress: true}) "
+        "(set fs_c (.db.splayed.get \"%s/c/\" \"%s/c.sym\")) "
+        "(set fs_x (update {from:fs_t x:(sums i)}))", dir, dir, dir, dir);
+    setup = ray_eval_str(src);
+    TEST_ASSERT_TRUE(setup && !RAY_IS_ERR(setup)); ray_release(setup);
+    ray_t* all = ray_eval_str("(select {from:fs_x where:(> i 600) by:h s:(max x)})");
+    TEST_ASSERT_TRUE(all && !RAY_IS_ERR(all));
+    agg_route_reset();
+    ray_t* got = ray_eval_str("(select {from:fs_c where:(> i 600) by:h s:(max (sums i)) take:5})");
+    TEST_ASSERT_TRUE(got && !RAY_IS_ERR(got));
+    TEST_ASSERT_TRUE(agg_route_stats().routes[AGG_ROUTE_LEGACY] >= 1);
+    TEST_ASSERT_TRUE(od_take_rows_in(got, all, 5));
+    ray_release(got); ray_release(all);
+    ray_release(ray_eval_str("(set fs_t 0) (set fs_p 0) (set fs_c 0) (set fs_x 0) (set fs_w 0) (set fs_n 0)"));
+    (void)ray_test_rm_rf(dir);
+    PASS();
+}
+
+/* The expression bridge evaluates a non-row-local group input over the
+ * whole table with the where: selection cleared, so it may take only what
+ * the language runs over the whole table: running, moving and shift
+ * functions over row-local expressions (#916).  An aggregate is not one: on
+ * its own, in an inlined lambda, it sees the rows the where: keeps (#1234
+ * review: `(sum (f i))` with f = `(- x (first x))` answered [6 8]), and of
+ * those the group's, as written inline or in a helper the planner does not
+ * inline (#1452): [2 2], not the [2 4] of every kept row.
+ * An aggregate nested in a running function sees the whole table (select.md
+ * "Running functions under where:").  Small fixed answers, then the same
+ * shapes at 200K rows against the materialized where: (an aggregate on its
+ * own) or the function stored as a whole-table column (nested in a running
+ * function), keyed, with and without a take. */
+static test_result_t test_group_bridge_lambda_aggregate(void) {
+    ray_pool_destroy();
+    TEST_ASSERT_EQ_I(ray_pool_init_total(8), RAY_OK);
+    ray_t* setup = ray_eval_str(
+        "(set la_t (table [k i] (list [0 1 0 1 0 1] [1 2 3 4 5 6]))) "
+        "(set la_f (fn [x] (- x (first x)))) "
+        "(set la_c (fn [x] (* x (count x)))) "
+        "(set la_a (fn [x] (- x (avg x)))) "
+        "(set la_s (fn [x] (* x (sum x)))) "
+        "(set la_g (fn [x] (sums (- x (first x))))) "
+        "(set la_d (fn [x] (deltas (* x (count x)))))");
+    TEST_ASSERT_TRUE(setup && !RAY_IS_ERR(setup)); ray_release(setup);
+    static const struct { const char* q; const char* want; } small[] = {
+        { "(select {from:la_t where:(> i 2) s:(la_f i)})", "[0 1 2 3]" },
+        { "(select {from:la_t where:(> i 2) by:k s:(sum (la_f i))})", "[2 2]" },
+        { "(select {from:la_t where:(> i 2) s:(sum (la_c i))})", "[72]" },
+        { "(select {from:la_t where:(> i 2) by:k s:(sum (la_c i))})", "[16 20]" },
+        { "(select {from:la_t where:(> i 2) by:k s:(sum (la_a i))})", "[0.0 0.0]" },
+        { "(select {from:la_t where:(> i 2) by:k s:(sum (la_s i))})", "[64 100]" },
+        /* nested in a running function: the whole table */
+        { "(select {from:la_t where:(> i 2) s:(la_g i)})", "[3 6 10 15]" },
+        { "(select {from:la_t where:(> i 2) by:k s:(max (la_g i))})", "[10 15]" },
+        { "(select {from:la_t where:(> i 2) by:k s:(max (la_d i))})", "[6 6]" },
+        { "(select {from:la_t where:(> i 2) by:k s:(max (sums i))})", "[15 21]" },
+    };
+    for (size_t q = 0; q < sizeof(small) / sizeof(small[0]); q++) {
+        char buf[256];
+        snprintf(buf, sizeof buf, "(format \"%%\" (at %s 's))", small[q].q);
+        ray_t* r = ray_eval_str(buf);
+        TEST_ASSERT_FMT(r && !RAY_IS_ERR(r) && r->type == -RAY_STR, "%s: error", small[q].q);
+        TEST_ASSERT_FMT(ray_str_len(r) == strlen(small[q].want) &&
+                        memcmp(ray_str_ptr(r), small[q].want, strlen(small[q].want)) == 0,
+                        "%s: got %.*s, want %s", small[q].q, (int)ray_str_len(r), ray_str_ptr(r),
+                        small[q].want);
+        ray_release(r);
+    }
+    setup = ray_eval_str(
+        "(set la_n (til 200000)) "
+        "(set la_b (table [k i] (list (% (* la_n 7919) 6000) (+ 1 (% la_n 997)))))");
+    TEST_ASSERT_TRUE(setup && !RAY_IS_ERR(setup)); ray_release(setup);
+    /* the input, and whether an aggregate sits on its own (the oracle is
+     * then the materialized where:) or nested in a running function (the
+     * function stored as a whole-table column) */
+    static const struct { const char* agg; const char* in; bool own; } big[] = {
+        { "sum", "(la_f i)", true }, { "sum", "(la_c i)", true }, { "sum", "(la_s i)", true },
+        { "max", "(la_g i)", false }, { "max", "(la_d i)", false },
+    };
+    static const char* wh[] = { "(> i 600)", "(< (% i 10) 2)" };
+    static const char* tk[] = { "", " take:5" };
+    for (size_t b = 0; b < sizeof(big) / sizeof(big[0]); b++)
+    for (size_t w = 0; w < sizeof(wh) / sizeof(wh[0]); w++)
+    for (size_t t = 0; t < sizeof(tk) / sizeof(tk[0]); t++) {
+        char buf[512], q[256];
+        if (big[b].own)
+            snprintf(buf, sizeof buf,
+                "(set la_w (select {from:la_b where:%s})) "
+                "(select {from:la_w by:k s:(%s %s)})", wh[w], big[b].agg, big[b].in);
+        else
+            snprintf(buf, sizeof buf,
+                "(set la_x (update {from:la_b x:%s})) "
+                "(select {from:la_x where:%s by:k s:(%s x)})", big[b].in, wh[w], big[b].agg);
+        ray_t* all = ray_eval_str(buf);
+        TEST_ASSERT_FMT(all && !RAY_IS_ERR(all) && all->type == RAY_TABLE, "%s: oracle failed", buf);
+        snprintf(q, sizeof q, "(select {from:la_b where:%s by:k s:(%s %s)%s})",
+                 wh[w], big[b].agg, big[b].in, tk[t]);
+        ray_t* got = ray_eval_str(q);
+        TEST_ASSERT_FMT(got && !RAY_IS_ERR(got) && got->type == RAY_TABLE, "%s: error", q);
+        int64_t n = ray_table_nrows(got);
+        TEST_ASSERT_FMT(n == (t ? 5 : ray_table_nrows(all)), "%s: %lld rows", q, (long long)n);
+        TEST_ASSERT_FMT(od_take_rows_in(got, all, n), "%s: differs from the oracle", q);
+        ray_release(got); ray_release(all);
+    }
+    ray_release(ray_eval_str("(set la_t 0) (set la_b 0) (set la_w 0) (set la_x 0) (set la_n 0)"));
+    PASS();
+}
+
+/* Unordered take: N under a where: on the key of a parted table (#736).
+ * The where: filters the rows before the group instead of the group result
+ * (the deferred key filter), so the take reaches the group and the
+ * first-N pre-pass answers it rather than aggregating every group.
+ * Each answer equals the unfused form (the where: materialized first, then
+ * grouped). */
+static test_result_t test_first_n_take_key_where_parted(void) {
+    ray_pool_destroy();
+    TEST_ASSERT_EQ_I(ray_pool_init_total(4), RAY_OK);
+    char dir[96];
+    snprintf(dir, sizeof dir, "/tmp/rf_agg_kw_parted_%lld", wave_pid());
+    (void)ray_test_rm_rf(dir);
+    ray_t* setup = ray_eval_str(
+        "(set kw_i (til 200000)) "
+        "(set kw_t (table [k s v] (list (% (* kw_i 7919) 60000) "
+        "(as 'SYM (as 'STR (% (* kw_i 31) 5000))) (% kw_i 1000))))");
+    TEST_ASSERT_NOT_NULL(setup); TEST_ASSERT_FALSE(RAY_IS_ERR(setup)); ray_release(setup);
+    char store_src[512];
+    snprintf(store_src, sizeof store_src,
+        "(.db.splayed.set \"%s/1/t/\" (take kw_t 100000)) "
+        "(.db.splayed.set \"%s/2/t/\" (take kw_t -100000)) "
+        "(set kw_p (.db.parted.get \"%s/\" 't))", dir, dir, dir);
+    setup = ray_eval_str(store_src);
+    TEST_ASSERT_NOT_NULL(setup); TEST_ASSERT_FALSE(RAY_IS_ERR(setup)); ray_release(setup);
+    static const struct { const char* q; const char* w; const char* u; } shapes[] = {
+        { "(select {from:kw_p where:(!= k 0) by:k c:(count v) sv:(sum v) take:10})",
+          "(!= k 0)", "(select {from:kw_w by:k c:(count v) sv:(sum v) take:10})" },
+        { "(select {from:kw_p where:(> k 30000) by:k c:(count v) take:25})",
+          "(> k 30000)", "(select {from:kw_w by:k c:(count v) take:25})" },
+        { "(select {from:kw_p where:(!= s '0) by:s c:(count v) mx:(max v) take:10})",
+          "(!= s '0)", "(select {from:kw_w by:s c:(count v) mx:(max v) take:10})" },
+    };
+    for (size_t q = 0; q < sizeof(shapes) / sizeof(shapes[0]); q++) {
+        char buf[256];
+        snprintf(buf, sizeof(buf), "(set kw_w (select {from:kw_p where:%s}))", shapes[q].w);
+        ray_t* w = ray_eval_str(buf);
+        TEST_ASSERT_FMT(w && !RAY_IS_ERR(w), "%s: where: alone failed", shapes[q].w);
+        ray_release(w);
+        ray_t* unfused = ray_eval_str(shapes[q].u);
+        agg_route_reset();
+        ray_t* got = ray_eval_str(shapes[q].q);
+        agg_route_stats_t st = agg_route_stats();
+        TEST_ASSERT_FMT(unfused && !RAY_IS_ERR(unfused) && got && !RAY_IS_ERR(got),
+                        "%s: error", shapes[q].q);
+        TEST_ASSERT_FMT(st.first_n == 1, "%s: first-N ran %d times, expected 1",
+                        shapes[q].q, (int)st.first_n);
+        TEST_ASSERT_FMT(st.key_where_deferred == 0, "%s: key where: deferred", shapes[q].q);
+        TEST_ASSERT_FMT(first_n_same_table(unfused, got), "%s: differs from the unfused form",
+                        shapes[q].q);
+        ray_release(unfused); ray_release(got);
+    }
+    /* an ordered take sorts every group first: the key filter stays deferred */
+    agg_route_reset();
+    ray_t* ord = ray_eval_str("(select {from:kw_p where:(!= k 0) by:k c:(count v) desc:k take:3})");
+    TEST_ASSERT_EQ_I(agg_route_stats().key_where_deferred, 1);
+    TEST_ASSERT_TRUE(ord && !RAY_IS_ERR(ord) && ord->type == RAY_TABLE);
+    TEST_ASSERT_EQ_I(ray_table_nrows(ord), 3);
+    TEST_ASSERT_EQ_I(((const int64_t*)ray_data(ray_table_get_col_idx(ord, 0)))[0], 59999);
+    ray_release(ord);
+    /* and so does a select without a take */
+    agg_route_reset();
+    ord = ray_eval_str("(select {from:kw_p where:(!= k 0) by:k c:(count v)})");
+    TEST_ASSERT_TRUE(ord && !RAY_IS_ERR(ord));
+    TEST_ASSERT_EQ_I(agg_route_stats().key_where_deferred, 1);
+    ray_release(ord);
+    ray_release(ray_eval_str("(set kw_p 0) (set kw_w 0) (set kw_t 0) (set kw_i 0)"));
+    (void)ray_test_rm_rf(dir);
+    PASS();
+}
 
 /* Radix wave knobs of one run: payload bytes per wave (0 = from the heap,
  * < 0 = the unreduced one-pass oracle) and how later waves are fed (0 = by
@@ -3520,13 +5155,13 @@ static test_result_t test_radix_topn_waves_gen2(void) {
 #define PFS_DIR  PFS_ROOT "/t/"
 
 static bool pfs_evict(void) {
-    DIR* d = opendir(PFS_DIR);
+    DIR* d = opendir(ray_test_tmp(PFS_DIR));
     if (!d) return false;
     bool ok = true;
     char path[512];
     for (struct dirent* e; (e = readdir(d)); ) {
         if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
-        snprintf(path, sizeof path, "%s%s", PFS_DIR, e->d_name);
+        snprintf(path, sizeof path, "%s%s", ray_test_tmp(PFS_DIR), e->d_name);
         int fd = open(path, O_RDONLY);
         if (fd < 0) continue;
         if (fdatasync(fd) != 0 || posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED) != 0) ok = false;
@@ -3549,18 +5184,18 @@ static bool pfs_col_resident(const char* name) {
 static test_result_t test_select_read_ahead_mapped(void) {
     ray_pool_destroy();
     TEST_ASSERT_EQ_I(ray_pool_init_total(4), RAY_OK);
-    (void)ray_test_rm_rf(PFS_ROOT);
-    ray_t* r = ray_eval_str(
+    (void)ray_test_rm_rf(ray_test_tmp(PFS_ROOT));
+    ray_t* r = ray_eval_str(ray_test_tmp(
         "(set pfs_i (til 400000))"
         "(set pfs_t (table [k d g u v] (list (div pfs_i 1000) (+ 2013.07.01 (div pfs_i 50000))"
         " (as 'I16 (% pfs_i 50)) (% (* pfs_i 7919) 1000003) (as 'I32 (% pfs_i 977)))))"
         "(.db.splayed.set \"" PFS_DIR "\" pfs_t)"
-        "(set pfs_m (.db.splayed.get \"" PFS_DIR "\"))");
+        "(set pfs_m (.db.splayed.get \"" PFS_DIR "\"))"));
     TEST_ASSERT_NOT_NULL(r);
     TEST_ASSERT_FALSE(RAY_IS_ERR(r));
     ray_release(r);
     if (!pfs_evict() || pfs_col_resident("u")) {
-        (void)ray_test_rm_rf(PFS_ROOT);
+        (void)ray_test_rm_rf(ray_test_tmp(PFS_ROOT));
         SKIP("page cache eviction has no effect here");
     }
 
@@ -3605,7 +5240,7 @@ static test_result_t test_select_read_ahead_mapped(void) {
     agg_test_no_wide_dense(false);
     r = ray_eval_str("(set pfs_m 0)");
     if (r) ray_release(r);
-    (void)ray_test_rm_rf(PFS_ROOT);
+    (void)ray_test_rm_rf(ray_test_tmp(PFS_ROOT));
     PASS();
 }
 
@@ -3617,18 +5252,18 @@ static test_result_t test_select_read_ahead_mapped(void) {
 static test_result_t test_select_read_ahead_sparse_filter(void) {
     ray_pool_destroy();
     TEST_ASSERT_EQ_I(ray_pool_init_total(4), RAY_OK);
-    (void)ray_test_rm_rf(PFS_ROOT);
-    ray_t* r = ray_eval_str(
+    (void)ray_test_rm_rf(ray_test_tmp(PFS_ROOT));
+    ray_t* r = ray_eval_str(ray_test_tmp(
         "(set pfs_i (til 400000))"
         "(set pfs_t (table [u w s] (list (% (* pfs_i 7919) 1000003) (* pfs_i 3)"
         " (as 'SYM (map (fn [k] (format \"s%\" (% k 10000))) pfs_i)))))"
         "(.db.splayed.set \"" PFS_DIR "\" pfs_t)"
-        "(set pfs_m (.db.splayed.get \"" PFS_DIR "\"))");
+        "(set pfs_m (.db.splayed.get \"" PFS_DIR "\"))"));
     TEST_ASSERT_NOT_NULL(r);
     TEST_ASSERT_FALSE(RAY_IS_ERR(r));
     ray_release(r);
     if (!pfs_evict() || pfs_col_resident("w")) {
-        (void)ray_test_rm_rf(PFS_ROOT);
+        (void)ray_test_rm_rf(ray_test_tmp(PFS_ROOT));
         SKIP("page cache eviction has no effect here");
     }
     static const struct { const char* q; bool whole; } cases[] = {
@@ -3664,14 +5299,111 @@ static test_result_t test_select_read_ahead_sparse_filter(void) {
     }
     r = ray_eval_str("(set pfs_m 0)");
     if (r) ray_release(r);
-    (void)ray_test_rm_rf(PFS_ROOT);
+    (void)ray_test_rm_rf(ray_test_tmp(PFS_ROOT));
+    PASS();
+}
+
+/* Ask-ahead of the aggregation and top-k paths over an evicted generation-2
+ * table: the gathers and samplers of a grouped query, and the output gather
+ * of a top-k, each add to the bytes asked for (ray_vm_willneed_bytes).  The
+ * results do not change with the asks, so only this I/O-side count pins
+ * them.  Each query runs against the mapped table and the in-memory one and
+ * must return the same rows. */
+static ray_err_t pfs_write_gen2(const char* dir, ray_t* tbl) {
+    if (ray_test_mkdir_p(dir) != 0) return RAY_ERR_IO;
+    int64_t nc = ray_table_ncols(tbl);
+    ray_t* names = ray_vec_new(RAY_STR, nc);
+    for (int64_t c = 0; c < nc; c++) {
+        ray_t* nm = ray_sym_str(ray_table_col_name(tbl, c));
+        char p[512]; snprintf(p, sizeof p, "%s/%.*s", dir, (int)ray_str_len(nm), ray_str_ptr(nm));
+        ray_err_t e = ray_col_save_gen(ray_table_get_col_idx(tbl, c), p, 2);
+        if (e != RAY_OK) { ray_release(names); return e; }
+        names = ray_str_vec_append(names, ray_str_ptr(nm), ray_str_len(nm));
+    }
+    char p[512]; snprintf(p, sizeof p, "%s/.d", dir);
+    ray_err_t e = ray_col_save(names, p);
+    ray_release(names);
+    return e;
+}
+
+static bool pfs_ask_ahead_case(const char* q, uint64_t* asked) {
+    char qm[512], qt[512];
+    const char* x = strstr(q, "X");
+    snprintf(qm, sizeof qm, "%.*spfs_m%s", (int)(x - q), q, x + 1);
+    snprintf(qt, sizeof qt, "%.*spfs_t%s", (int)(x - q), q, x + 1);
+    /* a fresh load: a column an earlier query decoded stays cached */
+    ray_t* ld = ray_eval_str(ray_test_tmp("(set pfs_m (.db.splayed.get \"" PFS_DIR "\"))"));
+    if (!ld || RAY_IS_ERR(ld)) return false;
+    ray_release(ld);
+    if (!pfs_evict()) return false;
+    uint64_t b0 = ray_vm_willneed_bytes();
+    ray_t* got = ray_eval_str(qm);
+    *asked = ray_vm_willneed_bytes() - b0;
+    ray_t* want = ray_eval_str(qt);
+    bool ok = got && !RAY_IS_ERR(got) && want && !RAY_IS_ERR(want);
+    if (ok) {
+        ray_t* fg = ray_fmt(got, 0);
+        ray_t* fw = ray_fmt(want, 0);
+        ok = fg && fw && ray_str_len(fg) == ray_str_len(fw) &&
+             memcmp(ray_str_ptr(fg), ray_str_ptr(fw), ray_str_len(fw)) == 0;
+        if (fg) ray_release(fg);
+        if (fw) ray_release(fw);
+    }
+    if (got) { if (RAY_IS_ERR(got)) ray_error_free(got); else ray_release(got); }
+    if (want) { if (RAY_IS_ERR(want)) ray_error_free(want); else ray_release(want); }
+    return ok;
+}
+
+static test_result_t test_agg_topk_ask_ahead(void) {
+    ray_pool_destroy();
+    TEST_ASSERT_EQ_I(ray_pool_init_total(4), RAY_OK);
+    (void)ray_test_rm_rf(ray_test_tmp(PFS_ROOT));
+    enum { N = 2097152 };
+    ray_t* r = ray_eval_str(
+        "(set pfs_i (til 2097152))"
+        "(set pfs_t (table [k x y] (list (% pfs_i 4001) (% (* pfs_i 7919) 2000003) (% (* pfs_i 104729) 1000003))))");
+    TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r));
+    ray_release(r);
+    ray_t* t = ray_eval_str("pfs_t");
+    TEST_ASSERT_TRUE(t && !RAY_IS_ERR(t));
+    TEST_ASSERT_EQ_I(pfs_write_gen2(ray_test_tmp(PFS_DIR), t), RAY_OK);
+    ray_release(t);
+    r = ray_eval_str(ray_test_tmp("(set pfs_m (.db.splayed.get \"" PFS_DIR "\"))"));
+    TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r));
+    ray_release(r);
+    ray_t* m = ray_eval_str("pfs_m");
+    TEST_ASSERT_TRUE(m && !RAY_IS_ERR(m));
+    ray_t* xc = ray_table_get_col_enc(m, ray_sym_intern("x", 1));
+    TEST_ASSERT_TRUE(xc && xc->type == RAY_ENCCOL);
+    ray_enccol_t* xe = ray_enccol_of(xc);
+    TEST_ASSERT_NOT_NULL(xe);
+    bool cold = pfs_evict() && !ray_vm_resident(xe->base, xe->size);
+    ray_release(m);
+    if (!cold) {
+        (void)ray_test_rm_rf(ray_test_tmp(PFS_ROOT));
+        SKIP("page cache eviction has no effect here");
+    }
+
+    static const struct { const char* q; const char* what; } cases[] = {
+        { "(select {from:X by:x c:(count y) where:(> y 500000)})", "grouped query, one key" },
+        { "(select {from:X by:[x y] c:(count k) where:(> k 3000)})", "grouped query, two keys" },
+        { "(select {from:X where:(> k 3990) asc:x take:5})", "top-k output gather" },
+        { "(select {from:X asc:x take:5})", "top-k take" },
+    };
+    for (size_t c = 0; c < sizeof(cases) / sizeof(cases[0]); c++) {
+        uint64_t asked = 0;
+        TEST_ASSERT_FMT(pfs_ask_ahead_case(cases[c].q, &asked), "%s: mapped result differs", cases[c].what);
+        TEST_ASSERT_FMT(asked > 0, "%s: nothing asked for ahead", cases[c].what);
+    }
+    (void)ray_test_rm_rf(ray_test_tmp(PFS_ROOT));
     PASS();
 }
 
 /* The route gate of a distinct count (#760) samples before the select
  * runs: the rows a where: keeps (query_cd_gate_where_rows), the key and
  * value columns at them (agg_group_card_sample), and a key column whole
- * when the sample leaves its count open (ray_cd_two_pass_preferred).  Over
+ * when the sample leaves its count open (ray_cd_two_pass_preferred; the
+ * sparse selection below is answered on its sample, #900).  Over
  * a mapped table whose pages were evicted each page read is asked for
  * ahead, in parallel, as the select's own scan asks for its — the bytes
  * asked for (ray_vm_willneed_bytes) cover what the step reads, and its
@@ -3679,33 +5411,101 @@ static test_result_t test_select_read_ahead_sparse_filter(void) {
  * thousands.  (The faults alone would not tell: the kernel's own
  * read-ahead follows a sweep of pages in order, and most of its faults
  * are then minor.)  A step's columns are its own: pages a step faulted in
- * stay mapped and cannot be evicted for the next. */
+ * stay mapped and cannot be evicted for the next.
+ *
+ * The fault budget holds only while the pages asked for stay in the page
+ * cache until they are read.  Under memory pressure reclaim can drop them
+ * first, and reading them again is a major fault the code did not cause
+ * (#1579: 116 to 471 faults with four suites and a reclaiming load).  Such
+ * a read back of a reclaimed file page is what the kernel counts as a
+ * refault (workingset_refault_file), so a step's budget is raised by the
+ * refaults counted over the step and no more: every step is judged, and
+ * refaults that are not the test's own (the count is its cgroup's, or the
+ * system's) cost the budget that much slack, not the check.  A step that
+ * read what it never asked for faults on most of its pages, hundreds or
+ * thousands, past any such slack.  The bytes asked for are judged always. */
 static long cd_major_faults(void) {
     struct rusage u;
     getrusage(RUSAGE_SELF, &u);
     return u.ru_majflt;
 }
 
+/* A step's major faults and refaults (cd_step_begin, then
+ * cd_step_faults_ok).  The refaults are read outside the faults at both
+ * ends, so the refault window covers the fault window. */
+typedef struct { long faults; int64_t refaults; } cd_step_t;
+static cd_step_t cd_step_begin(void) {
+    int64_t r = ray_test_file_refaults();
+    return (cd_step_t){ cd_major_faults(), r };
+}
+
+/* Whether the step since `s` kept to the fault budget `max`, raised by the
+ * file refaults counted meanwhile (*faults: the step's; *excused: the
+ * refaults, 0 where there is no count). */
+static bool cd_step_faults_ok(cd_step_t s, long max, long* faults, long* excused) {
+    *faults = cd_major_faults() - s.faults;
+    int64_t r = ray_test_file_refaults();
+    *excused = (s.refaults >= 0 && r > s.refaults) ? (long)(r - s.refaults) : 0;
+    return *faults - *excused <= max;
+}
+
+/* count distinct by a few groups under a where: the row-map kernel reads
+ * the group of every row of the table, the per-group slices only the rows
+ * the where: keeps, so the kernel's few-groups gate counts the kept rows: a
+ * where: keeping 2,000 of 400,000 rows stays on the slices.  Without the
+ * where: the gate decides over all the rows (the kernel at 4 workers when
+ * the heap has room).  The min beside it keeps the count distinct off the
+ * grouping itself, on the per-group route.  Each of the 4 groups holds 250
+ * distinct values either way: v = i mod 1000 over the rows i = g mod 4. */
+static test_result_t test_cd_few_groups_kept_rows(void) {
+    ray_pool_destroy();
+    TEST_ASSERT_EQ_I(ray_pool_init_total(4), RAY_OK);
+    ray_t* init = ray_eval_str(
+        "(set cdk (table [g v w u] (list (% (til 400000) 4) (% (til 400000) 1000) (til 400000)"
+        " (as 'SYM (as 'STR (% (til 400000) 977))))))");
+    TEST_ASSERT_NOT_NULL(init); TEST_ASSERT_FALSE(RAY_IS_ERR(init)); ray_release(init);
+    static const struct { const char* q; int64_t rows; } cases[] = {
+        { "(select {n: (count (distinct v)) m: (min u) from: cdk by: g where: (< w 2000)})", 2000 },
+        { "(select {n: (count (distinct v)) m: (min u) from: cdk by: g})", 400000 },
+    };
+    for (size_t t = 0; t < sizeof(cases) / sizeof(cases[0]); t++) {
+        bool kernel = ray_cd_few_groups_kernel_ok(cases[t].rows, 4);
+        agg_route_reset();
+        ray_t* got = ray_eval_str(cases[t].q);
+        agg_route_stats_t st = agg_route_stats();
+        TEST_ASSERT_FMT(got && !RAY_IS_ERR(got) && got->type == RAY_TABLE, "%s: error", cases[t].q);
+        TEST_ASSERT_EQ_I(ray_table_nrows(got), 4);
+        const int64_t* n = ray_data(ray_table_get_col_idx(got, 1));
+        for (int64_t i = 0; i < 4; i++) TEST_ASSERT_EQ_I(n[i], 250);
+        TEST_ASSERT_FMT(st.cd_row_map == (kernel ? 1u : 0u), "%s: row-map kernel ran %llu times, gate %d",
+                        cases[t].q, (unsigned long long)st.cd_row_map, (int)kernel);
+        ray_release(got);
+    }
+    /* the gate itself: the kept rows alone are too few for the kernel */
+    TEST_ASSERT_FALSE(ray_cd_few_groups_kernel_ok(2000, 4));
+    PASS();
+}
+
 static test_result_t test_cd_gate_read_ahead(void) {
     ray_pool_destroy();
     TEST_ASSERT_EQ_I(ray_pool_init_total(4), RAY_OK);
-    (void)ray_test_rm_rf(PFS_ROOT);
+    (void)ray_test_rm_rf(ray_test_tmp(PFS_ROOT));
     enum { FAULTS_MAX = 64 };
 
     /* w: 16 MB (4,096 pages); k, x, t: 32 MB each; t is the row number,
      * sorted, with the chunk-zone index a splayed column carries */
     enum { N = 4194304 };
-    ray_t* r = ray_eval_str(
+    ray_t* r = ray_eval_str(ray_test_tmp(
         "(set pfs_i (til 4194304))"
         "(set pfs_t (table [w k x t] (list (as 'I32 (% pfs_i 977)) (% pfs_i 1000)"
         " (% (* pfs_i 7919) 2000003) pfs_i)))"
         "(.db.splayed.set \"" PFS_DIR "\" pfs_t)"
-        "(set pfs_m (.db.splayed.get \"" PFS_DIR "\"))");
+        "(set pfs_m (.db.splayed.get \"" PFS_DIR "\"))"));
     TEST_ASSERT_NOT_NULL(r);
     TEST_ASSERT_FALSE(RAY_IS_ERR(r));
     ray_release(r);
     if (!pfs_evict() || pfs_col_resident("w")) {
-        (void)ray_test_rm_rf(PFS_ROOT);
+        (void)ray_test_rm_rf(ray_test_tmp(PFS_ROOT));
         SKIP("page cache eviction has no effect here");
     }
     ray_t* m = ray_eval_str("pfs_m");
@@ -3718,16 +5518,18 @@ static test_result_t test_cd_gate_read_ahead(void) {
     /* the where: sample — 262,144 rows of w, 64 to a page: every page */
     const int64_t* rows = NULL;
     int64_t nrows = 0, pop = 0;
-    long f0 = cd_major_faults();
+    cd_step_t st = cd_step_begin();
     uint64_t b0 = ray_vm_willneed_bytes();
     ray_t* hdr = query_cd_gate_where_rows(m, pred, N, &rows, &nrows, &pop);
-    long f_where = cd_major_faults() - f0;
+    long f_where;
+    long x_where;
+    bool ok_where = cd_step_faults_ok(st, FAULTS_MAX, &f_where, &x_where);
     uint64_t b_where = ray_vm_willneed_bytes() - b0;
     TEST_ASSERT_NOT_NULL(hdr);
     TEST_ASSERT_FMT(nrows > 24000 && nrows < 30000, "where sample keeps %lld of 262,144", (long long)nrows);
     TEST_ASSERT_FMT(b_where >= (uint64_t)N * 4, "where sample asked for %llu bytes, w is %llu",
                     (unsigned long long)b_where, (unsigned long long)N * 4);
-    TEST_ASSERT_FMT(f_where <= FAULTS_MAX, "where sample: %ld major faults", f_where);
+    TEST_ASSERT_FMT(ok_where, "where sample: %ld major faults (%ld excused as refaults)", f_where, x_where);
 
     /* a slice of the sorted column: the zone gate rules out every chunk
      * but the two (64 K rows each) the window falls in, so the sample is
@@ -3737,10 +5539,12 @@ static test_result_t test_cd_gate_read_ahead(void) {
     TEST_ASSERT_TRUE(pred_t && !RAY_IS_ERR(pred_t) && !pfs_col_resident("t"));
     const int64_t* rows_t = NULL;
     int64_t nrows_t = 0, pop_t = 0;
-    f0 = cd_major_faults();
+    st = cd_step_begin();
     b0 = ray_vm_willneed_bytes();
     ray_t* hdr_t = query_cd_gate_where_rows(m, pred_t, N, &rows_t, &nrows_t, &pop_t);
-    long f_slice = cd_major_faults() - f0;
+    long f_slice;
+    long x_slice;
+    bool ok_slice = cd_step_faults_ok(st, FAULTS_MAX, &f_slice, &x_slice);
     uint64_t b_slice = ray_vm_willneed_bytes() - b0;
     TEST_ASSERT_NOT_NULL(hdr_t);
     TEST_ASSERT_FMT(nrows_t == 40000 && pop_t == 40000, "slice sample keeps %lld for %lld",
@@ -3748,7 +5552,7 @@ static test_result_t test_cd_gate_read_ahead(void) {
     TEST_ASSERT_FMT(b_slice >= (uint64_t)40000 * 8 && b_slice <= (uint64_t)N * 8 / 16,
                     "slice sample asked for %llu bytes of t's %llu", (unsigned long long)b_slice,
                     (unsigned long long)N * 8);
-    TEST_ASSERT_FMT(f_slice <= FAULTS_MAX, "slice sample: %ld major faults", f_slice);
+    TEST_ASSERT_FMT(ok_slice, "slice sample: %ld major faults (%ld excused as refaults)", f_slice, x_slice);
     scratch_free(hdr_t);
     ray_release(pred_t);
 
@@ -3773,38 +5577,39 @@ static test_result_t test_cd_gate_read_ahead(void) {
 
     /* the estimate over the survivors: a tenth of the rows, 50 to a page
      * of k and x — the columns are asked for whole */
-    f0 = cd_major_faults();
+    st = cd_step_begin();
     b0 = ray_vm_willneed_bytes();
     TEST_ASSERT_TRUE(agg_group_card_sample(cols, 2, 1, rows, nrows, pop, est, &kp, &kmax, &ka));
-    long f_est = cd_major_faults() - f0;
+    long f_est;
+    long x_est;
+    bool ok_est = cd_step_faults_ok(st, FAULTS_MAX, &f_est, &x_est);
     uint64_t b_est = ray_vm_willneed_bytes() - b0;
     scratch_free(hdr);
     TEST_ASSERT_FMT(est[0] >= 900 && est[0] <= 1100, "k estimate %lld", (long long)est[0]);
     /* the span from the first sampled row to the last: the columns but a few rows */
     TEST_ASSERT_FMT(b_est >= (uint64_t)N * 16 * 15 / 16, "estimate asked for %llu bytes, k and x are %llu",
                     (unsigned long long)b_est, (unsigned long long)N * 16);
-    TEST_ASSERT_FMT(f_est <= FAULTS_MAX, "estimate: %ld major faults", f_est);
+    TEST_ASSERT_FMT(ok_est, "estimate: %ld major faults (%ld excused as refaults)", f_est, x_est);
     ray_release(pred);
     ray_release(m);
     r = ray_eval_str("(set pfs_m 0)");
     if (r) ray_release(r);
-    (void)ray_test_rm_rf(PFS_ROOT);
+    (void)ray_test_rm_rf(ray_test_tmp(PFS_ROOT));
 
     /* The gate over a selection sparser than a row per page: the pages of
      * the sampled rows alone are asked for.  k3 (272 MB, 66,406 pages; a
      * million values) over 33,000 rows, one to every other page: 32,768
-     * of them are sampled, read as distinct, and the estimate stands at
-     * the span, a million — past the sample's reach and short of the
-     * many-groups mark — so the count is confirmed in full, over the half
-     * of the column the estimate never touched. */
+     * of them are sampled and read as distinct, groups of a row each,
+     * which take the rewrite on the sample (#900) — the column is not
+     * counted whole. */
     enum { N3 = 34000000, SEL3 = 33000 };
-    r = ray_eval_str(
+    r = ray_eval_str(ray_test_tmp(
         "(set pfs_j (til 34000000))"
         "(set pfs_t (table [k3 x3] (list (% (* pfs_j 7919) 1000000) (as 'U8 (% pfs_j 200)))))"
         "(set pfs_j 0)"
         "(.db.splayed.set \"" PFS_DIR "\" pfs_t)"
         "(set pfs_t 0)"
-        "(set pfs_m (.db.splayed.get \"" PFS_DIR "\"))");
+        "(set pfs_m (.db.splayed.get \"" PFS_DIR "\"))"));
     TEST_ASSERT_NOT_NULL(r);
     TEST_ASSERT_FALSE(RAY_IS_ERR(r));
     ray_release(r);
@@ -3817,24 +5622,65 @@ static test_result_t test_cd_gate_read_ahead(void) {
     int64_t* sel = malloc((size_t)SEL3 * sizeof(int64_t));
     TEST_ASSERT_NOT_NULL(sel);
     for (int64_t i = 0; i < SEL3; i++) sel[i] = i * 1030;
-    f0 = cd_major_faults();
+    st = cd_step_begin();
     b0 = ray_vm_willneed_bytes();
     bool two_pass = ray_cd_two_pass_preferred(&k3, 1, x3, sel, SEL3, 0, 4);
-    long f_gate = cd_major_faults() - f0;
+    long f_gate;
+    long x_gate;
+    bool ok_gate = cd_step_faults_ok(st, FAULTS_MAX, &f_gate, &x_gate);
     uint64_t b_gate = ray_vm_willneed_bytes() - b0;
     free(sel);
-    TEST_ASSERT_FALSE(two_pass);   /* a million groups counted, not many: the slices */
-    /* the sampled rows' pages of k3 (one each) for the estimate, and k3
-     * whole for the count; x3 besides */
-    const uint64_t b_need = (uint64_t)N3 * 8 + (uint64_t)SEL3 * 4096;
-    TEST_ASSERT_FMT(b_gate >= b_need, "gate asked for %llu bytes, needs %llu",
-                    (unsigned long long)b_gate, (unsigned long long)b_need);
-    TEST_ASSERT_FMT(f_gate <= FAULTS_MAX, "gate: %ld major faults", f_gate);
+    TEST_ASSERT_TRUE(two_pass);
+    /* the sampled rows' pages of k3 (one each) and x3 besides, not k3
+     * whole */
+    const uint64_t b_need = (uint64_t)AGG_EST_SAMPLE_ROWS * 4096;
+    TEST_ASSERT_FMT(b_gate >= b_need && b_gate < (uint64_t)N3 * 8,
+                    "gate asked for %llu bytes, needs %llu, k3 is %llu", (unsigned long long)b_gate,
+                    (unsigned long long)b_need, (unsigned long long)N3 * 8);
+    TEST_ASSERT_FMT(ok_gate, "gate: %ld major faults (%ld excused as refaults)", f_gate, x_gate);
+    ray_release(m);
+    r = ray_eval_str("(set pfs_m 0)");
+    if (r) ray_release(r);
+    (void)ray_test_rm_rf(ray_test_tmp(PFS_ROOT));
+
+    /* The count in full asks for its column ahead.  k4 (80 MB, 40,000
+     * values) over a slice of 100,000 rows standing for 10 M: the estimate
+     * asks for the slice's span alone and reads 40,000 groups, past the
+     * sample's reach, short of a few rows each — so k4 is counted whole,
+     * the rest of the column still cold, and asked for (40,000 values, not
+     * many: the slices). */
+    enum { N4 = 10000000, SL4 = 100000 };
+    r = ray_eval_str(ray_test_tmp(
+        "(set pfs_j (til 10000000))"
+        "(set pfs_t (table [k4 x4] (list (% pfs_j 40000) (% (* pfs_j 7919) 10000019))))"
+        "(set pfs_j 0)"
+        "(.db.splayed.set \"" PFS_DIR "\" pfs_t)"
+        "(set pfs_t 0)"
+        "(set pfs_m (.db.splayed.get \"" PFS_DIR "\"))"));
+    TEST_ASSERT_NOT_NULL(r);
+    TEST_ASSERT_FALSE(RAY_IS_ERR(r));
+    ray_release(r);
+    TEST_ASSERT_TRUE(pfs_evict() && !pfs_col_resident("k4"));
+    m = ray_eval_str("pfs_m");
+    TEST_ASSERT_TRUE(m && !RAY_IS_ERR(m));
+    ray_t* k4 = ray_table_get_col(m, ray_sym_intern("k4", 2));
+    ray_t* x4 = ray_table_get_col(m, ray_sym_intern("x4", 2));
+    TEST_ASSERT_TRUE(k4 && x4 && k4->mmod == 1 && x4->mmod == 1);
+    int64_t* sl4 = malloc((size_t)SL4 * sizeof(int64_t));
+    TEST_ASSERT_NOT_NULL(sl4);
+    for (int64_t i = 0; i < SL4; i++) sl4[i] = N4 / 2 + i;
+    b0 = ray_vm_willneed_bytes();
+    two_pass = ray_cd_two_pass_preferred(&k4, 1, x4, sl4, SL4, N4, 4);
+    uint64_t b_count = ray_vm_willneed_bytes() - b0;
+    free(sl4);
+    TEST_ASSERT_FALSE(two_pass);
+    TEST_ASSERT_FMT(b_count >= (uint64_t)N4 * 8 * 15 / 16, "count asked for %llu bytes, k4 is %llu",
+                    (unsigned long long)b_count, (unsigned long long)N4 * 8);
 
     ray_release(m);
     r = ray_eval_str("(set pfs_m 0)");
     if (r) ray_release(r);
-    (void)ray_test_rm_rf(PFS_ROOT);
+    (void)ray_test_rm_rf(ray_test_tmp(PFS_ROOT));
     PASS();
 }
 #endif
@@ -4035,11 +5881,18 @@ static test_result_t test_card_estimate(void) {
     PASS();
 }
 
-static int cdb_pair_cmp(const void* a, const void* b) {
-    const int64_t* x = (const int64_t*)a;
-    const int64_t* y = (const int64_t*)b;
-    if (x[0] != y[0]) return x[0] < y[0] ? -1 : 1;
-    return x[1] < y[1] ? -1 : x[1] > y[1];
+/* Sorts n (group, value) pairs packed in a word each (the group above the
+ * value's 12 bits, the whole under 2^44): LSD radix, four passes of 11-bit
+ * digits, which leave the order in a; tmp holds n words. */
+static void cdb_pair_sort(uint64_t* a, uint64_t* tmp, int64_t n) {
+    static int64_t cnt[2048];
+    for (int shift = 0; shift < 40; shift += 11) {
+        memset(cnt, 0, sizeof cnt);
+        for (int64_t i = 0; i < n; i++) cnt[a[i] >> shift & 2047]++;
+        for (int64_t d = 0, at = 0; d < 2048; d++) { int64_t c = cnt[d]; cnt[d] = at; at += c; }
+        for (int64_t i = 0; i < n; i++) tmp[cnt[a[i] >> shift & 2047]++] = a[i];
+        uint64_t* t = a; a = tmp; tmp = t;
+    }
 }
 
 #define CDB_MAX_ROUNDS_TEST 5   /* the kernel's CDB_MAX_ROUNDS (3) and the rounding of its take */
@@ -4067,7 +5920,7 @@ static test_result_t test_cd_bounded_rounds(void) {
     ray_t* gid_hdr = ray_alloc((size_t)n_max * sizeof(int64_t));
     ray_t* expect_hdr = ray_alloc((size_t)2100002 * sizeof(int64_t));
     TEST_ASSERT_TRUE(pairs_hdr && gid_hdr && expect_hdr);
-    int64_t* pairs = (int64_t*)ray_data(pairs_hdr);
+    uint64_t* pk = (uint64_t*)ray_data(pairs_hdr);   /* the pairs, then the sort's scratch */
     int64_t* row_gid = (int64_t*)ray_data(gid_hdr);
     int64_t* expect = (int64_t*)ray_data(expect_hdr);
     for (int shape = 0; shape < 5; shape++) {
@@ -4097,13 +5950,13 @@ static test_result_t test_cd_bounded_rounds(void) {
             else ((int64_t*)ray_data(val))[i] = v;
             int64_t gid = k == NULL_I64 ? ng : k == ng ? -1 : ng - 1 - k;
             row_gid[i] = gid;
-            if (gid >= 0) { pairs[np * 2] = gid; pairs[np * 2 + 1] = v; np++; }
+            /* a value 0..3000, or the null as 3001 */
+            if (gid >= 0) pk[np++] = (uint64_t)gid << 12 | (uint64_t)(i % 89 == 0 ? 3001 : v);
         }
-        qsort(pairs, (size_t)np, 2 * sizeof(int64_t), cdb_pair_cmp);
+        cdb_pair_sort(pk, pk + n_max, np);
         memset(expect, 0, (size_t)(ng + 2) * sizeof(int64_t));
         for (int64_t i = 0; i < np; i++)
-            if (i == 0 || pairs[i * 2] != pairs[i * 2 - 2] || pairs[i * 2 + 1] != pairs[i * 2 - 1])
-                expect[pairs[i * 2]]++;
+            if (i == 0 || pk[i] != pk[i - 1]) expect[pk[i] >> 12]++;
 
         for (int run = 0; run < 3; run++) {
             if (shared && run == 1) continue;
@@ -4168,13 +6021,26 @@ static test_result_t test_cd_bounded_rounds(void) {
  * floor — 100 K pairs, whose sets fit the floor, count in one round whatever
  * the room, and the others in at most CDB_MAX_ROUNDS_TEST — and the same
  * query repeated under one watermark fixed beforehand takes the same rounds
- * (the blocks the first leaves on the heap's freelists are room again). */
+ * (the blocks the first leaves on the heap's freelists are room again).
+ * The floor bounds the whole kernel: its per-worker buffers (record buffer,
+ * staging, counts: some 0.1 MB a worker there) come out of it before the
+ * sets, which keep a quarter of it at least.  The 100 K pairs' one round
+ * holds on a pool of 4 (2 MB of sets in some 3 MB); at 28 workers the
+ * buffers take the floor, the sets their quarter: 3 rounds.  So the cases
+ * run on the suite's pool (bounded rounds, counts), then again on 4. */
 static test_result_t test_cd_bounded_floor(void) {
     static const struct { int64_t n, ng, room; } c[] = {
         { 100000, 1000, 2 }, { 100000, 1000, 0 }, { 200000, 1000, 2 }, { 400000, 1000, 2 },
         { 200000, 50, 0 }, { 800000, 1000, 2 }, { 1500000, 1000, 2 }, { 300000, 70000, 2 },
     };
-    for (size_t i = 0; i < sizeof(c) / sizeof(c[0]); i++) {
+    const size_t nc = sizeof(c) / sizeof(c[0]);
+    for (size_t k = 0; k < 2 * nc; k++) {
+        size_t i = k % nc;
+        bool pin = k >= nc;
+        if (k == nc) {   /* contract_teardown restores the pool */
+            ray_pool_destroy();
+            TEST_ASSERT_EQ_I(ray_pool_init_total(4), RAY_OK);
+        }
         char b[160];
         snprintf(b, sizeof b, "(%% (til %lld) %lld)", (long long)c[i].n, (long long)c[i].ng);
         ray_t* key = ray_eval_str(b);
@@ -4196,8 +6062,10 @@ static test_result_t test_cd_bounded_floor(void) {
         g_ray_profile.n = 0;
         ray_heap_set_anon_watermark(watermark);
         TEST_ASSERT_FMT(out && !RAY_IS_ERR(out) && out->len == c[i].ng, "case %zu failed", i);
-        if (i < 2) TEST_ASSERT_FMT(rounds == 1, "case %zu: %d rounds for sets within the floor", i, rounds);
-        TEST_ASSERT_FMT(rounds >= 1 && rounds <= CDB_MAX_ROUNDS_TEST, "case %zu: %d rounds", i, rounds);
+        if (pin && i < 2)
+            TEST_ASSERT_FMT(rounds == 1, "case %zu: %d rounds for sets within the floor", i, rounds);
+        TEST_ASSERT_FMT(rounds >= 1 && rounds <= CDB_MAX_ROUNDS_TEST, "case %zu, pool of %u: %d rounds", i,
+                        ray_pool_total_workers(ray_pool_get()), rounds);
         for (int64_t g = 0; g < c[i].ng; g++) {
             int64_t want = (c[i].n - g + c[i].ng - 1) / c[i].ng;
             TEST_ASSERT_FMT(((int64_t*)ray_data(out))[g] == want &&
@@ -4328,7 +6196,7 @@ static test_result_t test_cd_bounded_edges(void) {
  * map's slices are built for it (no kernel round), however short memory
  * is.  The first query counts in more than one round. */
 static test_result_t test_cd_bounded_select(void) {
-    ray_t* setup = ray_eval_str(
+    ray_t* setup = ray_eval_str(ray_test_tmp(
         "(do (set i (til 300000))"
         " (set T (table [k v s a] (list (at (concat [0N] (til 96)) (% i 97)) (at (concat [0N] (til 2999)) (% (* i 7919) 3000))"
         "   (at ['p 'q 'r 's 't 'u 'v] (% (* i 13) 7)) (% i 5))))"
@@ -4347,7 +6215,7 @@ static test_result_t test_cd_bounded_select(void) {
         " (.db.splayed.set \"/tmp/rayforce_test_cdb/r/2024.01.01/t/\" (table [k v] (list (% m 10) (% m 1000))))"
         " (.db.splayed.set \"/tmp/rayforce_test_cdb/r/2024.01.02/t/\" (table [k v] (list (% m 10) (+ 500 (% m 1000)))))"
         " (.db.splayed.set \"/tmp/rayforce_test_cdb/r/2024.01.03/t/\" (table [k] (list (% m 10))))"
-        " (set R (.db.parted.get \"/tmp/rayforce_test_cdb/r/\" 't)) 0)");
+        " (set R (.db.parted.get \"/tmp/rayforce_test_cdb/r/\" 't)) 0)"));
     TEST_ASSERT_TRUE(setup && !RAY_IS_ERR(setup)); ray_release(setup);
     static const struct { const char* query; const char* oracle; bool kernel; } q[] = {
         { "(at (select {u: (count (distinct v)) s: (sum a) from: T by: k asc: k}) 'u)",
@@ -4416,7 +6284,7 @@ static test_result_t test_cd_bounded_select(void) {
         TEST_ASSERT_EQ_I(tot->i64, 42940);
         ray_release(tot);
     }
-    ray_t* rm = ray_eval_str("(do (set P 0) (set R 0) (.sys.exec \"rm -rf /tmp/rayforce_test_cdb\"))");
+    ray_t* rm = ray_eval_str(ray_test_tmp("(do (set P 0) (set R 0) (.sys.exec \"rm -rf /tmp/rayforce_test_cdb\"))"));
     if (rm) ray_release(rm);
     PASS();
 }
@@ -4474,6 +6342,26 @@ static test_result_t test_cd_bounded_filtered(void) {
     PASS();
 }
 
+/* (div (til n) m) as an I64 vector filled directly: the sorted 10 M-row
+ * keys below, which the integer `div` over 10 M rows made in half a second
+ * each.  cdr_same checks a fill against its Rayfall form over the first
+ * 1,048,576 rows (cr for c10). */
+static ray_t* cdr_div(int64_t n, int64_t m) {
+    ray_t* v = ray_vec_new(RAY_I64, n);
+    if (!v || RAY_IS_ERR(v)) return v;
+    v->len = n;
+    int64_t* d = (int64_t*)ray_data(v);
+    for (int64_t i = 0; i < n; i++) d[i] = i / m;
+    return v;
+}
+static bool cdr_same(ray_t* v, const char* form) {
+    ray_t* w = ray_eval_str(form);
+    bool ok = w && !RAY_IS_ERR(w) && w->type == RAY_I64 && w->len <= v->len &&
+              memcmp(ray_data(w), ray_data(v), (size_t)w->len * sizeof(int64_t)) == 0;
+    if (w && RAY_IS_ERR(w)) ray_error_free(w); else if (w) ray_release(w);
+    return ok;
+}
+
 /* The route gate for a grouped distinct count (ray_cd_two_pass_preferred,
  * #756): the two-pass rewrite (true) against the slice dedup (false), from
  * the estimates above over 1,048,576 rows.  Each case turns on one rule. */
@@ -4502,6 +6390,111 @@ static test_result_t test_cd_route(void) {
     TEST_ASSERT_FALSE(ray_cd_two_pass_preferred(k, 1, x, NULL, N, 0, 28));
     ray_release(k[0]); ray_release(x);
 
+    /* groups of a few rows take the rewrite whatever the tuples dedup
+     * (#900): 349,525 groups of 3 rows beside a value of its own on every
+     * row, within the band, and 100,000 groups of 3 rows over 300,000,
+     * below it; 174,763 groups of 6 rows take the slices */
+    k[0] = ray_eval_str("(% cr 349525)");
+    x = ray_eval_str("cr");
+    TEST_ASSERT_TRUE(ray_cd_two_pass_preferred(k, 1, x, NULL, N, 0, 28));
+    ray_release(k[0]);
+    k[0] = ray_eval_str("(% cr 174763)");
+    TEST_ASSERT_FALSE(ray_cd_two_pass_preferred(k, 1, x, NULL, N, 0, 28));
+    ray_release(k[0]); ray_release(x);
+    k[0] = ray_eval_str("(% (til 300000) 100000)");
+    x = ray_eval_str("(til 300000)");
+    TEST_ASSERT_TRUE(ray_cd_two_pass_preferred(k, 1, x, NULL, 300000, 0, 28));
+    ray_release(k[0]); ray_release(x);
+    /* ...but not on an estimate it cannot take at its word: the whole
+     * table's, standing for a `where:` the gate could not sample (a
+     * negative population); two 8-byte keys, whose (K, X) tuples the
+     * rewrite orders a row each; or a key in runs of 10 equal values,
+     * unsorted, which the sample's stride reads as singletons (most sampled
+     * rows have the next row's key) */
+    k[0] = ray_eval_str("(% cr 349525)");
+    x = ray_eval_str("cr");
+    TEST_ASSERT_FALSE(ray_cd_two_pass_preferred(k, 1, x, NULL, N, -1, 28));
+    k[1] = ray_eval_str("(* (% cr 349525) 3)");
+    TEST_ASSERT_FALSE(ray_cd_two_pass_preferred(k, 2, x, NULL, N, 0, 28));
+    ray_release(k[0]); ray_release(k[1]);
+    k[0] = ray_eval_str("(% (* (div cr 10) 7919) 1000003)");
+    TEST_ASSERT_FALSE(ray_cd_two_pass_preferred(k, 1, x, NULL, N, 0, 28));
+    ray_release(k[0]); ray_release(x);
+    /* the same through a select: 50 groups on 600,000 rows beside 400,000
+     * singletons.  A text predicate the gate cannot sample keeps the 50
+     * groups — the slices, not the rewrite the whole table's count would
+     * pick; an integer one keeping them is sampled, the slices; one keeping
+     * the singletons is sampled, groups of a row, the rewrite */
+    setup = ray_eval_str(
+        "(set fr (til 1000000)) (set fb (as 'I64 (< fr 600000)))"
+        "(set Tf (table [k x t b] (list (+ (* fb (% fr 50)) (* (- 1 fb) (+ 1000 fr)))"
+        " (% (* fr 7919) 1000003) (as 'STR fb) fb)))");
+    TEST_ASSERT_NOT_NULL(setup); TEST_ASSERT_FALSE(RAY_IS_ERR(setup));
+    ray_release(setup);
+    {
+        static const struct { const char* q; int64_t groups; bool rewrite; } fq[] = {
+            { "(count (select {from: Tf where: (== t \"1\") by: k n: (count (distinct x))}))", 50, false },
+            { "(count (select {from: Tf where: (== b 1) by: k n: (count (distinct x))}))", 50, false },
+            { "(count (select {from: Tf where: (== b 0) by: k n: (count (distinct x))}))", 400000, true },
+        };
+        for (size_t i = 0; i < sizeof fq / sizeof fq[0]; i++) {
+            uint64_t rw0, sl0, rw1, sl1;
+            ray_query_test_cd_gate(&rw0, &sl0);
+            ray_t* got = ray_eval_str(fq[i].q);
+            ray_query_test_cd_gate(&rw1, &sl1);
+            TEST_ASSERT_FMT(got && !RAY_IS_ERR(got) && got->type == -RAY_I64 && got->i64 == fq[i].groups,
+                            "query %zu", i);
+            ray_release(got);
+            TEST_ASSERT_FMT(rw1 - rw0 == (fq[i].rewrite ? 1u : 0u) && sl1 - sl0 == (fq[i].rewrite ? 0u : 1u),
+                            "query %zu: %llu rewrites, %llu slices", i,
+                            (unsigned long long)(rw1 - rw0), (unsigned long long)(sl1 - sl0));
+        }
+    }
+    setup = ray_eval_str("(set Tf 0) (set fr 0) (set fb 0)");
+    if (setup) ray_release(setup);
+
+    /* a predicate the zone gate answers in whole chunks: a splayed table
+     * (64 K-row chunk zones on id) of 7 chunks of singletons, then 50
+     * groups.  `(>= id 458752)` rules the singletons' chunks out and keeps
+     * every row it samples among the rest — those rows stand for the
+     * selection (population P), not the table: the slices.  The table's
+     * estimate (the singletons' share) took the rewrite. */
+    (void)ray_test_rm_rf(ray_test_tmp("/tmp/rayforce_test_cd_zone"));
+    setup = ray_eval_str(ray_test_tmp(
+        "(set zr (til 1048576)) (set zl (< zr 458752))"
+        "(.db.splayed.set \"/tmp/rayforce_test_cd_zone/t/\" (table [id k x]"
+        " (list zr (+ (* zl (+ 1000 zr)) (* (- 1 zl) (% zr 50))) (% (* zr 7919) 1000003))))"
+        "(set Tz (.db.splayed.get \"/tmp/rayforce_test_cd_zone/t/\")) (set zr 0) (set zl 0)"));
+    TEST_ASSERT_NOT_NULL(setup); TEST_ASSERT_FALSE(RAY_IS_ERR(setup));
+    ray_release(setup);
+    {
+        ray_t* tz = ray_eval_str("Tz");
+        ray_t* w  = ray_eval_str("(quote (>= id 458752))");
+        TEST_ASSERT_TRUE(tz && !RAY_IS_ERR(tz) && w && !RAY_IS_ERR(w));
+        const int64_t* rows = NULL;
+        int64_t nrows = 0, pop = 0;
+        ray_t* hdr = query_cd_gate_where_rows(tz, w, N, &rows, &nrows, &pop);
+        TEST_ASSERT_NOT_NULL(hdr);
+        TEST_ASSERT_EQ_I(pop, N - 458752);
+        TEST_ASSERT_EQ_I(nrows, 262144);
+        int64_t below = 0;
+        for (int64_t j = 0; j < nrows; j++) if (rows[j] < 458752) below++;
+        TEST_ASSERT_EQ_I(below, 0);
+        scratch_free(hdr);
+        ray_release(w); ray_release(tz);
+        uint64_t rw0, sl0, rw1, sl1;
+        ray_query_test_cd_gate(&rw0, &sl0);
+        ray_t* got = ray_eval_str("(count (select {from: Tz where: (>= id 458752) by: k n: (count (distinct x))}))");
+        ray_query_test_cd_gate(&rw1, &sl1);
+        TEST_ASSERT_FMT(got && !RAY_IS_ERR(got) && got->type == -RAY_I64 && got->i64 == 50, "zone-gated select");
+        ray_release(got);
+        TEST_ASSERT_FMT(rw1 - rw0 == 0 && sl1 - sl0 == 1, "zone-gated select: %llu rewrites, %llu slices",
+                        (unsigned long long)(rw1 - rw0), (unsigned long long)(sl1 - sl0));
+    }
+    setup = ray_eval_str("(set Tz 0)");
+    if (setup) ray_release(setup);
+    (void)ray_test_rm_rf(ray_test_tmp("/tmp/rayforce_test_cd_zone"));
+
     /* 524,288 groups of 19 rows over 10 M rows, within the band: the
      * tuples decide — a twentieth of the rows (K determines X) take the
      * rewrite, every row distinct the slices */
@@ -4516,8 +6509,10 @@ static test_result_t test_cd_route(void) {
     TEST_ASSERT_FALSE(ray_cd_two_pass_preferred(k, 1, x, NULL, 10000000, 0, 28));
     ray_release(k[0]); ray_release(x);
     /* the same two over a sorted key, read through the blocks */
-    k[0] = ray_eval_str("(div c10 19)");
-    x = ray_eval_str("(div c10 38)");
+    k[0] = cdr_div(10000000, 19);   /* (div c10 19) */
+    x = cdr_div(10000000, 38);      /* (div c10 38) */
+    TEST_ASSERT_NOT_NULL(k[0]); TEST_ASSERT_NOT_NULL(x);
+    TEST_ASSERT_TRUE(cdr_same(k[0], "(div cr 19)") && cdr_same(x, "(div cr 38)"));
     TEST_ASSERT_TRUE(ray_cd_two_pass_preferred(k, 1, x, NULL, 10000000, 0, 28));
     ray_release(x);
     x = ray_eval_str("c10");
@@ -4620,6 +6615,16 @@ static test_result_t test_cd_route(void) {
         w = ray_eval_str("(quote (>= k 0))");
         TEST_ASSERT_NULL(query_cd_gate_where_rows(tw, w, N, &rows, &nrows, &pop));
         TEST_ASSERT_EQ_I(nrows, N);
+        TEST_ASSERT_EQ_I(pop, N);   /* every row kept: the table's rows */
+        {
+            /* a text predicate: not sampled, no population */
+            ray_t* ts = ray_eval_str("(table [k t] (list (% cr 1000) (as 'STR (% cr 2))))");
+            ray_t* ws = ray_eval_str("(quote (== t \"1\"))");
+            TEST_ASSERT_TRUE(ts && !RAY_IS_ERR(ts) && ws && !RAY_IS_ERR(ws));
+            TEST_ASSERT_NULL(query_cd_gate_where_rows(ts, ws, N, &rows, &nrows, &pop));
+            TEST_ASSERT_EQ_I(pop, 0);
+            ray_release(ws); ray_release(ts);
+        }
         /* the sampled table and its filter leave nothing behind: eight
          * rounds hold no more memory than none */
         ray_release(w);
@@ -4688,9 +6693,1634 @@ static test_result_t test_cd_route(void) {
     PASS();
 }
 
+/* The rewrite and the slices answer a grouped distinct count alike, column
+ * for column and row for row (ray_query_test_cd_route forces each): with no
+ * key projection, under a where:, with a single key's projection, and with
+ * a composite key's projections ({a: a b: b ... by: [a b]}), which the
+ * select folds into the key (#1235, and #1237 for a single key, written
+ * before or after the count): the keys first on both routes, the answer of
+ * the select without them.  At 3,000 rows over 1,000 groups and at 300,000
+ * rows over 100,000. */
+static test_result_t test_cd_route_key_proj(void) {
+    /* 8 workers partition the dense slab the tie cases cut (a single
+     * worker would not) */
+    ray_pool_destroy();
+    TEST_ASSERT_EQ_I(ray_pool_init_total(8), RAY_OK);
+    /* ref: the select a composite key's projections fold into */
+    static const struct { const char* q; const char* ref; } qs[] = {
+        { "(select {a: a b: b u: (count (distinct h)) from: Tq by: [a b]})",
+          "(select {u: (count (distinct h)) from: Tq by: [a b]})" },
+        { "(select {a: a b: b u: (count (distinct h)) from: Tq by: {a: a b: b}})",
+          "(select {u: (count (distinct h)) from: Tq by: [a b]})" },
+        { "(select {u: (count (distinct h)) from: Tq by: [a b]})", NULL },
+        { "(select {u: (count (distinct h)) from: Tq where: (>= h 0) by: [a b]})", NULL },
+        { "(select {a: a u: (count (distinct h)) from: Tq where: (>= h 0) by: a})",
+          "(select {u: (count (distinct h)) from: Tq where: (>= h 0) by: a})" },
+        { "(select {u: (count (distinct h)) a: a from: Tq where: (>= h 0) by: a})",
+          "(select {u: (count (distinct h)) from: Tq where: (>= h 0) by: a})" },
+    };
+    static const char* const mk[] = {
+        "(set qi (til 3000)) (set q0 (% (* qi 7919) 1000))",
+        "(set qi (til 300000)) (set q0 (% (* qi 7919) 100000))",
+    };
+    for (size_t m = 0; m < sizeof mk / sizeof mk[0]; m++) {
+        char src[512];
+        snprintf(src, sizeof src, "%s (set Tq (table [a b h] (list (as 'I32 (%% q0 100))"
+                 " (as 'I32 (div q0 100)) (%% (* qi 104729) 1000003))))", mk[m]);
+        ray_t* setup = ray_eval_str(src);
+        TEST_ASSERT_NOT_NULL(setup); TEST_ASSERT_FALSE(RAY_IS_ERR(setup));
+        ray_release(setup);
+        for (size_t i = 0; i < sizeof qs / sizeof qs[0]; i++) {
+            ray_t* got[2];
+            uint64_t rw0, sl0, rw1, sl1;
+            for (int r = 0; r < 2; r++) {
+                ray_query_test_cd_route(r + 1);
+                ray_query_test_cd_gate(&rw0, &sl0);
+                got[r] = ray_eval_str(qs[i].q);
+                ray_query_test_cd_gate(&rw1, &sl1);
+                ray_query_test_cd_route(0);
+                TEST_ASSERT_FMT(got[r] && !RAY_IS_ERR(got[r]) && got[r]->type == RAY_TABLE,
+                                "size %zu query %zu route %d", m, i, r + 1);
+                TEST_ASSERT_FMT(rw1 - rw0 == (r == 0 ? 1u : 0u) && sl1 - sl0 == (r == 1 ? 1u : 0u),
+                                "size %zu query %zu route %d: %llu rewrites, %llu slices", m, i, r + 1,
+                                (unsigned long long)(rw1 - rw0), (unsigned long long)(sl1 - sl0));
+            }
+            ray_t* ref = qs[i].ref ? ray_eval_str(qs[i].ref) : NULL;
+            TEST_ASSERT_FMT(!qs[i].ref || (ref && !RAY_IS_ERR(ref)), "size %zu query %zu: reference", m, i);
+            ray_t* fr = ref ? ray_fmt(ref, 0) : NULL;
+            if (ref) ray_release(ref);
+            ray_t* fa = ray_fmt(got[0], 0);
+            ray_t* fb = ray_fmt(got[1], 0);
+            bool same = fa && fb && ray_str_len(fa) == ray_str_len(fb) &&
+                        memcmp(ray_str_ptr(fa), ray_str_ptr(fb), ray_str_len(fa)) == 0;
+            bool as_ref = !fr || (fa && ray_str_len(fr) == ray_str_len(fa) &&
+                                  memcmp(ray_str_ptr(fr), ray_str_ptr(fa), ray_str_len(fa)) == 0);
+            if (fa) ray_release(fa);
+            if (fb) ray_release(fb);
+            if (fr) ray_release(fr);
+            ray_release(got[0]); ray_release(got[1]);
+            TEST_ASSERT_FMT(same, "size %zu query %zu: the routes differ", m, i);
+            TEST_ASSERT_FMT(as_ref, "size %zu query %zu: not the select without the projections", m, i);
+        }
+    }
+    /* Ties under desc:/take:: groups of a few rows count the same few
+     * values, and both routes keep the tied groups the full stable sort
+     * would, in its order.  The rewrite's outer group cut them from a
+     * partitioned slab in slab order (key 1, 129, 257, ... at 28 workers,
+     * 1, 65, 129, ... at 8) where the slices' sort keeps 1, 2, 3, ... */
+    static const char* const tq[] = {
+        "(select {k: k u: (count (distinct h)) from: Tt where: (> g 0) by: k desc: u take: 5})",
+        "(select {k: k u: (count (distinct h)) from: Tt where: (> g 0) by: k desc: u take: 1000})",
+        "(select {k: k u: (count (distinct h)) from: Tt where: (> g 0) by: k asc: u take: 5})",
+        "(select {u: (count (distinct h)) from: Tt where: (> g 0) by: [a b] desc: u take: 5})",
+        "(select {k: k u: (count (distinct h)) from: Tt where: (> g 0) by: k desc: u})",
+    };
+    static const char* const tm[] = {
+        "(set ti (til 300000)) (set tk (% (* ti 7919) 100000))",
+        "(set ti (til 3000)) (set tk (% (* ti 7919) 1000))",
+        "(set ti (til 1200000)) (set tk (% (* ti 7919) 1000000))",
+    };
+    for (size_t m = 0; m < sizeof tm / sizeof tm[0]; m++) {
+        char src[512];
+        snprintf(src, sizeof src, "%s (set Tt (table [k a b h g] (list tk (as 'I32 (%% tk 1000))"
+                 " (as 'I32 (div tk 1000)) (%% (* ti 104729) 1000003) (%% ti 10))))", tm[m]);
+        ray_t* setup = ray_eval_str(src);
+        TEST_ASSERT_NOT_NULL(setup); TEST_ASSERT_FALSE(RAY_IS_ERR(setup));
+        ray_release(setup);
+        for (size_t i = 0; i < sizeof tq / sizeof tq[0]; i++) {
+            ray_t* got[2];
+            for (int r = 0; r < 2; r++) {
+                ray_query_test_cd_route(r + 1);
+                got[r] = ray_eval_str(tq[i]);
+                ray_query_test_cd_route(0);
+                TEST_ASSERT_FMT(got[r] && !RAY_IS_ERR(got[r]) && got[r]->type == RAY_TABLE,
+                                "ties %zu query %zu route %d", m, i, r + 1);
+            }
+            ray_t* fa = ray_fmt(got[0], 0);
+            ray_t* fb = ray_fmt(got[1], 0);
+            bool same = fa && fb && ray_str_len(fa) == ray_str_len(fb) &&
+                        memcmp(ray_str_ptr(fa), ray_str_ptr(fb), ray_str_len(fa)) == 0;
+            if (fa) ray_release(fa);
+            if (fb) ray_release(fb);
+            ray_release(got[0]); ray_release(got[1]);
+            TEST_ASSERT_FMT(same, "ties %zu query %zu: the routes differ", m, i);
+        }
+    }
+    ray_t* r = ray_eval_str("(set Tq 0) (set qi 0) (set q0 0) (set Tt 0) (set ti 0) (set tk 0)");
+    if (r) ray_release(r);
+    PASS();
+}
+
+/* An unordered `take: N` keeps the first N groups seen (pipeline.md), on
+ * the two-pass rewrite as on the gate's own choice: the passes count every
+ * group in key order, and the rewrite picks the first N seen out of them.
+ * Keys whose first-seen order is not their key order (k*7919 mod m), with
+ * and without a where:, a key with nulls, a SYM key, a composite key, a
+ * take past the group count (2000 over 40 groups; 200000 over kl's 150003
+ * at 300,000 rows, with the pick's small set off: every group, in
+ * first-seen order, as `(count x)` gives them), and a key whose 4th group
+ * first shows past the small set's row budget (kl, take 5).  Flat at 3,000 and 300,000
+ * rows, and parted (which the rewrite declines).  The answer is the
+ * groups' keys and counts ordered by first selected row, the count taken
+ * over an expression (not the rewrite's shape); `(count x)` under the same
+ * take keeps the same groups in the same order.  Pinned at 8 workers. */
+static test_result_t test_cd_first_n_take(void) {
+    ray_pool_destroy();
+    TEST_ASSERT_EQ_I(ray_pool_init_total(8), RAY_OK);
+    char dir[96];
+    snprintf(dir, sizeof dir, "/tmp/rf_cd_first_n_%lld", wave_pid());
+    (void)ray_test_rm_rf(dir);
+    static const char* const mk[] = {
+        "(set fi (til 3000))", "(set fi (til 300000))",
+    };
+    static const char* const wh[] = { "", " where: (> i 600)", " where: (> k 3)", " where: (== i 5)" };
+    static const struct { const char* by; const char* cols; } ks[] = {
+        { "k", "(at R 'k)" }, { "kn", "(at R 'kn)" }, { "kh", "(at R 'kh)" }, { "kl", "(at R 'kl)" },
+        { "s", "(at R 's)" },
+        { "[k k2]", "(at R 'k) (at R 'k2)" }, { "[s k2]", "(at R 's) (at R 'k2)" },
+    };
+    static const int takes[] = { 5, 2000, 200000 };
+    for (size_t m = 0; m < sizeof mk / sizeof mk[0] + 1; m++) {
+        bool parted = m == sizeof mk / sizeof mk[0];
+        char src[1024];
+        snprintf(src, sizeof src, "%s (set fk (%% (* fi 7919) 40))"
+                 " (set Tf (table [k kn kh kl s k2 x i] (list fk"
+                 " (at (concat (til 40) 0Nl) (+ fk (* (as 'I64 (== (%% fi 11) 3)) (- 40 fk))))"
+                 " (%% (* fi 7919) 60000)"
+                 " (+ (* (as 'I64 (< fi 150000)) (%% fi 3)) (* (as 'I64 (>= fi 150000)) fi)) (as 'SYM (as 'STR (%% (* fi 31) 50))) (%% fi 7) (%% fi 1000)"
+                 " (+ 1 (%% fi 997)))))", parted ? mk[1] : mk[m]);
+        ray_t* setup = ray_eval_str(src);
+        TEST_ASSERT_NOT_NULL(setup); TEST_ASSERT_FALSE(RAY_IS_ERR(setup));
+        ray_release(setup);
+        if (parted) {
+            snprintf(src, sizeof src,
+                     "(.db.splayed.set \"%s/1/t/\" (take Tf 150000))"
+                     " (.db.splayed.set \"%s/2/t/\" (take Tf -150000))"
+                     " (set Tf (.db.parted.get \"%s/\" 't))", dir, dir, dir);
+            setup = ray_eval_str(src);
+            TEST_ASSERT_FMT(setup && !RAY_IS_ERR(setup), "parted store");
+            ray_release(setup);
+        }
+        for (size_t w = 0; w < sizeof wh / sizeof wh[0]; w++) {
+            char q[512];
+            snprintf(q, sizeof q, "(set Wf (select {from: Tf%s})) (set Wf (update {from: Wf rid: (til (count Wf))}))",
+                     wh[w]);
+            setup = ray_eval_str(q);
+            TEST_ASSERT_FMT(setup && !RAY_IS_ERR(setup), "where %zu", w);
+            ray_release(setup);
+            for (size_t k = 0; k < sizeof ks / sizeof ks[0]; k++) {
+                char ref[512];
+                snprintf(ref, sizeof ref, "(set Of (xasc (select {from: Wf by: %s f: (min rid)"
+                         " u: (count (distinct (+ x 0)))}) 'f))", ks[k].by);
+                setup = ray_eval_str(ref);
+                TEST_ASSERT_FMT(setup && !RAY_IS_ERR(setup), "%s", ref);
+                ray_release(setup);
+                for (size_t n = 0; n < sizeof takes / sizeof takes[0]; n++) {
+                    snprintf(ref, sizeof ref, "(do (set R (take Of (min %d (count Of)))) (list %s (at R 'u)))",
+                             takes[n], ks[k].cols);
+                    ray_t* want = ray_eval_str(ref);
+                    TEST_ASSERT_FMT(want && !RAY_IS_ERR(want), "%s", ref);
+                    ray_t* fw = ray_fmt(want, 0);
+                    ray_release(want);
+                    /* the keys alone, and those of `(count x)` under the take */
+                    snprintf(ref, sizeof ref, "(do (set R (take Of (min %d (count Of)))) (list %s))",
+                             takes[n], ks[k].cols);
+                    ray_t* wk = ray_eval_str(ref);
+                    snprintf(q, sizeof q, "(do (set R (select {from: Tf%s by: %s c: (count x) take: %d}))"
+                             " (list %s))", wh[w], ks[k].by, takes[n], ks[k].cols);
+                    ray_t* ck = ray_eval_str(q);
+                    TEST_ASSERT_FMT(wk && !RAY_IS_ERR(wk) && ck && !RAY_IS_ERR(ck), "%s", q);
+                    ray_t* fwk = ray_fmt(wk, 0);
+                    ray_t* fck = ray_fmt(ck, 0);
+                    ray_release(wk); ray_release(ck);
+                    bool csame = fwk && fck && ray_str_len(fwk) == ray_str_len(fck) &&
+                                 memcmp(ray_str_ptr(fwk), ray_str_ptr(fck), ray_str_len(fwk)) == 0;
+                    TEST_ASSERT_FMT(csame, "size %zu: %s: %.160s, first seen %.160s", m, q,
+                                    fck ? ray_str_ptr(fck) : "", fwk ? ray_str_ptr(fwk) : "");
+                    if (fwk) ray_release(fwk);
+                    if (fck) ray_release(fck);
+                    /* 200000 finds every group's first row, past the small set */
+                    ray_query_test_cd_firstn_set_max(takes[n] == 200000 ? 0 : -1);
+                    for (int r = 0; r < (parted ? 1 : 2); r++) {   /* the gate, the rewrite; parted: never the rewrite */
+                        snprintf(q, sizeof q, "(do (set R (select {from: Tf%s by: %s u: (count (distinct x))"
+                                 " take: %d})) (list %s (at R 'u)))", wh[w], ks[k].by, takes[n], ks[k].cols);
+                        uint64_t rw0, sl0, rw1, sl1;
+                        ray_query_test_cd_route(r);
+                        ray_query_test_cd_gate(&rw0, &sl0);
+                        ray_t* got = ray_eval_str(q);
+                        ray_query_test_cd_gate(&rw1, &sl1);
+                        ray_query_test_cd_route(0);
+                        TEST_ASSERT_FMT(got && !RAY_IS_ERR(got), "%s route %d", q, r);
+                        /* forced, a flat table takes the rewrite (the fused
+                         * kernel serves one key at 300,000 rows unfiltered) */
+                        if (r == 1 && !parted && (m == 0 || w > 0 || ks[k].by[0] == '['))
+                            TEST_ASSERT_FMT(rw1 - rw0 == 1, "%s: not on the rewrite", q);
+                        ray_t* fg = ray_fmt(got, 0);
+                        ray_release(got);
+                        bool same = fg && fw && ray_str_len(fg) == ray_str_len(fw) &&
+                                    memcmp(ray_str_ptr(fg), ray_str_ptr(fw), ray_str_len(fg)) == 0;
+                        TEST_ASSERT_FMT(same, "size %zu: %s route %d: %.160s, first seen %.160s", m, q, r,
+                                        fg ? ray_str_ptr(fg) : "", fw ? ray_str_ptr(fw) : "");
+                        if (fg) ray_release(fg);
+                    }
+                    ray_query_test_cd_firstn_set_max(-1);
+                    if (fw) ray_release(fw);
+                }
+            }
+        }
+    }
+    ray_t* r = ray_eval_str("(set Tf 0) (set Wf 0) (set Of 0) (set R 0) (set fi 0) (set fk 0)");
+    if (r) ray_release(r);
+    (void)ray_test_rm_rf(dir);
+    PASS();
+}
+
+/* Cancellation under the rewrite's first-N pick.  The pool skips every
+ * ticket of a cancelled query, so a dispatch the cancel lands before writes
+ * none of its output: the ranks of the small set's probe, the emptied
+ * table, the built entries, the first rows, their copy for the sort, the
+ * sort's permutation.  Each query, the rewrite forced, runs once per
+ * dispatch it makes with the cancel landing right before that dispatch
+ * (ray_pool_test_cancel_at, both modes), over blocks filled with garbage
+ * (ray_heap_test_scribble): each run is `cancel` leaving no block behind,
+ * or the answer, never a pick read from unwritten buffers (a permutation
+ * of garbage indexed the first rows out of bounds).  The small set (take
+ * 5 and 100000 of 150000 groups), and with it off 100000 and every group
+ * (200000).  No
+ * where: until the gate's sample of it checks for a cancel (#1246).
+ * Pinned at 8 workers. */
+/* Blocks live over every heap: a worker's block the main thread frees
+ * counts its alloc on one heap and its free on another. */
+static int64_t cdn_live_blocks(void) {
+    int64_t live = 0;
+    for (int h = 0; h < RAY_HEAP_REGISTRY_SIZE; h++) {
+        ray_heap_t* hp = ray_heap_registry[h];
+        if (hp) live += (int64_t)hp->stats.alloc_count - (int64_t)hp->stats.free_count;
+    }
+    return live;
+}
+
+static test_result_t test_cd_first_n_cancel_at_dispatch(void) {
+    ray_pool_destroy();
+    TEST_ASSERT_EQ_I(ray_pool_init_total(8), RAY_OK);
+    ray_t* setup = ray_eval_str("(set zi (til 150000))"
+        " (set Tz (table [kh k2 x i] (list (% (* zi 7919) 200003) (% zi 7) (% zi 1000) (% zi 997))))");
+    TEST_ASSERT_TRUE(setup && !RAY_IS_ERR(setup)); ray_release(setup);
+    /* cap: the small set's (-1: the default; 0: every group's first row) */
+    static const struct { const char* q; int64_t cap; } qs[] = {
+        { "(select {u: (count (distinct x)) from: Tz by: [kh k2] take: 5})", -1 },
+        { "(select {u: (count (distinct x)) from: Tz by: [kh k2] take: 100000})", -1 },
+        { "(select {u: (count (distinct x)) from: Tz by: [kh k2] take: 100000})", 0 },
+        { "(select {u: (count (distinct x)) from: Tz by: [kh k2] take: 200000})", 0 },
+    };
+    int cancelled = 0, answered = 0;
+    for (size_t i = 0; i < sizeof qs / sizeof qs[0]; i++) {
+        ray_query_test_cd_route(1);
+        ray_query_test_cd_firstn_set_max(qs[i].cap);
+        ray_t* ref = ray_eval_str(qs[i].q);
+        TEST_ASSERT_FMT(ref && !RAY_IS_ERR(ref) && ref->type == RAY_TABLE, "%s", qs[i].q);
+        ray_t* fr = ray_fmt(ref, 0);
+        ray_release(ref);
+        ray_heap_test_scribble(true);
+        /* mode 0, a cancel request, up to the first run that answers (armed
+         * past the query's last dispatch); mode 1, the pool's flag alone,
+         * over those dispatches */
+        int last = 96;
+        for (int mode = 0; mode < 2; mode++)
+            for (int k = 1; k <= last; k++) {
+                ray_heap_gc();
+                int64_t live0 = cdn_live_blocks();
+                ray_pool_test_cancel_at((uint32_t)k, mode == 1);
+                ray_t* got = ray_eval_str(qs[i].q);
+                ray_pool_test_cancel_at(0, false);
+                ray_clear_interrupt();
+                atomic_store_explicit(&ray_pool_get()->cancelled, 0, memory_order_relaxed);
+                bool ok = got != NULL;
+                if (ok && RAY_IS_ERR(got)) {
+                    ok = strcmp(ray_err_code(got), "cancel") == 0;
+                    ray_error_free(got);
+                    ray_heap_gc();
+                    int64_t live = cdn_live_blocks() - live0;
+                    if (!ok || live) { ray_heap_test_scribble(false); ray_query_test_cd_route(0); ray_query_test_cd_firstn_set_max(-1); }
+                    TEST_ASSERT_FMT(ok, "%s, mode %d, cancel before dispatch %d: an error other than cancel",
+                                    qs[i].q, mode, k);
+                    TEST_ASSERT_FMT(live == 0, "%s, mode %d, cancel before dispatch %d: %lld blocks left",
+                                    qs[i].q, mode, k, (long long)live);
+                    cancelled++;
+                    continue;
+                }
+                ray_t* fg = ok ? ray_fmt(got, 0) : NULL;
+                if (got) ray_release(got);
+                ok = fg && fr && ray_str_len(fg) == ray_str_len(fr) &&
+                     memcmp(ray_str_ptr(fg), ray_str_ptr(fr), ray_str_len(fr)) == 0;
+                if (fg) ray_release(fg);
+                if (!ok) { ray_heap_test_scribble(false); ray_query_test_cd_route(0); ray_query_test_cd_firstn_set_max(-1); }
+                TEST_ASSERT_FMT(ok, "%s, mode %d, cancel before dispatch %d: not the answer", qs[i].q, mode, k);
+                answered++;
+                if (mode == 0) { last = k - 1; break; }
+            }
+        ray_heap_test_scribble(false);
+        if (fr) ray_release(fr);
+    }
+    ray_query_test_cd_route(0);
+    ray_query_test_cd_firstn_set_max(-1);
+    TEST_ASSERT_FMT(cancelled > 0 && answered > 0, "%d cancelled, %d answered", cancelled, answered);
+    ray_t* r = ray_eval_str("(set Tz 0) (set zi 0)");
+    if (r) ray_release(r);
+    PASS();
+}
+
+/* A top-N cut over a partitioned dense slab (agg_dense_lean_select) keeps
+ * the groups tied at the threshold that the stable sort would take — tied
+ * exactly, not as doubles: 64-bit values past 2^53 that a double cannot tell
+ * apart (an I64 or TIMESTAMP near 1.7e18, spaced 256 apart) are ranked by
+ * their own values.  Each answer is the full sort's first rows.  Pinned at 8
+ * workers, which partition the slab (a single worker would not). */
+static test_result_t test_topn_ties_exact(void) {
+    ray_pool_destroy();
+    TEST_ASSERT_EQ_I(ray_pool_init_total(8), RAY_OK);
+    ray_t* setup = ray_eval_str(
+        "(set ti (til 1000000)) (set tk (% ti 100000))"
+        "(set tv (+ 1700000000000000000 (+ (* (== tk 99999) 100) (* (== tk 99998) 50))))"
+        "(set tw (- 1700000000000000000 (+ (* (== tk 99999) 100) (* (== tk 99998) 50))))"
+        "(set Ti (table [k v w] (list tk tv tw)))"
+        "(set Tt (table [k v w] (list tk (as 'TIMESTAMP tv) (as 'TIMESTAMP tw))))"
+        "(set ti 0) (set tk 0) (set tv 0) (set tw 0)");
+    TEST_ASSERT_NOT_NULL(setup); TEST_ASSERT_FALSE(RAY_IS_ERR(setup));
+    ray_release(setup);
+    static const char* const tbls[] = { "Ti", "Tt" };
+    static const char* const aggs[][2] = {
+        { "(max v)", "desc" }, { "(min w)", "asc" }, { "(max w)", "desc" }, { "(min v)", "asc" },
+    };
+    static const int takes[] = { 2, 5, 3000 };
+    for (size_t t = 0; t < 2; t++)
+        for (size_t a = 0; a < sizeof aggs / sizeof aggs[0]; a++)
+            for (size_t n = 0; n < sizeof takes / sizeof takes[0]; n++) {
+                char q[256], ref[256];
+                snprintf(q, sizeof q, "(select {k: k m: %s from: %s by: k %s: m take: %d})",
+                         aggs[a][0], tbls[t], aggs[a][1], takes[n]);
+                snprintf(ref, sizeof ref, "(take (select {k: k m: %s from: %s by: k %s: m}) %d)",
+                         aggs[a][0], tbls[t], aggs[a][1], takes[n]);
+                ray_t* got = ray_eval_str(q);
+                ray_t* want = ray_eval_str(ref);
+                TEST_ASSERT_FMT(got && !RAY_IS_ERR(got) && want && !RAY_IS_ERR(want), "%s", q);
+                ray_t* fg = ray_fmt(got, 0);
+                ray_t* fw = ray_fmt(want, 0);
+                bool same = fg && fw && ray_str_len(fg) == ray_str_len(fw) &&
+                            memcmp(ray_str_ptr(fg), ray_str_ptr(fw), ray_str_len(fg)) == 0;
+                TEST_ASSERT_FMT(same, "%s: %.120s, the full sort %.120s", q,
+                                fg ? ray_str_ptr(fg) : "", fw ? ray_str_ptr(fw) : "");
+                if (fg) ray_release(fg);
+                if (fw) ray_release(fw);
+                ray_release(got); ray_release(want);
+            }
+    /* the winners themselves: the two keys off the base */
+    ray_t* k = ray_eval_str("(at (select {k: k m: (max v) from: Ti by: k desc: m take: 2}) 'k)");
+    TEST_ASSERT_TRUE(k && !RAY_IS_ERR(k) && k->type == RAY_I64 && k->len == 2);
+    TEST_ASSERT_EQ_I(((int64_t*)ray_data(k))[0], 99999);
+    TEST_ASSERT_EQ_I(((int64_t*)ray_data(k))[1], 99998);
+    ray_release(k);
+    ray_t* r = ray_eval_str("(set Ti 0) (set Tt 0)");
+    if (r) ray_release(r);
+    PASS();
+}
+
+/* Live blocks over every heap of the process (worker heaps included), the
+ * deferred cross-heap frees drained first. */
+static int64_t cdg_live_blocks(void) {
+    ray_heap_gc();
+    int64_t live = 0;
+    for (int i = 0; i < RAY_HEAP_REGISTRY_SIZE; i++) {
+        const ray_heap_t* h = ray_heap_registry[i];
+        if (h) live += (int64_t)h->stats.alloc_count - (int64_t)h->stats.free_count;
+    }
+    return live;
+}
+
+/* The distinct-count route gate samples a where: before the select runs
+ * (query_cd_gate_where_rows): it gathers the predicate's columns at the
+ * sampled rows and filters them, both on the pool.  A cancel landing before
+ * any dispatch of the query, the gate's among them, answers `cancel` with
+ * every block freed, or (armed past the last dispatch) the answer — never a
+ * sample read from rows the skipped tasks left unwritten (heap scribbled:
+ * garbage indices into the sampled rows).  Over a flat table and a splayed
+ * one, whose sorted column the zone gate cuts into chunks; a cancel request
+ * (mode 0) and the pool's flag alone (mode 1). */
+static test_result_t test_cd_gate_cancel_at_dispatch(void) {
+    ray_pool_destroy();
+    TEST_ASSERT_EQ_I(ray_pool_init_total(8), RAY_OK);
+    (void)ray_test_rm_rf(ray_test_tmp("/tmp/rayforce_test_cdg_cancel"));
+    ray_t* r = ray_eval_str(ray_test_tmp(
+        "(set fi (til 300000))"
+        "(set Tc (table [i kh k5 x] (list fi (% (* fi 7919) 200003) (% (* fi 7919) 5003) (% (* fi 104729) 1000003))))"
+        "(set Tc (select {i: i kh: kh k5: k5 x: x xf: (as 'F32 x) k3: (% i 3) from: Tc}))"
+        "(.db.splayed.set \"/tmp/rayforce_test_cdg_cancel/t/\" Tc)"
+        "(set Ts (.db.splayed.get \"/tmp/rayforce_test_cdg_cancel/t/\")) (set fj fi) (set fi 0)"));
+    TEST_ASSERT_NOT_NULL(r); TEST_ASSERT_FALSE(RAY_IS_ERR(r)); ray_release(r);
+    /* route 2: the slices forced past the gate — the row-to-group probe
+     * over 300,000 rows, then the per-group distinct counts: 200,003 groups
+     * by the partitioned global kernel (ray_count_distinct_per_group), 5,003
+     * by the per-group slices (count_distinct_per_group_buf); their serial
+     * loop for an F32 column, and for 3 groups (a gather per group, over
+     * rows the slices' scatter lists).  Route -1: not the gate's, a take:
+     * the top-N matcher evaluates (positive_take_i64), on the pool. */
+    static const struct { const char* q; int route; } qd[] = {
+        { "(select {u: (count (distinct x)) from: Tc where: (> i 2) by: kh take: 100000})", 0 },
+        { "(select {u: (count (distinct x)) from: Tc where: (< x 500000) by: kh})", 0 },
+        { "(select {u: (count (distinct x)) from: Tc where: (> i 2) by: k5 desc: u take: (count (where (> fj 299990)))})", -1 },
+        { "(select {u: (count (distinct x)) from: Ts where: (> i 2) by: kh take: 100000})", 0 },
+        { "(select {u: (count (distinct x)) from: Ts where: (>= i 131072) by: kh})", 0 },
+        { "(select {u: (count (distinct x)) from: Ts where: (and (>= i 70000) (< i 200000)) by: kh})", 0 },
+        { "(select {u: (count (distinct x)) from: Tc where: (> i 2) by: kh})", 2 },
+        { "(select {u: (count (distinct x)) from: Tc where: (> i 2) by: k5})", 2 },
+        { "(select {u: (count (distinct x)) from: Ts where: (>= i 65536) by: kh})", 2 },
+        { "(select {u: (count (distinct xf)) from: Tc where: (> i 2) by: k5})", 2 },
+        { "(select {u: (count (distinct x)) from: Tc where: (> i 2) by: k3})", 2 },
+    };
+    const char* qs[sizeof qd / sizeof qd[0]];
+    for (size_t qi = 0; qi < sizeof qd / sizeof qd[0]; qi++) qs[qi] = qd[qi].q;
+    for (size_t qi = 0; qi < sizeof qs / sizeof qs[0]; qi++) {
+        uint64_t rw0, sl0, rw1, sl1;
+        ray_query_test_cd_route(qd[qi].route > 0 ? qd[qi].route : 0);
+        ray_query_test_cd_gate(&rw0, &sl0);
+        ray_t* want = ray_eval_str(qs[qi]);
+        ray_query_test_cd_gate(&rw1, &sl1);
+        TEST_ASSERT_FMT(want && !RAY_IS_ERR(want), "%s: the plain query fails", qs[qi]);
+        TEST_ASSERT_FMT(qd[qi].route < 0 || rw1 + sl1 == rw0 + sl0 + 1, "%s: the gate is not reached", qs[qi]);
+        ray_t* ws = ray_fmt(want, 0);
+        ray_release(want);
+        int cancelled = 0, answered = 0;
+        /* modes 2, 3: 0, 1 with select's cancel net off, which would hide a
+         * stage that answers from the unwritten output (the route-2 stages) */
+        for (int mode = 0; mode < (qd[qi].route == 2 ? 4 : 2); mode++) {
+            ray_query_test_cancel_net_off(mode >= 2);
+            for (int k = 1; k <= 96; k++) {
+                int64_t live0 = cdg_live_blocks();
+                ray_heap_test_scribble(true);
+                ray_pool_test_cancel_at((uint32_t)k, mode & 1);
+                ray_t* got = ray_eval_str(qs[qi]);
+                ray_pool_test_cancel_at(0, false);
+                ray_heap_test_scribble(false);
+                ray_clear_interrupt();
+                if (!got) { ray_test_hooks_off(); ray_release(ws); }
+                TEST_ASSERT_FMT(got != NULL, "%s mode %d, cancel before dispatch %d: NULL", qs[qi], mode, k);
+                if (RAY_IS_ERR(got)) {
+                    char code[16];
+                    snprintf(code, sizeof code, "%s", ray_err_code(got));
+                    bool is_cancel = strcmp(code, "cancel") == 0;
+                    ray_error_free(got);
+                    int64_t live = cdg_live_blocks() - live0;
+                    if (!is_cancel || live) ray_release(ws);
+                    TEST_ASSERT_FMT(is_cancel, "%s mode %d, cancel before dispatch %d: %s, not cancel",
+                                    qs[qi], mode, k, code);
+                    TEST_ASSERT_FMT(live == 0, "%s mode %d, cancel before dispatch %d: %lld blocks left",
+                                    qs[qi], mode, k, (long long)live);
+                    cancelled++;
+                    continue;
+                }
+                ray_t* gs = ray_fmt(got, 0);
+                bool same = gs && ray_str_len(gs) == ray_str_len(ws) &&
+                            memcmp(ray_str_ptr(gs), ray_str_ptr(ws), ray_str_len(ws)) == 0;
+                if (gs) ray_release(gs);
+                ray_release(got);
+                if (!same) ray_release(ws);
+                TEST_ASSERT_FMT(same, "%s mode %d, cancel before dispatch %d: a wrong answer", qs[qi], mode, k);
+                answered++;
+                break;   /* armed past the query's last dispatch */
+            }
+        }
+        ray_release(ws);
+        ray_query_test_cd_route(0);
+        ray_query_test_cancel_net_off(false);
+        TEST_ASSERT_FMT(cancelled > 0, "%s: no run cancelled", qs[qi]);
+        (void)answered;
+    }
+    r = ray_eval_str("(set Tc 0) (set Ts 0) (set fj 0)");
+    if (r) ray_release(r);
+    (void)ray_test_rm_rf(ray_test_tmp("/tmp/rayforce_test_cdg_cancel"));
+    PASS();
+}
+
+/* distinct_radix_first_ids' numeric kernel: a histogram, a scatter of
+ * (value, row) pairs and a per-partition dedup marking first rows, each
+ * pass on the pool reading the one before it.  A cancel landing before any
+ * of its dispatches answers `cancel` with every block freed, or (armed past
+ * the last) the ids — never a mismatch error from a short histogram, nor
+ * counts and marks the skipped dedup left unwritten (heap scribbled).  Over
+ * an I64 column and an F64 one with a null (the only F64 the kernel takes);
+ * a cancel request (mode 0) and the pool's flag alone (mode 1). */
+static test_result_t test_distinct_radix_cancel_at_dispatch(void) {
+    ray_pool_destroy();
+    TEST_ASSERT_EQ_I(ray_pool_init_total(8), RAY_OK);
+    ray_t* r = ray_eval_str("(set di (til 300000)) (set dv (% (* di 7919) 100003))"
+                            " (set dw (concat (as 'F64 dv) (enlist 0Nf))) (set di 0)");
+    TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r)); ray_release(r);
+    static const char* const cols[] = { "dv", "dw" };
+    for (size_t ci = 0; ci < sizeof cols / sizeof cols[0]; ci++) {
+        ray_t* v = ray_eval_str(cols[ci]);
+        TEST_ASSERT_TRUE(v && !RAY_IS_ERR(v));
+        ray_t* want = distinct_radix_first_ids(v);
+        TEST_ASSERT_FMT(want && !RAY_IS_ERR(want) && want->type == RAY_I64, "%s: the kernel declines", cols[ci]);
+        int cancelled = 0;
+        for (int mode = 0; mode < 2; mode++)
+            for (int k = 1; k <= 16; k++) {
+                int64_t live0 = cdg_live_blocks();
+                ray_heap_test_scribble(true);
+                ray_pool_test_cancel_at((uint32_t)k, mode & 1);
+                ray_t* got = distinct_radix_first_ids(v);
+                ray_pool_test_cancel_at(0, false);
+                ray_heap_test_scribble(false);
+                ray_clear_interrupt();
+                if (!got) { ray_release(want); ray_release(v); }
+                TEST_ASSERT_FMT(got != NULL, "%s mode %d, cancel before dispatch %d: NULL", cols[ci], mode, k);
+                if (RAY_IS_ERR(got)) {
+                    char code[16];
+                    snprintf(code, sizeof code, "%s", ray_err_code(got));
+                    bool is_cancel = strcmp(code, "cancel") == 0;
+                    ray_error_free(got);
+                    int64_t live = cdg_live_blocks() - live0;
+                    if (!is_cancel || live) { ray_release(want); ray_release(v); }
+                    TEST_ASSERT_FMT(is_cancel, "%s mode %d, cancel before dispatch %d: %s, not cancel",
+                                    cols[ci], mode, k, code);
+                    TEST_ASSERT_FMT(live == 0, "%s mode %d, cancel before dispatch %d: %lld blocks left",
+                                    cols[ci], mode, k, (long long)live);
+                    cancelled++;
+                    continue;
+                }
+                bool same = got->type == RAY_I64 && got->len == want->len &&
+                            memcmp(ray_data(got), ray_data(want), (size_t)want->len * sizeof(int64_t)) == 0;
+                ray_release(got);
+                if (!same) { ray_release(want); ray_release(v); }
+                TEST_ASSERT_FMT(same, "%s mode %d, cancel before dispatch %d: wrong ids", cols[ci], mode, k);
+                break;   /* armed past the kernel's last dispatch */
+            }
+        ray_release(want);
+        ray_release(v);
+        TEST_ASSERT_FMT(cancelled >= 6, "%s: %d runs cancelled, not one a dispatch and mode", cols[ci], cancelled);
+    }
+    r = ray_eval_str("(set dv 0) (set dw 0)");
+    if (r) ray_release(r);
+    PASS();
+}
+
+/* The eval-level grouping (a STR key beside a non-aggregate, here a literal
+ * vector, which is broadcast without a gather) counts each group's distinct
+ * values through count_distinct_per_group_groups: under 4 groups, or a
+ * column the per-group tasks cannot read (F32), a gather per group on the
+ * pool, then its count (exec_count_distinct, on the pool too: groups of
+ * 100,000 rows).  A cancel landing before any dispatch answers `cancel`
+ * with every block freed, or the answer, with the select's own net off
+ * (modes 2, 3) as on — never a count of a subset the skipped gather left
+ * unwritten (heap scribbled).  The gather has no check of its own: the
+ * flag stays set, so the count's passes run none of their tasks, and its
+ * check after them answers. */
+static test_result_t test_cd_groups_cancel_at_dispatch(void) {
+    ray_pool_destroy();
+    TEST_ASSERT_EQ_I(ray_pool_init_total(8), RAY_OK);
+    ray_t* r = ray_eval_str(
+        "(set gi (til 300000))"
+        "(set Tg (table [s x] (list (as 'STR (% gi 3)) (% (* gi 104729) 1000003))))"
+        "(set Tg (select {s: s x: x xf: (as 'F32 x) from: Tg})) (set gi 0)");
+    TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r)); ray_release(r);
+    static const char* const qs[] = {
+        "(select {u: (count (distinct x)) w: [1 2] from: Tg by: s})",
+        "(select {u: (count (distinct xf)) w: [1 2] from: Tg by: s})",
+    };
+    for (size_t qi = 0; qi < sizeof qs / sizeof qs[0]; qi++) {
+        ray_t* want = ray_eval_str(qs[qi]);
+        TEST_ASSERT_FMT(want && !RAY_IS_ERR(want), "%s: the plain query fails", qs[qi]);
+        ray_t* ws = ray_fmt(want, 0);
+        ray_release(want);
+        int cancelled = 0;
+        for (int mode = 0; mode < 4; mode++) {
+            ray_query_test_cancel_net_off(mode >= 2);
+            for (int k = 1; k <= 96; k++) {
+                int64_t live0 = cdg_live_blocks();
+                ray_heap_test_scribble(true);
+                ray_pool_test_cancel_at((uint32_t)k, mode & 1);
+                ray_t* got = ray_eval_str(qs[qi]);
+                ray_pool_test_cancel_at(0, false);
+                ray_heap_test_scribble(false);
+                ray_clear_interrupt();
+                if (!got) { ray_test_hooks_off(); ray_release(ws); }
+                TEST_ASSERT_FMT(got != NULL, "%s mode %d, cancel before dispatch %d: NULL", qs[qi], mode, k);
+                if (RAY_IS_ERR(got)) {
+                    char code[16];
+                    snprintf(code, sizeof code, "%s", ray_err_code(got));
+                    bool is_cancel = strcmp(code, "cancel") == 0;
+                    ray_error_free(got);
+                    int64_t live = cdg_live_blocks() - live0;
+                    if (!is_cancel || live) { ray_test_hooks_off(); ray_release(ws); }
+                    TEST_ASSERT_FMT(is_cancel, "%s mode %d, cancel before dispatch %d: %s, not cancel",
+                                    qs[qi], mode, k, code);
+                    TEST_ASSERT_FMT(live == 0, "%s mode %d, cancel before dispatch %d: %lld blocks left",
+                                    qs[qi], mode, k, (long long)live);
+                    cancelled++;
+                    continue;
+                }
+                ray_t* gs = ray_fmt(got, 0);
+                bool same = gs && ray_str_len(gs) == ray_str_len(ws) &&
+                            memcmp(ray_str_ptr(gs), ray_str_ptr(ws), ray_str_len(ws)) == 0;
+                if (gs) ray_release(gs);
+                ray_release(got);
+                if (!same) { ray_test_hooks_off(); ray_release(ws); }
+                TEST_ASSERT_FMT(same, "%s mode %d, cancel before dispatch %d: a wrong answer", qs[qi], mode, k);
+                break;   /* armed past the query's last dispatch */
+            }
+        }
+        ray_release(ws);
+        ray_query_test_cancel_net_off(false);
+        TEST_ASSERT_FMT(cancelled > 0, "%s: no run cancelled", qs[qi]);
+    }
+    r = ray_eval_str("(set Tg 0)");
+    if (r) ray_release(r);
+    PASS();
+}
+
+/* A row expression (w: (+ x 1)) beside a per-group count distinct is
+ * evaluated over the table, then gathered group by group, each gather of
+ * 100,000 rows on the pool.  A cancel landing before any dispatch answers
+ * `cancel` with every block freed, or the answer, with the select's own net
+ * off (modes 2, 3) as on — never a w cell the skipped gather left unwritten
+ * (heap scribbled).  Over the evaluator's grouping (a STR key) and the DAG
+ * grouping's scatter to it (a SYM key). */
+static test_result_t test_cd_groups_row_gather_cancel_at_dispatch(void) {
+    ray_pool_destroy();
+    TEST_ASSERT_EQ_I(ray_pool_init_total(8), RAY_OK);
+    ray_t* r = ray_eval_str(
+        "(set gi (til 300000))"
+        "(set Tw (table [s y x] (list (as 'STR (% gi 3)) (as 'SYM (as 'STR (% gi 3)))"
+        " (% (* gi 104729) 1000003)))) (set gi 0)");
+    TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r)); ray_release(r);
+    static const char* const qs[] = {
+        "(select {u: (count (distinct x)) w: (+ x 1) from: Tw by: s})",
+        "(select {u: (count (distinct x)) w: (+ x 1) from: Tw by: y})",
+    };
+    for (size_t qi = 0; qi < sizeof qs / sizeof qs[0]; qi++) {
+        ray_t* want = ray_eval_str(qs[qi]);
+        TEST_ASSERT_FMT(want && !RAY_IS_ERR(want), "%s: the plain query fails", qs[qi]);
+        ray_t* ws = ray_fmt(want, 0);
+        ray_release(want);
+        int cancelled = 0;
+        for (int mode = 0; mode < 4; mode++) {
+            ray_query_test_cancel_net_off(mode >= 2);
+            for (int k = 1; k <= 96; k++) {
+                int64_t live0 = cdg_live_blocks();
+                ray_heap_test_scribble(true);
+                ray_pool_test_cancel_at((uint32_t)k, mode & 1);
+                ray_t* got = ray_eval_str(qs[qi]);
+                ray_pool_test_cancel_at(0, false);
+                ray_heap_test_scribble(false);
+                ray_clear_interrupt();
+                if (!got) { ray_test_hooks_off(); ray_release(ws); }
+                TEST_ASSERT_FMT(got != NULL, "%s mode %d, cancel before dispatch %d: NULL", qs[qi], mode, k);
+                if (RAY_IS_ERR(got)) {
+                    char code[16];
+                    snprintf(code, sizeof code, "%s", ray_err_code(got));
+                    bool is_cancel = strcmp(code, "cancel") == 0;
+                    ray_error_free(got);
+                    int64_t live = cdg_live_blocks() - live0;
+                    if (!is_cancel || live) { ray_test_hooks_off(); ray_release(ws); }
+                    TEST_ASSERT_FMT(is_cancel, "%s mode %d, cancel before dispatch %d: %s, not cancel",
+                                    qs[qi], mode, k, code);
+                    TEST_ASSERT_FMT(live == 0, "%s mode %d, cancel before dispatch %d: %lld blocks left",
+                                    qs[qi], mode, k, (long long)live);
+                    cancelled++;
+                    continue;
+                }
+                ray_t* gs = ray_fmt(got, 0);
+                bool same = gs && ray_str_len(gs) == ray_str_len(ws) &&
+                            memcmp(ray_str_ptr(gs), ray_str_ptr(ws), ray_str_len(ws)) == 0;
+                if (gs) ray_release(gs);
+                ray_release(got);
+                if (!same) { ray_test_hooks_off(); ray_release(ws); }
+                TEST_ASSERT_FMT(same, "%s mode %d, cancel before dispatch %d: a wrong answer", qs[qi], mode, k);
+                break;   /* armed past the query's last dispatch */
+            }
+        }
+        ray_release(ws);
+        ray_query_test_cancel_net_off(false);
+        TEST_ASSERT_FMT(cancelled > 0, "%s: no run cancelled", qs[qi]);
+    }
+    r = ray_eval_str("(set Tw 0)");
+    if (r) ray_release(r);
+    PASS();
+}
+
+/* #1635: a TIMESPAN group key takes the route a TIMESTAMP key holding the
+ * same values takes (v2, in memory and partitioned), not the legacy ladder,
+ * and every answer is the legacy route's (route 1 forces it), byte for
+ * byte: single and two-key, a key with nulls, under where:.  The one
+ * exception is the dense slots (a small range of keys), below. */
+static bool span_key_ser_eq(ray_t* a, ray_t* b) {
+    ray_t* sa = ray_ser(a);
+    ray_t* sb = ray_ser(b);
+    bool eq = sa && sb && !RAY_IS_ERR(sa) && !RAY_IS_ERR(sb) && sa->len == sb->len &&
+              memcmp(ray_data(sa), ray_data(sb), (size_t)sa->len) == 0;
+    if (sa && !RAY_IS_ERR(sa)) ray_release(sa);
+    if (sb && !RAY_IS_ERR(sb)) ray_release(sb);
+    return eq;
+}
+static test_result_t test_timespan_key_v2_route(void) {
+    char dir[96];
+    snprintf(dir, sizeof dir, "/tmp/rf_agg_span_key_%lld", wave_pid());
+    (void)ray_test_rm_rf(dir);
+    char src[1400];
+    snprintf(src, sizeof src,
+        "(set skn 200000) (set skh (%% (* (til skn) 7919) 24)) "
+        "(set SK (table [t s k v] (list (as 'TIMESTAMP (* 3600000000000 skh)) (* 0D01:00:00 skh) "
+        "(%% (til skn) 5) (as 'F64 (%% (* (til skn) 7919) 1000))))) "
+        "(set SK (update {tn: t sn: s from: SK})) "
+        "(set SK (update {tn: 0Np sn: 0Nn from: SK where: (== (%% (til skn) 13) 0)})) "
+        "(.db.splayed.set \"%s/1/T/\" (take SK 50000)) (.db.splayed.set \"%s/2/T/\" (take (drop SK 50000) 50000)) "
+        "(.db.splayed.set \"%s/3/T/\" (take (drop SK 100000) 50000)) (.db.splayed.set \"%s/4/T/\" (drop SK 150000)) "
+        "(set SP (.db.parted.get \"%s/\" 'T))", dir, dir, dir, dir, dir);
+    ray_t* setup = ray_eval_str(src);
+    TEST_ASSERT_FMT(setup && !RAY_IS_ERR(setup), "setup: %s", ray_error_msg());
+    ray_release(setup);
+    static const char* const tabs[] = { "SK", "SP" };
+    /* the key, with %c for the temporal letter: s (TIMESPAN) or t (TIMESTAMP) */
+    static const char* const keys[] = { "%c", "[%c k]", "%cn" };
+    static const char* const aggs[] = {
+        "a: (avg v) n: (count v)", "sm: (sum v) mn: (min v) mx: (max v)", "f: (first v) l: (last v)",
+    };
+    static const char* const whs[] = { "", " where: (> v 100.0)" };
+    for (size_t ti = 0; ti < 2; ti++)
+        for (size_t ki = 0; ki < 3; ki++)
+            for (size_t ai = 0; ai < 3; ai++)
+                for (size_t wi = 0; wi < 2; wi++) {
+                    char key[16], qs[400], qt[400];
+                    char kfmt[16];
+                    snprintf(kfmt, sizeof kfmt, "%s", keys[ki]);
+                    snprintf(key, sizeof key, kfmt, 's');
+                    snprintf(qs, sizeof qs, "(select {from: %s by: %s %s%s})", tabs[ti], key, aggs[ai], whs[wi]);
+                    snprintf(key, sizeof key, kfmt, 't');
+                    snprintf(qt, sizeof qt, "(select {from: %s by: %s %s%s})", tabs[ti], key, aggs[ai], whs[wi]);
+                    agg_route_reset();
+                    ray_t* rt = ray_eval_str(qt);
+                    agg_route_stats_t st_t = agg_route_stats();
+                    agg_route_reset();
+                    ray_t* rs = ray_eval_str(qs);
+                    agg_route_stats_t st_s = agg_route_stats();
+                    ray_group_test_route(1);
+                    ray_t* rl = ray_eval_str(qs);
+                    ray_group_test_route(0);
+                    bool ok = rs && rt && rl && !RAY_IS_ERR(rs) && !RAY_IS_ERR(rt) && !RAY_IS_ERR(rl);
+                    bool same_route = memcmp(st_s.routes, st_t.routes, sizeof st_s.routes) == 0;
+                    bool same_answer = ok && span_key_ser_eq(rs, rl);
+                    uint64_t legacy = st_s.routes[AGG_ROUTE_LEGACY], legacy_t = st_t.routes[AGG_ROUTE_LEGACY];
+                    for (int k = 0; k < 3; k++) {
+                        ray_t* o = k == 0 ? rs : k == 1 ? rt : rl;
+                        if (o && RAY_IS_ERR(o)) ray_error_free(o); else if (o) ray_release(o);
+                    }
+                    TEST_ASSERT_FMT(ok, "%s: error", qs);
+                    TEST_ASSERT_FMT(same_route, "%s: routes differ from the TIMESTAMP key's (legacy %llu vs %llu)",
+                                    qs, (unsigned long long)legacy, (unsigned long long)legacy_t);
+                    TEST_ASSERT_FMT(same_answer, "%s: differs from the legacy route", qs);
+                }
+    /* Densely spaced span keys (a small range of nanoseconds), where a
+     * TIMESTAMP or I64 key takes the dense slots: a TIMESPAN key keeps a
+     * route that emits the groups in first-seen order, so a sort after the
+     * group keeps the documented tie order (the group whose first source
+     * row comes first wins a tie, docs/queries/select.md) and every answer,
+     * row order included, is the legacy route's. */
+    ray_t* dsetup = ray_eval_str(
+        "(set SD (table [s v k c] (list (as 'TIMESPAN (take [2 0Nl -1 0] 65536)) (take [1 2 3 4] 65536) "
+        "(% (til 65536) 3) (take [7] 65536)))) "
+        "(set SE (table [s v] (list (as 'TIMESPAN (take [2 0Nl -1 0 5 3] 200000)) (% (til 200000) 1000))))");
+    TEST_ASSERT_FMT(dsetup && !RAY_IS_ERR(dsetup), "dense setup: %s", ray_error_msg());
+    ray_release(dsetup);
+    static const char* const dq[] = {
+        "(select {from: SD by: s r: (count v) asc: r take: 2})",
+        "(select {from: SD by: s r: (count v) desc: r take: 2})",
+        "(select {from: SD by: s r: (count v) where: (> v 0) asc: r take: 2})",
+        "(select {from: SD by: [s c] r: (count v) asc: r take: 2})",
+        "(select {from: SD by: s r: (count v) s2: (sum v)})",
+        "(select {from: SD by: [s k] r: (count v) asc: r take: 3})",
+        "(select {from: SE by: s n: (count v) a: (avg v) asc: n take: 4})",
+        "(select {from: SE by: s n: (count v) f: (first v) l: (last v)})",
+    };
+    for (size_t q = 0; q < sizeof dq / sizeof dq[0]; q++) {
+        agg_route_reset();
+        ray_t* got = ray_eval_str(dq[q]);
+        agg_route_stats_t st = agg_route_stats();
+        ray_group_test_route(1);
+        ray_t* want = ray_eval_str(dq[q]);
+        ray_group_test_route(0);
+        bool ok = got && want && !RAY_IS_ERR(got) && !RAY_IS_ERR(want);
+        bool same = ok && span_key_ser_eq(got, want);
+        if (got && RAY_IS_ERR(got)) ray_error_free(got); else if (got) ray_release(got);
+        if (want && RAY_IS_ERR(want)) ray_error_free(want); else if (want) ray_release(want);
+        TEST_ASSERT_FMT(ok, "%s: error", dq[q]);
+        TEST_ASSERT_FMT(st.routes[AGG_ROUTE_LEGACY] == 0, "%s: took the legacy route", dq[q]);
+        TEST_ASSERT_FMT(same, "%s: differs from the legacy route (order included)", dq[q]);
+    }
+    /* the review's case: every group has 16384 rows, and 2 and null come first */
+    ray_t* tie = ray_eval_str("(as 'I64 (at (select {from: SD by: s r: (count v) asc: r take: 2}) 's))");
+    TEST_ASSERT_TRUE(tie && !RAY_IS_ERR(tie) && tie->type == RAY_I64 && tie->len == 2);
+    bool tie_ok = ((int64_t*)ray_data(tie))[0] == 2 && ((int64_t*)ray_data(tie))[1] == NULL_I64;
+    ray_release(tie);
+    TEST_ASSERT_FMT(tie_ok, "sorted take: not the first-seen groups [2 0Nl]");
+    (void)ray_test_rm_rf(dir);
+    PASS();
+}
+
+/* cov, scov and pearson_corr against an independent two-pass reference in double-double
+ * arithmetic (about 106 bits), on every route: the direct call, the default
+ * v2 route, the legacy direct-array and hash/radix routes (route 1, 2),
+ * keyless, by a low- and a high-cardinality key, with and without where:,
+ * an index slice and a two-partition parted table, at one and at four
+ * workers (#1847).  The shapes are the adversarial ones: large values close
+ * together, a constant column (3e38, and an I64 one at INT64_MAX), ordinary
+ * data, integers about 1e15, integers near 2^53 and near 2^63 (exact
+ * differences in int64), two halves of the rows with means 2e9 apart (the
+ * partitions and the workers' parts), outliers first (0 before
+ * 1e8 + [0 1 2 3]), at rows 0 and 63 among zeros, at the powers of two and
+ * last, four seeded random shapes with outliers at random rows (offsets up
+ * to 1e140), and, unchecked beyond not failing, magnitudes from 1e150
+ * (+-1e308 against +-1e-308, +-1e150, ten ulps on 1e150, a subnormal x
+ * against 0 and 1e300).  F64, F32 and I64 where they apply, each with and
+ * without nulls (a pair with a null side is skipped).
+ *
+ * The tolerance is 1e-9 of the pair's spread, sqrt(var x * var y), for any
+ * order of the rows: the sums are taken about a pivot that moves to the
+ * running mean at every power of two from 8 (a merge re-expresses the smaller
+ * part about the larger part's pivot), so they carry the rounding of a sum
+ * of n terms of the spread's size, at most about 3*n*u of the spread
+ * (u = 2^-53): 4e-11 at these 120,000 rows, within the tolerance.  The
+ * bound grows with n, so 1e-9 holds up to about 3 million rows a group,
+ * not beyond.  pearson_corr is checked to 1e-9 of the correlation (its
+ * bound about 6*n*u, 8e-11 here), and must be the null exactly where a side
+ * has no spread.  A constant side gives cov 0 exactly.  The reference scales each side by a power of two first, so
+ * its squares never overflow. */
+typedef struct { double hi, lo; } cdd_t;
+static cdd_t cdd_qsum(double a, double b) { double s = a + b; return (cdd_t){ s, b - (s - a) }; }
+static cdd_t cdd_add(cdd_t a, cdd_t b) {
+    double s = a.hi + b.hi, bb = s - a.hi, e = (a.hi - (s - bb)) + (b.hi - bb);
+    return cdd_qsum(s, e + a.lo + b.lo);
+}
+static cdd_t cdd_mul(cdd_t a, cdd_t b) {
+    double p = a.hi * b.hi, e = fma(a.hi, b.hi, -p) + a.hi * b.lo + a.lo * b.hi;
+    return cdd_qsum(p, e);
+}
+static cdd_t cdd_neg(cdd_t a) { return (cdd_t){ -a.hi, -a.lo }; }
+static cdd_t cdd_div(cdd_t a, double d) {
+    double q1 = a.hi / d;
+    cdd_t r = cdd_add(a, cdd_neg(cdd_mul((cdd_t){ q1, 0 }, (cdd_t){ d, 0 })));
+    return cdd_qsum(q1, r.hi / d);
+}
+/* an int64 exactly, scaled by 2^-e */
+static cdd_t cdd_i64(int64_t x, int e) {
+    double hi = (double)x;
+    if (hi >= 9223372036854775808.0) hi = 9223372036854774784.0;
+    double lo = (double)(x - (int64_t)hi);
+    return (cdd_t){ ldexp(hi, -e), ldexp(lo, -e) };
+}
+typedef struct { double n; cdd_t mx, my, cxx, cyy, cxy; } comom_ref_t;
+
+enum { CM_SHAPES = 20 };
+/* shapes 16-19: seeded random values, outliers at random rows */
+static double comom_u01(int shape, int64_t i, int salt) {
+    uint64_t z = (uint64_t)i * 0x9E3779B97F4A7C15ull + (uint64_t)(shape * 131 + salt) * 0xD1B54A32D192ED03ull;
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
+    z ^= z >> 31;
+    return (double)(z >> 11) * 0x1p-53;
+}
+static double comom_rand(int shape, int64_t i, bool y) {
+    static const double base[4] = { 1e12, -3e8, 7.5e4, 1e140 };
+    static const double spread[4] = { 1000.0, 0.5, 3.0, 1e135 };
+    static const double outl[4] = { 1e14, 4e10, -2e7, 5e146 };
+    int k = shape - 16;
+    double v = base[k] * (y ? -0.5 : 1.0) + spread[k] * (comom_u01(shape, i, y ? 2 : 1) - 0.5);
+    if (comom_u01(shape, i, y ? 4 : 3) < 0.001) v += outl[k] * (y ? 0.25 : 1.0);
+    return v;
+}
+static double comom_case_x(int shape, int64_t i) {
+    double s = (i % 2) ? 1.0 : -1.0;
+    switch (shape) {
+        case 0:  return 1e8 + (double)(i % 4);
+        case 1:  return 3e38;
+        case 2:  return ((double)((i * 37) % 1000) - 400.25) * 0.5;
+        case 3:  return 1e15 + (double)(i % 1000);
+        case 4:  return s * 1e308;
+        case 5:  return 9007199254740992.0 + (double)(i % 7) * 3.0;
+        case 7:  return 1e150 + (double)(i % 4) * 1e135;
+        case 8:  return (i < 60000 ? 1e9 : -1e9) + (double)(i % 5);
+        case 10: return s * 1e150;                     /* review 2, finding 1 */
+        case 11: return (i % 2) ? 5e-324 : 0.0;         /* review 2, finding 3 */
+        case 12: return (i == 0 || i == 63) ? 1e8 : 0.0;  /* review 4, finding 1 */
+        case 14: return (i & (i - 1)) == 0 ? 1e9 : 1e3 + (double)(i % 7);   /* at powers of two */
+        case 15: return i >= 119998 ? -1e9 : 5e6 + (double)(i % 11);          /* outliers last */
+        case 16: case 17: case 18: case 19: return comom_rand(shape, i, false);
+        default: return i == 0 ? 0.0 : 1e8 + (double)(i % 4);
+    }
+}
+static double comom_case_y(int shape, int64_t i) {
+    double s = (i % 2) ? 1.0 : -1.0;
+    switch (shape) {
+        case 0:  return 7e7 - 3.0 * (double)(i % 5) + (double)(i % 4);
+        case 1:  return 3e38;
+        case 2:  return (double)((i * 91) % 777) * 0.125;
+        case 3:  return 2e15 - 2.0 * (double)(i % 1000) + (double)(i % 7);
+        case 4:  return s * 1e-308 * (1.0 + 0.25 * (double)(i % 3));
+        case 5:  return 9007199254740993.0 - (double)(i % 5);
+        case 7:  return -0.5e150 - (double)(i % 3) * 1e135;
+        case 8:  return (double)(i % 3);
+        case 10: return s * 1e150 * (1.0 + 0.25 * (double)(i % 3));
+        case 11: return (i % 2) ? 1e300 : 0.0;
+        case 12: return (i == 0 || i == 63) ? 1e8 : (double)(i % 3);
+        case 14: return (i & (i - 1)) == 0 ? -2e9 : 3e3 - (double)(i % 5);
+        case 15: return i >= 119998 ? 3e9 : -2e6 + (double)(i % 13);
+        case 16: case 17: case 18: case 19: return comom_rand(shape, i, true);
+        default: return i == 0 ? 0.0 : 1e8 + (double)(i % 4);
+    }
+}
+/* shape 6, I64 only: near 2^63 on both ends (never INT64_MIN, the null) */
+static int64_t comom_case_i(int shape, int64_t i, bool y) {
+    if (shape == 13) return INT64_MAX;                 /* review 4, finding 3: a constant at INT64_MAX */
+    if (shape == 6) return y ? INT64_MIN + 1 + (i % 7) : INT64_MAX - (i % 1000) * 3;
+    if (shape == 5) return y ? (INT64_C(1) << 53) + 1 - (i % 5) : (INT64_C(1) << 53) + (i % 7) * 3;
+    return (int64_t)(y ? comom_case_y(shape, i) : comom_case_x(shape, i));
+}
+
+static cdd_t comom_val(ray_t* v, int64_t i, int e) {
+    if (v->type == RAY_F64) return (cdd_t){ ldexp(((double*)ray_data(v))[i], -e), 0 };
+    if (v->type == RAY_F32) return (cdd_t){ ldexp((double)((float*)ray_data(v))[i], -e), 0 };
+    if (v->type == RAY_I32) return cdd_i64(((int32_t*)ray_data(v))[i], e);
+    if (v->type == RAY_I16) return cdd_i64(((int16_t*)ray_data(v))[i], e);
+    if (v->type == RAY_U8 || v->type == RAY_BOOL) return cdd_i64(((uint8_t*)ray_data(v))[i], e);
+    return cdd_i64(((int64_t*)ray_data(v))[i], e);
+}
+static int comom_exp(ray_t* v, int64_t n) {
+    double m = 0;
+    for (int64_t i = 0; i < n; i++) {
+        cdd_t c = comom_val(v, i, 0);
+        if (fabs(c.hi) > m && !ray_vec_is_null(v, i)) m = fabs(c.hi);
+    }
+    int e = 0;
+    if (m > 0) frexp(m, &e);
+    return e;
+}
+
+/* The largest magnitude of a column's non-null values. */
+static double comom_maxabs(ray_t* v, int64_t n) {
+    double m = 0;
+    for (int64_t i = 0; i < n; i++) {
+        cdd_t c = comom_val(v, i, 0);
+        if (fabs(c.hi) > m && !ray_vec_is_null(v, i)) m = fabs(c.hi);
+    }
+    return m;
+}
+
+/* The two-pass double-double reference of each group g of gid[0..n) (ng
+ * groups), each side scaled by 2^-ex, 2^-ey; a pair with a null side is
+ * skipped. */
+static void comom_ref_build(ray_t* x, ray_t* y, const int64_t* gid, int64_t n, int64_t ng,
+                            int ex, int ey, comom_ref_t* ref) {
+    memset(ref, 0, (size_t)ng * sizeof(comom_ref_t));
+    for (int pass = 0; pass < 2; pass++) {
+        if (pass == 1)
+            for (int64_t g = 0; g < ng; g++)
+                if (ref[g].n > 0) {
+                    ref[g].mx = cdd_div(ref[g].mx, ref[g].n);
+                    ref[g].my = cdd_div(ref[g].my, ref[g].n);
+                }
+        for (int64_t i = 0; i < n; i++) {
+            if (ray_vec_is_null(x, i) || ray_vec_is_null(y, i)) continue;
+            comom_ref_t* r = &ref[gid[i]];
+            cdd_t xv = comom_val(x, i, ex), yv = comom_val(y, i, ey);
+            if (pass == 0) { r->n += 1; r->mx = cdd_add(r->mx, xv); r->my = cdd_add(r->my, yv); }
+            else {
+                cdd_t dx = cdd_add(xv, cdd_neg(r->mx)), dy = cdd_add(yv, cdd_neg(r->my));
+                r->cxx = cdd_add(r->cxx, cdd_mul(dx, dx));
+                r->cyy = cdd_add(r->cyy, cdd_mul(dy, dy));
+                r->cxy = cdd_add(r->cxy, cdd_mul(dx, dy));
+            }
+        }
+    }
+}
+
+/* Checks a query's two columns c s (after the keys, if any) against
+ * ref[group] for groups 0..ng (keyed by column 0 when keyed); unchecked: a
+ * side reaches 1e150, where no answer is promised. */
+static test_result_t comom_check(ray_t* out, const char* q, bool keyed, const comom_ref_t* ref,
+                                 int64_t ng, int ex, int ey, const char* tag, bool unchecked,
+                                 const char* cols) {
+    TEST_ASSERT_FMT(out && !RAY_IS_ERR(out), "%s %s failed: %s", tag, q, out ? ray_err_code(out) : "NULL");
+    int64_t rows = out->type == RAY_TABLE ? ray_table_nrows(out) : 1;
+    TEST_ASSERT_FMT(rows == ng, "%s %s: %lld groups", tag, q, (long long)rows);
+    ray_t* kc = keyed ? ray_table_get_col_idx(out, 0) : NULL;
+    for (int64_t r = 0; r < ng; r++) {
+        int64_t g = 0;
+        if (kc) g = kc->type == RAY_SYM ? ray_read_sym(ray_data(kc), r, kc->type, kc->attrs)
+                                        : ((int64_t*)ray_data(kc))[r];
+        if (kc && kc->type == RAY_SYM) {
+            ray_t* sn = ray_sym_str(g);
+            g = sn ? ray_str_ptr(sn)[0] - 'a' : -1;
+        }
+        TEST_ASSERT_TRUE(g >= 0 && g < ng);
+        const comom_ref_t* e = &ref[g];
+        double cxx = e->cxx.hi, cyy = e->cyy.hi;
+        double scale = sqrt(cxx / e->n) * sqrt(cyy / e->n);   /* scaled units */
+        for (int a = 0; cols[a]; a++) {
+            char k = cols[a];   /* c cov, s scov, p pearson_corr */
+            double got;
+            if (out->type == RAY_TABLE) {
+                ray_t* col = ray_table_get_col_idx(out, (keyed ? 1 : 0) + a);
+                got = ((double*)ray_data(col))[r];
+            } else {
+                got = out->f64;   /* the direct call answers one atom */
+            }
+            bool isnull = got != got;
+            bool want_null = e->n < (k == 'c' ? 1 : 2) || (k == 'p' && (!(cxx > 0) || !(cyy > 0)));
+            if (want_null) {
+                TEST_ASSERT_FMT(isnull, "%s %s group %lld agg %c: %.17g, want the null", tag, q, (long long)g, k, got);
+                continue;
+            }
+            if (unchecked) continue;
+            double want = k == 'c' ? cdd_div(e->cxy, e->n).hi : k == 's' ? cdd_div(e->cxy, e->n - 1).hi
+                        : e->cxy.hi / (sqrt(cxx) * sqrt(cyy));
+            TEST_ASSERT_FMT(!isnull, "%s %s group %lld agg %c: the null, want %.17g", tag, q, (long long)g, k,
+                            k == 'p' ? want : ldexp(want, ex + ey));
+            double gs = k == 'p' ? got : ldexp(got, -(ex + ey));
+            double tol = k == 'p' ? 1e-9 : 1e-9 * scale + 1e-300;
+            TEST_ASSERT_FMT(fabs(gs - want) <= tol, "%s %s group %lld agg %c: got %.17g want %.17g",
+                            tag, q, (long long)g, k, got, k == 'p' ? want : ldexp(want, ex + ey));
+        }
+    }
+    PASS();
+}
+
+/* Shapes [s0, s1) of the large-magnitude sweep.  The sweep is split in four
+ * so that no one test runs for minutes under the sanitizers: whole, it
+ * takes about 200 s under ASan on a fast machine and passed the parallel
+ * runner's 600 s limit on a 4-core runner. */
+static test_result_t comoment_large_magnitude(int s0, int s1) {
+    const int64_t n = 120000, nhi = 40000;
+    static const char* const keys[] = { NULL, "klo", "khi" };
+    static const int64_t ngroups[] = { 1, 3, 40000 };
+    comom_ref_t* ref = calloc((size_t)nhi, sizeof(comom_ref_t));
+    TEST_ASSERT_NOT_NULL(ref);
+    char root[64];
+    snprintf(root, sizeof root, "/tmp/rayforce_comoment_%ld", (long)getpid());
+    for (int workers = 1; workers <= 4; workers += 3) {
+        ray_pool_destroy(); TEST_ASSERT_EQ_I(ray_pool_init_total(workers), RAY_OK);
+        for (int shape = s0; shape < s1; shape++) {
+            for (int wn = 0; wn < 6; wn++) {   /* F64, F32, I64; then each with nulls */
+                int width = wn % 3; bool nulls = wn >= 3;
+                bool int_ok = shape == 0 || shape == 3 || shape == 5 || shape == 6 || shape == 8 || shape == 9 ||
+                              (shape >= 12 && shape <= 15);
+                bool f32_ok = shape == 0 || shape == 1 || shape == 2 || shape == 8 || shape == 9 ||
+                              shape == 12 || shape == 14 || shape == 15 || shape == 17 || shape == 18;
+                if ((width == 2 && !int_ok) || (width == 1 && !f32_ok) || (width == 0 && (shape == 6 || shape == 13)))
+                    continue;
+                ray_t* klo = ray_vec_new(RAY_I64, n);
+                ray_t* khi = ray_vec_new(RAY_I64, n);
+                int8_t vt = width == 0 ? RAY_F64 : width == 1 ? RAY_F32 : RAY_I64;
+                ray_t* x = ray_vec_new(vt, n);
+                ray_t* y = ray_vec_new(vt, n);
+                TEST_ASSERT_TRUE(klo && khi && x && y);
+                klo->len = khi->len = x->len = y->len = n;
+                for (int64_t i = 0; i < n; i++) {
+                    ((int64_t*)ray_data(klo))[i] = i % 3;
+                    ((int64_t*)ray_data(khi))[i] = (i * 7919) % nhi;
+                    double xv = comom_case_x(shape, i), yv = comom_case_y(shape, i);
+                    if (width == 0) { ((double*)ray_data(x))[i] = xv; ((double*)ray_data(y))[i] = yv; }
+                    else if (width == 1) { ((float*)ray_data(x))[i] = (float)xv; ((float*)ray_data(y))[i] = (float)yv; }
+                    else { ((int64_t*)ray_data(x))[i] = comom_case_i(shape, i, false);
+                           ((int64_t*)ray_data(y))[i] = comom_case_i(shape, i, true); }
+                    if (nulls && i > 0 && (i % 11 == 0 || i % 13 == 5))
+                        ray_vec_set_null(i % 11 == 0 ? x : y, i, true);
+                }
+                int ex = comom_exp(x, n), ey = comom_exp(y, n);
+                bool big = comom_maxabs(x, n) >= 1e150 || comom_maxabs(y, n) >= 1e150;
+                ray_t* t = ray_table_new(4);
+                t = ray_table_add_col(t, ray_sym_intern("klo", 3), klo);
+                t = ray_table_add_col(t, ray_sym_intern("khi", 3), khi);
+                t = ray_table_add_col(t, ray_sym_intern("x", 1), x);
+                t = ray_table_add_col(t, ray_sym_intern("y", 1), y);
+                ray_env_set(ray_sym_intern("comt", 4), t);
+                ray_release(t); ray_release(klo); ray_release(khi);
+                char tag[96];
+                snprintf(tag, sizeof tag, "workers %d shape %d width %d nulls %d:", workers, shape, width, nulls);
+                /* the index-slice table (a grouped symbol key, a b c for klo) and two partitions */
+                char setup[1536];
+                snprintf(setup, sizeof setup,
+                         "(do (set comts (table [sk x y] (list (.attr.set 'grouped (at ['a 'b 'c] (at comt 'klo))) "
+                         "(at comt 'x) (at comt 'y)))) (.sys.exec \"rm -rf %s\") "
+                         "(.db.splayed.set \"%s/2024.01.01/t/\" (take (select {klo: klo x: x y: y from: comt}) 60000)) "
+                         "(.db.splayed.set \"%s/2024.01.02/t/\" (drop (select {klo: klo x: x y: y from: comt}) 60000)) "
+                         "(set comp (.db.parted.get \"%s/\" 't)) 0)", root, root, root, root);
+                ray_t* su = ray_eval_str(setup);
+                TEST_ASSERT_FMT(su && !RAY_IS_ERR(su), "%s setup", tag);
+                ray_release(su);
+                for (int kf = 0; kf < 3; kf++) {
+                    int64_t ng = ngroups[kf];
+                    memset(ref, 0, (size_t)ng * sizeof(comom_ref_t));
+                    for (int pass = 0; pass < 2; pass++) {
+                        if (pass == 1)
+                            for (int64_t g = 0; g < ng; g++) {
+                                if (ref[g].n > 0) {
+                                    ref[g].mx = cdd_div(ref[g].mx, ref[g].n);
+                                    ref[g].my = cdd_div(ref[g].my, ref[g].n);
+                                }
+                            }
+                        for (int64_t i = 0; i < n; i++) {
+                            if (nulls && (ray_vec_is_null(x, i) || ray_vec_is_null(y, i))) continue;
+                            int64_t g = kf == 0 ? 0 : kf == 1 ? i % 3 : (i * 7919) % nhi;
+                            cdd_t xv = comom_val(x, i, ex), yv = comom_val(y, i, ey);
+                            comom_ref_t* r = &ref[g];
+                            if (pass == 0) { r->n += 1; r->mx = cdd_add(r->mx, xv); r->my = cdd_add(r->my, yv); }
+                            else {
+                                cdd_t dx = cdd_add(xv, cdd_neg(r->mx)), dy = cdd_add(yv, cdd_neg(r->my));
+                                r->cxx = cdd_add(r->cxx, cdd_mul(dx, dx));
+                                r->cyy = cdd_add(r->cyy, cdd_mul(dy, dy));
+                                r->cxy = cdd_add(r->cxy, cdd_mul(dx, dy));
+                            }
+                        }
+                    }
+                    for (int where = 0; where < 2; where++)
+                        for (int route = 0; route <= 2; route++) {
+                            char q[256];
+                            snprintf(q, sizeof q, "(select {c:(cov x y) s:(scov x y) p:(pearson_corr x y) "
+                                     "from:comt%s%s%s})", kf ? " by:" : "", kf ? keys[kf] : "",
+                                     where ? " where:(>= klo 0)" : "");
+                            ray_group_test_route(route);
+                            ray_t* out = ray_eval_str(q);
+                            ray_group_test_route(0);
+                            test_result_t tr = comom_check(out, q, kf > 0, ref, ng, ex, ey, tag, big, "csp");
+                            ray_release(out);
+                            if (tr.status != TEST_PASS) { free(ref); return tr; }
+                        }
+                    static const char* const extra[2][3] = {
+                        { "(cov (at comt 'x) (at comt 'y))",
+                          "(select {c:(cov x y) s:(scov x y) p:(pearson_corr x y) from:comp})", NULL },
+                        { "(select {c:(cov x y) s:(scov x y) p:(pearson_corr x y) from:comts by:sk where:(in sk ['a 'b 'c])})",
+                          "(select {c:(cov x y) s:(scov x y) p:(pearson_corr x y) from:comp by:klo})", NULL },
+                    };
+                    for (int j = 0; kf < 2 && extra[kf][j]; j++) {
+                        ray_t* out = ray_eval_str(extra[kf][j]);
+                        test_result_t tr = comom_check(out, extra[kf][j], kf > 0, ref, ng, ex, ey, tag, big,
+                                                       strncmp(extra[kf][j], "(cov", 4) == 0 ? "c" : "csp");
+                        ray_release(out);
+                        if (tr.status != TEST_PASS) { free(ref); return tr; }
+                    }
+                }
+                ray_release(x); ray_release(y);
+            }
+        }
+    }
+    free(ref);
+    char rm[256];
+    snprintf(rm, sizeof rm, "(do (set comt 0) (set comts 0) (set comp 0) (.sys.exec \"rm -rf %s\") 0)", root);
+    ray_release(ray_eval_str(rm));
+    PASS();
+}
+_Static_assert(CM_SHAPES == 20, "comoment_large_magnitude_* cover shapes 0-19 in four parts");
+static test_result_t test_comoment_large_magnitude_a(void) { return comoment_large_magnitude(0, 5); }
+static test_result_t test_comoment_large_magnitude_b(void) { return comoment_large_magnitude(5, 10); }
+static test_result_t test_comoment_large_magnitude_c(void) { return comoment_large_magnitude(10, 15); }
+static test_result_t test_comoment_large_magnitude_d(void) { return comoment_large_magnitude(15, 20); }
+
+/* The legacy direct-array route keeps a co-moment slot's pair in its own
+ * array (cov_ky, #1847): an allocation that fails, any of them, answers oom
+ * or the unfailed groups and values, never a group summed about a pair it
+ * did not keep.  A fallback route sums about its own running means, so cov
+ * and scov match to the tolerance (1e-9 of a spread of about 1.6), the
+ * keys and wsum exactly. */
+static test_result_t test_comoment_alloc_fail(void) {
+    ray_t* init = ray_eval_str(
+        "(set comaf (table [j x y] (list (% (til 70000) 7) (+ 1e8 (as 'F64 (% (til 70000) 4))) "
+        "(- 3.0 (as 'F64 (% (til 70000) 5))))))");
+    TEST_ASSERT_NOT_NULL(init); TEST_ASSERT_FALSE(RAY_IS_ERR(init)); ray_release(init);
+    const char* q = "(select {c: (cov x y) s: (scov x y) w: (wsum x y) from: comaf by: j asc: j})";
+    ray_group_test_route(1);
+    ray_t* want = ray_eval_str(q);
+    TEST_ASSERT_TRUE(want && !RAY_IS_ERR(want));
+    TEST_ASSERT_EQ_I(ray_table_nrows(want), 7);
+    int64_t fails = 0;
+    for (int64_t n = 1; n <= 4000; n++) {
+        ray_group_alloc_fail_for_test(n);
+        ray_t* got = ray_eval_str(q);
+        bool fired = ray_group_alloc_fail_fired_for_test();
+        ray_group_alloc_fail_for_test(0);
+        if (got && RAY_IS_ERR(got)) {
+            TEST_ASSERT_FMT(strcmp(ray_err_code(got), "oom") == 0, "allocation %lld fails: %s, not oom",
+                            (long long)n, ray_err_code(got));
+            ray_error_free(got);
+            fails++;
+            continue;
+        }
+        TEST_ASSERT_NOT_NULL(got);
+        TEST_ASSERT_FMT(got->type == RAY_TABLE && ray_table_nrows(got) == 7,
+                        "allocation %lld fails: other groups", (long long)n);
+        for (int64_t c = 0; c < 4; c++) {
+            ray_t* gc = ray_table_get_col_idx(got, c);
+            ray_t* wc = ray_table_get_col_idx(want, c);
+            TEST_ASSERT_TRUE(gc && wc && gc->type == wc->type);
+            for (int64_t r = 0; r < 7; r++) {
+                bool same = c == 0 ? ((int64_t*)ray_data(gc))[r] == ((int64_t*)ray_data(wc))[r]
+                          : c == 3 ? ((double*)ray_data(gc))[r] == ((double*)ray_data(wc))[r]
+                          : fabs(((double*)ray_data(gc))[r] - ((double*)ray_data(wc))[r]) <= 1e-9;
+                TEST_ASSERT_FMT(same, "allocation %lld fails: column %lld row %lld differs",
+                                (long long)n, (long long)c, (long long)r);
+            }
+        }
+        ray_release(got);
+        if (!fired) break;
+    }
+    ray_group_test_route(0);
+    TEST_ASSERT_FMT(fails > 0, "no allocation failure answered oom");
+    ray_release(want);
+    ray_release(ray_eval_str("(set comaf 0)"));
+    PASS();
+}
+
+
+/* A seeded randomized search for cov, scov and pearson_corr against the double-double
+ * reference (#1847): each case draws a type pair (F64, F32, I64, I32, and
+ * mixed I64 x F64, F64 x I64, I32 x F64, F32 x I32, F64 x I16, I16 x U8,
+ * BOOL x F64, F32 x F64, U8 x I64), a magnitude up to 1e149 (1e37 for
+ * F32, int64's range for an integer side, reduced into a narrower one), a
+ * spread relative to it down to 1e-15, a
+ * handful of outliers, a row order (shuffled, sorted, reversed, outliers
+ * first, last or at the powers of two, two alternating clusters) and
+ * sometimes nulls.  Every case runs the direct call, keyless, by a 3-key
+ * and a high-cardinality column with and without where:, under routes 0, 1
+ * and 2, and an index slice, at 1 and 4 workers.  Every cell must be within
+ * 1e-9 of its group's spread: groups hold at most 70,000 rows, where the
+ * rounding bound of a sum of n terms, about 3*n*u of the spread, is 2.3e-11
+ * (pearson_corr: 1e-9 of the correlation, its bound about 6*n*u).  COMOM_SEARCH_CASES cases from COMOM_SEARCH_SEED. */
+#ifndef COMOM_SEARCH_CASES
+#define COMOM_SEARCH_CASES 24
+#endif
+#ifndef COMOM_SEARCH_SEED
+#define COMOM_SEARCH_SEED 0x1847u
+#endif
+static uint64_t comom_sm(uint64_t* st) {
+    uint64_t z = (*st += 0x9E3779B97F4A7C15ull);
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
+    return z ^ (z >> 31);
+}
+static double comom_su(uint64_t* st) { return (double)(comom_sm(st) >> 11) * 0x1p-53; }
+static int comom_cmp_d(const void* a, const void* b) {
+    double x = *(const double*)a, y = *(const double*)b;
+    return x < y ? -1 : x > y;
+}
+/* One side's values: base + spread * u, outliers at the order's places,
+ * reordered (0 shuffled, 1 sorted, 2 reversed, 3 outliers first, 4 last,
+ * 5 at the powers of two, 6 two alternating clusters, 7 at random rows,
+ * 8 the first 7 rows, 9 rows 1 to 8: the rows about the schedule's first
+ * move at 8).
+ * A float side's magnitude is drawn up to maxmag, a third of the time from
+ * its top decade; an integer side is built in int64 arithmetic (vi), a
+ * third of the time near INT64_MAX or INT64_MIN with outliers at the other
+ * end. */
+static void comom_search_side(uint64_t* st, double* v, int64_t* vi, int64_t n, bool integer,
+                              double maxmag, int order, const int64_t* perm) {
+    int nout = 1 + (int)(comom_su(st) * 4.0);
+    int64_t* rank = malloc((size_t)n * sizeof(int64_t));
+    double* u = malloc((size_t)n * sizeof(double));
+    for (int64_t i = 0; i < n; i++) u[i] = comom_su(st);
+    if (order == 1 || order == 2) qsort(u, (size_t)n, sizeof(double), comom_cmp_d);
+    for (int64_t i = 0; i < n; i++) {
+        int64_t j = order == 0 ? perm[i] : order == 2 ? n - 1 - i : i;
+        bool o;
+        if (order == 3) o = i < nout;
+        else if (order == 4) o = i >= n - nout;
+        else if (order == 5) o = i > 0 && (i & (i - 1)) == 0;
+        else if (order == 6) o = (i % 2) != 0;
+        else if (order == 8) o = i < 7;                 /* the 7 pairs before the first move */
+        else if (order == 9) o = i >= 1 && i <= 8;      /* rows 1 to 8, about the first move */
+        else o = (int64_t)(comom_su(st) * (double)n) < nout;
+        rank[i] = o ? -1 - j : j;
+    }
+    if (integer) {
+        int64_t base, out;
+        uint64_t spread;
+        int kind = (int)(comom_sm(st) % 3);
+        if (kind == 0) {          /* near INT64_MAX, outliers near INT64_MIN */
+            spread = (uint64_t)1 << (comom_sm(st) % 40);
+            base = INT64_MAX - (int64_t)spread;
+            out = INT64_MIN + (int64_t)(comom_sm(st) % 1000);
+        } else if (kind == 1) {   /* past 2^53 with a small spread */
+            spread = (uint64_t)1 << (comom_sm(st) % 20);
+            base = (int64_t)(comom_sm(st) >> 2) * (comom_sm(st) & 1 ? 1 : -1);
+            out = base / 2;
+        } else {
+            spread = (uint64_t)1 << (comom_sm(st) % 50);
+            base = (int64_t)(comom_sm(st) >> (2 + comom_sm(st) % 60)) * (comom_sm(st) & 1 ? 1 : -1);
+            out = (int64_t)(comom_sm(st) >> 1) * (comom_sm(st) & 1 ? 1 : -1);
+        }
+        for (int64_t i = 0; i < n; i++) {
+            int64_t r = rank[i];
+            if (r < 0) { vi[i] = out; continue; }
+            int64_t d = (int64_t)(u[r] * (double)spread);
+            vi[i] = base >= 0 ? base - d : base + d;
+        }
+        for (int64_t i = 0; i < n; i++) v[i] = (double)vi[i];
+    } else {
+        double lg = log10(maxmag);
+        double e = comom_su(st) < 0.33 ? lg - comom_su(st) : comom_su(st) * lg;
+        double base = (comom_su(st) < 0.5 ? -1.0 : 1.0) * pow(10.0, e);
+        if (comom_su(st) < 0.1) base = 0.0;
+        double spread = fabs(base) * pow(10.0, -comom_su(st) * 15.0);
+        if (spread == 0.0) spread = pow(10.0, comom_su(st) * 100.0 - 50.0);
+        if (spread > 0.1 * maxmag) spread = 0.1 * maxmag;
+        double outl = comom_su(st) < 0.3 ? -base : spread * pow(10.0, comom_su(st) * 6.0);
+        if (comom_su(st) < 0.5) outl = -outl;
+        if (fabs(base) + fabs(outl) > 0.9 * maxmag) outl = (outl < 0 ? -1.0 : 1.0) * 0.05 * maxmag;
+        for (int64_t i = 0; i < n; i++) {
+            int64_t r = rank[i];
+            v[i] = r < 0 ? base + outl + spread * u[-1 - r] : base + spread * u[r];
+        }
+    }
+    free(rank); free(u);
+}
+/* An out-of-contract float side (regime 1, tiny; 2, huge): values
+ * K * 2^e with integer K < 2^53, so each is exact in the double.  Tiny:
+ * 2^e from 2^-1074 to 2^-480, so the squares and products fall into the
+ * subnormals or to zero, half the time from 2^-560 to 2^-440, sometimes all
+ * of K small (0 to 4, a few nonzero: the review's [0 0 1] * 2^-537 and its
+ * neighbours).  Huge: magnitudes from
+ * 1e150 to 1e307, spreads down to 1e-15 of them, outliers kept below
+ * DBL_MAX / 4. */
+static void comom_outside_side(uint64_t* st, double* v, int64_t n, int regime, int order,
+                               const int64_t* perm) {
+    int64_t* rank = malloc((size_t)n * sizeof(int64_t));
+    double* u = malloc((size_t)n * sizeof(double));
+    for (int64_t i = 0; i < n; i++) u[i] = comom_su(st);
+    if (order == 1 || order == 2) qsort(u, (size_t)n, sizeof(double), comom_cmp_d);
+    int nout = 1 + (int)(comom_su(st) * 4.0);
+    for (int64_t i = 0; i < n; i++) {
+        int64_t j = order == 0 ? perm[i] : order == 2 ? n - 1 - i : i;
+        bool o = order == 3 ? i < nout : order == 4 ? i >= n - nout : order == 8 ? i < 7
+               : order == 9 ? (i >= 1 && i <= 8) : (int64_t)(comom_su(st) * (double)n) < nout;
+        rank[i] = o ? -1 - j : j;
+    }
+    if (regime == 1) {
+        int e = comom_su(st) < 0.5 ? -560 + (int)(comom_sm(st) % 120) : -1074 + (int)(comom_sm(st) % 595);
+        bool sparse = comom_su(st) < 0.4;
+        int64_t base = sparse || comom_su(st) < 0.5 ? 0 : (int64_t)(comom_sm(st) >> 34);
+        int64_t spread = sparse ? 1 + (int64_t)(comom_sm(st) % 4) : (int64_t)1 << (comom_sm(st) % 31);
+        int64_t out = sparse ? 0 : (int64_t)(comom_sm(st) >> (12 + comom_sm(st) % 40));
+        if (comom_sm(st) & 1) base = -base;
+        if (comom_sm(st) & 1) out = -out;
+        for (int64_t i = 0; i < n; i++) {
+            int64_t r = rank[i], k;
+            if (sparse) k = r < 0 ? spread : 0;
+            else k = base + (r < 0 ? out : 0) + (int64_t)(u[r < 0 ? -1 - r : r] * (double)spread);
+            v[i] = ldexp((double)k, e);
+        }
+    } else {
+        double emag = 150.0 + comom_su(st) * 157.0;
+        double base = (comom_su(st) < 0.5 ? -1.0 : 1.0) * pow(10.0, emag);
+        double spread = fabs(base) * pow(10.0, -comom_su(st) * 15.0);
+        double outl = comom_su(st) < 0.3 ? -base : spread * pow(10.0, comom_su(st) * 6.0);
+        if (comom_su(st) < 0.5) outl = -outl;
+        double lim = 0x1p1022;
+        if (fabs(base) + fabs(outl) + spread > lim) outl = (outl < 0 ? -1.0 : 1.0) * (lim - fabs(base) - spread);
+        for (int64_t i = 0; i < n; i++) {
+            int64_t r = rank[i];
+            v[i] = r < 0 ? base + outl + spread * u[-1 - r] : base + spread * u[r];
+        }
+    }
+    free(rank); free(u);
+}
+
+/* dev's pearson_corr, the raw formula of the sums of the values, for the
+ * out-of-contract search: (n*sxy - sx*sy) / sqrt((n*sxx - sx^2)(n*syy - sy^2)),
+ * the null where a factor is not above 0 or the answer not finite. */
+typedef struct { double n, sx, sy, sxx, syy, sxy; } comom_raw_t;
+static void comom_raw_build(ray_t* x, ray_t* y, const int64_t* gid, int64_t n, int64_t ng, comom_raw_t* raw) {
+    memset(raw, 0, (size_t)ng * sizeof(comom_raw_t));
+    for (int64_t i = 0; i < n; i++) {
+        if (ray_vec_is_null(x, i) || ray_vec_is_null(y, i)) continue;
+        double a = comom_val(x, i, 0).hi, b = comom_val(y, i, 0).hi;
+        comom_raw_t* r = &raw[gid[i]];
+        r->n += 1; r->sx += a; r->sy += b; r->sxx += a * a; r->syy += b * b; r->sxy += a * b;
+    }
+}
+static double comom_raw_pearson(const comom_raw_t* r) {
+    if (r->n < 2) return NAN;
+    double num = r->n * r->sxy - r->sx * r->sy;
+    double dx = r->n * r->sxx - r->sx * r->sx, dy = r->n * r->syy - r->sy * r->sy;
+    if (!(dx > 0.0) || !(dy > 0.0)) return NAN;
+    double v = num / sqrt(dx * dy);
+    return isfinite(v) ? v : NAN;
+}
+
+/* Out of the contract no answer is promised, but none may be a wrong
+ * number where dev's is right: for each group's pearson_corr (column pc of
+ * the answer), when dev's answer is right (within 1e-9 of the reference, or
+ * the null where the reference has none), this one must be right or the
+ * null.  st counts cells, dev right, this right, this null. */
+static test_result_t comom_check_outside(ray_t* out, const char* q, bool keyed, int pc,
+                                         const comom_ref_t* ref, const comom_raw_t* raw,
+                                         int64_t ng, const char* tag, int64_t st[4]) {
+    TEST_ASSERT_FMT(out && !RAY_IS_ERR(out), "%s %s failed: %s", tag, q, out ? ray_err_code(out) : "NULL");
+    int64_t rows = out->type == RAY_TABLE ? ray_table_nrows(out) : 1;
+    TEST_ASSERT_FMT(rows == ng, "%s %s: %lld groups", tag, q, (long long)rows);
+    ray_t* kc = keyed ? ray_table_get_col_idx(out, 0) : NULL;
+    for (int64_t r = 0; r < ng; r++) {
+        int64_t g = 0;
+        if (kc) g = kc->type == RAY_SYM ? ray_read_sym(ray_data(kc), r, kc->type, kc->attrs)
+                                        : ((int64_t*)ray_data(kc))[r];
+        if (kc && kc->type == RAY_SYM) {
+            ray_t* sn = ray_sym_str(g);
+            g = sn ? ray_str_ptr(sn)[0] - 'a' : -1;
+        }
+        TEST_ASSERT_TRUE(g >= 0 && g < ng);
+        const comom_ref_t* e = &ref[g];
+        double got = out->type == RAY_TABLE ? ((double*)ray_data(ray_table_get_col_idx(out, (keyed ? 1 : 0) + pc)))[r]
+                                            : out->f64;
+        bool none = e->n < 2 || !(e->cxx.hi > 0) || !(e->cyy.hi > 0);
+        double want = none ? NAN : e->cxy.hi / (sqrt(e->cxx.hi) * sqrt(e->cyy.hi));
+        double dev = comom_raw_pearson(&raw[g]);
+        bool dev_right = none ? dev != dev : dev == dev && fabs(dev - want) <= 1e-9;
+        bool right = none ? got != got : got == got && fabs(got - want) <= 1e-9;
+        st[0]++; st[1] += dev_right; st[2] += right; st[3] += got != got;
+        if (dev_right)
+            TEST_ASSERT_FMT(right || got != got, "%s %s group %lld: got %.17g, dev %.17g, want %.17g",
+                            tag, q, (long long)g, got, dev, want);
+    }
+    PASS();
+}
+
+static ray_t* comom_search_vec(const double* v, const int64_t* vi, int64_t n, int8_t t) {
+    ray_t* r = ray_vec_new(t, n);
+    if (!r) return NULL;
+    r->len = n;
+    for (int64_t i = 0; i < n; i++) {
+        if (t == RAY_F64) ((double*)ray_data(r))[i] = v[i];
+        else if (t == RAY_F32) ((float*)ray_data(r))[i] = (float)v[i];
+        else if (t == RAY_I32) ((int32_t*)ray_data(r))[i] = (int32_t)(vi[i] % 2000000000);
+        else if (t == RAY_I16) ((int16_t*)ray_data(r))[i] = (int16_t)(vi[i] % 30000);
+        else if (t == RAY_U8) ((uint8_t*)ray_data(r))[i] = (uint8_t)((uint64_t)vi[i] & 255);
+        else if (t == RAY_BOOL) ((uint8_t*)ray_data(r))[i] = (uint8_t)((uint64_t)vi[i] & 1);
+        else ((int64_t*)ray_data(r))[i] = vi[i] == INT64_MIN ? INT64_MIN + 1 : vi[i];
+    }
+    return r;
+}
+
+/* outside: the regimes out of the contract (comom_outside_side), checked
+ * against dev's formula by comom_check_outside. */
+static test_result_t comom_search_run(bool outside) {
+    enum { NPAIR = 13 };
+    static const int8_t tx[NPAIR] = { RAY_F64, RAY_F32, RAY_I64, RAY_I32, RAY_I64, RAY_F64, RAY_I32,
+                                      RAY_F32, RAY_F64, RAY_I16, RAY_BOOL, RAY_F32, RAY_U8 };
+    static const int8_t ty[NPAIR] = { RAY_F64, RAY_F32, RAY_I64, RAY_I32, RAY_F64, RAY_I64, RAY_F64,
+                                      RAY_I32, RAY_I16, RAY_U8, RAY_F64, RAY_F64, RAY_I64 };
+    uint64_t st = COMOM_SEARCH_SEED + (outside ? 0x9e37u : 0u);
+    int64_t cells = 0, ost[4] = { 0, 0, 0, 0 };
+    for (int c = 0; c < COMOM_SEARCH_CASES; c++) {
+        static const int64_t nout[7] = { 3, 5, 9, 17, 64, 777, 4000 };
+        int64_t n = outside ? nout[c % 7]
+                  : (c % 4 == 0) ? 70000 : (c % 4 == 1) ? 20000 : (c % 4 == 2) ? 4000 : 777;
+        int pair = (int)(comom_sm(&st) % NPAIR);
+        int regime = outside ? 1 + (c / 7) % 2 : 0;
+        int order = (int)(comom_sm(&st) % 10);
+        bool nulls = comom_su(&st) < 0.25;
+        int64_t nhi = n / 4 + 1;
+        int64_t* perm = malloc((size_t)n * sizeof(int64_t));
+        double* xv = malloc((size_t)n * sizeof(double));
+        double* yv = malloc((size_t)n * sizeof(double));
+        int64_t* xi = malloc((size_t)n * sizeof(int64_t));
+        int64_t* yi = malloc((size_t)n * sizeof(int64_t));
+        int64_t* glo = malloc((size_t)n * sizeof(int64_t));
+        int64_t* ghi = malloc((size_t)n * sizeof(int64_t));
+        int64_t* g0 = calloc((size_t)n, sizeof(int64_t));
+        int64_t nref = nhi < 3 ? 3 : nhi;   /* the 3-key groups of the shortest cases */
+        comom_ref_t* ref = calloc((size_t)nref, sizeof(comom_ref_t));
+        comom_raw_t* raw = calloc((size_t)nref, sizeof(comom_raw_t));
+        TEST_ASSERT_TRUE(perm && xv && yv && xi && yi && glo && ghi && g0 && ref && raw);
+        for (int64_t i = 0; i < n; i++) perm[i] = i;
+        for (int64_t i = n - 1; i > 0; i--) {
+            int64_t j = (int64_t)(comom_sm(&st) % (uint64_t)(i + 1)), t = perm[i];
+            perm[i] = perm[j]; perm[j] = t;
+        }
+        bool ix = tx[pair] != RAY_F64 && tx[pair] != RAY_F32, iy = ty[pair] != RAY_F64 && ty[pair] != RAY_F32;
+        comom_search_side(&st, xv, xi, n, ix, tx[pair] == RAY_F32 ? 1e37 : 1e149, order, perm);
+        comom_search_side(&st, yv, yi, n, iy, ty[pair] == RAY_F32 ? 1e37 : 1e149, order, perm);
+        /* out of the contract, a float side is there seven times in ten,
+         * beside an in-contract side the rest */
+        if (regime && tx[pair] == RAY_F64 && comom_su(&st) < 0.7) comom_outside_side(&st, xv, n, regime, order, perm);
+        if (regime && ty[pair] == RAY_F64 && comom_su(&st) < 0.7)
+            comom_outside_side(&st, yv, n, regime, (int)(comom_sm(&st) % 10), perm);
+        for (int64_t i = 0; i < n; i++) {
+            glo[i] = i % 3;
+            ghi[i] = (int64_t)(comom_sm(&st) % (uint64_t)nhi);
+        }
+        for (int64_t g = 0; g < nhi; g++) ghi[g] = g;   /* every high-cardinality key appears */
+        ray_t* x = comom_search_vec(xv, xi, n, tx[pair]);
+        ray_t* y = comom_search_vec(yv, yi, n, ty[pair]);
+        ray_t* klo = ray_vec_new(RAY_I64, n);
+        ray_t* khi = ray_vec_new(RAY_I64, n);
+        TEST_ASSERT_TRUE(x && y && klo && khi);
+        klo->len = khi->len = n;
+        memcpy(ray_data(klo), glo, (size_t)n * sizeof(int64_t));
+        memcpy(ray_data(khi), ghi, (size_t)n * sizeof(int64_t));
+        /* U8 and BOOL hold no null */
+        bool nx = tx[pair] != RAY_U8 && tx[pair] != RAY_BOOL, ny = ty[pair] != RAY_U8 && ty[pair] != RAY_BOOL;
+        if (nulls && (nx || ny))
+            for (int64_t i = 1; i < n; i += 7 + (int64_t)(comom_sm(&st) % 9)) {
+                bool sx = comom_sm(&st) & 1;
+                ray_vec_set_null((sx && nx) || !ny ? x : y, i, true);
+            }
+        int ex = comom_exp(x, n), ey = comom_exp(y, n);
+        ray_t* t = ray_table_new(4);
+        t = ray_table_add_col(t, ray_sym_intern("klo", 3), klo);
+        t = ray_table_add_col(t, ray_sym_intern("khi", 3), khi);
+        t = ray_table_add_col(t, ray_sym_intern("x", 1), x);
+        t = ray_table_add_col(t, ray_sym_intern("y", 1), y);
+        ray_env_set(ray_sym_intern("comr", 4), t);
+        ray_release(t); ray_release(klo); ray_release(khi);
+        ray_t* su = ray_eval_str("(do (set comrs (table [sk x y] (list (.attr.set 'grouped (at ['a 'b 'c] (at comr 'klo))) "
+                                 "(at comr 'x) (at comr 'y)))) 0)");
+        TEST_ASSERT_FMT(su && !RAY_IS_ERR(su), "search case %d setup", c);
+        ray_release(su);
+        char tag[128];
+        snprintf(tag, sizeof tag, "search seed %#x case %d (pair %d order %d nulls %d n %lld regime %d):",
+                 (unsigned)COMOM_SEARCH_SEED, c, pair, order, nulls, (long long)n, regime);
+        for (int workers = 1; workers <= 4; workers += 3) {
+            ray_pool_destroy(); TEST_ASSERT_EQ_I(ray_pool_init_total(workers), RAY_OK);
+            for (int kf = 0; kf < 3; kf++) {
+                int64_t ng = kf == 0 ? 1 : kf == 1 ? 3 : nhi;
+                comom_ref_build(x, y, kf == 0 ? g0 : kf == 1 ? glo : ghi, n, ng, ex, ey, ref);
+                if (outside) comom_raw_build(x, y, kf == 0 ? g0 : kf == 1 ? glo : ghi, n, ng, raw);
+                for (int where = 0; where < 2; where++)
+                    for (int route = 0; route <= 2; route++) {
+                        char q[256];
+                        snprintf(q, sizeof q, "(select {c:(cov x y) s:(scov x y) p:(pearson_corr x y) from:comr%s%s})",
+                                 kf == 0 ? "" : kf == 1 ? " by:klo" : " by:khi",
+                                 where ? " where:(>= klo 0)" : "");
+                        ray_group_test_route(route);
+                        ray_t* out = ray_eval_str(q);
+                        ray_group_test_route(0);
+                        test_result_t tr = outside ? comom_check_outside(out, q, kf > 0, 2, ref, raw, ng, tag, ost)
+                                                   : comom_check(out, q, kf > 0, ref, ng, ex, ey, tag, false, "csp");
+                        ray_release(out);
+                        if (tr.status != TEST_PASS) return tr;
+                        cells += 3 * ng;
+                    }
+                if (kf == 0) {
+                    ray_t* out = ray_eval_str("(cov (at comr 'x) (at comr 'y))");
+                    TEST_ASSERT_FMT(out && !RAY_IS_ERR(out), "%s direct cov failed", tag);
+                    if (!outside) {
+                        test_result_t tc = comom_check(out, "direct cov", false, ref, 1, ex, ey, tag, false, "c");
+                        if (tc.status != TEST_PASS) { ray_release(out); return tc; }
+                    }
+                    ray_release(out);
+                    test_result_t tr;
+                    out = ray_eval_str("(pearson_corr (at comr 'x) (at comr 'y))");
+                    tr = outside ? comom_check_outside(out, "direct pearson_corr", false, 0, ref, raw, 1, tag, ost)
+                                 : comom_check(out, "direct pearson_corr", false, ref, 1, ex, ey, tag, false, "p");
+                    ray_release(out);
+                    if (tr.status != TEST_PASS) return tr;
+                    cells += 2;
+                }
+                if (kf == 1) {
+                    const char* q = "(select {c:(cov x y) s:(scov x y) p:(pearson_corr x y) from:comrs by:sk where:(in sk ['a 'b 'c])})";
+                    ray_t* out = ray_eval_str(q);
+                    test_result_t tr = outside ? comom_check_outside(out, q, true, 2, ref, raw, 3, tag, ost)
+                                               : comom_check(out, q, true, ref, 3, ex, ey, tag, false, "csp");
+                    ray_release(out);
+                    if (tr.status != TEST_PASS) return tr;
+                    cells += 9;
+                }
+            }
+        }
+        ray_release(x); ray_release(y);
+        free(perm); free(xv); free(yv); free(xi); free(yi); free(glo); free(ghi); free(g0); free(ref); free(raw);
+    }
+    ray_release(ray_eval_str("(do (set comr 0) (set comrs 0) 0)"));
+    if (outside)
+        fprintf(stderr, "  comoment search out of the contract: seed %#x, %d cases, %lld pearson_corr cells: "
+                "dev right %lld, this right %lld, this null %lld, 0 where dev is right and this wrong\n",
+                (unsigned)COMOM_SEARCH_SEED, COMOM_SEARCH_CASES, (long long)ost[0], (long long)ost[1],
+                (long long)ost[2], (long long)ost[3]);
+    else
+        fprintf(stderr, "  comoment search: seed %#x, %d cases, %lld cells, 0 failed\n",
+                (unsigned)COMOM_SEARCH_SEED, COMOM_SEARCH_CASES, (long long)cells);
+    PASS();
+}
+static test_result_t test_comoment_random_search(void) { return comom_search_run(false); }
+static test_result_t test_comoment_outside_search(void) { return comom_search_run(true); }
+
+
 const test_entry_t agg_contract_entries[] = {
     { "agg_contract/card_estimate", test_card_estimate, contract_setup, contract_teardown },
     { "agg_contract/cd_route", test_cd_route, contract_setup, contract_teardown },
+    { "agg_contract/cd_gate_cancel_at_dispatch", test_cd_gate_cancel_at_dispatch, contract_setup, contract_teardown },
+    { "agg_contract/distinct_radix_cancel_at_dispatch", test_distinct_radix_cancel_at_dispatch, contract_setup, contract_teardown },
+    { "agg_contract/cd_groups_cancel_at_dispatch", test_cd_groups_cancel_at_dispatch, contract_setup, contract_teardown },
+    { "agg_contract/cd_groups_row_gather_cancel_at_dispatch", test_cd_groups_row_gather_cancel_at_dispatch, contract_setup, contract_teardown },
+    { "agg_contract/cd_route_key_proj", test_cd_route_key_proj, contract_setup, contract_teardown },
+    { "agg_contract/cd_first_n_take", test_cd_first_n_take, contract_setup, contract_teardown },
+    { "agg_contract/cd_first_n_cancel_at_dispatch", test_cd_first_n_cancel_at_dispatch, contract_setup, contract_teardown },
+    { "agg_contract/topn_ties_exact", test_topn_ties_exact, contract_setup, contract_teardown },
     { "agg_contract/cd_bounded_rounds", test_cd_bounded_rounds, contract_setup, contract_teardown },
     { "agg_contract/cd_bounded_edges", test_cd_bounded_edges, contract_setup, contract_teardown },
     { "agg_contract/cd_bounded_floor", test_cd_bounded_floor, contract_setup, contract_teardown },
@@ -4702,22 +8332,35 @@ const test_entry_t agg_contract_entries[] = {
     { "agg_contract/native_binary_output", test_native_binary_output, contract_setup, contract_teardown },
     { "agg_contract/native_streaming_output", test_native_streaming_output, contract_setup, contract_teardown },
     { "agg_contract/unary_types_values", test_unary_contracts, contract_setup, contract_teardown },
+    { "agg_contract/f32_extrema_routes", test_f32_extrema_routes, contract_setup, contract_teardown },
+    { "agg_contract/dense_key_prefetch_where", test_dense_key_prefetch_where, contract_setup, contract_teardown },
+    { "agg_contract/timespan_key_v2_route", test_timespan_key_v2_route, contract_setup, contract_teardown },
+    { "agg_contract/f32_extrema_unflagged_nan", test_f32_extrema_unflagged_nan, contract_setup, contract_teardown },
+    { "agg_contract/f32_extrema_large_routes", test_f32_extrema_large_routes, contract_setup, contract_teardown },
     { "agg_contract/pairwise_numeric", test_pairwise_numeric_contracts, contract_setup, contract_teardown },
     { "agg_contract/registry_admission", test_registry_admission_contracts, contract_setup, contract_teardown },
     { "agg_contract/routes_bool_outputs", test_group_routes_and_bool_outputs, contract_setup, contract_teardown },
     { "agg_contract/derived_key_per_symbol_route", test_derived_key_per_symbol_route, contract_setup, contract_teardown },
+    { "agg_contract/text_projection_budget_routes", test_text_projection_budget_routes, contract_setup, contract_teardown },
+    { "agg_contract/text_projection_typed_rowwise", test_text_projection_typed_rowwise, contract_setup, contract_teardown },
+    { "agg_contract/text_projection_group_order", test_text_projection_group_order, contract_setup, contract_teardown },
+    { "agg_contract/if_coded_route", test_if_coded_route, contract_setup, contract_teardown },
+    { "agg_contract/text_projection_add_col_fails", test_text_projection_add_col_fails, contract_setup, contract_teardown },
+    { "agg_contract/derived_key_per_str_value_route", test_derived_key_per_str_value_route, contract_setup, contract_teardown },
     { "agg_contract/derived_key_cancel_at_dispatch", test_derived_key_cancel_at_dispatch, contract_setup, contract_teardown },
     { "agg_contract/dense_array_lazy_merge_route", test_dense_array_lazy_merge_route, contract_setup, contract_teardown },
     { "agg_contract/sym_distinct_cancel_at_dispatch", test_sym_distinct_cancel_at_dispatch, contract_setup, contract_teardown },
     { "agg_contract/count_runs_route", test_count_runs_route, contract_setup, contract_teardown },
     { "agg_contract/count_runs_cancel_at_dispatch", test_count_runs_cancel_at_dispatch, contract_setup, contract_teardown },
     { "agg_contract/narrow_extrema_limits", test_narrow_extrema_limits, contract_setup, contract_teardown },
+    { "agg_contract/dense_partition_order", test_dense_partition_order, contract_setup, contract_teardown },
     { "agg_contract/dense_strategies", test_dense_strategies, contract_setup, contract_teardown },
     { "agg_contract/first_n_heavy_dense", test_first_n_heavy_dense, contract_setup, contract_teardown },
     { "agg_contract/dense_symbol_output", test_dense_symbol_output, contract_setup, contract_teardown },
     { "agg_contract/dense_task_local", test_dense_task_local, contract_setup, contract_teardown },
     { "agg_contract/dense_wide_range", test_dense_wide_range, contract_setup, contract_teardown },
     { "agg_contract/dense_wide_after_worker_budget", test_dense_wide_after_worker_budget, contract_setup, contract_teardown },
+    { "agg_contract/dense_wide_after_wide_pool", test_dense_wide_after_wide_pool, contract_setup, contract_teardown },
     { "agg_contract/dense_wide_budget", test_dense_wide_budget, contract_setup, contract_teardown },
     { "agg_contract/dense_wide_budget_sel", test_dense_wide_budget_sel, contract_setup, contract_teardown },
     { "agg_contract/dense_cache_bound", test_dense_cache_bound, contract_setup, contract_teardown },
@@ -4728,6 +8371,11 @@ const test_entry_t agg_contract_entries[] = {
     { "agg_contract/dense_partitioned_topn", test_dense_partitioned_topn, contract_setup, contract_teardown },
     { "agg_contract/dense_unordered_take", test_dense_unordered_take, contract_setup, contract_teardown },
     { "agg_contract/first_n_take", test_first_n_take, contract_setup, contract_teardown },
+    { "agg_contract/first_n_take_where", test_first_n_take_where, contract_setup, contract_teardown },
+    { "agg_contract/first_n_take_key_where_parted", test_first_n_take_key_where_parted, contract_setup, contract_teardown },
+    { "agg_contract/group_where_order_dependent", test_group_where_order_dependent, contract_setup, contract_teardown },
+    { "agg_contract/first_n_take_running_input", test_first_n_take_running_input, contract_setup, contract_teardown },
+    { "agg_contract/group_bridge_lambda_aggregate", test_group_bridge_lambda_aggregate, contract_setup, contract_teardown },
     { "agg_contract/radix_topn_waves", test_radix_topn_waves, contract_setup, contract_teardown },
     { "agg_contract/radix_topn_waves_gen2", test_radix_topn_waves_gen2, contract_setup, contract_teardown },
     { "agg_contract/timespan_rank_admission", test_timespan_rank_admission, contract_setup, contract_teardown },
@@ -4737,6 +8385,8 @@ const test_entry_t agg_contract_entries[] = {
     { "agg_contract/wide_key_routes", test_wide_key_routes, contract_setup, contract_teardown },
     { "agg_contract/fused_typed_comparisons", test_fused_typed_comparisons, contract_setup, contract_teardown },
     { "agg_contract/count_distinct_typed_routes", test_count_distinct_typed_routes, contract_setup, contract_teardown },
+    { "agg_contract/count_distinct_adjacent_runs", test_count_distinct_adjacent_runs, contract_setup, contract_teardown },
+    { "agg_contract/cd_sample_rows_in_bounds", test_cd_sample_rows_in_bounds, contract_setup, contract_teardown },
     { "agg_contract/indexed_parallel_layout", test_indexed_parallel_layout, contract_setup, contract_teardown },
     { "agg_contract/wide_count_distinct", test_wide_count_distinct, contract_setup, contract_teardown },
     { "agg_contract/parallel_wide_consumers", test_parallel_wide_consumers, contract_setup, contract_teardown },
@@ -4749,7 +8399,16 @@ const test_entry_t agg_contract_entries[] = {
 #if defined(__linux__)
     { "agg_contract/select_read_ahead_mapped", test_select_read_ahead_mapped, contract_setup, contract_teardown },
     { "agg_contract/select_read_ahead_sparse_filter", test_select_read_ahead_sparse_filter, contract_setup, contract_teardown },
+    { "agg_contract/agg_topk_ask_ahead", test_agg_topk_ask_ahead, contract_setup, contract_teardown },
     { "agg_contract/cd_gate_read_ahead", test_cd_gate_read_ahead, contract_setup, contract_teardown },
+    { "agg_contract/cd_few_groups_kept_rows", test_cd_few_groups_kept_rows, contract_setup, contract_teardown },
 #endif
+    { "agg_contract/comoment_large_magnitude_a", test_comoment_large_magnitude_a, contract_setup, contract_teardown },
+    { "agg_contract/comoment_large_magnitude_b", test_comoment_large_magnitude_b, contract_setup, contract_teardown },
+    { "agg_contract/comoment_large_magnitude_c", test_comoment_large_magnitude_c, contract_setup, contract_teardown },
+    { "agg_contract/comoment_large_magnitude_d", test_comoment_large_magnitude_d, contract_setup, contract_teardown },
+    { "agg_contract/comoment_alloc_fail", test_comoment_alloc_fail, contract_setup, contract_teardown },
+    { "agg_contract/comoment_random_search", test_comoment_random_search, contract_setup, contract_teardown },
+    { "agg_contract/comoment_outside_search", test_comoment_outside_search, contract_setup, contract_teardown },
     { NULL, NULL, NULL, NULL },
 };

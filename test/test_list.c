@@ -38,6 +38,17 @@ static void list_teardown(void) {
     ray_heap_destroy();
 }
 
+/* For the tests that intern symbols: a symbol table as well. */
+static void list_sym_setup(void) {
+    ray_heap_init();
+    (void)ray_sym_init();
+}
+
+static void list_sym_teardown(void) {
+    ray_sym_destroy();
+    ray_heap_destroy();
+}
+
 /* ---- list_new ---------------------------------------------------------- */
 
 static test_result_t test_list_new(void) {
@@ -794,9 +805,159 @@ static test_result_t test_list_insert_many_large(void) {
 
 /* ---- Suite definition -------------------------------------------------- */
 
+/* A setter that is given the value it already holds (#1941).  ray_list_set
+ * released the slot's old item before it retained the new one: when the two
+ * were one value and the slot held its only reference, the release freed it
+ * and the retain then touched the freed block, which the slot kept.  The
+ * heap trace shows what a set frees: nothing still referenced may go. */
+#define LS_TEXT "a string longer than seven bytes"
+static bool ls_is(ray_t* s, const char* want) {
+    return s && !RAY_IS_ERR(s) && ray_str_len(s) == strlen(want) &&
+           memcmp(ray_str_ptr(s), want, strlen(want)) == 0;
+}
+static ray_t* ls_text(const char* t) { return ray_str(t, strlen(t)); }
+static test_result_t test_list_set_same_item(void) {
+    ray_heap_gc();
+    TEST_ASSERT_TRUE(ray_mem_trace_begin());
+    ray_mem_trace_t tr;
+
+    /* the item the slot already holds, its only reference the list's */
+    ray_t* a = ls_text(LS_TEXT);
+    ray_t* b = ls_text("second " LS_TEXT);
+    ray_t* l = ray_list_new(2);
+    l = ray_list_append_take(l, a); TEST_ASSERT_FALSE(RAY_IS_ERR(l));
+    l = ray_list_append_take(l, b); TEST_ASSERT_FALSE(RAY_IS_ERR(l));
+    ray_release(a); ray_release(b);
+    TEST_ASSERT_EQ_I(a->rc, 1);
+    ray_mem_trace_end(&tr);
+    TEST_ASSERT_TRUE(ray_mem_trace_begin());
+    ray_t* nl = ray_list_set(l, 0, ray_list_get(l, 0));
+    TEST_ASSERT_FALSE(RAY_IS_ERR(nl));
+    l = nl;
+    ray_mem_trace_end(&tr);
+    TEST_ASSERT_EQ_I(tr.free_count, 0);   /* nothing freed */
+    TEST_ASSERT_TRUE(ray_list_get(l, 0) == a);
+    TEST_ASSERT_EQ_I(a->rc, 1);
+    TEST_ASSERT_TRUE(ls_is(a, LS_TEXT));
+
+    /* an item another slot holds: it gains the slot, the replaced one goes */
+    TEST_ASSERT_TRUE(ray_mem_trace_begin());
+    nl = ray_list_set(l, 1, ray_list_get(l, 0));
+    TEST_ASSERT_FALSE(RAY_IS_ERR(nl));
+    l = nl;
+    ray_mem_trace_end(&tr);
+    TEST_ASSERT_TRUE(tr.free_count > 0);  /* b, which only slot 1 held */
+    TEST_ASSERT_TRUE(ray_list_get(l, 0) == a && ray_list_get(l, 1) == a);
+    TEST_ASSERT_EQ_I(a->rc, 2);
+    TEST_ASSERT_TRUE(ls_is(a, LS_TEXT));
+
+    /* a shared list: the copy takes the set, the original keeps its item */
+    ray_t* keep = l; ray_retain(keep);
+    nl = ray_list_set(l, 0, ray_list_get(l, 0));
+    TEST_ASSERT_FALSE(RAY_IS_ERR(nl));
+    TEST_ASSERT_TRUE(nl != keep);
+    l = nl;
+    TEST_ASSERT_TRUE(ray_list_get(keep, 0) == a && ray_list_get(l, 0) == a);
+    TEST_ASSERT_EQ_I(a->rc, 4);           /* two slots in each list */
+    ray_release(keep);
+    TEST_ASSERT_EQ_I(a->rc, 2);
+
+    /* an item held only inside the value it replaces: the slot holds the
+     * only reference to a list whose only reference to c is its slot */
+    ray_t* c = ls_text("third " LS_TEXT);
+    ray_t* sub = ray_list_new(1);
+    sub = ray_list_append_take(sub, c); TEST_ASSERT_FALSE(RAY_IS_ERR(sub));
+    ray_release(c);
+    nl = ray_list_set(l, 1, sub);
+    TEST_ASSERT_FALSE(RAY_IS_ERR(nl));
+    l = nl;
+    ray_release(sub);                     /* slot 1 holds its only reference */
+    TEST_ASSERT_EQ_I(a->rc, 1);
+    nl = ray_list_set(l, 1, ray_list_get(sub, 0));
+    TEST_ASSERT_FALSE(RAY_IS_ERR(nl));
+    l = nl;
+    TEST_ASSERT_TRUE(ray_list_get(l, 1) == c);
+    TEST_ASSERT_EQ_I(c->rc, 1);           /* sub went, c stayed */
+    TEST_ASSERT_TRUE(ls_is(c, "third " LS_TEXT));
+
+    /* the list itself: a reference cycle, nothing freed */
+    ray_retain(a);                        /* watched past slot 0's release */
+    TEST_ASSERT_TRUE(ray_mem_trace_begin());
+    nl = ray_list_set(l, 0, l);
+    TEST_ASSERT_FALSE(RAY_IS_ERR(nl));
+    TEST_ASSERT_TRUE(nl == l);
+    ray_mem_trace_end(&tr);
+    TEST_ASSERT_EQ_I(tr.free_count, 0);
+    TEST_ASSERT_TRUE(ray_list_get(l, 0) == l);
+    TEST_ASSERT_EQ_I(l->rc, 2);           /* the caller's and the slot's */
+    TEST_ASSERT_EQ_I(a->rc, 1);           /* slot 0 let go of it */
+    ray_release(a);
+    TEST_ASSERT_TRUE(ls_is(ray_list_get(l, 1), "third " LS_TEXT));
+    /* A setter cannot undo the cycle: with the list's count at 2 a set
+     * copies it.  Break it by hand, the slot's reference released. */
+    ((ray_t**)ray_data(l))[0] = NULL;
+    ray_release(l);
+    TEST_ASSERT_EQ_I(l->rc, 1);
+    ray_release(l);
+    PASS();
+}
+
+/* The dict and table setters given the value they hold, borrowed from the
+ * container itself: ray_dict_upsert of a key's own value (its vals list's
+ * slot, through ray_list_set) and ray_table_set_col_idx of a column's own
+ * vector.  Nothing is freed and the value reads as before. */
+static test_result_t test_list_set_same_item_dict_table(void) {
+    ray_heap_gc();
+    ray_mem_trace_t tr;
+    int64_t kid = ray_sym_intern("k", 1);
+    TEST_ASSERT_TRUE(kid >= 0);
+    ray_t* keys = ray_sym_vec_new(RAY_SYM_W64, 1);
+    keys = ray_vec_append_take(keys, &kid); TEST_ASSERT_FALSE(RAY_IS_ERR(keys));
+    ray_t* vals = ray_list_new(1);
+    ray_t* v = ls_text(LS_TEXT);
+    vals = ray_list_append_take(vals, v); TEST_ASSERT_FALSE(RAY_IS_ERR(vals));
+    ray_release(v);
+    ray_t* d = ray_dict_new(keys, vals);
+    TEST_ASSERT_FALSE(RAY_IS_ERR(d));
+    ray_t* key = ray_sym(kid);
+    TEST_ASSERT_TRUE(ray_mem_trace_begin());
+    ray_t* own = ray_list_get(ray_dict_vals(d), 0);   /* borrowed from d */
+    d = ray_dict_upsert(d, key, own);
+    ray_mem_trace_end(&tr);
+    TEST_ASSERT_FALSE(RAY_IS_ERR(d));
+    TEST_ASSERT_EQ_I(tr.free_count, 0);
+    ray_t* got = ray_dict_get(d, key);
+    TEST_ASSERT_TRUE(got == v && ls_is(got, LS_TEXT));
+    ray_release(got);
+    TEST_ASSERT_EQ_I(v->rc, 1);
+    ray_release(key);
+    ray_release(d);
+
+    ray_t* t = ray_table_new(1);
+    int64_t xs[] = {1, 2, 3};
+    ray_t* col = ray_vec_from_raw(RAY_I64, xs, 3);
+    int64_t xid = ray_sym_intern("x", 1);
+    TEST_ASSERT_TRUE(xid >= 0);
+    t = ray_table_add_col(t, xid, col);
+    TEST_ASSERT_FALSE(RAY_IS_ERR(t));
+    ray_release(col);
+    TEST_ASSERT_EQ_I(col->rc, 1);
+    TEST_ASSERT_TRUE(ray_mem_trace_begin());
+    TEST_ASSERT_EQ_I(ray_table_set_col_idx(t, 0, ray_table_get_col_idx(t, 0)), RAY_OK);
+    ray_mem_trace_end(&tr);
+    TEST_ASSERT_EQ_I(tr.free_count, 0);
+    TEST_ASSERT_TRUE(ray_table_get_col_idx(t, 0) == col);
+    TEST_ASSERT_EQ_I(col->rc, 1);
+    TEST_ASSERT_EQ_I(((int64_t*)ray_data(col))[2], 3);
+    ray_release(t);
+    PASS();
+}
+
 const test_entry_t list_entries[] = {
     { "list/new", test_list_new, list_setup, list_teardown },
     { "list/append_get", test_list_append_get, list_setup, list_teardown },
+    { "list/set_same_item", test_list_set_same_item, list_setup, list_teardown },
+    { "list/set_same_item_dict_table", test_list_set_same_item_dict_table, list_sym_setup, list_sym_teardown },
     { "list/set", test_list_set, list_setup, list_teardown },
     { "list/grow", test_list_grow, list_setup, list_teardown },
     { "list/empty", test_list_empty, list_setup, list_teardown },

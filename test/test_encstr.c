@@ -809,9 +809,12 @@ static test_result_t test_dict_variants(void) {
     ST_Q_OK("(set U (.attr.set 'unique (as 'STR (map (fn [j] (format \"unique key %\" j)) (til 70000)))))");
     ST_Q_OK("(.db.splayed.set \"" ST_TMP "/u0/\" (table [s] (list U)) {compress: false})");
     ray_encw_test_force_str(RAY_ENC_STR_DICT);
-    ST_Q_OK("(.db.splayed.set \"" ST_TMP "/u2/\" (table [s] (list U)) {compress: true})");
-    ST_Q_OK("(.db.splayed.set \"" ST_TMP "/uq/\" (.db.splayed.get \"" ST_TMP "/u2/\") {compress: true})");   /* encoded passenger */
-    ST_Q_OK("(.db.splayed.set \"" ST_TMP "/up/\" (.db.splayed.get \"" ST_TMP "/u0/\") {compress: true})");   /* generation-0 passenger */
+    /* 70000 distinct strings: a save leaves the DICT out by its size (#1094,
+     * test_idict_kept_iff_fits) unless index: true; the subject here is a
+     * DICT with UNIQUE */
+    ST_Q_OK("(.db.splayed.set \"" ST_TMP "/u2/\" (table [s] (list U)) {compress: true index: true})");
+    ST_Q_OK("(.db.splayed.set \"" ST_TMP "/uq/\" (.db.splayed.get \"" ST_TMP "/u2/\") {compress: true index: true})");   /* encoded passenger */
+    ST_Q_OK("(.db.splayed.set \"" ST_TMP "/up/\" (.db.splayed.get \"" ST_TMP "/u0/\") {compress: true index: true})");   /* generation-0 passenger */
     ray_encw_test_force_str(-1);
     static const struct { const char* dir; bool unique; const char* ref; } vs[3] = {
         { "/u2", true,  "U" },
@@ -1413,7 +1416,7 @@ static test_result_t test_cross_segment_codes(void) {
         { "(select {c: (count v) from: T where: (!= s \"red long value\") by: s})", false },
         { "(select {c: (count v) from: T where: (== s \"blue long value\") by: s})", false },
         { "(select {c: (count v) from: T where: (> v 69990) by: s})", false },
-        { "(select {c: (count v) s: (sum v) from: T where: (and (> v 1000) (!= s \"green\")) by: s})", false },
+        { "(select {c: (count v) sv: (sum v) from: T where: (and (> v 1000) (!= s \"green\")) by: s})", false },
     };
     for (size_t i = 0; i < sizeof qs / sizeof *qs; i++) {
         st_fk_t k;
@@ -1703,16 +1706,22 @@ static test_result_t test_stream_equals_resident(void) {
         free(pr2);
         TEST_ASSERT_FMT(rsame, "order %d: resave differs from the stream", o);
         ray_enc_hdr_t eh; memcpy(&eh, pa + 32, sizeof eh);
-        TEST_ASSERT_EQ_I(eh.index_kind, RAY_IDX_DICT);
-        TEST_ASSERT_TRUE(eh.index_off > 96 && eh.index_off < na);
+        /* the DICT is kept while the file with it is no larger than
+         * generation 0's (#1094): order 1's FSST-coded URLs leave room for
+         * it, order 0's RAW URL vectors (70000 distinct strings) do not, and
+         * every writer decides alike */
+        TEST_ASSERT_EQ_I(eh.index_kind, o ? RAY_IDX_DICT : 0);
+        if (o == 0) TEST_ASSERT_EQ_U(eh.index_off, 0);
+        else TEST_ASSERT_TRUE(eh.index_off > 96 && eh.index_off < na);
         /* the bare files carry none: each is the stream's bytes before its
-         * region's 32-alignment padding, its header without the region
-         * (index_kind 0, index_off 0, end_off the bare file's size) */
-        const uint64_t cut = eh.index_off;
+         * region's 32-alignment padding (order 0: the whole file), its
+         * header without the region (index_kind 0, index_off 0, end_off the
+         * bare file's size) */
+        const uint64_t cut = o ? eh.index_off : na;
         const char* const bare[2] = { STP("/pl"), STP("/pb") };
         for (int k = 0; k < 2; k++) {
             size_t nb; uint8_t* pb = slurp_file(bare[k], &nb);
-            bool same = pb && nb >= 96 && nb <= cut && ray_enc_pad32(nb) == cut;
+            bool same = pb && nb >= 96 && nb <= cut && (o ? ray_enc_pad32(nb) == cut : nb == cut);
             if (same) {
                 uint8_t* norm = malloc(nb);
                 same = norm != NULL;
@@ -1932,7 +1941,8 @@ static uint64_t st_col_decoded(const char* col) {
 #define ST_GB_LOAD0 "(set T (.db.splayed.get \"" ST_TMP "/gb0/\"))"
 static test_result_t test_idict_groupby(void) {
     ST_SAVE2("gb", ST_GB_TABLE);
-    ST_Q_OK_N("(set M " ST_GB_TABLE ")");
+    ST_Q_OK_N("(set M W)");                                /* the saved in-memory table (no index), built once */
+    ST_Q_TRUE("(nil? (.idx.info (at M 's)))");
     char p[600]; TEST_ASSERT_TRUE(st_live("/gb2", "s", p, sizeof p));
     TEST_ASSERT_EQ_I(st_hdr(p).index_kind, RAY_IDX_DICT);
     static const struct { const char* q; bool key_only; } qs[] = {
@@ -1981,11 +1991,11 @@ static test_result_t test_idict_groupby(void) {
     /* a count-distinct beside the key: the stashed result codes' consumer */
     ST_SAME("gb", "(select {d: (count (distinct u)) from: T by: s asc: s})", NULL);
     ST_SAME_MEM(ST_GB_LOAD2, "(select {d: (count (distinct u)) from: T by: s asc: s})");
-    /* the counter sees s's range decodes: the filter reads the DICT codes
-     * (P6b Task 5), and the output's gather of s decodes the matched URL
-     * vector (not STR_DICT) by range */
+    /* nothing of s is decoded for one matched row: the filter reads the
+     * DICT codes (P6b Task 5), and the output's gather reads the matched
+     * cell of the URL vector (not STR_DICT) where the file has it */
     ST_SAME("gb", "(select {s: s from: T where: (== s \"https://e.org/1024/31744\")})", NULL);
-    TEST_ASSERT_TRUE(st_col_decoded("s") > 0);
+    TEST_ASSERT_EQ_I((int64_t)st_col_decoded("s"), 0);
     /* Task 3 review Minor 5: by: s and distinct on the DICT column equal
      * generation 0 and the in-memory table (sorted) */
     static const char* const par[] = {
@@ -2460,10 +2470,222 @@ static test_result_t test_idict_first_touch_race(void) {
     PASS();
 }
 
+/* The automatic DICT is kept exactly when the file with it is no larger
+ * than the generation-0 file of the same column with its DICT (#1094), as
+ * generation 0 writes it: ray_col_save(_bulk), then ray_col_append_index of
+ * ray_index_dict_compute, headers and padding included.  Each column is
+ * written twice through the column writer, once keeping the DICT whatever
+ * it costs (that file's size) and once deciding.  The sweep (inline and
+ * pooled strings, a null every 7th row, 1 to 250 distinct; 250 rows, so
+ * the code block does not end 32-aligned) crosses the bound in steps
+ * smaller than either file's padding, so an estimate that leaves out the
+ * padding or generation 0's headers keeps a DICT that does not fit or
+ * leaves out one that does. */
+static uint64_t st_file_size(const char* path) {
+    FILE* f = fopen(path, "rb");
+    if (!f) return 0;
+    long end = fseek(f, 0, SEEK_END) == 0 ? ftell(f) : -1;
+    fclose(f);
+    return end > 0 ? (uint64_t)end : 0;
+}
+
+static uint64_t st_kif_gen0(ray_t* v) {
+    char path[1024];
+    snprintf(path, sizeof path, "%s", STP("/kif0"));
+    if (ray_col_save_bulk(v, path) != RAY_OK) return 0;        /* ray_col_save without the fsync */
+    ray_t* ix = ray_index_dict_compute(v);
+    if (!ix || RAY_IS_ERR(ix)) { if (ix) ray_error_free(ix); return 0; }
+    ray_err_t e = ray_col_append_index(path, ray_index_payload(ix), v->len, RAY_STR);
+    ray_release(ix);
+    return e == RAY_OK ? st_file_size(path) : 0;
+}
+
+static uint64_t st_kif_write(ray_t* v, bool keep, uint8_t* kind) {
+    FILE* f = fopen(STP("/kif"), "wb+");
+    if (!f) return 0;
+    ray_encw_t w; memset(&w, 0, sizeof w);
+    const char* pool = v->str_pool ? (const char*)ray_data(v->str_pool) : NULL;
+    ray_err_t e = ray_encw_begin(&w, f, RAY_STR, 0, v->len, 0, RAY_IDX_DICT, 0);
+    w.keep_dict = keep;                                    /* the save's index: true */
+    if (e == RAY_OK) e = ray_encw_chunk(&w, ray_data(v), pool, v->len);
+    if (e == RAY_OK) e = ray_encw_finish(&w);
+    uint64_t size = 0;
+    ray_enc_hdr_t eh;
+    if (e == RAY_OK && fseek(f, 32, SEEK_SET) == 0 && fread(&eh, 1, sizeof eh, f) == sizeof eh &&
+        fseek(f, 0, SEEK_END) == 0) {
+        long end = ftell(f);
+        if (end > 0) { size = (uint64_t)end; *kind = eh.index_kind; }
+    }
+    ray_encw_free(&w);
+    fclose(f);
+    return size;
+}
+
+static test_result_t test_idict_kept_iff_fits(void) {
+    static const int lens[] = { 5, 13, 20, 33 };
+    int kept = 0, dropped = 0;
+    for (int li = 0; li < 4; li++) {
+        for (int k = 1; k <= 250; k++) {
+            const int L = lens[li];
+            ray_t* v = ray_vec_new(RAY_STR, 250);
+            for (int i = 0; i < 250 && v && !RAY_IS_ERR(v); i++) {
+                char b[40];
+                int m = i % 7 ? L : 0;                     /* "" is the null */
+                snprintf(b, sizeof b, "%0*d", L, i % k);
+                v = ray_str_vec_append(v, b, (size_t)m);
+            }
+            TEST_ASSERT_TRUE(v && !RAY_IS_ERR(v));
+            const uint64_t gen0 = st_kif_gen0(v);          /* the real generation-0 file */
+            uint8_t kind_with = 0, kind = 0;
+            uint64_t with = st_kif_write(v, true, &kind_with);
+            uint64_t size = st_kif_write(v, false, &kind);
+            ray_release(v);
+            TEST_ASSERT_TRUE(with > 0 && size > 0 && gen0 > 0);
+            TEST_ASSERT_EQ_I(kind_with, RAY_IDX_DICT);
+            const bool fits = with <= gen0;
+            TEST_ASSERT_FMT(kind == (fits ? RAY_IDX_DICT : 0),
+                            "%d-byte strings, %d distinct: %llu bytes with the DICT against %llu, index kind %d",
+                            L, k, (unsigned long long)with, (unsigned long long)gen0, kind);
+            TEST_ASSERT_TRUE(size <= gen0 || !fits);
+            if (fits) { TEST_ASSERT_EQ_U(size, with); kept++; }
+            else { TEST_ASSERT_TRUE(size < with); dropped++; }
+        }
+    }
+    TEST_ASSERT_TRUE(kept > 0 && dropped > 0);            /* the sweep crosses the bound */
+    PASS();
+}
+
+/* #1646: a whole decode of an FSST STR column measures each cell's expanded
+ * length once: the pool sizing (run a chunk per pool task) measures every
+ * FSST cell, and the decode expands each once into a buffer (on the
+ * stack, or from the heap for a vector holding a longer cell).  Several chunks, cells inline (12 bytes or
+ * less) and pooled, nulls and a few cells of 6000 bytes: the materialized
+ * column equals the one saved. */
+static const char* gen_1646(int64_t i, char* b) {
+    if (i % 101 == 0) return "";
+    if (i % 7 == 0) { snprintf(b, 64, "k%lld", (long long)(i % 9999)); return b; }
+    snprintf(b, 64, "category number %lld long", (long long)i);
+    return b;
+}
+static test_result_t test_fsst_measured_once(void) {
+    const int64_t n = 3 * 65536 + 777;
+    ray_t* v = ray_vec_new(RAY_STR, n);
+    char b[64];
+    static char big[6001];
+    int64_t longs = 0;
+    for (int64_t i = 0; i < n; i++) {
+        if (i % 50000 == 3) {
+            for (int k = 0; k < 6000; k++) big[k] = (char)('!' + (k * 7919 + i) % 90);
+            v = ray_str_vec_append(v, big, 6000);
+            longs++;
+            continue;
+        }
+        const char* x = gen_1646(i, b);
+        v = ray_str_vec_append(v, x, strlen(x));
+    }
+    TEST_ASSERT_EQ_I(ray_col_save_gen(v, STP("/m1646"), 2), RAY_OK);
+    int64_t fsst_rows = 0;
+    for (int64_t vec = 0; vec < ray_enc_nvecs(n); vec++)
+        if (st_desc_enc(STP("/m1646"), vec, NULL) == RAY_ENC_FSST) fsst_rows += ray_enc_vec_len(n, vec);
+    TEST_ASSERT_TRUE(fsst_rows > n / 2);
+    ray_t* c = ray_col_mmap(STP("/m1646"));
+    TEST_ASSERT_TRUE(c && !RAY_IS_ERR(c));
+    uint64_t before = ray_enccol_test_fsst_measured();
+    ray_t* m = ray_enccol_materialize(c);
+    uint64_t measured = ray_enccol_test_fsst_measured() - before;
+    TEST_ASSERT_TRUE(m && !RAY_IS_ERR(m));
+    TEST_ASSERT_EQ_I(m->len, n);
+    int64_t diff = 0;
+    for (int64_t i = 0; i < n; i++) {
+        size_t la = 0, lb = 0;
+        const char* pa = ray_str_vec_get(v, i, &la);
+        const char* pb = ray_str_vec_get(m, i, &lb);
+        if (la != lb || (la && memcmp(pa, pb, la) != 0)) diff++;
+    }
+    ray_release(c);
+    ray_release(v);
+    TEST_ASSERT_EQ_I(diff, 0);
+    /* once per FSST cell: the long ones expand into a heap buffer */
+    TEST_ASSERT_FMT((int64_t)measured == fsst_rows && longs > 0,
+                    "measured %llu FSST cells, the column has %lld", (unsigned long long)measured, (long long)fsst_rows);
+    PASS();
+}
+
+/* #1645: which segments of a generation-2 STR column a like reads by
+ * vector.  A segment of STR_DICT vectors always (no string is decoded);
+ * one of FSST / RAW vectors is materialized as before when its decode
+ * fits the decode cache's budget, read in place once cached, and read by
+ * vector only when it does not fit.  Every answer equals the plain one. */
+#define LK_DIR ST_TMP "/lk"
+#define LK_MK \
+    "(set lc (fn [o] (table [k s] (list (+ o (til 70000)) (map (fn [j] (if (== 0 (% j 13)) \"\" (format \"category number % long\" (% j 37)))) (til 70000))))))" \
+    "(set un (fn [o] (table [k s] (list (+ o (til 70000)) (map (fn [j] (format \"order number %\" (+ o j))) (til 70000))))))"
+#define LK_SUM(T, PAT) "(sum (at (select {from: " T " where: (like s \"" PAT "\")}) 'k))"
+#define LK_SAME(T, R, PAT) "(== " LK_SUM(T, PAT) " " LK_SUM(R, PAT) ")"
+static test_result_t test_like_policy(void) {
+    ST_Q_OK(LK_MK);
+    const char* saves[] = {
+        "(.db.splayed.set \"" LK_DIR "/d/2026.01.01/t/\" (lc 0) \"" LK_DIR "/d/.sym\" {compress: true})",
+        "(.db.splayed.set \"" LK_DIR "/d/2026.01.02/t/\" (lc 70000) \"" LK_DIR "/d/.sym\" {compress: true})",
+        "(.db.splayed.set \"" LK_DIR "/u/2026.01.01/t/\" (un 0) \"" LK_DIR "/u/.sym\" {compress: true})",
+        "(.db.splayed.set \"" LK_DIR "/u/2026.01.02/t/\" (un 70000) \"" LK_DIR "/u/.sym\" {compress: true})",
+        "(.db.splayed.set \"" LK_DIR "/m/2026.01.01/t/\" (lc 0) \"" LK_DIR "/m/.sym\" {compress: true})",
+        "(.db.splayed.set \"" LK_DIR "/m/2026.01.02/t/\" (un 70000) \"" LK_DIR "/m/.sym\" {compress: true})",
+        "(.db.splayed.set \"" LK_DIR "/p/2026.01.01/t/\" (lc 0) \"" LK_DIR "/p/.sym\" {compress: false})",
+        "(.db.splayed.set \"" LK_DIR "/p/2026.01.02/t/\" (lc 70000) \"" LK_DIR "/p/.sym\" {compress: false})",
+        "(.db.splayed.set \"" LK_DIR "/q/2026.01.01/t/\" (un 0) \"" LK_DIR "/q/.sym\" {compress: false})",
+        "(.db.splayed.set \"" LK_DIR "/q/2026.01.02/t/\" (un 70000) \"" LK_DIR "/q/.sym\" {compress: false})",
+        "(.db.splayed.set \"" LK_DIR "/r/2026.01.01/t/\" (lc 0) \"" LK_DIR "/r/.sym\" {compress: false})",
+        "(.db.splayed.set \"" LK_DIR "/r/2026.01.02/t/\" (un 70000) \"" LK_DIR "/r/.sym\" {compress: false})",
+    };
+    for (size_t i = 0; i < sizeof saves / sizeof saves[0]; i++) ST_Q_OK(saves[i]);
+    ST_Q_OK("(set D (.db.parted.get \"" LK_DIR "/d\" 't))");
+    ST_Q_OK("(set U (.db.parted.get \"" LK_DIR "/u\" 't))");
+    ST_Q_OK("(set P (.db.parted.get \"" LK_DIR "/p\" 't))");
+    ST_Q_OK("(set Q (.db.parted.get \"" LK_DIR "/q\" 't))");
+    ST_Q_OK("(set R (.db.parted.get \"" LK_DIR "/r\" 't))");
+
+    /* dictionary vectors: by vector, nothing decoded */
+    uint64_t bv = ray_like_test_by_vector();
+    int64_t cache0 = ray_enccol_cache_bytes();
+    ST_Q_TRUE(LK_SAME("D", "P", "*number 1? long"));
+    ST_Q_TRUE(LK_SAME("D", "P", ""));
+    TEST_ASSERT_EQ_U(ray_like_test_by_vector() - bv, 4);
+    TEST_ASSERT_EQ_I(ray_enccol_cache_bytes(), cache0);
+
+    /* FSST / RAW vectors whose decode fits the budget: decoded whole, as before */
+    bv = ray_like_test_by_vector();
+    ST_Q_TRUE(LK_SAME("U", "Q", "order number 1*"));
+    TEST_ASSERT_EQ_U(ray_like_test_by_vector() - bv, 0);
+    int64_t cache1 = ray_enccol_cache_bytes();
+    TEST_ASSERT_TRUE(cache1 > cache0);
+
+    /* already cached: read in place, nothing decoded again */
+    ST_Q_TRUE(LK_SAME("U", "Q", "*7?"));
+    TEST_ASSERT_EQ_U(ray_like_test_by_vector() - bv, 0);
+    TEST_ASSERT_TRUE(ray_enccol_cache_bytes() <= cache1);   /* no decode added */
+
+    /* a budget the decode does not fit: by vector, nothing decoded; the
+     * dictionary partition by vector as always */
+    int64_t prev = ray_heap_anon_watermark();
+    ray_heap_set_anon_watermark(ray_enccol_cache_bytes() * 4 + (1 << 20));
+    ST_Q_OK("(set M (.db.parted.get \"" LK_DIR "/m\" 't))");
+    bv = ray_like_test_by_vector();
+    bool same = st_q_true(LK_SAME("M", "R", "*1*"));
+    uint64_t got = ray_like_test_by_vector() - bv;
+    int64_t cache2 = ray_enccol_cache_bytes();
+    ray_heap_set_anon_watermark(prev);
+    TEST_ASSERT_FMT(same, "%s", st_msg);
+    TEST_ASSERT_EQ_U(got, 2);
+    TEST_ASSERT_TRUE(cache2 <= cache1);                     /* no decode added */
+    PASS();
+}
+
 const test_entry_t encstr_entries[] = {
     { "encstr/strdict_body",       test_strdict_body,       st_setup, st_teardown },
     { "encstr/fsst_body",          test_fsst_body,          st_setup, st_teardown },
     { "encstr/fsst_train_verdict", test_fsst_train_verdict, st_setup, st_teardown },
+    { "encstr/fsst_measured_once", test_fsst_measured_once, st_setup, st_teardown },
     { "encstr/writer_strdict",     test_writer_strdict,     st_setup, st_teardown },
     { "encstr/writer_fsst",        test_writer_fsst,        st_setup, st_teardown },
     { "encstr/writer_two_entries", test_writer_two_entries, st_setup, st_teardown },
@@ -2472,6 +2694,7 @@ const test_entry_t encstr_entries[] = {
     { "encstr/strdict_lookup",     test_strdict_lookup,       st_setup, st_teardown },
     { "encstr/force_str_wins",     test_force_str_wins,     st_setup, st_teardown },
     { "encstr/stats_chokepoint",   test_stats_chokepoint,   st_q_setup, st_q_teardown },
+    { "encstr/like_policy",        test_like_policy,        st_q_setup, st_q_teardown },
     { "encstr/stats_chokepoint_pooled", test_stats_chokepoint_pooled, st_q_setup, st_q_teardown },
     { "encstr/dict_slot_spread",   test_dict_slot_spread,   st_setup, st_teardown },
     { "encstr/pool_order",         test_pool_order,         st_setup, st_teardown },
@@ -2505,5 +2728,6 @@ const test_entry_t encstr_entries[] = {
     { "encstr/idict_filter_parted", test_idict_filter_parted, st_q_setup, st_q_teardown },
     { "encstr/idict_filter_in",   test_idict_filter_in, st_q_setup, st_q_teardown },
     { "encstr/idict_filter_parted_mixed", test_idict_filter_parted_mixed, st_q_setup, st_q_teardown },
+    { "encstr/idict_kept_iff_fits",  test_idict_kept_iff_fits,  st_setup,   st_teardown },
     { NULL, NULL, NULL, NULL },
 };

@@ -37,6 +37,7 @@
   #define _GNU_SOURCE
 #endif
 
+#include "core/termesc.h"   /* paths and column names in traces printed escaped (#1935) */
 #include "core/timespan.h"
 #include "csv.h"
 #include "mem/heap.h"
@@ -62,6 +63,8 @@
 #include <stdarg.h>
 
 #include <string.h>
+#include <errno.h>
+#include "core/errpath.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <sys/stat.h>
@@ -69,6 +72,11 @@
 #ifndef RAY_OS_WINDOWS
 #include <unistd.h>
 #include <sys/mman.h>
+#endif
+#if defined(__GNUC__) && defined(__AVX2__)
+#include <immintrin.h>
+#elif defined(__GNUC__) && defined(__SSE2__)
+#include <emmintrin.h>
 #endif
 
 /* --------------------------------------------------------------------------
@@ -237,7 +245,14 @@ static csv_type_t detect_type(const char* f, size_t len) {
         break;
     }
     if (p == end && has_digit) {
-        if (!has_dot && !has_e) return CSV_TYPE_I64;
+        if (!has_dot && !has_e) {
+            /* an integer past I64's range is a float, not an I64 that
+             * would read it as null; only a cell of 19 or more bytes can be */
+            int64_t v;
+            if (RAY_UNLIKELY(len >= 19) && ray_parse_i64(f, len, &v) != len)
+                return CSV_TYPE_F64;
+            return CSV_TYPE_I64;
+        }
         return CSV_TYPE_F64;
     }
 
@@ -492,6 +507,26 @@ RAY_INLINE int64_t fast_i64(const char* p, size_t len, bool* is_null) {
     return *is_null ? 0 : v;
 }
 
+/* fast_i64 without zeroing a null cell's value: an I16 or I32 column
+ * stores its null for such a cell whatever the value, and tests the value
+ * against its range after the store */
+RAY_INLINE int64_t fast_i64_raw(const char* p, size_t len, bool* is_null) {
+    int64_t v = 0;
+    size_t n = ray_parse_i64_value(p, len, &v);
+    *is_null = (n == 0 || n != len);
+    return v;
+}
+
+/* The default parse's I64: the minimum, the type's null, reads as that null
+ * (and marks the column as having nulls); fast_i64 keeps it a value, for the
+ * strict parse to name */
+RAY_INLINE int64_t fast_i64_lenient(const char* p, size_t len, bool* is_null) {
+    int64_t v = 0;
+    size_t n = ray_parse_i64_value(p, len, &v);
+    *is_null = (n == 0 || n != len);
+    return *is_null ? 0 : v;
+}
+
 RAY_INLINE double fast_f64(const char* p, size_t len, bool* is_null) {
     double v = 0.0;
     size_t n = ray_parse_f64(p, len, &v);
@@ -571,7 +606,10 @@ RAY_INLINE int32_t fast_date(const char* p, size_t len, bool* is_null) {
  * separators or trailing garbage (e.g. "12-34-56", "12:34:56xyz") are rejected
  * as null rather than silently coerced.  A magnitude that overflows int32
  * milliseconds is likewise rejected as null. */
-RAY_INLINE int32_t fast_time(const char* p, size_t len, bool* is_null) {
+/* min_null: the minimum, -596:31:23.648, the type's null, reads as null
+ * (the default parse); without it the value is returned, for the sampler
+ * and for the strict parse to name */
+RAY_INLINE int32_t fast_time_impl(const char* p, size_t len, bool* is_null, bool min_null) {
     *is_null = false;
     size_t  o    = 0;
     int64_t sign = 1;
@@ -613,8 +651,16 @@ RAY_INLINE int32_t fast_time(const char* p, size_t len, bool* is_null) {
         ms += frac;
     }
     ms *= sign;
-    if (RAY_UNLIKELY(ms > INT32_MAX || ms < INT32_MIN)) { *is_null = true; return 0; }
+    if (RAY_UNLIKELY(ms > INT32_MAX || ms < (int64_t)INT32_MIN + min_null)) { *is_null = true; return 0; }
     return (int32_t)ms;
+}
+
+RAY_INLINE int32_t fast_time(const char* p, size_t len, bool* is_null) {
+    return fast_time_impl(p, len, is_null, false);
+}
+
+RAY_INLINE int32_t fast_time_lenient(const char* p, size_t len, bool* is_null) {
+    return fast_time_impl(p, len, is_null, true);
 }
 
 /* Timestamp time component → int64_t nanoseconds.
@@ -684,7 +730,99 @@ RAY_INLINE bool parse_tz_offset(const char* p, size_t len, int64_t* out_ns, size
     return true;
 }
 
-RAY_INLINE int64_t fast_timestamp(const char* p, size_t len, bool* is_null) {
+#if defined(_MSC_VER)
+#define CSV_NOINLINE __declspec(noinline)
+#else
+#define CSV_NOINLINE __attribute__((noinline))
+#endif
+
+/* The checked timestamp parse: fast_timestamp's grammar and value, with
+ * every step of the arithmetic checked, since past the type's range (and on
+ * its earliest day, even for an instant inside it) the plain arithmetic
+ * overflows.  The strict parse takes every cell here; fast_timestamp only
+ * the days near the type's ends.  Returns CSV_TS_OK with *out, CSV_TS_NULL
+ * where the text is not a timestamp, or CSV_TS_RANGE: well formed, but the
+ * instant is outside the type. */
+enum { CSV_TS_OK, CSV_TS_NULL, CSV_TS_RANGE };
+RAY_INLINE int csv_strict_timestamp(const char* p, size_t n, int64_t* out) {
+    const int64_t NS_PER_DAY = 86400000000000LL;
+    const int64_t DMAX = INT64_MAX / NS_PER_DAY;       /* 106751 */
+    if (n < 19) return CSV_TS_NULL;
+    bool sep = p[10] == 'T' || p[10] == 't' || p[10] == ' ' || (p[10] == 'D' && p[4] == '.');
+    if (!sep) return CSV_TS_NULL;
+    bool nul = false;
+    int64_t days = fast_date(p, 10, &nul);
+    if (nul) return CSV_TS_NULL;
+    size_t used = 8;
+    int64_t t = fast_time_ns(p + 11, n - 11, &nul, &used);
+    if (nul) return CSV_TS_NULL;
+    int64_t adj = 0;
+    size_t off = 11 + used, tz_used = 0;
+    if (off < n && (!parse_tz_offset(p + off, n - off, &adj, &tz_used) || off + tz_used != n))
+        return CSV_TS_NULL;
+    /* days * NS_PER_DAY + t - adj, with t in [0, NS_PER_DAY) and
+     * |adj| < NS_PER_DAY: the offset is folded into the time first, so an
+     * instant written as the day past an end plus an offset is still read;
+     * the earliest day starts below INT64_MIN, so its day is folded into
+     * the time */
+    int64_t d = days, r = t - adj;
+    if (r >= NS_PER_DAY) { d++; r -= NS_PER_DAY; }
+    else if (r < 0) { d--; r += NS_PER_DAY; }
+    if (d == -DMAX - 1) { d++; r -= NS_PER_DAY; }
+    if (d > DMAX || d < -DMAX) return CSV_TS_RANGE;
+    int64_t base = d * NS_PER_DAY;
+    if ((r > 0 && base > INT64_MAX - r) || (r < 0 && base < INT64_MIN - r)) return CSV_TS_RANGE;
+    *out = base + r;
+    return CSV_TS_OK;
+}
+
+/* A duration's days * NS_PER_DAY + the rest fits below the infinities
+ * (+-INT64_MAX, which a finite text must not reach); "0Wn" is the infinity
+ * itself and fits. */
+static bool csv_timespan_fits_slow(const char* p, size_t n, size_t i) {
+    uint64_t days = 0;
+    for (; i < n && p[i] >= '0' && p[i] <= '9'; i++) days = days * 10 + (uint64_t)(p[i] - '0');
+    char t[130];
+    if (n - i + 1 >= sizeof t) return false;
+    t[0] = '0';
+    memcpy(t + 1, p + i, n - i);
+    t[n - i + 1] = 0;
+    size_t used = 0;
+    int64_t rest = 0;
+    if (!ray_parse_timespan(t, &used, &rest) || rest < 0) return false;
+    const uint64_t day_ns = UINT64_C(86400000000000);
+    uint64_t lim = (uint64_t)INT64_MAX - 1;
+    return days <= (lim - (uint64_t)rest) / day_ns;
+}
+
+RAY_INLINE bool csv_timespan_fits(const char* p, size_t n) {
+    size_t i = (n > 0 && p[0] == '-') ? 1 : 0;
+    if (n - i == 3 && p[i] == '0' && p[i + 1] == 'W') return true;
+    /* fewer than six day digits: under 100000 days, inside the range */
+    size_t dd = 0;
+    while (dd < 6 && i + dd < n && p[i + dd] >= '0' && p[i + dd] <= '9') dd++;
+    return dd < 6 || csv_timespan_fits_slow(p, n, i);
+}
+
+/* Whether a duration text has six day digits, the only ones that can be
+ * past the type's range: the 'D' after them is at byte 6, or 7 after a
+ * minus (a five-digit negative also lands here, and is checked in full) */
+RAY_INLINE bool csv_timespan_six_days(const char* p, size_t n) {
+    return (n > 6 && p[6] == 'D') || (n > 7 && p[7] == 'D');
+}
+
+/* fast_timestamp's days near the type's ends and past them: an instant
+ * outside the type reads as null, as text that does not parse */
+CSV_NOINLINE static int64_t fast_timestamp_far(const char* p, size_t len, bool* is_null) {
+    int64_t v = 0;
+    *is_null = csv_strict_timestamp(p, len, &v) != CSV_TS_OK;
+    return *is_null ? 0 : v;
+}
+
+/* min_null: the earliest instant, 1707-09-22T00:12:43.145224192, the
+ * type's null, reads as null (the default parse); the sampler keeps it a
+ * timestamp */
+RAY_INLINE int64_t fast_timestamp_impl(const char* p, size_t len, bool* is_null, bool min_null) {
     /* Require a strict date + separator + "HH:MM:SS" (>=19 chars).  Accept the
      * CSV writer's ISO-ish separators ('T'|'t'|' ') and Rayfall display's
      * dotted-date + 'D' form.  Malformed date/time separators (e.g.
@@ -708,6 +846,15 @@ RAY_INLINE int64_t fast_timestamp(const char* p, size_t len, bool* is_null) {
     int64_t time_ns = fast_time_ns(p + 11, len - 11, &time_null, &time_used);
     if (time_null) { *is_null = true; return 0; }
     const int64_t NS_PER_DAY = 86400000000000LL;
+    /* Within 106749 days of 2000 the instant, a UTC offset included, fits
+     * in int64; the days nearer the type's ends, and past them, take the
+     * checked parse (the type's null, the earliest instant, only comes
+     * from there) */
+    if (RAY_UNLIKELY((uint32_t)(days + 106749) > 2u * 106749u)) {
+        int64_t far = fast_timestamp_far(p, len, is_null);
+        if (min_null && far == NULL_I64) *is_null = true;
+        return far;
+    }
     int64_t result = (int64_t)days * NS_PER_DAY + time_ns;
     /* Optional trailing UTC offset (Z | ±HH:MM | ±HHMM | ±HH).  The common
      * no-offset case ends exactly at the time component (off == len), so the
@@ -725,6 +872,14 @@ RAY_INLINE int64_t fast_timestamp(const char* p, size_t len, bool* is_null) {
         result -= adj;
     }
     return result;
+}
+
+RAY_INLINE int64_t fast_timestamp(const char* p, size_t len, bool* is_null) {
+    return fast_timestamp_impl(p, len, is_null, false);
+}
+
+RAY_INLINE int64_t fast_timestamp_lenient(const char* p, size_t len, bool* is_null) {
+    return fast_timestamp_impl(p, len, is_null, true);
 }
 
 /* --------------------------------------------------------------------------
@@ -773,6 +928,18 @@ RAY_INLINE void fast_guid(const char* p, size_t len, uint8_t* dst, bool* is_null
         dst[i] = (uint8_t)((hi << 4) | lo);
     }
     *is_null = false;
+}
+
+/* Whether a GUID text fast_guid has read is the all-zero GUID, the type's
+ * null.  It tests the text, not the bytes just stored (a load of those
+ * stalls on the stores); the first eight digits decide almost every cell */
+RAY_INLINE bool csv_guid_text_zero(const char* p) {
+    uint64_t w;
+    memcpy(&w, p, 8);
+    if (w != UINT64_C(0x3030303030303030)) return false;
+    for (int i = 9; i < 36; i++)
+        if (p[i] != '0' && p[i] != '-') return false;
+    return true;
 }
 
 /* --------------------------------------------------------------------------
@@ -848,6 +1015,102 @@ RAY_INLINE void fast_guid(const char* p, size_t len, uint8_t* dst, bool* is_null
 #define CSV_SCAN_CHUNKS(pool)   ((int64_t)ray_pool_total_workers(pool) * 4)
 #endif
 
+/* Line ends (#1891).  A row, the header included, ends at LF, CRLF, a lone
+ * CR, or LFCR, read greedily left to right (csv_eol_len), with quotes in
+ * the file or without.  The fast scan (no quotes) finds the
+ * next LF or CR and the byte-at-a-time scan (quotes) walks to it; both take
+ * the line end there by csv_eol_len, so they split a file the same way. */
+
+/* The length of the line end at p (1 or 2); p is at an LF or a CR.  Line
+ * ends are read greedily left to right: a CRLF or an LFCR whenever the byte
+ * at p starts one, else the one byte (#1895), so "\n\r\n\r" is two. */
+RAY_INLINE size_t csv_eol_len(const char* p, const char* end) {
+    return (p + 1 < end && (p[1] == '\n' || p[1] == '\r') && p[1] != p[0]) ? 2 : 1;
+}
+
+/* Past one line end at p, if p is at one. */
+RAY_INLINE const char* csv_skip_eol(const char* p, const char* end) {
+    return (p < end && (*p == '\n' || *p == '\r')) ? p + csv_eol_len(p, end) : p;
+}
+
+/* The first LF or CR in [p, end), or NULL: the fast scan's search, one
+ * pass for both bytes.  With AVX2 it reads aligned 32-byte blocks, as the
+ * C library's memchr does: an aligned block never crosses a page, so the
+ * bytes of the first block before p and of the last one past end are
+ * mapped and are masked off.  [p, end) must lie in the file mapping every
+ * caller scans (ray_vm_map_fd_ro: page-aligned, whole pages). */
+RAY_INLINE const char* csv_find_eol(const char* p, const char* end) {
+    if (p >= end) return NULL;
+#if defined(__GNUC__) && defined(__AVX2__)
+    const __m256i lf = _mm256_set1_epi8('\n'), cr = _mm256_set1_epi8('\r');
+#define CSV_EOL_MASK(q) ((unsigned)_mm256_movemask_epi8(_mm256_or_si256( \
+        _mm256_cmpeq_epi8(_mm256_load_si256((const __m256i*)(const void*)(q)), lf), \
+        _mm256_cmpeq_epi8(_mm256_load_si256((const __m256i*)(const void*)(q)), cr))))
+    const char* blk = (const char*)((uintptr_t)p & ~(uintptr_t)31);
+    unsigned m = CSV_EOL_MASK(blk) >> (unsigned)(p - blk);
+    if (m) { const char* r = p + __builtin_ctz(m); return r < end ? r : NULL; }
+    for (blk += 32; blk < end; blk += 32) {
+        m = CSV_EOL_MASK(blk);
+        if (m) { const char* r = blk + __builtin_ctz(m); return r < end ? r : NULL; }
+    }
+    return NULL;
+#undef CSV_EOL_MASK
+#else
+#if defined(__GNUC__) && defined(__SSE2__)
+    const __m128i lf = _mm_set1_epi8('\n'), cr = _mm_set1_epi8('\r');
+    while (end - p >= 16) {
+        __m128i x = _mm_loadu_si128((const __m128i*)(const void*)p);
+        unsigned m = (unsigned)_mm_movemask_epi8(
+            _mm_or_si128(_mm_cmpeq_epi8(x, lf), _mm_cmpeq_epi8(x, cr)));
+        if (m) return p + __builtin_ctz(m);
+        p += 16;
+    }
+#endif
+    for (; p < end; p++)
+        if (*p == '\n' || *p == '\r') return p;
+    return NULL;
+#endif
+}
+
+/* The first LF, CR or quote in [p, end), or NULL: csv_find_eol with the
+ * quote as a third byte, for the quoted scan outside a quoted cell; the
+ * same aligned blocks and the same mapping precondition. */
+RAY_INLINE const char* csv_find_qeol(const char* p, const char* end) {
+    if (p >= end) return NULL;
+#if defined(__GNUC__) && defined(__AVX2__)
+    const __m256i lf = _mm256_set1_epi8('\n'), cr = _mm256_set1_epi8('\r'),
+                  qt = _mm256_set1_epi8('"');
+#define CSV_EOL_MASK(q) ((unsigned)_mm256_movemask_epi8(_mm256_or_si256(_mm256_or_si256( \
+        _mm256_cmpeq_epi8(_mm256_load_si256((const __m256i*)(const void*)(q)), lf), \
+        _mm256_cmpeq_epi8(_mm256_load_si256((const __m256i*)(const void*)(q)), cr)), \
+        _mm256_cmpeq_epi8(_mm256_load_si256((const __m256i*)(const void*)(q)), qt))))
+    const char* blk = (const char*)((uintptr_t)p & ~(uintptr_t)31);
+    unsigned m = CSV_EOL_MASK(blk) >> (unsigned)(p - blk);
+    if (m) { const char* r = p + __builtin_ctz(m); return r < end ? r : NULL; }
+    for (blk += 32; blk < end; blk += 32) {
+        m = CSV_EOL_MASK(blk);
+        if (m) { const char* r = blk + __builtin_ctz(m); return r < end ? r : NULL; }
+    }
+    return NULL;
+#undef CSV_EOL_MASK
+#else
+#if defined(__GNUC__) && defined(__SSE2__)
+    const __m128i lf = _mm_set1_epi8('\n'), cr = _mm_set1_epi8('\r'), qt = _mm_set1_epi8('"');
+    while (end - p >= 16) {
+        __m128i x = _mm_loadu_si128((const __m128i*)(const void*)p);
+        unsigned m = (unsigned)_mm_movemask_epi8(
+            _mm_or_si128(_mm_or_si128(_mm_cmpeq_epi8(x, lf), _mm_cmpeq_epi8(x, cr)),
+                         _mm_cmpeq_epi8(x, qt)));
+        if (m) return p + __builtin_ctz(m);
+        p += 16;
+    }
+#endif
+    for (; p < end; p++)
+        if (*p == '\n' || *p == '\r' || *p == '"') return p;
+    return NULL;
+#endif
+}
+
 typedef struct {
     const char*  buf;
     size_t       file_size;
@@ -884,6 +1147,72 @@ static void csv_scan_count_fn(void* arg, uint32_t worker_id,
     }
 }
 
+/* Pass 2 over one chunk [p, cend) of a file without quotes: the row starts
+ * into out, their count returned.  Mirrors the serial fast path exactly:
+ * the next LF or CR ends the line, csv_eol_len deciding how long the line
+ * end is.  Out of line, as is the quoted one below, so that neither loop is
+ * compiled around the other's code. */
+CSV_NOINLINE static int64_t csv_scan_chunk_fast(const char* buf, const char* end,
+                                                const char* p, const char* cend,
+                                                int64_t* out) {
+    int64_t n = 0;
+    size_t checked = 0;
+    while (p < cend) {
+        if (RAY_UNLIKELY((++checked & 0xFFFF) == 0 && ray_interrupted())) break;
+        const char* nl = csv_find_eol(p, cend);
+        if (!nl) break;
+        p = nl + csv_eol_len(nl, end);
+        if (p >= end) break;
+        out[n++] = (int64_t)(p - buf);
+    }
+    return n;
+}
+
+/* The same for a file with quotes.  Mirrors the serial slow path exactly:
+ * quote parity gates the terminators, '\r' alone ends a row, "\r\n" and
+ * "\n\r" end exactly one (csv_eol_len).
+ *
+ * Two shortcuts, provably equivalent.  INSIDE a quoted field the serial
+ * loop's only reachable action is "p++" until it meets the closing '"' (the
+ * newline arm is gated on !in_quote), so memchr jumps straight to that
+ * quote.  OUTSIDE one its only actions besides "p++" are at a quote or a
+ * line end, so csv_find_qeol jumps to the next of those: the scan never
+ * walks bytes one at a time.  (#1895: as a byte loop, the quoted scan's
+ * speed hung on how a compiler laid it out -- one build ran it 37% slower
+ * than dev's identical loop.) */
+CSV_NOINLINE static int64_t csv_scan_chunk_quoted(const char* buf, const char* end,
+                                                  const char* p, const char* cend,
+                                                  int64_t* out, bool in_quote) {
+    int64_t n = 0;
+    size_t checked = 0;
+    if (in_quote) {
+        const char* q = (const char*)memchr(p, '"', (size_t)(cend - p));
+        if (!q) return 0;
+        p = q + 1;
+    }
+    while (p < cend) {
+        if (RAY_UNLIKELY((++checked & 0xFFF) == 0 && ray_interrupted())) break;
+        /* outside a quoted cell only a quote and a line end matter: find
+         * the next of them, as the byte-at-a-time walk would reach it */
+        const char* e = csv_find_qeol(p, cend);
+        if (!e) break;
+        if (*e == '"') {
+            /* Bounding the search at cend is defensive, not required: the
+             * `p < cend` guard already stops the loop after an overshoot,
+             * so searching to the file end would find the same offsets.
+             * Bounded because a chunk has no business reading past its own
+             * slice. */
+            const char* q = (const char*)memchr(e + 1, '"', (size_t)(cend - e - 1));
+            if (!q) break;
+            p = q + 1;
+            continue;
+        }
+        p = e + csv_eol_len(e, end);
+        if (p < end) out[n++] = (int64_t)(p - buf);
+    }
+    return n;
+}
+
 static void csv_scan_rows_fn(void* arg, uint32_t worker_id,
                              int64_t start, int64_t end_i) {
     (void)worker_id;
@@ -895,78 +1224,34 @@ static void csv_scan_rows_fn(void* arg, uint32_t worker_id,
         const char* p    = buf + ctx->bound[i];
         const char* cend = buf + ctx->bound[i + 1];
         int64_t* out = ctx->offs + ctx->slot[i];
-        int64_t  n   = 0;
-
-        if (RAY_LIKELY(!ctx->has_quotes)) {
-            /* Mirrors the serial fast path exactly: only '\n' terminates a
-             * row, and an optional '\r' immediately after it is absorbed. */
-            size_t checked = 0;
-            while (p < cend) {
-                if (RAY_UNLIKELY((++checked & 0xFFFF) == 0 && ray_interrupted())) break;
-                const char* nl = (const char*)memchr(p, '\n', (size_t)(cend - p));
-                if (!nl) break;
-                p = nl + 1;
-                if (p < end && *p == '\r') p++;
-                if (p >= end) break;
-                out[n++] = (int64_t)(p - buf);
-            }
-        } else {
-            /* Mirrors the serial slow path exactly: quote parity gates the
-             * terminators, '\r' alone ends a row, "\r\n" ends exactly one.
-             *
-             * One shortcut, provably equivalent: INSIDE a quoted field the
-             * serial loop's only reachable action is "p++" until it meets the
-             * closing '"' (the newline arm is gated on !in_quote), so memchr
-             * can jump straight to that quote.  Worth doing because a quoted
-             * field is where the byte-at-a-time loop spends its time — long
-             * URL/title columns are exactly the quoted ones. */
-            bool in_quote = ctx->start_quoted[i] != 0;
-            size_t checked = 0;
-            while (p < cend) {
-                if (in_quote) {
-                    if (RAY_UNLIKELY((++checked & 0xFFF) == 0 && ray_interrupted())) break;
-                    /* Bounding the search at cend is defensive, not required:
-                     * the `p < cend` guard above already stops the loop after
-                     * an overshoot, so searching to the file end would find
-                     * the same offsets (it would just do the next chunk's
-                     * work).  Bounded because a chunk has no business reading
-                     * past its own slice. */
-                    const char* q = (const char*)memchr(p, '"', (size_t)(cend - p));
-                    if (!q) { p = cend; break; }
-                    p = q + 1;
-                    in_quote = false;
-                    continue;
-                }
-                /* Outside a quoted field (in_quote is false for the rest of
-                 * this iteration by construction). */
-                if (RAY_UNLIKELY((++checked & 0xFFFF) == 0 && ray_interrupted())) break;
-                char c = *p;
-                if (c == '"') {
-                    in_quote = true;
-                    p++;
-                } else if (c == '\n' || c == '\r') {
-                    if (c == '\r' && p + 1 < end && *(p + 1) == '\n') p++;
-                    p++;
-                    if (p < end) out[n++] = (int64_t)(p - buf);
-                } else {
-                    p++;
-                }
-            }
-        }
-        ctx->n_out[i] = n;
+        ctx->n_out[i] = RAY_LIKELY(!ctx->has_quotes)
+            ? csv_scan_chunk_fast(buf, end, p, cend, out)
+            : csv_scan_chunk_quoted(buf, end, p, cend, out, ctx->start_quoted[i] != 0);
     }
 }
 
-/* Nudge a chunk boundary right so a two-byte line terminator is never split.
+/* Nudge a chunk boundary s right, by at most one byte, so that it falls
+ * where a line end starts, as the serial scan reads the file: a two-byte
+ * line end is never split.  lo is the boundary before, already resolved.
  * Quoted or not, the left chunk's state machine consumes both bytes of the
  * pair, so the byte after it must belong to the left chunk as well. */
 static size_t csv_scan_split_at(const char* buf, size_t file_size, size_t s,
-                                bool has_quotes) {
-    if (s == 0 || s >= file_size) return s;
-    char prev = buf[s - 1], cur = buf[s];
-    if (has_quotes) { if (prev == '\r' && cur == '\n') s++; }
-    else            { if (prev == '\n' && cur == '\r') s++; }
-    return s;
+                                size_t lo) {
+    if (s <= lo || s >= file_size) return s;
+#define CSV_IS_EOL(c) ((c) == '\n' || (c) == '\r')
+    if (!CSV_IS_EOL(buf[s - 1]) || !CSV_IS_EOL(buf[s])) return s;
+    /* Inside a run of line-end bytes (#1895).  Read greedily, a run starts
+     * a line end at its first byte, and at every k where buf[k-1] ==
+     * buf[k] (the byte before ends a line end, a single or the second of a
+     * pair); between such points the bytes alternate and pair up.  So the
+     * nearest such point at or before s -- or lo, the boundary before this
+     * one, which starts a line end too -- fixes s by parity.  The walk
+     * never passes lo, so the boundaries' walks are disjoint: at most one
+     * read of each byte over all of them, and none in an LF or CR run. */
+    size_t k = s;
+    while (k > lo && CSV_IS_EOL(buf[k - 1]) && buf[k - 1] != buf[k]) k--;
+#undef CSV_IS_EOL
+    return ((s - k) & 1) ? s + 1 : s;
 }
 
 /* Returns the row count (>=0), -1 if interrupted, or -2 when the parallel
@@ -1054,9 +1339,8 @@ static int64_t build_row_offsets_par(const char* buf, size_t buf_size,
      * byte skipped is always '\n' or '\r', never '"', so the parities
      * computed above stay exact. */
     for (int64_t i = 1; i < n_chunks; i++) {
-        size_t s = csv_scan_split_at(buf, buf_size, bound[i], ctx.has_quotes);
-        if (s < bound[i - 1]) s = bound[i - 1];
-        bound[i] = s;
+        size_t s = bound[i] < bound[i - 1] ? bound[i - 1] : bound[i];
+        bound[i] = csv_scan_split_at(buf, buf_size, s, bound[i - 1]);
     }
 
     /* Slice sizing: a chunk emits at most one row start per line-terminator
@@ -1118,7 +1402,7 @@ static int64_t build_row_offsets_serial(const char* buf, size_t buf_size,
     const char* end = buf + buf_size;
 
     /* Do NOT skip leading blank lines: empty lines in the data section
-     * are null rows (they were written out by write-csv for null-valued
+     * are null rows (they were written out by .csv.write for null-valued
      * single-column tables). Header-level whitespace is consumed by the
      * header parser before we reach data_offset. */
     if (p >= end) { *offsets_out = NULL; *hdr_out = NULL; return 0; }
@@ -1139,9 +1423,9 @@ static int64_t build_row_offsets_serial(const char* buf, size_t buf_size,
     bool has_quotes = (memchr(p, '"', remaining) != NULL);
 
     if (RAY_LIKELY(!has_quotes)) {
-        /* Fast path: no quotes, use memchr for newlines.
-         * Only scans for \n; pure \r line endings (old Mac) treated as single row.
-         * Empty lines are preserved as rows (for NULL handling). */
+        /* Fast path: no quotes; the next LF or CR ends the line, with the
+         * line end csv_eol_len reads there.  Empty lines are preserved as
+         * rows (for NULL handling). */
         for (;;) {
             if (RAY_UNLIKELY((n & 0xFFFF) == 0)) {
                 if (ray_interrupted()) {
@@ -1154,11 +1438,9 @@ static int64_t build_row_offsets_serial(const char* buf, size_t buf_size,
                     (uint64_t)((double)prog_len * (double)(size_t)(p - buf - (ptrdiff_t)data_offset)
                                / (double)remaining));
             }
-            const char* nl = (const char*)memchr(p, '\n', (size_t)(end - p));
+            const char* nl = csv_find_eol(p, end);
             if (!nl) break;
-            p = nl + 1;
-            /* Skip optional \r after \n (unusual \n\r endings) */
-            if (p < end && *p == '\r') p++;
+            p = nl + csv_eol_len(nl, end);
             if (p >= end) break;
 
             if (n >= est) {
@@ -1171,8 +1453,10 @@ static int64_t build_row_offsets_serial(const char* buf, size_t buf_size,
             offs[n++] = (int64_t)(p - buf);
         }
     } else {
-        /* Slow path: track quote parity, byte-by-byte.
-         * Empty lines preserved as rows (for NULL handling). */
+        /* Slow path: track quote parity.  Inside a quoted cell memchr jumps
+         * to its closing quote, outside one csv_find_qeol to the next quote
+         * or line end (as csv_scan_chunk_quoted does).  Empty lines
+         * preserved as rows (for NULL handling). */
         bool in_quote = false;
         size_t checked = 0;
         while (p < end) {
@@ -1188,25 +1472,30 @@ static int64_t build_row_offsets_serial(const char* buf, size_t buf_size,
                     (uint64_t)((double)prog_len * (double)(size_t)(p - buf - (ptrdiff_t)data_offset)
                                / (double)remaining));
             }
-            char c = *p;
-            if (c == '"') {
-                in_quote = !in_quote;
-                p++;
-            } else if (!in_quote && (c == '\n' || c == '\r')) {
-                if (c == '\r' && p + 1 < end && *(p + 1) == '\n') p++;
-                p++;
-                if (p < end) {
-                    if (n >= est) {
-                        est *= 2;
-                        offs = (int64_t*)scratch_realloc(&hdr,
-                            (size_t)n * sizeof(int64_t),
-                            (size_t)est * sizeof(int64_t));
-                        if (!offs) { scratch_free(hdr); *offsets_out = NULL; *hdr_out = NULL; return 0; }
-                    }
-                    offs[n++] = (int64_t)(p - buf);
+            if (in_quote) {
+                const char* q = (const char*)memchr(p, '"', (size_t)(end - p));
+                if (!q) { p = end; break; }
+                p = q + 1;
+                in_quote = false;
+                continue;
+            }
+            const char* e = csv_find_qeol(p, end);
+            if (!e) { p = end; break; }
+            if (*e == '"') {
+                p = e + 1;
+                in_quote = true;
+                continue;
+            }
+            p = e + csv_eol_len(e, end);
+            if (p < end) {
+                if (n >= est) {
+                    est *= 2;
+                    offs = (int64_t*)scratch_realloc(&hdr,
+                        (size_t)n * sizeof(int64_t),
+                        (size_t)est * sizeof(int64_t));
+                    if (!offs) { scratch_free(hdr); *offsets_out = NULL; *hdr_out = NULL; return 0; }
                 }
-            } else {
-                p++;
+                offs[n++] = (int64_t)(p - buf);
             }
         }
     }
@@ -1316,13 +1605,12 @@ static int64_t build_row_offsets_limited(const char* buf, size_t buf_size,
                 scratch_free(hdr);
                 return -1;
             }
-            const char* nl = (const char*)memchr(p, '\n', (size_t)(end - p));
+            const char* nl = csv_find_eol(p, end);
             if (!nl) {
                 p = end;
                 break;
             }
-            p = nl + 1;
-            if (p < end && *p == '\r') p++;
+            p = nl + csv_eol_len(nl, end);
             if (p >= end) break;
             if (n >= max_rows) break;
             if (n >= est) {
@@ -1350,31 +1638,38 @@ static int64_t build_row_offsets_limited(const char* buf, size_t buf_size,
                     return -1;
                 }
             }
-            char c = *p;
-            if (c == '"') {
-                in_quote = !in_quote;
-                p++;
-            } else if (!in_quote && (c == '\n' || c == '\r')) {
-                if (c == '\r' && p + 1 < end && *(p + 1) == '\n') p++;
-                p++;
-                if (p >= end) break;
-                if (n >= max_rows) break;
-                if (n >= est) {
-                    int64_t new_est = est * 2;
-                    if (new_est > max_rows) new_est = max_rows;
-                    offs = (int64_t*)scratch_realloc(&hdr,
-                        (size_t)n * sizeof(int64_t),
-                        (size_t)new_est * sizeof(int64_t));
-                    if (!offs) {
-                        scratch_free(hdr);
-                        return 0;
-                    }
-                    est = new_est;
-                }
-                offs[n++] = (int64_t)(p - buf);
-            } else {
-                p++;
+            /* as the serial slow path: jump to the closing quote, or to
+             * the next quote or line end */
+            if (in_quote) {
+                const char* q = (const char*)memchr(p, '"', (size_t)(end - p));
+                if (!q) { p = end; break; }
+                p = q + 1;
+                in_quote = false;
+                continue;
             }
+            const char* e = csv_find_qeol(p, end);
+            if (!e) { p = end; break; }
+            if (*e == '"') {
+                p = e + 1;
+                in_quote = true;
+                continue;
+            }
+            p = e + csv_eol_len(e, end);
+            if (p >= end) break;
+            if (n >= max_rows) break;
+            if (n >= est) {
+                int64_t new_est = est * 2;
+                if (new_est > max_rows) new_est = max_rows;
+                offs = (int64_t*)scratch_realloc(&hdr,
+                    (size_t)n * sizeof(int64_t),
+                    (size_t)new_est * sizeof(int64_t));
+                if (!offs) {
+                    scratch_free(hdr);
+                    return 0;
+                }
+                est = new_est;
+            }
+            offs[n++] = (int64_t)(p - buf);
         }
     }
 
@@ -1940,25 +2235,69 @@ static bool csv_intern_dicts(csv_dedup_ctx_t* dd, int n_sym,
     return ok;
 }
 
-/* Free strref pointers that were heap-allocated for escaped CSV fields.
- * Any strref whose ptr falls outside the mmap buffer [buf, buf+buf_size)
- * was allocated by the parse loop and must be freed here. */
-static void csv_free_escaped_strrefs(csv_strref_t** str_refs, int n_cols,
-                                      const csv_type_t* col_types,
-                                      int64_t n_rows,
-                                      const char* buf, size_t buf_size,
-                                      const uint8_t* row_done,
-                                      const bool* col_had_escaped) {
-    const char* buf_end = buf + buf_size;
-    for (int c = 0; c < n_cols; c++) {
-        if (col_types[c] != CSV_TYPE_STR || !str_refs[c]) continue;
-        if (col_had_escaped && !col_had_escaped[c]) continue;
-        for (int64_t r = 0; r < n_rows; r++) {
-            if (row_done && !row_done[r]) continue;
-            const char* p = str_refs[c][r].ptr;
-            if (p && (p < buf || p >= buf_end))
-                ray_sys_free((void*)p);
-        }
+/* Escaped STR cells (#1890).  A quoted cell with a doubled quote is
+ * unescaped into a stack buffer that dies with the cell, so the parse keeps a
+ * copy until the strings are filled in.  The copies go into blocks a worker
+ * fills in turn and the load frees at the end: one page mapping per cell, as
+ * they were, cost about 6.5 microseconds a cell.  A copy larger than a
+ * quarter block gets a block of its own, linked behind the current one. */
+typedef struct csv_esc_block {
+    struct csv_esc_block* next;
+    size_t                cap, used;
+    char                  data[];
+} csv_esc_block_t;
+
+#define CSV_ESC_BLOCK ((size_t)1 << 20)
+
+#ifdef DEBUG
+/* Test seam (ray_csv_esc_fail_for_test): the nth block allocation from now,
+ * on any thread, fails; the count says how many were made since arming,
+ * and the live count how many are allocated and not yet freed. */
+static _Atomic int64_t g_csv_esc_fail_at, g_csv_esc_allocs, g_csv_esc_live;
+void ray_csv_esc_fail_for_test(int64_t nth) {
+    atomic_store(&g_csv_esc_allocs, 0);
+    atomic_store(&g_csv_esc_fail_at, nth);
+}
+int64_t ray_csv_esc_allocs_for_test(void) { return atomic_load(&g_csv_esc_allocs); }
+int64_t ray_csv_esc_live_for_test(void) { return atomic_load(&g_csv_esc_live); }
+#define CSV_ESC_LIVE(d) atomic_fetch_add(&g_csv_esc_live, (d))
+static bool csv_esc_fails_for_test(void) {
+    int64_t k = atomic_fetch_add(&g_csv_esc_allocs, 1) + 1;
+    return k == atomic_load(&g_csv_esc_fail_at);
+}
+#else
+#define csv_esc_fails_for_test() false
+#define CSV_ESC_LIVE(d) ((void)0)
+#endif
+
+static const char* csv_keep_escaped(csv_esc_block_t** head, const char* p, size_t n) {
+    csv_esc_block_t* b = *head;
+    if (b && b->cap - b->used >= n) {
+        char* d = b->data + b->used;
+        memcpy(d, p, n);
+        b->used += n;
+        return d;
+    }
+    bool own = n > CSV_ESC_BLOCK / 4;
+    size_t cap = own ? n : CSV_ESC_BLOCK;
+    if (RAY_UNLIKELY(csv_esc_fails_for_test())) return NULL;
+    csv_esc_block_t* nb = (csv_esc_block_t*)ray_sys_alloc(sizeof(*nb) + cap);
+    if (!nb) return NULL;
+    CSV_ESC_LIVE(1);
+    nb->cap = cap;
+    nb->used = n;
+    memcpy(nb->data, p, n);
+    if (own && b) { nb->next = b->next; b->next = nb; }
+    else          { nb->next = b; *head = nb; }
+    return nb->data;
+}
+
+static void csv_esc_free(csv_esc_block_t* b) {
+    while (b) {
+        csv_esc_block_t* next = b->next;
+        ray_sys_free(b);
+        CSV_ESC_LIVE(-1);
+        b = next;
     }
 }
 
@@ -2195,6 +2534,16 @@ fail:
  * Parallel parse context and callback
  * -------------------------------------------------------------------------- */
 
+/* The first bad row a strict parse saw (#1885); row INT64_MAX: none. */
+enum { CSV_BAD_CELLS = 1, CSV_BAD_CELL, CSV_BAD_AFTER_QUOTE, CSV_BAD_UNCLOSED,
+       CSV_BAD_RANGE, CSV_BAD_NULLV, CSV_BAD_PRECISION,
+       CSV_BAD_UNDERFLOW };
+typedef struct {
+    int64_t row;
+    int32_t col;        /* the bad cell's column; -1 for CSV_BAD_CELLS */
+    uint8_t kind;
+} csv_bad_t;
+
 typedef struct {
     const char*       buf;
     size_t            buf_size;
@@ -2207,9 +2556,50 @@ typedef struct {
     void**            col_data;     /* non-const: workers write parsed values into columns */
     csv_strref_t**    str_refs;     /* [n_cols] — strref arrays for string columns, NULL for others */
     bool*             worker_had_null; /* [n_workers * n_cols] */
-    bool*             worker_had_escaped; /* [n_workers * n_cols] */
-    uint8_t*          row_done;     /* [n_rows], marks initialized strref rows */
+    csv_esc_block_t** worker_esc;   /* [n_workers]: escaped STR copies each kept */
+    _Atomic(bool)*    esc_oom;      /* set when a copy could not be kept: the load fails */
+    /* strict only (#1885); last, so the default parse's offsets are as they were */
+    csv_bad_t*        worker_bad;   /* [n_workers]: the first bad row each saw */
+    size_t            rows_end;     /* where the last row ends: the next chunk's start */
 } csv_par_ctx_t;
+
+/* Strict mode (#1885): which rows a strict load refuses.  A row is cut into
+ * cells as the lenient reader cuts it; a cell is a field ended by the
+ * delimiter, the line end or the end of the file, so a row has one cell more
+ * than the delimiters it holds before its line end, and a blank line is one
+ * empty cell.  A row is bad when its cell count is not the schema's, when a
+ * quoted cell has text after its closing quote or no closing quote, or when
+ * a non-empty cell does not parse as its column's type -- exactly the cells
+ * the lenient reader turns into nulls (or, for B8 and U8, which hold none,
+ * into false and 0).  A number out of its column's range -- which the
+ * lenient reader wraps (300 in a U8 is 44), stores as the null sentinel
+ * (INT16_MIN in an I16), or turns into an infinity (1e39 in an F32) -- is
+ * bad too: a wrapped value is worse than a null.  (Out-of-range I64 and
+ * non-finite F64 text already parses to a null.)  An empty cell is a null
+ * in both modes. */
+static bool csv_quote_closed(const char* p, const char* buf_end) {
+    for (p++; p < buf_end; p++) {
+        if (*p != '"') continue;
+        if (p + 1 < buf_end && p[1] == '"') { p++; continue; }
+        return true;
+    }
+    return false;
+}
+
+/* After the scan of a field that started at p0 and ended at p: did it end on
+ * the delimiter (another cell follows), and is the cell well formed? */
+RAY_INLINE bool csv_strict_cell_end(const char* p0, const char* p,
+                                    const char* row_end, const char* buf_end,
+                                    char delim, uint8_t* kind) {
+    if (p0 < buf_end && *p0 == '"' && !csv_quote_closed(p0, buf_end)) {
+        *kind = CSV_BAD_UNCLOSED;
+        return false;
+    }
+    if (p > p0 && p[-1] == delim) return true;
+    if (p < row_end && p < buf_end && *p != '\n' && *p != '\r')
+        *kind = CSV_BAD_AFTER_QUOTE;
+    return false;
+}
 
 static void csv_parse_fn(void* arg, uint32_t worker_id,
                           int64_t start, int64_t end_row) {
@@ -2217,7 +2607,7 @@ static void csv_parse_fn(void* arg, uint32_t worker_id,
     char esc_buf[8192];
     const char* buf_end = ctx->buf + ctx->buf_size;
     bool* my_had_null = &ctx->worker_had_null[(size_t)worker_id * (size_t)ctx->n_cols];
-    bool* my_had_escaped = &ctx->worker_had_escaped[(size_t)worker_id * (size_t)ctx->n_cols];
+    csv_esc_block_t** my_esc = &ctx->worker_esc[worker_id];
 
     for (int64_t row = start; row < end_row; row++) {
         if (RAY_UNLIKELY(((row - start) & 1023) == 0 && ray_interrupted()))
@@ -2267,10 +2657,6 @@ static void csv_parse_fn(void* arg, uint32_t worker_id,
             char* dyn_esc = NULL;
             p = scan_field(p, buf_end, ctx->delim, &fld, &flen, esc_buf, &dyn_esc);
 
-            /* Strip trailing \r from last field of row */
-            if (c == ctx->n_cols - 1 && flen > 0 && fld[flen - 1] == '\r')
-                flen--;
-
             switch (ctx->col_types[c]) {
                 case CSV_TYPE_BOOL: {
                     /* BOOL is non-nullable; fast_bool returns 0 for
@@ -2282,7 +2668,7 @@ static void csv_parse_fn(void* arg, uint32_t worker_id,
                 }
                 case CSV_TYPE_I64: {
                     bool is_null;
-                    int64_t v = fast_i64(fld, flen, &is_null);
+                    int64_t v = fast_i64_lenient(fld, flen, &is_null);
                     ((int64_t*)ctx->col_data[c])[row] = is_null ? NULL_I64 : v;
                     if (is_null) my_had_null[c] = true;
                     break;
@@ -2292,21 +2678,41 @@ static void csv_parse_fn(void* arg, uint32_t worker_id,
                      * empty / unparseable input and we store it as-is. */
                     bool is_null;
                     int64_t v = fast_i64(fld, flen, &is_null);
-                    ((uint8_t*)ctx->col_data[c])[row] = (uint8_t)v;
+                    /* a number outside the type stores 0 too, as text
+                     * that does not parse */
+                    ((uint8_t*)ctx->col_data[c])[row] = (uint64_t)v > UINT8_MAX ? 0 : (uint8_t)v;
                     break;
                 }
                 case CSV_TYPE_I16: {
                     bool is_null;
-                    int64_t v = fast_i64(fld, flen, &is_null);
+                    int64_t v = fast_i64_raw(fld, flen, &is_null);
                     ((int16_t*)ctx->col_data[c])[row] = is_null ? NULL_I16 : (int16_t)v;
-                    if (is_null) my_had_null[c] = true;
+                    /* a number outside the type reads as null, as text
+                     * that does not parse, and the minimum, the type's null,
+                     * marks the column as having nulls; up to 4 bytes
+                     * always fit, so both are tested only with the null, in
+                     * one branch */
+                    if (RAY_UNLIKELY(is_null | (flen > 4))) {
+                        if (!is_null && v > INT16_MIN && v <= INT16_MAX) break;
+                        ((int16_t*)ctx->col_data[c])[row] = NULL_I16;
+                        my_had_null[c] = true;
+                    }
                     break;
                 }
                 case CSV_TYPE_I32: {
                     bool is_null;
-                    int64_t v = fast_i64(fld, flen, &is_null);
+                    int64_t v = fast_i64_raw(fld, flen, &is_null);
                     ((int32_t*)ctx->col_data[c])[row] = is_null ? NULL_I32 : (int32_t)v;
-                    if (is_null) my_had_null[c] = true;
+                    /* a number outside the type reads as null, as text
+                     * that does not parse, and the minimum, the type's null,
+                     * marks the column as having nulls; up to 9 bytes
+                     * always fit, so both are tested only with the null, in
+                     * one branch */
+                    if (RAY_UNLIKELY(is_null | (flen > 9))) {
+                        if (!is_null && v > INT32_MIN && v <= INT32_MAX) break;
+                        ((int32_t*)ctx->col_data[c])[row] = NULL_I32;
+                        my_had_null[c] = true;
+                    }
                     break;
                 }
                 case CSV_TYPE_F64: {
@@ -2321,6 +2727,13 @@ static void csv_parse_fn(void* arg, uint32_t worker_id,
                     double v = fast_f64(fld, flen, &is_null);
                     ((float*)ctx->col_data[c])[row] = is_null ? NULL_F32 : (float)v;
                     if (is_null) my_had_null[c] = true;
+                    /* past the type's range (from FLT_MAX and half its
+                     * last place, which rounds to an infinity) a null, as
+                     * the double's non-finite values are */
+                    if (RAY_UNLIKELY(fabs(v) >= 0x1.ffffffp127)) {
+                        ((float*)ctx->col_data[c])[row] = NULL_F32;
+                        my_had_null[c] = true;
+                    }
                     break;
                 }
                 case CSV_TYPE_DATE: {
@@ -2332,7 +2745,7 @@ static void csv_parse_fn(void* arg, uint32_t worker_id,
                 }
                 case CSV_TYPE_TIME: {
                     bool is_null;
-                    int32_t v = fast_time(fld, flen, &is_null);
+                    int32_t v = fast_time_lenient(fld, flen, &is_null);
                     ((int32_t*)ctx->col_data[c])[row] = is_null ? NULL_I32 : v;
                     if (is_null) my_had_null[c] = true;
                     break;
@@ -2342,11 +2755,17 @@ static void csv_parse_fn(void* arg, uint32_t worker_id,
                     int64_t v = fast_timespan(fld, flen, &is_null);
                     ((int64_t*)ctx->col_data[c])[row] = is_null ? NULL_I64 : v;
                     if (is_null) my_had_null[c] = true;
+                    /* a duration outside the type reads as null */
+                    if (RAY_UNLIKELY(csv_timespan_six_days(fld, flen)) && !is_null &&
+                        !csv_timespan_fits(fld, flen)) {
+                        ((int64_t*)ctx->col_data[c])[row] = NULL_I64;
+                        my_had_null[c] = true;
+                    }
                     break;
                 }
                 case CSV_TYPE_TIMESTAMP: {
                     bool is_null;
-                    int64_t v = fast_timestamp(fld, flen, &is_null);
+                    int64_t v = fast_timestamp_lenient(fld, flen, &is_null);
                     ((int64_t*)ctx->col_data[c])[row] = is_null ? NULL_I64 : v;
                     if (is_null) my_had_null[c] = true;
                     break;
@@ -2358,6 +2777,9 @@ static void csv_parse_fn(void* arg, uint32_t worker_id,
                     if (is_null) {
                         memset(slot, 0, 16);
                         my_had_null[c] = true;
+                    } else if (RAY_UNLIKELY(csv_guid_text_zero(fld))) {
+                        /* the all-zero GUID is the type's null */
+                        my_had_null[c] = true;
                     }
                     break;
                 }
@@ -2367,16 +2789,15 @@ static void csv_parse_fn(void* arg, uint32_t worker_id,
                         ctx->str_refs[c][row].len = 0;
                         my_had_null[c] = true;
                     } else {
-                        /* fld may point into esc_buf (stack) or dyn_esc
-                         * (freed below) — both die before csv_fill_str_cols
-                         * reads the strref.  Persist escaped fields. */
+                        /* fld may point into esc_buf (stack) or dyn_esc (freed
+                         * below), both gone before csv_fill_str_col reads the
+                         * strref: keep a copy (#1890).  Out of memory the load
+                         * fails with oom; the cell is never kept wrong. */
                         if (fld < ctx->buf || fld >= buf_end) {
-                            my_had_escaped[c] = true;
-                            if (dyn_esc && fld == dyn_esc) {
-                                dyn_esc = NULL; /* transfer ownership */
-                            } else {
-                                char* cp = (char*)ray_sys_alloc(flen);
-                                if (cp) { memcpy(cp, fld, flen); fld = cp; }
+                            fld = csv_keep_escaped(my_esc, fld, flen);
+                            if (RAY_UNLIKELY(!fld)) {
+                                flen = 0;
+                                atomic_store_explicit(ctx->esc_oom, true, memory_order_relaxed);
                             }
                         }
                         ctx->str_refs[c][row].ptr = fld;
@@ -2393,7 +2814,352 @@ static void csv_parse_fn(void* arg, uint32_t worker_id,
             }
             if (RAY_UNLIKELY(dyn_esc != NULL)) ray_sys_free(dyn_esc);
         }
-        if (ctx->row_done) ctx->row_done[row] = 1;
+    }
+}
+
+/* Why a non-empty number cell did not parse: an integer or a finite-looking
+ * float too big for the type is out of range; anything else is not one. */
+static uint8_t csv_bad_int_kind(const char* p, size_t n) {
+    size_t i = (n > 0 && (p[0] == '-' || p[0] == '+')) ? 1 : 0;
+    if (i == n) return CSV_BAD_CELL;
+    for (; i < n; i++) if (p[i] < '0' || p[i] > '9') return CSV_BAD_CELL;
+    return CSV_BAD_RANGE;
+}
+
+/* A float text with a non-zero digit before its exponent: if it stores as
+ * zero it underflowed (#1885 review).  Rounding to the nearest value, a
+ * subnormal included, is not a loss; a non-zero text stored as 0 is. */
+static bool csv_float_text_nonzero(const char* p, size_t n) {
+    for (size_t i = 0; i < n && p[i] != 'e' && p[i] != 'E'; i++)
+        if (p[i] >= '1' && p[i] <= '9') return true;
+    return false;
+}
+
+static uint8_t csv_bad_float_kind(const char* p, size_t n) {
+    bool digit = false;
+    for (size_t i = 0; i < n; i++) if (p[i] >= '0' && p[i] <= '9') { digit = true; break; }
+    double v;
+    return digit && ray_parse_f64(p, n, &v) == n ? CSV_BAD_RANGE : CSV_BAD_CELL;
+}
+
+/* Temporal cells the lenient parsers take but store as something other than
+ * the text says (#1885 review): an instant or a duration past the type's
+ * range, which the arithmetic wraps, and fraction digits past the type's
+ * precision, which are dropped.  Called after a lenient parse succeeded. */
+
+/* Every fraction digit past the first `keep` (the one '.' a TIME, TIMESPAN
+ * or TIMESTAMP holds) is a zero. */
+/* The same for a cell whose fraction ends it (TIME, TIMESPAN): read back
+ * from the end, so only the fraction's digits are looked at. */
+RAY_INLINE bool csv_frac_tail_kept(const char* p, size_t n, unsigned keep) {
+    size_t i = n;
+    while (i > 0 && p[i - 1] >= '0' && p[i - 1] <= '9') i--;
+    if (i == 0 || p[i - 1] != '.' || n - i <= keep) return true;
+    for (size_t k = i + keep; k < n; k++)
+        if (p[k] != '0') return false;
+    return true;
+}
+
+static bool csv_frac_kept(const char* p, size_t n, unsigned keep) {
+    const char* dot = memchr(p, '.', n);
+    if (!dot) return true;
+    unsigned i = 0;
+    for (const char* q = dot + 1; q < p + n && *q >= '0' && *q <= '9'; q++, i++)
+        if (i >= keep && *q != '0') return false;
+    return true;
+}
+
+/* The strict parse: csv_parse_fn with the checks above, which also records
+ * each worker's first bad row.  A copy rather than a flag on csv_parse_fn,
+ * so that the default parse, here and in csv_parse_serial, is the same
+ * machine code it was before. */
+static void csv_parse_fn_strict(void* arg, uint32_t worker_id,
+                                int64_t start, int64_t end_row) {
+    csv_par_ctx_t* ctx = (csv_par_ctx_t*)arg;
+    /* the context in locals: a column store could alias it */
+    const char* const          buf = ctx->buf;
+    const int64_t* const       row_offsets = ctx->row_offsets;
+    const int64_t              n_rows = ctx->n_rows;
+    const int                  n_cols = ctx->n_cols;
+    const char                 delim = ctx->delim;
+    const csv_type_t* const    col_types = ctx->col_types;
+    const int8_t* const        resolved_types = ctx->resolved_types;
+    void* const* const         col_data = ctx->col_data;
+    csv_strref_t* const* const str_refs = ctx->str_refs;
+    char esc_buf[8192];
+    const char* buf_end = buf + ctx->buf_size;
+    const char* last_end = buf + ctx->rows_end;
+    bool* my_had_null = &ctx->worker_had_null[(size_t)worker_id * (size_t)n_cols];
+    csv_esc_block_t** my_esc = &ctx->worker_esc[worker_id];
+
+    for (int64_t row = start; row < end_row; row++) {
+        if (RAY_UNLIKELY(((row - start) & 1023) == 0 && ray_interrupted()))
+            return;
+        const char* p = buf + row_offsets[row];
+        const char* row_end = (row + 1 < n_rows)
+            ? buf + row_offsets[row + 1]
+            : last_end;
+        /* the cells seen, and the row's first bad cell */
+        int cells = 1;
+        bool more = true;
+        int bad_col = -1;
+        uint8_t bad_kind = 0;
+
+        for (int c = 0; c < n_cols; c++) {
+            /* Guard: if past row boundary, fill remaining columns with defaults + null */
+            if (p >= row_end) {
+                for (; c < n_cols; c++) {
+                    switch (col_types[c]) {
+                        case CSV_TYPE_BOOL: ((uint8_t*)col_data[c])[row] = 0; break;
+                        case CSV_TYPE_U8:   ((uint8_t*)col_data[c])[row] = 0; break;
+                        case CSV_TYPE_I16:  ((int16_t*)col_data[c])[row] = NULL_I16; break;
+                        case CSV_TYPE_I32:  ((int32_t*)col_data[c])[row] = NULL_I32; break;
+                        case CSV_TYPE_I64:  ((int64_t*)col_data[c])[row] = NULL_I64; break;
+                        case CSV_TYPE_F32:  ((float*)col_data[c])[row] = NULL_F32; break;
+                        case CSV_TYPE_F64:  ((double*)col_data[c])[row] = NULL_F64; break;
+                        case CSV_TYPE_DATE: ((int32_t*)col_data[c])[row] = NULL_I32; break;
+                        case CSV_TYPE_TIME: ((int32_t*)col_data[c])[row] = NULL_I32; break;
+                        case CSV_TYPE_TIMESPAN:
+                        case CSV_TYPE_TIMESTAMP:
+                            ((int64_t*)col_data[c])[row] = NULL_I64; break;
+                        case CSV_TYPE_GUID:
+                            memset((uint8_t*)col_data[c] + (size_t)row * 16, 0, 16);
+                            break;
+                        case CSV_TYPE_STR:
+                            str_refs[c][row].ptr = NULL;
+                            str_refs[c][row].len = 0;
+                            break;
+                        default: break;
+                    }
+                    /* BOOL/U8 are non-nullable; empty cells store 0/false. */
+                    if (col_types[c] != CSV_TYPE_BOOL &&
+                        col_types[c] != CSV_TYPE_U8) {
+                        my_had_null[c] = true;
+                    }
+                }
+                break;
+            }
+
+            const char* fld;
+            size_t flen;
+            char* dyn_esc = NULL;
+            const char* p0 = p;
+            p = scan_field(p, buf_end, delim, &fld, &flen, esc_buf, &dyn_esc);
+            {
+                uint8_t k = 0;
+                bool delim_end = csv_strict_cell_end(p0, p, row_end, buf_end,
+                                                     delim, &k);
+                if (k && bad_col < 0) { bad_col = c; bad_kind = k; }
+                if (more && delim_end) cells++;
+                else more = false;
+            }
+
+            switch (col_types[c]) {
+                case CSV_TYPE_BOOL: {
+                    /* BOOL is non-nullable; fast_bool returns 0 for
+                     * empty / unparseable input and we store it as-is. */
+                    bool is_null;
+                    uint8_t v = fast_bool(fld, flen, &is_null);
+                    ((uint8_t*)col_data[c])[row] = v;
+                    if (is_null && flen > 0 && bad_col < 0) { bad_col = c; bad_kind = CSV_BAD_CELL; }
+                    break;
+                }
+                case CSV_TYPE_I64: {
+                    bool is_null;
+                    int64_t v = fast_i64(fld, flen, &is_null);
+                    ((int64_t*)col_data[c])[row] = is_null ? NULL_I64 : v;
+                    /* INT64_MIN parses, but it is the null sentinel */
+                    if (!is_null && v == INT64_MIN && bad_col < 0) { bad_col = c; bad_kind = CSV_BAD_NULLV; }
+                    if (is_null) {
+                        my_had_null[c] = true;
+                        if (flen > 0 && bad_col < 0) { bad_col = c; bad_kind = csv_bad_int_kind(fld, flen); }
+                    }
+                    break;
+                }
+                case CSV_TYPE_U8: {
+                    /* U8 is non-nullable; fast_i64 returns 0 for
+                     * empty / unparseable input and we store it as-is. */
+                    bool is_null;
+                    int64_t v = fast_i64(fld, flen, &is_null);
+                    ((uint8_t*)col_data[c])[row] = (uint8_t)v;
+                    if (is_null && flen > 0 && bad_col < 0) { bad_col = c; bad_kind = csv_bad_int_kind(fld, flen); }
+                    else if (!is_null && (v < 0 || v > 255) && bad_col < 0) { bad_col = c; bad_kind = CSV_BAD_RANGE; }
+                    break;
+                }
+                case CSV_TYPE_I16: {
+                    bool is_null;
+                    int64_t v = fast_i64(fld, flen, &is_null);
+                    ((int16_t*)col_data[c])[row] = is_null ? NULL_I16 : (int16_t)v;
+                    if (!is_null && (v < INT16_MIN || v > INT16_MAX) && bad_col < 0) { bad_col = c; bad_kind = CSV_BAD_RANGE; }
+                    else if (!is_null && v == INT16_MIN && bad_col < 0) { bad_col = c; bad_kind = CSV_BAD_NULLV; }
+                    if (is_null) {
+                        my_had_null[c] = true;
+                        if (flen > 0 && bad_col < 0) { bad_col = c; bad_kind = csv_bad_int_kind(fld, flen); }
+                    }
+                    break;
+                }
+                case CSV_TYPE_I32: {
+                    bool is_null;
+                    int64_t v = fast_i64(fld, flen, &is_null);
+                    ((int32_t*)col_data[c])[row] = is_null ? NULL_I32 : (int32_t)v;
+                    if (!is_null && (v < INT32_MIN || v > INT32_MAX) && bad_col < 0) { bad_col = c; bad_kind = CSV_BAD_RANGE; }
+                    else if (!is_null && v == INT32_MIN && bad_col < 0) { bad_col = c; bad_kind = CSV_BAD_NULLV; }
+                    if (is_null) {
+                        my_had_null[c] = true;
+                        if (flen > 0 && bad_col < 0) { bad_col = c; bad_kind = csv_bad_int_kind(fld, flen); }
+                    }
+                    break;
+                }
+                case CSV_TYPE_F64: {
+                    bool is_null;
+                    double v = fast_f64(fld, flen, &is_null);
+                    ((double*)col_data[c])[row] = is_null ? NULL_F64 : v;
+                    if (!is_null && v == 0.0 && bad_col < 0 && csv_float_text_nonzero(fld, flen)) {
+                        bad_col = c; bad_kind = CSV_BAD_UNDERFLOW;
+                    }
+                    if (is_null) {
+                        my_had_null[c] = true;
+                        if (flen > 0 && bad_col < 0) { bad_col = c; bad_kind = csv_bad_float_kind(fld, flen); }
+                    }
+                    break;
+                }
+                case CSV_TYPE_F32: {
+                    bool is_null;
+                    double v = fast_f64(fld, flen, &is_null);
+                    ((float*)col_data[c])[row] = is_null ? NULL_F32 : (float)v;
+                    if (!is_null && !isfinite((float)v) && bad_col < 0) { bad_col = c; bad_kind = CSV_BAD_RANGE; }
+                    else if (!is_null && (float)v == 0.0f && bad_col < 0 && csv_float_text_nonzero(fld, flen)) {
+                        bad_col = c; bad_kind = CSV_BAD_UNDERFLOW;
+                    }
+                    if (is_null) {
+                        my_had_null[c] = true;
+                        if (flen > 0 && bad_col < 0) { bad_col = c; bad_kind = csv_bad_float_kind(fld, flen); }
+                    }
+                    break;
+                }
+                case CSV_TYPE_DATE: {
+                    bool is_null;
+                    int32_t v = fast_date(fld, flen, &is_null);
+                    ((int32_t*)col_data[c])[row] = is_null ? NULL_I32 : v;
+                    if (is_null) {
+                        my_had_null[c] = true;
+                        if (flen > 0 && bad_col < 0) { bad_col = c; bad_kind = CSV_BAD_CELL; }
+                    }
+                    break;
+                }
+                case CSV_TYPE_TIME: {
+                    bool is_null;
+                    int32_t v = fast_time(fld, flen, &is_null);
+                    ((int32_t*)col_data[c])[row] = is_null ? NULL_I32 : v;
+                    if (!is_null && bad_col < 0) {
+                        if (v == NULL_I32) { bad_col = c; bad_kind = CSV_BAD_NULLV; }
+                        /* "H:MM:SS.ddd" is 11: only a longer cell has more digits */
+                        else if (flen > 11 && !csv_frac_tail_kept(fld, flen, 3)) { bad_col = c; bad_kind = CSV_BAD_PRECISION; }
+                    }
+                    if (is_null) {
+                        my_had_null[c] = true;
+                        if (flen > 0 && bad_col < 0) { bad_col = c; bad_kind = CSV_BAD_CELL; }
+                    }
+                    break;
+                }
+                case CSV_TYPE_TIMESPAN: {
+                    bool is_null;
+                    int64_t v = fast_timespan(fld, flen, &is_null);
+                    ((int64_t*)col_data[c])[row] = is_null ? NULL_I64 : v;
+                    if (!is_null && bad_col < 0) {
+                        if (!csv_timespan_fits(fld, flen)) { bad_col = c; bad_kind = CSV_BAD_RANGE; }
+                        /* "0D00:00:00.123456789" is 20 */
+                        else if (flen > 20 && !csv_frac_tail_kept(fld, flen, 9)) { bad_col = c; bad_kind = CSV_BAD_PRECISION; }
+                    }
+                    if (is_null) {
+                        my_had_null[c] = true;
+                        if (flen > 0 && bad_col < 0) {
+                            bad_col = c;
+                            bad_kind = flen == 3 && memcmp(fld, "0Nn", 3) == 0 ? CSV_BAD_NULLV : CSV_BAD_CELL;
+                        }
+                    }
+                    break;
+                }
+                case CSV_TYPE_TIMESTAMP: {
+                    bool is_null;
+                    /* parsed with checked arithmetic: past the type's range
+                     * fast_timestamp's overflows */
+                    int64_t v = 0;
+                    int cls = csv_strict_timestamp(fld, flen, &v);
+                    is_null = cls != CSV_TS_OK;
+                    ((int64_t*)col_data[c])[row] = is_null ? NULL_I64 : v;
+                    if (cls == CSV_TS_RANGE && bad_col < 0) { bad_col = c; bad_kind = CSV_BAD_RANGE; }
+                    if (!is_null && bad_col < 0) {
+                        if (v == NULL_I64) { bad_col = c; bad_kind = CSV_BAD_NULLV; }
+                        /* 19 + '.' + 9 digits: only a longer cell has more */
+                        else if (flen > 29 && !csv_frac_kept(fld, flen, 9)) { bad_col = c; bad_kind = CSV_BAD_PRECISION; }
+                    }
+                    if (is_null) {
+                        my_had_null[c] = true;
+                        if (flen > 0 && bad_col < 0) { bad_col = c; bad_kind = CSV_BAD_CELL; }
+                    }
+                    break;
+                }
+                case CSV_TYPE_GUID: {
+                    bool is_null;
+                    uint8_t* slot = (uint8_t*)col_data[c] + (size_t)row * 16;
+                    fast_guid(fld, flen, slot, &is_null);
+                    if (!is_null && bad_col < 0) {
+                        static const uint8_t zero[16];
+                        if (memcmp(slot, zero, 16) == 0) { bad_col = c; bad_kind = CSV_BAD_NULLV; }
+                    }
+                    if (is_null) {
+                        memset(slot, 0, 16);
+                        my_had_null[c] = true;
+                        if (flen > 0 && bad_col < 0) { bad_col = c; bad_kind = CSV_BAD_CELL; }
+                    }
+                    break;
+                }
+                case CSV_TYPE_STR: {
+                    if (flen == 0) {
+                        str_refs[c][row].ptr = NULL;
+                        str_refs[c][row].len = 0;
+                        my_had_null[c] = true;
+                    } else {
+                        /* fld may point into esc_buf (stack) or dyn_esc (freed
+                         * below), both gone before csv_fill_str_col reads the
+                         * strref: keep a copy (#1890).  Out of memory the load
+                         * fails with oom; the cell is never kept wrong. */
+                        if (fld < buf || fld >= buf_end) {
+                            fld = csv_keep_escaped(my_esc, fld, flen);
+                            if (RAY_UNLIKELY(!fld)) {
+                                flen = 0;
+                                atomic_store_explicit(ctx->esc_oom, true, memory_order_relaxed);
+                            }
+                        }
+                        str_refs[c][row].ptr = fld;
+                        str_refs[c][row].len = (uint32_t)flen;
+                        /* SYM columns are deduplicated by hash right after
+                         * the parse; hash here while the bytes are hot. */
+                        if (resolved_types[c] == RAY_SYM)
+                            str_refs[c][row].hash = (uint32_t)ray_hash_bytes(fld, flen);
+                    }
+                    break;
+                }
+                default:
+                    break;
+            }
+            if (RAY_UNLIKELY(dyn_esc != NULL)) ray_sys_free(dyn_esc);
+        }
+        {
+            /* A malformed quote is reported first: it is what cut the
+             * cells.  Then a wrong cell count, then an unparsed cell. */
+            if ((bad_kind == CSV_BAD_CELL || bad_kind == CSV_BAD_RANGE ||
+                 bad_kind == CSV_BAD_NULLV || bad_kind == CSV_BAD_PRECISION ||
+                 bad_kind == CSV_BAD_UNDERFLOW) &&
+                cells != n_cols) bad_kind = 0;
+            csv_bad_t* bad = &ctx->worker_bad[worker_id];
+            if ((bad_kind || cells != n_cols) && row < bad->row) {
+                bad->row  = row;
+                bad->kind = bad_kind ? bad_kind : (uint8_t)CSV_BAD_CELLS;
+                bad->col  = bad_kind ? bad_col : -1;
+            }
+        }
     }
 }
 
@@ -2401,7 +3167,9 @@ static void csv_parse_fn(void* arg, uint32_t worker_id,
  * Serial parse fallback (small files or no thread pool)
  * -------------------------------------------------------------------------- */
 
-static bool csv_parse_serial(const char* buf, size_t buf_size,
+/* Not inlined into its one caller, csv_parse_all: inlined there it ran more
+ * instructions per row than it does on its own. */
+CSV_NOINLINE static bool csv_parse_serial(const char* buf, size_t buf_size,
                               const int64_t* row_offsets, int64_t n_rows,
                               int n_cols, char delim,
                               const csv_type_t* col_types,
@@ -2409,8 +3177,8 @@ static bool csv_parse_serial(const char* buf, size_t buf_size,
                               void** col_data,
                               csv_strref_t** str_refs,
                               bool* col_had_null,
-                              bool* col_had_escaped,
-                              uint8_t* row_done) {
+                              csv_esc_block_t** my_esc,
+                              _Atomic(bool)* esc_oom) {
     char esc_buf[8192];
     const char* buf_end = buf + buf_size;
 
@@ -2462,10 +3230,6 @@ static bool csv_parse_serial(const char* buf, size_t buf_size,
             char* dyn_esc = NULL;
             p = scan_field(p, buf_end, delim, &fld, &flen, esc_buf, &dyn_esc);
 
-            /* Strip trailing \r from last field of row */
-            if (c == n_cols - 1 && flen > 0 && fld[flen - 1] == '\r')
-                flen--;
-
             switch (col_types[c]) {
                 case CSV_TYPE_BOOL: {
                     /* BOOL is non-nullable. */
@@ -2476,7 +3240,7 @@ static bool csv_parse_serial(const char* buf, size_t buf_size,
                 }
                 case CSV_TYPE_I64: {
                     bool is_null;
-                    int64_t v = fast_i64(fld, flen, &is_null);
+                    int64_t v = fast_i64_lenient(fld, flen, &is_null);
                     ((int64_t*)col_data[c])[row] = is_null ? NULL_I64 : v;
                     if (is_null) col_had_null[c] = true;
                     break;
@@ -2485,21 +3249,41 @@ static bool csv_parse_serial(const char* buf, size_t buf_size,
                     /* U8 is non-nullable. */
                     bool is_null;
                     int64_t v = fast_i64(fld, flen, &is_null);
-                    ((uint8_t*)col_data[c])[row] = (uint8_t)v;
+                    /* a number outside the type stores 0 too, as text
+                     * that does not parse */
+                    ((uint8_t*)col_data[c])[row] = (uint64_t)v > UINT8_MAX ? 0 : (uint8_t)v;
                     break;
                 }
                 case CSV_TYPE_I16: {
                     bool is_null;
-                    int64_t v = fast_i64(fld, flen, &is_null);
+                    int64_t v = fast_i64_raw(fld, flen, &is_null);
                     ((int16_t*)col_data[c])[row] = is_null ? NULL_I16 : (int16_t)v;
-                    if (is_null) col_had_null[c] = true;
+                    /* a number outside the type reads as null, as text
+                     * that does not parse, and the minimum, the type's null,
+                     * marks the column as having nulls; up to 4 bytes
+                     * always fit, so both are tested only with the null, in
+                     * one branch */
+                    if (RAY_UNLIKELY(is_null | (flen > 4))) {
+                        if (!is_null && v > INT16_MIN && v <= INT16_MAX) break;
+                        ((int16_t*)col_data[c])[row] = NULL_I16;
+                        col_had_null[c] = true;
+                    }
                     break;
                 }
                 case CSV_TYPE_I32: {
                     bool is_null;
-                    int64_t v = fast_i64(fld, flen, &is_null);
+                    int64_t v = fast_i64_raw(fld, flen, &is_null);
                     ((int32_t*)col_data[c])[row] = is_null ? NULL_I32 : (int32_t)v;
-                    if (is_null) col_had_null[c] = true;
+                    /* a number outside the type reads as null, as text
+                     * that does not parse, and the minimum, the type's null,
+                     * marks the column as having nulls; up to 9 bytes
+                     * always fit, so both are tested only with the null, in
+                     * one branch */
+                    if (RAY_UNLIKELY(is_null | (flen > 9))) {
+                        if (!is_null && v > INT32_MIN && v <= INT32_MAX) break;
+                        ((int32_t*)col_data[c])[row] = NULL_I32;
+                        col_had_null[c] = true;
+                    }
                     break;
                 }
                 case CSV_TYPE_F64: {
@@ -2514,6 +3298,13 @@ static bool csv_parse_serial(const char* buf, size_t buf_size,
                     double v = fast_f64(fld, flen, &is_null);
                     ((float*)col_data[c])[row] = is_null ? NULL_F32 : (float)v;
                     if (is_null) col_had_null[c] = true;
+                    /* past the type's range (from FLT_MAX and half its
+                     * last place, which rounds to an infinity) a null, as
+                     * the double's non-finite values are */
+                    if (RAY_UNLIKELY(fabs(v) >= 0x1.ffffffp127)) {
+                        ((float*)col_data[c])[row] = NULL_F32;
+                        col_had_null[c] = true;
+                    }
                     break;
                 }
                 case CSV_TYPE_DATE: {
@@ -2525,7 +3316,7 @@ static bool csv_parse_serial(const char* buf, size_t buf_size,
                 }
                 case CSV_TYPE_TIME: {
                     bool is_null;
-                    int32_t v = fast_time(fld, flen, &is_null);
+                    int32_t v = fast_time_lenient(fld, flen, &is_null);
                     ((int32_t*)col_data[c])[row] = is_null ? NULL_I32 : v;
                     if (is_null) col_had_null[c] = true;
                     break;
@@ -2535,11 +3326,17 @@ static bool csv_parse_serial(const char* buf, size_t buf_size,
                     int64_t v = fast_timespan(fld, flen, &is_null);
                     ((int64_t*)col_data[c])[row] = is_null ? NULL_I64 : v;
                     if (is_null) col_had_null[c] = true;
+                    /* a duration outside the type reads as null */
+                    if (RAY_UNLIKELY(csv_timespan_six_days(fld, flen)) && !is_null &&
+                        !csv_timespan_fits(fld, flen)) {
+                        ((int64_t*)col_data[c])[row] = NULL_I64;
+                        col_had_null[c] = true;
+                    }
                     break;
                 }
                 case CSV_TYPE_TIMESTAMP: {
                     bool is_null;
-                    int64_t v = fast_timestamp(fld, flen, &is_null);
+                    int64_t v = fast_timestamp_lenient(fld, flen, &is_null);
                     ((int64_t*)col_data[c])[row] = is_null ? NULL_I64 : v;
                     if (is_null) col_had_null[c] = true;
                     break;
@@ -2551,6 +3348,9 @@ static bool csv_parse_serial(const char* buf, size_t buf_size,
                     if (is_null) {
                         memset(slot, 0, 16);
                         col_had_null[c] = true;
+                    } else if (RAY_UNLIKELY(csv_guid_text_zero(fld))) {
+                        /* the all-zero GUID is the type's null */
+                        col_had_null[c] = true;
                     }
                     break;
                 }
@@ -2560,16 +3360,15 @@ static bool csv_parse_serial(const char* buf, size_t buf_size,
                         str_refs[c][row].len = 0;
                         col_had_null[c] = true;
                     } else {
-                        /* fld may point into esc_buf (stack) or dyn_esc
-                         * (freed below) — both die before csv_fill_str_cols
-                         * reads the strref.  Persist escaped fields. */
+                        /* fld may point into esc_buf (stack) or dyn_esc (freed
+                         * below), both gone before csv_fill_str_col reads the
+                         * strref: keep a copy (#1890).  Out of memory the load
+                         * fails with oom; the cell is never kept wrong. */
                         if (fld < buf || fld >= buf_end) {
-                            col_had_escaped[c] = true;
-                            if (dyn_esc && fld == dyn_esc) {
-                                dyn_esc = NULL; /* transfer ownership */
-                            } else {
-                                char* cp = (char*)ray_sys_alloc(flen);
-                                if (cp) { memcpy(cp, fld, flen); fld = cp; }
+                            fld = csv_keep_escaped(my_esc, fld, flen);
+                            if (RAY_UNLIKELY(!fld)) {
+                                flen = 0;
+                                atomic_store_explicit(esc_oom, true, memory_order_relaxed);
                             }
                         }
                         str_refs[c][row].ptr = fld;
@@ -2584,9 +3383,290 @@ static bool csv_parse_serial(const char* buf, size_t buf_size,
             }
             if (RAY_UNLIKELY(dyn_esc != NULL)) ray_sys_free(dyn_esc);
         }
-        if (row_done) row_done[row] = 1;
     }
     return true;
+}
+
+/* --------------------------------------------------------------------------
+ * Parse every row: across the pool for a large file, else on this thread
+ * (small files, no pool, or no memory for the per-worker flags).  The
+ * per-column null/escaped flags are ORed into ctx's [n_cols] arrays.
+ * strict: *bad is the file's first bad row (row INT64_MAX: none) -- the
+ * smallest row any worker saw, so the parallel answer is the serial one.
+ * -------------------------------------------------------------------------- */
+
+static void csv_parse_all(csv_par_ctx_t* ctx, bool strict, csv_bad_t* bad) {
+    bad->row = INT64_MAX; bad->col = -1; bad->kind = 0;
+    bool* col_had_null = ctx->worker_had_null;
+    csv_esc_block_t** esc_out = ctx->worker_esc;
+    int ncols = ctx->n_cols;
+    ray_pool_t* pool = ray_pool_get();
+    if (pool && ctx->n_rows > 8192) {
+        uint32_t n_workers = ray_pool_total_workers(pool);
+        size_t flags_sz = (size_t)n_workers * (size_t)ncols * sizeof(bool);
+        size_t bad_sz = strict ? (size_t)n_workers * sizeof(csv_bad_t) : 0;
+        size_t esc_sz = (size_t)n_workers * sizeof(csv_esc_block_t*);
+        /* [bad: n_workers, strict only][esc: n_workers][had_null] */
+        char* scratch = (char*)ray_sys_alloc(bad_sz + esc_sz + flags_sz);
+        if (scratch) {
+            csv_esc_block_t** worker_esc = (csv_esc_block_t**)(void*)(scratch + bad_sz);
+            bool* worker_flags = (bool*)(void*)(scratch + bad_sz + esc_sz);
+            memset(worker_esc, 0, esc_sz + flags_sz);
+            csv_par_ctx_t pctx = *ctx;
+            pctx.worker_had_null = worker_flags;
+            pctx.worker_esc = worker_esc;
+            pctx.worker_bad = NULL;
+            if (strict) {
+                pctx.worker_bad = (csv_bad_t*)(void*)scratch;
+                for (uint32_t w = 0; w < n_workers; w++) pctx.worker_bad[w] = *bad;
+            }
+            ray_pool_dispatch(pool, strict ? csv_parse_fn_strict : csv_parse_fn,
+                              &pctx, ctx->n_rows);
+            for (uint32_t w = 0; w < n_workers; w++) {
+                for (int c = 0; c < ncols; c++) {
+                    if (pctx.worker_had_null[(size_t)w * (size_t)ncols + (size_t)c])
+                        col_had_null[c] = true;
+                }
+                /* the workers' blocks go to the caller, freed with the load */
+                for (csv_esc_block_t* b = worker_esc[w]; b; ) {
+                    csv_esc_block_t* next = b->next;
+                    b->next = *esc_out;
+                    *esc_out = b;
+                    b = next;
+                }
+                if (strict && pctx.worker_bad[w].row < bad->row) *bad = pctx.worker_bad[w];
+            }
+            ray_sys_free(scratch);
+            return;
+        }
+    }
+    if (strict) {
+        csv_par_ctx_t sctx = *ctx;
+        sctx.worker_bad = bad;
+        csv_parse_fn_strict(&sctx, 0, 0, ctx->n_rows);
+    } else {
+        (void)csv_parse_serial(ctx->buf, ctx->buf_size, ctx->row_offsets, ctx->n_rows,
+                               ctx->n_cols, ctx->delim, ctx->col_types,
+                               ctx->resolved_types, ctx->col_data, ctx->str_refs,
+                               col_had_null, esc_out, ctx->esc_oom);
+    }
+}
+
+/* Text for a strict error, written to `out` (NUL-terminated) in at most
+ * `cap` bytes.  Whole units only: a quote, a backslash, \n \r \t (two bytes
+ * each), any other control byte or a byte that does not start a complete
+ * UTF-8 character (\xHH), or a whole UTF-8 character.  When the text does
+ * not fit, or `more` says it goes on past `len`, the units that fit are
+ * followed by "...", so the message is valid UTF-8 and no escape is cut.
+ * Returns the bytes written. */
+#define CSV_SHOW_MAX 40
+static size_t csv_show(const char* p, size_t len, bool more, char* out, size_t cap) {
+    size_t o = 0, i = 0;
+    if (cap < 4) { out[0] = 0; return 0; }
+    while (i < len) {
+        unsigned char ch = (unsigned char)p[i];
+        char unit[5];
+        size_t ul, take = 1;
+        if (ch == '"' || ch == '\\') { unit[0] = '\\'; unit[1] = (char)ch; ul = 2; }
+        else if (ch == '\n') { unit[0] = '\\'; unit[1] = 'n'; ul = 2; }
+        else if (ch == '\r') { unit[0] = '\\'; unit[1] = 'r'; ul = 2; }
+        else if (ch == '\t') { unit[0] = '\\'; unit[1] = 't'; ul = 2; }
+        else if (ch < 0x80 && ch >= 0x20 && ch != 0x7F) { unit[0] = (char)ch; ul = 1; }
+        else {
+            size_t n = ch >= 0xC2 && ch <= 0xDF ? 2 : ch >= 0xE0 && ch <= 0xEF ? 3
+                     : ch >= 0xF0 && ch <= 0xF4 ? 4 : 0;
+            bool whole = n > 0 && i + n <= len;
+            for (size_t k = 1; whole && k < n; k++)
+                whole = ((unsigned char)p[i + k] & 0xC0) == 0x80;
+            if (whole) { memcpy(unit, p + i, n); ul = n; take = n; }
+            else if (n > 0 && i + n > len && more) break;   /* cut by the capture */
+            else { snprintf(unit, sizeof unit, "\\x%02x", ch); ul = 4; }
+        }
+        bool last = i + take >= len && !more;
+        /* room for this unit, and for "..." unless it is the last one */
+        if (o + ul + (last ? 0 : 3) > cap - 1) { more = true; break; }
+        memcpy(out + o, unit, ul);
+        o += ul;
+        i += take;
+    }
+    if (more) { memcpy(out + o, "...", 3); o += 3; }
+    out[o] = 0;
+    return o;
+}
+
+/* The file's line `at` starts on, 1-based: the line ends before it, read
+ * as the row scans read them -- left to right, csv_eol_len deciding each
+ * one's length -- so a run such as CRLF then a lone CR is two (#1895).
+ * Newlines inside quoted cells count too: the line is the one an editor
+ * shows.  Error path only. */
+static int64_t csv_line_of(const char* buf, const char* buf_end, const char* at) {
+    int64_t line = 1;
+    const char* p = buf;
+    while (p < at) {
+        const char* e = csv_find_eol(p, at);
+        if (!e) break;
+        line++;
+        p = e + csv_eol_len(e, buf_end);
+    }
+    return line;
+}
+
+/* A strict error's message, composed so that it fits: ray_error keeps 255
+ * bytes, the caller may append `reserve` of its own (the note a parted
+ * import adds), and only the cell text gives way, cut by csv_show.  The path
+ * and the column name are clipped first only when they would leave the text
+ * no room.  `where` is "column <name>" or NULL; `text` is the cell, NULL for
+ * a message without one; pre and post surround it. */
+#define CSV_MSG_MAX 255
+static ray_t* csv_strict_msg(const char* op, const char* path, int64_t line,
+                             const char* name, size_t name_len,
+                             const char* pre, const char* text, size_t text_len,
+                             bool text_more, const char* post, size_t reserve) {
+    char msg[CSV_MSG_MAX + 1];
+    size_t limit = reserve < CSV_MSG_MAX - 64 ? CSV_MSG_MAX - reserve : 64;
+    size_t path_max = 72, name_max = 48;
+    for (;;) {
+        char pbuf[RAY_ERR_PATH_MAX + 1], nbuf[CSV_MSG_MAX + 1];
+        int n = snprintf(msg, sizeof msg, "%s \"%s\": line %" PRId64, op,
+                         ray_err_path_n(path, pbuf, path_max), line);
+        size_t o = n > 0 ? (size_t)n : 0;
+        if (name) {
+            csv_show(name, name_len, false, nbuf, name_max + 1);
+            n = snprintf(msg + o, sizeof msg - o, ", column %s", nbuf);
+            o += n > 0 ? (size_t)n : 0;
+        }
+        size_t fixed = o + strlen(pre) + strlen(post);
+        if (text && fixed + 12 > limit && (path_max > 16 || name_max > 16)) {
+            if (path_max > 16) path_max = path_max > 32 ? path_max - 16 : 16;
+            else name_max = name_max > 32 ? name_max - 16 : 16;
+            continue;
+        }
+        if (o + strlen(pre) < limit) {
+            memcpy(msg + o, pre, strlen(pre));
+            o += strlen(pre);
+        }
+        if (text) {
+            size_t room = limit > o + strlen(post) ? limit - o - strlen(post) : 4;
+            o += csv_show(text, text_len, text_more, msg + o, room + 1);
+        }
+        if (o + strlen(post) <= CSV_MSG_MAX) {
+            memcpy(msg + o, post, strlen(post));
+            o += strlen(post);
+        }
+        msg[o] = 0;
+        return ray_error("parse", "%s", msg);
+    }
+}
+
+/* The strict error for the first bad row (#1885): the file's line it starts
+ * on (1-based, counting the header and the newlines inside quoted cells),
+ * and the column and cell text, or the cell count.  The row is cut again
+ * here as the parse cut it; only the error pays for it. */
+static ray_t* csv_strict_error(const ray_csv_opts_t* opts, const char* path,
+                               const char* buf, size_t buf_size,
+                               size_t rows_end,
+                               const int64_t* row_offsets, int64_t n_rows,
+                               const csv_bad_t* bad, int ncols, char delim,
+                               const int64_t* col_name_ids,
+                               const int8_t* resolved_types) {
+    const char* buf_end = buf + buf_size;
+    const char* row_start = buf + row_offsets[bad->row];
+    const char* row_end = bad->row + 1 < n_rows ? buf + row_offsets[bad->row + 1] : buf + rows_end;
+    int64_t line = csv_line_of(buf, buf_end, row_start);
+    const char* op = opts->op ? opts->op : "csv";
+
+    /* Cut the row: its cell count, and the bad cell's text. */
+    char esc_buf[8192];
+    /* at most CSV_SHOW_MAX bytes of the cell are shown, less if the
+     * message has no room for them */
+    char text[CSV_SHOW_MAX];
+    size_t text_len = 0, cell_len = 0;
+    int cells = 1;
+    const char* p = row_start;
+    for (int c = 0; ; c++) {
+        if (p >= row_end && c > 0) break;
+        const char* fld; size_t flen; char* dyn = NULL;
+        const char* p0 = p;
+        p = scan_field(p, buf_end, delim, &fld, &flen, esc_buf, &dyn);
+        if (c == bad->col) {
+            cell_len = flen;
+            text_len = flen < sizeof text ? flen : sizeof text;
+            memcpy(text, fld, text_len);
+        }
+        if (dyn) ray_sys_free(dyn);
+        uint8_t k = 0;
+        if (!csv_strict_cell_end(p0, p, row_end, buf_end, delim, &k)) break;
+        cells++;
+    }
+
+    const char* name = NULL;
+    size_t name_len = 0;
+    if (bad->col >= 0) {
+        ray_t* nm = ray_sym_str(col_name_ids[bad->col]);   /* borrowed */
+        name = nm ? ray_str_ptr(nm) : "?";
+        name_len = nm ? ray_str_len(nm) : 1;
+    }
+    char post[96];
+    const char* tn = bad->col >= 0 ? ray_type_name(resolved_types[bad->col]) : "";
+    const char* an = (tn[0] == 'F' || tn[0] == 'I') ? "an" : "a";
+    bool more = cell_len > text_len;
+    size_t rsv = opts->reserve;
+    switch (bad->kind) {
+    case CSV_BAD_CELLS:
+        snprintf(post, sizeof post, ": expected %d cell%s, got %d", ncols, ncols == 1 ? "" : "s", cells);
+        return csv_strict_msg(op, path, line, NULL, 0, post, NULL, 0, false, "", rsv);
+    case CSV_BAD_UNCLOSED:
+        return csv_strict_msg(op, path, line, name, name_len,
+                              ": a quoted cell with no closing quote", NULL, 0, false, "", rsv);
+    case CSV_BAD_AFTER_QUOTE:
+        return csv_strict_msg(op, path, line, name, name_len,
+                              ": text after the closing quote", NULL, 0, false, "", rsv);
+    case CSV_BAD_RANGE:
+        snprintf(post, sizeof post, "\" is out of range for %s %s", an, tn);
+        break;
+    case CSV_BAD_NULLV:
+        snprintf(post, sizeof post, "\" reads as a null %s", tn);
+        break;
+    case CSV_BAD_PRECISION:
+        snprintf(post, sizeof post, "\" has more fraction digits than %s %s holds", an, tn);
+        break;
+    case CSV_BAD_UNDERFLOW:
+        snprintf(post, sizeof post, "\" underflows to zero for %s %s", an, tn);
+        break;
+    default:
+        snprintf(post, sizeof post, "\" is not %s %s", an, tn);
+        break;
+    }
+    return csv_strict_msg(op, path, line, name, name_len, ": \"", text, text_len, more, post, rsv);
+}
+
+/* Strict (#1885 review): the header's quoted cells are well formed, as a
+ * row's must be -- a quote closed, and nothing after it but the delimiter
+ * or the line end.  Returns the error, or NULL. */
+static ray_t* csv_strict_header(const ray_csv_opts_t* opts, const char* path,
+                                const char* buf, const char* buf_end,
+                                const char* text, char delim, int ncols) {
+    char esc_buf[8192];
+    const char* p = text;
+    for (int c = 0; c < ncols; c++) {
+        const char* fld; size_t flen; char* dyn = NULL;
+        const char* p0 = p;
+        p = scan_field(p, buf_end, delim, &fld, &flen, esc_buf, &dyn);
+        if (dyn) ray_sys_free(dyn);
+        uint8_t k = 0;
+        bool more = csv_strict_cell_end(p0, p, buf_end, buf_end, delim, &k);
+        if (k == CSV_BAD_UNCLOSED || k == CSV_BAD_AFTER_QUOTE) {
+            char pre[96];
+            snprintf(pre, sizeof pre, ": header cell %d: %s", c + 1,
+                     k == CSV_BAD_UNCLOSED ? "a quoted cell with no closing quote"
+                                           : "text after the closing quote");
+            return csv_strict_msg(opts->op ? opts->op : "csv", path,
+                                  csv_line_of(buf, buf_end, text), NULL, 0, pre,
+                                  NULL, 0, false, "", opts->reserve);
+        }
+        if (!more) break;
+    }
+    return NULL;
 }
 
 /* --------------------------------------------------------------------------
@@ -2641,7 +3721,6 @@ static bool csv_auto_scan_rows(const char* buf, const char* buf_end,
             size_t flen;
             char* dyn_esc = NULL;
             p = scan_field(p, buf_end, delim, &fld, &flen, esc_buf, &dyn_esc);
-            if (c == ncols - 1 && flen > 0 && fld[flen - 1] == '\r') flen--;
             if (resolved_types[c] == RAY_CSV_AUTO_TAG) {
                 bool is_null;
                 int64_t v = fast_i64(fld, flen, &is_null);
@@ -2732,12 +3811,15 @@ static bool csv_resolve_auto_streamed(const char* buf, size_t file_size,
     return true;
 }
 
-static ray_t* csv_materialize_rows(const char* buf, size_t file_size,
+static ray_t* csv_materialize_rows(const char* path,
+                                   const char* buf, size_t file_size, size_t rows_end,
                                    const int64_t* row_offsets, int64_t n_rows,
                                    int ncols, char delimiter,
                                    const int64_t* col_name_ids,
                                    const int8_t* resolved_types,
-                                   struct ray_sym_domain_s* sym_dom) {
+                                   struct ray_sym_domain_s* sym_dom,
+                                   const ray_csv_opts_t* opts) {
+    bool strict = opts && opts->strict;
     /* Defensive guard: RAY_CSV_AUTO_TAG must be resolved to a concrete width
      * before reaching this point (by csv_resolve_auto_in_place or
      * csv_resolve_auto_streamed).  If a marker slips through, the resolution
@@ -2778,8 +3860,9 @@ static ray_t* csv_materialize_rows(const char* buf, size_t file_size,
      * (sym id 0 / zero-length descriptor) — see csv_note_empty. */
     bool col_wrote_null[CSV_MAX_COLS];
     if (ncols > 0) memset(col_wrote_null, 0, (size_t)ncols * sizeof(bool));
-    bool col_had_escaped[CSV_MAX_COLS];
-    memset(col_had_escaped, 0, sizeof(col_had_escaped));
+    csv_esc_block_t* esc = NULL;   /* escaped STR copies, freed with the load */
+    _Atomic(bool) esc_oom;         /* one of them could not be kept */
+    atomic_init(&esc_oom, false);
 
     csv_type_t parse_types[CSV_MAX_COLS];
     for (int c = 0; c < ncols; c++) {
@@ -2815,14 +3898,6 @@ static ray_t* csv_materialize_rows(const char* buf, size_t file_size,
     ray_t* str_ref_hdrs[CSV_MAX_COLS];
     memset(str_ref_bufs, 0, sizeof(str_ref_bufs));
     memset(str_ref_hdrs, 0, sizeof(str_ref_hdrs));
-    ray_t* row_done_hdr = NULL;
-    uint8_t* row_done = has_text_cols
-        ? (uint8_t*)scratch_calloc(&row_done_hdr, (size_t)n_rows)
-        : NULL;
-    if (has_text_cols && !row_done) {
-        for (int c = 0; c < ncols; c++) ray_release(col_vecs[c]);
-        return NULL;
-    }
     for (int c = 0; c < ncols; c++) {
         if (parse_types[c] == CSV_TYPE_STR) {
             size_t sz = (size_t)n_rows * sizeof(csv_strref_t);
@@ -2830,73 +3905,53 @@ static ray_t* csv_materialize_rows(const char* buf, size_t file_size,
             if (!str_ref_bufs[c]) {
                 for (int j = 0; j < ncols; j++) ray_release(col_vecs[j]);
                 for (int j = 0; j < c; j++) scratch_free(str_ref_hdrs[j]);
-                scratch_free(row_done_hdr);
                 return NULL;
             }
         }
     }
 
+    csv_bad_t bad;
     {
-        ray_pool_t* pool = ray_pool_get();
-        bool use_parallel = pool && n_rows > 8192;
-
-        if (use_parallel) {
-            uint32_t n_workers = ray_pool_total_workers(pool);
-            size_t worker_flags_sz = (size_t)n_workers * (size_t)ncols * sizeof(bool);
-            bool* worker_flags = (bool*)ray_sys_alloc(worker_flags_sz * 2);
-            if (!worker_flags) {
-                use_parallel = false;
-            } else {
-                memset(worker_flags, 0, worker_flags_sz * 2);
-                bool* worker_had_null_buf = worker_flags;
-                bool* worker_had_escaped_buf = worker_flags +
-                    (size_t)n_workers * (size_t)ncols;
-
-                csv_par_ctx_t ctx = {
-                    .buf              = buf,
-                    .buf_size         = file_size,
-                    .row_offsets      = row_offsets,
-                    .n_rows           = n_rows,
-                    .n_cols           = ncols,
-                    .delim            = delimiter,
-                    .col_types        = parse_types,
-                    .resolved_types   = resolved_types,
-                    .col_data         = col_data,
-                    .str_refs         = str_ref_bufs,
-                    .worker_had_null  = worker_had_null_buf,
-                    .worker_had_escaped = worker_had_escaped_buf,
-                    .row_done         = row_done,
-                };
-
-                ray_pool_dispatch(pool, csv_parse_fn, &ctx, n_rows);
-
-                for (uint32_t w = 0; w < n_workers; w++) {
-                    for (int c = 0; c < ncols; c++) {
-                        if (worker_had_null_buf[(size_t)w * (size_t)ncols + (size_t)c])
-                            col_had_null[c] = true;
-                        if (worker_had_escaped_buf[(size_t)w * (size_t)ncols + (size_t)c])
-                            col_had_escaped[c] = true;
-                    }
-                }
-                ray_sys_free(worker_flags);
-            }
-        }
-
-        if (!use_parallel) {
-            (void)csv_parse_serial(buf, file_size, row_offsets, n_rows,
-                                   ncols, delimiter, parse_types, resolved_types,
-                                   col_data, str_ref_bufs, col_had_null,
-                                   col_had_escaped, row_done);
-        }
+        csv_par_ctx_t ctx = {
+            .buf                = buf,
+            .buf_size           = file_size,
+            .rows_end           = rows_end,
+            .row_offsets        = row_offsets,
+            .n_rows             = n_rows,
+            .n_cols             = ncols,
+            .delim              = delimiter,
+            .col_types          = parse_types,
+            .resolved_types     = resolved_types,
+            .col_data           = col_data,
+            .str_refs           = str_ref_bufs,
+            .worker_had_null    = col_had_null,
+            .worker_esc         = &esc,
+            .esc_oom            = &esc_oom,
+        };
+        csv_parse_all(&ctx, strict, &bad);
     }
 
     if (ray_interrupted()) {
-        csv_free_escaped_strrefs(str_ref_bufs, ncols, parse_types, n_rows,
-                                 buf, file_size, row_done, col_had_escaped);
+        csv_esc_free(esc);
         for (int c = 0; c < ncols; c++) scratch_free(str_ref_hdrs[c]);
-        scratch_free(row_done_hdr);
         for (int c = 0; c < ncols; c++) ray_release(col_vecs[c]);
         return ray_error("cancel", "interrupted");
+    }
+
+    if (RAY_UNLIKELY(atomic_load_explicit(&esc_oom, memory_order_relaxed))) {
+        csv_esc_free(esc);
+        for (int c = 0; c < ncols; c++) scratch_free(str_ref_hdrs[c]);
+        for (int c = 0; c < ncols; c++) ray_release(col_vecs[c]);
+        return ray_error("oom", NULL);
+    }
+
+    if (RAY_UNLIKELY(bad.row != INT64_MAX)) {
+        ray_t* e = csv_strict_error(opts, path, buf, file_size, rows_end, row_offsets, n_rows,
+                                    &bad, ncols, delimiter, col_name_ids, resolved_types);
+        csv_esc_free(esc);
+        for (int c = 0; c < ncols; c++) scratch_free(str_ref_hdrs[c]);
+        for (int c = 0; c < ncols; c++) ray_release(col_vecs[c]);
+        return e;
     }
 
     if (has_text_cols) {
@@ -2918,19 +3973,15 @@ static ray_t* csv_materialize_rows(const char* buf, size_t file_size,
         bool fin_ok = csv_finalize_run(&fctx, fill_cols, fill_ok,
                                        sym_cols, col_wrote_null, 0, 0);
         if (!fin_ok || ray_interrupted()) {
-            csv_free_escaped_strrefs(str_ref_bufs, ncols, parse_types, n_rows,
-                                     buf, file_size, row_done, col_had_escaped);
+            csv_esc_free(esc);
             for (int c = 0; c < ncols; c++) scratch_free(str_ref_hdrs[c]);
-            scratch_free(row_done_hdr);
             for (int c = 0; c < ncols; c++) ray_release(col_vecs[c]);
             return ray_interrupted() ? ray_error("cancel", "interrupted") : NULL;
         }
     }
 
-    csv_free_escaped_strrefs(str_ref_bufs, ncols, parse_types, n_rows,
-                             buf, file_size, NULL, col_had_escaped);
+    csv_esc_free(esc);
     for (int c = 0; c < ncols; c++) scratch_free(str_ref_hdrs[c]);
-    scratch_free(row_done_hdr);
     if (ray_interrupted()) {
         for (int c = 0; c < ncols; c++) ray_release(col_vecs[c]);
         return ray_error("cancel", "interrupted");
@@ -3030,9 +4081,17 @@ static const char* csv_skip_matching_header(const char* p, const char* buf_end,
         if (dyn) ray_sys_free(dyn);
     }
     if (!is_header) return NULL;
-    if (p < buf_end && *p == '\r') p++;
-    if (p < buf_end && *p == '\n') p++;
+    p = csv_skip_eol(p, buf_end);   /* LF, CRLF, CR or LFCR (#1891) */
     return p;
+}
+
+/* A UTF-8 byte-order mark (EF BB BF) at the start of the file is an encoding
+ * signature, not data: the readers start the header, the column count and the
+ * first row after it.  Offsets stay relative to the mapping, so the first
+ * data offset simply lands past the mark. */
+static inline size_t csv_bom_len(const char* buf, size_t size) {
+    return (size >= 3 && (unsigned char)buf[0] == 0xEF &&
+            (unsigned char)buf[1] == 0xBB && (unsigned char)buf[2] == 0xBF) ? 3 : 0;
 }
 
 /* --------------------------------------------------------------------------
@@ -3044,30 +4103,49 @@ static const char* csv_skip_matching_header(const char* p, const char* buf_end,
  * fires. */
 static ray_t* csv_read_named_opts_inner(const char* path, char delimiter, bool header,
                                         const int8_t* col_types_in, int32_t n_types,
-                                        const int64_t* col_names_in, int32_t n_names) {
+                                        const int64_t* col_names_in, int32_t n_names,
+                                        const ray_csv_opts_t* opts) {
+    bool strict = opts && opts->strict;
     if (ray_interrupted()) return ray_error("cancel", "interrupted");
 
     /* ---- 1. Open file and get size ---- */
+    /* each failure names the file and the reason, the reason saved from
+     * the failing call; a long path is shown by its tail (#1883) */
+    char pbuf[RAY_ERR_PATH_MAX + 1];
+    const char* epath = ray_err_path(path, pbuf);
     int fd = open(path, O_RDONLY);
-    if (fd < 0) return ray_error("io", NULL);
+    if (fd < 0) { int e = errno; return ray_error("io", ".csv.read \"%s\": %s", epath, strerror(e)); }
 
     struct stat st;
-    if (fstat(fd, &st) != 0 || st.st_size <= 0) {
+    if (fstat(fd, &st) != 0) {
+        int e = errno;
         close(fd);
-        return ray_error("io", NULL);
+        return ray_error("io", ".csv.read \"%s\": cannot stat: %s", epath, strerror(e));
+    }
+#ifdef S_ISDIR
+    if (S_ISDIR(st.st_mode)) {
+        close(fd);
+        return ray_error("io", ".csv.read \"%s\": is a directory", epath);
+    }
+#endif
+    if (st.st_size <= 0) {
+        close(fd);
+        return ray_error("io", ".csv.read \"%s\": the file is empty", epath);
     }
     size_t file_size = (size_t)st.st_size;
 
     /* ---- 2. mmap the file ---- */
     char* buf = (char*)ray_vm_map_fd_ro(fd, file_size);
+    int map_errno = errno;
     close(fd);
-    if (!buf) return ray_error("io", NULL);
+    if (!buf) return ray_error("io", ".csv.read \"%s\": cannot map %zu bytes: %s", epath, file_size, strerror(map_errno));
 
 #ifdef __APPLE__
     madvise(buf, file_size, MADV_SEQUENTIAL);
 #endif
 
     const char* buf_end = buf + file_size;
+    const char* text = buf + csv_bom_len(buf, file_size);
     ray_t* result = NULL;
 
     /* One monotone bar for the whole load, metered in bytes of input.  Every
@@ -3082,7 +4160,7 @@ static ray_t* csv_read_named_opts_inner(const char* path, char delimiter, bool h
      * was considered but adds complexity for a rare edge case. */
     if (delimiter == 0) {
         int commas = 0, tabs = 0;
-        for (const char* p = buf; p < buf_end && *p != '\n'; p++) {
+        for (const char* p = text; p < buf_end && *p != '\n' && *p != '\r'; p++) {
             if (*p == ',') commas++;
             if (*p == '\t') tabs++;
         }
@@ -3092,7 +4170,7 @@ static ray_t* csv_read_named_opts_inner(const char* path, char delimiter, bool h
     /* ---- 4. Count columns from first line ---- */
     int ncols = 1;
     {
-        const char* p = buf;
+        const char* p = text;
         bool in_quote = false;
         while (p < buf_end && (in_quote || (*p != '\n' && *p != '\r'))) {
             if (*p == '"') in_quote = !in_quote;
@@ -3100,11 +4178,14 @@ static ray_t* csv_read_named_opts_inner(const char* path, char delimiter, bool h
             p++;
         }
     }
+    /* Strict without a header: the schema says how many cells a row has,
+     * and the first row is checked as every other row is (#1885 review). */
+    if (strict && !header && col_types_in) ncols = n_types;
     if (ncols > CSV_MAX_COLS) {
         ray_vm_unmap_file(buf, file_size);
         /* fd already closed after mmap (line 1044) — do not close again */
         /* too many columns */
-        return ray_error("range", "csv read: header has too many columns, got %lld (max %d)",
+        return ray_error("limit", "csv read: header has too many columns, got %lld (max %d)",
                          (long long)ncols, CSV_MAX_COLS);
     }
     if (col_types_in && n_types != ncols) {
@@ -3121,11 +4202,15 @@ static ray_t* csv_read_named_opts_inner(const char* path, char delimiter, bool h
     }
 
     /* ---- 5. Parse header row ---- */
-    const char* p = buf;
+    const char* p = text;
     char esc_buf[8192];
     int64_t col_name_ids[CSV_MAX_COLS];
 
     if (header) {
+        if (strict) {
+            ray_t* herr = csv_strict_header(opts, path, buf, buf_end, text, delimiter, ncols);
+            if (herr) { ray_vm_unmap_file(buf, file_size); return herr; }
+        }
         for (int c = 0; c < ncols; c++) {
             const char* fld;
             size_t flen;
@@ -3137,12 +4222,11 @@ static ray_t* csv_read_named_opts_inner(const char* path, char delimiter, bool h
         /* Consume exactly one line terminator (\r, \n, or \r\n) after the
          * header row — NOT a run of newlines, because subsequent empty
          * lines are null data rows. */
-        if (p < buf_end && *p == '\r') p++;
-        if (p < buf_end && *p == '\n') p++;
+        p = csv_skip_eol(p, buf_end);   /* LF, CRLF, CR or LFCR (#1891) */
     } else if (col_names_in) {
         for (int c = 0; c < ncols; c++)
             col_name_ids[c] = col_names_in[c];
-        const char* after = csv_skip_matching_header(buf, buf_end, delimiter,
+        const char* after = csv_skip_matching_header(text, buf_end, delimiter,
                                                      ncols, col_names_in, esc_buf);
         if (after) p = after;   /* file carried a header matching the names */
     } else {
@@ -3244,8 +4328,9 @@ static ray_t* csv_read_named_opts_inner(const char* path, char delimiter, bool h
     bool col_wrote_null[CSV_MAX_COLS];
     if (ncols > 0) memset(col_wrote_null, 0, (size_t)ncols * sizeof(bool));
 
-    bool col_had_escaped[CSV_MAX_COLS];
-    memset(col_had_escaped, 0, sizeof(col_had_escaped));
+    csv_esc_block_t* esc = NULL;   /* escaped STR copies, freed with the load */
+    _Atomic(bool) esc_oom;         /* one of them could not be kept */
+    atomic_init(&esc_oom, false);
 
     /* Build csv_type_t array for parse functions (maps td types → csv types) */
     csv_type_t parse_types[CSV_MAX_COLS];
@@ -3284,14 +4369,6 @@ static ray_t* csv_read_named_opts_inner(const char* path, char delimiter, bool h
     ray_t* str_ref_hdrs[CSV_MAX_COLS];
     memset(str_ref_bufs, 0, sizeof(str_ref_bufs));
     memset(str_ref_hdrs, 0, sizeof(str_ref_hdrs));
-    ray_t* row_done_hdr = NULL;
-    uint8_t* row_done = has_text_cols
-        ? (uint8_t*)scratch_calloc(&row_done_hdr, (size_t)n_rows)
-        : NULL;
-    if (has_text_cols && !row_done) {
-        for (int c = 0; c < ncols; c++) ray_release(col_vecs[c]);
-        goto fail_offsets;
-    }
     for (int c = 0; c < ncols; c++) {
         if (parse_types[c] == CSV_TYPE_STR) {
             size_t sz = (size_t)n_rows * sizeof(csv_strref_t);
@@ -3299,69 +4376,43 @@ static ray_t* csv_read_named_opts_inner(const char* path, char delimiter, bool h
             if (!str_ref_bufs[c]) {
                 for (int j = 0; j < ncols; j++) ray_release(col_vecs[j]);
                 for (int j = 0; j < c; j++) scratch_free(str_ref_hdrs[j]);
-                scratch_free(row_done_hdr);
                 goto fail_offsets;
             }
         }
     }
 
     ray_progress_span_phase("parse", prog_scan_end, prog_parse_end - prog_scan_end);
+    csv_bad_t bad;
     {
-        ray_pool_t* pool = ray_pool_get();
-        bool use_parallel = pool && n_rows > 8192;
-
-        if (use_parallel) {
-            uint32_t n_workers = ray_pool_total_workers(pool);
-            size_t worker_flags_sz = (size_t)n_workers * (size_t)ncols * sizeof(bool);
-            bool* worker_flags = (bool*)ray_sys_alloc(worker_flags_sz * 2);
-            if (!worker_flags) {
-                use_parallel = false;
-            } else {
-                memset(worker_flags, 0, worker_flags_sz * 2);
-                bool* worker_had_null_buf = worker_flags;
-                bool* worker_had_escaped_buf = worker_flags +
-                    (size_t)n_workers * (size_t)ncols;
-
-                csv_par_ctx_t ctx = {
-                    .buf              = buf,
-                    .buf_size         = file_size,
-                    .row_offsets      = row_offsets,
-                    .n_rows           = n_rows,
-                    .n_cols           = ncols,
-                    .delim            = delimiter,
-                    .col_types        = parse_types,
-                    .resolved_types   = resolved_types,
-                    .col_data         = col_data,
-                    .str_refs         = str_ref_bufs,
-                    .worker_had_null  = worker_had_null_buf,
-                    .worker_had_escaped = worker_had_escaped_buf,
-                    .row_done         = row_done,
-                };
-
-                ray_pool_dispatch(pool, csv_parse_fn, &ctx, n_rows);
-
-                /* OR worker null flags into col_had_null */
-                for (uint32_t w = 0; w < n_workers; w++) {
-                    for (int c = 0; c < ncols; c++) {
-                        if (worker_had_null_buf[(size_t)w * (size_t)ncols + (size_t)c])
-                            col_had_null[c] = true;
-                        if (worker_had_escaped_buf[(size_t)w * (size_t)ncols + (size_t)c])
-                            col_had_escaped[c] = true;
-                    }
-                }
-                ray_sys_free(worker_flags);
-            }
-        }
-
-        if (!use_parallel) {
-            (void)csv_parse_serial(buf, file_size, row_offsets, n_rows,
-                                   ncols, delimiter, parse_types, resolved_types,
-                                   col_data, str_ref_bufs, col_had_null,
-                                   col_had_escaped, row_done);
-        }
+        csv_par_ctx_t ctx = {
+            .buf                = buf,
+            .buf_size           = file_size,
+            .rows_end           = file_size,
+            .row_offsets        = row_offsets,
+            .n_rows             = n_rows,
+            .n_cols             = ncols,
+            .delim              = delimiter,
+            .col_types          = parse_types,
+            .resolved_types     = resolved_types,
+            .col_data           = col_data,
+            .str_refs           = str_ref_bufs,
+            .worker_had_null    = col_had_null,
+            .worker_esc         = &esc,
+            .esc_oom            = &esc_oom,
+        };
+        csv_parse_all(&ctx, strict, &bad);
     }
 
     if (ray_interrupted()) goto fail_parsed_cancel;
+    if (RAY_UNLIKELY(atomic_load_explicit(&esc_oom, memory_order_relaxed))) {
+        result = ray_error("oom", NULL);
+        goto fail_parsed;
+    }
+    if (RAY_UNLIKELY(bad.row != INT64_MAX)) {
+        result = csv_strict_error(opts, path, buf, file_size, file_size, row_offsets, n_rows,
+                                  &bad, ncols, delimiter, col_name_ids, resolved_types);
+        goto fail_parsed;
+    }
 
     /* ---- 9b. Materialize RAY_STR columns AND batch-intern sym columns ----
      * These two phases touch disjoint columns and (after the GUID fix)
@@ -3393,20 +4444,16 @@ static ray_t* csv_read_named_opts_inner(const char* path, char delimiter, bool h
                                        (uint64_t)file_size - prog_parse_end);
         if (!fin_ok || ray_interrupted()) {
             if (ray_interrupted()) goto fail_parsed_cancel;
-            csv_free_escaped_strrefs(str_ref_bufs, ncols, parse_types, n_rows,
-                                     buf, file_size, NULL, col_had_escaped);
+            csv_esc_free(esc);
             for (int c = 0; c < ncols; c++) scratch_free(str_ref_hdrs[c]);
-            scratch_free(row_done_hdr);
             for (int c = 0; c < ncols; c++) ray_release(col_vecs[c]);
             goto fail_offsets;
         }
     }
 
     /* Free heap-allocated escaped string copies, then strref buffers */
-    csv_free_escaped_strrefs(str_ref_bufs, ncols, parse_types, n_rows,
-                             buf, file_size, NULL, col_had_escaped);
+    csv_esc_free(esc);
     for (int c = 0; c < ncols; c++) scratch_free(str_ref_hdrs[c]);
-    scratch_free(row_done_hdr);
 
     /* ---- 9c. Set HAS_NULLS for columns that saw a canonical null ----
      *
@@ -3493,11 +4540,16 @@ static ray_t* csv_read_named_opts_inner(const char* path, char delimiter, bool h
     return result;
 
     /* Error paths */
-fail_parsed_cancel:
-    csv_free_escaped_strrefs(str_ref_bufs, ncols, parse_types, n_rows,
-                             buf, file_size, row_done, col_had_escaped);
+fail_parsed:            /* every row parsed; `result` is the error */
+    csv_esc_free(esc);
     for (int c = 0; c < ncols; c++) scratch_free(str_ref_hdrs[c]);
-    scratch_free(row_done_hdr);
+    for (int c = 0; c < ncols; c++) ray_release(col_vecs[c]);
+    scratch_free(row_offsets_hdr);
+    ray_vm_unmap_file(buf, file_size);
+    return result;
+fail_parsed_cancel:
+    csv_esc_free(esc);
+    for (int c = 0; c < ncols; c++) scratch_free(str_ref_hdrs[c]);
 fail_cols_cancel:
     for (int c = 0; c < ncols; c++) ray_release(col_vecs[c]);
 fail_offsets_cancel:
@@ -3511,14 +4563,22 @@ fail_unmap:
     return ray_error("oom", NULL);
 }
 
+ray_t* ray_read_csv_ex(const char* path, char delimiter, bool header,
+                       const int8_t* col_types_in, int32_t n_types,
+                       const int64_t* col_names_in, int32_t n_names,
+                       const ray_csv_opts_t* opts) {
+    ray_t* r = csv_read_named_opts_inner(path, delimiter, header,
+                                         col_types_in, n_types,
+                                         col_names_in, n_names, opts);
+    ray_progress_span_end();
+    return r;
+}
+
 ray_t* ray_read_csv_named_opts(const char* path, char delimiter, bool header,
                                const int8_t* col_types_in, int32_t n_types,
                                const int64_t* col_names_in, int32_t n_names) {
-    ray_t* r = csv_read_named_opts_inner(path, delimiter, header,
-                                         col_types_in, n_types,
-                                         col_names_in, n_names);
-    ray_progress_span_end();
-    return r;
+    return ray_read_csv_ex(path, delimiter, header, col_types_in, n_types,
+                           col_names_in, n_names, NULL);
 }
 
 ray_t* ray_read_csv_opts(const char* path, char delimiter, bool header,
@@ -3581,17 +4641,45 @@ static void csv_splayed_append_task(void* raw, uint32_t wid, int64_t start, int6
     }
 }
 
+/* The failing call on a CSV import's source (#1883): which call and its
+ * errno, saved at that call, so that the builtin names this cause however
+ * the import's cleanup changed errno afterwards, and never by looking at
+ * the source again.  Cleared when an import starts; one per thread, as an
+ * import runs on the calling thread. */
+static _Thread_local struct { const char* call; int errnum; } g_csv_src_fail;
+
+static void csv_source_fail(const char* call, int errnum) {
+    g_csv_src_fail.call = call;
+    g_csv_src_fail.errnum = errnum;
+}
+
+bool ray_csv_source_failure(const char** call, int* errnum) {
+    if (!g_csv_src_fail.call) return false;
+    *call = g_csv_src_fail.call;
+    *errnum = g_csv_src_fail.errnum;
+    return true;
+}
+
+/* A chunk's strict error (#1885) goes to opts->err for the caller, which
+ * shows its message; any other chunk error is reported by its code alone. */
+static void csv_keep_strict_error(ray_t* tbl, ray_err_t err, ray_csv_opts_t* opts) {
+    if (!tbl) return;
+    if (err == RAY_ERR_PARSE && opts && opts->strict && !opts->err) opts->err = tbl;
+    else ray_error_free(tbl);
+}
+
 static ray_err_t csv_save_splayed_to_dir(const char* path, char delimiter, bool header,
                                           const int8_t* col_types_in, int32_t n_types,
                                           const int64_t* col_names_in, int32_t n_names,
                                           const char* dir, int64_t rows_per_chunk,
                                           const char* sym_path, ray_compress_t mode,
-                                          const char* cur, ray_err_t cur_err) {
+                                          const char* cur, ray_err_t cur_err,
+                                          ray_csv_opts_t* opts) {
     if (ray_interrupted()) return RAY_ERR_CANCEL;
     if (!path || !dir || !sym_path) return RAY_ERR_DOMAIN;
     if (rows_per_chunk <= 0) rows_per_chunk = CSV_PART_ROWS_DEFAULT;
     /* RAY_CSV_TRACE: phase timings to stderr, as csv.parted prints them. */
-    bool trace = getenv("RAY_CSV_TRACE") != NULL;
+    bool trace = ray_env_flag("RAY_CSV_TRACE");
     int64_t tr_t0 = ray_profile_now_ns();
     int64_t tr_scan = 0, tr_parse = 0, tr_append = 0, tr_chunks = 0;
     int64_t tr_col_ns[CSV_MAX_COLS];
@@ -3599,29 +4687,45 @@ static ray_err_t csv_save_splayed_to_dir(const char* path, char delimiter, bool 
 #define TR_MS(ns) ((double)(ns) / 1e6)
 
     int fd = open(path, O_RDONLY);
-    if (fd < 0) return RAY_ERR_IO;
+    if (fd < 0) { csv_source_fail("open", errno); return RAY_ERR_IO; }
 
     struct stat st;
-    if (fstat(fd, &st) != 0 || st.st_size <= 0) {
+    if (fstat(fd, &st) != 0) {
+        int e = errno;
         close(fd);
+        csv_source_fail("stat", e);
+        return RAY_ERR_IO;
+    }
+#ifdef S_ISDIR
+    if (S_ISDIR(st.st_mode)) {
+        close(fd);
+        csv_source_fail("directory", 0);
+        return RAY_ERR_IO;
+    }
+#endif
+    if (st.st_size <= 0) {
+        close(fd);
+        csv_source_fail("empty", 0);
         return RAY_ERR_IO;
     }
     size_t file_size = (size_t)st.st_size;
 
     char* buf = (char*)ray_vm_map_fd_ro(fd, file_size);
+    int map_errno = errno;
     close(fd);
-    if (!buf) return RAY_ERR_IO;
+    if (!buf) { csv_source_fail("map", map_errno); return RAY_ERR_IO; }
 
 #ifdef __APPLE__
     madvise(buf, file_size, MADV_SEQUENTIAL);
 #endif
 
     const char* buf_end = buf + file_size;
+    const char* text = buf + csv_bom_len(buf, file_size);
     ray_err_t err = RAY_OK;
 
     if (delimiter == 0) {
         int commas = 0, tabs = 0;
-        for (const char* q = buf; q < buf_end && *q != '\n'; q++) {
+        for (const char* q = text; q < buf_end && *q != '\n' && *q != '\r'; q++) {
             if (*q == ',') commas++;
             if (*q == '\t') tabs++;
         }
@@ -3630,7 +4734,7 @@ static ray_err_t csv_save_splayed_to_dir(const char* path, char delimiter, bool 
 
     int ncols = 1;
     {
-        const char* q = buf;
+        const char* q = text;
         bool in_quote = false;
         while (q < buf_end && (in_quote || (*q != '\n' && *q != '\r'))) {
             if (*q == '"') in_quote = !in_quote;
@@ -3638,9 +4742,11 @@ static ray_err_t csv_save_splayed_to_dir(const char* path, char delimiter, bool 
             q++;
         }
     }
+    /* strict without a header: the schema's cell count (#1885 review) */
+    if (opts && opts->strict && !header && col_types_in) ncols = n_types;
     if (ncols > CSV_MAX_COLS) {
         ray_vm_unmap_file(buf, file_size);
-        return RAY_ERR_RANGE;
+        return RAY_ERR_LIMIT;
     }
     if ((col_types_in && n_types != ncols) ||
         (col_names_in && n_names != ncols)) {
@@ -3648,11 +4754,19 @@ static ray_err_t csv_save_splayed_to_dir(const char* path, char delimiter, bool 
         return RAY_ERR_LENGTH;
     }
 
-    const char* p = buf;
+    const char* p = text;
     char esc_buf[8192];
     int64_t col_name_ids[CSV_MAX_COLS];
 
     if (header) {
+        if (opts && opts->strict) {
+            ray_t* herr = csv_strict_header(opts, path, buf, buf_end, text, delimiter, ncols);
+            if (herr) {
+                if (!opts->err) opts->err = herr; else ray_error_free(herr);
+                ray_vm_unmap_file(buf, file_size);
+                return RAY_ERR_PARSE;
+            }
+        }
         for (int c = 0; c < ncols; c++) {
             const char* fld;
             size_t flen;
@@ -3661,12 +4775,11 @@ static ray_err_t csv_save_splayed_to_dir(const char* path, char delimiter, bool 
             col_name_ids[c] = ray_sym_intern(fld, flen);
             if (dyn_esc) ray_sys_free(dyn_esc);
         }
-        if (p < buf_end && *p == '\r') p++;
-        if (p < buf_end && *p == '\n') p++;
+        p = csv_skip_eol(p, buf_end);   /* LF, CRLF, CR or LFCR (#1891) */
     } else if (col_names_in) {
         for (int c = 0; c < ncols; c++)
             col_name_ids[c] = col_names_in[c];
-        const char* after = csv_skip_matching_header(buf, buf_end, delimiter,
+        const char* after = csv_skip_matching_header(text, buf_end, delimiter,
                                                      ncols, col_names_in, esc_buf);
         if (after) p = after;   /* file carried a header matching the names */
     } else {
@@ -3827,14 +4940,14 @@ static ray_err_t csv_save_splayed_to_dir(const char* path, char delimiter, bool 
         }
 
         int64_t tr_c1 = ray_profile_now_ns();
-        ray_t* tbl = csv_materialize_rows(buf, file_size, row_offsets,
+        ray_t* tbl = csv_materialize_rows(path, buf, file_size, next_offset, row_offsets,
                                           cnt, ncols, delimiter, col_name_ids,
-                                          resolved_types, sym_dom);
+                                          resolved_types, sym_dom, opts);
         scratch_free(row_offsets_hdr);
         if (!tbl || RAY_IS_ERR(tbl)) {
             err = (tbl && RAY_IS_ERR(tbl)) ? ray_err_from_obj(tbl)
                                            : RAY_ERR_OOM;
-            if (tbl) ray_release(tbl);
+            csv_keep_strict_error(tbl, err, opts);
             break;
         }
         int64_t tr_c2 = ray_profile_now_ns();
@@ -3887,7 +5000,7 @@ static ray_err_t csv_save_splayed_to_dir(const char* path, char delimiter, bool 
      * symfile doesn't persist (sym-first crash ordering). */
     int64_t tr_loop_end = ray_profile_now_ns();
     if (trace) {
-        fprintf(stderr, "csv.splayed: file=%s ncols=%d chunks=%" PRId64 " setup=%.1fms scan=%.1fms parse=%.1fms append=%.1fms loop=%.1fms\n",
+        ray_esc_fprintf(stderr, "csv.splayed: file=%s ncols=%d chunks=%" PRId64 " setup=%.1fms scan=%.1fms parse=%.1fms append=%.1fms loop=%.1fms\n",
                 path, ncols, tr_chunks, TR_MS(tr_setup), TR_MS(tr_scan), TR_MS(tr_parse), TR_MS(tr_append),
                 TR_MS(tr_loop_end - tr_t0 - tr_setup));
         /* the three columns whose append tasks took the longest in total:
@@ -3898,7 +5011,7 @@ static ray_err_t csv_save_splayed_to_dir(const char* path, char delimiter, bool 
                 if (tr_col_ns[c] > 0 && (best < 0 || tr_col_ns[c] > tr_col_ns[best])) best = c;
             if (best < 0) break;
             ray_t* na = ray_sym_str(col_name_ids[best]);
-            fprintf(stderr, "csv.splayed: append_top%d col=%s type=%d total=%.1fms\n", k + 1,
+            ray_esc_fprintf(stderr, "csv.splayed: append_top%d col=%s type=%d total=%.1fms\n", k + 1,
                     na ? ray_str_ptr(na) : "?", (int)resolved_types[best], TR_MS(tr_col_ns[best]));
             tr_col_ns[best] = -tr_col_ns[best];
         }
@@ -3921,7 +5034,7 @@ static ray_err_t csv_save_splayed_to_dir(const char* path, char delimiter, bool 
         int64_t mx = 0; int mxc = -1;
         for (int c = 0; c < ncols; c++) if (tr_col_ns[c] > mx) { mx = tr_col_ns[c]; mxc = c; }
         ray_t* na = mxc >= 0 ? ray_sym_str(col_name_ids[mxc]) : NULL;
-        fprintf(stderr, "csv.splayed: finish+publish=%.1fms longest_finish=%s %.1fms\n",
+        ray_esc_fprintf(stderr, "csv.splayed: finish+publish=%.1fms longest_finish=%s %.1fms\n",
                 TR_MS(tr_close_end - tr_flush_end),
                 na ? ray_str_ptr(na) : "-", TR_MS(mx));
     }
@@ -3944,20 +5057,21 @@ static ray_err_t csv_save_splayed_to_dir(const char* path, char delimiter, bool 
     if (err == RAY_OK) {
         ray_t* schema = ray_vec_new(RAY_STR, ncols > 0 ? ncols : 1);
         if (!schema || RAY_IS_ERR(schema)) {
-            if (schema) ray_release(schema);
+            ray_error_free(schema);   /* owned here; ray_release leaves an error */
             schema = NULL;
             err = RAY_ERR_OOM;
         }
         for (int c = 0; schema && c < ncols; c++) {
             ray_t* na = ray_sym_str(col_name_ids[c]);
-            if (na)
-                schema = ray_str_vec_append(schema, ray_str_ptr(na),
-                                            ray_str_len(na));
-            if (!na || !schema || RAY_IS_ERR(schema)) {
-                if (schema && RAY_IS_ERR(schema)) ray_release(schema);
+            ray_t* ns = na ? ray_str_vec_append(schema, ray_str_ptr(na), ray_str_len(na)) : NULL;
+            if (!ns || RAY_IS_ERR(ns)) {
+                /* a failed append leaves schema, which is ours; the
+                 * append's error is freed (#1854) */
+                ray_error_free(ns);
+                ray_release(schema);
                 schema = NULL;
                 err = RAY_ERR_OOM;
-            }
+            } else schema = ns;
         }
         if (schema) {
             err = ray_col_save_bulk(schema, schema_path);
@@ -3986,6 +5100,16 @@ ray_err_t ray_csv_save_splayed_mode(const char* path, char delimiter, bool heade
                                     const int8_t* col_types_in, int32_t n_types,
                                     const int64_t* col_names_in, int32_t n_names,
                                     const char* dir, int64_t rows_per_chunk, ray_compress_t mode) {
+    return ray_csv_save_splayed_ex(path, delimiter, header, col_types_in, n_types,
+                                   col_names_in, n_names, dir, rows_per_chunk, mode, NULL);
+}
+
+ray_err_t ray_csv_save_splayed_ex(const char* path, char delimiter, bool header,
+                                  const int8_t* col_types_in, int32_t n_types,
+                                  const int64_t* col_names_in, int32_t n_names,
+                                  const char* dir, int64_t rows_per_chunk, ray_compress_t mode,
+                                  ray_csv_opts_t* opts) {
+    g_csv_src_fail.call = NULL;   /* this import's own failure only */
     if (ray_interrupted()) return RAY_ERR_CANCEL;
     if (!path || !dir) return RAY_ERR_DOMAIN;
     char sym_path[1024];
@@ -3996,7 +5120,8 @@ ray_err_t ray_csv_save_splayed_mode(const char* path, char delimiter, bool heade
     if (err != RAY_OK) return err;
     err = csv_save_splayed_to_dir(path, delimiter, header, col_types_in, n_types,
                                   col_names_in, n_names, write.dir,
-                                  rows_per_chunk, sym_path, mode, write.cur, write.cur_err);
+                                  rows_per_chunk, sym_path, mode, write.cur, write.cur_err,
+                                  opts);
     return ray_splay_write_finish(&write, err, false);
 }
 
@@ -4005,36 +5130,53 @@ static ray_err_t csv_save_parted_impl(const char* path, char delimiter, bool hea
                                          const int64_t* col_names_in, int32_t n_names,
                                          const char* root, const char* table_name,
                                          int64_t rows_per_part, bool staged,
+                                         ray_csv_opts_t* opts,
                                          ray_compress_t mode) {
     if (ray_interrupted()) return RAY_ERR_CANCEL;
     if (!path || !root || !table_name) return RAY_ERR_DOMAIN;
     if (rows_per_part <= 0) rows_per_part = CSV_PART_ROWS_DEFAULT;
-    bool trace = getenv("RAY_CSV_TRACE") != NULL;
+    bool trace = ray_env_flag("RAY_CSV_TRACE");
 
     int fd = open(path, O_RDONLY);
-    if (fd < 0) return RAY_ERR_IO;
+    if (fd < 0) { csv_source_fail("open", errno); return RAY_ERR_IO; }
 
     struct stat st;
-    if (fstat(fd, &st) != 0 || st.st_size <= 0) {
+    if (fstat(fd, &st) != 0) {
+        int e = errno;
         close(fd);
+        csv_source_fail("stat", e);
+        return RAY_ERR_IO;
+    }
+#ifdef S_ISDIR
+    if (S_ISDIR(st.st_mode)) {
+        close(fd);
+        csv_source_fail("directory", 0);
+        return RAY_ERR_IO;
+    }
+#endif
+    if (st.st_size <= 0) {
+        close(fd);
+        csv_source_fail("empty", 0);
         return RAY_ERR_IO;
     }
     size_t file_size = (size_t)st.st_size;
 
     char* buf = (char*)ray_vm_map_fd_ro(fd, file_size);
+    int map_errno = errno;
     close(fd);
-    if (!buf) return RAY_ERR_IO;
+    if (!buf) { csv_source_fail("map", map_errno); return RAY_ERR_IO; }
 
 #ifdef __APPLE__
     madvise(buf, file_size, MADV_SEQUENTIAL);
 #endif
 
     const char* buf_end = buf + file_size;
+    const char* text = buf + csv_bom_len(buf, file_size);
     ray_err_t err = RAY_OK;
 
     if (delimiter == 0) {
         int commas = 0, tabs = 0;
-        for (const char* q = buf; q < buf_end && *q != '\n'; q++) {
+        for (const char* q = text; q < buf_end && *q != '\n' && *q != '\r'; q++) {
             if (*q == ',') commas++;
             if (*q == '\t') tabs++;
         }
@@ -4043,7 +5185,7 @@ static ray_err_t csv_save_parted_impl(const char* path, char delimiter, bool hea
 
     int ncols = 1;
     {
-        const char* q = buf;
+        const char* q = text;
         bool in_quote = false;
         while (q < buf_end && (in_quote || (*q != '\n' && *q != '\r'))) {
             if (*q == '"') in_quote = !in_quote;
@@ -4051,9 +5193,11 @@ static ray_err_t csv_save_parted_impl(const char* path, char delimiter, bool hea
             q++;
         }
     }
+    /* strict without a header: the schema's cell count (#1885 review) */
+    if (opts && opts->strict && !header && col_types_in) ncols = n_types;
     if (ncols > CSV_MAX_COLS) {
         ray_vm_unmap_file(buf, file_size);
-        return RAY_ERR_RANGE;
+        return RAY_ERR_LIMIT;
     }
     if ((col_types_in && n_types != ncols) ||
         (col_names_in && n_names != ncols)) {
@@ -4061,11 +5205,19 @@ static ray_err_t csv_save_parted_impl(const char* path, char delimiter, bool hea
         return RAY_ERR_LENGTH;
     }
 
-    const char* p = buf;
+    const char* p = text;
     char esc_buf[8192];
     int64_t col_name_ids[CSV_MAX_COLS];
 
     if (header) {
+        if (opts && opts->strict) {
+            ray_t* herr = csv_strict_header(opts, path, buf, buf_end, text, delimiter, ncols);
+            if (herr) {
+                if (!opts->err) opts->err = herr; else ray_error_free(herr);
+                ray_vm_unmap_file(buf, file_size);
+                return RAY_ERR_PARSE;
+            }
+        }
         for (int c = 0; c < ncols; c++) {
             const char* fld;
             size_t flen;
@@ -4074,12 +5226,11 @@ static ray_err_t csv_save_parted_impl(const char* path, char delimiter, bool hea
             col_name_ids[c] = ray_sym_intern(fld, flen);
             if (dyn_esc) ray_sys_free(dyn_esc);
         }
-        if (p < buf_end && *p == '\r') p++;
-        if (p < buf_end && *p == '\n') p++;
+        p = csv_skip_eol(p, buf_end);   /* LF, CRLF, CR or LFCR (#1891) */
     } else if (col_names_in) {
         for (int c = 0; c < ncols; c++)
             col_name_ids[c] = col_names_in[c];
-        const char* after = csv_skip_matching_header(buf, buf_end, delimiter,
+        const char* after = csv_skip_matching_header(text, buf_end, delimiter,
                                                      ncols, col_names_in, esc_buf);
         if (after) p = after;   /* file carried a header matching the names */
     } else {
@@ -4180,13 +5331,13 @@ static ray_err_t csv_save_parted_impl(const char* path, char delimiter, bool hea
             }
         }
 
-        ray_t* tbl = csv_materialize_rows(buf, file_size, row_offsets,
+        ray_t* tbl = csv_materialize_rows(path, buf, file_size, next_offset, row_offsets,
                                           cnt, ncols, delimiter, col_name_ids, resolved_types,
-                                          import_domain);
+                                          import_domain, opts);
         if (!tbl || RAY_IS_ERR(tbl)) {
             err = (tbl && RAY_IS_ERR(tbl)) ? ray_err_from_obj(tbl)
                                            : RAY_ERR_OOM;
-            if (tbl) ray_release(tbl);
+            csv_keep_strict_error(tbl, err, opts);
             scratch_free(row_offsets_hdr);
             if (trace)
                 fprintf(stderr, "csv.parted: materialize failure part=%" PRId64 " rows=%" PRId64 "\n",
@@ -4206,7 +5357,8 @@ static ray_err_t csv_save_parted_impl(const char* path, char delimiter, bool hea
                 err = ray_err_from_obj(indexed); ray_release(indexed); ray_release(col);
                 break;
             }
-            ray_table_set_col_idx(tbl,c,col); ray_release(col);
+            err = ray_table_set_col_idx(tbl,c,col); ray_release(col);   /* the column not replaced is the failure (#1864) */
+            if (err != RAY_OK) break;
         }
         if (err != RAY_OK) { ray_release(tbl); scratch_free(row_offsets_hdr); break; }
 
@@ -4220,7 +5372,7 @@ static ray_err_t csv_save_parted_impl(const char* path, char delimiter, bool hea
         }
 
         if (trace)
-            fprintf(stderr, "csv.parted: save part=%" PRId64 " rows=%" PRId64 " leaf=%s\n",
+            ray_esc_fprintf(stderr, "csv.parted: save part=%" PRId64 " rows=%" PRId64 " leaf=%s\n",
                     part, cnt, leaf);
         /* Every partition encodes against the parted root's shared
          * symfile (root/.sym) — one domain for the whole table. */
@@ -4288,6 +5440,18 @@ ray_err_t ray_csv_save_parted_mode(const char* path, char delimiter, bool header
                                    const int64_t* col_names, int32_t n_names,
                                    const char* root, const char* table_name,
                                    int64_t rows_per_part, ray_compress_t mode) {
+    return ray_csv_save_parted_ex(path, delimiter, header, col_types, n_types,
+                                  col_names, n_names, root, table_name,
+                                  rows_per_part, mode, NULL);
+}
+
+ray_err_t ray_csv_save_parted_ex(const char* path, char delimiter, bool header,
+                                 const int8_t* col_types, int32_t n_types,
+                                 const int64_t* col_names, int32_t n_names,
+                                 const char* root, const char* table_name,
+                                 int64_t rows_per_part, ray_compress_t mode,
+                                 ray_csv_opts_t* opts) {
+    g_csv_src_fail.call = NULL;   /* this import's own failure only */
     if (!path || !root || !*root || !table_name || !*table_name ||
         table_name[0] == '.' || strchr(table_name,'/') || strchr(table_name,'\\'))
         return RAY_ERR_DOMAIN;
@@ -4298,12 +5462,12 @@ ray_err_t ray_csv_save_parted_mode(const char* path, char delimiter, bool header
     struct stat st;
     if (stat(dest,&st) == 0)
         return csv_save_parted_impl(path,delimiter,header,col_types,n_types,
-                                   col_names,n_names,dest,table_name,rows_per_part,false,mode);
+                                   col_names,n_names,dest,table_name,rows_per_part,false,opts,mode);
     /* Fail on an unreadable input before claiming the staging directory:
      * failed staging is retained and blocks the root, which a mistyped
      * source path must not do. */
     FILE* in = fopen(path,"rb");
-    if (!in) return RAY_ERR_IO;
+    if (!in) { csv_source_fail("open", errno); return RAY_ERR_IO; }
     fclose(in);
     /* Keep mkdir-p's parent creation, but claim the staging root exclusively.
      * A failed import remains available for diagnosis and is never reused. */
@@ -4320,7 +5484,7 @@ ray_err_t ray_csv_save_parted_mode(const char* path, char delimiter, bool header
     if (mkdir(staging,0755) != 0) return RAY_ERR_IO;
 #endif
     ray_err_t err = csv_save_parted_impl(path,delimiter,header,col_types,n_types,
-                                       col_names,n_names,staging,table_name,rows_per_part,true,mode);
+                                       col_names,n_names,staging,table_name,rows_per_part,true,opts,mode);
     if (err != RAY_OK) {
         /* Failed staging is kept for diagnosis only when it holds a
          * partition.  A failure before the first one (a type vector that
@@ -4361,7 +5525,7 @@ ray_t* ray_read_csv(const char* path) {
  * ============================================================================ */
 
 /* -----------------------------------------------------------------------------
- * write-csv writer state
+ * .csv.write writer state
  *
  * Wraps FILE* with a sticky error flag so the dispatch loop can stay flat
  * and still report the first I/O error.  On any write failure subsequent
@@ -4370,17 +5534,24 @@ ray_t* ray_read_csv(const char* path) {
 
 typedef struct csv_writer_t {
     FILE*     fp;
-    int       err;  /* 0 = OK, non-zero = sticky error */
+    int       err;     /* 0 = OK, non-zero = sticky error */
+    int       errnum;  /* errno of the first failing call, 0 for none (#1883) */
 } csv_writer_t;
+
+/* The writer failed: keep the errno of the first failing call. */
+static inline void cw_fail(csv_writer_t* w, int e) {
+    if (!w->err) w->errnum = e;
+    w->err = 1;
+}
 
 static inline void cw_putc(csv_writer_t* w, int c) {
     if (w->err) return;
-    if (fputc(c, w->fp) == EOF) w->err = 1;
+    if (fputc(c, w->fp) == EOF) cw_fail(w, errno);
 }
 
 static inline void cw_write(csv_writer_t* w, const char* s, size_t len) {
     if (w->err || len == 0) return;
-    if (fwrite(s, 1, len, w->fp) != len) w->err = 1;
+    if (fwrite(s, 1, len, w->fp) != len) cw_fail(w, errno);
 }
 
 static inline void cw_puts(csv_writer_t* w, const char* s) {
@@ -4396,8 +5567,8 @@ static void cw_printf(csv_writer_t* w, const char* fmt, ...) {
     va_start(ap, fmt);
     int n = vsnprintf(buf, sizeof(buf), fmt, ap);
     va_end(ap);
-    if (n < 0) { w->err = 1; return; }
-    if ((size_t)n >= sizeof(buf)) { w->err = 1; return; }
+    if (n < 0) { cw_fail(w, 0); return; }
+    if ((size_t)n >= sizeof(buf)) { cw_fail(w, 0); return; }
     cw_write(w, buf, (size_t)n);
 }
 
@@ -4487,9 +5658,13 @@ static void csv_write_timestamp(csv_writer_t* w, int64_t ns) {
 static void csv_write_f64(csv_writer_t* w, double v) {
     if (isnan(v)) { cw_puts(w, "nan"); return; }
     if (isinf(v)) { cw_puts(w, v < 0 ? "-inf" : "inf"); return; }
-    /* %.17g is the standard round-trip format; wrap in cw_printf so
-     * a 64-byte buffer stack overflow guards the write. */
-    cw_printf(w, "%.17g", v);
+    /* %.17g is the standard round-trip format, with a '.' whatever the
+     * host's LC_NUMERIC (a comma would also split the field). */
+    if (w->err) return;
+    char buf[64];
+    int n = ray_snprintf_c(buf, sizeof(buf), "%.17g", v);
+    if (n < 0 || (size_t)n >= sizeof(buf)) { cw_fail(w, 0); return; }
+    cw_write(w, buf, (size_t)n);
 }
 
 static void csv_write_guid(csv_writer_t* w, const uint8_t* g) {
@@ -4531,7 +5706,7 @@ static void csv_col_info_init(csv_col_info_t* ci, ray_t* col) {
 
 static void csv_write_cell(csv_writer_t* w, const csv_col_info_t* ci, int64_t r) {
     if (!ci->col) return;
-    /* Null cell -> empty field (consistent with read-csv). */
+    /* Null cell -> empty field (consistent with .csv.read). */
     if (ci->has_nulls && ray_vec_is_null(ci->col, r)) return;
 
     int64_t dr = ci->base_row + r;
@@ -4625,6 +5800,14 @@ static void csv_write_cell(csv_writer_t* w, const csv_col_info_t* ci, int64_t r)
     }
 }
 
+/* Remove the temporary file of a failed write and leave errno as `e`, the
+ * failing call's errno saved straight after it (0 for no OS reason), so the
+ * caller names that reason whatever the cleanup calls did (#1883). */
+static void csv_remove_with_errno(const char* tmp_path, int e) {
+    remove(tmp_path);
+    errno = e;
+}
+
 ray_err_t ray_write_csv(ray_t* table, const char* path) {
     if (!table || !path || path[0] == '\0') return RAY_ERR_TYPE;
 
@@ -4636,20 +5819,22 @@ ray_err_t ray_write_csv(ray_t* table, const char* path) {
      * ray_col_save so an interrupted write never replaces the
      * destination with a partial file. */
     char tmp_path[1024];
-    if (snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", path) >= (int)sizeof(tmp_path))
+    if (snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", path) >= (int)sizeof(tmp_path)) {
+        errno = ENAMETOOLONG;
         return RAY_ERR_IO;
+    }
 
     FILE* fp = fopen(tmp_path, "wb");
     if (!fp) return RAY_ERR_IO;
 
-    csv_writer_t w = { .fp = fp, .err = 0 };
+    csv_writer_t w = { .fp = fp, .err = 0, .errnum = 0 };
 
     /* Resolve every column once (slice parent, nullability, type) so
      * the hot loop just indexes into pre-computed pointers. */
     ray_t* col_info_block = ray_alloc((size_t)ncols * sizeof(csv_col_info_t));
     if (!col_info_block || RAY_IS_ERR(col_info_block)) {
         fclose(fp);
-        remove(tmp_path);
+        csv_remove_with_errno(tmp_path, 0);
         return RAY_ERR_OOM;
     }
     csv_col_info_t* ci = (csv_col_info_t*)ray_data(col_info_block);
@@ -4660,7 +5845,7 @@ ray_err_t ray_write_csv(ray_t* table, const char* path) {
             ray_error_free(col);
             ray_free(col_info_block);
             fclose(fp);
-            remove(tmp_path);
+            csv_remove_with_errno(tmp_path, 0);
             return ce;
         }
         csv_col_info_init(&ci[c], col);
@@ -4688,24 +5873,24 @@ ray_err_t ray_write_csv(ray_t* table, const char* path) {
     ray_free(col_info_block);
 
     /* Flush user-space buffer before fsync/rename. */
-    if (fflush(fp) != 0) w.err = 1;
-    int close_err = (fclose(fp) != 0);
-    if (close_err) w.err = 1;
+    if (fflush(fp) != 0) cw_fail(&w, errno);
+    if (fclose(fp) != 0) cw_fail(&w, errno);
 
     if (w.err) {
-        remove(tmp_path);
+        csv_remove_with_errno(tmp_path, w.errnum);
         return RAY_ERR_IO;
     }
 
     /* fsync the temp file so the rename is backed by durable bytes. */
     ray_fd_t fd = ray_file_open(tmp_path, RAY_OPEN_READ | RAY_OPEN_WRITE);
-    if (fd == RAY_FD_INVALID) { remove(tmp_path); return RAY_ERR_IO; }
+    if (fd == RAY_FD_INVALID) { csv_remove_with_errno(tmp_path, errno); return RAY_ERR_IO; }
     ray_err_t sync_err = ray_file_sync(fd);
+    int sync_errno = errno;   /* before the close changes it */
     ray_file_close(fd);
-    if (sync_err != RAY_OK) { remove(tmp_path); return sync_err; }
+    if (sync_err != RAY_OK) { csv_remove_with_errno(tmp_path, sync_errno); return sync_err; }
 
     ray_err_t rn_err = ray_file_rename(tmp_path, path);
-    if (rn_err != RAY_OK) { remove(tmp_path); return rn_err; }
+    if (rn_err != RAY_OK) { csv_remove_with_errno(tmp_path, errno); return rn_err; }
 
     return RAY_OK;
 }

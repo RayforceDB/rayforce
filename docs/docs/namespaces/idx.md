@@ -13,13 +13,14 @@ Indexes are dropped automatically when the column is mutated (`alter set`, `upda
 
 | Function | Arity | Flags | Description |
 |---|---|---|---|
-| [`.idx.zone`](#idx-zone) | unary | — | Attach a zone (min/max) index. |
-| [`.idx.hash`](#idx-hash) | unary | — | Attach a hash-set index. |
-| [`.idx.sort`](#idx-sort) | unary | — | Attach a sorted-permutation index. |
-| [`.idx.bloom`](#idx-bloom) | unary | — | Attach a Bloom filter. |
-| [`.idx.drop`](#idx-drop) | unary | — | Detach whatever index the vector carries. |
-| [`.idx.has?`](#idx-has-p) | unary | — | True if the vector carries any index. |
-| [`.idx.info`](#idx-info) | variadic | — | Dict describing the attached index, or a table column's format. |
+| [`.idx.zone`](#idx-zone) | unary | — | Attach a zone (min/max) index |
+| [`.idx.hash`](#idx-hash) | unary | — | Attach a hash-set index |
+| [`.idx.sort`](#idx-sort) | unary | — | Attach a sorted-permutation index |
+| [`.idx.bloom`](#idx-bloom) | unary | — | Attach a Bloom filter |
+| [`.idx.drop`](#idx-drop) | unary | — | Detach whatever index the vector carries |
+| [`.idx.has?`](#idx-has-p) | unary | — | True if the vector carries any index |
+| [`.idx.info`](#idx-info) | variadic | — | Dict describing the attached index, or a table column's format |
+| [`.idx.uses`](#idx-uses) | unary | — | Per-column count of index hits since the previous call; the first call arms the counter |
 
 ## `.idx.zone` { #idx-zone }
 
@@ -34,7 +35,7 @@ Signature: `(.idx.zone v)`. Returns `v` with a zone index attached. `info` keys:
 
 ## `.idx.hash` { #idx-hash }
 
-Signature: `(.idx.hash v)`. Returns `v` with a hash index attached. `info` keys add `capacity` (next power of two ≥ length) and `n_keys` (distinct keys hashed).
+Signature: `(.idx.hash v)`. Returns `v` with a hash index attached. `info` keys add `capacity` (the bucket table's slots, a power of two), `n_keys` (rows indexed: every non-null row, a `GUID` column's null rows included), `n_groups` (distinct keys) and `delta` (rows an append added under a key the hash already held, waiting to be folded into its groups; 0 when none — see [Mutation Drops the Index](../queries/indexes.md#mutation-drops-the-index)).  `n_keys` counts the delta's rows, so it is the number a fresh `.idx.hash` of the same column reports.
 
 ## `.idx.sort` { #idx-sort }
 
@@ -94,3 +95,19 @@ Signature: `(.idx.info table 'col)`. Describes a table column's on-disk format w
 
 - [Indexes Overview](../queries/indexes-overview.md) — when each kind helps and the query patterns it accelerates.
 - [Accelerator Indexes](../queries/indexes.md) — query examples showing index-aware execution.
+
+## `.idx.uses` { #idx-uses }
+
+Signature: `(.idx.uses t)`. Returns a dict from column name to the number of times an index on that column answered a query since the previous call, and resets the counts. Columns whose index was not used are left out, so the result is `{}` when nothing was used. `t` must be a table; anything else raises `type`.
+
+Counting is off until `.idx.uses` has been called once in the process, so the first call arms it and always returns `{}`. Use it to check that a workload really reaches the indexes you built, rather than assuming it does.
+
+```lisp
+(set t (table [a b] (list (.idx.hash (til 100000)) (til 100000))))
+(.idx.uses t)                         ;; => {}      first call arms the counter
+(select {from: t where: (== a 4242)})
+(.idx.uses t)                         ;; => {a:1}   the hash index answered the filter
+(.idx.uses t)                         ;; => {}      reading reset the counts
+```
+
+An index counts when a filter, `in`, `find`, sort, join or similar operation consults it and gets its answer from it.

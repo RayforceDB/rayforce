@@ -41,6 +41,9 @@
 #include "store/stream.h"
 #include "store/part.h"
 #include "store/serde.h"
+#include "store/journal.h"
+#include "ops/journal.h"
+#include "err_list.h"
 #include "core/ipc.h"
 #include "core/sock.h"
 #include "core/platform.h"
@@ -74,7 +77,8 @@
 #include <sys/wait.h>
 #endif
 
-#define TMP_COL_PATH  "/tmp/rayforce_test_col.dat"
+#define TMP_COL_PATH_LIT  "/tmp/rayforce_test_col.dat"
+#define TMP_COL_PATH ray_test_tmp(TMP_COL_PATH_LIT)   /* per-process root: -j workers never share it */
 #define TMP_SPLAY_DIR "/tmp/rayforce_test_splay"
 
 /* ---- Setup / Teardown -------------------------------------------------- */
@@ -1475,46 +1479,82 @@ static test_result_t test_file_rename_op(void) {
     PASS();
 }
 
+#ifdef RAY_OS_LINUX
+/* RLIMIT_FSIZE at `bytes`, SIGXFSZ ignored: a write past it fails EFBIG.
+ * For a test's child (test_child_spawn), right before the call it tests. */
+static bool store_child_fsize(rlim_t bytes) {
+    struct rlimit limit;
+    if (getrlimit(RLIMIT_FSIZE, &limit)) return false;
+    limit.rlim_cur = bytes;
+    return signal(SIGXFSZ, SIG_IGN) != SIG_ERR && setrlimit(RLIMIT_FSIZE, &limit) == 0;
+}
+
+/* test_col_close_failure's value of kind `type` (0..4): an I64 vector, a
+ * STR vector, a list of a string, a list of a vector, a table. */
+static ray_t* close_failure_value(int type) {
+    int64_t data[] = {1,2,3,4};
+    ray_t* i64 = ray_vec_from_raw(RAY_I64,data,4);
+    if (!i64 || RAY_IS_ERR(i64)) return i64;
+    ray_t* v = NULL;
+    switch (type) {
+    case 0: return i64;
+    case 1:
+        v = ray_vec_new(RAY_STR,0);
+        v = ray_str_vec_append(v,"a buffered string payload",25);
+        break;
+    case 2: {
+        v = ray_list_new(0);
+        ray_t* text = ray_str("a buffered string payload",25);
+        v = ray_list_append(v,text); ray_release(text);
+        break;
+    }
+    case 3:
+        v = ray_list_new(0);
+        v = ray_list_append(v,i64);
+        break;
+    default:
+        v = ray_table_new(0);
+        v = ray_table_add_col(v,ray_sym_intern("v",1),i64);
+        break;
+    }
+    ray_release(i64);
+    return v;
+}
+
+/* Child: save value `type` to `path` (durably or in bulk) past a 33-byte
+ * file limit; 0 when the save says io. */
+int store_child_col_close_failure(int argc, char** argv) {
+    if (argc != 3) return 2;
+    store_setup();
+    ray_t* v = close_failure_value(atoi(argv[0]));
+    if (!v || RAY_IS_ERR(v)) return 2;
+    if (!store_child_fsize(33)) return 2;
+    ray_err_t err = atoi(argv[1]) ? ray_col_save(v,argv[2]) : ray_col_save_bulk(v,argv[2]);
+    return err == RAY_ERR_IO ? 0 : 1;
+}
+#endif
+
 static test_result_t test_col_close_failure(void) {
 #ifdef RAY_OS_LINUX
-    int64_t data[] = {1,2,3,4};
-    ray_t* values[5];
-    values[0] = ray_vec_from_raw(RAY_I64,data,4);
-    values[1] = ray_vec_new(RAY_STR,0);
-    values[1] = ray_str_vec_append(values[1],"a buffered string payload",25);
-    values[2] = ray_list_new(0);
-    ray_t* text = ray_str("a buffered string payload",25);
-    values[2] = ray_list_append(values[2],text); ray_release(text);
-    values[3] = ray_list_new(0);
-    values[3] = ray_list_append(values[3],values[0]);
-    values[4] = ray_table_new(0);
-    values[4] = ray_table_add_col(values[4],ray_sym_intern("v",1),values[0]);
     char path[160], temp[180];
     snprintf(path,sizeof(path),"/tmp/rayforce-close-failure-%d",(int)getpid());
     snprintf(temp,sizeof(temp),"%s.tmp",path);
     for (int type = 0; type < 5; type++) for (int durable = 0; durable < 2; durable++) {
-        TEST_ASSERT_NOT_NULL(values[type]); TEST_ASSERT_FALSE(RAY_IS_ERR(values[type]));
+        ray_t* v = close_failure_value(type);
+        TEST_ASSERT_NOT_NULL(v); TEST_ASSERT_FALSE(RAY_IS_ERR(v));
+        ray_release(v);
         FILE* f = fopen(path,"wb"); TEST_ASSERT_NOT_NULL(f);
         TEST_ASSERT_EQ_I(fwrite("original",1,8,f),8); TEST_ASSERT_EQ_I(fclose(f),0);
-        pid_t pid = fork(); TEST_ASSERT_TRUE(pid >= 0);
-        if (!pid) {
-            struct rlimit limit;
-            if (getrlimit(RLIMIT_FSIZE,&limit)) _exit(2);
-            limit.rlim_cur = 33;
-            if (signal(SIGXFSZ,SIG_IGN) == SIG_ERR || setrlimit(RLIMIT_FSIZE,&limit)) _exit(2);
-            ray_err_t err = durable ? ray_col_save(values[type],path) : ray_col_save_bulk(values[type],path);
-            _exit(err == RAY_ERR_IO ? 0 : 1);
-        }
-        int status;
-        TEST_ASSERT_EQ_I(waitpid(pid,&status,0),pid);
-        TEST_ASSERT_TRUE(WIFEXITED(status)); TEST_ASSERT_EQ_I(WEXITSTATUS(status),0);
+        char ts[8], ds[8];
+        snprintf(ts,sizeof ts,"%d",type); snprintf(ds,sizeof ds,"%d",durable);
+        const char* args[] = { ts, ds, path, NULL };
+        TEST_ASSERT_EQ_I(test_child_run("store/col_close_failure", args), 0);
         f = fopen(path,"rb"); TEST_ASSERT_NOT_NULL(f);
         char bytes[16]; size_t n = fread(bytes,1,sizeof(bytes),f); fclose(f);
         TEST_ASSERT_EQ_I(n,8); TEST_ASSERT_TRUE(!memcmp(bytes,"original",8));
         TEST_ASSERT_TRUE(access(temp,F_OK) != 0);
     }
     unlink(path);
-    for (int i = 4; i >= 0; i--) ray_release(values[i]);
     PASS();
 #else
     SKIP("requires Linux RLIMIT_FSIZE fault injection");
@@ -1524,13 +1564,39 @@ static test_result_t test_col_close_failure(void) {
 /* A failed index append must leave the column loadable: without the index
  * marker the loader requires the exact payload length, so a partial region
  * would turn a best-effort accelerator into an unreadable column. */
+#ifdef RAY_OS_LINUX
+/* test_col_append_index_rollback's column: n rows of i * 3. */
+static ray_t* append_rollback_col(int64_t n) {
+    ray_t* v = ray_vec_new(RAY_I64, n);
+    if (!v || RAY_IS_ERR(v)) return v;
+    v->len = n;
+    for (int64_t i = 0; i < n; i++) ((int64_t*)ray_data(v))[i] = i * 3;
+    return v;
+}
+
+/* Child: append the zone index of n rows of i * 3 to `path`, whose payload
+ * is `payload` bytes, past a limit the pad fits and the region does not;
+ * 0 when the append fails. */
+int store_child_col_append_index_rollback(int argc, char** argv) {
+    if (argc != 3) return 2;
+    store_setup();
+    int64_t n = atoll(argv[1]);
+    ray_t* v = append_rollback_col(n);
+    if (!v || RAY_IS_ERR(v)) return 2;
+    ray_t* r = ray_index_attach_zone(&v);
+    if (!r || RAY_IS_ERR(r)) return 2;
+    const ray_index_t* ix = ray_index_payload(v->index);
+    if (!ix) return 2;
+    if (!store_child_fsize((rlim_t)atoll(argv[2]) + 40)) return 2;   /* pad fits, region doesn't */
+    return ray_col_append_index(argv[0], ix, n, RAY_I64) != RAY_OK ? 0 : 1;
+}
+#endif
+
 static test_result_t test_col_append_index_rollback(void) {
 #ifdef RAY_OS_LINUX
     int64_t n = 100000;
-    ray_t* v = ray_vec_new(RAY_I64, n);
+    ray_t* v = append_rollback_col(n);
     TEST_ASSERT_TRUE(v && !RAY_IS_ERR(v));
-    v->len = n;
-    for (int64_t i = 0; i < n; i++) ((int64_t*)ray_data(v))[i] = i * 3;
     char path[160];
     snprintf(path, sizeof(path), "/tmp/rayforce-append-rollback-%d", (int)getpid());
     TEST_ASSERT_EQ_I(ray_col_save(v, path), RAY_OK);
@@ -1544,17 +1610,13 @@ static test_result_t test_col_append_index_rollback(void) {
     const ray_index_t* ix = ray_index_payload(w->index);
     TEST_ASSERT_NOT_NULL(ix);
 
-    pid_t pid = fork(); TEST_ASSERT_TRUE(pid >= 0);
-    if (!pid) {
-        struct rlimit limit;
-        if (getrlimit(RLIMIT_FSIZE, &limit)) _exit(2);
-        limit.rlim_cur = (rlim_t)payload + 40;     /* pad fits, region doesn't */
-        if (signal(SIGXFSZ, SIG_IGN) == SIG_ERR || setrlimit(RLIMIT_FSIZE, &limit)) _exit(2);
-        _exit(ray_col_append_index(path, ix, n, RAY_I64) != RAY_OK ? 0 : 1);
+    {
+        char ns[32], ps[32];
+        snprintf(ns, sizeof ns, "%lld", (long long)n);
+        snprintf(ps, sizeof ps, "%lld", (long long)payload);
+        const char* args[] = { path, ns, ps, NULL };
+        TEST_ASSERT_EQ_I(test_child_run("store/col_append_index_rollback", args), 0);
     }
-    int status;
-    TEST_ASSERT_EQ_I(waitpid(pid, &status, 0), pid);
-    TEST_ASSERT_TRUE(WIFEXITED(status)); TEST_ASSERT_EQ_I(WEXITSTATUS(status), 0);
 
     TEST_ASSERT_EQ_I(stat(path, &st), 0);
     TEST_ASSERT_EQ_I((int64_t)st.st_size, (int64_t)payload);
@@ -1830,6 +1892,117 @@ static test_result_t test_dict_acc_high_cardinality(void) {
     PASS();
 }
 
+/* A spilling accumulator (#1182) holds one window of codes, never the
+ * column's: its region, written from the spill file, carries the codes
+ * and first-occurrence rows ray_index_dict_compute makes, and the file
+ * goes with the accumulator. */
+static test_result_t test_dict_acc_spill(void) {
+    int64_t n = 200000;
+    ray_t* v = dict_test_col(n, 3000, false);
+    TEST_ASSERT_NOT_NULL(v);
+    char spill[256], got_path[256];
+    snprintf(spill, sizeof spill, "%s", ray_test_tmp("/tmp/dict_spill.codes"));
+    snprintf(got_path, sizeof got_path, "%s", ray_test_tmp("/tmp/dict_spill.region"));
+    ray_dict_acc_t acc;
+    TEST_ASSERT_EQ_I(ray_dict_acc_init(&acc), RAY_OK);
+    TEST_ASSERT_EQ_I(ray_dict_acc_spill(&acc, spill), RAY_OK);
+    for (int64_t off = 0; off < n; off += 90000) {
+        int64_t cnt = n - off < 90000 ? n - off : 90000;
+        ray_t* s = ray_vec_new(RAY_STR, cnt);
+        for (int64_t i = 0; i < cnt; i++) {
+            size_t len; const char* p = ray_str_vec_get(v, off + i, &len);
+            s = ray_str_vec_append(s, p, len);
+        }
+        TEST_ASSERT_EQ_I(ray_dict_acc_add(&acc, s), RAY_OK);
+        ray_release(s);
+        TEST_ASSERT_TRUE(acc.cap_rows <= RAY_DICT_SPILL_ROWS);
+    }
+    TEST_ASSERT_EQ_I(acc.n_rows, n);
+    FILE* f = fopen(got_path, "wb+");
+    TEST_ASSERT_NOT_NULL(f);
+    TEST_ASSERT_EQ_I(ray_dict_acc_write_region(f, &acc, n), RAY_OK);
+    TEST_ASSERT_EQ_I(fflush(f), 0);
+    long got_sz = ftell(f);
+    ray_t* want = ray_index_dict_compute(v);
+    TEST_ASSERT_TRUE(want && !RAY_IS_ERR(want));
+    const ray_index_t* w = ray_index_payload(want);
+    TEST_ASSERT_EQ_I(got_sz, ray_index_inline_size(w));
+    uint8_t* got = ray_alloc_raw((size_t)got_sz);
+    TEST_ASSERT_NOT_NULL(got);
+    rewind(f);
+    TEST_ASSERT_EQ_I((long)fread(got, 1, (size_t)got_sz, f), got_sz);
+    fclose(f);
+    /* the region maps to the same dictionary */
+    ray_t* m = ray_index_inline_map(got, got_sz);
+    TEST_ASSERT_NOT_NULL(m);
+    const ray_index_t* x = ray_index_payload(m);
+    TEST_ASSERT_EQ_I(x->kind, RAY_IDX_DICT);
+    TEST_ASSERT_EQ_I(x->u.dict.n_distinct, w->u.dict.n_distinct);
+    TEST_ASSERT_EQ_I(x->u.dict.codes->len, n);
+    TEST_ASSERT_EQ_I(memcmp(ray_data(x->u.dict.codes), ray_data(w->u.dict.codes), (size_t)n * 4), 0);
+    TEST_ASSERT_EQ_I(memcmp(ray_data(x->u.dict.first_occ), ray_data(w->u.dict.first_occ),
+                            (size_t)w->u.dict.n_distinct * 4), 0);
+    ray_free_raw(got);
+    ray_release(want);
+    ray_dict_acc_free(&acc);
+    TEST_ASSERT_EQ_I(access(spill, F_OK), -1);   /* the spill file went with it */
+    remove(got_path);
+    ray_release(v);
+    PASS();
+}
+
+/* .db.splayed.append (#1182): a durable append syncs the link sidecar it
+ * copies into the new generation (a bulk one does not); and when the
+ * directory sync after the .current rename fails, the call reports that
+ * the rows were published, which they are, so a caller does not append
+ * them again blindly. */
+static ray_t* append_eval(const char* q) { return ray_eval_str(ray_test_tmp(q)); }
+static ray_runtime_t* g_append_rt;
+static void append_setup(void) { g_append_rt = ray_runtime_create(0, NULL); }
+static void append_teardown(void) {
+    ray_splay_test_fail_publish_sync(false);
+    (void)ray_test_rm_rf(ray_test_tmp("/tmp/rf_append_dur"));
+    ray_runtime_destroy(g_append_rt);
+}
+static test_result_t test_splay_append_durable(void) {
+    ray_t* r = append_eval("(do (.sys.exec \"rm -rf /tmp/rf_append_dur\") (set custs (table [name] (list ['a 'b 'c]))) "
+                           "(.db.splayed.set \"/tmp/rf_append_dur/o\" (table [c v] (list (.col.link 'custs [0 1]) [10 20]))))");
+    TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r)); ray_release(r);
+    int64_t s0 = ray_splay_test_link_syncs();
+    r = append_eval("(.db.splayed.append \"/tmp/rf_append_dur/o\" (table [c v] (list [2] [30])) {durable: false})");
+    TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r)); ray_release(r);
+    TEST_ASSERT_EQ_I(ray_splay_test_link_syncs(), s0);
+    r = append_eval("(.db.splayed.append \"/tmp/rf_append_dur/o\" (table [c v] (list [0] [40])))");
+    TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r)); ray_release(r);
+    TEST_ASSERT_EQ_I(ray_splay_test_link_syncs(), s0 + 1);
+
+    /* the sync after the commit point fails: io, naming the publication */
+    ray_splay_test_fail_publish_sync(true);
+    r = append_eval("(.db.splayed.append \"/tmp/rf_append_dur/o\" (table [c v] (list [1] [50])))");
+    ray_splay_test_fail_publish_sync(false);
+    TEST_ASSERT_TRUE(r && RAY_IS_ERR(r));
+    TEST_ASSERT_STR_EQ(ray_err_code(r), "io");
+    TEST_ASSERT_TRUE(ray_err_msg(r) && strstr(ray_err_msg(r), "were published"));
+    ray_error_free(r);
+    r = append_eval("(count (.db.splayed.get \"/tmp/rf_append_dur/o\"))");
+    TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r));
+    TEST_ASSERT_EQ_I(r->i64, 5);
+    ray_release(r);
+    /* a failure before the commit point publishes nothing and says nothing of it */
+    ray_splay_test_fail_publish_sync(true);
+    r = append_eval("(.db.splayed.append \"/tmp/rf_append_dur/o\" (table [c v] (list [1.5] [60])))");
+    ray_splay_test_fail_publish_sync(false);
+    TEST_ASSERT_TRUE(r && RAY_IS_ERR(r));
+    TEST_ASSERT_STR_EQ(ray_err_code(r), "type");
+    ray_error_free(r);
+    r = append_eval("(count (.db.splayed.get \"/tmp/rf_append_dur/o\"))");
+    TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r));
+    TEST_ASSERT_EQ_I(r->i64, 5);
+    ray_release(r);
+    ray_test_rm_rf(ray_test_tmp("/tmp/rf_append_dur"));
+    PASS();
+}
+
 /* Stream a 200000-row I64 column in 70000-row slices; the file carries the
  * zone and loads with it. Values are clustered so no hash is wanted. */
 static test_result_t test_stream_inline_zone(void) {
@@ -2059,7 +2232,10 @@ static test_result_t test_stream_sym_chunks(void) {
 }
 
 /* A rebuilt symbol file with the same byte count must not reuse the old
- * cached id-to-string mapping merely because its size did not change. */
+ * cached id-to-string mapping merely because its size did not change.
+ * Since #1497 the open reads the new file (another inode) into a fresh
+ * domain; the held one keeps the old strings, refuses to flush (the path
+ * holds another file), and is freed with its last holder. */
 static test_result_t test_sym_domain_same_size_replacement(void) {
 #if defined(RAY_OS_WINDOWS) || defined(RAY_OS_WASM)
     SKIP("file identity is unavailable on this platform");
@@ -2088,9 +2264,32 @@ static test_result_t test_sym_domain_same_size_replacement(void) {
     TEST_ASSERT_EQ_I(stat(replacement, &b), 0);
     TEST_ASSERT_EQ_I(a.st_size, b.st_size);
     TEST_ASSERT_EQ_I(rename(replacement, path), 0);
-    TEST_ASSERT_NULL(ray_sym_domain_open(path));
+    int64_t live0 = ray_sym_domain_test_replaced_live();
+    ray_sym_domain_t* now = ray_sym_domain_open(path);
+    TEST_ASSERT_EQ_I(ray_sym_domain_test_replaced_live(), live0 + 1);
+    TEST_ASSERT_NOT_NULL(now);
+    TEST_ASSERT_TRUE(now != old && now != fresh);
+    ray_t* s1 = ray_sym_domain_str(now, 1);
+    TEST_ASSERT_TRUE(s1 && ray_str_len(s1) == 2 && memcmp(ray_str_ptr(s1), "bb", 2) == 0);
+    s1 = ray_sym_domain_str(old, 1);
+    TEST_ASSERT_TRUE(s1 && ray_str_len(s1) == 2 && memcmp(ray_str_ptr(s1), "aa", 2) == 0);
+    /* the old domain takes a symbol in memory, and never writes it to the
+     * new file */
+    TEST_ASSERT_EQ_I(ray_sym_domain_intern(old, "cc", 2), 3);
+    TEST_ASSERT_EQ_I(ray_sym_domain_flush_append(old, false), RAY_ERR_CORRUPT);
+    TEST_ASSERT_EQ_I(ray_sym_domain_flush(old, false), RAY_ERR_CORRUPT);
+    TEST_ASSERT_EQ_I(stat(path, &a), 0);
+    TEST_ASSERT_EQ_I(a.st_size, b.st_size);
+    /* the cache holds the new domain only */
+    ray_sym_domain_t* again2 = ray_sym_domain_open(path);
+    TEST_ASSERT_TRUE(again2 == now);
+    ray_sym_domain_release(again2);
+    TEST_ASSERT_EQ_I(ray_sym_domain_find(now, "cc", 2), -1);
+    ray_sym_domain_release(now);
     ray_sym_domain_release(fresh);
-    ray_sym_domain_release(old);
+    TEST_ASSERT_EQ_I(ray_sym_domain_test_replaced_live(), live0 + 1);
+    ray_sym_domain_release(old);   /* the detached entry goes with its last holder */
+    TEST_ASSERT_EQ_I(ray_sym_domain_test_replaced_live(), live0);
     (void)ray_test_rm_rf(dir);
     PASS();
 #endif
@@ -2254,34 +2453,52 @@ static test_result_t test_stream_sym_lut_stale(void) {
 
 /* An index region that cannot be written (ENOSPC/EFBIG) is dropped: close
  * cuts the file back to the payload and publishes the column without the
- * index.  Everything runs in the forked child so no FILE* state is shared
- * with the parent; the child exits 0 only if close returned RAY_OK. */
+ * index.  Everything runs in a child process of its own (test_child_spawn)
+ * so no FILE* state is shared with the parent; the child exits 0 only if
+ * close returned RAY_OK. */
+#ifdef RAY_OS_LINUX
+/* test_stream_index_write_failure_drops_index's column: n rows of i * 3,
+ * clustered, no nulls. */
+static ray_t* stream_enospc_col(int64_t n) {
+    ray_t* v = zone_test_col(n, 0, 0);
+    if (!v) return NULL;
+    int64_t* d = (int64_t*)ray_data(v);
+    for (int64_t i = 0; i < n; i++) d[i] = i * 3;
+    v->attrs &= (uint8_t)~RAY_ATTR_HAS_NULLS;
+    return v;
+}
+
+/* Child: stream that column into `dir` with its index, and close it past a
+ * file limit the payload fits and the index region does not; 0 when the
+ * close says ok. */
+int store_child_stream_index_write_failure(int argc, char** argv) {
+    if (argc != 2) return 2;
+    store_setup();
+    int64_t n = atoll(argv[1]);
+    ray_t* v = stream_enospc_col(n);
+    if (!v) return 2;
+    ray_col_stream_t w;
+    if (ray_col_stream_open(&w, argv[0], ray_sym_intern("c", 1), RAY_I64, NULL, 0) != RAY_OK) return 2;
+    if (ray_col_stream_index_begin(&w, 0) != RAY_OK) return 2;
+    if (ray_col_stream_append(&w, v) != RAY_OK) return 2;
+    if (!store_child_fsize((rlim_t)(32 + n * 8 + 40))) return 2;
+    return ray_col_stream_close(&w, false) == RAY_OK ? 0 : 1;
+}
+#endif
+
 static test_result_t test_stream_index_write_failure_drops_index(void) {
 #ifdef RAY_OS_LINUX
     char dir[160]; snprintf(dir, sizeof(dir), "/tmp/rayforce-stream-enospc-%d", (int)getpid());
     TEST_ASSERT_EQ_I(ray_test_mkdir_p(dir), 0);
     int64_t n = 70000;
-    ray_t* v = zone_test_col(n, 0, 0);
+    ray_t* v = stream_enospc_col(n);
     TEST_ASSERT_NOT_NULL(v);
-    int64_t* d = (int64_t*)ray_data(v);
-    for (int64_t i = 0; i < n; i++) d[i] = i * 3;     /* clustered, no nulls */
-    v->attrs &= (uint8_t)~RAY_ATTR_HAS_NULLS;
     char path[200]; snprintf(path, sizeof(path), "%s/c", dir);
-    pid_t pid = fork(); TEST_ASSERT_TRUE(pid >= 0);
-    if (!pid) {
-        ray_col_stream_t w;
-        if (ray_col_stream_open(&w, dir, ray_sym_intern("c", 1), RAY_I64, NULL, 0) != RAY_OK) _exit(2);
-        if (ray_col_stream_index_begin(&w, 0) != RAY_OK) _exit(2);
-        if (ray_col_stream_append(&w, v) != RAY_OK) _exit(2);
-        struct rlimit limit;
-        if (getrlimit(RLIMIT_FSIZE, &limit)) _exit(2);
-        limit.rlim_cur = (rlim_t)(32 + n * 8 + 40);
-        if (signal(SIGXFSZ, SIG_IGN) == SIG_ERR || setrlimit(RLIMIT_FSIZE, &limit)) _exit(2);
-        _exit(ray_col_stream_close(&w, false) == RAY_OK ? 0 : 1);
+    {
+        char ns[32]; snprintf(ns, sizeof ns, "%lld", (long long)n);
+        const char* args[] = { dir, ns, NULL };
+        TEST_ASSERT_EQ_I(test_child_run("store/stream_index_write_failure", args), 0);
     }
-    int status;
-    TEST_ASSERT_EQ_I(waitpid(pid, &status, 0), pid);
-    TEST_ASSERT_TRUE(WIFEXITED(status)); TEST_ASSERT_EQ_I(WEXITSTATUS(status), 0);
     struct stat st;
     TEST_ASSERT_EQ_I(stat(path, &st), 0);
     TEST_ASSERT_EQ_I((int64_t)st.st_size, 32 + n * 8);
@@ -2557,7 +2774,7 @@ static test_result_t test_col_build_hash_index_bytes(void) {
                 /* row 2's key finds its group, row 2 among its rows */
                 int64_t key = ((int64_t*)ray_data(m))[2];
                 ray_idx_rows_t rows = { NULL, false }; int64_t gn = 0, hit = 0;
-                if (ray_index_hash_group(m, key, &rows, &gn) != 1) bad++;
+                if (ray_index_hash_group(m, key, &rows, &gn, NULL) != 1) bad++;
                 for (int64_t j = 0; j < gn; j++) hit += ray_idx_rows_at(rows, j) == 2;
                 if (hit != 1) bad++;
             }
@@ -2960,6 +3177,29 @@ static test_result_t test_splay_save_cancel_leaks(void) {
 #endif
 }
 
+#ifdef RAY_OS_LINUX
+/* Child: build `path`'s hash index in place with the injection that ends
+ * the process after the region is written and before the marker (exit 86
+ * from inside; 3 if it returns). */
+int store_child_hash_index_marker_last(int argc, char** argv) {
+    if (argc != 1) return 2;
+    store_setup();
+    if (setenv("RAY_HASH_INJECT", "premarker", 1)) return 2;
+    (void)store_hash_build(argv[0]);
+    return 3;                                      /* not reached: it ends inside */
+}
+
+/* Child: build `path`'s hash index in place past a file limit the pad of
+ * its `payload`-byte file fits and the region does not; 0 when the build
+ * says nyi (the caller builds in memory). */
+int store_child_hash_index_rollback(int argc, char** argv) {
+    if (argc != 2) return 2;
+    store_setup();
+    if (!store_child_fsize((rlim_t)atoll(argv[1]) + 40)) return 2;   /* the pad fits, the region doesn't */
+    return store_hash_build(argv[0]) == RAY_ERR_NYI ? 0 : 1;
+}
+#endif
+
 /* The marker goes on last: a process that ends with the whole region
  * written but before the marker (debug builds end it right there, in a
  * child) leaves a file that does not claim an index: it loads as the plain
@@ -2978,15 +3218,10 @@ static test_result_t test_col_build_hash_index_marker_last(void) {
     TEST_ASSERT_EQ_I(ray_col_save_bulk(v, r), RAY_OK);
     int64_t payload = store_file_size(p);
     TEST_ASSERT_EQ_I(store_hash_build(r), RAY_OK);
-    pid_t pid = fork(); TEST_ASSERT_TRUE(pid >= 0);
-    if (!pid) {
-        if (setenv("RAY_HASH_INJECT", "premarker", 1)) _exit(2);
-        (void)store_hash_build(p);
-        _exit(3);                                  /* not reached: it ends inside */
+    {
+        const char* args[] = { p, NULL };
+        TEST_ASSERT_EQ_I(test_child_run("store/hash_index_marker_last", args), 86);
     }
-    int status;
-    TEST_ASSERT_EQ_I(waitpid(pid, &status, 0), pid);
-    TEST_ASSERT_TRUE(WIFEXITED(status)); TEST_ASSERT_EQ_I(WEXITSTATUS(status), 86);
     /* the whole region is there, the header claims nothing */
     TEST_ASSERT_EQ_I(store_file_size(p), store_file_size(r));
     TEST_ASSERT_TRUE(store_file_size(p) > payload);
@@ -3026,17 +3261,11 @@ static test_result_t test_col_build_hash_index_rollback(void) {
     ray_t* v = store_hash_col(RAY_I64, n, 997, 0);
     TEST_ASSERT_EQ_I(ray_col_save_bulk(v, p), RAY_OK);
     int64_t payload = store_file_size(p);
-    pid_t pid = fork(); TEST_ASSERT_TRUE(pid >= 0);
-    if (!pid) {
-        struct rlimit limit;
-        if (getrlimit(RLIMIT_FSIZE, &limit)) _exit(2);
-        limit.rlim_cur = (rlim_t)payload + 40;     /* the pad fits, the region doesn't */
-        if (signal(SIGXFSZ, SIG_IGN) == SIG_ERR || setrlimit(RLIMIT_FSIZE, &limit)) _exit(2);
-        _exit(store_hash_build(p) == RAY_ERR_NYI ? 0 : 1);
+    {
+        char ps[32]; snprintf(ps, sizeof ps, "%lld", (long long)payload);
+        const char* args[] = { p, ps, NULL };
+        TEST_ASSERT_EQ_I(test_child_run("store/hash_index_rollback", args), 0);
     }
-    int status;
-    TEST_ASSERT_EQ_I(waitpid(pid, &status, 0), pid);
-    TEST_ASSERT_TRUE(WIFEXITED(status)); TEST_ASSERT_EQ_I(WEXITSTATUS(status), 0);
     TEST_ASSERT_EQ_I(store_file_size(p), payload);
     ray_t* back = ray_col_mmap(p);
     TEST_ASSERT_TRUE(back && !RAY_IS_ERR(back));
@@ -5104,6 +5333,20 @@ static test_result_t test_serde_de_error_paths(void) {
         TEST_ASSERT_NOT_NULL(r); TEST_ASSERT_TRUE(RAY_IS_ERR(r));
         ray_release(r); ray_release(w);
     }
+    /* Error record advertises message bytes that are not present. */
+    {
+        ray_t* e = ray_error("domain", "truncated diagnostic");
+        ray_t* w = ray_ser(e);
+        TEST_ASSERT_NOT_NULL(w); TEST_ASSERT_FALSE(RAY_IS_ERR(w));
+        ray_ipc_header_t* hdr = (ray_ipc_header_t*)ray_data(w);
+        hdr->size--;
+        w->len--;
+        ray_t* r = ray_de(w);
+        TEST_ASSERT_NOT_NULL(r); TEST_ASSERT_TRUE(RAY_IS_ERR(r));
+        TEST_ASSERT_STR_EQ(ray_err_code(r), "domain");
+        TEST_ASSERT_TRUE(ray_error_msg() && strstr(ray_error_msg(), "truncated message"));
+        ray_error_free(r); ray_release(w); ray_error_free(e);
+    }
     PASS();
 }
 
@@ -5252,12 +5495,39 @@ static test_result_t test_serde_builtin_name_roundtrip(void) {
 
 /* ---- serde coverage: ERROR object roundtrip ------------------------------ */
 
-static test_result_t test_serde_error_roundtrip(void) {
-    /* Build an error object and round-trip it through ser/de */
-    ray_t* e = ray_error("domain", NULL);
+/* An error raised between the size pass and the write pass changes the
+ * thread's last error message, but not the message an error record carries:
+ * that is the error's own, so both passes write the same text and length. */
+static test_result_t test_serde_error_msg_held(void) {
+    ray_t* e = ray_error("domain", "short");
     TEST_ASSERT_NOT_NULL(e); TEST_ASSERT_TRUE(RAY_IS_ERR(e));
 
-    /* ray_ser handles IS_ERR: writes 1+8 bytes */
+    int64_t size = ray_serde_size(e);
+    ray_t* later = ray_error("type", "a much longer message raised after the size pass");
+    uint8_t buf[512];
+    TEST_ASSERT_TRUE(size > 0 && size <= (int64_t)sizeof buf);
+    TEST_ASSERT_EQ_I(ray_serde_size(e), size);
+    int64_t wrote = ray_ser_raw(buf, e);
+    TEST_ASSERT_EQ_I(wrote, size);
+    int64_t len = wrote;
+    ray_t* back = ray_de_raw(buf, &len);
+    TEST_ASSERT_NOT_NULL(back); TEST_ASSERT_TRUE(RAY_IS_ERR(back));
+    TEST_ASSERT_EQ_I(len, 0);
+    TEST_ASSERT_STR_EQ(ray_err_msg(back), "short");
+    TEST_ASSERT_STR_EQ(ray_error_msg(), "short");
+    ray_error_free(back);
+
+    ray_error_free(later);
+    ray_error_free(e);
+    PASS();
+}
+
+static test_result_t test_serde_error_roundtrip(void) {
+    /* Build an error object and round-trip it through ser/de */
+    ray_t* e = ray_error("domain", "custom failure: the whole sentence");
+    TEST_ASSERT_NOT_NULL(e); TEST_ASSERT_TRUE(RAY_IS_ERR(e));
+
+    /* ray_ser handles IS_ERR: writes the code and diagnostic text. */
     ray_t* w = ray_ser(e);
     TEST_ASSERT_NOT_NULL(w); TEST_ASSERT_FALSE(RAY_IS_ERR(w));
 
@@ -5265,8 +5535,155 @@ static test_result_t test_serde_error_roundtrip(void) {
     TEST_ASSERT_NOT_NULL(b);
     /* The deserialized form is a RAY_ERROR object */
     TEST_ASSERT_TRUE(RAY_IS_ERR(b));
+    TEST_ASSERT_STR_EQ(ray_err_code(b), "domain");
+    TEST_ASSERT_STR_EQ(ray_error_msg(), "custom failure: the whole sentence");
 
-    ray_release(b); ray_release(w); ray_release(e);
+    ray_error_free(b); ray_release(w); ray_error_free(e);
+
+    /* A version-3 error record carried only its fixed eight-byte category.
+     * Existing persisted objects must still load after the v4 upgrade. */
+    e = ray_error("domain", "old message was not on the wire");
+    w = ray_ser(e);
+    TEST_ASSERT_NOT_NULL(w); TEST_ASSERT_FALSE(RAY_IS_ERR(w));
+    ray_ipc_header_t* hdr = (ray_ipc_header_t*)ray_data(w);
+    hdr->version = RAY_SERDE_WIRE_VERSION_MIN;
+    hdr->size = 1 + 8;
+    w->len = (int64_t)sizeof(*hdr) + hdr->size;
+    b = ray_de(w);
+    TEST_ASSERT_NOT_NULL(b); TEST_ASSERT_TRUE(RAY_IS_ERR(b));
+    TEST_ASSERT_STR_EQ(ray_err_code(b), "domain");
+    TEST_ASSERT_NULL(ray_error_msg());
+    ray_error_free(b); ray_release(w); ray_error_free(e);
+    PASS();
+}
+
+/* ---- serde coverage: each error carries its own message (#1214) --------- */
+
+/* ser/de: every record of a list of errors carries its own error's message,
+ * and decoding the list (which stops at its first error cell and answers
+ * with it) gives back the first error with the first message. */
+static test_result_t test_serde_error_list_own_messages(void) {
+    ray_t* l = err_list_new();
+    TEST_ASSERT_NOT_NULL(l); TEST_ASSERT_FALSE(RAY_IS_ERR(l));
+    for (int i = 0; i < 3; i++)
+        TEST_ASSERT_STR_EQ(ray_err_msg(((ray_t**)ray_data(l))[i]), ERR_LIST[i][1]);
+
+    ray_t* w = ray_ser(l);
+    TEST_ASSERT_NOT_NULL(w); TEST_ASSERT_FALSE(RAY_IS_ERR(w));
+    const uint8_t* p = (const uint8_t*)ray_data(w) + sizeof(ray_ipc_header_t);
+    int64_t n = w->len - (int64_t)sizeof(ray_ipc_header_t);
+    int bad = err_list_check(p, n);
+    TEST_ASSERT_FMT(bad == -1, "error record %d of the serialized list is not its own", bad);
+    TEST_ASSERT_EQ_I(ray_serde_size(l), n);
+
+    ray_t* b = ray_de(w);
+    TEST_ASSERT_NOT_NULL(b); TEST_ASSERT_TRUE(RAY_IS_ERR(b));
+    TEST_ASSERT_STR_EQ(ray_err_code(b), "type");
+    TEST_ASSERT_STR_EQ(ray_err_msg(b), ERR_LIST[0][1]);
+    TEST_ASSERT_STR_EQ(ray_error_msg(), ERR_LIST[0][1]);
+    ray_error_free(b);
+    ray_release(w);
+
+    /* An error made before another keeps its own message, and serializes it. */
+    ray_t* a = ray_error("io", "kept: %d", 1);
+    ray_t* later = ray_error("nyi", "raised later");
+    TEST_ASSERT_STR_EQ(ray_err_msg(a), "kept: 1");
+    TEST_ASSERT_STR_EQ(ray_error_msg(), "raised later");
+    w = ray_ser(a);
+    TEST_ASSERT_NOT_NULL(w); TEST_ASSERT_FALSE(RAY_IS_ERR(w));
+    b = ray_de(w);
+    TEST_ASSERT_TRUE(RAY_IS_ERR(b));
+    TEST_ASSERT_STR_EQ(ray_err_msg(b), "kept: 1");
+    ray_error_free(b); ray_release(w);
+    ray_error_free(later); ray_error_free(a);
+
+    /* No message: NULL, and an empty message on the wire. */
+    a = ray_error("type", NULL);
+    TEST_ASSERT_NULL(ray_err_msg(a));
+    TEST_ASSERT_EQ_I(ray_serde_size(a), 1 + 8 + 1);
+    ray_error_free(a);
+    TEST_ASSERT_NULL(ray_err_msg(RAY_OOM_OBJ));
+    TEST_ASSERT_NULL(ray_err_msg(NULL));
+
+    err_list_free(l);
+    PASS();
+}
+
+/* Journal: .log.write frames the list into the log, and every error record
+ * of the frame carries its own message. */
+static test_result_t test_journal_error_list_own_messages(void) {
+    ray_runtime_t* rt = ray_runtime_create(0, NULL);
+    TEST_ASSERT_NOT_NULL(rt);
+    char base[128], path[160];
+    snprintf(base, sizeof base, "%s/jrn_err_list", ray_test_tmp_root());
+    snprintf(path, sizeof path, "%s.log", base);
+    unlink(path);
+    ray_err_t opened = ray_journal_open(base, RAY_JOURNAL_SYNC);
+    ray_t* l = err_list_new();
+    ray_t* r = opened == RAY_OK ? ray_log_write_fn(l) : NULL;
+    bool wrote = r && !RAY_IS_ERR(r);
+    if (r && RAY_IS_ERR(r)) ray_error_free(r); else if (r) ray_release(r);
+    err_list_free(l);
+    ray_journal_close();
+
+    uint8_t buf[512];
+    int64_t n = 0;
+    FILE* f = fopen(path, "rb");
+    if (f) { n = (int64_t)fread(buf, 1, sizeof buf, f); fclose(f); }
+    unlink(path);
+    snprintf(path, sizeof path, "%s.lk", base);
+    unlink(path);
+    ray_runtime_destroy(rt);
+
+    TEST_ASSERT_EQ_I(opened, RAY_OK);
+    TEST_ASSERT_TRUE(wrote);
+    /* A new log starts with its 16-byte generation preamble ("RAYJLG1"). */
+    int64_t at = (n >= 16 && memcmp(buf, "RAYJLG1", 8) == 0) ? 16 : 0;
+    at += (int64_t)sizeof(ray_ipc_header_t);
+    TEST_ASSERT_TRUE(n > at);
+    int bad = err_list_check(buf + at, n - at);
+    TEST_ASSERT_FMT(bad == -1, "error record %d of the journal frame is not its own", bad);
+    PASS();
+}
+
+/* Errors raised on worker threads keep their own message on the thread that
+ * reads them, and free there (blocks of the workers' heaps). */
+#define WORKER_ERRS 16
+typedef struct { ray_t* err[WORKER_ERRS]; } worker_errs_t;
+static void worker_errs_task(void* ctx, uint32_t worker_id, int64_t start, int64_t end) {
+    worker_errs_t* w = (worker_errs_t*)ctx;
+    for (int64_t i = start; i < end; i++)
+        w->err[i] = ray_error(i % 2 ? "domain" : "type", "task %lld on worker %u",
+                              (long long)i, worker_id);
+}
+static test_result_t test_worker_error_own_messages(void) {
+    ray_runtime_t* rt = ray_runtime_create(0, NULL);
+    TEST_ASSERT_NOT_NULL(rt);
+    worker_errs_t w;
+    memset(&w, 0, sizeof w);
+    ray_pool_dispatch_n(ray_pool_get(), worker_errs_task, &w, WORKER_ERRS);
+    ray_t* mine = ray_error("io", "raised on the reading thread");
+    int bad = -1;
+    char got[128] = "";
+    for (int i = 0; i < WORKER_ERRS && bad < 0; i++) {
+        ray_t* e = w.err[i];
+        if (!e || !RAY_IS_ERR(e) || e == RAY_OOM_OBJ) { bad = i; break; }
+        char want[32];
+        snprintf(want, sizeof want, "task %d on worker ", i);
+        /* Serialized on this thread, the record carries the worker's text. */
+        ray_t* s = ray_ser(e);
+        ray_t* b = (s && !RAY_IS_ERR(s)) ? ray_de(s) : NULL;
+        const char* m = b && RAY_IS_ERR(b) ? ray_err_msg(b) : NULL;
+        snprintf(got, sizeof got, "%s", m ? m : "(null)");
+        if (!m || strncmp(m, want, strlen(want)) != 0 ||
+            !ray_err_msg(e) || strcmp(ray_err_msg(e), m) != 0) bad = i;
+        if (b) ray_error_free(b);
+        if (s && !RAY_IS_ERR(s)) ray_release(s);
+    }
+    for (int i = 0; i < WORKER_ERRS; i++) ray_error_free(w.err[i]);
+    ray_error_free(mine);
+    ray_runtime_destroy(rt);
+    TEST_ASSERT_FMT(bad < 0, "worker error %d reads \"%s\"", bad, got);
     PASS();
 }
 
@@ -5362,7 +5779,7 @@ static test_result_t test_serde_f32_atom_and_edge_cases(void) {
          * object with type==RAY_ERROR. Directly test via ray_ser which calls
          * serde_size internally. */
         int64_t sz = ray_serde_size(e);
-        TEST_ASSERT_EQ_I(sz, 1 + 8);
+        TEST_ASSERT_EQ_I(sz, 1 + 8 + 1);
         ray_release(e);
     }
     /* safe_strlen: trigger the no-null path (line 77) by crafting a raw
@@ -6457,19 +6874,19 @@ static test_result_t test_ipc_handshake_version_mismatch(void) {
     uint8_t bad_hs[2] = { (uint8_t)(RAY_SERDE_WIRE_VERSION + 1), 0x00 };
     TEST_ASSERT(((int)ray_sock_send(s, bad_hs, 2)) >= (0), "(int)ray_sock_send(s, bad_hs, 2) >= 0");
 
-    /* Server should refuse — EOF on recv indicates the connection was
-     * closed before any payload bytes reached us.  If the check is
-     * missing, the server would write its own handshake response here
-     * and the test would observe 2 bytes instead. */
-    uint8_t resp[2] = { 0xff, 0xff };
+    /* Server should refuse: it replies with its own version byte, so the
+     * client can report the mismatch, then closes before any framed
+     * payload.  Read until EOF; exactly those two bytes must arrive. */
+    uint8_t resp[8] = { 0xff, 0xff };
     int64_t got = 0;
-    /* Give the server thread a small number of polling cycles to react. */
-    for (int attempt = 0; attempt < 100 && got < 2; attempt++) {
-        int64_t n = ray_sock_recv(s, resp + got, (size_t)(2 - got));
+    for (int attempt = 0; attempt < 100 && got < (int64_t)sizeof(resp); attempt++) {
+        int64_t n = ray_sock_recv(s, resp + got, sizeof(resp) - (size_t)got);
         if (n <= 0) break;
         got += n;
     }
-    TEST_ASSERT(((int)got) < (2), "(int)got < 2");  /* never got a full response */
+    TEST_ASSERT_EQ_I(got, 2);
+    TEST_ASSERT_EQ_I(resp[0], RAY_SERDE_WIRE_VERSION);
+    TEST_ASSERT_EQ_I(resp[1], 0x00);
     ray_sock_close(s);
 
     /* A subsequent well-behaved client must still succeed, proving the
@@ -7155,7 +7572,8 @@ static test_result_t test_stream_str_hash_persisted(void) {
 /* A second ray_read_parted of the same root returns the very same segment
  * vectors for partitions whose files did not change, loads a replaced
  * partition afresh, and ray_parted_cache_clear forgets everything. */
-#define TMP_PARTED_ROOT "/tmp/rayforce_test_parted_remount"
+#define TMP_PARTED_ROOT_LIT "/tmp/rayforce_test_parted_remount"
+#define TMP_PARTED_ROOT ray_test_tmp(TMP_PARTED_ROOT_LIT)   /* per-process root: -j workers never share it */
 static ray_t* parted_remount_part(int64_t base) {
     int64_t raw[3] = { base, base + 1, base + 2 };
     ray_t* v = ray_vec_from_raw(RAY_I64, raw, 3);
@@ -7166,12 +7584,12 @@ static ray_t* parted_remount_part(int64_t base) {
 }
 static test_result_t test_parted_remount_reuse(void) {
     (void)ray_test_rm_rf(TMP_PARTED_ROOT);
-    TEST_ASSERT_EQ_I(ray_test_mkdir_p(TMP_PARTED_ROOT "/2024.01.01"), 0);
-    TEST_ASSERT_EQ_I(ray_test_mkdir_p(TMP_PARTED_ROOT "/2024.01.02"), 0);
+    TEST_ASSERT_EQ_I(ray_test_mkdir_p(ray_test_tmp(TMP_PARTED_ROOT_LIT "/2024.01.01")), 0);
+    TEST_ASSERT_EQ_I(ray_test_mkdir_p(ray_test_tmp(TMP_PARTED_ROOT_LIT "/2024.01.02")), 0);
     ray_t* a = parted_remount_part(10);
     ray_t* b = parted_remount_part(20);
-    TEST_ASSERT_EQ_I(ray_splay_save(a, TMP_PARTED_ROOT "/2024.01.01/t", NULL), RAY_OK);
-    TEST_ASSERT_EQ_I(ray_splay_save(b, TMP_PARTED_ROOT "/2024.01.02/t", NULL), RAY_OK);
+    TEST_ASSERT_EQ_I(ray_splay_save(a, ray_test_tmp(TMP_PARTED_ROOT_LIT "/2024.01.01/t"), NULL), RAY_OK);
+    TEST_ASSERT_EQ_I(ray_splay_save(b, ray_test_tmp(TMP_PARTED_ROOT_LIT "/2024.01.02/t"), NULL), RAY_OK);
 
     ray_t* m1 = ray_read_parted(TMP_PARTED_ROOT, "t");
     TEST_ASSERT_TRUE(m1 && !RAY_IS_ERR(m1));
@@ -7186,7 +7604,7 @@ static test_result_t test_parted_remount_reuse(void) {
 
     /* Replace the second partition: a fresh vector there, the first kept. */
     ray_t* c = parted_remount_part(30);
-    TEST_ASSERT_EQ_I(ray_splay_save(c, TMP_PARTED_ROOT "/2024.01.02/t", NULL), RAY_OK);
+    TEST_ASSERT_EQ_I(ray_splay_save(c, ray_test_tmp(TMP_PARTED_ROOT_LIT "/2024.01.02/t"), NULL), RAY_OK);
     ray_t* m3 = ray_read_parted(TMP_PARTED_ROOT, "t");
     TEST_ASSERT_TRUE(m3 && !RAY_IS_ERR(m3));
     ray_t** s3 = (ray_t**)ray_data(ray_table_get_col_idx(m3, 1));
@@ -7243,7 +7661,7 @@ static test_result_t test_parted_cache_gc(void) {
     memset(ray_data(nums), 0, 16384 * sizeof(int64_t));
     src = ray_table_add_col(src, ray_sym_intern("n", 1), nums);
     ray_release(nums);
-    TEST_ASSERT_EQ_I(ray_splay_save(src, TMP_PARTED_ROOT "/1/t", NULL), RAY_OK);
+    TEST_ASSERT_EQ_I(ray_splay_save(src, ray_test_tmp(TMP_PARTED_ROOT_LIT "/1/t"), NULL), RAY_OK);
     ray_mem_stats_t before, mounted, after;
     ray_mem_stats(&before);
     ray_t* view = ray_read_parted(TMP_PARTED_ROOT, "t");
@@ -7285,8 +7703,8 @@ static test_result_t parted_rebuilt_symbols(bool collect) {
     for (int i = 0; i < 3; i++) {
         (void)ray_test_rm_rf(TMP_PARTED_ROOT);
         ray_t* src = parted_symbol_part(values[i]);
-        TEST_ASSERT_EQ_I(ray_splay_save(src, TMP_PARTED_ROOT "/1/t",
-                                        TMP_PARTED_ROOT "/.sym"), RAY_OK);
+        TEST_ASSERT_EQ_I(ray_splay_save(src, ray_test_tmp(TMP_PARTED_ROOT_LIT "/1/t"),
+                                        ray_test_tmp(TMP_PARTED_ROOT_LIT "/.sym")), RAY_OK);
         ray_release(src);
         ray_t* view = ray_read_parted(TMP_PARTED_ROOT, "t");
         TEST_ASSERT_TRUE(view && !RAY_IS_ERR(view));
@@ -7314,20 +7732,20 @@ static test_result_t test_parted_rebuilt_write_without_gc(void) {
  * reader. Both parted and splayed reads must discard unused cached domains. */
 static test_result_t parted_rebuilt_read_without_gc(bool parted) {
     (void)ray_test_rm_rf(TMP_PARTED_ROOT);
-    (void)ray_test_rm_rf(TMP_PARTED_ROOT "_next");
+    (void)ray_test_rm_rf(ray_test_tmp(TMP_PARTED_ROOT_LIT "_next"));
     ray_t* a = parted_symbol_part("aa");
     ray_t* b = parted_symbol_part("xx");
-    TEST_ASSERT_EQ_I(ray_splay_save(a, TMP_PARTED_ROOT "/1/t",
-                                    TMP_PARTED_ROOT "/.sym"), RAY_OK);
-    TEST_ASSERT_EQ_I(ray_splay_save(b, TMP_PARTED_ROOT "_next/1/t",
-                                    TMP_PARTED_ROOT "_next/.sym"), RAY_OK);
+    TEST_ASSERT_EQ_I(ray_splay_save(a, ray_test_tmp(TMP_PARTED_ROOT_LIT "/1/t"),
+                                    ray_test_tmp(TMP_PARTED_ROOT_LIT "/.sym")), RAY_OK);
+    TEST_ASSERT_EQ_I(ray_splay_save(b, ray_test_tmp(TMP_PARTED_ROOT_LIT "_next/1/t"),
+                                    ray_test_tmp(TMP_PARTED_ROOT_LIT "_next/.sym")), RAY_OK);
     ray_t* old = ray_read_parted(TMP_PARTED_ROOT, "t");
     TEST_ASSERT_TRUE(old && !RAY_IS_ERR(old));
     ray_release(old);
     (void)ray_test_rm_rf(TMP_PARTED_ROOT);
-    TEST_ASSERT_EQ_I(rename(TMP_PARTED_ROOT "_next", TMP_PARTED_ROOT), 0);
+    TEST_ASSERT_EQ_I(rename(ray_test_tmp(TMP_PARTED_ROOT_LIT "_next"), TMP_PARTED_ROOT), 0);
     ray_t* fresh = parted ? ray_read_parted(TMP_PARTED_ROOT, "t")
-                          : ray_read_splayed(TMP_PARTED_ROOT "/1/t", TMP_PARTED_ROOT "/.sym");
+                          : ray_read_splayed(ray_test_tmp(TMP_PARTED_ROOT_LIT "/1/t"), ray_test_tmp(TMP_PARTED_ROOT_LIT "/.sym"));
     TEST_ASSERT_TRUE(fresh && !RAY_IS_ERR(fresh));
     ray_t* seg = ray_table_get_col_idx(fresh, parted ? 1 : 0);
     if (parted) seg = ((ray_t**)ray_data(seg))[0];
@@ -7352,20 +7770,20 @@ static test_result_t test_parted_rebuilt_splayed_without_gc(void) {
 /* Opening an unrelated domain must preserve partitions held by a live view. */
 static test_result_t test_parted_live_domain_open(void) {
     (void)ray_test_rm_rf(TMP_PARTED_ROOT);
-    (void)ray_test_rm_rf(TMP_PARTED_ROOT "_next");
+    (void)ray_test_rm_rf(ray_test_tmp(TMP_PARTED_ROOT_LIT "_next"));
     ray_t* a = parted_symbol_part("aa");
     ray_t* b = parted_symbol_part("xx");
-    TEST_ASSERT_EQ_I(ray_splay_save(a, TMP_PARTED_ROOT "/1/t",
-                                    TMP_PARTED_ROOT "/.sym"), RAY_OK);
-    TEST_ASSERT_EQ_I(ray_splay_save(b, TMP_PARTED_ROOT "_next/1/t",
-                                    TMP_PARTED_ROOT "_next/.sym"), RAY_OK);
+    TEST_ASSERT_EQ_I(ray_splay_save(a, ray_test_tmp(TMP_PARTED_ROOT_LIT "/1/t"),
+                                    ray_test_tmp(TMP_PARTED_ROOT_LIT "/.sym")), RAY_OK);
+    TEST_ASSERT_EQ_I(ray_splay_save(b, ray_test_tmp(TMP_PARTED_ROOT_LIT "_next/1/t"),
+                                    ray_test_tmp(TMP_PARTED_ROOT_LIT "_next/.sym")), RAY_OK);
     ray_t* view = ray_read_parted(TMP_PARTED_ROOT, "t");
     TEST_ASSERT_TRUE(view && !RAY_IS_ERR(view));
     ray_t* seg = ((ray_t**)ray_data(ray_table_get_col_idx(view, 1)))[0];
     TEST_ASSERT_EQ_I(ray_atomic_load(&seg->rc), 2);
 
-    ray_t* other = ray_read_splayed(TMP_PARTED_ROOT "_next/1/t",
-                                    TMP_PARTED_ROOT "_next/.sym");
+    ray_t* other = ray_read_splayed(ray_test_tmp(TMP_PARTED_ROOT_LIT "_next/1/t"),
+                                    ray_test_tmp(TMP_PARTED_ROOT_LIT "_next/.sym"));
     TEST_ASSERT_TRUE(other && !RAY_IS_ERR(other));
     TEST_ASSERT_EQ_I(ray_atomic_load(&seg->rc), 2);
     ray_t* remount = ray_read_parted(TMP_PARTED_ROOT, "t");
@@ -7380,19 +7798,19 @@ static test_result_t test_parted_live_domain_open(void) {
     ray_release(a); ray_release(b);
     ray_parted_cache_clear();
     (void)ray_test_rm_rf(TMP_PARTED_ROOT);
-    (void)ray_test_rm_rf(TMP_PARTED_ROOT "_next");
+    (void)ray_test_rm_rf(ray_test_tmp(TMP_PARTED_ROOT_LIT "_next"));
     PASS();
 }
 
 static test_result_t test_parted_missing_symfile(void) {
     (void)ray_test_rm_rf(TMP_PARTED_ROOT);
     ray_t* src = parted_symbol_part("aa");
-    TEST_ASSERT_EQ_I(ray_splay_save(src, TMP_PARTED_ROOT "/1/t",
-                                    TMP_PARTED_ROOT "/.sym"), RAY_OK);
+    TEST_ASSERT_EQ_I(ray_splay_save(src, ray_test_tmp(TMP_PARTED_ROOT_LIT "/1/t"),
+                                    ray_test_tmp(TMP_PARTED_ROOT_LIT "/.sym")), RAY_OK);
     ray_release(src);
     ray_t* view = ray_read_parted(TMP_PARTED_ROOT, "t");
     TEST_ASSERT_TRUE(view && !RAY_IS_ERR(view));
-    TEST_ASSERT_EQ_I(unlink(TMP_PARTED_ROOT "/.sym"), 0);
+    TEST_ASSERT_EQ_I(unlink(ray_test_tmp(TMP_PARTED_ROOT_LIT "/.sym")), 0);
     ray_t* missing = ray_read_parted(TMP_PARTED_ROOT, "t");
     TEST_ASSERT_ERR_CODE_MSG(missing, "sym", "no symfile resolved");
     ray_error_free(missing);
@@ -7407,8 +7825,8 @@ static test_result_t test_parted_missing_symfile(void) {
 static test_result_t test_parted_symfile_name_in_error(void) {
     (void)ray_test_rm_rf(TMP_PARTED_ROOT);
     ray_t* src = parted_symbol_part("aa");
-    TEST_ASSERT_EQ_I(ray_splay_save(src, TMP_PARTED_ROOT "/1/t",
-                                    TMP_PARTED_ROOT "/sym"), RAY_OK);
+    TEST_ASSERT_EQ_I(ray_splay_save(src, ray_test_tmp(TMP_PARTED_ROOT_LIT "/1/t"),
+                                    ray_test_tmp(TMP_PARTED_ROOT_LIT "/sym")), RAY_OK);
     ray_release(src);
     ray_t* view = ray_read_parted(TMP_PARTED_ROOT, "t");
     TEST_ASSERT_ERR_CODE_MSG(view, "sym", "<dir>/.sym");
@@ -7433,11 +7851,11 @@ static test_result_t test_parted_restored_mtime(void) {
     ray_t* src = ray_table_new(1);
     src = ray_table_add_col(src, ray_sym_intern("v", 1), items);
     ray_release(items);
-    TEST_ASSERT_EQ_I(ray_splay_save(src, TMP_PARTED_ROOT "/1/t", NULL), RAY_OK);
+    TEST_ASSERT_EQ_I(ray_splay_save(src, ray_test_tmp(TMP_PARTED_ROOT_LIT "/1/t"), NULL), RAY_OK);
     ray_t* m1 = ray_read_parted(TMP_PARTED_ROOT, "t");
     TEST_ASSERT_TRUE(m1 && !RAY_IS_ERR(m1));
     ray_t* s1 = ((ray_t**)ray_data(ray_table_get_col_idx(m1, 1)))[0];
-    const char* path = TMP_PARTED_ROOT "/1/t/v";
+    const char* path = ray_test_tmp(TMP_PARTED_ROOT_LIT "/1/t/v");
     struct stat st;
     TEST_ASSERT_EQ_I(stat(path, &st), 0);
     struct timespec times[2];
@@ -7481,17 +7899,17 @@ static test_result_t test_parted_generation_and_sweep(void) {
     (void)ray_test_rm_rf(TMP_PARTED_ROOT);
     ray_t* a = parted_remount_part(10);
     ray_t* b = parted_remount_part(20);
-    TEST_ASSERT_EQ_I(ray_splay_save_mode(a, TMP_PARTED_ROOT "/1/t", NULL, RAY_COMPRESS_OFF), RAY_OK);
-    TEST_ASSERT_EQ_I(ray_splay_save_mode(b, TMP_PARTED_ROOT "/2/t", NULL, RAY_COMPRESS_OFF), RAY_OK);
+    TEST_ASSERT_EQ_I(ray_splay_save_mode(a, ray_test_tmp(TMP_PARTED_ROOT_LIT "/1/t"), NULL, RAY_COMPRESS_OFF), RAY_OK);
+    TEST_ASSERT_EQ_I(ray_splay_save_mode(b, ray_test_tmp(TMP_PARTED_ROOT_LIT "/2/t"), NULL, RAY_COMPRESS_OFF), RAY_OK);
     ray_t* m1 = ray_read_parted(TMP_PARTED_ROOT, "t");
     TEST_ASSERT_TRUE(m1 && !RAY_IS_ERR(m1));
     ray_t** s1 = (ray_t**)ray_data(ray_table_get_col_idx(m1, 1));
-    TEST_ASSERT_EQ_I(ray_splay_save_mode(b, TMP_PARTED_ROOT "/1/t/.generations/g-1", NULL, RAY_COMPRESS_OFF), RAY_OK);
-    FILE* f = fopen(TMP_PARTED_ROOT "/1/t/.current", "wb");
+    TEST_ASSERT_EQ_I(ray_splay_save_mode(b, ray_test_tmp(TMP_PARTED_ROOT_LIT "/1/t/.generations/g-1"), NULL, RAY_COMPRESS_OFF), RAY_OK);
+    FILE* f = fopen(ray_test_tmp(TMP_PARTED_ROOT_LIT "/1/t/.current"), "wb");
     TEST_ASSERT_NOT_NULL(f);
     TEST_ASSERT_TRUE(fputs(".generations/g-1\n", f) >= 0);
     TEST_ASSERT_EQ_I(fclose(f), 0);
-    (void)ray_test_rm_rf(TMP_PARTED_ROOT "/2");
+    (void)ray_test_rm_rf(ray_test_tmp(TMP_PARTED_ROOT_LIT "/2"));
     ray_t* m2 = ray_read_parted(TMP_PARTED_ROOT, "t");
     TEST_ASSERT_TRUE(m2 && !RAY_IS_ERR(m2));
     ray_t* s2 = ((ray_t**)ray_data(ray_table_get_col_idx(m2, 1)))[0];
@@ -7634,7 +8052,7 @@ static test_result_t parted_cache_recency(void) {
     ray_t* old3 = views[3];
     ray_retain(old3);
     ray_t* c = parted_remount_part(70);
-    TEST_ASSERT_EQ_I(ray_splay_save_mode(c, TMP_PARTED_ROOT "/1/t3", NULL, RAY_COMPRESS_OFF), RAY_OK);
+    TEST_ASSERT_EQ_I(ray_splay_save_mode(c, ray_test_tmp(TMP_PARTED_ROOT_LIT "/1/t3"), NULL, RAY_COMPRESS_OFF), RAY_OK);
     ray_release(c);
     TEST_ASSERT_TRUE(parted_cache_remount(views, 3, &reused));
     TEST_ASSERT_FALSE(reused);
@@ -7684,7 +8102,7 @@ static void parted_mount_thread(void* arg) {
 static test_result_t test_parted_concurrent_mounts(void) {
     (void)ray_test_rm_rf(TMP_PARTED_ROOT);
     ray_t* src = parted_remount_part(10);
-    TEST_ASSERT_EQ_I(ray_splay_save_mode(src, TMP_PARTED_ROOT "/1/t", NULL, RAY_COMPRESS_OFF), RAY_OK);
+    TEST_ASSERT_EQ_I(ray_splay_save_mode(src, ray_test_tmp(TMP_PARTED_ROOT_LIT "/1/t"), NULL, RAY_COMPRESS_OFF), RAY_OK);
     atomic_int ready = 0;
     atomic_bool go = false;
     parted_thread_t ctx[4];
@@ -8406,6 +8824,16 @@ static test_result_t test_col_save_nyi_type(void) {
     PASS();
 }
 
+/* The children above need Linux (RLIMIT_FSIZE injection); elsewhere they
+ * are not spawned, and test/main.c's table still names them. */
+#if !defined(_WIN32) && !defined(RAY_OS_LINUX)
+int store_child_col_close_failure(int argc, char** argv) { (void)argc; (void)argv; return 125; }
+int store_child_col_append_index_rollback(int argc, char** argv) { (void)argc; (void)argv; return 125; }
+int store_child_stream_index_write_failure(int argc, char** argv) { (void)argc; (void)argv; return 125; }
+int store_child_hash_index_marker_last(int argc, char** argv) { (void)argc; (void)argv; return 125; }
+int store_child_hash_index_rollback(int argc, char** argv) { (void)argc; (void)argv; return 125; }
+#endif
+
 const test_entry_t store_entries[] = {
     { "store/col_mmap_i64", test_col_mmap_i64, store_setup, store_teardown },
     { "store/col_save_derives_has_nulls", test_col_save_derives_has_nulls, store_setup, store_teardown },
@@ -8485,6 +8913,8 @@ const test_entry_t store_entries[] = {
     { "store/dict_acc_slices_equal_compute", test_dict_acc_slices_equal_compute, store_setup, store_teardown },
     { "store/dict_acc_leading_empty", test_dict_acc_leading_empty, store_setup, store_teardown },
     { "store/dict_acc_high_cardinality",     test_dict_acc_high_cardinality,     store_setup, store_teardown },
+    { "store/dict_acc_spill",                test_dict_acc_spill,                store_setup, store_teardown },
+    { "store/splay_append_durable",          test_splay_append_durable,          append_setup, append_teardown },
     { "store/stream_inline_zone", test_stream_inline_zone, store_setup, store_teardown },
     { "store/zone_acc_sentinel_without_flag", test_zone_acc_sentinel_without_flag, store_setup, store_teardown },
     { "store/stream_sentinel_has_nulls", test_stream_sentinel_publishes_has_nulls, store_setup, store_teardown },
@@ -8558,6 +8988,10 @@ const test_entry_t store_entries[] = {
     { "store/serde_function_types",       test_serde_function_types,       NULL,        NULL           },
     { "store/serde_builtin_name_roundtrip", test_serde_builtin_name_roundtrip, NULL,     NULL           },
     { "store/serde_error_roundtrip",      test_serde_error_roundtrip,      store_setup, store_teardown },
+    { "store/serde_error_msg_held",      test_serde_error_msg_held,      store_setup, store_teardown },
+    { "store/serde_error_list_own_messages", test_serde_error_list_own_messages, store_setup, store_teardown },
+    { "store/journal_error_list_own_messages", test_journal_error_list_own_messages, NULL, NULL },
+    { "store/worker_error_own_messages", test_worker_error_own_messages, NULL, NULL },
     { "store/serde_large_null_vec",       test_serde_large_null_vec,       store_setup, store_teardown },
     { "store/serde_f32_atom",             test_serde_f32_atom_and_edge_cases, store_setup, store_teardown },
     { "store/serde_lambda_roundtrip",     test_serde_lambda_roundtrip,     store_setup, store_teardown },

@@ -42,6 +42,7 @@ typedef struct {
 static poll_thread_ctx_t g_server_ctx;
 
 static void mcast_setup(void) {
+    ray_ipc_cancel_state_reset_for_test();
     ray_runtime_create(0, NULL);
     ray_poll_t* p = ray_poll_create();
     if (p) ray_runtime_set_poll(p);
@@ -54,6 +55,9 @@ static void mcast_teardown(void) {
         ray_poll_destroy(p);
     }
     ray_runtime_destroy(__RUNTIME);
+    /* The client (this thread) and the server thread both saved and
+     * restored the process-wide cancel state; leave none behind (#1265). */
+    ray_ipc_cancel_state_reset_for_test();
 }
 
 static void sleep_ms(long ms) {
@@ -83,6 +87,16 @@ static bool pump_until_env_i64_at_least(const char* name, size_t len,
         sleep_ms(1);
     }
     return false;
+}
+
+/* Pump until `want` updates have arrived (pump_client's 20 rounds at
+ * most), then one round more, in which a duplicate right behind them would
+ * still land before the caller checks the count. */
+static void pump_delivered(int64_t want) {
+    ray_poll_t* poll = (ray_poll_t*)ray_runtime_get_poll();
+    if (!poll) return;
+    if (pump_until_env_i64_at_least("_mc_count", 9, want, 20))
+        ray_poll_run_for(poll, 10);
 }
 
 static uint16_t get_listen_port(ray_sock_t fd) {
@@ -217,7 +231,7 @@ static test_result_t test_mcast_single_client_pub(void) {
     if (ok.status != TEST_PASS) return ok;
     TEST_ASSERT_EQ_I(pub->i64, 1);
     ray_release(pub);
-    pump_client();
+    pump_delivered(1);
 
     ray_t* c = ray_env_get(ray_sym_intern("_mc_count", 9));
     ray_t* s = ray_env_get(ray_sym_intern("_mc_last_seq", 12));
@@ -240,7 +254,7 @@ static test_result_t test_mcast_single_client_pub(void) {
     if (ok.status != TEST_PASS) return ok;
     TEST_ASSERT_EQ_I(pub->i64, 2);
     ray_release(pub);
-    pump_client();
+    pump_delivered(2);
 
     c = ray_env_get(ray_sym_intern("_mc_count", 9));
     s = ray_env_get(ray_sym_intern("_mc_last_seq", 12));
@@ -263,7 +277,7 @@ static test_result_t test_mcast_single_client_pub(void) {
     if (ok.status != TEST_PASS) return ok;
     TEST_ASSERT_EQ_I(pub->i64, 3);
     ray_release(pub);
-    pump_client();
+    pump_delivered(3);
 
     c = ray_env_get(ray_sym_intern("_mc_count", 9));
     s = ray_env_get(ray_sym_intern("_mc_last_seq", 12));

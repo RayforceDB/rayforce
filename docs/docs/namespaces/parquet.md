@@ -1,8 +1,8 @@
 # `.parquet.*` — Parquet input and native conversion
 
 Read or query a local Parquet file, process it in batches, or convert it to
-Rayforce's native splayed or partitioned layout. The reader and Snappy decoder
-are implemented in C without third-party library dependencies.
+Rayforce's native splayed or partitioned layout. The reader and the Snappy and LZ4
+decoders are implemented in C without third-party library dependencies.
 
 !!! note "Restricted under `-U`"
     All six functions are restricted for IPC peers under a `-U` server and
@@ -29,7 +29,8 @@ checks, pruning, and memory limits are described in the
 
 Read footer metadata without decoding data pages. The returned table has one
 row per column chunk, including its row group, type, codec, compressed and
-uncompressed sizes, and the presence of statistics or optional indexes.
+uncompressed sizes, and the presence of statistics or optional indexes. A column the reader
+cannot read has one row per row group too, with its reason in `unsupported`.
 
 ```lisp
 (.parquet.meta "events.parquet")
@@ -51,6 +52,50 @@ Materialize all columns, a projection vector, or a read configured with
 The whole result remains in memory. Typed `SYM` text uses a private dictionary
 that remains valid for as long as returned vectors retain it.
 
+Column types: `UINT64` reads as `I64`, and a value above `INT64_MAX`
+(including 2^63) fails the read. `DECIMAL` reads as `F64`, the stored integer
+divided by 10^scale, on `INT32`, `INT64`, `FIXED_LEN_BYTE_ARRAY` (up to 16
+bytes) and `BYTE_ARRAY` columns (up to 38 digits). On a byte array the
+big-endian integer is first rounded to the nearest `F64` (ties to even), so the
+result is exact only while the unscaled integer is below 2^53.
+
+A column the reader cannot read (nested `LIST`, `MAP` or `STRUCT`, `INT96`, a
+`FIXED_LEN_BYTE_ARRAY` that is not a `DECIMAL`) does not make the file
+unreadable: a projection, or a query that never names the column, reads the
+others, and `.parquet.meta` lists every column, giving the reason in its
+`unsupported` column (null for a readable one). Naming such a column, or
+reading all columns, fails with `column <name>: <reason>`.
+
+## Encodings and limits { #parquet-encodings }
+
+Value encodings: `PLAIN`, dictionary (including the legacy dictionary tag and
+the plain fallback a writer may take within a chunk), RLE-encoded `BOOLEAN`
+values, `DELTA_BINARY_PACKED` on `INT32` and `INT64`, and
+`DELTA_LENGTH_BYTE_ARRAY` and `DELTA_BYTE_ARRAY` on `BYTE_ARRAY`. A page in any
+other value encoding fails the read with `unsupported value encoding`, followed
+by the supported list.
+
+Definition levels, dictionary ids and RLE `BOOLEAN` values are RLE/bit-packed
+hybrid streams. The final bit-packed run of a page may be padded to its whole
+length, any number of 8-value groups past the page's values, as the format
+allows: the padding is ignored. A run whose bytes end past the page's data, an
+RLE run longer than the values left, a run of no values, or a run after the
+page's values are complete fails the read (`excess definition levels`,
+`excess dictionary indices`, or an invalid-levels or invalid-index message).
+
+A page decodes to at most 64 MiB. For `DELTA_BYTE_ARRAY` the bound covers the
+page's reconstructed total, so a page whose prefix chain would rebuild past it
+is refused with `delta byte array page expands past the 64 MiB page limit`, on
+`.parquet.read` and on both symbol import paths.
+
+A decoded batch's string pool holds up to 4 GiB. A `SYM` import of
+`DELTA_BYTE_ARRAY` values copies each page's reconstructed values into an arena
+capped at a sixteenth of the engine's memory budget (`-m` when set, the machine
+limit otherwise), never below 1 MiB and never above 4 GiB; a value repeated by
+the page's prefix chain is interned from the copy already there. An import that
+would grow the arena past its cap fails with `delta byte array expansion exceeds
+the memory budget`.
+
 ## `.parquet.scan` { #parquet-scan }
 
 Create a descriptor for `select`. Each query reopens the file and infers eligible
@@ -65,6 +110,12 @@ the query itself. Creation does not read or validate the file.
 
 Simple global aggregates can stream. Grouping, distinct and ordering currently
 materialize candidate rows and selected columns before ordinary query execution.
+
+A call is recognised by the function its head holds, as evaluation resolves
+it, never by its spelling: an alias of a builtin (`(set total sum)`) streams,
+prunes and projects like the builtin, a parameter or global spelled like a
+builtin but holding another function is that function, and a column named
+like a builtin (`sum`, `max`) does not hide it.
 
 ## `.parquet.each` { #parquet-each }
 
@@ -83,7 +134,7 @@ Retaining batches increases memory use.
 ## `.parquet.splayed` { #parquet-splayed }
 
 Convert into a new native directory and return the row count. The optional
-argument is a type vector or `{types: [...] rows: n strict: true compress: true}`. For example,
+argument is a type vector or `{types: [...] rows: n strict: true compress: true reproducible: true}`. For example,
 a source containing an integer ID and text can be imported as:
 
 ```lisp
@@ -95,7 +146,12 @@ a source containing an integer ID and text can be imported as:
 
 Convert into `root/<partition-number>/<table-name>`, preserving source row
 order. The default maximum partition size is 65,536 rows. `rows` accepts
-1 through 1,048,576; source row-group boundaries also end partitions.
+1 through 1,048,576. A row group larger than `rows` is split into several
+partitions; row groups smaller than `rows` are packed together, in order and
+across files, into partitions of up to `rows` rows, so many small files do not
+leave as many tiny partitions. A pack never crosses the batch of files an import
+works on at once (up to 256 files, or 64 partitions' worth of rows), so the
+partition count can exceed `total rows / rows` by about one per batch.
 
 ```lisp
 (.parquet.parted {types: [I64 SYM] rows: 262144}
@@ -103,17 +159,36 @@ order. The default maximum partition size is 65,536 rows. `rows` accepts
 (set events (.db.parted.get "/tmp/events-db" 'events))
 ```
 
+`.parquet.parted` also takes a list of paths in place of the path. The files
+are concatenated in order into one table: partitions continue across the files
+(one partition can hold rows of several files),
+string columns imported as `SYM` share one vocabulary, and the files must have the
+same columns, in order, with the same native types after the import's type
+conversions (a column that differs is refused, naming it). This is how the
+several files of one export, one per instrument and definition segment, become
+a single on-disk table:
+
+```lisp
+(.parquet.parted {types: [I16 I32 I64 SYM TIMESTAMP F64 F64 F64 F64 F64] compress: true}
+  (list "btc-1.parquet" "btc-2.parquet" "eth-1.parquet") "/tmp/ohlcv-db" 'ohlcv)
+```
+
 Both native conversions require an existing parent directory and a new
 destination. They write to `<destination>.parquet-partial`, sync the completed
-output, and publish it without replacing an existing destination. Failed staging
-data is retained; existing staging directories are rejected. Imports do not
+output, and publish it without replacing an existing destination. A failed
+import leaves nothing behind: its staging directory is removed with the error,
+so the same import can be retried; if it cannot be removed, the error names it.
+A staging directory the import did not create (another import's, or one left by
+hand) is rejected and kept. Imports do not
 support resume or append. Format or conversion failures return `parquet`
-errors; argument, I/O, allocation, and cancellation errors also propagate.
+errors; argument, I/O, allocation, and cancellation errors also propagate. A
+failed allocation returns `oom`, also while the file's metadata, pages or
+values are being read, so it is never reported as a bad file.
 
 The options dict also takes `compress`: `true` writes generation-2
 (compressed) column files where the column is eligible, `false` (or no
 option, since the destination is always new) generation 0. A non-bool
-`compress` or a second options dict is a `domain` error. Compressed files keep their chunk zones and persist the same indexes a generation-0 save does, because the import writes through the same splayed-table writer as `.db.splayed.set`.
+`compress` or a second options dict is a `domain` error. Compressed files keep their chunk zones and persist the same indexes a generation-0 save does, unless a string column's dictionary would make the file larger than the generation-0 one (mostly distinct strings; see `.db.splayed.set` in [Storage](../storage/index.md)): the import writes through the same splayed-table writer as `.db.splayed.set`.
 For example:
 
 ```lisp
@@ -132,4 +207,42 @@ parted table resolves over the one root `.sym`.
 
 ```lisp
 (.parquet.splayed {types: [I64 SYM SYM] symfile: 'column} "hits.parquet" "/tmp/hits")
+```
+
+When every `SYM` column chunk of the source holds its strings in a dictionary
+page (the column chunk's encoding statistics say so), both conversions write
+the same files at any worker count: the symbol file takes the dictionaries'
+strings row group by row group in file order, and by column within a row group,
+as one worker reads them, and each partition's `SYM` columns record the symbol
+count one worker leaves after the partition's row groups. Only the symbol
+file's index (`.sym.ix`) and its hash sidecar (`.sym.ixh`) differ between two
+such imports: they record the identity of the symbol file they were written
+for. A chunk with strings outside
+its dictionary page (a writer's fallback to plain pages once a dictionary grows
+large, or a column written without one) takes its strings in the order the
+workers reach them, unless the import passes `reproducible: true`.
+
+With `reproducible: true`, either conversion writes the same files at any
+worker count whatever the encoding. Each such chunk is read once before the
+import's tasks: its strings are interned in the same order (row group by row
+group, column by column, rows in order), and each row's symbol position (4
+bytes a row) is kept for the task that writes the chunk, within a sixty-fourth
+of memory, so the task does not read the chunk's pages again. The order costs
+time and memory where such chunks are large, and the share grows as those
+columns become more of the table's work. On 8,000,000 rows of one or two such
+columns holding 2,000,000 distinct strings, in tables from three to ten
+columns wide, measured against an import without the option:
+- about 1 to 13% more instructions, the most on the narrowest tables;
+- up to about 20% more wall time on one worker, and up to about 10%
+  partitioned on four workers;
+- about 30 to 35% more wall time splayed on four workers;
+- 75 to 300 MB more peak memory.
+
+Imports whose `SYM` chunks are all dictionaries cost the same with or without
+the option. Without the option, or with `false`, an import runs as before at the same
+speed. Any other value is a `domain` error.
+
+```lisp
+(.parquet.parted {types: [I64 SYM SYM] reproducible: true} "events.parquet" "/tmp/events-db" 'events)
+(.parquet.splayed {types: [I64 SYM SYM] reproducible: true} "events.parquet" "/tmp/events")
 ```

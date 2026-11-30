@@ -1,0 +1,17 @@
+;; @requires: posix  (fixtures/checks run through a POSIX shell via .sys.exec)
+;; A server password is at most 253 bytes (RAY_POLL_PASSWORD_MAX), the most
+;; a client can send; -u and -U refuse a longer one at startup instead of
+;; keeping a prefix of it (#1947).  A password holding ':' reaches the
+;; server whole from .ipc.open.
+(.sys.exec "./rayforce -u \"$(printf '%0254d' 0)\" < /dev/null > /tmp/rftest_auth_bounds.o1 2>&1; [ $? -eq 2 ] && grep -F -q 'error: -u password is 254 bytes, at most 253' /tmp/rftest_auth_bounds.o1") -- 0
+(.sys.exec "./rayforce -U \"$(printf '%0300d' 0)\" < /dev/null > /tmp/rftest_auth_bounds.o2 2>&1; [ $? -eq 2 ] && grep -F -q 'error: -U password is 300 bytes, at most 253' /tmp/rftest_auth_bounds.o2") -- 0
+(.sys.exec "./rayforce -u \"$(printf '%0253d' 0)\" < /dev/null > /tmp/rftest_auth_bounds.o3 2>&1") -- 0
+;; A server started with -u 'p:w' is reached with that password.
+(.sys.exec "rm -rf /tmp/rftest_auth_bounds; mkdir -p /tmp/rftest_auth_bounds; test/serve.sh --listen /tmp/rftest_auth_bounds/s -u 'p:w'") -- 0
+(set h (.ipc.open (concat "127.0.0.1:" (concat (trim (read "/tmp/rftest_auth_bounds/s/port")) ":u:p:w"))))
+(>= h 0) -- true
+(.ipc.send h "(+ 1 2)") -- 3
+(.ipc.close h)
+(.ipc.open (concat "127.0.0.1:" (concat (trim (read "/tmp/rftest_auth_bounds/s/port")) ":u:p"))) !- access
+(.sys.exec "test/serve.sh --stop /tmp/rftest_auth_bounds/s") -- 0
+(.sys.exec "rm -rf /tmp/rftest_auth_bounds /tmp/rftest_auth_bounds.o1 /tmp/rftest_auth_bounds.o2 /tmp/rftest_auth_bounds.o3") -- 0

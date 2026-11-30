@@ -159,10 +159,13 @@ int    ray_enccol_decode_wide(ray_enccol_t* e, int64_t c, int j, const ray_enc_d
 /* Row `row` of a single-file integer column (not SYM), read from its packed
  * vector without decoding the vector: a FOR_BP vector, DICT over a FOR_BP
  * code child, CONST or RLE (the row's run found by binary search, no row
- * expanded), with no nulls.  1 served (*out: the value widened to int64,
+ * expanded), or RAW (the row in place), with no nulls.  1 served (*out: the value widened to int64,
  * as the decode would hold it), 0 declined (read the vector by range), -1
  * an owned error in *err (the dictionary's oom). */
 int    ray_enccol_point_i64(ray_enccol_t* e, int64_t row, int64_t* out, ray_t** err);
+/* Ask ahead for the pages point reads of rows[q] - base, q in [0, n),
+ * touch (out-of-range rows skipped); nothing for a resident column. */
+void   ray_enccol_want_points(const ray_enccol_t* e, const int64_t* rows, int64_t n, int64_t base);
 /* ray_enccol_point_i64 of rows rows[q] - base, q in [0, n): ascending
  * rows of one vector, its body read once (CONST / RLE: the runs parsed
  * once, not once per row).  1: every row served into out; 0: declined (as
@@ -245,6 +248,22 @@ ray_t* ray_enccol_desc_pool_bytes(ray_enccol_t* e, int64_t c, int j, const ray_e
  * bytes at pool_out[pool_base ...], sized by ray_enccol_vec_pool_bytes. */
 ray_t* ray_enccol_decode_vec(ray_enccol_t* e, int64_t vec, void* out, char* pool_out, uint64_t pool_base);
 ray_t* ray_enccol_vec_pool_bytes(ray_enccol_t* e, int64_t vec, uint64_t* out);
+/* Whether row `row` of the STR column `e` holds s[0..l), reading that cell
+ * where the file says it is (no vector decode; the file is trusted, as by
+ * dec_str; `row` is checked against the column's and its vector's length,
+ * and a dictionary or FSST table that fails to load is an error).  NULL
+ * with *eq set, or an owned error. */
+ray_t* ray_enccol_str_cell_eq(ray_enccol_t* e, int64_t row, const char* s, size_t l, bool* eq);
+/* Room a cell read may decode into: the caller's own block (heap false) or
+ * one the read took from ray_alloc_raw when the cell did not fit (heap
+ * true: the caller frees it with ray_free_raw when it is done reading). */
+typedef struct ray_enc_cellbuf_s { uint8_t* p; size_t cap; bool heap; } ray_enc_cellbuf_t;
+/* The bytes of row `row` of the STR column `e`, read where the file says
+ * the cell is, with no vector decode: *p and *len, *p pointing into the
+ * file (a dictionary entry, a constant, a raw cell) or into b (an FSST
+ * cell, decoded there), and holding until b is next used.  A null is the
+ * empty string, as a decode gives it.  NULL, or an owned error. */
+ray_t* ray_enccol_str_cell(ray_enccol_t* e, int64_t row, ray_enc_cellbuf_t* b, const char** p, uint32_t* len);
 uint8_t ray_enccol_esz(const ray_enccol_t* e);   /* generation-0 element width */
 
 /* The plain column (borrowed, cached for the object's lifetime) or an
@@ -256,7 +275,8 @@ ray_t* ray_enccol_materialize(ray_t* encv);
 ray_t* ray_enccol_decoded_peek(ray_t* encv);
 
 /* Whether a whole decode of the column would stay cached from one
- * statement to the next: its generation-0 bytes fit the budget
+ * statement to the next: its generation-0 bytes (a STR column's pool with
+ * its slots; a parted column's segments summed) fit the budget
  * ray_enccol_cache_trim keeps (a quarter of the anonymous watermark; no
  * watermark keeps everything).  A consumer that can read the column by
  * range does so when it would not: such a decode takes the column's whole
@@ -266,16 +286,21 @@ bool   ray_enccol_decode_kept(ray_t* encv);
 /* Test hook: a positive budget replaces the quarter of the watermark in
  * ray_enccol_decode_kept until reset to 0. */
 void   ray_enccol_test_kept_limit(int64_t bytes);
+/* Test hook: drop every kept decode, whatever holds it, before a test
+ * teardown destroys the heap: a column a failed test leaked stays listed,
+ * and its decode must not point into a destroyed heap. */
+void   ray_enccol_test_cache_drop_all(void);
 
 /* At a statement boundary: drop the whole-column decodes, least recently
  * asked for first, until those still kept fit a quarter of the anonymous
- * watermark.  A decode something else retains is neither counted nor
- * dropped (dropping it would free nothing and the next read would decode a
- * second copy).  Does nothing while an evaluation is on this thread's stack
+ * watermark.  A decode counts with what it holds: a STR decode's pool, a
+ * parted decode's segments.  A decode something else retains is neither
+ * counted nor dropped (dropping it would free nothing and the next read
+ * would decode a second copy).  Does nothing while an evaluation is on this thread's stack
  * (a request served from inside a statement's sync send) or a dispatch is in
  * flight, and without a watermark. */
 void   ray_enccol_cache_trim(void);
-/* Bytes of the whole-column decodes currently kept (test hook). */
+/* Bytes of the whole-column decodes currently kept ((.sys.mem) 'decode-cache-bytes). */
 int64_t ray_enccol_cache_bytes(void);
 
 /* Counters (spec "Instrumentation"); reset by tests.  decoded_bytes is
@@ -312,6 +337,10 @@ void   ray_enccol_test_fail_index_parse(bool on);
 /* interrupt_after: the nth chunk decoded successfully from now on calls
  * ray_request_interrupt() (0 disables), exercising the per-chunk poll. */
 void   ray_enccol_test_interrupt_after(int64_t nth);
+/* hold_decode: while on, a materialization's chunk tasks wait before their
+ * per-chunk interrupt poll, so a test can line waiters up on a running
+ * attempt and interrupt it whatever the machine's speed. */
+void   ray_enccol_test_hold_decode(bool on);
 /* Parted materialization: 0 auto, 1 always on the coordinator, 2 always per-segment tasks. */
 void   ray_enccol_test_parted_mode(int mode);
 /* Encoded column objects alive (opened, not yet freed). */
@@ -453,6 +482,10 @@ ray_t* ray_enccol_idict_codes(ray_enccol_t* e, int64_t start, int64_t n, const i
 ray_t* ray_enccol_idict_codes_vec(ray_enccol_t* e, ray_t** out);
 /* Test hook: how many STR pools materialization has allocated so far. */
 uint64_t ray_enccol_test_str_pool_allocs(void);
+/* Test hook: FSST cells whose expanded length was measured on its own (the
+ * pool sizing measures each cell once; a decode measures a cell only when
+ * it cannot get a buffer to expand it into), since process start. */
+uint64_t ray_enccol_test_fsst_measured(void);
 /* A fresh SYM vector `out` (runtime domain) takes the domain the column's ids
  * resolve over, as its materialization would; no decode. */
 void ray_enccol_adopt_domain(ray_t* out, ray_t* encv);

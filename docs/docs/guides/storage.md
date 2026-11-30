@@ -162,14 +162,14 @@ db/
 The loader:
 
 1. Loads the shared `.sym` file from `db_root`
-2. Discovers date directories (sorted numerically)
+2. Discovers partition directories (sorted numerically): `YYYY.MM.DD` for a `date` key, `YYYY.MM.DD.HH.MM.SS` for a `timestamp` key, digit-only names for an `int64` key
 3. Loads each partition as a splayed table
-4. Adds a virtual `Date` column from the directory name
+4. Adds a virtual key column from the directory name: `date` for `YYYY.MM.DD` names, `part` (typed `timestamp` or `int64`) otherwise
 5. Concatenates all partitions into a single table
 
 This is the recommended layout for time-series data that grows continuously. New partitions can be added without rewriting existing data.
 
-For datasets larger than available RAM, Rayforce can process partitioned tables one segment at a time using **block offloading** — streaming through partitions without loading them all at once. The optimizer's partition pruning pass can skip entire partitions that don't match filter predicates. See [Block Offloading](../architecture/offloading.md) for details.
+For datasets larger than available RAM, Rayforce can process partitioned tables one segment at a time using **block offloading** — streaming through partitions without loading them all at once. The optimizer's partition pruning pass can skip entire partitions that don't match filter predicates, on the key and, from the partitions' statistics, on a data column (see [`.db.parted.get`](../namespaces/db.md#db-parted-get)). See [Block Offloading](../architecture/offloading.md) for details.
 
 ## 6. Memory-Mapped I/O { #mmap }
 
@@ -215,7 +215,7 @@ Splayed table loading can also use mmap internally. For most analytics workloads
 ## Parquet input
 
 Rayforce's Parquet reader is implemented in C, including the Thrift Compact
-Protocol parser and Snappy decoder. It adds no library dependencies. The same
+Protocol parser and the Snappy and LZ4 decoders. It adds no library dependencies. The same
 batch decoder serves materialized reads, streaming callbacks, and native
 conversion.
 
@@ -278,7 +278,7 @@ The lazy descriptor accepts `types` and `strict`; projections and predicates bel
 in the query. Schema conversions are validated when a query opens the file.
 
 `strict: true` rejects decoded nonnull values that would become native nulls
-(including empty text, NaNs, and sentinel integers after type conversion), and
+(including empty text, NaNs, infinities, and sentinel integers after type conversion), and
 validates UTF-8 for annotated text. Actual Parquet nulls remain supported.
 Widening an integer type can preserve a value otherwise reserved as null.
 Strict mode validates decoded values; projections, footer-only counts, and
@@ -318,28 +318,43 @@ table operations.
 
 ### Supported input and limits
 
-- One local, unencrypted file with a flat schema.
-- Uncompressed and raw Snappy column chunks.
+- Local, unencrypted files with a flat schema: one file, or for `.parquet.parted`
+  a list of files with the same columns that become one table.
+- Uncompressed, raw Snappy and LZ4 column chunks (LZ4_RAW, and the deprecated
+  Hadoop-framed LZ4 codec, one compressed chunk per frame); other codecs are
+  refused with an error listing the supported ones.
 - Data pages v1 and v2; PLAIN and dictionary encoding, including the legacy
   dictionary tag and dictionary-to-plain fallback within a chunk; RLE-encoded
   BOOLEAN values (the v2 default of common writers). Zero-row row groups are
   skipped.
-- RLE/bit-packed definition levels and dictionary IDs; page CRC32 validation
+- RLE/bit-packed definition levels and dictionary IDs, a final bit-packed run
+  padded past the page's values included; page CRC32 validation
   when a checksum is present on a decoded page. Pruned pages are not read for
   checksum validation.
 - BOOLEAN, INT32, INT64, FLOAT, DOUBLE, and BYTE_ARRAY physical types. Strings
   become STR vectors. Nullable booleans become I16 so nulls are representable.
-- UTF8, DATE, signed integers, UINT8/16/32, and millisecond/microsecond/nanosecond
+- UTF8, DATE, signed integers, UINT8/16/32/64, and millisecond/microsecond/nanosecond
   TIMESTAMP annotations. Narrow signed annotations may use a wider native type
-  to preserve values otherwise reserved as a null sentinel. UINT64, decimal,
-  INT96, nested/repeated data, fixed byte arrays, and other annotations are
-  rejected. BYTE_ARRAY bytes are preserved; annotated UTF8 is validated when
-  `strict: true` is enabled.
+  to preserve values otherwise reserved as a null sentinel. UINT64 reads as
+  I64, and a value above INT64_MAX (which has no native representation) fails
+  the read. DECIMAL on an INT32 (precision up to 9), INT64 (up to 18),
+  FIXED_LEN_BYTE_ARRAY (up to 16 bytes) or BYTE_ARRAY (up to 38 digits) column
+  reads as F64, the stored integer divided by 10^scale, whether the file
+  carries the converted type or the logical type, and null where the column is
+  null. On INT32 and INT64 that is one correctly rounded division, exact for
+  stored values below 2^53; on a byte array the big-endian integer is first
+  rounded to the nearest double (ties to even), so values past 2^53 lose
+  digits. INT96, nested/repeated data, fixed byte arrays that are not decimals,
+  and other annotations cannot be read, but they only matter when selected: a
+  projection or a query that never names such a column reads the rest, and
+  `.parquet.meta` lists every column with the reason. Reading one fails with
+  `column <name>: <reason>`. BYTE_ARRAY bytes are preserved; annotated UTF8 is
+  validated when `strict: true` is enabled.
 - Parquet dates/timestamps are converted from the Unix epoch to Rayforce's
   2000 epoch. Timestamp timezone annotations are not retained as separate
   metadata. Unannotated integer columns remain integers.
-- Existing Rayforce null semantics apply: empty strings, NaNs, and native
-  integer null sentinels are represented as nulls. Their original distinction
+- Existing Rayforce null semantics apply: empty strings, NaNs, DOUBLE and
+  FLOAT infinities, and native integer null sentinels are represented as nulls. Their original distinction
   from Parquet nulls is not preserved. This is not a lossless interchange path
   for those values. Enable `strict: true` to reject these collisions instead.
 - Timestamps outside the native nanosecond range (a 9999-12-31 "end of time"
@@ -373,15 +388,17 @@ run in parallel for batches of at least 4,096 rows. `-c 1` uses one execution
 participant; other core settings use the configured pool without a four-core cap.
 Buffers and output vectors use Rayforce's block allocator. Required PLAIN signed
 integers use SSE2 copy/null detection where available, with a scalar fallback.
-Repeated dictionary runs fill native blocks in bulk. Snappy back references use
+Repeated dictionary runs fill native blocks in bulk. Snappy and LZ4 back references use
 bounded block copies. Packed dictionary IDs remain scalar. A standalone `like`
 predicate can filter decoded batches; string Bloom probes, fully deferred output
 decoding, and streaming grouped queries remain future work.
 
 Both `.parquet.splayed [types] path directory` and
-`.parquet.parted [types] path root table-name` return the imported row count.
+`.parquet.parted [types] path-or-paths root table-name` return the imported row count.
 An options dict in place of the type vector may add `compress: true` for
-compressed (generation-2) column files; `.csv.splayed` and `.csv.parted` take
+compressed (generation-2) column files, and `reproducible: true` for the same
+files at any worker count whatever the strings' encoding (see
+[`.parquet.parted`](../namespaces/parquet.md#parquet-parted)); `.csv.splayed` and `.csv.parted` take
 `{compress: true}` as a leading argument.
 The optional positional type vector has one entry per source column. It accepts
 matching native types, checked signed integer widths, and `SYM` for text. Raw
@@ -414,11 +431,21 @@ write pass. A native STR pool has 32-bit offsets: use `SYM` or partitioned outpu
 when a column's pooled bytes exceed 4 GiB. CSV splayed STR import now uses the
 same streaming column writer, without materializing the entire CSV.
 
-Partitioned conversion dispatches row groups independently and assigns numeric
+Partitioned conversion dispatches partitions independently and assigns numeric
 partition IDs in source order, with at most 65,536 rows per partition by default.
+For a multi-file import the dispatch covers all the files of a batch (up to 256
+files, or 64 partitions' worth of rows) at once, and its unit is a partition: a
+row group larger than `rows` makes several, and smaller row groups, across files
+too, are packed into one. Parallelism is therefore bounded by the number of
+partitions, so a very large `rows` trades parallelism for fewer, larger
+partitions; a pack is assembled in memory, so peak memory rises with `rows` and the
+workers. Symbols of a `SYM` column are interned by whichever worker reaches them
+first, so the vocabulary order (the `.sym` file and the ids in the column) can differ
+between runs of the same import; the values do not.
 An import options dictionary can replace the positional type vector:
 `{types: [I64 SYM] rows: 262144 strict: true}`. `types` and `strict` are optional;
-`rows` accepts 1 through 1,048,576. Row-group boundaries also end partitions.
+`rows` accepts 1 through 1,048,576. A row group larger than `rows` is split; smaller
+ones are packed together into partitions of up to `rows`.
 Larger batches require more memory. Partitions holding long strings are
 smaller than `rows`, since a partition is one decode batch and batches keep
 STR pools near 64 MiB. Splayed imports accept the same options to control their decode batches.
@@ -426,21 +453,33 @@ The importer writes
 exact native numeric zone indexes while each decoded batch is resident (F32
 currently excluded). STR pools stay local to each partition. Typed SYM imports
 use a shared file dictionary. Group decoding and independent partition writes
-remain parallel; the dictionary is flushed once after workers finish. Column
-files are then synced, followed by each leaf and partition directory, before
-the staged root is published. This avoids syncing a directory after every
-individual column rename while preserving durability at publication.
+remain parallel; the dictionary is flushed once after workers finish. The
+staged tree is then made durable before the root is published. On Linux 5.8 and
+later, on ext4, xfs, btrfs, f2fs or tmpfs, one `syncfs` flushes the filesystem
+holding it: the importer opens the staging directory before its first write, so
+a writeback error is reported whoever else has run `syncfs` meanwhile. That flush
+waits for all the dirty data of the filesystem, other processes' included, so on
+a busy shared volume it can take longer than the import's own data needs, and it
+is neither a check that every column file exists nor interruptible: the writers
+report their own errors and cancellation. On other hosts, other filesystems
+(FUSE and network mounts, whose `syncfs` does not ask the server to persist
+anything), and when the flush fails, every column file, leaf and partition
+directory is synced in turn instead, which finds a failed write itself. This
+avoids syncing a directory after every individual column rename while preserving
+durability at publication.
 
 Parquet conversions write to `<destination>.parquet-partial` and publish the
 result after successful writes. Existing destinations or staging directories
-are rejected; failed staging data is retained for inspection. The destination's
+are rejected. A failed import removes the staging directory it created, so
+nothing is left and the import can be retried (a directory that cannot be
+removed is named in the error). The destination's
 parent must already exist. Column names must be safe native filenames; parted
 imports also reject an input `part` column. These imports are not resumable.
 Publication uses the host's exclusive rename primitive so a destination
 created during the import cannot be overwritten. Linux uses
 [`RENAME_NOREPLACE`](https://man7.org/linux/man-pages/man2/renameat2.2.html);
 macOS uses [`RENAME_EXCL`](https://developer.apple.com/documentation/foundation/urlresourcevalues/volumesupportsexclusiverenaming).
-An unsupported host or filesystem returns an error and retains the staging
+An unsupported host or filesystem returns an error and removes the staging
 directory; it does not fall back to an overwrite-capable rename.
 
 CSV parted imports into a new root use `<destination>.csv-partial` and publish

@@ -2309,10 +2309,8 @@ static test_result_t test_exec_date_trunc(void) {
 
 /* ---- DATE_TRUNC: SECOND / MINUTE / HOUR / YEAR / default field codes ----
  * The existing test only exercises RAY_EXTRACT_MONTH.  This test covers the
- * remaining switch arms in DATE_TRUNC_INNER that are unreachable from RFL
- * (ray_temporal_trunc_from_sym only maps "date"→DAY and "time"→SECOND).
- * All four macro instantiations (HAS_NULLS × IN32) share the same switch,
- * so exercising one instantiation is sufficient to cover each case label.
+ * remaining units, built straight on the op (the dotted path cannot spell
+ * `minute`).
  *
  * Timestamp used: 2024-06-15 12:30:45.000000000 UTC (771769845000000000 ns).
  * µs = 771769845000000:
@@ -2320,7 +2318,7 @@ static test_result_t test_exec_date_trunc(void) {
  *   MINUTE: r = 45e6 µs → out_ns = 771769800000000000  (2024-06-15 12:30:00)
  *   HOUR:   r = 1845e6 µs → out_ns = 771768000000000000  (2024-06-15 12:00:00)
  *   YEAR:   → 2024-01-01  = 8766 days = 757382400000000000 ns
- *   default (RAY_EXTRACT_DOW): out_us = us → out_ns = 771769845000000000 */
+ *   WEEK:   Saturday → Monday 2024-06-10; QUARTER: 2024-04-01 */
 static test_result_t test_exec_date_trunc_fields(void) {
     ray_heap_init();
     (void)ray_sym_init();
@@ -2377,14 +2375,29 @@ static test_result_t test_exec_date_trunc_fields(void) {
     ray_release(result);
     ray_graph_free(g);
 
-    /* default case: RAY_EXTRACT_DOW (=6) falls through to default → out_us = us */
+    /* not a truncation unit: RAY_EXTRACT_DOW is a field, so no op is built */
     g = ray_graph_new(tbl);
     col = ray_scan(g, "ts");
-    op = ray_date_trunc(g, col, RAY_EXTRACT_DOW);
+    TEST_ASSERT_TRUE(ray_date_trunc(g, col, RAY_EXTRACT_DOW) == NULL);
+    ray_graph_free(g);
+
+    /* week and quarter: 2024-06-15 is a Saturday, in Q2 */
+    g = ray_graph_new(tbl);
+    col = ray_scan(g, "ts");
+    op = ray_date_trunc(g, col, RAY_TRUNC_WEEK);
     result = ray_execute(g, op);
     TEST_ASSERT_FALSE(RAY_IS_ERR(result));
     TEST_ASSERT_EQ_I(result->type, RAY_TIMESTAMP);
-    TEST_ASSERT_EQ_I(((int64_t*)ray_data(result))[0], 771769845000000000LL);
+    TEST_ASSERT_EQ_I(((int64_t*)ray_data(result))[0], 771292800000000000LL); /* 2024-06-10 */
+    ray_release(result);
+    ray_graph_free(g);
+
+    g = ray_graph_new(tbl);
+    col = ray_scan(g, "ts");
+    op = ray_date_trunc(g, col, RAY_TRUNC_QUARTER);
+    result = ray_execute(g, op);
+    TEST_ASSERT_FALSE(RAY_IS_ERR(result));
+    TEST_ASSERT_EQ_I(((int64_t*)ray_data(result))[0], 765244800000000000LL); /* 2024-04-01 */
     ray_release(result);
     ray_graph_free(g);
 
@@ -2394,14 +2407,10 @@ static test_result_t test_exec_date_trunc_fields(void) {
     PASS();
 }
 
-/* ---- DATE_TRUNC with HAS_NULLS=1, IN32=1 (DATE column) ----
- * DATE column (int32 days) with a null slot — forces DATE_TRUNC_INNER(HAS_NULLS=1,
- * IN32=1).  Use MINUTE and HOUR (not yet covered via RFL) to exercise those
- * switch arms in the HAS_NULLS=1 / IN32=1 instantiation.
- * Days: 8932 = 2024-06-15 (midnight → MINUTE/HOUR trunc leaves value unchanged).
- *       null at slot 1.
- *       8766 = 2024-01-01
- * day 8932 at midnight: 8932 * 86400e9 = 771724800000000000 ns */
+/* ---- DATE_TRUNC over a DATE column with a null slot ----
+ * A DATE truncates to a DATE (int32 days), nulls stay null, and a clock unit
+ * is no truncation of a DATE (a type error).
+ * Days: 8932 = 2024-06-15, null at slot 1, 8766 = 2024-01-01. */
 static test_result_t test_exec_date_trunc_in32_nulls(void) {
     ray_heap_init();
     (void)ray_sym_init();
@@ -2418,42 +2427,26 @@ static test_result_t test_exec_date_trunc_in32_nulls(void) {
     tbl = ray_table_add_col(tbl, nd, dv);
     ray_release(dv);
 
-    /* MINUTE: days are midnight-aligned → r=0 → same as input in µs → ns */
-    /* day 8932 midnight: 8932 * 86400 * 1e9 = 771724800000000000 ns */
+    /* a clock unit does not fit a DATE: the type error comes at execution */
     ray_graph_t* g = ray_graph_new(tbl);
     ray_op_t* col = ray_scan(g, "d");
-    ray_op_t* op = ray_date_trunc(g, col, RAY_EXTRACT_MINUTE);
+    ray_op_t* bad = ray_date_trunc(g, col, RAY_EXTRACT_HOUR);
+    TEST_ASSERT_TRUE(bad != NULL);
+    ray_t* bad_r = ray_execute(g, bad);
+    TEST_ASSERT_TRUE(RAY_IS_ERR(bad_r));
+    ray_error_free(bad_r);
+    ray_graph_free(g);
+
+    /* YEAR: DATE 8932 (2024-06-15) floors to 2024-01-01 = day 8766 */
+    g = ray_graph_new(tbl);
+    col = ray_scan(g, "d");
+    ray_op_t* op = ray_date_trunc(g, col, RAY_EXTRACT_YEAR);
     ray_t* result = ray_execute(g, op);
     TEST_ASSERT_FALSE(RAY_IS_ERR(result));
-    TEST_ASSERT_EQ_I(result->type, RAY_TIMESTAMP);
-    TEST_ASSERT_EQ_I(((int64_t*)ray_data(result))[0], 771724800000000000LL);
+    TEST_ASSERT_EQ_I(result->type, RAY_DATE);
+    TEST_ASSERT_EQ_I(((int32_t*)ray_data(result))[0], 8766);
     TEST_ASSERT_TRUE(ray_vec_is_null(result, 1));
-    ray_release(result);
-    ray_graph_free(g);
-
-    /* HOUR: same logic for midnight dates */
-    g = ray_graph_new(tbl);
-    col = ray_scan(g, "d");
-    op = ray_date_trunc(g, col, RAY_EXTRACT_HOUR);
-    result = ray_execute(g, op);
-    TEST_ASSERT_FALSE(RAY_IS_ERR(result));
-    TEST_ASSERT_EQ_I(result->type, RAY_TIMESTAMP);
-    TEST_ASSERT_EQ_I(((int64_t*)ray_data(result))[0], 771724800000000000LL);
-    TEST_ASSERT_TRUE(ray_vec_is_null(result, 1));
-    ray_release(result);
-    ray_graph_free(g);
-
-    /* YEAR: trunc DATE 8932 (2024-06-15) to 2024-01-01 = 8766 days
-     * = 8766*86400000000000 = 757382400000000000 ns */
-    g = ray_graph_new(tbl);
-    col = ray_scan(g, "d");
-    op = ray_date_trunc(g, col, RAY_EXTRACT_YEAR);
-    result = ray_execute(g, op);
-    TEST_ASSERT_FALSE(RAY_IS_ERR(result));
-    TEST_ASSERT_EQ_I(result->type, RAY_TIMESTAMP);
-    TEST_ASSERT_EQ_I(((int64_t*)ray_data(result))[0], 757382400000000000LL);
-    TEST_ASSERT_TRUE(ray_vec_is_null(result, 1));
-    TEST_ASSERT_EQ_I(((int64_t*)ray_data(result))[2], 757382400000000000LL);
+    TEST_ASSERT_EQ_I(((int32_t*)ray_data(result))[2], 8766);
     ray_release(result);
     ray_graph_free(g);
 
@@ -3161,7 +3154,9 @@ static test_result_t test_exec_str_if_scalar(void) {
     ray_t* tbl = make_str_table();
     ray_graph_t* g = ray_graph_new(tbl);
 
-    /* IF(name == "hello", "YES", "NO") — scalar SYM branches, STR condition column */
+    /* IF(name == "hello", "YES", "NO"): string literal branches, STR
+     * condition column.  Two string literals give a STR column, as one
+     * literal standing alone does (#1495). */
     ray_op_t* name = ray_scan(g, "name");
     ray_op_t* lit = ray_const_str(g, "hello", 5);
     ray_op_t* cond = ray_eq(g, name, lit);
@@ -3171,22 +3166,19 @@ static test_result_t test_exec_str_if_scalar(void) {
     ray_t* result = ray_execute(g, if_op);
 
     TEST_ASSERT_FALSE(RAY_IS_ERR(result));
-    TEST_ASSERT_TRUE(RAY_IS_SYM(result->type));  /* scalar str branches → RAY_SYM output */
+    TEST_ASSERT_EQ_I(result->type, RAY_STR);
     TEST_ASSERT_EQ_I(result->len, 5);
 
     /* row 0: "hello" == "hello" → true → "YES" */
-    int64_t sid0 = ray_read_sym(ray_data(result), 0, result->type, result->attrs);
-    ray_t* sym0 = ray_sym_str(sid0);
-    TEST_ASSERT_NOT_NULL(sym0);
-    TEST_ASSERT_EQ_U(ray_str_len(sym0), 3);
-    TEST_ASSERT_MEM_EQ(3, ray_str_ptr(sym0), "YES");
+    size_t len = 0;
+    const char* s0 = ray_str_vec_get(result, 0, &len);
+    TEST_ASSERT_EQ_U(len, 3);
+    TEST_ASSERT_MEM_EQ(3, s0, "YES");
 
     /* row 1: "WORLD" != "hello" → false → "NO" */
-    int64_t sid1 = ray_read_sym(ray_data(result), 1, result->type, result->attrs);
-    ray_t* sym1 = ray_sym_str(sid1);
-    TEST_ASSERT_NOT_NULL(sym1);
-    TEST_ASSERT_EQ_U(ray_str_len(sym1), 2);
-    TEST_ASSERT_MEM_EQ(2, ray_str_ptr(sym1), "NO");
+    const char* s1 = ray_str_vec_get(result, 1, &len);
+    TEST_ASSERT_EQ_U(len, 2);
+    TEST_ASSERT_MEM_EQ(2, s1, "NO");
 
     ray_release(result);
     ray_graph_free(g);
@@ -6783,37 +6775,37 @@ static test_result_t test_expr_affine_f64_bias_route(void) {
 
     /* I64 values may round on conversion before the addition. */
     memset(&aff, 0, sizeof aff);
-    TEST_ASSERT_FALSE(try_affine_sumavg_input(g, tbl, add_f, false, &vec, &aff, &err));
+    TEST_ASSERT_FALSE(try_affine_sumavg_input(g, tbl, add_f, false, false, &vec, &aff, &err));
     TEST_ASSERT_NULL(err);
     TEST_ASSERT_FALSE(aff.enabled);
     memset(&aff, 0, sizeof aff);
-    TEST_ASSERT_FALSE(try_affine_sumavg_input(g, tbl, add_f, true, &vec, &aff, &err));
+    TEST_ASSERT_FALSE(try_affine_sumavg_input(g, tbl, add_f, true, false, &vec, &aff, &err));
     TEST_ASSERT_NULL(err);
     TEST_ASSERT_FALSE(aff.enabled);
     /* Small whole-number biases on a narrow type have exact row and sum
      * arithmetic; a fractional or very large bias does not. */
-    TEST_ASSERT_TRUE(try_affine_sumavg_input(g, tbl, add_h, true, &vec, &aff, &err));
+    TEST_ASSERT_TRUE(try_affine_sumavg_input(g, tbl, add_h, true, false, &vec, &aff, &err));
     TEST_ASSERT_NULL(err);
     TEST_ASSERT_TRUE(aff.enabled && aff.f64 && aff.bias_f64 == 5.0);
     TEST_ASSERT_TRUE(vec && vec->type == RAY_I16);
     memset(&aff, 0, sizeof aff);
-    TEST_ASSERT_FALSE(try_affine_sumavg_input(g, tbl, add_h_big, true, &vec, &aff, &err));
+    TEST_ASSERT_FALSE(try_affine_sumavg_input(g, tbl, add_h_big, true, false, &vec, &aff, &err));
     TEST_ASSERT_NULL(err);
     memset(&aff, 0, sizeof aff);
-    TEST_ASSERT_FALSE(try_affine_sumavg_input(g, tbl, add_h_fraction, true, &vec, &aff, &err));
+    TEST_ASSERT_FALSE(try_affine_sumavg_input(g, tbl, add_h_fraction, true, false, &vec, &aff, &err));
     TEST_ASSERT_NULL(err);
     /* (ts + 5.0) is no F64 sum at all: declined either way */
     memset(&aff, 0, sizeof aff);
-    TEST_ASSERT_FALSE(try_affine_sumavg_input(g, tbl, ts_f, true, &vec, &aff, &err));
+    TEST_ASSERT_FALSE(try_affine_sumavg_input(g, tbl, ts_f, true, false, &vec, &aff, &err));
     TEST_ASSERT_NULL(err);
     /* control: (a + 5) is an integer bias on every route */
     memset(&aff, 0, sizeof aff);
-    TEST_ASSERT_TRUE(try_affine_sumavg_input(g, tbl, add_i, false, &vec, &aff, &err));
+    TEST_ASSERT_TRUE(try_affine_sumavg_input(g, tbl, add_i, false, false, &vec, &aff, &err));
     TEST_ASSERT_TRUE(aff.enabled && !aff.f64 && aff.bias_i64 == 5);
     /* linear: (a * 2.0) declines, (a * 2) is planned (control) */
-    TEST_ASSERT_FALSE(try_linear_sumavg_input_i64(g, tbl, mul_f, &lin, &err));
+    TEST_ASSERT_FALSE(try_linear_sumavg_input_i64(g, tbl, mul_f, false, false, &lin, &err));
     TEST_ASSERT_NULL(err);
-    TEST_ASSERT_TRUE(try_linear_sumavg_input_i64(g, tbl, mul_i, &lin, &err));
+    TEST_ASSERT_TRUE(try_linear_sumavg_input_i64(g, tbl, mul_i, false, false, &lin, &err));
     TEST_ASSERT_TRUE(lin.enabled && lin.n_terms == 1 && lin.coeff_i64[0] == 2);
     ray_graph_free(g);
 
@@ -9670,15 +9662,13 @@ static test_result_t test_exec_depth_guard_limit(void) {
     PASS();
 }
 
-/* ---- FILTER(GROUP) where GROUP fails — exec.c L1023.
+/* ---- FILTER(GROUP) over a parted table with zero total rows.
  *
- * FILTER(GROUP(…)) is the HAVING fusion path.  When the GROUP child
- * itself returns an error (here: exec_group_parted rejects a parted
- * table with zero total rows at L2052), the error path at L1023 fires:
- * the FILTER returns the group_result error directly.
- *
- * Strategy: parted table with one empty segment (len==0) → n_parts=1
- * but total_rows=0 → exec_group_parted returns "nyi" error.           */
+ * FILTER(GROUP(…)) is the HAVING fusion path.  A parted table with one
+ * empty segment (len==0) has n_parts=1 but total_rows=0; exec_group_parted
+ * rejected it with "nyi" until #1621.  It now groups the empty plain table
+ * of the same columns: a by: over no rows gives no group, so the FILTER
+ * answers a 0-row table, not an error.                                 */
 static test_result_t test_exec_filter_group_parted_empty(void) {
     ray_heap_init();
     (void)ray_sym_init();
@@ -9699,8 +9689,7 @@ static test_result_t test_exec_filter_group_parted_empty(void) {
     ray_t* tbl = ray_table_new(1);
     tbl = ray_table_add_col(tbl, col_a, pcol);
 
-    /* GROUP by a, COUNT(*) — the group will call exec_group_parted
-     * which fails because total_rows==0 (L2052 of group.c).          */
+    /* GROUP by a, COUNT(*) — exec_group_parted over total_rows==0.  */
     ray_graph_t* g = ray_graph_new(tbl);
     ray_op_t* scan_a  = ray_scan(g, "a");
     ray_op_t* key_arr[1] = { scan_a };
@@ -9708,18 +9697,18 @@ static test_result_t test_exec_filter_group_parted_empty(void) {
     uint16_t  agg_ops[1] = { OP_COUNT };
     ray_op_t* grp = ray_group(g, key_arr, 1, agg_ops, &agg_in, 1);
 
-    /* Wrap GROUP in FILTER: HAVING fusion path (exec.c L1020).
-     * const_true is an atom (scalar bool) — not a column vector.
-     * The FILTER's eager path runs because pred is not RAY_BOOL
-     * (it's an atom), but that only matters after GROUP; since GROUP
-     * fails, line 1023 fires before pred is ever evaluated.            */
+    /* Wrap GROUP in FILTER: HAVING fusion path.  const_true is an atom
+     * (scalar bool), not a column vector.                               */
     ray_op_t* const_true = ray_const_bool(g, true);
     ray_op_t* flt = ray_filter(g, grp, const_true);
 
     ray_t* result = ray_execute(g, flt);
     TEST_ASSERT_NOT_NULL(result);
-    /* Must be an error (exec_group_parted rejected the empty table) */
-    TEST_ASSERT_TRUE(RAY_IS_ERR(result));
+    /* No group over no rows: a 0-row table, not an error (#1621) */
+    TEST_ASSERT_FALSE(RAY_IS_ERR(result));
+    TEST_ASSERT_EQ_I(result->type, RAY_TABLE);
+    TEST_ASSERT_EQ_I(ray_table_nrows(result), 0);
+    ray_release(result);
 
     ray_graph_free(g);
     ray_release(tbl);
@@ -10670,8 +10659,8 @@ static test_result_t test_expr_binary_f64_idiv_mod(void) {
     ray_op_t* s   = ray_sum(g, d);
     ray_t* result = ray_execute(g, s);
     TEST_ASSERT_FALSE(RAY_IS_ERR(result));
-    /* idiv(7.0,3.0)=2, idiv(-7.0,3.0)=-3, idiv(10.0,3.0)=3, null → sum=2 */
-    TEST_ASSERT_EQ_I(result->i64, 2);
+    /* idiv(7.0,3.0)=2, idiv(-7.0,3.0)=-3, idiv(10.0,3.0)=3, null → sum=2.0 */
+    TEST_ASSERT_TRUE(result->f64 == 2.0);
     ray_release(result);
     ray_graph_free(g);
 
@@ -11298,7 +11287,7 @@ static test_result_t test_expr_const_eval_branches(void) {
     ray_release(result);
     ray_graph_free(g);
 
-    /* F64 IDIV const: 10.0 // 3.0 = 3 */
+    /* F64 IDIV const: 10.0 // 3.0 = 3.0 (F64, #972) */
     g = ray_graph_new(tbl);
     col = ray_scan(g, "x");
     ray_op_t* c10f = ray_const_f64(g, 10.0);
@@ -11308,7 +11297,7 @@ static test_result_t test_expr_const_eval_branches(void) {
     s    = ray_sum(g, mul);
     result = ray_execute(g, s);
     TEST_ASSERT_FALSE(RAY_IS_ERR(result));
-    TEST_ASSERT_EQ_I(result->i64, 3);
+    TEST_ASSERT_EQ_F(result->f64, 3.0, 1e-9);
     ray_release(result);
     ray_graph_free(g);
 
@@ -11340,8 +11329,8 @@ static test_result_t test_expr_const_eval_branches(void) {
     s    = ray_sum(g, add);
     result = ray_execute(g, s);
     TEST_ASSERT_FALSE(RAY_IS_ERR(result));
-    /* col=[1], idiv(10.0,3.0)=3 → 1+3 = 4 */
-    TEST_ASSERT_EQ_I(result->i64, 4);
+    /* col=[1], idiv(10.0,3.0)=3.0 → 1+3.0 = 4.0 (F64, #972) */
+    TEST_ASSERT_EQ_F(result->f64, 4.0, 1e-9);
     ray_release(result);
     ray_graph_free(g);
 
@@ -12987,11 +12976,11 @@ static test_result_t test_expr_binary_f64_all_lhs_types(void) {
         ray_op_t* a = ray_scan(g, "af");
         ray_op_t* c = ray_const_f64(g, 3.0);
         ray_op_t* op = ray_idiv(g, a, c);
-        /* ray_idiv → out_type=I64, but lhs is F64 → binary_range I64 block, lp_f64 */
+        /* ray_idiv over an F64 operand → out_type F64 (#972), F64 IDIV block */
         ray_op_t* s = ray_sum(g, op);
         ray_t* result = ray_execute(g, s);
         TEST_ASSERT_FALSE(RAY_IS_ERR(result));
-        TEST_ASSERT_EQ_I(result->i64, 9);  /* 2+3+4=9 */
+        TEST_ASSERT_TRUE(result->f64 == 9.0);  /* 2+3+4=9 */
         ray_release(result);
         ray_graph_free(g);
 
@@ -13555,7 +13544,7 @@ static test_result_t test_expr_binary_range_rhs_types(void) {
             ray_release(result);
             ray_graph_free(g);
 
-            /* IDIV: floor(6/2)=3, floor(9/3)=3, floor(12/4)=3 → I64 out, lp_f64+rp_i64 in I64 IDIV */
+            /* IDIV: floor(6/2)=3, floor(9/3)=3, floor(12/4)=3 → F64 out (#972), lp_f64+rp_i64 */
             g = ray_graph_new(tbl);
             a = ray_scan(g, "lf");
             b = ray_scan(g, "ri64");
@@ -13563,7 +13552,7 @@ static test_result_t test_expr_binary_range_rhs_types(void) {
             s = ray_sum(g, op);
             result = ray_execute(g, s);
             TEST_ASSERT_FALSE(RAY_IS_ERR(result));
-            TEST_ASSERT_EQ_I(result->i64, 9);
+            TEST_ASSERT_TRUE(result->f64 == 9.0);
             ray_release(result);
             ray_graph_free(g);
 
@@ -14414,7 +14403,7 @@ static test_result_t test_expr_binary_scalar_f64_lhs(void) {
         ray_release(result);
         ray_graph_free(g);
 
-        /* IDIV: floor(12/2)=6, floor(12/3)=4, floor(12/4)=3 → I64 out, cond7 in I64 IDIV */
+        /* IDIV: floor(12/2)=6, floor(12/3)=4, floor(12/4)=3 → F64 out (#972) */
         g = ray_graph_new(tbl);
         a = ray_const_f64(g, 12.0);
         b = ray_scan(g, "vb64");
@@ -14422,7 +14411,7 @@ static test_result_t test_expr_binary_scalar_f64_lhs(void) {
         s = ray_sum(g, op);
         result = ray_execute(g, s);
         TEST_ASSERT_FALSE(RAY_IS_ERR(result));
-        TEST_ASSERT_EQ_I(result->i64, 13);
+        TEST_ASSERT_TRUE(result->f64 == 13.0);
         ray_release(result);
         ray_graph_free(g);
 
@@ -15263,14 +15252,14 @@ static test_result_t test_expr_binary_scalar_i64_lhs_all_ops(void) {
         TEST_ASSERT_EQ_F(result->f64, 27.0, 1e-9);
         ray_release(result); ray_graph_free(g);
 
-        /* IDIV: 12 idiv [2,3,4] → I64 out, l_i64 + rp_f64
+        /* IDIV: 12 idiv [2,3,4] → F64 out (#972), l_i64 + rp_f64
          * floor(12/2)=6, floor(12/3)=4, floor(12/4)=3 → sum=13 */
         g = ray_graph_new(tbl);
         a = ray_const_i64(g, 12); b = ray_scan(g, "vfd");
         op = ray_idiv(g, a, b); s = ray_sum(g, op);
         result = ray_execute(g, s);
         TEST_ASSERT_FALSE(RAY_IS_ERR(result));
-        TEST_ASSERT_EQ_I(result->i64, 13);
+        TEST_ASSERT_TRUE(result->f64 == 13.0);
         ray_release(result); ray_graph_free(g);
 
         /* MIN2: min(3, [2,3,4]) = 2+3+3=8 */

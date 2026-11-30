@@ -22,9 +22,11 @@
  */
 
 #include "journal.h"
+#include "core/errpath.h"
 #include "store/journal.h"
 #include "store/serde.h"
 #include "core/ipc.h"
+#include "lang/format.h"
 #include "mem/sys.h"
 #include "ops/ops.h"
 
@@ -43,10 +45,20 @@ static const char* str_to_cpath(ray_t* s, char* buf, size_t bufsz) {
 }
 
 /* Map a ray_err_t into a Rayfall error object so callers can `try` them. */
-static ray_t* err_to_ray(ray_err_t e, const char* fallback) {
+static ray_t* err_to_ray(ray_err_t e, const char* fallback, const char* op) {
     if (e == RAY_OK) return RAY_NULL_OBJ;
     const char* code = ray_err_code_str(e);
-    return ray_error(code ? code : (fallback ? fallback : "io"), NULL);
+    code = code ? code : (fallback ? fallback : "io");
+    return ray_error(code, "%s: the journal failed (%s)", op, code);   /* named (#1886) */
+}
+
+/* As err_to_ray, for a builtin given a path: it names the path too. */
+static ray_t* err_to_ray_path(ray_err_t e, const char* op, const char* path) {
+    if (e == RAY_OK) return RAY_NULL_OBJ;
+    const char* code = ray_err_code_str(e);
+    code = code ? code : "io";
+    char pbuf[RAY_ERR_PATH_MAX + 1];
+    return ray_error(code, "%s \"%s\": the journal failed (%s)", op, ray_err_path(path, pbuf), code);
 }
 
 /* (.log.open args) — args is a 2-tuple (`async; "base") or (`sync; "base").
@@ -78,7 +90,7 @@ ray_t* ray_log_open_fn(ray_t** args, int64_t n) {
         return ray_error("type", ".log.open base path too long or not a string");
 
     ray_err_t e = ray_journal_open_append(base, mode);
-    return err_to_ray(e, "io");
+    return err_to_ray_path(e, ".log.open", base);
 }
 
 /* Checked atom construction for (.log.status).  ray_bool and ray_i64 test
@@ -122,13 +134,15 @@ static ray_t* status_sym(const char* s) {
  *                    the size probe failed
  *   auto       bool  the current evaluation runs inside an auto-journaled
  *                    IPC request (same value as (.ipc.auto_journal_eval))
+ *   posts      bool  async IPC requests are journaled too (--log-posts,
+ *                    .log.posts); a process setting, false by default
  * path and mode are committed only when an open succeeds, so a failed open
  * (of a first or a later journal) never replaces them.  They survive
  * .log.close and a .log.roll that lost its handle: `open` false with
  * `opened_ok` true tells a lost or closed journal from one that never
  * existed.  Raises only on allocation or symbol-intern failure; any
  * partially built result is released and the error is returned. */
-#define STATUS_N 6
+#define STATUS_N 7
 ray_t* ray_log_status_fn(ray_t** args, int64_t n) {
     (void)args; (void)n;
     ray_journal_info_t info;
@@ -140,7 +154,7 @@ ray_t* ray_log_status_fn(ray_t** args, int64_t n) {
     if (RAY_IS_ERR(vals)) { ray_release(keys); return vals; }
 
     static const char* names[STATUS_N] =
-        { "open", "opened_ok", "path", "mode", "bytes", "auto" };
+        { "open", "opened_ok", "path", "mode", "bytes", "auto", "posts" };
     for (int i = 0; i < STATUS_N; i++) {
         ray_t* v;
         switch (i) {
@@ -150,7 +164,8 @@ ray_t* ray_log_status_fn(ray_t** args, int64_t n) {
         case 3: v = !info.opened_ok ? RAY_NULL_OBJ
                   : status_sym(info.mode == RAY_JOURNAL_SYNC ? "sync" : "async"); break;
         case 4: v = info.bytes_ok ? status_i64(info.bytes) : RAY_NULL_OBJ; break;
-        default: v = status_bool(ray_ipc_auto_journal_eval()); break;
+        case 5: v = status_bool(ray_ipc_auto_journal_eval()); break;
+        default: v = status_bool(ray_journal_posts()); break;
         }
         if (RAY_IS_ERR(v)) { ray_release(keys); ray_release(vals); return v; }
 
@@ -161,9 +176,9 @@ ray_t* ray_log_status_fn(ray_t** args, int64_t n) {
             return ray_error("oom", NULL);
         }
         ray_t* nk = ray_vec_append(keys, &k);
-        if (RAY_IS_ERR(nk)) {   /* append consumed keys */
+        if (RAY_IS_ERR(nk)) {   /* a failed append leaves keys, which is ours (#1857) */
             if (v != RAY_NULL_OBJ) ray_release(v);
-            ray_release(vals);
+            ray_release(keys); ray_release(vals);
             return nk;
         }
         keys = nk;
@@ -197,9 +212,20 @@ ray_t* ray_log_write_fn(ray_t* expr) {
         owned = true;
     }
 
+    ray_serde_fail_clear();
     int64_t pay_size = ray_serde_size(expr);
     if (pay_size <= 0) {
         if (owned) ray_release(expr);
+        /* the serializer's own refusal (limit: nested too deep, or shared
+         * parts repeated beyond the budget; a column that cannot be read)
+         * passes through with its code and message */
+        const char* fcode = ray_serde_fail_code();
+        if (pay_size < 0 && fcode) {
+            char code[8], msg[256];
+            snprintf(code, sizeof code, "%s", fcode);
+            snprintf(msg, sizeof msg, "%s", ray_error_msg() ? ray_error_msg() : "");
+            return ray_error(code, ".log.write: %s", msg);
+        }
         return ray_error("domain", ".log.write: serde size 0");
     }
 
@@ -213,7 +239,7 @@ ray_t* ray_log_write_fn(ray_t* expr) {
     if (written != pay_size) {
         ray_sys_free(payload);
         if (owned) ray_release(expr);
-        return ray_error("io", NULL);
+        return ray_error("io", ".log.write: serialized %lld of %lld bytes", (long long)written, (long long)pay_size);
     }
 
     ray_ipc_header_t hdr = {
@@ -227,17 +253,55 @@ ray_t* ray_log_write_fn(ray_t* expr) {
     ray_err_t e = ray_journal_write_bytes(&hdr, payload, pay_size);
     ray_sys_free(payload);
     if (owned) ray_release(expr);
-    return err_to_ray(e, "io");
+    return err_to_ray(e, "io", ".log.write");
 }
 
-ray_t* ray_log_replay_fn(ray_t* path) {
+/* Prepare the private report BEFORE evaluating any journal entry.  A result-
+ * construction failure must not first apply the log and then hide its counts.
+ * The dictionary owns both vectors; its two I64 cells are filled after replay. */
+static ray_t* replay_report_new(void) {
+    static const char* names[2] = { "entries", "eval_errors" };
+    int64_t ids[2];
+    const int64_t zero[2] = { 0, 0 };
+    for (int i = 0; i < 2; ++i) {
+        ids[i] = ray_sym_intern(names[i], strlen(names[i]));
+        if (ids[i] < 0) return ray_error("oom", NULL);
+    }
+    ray_t* keys = ray_vec_from_raw(RAY_SYM, ids, 2);
+    if (!keys) return ray_error("oom", NULL);
+    if (RAY_IS_ERR(keys)) return keys;
+    ray_t* vals = ray_vec_from_raw(RAY_I64, zero, 2);
+    if (!vals || RAY_IS_ERR(vals)) {
+        ray_release(keys);
+        return vals ? vals : ray_error("oom", NULL);
+    }
+    return ray_dict_new(keys, vals); /* consumes both refs, also on error */
+}
+
+static ray_t* log_replay_impl(ray_t* path, bool reporting) {
     char p[1024];
     if (!str_to_cpath(path, p, sizeof(p)))
-        return ray_error("type", ".log.replay expects a string path");
+        return ray_error("type", reporting
+                         ? ".log.replay_report expects a string path"
+                         : ".log.replay expects a string path");
 
+    ray_t* report = NULL;
+    if (reporting) {
+        report = replay_report_new();
+        if (RAY_IS_ERR(report)) return report;
+    }
     int64_t chunks = 0, errs = 0;
     ray_jreplay_status_t status = RAY_JREPLAY_OK;
     ray_journal_replay(p, &chunks, &errs, &status);
+    if (report) {
+        if (status == RAY_JREPLAY_OK) {
+            int64_t* counts = (int64_t*)ray_data(ray_dict_vals(report));
+            counts[0] = chunks;
+            counts[1] = errs;
+            return report;
+        }
+        ray_release(report);
+    }
     switch (status) {
     case RAY_JREPLAY_OK:
         return ray_i64(chunks);
@@ -271,6 +335,14 @@ ray_t* ray_log_replay_fn(ray_t* path) {
     return ray_error("internal", "unknown replay status");
 }
 
+ray_t* ray_log_replay_fn(ray_t* path) {
+    return log_replay_impl(path, false);
+}
+
+ray_t* ray_log_replay_report_fn(ray_t* path) {
+    return log_replay_impl(path, true);
+}
+
 /* (.log.validate "path") -> (chunks; valid_bytes) — a 2-list. */
 ray_t* ray_log_validate_fn(ray_t* path) {
     char p[1024];
@@ -279,15 +351,21 @@ ray_t* ray_log_validate_fn(ray_t* path) {
 
     int64_t chunks = 0, valid_bytes = 0;
     ray_err_t e = ray_journal_validate(p, &chunks, &valid_bytes);
-    if (e != RAY_OK) return err_to_ray(e, "io");
+    if (e != RAY_OK) return err_to_ray_path(e, ".log.validate", p);
 
     ray_t* list = ray_list_new(2);
-    if (!list || RAY_IS_ERR(list)) return ray_error("oom", NULL);
     ray_t* a = ray_i64(chunks);
     ray_t* b = ray_i64(valid_bytes);
-    list = ray_list_append(list, a); ray_release(a);
+    if (!list || RAY_IS_ERR(list) || !a || RAY_IS_ERR(a) || !b || RAY_IS_ERR(b)) {
+        /* every error is ours: free it as one */
+        if (list && RAY_IS_ERR(list)) ray_error_free(list); else if (list) ray_release(list);
+        if (a && RAY_IS_ERR(a)) ray_error_free(a); else if (a) ray_release(a);
+        if (b && RAY_IS_ERR(b)) ray_error_free(b); else if (b) ray_release(b);
+        return ray_error("oom", NULL);
+    }
+    list = ray_list_append_take(list, a); ray_release(a);
     if (RAY_IS_ERR(list)) { ray_release(b); return list; }
-    list = ray_list_append(list, b); ray_release(b);
+    list = ray_list_append_take(list, b); ray_release(b);
     return list;
 }
 
@@ -296,7 +374,7 @@ ray_t* ray_log_roll_fn(ray_t** args, int64_t n) {
     if (n != 0) return ray_error("arity", ".log.roll takes no arguments");
     if (!ray_journal_is_open())
         return ray_error("domain", ".log.roll: no journal open");
-    return err_to_ray(ray_journal_roll(), "io");
+    return err_to_ray(ray_journal_roll(), "io", ".log.roll");
 }
 
 ray_t* ray_log_snapshot_fn(ray_t** args, int64_t n) {
@@ -304,19 +382,40 @@ ray_t* ray_log_snapshot_fn(ray_t** args, int64_t n) {
     if (n != 0) return ray_error("arity", ".log.snapshot takes no arguments");
     if (!ray_journal_is_open())
         return ray_error("domain", ".log.snapshot: no journal open");
-    return err_to_ray(ray_journal_snapshot(), "io");
+    ray_err_t e = ray_journal_snapshot();
+    ray_t* why = e != RAY_OK ? ray_journal_take_error() : NULL;
+    if (why) return why;   /* the serializer's own code and message */
+    return err_to_ray(e, "io", ".log.snapshot");
+}
+
+/* (.log.posts [flag]) — the posts switch (#1608).  No argument reads it;
+ * 0 turns it off, any other i64 on.  When on, an open journal also records
+ * each inbound async IPC request (.ipc.post) before evaluating it, as a
+ * request frame that replay evaluates like a sync one.  Off by default.
+ * Returns the state in effect as i64 (0/1).  Restricted: it changes what
+ * the server persists.  During replay it only reads: a journaled call must
+ * not change the live setting, which is the operator's (--log-posts). */
+ray_t* ray_log_posts_fn(ray_t** args, int64_t n) {
+    if (n == 1) {
+        if (args[0]->type != -RAY_I64)
+            return ray_error("type", ".log.posts: flag must be i64, got %s", ray_type_name(args[0]->type));
+        if (!ray_journal_in_replay()) ray_journal_set_posts(args[0]->i64 != 0);
+    } else if (n != 0) {
+        return ray_error("domain", ".log.posts takes 0 or 1 arguments");
+    }
+    return status_i64(ray_journal_posts() ? 1 : 0);
 }
 
 ray_t* ray_log_sync_fn(ray_t** args, int64_t n) {
     (void)args;
     if (n != 0) return ray_error("arity", ".log.sync takes no arguments");
-    return err_to_ray(ray_journal_sync(), "io");
+    return err_to_ray(ray_journal_sync(), "io", ".log.sync");
 }
 
 ray_t* ray_log_close_fn(ray_t** args, int64_t n) {
     (void)args;
     if (n != 0) return ray_error("arity", ".log.close takes no arguments");
-    return err_to_ray(ray_journal_close(), "io");
+    return err_to_ray(ray_journal_close(), "io", ".log.close");
 }
 
 /* (.log.purge) — close the active journal (if open) and unlink ALL files
@@ -327,5 +426,5 @@ ray_t* ray_log_close_fn(ray_t** args, int64_t n) {
 ray_t* ray_log_purge_fn(ray_t** args, int64_t n) {
     (void)args;
     if (n != 0) return ray_error("arity", ".log.purge takes no arguments");
-    return err_to_ray(ray_journal_purge(), "io");
+    return err_to_ray(ray_journal_purge(), "io", ".log.purge");
 }

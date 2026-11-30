@@ -9,8 +9,8 @@ Process-environment access. The namespace is deliberately small: two builtins re
 
 | Function | Arity | Flags | Description |
 |---|---|---|---|
-| [`.os.getenv`](#os-getenv) | unary | restricted | Read an environment variable as a string. |
-| [`.os.setenv`](#os-setenv) | binary | restricted | Set an environment variable. |
+| [`.os.getenv`](#os-getenv) | unary | restricted | Get environment variable value |
+| [`.os.setenv`](#os-setenv) | binary | restricted | Set environment variable |
 
 ## `.os.getenv` { #os-getenv }
 
@@ -34,6 +34,17 @@ Errors: `type` (either arg not a string), `domain` (null pointer).
 
 ```lisp
 (.os.setenv "RAY_DEBUG" "1")
+```
+
+There is no unset: setting a variable to the empty string (or to `"0"`) is
+how a script turns a switch off again.  Rayforce's on/off switches
+(`RAY_IDX_STATS`, the `RAY_CSV_TRACE` trace) are on
+only for a value other than the empty string and `0`, in this process and in
+the processes it starts, which inherit the variable.
+
+```lisp
+(.os.setenv "RAY_CSV_TRACE" "1")   ;; trace the next imports
+(.os.setenv "RAY_CSV_TRACE" "")    ;; and off again
 ```
 
 ## See also

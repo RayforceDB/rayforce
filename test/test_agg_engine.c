@@ -13,6 +13,7 @@
 #include "test.h"
 #include <rayforce.h>
 #include "mem/heap.h"
+#include "mem/cow.h"        /* ray_rc_sync: the two-thread variance test */
 #include "ops/ops.h"
 #include "ops/internal.h"
 #include "ops/agg_engine.h"
@@ -2860,6 +2861,195 @@ static test_result_t test_parted_flatten_into_bounds(void) {
     PASS();
 }
 
+#if defined(RAY_OS_LINUX) && defined(DEBUG)
+/* A one-node /proc/buddyinfo with `pmds` free blocks of the PMD order and
+ * the low orders full, for ray_vm_test_buddyinfo_path_set. */
+static bool ae_buddy_write(const char* path, long long pmds) {
+    size_t pg = ray_vm_page_size(), pmd = ray_vm_pmd_size();
+    if (pmd <= pg) return false;
+    int po = 0;
+    while ((pg << po) < pmd) po++;
+    FILE* f = fopen(path, "w");
+    if (!f) return false;
+    fprintf(f, "Node 0, zone   Normal ");
+    for (int o = 0; o < (po + 1 > 11 ? po + 1 : 11); o++)
+        fprintf(f, "%6lld ", o < po ? 87078ll : o == po ? pmds : 0ll);
+    fprintf(f, "\n");
+    return fclose(f) == 0;
+}
+/* Whether this kernel takes MADV_HUGEPAGE (built with transparent huge
+ * pages). */
+static bool ae_kernel_advises(void) {
+    size_t pmd = ray_vm_pmd_size();
+    void* p = pmd ? ray_vm_alloc_aligned(pmd, pmd) : NULL;
+    if (!p) return false;
+    bool ok = ray_vm_hugepage(p, pmd);
+    ray_vm_free(p, pmd);
+    return ok;
+}
+#endif
+
+/* A radix grouping whose input-sized blocks (the payload, the order map)
+ * are over the direct cache's budget has its workers drop their pages ahead
+ * of the free (agg_free_input_sized) when the blocks are in small pages:
+ * here with transparent huge pages on (a test seam) and no PMD pages free,
+ * the shape of a fragmented box (a buddyinfo fixture).  On a 2 GB budget (a
+ * 128 MB cache), taken for a big one by the test seam (48 GB and up
+ * otherwise), 8M distinct keys take that path, and the answer is still
+ * each row its own group, in first-seen order.  With PMD pages free the
+ * blocks are advised for huge pages and go to the free alone.
+ * The blocks are still freed: a grouping whose result is dropped leaves
+ * none of them committed. */
+static test_result_t test_group_radix_transient_release(void) {
+#if !defined(RAY_OS_LINUX) || !defined(DEBUG)
+    SKIP("the early page release is Linux only; its counter is DEBUG");
+#else
+    if (!ae_kernel_advises()) SKIP("this kernel has no transparent huge pages");
+    char path[512];
+    snprintf(path, sizeof(path), "%s", ray_test_tmp(AE_TMP "/buddyinfo"));
+    bool w = ae_buddy_write(path, 0);   /* none free */
+    ray_vm_test_buddyinfo_path_set(path);
+    ae_eval_ok("(set n 8000000)");
+    ae_eval_ok("(set T (table [k v] (list (% (* (til n) 2654435761) 1000000007) (% (til n) 3))))");
+    ray_heap_direct_cache_drain();
+    int64_t previous = ray_heap_anon_watermark();
+    bool    was_lock = ray_heap_set_lock(false);   /* MADV_DONTNEED refuses a locked block */
+    ray_heap_set_anon_watermark(INT64_C(2) << 30);
+    ray_heap_test_direct_thp(1);
+    /* a 2 GB budget leaves its blocks to the free... */
+    int64_t t1 = ray_heap_direct_transient_count();
+    ae_eval_ok("(set rb (select {from: T by: k e: (max v)}))");
+    int64_t t1s = ray_heap_direct_transient_count();
+    ae_eval_ok("(set rb 0)");
+    /* ...unless the seam counts it as a big one: no PMD pages free, so
+     * small pages, released early */
+    ray_heap_test_direct_huge_min_budget(INT64_C(2) << 30);
+    int64_t h1 = ray_heap_direct_huge_count();
+    ae_eval_ok("(set rb (select {from: T by: k e: (max v)}))");
+    int64_t t2 = ray_heap_direct_transient_count();
+    int64_t h2 = ray_heap_direct_huge_count();
+    /* ...and with PMD pages free, advised and left to the free */
+    w &= ae_buddy_write(path, 1000000);
+    ae_eval_ok("(set rd (select {from: T by: k e: (max v)}))");
+    int64_t t2h = ray_heap_direct_transient_count();
+    int64_t h3 = ray_heap_direct_huge_count();
+    ae_eval_ok("(set rd 0)");
+    w &= ae_buddy_write(path, 0);
+    /* once more, its result dropped: it leaves nothing committed */
+    ray_heap_direct_cache_drain();
+    int64_t committed_rb = ray_heap_anon_committed();
+    ae_eval_ok("(set rc (select {from: T by: k e: (max v)}))");
+    int64_t t3 = ray_heap_direct_transient_count();
+    ae_eval_ok("(set rc 0)");
+    ray_heap_direct_cache_drain();
+    int64_t committed_end = ray_heap_anon_committed();
+    ray_vm_test_buddyinfo_path_set(NULL);
+    ray_heap_test_direct_huge_min_budget(0);
+    ray_heap_test_direct_thp(-1);
+    ray_heap_set_lock(was_lock);
+    ray_heap_set_anon_watermark(previous);
+    /* every key distinct: the groups are the rows, in first-seen order */
+    ray_t* same = ae_eval("(and (all (== (at rb 'k) (at T 'k))) (all (== (at rb 'e) (at T 'v))))");
+    ray_t* groups = ae_eval("(count rb)");
+    bool ok = same && !RAY_IS_ERR(same) && same->type == -RAY_BOOL && same->b8;
+    int64_t ng = groups && !RAY_IS_ERR(groups) ? groups->i64 : -1;
+    ae_drop(same); ae_drop(groups);
+    ae_eval_ok("(set T 0) (set rb 0)");
+    TEST_ASSERT(w, "buddyinfo fixtures written");
+    TEST_ASSERT_EQ_I(ng, 8000000);
+    TEST_ASSERT_EQ_I(t1s - t1, 0);    /* a small budget does not release early */
+    TEST_ASSERT_EQ_I(h2 - h1, 0);     /* no PMD pages free: no advice */
+    TEST_ASSERT(h3 - h2 >= 1, "with PMD pages free an input-sized block is advised");
+    TEST_ASSERT_EQ_I(t2h - t2, 0);    /* an advised block is not released early */
+    TEST_ASSERT(t2 - t1s >= 1 && t3 - t2h >= 1, "an input-sized block was released ahead of its free");
+    TEST_ASSERT(ok, "each row is its own group, in order");
+    /* The released blocks were unmapped.  Each is over the 128 MB cache
+     * budget; a heap pool (32 MB) the grouping added may stay. */
+    TEST_ASSERT_FMT(committed_end - committed_rb < (INT64_C(128) << 20),
+                    "committed grew by %lld", (long long)(committed_end - committed_rb));
+    PASS();
+#endif
+}
+
+/* #1670: the checked mode of a 64-bit integer variance's second run is the
+ * execution's (ray_graph_t.var_checked), not the process's.  Two threads
+ * run group-bys at once, as workers inside a parallel dispatch do (the
+ * flag raised, so neither dispatches; atomic refcounts on the shared
+ * tables), straight on the graph API: one over groups spanning more than
+ * 2^63, which take the checked second run, the other over ordinary data.
+ * Each answer holds on every repetition, and the TSan build sees no race. */
+#if !defined(RAY_OS_WINDOWS) && !defined(RAY_OS_WASM)
+#include <pthread.h>
+typedef struct { ray_t* tbl; uint16_t op; ray_t* want; int ok; } ae_var_thr_t;
+/* (op v) by k over tbl: the aggregate column, or NULL */
+static ray_t* ae_var_group(ray_t* tbl, uint16_t op) {
+    ray_graph_t* g = ray_graph_new(tbl);
+    if (!g) return NULL;
+    ray_op_t* keys[] = { ray_scan(g, "k") };
+    ray_op_t* ins[]  = { ray_scan(g, "v") };
+    uint16_t  ops[]  = { op };
+    ray_op_t* grp = ray_group(g, keys, 1, ops, ins, 1);
+    ray_t* r = grp ? ray_execute(g, ray_optimize(g, grp)) : NULL;
+    ray_graph_free(g);
+    if (!r || RAY_IS_ERR(r)) { ae_drop(r); return NULL; }
+    ray_t* c = ray_table_col_idx(r, 1);
+    if (c && !RAY_IS_ERR(c)) ray_retain(c); else c = NULL;
+    ray_release(r);
+    return c;
+}
+static void* ae_var_thread(void* raw) {
+    ae_var_thr_t* t = raw;
+    ray_rc_sync = true;
+    t->ok = 1;
+    for (int i = 0; i < 20 && t->ok; i++) {
+        ray_t* c = ae_var_group(t->tbl, t->op);
+        if (!c || c->type != RAY_F64 || c->len != t->want->len ||
+            memcmp(ray_data(c), ray_data(t->want), (size_t)c->len * sizeof(double)) != 0)
+            t->ok = 0;
+        ae_drop(c);
+    }
+    return NULL;
+}
+#endif
+
+static test_result_t test_var_checked_parallel_two_threads(void) {
+#if !defined(RAY_OS_WINDOWS) && !defined(RAY_OS_WASM)
+    ae_eval_ok("(set n 9000)");
+    ae_eval_ok("(set kw (% (til n) 3))");
+    ae_eval_ok("(set W (table [k v] (list kw (* 4611686018427388000 (- (% (div (til n) 3) 3) 1)))))");
+    ae_eval_ok("(set N (table [k v] (list kw (+ 1000 (% (* (til n) 7919) 97)))))");
+    ray_t* W = ae_eval("W");
+    ray_t* N = ae_eval("N");
+    TEST_ASSERT_TRUE(W && N && !RAY_IS_ERR(W) && !RAY_IS_ERR(N));
+    /* the answers, once on this thread: the wide one through its second run */
+    ray_t* wa = ae_var_group(W, OP_STDDEV_POP);
+    ray_t* na = ae_var_group(N, OP_VAR);
+    TEST_ASSERT_TRUE(wa && na && wa->len == 3 && na->len == 3);
+    double sd = 4611686018427388000.0 * sqrt(2.0 / 3.0);
+    for (int64_t i = 0; i < 3; i++)
+        TEST_ASSERT_TRUE(fabs(((double*)ray_data(wa))[i] / sd - 1.0) < 1e-9);
+    ae_var_thr_t a = { W, OP_STDDEV_POP, wa, 0 };
+    ae_var_thr_t b = { N, OP_VAR, na, 0 };
+    atomic_store(&ray_parallel_flag, 1);
+    ray_rc_sync = true;
+    pthread_t ta, tb;
+    int rc = pthread_create(&ta, NULL, ae_var_thread, &a);
+    int rb = pthread_create(&tb, NULL, ae_var_thread, &b);
+    if (!rc) pthread_join(ta, NULL);
+    if (!rb) pthread_join(tb, NULL);
+    atomic_store(&ray_parallel_flag, 0);
+    ray_rc_sync = false;
+    ae_drop(wa); ae_drop(na); ae_drop(W); ae_drop(N);
+    TEST_ASSERT_EQ_I(rc, 0);
+    TEST_ASSERT_EQ_I(rb, 0);
+    TEST_ASSERT_EQ_I(a.ok, 1);
+    TEST_ASSERT_EQ_I(b.ok, 1);
+    PASS();
+#else
+    SKIP("requires POSIX threads");
+#endif
+}
+
 const test_entry_t agg_engine_entries[] = {
     { "pearson_old_engine_r_vs_r2",  test_pearson_old_engine_r_vs_r2, NULL, NULL },
     { "diff_group_pearson_1k",       test_diff_group_pearson_1k,    NULL, NULL },
@@ -2943,6 +3133,8 @@ const test_entry_t agg_engine_entries[] = {
     { "parted_flatten_parallel",     test_parted_flatten_parallel,     ae_rt_setup, ae_rt_teardown },
     { "dense_partitioned_cancel_at_dispatch", test_dense_partitioned_cancel_at_dispatch, ae_rt_setup, ae_rt_teardown },
     { "parted_flatten_in_place",     test_parted_flatten_in_place,     ae_rt_setup, ae_rt_teardown },
+    { "var_checked_parallel_two_threads", test_var_checked_parallel_two_threads, ae_rt_setup, ae_rt_teardown },
     { "parted_flatten_into_bounds",  test_parted_flatten_into_bounds,  ae_rt_setup, ae_rt_teardown },
+    { "group_radix_transient_release", test_group_radix_transient_release, ae_rt_setup, ae_rt_teardown },
     { NULL, NULL, NULL, NULL },
 };

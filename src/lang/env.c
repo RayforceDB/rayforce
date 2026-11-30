@@ -41,7 +41,7 @@
 static void fn_set_name(ray_t* obj, const char* name) {
     memset(obj->aux, 0, 16);
     size_t len = strlen(name);
-    if (len > 13) len = 13;
+    if (len > RAY_FN_NAME_INLINE) len = RAY_FN_NAME_INLINE;
     memcpy(obj->aux + 2, name, len);
 }
 
@@ -143,6 +143,62 @@ _Thread_local ray_resolve_cache_t g_resolve_cache[1 << RAY_RESOLVE_CACHE_BITS];
 static inline void env_frames_moved(void) { g_frame_epoch++; }
 static inline void env_globals_moved(void) { atomic_fetch_add_explicit(&g_global_epoch, 1, memory_order_relaxed); }
 
+/* A frame's value at `i` holding a lazy handle, forced on this, its first
+ * read (#1860).  A compiled frame's window (OP_SCOPE_EVAL, OP_IFTREE) binds
+ * the frame's slots as they are, and a lazy handle is single-use: read in
+ * the window as it stands, a call would extend that very object and the
+ * window's result consume it, so the slot would hold a dead handle for the
+ * next read.  Forced here, the read gets the concrete value, which replaces
+ * the handle in the frame and in each VM slot the frame mirrors, as
+ * OP_LOADENV replaces it in its slot.  Nothing is forced unless read, and a
+ * read inside timeit or .mem.ts is measured there.  On a failure the
+ * bindings are cleared and the error returned (an owned error object). */
+static __attribute__((noinline, cold)) ray_t* env_frame_force(ray_scope_frame_t* f, int32_t i) {
+    ray_t* lazy = f->vals[i];
+    int64_t key = f->keys[i];
+    bool shared = lazy->rc > 1;
+    ray_t* concrete = ray_lazy_materialize(lazy);   /* consumes the frame's ref */
+    bool ok = concrete && !RAY_IS_ERR(concrete);
+    env_frames_moved();
+    if (!ok && shared) {
+        /* The handle failed for every owner and keeps its error
+         * (RAY_LAZY_G_FAILED): the bindings keep it too, so a later read
+         * raises the value's own error again, not an undefined name. */
+        ray_retain(lazy);
+        return concrete ? concrete : ray_error("type", "lazy local: materializing answered no value");
+    }
+    f->vals[i] = ok ? concrete : NULL;
+    if (f->slot_values)
+        for (int32_t j = 0; j < f->slot_count; j++) {
+            if (f->slot_names[j] != key || f->slot_values[j] != lazy) continue;
+            ray_release(lazy);                       /* the slot's ref */
+            if (ok) ray_retain(concrete);
+            f->slot_values[j] = ok ? concrete : NULL;
+        }
+    return ok ? concrete : (concrete ? concrete : ray_error("type", "lazy local: materializing answered no value"));
+}
+
+/* A frame's value at `i`, as a read sees it: a lazy handle forced. */
+static inline ray_t* env_frame_read(ray_scope_frame_t* f, int32_t i) {
+    ray_t* v = f->vals[i];
+    return v && ray_is_lazy(v) ? env_frame_force(f, i) : v;
+}
+
+/* A read that found the lazy handle `lazy` bound to `sym`: force it at the
+ * binding that holds it (env_frame_force), the nearest frame binding that
+ * very object to the name.  The lookups themselves stay as they are, so a
+ * read of a concrete value costs nothing more; only a lazy one comes here.
+ * A lazy value held anywhere else (none is: globals, lets, captures and
+ * call frames bind concrete values) is returned as found. */
+static __attribute__((noinline, cold)) ray_t* env_force_binding(int64_t sym, ray_t* lazy) {
+    for (int32_t d = __VM ? __VM->scope_depth - 1 : -1; d >= 0; d--) {
+        ray_scope_frame_t* f = &__VM->scope_stack[d];
+        for (int32_t i = 0; i < f->count; i++)
+            if (f->keys[i] == sym && f->vals[i] == lazy) return env_frame_force(f, i);
+    }
+    return lazy;
+}
+
 /* ---- Local scope stack ---- */
 
 /* The scope stack lives on the per-thread VM (core/runtime.h) — one
@@ -155,7 +211,7 @@ int32_t ray_env_scope_depth(void) { return __VM ? __VM->scope_depth : 0; }
 
 bool ray_env_query_scope_above(int32_t depth) {
     if (!__VM) return false;
-    for (int32_t d = depth < 0 ? 0 : depth; d < __VM->scope_depth; d++)
+    for (int32_t d = depth < __VM->scope_base ? __VM->scope_base : depth; d < __VM->scope_depth; d++)
         if (__VM->scope_stack[d].kind == RAY_SCOPE_QUERY) return true;
     return false;
 }
@@ -175,6 +231,25 @@ int64_t ray_env_builtin_sym(const ray_t* fn) {
     return -1;
 }
 
+int64_t ray_env_builtin_own_sym(const ray_t* fn) {
+    if (!fn || (fn->type != RAY_UNARY && fn->type != RAY_BINARY && fn->type != RAY_VARY))
+        return -1;
+    const char* nm = ray_fn_name(fn);
+    size_t n = 0;
+    while (n < RAY_FN_NAME_INLINE && nm[n]) n++;
+    if (n == 0) return -1;
+    if (n < RAY_FN_NAME_INLINE) return ray_sym_intern(nm, n);   /* the whole name */
+    /* inlined to its first RAY_FN_NAME_INLINE bytes: the global holding
+     * `fn` whose name starts with them, not merely the first holding it */
+    for (int32_t i = 0; i < g_env.count; i++) {
+        if (g_env.vals[i] != fn) continue;
+        ray_t* s = ray_sym_str(g_env.keys[i]);
+        if (s && ray_str_len(s) >= n && memcmp(ray_str_ptr(s), nm, n) == 0)
+            return g_env.keys[i];
+    }
+    return -1;
+}
+
 /* Query scopes are synthetic and must not eclipse a caller's lexical
  * parameter/let binding.  Other query frames are deliberately ignored so
  * an inner query can bind a same-named column over an outer query column.
@@ -189,33 +264,52 @@ static int32_t env_frame_lexical_count(const ray_scope_frame_t* f) {
 /* `in_callee`: the name is looked up for code a compiled frame's text
  * calls (a helper body the planner inlines), so no eval window is its
  * scope; otherwise the nearest window is, and none below it. */
-static ray_t* env_lexical_local_impl(int64_t sym_id, bool in_callee) {
+static ray_t* env_lexical_local_impl(int64_t sym_id, bool in_callee, bool force) {
     if (!__VM) return NULL;
-    for (int32_t d = __VM->scope_depth - 1; d >= 0; d--) {
+    for (int32_t d = __VM->scope_depth - 1; d >= __VM->scope_base; d--) {
         ray_scope_frame_t* f = &__VM->scope_stack[d];
         if (f->kind == RAY_SCOPE_QUERY) continue;
         if (f->lexical) in_callee = true;
         if (f->eval_window && in_callee) continue;
         int32_t n = env_frame_lexical_count(f);
-        for (int32_t i = 0; i < n; i++)
-            if (f->keys[i] == sym_id) return f->vals[i];
+        for (int32_t i = 0; i < n; i++) {
+            if (f->keys[i] != sym_id) continue;
+            ray_t* v = f->vals[i];
+            if (force && v && ray_is_lazy(v) && RAY_LAZY_GRAPH(v) != RAY_LAZY_G_FAILED) {
+                /* The planner takes the value a local holds to decide a plan
+                 * and to compile it: a lazy one is settled to its concrete
+                 * value here, so the query reads it as it reads that value
+                 * (#1868).  A failure keeps the handle bound with its error
+                 * (RAY_LAZY_G_FAILED), raised only by a read that happens. */
+                ray_t* r = env_frame_force(f, i);
+                if (RAY_IS_ERR(r)) { ray_error_free(r); return f->vals[i]; }
+                return r;
+            }
+            return v;
+        }
         if (f->eval_window) in_callee = true;
         if (f->kind == RAY_SCOPE_CALL) break;
     }
     return NULL;
 }
 
+ray_t* ray_env_read_bound(int64_t sym_id, ray_t* lazy) {
+    ray_t* v = env_force_binding(sym_id, lazy);
+    if (v && !RAY_IS_ERR(v)) ray_retain(v);
+    return v;
+}
+
 ray_t* ray_env_get_lexical_local(int64_t sym_id) {
-    return env_lexical_local_impl(sym_id, false);
+    return env_lexical_local_impl(sym_id, false, true);
 }
 
 ray_t* ray_env_get_lexical_local_callee(int64_t sym_id) {
-    return env_lexical_local_impl(sym_id, true);
+    return env_lexical_local_impl(sym_id, true, true);
 }
 
 int32_t ray_env_lexical_scope_depth(int64_t sym_id) {
     if (!__VM) return -1;
-    for (int32_t d = __VM->scope_depth - 1; d >= 0; d--) {
+    for (int32_t d = __VM->scope_depth - 1; d >= __VM->scope_base; d--) {
         ray_scope_frame_t* f = &__VM->scope_stack[d];
         if (f->kind == RAY_SCOPE_QUERY) continue;
         int32_t n = env_frame_lexical_count(f);
@@ -227,7 +321,7 @@ int32_t ray_env_lexical_scope_depth(int64_t sym_id) {
 }
 
 bool ray_env_has_lexical_local(int64_t sym_id) {
-    return ray_env_get_lexical_local(sym_id) != NULL;
+    return env_lexical_local_impl(sym_id, false, false) != NULL;   /* a test, no read */
 }
 
 ray_err_t ray_env_set_query_local(int64_t sym_id, ray_t* val) {
@@ -239,7 +333,7 @@ static _Thread_local uint32_t g_query_serial;
 
 uint32_t ray_env_query_serial(void) {
     if (!__VM) return 0;
-    for (int32_t d = __VM->scope_depth - 1; d >= 0; d--)
+    for (int32_t d = __VM->scope_depth - 1; d >= __VM->scope_base; d--)
         if (__VM->scope_stack[d].kind == RAY_SCOPE_QUERY) return __VM->scope_stack[d].serial;
     return 0;
 }
@@ -265,8 +359,8 @@ ray_t* ray_env_capture_locals_rows(ray_t** flags_out, uint32_t* serial_out) {
     ray_t* keys = ray_sym_vec_new(RAY_SYM_W64, capacity);
     ray_t* vals = ray_list_new(capacity);
     if (!keys || RAY_IS_ERR(keys) || !vals || RAY_IS_ERR(vals)) {
-        if (keys && !RAY_IS_ERR(keys)) ray_release(keys);
-        if (vals && !RAY_IS_ERR(vals)) ray_release(vals);
+        if (keys && RAY_IS_ERR(keys)) ray_error_free(keys); else if (keys) ray_release(keys);
+        if (vals && RAY_IS_ERR(vals)) ray_error_free(vals); else if (vals) ray_release(vals);
         return ray_error("oom", NULL);
     }
 
@@ -289,10 +383,12 @@ ray_t* ray_env_capture_locals_rows(ray_t** flags_out, uint32_t* serial_out) {
     /* Top-to-bottom flattening preserves ordinary lexical lookup: the first
      * occurrence of a name is the value visible at closure creation.  `self`
      * is never captured: inside the closure it is the closure itself. */
-    for (int32_t d = __VM->scope_depth - 1; d >= 0; d--) {
+    for (int32_t d = __VM->scope_depth - 1; d >= __VM->scope_base; d--) {
         ray_scope_frame_t* f = &__VM->scope_stack[d];
         for (int32_t i = 0; i < f->count; i++) {
-            if (!f->vals[i] || f->keys[i] == g_self_sym) continue;
+            /* a query's private column (sym.h) is no name a closure can
+             * read, and must not outlive its query */
+            if (!f->vals[i] || f->keys[i] == g_self_sym || ray_sym_is_private(f->keys[i])) continue;
             bool seen = false;
             for (int64_t k = 0; k < keys->len; k++)
                 if (key_ids[k] == f->keys[i]) { seen = true; break; }
@@ -304,17 +400,15 @@ ray_t* ray_env_capture_locals_rows(ray_t** flags_out, uint32_t* serial_out) {
             if (ray_is_lazy(f->vals[i])) {
                 /* A lazy handle is single-use: capture (and keep bound) the
                  * concrete value, or the closure's second call would read a
-                 * handle its first call consumed. */
-                env_frames_moved();
-                ray_t* concrete = ray_lazy_materialize(f->vals[i]);   /* consumes the frame's ref */
-                if (!concrete || RAY_IS_ERR(concrete)) {
-                    f->vals[i] = NULL;
+                 * handle its first call consumed; a VM slot the frame
+                 * mirrors keeps it too (env_frame_force). */
+                ray_t* concrete = env_frame_force(f, i);
+                if (RAY_IS_ERR(concrete)) {
                     ray_release(keys); ray_release(vals); if (flags) ray_release(flags);
-                    return concrete ? concrete : ray_error("type", NULL);
+                    return concrete;
                 }
-                f->vals[i] = concrete;
             }
-            vals = ray_list_append(vals, f->vals[i]);
+            vals = ray_list_append_take(vals, f->vals[i]);
             if (!vals || RAY_IS_ERR(vals)) {
                 ray_release(keys); if (flags) ray_release(flags);
                 return vals ? vals : ray_error("oom", NULL);
@@ -513,7 +607,7 @@ static ray_t* env_lookup_flat_impl(int64_t sym_id, uint8_t* rows, bool in_callee
          * that query's frame belongs to an outer context and is plain data
          * for the inner one. */
         bool outer = false;
-        for (int32_t d = __VM->scope_depth - 1; d >= 0; d--) {
+        for (int32_t d = __VM->scope_depth - 1; d >= __VM->scope_base; d--) {
             ray_scope_frame_t* f = &__VM->scope_stack[d];
             if (f->lexical) in_callee = true;
             if (f->eval_window && in_callee) continue;
@@ -540,7 +634,7 @@ static ray_t* env_lookup_flat_impl(int64_t sym_id, uint8_t* rows, bool in_callee
 
 ray_t* ray_env_get_local(int64_t sym_id) {
     if (!__VM) return NULL;
-    for (int32_t d = __VM->scope_depth - 1; d >= 0; d--) {
+    for (int32_t d = __VM->scope_depth - 1; d >= __VM->scope_base; d--) {
         ray_scope_frame_t* f = &__VM->scope_stack[d];
         for (int32_t i = 0; i < f->count; i++)
             if (f->keys[i] == sym_id) return f->vals[i];
@@ -635,7 +729,7 @@ ray_t* ray_env_resolve_compiled(int64_t sym_id, uint8_t* rows) {
      * call-frame cases.  Anything else takes the general walk. */
     if (__VM) {
         bool plain = true;
-        for (int32_t d = __VM->scope_depth - 1; d >= 0 && plain; d--) {
+        for (int32_t d = __VM->scope_depth - 1; d >= __VM->scope_base && plain; d--) {
             ray_scope_frame_t* f = &__VM->scope_stack[d];
             if (f->kind != RAY_SCOPE_LEXICAL) { plain = false; break; }
             if (f->eval_window) continue;
@@ -677,7 +771,12 @@ static ray_t* env_resolve_impl(int64_t sym_id, uint8_t* rows, bool in_callee) {
     int n = ray_sym_segs(sym_id, &segs);
     if (n < 2) return NULL;
 
-    return env_walk_path(env_lookup_flat_impl(segs[0], rows, in_callee), segs, n);
+    ray_t* root = env_lookup_flat_impl(segs[0], rows, in_callee);
+    if (__builtin_expect(root && ray_is_lazy(root), 0)) {
+        root = env_force_binding(segs[0], root);
+        if (RAY_IS_ERR(root)) return root;       /* owned: the root's forcing failed */
+    }
+    return env_walk_path(root, segs, n);
 }
 
 /* The dotted walk below a resolved head `v` (borrowed): segs[1..n-1] as
@@ -734,7 +833,7 @@ RAY_INLINE ray_t* env_walk_path(ray_t* v, const int64_t* segs, int n) {
          * pushed into scope by the select fallback) must not shadow
          * the globally-registered accessor function. */
         ray_t* fn = NULL;
-        for (int32_t d = __VM->scope_depth - 1; d >= 0 && !fn; d--) {
+        for (int32_t d = __VM->scope_depth - 1; d >= __VM->scope_base && !fn; d--) {
             ray_scope_frame_t* f = &__VM->scope_stack[d];
             for (int32_t k = 0; k < f->count; k++) {
                 if (f->keys[k] == segs[i] && f->vals[k]
@@ -831,9 +930,16 @@ static ray_err_t env_bind_global_impl(int64_t sym_id, ray_t* val, int is_user) {
             env_unlock();
             return RAY_OK;
         }
-        if (g_env.vals[i]) ray_release(g_env.vals[i]);
-        ray_retain(val);
-        g_env.vals[i] = val;
+        /* The new value is retained before the old one is released (#1946):
+         * the old one's release may end the new one, when the binding holds
+         * the only reference to it (the same value bound again) or to a value
+         * that holds it.  The same value is a no-op. */
+        ray_t* old = g_env.vals[i];
+        if (old != val) {
+            g_env.vals[i] = val;
+            ray_retain(val);
+            if (old) ray_release(old);
+        }
         /* User write upgrades a builtin slot to user-defined, so a
          * (set + 42) override survives snapshot/restore.  A builtin
          * re-bind (e.g. theoretical hot reload) leaves the existing
@@ -888,9 +994,13 @@ static ray_err_t env_frame_bind_rows(ray_scope_frame_t* f, int64_t sym_id, ray_t
                 f->count--;
                 return RAY_OK;
             }
-            if (f->vals[i]) ray_release(f->vals[i]);
-            ray_retain(val);
-            f->vals[i] = val;
+            /* Retain before release, as the global binder (#1946). */
+            ray_t* old = f->vals[i];
+            if (old != val) {
+                f->vals[i] = val;
+                ray_retain(val);
+                if (old) ray_release(old);
+            }
             f->rows[i] = rows;
             return RAY_OK;
         }
@@ -935,8 +1045,10 @@ static ray_err_t env_bind_local(int64_t sym_id, ray_t* val) {
 }
 
 ray_err_t ray_env_set_local_rows(int64_t sym_id, ray_t* val, uint8_t rows) {
-    if (!__VM || ray_sym_is_dotted(sym_id) || __VM->scope_depth <= 0) return ray_env_set_local(sym_id, val);
+    if (!__VM || ray_sym_is_dotted(sym_id) || __VM->scope_depth <= __VM->scope_base) return ray_env_set_local(sym_id, val);
     if (ray_sym_is_reserved(sym_id) && !ray_sym_is_ipc_hook(sym_id)) return RAY_ERR_RESERVED;
+    /* Not a frame the restricted request opened (see ray_env_set_local). */
+    if (__VM->restricted && __VM->scope_depth <= __VM->restricted_base) return RAY_ERR_ACCESS;
     return env_frame_bind_rows(&__VM->scope_stack[__VM->scope_depth - 1], sym_id, val, rows);
 }
 
@@ -945,7 +1057,7 @@ ray_err_t ray_env_set_local_rows(int64_t sym_id, ray_t* val, uint8_t rows) {
 int ray_env_binding_rows(int64_t sym_id) {
     if (!__VM) return -1;
     bool outer = false;
-    for (int32_t d = __VM->scope_depth - 1; d >= 0; d--) {
+    for (int32_t d = __VM->scope_depth - 1; d >= __VM->scope_base; d--) {
         ray_scope_frame_t* f = &__VM->scope_stack[d];
         for (int32_t i = 0; i < f->count; i++)
             if (f->keys[i] == sym_id) return outer ? 0 : f->rows[i];
@@ -959,7 +1071,7 @@ int ray_env_binding_rows(int64_t sym_id) {
  * query frame.  A nested query's own frame ends the helper's reach. */
 bool ray_env_in_query_helper(bool* named) {
     if (!__VM) return false;
-    for (int32_t d = __VM->scope_depth - 1; d >= 0; d--) {
+    for (int32_t d = __VM->scope_depth - 1; d >= __VM->scope_base; d--) {
         ray_scope_frame_t* f = &__VM->scope_stack[d];
         if (f->kind == RAY_SCOPE_QUERY) return false;
         if (f->kind == RAY_SCOPE_CALL && f->table) {
@@ -1205,6 +1317,7 @@ ray_err_t ray_env_set(int64_t sym_id, ray_t* val) {
 static ray_err_t target_flat(int64_t name, bool via_callee, int32_t* scope, ray_t** value) {
     bool in_callee = false;
     int32_t d = __VM ? __VM->scope_depth - 1 : -1;
+    int32_t base = __VM ? __VM->scope_base : 0;
     if (via_callee) {
         /* Past the frames of the function making the call: down to and
          * including the one that bounds it. */
@@ -1215,7 +1328,7 @@ static ray_err_t target_flat(int64_t name, bool via_callee, int32_t* scope, ray_
         }
         in_callee = true;
     }
-    for (; d >= 0; d--) {
+    for (; d >= base; d--) {
         ray_scope_frame_t* f = &__VM->scope_stack[d];
         if (f->lexical) in_callee = true;
         if (f->eval_window && in_callee) continue;
@@ -1225,7 +1338,8 @@ static ray_err_t target_flat(int64_t name, bool via_callee, int32_t* scope, ray_
                 (f->kind == RAY_SCOPE_CALL && f->table && i >= f->table_from))
                 return RAY_ERR_DOMAIN;
             *scope = d;
-            *value = f->vals[i];
+            *value = env_frame_read(f, i);
+            if (*value && RAY_IS_ERR(*value)) { ray_error_free(*value); *value = NULL; return RAY_ERR_DOMAIN; }
             return *value ? RAY_OK : RAY_ERR_NAME;
         }
         if (f->eval_window) in_callee = true;
@@ -1393,7 +1507,7 @@ void ray_env_mark_lexical_scope(int32_t below) {
     if (!__VM) return;
     env_frames_moved();
     int32_t d = __VM->scope_depth - 1 - below;
-    if (d >= 0) __VM->scope_stack[d].lexical = 1;
+    if (d >= __VM->scope_base) __VM->scope_stack[d].lexical = 1;
 }
 
 ray_err_t ray_env_push_scope(void) {
@@ -1427,11 +1541,28 @@ void ray_env_pop_scope(void) {
     f->table_from = 0;
 }
 
+/* Hide every frame now on the stack until the matching
+ * ray_env_isolate_end: lookups, bindings, mutation targets and closure
+ * captures see only the frames pushed after this point, then the
+ * globals, as at the top level.  Returns the base to hand back. */
+int32_t ray_env_isolate_begin(void) {
+    int32_t saved = __VM->scope_base;
+    __VM->scope_base = __VM->scope_depth;
+    env_frames_moved();   /* a cached resolve may name a hidden binding */
+    return saved;
+}
+
+void ray_env_isolate_end(int32_t saved) {
+    while (__VM->scope_depth > __VM->scope_base) ray_env_pop_scope();
+    __VM->scope_base = saved;
+    env_frames_moved();
+}
+
 /* The top frame is a compiled frame's window around `eval` or `resolve`
  * (see ray_scope_frame_t.eval_window). */
 void ray_env_mark_eval_window(void) {
     env_frames_moved();
-    if (__VM && __VM->scope_depth > 0)
+    if (__VM && __VM->scope_depth > __VM->scope_base)
         __VM->scope_stack[__VM->scope_depth - 1].eval_window = 1;
 }
 
@@ -1517,7 +1648,7 @@ int32_t ray_env_list_user(int64_t* sym_ids, ray_t** vals, int32_t max_entries) {
 /* ---- Prefix lookup ---- */
 
 static const char* s_keywords[] = {
-    "def", "do", "false", "fn", "if", "let", "set", "times", "true", "while", NULL
+    "do", "false", "fn", "if", "let", "set", "times", "true", "while", NULL
 };
 
 /* Compare helper for qsort on const char* */
@@ -1591,7 +1722,16 @@ ray_err_t ray_env_set_local(int64_t sym_id, ray_t* val) {
      * user-settable here too, matching the global `ray_env_set` path. */
     if (ray_sym_is_reserved(sym_id) && !ray_sym_is_ipc_hook(sym_id))
         return RAY_ERR_RESERVED;
-    if (__VM->scope_depth <= 0) return ray_env_set(sym_id, val);
+    /* A restricted request binds only in frames it opened itself.  With
+     * none open the binding would go to the global frame (`set` is refused
+     * for the same reason), or, for a request evaluated while server code
+     * waits inside a frame, into that code's frame: either way it would
+     * rebind a name other code reads.  restricted_base is the depth the
+     * request began at (ray_eval_restrict_enter).  A `let` inside a lambda
+     * or `do` of the request's own stays allowed. */
+    if (__VM->restricted && __VM->scope_depth <= __VM->restricted_base)
+        return RAY_ERR_ACCESS;
+    if (__VM->scope_depth <= __VM->scope_base) return ray_env_set(sym_id, val);
     if (ray_sym_is_dotted(sym_id)) {
         return env_set_dotted(sym_id, val, lookup_top_frame, env_bind_local, -1);
     }

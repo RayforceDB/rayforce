@@ -25,6 +25,7 @@
 #include "core/timer.h"
 #include "mem/sys.h"
 #include <errno.h>
+#include <string.h>
 
 /* ===== Shared (platform-independent) poll helpers ===== */
 
@@ -36,6 +37,76 @@ void ray_poll_exit(ray_poll_t* poll, int64_t code)
 void ray_poll_set_restricted(ray_poll_t* poll, bool restricted)
 {
     if (poll) poll->restricted = restricted;
+}
+
+/* A poll has one optional password and an evaluation role. Native IPC and
+ * embedders with another wire protocol must use this same verifier rather
+ * than grow subtly different password rules. */
+void ray_poll_auth_set(ray_poll_t* poll, const char* password, bool restricted)
+{
+    if (!poll) return;
+    memset(poll->auth_secret, 0, sizeof(poll->auth_secret));
+    poll->auth_unmatchable = false;
+    if (password) {
+        size_t n = strlen(password);
+        if (n > RAY_POLL_PASSWORD_MAX) {
+            /* No client can send it, and a prefix must not stand in for
+             * it: authentication stays required and nothing matches. */
+            poll->auth_unmatchable = true;
+        } else {
+            memcpy(poll->auth_secret, password, n);
+        }
+    }
+    poll->restricted = restricted;
+}
+
+/* Credentials are "user:password" (or a bare password), with no terminating
+ * NUL included. Compare a fixed-size zero-padded buffer, as the native path
+ * has always done, and the two lengths with it: no password-length-dependent
+ * timing or secret output, and only the exact password matches. */
+bool ray_poll_auth_check(const ray_poll_t* poll, const uint8_t* credentials, size_t len)
+{
+    if (!poll) return true;
+    if (poll->auth_unmatchable) return false;
+    if (poll->auth_secret[0] == '\0') return true;
+    if (!credentials || len == 0) return false;
+    const uint8_t* colon = memchr(credentials, ':', len);
+    const uint8_t* password = colon ? colon + 1 : credentials;
+    size_t n = len - (size_t)(password - credentials);
+    if (n && password[n - 1] == '\0') n--;
+    /* Compared whole: one longer than any secret can be never matches
+     * (the bound is public, so refusing it early tells nothing). */
+    if (n > RAY_POLL_PASSWORD_MAX) return false;
+    uint8_t supplied[256] = {0};
+    memcpy(supplied, password, n);
+    const volatile uint8_t* a = supplied;
+    const volatile uint8_t* b = (const volatile uint8_t*)poll->auth_secret;
+    /* Over the whole fixed buffer, the bytes and the lengths both: a
+     * password with NULs after the secret's bytes (zero padding alone
+     * would match them) has another length and is refused.  The secret's
+     * length is found by the same walk, with no early exit and no branch
+     * on its bytes, so the time is the same whatever either holds. */
+    uint8_t different = 0;
+    size_t  secret_len = 0;
+    uint8_t ended = 0;
+    for (size_t i = 0; i < sizeof supplied; i++) {
+        different |= a[i] ^ b[i];
+        ended |= (uint8_t)(b[i] == 0);
+        secret_len += (size_t)(1 - ended);
+    }
+    size_t dl = n ^ secret_len;
+    different |= (uint8_t)(dl != 0);
+    return different == 0;
+}
+
+bool ray_poll_auth_required(const ray_poll_t* poll)
+{
+    return poll && (poll->auth_secret[0] != '\0' || poll->auth_unmatchable);
+}
+
+bool ray_poll_auth_restricted(const ray_poll_t* poll)
+{
+    return poll && poll->restricted;
 }
 
 ray_selector_t* ray_poll_get(ray_poll_t* poll, int64_t id)

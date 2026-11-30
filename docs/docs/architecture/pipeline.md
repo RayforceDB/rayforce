@@ -93,7 +93,7 @@ Evaluates operations on constant inputs at optimization time. For example, `ray_
 
 ### 3. Idiom Rewrite
 
-Recognizes high-level expression patterns and rewrites them to more efficient equivalents before later passes run. For example, `count(distinct col)` is rewritten to use a dedicated HLL-backed distinct-count aggregate node. Because this pass may replace the root, it runs before predicate pushdown and SIP.
+Recognizes high-level expression patterns and rewrites them to more efficient equivalents before later passes run. For example, `count(distinct col)` is rewritten to use a dedicated HLL-backed distinct-count aggregate node. When a predicate is compiled, an `or` of `==` on one integer, temporal or symbol column against literals of its type becomes that column's `in`, one pass over the column instead of a fused `or` that gives up past a few terms. Because this pass may replace the root, it runs before predicate pushdown and SIP.
 
 ### 4. Sideways Information Passing (SIP)
 
@@ -123,11 +123,13 @@ Within an eligible run, static selectivity classes derived from opcode, operand 
 
 ### 8. Projection Pushdown
 
-Identifies which columns are actually needed by the query and pushes projection below joins and group-by operations. Columns that are never referenced after a certain point are dropped early, reducing memory bandwidth and intermediate result sizes.
+Identifies which columns are actually needed by the query and pushes projection below joins and group-by operations. Columns that are never referenced after a certain point are dropped early, reducing memory bandwidth and intermediate result sizes. A grouped select whose `where:` runs as its own filter gathers only the columns its keys and outputs name. It gathers every column when an output may read others by name: a lambda, `eval`, or a call whose function is computed at run time, such as `((at (value (env 0)) k) 1)`, or a higher-order builtin given anything but a builtin by name.
+
+The same holds across a nested select. A select whose only clauses are `where:` and, optionally, `take:` keeps rows and adds no columns, so when it is the `from:` of a select that names the columns it reads, it gathers just those columns of the rows it keeps: `(select {from: (select {from: t where: (== a 'x)}) by: b n: (count id)})` gathers `b` and `id`, not every column of `t` (of every partition, on a partitioned table). The `where:` and `take:` still read their own columns. A symbol literal in the outer select, `'x`, `(quote x)` or a symbol vector such as `['x 'y]`, counts as naming the column of each name it holds, so `(sum (== s 'x))` keeps `s` and the column `x` if there is one. A dotted symbol literal such as `'x.y` (a ticker like `'XAMPLE.B`) is data in the same way: it keeps `x.y` and `x`, unless its first segment holds a lambda or a container (a dictionary, or a namespace root such as `.sys`), which keeps every column. A bare dotted name, `x.y` unquoted, reads a path and is judged as a name. Such an outer select keeps the narrowing only while every call in it is to a builtin that reads nothing but its arguments: a lambda, a function fetched at run time (`(map (get (env 0) 'f) …)`), `eval`, `resolve`, `env`, `let`, `try` or a higher-order builtin given anything but a builtin by name keeps every column, since the function called may read any column by name. An outer select that names no columns (`(select {from: (select {from: t where: …})})`) or one that reads columns by other means keeps them all. The outer select's names are judged before the inner select runs, so the narrowing also needs the inner select's clauses to be free of effects: a `where:` that calls a helper doing `(set neg f)` could make a builtin the outer select calls into a lambda reading another column, and such an inner select keeps every column.
 
 ### 9. Partition Pruning
 
-For partitioned tables, analyzes filter predicates to determine which partitions can be skipped entirely. A predicate like `date > '2024-01-01'` on a date-partitioned table eliminates all partition directories before that date without scanning them. The pruning pass produces a `seg_mask` bitmap that the executor uses during [block offloading](offloading.md) to skip pruned segments entirely.
+For partitioned tables, derives a necessary mask from supported literal predicates on the partition key and checks whether the remaining query shape is local to the retained partitions. Unsupported or nonlocal shapes keep the original source. The residual filter still runs; this is not a universal physical-I/O guarantee. See [Partition Pruning](../storage/index.md#partition-pruning) for supported forms and proof limits, and [block offloading](offloading.md) for later segment work.
 
 ### 10. Dead Code Elimination (DCE)
 
@@ -233,10 +235,29 @@ Grouped aggregates run on the parallel aggregation engine, which picks a strateg
 
 Without an explicit ordering clause, full grouped results can follow the selected
 strategy's group order. Use `asc:` or `desc:` when result positions matter.
+A strategy that cannot allocate its tables falls back to another one (the
+dense routes to the hash route, a per-partition group to the flattened
+table), so a failed allocation can change the order of the groups and, by
+summing in another order, the last bits of a float aggregate; the groups and
+their values are otherwise the same.
+After a sort, groups that tie on the sort keys are meant to come in
+first-seen order. For integer, temporal and symbol group keys that is not
+guaranteed yet: the engine may emit such groups in key order
+([#1678](https://github.com/RayforceDB/rayforce/issues/1678)). Add the group key
+as a last sort key when the order of ties matters.
+A computed key (`by: (% v 3)`, `by: (xbar t 60)`) or a name holding a vector is
+evaluated into a column first and grouped as its by-dict spelling
+`by: {k: (% v 3)}` is, and an unordered `take:` keeps the first groups seen
+whatever the spelling. An xbar key with a literal bucket is grouped on its
+quotient `(div x b)`, whose range is the bucket count, and comes back as its
+buckets; its full result is in that dense strategy's order. A key that reads
+other rows (a running function such as `(deltas k)`) is evaluated over the
+whole table and grouped the same way when the select has no `where:`; under a
+`where:` it keeps the legacy grouping, in key order.
 
-Arithmetic over aggregates (`(- (max v1) (min v2))`, `(pow (pearson_corr a b) 2)`) is decomposed at compile time: the aggregates run as hidden slots inside the same group pass, and the outer expression is evaluated once over the grouped result. This applies to any number of keys and to binary aggregates.
+Arithmetic over aggregates (`(- (max v1) (min v2))`, `(pow (pearson_corr a b) 2)`) is decomposed at compile time: the aggregates run as hidden slots inside the same group pass, and the outer expression is evaluated once over the grouped result. This applies to any number of keys and to binary aggregates. The exception is an aggregate whose argument has no DAG node, such as a global vector indexed by a column (`(first (at V i))`) or a DATE plus an integer: then the whole output, wrapper included, is evaluated per group, as the lone aggregate is, so a helper in the wrapper runs once per group.
 
-Ordered top-N clauses (`desc: c take: 10`, `asc: m take: 5`) are selected inside the strategies: radix partitions and dense finishes finalize the ordering aggregate to one value per group in parallel, keep a bounded candidate set each, take the threshold from the union, and emit only the kept groups (ties included), so a 10M-group query never materializes 10M output rows. Routes that emit every group trim afterwards with the same decision. An unordered `take: N` emits the first N groups in first-seen order; on the dense task-local path that is a selection of the N smallest first rows. The radix full path restores first-seen order with a scatter, count and compaction that are all dispatched across the pool.
+Ordered top-N clauses (`desc: c take: 10`, `asc: m take: 5`) are selected inside the strategies: radix partitions and dense finishes finalize the ordering aggregate to one value per group in parallel, keep a bounded candidate set each, take the threshold from the union, and emit only the kept groups (ties included), so a 10M-group query never materializes 10M output rows. Routes that emit every group trim afterwards with the same decision. An unordered `take: N` emits the first N groups in first-seen order; on the dense task-local path that is a selection of the N smallest first rows. The grouped count-distinct rewrite (group by key and value, then count per key) counts every group in key order and then picks the first N seen: a short scan from the first selected row finds them when N is small, otherwise every group's first row is found in parallel and the groups are sorted by it. Under a `where:` the group reads the row selection in place, so it finds the first N groups among the kept rows without first copying the table's columns. Over a table in memory or a splayed one, a `where:` that reads only its own row (comparisons and arithmetic over the table's columns) is not first run over every row: the route tests it at the rows its scan for the first N groups reads, then at the rows of those groups, so the take costs about what it costs without the `where:`. A `where:` that keeps fewer than half of the first rows, a key with fewer groups than the take within its first rows, or any shape the route declines runs the `where:` over the table as before. The exception is a sparse `where:` under a computed input: the group first gathers just the columns it reads, then groups the dense survivors. A `where:` on the single key of a parted table is normally applied to the grouped result; with an unordered take it filters the rows instead, so the take still bounds the group. The radix full path restores first-seen order with a scatter, count and compaction that are all dispatched across the pool.
 
 ### Per-Thread Heaps
 

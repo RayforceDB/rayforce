@@ -84,6 +84,11 @@ size_t ray_ipc_decompress(const uint8_t* src, size_t clen,
 /* An upgrade record (below): the payload is the record's bytes, not a
  * serialized value, and is never evaluated or journaled. */
 #define RAY_IPC_MSG_UPGRADE 3
+/* A journal note: written by the server after a journaled restricted
+ * request whose trusted calls ran lifted, never sent on the wire.  Its
+ * payload is an I64 vector of those lambdas' identities, in call order;
+ * replay pairs it with the frame right before it (ray_lift_log_t). */
+#define RAY_IPC_MSG_JNOTE   4
 
 /* ===== Transports =====
  *
@@ -105,6 +110,12 @@ size_t ray_ipc_decompress(const uint8_t* src, size_t clen,
  * memory on one host, RDMA across hosts, else TCP), TCP (never upgrade),
  * SHM or RDMA (that one, else refuse / fail the open). */
 #define RAY_IPC_CAP_XPORT 0x10
+/* The client takes errors with the server's frames (#1789): a reply that
+ * is an error then carries a trace record (store/serde.h), which `try`
+ * hands a handler as `remote` and the REPL prints.  Every client asks for
+ * it; a server that does not know the bit leaves it out of its answer, and
+ * then sends errors as before. */
+#define RAY_IPC_CAP_ETRACE 0x20
 #define RAY_IPC_CAP_MASK  0xF0
 
 #define RAY_IPC_XPORT_AUTO 0
@@ -167,6 +178,13 @@ bool ray_ipc_auto_journal_eval(void);
  * IPC listener) saves it, sets true, evaluates, and restores the saved value,
  * exactly as eval_payload does for a native SYNC frame.  Thread-local. */
 bool ray_ipc_set_auto_journal_eval(bool enabled);
+
+/* Mark the arguments of a request list `(f arg ...)` with
+ * RAY_EVAL_LITERAL_FALLBACK, recursively: an argument list whose head does
+ * not resolve, or resolves to a value that is not callable, evaluates to
+ * itself.  A live request is evaluated so, and journal replay marks a
+ * journaled request the same way, so it rebuilds the same state (#1006). */
+void ray_ipc_mark_request_args(ray_t* msg);
 #define RAY_IPC_HAS_SET_AUTO_JOURNAL_EVAL 1
 #ifdef DEBUG
 void ray_ipc_set_auto_journal_eval_for_test(bool enabled);
@@ -191,9 +209,10 @@ int64_t ray_ipc_listen_at(ray_poll_t* poll, const char* host, uint16_t port);
  * interleaved async/sync frames from the peer. */
 
 /* timeout_ms > 0 bounds the TCP connect and the handshake I/O; <= 0 uses
- * the default budget.  Returns the handle (>= 0) or a negative code:
- * -1 refused/error, -2 auth required, -3 auth failed, -4 wire mismatch,
- * -5 connect timed out. */
+ * the default budget.  Returns the handle (>= 0) or a negative code, one
+ * of RAY_IPC_ERR_* (-1 .. -12): the table is next to ray_ipc_connect in
+ * include/rayforce.h, the public header, and every connect below returns
+ * only those. */
 int64_t   ray_ipc_connect(const char* host, uint16_t port,
                            const char* user, const char* password,
                            int timeout_ms);
@@ -216,9 +235,9 @@ typedef struct {
     int    transport;
 } ray_ipc_open_opts_t;
 
-/* As ray_ipc_connect_opts, with every option; additionally returns -7
+/* As ray_ipc_connect_opts, with every option.  RAY_IPC_ERR_TRANSPORT (-7)
  * when the connection's transport policy names a transport the link
- * cannot take (the peer refused it, or it is not available here) — the
+ * cannot take (the peer refused it, or it is not available here): the
  * connection is then closed rather than silently left on TCP. */
 int64_t   ray_ipc_connect_with(const char* host, uint16_t port,
                                const char* user, const char* password,
@@ -248,7 +267,9 @@ ray_t*    ray_ipc_send(int64_t handle, ray_t* msg);
  * outstanding on `handle` (one urgent byte; see ipc.c).  0; -1 for a
  * handle that is not a connection; -2 when nothing was sent because a
  * cancel for an earlier request on this moved connection is still
- * unconfirmed (close the handle to stop the request). */
+ * unconfirmed (close the handle to stop the request).  Call it on the
+ * thread that uses the handle: it updates the connection's cancel state,
+ * which that thread's sync send reads (#1758). */
 int       ray_ipc_send_cancel(int64_t handle);
 /* Test hooks (C tests only).  hold: a moved connection's cancel is
  * recorded as sent but its byte is kept back, as one held up in the
@@ -256,6 +277,40 @@ int       ray_ipc_send_cancel(int64_t handle);
  * `handle` the server has not confirmed yet, or -1. */
 void      ray_ipc_hold_cancel_for_test(bool hold);
 int       ray_ipc_cancel_unconfirmed_for_test(int64_t handle);
+/* Clear the process-wide cancel state (the connection being evaluated,
+ * its cancel number, a taken byte).  The rule is one serving thread per
+ * process; a test that runs a client and a server on two threads of one
+ * process breaks it, and their save/restore of this state can interleave
+ * and leave a stale descriptor behind for the next test (#1265). */
+void      ray_ipc_cancel_state_reset_for_test(void);
+/* Test hook: name `fd` as the connection whose request is being evaluated,
+ * as a request's dispatch does, so a SIGURG acts on it. */
+void      ray_ipc_cancel_active_fd_for_test(int fd);
+#ifdef DEBUG
+/* Test hooks for a request's cancel scope (DEBUG builds).  enter/leave:
+ * start a request on `fd` answering to cancel number `seq` (-1: any byte)
+ * and end it, as a dispatch does around its eval, nesting up to 4 deep;
+ * leave says whether the request's byte was taken.  gate: the next SIGURG
+ * handler that reads a published fd holds there (holding answers true)
+ * until a request on the serving thread waits it out, as a handler
+ * descheduled on another thread would.  sigurg: run the SIGURG handler on
+ * the calling thread.  taken: the running request's byte-taken flag. */
+void      ray_ipc_request_enter_for_test(int fd, int seq);
+bool      ray_ipc_request_leave_for_test(void);
+void      ray_ipc_oob_gate_for_test(bool on);
+bool      ray_ipc_oob_gate_holding_for_test(void);
+bool      ray_ipc_oob_taken_for_test(void);
+void      ray_ipc_sigurg_for_test(void);
+#endif
+/* The message type of the IPC request being evaluated on this server:
+ * RAY_IPC_MSG_SYNC or RAY_IPC_MSG_ASYNC, or -1 when none is running. */
+int       ray_ipc_request_kind(void);
+/* Whether the client of the SYNC request being evaluated on this server has
+ * hung up, or shut down its sending side, which reads the same (false for an
+ * async message, and when no request is running).  A builtin that only waits
+ * (.time.sleep) checks it: nobody is left to receive the answer.  An async
+ * message has no answer to wait for, so its sender leaving changes nothing. */
+bool      ray_ipc_request_peer_gone(void);
 /* As ray_ipc_send, bounded: timeout_ms > 0 caps the whole round trip.
  * On expiry the connection is closed (on.close fires) and an `io` error
  * is returned; timeout_ms <= 0 waits indefinitely, like ray_ipc_send. */
@@ -294,12 +349,16 @@ typedef struct {
     int64_t hwm_bytes;      /* largest backlog ever queued here */
     bool    inbound;        /* accepted by a listener here (true) or opened by .ipc.open (false) */
     uint8_t transport;      /* RAY_XPORT_TCP / RAY_XPORT_SHM / RAY_XPORT_RDMA: where its bytes go */
+    int64_t opened_ns;      /* when it was accepted or opened (RAY_TIMESTAMP units) */
 } ray_ipc_tx_info_t;
 
 void      ray_ipc_tx_limit_get(int64_t* bytes, int64_t* frames);
 ray_err_t ray_ipc_tx_limit_set(int64_t bytes, int64_t frames);       /* process default */
 ray_err_t ray_ipc_tx_limit_set_handle(int64_t handle, int64_t bytes, int64_t frames);
 ray_err_t ray_ipc_tx_info(int64_t handle, ray_ipc_tx_info_t* out);   /* RAY_ERR_IO: not a live connection */
+/* One past the largest handle that may be live in the active poll: every
+ * connection's handle is below it (ray_ipc_tx_info answers which are). */
+int64_t ray_ipc_handle_bound(void);
 int64_t   ray_ipc_tx_hwm_bytes(ray_poll_t* poll);
 
 /* Remote-REPL helper: send a SYNC message with RAY_IPC_FLAG_VERBOSE

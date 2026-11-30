@@ -22,6 +22,8 @@
  */
 
 #include "ops.h"
+#include "core/numparse.h"   /* ray_snprintf_c */
+#include "table/sym.h"
 #include <stdio.h>
 
 /* Duplicate of find_ext() from opt.c — kept local for self-containment. */
@@ -108,6 +110,8 @@ const char* ray_opcode_name(uint16_t op) {
         case OP_COUNT_DISTINCT:return "COUNT_DISTINCT";
         case OP_STDDEV:        return "STDDEV";
         case OP_STDDEV_POP:    return "STDDEV_POP";
+        case OP_VAR_K:         return "VAR_K";
+        case OP_VAR_D:         return "VAR_D";
         case OP_VAR:           return "VAR";
         case OP_VAR_POP:       return "VAR_POP";
         case OP_PEARSON_CORR:  return "PEARSON_CORR";
@@ -217,6 +221,8 @@ static void dump_node(FILE* f, ray_graph_t* g, ray_op_t* node, int depth) {
                 ray_t* s = ray_sym_str(ext->sym);
                 if (s)
                     fprintf(f, "(%.*s)", (int)ray_str_len(s), ray_str_ptr(s));
+                else if (ray_sym_is_private(ext->sym))
+                    fprintf(f, "(a vector)");   /* a query's private column */
             }
             break;
         case OP_CONST:
@@ -229,7 +235,12 @@ static void dump_node(FILE* f, ray_graph_t* g, ray_op_t* node, int depth) {
                 int8_t kind = lit->type < 0 ? -lit->type : lit->type;
                 switch (kind) {
                     case RAY_I64:  fprintf(f, "(%lld)", (long long)lit->i64); break;
-                    case RAY_F64:  fprintf(f, "(%.6g)", lit->f64); break;
+                    case RAY_F64: {
+                        char t[32];
+                        ray_snprintf_c(t, sizeof t, "%.6g", lit->f64);
+                        fprintf(f, "(%s)", t);
+                        break;
+                    }
                     case RAY_BOOL: fprintf(f, "(%s)", lit->i64 ? "true" : "false"); break;
                     case RAY_TABLE:fprintf(f, "(table)"); break;
                     default:      fprintf(f, "(?)"); break;

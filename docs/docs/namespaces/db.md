@@ -8,17 +8,18 @@ Persist and reload tables. Rayforce stores tables in two on-disk shapes:
 The `get` builtins memory-map every column file — load is constant-time regardless of dataset size. `set` writes a table's columns to a splayed directory. A loaded parted table can also grow an in-memory live tail with `insert`; that operation is deliberately separate from persistence.
 
 !!! note "Restricted under `-U`"
-    `.db.splayed.set` and `.db.parted.fill` are `RAY_FN_RESTRICTED` (they write to disk). The `get`/`tables` builtins are read-only and unrestricted.
+    `.db.splayed.set`, `.db.splayed.append` and `.db.parted.fill` are `RAY_FN_RESTRICTED` (they write to disk). The `get`/`tables` builtins are read-only and unrestricted.
 
 ## Reference
 
 | Function | Arity | Flags | Description |
 |---|---|---|---|
-| [`.db.splayed.set`](#db-splayed-set) | variadic | restricted | Save a table to a splayed directory. |
-| [`.db.splayed.get`](#db-splayed-get) | variadic | — | Load a splayed table (columns mmap'd; compressed columns decode on first read). |
-| [`.db.parted.get`](#db-parted-get) | variadic | — | Load a partitioned table by name from a db root. |
-| [`.db.parted.tables`](#db-parted-tables) | variadic | — | List the table names available under a parted db root. |
-| [`.db.parted.fill`](#db-parted-fill) | variadic | restricted | Fill missing tables across a parted db's partitions. |
+| [`.db.splayed.set`](#db-splayed-set) | variadic | restricted | Save table as splayed columns to a directory |
+| [`.db.splayed.append`](#db-splayed-append) | variadic | restricted | Append a table's rows to a splayed table on disk without loading it |
+| [`.db.splayed.get`](#db-splayed-get) | variadic | — | Load splayed table from a directory |
+| [`.db.parted.get`](#db-parted-get) | variadic | — | Load partitioned table from root directory |
+| [`.db.parted.tables`](#db-parted-tables) | variadic | — | List table names under a parted root (from the most recent partition) |
+| [`.db.parted.fill`](#db-parted-fill) | variadic | restricted | Backfill missing tables across a parted db's partitions |
 
 ## `.db.splayed.set` { #db-splayed-set }
 
@@ -28,22 +29,69 @@ Signatures:
 - `(.db.splayed.set "dir" tbl "sym_path")` — write the symbol table to a custom location (typically a shared db-root `.sym`).
 - `(.db.splayed.set "dir" tbl opts)` and `(.db.splayed.set "dir" tbl "sym_path" opts)` — the same with an options dict.
 
-`compress` (dict option, `{compress: true}` or `{compress: false}`): `true` writes generation-2 (compressed) column files where the column is eligible; `false` writes generation 0; when absent each file inherits: generation 2 when its source is an encoded column or the destination's current file is generation 2, else generation 0. Keys other than `compress` and `symfile`, and a non-bool `compress`, are a `domain` error, as is a second options dict. Linked and nested/list columns are always written uncompressed. A compressed file keeps its chunk zones and persists the column's hash, sort, bloom and dictionary index (`.idx.info` shows it), so a reload needs no rebuild.
+`compress` (dict option, `{compress: true}` or `{compress: false}`): `true` writes generation-2 (compressed) column files where the column is eligible; `false` writes generation 0; when absent each file inherits: generation 2 when its source is an encoded column or the destination's current file is generation 2, else generation 0. Keys other than `compress`, `symfile`, `index` and `durable`, and a non-bool `compress`, are a `domain` error, as is a second options dict. Linked and nested/list columns are always written uncompressed. A compressed file keeps its chunk zones and persists the column's hash, sort, bloom and dictionary index (`.idx.info` shows it), so a reload needs no rebuild. A string column's dictionary is left out when it would make the file larger than the generation-0 one (mostly distinct strings) unless `index` is `true`; see the `index` option below.
 
 `symfile` (dict option, `{symfile: 'shared}` or `{symfile: 'column}`): `'shared`, the default, writes one symbol file for every `SYM` column; `'column` gives each `SYM` column its own, `.<column>.sym` next to the column file (in the generation being written), holding that column's vocabulary only. `.db.splayed.get` resolves a column over its own symbol file whenever it has one. `'column` together with an explicit `sym_path`, or for a partition of a parted table, is a `domain` error; so is any other value.
 
+`index` (dict option, `{index: true}` or `{index: false}`): the indexes a save builds on its own for a column of at least 65,536 rows, a dictionary for a string column and a chunk zone for a numeric or temporal one. It has three states:
+
+- absent: the save builds them, except that a generation-2 (compressed) string column is written without its dictionary when the file with it would be larger than the generation-0 file of the same column, as for mostly distinct strings (IDs, messages, payloads). That column is the file `{index: false}` writes and `.idx.info` reports `index: 'none`.
+- `true`: the save builds them and keeps every string column's dictionary, whatever it adds to the file.
+- `false`: the save builds none, in either generation.
+
+An index the column already carries (one built with `.idx.hash`, `.idx.sort` or `.idx.bloom`, or a chunk zone a loaded column brought from its file) is written in all three. A string column without its dictionary answers equality filters, `distinct` and group-by by reading the strings: on 1,000,000 distinct short IDs a point filter took 0.94 ms instead of 0.04 ms and a group-by 45 ms instead of 3.8 ms, with a 3.6 MB file instead of 27.5 MB (one measurement, 28-core Linux). Save such a column with `{compress: true index: true}` when it is filtered or grouped by value; 140,000 distinct 264-byte strings then take 78.4 MB instead of 39.2 MB. A non-bool value is a `domain` error. See [Storage](../storage/index.md) for the size rule.
+
+`durable` (dict option, `{durable: true}` or `{durable: false}`): `true`, the default, keeps the existing durable save: a column file, a symbol file or a directory that this write changes is fsynced before the write reports success (a clean symbol domain with nothing new to write is already on disk and is not rewritten). `false` takes the bulk path (the one `.csv.splayed` and the Parquet import use): none of the column files, symbol files or directories is fsynced. Column files are still written under temporary names and renamed into place, so the rename stays atomic and a reader still sees whole files. The shared symbol file is not rewritten when it already exists: new symbols are appended to it in place (see [Append-Only .sym Files](../storage/index.md#append-only-sym-files)), and only its first write goes through a temporary name and a rename. After a crash or power loss the write may be lost or torn (part new, part old, or files missing data). Use it for a table that is republished often and can be rebuilt from its source. It combines with `compress`, `symfile` and `index`: `{durable: false compress: true}`. A non-bool value is a `domain` error.
+
 Compressed F32/F64 writes and whole-column materialization require default FP controls (nearest rounding, masked exceptions, no FTZ/DAZ) on every calling/executing thread. Rayforce never silently normalizes the host's controls. Detected unsupported controls return `fpenv`; restore supported controls before retrying. Detection is not a complete portable validator: see [the compressed floating-point environment contract](../storage/index.md#compressed-floating-point-environment) for conservative refusal scope, platform-specific checks, and embedder responsibilities.
 
+**A parted table** (one loaded with [`.db.parted.get`](#db-parted-get)) is written without holding it in memory: each column is written a partition segment at a time, a segment of a plain partition straight from its mapped file and a compressed one decoded a chunk (65,536 rows) at a time, so the process's own memory does not grow with the table's rows. The result is the table its in-memory copy would be: the partition key (`date`, `part`, …) is written as an ordinary column holding each row's key, `SYM` columns are re-encoded into the destination's symbol file, and a partition that lacks a column contributes its rows as nulls (`false` / `0` for `BOOL` and `U8`, which have no null), as in the in-memory copy. Drop the key from the written table with `xcols`, e.g. `(xcols P (drop (cols P) 1))`. When `compress` is absent, a parted column follows the inherit rule above: it is written at generation 2 when any of its partitions is compressed (so a root mixing plain and compressed partitions writes the whole column at generation 2) or when the destination's current file is generation 2, else at generation 0. The dictionary index a save builds for a string column of 65,536 rows or more is built the same way: its codes go to a file next to the column as they are made, so it holds one copy of each distinct string in memory instead of 4 bytes a row: its memory follows the column's distinct strings, not its rows. Use it to merge the partitions of a root into one splayed table, or to copy a parted table elsewhere.
 
 Returns `tbl` (retained), so the call can be threaded inside a larger expression.
 
-Errors: `type` (dir/sym not strings, tbl not a table), `domain` (paths empty / too long), and any `io`/`oom`/`corrupt` error code surfaced by the splayed writer.
+Errors: `type` (dir/sym not strings, tbl not a table), `domain` (paths empty / too long; a parted column built through the C API whose segments come to a different row count than the table's, which Rayfall cannot produce), `nyi` (a parted column of a type without a streamed form, such as a list column; nothing is written), `limit` (a list column nested deeper than 512 levels, or one that [repeats its parts](../data-types/collections.md#values-that-repeat-their-parts) beyond 1 GiB of extra output; nothing is written), and any `io`/`oom`/`corrupt` error code surfaced by the splayed writer.
 
 ```lisp
 (set t (table [city temp rain]
   (list ['London 'Paris 'Tokyo] [15 22 28] [120.5 60.3 200.1])))
 
 (.db.splayed.set "/tmp/weather" t)
+```
+
+## `.db.splayed.append` { #db-splayed-append }
+
+Append a table's rows to the splayed table in a directory, without loading the table on disk.
+
+- `(.db.splayed.append "dir" tbl)` — the symbol file is resolved as `.db.splayed.set` resolves it: `dir/.sym`, or the root's `.sym` for a partition of a parted root.
+- `(.db.splayed.append "dir" tbl "sym_path")` — name the symbol file.
+- `(.db.splayed.append "dir" tbl opts)` and `(.db.splayed.append "dir" tbl "sym_path" opts)` — the same with an options dict: `index` and `durable`, as for [`.db.splayed.set`](#db-splayed-set). Any other key is a `domain` error, `compress` and `symfile` included: an append keeps each column's generation (a compressed column stays compressed) and the table's symbol-file layout (`'shared` or `'column`).
+
+`tbl` must have the target's column names, in any order; its rows are written in the target's column order. Each column must have the type of the target's column of that name. Columns may be in-memory vectors or columns of a loaded (mapped) table, such as a partition read with `.db.splayed.get`.
+
+The target is mapped, not loaded. Under the table's write lock, each column is written into a new generation, first the rows on disk (read from the mapped file, a compressed one a chunk of 65,536 rows at a time), then the new rows. Then the new generation is published as a save publishes it: the new symbols are appended to the symbol file and flushed first, then the columns are written, then `.d`, then `.current` is switched. A crash or a failure before the switch leaves the previous table current (see [Atomic table replacement](../storage/index.md#atomic-table-replacement)). The process's own memory does not grow with the number of rows on disk, but it does grow with the number of distinct values. A string column's dictionary index is rebuilt over every row. Its codes go to a file as they are made, but it keeps one copy of each distinct string in memory, and the symbol file keeps its vocabulary in memory too. One measurement on a two-core Linux host: appending one row to a table whose string column holds 100,000, 500,000 or 1,000,000 distinct strings peaked at 21, 63 and 111 MiB. Appending 1,000,000 rows over a fixed vocabulary peaked at about 15 MiB, whether 1, 4 or 8 million rows were on disk. `{index: false}` builds no dictionary. The rows on disk are copied into the new generation, so an append takes time in proportion to the table's size on disk (compressed columns are decoded and encoded again). New symbols are appended to the symbol file and the symbols already in it keep their positions. A `SYM` column is widened when the symbol file outgrows the column's width. A linked column keeps its link. An index the target column carries that the save does not build itself (one built with `.idx.hash`, `.idx.sort` or `.idx.bloom`) is not carried into the new generation. Build it again after the append if you need it.
+
+If no table is published in `dir`, `tbl` is written there, as `.db.splayed.set` would write it. A table with no rows writes nothing and leaves the target as it was. Returns `tbl` (retained).
+
+Use it to merge partitions one at a time into one splayed table, and to add the rows that arrived to a growing table without rewriting it from memory:
+
+```lisp
+(set root "/data/db")
+(.db.splayed.append "/data/merged/trades" (.db.splayed.get (format "%/2024.01.15/trades" root) (format "%/.sym" root)))
+(.db.splayed.append "/data/merged/trades" (.db.splayed.get (format "%/2024.01.16/trades" root) (format "%/.sym" root)))
+```
+
+Errors (all but the last item are raised before anything is written):
+
+- `domain`: `tbl` does not have the target's column names. Also a symbol-file path given for a target whose `SYM` columns have symbol files of their own, or an unknown option or a non-bool option value.
+- `type`: a column's type differs from the target's, `dir` or `sym_path` is not a string, `tbl` is not a table, or the third or fourth argument is not a string or an options dict.
+- `nyi`: `tbl` is a parted table (write it with `.db.splayed.set`, or append its partitions one at a time), or the target has a list column.
+- `access`: the call comes from an IPC peer of a server started with `-U`.
+- Also any `io`, `oom` or `corrupt` error from the writer. An error raised before `.current` is switched publishes nothing, and the previous table stays current. The switch is the commit point. With `durable` (the default), the table directory is synced after it. If that sync fails, the call answers `io` with a message saying that the rows were published, and they are: a reader sees the new table, but it may not survive a power loss. Reopen the table and check its row count before appending the same rows again.
+
+```lisp
+(.db.splayed.set "/tmp/weather" (table [city temp] (list ['London 'Paris] [15 22])))
+(.db.splayed.append "/tmp/weather" (table [temp city] (list [28] ['Tokyo])))
+(count (.db.splayed.get "/tmp/weather"))   ; 3
 ```
 
 ## `.db.splayed.get` { #db-splayed-get }
@@ -66,11 +114,16 @@ Signature: `(.db.parted.get "db_root" 'tbl_name)`. The table name **must** be a 
 
 Calling it again on the same thread reuses unchanged partitions while the earlier view is still held. The loader checks the resolved generation directory and each schema/column file's device, inode, size, modification time and change time. New or changed partitions are loaded afresh; disappeared partitions are dropped. An earlier view keeps its rows when a writer publishes a replacement generation.
 
+A root whose `.sym` was replaced at the same path (another file there, as when a rebuild is moved into place) is read over the new file, even while tables read from the old one are held. Those tables keep the old file's symbols until they are released (see [Append-Only .sym Files](../storage/index.md#append-only-sym-files)). Such a mount used to fail with `corrupt`. A `.sym` changed in place other than by an append (whatever the lengths of the records written over it), or replaced by a file that is not a symbol file, is still `corrupt`. A table held while its root's files are overwritten in place is not supported: see [Append-Only .sym Files](../storage/index.md#append-only-sym-files).
+
 Each thread caches at most 1024 partition tables, evicting the least recently mounted entries first. GC (including `(.sys.gc)`), symbol-domain opens and the next mount release cached tables whose columns have no remaining users. Dropping a view and running GC therefore releases its mappings and copied LIST payloads, even if the database directory was deleted. Thread heap teardown and runtime shutdown clear the cache.
 
-Returns a single logical table assembled from every partition directory under `db_root/tbl_name/`. The result carries a virtual `MAPCOMMON` partition column derived from directory names, and every data column is a `RAY_PARTED_*` view over the segment files. Partition pruning kicks in automatically for `select` predicates on the virtual column.
+Returns a single logical table assembled from every partition directory under `db_root/tbl_name/`. The result carries a virtual `MAPCOMMON` partition column derived from directory names, and every data column is a `RAY_PARTED_*` view over the segment files. Supported `select` shapes can prune partitions using literal bounds on the virtual column or on a date part of it (`(== (yyyy date) 2024)`), and on a data column whose partitions carry statistics (see below); see [Partition Pruning](../storage/index.md#partition-pruning) for admission limits and conservative declines.
 
-The directory names decide the key type and the partition order. `YYYY.MM.DD` names give a `date` column; digit-only names give an `int64` `part` column and are ordered by value, so `1`, `2`, `10` load as `[1 2 10]` with no zero-padding; any other digit/dot names give a `sym` `part` column in name order. A digit-only name that does not fit `int64` is rejected as `corrupt`, and the message names the directory.
+The directory names decide the key type and the partition order. `YYYY.MM.DD` names give a `date` column; `YYYY.MM.DD.HH.MM.SS` names (a real calendar date and a time of day, seconds precision, a year whose nanoseconds fit `int64` — about 1708 to 2292) give a `timestamp` `part` column, in chronological order; digit-only names give an `int64` `part` column and are ordered by value, so `1`, `2`, `10` load as `[1 2 10]` with no zero-padding; any other digit/dot names give a `sym` `part` column in name order. A set that mixes these forms, or holds an impossible date, time or year, is a `sym` set. A digit-only name that does not fit `int64` is rejected as `corrupt`, and the message names the directory.
+
+!!! note "Compatibility"
+    `YYYY.MM.DD.HH.MM.SS` names used to load as a `sym` `part` column; they now load as `timestamp`. Mixed sets are unchanged.
 
 ```lisp
 (set dbroot "/tmp/rayforce-parted-db")
@@ -83,11 +136,29 @@ The directory names decide the key type and the partition order. `YYYY.MM.DD` na
 (.db.splayed.set (format "%/2024.01.16/trades" dbroot) jan16 symfile)
 (set trades (.db.parted.get dbroot 'trades))
 
-;; Partition prune — only the matching day's files are touched.
+;; A supported partition predicate; physical I/O depends on the query and storage.
 (select {from: trades where: (== date 2024.01.15)})
 ```
 
 Errors: `domain` (arity != 2 or `tbl_name` invalid), `type` (root not a string or name not a sym), `name` (sym ID unknown).
+
+### Pruning by partition statistics
+
+A `where:` comparison of a parted integer or temporal data column with a literal (`== != < <= > >= in`, alone or as a conjunct of a top-level `and`) prunes the partitions whose statistics decide it false for every row: a partition's non-null minimum and maximum, from the chunk directory of a column saved with `compress: true` or the chunk zone of a plain column of 65,536 rows or more. The rule is the one row-level zone skipping uses, so a null (which ranks below every value) keeps its partition for `<` and `<=`, and a partition without statistics is always kept. A name bound to a constant when the select runs compares as the constant written out: an atom held by a global, a `let` or a lambda's argument, or a typed vector as the set of an `in`; a column shadows a same-named global, and a lexical local can still shadow the column, in which case this pruning rule declines. A time-series table partitioned by day therefore answers `(> Time 2024.01.16D12:00:00.000)` from the partitions of `2024.01.16` and later, with no declaration about how `Time` relates to the key; a late row in the live tail, a renamed column and a null are all found, because the statistics describe the rows themselves.
+
+```lisp
+(set jan15 (table ['time 'sym 'price]
+             (list [2024.01.15D10:00:00.000 2024.01.15D20:00:00.000] ['AAPL 'GOOG] [150.5 2800.0])))
+(set jan16 (table ['time 'sym 'price]
+             (list [2024.01.16D00:00:00.000 2024.01.16D12:00:00.000] ['MSFT 'AAPL] [410.0 151.0])))
+(.db.splayed.set (format "%/2024.01.15/trades" dbroot) jan15 symfile {compress: true})
+(.db.splayed.set (format "%/2024.01.16/trades" dbroot) jan16 symfile {compress: true})
+(set trades (.db.parted.get dbroot 'trades))
+;; 2024.01.15 ends at 20:00: its statistics decide the comparison false,
+;; and only 2024.01.16 is read
+(select {from: trades where: (> time 2024.01.16D06:00:00.000)})
+;; one row: date 2024.01.16, time 2024.01.16D12:00:00.000, sym AAPL, price 151.0
+```
 
 ### In-memory live-tail inserts
 
@@ -97,7 +168,9 @@ The row payload describes the physical splayed schema only: omit the virtual `da
 
 The key may equal the table's last partition key, growing the current segment, or be strictly later, starting a new current segment. Inserts into any earlier or non-last partition are rejected; historical partitions are immutable. The loaded partition keys must already be strictly increasing in their logical type. Integer directory names are ordered by value, so `1`, `2`, `10` need no zero-padding; two spellings of one value (`1` and `01`) load as equal keys and are rejected here as `corrupt`. All historical physical segments must be present. A missing segment in the last partition can be repaired only by a non-empty same-key append; until repaired it blocks advancing the key. Missing `BOOL`/`U8` cannot be null-backfilled when the partition already has rows, but a zero-row segment needs no backfill.
 
-For a non-empty insert, the quoted-symbol form rebinds the target to the new logical view. Existing historical mmap segments are retained, while a segment receiving live rows becomes heap-backed. Queries and values that already retained the previous table remain stable snapshots; queries that resolve the symbol after the rebind see the new rows. Same-key growth rebuilds partition metadata and copies only the active segment; a later key builds a new tail. Batch incoming rows to avoid repeatedly copying a growing intraday segment.
+For a non-empty insert, the quoted-symbol form leaves the target bound to the grown view. Existing historical mmap segments are retained, while a segment receiving live rows becomes heap-backed. Queries and values that already retained the previous table remain stable snapshots; queries that resolve the symbol after the rebind see the new rows. The first same-key insert copies the active segment off its mapped file; a later key builds a new tail.
+
+Once the current partition is heap-backed, a same-key insert through a quoted symbol appends in place: when the binding is the only holder of the table, the batch lands in the existing segments with amortized growth, so the cost follows the rows appended, not the rows the partition already holds. The binding keeps the same table. If anything else holds the table or one of its columns — a snapshot bound to another name, a query still running over it — the insert copies the active segment instead and rebinds. The copy is a table of the binding's own, so the next insert appends in place again; the snapshot keeps its rows either way. By-value `(insert parted …)` always copies. A failed insert leaves the table with the rows it had.
 
 !!! warning "Memory only — no implicit durability"
     Live-tail insert does **not** create or change any on-disk partition, column, `.d`, or `.sym` file. An unpersisted tail is lost when the process exits. `upsert` is not supported on parted tables.

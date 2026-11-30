@@ -141,6 +141,23 @@ static inline int64_t as_i64(ray_t* x) {
     return x->i64; /* fallback */
 }
 
+/* A key or count argument a builtin reads as a position: an integer atom of
+ * a type as_i64 reads as its value (I64, I32, I16, U8), and for a vector of
+ * keys a vector of one of those types.  A float is not one (as_i64 reads its
+ * bits), nor a boolean; at (#1785) and drop take keys by this rule. */
+static inline bool ray_int_key_type(int8_t t) {
+    switch (t) {
+    case RAY_I64: case RAY_I32: case RAY_I16: case RAY_U8: return true;
+    default: return false;
+    }
+}
+static inline bool ray_int_key(ray_t* k) {
+    switch (k->type) {
+    case -RAY_I64: case -RAY_I32: case -RAY_I16: case -RAY_U8: return true;
+    default: return false;
+    }
+}
+
 static inline double as_f64(ray_t* x) {
     if (x->type == -RAY_F64) return x->f64;
     if (x->type == -RAY_F32) return (double)((float)x->f64);
@@ -170,37 +187,17 @@ static inline int both_f32_atoms(ray_t* a, ray_t* b) {
 
 /* RAY_ATOM_IS_NULL and ray_typed_null are in rayforce.h */
 
-/* Return a typed null for the promoted result type of two operands */
-static inline ray_t* null_for_promoted(ray_t* a, ray_t* b) {
-    if (a->type == -RAY_F64 || b->type == -RAY_F64)
-        return ray_typed_null(-RAY_F64);
-    if (a->type == -RAY_F32 || b->type == -RAY_F32)
-        return ray_typed_null(both_f32_atoms(a, b) ? -RAY_F32 : -RAY_F64);
-    if (a->type == -RAY_I64 || b->type == -RAY_I64)
-        return ray_typed_null(-RAY_I64);
-    if (a->type == -RAY_I32 || b->type == -RAY_I32)
-        return ray_typed_null(-RAY_I32);
-    if (a->type == -RAY_I16 || b->type == -RAY_I16)
-        return ray_typed_null(-RAY_I16);
-    return ray_typed_null(-RAY_I64);
+/* The atom type (negative) of + - * div % over two numeric atoms: the
+ * promotion table (ray_arith_type, core/types.h).  -RAY_I64 when either is
+ * not numeric. */
+static inline int8_t arith_atom_type(ray_t* a, ray_t* b) {
+    int8_t t = ray_arith_type((int8_t)-a->type, (int8_t)-b->type);
+    return t ? (int8_t)-t : -RAY_I64;
 }
 
-/* ══════════════════════════════════════════
- * Type promotion
- * ══════════════════════════════════════════ */
-
-/* Determine the promoted integer result type for two numeric operands.
- * Returns atom type code (negative). */
-static inline int8_t promote_int_type(ray_t* a, ray_t* b) {
-    if (a->type == -RAY_I64 || b->type == -RAY_I64) return -RAY_I64;
-    if (a->type == -RAY_I32 || b->type == -RAY_I32) return -RAY_I32;
-    if (a->type == -RAY_U8 || b->type == -RAY_U8) {
-        /* u8 op u8 -> u8, but u8 op i16 -> i16 etc */
-        if (a->type == -RAY_U8 && b->type == -RAY_U8) return -RAY_U8;
-        return (a->type == -RAY_I16 || b->type == -RAY_I16) ? -RAY_I16 : -RAY_I64;
-    }
-    if (a->type == -RAY_I16 || b->type == -RAY_I16) return -RAY_I16;
-    return -RAY_I64;
+/* Return a typed null for the promoted result type of two operands */
+static inline ray_t* null_for_promoted(ray_t* a, ray_t* b) {
+    return ray_typed_null(arith_atom_type(a, b));
 }
 
 /* Create a result atom of the given type from an int64_t value */
@@ -236,6 +233,7 @@ static inline int is_truthy(ray_t* x) {
     case -RAY_I16:  return x->i16 != 0;
     case -RAY_I32:  return x->i32 != 0;
     case -RAY_I64: case -RAY_DATE: case -RAY_TIME: case -RAY_TIMESTAMP:
+    case -RAY_TIMESPAN:
         return x->i64 != 0;
     case -RAY_F32: case -RAY_F64:   /* F32 atoms are stored widened */
         return x->f64 != 0.0 && x->f64 == x->f64;
@@ -340,7 +338,7 @@ static inline ray_t* collection_elem(ray_t* coll, int64_t i, int *allocated) {
             const char* sp = ray_str_vec_get(coll, i, &slen);
             return ray_str(sp ? sp : "", sp ? slen : 0);
         }
-        default:            *allocated = 0; return ray_error("type", NULL);
+        default:            *allocated = 0; return ray_error("type", "element: a %s value has no elements", ray_type_name(coll->type));
     }
 }
 
@@ -350,6 +348,7 @@ static inline int64_t elem_as_i64(ray_t* elem) {
     if (elem->type == -RAY_I64 || elem->type == -RAY_TIMESTAMP ||
         elem->type == -RAY_DATE || elem->type == -RAY_TIME ||
         elem->type == -RAY_SYM) return elem->i64;
+    if (elem->type == -RAY_BOOL) return (int64_t)(elem->b8 != 0);
     if (elem->type == -RAY_I32)  return (int64_t)elem->i32;
     if (elem->type == -RAY_I16)  return (int64_t)elem->i16;
     if (elem->type == -RAY_U8)   return (int64_t)elem->u8;
@@ -389,7 +388,7 @@ static inline int store_typed_elem(ray_t* vec, int64_t i, ray_t* elem) {
     }
     switch (vec->type) {
         case RAY_I64:       ((int64_t*)ray_data(vec))[i]  = elem_as_i64(elem); return 0;
-        case RAY_F64:       ((double*)ray_data(vec))[i]    = (elem->type == -RAY_F64) ? elem->f64 : (double)elem_as_i64(elem); return 0;
+        case RAY_F64:       ((double*)ray_data(vec))[i]    = (elem->type == -RAY_F64 || elem->type == -RAY_F32) ? elem->f64 : (double)elem_as_i64(elem); return 0;
         case RAY_F32:       ((float*)ray_data(vec))[i]     = (elem->type == -RAY_F32) ? (float)elem->f64 : (float)((elem->type == -RAY_F64) ? elem->f64 : (double)elem_as_i64(elem)); return 0;
         case RAY_I32:       ((int32_t*)ray_data(vec))[i]   = (int32_t)elem_as_i64(elem); return 0;
         case RAY_I16:       ((int16_t*)ray_data(vec))[i]   = (int16_t)elem_as_i64(elem); return 0;
@@ -440,11 +439,20 @@ static inline int store_typed_elem(ray_t* vec, int64_t i, ray_t* elem) {
  * ══════════════════════════════════════════ */
 
 ray_t* atomic_map_binary_op(ray_binary_fn fn, uint16_t dag_opcode, ray_t* left, ray_t* right);
+/* Vectors the typed temporal +/- integer pass answered (eval.c, #1302):
+ * a test counter, as ray_narrow_sum_routes. */
+extern _Atomic(uint64_t) ray_tempint_routes;
 ray_t* atomic_map_unary(ray_unary_fn fn, ray_t* arg);
+/* Whether x nests lists and dicts more than `limit` levels deep, measured
+ * without recursion (a table, a vector or an atom is one level).  For a
+ * walk that recurses per level and has no error path of its own: its
+ * caller refuses an input deeper than the walk is known to handle. */
+bool   ray_nests_deeper_than(ray_t* x, int64_t limit);
 ray_t* to_boxed_list(ray_t* x);
 ray_t* unbox_vec_arg(ray_t* x, ray_t** _bx);
 ray_t* call_lambda(ray_t* lambda, ray_t** call_args, int64_t argc);
 ray_t* call_fn1(ray_t* fn, ray_t* arg);
+void   ray_lambda_ready(ray_t* lambda);
 ray_t* ray_try_handle(ray_t* handler, ray_t* err_val);
 ray_t* call_fn2(ray_t* fn, ray_t* a, ray_t* b);
 ray_t* gather_by_idx(ray_t* vec, int64_t* idx, int64_t n);
@@ -482,6 +490,9 @@ ray_t* ray_wsum_fn(ray_t* x, ray_t* y);
 ray_t* ray_wavg_fn(ray_t* x, ray_t* y);
 ray_t* ray_min2_fn(ray_t* a, ray_t* b);
 ray_t* ray_max2_fn(ray_t* a, ray_t* b);
+/* (min a b) / (max a b) of a TIMESPAN and a number (atoms or vectors):
+ * answered by ray_timespan_binary as a TIMESPAN. */
+bool ray_minmax_span_number(ray_t* a, ray_t* b);
 
 /* In-place median (quickselect).  Caller owns the buffer; we permute
  * elements.  Returns NaN if n <= 0.  Used by aggr_med_per_group_buf in
@@ -503,6 +514,17 @@ ray_t* ray_quantile_per_group_buf(ray_t* src,
 
 /* Collection helpers (formerly static in eval.c, now in collection.c) */
 int    atom_eq(ray_t* a, ray_t* b);
+/* Hash consistent with atom_eq for hash sets over key cells (collection.c).
+ * Pass spans = ray_key_spans() over every cell the set will compare. */
+#define RAY_KEY_SPAN_ATOM 1
+#define RAY_KEY_SPAN_VEC  2
+/* Not a span bit: the key set holds no float atom and no TIMESPAN
+ * (ray_key_float_free), so atom_eq meets integer atoms exactly and they
+ * hash by their integer value, not their double (#1333). */
+#define RAY_KEY_EXACT_INT 4
+uint64_t ray_key_hash(ray_t* x, int spans);
+bool ray_key_float_free(ray_t* x);
+int      ray_key_spans(ray_t* x);
 ray_t* list_to_typed_vec(ray_t* list, int8_t orig_vec_type);
 
 /* Collection builtins (formerly static in eval.c, now in collection.c) */
@@ -599,7 +621,8 @@ ray_t* ray_concat_fn(ray_t* a, ray_t* b);
 /* Temporal builtins (formerly static in eval.c, now in temporal.c) */
 ray_t* ray_date_clock_fn(ray_t* arg);
 ray_t* ray_time_clock_fn(ray_t* arg);
-ray_t* ray_timestamp_clock_fn(ray_t* arg);
+ray_t* ray_time_utc_fn(ray_t** args, int64_t n);
+ray_t* ray_time_local_fn(ray_t** args, int64_t n);
 
 /* Sort builtins (formerly static in eval.c, now in sort.c) */
 ray_t* ray_asc_fn(ray_t* x);
@@ -656,6 +679,9 @@ ray_t* ray_syscmd_string_dispatch_fn(ray_t* x);
 ray_t* ray_sys_listen_fn(ray_t* x);
 ray_t* ray_sys_timeit_fn(ray_t** args, int64_t n);
 ray_t* ray_sys_env_fn(ray_t** args, int64_t n);
+/* `.sys.trust` — mark lambdas a restricted (-U) caller may run with the
+ * restriction lifted (lang/eval.c). */
+ray_t* ray_sys_trust_fn(ray_t* x);
 ray_t* ray_getenv_fn(ray_t* x);
 /* Filesystem metadata under .fs.* (issue #36).  Lean two: size +
  * directory-list.  Existence/is-file/is-dir reachable via try on
@@ -669,15 +695,21 @@ ray_t* ray_rc_fn(ray_t* x);
 ray_t* ray_diverse_fn(ray_t* x);
 ray_t* ray_get_fn(ray_t* dict, ray_t* key);
 ray_t* ray_remove_fn(ray_t* dict, ray_t* key);
-ray_t* ray_time_now_fn       (ray_t** args, int64_t n);
+ray_t* ray_time_mono_fn      (ray_t** args, int64_t n);
 ray_t* ray_time_timer_set_fn (ray_t** args, int64_t n);
 ray_t* ray_time_timer_del_fn (ray_t*  id);
+ray_t* ray_time_sleep_fn     (ray_t*  x);
 ray_t* ray_env_fn(ray_t* x);
 ray_t* ray_internals_fn(ray_t** args, int64_t n);
 ray_t* ray_memstat_fn(ray_t** args, int64_t n);
 ray_t* ray_prof_fn(ray_t** args, int64_t n);
 ray_t* ray_qlog_fn(ray_t** args, int64_t n);
+ray_t* ray_qlog_stats_fn(ray_t** args, int64_t n);
 ray_t* ray_qlog_enable_fn(ray_t** args, int64_t n);
+ray_t* ray_join_par_min_fn(ray_t** args, int64_t n);
+ray_t* ray_callprof_fn(ray_t** args, int64_t n);
+ray_t* ray_callprof_enable_fn(ray_t** args, int64_t n);
+ray_t* ray_callprof_reset_fn(ray_t** args, int64_t n);
 ray_t* ray_sysinfo_fn(ray_t** args, int64_t n);
 ray_t* ray_sys_args_fn(ray_t** args, int64_t n);
 ray_t* ray_ser_fn(ray_t* val);
@@ -687,6 +719,7 @@ ray_t* ray_hclose_fn(ray_t* x);
 ray_t* ray_hsend_fn(ray_t** args, int64_t n);
 ray_t* ray_hpost_fn(ray_t* handle, ray_t* msg);
 ray_t* ray_ipc_handle_fn(ray_t** args, int64_t n);
+ray_t* ray_ipc_handles_fn(ray_t** args, int64_t n);
 ray_t* ray_ipc_auto_journal_eval_fn(ray_t** args, int64_t n);
 ray_t* ray_ipc_txlimit_fn(ray_t** args, int64_t n);
 ray_t* ray_ipc_transport_fn(ray_t** args, int64_t n);
@@ -695,6 +728,7 @@ ray_t* ray_mc_unsub_fn(ray_t* topic);
 ray_t* ray_mc_pub_fn(ray_t* topic, ray_t* payload);
 ray_t* ray_mc_stats_fn(ray_t** args, int64_t n);
 ray_t* ray_set_splayed_fn(ray_t** args, int64_t n);
+ray_t* ray_append_splayed_fn(ray_t** args, int64_t n);
 ray_t* ray_get_splayed_fn(ray_t** args, int64_t n);
 ray_t* ray_get_parted_fn(ray_t** args, int64_t n);
 ray_t* ray_get_parted_tables_fn(ray_t** args, int64_t n);
@@ -708,10 +742,12 @@ ray_t* ray_log_open_fn(ray_t** args, int64_t n);
 ray_t* ray_log_status_fn(ray_t** args, int64_t n);
 ray_t* ray_log_write_fn(ray_t* expr);
 ray_t* ray_log_replay_fn(ray_t* path);
+ray_t* ray_log_replay_report_fn(ray_t* path);
 ray_t* ray_log_validate_fn(ray_t* path);
 ray_t* ray_log_roll_fn(ray_t** args, int64_t n);
 ray_t* ray_log_snapshot_fn(ray_t** args, int64_t n);
 ray_t* ray_log_sync_fn(ray_t** args, int64_t n);
+ray_t* ray_log_posts_fn(ray_t** args, int64_t n);
 ray_t* ray_log_close_fn(ray_t** args, int64_t n);
 ray_t* ray_log_purge_fn(ray_t** args, int64_t n);
 
@@ -723,6 +759,9 @@ ray_t* agg_group_indices(ray_t* source);
 ray_t* ray_println_fn(ray_t** args, int64_t n);
 ray_t* ray_show_fn(ray_t** args, int64_t n);
 ray_t* ray_format_fn(ray_t** args, int64_t n);
+ray_t* ray_repr_fn(ray_t** args, int64_t n);
+ray_t* ray_read_value_fn(ray_t** args, int64_t n);
+ray_t* ray_read_limits_fn(ray_t** args, int64_t n);
 ray_t* ray_resolve_fn(ray_t** args, int64_t n);
 ray_t* ray_timeit_fn(ray_t** args, int64_t n);
 ray_t* ray_exit_fn(ray_t* arg);
@@ -754,6 +793,13 @@ ray_t* ray_within_fn(ray_t* vals, ray_t* range);
 
 /* Query bridge builtins (formerly in eval.c, now in ops/query.c) */
 ray_t* ray_select_fn(ray_t** args, int64_t n);
+/* The function a call's head names, as the planner resolves it: a lexical
+ * local, else the global; the query's column frame does not hide it
+ * (#1814).  NULL when nothing is bound. */
+ray_t* ray_query_head_fn(int64_t sym_id);
+/* The aggregate opcode (OP_SUM, OP_COUNT, ...) of the function the name
+ * holds, 0 for none. */
+uint16_t ray_query_agg_opcode(int64_t sym_id);
 #ifdef DEBUG
 /* What a `try` handler receives for an engine error with this code and
  * message (lang/eval.c try_error_value): the {code msg} dict, or null
@@ -769,6 +815,13 @@ void ray_key_range_rows_set_for_test(int64_t rows);
 /* Bits kept of the derived-key grouping's key hash (ops/query.c dkh_hash),
  * so distinct keys collide; 0 restores the full 64 bits. */
 void ray_derived_key_hash_bits_set_for_test(int bits);
+void ray_derived_key_slot_budget_set_for_test(uint64_t bytes);
+void ray_derived_key_mem_budget_set_for_test(int64_t bytes);
+void ray_select_if_coded_off_for_test(bool off);
+/* The nth next ray_table_add_col (table/table.c) fails as an allocation in
+ * it would; 0 disarms.  The count left reads back: 0 once it ran. */
+void ray_table_add_col_fail_for_test(int nth);
+int  ray_table_add_col_fail_left_for_test(void);
 /* The two-pass grouping under a having cut (ops/query.c dk2_run): out[0]
  * its runs; of the last run, out[1] the groups emitted, out[2] the
  * candidate hashes, out[3] the groups made for colliding keys, out[4]
@@ -803,6 +856,8 @@ ray_t* ray_left_join_fn(ray_t** args, int64_t n);
 ray_t* ray_inner_join_fn(ray_t** args, int64_t n);
 ray_t* ray_full_join_fn(ray_t** args, int64_t n);
 ray_t* ray_anti_join_fn(ray_t** args, int64_t n);
+ray_t* ray_semi_mask_fn(ray_t** args, int64_t n);
+ray_t* ray_anti_mask_fn(ray_t** args, int64_t n);
 ray_t* ray_window_join_fn(ray_t** args, int64_t n);
 ray_t* ray_window_join1_fn(ray_t** args, int64_t n);
 ray_t* ray_asof_join_fn(ray_t** args, int64_t n);

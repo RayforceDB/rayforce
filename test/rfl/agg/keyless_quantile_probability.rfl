@@ -29,13 +29,13 @@
 (at (select {q: (quantile s P981) from: Q981}) 'q) -- [0.0]
 ((fn [P981] (at (select {q: (quantile s P981) from: Q981}) 'q)) 0.75) -- [18.0]
 ;; A caller lexical binding keeps SELECT precedence even when the source has a
-;; same-named column; without a lexical binding, the column still wins over a
-;; global scalar and leaves the existing median fallback intact.
+;; same-named column; without a lexical binding, the column wins over a global
+;; scalar: a probability per row, the builtin's type error, not the median.
 (set QC981 (table [s P981] (list (as 'F64 [0 8 16 24]) [1 2 3 4])))
 ((fn [P981] (at (select {q: (quantile s P981) from: QC981}) 'q)) 0.25) -- [6.0]
 ((fn [] (let P981 0.75) (at (select {q: (quantile s P981) from: QC981}) 'q))) -- [18.0]
 (set P981 0.25)
-(at (select {q: (quantile s P981) from: QC981}) 'q) -- [12.0]
+(at (select {q: (quantile s P981) from: QC981}) 'q) !- type
 (set PP981 50)
 (value (select {a: (percentile s 25) b: (percentile s PP981) from: Q981})) -- (list [6.0] [12.0])
 (set PP981 25)
@@ -46,3 +46,89 @@
 (at (select {q: (percentile s 25) from: G981 by: g asc: g}) 'q) -- [2.0 18.0]
 ;; Many distinct inputs/parameter slots; 40 outputs do not force the 4096-node arena to grow.
 (value (select {q0: (quantile (+ s 0) 0.25) q1: (quantile (+ s 1) 0.25) q2: (quantile (+ s 2) 0.25) q3: (quantile (+ s 3) 0.25) q4: (quantile (+ s 4) 0.25) q5: (quantile (+ s 5) 0.25) q6: (quantile (+ s 6) 0.25) q7: (quantile (+ s 7) 0.25) q8: (quantile (+ s 8) 0.25) q9: (quantile (+ s 9) 0.25) q10: (quantile (+ s 10) 0.25) q11: (quantile (+ s 11) 0.25) q12: (quantile (+ s 12) 0.25) q13: (quantile (+ s 13) 0.25) q14: (quantile (+ s 14) 0.25) q15: (quantile (+ s 15) 0.25) q16: (quantile (+ s 16) 0.25) q17: (quantile (+ s 17) 0.25) q18: (quantile (+ s 18) 0.25) q19: (quantile (+ s 19) 0.25) q20: (quantile (+ s 20) 0.25) q21: (quantile (+ s 21) 0.25) q22: (quantile (+ s 22) 0.25) q23: (quantile (+ s 23) 0.25) q24: (quantile (+ s 24) 0.25) q25: (quantile (+ s 25) 0.25) q26: (quantile (+ s 26) 0.25) q27: (quantile (+ s 27) 0.25) q28: (quantile (+ s 28) 0.25) q29: (quantile (+ s 29) 0.25) q30: (quantile (+ s 30) 0.25) q31: (quantile (+ s 31) 0.25) q32: (quantile (+ s 32) 0.25) q33: (quantile (+ s 33) 0.25) q34: (quantile (+ s 34) 0.25) q35: (quantile (+ s 35) 0.25) q36: (quantile (+ s 36) 0.25) q37: (quantile (+ s 37) 0.25) q38: (quantile (+ s 38) 0.25) q39: (quantile (+ s 39) 0.25) from: Q981})) -- (list [6.0] [7.0] [8.0] [9.0] [10.0] [11.0] [12.0] [13.0] [14.0] [15.0] [16.0] [17.0] [18.0] [19.0] [20.0] [21.0] [22.0] [23.0] [24.0] [25.0] [26.0] [27.0] [28.0] [29.0] [30.0] [31.0] [32.0] [33.0] [34.0] [35.0] [36.0] [37.0] [38.0] [39.0] [40.0] [41.0] [42.0] [43.0] [44.0] [45.0])
+;; A computed probability is the one the native call reads, not the median
+;; (#981): the select is evaluated as the builtin would be.
+(set P981 0.25)
+(quantile (at Q981 's) (+ P981 0)) -- 6.0
+(at (select {q: (quantile s (+ P981 0)) from: Q981}) 'q) -- [6.0]
+(at (select {q: (quantile s (+ 0.125 0.125)) from: Q981}) 'q) -- [6.0]
+(at (select {q: (quantile s (* 3 P981)) from: Q981}) 'q) -- [18.0]
+(at (select {p: (percentile s (* 100 P981)) from: Q981}) 'p) -- [6.0]
+(value (select {a: (quantile s (+ P981 0)) b: (quantile s 0.75) z: (sum t) from: Q981})) -- (list [6.0] [18.0] [16])
+(at (select {q: (quantile s (+ P981 0)) from: Q981 where: keep}) 'q) -- [12.0]
+((fn [x] (at (select {q: (quantile s (+ x 0)) from: Q981}) 'q)) 0.75) -- [18.0]
+(set QT981 (table [s] (list (as 'TIMESPAN [0 8 16 24]))))
+(at (select {q: (quantile s (+ P981 0)) from: QT981}) 'q) -- (enlist (quantile (at QT981 's) 0.25))
+;; Every other probability is evaluated as the builtin's argument, over the
+;; rows where: keeps, as by: evaluates it over a group's rows (#981): a value
+;; is honoured, and what the builtin refuses is its error, never the median.
+(set Q2981 (table [s t] (list (as 'F64 [0 8 16 24]) (as 'F64 [0.1 0.2 0.3 0.4]))))
+(set H981 (fn [] 0.25))
+(set HV981 (fn [x] (* x 0.25)))
+(at (select {q: (quantile s (H981)) from: Q2981}) 'q) -- [6.0]
+(at (select {q: (quantile s (HV981 3)) from: Q2981}) 'q) -- [18.0]
+(at (select {p: (percentile s (* 100 (H981))) from: Q2981}) 'p) -- [6.0]
+(quantile (at Q2981 's) (first (at Q2981 't))) -- 2.4
+(at (select {q: (quantile s (first t)) from: Q2981}) 'q) -- [2.4]
+(at (select {q: (quantile s (* 2.5 (first t))) from: Q2981}) 'q) -- [6.0]
+(quantile [8.0 16.0 24.0] 0.2) -- 11.2
+(at (select {q: (quantile s (first t)) from: Q2981 where: (> s 5)}) 'q) -- [11.2]
+(value (select {a: (quantile s (first t)) b: (sum s) c: (quantile s 0.5) from: Q2981})) -- (list [2.4] [48.0] [12.0])
+((fn [t] (at (select {q: (quantile s t) from: Q2981}) 'q)) 0.75) -- [18.0]
+(at (select {q: (quantile s (first t)) from: Q2981 by: s asc: s}) 'q) -- [0.0 8.0 16.0 24.0]
+;; A probability per row: the builtin's type error.
+(quantile (at Q2981 's) (at Q2981 't)) !- type
+(at (select {q: (quantile s t) from: Q2981}) 'q) !- type
+(at (select {q: (quantile s (* t 1)) from: Q2981}) 'q) !- type
+(at (select {q: (quantile s t) from: Q2981 by: s}) 'q) !- type
+(at (select {q: (quantile s [0.25 0.75]) from: Q2981}) 'q) !- type
+(set PV981 [0.25 0.5])
+(at (select {q: (quantile s PV981) from: Q2981}) 'q) !- type
+(at (select {q: (quantile s (+ PV981 0)) from: Q2981}) 'q) !- type
+(at (select {q: (quantile s 'a) from: Q2981}) 'q) !- type
+(at (select {q: (quantile s "x") from: Q2981}) 'q) !- type
+(at (try (select {q: (quantile s t) from: Q2981}) (fn [e] e)) 'msg) -- "quantile: probability must be a numeric atom"
+;; Out of range or null, literal, bound, computed or from a helper: domain.
+(quantile (at Q2981 's) 1.25) !- domain
+(at (select {q: (quantile s 1.25) from: Q2981}) 'q) !- domain
+(at (select {q: (quantile s -0.5) from: Q2981}) 'q) !- domain
+(at (select {q: (quantile s (+ P981 1)) from: Q2981}) 'q) !- domain
+(at (select {q: (quantile s (HV981 5)) from: Q2981}) 'q) !- domain
+(at (select {p: (percentile s 125) from: Q2981}) 'p) !- domain
+(set PO981 1.5)
+(at (select {q: (quantile s PO981) from: Q2981}) 'q) !- domain
+((fn [x] (at (select {q: (quantile s x) from: Q2981}) 'q)) 1.5) !- domain
+(at (try (select {q: (quantile s 1.25) from: Q2981}) (fn [e] e)) 'msg) -- "quantile: probability out of range"
+(at (try (select {p: (percentile s 125) from: Q2981}) (fn [e] e)) 'msg) -- "percentile: probability out of range"
+(quantile (at Q2981 's) 0Nf) !- domain
+(at (select {q: (quantile s 0Nf) from: Q2981}) 'q) !- domain
+(at (select {q: (quantile s 0N) from: Q2981}) 'q) !- domain
+(set PN981 0Nf)
+(at (select {q: (quantile s PN981) from: Q2981}) 'q) !- domain
+(at (try (select {q: (quantile s PN981) from: Q2981}) (fn [e] e)) 'msg) -- "quantile: probability must be non-null"
+;; No rows, an empty table or a where: that keeps none: no row for the
+;; probability to be wrong about, so the answer is dev's, as for a literal
+;; (one row, [0Nf], #1614), and by: gives no groups.  A probability that reads no
+;; column is still evaluated: an error in evaluating it is the select's.
+(set E981 (select {from: Q2981 where: (> s 99)}))
+(at (select {q: (quantile s 0.25) from: E981}) 'q) -- [0Nf]
+(at (select {q: (quantile s (first t)) from: E981}) 'q) -- [0Nf]
+(at (select {q: (quantile s t) from: E981}) 'q) -- [0Nf]
+(at (select {q: (quantile s 1.25) from: E981}) 'q) -- [0Nf]
+(at (select {q: (quantile s 0Nf) from: E981}) 'q) -- [0Nf]
+(at (select {q: (quantile s (HV981 5)) from: E981}) 'q) -- [0Nf]
+(at (select {p: (percentile s 125) from: E981}) 'p) -- [0Nf]
+((fn [t] (at (select {q: (quantile s t) from: E981}) 'q)) 1.5) -- [0Nf]
+(at (select {q: (quantile s (first t)) c: (count s) from: E981}) 'q) -- [0Nf]
+(count (select {q: (quantile s t) from: E981 by: t})) -- 0
+(count (select {q: (quantile s 1.25) from: E981 by: t})) -- 0
+(at (select {q: (quantile s (+ P981 'a)) from: E981}) 'q) !- type
+(at (select {q: (quantile s 0.25) from: Q2981 where: false}) 'q) -- [0Nf]
+(at (select {q: (quantile s (first t)) from: Q2981 where: false}) 'q) -- [0Nf]
+(at (select {q: (quantile s t) from: Q2981 where: false}) 'q) -- [0Nf]
+(at (select {q: (quantile s 1.25) from: Q2981 where: (> s 99)}) 'q) -- [0Nf]
+(at (select {q: (quantile s 0Nf) from: Q2981 where: (> s 99)}) 'q) -- [0Nf]
+;; An effect in the probability runs once.
+(set E981 0)
+(at (select {q: (quantile s (do (set E981 (+ E981 1)) 0.25)) from: Q2981}) 'q) -- [6.0]
+E981 -- 1

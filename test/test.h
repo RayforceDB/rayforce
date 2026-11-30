@@ -49,13 +49,35 @@ int ray_test_mkdir_p(const char* path);   /* mkdir -p path */
 
 /* Per-process scratch root.  Every "/tmp/..." path a test names goes
  * through ray_test_tmp(), which returns the string with each "/tmp" path
- * prefix moved under this process's own root (/tmp/rayforce_t.<pid>,
- * created at startup and removed at exit), so two suites running on one
+ * prefix moved under this process's own root ($TMPDIR/rayforce_t.<pid>,
+ * default /tmp, created at startup and removed at exit), so two suites running on one
  * host never share a file.  The argument may be a whole Rayfall source or
  * shell line: every "/tmp" path inside it moves.  The result is interned
  * and valid for the life of the process.  .rfl files get the same rewrite
  * when they are read.  Call it from the test thread only. */
 const char* ray_test_tmp(const char* s);
+/* Immutable startup snapshot; later fixture environment changes do not move it. */
+const char* ray_test_tmp_root(void);
+/* The directory the runner was started from, before it entered its private
+ * working directory; NULL when it never left it (the working directory is
+ * then the launch directory). */
+const char* ray_test_launch_dir(void);
+
+/* A test's child process (#1560).  The runtime's rule is that a forked
+ * child execs before it runs rayforce code: a forked copy keeps the
+ * parent's heaps, and spilled memory is not inherited at all (#1138).  A
+ * test that needs its code to run in a process of its own (under a
+ * resource limit, say) spawns this binary as `--child NAME ARG...`: a fresh
+ * process that runs the child NAME registered in test/main.c with the
+ * arguments, and _exits with what it returns.  The child does its own
+ * setup and takes every path it needs, resolved, from its arguments (it has
+ * no ray_test_tmp root).  args ends with NULL.  The pid, or -1.  POSIX. */
+typedef int (*test_child_fn)(int argc, char** argv);
+int test_child_spawn(const char* name, const char* const* args);
+/* Spawn, wait, and return the child's exit status: 0..255 when it exited,
+ * 128 + the signal when a signal ended it, -1 when it could not run. */
+int test_child_run(const char* name, const char* const* args);
+const char* test_self_exe(void);
 
 /* Disarm every global store / decode / bind test hook and clear a pending
  * interrupt request.  Teardowns of suites that arm hooks call it, so a test
@@ -69,6 +91,21 @@ void ray_test_hooks_off(void);
  * heap memory (mmod 0) after a generation-2 one: residency asserts take the
  * generation into account so the rest of the test still runs in both. */
 bool ray_test_equiv_pass(void);
+
+/* HAS_NULLS against the payload (#1167).  A sentinel-typed vector's null
+ * flag is the gate every reader checks before it looks at a cell, so it has
+ * to agree with a scan for the type's NULL sentinel: clear means no sentinel
+ * anywhere, set means at least one.  A slice reads its parent's flag, which
+ * may cover nulls outside the window, so for a slice only the first half is
+ * required.  Types without a sentinel (BOOL, U8, SYM, STR, lists) always
+ * agree.  On a mismatch, writes the reason to why[0..cap) and returns false. */
+union ray_t;
+bool ray_test_nulls_agree(union ray_t* v, char* why, size_t cap);
+#define TEST_ASSERT_NULLS_AGREE(v, label) do {                         \
+    char _why[192];                                                    \
+    if (!ray_test_nulls_agree((v), _why, sizeof _why))                 \
+        FAILF("%s: %s", (label), _why);                                \
+} while (0)
 #define TEST_ASSERT_LOADED_MMOD(v, gen0_mmod) \
     TEST_ASSERT_EQ_U((v)->mmod, ray_test_equiv_pass() ? 0u : (unsigned)(gen0_mmod))
 

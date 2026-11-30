@@ -56,6 +56,7 @@
  *   Bit  0x02       -RAY_I64 atoms:  RAY_ATTR_GRAPH (ray_rel_t* CSR handle in .i64)
  *   Bit  0x04       -RAY_I64 atoms:  RAY_ATTR_HNSW (HNSW handle in .i64)
  *   Bit  0x08       vectors:         RAY_ATTR_HAS_INDEX (index ray_t* in aux[0..7])
+ *   Bit  0x08       -RAY_I64 atoms:  RAY_ATTR_EMBMODEL (embedding model handle in .i64)
  *   Bit  0x10       vectors:         RAY_ATTR_SLICE
  *   Bit  0x20       -RAY_SYM:        ATTR_QUOTED (quoted/literal symbol; default = name reference)
  *   Bit  0x20       -RAY_I64 atoms:  RAY_ATTR_DLPROG (Datalog program handle in .i64)
@@ -93,11 +94,34 @@
  * answers it as one value, as it answers a string element of a collection,
  * not character by character as it answers a lone string literal. */
 #define RAY_ATTR_STR_CELL     0x01
+
+/* RAY_ATTR_ORDER_NOTES (RAY_TABLE): the order notes this table's columns
+ * carry hold for this table.  A HASH or PART index may note that the rows
+ * of each group are ordered by another column, named by symbol
+ * (idxop.h order_sym); the note travels with the column vector, and a
+ * column moves freely between tables, so it is only true of the table it
+ * was made for.  The sort that writes a note marks its result, a splayed
+ * load marks the table it returns, and xcol, xcols, select, update and
+ * left-join carry the mark from the table they read when each noted column
+ * and the column its note names are the same objects there
+ * (ray_table_carry_order_notes).  Any other table lacks it, an in-place
+ * column edit clears it, and asof-join trusts a note only on a right table
+ * that has it.  A save of a table without it writes no note.
+ * Never on the wire (RAY_SERDE_ATTR_WIRE_MASK). */
+#define RAY_ATTR_ORDER_NOTES  0x01
 #define RAY_ATTR_GRAPH        0x02
 
 /* I64 atom carries an owning ray_hnsw_t* in its .i64 slot.
- * Checked by HNSW builtins before dereferencing.  User must (hnsw-free h). */
+ * Checked by HNSW builtins before dereferencing.  User must (.emb.hnsw.free h). */
 #define RAY_ATTR_HNSW         0x04
+
+/* I64 atom carries a counted reference to a ray_embmodel_t (an embedding
+ * model: its tokenizer and weights) in its .i64 slot.  A model never changes
+ * once opened, so every handle shares the one object: a copy of the atom
+ * takes a reference of its own and the last release frees the model.
+ * Reuses 0x08 (RAY_ATTR_HAS_INDEX on vectors); the -RAY_I64 type tag
+ * disambiguates. */
+#define RAY_ATTR_EMBMODEL     0x08
 
 /* I64 atom carries an owning dl_program_t* (a Datalog program) in its .i64
  * slot.  Checked by the dl-* builtins before dereferencing, so a forged/plain
@@ -107,6 +131,22 @@
  * -RAY_I64 type tag disambiguates.  The heap finalizer frees the program when
  * its owning atom is released; users may call (dl-free h) for early release. */
 #define RAY_ATTR_DLPROG       0x20
+
+/* The attrs that mark an I64 atom as a process-local handle (a graph, a
+ * vector index, an embedding model or a Datalog program): its .i64 slot is
+ * a pointer into this process.  Such an atom has no wire form and must
+ * never be copied into a plain I64 cell, where it would read as an
+ * ordinary integer.
+ *
+ * This mask is the one list of handle kinds.  A new kind of handle is
+ * added here and nowhere else: the serializer, the journal snapshot, the
+ * table builder, the vector builders and the query planner all test this
+ * mask (or ray_is_handle_atom), never the bits one by one. */
+#define RAY_HANDLE_ATTRS (RAY_ATTR_GRAPH | RAY_ATTR_HNSW | RAY_ATTR_EMBMODEL | RAY_ATTR_DLPROG)
+
+static inline bool ray_is_handle_atom(const ray_t* x) {
+    return x && x->type == -RAY_I64 && (x->attrs & RAY_HANDLE_ATTRS);
+}
 
 /* Vector is a linked column.  The 8 bytes of the aux union at offset
  * 8 (i.e. parent->_idx_pad / parent->slice_offset / parent->str_pool
@@ -154,6 +194,22 @@ ray_t*    ray_cow(ray_t* v);
 /* Test seam: ray_alloc on this thread returns NULL for `count` calls,
  * starting with the nth from now; nth 0 disarms. */
 void ray_alloc_fail_set_for_test(int64_t nth, int64_t count);
+/* How many allocations on this thread are still to come before the armed
+ * failure (0: it fired, or none is armed). */
+int64_t ray_alloc_fail_armed_for_test(void);
+/* Pool tasks running on this thread (raised by pool.c), and: the armed
+ * failure skips allocations made inside one (true) or counts them. */
+extern _Thread_local int ray_test_in_pool_task;
+void ray_alloc_fail_skip_tasks_for_test(bool skip);
+/* Test seam: the pools a heap may hold (0: RAY_MAX_POOLS), how many pools
+ * share a size before the next ones double (0: the default), and the most
+ * doublings (UINT32_MAX: the default; 0: standard pools only, the old
+ * ceiling).  See heap_add_pool. */
+void ray_heap_test_pool_growth(uint32_t max_pools, uint32_t grow_every, uint32_t grow_max);
+/* Test seam: a pool of an order above `max_order` is refused by RAM and
+ * spill file alike, as on a box with room for neither (0 disarms).
+ * Disarmed by ray_test_hooks_off. */
+void ray_heap_test_pool_refuse(uint8_t max_order);
 #endif
 
 /* ===== Memory Statistics ===== */
@@ -233,8 +289,10 @@ void     ray_heap_init(void);
 void     ray_heap_destroy(void);
 
 /* Detach the calling thread from its heap WITHOUT tearing the heap down:
- * the heap stays registered with its pools intact and is handed to the next
- * thread that calls ray_heap_init().
+ * the heap stays registered and is handed to the next thread that calls
+ * ray_heap_init().  It keeps the pools that hold a live block; its empty
+ * pools are unmapped and the pages of its other free blocks given back,
+ * since no maintenance point visits an idle heap.
  *
  * This is what a thread that exits must use.  A cross-thread free resolves
  * the owning heap through ray_heap_registry and pushes the block onto it
@@ -255,7 +313,15 @@ void     ray_heap_reclaim_worker(ray_heap_t* h);
 void     ray_heap_push_pending(ray_heap_t* heap);
 void     ray_heap_drain_pending(void);
 uint8_t  ray_order_for_size(size_t data_size);
+/* Explicit reader admission path. Charges include headers exactly once.
+ * Direct blocks use exact-size cache matches only; ordinary ray_alloc is unchanged. */
+bool ray_alloc_charge(size_t data_size, size_t* charge);
+ray_t* ray_alloc_admitted(size_t data_size, size_t limit, size_t* charge);
 void     ray_mem_stats(ray_mem_stats_t* out);
+/* Test driver: restart this thread's heap peak (peak_bytes) at its current
+ * footprint.  Heaps are recycled and merged, so without it a test's
+ * peak-bytes would carry whatever ran earlier in the same process. */
+void     ray_mem_peak_reset_for_test(void);
 bool     ray_mem_trace_begin(void);
 void     ray_mem_trace_end(ray_mem_trace_t* out);
 
@@ -329,6 +395,20 @@ int64_t ray_heap_spill_discard_count(void);
  * Compiled only under DEBUG, as the test objects are. */
 #ifdef DEBUG
 void ray_heap_test_scribble(bool on);
+/* Direct blocks advised for transparent huge pages so far (the advice
+ * taken): a fresh anonymous block over the direct cache's budget, on a
+ * memory budget of 48 GB and up, where every NUMA node has the free huge
+ * pages for it (Linux).  And the bytes of those still live.  For tests. */
+int64_t ray_heap_direct_huge_count(void);
+int64_t ray_heap_direct_huge_outstanding(void);
+/* ray_raw_transient_bytes calls that found a transient block.  For tests. */
+int64_t ray_heap_direct_transient_count(void);
+/* The memory budget from which direct blocks take huge pages and an early
+ * page release (48 GB; 0 restores it).  For tests. */
+void ray_heap_test_direct_huge_min_budget(int64_t bytes);
+/* Take transparent huge pages as on (1) or off (0) in the kernel, or ask
+ * the kernel again (-1: ray_vm_thp_enabled).  For tests. */
+void ray_heap_test_direct_thp(int on);
 #endif
 
 /* ray_alloc whose data bytes read as zero, on the calling thread: a block
@@ -374,9 +454,12 @@ typedef struct {
     int    swap_fd;       /* -1 = anonymous (ray_vm_free); >=0 = file-backed spill */
     int    locked;        /* locked against swap-out (heap_lock) */
     char*  swap_path;     /* spill file to unlink+free on release; NULL if anon */
-    int    fresh;         /* mapped for this allocation (its pages read as zero),
+    uint8_t fresh;        /* mapped for this allocation (its pages read as zero),
                              not taken from the reuse cache */
-    char   _pad1[RAY_DIRECT_HDR - sizeof(size_t) - 3 * sizeof(int) - sizeof(char*)];
+    uint8_t huge;         /* advised for transparent huge pages (the advice
+                             taken: heap_alloc_direct), counted in the bytes
+                             outstanding until freed */
+    char   _pad1[RAY_DIRECT_HDR - sizeof(size_t) - 2 * sizeof(int) - sizeof(char*) - 2];
 } ray_direct_hdr_t;
 _Static_assert(sizeof(ray_direct_hdr_t) == RAY_DIRECT_HDR, "direct hdr must be 32B");
 
@@ -406,6 +489,16 @@ static inline bool ray_direct_file_backed(const ray_t* v) {
  * other block, and where the platform cannot punch a mapped range.  True
  * when pages were punched out. */
 bool ray_raw_discard(void* p, size_t from, size_t upto);
+
+/* The data capacity of ray_alloc_raw block `p` when ray_free_raw will unmap
+ * it at once and its pages may go first — an anonymous direct block over
+ * the direct cache's budget, not locked against swap, on a memory budget
+ * of 48 GB and up, not advised for huge pages (transparent huge pages off,
+ * or too few free on some node when it was mapped) — else 0.
+ * Such a block's pages may be released ahead of the free (ray_vm_release,
+ * from any thread, in parallel), which leaves the single-threaded munmap
+ * nothing to walk. */
+size_t ray_raw_transient_bytes(const void* p);
 
 /* Anonymous (RAM-resident, OOM-killable) pool, direct and sys bytes currently
  * committed.  Allocations that would push this past the anon watermark
@@ -457,10 +550,14 @@ void    ray_heap_unlock_idle(void);
 typedef struct {
     uint16_t heap_id;     /* owning heap ID (for cross-thread free) */
     uint8_t  pool_order;  /* pool's top order */
-    uint8_t  _pad;
+    uint8_t  magic;       /* RAY_POOL_HDR_MAGIC: part of the signature ray_pool_hdr_valid reads */
     uint32_t parked_ms;   /* when it was last parked, ms, wrapping (heap_park_empty_pools) */
     void*    vm_base;     /* original mmap base (for ray_vm_free on Windows) */
 } ray_pool_hdr_t;
+#define RAY_POOL_HDR_MAGIC 0xA5
+/* The header block's len: no object has a negative length, so no live
+ * block reads as a header, whatever its aux bytes hold. */
+#define RAY_POOL_HDR_LEN   ((int64_t)0x9E3779B97F4A7C15ULL)
 
 _Static_assert(sizeof(ray_pool_hdr_t) <= 16,
                "ray_pool_hdr_t must fit in ray_t aux (16 bytes)");
@@ -517,7 +614,6 @@ typedef struct {
     int      swap_fd;      /* fd when backed=1; -1 otherwise */
     uint8_t  pool_order;   /* pool order for munmap sizing */
     uint8_t  backed;       /* 0 = anon mmap, 1 = file-backed swap */
-    uint8_t  hugepage;     /* 1 = THP hint issued (Linux); 0 otherwise */
     uint8_t  parked    : 1;  /* empty, its blocks off the freelists
                               * (heap_park_empty_pools) */
     uint8_t  discarded : 1;  /* parked spill pool whose pages were discarded
@@ -554,40 +650,54 @@ static inline bool ray_is_pool_hdr(ray_t* b) {
            ray_atomic_load(&b->rc) == 1;
 }
 
+/* Whether the min-block at `base` (a 32 MB boundary) is the header of the
+ * pool holding address v.  A block at an interior 32 MB boundary of a
+ * larger pool — a live min-block of a grown pool (heap_add_pool), or bytes
+ * of the one block of an oversized pool — lands at the same boundary, so
+ * the block signature (order, mmod, rc) is not enough: the header also
+ * has the length RAY_POOL_HDR_LEN (negative: no object's), carries
+ * RAY_POOL_HDR_MAGIC, claims a pool order a pool can have, sits at
+ * a base aligned to that pool's size (a 64 MB pool starts at a 64 MB
+ * boundary: a candidate at the odd 32 MB boundary inside it is rejected),
+ * covers v, and names the mapping it came from (vm_base: the base itself
+ * on POSIX, at most a pool size below it where the mapping is trimmed to
+ * alignment) — a live block's aux bytes there hold a pointer to another
+ * object, never one into its own 32 MB.  A candidate that fails is passed
+ * over and the walk goes on to the next boundary below. */
+static inline bool ray_pool_hdr_valid(ray_t* b, uintptr_t base, uintptr_t v) {
+    if (!ray_is_pool_hdr(b) || b->len != RAY_POOL_HDR_LEN) return false;
+    const ray_pool_hdr_t* hdr = (const ray_pool_hdr_t*)b;
+    uint8_t po = hdr->pool_order;
+    if (hdr->magic != RAY_POOL_HDR_MAGIC || po < RAY_HEAP_POOL_ORDER || po > RAY_HEAP_MAX_ORDER)
+        return false;
+    uintptr_t size = BSIZEOF(po);
+    if ((base & (size - 1)) != 0 || v < base || v >= base + size) return false;
+    uintptr_t vm = (uintptr_t)hdr->vm_base;
+    return vm <= base && base - vm < size;
+}
+
 static inline ray_pool_hdr_t* ray_pool_of(ray_t* v) {
-    /* Standard pools (32 MB, self-aligned): one AND gives the base.
-     * Oversized pools need a downward walk but are rare. */
+    /* Standard pools (32 MB, self-aligned): one AND gives the base.  Larger
+     * pools (grown, oversized) need a downward walk, one 32 MB stride at a
+     * time: at most 2^k - 1 strides for a pool of 2^k standard sizes. */
     uintptr_t stride = BSIZEOF(RAY_HEAP_POOL_ORDER);  /* 32 MB */
     uintptr_t base = (uintptr_t)v & ~(stride - 1);
-    ray_t* hb = (ray_t*)base;
-    ray_pool_hdr_t* hdr = (ray_pool_hdr_t*)base;
 
-    /* Fast path: a real pool header sits at this 32 MB boundary (99%+ of
-     * calls).  Gate on the header signature, NOT pool_order alone: a
-     * 32 MB-aligned block in the INTERIOR of an oversized pool lands here
-     * too, and trusting its overlaid pool_order byte would resolve it to
-     * itself — after which heap_coalesce's buddy walk runs past the real
-     * mapping and faults at pool_base+0x14 (the rc field). */
-    if (RAY_LIKELY(ray_is_pool_hdr(hb))) {
-        if (hdr->pool_order == RAY_HEAP_POOL_ORDER)
-            return hdr;                          /* standard pool */
-        if (hdr->pool_order > RAY_HEAP_POOL_ORDER &&
-            hdr->pool_order <= RAY_HEAP_MAX_ORDER &&
-            (uintptr_t)v < base + BSIZEOF(hdr->pool_order))
-            return hdr;                          /* oversized header at boundary */
-    }
+    /* Fast path: the pool header sits at this 32 MB boundary (99%+ of
+     * calls).  ray_pool_hdr_valid, not the overlaid pool_order byte alone:
+     * a block at an interior 32 MB boundary of a larger pool lands here too,
+     * and trusting it would resolve the pool to that block — after which
+     * heap_coalesce's buddy walk runs past the real mapping and faults at
+     * pool_base+0x14 (the rc field). */
+    if (RAY_LIKELY(ray_pool_hdr_valid((ray_t*)base, base, (uintptr_t)v)))
+        return (ray_pool_hdr_t*)base;
 
-    /* Oversized pool: the header is one or more 32 MB strides below v. */
+    /* A larger pool: the header is one or more 32 MB strides below v. */
     for (;;) {
         if (base < stride) break;
         base -= stride;
-        hdr = (ray_pool_hdr_t*)base;
-        ray_t* hdr_blk = (ray_t*)base;
-        if (ray_is_pool_hdr(hdr_blk) &&
-            hdr->pool_order >= RAY_HEAP_POOL_ORDER &&
-            hdr->pool_order <= RAY_HEAP_MAX_ORDER &&
-            (uintptr_t)v < base + BSIZEOF(hdr->pool_order))
-            return hdr;
+        if (ray_pool_hdr_valid((ray_t*)base, base, (uintptr_t)v))
+            return (ray_pool_hdr_t*)base;
     }
 
     /* No signature-valid header covers v.  Pool headers are always at a

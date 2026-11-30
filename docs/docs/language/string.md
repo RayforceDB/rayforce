@@ -43,16 +43,17 @@ Rayforce provides two distinct string column representations, each optimized for
 
 ## Null Propagation
 
-All string operations in Rayforce follow strict null propagation semantics:
+String operations in Rayforce follow these null semantics:
 
 - **Null input produces null output** — if any required input row is null, the output row is null
-- **CONCAT is null if any argument is null**
+- **`replace`'s `from` and `to` are text, not null inputs.** A `""` input row gives `""`, but an empty `to` deletes each match, `(replace "ab" "a" "")` is `"b"`, and an empty `from` matches nothing, `(replace "ab" "" "Q")` is `"ab"`. The same holds in a query, keyless, under `where:` and `by:`, and in `update`
+- **`concat` is the exception: the null is empty text.** `""` (and the SYM null `'`) joins as no characters, wherever it comes from: a literal, a column's cell or an expression. `(concat "" "a")` is `"a"`, and in a query `(concat s "!")` over `["x" ""]` is `["x!" "!"]` and `(concat s "")` is `["x" ""]`. A row is `""` only when every operand is empty
 - Null propagation applies uniformly to both RAY_SYM and RAY_STR columns
 - Null state is carried through the execution pipeline per morsel (1024 elements)
 
 `""` is the STR/SYM null: `strlen` maps it to a null length, `sum` and `avg` skip it, and the `avg` of an all-empty group is null.
 
-In the C API DAG, null propagation is handled automatically per morsel. String transformation opcodes (STRLEN, UPPER/LOWER/TRIM, SUBSTR, REPLACE, CONCAT) propagate nulls: null input rows produce null output rows. CONCAT is null if any argument is null.
+In the C API DAG, null propagation is handled automatically per morsel. String transformation opcodes (STRLEN, UPPER/LOWER/TRIM, SUBSTR, REPLACE) propagate nulls: null input rows produce null output rows. CONCAT reads a null operand as empty text, as the `concat` builtin does.
 
 ## String Functions
 
@@ -63,16 +64,24 @@ Rayfall exposes the common string transforms as direct builtins. On vector input
 **`(concat a b)`** — binary
 
 Concatenates two string arguments. Works on string atoms and vectors element-wise.
+The STR null `""` is empty text here, not a null that nulls the result, the
+same in a direct call and on every query route (projection, `where:`, `by:`,
+`update`). A direct call takes two arguments; inside a query, `concat`
+takes 2 to 255 operands on every route, a `by:` projection and a helper
+included, and joins them left to right: `(concat s "-" u)`.
 
 ```lisp
-(concat "hello" " world")
+(concat "hello" " world")   ; "hello world"
+(concat "" "a")             ; "a"
+(concat ["x" ""] "!")       ; ["x!" "!"]
+(concat ["x" ""] "")        ; ["x" ""]
 ```
 
 ### like
 
 **`(like str pattern)`** — binary · element-wise
 
-Case-sensitive glob pattern matching. Returns a boolean (or boolean vector for vector input). Supports `*` (match any sequence of characters) and `?` (match any single character). Works on both RAY_SYM and RAY_STR columns.
+Case-sensitive glob pattern matching. Returns a boolean (or boolean vector for vector input). Supports `*` (match any sequence of characters) and `?` (match any single character). Works on both RAY_SYM and RAY_STR columns. The pattern is a string atom, written or computed (`(like name (first p))`), matched against every row; or a string column or vector, matched row by row, each row's text against that row's pattern (`(like name pat)` with `pat` a STR column), with a `length` error when the two have different lengths. Any other pattern, a symbol, a SYM column or a number, is a `type` error, in a query as in a direct call. A query's `ilike` takes its pattern the same way.
 
 ```lisp
 (like "hello world" "*world")
@@ -113,7 +122,7 @@ Extracts a substring using a 1-based start position and a length. Start values b
 
 **`(replace str from to)`** — variadic · atom/vector · lazy-aware
 
-Replaces all occurrences of `from` with `to`. The `from` and `to` arguments must be string or symbol atoms.
+Replaces all occurrences of `from` with `to`. The `from` and `to` arguments must be string or symbol atoms. An empty `to` deletes each occurrence; an empty `from` matches nothing and returns the input unchanged; an empty input gives `""`.
 
 ```lisp
 (replace "banana" "na" "NA")
@@ -127,12 +136,20 @@ Replaces all occurrences of `from` with `to`. The `from` and `to` arguments must
 
 **`(split str delimiter)`** — binary · element-wise
 
-Splits each string element by the given delimiter and returns a list of string vectors. Each element in the result is a vector of the split parts. Null input produces null output.
+Splits a string or symbol at each occurrence of the delimiter, a string atom, and returns the parts as a list of strings. A delimiter that is empty, or longer than the input, leaves the input whole. A string vector, a symbol vector or a list of string or symbol atoms splits each element: the result is a list with one entry per element, the list that element splits into. The null string and the null symbol split as the empty string, into `(list "")`. A list item that is not a string or symbol atom is a `type` error. With an integer vector instead of a delimiter, `split` cuts its input at those positions.
 
 ```lisp
 (split "a,b,c" ",")
+; (list "a" "b" "c")
 
 (split "hello world" " ")
+; (list "hello" "world")
+
+(split ["a b" "c d e"] " ")
+; (list (list "a" "b") (list "c" "d" "e"))
+
+(split ['a.b 'c] ".")
+; (list (list "a" "b") (list "c"))
 ```
 
 ### str-find
@@ -176,6 +193,37 @@ ray> (format "Hello, %!" "world")
 ray> (format "% + % = %" 1 2 3)
 "1 + 2 = 3"
 ```
+
+In a query, `format` is element-wise: over a column it renders each row's value, one string per row, on every route (a projection, `update`, a `by:` output or key, an aggregate's argument, `where:`), so `(update {v: (format "%-%" s u) from: t})` gives `"x-a"` for the row where `s` is `"x"` and `u` is `"a"`. Any other argument (a bound vector, an aggregate) is one value. Outside a query a vector is a value like any other and is rendered whole: `(format "%" [1 2])` is `"[1 2]"`.
+
+### repr
+
+**`(repr value [max-bytes])`**
+
+In a query `repr` is element-wise, as `format` is: over a column it writes each row's value.
+
+Returns Rayfall source text that reads back to the same value. Unlike
+`format`, `repr` preserves narrow integer types, the shortest exact
+floating-point text (including negative zero), symbols of any spelling, GUIDs,
+empty typed vectors and the generic list, dictionary and table kinds. The text
+is evaluable with `(eval (parse ...))` and is the text
+[`read-value`](read-value.md) reads without evaluating anything.
+
+```lisp
+ray> (repr [1i 2i])
+"[1i 2i]"
+
+ray> (repr (dict ['a 'b] [1 2]))
+"(dict (as 'SYM (list \"a\" \"b\")) (list 1 2))"
+
+ray> (repr (list 1h "x" 'a))
+"(list 1h \"x\" (as 'SYM \"a\"))"
+```
+
+`repr` fails with a `format` error for values that have no data text:
+functions, builtins and error values, including when they are nested. Output
+beyond `max-bytes` (default 8 MiB) is a `limit` error, never a truncated
+string.
 
 ## String Operations in the DAG
 

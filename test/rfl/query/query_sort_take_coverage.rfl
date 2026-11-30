@@ -332,11 +332,13 @@
 (select {c: (count x) by: (+ nosuch 1) from: Trk}) !- schema
 (select {c: (count x) by: (reverse nosuch) from: Trk where: (> x 1)}) !- schema
 (select {c: (count x) by: (nosuchfn x) from: Trk}) !- name
-;; a name the key binds itself, by let or set in a do, is no column; a key
-;; that binds names is left to the evaluator, which reports any unknown one
+;; a name the key binds itself, by let or set in a do, is no column: the
+;; do's earlier forms run first, once, and its last form is then planned as
+;; if it stood alone, so an unknown column in it reads as schema, as above,
+;; and a name read before the form that binds it is unknown (#1650)
 (value (select {c: (count x) by: (do (let qk x) (reverse qk)) from: Trk})) -- (value (select {c: (count x) by: (reverse x) from: Trk}))
 (at (select {c: (count x) by: (do (set qkg x) (reverse qkg)) from: Trk}) (quote c)) -- [2 2 1 1]
-(select {c: (count x) by: (do (let qk x) (reverse nosuch)) from: Trk}) !- name
+(select {c: (count x) by: (do (let qk x) (reverse nosuch)) from: Trk}) !- schema
 (select {c: (count x) by: (do (reverse qk2) (let qk2 x)) from: Trk}) !- name
 ;; a name bound inside nested forms, by set or let in a do, an if, or
 ;; through a binder called by another name, is the evaluator's to resolve:
@@ -837,8 +839,13 @@
 (lcio Qlc [1 4 5]) -- (lcio Ulc [1 4 5])
 (- (at (.sys.mem) 'sort-perpart-runs) Bso) -- 2
 (set Bso (at (.sys.mem) 'sort-perpart-runs))
+;; an empty set holds no row, so every partition prunes, with or without
+;; statistics: a plain and a compressed save run the same sorts (#1344)
 (count (lcio Qlc [])) -- 0
-(- (at (.sys.mem) 'sort-perpart-runs) Bso) -- 2
+(lcio Qlc []) -- (lcio Ulc [])
+(set Bso (at (.sys.mem) 'sort-perpart-runs))
+(count (lcio Qlc [])) -- 0
+(- (at (.sys.mem) 'sort-perpart-runs) Bso) -- 1
 (set Bso (at (.sys.mem) 'sort-perpart-runs))
 (at (select {x: x from: Qlc where: (within x [2 5]) desc: x take: 3}) 'x) -- [5 4 3]
 (- (at (.sys.mem) 'sort-perpart-runs) Bso) -- 2
@@ -865,12 +872,10 @@
 (set Lwm (list [true false true false true true]))
 (set gwm (fn [] [true false true false true true]))
 (set cyl (fn [t] (at t 'y)))
-(select {x: x from: Qlc where: (first Lwm) desc: x take: 3}) !- schema
-(select {x: x from: Ulc where: (first Lwm) desc: x take: 3}) !- schema
-;; xfail BUG: the first of a global list holding a mask raises schema
-;; ("column 'Lwm' not found") in a where: on the flat table too, where it
-;; should filter by the mask
-;; (at (select {x: x from: Ulc where: (first Lwm) desc: x take: 3}) 'x) -- [6 5 3]
+;; a global list is one whole value (#1570): its first is the mask, which
+;; filters the rows, parted and flat alike
+(at (select {x: x from: Qlc where: (first Lwm) desc: x take: 3}) 'x) -- [6 5 3]
+(at (select {x: x from: Ulc where: (first Lwm) desc: x take: 3}) 'x) -- [6 5 3]
 (at (select {x: x from: Qlc where: (gwm) desc: x take: 3}) 'x) -- [6 5 3]
 (select {x: x from: Qlc where: (gwm) asc: x}) -- (select {x: x from: Ulc where: (gwm) asc: x})
 (at (select {x: x from: Qlc where: (in y (cyl (select {y: y from: Qlc where: (> x 4)}))) desc: x take: 3}) 'x) -- [6 5]
@@ -909,9 +914,9 @@
 (select {x: x from: Qlc where: (not-in x (- (/ y 5) 2)) asc: x}) -- (select {x: x from: Ulc where: (not-in x (- (/ y 5) 2)) asc: x})
 (select {x: x from: Qlc where: (> (bin y y) 2) asc: x take: 2}) -- (select {x: x from: Ulc where: (> (bin y y) 2) asc: x take: 2})
 (select {x: x from: Qlc where: (in x (concat (- (/ y 5) 2) [9])) asc: x}) -- (select {x: x from: Ulc where: (in x (concat (- (/ y 5) 2) [9])) asc: x})
-(select {x: x from: Qlc where: (> (* 5 y) (inner-prod x x)) asc: x}) -- (select {x: x from: Ulc where: (> (* 5 y) (inner-prod x x)) asc: x})
-(select {x: x from: Qlc where: (> (* 0.01 y) (cos-dist x y)) asc: x}) -- (select {x: x from: Ulc where: (> (* 0.01 y) (cos-dist x y)) asc: x})
-(select {x: x from: Qlc where: (> (* 3 y) (l2-dist x (* 0 x))) asc: x}) -- (select {x: x from: Ulc where: (> (* 3 y) (l2-dist x (* 0 x))) asc: x})
+(select {x: x from: Qlc where: (> (* 5 y) (.emb.inner-prod x x)) asc: x}) -- (select {x: x from: Ulc where: (> (* 5 y) (.emb.inner-prod x x)) asc: x})
+(select {x: x from: Qlc where: (> (* 0.01 y) (.emb.cos-dist x y)) asc: x}) -- (select {x: x from: Ulc where: (> (* 0.01 y) (.emb.cos-dist x y)) asc: x})
+(select {x: x from: Qlc where: (> (* 3 y) (.emb.l2-dist x (* 0 x))) asc: x}) -- (select {x: x from: Ulc where: (> (* 3 y) (.emb.l2-dist x (* 0 x))) asc: x})
 (- (at (.sys.mem) 'sort-perpart-runs) Brw) -- 0
 ;; a lookup into a value by a column and a membership in a subquery's
 ;; result (its table as long as a partition) are no forms the DAG
@@ -1011,7 +1016,7 @@
 (- (at (.sys.mem) 'sort-perpart-runs) Brw) -- 2
 ;; the clock verbs read the clock, not a row: answered on the whole table
 (set Brw (at (.sys.mem) 'sort-perpart-runs))
-(at (select {x: x from: Pwr where: (< 0 (as 'I64 (timestamp 'local))) desc: x take: 2}) 'x) -- [6 5]
+(at (select {x: x from: Pwr where: (< 0 (as 'I64 (.time.local))) desc: x take: 2}) 'x) -- [6 5]
 (- (at (.sys.mem) 'sort-perpart-runs) Brw) -- 0
 ;; a concat of collections is not row-wise (it changes the length)
 (set Brw (at (.sys.mem) 'sort-perpart-runs))
@@ -1021,14 +1026,13 @@
 (set Bsd (at (.sys.mem) 'sort-perpart-runs))
 (count (select {x: x from: Qlc where: (>= (rand 6 100) 0) desc: x take: 2})) -- 2
 (- (at (.sys.mem) 'sort-perpart-runs) Bsd) -- 0
-;; count and count(distinct) of a bound vector (a lambda parameter, a let,
-;; a global) count the collection, whole, in every group, whatever its name
-;; (functions.md: counting a constant collection returns its length): a
-;; parameter named like a column is no column, on every count-distinct
-;; route (the composite rewrite, the per-group kernel, the high-cardinality
-;; global hash, the eval-level grouping), flat, splayed and parted, with and
-;; without take:.  The routes read the column of the name.  A key a local
-;; holds groups by the local's values.
+;; count and count(distinct) of a bound vector as long as the table (a
+;; lambda parameter, a let, a global) read it as a column, as sum does
+;; (#1462): each group counts its own slice, whatever the name, a parameter
+;; named like a column included, on every count-distinct route (the
+;; composite rewrite, the per-group kernel, the high-cardinality global
+;; hash, the eval-level grouping), flat, splayed and parted, with and
+;; without take:.  A key a local holds groups by the local's values.
 (.db.splayed.set "/tmp/rfl_cklocal/c/2024.01.01/t/" (table [k y] (list [1 1 2] [10 10 20])))
 (.db.splayed.set "/tmp/rfl_cklocal/c/2024.01.02/t/" (table [k y] (list [2 3 3] [30 40 50])))
 (.db.splayed.set "/tmp/rfl_cklocal/d/t/" (table [k y] (list [1 1 2 2 3 3] [10 10 20 30 40 50])))
@@ -1039,12 +1043,12 @@
 (set cdl (fn [tbl y] (at (select {c: (count (distinct y)) by: k from: tbl}) 'c)))
 (set cdle (fn [tbl y] (at (select {c: (count (distinct (+ y 0))) by: k from: tbl}) 'c)))
 (set cdz (fn [tbl z] (at (select {c: (count (distinct z)) by: k from: tbl}) 'c)))
-(cdl Tcd Vcd) -- [4 4 4]
+(cdl Tcd Vcd) -- [2 1 1]
 (cdl Tcd Vcd) -- (cdz Tcd Vcd)
 (cdl Tcd Vcd) -- (cdle Tcd Vcd)
-(cdl Scd Vcd) -- [4 4 4]
-(cdl Pcd Vcd) -- [4 4 4]
-(cdz Pcd Vcd) -- [4 4 4]
+(cdl Scd Vcd) -- [2 1 1]
+(cdl Pcd Vcd) -- [2 1 1]
+(cdz Pcd Vcd) -- [2 1 1]
 ;; a helper that reads a column, itself or through another helper, reads
 ;; the rows: its operand is counted per group, as sum sees it
 (set gycd (fn [] y))
@@ -1062,32 +1066,30 @@
 ((fn [tbl y] (at (select {c: (count y) by: k from: tbl}) 'c)) Tcd Vcd) -- ((fn [tbl z] (at (select {c: (count z) by: k from: tbl}) 'c)) Tcd Vcd)
 (set cdlt (fn [tbl y] (select {c: (count (distinct y)) by: k from: tbl desc: c take: 1})))
 (set cdltn (fn [tbl y] (select {c: (count (distinct y)) by: k from: tbl desc: c})))
-(value (cdlt Tcd Vcd)) -- (list [1] [4])
+(value (cdlt Tcd Vcd)) -- (list [1] [2])
 (cdlt Tcd Vcd) -- (select {from: (cdltn Tcd Vcd) take: 1})
 (cdlt Scd Vcd) -- (select {from: (cdltn Scd Vcd) take: 1})
 (cdlt Pcd Vcd) -- (select {from: (cdltn Pcd Vcd) take: 1})
 (set cdlw (fn [tbl y] (at (select {c: (count (distinct y)) by: k from: tbl where: (> k 1)}) 'c)))
-(cdlw Tcd Vcd) -- [4 4]
-(cdlw Pcd Vcd) -- [4 4]
+(cdlw Tcd Vcd) -- [1 1]
+(cdlw Pcd Vcd) -- [1 1]
 (cdlw Tcd Vcd) -- ((fn [tbl z] (at (select {c: (count (distinct z)) by: k from: tbl where: (> k 1)}) 'c)) Tcd Vcd)
-;; NOTE: sum and first of a bound vector of the table's length stay row-wise
-;; on the DAG grouping (s below is per group), unlike count: that
-;; inconsistency is kept as it is
-(value ((fn [tbl y] (select {c: (count (distinct y)) s: (sum y) by: k from: tbl})) Tcd Vcd)) -- (list [1 2 3] [4 4 4] [3 6 8])
+;; sum reads the same slice of the bound vector as count does
+(value ((fn [tbl y] (select {c: (count (distinct y)) s: (sum y) by: k from: tbl})) Tcd Vcd)) -- (list [1 2 3] [2 1 1] [3 6 8])
 ;; a scalar local is no list, as outside a query
 (cdl Tcd 7) !- type
 (cdl Pcd 7) !- type
 ;; over 50000 groups (the global hash): the column y has 2 values per group,
-;; the parameter 3 values in all
+;; the parameter one value per group (k and k+60000 agree modulo 3)
 (set Nhc 120000)
 (set Thc (table [k y] (list (% (til Nhc) 60000) (til Nhc))))
-(distinct (cdl Thc (% (til Nhc) 3))) -- [3]
+(distinct (cdl Thc (% (til Nhc) 3))) -- [1]
 (count (cdl Thc (% (til Nhc) 3))) -- 60000
 ;; dense keys take the composite (K, X) rewrite
 (set Tdn (table [k y] (list (% (til 1200) 3) (% (til 1200) 4))))
-(cdl Tdn (% (til 1200) 6)) -- [6 6 6]
+(cdl Tdn (% (til 1200) 6)) -- [2 2 2]
 (cdl Tdn (% (til 1200) 6)) -- (cdz Tdn (% (til 1200) 6))
-(value (cdlt Tdn (% (til 1200) 6))) -- (list [0] [6])
+(value (cdlt Tdn (% (til 1200) 6))) -- (list [0] [2])
 ;; a key a local holds, or a global vector, groups by its values
 (set Kcd [1 1 1 2 2 2])
 (set cdk (fn [tbl k] (at (select {c: (count (distinct y)) by: k from: tbl}) 'c)))
@@ -1116,15 +1118,17 @@
 (value (cdkw Tcd Kcd)) -- (list [1 2] [1 3])
 (value (cdkw Pcd Kcd)) -- (list [1 2] [1 3])
 (value (cdkw Tcd Kcd)) -- (value ((fn [tbl k] (select {c: (count y) by: k from: tbl where: (> y 15)})) Tcd Kcd))
-;; a bound vector of another length than the table is a collection too; an
-;; operand over a column of another length (a take of it) has no value for
-;; some rows: the per-group kernel read past it
+;; a bound list is a collection; a bound vector of another length than the
+;; table is a length error, as in every aggregate (#1462); an operand over a
+;; column that gives no value per row (a take of it) is each group's, as in
+;; every other aggregate (#1803): the per-group kernel read past it whole
 (set Tln (table [k y] (list (% (til 1000) 10) (til 1000))))
 (cdl Tln (list "a" "b")) -- (cdz Tln (list "a" "b"))
 (distinct (cdl Tln (list "a" "b"))) -- [2]
-(distinct (cdl Tln [1 2])) -- [2]
-(distinct (cdl Thc [1 2])) -- [2]
-(select {c: (count (distinct (take y 2))) by: k from: Tln}) !- length
+(cdl Tln [1 2]) !- length
+(cdl Thc [1 2]) !- length
+(at (select {c: (count (distinct (take y 2))) by: k from: Tln}) 'c) -- [2 2 2 2 2 2 2 2 2 2]
+(at (select {c: (count (distinct (take y 2))) by: k from: Tln}) 'c) -- (at (select {c: (count (take y 2)) by: k from: Tln}) 'c)
 ;; a named key must have one value per row of the table, under a where: too
 ;; (a key as long as the rows the where: keeps is no key of the table)
 ((fn [t k] (select {c: (count (distinct y)) by: k from: t where: (> y 15)})) Tcd [7 7 8 8]) !- length
@@ -1158,7 +1162,10 @@ Ctg -- 1
 ;; the eval-level route copies the columns its clauses name, not the other
 ;; eight (a whole copy peaked at 13 MB here; the aggregate route stays
 ;; under 0.7 MB, 1.25 MB with a carried key; a where: on the key's hidden
-;; name carries it at 1.35 MB, 5.8 MB as a whole copy)
+;; name carries it at 1.35 MB, 5.8 MB as a whole copy).  A value key groups
+;; on v2 as a column key does (#1460): under a where: its serial path peaks
+;; at 3.1 MB on these 40000 rows, a column key's at 2.5 MB; over 4M flat
+;; rows both routes peak at 0.46 MB.
 (.db.splayed.set "/tmp/rfl_cklocal/m/2024.01.01/t/" (table [k y a b c d e f g h] (list (% (til 20000) 7) (til 20000) (til 20000) (til 20000) (til 20000) (til 20000) (til 20000) (til 20000) (til 20000) (til 20000))))
 (.db.splayed.set "/tmp/rfl_cklocal/m/2024.01.02/t/" (table [k y a b c d e f g h] (list (% (til 20000) 7) (+ 20000 (til 20000)) (til 20000) (til 20000) (til 20000) (til 20000) (til 20000) (til 20000) (til 20000) (til 20000))))
 (set Pmk (.db.parted.get "/tmp/rfl_cklocal/m/" 't))
@@ -1166,7 +1173,7 @@ Ctg -- 1
 (set Kmk (% (til 40000) 5))
 (set fmk (fn [t k] (select {s: (sum y) by: k from: t where: (> y 15)})))
 (set gmk (fn [t k] (select {s: (count (distinct y)) by: k from: t where: (> y 15)})))
-(< (at (.mem.ts (fmk Pmk Kmk)) 'peak-live-bytes) 1000000) -- true
+(< (at (.mem.ts (fmk Pmk Kmk)) 'peak-live-bytes) 4000000) -- true
 (< (at (.mem.ts (gmk Pmk Kmk)) 'peak-live-bytes) 8000000) -- true
 (fmk Pmk Kmk) -- (fmk Fmk Kmk)
 (set hmk (fn [t k] (select {s: (sum y) by: k from: t where: (> k 1)})))
@@ -1184,8 +1191,9 @@ Ctg -- 1
 ((fn [t k] (value (select {c: (count (distinct y)) by: k from: t where: (< k 3)}))) Pcd Kcr) -- (list [1 2] [2 2])
 ((fn [t k] (value (select {c: (count (distinct y)) by: k from: t where: (== k 1)}))) Pcd Kcr) -- (list [1] [2])
 ;; the aggregate grouping by a local named like a column, under a where:
-;; on that name, reads the local on a parted table too (it raised length)
-((fn [t k] (value (select {c: (sum y) by: k from: t where: (> k 1)}))) Pcd Kcr) -- (list [2 3] [90 20])
+;; on that name, reads the local on a parted table too (it raised length);
+;; its groups come first-seen, as the count-distinct form's above (#1460)
+((fn [t k] (value (select {c: (sum y) by: k from: t where: (> k 1)}))) Pcd Kcr) -- (list [3 2] [20 90])
 ((fn [t k] (value (select {c: (sum y) by: k from: t where: (> k 1)}))) Pcd Kcr) -- ((fn [t k] (value (select {c: (sum y) by: k from: t where: (> k 1)}))) Tcd Kcr)
 ;; the key's own name in an aggregate reads the local as any other name of
 ;; that value does on the same grouping

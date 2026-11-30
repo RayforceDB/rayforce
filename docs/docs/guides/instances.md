@@ -50,7 +50,7 @@ Instances that read the same tables share the operating system's page cache, so 
 
 ## Sharing a database
 
-**Readers.** Any number of instances can read the same splayed or partitioned tables. A reader sees either the whole previous version of a table or the whole new one, and a table it has already loaded stays valid when another process rewrites it.
+**Readers.** Any number of instances can read the same splayed or partitioned tables. A reader sees either the whole previous version of a table or the whole new one, and a table it has already loaded stays valid when another process rewrites it. The shared symbol file is appended to in place by a writer: a reader that opens it meanwhile sees the symbols counted when it opened the file and takes in the ones appended since at its next read of the database, and a table it already holds keeps its own. A symbol file replaced at the same path, as by a rebuild moved into place, is read afresh at the next mount while the tables read from the old file keep the old one (see [Append-Only .sym Files](../storage/index.md#append-only-sym-files)). Overwriting a mounted root's files in place (`cp` over existing files) is not supported. A table already held may then read wrong strings or values until it is released, and a mount of a symbol file rewritten in place, other than by an append, fails with `corrupt`. Replace files by renaming new ones into place.
 
 **One writer per database.** Only one process at a time may write a database: `.db.splayed.set`, a `.csv` or `.parquet` import into an existing root, or a live `insert` into a partitioned table followed by its rollover. All tables and partitions of a database share the root's symbol file.
 
@@ -63,7 +63,7 @@ Instances that read the same tables share the operating system's page cache, so 
 (.sys.exec "mv /db/.stage/2026.10.02 /db/2026.10.02")
 ```
 
-**Files.** Never change table files in place: no `cp` over them, no `rsync --inplace`, no `truncate`, no editors. Instances that have the table open see the change at once, its stored statistics no longer match the data, and a shortened file crashes them with `SIGBUS`. Replace tables with `.db.splayed.set`, or write a new file and rename it over the old one. The same applies to files written with `write`, `write-bytes` and `hnsw-save`, which rewrite their target in place.
+**Files.** Never change table files in place: no `cp` over them, no `rsync --inplace`, no `truncate`, no editors. Instances that have the table open see the change at once, its stored statistics no longer match the data, and a shortened file crashes them with `SIGBUS`. Replace tables with `.db.splayed.set`, or write a new file and rename it over the old one. The same applies to files written with `write`, `write-bytes` and `.emb.hnsw.set`, which rewrite their target in place.
 
 **Versions.** All instances that share a database must run the same rayforce version; upgrade them together.
 

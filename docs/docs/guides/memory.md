@@ -29,6 +29,7 @@ Call `(.sys.mem)` to get a snapshot of the current heap's allocation statistics.
 | `anon-committed` | i64 | Anonymous RAM the heap has committed (pools, direct and sys blocks; spill excluded) |
 | `anon-peak` | i64 | High-water mark of `anon-committed` |
 | `anon-watermark` | i64 | Spill threshold: set by `-m SIZE`, see [section 8](#8-total-ram-and-out-of-core-spill) |
+| `decode-cache-bytes` | i64 | Decoded copies of compressed table columns kept from one statement to the next (a string column's pool and a parted column's segments included); trimmed to a quarter of `anon-watermark` at statement boundaries |
 
 It also returns diagnostic `*-perpart-runs` counters and the symbol-table size;
 the [`.sys.mem` reference](../namespaces/sys.md#sys-mem) documents every key.
@@ -115,8 +116,7 @@ leaves the process:
   A heap of another live thread, such as an embedding's own thread, is left
   to that thread.
 - A block keeps its first page, which holds its free-list links, and blocks
-  under 8 KiB keep all their pages. Under transparent huge pages only the
-  whole 2 MiB regions inside a block are released.
+  under 8 KiB keep all their pages.
 - The free pages of a [spill pool](#8-total-ram-and-out-of-core-spill) are
   the spill file's page cache, which releasing would not free. They go back
   only when the whole pool is empty and unmapped, and a heap keeps its last
@@ -296,6 +296,14 @@ completes (slowly) instead of being terminated. The progress bar's `used / total
 figure shows the footprint approaching total RAM; spill begins below it, at the
 watermark.
 
+Before a large block spills, the heap gives back the empty pools it holds
+for small blocks: those of the allocating thread's heap, then, while no
+parallel operator is running, those of the idle worker threads, one worker
+after another until the block fits. The workers' pools are given back only
+when the block is allocated on the thread that runs queries; a heap of
+another live thread, such as an embedding's own thread, is left to that
+thread.
+
 ### Checking total RAM
 
 ```lisp
@@ -356,10 +364,16 @@ bounds only its own
 locking: on a machine shared by several heavy rayforce processes, give each a
 `-m` that adds up, or turn locking off.
 
-A spill file is mapped shared.  An embedding process that `fork()`s and keeps
-running rayforce code in the child shares the spilled blocks with the parent
-instead of getting its own copy, so the child must not write them; run the
-child through `exec` (as `.sys.exec` does) or start it before anything spills.
+A spill file is mapped shared, and a `fork()`ed child does not inherit the
+mapping: spilled pool blocks, spilled large blocks and spilled off-heap blocks
+are absent from the child, so the child can never write the parent's spilled
+memory.  A forked child that runs rayforce code must therefore `exec` (as
+`.sys.exec` does): one that keeps running in the forked copy faults if it
+reaches a spilled block.  Copying the spilled bytes into every child instead
+would bring them back into RAM in each one, a `fork()` followed by `exec`
+included.  A child forked before anything spills inherits ordinary memory and
+is unaffected.  This applies to Linux, macOS and the BSDs; Windows does not
+spill to files.
 
 ## 9. Practical Patterns
 

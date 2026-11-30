@@ -34,8 +34,30 @@
 ;; a scalar aggregate that reads no column binds nothing of the table:
 ;; it flattens none of it
 (set pk0 (at (.sys.mem) 'peak-bytes))
-(at (select {x: (count [1 2 3]) from: Pmw}) 'x) -- [3]
+(at (select {x: (count (til 3)) from: Pmw}) 'x) -- [3]
 (< (- (at (.sys.mem) 'peak-bytes) pk0) (/ Bmw 4)) -- true
+;; a written vector of another length is refused before anything is read
+(set pk0 (at (.sys.mem) 'peak-bytes))
+(select {x: (count [1 2 3]) from: Pmw}) !- length
+(< (- (at (.sys.mem) 'peak-bytes) pk0) (/ Bmw 4)) -- true
+;; a free vector as long as the table (#1462): keyless it is read whole and
+;; flattens nothing; under where: only the columns the select names are
+;; flattened beside it, never the whole table (half of it bounds a compressed
+;; table, whose where: column is decoded: 1.16 MB of 3.84 MB, where the whole
+;; table flattened is 7.2 MB)
+(set Wmw (til (* 8 Nmw)))
+(set pk0 (at (.sys.mem) 'peak-bytes))
+(at (select {x: (count Wmw) from: Pmw}) 'x) -- [40000]
+(< (- (at (.sys.mem) 'peak-bytes) pk0) (/ Bmw 4)) -- true
+(set pk0 (at (.sys.mem) 'peak-bytes))
+(at (select {x: (count Wmw) from: Pmw where: (> k 100)}) 'x) -- [39899]
+(< (- (at (.sys.mem) 'peak-bytes) pk0) (/ Bmw 2)) -- true
+(at (select {x: (count Wmw) from: Pmw where: (> k 100)}) 'x) -- (at (select {x: (count k) from: Pmw where: (> k 100)}) 'x)
+;; through an inlined helper too: the rewritten query is what names columns
+(set Hmw (fn [x] (+ x (count Wmw))))
+(set pk0 (at (.sys.mem) 'peak-bytes))
+(at (select {x: (Hmw 0) from: Pmw where: (> k 100)}) 'x) -- [39899]
+(< (- (at (.sys.mem) 'peak-bytes) pk0) (/ Bmw 2)) -- true
 (set pk0 (at (.sys.mem) 'peak-bytes))
 (at (select {x: (first (asc [3 1 2])) from: Pmw}) 'x) -- [1]
 (< (- (at (.sys.mem) 'peak-bytes) pk0) (/ Bmw 4)) -- true
@@ -239,3 +261,34 @@
 (map (fn [p] (select {from: T2 where: (> rid 3) by: instrument n: (count (distinct v))})) (til 50))
 (count T2) -- 786
 (sum (at (select {from: T2 where: (> rid 3) by: instrument n: (count (distinct v))}) 'n)) -- 784
+
+;; A grouped aggregate over an expression decodes the columns the
+;; expression reads, not the table: over a compressed splayed table the
+;; column no clause names stays encoded ((.idx.info T 'z) 'materialized).
+;; Binding every column decoded the whole table for an aggregate that read
+;; one column of it.  The decodes kept for the next statement ((.sys.mem)
+;; 'decode-cache-bytes) count a STR decode with its pool, which .idx.info's
+;; raw_bytes also holds: slots and pool.
+(.sys.exec "rm -rf /tmp/rfl_deccache")
+(set Ndc 70000)
+(set Tdc (table [k d z s] (list (% (til Ndc) 977) (+ 2013.07.01 (% (til Ndc) 31)) (til Ndc) (concat "past the inline slot: " (as 'STR (% (* (til Ndc) 7919) 100003))))))
+(.db.splayed.set "/tmp/rfl_deccache/t/" Tdc {compress: true})
+(set Fdc (.db.splayed.get "/tmp/rfl_deccache/t/"))
+(at (.idx.info Fdc 'z) 'materialized) -- false
+(set rdc (select {from: Fdc by: k f: (min (dd d))}))
+(count rdc) -- 977
+(at rdc 'f) -- (at (select {from: Tdc by: k f: (min (dd d))}) 'f)
+(at (.idx.info Fdc 'z) 'materialized) -- false
+(at (.idx.info Fdc 's) 'materialized) -- false
+;; the STR decode is kept with its pool (texts past the 12-byte inline slot):
+;; the cache grows by at least raw_bytes, which is the slots and the pool
+(set cbdc (at (.sys.mem) 'decode-cache-bytes))
+(set rdc (select {from: Fdc by: k l: (max (strlen s))}))
+(at rdc 'l) -- (at (select {from: Tdc by: k l: (max (strlen s))}) 'l)
+(at (.idx.info Fdc 's) 'materialized) -- true
+(> (at (.idx.info Fdc 's) 'raw_bytes) (* 16 Ndc)) -- true
+(>= (- (at (.sys.mem) 'decode-cache-bytes) cbdc) (at (.idx.info Fdc 's) 'raw_bytes)) -- true
+(at (.idx.info Fdc 'z) 'materialized) -- false
+(set Fdc 0)
+(set rdc 0)
+(.sys.exec "rm -rf /tmp/rfl_deccache")

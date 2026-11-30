@@ -23,10 +23,10 @@ Both arguments are passed unevaluated (`try` is a special form). The handler is 
 (try
   (+ 1 "hello")
   (fn [err] (println "caught:" err)))
-; caught: {code:type msg:"cannot add i64 and str"}
+; caught: {code:type msg:"cannot add i64 and str" usage:"(+ <left: num, date, time, timestamp or timespan> <right: the same kinds>)"}
 ```
 
-When an error occurs without an explicit `raise`, the handler receives a dict of what the engine raised: `code`, the error's class as a symbol (`'type`, `'io`, `'name`, ...), and `msg`, its message as a string (`""` when the error carries none). The REPL prints the same error as `error: type: cannot add i64 and str`. Inside a function the handler gets the same dict as at the top level, so a long-running process can report what failed and carry on:
+When an error occurs without an explicit `raise`, the handler receives a dict of what the engine raised: `code`, the error's class as a symbol (`'type`, `'io`, `'name`, ...), and `msg`, its message as a string (`""` when the error carries none). An error from a builtin called with the wrong arguments also has `usage`, the call shape as a string (see [Usage Lines](#usage-lines)): a field of its own, so `msg` is exactly what the builtin wrote and nothing has to be cut off it to compare it. The REPL prints the same error as `error: type: cannot add i64 and str; usage: (+ <left: num, date, time, timestamp or timespan> <right: the same kinds>)`. An error raised inside a function also has `trace`, where it was raised (see [Where It Was Raised](#where-it-was-raised)). So a long-running process can report what failed and carry on:
 
 ```lisp
 (set safe (fn [f x]
@@ -37,6 +37,53 @@ When an error occurs without an explicit `raise`, the handler receives a dict of
 ```
 
 If the dict itself can't be built because memory has run out, the handler gets `null` instead.
+
+### Where It Was Raised
+
+An error raised inside a function carries its frames in `trace`: a list of dicts `{file line col}`, innermost first, the same frames the uncaught report prints (see [How Errors Display in the REPL](#how-errors-display-in-the-repl)). The first is the point in the body that failed, then each call that led to it, up to the `try`: the call site in the body that holds the `try`, or the top-level call when the `try` is at the top level. `file` is the script's path as it was given, or `repl` for text typed or sent without one; `line` and `col` count from 1, as in the report.
+
+In a script `report.rfl`, run with `rayforce report.rfl`:
+
+```lisp
+(set inner (fn [x] (+ x 'a)))
+(set outer (fn [x] (+ 1 (inner x))))
+(println (try (outer 5) (fn [e] (at e 'trace))))
+; [{file:"report.rfl" line:1 col:20} {file:"report.rfl" line:2 col:25} {file:"report.rfl" line:3 col:15}]
+```
+
+Each line typed at the REPL is a text of its own, so there every frame is on line 1 of `repl`.
+
+A function a builtin calls back (the function given to `map`, `fold` or `pmap`) adds its frames the same way. At most 16 frames are kept; when there are more, a last element `{more: n}` gives the count of the rest. The frames hold no source text and no function names.
+
+There is no `trace` key when nothing was raised inside a function: an error in an expression at the top level, such as `(try (+ 1 'a) (fn [e] e))`, gives `{code msg usage}` only, and an error inside a function that was built without its source text (`(eval (parse "(fn ...)"))`) has a frame only for the call site that called it. A `raise` hands the handler the raised value itself, so it has no trace. A handler that is a plain value builds no dict and no trace, so a `try` used as a fallback in a loop costs nothing more than before.
+
+### Errors From a Server
+
+An error that comes back from a server over IPC has the server's frames as `remote`, next to `trace` (the frames on this side, when `.ipc.send` was called inside a function). They have the same shape as `trace`: where the server raised it, then each call up to the request, ending with the request's own text (`repl`, line 1):
+
+```lisp
+(set h (.ipc.open "127.0.0.1:5100"))
+(try (.ipc.send h "(outer 5)") (fn [e] (at e 'remote)))
+; (list {file:"srv.rfl" line:1 col:20} {file:"srv.rfl" line:2 col:32} {file:"repl" line:1 col:1})
+```
+
+A server started with `-U` sends only the frames in the request's own text (the text it parsed for this request, not other text that is the same), and one `{hidden: n}` in place of the frames of its own code, with no file, line or name of them:
+
+```lisp
+(try (.ipc.send h "(+ 1 (outer 5))") (fn [e] (at e 'remote)))
+; (list {hidden:2} {file:"repl" line:1 col:6})
+```
+
+The REPL prints the server's frames under the error line, escaped as every error line is (see [Text from elsewhere in an error line](#text-from-elsewhere-in-an-error-line)):
+
+```text
+error: name: 'column' undefined
+  on server: srv.rfl:1:20
+  on server: srv.rfl:2:32
+  on server: repl:1:1
+```
+
+A server that predates this sends no frames, and the error has no `remote` key. The wire details are in [IPC & Serialization](../storage/ipc.md#errors-with-the-servers-frames).
 
 !!! note "Division by zero is not an error"
 
@@ -98,7 +145,7 @@ Occur when an operation receives the wrong argument type:
 
 ```text
 (+ 1 "hello")
-; error: type
+; error: type: cannot add i64 and str; usage: (+ <left: num, date, time, timestamp or timespan> <right: the same kinds>)
 ```
 
 Arithmetic, comparison, and most builtins check argument types and produce type errors for mismatches.
@@ -109,8 +156,41 @@ Occur when a function receives the wrong number of arguments:
 
 ```text
 (+ 1)
-; error: arity — + expects 2 arguments
+; error: arity: +: takes 2 arguments, got 1; usage: (+ <left: num, date, time, timestamp or timespan> <right: the same kinds>)
 ```
+
+### Usage Lines
+
+A builtin called with the wrong arguments gives the call shape in `usage`, a field of the error next to
+`code` and `msg`: each argument's name and type, in the order the builtin takes them, so a caller (a person
+or a program) sees what to change without looking the function up. `msg` is unchanged, what the builtin
+wrote; the REPL prints the usage after it, and `try` hands it to the handler as the dict's third key:
+
+```text
+(top [5 1 9 3])
+; error: arity: top: takes 2 arguments, got 1; usage: (top <x: vector> <n: int>)
+
+(try (top [5 1 9 3]) (fn [e] e))
+; {code:arity msg:"top: takes 2 arguments, got 1" usage:"(top <x: vector> <n: int>)"}
+
+(try (mavg [1 2 3] 2) (fn [e] (at e 'usage)))
+; "(mavg <window: int> <x: numeric vector>)"
+```
+
+Match on `code` for the class of the error and read `usage` to show the shape; do not match on the text of `msg`.
+
+The order differs between builtins (`mavg` takes its window first, `top` its vector first), which is
+what the usage line is for. Where a builtin gets its arguments in the wrong order the message says so:
+
+```text
+(take 3 [1 2 3])
+; error: type: take: the collection comes first and the count second, but the first argument is the count (i64) and the second is I64; write (take <collection> <count>)
+```
+
+Only errors about the call get a usage line (`type`, `length`, `rank`, `arity`, and a `domain` error
+about the argument list). An error from a bad value, such as an index out of range, does not. An error
+raised by code a builtin runs (a function given to `map`, an expression given to `eval`) keeps the usage
+of the builtin that failed, not that of the one that ran it.
 
 ### Domain Errors
 
@@ -150,7 +230,7 @@ Internally, `raise` stores your value and triggers a domain error. The `try` han
 
 ### Access Errors (Restricted Mode)
 
-In restricted evaluation mode (used for IPC), certain functions are blocked:
+In restricted evaluation mode (used for IPC), certain functions are blocked, and so is any binding outside a frame the request opened itself (a top-level `let` or `times` loop variable):
 
 ```text
 ; on a restricted server connection:
@@ -171,6 +251,39 @@ error: type
 ```
 
 Errors are terminal — an unhandled error stops evaluation of the current expression and returns to the REPL prompt.
+
+An error raised inside a function, and any error the parser reports, also prints where it happened: the file (or `repl` for text typed or sent without one), the line and column, the source line, and a marker under the point. For a parse error that point is the start of the expression the parser could not read, here a vector literal whose elements do not mix:
+
+```text
+  × Error: domain
+
+   ╭─[report.rfl:3:8]
+ 3 │ (set c [a 20])
+   │        ▲
+   │        ╰─ domain: parse: vector literal mixes incompatible element types
+   ╰─ in parse
+```
+
+The same applies to a script run with `rayforce file.rfl`, a file read with `load`, and the text given to `parse`. A client that sends text over IPC receives the error's kind and message, and the server's frames (see [Errors From a Server](#errors-from-a-server)).
+
+Lines and columns count from 1, and a column counts characters, so a tab or a character such as `é` or `日` is one column. The marker keeps its place under the point whatever comes before it on the line: the line's tabs are repeated, a wide character such as `日` or `🚀` takes two cells, and a combining mark such as the accent in `é` written as `e` and U+0301 takes none. The width of each character comes from a table of the standard wide and zero-width Unicode ranges, one character at a time: a sequence that a terminal draws as one symbol, such as an emoji joined with U+200D, may still shift the marker. A very long line is shown as the part around the point, cut with `...`, and its column is still exact; a parse error has its line and column however long the line or the file.
+
+### Text from elsewhere in an error line { #text-from-elsewhere-in-an-error-line }
+
+What an error line or report prints comes partly from elsewhere: the error's message (a server's, or a string given to `raise`), the usage, a file name, a line of source. So that none of it can drive the terminal (move the cursor, change colours, set the title), the REPL, a script, a timer's error and the remote session (`.repl.connect`) write it escaped, the same on a terminal, in a file and down a pipe. So do the other diagnostics that print text from outside: the command line's errors (an unknown option, a bad value, a script or bind address that fails), the journal's messages (its paths, a replayed request's error), an unknown REPL command as typed, the names `:env` and `:h` show, and the developer traces:
+
+- a control byte (below 0x20) or DEL as `\n`, `\r`, `\t` or `\NNN` in octal, as a string inside a printed list or dict spells it;
+- a byte that is not part of well-formed UTF-8, and a C1 control character (U+0080 to U+009F, which some terminals act on), as `\NNN` for each byte;
+- everything else as it is: text in any script, emoji, combining marks, and backslashes.
+
+```text
+rf> (raise "red\033[31m alert\r")
+error: domain: red\033[31m alert\r
+```
+
+The tabs of a source line are kept, and the marker under it counts an escaped byte as the width of its spelling, so it still points at the failing character. The header's column is the character's column in the source, as `try` reports it.
+
+Values are not error lines: a string shown at the prompt, `println` and `show` print text as it is, as before, and so does the output a server's request printed in a remote session.
 
 ## 3. Null Propagation
 
@@ -421,7 +534,7 @@ If a computed column expression fails inside `select`, the entire select produce
 
 | Pattern | Syntax | Behavior |
 |---|---|---|
-| Catch errors | `(try expr handler)` | On failure, calls handler with the raised value, or `{code msg}` for an engine error |
+| Catch errors | `(try expr handler)` | On failure, calls handler with the raised value, or `{code msg}` for an engine error (`usage` for a bad call of a builtin, `trace` when raised inside a function, `remote` for a server's frames) |
 | Raise error | `(raise value)` | Triggers error, value passed to nearest try handler |
 | Test for null | `(nil? x)` | Returns `true` for any null form, `false` otherwise |
 | Typed null int | `0Ni` | Propagates through arithmetic |

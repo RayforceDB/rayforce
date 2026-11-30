@@ -1,0 +1,43 @@
+;; The end of a hybrid RLE/bit-packed stream (#1658).  A writer may pad the
+;; final bit-packed run to its whole length, any number of 8-value groups
+;; past the values the page holds: the run's bytes are all in the stream,
+;; and the values past the page's count are ignored.  The reader refused
+;; more than one group of padding.  Still refused: a run whose bytes end past
+;; the stream, an RLE run longer than the values, a run of no values, and a
+;; run after the values are complete.  The same for dictionary ids, for
+;; definition levels (v1 and v2 pages) and for RLE booleans.  The fixtures
+;; are hand-built streams (test/data/parquet/generate.py, hybrid_end).
+
+;; dictionary ids of a required column: 5 values, the final run declaring 24
+(at (.parquet.read "test/data/parquet/hybrid/ids-padded.parquet") 's) -- ["alpha" "beta" "gamma" "beta" "alpha"]
+(.parquet.read "test/data/parquet/hybrid/ids-truncated.parquet") !- parquet
+(.parquet.read "test/data/parquet/hybrid/ids-long-rle.parquet") !- parquet
+(.parquet.read "test/data/parquet/hybrid/ids-zero-run.parquet") !- parquet
+(.parquet.read "test/data/parquet/hybrid/ids-run-after.parquet") !- parquet
+;; read as symbols, through the scan's import
+(at (select {from: (.parquet.scan {types: [SYM]} "test/data/parquet/hybrid/ids-padded.parquet") s: s}) 's) -- [alpha beta gamma beta alpha]
+(select {from: (.parquet.scan {types: [SYM]} "test/data/parquet/hybrid/ids-long-rle.parquet") s: s}) !- parquet
+
+;; definition levels of an optional column: 6 rows, 2 null
+(at (.parquet.read "test/data/parquet/hybrid/defs-padded-v1.parquet") 's) -- ["one" "" "three" "" "five" "six"]
+(at (.parquet.read "test/data/parquet/hybrid/defs-padded-v2.parquet") 's) -- ["one" "" "three" "" "five" "six"]
+(count (select {from: (.parquet.read "test/data/parquet/hybrid/defs-padded-v2.parquet") where: (nil? s)})) -- 2
+(.parquet.read "test/data/parquet/hybrid/defs-truncated-v1.parquet") !- parquet
+(.parquet.read "test/data/parquet/hybrid/defs-truncated-v2.parquet") !- parquet
+(.parquet.read "test/data/parquet/hybrid/defs-long-rle-v1.parquet") !- parquet
+(.parquet.read "test/data/parquet/hybrid/defs-long-rle-v2.parquet") !- parquet
+(.parquet.read "test/data/parquet/hybrid/defs-zero-run-v1.parquet") !- parquet
+(.parquet.read "test/data/parquet/hybrid/defs-zero-run-v2.parquet") !- parquet
+(.parquet.read "test/data/parquet/hybrid/defs-run-after-v1.parquet") !- parquet
+(.parquet.read "test/data/parquet/hybrid/defs-run-after-v2.parquet") !- parquet
+(set pqh-defs (at (select {from: (.parquet.scan {types: [SYM]} "test/data/parquet/hybrid/defs-padded-v2.parquet") s: s}) 's))
+(at pqh-defs [0 2 4 5]) -- [one three five six]
+(sum (nil? pqh-defs)) -- 2
+(select {from: (.parquet.scan {types: [SYM]} "test/data/parquet/hybrid/defs-run-after-v2.parquet") s: s}) !- parquet
+
+;; RLE booleans
+(at (.parquet.read "test/data/parquet/hybrid/bools-padded.parquet") 'b) -- [true false true true false]
+(.parquet.read "test/data/parquet/hybrid/bools-truncated.parquet") !- parquet
+(.parquet.read "test/data/parquet/hybrid/bools-long-rle.parquet") !- parquet
+(.parquet.read "test/data/parquet/hybrid/bools-zero-run.parquet") !- parquet
+(.parquet.read "test/data/parquet/hybrid/bools-run-after.parquet") !- parquet

@@ -34,9 +34,11 @@
  *   3. Open <base>.log for append.
  *
  * After open, the IPC dispatch hook (eval_payload in core/ipc.c) calls
- * ray_journal_write_bytes() for every inbound sync message before
- * evaluating it.  Async messages and responses are not journaled,
- * journaling only the .z.ps stream.
+ * ray_journal_write_bytes() for every inbound sync request before
+ * evaluating it, and for every async request too when the posts switch is
+ * on (ray_journal_set_posts: --log-posts, .log.posts).  Both are written as
+ * a request frame (SYNC).  Responses are not journaled.  An ASYNC frame in
+ * the log is a .log.write entry.
  *
  * Replay is single-threaded by construction (it runs from main, before
  * the poll loop starts) so the module is intentionally not thread-safe;
@@ -57,7 +59,7 @@ typedef enum {
 
 typedef enum {
     RAY_JREPLAY_OK      = 0,
-    RAY_JREPLAY_BADTAIL = 1, /* truncated frame / bad magic / version mismatch — framing broken */
+    RAY_JREPLAY_BADTAIL = 1, /* truncated frame / bad magic — framing broken                    */
     RAY_JREPLAY_IO      = 2, /* file open / read I/O failure                                    */
     RAY_JREPLAY_OOM     = 3, /* allocation failed mid-replay — transient, retryable             */
     RAY_JREPLAY_DESER   = 4, /* header valid but ray_de_raw rejected the payload                */
@@ -85,6 +87,18 @@ ray_err_t ray_journal_open_append(const char* base, ray_journal_mode_t mode);
 
 /* True iff a journal is currently open for append. */
 bool ray_journal_is_open(void);
+
+/* True while a log or snapshot is being replayed (at -l/-L startup, or by
+ * .log.replay): a builtin whose only effect is to take time (.time.sleep)
+ * returns at once then, so a logged wait neither delays nor blocks it. */
+bool ray_journal_in_replay(void);
+
+/* The posts switch (#1608): when on, an open journal also records inbound
+ * async IPC requests (.ipc.post), as request frames replay evaluates like
+ * sync ones.  Off by default.  A process setting: opening, closing, rolling
+ * or purging a journal does not change it, and replay does not read it. */
+bool ray_journal_posts(void);
+void ray_journal_set_posts(bool on);
 
 /* Snapshot of the journal state, for introspection.  `open` is the same
  * answer as ray_journal_is_open(): a handle is present, not proof that the
@@ -118,12 +132,12 @@ ray_err_t ray_journal_write_bytes(const ray_ipc_header_t* hdr,
                                   const uint8_t*          payload,
                                   int64_t                 payload_len);
 
-/* Replay a log file, evaluating each entry in order.  Sets *out_chunks
- * to entries successfully replayed and *out_eval_errors to entries that
- * deserialized cleanly but raised an error during ray_eval (those are
- * skipped with a stderr warning, not fatal — framing was intact).
- * *out_status is RAY_JREPLAY_OK on a clean tail or RAY_JREPLAY_BADTAIL
- * if a truncated/corrupt frame was found. */
+/* Replay a log file, evaluating each entry in order.  *out_chunks counts
+ * evaluated entries INCLUDING entries whose evaluation returned an error;
+ * *out_eval_errors counts those errors.  They warn and replay continues:
+ * no rollback of an entry's partial effects or the already-applied prefix.
+ * *out_status records a terminal framing/read/decode/resource/interruption
+ * failure, or RAY_JREPLAY_OK on a clean tail (not proof all evals succeeded). */
 ray_err_t ray_journal_replay(const char*           path,
                              int64_t*              out_chunks,
                              int64_t*              out_eval_errors,
@@ -146,6 +160,13 @@ ray_err_t ray_journal_roll(void);
  * is fresh and a future restart loads .qdb instead of replaying the
  * old (now archived) log. */
 ray_err_t ray_journal_snapshot(void);
+/* The error the last ray_journal_snapshot failed with, when the serializer
+ * gave one (its code and message), owned by the caller; NULL otherwise. */
+ray_t* ray_journal_take_error(void);
+
+/* Where the next frame will be appended: the live log's generation and
+ * byte offset.  False when nothing would be written. */
+bool ray_journal_position(int64_t* gen, int64_t* off);
 
 /* Force fflush + fsync on the active journal.  No-op (RAY_OK) when no
  * journal is open or when in RAY_JOURNAL_SYNC mode (where every write

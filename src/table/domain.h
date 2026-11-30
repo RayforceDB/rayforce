@@ -101,7 +101,9 @@ ray_sym_domain_t* ray_sym_domain_open(const char* path);
 
 /* Like ray_sym_domain_open, but a missing file yields a fresh EMPTY
  * domain (vocabulary written on first flush).  The save path's
- * open-or-create entry point. */
+ * open-or-create entry point.  A cached domain whose file was deleted
+ * (its root removed while columns still hold it) leaves the cache to its
+ * holders, and the path starts afresh with a new domain. */
 ray_sym_domain_t* ray_sym_domain_open_or_create(const char* path);
 
 /* A fresh symbol file at `path` that one converter builds alone, the
@@ -127,6 +129,15 @@ ray_sym_domain_t* ray_sym_domain_new(void);
 /* No-ops on the runtime singleton. */
 void ray_sym_domain_retain(ray_sym_domain_t* dom);
 void ray_sym_domain_release(ray_sym_domain_t* dom);
+
+/* A private domain holding TEXT: the strings of a STR column a query keeps
+ * as symbol positions while it groups and sorts (a few bytes a row instead
+ * of a 16-byte descriptor), to be given back as a STR column when the query
+ * answers (ray_select_impl: sym_text_columns_to_str).  Set on the domain a
+ * derived key or projection interned its STR results into; never on a
+ * FILE or the runtime domain. */
+void ray_sym_domain_set_text(ray_sym_domain_t* dom);
+bool ray_sym_domain_is_text(const ray_sym_domain_t* dom);
 
 /* Borrowed string atom for position `pos` (NULL if out of range).
  * RUNTIME: delegates to ray_sym_str.  FILE: lazily materialized atom
@@ -262,14 +273,45 @@ bool ray_sym_domain_ix_info(ray_sym_domain_t* dom, ray_sym_domain_ix_info_t* out
  * entry k * RAY_SYM_INDEX_STRIDE, n = ceil(count / RAY_SYM_INDEX_STRIDE),
  * lens[i] the length of entry i's string (65535: 65535 or longer), the first
  * `count` records ending at byte `end`; best effort, and a no-op for a small
- * file.  Remove: before a new file is made under the name. */
+ * file.  `bh`: the n blocks' content hashes (ray_sym_domain_block_hash of
+ * each block's record bytes), for the hash sidecar, from a writer that took
+ * them as it wrote the records; NULL: the image is read once for them.
+ * Remove: before a new file is made under the name. */
 void ray_sym_domain_index_save(const char* path, const uint64_t* ckpt, int64_t n,
-                               const uint16_t* lens, int64_t count, uint64_t end);
+                               const uint16_t* lens, int64_t count, uint64_t end,
+                               const uint64_t* bh);
+/* The content hash of one index block: of the bytes of its records
+ * (length prefixes included), as they are in the file. */
+uint64_t ray_sym_domain_block_hash(const uint8_t* p, uint64_t len);
 void ray_sym_domain_index_remove(const char* path);
 
 /* Position of `str` in the domain, or -1 if absent.
  * FILE: builds the reverse index on first call (O(|vocabulary|)). */
 int64_t ray_sym_domain_find(ray_sym_domain_t* dom, const char* str, size_t len);
+
+/* Positions in `dst` of the strings that ids[0..n) name in `src` (two
+ * DIFFERENT domains): pos[i] = ray_sym_domain_find(dst, string of ids[i]),
+ * -1 when `dst` lacks the string or `src` cannot resolve the id; id 0, the
+ * null in every domain, stays 0 without a lookup.  Nothing is interned.
+ * What one call finds is kept in a per-pair cache (id → position, 8 bytes
+ * per distinct id ever asked, all pairs together under a bound of memory)
+ * that lives until either domain is released or the runtime table is
+ * destroyed, so a repeated id, in one call or the next, is a hash lookup;
+ * a -1 is dropped once `dst` has grown, since the string may have arrived.
+ * Ids the cache cannot keep are memoized for the call.  Returns the number
+ * of ids resolved by string lookup (the cache misses), or -1 when `dst`'s
+ * reverse index cannot be built (out of memory: `pos` is then incomplete).
+ * `pos` may be `ids` itself.  Sequential: callers
+ * run it in setup, never in a worker. */
+int64_t ray_sym_domain_xlat(ray_sym_domain_t* src, ray_sym_domain_t* dst,
+                            const int64_t* ids, int64_t n, int64_t* pos);
+/* Drops every translation cache: ray_sym_destroy calls it, as the runtime
+ * table's ids are about to be reassigned. */
+void ray_sym_domain_xlat_reset(void);
+/* Test hooks: the byte bound all translation caches share (0 = the
+ * default, a sixteenth of the anon watermark), and the bytes they hold. */
+void   ray_sym_domain_test_xlat_bound(size_t bytes);
+size_t ray_sym_domain_test_xlat_bytes(void);
 
 /* Position → runtime-intern-id translation table.
  *
@@ -315,9 +357,35 @@ enum {
 };
 void ray_sym_domain_batch_cancel_for_test(int phase);
 #endif
+/* Tests: fn(event, path) is called at points of a symfile's open and
+ * append that a test steers or observes; NULL disarms (ray_test_hooks_off). */
+enum {
+    RAY_SYM_DOMAIN_EV_MAPPED    = 1,   /* a symfile was just mapped, before its count is used (open, reopen after growth) */
+    RAY_SYM_DOMAIN_EV_SYNC_FILE = 2,   /* the symfile is about to be synced to media */
+    RAY_SYM_DOMAIN_EV_COUNT     = 3,   /* the header count of an append was just written */
+    RAY_SYM_DOMAIN_EV_SYNC_DIR  = 4,   /* the symfile's directory is about to be synced */
+    RAY_SYM_DOMAIN_EV_HEADER    = 5    /* a symfile's header count was just read, before it is mapped */
+};
+void ray_sym_domain_test_hook(void (*fn)(int event, const char* path));
+/* Test hook: domains detached from the cache because their file was
+ * replaced at its path (#1497) and not yet freed. */
+int64_t ray_sym_domain_test_replaced_live(void);
+/* Test hook: images whose block hashes were computed from their records
+ * for want of a sidecar (`<symfile>.ixh`) that is theirs (#1730). */
+int64_t ray_sym_domain_test_ixh_hashed(void);
+/* Test hook: bytes written to hash sidecars so far (whole writes and appends). */
+int64_t ray_sym_domain_test_ixh_written(void);
 /* The same with hashes[i] = ray_hash_bytes of strs[i], all 64 bits: the
  * import dictionary keys on them (the 32-bit entry point hashes its strings
  * again for it); the other domains take their low 32 bits. */
+/* The positions of the strings the domain holds, -1 for the others (or
+ * for any it could not tell), adding none: an import dictionary's or a
+ * file domain's lock-free lookups, safe from several threads at once and
+ * beside an intern.  False when nothing was looked up (no index yet,
+ * another kind of domain). */
+bool ray_sym_domain_find_batch64(ray_sym_domain_t* dom, int64_t n,
+                                 const char* const* strs, const size_t* lens,
+                                 const uint64_t* hashes, int64_t* out_pos);
 bool ray_sym_domain_intern_batch64(ray_sym_domain_t* dom, int64_t n,
                                    const char* const* strs, const size_t* lens,
                                    const uint64_t* hashes, int64_t* out_pos);
@@ -336,14 +404,18 @@ const char* ray_sym_domain_path(ray_sym_domain_t* dom);
  * own persistence). */
 ray_err_t ray_sym_domain_flush(ray_sym_domain_t* dom, bool durable);
 
-/* Append the entries interned since the last flush to the symfile in place
- * (header count rewritten after the records), instead of rewriting the
- * whole file through a tmp + rename.  For a symfile one writer builds
- * alone, such as a converter's staging domain, flushed as it grows so the
- * last flush writes only the tail.  Same `.lk` lock as
- * ray_sym_domain_flush; the file must still have the persisted size.
- * `durable` also syncs the file and its directory, even when nothing new
- * was interned. */
+/* Append the entries interned since the last flush to the symfile in place,
+ * instead of rewriting the whole file through a tmp + rename: the cost
+ * follows the new entries, not the file.  The header count is the commit
+ * point: the records are written first, synced (`durable`), and only then
+ * the count is written and synced, so a power loss leaves the old count
+ * or a count whose records are all there.  Records past the header count
+ * (a torn append's tail) are ignored by an open and written over by the
+ * next append.  Same `.lk` lock as ray_sym_domain_flush; the file must
+ * still have the persisted size.  No-op (RAY_OK, no write, no sync) when
+ * nothing new was interned; `durable` syncs the file and its directory
+ * only when new entries were written, or earlier non-durable flushes left
+ * some unsynced. */
 ray_err_t ray_sym_domain_flush_append(ray_sym_domain_t* dom, bool durable);
 
 /* Rewrite the plain symfile at `path` compressed: each string coded with an

@@ -45,7 +45,10 @@
 #include "lang/eval.h"
 #include "ops/colgather.h"     /* ray_col_gather_span */
 #include "ops/cdfuse.h"        /* ray_cd_bounded, ray_cd_bounded_all */
+#include "core/platform.h"
+#include "core/pool.h"
 #include <math.h>
+#include <fcntl.h>
 #include <unistd.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -535,7 +538,7 @@ static test_result_t test_golden_decode(void) {
 typedef struct { ray_enccol_t* e; ray_t* err; } dthr_t;
 static void dict_decode_thread(void* raw) {
     dthr_t* t = raw;
-    uint8_t out[RAY_ENC_VEC * 8];
+    _Alignas(8) uint8_t out[RAY_ENC_VEC * 8];
     t->err = ray_enccol_decode_vec(t->e, 0, out, NULL, 0);
     if (t->err) { ray_error_free(t->err); t->err = (ray_t*)1; }
     ray_heap_abandon();
@@ -552,7 +555,7 @@ static test_result_t test_dict_once_concurrent(void) {
     ray_enc_desc_t d0; memcpy(&d0, e->base + 160, 48);
     TEST_ASSERT_EQ_I(d0.encoding, RAY_ENC_DICT);
     ray_enccol_test_fail_alloc(1);                   /* the validation's allocation */
-    uint8_t out[RAY_ENC_VEC * 8];
+    _Alignas(8) uint8_t out[RAY_ENC_VEC * 8];
     ray_t* r = ray_enccol_decode_vec(e, 0, out, NULL, 0);
     ray_enccol_test_fail_alloc(0);
     TEST_ASSERT_TRUE(r && RAY_IS_ERR(r));
@@ -583,7 +586,7 @@ static test_result_t fk_case(int8_t type, uint8_t attrs, uint8_t enc, const uint
     if (type == RAY_SYM) { for (int i = 0; i < vlen; i++) n_nulls += vals[i] == 0; }
     else if (bm) { for (int i = 0; i < vlen; i++) n_nulls += (bm[i >> 3] >> (i & 7)) & 1; }
     const uint8_t* bmp = n_nulls && type != RAY_SYM ? bm : NULL;
-    static uint8_t ref[RAY_ENC_VEC * 8 + 8], fast[RAY_ENC_VEC * 8 + 8];
+    static _Alignas(8) uint8_t ref[RAY_ENC_VEC * 8 + 8], fast[RAY_ENC_VEC * 8 + 8];
     memset(ref, 0xA5, sizeof ref); memset(fast, 0x5A, sizeof fast);
     int rr = ray_enccol_test_decode_body(type, attrs, enc, ch.width, n_nulls, bmp, b.p, b.len, vlen, false, 0, ref);
     int fr = ray_enccol_test_decode_body(type, attrs, enc, ch.width, n_nulls, bmp, b.p, b.len, vlen, true, 0, fast);
@@ -698,7 +701,7 @@ static test_result_t rk_check(int8_t type, uint8_t attrs, uint8_t enc, uint8_t w
                               const uint64_t* want, const char* what) {
     ray_enc_kind_t k; TEST_ASSERT_TRUE(ray_enc_kind_of(type, attrs, &k));
     const uint8_t* bmp = n_nulls && ray_enc_has_bitmap(type) ? bm : NULL;
-    static uint8_t ref[RAY_ENC_VEC * 8 + 8], fast[RAY_ENC_VEC * 8 + 8];
+    static _Alignas(8) uint8_t ref[RAY_ENC_VEC * 8 + 8], fast[RAY_ENC_VEC * 8 + 8];
     memset(ref, 0xA5, sizeof ref); memset(fast, 0x5A, sizeof fast);
     int rr = ray_enccol_test_decode_body(type, attrs, enc, width, n_nulls, bmp, body, len, vlen, false, 0, ref);
     int fr = ray_enccol_test_decode_body(type, attrs, enc, width, n_nulls, bmp, body, len, vlen, true, 0, fast);
@@ -1016,7 +1019,7 @@ static uint64_t dict_body(uint8_t* out, const uint64_t* u, int w, uint64_t base)
  * (dict: a DICT body over dict[0, n_dict)). */
 static test_result_t point_case(int8_t type, uint8_t enc, const uint64_t* dict, uint32_t n_dict,
                                 uint8_t width, const uint8_t* body, uint64_t avail, int vlen, const char* what) {
-    static uint8_t ref[RAY_ENC_VEC * 8];
+    static _Alignas(8) uint8_t ref[RAY_ENC_VEC * 8];
     static int64_t pv[RAY_ENC_VEC]; static int8_t res[RAY_ENC_VEC];
     int rr = dict ? ray_enccol_test_decode_dict(type, dict, n_dict, 0, NULL, body, avail, vlen, false, ref)
                   : ray_enccol_test_decode_body(type, 0, enc, width, 0, NULL, body, avail, vlen, false, 0, ref);
@@ -1276,7 +1279,7 @@ static test_result_t test_point_read_runs(void) {
 static test_result_t test_point_read_declines(void) {
     static uint64_t v[RAY_ENC_VEC], bodyw[RAY_ENC_VEC / 2 + 4];
     static int64_t pv[RAY_ENC_VEC]; static int8_t res[RAY_ENC_VEC];
-    static uint8_t ref[RAY_ENC_VEC * 8];
+    static _Alignas(8) uint8_t ref[RAY_ENC_VEC * 8];
     ray_enc_kind_t k32 = { 32, true, false };
     for (int i = 0; i < RAY_ENC_VEC; i++) v[i] = (uint64_t)(uint32_t)(int32_t)(i % 300 - 100);
     ray_enc_buf_t b = { 0 }; ray_enc_choice_t ch;
@@ -1387,6 +1390,108 @@ static test_result_t test_point_read_column(void) {
         ray_release(col);
     }
     ray_release(a); ray_release(d); ray_release(q);
+    PASS();
+}
+
+/* RAW vectors are point-read in place: full-range values (negatives for
+ * the narrow kinds) come back widened as the source holds them. */
+static test_result_t test_point_raw(void) {
+    static const int8_t types[3] = { RAY_I64, RAY_I32, RAY_I16 };
+    const int64_t n = 140000;
+    g_seed = 0x9e3779b97f4a7c15ull;
+    for (int t = 0; t < 3; t++) {
+        ray_t* v = ray_vec_new(types[t], n); v->len = n;
+        for (int64_t i = 0; i < n; i++) {
+            uint64_t x = rng();
+            if (types[t] == RAY_I64) { int64_t y = (int64_t)x; if (y == NULL_I64) y = 1; ((int64_t*)ray_data(v))[i] = y; }
+            else if (types[t] == RAY_I32) { int32_t y = (int32_t)(uint32_t)(x >> 32); if (y == NULL_I32) y = 1; ((int32_t*)ray_data(v))[i] = y; }
+            else { int16_t y = (int16_t)x; if (y == NULL_I16) y = 1; ((int16_t*)ray_data(v))[i] = y; }
+        }
+        const char* path = ray_test_tmp(ENCCOL_TMP "/praw");
+        TEST_ASSERT_EQ_I(ray_col_save_gen(v, path, 2), RAY_OK);
+        ray_t* c = ray_col_mmap(path);
+        TEST_ASSERT_TRUE(c && !RAY_IS_ERR(c));
+        ray_enccol_t* e = ray_enccol_of(c);
+        TEST_ASSERT_NOT_NULL(e);
+        int64_t raw_rows = 0;
+        for (int64_t at = 0; at < n; at += RAY_ENC_VEC)
+            raw_rows += ray_enccol_descs(e, at / RAY_ENC_CHUNK)[at % RAY_ENC_CHUNK / RAY_ENC_VEC].encoding == RAY_ENC_RAW;
+        TEST_ASSERT_FMT(raw_rows > 0, "type %d: no RAW vector", types[t]);
+        ray_t* m = ray_enccol_materialize(c);
+        TEST_ASSERT_TRUE(m && !RAY_IS_ERR(m) && m->len == n);
+        int64_t served = 0;
+        for (int64_t r = 0; r < n; r += 7) {
+            const bool is_raw = ray_enccol_descs(e, r / RAY_ENC_CHUNK)[r % RAY_ENC_CHUNK / RAY_ENC_VEC].encoding == RAY_ENC_RAW;
+            int64_t x = 0; ray_t* err = NULL;
+            int pr = ray_enccol_point_i64(e, r, &x, &err);
+            TEST_ASSERT_FMT(pr >= 0 && !err, "type %d row %lld: %d", types[t], (long long)r, pr);
+            if (is_raw) TEST_ASSERT_FMT(pr == 1, "type %d row %lld: RAW declined", types[t], (long long)r);
+            if (pr == 1) {
+                served += is_raw;
+                TEST_ASSERT_FMT(x == gen0_at(types[t], ray_data(m), (int)r), "type %d row %lld", types[t], (long long)r);
+                TEST_ASSERT_FMT(x == gen0_at(types[t], ray_data(v), (int)r), "type %d row %lld vs source", types[t], (long long)r);
+            }
+        }
+        TEST_ASSERT_TRUE(served > 0);
+        ray_release(m); ray_release(c); ray_release(v);
+    }
+    PASS();
+}
+
+/* Asking ahead for strided point reads of an evicted column adds to the
+ * bytes asked for; once the column is read in, asking again adds none;
+ * the values do not change. */
+static test_result_t test_want_points(void) {
+    const int64_t n = 300000;
+    ray_t* v = ray_vec_new(RAY_I64, n); v->len = n;
+    g_seed = 0x2545f4914f6cdd1dull;
+    for (int64_t i = 0; i < n; i++) { int64_t y = (int64_t)rng(); if (y == NULL_I64) y = 1; ((int64_t*)ray_data(v))[i] = y; }
+    const char* path = ray_test_tmp(ENCCOL_TMP "/wpts");
+    TEST_ASSERT_EQ_I(ray_col_save_gen(v, path, 2), RAY_OK);
+    int fd = open(path, O_RDONLY);
+    if (fd >= 0) {
+        fsync(fd);
+#if defined(__linux__)
+        posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+#endif
+        close(fd);
+    }
+    ray_t* c = ray_col_mmap(path);
+    TEST_ASSERT_TRUE(c && !RAY_IS_ERR(c));
+    ray_enccol_t* e = ray_enccol_of(c);
+    TEST_ASSERT_NOT_NULL(e);
+    enum { NR = 64 };
+    int64_t rows[NR];
+    for (int q = 0; q < NR; q++) rows[q] = (int64_t)q * (n / NR) + 5;
+    bool cold = false;
+#if defined(__linux__)
+    {   /* the helper's own admission: it asks ahead unless the first, middle and last
+         * rows' descriptors and bodies are all in memory, so a descriptor of those
+         * rows absent from memory is a witness that cannot fail on pages elsewhere */
+        const int64_t probe[3] = { rows[0], rows[NR / 2], rows[NR - 1] };
+        for (int q = 0; q < 3; q++) {
+            const ray_enc_desc_t* d = &ray_enccol_descs(e, probe[q] / RAY_ENC_CHUNK)[probe[q] % RAY_ENC_CHUNK / RAY_ENC_VEC];
+            if (!ray_vm_resident(d, sizeof *d)) cold = true;
+        }
+        cold = cold && ray_pool_scan_on();
+    }
+#endif
+    uint64_t b0 = ray_vm_willneed_bytes();
+    ray_enccol_want_points(e, rows, NR, 0);
+    if (cold) TEST_ASSERT_TRUE(ray_vm_willneed_bytes() > b0);
+    for (int q = 0; q < NR; q++) {
+        int64_t x = 0; ray_t* err = NULL;
+        int pr = ray_enccol_point_i64(e, rows[q], &x, &err);
+        TEST_ASSERT_TRUE(pr >= 0 && !err);
+        if (pr == 1) TEST_ASSERT_EQ_I(x, ((int64_t*)ray_data(v))[rows[q]]);
+    }
+    ray_t* m = ray_enccol_materialize(c);
+    TEST_ASSERT_TRUE(m && !RAY_IS_ERR(m) && m->len == n);
+    TEST_ASSERT_TRUE(memcmp(ray_data(m), ray_data(v), (size_t)n * 8) == 0);
+    b0 = ray_vm_willneed_bytes();
+    ray_enccol_want_points(e, rows, NR, 0);
+    TEST_ASSERT_TRUE(ray_vm_willneed_bytes() == b0);
+    ray_release(m); ray_release(c); ray_release(v);
     PASS();
 }
 
@@ -1561,7 +1666,11 @@ static test_result_t test_materialize_equivalence(void) {
     PASS();
 }
 
-/* Every type with nulls at the boundary lengths; SYM at every width. */
+/* Every type with nulls at the boundary lengths; SYM at every width.  Both
+ * shapes (no nulls, nulls) run at every vector edge and across the chunk
+ * edge (65537); the two in-chunk edges 65535 and 65536 take one shape each,
+ * alternating with the type (and SYM width), so every (type, width, shape)
+ * still meets one of them. */
 static test_result_t test_materialize_lengths(void) {
     static const int8_t types[] = { RAY_BOOL, RAY_U8, RAY_I16, RAY_I32, RAY_I64, RAY_DATE, RAY_TIME,
                                     RAY_TIMESTAMP, RAY_F32, RAY_F64, RAY_GUID, RAY_SYM, RAY_STR };
@@ -1571,6 +1680,7 @@ static test_result_t test_materialize_lengths(void) {
         for (size_t l = 0; l < sizeof lens / sizeof *lens; l++)
             for (int s = 0; s < 5; s += 4)                   /* shapes 0 (no nulls) and 4 (nulls) */
                 for (size_t w = 0; w < (types[t] == RAY_SYM ? 4u : 1u); w++) {
+                    if ((lens[l] == 65535 || lens[l] == 65536) && (t + w + (size_t)(lens[l] & 1) + (size_t)s / 4) % 2) continue;
                     g_symw = widths[w];
                     ray_t* v = make_col(types[t], lens[l], s);
                     test_result_t r = check_equivalence(v);
@@ -1719,19 +1829,25 @@ static test_result_t test_cancel_waiter(void) {
     TEST_ASSERT_EQ_I(ray_col_save_gen(v, ray_test_tmp(ENCCOL_TMP "/cw"), 2), RAY_OK);
     ray_release(v);
     ray_t* c = ray_col_mmap(ray_test_tmp(ENCCOL_TMP "/cw"));
+    TEST_ASSERT_TRUE(c && !RAY_IS_ERR(c));
     ray_enccol_t* e = ray_enccol_of(c);
     cwait_t p = { c, "" }, w = { c, "" };
     ray_thread_t tp, tw;
+    /* The decode holds before its first chunk, so the waiter joins a
+     * running attempt and the interrupt reaches it, however fast the
+     * machine: the attempt cannot finish first. */
+    ray_enccol_test_hold_decode(true);
     ray_thread_create(&tp, cancel_wait_thread, &p);
     while (atomic_load(&e->once.state) != RAY_ENC_ONCE_RUNNING) ray_enc_yield();
     ray_thread_create(&tw, cancel_wait_thread, &w);
     while (ray_enc_once_waiters(&e->once) < 1) ray_enc_yield();
     ray_request_interrupt();
+    ray_enccol_test_hold_decode(false);
     ray_thread_join(tp); ray_thread_join(tw);
     ray_clear_interrupt();
     TEST_ASSERT_STR_EQ(p.code, "cancel");
-    TEST_ASSERT_STR_EQ(w.code, "cancel");
-    ray_t* r = ray_enccol_materialize(c);
+    TEST_ASSERT_STR_EQ(w.code, "cancel");                  /* the waiter gets the attempt's result */
+    ray_t* r = ray_enccol_materialize(c);                   /* retried */
     TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r));
     ray_release(c);
     PASS();
@@ -2272,6 +2388,125 @@ static test_result_t test_cache_trim_at_boundary(void) {
     PASS();
 }
 
+/* A STR decode is kept with its pool: the cache counts both, the keep
+ * decision takes both, and a budget that holds the slots alone drops it. */
+static test_result_t cache_trim_str_pool_body(ray_t* v, ray_t* c, int64_t n) {
+    TEST_ASSERT_TRUE(c && !RAY_IS_ERR(c) && c->type == RAY_ENCCOL);
+    trim_with(1);
+    TEST_ASSERT_EQ_I(ray_enccol_cache_bytes(), 0);
+    ray_t* m = ray_enccol_materialize(c);
+    TEST_ASSERT_FMT(m && !RAY_IS_ERR(m), "materialize: %s %s", m ? ray_err_code(m) : "null", ray_error_msg() ? ray_error_msg() : "");
+    TEST_ASSERT_FMT(m->type == RAY_STR && m->len == n, "type %d len %lld", (int)m->type, (long long)m->len);
+    TEST_ASSERT_FMT(m->str_pool != NULL, "no pool");
+    TEST_ASSERT_TRUE(ray_atomic_load(&m->str_pool->rc) == 1);
+    const char* mpool = (const char*)ray_data(m->str_pool);
+    const char* vpool = v->str_pool ? (const char*)ray_data(v->str_pool) : NULL;
+    for (int64_t i = 0; i < n; i += 997) {
+        const ray_str_t* a = (const ray_str_t*)ray_data(m) + i;
+        const ray_str_t* b = (const ray_str_t*)ray_data(v) + i;
+        TEST_ASSERT_TRUE(a->len == b->len && memcmp(ray_str_t_ptr(a, mpool), ray_str_t_ptr(b, vpool), a->len) == 0);
+    }
+    int64_t slots = (int64_t)ray_block_size(m), pool = (int64_t)ray_block_size(m->str_pool);
+    TEST_ASSERT_TRUE(pool > 32);
+    TEST_ASSERT_EQ_I(ray_enccol_cache_bytes(), slots + pool);
+    /* the keep decision: the generation-0 slots and the pool, from metadata */
+    ray_enccol_test_kept_limit(slots + pool - 64);
+    TEST_ASSERT_TRUE(ray_enccol_decode_kept(c));
+    ray_enccol_test_kept_limit(slots + pool - 65);
+    TEST_ASSERT_FALSE(ray_enccol_decode_kept(c));
+    ray_enccol_test_kept_limit(0);
+    /* a budget the slots fit but not the pool drops the decode */
+    trim_with(4 * (slots + 4096));
+    TEST_ASSERT_NULL(ray_enccol_decoded_peek(c));
+    TEST_ASSERT_EQ_I(ray_enccol_cache_bytes(), 0);
+    ray_t* m2 = ray_enccol_materialize(c);           /* decodes again, kept by a budget both fit */
+    TEST_ASSERT_TRUE(m2 && !RAY_IS_ERR(m2) && m2->len == n);
+    trim_with(4 * (slots + pool + 4096));
+    TEST_ASSERT_EQ_PTR(ray_enccol_decoded_peek(c), m2);
+    TEST_ASSERT_EQ_I(ray_enccol_cache_bytes(), slots + pool);
+    PASS();
+}
+/* The column and its source are released on every exit path: a leaked
+ * column would stay listed with a decode into the destroyed heap. */
+static test_result_t test_cache_trim_str_pool(void) {
+    const int64_t n = 70000;
+    ray_t* v = make_col(RAY_STR, n, 2);                 /* texts past the 12-byte inline slot: pooled */
+    TEST_ASSERT_EQ_I(ray_col_save_gen(v, ray_test_tmp(ENCCOL_TMP "/ts"), 2), RAY_OK);
+    ray_t* c = ray_col_mmap(ray_test_tmp(ENCCOL_TMP "/ts"));
+    test_result_t r = cache_trim_str_pool_body(v, c, n);
+    if (c && !RAY_IS_ERR(c)) ray_release(c);
+    ray_release(v);
+    if (r.status != TEST_PASS) return r;
+    TEST_ASSERT_EQ_I(ray_enccol_cache_bytes(), 0);      /* a freed column leaves the list */
+    PASS();
+}
+
+/* A parted decode is a vector of its segments' plain columns, each held by
+ * its own segment's cache too.  The cache counts the encoded segments under
+ * the parted decode while it holds them and under their own entries once it
+ * is dropped, the keep decision sums the segments, and one boundary drops
+ * the parted decode and then its segments down to the budget. */
+static test_result_t cache_trim_parted_body(ray_t* t, ray_t* copy, int64_t n) {
+    TEST_ASSERT_TRUE(t && !RAY_IS_ERR(t));
+    trim_with(1);
+    TEST_ASSERT_EQ_I(ray_enccol_cache_bytes(), 0);
+    int64_t a = ray_sym_intern("a", 1);
+    ray_t* enc = ray_table_get_col_enc(t, a);
+    TEST_ASSERT_TRUE(enc && ray_enccol_is_parted(enc));
+    ray_t* s0 = ray_enccol_seg(enc, 0); ray_t* s2 = ray_enccol_seg(enc, 2);
+    TEST_ASSERT_TRUE(s0 && s0->type == RAY_ENCCOL && s2 && s2->type == RAY_ENCCOL);
+    TEST_ASSERT_EQ_I(ray_enccol_seg(enc, 1)->type, RAY_I64);
+    const int64_t seg = n * 8 + 32;                  /* one segment's decode */
+    ray_enccol_test_kept_limit(3 * n * 8);           /* the three segments, the plain one as it is */
+    TEST_ASSERT_TRUE(ray_enccol_decode_kept(enc));
+    ray_enccol_test_kept_limit(3 * n * 8 - 1);
+    TEST_ASSERT_FALSE(ray_enccol_decode_kept(enc));
+    ray_enccol_test_kept_limit(0);
+
+    ray_t* w = ray_table_col(t, a);                  /* decodes both encoded segments */
+    TEST_ASSERT_TRUE(w && !RAY_IS_ERR(w) && w->type == RAY_PARTED_BASE + RAY_I64 && w->len == 3);
+    ray_t** segs = (ray_t**)ray_data(w);
+    TEST_ASSERT_EQ_PTR(segs[0], ray_enccol_decoded_peek(s0));
+    TEST_ASSERT_EQ_PTR(segs[2], ray_enccol_decoded_peek(s2));
+    int64_t head = (int64_t)ray_block_size(w);
+    TEST_ASSERT_EQ_I(ray_enccol_cache_bytes(), head + 2 * seg);
+    memcpy(ray_data(copy), ray_data(segs[0]), (size_t)n * 8);
+
+    /* a budget one segment fits: the parted decode goes, then one segment */
+    trim_with(4 * (seg + 4096));
+    TEST_ASSERT_NULL(ray_enccol_decoded_peek(enc));
+    TEST_ASSERT_TRUE((ray_enccol_decoded_peek(s0) != NULL) != (ray_enccol_decoded_peek(s2) != NULL));
+    TEST_ASSERT_EQ_I(ray_enccol_cache_bytes(), seg);
+    trim_with(1);
+    TEST_ASSERT_NULL(ray_enccol_decoded_peek(s0));
+    TEST_ASSERT_NULL(ray_enccol_decoded_peek(s2));
+    TEST_ASSERT_EQ_I(ray_enccol_cache_bytes(), 0);
+
+    ray_t* w2 = ray_table_col(t, a);                 /* decodes again: the same rows */
+    TEST_ASSERT_TRUE(w2 && !RAY_IS_ERR(w2) && w2->len == 3);
+    ray_t** segs2 = (ray_t**)ray_data(w2);
+    TEST_ASSERT_TRUE(segs2[0] && segs2[0]->len == n && memcmp(ray_data(segs2[0]), ray_data(copy), (size_t)n * 8) == 0);
+    TEST_ASSERT_EQ_I(ray_enccol_cache_bytes(), head + 2 * seg);
+    trim_with(4 * (head + 2 * seg + 4096));          /* a budget all fit keeps all */
+    TEST_ASSERT_EQ_PTR(ray_enccol_decoded_peek(enc), w2);
+    TEST_ASSERT_EQ_I(ray_enccol_cache_bytes(), head + 2 * seg);
+    PASS();
+}
+/* The table and the copy are released on every exit path (see above). */
+static test_result_t test_cache_trim_parted(void) {
+    const int64_t n = 3000;
+    TEST_ASSERT_EQ_I(write_parted(ray_test_tmp(ENCCOL_TMP "/tp"), 0x5, n), RAY_OK);   /* parts 1 and 3 encoded */
+    ray_t* t = ray_read_parted(ray_test_tmp(ENCCOL_TMP "/tp"), "t");
+    ray_t* copy = ray_vec_new(RAY_I64, n); copy->len = n;
+    test_result_t r = cache_trim_parted_body(t, copy, n);
+    ray_release(copy);
+    if (t && !RAY_IS_ERR(t)) ray_release(t);
+    ray_parted_cache_clear();                        /* the partitions' tables hold the segments */
+    if (r.status != TEST_PASS) return r;
+    TEST_ASSERT_EQ_I(ray_enccol_cache_bytes(), 0);
+    PASS();
+}
+
 /* (take tbl n) and the table display read an encoded column's taken or
  * shown rows by range: neither leaves the column decoded whole.  A plain
  * read still does. */
@@ -2465,6 +2700,10 @@ const test_entry_t enccol_entries[] = {
     { "enccol/decode_kept_budget",    test_decode_kept_budget,    enccol_setup, enccol_teardown },
     { "enccol/gather_span_bounded_read_window", test_gather_span_bounded_read_window, enccol_setup, enccol_teardown },
     { "enccol/cache_trim_at_boundary", test_cache_trim_at_boundary, enccol_setup, enccol_teardown },
+    { "enccol/cache_trim_str_pool",   test_cache_trim_str_pool,   enccol_setup, enccol_teardown },
+    { "enccol/cache_trim_parted",     test_cache_trim_parted,     enccol_setup, enccol_teardown },
+    { "enccol/point_raw",           test_point_raw,           enccol_setup, enccol_teardown },
+    { "enccol/want_points",         test_want_points,         enccol_setup, enccol_teardown },
     { "enccol/open_returns_enccol", test_open_returns_enccol, enccol_setup, enccol_teardown },
     { "enccol/load_version",        test_load_version,        enccol_setup, enccol_teardown },
     { "enccol/sym_requires_domain", test_sym_requires_domain, enccol_setup, enccol_teardown },

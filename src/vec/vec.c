@@ -31,6 +31,7 @@
 #include "vec/embedding.h"
 #include "vec/str.h"
 #include "ops/idxop.h"
+#include "ops/ops.h"   /* RAY_IS_PARTED */
 #include "lang/format.h"  /* ray_type_name */
 #include <string.h>
 #include <stdlib.h>
@@ -116,6 +117,26 @@ static inline void vec_drop_index_inplace(ray_t* v) {
     }
     v->attrs &= (uint8_t)~RAY_ATTR_HAS_INDEX;
     if (!mapped) ray_release(idx);
+}
+
+/* An append that grows `v` in place keeps a hash index: it is taken off v
+ * before v grows and extended over the appended rows after (see
+ * ray_index_append_take).  Any other index is dropped, as any other
+ * mutation drops it.  Returns the taken index, or NULL. */
+static inline ray_t* vec_take_index_for_append(ray_t* v) {
+    v->attrs &= (uint8_t)~RAY_ATTR_SORTED;
+    if (!(v->attrs & RAY_ATTR_HAS_INDEX)) return NULL;
+    ray_t* keep = ray_index_append_take(v);
+    if (!keep) vec_drop_index_inplace(v);
+    return keep;
+}
+
+/* The append failed: `vec` (the caller's vector itself, or a copy about to
+ * be released) gets back the index taken from it, unchanged. */
+static inline void vec_index_untake(ray_t* vec, const ray_t* original, ray_t* keep) {
+    if (!keep) return;
+    if (vec == original) ray_index_append_extend(vec, keep, vec->len);
+    else ray_release(keep);
 }
 
 /* --------------------------------------------------------------------------
@@ -277,11 +298,13 @@ ray_t* ray_vec_append(ray_t* vec, const void* elem) {
     ray_t* original = vec;
     if (!ray_cow_can_reuse_header(vec)) {
         vec = ray_cow(vec);
-        if (!vec || RAY_IS_ERR(vec)) return vec;
+        if (!vec || RAY_IS_ERR(vec)) return vec ? vec : ray_error("oom", NULL);   /* a failed copy: the input untouched, never C NULL */
     }
 
-    /* Append changes len + writes data; any attached index is now stale. */
-    vec_drop_index_inplace(vec);
+    /* Append changes len + writes data: a hash index is extended over the
+     * new row, any other index is now stale. */
+    ray_t* keep = vec_take_index_for_append(vec);
+    int64_t n0 = vec->len;
 
     int64_t cap = vec_capacity(vec);
 
@@ -289,7 +312,8 @@ ray_t* ray_vec_append(ray_t* vec, const void* elem) {
     if (vec->len >= cap) {
         ray_t* new_vec = ray_cell_grow_one(vec, esz);
         if (!new_vec || RAY_IS_ERR(new_vec)) {
-            if (vec != original) ray_release(vec);
+            vec_index_untake(vec, original, keep);
+            ray_cow_abandon(vec, original);   /* the caller keeps its vec (#1857) */
             return new_vec ? new_vec : ray_error("oom", NULL);
         }
         vec = new_vec;
@@ -302,6 +326,7 @@ ray_t* ray_vec_append(ray_t* vec, const void* elem) {
         ray_read_sym(elem, 0, RAY_SYM, vec->attrs) == 0)
         vec->attrs |= RAY_ATTR_HAS_NULLS;
     vec->len++;
+    if (keep) ray_index_append_extend(vec, keep, n0);
 
     return vec;
 
@@ -311,8 +336,9 @@ ray_t* ray_vec_append(ray_t* vec, const void* elem) {
  * ray_vec_append_raw
  *
  * Append `count` raw elements with one capacity reserve and one memcpy.
- * Same contract as ray_vec_append (COW when shared, index drop, amortized
- * geometric growth, original left alive on failure), minus the
+ * Same contract as ray_vec_append (COW when shared, a hash index extended
+ * over the new rows and any other index dropped, amortized geometric
+ * growth, original left alive on failure), minus the
  * per-element call overhead — this is the batch-ingest primitive.
  *
  * The raw cells are copied verbatim, sentinels included; the caller
@@ -341,10 +367,12 @@ ray_t* ray_vec_append_raw(ray_t* vec, const void* src, int64_t count) {
     ray_t* original = vec;
     if (!ray_cow_can_reuse_header(vec)) {
         vec = ray_cow(vec);
-        if (!vec || RAY_IS_ERR(vec)) return vec;
+        if (!vec || RAY_IS_ERR(vec)) return vec ? vec : ray_error("oom", NULL);   /* a failed copy: the input untouched, never C NULL */
     }
 
-    vec_drop_index_inplace(vec);
+    /* a hash index is extended over the new rows, any other one dropped */
+    ray_t* keep = vec_take_index_for_append(vec);
+    int64_t n0 = vec->len;
 
     int64_t cap = vec_capacity(vec);
 
@@ -354,7 +382,8 @@ ray_t* ray_vec_append_raw(ray_t* vec, const void* src, int64_t count) {
             goto fail;
         ray_t* new_vec = ray_scratch_realloc(vec, new_data_size);
         if (!new_vec || RAY_IS_ERR(new_vec)) {
-            if (vec != original) ray_release(vec);
+            vec_index_untake(vec, original, keep);
+            ray_cow_abandon(vec, original);   /* the caller keeps its vec (#1857) */
             return new_vec ? new_vec : ray_error("oom", NULL);
         }
         vec = new_vec;
@@ -362,10 +391,12 @@ ray_t* ray_vec_append_raw(ray_t* vec, const void* src, int64_t count) {
 
     memcpy((char*)ray_data(vec) + (size_t)vec->len * esz, src, (size_t)count * esz);
     vec->len += count;
+    if (keep) ray_index_append_extend(vec, keep, n0);
     return vec;
 
 fail:
-    if (vec != original) ray_release(vec);
+    vec_index_untake(vec, original, keep);
+    ray_cow_abandon(vec, original);   /* the caller keeps its vec (#1857) */
     return ray_error("oom", NULL);
 }
 
@@ -409,7 +440,7 @@ ray_t* ray_vec_set(ray_t* vec, int64_t idx, const void* elem) {
 
     /* COW: if shared, copy first */
     vec = ray_cow(vec);
-    if (!vec || RAY_IS_ERR(vec)) return vec;
+    if (!vec || RAY_IS_ERR(vec)) return vec ? vec : ray_error("oom", NULL);   /* a failed copy: the input untouched, never C NULL */
 
     /* Writing a slot value invalidates any attached accelerator index. */
     vec_drop_index_inplace(vec);
@@ -474,7 +505,7 @@ ray_t* ray_vec_slice(ray_t* vec, int64_t offset, int64_t len) {
 
     /* Allocate a header-only block for the slice view */
     ray_t* s = ray_alloc(0);
-    if (!s || RAY_IS_ERR(s)) return s;
+    if (!s || RAY_IS_ERR(s)) return s ? s : ray_error("oom", NULL);   /* never C NULL (#1851) */
 
     s->type = parent->type;
     /* A slice inherits the parent's HAS_NULLS hint: it is a window onto
@@ -503,6 +534,12 @@ ray_t* ray_vec_concat(ray_t* a, ray_t* b) {
     if (!b || RAY_IS_ERR(b)) return b;
     if (a->type != b->type)
         return ray_error("type", "concat: operands must have matching type, got %s and %s", ray_type_name(a->type), ray_type_name(b->type));
+    /* A parted column holds one segment per partition, not elements: it has no
+     * element storage to copy.  Concatenating two of them built a column of that
+     * type with no segments, which crashed when the table was freed. */
+    if (RAY_IS_PARTED(a->type) || a->type == RAY_MAPCOMMON)
+        return ray_error("type", "concat: %s is a parted column and cannot be concatenated; read the table into memory first",
+                         ray_type_name(a->type));
 
     if (a->type == RAY_STR) {
         int64_t total_len = a->len + b->len;
@@ -616,7 +653,7 @@ ray_t* ray_vec_concat(ray_t* a, ray_t* b) {
         return ray_error("oom", NULL); /* multiplication overflow */
 
     ray_t* result = ray_alloc(data_size);
-    if (!result || RAY_IS_ERR(result)) return result;
+    if (!result || RAY_IS_ERR(result)) return result ? result : ray_error("oom", NULL);   /* never C NULL (#1851) */
 
     result->type = a->type;
     result->len = total_len;
@@ -700,13 +737,13 @@ ray_t* ray_vec_concat(ray_t* a, ray_t* b) {
         for (int64_t i = 0; i < a->len; i++) {
             if (ray_vec_is_null((ray_t*)a, i)) {
                 ray_err_t err = ray_vec_set_null_checked(result, i, true);
-                if (err != RAY_OK) { ray_release(result); return ray_error(ray_err_code_str(err), NULL); }
+                if (err != RAY_OK) { ray_release(result); return ray_error(ray_err_code_str(err), "concat: cannot mark a null (%s)", ray_err_code_str(err)); }
             }
         }
         for (int64_t i = 0; i < b->len; i++) {
             if (ray_vec_is_null((ray_t*)b, i)) {
                 ray_err_t err = ray_vec_set_null_checked(result, a->len + i, true);
-                if (err != RAY_OK) { ray_release(result); return ray_error(ray_err_code_str(err), NULL); }
+                if (err != RAY_OK) { ray_release(result); return ray_error(ray_err_code_str(err), "concat: cannot mark a null (%s)", ray_err_code_str(err)); }
             }
         }
     }
@@ -744,7 +781,7 @@ ray_t* ray_vec_insert_at(ray_t* vec, int64_t idx, const void* elem) {
     ray_t* original = vec;
     if (!ray_cow_can_reuse_header(vec)) {
         vec = ray_cow(vec);
-        if (!vec || RAY_IS_ERR(vec)) return vec;
+        if (!vec || RAY_IS_ERR(vec)) return vec ? vec : ray_error("oom", NULL);   /* a failed copy: the input untouched, never C NULL */
     }
 
     /* In-place insert mutates len + data + aux; any attached
@@ -757,7 +794,7 @@ ray_t* ray_vec_insert_at(ray_t* vec, int64_t idx, const void* elem) {
     if (vec->len >= cap) {
         ray_t* new_vec = ray_cell_grow_one(vec, esz);
         if (!new_vec || RAY_IS_ERR(new_vec)) {
-            if (vec != original) ray_release(vec);
+            ray_cow_abandon(vec, original);   /* the caller keeps its vec (#1857) */
             return new_vec ? new_vec : ray_error("oom", NULL);
         }
         vec = new_vec;
@@ -1009,7 +1046,7 @@ ray_t* ray_vec_from_raw(int8_t type, const void* data, int64_t count) {
     size_t data_size = (size_t)count * esz;
 
     ray_t* v = ray_alloc(data_size);
-    if (!v || RAY_IS_ERR(v)) return v;
+    if (!v || RAY_IS_ERR(v)) return v ? v : ray_error("oom", NULL);   /* never C NULL (#1851) */
 
     v->type = type;
     v->len = count;
@@ -1248,7 +1285,7 @@ ray_t* ray_str_vec_append(ray_t* vec, const char* s, size_t len) {
 
     ray_t* original = vec;
     vec = ray_cow(vec);
-    if (!vec || RAY_IS_ERR(vec)) return vec;
+    if (!vec || RAY_IS_ERR(vec)) return vec ? vec : ray_error("oom", NULL);   /* a failed copy: the input untouched, never C NULL */
     if (!str_pool_cow(vec)) goto fail_oom;
 
     int64_t pool_off = 0;
@@ -1288,10 +1325,10 @@ ray_t* ray_str_vec_append(ray_t* vec, const char* s, size_t len) {
     return vec;
 
 fail_oom:
-    if (vec != original) ray_release(vec);
+    ray_cow_abandon(vec, original);   /* the caller keeps its vec (#1857) */
     return ray_error("oom", NULL);
 fail_range:
-    if (vec != original) ray_release(vec);
+    ray_cow_abandon(vec, original);   /* the caller keeps its vec (#1857) */
     return ray_error("range", "str_vec_append: pool offset exceeds %lld bytes", (long long)UINT32_MAX);
 }
 
@@ -1419,7 +1456,7 @@ ray_t* ray_str_vec_set(ray_t* vec, int64_t idx, const char* s, size_t len) {
 
     ray_t* original = vec;
     vec = ray_cow(vec);
-    if (!vec || RAY_IS_ERR(vec)) return vec;
+    if (!vec || RAY_IS_ERR(vec)) return vec ? vec : ray_error("oom", NULL);   /* a failed copy: the input untouched, never C NULL */
     if (!str_pool_cow(vec)) goto fail_oom;
 
     ray_str_t* elem = &((ray_str_t*)ray_data(vec))[idx];
@@ -1482,10 +1519,10 @@ ray_t* ray_str_vec_set(ray_t* vec, int64_t idx, const char* s, size_t len) {
     return vec;
 
 fail_oom:
-    if (vec != original) ray_release(vec);
+    ray_cow_abandon(vec, original);   /* the caller keeps its vec (#1857) */
     return ray_error("oom", NULL);
 fail_range:
-    if (vec != original) ray_release(vec);
+    ray_cow_abandon(vec, original);   /* the caller keeps its vec (#1857) */
     return ray_error("range", "str_vec_set: pool offset exceeds %lld bytes", (long long)UINT32_MAX);
 }
 
@@ -1494,6 +1531,12 @@ fail_range:
  *
  * Wraps (s, len) into a 1-element RAY_STR vector and delegates to
  * ray_vec_insert_vec_at, which handles pool merging via ray_vec_concat.
+ *
+ * A growing write, as ray_vec_insert_at and the other ray_str_vec_* writes
+ * (#1942): on success it takes the caller's reference to vec, released here
+ * once the new vector is made; on failure it answers an owned error and
+ * leaves vec untouched, the caller's.  It used to borrow vec, so a caller
+ * written as `v = ray_str_vec_insert_at(v, ...)` leaked the old vector.
  * -------------------------------------------------------------------------- */
 
 ray_t* ray_str_vec_insert_at(ray_t* vec, int64_t idx, const char* s, size_t len) {
@@ -1509,6 +1552,8 @@ ray_t* ray_str_vec_insert_at(ray_t* vec, int64_t idx, const char* s, size_t len)
 
     ray_t* result = ray_vec_insert_vec_at(vec, idx, tmp2);
     ray_release(tmp2);
+    if (!result) return ray_error("oom", NULL);   /* vec untouched */
+    if (!RAY_IS_ERR(result) && result != vec) ray_release(vec);   /* taken */
     return result;
 }
 
@@ -1526,9 +1571,9 @@ ray_t* ray_str_vec_compact(ray_t* vec) {
 
     ray_t* original = vec;
     vec = ray_cow(vec);
-    if (!vec || RAY_IS_ERR(vec)) return vec;
+    if (!vec || RAY_IS_ERR(vec)) return vec ? vec : ray_error("oom", NULL);   /* a failed copy: the input untouched, never C NULL */
     if (!str_pool_cow(vec)) {
-        if (vec != original) ray_release(vec);
+        ray_cow_abandon(vec, original);   /* the caller keeps its vec (#1857) */
         return ray_error("oom", NULL);
     }
 
@@ -1688,4 +1733,44 @@ ray_err_t ray_vec_copy_nulls(ray_t* dst, const ray_t* src) {
         }
     }
     return RAY_OK;
+}
+
+bool ray_vec_float_noinf(ray_t* v, int64_t off, int64_t n) {
+    /* Blocks of 512 cells: a read-only test the compiler vectorises (the
+     * bits as integers, sign cleared, are exactly the exponent mask for an
+     * infinity), and a rewrite only of a block that holds one, so data
+     * with no infinity is read and never written. */
+    bool any = false;
+    if (v->type == RAY_F64) {
+        int64_t* d = (int64_t*)ray_data(v) + off;
+        const double nd = NULL_F64;
+        int64_t nb; memcpy(&nb, &nd, 8);
+        for (int64_t b = 0; b < n; b += 512) {
+            int64_t e = n - b < 512 ? n : b + 512, hit = 0;
+            for (int64_t i = b; i < e; i++)
+                hit |= (d[i] & INT64_C(0x7fffffffffffffff)) == INT64_C(0x7ff0000000000000);
+            if (RAY_LIKELY(!hit)) continue;
+            any = true;
+            for (int64_t i = b; i < e; i++)
+                if ((d[i] & INT64_C(0x7fffffffffffffff)) == INT64_C(0x7ff0000000000000)) d[i] = nb;
+        }
+    } else if (v->type == RAY_F32) {
+        int32_t* d = (int32_t*)ray_data(v) + off;
+        const float nf = NULL_F32;
+        int32_t nb; memcpy(&nb, &nf, 4);
+        for (int64_t b = 0; b < n; b += 512) {
+            int64_t e = n - b < 512 ? n : b + 512;
+            int32_t hit = 0;
+            for (int64_t i = b; i < e; i++)
+                hit |= (d[i] & INT32_C(0x7fffffff)) == INT32_C(0x7f800000);
+            if (RAY_LIKELY(!hit)) continue;
+            any = true;
+            for (int64_t i = b; i < e; i++)
+                if ((d[i] & INT32_C(0x7fffffff)) == INT32_C(0x7f800000)) d[i] = nb;
+        }
+    } else {
+        return false;
+    }
+    if (any) v->attrs |= RAY_ATTR_HAS_NULLS;
+    return any;
 }

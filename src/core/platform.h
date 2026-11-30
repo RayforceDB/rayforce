@@ -175,9 +175,50 @@ void  ray_vm_advise_willneed(void* ptr, size_t size);
  * read a mapped column they sample. */
 uint64_t ray_vm_willneed_bytes(void);
 /* Start writing back bytes [off, off+len) of open file `fd` without waiting
- * (Linux sync_file_range WRITE; a no-op elsewhere): a later fsync then
- * finds them on disk. */
+ * (Linux sync_file_range WRITE, issued by a background thread on a
+ * descriptor of its own; a no-op elsewhere): a later fsync then finds them
+ * on disk.  The descriptors the background thread holds, these and those
+ * of ray_file_writebehind_begin, number at most RAY_FILE_WB_FDS; past that
+ * the caller starts the writeback itself. */
+#define RAY_FILE_WB_FDS 256
 void  ray_file_writeback_start(int fd, int64_t off, int64_t len);
+/* Write-behind of a file written once and not read again soon (Linux; a
+ * no-op elsewhere): _begin opens `path` and starts writing all its pages
+ * back, returning the descriptor (-1: none, also with RAY_FILE_WB_FDS
+ * held); _end hands it over to have the writeback waited for, the pages
+ * dropped from the page cache and the descriptor closed, so the cache
+ * keeps what is read again instead.  Both
+ * return at once: the background thread of ray_file_writeback_start does
+ * the work, in order. */
+int   ray_file_writebehind_begin(const char* path);
+void  ray_file_writebehind_end(int fd);
+/* Writeback requests failed so far, process-wide, once the background
+ * thread has served every request (it waits for that, and the thread has
+ * ended when it returns).  The waits of a write-behind's end take the
+ * file's pending write error, so a later fsync of the file reports none:
+ * a writer that handed files over checks this did not grow before it
+ * trusts them.  ray_runtime_destroy calls it, so no thread is left behind
+ * a runtime. */
+int64_t ray_file_writeback_errors(void);
+
+/* Whether the on/off switch `name` (RAY_CSV_TRACE, RAY_SYM_AUDIT, RAY_DFD,
+ * RAYFORCE_NO_FSYNC, ...) is on: set to a value other than the empty string
+ * and "0".  `NAME=` and `NAME=0` turn one off, for a process and the
+ * processes it starts; there is no unsetenv in the language, and
+ * (.os.setenv "NAME" "") or (.os.setenv "NAME" "0") is how a script turns
+ * one off again.  Switches read as numbers (RAY_SYM_INDEX_MIN) parse their
+ * value instead. */
+bool ray_env_flag(const char* name);
+#ifdef DEBUG
+/* Test hooks (C tests only): with hold on, the background thread stops at
+ * the next request it takes, before its writeback, until hold is turned
+ * off; wait_held returns once it has stopped there.  With fail on, every
+ * request counts as failed in ray_file_writeback_errors.  Disarmed by
+ * ray_test_hooks_off. */
+void ray_file_writeback_test_hold(bool on);
+void ray_file_writeback_test_wait_held(void);
+void ray_file_writeback_test_fail(bool on);
+#endif
 /* The I/O counters the converters' traces read: bytes read from and
  * written to storage, written bytes whose writeback was cancelled, read and
  * write calls, and major faults; of the process, or of the calling thread
@@ -195,15 +236,37 @@ bool  ray_vm_resident(const void* ptr, size_t size);
  * queried. */
 size_t ray_vm_resident_end(const void* ptr, size_t size);
 void  ray_vm_release(void* ptr, size_t size);
-/* Release physical pages for a free block.  When hugepage is true, only the
- * 2MB-aligned interior is released so a partial MADV_DONTNEED does not
- * shatter the transparent huge page. */
-void ray_vm_release_block(void* blk, size_t bsize, bool hugepage);
+/* Release the physical pages of a free block, but for its first page, which
+ * holds the free-list links. */
+void ray_vm_release_block(void* blk, size_t bsize);
 void* ray_vm_alloc_aligned(size_t size, size_t alignment);
 /* Hint the kernel to back [ptr, ptr+size) with huge pages.  Returns true
  * if the hint was issued (Linux THP); false where unsupported (macOS, WASM,
  * Windows). */
 bool ray_vm_hugepage(void* ptr, size_t size);
+/* Whether the kernel grants the huge pages ray_vm_hugepage advises: Linux
+ * with transparent huge pages in "always" or "madvise" mode (read once) —
+ * the PMD size's own mode (hugepages-<size>kB/enabled, Linux 6.8 and up)
+ * where the kernel has one and it is not "inherit", else the global one.
+ * False elsewhere. */
+bool ray_vm_thp_enabled(void);
+/* The size of a PMD-mapped transparent huge page: Linux's hpage_pmd_size
+ * (2 MB on x86-64 with 4 KB pages, 512 MB on arm64 with 64 KB pages), read
+ * once; 2 MB on x86-64 without that file.  0 where there is none. */
+size_t ray_vm_pmd_size(void);
+/* Free memory the kernel holds in blocks of a PMD huge page or larger, per
+ * NUMA node: /proc/buddyinfo, the free blocks of order >= the PMD order
+ * over each node's zones, in bytes, read anew on each call.  Fills
+ * bytes[i] for the i-th node listed and returns the node count; 0 when it
+ * cannot tell (no file, a line it cannot parse, more than `max` nodes,
+ * no PMD size) and everywhere but Linux. */
+#define RAY_VM_MAX_NODES 128
+int ray_vm_free_huge_bytes(int64_t* bytes, int max);
+#ifdef DEBUG
+/* Read the free huge-page blocks from `path` instead of /proc/buddyinfo
+ * (NULL: the real file).  For tests. */
+void ray_vm_test_buddyinfo_path_set(const char* path);
+#endif
 /* Lock [ptr, ptr+size) of an anonymous mapping against swap-out, page by
  * page as each is faulted in (Linux: mlock2 MLOCK_ONFAULT); munmap unlocks
  * it.  False where it cannot be — RLIMIT_MEMLOCK, a kernel before 4.4, a
@@ -216,10 +279,10 @@ void    ray_vm_unlock(void* ptr, size_t size);
  * release and lock again.  0: released, still locked; 1: released, left
  * unlocked (the lock again failed); -1: nothing released. */
 int     ray_vm_release_locked(void* ptr, size_t size);
-int     ray_vm_release_block_locked(void* blk, size_t bsize, bool hugepage);
+int     ray_vm_release_block_locked(void* blk, size_t bsize);
 /* For a block whose lock is not known: MADV_DONTNEED, and where that is
  * refused for a lock, as ray_vm_release_block_locked.  Same returns. */
-int     ray_vm_release_block_any(void* blk, size_t bsize, bool hugepage);
+int     ray_vm_release_block_any(void* blk, size_t bsize);
 /* Whether this process holds CAP_IPC_LOCK, past RLIMIT_MEMLOCK (Linux). */
 bool    ray_os_has_ipc_lock(void);
 /* Bytes of this process's locked mappings (VmLck); 0 where unknown. */
@@ -234,6 +297,25 @@ void    ray_os_raise_memlock(void);
 ray_err_t ray_thread_create(ray_thread_t* t, ray_thread_fn fn, void* arg);
 ray_err_t ray_thread_join(ray_thread_t t);
 uint32_t ray_thread_count(void);
+/* The calling thread's stack as [*lo, *hi) (the stack grows down from hi).
+ * False when the platform does not say; the caller then has no bound. */
+bool     ray_thread_stack_bounds(uintptr_t* lo, uintptr_t* hi);
+
+/* Recursion that the input's depth drives (the evaluator, the compiler,
+ * the parser, a compiled body re-entered from a builtin, the readers)
+ * checks ray_stack_short() at each level, or every few levels where a
+ * level is cheap, and fails cleanly once it is true:
+ * the thread's stack is then down to its reserve, the room left for the
+ * calls below one level and for the error path.  What a level costs is
+ * the build's choice (an unoptimized sanitizer build's frames are ten to
+ * a hundred times an optimized one's), and a thread may run on a stack
+ * far smaller than the main thread's, so a level count alone holds on
+ * none of them.  The bound is read once per thread; where the platform
+ * does not give it, nothing is ever short.  It is out of line, so a caller
+ * that checks every few levels pays nothing for the thread-local read on
+ * the levels between. */
+bool ray_stack_short(void);
+
 /* The CPUs this process may run on: the affinity mask on Linux (taskset, a
  * cpuset or docker --cpuset-cpus narrow it), ray_thread_count elsewhere. */
 uint32_t ray_cpu_set_count(void);

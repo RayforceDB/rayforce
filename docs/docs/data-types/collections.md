@@ -51,6 +51,8 @@ Null state is encoded in-band via a type-correct sentinel in the payload:
 and so on. `RAY_ATTR_HAS_NULLS` is a fast "may contain nulls" hint; when it is
 clear, null-aware code paths are skipped entirely.
 
+A cast keeps the hint truthful: an `as` to I16, I32, DATE or TIME whose result is the target's minimum (`INT16_MIN` or `INT32_MIN`, including an integer that wraps onto it when narrowed) gives the null and sets `RAY_ATTR_HAS_NULLS`, so vector and indexed reads agree. See [Null Semantics in Casting](../guides/types.md#null-semantics).
+
 ```c
 // C API: null state
 ray_vec_set_null(vec, 3, true);   // mark index 3 as null
@@ -113,6 +115,22 @@ lst = ray_list_set(lst, 0, new_item);  // replace at index
 
 Lists have `type = RAY_LIST` (0) and store pointers in their `data[]` array. The `len` field tracks the number of elements.
 
+### Deeply nested lists
+
+A list can hold a list, a dict can hold a dict, a table can hold a table in a list cell, and code can nest any of them arbitrarily deep at run time, e.g. `(times n (set L (list L)))`. Every operation stays safe on such a value: none of them crashes the process, however deep the value is or whatever mix of lists, dicts and tables it is nested through.
+
+- **Exact at any depth:** comparing and hashing nested values as keys, through lists, dicts and tables alike (`distinct`, `group`, `find`, `except`, `union`, and `in` against a list of such values), on any thread. Building and freeing a deep value are not limited either.
+- **May stop with a `limit` error:** operations that walk a value level by level stop once the running thread's stack is nearly used up. These are formatting (`format`, `show`, `repr`, the REPL), element-wise arithmetic and comparison (`==`, `+`, `neg`, `not`...), `identical`, `in` over a list's cells, and `as`. `println` has no error to give, so it prints `...` for the part nested too deep. How deep they reach first depends on the build and on the thread's stack: tens of thousands of levels in an optimized build on the main thread.
+- **Fixed limit of 512 levels:** serialisation (`ser`, an IPC message or reply, the journal) and saving a list column refuse a value nested deeper than 512 levels with `limit`. That is the depth `de` reads, so whatever `ser` writes, `de` reads back.
+- **Queries:** a query whose expressions nest deeper than 1024 levels (built at run time and passed to `select`, `window`, `update` or `delete` through `eval`) is refused with `limit`. That is the deepest text the parser reads.
+
+### Values that repeat their parts
+
+A value can hold the same list, dict or table at several positions, and code can repeat that on every level, e.g. `(times n (set L (list L L)))`: after 60 rounds `L` is 61 lists, but there are 2^60 paths through it. Operations stay fast on such a value:
+
+- **Answered once per part:** comparing and hashing as keys (`distinct`, `group`, `by:`, `in`, `except`, `union`, `sect`, `find`), `identical`, element-wise arithmetic, comparison and logic (`==`, `+`, `neg`, `not`, `and`, `or`...) and `in` / `not-in` over a list's cells work out a repeated part once and reuse the answer, so their time grows with the parts, not with the paths. An element-wise result repeats its parts as the operand does.
+- **Repeated output is budgeted:** operations that write a value out in full cannot share a part, so each time they meet a shared part again they write it out again. These are serialisation (`ser`, an IPC reply, `.log.write`), `.json.format`, formatting and printing (`format`, `show`, `repr`, `print`, `println`, the REPL), saving a list column, and the conversions that copy string atoms one cell at a time into a string or a string vector (`table`'s string column, `(as 'STR ...)`, `map` collecting string results, `raze` of strings). The rule: **a value may repeat shared parts up to 1 GiB of extra output per operation.** The journal snapshot (`.log.snapshot`) is the server's own data and is not budgeted: a value bound under several names is saved once per name, whatever its size. One call is one operation: the values of one `format`, `print`, `println` or `show` share one budget, and a part written for one of them and again for another counts as written again. What counts is what the operation really writes while it writes a shared list, dict, table, vector or string again: its bytes for `ser` and a saved column, its text for the text writers (a symbol's name, a string's characters, a number as printed). Writing a part the first time is never counted, so a value without sharing is written whatever its size, and a list of a million references to one small record, or twenty thousand references to a record of a few hundred cells, is written as usual. `ser`, an IPC reply, the journal and a column save know their sizes before they write, so past 1 GiB they fail with `limit` and write nothing. The text writers first count, at the first repeat they meet, at least one character for each cell written again (a string's or symbol's characters in full); when that lower bound already passes 1 GiB they fail with `limit` before writing anything. Otherwise they count as they write and stop with `limit` once 1 GiB has been written again, so a value whose repeats are short in cells but long in text (a vector of numbers repeated thousands of times) can stop after `show` has written that much. `print` and `println` hold their output until that lower bound has passed (or for up to 64 MB, past which they take it at once), so a value refused by the lower bound prints nothing; only the count as they write can stop them part way. A set of strings to look up (`in` against a list of strings) copies a shared string once, whatever the number of cells that hold it. A value that shares level after level, or ten thousand references to one large vector or string, passes 1 GiB long before its output would end.
+
 ## Tables
 
 A table is a collection of named column vectors, all the same length. Tables are the primary data structure for analytical queries — the target of `select`, `update`, joins, and aggregations.
@@ -124,6 +142,29 @@ ray> (set t (table [sym price qty] (list [AAPL GOOG MSFT] [150.0 140.0 380.0] [1
 ; Query with select
 ray> (select {from:t where: (> price 145.0)})
 ```
+
+### Printing a table
+
+`println` prints a table as its dimensions, rows by columns, not its contents. `show` prints the grid the REPL shows for a table, and `(format "%" t)` gives the contents as an expression, with the symbols bare:
+
+```lisp
+(set t (table [a b] (list [1 2 3] ['x 'y 'z])))
+(println t)               ;; <table 3x2>
+(show t)
+;; ┌─────┬───────────────────────────────┐
+;; │  a  │               b               │
+;; │ I64 │              SYM              │
+;; ├─────┼───────────────────────────────┤
+;; │ 1   │ x                             │
+;; │ 2   │ y                             │
+;; │ 3   │ z                             │
+;; ├─────┴───────────────────────────────┤
+;; │ 3 rows (3 shown) 2 columns (2 shown)│
+;; └─────────────────────────────────────┘
+(println (format "%" t))  ;; (table [a b] (list [1 2 3] [x y z]))
+```
+
+A dictionary prints with its contents: `(println (dict ['a 'b] (list 1 2)))` prints `{a:1 b:2}`.
 
 ### Internal Structure
 
@@ -183,6 +224,19 @@ ray> {name: "Alice" age: 30 active: true}
 ray> (set d {x: 10 y: 20})
 ray> (get d 'x)
 10
+```
+
+`(alter 'name set key val)` amends a global dict binding by key.  An existing key gets the new value and a missing key is added.  A vector of keys sets each one: if `val` is a vector or list of the same length, the values are assigned pairwise, otherwise `val` goes to every key.  Another binding that shares the dict keeps its old contents.
+
+```lisp
+ray> (set d (dict [1 2] [10 20]))
+ray> (alter 'd set 1 99)
+ray> (alter 'd set 3 30)
+ray> d
+{1:99 2:20 3:30}
+ray> (alter 'd set [2 4] [0 40])
+ray> d
+{1:99 2:0 3:30 4:40}
 ```
 
 Dictionaries are used extensively in Rayfall for passing named arguments to query forms like `select` and `update`:

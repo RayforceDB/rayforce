@@ -129,9 +129,16 @@ typedef struct {
     const char*   name;                   /* column name, diagnostics */
     uint8_t       gen;                    /* resolved generation: 0 or 2 */
     struct ray_sym_domain_s* target_dom;  /* SYM: destination symfile domain; NULL = bare */
+    int64_t       sym_count;              /* SYM with target_dom: the domain count to stamp
+                                           * (header rc and id width), above every id
+                                           * written and at most the domain's; 0 = the
+                                           * domain's count now */
     uint8_t       index_decision;         /* RAY_COL_IDX_*: generation 2 keeps, rebuilds or drops a
                                            * region index; generation 0 takes KEEP only */
     uint8_t       index_kind;             /* generation 2: kind to record (0 = from the source) */
+    bool          keep_dict;              /* index_kind DICT: write it whatever it costs (the
+                                           * save's index: true; ray_encw_finish otherwise leaves
+                                           * out one larger than generation 0's) */
     bool          durable;
 } ray_col_write_t;
 ray_err_t ray_col_save_ctx(ray_col_write_t* w, const char* path);
@@ -193,6 +200,9 @@ void ray_col_gen2_index_meta(ray_t* col, uint8_t* index_kind, uint8_t* col_flags
  * opening or modifying a file.  Splayed saves use this before mutating a
  * symfile or any already-committed column generation. */
 ray_err_t ray_col_save_preflight(ray_t* vec);
+/* Why the last save on this thread refused with RAY_ERR_LIMIT (a list column
+ * nested too deep), or NULL; reading it clears it. */
+const char* ray_col_limit_msg(void);
 ray_t*    ray_col_load(const char* path);
 ray_t*    ray_col_mmap(const char* path);
 
@@ -202,6 +212,11 @@ ray_t*    ray_col_mmap(const char* path);
  * and FLUSHED the domain first for live-table writes. Private import staging
  * may defer the flush until workers join, before publishing the root.
  * A cell whose symbol is absent from `target` is RAY_ERR_CORRUPT. */
+/* As ray_col_save_sym_encoded, stamping `count` (0: the domain's count now)
+ * as the domain count: an id at or past it is RAY_ERR_CORRUPT. */
+ray_err_t ray_col_save_sym_encoded_n(ray_t* vec, const char* path,
+                                     struct ray_sym_domain_s* target,
+                                     bool durable, int64_t count);
 ray_err_t ray_col_save_sym_encoded(ray_t* vec, const char* path,
                                    struct ray_sym_domain_s* target,
                                    bool durable);
@@ -227,6 +242,23 @@ ray_t*    ray_col_mmap_splayed_dom(const char* path, struct ray_sym_domain_s* do
 bool      ray_col_cold(ray_t* col);
 void      ray_col_want_row(ray_t* col, int64_t row);
 void      ray_col_want_rows(ray_t* col, const int64_t* idx, int64_t n);
+
+/* Generation 0: an index region has no place for the name of the column a
+ * HASH / PART is ordered by (order_sym), so a splayed save stores that
+ * column's position in the table instead, as RAY_IDX_ORDER_POS(pos); the
+ * table reader turns it back into the column's name (#838).  A position
+ * means nothing outside its table, and every reader compares order_sym with
+ * a symbol id, never a negative value, so a column loaded on its own just
+ * carries no order.  A position is written only for a table carrying
+ * RAY_ATTR_ORDER_NOTES (mem/heap.h): a save of any other table writes its
+ * noted columns without a note (splay_write_table_impl). */
+#define RAY_IDX_ORDER_POS(pos)   (-2 - (int64_t)(pos))
+#define RAY_IDX_ORDER_POS_OF(v)  (-2 - (int64_t)(v))
+
+/* Store `code` as the order_sym of the HASH / PART region of the
+ * generation-0 column file `path`.  RAY_OK, or RAY_ERR_DOMAIN when the file
+ * has no such region (left unchanged); best effort, like the region. */
+ray_err_t ray_col_set_index_order(const char* path, int64_t code);
 
 /* Append an inline index region to an existing (index-less) column file — used
  * by the streaming .csv.splayed builder which writes raw columns first.  `ix`
@@ -256,6 +288,11 @@ ray_err_t ray_col_build_hash_index(const char* path, ray_t* col, void* trace);
  * flushes. Does not touch the header. The caller stamps the marker with
  * ray_col_stamp_index or rolls the file back on error. */
 ray_err_t ray_col_write_index_region(FILE* f, const void* ix_v, int64_t* payload_end_out);
+/* The same for the DICT a STR column's dictionary accumulator (a
+ * ray_dict_acc_t*, void as `ix` above) holds over `len` rows, written from
+ * it (ray_dict_acc_write_region) without building the index.
+ * RAY_ERR_DOMAIN, the file untouched, when the accumulator makes none. */
+ray_err_t ray_col_write_dict_region(FILE* f, void* acc, int64_t len, int64_t* payload_end_out);
 
 /* Flush f and cut it to `len` bytes: undoes a partial index region. */
 bool ray_col_truncate(FILE* f, int64_t len);

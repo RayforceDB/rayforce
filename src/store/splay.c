@@ -24,7 +24,9 @@
  *   SOFTWARE.
  */
 
+#include "core/termesc.h"   /* paths in traces printed escaped (#1935) */
 #include "splay.h"
+#include "core/platform.h"   /* ray_env_flag */
 #include "core/runtime.h"
 #include "core/pool.h"
 #include "mem/sys.h"
@@ -33,6 +35,7 @@
 #include "store/encfmt.h"
 #include "store/fileio.h"
 #include "store/serde.h"
+#include "store/stream.h"
 #include "table/sym.h"
 #include "table/table.h"
 #include "table/domain.h"
@@ -46,6 +49,9 @@
 #include <inttypes.h>
 #include <dirent.h>
 #include <errno.h>
+#include "core/errpath.h"
+/* a path as messages show it: a long one by its tail (#1886) */
+#define EPATH(p) ray_err_path((p), (char[RAY_ERR_PATH_MAX + 1]){0})
 #include <sys/stat.h>
 #include <unistd.h>
 #include <time.h>
@@ -63,23 +69,35 @@
  * (rejecting '/', '\\', '..', leading '.') cover main attack vector.
  * -------------------------------------------------------------------------- */
 
-/* True when the table has at least one top-level RAY_SYM column — the
- * data that encodes as symfile positions.  SYM data NESTED in list
- * columns serializes as self-contained strings (store/col.c recursive
- * format) and needs no symfile. */
-static bool table_has_sym_cols(ray_t* tbl) {
-    int64_t nc = ray_table_ncols(tbl);
-    ray_col_meta_t m;
-    for (int64_t c = 0; c < nc; c++)
-        if (ray_table_col_meta_idx(tbl, c, &m) && m.type == RAY_SYM) return true;
-    return false;
-}
-
 /* The slot object of column c: its RAY_ENCCOL, or the plain column.  Never
  * decodes. */
 static ray_t* splay_slot(ray_t* tbl, int64_t c) {
     ray_t* e = ray_table_get_col_enc_idx(tbl, c);
     return e ? e : ray_table_col_idx(tbl, c);
+}
+
+static bool splay_slot_parted(ray_t* col);
+static int8_t splay_slot_type(ray_t* col);
+static ray_err_t splay_parted_preflight(ray_t* col);
+static const int64_t* splay_part_counts(ray_t* tbl, int64_t* n);
+static int64_t splay_slot_rows(ray_t* col, const int64_t* cnt, int64_t ncnt);
+
+/* True when the table has at least one top-level RAY_SYM column — the
+ * data that encodes as symfile positions; a parted SYM column and a
+ * partition key of symbols are written as one.  SYM data NESTED in list
+ * columns serializes as self-contained strings (store/col.c recursive
+ * format) and needs no symfile. */
+static bool table_has_sym_cols(ray_t* tbl) {
+    int64_t nc = ray_table_ncols(tbl);
+    ray_col_meta_t m;
+    for (int64_t c = 0; c < nc; c++) {
+        if (!ray_table_col_meta_idx(tbl, c, &m)) continue;
+        if (m.type == RAY_SYM) return true;
+        if ((RAY_IS_PARTED(m.type) || m.type == RAY_MAPCOMMON) &&
+            splay_slot_type(splay_slot(tbl, c)) == RAY_SYM)
+            return true;
+    }
+    return false;
 }
 
 /* The symfile of SYM column `name` under the per-column layout: the dotfile
@@ -114,8 +132,8 @@ ray_t* ray_symfile_opt_parse(ray_t* opts, ray_symfile_t* layout) {
     return ok ? NULL : ray_error("domain", "symfile must be 'shared or 'column");
 }
 
-ray_t* ray_splay_index_opt_parse(ray_t* opts, bool* auto_index) {
-    *auto_index = true;
+ray_t* ray_splay_index_opt_parse(ray_t* opts, ray_index_opt_t* index) {
+    *index = RAY_INDEX_ABSENT;
     if (!opts || opts->type != RAY_DICT) return NULL;
     ray_t* key = ray_sym(ray_sym_intern("index", 5));
     if (!key || RAY_IS_ERR(key)) return key ? key : ray_error("oom", NULL);
@@ -124,9 +142,24 @@ ray_t* ray_splay_index_opt_parse(ray_t* opts, bool* auto_index) {
     if (!v) return NULL;
     if (RAY_IS_ERR(v)) return v;
     bool ok = v->type == -RAY_BOOL;
-    if (ok) *auto_index = v->b8 != 0;
+    if (ok) *index = v->b8 ? RAY_INDEX_ON : RAY_INDEX_OFF;
     ray_release(v);
     return ok ? NULL : ray_error("domain", "index must be true or false");
+}
+
+ray_t* ray_splay_durable_opt_parse(ray_t* opts, bool* durable) {
+    *durable = true;
+    if (!opts || opts->type != RAY_DICT) return NULL;
+    ray_t* key = ray_sym(ray_sym_intern("durable", 7));
+    if (!key || RAY_IS_ERR(key)) return key ? key : ray_error("oom", NULL);
+    ray_t* v = ray_dict_get(opts, key);
+    ray_release(key);
+    if (!v) return NULL;
+    if (RAY_IS_ERR(v)) return v;
+    bool ok = v->type == -RAY_BOOL;
+    if (ok) *durable = v->b8 != 0;
+    ray_release(v);
+    return ok ? NULL : ray_error("domain", "durable must be true or false");
 }
 
 /* --------------------------------------------------------------------------
@@ -212,6 +245,7 @@ static void splay_sweep_stale(ray_t* tbl, const char* dir) {
  * one filesystem rename.  Readers that predate this format continue to use
  * the legacy directory when .current is absent. */
 static _Atomic unsigned long splay_generation_seq;
+static _Atomic(bool) g_fail_publish_sync;   /* test hook: ray_splay_test_fail_publish_sync */
 
 static ray_err_t splay_current_dir(const char* dir, char* out, size_t out_sz,
                                    bool* active) {
@@ -289,7 +323,8 @@ static ray_err_t splay_publish_generation(const char* dir, const char* gen,
         (void)remove(tmp);
         return RAY_ERR_IO;
     }
-    return durable ? ray_file_sync_dir(manifest) : RAY_OK;
+    if (!durable) return RAY_OK;
+    return atomic_load(&g_fail_publish_sync) ? RAY_ERR_IO : ray_file_sync_dir(manifest);
 }
 
 static ray_err_t splay_has_file(const char* dir, const char* name, bool* exists) {
@@ -340,6 +375,12 @@ static void splay_remove_tree_best_effort(const char* path) {
     }
     closedir(d);
     (void)rmdir(path);
+}
+
+/* The same, for the native imports' failed staging directories
+ * (io/parquet.c, #1298). */
+void ray_splay_remove_tree(const char* path) {
+    splay_remove_tree_best_effort(path);
 }
 
 static bool splay_generation_is_current(const ray_splay_write_t* write) {
@@ -405,7 +446,7 @@ static void splay_retire_legacy_schema(const char* root) {
         }
         /* the column's own symfile (per-column layout) and its index and
          * lock: they describe the root column only */
-        static const char* const sym_suffix[] = {"", ".ix", ".lk"};
+        static const char* const sym_suffix[] = {"", ".ix", ".ixh", ".lk"};
         char spath[1100];
         if (all_gone && ray_splay_col_sym_path(spath, sizeof(spath), root, name, len)) {
             size_t sl = strlen(spath);
@@ -467,6 +508,7 @@ static ray_err_t splay_validate_save(ray_t* tbl, const char* dir,
      * value in a later recursive LIST cell can return NYI after earlier
      * columns have already replaced an existing committed generation. */
     int64_t preflight_ncols = ray_table_ncols(tbl);
+    bool any_parted = false;
     for (int64_t c = 0; c < preflight_ncols; c++) {
         ray_t* col = splay_slot(tbl, c);
         if (col && RAY_IS_ERR(col)) {           /* a failed decode: its code, message left in the slot */
@@ -474,8 +516,25 @@ static ray_err_t splay_validate_save(ray_t* tbl, const char* dir,
             ray_error_free(col);
             return derr;
         }
-        ray_err_t err = ray_col_save_preflight(col);
+        bool parted = splay_slot_parted(col);
+        any_parted |= parted;
+        ray_err_t err = parted ? splay_parted_preflight(col) : ray_col_save_preflight(col);
         if (err != RAY_OK) return err;
+    }
+    /* A parted table's columns are written one by one from their segments:
+     * every column must come to the same rows (a missing segment counts its
+     * partition's rows, which a projection without the key has lost). */
+    if (any_parted) {
+        int64_t ncnt;
+        const int64_t* cnt = splay_part_counts(tbl, &ncnt);
+        int64_t want = -1;
+        for (int64_t c = 0; c < preflight_ncols; c++) {
+            ray_t* col = splay_slot(tbl, c);
+            if (!col) continue;
+            int64_t n = splay_slot_rows(col, cnt, ncnt);
+            if (want < 0) want = n;
+            else if (n != want) return RAY_ERR_DOMAIN;
+        }
     }
 
     /* Symfile/column collision guard.  A column is written as `dir/<name>`;
@@ -520,6 +579,7 @@ static ray_err_t splay_validate_save(ray_t* tbl, const char* dir,
 
 static void splay_build_indexes_gens(const char* dir, ray_t* tbl, const uint8_t* gens,
                                      bool auto_index);
+static void splay_note_orders(const char* dir, ray_t* tbl, const uint8_t* gens);
 
 /* Distinct-merge SYM column `col`'s vocabulary into `dom` (find-or-append,
  * by a walk of its cells read by range, so an encoded column decodes one
@@ -529,7 +589,9 @@ static ray_err_t splay_merge_vocab(ray_t* col, ray_sym_domain_t* dom) {
     ray_col_src_t src;
     ray_t* berr = ray_col_src_bind(col, &src);
     if (berr) { ray_err_t e = ray_err_from_obj(berr); ray_error_free(berr); return e; }
-    if (src.dom == dom) { ray_col_src_release(&src); return RAY_OK; }   /* already merged */
+    /* already merged; a parted source's segments may resolve over other
+     * domains (an append's new rows), each range says its own */
+    if (src.dom == dom && !src.parted) { ray_col_src_release(&src); return RAY_OK; }
     ray_col_scratch_t scr; ray_col_scratch_init(&scr);
     ray_err_t merr = RAY_OK;
     for (int64_t r = 0; merr == RAY_OK && r < src.len; ) {
@@ -537,7 +599,7 @@ static ray_err_t splay_merge_vocab(ray_t* col, ray_sym_domain_t* dom) {
         ray_t* rerr = ray_col_range(&src, r, src.len - r, &scr, &v);
         if (rerr) { merr = ray_err_from_obj(rerr); ray_error_free(rerr); break; }
         if (v.n <= 0) { merr = RAY_ERR_CORRUPT; break; }
-        for (int64_t i = 0; i < v.n; i++) {
+        for (int64_t i = 0; v.dom != dom && i < v.n; i++) {   /* a range over dom is merged */
             ray_t* str = ray_sym_domain_str(v.dom, ray_read_sym(v.data, i, RAY_SYM, v.attrs));
             if (!str) { merr = RAY_ERR_CORRUPT; break; }
             if (ray_sym_domain_intern(dom, ray_str_ptr(str), ray_str_len(str)) < 0) {
@@ -559,9 +621,330 @@ static void splay_release_cdoms(ray_sym_domain_t** cdoms, int64_t n) {
     ray_free_raw(cdoms);
 }
 
+/* --------------------------------------------------------------------------
+ * Parted sources (#1182)
+ *
+ * A column of a parted table is written through the streaming column writer
+ * (store/stream.h), a segment at a time: a plain segment is appended as it
+ * is (mapped, never copied), an encoded one is decoded a chunk at a time, a
+ * missing one (a hand-built wrapper) stands for its partition's rows as
+ * nulls, and the partition key (MAPCOMMON) is written as the column a
+ * materialized copy of the table holds, each partition's key repeated over
+ * its rows.  No column is held whole: the writer's memory is one chunk, the
+ * symbol cache and the index accumulators.
+ * -------------------------------------------------------------------------- */
+
+#define SPLAY_PARTED_BATCH RAY_ENC_CHUNK
+
+static _Atomic(int64_t) g_parted_appends;    /* test hook: appends to a writer */
+static _Atomic(int64_t) g_parted_max_rows;   /* test hook: the longest append */
+int64_t ray_splay_test_parted_appends(void) { return atomic_load(&g_parted_appends); }
+int64_t ray_splay_test_parted_max_rows(void) { return atomic_load(&g_parted_max_rows); }
+void ray_splay_test_parted_reset(void) {
+    atomic_store(&g_parted_appends, 0);
+    atomic_store(&g_parted_max_rows, 0);
+}
+
+/* The plain parted wrapper behind a slot (itself, or an encoded one's), or NULL. */
+static ray_t* splay_parted_wrapper(ray_t* col) {
+    if (!col || RAY_IS_ERR(col)) return NULL;
+    if (col->type == RAY_ENCCOL)
+        return ray_enccol_is_parted(col) ? ray_enccol_of(col)->wrapper : NULL;
+    return RAY_IS_PARTED(col->type) ? col : NULL;
+}
+
+static bool splay_slot_parted(ray_t* col) {
+    return col && !RAY_IS_ERR(col) && (col->type == RAY_MAPCOMMON || splay_parted_wrapper(col));
+}
+
+/* The type a slot is written as: a parted column's base type, the partition
+ * key's type, else the column's own logical type (0 when unknown). */
+static int8_t splay_slot_type(ray_t* col) {
+    if (!col || RAY_IS_ERR(col)) return 0;
+    if (col->type == RAY_MAPCOMMON) {
+        ray_t* kv = ((ray_t**)ray_data(col))[0];
+        return kv && !RAY_IS_ERR(kv) ? kv->type : 0;
+    }
+    ray_t* w = splay_parted_wrapper(col);
+    if (w) return (int8_t)RAY_PARTED_BASETYPE(w->type);
+    ray_col_meta_t m;
+    return ray_col_meta_of(col, &m) ? m.type : 0;
+}
+
+/* The table's partition row counts (its MAPCOMMON column), or NULL. */
+static const int64_t* splay_part_counts(ray_t* tbl, int64_t* n) {
+    *n = 0;
+    int64_t nc = ray_table_ncols(tbl);
+    for (int64_t c = 0; c < nc; c++) {
+        ray_t* col = splay_slot(tbl, c);
+        if (!col || RAY_IS_ERR(col) || col->type != RAY_MAPCOMMON) continue;
+        ray_t* rc = ((ray_t**)ray_data(col))[1];   /* not-a-table */
+        if (!rc || RAY_IS_ERR(rc) || rc->type != RAY_I64) return NULL;
+        *n = rc->len;
+        return (const int64_t*)ray_data(rc);
+    }
+    return NULL;
+}
+
+/* Rows a slot writes: a missing segment counts its partition's rows. */
+static int64_t splay_slot_rows(ray_t* col, const int64_t* cnt, int64_t ncnt) {
+    if (col->type == RAY_MAPCOMMON) {
+        ray_t* rc = ((ray_t**)ray_data(col))[1];   /* not-a-table */
+        int64_t n = 0;
+        for (int64_t p = 0; rc && p < rc->len; p++) n += ((const int64_t*)ray_data(rc))[p];
+        return n;
+    }
+    ray_t* w = splay_parted_wrapper(col);
+    if (!w) return ray_table_col_nrows(col);
+    ray_t** segs = (ray_t**)ray_data(w);
+    int64_t n = 0;
+    for (int64_t i = 0; i < w->len; i++)
+        n += segs[i] ? ray_table_col_nrows(segs[i]) : (cnt && i < ncnt ? cnt[i] : 0);
+    return n;
+}
+
+/* Whether the writer below takes the slot: its type is a vector type (else
+ * nyi), every segment is a plain vector or a single-file encoded column of
+ * that type (a segment of another type: domain, a parted one: nyi), and the
+ * partition key has a key and a row count per partition. */
+static ray_err_t splay_parted_preflight(ray_t* col) {
+    int8_t t = splay_slot_type(col);
+    if (!ray_is_vector_type(t)) return RAY_ERR_NYI;
+    if (col->attrs & RAY_ATTR_SLICE) return RAY_ERR_NYI;
+    if (col->type == RAY_MAPCOMMON) {
+        ray_t** p = (ray_t**)ray_data(col);   /* not-a-table: keys, row counts */
+        return (p[0] && !RAY_IS_ERR(p[0]) && p[1] && !RAY_IS_ERR(p[1]) && p[1]->type == RAY_I64 &&
+                p[1]->len == p[0]->len) ? RAY_OK : RAY_ERR_CORRUPT;
+    }
+    ray_t* w = splay_parted_wrapper(col);
+    ray_t** segs = (ray_t**)ray_data(w);
+    for (int64_t i = 0; i < w->len; i++) {
+        ray_t* s = segs[i];
+        if (!s) continue;
+        if (RAY_IS_ERR(s)) return ray_err_from_obj(s);
+        if (s->type == RAY_ENCCOL && ray_enccol_is_parted(s)) return RAY_ERR_NYI;
+        /* a segment read as another type would be copied at the wrong width */
+        if ((s->type == RAY_ENCCOL ? ray_enccol_of(s)->type : s->type) != t) return RAY_ERR_DOMAIN;
+    }
+    return RAY_OK;
+}
+
+/* A SYM vector's ids resolve over `dom` (retained; the vector releases it). */
+static void splay_sym_set_dom(ray_t* v, ray_sym_domain_t* dom) {
+    if (v->sym_domain == dom) return;
+    ray_sym_domain_retain(dom);
+    ray_sym_domain_release(v->sym_domain);
+    v->sym_domain = dom;
+}
+
+/* An empty batch of the writer's type: SYM at full width (ids of any
+ * source domain), STR grown by appends. */
+static ray_t* splay_batch_new(int8_t type) {
+    ray_t* b = type == RAY_SYM ? ray_sym_vec_new(RAY_SYM_W64, SPLAY_PARTED_BATCH)
+                               : ray_vec_new(type, SPLAY_PARTED_BATCH);
+    if (!b) return ray_error("oom", NULL);
+    if (!RAY_IS_ERR(b)) b->len = 0;
+    return b;
+}
+
+static ray_err_t splay_feed(ray_col_stream_t* w, ray_t* v) {
+    if (v->len <= 0) return RAY_OK;
+    ray_err_t e = ray_col_stream_append(w, v);
+    if (e != RAY_OK) return e;
+    atomic_fetch_add(&g_parted_appends, 1);
+    int64_t m = atomic_load(&g_parted_max_rows);
+    while (v->len > m && !atomic_compare_exchange_weak(&g_parted_max_rows, &m, v->len)) {}
+    return RAY_OK;
+}
+
+/* n rows of `type`'s null (BOOL and U8: zero, as a ragged flatten fills). */
+static ray_err_t splay_feed_nulls(ray_col_stream_t* w, int8_t type, int64_t n) {
+    if (n <= 0) return RAY_OK;
+    int64_t k = n < SPLAY_PARTED_BATCH ? n : SPLAY_PARTED_BATCH;
+    ray_t* b = type == RAY_SYM ? ray_sym_vec_new(RAY_SYM_W32, k) : ray_vec_new(type, k);
+    if (!b || RAY_IS_ERR(b)) { if (b) ray_error_free(b); return RAY_ERR_OOM; }
+    b->len = k;
+    memset(ray_data(b), 0, (size_t)k * ray_sym_elem_size(b->type, b->attrs));
+    if (type == RAY_SYM) splay_sym_set_dom(b, w->dom);   /* position 0: the null */
+    else if (type != RAY_STR && type != RAY_BOOL && type != RAY_U8)
+        for (int64_t i = 0; i < k; i++) ray_vec_set_null(b, i, true);
+    ray_err_t e = RAY_OK;
+    for (int64_t left = n; e == RAY_OK && left > 0; left -= b->len) {
+        b->len = left < k ? left : k;
+        e = splay_feed(w, b);
+    }
+    ray_release(b);
+    return e;
+}
+
+/* The partition key, each partition's key repeated over its rows. */
+static ray_err_t splay_feed_keys(ray_col_stream_t* w, ray_t* mc) {
+    ray_t* kv = ((ray_t**)ray_data(mc))[0];
+    const int64_t* cnt = (const int64_t*)ray_data(((ray_t**)ray_data(mc))[1]);   /* not-a-table */
+    uint8_t esz = ray_sym_elem_size(kv->type, kv->attrs);
+    ray_t* b = kv->type == RAY_SYM ? ray_sym_vec_new(kv->attrs & RAY_SYM_W_MASK, SPLAY_PARTED_BATCH)
+                                   : ray_vec_new(kv->type, SPLAY_PARTED_BATCH);
+    if (!b || RAY_IS_ERR(b)) { if (b) ray_error_free(b); return RAY_ERR_OOM; }
+    if (kv->type == RAY_SYM) ray_sym_vec_adopt_domain(b, kv);
+    ray_err_t e = RAY_OK;
+    for (int64_t p = 0; e == RAY_OK && p < kv->len; p++) {
+        if (ray_interrupted()) { e = RAY_ERR_CANCEL; break; }
+        int64_t k = cnt[p] < SPLAY_PARTED_BATCH ? cnt[p] : SPLAY_PARTED_BATCH;
+        const char* key = (const char*)ray_data(kv) + (size_t)p * esz;
+        for (int64_t i = 0; i < k; i++) memcpy((char*)ray_data(b) + (size_t)i * esz, key, esz);
+        for (int64_t left = cnt[p]; e == RAY_OK && left > 0; left -= b->len) {
+            b->len = left < k ? left : k;
+            e = splay_feed(w, b);
+        }
+    }
+    ray_release(b);
+    return e;
+}
+
+/* A segment the writer cannot take as it is (an encoded one), read by
+ * range into chunk-sized batches. */
+static ray_err_t splay_feed_ranges(ray_col_stream_t* w, ray_t* seg, int8_t type) {
+    ray_col_src_t s;
+    ray_t* berr = ray_col_src_bind(seg, &s);
+    if (berr) { ray_err_t e = ray_err_from_obj(berr); ray_error_free(berr); return e; }
+    ray_col_scratch_t scr; ray_col_scratch_init(&scr);
+    uint8_t esz = ray_sym_elem_size(type, type == RAY_SYM ? RAY_SYM_W64 : 0);
+    ray_t* b = NULL;
+    ray_err_t e = RAY_OK;
+    for (int64_t r = 0; e == RAY_OK && r < s.len; ) {
+        if (ray_interrupted()) { e = RAY_ERR_CANCEL; break; }
+        if (!b) {
+            b = splay_batch_new(type);
+            if (RAY_IS_ERR(b)) { ray_error_free(b); b = NULL; e = RAY_ERR_OOM; break; }
+            if (s.may_null && type != RAY_SYM && type != RAY_STR) b->attrs |= RAY_ATTR_HAS_NULLS;
+        }
+        ray_col_range_t v;
+        ray_t* rerr = ray_col_range(&s, r, s.len - r < SPLAY_PARTED_BATCH - b->len
+                                           ? s.len - r : SPLAY_PARTED_BATCH - b->len, &scr, &v);
+        if (rerr) { e = ray_err_from_obj(rerr); ray_error_free(rerr); break; }
+        if (v.n <= 0) { e = RAY_ERR_CORRUPT; break; }
+        if (type == RAY_SYM) {
+            if (b->len == 0) splay_sym_set_dom(b, v.dom);
+            for (int64_t i = 0; i < v.n; i++)
+                ray_write_sym(ray_data(b), b->len + i,
+                              (uint64_t)ray_read_sym(v.data, i, RAY_SYM, v.attrs), RAY_SYM, b->attrs);
+            b->len += v.n;
+        } else if (type == RAY_STR) {
+            const ray_str_t* d = (const ray_str_t*)v.data;
+            /* On failure the append frees only a COW copy it made, so `b` is
+             * still ours and the release after the loop frees it. */
+            for (int64_t i = 0; i < v.n; i++) {
+                ray_t* nb = ray_str_vec_append(b, ray_str_t_ptr(&d[i], v.str_pool), d[i].len);
+                if (!nb) { e = RAY_ERR_OOM; break; }
+                if (RAY_IS_ERR(nb)) { e = ray_err_from_obj(nb); ray_error_free(nb); break; }
+                b = nb;
+            }
+            if (e != RAY_OK) break;
+        } else {
+            memcpy((char*)ray_data(b) + (size_t)b->len * esz, v.data, (size_t)v.n * esz);
+            b->len += v.n;
+        }
+        r += v.n;
+        if (b->len == SPLAY_PARTED_BATCH || r == s.len) {
+            e = splay_feed(w, b);
+            ray_release(b);
+            b = NULL;
+        }
+    }
+    if (b) ray_release(b);
+    ray_col_scratch_free(&scr);
+    ray_col_src_release(&s);
+    return e;
+}
+
+/* Column `col` (a parted slot) of `tbl` into dir/<name>, at generation
+ * `gen`; a SYM column's ids as positions in `dom`. */
+static ray_err_t splay_write_parted_col(ray_t* tbl, ray_t* col, const char* dir, int64_t name_id,
+                                        uint8_t gen, ray_sym_domain_t* dom, bool durable,
+                                        bool auto_index, bool keep_dict) {
+    int8_t type = splay_slot_type(col);
+    ray_col_stream_t w;
+    ray_err_t e = ray_col_stream_open(&w, dir, name_id, type, dom, gen);
+    /* the vocabulary is merged already: the domain's count is final, so
+     * generation 0 stores positions at its width, as a flat save does */
+    if (e == RAY_OK && type == RAY_SYM && gen == 0)
+        e = ray_col_stream_sym_width(&w, ray_sym_dict_width(ray_sym_domain_count(dom)));
+    if (e == RAY_OK && auto_index) e = ray_col_stream_index_begin(&w, 0);
+    w.keep_dict = keep_dict;            /* index: true keeps a generation-2 DICT at any size */
+    if (e == RAY_OK && col->type == RAY_MAPCOMMON) {
+        e = splay_feed_keys(&w, col);
+    } else if (e == RAY_OK) {
+        int64_t ncnt;
+        const int64_t* cnt = splay_part_counts(tbl, &ncnt);
+        ray_t* pw = splay_parted_wrapper(col);
+        ray_t** segs = (ray_t**)ray_data(pw);
+        for (int64_t i = 0; e == RAY_OK && i < pw->len; i++) {
+            ray_t* s = segs[i];
+            if (ray_interrupted()) e = RAY_ERR_CANCEL;
+            else if (!s) e = splay_feed_nulls(&w, type, cnt && i < ncnt ? cnt[i] : 0);
+            else if (s->type == type && !(s->attrs & RAY_ATTR_SLICE)) e = splay_feed(&w, s);
+            else e = splay_feed_ranges(&w, s, type);
+        }
+    }
+    if (e == RAY_OK) e = ray_col_stream_close(&w, durable);
+    if (e != RAY_OK) ray_col_stream_abort(&w);
+    return e;
+}
+
+/* Distinct-merge a slot's vocabulary into `dom`: the partition key's keys,
+ * else its cells (splay_merge_vocab, which reads a parted column by range,
+ * each segment over its own domain). */
+static ray_err_t splay_merge_vocab_slot(ray_t* col, ray_sym_domain_t* dom) {
+    if (col->type != RAY_MAPCOMMON) return splay_merge_vocab(col, dom);
+    ray_t* kv = ((ray_t**)ray_data(col))[0];
+    for (int64_t i = 0; i < kv->len; i++) {
+        ray_t* s = ray_sym_vec_cell(kv, i);
+        if (!s) return RAY_ERR_CORRUPT;
+        if (ray_sym_domain_intern(dom, ray_str_ptr(s), ray_str_len(s)) < 0) return RAY_ERR_OOM;
+    }
+    return RAY_OK;
+}
+
+/* Column `col` (a plain or single-file encoded slot) into `path`, in its
+ * resolved generation, from the slot object (an encoded slot is read by
+ * range for generation 2); a SYM column's ids as positions in `sym_dom`. */
+static ray_err_t splay_write_col(ray_t* col, const char* path, const char* name, uint8_t gen,
+                                 ray_sym_domain_t* sym_dom, bool durable, bool auto_index,
+                                 bool keep_dict) {
+    ray_col_meta_t m;
+    ray_col_meta_of(col, &m);
+    ray_col_write_t w;
+    memset(&w, 0, sizeof w);
+    ray_t* berr = ray_col_src_bind(col, &w.src);
+    if (berr) { ray_err_t e = ray_err_from_obj(berr); ray_error_free(berr); return e; }
+    w.name = name;
+    w.gen = gen;
+    w.target_dom = m.type != RAY_SYM ? NULL : sym_dom;
+    w.durable = durable;
+    /* Generation 0 persists a chunk zone for numeric columns of at least
+     * one chunk (ray_splay_build_indexes); generation 2 records it when
+     * the column records no other kind (a stale root records none).
+     * Neither when the call's index option is false. */
+    uint8_t rec_kind = m.index_kind, rec_flags = 0;
+    if (ray_is_vec(col)) ray_col_gen2_index_meta(col, &rec_kind, &rec_flags);
+    if (w.gen == 2 && auto_index && ray_zone_acc_supported(m.type) &&
+        ray_index_kind_admits(RAY_IDX_CHUNK_ZONE, m.type) && m.len >= RAY_ENC_CHUNK && rec_kind == 0)
+        w.index_kind = RAY_IDX_CHUNK_ZONE;
+    /* generation 0 builds a STR DICT in the same pass (splay_build_index_col):
+     * at least RAY_DICT_MIN_ROWS rows, unless a HASH takes the slot */
+    if (w.gen == 2 && auto_index && ray_col_dict_wanted(m.type, m.len) && rec_kind != RAY_IDX_HASH)
+        w.index_kind = RAY_IDX_DICT;
+    /* index: true keeps that DICT where it makes the file larger than
+     * generation 0's; absent leaves it out (ray_encw_finish, #1094) */
+    w.keep_dict = keep_dict;
+    ray_err_t err = ray_col_save_ctx(&w, path);
+    ray_col_src_release(&w.src);
+    return err;
+}
+
 /* write: the held lock's state (mode, current generation; receives the
  * resolved generations), or NULL for a private directory. */
-static ray_err_t splay_write_table_impl(ray_t* tbl, const char* dir,
+static ray_err_t splay_write_table_cols(ray_t* tbl, ray_t* gen_src, const char* dir,
                                         const char* sym_path, bool durable,
                                         bool flush_sym, bool build_indexes,
                                         ray_compress_t mode, ray_splay_write_t* write,
@@ -571,6 +954,7 @@ static ray_err_t splay_write_table_impl(ray_t* tbl, const char* dir,
     /* the size-gated dictionary and chunk zone this save would build; an
      * index the column already carries follows build_indexes alone */
     bool auto_index = build_indexes && !(write && write->no_auto_index);
+    bool keep_dict = auto_index && write && write->keep_dict;
     /* Create directory and any missing parents (mkdir -p semantics).
      * Required for partitioned layouts like "/db/2024.01.01/t/" where the
      * caller hasn't pre-created the date partition. */
@@ -592,7 +976,8 @@ static ray_err_t splay_write_table_impl(ray_t* tbl, const char* dir,
             ray_free_raw(gens);
             return write->cur_err;                         /* inheritance needs the destination */
         }
-        ray_err_t gerr = ray_col_resolve_gen_err(mode, splay_slot(tbl, c),
+        if (write && write->keep_gens) { gens[c] = write->keep_gens[c]; continue; }
+        ray_err_t gerr = ray_col_resolve_gen_err(mode, splay_slot(gen_src, c),
                                                  write ? write->cur : NULL,
                                                  ray_str_ptr(na), ray_str_len(na), &gens[c]);
         if (gerr != RAY_OK) { ray_free_raw(gens); return gerr; }   /* nothing written yet */
@@ -626,8 +1011,7 @@ static ray_err_t splay_write_table_impl(ray_t* tbl, const char* dir,
         if (!cdoms) { ret = RAY_ERR_OOM; goto out; }
         for (int64_t c = 0; c < ncols_res; c++) {
             ray_t* col = splay_slot(tbl, c);
-            ray_col_meta_t m;
-            if (!col || RAY_IS_ERR(col) || !ray_col_meta_of(col, &m) || m.type != RAY_SYM)
+            if (!col || RAY_IS_ERR(col) || splay_slot_type(col) != RAY_SYM)
                 continue;
             ray_t* na = ray_sym_str(ray_table_col_name(tbl, c));
             char cpath[1024];
@@ -643,8 +1027,8 @@ static ray_err_t splay_write_table_impl(ray_t* tbl, const char* dir,
                 ret = RAY_ERR_OOM;
                 goto out;
             }
-            ray_err_t merr = splay_merge_vocab(col, cdoms[c]);
-            if (merr == RAY_OK && flush_sym) merr = ray_sym_domain_flush(cdoms[c], durable);
+            ray_err_t merr = splay_merge_vocab_slot(col, cdoms[c]);
+            if (merr == RAY_OK && flush_sym) merr = ray_sym_domain_flush_append(cdoms[c], durable);
             if (merr != RAY_OK) { ret = merr; goto out; }
         }
     } else if (table_has_sym_cols(tbl)) {
@@ -653,7 +1037,7 @@ static ray_err_t splay_write_table_impl(ray_t* tbl, const char* dir,
         if (!dom) { ret = RAY_ERR_IO; goto out; }
 
         /* Empty-vocabulary seeding: a 0-row SYM table merges nothing
-         * below, and ray_sym_domain_flush no-ops at count == disk_count
+         * below, and the flush no-ops at count == disk_count
          * (0 == 0 for a freshly created domain) — no symfile would be
          * written and the table would be unloadable (loud "sym" on
          * load).  Seed the position-0 "" up front so the flush always
@@ -669,14 +1053,13 @@ static ray_err_t splay_write_table_impl(ray_t* tbl, const char* dir,
         int64_t nc = ray_table_ncols(tbl);
         for (int64_t c = 0; c < nc; c++) {
             ray_t* col = splay_slot(tbl, c);
-            ray_col_meta_t m;
-            if (!col || RAY_IS_ERR(col) || !ray_col_meta_of(col, &m) || m.type != RAY_SYM)
+            if (!col || RAY_IS_ERR(col) || splay_slot_type(col) != RAY_SYM)
                 continue;
-            ray_err_t merr = splay_merge_vocab(col, dom);
+            ray_err_t merr = splay_merge_vocab_slot(col, dom);
             if (merr != RAY_OK) { ret = merr; goto out; }
         }
 
-        ray_err_t sym_err = flush_sym ? ray_sym_domain_flush(dom, durable) : RAY_OK;
+        ray_err_t sym_err = flush_sym ? ray_sym_domain_flush_append(dom, durable) : RAY_OK;
         if (sym_err != RAY_OK) { ret = sym_err; goto out; }
     }
 
@@ -687,7 +1070,7 @@ static ray_err_t splay_write_table_impl(ray_t* tbl, const char* dir,
      *    is read by range for generation 2). */
     schema = ray_vec_new(RAY_STR, ncols > 0 ? ncols : 1);
     if (!schema || RAY_IS_ERR(schema)) {
-        if (schema) ray_release(schema);
+        ray_error_free(schema);   /* its error, ours: a release leaves it */
         schema = NULL;
         ret = RAY_ERR_OOM;
         goto out;
@@ -710,36 +1093,18 @@ static ray_err_t splay_write_table_impl(ray_t* tbl, const char* dir,
             ret = RAY_ERR_RANGE;
             goto out;
         }
-        ray_col_meta_t m;
-        ray_col_meta_of(col, &m);
-        ray_col_write_t w;
-        memset(&w, 0, sizeof w);
-        ray_t* berr = ray_col_src_bind(col, &w.src);
-        if (berr) { ret = ray_err_from_obj(berr); ray_error_free(berr); goto out; }
-        w.name = name;
-        w.gen = gens[c];
-        w.target_dom = m.type != RAY_SYM ? NULL : cdoms ? cdoms[c] : dom;
-        w.durable = durable;
-        /* Generation 0 persists a chunk zone for numeric columns of at least
-         * one chunk (ray_splay_build_indexes); generation 2 records it when
-         * the column records no other kind (a stale root records none).
-         * Neither when the call's index option is false. */
-        uint8_t rec_kind = m.index_kind, rec_flags = 0;
-        if (ray_is_vec(col)) ray_col_gen2_index_meta(col, &rec_kind, &rec_flags);
-        if (w.gen == 2 && auto_index && ray_zone_acc_supported(m.type) &&
-            m.len >= RAY_ENC_CHUNK && rec_kind == 0)
-            w.index_kind = RAY_IDX_CHUNK_ZONE;
-        /* generation 0 builds a STR DICT in the same pass (splay_build_index_col):
-         * at least RAY_DICT_MIN_ROWS rows, unless a HASH takes the slot */
-        if (w.gen == 2 && auto_index && ray_col_dict_wanted(m.type, m.len) && rec_kind != RAY_IDX_HASH)
-            w.index_kind = RAY_IDX_DICT;
-        ray_err_t err = ray_col_save_ctx(&w, path);
-        ray_col_src_release(&w.src);
+        ray_sym_domain_t* sdom = cdoms ? cdoms[c] : dom;
+        /* a parted column is streamed a segment at a time, its index with it */
+        ray_err_t err = splay_slot_parted(col)
+            ? splay_write_parted_col(tbl, col, dir, ray_table_col_name(tbl, c), gens[c],
+                                     splay_slot_type(col) == RAY_SYM ? sdom : NULL, durable,
+                                     auto_index, keep_dict)
+            : splay_write_col(col, path, name, gens[c], sdom, durable, auto_index, keep_dict);
         /* No new .d or .current is published on failure. */
         if (err != RAY_OK) { ret = err; goto out; }
-        schema = ray_str_vec_append(schema, name, name_len);
+        schema = ray_str_vec_append_take(schema, name, name_len);
         if (!schema || RAY_IS_ERR(schema)) {
-            if (schema) ray_release(schema);
+            ray_error_free(schema);   /* the input released, its error ours */
             schema = NULL;
             ret = RAY_ERR_OOM;
             goto out;
@@ -755,6 +1120,7 @@ static ray_err_t splay_write_table_impl(ray_t* tbl, const char* dir,
      * Generation-2 files record theirs in the enc header instead. */
     if (build_indexes)
         splay_build_indexes_gens(dir, tbl, gens, auto_index);
+    splay_note_orders(dir, tbl, gens);
 
     /* A cancel before the commit marker leaves nothing committed: the
      * write finish removes what this save created. */
@@ -786,6 +1152,29 @@ out:
     if (!write) ray_free_raw(gens);
     return ret;
 }
+
+/* A note on a column names an order column by symbol (RAY_ATTR_ORDER_NOTES):
+ * a table that does not vouch for its notes is written as a table whose
+ * noted columns carry none, so no file states an order its table never had.
+ * Each file's generation is still resolved from the caller's own slots. */
+static ray_err_t splay_write_table_impl(ray_t* tbl, const char* dir,
+                                        const char* sym_path, bool durable,
+                                        bool flush_sym, bool build_indexes,
+                                        ray_compress_t mode, ray_splay_write_t* write,
+                                        bool sym_col) {
+    ray_t* w = (tbl && !RAY_IS_ERR(tbl) && tbl->type == RAY_TABLE)
+               ? ray_table_without_order_notes(tbl) : NULL;
+    if (w && RAY_IS_ERR(w)) {
+        ray_err_t e = ray_err_from_obj(w);
+        ray_error_free(w);
+        return e;
+    }
+    ray_err_t e = splay_write_table_cols(w ? w : tbl, tbl, dir, sym_path, durable, flush_sym,
+                                         build_indexes, mode, write, sym_col);
+    if (w) ray_release(w);
+    return e;
+}
+
 
 ray_err_t ray_splay_write_table(ray_t* tbl, const char* dir,
                                  const char* sym_path, bool durable) {
@@ -1152,7 +1541,7 @@ ray_err_t ray_splay_write_begin_mode(const char* dir, ray_compress_t mode,
 static ray_err_t splay_save_impl(ray_t* tbl, const char* dir,
                                  const char* sym_path, bool durable,
                                  ray_compress_t mode, bool sym_col,
-                                 bool auto_index) {
+                                 ray_index_opt_t index) {
     /* the per-column layout writes no shared symfile: no collision to check */
     ray_err_t err = splay_validate_save(tbl, dir, sym_col ? NULL : sym_path);
     if (err != RAY_OK) return err;
@@ -1160,34 +1549,37 @@ static ray_err_t splay_save_impl(ray_t* tbl, const char* dir,
     err = ray_splay_write_begin_mode(dir, mode, &write);
     if (err != RAY_OK) return err;
     write.sym_col = sym_col;
-    write.no_auto_index = !auto_index;
+    write.no_auto_index = index == RAY_INDEX_OFF;
+    write.keep_dict = index == RAY_INDEX_ON;
     err = ray_splay_write_table_ctx(tbl, &write, sym_path, durable);
     return ray_splay_write_finish(&write, err, durable);
 }
 
 ray_err_t ray_splay_save(ray_t* tbl, const char* dir, const char* sym_path) {
-    return splay_save_impl(tbl, dir, sym_path, true, RAY_COMPRESS_ABSENT, false, true);
+    return splay_save_impl(tbl, dir, sym_path, true, RAY_COMPRESS_ABSENT, false,
+                           RAY_INDEX_ABSENT);
 }
 
 ray_err_t ray_splay_save_bulk(ray_t* tbl, const char* dir, const char* sym_path) {
-    return splay_save_impl(tbl, dir, sym_path, false, RAY_COMPRESS_ABSENT, false, true);
+    return splay_save_impl(tbl, dir, sym_path, false, RAY_COMPRESS_ABSENT, false,
+                           RAY_INDEX_ABSENT);
 }
 
 ray_err_t ray_splay_save_mode(ray_t* tbl, const char* dir, const char* sym_path,
                               ray_compress_t mode) {
-    return splay_save_impl(tbl, dir, sym_path, true, mode, false, true);
+    return splay_save_impl(tbl, dir, sym_path, true, mode, false, RAY_INDEX_ABSENT);
 }
 
 ray_err_t ray_splay_save_bulk_mode(ray_t* tbl, const char* dir, const char* sym_path,
                                    ray_compress_t mode) {
-    return splay_save_impl(tbl, dir, sym_path, false, mode, false, true);
+    return splay_save_impl(tbl, dir, sym_path, false, mode, false, RAY_INDEX_ABSENT);
 }
 
 ray_err_t ray_splay_save_layout(ray_t* tbl, const char* dir, const char* sym_path,
                                 ray_compress_t mode, ray_symfile_t layout,
-                                bool auto_index) {
-    return splay_save_impl(tbl, dir, sym_path, true, mode, layout == RAY_SYMFILE_COLUMN,
-                           auto_index);
+                                ray_index_opt_t index, bool durable) {
+    return splay_save_impl(tbl, dir, sym_path, durable, mode, layout == RAY_SYMFILE_COLUMN,
+                           index);
 }
 
 ray_err_t ray_splay_save_staged_bulk(ray_t* tbl, const char* dir, const char* sym_path) {
@@ -1201,6 +1593,253 @@ ray_err_t ray_splay_save_staged_bulk_mode(ray_t* tbl, const char* dir, const cha
 }
 
 /* --------------------------------------------------------------------------
+ * Append (#1182)
+ *
+ * The rows of a table are appended to the splayed table published in a
+ * directory without loading it: under the table's write lock the current
+ * generation is mapped, and each of its columns is written into a new
+ * generation through the parted writer above, as a two-segment parted
+ * column (the rows on disk, then the new rows), so a column is streamed a
+ * segment at a time and its dictionary's codes go to a spill file.  The
+ * publish order is a save's: symfile, columns, .d, then .current.
+ * -------------------------------------------------------------------------- */
+
+static _Atomic(int64_t) g_link_syncs;   /* test hook: link sidecars an append synced */
+int64_t ray_splay_test_link_syncs(void) { return atomic_load(&g_link_syncs); }
+
+/* An injected failure of the directory sync that follows the .current
+ * rename (test hook): the commit point has passed when it fails. */
+void ray_splay_test_fail_publish_sync(bool on) { atomic_store(&g_fail_publish_sync, on); }
+
+/* `<from>/<name>.link` copied to `<to>/<name>.link` when it exists: the
+ * link a column carries is the target's, whatever the new rows' column.
+ * durable: the copy is synced before the generation can be published (its
+ * directory entry is synced with the generation's, at the write finish). */
+static ray_err_t splay_copy_link(const char* from, const char* to, const char* name, size_t len,
+                                 bool durable) {
+    char src[1100], dst[1100];
+    int a = snprintf(src, sizeof src, "%s/%.*s.link", from, (int)len, name);
+    int b = snprintf(dst, sizeof dst, "%s/%.*s.link", to, (int)len, name);
+    if (a < 0 || (size_t)a >= sizeof src || b < 0 || (size_t)b >= sizeof dst) return RAY_ERR_RANGE;
+    FILE* in = fopen(src, "rb");
+    if (!in) return errno == ENOENT ? RAY_OK : RAY_ERR_IO;
+    char buf[4096];
+    FILE* out = fopen(dst, "wb");
+    ray_err_t err = out ? RAY_OK : RAY_ERR_IO;
+    size_t n;
+    while (err == RAY_OK && (n = fread(buf, 1, sizeof buf, in)) > 0)
+        if (fwrite(buf, 1, n, out) != n) err = RAY_ERR_IO;
+    if (err == RAY_OK && ferror(in)) err = RAY_ERR_IO;
+    fclose(in);
+    if (out && fclose(out) != 0 && err == RAY_OK) err = RAY_ERR_IO;
+    if (err == RAY_OK && durable) {
+        ray_fd_t fd = ray_file_open(dst, RAY_OPEN_READ | RAY_OPEN_WRITE);
+        if (fd == RAY_FD_INVALID) err = RAY_ERR_IO;
+        else { err = ray_file_sync(fd); ray_file_close(fd); }
+        if (err == RAY_OK) atomic_fetch_add(&g_link_syncs, 1);
+    }
+    return err;
+}
+
+static ray_t* splay_append_err(ray_splay_write_t* write, ray_err_t code, ray_t* err) {
+    ray_splay_write_finish(write, code, false);
+    return err ? err : ray_error(ray_err_code_str(code), "splayed append: the write failed (%s)", ray_err_code_str(code));
+}
+
+static ray_t* splay_append_slots(ray_t* tbl, ray_t* old, const char* cur, const char* dir,
+                                 bool durable, ray_t** out, bool* sym_col);
+/* The reason of a column loader's error, without its own "column <path>: "
+ * or "column file: " lead: the loader of a table names the directory and
+ * the column already, and a path given twice could push the reason out of
+ * the 255-byte message (#1886). */
+static const char* splay_col_reason(const char* m) {
+    if (strncmp(m, "column file: ", 13) == 0) return m + 13;
+    if (strncmp(m, "column \"", 8) == 0) {
+        const char* e = strstr(m + 8, "\": ");
+        if (e) return e + 3;
+    } else if (strncmp(m, "column ", 7) == 0) {
+        const char* e = strstr(m + 7, ": ");
+        if (e) return e + 2;
+    }
+    return m;
+}
+
+static ray_t* splay_load_dom_impl(const char* dir, ray_sym_domain_t* dom,
+                                  bool use_mmap, bool col_syms);
+
+ray_t* ray_splay_append(ray_t* tbl, const char* dir, const char* sym_path, bool sym_given,
+                        ray_index_opt_t index, bool durable) {
+    if (!tbl || RAY_IS_ERR(tbl) || tbl->type != RAY_TABLE)
+        return ray_error("type", ".db.splayed.append expects a table");
+    int64_t nc = ray_table_ncols(tbl);
+    for (int64_t c = 0; c < nc; c++) {
+        ray_t* col = splay_slot(tbl, c);
+        if (col && RAY_IS_ERR(col)) {   /* a failed decode: its code, message left in the slot */
+            ray_err_t derr = ray_err_from_obj(col);
+            ray_error_free(col);
+            return ray_error(ray_err_code_str(derr), "splayed append \"%s\": a column could not be read (%s)", EPATH(dir), ray_err_code_str(derr));
+        }
+        if (splay_slot_parted(col))
+            return ray_error("nyi", ".db.splayed.append: a parted table; write it with "
+                             ".db.splayed.set, or append its partitions one at a time");
+    }
+    ray_err_t err = splay_validate_persisted_names(tbl);
+    if (err != RAY_OK) return ray_error(ray_err_code_str(err), "splayed append \"%s\": a column name cannot be stored (%s)", EPATH(dir), ray_err_code_str(err));
+
+    ray_splay_write_t write;
+    err = ray_splay_write_begin_mode(dir, RAY_COMPRESS_ABSENT, &write);
+    if (err != RAY_OK) return ray_error(ray_err_code_str(err), "splayed append \"%s\": cannot start the write (%s)", EPATH(dir), ray_err_code_str(err));
+    write.no_auto_index = index == RAY_INDEX_OFF;
+    write.keep_dict = index == RAY_INDEX_ON;
+    if (!write.staged) {
+        /* no table published there: the rows are the table, as a save writes it */
+        err = ray_splay_write_table_ctx(tbl, &write, sym_path, durable);
+        err = ray_splay_write_finish(&write, err, durable);
+        if (err == RAY_ERR_LIMIT) {
+            const char* why = ray_col_limit_msg();
+            if (why) return ray_error("limit", "%s", why);
+        }
+        return err == RAY_OK ? NULL : ray_error(ray_err_code_str(err), "splayed append \"%s\": the write failed (%s)", EPATH(dir), ray_err_code_str(err));
+    }
+    if (write.cur_err != RAY_OK) return splay_append_err(&write, write.cur_err, NULL);
+
+    /* The current generation, mapped: its SYM columns over the table's
+     * symfile (or their own); nothing is read but the files' headers. */
+    ray_sym_domain_t* dom = NULL;
+    struct stat st;
+    if (sym_path && stat(sym_path, &st) == 0) {
+        dom = ray_sym_domain_open(sym_path);
+        if (!dom)
+            return splay_append_err(&write, RAY_ERR_CORRUPT,
+                ray_error("corrupt", "symfile %s: unreadable or not a symfile", sym_path));
+    }
+    ray_t* old = splay_load_dom_impl(write.cur, dom, true, true);
+    if (dom) ray_sym_domain_release(dom);
+    if (!old || RAY_IS_ERR(old))
+        return splay_append_err(&write, old ? ray_err_from_obj(old) : RAY_ERR_IO, old);
+
+    ray_t* comb = NULL;
+    bool sym_col = false;
+    ray_t* serr = splay_append_slots(tbl, old, write.cur, write.dir, durable, &comb, &sym_col);
+    if (serr) { ray_release(old); return splay_append_err(&write, ray_err_from_obj(serr), serr); }
+    if (sym_col && sym_given) {
+        ray_release(comb); ray_release(old);
+        return splay_append_err(&write, RAY_ERR_DOMAIN, ray_error("domain",
+            ".db.splayed.append: a symfile path for a table whose SYM columns have "
+            "symfiles of their own (symfile 'column)"));
+    }
+    if (ray_table_nrows(tbl) == 0) {
+        /* nothing to add: the generation begun goes, the table stays as it is */
+        ray_release(comb); ray_release(old);
+        ray_splay_write_finish(&write, RAY_ERR_CANCEL, false);
+        return NULL;
+    }
+    write.sym_col = sym_col;
+    /* each column keeps the generation of the target's file: a compressed
+     * (encoded) column stays generation 2, a plain one 0 */
+    int64_t onc = ray_table_ncols(old);
+    uint8_t* keep = ray_calloc_raw((size_t)(onc > 0 ? onc : 1));
+    if (!keep) { ray_release(comb); ray_release(old); return splay_append_err(&write, RAY_ERR_OOM, NULL); }
+    for (int64_t c = 0; c < onc; c++) keep[c] = ray_table_get_col_enc_idx(old, c) ? 2 : 0;
+    write.keep_gens = keep;
+    (void)ray_col_limit_msg();   /* a stale reason from an earlier save */
+    err = splay_write_table_cols(comb, old, write.dir, sym_path, durable, true, true,
+                                 RAY_COMPRESS_ABSENT, &write, sym_col);
+    write.keep_gens = NULL;
+    ray_free_raw(keep);
+    ray_release(comb);
+    ray_release(old);
+    err = ray_splay_write_finish(&write, err, durable);
+    /* The commit point is the .current rename.  A failure after it (the
+     * directory sync) leaves the rows published: say so, as a retry would
+     * append them twice. */
+    if (err != RAY_OK && splay_generation_is_current(&write))
+        return ray_error(ray_err_code_str(err), ".db.splayed.append: the rows were published, "
+                         "but making the publication durable failed; reopen the table "
+                         "before appending them again");
+    if (err == RAY_ERR_LIMIT) {
+        const char* why = ray_col_limit_msg();
+        if (why) return ray_error("limit", "%s", why);
+    }
+    return err == RAY_OK ? NULL : ray_error(ray_err_code_str(err), "splayed append \"%s\": the write failed (%s)", EPATH(dir), ray_err_code_str(err));
+}
+
+/* The table to write: each of `old`'s columns, in its order, as a
+ * two-segment parted column of the rows on disk and the same-named column
+ * of `tbl`; the links the target's columns carry copied into `dir`.
+ * *sym_col: the target's SYM columns have symfiles of their own. */
+static ray_t* splay_append_slots(ray_t* tbl, ray_t* old, const char* cur, const char* dir,
+                                 bool durable, ray_t** out, bool* sym_col) {
+    int64_t on = ray_table_ncols(old), nn = ray_table_ncols(tbl);
+    *out = NULL;
+    *sym_col = false;
+    /* before the walk over the target's columns, which a target without
+     * columns would skip */
+    if (on != nn)
+        return ray_error("domain", ".db.splayed.append: the table has %lld columns, "
+                         "the target %lld", (long long)nn, (long long)on);
+    bool own = false, shared = false;
+    ray_t* comb = ray_table_new(on > 0 ? on : 1);
+    if (!comb || RAY_IS_ERR(comb)) return comb ? comb : ray_error("oom", NULL);
+    for (int64_t c = 0; c < on; c++) {
+        int64_t name_id = ray_table_col_name(old, c);
+        ray_t* na = ray_sym_str(name_id);
+        if (!na) { ray_release(comb); return ray_error("corrupt", "splayed append: column %lld has no name", (long long)c); }
+        int64_t j = 0;
+        while (j < nn && ray_table_col_name(tbl, j) != name_id) j++;
+        if (j == nn) {
+            ray_release(comb);
+            return ray_error("domain", ".db.splayed.append: the table has no column '%.*s', "
+                             "which the target has", (int)ray_str_len(na), ray_str_ptr(na));
+        }
+        ray_t* os = splay_slot(old, c);
+        ray_t* ns = splay_slot(tbl, j);
+        int8_t ot = splay_slot_type(os), nt = splay_slot_type(ns);
+        if (ot != nt) {
+            ray_release(comb);
+            return ray_error("type", ".db.splayed.append: column '%.*s' is %s on disk, %s in the table",
+                             (int)ray_str_len(na), ray_str_ptr(na),
+                             ray_type_name(ot), ray_type_name(nt));
+        }
+        if (!ray_is_vector_type(ot)) {
+            ray_release(comb);
+            return ray_error("nyi", ".db.splayed.append: column '%.*s' is a %s column",
+                             (int)ray_str_len(na), ray_str_ptr(na), ray_type_name(ot));
+        }
+        if (ot == RAY_SYM) {
+            char spath[1100];
+            struct stat st;
+            bool has = ray_splay_col_sym_path(spath, sizeof spath, cur, ray_str_ptr(na), ray_str_len(na)) &&
+                       stat(spath, &st) == 0;
+            own |= has; shared |= !has;
+        }
+        ray_err_t lerr = splay_copy_link(cur, dir, ray_str_ptr(na), ray_str_len(na), durable);
+        if (lerr != RAY_OK) { ray_release(comb); return ray_error(ray_err_code_str(lerr), "splayed append \"%s\": cannot link column '%.*s' (%s)", EPATH(dir), (int)ray_str_len(na), ray_str_ptr(na), ray_err_code_str(lerr)); }
+        ray_t* w = ray_alloc(2 * sizeof(ray_t*));
+        if (!w || RAY_IS_ERR(w)) { ray_release(comb); return w ? w : ray_error("oom", NULL); }
+        w->type = (int8_t)(RAY_PARTED_BASE + ot);
+        w->len = 2;
+        w->attrs = 0;
+        memset(w->aux, 0, 16);
+        ray_retain(os); ray_retain(ns);
+        ((ray_t**)ray_data(w))[0] = os;
+        ((ray_t**)ray_data(w))[1] = ns;   /* not-a-table */
+        ray_t* next = ray_table_add_col(comb, name_id, w);
+        ray_release(w);
+        if (!next || RAY_IS_ERR(next)) return next ? next : ray_error("oom", NULL);   /* comb consumed by add_col (#1864) */
+        comb = next;
+    }
+    if (own && shared) {
+        ray_release(comb);
+        return ray_error("nyi", ".db.splayed.append: a target whose SYM columns mix "
+                         "symfiles of their own and the shared one");
+    }
+    *sym_col = own;
+    *out = comb;
+    return NULL;
+}
+
+/* --------------------------------------------------------------------------
  * splay_load_impl — shared implementation for ray_splay_load / ray_read_splayed
  *
  * When use_mmap is false, columns are loaded via ray_col_load (buddy copy).
@@ -1211,12 +1850,35 @@ ray_err_t ray_splay_save_staged_bulk_mode(ray_t* tbl, const char* dir, const cha
 /* col_syms: a column's own symfile (the per-column layout) is honoured; a
  * partition of a parted table (ray_read_splayed_dom) refuses one instead,
  * as its segments must all resolve over the table's one domain. */
+/* The order_sym field of `col`'s HASH / PART, or NULL. */
+static int64_t* splay_order_slot(ray_t* col) {
+    if (!col || RAY_IS_ERR(col) || !ray_is_vec(col) || !ray_index_has(col)) return NULL;
+    ray_index_t* ix = ray_index_payload(col->index);
+    if (ix->built_for_len != col->len) return NULL;
+    return ix->kind == RAY_IDX_HASH ? &ix->u.hash.order_sym
+         : ix->kind == RAY_IDX_PART ? &ix->u.part.order_sym : NULL;
+}
+
+/* A generation-0 region stores the column its HASH / PART is ordered by as
+ * the column's position in the table (RAY_IDX_ORDER_POS, set by
+ * splay_note_orders): the name it stands for, now the table is read, or
+ * none for a position the table does not have. */
+static void splay_resolve_orders(ray_t* tbl) {
+    int64_t nc = ray_table_ncols(tbl);
+    for (int64_t c = 0; c < nc; c++) {
+        int64_t* o = splay_order_slot(ray_table_slot_idx(tbl, c));
+        if (!o || *o > -2) continue;
+        int64_t pos = RAY_IDX_ORDER_POS_OF(*o);
+        *o = (pos >= 0 && pos < nc && pos != c) ? ray_table_col_name(tbl, pos) : -1;
+    }
+}
+
 static ray_t* splay_load_dom_impl(const char* dir, ray_sym_domain_t* dom,
                                   bool use_mmap, bool col_syms) {
-    if (!dir) return ray_error("io", NULL);
-    bool trace = getenv("RAY_CSV_TRACE") != NULL;
+    if (!dir) return ray_error("io", "splayed load: no directory");
+    bool trace = ray_env_flag("RAY_CSV_TRACE");
     if (trace)
-        fprintf(stderr, "splayed.get: dir=%s mmap=%d\n", dir, use_mmap ? 1 : 0);
+        ray_esc_fprintf(stderr, "splayed.get: dir=%s mmap=%d\n", dir, use_mmap ? 1 : 0);
 
     /* Load .d schema */
     char path[1024];
@@ -1226,15 +1888,20 @@ static ray_t* splay_load_dom_impl(const char* dir, ray_sym_domain_t* dom,
     ray_t* schema = ray_col_load(path);
     if (!schema || RAY_IS_ERR(schema)) {
         if (trace)
-            fprintf(stderr, "splayed.get: schema load failed path=%s err=%s\n",
+            ray_esc_fprintf(stderr, "splayed.get: schema load failed path=%s err=%s\n",
                     path, schema && RAY_IS_ERR(schema) ? ray_err_code(schema) : "io");
-        /* .d failures from ray_col_load are bare (code, no message) —
-         * name the directory so a missing/corrupt table is locatable. */
+        /* the directory, then the loader's own reason (#1886) */
         char codebuf[8];
         const char* code = schema && RAY_IS_ERR(schema) ? ray_err_code(schema) : "io";
         snprintf(codebuf, sizeof(codebuf), "%s", code);
+        char why[256];
+        const char* sm = schema && RAY_IS_ERR(schema) ? ray_err_msg(schema) : NULL;
+        snprintf(why, sizeof why, "%s", sm ? splay_col_reason(sm) : "");
         ray_error_free(schema);
-        return ray_error(codebuf, "splayed %s: cannot read .d schema", dir);
+        char dbuf[RAY_ERR_PATH_MAX + 1];
+        return why[0]
+            ? ray_error(codebuf, "splayed %s: cannot read .d schema: %s", ray_err_path_n(dir, dbuf, 72), why)
+            : ray_error(codebuf, "splayed %s: cannot read .d schema", ray_err_path(dir, dbuf));
     }
 
     if (schema->type != RAY_STR) {
@@ -1327,7 +1994,7 @@ static ray_t* splay_load_dom_impl(const char* dir, ray_sym_domain_t* dom,
         ray_t* col = use_mmap ? ray_col_mmap_splayed_dom(path, udom)
                               : ray_col_load_dom(path, udom);
         if (use_mmap && col && RAY_IS_ERR(col) &&
-            strcmp(ray_err_code(col), "nyi") == 0 && ray_error_msg() == NULL) {
+            strcmp(ray_err_code(col), "nyi") == 0 && ray_err_msg(col) == NULL) {
             /* Contract: the generation-0 mmap refusals that the plain loader
              * can still serve (col.c) are message-less "nyi"; a "nyi" with a
              * message is final (a generation-2 file on a big-endian host)
@@ -1341,28 +2008,32 @@ static ray_t* splay_load_dom_impl(const char* dir, ray_sym_domain_t* dom,
         if (cdom) ray_sym_domain_release(cdom);   /* the column holds its own */
         if (!col || RAY_IS_ERR(col)) {
             if (trace)
-                fprintf(stderr, "splayed.get: col load failed path=%s err=%s\n",
+                ray_esc_fprintf(stderr, "splayed.get: col load failed path=%s err=%s\n",
                         path, col && RAY_IS_ERR(col) ? ray_err_code(col) : "io");
             ray_release(schema);
             ray_release(tbl);
-            /* Rich loader errors (the loud "sym", domain bounds, …) name
-             * the path already and propagate verbatim; only a bare code
-             * (e.g. plain "io" from a missing column file) gains the
-             * dir + column context here. */
-            if (col && ray_error_msg() != NULL) return col;
+            /* The table and the column, then the loader's own reason:
+             * the reader of a column file knows what is wrong but not
+             * which file it reads (#1886).  The code is the loader's. */
             char codebuf[8];
             snprintf(codebuf, sizeof(codebuf), "%s",
                      col && RAY_IS_ERR(col) ? ray_err_code(col) : "io");
+            char why[256];
+            const char* cm = col && RAY_IS_ERR(col) ? ray_err_msg(col) : NULL;
+            snprintf(why, sizeof why, "%s", cm ? splay_col_reason(cm) : "");
             ray_error_free(col);
-            return ray_error(codebuf, "splayed %s: column '%.*s' failed to load",
-                             dir, (int)name_len, name);
+            char dbuf[RAY_ERR_PATH_MAX + 1];
+            return why[0]
+                ? ray_error(codebuf, "splayed %s: column '%.*s' failed to load: %s",
+                            ray_err_path_n(dir, dbuf, 72), (int)name_len, name, why)
+                : ray_error(codebuf, "splayed %s: column '%.*s' failed to load",
+                            ray_err_path(dir, dbuf), (int)name_len, name);
         }
 
         ray_t* new_df = ray_table_add_col(tbl, name_id, col);
         if (!new_df || RAY_IS_ERR(new_df)) {
             ray_release(col);
-            ray_release(schema);
-            ray_release(tbl);
+            ray_release(schema);   /* tbl consumed by add_col (#1864) */
             return new_df ? new_df : ray_error("oom", NULL);
         }
         ray_release(col); /* table_add_col retains; drop our ref */
@@ -1370,6 +2041,10 @@ static ray_t* splay_load_dom_impl(const char* dir, ray_sym_domain_t* dom,
     }
 
     ray_release(schema);
+    splay_resolve_orders(tbl);
+    /* a save writes order notes (names or positions) only for a table that
+     * holds them (splay_write_table_impl), so the notes read back hold */
+    ray_table_mark_order_notes(tbl);
     return tbl;
 }
 
@@ -1513,6 +2188,15 @@ static ray_err_t splay_hash_append(const char* path, ray_t* col) {
     if (err != RAY_ERR_NYI) return err;
     ray_t* hi = ray_idx_hash_fn(col);
     if (!hi || RAY_IS_ERR(hi)) { if (hi) ray_error_free(hi); return RAY_ERR_OOM; }
+    /* The fresh HASH root does not inherit the UNIQUE marker `col` carries
+     * (the in-place builder copies it from the same source).  The caller
+     * has already verified it; propagate it, never re-scan.  A column
+     * without the marker is left exactly as built. */
+    if ((col->attrs & RAY_ATTR_HAS_INDEX) && col->index && !RAY_IS_ERR(col->index) &&
+        (ray_index_payload(col->index)->markers & RAY_MARK_UNIQUE) &&
+        (hi->attrs & RAY_ATTR_HAS_INDEX) && hi->index && !RAY_IS_ERR(hi->index) &&
+        ray_index_payload(hi->index)->kind == RAY_IDX_HASH)
+        ray_index_payload(hi->index)->markers |= RAY_MARK_UNIQUE;
     err = (hi->attrs & RAY_ATTR_HAS_INDEX)
         ? ray_col_append_index(path, ray_index_payload(hi->index), hi->len, hi->type)
         : RAY_ERR_IO;
@@ -1540,6 +2224,9 @@ static void splay_build_index_col(const char* dir, ray_t* tbl, int64_t c,
      * for any generation; only explicit .idx.hash indexes are (below).
      * A generation-2 file records its zone in the enc header. */
     if (gens && gens[c] == 2) return;
+    /* a parted column's index was written with it (splay_write_parted_col),
+     * and its slot is never read whole */
+    if (splay_slot_parted(splay_slot(tbl, c))) return;
     {
         ray_t* col = ray_table_col_idx(tbl, c);
         if (!col || RAY_IS_ERR(col)) { if (col) ray_error_free(col); return; }   /* best effort: no index */
@@ -1568,6 +2255,22 @@ static void splay_build_index_col(const char* dir, ray_t* tbl, int64_t c,
                 if (n > 0 && n < (int)sizeof(path)) {
                     ray_t* fc = ray_col_load(path);  /* file-local codes */
                     if (fc && !RAY_IS_ERR(fc)) {
+                        /* UNIQUE is a property of the saved values: file-local
+                         * positions are a one-to-one renaming of the ids, so
+                         * it carries over.  order_sym does not: it is a
+                         * runtime symbol id and a generation-0 region holds
+                         * no name to resolve it by, so it stays unset
+                         * (idx_region_head_scrub). */
+                        ray_index_t* six = ray_index_payload(col->index);
+                        if ((six->markers & RAY_MARK_UNIQUE) && six->built_for_len == col->len) {
+                            /* re-checked on the saved values: a failed
+                             * check leaves the hash without the marker */
+                            ray_t* tag = ray_sym(ray_sym_intern("unique", 6));
+                            ray_t* u = (tag && !RAY_IS_ERR(tag)) ? ray_attr_set_fn(tag, fc) : NULL;
+                            if (tag && !RAY_IS_ERR(tag)) ray_release(tag);
+                            if (u && !RAY_IS_ERR(u)) { ray_release(fc); fc = u; }
+                            else if (u) ray_error_free(u);
+                        }
                         (void)splay_hash_append(path, fc);  /* hash over file-local */
                         ray_release(fc);
                     } else if (fc) {
@@ -1575,6 +2278,36 @@ static void splay_build_index_col(const char* dir, ray_t* tbl, int64_t c,
                     }
                 }
             }
+            return;
+        }
+
+        /* Explicit SYM PART: the same reason as the hash above -- the keys
+         * are runtime ids and the file holds file-local positions -- so the
+         * PART is rebuilt over the written column.  A SYM PART's runs are
+         * kept by the renaming, so the build over the file-local column
+         * gives the same parts.  UNIQUE is one row per part. */
+        if (col->type == RAY_SYM && ray_index_kind(col) == RAY_IDX_PART) {
+            ray_t* nstr = ray_sym_str(ray_table_col_name(tbl, c));
+            if (!nstr || RAY_IS_ERR(nstr)) return;
+            char path[1024];
+            int n = snprintf(path, sizeof(path), "%s/%.*s", dir,
+                             (int)ray_str_len(nstr), ray_str_ptr(nstr));
+            if (n <= 0 || n >= (int)sizeof(path)) return;
+            ray_t* fc = ray_col_load(path);  /* file-local codes */
+            if (!fc || RAY_IS_ERR(fc)) { if (fc) ray_error_free(fc); return; }
+            ray_t* pc = ray_index_attach_part(&fc);
+            if (pc && !RAY_IS_ERR(pc) && (pc->attrs & RAY_ATTR_HAS_INDEX)) {
+                fc = pc;
+                ray_index_t* fix = ray_index_payload(fc->index);
+                ray_index_t* six = ray_index_payload(col->index);
+                if ((six->markers & RAY_MARK_UNIQUE) && six->built_for_len == col->len &&
+                    fix->u.part.n_parts == fc->len)
+                    fix->markers |= RAY_MARK_UNIQUE;
+                (void)ray_col_append_index(path, fix, fc->len, RAY_SYM);
+            } else if (pc && RAY_IS_ERR(pc)) {
+                ray_error_free(pc);
+            }
+            ray_release(fc);
             return;
         }
 
@@ -1589,9 +2322,17 @@ static void splay_build_index_col(const char* dir, ray_t* tbl, int64_t c,
                 char path[1024];
                 int n = snprintf(path, sizeof(path), "%s/%.*s", dir,
                                  (int)ray_str_len(nstr), ray_str_ptr(nstr));
-                if (n > 0 && n < (int)sizeof(path))
-                    (void)ray_col_append_index(path, ray_index_payload(col->index),
+                /* a hash carrying a delta (an append repeated a key) is
+                 * written with it folded in (#595).  If that can't be
+                 * done (OOM, cancel) the column is saved without
+                 * an index, best effort here as the append is, and a
+                 * reload answers by scanning. */
+                bool partial = ray_index_hash_has_delta(col);
+                ray_t* full = partial ? ray_index_hash_rebuild(col) : NULL;
+                if (n > 0 && n < (int)sizeof(path) && (full || !partial))
+                    (void)ray_col_append_index(path, ray_index_payload(full ? full : col->index),
                                                col->len, RAY_STR);
+                if (full) ray_release(full);
             }
             return;
         }
@@ -1706,5 +2447,32 @@ ray_t* ray_read_splayed_dom(const char* dir, struct ray_sym_domain_s* dom) {
         if (why < 0) return splay_retry_error(why, dir, tbl);
         if (!why) return tbl;
         ray_error_free(tbl);
+    }
+}
+
+/* The column a HASH / PART is ordered by, recorded in a generation-0 file
+ * as its position in the table (#838): the region has no place for a name,
+ * and a symbol id means nothing in another process.  Generation 2 stores
+ * the name itself.  Best effort, as the index is: a column whose file holds
+ * no such region is left as written. */
+static void splay_note_orders(const char* dir, ray_t* tbl, const uint8_t* gens) {
+    int64_t nc = ray_table_ncols(tbl);
+    for (int64_t c = 0; c < nc; c++) {
+        if (gens && gens[c] == 2) continue;
+        ray_t* slot = splay_slot(tbl, c);
+        if (!slot || RAY_IS_ERR(slot) || splay_slot_parted(slot) || !ray_is_vec(slot)) continue;
+        int64_t* o = splay_order_slot(slot);
+        if (!o || *o < 0) continue;
+        int64_t pos = -1;
+        for (int64_t k = 0; k < nc && pos < 0; k++)
+            if (k != c && ray_table_col_name(tbl, k) == *o) pos = k;
+        if (pos < 0) continue;
+        ray_t* nstr = ray_sym_str(ray_table_col_name(tbl, c));
+        if (!nstr || RAY_IS_ERR(nstr)) continue;
+        char path[1100];
+        int n = snprintf(path, sizeof(path), "%s/%.*s", dir,
+                         (int)ray_str_len(nstr), ray_str_ptr(nstr));
+        if (n > 0 && n < (int)sizeof(path))
+            (void)ray_col_set_index_order(path, RAY_IDX_ORDER_POS(pos));
     }
 }

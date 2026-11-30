@@ -22,6 +22,7 @@
  */
 
 #include "runtime.h"
+#include "core/platform.h"   /* ray_file_writeback_errors — the writeback thread joined */
 #include "core/profile.h"   /* g_ray_profile rings — dropped on destroy */
 #include "mem/heap.h"
 #include "mem/sys.h"
@@ -30,6 +31,7 @@
 #include "ops/internal.h"  /* ray_dict_cd_runtime_gone — the group-by DICT code stash */
 #include "store/part.h"
 #include <stdarg.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -49,13 +51,18 @@ extern void      ray_lang_destroy(void);
 ray_runtime_t *__RUNTIME = NULL;
 _Thread_local ray_vm_t *__VM = NULL;
 
-/* Persistent error message buffer.
- *
- * `__VM->err.msg` is the canonical per-thread slot now that the VM is
- * stable for the thread's lifetime, but FFI callers can hit errors on
- * threads that never bound a VM — this thread-local shadow keeps
- * ray_error_msg() answerable there too. */
+/* The message of the last error made on this thread (ray_error_msg).  An
+ * error object holds its own copy (ray_err_msg); this one answers for the
+ * thread, including after a raise that had no memory for an object, and is
+ * the buffer every message is formatted into first. */
 static _Thread_local char ray_last_err_msg[256] = {0};
+/* The call shape the thread's last error was raised against, when a builtin was
+ * called with the wrong arguments: "(take <collection: ...> <count: ...>)".  Kept next
+ * to the message and not in it, so that the message stays what the builtin wrote and
+ * nobody has to cut a suffix off to compare it.  A pointer to static text (the builtin's
+ * entry in lang/sig.c), not a copy: noting an error costs a store.  Cleared by every new
+ * error. */
+static _Thread_local const char* ray_last_err_usage = NULL;
 
 /* Zero a VM and set the non-zero defaults.  Every VM must go through
  * here — a bare memset leaves ipc_handle at 0, which is a VALID
@@ -115,6 +122,7 @@ const char* ray_err_code_str(ray_err_t e) {
         [RAY_ERR_RESERVED] = "reserve",
         [RAY_ERR_VERSION] = "version",
         [RAY_ERR_FPENV]   = "fpenv",
+        [RAY_ERR_ACCESS]  = "access",
     };
     if ((unsigned)e >= sizeof(codes)/sizeof(codes[0])) return "error";
     return codes[e];
@@ -135,6 +143,7 @@ ray_err_t ray_err_from_obj(ray_t* err) {
         {"reserve", 7, RAY_ERR_RESERVED},
         {"version", 7, RAY_ERR_VERSION},
         {"fpenv",   5, RAY_ERR_FPENV},
+        {"access",  6, RAY_ERR_ACCESS},
     };
     for (int i = 0; i < (int)(sizeof(map)/sizeof(map[0])); i++)
         if (n == map[i].len && memcmp(s, map[i].s, n) == 0) return map[i].e;
@@ -143,27 +152,23 @@ ray_err_t ray_err_from_obj(ray_t* err) {
 
 /* ===== Error API ===== */
 
-static ray_t* ray_verror(const char* code, const char* fmt, va_list ap) {
-    /* Populate / clear the persistent message buffer FIRST.  On the
-     * deep-OOM path below we return the static __ray_oom sentinel, but
-     * that path still has to leave ray_error_msg() consistent with this
-     * call.  The buffer is thread-local storage, so this does not depend
-     * on the heap and stays valid even when ray_alloc below fails. */
-    if (fmt) {
-        va_list copy;
-        va_copy(copy, ap);
-        vsnprintf(ray_last_err_msg, sizeof(ray_last_err_msg), fmt, copy);
-        va_end(copy);
-        if (__VM)
-            memcpy(__VM->err.msg, ray_last_err_msg, sizeof(__VM->err.msg));
+/* Make the error object: `code` (at most 7 bytes) in sdata and, when
+ * msg_len > 0, a copy of ray_last_err_msg in its own block.  A block too big
+ * for the heap falls back to an error without a message, and that one to
+ * the static sentinel. */
+static ray_t* error_obj(const char* code, size_t msg_len) {
+    ray_t* err = msg_len ? ray_alloc((int64_t)msg_len + 1) : NULL;
+    if (err) {
+        memcpy(err->data, ray_last_err_msg, msg_len);
+        err->data[msg_len] = '\0';
     } else {
-        ray_last_err_msg[0] = '\0';
-        if (__VM) __VM->err.msg[0] = '\0';
+        msg_len = 0;
+        err = ray_alloc(0);
+        if (!err) return &__ray_oom;  /* sentinel — see __ray_oom comment */
     }
-
-    ray_t* err = ray_alloc(0);
-    if (!err) return &__ray_oom;  /* sentinel — see __ray_oom comment */
     err->type = RAY_ERROR;
+    memset(err->aux, 0, sizeof err->aux);
+    err->err_msg_len = (uint16_t)msg_len;
     err->slen = 0;
     memset(err->sdata, 0, 7);
     if (code) {
@@ -173,6 +178,18 @@ static ray_t* ray_verror(const char* code, const char* fmt, va_list ap) {
         err->slen = (uint8_t)len;
     }
     return err;
+}
+
+static ray_t* ray_verror(const char* code, const char* fmt, va_list ap) {
+    /* Format into the thread's buffer first: it is the thread's last message
+     * (ray_error_msg) even when no object can be made below, and the object
+     * copies its own message from it. */
+    ray_last_err_usage = NULL;
+    int n = vsnprintf(ray_last_err_msg, sizeof(ray_last_err_msg), fmt, ap);
+    size_t len = n < 0 ? 0 : (size_t)n;
+    if (len >= sizeof(ray_last_err_msg)) len = sizeof(ray_last_err_msg) - 1;
+    if (n < 0) ray_last_err_msg[0] = '\0';
+    return error_obj(code, len);
 }
 
 ray_t* ray_error(const char* code, const char* fmt, ...) {
@@ -190,23 +207,12 @@ ray_t* ray_error(const char* code, const char* fmt, ...) {
         va_end(ap);
         return err;
     }
-    /* No format string — skip va_list entirely for portability.  Clear
-     * the persistent message buffer FIRST so the deep-OOM sentinel path
-     * doesn't leave stale text from an earlier error visible. */
+    /* No format string — skip va_list entirely for portability.  No message:
+     * the thread's last message is cleared too, so no stale text from an
+     * earlier error reads as this one's. */
     ray_last_err_msg[0] = '\0';
-    if (__VM) __VM->err.msg[0] = '\0';
-    ray_t* err = ray_alloc(0);
-    if (!err) return &__ray_oom;  /* sentinel — see __ray_oom comment */
-    err->type = RAY_ERROR;
-    err->slen = 0;
-    memset(err->sdata, 0, 7);
-    if (code) {
-        size_t len = strlen(code);
-        if (len > 7) len = 7;
-        memcpy(err->sdata, code, len);
-        err->slen = (uint8_t)len;
-    }
-    return err;
+    ray_last_err_usage = NULL;
+    return error_obj(code, 0);
 }
 
 void ray_error_free(ray_t* err) {
@@ -216,6 +222,7 @@ void ray_error_free(ray_t* err) {
     /* The static OOM sentinel lives in BSS, not the heap.  Freeing it
      * would corrupt the buddy allocator's bookkeeping. */
     if (err == RAY_OOM_OBJ) return;
+    if (err->err_trace) { ray_release(err->err_trace); err->err_trace = NULL; }
     /* Both ray_free and ray_release_owned_refs short-circuit on RAY_IS_ERR
      * as a safety default (the refcount system deliberately does not track
      * error objects).  Retype the block to a leaf atom (-RAY_I64) so those
@@ -227,13 +234,92 @@ void ray_error_free(ray_t* err) {
     ray_free(err);
 }
 
+/* The codes ray_err_code answers (#1943): one NUL-terminated copy of each
+ * distinct code, kept for the life of the process, so that two answers can
+ * be held at once and an answer outlives its error and its thread.
+ *
+ * An error's code is at most 7 bytes in its sdata (unterminated when full),
+ * so a code and its NUL fit one 64-bit word: the copy is that word, stored
+ * in a slot, and the answer points at the slot.  Slots live in open-address
+ * hash tables: the first static, each later one twice the last, made when
+ * the last is half full.  Codes are mostly the engine's own small
+ * vocabulary, but a peer can send any code over IPC, so the tables grow as
+ * the symbol table does for a peer's symbols, 32 to 64 bytes a code (an
+ * 8-byte slot, tables grown at half load and the old ones kept),
+ * and a lookup stays a few probes per table.  A lookup reads without a lock
+ * (a slot and a table are published with release before they are counted);
+ * a new code is added under the lock, after a second lookup, so equal codes
+ * always answer one slot.  Only when no memory is left for a new table does
+ * a new code answer the static "error". */
+#define ERRC_T0_BITS 12
+#define ERRC_TABLES  40
+_Static_assert(sizeof(_Atomic(uint64_t)) == 8, "an error-code slot is one 8-byte word");
+static _Atomic(uint64_t) g_errc_t0[1u << ERRC_T0_BITS];
+static _Atomic(uint64_t)* _Atomic g_errc_tab[ERRC_TABLES] = { g_errc_t0 };
+static _Atomic(int) g_errc_ntab = 1;
+static uint64_t g_errc_used[ERRC_TABLES];   /* under the lock */
+static atomic_flag g_errc_lock = ATOMIC_FLAG_INIT;
+
+static inline unsigned errc_bits(int t) { return ERRC_T0_BITS + (unsigned)t; }
+static inline uint64_t errc_hash(uint64_t k) { return k * UINT64_C(0x9E3779B97F4A7C15); }
+
+/* The slot holding k in table t, or NULL when t does not hold it. */
+static const char* errc_find_in(int t, uint64_t k) {
+    _Atomic(uint64_t)* tab = atomic_load_explicit(&g_errc_tab[t], memory_order_acquire);
+    unsigned bits = errc_bits(t);
+    uint64_t mask = (UINT64_C(1) << bits) - 1, i = errc_hash(k) >> (64 - bits);
+    for (;;) {
+        uint64_t v = atomic_load_explicit(&tab[i], memory_order_acquire);
+        if (v == k) return (const char*)&tab[i];
+        if (!v) return NULL;
+        i = (i + 1) & mask;
+    }
+}
+static const char* errc_find(uint64_t k, int ntab) {
+    for (int t = 0; t < ntab; t++) {
+        const char* c = errc_find_in(t, k);
+        if (c) return c;
+    }
+    return NULL;
+}
+
 const char* ray_err_code(ray_t* err) {
     if (!err || err->type != RAY_ERROR) return NULL;
-    /* sdata is 7 bytes and may not be null-terminated when full */
-    static _Thread_local char buf[8];
-    memcpy(buf, err->sdata, err->slen);
-    buf[err->slen] = '\0';
-    return buf;
+    uint8_t n = err->slen > 7 ? 7 : err->slen;
+    if (!n) return "";
+    uint64_t k = 0;
+    memcpy(&k, err->sdata, n);                 /* the code, NUL-padded */
+    const char* code = errc_find(k, atomic_load_explicit(&g_errc_ntab, memory_order_acquire));
+    if (code) return code;
+    while (atomic_flag_test_and_set_explicit(&g_errc_lock, memory_order_acquire)) {}
+    int ntab = atomic_load_explicit(&g_errc_ntab, memory_order_relaxed);
+    code = errc_find(k, ntab);                 /* added meanwhile */
+    if (!code) {
+        int t = ntab - 1;
+        uint64_t size = UINT64_C(1) << errc_bits(t);
+        if (g_errc_used[t] * 2 >= size && ntab < ERRC_TABLES) {
+            uint64_t nsize = size * 2;
+            _Atomic(uint64_t)* nt = (_Atomic(uint64_t)*)ray_sys_alloc((size_t)nsize * sizeof(*nt));
+            if (nt) {
+                memset((void*)nt, 0, (size_t)nsize * sizeof(*nt));
+                atomic_store_explicit(&g_errc_tab[ntab], nt, memory_order_release);
+                atomic_store_explicit(&g_errc_ntab, ntab + 1, memory_order_release);
+                t = ntab;
+            }
+        }
+        /* a table past three quarters with no room to grow refuses */
+        if (g_errc_used[t] * 4 < (UINT64_C(3) << errc_bits(t))) {
+            _Atomic(uint64_t)* tab = atomic_load_explicit(&g_errc_tab[t], memory_order_relaxed);
+            unsigned bits = errc_bits(t);
+            uint64_t mask = (UINT64_C(1) << bits) - 1, i = errc_hash(k) >> (64 - bits);
+            while (atomic_load_explicit(&tab[i], memory_order_relaxed)) i = (i + 1) & mask;
+            atomic_store_explicit(&tab[i], k, memory_order_release);
+            g_errc_used[t]++;
+            code = (const char*)&tab[i];
+        }
+    }
+    atomic_flag_clear_explicit(&g_errc_lock, memory_order_release);
+    return code ? code : "error";
 }
 
 const char* ray_error_msg(void) {
@@ -241,9 +327,49 @@ const char* ray_error_msg(void) {
     return ray_last_err_msg;
 }
 
+const char* ray_err_msg(ray_t* err) {
+    if (!err || !RAY_IS_ERR(err) || err == RAY_OOM_OBJ || !err->err_msg_len) return NULL;
+    return (const char*)err->data;
+}
+
+ray_t* ray_err_trace(ray_t* err) {
+    if (!err || !RAY_IS_ERR(err) || err == RAY_OOM_OBJ) return NULL;
+    return err->err_trace;
+}
+
+void ray_err_set_trace(ray_t* err, ray_t* trace) {
+    if (!err || !RAY_IS_ERR(err) || err == RAY_OOM_OBJ) {
+        if (trace) ray_release(trace);
+        return;
+    }
+    if (err->err_trace) ray_release(err->err_trace);
+    err->err_trace = trace;
+}
+
+const char* ray_error_usage(void) {
+    return ray_last_err_usage;
+}
+
+void ray_error_usage_set(const char* usage) {
+    ray_last_err_usage = (usage && *usage) ? usage : NULL;
+}
+
 void ray_error_clear(void) {
+    ray_last_err_usage = NULL;
     ray_last_err_msg[0] = '\0';
-    if (__VM) __VM->err.msg[0] = '\0';
+}
+
+/* The thread's last-error state, saved before an evaluation whose error the
+ * caller may drop and put back when it does, so a dropped error leaves no
+ * message or usage behind. */
+void ray_error_state_save(ray_error_state_t* s) {
+    memcpy(s->msg, ray_last_err_msg, sizeof s->msg);
+    s->usage = ray_last_err_usage;
+}
+
+void ray_error_state_restore(const ray_error_state_t* s) {
+    memcpy(ray_last_err_msg, s->msg, sizeof ray_last_err_msg);
+    ray_last_err_usage = s->usage;
 }
 
 /* ===== Lifecycle ===== */
@@ -482,6 +608,9 @@ void ray_runtime_destroy(ray_runtime_t* rt) {
     ray_parted_cache_clear();
     ray_sym_destroy();
     ray_heap_destroy();
+
+    /* the writebacks the runtime handed over served, their thread joined */
+    (void)ray_file_writeback_errors();
 
     ray_sys_free(rt);
 }

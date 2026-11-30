@@ -39,6 +39,9 @@
 #include <errno.h>
 #include <stdio.h>
 #include <string.h>
+#include "core/errpath.h"
+/* a path as messages show it: a long one by its tail (#1886) */
+#define EPATH(p) ray_err_path((p), (char[RAY_ERR_PATH_MAX + 1]){0})
 
 /* tmp -> fsync (durable) -> rename -> dir sync; removes a stale .link
  * sidecar (generation-2 columns are never linked). */
@@ -103,11 +106,11 @@ static void colw_region_msg(const char* path) {
     if (!m || strncmp(m, "index region:", 13) != 0) return;
     char copy[256];
     snprintf(copy, sizeof copy, "%s", m);
-    ray_error_free(ray_error("io", "column %s: %s", path, copy));   /* sets the message; code unused */
+    ray_error_free(ray_error("io", "column %s: %s", EPATH(path), copy));   /* sets the message; code unused */
 }
 
 static ray_err_t colw_gen2_vec(ray_t* vec, const char* path, bool durable, uint8_t ik_override,
-                               uint8_t ix_decision) {
+                               uint8_t ix_decision, bool keep_dict) {
     if (!ray_enc_gen2_supported()) return RAY_ERR_NYI;      /* before <path>.tmp exists */
     char tmp[1100];
     if (snprintf(tmp, sizeof tmp, "%s.tmp", path) >= (int)sizeof tmp) return RAY_ERR_IO;
@@ -138,10 +141,22 @@ static ray_err_t colw_gen2_vec(ray_t* vec, const char* path, bool durable, uint8
                        ? (const char*)ray_data(owner->str_pool) : NULL;
     ray_encw_t w;
     ray_err_t e = ray_encw_begin(&w, f, vec->type, vec->attrs, vec->len, sc, ik, cf);
+    w.keep_dict = keep_dict;
+    /* A file holds no delta (#595): a hash carrying one is written with it
+     * folded in (owned; the writer borrows it until ray_encw_free). */
+    ray_t* full = NULL;
     if (e == RAY_OK && region) {
-        ray_enc_idx_src_t is = { vec->index, vec->type, vec->attrs, vec->len, NULL, 0 };
-        is.order_name = colw_order_name(vec->index, &is.order_len);
-        ray_encw_set_index(&w, &is);
+        ray_t* root = vec->index;
+        if (ray_index_hash_has_delta(vec)) {
+            full = ray_index_hash_rebuild(vec);
+            if (!full) e = RAY_ERR_OOM;
+            root = full;
+        }
+        if (e == RAY_OK) {
+            ray_enc_idx_src_t is = { root, vec->type, vec->attrs, vec->len, NULL, 0 };
+            is.order_name = colw_order_name(root, &is.order_len);
+            ray_encw_set_index(&w, &is);
+        }
     }
     if (e == RAY_OK) e = ray_encw_chunks(&w, data, esz, pool);
     /* colw_region_msg reads the thread-local message: clear it first, so a
@@ -149,6 +164,7 @@ static ray_err_t colw_gen2_vec(ray_t* vec, const char* path, bool durable, uint8
     if (e == RAY_OK && region) ray_error_clear();
     if (e == RAY_OK && (e = ray_encw_finish(&w)) != RAY_OK && region) colw_region_msg(path);
     ray_encw_free(&w);
+    if (full) ray_release(full);
     if (fclose(f) != 0 && e == RAY_OK) e = RAY_ERR_IO;
     if (e != RAY_OK) { remove(tmp); return e; }             /* nothing of this write remains */
     return colw_publish(tmp, path, durable);
@@ -179,14 +195,21 @@ static void colw_src_index_meta(ray_t* obj, uint8_t* ik, uint8_t* cf, bool* stal
  * when the source already resolves over it, re-expressed in target_dom
  * from another domain, or through the runtime LUT for a bare save of a
  * FILE-domain source.  False: the id has no target. */
+/* The domain count a write stamps: the caller's (sym_count), else the
+ * target's now. */
+static int64_t colw_target_count(const ray_col_write_t* w) {
+    int64_t dc = ray_sym_domain_count(w->target_dom);
+    return w->sym_count > 0 && w->sym_count < dc ? w->sym_count : dc;
+}
 static bool colw_sym_map(ray_col_write_t* w, struct ray_sym_domain_s* vdom, const int64_t* lut,
                          int64_t id, int64_t* pos) {
     *pos = id;
     if (w->target_dom && vdom == w->target_dom) {
-        if (id < 0 || id >= ray_sym_domain_count(w->target_dom)) *pos = -1;
+        if (id < 0 || id >= colw_target_count(w)) *pos = -1;
     } else if (w->target_dom) {
         ray_t* str = ray_sym_domain_str(vdom, id);
         *pos = str ? ray_sym_domain_find(w->target_dom, ray_str_ptr(str), ray_str_len(str)) : -1;
+        if (*pos >= colw_target_count(w)) *pos = -1;
     } else if (lut) {
         *pos = (id >= 0 && id < ray_sym_domain_count(vdom)) ? lut[id] : -1;
     }
@@ -290,7 +313,7 @@ static ray_err_t colw_gen2_range(ray_col_write_t* w, const char* path) {
     const int64_t* lut = NULL;
     if (type == RAY_SYM) {
         if (w->target_dom) {
-            int64_t dc = ray_sym_domain_count(w->target_dom);
+            int64_t dc = colw_target_count(w);
             if (dc > UINT32_MAX) return RAY_ERR_RANGE;
             uint8_t keep_sorted = (s->dom == w->target_dom) ? (attrs & RAY_ATTR_SORTED) : 0;
             attrs = (uint8_t)(ray_sym_dict_width(dc) | keep_sorted | (attrs & RAY_ATTR_HAS_NULLS));
@@ -345,6 +368,7 @@ static ray_err_t colw_gen2_range(ray_col_write_t* w, const char* path) {
     ray_err_t e = !buf ? RAY_ERR_OOM : (!f ? RAY_ERR_IO : RAY_OK);
     ray_encw_t ew; memset(&ew, 0, sizeof ew);
     if (e == RAY_OK) e = ray_encw_begin(&ew, f, type, attrs, s->len, sc, ik, cf);
+    ew.keep_dict = w->keep_dict;
     /* the codes are positions of the target domain, else runtime ids */
     if (e == RAY_OK && type == RAY_SYM)
         ray_encw_set_sym_domain(&ew, w->target_dom ? w->target_dom : ray_sym_runtime_domain());
@@ -411,9 +435,17 @@ static ray_err_t colw_gen2_range(ray_col_write_t* w, const char* path) {
     return colw_publish(tmp, path, w->durable);
 }
 
+/* A parted source (plain or encoded wrapper, or the partition key) has no
+ * single-file form here, but the splayed writer streams it a segment at a
+ * time (store/splay.c), so it resolves its generation as its type would. */
 static bool colw_src_gen2_ok(ray_t* obj) {
     if (!obj) return false;
-    if (obj->type == RAY_ENCCOL) return !ray_enccol_is_parted(obj);
+    if (obj->type == RAY_ENCCOL) return true;
+    if (RAY_IS_PARTED(obj->type)) return ray_encw_type_supported((int8_t)RAY_PARTED_BASETYPE(obj->type));
+    if (obj->type == RAY_MAPCOMMON) {
+        ray_t* kv = ((ray_t**)ray_data(obj))[0];
+        return kv && !RAY_IS_ERR(kv) && ray_encw_type_supported(kv->type);
+    }
     return ray_col_gen2_eligible(obj);
 }
 
@@ -428,7 +460,8 @@ ray_err_t ray_col_save_ctx(ray_col_write_t* w, const char* path) {
     if (w->gen == 2 && colw_src_gen2_ok(obj)) {
         /* direct pointers; a REBUILD goes by range, the path that holds it */
         if (obj->type != RAY_ENCCOL && obj->type != RAY_SYM && w->index_decision != RAY_COL_IDX_REBUILD)
-            return colw_gen2_vec(obj, path, w->durable, w->index_kind, w->index_decision);
+            return colw_gen2_vec(obj, path, w->durable, w->index_kind, w->index_decision,
+                                 w->keep_dict);
         return colw_gen2_range(w, path);
     }
     if (w->gen != 0 && w->gen != 2) return RAY_ERR_VERSION;
@@ -440,7 +473,7 @@ ray_err_t ray_col_save_ctx(ray_col_write_t* w, const char* path) {
         if (RAY_IS_ERR(col)) { ray_err_t e = ray_err_from_obj(col); ray_error_free(col); return e; }
     }
     if (col->type == RAY_SYM && w->target_dom)
-        return ray_col_save_sym_encoded(col, path, w->target_dom, w->durable);
+        return ray_col_save_sym_encoded_n(col, path, w->target_dom, w->durable, w->sym_count);
     return w->durable ? ray_col_save(col, path) : ray_col_save_bulk(col, path);
 }
 

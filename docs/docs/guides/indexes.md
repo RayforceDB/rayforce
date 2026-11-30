@@ -10,7 +10,7 @@ Three rules of thumb to start with.
 
 - **One-shot scans:** don't build an index. The build is itself a full pass; you'd pay it twice for a single query with no payoff.
 - **Repeated point lookups against the same column:** a hash index lets filter EQ, filter IN, and find use O(matches) hash probes instead of O(n) scans.  Build it for any column that sees repeated equality queries during a session.
-- **Range or sorted-output queries against a stable column:** a sort index gives the filter site an O(log n) binary-search path and lets ORDER BY (single ascending key) and distinct skip re-sorting entirely.
+- **Range or sorted-output queries against a stable column:** a sort index gives the filter site an O(log n) binary-search path and lets ORDER BY (single ascending key) skip re-sorting entirely and distinct skip its hash table.
 
 A useful lower bound: if you are not planning to run at least a handful of queries against the indexed column before mutating it, the index loses on round-trip cost.
 
@@ -89,17 +89,18 @@ The most common use of `.idx.hash`. You have a column that gets queried many tim
 (find v 700)                   ; ⇒ 100  — minimum row id via hash chain
 
 ; Explicit drop — only needed if you want to release the structure early.
-; If you're about to mutate, you can skip this: the in-place mutators
-; (insert 'v ...) / (alter 'v ...) drop the index automatically.
+; If you're about to mutate, you can skip this: (alter 'v set ...) drops the
+; index automatically, and an append ((insert 'v x) of one value, concat)
+; extends a hash.
 (set v (.idx.drop v))
 (.idx.has? v)                  ; ⇒ false
 ```
 
-`.idx.drop` is for *explicit release of the structure* — you call it when you want the per-index memory back before the column itself goes out of scope. You do **not** need to call it before a mutation (the in-place mutators `(insert 'v val)`, `(alter 'v set i val)`, and `(alter 'v concat vals)` all drop any attached index transparently as part of the write path) and you do **not** need it to switch to a different kind: calling another `.idx.*` attach on a column that already has one drops the existing kind first as part of the attach.
+`.idx.drop` is for *explicit release of the structure* — you call it when you want the per-index memory back before the column itself goes out of scope. You do **not** need to call it before a mutation (`(alter 'v set i val)` drops any attached index transparently as part of the write path; an append — `(insert 'v x)` of one value, `(alter 'v concat vals)` — extends a hash index over the new rows and drops any other kind) and you do **not** need it to switch to a different kind: calling another `.idx.*` attach on a column that already has one drops the existing kind first as part of the attach.
 
 ## 4. Workflow: ANN over embeddings { #workflow-ann }
 
-HNSW is the vector-search index — built and consulted at query time via `(ann)`. For cosine-similarity nearest-neighbor over a list of float vectors:
+HNSW is the vector-search index — built and consulted at query time via `(.emb.ann)`. For cosine-similarity nearest-neighbor over a list of float vectors:
 
 ```lisp
 ; A list of three 4-dimensional embeddings.
@@ -109,20 +110,20 @@ HNSW is the vector-search index — built and consulted at query time via `(ann)
   [0.5 0.5 0.5 0.5]))
 
 ; Build the index.  metric ∈ {cosine, l2, ip}.
-(set h (hnsw-build vecs 'cosine 16 200))
+(set h (.emb.hnsw.build vecs 'cosine 16 200))
 
 ; Query: top-2 nearest neighbors of [0.1 0.2 0.3 0.4].
-(ann h [0.1 0.2 0.3 0.4] 2 50)
+(.emb.ann h [0.1 0.2 0.3 0.4] 2 50)
 ; ⇒ table { _rowid: I64, _dist: F64 } sorted ascending by _dist
 
 ; Optional: release early if you want the memory back before scope exit.
 ; Otherwise, the handle auto-frees when refcounting drops it.
-(hnsw-free h)
+(.emb.hnsw.free h)
 ```
 
-For one-off queries, brute-force `(knn vecs query k)` needs no index and is fine on small vector sets. Switch to HNSW once you have many queries against the same vector set.
+For one-off queries, brute-force `(.emb.knn vecs query k)` needs no index and is fine on small vector sets. Switch to HNSW once you have many queries against the same vector set.
 
-See [Vector Search & HNSW](../graph/vector-search.md) for the full reference, including persistence (`hnsw-save` / `hnsw-load`) and metric trade-offs.
+See [Vector Search & HNSW](../graph/vector-search.md) for the full reference, including persistence (`.emb.hnsw.set` / `.emb.hnsw.get`) and metric trade-offs.
 
 ## 5. Workflow: cross-table reference via linked columns { #workflow-link }
 
@@ -135,8 +136,11 @@ The full surface and worked examples live on the [Linked Columns](../queries/lin
 For very large datasets, partition by the discriminator that filter predicates target most often:
 
 - **Date partitioning** — the canonical choice for time-series. Filters of the form `where: (> Date 2024.01.01)` let the optimizer load only the matching partition directories.
+- **Timestamp partitioning** — `YYYY.MM.DD.HH.MM.SS` directories for a finer interval than a day; the `part` key is a `timestamp`, and a `date` literal compared with it is rescaled.
 - **Integer partitioning** — for bucketed numeric data (e.g. user-id ranges, region codes).
 - **Symbol partitioning** — for categorical data with stable, low-cardinality discriminators.
+
+A filter on a time column rather than the key prunes too, from the partitions' statistics: save the partitions with `compress: true` (or let a plain column reach 65,536 rows for its chunk zone), and `where: (> Time 2024.01.16D12:00:00.000)` skips every partition whose `Time` range ends before the literal, without rewriting the predicate onto the key. See [`.db.parted.get`](../namespaces/db.md#db-parted-get).
 
 The directory layout drives partition selection — see [Storage Guide: partitioned tables](storage.md#partitioned-tables) for the on-disk shape and [Block Offloading](../architecture/offloading.md) for how the optimizer streams across partitions without loading them all at once.
 
@@ -144,21 +148,21 @@ The directory layout drives partition selection — see [Storage Guide: partitio
 
 Five things that bite first-time users.
 
-- **Mutation drops the index.** The quoted-symbol forms `(insert 'v val)` and `(alter 'v set i val)` / `(alter 'v concat vals)` mutate `v` in place and invalidate the attached structure. The mutator paths handle the drop transparently — there's no error, just a silently un-indexed column afterward. Rebuild explicitly after the write. The non-quoted form `(insert v val)` returns a fresh value and leaves the original (still indexed) untouched.
+- **A write drops the index; an append extends a hash.** `(alter 'v set i val)` mutates `v` in place and invalidates the attached structure — there's no error, just a silently un-indexed column afterward; rebuild explicitly after the write. An append — `(insert 'v x)` of one value, `(insert 't rows)` on a table's indexed column, `concat`, `(alter 'v concat vals)` — keeps a hash index and extends it over the new rows in time proportional to the rows appended (other kinds are dropped). `(insert 'v vals)` of several values into a plain vector builds a fresh vector without the index; `(alter 'v concat vals)` appends them and keeps it. An appended key the hash already holds puts the row in the hash's delta, which every consult reads with the key's group, so the hash stays complete and every routing site keeps using it; past half the rows the delta is folded in, and a save writes it folded (`.idx.info` shows the rows waiting as `delta`).  An `upsert` that adds keys extends the hash the same way. The non-quoted form `(insert v val)` returns a fresh value and leaves the original untouched.
 - **Slices can't carry an index.** Internally, slicing a column produces a fresh slice header without `RAY_ATTR_HAS_INDEX`; `(.idx.*)` attach refuses to operate on a slice ("cannot index a slice; materialize first"). The Rayfall surface for slices today is C-API-only — this is mostly relevant when calling Rayforce from your own C code.
 - **One slot per column, one kind at a time.** Calling `.idx.hash` on a column that already has `.idx.zone` drops the zone first. Multiple coexisting kinds per column is a v2 feature.
-- **Persistence is explicit.** A splayed save (`.db.splayed.set`) persists the hash, sort and bloom indexes you built with `.idx.hash`, `.idx.sort` and `.idx.bloom`, and writes each numeric column's chunk zone and each string column's dictionary (`{index: false}` builds neither, for a table never queried by value; a chunk zone a loaded column already carries is still written). A generation-2 (compressed) save persists the same indexes, so nothing needs rebuilding after a load. The CSV and Parquet converters add no hash index of their own. HNSW handles can be persisted explicitly with `hnsw-save` / `hnsw-load`.
-- **Type support.** `.idx.hash` accepts numeric/boolean columns **and `RAY_SYM`** (it indexes the symbol domain ids). `.idx.zone`, `.idx.sort`, and `.idx.bloom` are numeric/boolean only. `RAY_STR` is deferred for all kinds, and `RAY_SYM` is deferred for the non-hash kinds — an unsupported column is rejected with `error: nyi: <kind>: only numeric/sym vectors supported (got type N)`, because the string/sym pool pointers collide with the index aux bytes and the displacement sweep is pending.
+- **Persistence is explicit.** A splayed save (`.db.splayed.set`) persists the hash, sort and bloom indexes you built with `.idx.hash`, `.idx.sort` and `.idx.bloom`, the index behind a `grouped` or `parted` attribute (a `SYM` column's rebuilt over the symbol file's ids, with the column it is ordered by, see [Attributes](../queries/attributes.md)), and writes each numeric column's chunk zone and each string column's dictionary (`{index: false}` builds neither, for a table never queried by value; a chunk zone a loaded column already carries is still written). A generation-2 (compressed) save persists the same indexes, so nothing needs rebuilding after a load, except a string column's dictionary when it would make the file larger than the uncompressed one (mostly distinct strings; `{index: true}` keeps it, see [Storage](../storage/index.md)); a GUID column's hash in generation 2 needs a reader with GUID index support (see [GUID hash index compatibility](../storage/index.md#guid-hash-index-compatibility)). The CSV and Parquet converters add no hash index of their own. HNSW handles can be persisted explicitly with `.emb.hnsw.set` / `.emb.hnsw.get`.
+- **Type support.** `.idx.hash` accepts numeric/boolean columns, **`RAY_SYM`** (it indexes the symbol domain ids), and **`RAY_STR` and `RAY_GUID`** (it indexes a hash of each row's bytes and compares the bytes on every hit). A `STR` hash answers `==` and `in` in a `where:` as well as `find`, so a table keyed by a string id gets an O(matches) point lookup without interning the ids as symbols; `(== s "")` and a set holding `""` scan, since the index leaves out the null rows. A `GUID` hash answers `==` and `in` in a `where:` as well as `find`; a null guid needle scans. `.idx.zone`, `.idx.sort`, and `.idx.bloom` are numeric/boolean only — an unsupported column is rejected with `error: nyi: <kind>: only numeric/temporal vectors supported (got type N)`.
 
 ## 8. Performance characteristics { #perf }
 
 | Kind | Build cost | Space | Query cost | Used by today |
 |---|---|---|---|---|
-| `.idx.zone` | O(n) one pass | O(1) — min/max/null-count | O(1) range check | filter comparisons (EQ/NE/LT/LE/GT/GE, int + float) |
+| `.idx.zone` | O(n) one pass | O(1) — min/max/null-count | O(1) range check | filter comparisons (EQ/NE/LT/LE/GT/GE, int + float); bounds that let an i16 / i32 arithmetic chain in a query narrow once |
 | `.idx.hash` | O(n) one pass | O(n) — table + chain | O(matches) average; chain-walk on collisions | filter EQ (integer, null-free), filter IN, find |
 | `.idx.sort` | O(n log n) | O(n) — row-id permutation | O(log n) binary search | filter range (EQ/LT/LE/GT/GE, selectivity guard), ORDER BY (single ASC key), distinct |
 | `.idx.bloom` | O(n · k), k = 3 | O(m) bits, m default 64 | O(k) probe with false-positive rate | filter EQ definite-absent (integer-family only) |
-| HNSW | O(n log n) typical | O(n · M) graph edges | O(log n) approximate | **Consulted directly** by `(ann)` |
+| HNSW | O(n log n) typical | O(n · M) graph edges | O(log n) approximate | **Consulted directly** by `(.emb.ann)` |
 | Linked column | O(n) one-time bind | O(n) row-id vector | O(1) deref | **Consulted directly** on column dereference |
 | Partition pruning | None — layout-driven | None | O(p) partition count | **Optimizer pass** rewrites filters to skip non-matching partitions |
 

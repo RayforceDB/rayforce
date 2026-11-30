@@ -42,6 +42,9 @@
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
+#include "core/errpath.h"
+/* a path as messages show it: a long one by its tail (#1886) */
+#define EPATH(p) ray_err_path((p), (char[RAY_ERR_PATH_MAX + 1]){0})
 
 ray_enccol_t* ray_enccol_of(ray_t* v) {
     if (!v || RAY_IS_ERR(v) || v->type != RAY_ENCCOL) return NULL;
@@ -71,10 +74,29 @@ static void dec_unlink(ray_enccol_t* e) {   /* under the lock */
     atomic_store_explicit(&e->dec_listed, false, memory_order_release);
 }
 
-/* Bytes a kept decode frees when dropped: none while something else holds it. */
-static int64_t dec_bytes(ray_t* d) {
+/* Bytes a kept decode holds: none while something else holds it.  A STR
+ * decode's pool (allocated with the vector, freed with it) counts with its
+ * slots: a 100 M-row URL column is 1.6 GB of slots over 10 GB of pool.  A
+ * parted decode is a vector of its segments' plain columns, each held by
+ * its own segment's cache and by this vector: the segments count here while
+ * the parted decode holds them (rc 2), and under their own entries once it
+ * is dropped (rc 1), so each is counted once whichever holds it. */
+static int64_t dec_bytes(const ray_enccol_t* e) {
+    ray_t* d = e->decoded;
     if (!d || ray_atomic_load(&d->rc) > 1) return 0;
-    return (int64_t)ray_block_size(d);
+    int64_t b = (int64_t)ray_block_size(d);
+    if (e->kind == RAY_ENCCOL_PARTED) {
+        ray_t** segs = (ray_t**)ray_data(d);
+        ray_t** in = e->wrapper ? (ray_t**)ray_data(e->wrapper) : NULL;
+        for (int64_t i = 0; in && i < d->len; i++) {
+            if (!segs[i] || !in[i] || in[i]->type != RAY_ENCCOL) continue;   /* a plain segment is table data */
+            if (ray_atomic_load(&segs[i]->rc) == 2) b += (int64_t)ray_enccol_plain_bytes(segs[i]) + 32;
+        }
+        return b;
+    }
+    if (d->type == RAY_STR && d->str_pool && ray_atomic_load(&d->str_pool->rc) == 1)
+        b += (int64_t)ray_block_size(d->str_pool);
+    return b;
 }
 
 static void dec_note(ray_enccol_t* e) {
@@ -92,10 +114,15 @@ static void dec_note(ray_enccol_t* e) {
     dec_unlock();
 }
 
-int64_t ray_enccol_cache_bytes(void) {
+static int64_t dec_total_locked(void) {
     int64_t total = 0;
+    for (ray_enccol_t* e = g_dec_head; e; e = e->dec_next) total += dec_bytes(e);
+    return total;
+}
+
+int64_t ray_enccol_cache_bytes(void) {
     dec_lock();
-    for (ray_enccol_t* e = g_dec_head; e; e = e->dec_next) total += dec_bytes(e->decoded);
+    int64_t total = dec_total_locked();
     dec_unlock();
     return total;
 }
@@ -108,28 +135,43 @@ void ray_enccol_cache_trim(void) {
     if (atomic_load_explicit(&ray_parallel_flag, memory_order_acquire) != 0) return;
     int64_t cap = wm / 4;
     dec_lock();
-    int64_t total = 0;
-    for (ray_enccol_t* e = g_dec_head; e; e = e->dec_next) total += dec_bytes(e->decoded);
+    int64_t total = dec_total_locked();
     while (total > cap) {
         ray_enccol_t* v = NULL;
         uint64_t vu = 0; int64_t vb = 0;
         for (ray_enccol_t* e = g_dec_head; e; e = e->dec_next) {
-            int64_t  b = dec_bytes(e->decoded);
+            int64_t  b = dec_bytes(e);
             if (b == 0) continue;
             uint64_t u = atomic_load_explicit(&e->dec_used, memory_order_relaxed);
             if (!v || u < vu || (u == vu && b > vb)) { v = e; vu = u; vb = b; }
         }
         if (!v) break;
         ray_t* d = v->decoded;
+        bool parted = v->kind == RAY_ENCCOL_PARTED;
         v->decoded = NULL;
         ray_enc_once_init(&v->once);          /* the next read decodes again */
         dec_unlink(v);
         ray_idx_lazy_forget(d);               /* a lazy hash goes with its object */
         ray_release(d);
-        total -= vb;
+        /* Releasing a parted decode moves its segments' bytes to their own
+         * entries: sum again then; otherwise the drop's bytes come off. */
+        total = parted ? dec_total_locked() : total - vb;
     }
     dec_unlock();
     (void)stmt;
+}
+
+void ray_enccol_test_cache_drop_all(void) {
+    dec_lock();
+    while (g_dec_head) {
+        ray_enccol_t* v = g_dec_head;
+        ray_t* d = v->decoded;
+        v->decoded = NULL;
+        ray_enc_once_init(&v->once);
+        dec_unlink(v);
+        if (d) { ray_idx_lazy_forget(d); ray_release(d); }
+    }
+    dec_unlock();
 }
 
 static void enccol_free(ray_enccol_t* e) {
@@ -211,14 +253,14 @@ static ray_t* enc_parse_side_table(ray_enccol_t* e) {
     const uint8_t* s = e->base + e->hdr.side_off;
     uint64_t sl = e->hdr.side_len;
     uint32_t ne; memcpy(&ne, s, 4);
-    if (ne == 0 || ne > 3) ENC_CORRUPT("column %s: side table entry count %u", e->path, ne);
-    if (8 + 24ull * ne > sl) ENC_CORRUPT("column %s: side table longer than the side data", e->path);
+    if (ne == 0 || ne > 3) ENC_CORRUPT("column %s: side table entry count %u", EPATH(e->path), ne);
+    if (8 + 24ull * ne > sl) ENC_CORRUPT("column %s: side table longer than the side data", EPATH(e->path));
     for (uint32_t i = 0; i < ne; i++) {
         const uint8_t* t = s + 8 + 24 * i;
         uint16_t kind; memcpy(&kind, t, 2);
         uint64_t off = rd_u64(t + 8), len = rd_u64(t + 16);
         if (len < 8 || len > sl || off > sl - len)
-            ENC_CORRUPT("column %s: side entry %u overruns the side data", e->path, i);
+            ENC_CORRUPT("column %s: side entry %u overruns the side data", EPATH(e->path), i);
         if (kind == RAY_ENC_SIDE_VALUE_DICT)    { e->vdict_off = e->hdr.side_off + off; e->vdict_len = len; }
         else if (kind == RAY_ENC_SIDE_STR_DICT) { e->sdict_off = e->hdr.side_off + off; e->sdict_len = len; }
         else                                    { e->fsst_off = e->hdr.side_off + off; e->fsst_len = len; }
@@ -234,7 +276,7 @@ static ray_t* enc_parse_side_table(ray_enccol_t* e) {
 static ray_t* enc_parse_load(ray_enccol_t* e, uint32_t* saved_sym) {
     const uint8_t* b = e->base;
     uint64_t size = e->size;
-    if (size < RAY_ENC_DIR_OFF) ENC_CORRUPT("column %s: generation-2 file shorter than its headers", e->path);
+    if (size < RAY_ENC_DIR_OFF) ENC_CORRUPT("column %s: generation-2 file shorter than its headers", EPATH(e->path));
     ray_t h; memcpy(&h, b, 32);
     uint32_t rc; memcpy(&rc, b + offsetof(ray_t, rc), 4);
     *saved_sym = rc;
@@ -242,35 +284,35 @@ static ray_t* enc_parse_load(ray_enccol_t* e, uint32_t* saved_sym) {
     ray_enc_hdr_t* eh = &e->hdr;
     memcpy(eh, b + RAY_ENC_HDR_OFF, sizeof *eh);
     if (eh->header_version != RAY_ENC_HDR_VERSION)
-        return ray_error("version", "column %s: generation-2 header version %u", e->path, eh->header_version);
+        return ray_error("version", "column %s: generation-2 header version %u", EPATH(e->path), eh->header_version);
     if (eh->end_off != size)
-        ENC_CORRUPT("column %s: end offset %llu, file is %llu bytes (truncated?)", e->path,
+        ENC_CORRUPT("column %s: end offset %llu, file is %llu bytes (truncated?)", EPATH(e->path),
                     (unsigned long long)eh->end_off, (unsigned long long)size);
     /* the directory must fit: bound len before deriving the chunk count */
     if (h.len < 0 ||
         (uint64_t)h.len > ((size - RAY_ENC_DIR_OFF) / sizeof(ray_enc_dirent_t)) * (uint64_t)RAY_ENC_CHUNK)
-        ENC_CORRUPT("column %s: length %lld exceeds what the file holds", e->path, (long long)h.len);
+        ENC_CORRUPT("column %s: length %lld exceeds what the file holds", EPATH(e->path), (long long)h.len);
     e->n_chunks = ray_enc_nchunks(h.len);
     if ((uint64_t)e->n_chunks > (size - RAY_ENC_DIR_OFF) / sizeof(ray_enc_dirent_t))
-        ENC_CORRUPT("column %s: directory past the end of the file", e->path);
+        ENC_CORRUPT("column %s: directory past the end of the file", EPATH(e->path));
     e->null_count = 0;
     for (int64_t c = 0; c < e->n_chunks; c++) {
         ray_enc_dirent_t de;
         memcpy(&de, b + RAY_ENC_DIR_OFF + c * sizeof de, sizeof de);
         if ((de.offset & 7) || de.bytes < RAY_ENC_DESC_AREA || de.offset > size || de.bytes > size - de.offset)
-            ENC_CORRUPT("column %s: chunk %lld at %llu, %llu bytes, overruns the file", e->path, (long long)c,
+            ENC_CORRUPT("column %s: chunk %lld at %llu, %llu bytes, overruns the file", EPATH(e->path), (long long)c,
                         (unsigned long long)de.offset, (unsigned long long)de.bytes);
         e->null_count += de.null_count;
     }
     if (eh->side_off) {
         if (eh->side_len < 8 || eh->side_off > size || eh->side_len > size - eh->side_off)
-            ENC_CORRUPT("column %s: side data overruns the file", e->path);
+            ENC_CORRUPT("column %s: side data overruns the file", EPATH(e->path));
         ray_t* serr = enc_parse_side_table(e);
         if (serr) return serr;
     }
     /* the region opens with the 80-byte wire root (spec "Index region") */
     if (eh->index_off && (eh->index_off >= size || size - eh->index_off < 80))
-        ENC_CORRUPT("column %s: index region overruns the file", e->path);
+        ENC_CORRUPT("column %s: index region overruns the file", EPATH(e->path));
     return NULL;
 }
 
@@ -280,7 +322,7 @@ ray_t* ray_enccol_open(void* mapped, size_t size, const char* path,
      * little-endian layout. */
     if (!ray_enc_gen2_supported()) {
         ray_vm_unmap_file(mapped, size);
-        return ray_error("nyi", "column %s: generation 2 needs a little-endian host", path);
+        return ray_error("nyi", "column %s: generation 2 needs a little-endian host", EPATH(path));
     }
     ray_file_map_t* m = (ray_file_map_t*)ray_sys_alloc(sizeof(*m));
     if (!m) { ray_vm_unmap_file(mapped, size); return ray_error("oom", NULL); }
@@ -301,11 +343,11 @@ ray_t* ray_enccol_open(void* mapped, size_t size, const char* path,
     uint32_t saved = 0;
     /* Descriptors and packed bodies are read in place as 8-byte words: the
      * format keeps every offset 8-aligned, and a mapping starts on a page. */
-    ray_t* err = ((uintptr_t)mapped & 7) ? ray_error("nyi", "column %s: mapping not 8-aligned", e->path)
+    ray_t* err = ((uintptr_t)mapped & 7) ? ray_error("nyi", "column %s: mapping not 8-aligned", EPATH(e->path))
                                          : enc_parse_load(e, &saved);
     if (!err && e->n_chunks > 0 && e->type != RAY_GUID && e->type != RAY_STR) {
         e->touch_ok = ray_calloc_raw((size_t)e->n_chunks);
-        if (!e->touch_ok) err = ray_error("oom", "column %s: chunk flags", e->path);
+        if (!e->touch_ok) err = ray_error("oom", "column %s: chunk flags", EPATH(e->path));
     }
     if (!err && e->type == RAY_SYM) {
         if (dom) {
@@ -314,15 +356,15 @@ ray_t* ray_enccol_open(void* mapped, size_t size, const char* path,
             int64_t dcount = ray_sym_domain_count(dom);
             if (saved > 0 && (int64_t)saved > dcount)
                 err = ray_error("corrupt", "column %s: saved sym count %u exceeds symfile count %lld",
-                                e->path, saved, (long long)dcount);
+                                EPATH(e->path), saved, (long long)dcount);
             e->dom = dom; ray_sym_domain_retain(dom); e->dom_owned = true;
         } else if (require_dom) {
             err = ray_error("sym", "column %s: SYM data but no symfile resolved "
-                                   "(missing <dir>/.sym -- a file named \"sym\" is not read -- or explicit sym argument)", e->path);
+                                   "(missing <dir>/.sym -- a file named \"sym\" is not read -- or explicit sym argument)", EPATH(e->path));
         } else {
             /* runtime ids of another process: the live table must hold them */
             uint32_t cur = ray_sym_count();
-            if (saved > 0 && cur > 0 && cur < saved) err = ray_error("corrupt", "column %s: saved sym count %u exceeds %u", e->path, saved, cur);
+            if (saved > 0 && cur > 0 && cur < saved) err = ray_error("corrupt", "column %s: saved sym count %u exceeds %u", EPATH(e->path), saved, cur);
             e->dom = ray_sym_runtime_domain(); e->dom_owned = false;
         }
     }
@@ -392,14 +434,14 @@ static ray_t* enc_dict_load(void* ctx, ray_enc_snap_t* fail) {
     ray_enccol_t* e = ctx;
     ray_enc_kind_t k;
     (void)ray_enc_value_kind(e->type, e->attrs, &k);
-    if (enc_alloc_fails(e)) { ray_enc_snap_set(fail, "oom", "column %s: VALUE_DICT", e->path); return NULL; }
+    if (enc_alloc_fails(e)) { ray_enc_snap_set(fail, "oom", "column %s: VALUE_DICT", EPATH(e->path)); return NULL; }
     const uint8_t* d = e->base + e->vdict_off;
     uint32_t n; memcpy(&n, d, 4);
     const size_t esz = (size_t)k.T / 8;
     ray_t* vals = ray_vec_new(RAY_I64, n);
     if (!vals || RAY_IS_ERR(vals)) {
         ray_error_free(vals);  /* vec_new can return an owned error, not just NULL */
-        ray_enc_snap_set(fail, "oom", "column %s: VALUE_DICT", e->path);
+        ray_enc_snap_set(fail, "oom", "column %s: VALUE_DICT", EPATH(e->path));
         return NULL;
     }
     vals->len = n;
@@ -442,7 +484,7 @@ static ray_t* enc_sdict_build(const ray_enccol_t* e, const char* what, const uin
     ray_t* b = ray_vec_new(RAY_U8, blen);
     if (!b || RAY_IS_ERR(b)) {
         if (b) ray_error_free(b);
-        return ray_error("oom", "column %s: %s", e->path, what);
+        return ray_error("oom", "column %s: %s", EPATH(e->path), what);
     }
     b->len = blen;
     memset(ray_data(b), 0, (size_t)blen);
@@ -473,7 +515,7 @@ static int64_t enc_sdict_find(const ray_enc_sdict_t* d, const char* s, size_t le
 
 static ray_t* enc_sdict_load(void* ctx, ray_enc_snap_t* fail) {
     ray_enccol_t* e = ctx;
-    if (enc_alloc_fails(e)) { ray_enc_snap_set(fail, "oom", "column %s: STR_DICT", e->path); return NULL; }
+    if (enc_alloc_fails(e)) { ray_enc_snap_set(fail, "oom", "column %s: STR_DICT", EPATH(e->path)); return NULL; }
     const uint8_t* p = e->base + e->sdict_off;
     uint32_t n; memcpy(&n, p, 4);
     const uint64_t* offs = (const uint64_t*)(p + 8);  /* 8-aligned: 32-aligned entry in a mapping */
@@ -521,7 +563,7 @@ _Static_assert(sizeof(enc_idict_blob_t) % _Alignof(ray_enc_sdict_t) == 0, "the e
 
 static ray_t* enc_idict_load(void* ctx, ray_enc_snap_t* fail) {
     ray_enccol_t* e = ctx;
-    if (enc_alloc_fails(e)) { ray_enc_snap_set(fail, "oom", "column %s: DICT", e->path); return NULL; }
+    if (enc_alloc_fails(e)) { ray_enc_snap_set(fail, "oom", "column %s: DICT", EPATH(e->path)); return NULL; }
     ray_enc_dict_view_t v;
     ray_enc_dict_parse(e->base + e->hdr.index_off, &v);
     ray_t* blob = NULL;
@@ -575,9 +617,9 @@ ray_t* ray_enccol_idict_codes(ray_enccol_t* e, int64_t start, int64_t n, const i
     const ray_enc_idict_t* d;
     ray_t* err = ray_enccol_idict(e, &d);
     if (err) return err;
-    if (!d) return ray_error("type", "column %s: no DICT index", e ? e->path : "?");
+    if (!d) return ray_error("type", "column %s: no DICT index", e ? EPATH(e->path) : "?");
     if (start < 0 || n < 0 || start > d->len || n > d->len - start)
-        return ray_error("range", "column %s: DICT codes [%lld, +%lld) outside %lld rows", e->path,
+        return ray_error("range", "column %s: DICT codes [%lld, +%lld) outside %lld rows", EPATH(e->path),
                          (long long)start, (long long)n, (long long)d->len);
     *out = d->codes + start;
     return NULL;
@@ -590,11 +632,11 @@ static ray_t* enc_icodes_build(void* ctx, ray_enc_snap_t* fail) {
     const enc_idict_blob_t* d;
     ray_t* err = enc_idict_get(e, &d);
     if (err) { ray_enc_snap_take(fail, err); return NULL; }
-    if (!d) { ray_enc_snap_set(fail, "type", "column %s: no DICT index", e->path); return NULL; }
+    if (!d) { ray_enc_snap_set(fail, "type", "column %s: no DICT index", EPATH(e->path)); return NULL; }
     ray_t* v = enc_alloc_fails(e) ? NULL : ray_vec_new(RAY_I32, d->pub.len);
     if (!v || RAY_IS_ERR(v)) {
         if (v) ray_error_free(v);
-        ray_enc_snap_set(fail, "oom", "column %s: DICT codes", e->path);
+        ray_enc_snap_set(fail, "oom", "column %s: DICT codes", EPATH(e->path));
         return NULL;
     }
     v->len = d->pub.len;
@@ -618,13 +660,13 @@ ray_t* ray_enccol_idict_codes_vec(ray_enccol_t* e, ray_t** out) {
  * padded to 8, n symbols of 8 bytes (zero past their length). */
 static ray_t* enc_fsst_load(void* ctx, ray_enc_snap_t* fail) {
     ray_enccol_t* e = ctx;
-    if (enc_alloc_fails(e)) { ray_enc_snap_set(fail, "oom", "column %s: FSST_TABLE", e->path); return NULL; }
+    if (enc_alloc_fails(e)) { ray_enc_snap_set(fail, "oom", "column %s: FSST_TABLE", EPATH(e->path)); return NULL; }
     const uint8_t* p = e->base + e->fsst_off;
     const uint8_t n = p[0];
     ray_t* blob = ray_vec_new(RAY_U8, (int64_t)sizeof(ray_fsst_table_t));
     if (!blob || RAY_IS_ERR(blob)) {
         if (blob) ray_error_free(blob);
-        ray_enc_snap_set(fail, "oom", "column %s: FSST_TABLE", e->path);
+        ray_enc_snap_set(fail, "oom", "column %s: FSST_TABLE", EPATH(e->path));
         return NULL;
     }
     blob->len = (int64_t)sizeof(ray_fsst_table_t);
@@ -727,6 +769,11 @@ static void dec_guid(const ray_enc_desc_t* d, int vlen, const uint8_t* p, void* 
  * the codes in the same order, so they count the same bytes); at
  * materialization the dictionary region's offset of each code, whose
  * entries add no bytes to the vector's (Task 4). */
+/* Test hook: FSST cells whose expanded length was measured on its own
+ * (ray_fsst_expanded_len), counted a vector at a time. */
+static _Atomic(uint64_t) g_fsst_measured;
+uint64_t ray_enccol_test_fsst_measured(void) { return atomic_load(&g_fsst_measured); }
+
 static ray_t* dec_str(ray_enccol_t* e, const ray_enc_desc_t* d, int vlen,
                       const uint8_t* p, uint64_t avail, void* out, char* pool_out,
                       uint64_t pool_base, uint64_t* pooled_out, const uint32_t* dict_pool_off) {
@@ -772,23 +819,60 @@ static ray_t* dec_str(ray_enccol_t* e, const ray_enc_desc_t* d, int vlen,
         const ray_fsst_table_t* t;
         ray_t* err = enc_fsst(e, &t);
         if (err) return err;
-        uint64_t clen[RAY_ENC_VEC], xlen[RAY_ENC_VEC]; const uint8_t* cb;
-        ray_enc_fsst_parse(p, (size_t)avail, vlen, t, clen, xlen, &cb);
-        for (int i = 0; i < vlen; i++) if (xlen[i] > RAY_STR_INLINE_MAX) pooled += xlen[i];
-        uint64_t at = 0, run = 0;
-        for (int i = 0; out && i < vlen; i++) {
-            memset(&o[i], 0, sizeof o[i]);
-            o[i].len = (uint32_t)xlen[i];
-            if (xlen[i] <= RAY_STR_INLINE_MAX) {
-                (void)ray_fsst_decode(t, cb + at, (uint32_t)clen[i], (uint8_t*)o[i].data);
-            } else {
-                uint8_t* dst = (uint8_t*)pool_out + pool_base + run;
-                (void)ray_fsst_decode(t, cb + at, (uint32_t)clen[i], dst);
-                memcpy(o[i].prefix, dst, 4);
-                o[i].pool_off = (uint32_t)(pool_base + run);
-                run += xlen[i];
+        uint64_t clen[RAY_ENC_VEC]; const uint8_t* cb;
+        if (!out) {
+            /* sizing: each cell's expanded length, measured once */
+            uint64_t xlen[RAY_ENC_VEC];
+            ray_enc_fsst_parse(p, (size_t)avail, vlen, t, clen, xlen, &cb);
+            for (int i = 0; i < vlen; i++) if (xlen[i] > RAY_STR_INLINE_MAX) pooled += xlen[i];
+            atomic_fetch_add_explicit(&g_fsst_measured, (uint64_t)vlen, memory_order_relaxed);
+        } else {
+            /* decoding: a cell expands once, into a buffer that holds any
+             * cell of the vector (a code expands to at most 8 bytes, and the
+             * fast decode writes 8 past the end): on the stack, or from the
+             * heap for a vector with a longer cell; its length is then known,
+             * so it goes inline or to the pool.  Only when that buffer cannot
+             * be had is a cell measured first and expanded in place. */
+            enum { FSST_TMP = 4096 };
+            uint8_t stack[FSST_TMP];
+            cb = ray_enc_fsst_lengths(p, (size_t)avail, vlen, clen);
+            uint64_t maxcl = 0;
+            for (int i = 0; i < vlen; i++) if (clen[i] > maxcl) maxcl = clen[i];
+            uint8_t* tmp = stack;
+            uint64_t room = FSST_TMP;
+            if (maxcl * 8 + 8 > FSST_TMP) {
+                uint8_t* h = (uint8_t*)ray_alloc_raw((size_t)(maxcl * 8 + 8));
+                if (h) { tmp = h; room = maxcl * 8 + 8; }
             }
-            at += clen[i];
+            uint64_t at = 0, measured = 0;
+            for (int i = 0; i < vlen; i++) {
+                memset(&o[i], 0, sizeof o[i]);
+                const uint32_t cl = (uint32_t)clen[i];
+                uint64_t xl;
+                const uint8_t* src = NULL;
+                if ((uint64_t)cl * 8 + 8 <= room) {
+                    xl = (uint64_t)ray_fsst_decode_fast(t, cb + at, cl, tmp);
+                    src = tmp;
+                } else {
+                    xl = (uint64_t)ray_fsst_expanded_len(t, cb + at, cl);
+                    measured++;
+                }
+                o[i].len = (uint32_t)xl;
+                if (xl <= RAY_STR_INLINE_MAX) {
+                    if (src) memcpy(o[i].data, src, xl);
+                    else (void)ray_fsst_decode(t, cb + at, cl, (uint8_t*)o[i].data);
+                } else {
+                    uint8_t* dst = (uint8_t*)pool_out + pool_base + pooled;
+                    if (src) memcpy(dst, src, xl);
+                    else (void)ray_fsst_decode(t, cb + at, cl, dst);
+                    memcpy(o[i].prefix, dst, 4);
+                    o[i].pool_off = (uint32_t)(pool_base + pooled);
+                    pooled += xl;
+                }
+                at += cl;
+            }
+            if (tmp != stack) ray_free_raw(tmp);
+            if (measured) atomic_fetch_add_explicit(&g_fsst_measured, measured, memory_order_relaxed);
         }
     } else if (d->encoding == RAY_ENC_CONST) {
         uint32_t len; memcpy(&len, p, 4);
@@ -1299,7 +1383,7 @@ static ray_t* decode_vec(ray_enccol_t* e, int64_t c, int j, const ray_enc_desc_t
     *produced = 0;
     if ((e->type == RAY_F32 || e->type == RAY_F64) &&
         d->encoding == RAY_ENC_ALP && !ray_enc_fp_env_ok())
-        return ray_error("fpenv", "column %s: " RAY_ENC_FPENV_MSG, e->path);
+        return ray_error("fpenv", "column %s: " RAY_ENC_FPENV_MSG, EPATH(e->path));
     int64_t rows = chunk_rows(e, c);
     int vlen = (int)(rows - (int64_t)j * RAY_ENC_VEC < RAY_ENC_VEC ? rows - (int64_t)j * RAY_ENC_VEC : RAY_ENC_VEC);
     const uint8_t* body = NULL; uint64_t avail = 0; const uint8_t* bm = NULL;
@@ -1432,7 +1516,90 @@ int ray_enccol_point_i64(ray_enccol_t* e, int64_t row, int64_t* out, ray_t** err
     ray_enc_dirent_t de; dirent_at(e, c, &de);
     const int64_t rows = chunk_rows(e, c);
     const int vlen = (int)(rows - (int64_t)j * RAY_ENC_VEC < RAY_ENC_VEC ? rows - (int64_t)j * RAY_ENC_VEC : RAY_ENC_VEC);
+    /* A RAW vector's row in place: through the cursor, the vector's view
+     * (ray_enccol_raw_view) first reads its chunk's RAW payloads whole, a
+     * chunk per sampled row of a cold column */
+    const size_t esz = (size_t)k.T / 8;
+    if (d->encoding == RAY_ENC_RAW && !d->n_nulls && !(d->flags & RAY_ENC_DESC_TRAILER) &&
+        esz == ray_enccol_esz(e) && (uint64_t)(i + 1) * esz <= d->payload_bytes) {
+        uint64_t x = 0;
+        memcpy(&x, e->base + de.offset + d->payload_off + (size_t)i * esz, esz);   /* little-endian */
+        *out = ray_enc_logical(x, k);
+        return 1;
+    }
     return point_read(e, d, e->base + de.offset + d->payload_off, d->payload_bytes, vlen, i, k, out, err);
+}
+
+/* Row r's descriptor and vector body are in memory. */
+static bool enc_point_resident(const ray_enccol_t* e, int64_t r) {
+    if (r < 0 || r >= e->len) return true;
+    ray_enc_dirent_t de;
+    dirent_at(e, r / RAY_ENC_CHUNK, &de);
+    const ray_enc_desc_t* d = &ray_enccol_descs(e, r / RAY_ENC_CHUNK)[r % RAY_ENC_CHUNK / RAY_ENC_VEC];
+    return ray_vm_resident(d, sizeof *d) &&
+           ray_vm_resident(e->base + de.offset + d->payload_off, (size_t)d->payload_bytes);
+}
+
+/* The pages point reads of rows[q] - base, q in [0, n), touch, asked for
+ * ahead in two rounds: every chunk's descriptors, then each row's vector
+ * body, which its descriptor locates.  Read as they are met, the strided
+ * rows of a sampler each waited on their own page fault (on a network
+ * disk ~8 ms each, a second per thousand rows); asked for together, each
+ * round waits about once.  A warm column costs three probes: the first,
+ * middle and last rows (the first chunks alone are often in already, read
+ * by an earlier probe of the column).  Each range is widened to its
+ * ENC_WANT_WIN window of the file and touching windows go out as one: the
+ * window a page fault reads around anyway, so the bytes match the faults',
+ * while exact ranges sent each sparse sample's few pages as a request of
+ * their own (a two-key share sample sent 4.6x the query's requests). */
+#define ENC_WANT_WIN ((uint64_t)128 << 10)
+
+typedef struct { const ray_enccol_t* e; uint64_t lo, hi; } enc_want_t;
+
+static void enc_want_flush(enc_want_t* w) {
+    if (w->hi > w->lo) ray_vm_advise_willneed((void*)(w->e->base + w->lo), (size_t)(w->hi - w->lo));
+    w->lo = w->hi = 0;
+}
+
+/* File bytes [off, off + n) wanted, rounded out to windows. */
+static void enc_want(enc_want_t* w, uint64_t off, uint64_t n) {
+    if (!n) return;                     /* a payload-free vector reads nothing */
+    uint64_t a = off & ~(ENC_WANT_WIN - 1), b = (off + n + ENC_WANT_WIN - 1) & ~(ENC_WANT_WIN - 1);
+    if (b > w->e->size) b = w->e->size;
+    if (w->hi > w->lo && a <= w->hi && b >= w->lo) {
+        if (a < w->lo) w->lo = a;
+        if (b > w->hi) w->hi = b;
+        return;
+    }
+    enc_want_flush(w);
+    w->lo = a; w->hi = b;
+}
+
+void ray_enccol_want_points(const ray_enccol_t* e, const int64_t* rows, int64_t n, int64_t base) {
+    if (n <= 0 || e->kind != RAY_ENCCOL_SINGLE || e->synthetic || !ray_pool_scan_on()) return;
+    if (enc_point_resident(e, rows[0] - base) && enc_point_resident(e, rows[n / 2] - base) &&
+        enc_point_resident(e, rows[n - 1] - base)) return;
+    ray_enc_dirent_t de;
+    enc_want_t w = { e, 0, 0 };
+    for (int64_t q = 0, last = -1; q < n; q++) {
+        int64_t r = rows[q] - base;
+        int64_t c = r / RAY_ENC_CHUNK;
+        if (r < 0 || r >= e->len || c == last) continue;
+        last = c;
+        dirent_at(e, c, &de);
+        int64_t nv = (chunk_rows(e, c) + RAY_ENC_VEC - 1) / RAY_ENC_VEC;
+        enc_want(&w, de.offset, (uint64_t)nv * sizeof(ray_enc_desc_t));
+    }
+    enc_want_flush(&w);
+    for (int64_t q = 0; q < n; q++) {
+        int64_t r = rows[q] - base;
+        if (r < 0 || r >= e->len) continue;
+        int64_t c = r / RAY_ENC_CHUNK;
+        const ray_enc_desc_t* d = &ray_enccol_descs(e, c)[r % RAY_ENC_CHUNK / RAY_ENC_VEC];
+        dirent_at(e, c, &de);
+        enc_want(&w, de.offset + d->payload_off, d->payload_bytes);
+    }
+    enc_want_flush(&w);
 }
 
 /* ---- Batched point reads: the rows of one vector, its body read once ----
@@ -1948,7 +2115,7 @@ ray_t* ray_enccol_desc_pool_bytes(ray_enccol_t* e, int64_t c, int j, const ray_e
 }
 
 ray_t* ray_enccol_decode_vec(ray_enccol_t* e, int64_t vec, void* out, char* pool_out, uint64_t pool_base) {
-    if (vec < 0 || vec >= ray_enc_nvecs(e->len)) return ray_error("range", "column %s: vector %lld", e->path, (long long)vec);
+    if (vec < 0 || vec >= ray_enc_nvecs(e->len)) return ray_error("range", "column %s: vector %lld", EPATH(e->path), (long long)vec);
     int64_t c = vec / RAY_ENC_VECS_PER_CHUNK;
     int j = (int)(vec % RAY_ENC_VECS_PER_CHUNK);
     uint64_t nb;
@@ -1959,10 +2126,110 @@ ray_t* ray_enccol_decode_vec(ray_enccol_t* e, int64_t vec, void* out, char* pool
 
 ray_t* ray_enccol_vec_pool_bytes(ray_enccol_t* e, int64_t vec, uint64_t* out) {
     *out = 0;
-    if (vec < 0 || vec >= ray_enc_nvecs(e->len)) return ray_error("range", "column %s: vector %lld", e->path, (long long)vec);
+    if (vec < 0 || vec >= ray_enc_nvecs(e->len)) return ray_error("range", "column %s: vector %lld", EPATH(e->path), (long long)vec);
     int64_t c = vec / RAY_ENC_VECS_PER_CHUNK;
     int j = (int)(vec % RAY_ENC_VECS_PER_CHUNK);
     return ray_enccol_desc_pool_bytes(e, c, j, &ray_enccol_descs(e, c)[j], out);
+}
+
+/* One cell of the STR column `e`, read where the file says it is, under the
+ * same trust as dec_str (files this engine wrote are trusted): an FSST
+ * vector's compressed lengths and the one slice, a STR_DICT vector's codes
+ * and the one entry, a RAW vector's cell (and the pooled lengths before it),
+ * a CONST vector's value.  The vector is never decoded whole.  *p and *len
+ * are the cell's bytes, where the file has them or, for an FSST cell,
+ * decoded into b.
+ * `want` >= 0 says the caller only cares for a cell of that length: an FSST
+ * or a RAW cell of another length then comes back undecoded, *p NULL and
+ * *len its length; a dictionary entry or a constant comes back as it is,
+ * for the caller to compare lengths.
+ * Checked: the row against the column's length and against its vector's
+ * length (a `range` error); a STR_DICT or FSST table that fails to load is
+ * the loader's error.  The file's offsets and lengths are not checked
+ * against the mapping. */
+static ray_t* enc_str_cell(ray_enccol_t* e, int64_t row, int64_t want, ray_enc_cellbuf_t* b,
+                           const char** p, uint32_t* len) {
+    *p = NULL; *len = 0;
+    if (e->type != RAY_STR || row < 0 || row >= e->len)
+        return ray_error("range", "column %s: row %lld", EPATH(e->path), (long long)row);
+    const int64_t vec = row / RAY_ENC_VEC;
+    const int i = (int)(row % RAY_ENC_VEC);
+    const int64_t c = vec / RAY_ENC_VECS_PER_CHUNK;
+    const int j = (int)(vec % RAY_ENC_VECS_PER_CHUNK);
+    const ray_enc_desc_t* d = &ray_enccol_descs(e, c)[j];
+    const int64_t rows = chunk_rows(e, c);
+    const int vlen = (int)(rows - (int64_t)j * RAY_ENC_VEC < RAY_ENC_VEC ? rows - (int64_t)j * RAY_ENC_VEC : RAY_ENC_VEC);
+    if (i >= vlen) return ray_error("range", "column %s: row %lld", EPATH(e->path), (long long)row);
+    const uint8_t* body = NULL; uint64_t avail = 0; const uint8_t* bm = NULL;
+    payload_parts(e, c, d, &body, &avail, &bm);
+    if (bm && ((bm[i >> 3] >> (i & 7)) & 1)) { *p = ""; return NULL; }   /* a null: the empty string, as decoded */
+    if (d->encoding == RAY_ENC_STR_DICT) {
+        const ray_enc_sdict_t* sd;
+        ray_t* err = ray_enccol_strdict(e, &sd);
+        if (err) return err;
+        uint64_t codes[RAY_ENC_VEC];
+        ray_enc_strdict_read(body, (size_t)avail, vlen, codes);
+        ray_enc_sdict_entry(sd, (uint32_t)codes[i], p, len);
+        if (!*p) *p = "";
+        return NULL;
+    }
+    if (d->encoding == RAY_ENC_FSST) {
+        const ray_fsst_table_t* t;
+        ray_t* err = enc_fsst(e, &t);
+        if (err) return err;
+        uint64_t clen[RAY_ENC_VEC];
+        const uint8_t* cb = ray_enc_fsst_lengths(body, (size_t)avail, vlen, clen);
+        uint64_t at = 0;
+        for (int k = 0; k < i; k++) at += clen[k];
+        uint64_t l = (uint64_t)ray_fsst_expanded_len(t, cb + at, (uint32_t)clen[i]);
+        *len = (uint32_t)l;
+        if (want >= 0 && l != (uint64_t)want) return NULL;
+        if (l == 0) { *p = ""; return NULL; }
+        if (l + 8 > b->cap) {                             /* the decoder writes whole words */
+            uint8_t* nb = (uint8_t*)ray_alloc_raw((size_t)l + 8);
+            if (!nb) return ray_error("oom", NULL);
+            if (b->heap) ray_free_raw(b->p);
+            b->p = nb; b->cap = (size_t)l + 8; b->heap = true;
+        }
+        (void)ray_fsst_decode(t, cb + at, (uint32_t)clen[i], b->p);
+        *p = (const char*)b->p;
+        return NULL;
+    }
+    if (d->encoding == RAY_ENC_CONST) {
+        memcpy(len, body, 4);
+        *p = (const char*)body + 8;
+        return NULL;
+    }
+    /* RAW: 16-byte cells, then the pooled bytes in row order */
+    const uint8_t* w = body + (size_t)i * 16;
+    memcpy(len, w, 4);
+    if (want >= 0 && *len != (uint64_t)want) return NULL;
+    if (*len <= RAY_STR_INLINE_MAX) { *p = (const char*)w + 4; return NULL; }
+    uint64_t run = 0;
+    for (int k = 0; k < i; k++) {
+        uint32_t kl; memcpy(&kl, body + (size_t)k * 16, 4);
+        if (kl > RAY_STR_INLINE_MAX) run += kl;
+    }
+    *p = (const char*)body + (uint64_t)vlen * 16 + 8 + run;
+    return NULL;
+}
+
+ray_t* ray_enccol_str_cell(ray_enccol_t* e, int64_t row, ray_enc_cellbuf_t* b, const char** p, uint32_t* len) {
+    return enc_str_cell(e, row, -1, b, p, len);
+}
+
+/* Does row `row` of the STR column `e` hold the bytes s[0..l)?  The cell is
+ * read by enc_str_cell, an FSST cell's decoded length compared before it is
+ * decoded. */
+ray_t* ray_enccol_str_cell_eq(ray_enccol_t* e, int64_t row, const char* s, size_t l, bool* eq) {
+    *eq = false;
+    uint8_t stack[256];
+    ray_enc_cellbuf_t b = { .p = stack, .cap = sizeof stack, .heap = false };
+    const char* p; uint32_t len;
+    ray_t* err = enc_str_cell(e, row, (int64_t)l, &b, &p, &len);
+    if (!err) *eq = p && len == l && (l == 0 || memcmp(p, s, l) == 0);
+    if (b.heap) ray_free_raw(b.p);
+    return err;
 }
 
 /* ---- Single-column materialization (spec "Materialized equivalence") ---- */
@@ -1982,6 +2249,8 @@ typedef struct {
 
 static _Atomic(int64_t) g_interrupt_after;     /* test hook, see enccol.h */
 void ray_enccol_test_interrupt_after(int64_t nth) { atomic_store(&g_interrupt_after, nth); }
+static _Atomic(bool) g_hold_decode;            /* test hook, see enccol.h */
+void ray_enccol_test_hold_decode(bool on) { atomic_store(&g_hold_decode, on); }
 
 /* One task per chunk.  Every failure, cancellation included, goes into the
  * task's own fixed-size result from this thread's state; the coordinator
@@ -1997,8 +2266,9 @@ static void enc_mat_chunk(void* raw, uint32_t wid, int64_t start, int64_t end) {
          * reported (lowest) failure: stop decoding them.  Lower chunks
          * still run, so the result stays deterministic. */
         if (c > atomic_load_explicit(&x->lowest_failed, memory_order_relaxed)) continue;
+        while (atomic_load_explicit(&g_hold_decode, memory_order_acquire)) ray_enc_yield();
         if (ray_interrupted()) {
-            ray_enc_snap_set(&r->snap, "cancel", "column %s: interrupted", e->path);
+            ray_enc_snap_set(&r->snap, "cancel", "column %s: interrupted", EPATH(e->path));
             r->failed = true;
             continue;
         }
@@ -2051,22 +2321,67 @@ static void enc_mat_chunk(void* raw, uint32_t wid, int64_t start, int64_t end) {
  * dictionary's entries over 12 bytes once, in code order (sd, the STR_DICT
  * entry, or NULL), then every RAW / CONST / FSST vector's pooled bytes in
  * row order; STR_DICT vectors share the dictionary region and add none.
- * chunk_pool[c] is where chunk c's pooled bytes start. */
-static ray_t* enc_str_prepass(ray_enccol_t* e, uint64_t* chunk_pool, const ray_enc_sdict_t* sd) {
-    uint64_t total = sd ? sd->pooled : 0;                 /* rule 1: the dictionary region first */
-    for (int64_t c = 0; c < e->n_chunks; c++) {
+ * chunk_pool[c] is where chunk c's pooled bytes start.  Each chunk's bytes
+ * are sized on its own (an FSST vector expands every cell once to measure
+ * it), one pool task per chunk, and the bases are their prefix sum; a
+ * failure reports the lowest failing chunk's error, as the decode does. */
+typedef struct {
+    ray_enccol_t*   e;
+    uint64_t*       bytes;          /* each chunk's pooled bytes */
+    enc_task_res_t* res;
+} enc_prepass_ctx_t;
+
+static void enc_str_prepass_chunk(void* raw, uint32_t wid, int64_t start, int64_t end) {
+    (void)wid;
+    enc_prepass_ctx_t* x = raw;
+    ray_enccol_t* e = x->e;
+    for (int64_t c = start; c < end; c++) {
         const ray_enc_desc_t* descs = ray_enccol_descs(e, c);
-        chunk_pool[c] = total;
         int nv = (int)((chunk_rows(e, c) + RAY_ENC_VEC - 1) / RAY_ENC_VEC);
-        for (int j = 0; j < nv; j++) {
+        uint64_t total = 0;
+        ray_t* err = NULL;
+        for (int j = 0; !err && j < nv; j++) {
             if (descs[j].encoding == RAY_ENC_STR_DICT) continue;   /* rows in the dictionary region */
-            uint64_t pb;
-            ray_t* err = ray_enccol_desc_pool_bytes(e, c, j, &descs[j], &pb);
-            if (err) return err;
+            uint64_t pb = 0;
+            err = ray_enccol_desc_pool_bytes(e, c, j, &descs[j], &pb);
             total += pb;
         }
+        x->bytes[c] = total;
+        if (err) { ray_enc_snap_take(&x->res[c].snap, err); x->res[c].failed = true; }
+        else x->res[c].done = true;
     }
-    return NULL;
+}
+
+static ray_t* enc_str_prepass(ray_enccol_t* e, uint64_t* chunk_pool, const ray_enc_sdict_t* sd) {
+    uint64_t* bytes = enc_alloc_fails(e) ? NULL : ray_alloc_raw((size_t)(e->n_chunks + 1) * sizeof(uint64_t));
+    enc_task_res_t* res = enc_alloc_fails(e) ? NULL : ray_calloc_raw((size_t)(e->n_chunks + 1) * sizeof *res);
+    if (!bytes || !res) {
+        ray_free_raw(bytes); ray_free_raw(res);
+        return ray_error("oom", "column %s: materialize", EPATH(e->path));
+    }
+    if (e->n_chunks > (int64_t)UINT32_MAX) {
+        ray_free_raw(bytes); ray_free_raw(res);
+        return ray_error("range", "column %s: too many chunks", EPATH(e->path));
+    }
+    enc_prepass_ctx_t x = { .e = e, .bytes = bytes, .res = res };
+    ray_pool_t* tp = ray_pool_get();
+    if (e->n_chunks >= 2 && ray_pool_par_dispatch_ok(tp, e->n_chunks, 2))
+        ray_pool_dispatch_n(tp, enc_str_prepass_chunk, &x, (uint32_t)e->n_chunks);
+    else
+        enc_str_prepass_chunk(&x, 0, 0, e->n_chunks);
+    ray_t* err = NULL;
+    uint64_t total = sd ? sd->pooled : 0;                 /* rule 1: the dictionary region first */
+    for (int64_t c = 0; c < e->n_chunks; c++) {
+        if (res[c].failed || !res[c].done) {
+            err = res[c].failed ? ray_enc_snap_error(&res[c].snap)
+                                : ray_error("cancel", "column %s: interrupted", EPATH(e->path));
+            break;
+        }
+        chunk_pool[c] = total;
+        total += bytes[c];
+    }
+    ray_free_raw(bytes); ray_free_raw(res);
+    return err;
 }
 
 static _Atomic(bool) g_fail_index_parse;
@@ -2078,7 +2393,7 @@ static double dbl_of(int64_t b) { double d; memcpy(&d, &b, 8); return d; }
  * 0/0 when no value (zone_scan_int / zone_scan_float, src/ops/idxop.c). */
 static ray_t* enc_synth_zone(ray_enccol_t* e) {
     ray_t* root = enc_alloc_fails(e) ? NULL : ray_index_new_root(RAY_IDX_ZONE, e->type, e->len);
-    if (!root || RAY_IS_ERR(root)) return root ? root : ray_error("oom", "column %s: zone", e->path);
+    if (!root || RAY_IS_ERR(root)) return root ? root : ray_error("oom", "column %s: zone", EPATH(e->path));
     ray_index_t* ix = ray_index_payload(root);
     bool fl = enc_type_float(e->type), have = false;
     int64_t mn = 0, mx = 0;
@@ -2104,7 +2419,7 @@ static ray_t* enc_synth_zone(ray_enccol_t* e) {
  * (readers accept a NULL aggs). */
 static ray_t* enc_synth_chunk_zone(ray_enccol_t* e) {
     ray_t* root = enc_alloc_fails(e) ? NULL : ray_index_new_root(RAY_IDX_CHUNK_ZONE, e->type, e->len);
-    if (!root || RAY_IS_ERR(root)) return root ? root : ray_error("oom", "column %s: chunk zone", e->path);
+    if (!root || RAY_IS_ERR(root)) return root ? root : ray_error("oom", "column %s: chunk zone", EPATH(e->path));
     ray_index_t* ix = ray_index_payload(root);
     uint32_t nc = (uint32_t)e->n_chunks;
     bool fl = enc_type_float(e->type);
@@ -2124,7 +2439,7 @@ static ray_t* enc_synth_chunk_zone(ray_enccol_t* e) {
     if (!ix->u.chunk_zone.mins || !ix->u.chunk_zone.maxs || !ix->u.chunk_zone.null_bits ||
         (sums && !ix->u.chunk_zone.aggs) || enc_alloc_fails(e)) {
         ray_release(root);
-        return ray_error("oom", "column %s: chunk zone", e->path);
+        return ray_error("oom", "column %s: chunk zone", EPATH(e->path));
     }
     mins->len = maxs->len = nc;
     nb->len = (nc + 7) / 8;
@@ -2174,7 +2489,7 @@ static ray_t* enc_attach_index(ray_enccol_t* e, ray_t** vp) {
     } else if (kind == RAY_IDX_HASH || kind == RAY_IDX_SORT || kind == RAY_IDX_BLOOM || kind == RAY_IDX_PART) {
         /* the nth counter's step (fail_path already failed at "materialize") */
         if (enc_alloc_fails(e) || atomic_load(&g_fail_index_parse))
-            return ray_error("oom", "column %s: index parse", e->path);
+            return ray_error("oom", "column %s: index parse", EPATH(e->path));
         ray_enc_idx_view_t iv;
         ray_enc_index_view(e->base + e->hdr.index_off, e->hdr.end_off - e->hdr.index_off,
                            kind, e->type, e->attrs, e->len, &iv);
@@ -2183,15 +2498,15 @@ static ray_t* enc_attach_index(ray_enccol_t* e, ray_t** vp) {
             /* the parse names no path: keep its code, add the column's */
             char code[8], msg[200];
             snprintf(code, sizeof code, "%s", ray_err_code(perr) ? ray_err_code(perr) : "error");
-            const char* m = ray_error_msg();
+            const char* m = ray_err_msg(perr);
             snprintf(msg, sizeof msg, "%s", m ? m : "index parse");
             ray_error_free(perr);
-            return ray_error(code, "column %s: %s", e->path, msg);
+            return ray_error(code, "column %s: %s", EPATH(e->path), msg);
         }
     } else if (kind == RAY_IDX_DICT) {
         /* spec "Materialization" step 2 (P6b): both tiers, then a heap root */
         if (enc_alloc_fails(e) || atomic_load(&g_fail_index_parse))
-            return ray_error("oom", "column %s: index parse", e->path);
+            return ray_error("oom", "column %s: index parse", EPATH(e->path));
         const ray_enc_idict_t* d;
         ray_t* cv = NULL;
         ray_t* err = ray_enccol_idict(e, &d);
@@ -2202,7 +2517,7 @@ static ray_t* enc_attach_index(ray_enccol_t* e, ray_t** vp) {
         if (!root || RAY_IS_ERR(root)) {
             if (fo && !RAY_IS_ERR(fo)) ray_release(fo); else if (fo) ray_error_free(fo);
             if (root) ray_error_free(root);
-            return ray_error("oom", "column %s: DICT index", e->path);
+            return ray_error("oom", "column %s: DICT index", EPATH(e->path));
         }
         fo->len = d->n_distinct;
         memcpy(ray_data(fo), d->first_occ, (size_t)d->n_distinct * 4);
@@ -2213,7 +2528,7 @@ static ray_t* enc_attach_index(ray_enccol_t* e, ray_t** vp) {
     if (unique) {
         if (!root) {
             root = enc_alloc_fails(e) ? NULL : ray_index_new_root(RAY_IDX_NONE, e->type, e->len);
-            if (!root || RAY_IS_ERR(root)) return root ? root : ray_error("oom", "column %s: unique marker", e->path);
+            if (!root || RAY_IS_ERR(root)) return root ? root : ray_error("oom", "column %s: unique marker", EPATH(e->path));
         }
         ray_index_payload(root)->markers |= RAY_MARK_UNIQUE;
     }
@@ -2230,12 +2545,12 @@ uint64_t ray_enccol_test_str_pool_allocs(void) { return atomic_load(&g_str_pool_
 
 static ray_t* enc_materialize_single(void* ctx, ray_enc_snap_t* fail) {
     ray_enccol_t* e = ctx;
-    if (ray_interrupted()) { ray_enc_snap_set(fail, "cancel", "column %s: interrupted", e->path); return NULL; }
-    if (enc_alloc_fails(e)) { ray_enc_snap_set(fail, "oom", "column %s: materialize", e->path); return NULL; }
+    if (ray_interrupted()) { ray_enc_snap_set(fail, "cancel", "column %s: interrupted", EPATH(e->path)); return NULL; }
+    if (enc_alloc_fails(e)) { ray_enc_snap_set(fail, "oom", "column %s: materialize", EPATH(e->path)); return NULL; }
     ray_t* vec = e->type == RAY_SYM ? ray_sym_vec_new(e->attrs & RAY_SYM_W_MASK, e->len)
                                     : ray_vec_new(e->type, e->len);
     if (!vec || RAY_IS_ERR(vec)) {
-        if (vec) ray_enc_snap_take(fail, vec); else ray_enc_snap_set(fail, "oom", "column %s: materialize", e->path);
+        if (vec) ray_enc_snap_take(fail, vec); else ray_enc_snap_set(fail, "oom", "column %s: materialize", EPATH(e->path));
         return NULL;
     }
     vec->len = e->len;
@@ -2247,11 +2562,11 @@ static ray_t* enc_materialize_single(void* ctx, ray_enc_snap_t* fail) {
         const ray_enc_sdict_t* sd = NULL;                /* the dictionary first: the pool starts with it */
         if ((err = ray_enccol_strdict(e, &sd)) != NULL) goto fail;
         chunk_pool = enc_alloc_fails(e) ? NULL : ray_alloc_raw((size_t)(e->n_chunks + 1) * sizeof(uint64_t));
-        if (!chunk_pool) { err = ray_error("oom", "column %s: materialize", e->path); goto fail; }
+        if (!chunk_pool) { err = ray_error("oom", "column %s: materialize", EPATH(e->path)); goto fail; }
         if ((err = enc_str_prepass(e, chunk_pool, sd)) != NULL) goto fail;
         if (e->hdr.str_pool_bytes > 0) {
             ray_t* pool = enc_alloc_fails(e) ? NULL : ray_alloc((size_t)e->hdr.str_pool_bytes);
-            if (!pool || RAY_IS_ERR(pool)) { err = pool ? pool : ray_error("oom", "column %s: pool", e->path); goto fail; }
+            if (!pool || RAY_IS_ERR(pool)) { err = pool ? pool : ray_error("oom", "column %s: pool", EPATH(e->path)); goto fail; }
             pool->type = RAY_U8;
             pool->len  = (int64_t)e->hdr.str_pool_bytes;
             vec->str_pool = pool;
@@ -2262,7 +2577,7 @@ static ray_t* enc_materialize_single(void* ctx, ray_enc_snap_t* fail) {
              * order, at the pool's start (the prepass counted sd->pooled
              * of it, so a pool exists when any entry is pooled) */
             dict_pool_off = enc_alloc_fails(e) ? NULL : ray_alloc_raw((size_t)sd->n * sizeof(uint32_t));
-            if (!dict_pool_off) { err = ray_error("oom", "column %s: materialize", e->path); goto fail; }
+            if (!dict_pool_off) { err = ray_error("oom", "column %s: materialize", EPATH(e->path)); goto fail; }
             char* pb = vec->str_pool ? (char*)ray_data(vec->str_pool) : NULL;
             uint64_t at = 0;
             for (uint32_t k = 0; k < sd->n; k++) {
@@ -2276,7 +2591,7 @@ static ray_t* enc_materialize_single(void* ctx, ray_enc_snap_t* fail) {
         }
     }
     res = enc_alloc_fails(e) ? NULL : ray_calloc_raw((size_t)(e->n_chunks + 1) * sizeof *res);
-    if (!res) { err = ray_error("oom", "column %s: materialize", e->path); goto fail; }
+    if (!res) { err = ray_error("oom", "column %s: materialize", EPATH(e->path)); goto fail; }
     enc_mat_ctx_t x = {
         .e = e, .out = (uint8_t*)ray_data(vec),
         .pool = vec->str_pool ? (char*)ray_data(vec->str_pool) : NULL,
@@ -2284,7 +2599,7 @@ static ray_t* enc_materialize_single(void* ctx, ray_enc_snap_t* fail) {
         .res = res,
     };
     atomic_init(&x.lowest_failed, INT64_MAX);
-    if (e->n_chunks > (int64_t)UINT32_MAX) { err = ray_error("range", "column %s: too many chunks", e->path); goto fail; }
+    if (e->n_chunks > (int64_t)UINT32_MAX) { err = ray_error("range", "column %s: too many chunks", EPATH(e->path)); goto fail; }
     ray_pool_t* tp = ray_pool_get();
     if (e->n_chunks >= 2 && ray_pool_par_dispatch_ok(tp, e->n_chunks, 2))
         ray_pool_dispatch_n(tp, enc_mat_chunk, &x, (uint32_t)e->n_chunks);
@@ -2295,7 +2610,7 @@ static ray_t* enc_materialize_single(void* ctx, ray_enc_snap_t* fail) {
     for (int64_t c = 0; c < e->n_chunks; c++)
         if (res[c].failed || !res[c].done) {     /* the lowest-numbered failing task */
             if (res[c].failed) *fail = res[c].snap;
-            else ray_enc_snap_set(fail, "cancel", "column %s: interrupted", e->path);
+            else ray_enc_snap_set(fail, "cancel", "column %s: interrupted", EPATH(e->path));
             ray_free_raw(res); ray_free_raw(chunk_pool); ray_free_raw(dict_pool_off); ray_release(vec);
             return NULL;
         }
@@ -2427,7 +2742,7 @@ static ray_t* enc_materialize_parted(void* ctx, ray_enc_snap_t* fail) {
     if (!out || RAY_IS_ERR(out) || !plain || !res) {
         if (out && !RAY_IS_ERR(out)) ray_free(out);
         ray_free_raw(plain); ray_free_raw(res);
-        ray_enc_snap_set(fail, "oom", "column %s: parted materialize", e->path);
+        ray_enc_snap_set(fail, "oom", "column %s: parted materialize", EPATH(e->path));
         return NULL;
     }
     out->type = e->wrapper->type;
@@ -2457,7 +2772,7 @@ static ray_t* enc_materialize_parted(void* ctx, ray_enc_snap_t* fail) {
     for (int64_t i = 0; i < n; i++)
         if (res[i].failed || !res[i].done) {        /* lowest-numbered failing segment */
             if (res[i].failed) *fail = res[i].snap;
-            else ray_enc_snap_set(fail, "cancel", "column %s: interrupted", e->path);
+            else ray_enc_snap_set(fail, "cancel", "column %s: interrupted", EPATH(e->path));
             ray_free(out);                          /* no segment reference was taken yet */
             ray_free_raw(plain); ray_free_raw(res);
             return NULL;
@@ -2478,7 +2793,7 @@ ray_t* ray_enccol_materialize(ray_t* encv) {
     /* Reject before the once/cache lookup: caller control state is not a
      * permanent property of the file, and workers can have distinct state. */
     if ((e->type == RAY_F32 || e->type == RAY_F64) && !ray_enc_fp_env_ok())
-        return ray_error("fpenv", "column %s: " RAY_ENC_FPENV_MSG, e->path);
+        return ray_error("fpenv", "column %s: " RAY_ENC_FPENV_MSG, EPATH(e->path));
     ray_t* r = ray_enc_once_get(&e->once, &e->decoded,
                                 e->kind == RAY_ENCCOL_PARTED ? enc_materialize_parted : enc_materialize_single, e);
     if (r && !RAY_IS_ERR(r)) dec_note(e);
@@ -2490,6 +2805,26 @@ void ray_enccol_test_kept_limit(int64_t bytes) {
     atomic_store_explicit(&g_kept_limit_test, bytes > 0 ? bytes : 0, memory_order_relaxed);
 }
 
+/* Generation-0 bytes a whole decode of the column occupies, from metadata:
+ * its elements and, for STR, the pool the decode allocates
+ * (hdr.str_pool_bytes: each STR_DICT entry once, spec "STR pool"); a parted
+ * column sums its segments (a plain segment as it is). */
+static double enc_decode_bytes(ray_t* encv) {
+    ray_enccol_t* e = ray_enccol_of(encv);
+    if (!e) return 0;
+    if (e->kind == RAY_ENCCOL_PARTED) {
+        double b = 0;
+        for (int64_t i = 0, ns = e->wrapper ? e->wrapper->len : 0; i < ns; i++) {
+            ray_t* s = ray_enccol_seg(encv, i);
+            if (s) b += s->type == RAY_ENCCOL ? enc_decode_bytes(s) : (double)ray_enccol_plain_bytes(s);
+        }
+        return b;
+    }
+    double b = (double)e->len * (double)ray_enccol_esz(e);
+    if (e->type == RAY_STR && !e->synthetic) b += (double)e->hdr.str_pool_bytes;
+    return b;
+}
+
 bool ray_enccol_decode_kept(ray_t* encv) {
     ray_enccol_t* e = ray_enccol_of(encv);
     if (!e) return true;
@@ -2499,7 +2834,7 @@ bool ray_enccol_decode_kept(ray_t* encv) {
         if (wm <= 0) return true;             /* no watermark keeps everything */
         cap = wm / 4;                         /* ray_enccol_cache_trim's budget */
     }
-    return (double)e->len * (double)ray_enccol_esz(e) <= (double)cap;
+    return enc_decode_bytes(encv) <= (double)cap;
 }
 
 void ray_enccol_adopt_domain(ray_t* out, ray_t* encv) {

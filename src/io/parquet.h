@@ -38,12 +38,43 @@ ray_t* ray_parquet_read(const char* path, ray_t* options);
  * mode rejects decoded null/value collisions and invalid annotated UTF-8. */
 ray_t* ray_parquet_splayed_typed(const char* path, const char* dir, ray_t* types);
 ray_t* ray_parquet_parted_typed(const char* path, const char* root, const char* table, ray_t* types);
+/* The same for several files, concatenated in order into one table: partitions
+ * continue across files, symbols share one vocabulary, and the files must have
+ * the same columns and native types. */
+ray_t* ray_parquet_parted_files(const char* const* paths, size_t npaths, const char* root, const char* table, ray_t* types);
 ray_t* ray_parquet_splayed(const char* path, const char* dir);
 ray_t* ray_parquet_parted(const char* path, const char* root, const char* table);
 
 /* Raw Snappy block (Parquet framing). Exact input/output lengths required.
  * Exposed internally for codec regression tests. */
 bool ray_parquet_snappy(const uint8_t* src, size_t len, uint8_t* dst, size_t size);
+
+/* Raw LZ4 block (Parquet LZ4_RAW), and Hadoop-framed LZ4 (Parquet's LZ4):
+ * exact input/output lengths required. Exposed for codec regression tests. */
+bool ray_parquet_lz4(const uint8_t* src, size_t len, uint8_t* dst, size_t size);
+bool ray_parquet_lz4_hadoop(const uint8_t* src, size_t len, uint8_t* dst, size_t size);
+
+/* Test seams: the nth coarse checkpoint of an optional-page certification
+ * scan requests an interrupt, and the last scan's certified level count
+ * shows how far it ran. Debug builds only. */
+#if defined(DEBUG)
+void    ray_parquet_test_cert_interrupt_after(int64_t nth);
+int64_t ray_parquet_test_cert_levels(void);
+/* Test hook: off, a large row group is one unit of the partitioned import
+ * again (the whole group read by one task), for the differential checks. */
+void    ray_parquet_test_slices(bool on);
+/* The slice units the partitioned imports planned since the hook was last set. */
+int64_t ray_parquet_test_sliced(void);
+void    ray_parquet_test_delta_interrupt_after(int64_t nth);
+int64_t ray_parquet_test_delta_values(void);
+void    ray_parquet_test_import_seam(int64_t col, int64_t* mode, int64_t* encoding, int64_t* grouped);
+/* Test seam: on, a failed import keeps its staging directory, as if its
+ * removal failed, so the error names it. */
+void    ray_parquet_test_unstage_keep(bool keep);
+/* Test seam: on, a publication fails its destination's directory sync after
+ * the rename, so the import answers an error with its output in place. */
+void    ray_parquet_test_publish_sync_fail(bool fail);
+#endif
 
 /* Returns NULL for a non-Parquet source; otherwise an owned table/error.
  * complete=true means a streaming aggregate already answered the query. */

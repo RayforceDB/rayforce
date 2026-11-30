@@ -1070,9 +1070,11 @@ static test_result_t test_staged_and_sym(void) {
 
 /* Preflight admits a single encoded column but keeps refusing parted kinds
  * (a parted RAY_ENCCOL and a plain parted wrapper) and the partition key
- * column: a splayed save of a table carrying one is nyi before anything is
- * written, and nothing is decoded. */
-static test_result_t test_save_refuses_parted_kinds(void) {
+ * column: they have no single-file form.  A splayed save of a table
+ * carrying one streams it a segment at a time (#1182): the column comes to
+ * every partition's rows, in the generation the mode asks for, and nothing
+ * is decoded whole. */
+static test_result_t test_save_streams_parted_kinds(void) {
     for (int pass = 0; pass < 2; pass++) {
         write_part("2024.01.01", pass ? 0 : 2); write_part("2024.01.02", pass ? 0 : 2);
         ray_t* pt = ray_read_parted(ray_test_tmp(CS_TMP "/pdb"), "tb");
@@ -1096,9 +1098,19 @@ static test_result_t test_save_refuses_parted_kinds(void) {
                 TEST_ASSERT_TRUE(t && !RAY_IS_ERR(t));
             }
             for (int m = 0; m < 3; m++) {
-                TEST_ASSERT_EQ_I(ray_splay_save_mode(t, ray_test_tmp(CS_TMP "/pref"), NULL, (ray_compress_t)m), RAY_ERR_NYI);
-                TEST_ASSERT_FALSE(ray_splay_has_schema(ray_test_tmp(CS_TMP "/pref")));
-                TEST_ASSERT_EQ_I(access(ray_test_tmp(CS_TMP "/pref/c"), F_OK), -1);
+                (void)ray_test_rm_rf(ray_test_tmp(CS_TMP "/pref"));
+                TEST_ASSERT_EQ_I(ray_splay_save_mode(t, ray_test_tmp(CS_TMP "/pref"), NULL, (ray_compress_t)m), RAY_OK);
+                ray_t* back = ray_read_splayed(ray_test_tmp(CS_TMP "/pref"), NULL);
+                TEST_ASSERT_TRUE(back && !RAY_IS_ERR(back));
+                TEST_ASSERT_EQ_I(ray_table_nrows(back), 6000);
+                ray_release(back);
+                /* the source decides an absent mode: an encoded parted column stays 2 */
+                uint8_t want = m == RAY_COMPRESS_ON ? 2 : m == RAY_COMPRESS_OFF ? 0
+                             : (pass == 0 && which != 1) ? 2 : 0;
+                const char* name = which == 2 ? "a" : "c";
+                TEST_ASSERT_FMT(col_gen_in(ray_test_tmp(CS_TMP "/pref"), name) == want,
+                                "pass %d, table %d, mode %d: generation %u, want %u", pass, which, m,
+                                col_gen_in(ray_test_tmp(CS_TMP "/pref"), name), want);
             }
             ray_release(t);
         }
@@ -1619,34 +1631,42 @@ static bool cs_dir_has_stream_tmp(const char* dir) {
     return system(cmd) == 0;
 }
 #endif
-static test_result_t test_stream_gen2_transcode_failure(void) {
+/* Child (test_child_spawn): stream n incompressible rows into dir at
+ * generation 2 past a file limit the raw staging file fits exactly; 0 when
+ * the close says io. */
+int cs_child_stream_gen2_transcode_failure(int argc, char** argv) {
 #ifdef RAY_OS_LINUX
-    int64_t n = 140000;
+    if (argc != 2) return 2;
+    ray_heap_init(); (void)ray_sym_init();
+    int64_t n = atoll(argv[1]);
     ray_t* v = ray_vec_new(RAY_I64, n); v->len = n;
     uint64_t x = 0x9E3779B97F4A7C15ull;
     for (int64_t i = 0; i < n; i++) {                 /* incompressible: RAW vectors */
         x ^= x << 13; x ^= x >> 7; x ^= x << 17;
         ((int64_t*)ray_data(v))[i] = (int64_t)(x & 0x7FFFFFFFFFFFFFFFull);
     }
-    pid_t pid = fork(); TEST_ASSERT_TRUE(pid >= 0);
-    if (!pid) {
-        ray_col_stream_t w;
-        struct rlimit limit;
-        if (getrlimit(RLIMIT_FSIZE, &limit)) _exit(2);
-        limit.rlim_cur = (rlim_t)(32 + n * 8);          /* the raw staging file fits exactly */
-        if (signal(SIGXFSZ, SIG_IGN) == SIG_ERR || setrlimit(RLIMIT_FSIZE, &limit)) _exit(2);
-        if (ray_col_stream_open(&w, ray_test_tmp(CS_TMP), ray_sym_intern("tf", 2), RAY_I64, NULL, 2) != RAY_OK) _exit(2);
-        if (ray_col_stream_append(&w, v) != RAY_OK) _exit(2);
-        ray_err_t e = ray_col_stream_close(&w, false);
-        ray_col_stream_abort(&w);
-        _exit(e == RAY_ERR_IO ? 0 : 1);
-    }
-    int status;
-    TEST_ASSERT_EQ_I(waitpid(pid, &status, 0), pid);
-    TEST_ASSERT_TRUE(WIFEXITED(status)); TEST_ASSERT_EQ_I(WEXITSTATUS(status), 0);
+    ray_col_stream_t w;
+    struct rlimit limit;
+    if (getrlimit(RLIMIT_FSIZE, &limit)) return 2;
+    limit.rlim_cur = (rlim_t)(32 + n * 8);              /* the raw staging file fits exactly */
+    if (signal(SIGXFSZ, SIG_IGN) == SIG_ERR || setrlimit(RLIMIT_FSIZE, &limit)) return 2;
+    if (ray_col_stream_open(&w, argv[0], ray_sym_intern("tf", 2), RAY_I64, NULL, 2) != RAY_OK) return 2;
+    if (ray_col_stream_append(&w, v) != RAY_OK) return 2;
+    ray_err_t e = ray_col_stream_close(&w, false);
+    ray_col_stream_abort(&w);
+    return e == RAY_ERR_IO ? 0 : 1;
+#else
+    (void)argc; (void)argv;
+    return 125;
+#endif
+}
+
+static test_result_t test_stream_gen2_transcode_failure(void) {
+#ifdef RAY_OS_LINUX
+    const char* args[] = { ray_test_tmp(CS_TMP), "140000", NULL };
+    TEST_ASSERT_EQ_I(test_child_run("compress/stream_gen2_transcode_failure", args), 0);
     TEST_ASSERT_TRUE(access(ray_test_tmp(CS_TMP "/tf"), F_OK) != 0);
     TEST_ASSERT_FALSE(cs_dir_has_stream_tmp(ray_test_tmp(CS_TMP)));
-    ray_release(v);
     PASS();
 #else
     SKIP("requires Linux RLIMIT_FSIZE fault injection");
@@ -2609,7 +2629,7 @@ static test_result_t test_try_plans_bound(void) {
         ray_enc_counters_t kb; ray_enc_counters_get(&kb);
         TEST_ASSERT_EQ_U(kb.materialized, 0);               /* DAG construction decodes nothing */
         ray_enc_counters_reset();
-        TEST_ASSERT_FALSE(try_linear_sumavg_input_i64(gr, t, d_null, &lin, &err)); TEST_ASSERT_NULL(err);
+        TEST_ASSERT_FALSE(try_linear_sumavg_input_i64(gr, t, d_null, false, false, &lin, &err)); TEST_ASSERT_NULL(err);
         TEST_ASSERT_FALSE(try_prod_sumavg_input_f64(gr, t, d_ii, &prod, &err));    TEST_ASSERT_NULL(err);
         TEST_ASSERT_FALSE(try_prod_sumavg_input_f64(gr, t, d_fv, &prod, &err));    TEST_ASSERT_NULL(err);
         ray_enc_counters_t k; ray_enc_counters_get(&k);
@@ -2621,23 +2641,23 @@ static test_result_t test_try_plans_bound(void) {
              * pointers, so encoded terms not yet materialized decline them
              * (a shape decline: *err NULL, nothing decoded); the affine plan
              * hands back the encoded object for the caller to bind. */
-            TEST_ASSERT_FALSE(try_linear_sumavg_input_i64(gr, t, d_lin, &lin, &err)); TEST_ASSERT_NULL(err);
+            TEST_ASSERT_FALSE(try_linear_sumavg_input_i64(gr, t, d_lin, false, false, &lin, &err)); TEST_ASSERT_NULL(err);
             TEST_ASSERT_FALSE(try_prod_sumavg_input_f64(gr, t, d_fg, &prod, &err));   TEST_ASSERT_NULL(err);
             TEST_ASSERT_FALSE(try_prod_sumavg_input_f64(gr, t, d_fa, &prod, &err));   TEST_ASSERT_NULL(err);
             memset(&aff, 0, sizeof aff);
-            TEST_ASSERT_TRUE(d_af && try_affine_sumavg_input(gr, t, d_af, false, &vec, &aff, &err));
+            TEST_ASSERT_TRUE(d_af && try_affine_sumavg_input(gr, t, d_af, false, false, &vec, &aff, &err));
             TEST_ASSERT_NULL(err);
             TEST_ASSERT_TRUE(aff.enabled && aff.bias_f64 == -1.5 && vec && vec->type == RAY_ENCCOL);
             TEST_ASSERT_TRUE(vec == ray_table_get_col_enc(t, ray_sym_intern("f", 1)));
             memset(&aff, 0, sizeof aff);
-            TEST_ASSERT_TRUE(d_ai && try_affine_sumavg_input(gr, t, d_ai, false, &vec, &aff, &err));
+            TEST_ASSERT_TRUE(d_ai && try_affine_sumavg_input(gr, t, d_ai, false, false, &vec, &aff, &err));
             TEST_ASSERT_TRUE(aff.enabled && aff.bias_i64 == 5 && vec->type == RAY_ENCCOL);
             ray_enc_counters_get(&k); TEST_ASSERT_EQ_U(k.materialized, 0);
             /* a published materialization is a ready column: the plans take it */
             ray_t* fa = ray_table_col(t, ray_sym_intern("a", 1));
             ray_t* fb = ray_table_col(t, ray_sym_intern("b", 1));
             TEST_ASSERT_TRUE(fa && !RAY_IS_ERR(fa) && fb && !RAY_IS_ERR(fb));
-            TEST_ASSERT_TRUE(try_linear_sumavg_input_i64(gr, t, d_lin, &lin, &err));
+            TEST_ASSERT_TRUE(try_linear_sumavg_input_i64(gr, t, d_lin, false, false, &lin, &err));
             TEST_ASSERT_TRUE(lin.term_ptrs[0] == ray_data(fb) || lin.term_ptrs[0] == ray_data(fa));
             ray_t* ff = ray_table_col(t, ray_sym_intern("f", 1));
             ray_t* fg = ray_table_col(t, ray_sym_intern("g", 1));
@@ -2645,14 +2665,14 @@ static test_result_t test_try_plans_bound(void) {
             TEST_ASSERT_TRUE(try_prod_sumavg_input_f64(gr, t, d_fg, &prod, &err)); TEST_ASSERT_NULL(err);
             TEST_ASSERT_TRUE(prod.pa == ray_data(ff) && prod.pb == ray_data(fg));
             memset(&aff, 0, sizeof aff);
-            TEST_ASSERT_TRUE(try_affine_sumavg_input(gr, t, d_af, false, &vec, &aff, &err)); TEST_ASSERT_NULL(err);
+            TEST_ASSERT_TRUE(try_affine_sumavg_input(gr, t, d_af, false, false, &vec, &aff, &err)); TEST_ASSERT_NULL(err);
             TEST_ASSERT_TRUE(vec == ff && vec->type == RAY_F64 && aff.bias_f64 == -1.5);
             memset(&aff, 0, sizeof aff);
-            TEST_ASSERT_TRUE(try_affine_sumavg_input(gr, t, d_ai, false, &vec, &aff, &err));
+            TEST_ASSERT_TRUE(try_affine_sumavg_input(gr, t, d_ai, false, false, &vec, &aff, &err));
             TEST_ASSERT_TRUE(vec == fa && vec->type == RAY_I64 && ((const int64_t*)ray_data(vec))[1234] == 234);
         } else {
             /* linear: 2 * b + a + 7 */
-            TEST_ASSERT_TRUE(d_lin && try_linear_sumavg_input_i64(gr, t, d_lin, &lin, &err));
+            TEST_ASSERT_TRUE(d_lin && try_linear_sumavg_input_i64(gr, t, d_lin, false, false, &lin, &err));
             TEST_ASSERT_NULL(err);
             TEST_ASSERT_TRUE(lin.enabled && lin.n_terms == 2 && lin.bias_i64 == 7);
             for (int64_t i = 0; i < CP_N; i += 997) {
@@ -2670,12 +2690,12 @@ static test_result_t test_try_plans_bound(void) {
             TEST_ASSERT_TRUE(prod.ta == RAY_F64 && prod.tb == RAY_I64);
             /* affine: f - 1.5, a + 5 */
             memset(&aff, 0, sizeof aff);
-            TEST_ASSERT_TRUE(d_af && try_affine_sumavg_input(gr, t, d_af, false, &vec, &aff, &err));
+            TEST_ASSERT_TRUE(d_af && try_affine_sumavg_input(gr, t, d_af, false, false, &vec, &aff, &err));
             TEST_ASSERT_NULL(err);
             TEST_ASSERT_TRUE(aff.enabled && aff.bias_f64 == -1.5 && vec && vec->type == RAY_F64 && vec->len == CP_N);
             TEST_ASSERT_TRUE(((const double*)ray_data(vec))[5] == 2.5);
             memset(&aff, 0, sizeof aff);
-            TEST_ASSERT_TRUE(d_ai && try_affine_sumavg_input(gr, t, d_ai, false, &vec, &aff, &err));
+            TEST_ASSERT_TRUE(d_ai && try_affine_sumavg_input(gr, t, d_ai, false, false, &vec, &aff, &err));
             TEST_ASSERT_TRUE(aff.enabled && aff.bias_i64 == 5 && vec->type == RAY_I64 && ((const int64_t*)ray_data(vec))[1234] == 234);
         }
 
@@ -2692,7 +2712,7 @@ static test_result_t test_try_plans_bound(void) {
         ray_op_t* da = cp_dag(gr, "(- f 1.5)", &e3);
         TEST_ASSERT_TRUE(dl && dp && da);
         ray_graph_bind_test_fail_alloc(1);
-        bool r = try_linear_sumavg_input_i64(gr, t, dl, &lin, &err);
+        bool r = try_linear_sumavg_input_i64(gr, t, dl, false, false, &lin, &err);
         ray_graph_bind_test_fail_alloc(0);
         bool bind_err = !r && cp_is_bind_error(err);
         if (err) ray_error_free(err);
@@ -2704,7 +2724,7 @@ static test_result_t test_try_plans_bound(void) {
         if (err) ray_error_free(err);
         err = NULL;
         ray_graph_bind_test_fail_alloc(1);
-        r = try_affine_sumavg_input(gr, t, da, false, &vec, &aff, &err);
+        r = try_affine_sumavg_input(gr, t, da, false, false, &vec, &aff, &err);
         ray_graph_bind_test_fail_alloc(0);
         bool bind_err3 = !r && cp_is_bind_error(err);
         if (err) ray_error_free(err);
@@ -2715,7 +2735,7 @@ static test_result_t test_try_plans_bound(void) {
          * encoded object), so the failure never fires */
         if (gen == 2) {
             ray_enccol_test_fail_alloc(1);
-            r = try_linear_sumavg_input_i64(gr, t, dl, &lin, &err);
+            r = try_linear_sumavg_input_i64(gr, t, dl, false, false, &lin, &err);
             ray_enccol_test_fail_alloc(0);
             bool plain_err = !r && err && RAY_IS_ERR(err);
             if (err) ray_error_free(err);
@@ -2728,7 +2748,7 @@ static test_result_t test_try_plans_bound(void) {
             err = NULL;
             ray_enccol_test_fail_alloc(1);
             memset(&aff, 0, sizeof aff);
-            r = try_affine_sumavg_input(gr, t, da, false, &vec, &aff, &err);
+            r = try_affine_sumavg_input(gr, t, da, false, false, &vec, &aff, &err);
             ray_enccol_test_fail_alloc(0);
             bool plain_err3 = !r && err && RAY_IS_ERR(err);
             if (err) ray_error_free(err);
@@ -4026,7 +4046,8 @@ static test_result_t test_dml_parted_gen2(void) {
     };
     int64_t want[sizeof qs / sizeof *qs];
     for (int m = 0; m < 3; m++) {
-        char dir[64]; snprintf(dir, sizeof dir, ray_test_tmp(CS_TMP "/dp%d"), m);
+        char logical[64]; snprintf(logical, sizeof logical, CS_TMP "/dp%d", m);
+        const char* dir = ray_test_tmp(logical);
         ray_t* t = pdb_make(dir, masks[m], false);
         TEST_ASSERT_NOT_NULL(t);
         if (m) TEST_ASSERT_TRUE(ray_table_get_col_enc(t, ray_sym_intern("a", 1)) != NULL);
@@ -4090,7 +4111,8 @@ static test_result_t test_join_sites_parted(void) {
     for (int64_t i = 0; i < 3000; i++) { pv[i] = 5 * i + (i % 3); cv[i] = i; }
     ray_t* P = t29_plain("b", pv, "c", cv, 3000);
     for (int m = 0; m < 2; m++) {
-        char dir[64]; snprintf(dir, sizeof dir, ray_test_tmp(CS_TMP "/jp%d"), m + 1);
+        char logical[64]; snprintf(logical, sizeof logical, CS_TMP "/jp%d", m + 1);
+        const char* dir = ray_test_tmp(logical);
         ray_t* tm = pdb_make(dir, masks[m], false);
         TEST_ASSERT_NOT_NULL(tm);
         for (int c = 0; c < 6; c++) {
@@ -4369,8 +4391,8 @@ static test_result_t test_select_gen2_equal(void) {
         "(select {s: (sum v) d: (dev f) from: %s where: (in k [1 2])})",
         "(select {d: (med v) from: %s where: (== s 'bb)})",
         "(select {s: (sum v) by: k from: %s})",
-        "(select {s: (sum v) by: s from: %s})",
-        "(select {s: (sum f) c: (count v) by: [k s] from: %s})",
+        "(select {sv: (sum v) by: s from: %s})",
+        "(select {sf: (sum f) c: (count v) by: [k s] from: %s})",
         "(select {s: (sum v) by: k from: %s where: (> w 100)})",
         "(select {s: (sum v) by: m from: %s where: (== s 'cc) desc: s})",
         "(select {s: (sum v) by: k from: %s asc: s take: 3})",
@@ -4452,10 +4474,11 @@ static const char* const sp_preds[] = {
 };
 
 /* The query of shape i over predicate p; `unpruned` wraps the predicate in
- * an `or` the pruner does not read, so the whole table is scanned. */
+ * an `or` with a `false` operand, which narrows no partition, so the whole
+ * table is scanned. */
 static ray_t* sp_eval(int i, const char* p, bool unpruned) {
     char pred[160], q[400];
-    if (unpruned) snprintf(pred, sizeof pred, "(or %s %s)", p, p);
+    if (unpruned) snprintf(pred, sizeof pred, "(or false %s %s)", p, p);
     else snprintf(pred, sizeof pred, "%s", p);
     snprintf(q, sizeof q, sp_shapes[i], pred);
     return ray_eval_str(q);
@@ -4509,6 +4532,992 @@ static test_result_t test_select_parted_prunes_fetch(void) {
     }
     sp_bind(NULL);
     ray_release(t0);
+    PASS();
+}
+
+/* Row-local additions must really create the narrowed source, not just
+ * return equal answers through the old full scan. The top-level OR used by
+ * the reference cannot derive a necessary mask: its `false` operand narrows
+ * no partition, so neither does the union.
+ * No timing assertion, encoded-materialization count or physical-I/O claim. */
+static test_result_t test_select_parted_prunes_local_shapes(void) {
+    static const struct { const char* output; const char* pred; int64_t rows; bool pruned; } qs[] = {
+        { "a: a", "(and (== date 2024.01.02) (not (< a 8)))", 2998, true },
+        { "a: a", "(and (== date 2024.01.02) (or (< a 8) (> a 11992)))", 3, true },
+        { "by: b f: (first a) l: (last a)", "(== date 2024.01.02)", 3000, true },
+        { "c: (count (distinct a))", "(== date 2024.01.02)", 1, true },
+        { "q: (if (< a 8) a 0)", "(== date 2024.01.02)", 3000, true },
+        { "q: (if (< a 8) a 0Nl)", "(== date 2024.01.02)", 3000, true },
+        { "q: (if (< a 8) a 0)", "(> date 2024.01.03)", 0, true },
+        { "q: (if (< a 8) a 0)", "(>= date 2024.01.01)", 9000, false },
+        { "a: a", "(and (>= date 2024.01.02) (> a (avg a)))", 3300, false },
+        { "a: a", "(and (== date 2024.01.02) (== (and (> a 0) (< a 12000)) true))", 2999, true },
+        { "by: b s: (sum (if (< a 8) a 0))", "(== date 2024.01.02)", 3000, true },
+        /* an IF named like a column: pruned when no later output reads
+         * that name (#1698) */
+        { "a: (if (< a 8) a 0)", "(== date 2024.01.02)", 3000, true },
+        { "b: (if (< a 8) a 0)", "(== date 2024.01.02)", 3000, true },
+        { "a: (if (< a 8) a 0) z: a", "(== date 2024.01.02)", 3000, false },
+        { "a: (if (< a 8) a 0) z: (+ b 1)", "(== date 2024.01.02)", 3000, true },
+        { "b: (+ a 1) a: (if (< b 8) a 0)", "(== date 2024.01.02)", 3000, false },
+        /* an IF beside other row-local outputs (#1181) */
+        { "b: b a: a q: (if (or (< a 8) (> a 11990)) a 0)", "(== date 2024.01.02)", 3000, true },
+        { "q: (if (< a 8) a b) r: (if (> b a) 1 0) s: (+ a b)", "(and (== date 2024.01.02) (> a 5))", 2998, true },
+        { "q: (if (< a 8) a 0) r: (if (> a 11992) b a)", "(> date 2024.01.03)", 0, true },
+        { "a: a q: (if (< a 8) a 0)", "(>= date 2024.01.01)", 9000, false },
+        { "a: a q: (if (< a 8) a 0) take: 5", "(== date 2024.01.02)", 5, false },
+        /* an IF operand in where: (#1181) */
+        { "a: a", "(and (== date 2024.01.02) (> (if (< a 8) b a) 10))", 2997, true },
+        { "a: a b: b", "(and (== date 2024.01.02) (== (if (< a 8) a b) (if (> a 4) b a)))", 3000, true },
+        { "a: a", "(and (>= date 2024.01.02) (> (if (< a 8) b a) 10))", 5994, true },
+        { "a: a", "(and (== date 2024.01.02) (> (if (< a 8) b (sum a)) 10))", 2998, false },
+    };
+    for (int gen = 0; gen < 2; gen++) {
+        char path[256];
+        snprintf(path, sizeof path, "%s/local%d", ray_test_tmp(CS_TMP), gen);
+        ray_t* t = pdb_make(path, gen ? 7 : 0, false);
+        TEST_ASSERT_TRUE(t && !RAY_IS_ERR(t));
+        sp_bind(t);
+        for (size_t i = 0; i < sizeof qs / sizeof qs[0]; i++) {
+            char q[512], ref[768];
+            snprintf(q, sizeof q, "(select {from: t where: %s %s})", qs[i].pred, qs[i].output);
+            snprintf(ref, sizeof ref, "(select {from: t where: (or false %s %s) %s})",
+                     qs[i].pred, qs[i].pred, qs[i].output);
+#ifdef DEBUG
+            (void)ray_query_test_parted_pruned_sources(true);
+#endif
+            ray_t* r = ray_eval_str(q);
+#ifdef DEBUG
+            uint64_t created = ray_query_test_parted_pruned_sources(true);
+#endif
+            ray_t* u = ray_eval_str(ref);
+            bool structural = true;
+#ifdef DEBUG
+            structural = created == (uint64_t)qs[i].pruned &&
+                         ray_query_test_parted_pruned_sources(true) == 0;
+#endif
+            bool values = r && !RAY_IS_ERR(r) && r->type == RAY_TABLE &&
+                          ray_table_nrows(r) == qs[i].rows && sp_same(r, u);
+            drop_out(r); drop_out(u);
+            if (!values || !structural) {
+                sp_bind(NULL); ray_release(t);
+                TEST_ASSERT_FMT(values && structural, "gen %d case %zu: values=%d structural=%d: %s",
+                                gen, i, (int)values, (int)structural, q);
+            }
+        }
+        sp_bind(NULL); ray_release(t);
+    }
+    PASS();
+}
+
+/* Ordinary pruning predates the bounded IF/group grammars. Wide WHERE
+ * trees and deep atomic output trees must not inherit those proof limits. */
+static test_result_t test_select_parted_prunes_ordinary_uncapped(void) {
+    for (int gen = 0; gen < 2; gen++) {
+        char path[256];
+        snprintf(path, sizeof path, "%s/ordinary_limits%d", ray_test_tmp(CS_TMP), gen);
+        ray_t* t = pdb_make(path, gen ? 7 : 0, false);
+        TEST_ASSERT_TRUE(t && !RAY_IS_ERR(t));
+        sp_bind(t);
+        char wide[4096] = "(and (== date 2024.01.02)";
+        for (int i = 0; i < 45; i++) strcat(wide, " (>= a 0)");
+        strcat(wide, ")");
+        char deep[4096] = "";
+        for (int i = 0; i < 40; i++) strcat(deep, "(+ 0 ");
+        strcat(deep, "a");
+        for (int i = 0; i < 40; i++) strcat(deep, ")");
+        for (int kind = 0; kind < 2; kind++) {
+            const char* pred = kind ? "(== date 2024.01.02)" : wide;
+            const char* expr = kind ? deep : "a";
+            char q[12288], ref[16384];
+            snprintf(q, sizeof q, "(select {from: t where: %s q: %s})", pred, expr);
+            snprintf(ref, sizeof ref, "(select {from: t where: (or false %s %s) q: %s})", pred, pred, expr);
+#ifdef DEBUG
+            (void)ray_query_test_parted_pruned_sources(true);
+#endif
+            ray_t* r = ray_eval_str(q);
+            bool structure = true;
+#ifdef DEBUG
+            structure = ray_query_test_parted_pruned_sources(true) == 1;
+#endif
+            ray_t* u = ray_eval_str(ref);
+#ifdef DEBUG
+            structure = structure && ray_query_test_parted_pruned_sources(true) == 0;
+#endif
+            bool values = r && !RAY_IS_ERR(r) && r->type == RAY_TABLE &&
+                          ray_table_nrows(r) == 3000 && sp_same(r, u);
+            drop_out(r); drop_out(u);
+            if (!structure || !values) {
+                sp_bind(NULL); ray_release(t);
+                TEST_ASSERT_FMT(structure && values, "ordinary gen=%d kind=%d values=%d structure=%d",
+                                gen, kind, (int)values, (int)structure);
+            }
+        }
+        sp_bind(NULL); ray_release(t);
+    }
+    PASS();
+}
+
+/* Two groups in each DATE partition. Values are deliberately small and
+ * nullable; symbol NULL is the existing empty-symbol representation. */
+static ray_t* pdb_make_grouped_if(const char* root, bool compressed) {
+    char sym_path[512];
+    snprintf(sym_path, sizeof sym_path, "%s/.sym", root);
+    for (int p = 0; p < 3; p++) {
+        char dir[512];
+        snprintf(dir, sizeof dir, "%s/2024.01.0%d/t", root, p + 1);
+        ray_t* t = ray_eval_str(
+            "(table [g x a b act qty] (list [7 7 7 7 8 8 8 8] "
+            "[-1 1 0 2 -1 1 0 2] [10 20 0Nl 40 0Nl 2 0Nl 4] "
+            "[100 200 300 0Nl 5 0Nl 7 8] "
+            "(as 'SYM [\"Accepted\" \"\" \"New\" \"Accepted\" \"Accepted\" \"\" \"New\" \"Accepted\"]) "
+            "[10 0Nl 30 40 0Nl 2 0Nl 4]))");
+        if (!t || RAY_IS_ERR(t) || t->type != RAY_TABLE) { drop_out(t); return NULL; }
+        ray_err_t err = ray_splay_save_mode(t, dir, sym_path,
+            compressed ? RAY_COMPRESS_ON : RAY_COMPRESS_OFF);
+        ray_release(t);
+        if (err != RAY_OK) return NULL;
+    }
+    ray_t* t = ray_read_parted(root, "t");
+    if (t && RAY_IS_ERR(t)) { ray_error_free(t); return NULL; }
+    return t;
+}
+
+/* Match group identities, not incidental hash-group order. Empty output
+ * still has the ordered, typed g/s/t schema. All SUM outputs here are nonnull. */
+static bool pdb_grouped_if_values(ray_t* t, bool empty, const int64_t expected[4]) {
+    if (!t || RAY_IS_ERR(t) || t->type != RAY_TABLE ||
+        ray_table_ncols(t) != 3 || ray_table_nrows(t) != (empty ? 0 : 2)) return false;
+    const char* names[] = { "g", "s", "t" };
+    ray_t* cols[3] = { NULL, NULL, NULL };
+    for (int i = 0; i < 3; i++) {
+        if (ray_table_col_name(t, i) != ray_sym_find(names[i], 1)) return false;
+        cols[i] = ray_table_col_idx(t, i);
+        if (!cols[i] || RAY_IS_ERR(cols[i])) {
+            if (RAY_IS_ERR(cols[i])) ray_error_free(cols[i]);
+            return false;
+        }
+        if (cols[i]->type != RAY_I64 || ray_len(cols[i]) != (empty ? 0 : 2)) return false;
+    }
+    unsigned seen = 0;
+    for (int row = 0; row < (empty ? 0 : 2); row++) {
+        int64_t group = ((int64_t*)ray_data(cols[0]))[row];
+        if (group != 7 && group != 8) return false;
+        unsigned bit = 1u << (unsigned)(group - 7);
+        if (seen & bit) return false;
+        seen |= bit;
+        for (int i = 0; i < 3; i++) if (ray_vec_is_null(cols[i], row)) return false;
+        for (int i = 1; i < 3; i++)
+            if (((int64_t*)ray_data(cols[i]))[row] != expected[(i - 1) * 2 + (group - 7)]) return false;
+    }
+    return seen == (empty ? 0u : 3u);
+}
+
+static void pdb_grouped_if_bind(ray_t* t) {
+    static const char name[] = "_prune_grouped_source";
+    ray_env_set(ray_sym_intern(name, sizeof name - 1), t);
+}
+
+/* Construct shallow balanced trees for the visit edge, or one-sided
+ * trees for the depth edge. Both branches yield the same source values. */
+static size_t pdb_if_tree(char* out, size_t cap, int nodes, bool chain, int extra_not) {
+    if (!nodes) {
+        if (cap < 2) return SIZE_MAX;
+        memcpy(out, "a", 2); return 1;
+    }
+    const char* condition = extra_not == 1 ? "(not (> x 0))" :
+                            extra_not == 2 ? "(not (not (> x 0)))" : "(> x 0)";
+    int k = snprintf(out, cap, "(if %s ", condition);
+    if (k < 0 || (size_t)k >= cap) return SIZE_MAX;
+    size_t n = (size_t)k;
+    int left = chain ? nodes - 1 : (nodes - 1) / 2;
+    size_t used = pdb_if_tree(out + n, cap - n, left, chain, 0);
+    if (used == SIZE_MAX || used + 2 >= cap - n) return SIZE_MAX;
+    n += used; out[n++] = ' ';
+    used = pdb_if_tree(out + n, cap - n, nodes - 1 - left, chain, 0);
+    if (used == SIZE_MAX || used + 2 > cap - n) return SIZE_MAX;
+    n += used; out[n++] = ')'; out[n] = 0; return n;
+}
+
+static test_result_t test_select_parted_prunes_if_limits(void) {
+    static const struct { int nodes; bool chain; int extra_not; bool pruned; } cases[] = {
+        /* 42 IFs: 42 projections + 42 conditions + 43 leaves = 127.
+         * One/two extra NOTs reach exactly 128/129 visits. */
+        { 42, false, 1, true }, { 42, false, 2, false },
+        { 32, true, 0, true }, { 33, true, 0, false },
+    };
+    for (int gen = 0; gen < 2; gen++) {
+        char path[256];
+        snprintf(path, sizeof path, "%s/if_limits%d", ray_test_tmp(CS_TMP), gen);
+        ray_t* t = pdb_make_grouped_if(path, gen != 0);
+        TEST_ASSERT_TRUE(t && !RAY_IS_ERR(t)); sp_bind(t);
+        for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+            char expr[8192], q[10000], ref[11000];
+            size_t written = pdb_if_tree(expr, sizeof expr, cases[i].nodes,
+                                         cases[i].chain, cases[i].extra_not);
+            if (written == SIZE_MAX) {
+                sp_bind(NULL); ray_release(t);
+                TEST_ASSERT_TRUE(written != SIZE_MAX);
+            }
+            snprintf(q, sizeof q, "(select {from:t where:(== date 2024.01.02) q:%s})", expr);
+            snprintf(ref, sizeof ref, "(select {from:t where:(or false (== date 2024.01.02) (== date 2024.01.02)) q:%s})", expr);
+#ifdef DEBUG
+            (void)ray_query_test_parted_pruned_sources(true);
+#endif
+            ray_t* r = ray_eval_str(q);
+            bool structure = true;
+#ifdef DEBUG
+            structure = ray_query_test_parted_pruned_sources(true) == (uint64_t)cases[i].pruned;
+#endif
+            ray_t* u = ray_eval_str(ref);
+#ifdef DEBUG
+            structure = structure && ray_query_test_parted_pruned_sources(true) == 0;
+#endif
+            ray_t* expected = ray_eval_str("[10 20 0Nl 40 0Nl 2 0Nl 4]");
+            bool values = r && !RAY_IS_ERR(r) && r->type == RAY_TABLE && ray_table_nrows(r) == 8 &&
+                          sp_same(r, u) && expected && !RAY_IS_ERR(expected);
+            ray_t* col = values ? ray_table_col(r, ray_sym_intern("q", 1)) : NULL;
+            values = values && col && !RAY_IS_ERR(col) && t29_same(col, expected);
+            if (col && RAY_IS_ERR(col)) ray_error_free(col);
+            drop_out(expected); drop_out(r); drop_out(u);
+            if (!values || !structure) {
+                sp_bind(NULL); ray_release(t);
+                TEST_ASSERT_FMT(values && structure, "IF limits gen=%d case=%zu values=%d structure=%d",
+                                gen, i, (int)values, (int)structure);
+            }
+        }
+        sp_bind(NULL); ray_release(t);
+    }
+    PASS();
+}
+
+/* F64 conditions, F64 and SYM branches (#1181): pruned and unpruned answers
+ * agree, nulls (an F64 NaN is null) and symbols outside the root's domain
+ * included; mixed I64/F64 branches keep the full source. */
+static test_result_t test_select_parted_prunes_if_f64_sym(void) {
+    /* rows: of the answer over 2024.01.02 */
+    static const struct { const char* output; bool pruned; const char* pred; int64_t rows; } cases[] = {
+        { "q: (if (>= px 1.0) qty 0)", true, NULL, 8 },
+        { "q: (if (< px 1.0) 1 0) r: (if (== px px) 1 0) s: (if (!= px 0.0) 1 0)", true, NULL, 8 },
+        { "q: (if (> qty 2) px 0.0) r: (if (> px 0.5) px -1.5) px: px", true, NULL, 8 },
+        { "q: (if (> qty 2) act 'none) r: (if (== side 'b) act side)", true, NULL, 8 },
+        { "q: (if (and (> px 0.5) (== act 'New)) 'Hit (if (< px 0.5) 'Low act))", true, NULL, 8 },
+        { "by: g n: (sum (if (>= px 1.0) qty 0)) m: (sum (if (> qty 2) px 0.0))", true, NULL, 2 },
+        { "by: g n: (sum (if (< px 1.0) px 0.5)) c: (count qty)", true, NULL, 2 },
+        { "q: (if (> qty 2) px qty)", false, NULL, 8 },
+        { "by: g n: (sum (if (> qty 2) px qty))", false, NULL, 2 },
+        /* an output rebinding a column the IF reads */
+        { "px: (* px 2.0) q: (if (> px 1.0) px 0.0)", false, NULL, 8 },
+        { "qty: (avg qty) q: (if (> px 1.0) qty 0)", false, NULL, 8 },
+        /* an IF operand in where: */
+        { "q: qty", true, "(and (== date 2024.01.02) (== (if (== side 'b) 'A 'B) 'B))", 4 },
+        { "q: qty", true, "(and (== date 2024.01.02) (== (if (== side 'b) act side) 'New))", 2 },
+        { "q: qty", true, "(and (== date 2024.01.02) (> (if (>= px 1.0) px 0.0) 1.2))", 5 },
+        { "by: g n: (count qty)", true, "(and (== date 2024.01.02) (!= (if (> px 0.5) act 'none) 'none))", 2 },
+        { "q: qty", true, "(and (== date 2024.01.02) (in (if (== side 'b) act side) ['New 's]))", 5 },
+        /* not an operand: a bare conjunct, under a logic head */
+        { "q: qty", false, "(and (== date 2024.01.02) (if (> px 1.0) (> qty 2) (< qty 2)))", -1 },
+        { "q: qty", false, "(and (== date 2024.01.02) (if (> px 1.0) qty 0))", -1 },
+        { "q: qty", false, "(and (== date 2024.01.02) (if (> px 1.0) act side))", -1 },
+        { "q: qty", false, "(and (== date 2024.01.02) (or (if (> px 1.0) (> qty 2) (< qty 2)) (> qty 4)))", -1 },
+        /* a by: key computing an if reads only its row (#1604, after #1605);
+         * one whose branches have two types stays declined */
+        { "by: {k: (if (> px 1.0) 1 0)} n: (count qty)", true, NULL, 2 },
+        { "by: {k: (if (> px 1.0) 1 0.5)} n: (count qty)", false, NULL, 2 },
+    };
+    for (int gen = 0; gen < 2; gen++) {
+        char root[256], sym_path[512];
+        snprintf(root, sizeof root, "%s/if_f64_sym%d", ray_test_tmp(CS_TMP), gen);
+        snprintf(sym_path, sizeof sym_path, "%s/.sym", root);
+        for (int p = 0; p < 3; p++) {
+            char dir[512], src[1024];
+            snprintf(dir, sizeof dir, "%s/2024.01.0%d/t", root, p + 1);
+            snprintf(src, sizeof src,
+                "(table [g px qty act side] (list [7 7 7 7 8 8 8 8] "
+                "(+ %d.0 [0.5 1.5 0Nf 2.0 -0.0 1.0 0.25 0Nf]) [1 3 0Nl 4 5 0Nl 2 9] "
+                "(as 'SYM [\"New\" \"Accepted\" \"\" \"New\" \"Rejected\" \"New\" \"Accepted\" \"P%d\"]) "
+                "(as 'SYM [\"b\" \"s\" \"b\" \"\" \"s\" \"b\" \"s\" \"b\"])))", p, p);
+            ray_t* t = ray_eval_str(src);
+            TEST_ASSERT_TRUE(t && !RAY_IS_ERR(t) && t->type == RAY_TABLE);
+            ray_err_t err = ray_splay_save_mode(t, dir, sym_path,
+                gen ? RAY_COMPRESS_ON : RAY_COMPRESS_OFF);
+            ray_release(t);
+            TEST_ASSERT_TRUE(err == RAY_OK);
+        }
+        ray_t* t = ray_read_parted(root, "t");
+        TEST_ASSERT_TRUE(t && !RAY_IS_ERR(t));
+        sp_bind(t);
+        for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+            char q[1024], ref[1536];
+            const char* pred = cases[i].pred ? cases[i].pred : "(== date 2024.01.02)";
+            snprintf(q, sizeof q, "(xasc (select {from: t where: %s %s}) (key (select {from: t where: %s %s})))",
+                     pred, cases[i].output, pred, cases[i].output);
+            snprintf(ref, sizeof ref, "(xasc (select {from: t where: (or false %s %s) %s}) (key (select {from: t where: (or false %s %s) %s})))",
+                     pred, pred, cases[i].output, pred, pred, cases[i].output);
+#ifdef DEBUG
+            (void)ray_query_test_parted_pruned_sources(true);
+#endif
+            ray_t* r = ray_eval_str(q);
+            bool structure = true;
+#ifdef DEBUG
+            /* the query runs the select twice: the rows and their key */
+            structure = ray_query_test_parted_pruned_sources(true) == (cases[i].pruned ? 2u : 0u);
+#endif
+            ray_t* u = ray_eval_str(ref);
+#ifdef DEBUG
+            structure = structure && ray_query_test_parted_pruned_sources(true) == 0;
+#endif
+            bool values = r && !RAY_IS_ERR(r) && r->type == RAY_TABLE &&
+                          (cases[i].rows < 0 || ray_table_nrows(r) == cases[i].rows) && sp_same(r, u);
+            /* rows -1: the answer may be an error; both sources must agree on it */
+            if (cases[i].rows < 0 && r && u && RAY_IS_ERR(r) && RAY_IS_ERR(u))
+                values = strcmp(ray_err_code(r), ray_err_code(u)) == 0;
+            drop_out(r); drop_out(u);
+            if (!values || !structure) {
+                sp_bind(NULL); ray_release(t);
+                TEST_ASSERT_FMT(values && structure, "if f64/sym gen=%d case=%zu values=%d structure=%d",
+                                gen, i, (int)values, (int)structure);
+            }
+        }
+        sp_bind(NULL); ray_release(t);
+    }
+    PASS();
+}
+
+/* SYM conditions in the separate ungrouped IF proof. A tick name that
+ * resolves to a source column is not a literal, even when values agree. */
+static test_result_t test_select_parted_prunes_if_symbols(void) {
+    static const struct { const char* cond; const char* expected; bool pruned; } cases[] = {
+        { "(== act 'Accepted)", "[1 0 0 1 1 0 0 1]", true },
+        { "(!= act 'Accepted)", "[0 1 1 0 0 1 1 0]", true },
+        { "(== act 'act)", NULL, false },
+        { "(== 'act act)", NULL, false },
+    };
+    for (int gen = 0; gen < 2; gen++) {
+        char path[256];
+        snprintf(path, sizeof path, "%s/if_symbols%d", ray_test_tmp(CS_TMP), gen);
+        ray_t* t = pdb_make_grouped_if(path, gen != 0);
+        TEST_ASSERT_TRUE(t && !RAY_IS_ERR(t));
+        sp_bind(t);
+        for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+            char q[768], ref[1024];
+            snprintf(q, sizeof q, "(select {from: t where: (== date 2024.01.02) q: (if %s 1 0)})", cases[i].cond);
+            snprintf(ref, sizeof ref, "(select {from: t where: (or false (== date 2024.01.02) (== date 2024.01.02)) q: (if %s 1 0)})", cases[i].cond);
+#ifdef DEBUG
+            (void)ray_query_test_parted_pruned_sources(true);
+#endif
+            ray_t* r = ray_eval_str(q);
+            bool structure = true;
+#ifdef DEBUG
+            structure = ray_query_test_parted_pruned_sources(true) == (uint64_t)cases[i].pruned;
+#endif
+            ray_t* u = ray_eval_str(ref);
+#ifdef DEBUG
+            structure = structure && ray_query_test_parted_pruned_sources(true) == 0;
+#endif
+            bool values = r && !RAY_IS_ERR(r) && r->type == RAY_TABLE &&
+                          ray_table_nrows(r) == 8 && sp_same(r, u);
+            ray_t* expected = cases[i].expected ? ray_eval_str(cases[i].expected) : NULL;
+            if (cases[i].expected) {
+                values = values && expected && !RAY_IS_ERR(expected);
+                ray_t* col = values ? ray_table_col(r, ray_sym_intern("q", 1)) : NULL;
+                values = values && col && !RAY_IS_ERR(col) && t29_same(col, expected);
+                if (col && RAY_IS_ERR(col)) ray_error_free(col);
+            }
+            drop_out(expected); drop_out(r); drop_out(u);
+            if (!values || !structure) {
+                sp_bind(NULL); ray_release(t);
+                TEST_ASSERT_FMT(values && structure, "if symbols gen=%d case=%zu values=%d structure=%d",
+                                gen, i, (int)values, (int)structure);
+            }
+        }
+        sp_bind(NULL); ray_release(t);
+    }
+    PASS();
+}
+
+/* Separate output-count and condition-depth edges, with an independent
+ * successful two-group result and no-mask comparison on both sides. */
+static test_result_t test_select_parted_prunes_group_limits(void) {
+    static const struct { int outputs, not_depth, refs_edge; bool pruned; } cases[] = {
+        { 32, 0, 0, true }, { 33, 0, 0, false },
+        { 1, 24, 0, true }, { 1, 25, 0, false },
+        /* Four initial visits/refs, then 32 seven-visit/ref outputs.
+         * 28/29 extra NOT heads reach 256/257 for both counters. These
+         * pin the shared edge, not which counter rejects first. */
+        { 32, 0, 28, true }, { 32, 0, 29, false },
+    };
+    for (int gen = 0; gen < 2; gen++) {
+        char path[256];
+        snprintf(path, sizeof path, "%s/group_limits%d", ray_test_tmp(CS_TMP), gen);
+        ray_t* t = pdb_make_grouped_if(path, gen != 0);
+        TEST_ASSERT_TRUE(t && !RAY_IS_ERR(t));
+        sp_bind(t);
+        for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+            char cond[2048] = "", outs[16384] = "", q[20000], ref[22000];
+            size_t at = 0, out_at = 0;
+            for (int k = 0; k < cases[i].not_depth; k++)
+                at += (size_t)snprintf(cond + at, sizeof cond - at, "(not ");
+            at += (size_t)snprintf(cond + at, sizeof cond - at, "(> x 0)");
+            for (int k = 0; k < cases[i].not_depth; k++)
+                at += (size_t)snprintf(cond + at, sizeof cond - at, ")");
+            for (int k = 0; k < cases[i].outputs; k++) {
+                const char* c = cases[i].refs_edge ?
+                    (k < cases[i].refs_edge ? "(not (> x x))" : "(> x x)") : cond;
+                out_at += (size_t)snprintf(outs + out_at, sizeof outs - out_at,
+                                          " q%d:(sum (if %s a %s))", k, c,
+                                          cases[i].refs_edge ? "b" : "0");
+            }
+            snprintf(q, sizeof q, "(select {from:t where:(== date 2024.01.02) by:g%s})", outs);
+            snprintf(ref, sizeof ref, "(select {from:t where:(or false (== date 2024.01.02) (== date 2024.01.02)) by:g%s})", outs);
+#ifdef DEBUG
+            (void)ray_query_test_parted_pruned_sources(true);
+#endif
+            ray_t* r = ray_eval_str(q);
+            bool structure = true;
+#ifdef DEBUG
+            structure = ray_query_test_parted_pruned_sources(true) == (uint64_t)cases[i].pruned;
+#endif
+            ray_t* u = ray_eval_str(ref);
+#ifdef DEBUG
+            structure = structure && ray_query_test_parted_pruned_sources(true) == 0;
+#endif
+            bool values = r && !RAY_IS_ERR(r) && r->type == RAY_TABLE &&
+                          ray_table_nrows(r) == 2 && sp_same(r, u);
+            ray_t* expected = ray_eval_str(cases[i].not_depth % 2 ? "[10 0]" : "[60 6]");
+            values = values && expected && !RAY_IS_ERR(expected);
+            for (int k = 0; values && k < cases[i].outputs; k++) {
+                char name[24]; snprintf(name, sizeof name, "q%d", k);
+                ray_t* col = ray_table_col(r, ray_sym_intern(name, strlen(name)));
+                ray_t* edge_expected = cases[i].refs_edge ?
+                    ray_eval_str(k < cases[i].refs_edge ? "[70 6]" : "[600 20]") : NULL;
+                ray_t* want = cases[i].refs_edge ? edge_expected : expected;
+                values = col && !RAY_IS_ERR(col) && want && !RAY_IS_ERR(want) && t29_same(col, want);
+                drop_out(edge_expected);
+                if (col && RAY_IS_ERR(col)) ray_error_free(col);
+            }
+            drop_out(expected); drop_out(r); drop_out(u);
+            if (!values || !structure) {
+                sp_bind(NULL); ray_release(t);
+                TEST_ASSERT_FMT(values && structure, "group limits gen=%d case=%zu values=%d structure=%d",
+                                gen, i, (int)values, (int)structure);
+            }
+        }
+        sp_bind(NULL); ray_release(t);
+    }
+    PASS();
+}
+
+/* These statements check the new restricted grouped admission, not general
+ * IF locality. Duplicated top-level OR supplies a no-necessary-mask reference;
+ * exact independent values additionally pin NULL skipping and literal capture. */
+static test_result_t test_select_parted_prunes_grouped_if(void) {
+    static const struct {
+        const char* pred;
+        const char* outputs;
+        int64_t expected[4]; /* s(g7),s(g8),t(g7),t(g8) */
+        bool empty;
+        bool pruned;
+    } cases[] = {
+        { "(== date 2024.01.02)",
+          "s:(sum (if (> x 0) a b)) t:(sum (if (> x 0) b a))",
+          {460, 18, 210, 8}, false, true },
+        { "(== date 2024.01.02)",
+          "s:(sum (if (and (> x 0) (not (== x 2))) a b)) t:(sum (if (or (> x 0) (== x 0)) a b))",
+          {420, 22, 160, 11}, false, true },
+        { "(== date 2024.01.02)",
+          "s:(sum (if (> x 0) 3 2)) t:(sum (if (> x 0) 0Nl 5))",
+          {10, 10, 10, 10}, false, true },
+        { "(== date 2024.01.02)",
+          "s:(sum (if (> x 0) 0Nl 0Nl)) t:(sum (if (> x 0) qty qty))",
+          {0, 0, 80, 6}, false, true },
+        { "(== date 2024.01.02)",
+          "s:(sum (if (== act 'Accepted) qty 0)) t:(sum (if (!= act 'Accepted) qty 0))",
+          {50, 4, 30, 2}, false, true },
+        { "(== date 2024.01.02)",
+          "s:(sum (if (== 'Accepted act) qty 0)) t:(sum (if (!= 'Accepted act) qty 0))",
+          {50, 4, 30, 2}, false, true },
+        { "(== date 2024.01.02)",
+          "s:(sum (if (== act 'MissingGroupedIf1181) qty 0)) t:(sum (if (!= act 'MissingGroupedIf1181) qty 0))",
+          {0, 0, 80, 6}, false, true },
+        { "(> date 2024.01.03)",
+          "s:(sum (if (> x 0) a b)) t:(sum (if (> x 0) b a))",
+          {0, 0, 0, 0}, true, true },
+        { "(== date 2024.01.02)",
+          "s:(sum (if true a b)) t:(sum (if true b a))",
+          {70, 6, 600, 20}, false, false },
+        { "(== date 2024.01.02)",
+          "s:(sum (if (and (> x 0) (< x 2) (== x 1)) a b)) t:(sum (if (or (> x 0) (== x 0) (< x 0)) a b))",
+          {420, 22, 70, 6}, false, false },
+    };
+    for (int gen = 0; gen < 2; gen++) {
+        char path[256];
+        snprintf(path, sizeof path, "%s/group_if%d", ray_test_tmp(CS_TMP), gen);
+        ray_t* t = pdb_make_grouped_if(path, gen != 0);
+        TEST_ASSERT_TRUE(t && !RAY_IS_ERR(t));
+        pdb_grouped_if_bind(t);
+        for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+            char q[1024], ref[1536];
+            int n = snprintf(q, sizeof q, "(select {from:_prune_grouped_source where:%s by:g %s})", cases[i].pred, cases[i].outputs);
+            int m = snprintf(ref, sizeof ref, "(select {from:_prune_grouped_source where:(or false %s %s) by:g %s})",
+                cases[i].pred, cases[i].pred, cases[i].outputs);
+            if (n < 0 || (size_t)n >= sizeof q || m < 0 || (size_t)m >= sizeof ref) {
+                pdb_grouped_if_bind(NULL); ray_release(t); FAIL("grouped IF query buffer");
+            }
+#ifdef DEBUG
+            (void)ray_query_test_parted_pruned_sources(true);
+#endif
+            ray_t* r = ray_eval_str(q);
+#ifdef DEBUG
+            uint64_t created = ray_query_test_parted_pruned_sources(true);
+#endif
+            ray_t* u = ray_eval_str(ref);
+            bool structural = true;
+#ifdef DEBUG
+            structural = created == (uint64_t)cases[i].pruned && ray_query_test_parted_pruned_sources(true) == 0;
+#endif
+            bool values = pdb_grouped_if_values(r, cases[i].empty, cases[i].expected) &&
+                          pdb_grouped_if_values(u, cases[i].empty, cases[i].expected) && sp_same(r, u);
+            drop_out(r); drop_out(u);
+            if (!values || !structural) {
+                pdb_grouped_if_bind(NULL); ray_release(t);
+                TEST_ASSERT_FMT(values && structural, "gen %d case %zu: values=%d structural=%d: %s",
+                    gen, i, (int)values, (int)structural, q);
+            }
+        }
+        pdb_grouped_if_bind(NULL); ray_release(t);
+    }
+    PASS();
+}
+
+/* Partitions that differ row for row, so a wrong partition shows. */
+static const char* const pdb_mix_parts[3] = {
+    "(table [g x a b act qty] (list [7 7 7 7 8 8 8 8] [-1 1 0 2 -1 1 0 2] "
+    "[10 20 0Nl 40 0Nl 2 0Nl 4] [100 200 300 0Nl 5 0Nl 7 8] "
+    "(as 'SYM [\"Accepted\" \"\" \"New\" \"Accepted\" \"Accepted\" \"\" \"New\" \"Accepted\"]) "
+    "[10 0Nl 30 40 0Nl 2 0Nl 4]))",
+    "(table [g x a b act qty] (list [8 7 8 7 7 8 9 7] [2 -3 1 0 5 -1 1 2] "
+    "[3 0Nl 5 6 7 8 0Nl 1] [0Nl 11 12 13 14 15 16 17] "
+    "(as 'SYM [\"New\" \"New\" \"\" \"Rejected\" \"Accepted\" \"Accepted\" \"\" \"New\"]) "
+    "[1 2 0Nl 4 5 6 7 0Nl]))",
+    "(table [g x a b act qty] (list [9 9 7 8 7 8 7 8] [1 1 -1 0 3 2 1 -2] "
+    "[50 60 70 0Nl 90 100 0Nl 120] [1 2 3 4 0Nl 6 7 8] "
+    "(as 'SYM [\"Rejected\" \"\" \"Accepted\" \"New\" \"New\" \"Rejected\" \"Accepted\" \"\"]) "
+    "[0Nl 9 8 7 6 5 4 3]))",
+};
+
+/* The same rows three ways: parted (_pm_p), splayed (_pm_s, the partition
+ * key a column) and in memory (_pm_f). */
+static bool pdb_mix_bind(const char* root, bool compressed) {
+    char path[512], src[2048];
+    snprintf(path, sizeof path, "%s/.sym", root);
+    for (int p = 0; p < 3; p++) {
+        char dir[512];
+        snprintf(dir, sizeof dir, "%s/2024.01.0%d/t", root, p + 1);
+        ray_t* t = ray_eval_str(pdb_mix_parts[p]);
+        if (!t || RAY_IS_ERR(t) || t->type != RAY_TABLE) { drop_out(t); return false; }
+        ray_err_t err = ray_splay_save_mode(t, dir, path, compressed ? RAY_COMPRESS_ON : RAY_COMPRESS_OFF);
+        ray_release(t);
+        if (err != RAY_OK) return false;
+    }
+    ray_t* t = ray_read_parted(root, "t");
+    if (!t || RAY_IS_ERR(t)) { drop_out(t); return false; }
+    ray_env_set(ray_sym_intern("_pm_p", 5), t);
+    ray_release(t);
+    int n = snprintf(src, sizeof src, "(do (.db.splayed.set \"%s_s/t/\" _pm_p) "
+                     "(set _pm_s (.db.splayed.get \"%s_s/t/\")) 0)", root, root);
+    if (n < 0 || (size_t)n >= sizeof src) return false;
+    ray_t* r = ray_eval_str(src);
+    bool ok = r && !RAY_IS_ERR(r);
+    drop_out(r);
+    n = snprintf(src, sizeof src, "(do (set _pm_1 %s) (set _pm_2 %s) (set _pm_3 %s) "
+                 "(set _pm_f (table [date g x a b act qty] (list "
+                 "(concat (take 2024.01.01 8) (concat (take 2024.01.02 8) (take 2024.01.03 8))) "
+                 "(concat (at _pm_1 'g) (concat (at _pm_2 'g) (at _pm_3 'g))) "
+                 "(concat (at _pm_1 'x) (concat (at _pm_2 'x) (at _pm_3 'x))) "
+                 "(concat (at _pm_1 'a) (concat (at _pm_2 'a) (at _pm_3 'a))) "
+                 "(concat (at _pm_1 'b) (concat (at _pm_2 'b) (at _pm_3 'b))) "
+                 "(concat (at _pm_1 'act) (concat (at _pm_2 'act) (at _pm_3 'act))) "
+                 "(concat (at _pm_1 'qty) (concat (at _pm_2 'qty) (at _pm_3 'qty)))))) 0)",
+                 pdb_mix_parts[0], pdb_mix_parts[1], pdb_mix_parts[2]);
+    if (!ok || n < 0 || (size_t)n >= sizeof src) return false;
+    r = ray_eval_str(src);
+    ok = r && !RAY_IS_ERR(r);
+    drop_out(r);
+    return ok;
+}
+
+static void pdb_mix_unbind(void) {
+    static const char* const names[] = { "_pm_p", "_pm_s", "_pm_f", "_pm_r", "_pm_1", "_pm_2", "_pm_3" };
+    for (size_t i = 0; i < sizeof names / sizeof names[0]; i++)
+        ray_env_set(ray_sym_intern(names[i], strlen(names[i])), NULL);
+}
+
+/* A grouped sum(if) over a table partitioned by a TIMESTAMP key (directories
+ * YYYY.MM.DD.HH.MM.SS): a comparison of the key with a timestamp prunes as a
+ * DATE key's does (#1604); a date literal against it stays declined in the
+ * grouped proof.  Every answer equals the one with pruning off. */
+static test_result_t test_select_parted_prunes_grouped_if_ts_key(void) {
+    static const struct { const char* pred; bool pruned; } cases[] = {
+        { "(>= part 2024.01.16D00:00:00.000)", true },
+        { "(== part 2024.01.17D00:00:00.000)", true },
+        { "(< part 2024.01.16D00:00:00.000)", true },
+        { "(and (>= part 2024.01.16D00:00:00.000) (> x -1))", true },
+        { "(>= part 2024.01.16)", false },
+    };
+    static const char* const dirs[] = { "2024.01.15.10.00.00", "2024.01.16.00.00.00", "2024.01.17.00.00.00" };
+    for (int gen = 0; gen < 2; gen++) {
+        char root[256], sym_path[512];
+        snprintf(root, sizeof root, "%s/group_if_ts%d", ray_test_tmp(CS_TMP), gen);
+        snprintf(sym_path, sizeof sym_path, "%s/.sym", root);
+        for (int p = 0; p < 3; p++) {
+            char dir[512];
+            snprintf(dir, sizeof dir, "%s/%s/t", root, dirs[p]);
+            ray_t* t = ray_eval_str(
+                "(table [g x a b act qty] (list [7 7 7 7 8 8 8 8] "
+                "[-1 1 0 2 -1 1 0 2] [10 20 0Nl 40 0Nl 2 0Nl 4] "
+                "[100 200 300 0Nl 5 0Nl 7 8] "
+                "(as 'SYM [\"Accepted\" \"\" \"New\" \"Accepted\" \"Accepted\" \"\" \"New\" \"Accepted\"]) "
+                "[10 0Nl 30 40 0Nl 2 0Nl 4]))");
+            TEST_ASSERT_TRUE(t && !RAY_IS_ERR(t) && t->type == RAY_TABLE);
+            ray_err_t err = ray_splay_save_mode(t, dir, sym_path, gen ? RAY_COMPRESS_ON : RAY_COMPRESS_OFF);
+            ray_release(t);
+            TEST_ASSERT_TRUE(err == RAY_OK);
+        }
+        ray_t* t = ray_read_parted(root, "t");
+        TEST_ASSERT_TRUE(t && !RAY_IS_ERR(t));
+        pdb_grouped_if_bind(t);
+        for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+            char q[1024], ref[1536];
+            const char* out = "s:(sum (if (> x 0) a b)) t:(sum (if (== act 'Accepted) qty 0))";
+            snprintf(q, sizeof q, "(select {from:_prune_grouped_source where:%s by:g %s})", cases[i].pred, out);
+            snprintf(ref, sizeof ref, "(select {from:_prune_grouped_source where:(or false %s %s) by:g %s})",
+                     cases[i].pred, cases[i].pred, out);
+#ifdef DEBUG
+            (void)ray_query_test_parted_pruned_sources(true);
+#endif
+            ray_t* r = ray_eval_str(q);
+            bool structure = true;
+#ifdef DEBUG
+            structure = ray_query_test_parted_pruned_sources(true) == (cases[i].pruned ? 1u : 0u);
+#endif
+            ray_t* u = ray_eval_str(ref);
+#ifdef DEBUG
+            structure = structure && ray_query_test_parted_pruned_sources(true) == 0;
+#endif
+            bool values = r && !RAY_IS_ERR(r) && r->type == RAY_TABLE && sp_same(r, u);
+            drop_out(r); drop_out(u);
+            if (!values || !structure) {
+                pdb_grouped_if_bind(NULL); ray_release(t);
+                TEST_ASSERT_FMT(values && structure, "grouped if ts key gen=%d case=%zu values=%d structure=%d",
+                                gen, i, (int)values, (int)structure);
+            }
+        }
+        pdb_grouped_if_bind(NULL); ray_release(t);
+    }
+    PASS();
+}
+
+/* SUM(IF) beside other aggregates, and grouped by a SYM column. Each answer
+ * equals, cell for cell, the unpruned parted answer (in order), and the
+ * splayed and in-memory answers sorted by the key; the part-prune counter
+ * pins which shapes prune. Declined: an unproven companion (a bare
+ * projection, COUNT(DISTINCT)), an output name another output spells, a
+ * composite or partition-key BY. */
+static test_result_t test_select_parted_prunes_grouped_if_mixed(void) {
+    static const struct {
+        const char* pred;
+        const char* by;
+        const char* outputs;
+        uint64_t pruned;           /* partitions dropped; 0: declined */
+        const char* want;          /* optional: (at <sorted> 's) */
+    } cases[] = {
+        { "(== date 2024.01.02)", "g", "s:(sum (if (> x 0) a b)) m:(sum qty)", 2, "[32 23 0]" },
+        { "(== date 2024.01.02)", "g",
+          "s:(sum (if (> x 0) a b)) c:(count qty) v:(avg a) lo:(min b) hi:(max qty)", 2, "[32 23 0]" },
+        { "(== date 2024.01.02)", "g", "s:(sum (if (== act 'New) qty 0)) f:(first act) l:(last qty) md:(med a)", 2, "[2 1 0]" },
+        { "(== date 2024.01.02)", "g", "qty:(sum qty) s:(sum (if (!= act 'New) 1 0))", 2, NULL },
+        { "(and (== date 2024.01.02) (!= act 'Rejected))", "g", "s:(sum (if (> x 0) a b)) n:(count b)", 2, NULL },
+        { "(>= date 2024.01.02)", "g", "s:(sum (if (> x 0) a b)) m:(sum (+ qty a))", 1, NULL },
+        { "(== date 2024.01.02)", "act", "s:(sum (if (> x 0) a b)) m:(sum qty)", 2, "[5 22 15 13]" },
+        { "(== date 2024.01.02)", "act", "s:(sum (if (> x 0) a b)) t:(sum (if (<= x 0) a b))", 2, NULL },
+        { "(>= date 2024.01.02)", "act", "s:(sum (if (and (> x 0) (!= g 9)) a 0)) f:(first g) c:(count x)", 1, NULL },
+        { "(== date 2024.01.02)", "g", "s:(sum (if (> x 0) a b)) q:qty", 0, NULL },
+        { "(== date 2024.01.02)", "g", "s:(sum (if (> x 0) a b)) c:(count (distinct act))", 0, NULL },
+        { "(== date 2024.01.02)", "g", "a:(sum qty) s:(sum (if (> x 0) a b))", 0, NULL },
+        { "(== date 2024.01.02)", "[g act]", "s:(sum (if (> x 0) a b)) m:(sum qty)", 0, NULL },
+        { "(== date 2024.01.02)", "date", "s:(sum (if (> x 0) a b)) m:(sum qty)", 0, NULL },
+    };
+    for (int gen = 0; gen < 2; gen++) {
+        char root[256];
+        snprintf(root, sizeof root, "%s/group_mix%d", ray_test_tmp(CS_TMP), gen);
+        if (!pdb_mix_bind(root, gen != 0)) { pdb_mix_unbind(); FAIL("grouped mix fixture"); }
+        for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+            /* sorted by the whole key: a composite one sorts by its columns */
+            char key[32];
+            snprintf(key, sizeof key, cases[i].by[0] == '[' ? "%s" : "'%s", cases[i].by);
+            char q[1024], ref[1536], flat[1536], spl[1536], want[64];
+            int n0 = snprintf(q, sizeof q, "(select {from:_pm_p where:%s by:%s %s})",
+                              cases[i].pred, cases[i].by, cases[i].outputs);
+            int n1 = snprintf(ref, sizeof ref, "(select {from:_pm_p where:(or false %s %s) by:%s %s})",
+                              cases[i].pred, cases[i].pred, cases[i].by, cases[i].outputs);
+            int n2 = snprintf(flat, sizeof flat, "(xasc (select {from:_pm_f where:%s by:%s %s}) %s)",
+                              cases[i].pred, cases[i].by, cases[i].outputs, key);
+            int n3 = snprintf(spl, sizeof spl, "(xasc (select {from:_pm_s where:%s by:%s %s}) %s)",
+                              cases[i].pred, cases[i].by, cases[i].outputs, key);
+            int n4 = snprintf(want, sizeof want, "(at (xasc _pm_r %s) 's)", key);
+            if (n0 < 0 || (size_t)n0 >= sizeof q || n1 < 0 || (size_t)n1 >= sizeof ref ||
+                n2 < 0 || (size_t)n2 >= sizeof flat || n3 < 0 || (size_t)n3 >= sizeof spl ||
+                n4 < 0 || (size_t)n4 >= sizeof want) {
+                pdb_mix_unbind(); FAIL("grouped mix query buffer");
+            }
+            uint64_t runs0, parts0, runs1, parts1, runs2, parts2;
+            ray_query_test_part_prune(&runs0, &parts0);
+            ray_t* r = ray_eval_str(q);
+            ray_query_test_part_prune(&runs1, &parts1);
+            ray_t* u = ray_eval_str(ref);
+            ray_query_test_part_prune(&runs2, &parts2);
+            bool counted = runs1 - runs0 == (cases[i].pruned ? 1u : 0u) &&
+                           parts1 - parts0 == cases[i].pruned && runs2 == runs1 && parts2 == parts1;
+            bool values = r && !RAY_IS_ERR(r) && r->type == RAY_TABLE && ray_table_nrows(r) > 0 && sp_same(r, u);
+            if (values) ray_env_set(ray_sym_intern("_pm_r", 5), r);
+            char sorted[96];
+            snprintf(sorted, sizeof sorted, "(xasc _pm_r %s)", key);
+            ray_t* rs = values ? ray_eval_str(sorted) : NULL;
+            ray_t* f = values ? ray_eval_str(flat) : NULL;
+            ray_t* sp = values ? ray_eval_str(spl) : NULL;
+            values = values && t29_same(rs, f) && t29_same(rs, sp);
+            if (values && cases[i].want) {
+                ray_t* got = ray_eval_str(want);
+                ray_t* exp = ray_eval_str(cases[i].want);
+                values = got && exp && !RAY_IS_ERR(got) && !RAY_IS_ERR(exp) && t29_same(got, exp);
+                drop_out(got); drop_out(exp);
+            }
+            drop_out(rs); drop_out(f); drop_out(sp); drop_out(r); drop_out(u);
+            if (!values || !counted) {
+                pdb_mix_unbind();
+                TEST_ASSERT_FMT(values && counted, "grouped mix gen %d case %zu: values=%d counted=%d "
+                                "(runs %llu parts %llu): %s", gen, i, (int)values, (int)counted,
+                                (unsigned long long)(runs1 - runs0), (unsigned long long)(parts1 - parts0), q);
+            }
+        }
+        pdb_mix_unbind();
+    }
+    PASS();
+}
+
+/* A cast of literals used as a comparison's bound prunes as the literal it
+ * denotes (#1742): (as 'DATE "…") and (as (quote DATE) "…") on the
+ * partition key drop the partitions the literal drops, also beside another
+ * conjunct.  A cast that raises narrows nothing and raises as unpruned.
+ * Each answer equals the select with pruning off, (or false p p). */
+static test_result_t test_select_parted_prunes_cast_bound(void) {
+    static const struct { const char* pred; uint64_t pruned; } cases[] = {
+        { "(== date 2024.01.02)", 2 },
+        { "(== date (as 'DATE \"2024.01.02\"))", 2 },
+        { "(== date (as (quote DATE) \"2024.01.02\"))", 2 },
+        { "(>= date (as (quote DATE) 8767))", 1 },
+        { "(and (== date (as (quote DATE) \"2024.01.03\")) (> qty 0))", 2 },
+        /* an in set is left as written: admitted, not folded */
+        { "(in date (as (quote DATE) (list 8766 8768)))", 0 },
+        { "(== date (as (quote DATE) 0Nl))", 0 },
+    };
+    for (int gen = 0; gen < 2; gen++) {
+        char root[256];
+        snprintf(root, sizeof root, "%s/cast_bound%d", ray_test_tmp(CS_TMP), gen);
+        if (!pdb_mix_bind(root, gen != 0)) { pdb_mix_unbind(); FAIL("cast bound fixture"); }
+        for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+            char q[512], ref[768];
+            snprintf(q, sizeof q, "(select {from:_pm_p where:%s n:(count qty) s:(sum qty) a:(min a)})", cases[i].pred);
+            snprintf(ref, sizeof ref, "(select {from:_pm_p where:(or false %s %s) n:(count qty) s:(sum qty) a:(min a)})",
+                     cases[i].pred, cases[i].pred);
+            uint64_t runs0, parts0, runs1, parts1;
+            ray_query_test_part_prune(&runs0, &parts0);
+            ray_t* r = ray_eval_str(q);
+            ray_query_test_part_prune(&runs1, &parts1);
+            ray_t* u = ray_eval_str(ref);
+            bool counted = parts1 - parts0 == cases[i].pruned && runs1 - runs0 == (cases[i].pruned ? 1u : 0u);
+            bool values = r && !RAY_IS_ERR(r) && u && !RAY_IS_ERR(u) && sp_same(r, u);
+            drop_out(r); drop_out(u);
+            if (!values || !counted) {
+                pdb_mix_unbind();
+                TEST_ASSERT_FMT(values && counted, "cast bound gen %d: %s: values=%d pruned %llu, want %llu",
+                                gen, cases[i].pred, (int)values, (unsigned long long)(parts1 - parts0),
+                                (unsigned long long)cases[i].pruned);
+            }
+        }
+        /* a cast that raises: the same error pruned and unpruned, and nothing pruned by it */
+        uint64_t runs0, parts0, runs1, parts1;
+        ray_query_test_part_prune(&runs0, &parts0);
+        ray_t* e1 = ray_eval_str("(select {from:_pm_p where:(== date (as (quote DATE) \"bad\")) n:(count qty)})");
+        ray_query_test_part_prune(&runs1, &parts1);
+        ray_t* e2 = ray_eval_str("(select {from:_pm_p where:(or false (== date (as (quote DATE) \"bad\")) (== date (as (quote DATE) \"bad\"))) n:(count qty)})");
+        bool raised = e1 && RAY_IS_ERR(e1) && e2 && RAY_IS_ERR(e2) &&
+                      strcmp(ray_err_code(e1), ray_err_code(e2)) == 0 && parts1 == parts0;
+        if (e1 && RAY_IS_ERR(e1)) ray_error_free(e1); else drop_out(e1);
+        if (e2 && RAY_IS_ERR(e2)) ray_error_free(e2); else drop_out(e2);
+        if (!raised) { pdb_mix_unbind(); FAIL("a raising cast bound"); }
+        pdb_mix_unbind();
+    }
+    PASS();
+}
+
+/* Local canonical-looking heads and earlier output aliases must not be
+ * mistaken for the native, fresh-name grammar. Keep one admitted control so
+ * blanket rejection cannot satisfy the decline assertions. */
+static test_result_t test_select_parted_prunes_grouped_if_captures(void) {
+    /* These concrete lexical calls intentionally retain their evaluator
+     * semantics. A local IF is no special form, but the builtin it holds
+     * chooses per row over a boolean condition vector, as `if` does, so it
+     * answers the same values; only the pruning is declined. A local NOT only stops the DAG
+     * lowering; the `if` still chooses per row over the evaluated condition
+     * (#1300). A local SUM still aggregates the rowwise-lowered inner IF in
+     * this query shape. */
+    static const struct { const char* local; bool pruned; int64_t expected[4]; } heads[] = {
+        { NULL,  true,  { 370, 13, 300, 13 } },
+        { "if",  false, { 370, 13, 300, 13 } },
+        { "sum", false, { 370, 13, 300, 13 } },
+        { "not", false, { 370, 13, 300, 13 } },
+    };
+    for (int gen = 0; gen < 2; gen++) {
+        char path[256];
+        snprintf(path, sizeof path, "%s/group_capture%d", ray_test_tmp(CS_TMP), gen);
+        ray_t* t = pdb_make_grouped_if(path, gen != 0);
+        TEST_ASSERT_TRUE(t && !RAY_IS_ERR(t));
+        pdb_grouped_if_bind(t);
+        for (size_t i = 0; i < sizeof heads / sizeof heads[0]; i++) {
+            const int64_t* expected = heads[i].expected;
+            char q[1024], ref[1536], actual[1536], reference[2048];
+            const char* pred = "(== date 2024.01.02)";
+            const char* output = "by:g s:(sum (if (not (== x 0)) a b)) t:(sum (if (not (== x 0)) b a))";
+            int a = snprintf(q, sizeof q, "(select {from:_prune_grouped_source where:%s %s})", pred, output);
+            int b = snprintf(ref, sizeof ref, "(select {from:_prune_grouped_source where:(or false %s %s) %s})", pred, pred, output);
+            int c, d;
+            if (heads[i].local) {
+                c = snprintf(actual, sizeof actual, "((fn [%s] %s) %s)", heads[i].local, q, heads[i].local);
+                d = snprintf(reference, sizeof reference, "((fn [%s] %s) %s)", heads[i].local, ref, heads[i].local);
+            } else {
+                c = snprintf(actual, sizeof actual, "%s", q);
+                d = snprintf(reference, sizeof reference, "%s", ref);
+            }
+            if (a < 0 || (size_t)a >= sizeof q || b < 0 || (size_t)b >= sizeof ref ||
+                c < 0 || (size_t)c >= sizeof actual || d < 0 || (size_t)d >= sizeof reference) {
+                pdb_grouped_if_bind(NULL); ray_release(t); FAIL("grouped capture query buffer");
+            }
+#ifdef DEBUG
+            (void)ray_query_test_parted_pruned_sources(true);
+#endif
+            ray_t* r = ray_eval_str(actual);
+#ifdef DEBUG
+            uint64_t created = ray_query_test_parted_pruned_sources(true);
+#endif
+            ray_t* u = ray_eval_str(reference);
+            bool values = pdb_grouped_if_values(r, false, expected) &&
+                          pdb_grouped_if_values(u, false, expected) && sp_same(r, u);
+            bool structural = true;
+#ifdef DEBUG
+            structural = created == (uint64_t)heads[i].pruned &&
+                         ray_query_test_parted_pruned_sources(true) == 0;
+#endif
+            drop_out(r); drop_out(u);
+            if (!values || !structural) {
+                pdb_grouped_if_bind(NULL); ray_release(t);
+                TEST_ASSERT_FMT(values && structural, "group capture gen %d case %zu: values=%d structural=%d: %s",
+                                gen, i, (int)values, (int)structural, actual);
+            }
+        }
+        /* Tick-quoted Accepted resolves to the preceding grouped output,
+         * not a literal string. Preserve the owned reaggregation refusal. */
+        const char* outputs = "by:g Accepted:(sum (if (== act 'New) qty 0)) s:(sum (if (== act 'Accepted) qty 0)) t:(sum (if (!= act 'Accepted) qty 0))";
+        char q[1024], ref[1536];
+        int a = snprintf(q, sizeof q, "(select {from:_prune_grouped_source where:(== date 2024.01.02) %s})", outputs);
+        int b = snprintf(ref, sizeof ref, "(select {from:_prune_grouped_source where:(or false (== date 2024.01.02) (== date 2024.01.02)) %s})", outputs);
+        if (a < 0 || (size_t)a >= sizeof q || b < 0 || (size_t)b >= sizeof ref) {
+            pdb_grouped_if_bind(NULL); ray_release(t); FAIL("grouped alias query buffer");
+        }
+#ifdef DEBUG
+        (void)ray_query_test_parted_pruned_sources(true);
+#endif
+        ray_t* r = ray_eval_str(q);
+        /* Error detail is thread-local: inspect it before the next eval. */
+        const char* msg = ray_error_msg();
+        bool actual_error = r && RAY_IS_ERR(r) && !strcmp(ray_err_code(r), "domain") &&
+                            msg && strstr(msg, "`Accepted`") && strstr(msg, "cannot be aggregated again");
+#ifdef DEBUG
+        uint64_t created = ray_query_test_parted_pruned_sources(true);
+#endif
+        ray_t* u = ray_eval_str(ref);
+        msg = ray_error_msg();
+        bool reference_error = u && RAY_IS_ERR(u) && !strcmp(ray_err_code(u), "domain") &&
+                               msg && strstr(msg, "`Accepted`") && strstr(msg, "cannot be aggregated again");
+        bool errors = actual_error && reference_error;
+        bool structural = true;
+#ifdef DEBUG
+        structural = created == 0 && ray_query_test_parted_pruned_sources(true) == 0;
+#endif
+        drop_out(r); drop_out(u);
+        pdb_grouped_if_bind(NULL); ray_release(t);
+        TEST_ASSERT_FMT(errors && structural, "group alias gen %d: domain=%d structural=%d", gen, (int)errors, (int)structural);
+    }
+    PASS();
+}
+
+/* Canonical-looking heads with lexical bindings, quoted heads and opaque
+ * effectful helpers remain conservative. Compare the same query without a
+ * necessary mask; do not assume scalar rebinding dictates query lowering. */
+static test_result_t test_select_parted_prunes_head_bindings(void) {
+    static const struct { const char* names; const char* args; const char* pred; const char* output; } qs[] = {
+        { "not", "not", "(and (== date 2024.01.02) (not (< a 8)))", "a: a" },
+        { "if", "if", "(== date 2024.01.02)", "q: (if (< a 8) a 0)" },
+        { "first", "first", "(== date 2024.01.02)", "by: b f: (first a) l: (last a)" },
+        { "count distinct", "count distinct", "(== date 2024.01.02)", "c: (count (distinct a))" },
+        { "", "", "(== date 2024.01.02)", "s: ('sum a)" },
+        { "f", "(fn [x] (do (set _prune_hits (+ _prune_hits 1)) x))", "(== date 2024.01.02)", "a: (f a)" },
+    };
+    for (int gen = 0; gen < 2; gen++) {
+        char path[256];
+        snprintf(path, sizeof path, "%s/heads%d", ray_test_tmp(CS_TMP), gen);
+        ray_t* t = pdb_make(path, gen ? 7 : 0, false);
+        TEST_ASSERT_TRUE(t && !RAY_IS_ERR(t));
+        sp_bind(t);
+        for (size_t i = 0; i < sizeof qs / sizeof qs[0]; i++) {
+            char q[1024], ref[1536];
+            snprintf(q, sizeof q, "((fn [%s] (select {from: t where: %s %s})) %s)",
+                     qs[i].names, qs[i].pred, qs[i].output, qs[i].args);
+            snprintf(ref, sizeof ref, "((fn [%s] (select {from: t where: (or false %s %s) %s})) %s)",
+                     qs[i].names, qs[i].pred, qs[i].pred, qs[i].output, qs[i].args);
+            drop_out(ray_eval_str("(set _prune_hits 0)"));
+#ifdef DEBUG
+            (void)ray_query_test_parted_pruned_sources(true);
+#endif
+            ray_t* r = ray_eval_str(q);
+#ifdef DEBUG
+            uint64_t created = ray_query_test_parted_pruned_sources(true);
+#endif
+            ray_t* u = ray_eval_str(ref);
+            bool structural = true;
+#ifdef DEBUG
+            structural = created == 0 && ray_query_test_parted_pruned_sources(true) == 0;
+#endif
+            bool values = r && !RAY_IS_ERR(r) && r->type == RAY_TABLE && sp_same(r, u);
+#ifdef DEBUG
+            structural = structural && ray_query_test_parted_pruned_sources(true) == 0;
+#endif
+            drop_out(r); drop_out(u);
+            bool effect = true;
+            if (i == 5) {
+                ray_t* seen = ray_eval_str("(> _prune_hits 0)");
+                effect = seen && !RAY_IS_ERR(seen) && seen->type == -RAY_BOOL && seen->b8;
+                drop_out(seen);
+            }
+            if (!values || !structural || !effect) {
+                sp_bind(NULL); ray_release(t);
+                TEST_ASSERT_FMT(values && structural && effect, "head gen %d case %zu: values=%d structural=%d effect=%d: %s",
+                                gen, i, (int)values, (int)structural, (int)effect, q);
+            }
+        }
+        sp_bind(NULL); ray_release(t);
+    }
     PASS();
 }
 
@@ -4581,6 +5590,236 @@ static test_result_t test_select_parted_prunes_mixed(void) {
     }
     sp_bind(NULL);
     ray_release(t0);
+    PASS();
+}
+
+/* Head names present as real parted columns are not canonical call heads
+ * for pruning. LAST, absent from the schema, is a positive control so an
+ * unrelated source-shape rejection cannot satisfy all the assertions. */
+static ray_t* pdb_make_head_columns(const char* root, unsigned gen2) {
+    static const char* const names[] = { "not", "if", "first", "distinct" };
+    for (int p = 0; p < 3; p++) {
+        /* The caller has a 256-byte root; leave room for the date suffix. */
+        char dir[512]; snprintf(dir, sizeof dir, "%s/2024.01.0%d/t", root, p + 1);
+        ray_t* t = ray_table_new(6);
+        ray_t* a = i64_col(3000, 3 + p);
+        ray_t* b = i64_col(3000, 5);
+        for (int64_t i = 0; i < 3000; i++) ((int64_t*)ray_data(b))[i] += p;
+        t = ray_table_add_col(t, ray_sym_intern("a", 1), a);
+        if (t && !RAY_IS_ERR(t)) t = ray_table_add_col(t, ray_sym_intern("b", 1), b);
+        for (size_t i = 0; i < sizeof names / sizeof names[0] && t && !RAY_IS_ERR(t); i++)
+            t = ray_table_add_col(t, ray_sym_intern(names[i], strlen(names[i])), a);
+        ray_release(a); ray_release(b);
+        if (!t || RAY_IS_ERR(t)) { drop_out(t); return NULL; }
+        ray_err_t e = ray_splay_save_mode(t, dir, NULL,
+            (gen2 >> p) & 1 ? RAY_COMPRESS_ON : RAY_COMPRESS_OFF);
+        ray_release(t);
+        if (e != RAY_OK) return NULL;
+    }
+    ray_t* t = ray_read_parted(root, "t");
+    if (t && RAY_IS_ERR(t)) { ray_error_free(t); return NULL; }
+    return t;
+}
+static test_result_t test_select_parted_prunes_table_heads(void) {
+    static const struct { const char* pred; const char* output; uint64_t expected; } qs[] = {
+        { "(and (== date 2024.01.02) (not (< a 8)))", "a: a", 0 },
+        { "(== date 2024.01.02)", "q: (if (< a 8) a b)", 0 },
+        { "(== date 2024.01.02)", "by: b q: (first a)", 0 },
+        { "(== date 2024.01.02)", "q: (count (distinct a))", 0 },
+        { "(== date 2024.01.02)", "by: b q: (last a)", 1 },
+    };
+    for (int gen = 0; gen < 2; gen++) {
+        char path[256]; snprintf(path, sizeof path, "%s/tableheads%d", ray_test_tmp(CS_TMP), gen);
+        ray_t* t = pdb_make_head_columns(path, gen ? 7 : 0);
+        TEST_ASSERT_TRUE(t && !RAY_IS_ERR(t));
+        sp_bind(t);
+        for (size_t i = 0; i < sizeof qs / sizeof qs[0]; i++) {
+            char q[512], ref[768];
+            snprintf(q, sizeof q, "(select {from: t where: %s %s})", qs[i].pred, qs[i].output);
+            snprintf(ref, sizeof ref, "(select {from: t where: (or false %s %s) %s})",
+                     qs[i].pred, qs[i].pred, qs[i].output);
+            uint64_t created = 0, reference = 0;
+#ifdef DEBUG
+            (void)ray_query_test_parted_pruned_sources(true);
+#endif
+            ray_t* r = ray_eval_str(q);
+#ifdef DEBUG
+            created = ray_query_test_parted_pruned_sources(true);
+#endif
+            ray_t* u = ray_eval_str(ref);
+            /* Shadowed call heads may be rejected by ordinary evaluation. Preserve
+             * its error category, rather than inventing scalar-namespace semantics.
+             * LAST must still succeed, proving that this source can be pruned. */
+            bool values = r && u && RAY_IS_ERR(r) && RAY_IS_ERR(u)
+                ? strcmp(ray_err_code(r), ray_err_code(u)) == 0
+                : r && u && !RAY_IS_ERR(r) && !RAY_IS_ERR(u) &&
+                  r->type == RAY_TABLE && u->type == RAY_TABLE && sp_same(r, u);
+            if (i == 4 && (!r || RAY_IS_ERR(r) || r->type != RAY_TABLE)) values = false;
+            bool structural = true;
+#ifdef DEBUG
+            reference = ray_query_test_parted_pruned_sources(true);
+            structural = created == qs[i].expected && reference == 0;
+#endif
+            drop_out(r); drop_out(u);
+            if (!values || !structural) {
+                sp_bind(NULL); ray_release(t);
+                TEST_ASSERT_FMT(values && structural,
+                    "table head gen %d case %zu: values=%d created=%llu expected=%llu reference=%llu: %s",
+                    gen, i, (int)values, (unsigned long long)created,
+                    (unsigned long long)qs[i].expected, (unsigned long long)reference, q);
+            }
+        }
+        sp_bind(NULL); ray_release(t);
+    }
+    PASS();
+}
+
+/* Build genuine compact-width runtime SYM clause keys, not a forged header.
+ * The parsed clause expressions remain unevaluated; the public SELECT entry
+ * receives a normal dictionary value. */
+static ray_t* pdb_select_key_width(const char* clauses, uint8_t width) {
+    ray_t* d = ray_eval_str(clauses);
+    if (!d || RAY_IS_ERR(d)) return d ? d : ray_error("oom", NULL);
+    ray_t* old_keys = ray_dict_keys(d);
+    ray_t* vals = ray_dict_vals(d);
+    if (d->type != RAY_DICT || !old_keys || old_keys->type != RAY_SYM || !vals || vals->type != RAY_LIST) {
+        ray_release(d);
+        return ray_error("type", "compact clause fixture: expected dictionary");
+    }
+    ray_t* keys = ray_sym_vec_new(width, old_keys->len);
+    if (!keys || RAY_IS_ERR(keys)) { ray_release(d); return keys ? keys : ray_error("oom", NULL); }
+    for (int64_t i = 0; i < old_keys->len; i++) {
+        int64_t id = ray_vec_get_sym_id(old_keys, i);
+        if (id <= 0 || (uint64_t)id >= UINT16_MAX) {
+            ray_release(keys); ray_release(d);
+            return ray_error("domain", "compact clause fixture: runtime id outside W16 range");
+        }
+        if (width == RAY_SYM_W16) ((uint16_t*)ray_data(keys))[i] = (uint16_t)id;
+        else ((uint32_t*)ray_data(keys))[i] = (uint32_t)id;
+    }
+    keys->len = old_keys->len; /* freshly allocated initialized cells, all non-NULL */
+    ray_retain(vals);
+    ray_t* compact = ray_dict_new(keys, vals); /* consumes both sides */
+    ray_release(d);
+    if (!compact || RAY_IS_ERR(compact)) return compact ? compact : ray_error("oom", NULL);
+    ray_t* r = ray_select(&compact, 1);
+    ray_release(compact);
+    return r;
+}
+
+static test_result_t test_select_parted_prunes_dictionary_key_widths(void) {
+    static const uint8_t widths[] = { RAY_SYM_W16, RAY_SYM_W32 };
+    for (int gen = 0; gen <= 1; gen++) {
+        char path[256]; snprintf(path, sizeof(path), "%s/compact_keys%d", ray_test_tmp(CS_TMP), gen);
+        ray_t* t = pdb_make(path, gen ? 7u : 0u, false);
+        TEST_ASSERT_TRUE(t && !RAY_IS_ERR(t));
+        sp_bind(t);
+        for (size_t wi = 0; wi < sizeof(widths)/sizeof(widths[0]); wi++) {
+            for (int alias = 0; alias <= 1; alias++) {
+                const char* name = alias ? "a" : "q";
+                char actual[256], reference[320];
+                snprintf(actual, sizeof(actual), "{%s:(if (< a 8) a 0) from:t where:(== date 2024.01.02)}", name);
+                snprintf(reference, sizeof(reference), "{%s:(if (< a 8) a 0) from:t where:(or false (== date 2024.01.02) (== date 2024.01.02))}", name);
+#ifdef DEBUG
+                ray_query_test_parted_pruned_sources(true);
+#endif
+                ray_t* r = pdb_select_key_width(actual, widths[wi]);
+                uint64_t created = 0, ref_created = 0;
+#ifdef DEBUG
+                created = ray_query_test_parted_pruned_sources(true);
+#endif
+                ray_t* u = pdb_select_key_width(reference, widths[wi]);
+#ifdef DEBUG
+                ref_created = ray_query_test_parted_pruned_sources(true);
+#endif
+                bool values = r && u && !RAY_IS_ERR(r) && !RAY_IS_ERR(u) &&
+                              r->type == RAY_TABLE && u->type == RAY_TABLE && sp_same(r, u);
+                bool structural = true;
+#ifdef DEBUG
+                /* named like the column `a` it reads, the IF is pruned too:
+                 * no later output reads `a` (#1698) */
+                structural = created == 1u && ref_created == 0;
+#endif
+                drop_out(r); drop_out(u);
+                if (!values || !structural) {
+                    sp_bind(NULL); ray_release(t);
+                    TEST_ASSERT_FMT(false, "compact query keys gen=%d width=%u alias=%d values=%d created=%llu reference=%llu",
+                                    gen, (unsigned)widths[wi], alias, values,
+                                    (unsigned long long)created, (unsigned long long)ref_created);
+                }
+            }
+        }
+        sp_bind(NULL); ray_release(t);
+    }
+    PASS();
+}
+
+/* TAKE is evaluated after pruning admission. Preserve the unpruned query's
+ * effective behavior and exactly-once effect even if TAKE changes a head. */
+static test_result_t test_select_parted_prunes_take_head_effects(void) {
+    for (int gen = 0; gen <= 1; gen++) {
+        char path[256]; snprintf(path, sizeof(path), "%s/take_heads%d", ray_test_tmp(CS_TMP), gen);
+        ray_t* t = pdb_make(path, gen ? 7u : 0u, false);
+        TEST_ASSERT_TRUE(t && !RAY_IS_ERR(t));
+        sp_bind(t);
+        for (int which = 0; which < 2; which++) {
+            const char* head = which ? "first" : "not";
+            const char* output = which ? "(first a)" : "(sum a)";
+            const char* by = which ? " by:date" : "";
+            const char* where = which ? "(== date 2024.01.02)" : "(and (== date 2024.01.02) (not (< a 4)))";
+            const char* replacement = which ? "(fn [_x] (count (at t 'a)))" : "(fn [_x] _x)";
+            char setup[256], restore[128], effect[512], actual[1024], reference[1280];
+            snprintf(setup, sizeof(setup), "(do (set _prune_saved_head %s) (set _prune_take_hits 0))", head);
+            snprintf(restore, sizeof(restore), "(set %s _prune_saved_head)", head);
+            snprintf(effect, sizeof(effect), "(do (set _prune_take_hits (+ _prune_take_hits 1)) (set %s %s) 1)", head, replacement);
+            snprintf(actual, sizeof(actual), "(select {q:%s from:t where:%s%s take:%s})", output, where, by, effect);
+            snprintf(reference, sizeof(reference), "(select {q:%s from:t where:(or false %s %s)%s take:%s})", output, where, where, by, effect);
+            ray_t* init = ray_eval_str(setup);
+            bool ready = init && !RAY_IS_ERR(init);
+            drop_out(init);
+#ifdef DEBUG
+            ray_query_test_parted_pruned_sources(true);
+#endif
+            ray_t* r = ready ? ray_eval_str(actual) : NULL;
+            /* Demand under the changed binding, before restoring the head. */
+            ray_t* r_wire = r && !RAY_IS_ERR(r) && r->type == RAY_TABLE ? ray_ser(r) : NULL;
+            uint64_t created = 0, ref_created = 0;
+#ifdef DEBUG
+            created = ray_query_test_parted_pruned_sources(true);
+#endif
+            ray_t* reset = ray_eval_str(restore);
+            bool restored = reset && !RAY_IS_ERR(reset);
+            drop_out(reset);
+            ray_t* u = ready && restored ? ray_eval_str(reference) : NULL;
+            ray_t* u_wire = u && !RAY_IS_ERR(u) && u->type == RAY_TABLE ? ray_ser(u) : NULL;
+#ifdef DEBUG
+            ref_created = ray_query_test_parted_pruned_sources(true);
+#endif
+            reset = ray_eval_str(restore);
+            restored = restored && reset && !RAY_IS_ERR(reset);
+            drop_out(reset);
+            ray_t* hits = ray_eval_str("_prune_take_hits");
+            bool values = r && u && !RAY_IS_ERR(r) && !RAY_IS_ERR(u) &&
+                          r->type == RAY_TABLE && u->type == RAY_TABLE &&
+                          r_wire && u_wire && !RAY_IS_ERR(r_wire) && !RAY_IS_ERR(u_wire) &&
+                          r_wire->len == u_wire->len &&
+                          memcmp(ray_data(r_wire), ray_data(u_wire), (size_t)r_wire->len) == 0 && sp_same(r, u);
+            bool once_each = hits && !RAY_IS_ERR(hits) && hits->type == -RAY_I64 && hits->i64 == 2;
+            bool structural = true;
+#ifdef DEBUG
+            structural = created == 1 && ref_created == 0;
+#endif
+            drop_out(r_wire); drop_out(u_wire);
+            drop_out(r); drop_out(u); drop_out(hits);
+            if (!ready || !restored || !values || !once_each || !structural) {
+                sp_bind(NULL); ray_release(t);
+                TEST_ASSERT_FMT(false, "take head gen=%d head=%s ready=%d restored=%d values=%d once=%d created=%llu reference=%llu",
+                                gen, head, ready, restored, values, once_each,
+                                (unsigned long long)created, (unsigned long long)ref_created);
+            }
+        }
+        sp_bind(NULL); ray_release(t);
+    }
     PASS();
 }
 
@@ -4920,6 +6159,56 @@ static test_result_t test_parted_group_null_i64_estimate(void) {
     PASS();
 }
 
+/* A cast of a literal used as a comparison's bound skips the chunks inside
+ * the kept partitions the literal skips (#1745): the encoded columns' chunk
+ * statistics see the atom the cast denotes, so the kept partition's
+ * columns are decoded as far as for the literal, a chunk at most (the cast
+ * decoded both columns whole before, 3.2 MB).  The same for each spelling
+ * of the cast, an alias of `as` included, and the same rows. */
+static test_result_t test_select_parted_cast_bound_skips_chunks(void) {
+    char root[256], q[2048];
+    snprintf(root, sizeof root, "%.200s/cast_chunks", ray_test_tmp(CS_TMP));
+    (void)ray_test_rm_rf(root);
+    snprintf(q, sizeof q,
+             "(do (set _cc_n 200000)"
+             " (set _cc_mk (fn [d] (table [ts s v] (list (+ d (* 60000000000 (til _cc_n))) (at ['x 'y 'z] (%% (til _cc_n) 3)) (til _cc_n)))))"
+             " (.db.splayed.set \"%s/2026.01.05/t/\" (_cc_mk 2026.01.05D00:00:00.000) \"%s/.sym\" {compress: true})"
+             " (.db.splayed.set \"%s/2026.01.06/t/\" (_cc_mk 2026.01.06D00:00:00.000) \"%s/.sym\" {compress: true})"
+             " (set _cc_p (.db.parted.get \"%s/\" 't)) (set _cc_as as) 0)", root, root, root, root, root);
+    ray_t* mk = ray_eval_str(q);
+    bool made = mk && !RAY_IS_ERR(mk);
+    drop_out(mk);
+    TEST_ASSERT_TRUE(made);
+    /* 2026.01.06D10:00:00 and 11:00:00 are these ns from 2000.01.01 */
+    static const char* bounds[] = {
+        "(>= ts 2026.01.06D10:00:00.000) (< ts 2026.01.06D11:00:00.000)",
+        "(>= ts (as 'TIMESTAMP 821008800000000000)) (< ts (as 'TIMESTAMP 821012400000000000))",
+        "(>= ts (as (quote TIMESTAMP) 821008800000000000)) (< ts (as (quote TIMESTAMP) 821012400000000000))",
+        "(>= ts (_cc_as 'TIMESTAMP 821008800000000000)) (> (_cc_as 'TIMESTAMP 821012400000000000) ts)",
+    };
+    ray_t* lit = NULL;
+    uint64_t lit_vecs = 0, lit_bytes = 0;
+    bool ok = true;
+    for (size_t i = 0; i < sizeof bounds / sizeof *bounds && ok; i++) {
+        snprintf(q, sizeof q, "(select {from:_cc_p where:(and (== s 'x) %s) c:(count v) m:(max v)})", bounds[i]);
+        ray_enc_counters_t e0, e1;
+        ray_enc_counters_get(&e0);
+        ray_t* r = ray_eval_str(q);
+        ray_enc_counters_get(&e1);
+        uint64_t vecs = e1.materialized - e0.materialized, bytes = e1.decoded_bytes - e0.decoded_bytes;
+        ok = r && !RAY_IS_ERR(r);
+        if (i == 0) { lit = r; lit_vecs = vecs; lit_bytes = bytes; ok = ok && bytes < 1048576; }
+        else { ok = ok && vecs == lit_vecs && bytes == lit_bytes && sp_same(r, lit); drop_out(r); }
+        if (!ok) fprintf(stderr, "  bound %zu: %llu vectors, %llu bytes decoded; the literal %llu, %llu\n",
+                         i, (unsigned long long)vecs, (unsigned long long)bytes,
+                         (unsigned long long)lit_vecs, (unsigned long long)lit_bytes);
+    }
+    drop_out(lit);
+    (void)ray_test_rm_rf(root);
+    TEST_ASSERT_TRUE(ok);
+    PASS();
+}
+
 const test_entry_t compress_entries[] = {
     { "compress/select_planning_no_materialize", test_select_planning_no_materialize, rt_setup, rt_teardown },
     { "compress/stream_matches_resident", test_stream_matches_resident, cs_setup, cs_teardown },
@@ -4941,7 +6230,7 @@ const test_entry_t compress_entries[] = {
     { "compress/chunk_zone_recorded", test_chunk_zone_recorded, cs_setup, cs_teardown },
     { "compress/matrix_parted_indexed", test_matrix_parted_indexed, cs_setup, cs_teardown },
     { "compress/staged_and_sym",      test_staged_and_sym,      cs_setup, cs_teardown },
-    { "compress/save_refuses_parted_kinds", test_save_refuses_parted_kinds, rt_setup, rt_teardown },
+    { "compress/save_streams_parted_kinds", test_save_streams_parted_kinds, rt_setup, rt_teardown },
     { "compress/resolver_rules",      test_resolver_rules,      cs_setup, cs_teardown },
     { "compress/write_sym_domains",      test_write_sym_domains,      cs_setup, cs_teardown },
     { "compress/write_parted_refused",   test_write_parted_refused,   rt_setup, rt_teardown },
@@ -5022,13 +6311,29 @@ const test_entry_t compress_entries[] = {
     { "compress/select_decodes_referenced_only", test_select_decodes_referenced_only, rt_setup, rt_teardown },
     { "compress/select_parted_prunes_fetch",   test_select_parted_prunes_fetch,   rt_setup, rt_teardown },
     { "compress/select_parted_prunes_same",    test_select_parted_prunes_same,    rt_setup, rt_teardown },
+    { "compress/select_parted_prunes_local_shapes", test_select_parted_prunes_local_shapes, rt_setup, rt_teardown },
+    { "compress/select_parted_prunes_if_f64_sym", test_select_parted_prunes_if_f64_sym, rt_setup, rt_teardown },
+    { "compress/select_parted_prunes_ordinary_uncapped", test_select_parted_prunes_ordinary_uncapped, rt_setup, rt_teardown },
+    { "compress/select_parted_prunes_head_bindings", test_select_parted_prunes_head_bindings, rt_setup, rt_teardown },
+    { "compress/select_parted_prunes_grouped_if", test_select_parted_prunes_grouped_if, rt_setup, rt_teardown },
+    { "compress/select_parted_prunes_grouped_if_ts_key", test_select_parted_prunes_grouped_if_ts_key, rt_setup, rt_teardown },
+    { "compress/select_parted_prunes_grouped_if_mixed", test_select_parted_prunes_grouped_if_mixed, rt_setup, rt_teardown },
+    { "compress/select_parted_prunes_group_limits", test_select_parted_prunes_group_limits, rt_setup, rt_teardown },
+    { "compress/select_parted_prunes_if_symbols", test_select_parted_prunes_if_symbols, rt_setup, rt_teardown },
+    { "compress/select_parted_prunes_if_limits", test_select_parted_prunes_if_limits, rt_setup, rt_teardown },
+    { "compress/select_parted_prunes_grouped_if_captures", test_select_parted_prunes_grouped_if_captures, rt_setup, rt_teardown },
     { "compress/select_parted_prunes_mixed",   test_select_parted_prunes_mixed,   rt_setup, rt_teardown },
+    { "compress/select_parted_prunes_table_heads", test_select_parted_prunes_table_heads, rt_setup, rt_teardown },
+    { "compress/select_parted_prunes_dictionary_key_widths", test_select_parted_prunes_dictionary_key_widths, rt_setup, rt_teardown },
+    { "compress/select_parted_prunes_take_head_effects", test_select_parted_prunes_take_head_effects, rt_setup, rt_teardown },
     { "compress/select_parted_prunes_shadow",  test_select_parted_prunes_shadow,  rt_setup, rt_teardown },
     { "compress/select_parted_prunes_none",    test_select_parted_prunes_none,    rt_setup, rt_teardown },
+    { "compress/select_parted_prunes_cast_bound", test_select_parted_prunes_cast_bound, rt_setup, rt_teardown },
     { "compress/select_parted_prunes_by_key_uneven", test_select_parted_prunes_by_key_uneven, rt_setup, rt_teardown },
     { "compress/select_gen2_equal",          test_select_gen2_equal,          rt_setup, rt_teardown },
     { "compress/select_parted_bydict_streams", test_select_parted_bydict_streams, rt_setup, rt_teardown },
     { "compress/select_parted_empty_nullable", test_select_parted_empty_nullable, rt_setup, rt_teardown },
     { "compress/parted_group_null_i64_estimate", test_parted_group_null_i64_estimate, rt_setup, rt_teardown },
+    { "compress/select_parted_cast_bound_skips_chunks", test_select_parted_cast_bound_skips_chunks, rt_setup, rt_teardown },
     { NULL, NULL, NULL, NULL },
 };

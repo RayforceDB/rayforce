@@ -21,8 +21,10 @@
  *   SOFTWARE.
  */
 
+#include "core/platform.h"   /* ray_stack_short: the depth guard */
 #include "ops/colgather.h"   /* fmt_enc_window: the shown rows of an encoded column */
 #include "core/timespan.h"
+#include "ops/walkmemo.h"   /* ray_dup_t */
 #include "lang/format.h"
 #include "lang/env.h"
 #include "table/table.h"
@@ -31,6 +33,8 @@
 #include "ops/ops.h"    /* RAY_LAZY, ray_lazy_materialize */
 #include "ops/internal.h"
 #include "mem/heap.h"
+#include "core/numparse.h"
+#include "core/termesc.h"   /* an error line is escaped (#1935) */
 #include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
@@ -54,10 +58,22 @@ typedef struct {
                          * only for modes that never read back what they
                          * appended (mode 2) */
     bool    io_err;     /* err was a failed write to sink */
+    int64_t limit;      /* when non-zero, output beyond this many bytes is an error */
+    bool    over_limit; /* err was the byte limit */
     bool    flushed;    /* some output already reached sink */
     char    cause_code[16];   /* code of the error that stopped a column from loading */
     char    cause_msg[192];   /* its detail (names the column file) */
+    uint64_t base;      /* bytes already flushed to sink: base + len is all written */
+    int64_t  clip;      /* when non-zero, the buffer stops (err) at its first growth
+                         * once len has reached it: a table cell needs no more
+                         * than its shown width */
+    ray_dup_t dup;      /* what is written again for shared parts (#1627); a write
+                         * that is part of a larger one holds that one's tracker
+                         * here while it runs (fmt_dup_in/fmt_dup_out, #1648) */
+    const ray_t* skip;  /* the value fmt_obj_watched is writing (its body's turn) */
 } fmt_buf_t;
+
+static inline uint64_t fmt_out(const fmt_buf_t* b) { return b->base + (uint64_t)b->len; }
 
 #define FMT_SINK_FLUSH ((int64_t)1 << 20)
 
@@ -76,8 +92,14 @@ static void fmt_init(fmt_buf_t* b) {
     b->sink    = NULL;
     b->io_err  = false;
     b->flushed = false;
+    b->limit   = 0;
+    b->over_limit = false;
     b->cause_code[0] = '\0';
     b->cause_msg[0]  = '\0';
+    b->base    = 0;
+    b->clip    = 0;
+    b->skip    = NULL;
+    ray_dup_begin(&b->dup);
     b->block   = ray_alloc(256);
     if (!b->block) {   /* ray_alloc returns NULL (never an error object) on failure */
         b->err = true; b->err_msg = "cannot allocate the initial output buffer";
@@ -90,6 +112,7 @@ static void fmt_init(fmt_buf_t* b) {
 }
 
 static void fmt_destroy(fmt_buf_t* b) {
+    ray_dup_end(&b->dup);
     if (b->block) {
         ray_free(b->block);
         b->block = NULL;
@@ -102,7 +125,7 @@ static void fmt_destroy(fmt_buf_t* b) {
 /* extra is int64 so a >2GiB length from a call site reaches the ceiling check
  * intact instead of wrapping int32 first (a length in [2^31,2^32) used to wrap
  * negative and, via the fast path below, sneak past as a no-grow "fit"). */
-static void fmt_ensure(fmt_buf_t* b, int64_t extra) {
+static void fmt_ensure_space(fmt_buf_t* b, int64_t extra, bool terminator) {
     if (b->err) return;
     /* Guard a negative/oversize request BEFORE the fast-path return: for a
      * negative extra, need = len + extra < len <= cap, so the fast path would
@@ -113,11 +136,21 @@ static void fmt_ensure(fmt_buf_t* b, int64_t extra) {
             b->err = true; b->io_err = true; b->err_msg = "cannot write formatted output";
             return;
         }
+        b->base += (uint64_t)b->len;
         b->len = 0;
         b->flushed = true;
     }
     int64_t need = (int64_t)b->len + extra;
+    if (b->limit && need > b->limit) {
+        b->err = true; b->over_limit = true; b->err_msg = "output exceeds the byte limit";
+        return;
+    }
+    /* vsnprintf needs a NUL slot that is not part of the output limit. */
+    if (terminator) need++;
     if (need <= (int64_t)b->cap) return;
+    /* A clipped buffer (a table cell) stops at its first growth past the
+     * clip: it holds at least that much already, all the cell shows. */
+    if (b->clip && b->len >= b->clip) { b->err = true; b->err_msg = "clipped"; return; }
     if (need > (int64_t)INT32_MAX) {
         /* int32 buffer ceiling: the doubling loop and cap field are int32, so
          * 2GiB is the hard limit.  Fail loud but recoverable, not abort(). */
@@ -140,6 +173,10 @@ static void fmt_ensure(fmt_buf_t* b, int64_t extra) {
     b->block = new_block;
     b->buf   = new_buf;
     b->cap   = (int32_t)new_cap;   /* new_cap <= INT32_MAX by the clamp above */
+}
+
+static void fmt_ensure(fmt_buf_t* b, int64_t extra) {
+    fmt_ensure_space(b, extra, false);
 }
 
 static void fmt_putc(fmt_buf_t* b, char c) {
@@ -168,13 +205,20 @@ static void fmt_printf(fmt_buf_t* b, const char* fmt, ...) {
 
     if (n < 0) return; /* encoding error */
 
+    /* The byte limit is checked here too: text that fits the current capacity
+     * never reaches fmt_ensure, where the other writers check it. */
+    if (b->limit && (int64_t)b->len + n > b->limit) {
+        b->err = true; b->over_limit = true; b->err_msg = "output exceeds the byte limit";
+        return;
+    }
+
     if (n < avail) {
         b->len += n;
         return;
     }
 
     /* Need more space — grow and retry */
-    fmt_ensure(b, (int64_t)n + 1);
+    fmt_ensure_space(b, n, true);
     if (b->err) return;
     va_start(ap, fmt);
     vsnprintf(b->buf + b->len, (size_t)(b->cap - b->len), fmt, ap);
@@ -191,6 +235,11 @@ static void fmt_putn(fmt_buf_t* b, const char* s, int64_t n) {
 
 static ray_t* fmt_to_str(fmt_buf_t* b) {
     if (b->err) {
+        if (b->over_limit) {
+            int64_t lim = b->limit;
+            fmt_destroy(b);
+            return ray_error("limit", "repr: output exceeds the limit of %lld bytes", (long long)lim);
+        }
         ray_t* e = b->cause_code[0]
             ? ray_error(b->cause_code, "%s: %s", b->err_msg, b->cause_msg)
             : ray_error("format", "%s", b->err_msg ? b->err_msg : "output buffer error");
@@ -201,6 +250,20 @@ static ray_t* fmt_to_str(fmt_buf_t* b) {
     fmt_destroy(b);
     return result;
 }
+
+#ifdef DEBUG
+/* Exercise the printf growth path directly: language repr values usually
+ * finish with a delimiter, so they do not expose its exact-limit boundary. */
+ray_t* ray_fmt_test_printf_growth(int64_t limit) {
+    fmt_buf_t b;
+    fmt_init(&b);
+    if (b.err) return fmt_to_str(&b);
+    b.cap = 5;
+    b.limit = limit;
+    fmt_printf(&b, "%d", 12345);
+    return fmt_to_str(&b);
+}
+#endif
 
 /* ===== Static globals ===== */
 
@@ -222,6 +285,20 @@ void ray_fmt_set_width(int cols) {
 /* Single type-name function. Negative type (atom) → lowercase,
  * positive type (vector/collection) → uppercase. */
 const char* ray_type_name(int8_t type) {
+    /* A parted column wraps a vector type (a column of a table read with
+     * .db.parted.get); its partition key is a virtual MAPCOMMON column.  The
+     * names rotate through four buffers so that one message can hold several: a
+     * message names at most two types, and the buffer is read before the next
+     * ray_type_name of the same thread comes four calls later.  A caller that keeps
+     * the pointer past its own printf has to copy it. */
+    if (type >= RAY_PARTED_BASE && type < RAY_MAPCOMMON) {
+        static _Thread_local char ring[4][24];
+        static _Thread_local unsigned next;
+        char* b = ring[next++ & 3];
+        snprintf(b, sizeof ring[0], "PARTED_%s", ray_type_name((int8_t)RAY_PARTED_BASETYPE(type)));
+        return b;
+    }
+    if (type == RAY_MAPCOMMON) return "MAPCOMMON";
     switch (type < 0 ? -type : type) {
     case RAY_BOOL:      return type < 0 ? "b8"        : "B8";
     case RAY_U8:        return type < 0 ? "u8"        : "U8";
@@ -241,6 +318,10 @@ const char* ray_type_name(int8_t type) {
     case RAY_DICT:      return "DICT";
     case RAY_LIST:      return "LIST";
     case RAY_INDEX:     return "INDEX";
+    case RAY_LAMBDA:    return "LAMBDA";
+    case RAY_UNARY:     return "UNARY";
+    case RAY_BINARY:    return "BINARY";
+    case RAY_VARY:      return "VARY";
     default:            return "?";
     }
 }
@@ -256,24 +337,61 @@ static void fmt_u8(fmt_buf_t* b, uint8_t val) {
 }
 
 
-static void fmt_i16(fmt_buf_t* b, int16_t val) {
+static void fmt_i16(fmt_buf_t* b, int16_t val, int mode) {
     fmt_printf(b, "%d", (int)val);
+    if (mode == RAY_FMT_ROUNDTRIP) fmt_putc(b, 'h');
 }
 
-static void fmt_i32(fmt_buf_t* b, int32_t val) {
+static void fmt_i32(fmt_buf_t* b, int32_t val, int mode) {
     fmt_printf(b, "%d", (int)val);
+    if (mode == RAY_FMT_ROUNDTRIP) fmt_putc(b, 'i');
 }
 
 static void fmt_i64(fmt_buf_t* b, int64_t val) {
     fmt_printf(b, "%" PRId64, val);
 }
 
-static void fmt_f64(fmt_buf_t* b, double val) {
+static bool same_f64(double a, double b) {
+    uint64_t ua, ub;
+    memcpy(&ua, &a, sizeof ua);
+    memcpy(&ub, &b, sizeof ub);
+    return ua == ub;
+}
+
+static bool same_f32(float a, float b) {
+    uint32_t ua, ub;
+    memcpy(&ua, &a, sizeof ua);
+    memcpy(&ub, &b, sizeof ub);
+    return ua == ub;
+}
+
+static void fmt_f64(fmt_buf_t* b, double val, int mode) {
+    if (mode == RAY_FMT_ROUNDTRIP) {
+        char tmp[32];
+        int n = 0;
+        if (isfinite(val)) {
+            for (int digits = 1; digits <= 17; digits++) {
+                n = ray_snprintf_c(tmp, sizeof(tmp), "%.*g", digits, val);
+                if (n <= 0 || n >= (int)sizeof(tmp)) break;
+                double parsed = 0.0;
+                if (ray_parse_f64(tmp, (size_t)n, &parsed) == (size_t)n &&
+                    same_f64(parsed, val)) break;
+            }
+        } else {
+            b->err = true;
+            b->err_msg = "cannot represent non-finite f64";
+            return;
+        }
+        if (n <= 0 || n >= (int)sizeof(tmp)) { b->err = true; b->err_msg = "cannot format f64"; return; }
+        fmt_putn(b, tmp, n);
+        if (isfinite(val) && !strchr(tmp, '.') && !strchr(tmp, 'e') && !strchr(tmp, 'E')) fmt_puts(b, ".0");
+        return;
+    }
     val = clear_neg_zero(val);
     if (val == 0.0) {
         /* Zero: format as "0.0" (after trailing-zero strip) */
         char tmp[16];
-        int n = snprintf(tmp, sizeof(tmp), "%.*f", g_precision, 0.0);
+        int n = ray_snprintf_c(tmp, sizeof(tmp), "%.*f", g_precision, 0.0);
         char* dot = strchr(tmp, '.');
         if (dot) { char* end = tmp + n - 1; while (end > dot + 1 && *end == '0') end--; n = (int)(end - tmp + 1); }
         fmt_putn(b, tmp, (int32_t)n);
@@ -286,9 +404,9 @@ static void fmt_f64(fmt_buf_t* b, double val) {
     char tmp[64];
     int n;
     if (val != 0.0 && (order > 6 || order < -1))
-        n = snprintf(tmp, sizeof(tmp), "%.*e", g_precision, val);
+        n = ray_snprintf_c(tmp, sizeof(tmp), "%.*e", g_precision, val);
     else
-        n = snprintf(tmp, sizeof(tmp), "%.*f", g_precision, val);
+        n = ray_snprintf_c(tmp, sizeof(tmp), "%.*f", g_precision, val);
 
     if (n <= 0 || n >= (int)sizeof(tmp)) {
         fmt_puts(b, "?");
@@ -309,8 +427,29 @@ static void fmt_f64(fmt_buf_t* b, double val) {
     fmt_putn(b, tmp, (int32_t)n);
 }
 
-static void fmt_f32(fmt_buf_t* b, float val) {
-    fmt_f64(b, (double)val);
+static void fmt_f32(fmt_buf_t* b, float val, int mode) {
+    if (mode == RAY_FMT_ROUNDTRIP) {
+        char tmp[32];
+        int n = 0;
+        if (isfinite(val)) {
+            for (int digits = 1; digits <= 9; digits++) {
+                n = ray_snprintf_c(tmp, sizeof(tmp), "%.*g", digits, (double)val);
+                if (n <= 0 || n >= (int)sizeof(tmp)) break;
+                double parsed = 0.0;
+                if (ray_parse_f64(tmp, (size_t)n, &parsed) == (size_t)n &&
+                    same_f32((float)parsed, val)) break;
+            }
+        } else {
+            b->err = true;
+            b->err_msg = "cannot represent non-finite f32";
+            return;
+        }
+        if (n <= 0 || n >= (int)sizeof(tmp)) { b->err = true; b->err_msg = "cannot format f32"; return; }
+        fmt_putn(b, tmp, n);
+        fmt_putc(b, 'e');
+        return;
+    }
+    fmt_f64(b, (double)val, mode);
     fmt_putc(b, 'e');
 }
 
@@ -345,6 +484,23 @@ static void fmt_sym_atom(fmt_buf_t* b, ray_t* s) {
  * CELLS resolve through the column's domain via ray_sym_vec_cell. */
 static void fmt_sym(fmt_buf_t* b, int64_t sym_id) {
     fmt_sym_atom(b, ray_sym_str(sym_id));
+}
+
+static void fmt_str_quoted(fmt_buf_t* b, const char* s, size_t len, bool escape);
+
+/* A bare symbol name is an environment lookup when evaluated.  Round-trip
+ * output therefore uses the explicit string-to-SYM constructor, which also
+ * admits names that are not valid identifiers.  The empty symbol keeps its
+ * canonical quote literal. */
+static void fmt_sym_roundtrip(fmt_buf_t* b, int64_t sym_id) {
+    ray_t* s = ray_sym_str(sym_id);
+    if (!s || RAY_IS_ERR(s) || ray_str_len(s) == 0) {
+        fmt_putc(b, '\'');
+        return;
+    }
+    fmt_puts(b, "(as 'SYM ");
+    fmt_str_quoted(b, ray_str_ptr(s), ray_str_len(s), true);
+    fmt_putc(b, ')');
 }
 
 /* ===== Date/time/timestamp helpers ===== */
@@ -429,8 +585,12 @@ static void fmt_str_quoted(fmt_buf_t* b, const char* p, size_t n, bool escape) {
     fmt_putc(b, '"');
 }
 
-static void fmt_str_atom(fmt_buf_t* b, ray_t* obj, int full) {
-    fmt_str_quoted(b, ray_str_ptr(obj), ray_str_len(obj), !full);
+static bool fmt_escape_strings(int mode) {
+    return mode == RAY_FMT_COMPACT || mode == RAY_FMT_ROUNDTRIP;
+}
+
+static void fmt_str_atom(fmt_buf_t* b, ray_t* obj, int mode) {
+    fmt_str_quoted(b, ray_str_ptr(obj), ray_str_len(obj), fmt_escape_strings(mode));
 }
 
 /* ===== Forward declarations ===== */
@@ -461,9 +621,73 @@ const char* ray_fmt_null_literal(int8_t type) {
     }
 }
 
+/* The text `format` puts at a `%` for `a`: a null as its literal (0Nl,
+ * 0Nd, ...), I64 in decimal, F64 as %g, BOOL as true/false, STR as its
+ * characters, SYM as its name (the empty symbol as '), anything else as
+ * ray_fmt compact text.  fmt_interpolate and pivot's column names
+ * (pivot_col_names) both read it, so a pivot column is named what
+ * (format "%" v) gives.  The text is *txt, *len bytes: in `buf` (cap >= 64)
+ * or borrowed from `a`, and NULL is returned; or inside the returned owned
+ * STR, which the caller releases; or an error is returned. */
+static inline __attribute__((always_inline))
+ray_t* fmt_pct(ray_t* a, char* buf, size_t cap, const char** txt, size_t* len,
+               ray_dup_t* t, uint64_t base) {
+    int n = 0;
+    *txt = buf;
+    if (!a || RAY_IS_ERR(a)) {
+        n = snprintf(buf, cap, "error");
+    } else if (a->type != -RAY_STR && a->type != -RAY_SYM && RAY_ATOM_IS_NULL(a)) {
+        n = snprintf(buf, cap, "%s", ray_fmt_null_literal(-a->type));
+    } else if (a->type == -RAY_I64) {
+        n = snprintf(buf, cap, "%" PRId64, a->i64);
+    } else if (a->type == -RAY_F64) {
+        n = ray_snprintf_c(buf, cap, "%g", clear_neg_zero(a->f64));
+    } else if (a->type == -RAY_BOOL) {
+        n = snprintf(buf, cap, "%s", a->b8 ? "true" : "false");
+    } else if (a->type == -RAY_STR) {
+        *txt = ray_str_ptr(a);
+        *len = ray_str_len(a);
+        return NULL;
+    } else if (a->type == -RAY_SYM) {
+        ray_t* ss = ray_sym_str(a->i64);
+        if (!ss) {
+            n = snprintf(buf, cap, "'?");
+        } else if (ray_str_len(ss) == 0) {      /* sym 0: the empty symbol */
+            ray_release(ss);
+            n = snprintf(buf, cap, "'");
+        } else {
+            *txt = ray_str_ptr(ss);
+            *len = ray_str_len(ss);
+            return ss;
+        }
+    } else {
+        ray_t* s = t ? ray_fmt_dup(a, RAY_FMT_COMPACT, t, base) : ray_fmt(a, RAY_FMT_COMPACT);
+        if (s && !RAY_IS_ERR(s)) {
+            *txt = ray_str_ptr(s);
+            *len = ray_str_len(s);
+            return s;
+        }
+        if (s) return s;
+        n = snprintf(buf, cap, "<type:%d>", a->type);
+    }
+    *len = n > 0 ? (size_t)n : 0;
+    return NULL;
+}
+
+ray_t* ray_fmt_pct(ray_t* a, char* buf, size_t cap, const char** txt, size_t* len) {
+    return fmt_pct(a, buf, cap, txt, len, NULL, 0);
+}
+
+/* ray_fmt_pct for one argument of a call that tracks repeats with t (the
+ * caller has entered a and written `base` bytes, #1648). */
+ray_t* ray_fmt_pct_dup(ray_t* a, char* buf, size_t cap, const char** txt, size_t* len,
+                       ray_dup_t* t, uint64_t base) {
+    return fmt_pct(a, buf, cap, txt, len, t, base);
+}
+
 /* ===== Vector element formatter ===== */
 
-static void fmt_raw_elem(fmt_buf_t* b, ray_t* vec, int64_t idx, bool compact) {
+static void fmt_raw_elem(fmt_buf_t* b, ray_t* vec, int64_t idx, int mode) {
     /* Check for null.  STR is the exception — a string element has no
      * distinct null (empty and null are the same value), so it renders
      * as "" via the RAY_STR case below rather than a 0Nc literal. */
@@ -476,11 +700,11 @@ static void fmt_raw_elem(fmt_buf_t* b, ray_t* vec, int64_t idx, bool compact) {
     case RAY_BOOL:      fmt_bool(b, ((bool*)ray_data(vec))[idx]); break;
     case RAY_U8:        fmt_u8(b, ((uint8_t*)ray_data(vec))[idx]); break;
 
-    case RAY_I16:       fmt_i16(b, ((int16_t*)ray_data(vec))[idx]); break;
-    case RAY_I32:       fmt_i32(b, ((int32_t*)ray_data(vec))[idx]); break;
+    case RAY_I16:       fmt_i16(b, ((int16_t*)ray_data(vec))[idx], mode); break;
+    case RAY_I32:       fmt_i32(b, ((int32_t*)ray_data(vec))[idx], mode); break;
     case RAY_I64:       fmt_i64(b, ((int64_t*)ray_data(vec))[idx]); break;
-    case RAY_F32:       fmt_f32(b, ((float*)ray_data(vec))[idx]); break;
-    case RAY_F64:       fmt_f64(b, ((double*)ray_data(vec))[idx]); break;
+    case RAY_F32:       fmt_f32(b, ((float*)ray_data(vec))[idx], mode); break;
+    case RAY_F64:       fmt_f64(b, ((double*)ray_data(vec))[idx], mode); break;
     case RAY_DATE:      fmt_date(b, ((int32_t*)ray_data(vec))[idx]); break;
     case RAY_TIME:      fmt_time(b, ((int32_t*)ray_data(vec))[idx]); break;
     case RAY_TIMESPAN: fmt_timespan(b, ((int64_t*)ray_data(vec))[idx]); break;
@@ -492,11 +716,13 @@ static void fmt_raw_elem(fmt_buf_t* b, ray_t* vec, int64_t idx, bool compact) {
     case RAY_STR: {
         size_t slen = 0;
         const char* p = ray_str_vec_get(vec, idx, &slen);
-        fmt_str_quoted(b, p ? p : "", p ? slen : 0, compact);
+        fmt_str_quoted(b, p ? p : "", p ? slen : 0, fmt_escape_strings(mode));
         break;
     }
     case RAY_GUID:
+        if (mode == RAY_FMT_ROUNDTRIP) fmt_puts(b, "(as 'GUID \"");
         fmt_guid(b, ((uint8_t*)ray_data(vec)) + idx * 16);
+        if (mode == RAY_FMT_ROUNDTRIP) fmt_puts(b, "\")");
         break;
     case RAY_LIST: {
         ray_t* child = ((ray_t**)ray_data(vec))[idx];
@@ -521,9 +747,41 @@ static void fmt_raw_elem(fmt_buf_t* b, ray_t* vec, int64_t idx, bool compact) {
 
 /* ===== Vector formatter ===== */
 
-static void fmt_vector(fmt_buf_t* b, ray_t* vec, int limit, bool compact) {
+static void fmt_vector(fmt_buf_t* b, ray_t* vec, int limit, int mode) {
     int64_t len = ray_len(vec);
+    if (mode == RAY_FMT_ROUNDTRIP && vec->type == RAY_SYM) {
+        fmt_puts(b, "(as 'SYM (list");
+        for (int64_t i = 0; i < len; i++) {
+            ray_t* s = ray_sym_vec_cell(vec, i);
+            fmt_putc(b, ' ');
+            fmt_str_quoted(b, s ? ray_str_ptr(s) : "",
+                           s ? ray_str_len(s) : 0, true);
+        }
+        fmt_puts(b, "))");
+        return;
+    }
+    if (mode == RAY_FMT_ROUNDTRIP && vec->type == RAY_GUID) {
+        fmt_puts(b, "(as 'GUID (list");
+        for (int64_t i = 0; i < len; i++) {
+            fmt_putc(b, ' ');
+            fmt_raw_elem(b, vec, i, mode);
+        }
+        fmt_puts(b, "))");
+        return;
+    }
+    if (mode == RAY_FMT_ROUNDTRIP && len == 0) {
+        fmt_puts(b, "(as '");
+        fmt_puts(b, ray_type_name(vec->type));
+        fmt_puts(b, " [])");
+        return;
+    }
     if (len == 0) { fmt_puts(b, "[]"); return; }
+
+    /* The display keeps an I16 or I32 vector's suffix, as for F32: [1h 2h]
+     * is not the I64 [1 2].  The compact form stays bare. */
+    if ((mode == RAY_FMT_REPL || mode == RAY_FMT_SHOW) &&
+        (vec->type == RAY_I16 || vec->type == RAY_I32))
+        mode = RAY_FMT_ROUNDTRIP;
 
     fmt_puts(b, "[");
     int32_t start_len = b->len;
@@ -532,7 +790,7 @@ static void fmt_vector(fmt_buf_t* b, ray_t* vec, int limit, bool compact) {
         if (i > 0) fmt_putc(b, ' ');
 
         int32_t before = b->len;
-        fmt_raw_elem(b, vec, i, compact);
+        fmt_raw_elem(b, vec, i, mode);
 
         /* Width limiting: check if we exceeded the limit */
         if (limit > 0 && (b->len - start_len) > limit) {
@@ -573,7 +831,7 @@ static void fmt_list(fmt_buf_t* b, ray_t* list, int mode) {
      * test suite and value-equality (fmt_eq, mode 0) rely on.  REPL display
      * (mode 1) instead always uses parens, so a generic list is visually
      * distinct from a real typed vector. */
-    if (mode != 1) {
+    if (mode != RAY_FMT_REPL && mode != RAY_FMT_ROUNDTRIP) {
         ray_t** items = (ray_t**)ray_data(list);
         if (items && items[0] && !RAY_IS_ERR(items[0]) && ray_is_atom(items[0])) {
             int8_t first_type = items[0]->type;
@@ -597,12 +855,12 @@ static void fmt_list(fmt_buf_t* b, ray_t* list, int mode) {
 
     /* mode 0 = compact/round-trippable: the "(list ...)" prefix is required.
      * mode 1 = REPL display: "(...)" matching rayforce 1 output */
-    if (mode == 0)
+    if (mode == RAY_FMT_COMPACT || mode == RAY_FMT_ROUNDTRIP)
         fmt_puts(b, "(list ");
     else
         fmt_puts(b, "(");
 
-    int64_t max_elems = (mode == 1) ? FMT_LIST_MAX_HEIGHT : len;
+    int64_t max_elems = (mode == RAY_FMT_REPL) ? FMT_LIST_MAX_HEIGHT : len;
     int64_t show = len < max_elems ? len : max_elems;
 
     for (int64_t i = 0; i < show; i++) {
@@ -744,9 +1002,17 @@ static void fmt_dict(fmt_buf_t* b, ray_t* dict, int mode) {
     ray_t* keys = ray_dict_keys(dict);
     ray_t* vals = ray_dict_vals(dict);
     int64_t npairs = keys ? keys->len : 0;
+    if (mode == RAY_FMT_ROUNDTRIP) {
+        fmt_puts(b, "(dict ");
+        fmt_obj(b, keys, mode);
+        fmt_putc(b, ' ');
+        fmt_obj(b, vals, mode);
+        fmt_putc(b, ')');
+        return;
+    }
     if (npairs == 0) { fmt_puts(b, "{}"); return; }
 
-    int64_t max_pairs = (mode == 1) ? FMT_LIST_MAX_HEIGHT : npairs;
+    int64_t max_pairs = (mode == RAY_FMT_REPL) ? FMT_LIST_MAX_HEIGHT : npairs;
     int64_t show = npairs < max_pairs ? npairs : max_pairs;
 
     fmt_puts(b, "{");
@@ -977,11 +1243,11 @@ static void fmt_missing_cell(fmt_buf_t* b, int8_t type) {
 }
 
 /* Write row ri's cell; false when the column has no such row. */
-static bool fmt_col_write(fmt_buf_t* b, fmt_col_t* c, int64_t ri, bool compact) {
+static bool fmt_col_write(fmt_buf_t* b, fmt_col_t* c, int64_t ri, int mode) {
     ray_t* v = NULL;
     int64_t at = 0;
     switch (fmt_col_cell(c, ri, &v, &at)) {
-    case FMT_CELL_AT:      fmt_raw_elem(b, v, at, compact); return true;
+    case FMT_CELL_AT:      fmt_raw_elem(b, v, at, mode); return true;
     case FMT_CELL_MISSING: fmt_missing_cell(b, c->type); return true;
     default:               return false;
     }
@@ -995,22 +1261,55 @@ static ray_t* fmt_col_elem(fmt_col_t* c, int64_t ri) {
     return ((ray_t**)ray_data(v))[at];
 }
 
-/* A parted column of `nrows` rows in compact mode (0), exactly as fmt_obj
- * writes the flat column: fmt_vector unlimited, or fmt_list for LIST. */
-static void fmt_col_compact(fmt_buf_t* b, fmt_col_t* c, int64_t nrows) {
+/* A parted column of `nrows` rows in an unlimited structural mode, exactly
+ * as fmt_obj writes the flat column: fmt_vector, or fmt_list for LIST. */
+static void fmt_col_compact(fmt_buf_t* b, fmt_col_t* c, int64_t nrows, int mode) {
+    if (mode == RAY_FMT_ROUNDTRIP && c->type == RAY_SYM) {
+        fmt_puts(b, "(as 'SYM (list");
+        for (int64_t ri = 0; ri < nrows && !b->err; ri++) {
+            ray_t* v = NULL;
+            int64_t at = 0;
+            ray_t* s = fmt_col_cell(c, ri, &v, &at) == FMT_CELL_AT
+                ? ray_sym_vec_cell(v, at) : NULL;
+            fmt_putc(b, ' ');
+            fmt_str_quoted(b, s ? ray_str_ptr(s) : "",
+                           s ? ray_str_len(s) : 0, true);
+        }
+        fmt_puts(b, "))");
+        return;
+    }
+    /* Match fmt_vector's round-trippable representation exactly.  GUID
+     * vectors cannot use the generic [...] spelling because that loses the
+     * vector type when the value is parsed again. */
+    if (mode == RAY_FMT_ROUNDTRIP && c->type == RAY_GUID) {
+        fmt_puts(b, "(as 'GUID (list");
+        for (int64_t ri = 0; ri < nrows && !b->err; ri++) {
+            fmt_putc(b, ' ');
+            if (!fmt_col_write(b, c, ri, mode)) fmt_missing_cell(b, c->type);
+        }
+        fmt_puts(b, "))");
+        return;
+    }
+    if (mode == RAY_FMT_ROUNDTRIP && c->type != RAY_LIST && nrows == 0) {
+        fmt_puts(b, "(as '");
+        fmt_puts(b, ray_type_name(c->type));
+        fmt_puts(b, " [])");
+        return;
+    }
     if (c->type != RAY_LIST) {
         if (nrows == 0) { fmt_puts(b, "[]"); return; }
         fmt_putc(b, '[');
         for (int64_t ri = 0; ri < nrows && !b->err; ri++) {
             if (ri > 0) fmt_putc(b, ' ');
-            if (!fmt_col_write(b, c, ri, true)) fmt_missing_cell(b, c->type);
+            if (!fmt_col_write(b, c, ri, mode)) fmt_missing_cell(b, c->type);
         }
         fmt_putc(b, ']');
         return;
     }
     if (nrows == 0) { fmt_puts(b, "()"); return; }
     ray_t* first = fmt_col_elem(c, 0);
-    bool homogeneous = first && !RAY_IS_ERR(first) && ray_is_atom(first);
+    bool homogeneous = mode != RAY_FMT_ROUNDTRIP && first &&
+                       !RAY_IS_ERR(first) && ray_is_atom(first);
     for (int64_t ri = 1; homogeneous && ri < nrows; ri++) {
         ray_t* e = fmt_col_elem(c, ri);
         if (!e || RAY_IS_ERR(e) || e->type != first->type) homogeneous = false;
@@ -1018,7 +1317,7 @@ static void fmt_col_compact(fmt_buf_t* b, fmt_col_t* c, int64_t nrows) {
     fmt_puts(b, homogeneous ? "[" : "(list ");
     for (int64_t ri = 0; ri < nrows && !b->err; ri++) {
         if (ri > 0) fmt_putc(b, ' ');
-        fmt_obj(b, fmt_col_elem(c, ri), 0);
+        fmt_obj(b, fmt_col_elem(c, ri), mode);
     }
     fmt_putc(b, homogeneous ? ']' : ')');
 }
@@ -1040,7 +1339,7 @@ typedef struct {
 static void fmt_stream_cell(fmt_buf_t* tmp, fmt_col_t* col, int64_t ri,
                             const char** s, int32_t* len) {
     tmp->len = 0;
-    if (!fmt_col_write(tmp, col, ri, false)) { *s = "NA"; *len = 2; return; }
+    if (!fmt_col_write(tmp, col, ri, RAY_FMT_SHOW)) { *s = "NA"; *len = 2; return; }
     *s = tmp->buf;
     *len = tmp->len;   /* whole cell: tmp grows, unlike the REPL's fixed grid */
 }
@@ -1067,7 +1366,7 @@ static ray_t* fmt_col_idx(fmt_buf_t* b, ray_t* tbl, int64_t ci) {
     ray_t* c = ray_table_col_idx(tbl, ci);
     if (c && RAY_IS_ERR(c)) {
         const char* code = ray_err_code(c);
-        const char* msg  = ray_error_msg();
+        const char* msg  = ray_err_msg(c);
         snprintf(b->cause_code, sizeof b->cause_code, "%s", code ? code : "format");
         snprintf(b->cause_msg, sizeof b->cause_msg, "%s", msg ? msg : "");
         ray_error_free(c);
@@ -1096,7 +1395,7 @@ static ray_t* fmt_enc_window(fmt_buf_t* b, ray_t* tbl, int64_t ci, int64_t nrows
     ray_t* err = ray_col_gather_enc(enc, NULL, true, ids, height, &out);
     if (err) {
         const char* code = ray_err_code(err);
-        const char* msg  = ray_error_msg();
+        const char* msg  = ray_err_msg(err);
         snprintf(b->cause_code, sizeof b->cause_code, "%s", code ? code : "format");
         snprintf(b->cause_msg, sizeof b->cause_msg, "%s", msg ? msg : "");
         ray_error_free(err);
@@ -1217,19 +1516,27 @@ static void fmt_table(fmt_buf_t* b, ray_t* tbl, int mode) {
 
     ray_t* part_counts = fmt_part_counts(tbl);   /* NULL unless parted */
 
-    /* Compact mode: round-trippable (table [names] (list col1 col2 ...)) */
-    if (mode == 0) {
-        fmt_puts(b, "(table [");
+    /* Structural modes: (table [names] (list col1 col2 ...)). */
+    if (mode == RAY_FMT_COMPACT || mode == RAY_FMT_ROUNDTRIP) {
+        fmt_puts(b, mode == RAY_FMT_ROUNDTRIP
+                        ? "(table (as 'SYM (list"
+                        : "(table [");
         for (int64_t i = 0; i < ncols; i++) {
-            if (i > 0) fmt_putc(b, ' ');
+            if (mode != RAY_FMT_ROUNDTRIP && i > 0) fmt_putc(b, ' ');
             int64_t name_id = ray_table_col_name(tbl, i);
             ray_t* name_str = ray_sym_str(name_id);
-            if (name_str && !RAY_IS_ERR(name_str)) {
+            if (mode == RAY_FMT_ROUNDTRIP) {
+                fmt_putc(b, ' ');
+                fmt_str_quoted(b,
+                               name_str && !RAY_IS_ERR(name_str) ? ray_str_ptr(name_str) : "",
+                               name_str && !RAY_IS_ERR(name_str) ? ray_str_len(name_str) : 0,
+                               true);
+            } else if (name_str && !RAY_IS_ERR(name_str)) {
                 fmt_putn(b, ray_str_ptr(name_str), (int64_t)ray_str_len(name_str));
-                ray_release(name_str);
             }
+            if (name_str && !RAY_IS_ERR(name_str)) ray_release(name_str);
         }
-        fmt_puts(b, "] (list ");
+        fmt_puts(b, mode == RAY_FMT_ROUNDTRIP ? ")) (list " : "] (list ");
         for (int64_t i = 0; i < ncols; i++) {
             if (i > 0) fmt_putc(b, ' ');
             ray_t* col = fmt_col_idx(b, tbl, i);
@@ -1237,7 +1544,7 @@ static void fmt_table(fmt_buf_t* b, ray_t* tbl, int mode) {
             if (fmt_col_is_parted(col)) {
                 fmt_col_t cur;
                 fmt_col_init(&cur, col, part_counts);
-                fmt_col_compact(b, &cur, nrows);
+                fmt_col_compact(b, &cur, nrows, mode);
             } else if (col) {
                 fmt_obj(b, col, mode);
             }
@@ -1247,11 +1554,11 @@ static void fmt_table(fmt_buf_t* b, ray_t* tbl, int mode) {
     }
 
     /* Full mode (1) and show mode (2) */
-    if (mode == 2 && b->sink) { fmt_table_stream(b, tbl); return; }
+    if (mode == RAY_FMT_SHOW && b->sink) { fmt_table_stream(b, tbl); return; }
     int64_t table_width  = ncols;
     int64_t table_height = nrows;
 
-    if (mode == 1) {
+    if (mode == RAY_FMT_REPL) {
         if (table_width > FMT_TABLE_MAX_WIDTH)
             table_width = FMT_TABLE_MAX_WIDTH;
         if (table_height > FMT_TABLE_MAX_HEIGHT)
@@ -1379,7 +1686,8 @@ static void fmt_table(fmt_buf_t* b, ray_t* tbl, int mode) {
             fmt_cell_t* cell = &cells[ci * table_height + ri];
             fmt_buf_t tmp;
             fmt_init(&tmp);
-            if (ri < col_len && fmt_col_write(&tmp, &cur, ri, false)) {
+            tmp.clip = FMT_CELL_BUF_SIZE;   /* the cell shows no more */
+            if (ri < col_len && fmt_col_write(&tmp, &cur, ri, RAY_FMT_SHOW)) {
                 int32_t clen = tmp.len < FMT_CELL_BUF_SIZE - 1 ? tmp.len : FMT_CELL_BUF_SIZE - 1;
                 if (clen > 0) memcpy(cell->str, tmp.buf, (size_t)clen);
                 cell->str[clen] = '\0';
@@ -1404,7 +1712,8 @@ static void fmt_table(fmt_buf_t* b, ray_t* tbl, int mode) {
             }
             fmt_buf_t tmp;
             fmt_init(&tmp);
-            if (src_idx >= 0 && src_idx < col_len && fmt_col_write(&tmp, &cur, src_idx, false)) {
+            tmp.clip = FMT_CELL_BUF_SIZE;   /* the cell shows no more */
+            if (src_idx >= 0 && src_idx < col_len && fmt_col_write(&tmp, &cur, src_idx, RAY_FMT_SHOW)) {
                 int32_t clen = tmp.len < FMT_CELL_BUF_SIZE - 1 ? tmp.len : FMT_CELL_BUF_SIZE - 1;
                 if (clen > 0) memcpy(cell->str, tmp.buf, (size_t)clen);
                 cell->str[clen] = '\0';
@@ -1584,9 +1893,56 @@ static void fmt_table(fmt_buf_t* b, ray_t* tbl, int mode) {
 
 /* ===== Core dispatch ===== */
 
+/* The value formatters recurse once per level of nesting (a list in a
+ * list...), and a value can be nested arbitrarily deep at run time.  They
+ * stop with a limit error at the thread's stack reserve (#1591), whatever
+ * a level costs in this build; a format already failed writes no more. */
+static bool fmt_too_deep(fmt_buf_t* b) {
+    if (b->err) return true;
+    if (RAY_LIKELY(!ray_stack_short())) return false;
+    b->err = true;
+    b->err_msg = "format";
+    snprintf(b->cause_code, sizeof b->cause_code, "limit");
+    snprintf(b->cause_msg, sizeof b->cause_msg, "value nested too deep for this thread's stack");
+    return true;
+}
+
+/* Text writes a value out in full, a shared part again each time it is
+ * met: the bytes written again are counted as they are written, and past
+ * RAY_DUP_BUDGET the write stops with limit (#1627, ops/walkmemo.h). */
+static void fmt_dup_check(fmt_buf_t* b) {
+    if (b->err || RAY_LIKELY(!ray_dup_over(&b->dup, fmt_out(b)))) return;
+    b->err = true;
+    b->err_msg = "format";
+    snprintf(b->cause_code, sizeof b->cause_code, "limit");
+    snprintf(b->cause_msg, sizeof b->cause_msg, "value repeats shared parts beyond 1 GiB of extra output");
+}
+/* The tracked path writes obj through fmt_obj again with obj as `skip`,
+ * so the body below has one copy. */
+__attribute__((noinline)) static void fmt_obj_watched(fmt_buf_t* b, ray_t* obj, int mode) {
+    const ray_t* skip = b->skip;
+    bool opened = ray_dup_enter(&b->dup, obj, fmt_out(b));
+    fmt_dup_check(b);   /* the lower bound can refuse before the repeat is written */
+    if (b->err) { ray_dup_leave(&b->dup, opened, fmt_out(b)); return; }
+    b->skip = obj;
+    fmt_obj(b, obj, mode);
+    b->skip = skip;
+    ray_dup_leave(&b->dup, opened, fmt_out(b));
+    fmt_dup_check(b);
+}
 static void fmt_obj(fmt_buf_t* b, ray_t* obj, int mode) {
+    if (RAY_UNLIKELY(ray_dup_watch(&b->dup, obj)) && obj != b->skip) {
+        fmt_obj_watched(b, obj, mode);
+        return;
+    }
+    if (fmt_too_deep(b)) return;
     if (!obj || RAY_IS_NULL(obj)) { fmt_puts(b, "null"); return; } /* keep !obj: ray_fmt(NULL) is a public entry point, receives genuine-absence C NULL, not a value; also renders list/dict elements, which may be C NULL */
     if (RAY_IS_ERR(obj)) {
+        if (mode == RAY_FMT_ROUNDTRIP) {
+            b->err = true;
+            b->err_msg = "repr does not support error values";
+            return;
+        }
         char code[8] = {0};
         memcpy(code, obj->sdata, obj->slen < 7 ? obj->slen : 7);
         fmt_puts(b, "error: ");
@@ -1607,23 +1963,30 @@ static void fmt_obj(fmt_buf_t* b, ray_t* obj, int mode) {
         case RAY_BOOL: fmt_bool(b, obj->b8); break;
         case RAY_U8:   fmt_u8(b, obj->u8); break;
 
-        case RAY_I16:  fmt_i16(b, obj->i16); break;
-        case RAY_I32:  fmt_i32(b, obj->i32); break;
+        case RAY_I16:  fmt_i16(b, obj->i16, mode); break;
+        case RAY_I32:  fmt_i32(b, obj->i32, mode); break;
         case RAY_I64:  fmt_i64(b, obj->i64); break;
-        case RAY_F32:       fmt_f32(b, (float)obj->f64); break;
-        case RAY_F64:       fmt_f64(b, obj->f64); break;
+        case RAY_F32:       fmt_f32(b, (float)obj->f64, mode); break;
+        case RAY_F64:       fmt_f64(b, obj->f64, mode); break;
         case RAY_DATE:      fmt_date(b, obj->i32); break;
         case RAY_TIME:      fmt_time(b, obj->i32); break;
         case RAY_TIMESPAN: fmt_timespan(b, obj->i64); break;
         case RAY_TIMESTAMP: fmt_timestamp(b, obj->i64); break;
-        case RAY_SYM:  fmt_sym(b, obj->i64); break;
-        case RAY_STR:  fmt_str_atom(b, obj, mode > 0); break;
-        case RAY_GUID: fmt_guid(b, obj->obj ? (const uint8_t*)ray_data(obj->obj) : (const uint8_t*)ray_data(obj)); break;
+        case RAY_SYM:
+            if (mode == RAY_FMT_ROUNDTRIP) fmt_sym_roundtrip(b, obj->i64);
+            else fmt_sym(b, obj->i64);
+            break;
+        case RAY_STR:  fmt_str_atom(b, obj, mode); break;
+        case RAY_GUID:
+            if (mode == RAY_FMT_ROUNDTRIP) fmt_puts(b, "(as 'GUID \"");
+            fmt_guid(b, obj->obj ? (const uint8_t*)ray_data(obj->obj) : (const uint8_t*)ray_data(obj));
+            if (mode == RAY_FMT_ROUNDTRIP) fmt_puts(b, "\")");
+            break;
         default:       fmt_puts(b, "?"); break;
         }
     } else if (ray_is_vec(obj)) {
-        int limit = (mode == 1) ? g_row_width : -1;
-        fmt_vector(b, obj, limit, mode == 0);
+        int limit = (mode == RAY_FMT_REPL) ? g_row_width : -1;
+        fmt_vector(b, obj, limit, mode);
     } else if (type == RAY_LIST) {
         fmt_list(b, obj, mode);
     } else if (type == RAY_TABLE) {
@@ -1631,8 +1994,18 @@ static void fmt_obj(fmt_buf_t* b, ray_t* obj, int mode) {
     } else if (type == RAY_DICT) {
         fmt_dict(b, obj, mode);
     } else if (type == RAY_LAMBDA) {
+        if (mode == RAY_FMT_ROUNDTRIP) {
+            b->err = true;
+            b->err_msg = "repr does not support callable values";
+            return;
+        }
         fmt_puts(b, "lambda");
     } else if (type == RAY_UNARY || type == RAY_BINARY || type == RAY_VARY) {
+        if (mode == RAY_FMT_ROUNDTRIP) {
+            b->err = true;
+            b->err_msg = "repr does not support callable values";
+            return;
+        }
         /* Render function objects with angle brackets so a fn is
          * visually distinct from a sym or string.  Without them,
          * `.os` printed as `{getenv:.os.getenv …}` — looked like
@@ -1652,6 +2025,11 @@ static void fmt_obj(fmt_buf_t* b, ray_t* obj, int mode) {
         if (concrete) ray_release(concrete);
         return;
     } else {
+        if (mode == RAY_FMT_ROUNDTRIP) {
+            b->err = true;
+            b->err_msg = "repr does not support this value type";
+            return;
+        }
         fmt_printf(b, "<%s>", ray_type_name(type));
     }
 }
@@ -1659,6 +2037,43 @@ static void fmt_obj(fmt_buf_t* b, ray_t* obj, int mode) {
 ray_t* ray_fmt(ray_t* obj, int mode) {
     fmt_buf_t b;
     fmt_init(&b);
+    /* every mode but the REPL's display writes the value in full */
+    if (mode != RAY_FMT_REPL) ray_dup_root(&b.dup, obj, false);
+    fmt_obj(&b, obj, mode);
+    return fmt_to_str(&b);
+}
+
+/* A write that is part of a larger one takes over its tracker while it
+ * runs and hands it back after, so the per-object check reads the buffer's
+ * own field as before; the larger write is suspended meanwhile. */
+static inline void fmt_dup_in(fmt_buf_t* b, ray_dup_t* t) {
+    b->dup = *t;   /* fmt_init's own tracker holds nothing yet */
+}
+static inline void fmt_dup_out(fmt_buf_t* b, ray_dup_t* t) {
+    *t = b->dup;
+    b->dup.m.slots = NULL;   /* t's now: fmt_destroy frees nothing of it */
+}
+
+/* Format obj as part of a write that tracks repeats with t (#1648): the
+ * caller has written `base` bytes and has entered obj itself, and appends
+ * this text next, so obj's text is counted where the caller counts it.
+ * Past the budget the result is a `limit` error. */
+ray_t* ray_fmt_dup(ray_t* obj, int mode, ray_dup_t* t, uint64_t base) {
+    fmt_buf_t b;
+    fmt_init(&b);
+    fmt_dup_in(&b, t);
+    b.base = base;
+    b.skip = obj;
+    fmt_obj(&b, obj, mode);
+    fmt_dup_out(&b, t);
+    return fmt_to_str(&b);
+}
+
+ray_t* ray_fmt_limited(ray_t* obj, int mode, int64_t max_bytes) {
+    fmt_buf_t b;
+    fmt_init(&b);
+    b.limit = max_bytes;
+    if (mode != RAY_FMT_REPL) ray_dup_root(&b.dup, obj, false);
     fmt_obj(&b, obj, mode);
     return fmt_to_str(&b);
 }
@@ -1716,6 +2131,7 @@ static void fmt_pp_list_broken(fmt_buf_t* b, ray_t* list, int indent) {
 }
 
 static void fmt_pp(fmt_buf_t* b, ray_t* obj, int indent) {
+    if (fmt_too_deep(b)) return;
     /* Only dicts and generic lists participate in width-triggered breaking;
      * everything else renders exactly as REPL mode 1. */
     if (!obj || RAY_IS_ERR(obj) ||
@@ -1723,15 +2139,31 @@ static void fmt_pp(fmt_buf_t* b, ray_t* obj, int indent) {
         fmt_obj(b, obj, 1);
         return;
     }
-    /* Render compact first; keep it if it fits the row width from here. */
+    /* Render compact first; keep it if it fits the row width from here.
+     * Both renderings are counted as written (#1627): a rewound one was
+     * still work done. */
+    bool opened = ray_dup_enter(&b->dup, obj, fmt_out(b));
+    fmt_dup_check(b);
+    if (b->err) { ray_dup_leave(&b->dup, opened, fmt_out(b)); return; }
     int32_t col   = fmt_cur_col(b);
     int32_t saved = b->len;
+    const ray_t* skip = b->skip;
+    b->skip = obj;   /* counted here: fmt_obj writes it without tracking it again */
     fmt_obj(b, obj, 1);
-    if (col + (b->len - saved) <= g_row_width) return;
+    b->skip = skip;
+    uint64_t tried = fmt_out(b);
+    if (col + (b->len - saved) <= g_row_width) {
+        ray_dup_leave(&b->dup, opened, tried);
+        fmt_dup_check(b);
+        return;
+    }
     /* Too wide — rewind and break across indented lines. */
+    uint64_t compact = (uint64_t)(b->len - saved);
     b->len = saved;
     if (obj->type == RAY_DICT) fmt_pp_dict_broken(b, obj, indent);
     else                       fmt_pp_list_broken(b, obj, indent);
+    ray_dup_leave(&b->dup, opened, fmt_out(b) + compact);
+    fmt_dup_check(b);
 }
 
 ray_t* ray_fmt_pp(ray_t* obj) {
@@ -1741,20 +2173,28 @@ ray_t* ray_fmt_pp(ray_t* obj) {
     return fmt_to_str(&b);
 }
 
-void ray_fmt_print(FILE* fp, ray_t* obj, int mode) {
-    ray_t* s = ray_fmt(obj, mode);
-    if (s) {
-        fwrite(ray_str_ptr(s), 1, ray_str_len(s), fp);
-        ray_release(s);
+/* A value the formatter refused (a shared part repeated beyond the budget)
+ * prints its error line. */
+static void fmt_print_result(FILE* fp, ray_t* s) {
+    if (!s) return;
+    if (RAY_IS_ERR(s)) {
+        const char* msg = ray_err_msg(s);
+        fputs("error: ", fp);
+        ray_esc_puts(fp, ray_err_code(s));
+        if (msg) { fputs(": ", fp); ray_esc_puts(fp, msg); }
+        ray_error_free(s);
+        return;
     }
+    fwrite(ray_str_ptr(s), 1, ray_str_len(s), fp);
+    ray_release(s);
+}
+
+void ray_fmt_print(FILE* fp, ray_t* obj, int mode) {
+    fmt_print_result(fp, ray_fmt(obj, mode));
 }
 
 void ray_fmt_pp_print(FILE* fp, ray_t* obj) {
-    ray_t* s = ray_fmt_pp(obj);
-    if (s) {
-        fwrite(ray_str_ptr(s), 1, ray_str_len(s), fp);
-        ray_release(s);
-    }
+    fmt_print_result(fp, ray_fmt_pp(obj));
 }
 
 /* Write obj to fp in full (show): no row, column or width limits, and
@@ -1765,13 +2205,27 @@ void ray_fmt_pp_print(FILE* fp, ray_t* obj) {
  * ray_err_t is returned.  Output flushed before the failure stays written
  * (a table's columns are all loaded before its first byte, so only values
  * formatted ahead of it in the same call are affected). */
+static ray_err_t fmt_write(FILE* fp, ray_t* obj, ray_t** cause, ray_dup_t* t);
 ray_err_t ray_fmt_write(FILE* fp, ray_t* obj, ray_t** cause) {
+    return fmt_write(fp, obj, cause, NULL);
+}
+
+/* ray_fmt_write as one of several values an operation writes, sharing the
+ * operation's tracker t (show's arguments, #1648); NULL: its own. */
+ray_err_t ray_fmt_write_dup(FILE* fp, ray_t* obj, ray_t** cause, ray_dup_t* t) {
+    return fmt_write(fp, obj, cause, t);
+}
+static inline __attribute__((always_inline))
+ray_err_t fmt_write(FILE* fp, ray_t* obj, ray_t** cause, ray_dup_t* t) {
     if (cause) *cause = NULL;
     fmt_buf_t b;
     fmt_init(&b);
     if (b.err) return RAY_ERR_OOM;
     b.sink = fp;
+    if (t) fmt_dup_in(&b, t);
+    else ray_dup_root(&b.dup, obj, false);
     fmt_obj(&b, obj, 2);
+    if (t) fmt_dup_out(&b, t);
     if (!b.err && b.len > 0 && fwrite(b.buf, 1, (size_t)b.len, fp) != (size_t)b.len)
         b.io_err = b.err = true;
     if (b.err && b.cause_code[0] && cause) {

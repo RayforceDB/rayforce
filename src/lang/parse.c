@@ -26,6 +26,8 @@
 #include "lang/nfo.h"
 #include "lang/env.h"
 #include "core/numparse.h"
+#include "lang/format.h"   /* ray_type_name, ray_fmt_null_literal */
+#include "core/platform.h" /* RAY_UNLIKELY */
 #include "table/sym.h"   /* RAY_SYM_W64 */
 #include <string.h>
 #include <limits.h>
@@ -91,6 +93,11 @@ typedef struct {
     int32_t col;
     ray_t  *nfo;
     int32_t depth;   /* recursion depth guard (see RAY_PARSE_MAX_DEPTH) */
+    bool    err_set; /* err_* hold where the innermost failing expression began */
+    int32_t err_line;
+    int32_t err_col;
+    const char *err_pos;
+    uint8_t nul_l;   /* NUL_L / NUL_MIN parsed since parse_vector cleared it */
 } ray_parser_t;
 
 /* Recursive-descent depth ceiling.  Container literals (lists, vectors,
@@ -103,6 +110,11 @@ typedef struct {
  * frames, while far exceeding any realistic nesting (hand-written or
  * machine-generated, e.g. 130-deep arithmetic chains). */
 #define RAY_PARSE_MAX_DEPTH 1024
+
+/* Literals whose atom is the I64 null but are not bare 0N: a vector's final
+ * suffix must not take them for 0N (parse_vector, vec_by_suffix). */
+#define NUL_L   1   /* 0Nl */
+#define NUL_MIN 2   /* -9223372036854775808, the I64 null bit pattern */
 
 static void advance(ray_parser_t *p, int32_t n) {
     for (int32_t i = 0; i < n; i++) {
@@ -198,14 +210,22 @@ static const char* try_parse_time(const char* start, int32_t *ms_out) {
 }
 
 /* ── Number parsing (with hex, nulls, typed suffixes, date/time/timestamp) ── */
-static ray_t* parse_number(ray_parser_t *p) {
+/* Result of scanning one number-like literal, before it becomes a boxed atom.
+ * ray_parse_scalar_literal (parse.h) exposes the same scan to readers that must
+ * not evaluate or allocate per token. */
+#define LIT_INT(T, V)  do { out->type = (T); out->i = (int64_t)(V); return NULL; } while (0)
+#define LIT_NULL(T)    do { out->type = (T); out->null = true; return NULL; } while (0)
+#define LIT_TNULL(T)   do { out->suffixed = true; LIT_NULL(T); } while (0)
+
+static ray_t* scan_number(ray_parser_t *p, ray_scalar_lit_t *out) {
+    memset(out, 0, sizeof *out);
     const char *start = p->pos;
     int is_neg = 0;
     if (*p->pos == '-') { is_neg = 1; p->pos++; }
 
     if (p->pos[0] == '0' && p->pos[1] == 'W' && p->pos[2] == 'n') {
         p->pos += 3;
-        return ray_timespan(is_neg ? -INT64_MAX : INT64_MAX);
+        LIT_INT(-RAY_TIMESPAN, is_neg ? -INT64_MAX : INT64_MAX);
     }
 
     /* Hex literal: 0x.. */
@@ -213,24 +233,25 @@ static ray_t* parse_number(ray_parser_t *p) {
         p->pos += 2;
         uint64_t v;
         size_t n = ray_parse_u64_hex(p->pos, SIZE_MAX, &v);
-        if (n == 0) return ray_error("parse", NULL);
+        if (n == 0) return ray_error("parse", "a hex literal needs digits after 0x");
         p->pos += n;
-        return ray_u8((uint8_t)v);
+        out->byte_out_of_range = is_neg || v > UINT8_MAX;
+        LIT_INT(-RAY_U8, (uint8_t)v);
     }
 
     /* Null literal: 0N{h,i,d,t,p,l,f,e,g} or bare 0N (defaults to i64 null). */
     if (!is_neg && p->pos[0] == '0' && p->pos[1] == 'N') {
         switch (p->pos[2]) {
-        case 'h': p->pos += 3; return ray_typed_null(-RAY_I16);
-        case 'i': p->pos += 3; return ray_typed_null(-RAY_I32);
-        case 'd': p->pos += 3; return ray_typed_null(-RAY_DATE);
-        case 't': p->pos += 3; return ray_typed_null(-RAY_TIME);
-        case 'p': p->pos += 3; return ray_typed_null(-RAY_TIMESTAMP);
-        case 'n': p->pos += 3; return ray_typed_null(-RAY_TIMESPAN);
-        case 'l': p->pos += 3; return ray_typed_null(-RAY_I64);
-        case 'f': p->pos += 3; return ray_typed_null(-RAY_F64);
-        case 'e': p->pos += 3; return ray_typed_null(-RAY_F32);
-        case 'g': p->pos += 3; return ray_typed_null(-RAY_GUID);
+        case 'h': p->pos += 3; LIT_TNULL(-RAY_I16);
+        case 'i': p->pos += 3; LIT_TNULL(-RAY_I32);
+        case 'd': p->pos += 3; LIT_TNULL(-RAY_DATE);
+        case 't': p->pos += 3; LIT_TNULL(-RAY_TIME);
+        case 'p': p->pos += 3; LIT_TNULL(-RAY_TIMESTAMP);
+        case 'n': p->pos += 3; LIT_TNULL(-RAY_TIMESPAN);
+        case 'l': p->pos += 3; LIT_TNULL(-RAY_I64);
+        case 'f': p->pos += 3; LIT_TNULL(-RAY_F64);
+        case 'e': p->pos += 3; LIT_TNULL(-RAY_F32);
+        case 'g': p->pos += 3; LIT_TNULL(-RAY_GUID);
         /* SYM has no typed null and no `0Ns` literal.  The empty symbol
          * (sym 0) is written `'` (parse_symbol below). */
         }
@@ -240,7 +261,7 @@ static ray_t* parse_number(ray_parser_t *p) {
         if (!((c2 >= 'a' && c2 <= 'z') || (c2 >= 'A' && c2 <= 'Z') ||
               (c2 >= '0' && c2 <= '9') || c2 == '_')) {
             p->pos += 2;
-            return ray_typed_null(-RAY_I64);
+            LIT_NULL(-RAY_I64);
         }
     }
 
@@ -254,7 +275,7 @@ static ray_t* parse_number(ray_parser_t *p) {
         if (!ray_parse_timespan(start, &consumed, &ns))
             return ray_error("domain", "parse: invalid or out-of-range timespan");
         p->pos = start + consumed;
-        return ray_timespan(ns);
+        LIT_INT(-RAY_TIMESPAN, ns);
     }
 
 
@@ -277,9 +298,15 @@ static ray_t* parse_number(ray_parser_t *p) {
         p->pos += 2;
 
         /* Two ASCII digits admit month/day up to 99; reject anything
-         * outside the calendar range before encoding.  ymd_to_date indexes
-         * MONTHDAYS[leap][month-1], so an unvalidated month (e.g. the
-         * literal 2024.81.03) reads off the end of that table. */
+         * outside the calendar range before encoding.  ymd_to_date is
+         * closed-form (days_from_civil) and clamps the March-based month
+         * index (month - 3, or month + 9 for Jan/Feb) to 0..11.  An
+         * out-of-range month therefore does not fail: it spills into the
+         * following year (2024.13.03 -> 2025.01.03), and from month 15 up
+         * the mp > 11 clamp pins it to February of the following year
+         * (2024.81.03 -> 2025.02.03); below month -9 the mp < 0 clamp pins
+         * it to March of the previous year.  Keep this
+         * check so such literals are a parse error instead. */
         if (month < 1 || month > 12 || day < 1 || day > 31)
             return ray_error("parse", "invalid date %04d.%02d.%02d: month must be 1-12, day 1-31", year, month, day);
 
@@ -288,12 +315,15 @@ static ray_t* parse_number(ray_parser_t *p) {
         /* Check for timestamp separator 'D' */
         if (*p->pos == 'D') {
             p->pos++; /* skip D */
-            /* Parse HH:MM:SS.nnnnnnnnn */
+            /* Parse HH:MM:SS.nnnnnnnnn.  Each malformed arm names what it
+             * expected: the field checks previously all returned an empty
+             * `parse` error, so a mistyped timestamp gave a bare "error:
+             * parse" with no position or reason. */
             if (!(p->pos[0] >= '0' && p->pos[0] <= '9' &&
                   p->pos[1] >= '0' && p->pos[1] <= '9'))
-                return ray_error("parse", NULL);
+                return ray_error("parse", "timestamp literal: expected two digits for the hour after 'D'");
             int hh = (p->pos[0] - '0') * 10 + (p->pos[1] - '0'); p->pos += 2;
-            if (*p->pos != ':') return ray_error("parse", NULL);
+            if (*p->pos != ':') return ray_error("parse", "timestamp literal: expected ':' after the hour");
             p->pos++;
             /* Each field must be two ASCII digits.  The minute/second reads
              * previously trusted p->pos[0..1] without checking, so a
@@ -301,14 +331,16 @@ static ray_t* parse_number(ray_parser_t *p) {
              * the source buffer.  The digit test also stops at the NUL
              * terminator, so it doubles as the bounds check. */
             if (!(p->pos[0] >= '0' && p->pos[0] <= '9' && p->pos[1] >= '0' && p->pos[1] <= '9'))
-                return ray_error("parse", NULL);
+                return ray_error("parse", "timestamp literal: expected two digits for the minute");
             int mi = (p->pos[0] - '0') * 10 + (p->pos[1] - '0'); p->pos += 2;
-            if (*p->pos != ':') return ray_error("parse", NULL);
+            if (*p->pos != ':') return ray_error("parse", "timestamp literal: expected ':' after the minute");
             p->pos++;
             if (!(p->pos[0] >= '0' && p->pos[0] <= '9' && p->pos[1] >= '0' && p->pos[1] <= '9'))
-                return ray_error("parse", NULL);
+                return ray_error("parse", "timestamp literal: expected two digits for the second");
             int ss = (p->pos[0] - '0') * 10 + (p->pos[1] - '0'); p->pos += 2;
-            if (*p->pos != '.') return ray_error("parse", NULL);
+            /* The fractional second is required, as the suite pins; name it. */
+            if (*p->pos != '.')
+                return ray_error("parse", "timestamp literal: expected '.' and fractional seconds after the second");
             p->pos++;
             if (hh > 23 || mi > 59 || ss > 59)
                 return ray_error("parse", "invalid time %02d:%02d:%02d", hh, mi, ss);
@@ -329,10 +361,10 @@ static ray_t* parse_number(ray_parser_t *p) {
                 return ray_error("parse", "timestamp year out of representable range");
             int64_t day_ns = (int64_t)days * PARSE_NSECS_IN_DAY;
             int64_t time_ns = ((int64_t)hh * 3600 + mi * 60 + ss) * 1000000000LL + (int64_t)nanos;
-            return ray_timestamp(day_ns + time_ns);
+            LIT_INT(-RAY_TIMESTAMP, day_ns + time_ns);
         }
 
-        return ray_date(days);
+        LIT_INT(-RAY_DATE, days);
     }
 
     /* Time literal: HH:MM:SS.mmm (detected by colon after 2 digits from digit-start) */
@@ -340,7 +372,7 @@ static ray_t* parse_number(ray_parser_t *p) {
         p->pos = start; /* reset — let try_parse_time handle sign */
         int32_t ms;
         const char* end = try_parse_time(start, &ms);
-        if (end) { p->pos = end; return ray_time(ms); }
+        if (end) { p->pos = end; LIT_INT(-RAY_TIME, ms); }
         /* Not a valid time — fall through to regular number parsing */
         p->pos = start;
         if (is_neg) p->pos++;
@@ -370,12 +402,15 @@ plain_number:;
     size_t span = (size_t)(p->pos - start);
 
     int is_f32 = (*p->pos == 'e');
-    if (is_f32) p->pos++;
+    if (is_f32) { p->pos++; out->suffixed = true; }
     if (is_float || is_f32) {
         double v = 0.0;
         if (ray_parse_f64(start, span, &v) == 0)
-            return ray_error("parse", NULL);
-        return is_f32 ? ray_f32(ray_cast_f64_to_f32_null(v)) : ray_f64(v);
+            return ray_error("parse", "invalid float literal '%.*s'", (int)(span > 40 ? 40 : span), start);
+        out->nonfinite = !isfinite(v) || (is_f32 && fabs(v) >= 0x1.ffffffp127);
+        if (is_f32) { out->type = -RAY_F32; out->f = (double)ray_cast_f64_to_f32_null(v); }
+        else        { out->type = -RAY_F64; out->f = v; }
+        return NULL;
     }
 
     /* Integer parse — overflow signalled by `n == 0` (digits present but
@@ -386,23 +421,64 @@ plain_number:;
     if (n == 0) {
         double fv = 0.0;
         if (ray_parse_f64(start, span, &fv) == 0)
-            return ray_error("parse", NULL);
-        return ray_f64(fv);
+            return ray_error("parse", "invalid number literal '%.*s'", (int)(span > 40 ? 40 : span), start);
+        out->type = -RAY_F64; out->f = fv;
+        out->widened = true;
+        out->nonfinite = !isfinite(fv);
+        return NULL;
     }
 
     /* Type suffix: h (i16), i (i32) */
     if (*p->pos == 'h') {
         p->pos++;
+        out->suffixed = true;
         if (v < -32767 || v > 32767) return ray_error("domain", "parse: i16 literal out of range [-32767,32767], got %lld", (long long)v);
-        return ray_i16((int16_t)v);
+        LIT_INT(-RAY_I16, v);
     }
     if (*p->pos == 'i') {
         p->pos++;
+        out->suffixed = true;
         if (v < -2147483647LL || v > 2147483647LL) return ray_error("domain", "parse: i32 literal out of range [-2147483647,2147483647], got %lld", (long long)v);
-        return ray_i32((int32_t)v);
+        LIT_INT(-RAY_I32, v);
     }
 
-    return ray_i64(v);
+    LIT_INT(-RAY_I64, v);
+}
+
+/* A literal's boxed atom, as the parser builds it. */
+static ray_t* lit_atom(const ray_scalar_lit_t *l) {
+    if (l->null) return ray_typed_null(l->type);
+    switch (l->type) {
+    case -RAY_U8:        return ray_u8((uint8_t)l->i);
+    case -RAY_I16:       return ray_i16((int16_t)l->i);
+    case -RAY_I32:       return ray_i32((int32_t)l->i);
+    case -RAY_I64:       return ray_i64(l->i);
+    case -RAY_F32:       return ray_f32((float)l->f);
+    case -RAY_F64:       return ray_f64(l->f);
+    case -RAY_DATE:      return ray_date((int32_t)l->i);
+    case -RAY_TIME:      return ray_time((int32_t)l->i);
+    case -RAY_TIMESTAMP: return ray_timestamp(l->i);
+    case -RAY_TIMESPAN:  return ray_timespan(l->i);
+    default:             return ray_error("parse", "literal of an unsupported type");
+    }
+}
+
+static ray_t* parse_number(ray_parser_t *p) {
+    ray_scalar_lit_t lit;
+    ray_t* err = scan_number(p, &lit);
+    if (err) return err;
+    /* 0N and 0Nl build the same atom; only 0Nl names a type that conflicts
+     * with a vector's final suffix. */
+    if (lit.type == -RAY_I64 && (lit.null ? lit.suffixed : lit.i == INT64_MIN))
+        p->nul_l = lit.null ? NUL_L : NUL_MIN;
+    return lit_atom(&lit);
+}
+
+ray_t* ray_parse_scalar_literal(const char** pos, ray_scalar_lit_t* out) {
+    ray_parser_t p = { .src = *pos, .pos = *pos, .line = 0, .col = 0, .nfo = NULL };
+    ray_t* err = scan_number(&p, out);
+    if (!err) *pos = p.pos;
+    return err;
 }
 
 /* ── String parsing with escape sequence decoding ── */
@@ -418,7 +494,11 @@ static ray_t* parse_string(ray_parser_t *p) {
         scan++;
     }
     size_t raw_len = (size_t)(scan - start);
-    if (*scan != '"') return ray_error("parse", NULL); /* unterminated string */
+    if (*scan != '"') {
+        p->pos = scan;   /* where the input ended: the position the error names */
+        return ray_error("parse", "unterminated string (opened at byte %lld): expected a closing '\"'",
+                         (long long)(start - 1 - p->src));
+    }
     scan++;
     p->pos = scan;
 
@@ -548,7 +628,7 @@ static ray_t* parse_name(ray_parser_t *p) {
            || *p->pos == '&' || *p->pos == '|')
         p->pos++;
     size_t len = (size_t)(p->pos - start);
-    if (len == 0) return ray_error("parse", NULL);
+    if (len == 0) return ray_error("parse", "expected a name");
 
     /* Check for true/false */
     if (len == 4 && memcmp(start, "true", 4) == 0)  return ray_bool(true);
@@ -562,26 +642,98 @@ static ray_t* parse_name(ray_parser_t *p) {
     return s;
 }
 
+/* [1 2 3h]: the final element's h, i or e suffix types the whole vector
+ * (#912).  Each earlier element is of that type (a suffixed literal or its
+ * typed null), an unsuffixed integer or float, or bare 0N; any other element,
+ * 0Nl and 0Nf included, conflicts.  Under h and i an integer must fit and a
+ * float literal is an error; under e every element narrows as the F32 cast
+ * does.  `nul_at` is the first element that held a 0Nl or the I64 minimum
+ * (-1 for none), and `nul_kind` says which: either atom is that of 0N. */
+static ray_t* vec_by_suffix(ray_t** e, int32_t n, int8_t vt, int32_t nul_at, uint8_t nul_kind) {
+    char sfx = vt == RAY_I16 ? 'h' : vt == RAY_I32 ? 'i' : 'e';
+    int64_t lim = vt == RAY_I16 ? 32767 : 2147483647LL;
+    ray_t* vec = ray_vec_new(vt, n);
+    if (RAY_IS_ERR(vec)) return vec;
+    vec->len = n;
+    int16_t* h = (int16_t*)ray_data(vec);
+    int32_t* w = (int32_t*)ray_data(vec);
+    float*   f = (float*)ray_data(vec);
+    for (int32_t i = 0; i < n; i++) {
+        ray_t* a = e[i];
+        bool null = RAY_ATOM_IS_NULL(a);
+        if (a->type == -vt) {
+            if (null)              ray_vec_set_null(vec, i, true);
+            else if (vt == RAY_I16) h[i] = a->i16;
+            else if (vt == RAY_I32) w[i] = a->i32;
+            else                    f[i] = (float)a->f64;   /* F32 atoms keep the f64 slot */
+            continue;
+        }
+        if (a->type == -RAY_I64 && !(null && i == nul_at)) {
+            if (null) { ray_vec_set_null(vec, i, true); continue; }
+            int64_t v = a->i64;
+            if (vt == RAY_F32) { f[i] = (float)v; continue; }
+            if (v < -lim || v > lim) {
+                ray_free(vec);
+                return ray_error("domain", "parse: vector element %d out of range for suffix '%c' [%lld,%lld], got %lld",
+                                 i, sfx, (long long)-lim, (long long)lim, (long long)v);
+            }
+            if (vt == RAY_I16) h[i] = (int16_t)v; else w[i] = (int32_t)v;
+            continue;
+        }
+        if (a->type == -RAY_F64 && !null) {
+            if (vt == RAY_F32) { f[i] = ray_cast_f64_to_f32_null(a->f64); continue; }
+            ray_free(vec);
+            if (fabs(a->f64) >= 0x1p63)
+                return ray_error("domain", "parse: vector element %d out of range for suffix '%c'", i, sfx);
+            return ray_error("domain", "parse: vector element %d is a float literal; suffix '%c' needs integers", i, sfx);
+        }
+        ray_free(vec);
+        if (i == nul_at && nul_kind == NUL_MIN)
+            return ray_error("domain", "parse: vector element %d out of range for suffix '%c'", i, sfx);
+        int8_t t = a->type < 0 ? (int8_t)-a->type : a->type;
+        return ray_error("domain", "parse: vector element %d (%s) conflicts with suffix '%c'",
+                         i, null && a->type < 0 ? ray_fmt_null_literal(t) : ray_type_name(t), sfx);
+    }
+    return vec;
+}
+
 /* ── Vector literal: [1 2 3] ── */
 static ray_t* parse_vector(ray_parser_t *p) {
+    const char *open = p->pos;
     advance(p, 1); /* skip [ */
 
-    /* Collect parsed elements into a temporary array.  This lives on the
-     * HEAP, not the stack: parse_expr recurses back into parse_vector for
-     * each element, so a stack-resident 4096-pointer buffer (32 KB) per
-     * frame would let a nested "[[[[..." input exhaust the C stack.  A
-     * heap buffer keeps the recursive frame small (see RAY_PARSE_MAX_DEPTH). */
-    ray_t* elems_buf = ray_alloc(4096 * sizeof(ray_t*));
-    if (RAY_IS_ERR(elems_buf)) return elems_buf;
+    /* Keep the temporary array on the heap: nested vectors recurse into
+     * parse_expr.  Grow it with the literal instead of limiting a printed
+     * vector to 4096 elements. */
+    int32_t cap = 64;
+    ray_t* elems_buf = ray_alloc((size_t)cap * sizeof(ray_t*));
+    if (!elems_buf || RAY_IS_ERR(elems_buf)) return elems_buf ? elems_buf : ray_error("oom", NULL);
     ray_t** elems = (ray_t**)ray_data(elems_buf);
     int32_t count = 0;
 
     skip_ws_and_comments(p);
+    int32_t nul_at = -1;     /* the first element holding a 0Nl or the I64 minimum */
+    uint8_t nul_kind = 0;
+    p->nul_l = 0;
     while (*p->pos && *p->pos != ']') {
-        if (count >= 4096) {
-            for (int32_t i = 0; i < count; i++) ray_release(elems[i]);
+        if (count == cap) {
+            if (cap > INT32_MAX / 2) {
+                for (int32_t i = 0; i < count; i++) ray_release(elems[i]);
+                ray_free(elems_buf);
+                return ray_error("limit", "vector literal exceeds supported length");
+            }
+            int32_t next_cap = cap * 2;
+            ray_t* grown = ray_alloc((size_t)next_cap * sizeof(ray_t*));
+            if (!grown || RAY_IS_ERR(grown)) {
+                for (int32_t i = 0; i < count; i++) ray_release(elems[i]);
+                ray_free(elems_buf);
+                return grown ? grown : ray_error("oom", NULL);
+            }
+            memcpy(ray_data(grown), elems, (size_t)count * sizeof(ray_t*));
             ray_free(elems_buf);
-            return ray_error("limit", NULL);
+            elems_buf = grown;
+            elems = (ray_t**)ray_data(elems_buf);
+            cap = next_cap;
         }
         ray_t* elem = parse_expr(p);
         if (RAY_IS_ERR(elem)) {
@@ -589,13 +741,18 @@ static ray_t* parse_vector(ray_parser_t *p) {
             ray_free(elems_buf);
             return elem;
         }
+        if (RAY_UNLIKELY(p->nul_l)) {
+            if (nul_at < 0) { nul_at = count; nul_kind = p->nul_l; }
+            p->nul_l = 0;
+        }
         elems[count++] = elem;
         skip_ws_and_comments(p);
     }
     if (*p->pos != ']') {
         for (int32_t i = 0; i < count; i++) ray_release(elems[i]);
         ray_free(elems_buf);
-        return ray_error("parse", NULL);
+        return ray_error("parse", "unterminated vector (opened at byte %lld): expected ']'",
+                         (long long)(open - p->src));
     }
     advance(p, 1); /* skip ] */
 
@@ -698,7 +855,7 @@ static ray_t* parse_vector(ray_parser_t *p) {
                 for (int32_t i = 0; i < count; i++) {
                     const char* s = ray_str_ptr(elems[i]);
                     size_t slen = ray_str_len(elems[i]);
-                    svec = ray_str_vec_append(svec, s, slen);
+                    svec = ray_str_vec_append_take(svec, s, slen);
                     if (RAY_IS_ERR(svec)) {
                         for (int32_t j = 0; j < count; j++) ray_release(elems[j]);
                         ray_free(vec);
@@ -719,6 +876,15 @@ static ray_t* parse_vector(ray_parser_t *p) {
                 ray_vec_set_null(vec, i, true);
             ray_release(elems[i]);
         }
+        ray_free(elems_buf);
+        return vec;
+    }
+
+    /* [1 2 3h]: a final h, i or e suffix types the whole vector. */
+    int8_t last_type = elems[count - 1]->type;
+    if (last_type == -RAY_I16 || last_type == -RAY_I32 || last_type == -RAY_F32) {
+        ray_t* vec = vec_by_suffix(elems, count, (int8_t)-last_type, nul_at, nul_kind);
+        for (int32_t i = 0; i < count; i++) ray_release(elems[i]);
         ray_free(elems_buf);
         return vec;
     }
@@ -769,6 +935,7 @@ boxed_list:
  * builtin evaluates them on demand).
  */
 static ray_t* parse_dict(ray_parser_t *p) {
+    const char *open = p->pos;
     advance(p, 1); /* skip { */
 
     /* Build keys+vals as a generic RAY_LIST of atoms first; then narrow
@@ -798,7 +965,7 @@ static ray_t* parse_dict(ray_parser_t *p) {
                 p->pos++;
             p->col += (int32_t)(p->pos - kstart);
             size_t klen = (size_t)(p->pos - kstart);
-            if (klen == 0) { ray_release(key_list); ray_release(vals); return ray_error("parse", NULL); }
+            if (klen == 0) { ray_release(key_list); ray_release(vals); return ray_error("parse", "dict: expected a key, a name or a string"); }
             int64_t kid = ray_sym_intern_runtime(kstart, klen);
             key_atom = ray_sym(kid);
             if (RAY_IS_ERR(key_atom)) { ray_release(key_list); ray_release(vals); return key_atom; }
@@ -806,24 +973,28 @@ static ray_t* parse_dict(ray_parser_t *p) {
         }
 
         skip_ws_and_comments(p);
-        if (*p->pos != ':') { ray_release(key_atom); ray_release(key_list); ray_release(vals); return ray_error("parse", NULL); }
+        if (*p->pos != ':') { ray_release(key_atom); ray_release(key_list); ray_release(vals); return ray_error("parse", "dict: expected ':' after a key"); }
         advance(p, 1);
         skip_ws_and_comments(p);
 
         ray_t* val = parse_expr(p);
         if (RAY_IS_ERR(val)) { ray_release(key_atom); ray_release(key_list); ray_release(vals); return val; }
 
-        key_list = ray_list_append(key_list, key_atom);
+        key_list = ray_list_append_take(key_list, key_atom);
         ray_release(key_atom);
         if (RAY_IS_ERR(key_list)) { ray_release(vals); ray_release(val); return key_list; }
 
-        vals = ray_list_append(vals, val);
+        vals = ray_list_append_take(vals, val);
         ray_release(val);
         if (RAY_IS_ERR(vals)) { ray_release(key_list); return vals; }
 
         skip_ws_and_comments(p);
     }
-    if (*p->pos != '}') { ray_release(key_list); ray_release(vals); return ray_error("parse", NULL); }
+    if (*p->pos != '}') {
+        ray_release(key_list); ray_release(vals);
+        return ray_error("parse", "unterminated dict (opened at byte %lld): expected '}'",
+                         (long long)(open - p->src));
+    }
     advance(p, 1); /* skip } */
 
     /* Narrow keys to a typed vector when homogeneous. */
@@ -835,7 +1006,7 @@ static ray_t* parse_dict(ray_parser_t *p) {
         if (RAY_IS_ERR(keys)) { ray_release(key_list); ray_release(vals); return keys; }
         for (int64_t i = 0; i < n_pairs; i++) {
             int64_t id = key_atoms[i]->i64;
-            keys = ray_vec_append(keys, &id);
+            keys = ray_vec_append_take(keys, &id);
             if (RAY_IS_ERR(keys)) { ray_release(key_list); ray_release(vals); return keys; }
         }
         ray_release(key_list);
@@ -843,7 +1014,7 @@ static ray_t* parse_dict(ray_parser_t *p) {
         keys = ray_vec_new(RAY_STR, n_pairs);
         if (RAY_IS_ERR(keys)) { ray_release(key_list); ray_release(vals); return keys; }
         for (int64_t i = 0; i < n_pairs; i++) {
-            keys = ray_str_vec_append(keys, ray_str_ptr(key_atoms[i]), ray_str_len(key_atoms[i]));
+            keys = ray_str_vec_append_take(keys, ray_str_ptr(key_atoms[i]), ray_str_len(key_atoms[i]));
             if (RAY_IS_ERR(keys)) { ray_release(key_list); ray_release(vals); return keys; }
         }
         ray_release(key_list);
@@ -869,7 +1040,7 @@ static ray_t* parse_times_binding(ray_parser_t *p) {
     if (RAY_IS_ERR(list)) return list;
     ray_t* marker = ray_sym(ray_sym_intern(RAY_TIMES_BIND, sizeof(RAY_TIMES_BIND) - 1));
     if (RAY_IS_ERR(marker)) { ray_release(list); return marker; }
-    list = ray_list_append(list, marker);
+    list = ray_list_append_take(list, marker);
     ray_release(marker);
     if (RAY_IS_ERR(list)) return list;
 
@@ -886,7 +1057,7 @@ static ray_t* parse_times_binding(ray_parser_t *p) {
             ray_release(list);
             return ray_error("parse", "times: binding must be [name count], with a name first");
         }
-        list = ray_list_append(list, elem);
+        list = ray_list_append_take(list, elem);
         ray_release(elem);
         if (RAY_IS_ERR(list)) return list;
     }
@@ -901,6 +1072,7 @@ static ray_t* parse_times_binding(ray_parser_t *p) {
 }
 
 static ray_t* parse_list(ray_parser_t *p) {
+    const char *open = p->pos;
     advance(p, 1); /* skip ( */
     ray_t* list = ray_list_new(4);
     if (RAY_IS_ERR(list)) return list;
@@ -921,12 +1093,17 @@ static ray_t* parse_list(ray_parser_t *p) {
             elem = parse_expr(p);
         }
         if (RAY_IS_ERR(elem)) { ray_release(list); return elem; }
-        list = ray_list_append(list, elem);
+        ray_t* grown = ray_list_append(list, elem);   /* a failed append leaves list */
         ray_release(elem);
-        if (RAY_IS_ERR(list)) return list;
+        if (!grown || RAY_IS_ERR(grown)) { ray_release(list); return grown ? grown : ray_error("oom", NULL); }
+        list = grown;
         skip_ws_and_comments(p);
     }
-    if (*p->pos != ')') { ray_release(list); return ray_error("parse", NULL); }
+    if (*p->pos != ')') {
+        ray_release(list);
+        return ray_error("parse", "unterminated list (opened at byte %lld): expected ')'",
+                         (long long)(open - p->src));
+    }
     advance(p, 1); /* skip ) */
     return list;
 }
@@ -937,14 +1114,39 @@ static ray_t* parse_expr_inner(ray_parser_t *p);
 /* Depth-guarded entry point.  Container literals recurse back here through
  * parse_expr, so a single ceiling check on the way in bounds the whole
  * recursive-descent stack; without it a pathological "[[[[..." input
- * overflows the C stack and crashes the process. */
+ * overflows the C stack and crashes the process.  The count alone is not
+ * enough where a level costs more (an unoptimized sanitizer build) or the
+ * thread's stack is small, so the parse also stops at the thread's stack
+ * reserve (ray_stack_short). */
+/* Where a failed parse is reported (#1563): the start of the innermost
+ * expression that failed, e.g. the `[` of a vector literal whose elements
+ * do not mix.  Set once, by the deepest failure; the expressions around it
+ * fail after it and leave it. */
+static void parse_note_error_at(ray_parser_t *p, int32_t line, int32_t col,
+                                const char *pos) {
+    if (p->err_set) return;
+    p->err_set = true;
+    p->err_line = line;
+    p->err_col = col;
+    p->err_pos = pos;
+}
+
 static ray_t* parse_expr(ray_parser_t *p) {
+    skip_ws_and_comments(p);
+    int32_t sl = p->line, sc = p->col;
+    const char *sp = p->pos;
     if (++p->depth > RAY_PARSE_MAX_DEPTH) {
         p->depth--;
+        parse_note_error_at(p, sl, sc, sp);
         return ray_error("parse", "nesting too deep, limit %d", RAY_PARSE_MAX_DEPTH);
+    }
+    if (RAY_UNLIKELY((p->depth & 3) == 0 && ray_stack_short())) {   /* every fourth level */
+        p->depth--;
+        return ray_error("parse", "nesting too deep for this thread's stack");
     }
     ray_t* r = parse_expr_inner(p);
     p->depth--;
+    if (RAY_IS_ERR(r)) parse_note_error_at(p, sl, sc, sp);
     return r;
 }
 
@@ -957,7 +1159,7 @@ static ray_t* parse_expr_inner(ray_parser_t *p) {
     bool leaf = true;   /* symbol / keyword / name / number: must end at a delimiter */
 
     switch (PA(*p->pos)) {
-        case PA_END:    return ray_error("parse", NULL);
+        case PA_END:    return ray_error("parse", "expected an expression, got the end of the input");
         case PA_DIGIT:  result = parse_number(p); break;
         case PA_MINUS:
             if (p->pos[1] >= '0' && p->pos[1] <= '9')
@@ -971,9 +1173,9 @@ static ray_t* parse_expr_inner(ray_parser_t *p) {
         case PA_LPAREN: result = parse_list(p);   leaf = false; break;
         case PA_LBRACK: result = parse_vector(p); leaf = false; break;
         case PA_LBRACE: result = parse_dict(p);   leaf = false; break;
-        case PA_RPAREN: return ray_error("parse", NULL);
-        case PA_RBRACK: return ray_error("parse", NULL);
-        case PA_RBRACE: return ray_error("parse", NULL);
+        case PA_RPAREN: return ray_error("parse", "unexpected ')' with no list open");
+        case PA_RBRACK: return ray_error("parse", "unexpected ']' with no vector open");
+        case PA_RBRACE: return ray_error("parse", "unexpected '}' with no dict open");
         case PA_COLON: {
             /* Keyword literal :name — parse as symbol (like 'name) */
             p->pos++;  /* skip : */
@@ -1023,6 +1225,13 @@ static ray_t* parse_expr_inner(ray_parser_t *p) {
 
 /* ── Internal parse driver (shared by public APIs) ── */
 static ray_t* parse_source(ray_parser_t *p) {
+    /* A source with no expression at all.  The REPL skips a blank line and
+     * load answers 0 for an empty file before calling the parser, so what
+     * reaches it here is (parse "") or a source of whitespace and comments
+     * only: a parse error, which says so (#1883). */
+    skip_ws_and_comments(p);
+    if (*p->pos == '\0')
+        return ray_error("parse", "no expression: the source is empty or only whitespace and comments");
     ray_t* first = parse_expr(p);
     if (RAY_IS_ERR(first)) return first;
 
@@ -1082,8 +1291,64 @@ ray_t* ray_parse(const char* source) {
     return ray_parse_with_nfo(source, NULL);
 }
 
+/* A failed parse leaves one error trace frame at the position
+ * parse_note_error_at kept (or where the parser stopped), named "parse",
+ * so the REPL, a script file and load print it with the source snippet an
+ * evaluation error has (#1563).  The text carries no nfo when it came from
+ * the `parse` builtin: the frame then names it as ray_eval_str does.
+ *
+ * The frame carries the failing byte's offset, which the renderer locates
+ * it by: the span's 16-bit fields saturate on a line longer than 65535
+ * bytes or a source longer than 65535 lines, the offset does not.  Best
+ * effort: if the frame cannot be built the parse error is returned as it
+ * is; it owns its kind and message, and the thread's usage hint is put
+ * back. */
+static void parse_error_frame(ray_parser_t *p, const char* source, ray_t* nfo) {
+    int32_t line = p->err_set ? p->err_line : p->line;
+    int32_t col  = p->err_set ? p->err_col  : p->col;
+    const char *at = p->err_set ? p->err_pos : p->pos;
+    if (line < 0) line = 0;
+    if (col < 0) col = 0;
+    ray_span_t span;
+    span.start_line = (uint16_t)(line > UINT16_MAX ? UINT16_MAX : line);
+    span.start_col  = (uint16_t)(col >= UINT16_MAX ? UINT16_MAX - 1 : col);
+    span.end_line   = span.start_line;
+    span.end_col    = (uint16_t)(span.start_col + 1);   /* never id 0, which means "no span" */
+    ray_t* own = NULL;
+    if (!nfo) {
+        const char* saved_usage = ray_error_usage();
+        own = ray_nfo_create(RAY_NFO_REPL_NAME, strlen(RAY_NFO_REPL_NAME), source, strlen(source));
+        if (!own || RAY_IS_ERR(own)) {
+            ray_error_free(own);
+            ray_error_usage_set(saved_usage);
+            return;
+        }
+        nfo = own;
+    }
+    ray_error_frame_add(nfo, span, "parse", (int64_t)(at - source));
+    if (own) ray_release(own);
+}
+
+/* Every parse error says what went wrong and where: `parse: <reason> at
+ * byte N`, N the byte offset the parser stopped at, the convention
+ * read-value uses (#1883).  The reason is the failing site's; an error of
+ * another code (oom, limit, domain) is left as it is.  The thread's usage
+ * hint is kept. */
+static ray_t* parse_error_located(ray_t* err, const ray_parser_t* p) {
+    const char* code = ray_err_code(err);
+    if (!code || strcmp(code, "parse") != 0) return err;
+    const char* msg = ray_err_msg(err);
+    const char* saved_usage = ray_error_usage();
+    ray_t* located = ray_error("parse", "parse: %s at byte %lld",
+                               msg && *msg ? msg : "invalid source", (long long)(p->pos - p->src));
+    ray_error_usage_set(saved_usage);
+    if (!located || !RAY_IS_ERR(located) || located == RAY_OOM_OBJ) return err;
+    ray_error_free(err);
+    return located;
+}
+
 ray_t* ray_parse_with_nfo(const char* source, ray_t* nfo) {
-    if (!source) return ray_error("parse", NULL);
+    if (!source) return ray_error("parse", "parse: no source at byte 0");
     ray_parser_t p = {
         .src  = source,
         .pos  = source,
@@ -1091,5 +1356,10 @@ ray_t* ray_parse_with_nfo(const char* source, ray_t* nfo) {
         .col  = 0,
         .nfo  = nfo
     };
-    return parse_source(&p);
+    ray_t* r = parse_source(&p);
+    if (RAY_IS_ERR(r)) {
+        r = parse_error_located(r, &p);
+        parse_error_frame(&p, source, nfo);
+    }
+    return r;
 }

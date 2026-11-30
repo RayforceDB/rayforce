@@ -342,6 +342,12 @@ static const agg_vtable_t MAX_F64 = {
     .merge = max_f64_merge, .finalize = ext_f64_final, .finalize_value = ext_f64_final_value,
 };
 
+static float ext_f32_final_result(const void* s) {
+    const ext_f64_state* st = s;
+    return st->cnt ? ray_f64_to_f32_fin(st->v) : NULL_F32;
+}
+AGG_SCALAR_FINAL(ext_f32_final, float, ray_f32, value != value)
+
 /* ---- avg, F64 -------------------------------------------------------- */
 typedef struct { double sum; int64_t cnt; } avg_f64_state;
 static void avg_f64_init(void* s) { ((avg_f64_state*)s)->sum = 0.0; ((avg_f64_state*)s)->cnt = 0; }
@@ -469,6 +475,67 @@ static void var_i64_init(void* s) { var_i64_state* st = s; st->k = 0; st->sum = 
         (st)->sum += d_; (st)->sumsq += d_ * d_; (st)->cnt++;               \
     } while (0)
 
+/* A 64-bit input (#1670).  The step takes x - k as a wrapping int64
+ * difference, which turns to the wrong sign when the two are more than
+ * INT64_MAX apart (a group spanning -2^62 .. +2^62).  The plain step
+ * stays as it is, at no cost to ordinary data; a wrap can happen only when
+ *   - k is at least 2^62 from zero ("wide"): seen when k is set, in the
+ *     first-row branch, or
+ *   - k is not, and then the wrapped difference is above 2^62, its square
+ *     above 2^124: seen in the sum of squares by the finalizer and the
+ *     merge.
+ * Either bumps ray_var_wrap_suspects, and exec_group_v2 runs the group
+ * again with the graph's var_checked set, which resolves these inputs to
+ * the checked vtables (agg_resolve_checked): every row takes the
+ * difference with an overflow check, falling back to double.  The mode
+ * belongs to that execution, so a concurrent one keeps its plain path. */
+_Atomic uint64_t ray_var_wrap_suspects;
+__attribute__((noinline, cold)) static void var_i64_suspect(void) {
+    atomic_fetch_add_explicit(&ray_var_wrap_suspects, 1, memory_order_relaxed);
+}
+static inline bool var_i64_wide(int64_t v) { return ((uint64_t)v + (UINT64_C(1) << 62)) >> 63; }
+#define VAR_SQ_WRAP 0x1p124
+static inline double var_i64_diff(int64_t v, int64_t k) {
+    int64_t d;
+    if (__builtin_sub_overflow(v, k, &d)) return (double)v - (double)k;
+    return (double)d;
+}
+#define VAR_ACC_STEP_I64(st, val) do {                                      \
+        int64_t v_ = (int64_t)(val);                                        \
+        if ((st)->cnt == 0) {                                               \
+            (st)->k = v_;                                                   \
+            if (RAY_UNLIKELY(var_i64_wide(v_))) var_i64_suspect();          \
+        }                                                                   \
+        double d_ = (double)(int64_t)((uint64_t)v_ - (uint64_t)(st)->k);    \
+        (st)->sum += d_; (st)->sumsq += d_ * d_; (st)->cnt++;               \
+    } while (0)
+#define VAR_ACC_STEP_I64_CHECKED(st, val) do {                              \
+        int64_t v_ = (int64_t)(val);                                        \
+        if ((st)->cnt == 0) (st)->k = v_;                                   \
+        double d_ = var_i64_diff(v_, (st)->k);                              \
+        (st)->sum += d_; (st)->sumsq += d_ * d_; (st)->cnt++;               \
+    } while (0)
+#define VAR_I64_UPDATE(NAME)                                                \
+static void NAME(void* base, size_t stride, const uint32_t* gids,          \
+                 const void* vals, const ray_valid_t* valid,               \
+                 int64_t n, acc_arena_t* a) {                              \
+    (void)a; const int64_t* d = (const int64_t*)vals;                       \
+    AGG_UPDATE_LOOP(valid, n, {                                             \
+        var_i64_state* st = (var_i64_state*)((char*)base + (size_t)gids[i]*stride); \
+        VAR_ACC_STEP_I64(st, d[i]);                                         \
+    });                                                                     \
+}
+/* The checked step for every row: the update of the checked vtables. */
+static void var_i64_update_checked(void* base, size_t stride, const uint32_t* gids,
+                                   const void* vals, const ray_valid_t* valid,
+                                   int64_t n, acc_arena_t* a) {
+    (void)a; const int64_t* d = (const int64_t*)vals;
+    AGG_UPDATE_LOOP(valid, n, {
+        var_i64_state* st = (var_i64_state*)((char*)base + (size_t)gids[i]*stride);
+        VAR_ACC_STEP_I64_CHECKED(st, d[i]);
+    });
+}
+
 #define VAR_ACC_STEP_FLT(st, val) do {                                      \
         double v_ = (double)(val);                                          \
         if ((st)->cnt == 0) (st)->k = v_;                                   \
@@ -476,15 +543,7 @@ static void var_i64_init(void* s) { var_i64_state* st = s; st->k = 0; st->sum = 
         (st)->sum += d_; (st)->sumsq += d_ * d_; (st)->cnt++;               \
     } while (0)
 
-static void var_i64_update(void* base, size_t stride, const uint32_t* gids,
-                           const void* vals, const ray_valid_t* valid,
-                           int64_t n, acc_arena_t* a) {
-    (void)a; const int64_t* d = (const int64_t*)vals;
-    AGG_UPDATE_LOOP(valid, n, {
-        var_i64_state* st = (var_i64_state*)((char*)base + (size_t)gids[i]*stride);
-        VAR_ACC_STEP_INT(st, d[i]);
-    });
-}
+VAR_I64_UPDATE(var_i64_update)
 /* Combining two shifted states means re-centring one on the other's k:
  *   sum'   = sum   + n*dk
  *   sumsq' = sumsq + 2*dk*sum + n*dk^2      (dk = k_src - k_dst)
@@ -493,14 +552,20 @@ static void var_i64_merge(void* dd, const void* ss, acc_arena_t* a) {
     (void)a; var_i64_state* d = dd; const var_i64_state* s = ss;
     if (s->cnt == 0) return;
     if (d->cnt == 0) { *d = *s; return; }
-    double dk = (double)(int64_t)((uint64_t)s->k - (uint64_t)d->k), sn = (double)s->cnt;
+    /* a partial that may hold a wrapped difference (see VAR_ACC_STEP_I64);
+     * the merged sums could hide it */
+    if (RAY_UNLIKELY(!(s->sumsq < VAR_SQ_WRAP) || !(d->sumsq < VAR_SQ_WRAP))) var_i64_suspect();
+    double dk = var_i64_diff(s->k, d->k), sn = (double)s->cnt;
     d->sumsq += s->sumsq + 2.0*dk*s->sum + sn*dk*dk;
     d->sum   += s->sum + sn*dk;
     d->cnt   += s->cnt;
 }
 static inline double var_i64_varpop(const var_i64_state* st) {
+    if (RAY_UNLIKELY(!(st->sumsq < VAR_SQ_WRAP))) var_i64_suspect();
     double n = (double)st->cnt;
-    double vp = (st->sumsq - st->sum*st->sum/n) / n;
+    double vp = (st->sumsq - st->sum*st->sum/n) / n;   /* an overflowed sum^2 leaves -inf */
+    /* an intermediate that overflowed is null, never a number (#1669) */
+    if (!isfinite(st->sum) || !isfinite(st->sumsq) || !isfinite(vp)) return NULL_F64;
     return vp < 0 ? 0 : vp;   /* -0.0 / tiny negative residue */
 }
 static double fin_var_pop_i64_result(const void* s) {
@@ -572,7 +637,9 @@ static void var_f64_merge(void* dd, const void* ss, acc_arena_t* a) {
 }
 static inline double var_f64_varpop(const var_f64_state* st) {
     double n = (double)st->cnt;
-    double vp = (st->sumsq - st->sum*st->sum/n) / n;
+    double vp = (st->sumsq - st->sum*st->sum/n) / n;   /* an overflowed sum^2 leaves -inf */
+    /* an intermediate that overflowed is null, never a number (#1669) */
+    if (!isfinite(st->sum) || !isfinite(st->sumsq) || !isfinite(vp)) return NULL_F64;
     return vp < 0 ? 0 : vp;   /* -0.0 / tiny negative residue */
 }
 static double fin_var_pop_f64_result(const void* s) {
@@ -656,38 +723,182 @@ static void pearson_merge(void* dd, const void* ss, acc_arena_t* a) {
     (void)a; pearson_state* d = dd; const pearson_state* s = ss;
     d->sx += s->sx; d->sy += s->sy; d->sxx += s->sxx; d->syy += s->syy; d->sxy += s->sxy; d->n += s->n;
 }
+/* cov and scov: the co-moments about a pivot that follows the running
+ * mean (#1847, ray_comom_repivot_cold), so a group of large values close together
+ * keeps sums the size of its spread.  The state takes the 48 bytes the raw
+ * one took, so the engine sizes and routes them as before: n's bits 61-62
+ * (RAY_COMOM_N_IM) hold the per-side integer mode, a pivot slot holding an
+ * int64, the rest is the count.  A merge re-expresses the smaller part's
+ * sums about the larger part's pivot (ray_comom_merge). */
+typedef struct { double pivx, pivy, sx, sy, sxy; int64_t n; } cov_state;
+static void cov_init(void* s) { memset(s, 0, sizeof(cov_state)); }
+/* Element `i` of an integer or temporal column (per the valid view's type)
+ * as an int64: integer mode reads its side exactly. */
+static inline int64_t cov_read_i64(const ray_valid_t* v, int64_t i) {
+    switch (v->type) {
+        case RAY_TIMESPAN: case RAY_I64: case RAY_TIMESTAMP: return ((const int64_t*)v->base)[i];
+        case RAY_I32: case RAY_DATE: case RAY_TIME:   return ((const int32_t*)v->base)[i];
+        case RAY_I16:                                 return ((const int16_t*)v->base)[i];
+        default:                                      return ((const uint8_t*)v->base)[i];
+    }
+}
+
+/* One pair into the cov state `st`: its first pair seeds the pivot (each
+ * side's own kind: an integer side's value exactly), every pair adds its
+ * differences from it, and at each due count the pivot moves to the running
+ * mean (ray_comom_repivot_cold).  XI / YI: that side is in integer mode, its
+ * value an int64. */
+#define COV_SIDE_K(v, I) ((I) ? ray_comom_pivot_i((int64_t)(v)) : (double)(v))
+#define COV_SIDE_D(v, k, I) ((I) ? ray_comom_d_i((int64_t)(v), (k)) : (double)(v) - (k))
+#define COV_STATE_ROW(st, xi, yi, XI, YI, SXX, SYY) do {                             \
+    if ((st)->n == 0) {                                                              \
+        (st)->pivx = COV_SIDE_K(xi, XI);                                               \
+        (st)->pivy = COV_SIDE_K(yi, YI);                                               \
+        (st)->n = RAY_COMOM_N_IM(((XI) ? RAY_COMOM_IMX : 0u) | ((YI) ? RAY_COMOM_IMY : 0u)); \
+    }                                                                                \
+    double dx_ = COV_SIDE_D(xi, (st)->pivx, XI);                                       \
+    double dy_ = COV_SIDE_D(yi, (st)->pivy, YI);                                       \
+    ray_comom_add(dx_, dy_, &(st)->sx, &(st)->sy, &(st)->sxy, SXX, SYY);             \
+    int64_t c_ = (++(st)->n) & RAY_COMOM_N_MASK;                                     \
+    if (RAY_UNLIKELY(ray_comom_due(c_)))                                             \
+        ray_comom_repivot_cold(((XI) ? RAY_COMOM_IMX : 0u) | ((YI) ? RAY_COMOM_IMY : 0u), \
+                               (double)c_, &(st)->pivx, &(st)->pivy,                     \
+                               &(st)->sx, &(st)->sy, &(st)->sxy, SXX, SYY);          \
+} while (0)
+
+/* One side's element `i`: an int64 (integer mode) or a double. */
+#define COV_RI(val, i) cov_read_i64((val), (i))
+#define COV_RF(val, i) pearson_read_f64((val), (i))
+/* The pairs of a batch whose sides are both valid: ROW(i, x, y), each side
+ * read by its reader RX / RY (a tight loop for null-free I64, F64 and F32
+ * pairs of one type, F64 with I32 either way round in either mode, and
+ * F64 with I64 either way round, the I64 side in integer mode). */
+#define PAIR_FOR_EACH(valx, valy, n, RX, RY, TIGHT, ROW) do {                        \
+    bool nn_ = !(valx)->has_nulls && !(valy)->has_nulls;                            \
+    if (TIGHT == 1 && nn_ && (valx)->type == RAY_I64 && (valy)->type == RAY_I64) {   \
+        const int64_t* xd_ = (valx)->base; const int64_t* yd_ = (valy)->base;       \
+        for (int64_t i = 0; i < (n); i++) ROW(i, xd_[i], yd_[i]);                    \
+    } else if (TIGHT == 2 && nn_ && (valx)->type == RAY_F64 && (valy)->type == RAY_F64) { \
+        const double* xd_ = (valx)->base; const double* yd_ = (valy)->base;         \
+        for (int64_t i = 0; i < (n); i++) ROW(i, xd_[i], yd_[i]);                    \
+    } else if (TIGHT == 2 && nn_ && (valx)->type == RAY_F32 && (valy)->type == RAY_F32) { \
+        const float* xd_ = (valx)->base; const float* yd_ = (valy)->base;           \
+        for (int64_t i = 0; i < (n); i++) ROW(i, (double)xd_[i], (double)yd_[i]);    \
+    } else if (TIGHT == 2 && nn_ && (valx)->type == RAY_F64 && (valy)->type == RAY_I32) { \
+        const double* xd_ = (valx)->base; const int32_t* yd_ = (valy)->base;        \
+        for (int64_t i = 0; i < (n); i++) ROW(i, xd_[i], (double)yd_[i]);            \
+    } else if (TIGHT == 2 && nn_ && (valx)->type == RAY_I32 && (valy)->type == RAY_F64) { \
+        const int32_t* xd_ = (valx)->base; const double* yd_ = (valy)->base;        \
+        for (int64_t i = 0; i < (n); i++) ROW(i, (double)xd_[i], yd_[i]);            \
+    } else if (TIGHT == 3 && nn_ && (valx)->type == RAY_F64 && (valy)->type == RAY_I32) { \
+        const double* xd_ = (valx)->base; const int32_t* yd_ = (valy)->base;        \
+        for (int64_t i = 0; i < (n); i++) ROW(i, xd_[i], (int64_t)yd_[i]);           \
+    } else if (TIGHT == 3 && nn_ && (valx)->type == RAY_F64 && (valy)->type == RAY_I64) { \
+        const double* xd_ = (valx)->base; const int64_t* yd_ = (valy)->base;        \
+        for (int64_t i = 0; i < (n); i++) ROW(i, xd_[i], yd_[i]);                    \
+    } else if (TIGHT == 4 && nn_ && (valx)->type == RAY_I32 && (valy)->type == RAY_F64) { \
+        const int32_t* xd_ = (valx)->base; const double* yd_ = (valy)->base;        \
+        for (int64_t i = 0; i < (n); i++) ROW(i, (int64_t)xd_[i], yd_[i]);           \
+    } else if (TIGHT == 4 && nn_ && (valx)->type == RAY_I64 && (valy)->type == RAY_F64) { \
+        const int64_t* xd_ = (valx)->base; const double* yd_ = (valy)->base;        \
+        for (int64_t i = 0; i < (n); i++) ROW(i, xd_[i], yd_[i]);                    \
+    } else if (nn_) {                                                                \
+        for (int64_t i = 0; i < (n); i++) ROW(i, RX((valx), i), RY((valy), i));       \
+    } else {                                                                         \
+        for (int64_t i = 0; i < (n); i++) {                                          \
+            if (!ray_valid_at((valx), i) || !ray_valid_at((valy), i)) continue;      \
+            ROW(i, RX((valx), i), RY((valy), i));                                    \
+        }                                                                            \
+    }                                                                                \
+} while (0)
+
+/* IMF: the integer-mode rule, ray_comom_im_all for cov / scov (their wide
+ * keys run faster on the integer loops), ray_comom_im for pearson_corr
+ * (faster on the float ones, a narrow integer side being exact as a
+ * double). */
+#define COMOM_UPDATE2_FN(NAME, ST, IMF)                                              \
+static void NAME(void* base, size_t stride, const uint32_t* gids,                    \
+                 const void* vx, const void* vy,                                     \
+                 const ray_valid_t* valx, const ray_valid_t* valy,                   \
+                 int64_t n, acc_arena_t* a) {                                        \
+    (void)a; (void)vx; (void)vy;                                                     \
+    switch (IMF(valx->type, valy->type)) {                                           \
+    case RAY_COMOM_IMX | RAY_COMOM_IMY:                                              \
+        PAIR_FOR_EACH(valx, valy, n, COV_RI, COV_RI, 1, ROW_II); break;              \
+    case RAY_COMOM_IMX:                                                              \
+        PAIR_FOR_EACH(valx, valy, n, COV_RI, COV_RF, 4, ROW_IF); break;              \
+    case RAY_COMOM_IMY:                                                              \
+        PAIR_FOR_EACH(valx, valy, n, COV_RF, COV_RI, 3, ROW_FI); break;              \
+    default:                                                                         \
+        PAIR_FOR_EACH(valx, valy, n, COV_RF, COV_RF, 2, ROW_FF); break;              \
+    }                                                                                \
+}
+#define COMOM_ROW(ST, SXXP, SYYP, i, xv, yv, XI, YI) do {                            \
+    ST* st = (ST*)((char*)base + (size_t)gids[i]*stride);                            \
+    COV_STATE_ROW(st, xv, yv, XI, YI, SXXP, SYYP);                                   \
+} while (0)
+
+#define ROW_II(i, xv, yv) COMOM_ROW(cov_state, NULL, NULL, i, xv, yv, true, true)
+#define ROW_IF(i, xv, yv) COMOM_ROW(cov_state, NULL, NULL, i, xv, yv, true, false)
+#define ROW_FI(i, xv, yv) COMOM_ROW(cov_state, NULL, NULL, i, xv, yv, false, true)
+#define ROW_FF(i, xv, yv) COMOM_ROW(cov_state, NULL, NULL, i, xv, yv, false, false)
+COMOM_UPDATE2_FN(cov_update2, cov_state, ray_comom_im_all)
+#undef ROW_II
+#undef ROW_IF
+#undef ROW_FI
+#undef ROW_FF
+static void cov_merge(void* dd, const void* ss, acc_arena_t* a) {
+    (void)a; cov_state* d = dd; const cov_state* s = ss;
+    int64_t nd = d->n & RAY_COMOM_N_MASK, ns = s->n & RAY_COMOM_N_MASK;
+    if (ns == 0) return;
+    unsigned im = RAY_COMOM_N_IMOF(d->n | s->n);
+    ray_comom_merge(im, (double)nd, &d->pivx, &d->pivy, &d->sx, &d->sy, &d->sxy, NULL, NULL,
+                    (double)ns, s->pivx, s->pivy, s->sx, s->sy, s->sxy, 0.0, 0.0);
+    d->n = RAY_COMOM_N_IM(im) | (nd + ns);
+}
+
+/* pearson_corr (#1870): the same co-moments about the running mean, with
+ * the squares, in 64 bytes. */
+typedef struct { double pivx, pivy, sx, sy, sxy, sxx, syy; int64_t n; } comom_state;
+static void comom_init(void* s) { memset(s, 0, sizeof(comom_state)); }
+#define ROW_II(i, xv, yv) COMOM_ROW(comom_state, &st->sxx, &st->syy, i, xv, yv, true, true)
+#define ROW_IF(i, xv, yv) COMOM_ROW(comom_state, &st->sxx, &st->syy, i, xv, yv, true, false)
+#define ROW_FI(i, xv, yv) COMOM_ROW(comom_state, &st->sxx, &st->syy, i, xv, yv, false, true)
+#define ROW_FF(i, xv, yv) COMOM_ROW(comom_state, &st->sxx, &st->syy, i, xv, yv, false, false)
+COMOM_UPDATE2_FN(comom_update2, comom_state, ray_comom_im)
+#undef ROW_II
+#undef ROW_IF
+#undef ROW_FI
+#undef ROW_FF
+static void comom_merge(void* dd, const void* ss, acc_arena_t* a) {
+    (void)a; comom_state* d = dd; const comom_state* s = ss;
+    int64_t nd = d->n & RAY_COMOM_N_MASK, ns = s->n & RAY_COMOM_N_MASK;
+    if (ns == 0) return;
+    unsigned im = RAY_COMOM_N_IMOF(d->n | s->n);
+    ray_comom_merge(im, (double)nd, &d->pivx, &d->pivy, &d->sx, &d->sy, &d->sxy, &d->sxx, &d->syy,
+                    (double)ns, s->pivx, s->pivy, s->sx, s->sy, s->sxy, s->sxx, s->syy);
+    d->n = RAY_COMOM_N_IM(im) | (nd + ns);
+}
 static double pearson_final_result(const void* s) {
-    const pearson_state* st = s;
-    double dn = (double)st->n;
-    double num = dn*st->sxy - st->sx*st->sy,
-           dx  = dn*st->sxx - st->sx*st->sx,
-           dy  = dn*st->syy - st->sy*st->sy;
-    /* dx and dy are >= 0 mathematically (Cauchy-Schwarz), but a CONSTANT
-     * column cancels to a small NEGATIVE residue in doubles.  Relying on
-     * sqrt(<=0) to produce NaN only works when exactly ONE side is
-     * negative: with both negative the product is positive, the root is
-     * finite and a garbage "correlation" outside [-1,1] is emitted
-     * (#555).  Test the two denominators separately, as the legacy keyed
-     * path does (group.c), and report the undefined case as null.
-     *
-     * n < 2 leaves dx = dy = 0, so the same guard covers it. */
-    if (dx <= 0.0 || dy <= 0.0) return NULL_F64;
-    return ray_f64_fin(num / sqrt(dx*dy));
+    const comom_state* st = s;
+    /* n < 2 or a constant side leaves no spread: the null (#555) */
+    return ray_f64_fin(ray_comom_pearson((double)(st->n & RAY_COMOM_N_MASK), st->sx, st->sy,
+                                         st->sxx, st->syy, st->sxy));
 }
 AGG_SCALAR_FINAL(pearson_final, double, ray_f64, value != value)
 static double cov_final_result(const void* s) {
-    const pearson_state* st = s;
-    if (st->n <= 0) return NULL_F64;
-    double dn = (double)st->n;
-    double v = (st->sxy - (st->sx * st->sy) / dn) / dn;
+    const cov_state* st = s;
+    if ((st->n & RAY_COMOM_N_MASK) <= 0) return NULL_F64;
+    double dn = (double)(st->n & RAY_COMOM_N_MASK);
+    double v = ray_comom_cov(dn, st->sx, st->sy, st->sxy, dn);
     return ray_f64_fin(v);
 }
 AGG_SCALAR_FINAL(cov_final, double, ray_f64, value != value)
 static double scov_final_result(const void* s) {
-    const pearson_state* st = s;
-    if (st->n <= 1) return NULL_F64;
-    double dn = (double)st->n;
-    double v = (st->sxy - (st->sx * st->sy) / dn) / (dn - 1.0);
+    const cov_state* st = s;
+    if ((st->n & RAY_COMOM_N_MASK) <= 1) return NULL_F64;
+    double dn = (double)(st->n & RAY_COMOM_N_MASK);
+    double v = ray_comom_cov(dn, st->sx, st->sy, st->sxy, dn - 1.0);
     return ray_f64_fin(v);
 }
 AGG_SCALAR_FINAL(scov_final, double, ray_f64, value != value)
@@ -703,19 +914,19 @@ static double wavg_final_result(const void* s) {
 }
 AGG_SCALAR_FINAL(wavg_final, double, ray_f64, value != value)
 static const agg_vtable_t PEARSON_F64 = {
-    .state_size = sizeof(pearson_state), .kind = ACC_STREAMING, .out_type = RAY_F64,
-    .init = pearson_init, .update_batch2 = pearson_update2,
-    .merge = pearson_merge, .finalize = pearson_final, .finalize_value = pearson_final_value,
+    .state_size = sizeof(comom_state), .kind = ACC_STREAMING, .out_type = RAY_F64,
+    .init = comom_init, .update_batch2 = comom_update2,
+    .merge = comom_merge, .finalize = pearson_final, .finalize_value = pearson_final_value,
 };
 static const agg_vtable_t COV_F64 = {
-    .state_size = sizeof(pearson_state), .kind = ACC_STREAMING, .out_type = RAY_F64,
-    .init = pearson_init, .update_batch2 = pearson_update2,
-    .merge = pearson_merge, .finalize = cov_final, .finalize_value = cov_final_value,
+    .state_size = sizeof(cov_state), .kind = ACC_STREAMING, .out_type = RAY_F64,
+    .init = cov_init, .update_batch2 = cov_update2,
+    .merge = cov_merge, .finalize = cov_final, .finalize_value = cov_final_value,
 };
 static const agg_vtable_t SCOV_F64 = {
-    .state_size = sizeof(pearson_state), .kind = ACC_STREAMING, .out_type = RAY_F64,
-    .init = pearson_init, .update_batch2 = pearson_update2,
-    .merge = pearson_merge, .finalize = scov_final, .finalize_value = scov_final_value,
+    .state_size = sizeof(cov_state), .kind = ACC_STREAMING, .out_type = RAY_F64,
+    .init = cov_init, .update_batch2 = cov_update2,
+    .merge = cov_merge, .finalize = scov_final, .finalize_value = scov_final_value,
 };
 static const agg_vtable_t WSUM_F64 = {
     .state_size = sizeof(pearson_state), .kind = ACC_STREAMING, .out_type = RAY_F64,
@@ -804,7 +1015,7 @@ static void median_merge(void* dd, const void* ss, acc_arena_t* a){ (void)a;
     for (int64_t i=0;i<s->len;i++) median_push(d, s->buf[i]); }
 static ray_t* median_final(const void* s, acc_arena_t* a, int64_t param){ (void)a; (void)param; median_state* st=(median_state*)s;
     if (st->len==0) return ray_typed_null(-RAY_F64);
-    return ray_f64(ray_median_dbl_inplace(st->buf, st->len)); }
+    return ray_f64(ray_f64_fin(ray_median_dbl_inplace(st->buf, st->len))); }
 static void median_destroy(void* s){ median_state* st=s; ray_free_raw(st->buf); st->buf=NULL; st->len=st->cap=0; }
 static const agg_vtable_t MEDIAN_I64 = { .state_size=sizeof(median_state), .kind=ACC_BUFFERED, .out_type=RAY_F64,
     .init=median_init, .update_batch=median_update_i64, .merge=median_merge, .finalize=median_final, .destroy=median_destroy };
@@ -1353,9 +1564,9 @@ static void min_f32_native_update(void* base, size_t stride, const uint32_t* gid
 }
 
 static const agg_vtable_t MIN_F32_NATIVE = {
-    .state_size = sizeof(ext_f64_state), .kind = ACC_STREAMING, .out_type = RAY_F64,
+    .state_size = sizeof(ext_f64_state), .kind = ACC_STREAMING, .out_type = RAY_F32,
     .init = min_f64_init, .update_batch = min_f32_native_update,
-    .merge = min_f64_merge, .finalize = ext_f64_final, .finalize_value = ext_f64_final_value,
+    .merge = min_f64_merge, .finalize = ext_f32_final, .finalize_value = ext_f32_final_value,
 };
 
 static void max_f32_native_update(void* base, size_t stride, const uint32_t* gids,
@@ -1370,9 +1581,9 @@ static void max_f32_native_update(void* base, size_t stride, const uint32_t* gid
 }
 
 static const agg_vtable_t MAX_F32_NATIVE = {
-    .state_size = sizeof(ext_f64_state), .kind = ACC_STREAMING, .out_type = RAY_F64,
+    .state_size = sizeof(ext_f64_state), .kind = ACC_STREAMING, .out_type = RAY_F32,
     .init = max_f64_init, .update_batch = max_f32_native_update,
-    .merge = max_f64_merge, .finalize = ext_f64_final, .finalize_value = ext_f64_final_value,
+    .merge = max_f64_merge, .finalize = ext_f32_final, .finalize_value = ext_f32_final_value,
 };
 
 static void avg_f32_native_update(void* base, size_t stride, const uint32_t* gids,
@@ -1710,15 +1921,7 @@ static const agg_vtable_t AVG_TIMESTAMP_NATIVE = {
     .merge = avg_i128_merge, .finalize = avg_i128_final, .finalize_value = avg_i128_final_value,
 };
 
-static void var_timestamp_native_update(void* base, size_t stride, const uint32_t* gids,
-                           const void* vals, const ray_valid_t* valid,
-                           int64_t n, acc_arena_t* a) {
-    (void)a; const int64_t* d = (const int64_t*)vals;
-    AGG_UPDATE_LOOP(valid, n, {
-        var_i64_state* st = (var_i64_state*)((char*)base + (size_t)gids[i]*stride);
-        VAR_ACC_STEP_INT(st, d[i]);
-    });
-}
+VAR_I64_UPDATE(var_timestamp_native_update)
 
 static const agg_vtable_t VAR_TIMESTAMP_NATIVE = {
     .state_size = sizeof(var_i64_state), .kind = ACC_STREAMING, .out_type = RAY_F64,
@@ -1907,13 +2110,15 @@ static ray_t* sum_timespan_final(const void* s, acc_arena_t* a, int64_t param) {
     (void)a; (void)param;
     return ray_timespan(((const sum_i64_state*)s)->sum);
 }
+/* A group with no non-null value is null, as for every other type (#1419). */
 static bool ext_timespan_value(const void* s, void* dst) {
-    *(int64_t*)dst = ((const ext_i64_state*)s)->v;
-    return false;
+    const ext_i64_state* st = s;
+    *(int64_t*)dst = st->cnt ? st->v : NULL_I64;
+    return !st->cnt;
 }
 static ray_t* ext_timespan_final(const void* s, acc_arena_t* a, int64_t param) {
-    (void)a; (void)param;
-    return ray_timespan(((const ext_i64_state*)s)->v);
+    (void)a; (void)param; const ext_i64_state* st = s;
+    return st->cnt ? ray_timespan(st->v) : ray_typed_null(-RAY_TIMESPAN);
 }
 static const agg_vtable_t SUM_TIMESPAN = {
     .state_size = sizeof(sum_i64_state), .kind = ACC_STREAMING, .out_type = RAY_TIMESPAN,
@@ -1925,17 +2130,116 @@ static const agg_vtable_t MIN_TIMESPAN = {
     .init = min_i64_init, .update_batch = min_timestamp_native_update,
     .merge = min_i64_merge, .finalize = ext_timespan_final, .finalize_value = ext_timespan_value,
 };
-static void max_timespan_init(void* s) {
-    max_i64_init(s);
-    ((ext_i64_state*)s)->v = -INT64_MAX;
-}
 static const agg_vtable_t MAX_TIMESPAN = {
     .state_size = sizeof(ext_i64_state), .kind = ACC_STREAMING, .out_type = RAY_TIMESPAN,
-    .init = max_timespan_init, .update_batch = max_timestamp_native_update,
+    .init = max_i64_init, .update_batch = max_timestamp_native_update,
     .merge = max_i64_merge, .finalize = ext_timespan_final, .finalize_value = ext_timespan_value,
 };
 
+/* ---- OP_VAR_K / OP_VAR_D (internal, the parted merge, #1666) -----------
+ * The variance state as a partition ships it: its k rounded to double, and
+ * the mean about that double (k's rounding remainder exact, plus
+ * sum / cnt).  The same update and merge as VAR_POP of the type. */
+static double fin_var_k_i64_result(const void* s) {
+    const var_i64_state* st = s;
+    return st->cnt <= 0 ? NULL_F64 : (double)st->k;
+}
+AGG_SCALAR_FINAL(fin_var_k_i64, double, ray_f64, value != value)
+static double fin_var_d_i64_result(const void* s) {
+    const var_i64_state* st = s;
+    if (RAY_UNLIKELY(!(st->sumsq < VAR_SQ_WRAP))) var_i64_suspect();
+    double d = st->cnt <= 0 ? NULL_F64 : ray_var_k_rem(st->k) + st->sum / (double)st->cnt;
+    return isfinite(d) ? d : NULL_F64;
+}
+AGG_SCALAR_FINAL(fin_var_d_i64, double, ray_f64, value != value)
+static double fin_var_k_f64_result(const void* s) {
+    const var_f64_state* st = s;
+    return st->cnt <= 0 ? NULL_F64 : st->k;
+}
+AGG_SCALAR_FINAL(fin_var_k_f64, double, ray_f64, value != value)
+static double fin_var_d_f64_result(const void* s) {
+    const var_f64_state* st = s;
+    double d = st->cnt <= 0 ? NULL_F64 : st->sum / (double)st->cnt;
+    return isfinite(d) ? d : NULL_F64;
+}
+AGG_SCALAR_FINAL(fin_var_d_f64, double, ray_f64, value != value)
+#define VAR_KD_TABLES(SFX, ST, UPD)                                            \
+static const agg_vtable_t VAR_K_##SFX = {                                      \
+    .state_size = sizeof(var_##ST##_state), .kind = ACC_STREAMING, .out_type = RAY_F64, \
+    .init = var_##ST##_init, .update_batch = UPD,                              \
+    .merge = var_##ST##_merge, .finalize = fin_var_k_##ST, .finalize_value = fin_var_k_##ST##_value, \
+};                                                                             \
+static const agg_vtable_t VAR_D_##SFX = {                                      \
+    .state_size = sizeof(var_##ST##_state), .kind = ACC_STREAMING, .out_type = RAY_F64, \
+    .init = var_##ST##_init, .update_batch = UPD,                              \
+    .merge = var_##ST##_merge, .finalize = fin_var_d_##ST, .finalize_value = fin_var_d_##ST##_value, \
+};
+VAR_KD_TABLES(I64, i64, var_i64_update)
+VAR_KD_TABLES(F64, f64, var_f64_update)
+VAR_KD_TABLES(BOOL, i64, var_bool_native_update)
+VAR_KD_TABLES(U8, i64, var_u8_native_update)
+VAR_KD_TABLES(I16, i64, var_i16_native_update)
+VAR_KD_TABLES(I32, i64, var_i32_native_update)
+VAR_KD_TABLES(F32, f64, var_f32_native_update)
+VAR_KD_TABLES(DATE, i64, var_date_native_update)
+VAR_KD_TABLES(TIME, i64, var_time_native_update)
+VAR_KD_TABLES(TIMESTAMP, i64, var_timestamp_native_update)
+#undef VAR_KD_TABLES
+
+/* The 64-bit variance family with every row's difference overflow-checked
+ * (#1670): exec_group_v2's second run asks for them (agg_resolve_checked). */
+#define VAR_CHECKED_TABLE(NAME, FIN)                                          \
+static const agg_vtable_t NAME = {                                             \
+    .state_size = sizeof(var_i64_state), .kind = ACC_STREAMING, .out_type = RAY_F64, \
+    .init = var_i64_init, .update_batch = var_i64_update_checked,              \
+    .merge = var_i64_merge, .finalize = FIN, .finalize_value = FIN##_value,     \
+};
+VAR_CHECKED_TABLE(VAR_I64_CHECKED, fin_var_i64)
+VAR_CHECKED_TABLE(VAR_POP_I64_CHECKED, fin_var_pop_i64)
+VAR_CHECKED_TABLE(STDDEV_I64_CHECKED, fin_stddev_i64)
+VAR_CHECKED_TABLE(STDDEV_POP_I64_CHECKED, fin_stddev_pop_i64)
+VAR_CHECKED_TABLE(VAR_K_I64_CHECKED, fin_var_k_i64)
+VAR_CHECKED_TABLE(VAR_D_I64_CHECKED, fin_var_d_i64)
+#undef VAR_CHECKED_TABLE
+
+const agg_vtable_t* agg_resolve_checked(uint16_t agg_kind, int8_t in_type) {
+    if (in_type == RAY_I64 || in_type == RAY_TIMESPAN || in_type == RAY_TIMESTAMP)
+        switch (agg_kind) {
+        case OP_VAR:        return &VAR_I64_CHECKED;
+        case OP_VAR_POP:    return &VAR_POP_I64_CHECKED;
+        case OP_STDDEV:     return &STDDEV_I64_CHECKED;
+        case OP_STDDEV_POP: return &STDDEV_POP_I64_CHECKED;
+        case OP_VAR_K:      return &VAR_K_I64_CHECKED;
+        case OP_VAR_D:      return &VAR_D_I64_CHECKED;
+        default: break;
+        }
+    return agg_resolve(agg_kind, in_type);
+}
+
+/* VAR_K / VAR_D of in_type: the pair whose update is VAR_POP's for it. */
+static const agg_vtable_t* agg_resolve_var_kd(uint16_t agg_kind, const agg_vtable_t* pop) {
+    static const struct { const agg_vtable_t *pop, *k, *d; } map[] = {
+        { &VAR_POP_I64, &VAR_K_I64, &VAR_D_I64 },
+        { &VAR_POP_F64, &VAR_K_F64, &VAR_D_F64 },
+        { &VAR_POP_BOOL_NATIVE, &VAR_K_BOOL, &VAR_D_BOOL },
+        { &VAR_POP_U8_NATIVE, &VAR_K_U8, &VAR_D_U8 },
+        { &VAR_POP_I16_NATIVE, &VAR_K_I16, &VAR_D_I16 },
+        { &VAR_POP_I32_NATIVE, &VAR_K_I32, &VAR_D_I32 },
+        { &VAR_POP_F32_NATIVE, &VAR_K_F32, &VAR_D_F32 },
+        { &VAR_POP_DATE_NATIVE, &VAR_K_DATE, &VAR_D_DATE },
+        { &VAR_POP_TIME_NATIVE, &VAR_K_TIME, &VAR_D_TIME },
+        { &VAR_POP_TIMESTAMP_NATIVE, &VAR_K_TIMESTAMP, &VAR_D_TIMESTAMP },
+    };
+    for (size_t i = 0; i < sizeof map / sizeof map[0]; i++)
+        if (map[i].pop == pop) return agg_kind == OP_VAR_K ? map[i].k : map[i].d;
+    return NULL;
+}
+
 const agg_vtable_t* agg_resolve(uint16_t agg_kind, int8_t in_type) {
+    if (agg_kind == OP_VAR_K || agg_kind == OP_VAR_D) {
+        const agg_vtable_t* pop = agg_resolve(OP_VAR_POP, in_type);
+        return pop ? agg_resolve_var_kd(agg_kind, pop) : NULL;
+    }
     if (in_type == RAY_TIMESPAN) {
         if (agg_kind == OP_SUM) return &SUM_TIMESPAN;
         if (agg_kind == OP_MIN) return &MIN_TIMESPAN;

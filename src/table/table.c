@@ -130,13 +130,30 @@ ray_t* ray_table_new(int64_t ncols) {
 /* --------------------------------------------------------------------------
  * ray_table_add_col — append `col_vec` under name `name_id`.
  *
- * Consumes one ref of the input table; on success returns an owned ref to
- * the (possibly COW'd) result.  Retains `col_vec` internally so the caller
- * keeps its own ref.
+ * Consumes one ref of the input table on every answer, as the `_take`
+ * writes do (#1864): on success it returns an owned ref to the (possibly
+ * COW'd) result, on failure an owned error with the table released.  So
+ * `tbl = ray_table_add_col(tbl, ...)` loses nothing.  Retains `col_vec`
+ * internally so the caller keeps its own ref.
  * -------------------------------------------------------------------------- */
+
+#ifdef DEBUG
+static int g_add_col_fail_test;   /* the nth next call fails; 0: none */
+/* Test seam: the nth next ray_table_add_col fails as an allocation in it
+ * would — the table released, "oom" returned.  0 disarms; the count left
+ * reads back (0 once the failing call ran). */
+void ray_table_add_col_fail_for_test(int nth) { g_add_col_fail_test = nth; }
+int  ray_table_add_col_fail_left_for_test(void) { return g_add_col_fail_test; }
+#endif
 
 ray_t* ray_table_add_col(ray_t* tbl, int64_t name_id, ray_t* col_vec) {
     if (!tbl || RAY_IS_ERR(tbl)) return tbl;
+#ifdef DEBUG
+    if (g_add_col_fail_test > 0 && --g_add_col_fail_test == 0) {
+        ray_release(tbl);
+        return ray_error("oom", NULL);
+    }
+#endif
     /* Unlike the accessors, this consumes `tbl` and owns its result, so the
      * wrong-tag answer has to be a typed error rather than an empty one —
      * same consume-and-error contract as the bad-column path below.  Without
@@ -154,8 +171,15 @@ ray_t* ray_table_add_col(ray_t* tbl, int64_t name_id, ray_t* col_vec) {
                          col_vec ? ray_type_name(col_vec->type) : "null");
     }
 
-    tbl = ray_cow(tbl);
-    if (!tbl || RAY_IS_ERR(tbl)) return tbl;
+    ray_t* copy = ray_cow(tbl);
+    if (!copy || RAY_IS_ERR(copy)) {   /* a failed copy leaves tbl: consumed here too (#1864) */
+        ray_release(tbl);
+        return copy ? copy : ray_error("oom", NULL);
+    }
+    tbl = copy;
+    /* a column added under a name a note gives is not the column the note
+     * was made for; the builders that know it is mark the table afterwards */
+    tbl->attrs &= (uint8_t)~RAY_ATTR_ORDER_NOTES;
 
     ray_t** slots = tbl_slots(tbl);
     ray_t* schema = slots[0];
@@ -324,6 +348,12 @@ ray_t* ray_table_parted_seg_idx(ray_t* tbl, int64_t idx, int64_t s) {
 #define PARTED_TEXT_NULLS_KNOWN 0x01
 #define PARTED_TEXT_NULLS_HAS   0x02
 
+void ray_parted_text_nulls_forget(ray_t* wrapper) {
+    int8_t base = (int8_t)RAY_PARTED_BASETYPE(wrapper->type);
+    if (base == RAY_SYM || base == RAY_STR)
+        __atomic_store_n(&wrapper->aux[0], 0, __ATOMIC_RELAXED);
+}
+
 bool ray_table_col_has_nulls(ray_t* tbl, int64_t name_id) {
     ray_t* c = tbl_slot_by_name(tbl, name_id);
     if (!c) return false;
@@ -334,9 +364,11 @@ bool ray_table_col_has_nulls(ray_t* tbl, int64_t name_id) {
     if (RAY_IS_PARTED(c->type)) {             /* the wrapper carries no flag: ask each segment */
         /* A text wrapper caches its answer in aux[0] (PARTED_TEXT_NULLS_*):
          * the segment scans run once per wrapper, not on every planning
-         * call.  A wrapper is never edited in place (an insert builds a new
-         * one, aux zeroed) and its loaded segments are read-only.  The byte
-         * is written with the same value by any racing caller. */
+         * call.  A rebuilding insert makes a new wrapper, aux zeroed; an
+         * in-place one, the wrapper's only holder, drops the answer with
+         * ray_parted_text_nulls_forget before it appends.  Loaded segments
+         * are read-only.  The byte is written with the same value by any
+         * racing caller. */
         int8_t base = (int8_t)RAY_PARTED_BASETYPE(c->type);
         bool text_base = base == RAY_SYM || base == RAY_STR;
         if (text_base) {
@@ -393,19 +425,23 @@ ray_t* ray_table_get_col_idx(ray_t* tbl, int64_t idx) {
  * with the wrong representation (e.g. wide STR/GUID min/max post-fill).
  * -------------------------------------------------------------------------- */
 
-void ray_table_set_col_idx(ray_t* tbl, int64_t idx, ray_t* col_vec) {
-    if (!tbl_is_table(tbl) || !col_vec) return;
+ray_err_t ray_table_set_col_idx(ray_t* tbl, int64_t idx, ray_t* col_vec) {
+    if (!tbl_is_table(tbl) || !col_vec) return RAY_OK;   /* the documented no-op */
     ray_t** slots = tbl_slots(tbl);
     ray_t* cols = slots[1];
-    if (!cols || RAY_IS_ERR(cols)) return;
-    if (idx < 0 || idx >= cols->len) return;
-    cols = ray_cow(cols);
-    if (!cols || RAY_IS_ERR(cols)) return;
+    if (!cols || RAY_IS_ERR(cols)) return RAY_OK;
+    if (idx < 0 || idx >= cols->len) return RAY_OK;
+    ray_t* copy = ray_cow(cols);
+    /* a failed copy leaves the table as it was, and says so (#1864) */
+    if (!copy || RAY_IS_ERR(copy)) { ray_error_free(copy); return RAY_ERR_OOM; }
+    cols = copy;
     slots[1] = cols;
+    tbl->attrs &= (uint8_t)~RAY_ATTR_ORDER_NOTES;   /* a new column object */
     ray_t** cv = (ray_t**)ray_data(cols);
     ray_retain(col_vec);
     ray_release(cv[idx]);
     cv[idx] = col_vec;
+    return RAY_OK;
 }
 
 /* --------------------------------------------------------------------------
@@ -425,16 +461,20 @@ int64_t ray_table_col_name(ray_t* tbl, int64_t idx) {
  * exclusive ownership (rc==1) before calling.
  * -------------------------------------------------------------------------- */
 
-void ray_table_set_col_name(ray_t* tbl, int64_t idx, int64_t name_id) {
-    if (!tbl_is_table(tbl)) return;
+ray_err_t ray_table_set_col_name(ray_t* tbl, int64_t idx, int64_t name_id) {
+    if (!tbl_is_table(tbl)) return RAY_OK;   /* the documented no-op */
     ray_t** slots = tbl_slots(tbl);
     ray_t* schema = slots[0];
-    if (!schema || RAY_IS_ERR(schema)) return;
-    if (idx < 0 || idx >= schema->len) return;
-    schema = ray_cow(schema);
-    if (!schema || RAY_IS_ERR(schema)) return;
+    if (!schema || RAY_IS_ERR(schema)) return RAY_OK;
+    if (idx < 0 || idx >= schema->len) return RAY_OK;
+    ray_t* copy = ray_cow(schema);
+    /* a failed copy leaves the table as it was, and says so (#1864) */
+    if (!copy || RAY_IS_ERR(copy)) { ray_error_free(copy); return RAY_ERR_OOM; }
+    schema = copy;
     slots[0] = schema;
     ((int64_t*)ray_data(schema))[idx] = name_id;
+    tbl->attrs &= (uint8_t)~RAY_ATTR_ORDER_NOTES;   /* a note names by symbol */
+    return RAY_OK;
 }
 
 /* --------------------------------------------------------------------------
@@ -502,6 +542,8 @@ ray_t* ray_table_cols_inplace(ray_t* tbl) {
     ray_t** cv = (ray_t**)ray_data(cols);
     for (int64_t i = 0; i < cols->len; i++)
         if (cv[i] && cv[i]->type == RAY_ENCCOL) return NULL;
+    /* the caller may replace column objects in place */
+    tbl->attrs &= (uint8_t)~RAY_ATTR_ORDER_NOTES;
     return cols;
 }
 

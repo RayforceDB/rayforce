@@ -61,15 +61,57 @@ static inline bool ray_is_lazy(ray_t* x) {
 ray_t*    ray_lazy_materialize(ray_t* val);
 ray_t*    ray_lazy_append_param(ray_t* lazy, uint16_t opcode, int64_t param);
 
-bool ray_has_timespan(const ray_t* x);
+/* Two TIMEs or two TIMESTAMPs (atoms or vectors): their difference is a
+ * TIMESPAN, computed by ray_timespan_binary. */
+static inline bool ray_point_diff(const ray_t* a, const ray_t* b) {
+    int8_t x = a->type < 0 ? (int8_t)-a->type : a->type;
+    int8_t y = b->type < 0 ? (int8_t)-b->type : b->type;
+    return x == y && (x == RAY_TIME || x == RAY_TIMESTAMP);
+}
 int8_t ray_timespan_binary_type(uint16_t op, int8_t a, int8_t b);
 ray_t* ray_timespan_binary(uint16_t op, ray_t* a, ray_t* b);
 ray_t* ray_timespan_xbar(ray_t* values, ray_t* width);
+#ifdef DEBUG
+/* Test hook (C tests only, DEBUG builds): rows ray_timespan_binary has
+ * evaluated cell by cell (span_eval), an atom pair counting one, on every
+ * thread since the process started.  TIMESTAMP / TIMESPAN / I64 vector
+ * arithmetic and comparisons take whole-vector kernels instead (#1633). */
+int64_t ray_timespan_test_cell_rows(void);
+#endif
+/* A non-null numeric atom as a TIMESPAN: its value is a count of
+ * nanoseconds.  A float rounds half away from zero, NaN is the null and a
+ * value beyond the I64 lane (an infinity included) saturates to 0Wn or
+ * -0Wn; a boolean counts 0 or 1. */
+int64_t ray_timespan_from_number(ray_t* x);
 
 /* ===== Cancel API ===== */
 
 void     ray_cancel(void);
+/* Consume a pending interrupt (ray_request_interrupt): true, and cleared,
+ * when one was set.  Atomic, so a second request is never swallowed by the
+ * clearing of the first (src/lang/eval.c). */
+bool     ray_take_interrupt(void);
 void     ray_cancel_reset(void);
+/* A process cancel (ray_request_interrupt) is pending, whoever it is for. */
+bool     ray_interrupt_pending(void);
+
+/* The IPC request cancel (src/lang/eval.c, #1623): a client's cancel byte
+ * for the request a server evaluates is honoured only on the thread
+ * evaluating it, never consumed or cleared by a client thread. */
+typedef struct { const void* thread; bool cancelled; } ray_cancel_save_t;
+void     ray_cancel_request(void);            /* async-signal-safe */
+bool     ray_request_cancelled(void);         /* for the calling thread */
+void     ray_cancel_request_begin(ray_cancel_save_t* save);
+void     ray_cancel_request_end(const ray_cancel_save_t* save);
+void     ray_cancel_waiter(int delta);        /* a sync send waits (+1) or is done (-1) */
+void     ray_cancel_dispatch(bool open);      /* the calling thread's pool dispatch */
+void     ray_cancel_state_reset_for_test(void);
+/* The calling thread is one of the pool's workers (src/core/pool.c). */
+bool     ray_pool_on_worker(void);
+/* Pool windows that woke a worker while counting was armed (a counter),
+ * and arming it: a pmap probe arms it around its timed calls. */
+uint64_t ray_pool_windows(void);
+void     ray_pool_windows_arm(bool on);
 
 /* ===== Parted Types ===== */
 
@@ -80,9 +122,19 @@ void     ray_cancel_reset(void);
 #define RAY_MC_SYM    0   /* opaque partition key strings */
 #define RAY_MC_DATE   1   /* YYYY.MM.DD partition directories */
 #define RAY_MC_I64    2   /* pure integer partition keys */
+#define RAY_MC_TIMESTAMP 3 /* YYYY.MM.DD.HH.MM.SS partition directories */
 
 #define RAY_IS_PARTED(t)       ((t) >= RAY_PARTED_BASE && (t) < RAY_MAPCOMMON)
 #define RAY_PARTED_BASETYPE(t) ((t) - RAY_PARTED_BASE)
+
+/* A TIMESPAN atom, vector or parted column.  Inline: atom_eq and the key
+ * hashes ask it of every cell. */
+static inline bool ray_has_timespan(const ray_t* x) {
+    if (!x) return false;
+    int8_t t = x->type;
+    return t == -RAY_TIMESPAN || t == RAY_TIMESPAN ||
+           (RAY_IS_PARTED(t) && RAY_PARTED_BASETYPE(t) == RAY_TIMESPAN);
+}
 
 /* ===== Morsel Constants ===== */
 
@@ -176,7 +228,7 @@ void     ray_cancel_reset(void);
 #define OP_DATE_TRUNC   46
 #define OP_IN           47   /* binary: col in set_vec -> BOOL */
 #define OP_NOT_IN       48   /* binary: col not in set_vec -> BOOL */
-#define OP_IDIV         49   /* binary: integer floor division -> I64 */
+#define OP_IDIV         49   /* binary: floor division, promoted type (#972) */
 #define OP_SIN          137  /* unary: sine -> F64 */
 #define OP_ASIN         138  /* unary: arcsine -> F64 */
 #define OP_COS          139  /* unary: cosine -> F64 */
@@ -197,6 +249,14 @@ void     ray_cancel_reset(void);
 #define RAY_EXTRACT_DOW     6
 #define RAY_EXTRACT_DOY     7
 #define RAY_EXTRACT_EPOCH   8
+/* The whole date / time of day, not a field: the result is a DATE / TIME
+ * vector (a TIMESTAMP in, the same DATE or TIME out), never I64. */
+#define RAY_EXTRACT_DATE    9
+#define RAY_EXTRACT_TIME    10
+/* Truncation-only units (OP_DATE_TRUNC, (trunc 'unit x)); the year, month,
+ * day, hour, minute and second units above double as truncation units. */
+#define RAY_TRUNC_QUARTER   11
+#define RAY_TRUNC_WEEK      12
 
 /* Opcodes — Reductions (pipeline breakers) */
 #define OP_SUM          50
@@ -246,6 +306,14 @@ void     ray_cancel_reset(void);
  * place (agg_stream.c); a group bound for the legacy engine is re-planned
  * with the slot as SUM over a not-null indicator (exec_group_run). */
 #define OP_COUNT_NN    147
+/* Internal aggregates, never compiled from Rayfall (#1666): a partition's
+ * variance-family state for the parted merge (exec_group_per_partition).
+ * Each accumulates exactly as OP_VAR_POP, about a value k of the group;
+ * OP_VAR_K emits k rounded to double, OP_VAR_D the group mean about that
+ * double (k's rounding remainder taken exactly, plus sum(x - k) / n), so
+ * K + D is the mean to the spread's precision at any magnitude. */
+#define OP_VAR_K       148
+#define OP_VAR_D       149
 #define OP_ALL          131  /* truthy-all reduction (nulls skipped) */
 #define OP_ANY          132  /* truthy-any reduction (nulls skipped) */
 #define OP_COV          133  /* population covariance per group (binary input) */
@@ -263,7 +331,7 @@ void     ray_cancel_reset(void);
  *   prod : numeric only
  *   all / any : numeric only, result BOOL
  *   cov / scov / wsum / wavg / pearson_corr : numeric only, result F64
- *   avg / var / var_pop / stddev / stddev_pop / med / quantile
+ *   avg / var / var_pop / stddev / dev_pop / med / quantile
  *        : numeric + temporal (result F64)
  *   min / max / first / last / count and everything else : any type
  * `t` is the positive element/column type.  DATE/TIMESTAMP are absolute points
@@ -299,10 +367,205 @@ static inline bool agg_type_admitted(uint16_t op, int8_t t) {
     }
 }
 
+/* Whether a typed DAG aggregate may read a LIST column: only the ones that
+ * do not interpret the cells.  Any other aggregate of a LIST goes to the
+ * per-group builtins, which sum a list of numeric atoms or raise `type`;
+ * the typed kernels read the cells' pointers as numbers (#1283). */
+static inline bool agg_list_on_dag(uint16_t op) {
+    return op == OP_COUNT || op == OP_FIRST || op == OP_LAST;
+}
+
 static inline bool agg_is_binary_agg(uint16_t op) {
     return op == OP_PEARSON_CORR || op == OP_COV || op == OP_SCOV ||
            op == OP_WSUM || op == OP_WAVG;
 }
+
+/* cov, scov (#1847) and pearson_corr (#1870) sum about a pivot pair that
+ * follows the running mean, so a group of large values close together
+ * keeps sums the size of its spread.  wsum and wavg read the raw sums.
+ *
+ * The state of n pairs: the pivot (pivx, pivy) and the sums of the differences
+ * dx = x - pivx, dy = y - pivy: sx = sum dx, sy = sum dy, sxy = sum dx*dy, and
+ * for pearson_corr sxx = sum dx^2, syy = sum dy^2.  The helpers take sxx
+ * and syy as pointers, NULL for cov and scov.
+ *
+ * The pivot starts at the first pair.  At every power of two from 8
+ * (ray_comom_due) it moves to the running mean, pivot + sum/n, and the sums
+ * are re-expressed about it exactly (ray_comom_repivot_cold): after the move at
+ * the largest power of two up to n the pivot is the mean of at least half
+ * the pairs, within about a standard deviation of the final mean, so the
+ * final correction does not cancel whatever the order of the pairs.  A
+ * merge re-expresses the smaller part's sums about the larger part's pivot
+ * and adds them (ray_comom_merge).  The finalizers take the raw formula,
+ * (sxy - sx*sy/n) / n, which is shift-invariant, with its correction
+ * formed so that no intermediate passes DBL_MAX where the sums do not
+ * (ray_comom_cov).
+ *
+ * Integer mode, per side (RAY_COMOM_IMX, RAY_COMOM_IMY, ray_comom_im):
+ * both sides when both are integer or temporal columns, and beside a float
+ * side a 64-bit integer side only.  The side's pivot slot holds an int64
+ * exactly (its bits, ray_comom_pivot_i), first the first value and then the
+ * mean rounded to an integer, anywhere in the int64 range, and a difference
+ * is taken in integers (one rounding, to the double).  Integer data keeps
+ * integer-valued sums, and a constant column, INT64_MAX included, sums
+ * exact zeros.  A float side, and a narrower integer side beside it, takes
+ * its differences in doubles, exact for such an integer.
+ *
+ * Values from about 1e150 can overflow a difference, a product or the
+ * final correction, and spreads below about 1e-150 underflow the products
+ * and squares: no answer is promised at either end, and pearson_corr is the
+ * null where a side's sum of squares about the mean is below 2^-1000 or not
+ * finite (ray_comom_pearson). */
+static inline bool agg_is_comoment_agg(uint16_t op) {
+    return op == OP_COV || op == OP_SCOV || op == OP_PEARSON_CORR;
+}
+
+/* Integer mode for one side's type: an integer or a temporal. */
+static inline bool ray_comom_int_type(int8_t t) {
+    return t == RAY_I64 || t == RAY_I32 || t == RAY_I16 || t == RAY_U8 || t == RAY_BOOL ||
+           t == RAY_DATE || t == RAY_TIME || t == RAY_TIMESTAMP || t == RAY_TIMESPAN;
+}
+#define RAY_COMOM_IMX 1u
+#define RAY_COMOM_IMY 2u
+/* A 64-bit integer side (I64, TIMESTAMP, TIMESPAN): its values and their
+ * differences need not fit a double. */
+static inline bool ray_comom_wide_int_type(int8_t t) {
+    return t == RAY_I64 || t == RAY_TIMESTAMP || t == RAY_TIMESPAN;
+}
+/* The pair's per-side integer mode: both sides when both are integers (so
+ * integer data keeps integer-valued sums); beside a float side, only a
+ * 64-bit integer side.  A narrower integer side (I32, I16, U8, BOOL, DATE,
+ * TIME) is exact as a double, and so are its differences, so beside a float
+ * it takes the float arithmetic, at the float's cost (#1870). */
+/* Every integer or temporal side in integer mode, beside a float side too:
+ * the v2 engine's rule, whose integer loops run its scattered wide keys
+ * faster than the float ones. */
+static inline unsigned ray_comom_im_all(int8_t tx, int8_t ty) {
+    return (ray_comom_int_type(tx) ? RAY_COMOM_IMX : 0u) | (ray_comom_int_type(ty) ? RAY_COMOM_IMY : 0u);
+}
+static inline unsigned ray_comom_im(int8_t tx, int8_t ty) {
+    bool ix = ray_comom_int_type(tx), iy = ray_comom_int_type(ty);
+    if (ix && iy) return RAY_COMOM_IMX | RAY_COMOM_IMY;
+    return (ix && ray_comom_wide_int_type(tx) ? RAY_COMOM_IMX : 0u) |
+           (iy && ray_comom_wide_int_type(ty) ? RAY_COMOM_IMY : 0u);
+}
+
+/* A state's count with the integer-mode mask in bits 61-62, where the state
+ * has no other room to say which kind its pivot slots hold (the v2 state,
+ * the dense arrays' var_n). */
+#define RAY_COMOM_N_MASK   ((INT64_C(1) << 61) - 1)
+#define RAY_COMOM_N_IM(im) ((int64_t)(im) << 61)
+#define RAY_COMOM_N_IMOF(n) ((unsigned)(((n) >> 61) & 3))
+
+/* An integer pivot in its 8-byte slot: the int64's bits, exactly. */
+static inline double ray_comom_pivot_i(int64_t x) {
+    double k;
+    __builtin_memcpy(&k, &x, sizeof k);
+    return k;
+}
+static inline int64_t ray_comom_pivot_iv(double k) {
+    int64_t x;
+    __builtin_memcpy(&x, &k, sizeof x);
+    return x;
+}
+
+/* The difference of an integer from an integer pivot slot: in int64 when
+ * it fits, else in int128; one rounding to the double either way. */
+static inline double ray_comom_d_i(int64_t x, double kslot) {
+    int64_t k = ray_comom_pivot_iv(kslot), d;
+    if (__builtin_expect(!__builtin_sub_overflow(x, k, &d), 1)) return (double)d;
+    return (double)((__int128)x - (__int128)k);
+}
+
+/* One pair's differences into the sums (sxx, syy NULL for cov). */
+/* always_inline: clang left it out of line in the hash rows' per-row loop
+ * once it took the optional squares (+8% keyless cov) */
+static inline __attribute__((always_inline)) void ray_comom_add(double dx, double dy, double* sx,
+                                                                double* sy, double* sxy,
+                                                                double* sxx, double* syy) {
+    *sx += dx; *sy += dy; *sxy += dx * dy;
+    if (sxx) *sxx += dx * dx;
+    if (syy) *syy += dy * dy;
+}
+
+/* The arithmetic whose order its argument needs, out of line in
+ * src/ops/comom.c, compiled with strict IEEE flags in every profile
+ * (#1897): the release profile's -fassociative-math let clang rewrite the
+ * correction's overflow-safe form into the one that overflows, and
+ * sqrt(vx) * sqrt(vy) into sqrt(vx * vy). */
+/* The counts at which the pivot moves to the running mean: every power of
+ * two from RAY_COMOM_DUE0 = 8.
+ *
+ * Why the bound holds.  After the move at the largest power of two P <= n
+ * the pivot is the mean of the first P >= n/2 pairs, within a standard
+ * deviation of the final mean, so the sums carry the rounding of n terms of
+ * the spread's size: about 3*n*u of it for cov.  Below 8 pairs the pivot
+ * is the first pair, at some distance d from the mean of those m < 8 pairs;
+ * one pair that far makes their variance at least d^2/m, so (d/sigma)^2 <=
+ * m < 8, and the correction sx*sy/n is at most 8 times the spread's size:
+ * it adds about 8u, below the 3*n*u term from n = 3 on.  The first move at
+ * 8 then re-expresses those sums exactly, as every move does.  Starting at
+ * 8 rather than 2 saves three moves a group, most of the moves of a group
+ * of a few dozen pairs (#1870). */
+#define RAY_COMOM_DUE0 8
+static inline bool ray_comom_due(int64_t n) { return n >= RAY_COMOM_DUE0 && (n & (n - 1)) == 0; }
+
+/* At a due count n (a power of two, so sum/n is exact): the pivot moves to
+ * the mean of the n pairs, each side's move taken exactly (an integer
+ * pivot's in int64 / int128, a float pivot's as hi + lo by TwoSum), and the
+ * sums re-expressed about it; sxx, syy NULL for cov and scov.  For a row
+ * loop whose pivot and sums are in memory already. */
+void ray_comom_repivot_cold(unsigned im, double n, double* pivx, double* pivy, double* sx,
+                            double* sy, double* sxy, double* sxx, double* syy);
+/* cov's and scov's (no squares), its arguments all in registers, so a
+ * caller's per-row loop keeps the frame it had without the squares. */
+void ray_comom_repivot_cold3(unsigned im, double n, double* pivx, double* pivy, double* sx,
+                             double* sy, double* sxy);
+/* The same for a row loop that holds its pivot and sums in locals: through
+ * a copy, so that the locals are not taken by address by a function in
+ * another file, which would keep them in memory for the whole loop. */
+static inline void ray_comom_repivot_local(unsigned im, double n, double* pivx, double* pivy,
+                                           double* sx, double* sy, double* sxy, double* sxx,
+                                           double* syy) {
+    double k0 = *pivx, k1 = *pivy, s0 = *sx, s1 = *sy, s2 = *sxy;
+    double q0 = sxx ? *sxx : 0.0, q1 = syy ? *syy : 0.0;
+    ray_comom_repivot_cold(im, n, &k0, &k1, &s0, &s1, &s2, sxx ? &q0 : NULL, syy ? &q1 : NULL);
+    *pivx = k0; *pivy = k1; *sx = s0; *sy = s1; *sxy = s2;
+    if (sxx) *sxx = q0;
+    if (syy) *syy = q1;
+}
+
+/* The source state (ns pairs) into the destination (nd pairs): the smaller
+ * one's sums re-expressed exactly about the larger one's pivot and added;
+ * the next due count moves the merged pivot as usual.  The larger part's
+ * pivot lies within about its own standard deviation of its mean, and that
+ * mean within sqrt(ns/nd) standard deviations of the merged one.  The
+ * caller adds the counts.  sxx, syy NULL for cov and scov. */
+void ray_comom_merge(unsigned im, double nd, double* pivx, double* pivy, double* sx, double* sy,
+                     double* sxy, double* sxx, double* syy, double ns, double kxs, double kys,
+                     double sxs, double sys, double sxys, double sxxs, double syys);
+
+/* The finaliser of cov (div n) and scov (div n - 1): (sxy - sx*sy/n) / div,
+ * the correction formed so that no intermediate passes DBL_MAX where the
+ * sums do not. */
+double ray_comom_cov(double dn, double sx, double sy, double sxy, double div);
+
+/* pearson_corr of n pairs from their sums of differences about any pivot:
+ * (sxy - sx*sy/n) / sqrt((sxx - sx^2/n) * (syy - sy^2/n)), each correction
+ * formed as cov's is and the root of each side taken apart, so no
+ * intermediate passes DBL_MAX where the sums do not.  A side with no
+ * spread (a constant column, or fewer than two pairs) is NaN, the null.
+ *
+ * So is a side whose sum of squares about the mean, vx or vy, is below
+ * RAY_COMOM_PEARSON_MIN or not finite.  Every product and quotient that
+ * falls into the subnormals rounds by up to 2^-1075 on top of its relative
+ * rounding, at most about 2n+4 of them per sum; above 2^-1000 that adds
+ * under 2^-20 of the 6*n*u bound, and below it the sums can be wrong in
+ * their leading digits (x^2/n of x = 2^-537 rounds to 0).  Overflowed sums
+ * are inf or NaN.  Neither has a right answer to give, so neither gives
+ * one. */
+#define RAY_COMOM_PEARSON_MIN 0x1p-1000
+double ray_comom_pearson(double dn, double sx, double sy, double sxx, double syy, double sxy);
 
 static inline bool agg_is_truth_agg(uint16_t op) {
     return op == OP_ALL || op == OP_ANY;
@@ -394,6 +657,13 @@ static inline bool agg_is_truth_agg(uint16_t op) {
 #define OP_FLAG_PUSHED       0x01  /* filter interposed below a GROUP by predicate pushdown */
 #define OP_FLAG_DEAD         0x02
 #define OP_FLAG_INVALID_SCAN 0x04  /* query compiler emitted an unknown column */
+#define OP_FLAG_TEMPORAL_INT 0x08  /* temporal +/- integer lowered by the query compiler (#1302) */
+#define OP_FLAG_XBAR         0x10  /* OP_MOD of an xbar: a zero or null divisor raises domain (#1355) */
+#define OP_FLAG_NARROW_AS    0x20  /* explicit as to I16/I32 can produce a null sentinel */
+#define OP_FLAG_WHERE_DEFER  0x40  /* a select's where: wired under its group for the first-N route (#1695) */
+
+/* ray_xbar_fn's error for a zero or null bucket */
+#define RAY_XBAR_BUCKET_ERR "xbar: bucket size must be non-zero and non-null"
 
 /* Sentinel node id for "no input".  Node id 0 is a valid node (the first
  * one allocated), so zero cannot mean "none" — use the max value.  All
@@ -530,6 +800,9 @@ typedef struct ray_graph {
     uint32_t       ext_count;   /* number of extended nodes */
     uint32_t       ext_cap;     /* capacity of ext_nodes array */
     ray_t*          selection;   /* RAY_SEL bitmap — lazy filter (NULL = all pass) */
+    ray_t*          xbar_rows;   /* borrowed rowsel: the rows an xbar buckets when no
+                                  * selection is installed (an update's where:);
+                                  * NULL = every row (#1355) */
     struct ray_col_binds_s* binds;   /* sources bound by this execution (ops/colbind.c) */
 
     /* Slice-group hint (FILTER(in/eq on c) + GROUP(by c) fusion).
@@ -583,19 +856,24 @@ typedef struct ray_graph {
     const uint32_t* sel_alias_ids;
     int             sel_alias_n;
 
-    /* Set by compile_expr_dag when it declines an expression that can
-     * only fail (arithmetic on a symbol column).  A caller with an
-     * evaluation fallback ignores it — the evaluator raises the same
-     * error; one without reports it instead of a generic compile
-     * failure.  Owned; released by ray_graph_free. */
+    /* First known lowering failure: semantic error or allocation/limit
+     * failure. Unsupported syntax alone leaves this NULL. Owned; released
+     * by ray_graph_free unless detached by the caller. A returned node does
+     * not clear it; classification probes must report it before routing. */
     ray_t*          compile_err;
 
-    /* > 0 while compile_expr_dag is inside a branch of `if`/`cond`.  The
+    /* > 0 while compile_expr_dag is inside a branch of `if`.  The
      * DAG evaluates both arms element-wise and the condition picks one, so
      * an arm's value is observable only where it is selected; the checks
      * that reject an expression outright (arithmetic on a symbol) stay
      * quiet inside an arm and let the arm compile as it always did. */
     int             if_arm_depth;
+
+    /* Temporal +/- integer pairs compile_expr_dag lowered into this graph
+     * (OP_FLAG_TEMPORAL_INT, #1302): while nonzero every compile level
+     * holds the nodes it made to the pair's reader rule, an alias of an
+     * earlier projection included. */
+    uint32_t        temporal_int_nodes;
 
     /* Result memo for shared nodes (exec.c, exec_node): a node with more
      * than one consumer in the graph is executed once and its result is
@@ -615,7 +893,8 @@ typedef struct ray_graph {
     ray_t*          memo_table;
 
     /* Set when an `if` refuses its operands (a text result with a numeric
-     * branch, a condition with no truth value).  Such an error is the
+     * branch, a condition with no truth value, arms of two temporal
+     * types at compile time).  Such an error is the
      * expression's answer: a caller with an interpreter fallback must not
      * retry, since the interpreter's `if` tests one truth value and would
      * write the then-branch to every row. */
@@ -625,6 +904,16 @@ typedef struct ray_graph {
      * table's parted columns are grouped from their segments (no flatten);
      * exec_group_run skips its parted dispatch. */
     bool            grp_seg_stream;
+    /* exec_group_v2's second run of a group whose 64-bit integer variance
+     * may have wrapped: its vtables are the checked ones (#1670). */
+    bool            var_checked;
+    /* An unordered take over a group under a where: (#1695): the GROUP's
+     * filter, left unexecuted by the HEAD(GROUP) arm.  The group's first-N
+     * route tests it at the rows it reads; any other route declines
+     * (firstn_declined, a NULL result) and the arm runs the filter and the
+     * group as before. */
+    ray_op_t*       firstn_where;
+    bool            firstn_declined;
 } ray_graph_t;
 
 /* ===== Morsel Iterator ===== */
@@ -721,6 +1010,9 @@ void        ray_graph_free(ray_graph_t* g);
 
 /* Source ops */
 ray_op_t* ray_scan(ray_graph_t* g, const char* col_name);
+/* A scan of the column named by the id `sym_id` (no string is interned):
+ * how a query reads its private columns (table/sym.h). */
+ray_op_t* ray_scan_sym(ray_graph_t* g, int64_t sym_id);
 ray_op_t* ray_const_f64(ray_graph_t* g, double val);
 ray_op_t* ray_const_i64(ray_graph_t* g, int64_t val);
 ray_op_t* ray_const_bool(ray_graph_t* g, bool val);
@@ -962,11 +1254,13 @@ void ray_graph_dump(ray_graph_t* g, ray_op_t* root, void* out);
 ray_t* ray_sort_indices(ray_t** cols, uint8_t* descs, uint8_t* nulls_first,
                         uint8_t n_cols, int64_t nrows);
 
-/* Top-K bounded-heap path: returns a new K-row table of `tbl` ordered by
- * `col` in the requested direction.  Returns NULL when the input doesn't
- * fit the single-key fast path (unsupported type, K ≥ nrows, etc.) so
- * the caller can fall back to a full sort.  Skips the full O(n log n)
- * sort entirely — selection runs in O(n log K + K log K). */
+/* Top-K path: returns a new K-row table of `tbl` ordered by `col` in the
+ * requested direction.  Returns NULL when the input doesn't fit the
+ * single-key fast path (unsupported type, K ≥ nrows, etc.) so the caller
+ * can fall back to a full sort, and an error (`cancel`, `oom`) the caller
+ * frees with ray_error_free.  Skips the full O(n log n) sort entirely —
+ * the radix-encoded selection runs in O(n + K log K) on the pool; SYM,
+ * STR and GUID keys take a comparator heap, O(n log K + K log K). */
 ray_t* ray_topk_table(ray_t* tbl, ray_t* col, uint8_t desc, uint8_t nf,
                       int64_t k);
 
@@ -995,6 +1289,19 @@ ray_t*    ray_lazy_append(ray_t* lazy, uint16_t opcode);
  * answer it on the bound source; ray_lazy_append / ray_lazy_materialize and
  * every other reader of the lazy slots promote or force it first. */
 #define RAY_LAZY_COLREF 0x01
+/* A shared handle's settling (graph.c, lazy_settle; #1860) is kept in its
+ * GRAPH slot, which only the lazy functions read (attrs and rc are read by
+ * ray_retain on any thread): claimed, then done, the result kept (OP holds
+ * it, owned), or failed, the error kept (OP holds it, owned; each read
+ * raises a copy). */
+#define RAY_LAZY_G_SETTLING ((ray_graph_t*)(uintptr_t)1)
+#define RAY_LAZY_G_SETTLED  ((ray_graph_t*)(uintptr_t)2)
+#define RAY_LAZY_G_FAILED   ((ray_graph_t*)(uintptr_t)3)
+#define RAY_LAZY_G_STATE(g) ((uintptr_t)(g) - 1 < 3)   /* one of the three */
+/* A handle the caller may extend in place: `lazy` itself when it has one
+ * owner and has not settled (a column reference promoted), else a fresh
+ * single-owner handle over its settled value (owned).  Or an error. */
+ray_t*    ray_lazy_own(ray_t* lazy);
 ray_t*    ray_lazy_colref(ray_t* tbl, int64_t sym);          /* retains tbl */
 bool      ray_lazy_colref_get(ray_t* lazy, ray_t** tbl, int64_t* sym);   /* borrowed */
 /* Turn a column reference into the OP_SCAN graph it stands for, in place;
@@ -1008,15 +1315,63 @@ ray_t*    ray_lazy_promote(ray_t* lazy);
  * so a literal never captures a lambda/let local and resolution fires only
  * inside a query.  Returns NULL when no query is active. */
 ray_t* ray_active_query_table(void);
+/* Is a per-row evaluation of the active query in progress: its columns
+ * bound to one row's cells? */
+bool ray_query_row_active(void);
+/* `(first v)` / `(last v)` evaluated by the interpreter inside a query, `v`
+ * a value of the query's rows (`rows` 1, the VM's provenance flag): its
+ * first (last) non-null cell, as the query's first and last give (#1673).
+ * NULL when that does not apply and the builtin answers as it is: another
+ * function, a value not of the rows, no query, a per-row evaluation in
+ * progress, no null to skip. */
+ray_t* ray_query_edge_value(void* fnp, ray_t* arg, uint8_t rows);
 /* The table a helper called from a query may read columns from: the
  * source schema while a projection binds aliases, else the active table. */
 ray_t* ray_query_helper_table(void);
+/* The two behind ray_active_query_table and ray_query_helper_table, for a
+ * test paid per call of a lambda a builtin calls (call_lambda, #1762). */
+extern _Thread_local ray_t* g_active_query_table;
+extern _Thread_local ray_t* g_query_source_table;
+/* The length a value over the rows of the query being evaluated has here:
+ * the group's row count while a group is evaluated, else the active
+ * table's.  -1 outside a query, and while it is evaluated one row at a
+ * time (its columns are cells then).  For `while`, whose condition is
+ * tested whole (eval.c cond_rows_test). */
+int64_t ray_query_rows_len(void);
 /* Owned: the source column `sym` names, or its cell during a per-row
  * evaluation; NULL when it names none. */
 ray_t* ray_query_helper_value(int64_t sym);
+/* The evaluation state of the query in progress on this thread.  Suspend
+ * saves and clears it, so code run until the matching resume evaluates as
+ * outside any query (no columns, no literal rule, no helper frames); a
+ * query it runs itself sets and restores its own state as usual. */
+typedef struct {
+    ray_t*  table;
+    ray_t*  source;
+    ray_t*  group_idx;
+    ray_t*  group_tbl;
+    int32_t group_depth;
+    int64_t row;
+    ray_t*  row_tbl;
+    int32_t row_depth;
+    void*   dependencies;
+} ray_query_state_t;
+void ray_query_suspend(ray_query_state_t* saved);
+void ray_query_resume(const ray_query_state_t* saved);
 /* A builtin the planner lowers row by row: its result over a column-derived
  * operand is itself column-derived. */
 bool ray_query_rowwise_builtin(int64_t sym_id);
+/* pmap (#1248): can `fn` be called on pool workers?  A builtin that is
+ * deterministic, has no effect and never calls back into user code, or a
+ * lambda built only from such calls, its locals and data (see query.c). */
+bool ray_pmap_fn_pure(ray_t* fn);
+/* Test hook: elements pmap's dispatches evaluated, over every call. */
+int64_t ray_pmap_test_parallel_elems(void);
+/* Test seam: the clock pmap's probe reads (NULL: the real one). */
+void    ray_pmap_test_clock(int64_t (*fn)(void));
+/* Test seam: the clock pmap's workers time their chunks by (thread-safe;
+ * NULL: the real one). */
+void    ray_pmap_test_task_clock(int64_t (*fn)(void));
 ray_t* ray_active_query_literal(int64_t sym);
 bool ray_query_expr_reads_rows(ray_t* expr);
 

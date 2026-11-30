@@ -1198,6 +1198,7 @@ static const char* idx_golden_emit(const char* dir) {
         ray_encw_t w; memset(&w, 0, sizeof w);
         ray_encw_test_force_str(RAY_ENC_RAW);                  /* the subject is the region */
         ray_err_t e = f ? ray_encw_begin(&w, f, RAY_STR, 0, 300, 0, RAY_IDX_DICT, 0) : RAY_ERR_IO;
+        w.keep_dict = true;                                    /* whatever the DICT costs */
         const ray_t* own = ds;
         const char* pool = own->str_pool ? (const char*)ray_data(own->str_pool) : NULL;
         if (e == RAY_OK) e = ray_encw_chunk(&w, ray_data(ds), pool, 300);
@@ -2107,8 +2108,8 @@ static test_result_t test_encoded_keep_copies(void) {
 /* Review minor 1: a stale SYM HASH / PART is rebuilt from the column on
  * generation 2 (every SYM index is rebuilt over the target ids), without
  * the stale root's UNIQUE or order name (colw_region_prepare's `!stale`):
- * after a splayed save and reload, generation 2 keeps at least what
- * generation 0 keeps (a rebuilt HASH; no PART). */
+ * after a splayed save and reload, generation 2 keeps what generation 0
+ * keeps (a rebuilt HASH and PART, #838). */
 static test_result_t test_sym_stale_rebuild(void) {
     char wb[16];
     ray_t* g = ray_sym_vec_new(RAY_SYM_W64, 4000); g->len = 4000;
@@ -2148,7 +2149,9 @@ static test_result_t test_sym_stale_rebuild(void) {
     ray_t* p2 = ray_table_col(l2, ray_sym_intern("p", 1));
     TEST_ASSERT_TRUE(g2 && !RAY_IS_ERR(g2) && p2 && !RAY_IS_ERR(p2));
     TEST_ASSERT_EQ_I(ray_index_kind(g0), RAY_IDX_HASH);              /* generation 0 rebuilds the HASH */
-    TEST_ASSERT_TRUE(ray_index_kind(p0) != RAY_IDX_PART);            /* and drops the PART */
+    TEST_ASSERT_EQ_I(ray_index_kind(p0), RAY_IDX_PART);              /* and the PART (#838) */
+    TEST_ASSERT_EQ_I(ray_index_payload(p0->index)->u.part.order_sym, -1);
+    TEST_ASSERT_EQ_I(ray_index_payload(p0->index)->u.part.n_parts, 8);
     TEST_ASSERT_EQ_I(ray_index_kind(g2), RAY_IDX_HASH);
     TEST_ASSERT_EQ_I(ray_index_kind(p2), RAY_IDX_PART);
     TEST_ASSERT_FALSE(ray_index_payload(g2->index)->markers & RAY_MARK_UNIQUE);   /* a stale flag is not kept */
@@ -2430,6 +2433,17 @@ static test_result_t test_admitted_roundtrip(void) {
     ray_t* sp = ix_roundtrip(sv, NULL, 0);
     TEST_ASSERT_TRUE(sp && ix_children_equal(ray_index_payload(sv->index), ray_index_payload(sp->index)));
     ray_release(sp); ray_release(sv);
+    /* GUID HASH: keyed on the bytes like STR, the zero guid a key */
+    ray_t* g = ray_vec_new(RAY_GUID, 600);
+    g->len = 600;
+    uint8_t* gd = (uint8_t*)ray_data(g);
+    memset(gd, 0, 600 * 16);
+    for (int i = 0; i < 600; i++) { uint64_t k = (uint64_t)(i % 37); memcpy(gd + i * 16 + 3, &k, 8); }
+    ray_t* gv = with_index(g, ray_index_attach_hash);
+    ray_t* gp = ix_roundtrip(gv, NULL, 0);
+    TEST_ASSERT_TRUE(gp && ix_children_equal(ray_index_payload(gv->index), ray_index_payload(gp->index)));
+    TEST_ASSERT_EQ_I(ray_index_payload(gp->index)->u.hash.n_groups, 37);
+    ray_release(gp); ray_release(gv);
     TEST_ASSERT_EQ_I(done, 10 * 4 + 2);          /* ten numeric types x four kinds, SYM HASH and PART */
     PASS();
 }
@@ -2462,7 +2476,7 @@ static test_result_t test_admission_through_all(void) {
             if (we) ray_error_free(we);
             ray_release(root);
         }
-    TEST_ASSERT_EQ_I(rejected, 13 * 4 - (10 * 4 + 3));     /* every pair test_admitted_roundtrip does not build */
+    TEST_ASSERT_EQ_I(rejected, 13 * 4 - (10 * 4 + 4));     /* every pair test_admitted_roundtrip does not build */
     PASS();
 }
 
@@ -2490,9 +2504,9 @@ static test_result_t test_stale_root_chunk_zone(void) {
 
 /* D1: the SYM HASH / PART a splayed save writes as generation 2 keep the
  * source's UNIQUE (checked against the in-memory source), and every query
- * answers as on generation 0.  Generation 0's own save drops the SYM PART
- * and UNIQUE (splay_build_index_col rebuilds a bare HASH), the attribute
- * difference D1 accepts. */
+ * answers as on generation 0.  Generation 0's own save rebuilds both over
+ * the file-local ids (splay_build_index_col): the HASH keeps its UNIQUE,
+ * and the PART is kept (#838). */
 static test_result_t test_sym_splay_kept(void) {
     ray_t* r = ixr_eval("(set SY (as 'SYM (map (fn [i] (concat \"k\" (as 'STR i))) (til 6000))))");
     TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r)); ray_release(r);
@@ -2521,9 +2535,9 @@ static test_result_t test_sym_splay_kept(void) {
         NULL,
     };
     for (int i = 0; kept[i]; i++) TEST_ASSERT_FMT(ixr_i64(kept[i]) == 1, "%s", kept[i]);
-    /* generation 0's loss, as D1 records it (dev's splay_build_index_col) */
-    TEST_ASSERT_EQ_I(ixr_i64("(if (in 'parted (.attr.get (at X0 'p))) 1 0)"), 0);
-    TEST_ASSERT_EQ_I(ixr_i64("(if (in 'unique (.attr.get (at X0 'g))) 1 0)"), 0);
+    /* generation 0: the PART is kept (#838), the HASH keeps UNIQUE */
+    TEST_ASSERT_EQ_I(ixr_i64("(if (in 'parted (.attr.get (at X0 'p))) 1 0)"), 1);
+    TEST_ASSERT_EQ_I(ixr_i64("(if (in 'unique (.attr.get (at X0 'g))) 1 0)"), 1);
     static const char* const qs[] = {
         "(sum (at (select {from: %s where: (== p 'b)}) 'v))",
         "(sum (at (select {from: %s where: (in p ['a 'd])}) 'v))",
@@ -2541,6 +2555,45 @@ static test_result_t test_sym_splay_kept(void) {
         TEST_ASSERT_FMT(a == b && a != INT64_MIN, "%s: %lld vs %lld", qs[i], (long long)a, (long long)b);
     }
     PASS();
+}
+
+/* #838: a generation-0 splayed save carries UNIQUE on a SYM hash index
+ * through both ways the hash is appended -- built in place, and the
+ * in-memory fallback taken where the in-place build answers NYI (macOS,
+ * a copy-on-write or network filesystem).  Debug builds force the fallback
+ * with RAY_HASH_INJECT=fs; a grouped non-unique column is the control. */
+static test_result_t ixr_sym_unique_reload(const char* dir, bool force_fallback) {
+    ray_t* r = ixr_eval("(set SU (as 'SYM (map (fn [i] (concat \"u\" (as 'STR i))) (til 600))))");
+    TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r)); ray_release(r);
+    r = ixr_eval("(set SN (take (as 'SYM ['a 'b 'c 'd]) 600))");
+    TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r)); ray_release(r);
+    r = ixr_eval("(set TU (table [u n v] (list (.attr.set 'grouped (.attr.set 'unique SU)) "
+                 "(.attr.set 'grouped SN) (til 600))))");
+    TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r)); ray_release(r);
+    if (force_fallback) TEST_ASSERT_EQ_I(setenv("RAY_HASH_INJECT", "fs", 1), 0);
+    char cmd[300];
+    snprintf(cmd, sizeof cmd, "(.db.splayed.set \"%s/\" TU {compress: false})", dir);
+    r = ixr_eval(cmd);
+    unsetenv("RAY_HASH_INJECT");
+    TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r)); ray_release(r);
+    snprintf(cmd, sizeof cmd, "(set XU (.db.splayed.get \"%s/\"))", dir);
+    r = ixr_eval(cmd); TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r)); ray_release(r);
+    TEST_ASSERT_EQ_I(ixr_i64("(if (in 'grouped (.attr.get (at XU 'u))) 1 0)"), 1);
+    TEST_ASSERT_EQ_I(ixr_i64("(if (in 'unique (.attr.get (at XU 'u))) 1 0)"), 1);
+    TEST_ASSERT_EQ_I(ixr_i64("(if (in 'grouped (.attr.get (at XU 'n))) 1 0)"), 1);
+    TEST_ASSERT_EQ_I(ixr_i64("(if (in 'unique (.attr.get (at XU 'n))) 1 0)"), 0);
+    TEST_ASSERT_EQ_I(ixr_i64("(sum (at (select {from: XU where: (== u 'u300)}) 'v))"), 300);
+    TEST_ASSERT_EQ_I(ixr_i64("(count (select {from: XU where: (== n 'a)}))"), 150);
+    PASS();
+}
+static test_result_t test_sym_unique_inplace(void) {
+    return ixr_sym_unique_reload(IDX_TMP "/su_in", false);
+}
+static test_result_t test_sym_unique_fallback(void) {
+#if !defined(DEBUG)
+    SKIP("RAY_HASH_INJECT is read by debug builds only");
+#endif
+    return ixr_sym_unique_reload(IDX_TMP "/su_fb", true);
 }
 
 /* ---- end to end: save paths, converter parity (Task 8) ---- */
@@ -2689,16 +2742,12 @@ static test_result_t test_use_materializes_once(void) {
     PASS();
 }
 
-/* Parted (Task 6b minor 5): a parted table consults its per-segment indexes
- * on generation 2 exactly as on generation 0: every site's consults and
- * hits, the answers, and one materialization per segment HASH consult on
- * generation 0 (the consult-set rule), so a segment that is pruned or not
- * consulted is never decoded.  At this HEAD no parted shape reaches a
- * segment's index on generation 0 (the parted select answers by its scan;
- * a bare FILTER graph over a constant table does not stream), so the
- * counters are zero on both and generation 2 materializes nothing; when
- * generation 0 starts consulting a segment, the same assertions require
- * generation 2 to follow. */
+/* Parted (Task 6b minor 5, #1422): a parted table consults its per-segment
+ * indexes on generation 2 exactly as on generation 0: every site's consults
+ * and hits, and the answers.  Each `==` or `in` below is one consult and one
+ * hit of its site, whatever the number of segments probed.  A generation-2
+ * segment's HASH is probed where it is mapped, so no segment is decoded,
+ * pruned or not. */
 static test_result_t test_parted_segment_index(void) {
     for (int gen = 0; gen <= 2; gen += 2)
         for (int d = 1; d <= 3; d++) {
@@ -2736,8 +2785,10 @@ static test_result_t test_parted_segment_index(void) {
         for (int s = 0; s < IDX_SITE__N; s++)
             TEST_ASSERT_FMT(c[0][s] == c[1][s] && h[0][s] == h[1][s], "%s: site %d consults %llu/%llu hits %llu/%llu", qs[i], s,
                             (unsigned long long)c[0][s], (unsigned long long)c[1][s], (unsigned long long)h[0][s], (unsigned long long)h[1][s]);
-        TEST_ASSERT_FMT(mat[0] == 0 && mat[1] == c[0][IDX_SITE_FILTER_HASH], "%s: generation 2 materialized %llu, generation 0 consulted %llu segment HASHes",
-                        qs[i], (unsigned long long)mat[1], (unsigned long long)c[0][IDX_SITE_FILTER_HASH]);
+        TEST_ASSERT_FMT(c[0][IDX_SITE_FILTER_HASH] + c[0][IDX_SITE_IN] == 1 && h[0][IDX_SITE_FILTER_HASH] + h[0][IDX_SITE_IN] == 1,
+                        "%s: segment HASHes consulted %llu/%llu", qs[i],
+                        (unsigned long long)c[0][IDX_SITE_FILTER_HASH], (unsigned long long)c[0][IDX_SITE_IN]);
+        TEST_ASSERT_FMT(mat[0] == 0 && mat[1] == 0, "%s: materialized %llu/%llu", qs[i], (unsigned long long)mat[0], (unsigned long long)mat[1]);
     }
     PASS();
 }
@@ -2923,6 +2974,7 @@ static test_result_t test_dict_write_layout(void) {
     TEST_ASSERT_EQ_U(d.bytes_len, 7);
     for (int i = 16 + 48; i < 96; i++) TEST_ASSERT_EQ_I(b[i], 0);   /* kind-area tail, root padding */
     TEST_ASSERT_EQ_U(n, ix_p32((uint64_t)d.bytes + 7));
+    TEST_ASSERT_EQ_U(ray_enc_dict_region_bytes(s.len, s.n_distinct, s.bytes_len), n);   /* what encw weighs */
     uint64_t last; memcpy(&last, b + d.offs + 4 * 8, 8);
     TEST_ASSERT_EQ_U(last, 7);                                      /* the terminal offset */
     TEST_ASSERT_TRUE(memcmp(b + d.bytes, "abbdddd", 7) == 0);
@@ -3014,6 +3066,8 @@ const test_entry_t encidx_entries[] = {
     { "idxval/admission_through_all",  test_admission_through_all,  ix_setup, ix_teardown },
     { "idxval/stale_root_chunk_zone",  test_stale_root_chunk_zone,  ixr_setup, ixr_teardown },
     { "idxval/sym_splay_kept",         test_sym_splay_kept,         ixr_setup, ixr_teardown },
+    { "idxval/sym_unique_inplace",     test_sym_unique_inplace,     ixr_setup, ixr_teardown },
+    { "idxval/sym_unique_fallback",    test_sym_unique_fallback,    ixr_setup, ixr_teardown },
     { "idxval/sym_stale_rebuild",      test_sym_stale_rebuild,      ixr_setup, ixr_teardown },
     { "idxval/sym_stale_part_unbuildable", test_sym_stale_part_unbuildable, ix_setup, ix_teardown },
     { "idxval/sym_hash_null_key",  test_sym_hash_null_key,  ixr_setup, ixr_teardown },

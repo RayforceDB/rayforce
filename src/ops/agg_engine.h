@@ -38,6 +38,9 @@ extern int ray_agg_radix_spill;
  * and the parted group's first-key scan (group.c). */
 #define AGG_FIRSTN_MAX        1024     /* largest take: N the pre-pass serves */
 #define AGG_FIRSTN_PROBE_ROWS 65536    /* prefix budget for the serial scan, at least */
+/* Rows a deferred where: of the first-N route was tested at (#1695; counted
+ * in debug builds). */
+uint64_t ray_agg_test_firstn_where_rows(void);
 
 /* The group's transient-state budget: the dense compaction's per-task
  * bitmaps (agg_engine.c) and the null fills a ragged parted group builds
@@ -82,6 +85,11 @@ typedef enum {
 } agg_v2_reason_t;
 
 agg_v2_reason_t agg_v2_admission(ray_graph_t* g, ray_op_t* op, ray_t* tbl);
+/* A float key on 2 to 8 workers, which v2 leaves to the legacy engine;
+ * key_types and in_types (or NULL) give the types of keys and aggregate
+ * inputs tbl does not hold yet. */
+bool agg_v2_parallel_wide(ray_graph_t* g, ray_op_t* op, ray_t* tbl, const int8_t* key_types,
+                          const int8_t* in_types);
 
 typedef enum {
     AGG_ROUTE_NONE,
@@ -122,12 +130,19 @@ typedef struct {
     uint64_t dense_local_slots;     /* allocated group-state slots, including partials */
     uint32_t dense_tasks;           /* local/partition tasks; worker count for shared updates */
     uint64_t key_domain_evals;      /* computed keys evaluated once per distinct symbol */
+    uint64_t key_text_syms;         /* STR keys of those kept as positions of a text domain */
+    uint64_t key_if_coded;          /* constant-arm if projections coded a byte a row (select_if_coded) */
+    uint32_t key_slot_tasks;        /* tasks of the last slot coding over a bounded vocabulary */
     uint64_t key_vocab_order;       /* ...of which put back into vocabulary order on the pool */
     uint64_t da_lazy_merges;        /* legacy dense-array groupings merged over lazily seeded sets */
     uint64_t da_lazy_skipped;       /* ...(worker, 64-slot chunk) pairs those merges skipped as never seeded */
+    uint64_t da_prefetch_skipped;   /* legacy dense-array prefetches of an out-of-range slot skipped (#1482) */
     bool topn_native;               /* last v2 run selected the emit filter's top-N itself */
     int64_t topn_kept;              /* groups kept by that selection (ties included) */
     uint64_t first_n;               /* unordered take: N answered by the first-N pre-pass */
+    uint64_t first_n_sel;           /* ...of which read a where: selection in place */
+    uint64_t key_where_deferred;    /* key where: filters moved after the group (parted key) */
+    uint64_t cd_row_map;            /* count distinct per group over the row map (ray_count_distinct_per_group) */
     uint32_t ts_tasks;              /* last table-stack run: phase-1 tasks */
     uint32_t ts_scatter_tasks;      /* ...of which switched to raw scatter */
     uint64_t ts_tables;             /* ...tables created across all tasks */
@@ -145,8 +160,14 @@ typedef struct {
 enum { AGG_RADIX_P1_TWO_PASS = 1, AGG_RADIX_P1_FUSED_RECORDS, AGG_RADIX_P1_FUSED_COMPACT };
 void agg_route_reset(void);
 void agg_route_note_key_domain(void);
+void agg_route_note_key_text(void);
+void agg_route_note_key_if_coded(void);
+void agg_route_note_key_slot_tasks(uint32_t tasks);
+void agg_route_note_key_where_deferred(void);
 void agg_route_note_vocab_order(void);
+void agg_route_note_cd_row_map(void);
 void agg_route_note_da_lazy(uint64_t skipped_chunks);
+void agg_route_note_da_prefetch_skipped(uint64_t n);
 agg_route_stats_t agg_route_stats(void);
 void agg_route_record(agg_route_t route);
 void agg_route_reason(agg_v2_reason_t reason);
@@ -216,10 +237,13 @@ typedef struct {
  * gids incrementally on first sight → gid
  * order == first-occurrence order; first_row[gid] records the row where the
  * group first appeared. Returns 0 on success (caller releases out via
- * agg_groups_free()), -1 on allocation failure.
+ * agg_groups_free()), -1 on allocation failure, AGG_KEYS_CANCELLED when the
+ * query was cancelled while it grouped (#1780: the caller answers `cancel`,
+ * not `oom`).  out holds nothing on either failure.
  * n_keys is uint32_t: unbounded key count.  Cut-3 lifted both admission gates
  * (the GROUP path and the keys-only DISTINCT path) and the fixed data[16]
  * inside became an exact carve, so any key count groups correctly. */
+#define AGG_KEYS_CANCELLED (-3)
 int agg_group_keys(ray_t** key_cols, uint32_t n_keys, int64_t nrows, agg_groups_t* out);
 /* Exact wide-value distinct counts over an existing stable group index. */
 ray_t* agg_count_distinct_indexed(ray_t* src, const int64_t* rows,

@@ -10,10 +10,12 @@
 (at (select {v: (hrv s) e: (reverse x) from: T}) 'v) -- ['e 'd 'c 'b 'a]
 (set mrv (fn [v] 1 (reverse v)))
 (count (select {n: (first (mrv (concat s "!"))) from: T})) -- 1
-;; A grouped output named like its key keeps both columns, the key first.
-(key (select {k: (first x) n: (count (distinct x)) by: k from: T asc: k})) -- ['k 'k 'n]
-(value (select {k: (first x) n: (count (distinct x)) by: k from: T asc: k})) -- (list [0 1 2] [1 3 5] [2 2 1])
-(key (select {g: (first x) n: (count (distinct x)) by: {g: k} from: T})) -- ['g 'g 'n]
+;; A grouped output named like its key but holding another value is a
+;; domain error (#1236); under another name it is an ordinary output.
+(select {k: (first x) n: (count (distinct x)) by: k from: T asc: k}) !- domain
+(select {g: (first x) n: (count (distinct x)) by: {g: k} from: T}) !- domain
+(key (select {f: (first x) n: (count (distinct x)) by: k from: T asc: k})) -- ['k 'f 'n]
+(value (select {f: (first x) n: (count (distinct x)) by: k from: T asc: k})) -- (list [0 1 2] [1 3 5] [2 2 1])
 ;; Grouped fallback outputs follow the requested order, as planned outputs do.
 (key (select {n: (+ (count s) (count (distinct x))) m: (sum x) by: k from: T})) -- ['k 'n 'm]
 (key (select {m: (sum x) n: (+ (count s) (count (distinct x))) by: k from: T})) -- ['k 'm 'n]
@@ -53,9 +55,13 @@ G -- 700
 (set G 0)
 (at (update {r: (+ (bump x) (hg x)) from: TG}) 'r) -- (take 290 20)
 (set G 0)
-(at (update {r: (+ (bump x) (hg x)) from: TG where: (> x 17)}) 'r) -- [0N 0N 0N 0N 0N 0N 0N 0N 0N 0N 0N 0N 0N 0N 0N 0N 0N 0N 290 290]
+;; under where: the helper's sum is over the kept rows, 18 + 19 (#1435)
+(at (update {r: (+ (bump x) (hg x)) from: TG where: (> x 17)}) 'r) -- [0N 0N 0N 0N 0N 0N 0N 0N 0N 0N 0N 0N 0N 0N 0N 0N 0N 0N 137 137]
+G -- 100
 (set G 0)
-(at (select {r: (+ (bump x) (hg x)) by: k from: TG}) 'r) -- [221 324 427 530 633 736 819]
+;; once per group, as update by: runs it: no whole-table call first
+(at (select {r: (+ (bump x) (hg x)) by: k from: TG}) 'r) -- [121 224 327 430 533 636 719]
+G -- 700
 (set bumpk (fn [v] (set G (first v)) 0))
 (at (update {r: (+ (bumpk k) (hg x)) by: k from: TG}) 'r) -- [21 25 29 33 37 41 25 21 25 29 33 37 41 25 21 25 29 33 37 41]
 ;; ... in a grouped select's output over another output, and in a projection
@@ -94,7 +100,10 @@ G -- 700
 (at (update {r: (+ (try (raise "x") (at DGh 'h)) (hg x)) by: k from: TG}) 'r) -- [121 224 327 430 533 636 719 121 224 327 430 533 636 719 121 224 327 430 533 636]
 (set G 0)
 (set DGm (dict ['g] (list bump)))
-(at (update {r: (+ (first (first (map (fn [f] (f (at DGm 'g) (enlist x))) (list map)))) (hg x)) by: k from: TG}) 'r) -- [121 224 327 430 533 636 719 121 224 327 430 533 636 719 121 224 327 430 533 636]
+;; first of a first is an aggregate of an aggregate of the group: refused
+;; under by:, in update as in select (#1682)
+(update {r: (+ (first (first (map (fn [f] (f (at DGm 'g) (enlist x))) (list map)))) (hg x)) by: k from: TG}) !- domain
+(select {r: (+ (first (first (map (fn [f] (f (at DGm 'g) (enlist x))) (list map)))) (hg x)) by: k from: TG}) !- domain
 ;; ... and a pure expression, inlined once for every group, reads it as well
 (set G 1000)
 (at (update {r: (hg x) by: k from: TG}) 'r) -- [1021 1024 1027 1030 1033 1036 1019 1021 1024 1027 1030 1033 1036 1019 1021 1024 1027 1030 1033 1036]
@@ -171,13 +180,12 @@ G -- 700
 (count (select {r: (concat (count s) 'zz) from: TC})) -- 2
 ;; a STR cell reduced from a STR column keeps STR output, ungrouped as grouped
 (at (select {r: (concat (first s) "zz") from: TS}) 'r) -- ["azz"]
-;; the cell flags cover every operand position, and a query concat joins up
-;; to 255 operands in one step: with 65 operands a null literal at position
-;; 64 still nulls the row (a 64-bit mask shifted by 64 is undefined; on x86
-;; it read position 0's flag), a cell at position 64 is still a cell (an
-;; empty cell is empty text, the rows where: keeps included), and a STR cell
-;; there still makes the result STR
-(at (select {r: (concat (first s) 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z ') from: TC}) 'r) -- [']
+;; every operand position is read, and a query concat joins up to 255
+;; operands in one step: with 65 operands a null literal at position 64 is
+;; empty text, as every null operand is (#1584), a cell at position 64 is
+;; still a cell (an empty cell is empty text, the rows where: keeps
+;; included), and a STR cell there still makes the result STR
+(at (select {r: (concat (first s) 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z ') from: TC}) 'r) -- [azzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz]
 (at (select {r: (concat 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z (first s)) from: TC}) 'r) -- [zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzza]
 (at (select {r: (concat 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z (first s)) from: (select {from: TC where: (== x 2)})}) 'r) -- [zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz]
 (at (select {r: (concat 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z 'z (first s)) from: TS}) 'r) -- ["zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzza"]

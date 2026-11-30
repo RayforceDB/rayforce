@@ -50,6 +50,13 @@
 #include "core/platform.h"
 #include "core/pool.h"      /* ray_pool_default_total: the -c warning test */
 #include "core/runtime.h"
+#include "lang/eval.h"     /* ray_get_error_trace: the parse error frame */
+#include "lang/nfo.h"      /* ray_span_t */
+#include "lang/parse.h"    /* ray_parse: the parse error frame out of memory */
+#include "lang/syscmd.h"   /* ray_syscmd_dispatch: :h NAME */
+#include "lang/inspect.h"  /* ray_repl_inspect_fn: options held as typed vectors */
+#include "mem/heap.h"       /* ray_alloc_fail_set_for_test: frame building out of memory */
+#include "store/serde.h"   /* RAY_SERDE_WIRE_VERSION: the listen probe */
 #include "mem/sys.h"
 
 #include <stdio.h>
@@ -314,6 +321,208 @@ static int run_file_capture_stderr(char* out, size_t cap) {
     return rc;
 }
 
+/* A parse error is reported where it is, with the source snippet an
+ * evaluation error has (#1563): a script file, a file it loads, text given
+ * to ray_eval_str and the `parse` builtin.  The error kind and message are
+ * the parser's own. */
+static bool parse_frame_at(int line, int col) {
+    ray_t* tr = ray_get_error_trace();
+    if (!tr || ray_len(tr) < 1) return false;
+    ray_t* fr = ((ray_t**)ray_data(tr))[0];
+    if (!fr || fr->type != RAY_LIST || ray_len(fr) < 4) return false;
+    ray_t** fe = (ray_t**)ray_data(fr);
+    ray_span_t span;
+    span.id = fe[0] ? fe[0]->i64 : 0;
+    return span.start_line == line && span.start_col == col &&
+           fe[2] && ray_str_len(fe[2]) == 5 && memcmp(ray_str_ptr(fe[2]), "parse", 5) == 0;
+}
+
+static test_result_t test_repl_run_file_parse_error_location(void) {
+    char out[8192];
+    const char* body = "(set a 1)\n(set b 2)\n(set c [a 20])\n(set d 4)\n";
+
+    /* a script file: file, line and column of the literal */
+    TEST_ASSERT_EQ_I(write_rfl(body), 0);
+    int rc = run_file_capture_stderr(out, sizeof out);
+    TEST_ASSERT_EQ_I(rc, 1);
+    char want[200];
+    snprintf(want, sizeof want, "%s:3:8]", tmp_rfl_path());
+    TEST_ASSERT_FMT(strstr(out, want) != NULL, "no %s in: %.300s", want, out);
+    TEST_ASSERT_NOT_NULL(strstr(out, "3 \xe2\x94\x82 (set c [a 20])"));
+    TEST_ASSERT_NOT_NULL(strstr(out, "domain: parse: vector literal mixes incompatible element types"));
+    TEST_ASSERT_NOT_NULL(strstr(out, "in parse"));
+
+    /* a file loaded from a script: the loaded file's position */
+    char inner[96], outer[200];
+    snprintf(inner, sizeof inner, "/tmp/ray_test_repl_inner_%d.rfl", (int)getpid());
+    FILE* f = fopen(inner, "w");
+    TEST_ASSERT_NOT_NULL(f);
+    fputs(body, f);
+    fclose(f);
+    snprintf(outer, sizeof outer, "(load \"%s\")\n", inner);
+    TEST_ASSERT_EQ_I(write_rfl(outer), 0);
+    rc = run_file_capture_stderr(out, sizeof out);
+    unlink(inner);
+    unlink_rfl();
+    TEST_ASSERT_EQ_I(rc, 1);
+    snprintf(want, sizeof want, "%s:3:8]", inner);
+    TEST_ASSERT_FMT(strstr(out, want) != NULL, "no %s in: %.300s", want, out);
+
+    /* text with no file (ray_eval_str, which the REPL's API and IPC use):
+     * line 1 column 8 of that text */
+    ray_clear_error_trace();
+    ray_t* r = ray_eval_str("(set c [a 20])");
+    TEST_ASSERT_TRUE(r && RAY_IS_ERR(r));
+    TEST_ASSERT_EQ_I(strcmp(ray_err_code(r), "domain"), 0);
+    ray_error_free(r);
+    TEST_ASSERT_TRUE(parse_frame_at(0, 7));
+    ray_clear_error_trace();
+
+    /* the parse builtin: the position within the text it was given */
+    r = ray_eval_str("(parse \"(set a 1)\\n(set c [a 20])\")");
+    TEST_ASSERT_TRUE(r && RAY_IS_ERR(r));
+    ray_error_free(r);
+    TEST_ASSERT_TRUE(parse_frame_at(1, 7));
+    ray_clear_error_trace();
+    PASS();
+}
+
+/* The marker sits under the failing character, whatever comes before it
+ * on its line (#1563): the header counts characters (a tab is one), and
+ * the marker line echoes the line's tabs and pads every other character by
+ * the cells it takes, so tabs and wide characters keep it aligned.  The
+ * renderer is shared, so an evaluation error lines up the same way. */
+static test_result_t test_repl_run_file_error_caret_alignment(void) {
+    static const struct { const char* body; const char* where; const char* marker; } cases[] = {
+        /* a two-byte character before the literal: column 11, not 12 */
+        { "(list \"\xc3\xa9\" [a 20])\n", ":1:11]",
+          "\xe2\x94\x82           \xe2\x96\xb2" },
+        /* a leading tab: echoed, so the marker meets the `[` at any tab width */
+        { "\t(set c [a 20])\n", ":1:9]",
+          "\xe2\x94\x82 \t       \xe2\x96\xb2" },
+        /* two wide characters, two cells each */
+        { "(list \"\xe6\x97\xa5\xe6\x9c\xac\" [a 20])\n", ":1:12]",
+          "\xe2\x94\x82              \xe2\x96\xb2" },
+        /* a wide emoji (U+1F680): two cells */
+        { "(list \"\xf0\x9f\x9a\x80\" [a 20])\n", ":1:11]",
+          "\xe2\x94\x82            \xe2\x96\xb2" },
+        /* a combining mark (U+0483 after U+0430): a character, no cell */
+        { "(list \"\xd0\xb0\xd2\x83\" [a 20])\n", ":1:12]",
+          "\xe2\x94\x82           \xe2\x96\xb2" },
+        /* an accent by combining (e, U+0301): the same */
+        { "(list \"e\xcc\x81\" [a 20])\n", ":1:12]",
+          "\xe2\x94\x82           \xe2\x96\xb2" },
+        /* an evaluation error after the emoji, and after the combining mark */
+        { "(set f (fn [x] (+ x 'a)))\n(list \"\xf0\x9f\x9a\x80\" (f 1))\n", ":2:11]",
+          "\xe2\x94\x82            \xe2\x96\xb2" },
+        { "(set f (fn [x] (+ x 'a)))\n(list \"\xd0\xb0\xd2\x83\" (f 1))\n", ":2:12]",
+          "\xe2\x94\x82           \xe2\x96\xb2" },
+        /* an evaluation error, a tab and wide characters before the call */
+        { "(set f (fn [x] (+ x 'a)))\n\t(list \"\xe6\x97\xa5\xe6\x9c\xac\" (f 1))\n", ":2:13]",
+          "\xe2\x94\x82 \t             \xe2\x96\xb2" },
+    };
+    char out[8192], want[200];
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        TEST_ASSERT_EQ_I(write_rfl(cases[i].body), 0);
+        int rc = run_file_capture_stderr(out, sizeof out);
+        TEST_ASSERT_EQ_I(rc, 1);
+        snprintf(want, sizeof want, "%s%s", tmp_rfl_path(), cases[i].where);
+        TEST_ASSERT_FMT(strstr(out, want) != NULL, "case %d: no %s in: %.600s", (int)i, want, out);
+        TEST_ASSERT_FMT(strstr(out, cases[i].marker) != NULL, "case %d: marker misplaced in: %.600s",
+                        (int)i, out);
+    }
+    unlink_rfl();
+    PASS();
+}
+
+/* A position past what the span's 16-bit fields hold keeps its location
+ * (#1563): the parse frame carries the failing byte's offset.  A line of
+ * 70000 spaces before the literal reports column 70001, with a window of
+ * the line around it; a literal on line 70001 reports that line. */
+static test_result_t test_repl_run_file_parse_error_long_source(void) {
+    size_t n = 70000;
+    char* body = malloc(n + 16);
+    TEST_ASSERT_NOT_NULL(body);
+    char out[8192], want[200];
+
+    memset(body, ' ', n);
+    strcpy(body + n, "[a 20]\n");
+    TEST_ASSERT_EQ_I(write_rfl(body), 0);
+    int rc = run_file_capture_stderr(out, sizeof out);
+    TEST_ASSERT_EQ_I(rc, 1);
+    snprintf(want, sizeof want, "%s:1:70001]", tmp_rfl_path());
+    TEST_ASSERT_FMT(strstr(out, want) != NULL, "no %s in: %.600s", want, out);
+    TEST_ASSERT_NOT_NULL(strstr(out, "1 \xe2\x94\x82 ...      "));
+    TEST_ASSERT_NOT_NULL(strstr(out, "  [a 20]\n"));
+    TEST_ASSERT_NOT_NULL(strstr(out, "domain: parse: vector literal mixes incompatible element types"));
+    TEST_ASSERT_TRUE(strlen(out) < 2000);   /* a window of the line, not all of it */
+
+    memset(body, '\n', n);
+    strcpy(body + n, "(set c [a 20])\n");
+    TEST_ASSERT_EQ_I(write_rfl(body), 0);
+    rc = run_file_capture_stderr(out, sizeof out);
+    free(body);
+    unlink_rfl();
+    TEST_ASSERT_EQ_I(rc, 1);
+    snprintf(want, sizeof want, "%s:70001:8]", tmp_rfl_path());
+    TEST_ASSERT_FMT(strstr(out, want) != NULL, "no %s in: %.600s", want, out);
+    TEST_ASSERT_NOT_NULL(strstr(out, "70001 \xe2\x94\x82 (set c [a 20])"));
+    PASS();
+}
+
+/* Out of memory while the parse frame is built (#1563): the frame is best
+ * effort.  Every allocation after the parse error is failed in turn, from
+ * the text's own nfo (the `parse` path has none) to the frame and the
+ * trace: the parse error comes back with its own kind and message
+ * (ray_err_msg: the error owns it, #1214), any allocation error is freed,
+ * and nothing is left allocated. */
+static size_t repl_heap_bytes(void) {
+    ray_mem_stats_t s;
+    ray_mem_stats(&s);
+    return s.bytes_allocated;
+}
+
+static test_result_t test_repl_parse_error_frame_oom(void) {
+#ifndef DEBUG
+    SKIP("needs the DEBUG allocation-failure seam");
+#else
+    const char* src = "(set c [a 20])";
+    ray_clear_error_trace();
+    ray_t* r = ray_parse(src);   /* interns the symbols, and the reference message */
+    TEST_ASSERT_TRUE(r && RAY_IS_ERR(r));
+    char msg[256];
+    TEST_ASSERT_NOT_NULL(ray_err_msg(r));
+    snprintf(msg, sizeof msg, "%s", ray_err_msg(r));
+    ray_error_free(r);
+    ray_clear_error_trace();
+
+    int dropped = 0, built = 0;
+    for (int64_t nth = 1; nth < 1000 && !built; nth++) {
+        ray_error_clear();
+        size_t before = repl_heap_bytes();
+        ray_alloc_fail_set_for_test(nth, 1 << 20);
+        r = ray_parse(src);
+        ray_alloc_fail_set_for_test(0, 0);
+        TEST_ASSERT_TRUE(r && RAY_IS_ERR(r));
+        if (strcmp(ray_err_code(r), "domain") == 0) {
+            TEST_ASSERT_FMT(ray_err_msg(r) && strcmp(ray_err_msg(r), msg) == 0,
+                            "nth %d: message %s", (int)nth,
+                            ray_err_msg(r) ? ray_err_msg(r) : "(none)");
+            ray_t* tr = ray_get_error_trace();
+            if (tr && ray_len(tr) > 0) built = 1;
+            else dropped++;
+        }
+        ray_error_free(r);
+        ray_clear_error_trace();
+        TEST_ASSERT_FMT(repl_heap_bytes() == before, "nth %d: %d bytes left", (int)nth,
+                        (int)(repl_heap_bytes() - before));
+    }
+    TEST_ASSERT_TRUE(built);
+    TEST_ASSERT_TRUE(dropped > 0);
+    PASS();
+#endif
+}
+
 /* An uncaught (raise x) prints x after the error code, on the plain path
  * (top level) and on the traced path (inside a lambda). */
 static test_result_t test_repl_run_file_raise_prints_value(void) {
@@ -382,17 +591,19 @@ static test_result_t test_repl_run_file_nonexistent(void) {
     PASS();
 }
 
-/* Non-seekable file (pipe) — fopen succeeds but fseek/ftell return -1,
- * hitting the `flen < 0` early-exit path (lines 1170-1173).  On Linux
- * we open a pipe and pass its read-end via /proc/self/fd/<N>.  On other
- * platforms the test is skipped. */
-static test_result_t test_repl_run_file_nonseekable(void) {
+/* A script that cannot be sized (a pipe, here: its read end opened by path through
+ * /proc/self/fd/N) is read to EOF, as the `read` builtin reads one.  It used to be
+ * refused with "cannot determine size" (rc 1).  On other platforms the test is
+ * skipped. */
 #if defined(__linux__)
+static int run_script_from_pipe(const char* text) {
     int pfds[2];
-    if (pipe(pfds) != 0) FAIL("pipe() failed");
-    /* Close the write end immediately — the read end is now an EOF pipe.
-     * /proc/self/fd/N lets fopen open the pipe fd by path. */
-    close(pfds[1]);
+    if (pipe(pfds) != 0) return -1;
+    if (text && *text) {
+        ssize_t n = (ssize_t)strlen(text);
+        if (write(pfds[1], text, (size_t)n) != n) { close(pfds[0]); close(pfds[1]); return -1; }
+    }
+    close(pfds[1]);              /* the read end now ends at the text */
 
     char path[64];
     snprintf(path, sizeof(path), "/proc/self/fd/%d", pfds[0]);
@@ -403,8 +614,24 @@ static test_result_t test_repl_run_file_nonseekable(void) {
     end_mute(&m);
 
     close(pfds[0]);
+    return rc;
+}
+#endif
 
-    TEST_ASSERT_EQ_I(rc, 1);
+static test_result_t test_repl_run_file_nonseekable(void) {
+#if defined(__linux__)
+    /* an empty pipe is an empty script: nothing to run, no error */
+    TEST_ASSERT_EQ_I(run_script_from_pipe(""), 0);
+#endif
+    PASS();
+}
+
+static test_result_t test_repl_run_file_pipe_script(void) {
+#if defined(__linux__)
+    TEST_ASSERT_EQ_I(run_script_from_pipe("(+ 1 2)\n(+ 3 4)\n"), 0);
+    TEST_ASSERT_EQ_I(run_script_from_pipe(";; only a comment\n"), 0);
+    /* an error in the script fails the run, whatever carried the script */
+    TEST_ASSERT_EQ_I(run_script_from_pipe("(+ 1 (quote a))\n"), 1);
 #endif
     PASS();
 }
@@ -528,6 +755,17 @@ static test_result_t test_repl_create_inherits_profile(void) {
  * ray_repl_t* has term==NULL and ray_repl_run picks the run_piped
  * branch.  This is the only seam through which piped semantics are
  * unit-testable without a child process. */
+/* A port nothing listens on right now: one the kernel hands out and is
+ * given back.  A fixed one could be held by a suite running at the same
+ * time (#1140).  0 when no socket could be had. */
+static uint16_t repl_free_port(void) {
+    ray_sock_t s = ray_sock_listen(0);
+    if (s == RAY_INVALID_SOCK) return 0;
+    uint16_t port = ray_test_listen_port(s);
+    ray_sock_close(s);
+    return port;
+}
+
 static int run_piped_with_input(const char* script) {
     int p[2];
     if (pipe(p) != 0) return -1;
@@ -564,9 +802,86 @@ static int run_piped_with_input(const char* script) {
     return repl ? 0 : -1;
 }
 
+/* ─── REPL children: a fresh process, never a forked copy ─────────── */
+
+/* A test that drives the REPL from a forked child execs this binary with
+ * `--repl-child VARIANT` (test/main.c) rather than running the REPL in the
+ * forked copy of the test process.  A forked copy inherits the parent's
+ * heaps: its frees and allocations would act on blocks the parent owns, and
+ * a spill mapping is not inherited at all (heap_spill_no_fork, #1138), so a
+ * copy that reached spilled memory would fault.  The runtime's contract is
+ * that a forked child execs.  What the child keeps across exec — its pty or
+ * pipe as stdin/stdout/stderr, an ignored SIGHUP, the environment — is set
+ * up before the exec.  VARIANT: "poll" or "nopoll" (a REPL with or without
+ * a poll), "poll-rt" (the poll also wired to the runtime, for :listen), and
+ * "piped-listen" (as poll-rt, its output discarded, a SIGALRM ending the
+ * poll loop, 2 s at the latest). */
+#ifndef RAY_OS_WINDOWS
+const char* test_self_exe(void);   /* test/main.c */
+
+static void repl_exec_child(const char* variant) {
+    const char* exe = test_self_exe();
+    execl(exe, exe, "--repl-child", variant, (char*)NULL);
+    _exit(127);
+}
+#endif
+
+int repl_child_main(const char* variant) {
+#ifdef RAY_OS_WINDOWS
+    (void)variant;
+    return 2;
+#else
+    bool rt_poll  = strcmp(variant, "poll-rt") == 0 || strcmp(variant, "piped-listen") == 0;
+    bool use_poll = rt_poll || strcmp(variant, "poll") == 0;
+    if (!use_poll && strcmp(variant, "nopoll") != 0) return 2;
+    ray_runtime_create(0, NULL);
+    ray_poll_t* poll = use_poll ? ray_poll_create() : NULL;
+    if (use_poll && !poll) { ray_runtime_destroy(__RUNTIME); return 1; }
+    if (rt_poll) ray_runtime_set_poll(poll);
+    if (strcmp(variant, "piped-listen") == 0) {
+        g_alarm_exit_poll = poll;
+        signal(SIGALRM, alarm_poll_exit_handler);
+        alarm(2);
+        int devnull = open("/dev/null", O_WRONLY);
+        if (devnull >= 0) {
+            dup2(devnull, STDOUT_FILENO);
+            dup2(devnull, STDERR_FILENO);
+            close(devnull);
+        }
+    }
+    ray_repl_t* repl = ray_repl_create(poll);
+    if (repl) {
+        ray_repl_run(repl);
+        ray_repl_destroy(repl);
+    }
+    if (poll) ray_poll_destroy(poll);
+    ray_runtime_destroy(__RUNTIME);
+    /* exit() (not _exit) lets an atexit-installed coverage writer flush. */
+    exit(0);
+#endif
+}
+
 /* ─── PTY helper for interactive (run_interactive) coverage ──────── */
 
 #ifndef RAY_OS_WINDOWS
+/* Wait (5 s at most) until the REPL in the pty child has printed
+ * something: it prints its banner only once its terminal is set up, so
+ * input written from then on is read, not discarded by the switch to raw
+ * mode, however slowly the child started (#1685). */
+static void pty_wait_first_output(int master_fd) {
+    for (int waited = 0; waited < 5000; waited += 10) {
+        char buf[1024];
+        ssize_t n = read(master_fd, buf, sizeof(buf));
+        if (n > 0) return;
+        if (n < 0 && errno != EAGAIN && errno != EINTR) return;
+        usleep(10 * 1000);
+    }
+}
+
+/* Set by a test: write the input at once, before the REPL can have
+ * printed anything (type-ahead), instead of waiting for its output. */
+static bool g_pty_type_ahead = false;
+
 /* Run ray_repl_run inside a forkpty()ed child so stdin/stdout/stderr
  * are real ptys.  ray_repl_create therefore takes the isatty=true
  * branch and ray_repl_run dispatches to run_interactive — the only
@@ -589,28 +904,15 @@ static int run_pty_with_input(const char* input, int use_poll)
     if (pid < 0) return -1;
 
     if (pid == 0) {
-        /* Child: re-init runtime since worker threads don't survive fork. */
-        ray_runtime_create(0, NULL);
-        ray_poll_t* poll = use_poll ? ray_poll_create() : NULL;
-        ray_repl_t* repl = ray_repl_create(poll);
-        if (repl) {
-            ray_repl_run(repl);
-            ray_repl_destroy(repl);
-        }
-        if (poll) ray_poll_destroy(poll);
-        ray_runtime_destroy(__RUNTIME);
-        /* exit() (not _exit) lets atexit-installed llvm-cov writer flush. */
-        exit(0);
+        /* Child: exec this binary to run the REPL in a fresh process (#1138). */
+        repl_exec_child(use_poll ? "poll" : "nopoll");
     }
 
     /* Parent: non-blocking master so we can drain without hanging. */
     int flags = fcntl(master_fd, F_GETFL, 0);
     if (flags >= 0) fcntl(master_fd, F_SETFL, flags | O_NONBLOCK);
 
-    /* Tiny startup delay so the child's term setup runs before our
-     * first byte lands — protects against losing the leading char
-     * to whatever cooked-mode default forkpty handed the child. */
-    usleep(80 * 1000);
+    if (!g_pty_type_ahead) pty_wait_first_output(master_fd);
 
     if (input && *input) {
         const char* sigint_marker = strchr(input, '\x01');
@@ -623,7 +925,28 @@ static int run_pty_with_input(const char* input, int use_poll)
             else break;
         }
         if (sigint_marker) {
-            usleep(120 * 1000);
+            /* Signal once the line editor has echoed the end of what was
+             * typed (5 s at most): the REPL has read it by then. */
+            size_t tl = (size_t)(end - input) < 4 ? (size_t)(end - input) : 4;
+            char seen_buf[8192];
+            size_t seen_len = 0;
+            for (int waited = 0; waited < 5000; waited += 10) {
+                char buf[1024];
+                ssize_t n = read(master_fd, buf, sizeof(buf));
+                if (n > 0) {
+                    if (seen_len + (size_t)n > sizeof(seen_buf)) seen_len = 0;
+                    memcpy(seen_buf + seen_len, buf, (size_t)n);
+                    seen_len += (size_t)n;
+                    bool echoed = false;
+                    for (size_t i = 0; i + tl <= seen_len && !echoed; i++)
+                        echoed = memcmp(seen_buf + i, end - tl, tl) == 0;
+                    if (echoed) break;
+                } else if (n < 0 && errno != EAGAIN && errno != EINTR) {
+                    break;
+                } else {
+                    usleep(10 * 1000);
+                }
+            }
             kill(pid, SIGINT);
             usleep(80 * 1000);
             const char* tail = sigint_marker + 1;
@@ -638,15 +961,16 @@ static int run_pty_with_input(const char* input, int use_poll)
         }
     }
 
-    /* Wait up to 5s for clean exit, draining master concurrently. */
+    /* Wait up to 5s for clean exit, draining master concurrently: all of
+     * it each round, so a child printing more than one read's worth never
+     * waits on a full pty for the next round. */
     int status = 0;
-    for (int i = 0; i < 50; i++) {
+    for (int i = 0; i < 500; i++) {
         char buf[4096];
-        ssize_t n = read(master_fd, buf, sizeof(buf));
-        (void)n;
+        while (read(master_fd, buf, sizeof(buf)) > 0) {}
         pid_t r = waitpid(pid, &status, WNOHANG);
         if (r == pid) goto done;
-        usleep(100 * 1000);
+        usleep(10 * 1000);
     }
     /* Timeout — kill child. */
     kill(pid, SIGKILL);
@@ -667,6 +991,19 @@ done:
     return -1;
 }
 #endif /* !RAY_OS_WINDOWS */
+
+/* What a user types before the prompt appears is read, not discarded by
+ * the switch to raw mode (#1685): written at once after the fork, while
+ * the child is still starting, the line still runs. */
+static test_result_t test_repl_pty_type_ahead(void) {
+#ifndef RAY_OS_WINDOWS
+    g_pty_type_ahead = true;
+    int rc = run_pty_with_input("(exit 5)\n", 1);
+    g_pty_type_ahead = false;
+    TEST_ASSERT_FMT(rc == 5, "type-ahead before the prompt was lost: child rc %d", rc);
+#endif
+    PASS();
+}
 
 /* :q from a pty drives the poll branch of run_interactive: print_banner,
  * ray_repl_create's tty-true branch (terminal alloc + signal install +
@@ -780,9 +1117,11 @@ static test_result_t test_repl_pty_no_poll_ctrl_d(void) {
  * before it get typed, SIGINT fires, then the trailing :q\n quits. */
 static test_result_t test_repl_pty_sigint(void) {
 #ifndef RAY_OS_WINDOWS
+    /* The SIGINT clears the line, so :q quits.  Left in place, "(garbage:q"
+     * is an open expression that waits for more input until the helper's
+     * 5 s timeout (-2). */
     int rc = run_pty_with_input("(garbage\x01:q\n", 1);
-    TEST_ASSERT_FMT(rc == 0 || rc == -1 || rc == -2,
-                    "unexpected child exit: %d", rc);
+    TEST_ASSERT_FMT(rc == 0 || rc == -1, "unexpected child exit: %d", rc);
 #endif
     PASS();
 }
@@ -792,8 +1131,7 @@ static test_result_t test_repl_pty_sigint(void) {
 static test_result_t test_repl_pty_no_poll_sigint(void) {
 #ifndef RAY_OS_WINDOWS
     int rc = run_pty_with_input("(garbage\x01:q\n", 0);
-    TEST_ASSERT_FMT(rc == 0 || rc == -1 || rc == -2,
-                    "unexpected child exit: %d", rc);
+    TEST_ASSERT_FMT(rc == 0 || rc == -1, "unexpected child exit: %d", rc);
 #endif
     PASS();
 }
@@ -944,6 +1282,112 @@ static test_result_t test_repl_run_file_error_with_trace(void) {
     TEST_ASSERT_EQ_I(rc, 1);   /* error rc */
     PASS();
 }
+
+#ifndef RAY_OS_WINDOWS
+/* No byte an error line may not pass raw (#1935): below 0x20 but line
+ * breaks, DEL, a C1 byte alone or as U+0080..U+009F, a byte that is not
+ * well-formed UTF-8.  Independent of the escaper. */
+static bool repl_esc_clean(const char* s, size_t n) {
+    const unsigned char* u = (const unsigned char*)s;
+    for (size_t i = 0; i < n; i++) {
+        unsigned char b = u[i];
+        if (b == '\n') continue;
+        if (b < 0x20 || b == 0x7f) return false;
+        if (b < 0x80) continue;
+        size_t k = b >= 0xF0 && b <= 0xF4 ? 4 : b >= 0xE0 && b <= 0xEF ? 3 : b >= 0xC2 && b <= 0xDF ? 2 : 0;
+        if (k == 0 || i + k > n) return false;
+        for (size_t j = 1; j < k; j++) if ((u[i + j] & 0xC0) != 0x80) return false;
+        if (b == 0xC2 && u[i + 1] <= 0x9F) return false;
+        i += k - 1;
+    }
+    return true;
+}
+
+/* Run the script at `path` with stderr, where its errors go, captured. */
+static int32_t repl_run_file_stderr(const char* path, char* out, int32_t cap, int* rc) {
+    char cpath[128];
+    snprintf(cpath, sizeof cpath, "/tmp/ray_test_repl_err_%d", (int)getpid());
+    fflush(stderr);
+    int saved = dup(fileno(stderr));
+    int fd = open(cpath, O_RDWR | O_CREAT | O_TRUNC, 0600);
+    if (fd < 0) return -1;
+    dup2(fd, fileno(stderr));
+    *rc = ray_repl_run_file(path);
+    fflush(stderr);
+    dup2(saved, fileno(stderr));
+    close(saved);
+    lseek(fd, 0, SEEK_SET);
+    ssize_t n = read(fd, out, (size_t)cap - 1);
+    out[n > 0 ? n : 0] = '\0';
+    close(fd);
+    unlink(cpath);
+    return (int32_t)(n > 0 ? n : 0);
+}
+
+/* The one-line error of a raised string holding an escape sequence, a
+ * bare CR, a C1 control and a stray byte: escaped, nothing raw gets
+ * through. */
+static test_result_t test_repl_error_line_escaped(void) {
+    TEST_ASSERT_EQ_I(write_rfl("(raise \"red\\033[31m\\rcsi\\302\\233 bad\\377\")\n"), 0);
+    char out[4096];
+    int rc = 0;
+    int32_t n = repl_run_file_stderr(tmp_rfl_path(), out, sizeof out, &rc);
+    unlink_rfl();
+    TEST_ASSERT_EQ_I(rc, 1);
+    TEST_ASSERT_NOT_NULL(strstr(out, "error: domain: red\\033[31m\\rcsi\\302\\233 bad\\377"));
+    TEST_ASSERT_TRUE(repl_esc_clean(out, (size_t)n));
+    PASS();
+}
+
+/* The report of an error in a file whose name holds an escape sequence,
+ * at a line holding raw control and stray bytes before the failing call:
+ * name and line escaped, the marker under the failing call as the line is
+ * printed, and valid text (é, 日) as it is. */
+static test_result_t test_repl_report_escaped(void) {
+    char path[128];
+    snprintf(path, sizeof path, "/tmp/ray_test_repl_%d_\033[31m.rfl", (int)getpid());
+    FILE* f = fopen(path, "w");
+    TEST_ASSERT_NOT_NULL(f);
+    fputs("(set f (fn [x] (do \"\033[2J\377\001 caf\303\251 \346\227\245\" (+ x 'a))))\n(f 1)\n", f);
+    fclose(f);
+    char out[8192];
+    int rc = 0;
+    int32_t n = repl_run_file_stderr(path, out, sizeof out, &rc);
+    unlink(path);
+    TEST_ASSERT_EQ_I(rc, 1);
+    TEST_ASSERT_TRUE(repl_esc_clean(out, (size_t)n));
+    TEST_ASSERT_NOT_NULL(strstr(out, "_\\033[31m.rfl:1:"));
+    const char* line = strstr(out, "(set f (fn [x] (do \"\\033[2J\\377\\001 caf\303\251 \346\227\245\" (+ x 'a))))");
+    TEST_ASSERT_NOT_NULL(line);
+    /* The marker row follows the source row; both begin with the same
+     * gutter, so the marker's offset is the failing call's. */
+    const char* row = line;
+    while (row > out && row[-1] != '\n') row--;
+    const char* mrow = strchr(line, '\n');
+    TEST_ASSERT_NOT_NULL(mrow);
+    mrow++;
+    const char* caret = strstr(mrow, "\xe2\x96\xb2");
+    TEST_ASSERT_NOT_NULL(caret);
+    /* Columns in cells: é and 日 are one and two cells, and their bytes
+     * are 2 and 3, so count the source row's prefix by cells. */
+    const char* call = strstr(line, "(+ x 'a)");
+    int cells = 0;
+    for (const char* c = row; c < call; ) {
+        unsigned char b = (unsigned char)*c;
+        size_t k = b < 0x80 ? 1 : b >= 0xF0 ? 4 : b >= 0xE0 ? 3 : 2;
+        cells += k == 3 && b == 0xE6 ? 2 : 1;   /* 日 is wide; the gutter's │ is not */
+        c += k;
+    }
+    int mcells = 0;
+    for (const char* c = mrow; c < caret; ) {
+        unsigned char b = (unsigned char)*c;
+        c += b < 0x80 ? 1 : b >= 0xF0 ? 4 : b >= 0xE0 ? 3 : 2;
+        mcells++;
+    }
+    TEST_ASSERT_FMT(cells == mcells, "marker at cell %d, the call at %d", mcells, cells);
+    PASS();
+}
+#endif
 
 /* Same trace path but driven through the piped REPL — eval_and_print
  * path's repl_print_result(stdout, ...) call sees the trace and
@@ -1259,6 +1703,106 @@ static test_result_t test_repl_run_piped_help(void) {
 static test_result_t test_repl_run_piped_help_full(void) {
     int rc = run_piped_with_input(":help\n");
     TEST_ASSERT_EQ_I(rc, 0);
+    PASS();
+}
+
+/* `:h NAME` / `:help NAME` (#1726): what .repl.signature reports, for a
+ * person.  A builtin's documented forms one per line, a lambda's call shape
+ * from its parameters, special form / restricted where they apply, and one
+ * line for a value or a missing name.  (Every builtin has a usage entry since
+ * #1736; system/usage_coverage keeps it so.)
+ * Bare `:h` and `:help` still list the commands, `:h` among them. */
+static test_result_t test_repl_help_name(void) {
+    const char* defs[] = { "(set zhn_add (fn [a b] (+ a b)))", "(set zhn_m min)",
+                           "(set zhn_x 5)", "(set zhn_plus +)", "(set zhn_none0 (fn [] 1))" };
+    for (size_t i = 0; i < sizeof defs / sizeof defs[0]; i++) {
+        ray_t* r = ray_eval_str(defs[i]);
+        TEST_ASSERT_FMT(r && !RAY_IS_ERR(r), "%s failed", defs[i]);
+        ray_release(r);
+    }
+    ray_repl_t* repl = ray_repl_create(NULL);
+    TEST_ASSERT_NOT_NULL(repl);
+    ray_syscmd_ctx_t ctx = { repl, false };
+    const char* cmds[] = { "h min", "help zhn_add", "h 'zhn_m", "h if", "h .sys.exec",
+                           "h .ipc.open", "h zhn_x", "h zhn_nosuch", "h zhn_none0",
+                           "h a b", "h", "help", "h .sys.querylog.enable", "h .sys.profile.reset",
+                           "h .ipc", "h true", "h zhn_plus", "h in" };
+    char path[256];
+    char buf[8192];
+    int saved = cap_begin(path, sizeof path);
+    bool all_null = true;
+    for (size_t i = 0; i < sizeof cmds / sizeof cmds[0]; i++) {
+        ray_t* r = ray_syscmd_dispatch(cmds[i], strlen(cmds[i]), &ctx, false);
+        if (r != RAY_NULL_OBJ) all_null = false;
+        if (r && r != RAY_NULL_OBJ) { if (RAY_IS_ERR(r)) ray_error_free(r); else ray_release(r); }
+    }
+    cap_end(saved, path, buf, sizeof buf);
+    ray_repl_destroy(repl);
+    TEST_ASSERT_TRUE(all_null);
+    const char* want[] = {
+        /* the usage lines, then the summary right under them */
+        "min: builtin (unary), aggregate\n  (min <x: vector, atom or list>)\n  (min <a: num> <b: num>)\n  Reduce one vector, or choose the element-wise minimum of two values",
+        "zhn_add: lambda\n  (zhn_add a b)\n",
+        "zhn_m: builtin min (unary), aggregate\n  (min <x: vector, atom or list>)\n",
+        "if: builtin (vary), special form, element-wise\n  (if <cond: bool or bool vector>",
+        ".sys.exec: builtin (vary), restricted under -U\n  (.sys.exec <command: str> [<mode: sym, 'out>])\n",
+        ".ipc.open: builtin (vary), restricted under -U\n  (.ipc.open <address: str, \"host:port[:user:password]\">",
+        "zhn_x: a value, not a function\n",
+        "zhn_nosuch: not defined\n",
+        "zhn_none0: lambda\n  (zhn_none0)\n",
+        ". :h takes one name, e.g. :h min\n",
+        "  :h             - How NAME is called: :h NAME (or :help NAME).\n",
+        ".sys.querylog.enable: builtin (vary), restricted under -U\n  (.sys.querylog.enable [<on: i64, 0 or 1>])\n",
+        ".sys.profile.reset: builtin (vary), restricted under -U\n  (.sys.profile.reset)\n",
+        ".ipc: namespace of ",
+        "; :h .ipc.<name> for one of them\n",
+        "true: a literal (b8)\n",
+        "zhn_plus: builtin + (binary), atomic\n",
+        "in: builtin (binary), element-wise in argument 1\n",
+    };
+    for (size_t i = 0; i < sizeof want / sizeof want[0]; i++)
+        TEST_ASSERT_FMT(strstr(buf, want[i]) != NULL, "no \"%s\" in:\n%.1500s", want[i], buf);
+    /* both bare forms list the commands */
+    const char* first = strstr(buf, ". Commands list:");
+    TEST_ASSERT_FMT(first && strstr(first + 1, ". Commands list:"), "two command lists in:\n%.1500s", buf);
+    PASS();
+}
+
+/* .repl.inspect options whose values are a typed STR vector (as a dict
+ * built in C or received over IPC can hold them, unlike a {…} literal's
+ * list): the prefix is a fresh atom read out of the vector, and must stay
+ * alive while the member names are filtered.  Under ASan the prefix used
+ * to be read after the atom was freed. */
+static test_result_t test_repl_inspect_str_vector_opts(void) {
+    ray_t* r = ray_eval_str("(set zri_w (dict ['bx 'ab 'ba 'bb 'aa] (list 1 2 3 4 5)))");
+    TEST_ASSERT_FMT(r && !RAY_IS_ERR(r), "set failed");
+    ray_release(r);
+    ray_t* k = ray_vec_new(RAY_SYM, 1);
+    TEST_ASSERT_NOT_NULL(k);
+    ((int64_t*)ray_data(k))[0] = ray_sym_intern("prefix", 6);
+    k->len = 1;
+    ray_t* vals = ray_str_vec_append(ray_vec_new(RAY_STR, 1), "b", 1);
+    TEST_ASSERT_FMT(vals && !RAY_IS_ERR(vals) && vals->type == RAY_STR, "STR vector");
+    ray_t* opts = ray_dict_new(k, vals);
+    TEST_ASSERT_FMT(opts && !RAY_IS_ERR(opts), "dict");
+    ray_t* path = ray_sym(ray_sym_intern("zri_w", 5));
+    ray_t* args[2] = { path, opts };
+    ray_t* res = ray_repl_inspect_fn(args, 2);
+    TEST_ASSERT_FMT(res && !RAY_IS_ERR(res), "inspect failed");
+    ray_t* kk = ray_sym(ray_sym_intern("keys", 4));
+    ray_t* keys = ray_dict_get(res, kk);
+    TEST_ASSERT_FMT(keys && keys->type == RAY_SYM && keys->len == 3, "three keys");
+    const char* want[] = { "ba", "bb", "bx" };
+    for (int64_t i = 0; i < 3; i++) {
+        ray_t* s = ray_sym_str(((int64_t*)ray_data(keys))[i]);
+        TEST_ASSERT_FMT(s && ray_str_len(s) == 2 && memcmp(ray_str_ptr(s), want[i], 2) == 0,
+                        "key %lld", (long long)i);
+    }
+    ray_release(keys);
+    ray_release(kk);
+    ray_release(res);
+    ray_release(opts);
+    ray_release(path);
     PASS();
 }
 
@@ -1739,10 +2283,12 @@ static test_result_t test_repl_run_piped_lazy_result(void) {
  * :listen with a valid ephemeral port returns a listener handle.  We
  * close it immediately so it doesn't linger between tests. */
 static test_result_t test_repl_run_piped_listen_ok(void) {
-    /* Use a high ephemeral port — kernel picks a free one if 0 isn't
-     * valid here.  If it fails (port occupied) the test still passes
-     * because the loop continues and the main assertion is rc == 0. */
-    int rc = run_piped_with_input(":listen 19873\n");
+    /* A port of its own (repl_free_port).  If it fails (port occupied)
+     * the test still passes because the loop continues and the main
+     * assertion is rc == 0. */
+    char cmd[32];
+    snprintf(cmd, sizeof cmd, ":listen %u\n", (unsigned)repl_free_port());
+    int rc = run_piped_with_input(cmd);
     TEST_ASSERT_EQ_I(rc, 0);
     PASS();
 }
@@ -1755,12 +2301,16 @@ static test_result_t test_repl_run_piped_listen_ok(void) {
  *   2. Redirects stdin to a pipe with ":listen PORT\n" + EOF.
  *   3. Calls ray_repl_run — enters run_piped (not run_interactive).
  *   4. After stdin EOF, run_piped checks n_sels > 0 → calls ray_poll_run.
- *   5. A SIGALRM after 1 s calls ray_poll_exit(poll,0) which unblocks
- *      epoll_wait and lets the child exit cleanly (exit(0) flushes
- *      llvm-cov profdata). */
+ *   5. A SIGALRM calls ray_poll_exit(poll,0) which unblocks epoll_wait
+ *      and lets the child exit cleanly (exit(0) flushes llvm-cov
+ *      profdata).  The parent sends it as soon as a handshake on PORT is
+ *      answered, which only the poll loop does; the child's alarm(2)
+ *      stays as the bound. */
 #ifndef RAY_OS_WINDOWS
 static int run_piped_with_poll_listen(void)
 {
+    uint16_t port = repl_free_port();
+    if (!port) return -1;
     int pfd[2];
     if (pipe(pfd) != 0) return -1;
 
@@ -1774,50 +2324,43 @@ static int run_piped_with_poll_listen(void)
         close(pfd[0]);
         clearerr(stdin);
 
-        ray_runtime_create(0, NULL);
-        ray_poll_t* poll = ray_poll_create();
-        if (!poll) { ray_runtime_destroy(__RUNTIME); exit(1); }
-
-        /* Wire poll to runtime so :listen can call ray_ipc_listen. */
-        ray_runtime_set_poll(poll);
-
-        /* Install SIGALRM handler to exit poll after 1 second. */
-        g_alarm_exit_poll = poll;
-        signal(SIGALRM, alarm_poll_exit_handler);
-        alarm(2);
-
-        /* Redirect stdout/stderr to /dev/null — child output not needed. */
-        int devnull = open("/dev/null", O_WRONLY);
-        if (devnull >= 0) {
-            dup2(devnull, STDOUT_FILENO);
-            dup2(devnull, STDERR_FILENO);
-            close(devnull);
-        }
-
-        ray_repl_t* repl = ray_repl_create(poll);
-        if (repl) {
-            ray_repl_run(repl);   /* enters run_piped → hits line 1146 */
-            ray_repl_destroy(repl);
-        }
-        ray_poll_destroy(poll);
-        ray_runtime_destroy(__RUNTIME);
-        exit(0);
+        repl_exec_child("piped-listen");
     }
 
     /* Parent: write ":listen PORT\n" then close write end to signal EOF.
-     * Use an ephemeral port; no real client connects — we just need
-     * n_sels > 0 when stdin EOF fires. */
+     * The port is this test's own (repl_free_port), so the probe below
+     * never reaches another suite's listener; all we need is n_sels > 0
+     * when stdin EOF fires. */
     close(pfd[0]);
     usleep(50 * 1000);  /* let child start up */
-    const char* cmd = ":listen 19876\n";
+    char cmd[32];
+    snprintf(cmd, sizeof cmd, ":listen %u\n", (unsigned)port);
     if (write(pfd[1], cmd, strlen(cmd)) < 0) { /* tolerate error */ }
     close(pfd[1]);  /* EOF triggers fgets null → stdin done */
 
+    /* The kernel accepts once the listener exists, before stdin's EOF; a
+     * handshake is answered only from inside ray_poll_run.  Once it is,
+     * end the loop now instead of at the child's 2 s alarm. */
     int status = 0;
-    for (int i = 0; i < 40; i++) {
+    bool signalled = false;
+    for (int i = 0; i < 400; i++) {
         pid_t r = waitpid(pid, &status, WNOHANG);
         if (r == pid) goto done_piped_poll;
-        usleep(100 * 1000);
+        if (!signalled) {
+            ray_sock_t s = ray_sock_connect("127.0.0.1", port, 100);
+            if (s != RAY_INVALID_SOCK) {
+                struct timeval tv = { 0, 100 * 1000 };
+                setsockopt((int)s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+                const uint8_t hs[2] = { RAY_SERDE_WIRE_VERSION, 0 };
+                uint8_t ans;
+                if (send((int)s, hs, 2, 0) == 2 && recv((int)s, &ans, 1, 0) == 1) {
+                    kill(pid, SIGALRM);
+                    signalled = true;
+                }
+                ray_sock_close(s);
+            }
+        }
+        usleep(10 * 1000);
     }
     kill(pid, SIGKILL);
     waitpid(pid, &status, 0);
@@ -1854,21 +2397,12 @@ static int run_pty_with_env_and_input(const char* input, int use_poll,
 
     if (pid == 0) {
         if (envvar) setenv(envvar, envval, 1);
-        ray_runtime_create(0, NULL);
-        ray_poll_t* poll = use_poll ? ray_poll_create() : NULL;
-        ray_repl_t* repl = ray_repl_create(poll);
-        if (repl) {
-            ray_repl_run(repl);
-            ray_repl_destroy(repl);
-        }
-        if (poll) ray_poll_destroy(poll);
-        ray_runtime_destroy(__RUNTIME);
-        exit(0);
+        repl_exec_child(use_poll ? "poll" : "nopoll");
     }
 
     int flags = fcntl(master_fd, F_GETFL, 0);
     if (flags >= 0) fcntl(master_fd, F_SETFL, flags | O_NONBLOCK);
-    usleep(80 * 1000);
+    pty_wait_first_output(master_fd);
 
     if (input && *input) {
         const char* p   = input;
@@ -1882,14 +2416,16 @@ static int run_pty_with_env_and_input(const char* input, int use_poll,
         }
     }
 
+    /* Up to 5s, draining all the master holds each round: the pivot's
+     * printout is many reads' worth, and a child blocked on a full pty
+     * would otherwise wait 100 ms per 4 KB. */
     int status = 0;
-    for (int i = 0; i < 50; i++) {
+    for (int i = 0; i < 500; i++) {
         char buf[4096];
-        ssize_t n = read(master_fd, buf, sizeof(buf));
-        (void)n;
+        while (read(master_fd, buf, sizeof(buf)) > 0) {}
         pid_t r = waitpid(pid, &status, WNOHANG);
         if (r == pid) goto done_env;
-        usleep(100 * 1000);
+        usleep(10 * 1000);
     }
     kill(pid, SIGKILL);
     waitpid(pid, &status, 0);
@@ -2165,23 +2701,12 @@ static int run_pty_listen_with_poll(const char* input)
     if (pid < 0) return -1;
 
     if (pid == 0) {
-        ray_runtime_create(0, NULL);
-        ray_poll_t* poll = ray_poll_create();
-        /* Wire poll to runtime so h_listen can bind. */
-        if (poll) ray_runtime_set_poll(poll);
-        ray_repl_t* repl = ray_repl_create(poll);
-        if (repl) {
-            ray_repl_run(repl);
-            ray_repl_destroy(repl);
-        }
-        if (poll) ray_poll_destroy(poll);
-        ray_runtime_destroy(__RUNTIME);
-        exit(0);
+        repl_exec_child("poll-rt");
     }
 
     int flags = fcntl(master_fd, F_GETFL, 0);
     if (flags >= 0) fcntl(master_fd, F_SETFL, flags | O_NONBLOCK);
-    usleep(80 * 1000);
+    pty_wait_first_output(master_fd);
 
     if (input && *input) {
         const char* p = input;
@@ -2226,7 +2751,9 @@ static test_result_t test_repl_pty_listen_ok(void) {
 #ifndef RAY_OS_WINDOWS
     /* :listen with valid port + poll attached → h_listen returns
      * ray_i64(id), hitting lines 800-801 in handle_command. */
-    int rc = run_pty_listen_with_poll(":listen 19874\n:q\n");
+    char in[40];
+    snprintf(in, sizeof in, ":listen %u\n:q\n", (unsigned)repl_free_port());
+    int rc = run_pty_listen_with_poll(in);
     TEST_ASSERT_FMT(rc == 0 || rc == -1, "unexpected child exit: %d", rc);
 #endif
     PASS();
@@ -2399,15 +2926,7 @@ static int run_pty_nopoll_master_close(void)
          * line 959 in the no-poll loop. */
         signal(SIGHUP, SIG_IGN);
         pty_child_stderr_off();
-        ray_runtime_create(0, NULL);
-        /* No poll — uses blocking fallback loop. */
-        ray_repl_t* repl = ray_repl_create(NULL);
-        if (repl) {
-            ray_repl_run(repl);
-            ray_repl_destroy(repl);
-        }
-        ray_runtime_destroy(__RUNTIME);
-        exit(0);
+        repl_exec_child("nopoll");
     }
 
     /* Wait for the child to print banner and start blocking on getc. */
@@ -2472,16 +2991,7 @@ static int run_pty_remote_ctrlD(uint16_t server_port)
     if (pid < 0) return -1;
 
     if (pid == 0) {
-        ray_runtime_create(0, NULL);
-        ray_poll_t* poll = ray_poll_create();
-        ray_repl_t* repl = ray_repl_create(poll);
-        if (repl) {
-            ray_repl_run(repl);
-            ray_repl_destroy(repl);
-        }
-        if (poll) ray_poll_destroy(poll);
-        ray_runtime_destroy(__RUNTIME);
-        exit(0);
+        repl_exec_child("poll");
     }
 
     int flags = fcntl(master_fd, F_GETFL, 0);
@@ -2603,16 +3113,7 @@ static int run_pty_remote_master_close(uint16_t server_port)
          * enough for ray_term_getc to see EIO and take the sz<=0 path. */
         signal(SIGHUP, SIG_IGN);
         pty_child_stderr_off();
-        ray_runtime_create(0, NULL);
-        ray_poll_t* poll = ray_poll_create();
-        ray_repl_t* repl = ray_repl_create(poll);
-        if (repl) {
-            ray_repl_run(repl);
-            ray_repl_destroy(repl);
-        }
-        if (poll) ray_poll_destroy(poll);
-        ray_runtime_destroy(__RUNTIME);
-        exit(0);
+        repl_exec_child("poll");
     }
 
     int flags = fcntl(master_fd, F_GETFL, 0);
@@ -2681,14 +3182,15 @@ static test_result_t test_repl_pty_remote_master_close(void) {
     PASS();
 }
 
-/* SIGINT during eval — exercises lines 741-748 in eval_and_print.
- * The test sends a long-running expression (sum of a large til vector),
- * then fires SIGINT after a delay that falls inside the eval window.
- * After the interrupt, the child gets `:q\n` to exit cleanly.
+/* SIGINT during eval — the interrupt branch of eval_and_print.  The test
+ * sends an expression that runs until interrupted, fires SIGINT once the
+ * expression's own output shows it is running, then sends `:q\n`.
  *
- * Separate helper from run_pty_with_input because we need a longer
- * pre-SIGINT delay (400 ms) to reliably land inside ray_eval(). */
+ * Returns the child's exit code, -signum when a signal ended it, -1 when
+ * no pty could be made, or one of the codes below. */
 #ifndef RAY_OS_WINDOWS
+enum { PTY_EVAL_TIMEOUT = -100, PTY_EVAL_NO_MARKER = -101, PTY_EVAL_NO_START = -102 };
+
 static int run_pty_sigint_during_eval(int use_poll)
 {
     int master_fd = -1;
@@ -2696,27 +3198,40 @@ static int run_pty_sigint_during_eval(int use_poll)
     if (pid < 0) return -1;
 
     if (pid == 0) {
-        ray_runtime_create(0, NULL);
-        ray_poll_t* poll = use_poll ? ray_poll_create() : NULL;
-        ray_repl_t* repl = ray_repl_create(poll);
-        if (repl) { ray_repl_run(repl); ray_repl_destroy(repl); }
-        if (poll) ray_poll_destroy(poll);
-        ray_runtime_destroy(__RUNTIME);
-        exit(0);
+        repl_exec_child(use_poll ? "poll" : "nopoll");
     }
 
     int flags = fcntl(master_fd, F_GETFL, 0);
     if (flags >= 0) fcntl(master_fd, F_SETFL, flags | O_NONBLOCK);
 
     /* Synchronise via observable PTY output rather than absolute sleeps.
-     * The eval is wrapped in `(do (println "EVALSTART") <work>)`: the
-     * marker bytes appear on master_fd as soon as the eval is past the
-     * println, which means <work> is now the in-flight expression.  We
-     * then deliver SIGINT, knowing the child is genuinely inside eval
-     * regardless of CPU speed or memory size — no resource-dependent
-     * timing assumption. */
+     * The marker is computed, so the pty's echo of the typed expression
+     * (before the REPL takes the terminal and installs its handler) does
+     * not hold it: seen, it was printed by the eval, which then loops until
+     * the interrupt ends it — no assumption on how long work takes. */
     const char* expr =
-        "(do (println \"EVALSTART\") (sum (til 100000)))\n";
+        "(do (println (concat \"EVAL\" \"START\")) (while true (+ 1 1)))\n";
+
+    /* The REPL puts the terminal in raw mode with TCSAFLUSH before it
+     * prints anything, discarding what was typed before: wait for its
+     * first output, then type. */
+    {
+        bool out = false;
+        for (int waited = 0; waited < 5000 && !out; waited += 10) {
+            char buf[1024];
+            ssize_t n = read(master_fd, buf, sizeof(buf));
+            if (n > 0) out = true;
+            else if (n < 0 && errno != EAGAIN && errno != EINTR) break;
+            else usleep(10 * 1000);
+        }
+        if (!out) {
+            kill(pid, SIGKILL);
+            int s; waitpid(pid, &s, 0);
+            close(master_fd);
+            return PTY_EVAL_NO_START;
+        }
+    }
+
     size_t elen = strlen(expr), etotal = 0;
     while (etotal < elen) {
         ssize_t w = write(master_fd, expr + etotal, elen - etotal);
@@ -2756,22 +3271,19 @@ static int run_pty_sigint_during_eval(int use_poll)
             if (!seen) usleep(10 * 1000);
         }
         if (!seen) {
-            /* Marker never arrived — child not in eval.  Bail cleanly. */
+            /* Marker never arrived — child not in eval. */
             kill(pid, SIGKILL);
             int s; waitpid(pid, &s, 0);
             close(master_fd);
-            return -1;
+            return PTY_EVAL_NO_MARKER;
         }
     }
 
-    /* Eval is in flight (we observed the marker; sum (til 100000) is
-     * either allocating, filling, or summing — all interruptible
-     * sync points downstream of println). */
+    /* Eval is in flight: the loop after the marker runs until interrupted. */
     kill(pid, SIGINT);
 
-    /* Drain whatever follows; let the SIGINT recovery print "^C\n"
-     * and re-prompt before we send :q.  10 short reads with 10ms
-     * apart = up to 100ms — plenty for any healthy machine. */
+    /* Drain what is already there.  The :q typed next waits in the tty
+     * until the REPL, back from the interrupted eval, reads it. */
     { char buf[4096]; for (int i=0;i<10;i++) { ssize_t n=read(master_fd,buf,sizeof(buf)); if(n<=0)break; usleep(10*1000); } }
 
     const char* quit_cmd = ":q\n";
@@ -2790,7 +3302,7 @@ static int run_pty_sigint_during_eval(int use_poll)
         if (r == pid) goto done_sigint_eval;
         usleep(100 * 1000);
     }
-    kill(pid, SIGKILL); waitpid(pid, &status, 0); close(master_fd); return -2;
+    kill(pid, SIGKILL); waitpid(pid, &status, 0); close(master_fd); return PTY_EVAL_TIMEOUT;
 
 done_sigint_eval:
     close(master_fd);
@@ -2800,15 +3312,18 @@ done_sigint_eval:
 }
 #endif
 
-/* SIGINT during eval (poll mode) — exercises lines 741-748.
- * Expected: child handles SIGINT, returns to prompt, accepts :q, exits
- * cleanly (rc=0).  Timeout (rc=-2) is acceptable under heavy CI load.
- * Any other exit code is a real bug worth investigating. */
+/* SIGINT during eval (poll mode).  Expected: child handles SIGINT, returns
+ * to prompt, accepts :q, exits cleanly (rc=0).  A timeout is the eval not
+ * interrupted or the :q lost (a SIGINT served after the bytes typed behind
+ * it clears them). */
 static test_result_t test_repl_pty_sigint_during_eval(void) {
 #ifndef RAY_OS_WINDOWS
     int rc = run_pty_sigint_during_eval(1);
-    TEST_ASSERT_FMT(rc == 0 || rc == -1 || rc == -2,
-                    "unexpected child exit: %d", rc);
+    TEST_ASSERT_FMT(rc != PTY_EVAL_TIMEOUT, "child still running 4 s after :q");
+    TEST_ASSERT_FMT(rc != PTY_EVAL_NO_START, "REPL printed nothing in 5 s");
+    TEST_ASSERT_FMT(rc != PTY_EVAL_NO_MARKER, "eval output never showed the marker");
+    TEST_ASSERT_FMT(rc >= -1, "child ended by signal %d", -rc);
+    TEST_ASSERT_FMT(rc == 0 || rc == -1, "unexpected child exit: %d", rc);
 #endif
     PASS();
 }
@@ -3078,8 +3593,10 @@ static test_result_t test_repl_cli_cores_reject_malformed(void) {
         { "-Q 0abc", "0abc" },
     };
     for (size_t i = 0; i < sizeof bad / sizeof bad[0]; i++) {
-        char command[256], output[512];
-        int status;
+        /* set before the run: a popen that fails leaves both unwritten,
+         * and the failure message below prints them */
+        char command[256], output[512] = "";
+        int status = -1;
         snprintf(command, sizeof command,
                  "./rayforce %s </dev/null 2>&1", bad[i].args);
         int rc = run_cli_capture(command, output, sizeof(output), &status);
@@ -3097,6 +3614,35 @@ static test_result_t test_repl_cli_cores_reject_malformed(void) {
 
 /* ─── Suite definition ───────────────────────────────────────────── */
 
+/* `:h` for update, delete, insert and upsert (#1878): under -U they are
+ * refused only on a named target, so the line says so, and set, refused
+ * whatever its arguments, keeps the plain marker. */
+static test_result_t test_repl_help_restricted_named(void) {
+    ray_repl_t* repl = ray_repl_create(NULL);
+    TEST_ASSERT_NOT_NULL(repl);
+    ray_syscmd_ctx_t ctx = { repl, false };
+    const char* cmds[] = { "h update", "h delete", "h insert", "h upsert", "h set" };
+    char path[256];
+    char buf[8192];
+    int saved = cap_begin(path, sizeof path);
+    for (size_t i = 0; i < sizeof cmds / sizeof cmds[0]; i++) {
+        ray_t* r = ray_syscmd_dispatch(cmds[i], strlen(cmds[i]), &ctx, false);
+        if (r && r != RAY_NULL_OBJ) { if (RAY_IS_ERR(r)) ray_error_free(r); else ray_release(r); }
+    }
+    cap_end(saved, path, buf, sizeof buf);
+    ray_repl_destroy(repl);
+    const char* want[] = {
+        "update: builtin (vary), special form, restricted under -U on a named target\n",
+        "delete: builtin (vary), special form, restricted under -U on a named target\n",
+        "insert: builtin (vary), special form, restricted under -U on a named target\n",
+        "upsert: builtin (vary), special form, restricted under -U on a named target\n",
+        "set: builtin (binary), special form, restricted under -U\n",
+    };
+    for (size_t i = 0; i < sizeof want / sizeof want[0]; i++)
+        TEST_ASSERT_FMT(strstr(buf, want[i]) != NULL, "no \"%s\" in:\n%.1500s", want[i], buf);
+    PASS();
+}
+
 const test_entry_t repl_entries[] = {
 #if defined(__linux__)
     { "repl/cli/cores_are_total",       test_repl_cli_cores_are_total,       NULL,       NULL          },
@@ -3106,16 +3652,25 @@ const test_entry_t repl_entries[] = {
     { "repl/run_file/happy",            test_repl_run_file_happy,            repl_setup, repl_teardown },
     { "repl/run_file/multi_form",       test_repl_run_file_multi_form,       repl_setup, repl_teardown },
     { "repl/run_file/parse_error",      test_repl_run_file_parse_error,      repl_setup, repl_teardown },
+    { "repl/run_file/parse_error_location", test_repl_run_file_parse_error_location, repl_setup, repl_teardown },
+    { "repl/run_file/error_caret_alignment", test_repl_run_file_error_caret_alignment, repl_setup, repl_teardown },
+    { "repl/run_file/parse_error_long_source", test_repl_run_file_parse_error_long_source, repl_setup, repl_teardown },
+    { "repl/parse_error_frame_oom", test_repl_parse_error_frame_oom, repl_setup, repl_teardown },
     { "repl/run_file/eval_error",       test_repl_run_file_eval_error,       repl_setup, repl_teardown },
     { "repl/run_file/raise_prints_value", test_repl_run_file_raise_prints_value, repl_setup, repl_teardown },
     { "repl/run_file/empty",            test_repl_run_file_empty,            repl_setup, repl_teardown },
     { "repl/run_file/comments_only",    test_repl_run_file_comments_only,    repl_setup, repl_teardown },
     { "repl/run_file/nonexistent",      test_repl_run_file_nonexistent,      repl_setup, repl_teardown },
     { "repl/run_file/nonseekable",      test_repl_run_file_nonseekable,      repl_setup, repl_teardown },
+    { "repl/run_file/pipe_script",      test_repl_run_file_pipe_script,      repl_setup, repl_teardown },
     { "repl/run_file/multiline_expr",   test_repl_run_file_multiline_expr,   repl_setup, repl_teardown },
     { "repl/run_file/lazy_result",      test_repl_run_file_lazy_result,      repl_setup, repl_teardown },
     { "repl/run_file/profile_active",   test_repl_run_file_profile_active,   repl_setup, repl_teardown },
     { "repl/run_file/error_trace",      test_repl_run_file_error_with_trace, repl_setup, repl_teardown },
+#ifndef RAY_OS_WINDOWS
+    { "repl/error_line_escaped",        test_repl_error_line_escaped,        repl_setup, repl_teardown },
+    { "repl/report_escaped",            test_repl_report_escaped,            repl_setup, repl_teardown },
+#endif
     { "repl/run/piped/error_trace",     test_repl_run_piped_error_with_trace, repl_setup, repl_teardown },
 
     /* lifecycle */
@@ -3157,6 +3712,8 @@ const test_entry_t repl_entries[] = {
     { "repl/run/piped/timeit_bad_arg",  test_repl_run_piped_timeit_bad_arg,      repl_setup, repl_teardown },
     { "repl/run/piped/help",            test_repl_run_piped_help,                repl_setup, repl_teardown },
     { "repl/run/piped/help_full",       test_repl_run_piped_help_full,           repl_setup, repl_teardown },
+    { "repl/help/name",                 test_repl_help_name,                     repl_setup, repl_teardown },
+    { "repl/inspect/str_vector_opts",   test_repl_inspect_str_vector_opts,       repl_setup, repl_teardown },
     { "repl/run/piped/clear",           test_repl_run_piped_clear,               repl_setup, repl_teardown },
     { "repl/run/piped/listen_no_arg",   test_repl_run_piped_listen_no_arg,       repl_setup, repl_teardown },
     { "repl/run/piped/listen_bad_port", test_repl_run_piped_listen_bad_port,     repl_setup, repl_teardown },
@@ -3188,6 +3745,7 @@ const test_entry_t repl_entries[] = {
 
     /* PTY-driven interactive (run_interactive) coverage */
     { "repl/pty/quit",                       test_repl_pty_quit,                       repl_setup, repl_teardown },
+    { "repl/pty/type_ahead",                 test_repl_pty_type_ahead,                 repl_setup, repl_teardown },
     { "repl/pty/backslash_exit",             test_repl_pty_backslash_exit,             repl_setup, repl_teardown },
     { "repl/pty/eval_then_quit",             test_repl_pty_eval_then_quit,             repl_setup, repl_teardown },
     { "repl/pty/ctrl_d",                     test_repl_pty_ctrl_d,                     repl_setup, repl_teardown },
@@ -3222,6 +3780,7 @@ const test_entry_t repl_entries[] = {
     { "repl/pty/sigint_during_eval",        test_repl_pty_sigint_during_eval,        repl_setup, repl_teardown },
     { "repl/pty/ctrl_c_during_lazy_materialize", test_repl_pty_ctrl_c_during_lazy_materialize, repl_setup, repl_teardown },
     { "repl/run/piped/with_poll_listen",    test_repl_run_piped_with_poll_listen,    repl_setup, repl_teardown },
+    { "repl/help_restricted_named",          test_repl_help_restricted_named,          repl_setup, repl_teardown },
 
     { NULL, NULL, NULL, NULL },
 };

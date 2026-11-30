@@ -38,14 +38,34 @@ The `as` function performs explicit type conversion. It takes a type symbol and 
 | `'time` | Time | Milliseconds since midnight |
 | `'timestamp` | Timestamp | Nanoseconds since 2000-01-01T00:00:00 |
 | `'timespan` | Duration | Signed count of nanoseconds |
+| `'LIST` | Generic list | Boxes a typed vector into a `LIST` of atoms (see [Vector casts](#as-function)) |
 | `'guid` | GUID | 16-byte unique identifier |
 
 F32 literals use a trailing lowercase `e`: `42e`, `1.5e`, or `-1.5e`.
 Scientific notation keeps its exponent: `1e3` is F64, while `1e3e` is F32.
-F32 vectors require a suffix on each non-null element: `[1e 2e 0Ne]`.
+An F32 vector is written with a suffix on each element, `[1e 2e 0Ne]`, or
+with one final suffix that types the whole literal, `[1 2.5 0N 3e]`; `h` and
+`i` work the same way for I16 and I32 (`[1 2 3h]`). See
+[Typed vector literals](../language/syntax.md#typed-vector-literals).
 Finite values beyond the F32 range saturate just as casts do. F32 values
 print with the suffix so parsing the output preserves the element type;
 the configured display precision still controls decimal rounding.
+
+F64 and F32 values have a null sentinel but no positive or negative infinity
+value; an infinity arriving through `de`, IPC or the Parquet reader is read as
+the null, and only a splayed or parted column (a LIST column's float cells
+included) written by an older build can still hold one (see
+[Float infinity compatibility](../storage/index.md#float-infinity-compatibility)).
+Non-finite arithmetic results are returned as null (`0Nf`, `0Ne`), so an
+overflowed result is treated as missing by null-aware operations such as `fill`
+and aggregates, except where a vector kernel does not flag the null it produces:
+`(sums [1e308 1e308])` ends in a null that `fill` replaces but `nil?` does not
+report, and `avg` and `sum` of it return `0Nf` instead of skipping it (see the
+exception in [Floats](../language/syntax.md#floats)).
+This differs from systems that retain IEEE infinities as values. An overflowing
+F32 result is null just as an F64 one is: `(* 1e38e 10e)` is `0Ne`, and `nil?`
+is true for it. Only an explicit `as 'F32` cast or an F32 literal saturates at
+the F32 limits.
 
 Casting F32 to STR instead produces plain numeric text without the literal
 suffix (for example, `(as 'STR 1.5e)` returns `"1.5"`). It uses nine
@@ -99,12 +119,54 @@ significant digits so casting the string back to F32 preserves the value.
 (as 'timestamp "2024-01-15T12:30:00.000")  ; 2024.01.15D12:30:00.000000000
 ```
 
-**Vector casts:** `as` maps element-wise over vectors.
+**Vector casts:** for the numeric, string and temporal targets, `as` maps
+element-wise over vectors.
 
-Casting to `STR` produces a flat string vector from a vector or a LIST of
-atoms. Each outer element must convert to one string atom. A nested vector or
-LIST cell is rejected with a `type` error; this cast does not implicitly format
-or flatten a whole inner collection into a string cell.
+`'LIST` is the exception: it is not element-wise. It boxes the whole vector into
+a `LIST` of atoms, null cells staying typed null atoms. A `LIST` is returned
+unchanged, and an atom, a dict or a table is a `type` error
+(`as: cannot cast i64 to list`, `as: cannot cast DICT to list`,
+`as: cannot cast TABLE to list`).
+
+```lisp
+(as 'LIST [1 2])      ; (1 2), a LIST of two i64 atoms
+(as 'LIST 1)          ; type error: as: cannot cast i64 to list
+```
+
+In a query `as 'LIST` is a container cast: it reads the whole column, as the
+eager cast does, on every route. Element-wise builtins work row by row in a
+query; a cast to `LIST` boxes the column instead. With
+`T: (table [k v] (list [1 1 2] [10 20 30]))`:
+
+| Query | Evaluation | Result |
+|---|---|---|
+| `(select {r: (as 'LIST v) from: T})` | whole column | `r` is a `LIST` column of i64 atoms, `(as 'LIST v)` |
+| `(select {r: (as 'LIST v) from: T where: (> v 15)})` | whole column of the kept rows | `r` holds the atoms `20` and `30` |
+| `(select {r: (as 'LIST v) from: T by: k})` | per group | one `LIST` per group, holding that group's boxed cells |
+| `(update {w: (as 'LIST v) from: T})` | whole column | `w` is a `LIST` column of i64 atoms |
+| `(update {w: (as 'LIST v) from: T where: (> v 15)})` | whole column | `type` error `update: a new column under where: must be a typed vector, got LIST` |
+
+Casting a LIST to a typed vector (any target, `STR` included) reads one value
+per cell. An atom cell is cast as an atom. A cell that is itself a vector or a
+LIST is read as follows:
+
+- a one-element cell is its element, null when the inner vector marks it null
+  (`(as 'I64 (list [1] [2]))` is `[1 2]`);
+- an empty cell is the target type's null (`(as 'I64 (list [1] ()))` is
+  `[1 0Nl]`). `BOOL` and `U8` have no null, so for them it is `false` and
+  `0x00`. An empty cell is not checked against the target, so
+  `(as 'I64 (list (guid 0)))` is `[0Nl]`;
+- a longer cell is a `type` error. The cast does not format or flatten a
+  whole inner collection into one cell.
+
+Casting to `STR` produces a flat string vector by the same rule:
+`(as 'STR (list [1] 'a))` is `["1" "a"]`.
+
+A cast of a LIST column in a query is this cast of the whole column, on
+every route: a select projection, under `where:` (of the rows it keeps),
+`update` and `by:`. With `T: (table [c] (list (list [1] () 3)))`,
+`(select {r: (as 'F64 c) from: T})` gives `r` `[1.0 0Nf 3.0]`, as
+`(as 'F64 (at T 'c))` does.
 
 ```lisp
 ; Cast an integer vector to float
@@ -149,9 +211,14 @@ Rayfall performs automatic type promotion in certain contexts. These coercions h
 
 !!! note "Coercion rules"
 
-    - **i64 + f64 → f64:** Arithmetic between integers and floats promotes to float.
-    - **bool → i64:** Booleans coerce to 1/0 in arithmetic contexts.
-    - **i64 → bool:** In boolean contexts (if, cond), 0 is false, non-zero is true.
+    - **One promotion table:** `+ - * div %` and the two-argument `min` and `max` take their result type from the operand types alone, the same for atoms, vectors and `select` / `update` columns (with or without `where:` and `by:`), and the same with the operands swapped. The full table for every pair is in [Result types](../language/math.md#result-types). Among the integers, **b8 < u8 < i16 < i32 < i64** and the wider type wins: `(+ 2h 3i)` is i32, `(+ true 0xff)` is u8. Any float operand gives f64, except that two f32 operands keep f32: `(+ 1 2.0)` is f64, and so is `(+ (as 'F32 [1 2]) 1)`, an f32 beside an i64.
+    - **Same width keeps the width:** two operands of one integer type give that type, and the result wraps there as i64 does: `(+ 0xff 0x01)` is `0x00`, `(* 300h 300h)` is `24464`, `(* 50000i 50000i)` is `-1794967296`. Cast an operand first (`(* (as 'I64 x) x)`) to compute wider. A query computes the same values: `(select {r: (* x x) from: t})` over an i16 column is an i16 column. For i16, i32 and i64, the minimum value is the null sentinel, so a result that wraps exactly onto it is that null: `(+ 32767h 1h)` is `0Nh`. Vector and indexed reads agree even when neither input contains a null: `(nil? (+ [2147483647i 5i] [1i 0i]))` is `[true false]`. `fill` and aggregates treat the generated null as missing. Cast to a wider type first when a result can reach the minimum. A query also narrows a chain of i16 or i32 `+`, `-` and `*` after every step, so a step that wraps onto the minimum gives the null; when the columns carry bounds that prove no step can wrap or reach the minimum (a chunk zone from a CSV or Parquet import or a splayed load, `.idx.zone`, sorted order, or compressed-column statistics), it computes the chain in i64 and narrows once, with the same answers. An explicit `as` follows the same rule (see [Null Semantics in Casting](#null-semantics)).
+    - **f32 op f32 → f32:** `+ - * div % min max` over two f32 values (vectors or atoms) keep f32; `/` answers f64. Mixing f32 with any other type, integer of any width or f64, widens to f64. f32 does not outrank i64: it ranks only against itself. So `(update {f: (+ f 1) from: t})` over an f32 column is a `type` error (the f64 result does not fit back into the f32 column); write `(+ f 1e)` or cast with `as 'F32`. An f32 result of these operators that overflows the f32 range is null, for atoms as for vectors; only a cast with `as 'F32` or an f32 literal saturates (see above).
+    - **b8 with b8:** `+ - * div %` of two booleans give i64 (`(+ true true)` is `2`); `min` and `max` of two booleans give b8.
+    - **f32 selection keeps f32:** `min`, `max`, `first`, `last` (also as `select` or `by:` columns), the scans `mins`, `maxs`, `mmin`, `mmax`, and `fill` return f32 for an f32 vector. `sum`, `avg`, `med`, `var`, and `dev` widen to f64.
+    - **Query `if` arms:** in a `select` or `update`, the two arms of an `if` give one column. Numeric arms take the promotion table; two arms of one temporal type keep it, and a temporal arm beside a null literal keeps its own type. Two different temporal types (DATE, TIME, TIMESTAMP, TIMESPAN) have no common type: `(if c d ts)` raises `type` rather than mixing day and nanosecond counts. Neither has a temporal arm beside a numeric one: `(if c d i)` raises `type` rather than putting the date's day count among the integers. Convert one arm with `as` first, for example `(if c (as 'I64 d) i)` for the raw count.
+    - **bool → 1/0:** Booleans count as 1/0 in arithmetic contexts.
+    - **i64 → bool:** In boolean contexts (if, and, or), 0 is false, non-zero is true.
     - **Narrower → wider:** Comparisons across numeric types promote the narrower operand.
     - **No string coercion:** Strings never implicitly convert to numbers. Use `as` explicitly.
 
@@ -160,8 +227,30 @@ Rayfall performs automatic type promotion in certain contexts. These coercions h
 (+ 1 2.0)               ; 3.0
 (* 3 1.5)               ; 4.5
 
+; f32 stays f32 against f32, widens against anything else
+(type (+ (as 'F32 [1.5 2.5]) (as 'F32 [1.0 1.0])))  ; 'F32
+(type (+ (as 'F32 [1.5 2.5]) 1))                    ; 'F64
+(type (min (as 'F32 2.5) 1))                        ; 'f64
+(* 3e38e 3e38e)                                     ; 0Ne
+(type (min (as 'F32 [1.5 2.5])))                    ; 'f32
+(type (sum (as 'F32 [1.5 2.5])))                    ; 'f64
+(mins (as 'F32 [2.5 -3.5 0Nf 1.25]))                ; [2.5e -3.5e -3.5e -3.5e]
+(fill 0.0 (as 'F32 [2.5 0Nf]))                      ; [2.5e 0.0e]
+(fill 3 [0Nf 1.5])                                  ; [3.0 1.5]: fill keeps the vector's type
+
+; The wider type wins, whichever side it is on
+(type (+ [1h 2h] [3i 4i]))  ; 'I32
+(type (+ [3i 4i] [1h 2h]))  ; 'I32
+(type (div 7i 2h))          ; 'i32
+(div 7.5 2.0)               ; 3.0
+
+; Same width keeps the width and wraps
+(+ 0xff 0x01)            ; 0x00
+(* 300h 300h)            ; 24464
+
 ; Boolean in arithmetic
 (+ 10 true)              ; 11
+(+ true true)            ; 2
 (sum [true false true])   ; 2
 
 ; Boolean context
@@ -218,6 +307,24 @@ as `false`. Invalid numeric string parses raise a domain error.
 (nil? (as 'U8 0Nl))      ; false
 ```
 
+A cast to I16, I32, DATE or TIME whose result is the target's minimum value
+gives that type's null, for an atom as for a vector, a list or a query column:
+the minimum is the null sentinel, never a value. This includes an integer that
+wraps onto the minimum when it is narrowed: `(as 'I16 [32768])` is `[0Nh]`.
+`nil?` reports the cell, and `fill`, `find`, `sum`, `min`, `avg` and sorting
+treat it as missing, as they treat any null. A float source does not wrap: it
+clamps to the minimum plus one. A string that parses to the minimum raises
+`domain`. Cast to a wider type when the minimum is meant as a value.
+
+```lisp
+(as 'I16 [-32768 1])                 ; [0Nh 1]
+(nil? (as 'I32 [-2147483648 1]))     ; [true false]
+(as 'I16 [32768 5])                  ; [0Nh 5]
+(sum (as 'I32 [-2147483648 0 2147483647]))  ; 2147483647
+(as 'I16 [-32768.0 -40000.0])        ; [-32767 -32767]
+(as 'I64 [-2147483648 1])            ; [-2147483648 1]
+```
+
 ```text
 ; Casting a typed null produces a typed null
 (as 'f64 0Ni)           ; 0Nf  (null i32 → null f64)
@@ -247,7 +354,8 @@ as `false`. Invalid numeric string parses raise a domain error.
     `SYM` has no `0N` literal (`0Ns` does not parse): its null is the empty
     symbol, written `'`. `(nil? ')` is `true`, and it prints as `'`, so a
     printed vector such as `[a ' b]` reads back as the same value. `STR`'s null
-    is the empty string `""`.
+    is the empty string `""`, so a query's `first` and `last` skip `""` cells
+    as they skip `0Nl` (see [Nulls in a query](../language/math.md#first-last-nulls)).
 
     Use `nil?` to test for null values: `(nil? 0Ni)` returns `true`.
 
@@ -304,14 +412,26 @@ Rayforce represents calendar points and clock times with DATE, TIME, and TIMESTA
 
 `date` and `time` are 32-bit counts (of days and of milliseconds). A `time`
 is not limited to one day: `48:00:00.000` and negative values are valid, up to
-about ±596 hours. A result past the 32-bit range keeps its low 32 bits, the
-same for an atom and for a vector cell, so `(* 25 24:00:00.000)` is
-`-593:02:47.296`.
+about ±596 hours. A result of integer arithmetic past the 32-bit range keeps
+its low 32 bits, the same for an atom and for a vector cell, so
+`(* 25 24:00:00.000)` is `-593:02:47.296`; a `time` moved by a TIMESPAN past
+that range is null instead.
 
-Subtracting two timestamps returns TIMESPAN. Cast the difference with
-`as 'I64` when an integer nanosecond count is needed. A duration may be
-added to a timestamp, scaled by an integer, or used as an `xbar` width.
-See [Timespan](timespan.md) for operator result types and migration details.
+A `time` and a `timestamp` are points: subtracting two timestamps, or two
+times, returns TIMESPAN, and adding a duration to either returns the same
+point type (`(+ 20:30:00.000 0D09:30:00)` is `30:00:00.000`; a time does not
+wrap at 24 hours, and a result past its 32-bit range is null). Two points do
+not add: `time + time`, like `timestamp + timestamp` and `date + date`, is a
+type error. Adding or subtracting an integer still counts the type's own unit
+(milliseconds for a `time`). Cast a difference with `as 'I64` when an integer
+nanosecond count is needed. A duration may also be scaled by an integer, or
+used as an `xbar` width for a timestamp or a time (`(xbar 10:37:00.000
+0D00:15:00)` is `10:30:00.000`). A time has no quotient by a duration: `div`
+and `/` of a time by a TIMESPAN are type errors. See [Timespan](timespan.md) for operator result
+types and migration details.
+
+Subtracting two dates returns an I32 count of days, so a date plus the
+difference of two dates is a date again (`d0 + (d - d0)` is `d`).
 
 **Date arithmetic:**
 
@@ -320,11 +440,26 @@ See [Timespan](timespan.md) for operator result types and migration details.
 (+ 2024.01.15 1)        ; 2024.01.16
 (+ 2024.01.15 30)       ; 2024.02.14
 
-; Subtract dates to get days between
+; Subtract dates to get days between (an i32 day count)
 (- 2024.01.15 2024.01.01)  ; 14
 
 ; Create a date range
 (+ 2024.01.01 (til 7))   ; [2024.01.01 2024.01.02 ... 2024.01.07]
+```
+
+**Time arithmetic:**
+
+```lisp
+; The difference of two times is a duration
+(- 10:30:00.000 09:30:00.000)      ; 0D01:00:00.000000000
+
+; A time moved by a duration is a time, past 24 h if need be
+(+ 20:30:00.000 0D09:30:00)        ; 30:00:00.000
+
+; Integers count milliseconds
+(+ 10:30:00.000 1500)              ; 10:30:01.500
+
+(+ 20:30:00.000 09:30:00.000)      ; error: type
 ```
 
 **Casting between temporal types:**
@@ -332,6 +467,9 @@ See [Timespan](timespan.md) for operator result types and migration details.
 ```lisp
 ; Date to timestamp (midnight)
 (as 'timestamp 2024.01.15)  ; 2024.01.15D00:00:00.000000000
+(as 'timestamp 0Nd)         ; 0Np: a null date is a null timestamp
+; a date outside the timestamp range (about 1708 to 2292) saturates to the
+; largest or smallest timestamp
 
 ; Timestamp to date (strips time) — note the `D` separator in the literal
 (as 'date 2024.01.15D12:30:00.000)  ; 2024.01.15

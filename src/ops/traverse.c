@@ -22,6 +22,8 @@
  */
 
 #include "ops/internal.h"
+#include "ops/rand.h"     /* the engine's random stream: random walk */
+#include "core/numparse.h"   /* ray_snprintf_c */
 
 /* ============================================================================
  * Graph execution functions
@@ -92,10 +94,10 @@ static ray_t* exec_expand_factorized(ray_rel_t* rel, uint8_t direction, ray_t* s
         return ray_error("oom", NULL);
     }
     ray_t* tmp = ray_table_add_col(result, src_sym, out_src);
-    if (!tmp || RAY_IS_ERR(tmp)) { ray_release(out_src); ray_release(out_cnt); ray_release(result); return ray_error("oom", NULL); }
+    if (!tmp || RAY_IS_ERR(tmp)) { ray_release(out_src); ray_release(out_cnt); return tmp ? tmp : ray_error("oom", NULL); }
     result = tmp;
     tmp = ray_table_add_col(result, cnt_sym, out_cnt);
-    if (!tmp || RAY_IS_ERR(tmp)) { ray_release(out_src); ray_release(out_cnt); ray_release(result); return ray_error("oom", NULL); }
+    if (!tmp || RAY_IS_ERR(tmp)) { ray_release(out_src); ray_release(out_cnt); return tmp ? tmp : ray_error("oom", NULL); }
     result = tmp;
     ray_release(out_src); ray_release(out_cnt);
     return result;
@@ -105,10 +107,10 @@ static ray_t* exec_expand_factorized(ray_rel_t* rel, uint8_t direction, ray_t* s
  * Count-then-fill pattern (same as exec_join). */
 ray_t* exec_expand(ray_graph_t* g, ray_op_t* op, ray_t* src_vec) {
     ray_op_ext_t* ext = find_ext(g, op->id);
-    if (!ext) return ray_error("nyi", NULL);
+    if (!ext) return ray_error("nyi", "expand: the plan node has no graph extension");
 
     ray_rel_t* rel = (ray_rel_t*)ext->graph.rel;
-    if (!rel) return ray_error("schema", NULL);
+    if (!rel) return ray_error("schema", "expand: no graph is bound to the plan node");
 
     /* Factorized mode: emit pre-aggregated degree counts */
     if (ext->graph.factorized)
@@ -205,10 +207,10 @@ ray_t* exec_expand(ray_graph_t* g, ray_op_t* op, ray_t* src_vec) {
             return ray_error("oom", NULL); \
         } \
         ray_t* _tmp = ray_table_add_col(result, src_sym, d_src); \
-        if (!_tmp || RAY_IS_ERR(_tmp)) { ray_release(d_src); ray_release(d_dst); ray_release(result); return ray_error("oom", NULL); } \
+        if (!_tmp || RAY_IS_ERR(_tmp)) { ray_release(d_src); ray_release(d_dst); return _tmp ? _tmp : ray_error("oom", NULL); } \
         result = _tmp; \
         _tmp = ray_table_add_col(result, dst_sym, d_dst); \
-        if (!_tmp || RAY_IS_ERR(_tmp)) { ray_release(d_src); ray_release(d_dst); ray_release(result); return ray_error("oom", NULL); } \
+        if (!_tmp || RAY_IS_ERR(_tmp)) { ray_release(d_src); ray_release(d_dst); return _tmp ? _tmp : ray_error("oom", NULL); } \
         result = _tmp; \
         ray_release(d_src); ray_release(d_dst); \
         return result; \
@@ -288,10 +290,10 @@ ray_t* exec_expand(ray_graph_t* g, ray_op_t* op, ray_t* src_vec) {
             return ray_error("oom", NULL);
         }
         ray_t* tmp = ray_table_add_col(result, src_sym, d_src);
-        if (!tmp || RAY_IS_ERR(tmp)) { ray_release(d_src); ray_release(d_dst); ray_release(result); return ray_error("oom", NULL); }
+        if (!tmp || RAY_IS_ERR(tmp)) { ray_release(d_src); ray_release(d_dst); return tmp ? tmp : ray_error("oom", NULL); }
         result = tmp;
         tmp = ray_table_add_col(result, dst_sym, d_dst);
-        if (!tmp || RAY_IS_ERR(tmp)) { ray_release(d_src); ray_release(d_dst); ray_release(result); return ray_error("oom", NULL); }
+        if (!tmp || RAY_IS_ERR(tmp)) { ray_release(d_src); ray_release(d_dst); return tmp ? tmp : ray_error("oom", NULL); }
         result = tmp;
         ray_release(d_src); ray_release(d_dst);
         return result;
@@ -302,10 +304,10 @@ ray_t* exec_expand(ray_graph_t* g, ray_op_t* op, ray_t* src_vec) {
 /* exec_var_expand: iterative BFS with depth limit and cycle detection */
 ray_t* exec_var_expand(ray_graph_t* g, ray_op_t* op, ray_t* start_vec) {
     ray_op_ext_t* ext = find_ext(g, op->id);
-    if (!ext) return ray_error("nyi", NULL);
+    if (!ext) return ray_error("nyi", "var-expand: the plan node has no graph extension");
 
     ray_rel_t* rel = (ray_rel_t*)ext->graph.rel;
-    if (!rel) return ray_error("schema", NULL);
+    if (!rel) return ray_error("schema", "var-expand: no graph is bound to the plan node");
 
     uint8_t direction = ext->graph.direction;
     uint8_t min_depth = ext->graph.min_depth;
@@ -456,9 +458,10 @@ cleanup:;
 
     if (!v_start || RAY_IS_ERR(v_start) || !v_end || RAY_IS_ERR(v_end) ||
         !v_depth || RAY_IS_ERR(v_depth)) {
-        if (v_start && !RAY_IS_ERR(v_start)) ray_release(v_start);
-        if (v_end && !RAY_IS_ERR(v_end)) ray_release(v_end);
-        if (v_depth && !RAY_IS_ERR(v_depth)) ray_release(v_depth);
+        /* each is owned here: a vector released, a failed one's error freed */
+        if (v_start && RAY_IS_ERR(v_start)) ray_error_free(v_start); else ray_release(v_start);
+        if (v_end && RAY_IS_ERR(v_end)) ray_error_free(v_end); else ray_release(v_end);
+        if (v_depth && RAY_IS_ERR(v_depth)) ray_error_free(v_depth); else ray_release(v_depth);
         return ray_error("oom", NULL);
     }
 
@@ -472,13 +475,13 @@ cleanup:;
         return ray_error("oom", NULL);
     }
     ray_t* tmp = ray_table_add_col(result, start_sym, v_start);
-    if (!tmp || RAY_IS_ERR(tmp)) { ray_release(v_start); ray_release(v_end); ray_release(v_depth); ray_release(result); return ray_error("oom", NULL); }
+    if (!tmp || RAY_IS_ERR(tmp)) { ray_release(v_start); ray_release(v_end); ray_release(v_depth); return tmp ? tmp : ray_error("oom", NULL); }
     result = tmp;
     tmp = ray_table_add_col(result, end_sym, v_end);
-    if (!tmp || RAY_IS_ERR(tmp)) { ray_release(v_start); ray_release(v_end); ray_release(v_depth); ray_release(result); return ray_error("oom", NULL); }
+    if (!tmp || RAY_IS_ERR(tmp)) { ray_release(v_start); ray_release(v_end); ray_release(v_depth); return tmp ? tmp : ray_error("oom", NULL); }
     result = tmp;
     tmp = ray_table_add_col(result, depth_sym, v_depth);
-    if (!tmp || RAY_IS_ERR(tmp)) { ray_release(v_start); ray_release(v_end); ray_release(v_depth); ray_release(result); return ray_error("oom", NULL); }
+    if (!tmp || RAY_IS_ERR(tmp)) { ray_release(v_start); ray_release(v_end); ray_release(v_depth); return tmp ? tmp : ray_error("oom", NULL); }
     result = tmp;
     ray_release(v_start); ray_release(v_end); ray_release(v_depth);
     return result;
@@ -488,10 +491,10 @@ cleanup:;
 ray_t* exec_shortest_path(ray_graph_t* g, ray_op_t* op,
                                  ray_t* src_val, ray_t* dst_val) {
     ray_op_ext_t* ext = find_ext(g, op->id);
-    if (!ext) return ray_error("nyi", NULL);
+    if (!ext) return ray_error("nyi", "shortest path: the plan node has no graph extension");
 
     ray_rel_t* rel = (ray_rel_t*)ext->graph.rel;
-    if (!rel) return ray_error("schema", NULL);
+    if (!rel) return ray_error("schema", "shortest path: no graph is bound to the plan node");
     uint8_t direction = ext->graph.direction;
     ray_csr_t* csr = (direction == 1) ? &rel->rev : &rel->fwd;
     ray_csr_t* csr_rev = &rel->rev;
@@ -527,17 +530,18 @@ ray_t* exec_shortest_path(ray_graph_t* g, ray_op_t* op,
         int64_t zero = 0;
         ray_t* v_depth = ray_vec_from_raw(RAY_I64, &zero, 1);
         if (!v_node || RAY_IS_ERR(v_node) || !v_depth || RAY_IS_ERR(v_depth)) {
-            if (v_node && !RAY_IS_ERR(v_node)) ray_release(v_node);
-            if (v_depth && !RAY_IS_ERR(v_depth)) ray_release(v_depth);
+            /* each is owned here: a vector released, a failed one's error freed */
+            if (v_node && RAY_IS_ERR(v_node)) ray_error_free(v_node); else ray_release(v_node);
+            if (v_depth && RAY_IS_ERR(v_depth)) ray_error_free(v_depth); else ray_release(v_depth);
             return ray_error("oom", NULL);
         }
         ray_t* result = ray_table_new(2);
         if (!result || RAY_IS_ERR(result)) { ray_release(v_node); ray_release(v_depth); return ray_error("oom", NULL); }
         ray_t* tmp = ray_table_add_col(result, sym_intern_safe("_node", 5), v_node);
-        if (!tmp || RAY_IS_ERR(tmp)) { ray_release(v_node); ray_release(v_depth); ray_release(result); return ray_error("oom", NULL); }
+        if (!tmp || RAY_IS_ERR(tmp)) { ray_release(v_node); ray_release(v_depth); return tmp ? tmp : ray_error("oom", NULL); }
         result = tmp;
         tmp = ray_table_add_col(result, sym_intern_safe("_depth", 6), v_depth);
-        if (!tmp || RAY_IS_ERR(tmp)) { ray_release(v_node); ray_release(v_depth); ray_release(result); return ray_error("oom", NULL); }
+        if (!tmp || RAY_IS_ERR(tmp)) { ray_release(v_node); ray_release(v_depth); return tmp ? tmp : ray_error("oom", NULL); }
         result = tmp;
         ray_release(v_node); ray_release(v_depth);
         return result;
@@ -634,8 +638,9 @@ bfs_done:
     ray_t* v_node = ray_vec_from_raw(RAY_I64, path_buf, path_len);
     ray_t* v_depth = ray_vec_new(RAY_I64, path_len);
     if (!v_node || RAY_IS_ERR(v_node) || !v_depth || RAY_IS_ERR(v_depth)) {
-        if (v_node && !RAY_IS_ERR(v_node)) ray_release(v_node);
-        if (v_depth && !RAY_IS_ERR(v_depth)) ray_release(v_depth);
+        /* each is owned here: a vector released, a failed one's error freed */
+        if (v_node && RAY_IS_ERR(v_node)) ray_error_free(v_node); else ray_release(v_node);
+        if (v_depth && RAY_IS_ERR(v_depth)) ray_error_free(v_depth); else ray_release(v_depth);
         return ray_error("oom", NULL);
     }
     v_depth->len = path_len;
@@ -647,10 +652,10 @@ bfs_done:
     ray_t* result = ray_table_new(2);
     if (!result || RAY_IS_ERR(result)) { ray_release(v_node); ray_release(v_depth); return ray_error("oom", NULL); }
     ray_t* tmp = ray_table_add_col(result, node_sym, v_node);
-    if (!tmp || RAY_IS_ERR(tmp)) { ray_release(v_node); ray_release(v_depth); ray_release(result); return ray_error("oom", NULL); }
+    if (!tmp || RAY_IS_ERR(tmp)) { ray_release(v_node); ray_release(v_depth); return tmp ? tmp : ray_error("oom", NULL); }
     result = tmp;
     tmp = ray_table_add_col(result, depth_sym, v_depth);
-    if (!tmp || RAY_IS_ERR(tmp)) { ray_release(v_node); ray_release(v_depth); ray_release(result); return ray_error("oom", NULL); }
+    if (!tmp || RAY_IS_ERR(tmp)) { ray_release(v_node); ray_release(v_depth); return tmp ? tmp : ray_error("oom", NULL); }
     result = tmp;
     ray_release(v_node); ray_release(v_depth);
     return result;
@@ -665,10 +670,10 @@ bfs_done:
  * -------------------------------------------------------------------------- */
 ray_t* exec_pagerank(ray_graph_t* g, ray_op_t* op) {
     ray_op_ext_t* ext = find_ext(g, op->id);
-    if (!ext) return ray_error("nyi", NULL);
+    if (!ext) return ray_error("nyi", "pagerank: the plan node has no graph extension");
 
     ray_rel_t* rel = (ray_rel_t*)ext->graph.rel;
-    if (!rel) return ray_error("schema", NULL);
+    if (!rel) return ray_error("schema", "pagerank: no graph is bound to the plan node");
 
     int64_t n       = rel->fwd.n_nodes;
     uint16_t iters  = ext->graph.max_iter;
@@ -771,10 +776,10 @@ ray_t* exec_pagerank(ray_graph_t* g, ray_op_t* op) {
  * -------------------------------------------------------------------------- */
 ray_t* exec_connected_comp(ray_graph_t* g, ray_op_t* op) {
     ray_op_ext_t* ext = find_ext(g, op->id);
-    if (!ext) return ray_error("nyi", NULL);
+    if (!ext) return ray_error("nyi", "connected components: the plan node has no graph extension");
 
     ray_rel_t* rel = (ray_rel_t*)ext->graph.rel;
-    if (!rel) return ray_error("schema", NULL);
+    if (!rel) return ray_error("schema", "connected components: no graph is bound to the plan node");
 
     int64_t n = rel->fwd.n_nodes;
     if (n <= 0) return ray_error("length", "graph.connected: graph must have at least one node, got %lld", (long long)n);
@@ -959,11 +964,11 @@ static double dijkstra_masked(
 ray_t* exec_dijkstra(ray_graph_t* g, ray_op_t* op,
                              ray_t* src_val, ray_t* dst_val) {
     ray_op_ext_t* ext = find_ext(g, op->id);
-    if (!ext) return ray_error("nyi", NULL);
+    if (!ext) return ray_error("nyi", "dijkstra: the plan node has no graph extension");
 
     ray_rel_t* rel = (ray_rel_t*)ext->graph.rel;
-    if (!rel) return ray_error("schema", NULL);
-    if (!rel->fwd.props) return ray_error("schema", NULL); /* need edge properties */
+    if (!rel) return ray_error("schema", "dijkstra: no graph is bound to the plan node");
+    if (!rel->fwd.props) return ray_error("schema", "dijkstra: the graph has no edge properties; build it with a weight column"); /* need edge properties */
 
     int64_t n = rel->fwd.n_nodes;
     int64_t m = rel->fwd.n_edges;
@@ -979,14 +984,17 @@ ray_t* exec_dijkstra(ray_graph_t* g, ray_op_t* op,
     ray_t* props = rel->fwd.props;
     ray_t* weight_vec = ray_table_col(props, weight_sym);
     if (weight_vec && RAY_IS_ERR(weight_vec)) return weight_vec;
-    if (!weight_vec) return ray_error("schema", NULL);
-    if (weight_vec->type != RAY_F64) return ray_error("schema", NULL);
+    if (!weight_vec) return ray_error("schema", "dijkstra: the edge properties have no weight column");
+    if (weight_vec->type != RAY_F64) return ray_error("schema", "dijkstra: the weight column must be F64");
     double* weights = (double*)ray_data(weight_vec);
 
     /* Dijkstra requires non-negative edge weights */
     for (int64_t i = 0; i < m; i++) {
-        if (weights[i] < 0.0)
-            return ray_error("domain", "graph.dijkstra: edge weights must be non-negative, got %g at edge %lld", weights[i], (long long)i);
+        if (weights[i] < 0.0) {
+            char t[32];
+            ray_snprintf_c(t, sizeof t, "%g", weights[i]);
+            return ray_error("domain", "graph.dijkstra: edge weights must be non-negative, got %s at edge %lld", t, (long long)i);
+        }
     }
 
     /* Allocate working arrays.
@@ -1106,14 +1114,14 @@ ray_t* exec_dijkstra(ray_graph_t* g, ray_op_t* op,
 /* exec_wco_join: Worst-Case Optimal Join via general Leapfrog Triejoin */
 ray_t* exec_wco_join(ray_graph_t* g, ray_op_t* op) {
     ray_op_ext_t* ext = find_ext(g, op->id);
-    if (!ext) return ray_error("nyi", NULL);
+    if (!ext) return ray_error("nyi", "wco join: the plan node has no graph extension");
 
     ray_rel_t** rels = (ray_rel_t**)ext->wco.rels;
     uint8_t n_rels = ext->wco.n_rels;
     uint8_t n_vars = ext->wco.n_vars;
 
-    if (!rels || n_rels == 0) return ray_error("schema", NULL);
-    if (n_vars > LFTJ_MAX_VARS) return ray_error("nyi", NULL);
+    if (!rels || n_rels == 0) return ray_error("schema", "wco join: no relations to join");
+    if (n_vars > LFTJ_MAX_VARS) return ray_error("nyi", "wco join: more variables than the join supports");
 
     /* Validate sorted CSR (both fwd and rev, since LFTJ may use either) */
     for (uint8_t r = 0; r < n_rels; r++) {
@@ -1125,7 +1133,7 @@ ray_t* exec_wco_join(ray_graph_t* g, ray_op_t* op) {
     lftj_enum_ctx_t ctx;
     memset(&ctx, 0, sizeof(ctx));
     if (!lftj_build_default_plan(&ctx, rels, n_rels, n_vars))
-        return ray_error("nyi", NULL);
+        return ray_error("nyi", "wco join: no join plan for these relations");
 
     /* Allocate output buffers */
     int64_t out_cap = 4096;
@@ -1180,6 +1188,7 @@ ray_t* exec_wco_join(ray_graph_t* g, ray_op_t* op) {
         ray_t* vec = ray_vec_from_raw(RAY_I64, ctx.col_data[v], ctx.out_count);
         ray_free(ctx.buf_hdrs[v]);
         if (!vec || RAY_IS_ERR(vec)) {
+            ray_error_free(vec);   /* the failed copy's error, owned here */
             for (uint8_t j = v + 1; j < n_vars; j++) ray_free(ctx.buf_hdrs[j]);
             scratch_free(col_data_block);
             ray_release(result);
@@ -1193,8 +1202,8 @@ ray_t* exec_wco_join(ray_graph_t* g, ray_op_t* op) {
         if (!new_result || RAY_IS_ERR(new_result)) {
             for (uint8_t j = v + 1; j < n_vars; j++) ray_free(ctx.buf_hdrs[j]);
             scratch_free(col_data_block);
-            ray_release(result);
-            return ray_error("oom", NULL);
+            /* result consumed by add_col */
+            return new_result ? new_result : ray_error("oom", NULL);
         }
         result = new_result;
     }
@@ -1211,10 +1220,10 @@ ray_t* exec_wco_join(ray_graph_t* g, ray_op_t* op) {
  * -------------------------------------------------------------------------- */
 ray_t* exec_louvain(ray_graph_t* g, ray_op_t* op) {
     ray_op_ext_t* ext = find_ext(g, op->id);
-    if (!ext) return ray_error("nyi", NULL);
+    if (!ext) return ray_error("nyi", "louvain: the plan node has no graph extension");
 
     ray_rel_t* rel = (ray_rel_t*)ext->graph.rel;
-    if (!rel) return ray_error("schema", NULL);
+    if (!rel) return ray_error("schema", "louvain: no graph is bound to the plan node");
 
     int64_t n = rel->fwd.n_nodes;
     int64_t m = rel->fwd.n_edges;
@@ -1368,10 +1377,10 @@ ray_t* exec_louvain(ray_graph_t* g, ray_op_t* op) {
  * -------------------------------------------------------------------------- */
 ray_t* exec_degree_cent(ray_graph_t* g, ray_op_t* op) {
     ray_op_ext_t* ext = find_ext(g, op->id);
-    if (!ext) return ray_error("nyi", NULL);
+    if (!ext) return ray_error("nyi", "degree centrality: the plan node has no graph extension");
 
     ray_rel_t* rel = (ray_rel_t*)ext->graph.rel;
-    if (!rel) return ray_error("schema", NULL);
+    if (!rel) return ray_error("schema", "degree centrality: no graph is bound to the plan node");
 
     int64_t n = rel->fwd.n_nodes;
     if (n <= 0) return ray_error("length", "graph.degree: graph must have at least one node, got %lld", (long long)n);
@@ -1435,10 +1444,10 @@ ray_t* exec_degree_cent(ray_graph_t* g, ray_op_t* op) {
  * -------------------------------------------------------------------------- */
 ray_t* exec_topsort(ray_graph_t* g, ray_op_t* op) {
     ray_op_ext_t* ext = find_ext(g, op->id);
-    if (!ext) return ray_error("nyi", NULL);
+    if (!ext) return ray_error("nyi", "topsort: the plan node has no graph extension");
 
     ray_rel_t* rel = (ray_rel_t*)ext->graph.rel;
-    if (!rel) return ray_error("schema", NULL);
+    if (!rel) return ray_error("schema", "topsort: no graph is bound to the plan node");
 
     int64_t n = rel->fwd.n_nodes;
     if (n <= 0) return ray_error("length", "graph.topsort: graph must have at least one node, got %lld", (long long)n);
@@ -1530,10 +1539,10 @@ ray_t* exec_topsort(ray_graph_t* g, ray_op_t* op) {
  * -------------------------------------------------------------------------- */
 ray_t* exec_cluster_coeff(ray_graph_t* g, ray_op_t* op) {
     ray_op_ext_t* ext = find_ext(g, op->id);
-    if (!ext) return ray_error("nyi", NULL);
+    if (!ext) return ray_error("nyi", "clustering coefficient: the plan node has no graph extension");
 
     ray_rel_t* rel = (ray_rel_t*)ext->graph.rel;
-    if (!rel) return ray_error("schema", NULL);
+    if (!rel) return ray_error("schema", "clustering coefficient: no graph is bound to the plan node");
 
     int64_t n = rel->fwd.n_nodes;
     if (n <= 0) return ray_error("length", "graph.cluster: graph must have at least one node, got %lld", (long long)n);
@@ -1635,9 +1644,9 @@ ray_t* exec_cluster_coeff(ray_graph_t* g, ray_op_t* op) {
  * -------------------------------------------------------------------------- */
 ray_t* exec_betweenness(ray_graph_t* g, ray_op_t* op) {
     ray_op_ext_t* ext = find_ext(g, op->id);
-    if (!ext) return ray_error("nyi", NULL);
+    if (!ext) return ray_error("nyi", "betweenness: the plan node has no graph extension");
     ray_rel_t* rel = (ray_rel_t*)ext->graph.rel;
-    if (!rel) return ray_error("schema", NULL);
+    if (!rel) return ray_error("schema", "betweenness: no graph is bound to the plan node");
 
     int64_t n = rel->fwd.n_nodes;
     if (n <= 0) return ray_error("length", "graph.betweenness: graph must have at least one node, got %lld", (long long)n);
@@ -1807,11 +1816,11 @@ ray_t* exec_betweenness(ray_graph_t* g, ray_op_t* op) {
     }
     ray_t* tmp = ray_table_add_col(result, sym_intern_safe("_node", 5), node_vec);
     ray_release(node_vec);
-    if (!tmp || RAY_IS_ERR(tmp)) { ray_release(result); ray_release(cent_vec); return ray_error("oom", NULL); }
+    if (!tmp || RAY_IS_ERR(tmp)) { ray_release(cent_vec); return tmp ? tmp : ray_error("oom", NULL); }
     result = tmp;
     tmp = ray_table_add_col(result, sym_intern_safe("_centrality", 11), cent_vec);
     ray_release(cent_vec);
-    if (!tmp || RAY_IS_ERR(tmp)) { ray_release(result); return ray_error("oom", NULL); }
+    if (!tmp || RAY_IS_ERR(tmp)) { return tmp ? tmp : ray_error("oom", NULL); }
     result = tmp;
     return result;
 }
@@ -1823,9 +1832,9 @@ ray_t* exec_betweenness(ray_graph_t* g, ray_op_t* op) {
  * -------------------------------------------------------------------------- */
 ray_t* exec_closeness(ray_graph_t* g, ray_op_t* op) {
     ray_op_ext_t* ext = find_ext(g, op->id);
-    if (!ext) return ray_error("nyi", NULL);
+    if (!ext) return ray_error("nyi", "closeness: the plan node has no graph extension");
     ray_rel_t* rel = (ray_rel_t*)ext->graph.rel;
-    if (!rel) return ray_error("schema", NULL);
+    if (!rel) return ray_error("schema", "closeness: no graph is bound to the plan node");
 
     int64_t n = rel->fwd.n_nodes;
     if (n <= 0) return ray_error("length", "graph.closeness: graph must have at least one node, got %lld", (long long)n);
@@ -1934,11 +1943,11 @@ ray_t* exec_closeness(ray_graph_t* g, ray_op_t* op) {
     }
     ray_t* tmp = ray_table_add_col(result, sym_intern_safe("_node", 5), node_vec);
     ray_release(node_vec);
-    if (!tmp || RAY_IS_ERR(tmp)) { ray_release(result); ray_release(cent_vec); return ray_error("oom", NULL); }
+    if (!tmp || RAY_IS_ERR(tmp)) { ray_release(cent_vec); return tmp ? tmp : ray_error("oom", NULL); }
     result = tmp;
     tmp = ray_table_add_col(result, sym_intern_safe("_centrality", 11), cent_vec);
     ray_release(cent_vec);
-    if (!tmp || RAY_IS_ERR(tmp)) { ray_release(result); return ray_error("oom", NULL); }
+    if (!tmp || RAY_IS_ERR(tmp)) { return tmp ? tmp : ray_error("oom", NULL); }
     result = tmp;
     return result;
 }
@@ -1972,9 +1981,9 @@ static bool uf_union(int64_t* parent, int64_t* rank_arr, int64_t a, int64_t b) {
 
 ray_t* exec_mst(ray_graph_t* g, ray_op_t* op) {
     ray_op_ext_t* ext = find_ext(g, op->id);
-    if (!ext) return ray_error("nyi", NULL);
+    if (!ext) return ray_error("nyi", "mst: the plan node has no graph extension");
     ray_rel_t* rel = (ray_rel_t*)ext->graph.rel;
-    if (!rel || !rel->fwd.props) return ray_error("schema", NULL);
+    if (!rel || !rel->fwd.props) return ray_error("schema", "mst: the graph has no edge properties; build it with a weight column");
 
     int64_t n = rel->fwd.n_nodes;
     int64_t m = rel->fwd.n_edges;
@@ -1983,7 +1992,7 @@ ray_t* exec_mst(ray_graph_t* g, ray_op_t* op) {
     int64_t weight_sym = ext->graph.weight_col_sym;
     ray_t* weight_vec = ray_table_col(rel->fwd.props, weight_sym);
     if (weight_vec && RAY_IS_ERR(weight_vec)) return weight_vec;
-    if (!weight_vec || weight_vec->type != RAY_F64) return ray_error("schema", NULL);
+    if (!weight_vec || weight_vec->type != RAY_F64) return ray_error("schema", "mst: the edge properties need an F64 weight column");
     double* weights = (double*)ray_data(weight_vec);
 
     int64_t* fwd_off = (int64_t*)ray_data(rel->fwd.offsets);
@@ -2070,13 +2079,14 @@ ray_t* exec_mst(ray_graph_t* g, ray_op_t* op) {
 }
 
 /* --------------------------------------------------------------------------
- * exec_random_walk: random walk from source node using xorshift64 PRNG.
+ * exec_random_walk: random walk from source node, drawing from the engine's
+ * random stream (ops/rand.h).
  * -------------------------------------------------------------------------- */
 ray_t* exec_random_walk(ray_graph_t* g, ray_op_t* op, ray_t* src_val) {
     ray_op_ext_t* ext = find_ext(g, op->id);
-    if (!ext) return ray_error("nyi", NULL);
+    if (!ext) return ray_error("nyi", "random walk: the plan node has no graph extension");
     ray_rel_t* rel = (ray_rel_t*)ext->graph.rel;
-    if (!rel) return ray_error("schema", NULL);
+    if (!rel) return ray_error("schema", "random walk: no graph is bound to the plan node");
 
     int64_t n = rel->fwd.n_nodes;
     uint16_t walk_len = ext->graph.max_iter;
@@ -2105,9 +2115,11 @@ ray_t* exec_random_walk(ray_graph_t* g, ray_op_t* op, ray_t* src_val) {
     int64_t* sdata = (int64_t*)ray_data(step_vec);
     int64_t* ndata = (int64_t*)ray_data(node_vec);
 
-    /* xorshift64 PRNG seeded from source node */
-    uint64_t rng = (uint64_t)start_node * 6364136223846793005ULL + 1442695040888963407ULL;
-    if (rng == 0) rng = 1;
+    /* The steps draw from the engine's random stream (ops/rand.h), which
+     * rand draws from too: the walk takes walk_len positions, whether or
+     * not it reaches a dead end first, and step i picks its neighbour from
+     * position base + i, uniform over the node's out-edges (#1910) */
+    uint64_t base = ray_rand_reserve(walk_len);
 
     int64_t current = start_node;
     int64_t count = 0;
@@ -2118,8 +2130,7 @@ ray_t* exec_random_walk(ray_graph_t* g, ray_op_t* op, ray_t* src_val) {
         if (i < walk_len) {
             int64_t deg = fwd_off[current + 1] - fwd_off[current];
             if (deg == 0) break;  /* dead end */
-            rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17;
-            int64_t pick = (int64_t)(rng % (uint64_t)deg);
+            int64_t pick = (int64_t)ray_rand_below(ray_rand_value(base + (uint64_t)i), (uint64_t)deg);
             current = fwd_tgt[fwd_off[current] + pick];
         }
     }
@@ -2144,10 +2155,10 @@ ray_t* exec_random_walk(ray_graph_t* g, ray_op_t* op, ray_t* src_val) {
  * -------------------------------------------------------------------------- */
 ray_t* exec_dfs(ray_graph_t* g, ray_op_t* op, ray_t* src_val) {
     ray_op_ext_t* ext = find_ext(g, op->id);
-    if (!ext) return ray_error("nyi", NULL);
+    if (!ext) return ray_error("nyi", "dfs: the plan node has no graph extension");
 
     ray_rel_t* rel = (ray_rel_t*)ext->graph.rel;
-    if (!rel) return ray_error("schema", NULL);
+    if (!rel) return ray_error("schema", "dfs: no graph is bound to the plan node");
 
     int64_t n = rel->fwd.n_nodes;
     uint8_t max_depth = ext->graph.max_depth;
@@ -2269,14 +2280,14 @@ ray_t* exec_dfs(ray_graph_t* g, ray_op_t* op, ray_t* src_val) {
 ray_t* exec_astar(ray_graph_t* g, ray_op_t* op,
                          ray_t* src_val, ray_t* dst_val) {
     ray_op_ext_t* ext = find_ext(g, op->id);
-    if (!ext) return ray_error("nyi", NULL);
+    if (!ext) return ray_error("nyi", "astar: the plan node has no graph extension");
 
     ray_rel_t* rel = (ray_rel_t*)ext->graph.rel;
-    if (!rel) return ray_error("schema", NULL);
-    if (!rel->fwd.props) return ray_error("schema", NULL);
+    if (!rel) return ray_error("schema", "astar: no graph is bound to the plan node");
+    if (!rel->fwd.props) return ray_error("schema", "astar: the graph has no edge properties; build it with a weight column");
 
     ray_t* np = (ray_t*)ext->graph.node_props;
-    if (!np) return ray_error("schema", NULL);
+    if (!np) return ray_error("schema", "astar: the graph has no node properties for the coordinates");
 
     int64_t n = rel->fwd.n_nodes;
     int64_t m = rel->fwd.n_edges;
@@ -2291,7 +2302,7 @@ ray_t* exec_astar(ray_graph_t* g, ray_op_t* op,
     int64_t weight_sym = ext->graph.weight_col_sym;
     ray_t* weight_vec = ray_table_col(rel->fwd.props, weight_sym);
     if (weight_vec && RAY_IS_ERR(weight_vec)) return weight_vec;
-    if (!weight_vec) return ray_error("schema", NULL);
+    if (!weight_vec) return ray_error("schema", "astar: the edge properties have no weight column");
     double* weights_arr = (double*)ray_data(weight_vec);
 
     /* Resolve coordinate columns from node properties */
@@ -2299,7 +2310,7 @@ ray_t* exec_astar(ray_graph_t* g, ray_op_t* op,
     if (lat_vec && RAY_IS_ERR(lat_vec)) return lat_vec;
     ray_t* lon_vec = ray_table_col(np, ext->graph.coord_col_syms[1]);
     if (lon_vec && RAY_IS_ERR(lon_vec)) return lon_vec;
-    if (!lat_vec || !lon_vec) return ray_error("schema", NULL);
+    if (!lat_vec || !lon_vec) return ray_error("schema", "astar: the node properties have no coordinate columns");
     double* lat = (double*)ray_data(lat_vec);
     double* lon = (double*)ray_data(lon_vec);
 
@@ -2421,10 +2432,10 @@ ray_t* exec_astar(ray_graph_t* g, ray_op_t* op,
 ray_t* exec_k_shortest(ray_graph_t* g, ray_op_t* op,
                                ray_t* src_val, ray_t* dst_val) {
     ray_op_ext_t* ext = find_ext(g, op->id);
-    if (!ext) return ray_error("nyi", NULL);
+    if (!ext) return ray_error("nyi", "k shortest paths: the plan node has no graph extension");
 
     ray_rel_t* rel = (ray_rel_t*)ext->graph.rel;
-    if (!rel || !rel->fwd.props) return ray_error("schema", NULL);
+    if (!rel || !rel->fwd.props) return ray_error("schema", "k shortest paths: the graph has no edge properties; build it with a weight column");
 
     int64_t n = rel->fwd.n_nodes;
     int64_t m = rel->fwd.n_edges;
@@ -2438,7 +2449,7 @@ ray_t* exec_k_shortest(ray_graph_t* g, ray_op_t* op,
     int64_t weight_sym = ext->graph.weight_col_sym;
     ray_t* weight_vec = ray_table_col(rel->fwd.props, weight_sym);
     if (weight_vec && RAY_IS_ERR(weight_vec)) return weight_vec;
-    if (!weight_vec) return ray_error("schema", NULL);
+    if (!weight_vec) return ray_error("schema", "k shortest paths: the edge properties have no weight column");
     double* weights_k = (double*)ray_data(weight_vec);
 
     int64_t* fwd_off = (int64_t*)ray_data(rel->fwd.offsets);

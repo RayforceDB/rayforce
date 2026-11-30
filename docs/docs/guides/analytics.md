@@ -177,7 +177,7 @@ Use the specialized running verbs (`sums`, `prds`, `avgs`, `mins`, `maxs`) and m
 └─────────────────────────────────────┘
 ```
 
-The distinct values of the column key (`Product`) become the new column headers. Use any aggregation function: `sum`, `avg`, `count`, `min`, `max`, `first`, `last`, `med`, or a custom lambda like `(fn [x] (sum (* x x)))`.
+The distinct values of the column key (`Product`) become the new column headers, in the order they first appear, each named as `(format "%" v)` writes it: a date key gives columns like `2024.01.01`, and rows with a null key are kept under a column named by the null (`0Nl`). See [Column names](../queries/pivot.md#column-names) for floats and name collisions. Use any aggregation function: `sum`, `avg`, `count`, `min`, `max`, `first`, `last`, `med`, or a custom lambda like `(fn [x] (sum (* x x)))`.
 
 ## 5. ASOF Joins { #asof-join }
 
@@ -329,7 +329,17 @@ Here the lambda squares each element and adds it to the running total: 9 + 16 + 
 (count v)  ; 5 — total length including nulls
 ```
 
-All built-in aggregation functions (`sum`, `avg`, `min`, `max`, `med`) skip null values automatically. The `count` function returns the total vector length including nulls.
+All built-in aggregation functions (`sum`, `avg`, `min`, `max`, `med`) skip null values automatically. The `count` function returns the total vector length including nulls. `first` and `last` skip the nulls of a typed vector inside `select ... by:` or as the aggregate of a keyless select output, whether the argument is a column or computed (a computed argument that reads no column, such as `(first (take X 4))`, stays positional); a direct call outside a query takes the element by position for every type, so `(last [1 2 0Nl])` is `0Nl`.
+
+This covers text too. The empty string is the STR null (and `'` the SYM null), so in a query `first` and `last` skip `""` cells, while a direct call returns them:
+
+```lisp
+(set t (table [g s] (list ['a 'a 'b 'b] ["x" "" "y" ""])))
+(at (select {from: t by: g l: (last s)}) 'l)   ; ["x" "y"]   aggregate: "" skipped
+(last ["x" ""])                                ; ""          accessor: by position
+```
+
+The direct call is an accessor and returns whatever sits at that position. In a query, `first` and `last` are aggregates, and aggregates skip nulls, so each group gets its first or last known value. A group with only `""` cells gives `""`. See [Nulls in a query](../language/math.md#first-last-nulls).
 
 Use `nil?` to check for null values:
 
@@ -356,7 +366,31 @@ Null literals are type-suffixed: `0Nl` (i64), `0Nf` (f64), `0Nd` (date), `0Nt` (
 
         This small example may run serially. See [Thread Pool](../architecture/pipeline.md#thread-pool) for the distinction between kernel parallelism and language evaluation.
 
-    - **Do not use `pmap` as a parallel task scheduler.** It is currently a sequential alias for `map`, including for large inputs and expensive lambdas. Builtins inside a callback may use workers independently, but the callback invocations themselves remain sequential. For independent backtest configurations or other Rayfall task sweeps, use separate processes with an explicit per-process worker budget; see [Multiple Instances](instances.md).
+    - **`pmap` parallelizes pure callbacks only.** It runs a lambda's calls on the pool's workers when the body is proven pure (pure builtins, its own locals, data) and each call is worth a dispatch; anything with an effect, a user function call or I/O runs as `map`, in order (see [`pmap`](../language/math.md#pmap-f-x)). For independent backtest configurations that call user functions or write results, use separate processes with an explicit per-process worker budget; see [Multiple Instances](instances.md).
+
+## 11. Linear Regression { #linear-regression }
+
+**Problem:** Fit `y = a + b·x` to six observations.
+
+A matrix is a list of rows, so the design matrix holds one row per regressor: a row of ones for the intercept and a row of `x`.
+
+```lisp
+(set x [1.0 2.0 3.0 4.0 5.0 6.0])
+(set y [3.1 4.9 7.2 8.8 11.1 13.0])
+(set A (list [1.0 1.0 1.0 1.0 1.0 1.0] x))
+
+(lsq y A)   ; [1.05 1.99]   intercept, slope
+```
+
+`lsq` solves the least-squares problem by QR factorization and raises `domain` when the regressors are linearly dependent. The same coefficients come from the normal equations, which `gram` forms without building the transpose:
+
+```lisp
+(gram A)                          ; [[6.0 21.0] [21.0 91.0]]   A mmu flip A
+(mmu A y)                         ; [48.1 203.2]
+(mmu (inv (gram A)) (mmu A y))    ; [1.05 1.99]
+```
+
+Prefer `lsq`: forming the normal equations squares the condition number, so nearly dependent regressors lose precision there first. Integer columns are accepted and widened to F64.
 
 ## Next Steps
 

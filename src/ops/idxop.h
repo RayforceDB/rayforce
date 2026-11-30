@@ -43,8 +43,12 @@
  * or a stale sorted marker is a wrong-answer bug (e.g. an asof-join that
  * trusts a false ordering claim).  Operators that build a fresh result
  * vector get this for free (fresh vectors start at attrs==0, no index).
+ * The one exception is an append that grows the vector in place: it keeps
+ * a hash index and extends it over the new rows (ray_index_append_take /
+ * ray_index_append_extend, below), as concat carries one onto its result.
  */
 
+#include <stddef.h>  /* offsetof: ray_index_delta_slot */
 #include <stdio.h>   /* FILE: ray_index_inline_write_file */
 #include <rayforce.h>
 #include "mem/heap.h"  /* RAY_ATTR_HAS_INDEX */
@@ -103,6 +107,15 @@ typedef enum {
  * table built before it.  Fixed for the life of the table: a rebuild picks
  * its own. */
 #define RAY_MARK_HASH_HIGH 0x04
+/* Hash index carrying a delta (#595): rows an append added under a key
+ * the CSR already holds, kept outside it so the CSR need not be re-laid
+ * per append.  A key's rows are its CSR slice followed by its delta chain
+ * (every delta row is past every CSR row of its key, so the whole list
+ * ascends).  The delta lives in the RAY_INDEX block's own header (see
+ * ray_index_delta_slot), never in ray_index_t, whose bytes are persisted;
+ * a save folds it first, so it never reaches a file.  Set exactly while
+ * that header slot holds a delta block. */
+#define RAY_MARK_HASH_DELTA 0x08
 
 /* The payload stored inside data[] of a RAY_INDEX ray_t. */
 typedef struct {
@@ -254,6 +267,20 @@ static inline ray_index_t* ray_index_payload(ray_t* idx) {
     return (ray_index_t*)idx->data;
 }
 
+/* The header slot of the RAY_INDEX block holding `ix` that carries a hash
+ * index's delta (bytes 0-7 of the block's own aux, unused otherwise; a
+ * persisted region writes a zeroed header).  Read it only under
+ * RAY_MARK_HASH_DELTA: a ray_index_t copied out of its block has no slot. */
+static inline ray_t** ray_index_delta_slot(ray_index_t* ix) {
+    return &((ray_t*)((uint8_t*)ix - offsetof(ray_t, data)))->index;
+}
+static inline ray_t* ray_index_hash_delta(const ray_index_t* ix) {
+    return (ix->kind == RAY_IDX_HASH && (ix->markers & RAY_MARK_HASH_DELTA))
+        ? *ray_index_delta_slot((ray_index_t*)ix) : NULL;
+}
+/* Rows a hash index's delta holds (0 without one). */
+int64_t ray_index_hash_delta_rows(const ray_index_t* ix);
+
 /* The 64-bit mix every hash index uses (builder, probes, and the
  * generation-2 validator). */
 static inline uint64_t ray_index_mix64(uint64_t x) {
@@ -268,7 +295,8 @@ typedef enum {
     IDX_SITE_FILTER_ZONE = 0, IDX_SITE_FILTER_BLOOM, IDX_SITE_FILTER_HASH,
     IDX_SITE_FILTER_PART, IDX_SITE_FILTER_RANGE, IDX_SITE_IN, IDX_SITE_FIND,
     IDX_SITE_SORT, IDX_SITE_DISTINCT, IDX_SITE_ASOF,
-    IDX_SITE_FILTER_EQRANGE, IDX_SITE_GROUP_SLICE, IDX_SITE_ASOF_ORDERED, IDX_SITE__N
+    IDX_SITE_FILTER_EQRANGE, IDX_SITE_GROUP_SLICE, IDX_SITE_ASOF_ORDERED,
+    IDX_SITE_COUNT_DISTINCT, IDX_SITE__N
 } idx_site_t;
 extern uint64_t ray_idx_consults[IDX_SITE__N];
 extern uint64_t ray_idx_hits[IDX_SITE__N];
@@ -323,6 +351,10 @@ bool   ray_idx_lazy_hash_wanted(const ray_t* col);
  * element of the integer vector set.  The caller has ruled out nulls. */
 bool   ray_idx_zone_excludes(const ray_t* col, int64_t key);
 bool   ray_idx_zone_excludes_set(const ray_t* col, const ray_t* set);
+/* The whole-column [min, max] of an integer column's non-null values from
+ * its fresh CHUNK_ZONE or ZONE, never scanning; false without one (or with
+ * no non-null value). */
+bool   ray_idx_int_bounds(ray_t* col, int64_t* lo, int64_t* hi);
 /* Directory twins for a single-file generation-2 column (encv a
  * RAY_ENCCOL): the answer the zone its materialization would synthesize
  * (enc_synth_zone / enc_synth_chunk_zone, src/store/enccol.c) gives,
@@ -444,6 +476,29 @@ static inline double ray_i128_to_f64(int64_t hi, uint64_t lo) {
     double d = (double)h * 18446744073709551616.0 + (double)l;
     return neg ? -d : d;
 }
+/* (hi, lo) += a * b, the 128-bit product of two int64 values: exact for
+ * every pair (|a * b| < 2^126). */
+static inline void ray_i128_add_mul(int64_t* hi, uint64_t* lo, int64_t a, int64_t b) {
+    bool neg = (a < 0) != (b < 0);
+    uint64_t x = a < 0 ? 0u - (uint64_t)a : (uint64_t)a;
+    uint64_t y = b < 0 ? 0u - (uint64_t)b : (uint64_t)b;
+    uint64_t x0 = (uint32_t)x, x1 = x >> 32, y0 = (uint32_t)y, y1 = y >> 32;
+    uint64_t p00 = x0 * y0, p01 = x0 * y1, p10 = x1 * y0, p11 = x1 * y1;
+    uint64_t mid = (p00 >> 32) + (uint32_t)p01 + (uint32_t)p10;
+    uint64_t pl = (mid << 32) | (uint32_t)p00;
+    uint64_t ph = p11 + (p01 >> 32) + (p10 >> 32) + (mid >> 32);
+    if (neg) { pl = ~pl + 1u; ph = ~ph + (pl == 0 ? 1u : 0u); }
+    ray_i128_add128(hi, lo, (int64_t)ph, pl);
+}
+/* The mean of an integer affine input `x + bias` over nn non-null rows
+ * from the exact 128-bit total of x: one division of the exact total of
+ * the rows, as the builtin avg of the materialized rows answers.  Adding
+ * the bias to the divided mean in floating point instead cancels when
+ * the mean and the bias are both large (#1441). */
+static inline double ray_i128_affine_mean(int64_t hi, uint64_t lo, int64_t bias, int64_t nn) {
+    ray_i128_add_mul(&hi, &lo, bias, nn);
+    return ray_i128_to_f64(hi, lo) / (double)nn;
+}
 
 /* Whole-column sum (int64 wraparound) and non-null count of an integer
  * column from its chunk-zone per-chunk aggregates; false when the column
@@ -492,8 +547,31 @@ typedef struct ray_dict_acc_s {
     char*     pool;      uint64_t pool_len;  uint64_t pool_cap;
     uint32_t* slot;      uint64_t mask;      /* code + 1, 0 = empty */
     bool      dead;      /* row count overflowed int32 codes: nothing is kept */
+    /* ray_dict_acc_spill: the codes go to a file a window at a time;
+     * codes[0] is row spill_base's.  ray_dict_acc_codes maps the file. */
+    FILE*     spill;     char* spill_path;   int64_t spill_base;
+    void*     spill_map; size_t spill_map_sz;
 } ray_dict_acc_t;
 ray_err_t ray_dict_acc_init(ray_dict_acc_t* a);
+/* Right after init: write the codes to `path` (created or truncated) as
+ * they are made, holding RAY_DICT_SPILL_ROWS of them in memory instead of
+ * every row's, so the accumulator's memory follows the distinct strings and
+ * not the rows.  free removes the file. */
+#define RAY_DICT_SPILL_ROWS 65536
+ray_err_t ray_dict_acc_spill(ray_dict_acc_t* a, const char* path);
+/* Every row's code, contiguous: the codes array, or the spill file mapped
+ * read-only (the mapping goes with free).  NULL when the file cannot be
+ * written or mapped. */
+const int32_t* ray_dict_acc_codes(ray_dict_acc_t* a);
+/* Write to f, at its position, the inline index region (ray_index_inline_write_file)
+ * of the DICT ray_dict_acc_finish would make for a column of `len` rows,
+ * its codes streamed from ray_dict_acc_codes: no codes vector is built.
+ * RAY_ERR_DOMAIN when finish would make none (dead, len below
+ * RAY_DICT_MIN_ROWS, or not every row fed); the accumulator is left as it
+ * was, for the caller to free. */
+ray_err_t ray_dict_acc_write_region(FILE* f, ray_dict_acc_t* a, int64_t len);
+/* Whether ray_dict_acc_finish would make a DICT for a column of `len` rows. */
+bool ray_dict_acc_wanted(const ray_dict_acc_t* a, int64_t len);
 /* Appends every row of STR vector v. There is no cardinality cap: the
  * result matches ray_index_dict_compute for any number of distinct strings.
  * Only a row count past INT32_MAX (codes are int32) frees the accumulator,
@@ -534,6 +612,9 @@ bool ray_index_kind_admits(ray_idx_kind_t kind, int8_t parent_type);
  * ray_index_inline_map: patch an mmap'd region's child offsets → absolute ptrs
  *   in place and return the RAY_INDEX object (flagged RAY_MARK_MMAP). */
 int64_t ray_index_inline_size(const ray_index_t* ix);
+/* ray_index_inline_size of a RAY_IDX_DICT over `len` rows and `n_distinct`
+ * strings (I32 codes and first-occurrence rows), without building it. */
+int64_t ray_index_dict_inline_size(int64_t len, int64_t n_distinct);
 void    ray_index_inline_write(uint8_t* dst, const ray_index_t* ix);
 /* The same bytes as ray_index_inline_write, streamed to `f` block by block
  * straight from the child vecs: no region-sized staging buffer (a 100 M-row
@@ -591,6 +672,22 @@ ray_err_t ray_index_hash_build_region(ray_t* v, ray_index_region_fn map, void* c
 /* Drop any attached index from *vp.  No-op if none.  Restores the
  * pre-attach aux state byte-for-byte.  Returns *vp. */
 ray_t* ray_index_drop(ray_t** vp);
+
+/* ===== Order notes (RAY_ATTR_ORDER_NOTES, mem/heap.h) =====
+ * A HASH / PART index's order_sym names, by symbol, a column ordered within
+ * each group.  It holds only for a table carrying RAY_ATTR_ORDER_NOTES. */
+bool   ray_table_order_notes_hold(ray_t* tbl);
+void   ray_table_mark_order_notes(ray_t* tbl);
+/* No column of `tbl` except position `except` (-1: none) carries a note. */
+bool   ray_table_order_notes_absent(ray_t* tbl, int64_t except);
+/* Mark `out`, built from `src`'s column objects, when src's notes still
+ * hold in it: src has the mark and each of out's columns is the object src
+ * had under that name. */
+void   ray_table_carry_order_notes(ray_t* out, ray_t* src);
+/* `tbl` retained when its notes hold or it carries none; else a table of
+ * the same columns whose notes are removed (a noted column is copied with
+ * its index rebuilt without the note).  Owned result. */
+ray_t* ray_table_without_order_notes(ray_t* tbl);
 
 /* ===== Table-resident key index (RAY_IDX_UKEY) =====
  * Attached to a RAY_TABLE, not to a vector, so the generic attach path does
@@ -700,6 +797,14 @@ bool ray_index_bloom_absent(ray_t* col, int64_t key);
  * Floats are intentionally not supported — equality on F32/F64
  * has NaN / -0 semantics the unfused compare kernel handles. */
 ray_t* ray_index_hash_eq_rowsel(ray_t* col, int64_t key);
+/* ray_index_hash_eq_rowsel for a STR column and the needle's bytes
+ * (`p`, `l`): the hash a STR index is keyed on is the bytes', and each word
+ * hit is confirmed against them.  NULL for an empty needle (the STR null,
+ * whose rows the index leaves out), a stale or missing index, a dense
+ * group or OOM: the caller scans. */
+ray_t* ray_index_hash_eq_str_rowsel(ray_t* col, const char* p, size_t l);
+/* GUID twin: the needle is a GUID's 16 bytes; a null needle declines. */
+ray_t* ray_index_hash_eq_guid_rowsel(ray_t* col, const uint8_t* p);
 /* ray_index_hash_eq_rowsel for a single-file generation-2 column whose
  * recorded HASH region is probed where it is mapped, without materializing
  * the column or copying the region: the root's layout is checked against
@@ -712,6 +817,15 @@ ray_t* ray_index_hash_eq_rowsel(ray_t* col, int64_t key);
  * group dense enough for the scan, as ray_index_hash_eq_rowsel declines);
  * -1: *err owned. */
 int    ray_enc_hash_eq_rowsel(ray_t* encv, int64_t key, ray_t** sel, ray_t** err);
+/* ray_enc_hash_eq_rowsel for a single-file generation-2 STR column and the
+ * needle p[0..l): the region's byte-hash words are walked, and a word hit
+ * is confirmed against the group's first row read back by row id; the
+ * column is not materialized.  "" (the null rows the hash leaves out)
+ * declines.  1 / 0 / -1 as ray_enc_hash_eq_rowsel. */
+int    ray_enc_hash_eq_str_rowsel(ray_t* encv, const char* p, size_t l, ray_t** sel, ray_t** err);
+/* The `in` twin: every element of the STR set `set_vec` probed so; a ""
+ * element, a dense union or another set type declines. */
+int    ray_enc_hash_in_str_rowsel(ray_t* encv, ray_t* set_vec, ray_t** sel, ray_t** err);
 /* Test hook: probes ray_enc_hash_eq_rowsel answered since process start. */
 uint64_t ray_enc_hash_test_probes(void);
 
@@ -736,7 +850,8 @@ ray_t* ray_index_part_eq_rowsel(ray_t* col, int64_t key);
  *   - A fresh rowsel block (rc=1) on success — install on g->selection.
  *     An empty set yields a valid all-NONE rowsel (NOT NULL).
  *   - NULL when the column is not eligible (no hash/part index, stale,
- *     float-family column, unsupported set type, OOM) or a hash-index union
+ *     float-family column, unsupported set type, a "" needle against a STR
+ *     column, OOM) or a hash-index union
  *     is too dense.  Part-index unions retain dense full morsels efficiently.
  *     Caller falls back to the scan path. */
 ray_t* ray_index_in_rowsel(ray_t* col, ray_t* set_vec);
@@ -755,37 +870,76 @@ ray_t* ray_index_in_rowsel(ray_t* col, ray_t* set_vec);
  *   -2    → not eligible; caller falls back to the scan.
  *
  * Uses idx_fresh_nonull: null-bearing columns fall back (-2) so the
- * scan correctly surfaces null-equality searches. */
+ * scan correctly surfaces null-equality searches.  A key's first row is
+ * its CSR slice's first, a delta (RAY_MARK_HASH_DELTA) never holds it. */
 int64_t ray_index_find_row(ray_t* col, int64_t key);
 
 /* ===== Hash-index find: one atom / a vector of needles =====
  *
  * ray_index_find_atom: like ray_index_find_row but keyed by an ATOM, so it
- * also serves SYM columns (the symbol re-expressed in the column's domain)
- * and STR columns (the bytes).  Same contract: >= 0 first row, -1 provably
- * absent, -2 not eligible (no fresh null-free hash index, null / float /
- * cross-family needle) — caller falls back to the scan.
+ * also serves SYM columns (the symbol re-expressed in the column's domain),
+ * STR and GUID columns (the bytes).  Same contract: >= 0 first row, -1
+ * provably absent, -2 not eligible (no fresh null-free hash index, null /
+ * float / cross-family needle) — caller falls back to the scan.
  *
  * ray_index_find_vec: one probe per needle of the typed vector `needles`
  * into `out[needles->len]` (first matching row, NULL_I64 on a miss; a null
- * needle misses — the index is only consulted on null-free columns).
+ * needle misses — the index is only consulted on null-free columns — but a
+ * GUID index holds every row and a null guid needle probes its bytes).
  * Returns 1 when handled, 0 when not eligible (out is then unspecified and
  * the caller builds its own hash).  Integer-family needles for an
- * integer-family column, SYM for SYM (any domain), STR for STR. */
+ * integer-family column, SYM for SYM (any domain), STR for STR, GUID for
+ * GUID.  Both read the CSR only: a key's first row is never in the delta. */
 int64_t ray_index_find_atom(ray_t* col, ray_t* atom);
 int ray_index_find_vec(ray_t* col, ray_t* needles, int64_t* out, bool* any_miss);
 
 /* ===== Hash-index carry across an append =====
  *
- * `dst` is a fresh (rc=1, unsliced, unindexed, null-free) vector whose first
- * src->len rows are src's rows and whose tail is appended rows.  When src
- * carries a fresh null-free hash index and every appended row is a NEW key,
- * dst gets an equivalent index in O(groups + appended) without re-hashing the
- * old rows; markers (`unique`) and the within-group order symbol carry over.
- * A repeated key, a float column, a SYM domain change or OOM leave dst
- * unindexed (the caller re-attaches if it wants one).  Best-effort: never
- * fails the append. */
+ * `dst` is a fresh (rc=1, unsliced, unindexed) vector whose first src->len
+ * rows are src's rows and whose tail is appended rows.  When src carries a
+ * fresh hash index (null-free unless SYM or GUID), dst gets one extended
+ * over the tail in O(groups + appended) without re-hashing the old rows
+ * (ray_index_append_extend's rules: a new key adds a group, a repeated key
+ * goes to the delta).  A STR column, a SYM domain change, a
+ * null appended to a numeric column or OOM leave dst unindexed (the caller
+ * re-attaches if it wants one).  Best-effort: never fails the append. */
 void ray_index_carry_append(ray_t* src, ray_t* dst);
+
+/* ===== Hash index kept through an in-place append =====
+ *
+ * An append that grows a vector in place (ray_vec_append, ray_vec_append_raw)
+ * keeps its hash index instead of dropping it:
+ *
+ *   ray_t* ix = ray_index_append_take(v);   // before v grows
+ *   ... v grows from n0 rows ...
+ *   ray_index_append_extend(v, ix, n0);      // after its rows are written
+ *
+ * ray_index_append_take detaches v's hash index (v is then unindexed) and
+ * returns it as an index the caller owns and may grow — v's own when it was
+ * the sole, heap-resident holder, else a private copy (one O(groups + rows)
+ * copy, after which appends are O(appended)).  NULL when v carries no fresh
+ * hash index the append can keep (another kind, STR, stale, OOM); v's index,
+ * if any, is then still attached for the caller to drop.
+ *
+ * ray_index_append_extend probes each appended row once: a new key becomes
+ * a new single-row group; a row under a key already held is entered in
+ * the index's delta (RAY_MARK_HASH_DELTA; it clears `unique` and the
+ * within-group order), which is folded into the CSR once it holds more
+ * than max(4096, CSR rows / 2) rows.  A
+ * null appended to a numeric column, or OOM, releases the index instead (v
+ * stays unindexed, as every append left it before).  Never fails the append. */
+ray_t* ray_index_append_take(ray_t* v);
+void   ray_index_append_extend(ray_t* v, ray_t* idx, int64_t n0);
+
+/* Does `col`'s attached index carry a delta (a hash an append extended
+ * under a key it already held)? */
+bool ray_index_hash_has_delta(const ray_t* col);
+
+/* The hash index `col` carries with its delta folded into the CSR, for a
+ * writer (a file holds no delta): an owned, unattached RAY_INDEX block whose
+ * saved aux is the attached index's (`col` itself is left as it is).  NULL
+ * when `col` carries no hash, or on OOM / cancel. */
+ray_t* ray_index_hash_rebuild(ray_t* col);
 
 /* Row ids borrowed from a hash index: 64-bit, or unsigned 32-bit when the
  * index was built narrow (any column below 2^32 rows).  Read with
@@ -813,11 +967,33 @@ static inline ray_idx_rows_t ray_idx_rows_from(ray_idx_rows_t r, int64_t off) {
  *
  * Returns:
  *    1 → hit: *rows_out holds the ascending row ids, *n_out the size.
- *        The slice borrows the index payload — valid while the index is.
+ *        The slice borrows the index payload — valid while the index is —
+ *        unless the key has rows in the index's delta: then its rows are
+ *        copied into a vector appended to *hold (a RAY_LIST made on first
+ *        use; the caller releases *hold, when set, once done with every
+ *        slice it was given).  `hold` NULL: such a key is not eligible.
  *    0 → key provably absent (rows_out->p NULL, *n_out 0).
- *   -1 → not eligible (no fresh hash index / bad key) — caller falls back. */
+ *   -1 → not eligible (no fresh hash index / bad key / OOM) — caller falls
+ *        back. */
 int ray_index_hash_group(ray_t* col, int64_t key,
-                         ray_idx_rows_t* rows_out, int64_t* n_out);
+                         ray_idx_rows_t* rows_out, int64_t* n_out, ray_t** hold);
+
+/* The number of rows ray_index_hash_group would give `key` (its delta's
+ * included), without collecting them: >= 0, or -1 not eligible. */
+int64_t ray_index_hash_count(ray_t* col, int64_t key);
+/* A fresh hash index's rows (its delta's included) and groups (distinct
+ * keys), read from the payload: a few loads, no call (a join asks before
+ * deciding whether to pay for anything).  False when `col` has none. */
+static inline bool ray_index_hash_stats(const ray_t* col, int64_t* rows, int64_t* groups) {
+    if (!(col->attrs & RAY_ATTR_HAS_INDEX) || !col->index || RAY_IS_ERR(col->index) ||
+        RAY_IS_PARTED(col->type) || col->type == RAY_MAPCOMMON) return false;
+    const ray_index_t* ix = ray_index_payload(col->index);
+    if (ix->kind != RAY_IDX_HASH || ix->built_for_len != col->len || ix->u.hash.n_groups <= 0) return false;
+    ray_t* d = ray_index_hash_delta(ix);
+    *rows = ix->u.hash.n_keys + (d ? ((const int64_t*)ray_data(d))[0] : 0);
+    *groups = ix->u.hash.n_groups;
+    return true;
+}
 
 /* Build a rowsel from ASCENDING row ids (empty n=0 is valid).  NULL on OOM. */
 ray_t* ray_index_rowsel_from_ids(int64_t nrows, const int64_t* ids, int64_t n);
@@ -890,13 +1066,26 @@ ray_t* ray_index_sort_perm_fresh(ray_t* col);
  * Walk the sort permutation once to collect the first-occurrence row id of
  * each distinct value (the first element of each equal-value run, which is
  * the minimum row id of the run because the sort is stable with iota
- * tie-breaking).  Returns an OWNED I64 vector of those row ids, sorted
- * ascending by VALUE (matching distinct_vec_eager's qsort-of-indices
- * contract), and sets *out_count to the number of distinct values.
+ * tie-breaking).  Returns an OWNED I64 vector of those row ids in VALUE
+ * order (the permutation's), and sets *out_count to the number of distinct
+ * values.  distinct_vec_eager puts them in row order (#1477).
  *
  * Returns NULL if not eligible (no sort index, stale, null-bearing) or on
  * OOM.  The caller is responsible for releasing the returned vector. */
 ray_t* ray_index_distinct_ids(ray_t* col, int64_t* out_count);
+
+/* ===== Hash-index distinct (GUID) =====
+ *
+ * A GUID hash keys every row, the zero guid included, so its groups are the
+ * column's distinct values and each group's first row is that value's first
+ * occurrence, which is always in the CSR (a delta row repeats its key).
+ *
+ * ray_index_hash_first_rows: a RAY_I64 vector of those first rows in
+ * ascending order (distinct's first-appearance order), or NULL when `col`
+ * is not a GUID vector with a fresh hash index, or on OOM.
+ * ray_index_hash_distinct_count: the number of groups, or -1 likewise. */
+ray_t*  ray_index_hash_first_rows(ray_t* col);
+int64_t ray_index_hash_distinct_count(ray_t* col);
 
 /* ===== Internal helpers (used by retain/release/detach in heap.c
  * and by mutation paths in vec.c) ===== */

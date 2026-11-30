@@ -53,6 +53,7 @@ uint64_t ray_vm_willneed_bytes(void) {
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <errno.h>        /* the failing call's errno, kept by ray_vm_map_file (#1886) */
 #include <stdatomic.h>    /* the lazily read page size and read-ahead step */
 #if defined(RAY_OS_MACOS)
 #include <sys/sysctl.h>   /* sysctlbyname — hw.physicalcpu */
@@ -76,6 +77,7 @@ uint64_t ray_vm_willneed_bytes(void) {
 #endif
 #endif
 #include "mem/sys.h"
+#include "mem/heap.h"   /* ray_heap_abandon: thread_trampoline */
 
 /* --------------------------------------------------------------------------
  * Virtual memory
@@ -103,9 +105,13 @@ void* ray_vm_map_file_id(const char* path, size_t* out_size, ray_file_id_t* id) 
     int fd = open(path, O_RDONLY);
     if (fd < 0) return NULL;
 
+    /* A failure leaves errno as the failing call set it (close keeps it),
+     * and an empty file leaves it 0, so a caller can name the reason (#1886). */
     struct stat st;
     if (fstat(fd, &st) != 0) {
+        int e = errno;
         close(fd);
+        errno = e;
         return NULL;
     }
     if (id) {
@@ -124,14 +130,16 @@ void* ray_vm_map_file_id(const char* path, size_t* out_size, ray_file_id_t* id) 
     if (st.st_size <= 0) {
         close(fd);
         if (out_size) *out_size = 0;
+        errno = 0;
         return NULL;
     }
 
     size_t len = (size_t)st.st_size;
     void* p = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0);
+    int map_errno = errno;
     close(fd);
 
-    if (p == MAP_FAILED) return NULL;
+    if (p == MAP_FAILED) { errno = map_errno; return NULL; }
 
     ray_sys_track_file_add((int64_t)len);   /* file-backed mapping */
     if (out_size) *out_size = len;
@@ -250,14 +258,234 @@ void ray_vm_advise_willneed(void* ptr, size_t size) {
         madvise((void*)a, end - a < chunk ? end - a : chunk, MADV_WILLNEED);
 }
 
+#if defined(__linux__)
+/* Writeback requests, served by one thread off the callers' path.  On a
+ * device whose writes the block layer throttles (blk-wbt), sync_file_range
+ * WRITE over a large range blocks until most of it is submitted, so a
+ * caller that only meant to start it (a pass's coordinator, the pool idle
+ * behind it) would wait as long as the writing.  A request holds its own
+ * descriptor, and the descriptors held here (queued, or handed out by
+ * ray_file_writebehind_begin) stay within RAY_FILE_WB_FDS: past it a start
+ * is done by the caller, a write-behind not begun.  The thread ends when
+ * the queue is empty, and the next request starts another. */
+enum { WB_START, WB_END };
+typedef struct { int kind, fd; int64_t off, len; } wb_req_t;
+#define WB_RING RAY_FILE_WB_FDS
+static wb_req_t        wb_ring[WB_RING];
+static _Atomic int     wb_fds;             /* descriptors held, <= RAY_FILE_WB_FDS */
+static _Atomic int64_t wb_errs;            /* requests whose writeback failed */
+static int64_t         wb_head, wb_tail;   /* under wb_mu, as the rest */
+static int             wb_cur = -1;        /* the descriptor of the request served */
+static bool            wb_running;         /* wb_tid serves the queue */
+static bool            wb_ended;           /* wb_tid ended, not joined yet */
+static pthread_t       wb_tid;
+static pthread_mutex_t wb_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t  wb_cv = PTHREAD_COND_INITIALIZER;   /* wb_running cleared */
+#ifdef DEBUG
+static bool wb_test_hold, wb_test_held, wb_test_fail;   /* under wb_mu */
+#endif
+
+/* The writeback of `r`, its descriptor left open.  A failure is counted:
+ * the waits of an END take the file's pending write error, which a later
+ * fsync of the file then does not see. */
+static void wb_io(const wb_req_t* r) {
+    int rc;
+    if (r->kind == WB_START) {
+        rc = sync_file_range(r->fd, (off64_t)r->off, (off64_t)r->len, SYNC_FILE_RANGE_WRITE);
+    } else {
+        rc = sync_file_range(r->fd, 0, 0, SYNC_FILE_RANGE_WAIT_BEFORE | SYNC_FILE_RANGE_WRITE |
+                                          SYNC_FILE_RANGE_WAIT_AFTER);
+        (void)posix_fadvise(r->fd, 0, 0, POSIX_FADV_DONTNEED);
+    }
+#ifdef DEBUG
+    pthread_mutex_lock(&wb_mu);
+    if (wb_test_fail) rc = -1;
+    pthread_mutex_unlock(&wb_mu);
+#endif
+    if (rc != 0) atomic_fetch_add_explicit(&wb_errs, 1, memory_order_relaxed);
+}
+
+/* `n` more descriptors held, if that stays within RAY_FILE_WB_FDS. */
+static bool wb_take(int n) {
+    int c = atomic_load_explicit(&wb_fds, memory_order_relaxed);
+    do {
+        if (c + n > RAY_FILE_WB_FDS) return false;
+    } while (!atomic_compare_exchange_weak_explicit(&wb_fds, &c, c + n, memory_order_relaxed,
+                                                    memory_order_relaxed));
+    return true;
+}
+
+/* The request served is in wb_cur, and its descriptor is closed under
+ * wb_mu: a fork finds it either open and in wb_cur or closed. */
+static void* wb_thread(void* arg) {
+    (void)arg;
+    (void)pthread_setname_np(pthread_self(), "ray-wb");   /* named for tools, and tests */
+    pthread_mutex_lock(&wb_mu);
+    while (wb_head != wb_tail) {
+        wb_req_t r = wb_ring[wb_head % WB_RING];
+        wb_head++;
+        wb_cur = r.fd;
+#ifdef DEBUG
+        while (wb_test_hold) {
+            wb_test_held = true;
+            pthread_cond_broadcast(&wb_cv);
+            pthread_cond_wait(&wb_cv, &wb_mu);
+        }
+        wb_test_held = false;
+#endif
+        pthread_mutex_unlock(&wb_mu);
+        wb_io(&r);
+        pthread_mutex_lock(&wb_mu);
+        close(r.fd);
+        wb_cur = -1;
+        atomic_fetch_sub_explicit(&wb_fds, 1, memory_order_relaxed);
+    }
+    wb_running = false;
+    wb_ended = true;
+    pthread_cond_broadcast(&wb_cv);
+    pthread_mutex_unlock(&wb_mu);
+    return NULL;
+}
+
+/* Under wb_mu: an ended thread joined (it no longer takes the mutex). */
+static void wb_reap(void) {
+    if (wb_ended) { (void)pthread_join(wb_tid, NULL); wb_ended = false; }
+}
+
+/* Around a fork: the child starts with an empty queue and no thread (it
+ * starts its own on its first request); the requests it inherits, queued
+ * or being served, are the parent's to serve, and their descriptors are
+ * closed.  The forking thread holds the mutex across the fork and the
+ * child's copy of it releases it; the condition is made anew: the copied
+ * one may count the parent's waiters, and a signal would wait for them
+ * forever. */
+static void wb_fork_prepare(void) {
+    pthread_mutex_lock(&wb_mu);
+    wb_reap();   /* an ended thread is gone before the fork */
+}
+static void wb_fork_parent(void) { pthread_mutex_unlock(&wb_mu); }
+static void wb_fork_child(void) {
+    int n = (int)(wb_tail - wb_head);
+    for (int64_t i = wb_head; i < wb_tail; i++) close(wb_ring[i % WB_RING].fd);
+    if (wb_cur >= 0) { close(wb_cur); n++; }
+    atomic_fetch_sub_explicit(&wb_fds, n, memory_order_relaxed);
+    wb_head = wb_tail = 0;
+    wb_cur = -1;
+    wb_running = wb_ended = false;
+#ifdef DEBUG
+    wb_test_held = false;
+#endif
+    (void)pthread_cond_init(&wb_cv, NULL);
+    pthread_mutex_unlock(&wb_mu);
+}
+/* At exit an ended thread is joined: one that served the last request of
+ * the process is otherwise left unjoined (a leak to TSan). */
+static void wb_atexit(void) {
+    pthread_mutex_lock(&wb_mu);
+    wb_reap();
+    pthread_mutex_unlock(&wb_mu);
+}
+static pthread_once_t wb_once = PTHREAD_ONCE_INIT;
+static void wb_init(void) {
+    (void)pthread_atfork(wb_fork_prepare, wb_fork_parent, wb_fork_child);
+    (void)atexit(wb_atexit);
+}
+
+/* Queue `r` (its descriptor the queue's from here on), or do it now. */
+static void wb_push(wb_req_t r) {
+    (void)pthread_once(&wb_once, wb_init);
+    pthread_mutex_lock(&wb_mu);
+    if (!wb_running) {
+        wb_reap();
+        wb_running = pthread_create(&wb_tid, NULL, wb_thread, NULL) == 0;
+    }
+    bool queued = wb_running && wb_tail - wb_head < WB_RING;
+    if (queued) { wb_ring[wb_tail % WB_RING] = r; wb_tail++; }
+    pthread_mutex_unlock(&wb_mu);
+    if (!queued) {
+        wb_io(&r);
+        close(r.fd);
+        atomic_fetch_sub_explicit(&wb_fds, 1, memory_order_relaxed);
+    }
+}
+#endif
+
 void ray_file_writeback_start(int fd, int64_t off, int64_t len) {
 #if defined(__linux__)
-    if (fd >= 0 && off >= 0 && len > 0)
-        (void)sync_file_range(fd, (off64_t)off, (off64_t)len, SYNC_FILE_RANGE_WRITE);
+    if (fd < 0 || off < 0 || len <= 0) return;
+    int own = wb_take(1) ? fcntl(fd, F_DUPFD_CLOEXEC, 0) : -2;
+    if (own >= 0) { wb_push((wb_req_t){ WB_START, own, off, len }); return; }
+    if (own == -1) atomic_fetch_sub_explicit(&wb_fds, 1, memory_order_relaxed);
+    (void)sync_file_range(fd, (off64_t)off, (off64_t)len, SYNC_FILE_RANGE_WRITE);
 #else
     (void)fd; (void)off; (void)len;
 #endif
 }
+
+int ray_file_writebehind_begin(const char* path) {
+#if defined(__linux__)
+    if (!wb_take(2)) return -1;
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    int own = fd >= 0 ? fcntl(fd, F_DUPFD_CLOEXEC, 0) : -1;
+    if (own >= 0) wb_push((wb_req_t){ WB_START, own, 0, 0 });   /* 0: to the end */
+    atomic_fetch_sub_explicit(&wb_fds, (fd < 0) + (own < 0), memory_order_relaxed);
+    return fd;
+#else
+    (void)path;
+    return -1;
+#endif
+}
+
+void ray_file_writebehind_end(int fd) {
+#if defined(__linux__)
+    if (fd >= 0) wb_push((wb_req_t){ WB_END, fd, 0, 0 });
+#else
+    (void)fd;
+#endif
+}
+
+int64_t ray_file_writeback_errors(void) {
+#if defined(__linux__)
+    pthread_mutex_lock(&wb_mu);
+    while (wb_running) pthread_cond_wait(&wb_cv, &wb_mu);
+    wb_reap();
+    pthread_mutex_unlock(&wb_mu);
+    return atomic_load_explicit(&wb_errs, memory_order_relaxed);
+#else
+    return 0;
+#endif
+}
+
+#ifdef DEBUG
+void ray_file_writeback_test_hold(bool on) {
+#if defined(__linux__)
+    pthread_mutex_lock(&wb_mu);
+    wb_test_hold = on;
+    pthread_cond_broadcast(&wb_cv);
+    pthread_mutex_unlock(&wb_mu);
+#else
+    (void)on;
+#endif
+}
+
+void ray_file_writeback_test_wait_held(void) {
+#if defined(__linux__)
+    pthread_mutex_lock(&wb_mu);
+    while (!wb_test_held) pthread_cond_wait(&wb_cv, &wb_mu);
+    pthread_mutex_unlock(&wb_mu);
+#endif
+}
+
+void ray_file_writeback_test_fail(bool on) {
+#if defined(__linux__)
+    pthread_mutex_lock(&wb_mu);
+    wb_test_fail = on;
+    pthread_mutex_unlock(&wb_mu);
+#else
+    (void)on;
+#endif
+}
+#endif
 
 void ray_sleep_ms(int ms) {
     struct timespec ts = { ms / 1000, (long)(ms % 1000) * 1000000L };
@@ -315,47 +543,30 @@ void ray_vm_release(void* ptr, size_t size) {
 }
 
 /* The range of free block blk whose pages may go: [*s, *e), empty if none. */
-static void vm_block_range(void* blk, size_t bsize, bool hugepage,
+static void vm_block_range(void* blk, size_t bsize,
                            uintptr_t* s_out, uintptr_t* e_out) {
-    if (!hugepage) {
-        /* Release only whole pages strictly INSIDE the block, keeping its
-         * first page resident: the buddy free-list links (fl_prev/fl_next
-         * at offset 0-15) live there and the block stays linked on the
-         * freelist after this call.
-         *
-         * The page size is not always 4096 — macOS arm64 and some aarch64
-         * Linux kernels use 16K (or 64K) pages.  Worse, Darwin's madvise
-         * rounds an unaligned range OUTWARD (trunc_page(addr),
-         * round_page(addr+len)), so the old `blk + 4096` start was rounded
-         * back to `blk` on 16K pages and MADV_FREE hit the header page of
-         * a linked freelist block; once the kernel reclaimed it, fl_next
-         * read back as zero and the next GC freelist walk crashed on a
-         * NULL link (issue #240).  Rounding inward to page-aligned bounds
-         * makes the kernel's own rounding a no-op on every platform. */
-        size_t pg = vm_page_size();
-        *s_out = ((uintptr_t)blk + 32 + (pg - 1)) & ~(uintptr_t)(pg - 1);
-        *e_out = ((uintptr_t)blk + bsize) & ~(uintptr_t)(pg - 1);
-        return;
-    }
-    /* THP pool: release only the whole 2MB-aligned interior so a partial
-     * MADV_DONTNEED does not shatter the transparent huge page.
+    /* Release only whole pages strictly INSIDE the block, keeping its
+     * first page resident: the buddy free-list links (fl_prev/fl_next
+     * at offset 0-15) live there and the block stays linked on the
+     * freelist after this call.
      *
-     * Crucially, never discard the block's FIRST page: the free-list links
-     * (fl_prev/fl_next at offset 0-15) live there and the block stays linked
-     * after release, so dropping that page zeroes the links and corrupts the
-     * free-list for every later traversal (alloc, GC).  When blk is itself
-     * 2MB-aligned the rounded-up start equals blk and would MADV_DONTNEED the
-     * header; advance past the first 2MB region so the header survives — we
-     * still release only whole 2MB regions, so no THP shatter. */
-    uintptr_t s = ((uintptr_t)blk + (2u << 20) - 1) & ~((uintptr_t)(2u << 20) - 1);
-    if (s == (uintptr_t)blk) s += (2u << 20);
-    *s_out = s;
-    *e_out = ((uintptr_t)blk + bsize) & ~((uintptr_t)(2u << 20) - 1);
+     * The page size is not always 4096 — macOS arm64 and some aarch64
+     * Linux kernels use 16K (or 64K) pages.  Worse, Darwin's madvise
+     * rounds an unaligned range OUTWARD (trunc_page(addr),
+     * round_page(addr+len)), so the old `blk + 4096` start was rounded
+     * back to `blk` on 16K pages and MADV_FREE hit the header page of
+     * a linked freelist block; once the kernel reclaimed it, fl_next
+     * read back as zero and the next GC freelist walk crashed on a
+     * NULL link (issue #240).  Rounding inward to page-aligned bounds
+     * makes the kernel's own rounding a no-op on every platform. */
+    size_t pg = vm_page_size();
+    *s_out = ((uintptr_t)blk + 32 + (pg - 1)) & ~(uintptr_t)(pg - 1);
+    *e_out = ((uintptr_t)blk + bsize) & ~(uintptr_t)(pg - 1);
 }
 
-void ray_vm_release_block(void* blk, size_t bsize, bool hugepage) {
+void ray_vm_release_block(void* blk, size_t bsize) {
     uintptr_t s, e;
-    vm_block_range(blk, bsize, hugepage, &s, &e);
+    vm_block_range(blk, bsize, &s, &e);
     if (e > s) ray_vm_release((void*)s, e - s);
 }
 
@@ -385,15 +596,15 @@ int ray_vm_release_locked(void* ptr, size_t size) {
 #endif
 }
 
-int ray_vm_release_block_locked(void* blk, size_t bsize, bool hugepage) {
+int ray_vm_release_block_locked(void* blk, size_t bsize) {
     uintptr_t s, e;
-    vm_block_range(blk, bsize, hugepage, &s, &e);
+    vm_block_range(blk, bsize, &s, &e);
     return e > s ? ray_vm_release_locked((void*)s, e - s) : 0;
 }
 
-int ray_vm_release_block_any(void* blk, size_t bsize, bool hugepage) {
+int ray_vm_release_block_any(void* blk, size_t bsize) {
     uintptr_t s, e;
-    vm_block_range(blk, bsize, hugepage, &s, &e);
+    vm_block_range(blk, bsize, &s, &e);
     if (e <= s) return 0;
 #if defined(RAY_OS_LINUX)
     if (madvise((void*)s, e - s, MADV_DONTNEED) == 0) return 0;
@@ -436,6 +647,54 @@ bool ray_vm_hugepage(void* ptr, size_t size) {
     return madvise(ptr, size, MADV_HUGEPAGE) == 0;
 #else
     (void)ptr; (void)size; return false;
+#endif
+}
+
+#if defined(RAY_OS_LINUX)
+/* A transparent huge-page mode file: 1 "[always]" or "[madvise]", 0
+ * "[never]", 2 "[inherit]" (the global mode decides), -1 no file or none
+ * of these. */
+static int vm_thp_mode(const char* path) {
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return -1;
+    char buf[128];
+    ssize_t n = read(fd, buf, sizeof(buf) - 1);
+    close(fd);
+    if (n <= 0) return -1;
+    buf[n] = '\0';
+    if (strstr(buf, "[always]") || strstr(buf, "[madvise]")) return 1;
+    if (strstr(buf, "[never]")) return 0;
+    if (strstr(buf, "[inherit]")) return 2;
+    return -1;
+}
+#endif
+
+/* Linux, read once: the PMD size's own mode,
+ * /sys/kernel/mm/transparent_hugepage/hugepages-<size>kB/enabled (Linux 6.8
+ * and up), unless it is "inherit"; else the global mode, .../enabled.
+ * "[always]" or "[madvise]" grants the pages ray_vm_hugepage advises,
+ * "[never]" or a kernel without the files does not (madvise still returns
+ * 0 under "never"). */
+bool ray_vm_thp_enabled(void) {
+#if defined(RAY_OS_LINUX)
+    static _Atomic(int) mode = -1;   /* -1 unread, 0 off, 1 on */
+    int m = atomic_load_explicit(&mode, memory_order_relaxed);
+    if (m < 0) {
+        int own = -1;
+        size_t pmd = ray_vm_pmd_size();
+        if (pmd) {
+            char path[128];
+            snprintf(path, sizeof(path),
+                     "/sys/kernel/mm/transparent_hugepage/hugepages-%zukB/enabled", pmd >> 10);
+            own = vm_thp_mode(path);
+        }
+        if (own == 0 || own == 1) m = own;
+        else m = vm_thp_mode("/sys/kernel/mm/transparent_hugepage/enabled") == 1 ? 1 : 0;
+        atomic_store_explicit(&mode, m, memory_order_relaxed);
+    }
+    return m == 1;
+#else
+    return false;
 #endif
 }
 
@@ -526,6 +785,12 @@ static void* thread_trampoline(void* raw) {
     sigaddset(&urg, SIGURG);
     pthread_sigmask(SIG_BLOCK, &urg, NULL);
     ctx.fn(ctx.arg);
+    /* A heap this thread brought up (its first ray_alloc) stays registered
+     * after it ends, pools and all: hand it on as an idle heap for the next
+     * thread, as a pool worker does, rather than leave it to no owner and
+     * counted against the anonymous watermark for the rest of the process.
+     * A no-op when the thread never allocated, or already handed it on. */
+    ray_heap_abandon();
     return NULL;
 }
 
@@ -548,6 +813,30 @@ ray_err_t ray_thread_create(ray_thread_t* t, ray_thread_fn fn, void* arg) {
 ray_err_t ray_thread_join(ray_thread_t t) {
     int rc = pthread_join((pthread_t)t, NULL);
     return (rc == 0) ? RAY_OK : RAY_ERR_IO;
+}
+
+bool ray_thread_stack_bounds(uintptr_t* lo, uintptr_t* hi) {
+#if defined(RAY_OS_MACOS)
+    pthread_t self = pthread_self();
+    uintptr_t top = (uintptr_t)pthread_get_stackaddr_np(self);
+    size_t size = pthread_get_stacksize_np(self);
+    if (!top || !size || size > top) return false;
+    *lo = top - size;
+    *hi = top;
+    return true;
+#else
+    /* The main thread's size is its RLIMIT_STACK, as the kernel grows it. */
+    pthread_attr_t attr;
+    if (pthread_getattr_np(pthread_self(), &attr) != 0) return false;
+    void* addr = NULL;
+    size_t size = 0;
+    int rc = pthread_attr_getstack(&attr, &addr, &size);
+    pthread_attr_destroy(&attr);
+    if (rc != 0 || !addr || !size) return false;
+    *lo = (uintptr_t)addr;
+    *hi = (uintptr_t)addr + size;
+    return true;
+#endif
 }
 
 uint32_t ray_thread_count(void) {
@@ -1248,6 +1537,14 @@ void ray_vm_advise_willneed(void* ptr, size_t size) {
 }
 
 void ray_file_writeback_start(int fd, int64_t off, int64_t len) { (void)fd; (void)off; (void)len; }
+int  ray_file_writebehind_begin(const char* path) { (void)path; return -1; }
+void ray_file_writebehind_end(int fd) { (void)fd; }
+int64_t ray_file_writeback_errors(void) { return 0; }
+#ifdef DEBUG
+void ray_file_writeback_test_hold(bool on) { (void)on; }
+void ray_file_writeback_test_wait_held(void) {}
+void ray_file_writeback_test_fail(bool on) { (void)on; }
+#endif
 
 void ray_sleep_ms(int ms) { Sleep((DWORD)ms); }
 
@@ -1262,8 +1559,7 @@ void ray_vm_release(void* ptr, size_t size) {
     DiscardVirtualMemory(ptr, size);
 }
 
-void ray_vm_release_block(void* blk, size_t bsize, bool hugepage) {
-    (void)hugepage;
+void ray_vm_release_block(void* blk, size_t bsize) {
     if (bsize > 4096) ray_vm_release((char*)blk + 4096, bsize - 4096);
 }
 
@@ -1290,15 +1586,16 @@ void* ray_vm_alloc_aligned(size_t size, size_t alignment) {
 }
 
 bool ray_vm_hugepage(void* ptr, size_t size) { (void)ptr; (void)size; return false; }
+bool ray_vm_thp_enabled(void) { return false; }
 bool ray_vm_lock(void* ptr, size_t size) { (void)ptr; (void)size; return false; }
 void ray_vm_unlock(void* ptr, size_t size) { (void)ptr; (void)size; }
 int ray_vm_release_locked(void* ptr, size_t size) { ray_vm_release(ptr, size); return 0; }
-int ray_vm_release_block_locked(void* blk, size_t bsize, bool hugepage) {
-    ray_vm_release_block(blk, bsize, hugepage);
+int ray_vm_release_block_locked(void* blk, size_t bsize) {
+    ray_vm_release_block(blk, bsize);
     return 0;
 }
-int ray_vm_release_block_any(void* blk, size_t bsize, bool hugepage) {
-    ray_vm_release_block(blk, bsize, hugepage);
+int ray_vm_release_block_any(void* blk, size_t bsize) {
+    ray_vm_release_block(blk, bsize);
     return 0;
 }
 bool ray_os_has_ipc_lock(void) { return false; }
@@ -1317,6 +1614,7 @@ static DWORD WINAPI thread_trampoline(LPVOID raw) {
     ray_thread_trampoline_t ctx = *(ray_thread_trampoline_t*)raw;
     HeapFree(GetProcessHeap(), 0, raw);
     ctx.fn(ctx.arg);
+    ray_heap_abandon();   /* as on POSIX: the thread's heap goes idle, not orphaned */
     return 0;
 }
 
@@ -1339,6 +1637,15 @@ ray_err_t ray_thread_join(ray_thread_t t) {
     DWORD rc = WaitForSingleObject((HANDLE)t, INFINITE);
     CloseHandle((HANDLE)t);
     return (rc == WAIT_OBJECT_0) ? RAY_OK : RAY_ERR_IO;
+}
+
+bool ray_thread_stack_bounds(uintptr_t* lo, uintptr_t* hi) {
+    ULONG_PTR l = 0, h = 0;
+    GetCurrentThreadStackLimits(&l, &h);
+    if (!l || h <= l) return false;
+    *lo = (uintptr_t)l;
+    *hi = (uintptr_t)h;
+    return true;
 }
 
 uint32_t ray_thread_count(void) {
@@ -1428,6 +1735,7 @@ void ray_sem_signal(ray_sem_t* s) {
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <errno.h>        /* the failing call's errno, kept by ray_vm_map_file (#1886) */
 #include <fcntl.h>
 #include <unistd.h>
 #include "mem/sys.h"
@@ -1467,17 +1775,21 @@ void* ray_vm_map_file(const char* path, size_t* out_size) {
     if (fd < 0) return NULL;
 
     struct stat st;
-    if (fstat(fd, &st) != 0 || st.st_size <= 0) {
+    int st_rc = fstat(fd, &st);
+    if (st_rc != 0 || st.st_size <= 0) {
+        int e = st_rc != 0 ? errno : 0;
         close(fd);
         if (out_size) *out_size = 0;
+        errno = e;   /* the failing call's, or 0 for an empty file (#1886) */
         return NULL;
     }
 
     size_t len = (size_t)st.st_size;
     void* p = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0);
+    int map_errno = errno;
     close(fd);
 
-    if (p == MAP_FAILED) return NULL;
+    if (p == MAP_FAILED) { errno = map_errno; return NULL; }
     ray_sys_track_file_add((int64_t)len);
     if (out_size) *out_size = len;
     return p;
@@ -1519,13 +1831,20 @@ void ray_vm_advise_willneed(void* ptr, size_t size) {
     if (ptr && size) atomic_fetch_add_explicit(&vm_willneed_bytes, size, memory_order_relaxed);
 }
 void ray_file_writeback_start(int fd, int64_t off, int64_t len) { (void)fd; (void)off; (void)len; }
+int  ray_file_writebehind_begin(const char* path) { (void)path; return -1; }
+void ray_file_writebehind_end(int fd) { (void)fd; }
+int64_t ray_file_writeback_errors(void) { return 0; }
+#ifdef DEBUG
+void ray_file_writeback_test_hold(bool on) { (void)on; }
+void ray_file_writeback_test_wait_held(void) {}
+void ray_file_writeback_test_fail(bool on) { (void)on; }
+#endif
 void ray_sleep_ms(int ms)                          { (void)ms; }
 bool ray_vm_resident(const void* ptr, size_t size)  { (void)ptr; (void)size; return true; }
 size_t ray_vm_resident_end(const void* ptr, size_t size) { (void)ptr; return size; }
 void ray_vm_release(void* ptr, size_t size)         { (void)ptr; (void)size; }
 
-void ray_vm_release_block(void* blk, size_t bsize, bool hugepage) {
-    (void)hugepage;
+void ray_vm_release_block(void* blk, size_t bsize) {
     if (bsize > 4096) ray_vm_release((char*)blk + 4096, bsize - 4096);
 }
 
@@ -1539,15 +1858,16 @@ void* ray_vm_alloc_aligned(size_t size, size_t alignment) {
 }
 
 bool ray_vm_hugepage(void* ptr, size_t size) { (void)ptr; (void)size; return false; }
+bool ray_vm_thp_enabled(void) { return false; }
 bool ray_vm_lock(void* ptr, size_t size) { (void)ptr; (void)size; return false; }
 void ray_vm_unlock(void* ptr, size_t size) { (void)ptr; (void)size; }
 int ray_vm_release_locked(void* ptr, size_t size) { ray_vm_release(ptr, size); return 0; }
-int ray_vm_release_block_locked(void* blk, size_t bsize, bool hugepage) {
-    ray_vm_release_block(blk, bsize, hugepage);
+int ray_vm_release_block_locked(void* blk, size_t bsize) {
+    ray_vm_release_block(blk, bsize);
     return 0;
 }
-int ray_vm_release_block_any(void* blk, size_t bsize, bool hugepage) {
-    ray_vm_release_block(blk, bsize, hugepage);
+int ray_vm_release_block_any(void* blk, size_t bsize) {
+    ray_vm_release_block(blk, bsize);
     return 0;
 }
 bool ray_os_has_ipc_lock(void) { return false; }
@@ -1567,6 +1887,7 @@ ray_err_t ray_thread_join(ray_thread_t t) {
 }
 
 uint32_t ray_thread_count(void) { return 1; }
+bool ray_thread_stack_bounds(uintptr_t* lo, uintptr_t* hi) { (void)lo; (void)hi; return false; }
 uint32_t ray_cpu_set_count(void) { return ray_thread_count(); }
 void     ray_cpu_set_test_min_bytes(size_t n) { (void)n; }
 int64_t ray_os_cgroup_mem_limit(void) { return 0; }
@@ -1611,6 +1932,145 @@ uint64_t ray_cache_llc_bytes(void) {
     return cache_llc_probe();
 }
 
+/* ---- Free huge-page blocks (platform.h) ---------------------------------- */
+size_t ray_vm_pmd_size(void) {
+#if defined(RAY_OS_LINUX)
+    static _Atomic(size_t) cached = 1;   /* 1: unread */
+    size_t v = atomic_load_explicit(&cached, memory_order_relaxed);
+    if (v == 1) {
+        v = 0;
+        size_t pg = vm_page_size();
+        int fd = open("/sys/kernel/mm/transparent_hugepage/hpage_pmd_size", O_RDONLY | O_CLOEXEC);
+        if (fd >= 0) {
+            char buf[32];
+            ssize_t n = read(fd, buf, sizeof(buf) - 1);
+            close(fd);
+            if (n > 0) {
+                buf[n] = '\0';
+                unsigned long long b = strtoull(buf, NULL, 10);
+                if (b > pg && (b & (b - 1)) == 0 && b <= ((unsigned long long)1 << 40)) v = (size_t)b;
+            }
+        } else {
+#if defined(__x86_64__)
+            if (pg == 4096) v = (size_t)2 << 20;
+#endif
+        }
+        atomic_store_explicit(&cached, v, memory_order_relaxed);
+    }
+    return v;
+#else
+    return 0;
+#endif
+}
+
+#if defined(RAY_OS_LINUX)
+#ifdef DEBUG
+static _Atomic(const char*) vm_buddyinfo_test_path;
+void ray_vm_test_buddyinfo_path_set(const char* path) {
+    atomic_store_explicit(&vm_buddyinfo_test_path, path, memory_order_relaxed);
+}
+#endif
+
+typedef struct {
+    int64_t* bytes;
+    int      ids[RAY_VM_MAX_NODES];
+    int      max, nodes, pmd_order;
+    size_t   page;
+} vm_buddy_t;
+
+/* One /proc/buddyinfo line, "Node 0, zone   Normal  87078  43481 ...": the
+ * node, the zone's name, and the free block count of each order from 0.
+ * The orders from the PMD order up add (count << order) pages to the
+ * node's sum.  False for a line of another shape. */
+static bool vm_buddy_line(vm_buddy_t* b, char* s) {
+    while (*s == ' ' || *s == '\t') s++;
+    if (!*s) return true;   /* a blank line */
+    if (strncmp(s, "Node ", 5) != 0) return false;
+    char* e;
+    long id = strtol(s + 5, &e, 10);
+    if (e == s + 5 || id < 0 || id > INT32_MAX || *e != ',') return false;
+    s = e + 1;
+    while (*s == ' ') s++;
+    if (strncmp(s, "zone", 4) != 0 || (s[4] != ' ' && s[4] != '\t')) return false;
+    s += 4;
+    while (*s == ' ' || *s == '\t') s++;
+    if (!*s) return false;
+    while (*s && *s != ' ' && *s != '\t') s++;   /* the zone's name */
+    int slot = -1;
+    for (int i = 0; i < b->nodes; i++)
+        if (b->ids[i] == (int)id) { slot = i; break; }
+    if (slot < 0) {
+        if (b->nodes >= b->max) return false;
+        slot = b->nodes++;
+        b->ids[slot] = (int)id;
+        b->bytes[slot] = 0;
+    }
+    int order = 0;
+    for (;; order++) {
+        while (*s == ' ' || *s == '\t') s++;
+        if (!*s) break;
+        if (*s < '0' || *s > '9') return false;
+        unsigned long long n = strtoull(s, &e, 10);
+        s = e;
+        if (order < b->pmd_order || n == 0) continue;
+        if (order >= 40) return false;
+        uint64_t block = (uint64_t)b->page << order;
+        uint64_t have = (uint64_t)b->bytes[slot];
+        uint64_t room = (uint64_t)INT64_MAX - have;
+        b->bytes[slot] = n > room / block ? INT64_MAX : (int64_t)(have + n * block);
+    }
+    return order > 0;
+}
+#elif defined(DEBUG)
+void ray_vm_test_buddyinfo_path_set(const char* path) { (void)path; }
+#endif
+
+int ray_vm_free_huge_bytes(int64_t* bytes, int max) {
+#if defined(RAY_OS_LINUX)
+    size_t pg = vm_page_size(), pmd = ray_vm_pmd_size();
+    if (!bytes || max <= 0 || pmd <= pg) return 0;
+    vm_buddy_t b = { .bytes = bytes, .max = max < RAY_VM_MAX_NODES ? max : RAY_VM_MAX_NODES,
+                     .page = pg };
+    while (((size_t)pg << b.pmd_order) < pmd) b.pmd_order++;
+    const char* path = "/proc/buddyinfo";
+#ifdef DEBUG
+    const char* tp = atomic_load_explicit(&vm_buddyinfo_test_path, memory_order_relaxed);
+    if (tp) path = tp;
+#endif
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return 0;
+    /* Line by line through a stack buffer: a line holds a node, a zone and
+     * a dozen or so counts, far below its size. */
+    char buf[2048];
+    size_t len = 0;
+    bool ok = true, eof = false;
+    while (ok) {
+        char* nl = len ? memchr(buf, '\n', len) : NULL;
+        if (!nl && !eof) {
+            if (len >= sizeof(buf) - 1) { ok = false; break; }   /* a line past the buffer */
+            ssize_t n = read(fd, buf + len, sizeof(buf) - 1 - len);
+            if (n < 0 && errno == EINTR) continue;
+            if (n < 0) { ok = false; break; }
+            if (n == 0) eof = true;
+            len += (size_t)n;
+            continue;
+        }
+        if (!nl && len == 0) break;               /* the end */
+        size_t take = nl ? (size_t)(nl - buf) : len;   /* the last line may lack its newline */
+        buf[take] = '\0';
+        ok = vm_buddy_line(&b, buf);
+        size_t used = nl ? take + 1 : take;
+        memmove(buf, buf + used, len - used);
+        len -= used;
+    }
+    close(fd);
+    return ok ? b.nodes : 0;
+#else
+    (void)bytes; (void)max;
+    return 0;
+#endif
+}
+
 /* ---- I/O counters for the traces ----------------------------------------- */
 void ray_io_counters(bool thread, ray_io_counters_t* out) {
     *out = (ray_io_counters_t){0};
@@ -1633,4 +2093,64 @@ void ray_io_counters(bool thread, ray_io_counters_t* out) {
 #else
     (void)thread;
 #endif
+}
+
+/* ---- The stack floor for recursion guards (platform.h) ------------------- */
+static RAY_TLS uintptr_t ray_stack_floor_tl;   /* 0: not read yet; 1: no bound */
+#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
+  #define RAY_STACK_SANITIZED 1
+#elif defined(__has_feature)
+  #if __has_feature(address_sanitizer) || __has_feature(thread_sanitizer)
+    #define RAY_STACK_SANITIZED 1
+  #endif
+#endif
+/* The reserve is a sixteenth of the stack, between 64 KB and 512 KB.  A
+ * sanitizer build's frames reach 64 KB and more (the bytecode VM's, under
+ * ASan at -O0), so there it is an eighth, between 256 KB and 1 MB: one
+ * level of the deepest recursion must fit between two checks.  Never more
+ * than half the stack. */
+/* Out of line and cold: inlined into ray_stack_short, its locals brought a
+ * frame and a stack-protector canary into every check.  The reserve is
+ * sized on the stack left below this frame: glibc keeps a thread's static
+ * TLS (about 87 KB here) at the top of the block it reports, and a thread
+ * may keep large objects on its stack before the first check. */
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline, cold))
+#endif
+static uintptr_t ray_stack_floor_read(void) {
+    uintptr_t lo, hi;
+    if (!ray_thread_stack_bounds(&lo, &hi) || hi <= lo) return ray_stack_floor_tl = 1;
+#if defined(__GNUC__) || defined(__clang__)
+    uintptr_t here = (uintptr_t)__builtin_frame_address(0);
+    if (here > lo && here < hi) hi = here;
+#endif
+    uintptr_t size = hi - lo;
+#if defined(RAY_STACK_SANITIZED)
+    uintptr_t reserve = size / 8, rmin = (uintptr_t)256 << 10, rmax = (uintptr_t)1 << 20;
+#else
+    uintptr_t reserve = size / 16, rmin = (uintptr_t)64 << 10, rmax = (uintptr_t)512 << 10;
+#endif
+    if (reserve < rmin) reserve = rmin;
+    if (reserve > rmax) reserve = rmax;
+    if (reserve > size / 2) reserve = size / 2;
+    return ray_stack_floor_tl = lo + reserve;
+}
+
+bool ray_stack_short(void) {
+    uintptr_t floor = ray_stack_floor_tl;
+    if (RAY_UNLIKELY(!floor)) floor = ray_stack_floor_read();
+#if defined(__GNUC__) || defined(__clang__)
+    /* This frame, just below the caller's: a local's address may lie on a
+     * sanitizer's fake stack, which is not the thread's. */
+    uintptr_t pos = (uintptr_t)__builtin_frame_address(0);
+#else
+    volatile char here = 0;
+    uintptr_t pos = (uintptr_t)&here;
+#endif
+    return pos < floor;
+}
+
+bool ray_env_flag(const char* name) {
+    const char* v = getenv(name);
+    return v && *v && strcmp(v, "0") != 0;
 }

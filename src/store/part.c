@@ -26,7 +26,9 @@
 #elif !defined(RAY_OS_WINDOWS)
 #define _GNU_SOURCE
 #endif
+#include "core/termesc.h"   /* paths in traces printed escaped (#1935) */
 #include "part.h"
+#include "core/platform.h"   /* ray_env_flag */
 #include "table/table.h"
 #include "store/enccol.h"
 #include "store/encw.h"      /* ray_encw_null_image */
@@ -42,6 +44,10 @@
 #include "core/numparse.h"  /* ray_parse_i64 — overflow-checked integer names */
 #include "lang/format.h"     /* ray_type_name */
 #include <string.h>
+#include <errno.h>
+#include "core/errpath.h"
+/* a path as messages show it: a long one by its tail (#1886) */
+#define EPATH(p) ray_err_path((p), (char[RAY_ERR_PATH_MAX + 1]){0})
 #include <stdio.h>
 #include <stdlib.h>
 #include <inttypes.h>
@@ -53,8 +59,7 @@
  * 2024.02.31 through; parse_date_dir then silently normalised them into a
  * different real day (2024.03.02) — a mislabelled partition key.  Validate the
  * day against the leap-aware length of its month instead. */
-static bool is_date_dir(const char* name) {
-    if (strlen(name) != 10) return false;
+static bool is_date_text(const char* name) {
     if (name[4] != '.' || name[7] != '.') return false;
     for (int i = 0; i < 10; i++) {
         if (i == 4 || i == 7) continue;
@@ -68,6 +73,41 @@ static bool is_date_dir(const char* name) {
     int leap = date_leap_year(year);
     int dim  = (int)(MONTHDAYS[leap][month] - MONTHDAYS[leap][month - 1]);
     return day <= dim;
+}
+
+static bool is_date_dir(const char* name) {
+    return strlen(name) == 10 && is_date_text(name);
+}
+
+static int32_t parse_date_dir(const char* name);
+
+/* Parse "YYYY.MM.DD.HH.MM.SS" → nanoseconds since 2000-01-01; false when
+ * the value does not fit int64 (years outside about 1708-2292). */
+static bool parse_ts_dir(const char* name, int64_t* out) {
+    int64_t secs = ((name[11]-'0')*10 + (name[12]-'0')) * 3600
+                 + ((name[14]-'0')*10 + (name[15]-'0')) * 60
+                 +  (name[17]-'0')*10 + (name[18]-'0');
+    int64_t v;
+    return !__builtin_add_overflow((int64_t)parse_date_dir(name) * 86400, secs, &v) &&
+           !__builtin_mul_overflow(v, 1000000000LL, out);
+}
+
+/* Validate YYYY.MM.DD.HH.MM.SS: exactly 19 chars, a real calendar date, a
+ * time of day and a value that fits a TIMESTAMP.  Fixed width, so string
+ * order is chronological. */
+static bool is_ts_dir(const char* name) {
+    if (strlen(name) != 19) return false;
+    if (name[10] != '.' || name[13] != '.' || name[16] != '.') return false;
+    for (int i = 11; i < 19; i++) {
+        if (i == 13 || i == 16) continue;
+        if (name[i] < '0' || name[i] > '9') return false;
+    }
+    if (!is_date_text(name)) return false;
+    int hour = (name[11] - '0') * 10 + (name[12] - '0');
+    int min  = (name[14] - '0') * 10 + (name[15] - '0');
+    int sec  = (name[17] - '0') * 10 + (name[18] - '0');
+    int64_t ns;
+    return hour <= 23 && min <= 59 && sec <= 59 && parse_ts_dir(name, &ns);
 }
 
 /* Digit-only name: integer-shaped.  Names get here through the digit/dot
@@ -90,8 +130,9 @@ static bool parse_int_dir(const char* s, int64_t* out) {
 }
 
 /* Classify a partition set by its directory names into the MAPCOMMON key
- * type: all YYYY.MM.DD → DATE; all digit-only and within int64 → I64;
- * anything else → SYM (opaque names in string order).
+ * type: all YYYY.MM.DD → DATE; all YYYY.MM.DD.HH.MM.SS → TIMESTAMP; all
+ * digit-only and within int64 → I64; anything else → SYM (opaque names in
+ * string order).
  *
  * A digit-only name past int64 in an otherwise all-integer set is
  * RAY_ERR_CORRUPT with *out_bad = its index rather than a fall-back to SYM:
@@ -101,16 +142,18 @@ static bool parse_int_dir(const char* s, int64_t* out) {
  * is as valid there as any other. */
 static ray_err_t infer_mc_type(char** part_dirs, int64_t part_count,
                                uint8_t* out_type, int64_t* out_bad) {
-    bool all_date = true, all_digits = true;
+    bool all_date = true, all_ts = true, all_digits = true;
     int64_t unfit = -1;                  /* first digit-only name past int64 */
-    for (int64_t i = 0; i < part_count && (all_date || all_digits); i++) {
+    for (int64_t i = 0; i < part_count && (all_date || all_ts || all_digits); i++) {
         const char* name = part_dirs[i];
         if (all_date && !is_date_dir(name)) all_date = false;
+        if (all_ts && !is_ts_dir(name)) all_ts = false;
         if (all_digits && !is_digits(name)) all_digits = false;
         int64_t v;
         if (all_digits && unfit < 0 && !parse_int_dir(name, &v)) unfit = i;
     }
     if (all_date) { *out_type = RAY_MC_DATE; return RAY_OK; }
+    if (all_ts) { *out_type = RAY_MC_TIMESTAMP; return RAY_OK; }
     if (!all_digits) { *out_type = RAY_MC_SYM; return RAY_OK; }
     if (unfit >= 0) { *out_bad = unfit; return RAY_ERR_CORRUPT; }
     *out_type = RAY_MC_I64;
@@ -169,7 +212,7 @@ static int int_name_cmp(const void* a, const void* b) {
  * collect_part_dirs — scan db_root for partition directories
  *
  * Collects directory names that match digit/dot pattern, classifies the set
- * (*out_mc_type: RAY_MC_DATE / I64 / SYM) and sorts it into partition-key
+ * (*out_mc_type: RAY_MC_DATE / TIMESTAMP / I64 / SYM) and sorts it into partition-key
  * order — by value for an integer set, else by name.  Every consumer relies
  * on that order: ray_read_parted emits the MAPCOMMON keys in it (and query
  * paths take DATE keys as ascending), ray_parted_tables and ray_parted_fill
@@ -742,15 +785,15 @@ void ray_parted_cache_clear(void) {
  * -------------------------------------------------------------------------- */
 
 ray_t* ray_read_parted(const char* db_root, const char* table_name) {
-    if (!db_root || !table_name) return ray_error("io", NULL);
-    bool trace = getenv("RAY_CSV_TRACE") != NULL;
+    if (!db_root || !table_name) return ray_error("io", "parted load: no root or table name");
+    bool trace = ray_env_flag("RAY_CSV_TRACE");
     if (trace)
-        fprintf(stderr, "parted.get: root=%s table=%s\n", db_root, table_name);
+        ray_esc_fprintf(stderr, "parted.get: root=%s table=%s\n", db_root, table_name);
 
     /* Validate table_name: no path separators or traversal */
     if (strchr(table_name, '/') || strchr(table_name, '\\') ||
         strstr(table_name, "..") || table_name[0] == '.')
-        return ray_error("io", NULL);
+        return ray_error("io", "parted load: table name '%s' must be a plain name (no '/', '..' or leading '.')", EPATH(table_name));
 
     /* Release unused domains before opening a possibly rebuilt root. */
     ray_parted_cache_prune();
@@ -759,7 +802,7 @@ ray_t* ray_read_parted(const char* db_root, const char* table_name) {
     char sym_path[1024];
     int sn = snprintf(sym_path, sizeof(sym_path), "%s/.sym", db_root);
     if (sn < 0 || (size_t)sn >= sizeof(sym_path))
-        return ray_error("io", NULL);
+        return ray_error("io", "parted load \"%s\": the symfile path is too long", EPATH(db_root));
 
     /* Open root/sym ONCE as the shared FILE domain for every partition's
      * SYM columns (sym-domain spec: partitions have no own symfiles; the
@@ -835,7 +878,7 @@ ray_t* ray_read_parted(const char* db_root, const char* table_name) {
         if (reused) reused_n++;
         if (!part_tables[p] || RAY_IS_ERR(part_tables[p])) {
             if (trace)
-                fprintf(stderr, "parted.get: splayed load failed part=%" PRId64 " path=%s err=%s\n",
+                ray_esc_fprintf(stderr, "parted.get: splayed load failed part=%" PRId64 " path=%s err=%s\n",
                         p, path,
                         part_tables[p] && RAY_IS_ERR(part_tables[p])
                             ? ray_err_code(part_tables[p]) : "io");
@@ -913,9 +956,10 @@ ray_t* ray_read_parted(const char* db_root, const char* table_name) {
     /* ---- MAPCOMMON column (first) ---- */
     {
         /* key_values type matches inferred partition key type */
-        int8_t kv_type = (mc_type == RAY_MC_DATE) ? RAY_DATE
-                       : (mc_type == RAY_MC_I64)  ? RAY_I64
-                       :                           RAY_SYM;
+        int8_t kv_type = (mc_type == RAY_MC_DATE)      ? RAY_DATE
+                       : (mc_type == RAY_MC_TIMESTAMP) ? RAY_TIMESTAMP
+                       : (mc_type == RAY_MC_I64)       ? RAY_I64
+                       :                                RAY_SYM;
         ray_t* key_values = ray_vec_new(kv_type, part_count);
         ray_t* row_counts = ray_vec_new(RAY_I64, part_count);
         if (!key_values || RAY_IS_ERR(key_values) ||
@@ -931,6 +975,12 @@ ray_t* ray_read_parted(const char* db_root, const char* table_name) {
             int32_t* kv_data = (int32_t*)ray_data(key_values);
             for (int64_t p = 0; p < part_count; p++) {
                 kv_data[p] = parse_date_dir(part_dirs[p]);
+                rc_data[p] = ray_table_nrows(part_tables[p]);
+            }
+        } else if (mc_type == RAY_MC_TIMESTAMP) {
+            int64_t* kv_data = (int64_t*)ray_data(key_values);
+            for (int64_t p = 0; p < part_count; p++) {
+                parse_ts_dir(part_dirs[p], &kv_data[p]);   /* fit checked by is_ts_dir */
                 rc_data[p] = ray_table_nrows(part_tables[p]);
             }
         } else if (mc_type == RAY_MC_I64) {
@@ -1072,7 +1122,7 @@ fail_dirs:
     ray_free_raw(part_dirs);
     if (dom) ray_sym_domain_release(dom);
 
-    return part_err ? part_err : ray_error("io", NULL);
+    return part_err ? part_err : ray_error("io", "parted load \"%s\": no partition of table '%s' could be read", EPATH(db_root), table_name);
 }
 
 /* --------------------------------------------------------------------------
@@ -1165,7 +1215,7 @@ static ray_t* empty_table_like(ray_t* tmpl) {
         if (!ecol || RAY_IS_ERR(ecol)) { ray_release(out); return ecol ? ecol : ray_error("oom", NULL); }
         ray_t* nout = ray_table_add_col(out, ray_table_col_name(tmpl, c), ecol);
         ray_release(ecol);
-        if (!nout || RAY_IS_ERR(nout)) { ray_release(out); return nout ? nout : ray_error("oom", NULL); }
+        if (!nout || RAY_IS_ERR(nout)) return nout ? nout : ray_error("oom", NULL);   /* out consumed by add_col (#1864) */
         out = nout;
     }
     return out;
@@ -1182,7 +1232,7 @@ static ray_t* empty_table_like(ray_t* tmpl) {
  * Returns a sorted RAY_SYM vector suitable for ray_read_parted, or an error.
  * -------------------------------------------------------------------------- */
 ray_t* ray_parted_tables(const char* db_root) {
-    if (!db_root || !*db_root) return ray_error("io", NULL);
+    if (!db_root || !*db_root) return ray_error("io", "parted tables: no root");
 
     char** part_dirs = NULL;
     int64_t part_count = 0;
@@ -1241,7 +1291,7 @@ ray_t* ray_parted_tables(const char* db_root) {
  * (empty vector when nothing needed fixing), or an error.
  * -------------------------------------------------------------------------- */
 ray_t* ray_parted_fill(const char* db_root) {
-    if (!db_root || !*db_root) return ray_error("io", NULL);
+    if (!db_root || !*db_root) return ray_error("io", "parted fill: no root");
 
     char** part_dirs = NULL;
     int64_t part_count = 0;
@@ -1317,7 +1367,7 @@ ray_t* ray_parted_fill(const char* db_root) {
                 ray_t* full = ray_read_splayed(tdir, sym_path);
                 if (!full || RAY_IS_ERR(full)) {
                     err = full ? ray_err_from_obj(full) : RAY_ERR_OOM;
-                    const char* detail = ray_error_msg();
+                    const char* detail = ray_err_msg(full);
                     snprintf(cause, sizeof(cause), "table %s (partition %s): %s",
                              tname, part_dirs[templ],
                              detail && *detail ? detail : "template read failed");
@@ -1328,7 +1378,7 @@ ray_t* ray_parted_fill(const char* db_root) {
                 ray_release(full);
                 if (!empty_tbl || RAY_IS_ERR(empty_tbl)) {
                     err = empty_tbl ? ray_err_from_obj(empty_tbl) : RAY_ERR_OOM;
-                    const char* detail = ray_error_msg();
+                    const char* detail = ray_err_msg(empty_tbl);
                     snprintf(cause, sizeof(cause), "table %s: %s", tname,
                              detail && *detail ? detail : "empty table construction failed");
                     if (empty_tbl) ray_error_free(empty_tbl);

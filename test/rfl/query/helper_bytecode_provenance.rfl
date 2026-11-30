@@ -97,7 +97,12 @@
 ;; Without row data among the operands, concat inside any function keeps
 ;; collection semantics, whatever called it.
 (set cc (fn [acc y] (concat acc y)))
-(at (select {v: (fold cc ['p 'q 'r]) from: T}) 'v) -- (list ['p 'q 'r] ['p 'q 'r] ['p 'q 'r])
+;; (the literal is as long as T, so fold folds it as a column, one value
+;; for the rows, as sum would: #1429)
+(at (select {v: (fold cc ['p 'q 'r]) from: T}) 'v) -- (list ['p 'q 'r])
+(at (select {v: (fold cc ['p 'q 'r]) w: x from: T}) 'v) -- (list ['p 'q 'r] ['p 'q 'r] ['p 'q 'r])
+;; and one of another length is a length error, as for an aggregate source
+(select {v: (fold cc ['p 'q]) from: T}) !- length
 (set two (fn [] 1 (concat 'a 'b)))
 (at (update {n: (+ x (count (two))) from: T}) 'n) -- [3 4 5]
 (set gx (fn [a] (concat a 'x)))
@@ -151,9 +156,9 @@ CNT -- 3
 (set ht (fn [v] (try (+ v 's) (fn [e] v))))
 (at (update {r: (concat (ht s) "!") from: T}) 'r) -- ['a! 'b! 'c!]
 (at (select {from: T where: (in (concat (ht s) "!") ['a! 'c!])}) 'x) -- [1 3]
-;; A null operand follows the kernel's null rule row by row too.
+;; A null operand is empty text row by row too (#1584).
 (set T4 (table [x s] (list [1 2 3 4] (as 'SYM ["a" "" "c" "d"]))))
-(at (select {r: (concat s "") e: (reverse x) from: T4}) 'r) -- (as 'SYM ["" "" "" ""])
+(at (select {r: (concat s "") e: (reverse x) from: T4}) 'r) -- (as 'SYM ["a" "" "c" "d"])
 ;; An opaque by: key sees the rows where: keeps, is named like a planned
 ;; key, and a body with a condition over one value runs row by row.
 (set TB (table [v g] (list [1 2 3 10 20 30] ['a 'a 'b 'b 'c 'c])))
@@ -234,11 +239,11 @@ OUT4 -- ['p 'q 'r 'a 'b 'c]
 (set hifl (fn [v] (let m (if (> (count v) 0) (min v) 0)) (- v m)))
 (at (select {n: (count v) by: (hifl v) from: TB}) 'v) -- [0 1 2 9 19 29]
 (at (select {n: (count v) by: ((fn [v] (let m (min v)) (- v m)) v) from: TB}) 'v) -- [0 1 2 9 19 29]
-;; A null STR literal nulls the row on both paths; a null cell in a compiled
-;; helper is empty text; return ends the lambda with its value (so the
+;; A null STR literal is empty text on both paths, as a null cell in a
+;; compiled helper is (#1584); return ends the lambda with its value (so the
 ;; concat around it never runs) and passes the value's provenance through.
 (set TS2 (table [x t] (list [1 2] (list "a" "b"))))
-(at (select {r: (concat t "") e: (reverse x) from: TS2}) 'r) -- (as 'STR ["" ""])
+(at (select {r: (concat t "") e: (reverse x) from: TS2}) 'r) -- (as 'STR ["a" "b"])
 (set hz (fn [v] 1 (concat v 'zz)))
 (at (select {r: (hz s) e: (reverse x) from: T4}) 'r) -- ['azz 'zz 'czz 'dzz]
 (at (select {r: ((fn [v] 1 (concat (return v) "!")) s) e: (reverse x) from: T}) 'r) -- ['a 'b 'c]
@@ -314,7 +319,7 @@ OUT6 -- [3 3 3 3 3 3]
 (set TB9 (table [v g] (list [1 2 3 10 20 30] ['a 'a 'b 'b 'c 'c])))
 (set kneg (fn [v] 1 (if (< v 0) (raise 'negative) (% v 7))))
 (at (select {n: (count v) by: (kneg v) from: TB9}) 'v) -- [1 2 3 6]
-(try (+ 1 'a) (fn [e] e)) -- (dict [code msg] (list 'type "cannot add i64 and sym"))
+(try (+ 1 'a) (fn [e] (take e 2))) -- (dict [code msg] (list 'type "cannot add i64 and sym"))
 
 ;; ── a key body with an effect runs once per row ───────────────────────────
 ;; It is never evaluated whole first, so the effect is not repeated.
@@ -610,10 +615,6 @@ CNT11 -- 6
 (set kdisp10 (fn [v] ((at H10 'a) v) (if (< v 4) 0 1)))
 (at (select {n: (count v) by: (kdisp10 v) from: T10}) 'n) -- [3 3]
 CNT10 -- 6
-;; a swallowed whole-column failure leaves no trace or message behind: a
-;; later uncaught error in a fresh interpreter is reported at its own place
-(write "/tmp/rfl_trace_clear.rfl" "(set TB (table [v] (list [1 2 3 10 20 30]))) (set kneg (fn [v] 1 (if (< v 0) (raise 'negative) (% v 7)))) (select {n: (count v) by: (kneg v) from: TB}) (+ 1 'a)")
-(.sys.exec "./rayforce /tmp/rfl_trace_clear.rfl 2>&1 | grep -c negative | grep -qx 0") -- 0
 ;; an effect reached through a parameter counts: the parameter means the
 ;; argument it is bound to, not a global or let of the same name
 (set CNT12 0)

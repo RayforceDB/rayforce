@@ -12,7 +12,7 @@
 (.sys.gc 0) -- 0
 (.sys.gc 0 0) !- arity
 (count (.sys.info)) -- 6
-(count (.sys.mem)) -- 21
+(count (.sys.mem)) -- 26
 (count (.sys.build)) -- 2
 ;; The namespace roots themselves are real dicts — typing just
 ;; `.sys` at the REPL returns a dict with every `.sys.*` entry
@@ -23,18 +23,18 @@
 (type .fs) -- 'DICT
 (type .ipc) -- 'DICT
 (type .csv) -- 'DICT
-(count .sys) -- 12
-;; gc, exec, build, mem, info, cmd, timeit, listen, env, args, prof, querylog
+(count .sys) -- 15
+;; gc, exec, build, mem, info, cmd, timeit, listen, trust, env, args, prof, querylog, join, profile
 (count .os) -- 2
 ;; getenv, setenv
 (count .fs) -- 2
 ;; size, list
-(count .ipc) -- 8
-;; open, close, send, post, handle, auto_journal_eval, txlimit, transport
+(count .ipc) -- 9
+;; open, close, send, post, handle, handles, auto_journal_eval, txlimit, transport
 ;; outside an auto-journaled IPC request the scope predicate is false
 (.ipc.auto_journal_eval) -- false
-(count .log) -- 10
-;; open, write, replay, validate, roll, snapshot, sync, close, purge, status
+(count .log) -- 12
+;; open, write, replay, replay_report, validate, roll, snapshot, sync, close, purge, status, posts
 (count .csv) -- 4
 ;; read, splayed, parted, write
 ;; .db.* — three-level reserved namespace for storage I/O.  The
@@ -45,9 +45,10 @@
 (type .db.splayed) -- 'DICT
 (type .db.parted) -- 'DICT
 (count .db) -- 2          ;; splayed, parted
-(count .db.splayed) -- 2  ;; set, get
+(count .db.splayed) -- 3  ;; set, append, get
 (count .db.parted) -- 3   ;; get, tables, fill
 (nil? (resolve '.db.splayed.set))    -- false
+(nil? (resolve '.db.splayed.append)) -- false
 (nil? (resolve '.db.splayed.get))    -- false
 (nil? (resolve '.db.parted.get))     -- false
 (nil? (resolve '.db.parted.tables))  -- false
@@ -82,9 +83,6 @@
 (nil? .ipc.post) -- false
 (nil? .csv.read) -- false
 (nil? .csv.write) -- false
-;; Python compatibility aliases resolve to the same CSV builtins.
-(nil? read-csv) -- false
-(nil? write-csv) -- false
 ;; Old names must NOT resolve — we committed to no backward compat.
 gc !- name
 getenv !- name
@@ -157,3 +155,7 @@ myns.x -- 1
 ;; `.ipc.handle` outside any hook reads -1 — the thread-local default.
 (.ipc.handle) -- -1
 (.ipc.handle 0) -- -1
+;; the compatibility aliases read-csv and write-csv are removed: .csv.read
+;; and .csv.write are the names (#1826)
+read-csv !- name
+write-csv !- name

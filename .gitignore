@@ -5,6 +5,8 @@
 *.dylib
 rayforce
 rayforce.test
+# the example CI links against the shared library (ci.yml)
+analytics-shared
 build/
 build_*/
 # `make install-headers` staging tree (see Makefile)
@@ -56,6 +58,8 @@ compile_commands.json
 rayforce.tsan
 rayforce.test.tsan
 rayforce.test.rel
+rayforce.test.fast
+*.times
 
 # Fuzzing: grown corpus and crash artifacts stay local; only fuzz/seeds/ is committed
 fuzz/corpus/

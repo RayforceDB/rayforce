@@ -66,7 +66,7 @@
 ;; element type mismatch in F64 column (non-promotable) → type
 (table ['a] (list (list 1.5 'x))) !- type
 ;; element type mismatch in BOOL column → type
-(table ['a] (list (list true 5))) !- type
+(table ['a] (list (list true "x"))) !- type
 ;; element type mismatch in SYM column → type
 (table ['a] (list (list 'a 5))) !- type
 ;; element type mismatch in STR column → type (line 1328)
@@ -240,9 +240,13 @@
 ;; error via op_storeglobal's err != RAY_OK arm (eval.c:1860).
 (bad_set_fn) !- reserve
 ;; Trap catches it; a non-raise error hands the handler its code and
-;; message (none here: the opcode rebuilds the error from its code), not
-;; the error object.
-(try (bad_set_fn) (fn [e] e)) -- (dict [code msg] (list 'reserve ""))
+;; message (the opcode rebuilds the error from its code and names the
+;; binding), not the error object.
+(try (bad_set_fn) (fn [e] (take e 2))) -- (dict [code msg] (list 'reserve "set: cannot bind '.sys.gc' (reserve)"))
+;; Raised inside a function: the dict also has its frames (`trace`), the
+;; body's and the top-level call's.
+(try (bad_set_fn) (fn [e] (key e))) -- [code msg trace]
+(try (bad_set_fn) (fn [e] (count (at e 'trace)))) -- 2
 ;; (set <param> <val>) — compile.c:236 special case where set's value
 ;; uses a slot-bound parameter (regression covered by commit 90cf600).
 ;; Exercises OP_STOREGLOBAL with a value compiled from a slot ref.
@@ -258,10 +262,10 @@ captured_x -- 77
 ;; argc > 64: a lambda call with 65 args trips the domain guard.
 ;; Build a fn that accepts 65 params (compile fails > 64 too — fall
 ;; through to tree-walk).  We use a non-existent fn so just count args.
-;; Use vary `list` test first: 65 evaluated args triggers RAY_VARY 65>64.
+;; `list` can grow past 64; another variadic builtin still tests the guard.
 (count (list 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36 37 38 39 40 41 42 43 44 45 46 47 48 49 50 51 52 53 54 55 56 57 58 59 60 61 62 63 64)) -- 64
-;; 65 args → ray_eval RAY_VARY argc>64 (line 3105) → domain
-(list 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36 37 38 39 40 41 42 43 44 45 46 47 48 49 50 51 52 53 54 55 56 57 58 59 60 61 62 63 64 65) !- domain
+;; 65 args → ray_eval RAY_VARY argc>64 → domain
+(enlist 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36 37 38 39 40 41 42 43 44 45 46 47 48 49 50 51 52 53 54 55 56 57 58 59 60 61 62 63 64 65) !- domain
 ;; LAMBDA with mid-arg error: second arg errors after first succeeded.
 ;; ray_eval RAY_LAMBDA case 3133: j-loop releases the prior good arg.
 ((fn [x y] (+ x y)) 5 undefined_lambda_mid_z) !- name
@@ -286,8 +290,8 @@ captured_x -- 77
 ;; Construct the lambda only — calling it isn't required to hit the
 ;; ray_fn walk branch we want.
 (set fn_param_mixed (fn (list a 5) 99))
-;; ray_type_name has no LAMBDA case → returns '?
-(type fn_param_mixed) -- '?
+;; ray_type_name names the LAMBDA kind (it returned '? before #1194)
+(type fn_param_mixed) -- 'LAMBDA
 ;; The lambda is well-formed: 3 "params" (list, a, 5) → call with 3 args
 ;; returns the body value 99.
 (fn_param_mixed 'list 1 2) -- 99

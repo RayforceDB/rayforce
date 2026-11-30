@@ -19,7 +19,7 @@ jobs:
       - name: Build (debug + ASan)
         run: make debug
       - name: Build test binary
-        run: make test TEST_CORES=4 || true   # builds rayforce.test; run below with knobs
+        run: make test-full-bin   # ASan rayforce.test; run below with knobs
       - name: Deep randomized stress
         run: |
           # 10 date-derived seeds, 50k ops each, printed for reproduction.
@@ -35,8 +35,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with: { ref: dev }
+      # The release binary as it ships: the pinned Clang and the portable
+      # baseline of the distributable (release.yml).
+      - name: Install the current Clang
+        uses: ./.github/actions/setup-clang-current
       - name: Build server binary (IPC tests spawn ./rayforce)
-        run: make release
+        run: make release CC="$CLANG_CURRENT" RAY_MARCH=x86-64-v3
       - name: Full suite under ThreadSanitizer
         run: |
           # Empty filter = the whole in-process suite; 4 cores for contention.
@@ -85,13 +89,31 @@ jobs:
             oom-*
           if-no-files-found: ignore
 
+  keyless-agg-instructions:
+    # The keyless aggregates of a plain column run a typed loop per column
+    # type (#1628); a per-row type dispatch or the generic per-row path
+    # coming back costs 10 to 140 times the instructions.  Counted by
+    # callgrind, so the bound does not depend on the runner's load.
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with: { ref: dev }
+      - name: Install gcc 12 and valgrind
+        run: sudo apt-get update && sudo apt-get install -y gcc-12 valgrind
+      - name: Instruction-count bounds (gcc 12 release)
+        run: make bench-keyless-agg CC=gcc-12
+
   soak-server:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
         with: { ref: dev }
+      # The release binary as it ships: the pinned Clang and the portable
+      # baseline of the distributable (release.yml).
+      - name: Install the current Clang
+        uses: ./.github/actions/setup-clang-current
       - name: Build (release — realistic RSS)
-        run: make release
+        run: make release CC="$CLANG_CURRENT" RAY_MARCH=x86-64-v3
       - name: Server soak (45 min, kill/restart, RSS-slope leak watch)
         run: SOAK_SECONDS=2700 SOAK_CLIENTS=4 bash scripts/soak.sh
       - name: Upload RSS trace
@@ -101,3 +123,31 @@ jobs:
           name: soak-rss
           path: /tmp/rf_soak_*_rss.csv
           if-no-files-found: ignore
+
+  # The suite with every assert() compiled out, and the macOS release build:
+  # out of the merge queue for its pace (ci.yml), so dev gets them here every
+  # night as well as on each release PR into master.
+  ndebug:
+    runs-on: ubuntu-latest
+    env:
+      RAY_MARCH: x86-64
+    steps:
+      - uses: actions/checkout@v4
+        with: { ref: dev }
+      - name: Install a comma-decimal locale
+        run: sudo locale-gen de_DE.UTF-8
+      - name: Test with NDEBUG
+        run: make -j4 test-ndebug
+
+  macos-release:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+        with: { ref: dev }
+      - name: Build (release)
+        run: make -j4 release CC=clang
+      - name: Build shared library and run an example against it
+        run: |
+          make -j4 shared CC=clang
+          clang -O2 -Iinclude -Isrc examples/analytics.c -L. -lrayforce -lm -lpthread -Wl,-rpath,"$PWD" -o analytics-shared
+          ./analytics-shared

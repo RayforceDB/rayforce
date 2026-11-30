@@ -25,12 +25,6 @@
 
 #include <rayforce.h>
 
-/* ===== Error Info (per-VM, ephemeral) ===== */
-
-typedef struct {
-    char msg[256];
-} ray_err_info_t;
-
 /* ===== Scope Frame ===== */
 
 #define RAY_SCOPE_CAP  64
@@ -111,9 +105,17 @@ typedef struct {
     int32_t          rows_cond;
     int32_t          scope_depth;
     bool             restricted; /* -U connection on this stack */
+    /* scope_depth when the restricted request began: frames at or below
+     * it belong to the code it was dispatched from, not to the request */
+    int32_t          restricted_base;
     int32_t          id;
     ray_t           *nfo;        /* source-info of the eval in progress (borrowed) */
     void            *heap;
+    /* The lowest scope frame lookups and bindings reach.  Frames below it
+     * belong to the caller of a lambda run in isolation (a trusted lambda
+     * under -U, see ray_env_isolate_begin) and are invisible to it.  Read
+     * by the scope walks only, so it stays out of the hot block above. */
+    int32_t          scope_base;
     /* ── warm: per-dispatch context (core/ipc.c saves/restores) */
     int64_t          ipc_handle; /* connection handle of the hook/eval on this stack; -1 = none */
     void            *ipc_poll;   /* opaque ray_poll_t* that dispatched it; NULL = none */
@@ -124,9 +126,17 @@ typedef struct {
     const int64_t   *proj_keep;
     int              proj_keep_n;
     int32_t          proj_depth;  /* eval_depth at publish; consumed only at +1 */
+    /* Compiled bodies running on this stack, each a vm_exec_rows frame on the
+     * C stack (a builtin that calls a lambda back re-enters it): capped at
+     * RAY_VM_REENTRY_MAX, a backstop to the stack reserve where the
+     * platform gives no bound (ulimit -s unlimited). */
+    int32_t          vm_reentry;
     bool             proj_active;
     ray_t           *proj_dict;   /* the publisher's query dict (borrowed): a join
                                    * judges its clauses against the joined columns */
+    ray_t           *proj_query;  /* the publisher's query dict (borrowed), for any
+                                   * from:: an inner select reads how its outputs are
+                                   * used (select_text_projection_ok) */
     /* ── filter-compaction keep-set: a select about to execute its WHERE-filter
      * DAG publishes the column syms its (provably keys-only distinct) downstream
      * will read, so the top-level filter finalization (ray_execute_inner) gathers
@@ -151,7 +161,6 @@ typedef struct {
     int32_t          lambda_depth; /* lambda bodies running on this thread
                                     * (tree-walked calls and VM runs); a
                                     * `return` outside any is its value */
-    ray_err_info_t   err;
     /* ── big: lexical scope stack, own cache lines */
     ray_scope_frame_t scope_stack[RAY_SCOPE_CAP];
 } ray_vm_t;
@@ -205,12 +214,19 @@ ray_runtime_t* ray_runtime_create_with_sym(const char* sym_path);
 ray_runtime_t* ray_runtime_create_with_sym_err(const char* sym_path,
                                                ray_err_t* out_sym_err);
 
-/* Error API — allocates ray_t with type=RAY_ERROR, sets __VM->err.msg */
+/* Error API — allocates ray_t with type=RAY_ERROR holding its own message */
 ray_t* ray_error(const char* code, const char* fmt, ...);
 /* Read error code from a RAY_ERROR object (returns pointer to sdata) */
 const char* ray_err_code(ray_t* err);
 /* ray_error_free() is published in include/rayforce.h */
 
 /* ray_error_msg / ray_error_clear: public, include/rayforce.h */
+
+/* The thread's last-error state (ray_error_msg, ray_error_usage): saved
+ * before an evaluation whose error the caller may drop, and restored when
+ * it does, so the dropped error leaves no trace in it. */
+typedef struct { char msg[256]; const char* usage; } ray_error_state_t;
+void ray_error_state_save(ray_error_state_t* s);
+void ray_error_state_restore(const ray_error_state_t* s);
 
 #endif /* RAY_RUNTIME_H */

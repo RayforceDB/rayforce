@@ -138,6 +138,8 @@ else ifeq ($(UNAME_S),Linux)
   # host that has it (glibc before 2.34 keeps dlopen in its own library).
   LIBS            = -lm -lpthread -ldl
   RELEASE_LDFLAGS = -Wl,--gc-sections -Wl,--as-needed
+  SHARED_LIB      = lib$(TARGET).so
+  SHARED_LDFLAGS  = -shared -Wl,-soname,$(SHARED_LIB) -Wl,--as-needed
   # The remote-memory transport (src/core/rdma.c) needs the verbs headers
   # to build; without them it compiles to "never available" and every
   # connection stays on TCP or shared memory.  VERBS_INC points at an
@@ -153,6 +155,8 @@ else ifeq ($(UNAME_S),Linux)
 else
   LIBS            = -lm
   RELEASE_LDFLAGS = -Wl,-dead_strip
+  SHARED_LIB      = lib$(TARGET).dylib
+  SHARED_LDFLAGS  = -dynamiclib -install_name @rpath/$(SHARED_LIB)
 endif
 
 DEBUG_LDFLAGS   = -fsanitize=address,undefined
@@ -195,6 +199,12 @@ HARDENED_CFLAGS = -fPIC $(WARNS) -std=$(STD) -O3 -march=$(RAY_MARCH) -g \
 # the whole suite that way.
 NDEBUG_CFLAGS = $(DEBUG_CFLAGS) -DNDEBUG
 
+# fast: the dev-loop test flavour (`make test`).  The DEBUG invariant checks
+# and test seams, no sanitizers, -O1.  ASan+UBSan roughly double the suite's
+# run time; they run in `make test-full`, which gates every release PR.
+FAST_CFLAGS = -fPIC $(WARNS) -std=$(STD) -g -O1 -march=$(RAY_MARCH) -DDEBUG \
+  -fno-omit-frame-pointer
+
 # Strict IEEE arithmetic for the ALP / ALP_RD codec (compressed-columns P5):
 # its decode is a fixed expression (spec "ALP") and must give the same bits
 # in every build profile, so reassociation, contraction and signed-zero
@@ -203,6 +213,14 @@ NDEBUG_CFLAGS = $(DEBUG_CFLAGS) -DNDEBUG
 STRICT_FP_CFLAGS := -fno-fast-math -fno-unsafe-math-optimizations -fno-associative-math \
   -fno-reciprocal-math -fsigned-zeros -ffp-contract=off
 FP_STRICT_src/store/enc_alp := $(STRICT_FP_CFLAGS)
+# The scalar aggregate route's floating-point products (src/ops/aggseq.c):
+# a product's bits depend on its order, so it multiplies row by row in every
+# profile, as the generic per-row path does (#1628).
+FP_STRICT_src/ops/aggseq := $(STRICT_FP_CFLAGS)
+# The pivoted co-moment sums' exact pivot move (TwoSum), re-expression,
+# merge and overflow-safe final correction (src/ops/comom.c): their argument
+# holds for the operations in the order written (#1897).
+FP_STRICT_src/ops/comom := $(STRICT_FP_CFLAGS)
 
 CFLAGS  = $(DEBUG_CFLAGS)
 LDFLAGS = $(DEBUG_LDFLAGS)
@@ -231,6 +249,9 @@ NDEBUG_MAIN_OBJ = $(MAIN_SRC:.c=.ndebug.o)
 NDEBUG_TEST_OBJ = $(TEST_SRC:.c=.ndebug.o)
 RELT_LIB_OBJ  = $(LIB_SRC:.c=.reltest.o)
 RELT_TEST_OBJ = $(TEST_SRC:.c=.reltest.o)
+FAST_LIB_OBJ  = $(LIB_SRC:.c=.fast.o)
+FAST_MAIN_OBJ = $(MAIN_SRC:.c=.fast.o)
+FAST_TEST_OBJ = $(TEST_SRC:.c=.fast.o)
 
 # Auto-generated header dependencies (one .d per .o, see DEPFLAGS).
 # The fragments are -included at the very END of this file — including
@@ -242,7 +263,8 @@ DEPS = $(LIB_OBJ:.o=.d) $(MAIN_OBJ:.o=.d) $(TEST_OBJ:.o=.d) \
        $(TSAN_LIB_OBJ:.o=.d) $(TSAN_MAIN_OBJ:.o=.d) $(TSAN_TEST_OBJ:.o=.d) \
        $(HARD_LIB_OBJ:.o=.d) $(HARD_MAIN_OBJ:.o=.d) \
        $(NDEBUG_LIB_OBJ:.o=.d) $(NDEBUG_MAIN_OBJ:.o=.d) $(NDEBUG_TEST_OBJ:.o=.d) \
-       $(RELT_LIB_OBJ:.o=.d) $(RELT_TEST_OBJ:.o=.d)
+       $(RELT_LIB_OBJ:.o=.d) $(RELT_TEST_OBJ:.o=.d) \
+       $(FAST_LIB_OBJ:.o=.d) $(FAST_MAIN_OBJ:.o=.d) $(FAST_TEST_OBJ:.o=.d)
 
 # Default target (pinned so an -included .d fragment can't steal it).
 .DEFAULT_GOAL := default
@@ -271,6 +293,9 @@ default: debug
 %.ndebug.o: %.c
 	$(CC) -c $(NDEBUG_CFLAGS) $(FP_STRICT_$*) $(DEPFLAGS) $(DEFS) $(INCLUDES) -o $@ $<
 
+%.fast.o: %.c
+	$(CC) -c $(FAST_CFLAGS) $(FP_STRICT_$*) $(DEPFLAGS) $(DEFS) $(INCLUDES) -o $@ $<
+
 # The C suite in the RELEASE FP profile (`make test-release`).  Its own object
 # flavour: the release flags plus -DDEBUG, because the suite calls test
 # seams compiled only under DEBUG (platform.h, ipc.h, lang/internal.h);
@@ -284,7 +309,7 @@ default: debug
 # accessors, the REPL and crash banners, .sys.build, and the test that compares
 # ray_git_commit against GIT_HASH), in every object flavour.
 BUILD_INFO_SRCS := src/core/types src/app/repl src/core/crash src/ops/system test/test_types
-BUILD_INFO_OBJS := $(foreach v,.o .rel.o .lib.o .fuzz.o .tsan.o .hard.o .ndebug.o .reltest.o,$(addsuffix $(v),$(BUILD_INFO_SRCS)))
+BUILD_INFO_OBJS := $(foreach v,.o .rel.o .lib.o .fuzz.o .tsan.o .hard.o .ndebug.o .reltest.o .fast.o,$(addsuffix $(v),$(BUILD_INFO_SRCS)))
 $(BUILD_INFO_OBJS): $(BUILD_INFO_STAMP)
 
 # Main binary for debug/test (some tests spawn ./$(TARGET) as a server).
@@ -306,6 +331,16 @@ lib: $(LIB_LIB_OBJ)
 	rm -f lib$(TARGET).a
 	$(AR) rc lib$(TARGET).a $(LIB_LIB_OBJ)
 
+# Shared library: the objects of the static one, linked for a host that loads
+# the engine at run time (a binding over a foreign-function interface) and so
+# cannot link an archive. Every public symbol is exported, as in the archive.
+# It is one build of one commit: like the staged headers below, it promises no
+# ABI from one revision to the next. Not built on Windows, where SHARED_LIB is
+# unset: the target then says so instead of linking something unnamed.
+shared: $(LIB_LIB_OBJ)
+	@if [ -z "$(SHARED_LIB)" ]; then echo "make shared: not supported on this platform" >&2; exit 1; fi
+	$(CC) $(LIB_CFLAGS) $(SHARED_LDFLAGS) -o $(SHARED_LIB) $(LIB_LIB_OBJ) $(LIBS)
+
 # Install-headers staging root. Mirrors the source layout under include/ so
 # the headers' own quoted includes ("ops/ops.h", "store/hnsw.h") resolve
 # with -I on this root alone. Kept out of include/ so a staged tree never
@@ -320,16 +355,18 @@ lib: $(LIB_LIB_OBJ)
 INSTALL_INCLUDE ?=
 STAGE_ROOT = $(if $(INSTALL_INCLUDE),$(INSTALL_INCLUDE),$(if $(DESTDIR),$(DESTDIR)/include,install/include))
 
-# Release tarball: build the optimized binary and package it as
-# dist/rayforce-<version>-<os>-<arch>.tar.gz plus a SHA-256 checksum.
+# Release tarball: build the optimized binary and the shared library and
+# package them as dist/rayforce-<version>-<os>-<arch>.tar.gz plus a SHA-256
+# checksum. The library and rayforce.h in one archive are what an embedder
+# that loads the engine at run time needs, built from the same commit.
 # Used by .github/workflows/release.yml (which passes RAY_VERSION=X.Y.Z) and
 # runnable locally. VERSION comes from the tag/override resolved at the top.
-dist: release
+dist: release shared
 	@mkdir -p dist
 	@os=$$(uname -s | tr 'A-Z' 'a-z'); arch=$$(uname -m); \
 	 name=$(TARGET)-$(VERSION)-$$os-$$arch; stage=dist/$$name; \
 	 mkdir -p $$stage; \
-	 cp $(TARGET) LICENSE README.md include/rayforce.h $$stage/; \
+	 cp $(TARGET) $(SHARED_LIB) LICENSE README.md include/rayforce.h $$stage/; \
 	 tar -czf dist/$$name.tar.gz -C dist $$name; \
 	 rm -rf $$stage; \
 	 ( cd dist && { command -v sha256sum >/dev/null 2>&1 && sha256sum $$name.tar.gz || shasum -a 256 $$name.tar.gz; } > $$name.tar.gz.sha256 ); \
@@ -386,29 +423,50 @@ install-headers:
 TEST_CORES ?= 2
 TEST_FILTER ?=
 TEST_ARGS = $(if $(TEST_FILTER),-f $(TEST_FILTER),)
+# Test processes: the driver forks TEST_JOBS workers and hands each one test
+# at a time, slowest first (from <binary>.times, written by the last run).
+# TEST_JOBS=1 runs everything in one process, in file order.
+TEST_JOBS ?= $(shell getconf _NPROCESSORS_ONLN 2>/dev/null || echo 2)
+# fsync, directory fsync and msync(MS_SYNC) are no-ops under the suite
+# (RAYFORCE_NO_FSYNC): a test cannot observe durability, and on a busy or
+# nearly full disk each flush costs milliseconds -- about a third of the
+# suite's wall time.  TEST_FSYNC=1 keeps the real flushes.
+TEST_ENV = RAYFORCE_CORES=$(TEST_CORES) $(if $(TEST_FSYNC),,RAYFORCE_NO_FSYNC=1)
+TEST_RUN = $(TEST_ENV) ./$(1) -j $(TEST_JOBS) $(TEST_ARGS)
 
-# Tests.  Depends on $(TARGET) because test/rfl/system/ipc_diff.rfl
-# spawns ./$(TARGET) as an IPC server via .sys.exec — both binaries
-# must exist on disk and share the build flavour (sanitizers, coverage).
-test: CFLAGS = $(DEBUG_CFLAGS)
-test: LDFLAGS = $(DEBUG_LDFLAGS)
-test: $(LIB_OBJ) $(MAIN_OBJ) $(TEST_OBJ)
+# The dev-loop suite: FAST_CFLAGS (DEBUG checks, no sanitizers), --quick (no
+# equivalence pass, no randomized stress soak), every test in parallel.
+# Relinks ./$(TARGET) in the same flavour: test/rfl/system/ipc_diff.rfl
+# spawns it as an IPC server via .sys.exec.
+test: $(FAST_LIB_OBJ) $(FAST_MAIN_OBJ) $(FAST_TEST_OBJ)
+	$(CC) $(FAST_CFLAGS) -o $(TARGET) $(FAST_LIB_OBJ) $(FAST_MAIN_OBJ) $(LIBS)
+	$(CC) $(FAST_CFLAGS) -o $(TARGET).test.fast $(FAST_LIB_OBJ) $(FAST_TEST_OBJ) $(LIBS) -Itest
+	$(call TEST_RUN,$(TARGET).test.fast) --quick
+
+# The whole suite under ASan+UBSan: every test, the equivalence pass and the
+# stress soak.  The gate for release PRs (dev -> master); also what coverage
+# and the nightly jobs build on.
+test-full: test-full-bin
+	$(call TEST_RUN,$(TARGET).test)
+
+test-full-bin: CFLAGS = $(DEBUG_CFLAGS)
+test-full-bin: LDFLAGS = $(DEBUG_LDFLAGS)
+test-full-bin: $(LIB_OBJ) $(MAIN_OBJ) $(TEST_OBJ)
 	$(CC) $(CFLAGS) -o $(TARGET) $(LIB_OBJ) $(MAIN_OBJ) $(LIBS) $(LDFLAGS)
 	$(CC) $(CFLAGS) -o $(TARGET).test $(LIB_OBJ) $(TEST_OBJ) $(LIBS) $(LDFLAGS) -Itest
-	RAYFORCE_CORES=$(TEST_CORES) ./$(TARGET).test $(TEST_ARGS)
 
 # The suite with every assert() compiled out (see NDEBUG_CFLAGS).  Relinks
 # ./$(TARGET) in the same flavour, as `test` does, for the IPC-diff tests.
 test-ndebug: $(NDEBUG_LIB_OBJ) $(NDEBUG_MAIN_OBJ) $(NDEBUG_TEST_OBJ)
 	$(CC) $(NDEBUG_CFLAGS) -o $(TARGET) $(NDEBUG_LIB_OBJ) $(NDEBUG_MAIN_OBJ) $(LIBS) $(DEBUG_LDFLAGS)
 	$(CC) $(NDEBUG_CFLAGS) -o $(TARGET).test $(NDEBUG_LIB_OBJ) $(NDEBUG_TEST_OBJ) $(LIBS) $(DEBUG_LDFLAGS) -Itest
-	RAYFORCE_CORES=$(TEST_CORES) ./$(TARGET).test $(TEST_ARGS)
+	$(call TEST_RUN,$(TARGET).test)
 
 # The suite over the .reltest.o flavour (see its pattern rule).  Does not
 # relink ./$(TARGET): tests that spawn it get whatever build is on disk.
 test-release: $(RELT_LIB_OBJ) $(RELT_TEST_OBJ)
 	$(CC) $(RELEASE_CFLAGS) -o $(TARGET).test.rel $(RELT_LIB_OBJ) $(RELT_TEST_OBJ) $(LIBS) $(RELEASE_LDFLAGS)
-	RAYFORCE_CORES=$(TEST_CORES) ./$(TARGET).test.rel $(TEST_ARGS)
+	$(call TEST_RUN,$(TARGET).test.rel)
 
 # Multi-GiB generation-2 STR pool limits (spec "Large data").  Needs ~10 GiB
 # of RAM and ~5 GiB of free space under /tmp.
@@ -416,7 +474,7 @@ test-large: CFLAGS = $(DEBUG_CFLAGS)
 test-large: LDFLAGS = $(DEBUG_LDFLAGS)
 test-large: $(LIB_OBJ) $(MAIN_OBJ) $(TEST_OBJ)
 	$(CC) $(CFLAGS) -o $(TARGET).test $(LIB_OBJ) $(TEST_OBJ) $(LIBS) $(LDFLAGS) -Itest
-	RAYFORCE_CORES=$(TEST_CORES) ./$(TARGET).test -f large/
+	$(TEST_ENV) ./$(TARGET).test -f large/
 
 # Generation-2 wire structs compile to the same layout on wasm32 (no libc
 # needed: test/wasm/stub supplies the three string.h declarations).
@@ -476,7 +534,7 @@ coverage:
 	$(MAKE) clean
 	rm -f cov-*.profraw default.profraw coverage.profdata
 	rm -rf coverage_html
-	LLVM_PROFILE_FILE='cov-%p.profraw' $(MAKE) test \
+	LLVM_PROFILE_FILE='cov-%p.profraw' $(MAKE) test-full \
 		CC=clang \
 		DEBUG_CFLAGS='$(COVERAGE_CFLAGS)' \
 		DEBUG_LDFLAGS='$(COVERAGE_LDFLAGS)'
@@ -523,7 +581,7 @@ compdb:
 FUZZ_RUNTIME ?= 60
 FUZZ_CORPUS_ROOT ?= fuzz/corpus
 FUZZ_OPTS     = -rss_limit_mb=4096 -timeout=10 -max_len=65536 -print_final_stats=1
-FUZZ_TARGETS  = parse numparse de eval csv journal parquet select_merge
+FUZZ_TARGETS  = parse numparse de eval csv journal parquet select_merge read_value
 # Escape hatch for hosts where clang auto-selects a gcc toolchain dir that
 # lacks libstdc++ (e.g. a partially-installed newer gcc shadowing the real
 # one).  Normally empty; set on such a box, e.g.
@@ -537,6 +595,7 @@ DICT_eval     = rayfall
 DICT_de       = frame
 DICT_journal  = frame
 DICT_csv      = csv
+DICT_read_value = rayfall
 
 # The driver .c is compiled with fuzzer instrumentation; the link goes
 # through the C++ driver so the fuzzer runtime's C++ dependency resolves.
@@ -569,6 +628,17 @@ fuzz-smoke:
 
 .PHONY: fuzz-smoke
 
+# Instruction-count bounds for the keyless aggregates of a plain column
+# (#1628): each runs a typed loop per column type.  Counts with callgrind
+# (exact, no hardware counters), so it needs valgrind; built for AVX2, which
+# valgrind executes (it has no AVX-512).  The nightly workflow runs it with
+# gcc 12, the compiler CI builds with.
+bench-keyless-agg:
+	$(MAKE) clean
+	$(MAKE) release RAY_MARCH=x86-64-v3
+	sh bench/keyless_agg/check.sh ./rayforce
+.PHONY: bench-keyless-agg
+
 # ─── Static analysis ────────────────────────────────────────────────
 # clang-tidy runs OUTSIDE the build: it never touches the real compiler
 # warnings or -Werror.  Flags are uniform across every translation unit,
@@ -592,9 +662,13 @@ tidy:
 # the Windows/macOS/WASM branches are not analysed here; every Linux file is.
 # __has_attribute is given as 0: the analyser cannot evaluate the builtin in
 # an #if (parse.c), and the attributes it guards change no code paths.
+# System headers are not read (missingIncludeSystem), so a macro they define
+# that the code tests in an #if is given here with its Linux value:
+# MADV_DONTFORK (<sys/mman.h>), whose absence on Linux is an #error in
+# mem/heap.c (a spill mapping must not be inherited by fork(), #1138).
 CPPCHECK_DEFS = -D__linux__ -D__GNUC__ -D__x86_64__ -D__SIZEOF_INT128__=16 \
   -D__ORDER_LITTLE_ENDIAN__=1234 -D__BYTE_ORDER__=1234 -D__GLIBC__ -DDEBUG \
-  '-D__has_attribute(x)=0'
+  '-D__has_attribute(x)=0' -DMADV_DONTFORK=10
 
 cppcheck:
 	@command -v cppcheck >/dev/null || { echo "cppcheck: not found"; exit 1; }
@@ -611,14 +685,28 @@ cppcheck:
 
 .PHONY: tidy cppcheck
 
+# Every registered builtin is listed in the reference with its summary, and
+# the generated parts of the reference pages match src/lang/sig.c.
+docs-check:
+	python3 scripts/check-builtin-docs.py
+.PHONY: docs-check
+
+# Write the generated parts of the reference pages from src/lang/sig.c.
+docs-gen:
+	python3 scripts/check-builtin-docs.py --write
+.PHONY: docs-gen
+
 clean:
 	-rm -f $(LIB_OBJ) $(MAIN_OBJ) $(TEST_OBJ) $(REL_LIB_OBJ) $(REL_MAIN_OBJ) $(LIB_LIB_OBJ)
+	-rm -f lib$(TARGET).so lib$(TARGET).dylib
 	-rm -f $(FUZZ_LIB_OBJ) $(TSAN_LIB_OBJ) $(TSAN_MAIN_OBJ) $(TSAN_TEST_OBJ) \
 	       $(HARD_LIB_OBJ) $(HARD_MAIN_OBJ) \
 	       $(NDEBUG_LIB_OBJ) $(NDEBUG_MAIN_OBJ) $(NDEBUG_TEST_OBJ) \
-	       $(RELT_LIB_OBJ) $(RELT_TEST_OBJ)
+	       $(RELT_LIB_OBJ) $(RELT_TEST_OBJ) \
+	       $(FAST_LIB_OBJ) $(FAST_MAIN_OBJ) $(FAST_TEST_OBJ)
 	-rm -f $(DEPS)
-	-rm -f $(TARGET) $(TARGET).test $(TARGET).test.rel lib$(TARGET).a
+	-rm -f $(TARGET) $(TARGET).test $(TARGET).test.rel $(TARGET).test.fast lib$(TARGET).a
+	-rm -f $(TARGET).test*.times
 	-rm -f $(TARGET).tsan $(TARGET).test.tsan
 	-rm -rf build build_release build_fuzz build_compdb dist
 	-rm -rf "$(STAGE_ROOT)/rayforce"
@@ -629,7 +717,7 @@ clean:
 	-rm -f cov-*.profraw default.profraw coverage.profdata
 	-rm -rf coverage_html
 
-.PHONY: check-wasm32-layout default debug release lib dist install-headers test test-ndebug test-release test-large coverage compdb tsan tsan-test hardened fuzz-smoke tidy cppcheck clean
+.PHONY: check-wasm32-layout default debug release lib shared dist install-headers test test-full test-full-bin test-ndebug test-release test-large coverage compdb tsan tsan-test hardened fuzz-smoke bench-keyless-agg tidy cppcheck clean
 
 # Header dependencies last: .d fragments only add prerequisites to the
 # object targets above, and being last they can't hijack the default goal.

@@ -34,8 +34,11 @@
 #include "lang/eval.h"
 #include "lang/env.h"
 #include "mem/sys.h"
+#include "mem/heap.h"
 #include "core/ipc.h"
 #include "ops/journal.h"
+#include "ops/walkmemo.h"
+#include "core/qlog.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -95,7 +98,7 @@ static void jrn_teardown(void) { ray_runtime_destroy(__RUNTIME); }
 
 /* ── Helper: write a well-formed journal entry for `val` to file `f` ── */
 
-static bool write_journal_entry(FILE* f, ray_t* val) {
+static bool write_journal_entry_version(FILE* f, ray_t* val, uint8_t version) {
     int64_t psize = ray_serde_size(val);
     if (psize <= 0) return false;
     uint8_t* buf = (uint8_t*)ray_sys_alloc((size_t)psize);
@@ -106,13 +109,17 @@ static bool write_journal_entry(FILE* f, ray_t* val) {
     ray_ipc_header_t hdr;
     memset(&hdr, 0, sizeof(hdr));
     hdr.prefix  = RAY_SERDE_PREFIX;
-    hdr.version = RAY_SERDE_WIRE_VERSION;
+    hdr.version = version;
     hdr.size    = psize;
 
     bool ok = (fwrite(&hdr, 1, sizeof(hdr), f) == sizeof(hdr)) &&
               (fwrite(buf, 1, (size_t)psize, f) == (size_t)psize);
     ray_sys_free(buf);
     return ok;
+}
+
+static bool write_journal_entry(FILE* f, ray_t* val) {
+    return write_journal_entry_version(f, val, RAY_SERDE_WIRE_VERSION);
 }
 
 /* ── Helper: create a temp path and optionally get .log / .qdb paths ── */
@@ -428,6 +435,34 @@ static test_result_t test_journal_replay_clean_single(void) {
     PASS();
 }
 
+/* Journals written before error messages joined the wire remain replayable.
+ * The string payload layout is unchanged, so this is a genuine v3 frame. */
+static test_result_t test_journal_replay_v3_frame(void) {
+    char base[256]; make_base(base, sizeof(base), "rep_v3");
+    char lpath[270]; log_path(lpath, sizeof(lpath), base);
+
+    FILE* f = fopen(lpath, "wb");
+    TEST_ASSERT_NOT_NULL(f);
+    ray_t* expr = ray_str("(set jrn_v3 88)", 15);
+    TEST_ASSERT_TRUE(write_journal_entry_version(f, expr, RAY_SERDE_WIRE_VERSION_MIN));
+    ray_release(expr);
+    fclose(f);
+
+    int64_t chunks = 0, errs = 0;
+    ray_jreplay_status_t status = RAY_JREPLAY_OK;
+    ray_err_t e = ray_journal_replay(lpath, &chunks, &errs, &status);
+    TEST_ASSERT_EQ_I(e, RAY_OK);
+    TEST_ASSERT_EQ_I(status, RAY_JREPLAY_OK);
+    TEST_ASSERT_EQ_I(chunks, 1);
+    TEST_ASSERT_EQ_I(errs, 0);
+
+    ray_t* value = ray_env_get(ray_sym_intern("jrn_v3", 6));
+    TEST_ASSERT_NOT_NULL(value);
+    TEST_ASSERT_EQ_I(value->i64, 88);
+    cleanup_base(base);
+    PASS();
+}
+
 /* 2c. Replay empty log -> 0 chunks, RAY_JREPLAY_OK. */
 static test_result_t test_journal_replay_empty(void) {
     char base[256]; make_base(base, sizeof(base), "rep_empty");
@@ -500,8 +535,8 @@ static test_result_t test_journal_replay_badtail_bad_prefix(void) {
     PASS();
 }
 
-/* 2f. Replay with badtail — bad wire version. */
-static test_result_t test_journal_replay_badtail_bad_version(void) {
+/* 2f. An unknown wire version is version skew, not a truncatable tail. */
+static test_result_t test_journal_replay_version_skew(void) {
     char base[256]; make_base(base, sizeof(base), "rep_badver");
     char lpath[270]; log_path(lpath, sizeof(lpath), base);
 
@@ -521,7 +556,7 @@ static test_result_t test_journal_replay_badtail_bad_version(void) {
     ray_jreplay_status_t status = RAY_JREPLAY_OK;
     ray_err_t e = ray_journal_replay(lpath, NULL, NULL, &status);
     TEST_ASSERT_EQ_I(e, RAY_ERR_DOMAIN);
-    TEST_ASSERT_EQ_I(status, RAY_JREPLAY_BADTAIL);
+    TEST_ASSERT_EQ_I(status, RAY_JREPLAY_DESER);
     PASS();
 }
 
@@ -618,6 +653,189 @@ static test_result_t test_journal_replay_null_outparams(void) {
 
 /* 2k. Replay with multiple entries — eval error on one (error expression)
  * but framing intact: status stays OK, errs counter increments. */
+/* Additive replay reporting must expose evaluation errors without changing
+ * the legacy count, continuation, terminal errors or restriction boundary. */
+static void replay_report_test_free(ray_t* v) {
+    if (!v) return;
+    if (RAY_IS_ERR(v)) ray_error_free(v);
+    else ray_release(v);
+}
+
+static bool replay_report_test_counts(ray_t* r, int64_t entries, int64_t errors) {
+    if (!r || RAY_IS_ERR(r) || r->type != RAY_DICT) return false;
+    ray_t* keys = ray_dict_keys(r);
+    ray_t* vals = ray_dict_vals(r);
+    if (!keys || keys->type != RAY_SYM || keys->len != 2 ||
+        !vals || vals->type != RAY_I64 || vals->len != 2) return false;
+    int64_t ek = ray_sym_intern("entries", 7);
+    int64_t fk = ray_sym_intern("eval_errors", 11);
+    const int64_t* counts = (const int64_t*)ray_data(vals);
+    return ek >= 0 && fk >= 0 && ray_vec_get_sym_id(keys, 0) == ek &&
+           ray_vec_get_sym_id(keys, 1) == fk && counts[0] == entries &&
+           counts[1] == errors;
+}
+
+static bool replay_report_test_write(FILE* f, const char* expression) {
+    if (!f) return false;
+    ray_t* v = ray_str(expression, strlen(expression));
+    bool ok = v && !RAY_IS_ERR(v) && write_journal_entry(f, v);
+    replay_report_test_free(v);
+    return ok;
+}
+
+static bool replay_report_test_read(const char* path, uint8_t* data,
+                                    size_t cap, size_t* out) {
+    FILE* f = fopen(path, "rb");
+    if (!f) return false;
+    *out = fread(data, 1, cap, f);
+    bool ok = !ferror(f) && feof(f);
+    if (fclose(f) != 0) ok = false;
+    return ok;
+}
+
+static test_result_t test_journal_replay_report_mixed(void) {
+    char base[256]; make_base(base, sizeof(base), "report_mixed");
+    char path[270]; log_path(path, sizeof(path), base);
+    FILE* f = fopen(path, "wb");
+    bool wrote = replay_report_test_write(f, "(set _replay_report_marker (+ _replay_report_marker 1))");
+    wrote = replay_report_test_write(f, "(_replay_report_missing_handler 7)") && wrote;
+    wrote = replay_report_test_write(f, "(set _replay_report_marker (+ _replay_report_marker 10))") && wrote;
+    if (f && fclose(f) != 0) wrote = false;
+    uint8_t before[1024], after[1024];
+    size_t nb = 0, na = 0;
+    bool before_ok = replay_report_test_read(path, before, sizeof(before), &nb);
+
+    ray_t* init = ray_eval_str("(set _replay_report_marker 0)");
+    bool initialized = init && !RAY_IS_ERR(init);
+    replay_report_test_free(init);
+    char call[512];
+    snprintf(call, sizeof(call), "(.log.replay_report \"%s\")", path);
+    ray_t* report = ray_eval_str(call); /* also exercises builtin registration */
+    bool reported = replay_report_test_counts(report, 3, 1);
+    replay_report_test_free(report);
+    ray_t* marker = ray_eval_str("_replay_report_marker");
+    bool continued = marker && !RAY_IS_ERR(marker) &&
+                     marker->type == -RAY_I64 && marker->i64 == 11;
+    replay_report_test_free(marker);
+
+    init = ray_eval_str("(set _replay_report_marker 0)");
+    initialized = init && !RAY_IS_ERR(init) && initialized;
+    replay_report_test_free(init);
+    ray_t* arg = ray_str(path, strlen(path));
+    ray_t* legacy = arg && !RAY_IS_ERR(arg) ? ray_log_replay_fn(arg) : NULL;
+    bool legacy_count = legacy && !RAY_IS_ERR(legacy) &&
+                        legacy->type == -RAY_I64 && legacy->i64 == 3;
+    replay_report_test_free(legacy);
+    replay_report_test_free(arg);
+    marker = ray_eval_str("_replay_report_marker");
+    bool legacy_continued = marker && !RAY_IS_ERR(marker) &&
+                            marker->type == -RAY_I64 && marker->i64 == 11;
+    replay_report_test_free(marker);
+    bool after_ok = replay_report_test_read(path, after, sizeof(after), &na);
+    bool unchanged = before_ok && after_ok && nb == na && memcmp(before, after, nb) == 0;
+    cleanup_base(base);
+
+    TEST_ASSERT_TRUE(wrote && initialized);
+    TEST_ASSERT_TRUE(reported);
+    TEST_ASSERT_TRUE(continued); /* one replay; later entry still applied */
+    TEST_ASSERT_TRUE(legacy_count && legacy_continued);
+    TEST_ASSERT_TRUE(unchanged);
+    PASS();
+}
+
+static test_result_t test_journal_replay_report_clean(void) {
+    char base[256]; make_base(base, sizeof(base), "report_clean");
+    char path[270]; log_path(path, sizeof(path), base);
+    FILE* f = fopen(path, "wb");
+    bool opened = f != NULL;
+    if (f && fclose(f) != 0) opened = false;
+    ray_t* arg = ray_str(path, strlen(path));
+    ray_t* r = arg && !RAY_IS_ERR(arg) ? ray_log_replay_report_fn(arg) : NULL;
+    bool empty = replay_report_test_counts(r, 0, 0);
+    replay_report_test_free(r);
+    f = fopen(path, "wb");
+    bool wrote = replay_report_test_write(f, "42");
+    if (f && fclose(f) != 0) wrote = false;
+    r = arg && !RAY_IS_ERR(arg) ? ray_log_replay_report_fn(arg) : NULL;
+    bool clean = replay_report_test_counts(r, 1, 0);
+    replay_report_test_free(r);
+    replay_report_test_free(arg);
+    cleanup_base(base);
+    TEST_ASSERT_TRUE(opened && wrote);
+    TEST_ASSERT_TRUE(empty && clean);
+    PASS();
+}
+
+static test_result_t test_journal_replay_report_terminal(void) {
+    char base[256]; make_base(base, sizeof(base), "report_terminal");
+    char path[270]; log_path(path, sizeof(path), base);
+    ray_t* arg = ray_str(path, strlen(path));
+    ray_t* r = arg && !RAY_IS_ERR(arg) ? ray_log_replay_report_fn(arg) : NULL;
+    bool missing = r && RAY_IS_ERR(r) && strcmp(ray_err_code(r), "io") == 0;
+    replay_report_test_free(r);
+    FILE* f = fopen(path, "wb");
+    bool wrote = replay_report_test_write(f, "(set _replay_report_prefix 1)");
+    if (f && fputc(0, f) == EOF) wrote = false; /* short next header */
+    if (f && fclose(f) != 0) wrote = false;
+    r = ray_eval_str("(set _replay_report_prefix 0)");
+    bool initialized = r && !RAY_IS_ERR(r);
+    replay_report_test_free(r);
+    r = arg && !RAY_IS_ERR(arg) ? ray_log_replay_report_fn(arg) : NULL;
+    bool badtail = r && RAY_IS_ERR(r) && strcmp(ray_err_code(r), "badtail") == 0;
+    replay_report_test_free(r);
+    r = ray_eval_str("_replay_report_prefix");
+    bool partial = r && !RAY_IS_ERR(r) && r->type == -RAY_I64 && r->i64 == 1;
+    replay_report_test_free(r);
+    r = arg && !RAY_IS_ERR(arg) ? ray_log_replay_fn(arg) : NULL;
+    bool legacy_badtail = r && RAY_IS_ERR(r) && strcmp(ray_err_code(r), "badtail") == 0;
+    replay_report_test_free(r);
+    r = ray_log_replay_report_fn(NULL);
+    bool type = r && RAY_IS_ERR(r) && strcmp(ray_err_code(r), "type") == 0;
+    replay_report_test_free(r);
+    replay_report_test_free(arg);
+    cleanup_base(base);
+    TEST_ASSERT_TRUE(wrote && initialized);
+    TEST_ASSERT_TRUE(missing && badtail && legacy_badtail && type);
+    TEST_ASSERT_TRUE(partial); /* terminal error does not roll back prefix */
+    PASS();
+}
+
+static test_result_t test_journal_replay_report_restricted_cancel(void) {
+    char base[256]; make_base(base, sizeof(base), "report_restricted");
+    char path[270]; log_path(path, sizeof(path), base);
+    FILE* f = fopen(path, "wb");
+    bool wrote = replay_report_test_write(f, "(set _replay_report_guard 1)");
+    if (f && fclose(f) != 0) wrote = false;
+    ray_t* r = ray_eval_str("(set _replay_report_guard 0)");
+    bool initialized = r && !RAY_IS_ERR(r);
+    replay_report_test_free(r);
+    bool previous = ray_eval_get_restricted();
+    ray_eval_set_restricted(true);
+    char call[512]; snprintf(call, sizeof(call), "(.log.replay_report \"%s\")", path);
+    r = ray_eval_str(call);
+    bool restricted = r && RAY_IS_ERR(r) && strcmp(ray_err_code(r), "access") == 0;
+    replay_report_test_free(r);
+    ray_eval_set_restricted(previous);
+    r = ray_eval_str("_replay_report_guard");
+    bool not_applied = r && !RAY_IS_ERR(r) && r->type == -RAY_I64 && r->i64 == 0;
+    replay_report_test_free(r);
+    ray_t* arg = ray_str(path, strlen(path));
+    ray_request_interrupt();
+    r = arg && !RAY_IS_ERR(arg) ? ray_log_replay_report_fn(arg) : NULL;
+    bool cancelled = r && RAY_IS_ERR(r) && strcmp(ray_err_code(r), "cancel") == 0;
+    replay_report_test_free(r);
+    ray_clear_interrupt();
+    r = arg && !RAY_IS_ERR(arg) ? ray_log_replay_report_fn(arg) : NULL;
+    bool healthy = replay_report_test_counts(r, 1, 0);
+    replay_report_test_free(r);
+    replay_report_test_free(arg);
+    cleanup_base(base);
+    TEST_ASSERT_TRUE(wrote && initialized);
+    TEST_ASSERT_TRUE(restricted && not_applied);
+    TEST_ASSERT_TRUE(cancelled && healthy);
+    PASS();
+}
+
 static test_result_t test_journal_replay_eval_error(void) {
     char base[256]; make_base(base, sizeof(base), "rep_evalerr");
     char lpath[270]; log_path(lpath, sizeof(lpath), base);
@@ -1214,6 +1432,370 @@ static test_result_t test_journal_snapshot_basic(void) {
     PASS();
 }
 
+/* #802: a binding that holds a process-local handle (a graph, a vector
+ * index, an embedding model, a Datalog program, alone or inside a list,
+ * dict or table) is left
+ * out of the snapshot with one stderr warning per name; the rest is saved,
+ * the log rolls, and reload plus replay gives the saved state with the
+ * skipped names unbound.  A direct (ser handle) stays a domain error. */
+static const char* const k_handle_names[] = {
+    "jh_graph", "jh_index", "jh_model", "jh_prog", "jh_list", "jh_dict", "jh_table",
+    "jh_mlist"
+};
+enum { K_HANDLE_NAMES = (int)(sizeof k_handle_names / sizeof k_handle_names[0]) };
+
+/* The body of the test below; the wrapper closes the journal and removes
+ * the files whichever assertion returns, so a failure here cannot leave
+ * the journal open for the tests that run after it. */
+static test_result_t snapshot_skips_handles_body(const char* base) {
+    char qpath[270]; qdb_path(qpath, sizeof(qpath), base);
+
+    TEST_ASSERT_EQ_I(ray_journal_open(base, RAY_JOURNAL_ASYNC), RAY_OK);
+    ray_t* r = ray_eval_str(
+        "(set jh_a 7)"
+        "(set jh_edges (table [src dst w] (list [0 1] [1 2] [1.0 1.0])))"
+        "(set jh_graph (.graph.build jh_edges 'src 'dst 'w))"
+        "(set jh_index (.emb.hnsw.build (list [1.0 0.0 0.0] [0.0 1.0 0.0] [0.0 0.0 1.0]) 'l2))"
+        "(set jh_model (.emb.model.get \"test/data/emb/tiny\"))"
+        "(set jh_mlist (list \"text\" jh_model))"
+        "(set jh_prog (dl-program))"
+        "(set jh_list (list 1 jh_graph))"
+        "(set jh_dict (dict ['k] (list jh_index)))"
+        "(set jh_table (table [k h] (list [1] (list jh_prog))))");
+    TEST_ASSERT_NOT_NULL(r);
+    TEST_ASSERT_FALSE(RAY_IS_ERR(r));
+    ray_release(r);
+
+    /* The table keeps the program as a handle cell, not as its pointer
+     * copied into a plain I64 column. */
+    ray_t* cell = ray_eval_str("(at (at jh_table 'h) 0)");
+    TEST_ASSERT_NOT_NULL(cell);
+    TEST_ASSERT_TRUE(ray_is_handle_atom(cell));
+    ray_release(cell);
+    /* A handle after an ordinary integer is kept too, not narrowed. */
+    cell = ray_eval_str("(at (at (table [h] (list (list 5 jh_prog))) 'h) 1)");
+    TEST_ASSERT_NOT_NULL(cell);
+    TEST_ASSERT_TRUE(ray_is_handle_atom(cell));
+    ray_release(cell);
+
+    /* A direct ser of each handle kind is still refused. */
+    const char* sers[] = { "(ser jh_graph)", "(ser jh_index)", "(ser jh_model)", "(ser jh_prog)" };
+    for (int i = 0; i < 4; i++) {
+        ray_t* e = ray_eval_str(sers[i]);
+        TEST_ASSERT_NOT_NULL(e);
+        TEST_ASSERT_TRUE(RAY_IS_ERR(e));
+        TEST_ASSERT_STR_EQ(ray_err_code(e), "domain");
+        ray_error_free(e);
+    }
+
+#ifndef RAY_OS_WINDOWS
+    char warn_path[300];
+    snprintf(warn_path, sizeof(warn_path), "%s.warn", base);
+    int warn_fd = open(warn_path, O_RDWR | O_CREAT | O_TRUNC, 0600);
+    TEST_ASSERT_TRUE(warn_fd >= 0);
+    fflush(stderr);
+    int saved_stderr = dup(STDERR_FILENO);
+    TEST_ASSERT_TRUE(saved_stderr >= 0);
+    TEST_ASSERT_EQ_I(dup2(warn_fd, STDERR_FILENO), STDERR_FILENO);
+#endif
+    ray_err_t snap = ray_journal_snapshot();
+#ifndef RAY_OS_WINDOWS
+    fflush(stderr);
+    TEST_ASSERT_EQ_I(dup2(saved_stderr, STDERR_FILENO), STDERR_FILENO);
+    close(saved_stderr);
+    char warn[2048];
+    ssize_t wn = pread(warn_fd, warn, sizeof(warn) - 1, 0);
+    close(warn_fd);
+    unlink(warn_path);
+    TEST_ASSERT_TRUE(wn > 0);
+    warn[wn] = '\0';
+#endif
+    TEST_ASSERT_EQ_I(snap, RAY_OK);
+    TEST_ASSERT_TRUE(ray_journal_is_open());
+#ifndef RAY_OS_WINDOWS
+    /* One warning line per skipped name, none for the kept ones. */
+    int lines = 0;
+    for (const char* q = warn; (q = strstr(q, "snapshot skips '")); q++) lines++;
+    TEST_ASSERT_EQ_I(lines, K_HANDLE_NAMES);
+    for (int i = 0; i < K_HANDLE_NAMES; i++) {
+        char want[64];
+        snprintf(want, sizeof(want), "snapshot skips '%s'", k_handle_names[i]);
+        TEST_ASSERT_NOT_NULL(strstr(warn, want));
+    }
+    TEST_ASSERT_NULL(strstr(warn, "'jh_a'"));
+    TEST_ASSERT_NULL(strstr(warn, "'jh_edges'"));
+#endif
+
+    /* The .qdb holds the kept bindings and none of the skipped names. */
+    ray_t* saved = ray_obj_load(qpath);
+    TEST_ASSERT_NOT_NULL(saved);
+    TEST_ASSERT_FALSE(RAY_IS_ERR(saved));
+    TEST_ASSERT_EQ_I(saved->type, RAY_DICT);
+    TEST_ASSERT_TRUE(ray_dict_find_sym(saved, ray_sym_intern("jh_a", 4)) >= 0);
+    TEST_ASSERT_TRUE(ray_dict_find_sym(saved, ray_sym_intern("jh_edges", 8)) >= 0);
+    for (int i = 0; i < K_HANDLE_NAMES; i++) {
+        int64_t id = ray_sym_intern(k_handle_names[i], (int64_t)strlen(k_handle_names[i]));
+        TEST_ASSERT_EQ_I(ray_dict_find_sym(saved, id), -1);
+    }
+    ray_release(saved);
+
+    /* One logged mutation after the snapshot: the tail replay applies it. */
+    r = ray_eval_str("(.log.write (quote (set jh_a (+ jh_a 1))))"
+                     "(set jh_a (+ jh_a 1))");
+    TEST_ASSERT_NOT_NULL(r);
+    TEST_ASSERT_FALSE(RAY_IS_ERR(r));
+    ray_release(r);
+    TEST_ASSERT_EQ_I(ray_journal_close(), RAY_OK);
+
+    /* A new process: fresh runtime, then recovery from .qdb plus .log. */
+    ray_runtime_destroy(__RUNTIME);
+    ray_runtime_create(0, NULL);
+    TEST_ASSERT_EQ_I(ray_journal_open(base, RAY_JOURNAL_ASYNC), RAY_OK);
+
+    ray_t* a = ray_eval_str("jh_a");
+    TEST_ASSERT_NOT_NULL(a);
+    TEST_ASSERT_FALSE(RAY_IS_ERR(a));
+    TEST_ASSERT_EQ_I(a->i64, 8);
+    ray_release(a);
+    ray_t* n = ray_eval_str("(count jh_edges)");
+    TEST_ASSERT_NOT_NULL(n);
+    TEST_ASSERT_FALSE(RAY_IS_ERR(n));
+    TEST_ASSERT_EQ_I(n->i64, 2);
+    ray_release(n);
+    for (int i = 0; i < K_HANDLE_NAMES; i++) {
+        ray_t* v = ray_eval_str(k_handle_names[i]);
+        TEST_ASSERT_NOT_NULL(v);
+        TEST_ASSERT_TRUE(RAY_IS_ERR(v));
+        TEST_ASSERT_STR_EQ(ray_err_code(v), "name");
+        ray_error_free(v);
+    }
+
+    TEST_ASSERT_EQ_I(ray_journal_close(), RAY_OK);
+    PASS();
+}
+
+static test_result_t test_journal_snapshot_skips_handles(void) {
+    char base[256]; make_base(base, sizeof(base), "snap_handles");
+    test_result_t res = snapshot_skips_handles_body(base);
+    if (ray_journal_is_open()) (void)ray_journal_close();
+    cleanup_base(base);
+    return res;
+}
+
+/* #1627 audit: the snapshot's handle probe is a size pass of its own.  It
+ * used to run the size pass's inner walk with the memo closed: what it
+ * kept and charged carried over from the last size pass and from one
+ * binding to the next.  After a refused ser (over 1 GiB of repeats) a
+ * probe stopped with limit at the first shared part, before it reached the
+ * handle; the binding was then not skipped and the save failed on it. */
+static test_result_t snapshot_probe_fresh_body(const char* base) {
+    char qpath[270]; qdb_path(qpath, sizeof(qpath), base);
+
+    TEST_ASSERT_EQ_I(ray_journal_open(base, RAY_JOURNAL_ASYNC), RAY_OK);
+    ray_t* r = ray_eval_str(
+        "(set jp_big (til 100000))"
+        "(set jp_v (list jp_big 2))"
+        "(set jp_a jp_v)"
+        "(set jp_b (list jp_v jp_v))"
+        "(set jp_h (list jp_v (dl-program)))"
+        "(try (ser (take (list jp_big) 1500)) (fn [e] (get e 'code)))");
+    TEST_ASSERT_NOT_NULL(r);
+    TEST_ASSERT_FALSE(RAY_IS_ERR(r));
+    TEST_ASSERT_EQ_I(r->type, -RAY_SYM);   /* the ser was refused: limit */
+    ray_release(r);
+
+#ifndef RAY_OS_WINDOWS
+    char warn_path[300];
+    snprintf(warn_path, sizeof(warn_path), "%s.warn", base);
+    int warn_fd = open(warn_path, O_RDWR | O_CREAT | O_TRUNC, 0600);
+    TEST_ASSERT_TRUE(warn_fd >= 0);
+    fflush(stderr);
+    int saved_stderr = dup(STDERR_FILENO);
+    TEST_ASSERT_TRUE(saved_stderr >= 0);
+    TEST_ASSERT_EQ_I(dup2(warn_fd, STDERR_FILENO), STDERR_FILENO);
+#endif
+    ray_err_t snap = ray_journal_snapshot();
+#ifndef RAY_OS_WINDOWS
+    fflush(stderr);
+    TEST_ASSERT_EQ_I(dup2(saved_stderr, STDERR_FILENO), STDERR_FILENO);
+    close(saved_stderr);
+    char warn[2048];
+    ssize_t wn = pread(warn_fd, warn, sizeof(warn) - 1, 0);
+    close(warn_fd);
+    unlink(warn_path);
+    TEST_ASSERT_TRUE(wn > 0);
+    warn[wn] = '\0';
+    TEST_ASSERT_NOT_NULL(strstr(warn, "snapshot skips 'jp_h'"));
+    TEST_ASSERT_NULL(strstr(warn, "'jp_a'"));
+    TEST_ASSERT_NULL(strstr(warn, "'jp_b'"));
+#endif
+    TEST_ASSERT_EQ_I(snap, RAY_OK);
+    TEST_ASSERT_EQ_I(ray_journal_close(), RAY_OK);
+
+    /* A new process: the shared bindings reload, the handle one is gone. */
+    ray_runtime_destroy(__RUNTIME);
+    ray_runtime_create(0, NULL);
+    TEST_ASSERT_EQ_I(ray_journal_open(base, RAY_JOURNAL_ASYNC), RAY_OK);
+    ray_t* n = ray_eval_str("(+ (count (at jp_a 0)) (count (at (at jp_b 1) 0)))");
+    TEST_ASSERT_NOT_NULL(n);
+    TEST_ASSERT_FALSE(RAY_IS_ERR(n));
+    TEST_ASSERT_EQ_I(n->i64, 200000);
+    ray_release(n);
+    ray_t* h = ray_eval_str("jp_h");
+    TEST_ASSERT_NOT_NULL(h);
+    TEST_ASSERT_TRUE(RAY_IS_ERR(h));
+    TEST_ASSERT_STR_EQ(ray_err_code(h), "name");
+    ray_error_free(h);
+    TEST_ASSERT_EQ_I(ray_journal_close(), RAY_OK);
+    PASS();
+}
+
+static test_result_t test_journal_snapshot_probe_fresh(void) {
+    char base[256]; make_base(base, sizeof(base), "snap_probe");
+    test_result_t res = snapshot_probe_fresh_body(base);
+    if (ray_journal_is_open()) (void)ray_journal_close();
+    cleanup_base(base);
+    return res;
+}
+
+/* #1627 audit: the probe leaves nothing behind for the next size pass.  It
+ * used to keep a shared part's size in the closed memo; a later ser that
+ * met another shared part first then found that stale size for the part
+ * (here grown since the probe) and sized its buffer short, and the write
+ * ran past it.  The ser must size the part as it is now. */
+static test_result_t test_journal_probe_then_ser(void) {
+    ray_t* a = ray_list_new(8);
+    TEST_ASSERT_NOT_NULL(a);
+    for (int64_t i = 0; i < 8; i++) {
+        ray_t* x = ray_i64(1000 + i);
+        a = ray_list_append(a, x);
+        ray_release(x);
+    }
+    ray_retain(a);                    /* held twice: a part that may repeat */
+    int64_t full = a->len;
+    a->len = 1;                       /* probed with one cell */
+    TEST_ASSERT_FALSE(ray_serde_holds_handle(a));
+    a->len = full;                    /* then grown in place to eight */
+
+    ray_t* b = ray_list_new(1);       /* another shared part, met first */
+    ray_t* one = ray_i64(1);
+    b = ray_list_append(b, one);
+    ray_release(one);
+    ray_retain(b);
+    ray_t* outer = ray_list_new(3);
+    outer = ray_list_append(outer, b);
+    outer = ray_list_append(outer, a);
+    outer = ray_list_append(outer, a);
+
+    ray_t* bytes = ray_ser(outer);
+    TEST_ASSERT_NOT_NULL(bytes);
+    TEST_ASSERT_FALSE(RAY_IS_ERR(bytes));
+    ray_t* back = ray_de(bytes);
+    TEST_ASSERT_NOT_NULL(back);
+    TEST_ASSERT_FALSE(RAY_IS_ERR(back));
+    TEST_ASSERT_EQ_I(back->len, 3);
+    ray_t* c2 = ((ray_t**)ray_data(back))[2];
+    TEST_ASSERT_EQ_I(c2->len, 8);
+    TEST_ASSERT_EQ_I(((ray_t**)ray_data(c2))[7]->i64, 1007);
+    ray_release(back);
+    ray_release(bytes);
+    ray_release(outer);
+    ray_release(b); ray_release(b);
+    ray_release(a); ray_release(a);
+    PASS();
+}
+
+/* #1627 delta review: the snapshot is the server's own data, written whole.
+ * A value bound under several names is written once per name, as on dev,
+ * not refused by the budget of repeated output (scaled down here: a 1 MB
+ * budget, a 320 KB vector under five names, 1.28 MB written again).  A
+ * table directory that holds the vector in several columns saves too. */
+static test_result_t snapshot_shared_names_body(const char* base) {
+    TEST_ASSERT_EQ_I(ray_journal_open(base, RAY_JOURNAL_ASYNC), RAY_OK);
+    ray_t* r = ray_eval_str(
+        "(set jn_a (til 40000))"
+        "(set jn_b jn_a) (set jn_c jn_a) (set jn_d jn_a) (set jn_e jn_a)");
+    TEST_ASSERT_NOT_NULL(r);
+    TEST_ASSERT_FALSE(RAY_IS_ERR(r));
+    ray_release(r);
+    /* the lowered budget is in effect: an ordinary ser of the five refuses */
+    ray_t* e = ray_eval_str("(ser (list jn_a jn_b jn_c jn_d jn_e))");
+    TEST_ASSERT_NOT_NULL(e);
+    TEST_ASSERT_TRUE(RAY_IS_ERR(e));
+    TEST_ASSERT_STR_EQ(ray_err_code(e), "limit");
+    ray_error_free(e);
+
+    TEST_ASSERT_EQ_I(ray_journal_snapshot(), RAY_OK);
+
+    char tdir[640];
+    snprintf(tdir, sizeof(tdir), "(.db.splayed.set \"%s.splay/t/\" (table [a b c d e] (list (list jn_a) (list jn_b) (list jn_c) (list jn_d) (list jn_e))))", base);
+    r = ray_eval_str(tdir);
+    TEST_ASSERT_NOT_NULL(r);
+    TEST_ASSERT_FALSE(RAY_IS_ERR(r));
+    ray_release(r);
+    TEST_ASSERT_EQ_I(ray_journal_close(), RAY_OK);
+
+    /* A new process: every name reloads, with the whole vector. */
+    ray_runtime_destroy(__RUNTIME);
+    ray_runtime_create(0, NULL);
+    TEST_ASSERT_EQ_I(ray_journal_open(base, RAY_JOURNAL_ASYNC), RAY_OK);
+    ray_t* n = ray_eval_str("(sum (map count (list jn_a jn_b jn_c jn_d jn_e)))");
+    TEST_ASSERT_NOT_NULL(n);
+    TEST_ASSERT_FALSE(RAY_IS_ERR(n));
+    TEST_ASSERT_EQ_I(n->i64, 200000);
+    ray_release(n);
+    snprintf(tdir, sizeof(tdir), "(count (at (at (.db.splayed.get \"%s.splay/t/\") 'e) 0))", base);
+    n = ray_eval_str(tdir);
+    TEST_ASSERT_NOT_NULL(n);
+    TEST_ASSERT_FALSE(RAY_IS_ERR(n));
+    TEST_ASSERT_EQ_I(n->i64, 40000);
+    ray_release(n);
+    TEST_ASSERT_EQ_I(ray_journal_close(), RAY_OK);
+    PASS();
+}
+
+static test_result_t test_journal_snapshot_shared_names(void) {
+    char base[256]; make_base(base, sizeof(base), "snap_names");
+    uint64_t was = ray_dup_budget_set((uint64_t)1 << 20);
+    test_result_t res = snapshot_shared_names_body(base);
+    (void)ray_dup_budget_set(was);
+    if (ray_journal_is_open()) (void)ray_journal_close();
+    char cmd[320];
+    snprintf(cmd, sizeof(cmd), "rm -rf '%s.splay'", base);
+    if (system(cmd) != 0) { /* best effort */ }
+    cleanup_base(base);
+    return res;
+}
+
+/* A snapshot the serializer refuses reports why, with its code and
+ * message: a binding nested deeper than the wire format reads is a limit
+ * error, not an empty domain one. */
+static test_result_t snapshot_reports_limit_body(const char* base) {
+    TEST_ASSERT_EQ_I(ray_journal_open(base, RAY_JOURNAL_ASYNC), RAY_OK);
+    ray_t* r = ray_eval_str("(set jd (list 1)) (times 600 (set jd (list jd)))");
+    TEST_ASSERT_NOT_NULL(r);
+    TEST_ASSERT_FALSE(RAY_IS_ERR(r));
+    ray_release(r);
+    ray_t* e = ray_eval_str("(.log.snapshot)");
+    TEST_ASSERT_NOT_NULL(e);
+    TEST_ASSERT_TRUE(RAY_IS_ERR(e));
+    TEST_ASSERT_STR_EQ(ray_err_code(e), "limit");
+    const char* msg = ray_err_msg(e);
+    TEST_ASSERT_NOT_NULL(msg);
+    TEST_ASSERT_NOT_NULL(strstr(msg, "nested"));
+    ray_error_free(e);
+    TEST_ASSERT_EQ_I(ray_journal_close(), RAY_OK);
+    PASS();
+}
+
+static test_result_t test_journal_snapshot_reports_limit(void) {
+    char base[256]; make_base(base, sizeof(base), "snap_limit");
+    test_result_t res = snapshot_reports_limit_body(base);
+    if (ray_journal_is_open()) (void)ray_journal_close();
+    cleanup_base(base);
+    return res;
+}
+
 /* 7c. Open with existing .qdb — snapshot is loaded (covers qdb-load branch). */
 static test_result_t test_journal_open_with_qdb(void) {
     char base[256]; make_base(base, sizeof(base), "snap_reload");
@@ -1296,6 +1878,343 @@ static test_result_t test_journal_snapshot_function_binding_recovers(void) {
     ray_release(val);
 
     cleanup_base(base);
+    PASS();
+}
+
+/* 7f. #787: a snapshot keeps its lambdas' .sys.trust marks.  A trusted verb
+ * and its unmarked twin are snapshotted, then three restricted requests are
+ * logged after the snapshot, as a live server logs them: the verb's call,
+ * which ran lifted (its note names it, two frames later), the twin's, and
+ * a call of the verb that was refused live (no note, as when its trust
+ * was revoked after the snapshot).  Recovery, in a process where neither is bound,
+ * restores the mark before it replays the log: only the call that ran
+ * lifted live runs lifted again.  Outside the snapshot the mark is
+ * neither written nor read. */
+/* Wire version of the frames the two helpers below write: a test of a log
+ * written before the bump sets it to RAY_SERDE_WIRE_VERSION_MIN. */
+static uint8_t jrn_frame_version = RAY_SERDE_WIRE_VERSION;
+
+static bool jrn_log_restricted(const char* text) {
+    ray_t* msg = ray_str(text, strlen(text));
+    if (!msg || RAY_IS_ERR(msg)) return false;
+    int64_t psize = ray_serde_size(msg);
+    uint8_t* buf = psize > 0 ? (uint8_t*)ray_sys_alloc((size_t)psize) : NULL;
+    bool ok = buf && ray_ser_raw(buf, msg) == psize;
+    ray_release(msg);
+    if (ok) {
+        ray_ipc_header_t hdr;
+        memset(&hdr, 0, sizeof(hdr));
+        hdr.prefix  = RAY_SERDE_PREFIX;
+        hdr.version = jrn_frame_version;
+        hdr.flags   = RAY_IPC_FLAG_RESTRICTED;
+        hdr.size    = psize;
+        ok = ray_journal_write_bytes(&hdr, buf, psize) == RAY_OK;
+    }
+    if (buf) ray_sys_free(buf);
+    return ok;
+}
+
+/* The note a live server writes after a restricted request whose trusted
+ * calls ran lifted (RAY_IPC_MSG_JNOTE): the generation and offset of the
+ * request's frame, then the calls' identities. */
+static bool jrn_log_note(int64_t gen, int64_t off, const int64_t* ids, int64_t n) {
+    int64_t raw[18] = { gen, off };
+    if (n > 16) return false;
+    memcpy(raw + 2, ids, (size_t)n * sizeof(int64_t));
+    ray_t* v = ray_vec_from_raw(RAY_I64, raw, n + 2);
+    if (!v || RAY_IS_ERR(v)) return false;
+    int64_t psize = ray_serde_size(v);
+    uint8_t* buf = psize > 0 ? (uint8_t*)ray_sys_alloc((size_t)psize) : NULL;
+    bool ok = buf && ray_ser_raw(buf, v) == psize;
+    ray_release(v);
+    if (ok) {
+        ray_ipc_header_t hdr;
+        memset(&hdr, 0, sizeof(hdr));
+        hdr.prefix  = RAY_SERDE_PREFIX;
+        hdr.version = jrn_frame_version;
+        hdr.endian  = RAY_SERDE_ENDIAN;
+        hdr.msgtype = RAY_IPC_MSG_JNOTE;
+        hdr.size    = psize;
+        ok = ray_journal_write_bytes(&hdr, buf, psize) == RAY_OK;
+    }
+    if (buf) ray_sys_free(buf);
+    return ok;
+}
+
+static ray_t* jrn_eval_restricted(const char* text) {
+    ray_restrict_save_t saved;
+    ray_eval_restrict_enter(true, &saved);
+    ray_t* r = ray_eval_str(text);
+    ray_eval_restrict_leave(&saved);
+    return r;
+}
+
+static test_result_t test_journal_snapshot_keeps_trust(void) {
+    char base[256]; make_base(base, sizeof(base), "snap_trust");
+
+    TEST_ASSERT_EQ_I(ray_journal_open(base, RAY_JOURNAL_ASYNC), RAY_OK);
+    ray_t* r = ray_eval_str("(do (set jrn_tr_kv 0)"
+                            "    (set jrn_tr_put (fn [v] (set jrn_tr_kv v) v))"
+                            "    (set jrn_tr_plain (fn [v] (set jrn_tr_kv v) v))"
+                            "    (.sys.trust 'jrn_tr_put) 0)");
+    TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r));
+    ray_release(r);
+    TEST_ASSERT_EQ_I(ray_journal_snapshot(), RAY_OK);
+    ray_t* live_put = ray_env_get_global(ray_sym_intern("jrn_tr_put", 10));
+    TEST_ASSERT_NOT_NULL(live_put);
+    int64_t put_id = (int64_t)LAMBDA_TRUSTED(live_put);
+    int64_t gen = 0, off = 0;
+    TEST_ASSERT_TRUE(ray_journal_position(&gen, &off));
+    TEST_ASSERT_TRUE(jrn_log_restricted("(jrn_tr_put 6)"));
+    /* Frames logged between a request and its note do not part them. */
+    TEST_ASSERT_TRUE(jrn_log_restricted("(jrn_tr_plain 7)"));
+    int64_t gen3 = 0, off3 = 0;
+    TEST_ASSERT_TRUE(ray_journal_position(&gen3, &off3));
+    TEST_ASSERT_TRUE(jrn_log_restricted("(jrn_tr_put 8)"));
+    TEST_ASSERT_TRUE(jrn_log_note(gen, off, &put_id, 1));
+    /* A note of another log generation names no request of this log. */
+    TEST_ASSERT_TRUE(jrn_log_note(gen3 + 1, off3, &put_id, 1));
+    TEST_ASSERT_EQ_I(ray_journal_close(), RAY_OK);
+
+    /* A fresh process: nothing bound, nothing marked. */
+    const char* names[] = { "jrn_tr_kv", "jrn_tr_put", "jrn_tr_plain" };
+    ray_t* zero = ray_i64(0);
+    for (int i = 0; i < 3; i++)
+        TEST_ASSERT_EQ_I(ray_env_set(ray_sym_intern(names[i], strlen(names[i])), zero), RAY_OK);
+    ray_release(zero);
+
+    TEST_ASSERT_EQ_I(ray_journal_recover(base), RAY_OK);
+    cleanup_base(base);
+    ray_t* kv = ray_env_get_global(ray_sym_intern("jrn_tr_kv", 9));
+    TEST_ASSERT_NOT_NULL(kv);
+    TEST_ASSERT_EQ_I(kv->i64, 6);
+    TEST_ASSERT_FALSE(ray_eval_get_restricted());
+
+    /* Restored: the verb is trusted again, the twin still is not. */
+    ray_t* put = jrn_eval_restricted("(jrn_tr_put 8)");
+    ray_t* plain = jrn_eval_restricted("(jrn_tr_plain 9)");
+    bool put_ok = put && !RAY_IS_ERR(put) && put->i64 == 8;
+    bool plain_refused = plain && RAY_IS_ERR(plain) && strcmp(ray_err_code(plain), "access") == 0;
+    if (put && RAY_IS_ERR(put)) ray_error_free(put); else if (put) ray_release(put);
+    if (plain && RAY_IS_ERR(plain)) ray_error_free(plain); else if (plain) ray_release(plain);
+    TEST_ASSERT_TRUE(put_ok);
+    TEST_ASSERT_TRUE(plain_refused);
+
+    /* Outside a snapshot the bit is not written, and a frame carrying it
+     * marks nothing. */
+    ray_t* fn = ray_env_get_global(ray_sym_intern("jrn_tr_put", 10));
+    TEST_ASSERT_TRUE(fn && fn->type == RAY_LAMBDA && LAMBDA_TRUSTED(fn));
+    ray_t* plain_bytes = ray_ser(fn);
+    bool prev = ray_serde_keep_marks(true);
+    ray_t* marked_bytes = ray_ser(fn);
+    ray_t* from_plain = ray_de(plain_bytes);
+    ray_serde_keep_marks(prev);
+    ray_t* from_marked = ray_de(marked_bytes);
+    bool plain_unmarked = from_plain && !RAY_IS_ERR(from_plain) &&
+                          from_plain->type == RAY_LAMBDA && !LAMBDA_TRUSTED(from_plain);
+    bool marked_unmarked = from_marked && !RAY_IS_ERR(from_marked) &&
+                           from_marked->type == RAY_LAMBDA && !LAMBDA_TRUSTED(from_marked);
+    ray_t* objs[] = { plain_bytes, marked_bytes, from_plain, from_marked };
+    for (int i = 0; i < 4; i++) {
+        if (objs[i] && RAY_IS_ERR(objs[i])) ray_error_free(objs[i]);
+        else if (objs[i]) ray_release(objs[i]);
+    }
+    TEST_ASSERT_TRUE(plain_unmarked);
+    TEST_ASSERT_TRUE(marked_unmarked);
+    PASS();
+}
+
+/* 7f2. #1609: a list's literal-fallback mark (a stored request argument)
+ * is written and read only while the marks are kept, as for a snapshot.
+ * Plain ser/de, IPC and journal entries drop it, and a frame carrying the
+ * bit read with the marks off marks nothing. */
+static bool jrn_lit_marked(ray_t* v) {
+    return v && !RAY_IS_ERR(v) && v->type == RAY_LIST && (v->attrs & RAY_EVAL_LITERAL_FALLBACK);
+}
+static test_result_t test_journal_serde_keeps_literal_mark(void) {
+    ray_t* l = ray_eval_str("(list 'jrn_lit_a (list 'jrn_lit_a 3) 2)");
+    TEST_ASSERT_TRUE(l && !RAY_IS_ERR(l) && l->type == RAY_LIST);
+    ray_t** cells = (ray_t**)ray_data(l);
+    l->attrs |= RAY_EVAL_LITERAL_FALLBACK;
+    cells[1]->attrs |= RAY_EVAL_LITERAL_FALLBACK;
+
+    ray_t* plain_bytes = ray_ser(l);
+    bool prev = ray_serde_keep_marks(true);
+    ray_t* marked_bytes = ray_ser(l);
+    ray_t* kept = ray_de(marked_bytes);        /* written and read with the marks */
+    ray_t* from_plain = ray_de(plain_bytes);   /* written without them */
+    ray_serde_keep_marks(prev);
+    ray_t* dropped = ray_de(marked_bytes);     /* read without them */
+
+    bool kept_ok = jrn_lit_marked(kept) && jrn_lit_marked(((ray_t**)ray_data(kept))[1]);
+    bool plain_ok = from_plain && !RAY_IS_ERR(from_plain) && !jrn_lit_marked(from_plain) &&
+                    !jrn_lit_marked(((ray_t**)ray_data(from_plain))[1]);
+    bool dropped_ok = dropped && !RAY_IS_ERR(dropped) && !jrn_lit_marked(dropped) &&
+                      !jrn_lit_marked(((ray_t**)ray_data(dropped))[1]);
+    /* The bytes differ only in the two list attr bytes. */
+    bool same_len = plain_bytes && marked_bytes && plain_bytes->len == marked_bytes->len;
+    ray_t* objs[] = { l, plain_bytes, marked_bytes, kept, from_plain, dropped };
+    for (int i = 0; i < 6; i++) {
+        if (objs[i] && RAY_IS_ERR(objs[i])) ray_error_free(objs[i]);
+        else if (objs[i]) ray_release(objs[i]);
+    }
+    TEST_ASSERT_TRUE(kept_ok);
+    TEST_ASSERT_TRUE(plain_ok);
+    TEST_ASSERT_TRUE(dropped_ok);
+    TEST_ASSERT_TRUE(same_len);
+    PASS();
+}
+
+/* 7g. #787: a journal note is no entry.  One that names a request of this
+ * log, one that names no frame and one of another log generation (left by
+ * a roll or a snapshot between a request and its note) are all skipped:
+ * replay counts and evaluates the requests only. */
+static test_result_t test_journal_lift_note_not_an_entry(void) {
+    char base[256]; make_base(base, sizeof(base), "lift_note");
+    char lpath[270]; log_path(lpath, sizeof(lpath), base);
+    TEST_ASSERT_EQ_I(ray_journal_open(base, RAY_JOURNAL_ASYNC), RAY_OK);
+    int64_t ids[2] = { 1, 2 };
+    int64_t gen = 0, off = 0;
+    TEST_ASSERT_TRUE(jrn_log_note(0, 0, &ids[0], 1));
+    TEST_ASSERT_TRUE(ray_journal_position(&gen, &off));
+    TEST_ASSERT_TRUE(jrn_log_restricted("(+ 1 2)"));
+    TEST_ASSERT_TRUE(jrn_log_note(gen, off, &ids[1], 1));
+    TEST_ASSERT_TRUE(jrn_log_note(gen + 1, off, &ids[1], 1));
+    TEST_ASSERT_EQ_I(ray_journal_close(), RAY_OK);
+
+    int64_t chunks = -1, errs = -1;
+    ray_jreplay_status_t status = RAY_JREPLAY_OK;
+    ray_err_t e = ray_journal_replay(lpath, &chunks, &errs, &status);
+    cleanup_base(base);
+    TEST_ASSERT_EQ_I(e, RAY_OK);
+    TEST_ASSERT_EQ_I(status, RAY_JREPLAY_OK);
+    TEST_ASSERT_EQ_I(chunks, 1);
+    TEST_ASSERT_EQ_I(errs, 0);
+    TEST_ASSERT_FALSE(ray_eval_get_restricted());
+    PASS();
+}
+
+/* 7i. #787: a log with no preamble is generation 0, and its notes name
+ * that generation: replay reads the generation from the log it replays. */
+static test_result_t test_journal_lift_note_headerless_log(void) {
+    char base[256]; make_base(base, sizeof(base), "lift_legacy");
+    char lpath[270]; log_path(lpath, sizeof(lpath), base);
+    ray_t* r = ray_eval_str("(do (set jrn_lg_kv 0) (set jrn_lg_put (fn [v] (set jrn_lg_kv v) v))"
+                            "    (.sys.trust 'jrn_lg_put) 0)");
+    TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r));
+    ray_release(r);
+    ray_t* put = ray_env_get_global(ray_sym_intern("jrn_lg_put", 10));
+    TEST_ASSERT_NOT_NULL(put);
+    int64_t note[3] = { 0, 0, (int64_t)LAMBDA_TRUSTED(put) };
+    ray_t* frames[2] = { ray_str("(jrn_lg_put 3)", 14), ray_vec_from_raw(RAY_I64, note, 3) };
+    FILE* f = fopen(lpath, "wb");
+    TEST_ASSERT_NOT_NULL(f);
+    bool ok = true;
+    for (int i = 0; i < 2 && ok; i++) {
+        int64_t psize = ray_serde_size(frames[i]);
+        uint8_t* buf = (uint8_t*)ray_sys_alloc((size_t)psize);
+        ok = buf && ray_ser_raw(buf, frames[i]) == psize;
+        ray_ipc_header_t hdr;
+        memset(&hdr, 0, sizeof(hdr));
+        hdr.prefix  = RAY_SERDE_PREFIX;
+        hdr.version = RAY_SERDE_WIRE_VERSION;
+        hdr.endian  = RAY_SERDE_ENDIAN;
+        hdr.flags   = i == 0 ? RAY_IPC_FLAG_RESTRICTED : 0;
+        hdr.msgtype = i == 0 ? RAY_IPC_MSG_SYNC : RAY_IPC_MSG_JNOTE;
+        hdr.size    = psize;
+        ok = ok && fwrite(&hdr, 1, sizeof(hdr), f) == sizeof(hdr) &&
+             fwrite(buf, 1, (size_t)psize, f) == (size_t)psize;
+        if (buf) ray_sys_free(buf);
+        ray_release(frames[i]);
+    }
+    fclose(f);
+    TEST_ASSERT_TRUE(ok);
+
+    int64_t chunks = -1, errs = -1;
+    ray_jreplay_status_t status = RAY_JREPLAY_OK;
+    ray_err_t e = ray_journal_replay(lpath, &chunks, &errs, &status);
+    cleanup_base(base);
+    TEST_ASSERT_EQ_I(e, RAY_OK);
+    TEST_ASSERT_EQ_I(chunks, 1);
+    TEST_ASSERT_EQ_I(errs, 0);
+    ray_t* kv = ray_env_get_global(ray_sym_intern("jrn_lg_kv", 9));
+    TEST_ASSERT_TRUE(kv && kv->i64 == 3);
+    PASS();
+}
+
+/* 7h. #787: a request finds its note wherever the log holds it.  4000
+ * restricted calls of a trusted verb are logged, then their notes in the
+ * reverse order; recovery lifts every one. */
+static test_result_t test_journal_lift_notes_any_order(void) {
+    enum { N = 4000 };
+    char base[256]; make_base(base, sizeof(base), "lift_many");
+    TEST_ASSERT_EQ_I(ray_journal_open(base, RAY_JOURNAL_ASYNC), RAY_OK);
+    ray_t* r = ray_eval_str("(do (set jrn_ln_c 0) (set jrn_ln_inc (fn [] (set jrn_ln_c (+ jrn_ln_c 1))))"
+                            "    (.sys.trust 'jrn_ln_inc) 0)");
+    TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r));
+    ray_release(r);
+    TEST_ASSERT_EQ_I(ray_journal_snapshot(), RAY_OK);
+    ray_t* inc = ray_env_get_global(ray_sym_intern("jrn_ln_inc", 10));
+    TEST_ASSERT_NOT_NULL(inc);
+    int64_t id = (int64_t)LAMBDA_TRUSTED(inc);
+    int64_t* offs = (int64_t*)ray_sys_alloc(N * sizeof(int64_t));
+    TEST_ASSERT_NOT_NULL(offs);
+    int64_t gen = 0;
+    bool ok = true;
+    for (int i = 0; i < N && ok; i++)
+        ok = ray_journal_position(&gen, &offs[i]) && jrn_log_restricted("(jrn_ln_inc)");
+    for (int i = N - 1; i >= 0 && ok; i--) ok = jrn_log_note(gen, offs[i], &id, 1);
+    ray_sys_free(offs);
+    TEST_ASSERT_EQ_I(ray_journal_close(), RAY_OK);
+    TEST_ASSERT_TRUE(ok);
+
+    ray_t* zero = ray_i64(0);
+    (void)ray_env_set(ray_sym_intern("jrn_ln_c", 8), zero);
+    (void)ray_env_set(ray_sym_intern("jrn_ln_inc", 10), zero);
+    ray_release(zero);
+    TEST_ASSERT_EQ_I(ray_journal_recover(base), RAY_OK);
+    cleanup_base(base);
+    ray_t* c = ray_env_get_global(ray_sym_intern("jrn_ln_c", 8));
+    TEST_ASSERT_NOT_NULL(c);
+    TEST_ASSERT_EQ_I(c->i64, N);
+    PASS();
+}
+
+/* A log started before the wire version bump and continued after it: a
+ * restricted request and its note written as v3 frames, then another pair
+ * as v4.  Recovery collects both notes, so both calls run lifted again. */
+static test_result_t test_journal_lift_notes_v3_frames(void) {
+    char base[256]; make_base(base, sizeof(base), "lift_v3");
+    TEST_ASSERT_EQ_I(ray_journal_open(base, RAY_JOURNAL_ASYNC), RAY_OK);
+    ray_t* r = ray_eval_str("(do (set jrn_l3_c 0) (set jrn_l3_inc (fn [] (set jrn_l3_c (+ jrn_l3_c 1))))"
+                            "    (.sys.trust 'jrn_l3_inc) 0)");
+    TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r));
+    ray_release(r);
+    TEST_ASSERT_EQ_I(ray_journal_snapshot(), RAY_OK);
+    ray_t* inc = ray_env_get_global(ray_sym_intern("jrn_l3_inc", 10));
+    TEST_ASSERT_NOT_NULL(inc);
+    int64_t id = (int64_t)LAMBDA_TRUSTED(inc);
+    int64_t gen = 0, off = 0;
+    bool ok = true;
+    uint8_t versions[2] = { RAY_SERDE_WIRE_VERSION_MIN, RAY_SERDE_WIRE_VERSION };
+    for (int i = 0; i < 2 && ok; i++) {
+        jrn_frame_version = versions[i];
+        ok = ray_journal_position(&gen, &off) && jrn_log_restricted("(jrn_l3_inc)") &&
+             jrn_log_note(gen, off, &id, 1);
+    }
+    jrn_frame_version = RAY_SERDE_WIRE_VERSION;
+    TEST_ASSERT_EQ_I(ray_journal_close(), RAY_OK);
+    TEST_ASSERT_TRUE(ok);
+
+    ray_t* zero = ray_i64(0);
+    (void)ray_env_set(ray_sym_intern("jrn_l3_c", 8), zero);
+    (void)ray_env_set(ray_sym_intern("jrn_l3_inc", 10), zero);
+    ray_release(zero);
+    TEST_ASSERT_EQ_I(ray_journal_recover(base), RAY_OK);
+    cleanup_base(base);
+    ray_t* c = ray_env_get_global(ray_sym_intern("jrn_l3_c", 8));
+    TEST_ASSERT_NOT_NULL(c);
+    TEST_ASSERT_EQ_I(c->i64, 2);
     PASS();
 }
 
@@ -2237,8 +3156,9 @@ static test_result_t test_ops_auto_journal_eval_predicate(void) {
  * not replace the remembered one, a close, and a roll that loses its handle
  * past the close (open=false, opened_ok=true, path = last successful).  The
  * last one needs a 1-byte RLIMIT_FSIZE so the new log's preamble cannot be
- * written; that, and the SIGXFSZ it raises, are confined to a forked child
- * so the shared test process never changes its limit or signal disposition. */
+ * written; that, and the SIGXFSZ it raises, are confined to a child process
+ * of its own (test_child_spawn), which opens a journal of its own, so the
+ * shared test process never changes its limit or signal disposition. */
 static ray_t* status_field(ray_t* d, const char* name) {
     if (!d || RAY_IS_ERR(d) || d->type != RAY_DICT) return NULL;
     return ray_dict_probe_sym_borrowed(d, ray_sym_intern(name, strlen(name)));
@@ -2304,7 +3224,82 @@ static int status_lost_roll_child(const char* want, const char* bad_src) {
     status_free(s);
     return kept ? 0 : 8;
 }
+
+/* Child (test_child_spawn) of test_ops_log_status: a fresh process opens
+ * its own journal at `base` (async), then fails a roll of it as
+ * status_lost_roll_child does.  (The parent's journal is held by the
+ * parent's lock, so the child takes one of its own.) */
+int jrn_child_lost_roll(int argc, char** argv) {
+    if (argc != 2) return 20;
+    jrn_setup();
+    char src[400], want[320];
+    snprintf(src, sizeof(src), "(.log.open 'async \"%s\")", argv[0]);
+    snprintf(want, sizeof(want), "%s.log", argv[0]);
+    ray_t* o = ray_eval_str(src);
+    bool open_ok = o && !RAY_IS_ERR(o);
+    status_free(o);
+    if (!open_ok) return 21;
+    return status_lost_roll_child(want, argv[1]);
+}
 #endif
+
+/* Replay must not change the live settings (#1608): a journaled
+ * (.log.posts ...) or (.sys.querylog.enable ...) is a no-op while a log
+ * replays, in both directions, while the log's other entries still apply. */
+static bool jsw_replay(const char* base, int to, int64_t* seen) {
+    char src[1400];
+    ray_t* r;
+    bool ok = true;
+    snprintf(src, sizeof src,
+             "(do (.log.open 'async \"%s\") (.log.write (quote (.log.posts %d)))"
+             " (.log.write (quote (.sys.querylog.enable %d)))"
+             " (.log.write (quote (set __jsw_seen (.log.posts)))) (.log.close))",
+             base, to, to);
+    r = ray_eval_str(src);
+    ok = ok && r && !RAY_IS_ERR(r);
+    if (r) ray_release(r);
+    snprintf(src, sizeof src, "(.log.replay \"%s.log\")", base);
+    r = ray_eval_str(src);
+    ok = ok && r && !RAY_IS_ERR(r) && r->type == -RAY_I64 && r->i64 == 3;
+    if (r) ray_release(r);
+    r = ray_eval_str("__jsw_seen");
+    *seen = r && !RAY_IS_ERR(r) && r->type == -RAY_I64 ? r->i64 : -1;
+    if (r) ray_release(r);
+    ray_journal_purge();
+    cleanup_base(base);
+    return ok;
+}
+
+static test_result_t test_replay_keeps_live_switches(void) {
+    char base[256];
+    if (ray_journal_is_open()) ray_journal_close();
+    /* live off, the log turns them on */
+    ray_journal_set_posts(false);
+    ray_qlog_set_enabled(false);
+    make_base(base, sizeof(base), "sw_on");
+    int64_t seen_on = 0;
+    bool ok_on = jsw_replay(base, 1, &seen_on);
+    bool posts_a = ray_journal_posts(), qlog_a = ray_qlog_enabled();
+    /* live on, the log turns them off */
+    ray_journal_set_posts(true);
+    ray_qlog_set_enabled(true);
+    make_base(base, sizeof(base), "sw_off");
+    int64_t seen_off = 0;
+    bool ok_off = jsw_replay(base, 0, &seen_off);
+    bool posts_b = ray_journal_posts(), qlog_b = ray_qlog_enabled();
+    ray_journal_set_posts(false);
+    ray_qlog_set_enabled(false);
+
+    TEST_ASSERT_TRUE(ok_on);
+    TEST_ASSERT_TRUE(ok_off);
+    TEST_ASSERT_FALSE(posts_a);
+    TEST_ASSERT_FALSE(qlog_a);
+    TEST_ASSERT_EQ_I(seen_on, 0);   /* read the live setting during replay */
+    TEST_ASSERT_TRUE(posts_b);
+    TEST_ASSERT_TRUE(qlog_b);
+    TEST_ASSERT_EQ_I(seen_off, 1);
+    PASS();
+}
 
 static test_result_t test_ops_log_status(void) {
     char base[256]; make_base(base, sizeof(base), "ops_status");
@@ -2323,7 +3318,7 @@ static test_result_t test_ops_log_status(void) {
     ray_journal_purge();
 
     ray_t* s0 = ray_eval_str("(.log.status)");
-    bool s0_shape = s0 && !RAY_IS_ERR(s0) && s0->type == RAY_DICT && ray_dict_len(s0) == 6;
+    bool s0_shape = s0 && !RAY_IS_ERR(s0) && s0->type == RAY_DICT && ray_dict_len(s0) == 7;
     bool s0_closed = !status_open(s0) && !status_opened_ok(s0) && status_bytes(s0) == 0
                      && status_is_null(s0, "path") && status_is_null(s0, "mode");
     status_free(s0);
@@ -2353,17 +3348,19 @@ static test_result_t test_ops_log_status(void) {
     bool s2_open = status_open(s2) && status_path_is(s2, want);
     status_free(s2);
 
-    /* Failed roll past the close, in a child process. */
+    /* Failed roll past the close, in a child process with a journal of its
+     * own (this one's lock is held here). */
     bool forked = false, child_ok = false;
     int child_rc = -1;
 #ifndef _WIN32
-    pid_t pid = fork();
-    if (pid == 0) _exit(status_lost_roll_child(want, bad_src));
-    if (pid > 0) {
-        int st = 0;
-        forked = waitpid(pid, &st, 0) == pid;
-        if (forked && WIFEXITED(st)) { child_rc = WEXITSTATUS(st); child_ok = child_rc == 0; }
+    char cbase[256]; make_base(cbase, sizeof(cbase), "ops_status_child");
+    {
+        const char* args[] = { cbase, bad_src, NULL };
+        child_rc = test_child_run("journal/lost_roll", args);
+        forked = child_rc >= 0;
+        child_ok = child_rc == 0;
     }
+    cleanup_base(cbase);
 #else
     forked = child_ok = true;   /* RLIMIT_FSIZE injection is POSIX only */
 #endif
@@ -2454,20 +3451,25 @@ static int status_open_stage_child(const char* keep, const char* bad) {
     return good ? 0 : 8;
 }
 
+/* Child (test_child_spawn): status_open_stage_child in a fresh process;
+ * keep "-" for none. */
+int jrn_child_open_stage(int argc, char** argv) {
+    if (argc != 2) return 20;
+    jrn_setup();
+    return status_open_stage_child(strcmp(argv[0], "-") ? argv[0] : NULL, argv[1]);
+}
+
 static int status_open_stage_run(const char* keep, const char* bad) {
-    pid_t pid = fork();
-    if (pid == 0) _exit(status_open_stage_child(keep, bad));
-    if (pid < 0) return -1;
-    int st = 0;
-    if (waitpid(pid, &st, 0) != pid || !WIFEXITED(st)) return -2;
-    return WEXITSTATUS(st);
+    const char* args[] = { keep ? keep : "-", bad, NULL };
+    int rc = test_child_run("journal/open_stage", args);
+    return rc < 0 ? -1 : rc >= 128 ? -2 : rc;
 }
 #endif
 
 /* .log.status identity when the open fails AFTER the lock is taken, at the
  * open/preamble stage (the shared-process test above only covers a lock
- * stage failure).  Both cases run in forked children (RLIMIT_FSIZE 1 byte,
- * SIGXFSZ ignored there only). */
+ * stage failure).  Both cases run in child processes of their own
+ * (test_child_spawn; RLIMIT_FSIZE 1 byte, SIGXFSZ ignored there only). */
 static test_result_t test_ops_log_status_open_stage(void) {
     char a[256], b[256], c[256];
     make_base(a, sizeof(a), "ops_stage_a");
@@ -2973,8 +3975,10 @@ static test_result_t test_journal_open_releases_lock_on_long_base(void) {
     TEST_ASSERT_TRUE(dir[0] != '\0');
     /* The lengths below are what the kernel sees: on macOS /tmp is a
      * symlink to /private/tmp, and a path that fits only before that
-     * expansion fails with ENAMETOOLONG instead of reaching open_append. */
-    char path[1100];
+     * expansion fails with ENAMETOOLONG instead of reaching open_append.
+     * realpath(3) writes up to PATH_MAX bytes: a smaller buffer aborts
+     * under _FORTIFY_SOURCE. */
+    char path[4096];
     if (!realpath(dir, path)) snprintf(path, sizeof(path), "%s", dir);
     while (strlen(path) + 201 < 1010) {
         size_t n = strlen(path);
@@ -3055,15 +4059,20 @@ const test_entry_t journal_entries[] = {
     /* Replay */
     { "journal/replay_no_file",            test_journal_replay_no_file,            jrn_setup, jrn_teardown },
     { "journal/replay_clean_single",       test_journal_replay_clean_single,       jrn_setup, jrn_teardown },
+    { "journal/replay_v3_frame",           test_journal_replay_v3_frame,           jrn_setup, jrn_teardown },
     { "journal/replay_empty",              test_journal_replay_empty,              jrn_setup, jrn_teardown },
     { "journal/replay_badtail_short_hdr",  test_journal_replay_badtail_short_hdr,  jrn_setup, jrn_teardown },
     { "journal/replay_badtail_bad_prefix", test_journal_replay_badtail_bad_prefix, jrn_setup, jrn_teardown },
-    { "journal/replay_badtail_bad_version",test_journal_replay_badtail_bad_version,jrn_setup, jrn_teardown },
+    { "journal/replay_version_skew",       test_journal_replay_version_skew,       jrn_setup, jrn_teardown },
     { "journal/replay_badtail_oversize",   test_journal_replay_badtail_oversize,   jrn_setup, jrn_teardown },
     { "journal/replay_badtail_zero_size",  test_journal_replay_badtail_zero_size,  jrn_setup, jrn_teardown },
     { "journal/replay_badtail_short_payload", test_journal_replay_badtail_short_payload, jrn_setup, jrn_teardown },
     { "journal/replay_null_outparams",     test_journal_replay_null_outparams,     jrn_setup, jrn_teardown },
     { "journal/replay_eval_error",         test_journal_replay_eval_error,         jrn_setup, jrn_teardown },
+    { "journal/replay_report_mixed", test_journal_replay_report_mixed, jrn_setup, jrn_teardown },
+    { "journal/replay_report_clean", test_journal_replay_report_clean, jrn_setup, jrn_teardown },
+    { "journal/replay_report_terminal", test_journal_replay_report_terminal, jrn_setup, jrn_teardown },
+    { "journal/replay_report_restricted_cancel", test_journal_replay_report_restricted_cancel, jrn_setup, jrn_teardown },
     /* Open/Close */
     { "journal/open_close_basic",          test_journal_open_close_basic,          jrn_setup, jrn_teardown },
     { "journal/open_bad_base",             test_journal_open_bad_base,             jrn_setup, jrn_teardown },
@@ -3091,8 +4100,19 @@ const test_entry_t journal_entries[] = {
     { "journal/snapshot_when_closed",      test_journal_snapshot_when_closed,      jrn_setup, jrn_teardown },
     { "journal/snapshot_basic",            test_journal_snapshot_basic,            jrn_setup, jrn_teardown },
     { "journal/open_with_qdb",             test_journal_open_with_qdb,             jrn_setup, jrn_teardown },
+    { "journal/snapshot_skips_handles",    test_journal_snapshot_skips_handles,    jrn_setup, jrn_teardown },
+    { "journal/snapshot_probe_fresh",      test_journal_snapshot_probe_fresh,      jrn_setup, jrn_teardown },
+    { "journal/probe_then_ser",            test_journal_probe_then_ser,            jrn_setup, jrn_teardown },
+    { "journal/snapshot_shared_names",     test_journal_snapshot_shared_names,     jrn_setup, jrn_teardown },
+    { "journal/snapshot_reports_limit",    test_journal_snapshot_reports_limit,    jrn_setup, jrn_teardown },
     { "journal/snapshot_empty_env",        test_journal_snapshot_empty_env,        jrn_setup, jrn_teardown },
     { "journal/snapshot_function_binding", test_journal_snapshot_function_binding_recovers, jrn_setup, jrn_teardown },
+    { "journal/snapshot_keeps_trust",      test_journal_snapshot_keeps_trust,      jrn_setup, jrn_teardown },
+    { "journal/serde_keeps_literal_mark",  test_journal_serde_keeps_literal_mark,  jrn_setup, jrn_teardown },
+    { "journal/lift_note_not_an_entry",    test_journal_lift_note_not_an_entry,    jrn_setup, jrn_teardown },
+    { "journal/lift_notes_any_order",      test_journal_lift_notes_any_order,      jrn_setup, jrn_teardown },
+    { "journal/lift_notes_v3_frames",      test_journal_lift_notes_v3_frames,      jrn_setup, jrn_teardown },
+    { "journal/lift_note_headerless_log",  test_journal_lift_note_headerless_log,  jrn_setup, jrn_teardown },
     /* is_open */
     { "journal/is_open_states",            test_journal_is_open_states,            jrn_setup, jrn_teardown },
     /* Misc */
@@ -3134,6 +4154,7 @@ const test_entry_t journal_entries[] = {
     { "journal/ops_write_auto_journal_eval", test_ops_write_rejects_auto_journal_eval, jrn_setup, jrn_teardown },
     { "journal/ops_auto_journal_eval_predicate", test_ops_auto_journal_eval_predicate, jrn_setup, jrn_teardown },
     { "journal/ops_log_status", test_ops_log_status, jrn_setup, jrn_teardown },
+    { "journal/replay_keeps_live_switches", test_replay_keeps_live_switches, jrn_setup, jrn_teardown },
     { "journal/ops_log_status_open_stage", test_ops_log_status_open_stage, jrn_setup, jrn_teardown },
     { "journal/ops_write_auto_journal_eval_scope", test_ops_write_auto_journal_eval_scope, jrn_setup, jrn_teardown },
     { "journal/ops_write_serde_size_zero", test_ops_write_serde_size_zero,        jrn_setup, jrn_teardown },

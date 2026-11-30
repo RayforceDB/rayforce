@@ -16,19 +16,19 @@ Three properties hold for every kind of index documented on this page:
 
 ### 1. Per-column accelerators — `.idx.zone` / `.idx.hash` / `.idx.sort` / `.idx.bloom`
 
-Attach one of four kinds to a numeric vector. Each kind builds a structure suited to a different query shape: hash for equality lookups, sort for binary search and ordered access, zone for column-level min/max/null pruning, bloom for cheap probabilistic membership rejection. All four occupy the same per-column slot — one kind at a time today.
+Attach one of four kinds to a numeric vector (`.idx.hash` also to a symbol, string or guid vector). Each kind builds a structure suited to a different query shape: hash for equality lookups, sort for binary search and ordered access, zone for column-level min/max/null pruning, bloom for cheap probabilistic membership rejection. All four occupy the same per-column slot — one kind at a time today.
 
-**Today's status:** all four are *built, inspectable via `(.idx.info)`, and consulted by the executor at six routing sites* — filter comparisons, filter IN, ORDER BY (single ascending key), distinct, and find.  The routing is transparent: a query against an indexed column uses the fast path; the same query without the index falls back to the linear scan and returns identical results.
+**Today's status:** all four are *built, inspectable via `(.idx.info)`, and consulted by the executor at six routing sites* — filter comparisons, filter IN, ORDER BY (single ascending key), distinct, find, and equi-joins (`inner-join`, `semi-mask`, `anti-mask`).  The routing is transparent: a query against an indexed column uses the fast path; the same query without the index falls back to the linear scan and returns identical results.
 
-**Surface:** `(.idx.zone v)`, `(.idx.hash v)`, `(.idx.sort v)`, `(.idx.bloom v)`, `(.idx.drop v)`, `(.idx.has? v)`, `(.idx.info v)`. Numeric/boolean columns (`RAY_BOOL` through `RAY_TIMESTAMP`) are supported by all kinds; `.idx.hash` additionally accepts `RAY_SYM`. `RAY_STR` (and `RAY_SYM` for the non-hash kinds) are deferred.
+**Surface:** `(.idx.zone v)`, `(.idx.hash v)`, `(.idx.sort v)`, `(.idx.bloom v)`, `(.idx.drop v)`, `(.idx.has? v)`, `(.idx.info v)`. Numeric/boolean and temporal columns (`RAY_BOOL` through `RAY_TIMESTAMP`, and `RAY_TIMESPAN`) are supported by all kinds; `.idx.hash` additionally accepts `RAY_SYM`, `RAY_STR` and `RAY_GUID`. `RAY_SYM`, `RAY_STR` and `RAY_GUID` on the non-hash kinds are deferred.
 
 **See:** [Accelerator Indexes (reference)](indexes.md) · [Indexes Guide: choosing a kind](../guides/indexes.md#choose).
 
 ### 2. Vector ANN index — HNSW
 
-Hierarchical Navigable Small World multi-layer proximity graph for approximate nearest neighbor search over float embedding vectors. Three distance metrics — cosine, L2, inner product. Built once with `hnsw-build`, queried with `ann`, optionally persisted to a directory with `hnsw-save` / `hnsw-load`.
+Hierarchical Navigable Small World multi-layer proximity graph for approximate nearest neighbor search over float embedding vectors. Three distance metrics — cosine, L2, inner product. Built once with `.emb.hnsw.build`, queried with `.emb.ann`, optionally persisted to a directory with `.emb.hnsw.set` / `.emb.hnsw.get`.
 
-**Surface:** `(hnsw-build col [metric] [M] [ef_c])`, `(ann handle query k [ef_search])`, `(knn col query k [metric])`, `(hnsw-save handle dir)`, `(hnsw-load dir)`, `(hnsw-free handle)`, `(hnsw-info handle)`. Brute-force `knn` needs no index and exists alongside.
+**Surface:** `(.emb.hnsw.build col [metric] [M] [ef_c])`, `(.emb.ann handle query k [ef_search])`, `(.emb.knn col query k [metric])`, `(.emb.hnsw.set dir handle)`, `(.emb.hnsw.get dir)`, `(.emb.hnsw.free handle)`, `(.emb.hnsw.info handle)`. Brute-force `.emb.knn` needs no index and exists alongside.
 
 **See:** [Vector Search & HNSW](../graph/vector-search.md) · [Indexes Guide: ANN workflow](../guides/indexes.md#workflow-ann).
 
@@ -65,10 +65,10 @@ Match the shape of your query to the structure that fits it.
 | Want to… | Structure | Active today? |
 |---|---|---|
 | Skip whole columns where a predicate constant lies outside the value range | `.idx.zone` — min/max plus null count | Yes — O(1) all/none short-circuit at the filter site (int + float) |
-| Make repeated `=` / `in` / `find` over a numeric column O(matches) instead of O(n) | `.idx.hash` — chained open-addressing table | Yes — hash probe at filter EQ, filter IN, and find sites |
+| Make repeated `=` / `in` / `find` over a numeric, symbol, string or guid column O(matches) instead of O(n) | `.idx.hash` — chained open-addressing table | Yes — hash probe at filter EQ, filter IN, and find sites (symbol, string and guid columns included) |
 | Binary-search a numeric column for range predicates or reuse the permutation for ORDER BY / distinct | `.idx.sort` — ascending row-id permutation | Yes — filter range (EQ/LT/LE/GT/GE), single-key ASC ORDER BY, distinct |
 | Cheaply reject "definitely not in this set" probes for integer EQ filters | `.idx.bloom` — m-bit probabilistic filter | Yes — definite-absent proof at the filter EQ site (integer-family only) |
-| Find the k nearest neighbors of an embedding vector by cosine, L2, or inner product | HNSW — `(hnsw-build)` + `(ann)` | Yes — `(ann)` consults the index |
+| Find the k nearest neighbors of an embedding vector by cosine, L2, or inner product | HNSW — `(.emb.hnsw.build)` + `(.emb.ann)` | Yes — `(.emb.ann)` consults the index |
 | Resolve a cross-table reference at query time without a materialized join | Linked column — `(.col.link)` | Yes — column dereference resolves through the link |
 | Skip whole sub-tables in a parted dataset based on the partition discriminator | Partition pruning — date / int / sym partitioning | Yes — optimizer pass rewrites filters |
 | Traverse a graph — BFS, shortest path, betweenness, MST | CSR — transparent under graph opcodes | Yes — every graph opcode reads CSR directly |
@@ -78,7 +78,7 @@ Match the shape of your query to the structure that fits it.
 Rayforce is honest about phasing. The structures above all *build* correctly; integration depth varies by kind.
 
 - **Per-column accelerators** — build kernels, the `(.idx.*)` surface, and executor routing are all shipped and tested. The executor consults indexes at six sites (filter comparisons, filter IN, ORDER BY, distinct, find); every fast path falls back to the scan on any miss and returns identical results. See [Routing Table](indexes.md#routing-table) for the full matrix and eligibility conditions. Set `RAY_IDX_STATS=1` to observe consult/hit counts at exit.
-- **HNSW** — fully wired. `(ann)` consults the index immediately.
+- **HNSW** — fully wired. `(.emb.ann)` consults the index immediately.
 - **Linked columns** — fully wired. Dereference resolves through the link at query time.
 - **Partition pruning** — the optimizer's pruning pass skips partitions whose discriminator falls outside a filter predicate's range. See [Pipeline & Optimizer](../architecture/pipeline.md).
 - **CSR** — fully wired and used by every graph opcode.
