@@ -9,6 +9,9 @@ on:
   # success without auditing again (and without the self-hosted runner).
   merge_group:
     types: [checks_requested]
+  # The release pull request (dev -> master) is skipped the same way: it carries
+  # only commits that each passed this audit on their way into dev, and its
+  # whole-range diff is far beyond what one audit can review.
 
 permissions:
   contents: read
@@ -25,8 +28,10 @@ jobs:
   rayforce-audit:
     name: rayforce-audit
     if: github.event_name == 'merge_group' || github.event.pull_request.draft == false
-    runs-on: ${{ github.event_name == 'merge_group' && 'ubuntu-latest' || fromJSON('["self-hosted", "rayforce-audit", "claude-code"]') }}
+    runs-on: ${{ (github.event_name == 'merge_group' || (github.event.pull_request.base.ref == 'master' && github.event.pull_request.head.ref == 'dev' && github.event.pull_request.head.repo.full_name == github.repository)) && 'ubuntu-latest' || fromJSON('["self-hosted", "rayforce-audit", "claude-code"]') }}
     timeout-minutes: 45
+    env:
+      RELEASE_PR: ${{ (github.event.pull_request.base.ref == 'master' && github.event.pull_request.head.ref == 'dev' && github.event.pull_request.head.repo.full_name == github.repository) }}
 
     steps:
       - name: Merge group (every pull request in it was audited)
@@ -36,8 +41,13 @@ jobs:
         run: |
           echo "merge group ${GROUP_REF}: each pull request in it was audited before entering the queue"
 
+      - name: Release pull request (every commit in it was audited)
+        if: github.event_name == 'pull_request' && env.RELEASE_PR == 'true'
+        run: |
+          echo "release pull request: each commit from dev was audited before it entered dev"
+
       - name: Checkout PR head
-        if: github.event_name == 'pull_request'
+        if: github.event_name == 'pull_request' && env.RELEASE_PR != 'true'
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
@@ -45,13 +55,13 @@ jobs:
           persist-credentials: false
 
       - name: Fetch base branch
-        if: github.event_name == 'pull_request'
+        if: github.event_name == 'pull_request' && env.RELEASE_PR != 'true'
         run: |
           git fetch --no-tags --prune origin \
             +refs/heads/${{ github.event.pull_request.base.ref }}:refs/remotes/origin/${{ github.event.pull_request.base.ref }}
 
       - name: Run Claude rayforce-audit skill
-        if: github.event_name == 'pull_request'
+        if: github.event_name == 'pull_request' && env.RELEASE_PR != 'true'
         env:
           PR_NUMBER: ${{ github.event.pull_request.number }}
           BASE_REF: origin/${{ github.event.pull_request.base.ref }}
@@ -139,7 +149,7 @@ jobs:
           tail -n 1 audit-output/rayforce-audit.md | grep -q '^RAYFORCE_AUDIT_VERDICT: PASS$'
 
       - name: Comment audit failure on PR
-        if: failure() && github.event_name == 'pull_request'
+        if: failure() && github.event_name == 'pull_request' && env.RELEASE_PR != 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
@@ -191,7 +201,7 @@ jobs:
           fi
 
       - name: Upload audit report
-        if: always() && github.event_name == 'pull_request'
+        if: always() && github.event_name == 'pull_request' && env.RELEASE_PR != 'true'
         uses: actions/upload-artifact@v4
         with:
           name: rayforce-audit-report

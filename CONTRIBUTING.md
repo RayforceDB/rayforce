@@ -98,7 +98,8 @@ merge queue batches landings, so there are no roll-up pull requests.
 5. The queue builds it on top of the pull requests ahead of it and runs the
    queue tier: the cheap tier plus macOS debug, `clang-current`, gcc 12,
    ThreadSanitizer, a short fuzz smoke and the advisory cppcheck.
-   `rayforce-audit` reports success there without auditing again.
+   `rayforce-audit` reports success there without auditing again, as it
+   does on the release pull request from `dev` to `master`.
    GitHub's hosted macOS runners are sometimes all busy: when it gives the
    macOS debug leg no runner at all (it cancels the leg after about 15
    minutes without running a step and annotates it "The job was not
