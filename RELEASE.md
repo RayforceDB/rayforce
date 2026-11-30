@@ -22,7 +22,9 @@ truth for the version** — no version literal is ever hand-edited in source.
      `vX.Y.Z`, must not already be tagged, and must be strictly greater than the
      latest release.
 3. Once CI and Version Guard are green, **merge** the PR (or enable
-   auto-merge so it merges itself when checks pass).
+   auto-merge so it merges itself when checks pass). The `rayforce-audit`
+   check reports success on the release PR without auditing: every commit in
+   it was audited on its own pull request before it entered `dev`.
 4. On merge, the **Release** workflow automatically:
    - creates the tag `vX.Y.Z` at the merge commit,
    - builds the optimized binary for Linux and macOS with the version injected
