@@ -7752,7 +7752,11 @@ static test_result_t comom_check(ray_t* out, const char* q, bool keyed, const co
     PASS();
 }
 
-static test_result_t test_comoment_large_magnitude(void) {
+/* Shapes [s0, s1) of the large-magnitude sweep.  The sweep is split in four
+ * so that no one test runs for minutes under the sanitizers: whole, it
+ * takes about 200 s under ASan on a fast machine and passed the parallel
+ * runner's 600 s limit on a 4-core runner. */
+static test_result_t comoment_large_magnitude(int s0, int s1) {
     const int64_t n = 120000, nhi = 40000;
     static const char* const keys[] = { NULL, "klo", "khi" };
     static const int64_t ngroups[] = { 1, 3, 40000 };
@@ -7762,7 +7766,7 @@ static test_result_t test_comoment_large_magnitude(void) {
     snprintf(root, sizeof root, "/tmp/rayforce_comoment_%ld", (long)getpid());
     for (int workers = 1; workers <= 4; workers += 3) {
         ray_pool_destroy(); TEST_ASSERT_EQ_I(ray_pool_init_total(workers), RAY_OK);
-        for (int shape = 0; shape < CM_SHAPES; shape++) {
+        for (int shape = s0; shape < s1; shape++) {
             for (int wn = 0; wn < 6; wn++) {   /* F64, F32, I64; then each with nulls */
                 int width = wn % 3; bool nulls = wn >= 3;
                 bool int_ok = shape == 0 || shape == 3 || shape == 5 || shape == 6 || shape == 8 || shape == 9 ||
@@ -7873,6 +7877,11 @@ static test_result_t test_comoment_large_magnitude(void) {
     ray_release(ray_eval_str(rm));
     PASS();
 }
+_Static_assert(CM_SHAPES == 20, "comoment_large_magnitude_* cover shapes 0-19 in four parts");
+static test_result_t test_comoment_large_magnitude_a(void) { return comoment_large_magnitude(0, 5); }
+static test_result_t test_comoment_large_magnitude_b(void) { return comoment_large_magnitude(5, 10); }
+static test_result_t test_comoment_large_magnitude_c(void) { return comoment_large_magnitude(10, 15); }
+static test_result_t test_comoment_large_magnitude_d(void) { return comoment_large_magnitude(15, 20); }
 
 /* The legacy direct-array route keeps a co-moment slot's pair in its own
  * array (cov_ky, #1847): an allocation that fails, any of them, answers oom
@@ -8394,7 +8403,10 @@ const test_entry_t agg_contract_entries[] = {
     { "agg_contract/cd_gate_read_ahead", test_cd_gate_read_ahead, contract_setup, contract_teardown },
     { "agg_contract/cd_few_groups_kept_rows", test_cd_few_groups_kept_rows, contract_setup, contract_teardown },
 #endif
-    { "agg_contract/comoment_large_magnitude", test_comoment_large_magnitude, contract_setup, contract_teardown },
+    { "agg_contract/comoment_large_magnitude_a", test_comoment_large_magnitude_a, contract_setup, contract_teardown },
+    { "agg_contract/comoment_large_magnitude_b", test_comoment_large_magnitude_b, contract_setup, contract_teardown },
+    { "agg_contract/comoment_large_magnitude_c", test_comoment_large_magnitude_c, contract_setup, contract_teardown },
+    { "agg_contract/comoment_large_magnitude_d", test_comoment_large_magnitude_d, contract_setup, contract_teardown },
     { "agg_contract/comoment_alloc_fail", test_comoment_alloc_fail, contract_setup, contract_teardown },
     { "agg_contract/comoment_random_search", test_comoment_random_search, contract_setup, contract_teardown },
     { "agg_contract/comoment_outside_search", test_comoment_outside_search, contract_setup, contract_teardown },
