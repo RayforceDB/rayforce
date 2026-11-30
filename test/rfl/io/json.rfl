@@ -178,11 +178,12 @@
 
 ;; ─── caps: depth, nodes, input, allocation ─────────────────────────────────
 ;; the decoded-string buffer counts: a 200-byte string with an escape needs
-;; its 256-byte buffer as well as its atom
+;; its 256-byte buffer as well as its atom (a 512-byte block with the 64-byte
+;; header), so 700 bytes hold the plain string but not the escaped one
 (set escs (concat "\"" (concat (str-join (take ["a"] 199) "") "\\n\"")))
-(count (.json.parse escs {alloc: 600})) -- 200
-(.json.parse escs {alloc: 400}) !- limit
-(count (.json.parse (concat "\"" (concat (str-join (take ["a"] 200) "") "\"")) {alloc: 400})) -- 200
+(count (.json.parse escs {alloc: 900})) -- 200
+(.json.parse escs {alloc: 700}) !- limit
+(count (.json.parse (concat "\"" (concat (str-join (take ["a"] 200) "") "\"")) {alloc: 700})) -- 200
 ;; the allocation cap counts the blocks really built: 100,000 empty objects
 ;; hold about 25 MB
 (set empties (concat "[" (concat (str-join (take ["{}"] 100000) ",") "]")))

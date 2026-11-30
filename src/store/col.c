@@ -2310,7 +2310,7 @@ static ray_t* col_validate_mapped(const char* path, col_mapped_t* out) {
 
     if (mapped_size < RAY_HDR_SIZE) {
         ray_vm_unmap_file(ptr, mapped_size);
-        return ray_error("corrupt", "column \"%s\": the file is shorter than its 32-byte header", EPATH(path));
+        return ray_error("corrupt", "column \"%s\": the file is shorter than its %d-byte header", EPATH(path), RAY_HDR_SIZE);
     }
 
     ray_t* hdr = (ray_t*)ptr;

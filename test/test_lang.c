@@ -16982,11 +16982,13 @@ static test_result_t test_csv_import_cause_kept(void) {
 static test_result_t test_col_file_messages(void) {
 #if !defined(RAY_OS_WINDOWS)   /* the fixture is cut with POSIX truncate */
     const char* path = ray_test_tmp("/tmp/rf_col_msg_v");
-    ray_t* v = ray_eval_str("(til 1000)");
+    /* random floats: a column the writer keeps as plain rows (a sequence
+     * would be saved as a header-only Range, with no data to cut) */
+    ray_t* v = ray_eval_str("(as 'F64 (rand 1000 1000000000000))");
     TEST_ASSERT(v && !RAY_IS_ERR(v), "fixture");
     TEST_ASSERT_EQ_I(ray_col_save(v, path), RAY_OK);
     ray_release(v);
-    TEST_ASSERT_EQ_I(truncate(path, 40), 0);
+    TEST_ASSERT_EQ_I(truncate(path, RAY_HDR_SIZE + 8), 0);
     ray_t* r = ray_col_load(path);
     bool corrupt = r && RAY_IS_ERR(r) && strcmp(ray_err_code(r), "corrupt") == 0;
     char m1[256];

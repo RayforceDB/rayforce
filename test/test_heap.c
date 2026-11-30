@@ -2931,7 +2931,7 @@ static bool hb_text_write(const char* path, const char* text) {
 typedef struct { bool huge, anon, aligned; size_t tr, data; } hb_probe_t;
 static ray_t* hb_alloc(size_t map, hb_probe_t* o) {
     int64_t n0 = ray_heap_direct_huge_count();
-    ray_t* b = ray_alloc(map - RAY_DIRECT_HDR - 32);
+    ray_t* b = ray_alloc(map - RAY_DIRECT_HDR - RAY_HDR_SIZE);
     o->huge = ray_heap_direct_huge_count() == n0 + 1;
     o->anon = b && !ray_direct_file_backed(b);
     o->aligned = b && (((uintptr_t)b - RAY_DIRECT_HDR) & (ray_vm_pmd_size() - 1)) == 0;
