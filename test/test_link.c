@@ -471,7 +471,7 @@ static test_result_t test_link_deref_sym_target(void) {
     TEST_ASSERT_EQ_I(result->type, RAY_SYM);
     TEST_ASSERT_EQ_I(result->len, 4);
     /* Width must match the target's. */
-    TEST_ASSERT_EQ_U((unsigned)(result->attrs & RAY_SYM_W_MASK), RAY_SYM_W64);
+    TEST_ASSERT_EQ_U((unsigned)(ray_sym_w(result)), RAY_SYM_W64);
 
     /* Element values are global sym IDs since the target uses the global
      * sym table (sym_dict NULL) — directly comparable. */
@@ -584,7 +584,7 @@ static test_result_t test_link_alter_set_dotted_in_place(void) {
      * name resolves to is the same block before and after (#821 — every
      * call used to copy the whole vector).  Once the head is aliased the
      * write must copy, so the alias keeps the old value. */
-    ray_t* setup = ray_eval_str("(set PD (dict [cash v] (list 100 (til 4))))");
+    ray_t* setup = ray_eval_str("(set PD (dict [cash v] (list 100 [0 1 2 3])))");
     if (setup && !RAY_IS_ERR(setup)) ray_release(setup);
     int64_t s_pdv = ray_sym_intern("PD.v", 4);
 
@@ -702,7 +702,7 @@ static test_result_t test_link_slice_inherits(void) {
     /* Slice rows 1..4 (rids 2, 1, 0). */
     ray_t* slice = ray_vec_slice(w, 1, 3);
     TEST_ASSERT_FALSE(RAY_IS_ERR(slice));
-    TEST_ASSERT_TRUE(slice->attrs & RAY_ATTR_SLICE);
+    TEST_ASSERT_TRUE(ray_is_view(slice));
     /* Slice's own attrs do NOT carry HAS_LINK — the bit is inherited
      * transparently via slice_parent at deref time. */
     TEST_ASSERT_FALSE(slice->attrs & RAY_ATTR_HAS_LINK);
@@ -838,12 +838,12 @@ static test_result_t test_link_deref_sym_slice_w8(void) {
     full = ray_vec_append(full, &s_b);
     full = ray_vec_append(full, &s_c);
     full = ray_vec_append(full, &s_d);
-    TEST_ASSERT_EQ_U((unsigned)(full->attrs & RAY_SYM_W_MASK), RAY_SYM_W8);
+    TEST_ASSERT_EQ_U((unsigned)(ray_sym_w(full)), RAY_SYM_W8);
 
     /* Slice to rows [1..4): ['bb, 'cc, 'dd]. */
     ray_t* slice = ray_vec_slice(full, 1, 3);
     TEST_ASSERT_FALSE(RAY_IS_ERR(slice));
-    TEST_ASSERT_TRUE(slice->attrs & RAY_ATTR_SLICE);
+    TEST_ASSERT_TRUE(ray_is_view(slice));
 
     /* Build target table with the SLICE as the 'name' column. */
     int64_t ids[]  = { 100, 200, 300 };
@@ -870,7 +870,7 @@ static test_result_t test_link_deref_sym_slice_w8(void) {
     TEST_ASSERT_FALSE(RAY_IS_ERR(result));
     TEST_ASSERT_EQ_I(result->type, RAY_SYM);
     /* Result width must mirror the slice's parent width. */
-    TEST_ASSERT_EQ_U((unsigned)(result->attrs & RAY_SYM_W_MASK), RAY_SYM_W8);
+    TEST_ASSERT_EQ_U((unsigned)(ray_sym_w(result)), RAY_SYM_W8);
 
     /* Read elements back through ray_vec_get, which is width-aware,
      * and intern-compare with the expected names. */
@@ -884,7 +884,7 @@ static test_result_t test_link_deref_sym_slice_w8(void) {
     PASS();
 }
 
-/* ─── Pass 4: coexistence with HAS_INDEX ─────────────────────────── */
+/* ─── Pass 4: coexistence with an attached index ─────────────────────────── */
 
 static test_result_t test_link_coexists_with_index(void) {
     int64_t rids[] = { 0, 1, 2, 1, 0 };
@@ -901,14 +901,14 @@ static test_result_t test_link_coexists_with_index(void) {
     TEST_ASSERT_TRUE(w->attrs & RAY_ATTR_HAS_LINK);
 
     TEST_ASSERT_FALSE(RAY_IS_ERR(ray_index_attach_zone(&w)));
-    TEST_ASSERT_TRUE(w->attrs & RAY_ATTR_HAS_INDEX);
+    TEST_ASSERT_TRUE(ray_vec_index(w) != NULL);
     TEST_ASSERT_TRUE(w->attrs & RAY_ATTR_HAS_LINK);
     TEST_ASSERT_EQ_I(w->link_target, custs_sym);
 
     /* Drop the index — link must remain. */
     ray_t* x = w;
     ray_index_drop(&x);
-    TEST_ASSERT_FALSE(x->attrs & RAY_ATTR_HAS_INDEX);
+    TEST_ASSERT_FALSE(ray_vec_index(x) != NULL);
     TEST_ASSERT_TRUE (x->attrs & RAY_ATTR_HAS_LINK);
     TEST_ASSERT_EQ_I(x->link_target, custs_sym);
 

@@ -194,7 +194,8 @@ does: `(set s ')`, `(take ' 3)` is `[' ' ']`, `[a ' b]`, `{k: '}`. It prints as
 `'` too, so a printed vector reads back as the same value. The symbol `null`
 is an ordinary symbol, not the null.
 
-`nil?` is element-wise: given a vector or a list it returns a `B8` vector with
+`nil?` is element-wise: given a vector or a list it returns a `B8` vector (stored
+one bit per row, the Bits encoding) with
 one entry per element, so `(where (nil? v))` and `(sum (as 'I64 (nil? v)))`
 work without a `map`. An atom answers for itself, and so does any other
 container (a table or a dict is never null). Inside `select` and `update`
@@ -608,13 +609,13 @@ contract; for a global target it takes an explicit key count:
 
 ## C API
 
-Rayforce exposes a single public header: `include/rayforce.h`. The core abstraction is `ray_t` — a 32-byte block header. Every object (atom, vector, list, table) is a `ray_t` with data following at byte 32.
+Rayforce exposes a single public header: `include/rayforce.h`. The core abstraction is `ray_t` — a 64-byte block header (one cache line). Every object (atom, vector, list, table) is a `ray_t` with data following at byte 64.
 
 ### Key Types
 
 | Type | Description |
 |---|---|
-| `ray_t` | 32-byte universal block header for all objects |
+| `ray_t` | 64-byte universal block header for all objects |
 | `ray_err_t` | Error code return type |
 | `ray_str_t` | 16-byte string element (inline or pooled) |
 | `ray_csr_t` | CSR graph edge storage |

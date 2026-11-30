@@ -14,7 +14,11 @@
 #include "ops/glob.h"
 
 #define _GNU_SOURCE
+#include <stdint.h>
 #include <string.h>
+#if defined(__AVX2__)
+#include <immintrin.h>
+#endif
 
 /* Lowercase an ASCII byte; non-ASCII passes through unchanged. */
 static inline char to_lower(char c) {
@@ -149,6 +153,38 @@ ray_glob_compiled_t ray_glob_compile(const char* p, size_t pn) {
     return c;
 }
 
+const char* ray_glob_find(const char* h, size_t n, const char* nd, size_t L) {
+    if (L == 0) return h;
+    if (n < L) return NULL;
+    if (L == 1) return (const char*)memchr(h, (unsigned char)nd[0], n);
+    size_t i = 0, last = n - L;                      /* candidate starts [0, last] */
+#if defined(__AVX2__)
+    /* 32 starts a step: those whose first and last bytes are the needle's,
+     * then the bytes between */
+    const __m256i f = _mm256_set1_epi8((char)nd[0]);
+    const __m256i l = _mm256_set1_epi8((char)nd[L - 1]);
+    for (; i + 32 <= last + 1; i += 32) {
+        __m256i a = _mm256_loadu_si256((const __m256i*)(const void*)(h + i));
+        __m256i b = _mm256_loadu_si256((const __m256i*)(const void*)(h + i + L - 1));
+        uint32_t m = (uint32_t)_mm256_movemask_epi8(_mm256_and_si256(_mm256_cmpeq_epi8(a, f),
+                                                                     _mm256_cmpeq_epi8(b, l)));
+        while (m) {
+            size_t k = i + (size_t)__builtin_ctz(m);
+            if (L <= 2 || memcmp(h + k + 1, nd + 1, L - 2) == 0) return h + k;
+            m &= m - 1;
+        }
+    }
+#endif
+    /* the rest (a short string whole): the first byte by memchr */
+    while (i <= last) {
+        const char* p = (const char*)memchr(h + i, (unsigned char)nd[0], last - i + 1);
+        if (!p) return NULL;
+        if (memcmp(p + 1, nd + 1, L - 1) == 0) return p;
+        i = (size_t)(p - h) + 1;
+    }
+    return NULL;
+}
+
 bool ray_glob_match_compiled(const ray_glob_compiled_t* c,
                              const char* s, size_t sn) {
     switch (c->shape) {
@@ -165,30 +201,7 @@ bool ray_glob_match_compiled(const ray_glob_compiled_t* c,
                (c->lit_len == 0 ||
                 memcmp(s + sn - c->lit_len, c->lit, c->lit_len) == 0);
     case RAY_GLOB_SHAPE_CONTAINS:
-        if (c->lit_len == 0) return true;
-        if (sn < c->lit_len) return false;
-        /* glibc's memmem is SIMD-accelerated; use it where available.
-         * Falls back to a portable Boyer-Moore-Horspool when not. */
-#if defined(__GLIBC__) || defined(__APPLE__) || defined(__FreeBSD__)
-        return memmem(s, sn, c->lit, c->lit_len) != NULL;
-#else
-        {
-            /* Portable fallback: short-needle byte scan with memchr. */
-            const char first = c->lit[0];
-            const char* haystack = s;
-            size_t remaining = sn;
-            while (remaining >= c->lit_len) {
-                const char* hit = (const char*)memchr(haystack, first,
-                                                      remaining - c->lit_len + 1);
-                if (!hit) return false;
-                if (memcmp(hit, c->lit, c->lit_len) == 0) return true;
-                size_t adv = (size_t)(hit - haystack) + 1;
-                haystack = hit + 1;
-                remaining -= adv;
-            }
-            return false;
-        }
-#endif
+        return ray_glob_find(s, sn, c->lit, c->lit_len) != NULL;
     case RAY_GLOB_SHAPE_NONE:
     default:
         /* Caller contract violation — fall through to false rather than

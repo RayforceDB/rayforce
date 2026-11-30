@@ -375,7 +375,7 @@ static test_result_t test_morsel_nulls_external(void) {
 
 /* ---- Suite definition -------------------------------------------------- */
 
-/* ─── HAS_INDEX + mmap-advise paths ────────────────────────── */
+/* ─── Attached index + mmap-advise paths ────────────────────────── */
 
 static test_result_t test_morsel_mmap_advise(void) {
     int64_t raw[8];
@@ -429,12 +429,12 @@ static test_result_t test_morsel_has_index_inline_nulls(void) {
     ray_t* w = v;
     ray_t* r = ray_index_attach_zone(&w);
     TEST_ASSERT_FALSE(RAY_IS_ERR(r));
-    TEST_ASSERT_TRUE(w->attrs & RAY_ATTR_HAS_INDEX);
+    TEST_ASSERT_TRUE(ray_vec_index(w) != NULL);
 
     ray_morsel_t m;
     ray_morsel_init(&m, w);
 
-    /* ray_morsel_next must hit the HAS_INDEX + inline path (lines 84,89-90) */
+    /* ray_morsel_next must hit the indexed + inline path (lines 84,89-90) */
     TEST_ASSERT_TRUE(ray_morsel_next(&m));
     TEST_ASSERT_EQ_I(m.morsel_len, 5);
     TEST_ASSERT_NOT_NULL(m.null_bits);
@@ -466,14 +466,14 @@ static test_result_t test_morsel_has_index_ext_nulls(void) {
 
     /* Null state lives in the payload via the I64 sentinel and is
      * surfaced on the morsel via null_bits_buf (filled by ray_morsel_next
-     * from sentinel reads).  Verify the HAS_INDEX + >128-element path. */
+     * from sentinel reads).  Verify the indexed + >128-element path. */
     TEST_ASSERT_EQ_I(ray_vec_set_null_checked(v, 150, true), RAY_OK);
     TEST_ASSERT_TRUE(v->attrs & RAY_ATTR_HAS_NULLS);
 
     ray_t* w = v;
     ray_t* r = ray_index_attach_zone(&w);
     TEST_ASSERT_FALSE(RAY_IS_ERR(r));
-    TEST_ASSERT_TRUE(w->attrs & RAY_ATTR_HAS_INDEX);
+    TEST_ASSERT_TRUE(ray_vec_index(w) != NULL);
 
     ray_morsel_t m;
     ray_morsel_init(&m, w);

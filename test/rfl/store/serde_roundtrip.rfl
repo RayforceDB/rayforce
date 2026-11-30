@@ -301,7 +301,7 @@
 
 ;; ════════════════════════════════════════════════════════════════
 ;; 5. Slice vectors — slice of a larger backing vec.  In RAM these
-;; carry RAY_ATTR_SLICE (with an offset + len < backing->len), but the
+;; carry a View encoding (enc = RAY_VENC_VIEW) (with an offset + len < backing->len), but the
 ;; wire format never includes the slice attr (cleared at line 329 in
 ;; ser_raw).  Round-tripping a slice should produce a self-owned vec
 ;; with the same values.

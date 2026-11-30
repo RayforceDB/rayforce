@@ -47,10 +47,8 @@
 #define EPATH(p) ray_err_path((p), (char[RAY_ERR_PATH_MAX + 1]){0})
 
 ray_enccol_t* ray_enccol_of(ray_t* v) {
-    if (!v || RAY_IS_ERR(v) || v->type != RAY_ENCCOL) return NULL;
-    ray_enccol_t* e;
-    memcpy(&e, v->data, sizeof e);
-    return e;
+    if (!v || RAY_IS_ERR(v) || !ray_is_stored(v)) return NULL;
+    return (ray_enccol_t*)v->op_a;
 }
 
 static _Atomic(int64_t) g_enccol_live;          /* test hook, see enccol.h */
@@ -89,8 +87,8 @@ static int64_t dec_bytes(const ray_enccol_t* e) {
         ray_t** segs = (ray_t**)ray_data(d);
         ray_t** in = e->wrapper ? (ray_t**)ray_data(e->wrapper) : NULL;
         for (int64_t i = 0; in && i < d->len; i++) {
-            if (!segs[i] || !in[i] || in[i]->type != RAY_ENCCOL) continue;   /* a plain segment is table data */
-            if (ray_atomic_load(&segs[i]->rc) == 2) b += (int64_t)ray_enccol_plain_bytes(segs[i]) + 32;
+            if (!segs[i] || !in[i] || !ray_is_stored(in[i])) continue;   /* a plain segment is table data */
+            if (ray_atomic_load(&segs[i]->rc) == 2) b += (int64_t)ray_enccol_plain_bytes(segs[i]) + RAY_HDR_SIZE;
         }
         return b;
     }
@@ -207,12 +205,12 @@ void ray_enccol_payload_retain(ray_t* v) {
 void ray_enccol_payload_release(ray_t* v) {
     ray_enccol_t* e = ray_enccol_of(v);
     if (!e) return;
-    memset(v->data, 0, sizeof e);
+    v->op_a = NULL;
     if (atomic_fetch_sub_explicit(&e->rc, 1, memory_order_acq_rel) == 1) enccol_free(e);
 }
 
 void ray_enccol_payload_detach(ray_t* v) {
-    if (v && v->type == RAY_ENCCOL) memset(v->data, 0, sizeof(ray_enccol_t*));
+    if (v && ray_is_stored(v)) v->op_a = NULL;
 }
 
 size_t ray_enccol_own_bytes(ray_t* v) {
@@ -229,15 +227,84 @@ int ray_enccol_children(ray_t* v, ray_t* out[2]) {
     return n;
 }
 
+/* The Stored vector over e (header only): the logical type and rows, the
+ * persisted attrs and SYM width its decode carries, and the domain a SYM's
+ * ids resolve over (a reference, as the decode holds one).  A parted
+ * column is typed as its parted wrapper, len its segment count. */
 ray_t* ray_enccol_wrap(ray_enccol_t* e) {
-    ray_t* v = ray_alloc(sizeof(ray_enccol_t*));
+    ray_t* v = ray_alloc(0);
     if (!v || RAY_IS_ERR(v)) return v ? v : ray_error("oom", NULL);
-    v->type  = RAY_ENCCOL;
-    v->attrs = 0;
-    v->len   = e->len;
-    memset(v->aux, 0, 16);
-    memcpy(v->data, &e, sizeof e);
+    ray_hdr_clear_ext(v);
+    if (e->kind == RAY_ENCCOL_PARTED) {
+        v->type  = e->wrapper->type;
+        v->attrs = 0;
+        v->enc   = RAY_VENC_STORED;
+        v->len   = e->wrapper->len;
+    } else {
+        v->type  = e->type;
+        v->attrs = e->attrs;
+        v->enc   = (uint8_t)(RAY_VENC_STORED | (e->type == RAY_SYM ? ((e->sym_w + 1u) & 3u) : 0u));
+        v->len   = e->len;
+        if (e->type == RAY_SYM && e->dom) {
+            v->sym_domain = e->dom;
+            if (e->dom_owned) ray_sym_domain_retain(e->dom);
+        }
+    }
+    v->op_a = e;
     return v;
+}
+
+/* ---- ray_data on a Stored vector (mem/heap.h) ----
+ *
+ * The decode ray_data hands out is the column's own cached whole decode
+ * (ray_enccol_materialize: one decode however many paths ask), with one
+ * more reference held by the vector's sidecar (sc_decoded), published by
+ * the shared ray_side_pin.  That reference pins it: the statement-boundary
+ * trim never drops a decode something else retains, and the sidecar lives
+ * as long as the vector (header copies share it). */
+
+/* A STR vector's string pool is its decode's: published beside the decode,
+ * for readers that resolve the elements first (ray_str_vec_get). */
+static void stored_publish_pool(ray_t* v, ray_t* d) {
+    if (v->type != RAY_STR || !d->str_pool) return;
+    if (__atomic_load_n(&v->str_pool, __ATOMIC_ACQUIRE)) return;
+    ray_t* exp = NULL;
+    ray_retain(d->str_pool);
+    if (!__atomic_compare_exchange_n(&v->str_pool, &exp, d->str_pool, false,
+                                     __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+        ray_release(d->str_pool);
+}
+
+ray_t* ray_stored_pinned(ray_t* v) { return ray_side_decoded(v); }
+
+ray_t* ray_stored_pin(ray_t* v) {
+    ray_t* d = ray_side_decoded(v);
+    if (d) return d;
+    ray_t* m = ray_enccol_materialize(v);
+    if (!m || RAY_IS_ERR(m)) return m ? m : ray_error("oom", NULL);
+    ray_retain(m);                                   /* the sidecar's reference */
+    m = ray_side_pin(v, m);
+    if (!RAY_IS_ERR(m)) stored_publish_pool(v, m);
+    return m;
+}
+
+void* ray_stored_data(ray_t* v) {
+    ray_t* d = ray_stored_pinned(v);
+    if (RAY_LIKELY(d != NULL)) return (void*)d->data;
+    if (v->len == 0) return (void*)v->data;          /* nothing to decode: the empty payload */
+    d = ray_stored_pin(v);
+    if (RAY_IS_ERR(d)) { ray_error_free(d); return NULL; }   /* the message stays in ray_error_msg */
+    return (void*)d->data;
+}
+
+ray_t* ray_stored_cow(ray_t* v) {
+    ray_t* d = ray_stored_pinned(v);
+    if (!d) d = ray_enccol_materialize(v);          /* the cached decode; nothing pinned */
+    if (!d || RAY_IS_ERR(d)) return d ? d : ray_error("oom", NULL);
+    ray_t* c = ray_alloc_copy(d);
+    if (!c || RAY_IS_ERR(c)) return c ? c : ray_error("oom", NULL);
+    ray_release(v);
+    return c;
 }
 
 static bool enc_type_float(int8_t t)     { return t == RAY_F32 || t == RAY_F64; }
@@ -277,10 +344,11 @@ static ray_t* enc_parse_load(ray_enccol_t* e, uint32_t* saved_sym) {
     const uint8_t* b = e->base;
     uint64_t size = e->size;
     if (size < RAY_ENC_DIR_OFF) ENC_CORRUPT("column %s: generation-2 file shorter than its headers", EPATH(e->path));
-    ray_t h; memcpy(&h, b, 32);
+    ray_t h; memcpy(&h, b, RAY_HDR_SIZE);
     uint32_t rc; memcpy(&rc, b + offsetof(ray_t, rc), 4);
     *saved_sym = rc;
     e->type = h.type; e->attrs = h.attrs; e->len = h.len;
+    e->sym_w = h.type == RAY_SYM ? ray_sym_w(&h) : 0;   /* the width is the header enc */
     ray_enc_hdr_t* eh = &e->hdr;
     memcpy(eh, b + RAY_ENC_HDR_OFF, sizeof *eh);
     if (eh->header_version != RAY_ENC_HDR_VERSION)
@@ -392,7 +460,7 @@ void ray_enc_counters_reset(void) {
     atomic_store(&g_enc_at_first_exec, UINT64_MAX);
 }
 
-uint8_t ray_enccol_esz(const ray_enccol_t* e) { return ray_sym_elem_size(e->type, e->attrs); }
+uint8_t ray_enccol_esz(const ray_enccol_t* e) { return ray_sym_elem_size(e->type, e->sym_w); }
 
 static int64_t chunk_rows(const ray_enccol_t* e, int64_t c) {
     int64_t r = e->len - c * RAY_ENC_CHUNK;
@@ -433,7 +501,7 @@ static bool enc_alloc_fails(const ray_enccol_t* e) {
 static ray_t* enc_dict_load(void* ctx, ray_enc_snap_t* fail) {
     ray_enccol_t* e = ctx;
     ray_enc_kind_t k;
-    (void)ray_enc_value_kind(e->type, e->attrs, &k);
+    (void)ray_enc_value_kind(e->type, e->sym_w, &k);
     if (enc_alloc_fails(e)) { ray_enc_snap_set(fail, "oom", "column %s: VALUE_DICT", EPATH(e->path)); return NULL; }
     const uint8_t* d = e->base + e->vdict_off;
     uint32_t n; memcpy(&n, d, 4);
@@ -693,7 +761,7 @@ static ray_t* enc_fsst(ray_enccol_t* e, const ray_fsst_table_t** out) {
 static ray_t* dec_ints(ray_enccol_t* e, const ray_enc_desc_t* d, int vlen,
                        const uint8_t* p, uint64_t avail, const uint8_t* bm, void* out) {
     ray_enc_kind_t k;
-    (void)ray_enc_kind_of(e->type, e->attrs, &k);
+    (void)ray_enc_kind_of(e->type, e->sym_w, &k);
     ray_enc_dict_t dict = {0};
     if (d->encoding == RAY_ENC_DICT) { ray_t* err = enc_dict(e, &dict); if (err) return err; }
     uint64_t bits[RAY_ENC_VEC];
@@ -1279,7 +1347,7 @@ static int dec_fast(ray_enccol_t* e, const ray_enc_desc_t* d, int vlen,
     const uint8_t enc = d->encoding;
     ray_enc_kind_t k;
     if (e->type == RAY_F32 || e->type == RAY_F64) return wide ? 0 : dec_fast_float(e, d, vlen, body, avail, bm, out);
-    if (!fk_int_type(e->type) || !ray_enc_kind_of(e->type, e->attrs, &k)) return 0;
+    if (!fk_int_type(e->type) || !ray_enc_kind_of(e->type, e->sym_w, &k)) return 0;
     if (enc == RAY_ENC_CONST || enc == RAY_ENC_RLE || enc == RAY_ENC_RAW) {
         if ((uintptr_t)body & 7) return 0;
         if (wide && (e->type == RAY_SYM || k.T == 64 || enc == RAY_ENC_RAW)) return 0;
@@ -1492,7 +1560,7 @@ static int point_body(ray_enccol_t* e, const ray_enc_desc_t* d, const uint8_t* p
 }
 
 static bool point_type(const ray_enccol_t* e, ray_enc_kind_t* k) {
-    return fk_int_type(e->type) && e->type != RAY_SYM && ray_enc_kind_of(e->type, e->attrs, k);
+    return fk_int_type(e->type) && e->type != RAY_SYM && ray_enc_kind_of(e->type, e->sym_w, k);
 }
 
 /* Row i of vector j of chunk c (descriptor d, body p of avail bytes) as
@@ -1762,7 +1830,7 @@ static int points_core(ray_enccol_t* e, const int64_t* rows, int64_t n, int64_t 
                        ray_t** err) {
     *err = NULL;
     ray_enc_kind_t k;
-    if (n <= 0 || e->kind != RAY_ENCCOL_SINGLE || !fk_int_type(e->type) || !ray_enc_kind_of(e->type, e->attrs, &k))
+    if (n <= 0 || e->kind != RAY_ENCCOL_SINGLE || !fk_int_type(e->type) || !ray_enc_kind_of(e->type, e->sym_w, &k))
         return 0;
     const bool sym = e->type == RAY_SYM;
     if (sym && !nul) return 0;                                   /* ids only to a caller that takes them */
@@ -1956,9 +2024,9 @@ int ray_enccol_vview(ray_enccol_t* e, int64_t vec, ray_enc_vview_t* v, ray_t** e
         v->k = (ray_enc_kind_t){ 32, false, false };         /* the codes */
     } else if (fl) {
         if (d->encoding != RAY_ENC_CONST && d->encoding != RAY_ENC_RLE && d->encoding != RAY_ENC_DICT) return 0;
-        if (!ray_enc_value_kind(e->type, e->attrs, &v->k)) return 0;   /* { 32 | 64, unsigned, float } */
+        if (!ray_enc_value_kind(e->type, e->sym_w, &v->k)) return 0;   /* { 32 | 64, unsigned, float } */
     } else {
-        if (!fk_int_type(e->type) || !ray_enc_kind_of(e->type, e->attrs, &v->k)) return 0;
+        if (!fk_int_type(e->type) || !ray_enc_kind_of(e->type, e->sym_w, &v->k)) return 0;
         if (d->encoding != RAY_ENC_CONST && d->encoding != RAY_ENC_FOR_BP &&
             d->encoding != RAY_ENC_RLE && d->encoding != RAY_ENC_DICT) return 0;
     }
@@ -1997,14 +2065,14 @@ int ray_enccol_vview(ray_enccol_t* e, int64_t vec, ray_enc_vview_t* v, ray_t** e
 
 /* A stand-in column of `type` for the body hooks; with a VALUE_DICT of
  * dict[0, n_dict) (T-bit patterns). */
-static ray_enccol_t* test_col(int8_t type, uint8_t attrs, const uint64_t* dict, uint32_t n_dict) {
+static ray_enccol_t* test_col(int8_t type, uint8_t sym_w, const uint64_t* dict, uint32_t n_dict) {
     ray_enccol_t* e = ray_calloc_raw(sizeof *e);
     if (!e) return NULL;
-    e->type = type; e->attrs = attrs;
+    e->type = type; e->sym_w = sym_w;
     snprintf(e->path, sizeof e->path, "decode_body");
     ray_enc_once_init(&e->dict_once);
     ray_enc_kind_t k;
-    if (dict && ray_enc_value_kind(type, attrs, &k)) {      /* floats: their F32 / F64 patterns */
+    if (dict && ray_enc_value_kind(type, sym_w, &k)) {      /* floats: their F32 / F64 patterns */
         size_t esz = (size_t)k.T / 8, len = 8 + (size_t)ray_enc_pad8((uint64_t)n_dict * esz);
         uint8_t* b = ray_calloc_raw(len);
         if (!b) { ray_free_raw(e); return NULL; }
@@ -2062,10 +2130,10 @@ static int test_decode(ray_enccol_t* e, uint8_t enc, uint8_t width, int n_nulls,
     return err ? -1 : 1;
 }
 
-int ray_enccol_test_decode_body(int8_t type, uint8_t attrs, uint8_t enc,
+int ray_enccol_test_decode_body(int8_t type, uint8_t sym_w, uint8_t enc,
                                 uint8_t width, int n_nulls, const uint8_t* bm, const uint8_t* body,
                                 uint64_t avail, int vlen, bool fast, int8_t wide, void* out) {
-    ray_enccol_t* e = test_col(type, attrs, NULL, 0);
+    ray_enccol_t* e = test_col(type, sym_w, NULL, 0);
     if (!e) return -1;
     int r = test_decode(e, enc, width, n_nulls, bm, body, avail, vlen, fast, wide, out);
     test_col_free(e);
@@ -2492,7 +2560,7 @@ static ray_t* enc_attach_index(ray_enccol_t* e, ray_t** vp) {
             return ray_error("oom", "column %s: index parse", EPATH(e->path));
         ray_enc_idx_view_t iv;
         ray_enc_index_view(e->base + e->hdr.index_off, e->hdr.end_off - e->hdr.index_off,
-                           kind, e->type, e->attrs, e->len, &iv);
+                           kind, e->type, e->sym_w, e->len, &iv);
         ray_t* perr = ray_enc_index_parse(&iv, *vp, &root);
         if (perr) {
             /* the parse names no path: keep its code, add the column's */
@@ -2547,7 +2615,7 @@ static ray_t* enc_materialize_single(void* ctx, ray_enc_snap_t* fail) {
     ray_enccol_t* e = ctx;
     if (ray_interrupted()) { ray_enc_snap_set(fail, "cancel", "column %s: interrupted", EPATH(e->path)); return NULL; }
     if (enc_alloc_fails(e)) { ray_enc_snap_set(fail, "oom", "column %s: materialize", EPATH(e->path)); return NULL; }
-    ray_t* vec = e->type == RAY_SYM ? ray_sym_vec_new(e->attrs & RAY_SYM_W_MASK, e->len)
+    ray_t* vec = e->type == RAY_SYM ? ray_sym_vec_new(e->sym_w, e->len)
                                     : ray_vec_new(e->type, e->len);
     if (!vec || RAY_IS_ERR(vec)) {
         if (vec) ray_enc_snap_take(fail, vec); else ray_enc_snap_set(fail, "oom", "column %s: materialize", EPATH(e->path));
@@ -2617,7 +2685,7 @@ static ray_t* enc_materialize_single(void* ctx, ray_enc_snap_t* fail) {
     ray_free_raw(res); res = NULL;
     ray_free_raw(chunk_pool); chunk_pool = NULL;
     ray_free_raw(dict_pool_off); dict_pool_off = NULL;
-    vec->attrs = e->attrs;                       /* persisted attrs (SYM width included) */
+    vec->attrs = e->attrs;                      /* persisted attrs (the SYM width is enc, set above) */
     if (e->type == RAY_SYM) {
         vec->sym_domain = e->dom;                /* sym_vec_new's runtime domain is immortal */
         if (e->dom_owned) ray_sym_domain_retain(e->dom);
@@ -2651,7 +2719,7 @@ bool ray_enccol_is_synthetic(ray_t* encv) {
     if (!e->wrapper) return false;
     ray_t** segs = (ray_t**)ray_data(e->wrapper);
     for (int64_t i = 0; i < e->wrapper->len; i++)
-        if (segs[i] && segs[i]->type == RAY_ENCCOL && !ray_enccol_is_synthetic(segs[i])) return false;
+        if (segs[i] && ray_is_stored(segs[i]) && !ray_enccol_is_synthetic(segs[i])) return false;
     return true;
 }
 
@@ -2700,7 +2768,7 @@ ray_t* ray_enccol_seg(ray_t* encv, int64_t i) {
 ray_t* ray_enccol_seg_col(ray_t* encv, int64_t i) {
     ray_t* s = ray_enccol_seg(encv, i);
     if (!s) return NULL;
-    return s->type == RAY_ENCCOL ? ray_enccol_materialize(s) : s;
+    return ray_is_stored(s) ? ray_enccol_materialize(s) : s;
 }
 
 typedef struct {
@@ -2717,7 +2785,7 @@ static void enc_seg_task(void* raw, uint32_t wid, int64_t start, int64_t end) {
     enc_seg_ctx_t* x = raw;
     for (int64_t i = start; i < end; i++) {
         ray_t* s = x->in[i];
-        if (!s || s->type != RAY_ENCCOL) { x->plain[i] = s; x->res[i].done = true; continue; }
+        if (!s || !ray_is_stored(s)) { x->plain[i] = s; x->res[i].done = true; continue; }
         ray_t* m = ray_enccol_materialize(s);
         if (RAY_IS_ERR(m)) {
             ray_enc_snap_take(&x->res[i].snap, m);
@@ -2748,7 +2816,7 @@ static ray_t* enc_materialize_parted(void* ctx, ray_enc_snap_t* fail) {
     out->type = e->wrapper->type;
     out->len = n;
     out->attrs = 0;
-    memset(out->aux, 0, 16);
+    ray_hdr_clear_ext(out);
     memset(ray_data(out), 0, (size_t)n * sizeof(ray_t*));
     enc_seg_ctx_t x = { (ray_t**)ray_data(e->wrapper), plain, res };
     ray_pool_t* pool = ray_pool_get();
@@ -2759,7 +2827,7 @@ static ray_t* enc_materialize_parted(void* ctx, ray_enc_snap_t* fail) {
     int64_t n_enc = 0;
     for (int64_t i = 0; i < n; i++) {
         ray_t* sg = x.in[i];
-        if (sg && sg->type == RAY_ENCCOL && !ray_enccol_of(sg)->decoded) n_enc++;
+        if (sg && ray_is_stored(sg) && !ray_enccol_of(sg)->decoded) n_enc++;
     }
     int mode = atomic_load(&g_parted_mode);
     bool fan = n >= 2 && n <= (int64_t)UINT32_MAX && ray_pool_par_dispatch_ok(pool, n, 2) &&
@@ -2816,7 +2884,7 @@ static double enc_decode_bytes(ray_t* encv) {
         double b = 0;
         for (int64_t i = 0, ns = e->wrapper ? e->wrapper->len : 0; i < ns; i++) {
             ray_t* s = ray_enccol_seg(encv, i);
-            if (s) b += s->type == RAY_ENCCOL ? enc_decode_bytes(s) : (double)ray_enccol_plain_bytes(s);
+            if (s) b += ray_is_stored(s) ? enc_decode_bytes(s) : (double)ray_enccol_plain_bytes(s);
         }
         return b;
     }
@@ -2858,6 +2926,7 @@ void ray_enccol_meta(ray_t* encv, ray_col_meta_t* m) {
     }
     m->type = e->type;
     m->attrs = e->attrs;
+    m->sym_w = e->sym_w;
     m->index_kind = e->hdr.index_kind;
     m->unique = (e->hdr.col_flags & RAY_ENC_FLAG_UNIQUE) != 0;
     m->null_count = e->null_count;
@@ -2866,7 +2935,7 @@ void ray_enccol_meta(ray_t* encv, ray_col_meta_t* m) {
 /* Generation-0 payload bytes of a plain vector (STR: its pool too). */
 uint64_t ray_enccol_plain_bytes(ray_t* s) {
     if (!s || !ray_is_vec(s)) return 0;
-    uint64_t b = (uint64_t)s->len * ray_sym_elem_size(s->type, s->attrs);
+    uint64_t b = (uint64_t)s->len * ray_sym_elem_size(s->type, ray_sym_w(s));
     if (s->type == RAY_STR && s->str_pool) b += (uint64_t)s->str_pool->len;
     return b;
 }
@@ -2882,7 +2951,7 @@ ray_t* ray_enccol_info(ray_t* encv, ray_enccol_info_t* out) {
             ray_t* s = ray_enccol_seg(encv, i);
             if (!s) continue;
             ray_enccol_info_t si;
-            if (s->type == RAY_ENCCOL) {
+            if (ray_is_stored(s)) {
                 ray_t* err = ray_enccol_info(s, &si);
                 if (err) return err;
             } else {

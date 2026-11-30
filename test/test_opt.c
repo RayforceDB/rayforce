@@ -1175,7 +1175,7 @@ static test_result_t test_partition_pruning_stats(void) {
     mapcommon->type = RAY_MAPCOMMON;
     mapcommon->len = 2;
     mapcommon->attrs = RAY_MC_I64;
-    memset(mapcommon->aux, 0, 16);
+    ray_hdr_clear_ext(mapcommon);
     ((ray_t**)ray_data(mapcommon))[0] = key_values;
     ((ray_t**)ray_data(mapcommon))[1] = row_counts;
 
@@ -1317,7 +1317,7 @@ static test_result_t test_partition_pruning_stats_guards(void) {
     mapcommon->type = RAY_MAPCOMMON;
     mapcommon->len = 2;
     mapcommon->attrs = RAY_MC_I64;
-    memset(mapcommon->aux, 0, 16);
+    ray_hdr_clear_ext(mapcommon);
     ((ray_t**)ray_data(mapcommon))[0] = key_values;
     ((ray_t**)ray_data(mapcommon))[1] = row_counts;
     ray_t* t_parted = ray_alloc(3 * sizeof(ray_t*));

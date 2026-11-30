@@ -121,14 +121,12 @@ Pass a vector of column symbols as the index to create a multi-level row groupin
 
 ## OP_PIVOT DAG Implementation
 
-Pivot compiles to a single `OP_PIVOT` node in the execution DAG. The implementation uses a single-pass parallel hash aggregation:
+Pivot compiles to a single `OP_PIVOT` node in the execution DAG when the aggregation is one of `sum`, `avg`, `count`, `min`, `max`, `first` or `last` and no column is a string. The node runs in two steps:
 
-1. **Phase 1: Discover pivot values** — Scan the pivot column to collect its distinct values. These become the output column names.
-2. **Phase 2: Hash aggregation** — For each morsel, hash the (index, pivot_value) composite key and route the value to the corresponding accumulator. Each output column has its own aggregation state array.
-3. **Phase 3: Materialize** — Build the result table with the index column(s) as rows and one column per distinct pivot value, filled with the aggregated results.
+1. **Aggregate through the group engine** — the node groups by (index columns, pivot column) with the requested aggregate and each group's earliest source row, as `select ... by:` would. The engine picks its own route (dense keys, encoded columns read in place, partitioned work across the pool) and keeps state per group, so the working memory follows the number of (index, pivot value) pairs, not the number of input rows: a 9.4-million-row pivot into 79 columns and about 6,000 cells holds a few megabytes of group state beside its input.
+2. **Unstack** — the grouped rows are spread into the result: the index tuples become its rows and the pivot values its columns, both in the order of their earliest source row, whatever order the groups came out in; a cell with no source row is the column type's null, and a group whose pivot value is null makes no column. The value columns have the group engine's result type for the aggregate, as `select ... by:` gives it (`avg` gives `F64`, `count` `I64`, any aggregate of an `F32` column `F64`).
 
-!!! note "Single-pass design"
-    Unlike the naive approach of grouping then reshaping, `OP_PIVOT` performs aggregation and reshaping in one pass. This avoids materializing the grouped intermediate table and reduces memory pressure for large datasets.
+Other aggregations (`med`, `dev`, a lambda) group by (index columns, pivot column) and apply the function to each group's values.
 
 ### Supported Aggregations
 

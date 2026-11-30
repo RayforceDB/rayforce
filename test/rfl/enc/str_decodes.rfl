@@ -1,0 +1,53 @@
+;; str_decodes.rfl — which string consumers read a STR Dict in place.
+;;
+;; `.sys.decodes` counts the decodes ray_data makes per encoding.  `dec`
+;; runs f on a fresh STR Dict (3000 rows, 13 strings, "" every 13th value)
+;; and answers how many Dict decodes the call made (the result is
+;; serialized, which reads an encoded STR a block at a time): the in-place
+;; consumers make none.  A table sort by a STR Dict key still decodes it.
+(set K (fn [] (at (.sys.decodes) 'dict)))
+(set P (fn [v] (.sys.encode v 'plain)))
+(set s8 (P (map (fn [x] (if (== x 3) "" (format "a long string number %" x))) (% (* (til 3000) 7919) 13))))
+(set dec (fn [f] (let r (.sys.encode s8 'dict)) (let c0 (K)) (let x (ser (f r))) (- (K) c0)))
+(dec (fn [x] x)) -- 0
+(dec count) -- 0
+(dec first) -- 0
+(dec (fn [x] (at x 5))) -- 0
+(dec (fn [x] (at x [1 2 5]))) -- 0
+(dec (fn [x] (take x 10))) -- 0
+(dec (fn [x] (drop x 10))) -- 0
+(dec reverse) -- 0
+(dec asc) -- 0
+(dec iasc) -- 0
+(dec distinct) -- 0
+(dec group) -- 0
+(dec (fn [x] (count (distinct x)))) -- 0
+(dec min) -- 0
+(dec max) -- 0
+(dec nil?) -- 0
+(dec (fn [x] (== x (at x 1)))) -- 0
+(dec (fn [x] (!= x ""))) -- 0
+(dec (fn [x] (< x (at x 1)))) -- 0
+(dec (fn [x] (in x (take x 3)))) -- 0
+(dec (fn [x] (where (== x "")))) -- 0
+(dec (fn [x] (like x "*number 1*"))) -- 0
+(dec (fn [x] (like x "a l*"))) -- 0
+(dec strlen) -- 0
+(dec upper) -- 0
+(dec (fn [x] (as 'SYM x))) -- 0
+(dec (fn [x] (concat x x))) -- 0
+(dec (fn [x] (format "%" x))) -- 0
+(dec ser) -- 0
+(dec (fn [x] (select {c: (count v) from: (table [k v] (list x (til (count x)))) by: k}))) -- 0
+(dec (fn [x] (select {k: k from: (table [k v] (list x (til (count x)))) where: (> v 7)}))) -- 0
+(dec (fn [x] (select {v: v from: (table [k v] (list x (til (count x)))) where: (like k "*1*")}))) -- 0
+(dec (fn [x] (xasc (table [k v] (list x (til (count x)))) 'k))) -- 1
+;; a Gather over a plain STR: its rows read through the positions
+(set G (fn [] (.sys.gather s8 (% (* (til 2500) 104729) 3000))))
+(set gdec (fn [f] (let r (G)) (let c0 (at (.sys.decodes) 'gather)) (let x (ser (f r))) (- (at (.sys.decodes) 'gather) c0)))
+(gdec (fn [x] x)) -- 0
+(gdec count) -- 0
+(gdec first) -- 0
+(gdec (fn [x] (at x 5))) -- 0
+(gdec (fn [x] (format "%" x))) -- 0
+(gdec ser) -- 0

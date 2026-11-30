@@ -85,15 +85,15 @@ static test_result_t test_sym_membership_nulls(void) {
     ray_t* set = ray_sym_vec_new(RAY_SYM_W64, 2);
     TEST_ASSERT(set && !RAY_IS_ERR(set), "membership set");
     set->len = 2;
-    ray_write_sym(ray_data(set), 0, 1, RAY_SYM, set->attrs);
-    ray_write_sym(ray_data(set), 1, 0, RAY_SYM, set->attrs);
+    ray_write_sym(ray_data(set), 0, 1, RAY_SYM, ray_sym_w(set));
+    ray_write_sym(ray_data(set), 1, 0, RAY_SYM, ray_sym_w(set));
     for (size_t w = 0; w < sizeof(widths); w++) {
         for (size_t l = 0; l < sizeof(lengths) / sizeof(lengths[0]); l++) {
             ray_t* col = ray_sym_vec_new(widths[w], lengths[l]);
             TEST_ASSERT(col && !RAY_IS_ERR(col), "membership column");
             col->len = lengths[l];
             for (int64_t i = 0; i < col->len; i++)
-                ray_write_sym(ray_data(col), i, ids[i % 6], RAY_SYM, col->attrs);
+                ray_write_sym(ray_data(col), i, ids[i % 6], RAY_SYM, ray_sym_w(col));
             for (int flagged = 0; flagged < 2; flagged++) {
                 if (flagged) col->attrs |= RAY_ATTR_HAS_NULLS;
                 else col->attrs &= (uint8_t)~RAY_ATTR_HAS_NULLS;
@@ -124,9 +124,9 @@ static test_result_t test_dense_sym_zero(void) {
         ray_t* v = ray_vec_new(RAY_SYM, 4);
         TEST_ASSERT(v && !RAY_IS_ERR(v), "sym vector");
         v->len = 4;
-        v->attrs = widths[w];
+        ray_sym_set_w(v, widths[w]);
         const int64_t ids[] = { 0, 1, 2, 0 };
-        for (int i = 0; i < 4; i++) ray_write_sym(ray_data(v), i, ids[i], RAY_SYM, v->attrs);
+        for (int i = 0; i < 4; i++) ray_write_sym(ray_data(v), i, ids[i], RAY_SYM, ray_sym_w(v));
         for (int flagged = 0; flagged < 2; flagged++) {
             if (flagged) v->attrs |= RAY_ATTR_HAS_NULLS;
             dense_plan_t plan;

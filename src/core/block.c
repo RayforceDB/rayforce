@@ -26,34 +26,47 @@
 #include "../mem/heap.h"
 #include "../ops/ops.h"
 #include "../table/sym.h"
+#include "../vec/bits.h"
+#include "../vec/packed.h"
+#include "../vec/delta.h"
+#include "../vec/vdict.h"
+#include "../vec/runs.h"
 
 /* ray_alloc weak fallback lives in block_alloc_stub.c so this file can
  * be cleanly measured for coverage — the stub is dead-by-link in any
  * build that includes the buddy allocator (the normal case). */
 
 size_t ray_block_size(ray_t* v) {
-    if (ray_is_atom(v)) return 32;
+    if (ray_is_atom(v)) return RAY_HDR_SIZE;
     /* LIST (type=0) stores child pointers */
-    if (v->type == RAY_LIST) return 32 + (size_t)ray_len(v) * sizeof(ray_t*);
+    if (v->type == RAY_LIST) return RAY_HDR_SIZE + (size_t)ray_len(v) * sizeof(ray_t*);
     /* TABLE / DICT: 2-pointer block [keys, vals] */
-    if (v->type == RAY_TABLE || v->type == RAY_DICT) return 32 + 2 * sizeof(ray_t*);
+    if (v->type == RAY_TABLE || v->type == RAY_DICT) return RAY_HDR_SIZE + 2 * sizeof(ray_t*);
     /* RAY_SEL: variable layout — meta + seg_flags + seg_popcnt + bits */
     if (v->type == RAY_SEL) {
         int64_t nrows = ray_len(v);
-        if (nrows < 0) return 32;
+        if (nrows < 0) return RAY_HDR_SIZE;
         uint32_t n_segs = (uint32_t)((nrows + RAY_MORSEL_ELEMS - 1) / RAY_MORSEL_ELEMS);
         uint32_t n_words = (uint32_t)((nrows + 63) / 64);
         size_t dsz = sizeof(ray_sel_meta_t);
         dsz += (n_segs + 7u) & ~(size_t)7;           /* seg_flags, 8-aligned */
         dsz += ((size_t)n_segs * 2 + 7u) & ~(size_t)7; /* seg_popcnt, 8-aligned */
         dsz += (size_t)n_words * 8;                   /* bits */
-        return 32 + dsz;
+        return RAY_HDR_SIZE + dsz;
     }
-    /* Vectors: header (32 bytes) + len * elem_size.
+    /* Bits: the header and its bit payload, not len bytes. */
+    if (RAY_UNLIKELY(ray_is_bits(v))) return RAY_HDR_SIZE + ray_bits_payload_bytes(v->len);
+    /* Range / Const: the header is the whole vector */
+    if (RAY_UNLIKELY(ray_is_gen(v) || ray_is_gather(v))) return RAY_HDR_SIZE;   /* a Gather references its rows */
+    if (RAY_UNLIKELY(ray_is_lanes(v))) return RAY_HDR_SIZE + (size_t)v->len * ray_packed_lw(v);   /* Packed lanes, Dict codes */
+    if (RAY_UNLIKELY(ray_is_delta(v))) return RAY_HDR_SIZE + ray_delta_size(v);
+    if (RAY_UNLIKELY(ray_is_vdictb(v))) return RAY_HDR_SIZE + ray_vdictb_bytes(v->len, ray_vdictb_bits(v));
+    if (RAY_UNLIKELY(ray_is_runs(v))) return RAY_HDR_SIZE + ray_runs_bytes(v->type, ray_runs_n(v));
+    /* Vectors: header (RAY_HDR_SIZE bytes) + len * elem_size.
      * Use ray_sym_elem_size for SYM columns to respect narrow widths. */
     int8_t t = ray_type(v);
-    if (t <= 0 || t >= RAY_TYPE_COUNT) return 32;
-    return 32 + (size_t)ray_len(v) * ray_sym_elem_size(t, v->attrs);
+    if (t <= 0 || t >= RAY_TYPE_COUNT) return RAY_HDR_SIZE;
+    return RAY_HDR_SIZE + (size_t)ray_len(v) * ray_sym_elem_size(t, ray_sym_w(v));
 }
 
 ray_t* ray_block_copy(ray_t* src) {

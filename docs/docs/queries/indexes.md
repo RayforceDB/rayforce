@@ -38,7 +38,7 @@ All six sites apply the same prechecks before consulting an index:
 - **Partitioned columns:** a column of a partitioned table routes `==` and `in` through each partition's own hash, under the rules in the routing table; its other sites, and MAPCOMMON columns (the partition key), skip index routing.
 - **Default table:** filter and IN sites only route columns from the query's default table (non-default table references are skipped).
 
-A write to existing rows (`(alter 'v set i val)`, an `update`) drops the attached index, so the column has `HAS_INDEX` clear afterward; reattach explicitly after the write.  An append keeps a hash index and drops any other kind: `insert` (into a vector or a table's column, in place or not), `concat`, `(alter 'v concat vals)` and an `upsert` that adds keys extend the hash over the appended rows, a repeated key's rows in the hash's delta, which every site reads — see [Mutation Drops the Index](#mutation-drops-the-index).
+A write to existing rows (`(alter 'v set i val)`, an `update`) drops the attached index, so the column carries no index afterward; reattach explicitly after the write.  An append keeps a hash index and drops any other kind: `insert` (into a vector or a table's column, in place or not), `concat`, `(alter 'v concat vals)` and an `upsert` that adds keys extend the hash over the appended rows, a repeated key's rows in the hash's delta, which every site reads — see [Mutation Drops the Index](#mutation-drops-the-index).
 
 ### Fallback guarantee
 
@@ -133,11 +133,11 @@ Indexed columns participate in normal operations transparently.  `(sum vh)`, `(a
 |---|---|---|
 | `(.idx.has? v)` | boolean | True iff any index kind is currently attached. |
 | `(.idx.info v)` | dict or null | Per-kind metadata: kind, length, parent_type, saved_attrs, plus kind-specific stats (min/max, capacity, perm_len, m_bits / k / n_keys).  Null when no index is attached. |
-| `(.idx.drop v)` | v with index removed | Detaches whichever kind is attached; restores the underlying nullmap state byte-for-byte.  No-op if no index is attached. |
+| `(.idx.drop v)` | v with index removed | Detaches whichever kind is attached; the rest of the column header is untouched.  No-op if no index is attached. |
 
 ### Mutation Drops the Index
 
-A write to existing rows — `(alter 'v set i val)` — invalidates the attached index.  The mutator paths drop the index transparently, restore the original nullmap bytes, and proceed with the write.  Subsequent `(.idx.has?)` calls return false; reattach the index after the write if you want index routing on the updated column.
+A write to existing rows — `(alter 'v set i val)` — invalidates the attached index.  The mutator paths drop the index transparently and proceed with the write.  Subsequent `(.idx.has?)` calls return false; reattach the index after the write if you want index routing on the updated column.
 
 An append keeps a **hash** index (any other kind is dropped): `(insert 'v x)` of one value, `(insert 't rows)` on a table's indexed column, their non-quoted forms, `concat` and `(alter 'v concat vals)` extend it over the new rows, probing each once — the old rows are not rehashed.  `(insert 'v vals)` of several values into a plain vector, quoted or not, builds a fresh vector without the index (`(alter 'v concat vals)` appends them and keeps it), and an insert at a position, `(insert 'v i vals)`, is a write that drops it.  A new key becomes a group of its own.  A row under a key the hash already holds goes to the hash's **delta**, a small side table of appended rows, instead of into the key's group (which would re-lay every row).  The hash stays complete: every site in the routing table reads a key's rows as its group followed by its delta rows, which are always later rows, so the answers and their order are those of a freshly built hash.  Once the delta holds more than 4096 rows and more than half the grouped rows, it is folded into the groups in one pass over the rows, about three row copies per appended row amortized; a single large append folds as it goes.  What that costs an append: a batch that does not fold costs what an append to a hash-indexed column cost before (on 900-row batches of repeated symbols into 351 000 and 2 000 000 rows, 11 µs and 15 µs against 13.5 µs and 15.1 µs), and a batch that folds pays one pass over the index's rows (1.2 ms at 351 000 rows, 2.7 ms at 2 000 000), so averaged over every batch an append to an indexed column costs about a sixth to a quarter more than when an append left the index first-row-only, and the queries after it read the index instead of scanning.  An append to a column without an index costs what it did.  A save writes the hash with its delta folded in.  `.idx.info` reports `n_keys` as every indexed row, delta included (the number a fresh `.idx.hash` reports), and `delta` as the rows waiting to be folded (0 when none); `.attr.get` keeps `grouped`, and drops `unique` as soon as an append repeats a key.  A null appended to a numeric column drops the hash; a `SYM` or `STR` null row is left out of it, as the build leaves it out.  An `upsert` that adds keys extends the hash on every column it appends to; one that rewrites matched cells drops the index of each column it rewrites, as any write does (its key columns are never rewritten).  An append to a column whose hash is shared (another binding holds it, or it was loaded from a file) copies it, delta included, once; the other holder keeps its own.
 
@@ -160,7 +160,7 @@ An append keeps a **hash** index (any other kind is dropped): `(insert 'v x)` of
 
 ### Coexistence with Linked Columns
 
-An accelerator index uses bytes 0–7 of the column's [nullmap union](https://github.com/RayforceDB/rayforce/blob/master/include/rayforce.h); a [linked column](links.md) uses bytes 8–15.  The two flags — `RAY_ATTR_HAS_INDEX = 0x08` and `RAY_ATTR_HAS_LINK = 0x04` — are independent and a column can carry both.  Dereferencing through a link still works on an indexed column; dropping the index leaves the link intact and vice versa.
+An accelerator index lives in the column's sidecar, a small reference-counted block the `side` slot of the column's [header](https://github.com/RayforceDB/rayforce/blob/master/include/rayforce.h) (bytes 40–47) points at; a [linked column](links.md) keeps its target in the `ctx` slot (bytes 32–39) and sets `RAY_ATTR_HAS_LINK = 0x04`.  The two are independent and a column can carry both.  Dereferencing through a link still works on an indexed column; dropping the index leaves the link intact and vice versa.
 
 ## Common Workflows
 
@@ -214,12 +214,12 @@ A predicate like `(== ages 17)` falls outside `[21, 42]`; the executor short-cir
 
 ## Storage and Lifetime
 
-An accelerator index is a child `ray_t*` of type `RAY_INDEX` whose `data[]` payload holds a `ray_index_t` struct — the kind tag, kind-specific child references (the hash table + chain vec, the sort permutation vec, the bloom bit vec), and a 16-byte snapshot of the parent's pre-attach nullmap union.  When the index is attached, the parent's nullmap union holds an owning pointer to the index ray_t.  Detach memcpy's the snapshot back; refcounting handles shared cases (a COW-shared index is cloned-on-detach so neither holder's view breaks).
+An accelerator index is a child `ray_t*` of type `RAY_INDEX` whose `data[]` payload holds a `ray_index_t` struct — the kind tag, kind-specific child references (the hash table + chain vec, the sort permutation vec, the bloom bit vec), and the parent's `HAS_NULLS` attribute at attach time.  When the index is attached, the parent header's `index` pointer (the `side` slot, bytes 40–47) holds an owning reference to the index ray_t.  The slot belongs to the index alone, so attaching displaces no other header state and detaching only clears the pointer; refcounting handles shared cases (another holder of a COW-shared index keeps its reference).
 
 This design has three useful properties:
 
-- **Free for non-indexed columns.**  Vectors without `RAY_ATTR_HAS_INDEX` set pay no extra cost — the same 16 bytes that hold the index pointer hold the original inline nullmap or external pointer, which they would have anyway.
-- **Survives copies and slices.**  `ray_alloc_copy` retains the index along with the parent; slicing creates a fresh slice header that doesn't itself carry `HAS_INDEX`, so the slice is index-free until you attach one to it.  The parent and any other holder still see the original index.
+- **Free for non-indexed columns.**  Vectors without an index pay no extra cost — the `side` slot is part of every 64-byte header and is simply NULL; `ray_vec_index(v)` is one test and one load.
+- **Survives copies and slices.**  `ray_alloc_copy` shares the sidecar (and so the index) with the parent; a write to either copy drops only that copy's sidecar reference, and attaching to a copy whose sidecar is shared gives it a fresh one.  Slicing creates a fresh slice header with no sidecar, so the slice is index-free until you attach one to it.  The parent and any other holder still see the original index.
 - **Dropped, not orphaned, on mutation.**  Indexes are transient by design.  Persistence is intentionally not supported (use `(.col.link)` for persistent column metadata) — `ray_col_save` serializes a clean column with no index, the on-disk format never carries the bit.
 
 ## Caveats and Limits

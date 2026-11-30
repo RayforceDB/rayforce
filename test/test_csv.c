@@ -520,7 +520,7 @@ static test_result_t test_csv_null_sym(void) {
     /* Row 1's SYM ID resolves to a zero-length string — the empty SYM.
      * The CSV loader narrows SYM columns to W8/W16/W32 based on max ID,
      * so use ray_read_sym instead of a fixed-width cast. */
-    int64_t id1 = ray_read_sym(ray_data(col), 1, col->type, col->attrs);
+    int64_t id1 = ray_read_sym(ray_data(col), 1, col->type, ray_sym_w(col));
     ray_t* s = ray_sym_str(id1);
     TEST_ASSERT_FALSE(s == NULL);
     TEST_ASSERT_EQ_I((int64_t)ray_str_len(s), 0);
@@ -1358,7 +1358,7 @@ static test_result_t test_csv_sym_narrowing(void) {
     ray_t* col = ray_table_get_col_idx(loaded, 0);
     TEST_ASSERT_EQ_I(col->type, RAY_SYM);
     /* Width is encoded in the lower 2 bits of attrs (RAY_SYM_W8 == 0). */
-    TEST_ASSERT_EQ_I((int)(col->attrs & RAY_SYM_W_MASK), RAY_SYM_W8);
+    TEST_ASSERT_EQ_I((int)(ray_sym_w(col)), RAY_SYM_W8);
     TEST_ASSERT_FALSE(col->attrs & RAY_ATTR_HAS_NULLS);
     /* Just sanity: rows exist and aren't null. */
     TEST_ASSERT_EQ_I(ray_table_nrows(loaded), 200);
@@ -1877,7 +1877,7 @@ static test_result_t test_csv_sym_id_order(void) {
      * string.  Row 0 of col b is "a<NA-1>", the LAST id col a allocated. */
     if (ok) {
         ray_t* cb = ray_table_get_col_idx(t, 1);
-        int64_t pos = ray_read_sym(ray_data(cb), 0, RAY_SYM, cb->attrs);
+        int64_t pos = ray_read_sym(ray_data(cb), 0, RAY_SYM, ray_sym_w(cb));
         int n = snprintf(buf, sizeof(buf), "a%d", NA - 1);
         ok = (pos == a0 + NA - 1) && (ray_sym_find(buf, (size_t)n) == pos);
     }
@@ -1888,10 +1888,10 @@ static test_result_t test_csv_sym_id_order(void) {
         ray_t* cd = ray_table_get_col_idx(t, 3);
         const void* dd = ray_data(cd);
         int64_t empty_id = ray_sym_find("", 0);
-        int64_t p0 = ray_read_sym(dd, 0, RAY_SYM, cd->attrs);   /* "a0"  */
-        int64_t p1 = ray_read_sym(dd, 1, RAY_SYM, cd->attrs);   /* "d0"  */
-        int64_t p2 = ray_read_sym(dd, 2, RAY_SYM, cd->attrs);   /* ""    */
-        int64_t p3 = ray_read_sym(dd, 3, RAY_SYM, cd->attrs);   /* "a21" */
+        int64_t p0 = ray_read_sym(dd, 0, RAY_SYM, ray_sym_w(cd));   /* "a0"  */
+        int64_t p1 = ray_read_sym(dd, 1, RAY_SYM, ray_sym_w(cd));   /* "d0"  */
+        int64_t p2 = ray_read_sym(dd, 2, RAY_SYM, ray_sym_w(cd));   /* ""    */
+        int64_t p3 = ray_read_sym(dd, 3, RAY_SYM, ray_sym_w(cd));   /* "a21" */
         ok = empty_id >= 0 &&
              p0 == a0 &&
              p1 == a0 + NA + NROWS &&
@@ -2012,8 +2012,8 @@ static test_result_t test_csv_parted_zones(void) {
         TEST_ASSERT_EQ_I(ray_table_nrows(t),p ? 3 : 65536);
         for(int c=0;c<2;c++) {
             ray_t* v=ray_table_get_col_idx(t,c);
-            TEST_ASSERT_TRUE(v->attrs & RAY_ATTR_HAS_INDEX);
-            const ray_index_t* ix=ray_index_payload(v->index); TEST_ASSERT_TRUE(ix != NULL);
+            TEST_ASSERT_TRUE(ray_vec_index(v) != NULL);
+            const ray_index_t* ix=ray_index_payload(ray_vec_index(v)); TEST_ASSERT_TRUE(ix != NULL);
             TEST_ASSERT_EQ_I(ix->kind,p ? RAY_IDX_ZONE : RAY_IDX_CHUNK_ZONE);
             int64_t lo=c ? (p ? 0 : 3) : (p ? 65536 : 0);
             int64_t hi=c ? (p ? 2 : 65538) : (p ? 65538 : 65535);
@@ -2153,7 +2153,7 @@ static test_result_t test_csv_splayed_inline_indexes(void) {
     TEST_ASSERT_EQ_I(ray_table_nrows(t),300000);
     ray_t* a=ray_table_get_col_idx(t,0);
     TEST_ASSERT_EQ_I(ray_index_kind(a),RAY_IDX_CHUNK_ZONE);
-    const ray_index_t* ix=ray_index_payload(a->index);
+    const ray_index_t* ix=ray_index_payload(ray_vec_index(a));
     TEST_ASSERT_EQ_I(ix->u.chunk_zone.n_chunks,5);
     TEST_ASSERT_EQ_I(((int64_t*)ray_data(ix->u.chunk_zone.mins))[1],65536);
     TEST_ASSERT_EQ_I(((int64_t*)ray_data(ix->u.chunk_zone.maxs))[4],299999);
@@ -2163,7 +2163,7 @@ static test_result_t test_csv_splayed_inline_indexes(void) {
     ray_t* bplain=ray_vec_from_raw(RAY_I64,ray_data(b),b->len);
     ray_t* bref=ray_index_chunk_zone_compute(bplain,16);
     TEST_ASSERT_TRUE(bref && !RAY_IS_ERR(bref));
-    const ray_index_t* bz=ray_index_payload(b->index);
+    const ray_index_t* bz=ray_index_payload(ray_vec_index(b));
     const ray_index_t* brz=ray_index_payload(bref);
     TEST_ASSERT_TRUE(csv_vec_bytes_eq(bz->u.chunk_zone.mins,brz->u.chunk_zone.mins,8));
     TEST_ASSERT_TRUE(csv_vec_bytes_eq(bz->u.chunk_zone.maxs,brz->u.chunk_zone.maxs,8));
@@ -2171,11 +2171,11 @@ static test_result_t test_csv_splayed_inline_indexes(void) {
     ray_release(bref); ray_release(bplain);
     ray_t* s=ray_table_get_col_idx(t,2);
     TEST_ASSERT_EQ_I(ray_index_kind(s),RAY_IDX_DICT);
-    TEST_ASSERT_EQ_I(ray_index_payload(s->index)->u.dict.n_distinct,500);
+    TEST_ASSERT_EQ_I(ray_index_payload(ray_vec_index(s))->u.dict.n_distinct,500);
     /* nullable column: zone equals a from-scratch compute over the loaded data */
     ray_t* nc=ray_table_get_col_idx(t,3);
     TEST_ASSERT_EQ_I(ray_index_kind(nc),RAY_IDX_CHUNK_ZONE);
-    const ray_index_t* nz=ray_index_payload(nc->index);
+    const ray_index_t* nz=ray_index_payload(ray_vec_index(nc));
     TEST_ASSERT_TRUE(((uint8_t*)ray_data(nz->u.chunk_zone.null_bits))[0] & 1);
     TEST_ASSERT_EQ_I(((int64_t*)ray_data(nz->u.chunk_zone.mins))[0],1);
     ray_t* plain=ray_vec_from_raw(RAY_I64,ray_data(nc),nc->len);
@@ -2277,7 +2277,7 @@ static test_result_t test_csv_splayed_sentinel_literal(void) {
     plain->attrs |= RAY_ATTR_HAS_NULLS;
     ray_t* ref=ray_index_chunk_zone_compute(plain,16);
     TEST_ASSERT_TRUE(ref && !RAY_IS_ERR(ref));
-    const ray_index_t* nz=ray_index_payload(c->index);
+    const ray_index_t* nz=ray_index_payload(ray_vec_index(c));
     const ray_index_t* rz=ray_index_payload(ref);
     TEST_ASSERT_EQ_I(nz->u.chunk_zone.n_chunks,rz->u.chunk_zone.n_chunks);
     TEST_ASSERT_TRUE(csv_vec_bytes_eq(nz->u.chunk_zone.mins,rz->u.chunk_zone.mins,8));

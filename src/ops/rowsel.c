@@ -29,6 +29,7 @@
 #include "ops/rowsel.h"
 #include "ops/ops.h"
 #include "core/pool.h"
+#include "vec/bits.h"
 
 #include <stdint.h>
 #include <stdbool.h>
@@ -130,8 +131,48 @@ static void rowsel_pass2_fn(void* vctx, uint32_t worker_id,
     }
 }
 
+/* A Bits predicate: the segment flags and popcounts are the Bits summaries,
+ * NONE / ALL segments cost nothing, MIX segments emit their set bits from
+ * the words.  Same block, byte for byte, as the byte path over the decode. */
+ray_t* ray_rowsel_from_bits(ray_t* pred) {
+    int64_t nrows = pred->len;
+    if (nrows == 0) return ray_rowsel_new(0, 0, 0);
+    int64_t total_pass = ray_bits_count(pred);
+    if (total_pass == nrows) return NULL;            /* all rows pass: no selection */
+    const uint8_t*  bf = ray_bits_flags(pred);
+    const uint16_t* bp = ray_bits_popcnt(pred);
+    const uint64_t* bw = ray_bits_words(pred);
+    uint32_t n_segs = (uint32_t)ray_bits_nsegs(nrows);
+    int64_t idx_count = 0;
+    for (uint32_t s = 0; s < n_segs; s++)
+        if (bf[s] == RAY_SEL_MIX) idx_count += bp[s];
+    ray_t* block = ray_rowsel_new(nrows, total_pass, idx_count);
+    if (!block) return NULL;
+    uint8_t*  seg_flags   = ray_rowsel_flags(block);
+    uint32_t* seg_offsets = ray_rowsel_offsets(block);
+    uint16_t* idx         = ray_rowsel_idx(block);
+    uint32_t cum = 0;
+    for (uint32_t s = 0; s < n_segs; s++) {
+        seg_flags[s] = bf[s];
+        seg_offsets[s] = cum;
+        if (bf[s] != RAY_SEL_MIX) continue;
+        const uint64_t* w = bw + (size_t)s * RAY_BITS_SEG_WORDS;
+        int64_t nw = (ray_bits_seg_rows(nrows, s) + 63) >> 6;
+        for (int64_t k = 0; k < nw; k++) {
+            uint64_t x = w[k];
+            while (x) {
+                idx[cum++] = (uint16_t)(64 * k + __builtin_ctzll(x));
+                x &= x - 1;
+            }
+        }
+    }
+    seg_offsets[n_segs] = cum;
+    return block;
+}
+
 ray_t* ray_rowsel_from_pred(ray_t* pred) {
     if (!pred || pred->type != RAY_BOOL) return NULL;
+    if (RAY_UNLIKELY(ray_is_bits(pred))) return ray_rowsel_from_bits(pred);
     int64_t nrows = pred->len;
     if (nrows == 0) {
         /* Empty source — empty selection. */
@@ -539,6 +580,21 @@ ray_t* ray_rowsel_to_indices(ray_t* sel) {
 ray_t* ray_rowsel_refine(ray_t* existing, ray_t* pred) {
     if (!existing) return ray_rowsel_from_pred(pred);
     if (!pred || pred->type != RAY_BOOL) return NULL;
+    if (RAY_UNLIKELY(ray_is_bits(pred))) {
+        /* Bits: intersect with its own selection (segment summaries, no
+         * per-row test); a predicate keeping every row keeps `existing`. */
+        if (pred->len != ray_rowsel_meta(existing)->nrows) return NULL;
+        ray_t* ps = ray_rowsel_from_bits(pred);
+        if (!ps) return ray_bits_count(pred) == pred->len
+                        ? ray_rowsel_head(existing, ray_rowsel_meta(existing)->total_pass) : NULL;
+        ray_t* r = ray_rowsel_intersect(existing, ps);
+        ray_rowsel_release(ps);
+        if (r && ray_rowsel_meta(r)->total_pass == ray_rowsel_meta(r)->nrows) {
+            ray_rowsel_release(r);                   /* every row passes: no selection, as below */
+            return NULL;
+        }
+        return r;
+    }
 
     ray_rowsel_t*  em = ray_rowsel_meta(existing);
     int64_t        nrows = em->nrows;

@@ -522,6 +522,21 @@ Expressions over aggregates work with any number of keys and with binary aggrega
 (select {from: trades r2: (pow (pearson_corr price size) 2) by: {sym: sym}})
 ```
 
+An output that is not an aggregate is computed once per group, over that
+group's rows, and each group's cell holds its answer. A verb whose answer for
+a row depends on the other rows — an order (`asc`, `desc`, `iasc`, `idesc`,
+`rank`, `reverse`), a running or moving state (`sums`, `maxs`, `deltas`,
+`differ`, `fills`, `msum`, `mavg`, ...), a reshaping (`take`, `drop`,
+`rotate`, `where`, `distinct`) — sees only its group's rows, written directly
+or inside a lambda the output calls, whatever the column's storage:
+
+```lisp
+(set t (table [k v] (list [a a b b c] (til 5))))
+(at (select {r: (reverse v) from: t by: k}) 'r)   ; [[1 0] [3 2] [4]]
+(at (select {r: (iasc v) from: t by: k}) 'r)      ; [[0 1] [0 1] [0]]
+(at (select {r: (sums v) from: t by: k}) 'r)      ; [[0 1] [2 5] [4]]
+```
+
 A `by:` name that reads no column — a lambda parameter or a `let` (which
 hides a column of its name), or a global holding a vector — groups by the
 values it holds, under its own name. It must hold one value per row of the

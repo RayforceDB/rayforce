@@ -29,6 +29,10 @@
 #include "store/enccol.h"  /* directory twins of the zone answers */
 #include "store/encw.h"    /* ray_encw_type_summable */
 #include "mem/heap.h"
+#include "vec/runs.h"
+#include "vec/bits.h"
+#include "vec/vdict.h"
+#include "vec/gather.h"
 
 #include <stdlib.h>  /* qsort (introselect fallback) */
 
@@ -379,6 +383,9 @@ static ray_t* agg_truth_vec(ray_t* x, int want_all) {
         return ray_error("type", want_all ? "all expects a numeric vector, got %s"
                                           : "any expects a numeric vector, got %s",
                          ray_type_name(x->type));
+    /* Bits: from the true-row count (BOOL has no nulls), no decode. */
+    if (RAY_UNLIKELY(ray_is_bits(x)))
+        return ray_bool(want_all ? ray_bits_count(x) == x->len : ray_bits_count(x) > 0);
     if (!agg_numeric_flat_type(x->type))
         return ray_error("type", want_all ? "all expects a numeric vector, got %s"
                                           : "any expects a numeric vector, got %s",
@@ -662,6 +669,8 @@ static __attribute__((noinline)) ray_t* agg_pair_comom(ray_t* x, ray_t* y, uint1
 }
 
 static ray_t* agg_pair_vec(ray_t* x, ray_t* y, uint16_t op) {
+    RAY_GATHER_CALL_PLAIN(x, agg_pair_vec(x, y, op));
+    RAY_GATHER_CALL_PLAIN(y, agg_pair_vec(x, y, op));
     const char* name = op == OP_COV ? "cov" :
                        op == OP_SCOV ? "scov" :
                        op == OP_WSUM ? "wsum" :
@@ -705,7 +714,7 @@ static ray_t* agg_pair_vec(ray_t* x, ray_t* y, uint16_t op) {
  * in the current layout). */
 static const int64_t* zone_aggs(ray_t* x, uint32_t* n_out, bool* have_hi) {
     if (!x || !ray_is_vec(x) || ray_index_kind(x) != RAY_IDX_CHUNK_ZONE) return NULL;
-    ray_index_t* ix = ray_index_payload(x->index);
+    ray_index_t* ix = ray_index_payload(ray_vec_index(x));
     if (ix->built_for_len != x->len || ix->u.chunk_zone.is_f64 || !ix->u.chunk_zone.aggs)
         return NULL;
     uint32_t n = ix->u.chunk_zone.n_chunks;
@@ -735,7 +744,7 @@ bool ray_zone_int_sum128(ray_t* x, int64_t* hi_out, uint64_t* lo_out, int64_t* n
     uint32_t n; bool have_hi;
     const int64_t* ag = zone_aggs(x, &n, &have_hi);
     if (!ag) return false;
-    ray_index_t* ix = ray_index_payload(x->index);
+    ray_index_t* ix = ray_index_payload(ray_vec_index(x));
     const int64_t* mins = (const int64_t*)ray_data(ix->u.chunk_zone.mins);
     const int64_t* maxs = (const int64_t*)ray_data(ix->u.chunk_zone.maxs);
     int64_t hi = 0; uint64_t lo = 0; int64_t nn = 0;
@@ -847,7 +856,7 @@ static ray_t* colref_answer(ray_t* x, uint16_t op, bool* done) {
 /* A single-file, stored (not synthetic) generation-2 column: it has a
  * directory whether or not it records an index. */
 static ray_enccol_t* dir_col(ray_t* encv) {
-    if (!encv || encv->type != RAY_ENCCOL) return NULL;
+    if (!encv || !ray_is_stored(encv)) return NULL;
     ray_enccol_t* e = ray_enccol_of(encv);
     if (!e || e->kind != RAY_ENCCOL_SINGLE || e->synthetic) return NULL;
     return e;
@@ -940,6 +949,16 @@ bool ray_zone_dir_int_sum128(ray_t* encv, int64_t* hi, uint64_t* lo, int64_t* nn
     return true;
 }
 
+/* A Packed column with a current integer chunk zone (a column file mapped
+ * with its zone): the zone answers sum / avg / min / max in O(chunks), ahead
+ * of the O(rows) lane reduction. */
+static bool packed_zone_ok(ray_t* x) {
+    if (ray_index_kind(x) != RAY_IDX_CHUNK_ZONE) return false;
+    ray_index_t* ix = ray_index_payload(ray_vec_index(x));
+    return ix->built_for_len == x->len && !ix->u.chunk_zone.is_f64 &&
+           ix->u.chunk_zone.mins && ix->u.chunk_zone.maxs;
+}
+
 ray_t* ray_sum_fn(ray_t* x) {
     if (x->type == RAY_TIMESPAN) {
         ray_t* counts = ray_vec_from_raw(RAY_I64, ray_data(x), x->len);
@@ -961,6 +980,23 @@ ray_t* ray_sum_fn(ray_t* x) {
         ray_retain(x); return x;
     }
     if (ray_is_vec(x)) {
+        /* Bits: the true-row count its summaries carry, no decode. */
+        if (RAY_UNLIKELY(ray_is_bits(x))) return make_i64(ray_bits_count(x));
+        /* Range / Const: the closed form, no rows read. */
+        if (RAY_UNLIKELY(ray_is_gen(x))) { ray_t* r = ray_gen_reduce(OP_SUM, x); if (r) return r; }
+        /* Delta: per block, the lanes plus base * count */
+        if (RAY_UNLIKELY(ray_is_delta(x))) { ray_t* r = ray_delta_reduce(OP_SUM, x); if (r) return r; }
+        /* Packed: the lanes summed, plus base * count */
+        if (RAY_UNLIKELY(ray_is_packed(x))) {
+            int64_t zs, zn;
+            if (x->type != RAY_TIMESPAN && x->type != RAY_DATE && x->type != RAY_TIMESTAMP && x->type != RAY_TIME &&
+                packed_zone_ok(x) && ray_zone_int_sum(x, &zs, &zn)) return make_i64(zs);
+            ray_t* r = ray_packed_reduce(OP_SUM, x); if (r) return r;
+        }
+        /* Dict: an integer sum from code counts; a float sum below, a morsel
+         * decoded at a time in row order (the plain kernel's association) */
+        if (RAY_UNLIKELY(ray_is_dict_any(x))) { ray_t* r = ray_vdict_reduce(OP_SUM, x); if (r) return r; }
+        if (RAY_UNLIKELY(ray_is_runs(x))) { ray_t* r = ray_runs_reduce(OP_SUM, x); if (r) return r; }
         /* Canonical admission: numeric + TIME (duration); DATE/TIMESTAMP are
          * absolute points and SYM/STR/GUID are non-numeric → type error. */
         if (!agg_type_admitted(OP_SUM, x->type)) return ray_error("type", "sum expects a numeric or time-duration vector, got %s", ray_type_name(x->type));
@@ -975,6 +1011,23 @@ ray_t* ray_sum_fn(ray_t* x) {
          * TIME and the narrow integer widths reach here.  Accumulation wraps
          * via wrap_add_i64 to stay UB-free (overflow needs a multi-GiB column
          * for the narrow types, but the wrap keeps the whole family uniform). */
+        if (RAY_UNLIKELY(ray_is_gather(x)) && (x->type == RAY_I32 || x->type == RAY_I16 || x->type == RAY_TIME)) {
+            /* a Gather: its rows a block at a time through the positions */
+            int64_t sum = 0;
+            int32_t b32[1024];
+            int16_t b16[1024];
+            for (int64_t s = 0; s < x->len; s += 1024) {
+                int64_t m = x->len - s < 1024 ? x->len - s : 1024;
+                if (x->type == RAY_I16) {
+                    ray_gather_fill(x, s, m, b16);
+                    for (int64_t i = 0; i < m; i++) if (b16[i] != NULL_I16) sum = wrap_add_i64(sum, b16[i]);
+                } else {
+                    ray_gather_fill(x, s, m, b32);
+                    for (int64_t i = 0; i < m; i++) if (b32[i] != NULL_I32) sum = wrap_add_i64(sum, b32[i]);
+                }
+            }
+            return x->type == RAY_TIME ? ray_time(sum) : make_i64(sum);
+        }
         if (x->type == RAY_I32 || x->type == RAY_I16 || x->type == RAY_U8 ||
             x->type == RAY_TIME) {
             int64_t n = x->len;
@@ -1251,6 +1304,19 @@ ray_t* ray_avg_fn(ray_t* x) {
         /* Canonical admission: numeric + temporal (→ F64); SYM/STR/GUID are
          * non-numeric → type error (the DAG path otherwise averaged raw ids). */
         if (!agg_type_admitted(OP_AVG, x->type)) return ray_error("type", "avg expects a numeric or temporal vector, got %s", ray_type_name(x->type));
+        if (RAY_UNLIKELY(ray_is_gen(x))) { ray_t* r = ray_gen_reduce(OP_AVG, x); if (r) return r; }
+        if (RAY_UNLIKELY(ray_is_delta(x))) { ray_t* r = ray_delta_reduce(OP_AVG, x); if (r) return r; }
+        if (RAY_UNLIKELY(ray_is_packed(x))) {
+            int64_t zh, zn; uint64_t zl;
+            if ((x->type == RAY_I64 || x->type == RAY_I32 || x->type == RAY_I16) &&
+                packed_zone_ok(x) && ray_zone_int_sum128(x, &zh, &zl, &zn)) {
+                if (zn == 0) return ray_typed_null(-RAY_F64);
+                return make_f64(ray_i128_to_f64(zh, zl) / (double)zn);
+            }
+            ray_t* r = ray_packed_reduce(OP_AVG, x); if (r) return r;
+        }
+        if (RAY_UNLIKELY(ray_is_dict_any(x))) { ray_t* r = ray_vdict_reduce(OP_AVG, x); if (r) return r; }
+        if (RAY_UNLIKELY(ray_is_runs(x))) { ray_t* r = ray_runs_reduce(OP_AVG, x); if (r) return r; }
         /* Integer columns with per-chunk sums: the exact 128-bit total is
          * what the row-wise reduction computes too, so the answers agree
          * bit for bit. */
@@ -1284,6 +1350,11 @@ ray_t* ray_min_fn(ray_t* x) {
     if (RAY_IS_PARTED(x->type)) return agg_parted_minmax(x, 0);
     if (ray_is_atom(x)) { ray_retain(x); return x; }
     if (ray_is_vec(x)) {
+        if (RAY_UNLIKELY(ray_is_gen(x))) { ray_t* r = ray_gen_reduce(OP_MIN, x); if (r) return r; }
+        if (RAY_UNLIKELY(ray_is_delta(x))) { ray_t* r = ray_delta_reduce(OP_MIN, x); if (r) return r; }   /* the stats */
+        if (RAY_UNLIKELY(ray_is_packed(x)) && !packed_zone_ok(x)) { ray_t* r = ray_packed_reduce(OP_MIN, x); if (r) return r; }
+        if (RAY_UNLIKELY(ray_is_dict_any(x))) { ray_t* r = ray_vdict_reduce(OP_MIN, x); if (r) return r; }   /* the smallest code used */
+        if (RAY_UNLIKELY(ray_is_runs(x))) { ray_t* r = ray_runs_reduce(OP_MIN, x); if (r) return r; }   /* over the run values */
         if (x->type == RAY_TIMESPAN) {
             const int64_t* d = ray_data(x);
             /* the null (INT64_MIN) would win a <, so it is skipped.  best stays 0Wn
@@ -1303,7 +1374,7 @@ ray_t* ray_min_fn(ray_t* x) {
          * Only valid when the index was built for the column's current len
          * (mutation paths call ray_index_drop). */
         if (ray_index_kind(x) == RAY_IDX_CHUNK_ZONE) {
-            ray_index_t* ix = ray_index_payload(x->index);
+            ray_index_t* ix = ray_index_payload(ray_vec_index(x));
             if (ix->built_for_len == x->len && ix->u.chunk_zone.mins) {
                 uint32_t n_chunks = ix->u.chunk_zone.n_chunks;
                 if (ix->u.chunk_zone.is_f64) {
@@ -1366,6 +1437,11 @@ ray_t* ray_max_fn(ray_t* x) {
     if (RAY_IS_PARTED(x->type)) return agg_parted_minmax(x, 1);
     if (ray_is_atom(x)) { ray_retain(x); return x; }
     if (ray_is_vec(x)) {
+        if (RAY_UNLIKELY(ray_is_gen(x))) { ray_t* r = ray_gen_reduce(OP_MAX, x); if (r) return r; }
+        if (RAY_UNLIKELY(ray_is_delta(x))) { ray_t* r = ray_delta_reduce(OP_MAX, x); if (r) return r; }   /* the stats */
+        if (RAY_UNLIKELY(ray_is_packed(x)) && !packed_zone_ok(x)) { ray_t* r = ray_packed_reduce(OP_MAX, x); if (r) return r; }
+        if (RAY_UNLIKELY(ray_is_dict_any(x))) { ray_t* r = ray_vdict_reduce(OP_MAX, x); if (r) return r; }   /* the largest code used */
+        if (RAY_UNLIKELY(ray_is_runs(x))) { ray_t* r = ray_runs_reduce(OP_MAX, x); if (r) return r; }   /* over the run values */
         if (x->type == RAY_TIMESPAN) {
             const int64_t* d = ray_data(x);
             /* the null (INT64_MIN) never wins a >: starting from it, best stays null
@@ -1376,7 +1452,7 @@ ray_t* ray_max_fn(ray_t* x) {
             return best == NULL_I64 ? ray_typed_null(-RAY_TIMESPAN) : ray_timespan(best);
         }
         if (ray_index_kind(x) == RAY_IDX_CHUNK_ZONE) {
-            ray_index_t* ix = ray_index_payload(x->index);
+            ray_index_t* ix = ray_index_payload(ray_vec_index(x));
             if (ix->built_for_len == x->len && ix->u.chunk_zone.maxs) {
                 uint32_t n_chunks = ix->u.chunk_zone.n_chunks;
                 if (ix->u.chunk_zone.is_f64) {
@@ -1505,7 +1581,11 @@ ray_t* ray_first_fn(ray_t* x) {
     if (ray_is_vec(x)) {
         if (ray_len(x) == 0) return ray_typed_null(-x->type);
         /* A direct call is positional for every type, nulls included (#1420):
-         * inside a select the query's own first/last skips them (#1368). */
+         * inside a select the query's own first/last skips them (#1368).
+         * An encoded vector answers its row without a decode. */
+        if (RAY_UNLIKELY(ray_is_gen(x))) return ray_gen_atom(x, 0);   /* from the header */
+        if (RAY_UNLIKELY(ray_is_packed(x))) return ray_packed_first_last(x, false, false);
+        if (RAY_UNLIKELY(ray_is_delta(x))) return ray_delta_first_last(x, false, false);
         int alloc = 0;
         return collection_elem(x, 0, &alloc);
     }
@@ -1538,6 +1618,9 @@ ray_t* ray_last_fn(ray_t* x) {
     if (ray_is_vec(x)) {
         if (ray_len(x) == 0) return ray_typed_null(-x->type);
         /* Positional for every type: see ray_first_fn. */
+        if (RAY_UNLIKELY(ray_is_gen(x))) return ray_gen_atom(x, ray_len(x) - 1);   /* from the header */
+        if (RAY_UNLIKELY(ray_is_packed(x))) return ray_packed_first_last(x, true, false);
+        if (RAY_UNLIKELY(ray_is_delta(x))) return ray_delta_first_last(x, true, false);
         int alloc = 0;
         return collection_elem(x, ray_len(x) - 1, &alloc);
     }
@@ -1572,7 +1655,11 @@ static ray_t* vec_to_f64_scratch(ray_t* x, double** out_vals) {
     scratch->type = RAY_F64;
     double* vals = (double*)ray_data(scratch);
     int64_t cnt = 0;
-    if (x->type == RAY_I64) {
+    if (RAY_UNLIKELY(ray_is_vec(x) && ray_is_packed(x))) {
+        /* Packed: each non-null lane plus the base, no decode */
+        for (int64_t i = 0; i < len; i++)
+            if (!ray_packed_is_null(x, i)) vals[cnt++] = (double)ray_packed_at(x, i);
+    } else if (x->type == RAY_I64) {
         int64_t* d = (int64_t*)ray_data(x);
         for (int64_t i = 0; i < len; i++) { if (!ray_vec_is_null(x, i)) vals[cnt++] = (double)d[i]; }
     } else if (x->type == RAY_F64) {
@@ -1611,6 +1698,7 @@ static ray_t* med_f64(ray_t* x) {
     /* The dispatcher always materialises non-LAZY_AWARE fn args, so x
      * is already concrete here. */
     if (RAY_IS_ERR(x)) return x;
+    RAY_GATHER_CALL_PLAIN(x, ray_med_fn(x));
     /* Scalar: median of single value → f64 */
     if (ray_is_atom(x)) {
         if (RAY_ATOM_IS_NULL(x)) return ray_typed_null(-RAY_F64);
@@ -1958,6 +2046,7 @@ static ray_t* var_shifted_scratch(ray_t* x, double** out_vals) {
  * sample=1 -> divide sum-of-squares by (n-1); sample=0 -> divide by n.
  * take_sqrt=1 -> stddev; take_sqrt=0 -> variance. */
 static ray_t* var_stddev_core(ray_t* x, int sample, int take_sqrt) {
+    RAY_GATHER_CALL_PLAIN(x, var_stddev_core(x, sample, take_sqrt));
     /* The dispatcher always materialises non-LAZY_AWARE fn args, so x
      * is already concrete here. */
     if (RAY_IS_ERR(x)) return x;

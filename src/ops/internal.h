@@ -46,6 +46,8 @@
 #include "table/table.h"
 #include "vec/str.h"
 #include "vec/vec.h"
+#include "vec/bits.h"
+#include "vec/fill.h"   /* parted_copy_cells: encoded segments */
 #include <string.h>
 #include <math.h>
 #include <stdbool.h>
@@ -156,34 +158,41 @@ uint64_t ray_key_hash_view(ray_t* x, int spans, const ray_group_sym_view_t* view
  * Parted segment helpers
  * ══════════════════════════════════════════ */
 
-/* Output attrs for a flat vector gathered/flattened from parted segments:
- * the MAX SYM index width across segments (width bits only).  Partitions
+/* Output width for a flat vector gathered/flattened from parted segments:
+ * the MAX SYM index width code across segments.  Partitions
  * legitimately carry different widths — each partition's width tracked
  * the shared vocabulary size at ITS save time, so partitions written
  * after the vocabulary crossed the 255/65535 boundaries are wider than
  * older ones.  The flat output must hold the widest segment's ids. */
-static inline uint8_t parted_sym_max_attrs(ray_t** segs, int64_t n_segs) {
+static inline uint8_t parted_sym_max_w(ray_t** segs, int64_t n_segs) {
     uint8_t w = 0;
     for (int64_t i = 0; i < n_segs; i++)
-        if (segs[i] && (segs[i]->attrs & RAY_SYM_W_MASK) > w)
-            w = segs[i]->attrs & RAY_SYM_W_MASK;
+        if (segs[i] && ray_sym_w(segs[i]) > w)
+            w = ray_sym_w(segs[i]);
     return w;
 }
 
 /* Copy n cells from flat source vec `src` [src_off..src_off+n) into the raw
  * output buffer `out_data` at [dst_off..), where the output was created
- * with element type `base` and attrs `out_attrs`.  Equal element size
+ * with element type `base` and SYM width code `out_w`.  Equal element size
  * (always true for non-SYM bases, and for SYM segments saved at the
  * output's width) takes the memcpy fast path.  A SYM source at a
  * different index width takes the per-cell conversion loop — ids are
  * positions in the shared domain, so widening preserves them verbatim.
  * The loop only runs for genuinely mixed-width parted tables. */
 static inline void parted_copy_cells(void* out_data, int8_t base,
-                                     uint8_t out_attrs, int64_t dst_off,
+                                     uint8_t out_w, int64_t dst_off,
                                      ray_t* src, int64_t src_off, int64_t n) {
-    uint8_t out_esz = ray_sym_elem_size(base, out_attrs);
-    if (base != RAY_SYM ||
-        ((src->attrs ^ out_attrs) & RAY_SYM_W_MASK) == 0) {
+    uint8_t out_esz = ray_sym_elem_size(base, out_w);
+    /* an encoded segment (a column file mapped as Bits, Range, Const or
+     * Packed) gives its rows straight into the output, never through a
+     * pinned whole-segment decode */
+    if (RAY_UNLIKELY(base != RAY_SYM && (src->enc & RAY_VENC_NONRESIDENT))) {
+        void* dst = (char*)out_data + (size_t)dst_off * out_esz;
+        if (ray_is_bits(src)) { ray_bits_decode_range(src, src_off, n, (uint8_t*)dst); return; }
+        if (ray_is_fill(src)) { ray_fill_rows(src, src_off, n, dst); return; }
+    }
+    if (base != RAY_SYM || ray_sym_w(src) == out_w) {
         char* d = (char*)out_data + (size_t)dst_off * out_esz;
         const char* s = (const char*)ray_data(src) + (size_t)src_off * out_esz;
         /* One cell (a selection's scattered rows: a run of one) is a move of
@@ -203,8 +212,8 @@ static inline void parted_copy_cells(void* out_data, int8_t base,
     for (int64_t i = 0; i < n; i++)
         ray_write_sym(out_data, dst_off + i,
                       (uint64_t)ray_read_sym(src_data, src_off + i,
-                                             RAY_SYM, src->attrs),
-                      RAY_SYM, out_attrs);
+                                             RAY_SYM, ray_sym_w(src)),
+                      RAY_SYM, out_w);
 }
 
 /* ══════════════════════════════════════════
@@ -298,12 +307,12 @@ static inline int8_t mean_out_type(int8_t t) {
  * ══════════════════════════════════════════ */
 
 static inline int64_t read_col_i64(const void* data, int64_t row,
-                                    int8_t type, uint8_t attrs) {
+                                    int8_t type, uint8_t sym_w) {
     switch (type) {
     case RAY_I64: case RAY_TIMESPAN: case RAY_TIMESTAMP:
         return ((const int64_t*)data)[row];
     case RAY_SYM:
-        switch (attrs & RAY_SYM_W_MASK) {
+        switch (sym_w & RAY_SYM_W_MASK) {
         case RAY_SYM_W8:  return (int64_t)((const uint8_t*)data)[row];
         case RAY_SYM_W16: return (int64_t)((const uint16_t*)data)[row];
         case RAY_SYM_W32: return (int64_t)((const uint32_t*)data)[row];
@@ -331,12 +340,12 @@ static inline int64_t read_col_i64(const void* data, int64_t row,
 }
 
 static inline void write_col_i64(void* data, int64_t row, int64_t val,
-                                  int8_t type, uint8_t attrs) {
+                                  int8_t type, uint8_t sym_w) {
     switch (type) {
     case RAY_I64: case RAY_TIMESPAN: case RAY_TIMESTAMP:
         ((int64_t*)data)[row] = val; return;
     case RAY_SYM:
-        ray_write_sym(data, row, (uint64_t)val, type, attrs); return;
+        ray_write_sym(data, row, (uint64_t)val, type, sym_w); return;
     case RAY_I32: case RAY_DATE: case RAY_TIME:
         ((int32_t*)data)[row] = (int32_t)val; return;
     case RAY_I16:
@@ -354,7 +363,7 @@ static inline void write_col_i64(void* data, int64_t row, int64_t val,
  * ══════════════════════════════════════════ */
 
 static inline uint8_t col_esz(const ray_t* col) {
-    return ray_sym_elem_size(col->type, col->attrs);
+    return ray_sym_elem_size(col->type, ray_sym_w(col));
 }
 
 /* Fast key reader for DA/sort hot loops: elem_size is pre-computed and
@@ -400,7 +409,7 @@ static inline int64_t read_signed_by_esz(const void* data, int64_t row,
 
 static inline ray_t* col_vec_new(const ray_t* src, int64_t cap) {
     if (src->type == RAY_SYM)
-        return ray_sym_vec_new(src->attrs & RAY_SYM_W_MASK, cap);
+        return ray_sym_vec_new(ray_sym_w(src), cap);
     return ray_vec_new(src->type, cap);
 }
 
@@ -408,11 +417,11 @@ static inline ray_t* col_vec_new(const ray_t* src, int64_t cap) {
  * Source may be a slice — resolve to owner's pool. */
 static inline void col_propagate_str_pool(ray_t* dst, const ray_t* src) {
     if (src->type != RAY_STR || dst->type != RAY_STR) return;
-    const ray_t* owner = (src->attrs & RAY_ATTR_SLICE) ? src->slice_parent : src;
-    if (owner->str_pool) {
+    ray_t* pool = ray_str_pool_of((ray_t*)src);
+    if (pool) {
         if (dst->str_pool) ray_release(dst->str_pool);
-        ray_retain(owner->str_pool);
-        dst->str_pool = owner->str_pool;
+        ray_retain(pool);
+        dst->str_pool = pool;
     }
 }
 
@@ -438,20 +447,15 @@ static inline void col_propagate_str_pool_parted(ray_t* dst, ray_t** segs, int64
 static inline void col_propagate_nulls_gather(ray_t* dst, const ray_t* src,
                                                const int64_t* indices,
                                                int64_t count) {
-    /* Two loops, the may-have-nulls test hoisted out: this runs once per
-     * row per gathered column, and with the test inside, inlined into a
-     * large caller (sel_compact), the loop lost its registers and cost ~8%
-     * on where-heavy group queries. */
-    if (!ray_vec_may_have_nulls(src)) {
-        for (int64_t r = 0; r < count; r++)
-            if (indices[r] < 0) ray_vec_set_null(dst, r, true);
-        return;
-    }
-    for (int64_t r = 0; r < count; r++) {
-        int64_t i = indices[r];
-        if (i < 0 || ray_vec_is_null((ray_t*)src, i))
-            ray_vec_set_null(dst, r, true);
-    }
+    /* Every caller has already gathered each present row's cell, and a
+     * null is its cell (the type's sentinel, SYM id 0, STR length 0), so a
+     * present row's null is already in dst.  Only absent rows (index < 0)
+     * take a null here, and dst takes src's vector-level hint.  No per-row
+     * null test of src: that was an out-of-line call per row per column. */
+    for (int64_t r = 0; r < count; r++)
+        if (indices[r] < 0) ray_vec_set_null(dst, r, true);
+    if (src->type != RAY_SYM && src->type != RAY_STR && ray_vec_may_have_nulls(src))
+        dst->attrs |= RAY_ATTR_HAS_NULLS;
 }
 
 /* Propagate nulls from src[src_off..src_off+count) to dst[dst_off..),
@@ -466,15 +470,16 @@ static inline void col_propagate_nulls_range(ray_t* dst, int64_t dst_off,
     }
 }
 
-/* Propagate nulls through a boolean filter mask: for each set bit in
- * mask[0..src_len), copy the null bit from src to dst[out_idx++]. */
+/* Propagate nulls through a boolean filter mask: for each true row of
+ * pred[0..src_len) (a RAY_BOOL vector of any encoding, read in place),
+ * copy the null bit from src to dst[out_idx++]. */
 static inline void col_propagate_nulls_filter(ray_t* dst, const ray_t* src,
-                                               const uint8_t* mask,
+                                               ray_t* pred,
                                                int64_t src_len) {
     if (!ray_vec_may_have_nulls(src)) return;
     int64_t out = 0;
     for (int64_t i = 0; i < src_len; i++) {
-        if (mask[i]) {
+        if (ray_bool_at(pred, i)) {
             if (ray_vec_is_null((ray_t*)src, i))
                 ray_vec_set_null(dst, out, true);
             out++;
@@ -547,8 +552,8 @@ static inline void parted_gather_col(ray_t* parted_col, const int64_t* match_idx
     int8_t base = (int8_t)RAY_PARTED_BASETYPE(parted_col->type);
     /* Output width is fixed by dst_col (callers allocate it at the max
      * segment width); narrower segments are widened per cell. */
-    uint8_t out_attrs = (base == RAY_SYM) ? dst_col->attrs : 0;
-    uint8_t esz = ray_sym_elem_size(base, out_attrs);
+    uint8_t out_w = (base == RAY_SYM) ? ray_sym_w(dst_col) : 0;
+    uint8_t esz = ray_sym_elem_size(base, out_w);
     char* dst = (char*)ray_data(dst_col);
     memset(dst, 0, (size_t)count * esz);
 
@@ -572,7 +577,7 @@ static inline void parted_gather_col(ray_t* parted_col, const int64_t* match_idx
         }
         int64_t seg_start = (seg > 0) ? seg_ends[seg - 1] : 0;
         int64_t local_row = row - seg_start;
-        parted_copy_cells(dst, base, out_attrs, i, segs[seg], local_row, 1);
+        parted_copy_cells(dst, base, out_w, i, segs[seg], local_row, 1);
         if (ray_vec_may_have_nulls(segs[seg]) &&
             ray_vec_is_null(segs[seg], local_row))
             ray_vec_set_null(dst_col, i, true);
@@ -768,7 +773,7 @@ static inline ray_t* parted_flatten_str_c(ray_t** segs, int64_t n_segs,
     for (int64_t s = 0; s < n_segs; s++) {
         total += parted_seg_rows(segs, s, cnt, ncnt);
         if (!segs[s] || RAY_IS_ERR(segs[s])) continue;
-        if (segs[s]->attrs & RAY_ATTR_SLICE) return parted_flatten_str_append_c(segs, n_segs, cnt, ncnt);
+        if (segs[s]->enc & RAY_VENC_NONRESIDENT) return parted_flatten_str_append_c(segs, n_segs, cnt, ncnt);
         const ray_str_t* e = (const ray_str_t*)ray_data(segs[s]);
         for (int64_t i = 0; i < segs[s]->len; i++)
             if (e[i].len > RAY_STR_INLINE_MAX) pool_bytes += e[i].len;
@@ -1033,10 +1038,10 @@ static inline bool parted_base_is_list(const ray_t* col) {
            (int8_t)RAY_PARTED_BASETYPE(col->type) == RAY_LIST;
 }
 
-/* Same but from explicit type + attrs (for parted base type, etc.) */
-static inline ray_t* typed_vec_new(int8_t type, uint8_t attrs, int64_t cap) {
+/* Same but from explicit type + SYM width code (for parted base type, etc.) */
+static inline ray_t* typed_vec_new(int8_t type, uint8_t sym_w, int64_t cap) {
     if (type == RAY_SYM)
-        return ray_sym_vec_new(attrs & RAY_SYM_W_MASK, cap);
+        return ray_sym_vec_new(sym_w, cap);
     return ray_vec_new(type, cap);
 }
 
@@ -1138,7 +1143,7 @@ static inline void atom_to_str_t(ray_t* atom, ray_str_t* out, const char** out_p
          * and str_pool shares the union with slice_offset. */
         ray_t* src = atom;
         int64_t idx = 0;
-        if (atom->attrs & RAY_ATTR_SLICE) {
+        if (ray_is_view(atom)) {
             src = atom->slice_parent;
             idx = atom->slice_offset;
         }
@@ -1173,8 +1178,8 @@ static inline void atom_to_str_t(ray_t* atom, ray_str_t* out, const char** out_p
  * Returns element pointer (already offset for slices) and pool pointer. */
 static inline void str_resolve(const ray_t* v, const ray_str_t** elems,
                                const char** pool) {
-    const ray_t* owner = (v->attrs & RAY_ATTR_SLICE) ? v->slice_parent : v;
-    int64_t base = (v->attrs & RAY_ATTR_SLICE) ? v->slice_offset : 0;
+    const ray_t* owner = ray_is_view(v) ? v->slice_parent : v;
+    int64_t base = ray_is_view(v) ? v->slice_offset : 0;
     *elems = (const ray_str_t*)ray_data((ray_t*)owner) + base;
     *pool = owner->str_pool ? (const char*)ray_data(owner->str_pool) : NULL;
 }
@@ -1185,7 +1190,7 @@ static inline void str_resolve(const ray_t* v, const ray_str_t** elems,
  * (ray_sym_domain_str delegates to ray_sym_str). */
 static inline void sym_elem(const ray_t* input, int64_t i,
                             const char** out_str, size_t* out_len) {
-    int64_t sym_id = ray_read_sym(ray_data((ray_t*)input), i, input->type, input->attrs);
+    int64_t sym_id = ray_read_sym(ray_data((ray_t*)input), i, input->type, ray_sym_w(input));
     ray_t* atom = ray_sym_domain_str(ray_sym_vec_domain((ray_t*)input), sym_id);
     if (!atom) { *out_str = ""; *out_len = 0; return; }
     *out_str = ray_str_ptr(atom);
@@ -1237,7 +1242,7 @@ typedef struct {
  * per query.  Gated to flat, null-free columns with a float product. */
 typedef struct {
     bool        enabled;
-    const void* pa; int8_t ta; uint8_t aa;
+    const void* pa; int8_t ta; uint8_t aa;   /* aa / ab: SYM width codes */
     const void* pb; int8_t tb; uint8_t ab;
 } agg_prod_t;
 
@@ -1336,7 +1341,7 @@ typedef struct {
         uint8_t     kind;       /* REG_SCAN / REG_CONST / REG_SCRATCH */
         int8_t      type;       /* computational type: RAY_F64 / RAY_I64 / RAY_BOOL */
         int8_t      col_type;   /* original column type (REG_SCAN only) */
-        uint8_t     col_attrs;  /* column attrs — RAY_SYM width (REG_SCAN only) */
+        uint8_t     col_sym_w;  /* column RAY_SYM width code (REG_SCAN only) */
         bool        is_parted;  /* true if this SCAN refs a parted column */
         bool        nullable;   /* lanes may contain NULL_I64 / NaN */
         bool        null_src;   /* that nullability traces to a nullable column
@@ -1552,7 +1557,7 @@ typedef struct {
     const void*     data;      /* raw column data */
     ray_t*          col;       /* source column (for null bitmap access) */
     int8_t          type;      /* column type */
-    uint8_t         col_attrs; /* RAY_SYM width attrs */
+    uint8_t         col_sym_w; /* RAY_SYM width code */
     bool            desc;
     /* Where this key's nulls go: 1=first, 0=last.  Read by every typed
      * single-key arm, not just the float one; the composite encode does
@@ -1646,13 +1651,18 @@ ray_t* ray_in_vec_exec(ray_t* col, ray_t* set, bool negate);
 ray_t* ray_in_sym_list_as_str(ray_t* set);
 ray_t* sel_compact(ray_graph_t* g, ray_t* tbl, ray_t* sel,
                    const int64_t* keep_syms, int keep_n);
+/* The same for a result the next step reads by row (a select's projected
+ * table): the kept columns ray_gather_want admits come out as Gathers over
+ * one shared positions vector (vec/gather.h), the rest materialised. */
+ray_t* sel_compact_gather(ray_graph_t* g, ray_t* tbl, ray_t* sel,
+                          const int64_t* keep_syms, int keep_n);
 
 /* ── expr.c ── */
 /* The try_* planners and expr_compile return false for "not this shape".  A
  * failed column bind (or plain request) also returns false but leaves an
  * owned error in *err (ray_error_free); *err is NULL otherwise. */
 /* try_affine_sumavg_input's *out_vec is the base scan's column object: the
- * plain column when it is ready, else a RAY_ENCCOL the caller binds
+ * plain column when it is ready, else a Stored vector the caller binds
  * (ray_col_src_bind) and reads by range.  try_linear_sumavg_input_i64 and
  * try_prod_sumavg_input_f64 read whole-column pointers: an encoded term not
  * yet materialized declines them (*err NULL). */
@@ -1674,6 +1684,8 @@ bool try_prod_sumavg_input_f64(ray_graph_t* g, ray_t* tbl, ray_op_t* input_op,
                                agg_prod_t* out, ray_t** err);
 bool expr_compile(ray_graph_t* g, ray_t* tbl, ray_op_t* root, ray_expr_t* out, ray_t** err);
 ray_t* expr_eval_full(const ray_expr_t* expr, int64_t nrows);
+/* expr_eval_full with a BOOL result emitted as Bits (a user-visible result). */
+ray_t* expr_eval_full_bits(const ray_expr_t* expr, int64_t nrows);
 /* A failed expr_eval_full result: NULL or oom keeps the caller's fallback;
  * any other error (a range read's corrupt, a cancel) is the query's answer,
  * since a fallback would re-read the same column and hide the path. */
@@ -2603,50 +2615,16 @@ bool ray_group_first_seen_active(void);
 /* agg_vecs2 is the optional y-side input column per agg (NULL when no
  * binary aggs).  Pass 1 packs (x, y) consecutively for binary aggs. */
 void group_rows_range(group_ht_t* ht, void** key_data, int8_t* key_types,
-                      uint8_t* key_attrs, ray_t** key_vecs, ray_t** agg_vecs,
+                      uint8_t* key_sym_w, ray_t** key_vecs, ray_t** agg_vecs,
                       ray_t** agg_vecs2,
                       uint8_t* agg_strlen,
                       ray_t* rowsel,
                       int64_t start, int64_t end,
                       const int64_t* match_idx);
 
-/* ══════════════════════════════════════════
- * Pivot ingest — shared parallel hash-aggregate path.
- *
- * Runs the same radix pipeline exec_group uses (phases 1+2), leaving
- * the result in a set of per-partition HTs with prefix offsets. Phase
- * 3 is left to the caller so pivot can restructure the output. For
- * small inputs or when no thread pool is available, falls back to a
- * single sequential HT transparently — the caller iterates
- * part_hts[0..n_parts) the same way either way.
- * ══════════════════════════════════════════ */
-
-typedef struct {
-    group_ht_t* part_hts;       /* n_parts entries */
-    uint32_t*   part_offsets;   /* n_parts+1 entries (prefix sums of grp_counts) */
-    uint32_t    n_parts;        /* 1 sequential; execution-derived when parallel */
-    uint32_t    total_grps;
-    uint16_t    row_stride;
-
-    /* Internal cleanup state — do not touch from callers. */
-    ray_t*      _part_hts_hdr;
-    ray_t*      _offsets_hdr;
-    void*       _radix_bufs;    /* radix_buf_t* — allocated only on parallel path */
-    ray_t*      _radix_bufs_hdr;
-    size_t      _n_bufs;
-} pivot_ingest_t;
-
-/* Run parallel (or sequential-fallback) hash aggregation for pivot.
- * Returns true on success, false on unrecoverable OOM. On true the
- * caller must eventually call pivot_ingest_free(). Cancellation is
- * propagated via ray_interrupted() — callers should check that too. */
-bool pivot_ingest_run(pivot_ingest_t* out,
-                      const ght_layout_t* ly,
-                      void** key_data, int8_t* key_types, uint8_t* key_attrs,
-                      ray_t** key_vecs, ray_t** agg_vecs,
-                      int64_t n_scan);
-
-void pivot_ingest_free(pivot_ingest_t* out);
+/* exec.c: an `xbar` of an encoded column (Delta / Packed, or a Gather over
+ * one) by a positive constant, in its encoding; NULL: not that shape */
+ray_t* exec_xbar_enc(ray_graph_t* g, ray_op_t* op, ray_t* input);
 
 /* ── window.c ── */
 ray_t* exec_window(ray_graph_t* g, ray_op_t* op, ray_t* tbl);

@@ -86,8 +86,8 @@ bool ray_col_bind_declines(ray_t* tbl, int64_t sym) {
     ray_col_meta_t m;
     if (!ray_table_col_meta(tbl, sym, &m)) return false;
     if (m.type == RAY_MAPCOMMON) return true;
-    if (m.enc) return (m.enc->attrs & RAY_ATTR_SLICE) != 0;
-    return RAY_IS_PARTED(m.type) && (m.attrs & RAY_ATTR_SLICE) != 0;
+    if (m.enc) return ray_is_view(m.enc) != 0;
+    return RAY_IS_PARTED(m.type) && m.view != 0;
 }
 
 void ray_graph_binds_free(ray_graph_t* g) {

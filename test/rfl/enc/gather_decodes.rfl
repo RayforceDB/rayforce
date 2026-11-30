@@ -1,0 +1,72 @@
+;; gather_decodes.rfl — which consumers read a Gather in place.
+;;
+;; `.sys.decodes` counts the decodes ray_data makes per decoding encoding
+;; (a decode pinned on the vector for its lifetime).  `decall` runs f on
+;; fresh Gathers (2500 rows over 3000-row sources: F64 plain, I32 Dict,
+;; I64 Packed, SYM plain, a null every 7 rows) and answers how many Gather
+;; decodes the calls made: the consumers that read the rows by morsel, by
+;; range or through the positions make none, and the whole-vector kernels
+;; (sorts, hashes, scans) read a plain copy made for the call.
+(set K (fn [] (at (.sys.decodes) 'gather)))
+(set P (fn [v] (.sys.encode v 'plain)))
+(set I (fn [n] (P (til n))))
+(set nul (fn [p] (P (at p (+ (I (count p)) (* (count p) (as 'I64 (== (% (I (count p)) 7) 3))))))))
+(set POS (P (% (* (I 2500) 104729) 3000)))
+(set f8 (nul (P (* 0.5 (as 'F64 (% (* (I 3000) 7919) 13))))))
+(set i32 (.sys.encode (nul (P (as 'I32 (- (% (* (I 3000) 7919) 1500) 700)))) 'dict))
+(set i64 (.sys.encode (nul (P (+ 1000000 (% (* (I 3000) 7919) 1500)))) 'packed))
+(set s8 (P (as 'SYM (map (fn [x] (if (== x 3) "" (format "s%" x))) (% (* (I 3000) 7919) 13)))))
+(set dec (fn [p f] (let r (.sys.gather p POS)) (let c0 (K)) (let x (ser (f r))) (- (K) c0)))
+(set decall (fn [f] (+ (+ (+ (dec f8 f) (dec i32 f)) (dec i64 f)) (dec s8 f))))
+(set decnum (fn [f] (+ (+ (dec f8 f) (dec i32 f)) (dec i64 f))))
+(.sys.enc (.sys.gather i32 POS)) -- 'gather
+
+;; reductions read the rows a morsel at a time through the positions
+(decnum sum) -- 0
+(decnum avg) -- 0
+(decall min) -- 0
+(decall max) -- 0
+(decall count) -- 0
+(decall first) -- 0
+(decall last) -- 0
+(decnum med) -- 0
+(decnum dev) -- 0
+(decnum (fn [r] (wavg r r))) -- 0
+;; element access and shape ops: the positions, the source shared
+(decall (fn [r] (at r 1500))) -- 0
+(decall (fn [r] (at r [3 1 2499 5000]))) -- 0
+(decall (fn [r] (take r 100))) -- 0
+(decall reverse) -- 0
+;; comparisons: Bits over the rows
+(decall (fn [r] (== r (at r 5)))) -- 0
+(decnum (fn [r] (> r (at r 5)))) -- 0
+(decall (fn [r] (in r (take (distinct r) 3)))) -- 0
+(decall nil?) -- 0
+(decnum (fn [r] (+ r 1))) -- 0
+(decnum (fn [r] (* r r))) -- 0
+(decnum (fn [r] (xbar r 7))) -- 0
+(decnum (fn [r] (as 'F64 r))) -- 0
+;; sorts: permuted positions over the source; distinct / group / scans
+(decall asc) -- 0
+(decall desc) -- 0
+(decall iasc) -- 0
+(decall rank) -- 0
+(decall distinct) -- 0
+(decall group) -- 0
+(decnum sums) -- 0
+(decnum deltas) -- 0
+(.sys.enc (asc (.sys.gather f8 POS))) -- 'plain
+(.sys.enc (asc (.sys.gather (P (* 0.5 (as 'F64 (I 6000)))) (P (% (* (I 6000) 7) 5000))))) -- 'gather
+;; tables of Gathers: group keys and aggregate inputs by morsel, filters,
+;; joins on Gather keys, sorts by Gather keys
+(set T (fn [r] (table [k v] (list r (I (count r))))))
+(decall (fn [r] (select {c: (count v) s: (sum v) by: k from: (T r)}))) -- 0
+(decnum (fn [r] (select {s: (sum k) from: (T r) where: (> v 10)}))) -- 0
+(decall (fn [r] (select {k: k from: (T r) where: (> v 10)}))) -- 0
+(decall (fn [r] (xasc (T r) 'k))) -- 0
+(decall (fn [r] (inner-join ['k] (T r) (table [k b] (list (take (distinct r) 7) (I 7)))))) -- 0
+(decall (fn [r] (left-join ['k] (T r) (table [k b] (list (take (distinct r) 7) (I 7)))))) -- 0
+;; display and serialization generate the rows
+(decall (fn [r] (format "%" r))) -- 0
+(decall (fn [r] (de (ser r)))) -- 0
+(decall (fn [r] (count (distinct r)))) -- 0

@@ -43,9 +43,12 @@ extern RAY_TLS bool ray_rc_sync;
 
 /* Whether ray_cow may reuse a valid, non-NULL, non-error HEADER. Arena
  * headers follow their existing non-refcounted policy. A unique slice header
- * does NOT establish writable backing data; mutators must detach views first. */
+ * does NOT establish writable backing data; mutators must detach views first.
+ * A decoding vector (Stored, Bits, Range, Const) never does: its ray_data is a shared decode, so
+ * ray_cow always makes it a plain copy. */
 RAY_INLINE bool ray_cow_can_reuse_header(ray_t* v) {
     if (v->attrs & RAY_ATTR_ARENA) return true;
+    if (RAY_UNLIKELY(RAY_VENC_DECODES(v->enc))) return false;
     uint32_t rc = RAY_LIKELY(!ray_rc_sync) ? v->rc : ray_atomic_load(&v->rc);
     return rc == 1;
 }

@@ -1,0 +1,49 @@
+;; delta_step.rfl — Delta blocks with a common step (vec/delta.h): a block
+;; whose rows' offsets from its base share a factor (round lots of 100, a
+;; millisecond clock in nanoseconds) stores offset / step; one outlier
+;; widens only its own block.  Unsorted blocks are framed on their minimum.
+(set P (fn [v] (.sys.encode v 'plain)))
+(set D (fn [v] (.sys.encode v 'delta)))
+(set I (fn [n] (P (til n))))
+(set same (fn [a0 b0] (let a (first (list a0))) (let b (first (list b0))) (and (== (type a) (type b)) (== (count a) (count b)) (all (== (nil? a) (nil? b))) (all (or (nil? a) (== a b))))))
+(set N 20000)
+(set lots (P (* 100 (+ 1 (% (* (I N) 7919) 100)))))
+(set out (P (+ lots (* (as 'I64 (== 0 (% (I N) 1024))) (+ 7 (* 1000003 (I N)))))))
+(set ms (P (as 'TIMESTAMP (* 1000000 (+ 1700000000000 (* 3 (I N)))))))
+(set nl (P (at lots (+ (I N) (* N (as 'I64 (== (% (I N) 11) 4)))))))
+(set dl (D lots))
+(set dout (D out))
+(set dms (D ms))
+(set dnl (D nl))
+;; one byte a row: offsets / 100 span 99
+(< (.mem.objsize dl) 23000) -- true
+;; the outliers widen 20 of 157 blocks
+(< (.mem.objsize dout) 60000) -- true
+;; a 3 ms clock in nanoseconds: the step 3000000 exceeds the 16-bit field,
+;; its largest divisor under it (62500) leaves 2-byte lanes, a quarter of the rows
+(< (.mem.objsize dms) 45000) -- true
+(same dl lots) -- true
+(same dout out) -- true
+(same dms ms) -- true
+(same dnl nl) -- true
+(sum dl) -- (sum lots)
+(sum dnl) -- (sum nl)
+(avg dout) -- (avg out)
+(min dout) -- (min out)
+(max dout) -- (max out)
+(same (at dout (P (% (* (I 5000) 7919) N))) (at out (P (% (* (I 5000) 7919) N)))) -- true
+(same (> dl 5000) (> lots 5000)) -- true
+(same (within dout [300 9000]) (within out [300 9000])) -- true
+(same (== dnl 700) (== nl 700)) -- true
+(same (> dms (at ms 777)) (> ms (at ms 777))) -- true
+(same (take dout -3000) (take out -3000)) -- true
+(same (+ dl 5) (+ lots 5)) -- true
+(same (asc dout) (asc out)) -- true
+(same (iasc dl) (iasc lots)) -- true
+;; the writer picks the smallest layout (here a 1-byte Dict: 20 outliers
+;; among 100 lot sizes); the rows read back as written
+(.sys.exec "rm -rf /tmp/rfl_dstep_*")
+(.db.splayed.set "/tmp/rfl_dstep_s/t/" (table [o] (list out)) {compress: false})
+(set L (.db.splayed.get "/tmp/rfl_dstep_s/t/"))
+(same (at L 'o) out) -- true
+(.sys.exec "rm -rf /tmp/rfl_dstep_*")

@@ -54,10 +54,11 @@ int    ray_enc_bitlen(uint64_t x);
 /* ---- kinds and logical values ---- */
 typedef struct { uint8_t T; bool is_signed; bool is_float; } ray_enc_kind_t;
 
-bool    ray_enc_kind_of(int8_t type, uint8_t attrs, ray_enc_kind_t* k);
+/* sym_w: the SYM width code (ray_sym_w); ignored for other types. */
+bool    ray_enc_kind_of(int8_t type, uint8_t sym_w, ray_enc_kind_t* k);
 /* The value kind of a type: ray_enc_kind_of for integer kinds, a float
  * kind ({32|64, false, true}) for F32 / F64; false otherwise. */
-bool    ray_enc_value_kind(int8_t type, uint8_t attrs, ray_enc_kind_t* k);
+bool    ray_enc_value_kind(int8_t type, uint8_t sym_w, ray_enc_kind_t* k);
 bool    ray_enc_has_bitmap(int8_t type);
 /* A float kind's T-bit pattern (T = 32 or 64) as a double: F32 widened,
  * which is exact.  The one helper every float path reads values with. */
@@ -103,7 +104,7 @@ typedef struct {
 } ray_enc_input_t;
 
 /* n must be 0..RAY_ENC_VEC; otherwise returns false. */
-bool ray_enc_load(const void* data, int8_t type, uint8_t attrs,
+bool ray_enc_load(const void* data, int8_t type, uint8_t sym_w,
                   int64_t start, int n, ray_enc_input_t* in);
 
 typedef struct { uint64_t min, max; int runs; bool all_equal; } ray_enc_stats_t;

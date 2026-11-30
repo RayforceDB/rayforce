@@ -43,13 +43,19 @@
 #  define RAY_ENC_LE 0
 #endif
 
-#define RAY_ENC_GEN             ((uint8_t)2)
+/* Plain-layout files: the 64-byte header then the payload in the encoding
+ * its enc byte names (rows, Bits, Range / Const, Packed lanes); 0/2 are the
+ * retired 32-byte formats.  The enc byte decides the rest: an encoding with
+ * stats keeps them in b16 and its operands in bytes 16-31, and its "XIDX"
+ * index marker moves to the side word (ray_col_idx_mark_off). */
+#define RAY_COL_FORMAT_MAJOR    ((uint8_t)4)
+#define RAY_ENC_GEN             ((uint8_t)5)   /* v4 layout (64-byte header) */
 #define RAY_ENC_XENC            0x434E4558u   /* aux bytes 0..3 "XENC" */
 #define RAY_ENC_XIDX            0x58444958u   /* generation-0 "XIDX" index marker */
 #define RAY_ENC_RENC            0x434E4552u   /* enc header magic "RENC" */
 #define RAY_ENC_HDR_VERSION     1
-#define RAY_ENC_HDR_OFF         32
-#define RAY_ENC_DIR_OFF         96
+#define RAY_ENC_HDR_OFF         RAY_HDR_SIZE
+#define RAY_ENC_DIR_OFF         (RAY_HDR_SIZE + 64)
 #define RAY_ENC_VECS_PER_CHUNK  64
 #define RAY_ENC_DESC_AREA       (RAY_ENC_VECS_PER_CHUNK * 48)
 #define RAY_ENC_FLAG_UNIQUE     0x01          /* col_flags bit 0 */
@@ -154,19 +160,34 @@ _Static_assert(sizeof(ray_enc_desc_t) == 48, "descriptor is 48 bytes");
 _Static_assert(offsetof(ray_enc_desc_t, payload_off) == 8, "payload_off at 8");
 _Static_assert(offsetof(ray_enc_desc_t, min) == 32, "desc min at 32");
 
-/* Generation of a file from its first 32 bytes (the pair order, aux[0..3]):
- *   (2, "XENC") -> 2; (0, 0 or "XIDX") -> 0;
- *   (0, anything else) and (2, not "XENC") -> RAY_ENC_GEN_CORRUPT;
+/* Where a plain-layout file keeps its "XIDX" index marker, by its enc byte:
+ * b16[0..3] for plain rows (PLAIN, a SYM's Codes width), the side word
+ * (bytes 40-43, a pointer zero on disk otherwise) for an encoding whose
+ * stats fill b16 (Bits, Range, Const, Packed). */
+/* File-header bytes of ray_t's enc and order fields, spelled as numbers so
+ * the wire headers need no ray_t (a 32-bit target cannot lay one out at 64
+ * bytes); rayforce.h asserts offsetof(ray_t, enc) agrees. */
+#define RAY_COL_HDR_ENC_BYTE    50
+#define RAY_COL_HDR_ORDER_BYTE  51
+
+static inline size_t ray_col_idx_mark_off(uint8_t enc) {
+    return (enc & 0x40u /* RAY_VENC_NONRESIDENT */) ? 40 : 0;
+}
+
+/* Generation of a file from its header (the order byte with the marker of
+ * that layout: b16[0..3] for generation 2, ray_col_idx_mark_off for 0):
+ *   (RAY_ENC_GEN, "XENC") -> 2; (RAY_COL_FORMAT_MAJOR, 0 or "XIDX") -> 0;
+ *   (RAY_COL_FORMAT_MAJOR, anything else) and (RAY_ENC_GEN, not "XENC") -> RAY_ENC_GEN_CORRUPT;
  *   any other order byte -> RAY_ENC_GEN_VERSION. */
 static inline int ray_col_gen_of(const void* file_header) {
     const uint8_t* p = (const uint8_t*)file_header;
-    uint32_t aux0;
-    memcpy(&aux0, p, 4);
-    uint8_t order = p[17];
+    uint32_t mark;
+    memcpy(&mark, p + ray_col_idx_mark_off(p[RAY_COL_HDR_ENC_BYTE]), 4);
+    uint8_t order = p[RAY_COL_HDR_ORDER_BYTE] & 0x3F;
     /* "XENC" is compared as bytes so a big-endian host still recognises
      * generation 2 and answers nyi (ray_enccol_open), not corrupt. */
     if (order == RAY_ENC_GEN) return memcmp(p, "XENC", 4) == 0 ? 2 : RAY_ENC_GEN_CORRUPT;
-    if (order == 0) return (aux0 == 0 || aux0 == RAY_ENC_XIDX) ? 0 : RAY_ENC_GEN_CORRUPT;
+    if (order == RAY_COL_FORMAT_MAJOR) return (mark == 0 || mark == RAY_ENC_XIDX) ? 0 : RAY_ENC_GEN_CORRUPT;
     return RAY_ENC_GEN_VERSION;
 }
 

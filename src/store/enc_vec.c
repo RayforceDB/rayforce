@@ -28,7 +28,7 @@
 
 static inline uint64_t tmask(int T) { return T == 64 ? ~0ull : ((1ull << T) - 1); }
 
-bool ray_enc_kind_of(int8_t type, uint8_t attrs, ray_enc_kind_t* k) {
+bool ray_enc_kind_of(int8_t type, uint8_t sym_w, ray_enc_kind_t* k) {
     switch (type) {
     case RAY_BOOL: case RAY_U8:       *k = (ray_enc_kind_t){ 8,  false, false }; return true;
     case RAY_I16:                     *k = (ray_enc_kind_t){ 16, true,  false }; return true;
@@ -36,16 +36,16 @@ bool ray_enc_kind_of(int8_t type, uint8_t attrs, ray_enc_kind_t* k) {
     case RAY_TIME:                    *k = (ray_enc_kind_t){ 32, true,  false }; return true;
     case RAY_I64: case RAY_TIMESPAN: case RAY_TIMESTAMP: *k = (ray_enc_kind_t){ 64, true,  false }; return true;
     case RAY_SYM:
-        *k = (ray_enc_kind_t){ (uint8_t)(8 * RAY_SYM_ELEM(attrs)), false, false };
+        *k = (ray_enc_kind_t){ (uint8_t)(8 * RAY_SYM_ELEM(sym_w)), false, false };
         return true;
     default: return false;
     }
 }
 
-bool ray_enc_value_kind(int8_t type, uint8_t attrs, ray_enc_kind_t* k) {
+bool ray_enc_value_kind(int8_t type, uint8_t sym_w, ray_enc_kind_t* k) {
     if (type == RAY_F32) { *k = (ray_enc_kind_t){ 32, false, true }; return true; }
     if (type == RAY_F64) { *k = (ray_enc_kind_t){ 64, false, true }; return true; }
-    return ray_enc_kind_of(type, attrs, k);
+    return ray_enc_kind_of(type, sym_w, k);
 }
 
 bool ray_enc_has_bitmap(int8_t type) {
@@ -56,10 +56,10 @@ bool ray_enc_has_bitmap(int8_t type) {
     }
 }
 
-bool ray_enc_load(const void* data, int8_t type, uint8_t attrs,
+bool ray_enc_load(const void* data, int8_t type, uint8_t sym_w,
                   int64_t start, int n, ray_enc_input_t* in) {
     if (n < 0 || n > RAY_ENC_VEC) return false;
-    if (!ray_enc_kind_of(type, attrs, &in->k)) return false;
+    if (!ray_enc_kind_of(type, sym_w, &in->k)) return false;
     in->n = n;
     in->n_nulls = 0;
     in->bitmap = ray_enc_has_bitmap(type);
@@ -75,7 +75,7 @@ bool ray_enc_load(const void* data, int8_t type, uint8_t attrs,
             { int32_t v = ((const int32_t*)data)[r]; null = v == NULL_I32; b = (uint64_t)(uint32_t)v; break; }
         case RAY_I64: case RAY_TIMESPAN: case RAY_TIMESTAMP:
             { int64_t v = ((const int64_t*)data)[r]; null = v == NULL_I64; b = (uint64_t)v; break; }
-        case RAY_SYM: { int64_t v = ray_read_sym(data, r, type, attrs); null = v == 0; b = (uint64_t)v; break; }
+        case RAY_SYM: { int64_t v = ray_read_sym(data, r, type, sym_w); null = v == 0; b = (uint64_t)v; break; }
         default: return false;
         }
         in->bits[i] = b & m;

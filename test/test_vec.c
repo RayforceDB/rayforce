@@ -172,7 +172,7 @@ static test_result_t test_vec_slice_basic(void) {
     TEST_ASSERT_FALSE(RAY_IS_ERR(s));
     TEST_ASSERT_EQ_I(s->type, RAY_I64);
     TEST_ASSERT_EQ_I(s->len, 3);
-    TEST_ASSERT((s->attrs & RAY_ATTR_SLICE) != (0), "s->attrs & RAY_ATTR_SLICE != 0");
+    TEST_ASSERT(ray_is_view(s) != (0), "ray_is_view(s) != 0");
 
     /* Clean up: release slice first (drops parent ref), then parent */
     ray_release(s);
@@ -588,7 +588,7 @@ static test_result_t test_sym_vec_new_errors(void) {
     TEST_ASSERT_NOT_NULL(w8);
     TEST_ASSERT_FALSE(RAY_IS_ERR(w8));
     TEST_ASSERT_EQ_I(w8->type, RAY_SYM);
-    TEST_ASSERT_EQ_I(w8->attrs & RAY_SYM_W_MASK, RAY_SYM_W8);
+    TEST_ASSERT_EQ_I(ray_sym_w(w8), RAY_SYM_W8);
     ray_release(w8);
 
     PASS();
@@ -662,13 +662,13 @@ static test_result_t test_vec_has_nulls_text(void) {
         TEST_ASSERT_FALSE(ray_vec_has_nulls(v));
 
         /* null in the unaligned tail */
-        ray_write_sym(ray_data(v), n - 1, 0, RAY_SYM, v->attrs);
+        ray_write_sym(ray_data(v), n - 1, 0, RAY_SYM, ray_sym_w(v));
         TEST_ASSERT_TRUE(ray_vec_has_nulls(v));
-        ray_write_sym(ray_data(v), n - 1, (uint64_t)n, RAY_SYM, v->attrs);
+        ray_write_sym(ray_data(v), n - 1, (uint64_t)n, RAY_SYM, ray_sym_w(v));
         TEST_ASSERT_FALSE(ray_vec_has_nulls(v));
 
         /* null in the body; a slice that excludes it stays null-free */
-        ray_write_sym(ray_data(v), 5, 0, RAY_SYM, v->attrs);
+        ray_write_sym(ray_data(v), 5, 0, RAY_SYM, ray_sym_w(v));
         TEST_ASSERT_TRUE(ray_vec_has_nulls(v));
         ray_t* clean = ray_vec_slice(v, 6, n - 6);
         TEST_ASSERT_FALSE(RAY_IS_ERR(clean));
@@ -761,7 +761,7 @@ static test_result_t test_vec_concat_sym_widen(void) {
     TEST_ASSERT_EQ_I(c->len, 4);
     TEST_ASSERT_EQ_I(c->type, RAY_SYM);
     /* result should use the wider (W16) encoding */
-    uint8_t out_width = c->attrs & RAY_SYM_W_MASK;
+    uint8_t out_width = ray_sym_w(c);
     TEST_ASSERT_EQ_I(out_width, RAY_SYM_W16);
 
     /* Verify values via get_sym_id */
@@ -1808,7 +1808,7 @@ static test_result_t test_vec_concat_text_null_scan(void) {
                             if (kind) {
                                 v[s]->len = 261;
                                 for (int64_t i = 0; i < 261; i++)
-                                    ray_write_sym(ray_data(v[s]), i, 1, RAY_SYM, v[s]->attrs);
+                                    ray_write_sym(ray_data(v[s]), i, 1, RAY_SYM, ray_sym_w(v[s]));
                             } else {
                                 for (int64_t i = 0; i < 261; i++)
                                     v[s] = ray_str_vec_append(v[s], "a pooled string longer than inline", 33);
@@ -1826,7 +1826,7 @@ static test_result_t test_vec_concat_text_null_scan(void) {
                         TEST_ASSERT_FALSE(RAY_IS_ERR(c));
                         TEST_ASSERT_EQ_I(c->len, 518);
                         TEST_ASSERT_EQ_I(!!(c->attrs & RAY_ATTR_HAS_NULLS), positions[p] >= 0);
-                        TEST_ASSERT_FALSE(c->attrs & (RAY_ATTR_SLICE | RAY_ATTR_HAS_INDEX | RAY_ATTR_SORTED));
+                        TEST_ASSERT_FALSE(ray_is_view(c) || c->side || (c->attrs & RAY_ATTR_SORTED));
                         /* Result owns its pool/domain independently of inputs. */
                         ray_release(a); ray_release(b);
                         ray_release(v[0]); ray_release(v[1]);
@@ -1834,7 +1834,7 @@ static test_result_t test_vec_concat_text_null_scan(void) {
                             bool is_null = positions[p] >= 0 && i == side * 259 + positions[p];
                             TEST_ASSERT_EQ_I(ray_vec_is_null(c, i), is_null);
                             if (kind) {
-                                TEST_ASSERT_EQ_I(ray_read_sym(ray_data(c), i, RAY_SYM, c->attrs), !is_null);
+                                TEST_ASSERT_EQ_I(ray_read_sym(ray_data(c), i, RAY_SYM, ray_sym_w(c)), !is_null);
                             } else if (!is_null) {
                                 size_t len;
                                 const char* str = ray_str_vec_get(c, i, &len);
@@ -2252,7 +2252,7 @@ static test_result_t test_sym_vec_w64(void) {
     ray_t* v2 = ray_vec_new(RAY_SYM, 2);
     TEST_ASSERT_FALSE(RAY_IS_ERR(v2));
     TEST_ASSERT_EQ_I(v2->type, RAY_SYM);
-    TEST_ASSERT_EQ_I(v2->attrs & RAY_SYM_W_MASK, RAY_SYM_W64);
+    TEST_ASSERT_EQ_I(ray_sym_w(v2), RAY_SYM_W64);
     ray_release(v2);
     ray_release(v);
     PASS();
@@ -2275,7 +2275,7 @@ static test_result_t test_vec_concat_sym_same_width(void) {
     ray_t* c = ray_vec_concat(a, b);
     TEST_ASSERT_FALSE(RAY_IS_ERR(c));
     TEST_ASSERT_EQ_I(c->len, 4);
-    TEST_ASSERT_EQ_I(c->attrs & RAY_SYM_W_MASK, RAY_SYM_W16);
+    TEST_ASSERT_EQ_I(ray_sym_w(c), RAY_SYM_W16);
     TEST_ASSERT_EQ_I(ray_vec_get_sym_id(c, 0), 100);
     TEST_ASSERT_EQ_I(ray_vec_get_sym_id(c, 3), 400);
 
@@ -2355,7 +2355,7 @@ static test_result_t test_vec_from_raw_sym(void) {
     TEST_ASSERT_NOT_NULL(v);
     TEST_ASSERT_FALSE(RAY_IS_ERR(v));
     TEST_ASSERT_EQ_I(v->type, RAY_SYM);
-    TEST_ASSERT_EQ_I(v->attrs & RAY_SYM_W_MASK, RAY_SYM_W64);
+    TEST_ASSERT_EQ_I(ray_sym_w(v), RAY_SYM_W64);
     TEST_ASSERT_EQ_I(ray_vec_get_sym_id(v, 1), 2);
     ray_release(v);
 
@@ -2523,7 +2523,7 @@ static test_result_t test_vec_growth_arithmetic(void) {
         TEST_ASSERT_FALSE(ray_cell_growth_bytes(INT64_MAX, 1, w, &bytes));
         TEST_ASSERT_FALSE(ray_cell_growth_bytes((int64_t)(limit / w), 1, w, &bytes));
         for (unsigned k = 6; k <= 24; k++) {
-            size_t payload = ((size_t)1 << k) - 32;
+            size_t payload = ((size_t)1 << k) - RAY_HDR_SIZE;
             size_t n = payload / w;
             TEST_ASSERT_TRUE(ray_cell_growth_bytes((int64_t)n, 0, w, &bytes));
             size_t request = 0;
@@ -2561,7 +2561,7 @@ static test_result_t test_vec_growth_geometry(void) {
         uint8_t order = ray_order_for_size(request);
         size_t next = order < RAY_HEAP_POOL_ORDER
             ? ((size_t)1 << order) - 32
-            : ((request + RAY_DIRECT_HDR + 32 + 4095) & ~(size_t)4095) - RAY_DIRECT_HDR - 32;
+            : ((request + RAY_DIRECT_HDR + RAY_HDR_SIZE + 4095) & ~(size_t)4095) - RAY_DIRECT_HDR - RAY_HDR_SIZE;
         TEST_ASSERT_TRUE(next >= required);
         room = next;
         reserves++;
@@ -2621,20 +2621,20 @@ static test_result_t test_vec_growth_raw_widths(void) {
         TEST_ASSERT_NOT_NULL(v);
         TEST_ASSERT_FALSE(RAY_IS_ERR(v));
         const int64_t n = 97;
-        size_t width = ray_sym_elem_size(v->type, v->attrs);
+        size_t width = ray_sym_elem_size(v->type, ray_sym_w(v));
         _Alignas(16) uint8_t raw[97 * 16];
         memset(raw, 0, sizeof raw);
         if (sym) {
             for (int64_t i = 0; i < n; i++)
-                ray_write_sym(raw, i, (uint64_t)(i % 13), RAY_SYM, v->attrs);
+                ray_write_sym(raw, i, (uint64_t)(i % 13), RAY_SYM, ray_sym_w(v));
         } else {
             for (size_t i = 0; i < (size_t)n * width; i++) raw[i] = (uint8_t)(i * 17 + 1);
         }
-        uint8_t attrs = v->attrs;
+        uint8_t w0 = ray_sym_w(v);
         v = ray_vec_append_raw(v, raw, n);
         TEST_ASSERT_NOT_NULL(v);
         TEST_ASSERT_FALSE(RAY_IS_ERR(v));
-        bool ok = v->len == n && (v->attrs & RAY_SYM_W_MASK) == (attrs & RAY_SYM_W_MASK) &&
+        bool ok = v->len == n && ray_sym_w(v) == w0 &&
             memcmp(ray_data(v), raw, (size_t)n * width) == 0;
         ray_release(v);
         TEST_ASSERT_TRUE(ok);
@@ -2655,7 +2655,7 @@ static test_result_t test_vec_growth_indexed_snapshot(void) {
         TEST_ASSERT_FALSE(RAY_IS_ERR(v));
         TEST_ASSERT_FALSE(RAY_IS_ERR(ray_index_attach_hash(&v)));
         ray_t* old = v;
-        ray_t* index = v->index;
+        ray_t* index = ray_vec_index(v);
         ray_retain(old);
         TEST_ASSERT_EQ_I(ray_atomic_load(&old->rc), 2);
         TEST_ASSERT(ray_vec_append_raw(v, NULL, 0) == v, "zero append must be an ownership no-op");
@@ -2665,13 +2665,13 @@ static test_result_t test_vec_growth_indexed_snapshot(void) {
         TEST_ASSERT_TRUE(rejected);
         TEST_ASSERT_EQ_I(ray_atomic_load(&old->rc), 2);
         TEST_ASSERT_TRUE(ray_index_has(old));
-        TEST_ASSERT(old->index == index, "failed reserve replaced index");
+        TEST_ASSERT(ray_vec_index(old) == index, "failed reserve replaced index");
         v = ray_vec_append_raw(v, more, 97);
         TEST_ASSERT_NOT_NULL(v);
         TEST_ASSERT_FALSE(RAY_IS_ERR(v));
         v->attrs |= RAY_ATTR_HAS_NULLS; /* caller propagation, not raw append */
         bool ok = v != old && v->len == 103 && old->len == 6 &&
-            !ray_index_has(v) && ray_index_has(old) && old->index == index &&
+            !ray_index_has(v) && ray_index_has(old) && ray_vec_index(old) == index &&
             memcmp(ray_data(old), original, sizeof original) == 0 &&
             memcmp(ray_data(v), original, sizeof original) == 0 &&
             memcmp((int64_t*)ray_data(v) + 6, more, sizeof more) == 0 &&
@@ -2787,7 +2787,7 @@ static bool set_slice_owned(ray_t** owner, int64_t row, const void* elem) {
 }
 
 static bool set_slice_plain(ray_t* v) {
-    return !(v->attrs & (RAY_ATTR_SLICE | RAY_ATTR_SORTED)) && !ray_index_has(v);
+    return !ray_is_view(v) && !(v->attrs & RAY_ATTR_SORTED) && !ray_index_has(v);
 }
 
 /* Use the actual find operator, not a model of sorted/hash lookup. */
@@ -2815,7 +2815,7 @@ static test_result_t test_vec_set_slice_isolation(void) {
         TEST_ASSERT_FALSE(RAY_IS_ERR(parent));
         parent->attrs |= RAY_ATTR_SORTED; /* truthful sorted fixture */
         TEST_ASSERT_FALSE(RAY_IS_ERR(ray_index_attach_hash(&parent)));
-        ray_t* index = parent->index;
+        ray_t* index = ray_vec_index(parent);
         ray_t* keys = ray_vec_from_raw(RAY_I64, probes, 2);
         TEST_ASSERT_NOT_NULL(keys);
         TEST_ASSERT_FALSE(RAY_IS_ERR(keys));
@@ -2843,7 +2843,7 @@ static test_result_t test_vec_set_slice_isolation(void) {
             memcmp(ray_data(outer), raw, sizeof raw) == 0 &&
             memcmp(ray_data(overlap), raw, 2 * sizeof(int64_t)) == 0 &&
             (parent->attrs & RAY_ATTR_SORTED) && ray_index_has(parent) &&
-            parent->index == index;
+            ray_vec_index(parent) == index;
         if (alias) ok = ok && (alias->attrs & RAY_ATTR_SORTED) &&
             memcmp(ray_data(alias), raw + 1, 2 * sizeof(int64_t)) == 0;
         /* Deliberately evaluate actual indexed find even if payload checks
@@ -2966,12 +2966,12 @@ static test_result_t test_vec_set_slice_sym_widths(void) {
         parent->len = 3; /* constructor reserves capacity only */
         parent->sym_domain = domain;
         ray_sym_domain_retain(domain);
-        ray_write_sym(ray_data(parent), 0, 1, RAY_SYM, parent->attrs);
-        ray_write_sym(ray_data(parent), 1, 0, RAY_SYM, parent->attrs);
-        ray_write_sym(ray_data(parent), 2, 3, RAY_SYM, parent->attrs);
+        ray_write_sym(ray_data(parent), 0, 1, RAY_SYM, ray_sym_w(parent));
+        ray_write_sym(ray_data(parent), 1, 0, RAY_SYM, ray_sym_w(parent));
+        ray_write_sym(ray_data(parent), 2, 3, RAY_SYM, ray_sym_w(parent));
         parent->attrs |= RAY_ATTR_HAS_NULLS;
         uint8_t snapshot[24];
-        size_t width = RAY_SYM_ELEM(parent->attrs);
+        size_t width = RAY_SYM_ELEM(ray_sym_w(parent));
         memcpy(snapshot, ray_data(parent), 3 * width);
         ray_t* view = ray_vec_slice(parent, 1, 2);
         TEST_ASSERT_NOT_NULL(view);
@@ -2981,20 +2981,20 @@ static test_result_t test_vec_set_slice_sym_widths(void) {
         /* Source is an aligned SYM slot with the same physical width. */
         bool wrote = set_slice_owned(&view, 0, ray_vec_get(parent, 0));
         bool ok = wrote && set_slice_plain(view) && view->type == RAY_SYM && view->len == 2 &&
-            (view->attrs & RAY_SYM_W_MASK) == widths[c] &&
+            ray_sym_w(view) == widths[c] &&
             ray_sym_vec_domain(view) == domain && (view->attrs & RAY_ATTR_HAS_NULLS) &&
             !ray_vec_is_null(view, 0) && ray_vec_is_null(alias, 0) &&
             memcmp(ray_data(parent), snapshot, 3 * width) == 0 &&
             memcmp(ray_data(alias), snapshot + width, 2 * width) == 0 &&
-            ray_read_sym(ray_data(view), 0, RAY_SYM, view->attrs) == 1 &&
-            ray_read_sym(ray_data(view), 1, RAY_SYM, view->attrs) == 3;
+            ray_read_sym(ray_data(view), 0, RAY_SYM, ray_sym_w(view)) == 1 &&
+            ray_read_sym(ray_data(view), 1, RAY_SYM, ray_sym_w(view)) == 3;
         /* Also insert canonical null into a fresh tail slice. */
         ray_t* tail = ray_vec_slice(parent, 2, 1);
         TEST_ASSERT_NOT_NULL(tail);
         TEST_ASSERT_FALSE(RAY_IS_ERR(tail));
         bool nulled = set_slice_owned(&tail, 0, ray_vec_get(parent, 1));
         ok = ok && nulled && set_slice_plain(tail) && ray_vec_is_null(tail, 0) &&
-            (tail->attrs & RAY_SYM_W_MASK) == widths[c] &&
+            ray_sym_w(tail) == widths[c] &&
             ray_sym_vec_domain(tail) == domain &&
             memcmp(ray_data(parent), snapshot, 3 * width) == 0;
         ray_release(tail);
@@ -3046,7 +3046,7 @@ static test_result_t test_vec_grow_slice_isolation(void) {
         bool ok = attached && !RAY_IS_ERR(attached);
         if (attached && RAY_IS_ERR(attached)) ray_error_free(attached);
         TEST_ASSERT_TRUE(ok);
-        ray_t* index = parent->index;
+        ray_t* index = ray_vec_index(parent);
         uint8_t attrs = parent->attrs;
         ray_t* keys = ray_vec_from_raw(RAY_I64, probes, 2);
         ray_t* outer = ray_vec_slice(parent, 0, 6);
@@ -3067,7 +3067,7 @@ static test_result_t test_vec_grow_slice_isolation(void) {
         ok = ok && wrote && set_slice_plain(view) && grow_slice_values(view, expected, n) &&
             grow_slice_values(parent, raw, 8) && grow_slice_values(outer, raw, 6) &&
             grow_slice_values(overlap, raw + 2, 3) && parent->attrs == attrs &&
-            parent->index == index && ray_index_has(parent);
+            ray_vec_index(parent) == index && ray_index_has(parent);
         if (alias) ok = ok && grow_slice_values(alias, raw + 1, 2) &&
             (alias->attrs & RAY_ATTR_SORTED);
         bool indexed = set_slice_find_keys(parent, keys, 2, NULL_I64);
@@ -3190,8 +3190,8 @@ static test_result_t test_vec_grow_slice_sym_widths(void) {
         ray_sym_domain_retain(domain);
         const uint64_t ids[] = {1, 2, 1, 0};
         for (int i = 0; i < 4; i++)
-            ray_write_sym(ray_data(parent), i, ids[i], RAY_SYM, parent->attrs);
-        size_t width = RAY_SYM_ELEM(parent->attrs);
+            ray_write_sym(ray_data(parent), i, ids[i], RAY_SYM, ray_sym_w(parent));
+        size_t width = RAY_SYM_ELEM(ray_sym_w(parent));
         uint8_t snapshot[32];
         memcpy(snapshot, ray_data(parent), 4 * width);
         ray_t* view = ray_vec_slice(parent, 1, 1);
@@ -3204,13 +3204,13 @@ static test_result_t test_vec_grow_slice_sym_widths(void) {
         int64_t expected[] = {2, null_source ? 0 : 1};
         if (op == 2) { expected[1] = 2; expected[0] = null_source ? 0 : 1; }
         bool ok = wrote && set_slice_plain(view) && view->type == RAY_SYM && view->len == 2 &&
-            (view->attrs & RAY_SYM_W_MASK) == widths[w] && ray_sym_vec_domain(view) == domain &&
-            ray_read_sym(ray_data(view), 0, RAY_SYM, view->attrs) == expected[0] &&
-            ray_read_sym(ray_data(view), 1, RAY_SYM, view->attrs) == expected[1] &&
+            ray_sym_w(view) == widths[w] && ray_sym_vec_domain(view) == domain &&
+            ray_read_sym(ray_data(view), 0, RAY_SYM, ray_sym_w(view)) == expected[0] &&
+            ray_read_sym(ray_data(view), 1, RAY_SYM, ray_sym_w(view)) == expected[1] &&
             (!null_source || ((view->attrs & RAY_ATTR_HAS_NULLS) &&
                 ray_vec_is_null(view, op == 2 ? 0 : 1))) &&
             memcmp(ray_data(parent), snapshot, 4 * width) == 0 &&
-            alias->len == 1 && ray_read_sym(ray_data(alias), 0, RAY_SYM, alias->attrs) == 2;
+            alias->len == 1 && ray_read_sym(ray_data(alias), 0, RAY_SYM, ray_sym_w(alias)) == 2;
         ray_release(alias); ray_release(parent); ray_sym_domain_release(domain);
         /* No external dictionary reference: detached result alone owns it. */
         ray_t* cell = ray_sym_vec_cell(view, op == 2 ? 1 : 0);
@@ -3228,8 +3228,8 @@ static test_result_t test_vec_grow_slice_sym_widths(void) {
 /* `v` (unsliced, no longer sorted) carries a complete hash index over its
  * n rows {1, 2, 9} in some order, found through the index. */
 static bool grow_hash_extended(ray_t* v, int64_t n) {
-    if ((v->attrs & (RAY_ATTR_SLICE | RAY_ATTR_SORTED)) || ray_index_kind(v) != RAY_IDX_HASH ||
-        ray_index_payload(v->index)->built_for_len != n)
+    if (ray_is_view(v) || (v->attrs & RAY_ATTR_SORTED) || ray_index_kind(v) != RAY_IDX_HASH ||
+        ray_index_payload(ray_vec_index(v))->built_for_len != n)
         return false;
     const int64_t* d = (const int64_t*)ray_data(v);
     for (int64_t i = 0; i < n; i++)
@@ -3258,7 +3258,7 @@ static test_result_t test_vec_grow_ordinary_cow_modes(void) {
         if (status && RAY_IS_ERR(status)) ray_error_free(status);
         ray_t* alias = shared ? v : NULL;
         if (alias) ray_retain(alias);
-        uintptr_t old_address = (uintptr_t)v, index_address = (uintptr_t)v->index;
+        uintptr_t old_address = (uintptr_t)v, index_address = (uintptr_t)ray_vec_index(v);
         uint8_t attrs = v->attrs;
         /* len2 fits the original and copied block with one added cell, so a
          * successful shared COW cannot be followed by a second growth failure. */
@@ -3270,7 +3270,7 @@ static test_result_t test_vec_grow_ordinary_cow_modes(void) {
             (op == 2 ? set_slice_plain(v) : grow_hash_extended(v, 3)) && v->rc == 1 &&
             ((uintptr_t)v == old_address) == !shared;
         if (alias) ok = ok && alias->rc == 1 && grow_slice_values(alias, raw, 2) &&
-            alias->attrs == attrs && (uintptr_t)alias->index == index_address;
+            alias->attrs == attrs && (uintptr_t)ray_vec_index(alias) == index_address;
         ray_release(alias); ray_release(v);
         ray_t arena_header = {0};
         arena_header.type = RAY_I64; arena_header.attrs = RAY_ATTR_ARENA;

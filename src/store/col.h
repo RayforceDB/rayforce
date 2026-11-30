@@ -28,73 +28,52 @@
 #include <string.h>
 #include <stdio.h>
 #include "store/colrange.h"
+#include "store/encfmt.h"
 
 struct ray_sym_domain_s;
 
-/* On-disk column format generation, carried in the 32-byte header's `order`
- * byte (offset 17).  The on-disk header IS the in-memory ray_t allocator
- * layout (payload at offset 32); there is NO separate envelope.
+/* On-disk column format major, carried in the low 6 bits of the 64-byte
+ * header's `order` byte (RAY_HDR_ORDER_BYTE, offset 51).  The on-disk header
+ * IS the in-memory ray_t layout (payload at offset 64); there is NO separate
+ * envelope.  `order` is on-disk-free (the runtime value is recomputed on
+ * load), so the major lives there; pointer slots are written zero and rebuilt
+ * on load; rc carries the SYM saved dictionary count / the STR hash mark;
+ * type/attrs/enc/len are live data (enc: a SYM's width, RAY_VENC_CODES*).
  *
- * Placement rationale: of the header bytes, only mmod(16) and order(17) are
- * on-disk-free (written 0 and recomputed on load).  aux(0-15) is RESERVED
- * for postponed on-disk index persistence (min/max zone map) and must not
- * be squatted; rc(20-23) carries the SYM saved dictionary count;
- * type/attrs/len are live data.  So the generation lives in `order`.
+ * A SINGLE byte = MAJOR.  Compatibility is gated by major only: additive
+ * changes stay compatible.  There is NO magic and no load-time re-validation:
+ * files are trusted as written.
  *
- * A SINGLE byte = MAJOR generation.  Compatibility is gated by major only:
- * minor/additive changes stay backward-compatible, so one byte (0-255
- * generations) suffices.  There is NO magic — the type allowlist +
- * len-vs-filesize + SYM rc saved-count already validate file integrity;
- * this byte only gates the format generation.
- *
- * The CURRENT generation is 0, and this is deliberate.  `order` is
- * on-disk-free and was written 0 by every engine that produced today's
- * splayed layout, so declaring the shipped format generation 0 means all
- * existing on-disk data is read as-is — no migration, no orphaned databases.
- * (An earlier build briefly stamped 1, which rejected every pre-existing file
- * with a "version" error: see ray_col_check_format.  Generation 0 reclaims
- * that data.)  Generation 1 is intentionally SKIPPED because those stray
- * order==1 files carry the identical generation-0 layout; the next genuine
- * breaking layout change bumps MAJOR straight to 2, at which point
- * generation-0 files are correctly rejected and must be migrated rather than
- * silently mis-decoded. */
-#define RAY_COL_FORMAT_MAJOR    ((uint8_t)0)
+ * Majors: RAY_COL_FORMAT_MAJOR (4) for plain files and RAY_ENC_GEN (5) for
+ * encoded files, both introduced with the 64-byte header.  Every older file
+ * (32-byte header, majors 0 and 2) is rejected with a "version" error:
+ * databases are regenerated, there is no migration.  ray_col_gen_of reports
+ * the logical generation (0 plain, 2 encoded) users see. */
+/* RAY_COL_FORMAT_MAJOR lives in store/encfmt.h with the other file-format constants. */
 
-/* Stamp the format generation into a 32-byte on-disk header's `order` byte.
- * Does NOT touch aux (reserved for postponed index persistence).  Writes the
- * current generation; the runtime `order` is recomputed on load. */
+/* Stamp the format generation into an on-disk header's `order` byte.
+ * Touches nothing else.  Writes the current major; the runtime `order` is recomputed on load. */
 static inline void ray_col_stamp_format(ray_t* header) {
     header->order = RAY_COL_FORMAT_MAJOR;
 }
 
-/* Accepts the generations this build reads (0 and 2); the pair check that
+/* Accepts the generations this build reads (plain and encoded v4); the pair check that
  * separates them is ray_col_gen_of (store/encfmt.h). */
 static inline ray_err_t ray_col_check_format(const ray_t* header) {
-    return (header->order == RAY_COL_FORMAT_MAJOR || header->order == 2)
+    return (header->order == RAY_COL_FORMAT_MAJOR || header->order == RAY_ENC_GEN)
            ? RAY_OK : RAY_ERR_VERSION;
 }
 
-/* Allowlist of attr bits the save path persists; see the rationale in
- * col.c (loaders mask untrusted disk attrs to this set).  Literal values
- * because this header does not include table/sym.h; col.c asserts them. */
-#define COL_DISK_ATTRS_MASK ((uint8_t)(0x03 /* RAY_SYM_W_MASK */ | \
-                                       0x20 /* RAY_ATTR_SORTED */ | \
+/* Attr bits the writers persist (col.c strips the rest before a header
+ * reaches disk; loaders take it as written).  Literal values because this
+ * header does not include mem/heap.h.  A SYM's width is the header enc. */
+#define COL_DISK_ATTRS_MASK ((uint8_t)(0x20 /* RAY_ATTR_SORTED */ | \
                                        0x40 /* RAY_ATTR_HAS_NULLS */))
 
-/* STR column files: a writer that stored every pooled descriptor's content
- * hash (ray_str_t.hash32) says so by putting this value in the header's
- * `rc` field, which is otherwise 0 on disk for STR (RAY_SYM uses it for
- * the saved dictionary count).  A reader that sees the mark takes the
- * descriptors as written; without it (files from before the hash cache,
- * whose final four descriptor bytes are padding) the loaders recompute the
- * hashes and repair them in the private mapping.  Mapping a marked file
- * therefore costs no pass over the pool and leaves the descriptor pages
- * shared with the page cache. */
-#define RAY_COL_STR_HASHED      ((uint32_t)0x48534148)  /* "HASH" */
-
-static inline void ray_col_stamp_str_hashed(ray_t* header) {
-    header->rc = RAY_COL_STR_HASHED;
-}
+/* STR column files: every writer stores each pooled descriptor's content
+ * hash (ray_str_t.hash32), and the loaders take the descriptors as written,
+ * so mapping a column reads no string bytes and dirties no descriptor page.
+ * A zero hash32 is the lazy state every consumer computes from. */
 
 /* Column file I/O.
  *
@@ -108,6 +87,17 @@ static inline void ray_col_stamp_str_hashed(ray_t* header) {
  * loads attach that symfile's domain (sym-domain architecture spec). */
 ray_err_t ray_col_save(ray_t* vec, const char* path);
 ray_err_t ray_col_save_bulk(ray_t* vec, const char* path);
+/* What a save writes a fixed-width column as (the file is the 64-byte
+ * header then the payload in the header's encoding):
+ *   KEEP    an encoded column (Bits / Range / Const / Packed) as itself, a
+ *           plain one as rows (ray_col_save / _bulk);
+ *   ENCODE  as KEEP, and a plain one in the narrowest encoding its rows
+ *           admit: BOOL as Bits, one value as Const, an integer sequence as
+ *           Range, integers whose bounds fit a narrower lane as Packed
+ *           (splayed and parted column files by default);
+ *   ROWS    every column as plain rows (the save option `encode: false`). */
+enum { RAY_COL_LAYOUT_KEEP = 0, RAY_COL_LAYOUT_ENCODE = 1, RAY_COL_LAYOUT_ROWS = 2 };
+ray_err_t ray_col_save_layout(ray_t* vec, const char* path, bool durable, uint8_t layout);
 /* Write `vec` in the given generation (0 or 2).  ray_col_save / _bulk stay
  * generation 0 only.  A column generation 2 cannot hold is written as 0. */
 ray_err_t ray_col_save_gen(ray_t* vec, const char* path, uint8_t gen);
@@ -140,6 +130,7 @@ typedef struct {
                                            * save's index: true; ray_encw_finish otherwise leaves
                                            * out one larger than generation 0's) */
     bool          durable;
+    uint8_t       layout;                 /* generation 0: RAY_COL_LAYOUT_* (0 = KEEP) */
 } ray_col_write_t;
 ray_err_t ray_col_save_ctx(ray_col_write_t* w, const char* path);
 void      ray_col_test_fail_alloc(int64_t nth);   /* test hook; 0 disarms */
@@ -156,7 +147,7 @@ void      ray_col_test_no_dict(bool on);
  * .write.lock.  `dest_cur` is the destination's current published
  * generation directory, NULL or "" when it holds no published table.
  * ON: 2 for every file generation 2 can hold; OFF: 0; ABSENT: 2 when the
- * source is a RAY_ENCCOL or the destination's current generation stores the
+ * source is a Stored vector or the destination's current generation stores the
  * file `name` as generation 2, else 0.  Linked, nested and list columns
  * are always 0; an indexed column is generation 2 with its index region
  * (a SYM column's HASH or PART rebuilt over the target ids). */
@@ -220,6 +211,20 @@ ray_err_t ray_col_save_sym_encoded_n(ray_t* vec, const char* path,
 ray_err_t ray_col_save_sym_encoded(ray_t* vec, const char* path,
                                    struct ray_sym_domain_s* target,
                                    bool durable);
+/* The one writer behind ray_col_save_sym_encoded(_n) and
+ * ray_col_save_sym_layout: `layout` a RAY_COL_LAYOUT_*, `count` the stamped
+ * domain count (0: the domain's count now). */
+ray_err_t ray_col_save_sym_layout_n(ray_t* vec, const char* path,
+                                    struct ray_sym_domain_s* target,
+                                    bool durable, uint8_t layout, int64_t count);
+/* The same with a layout (RAY_COL_LAYOUT_*): ENCODE writes one symbol as a
+ * Const (its position in opA) and fewer distinct symbols than the domain
+ * width's codes hold as a Dict (codes, then the positions sorted by string,
+ * vec/vdict.h); KEEP does so for a Const / Dict vector; ROWS (and a column
+ * carrying an index, whose keys are positions) writes the positions. */
+ray_err_t ray_col_save_sym_layout(ray_t* vec, const char* path,
+                                  struct ray_sym_domain_s* target,
+                                  bool durable, uint8_t layout);
 
 /* Domain-attaching loaders for splayed/parted tables.  `dom` is the
  * table's symfile domain; RAY_SYM columns attach it (retained per
@@ -239,6 +244,11 @@ ray_t*    ray_col_mmap_splayed_dom(const char* path, struct ray_sym_domain_s* do
  * column, skipping a column found resident: each page once and runs of
  * adjacent pages as one range, whatever order the rows come in (the whole
  * column for n >= its length). */
+/* ray_col_rows_mem: the memory a mapped fixed-width column's rows are read
+ * from and the bytes per row (a plain column's payload, a Packed one's
+ * lanes); false for anything else (not mapped, Bits, Range / Const, strings).
+ * Never decodes. */
+bool      ray_col_rows_mem(ray_t* col, const uint8_t** base, size_t* esz);
 bool      ray_col_cold(ray_t* col);
 void      ray_col_want_row(ray_t* col, int64_t row);
 void      ray_col_want_rows(ray_t* col, const int64_t* idx, int64_t n);
@@ -284,7 +294,7 @@ ray_err_t ray_col_append_index(const char* path, const void* ix,
  * `trace` is a ray_hash_trace_t* (NULL: none), void as `ix` above. */
 ray_err_t ray_col_build_hash_index(const char* path, ray_t* col, void* trace);
 
-/* Seek f to its end, pad to 32 bytes and write ix's inline region there;
+/* Seek f to its end, pad to 32-byte alignment and write ix's inline region there;
  * flushes. Does not touch the header. The caller stamps the marker with
  * ray_col_stamp_index or rolls the file back on error. */
 ray_err_t ray_col_write_index_region(FILE* f, const void* ix_v, int64_t* payload_end_out);
@@ -297,7 +307,7 @@ ray_err_t ray_col_write_dict_region(FILE* f, void* acc, int64_t len, int64_t* pa
 /* Flush f and cut it to `len` bytes: undoes a partial index region. */
 bool ray_col_truncate(FILE* f, int64_t len);
 
-/* Put the "index present" marker into a 32-byte header image. */
+/* Put the "index present" marker into a header image. */
 void      ray_col_stamp_index(ray_t* hdr);
 
 

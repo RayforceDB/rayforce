@@ -1,0 +1,24 @@
+;; esum.rfl — the exact sum stat (vec/esum.h): producers that write every
+;; row of an integer Packed / Dict / Runs / Delta record the sum of the
+;; non-null rows when it fits; sum and avg answer from it.  The answers
+;; are the plain kernels' either way.
+(.sys.exec "rm -rf /tmp/rfl_esum_*")
+(set P (fn [v] (.sys.encode v 'plain)))
+(set I (fn [n] (P (til n))))
+(set N 20000)
+(set T (table [p d r l n big] (list (P (+ 1000 (% (* (I N) 7919) 30000))) (P (* 100 (+ 1 (% (I N) 37)))) (P (div (I N) 1000)) (P (* 1000 (+ 1000000 (* (I N) (% (I N) 3))))) (P (at [5 0N 9] (% (I N) 3))) (P (+ 4611686018427387000 (% (I N) 5))))))
+(.db.splayed.set "/tmp/rfl_esum_s/t/" T {compress: false})
+(set L (.db.splayed.get "/tmp/rfl_esum_s/t/"))
+(map (fn [c] (.sys.enc (at L c))) (key L)) -- ['packed 'dict 'runs 'delta 'packed 'packed]
+(map (fn [c] (sum (at L c))) (key L)) -- (map (fn [c] (sum (at T c))) (key T))
+(map (fn [c] (avg (at L c))) (key L)) -- (map (fn [c] (avg (at T c))) (key T))
+;; the stat persists in the file: Packed opA (bytes 16-23) holds it
+(.sys.exec "cd /tmp/rfl_esum_s/t && [ \"$(xxd -s 16 -l 8 -e -g 8 p | awk '{print $2}')\" != 0000000000000000 ]") -- 0
+;; no row read: the decode counters stay still, and the overflowing sum
+;; (big: past 2^63) is not recorded, the rows summed as the plain kernel does
+(set D (fn [] (sum (value (.sys.decodes)))))
+(set d0 (D))
+(sum (at L 'p)) -- (sum (at T 'p))
+(sum (at L 'big)) -- (sum (at T 'big))
+(- (D) d0) -- 0
+(.sys.exec "rm -rf /tmp/rfl_esum_*")

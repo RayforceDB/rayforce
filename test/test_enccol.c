@@ -46,7 +46,10 @@
 #include "ops/colgather.h"     /* ray_col_gather_span */
 #include "ops/cdfuse.h"        /* ray_cd_bounded, ray_cd_bounded_all */
 #include "core/platform.h"
-#include "core/pool.h"
+#include "core/pool.h"         /* ray_pool_dispatch_n */
+#include "store/serde.h"       /* ray_ser */
+#include "mem/cow.h"           /* ray_cow */
+#include "vec/vec.h"           /* ray_vec_set_null_checked */
 #include <math.h>
 #include <fcntl.h>
 #include <unistd.h>
@@ -91,7 +94,7 @@ static test_result_t test_open_returns_enccol(void) {
     TEST_ASSERT_EQ_I(save_i32_rows(ray_test_tmp(ENCCOL_TMP "/a"), 70000), RAY_OK);
     ray_t* c = ray_col_mmap(ray_test_tmp(ENCCOL_TMP "/a"));
     TEST_ASSERT_TRUE(c && !RAY_IS_ERR(c));
-    TEST_ASSERT_EQ_I(c->type, RAY_ENCCOL);
+    TEST_ASSERT_TRUE(ray_is_stored(c));
     TEST_ASSERT_EQ_I(c->len, 70000);
     TEST_ASSERT_EQ_I(c->attrs, 0);
     ray_enccol_t* e = ray_enccol_of(c);
@@ -116,7 +119,7 @@ static test_result_t test_load_version(void) {
     const char* p = ray_test_tmp(ENCCOL_TMP "/r");
     uint8_t two = 2;
     TEST_ASSERT_EQ_I(save_i32_rows(p, 3000), RAY_OK);
-    patch(p, 32 + 4, &two, 1);
+    patch(p, RAY_ENC_HDR_OFF + 4, &two, 1);
     TEST_ASSERT_NULL(mmap_expect_err(p, "version"));
     PASS();
 }
@@ -178,7 +181,7 @@ static test_result_t test_no_mapping_leak(void) {
     ray_release(c);
     {
         TEST_ASSERT_EQ_I(save_i32_rows(p, 3000), RAY_OK);
-        patch(p, 32 + 4, &two, 1);                         /* version */
+        patch(p, RAY_ENC_HDR_OFF + 4, &two, 1);                         /* version */
         ray_t* r = ray_col_mmap(p);
         TEST_ASSERT_TRUE(r && RAY_IS_ERR(r));
         ray_error_free(r);
@@ -204,7 +207,7 @@ static test_result_t test_truncated_fails_whole(void) {
     TEST_ASSERT_TRUE(ray_enccol_of(c)->vdict_off != 0);      /* side data: the last section */
     long full = (long)ray_enccol_of(c)->size;
     ray_release(c);
-    const long cuts[] = { 40, (long)RAY_ENC_DIR_OFF + 4, full / 2, full - 8, full - 1 };
+    const long cuts[] = { (long)RAY_ENC_HDR_OFF + 8, (long)RAY_ENC_DIR_OFF + 4, full / 2, full - 8, full - 1 };
     ray_mem_stats_t m0, m1; ray_mem_stats(&m0);
     for (size_t k = 0; k < sizeof cuts / sizeof cuts[0]; k++) {
         v = ray_vec_from_raw(RAY_I64, d, RAY_ENC_VEC);
@@ -237,8 +240,8 @@ static test_result_t test_truncated_fails_whole(void) {
  * discriminator recognises "XENC" bytewise, so on any host a generation-2 file reaches ray_enccol_open
  * instead of being rejected as corrupt before the gate. */
 static test_result_t test_be_gate_logic(void) {
-    uint8_t h[32] = {0};
-    memcpy(h, "XENC", 4); h[17] = RAY_ENC_GEN;
+    uint8_t h[RAY_HDR_SIZE] = {0};
+    memcpy(h, "XENC", 4); h[RAY_HDR_ORDER_BYTE] = RAY_ENC_GEN;
     TEST_ASSERT_EQ_I(ray_col_gen_of(h), 2);
     memcpy(h, "CNEX", 4);                       /* byte-reversed marker is not XENC */
     TEST_ASSERT_EQ_I(ray_col_gen_of(h), RAY_ENC_GEN_CORRUPT);
@@ -248,7 +251,7 @@ static test_result_t test_be_gate_logic(void) {
 /* ---- fix round 1 ---- */
 
 #define LEN_OFF  ((long)offsetof(ray_t, len))
-#define MMOD_OFF ((long)offsetof(ray_t, mmod))
+#define MMOD_OFF ((long)RAY_HDR_ORDER_BYTE)  /* order:6 | mmod:2 share a byte */
 #define RC_OFF   ((long)offsetof(ray_t, rc))
 
 /* Real writer output with a VALUE_DICT side entry loads. */
@@ -399,7 +402,7 @@ static ray_t* make_col(int8_t type, int64_t n, int s) {
     }
     ray_t* v = type == RAY_SYM ? ray_sym_vec_new(g_symw, n) : ray_vec_new(type, n);
     v->len = n;
-    uint8_t esz = ray_sym_elem_size(type, v->attrs);
+    uint8_t esz = ray_sym_elem_size(type, ray_sym_w(v));
     uint8_t* d = ray_data(v);
     for (int64_t i = 0; i < n; i++) {
         uint64_t x = s == 0 ? rng() : s == 1 ? rng() % 64 : s == 2 ? (uint64_t)(i / 300) * 7919 : 12345;
@@ -415,7 +418,7 @@ static ray_t* make_col(int8_t type, int64_t n, int s) {
         case RAY_F32:  { float y = null ? NULL_F32 : (float)(int64_t)(x % 100000) / 8.0f; memcpy(d + i * 4, &y, 4); break; }
         case RAY_F64:  { double y = null ? NULL_F64 : (double)(int64_t)(x % 1000000) / 16.0; memcpy(d + i * 8, &y, 8); break; }
         case RAY_GUID: { memset(d + i * 16, 0, 16); if (!null) { memcpy(d + i * 16, &x, 8); d[i * 16 + 15] = 1; } break; }
-        case RAY_SYM:  ray_write_sym(d, i, null ? 0 : 1 + x % 200, RAY_SYM, v->attrs); break;
+        case RAY_SYM:  ray_write_sym(d, i, null ? 0 : 1 + x % 200, RAY_SYM, ray_sym_w(v)); break;
         }
         (void)esz;
     }
@@ -552,7 +555,7 @@ static test_result_t test_dict_once_concurrent(void) {
     ray_release(v);
     ray_t* c = ray_col_mmap(ray_test_tmp(ENCCOL_TMP "/dc"));
     ray_enccol_t* e = ray_enccol_of(c);
-    ray_enc_desc_t d0; memcpy(&d0, e->base + 160, 48);
+    ray_enc_desc_t d0; memcpy(&d0, e->base + RAY_ENC_DIR_OFF + 64, 48);
     TEST_ASSERT_EQ_I(d0.encoding, RAY_ENC_DICT);
     ray_enccol_test_fail_alloc(1);                   /* the validation's allocation */
     _Alignas(8) uint8_t out[RAY_ENC_VEC * 8];
@@ -935,7 +938,7 @@ static test_result_t test_raw_int_view(void) {
         const int64_t n = cs[ci].n;
         ray_t* v = type == RAY_SYM ? ray_sym_vec_new(cs[ci].attrs, n) : ray_vec_new(type, n);
         v->len = n;
-        const uint8_t esz = ray_sym_elem_size(type, v->attrs);
+        const uint8_t esz = ray_sym_elem_size(type, ray_sym_w(v));
         uint8_t* d = ray_data(v);
         for (int64_t i = 0; i < n; i++) {
             uint64_t x = rng();
@@ -1637,10 +1640,10 @@ static test_result_t check_equivalence(ray_t* v) {
             if (!ray_str_is_inline(&y[i])) TEST_ASSERT_FMT(y[i].hash32 == x[i].hash32, "hash32 row %lld", (long long)i);
         }
     } else {
-        TEST_ASSERT_TRUE(memcmp(ray_data(a), ray_data(b), (size_t)a->len * ray_sym_elem_size(a->type, a->attrs)) == 0);
+        TEST_ASSERT_TRUE(memcmp(ray_data(a), ray_data(b), (size_t)a->len * ray_sym_elem_size(a->type, ray_sym_w(a))) == 0);
     }
     if (a->type == RAY_SYM) {
-        TEST_ASSERT_EQ_I(b->attrs & RAY_SYM_W_MASK, a->attrs & RAY_SYM_W_MASK);   /* width class */
+        TEST_ASSERT_EQ_I(ray_sym_w(b), ray_sym_w(a));   /* width class */
         TEST_ASSERT_EQ_PTR(ray_sym_vec_domain(b), ray_sym_vec_domain(a));        /* domain */
     }
     TEST_ASSERT_EQ_PTR(ray_enccol_materialize(c), b);       /* cached */
@@ -1954,8 +1957,8 @@ static test_result_t test_synth_zone(void) {
         ray_t* m = save_and_materialize(v, ray_test_tmp(ENCCOL_TMP "/z"), &keep);
         TEST_ASSERT_TRUE(m && !RAY_IS_ERR(m));
         TEST_ASSERT_EQ_I(ray_index_kind(m), RAY_IDX_ZONE);
-        ray_index_t* a = ray_index_payload(v->index);
-        ray_index_t* b = ray_index_payload(m->index);
+        ray_index_t* a = ray_index_payload(ray_vec_index(v));
+        ray_index_t* b = ray_index_payload(ray_vec_index(m));
         if (types[t] == RAY_F64) {
             TEST_ASSERT_TRUE(memcmp(&b->u.zone.min_f, &a->u.zone.min_f, 8) == 0);   /* bit-equal: the sign of a tie */
             TEST_ASSERT_TRUE(memcmp(&b->u.zone.max_f, &a->u.zone.max_f, 8) == 0);
@@ -2007,7 +2010,7 @@ static test_result_t test_synth_chunk_zone(void) {
         TEST_ASSERT_EQ_I(ray_index_kind(m), RAY_IDX_CHUNK_ZONE);
         ray_t* ref = ray_index_chunk_zone_compute(m, 16);         /* builder on the decoded data */
         TEST_ASSERT_TRUE(ref && !RAY_IS_ERR(ref));
-        test_result_t r = chunk_zone_equal(m->index, ref, ray_encw_type_summable(types[t]));
+        test_result_t r = chunk_zone_equal(ray_vec_index(m), ref, ray_encw_type_summable(types[t]));
         if (r.status != TEST_PASS) return r;
         ray_release(ref); ray_release(keep); ray_release(v);
     }
@@ -2029,7 +2032,7 @@ static test_result_t test_unique_flag(void) {
     TEST_ASSERT_EQ_I(e->hdr.index_kind, 0);
     TEST_ASSERT_TRUE(ray_index_has(m));
     TEST_ASSERT_EQ_I(ray_index_kind(m), RAY_IDX_NONE);
-    TEST_ASSERT_TRUE(ray_index_payload(m->index)->markers & RAY_MARK_UNIQUE);
+    TEST_ASSERT_TRUE(ray_index_payload(ray_vec_index(m))->markers & RAY_MARK_UNIQUE);
     ray_release(keep); ray_release(v);
     PASS();
 }
@@ -2063,7 +2066,7 @@ static test_result_t test_synth_matches_gen0(void) {
         null_rows(v, 65536, 2 * 65536);
         ray_t* z = k ? ray_index_attach_chunk_zone(&v, 16) : ray_index_attach_zone(&v);
         TEST_ASSERT_TRUE(z && !RAY_IS_ERR(z)); v = z;
-        ray_index_payload(v->index)->markers |= RAY_MARK_UNIQUE;
+        ray_index_payload(ray_vec_index(v))->markers |= RAY_MARK_UNIQUE;
         TEST_ASSERT_EQ_I(ray_col_save_gen(v, ray_test_tmp(ENCCOL_TMP "/g0"), 0), RAY_OK);
         TEST_ASSERT_EQ_I(ray_col_save_gen(v, ray_test_tmp(ENCCOL_TMP "/g2"), 2), RAY_OK);
         ray_t* a = ray_col_mmap(ray_test_tmp(ENCCOL_TMP "/g0"));
@@ -2071,8 +2074,8 @@ static test_result_t test_synth_matches_gen0(void) {
         TEST_ASSERT_TRUE(a && !RAY_IS_ERR(a) && b && !RAY_IS_ERR(b));
         TEST_ASSERT_EQ_I(ray_index_kind(b), ray_index_kind(a));
         TEST_ASSERT_EQ_I(ray_index_kind(b), k ? RAY_IDX_CHUNK_ZONE : RAY_IDX_ZONE);
-        ray_index_t* ia = ray_index_payload(a->index);
-        ray_index_t* ib = ray_index_payload(b->index);
+        ray_index_t* ia = ray_index_payload(ray_vec_index(a));
+        ray_index_t* ib = ray_index_payload(ray_vec_index(b));
         TEST_ASSERT_EQ_I(ib->markers & RAY_MARK_UNIQUE, ia->markers & RAY_MARK_UNIQUE);   /* MMAP is residency */
         TEST_ASSERT_EQ_I(ib->built_for_len, ia->built_for_len);
         if (k) {
@@ -2135,7 +2138,7 @@ static test_result_t test_table_core_enccol(void) {
     ray_t* ca = ray_col_mmap(ray_test_tmp(ENCCOL_TMP "/t/a"));
     ray_t* cb = ray_col_mmap(ray_test_tmp(ENCCOL_TMP "/t/b"));
     TEST_ASSERT_FMT(ca && !RAY_IS_ERR(ca) && cb && !RAY_IS_ERR(cb), "mmap");
-    TEST_ASSERT_EQ_I(ca->type, RAY_ENCCOL);
+    TEST_ASSERT_TRUE(ray_is_stored(ca));
     TEST_ASSERT_EQ_I(ray_table_col_nrows(ca), 70000);
     ray_t* s = ray_table_new(2);
     s = ray_table_add_col(s, ray_sym_intern("a", 1), ca);
@@ -2231,7 +2234,7 @@ static test_result_t test_parted_mixed_load(void) {
     TEST_ASSERT_EQ_I(m.n_segs, 3);
     TEST_ASSERT_TRUE(m.enc != NULL);
     ray_t* enc = m.enc;
-    TEST_ASSERT_EQ_I(ray_enccol_seg(enc, 0)->type, RAY_ENCCOL);
+    TEST_ASSERT_TRUE(ray_is_stored(ray_enccol_seg(enc, 0)));
     TEST_ASSERT_EQ_I(ray_enccol_seg(enc, 1)->type, RAY_I64);
     ray_enc_counters_t k; ray_enc_counters_get(&k);
     TEST_ASSERT_EQ_U(k.materialized, 0);
@@ -2338,8 +2341,8 @@ static test_result_t test_cache_trim_at_boundary(void) {
     ray_t *sa = NULL, *sb = NULL;
     ray_t* a = trim_col(ENCCOL_TMP "/ta", n, 7919, &sa);
     ray_t* b = trim_col(ENCCOL_TMP "/tb", n, 104729, &sb);
-    TEST_ASSERT_TRUE(a && !RAY_IS_ERR(a) && a->type == RAY_ENCCOL);
-    TEST_ASSERT_TRUE(b && !RAY_IS_ERR(b) && b->type == RAY_ENCCOL);
+    TEST_ASSERT_TRUE(a && !RAY_IS_ERR(a) && ray_is_stored(a));
+    TEST_ASSERT_TRUE(b && !RAY_IS_ERR(b) && ray_is_stored(b));
     trim_with(1);                                   /* nothing kept from before */
     TEST_ASSERT_EQ_I(ray_enccol_cache_bytes(), 0);
 
@@ -2391,7 +2394,7 @@ static test_result_t test_cache_trim_at_boundary(void) {
 /* A STR decode is kept with its pool: the cache counts both, the keep
  * decision takes both, and a budget that holds the slots alone drops it. */
 static test_result_t cache_trim_str_pool_body(ray_t* v, ray_t* c, int64_t n) {
-    TEST_ASSERT_TRUE(c && !RAY_IS_ERR(c) && c->type == RAY_ENCCOL);
+    TEST_ASSERT_TRUE(c && !RAY_IS_ERR(c) && ray_is_stored(c));
     trim_with(1);
     TEST_ASSERT_EQ_I(ray_enccol_cache_bytes(), 0);
     ray_t* m = ray_enccol_materialize(c);
@@ -2454,9 +2457,9 @@ static test_result_t cache_trim_parted_body(ray_t* t, ray_t* copy, int64_t n) {
     ray_t* enc = ray_table_get_col_enc(t, a);
     TEST_ASSERT_TRUE(enc && ray_enccol_is_parted(enc));
     ray_t* s0 = ray_enccol_seg(enc, 0); ray_t* s2 = ray_enccol_seg(enc, 2);
-    TEST_ASSERT_TRUE(s0 && s0->type == RAY_ENCCOL && s2 && s2->type == RAY_ENCCOL);
+    TEST_ASSERT_TRUE(s0 && ray_is_stored(s0) && s2 && ray_is_stored(s2));
     TEST_ASSERT_EQ_I(ray_enccol_seg(enc, 1)->type, RAY_I64);
-    const int64_t seg = n * 8 + 32;                  /* one segment's decode */
+    const int64_t seg = n * 8 + RAY_HDR_SIZE;        /* one segment's decode */
     ray_enccol_test_kept_limit(3 * n * 8);           /* the three segments, the plain one as it is */
     TEST_ASSERT_TRUE(ray_enccol_decode_kept(enc));
     ray_enccol_test_kept_limit(3 * n * 8 - 1);
@@ -2559,7 +2562,7 @@ static test_result_t test_decode_kept_budget(void) {
     TEST_ASSERT_EQ_I(ray_col_save_gen(v, ray_test_tmp(ENCCOL_TMP "/kb"), 2), RAY_OK);
     ray_release(v);
     ray_t* c = ray_col_mmap(ray_test_tmp(ENCCOL_TMP "/kb"));
-    TEST_ASSERT_TRUE(c && !RAY_IS_ERR(c) && c->type == RAY_ENCCOL);
+    TEST_ASSERT_TRUE(c && !RAY_IS_ERR(c) && ray_is_stored(c));
     int64_t prev = ray_heap_anon_watermark();
     ray_heap_set_anon_watermark(4 * 560000);          /* a quarter holds it exactly */
     TEST_ASSERT_TRUE(ray_enccol_decode_kept(c));
@@ -2622,7 +2625,7 @@ static test_result_t test_gather_span_bounded_read_window(void) {
         src_v[k] = make_col(C[k].t, n, C[k].s);
         TEST_ASSERT_EQ_I(ray_col_save_gen(src_v[k], ray_test_tmp(p), 2), RAY_OK);
         enc[k] = ray_col_mmap(ray_test_tmp(p));
-        TEST_ASSERT_TRUE(enc[k] && !RAY_IS_ERR(enc[k]) && enc[k]->type == RAY_ENCCOL);
+        TEST_ASSERT_TRUE(enc[k] && !RAY_IS_ERR(enc[k]) && ray_is_stored(enc[k]));
     }
     for (int k = 0; k < 5; k++) {
         ray_t* v = src_v[k];
@@ -2645,7 +2648,7 @@ static test_result_t test_gather_span_bounded_read_window(void) {
                     const char* b = ray_str_vec_get(v, lo + i, &lb);
                     TEST_ASSERT_TRUE(la == lb && (la == 0 || memcmp(a, b, la) == 0));
                 } else {
-                    uint8_t esz = ray_sym_elem_size(v->type, v->attrs);
+                    uint8_t esz = ray_sym_elem_size(v->type, ray_sym_w(v));
                     TEST_ASSERT_FMT(memcmp((char*)ray_data(out) + i * esz, (char*)ray_data(v) + (lo + i) * esz, esz) == 0,
                                     "type %d row %lld", C[k].t, (long long)(lo + i));
                 }
@@ -2695,7 +2698,247 @@ static test_result_t test_gather_span_bounded_read_window(void) {
     PASS();
 }
 
+
+/* ---- The Stored encoding: ray_data on a compressed column ----
+ *
+ * A compressed column is a vector of its logical type in the Stored
+ * encoding.  ray_data decodes it once and pins the decode in the sidecar:
+ * the pointer is stable across calls and across the statement-boundary
+ * trim, header copies share it, and the decode is the column's own cached
+ * one (no second decode). */
+static test_result_t test_stored_data_pinned(void) {
+    const int64_t n = 70000;
+    ray_t* src = NULL;
+    ray_t* c = trim_col(ENCCOL_TMP "/sp", n, 7919, &src);
+    TEST_ASSERT_TRUE(c && !RAY_IS_ERR(c) && ray_is_stored(c));
+    TEST_ASSERT_EQ_I(c->type, RAY_I64);
+    TEST_ASSERT_EQ_I(c->len, n);
+    TEST_ASSERT_TRUE(ray_is_vec(c));
+    TEST_ASSERT_NULL(c->side);
+    trim_with(1);
+    ray_enc_counters_reset();
+    void* p1 = ray_data(c);
+    TEST_ASSERT_NOT_NULL(p1);
+    TEST_ASSERT_TRUE(memcmp(p1, ray_data(src), (size_t)n * 8) == 0);
+    TEST_ASSERT_EQ_PTR(ray_data(c), p1);
+    ray_t* pin = ray_stored_pinned(c);
+    TEST_ASSERT_NOT_NULL(pin);
+    TEST_ASSERT_EQ_PTR((void*)pin->data, p1);
+    TEST_ASSERT_EQ_PTR(ray_enccol_decoded_peek(c), pin);    /* the cached decode: one decode */
+    ray_enc_counters_t k; ray_enc_counters_get(&k);
+    TEST_ASSERT_EQ_U(k.materialized, 1);
+    TEST_ASSERT_EQ_I(ray_enccol_cache_bytes(), 0);          /* pinned: nothing the trim can drop */
+    trim_with(1);
+    TEST_ASSERT_EQ_PTR(ray_enccol_decoded_peek(c), pin);
+    TEST_ASSERT_EQ_PTR(ray_data(c), p1);
+    TEST_ASSERT_TRUE(memcmp(ray_data(c), ray_data(src), (size_t)n * 8) == 0);
+    ray_t* m = ray_enccol_materialize(c);                    /* an aware read meets the same decode */
+    TEST_ASSERT_EQ_PTR(m, pin);
+    ray_enc_counters_get(&k);
+    TEST_ASSERT_EQ_U(k.materialized, 1);
+    ray_t* cp = ray_alloc_copy(c);                           /* a header copy shares the pin */
+    TEST_ASSERT_TRUE(cp && !RAY_IS_ERR(cp) && ray_is_stored(cp));
+    ray_release(c);
+    TEST_ASSERT_EQ_PTR(ray_data(cp), p1);
+    ray_release(cp);
+    ray_release(src);
+
+    /* nothing to decode: the empty payload, no sidecar */
+    ray_t* z = ray_vec_new(RAY_I64, 0);
+    TEST_ASSERT_EQ_I(ray_col_save_gen(z, ray_test_tmp(ENCCOL_TMP "/sz"), 2), RAY_OK);
+    ray_release(z);
+    ray_t* cz = ray_col_mmap(ray_test_tmp(ENCCOL_TMP "/sz"));
+    TEST_ASSERT_TRUE(cz && !RAY_IS_ERR(cz));
+    if (ray_is_stored(cz)) {
+        TEST_ASSERT_EQ_I(cz->len, 0);
+        TEST_ASSERT_EQ_PTR(ray_data(cz), (void*)cz->data);
+        TEST_ASSERT_NULL(cz->side);
+    }
+    ray_release(cz);
+    PASS();
+}
+
+/* The first ray_data from many pool workers at once publishes one sidecar
+ * and one decode: every worker sees the same pointer, one decode ran. */
+typedef struct { ray_t* c; void* p[256]; } stored_race_t;
+static void stored_race_task(void* ctx, uint32_t wid, int64_t start, int64_t end) {
+    (void)wid;
+    stored_race_t* x = ctx;
+    for (int64_t i = start; i < end; i++) x->p[i] = ray_data(x->c);
+}
+static test_result_t test_stored_data_concurrent(void) {
+    const int64_t n = 140000;
+    ray_t* src = NULL;
+    for (int round = 0; round < 4; round++) {
+        ray_t* c = trim_col(ENCCOL_TMP "/sr", n, 104729 + round, &src);
+        TEST_ASSERT_TRUE(c && !RAY_IS_ERR(c) && ray_is_stored(c));
+        ray_enc_counters_reset();
+        stored_race_t x;
+        memset(&x, 0, sizeof x);
+        x.c = c;
+        ray_pool_t* pool = ray_pool_get();
+        TEST_ASSERT_NOT_NULL(pool);
+        ray_pool_dispatch_n(pool, stored_race_task, &x, 256);
+        ray_t* pin = ray_stored_pinned(c);
+        TEST_ASSERT_NOT_NULL(pin);
+        for (int i = 0; i < 256; i++) TEST_ASSERT_EQ_PTR(x.p[i], (void*)pin->data);
+        TEST_ASSERT_EQ_PTR(ray_enccol_decoded_peek(c), pin);
+        ray_enc_counters_t k; ray_enc_counters_get(&k);
+        TEST_ASSERT_EQ_U(k.materialized, 1);
+        TEST_ASSERT_TRUE(memcmp(pin->data, ray_data(src), (size_t)n * 8) == 0);
+        ray_release(c);
+        ray_release(src);
+    }
+    PASS();
+}
+
+/* An attached index and the pinned decode share the sidecar; both go with
+ * the last header copy, leaving nothing allocated behind. */
+static test_result_t test_stored_side_lifetime(void) {
+    const int64_t n = 70000;
+    ray_t* src = NULL;
+    ray_t* probe = trim_col(ENCCOL_TMP "/sl", n, 7919, &src);   /* the file, written outside the trace */
+    TEST_ASSERT_TRUE(probe && !RAY_IS_ERR(probe));
+    ray_release(probe);
+    ray_t* zone = ray_index_chunk_zone_compute(src, 8);
+    TEST_ASSERT_TRUE(zone && !RAY_IS_ERR(zone));
+    ray_release(src);
+    ray_release(zone);
+    trim_with(1);
+    TEST_ASSERT_TRUE(ray_mem_trace_begin());
+    ray_t* c = ray_col_mmap(ray_test_tmp(ENCCOL_TMP "/sl"));
+    TEST_ASSERT_TRUE(c && !RAY_IS_ERR(c) && ray_is_stored(c));
+    ray_t* m = ray_enccol_materialize(c);                   /* a plain twin for the index */
+    TEST_ASSERT_TRUE(m && !RAY_IS_ERR(m));
+    ray_t* ix = ray_index_chunk_zone_compute(m, 8);
+    TEST_ASSERT_TRUE(ix && !RAY_IS_ERR(ix));
+    TEST_ASSERT_TRUE(ray_vec_index_set(c, ix));             /* the sidecar holds the index */
+    ray_t* side = c->side;
+    TEST_ASSERT_NOT_NULL(side);
+    void* p = ray_data(c);                                  /* pinned into the same sidecar */
+    TEST_ASSERT_EQ_PTR(c->side, side);
+    TEST_ASSERT_EQ_PTR(side->sc_index, ix);
+    TEST_ASSERT_EQ_PTR((void*)side->sc_decoded->data, p);
+    TEST_ASSERT_EQ_PTR(ray_vec_index(c), ix);
+    ray_t* cp = ray_alloc_copy(c);
+    TEST_ASSERT_TRUE(cp && !RAY_IS_ERR(cp));
+    TEST_ASSERT_EQ_PTR(cp->side, side);
+    ray_release(c);
+    TEST_ASSERT_EQ_PTR(ray_data(cp), p);                    /* the copy keeps both alive */
+    TEST_ASSERT_EQ_PTR(ray_vec_index(cp), ix);
+    ray_release(cp);
+    ray_heap_drain_pending();
+    ray_mem_trace_t t;
+    ray_mem_trace_end(&t);
+    TEST_ASSERT_FMT(t.net_bytes == 0, "net %lld bytes", (long long)t.net_bytes);
+    PASS();
+}
+
+/* A write yields a plain vector holding the right values; the Stored
+ * original, its cached decode and its pin are left as they were. */
+static test_result_t test_stored_cow_plain(void) {
+    const int64_t n = 70000;
+    ray_t* src = NULL;
+    ray_t* c = trim_col(ENCCOL_TMP "/sw", n, 7919, &src);
+    TEST_ASSERT_TRUE(c && !RAY_IS_ERR(c) && ray_is_stored(c));
+    const int64_t* s = (const int64_t*)ray_data(src);
+    void* pinned = ray_data(c);                              /* pinned before the writes */
+    TEST_ASSERT_FALSE(ray_cow_can_reuse_header(c));          /* sole owner, still never in place */
+
+    ray_retain(c);                                           /* shared: rc 2 */
+    int64_t x = 42;
+    ray_t* w = ray_vec_set(c, 5, &x);
+    TEST_ASSERT_TRUE(w && !RAY_IS_ERR(w) && w != c);
+    TEST_ASSERT_EQ_I(w->enc, RAY_VENC_PLAIN);
+    TEST_ASSERT_EQ_I(w->type, RAY_I64);
+    TEST_ASSERT_EQ_I(w->len, n);
+    TEST_ASSERT_TRUE(ray_data(w) != pinned);
+    TEST_ASSERT_EQ_I(((int64_t*)ray_data(w))[5], 42);
+    TEST_ASSERT_EQ_I(((int64_t*)ray_data(w))[6], s[6]);
+    TEST_ASSERT_TRUE(ray_is_stored(c));
+    TEST_ASSERT_EQ_PTR(ray_data(c), pinned);
+    TEST_ASSERT_EQ_I(((int64_t*)ray_data(c))[5], s[5]);
+    TEST_ASSERT_TRUE(memcmp(ray_data(c), s, (size_t)n * 8) == 0);
+    ray_release(w);
+
+    ray_retain(c);                                           /* an append grows a plain copy */
+    ray_t* a = ray_vec_append(c, &x);
+    TEST_ASSERT_TRUE(a && !RAY_IS_ERR(a) && a != c);
+    TEST_ASSERT_EQ_I(a->enc, RAY_VENC_PLAIN);
+    TEST_ASSERT_EQ_I(a->len, n + 1);
+    TEST_ASSERT_EQ_I(((int64_t*)ray_data(a))[n], 42);
+    TEST_ASSERT_TRUE(memcmp(ray_data(a), s, (size_t)n * 8) == 0);
+    ray_release(a);
+    TEST_ASSERT_EQ_I(c->len, n);
+
+    ray_retain(c);                                           /* ray_cow itself: plain, same values */
+    ray_t* k = ray_cow(c);
+    TEST_ASSERT_TRUE(k && !RAY_IS_ERR(k) && k != c && !(k->enc & RAY_VENC_NONRESIDENT));
+    TEST_ASSERT_TRUE(memcmp(ray_data(k), s, (size_t)n * 8) == 0);
+    ray_release(k);
+
+    TEST_ASSERT_EQ_I(ray_vec_set_null_checked(c, 0, true), RAY_ERR_TYPE);   /* no write in place */
+    TEST_ASSERT_EQ_I(((int64_t*)ray_data(c))[0], s[0]);
+    TEST_ASSERT_TRUE(ray_is_stored(c));
+    ray_release(c);
+    ray_release(src);
+    PASS();
+}
+
+/* Encodings are invisible: type, display and serde of a Stored vector are
+ * the plain vector's (I64, F64 with nulls, SYM, STR); the language's view
+ * (type, ==, ser) is aware/stored_like_plain. */
+static test_result_t stored_like_plain(ray_t* v, const char* name) {
+    char path[256];
+    snprintf(path, sizeof path, "%s", ray_test_tmp(name));
+    TEST_ASSERT_EQ_I(ray_col_save_gen(v, path, 2), RAY_OK);
+    ray_t* c = ray_col_mmap(path);
+    TEST_ASSERT_FMT(c && !RAY_IS_ERR(c) && ray_is_stored(c), "%s: load", name);
+    TEST_ASSERT_EQ_I(c->type, v->type);
+    TEST_ASSERT_EQ_I(c->len, v->len);
+    TEST_ASSERT_STR_EQ(ray_type_name(c->type), ray_type_name(v->type));
+    if (v->type == RAY_SYM) TEST_ASSERT_EQ_I(ray_sym_w(c), ray_sym_w(v));
+    ray_t* fc = ray_fmt(c, 0);
+    ray_t* fv = ray_fmt(v, 0);
+    TEST_ASSERT_TRUE(fc && fv && !RAY_IS_ERR(fc) && !RAY_IS_ERR(fv));
+    TEST_ASSERT_FMT(ray_str_len(fc) == ray_str_len(fv) && memcmp(ray_str_ptr(fc), ray_str_ptr(fv), ray_str_len(fv)) == 0,
+                    "%s: display %.*s", name, (int)ray_str_len(fc), ray_str_ptr(fc));
+    ray_release(fc); ray_release(fv);
+    ray_t* sc = ray_ser(c);
+    ray_t* sv = ray_ser(v);
+    TEST_ASSERT_TRUE(sc && sv && !RAY_IS_ERR(sc) && !RAY_IS_ERR(sv));
+    TEST_ASSERT_EQ_I(sc->len, sv->len);
+    TEST_ASSERT_FMT(memcmp(ray_data(sc), ray_data(sv), (size_t)sv->len) == 0, "%s: serde bytes", name);
+    ray_t* back = ray_de(sc);
+    TEST_ASSERT_TRUE(back && !RAY_IS_ERR(back) && !(back->enc & RAY_VENC_NONRESIDENT));
+    TEST_ASSERT_EQ_I(back->type, v->type);
+    ray_release(back);
+    ray_release(sc); ray_release(sv);
+    ray_release(c);
+    PASS();
+}
+static test_result_t test_stored_like_plain(void) {
+    g_seed = 0x5eed1234ull;
+    struct { int8_t t; int s; const char* nm; } cs[] = {
+        { RAY_I64, 0, ENCCOL_TMP "/lp_i" }, { RAY_F64, 4, ENCCOL_TMP "/lp_f" },
+        { RAY_SYM, 1, ENCCOL_TMP "/lp_y" }, { RAY_STR, 2, ENCCOL_TMP "/lp_s" },
+        { RAY_STR, 4, ENCCOL_TMP "/lp_t" },
+    };
+    for (size_t i = 0; i < sizeof cs / sizeof cs[0]; i++) {
+        ray_t* v = make_col(cs[i].t, 3000, cs[i].s);
+        test_result_t r = stored_like_plain(v, cs[i].nm);
+        ray_release(v);
+        if (r.status != TEST_PASS) return r;
+    }
+    PASS();
+}
+
 const test_entry_t enccol_entries[] = {
+    { "enccol/stored_data_pinned",     test_stored_data_pinned,     enccol_setup, enccol_teardown },
+    { "enccol/stored_data_concurrent", test_stored_data_concurrent, enccol_setup, enccol_teardown },
+    { "enccol/stored_side_lifetime",   test_stored_side_lifetime,   enccol_setup, enccol_teardown },
+    { "enccol/stored_cow_plain",       test_stored_cow_plain,       enccol_setup, enccol_teardown },
+    { "enccol/stored_like_plain",      test_stored_like_plain,      enccol_setup, enccol_teardown },
     { "enccol/take_show_read_window", test_take_show_read_window, enccol_setup, enccol_teardown },
     { "enccol/decode_kept_budget",    test_decode_kept_budget,    enccol_setup, enccol_teardown },
     { "enccol/gather_span_bounded_read_window", test_gather_span_bounded_read_window, enccol_setup, enccol_teardown },

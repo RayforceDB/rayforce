@@ -108,10 +108,10 @@ typedef struct {
 typedef struct {
     const void* kdata;
     int8_t ktype;
-    uint8_t kattrs;
+    uint8_t ksym_w;
     const void* vdata;
     int8_t vtype;
-    uint8_t vattrs;
+    uint8_t vsym_w;
     uint32_t n_parts, nw;
     cdf_buf_t* bufs; /* [nw * n_parts] */
     int64_t nrows;
@@ -122,7 +122,7 @@ typedef struct {
     _Atomic(int64_t) rows_done;
 } cdf_p1_ctx_t;
 
-static int64_t cdf_read(const void* data, int64_t r, int8_t type, uint8_t attrs) {
+static int64_t cdf_read(const void* data, int64_t r, int8_t type, uint8_t sym_w) {
     if (type == RAY_F32) {
         float v = ((const float*)data)[r];
         if (v != v) return INT64_C(0x7fc00000);
@@ -135,7 +135,7 @@ static int64_t cdf_read(const void* data, int64_t r, int8_t type, uint8_t attrs)
         if (v == 0) return 0;
         int64_t bits; memcpy(&bits, &v, sizeof(bits)); return bits;
     }
-    return read_col_i64(data, r, type, attrs);
+    return read_col_i64(data, r, type, sym_w);
 }
 /* Keep the pair hash asymmetric: hash(k)^hash(v) collapses correlated
  * k==v inputs into one partition. Both passes use the same exact transform. */
@@ -171,11 +171,11 @@ static bool cdf_sample_repetition(const cdf_p1_ctx_t* c) {
     int repeats = 0;
     for (int i = 0; i < 1024; i++) {
         int64_t row = cdf_sample_row(c->nrows, i);
-        int64_t key = cdf_read(c->kdata, row, c->ktype, c->kattrs);
-        int64_t value = cdf_read(c->vdata, row, c->vtype, c->vattrs);
+        int64_t key = cdf_read(c->kdata, row, c->ktype, c->ksym_w);
+        int64_t value = cdf_read(c->vdata, row, c->vtype, c->vsym_w);
         if (cdf_repeat(recent, cdf_pair_hash(key, value), key, value) ||
-            (cdf_read(c->kdata, row + 1, c->ktype, c->kattrs) == key &&
-             cdf_read(c->vdata, row + 1, c->vtype, c->vattrs) == value))
+            (cdf_read(c->kdata, row + 1, c->ktype, c->ksym_w) == key &&
+             cdf_read(c->vdata, row + 1, c->vtype, c->vsym_w) == value))
             repeats++;
     }
     return repeats >= 128;
@@ -194,8 +194,8 @@ static void cdf_p1_hist(void* raw, uint32_t wid, int64_t start, int64_t end) {
             int64_t e = limit - b > 8192 ? b + 8192 : limit;
             ray_pool_scan_at(c->nrows, b, limit);
             for (int64_t r = b; r < e; r++) {
-                int64_t k = cdf_read(c->kdata, r, c->ktype, c->kattrs);
-                int64_t v = cdf_read(c->vdata, r, c->vtype, c->vattrs);
+                int64_t k = cdf_read(c->kdata, r, c->ktype, c->ksym_w);
+                int64_t v = cdf_read(c->vdata, r, c->vtype, c->vsym_w);
                 uint64_t hash = cdf_pair_hash(k, v);
                 if (c->dedup && cdf_repeat(recent, hash, k, v)) continue;
                 uint32_t part = hash & (c->n_parts - 1);
@@ -215,8 +215,8 @@ static void cdf_p1_fn(void* raw, uint32_t wid, int64_t start, int64_t end) {
         int64_t begin = c->nrows / c->nw * task;
         int64_t limit = task + 1 == c->nw ? c->nrows : c->nrows / c->nw * (task + 1);
         for (int64_t r = begin; r < limit; r++) {
-            int64_t k = cdf_read(c->kdata, r, c->ktype, c->kattrs);
-            int64_t v = cdf_read(c->vdata, r, c->vtype, c->vattrs);
+            int64_t k = cdf_read(c->kdata, r, c->ktype, c->ksym_w);
+            int64_t v = cdf_read(c->vdata, r, c->vtype, c->vsym_w);
             uint64_t hash = cdf_pair_hash(k, v);
             if (c->dedup && cdf_repeat(recent, hash, k, v)) continue;
             uint32_t part = hash & (c->n_parts - 1);
@@ -695,8 +695,8 @@ ray_t* ray_cd_fused(ray_t* key_col, ray_t* val_col, int64_t nrows) {
     }
 
     cdf_p1_ctx_t p1 = {
-        .kdata = ray_data(key_col), .ktype = key_col->type, .kattrs = key_col->attrs,
-        .vdata = ray_data(val_col), .vtype = val_col->type, .vattrs = val_col->attrs,
+        .kdata = ray_data(key_col), .ktype = key_col->type, .ksym_w = ray_sym_w(key_col),
+        .vdata = ray_data(val_col), .vtype = val_col->type, .vsym_w = ray_sym_w(val_col),
         .n_parts = n_parts, .nw = nw, .bufs = bufs,
         .nrows = nrows,
         .oom = 0, .rows_done = 0,
@@ -920,7 +920,7 @@ static bool cd_few_rows(ray_t** K_cols, int n_K, const int64_t* rows, int64_t nr
         for (int k = 0; k < n_K && eq; k++) {
             const ray_t* c = K_cols[k];
             const void* d = ray_data((ray_t*)c);
-            eq = read_col_i64(d, r, c->type, c->attrs) == read_col_i64(d, r + 1, c->type, c->attrs);
+            eq = read_col_i64(d, r, c->type, ray_sym_w(c)) == read_col_i64(d, r + 1, c->type, ray_sym_w(c));
         }
         probed++;
         same += eq;
@@ -972,8 +972,10 @@ static bool cd_many_groups_in_full(ray_t** K_cols, int n_K) {
         /* the count reads the column whole, a chunk per thread: a mapped
          * column not in memory is asked for ahead as one range, else each
          * thread waits on its chunk's pages in turn */
-        if (ray_pool_scan_on() && ray_col_cold(k))
-            ray_pool_want(ray_data(k), (size_t)k->len * col_esz(k));
+        const uint8_t* kb;
+        size_t ke;
+        if (ray_pool_scan_on() && ray_col_cold(k) && ray_col_rows_mem(k, &kb, &ke))
+            ray_pool_want(kb, (size_t)k->len * ke);
         ray_t* c = ray_count_distinct_approx(k);
         if (!c) return false;
         bool many = !RAY_IS_ERR(c) && c->type == -RAY_I64 && c->i64 > CD_SCATTER_MANY_GROUPS;
@@ -1089,7 +1091,7 @@ typedef struct {
     const void* data;   /* NULL: every row reads `fill`, unless `src` */
     int64_t     lo, n;  /* global rows [lo, lo + n) */
     int8_t      type;
-    uint8_t     attrs, esz;
+    uint8_t     sym_w, esz;
     bool        cold;
     int64_t     fill;
     ray_col_src_t* src; /* an encoded column read by range (its cdb_col_t's own) */
@@ -1175,9 +1177,9 @@ static bool cdb_type_ok(int8_t t, bool is_val) {
  * without, F64 through canon_f64_key — what the other count-distinct
  * kernels key a value by, nulls included (the sentinels are ordinary
  * integers, a SYM null is id 0, every NaN folds to one). */
-static inline int64_t cdb_cell(const void* d, int64_t r, int8_t t, uint8_t attrs) {
+static inline int64_t cdb_cell(const void* d, int64_t r, int8_t t, uint8_t sym_w) {
     if (t == RAY_F64) return canon_f64_key(((const double*)d)[r]);
-    return read_col_i64(d, r, t, attrs);
+    return read_col_i64(d, r, t, sym_w);
 }
 
 /* What the rows of a partition without the column read as: the type's
@@ -1212,7 +1214,7 @@ static int cdb_col_open(cdb_col_t* c, ray_t* col, ray_t* tbl, bool is_val, ray_t
     if (!col || RAY_IS_ERR(col)) return 0;
     int8_t base;
     int64_t n;
-    if (col->type == RAY_ENCCOL) {
+    if (ray_is_stored(col)) {
         /* a single-file generation-2 column, read a vector at a time by
          * the tasks (never decoded whole); a parted one is not served */
         ray_col_meta_t m;
@@ -1226,7 +1228,7 @@ static int cdb_col_open(cdb_col_t* c, ray_t* col, ray_t* tbl, bool is_val, ray_t
         if (!c->seg) { cdb_col_close(c); *err = ray_error("oom", NULL); return -1; }
         c->seg[0].n = c->own.len;
         c->seg[0].type = base;
-        c->seg[0].attrs = c->own.attrs;
+        c->seg[0].sym_w = c->own.sym_w;
         c->seg[0].esz = ray_col_src_esz(&c->own);
         c->seg[0].src = &c->own;
     } else if (col->type == RAY_MAPCOMMON) {
@@ -1244,7 +1246,7 @@ static int cdb_col_open(cdb_col_t* c, ray_t* col, ray_t* tbl, bool is_val, ray_t
         for (int64_t p = 0; p < n; p++) {
             c->seg[p].n = counts[p] > 0 ? counts[p] : 0;
             c->seg[p].type = base;
-            c->seg[p].fill = cdb_cell(ray_data(kv), p, kv->type, kv->attrs);
+            c->seg[p].fill = cdb_cell(ray_data(kv), p, kv->type, ray_sym_w(kv));
         }
     } else if (RAY_IS_PARTED(col->type)) {
         base = (int8_t)RAY_PARTED_BASETYPE(col->type);
@@ -1263,8 +1265,8 @@ static int cdb_col_open(cdb_col_t* c, ray_t* col, ray_t* tbl, bool is_val, ray_t
                 if (sg->type != base || !ray_is_vec(sg)) { cdb_col_close(c); return 0; }
                 d->data = sg->len > 0 ? ray_data(sg) : NULL;
                 d->n = sg->len;
-                d->attrs = sg->attrs;
-                d->esz = ray_sym_elem_size(base, sg->attrs);
+                d->sym_w = ray_sym_w(sg);
+                d->esz = ray_sym_elem_size(base, ray_sym_w(sg));
                 d->cold = d->data && ray_col_cold(sg);
                 if (!d->data) d->fill = 0;   /* no rows */
             } else {
@@ -1281,8 +1283,8 @@ static int cdb_col_open(cdb_col_t* c, ray_t* col, ray_t* tbl, bool is_val, ray_t
         c->seg[0].data = col->len > 0 ? ray_data(col) : NULL;
         c->seg[0].n = col->len;
         c->seg[0].type = base;
-        c->seg[0].attrs = col->attrs;
-        c->seg[0].esz = ray_sym_elem_size(base, col->attrs);
+        c->seg[0].sym_w = ray_sym_w(col);
+        c->seg[0].esz = ray_sym_elem_size(base, ray_sym_w(col));
         c->seg[0].cold = c->seg[0].data && ray_col_cold(col);
     }
     c->nseg = n;
@@ -1308,7 +1310,7 @@ static int cdb_col_open(cdb_col_t* c, ray_t* col, ray_t* tbl, bool is_val, ray_t
 
 bool ray_cd_bounded_col_ok(ray_t* col, bool is_val) {
     if (!col || RAY_IS_ERR(col)) return false;
-    if (col->type == RAY_ENCCOL) {   /* from metadata: a single-file encoded column */
+    if (ray_is_stored(col)) {   /* from metadata: a single-file encoded column */
         ray_col_meta_t m;
         return ray_col_meta_of(col, &m) && !RAY_IS_PARTED(m.type) && cdb_type_ok(m.type, is_val);
     }
@@ -1377,7 +1379,7 @@ static ray_t* cdb_decode(const cdb_col_t* c, int64_t* si, int64_t r, int64_t n, 
             if (err) return err;
             int64_t vm = v->start + v->n - off;
             if (vm < m) m = vm;
-            cdb_cells(v->data, v->type, ray_sym_elem_size(v->type, v->attrs), off - v->start, m, out);
+            cdb_cells(v->data, v->type, ray_sym_elem_size(v->type, v->sym_w), off - v->start, m, out);
         } else if (!g->data) {
             for (int64_t i = 0; i < m; i++) out[i] = g->fill;
         } else {
@@ -1761,9 +1763,9 @@ static int64_t cdb_parted_rep(ray_t* key, ray_t* val) {
 bool ray_cd_bounded_preferred(ray_t* tbl, ray_t* key, ray_t* val, ray_t* sel,
                               int64_t nrows, int64_t n_groups) {
     if (nrows <= 0 || n_groups <= 0) return false;
-    bool kp = key && (RAY_IS_PARTED(key->type) || key->type == RAY_MAPCOMMON);
-    bool vp = val && (RAY_IS_PARTED(val->type) || val->type == RAY_MAPCOMMON);
-    bool ke = key && key->type == RAY_ENCCOL, ve = val && val->type == RAY_ENCCOL;   /* decoded whole by the slices */
+    bool ke = key && ray_is_stored(key), ve = val && ray_is_stored(val);   /* decoded whole by the slices */
+    bool kp = key && !ke && (RAY_IS_PARTED(key->type) || key->type == RAY_MAPCOMMON);
+    bool vp = val && !ve && (RAY_IS_PARTED(val->type) || val->type == RAY_MAPCOMMON);
     /* Memory first: the slices' row buffers — row map and index, 16 B a
      * row, or row map and scattered pairs past 50 K groups, 24 — and the
      * flat copies they make of parted columns, 8 B a row each, against half
@@ -1808,7 +1810,7 @@ bool ray_cd_bounded_preferred(ray_t* tbl, ray_t* key, ray_t* val, ray_t* sel,
     }
     /* an encoded column is not in memory as values either: it is read in
      * order, a vector at a time, where the slices would decode it whole */
-    if (cols[0]->type == RAY_ENCCOL || cols[1]->type == RAY_ENCCOL) return true;
+    if (ray_is_stored(cols[0]) || ray_is_stored(cols[1])) return true;
     if (ray_col_cold(cols[0]) || ray_col_cold(cols[1])) return true;
     if (nrows < CDB_SAMPLE_ROWS) return false;
     int64_t kmax = 0, pairs = 0;
@@ -1838,7 +1840,7 @@ bool ray_cd_bounded_preferred(ray_t* tbl, ray_t* key, ray_t* val, ray_t* sel,
  * `prev` at least (a power of two, header included). */
 static uint64_t cdb_block_for(uint64_t prev, uint64_t n, size_t sb) {
     uint64_t nb = prev ? prev * 2 : CDB_SET_MIN_BYTES;
-    while ((nb - 32) / sb * 3 < n * 4) nb <<= 1;
+    while ((nb - RAY_HDR_SIZE) / sb * 3 < n * 4) nb <<= 1;
     return nb;
 }
 
@@ -1989,7 +1991,7 @@ static ray_t* cdb_bounded_run(ray_t* tbl, ray_t* key_col, ray_t* grp_keys,
         uint64_t kmask = kcap - 1;
         const void* gd = ray_data(grp_keys);
         for (int64_t gi = 0; gi < n_groups; gi++) {
-            int64_t k = read_col_i64(gd, gi, grp_keys->type, grp_keys->attrs);
+            int64_t k = read_col_i64(gd, gi, grp_keys->type, ray_sym_w(grp_keys));
             uint64_t h = (uint64_t)k * 0x9E3779B97F4A7C15ULL;
             h ^= h >> 33;
             uint64_t s = h & kmask;
@@ -2098,9 +2100,9 @@ static ray_t* cdb_bounded_run(ray_t* tbl, ray_t* key_col, ray_t* grp_keys,
                     cdb_set_t* s = &c.sets[plist[i]];
                     if (!s->full) continue;
                     uint64_t nb = cdb_block_for(s->bytes, cdb_want_pairs(s, expect), sb);
-                    uint64_t nc = (nb - 32) / sb;
+                    uint64_t nc = (nb - RAY_HDR_SIZE) / sb;
                     if (nc > UINT32_MAX) { err = ray_error("oom", NULL); goto done; }
-                    void* blk = ray_alloc_raw((size_t)(nb - 32));
+                    void* blk = ray_alloc_raw((size_t)(nb - RAY_HDR_SIZE));
                     if (!blk) { err = ray_error("oom", NULL); goto done; }
                     s->old = s->blk; s->ocap = s->cap; s->obytes = s->bytes;
                     s->blk = blk; s->cap = nc; s->bytes = nb;

@@ -39,6 +39,7 @@
 
 #include "core/termesc.h"   /* paths and column names in traces printed escaped (#1935) */
 #include "core/timespan.h"
+#include "vec/bits.h"     /* boolean columns parse into Bits */
 #include "csv.h"
 #include "mem/heap.h"
 #include "mem/sys.h"
@@ -2601,6 +2602,14 @@ RAY_INLINE bool csv_strict_cell_end(const char* p0, const char* p,
     return false;
 }
 
+/* A BOOL column is parsed straight into Bits (vec/bits.h): the parse
+ * sets its row's bit in the words.  Parallel parse tasks start on the
+ * pool's grain, so each word belongs to one task; the summaries are
+ * computed once over the words after the parse (ray_bits_finish). */
+static inline void csv_put_bool(void* words, int64_t row, uint8_t v) {
+    ((uint64_t*)words)[row >> 6] |= (uint64_t)(v != 0) << (row & 63);
+}
+
 static void csv_parse_fn(void* arg, uint32_t worker_id,
                           int64_t start, int64_t end_row) {
     csv_par_ctx_t* ctx = (csv_par_ctx_t*)arg;
@@ -2622,7 +2631,7 @@ static void csv_parse_fn(void* arg, uint32_t worker_id,
             if (p >= row_end) {
                 for (; c < ctx->n_cols; c++) {
                     switch (ctx->col_types[c]) {
-                        case CSV_TYPE_BOOL: ((uint8_t*)ctx->col_data[c])[row] = 0; break;
+                        case CSV_TYPE_BOOL: break;   /* Bits: built zeroed */
                         case CSV_TYPE_U8:   ((uint8_t*)ctx->col_data[c])[row] = 0; break;
                         case CSV_TYPE_I16:  ((int16_t*)ctx->col_data[c])[row] = NULL_I16; break;
                         case CSV_TYPE_I32:  ((int32_t*)ctx->col_data[c])[row] = NULL_I32; break;
@@ -2663,7 +2672,7 @@ static void csv_parse_fn(void* arg, uint32_t worker_id,
                      * empty / unparseable input and we store it as-is. */
                     bool is_null;
                     uint8_t v = fast_bool(fld, flen, &is_null);
-                    ((uint8_t*)ctx->col_data[c])[row] = v;
+                    csv_put_bool(ctx->col_data[c], row, v);
                     break;
                 }
                 case CSV_TYPE_I64: {
@@ -2910,7 +2919,7 @@ static void csv_parse_fn_strict(void* arg, uint32_t worker_id,
             if (p >= row_end) {
                 for (; c < n_cols; c++) {
                     switch (col_types[c]) {
-                        case CSV_TYPE_BOOL: ((uint8_t*)col_data[c])[row] = 0; break;
+                        case CSV_TYPE_BOOL: break;   /* Bits: built zeroed */
                         case CSV_TYPE_U8:   ((uint8_t*)col_data[c])[row] = 0; break;
                         case CSV_TYPE_I16:  ((int16_t*)col_data[c])[row] = NULL_I16; break;
                         case CSV_TYPE_I32:  ((int32_t*)col_data[c])[row] = NULL_I32; break;
@@ -2960,7 +2969,7 @@ static void csv_parse_fn_strict(void* arg, uint32_t worker_id,
                      * empty / unparseable input and we store it as-is. */
                     bool is_null;
                     uint8_t v = fast_bool(fld, flen, &is_null);
-                    ((uint8_t*)col_data[c])[row] = v;
+                    csv_put_bool(col_data[c], row, v);
                     if (is_null && flen > 0 && bad_col < 0) { bad_col = c; bad_kind = CSV_BAD_CELL; }
                     break;
                 }
@@ -3195,7 +3204,7 @@ CSV_NOINLINE static bool csv_parse_serial(const char* buf, size_t buf_size,
             if (p >= row_end) {
                 for (; c < n_cols; c++) {
                     switch (col_types[c]) {
-                        case CSV_TYPE_BOOL: ((uint8_t*)col_data[c])[row] = 0; break;
+                        case CSV_TYPE_BOOL: break;   /* Bits: built zeroed */
                         case CSV_TYPE_U8:   ((uint8_t*)col_data[c])[row] = 0; break;
                         case CSV_TYPE_I16:  ((int16_t*)col_data[c])[row] = NULL_I16; break;
                         case CSV_TYPE_I32:  ((int32_t*)col_data[c])[row] = NULL_I32; break;
@@ -3235,7 +3244,7 @@ CSV_NOINLINE static bool csv_parse_serial(const char* buf, size_t buf_size,
                     /* BOOL is non-nullable. */
                     bool is_null;
                     uint8_t v = fast_bool(fld, flen, &is_null);
-                    ((uint8_t*)col_data[c])[row] = v;
+                    csv_put_bool(col_data[c], row, v);
                     break;
                 }
                 case CSV_TYPE_I64: {
@@ -3839,8 +3848,9 @@ static ray_t* csv_materialize_rows(const char* path,
 
     for (int c = 0; c < ncols; c++) {
         int8_t type = resolved_types[c];
-        col_vecs[c] = (type == RAY_SYM) ? ray_sym_vec_new(RAY_SYM_W32, n_rows)
-                                        : ray_vec_new(type, n_rows);
+        col_vecs[c] = (type == RAY_SYM)  ? ray_sym_vec_new(RAY_SYM_W32, n_rows)
+                    : (type == RAY_BOOL) ? ray_bits_new(n_rows)   /* parsed into Bits */
+                                         : ray_vec_new(type, n_rows);
         if (!col_vecs[c] || RAY_IS_ERR(col_vecs[c])) {
             for (int j = 0; j < c; j++) ray_release(col_vecs[j]);
             return NULL;
@@ -3851,7 +3861,7 @@ static ray_t* csv_materialize_rows(const char* path,
             col_vecs[c]->sym_domain = sym_dom;
         }
         col_vecs[c]->len = n_rows;
-        col_data[c] = ray_data(col_vecs[c]);
+        col_data[c] = type == RAY_BOOL ? (void*)ray_bits_words(col_vecs[c]) : ray_data(col_vecs[c]);
     }
 
     bool col_had_null[CSV_MAX_COLS];
@@ -4043,6 +4053,10 @@ static ray_t* csv_materialize_rows(const char* path,
      * build theirs inline while the column is written; parted attaches
      * persisted zones to each final partition while it is resident.
      * Intermediate chunks need none. */
+
+    /* Bits columns: their summaries from the words the parse set */
+    for (int c = 0; c < ncols; c++)
+        if (resolved_types[c] == RAY_BOOL) ray_bits_finish(col_vecs[c]);
 
     ray_t* tbl = ray_table_new(ncols);
     if (!tbl || RAY_IS_ERR(tbl)) {
@@ -4308,8 +4322,9 @@ static ray_t* csv_read_named_opts_inner(const char* path, char delimiter, bool h
         int8_t type = resolved_types[c];
         /* String columns: allocate RAY_SYM at W32 (4B/elem) for sym IDs.
          * After intern, narrow to W8/W16 if max sym ID permits. */
-        col_vecs[c] = (type == RAY_SYM) ? ray_sym_vec_new(RAY_SYM_W32, n_rows)
-                                        : ray_vec_new(type, n_rows);
+        col_vecs[c] = (type == RAY_SYM)  ? ray_sym_vec_new(RAY_SYM_W32, n_rows)
+                    : (type == RAY_BOOL) ? ray_bits_new(n_rows)   /* parsed into Bits */
+                                         : ray_vec_new(type, n_rows);
         if (!col_vecs[c] || RAY_IS_ERR(col_vecs[c])) {
             for (int j = 0; j < c; j++) ray_release(col_vecs[j]);
             goto fail_offsets;
@@ -4317,7 +4332,7 @@ static ray_t* csv_read_named_opts_inner(const char* path, char delimiter, bool h
         /* len set early so parallel workers can write to full extent;
          * parse errors return before table is used. */
         col_vecs[c]->len = n_rows;
-        col_data[c] = ray_data(col_vecs[c]);
+        col_data[c] = type == RAY_BOOL ? (void*)ray_bits_words(col_vecs[c]) : ray_data(col_vecs[c]);
     }
 
     bool col_had_null[CSV_MAX_COLS];
@@ -4515,6 +4530,9 @@ static ray_t* csv_read_named_opts_inner(const char* path, char delimiter, bool h
     }
 
     /* ---- 11. Build table ---- */
+    /* Bits columns: their summaries from the words the parse set */
+    for (int c = 0; c < ncols; c++)
+        if (resolved_types[c] == RAY_BOOL) ray_bits_finish(col_vecs[c]);
     {
         /* .csv.read attaches no index: indexes are a conversion-time
          * decision (zones and dictionaries streamed with the columns by
@@ -5691,13 +5709,14 @@ static void csv_col_info_init(csv_col_info_t* ci, ray_t* col) {
     ci->col        = col;
     ci->data_owner = col;
     ci->base_row   = 0;
-    if (col && (col->attrs & RAY_ATTR_SLICE) && col->slice_parent) {
+    if (col && ray_is_view(col) && col->slice_parent) {
         ci->data_owner = col->slice_parent;
         ci->base_row   = col->slice_offset;
     }
     ci->type  = col ? col->type : 0;
     ci->attrs = ci->data_owner ? ci->data_owner->attrs : 0;
-    ci->data  = ci->data_owner ? ray_data(ci->data_owner) : NULL;
+    /* a Bits column is read a bit at a time (csv_write_cell), never decoded */
+    ci->data  = (ci->data_owner && !ray_is_bits(ci->data_owner)) ? ray_data(ci->data_owner) : NULL;
     /* has_nulls must consult the slice_parent, since a slice view
      * never carries its own null bitmap — ray_vec_is_null handles the
      * redirect but we still want a fast bypass when neither has nulls. */
@@ -5729,7 +5748,7 @@ static void csv_write_cell(csv_writer_t* w, const csv_col_info_t* ci, int64_t r)
         cw_printf(w, "%d", (int)((const int16_t*)d)[dr]);
         break;
     case RAY_BOOL:
-        cw_puts(w, ((const uint8_t*)d)[dr] ? "true" : "false");
+        cw_puts(w, (d ? ((const uint8_t*)d)[dr] != 0 : ray_bits_get(ci->data_owner, dr)) ? "true" : "false");
         break;
     case RAY_U8:
         cw_printf(w, "%u", (unsigned)((const uint8_t*)d)[dr]);

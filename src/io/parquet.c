@@ -2233,7 +2233,7 @@ ray_t* ray_parquet_next(ray_parquet_t* r) {
     for (int64_t c = 0; c < r->noutput; c++) {
         ray_t* v = cols[c];
         if (kept != rows) {
-            size_t esz = ray_sym_elem_size(v->type,v->attrs); uint8_t* data = ray_data(v); int64_t dst = 0;
+            size_t esz = ray_sym_elem_size(v->type,ray_sym_w(v)); uint8_t* data = ray_data(v); int64_t dst = 0;
             for (int64_t i = 0; i < rows; i++) if (keep[i]) {
                 if (dst != i) memcpy(data+(size_t)dst*esz,data+(size_t)i*esz,esz);
                 dst++;
@@ -4286,9 +4286,9 @@ RAY_INLINE ray_t* pq_decode_rows_mode(pq_direct_work* w, pq_column* spare, int64
         if (RAY_IS_ERR(batch)) { err = batch; break; }
         ray_t* bcol = ray_table_col_idx(batch,0);
         if (bcol && RAY_IS_ERR(bcol)) { err = bcol; ray_release(batch); break; }
-        if (!bcol || bcol->type != type || (bcol->attrs & RAY_ATTR_SLICE) ||
+        if (!bcol || bcol->type != type || ray_is_view(bcol) ||
             (type == RAY_SYM && (ray_sym_vec_domain(bcol) != w->writers[c].dom ||
-                                 (bcol->attrs & RAY_SYM_W_MASK) != RAY_SYM_W32))) {
+                                 ray_sym_w(bcol) != RAY_SYM_W32))) {
             err = ray_error(ray_err_code_str(RAY_ERR_TYPE),"parquet: direct column write failed");
             ray_release(batch); break;
         }
@@ -4497,7 +4497,7 @@ static void pq_write_direct_group(void* ptr, uint32_t worker, int64_t start, int
             if (spare) pq_trade_buffers(&r->cursors[0],spare);
             ray_parquet_close(r); goto next;
         }
-        int64_t offset = 32+row*(int64_t)size;
+        int64_t offset = RAY_HDR_SIZE+row*(int64_t)size;
 #ifdef RAY_OS_WINDOWS
         bool seek = _fseeki64(local.fp,offset,SEEK_SET) == 0;
 #else
@@ -4535,7 +4535,7 @@ static void pq_write_direct_group(void* ptr, uint32_t worker, int64_t start, int
          * is encoded and dropped at its close: none of it is written back. */
         if (w->writeback && w->writers[c].gen != 2 && !w->errors[task]) {
             if (fflush(local.fp) != 0) w->errors[task] = pq_error("native column write failed");
-            else ray_file_writeback_start(fileno(local.fp),32+w->offsets[g]*(int64_t)size,
+            else ray_file_writeback_start(fileno(local.fp),RAY_HDR_SIZE+w->offsets[g]*(int64_t)size,
                                           (row-w->offsets[g])*(int64_t)size);
         }
         if (fclose(local.fp) && !w->errors[task]) w->errors[task] = pq_error("native column close failed");
@@ -5159,7 +5159,7 @@ static void pq_g2_task(void* ptr, uint32_t worker, int64_t start, int64_t end) {
             if (!local.fp) err = "cannot open native column";
         }
         if (!err) {
-            int64_t offset = 32+dw->offsets[g]*4;
+            int64_t offset = RAY_HDR_SIZE+dw->offsets[g]*4;
 #ifdef RAY_OS_WINDOWS
             bool seek = _fseeki64(local.fp,offset,SEEK_SET) == 0;
 #else
@@ -5180,7 +5180,7 @@ static void pq_g2_task(void* ptr, uint32_t worker, int64_t start, int64_t end) {
         if (!err && !pq_g_flush(&k)) err = "native column write failed";
         if (!err && dw->writeback && dw->writers[w->c].gen != 2) {
             if (fflush(local.fp) != 0) err = "native column write failed";
-            else ray_file_writeback_start(fileno(local.fp),32+dw->offsets[g]*4,(dw->offsets[g+1]-dw->offsets[g])*4);
+            else ray_file_writeback_start(fileno(local.fp),RAY_HDR_SIZE+dw->offsets[g]*4,(dw->offsets[g+1]-dw->offsets[g])*4);
         }
         if (local.fp && fclose(local.fp) && !err) err = "native column close failed";
         local.fp = NULL;
@@ -5457,7 +5457,7 @@ static ray_t* pq_write_direct(ray_parquet_t* r, ray_col_stream_t* writers) {
     if (!offsets || !nulls || !locks || !errors || !lo || !hi || !bytes || !vocab || !donly || !pick || !order) { err = ray_error("oom",NULL); goto done; }
     for (int64_t c = 0; c < r->ncols; c++) {
         size_t size = writers[c].type == RAY_SYM ? 4 : ray_elem_size(writers[c].type);
-        if (r->rows > (INT64_MAX-32)/(int64_t)size) { err = pq_error("native column exceeds file offset range"); goto done; }
+        if (r->rows > (INT64_MAX-RAY_HDR_SIZE)/(int64_t)size) { err = pq_error("native column exceeds file offset range"); goto done; }
         if (fflush(writers[c].fp)) { err = pq_error("cannot flush column header"); goto done; }
         atomic_init(&nulls[c],0); atomic_init(&locks[c],0);
         if (r->schema[c].native_symbol) r->schema[c].import_domain = writers[c].dom;
@@ -6504,7 +6504,7 @@ static ray_t* pq_filter_integers(ray_t* batch, const pq_predicate* predicates, i
         }
         if (!keep) continue;
         if (dst != i) for (int64_t c = 0; c < nc; c++) {
-            ray_t* v = cv[c]; size_t size = ray_sym_elem_size(v->type,v->attrs);
+            ray_t* v = cv[c]; size_t size = ray_sym_elem_size(v->type,ray_sym_w(v));
             memcpy((uint8_t*)ray_data(v)+(size_t)dst*size,(uint8_t*)ray_data(v)+(size_t)i*size,size);
         }
         dst++;

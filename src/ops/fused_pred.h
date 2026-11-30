@@ -58,7 +58,7 @@ typedef enum {
 typedef struct {
     fp_op_t      op;
     int8_t       col_type;
-    uint8_t      col_attrs;
+    uint8_t      col_sym_w;
     uint8_t      col_esz;
     uint8_t      fold;        /* fp_fold_t — set when cval is out-of-range */
     const void*  col_base;

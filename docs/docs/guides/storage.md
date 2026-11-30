@@ -127,7 +127,7 @@ trades/
 
 Pass a `sym_path` to automatically save/load the symbol table alongside the data. Pass `NULL` if you manage symbols separately.
 
-From Rayfall, use `(.db.splayed.set "/tmp/weather" t)` to save (add `{compress: true}` for compressed column files) and `(.db.splayed.get "/tmp/weather")` to load — no C code required.
+From Rayfall, use `(.db.splayed.set "/tmp/weather" t)` to save (add `{compress: true}` for compressed column files) and `(.db.splayed.get "/tmp/weather")` to load — no C code required. Each column file holds its column in the encoding its rows admit (booleans one bit per row, a single value or an integer sequence as a header alone, narrow integers as narrow lanes) and loads back that way, nothing decoded; `{encode: false}` writes plain rows.
 
 ## 5. Partitioned Tables { #partitioned-tables }
 

@@ -42,26 +42,26 @@
 static void encfmt_setup(void)    { ray_heap_init(); (void)ray_sym_init(); (void)ray_test_mkdir_p(ray_test_tmp(ENCFMT_TMP)); }
 static void encfmt_teardown(void) { ray_test_hooks_off(); ray_sym_destroy(); ray_heap_destroy(); (void)ray_test_rm_rf(ray_test_tmp(ENCFMT_TMP)); }
 
-static void hdr_set(uint8_t h[32], uint8_t order, uint32_t aux0) {
-    memset(h, 0, 32);
+static void hdr_set(uint8_t h[RAY_HDR_SIZE], uint8_t order, uint32_t aux0) {
+    memset(h, 0, RAY_HDR_SIZE);
     memcpy(h, &aux0, 4);
-    h[17] = order;
+    h[RAY_HDR_ORDER_BYTE] = order;
 }
 
 static test_result_t test_discriminator_pairs(void) {
-    uint8_t h[32];
-    hdr_set(h, 2, RAY_ENC_XENC); TEST_ASSERT_EQ_I(ray_col_gen_of(h), 2);
-    hdr_set(h, 0, 0);            TEST_ASSERT_EQ_I(ray_col_gen_of(h), 0);
-    hdr_set(h, 0, RAY_ENC_XIDX); TEST_ASSERT_EQ_I(ray_col_gen_of(h), 0);
-    hdr_set(h, 0, RAY_ENC_XENC); TEST_ASSERT_EQ_I(ray_col_gen_of(h), RAY_ENC_GEN_CORRUPT);
-    hdr_set(h, 2, RAY_ENC_XIDX); TEST_ASSERT_EQ_I(ray_col_gen_of(h), RAY_ENC_GEN_CORRUPT);
-    hdr_set(h, 2, 0);            TEST_ASSERT_EQ_I(ray_col_gen_of(h), RAY_ENC_GEN_CORRUPT);
-    hdr_set(h, 0, 0x01020304u);  TEST_ASSERT_EQ_I(ray_col_gen_of(h), RAY_ENC_GEN_CORRUPT);
+    uint8_t h[RAY_HDR_SIZE];
+    hdr_set(h, RAY_ENC_GEN, RAY_ENC_XENC); TEST_ASSERT_EQ_I(ray_col_gen_of(h), 2);
+    hdr_set(h, RAY_COL_FORMAT_MAJOR, 0);            TEST_ASSERT_EQ_I(ray_col_gen_of(h), 0);
+    hdr_set(h, RAY_COL_FORMAT_MAJOR, RAY_ENC_XIDX); TEST_ASSERT_EQ_I(ray_col_gen_of(h), 0);
+    hdr_set(h, RAY_COL_FORMAT_MAJOR, RAY_ENC_XENC); TEST_ASSERT_EQ_I(ray_col_gen_of(h), RAY_ENC_GEN_CORRUPT);
+    hdr_set(h, RAY_ENC_GEN, RAY_ENC_XIDX); TEST_ASSERT_EQ_I(ray_col_gen_of(h), RAY_ENC_GEN_CORRUPT);
+    hdr_set(h, RAY_ENC_GEN, 0);            TEST_ASSERT_EQ_I(ray_col_gen_of(h), RAY_ENC_GEN_CORRUPT);
+    hdr_set(h, RAY_COL_FORMAT_MAJOR, 0x01020304u);  TEST_ASSERT_EQ_I(ray_col_gen_of(h), RAY_ENC_GEN_CORRUPT);
     hdr_set(h, 1, 0);            TEST_ASSERT_EQ_I(ray_col_gen_of(h), RAY_ENC_GEN_VERSION);
     PASS();
 }
 
-/* An I64 column file of 4 rows in the generation-0 layout (32 + 32 bytes),
+/* An I64 column file of 4 rows in the generation-0 layout (header + 32 bytes),
  * with its header bytes patched to a cross pair: the loader must say
  * corrupt, never load it as generation 0. */
 static ray_t* write_g0_patched(const char* path, uint8_t order, uint32_t aux0) {
@@ -73,7 +73,7 @@ static ray_t* write_g0_patched(const char* path, uint8_t order, uint32_t aux0) {
     if (e != RAY_OK) return ray_error(ray_err_code_str(e), NULL);
     FILE* f = fopen(path, "r+b");
     if (!f) return ray_error("io", NULL);
-    bool ok = fwrite(&aux0, 4, 1, f) == 1 && fseek(f, 17, SEEK_SET) == 0 &&
+    bool ok = fwrite(&aux0, 4, 1, f) == 1 && fseek(f, RAY_HDR_ORDER_BYTE, SEEK_SET) == 0 &&
               fwrite(&order, 1, 1, f) == 1;
     if (fclose(f) != 0) ok = false;
     if (!ok) return ray_error("io", NULL);
@@ -82,10 +82,10 @@ static ray_t* write_g0_patched(const char* path, uint8_t order, uint32_t aux0) {
 
 static test_result_t test_discriminator_cross_pairs(void) {
     static const struct { uint8_t order; uint32_t aux0; const char* code; } cases[] = {
-        { 0, RAY_ENC_XENC, "corrupt" },
-        { 2, RAY_ENC_XIDX, "corrupt" },
-        { 2, 0,            "corrupt" },
-        { 0, 0x01020304u,  "corrupt" },
+        { RAY_COL_FORMAT_MAJOR, RAY_ENC_XENC, "corrupt" },
+        { RAY_ENC_GEN,          RAY_ENC_XIDX, "corrupt" },
+        { RAY_ENC_GEN,          0,            "corrupt" },
+        { RAY_COL_FORMAT_MAJOR, 0x01020304u,  "corrupt" },
         { 1, 0,            "version" },
     };
     for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
@@ -110,7 +110,7 @@ static test_result_t test_gen0_writer_zeroes_aux(void) {
     ray_t* v = ray_vec_from_raw(RAY_I64, d, 4);
     TEST_ASSERT_TRUE(v && !RAY_IS_ERR(v));
     v->attrs |= RAY_ATTR_HAS_NULLS;
-    v->aux[0] = 0xDE; v->aux[1] = 0xAD; v->aux[2] = 0xBE; v->aux[3] = 0xEF;
+    v->b16[0] = 0xDE; v->b16[1] = 0xAD; v->b16[2] = 0xBE; v->b16[3] = 0xEF;
     ray_err_t e = ray_col_save(v, ray_test_tmp(ENCFMT_TMP "/j"));
     ray_release(v);
     TEST_ASSERT_EQ_I(e, RAY_OK);
@@ -618,18 +618,18 @@ static test_result_t test_file_headers(void) {
     size_t n; uint8_t* b = read_file(ray_test_tmp(ENCFMT_TMP "/h"), &n);
     TEST_ASSERT_NOT_NULL(b);
     TEST_ASSERT_EQ_I(ray_col_gen_of(b), 2);
-    ray_t hdr; memcpy(&hdr, b, 32);
+    ray_t hdr; memcpy(&hdr, b, RAY_HDR_SIZE);
     TEST_ASSERT_EQ_I(hdr.type, RAY_I32);
     TEST_ASSERT_EQ_I(hdr.len, 1025);
     TEST_ASSERT_TRUE(hdr.attrs & RAY_ATTR_HAS_NULLS);
-    ray_enc_hdr_t eh; memcpy(&eh, b + 32, 64);
+    ray_enc_hdr_t eh; memcpy(&eh, b + RAY_ENC_HDR_OFF, 64);
     TEST_ASSERT_TRUE(memcmp(eh.magic, "RENC", 4) == 0);
     TEST_ASSERT_EQ_I(eh.header_version, 1);
     TEST_ASSERT_EQ_U(eh.end_off, n);
     TEST_ASSERT_EQ_U(eh.side_off, 0);
     TEST_ASSERT_EQ_U(eh.index_off, 0);
-    ray_enc_dirent_t de; memcpy(&de, b + 96, 64);
-    TEST_ASSERT_EQ_U(de.offset, 96 + 64);
+    ray_enc_dirent_t de; memcpy(&de, b + RAY_ENC_DIR_OFF, 64);
+    TEST_ASSERT_EQ_U(de.offset, RAY_ENC_DIR_OFF + 64);
     TEST_ASSERT_EQ_U(de.offset + de.bytes, n);
     TEST_ASSERT_EQ_I(de.null_count, 103);              /* rows 0,10,...,1020 */
     TEST_ASSERT_EQ_I(de.min, 1);
@@ -645,7 +645,7 @@ static test_result_t test_trailing_descriptors_zero(void) {
     TEST_ASSERT_EQ_I(ray_col_save_gen(v, ray_test_tmp(ENCFMT_TMP "/t"), 2), RAY_OK);
     ray_release(v);
     size_t n; uint8_t* b = read_file(ray_test_tmp(ENCFMT_TMP "/t"), &n);
-    const uint8_t* c = b + 160;                         /* chunk 0 descriptors */
+    const uint8_t* c = b + RAY_ENC_DIR_OFF + 64;                         /* chunk 0 descriptors */
     ray_enc_desc_t d0, d1; memcpy(&d0, c, 48); memcpy(&d1, c + 48, 48);
     TEST_ASSERT_EQ_U(d0.payload_off, RAY_ENC_DESC_AREA);
     TEST_ASSERT_EQ_U(d1.payload_off, ray_enc_pad8(d0.payload_off + d0.payload_bytes));
@@ -667,7 +667,7 @@ static test_result_t test_dir_sums_extremes(void) {
     TEST_ASSERT_EQ_I(ray_col_save_gen(v, ray_test_tmp(ENCFMT_TMP "/s"), 2), RAY_OK);
     ray_release(v);
     size_t n; uint8_t* b = read_file(ray_test_tmp(ENCFMT_TMP "/s"), &n);
-    ray_enc_dirent_t e0, e1; memcpy(&e0, b + 96, 64); memcpy(&e1, b + 160, 64);
+    ray_enc_dirent_t e0, e1; memcpy(&e0, b + RAY_ENC_DIR_OFF, 64); memcpy(&e1, b + RAY_ENC_DIR_OFF + 64, 64);
     int64_t hi = 0; uint64_t lo = 0;
     ray_i128_add(&hi, &lo, INT64_MIN + 1); ray_i128_add(&hi, &lo, INT64_MAX);
     ray_i128_add(&hi, &lo, INT64_MAX);     ray_i128_add(&hi, &lo, -3);
@@ -702,10 +702,10 @@ static test_result_t test_side_value_dict(void) {
     TEST_ASSERT_EQ_I(ray_col_save_gen(v, ray_test_tmp(ENCFMT_TMP "/d"), 2), RAY_OK);
     ray_release(v);
     size_t n; uint8_t* b = read_file(ray_test_tmp(ENCFMT_TMP "/d"), &n);
-    ray_enc_desc_t d0; memcpy(&d0, b + 160, 48);
+    ray_enc_desc_t d0; memcpy(&d0, b + RAY_ENC_DIR_OFF + 64, 48);
     TEST_ASSERT_EQ_I(d0.encoding, RAY_ENC_DICT);         /* before any offset is trusted */
     TEST_ASSERT_EQ_U(d0.payload_bytes, 272);
-    ray_enc_hdr_t eh; memcpy(&eh, b + 32, 64);
+    ray_enc_hdr_t eh; memcpy(&eh, b + RAY_ENC_HDR_OFF, 64);
     TEST_ASSERT_TRUE(eh.side_off != 0);
     TEST_ASSERT_EQ_U(eh.side_off % 32, 0);
     TEST_ASSERT_EQ_U(eh.side_off + eh.side_len, n);
@@ -733,9 +733,9 @@ static test_result_t test_side_unused_dict_not_written(void) {
     TEST_ASSERT_EQ_I(ray_col_save_gen(v, ray_test_tmp(ENCFMT_TMP "/nd"), 2), RAY_OK);
     ray_release(v);
     size_t n; uint8_t* b = read_file(ray_test_tmp(ENCFMT_TMP "/nd"), &n);
-    ray_enc_desc_t d0; memcpy(&d0, b + 160, 48);
+    ray_enc_desc_t d0; memcpy(&d0, b + RAY_ENC_DIR_OFF + 64, 48);
     TEST_ASSERT_EQ_I(d0.encoding, RAY_ENC_DELTA_BP);
-    ray_enc_hdr_t eh; memcpy(&eh, b + 32, 64);
+    ray_enc_hdr_t eh; memcpy(&eh, b + RAY_ENC_HDR_OFF, 64);
     TEST_ASSERT_EQ_U(eh.side_off, 0);
     TEST_ASSERT_EQ_U(eh.side_len, 0);
     free(b);
@@ -779,9 +779,9 @@ static test_result_t test_empty_column(void) {
     TEST_ASSERT_EQ_I(ray_col_save_gen(v, ray_test_tmp(ENCFMT_TMP "/e"), 2), RAY_OK);
     ray_release(v);
     size_t n; uint8_t* b = read_file(ray_test_tmp(ENCFMT_TMP "/e"), &n);
-    TEST_ASSERT_EQ_U(n, 96);
-    ray_enc_hdr_t eh; memcpy(&eh, b + 32, 64);
-    TEST_ASSERT_EQ_U(eh.end_off, 96);
+    TEST_ASSERT_EQ_U(n, RAY_ENC_DIR_OFF);
+    ray_enc_hdr_t eh; memcpy(&eh, b + RAY_ENC_HDR_OFF, 64);
+    TEST_ASSERT_EQ_U(eh.end_off, RAY_ENC_DIR_OFF);
     free(b);
     PASS();
 }
@@ -940,19 +940,19 @@ static ray_t* golden_vec(int i, const char** name, int* force, int* want) {
  * saved SYM count does not depend on the process symbol table. */
 static ray_err_t golden_sym(int i, const char* dir, const char** name) {
     static uint32_t ids[1024];
-    uint8_t attrs; uint32_t count;
-    if (i == 0) { *name = "sym_w8_for"; attrs = RAY_SYM_W8; count = 256;            /* FOR w=4: 520 B */
+    uint8_t sw; uint32_t count;
+    if (i == 0) { *name = "sym_w8_for"; sw = RAY_SYM_W8; count = 256;            /* FOR w=4: 520 B */
                   for (int k = 0; k < 1024; k++) ids[k] = 100 + (uint32_t)(k % 16); }
-    else if (i == 1) { *name = "sym_w32_rle"; attrs = RAY_SYM_W32; count = 0xFFFFFFFFu;  /* 512 runs: 3096 B < RAW 4096 */
+    else if (i == 1) { *name = "sym_w32_rle"; sw = RAY_SYM_W32; count = 0xFFFFFFFFu;  /* 512 runs: 3096 B < RAW 4096 */
                   g_rng = 77; for (int k = 0; k < 1024; k += 2) ids[k] = ids[k + 1] = 1 + (uint32_t)(golden_rng() % 0xFFFFFFF0u); }
     else return RAY_ERR_RANGE;
     uint8_t buf[4096];
-    for (int k = 0; k < 1024; k++) ray_write_sym(buf, k, ids[k], RAY_SYM, attrs);
+    for (int k = 0; k < 1024; k++) ray_write_sym(buf, k, ids[k], RAY_SYM, sw);
     char path[512]; snprintf(path, sizeof path, "%s/%s.bin", dir, *name);
     FILE* f = fopen(path, "wb+");
     if (!f) return RAY_ERR_IO;
     ray_encw_t w;
-    ray_err_t e = ray_encw_begin(&w, f, RAY_SYM, attrs, 1024, count, 0, 0);
+    ray_err_t e = ray_encw_begin(&w, f, RAY_SYM, 0, sw, 1024, count, 0, 0);
     if (e == RAY_OK) e = ray_encw_chunk(&w, buf, NULL, 1024);
     if (e == RAY_OK) e = ray_encw_finish(&w);
     ray_encw_free(&w);
@@ -970,8 +970,8 @@ static void golden_kids(const char* path, int kid[4]) {
     size_t n; uint8_t* b = read_file(path, &n);
     if (!b) return;
     uint64_t off = 0;                                   /* chunk 0 follows the directory */
-    if (n >= 96 + 64) memcpy(&off, b + 96, 8);
-    if (off >= 160 && off + 48 <= n) {
+    if (n >= RAY_ENC_DIR_OFF + 64) memcpy(&off, b + RAY_ENC_DIR_OFF, 8);
+    if (off >= RAY_ENC_DIR_OFF + 64 && off + 48 <= n) {
         ray_enc_desc_t d; memcpy(&d, b + off, 48);
         kid[0] = d.encoding;
         const uint8_t* p = b + off + d.payload_off;
@@ -1177,10 +1177,10 @@ static test_result_t test_str_pooled_column(void) {
     TEST_ASSERT_NOT_NULL(b);
     /* every check below frees the file before it fails */
 #define SP_CHECK(c) do { if (!(c)) { free(b); FAIL("str_pooled_column: " #c); } } while (0)
-    ray_enc_hdr_t eh; memcpy(&eh, b + 32, 64);
+    ray_enc_hdr_t eh; memcpy(&eh, b + RAY_ENC_HDR_OFF, 64);
     SP_CHECK(eh.str_pool_bytes == pooled);
     SP_CHECK(eh.end_off == n);
-    ray_enc_dirent_t e1; memcpy(&e1, b + 96 + 64, 64);
+    ray_enc_dirent_t e1; memcpy(&e1, b + RAY_ENC_DIR_OFF + 64, 64);
     ray_enc_desc_t d0; memcpy(&d0, b + e1.offset, 48);
     SP_CHECK(d0.encoding == RAY_ENC_RAW);
     const uint8_t* cells = b + e1.offset + d0.payload_off;
@@ -1208,7 +1208,7 @@ static test_result_t test_str_pooled_column(void) {
 
 static int file_gen(const char* path) {
     size_t n; uint8_t* b = read_file(path, &n);
-    int g = (b && n >= 32) ? ray_col_gen_of(b) : -99;
+    int g = (b && n >= RAY_HDR_SIZE) ? ray_col_gen_of(b) : -99;
     free(b);
     return g;
 }
@@ -1242,8 +1242,8 @@ static test_result_t test_gen0_fallback(void) {
     TEST_ASSERT_EQ_I(file_gen(ray_test_tmp(ENCFMT_TMP "/fh")), 2);      /* P4: indexed columns are generation 2 */
     {
         size_t n = 0; uint8_t* b = read_file(ray_test_tmp(ENCFMT_TMP "/fh"), &n);
-        TEST_ASSERT_TRUE(b && n >= 96);
-        ray_enc_hdr_t eh; memcpy(&eh, b + 32, 64);
+        TEST_ASSERT_TRUE(b && n >= RAY_ENC_DIR_OFF);
+        ray_enc_hdr_t eh; memcpy(&eh, b + RAY_ENC_HDR_OFF, 64);
         free(b);
         TEST_ASSERT_EQ_I(eh.index_kind, RAY_IDX_HASH);
         TEST_ASSERT_TRUE(eh.index_off != 0 && eh.index_off % 32 == 0);
@@ -1300,12 +1300,12 @@ static test_result_t test_header_index_meta(void) {
     ray_t* v = i64_ramp(70000);
     ray_t* r = ray_index_attach_zone(&v);
     TEST_ASSERT_FALSE(RAY_IS_ERR(r));
-    ray_index_payload(v->index)->markers |= RAY_MARK_UNIQUE;
+    ray_index_payload(ray_vec_index(v))->markers |= RAY_MARK_UNIQUE;
     TEST_ASSERT_EQ_I(ray_col_save_gen(v, ray_test_tmp(ENCFMT_TMP "/iz"), 2), RAY_OK);
     ray_release(v);
     size_t n; uint8_t* b = read_file(ray_test_tmp(ENCFMT_TMP "/iz"), &n);
     TEST_ASSERT_EQ_I(file_gen(ray_test_tmp(ENCFMT_TMP "/iz")), 2);
-    ray_enc_hdr_t eh; memcpy(&eh, b + 32, 64);
+    ray_enc_hdr_t eh; memcpy(&eh, b + RAY_ENC_HDR_OFF, 64);
     TEST_ASSERT_EQ_I(eh.index_kind, RAY_IDX_ZONE);
     TEST_ASSERT_EQ_I(eh.col_flags, RAY_ENC_FLAG_UNIQUE);
     TEST_ASSERT_EQ_U(eh.index_off, 0);
@@ -1317,7 +1317,7 @@ static test_result_t test_header_index_meta(void) {
     TEST_ASSERT_EQ_I(ray_col_save_gen(v, ray_test_tmp(ENCFMT_TMP "/ic"), 2), RAY_OK);
     ray_release(v);
     b = read_file(ray_test_tmp(ENCFMT_TMP "/ic"), &n);
-    memcpy(&eh, b + 32, 64);
+    memcpy(&eh, b + RAY_ENC_HDR_OFF, 64);
     TEST_ASSERT_EQ_I(eh.index_kind, RAY_IDX_CHUNK_ZONE);
     TEST_ASSERT_EQ_I(eh.col_flags, 0);
     free(b);
@@ -1355,12 +1355,12 @@ static test_result_t test_save_io_failure(void) {
 }
 
 /* One column file, chunk by chunk (ray_encw_chunk) or with ray_encw_chunks. */
-static ray_err_t encw_file(const char* path, int8_t type, uint8_t attrs, const void* data,
+static ray_err_t encw_file(const char* path, int8_t type, uint8_t sym_w, const void* data,
                            size_t esz, int64_t len, uint32_t sc, bool par) {
     FILE* f = fopen(path, "wb+");
     if (!f) return RAY_ERR_IO;
     ray_encw_t w;
-    ray_err_t e = ray_encw_begin(&w, f, type, attrs, len, sc, 0, 0);
+    ray_err_t e = ray_encw_begin(&w, f, type, 0, sym_w, len, sc, 0, 0);
     if (e == RAY_OK && par) e = ray_encw_chunks(&w, data, esz, NULL);
     for (int64_t c = 0; e == RAY_OK && !par && c < w.n_chunks; c++) {
         int64_t n = len - c * RAY_ENC_CHUNK;
@@ -1392,7 +1392,7 @@ static test_result_t test_chunks_core_count(void) {
         if (c == 5 && i % 777 == 0) f64[i] = NULL_F64;
         sym[i] = 1 + (uint32_t)(((uint64_t)i * 2654435761u) % 5000);
     }
-    const struct { const char* name; int8_t type; uint8_t attrs; const void* data; size_t esz; uint32_t sc; } col[3] = {
+    const struct { const char* name; int8_t type; uint8_t sym_w; const void* data; size_t esz; uint32_t sc; } col[3] = {
         { "i64", RAY_I64, 0, i64, 8, 0 },
         { "f64", RAY_F64, 0, f64, 8, 0 },
         { "sym", RAY_SYM, RAY_SYM_W32, sym, 4, 6000 },
@@ -1403,14 +1403,14 @@ static test_result_t test_chunks_core_count(void) {
     char path[512];
     for (int k = 0; k < 3 && ok; k++) {
         snprintf(path, sizeof path, "%s/%s.ref", ray_test_tmp(ENCFMT_TMP), col[k].name);
-        ok = encw_file(path, col[k].type, col[k].attrs, col[k].data, col[k].esz, N, col[k].sc, false) == RAY_OK;
+        ok = encw_file(path, col[k].type, col[k].sym_w, col[k].data, col[k].esz, N, col[k].sc, false) == RAY_OK;
         size_t nr = 0; uint8_t* ref = ok ? read_file(path, &nr) : NULL;
         ok = ok && ref;
         for (int w = 0; w < 3 && ok; w++) {
             ray_pool_destroy();
             if (ray_pool_init_total(ws[w]) != RAY_OK) { ok = false; break; }
             snprintf(path, sizeof path, "%s/%s.par", ray_test_tmp(ENCFMT_TMP), col[k].name);
-            ok = encw_file(path, col[k].type, col[k].attrs, col[k].data, col[k].esz, N, col[k].sc, true) == RAY_OK;
+            ok = encw_file(path, col[k].type, col[k].sym_w, col[k].data, col[k].esz, N, col[k].sc, true) == RAY_OK;
             size_t np = 0; uint8_t* par = ok ? read_file(path, &np) : NULL;
             ok = ok && par;
             if (ok && (np != nr || memcmp(par, ref, nr) != 0)) same = false;

@@ -1,32 +1,30 @@
 ;; @requires: posix  (fixtures/checks run through a POSIX shell via .sys.exec)
-;; On-disk column format generation (the header `order` byte, offset 17).
+;; On-disk column format major (the low 6 bits of the header's `order` byte,
+;; offset 51 of the 64-byte header).
 ;;
-;; Regression: an engine build briefly stamped the generation to 1 and demanded
-;; 1 back, which rejected every pre-existing splayed database — written by
-;; earlier engines that left the byte 0 — with a `version` error surfaced as
-;; "cannot read .d schema".  The shipped layout is generation 0, so generation
-;; 0 (legacy/unstamped) data MUST load, and the version gate must still refuse
-;; an unrecognized generation.
+;; Plain files carry major 4 and encoded files major 5.  Files from the
+;; 32-byte-header era (major 0, unstamped) and any unknown major are refused
+;; with a `version` error: there is no migration, databases are regenerated.
 (.sys.exec "rm -rf /tmp/rfl_colgen_*")
 
 (set T-Gen (table [a b] (list [1 2 3] [10.0 20.0 30.0])))
 
-;; ─── generation-0 (legacy/pre-stamp) data loads ───
-;; Both saves ask for generation 0 explicitly: the byte patched below is the
-;; generation-0 discriminator, which a generation-2 file (the equivalence
-;; pass's default) refuses as corrupt by design.
-;; Force every column file + .d to order==0, mimicking data written before any
-;; version byte existed.  This fails loudly if the generation is ever bumped
-;; back off 0 (writer would stamp non-zero, reader would reject the forced 0s).
-(.db.splayed.set "/tmp/rfl_colgen_legacy/" T-Gen {compress: false})
-(.sys.exec "for f in /tmp/rfl_colgen_legacy/.d /tmp/rfl_colgen_legacy/a /tmp/rfl_colgen_legacy/b; do printf '\\000' | dd of=$f bs=1 seek=17 count=1 conv=notrunc 2>/dev/null; done") -- 0
-(count (.db.splayed.get "/tmp/rfl_colgen_legacy/")) -- 3
-(at (.db.splayed.get "/tmp/rfl_colgen_legacy/") 'a) -- (at T-Gen 'a)
-(at (.db.splayed.get "/tmp/rfl_colgen_legacy/") 'b) -- (at T-Gen 'b)
+;; ─── a current save round-trips ───
+(.db.splayed.set "/tmp/rfl_colgen_ok/" T-Gen {compress: false})
+(count (.db.splayed.get "/tmp/rfl_colgen_ok/")) -- 3
+(at (.db.splayed.get "/tmp/rfl_colgen_ok/") 'a) -- (at T-Gen 'a)
+(at (.db.splayed.get "/tmp/rfl_colgen_ok/") 'b) -- (at T-Gen 'b)
+;; the stamped byte is major 4
+(.sys.exec "[ \"$(xxd -s 51 -l 1 -p /tmp/rfl_colgen_ok/a)\" = 04 ]") -- 0
 
-;; ─── the version gate still rejects an unknown generation ───
-;; Stamp the .d header's order byte to 0x07 and confirm the load is refused
-;; (proves the check did not regress into accepting everything).
+;; ─── an old (major 0) file is refused ───
+(.db.splayed.set "/tmp/rfl_colgen_legacy/" T-Gen {compress: false})
+(.sys.exec "for f in /tmp/rfl_colgen_legacy/.d /tmp/rfl_colgen_legacy/a /tmp/rfl_colgen_legacy/b; do printf '\\000' | dd of=$f bs=1 seek=51 count=1 conv=notrunc 2>/dev/null; done") -- 0
+(.db.splayed.get "/tmp/rfl_colgen_legacy/") !- version
+
+;; ─── an unknown major is refused ───
 (.db.splayed.set "/tmp/rfl_colgen_bad/" T-Gen {compress: false})
-(.sys.exec "printf '\\007' | dd of=/tmp/rfl_colgen_bad/.d bs=1 seek=17 count=1 conv=notrunc 2>/dev/null") -- 0
+(.sys.exec "printf '\\007' | dd of=/tmp/rfl_colgen_bad/.d bs=1 seek=51 count=1 conv=notrunc 2>/dev/null") -- 0
 (.db.splayed.get "/tmp/rfl_colgen_bad/") !- version
+
+(.sys.exec "rm -rf /tmp/rfl_colgen_*")

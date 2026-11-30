@@ -113,7 +113,7 @@ static test_result_t test_header_zeroed(void) {
 
     /* Check aux region is zeroed */
     for (int i = 0; i < 16; i++) {
-        TEST_ASSERT_EQ_U(v->aux[i], 0);
+        TEST_ASSERT_EQ_U(v->b16[i], 0);
     }
     /* type and attrs should be 0 */
     TEST_ASSERT_EQ_I(v->type, 0);
@@ -160,7 +160,7 @@ static test_result_t test_small_block_reuse(void) {
 static test_result_t test_pool_growth(void) {
     /* Allocate blocks until we exhaust the first 32 MiB pool.
      * Each block is 2^15 = 32 KiB, so ~1024 blocks to fill 32 MiB. */
-    size_t block_data_size = (1 << 15) - 32;  /* order 15 (32B ray_t header) */
+    size_t block_data_size = (1 << 15) - RAY_HDR_SIZE;  /* order 15 */
     int count = 0;
     ray_t* blocks[4096];
     for (int i = 0; i < 4096; i++) {
@@ -212,7 +212,7 @@ static test_result_t test_coalescing(void) {
     /* Allocate two blocks of order 10 (1024 bytes each), then free them.
      * After freeing both, they should coalesce into a larger block.
      * Verify by allocating one block of order 11 (2048 bytes). */
-    size_t data_size = (1 << 10) - 32;  /* order 10 (32B ray_t header) */
+    size_t data_size = (1 << 10) - RAY_HDR_SIZE;  /* order 10 (32B ray_t header) */
     ray_t* a = ray_alloc(data_size);
     ray_t* b = ray_alloc(data_size);
     TEST_ASSERT_NOT_NULL(a);
@@ -222,7 +222,7 @@ static test_result_t test_coalescing(void) {
     ray_free(b);
 
     /* Now allocate a block that requires order 11 */
-    size_t bigger = (1 << 11) - 32;
+    size_t bigger = (1 << 11) - RAY_HDR_SIZE;
     ray_t* c = ray_alloc(bigger);
     TEST_ASSERT_NOT_NULL(c);
 
@@ -310,19 +310,19 @@ static test_result_t test_various_sizes(void) {
 /* ---- Order computation ------------------------------------------------- */
 
 static test_result_t test_order_for_size(void) {
-    /* 0 data bytes -> need 32 bytes total (32B ray_t header) -> order 6 (2^6=64) */
+    /* 0 data bytes -> 64 bytes (the 64B ray_t header) -> order 6 (2^6=64) */
     TEST_ASSERT_EQ_U(ray_order_for_size(0), 6);
 
-    /* 1 data byte -> 33 bytes -> order 6 (2^6=64) */
-    TEST_ASSERT_EQ_U(ray_order_for_size(1), 6);
+    /* 1 data byte -> 65 bytes -> order 7 (2^7=128) */
+    TEST_ASSERT_EQ_U(ray_order_for_size(1), 7);
 
-    /* 32 data bytes -> 64 bytes -> order 6 (exact fit) */
-    TEST_ASSERT_EQ_U(ray_order_for_size(32), 6);
+    /* 64 data bytes -> 128 bytes -> order 7 (exact fit) */
+    TEST_ASSERT_EQ_U(ray_order_for_size(64), 7);
 
-    /* 33 data bytes -> 65 bytes -> order 7 (2^7=128) */
-    TEST_ASSERT_EQ_U(ray_order_for_size(33), 7);
+    /* 65 data bytes -> 129 bytes -> order 8 (2^8=256) */
+    TEST_ASSERT_EQ_U(ray_order_for_size(65), 8);
 
-    /* 800 data bytes (100 i64s) -> 832 bytes -> order 10 (2^10=1024) */
+    /* 800 data bytes (100 i64s) -> 864 bytes -> order 10 (2^10=1024) */
     TEST_ASSERT_EQ_U(ray_order_for_size(800), 10);
 
     PASS();

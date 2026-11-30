@@ -28,6 +28,7 @@
 #include "lang/format.h"   /* ray_type_name (error context) */
 #include "core/platform.h" /* ray_stack_short: the depth guard */
 #include "lang/env.h"       /* ray_env_query_scope_above */
+#include "vec/bits.h"      /* Bits operands of and / or / not */
 
 #include <assert.h>
 #include "ops/hash.h"
@@ -559,28 +560,23 @@ ray_t* ray_neq_fn(ray_t* a, ray_t* b) {
 /* op must be a BITWISE operator (& / |): the short-circuit forms compile
  * to a branch per element, which mispredicts on mixed masks (~10x).  The
  * != 0 normalization keeps non-canonical bytes truthy and vectorizes. */
-#define BOOL_VEC_BINOP(a, b, op) do {                       \
+/* and / or of byte BOOL vectors, and of a byte BOOL vector with a truth
+ * value: Bits out, packed a word at a time (vec/bits.h). */
+#define BOOL_VEC_BINOP(a, b, bop) do {                      \
     int64_t n = a->len < b->len ? a->len : b->len;        \
-    ray_t* r = ray_vec_new(RAY_BOOL, n);                   \
-    if (RAY_IS_ERR(r)) return r;                           \
-    const uint8_t* restrict da = (const uint8_t*)ray_data(a); \
-    const uint8_t* restrict db = (const uint8_t*)ray_data(b); \
-    uint8_t* restrict dr = (uint8_t*)ray_data(r);          \
-    for (int64_t i = 0; i < n; i++)                        \
-        dr[i] = (uint8_t)((da[i] != 0) op (db[i] != 0));   \
-    r->len = n;                                            \
-    return r;                                              \
+    const uint8_t* da = (const uint8_t*)ray_data(a);       \
+    const uint8_t* db = (const uint8_t*)ray_data(b);       \
+    if (n && (!da || !db)) return ray_error("oom", NULL);  \
+    return ray_bits_of_bytes2(bop, da, db, n);             \
 } while(0)
 
-#define BOOL_VEC_SCALAR_L(vec, sv, op) do {                 \
+/* (and v s): v when s, else all false; (or v s): all true when s, else v */
+#define BOOL_VEC_SCALAR_L(vec, sv, is_and) do {             \
     int64_t n = vec->len;                                  \
-    ray_t* r = ray_vec_new(RAY_BOOL, n);                   \
-    if (RAY_IS_ERR(r)) return r;                           \
-    bool* dv = (bool*)ray_data(vec);                       \
-    bool* dr = (bool*)ray_data(r);                         \
-    for (int64_t i = 0; i < n; i++) dr[i] = dv[i] op sv;  \
-    r->len = n;                                            \
-    return r;                                              \
+    if ((is_and) ? !(sv) : (sv)) return ray_bits_const(n, !(is_and)); \
+    const uint8_t* dv = (const uint8_t*)ray_data(vec);     \
+    if (n && !dv) return ray_error("oom", NULL);           \
+    return ray_bits_of_bytes(dv, n, false);                \
 } while(0)
 
 /* and/or with a collection operand that is not a BOOL vector — a LIST, or
@@ -637,37 +633,59 @@ static inline bool is_bool_vec(ray_t* x) {
     return ray_is_vec(x) && x->type == RAY_BOOL;
 }
 
+/* A Bits vector against a BOOL vector of any encoding, or against any atom
+ * (its truth broadcasts, as BOOL_VEC_SCALAR_L does). */
+static inline bool bits_logic_pair(ray_t* a, ray_t* b) {
+    bool ab = a->type == RAY_BOOL && ray_is_bits(a), bb = b->type == RAY_BOOL && ray_is_bits(b);
+    if (!ab && !bb) return false;
+    return (is_bool_vec(a) || ray_is_atom(a)) && (is_bool_vec(b) || ray_is_atom(b));
+}
+
+/* and / or with a Bits operand: Bits out, read in place (vec/bits.h). */
+static ray_t* bits_logic(ray_bits_op_t op, const char* name, ray_t* a, ray_t* b) {
+    if (a->type == RAY_BOOL && b->type == RAY_BOOL) {
+        if (a->len != b->len)
+            return ray_error("length", "%s: operand lengths must match, got %lld and %lld",
+                             name, (long long)a->len, (long long)b->len);
+        return ray_is_bits(a) ? ray_bits_binop(op, a, b) : ray_bits_binop(op, b, a);
+    }
+    ray_t* v = a->type == RAY_BOOL ? a : b;
+    return ray_bits_binop_scalar(op, v, is_truthy(v == a ? b : a));
+}
+
 ray_t* ray_and_fn(ray_t* a, ray_t* b) {
+    if (RAY_UNLIKELY(bits_logic_pair(a, b))) return bits_logic(RAY_BITS_AND, "and", a, b);
     /* Element-wise for bool vectors */
     if (is_bool_vec(a) && is_bool_vec(b)) {
         if (a->len != b->len)
             return ray_error("length", "and: operand lengths must match, got %lld and %lld",
                              (long long)a->len, (long long)b->len);
-        BOOL_VEC_BINOP(a, b, &);
+        BOOL_VEC_BINOP(a, b, RAY_BITS_AND);
     }
     /* Scalar broadcast: vec and scalar */
     if (is_bool_vec(a) && ray_is_atom(b))
-        BOOL_VEC_SCALAR_L(a, is_truthy(b), &&);
+        BOOL_VEC_SCALAR_L(a, is_truthy(b), true);
     if (ray_is_atom(a) && is_bool_vec(b))
-        BOOL_VEC_SCALAR_L(b, is_truthy(a), &&);
+        BOOL_VEC_SCALAR_L(b, is_truthy(a), true);
     if (is_collection(a) || is_collection(b))
         return logic_map(ray_and_fn, "and", a, b);
     return make_bool((is_truthy(a) && is_truthy(b)) ? 1 : 0);
 }
 
 ray_t* ray_or_fn(ray_t* a, ray_t* b) {
+    if (RAY_UNLIKELY(bits_logic_pair(a, b))) return bits_logic(RAY_BITS_OR, "or", a, b);
     /* Element-wise for bool vectors */
     if (is_bool_vec(a) && is_bool_vec(b)) {
         if (a->len != b->len)
             return ray_error("length", "or: operand lengths must match, got %lld and %lld",
                              (long long)a->len, (long long)b->len);
-        BOOL_VEC_BINOP(a, b, |);
+        BOOL_VEC_BINOP(a, b, RAY_BITS_OR);
     }
     /* Scalar broadcast */
     if (is_bool_vec(a) && ray_is_atom(b))
-        BOOL_VEC_SCALAR_L(a, is_truthy(b), ||);
+        BOOL_VEC_SCALAR_L(a, is_truthy(b), false);
     if (ray_is_atom(a) && is_bool_vec(b))
-        BOOL_VEC_SCALAR_L(b, is_truthy(a), ||);
+        BOOL_VEC_SCALAR_L(b, is_truthy(a), false);
     if (is_collection(a) || is_collection(b))
         return logic_map(ray_or_fn, "or", a, b);
     return make_bool((is_truthy(a) || is_truthy(b)) ? 1 : 0);
@@ -788,6 +806,7 @@ static ray_t* or_vary_impl(ray_t** args, int64_t n, int8_t* rows) {
 static ray_t* not_c(ray_t* x);
 static _Thread_local ray_walk_memo_t g_not_memo;
 static ray_t* not_run(void* p) { return not_c((ray_t*)p); }
+static bool not_num_fill(void* vx, int64_t start, int64_t rows, uint8_t* dr);
 ray_t* ray_not_fn(ray_t* x) {
     if (RAY_LIKELY(!x || RAY_IS_ERR(x) || x->type != RAY_LIST || !ray_wm_reused(x)))
         return not_c(x);
@@ -799,14 +818,10 @@ static ray_t* not_c(ray_t* x) {
         return ray_error("limit", "not: value nested too deep for this thread's stack");
     /* Element-wise for bool vectors */
     if (ray_is_vec(x) && x->type == RAY_BOOL) {
-        int64_t n = x->len;
-        ray_t* r = ray_vec_new(RAY_BOOL, n);
-        if (RAY_IS_ERR(r)) return r;
-        bool* src = (bool*)ray_data(x);
-        bool* dr = (bool*)ray_data(r);
-        for (int64_t i = 0; i < n; i++) dr[i] = !src[i];
-        r->len = n;
-        return r;
+        if (RAY_UNLIKELY(ray_is_bits(x))) return ray_bits_not(x);   /* Bits -> Bits, in place */
+        const uint8_t* src = (const uint8_t*)ray_data(x);
+        if (x->len && !src) return ray_error("oom", NULL);
+        return ray_bits_of_bytes(src, x->len, true);   /* Bits out, packed a word at a time */
     }
     /* Element-wise for numeric and temporal vectors too, as the compiled
      * `not` is: true where the cell is zero or null.  It used to answer one
@@ -817,26 +832,7 @@ static ray_t* not_c(ray_t* x) {
                           x->type == RAY_F32 || x->type == RAY_F64 ||
                           x->type == RAY_DATE || x->type == RAY_TIME ||
                           x->type == RAY_TIMESTAMP || x->type == RAY_TIMESPAN)) {
-        int64_t n = x->len;
-        ray_t* r = ray_vec_new(RAY_BOOL, n);
-        if (RAY_IS_ERR(r)) return r;
-        uint8_t* dr = (uint8_t*)ray_data(r);
-        const void* src = ray_data(x);
-        for (int64_t i = 0; i < n; i++) {
-            bool z;
-            switch (x->type) {
-                case RAY_U8:  z = ((const uint8_t*)src)[i] == 0; break;
-                case RAY_I16: z = ((const int16_t*)src)[i] == 0; break;
-                case RAY_I32: case RAY_DATE: case RAY_TIME:
-                              z = ((const int32_t*)src)[i] == 0; break;
-                case RAY_F32: z = ((const float*)src)[i] == 0.0f; break;
-                case RAY_F64: z = ((const double*)src)[i] == 0.0; break;
-                default:      z = ((const int64_t*)src)[i] == 0; break;
-            }
-            dr[i] = z || ray_vec_is_null(x, i);
-        }
-        r->len = n;
-        return r;
+        return ray_bits_build(x->len, not_num_fill, x, true);
     }
     /* `not` has no meaning for the cells of a STR, SYM or GUID vector.  It
      * used to fall through to the atom rule and answer one boolean for the
@@ -1014,4 +1010,29 @@ static inline ray_t* identical_c(ray_t* a, ray_t* b) {
         return make_bool(1);
     }
     return ray_eq_fn(a, b);
+}
+
+/* `not` of a numeric or temporal vector, one block of rows as bytes (the
+ * ray_bits_build fill): true where the cell is zero or null. */
+static bool not_num_fill(void* vx, int64_t start, int64_t rows, uint8_t* dr) {
+    ray_t* x = (ray_t*)vx;
+    const void* src = ray_data(x);
+    if (!src) return false;
+    for (int64_t j = 0; j < rows; j++) {
+        int64_t i = start + j;
+        {
+            bool z;
+            switch (x->type) {
+                case RAY_U8:  z = ((const uint8_t*)src)[i] == 0; break;
+                case RAY_I16: z = ((const int16_t*)src)[i] == 0; break;
+                case RAY_I32: case RAY_DATE: case RAY_TIME:
+                              z = ((const int32_t*)src)[i] == 0; break;
+                case RAY_F32: z = ((const float*)src)[i] == 0.0f; break;
+                case RAY_F64: z = ((const double*)src)[i] == 0.0; break;
+                default:      z = ((const int64_t*)src)[i] == 0; break;
+            }
+            dr[j] = z || ray_vec_is_null(x, i);
+        }
+    }
+    return true;
 }

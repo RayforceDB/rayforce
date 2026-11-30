@@ -1,0 +1,133 @@
+;; packed_decodes.rfl — which consumers read a Packed vector in place.
+;;
+;; `.sys.decodes` counts the decodes ray_data makes per decoding encoding.
+;; `dec8` / `dec16` / `dec32` run f on a fresh Packed vector (3000 rows, 8,
+;; 16 and 32-bit lanes, a negative base, a null every 7 rows) and answer how
+;; many Packed decodes the call made: the in-place consumers and the readers
+;; that generate rows make none.
+(set K (fn [] (at (.sys.decodes) 'packed)))
+(set P (fn [v] (.sys.encode v 'plain)))
+(set nul (fn [p] (P (at p (+ (P (til (count p))) (* (count p) (as 'I64 (== (% (P (til (count p))) 7) 3))))))))
+(set p8 (nul (- (% (* (P (til 3000)) 13) 200) 50)))
+(set p16 (nul (- (% (* (P (til 3000)) 13) 60000) 30000)))
+(set p32 (nul (- (% (* (P (til 3000)) 7919) 4000000000) 2000000000)))
+(set dec (fn [p f] (let r (.sys.encode p 'packed)) (let c0 (K)) (let x (f r)) (- (K) c0)))
+(set dec8 (fn [f] (dec p8 f)))
+(set dec16 (fn [f] (dec p16 f)))
+(set dec32 (fn [f] (dec p32 f)))
+(set decall (fn [f] (+ (+ (dec8 f) (dec16 f)) (dec32 f))))
+(key (.sys.decodes)) -- ['stored 'bits 'range 'const 'packed 'dict 'gather 'delta 'runs]
+(.sys.enc (.sys.encode p8 'packed)) -- 'packed
+(.mem.objsize (.sys.encode p8 'packed)) -- (+ 64 3000)
+(.mem.objsize (.sys.encode p16 'packed)) -- (+ 64 6000)
+(.mem.objsize (.sys.encode p32 'packed)) -- (+ 64 12000)
+
+;; in-place reductions, element access, shape ops
+(decall sum) -- 0
+(decall avg) -- 0
+(decall min) -- 0
+(decall max) -- 0
+(decall first) -- 0
+(decall last) -- 0
+(decall count) -- 0
+(decall reverse) -- 0
+(decall asc) -- 0
+(decall desc) -- 0
+(decall iasc) -- 0
+(decall idesc) -- 0
+(decall deltas) -- 0
+(decall ser) -- 0
+(decall (fn [r] (format "%" r))) -- 0
+(decall (fn [r] (at r 1500))) -- 0
+(decall (fn [r] (at r [3 1 2999 5000]))) -- 0
+(decall (fn [r] (take r 10))) -- 0
+(decall (fn [r] (take r -10))) -- 0
+(decall (fn [r] (take r 5000))) -- 0
+(decall (fn [r] (drop r 10))) -- 0
+(decall (fn [r] (concat r r))) -- 0
+(decall (fn [r] (as 'I64 r))) -- 0
+(decall (fn [r] (as 'F64 r))) -- 0
+(decall (fn [r] (.mem.objsize r))) -- 0
+(decall (fn [r] (.sys.enc r))) -- 0
+(decall (fn [r] (.sys.encode r 'plain))) -- 0
+(dec8 distinct) -- 0
+(dec16 distinct) -- 0
+
+;; comparisons, within, in, arithmetic with a constant
+(decall (fn [r] (> r 10))) -- 0
+(decall (fn [r] (<= 10 r))) -- 0
+(decall (fn [r] (== r 7))) -- 0
+(decall (fn [r] (!= r 0Nl))) -- 0
+(decall (fn [r] (where (> r 10)))) -- 0
+(decall (fn [r] (count (where (> r 10))))) -- 0
+(decall (fn [r] (within r [-10 10]))) -- 0
+(decall (fn [r] (in r [1 2 3]))) -- 0
+(decall (fn [r] (+ r 7))) -- 0
+(decall (fn [r] (- r 7))) -- 0
+(decall (fn [r] (div r 7))) -- 0
+(decall (fn [r] (% r 7))) -- 0
+(decall (fn [r] (xbar r 7))) -- 0
+
+(decall med) -- 0
+(decall dev) -- 0
+(dec8 group) -- 0
+(dec16 group) -- 0
+(decall (fn [r] (format "%" (group r)))) -- (+ (dec32 group) 0)
+(dec32 (fn [r] (xbar r 3))) -- 0
+(dec32 (fn [r] (within r [-1000000000 1000000000]))) -- 0
+
+;; queries: scans, groups and sorts read a morsel at a time
+(set tb (fn [r] (table [a b] (list r (P (% (til 3000) 5))))))
+(decall (fn [r] (select {from: (tb r) where: (> a 10)}))) -- 0
+(decall (fn [r] (count (select {from: (tb r) where: (> a 10)})))) -- 0
+(decall (fn [r] (select {s: (sum a) mx: (max a) mn: (min a) from: (tb r) by: b}))) -- 0
+(decall (fn [r] (select {s: (sum a) c: (count a) from: (tb r)}))) -- 0
+(decall (fn [r] (select {x: (+ a 1) from: (tb r)}))) -- 0
+(decall (fn [r] (select {s: (sum b) from: (tb r) by: a}))) -- 0
+(decall (fn [r] (xasc (tb r) 'a))) -- 0
+(decall (fn [r] (select {from: (tb r) desc: a take: 5}))) -- 0
+
+;; rand: Packed, read in place
+(set rr (fn [f] (let r (rand 3000 200)) (let c0 (K)) (let x (f r)) (- (K) c0)))
+(rr sum) -- 0
+(rr (fn [r] (where (> r 5)))) -- 0
+(rr distinct) -- 0
+(rr asc) -- 0
+(rr (fn [r] (+ r 1))) -- 0
+
+;; an unaware consumer decodes once, then reads the pin
+(set r0 (.sys.encode p8 'packed))
+(set c0 (K))
+(set y (sum (* 1.5 r0)))
+(set c1 (K))
+(set y (sum (* 2.5 r0)))
+(- (K) c1) -- 0
+
+;; read in place since the producers stage: hashing and searching the
+;; lanes, running scans, top-k keys; `decf` forces a lazy answer (ser)
+(set decf (fn [p f] (let r (.sys.encode p 'packed)) (let c0 (K)) (let x (ser (f r))) (- (K) c0)))
+(set decfall (fn [f] (+ (+ (decf p8 f) (decf p16 f)) (decf p32 f))))
+(decfall distinct) -- 0
+(decfall group) -- 0
+(decfall (fn [r] (top r 5))) -- 0
+(decfall (fn [r] (bot r 5))) -- 0
+(decfall (fn [r] (bin (asc r) [0 -100 100]))) -- 0
+(decfall (fn [r] (binr (asc r) 7))) -- 0
+(decfall (fn [r] (except r [1 2 3]))) -- 0
+(decfall (fn [r] (except [1 2 3] r))) -- 0
+(decfall (fn [r] (union r [1 2]))) -- 0
+(decfall (fn [r] (sect r [1 2]))) -- 0
+(decfall (fn [r] (find r [5 7 -50]))) -- 0
+(decfall (fn [r] (in [5 7 -50] r))) -- 0
+(decfall sums) -- 0
+(decfall maxs) -- 0
+(decfall mins) -- 0
+(decfall differ) -- 0
+(decfall (fn [r] (msum 3 r))) -- 0
+(decfall (fn [r] (scan + r))) -- 0
+(decfall (fn [r] (concat r [1 2 3]))) -- 0
+(decfall (fn [r] (concat [1 2 3] r))) -- 0
+(decfall abs) -- 0
+(decfall neg) -- 0
+(decfall iasc) -- 0
+(decfall rank) -- 0

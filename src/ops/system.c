@@ -43,6 +43,11 @@
 #include "core/qlog.h"      /* g_qlog — (.sys.querylog) */
 #include "lang/callprof.h"  /* (.sys.profile) */
 #include "store/serde.h"
+#include "vec/bits.h"
+#include "vec/vdict.h"
+#include "vec/gather.h"
+#include "vec/delta.h"
+#include "vec/runs.h"
 #include "store/enccol.h"
 #include "store/splay.h"
 #include "store/col.h"     /* ray_col_limit_msg: why a save refused */
@@ -220,20 +225,22 @@ ray_t* ray_set_splayed_fn(ray_t** args, int64_t n) {
                              a ? ray_type_name(a->type) : "null");
         }
     }
-    /* options: compress (true/false), symfile ('shared/'column) and index
+    /* options: compress (true/false), symfile ('shared/'column), index
      * (true/false: false builds no automatic dictionary or chunk zone; an
      * index the column already carries is written as usual; true also keeps
-     * a generation-2 dictionary absent leaves out for its size) and durable
-     * (true/false: false takes the bulk path, no fsync) */
+     * a generation-2 dictionary absent leaves out for its size), durable
+     * (true/false: false takes the bulk path, no fsync) and encode
+     * (true/false: false writes every fixed-width column as plain rows) */
     ray_t* okeys = opts ? ray_dict_keys(opts) : NULL;
     for (int64_t i = 0; okeys && okeys->type == RAY_SYM && i < okeys->len; i++) {
         ray_t* k = ray_sym_vec_cell(okeys, i);
         bool known = k && ((ray_str_len(k) == 8 && memcmp(ray_str_ptr(k), "compress", 8) == 0) ||
                            (ray_str_len(k) == 7 && memcmp(ray_str_ptr(k), "symfile", 7) == 0) ||
                            (ray_str_len(k) == 5 && memcmp(ray_str_ptr(k), "index", 5) == 0) ||
-                           (ray_str_len(k) == 7 && memcmp(ray_str_ptr(k), "durable", 7) == 0));
+                           (ray_str_len(k) == 7 && memcmp(ray_str_ptr(k), "durable", 7) == 0) ||
+                           (ray_str_len(k) == 6 && memcmp(ray_str_ptr(k), "encode", 6) == 0));
         if (!known)
-            return ray_error("domain", "unknown option '%.*s' (compress, symfile, index and durable are accepted)",
+            return ray_error("domain", "unknown option '%.*s' (compress, symfile, index, durable and encode are accepted)",
                              k ? (int)ray_str_len(k) : 1, k ? ray_str_ptr(k) : "?");
     }
     ray_compress_t mode;
@@ -248,25 +255,31 @@ ray_t* ray_set_splayed_fn(ray_t** args, int64_t n) {
     bool durable;
     oerr = ray_splay_durable_opt_parse(opts, &durable);
     if (oerr) return oerr;
+    bool encode;
+    oerr = ray_splay_encode_opt_parse(opts, &encode);
+    if (oerr) return oerr;
     if (!sym_given) sym_path = splay_resolve_sym(dir, sym, sizeof(sym), true);
     /* A symfile per column has no shared symfile to name, and the segments
      * of a parted table resolve over its one root symfile: 'column takes
      * neither a symfile path nor a partition directory (whose convention
      * resolves to the parted root's symfile, not dir/.sym). */
-    if (layout == RAY_SYMFILE_COLUMN) {
+    if (layout != RAY_SYMFILE_SHARED) {
         char own[1024];
         size_t dlen = strlen(dir);
         while (dlen > 1 && dir[dlen - 1] == '/') dlen--;
         int on = snprintf(own, sizeof(own), "%.*s/.sym", (int)dlen, dir);
         bool partition = sym_path && on > 0 && (size_t)on < sizeof(own) && strcmp(own, sym_path) != 0;
-        if (sym_given || partition)
+        if (layout == RAY_SYMFILE_AUTO) {
+            /* the default: shared for a named symfile or a partition */
+            if (sym_given || partition) layout = RAY_SYMFILE_SHARED;
+        } else if (sym_given || partition)
             return ray_error("domain", sym_given
                 ? ".db.splayed.set: a symfile path with symfile 'column"
                 : ".db.splayed.set: symfile 'column for a partition of a parted table");
     }
 
     (void)ray_col_limit_msg();   /* a stale reason from an earlier save */
-    ray_err_t err = ray_splay_save_layout(tbl, dir, sym_path, mode, layout, index, durable);
+    ray_err_t err = ray_splay_save_layout(tbl, dir, sym_path, mode, layout, index, durable, encode);
     if (err == RAY_ERR_LIMIT) {
         const char* why = ray_col_limit_msg();
         if (why) return ray_error("limit", "%s", why);
@@ -795,7 +808,12 @@ static bool objsize_seen_insert(ray_objsize_walk_t* w, ray_t* p, bool* ok) {
 }
 
 static size_t objsize_shallow(ray_t* v) {
-    if (v->attrs & RAY_ATTR_SLICE) return sizeof(ray_t);
+    if (v->enc & RAY_VENC_NONRESIDENT)   /* a View, Stored, Range or Const header; Bits owns its bit payload, Packed its lanes, Dict its codes, Delta its blocks */
+        return sizeof(ray_t) + (ray_is_bits(v) ? ray_bits_payload_bytes(v->len) :
+                                ray_is_lanes(v) ? (size_t)v->len * ray_packed_lw(v) :
+                                ray_is_delta(v) ? ray_delta_size(v) :
+                                ray_is_vdictb(v) ? ray_vdictb_bytes(v->len, ray_vdictb_bits(v)) :
+                                ray_is_runs(v) ? ray_runs_bytes(v->type, ray_runs_n(v)) : 0);
     if (v->type == RAY_LAMBDA)
         return sizeof(ray_t) + LAMBDA_SLOTS * sizeof(ray_t*);
     if (v->type == RAY_INDEX)
@@ -857,30 +875,35 @@ static bool objsize_push_children(ray_objsize_walk_t* w, ray_t* v) {
             OBJSIZE_PUSH(v->obj);
         return true;
     }
-    if (v->type == RAY_ENCCOL) {          /* the decoded cache (and its index), the parted wrapper */
+    if (ray_is_stored(v)) {          /* the decoded cache (and its index), the parted wrapper,
+                                      * the sidecar (pinned decode) and the pool published with it */
         ray_t* kids[2];
         int nk = ray_enccol_children(v, kids);
         for (int i = 0; i < nk; i++) OBJSIZE_PUSH(kids[i]);
+        if (v->side) OBJSIZE_PUSH(v->side);
+        if (v->type == RAY_STR && v->str_pool) OBJSIZE_PUSH(v->str_pool);
         return true;
     }
-    if (v->attrs & RAY_ATTR_SLICE) {
+    if (ray_is_view(v)) {
         OBJSIZE_PUSH(v->slice_parent);
         return true;
     }
+    if (ray_is_dict_any(v)) OBJSIZE_PUSH(v->enc_dict);   /* a Dict's dictionary (shared: counted once) */
+    if (ray_is_gather(v)) {                            /* a Gather's source and positions (shared: counted once) */
+        OBJSIZE_PUSH(v->enc_src);
+        OBJSIZE_PUSH(v->enc_pos);
+    }
+    if (ray_is_delta(v) && ray_delta_is_win(v)) OBJSIZE_PUSH((ray_t*)v->ctx);   /* a Delta window's parent (shared) */
     if (v->type == RAY_INDEX)
         return objsize_push_index_children(w, ray_index_payload(v));
-    if (v->attrs & RAY_ATTR_HAS_INDEX) {
-        OBJSIZE_PUSH(v->index);
-        /* An indexed STR vector still owns its external character pool in
-         * aux bytes 8..15; the index pointer only occupies bytes 0..7. */
-        if (v->type == RAY_STR && v->str_pool)
-            OBJSIZE_PUSH(v->str_pool);
-        /* A TABLE carries the keyed-upsert map here, but its schema and
-         * columns are still its own children: returning now would report a
-         * mapped table as nothing but its map.  Fall through to the arm
-         * below.  Only a vector has nothing further to walk. */
-        if (v->type != RAY_TABLE) return true;
+    if (v->type == RAY_SIDECAR) {
+        OBJSIZE_PUSH(v->sc_index);
+        OBJSIZE_PUSH(v->sc_decoded);
+        return true;
     }
+    /* The sidecar (index, pinned decode); this block's own children follow
+     * (a TABLE's schema and columns, a STR vector's pool). */
+    if (v->side) OBJSIZE_PUSH(v->side);
     if (v->type == RAY_STR && v->str_pool)
         OBJSIZE_PUSH(v->str_pool);
     if (RAY_IS_PARTED(v->type)) {
@@ -1479,6 +1502,221 @@ ray_t* ray_internals_fn(ray_t** args, int64_t n) {
 #endif
     vals = ray_list_append_take(vals, v2); ray_release(v2);
 
+    return ray_dict_new(keys, vals);
+}
+
+/* ---- Physical encodings (include/rayforce.h, RAY_VENC_*) ----
+ * Encodings are invisible to the language; these builtins name and force
+ * them so tests and diagnostics can reach the encoding-aware paths. */
+
+static const char* enc_name(ray_t* x) {
+    if (ray_is_atom(x) || !(ray_is_vec(x) || RAY_IS_PARTED(x->type))) return "plain";
+    switch (RAY_VENC_KIND(x->enc)) {
+    case RAY_VENC_VIEW:   return "view";
+    case RAY_VENC_STORED: return "stored";
+    case RAY_VENC_BITS:   return "bits";
+    case RAY_VENC_RANGE:  return "range";
+    case RAY_VENC_CONST:  return "const";
+    case RAY_VENC_PACKED: return "packed";
+    case RAY_VENC_DICT:   return "dict";
+    case RAY_VENC_GATHER: return "gather";
+    case RAY_VENC_DELTA:  return "delta";
+    case RAY_VENC_DICTB:  return "dict";      /* a Dict with sub-byte codes */
+    case RAY_VENC_RUNS:   return "runs";
+    default: break;
+    }
+    switch (x->enc) {
+    case RAY_VENC_CODES8:  return "codes8";
+    case RAY_VENC_CODES16: return "codes16";
+    case RAY_VENC_CODES32: return "codes32";
+    default:               return "plain";
+    }
+}
+
+/* (.sys.enc x) — the physical encoding of x as a symbol. */
+ray_t* ray_sys_enc_fn(ray_t* x) {
+    if (ray_is_lazy(x)) return ray_error("type", ".sys.enc: expects a value, got a lazy result");
+    const char* n = enc_name(x);
+    return ray_sym(ray_sym_intern(n, strlen(n)));
+}
+
+/* x's elements as a fresh PLAIN vector of its type (a SYM at 8-byte width
+ * over x's domain, a STR with its own pool). */
+static ray_t* enc_plain_copy(ray_t* x) {
+    int64_t n = x->len;
+    if (ray_is_bits(x)) return ray_bits_decode(x);
+    if (ray_is_fill(x)) return ray_fill_decode(x);
+    if (x->type == RAY_STR) {
+        ray_t* out = ray_vec_new(RAY_STR, n);
+        for (int64_t i = 0; i < n && out && !RAY_IS_ERR(out); i++) {
+            size_t l = 0;
+            const char* p = ray_str_vec_get(x, i, &l);
+            out = ray_str_vec_append_take(out, p ? p : "", p ? l : 0);
+        }
+        if (out && !RAY_IS_ERR(out)) out->attrs |= x->attrs & RAY_ATTR_HAS_NULLS;
+        return out ? out : ray_error("oom", NULL);
+    }
+    const void* src = ray_data(x);
+    if (!src && n) return ray_error("oom", NULL);
+    ray_t* out;
+    if (x->type == RAY_SYM) {
+        out = ray_sym_vec_new(RAY_SYM_W64, n);
+        if (!out || RAY_IS_ERR(out)) return out ? out : ray_error("oom", NULL);
+        int64_t* d = (int64_t*)ray_data(out);
+        uint8_t w = ray_sym_w(x);
+        for (int64_t i = 0; i < n; i++) d[i] = ray_read_sym(src, i, RAY_SYM, w);
+        ray_sym_vec_adopt_domain(out, x);
+    } else {
+        out = ray_vec_new(x->type, n);
+        if (!out || RAY_IS_ERR(out)) return out ? out : ray_error("oom", NULL);
+        if (n) memcpy(ray_data(out), src, (size_t)n * ray_elem_size(x->type));
+    }
+    out->len = n;
+    out->attrs |= x->attrs & (RAY_ATTR_HAS_NULLS | RAY_ATTR_SORTED);
+    return out;
+}
+
+/* (.sys.encode x 'enc) — an encoded copy of x: 'bits (a BOOL vector of any
+ * encoding), 'range (an integer or integer-temporal vector whose rows step
+ * by one nonzero amount, no nulls), 'const (a fixed-width non-BOOL vector of
+ * one value), 'packed (an I16/I32/I64/DATE/TIME/TIMESTAMP vector whose
+ * values span less than a narrower lane holds: the narrowest such lanes),
+ * 'dict (an F32/F64/I16/I32/I64/DATE/TIME/TIMESTAMP/SYM vector whose
+ * distinct values fit codes narrower than its elements; not a float holding
+ * both zeros or a NaN other than the null), 'delta (an I32/I64/DATE/TIME/
+ * TIMESTAMP vector: a frame of reference per 128-row block), 'dictb (a
+ * 'dict vector of at most 16 values, sub-byte codes; .sys.enc reports it as
+ * 'dict), 'runs (a U8/I16/I32/I64/temporal/F32/F64/SYM vector as runs of
+ * equal rows) or 'plain (any vector).  `type` when the encoding cannot hold
+ * x, `domain` for a name that is not a target encoding. */
+ray_t* ray_sys_encode_fn(ray_t* x, ray_t* e) {
+    if (e->type != -RAY_SYM) return ray_error("type", ".sys.encode: encoding must be a symbol, got %s", ray_type_name(e->type));
+    if (ray_is_lazy(x)) return ray_error("type", ".sys.encode: expects a value, got a lazy result");
+    ray_t* es = ray_sym_str(e->i64);
+    const char* name = es ? ray_str_ptr(es) : "";
+    size_t nl = es ? ray_str_len(es) : 0;
+    bool to_bits = nl == 4 && memcmp(name, "bits", 4) == 0;
+    bool to_plain = nl == 5 && memcmp(name, "plain", 5) == 0;
+    bool to_range = nl == 5 && memcmp(name, "range", 5) == 0;
+    bool to_const = nl == 5 && memcmp(name, "const", 5) == 0;
+    bool to_packed = nl == 6 && memcmp(name, "packed", 6) == 0;
+    bool to_dict = nl == 4 && memcmp(name, "dict", 4) == 0;
+    bool to_delta = nl == 5 && memcmp(name, "delta", 5) == 0;
+    bool to_dictb = nl == 5 && memcmp(name, "dictb", 5) == 0;
+    bool to_runs = nl == 4 && memcmp(name, "runs", 4) == 0;
+    if (!to_bits && !to_plain && !to_range && !to_const && !to_packed && !to_dict && !to_delta && !to_dictb && !to_runs)
+        return ray_error("domain", ".sys.encode: target encoding must be 'plain, 'bits, 'range, 'const, 'packed, 'dict, 'dictb, 'delta or 'runs, got '%.*s", (int)nl, name);
+    if (!ray_is_vec(x))
+        return ray_error("type", ".sys.encode: expects a vector, got %s", ray_type_name(x->type));
+    if (to_bits) {
+        if (x->type != RAY_BOOL)
+            return ray_error("type", ".sys.encode: 'bits holds a B8 vector, got %s", ray_type_name(x->type));
+        if (ray_is_bits(x)) return ray_bits_slice(x, 0, x->len);   /* a copy, as for any input */
+        return ray_bits_from_bool(x);
+    }
+    if (to_packed) {
+        ray_t* r = ray_packed_encode(x);
+        if (r) return r;
+        return ray_error("type", ".sys.encode: 'packed holds an I16/I32/I64/DATE/TIME/TIMESTAMP vector whose values fit lanes narrower than its elements, got %s",
+                         ray_type_name(x->type));
+    }
+    if (to_dict) {
+        ray_t* r = ray_vdict_encode(x);
+        if (r) return r;
+        return ray_error("type", ".sys.encode: 'dict holds an F32/F64/I16/I32/I64/DATE/TIME/TIMESTAMP/SYM vector whose distinct values fit codes narrower than its elements, got %s",
+                         ray_type_name(x->type));
+    }
+    if (to_dictb) {
+        ray_t* d = ray_is_vdictb(x) ? ray_vdictb_slice(x, 0, x->len) : ray_vdict_encode(x);
+        if (d && !RAY_IS_ERR(d) && ray_is_vdict(d)) {
+            ray_t* r = ray_vdictb_narrow(d);
+            ray_release(d);
+            d = r;
+        }
+        if (d) return d;
+        return ray_error("type", ".sys.encode: 'dictb holds a 'dict vector of at most 16 values (15 with a null), got %s",
+                         ray_type_name(x->type));
+    }
+    if (to_runs) {
+        ray_t* r = ray_runs_encode(x);
+        if (r) return r;
+        return ray_error("type", ".sys.encode: 'runs holds a non-empty U8/I16/I32/I64/DATE/TIME/TIMESTAMP/F32/F64/SYM vector, got %s",
+                         ray_type_name(x->type));
+    }
+    if (to_delta) {
+        ray_t* r = ray_delta_encode(x);
+        if (r) return r;
+        return ray_error("type", ".sys.encode: 'delta holds an I32/I64/DATE/TIME/TIMESTAMP vector, got %s",
+                         ray_type_name(x->type));
+    }
+    if (to_range || to_const) {
+        ray_t* r = ray_gen_encode(x, to_range);
+        if (r) return r;
+        return ray_error("type", to_range ? ".sys.encode: 'range holds a null-free U8/I16/I32/I64/DATE/TIME/TIMESTAMP vector stepping by one nonzero amount, got %s"
+                                          : ".sys.encode: 'const holds a fixed-width non-B8 vector of one value, got %s",
+                         ray_type_name(x->type));
+    }
+    return enc_plain_copy(x);
+}
+
+/* (.sys.gather x idx) — the rows of x at the positions idx (an integer
+ * vector of any encoding, each in range) as a Gather over x, whatever the
+ * producers' policy would choose (tests and diagnostics); the narrowest
+ * form when one is free (a View / Range for one ascending run, a Const
+ * source's Const).  `type` when x's type holds no Gather, `index` for a
+ * position out of range. */
+ray_t* ray_sys_gather_fn(ray_t* x, ray_t* idx) {
+    if (ray_is_lazy(x) || ray_is_lazy(idx)) return ray_error("type", ".sys.gather: expects values, got a lazy result");
+    if (!ray_is_vec(x) || !ray_gather_type_ok(x->type))
+        return ray_error("type", ".sys.gather: holds an F32/F64/I16/I32/I64/DATE/TIME/TIMESTAMP/SYM vector, got %s", ray_type_name(x->type));
+    if (!ray_is_vec(idx) || (idx->type != RAY_I64 && idx->type != RAY_I32 && idx->type != RAY_I16))
+        return ray_error("type", ".sys.gather: positions must be an integer vector, got %s", ray_type_name(idx->type));
+    int64_t n = idx->len;
+    int64_t* p = n ? (int64_t*)ray_alloc_raw((size_t)n * 8) : NULL;
+    if (n && !p) return ray_error("oom", NULL);
+    for (int64_t i = 0; i < n; i++) {
+        int al = 0;
+        ray_t* a = collection_elem(idx, i, &al);
+        bool ok = a && !RAY_IS_ERR(a);
+        int64_t q = ok ? (a->type == -RAY_I64 ? a->i64 : a->type == -RAY_I32 ? a->i32 : a->i16) : -1;
+        bool nul = ok && RAY_ATOM_IS_NULL(a);
+        if (ok && al) ray_release(a);
+        if (nul || q < 0 || q >= x->len) { ray_free_raw(p); return ray_error("index", ".sys.gather: position %lld out of range", (long long)q); }
+        p[i] = q;
+    }
+    ray_t* r = ray_gather_idx(x, p, n);
+    ray_free_raw(p);
+    return r ? r : ray_error("type", ".sys.gather: cannot gather a %s vector", ray_type_name(x->type));
+}
+
+/* (.sys.decodes) — how many times ray_data decoded a vector of each
+ * decoding encoding (process-wide, since start): the paths that still read
+ * an encoding through a decode instead of in place. */
+ray_t* ray_sys_decodes_fn(ray_t** args, int64_t n) {
+    (void)args;
+    if (n != 0) return ray_error("arity", ".sys.decodes takes no arguments");
+    ray_t* keys = ray_sym_vec_new(RAY_SYM_W64, 8);
+    if (!keys || RAY_IS_ERR(keys)) return keys ? keys : ray_error("oom", NULL);
+    ray_t* vals = ray_vec_new(RAY_I64, 8);
+    if (!vals || RAY_IS_ERR(vals)) { ray_release(keys); return vals ? vals : ray_error("oom", NULL); }
+    static const struct { const char* name; uint8_t enc; } rows[] = {
+        { "stored", RAY_VENC_STORED }, { "bits", RAY_VENC_BITS },
+        { "range", RAY_VENC_RANGE },   { "const", RAY_VENC_CONST },
+        { "packed", RAY_VENC_PACKED }, { "dict", RAY_VENC_DICT },
+        { "gather", RAY_VENC_GATHER }, { "delta", RAY_VENC_DELTA },
+        { "runs", RAY_VENC_RUNS },
+    };
+    for (size_t i = 0; i < sizeof(rows) / sizeof(rows[0]); i++) {
+        int64_t s = ray_sym_intern(rows[i].name, strlen(rows[i].name));
+        int64_t c = ray_enc_decodes(rows[i].enc);
+        keys = ray_vec_append_take(keys, &s);
+        vals = ray_vec_append_take(vals, &c);
+        if (!keys || RAY_IS_ERR(keys) || !vals || RAY_IS_ERR(vals)) {
+            if (keys && !RAY_IS_ERR(keys)) ray_release(keys);
+            if (vals && !RAY_IS_ERR(vals)) ray_release(vals);
+            return ray_error("oom", NULL);
+        }
+    }
     return ray_dict_new(keys, vals);
 }
 

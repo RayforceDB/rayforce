@@ -32,7 +32,15 @@
 #include "sys.h"
 #include "core/platform.h"
 #include "core/timer.h"   /* ray_time_now_ms — idle-decay clock */
+#include "vec/bits.h"     /* ray_bits_payload_bytes */
+#include "vec/gen.h"      /* ray_gen_check_pin */
+#include "vec/packed.h"   /* ray_packed_check_pin, ray_packed_lw */
+#include "vec/vdict.h"    /* ray_vdict_check_pin */
+#include "vec/gather.h"   /* ray_gather_check_pin */
+#include "vec/delta.h"    /* ray_delta_check_pin, ray_delta_payload_bytes */
+#include "vec/runs.h"     /* ray_runs_check_pin, ray_runs_bytes */
 #include "core/pool.h"    /* ray_pool_each_worker_heap — maintenance targets */
+#include "core/block.h"   /* ray_block_size — a mapped column's extent */
 #include "core/runtime.h" /* ray_sys_mem_flush — a cgroup's statistics flushed */
 #include "table/sym.h"
 #include "table/domain.h"
@@ -826,8 +834,8 @@ static uint8_t ceil_log2(size_t n) {
 }
 
 uint8_t ray_order_for_size(size_t data_size) {
-    if (data_size > SIZE_MAX - 32) return RAY_HEAP_MAX_ORDER + 1;
-    size_t total = data_size + 32;  /* 32B ray_t header (no prefix) */
+    if (data_size > SIZE_MAX - RAY_HDR_SIZE) return RAY_HEAP_MAX_ORDER + 1;
+    size_t total = data_size + RAY_HDR_SIZE;  /* ray_t header (no prefix) */
     uint8_t k = ceil_log2(total);
     if (k < RAY_ORDER_MIN) k = RAY_ORDER_MIN;
     return k;
@@ -1372,7 +1380,7 @@ RAY_INLINE void ray_release_owned_refs(ray_t* v) {
         return;
     }
 
-    if (v->attrs & RAY_ATTR_SLICE) {
+    if (ray_is_view(v)) {
         if (v->slice_parent && !RAY_IS_ERR(v->slice_parent))
             ray_release(v->slice_parent);
         return;
@@ -1388,30 +1396,54 @@ RAY_INLINE void ray_release_owned_refs(ray_t* v) {
         return;
     }
 
-    if (v->type == RAY_ENCCOL) {
+    /* Stored vector (before the parted / STR / SYM arms: its payload is
+     * empty).  Its handle, its sidecar (the pinned decode), the decode's
+     * string pool once published, a SYM's domain. */
+    if (ray_is_stored(v)) {
         ray_enccol_payload_release(v);
+        if (v->side) ray_release(v->side);
+        if (v->type == RAY_STR) {
+            if (v->str_pool && !RAY_IS_ERR(v->str_pool)) ray_release(v->str_pool);
+        } else if (v->type == RAY_SYM && v->sym_domain) {
+            ray_sym_domain_release(v->sym_domain);
+        }
         return;
     }
 
-    /* Vector with attached index: aux[0..7] holds an owning ref to the
-     * index ray_t.  Bytes 8-15 are NOT displaced into the index for a
-     * STR or SYM parent — attach_finalize leaves the pool or domain
-     * pointer in place there (ops/idxop.c, and the layout note in
-     * rayforce.h), and ray_index_release_saved is a no-op.  So the ref
-     * taken when that pool or domain was attached is still this
-     * vector's to drop, exactly as for an unindexed one. */
-    if (v->attrs & RAY_ATTR_HAS_INDEX) {
-        /* A mmap-resident index (mmod==1) is a PASSENGER in this column's file
-         * mapping — the column's single munmap frees it.  Releasing it here
-         * would ray_free it and munmap a sub-region of the mapping.  Only a
-         * heap-built index (mmod==0) is released by pointer. */
-        if (v->index && !RAY_IS_ERR(v->index) && v->index->mmod != 1)
-            ray_release(v->index);
-        /* Fall through to the STR / SYM arms below rather than repeating
-         * them: the pool or domain is still at bytes 8-15 either way, and a
-         * second copy of this dispatch is the drift this whole change is
-         * about. */
+    /* Sidecar: its index and its pinned decode.  A mmap-resident index
+     * (mmod==1) is a PASSENGER in a column's file mapping — that column's
+     * single munmap frees it.  Releasing it here would ray_free it and
+     * munmap a sub-region of the mapping.  Only a heap-built index (mmod==0)
+     * is released by pointer. */
+    if (v->type == RAY_SIDECAR) {
+        ray_t* ix = v->sc_index;
+        if (ix && !RAY_IS_ERR(ix) && ix->mmod != 1) ray_release(ix);
+        if (v->sc_decoded && !RAY_IS_ERR(v->sc_decoded)) ray_release(v->sc_decoded);
+        return;
     }
+
+    /* A vector's or table's sidecar reference.  The sidecar has its own
+     * slot, so the pool / domain in ctx is still this block's to drop: fall
+     * through to the STR / SYM arms below. */
+#if defined(DEBUG) && !defined(NDEBUG)
+    if (v->side && ray_is_bits(v)) ray_bits_check_pin(v);   /* nothing wrote into the decode */
+    if (v->side && ray_is_gen(v))  ray_gen_check_pin(v);
+    if (v->side && ray_is_packed(v)) ray_packed_check_pin(v);
+    if (v->side && ray_is_dict_any(v)) ray_vdict_check_pin(v);
+    if (v->side && ray_is_runs(v)) ray_runs_check_pin(v);
+    if (v->side && ray_is_gather(v)) ray_gather_check_pin(v);
+    if (v->side && ray_is_delta(v)) ray_delta_check_pin(v);
+#endif
+    if (v->side) ray_release(v->side);
+    /* a Dict's dictionary (vec/vdict.h) */
+    if (ray_is_dict_any(v) && v->enc_dict) ray_release(v->enc_dict);
+    /* a Gather's source and positions (vec/gather.h) */
+    if (ray_is_gather(v)) {
+        if (v->enc_src) ray_release(v->enc_src);
+        if (v->enc_pos) ray_release(v->enc_pos);
+    }
+    /* a Delta window's parent (vec/delta.h) */
+    if (ray_is_delta(v) && ray_delta_is_win(v) && v->ctx) ray_release((ray_t*)v->ctx);
 
     if (v->type == RAY_STR && v->str_pool && !RAY_IS_ERR(v->str_pool)) {
         /* Return rather than fall through, the way the SYM arm below does:
@@ -1551,7 +1583,7 @@ bool ray_retain_owned_refs(ray_t* v) {
         return true;
     }
 
-    if (v->attrs & RAY_ATTR_SLICE) {
+    if (ray_is_view(v)) {
         if (v->slice_parent && !RAY_IS_ERR(v->slice_parent))
             ray_retain(v->slice_parent);
         return true;
@@ -1564,22 +1596,35 @@ bool ray_retain_owned_refs(ray_t* v) {
         return true;
     }
 
-    if (v->type == RAY_ENCCOL) {
+    if (ray_is_stored(v)) {
         ray_enccol_payload_retain(v);
+        if (v->side) ray_retain(v->side);
+        if (v->type == RAY_STR) {
+            if (v->str_pool && !RAY_IS_ERR(v->str_pool)) ray_retain(v->str_pool);
+        } else if (v->type == RAY_SYM && v->sym_domain) {
+            ray_sym_domain_retain(v->sym_domain);
+        }
         return true;
     }
 
-    if (v->attrs & RAY_ATTR_HAS_INDEX) {
-        /* Mirror ray_release_owned_refs: a mmap-resident passenger index
-         * (mmod==1) is owned by the column's mapping, not refcounted here,
-         * and the pool or domain at bytes 8-15 is this copy's to take a
-         * ref on — skipping it is what let a copy that later sheds its
-         * index release a reference it never held. */
-        if (v->index && !RAY_IS_ERR(v->index) && v->index->mmod != 1)
-            ray_retain(v->index);
-        /* Falls through to the STR / SYM arms below — see the mirror of
-         * this comment in ray_release_owned_refs. */
+    /* Mirror ray_release_owned_refs (a sidecar is not copied in practice:
+     * a header copy shares it instead). */
+    if (v->type == RAY_SIDECAR) {
+        ray_t* ix = v->sc_index;
+        if (ix && !RAY_IS_ERR(ix) && ix->mmod != 1) ray_retain(ix);
+        if (v->sc_decoded && !RAY_IS_ERR(v->sc_decoded)) ray_retain(v->sc_decoded);
+        return true;
     }
+
+    /* The copy shares the sidecar.  Falls through: the pool or domain in
+     * ctx is this copy's to take a ref on as well. */
+    if (v->side) ray_retain(v->side);
+    if (ray_is_dict_any(v) && v->enc_dict) ray_retain(v->enc_dict);   /* a Dict's dictionary */
+    if (ray_is_gather(v)) {                                         /* a Gather's source and positions */
+        if (v->enc_src) ray_retain(v->enc_src);
+        if (v->enc_pos) ray_retain(v->enc_pos);
+    }
+    if (ray_is_delta(v) && ray_delta_is_win(v) && v->ctx) ray_retain((ray_t*)v->ctx);   /* a Delta window's parent */
 
     if (v->type == RAY_STR && v->str_pool && !RAY_IS_ERR(v->str_pool))
         ray_retain(v->str_pool);
@@ -1676,10 +1721,10 @@ static void ray_detach_owned_refs(ray_t* v) {
         return;
     }
 
-    if (v->attrs & RAY_ATTR_SLICE) {
+    if (ray_is_view(v)) {
         v->slice_parent = NULL;
         v->slice_offset = 0;
-        v->attrs &= (uint8_t)~RAY_ATTR_SLICE;
+        v->enc = RAY_VENC_PLAIN;
         return;
     }
 
@@ -1690,7 +1735,7 @@ static void ray_detach_owned_refs(ray_t* v) {
             ix->u.hash.table = ix->u.hash.gkeys = NULL;
             ix->u.hash.offs  = ix->u.hash.rows  = NULL;
             /* the delta moved with the header (ray_index_delta_slot) */
-            v->index = NULL;
+            *ray_index_delta_slot(ix) = NULL;
             ix->markers &= (uint8_t)~RAY_MARK_HASH_DELTA;
             break;
         case RAY_IDX_SORT:  ix->u.sort.perm = NULL; break;
@@ -1702,17 +1747,25 @@ static void ray_detach_owned_refs(ray_t* v) {
         return;
     }
 
-    if (v->type == RAY_ENCCOL) {
+    if (ray_is_stored(v)) {
         ray_enccol_payload_detach(v);
+        v->side = NULL;
+        v->ctx = NULL;
         return;
     }
 
-    if (v->attrs & RAY_ATTR_HAS_INDEX) {
-        v->index    = NULL;
-        v->_idx_pad = NULL;
-        v->attrs   &= (uint8_t)~RAY_ATTR_HAS_INDEX;
+    if (v->type == RAY_SIDECAR) {
+        v->sc_index = NULL;
+        v->sc_decoded = NULL;
         return;
     }
+
+    /* The sidecar reference moved with the header; so did the pool or
+     * domain below; so did a Dict's dictionary. */
+    v->side = NULL;
+    if (ray_is_dict_any(v)) v->enc_dict = NULL;
+    if (ray_is_gather(v)) { v->enc_src = NULL; v->enc_pos = NULL; }
+    if (ray_is_delta(v) && ray_delta_is_win(v)) v->ctx = NULL;
 
     if (v->type == RAY_STR) {
         v->str_pool = NULL;
@@ -2120,8 +2173,8 @@ static __attribute__((noinline)) bool direct_huge_room(int64_t want) {
 /* Direct large allocation: mmap the exact page-rounded size instead of a
  * power-of-2 oversized buddy pool.  Returns a marked ray_t or NULL on failure. */
 static ray_t* heap_alloc_direct(ray_heap_t* h, size_t data_size, bool exact_cache) {
-    if (data_size > SIZE_MAX - RAY_DIRECT_HDR - 32 - 4095) return NULL;
-    size_t map_size = (RAY_DIRECT_HDR + 32 + data_size + 4095) & ~(size_t)4095;
+    if (data_size > SIZE_MAX - RAY_DIRECT_HDR - RAY_HDR_SIZE - 4095) return NULL;
+    size_t map_size = (RAY_DIRECT_HDR + RAY_HDR_SIZE + data_size + 4095) & ~(size_t)4095;
 
     void* base      = NULL;
     int   swap_fd   = -1;
@@ -2204,7 +2257,7 @@ static ray_t* heap_alloc_direct(ray_heap_t* h, size_t data_size, bool exact_cach
     hdr->huge      = hdr_huge;
 
     ray_t* v = (ray_t*)((char*)base + RAY_DIRECT_HDR);
-    memset(v, 0, 32);
+    memset(v, 0, RAY_HDR_SIZE);
     v->mmod  = 0;
     v->order = RAY_ORDER_DIRECT;
     if (RAY_UNLIKELY(ray_rc_sync))
@@ -2241,10 +2294,10 @@ static bool alloc_fails_for_test(void) {
 }
 #endif
 bool ray_alloc_charge(size_t data_size, size_t* charge) {
-    if (data_size > SIZE_MAX - RAY_DIRECT_HDR - 32 - 4095) return false;
+    if (data_size > SIZE_MAX - RAY_DIRECT_HDR - RAY_HDR_SIZE - 4095) return false;
     uint8_t order = ray_order_for_size(data_size);
     *charge = order >= RAY_HEAP_POOL_ORDER
-        ? (RAY_DIRECT_HDR + 32 + data_size + 4095) & ~(size_t)4095
+        ? (RAY_DIRECT_HDR + RAY_HDR_SIZE + data_size + 4095) & ~(size_t)4095
         : BSIZEOF(order);
     return true;
 }
@@ -2320,9 +2373,9 @@ static ray_t* heap_alloc_impl(size_t data_size, bool* fresh) {
             ray_t* v = h->slabs[idx].stack[--h->slabs[idx].count];
             dfd_remove(v);
 
-            /* Zero full 32-byte header (hot path).
+            /* Zero full header (hot path).
              * Null bitmap (bytes 0-15) must be cleared for null-bit correctness. */
-            memset(v, 0, 32);
+            memset(v, 0, RAY_HDR_SIZE);
             v->order = order;
             if (RAY_UNLIKELY(ray_rc_sync))
                 ray_atomic_store(&v->rc, 1);
@@ -2386,7 +2439,7 @@ static ray_t* heap_alloc_impl(size_t data_size, bool* fresh) {
     heap_split_block(h, blk, order, found_order);
 
     /* Zero ray_t header and set metadata */
-    memset(blk, 0, 32);
+    memset(blk, 0, RAY_HDR_SIZE);
     blk->mmod  = 0;
     blk->order = order;
     if (RAY_UNLIKELY(ray_rc_sync))
@@ -2707,6 +2760,11 @@ RAY_INLINE void ray_free_node(ray_t* v) {
         v->str_pool && !RAY_IS_ERR(v->str_pool) && v->str_pool->mmod == 3)
         col_map = v->str_pool->file_map;
 
+    /* A mapped column's index, read while its sidecar is still alive: the
+     * release below may free the sidecar, but a mapped (passenger) index
+     * lives in this block's own mapping and outlasts it. */
+    ray_t* map_ix = (v->mmod == 1 && v->side) ? ray_vec_index(v) : NULL;
+
     ray_release_owned_refs(v);
 
     ray_heap_t* h = ray_tl_heap;
@@ -2744,13 +2802,14 @@ RAY_INLINE void ray_free_node(ray_t* v) {
             return;
         }
         if (v->type > 0 && v->type < RAY_TYPE_COUNT) {
-            uint8_t esz = ray_sym_elem_size(v->type, v->attrs);
-            size_t data_size = 32 + (size_t)v->len * esz;
+            /* the header and its payload in the header's encoding (rows,
+             * Bits words, Packed lanes, nothing for a Range / Const) */
+            size_t data_size = ray_block_size(v);
             if (v->type == RAY_STR) {
                 size_t pool_len = 0;
                 if (v->str_pool && !RAY_IS_ERR(v->str_pool) && v->str_pool->len > 0)
                     pool_len = (size_t)v->str_pool->len;
-                data_size += 32 + pool_len;
+                data_size += RAY_HDR_SIZE + pool_len;
             }
             /* Inline index region: a mmap-resident (passenger) index extends the
              * mapping past the payload by its 32-aligned inline region.  Derive
@@ -2759,8 +2818,8 @@ RAY_INLINE void ray_free_node(ray_t* v) {
              * the payload size above already accounts for descriptors + pool.
              * Heap-resident indexes (RAY_MARK_MMAP clear) keep the payload-only
              * formula. */
-            if ((v->attrs & RAY_ATTR_HAS_INDEX) && v->index && !RAY_IS_ERR(v->index)) {
-                ray_index_t* ix = ray_index_payload(v->index);
+            if (map_ix && !RAY_IS_ERR(map_ix)) {
+                ray_index_t* ix = ray_index_payload(map_ix);
                 if (ix->markers & RAY_MARK_MMAP) {
                     int64_t region_off = ((int64_t)data_size + 31) & ~(int64_t)31;
                     data_size = (size_t)(region_off + ray_index_inline_size(ix));
@@ -2809,13 +2868,13 @@ RAY_INLINE void ray_free_node(ray_t* v) {
 
 /* The containers the walk frees.  Heap blocks only: a mapped or borrowed
  * one keeps the per-node path and its mmod arms.  A slice owns just its
- * parent, and an index bit sends ray_release_owned_refs down its own arm
+ * parent, and a sidecar sends ray_release_owned_refs down its own arm
  * first, so both stay per-node too. */
 RAY_INLINE bool ray_free_walks(const ray_t* v) {
     if (v->type == RAY_LAMBDA) return v->mmod == 0;
     if (v->type != RAY_LIST && v->type != RAY_DICT && v->type != RAY_TABLE)
         return false;
-    return v->mmod == 0 && !(v->attrs & (RAY_ATTR_SLICE | RAY_ATTR_HAS_INDEX));
+    return v->mmod == 0 && !ray_is_view(v) && !v->side;
 }
 
 /* How many leading data slots of a walked container are owned references:
@@ -2900,7 +2959,7 @@ void ray_free(ray_t* v) {
  * are NOT ray_t values, backed by the buddy heap (no libc malloc).  The block
  * is a real ray_t header + data; we stamp type=RAY_U8 (no owned children) so
  * ray_free reclaims it without walking elements, and hand back ray_data().  The
- * header sits 32 bytes before the returned pointer; ray_free_raw recovers it.
+ * header sits RAY_HDR_SIZE bytes before the returned pointer; ray_free_raw recovers it.
  * -------------------------------------------------------------------------- */
 
 void* ray_alloc_raw(size_t n) {
@@ -2921,12 +2980,12 @@ void* ray_calloc_raw(size_t n) {
 
 void ray_free_raw(void* p) {
     if (!p) return;
-    ray_free((ray_t*)((char*)p - 32));   /* 32 = ray_t header before the data */
+    ray_free((ray_t*)((char*)p - RAY_HDR_SIZE));   /* ray_t header before the data */
 }
 
 size_t ray_raw_transient_bytes(const void* p) {
     if (!p) return 0;
-    const ray_t* v = (const ray_t*)((const char*)p - 32);
+    const ray_t* v = (const ray_t*)((const char*)p - RAY_HDR_SIZE);
     if (!ray_is_direct(v) || ray_direct_file_backed(v)) return 0;
     const ray_direct_hdr_t* hdr = (const ray_direct_hdr_t*)((const char*)v - RAY_DIRECT_HDR);
     /* A locked block's pages go with munmap's own unlock walk, which a
@@ -2949,7 +3008,7 @@ size_t ray_raw_transient_bytes(const void* p) {
 bool ray_raw_discard(void* p, size_t from, size_t upto) {
 #if RAY_HEAP_FILE_SPILL && defined(MADV_REMOVE)
     if (!p || upto <= from) return false;
-    ray_t* v = (ray_t*)((char*)p - 32);
+    ray_t* v = (ray_t*)((char*)p - RAY_HDR_SIZE);
     /* An anonymous block is below the watermark, and the direct-block
      * cache keeps it resident for its next use: left alone. */
     if (!ray_is_direct(v) || !ray_direct_file_backed(v)) return false;
@@ -2976,7 +3035,7 @@ bool ray_raw_discard(void* p, size_t from, size_t upto) {
 
 void* ray_realloc_raw(void* p, size_t n) {
     if (!p) return ray_alloc_raw(n);
-    ray_t* v = (ray_t*)((char*)p - 32);
+    ray_t* v = (ray_t*)((char*)p - RAY_HDR_SIZE);
     size_t cur = ray_block_data_bytes(v);   /* data capacity (buddy or direct) */
     if (n <= cur) { v->len = (int64_t)n; return p; }
     void* np = ray_alloc_raw(n);
@@ -2993,10 +3052,10 @@ void* ray_realloc_raw(void* p, size_t n) {
 ray_t* ray_alloc_copy(ray_t* v) {
     if (!v || RAY_IS_ERR(v)) return NULL;
     size_t data_size;
-    if (v->attrs & RAY_ATTR_SLICE) {
+    if (ray_is_view(v)) {
         /* Slice blocks are header-only views; their .len reflects the
          * slice extent on the parent, not their own storage.  A naive
-         * len*esz would overrun the 32-byte header.  ray_retain_owned_refs
+         * len*esz would overrun the header.  ray_retain_owned_refs
          * then bumps slice_parent's rc, keeping the view valid. */
         data_size = 0;
     } else if (ray_is_atom(v)) {
@@ -3008,8 +3067,20 @@ ray_t* ray_alloc_copy(ray_t* v) {
         if (v->type == RAY_MAPCOMMON) n_ptrs = 2;
         if (n_ptrs < 0) return ray_error("oom", NULL);
         data_size = (size_t)n_ptrs * sizeof(ray_t*);
-    } else if (v->type == RAY_ENCCOL) {
-        data_size = sizeof(void*);          /* the payload pointer; payload is refcounted */
+    } else if (ray_is_stored(v) || ray_is_gen(v) || ray_is_gather(v)) {
+        data_size = 0;                      /* header only: Stored's opA is the refcounted handle,
+                                             * a Range / Const is its header, a Gather's source and
+                                             * positions are referenced */
+    } else if (ray_is_bits(v)) {
+        data_size = ray_bits_payload_bytes(v->len);   /* the bit words and summaries, not len bytes */
+    } else if (ray_is_lanes(v)) {
+        data_size = (size_t)v->len * ray_packed_lw(v);   /* Packed lanes / Dict codes, not len elements */
+    } else if (ray_is_delta(v)) {
+        data_size = ray_delta_size(v);   /* the directory, lanes and pad */
+    } else if (ray_is_vdictb(v)) {
+        data_size = ray_vdictb_bytes(v->len, ray_vdictb_bits(v));   /* sub-byte codes */
+    } else if (ray_is_runs(v)) {
+        data_size = ray_runs_bytes(v->type, ray_runs_n(v));   /* run ends and values */
     } else if (v->type == RAY_LIST) {
         /* RAY_LIST has type==0, which the generic branch below (t <= 0)
          * would route to data_size=0, silently producing a header-only copy
@@ -3023,7 +3094,7 @@ ray_t* ray_alloc_copy(ray_t* v) {
         if (t <= 0 || t >= RAY_TYPE_COUNT)
             data_size = 0;
         else {
-            uint8_t esz = ray_sym_elem_size(t, v->attrs);
+            uint8_t esz = ray_sym_elem_size(t, ray_sym_w(v));
             if (v->len < 0 || (esz > 0 && (uint64_t)v->len > SIZE_MAX / esz))
                 return ray_error("oom", NULL);
             data_size = (size_t)ray_len(v) * esz;
@@ -3034,7 +3105,7 @@ ray_t* ray_alloc_copy(ray_t* v) {
 
     uint8_t new_order = copy->order;
     uint8_t new_mmod  = copy->mmod;
-    memcpy(copy, v, 32 + data_size);
+    memcpy(copy, v, RAY_HDR_SIZE + data_size);
     copy->mmod  = new_mmod;
     copy->order = new_order;
     if (RAY_UNLIKELY(ray_rc_sync))
@@ -3045,14 +3116,10 @@ ray_t* ray_alloc_copy(ray_t* v) {
      * table it was built for and upsert mutates it in place, recording the
      * row count it now covers.  Two tables sharing one would each be writing
      * their own count into it, so a copy starts without it and builds its own
-     * on demand.  Nothing else attaches an index to a RAY_TABLE, so clearing
-     * the bit here cannot discard anything else.  Before retain, so the copy
+     * on demand.  A table's sidecar holds nothing but that map, so dropping
+     * it here cannot discard anything else.  Before retain, so the copy
      * never takes a reference it does not keep. */
-    if (copy->type == RAY_TABLE && (copy->attrs & RAY_ATTR_HAS_INDEX)) {
-        copy->index    = NULL;
-        copy->_idx_pad = NULL;
-        copy->attrs   &= (uint8_t)~RAY_ATTR_HAS_INDEX;
-    }
+    if (copy->type == RAY_TABLE) copy->side = NULL;
 
     if (!ray_retain_owned_refs(copy)) {
         /* Deep-clone of an owned resource failed (e.g. HNSW index OOM).
@@ -3062,6 +3129,80 @@ ray_t* ray_alloc_copy(ray_t* v) {
         return ray_error("oom", NULL);
     }
     return copy;
+}
+
+/* --------------------------------------------------------------------------
+ * Sidecar (mem/heap.h, include/rayforce.h)
+ * -------------------------------------------------------------------------- */
+
+bool ray_vec_index_set(ray_t* v, ray_t* idx) {
+    ray_t* s = v->side;
+    if (s && ray_atomic_load(&s->rc) == 1) {
+        /* Sole owner: replace in place. */
+        ray_t* old = s->sc_index;
+        s->sc_index = idx;
+        if (old && !RAY_IS_ERR(old) && old->mmod != 1) ray_release(old);
+        return true;
+    }
+    /* None yet, or shared with another header copy: a fresh one, carrying
+     * the shared one's decode (the vector's contents are unchanged). */
+    ray_t* n = ray_alloc(0);
+    if (!n || RAY_IS_ERR(n)) return false;
+    n->type = RAY_SIDECAR;
+    n->sc_index = idx;
+    if (s) {
+        n->sc_decoded = s->sc_decoded;
+        if (n->sc_decoded && !RAY_IS_ERR(n->sc_decoded)) ray_retain(n->sc_decoded);
+        ray_release(s);
+    }
+    v->side = n;
+    return true;
+}
+
+/* The decode ray_data hands out for a decoding encoding (Stored, Bits, Range, Const, Packed),
+ * pinned in the vector's sidecar (mem/heap.h). */
+
+static int64_t g_enc_decodes[RAY_ENC_DECODE_KINDS];
+
+static int enc_decode_slot(uint8_t enc) {
+    return (int)((RAY_VENC_KIND(enc) - RAY_VENC_NONRESIDENT) >> 2) & (RAY_ENC_DECODE_KINDS - 1);
+}
+
+void ray_enc_decode_note(uint8_t enc) {
+    __atomic_fetch_add(&g_enc_decodes[enc_decode_slot(enc)], 1, __ATOMIC_RELAXED);
+}
+
+int64_t ray_enc_decodes(uint8_t enc) {
+    return __atomic_load_n(&g_enc_decodes[enc_decode_slot(enc)], __ATOMIC_RELAXED);
+}
+
+ray_t* ray_side_decoded(ray_t* v) {
+    ray_t* s = __atomic_load_n(&v->side, __ATOMIC_ACQUIRE);
+    return s ? __atomic_load_n(&s->sc_decoded, __ATOMIC_ACQUIRE) : NULL;
+}
+
+ray_t* ray_side_pin(ray_t* v, ray_t* m) {
+    ray_enc_decode_note(v->enc);
+    ray_t* s = __atomic_load_n(&v->side, __ATOMIC_ACQUIRE);
+    if (!s) {
+        ray_t* n = ray_alloc(0);
+        if (!n || RAY_IS_ERR(n)) { ray_release(m); return ray_error("oom", NULL); }
+        n->type = RAY_SIDECAR;
+        n->sc_index = NULL;
+        n->sc_decoded = m;
+        ray_t* exp = NULL;
+        if (__atomic_compare_exchange_n(&v->side, &exp, n, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+            return m;
+        n->sc_decoded = NULL;                        /* another sidecar won: publish there */
+        ray_release(n);
+        s = exp;
+    }
+    ray_t* exp = NULL;
+    if (!__atomic_compare_exchange_n(&s->sc_decoded, &exp, m, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        ray_release(m);                              /* lost: exp is the pinned decode */
+        m = exp;
+    }
+    return m;
 }
 
 /* --------------------------------------------------------------------------
@@ -3077,8 +3218,18 @@ ray_t* ray_scratch_realloc(ray_t* v, size_t new_data_size) {
     if (!new_v) return NULL;
     if (v && !RAY_IS_ERR(v)) {
         size_t old_data;
-        if (v->attrs & RAY_ATTR_SLICE)
-            old_data = 0;  /* slice blocks are header-only — no own storage */
+        if (ray_is_bits(v))
+            old_data = ray_bits_payload_bytes(v->len);   /* owned bit words and summaries */
+        else if (ray_is_lanes(v))
+            old_data = (size_t)v->len * ray_packed_lw(v);   /* owned lanes / codes */
+        else if (ray_is_delta(v))
+            old_data = ray_delta_size(v);
+        else if (ray_is_vdictb(v))
+            old_data = ray_vdictb_bytes(v->len, ray_vdictb_bits(v));
+        else if (ray_is_runs(v))
+            old_data = ray_runs_bytes(v->type, ray_runs_n(v));
+        else if (v->enc & RAY_VENC_NONRESIDENT)
+            old_data = 0;  /* views, Stored, Range and Const are header-only — no own storage */
         else if (ray_is_atom(v))
             old_data = 0;
         else if (v->type == RAY_LIST) {
@@ -3094,7 +3245,7 @@ ray_t* ray_scratch_realloc(ray_t* v, size_t new_data_size) {
         } else {
             int8_t t = ray_type(v);
             old_data = (t > 0 && t < RAY_TYPE_COUNT && v->len >= 0) ?
-                       (size_t)ray_len(v) * ray_sym_elem_size(t, v->attrs) : 0;
+                       (size_t)ray_len(v) * ray_sym_elem_size(t, ray_sym_w(v)) : 0;
         }
         /* Clamp old_data to actual allocation size */
         if (v->mmod == 0 && v->order >= RAY_ORDER_MIN) {
@@ -3104,7 +3255,7 @@ ray_t* ray_scratch_realloc(ray_t* v, size_t new_data_size) {
         size_t copy_data = old_data < new_data_size ? old_data : new_data_size;
         uint8_t new_mmod = new_v->mmod;
         uint8_t new_order = new_v->order;
-        memcpy(new_v, v, 32 + copy_data);
+        memcpy(new_v, v, RAY_HDR_SIZE + copy_data);
         new_v->mmod = new_mmod;
         new_v->order = new_order;
         if (RAY_UNLIKELY(ray_rc_sync))
@@ -4706,7 +4857,7 @@ void* ray_scratch_arena_push(ray_scratch_arena_t* a, size_t nbytes) {
     /* Need a new backing block */
     if (a->n_backing >= RAY_ARENA_MAX_BACKING) return NULL;
 
-    size_t block_data = BSIZEOF(RAY_ARENA_BLOCK_ORDER) - 32;
+    size_t block_data = BSIZEOF(RAY_ARENA_BLOCK_ORDER) - RAY_HDR_SIZE;
     /* If request exceeds standard block, allocate exact-fit */
     size_t alloc_size = nbytes > block_data ? nbytes : block_data;
     ray_t* blk = ray_alloc(alloc_size);
@@ -4775,16 +4926,17 @@ static size_t mapped_block_bytes(const ray_t* v) {
         if (m) return m->len;
     }
     if (v->type <= 0 || v->type >= RAY_TYPE_COUNT) return 0;
-    uint8_t esz = ray_sym_elem_size(v->type, v->attrs);
-    size_t data_size = 32 + (size_t)v->len * esz;
+    uint8_t esz = ray_sym_elem_size(v->type, ray_sym_w(v));
+    size_t data_size = RAY_HDR_SIZE + (size_t)v->len * esz;
     if (v->type == RAY_STR) {
         size_t pool_len = 0;
         if (v->str_pool && !RAY_IS_ERR(v->str_pool) && v->str_pool->len > 0)
             pool_len = (size_t)v->str_pool->len;
-        data_size += 32 + pool_len;
+        data_size += RAY_HDR_SIZE + pool_len;
     }
-    if ((v->attrs & RAY_ATTR_HAS_INDEX) && v->index && !RAY_IS_ERR(v->index)) {
-        ray_index_t* ix = ray_index_payload(v->index);
+    ray_t* vix = ray_vec_index(v);
+    if (vix && !RAY_IS_ERR(vix)) {
+        ray_index_t* ix = ray_index_payload(vix);
         if (ix->markers & RAY_MARK_MMAP) {
             int64_t region_off = ((int64_t)data_size + 31) & ~(int64_t)31;
             data_size = (size_t)(region_off + ray_index_inline_size(ix));
@@ -4830,10 +4982,18 @@ size_t ray_shallow_bytes(const ray_t* v) {
             n += block_own_bytes(v->obj);
         return n;
     }
-    if (v->attrs & RAY_ATTR_SLICE) return n;
+    if (ray_is_view(v)) return n;
     if (v->type == RAY_INDEX) return index_own_bytes(v);
-    if (v->type == RAY_ENCCOL) return block_own_bytes(v) + ray_enccol_own_bytes((ray_t*)v);
-    if (v->attrs & RAY_ATTR_HAS_INDEX) n += index_own_bytes(v->index);
+    if (ray_is_stored(v)) {
+        n += ray_enccol_own_bytes((ray_t*)v);
+        if (v->side) n += block_own_bytes(v->side) + index_own_bytes(v->side->sc_index);
+        return n;
+    }
+    if (v->type == RAY_SIDECAR) return n + index_own_bytes(v->sc_index);
+    /* The sidecar block and its index (the pinned decode is a value of its
+     * own, counted by the retained walk). */
+    if (v->side) n += block_own_bytes(v->side) + index_own_bytes(v->side->sc_index);
+    if (ray_is_dict_any(v) && v->enc_dict) n += block_own_bytes(v->enc_dict);   /* a Dict's dictionary */
     if (v->type == RAY_STR && v->str_pool && !RAY_IS_ERR(v->str_pool))
         n += block_own_bytes(v->str_pool);
     return n;
@@ -4915,7 +5075,7 @@ static size_t retained_walk(const ray_t* root, ptrset_t* seen) {
             if (ray_atom_owns_obj(v)) rw_push(&st, v->obj);
             continue;
         }
-        if (v->attrs & RAY_ATTR_SLICE) { n += own; rw_push(&st, v->slice_parent); continue; }
+        if (ray_is_view(v)) { n += own; rw_push(&st, v->slice_parent); continue; }
         if (v->type == RAY_INDEX) {
             ray_index_t* ix = ray_index_payload((ray_t*)v);
             if (v->mmod == 1 || (ix->markers & RAY_MARK_MMAP)) continue;   /* a mapped index: none of it */
@@ -4926,17 +5086,29 @@ static size_t retained_walk(const ray_t* root, ptrset_t* seen) {
             continue;
         }
         n += own;
-        if (v->type == RAY_ENCCOL) {
+        if (ray_is_stored(v)) {
             ray_t* kids[2];
             int nk = ray_enccol_children((ray_t*)v, kids);
             for (int i = 0; i < nk; i++) rw_push(&st, kids[i]);
+            rw_push(&st, v->side);
+            if (v->type == RAY_STR) rw_push(&st, v->str_pool);
             continue;
         }
-        if ((v->attrs & RAY_ATTR_HAS_INDEX) && v->index && !RAY_IS_ERR(v->index) &&
-            v->index->mmod != 1)
-            rw_push(&st, v->index);
+        if (v->type == RAY_SIDECAR) {
+            if (v->sc_index && !RAY_IS_ERR(v->sc_index) && v->sc_index->mmod != 1)
+                rw_push(&st, v->sc_index);
+            rw_push(&st, v->sc_decoded);
+            continue;
+        }
+        rw_push(&st, v->side);
+        if (ray_is_dict_any(v)) rw_push(&st, v->enc_dict);           /* a Dict's dictionary, once */
+        if (ray_is_gather(v)) {                                       /* a Gather's source and positions, once */
+            rw_push(&st, v->enc_src);
+            rw_push(&st, v->enc_pos);
+        }
+        if (ray_is_delta(v) && ray_delta_is_win(v)) rw_push(&st, (const ray_t*)v->ctx);   /* a window's parent, once */
         if (v->type == RAY_STR) {
-            if (v->str_pool && !RAY_IS_ERR(v->str_pool)) rw_push(&st, v->str_pool);
+            rw_push(&st, v->str_pool);
             continue;
         }
         if (v->type == RAY_SYM) continue;   /* the domain is not a ray_t */

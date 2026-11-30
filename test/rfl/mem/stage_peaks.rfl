@@ -1,0 +1,98 @@
+;; stage_peaks.rfl — the working memory (`.mem.ts` peak of live heap bytes)
+;; of query stages that used to hold full-length intermediates: each shape's
+;; answer, then a bound its peak must stay under.  The bounds sit between
+;; the old peak and the new one with room for allocator rounding.
+(set P (fn [v] (.sys.encode v 'plain)))
+(set eqv (fn [a b] (and (== (count a) (count b)) (and (all (== (nil? a) (nil? b))) (all (or (nil? a) (== a b)))))))
+(set pk (fn [m] (at m 'peak-live-bytes)))
+(set N 2000000)
+(set I (P (til N)))
+(set T (table [r cat v k s x y] (list (P (% I 1000)) (P (at ['a 'b 'c 'd 'e 'f 'g 'h] (% I 8))) (P (as 'F64 (% I 977))) (P (% I 1009)) (P (at ['p 'q 'u] (% I 3))) (P (as 'F64 (% I 101))) (P (as 'F64 (% I 37))))))
+
+;; ─── pivot: aggregated through the group engine, state per group ──────────
+;; (it used to copy every row's keys and value into partition buffers)
+(set PV (pivot T 'r 'cat 'v avg))
+(count PV) -- 1000
+(cols PV) -- ['r 'a 'b 'c 'd 'e 'f 'g 'h]
+(at PV 'r) -- (til 1000)
+;; every cell is its group's average: the cells of column c are the groups
+;; of rows with cat == 'c, the others null (a quoted symbol naming a column
+;; would read as the column: the values are not column names)
+(set G (select {m: (avg v) by: {r: r} from: T where: (== cat 'c)}))
+(set GC (at G 'm))
+(count (where (not (nil? (at PV 'c))))) -- (count GC)
+(min (at PV 'c)) -- (min GC)
+(max (at PV 'c)) -- (max GC)
+(at (at PV 'c) (at G 'r)) -- GC
+(< (pk (.mem.ts (pivot T 'r 'cat 'v avg))) (* 16 N)) -- true
+
+;; ─── a projection with a conditional / membership in a constant set ───────
+;; under a sparse where: the columns it reads are compacted first, so the
+;; expression runs over the survivors only
+(set Z (select {z: (if (in s ['p 'q]) v 0.0) from: T where: (== k 7)}))
+(count Z) -- (count (where (== (at T (quote k)) 7)))
+(sum (at Z 'z)) -- (sum (at (select {z: (* v (as 'F64 (!= s 'u))) from: T where: (== k 7)}) 'z))
+(< (pk (.mem.ts (select {z: (if (in s ['p 'q]) v 0.0) from: T where: (== k 7)}))) N) -- true
+
+;; ─── a keyless aggregate select over a where: ─────────────────────────────
+;; rows survive: the expression over the survivors
+(set K1 (select {a: (sum v) m: (max (+ v x)) from: T where: (== k 7)}))
+(first (at K1 'a)) -- (sum (at (select {v: v from: T where: (== k 7)}) 'v))
+(< (pk (.mem.ts (select {a: (sum v) m: (max (+ v x)) from: T where: (== k 7)}))) N) -- true
+;; no row survives: still one row of empty aggregates, from one stand-in row
+(set K0 (select {a: (sum v) m: (med (+ v x)) n: (count v) from: T where: (< v -1.0)}))
+(count K0) -- 1
+(at K0 'a) -- [0.0]
+(at K0 'n) -- [0]
+(nil? (at (at K0 'm) 0)) -- true
+(< (pk (.mem.ts (select {a: (sum v) m: (med (+ v x)) from: T where: (< v -1.0)}))) N) -- true
+
+;; ─── one expression named by several aggregates: evaluated once ───────────
+(set C (select {a: (max (- x y)) b: (min (- x y)) d: (dev (- x y)) by: s from: T}))
+(at C 'a) -- [100.0 100.0 100.0]
+(at C 'b) -- [-36.0 -36.0 -36.0]
+(< (pk (.mem.ts (select {a: (max (- x y)) b: (min (- x y)) d: (dev (- x y)) by: s from: T}))) (* 16 N)) -- true
+
+;; ─── xbar of a Delta column in a projection and a group key ───────────────
+(set tm (P (+ 34200000000000 (+ (* 1170 (% (* I 7919) N)) (% (* I 31) 1000)))))
+(set D (asc tm))
+(.sys.enc D) -- 'delta
+(set TD (table [time k v] (list D (P (% I 1009)) (P (as 'F64 (% I 977))))))
+(set M (at (select {m: (xbar time 60000000000) from: TD}) 'm))
+(.sys.enc M) -- 'delta
+(eqv M (xbar (P D) 60000000000)) -- true
+;; a dense where: a Gather over the Delta of the buckets
+(set MW (at (select {m: (xbar time 60000000000) from: TD where: (> k 3)}) 'm))
+(.sys.enc MW) -- 'gather
+(eqv MW (at (xbar (P D) 60000000000) (where (> (at TD 'k) 3)))) -- true
+(< (pk (.mem.ts (select {m: (xbar time 60000000000) from: TD where: (> k 3)}))) (* 10 N)) -- true
+;; a computed key over the filtered table
+(set GB (select {a: (sum v) by: {m: (xbar time 60000000000)} from: TD where: (> k 3)}))
+(set GP (select {a: (sum v) by: {m: (xbar time 60000000000)} from: (table [time k v] (list (P D) (at TD 'k) (at TD 'v))) where: (> k 3)}))
+(eqv (at GB 'm) (at GP 'm)) -- true
+(eqv (at GB 'a) (at GP 'a)) -- true
+(< (pk (.mem.ts (select {a: (sum v) by: {m: (xbar time 60000000000)} from: TD where: (> k 3)}))) (* 8 N)) -- true
+
+;; ─── window: inputs after the sort, keys released before the compute ──────
+(set W4 (fn [t] (window {from: t part: [s] order: [k] frame: 5 funcs: {w: (avg v) w2: (avg x) w3: (avg y) w4: (max v)}})))
+(count (W4 T)) -- N
+(< (pk (.mem.ts (W4 T))) (* 50 N)) -- true
+;; inputs that are Gathers (a filtered table's columns) decoded after the sort
+(set TG (select {s: s k: k v: v x: x from: T where: (> k 3)}))
+(map (fn [c] (.sys.enc (at TG c))) (key TG)) -- ['gather 'gather 'gather 'gather]
+(set W2 (fn [t] (window {from: t part: [s] order: [k] frame: 5 funcs: {w: (avg v) w2: (avg x)}})))
+(set TGP (table [s k v x] (list (P (at TG 's)) (P (at TG 'k)) (P (at TG 'v)) (P (at TG 'x)))))
+(eqv (at (W2 TG) 'w) (at (W2 TGP) 'w)) -- true
+(eqv (at (W2 TG) 'w2) (at (W2 TGP) 'w2)) -- true
+(< (pk (.mem.ts (W2 TG))) (* 63 N)) -- true
+
+;; ─── a table sort over a Dict key among several: a plain copy, no pin ─────
+(set TK (table [s k v] (list (.sys.encode (P (at ['p 'q 'u 'w] (% (* I 7) 4))) 'dict) (P (% (* I 13) 1009)) (P (as 'F64 I)))))
+(.sys.enc (at TK 's)) -- 'dict
+(set d0 (at (.sys.decodes) 'dict))
+(set X (xasc TK ['s 'k]))
+(- (at (.sys.decodes) 'dict) d0) -- 0
+(.sys.enc (at X 's)) -- 'dict
+(set XP (xasc (table [s k v] (list (P (at TK 's)) (at TK 'k) (at TK 'v))) ['s 'k]))
+(eqv (at X 'v) (at XP 'v)) -- true
+(eqv (P (at X 's)) (at XP 's)) -- true

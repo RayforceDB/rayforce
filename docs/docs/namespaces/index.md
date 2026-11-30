@@ -22,7 +22,7 @@ Rayfall's builtins are organised under dotted namespaces. Names beginning with `
 | [`.os.*`](os.md) | Process environment: `getenv`, `setenv`. |
 | [`.parquet.*`](parquet.md) | Parquet metadata, reads, lazy queries, callbacks, and native imports. |
 | [`.repl.*`](repl.md) | Interactive REPL control — attach the local REPL to a remote server. |
-| [`.sys.*`](sys.md) | System info and shell-style commands: build, info, mem, prof, profile, querylog, gc, exec, listen, timeit, env, cmd. |
+| [`.sys.*`](sys.md) | System info and shell-style commands: build, info, mem, prof, profile, querylog, gc, exec, listen, timeit, env, cmd; physical encodings: enc, encode, gather, decodes. |
 | [`.time.*`](time.md) | Monotonic clock, timer scheduler and sleep. |
 
 ## Restricted-mode summary
@@ -40,4 +40,4 @@ When the server is started with `-U <password>`, the following dotted builtins a
 - `.sys.exec`, `.sys.cmd`, `.sys.listen`, `.sys.querylog.enable`, `.sys.join.par.min`, `.sys.profile.enable`, `.sys.profile.reset`, `.sys.trust`
 - `.time.timer.set`, `.time.timer.del`, `.time.sleep`
 
-`.attr.*`, `.col.*`, `.graph.*`, `.idx.*`, `.json.*`, `.mem.*`, and pure read/inspect builtins (`.db.splayed.get`, `.db.parted.get`, `.db.parted.tables`, `.fs.size`, `.fs.list`, `.log.write`, `.log.sync`, `.log.validate`, `.sys.build`, `.sys.info`, `.sys.mem`, `.sys.prof`, `.sys.profile`, `.sys.querylog`, `.sys.querylog.stats`, `.sys.gc`, `.sys.env`, `.sys.args`, `.sys.timeit`, `.ipc.handle`, `.ipc.handles`, `.time.mono`, `.time.utc`, `.time.local`) are always available.
+`.attr.*`, `.col.*`, `.graph.*`, `.idx.*`, `.json.*`, `.mem.*`, and pure read/inspect builtins (`.db.splayed.get`, `.db.parted.get`, `.db.parted.tables`, `.fs.size`, `.fs.list`, `.log.write`, `.log.sync`, `.log.validate`, `.sys.build`, `.sys.info`, `.sys.mem`, `.sys.prof`, `.sys.profile`, `.sys.querylog`, `.sys.querylog.stats`, `.sys.gc`, `.sys.env`, `.sys.args`, `.sys.timeit`, `.sys.enc`, `.sys.encode`, `.sys.gather`, `.sys.decodes`, `.ipc.handle`, `.ipc.handles`, `.time.mono`, `.time.utc`, `.time.local`) are always available.

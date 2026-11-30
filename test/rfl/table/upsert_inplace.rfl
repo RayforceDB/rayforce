@@ -285,7 +285,7 @@
 (count idt) -- 7
 
 ;; ── .mem.objsize counts a mapped table's columns, not just its map ──────
-;; The HAS_INDEX arm returned early, which was harmless while only vectors
+;; The index arm returned early, which was harmless while only vectors
 ;; could carry an index; a table reported as nothing but its map came out
 ;; smaller than the same table without one.
 (set osa (table [k v] (list (til 20000) (* 2 (til 20000)))))

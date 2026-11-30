@@ -287,12 +287,12 @@
 ;; covered at C level by splay/has_nulls_roundtrip).
 ;;
 ;; The assertion reads the on-disk column header directly, because no
-;; language verb exposes attrs: byte 0x13 of the 32-byte header is
-;; `attrs` (aux[16] then mmod, order, type, attrs).  The low bits are the
-;; SYM width, so the whole byte is asserted and the widths are pinned
-;; too: 0x42 = HAS_NULLS|W32 (the streaming writer is fixed-W32),
-;; 0x40 = HAS_NULLS|W8 (ray_splay_save sizes to the part's domain,
-;; 3 symbols -> W8), 0x00 = neither.
+;; language verb exposes attrs: byte 49 of the 64-byte header is `attrs`
+;; and byte 50 is `enc`, which carries the SYM width (Codes encoding).
+;; Both bytes are asserted so the widths are pinned too: attrs 0x40 =
+;; HAS_NULLS, 0x00 = none; enc 0x03 = W32 (the streaming writer is
+;; fixed-W32), 0x01 = W8 (ray_splay_save sizes to the part's domain,
+;; 3 symbols -> W8).
 ;;
 ;; Fixture: 3 rows, both columns holding exactly one empty cell, split
 ;; into 2-row parts so part 0 has the empties and part 1 has none —
@@ -304,19 +304,27 @@
 
 ;; ── route 1: streaming .csv.splayed ──
 (count (.csv.splayed [a b] [SYMBOL SYMBOL] "rf_test_splayed_nullbit.csv" "rf_test_splayed_nullbit/")) -- 3
-(at (read-bytes "rf_test_splayed_nullbit/a") 19) -- 0x42
-(at (read-bytes "rf_test_splayed_nullbit/b") 19) -- 0x42
+(at (read-bytes "rf_test_splayed_nullbit/a") 49) -- 0x40
+(at (read-bytes "rf_test_splayed_nullbit/a") 50) -- 0x03
+(at (read-bytes "rf_test_splayed_nullbit/b") 49) -- 0x40
+(at (read-bytes "rf_test_splayed_nullbit/b") 50) -- 0x03
 ;; and the reloaded column really does read those cells as null
 (count (select {from: (.db.splayed.get "rf_test_splayed_nullbit/") where: (== a "")})) -- 1
 
 ;; ── route 2: .csv.parted (csv_materialize_rows -> per-part splay save) ──
 (count (.csv.parted [a b] [SYMBOL SYMBOL] "rf_test_splayed_nullbit.csv" 2 "rf_test_splayed_nullpart/" 'ct)) -- 3
 ;; part 0 = rows ("","x") and ("p","") — one empty in each column
-(at (read-bytes "rf_test_splayed_nullpart/0/ct/a") 19) -- 0x40
-(at (read-bytes "rf_test_splayed_nullpart/0/ct/b") 19) -- 0x40
-;; part 1 = row ("q","y") — no empty anywhere, so no bit
-(at (read-bytes "rf_test_splayed_nullpart/1/ct/a") 19) -- 0x00
-(at (read-bytes "rf_test_splayed_nullpart/1/ct/b") 19) -- 0x00
+(at (read-bytes "rf_test_splayed_nullpart/0/ct/a") 49) -- 0x40
+(at (read-bytes "rf_test_splayed_nullpart/0/ct/a") 50) -- 0x01
+(at (read-bytes "rf_test_splayed_nullpart/0/ct/b") 49) -- 0x40
+(at (read-bytes "rf_test_splayed_nullpart/0/ct/b") 50) -- 0x01
+;; part 1 = row ("q","y") — no empty anywhere, so no bit; one symbol per
+;; column is a Const (enc 0x50: its position in the header), or 1-byte
+;; codes (0x01) where the save writes the positions as rows
+(at (read-bytes "rf_test_splayed_nullpart/1/ct/a") 49) -- 0x00
+(in (at (read-bytes "rf_test_splayed_nullpart/1/ct/a") 50) [0x50 0x01]) -- true
+(at (read-bytes "rf_test_splayed_nullpart/1/ct/b") 49) -- 0x00
+(in (at (read-bytes "rf_test_splayed_nullpart/1/ct/b") 50) [0x50 0x01]) -- true
 
 ;; ────────────── cleanup ──────────────
 ;; CSV files match the Makefile's `rf_test_*.csv` clean rule; splayed

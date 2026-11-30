@@ -1200,7 +1200,7 @@ static int64_t ast_value_bytes(ray_t *v, int64_t cap) {
         for (int i = 0; i < 2 && b <= cap; i++) b += ast_value_bytes(slots[i], cap - b);
         return b;
     }
-    if (v->type == RAY_LIST && !(v->attrs & RAY_ATTR_SLICE)) {
+    if (v->type == RAY_LIST && !ray_is_view(v)) {
         ray_t **elems = (ray_t**)ray_data(v);
         b = (int64_t)ray_block_size(v);
         for (int64_t i = 0; i < v->len && b <= cap; i++) b += ast_value_bytes(elems[i], cap - b);
@@ -1224,7 +1224,7 @@ static int64_t ast_node_bytes(ray_t *v, int64_t cap) {
             b += ast_node_bytes(v->obj, cap);
         return b;
     }
-    if ((v->attrs & RAY_ATTR_SLICE) && v->slice_parent) return ast_node_bytes(v->slice_parent, cap);
+    if (ray_is_view(v) && v->slice_parent) return ast_node_bytes(v->slice_parent, cap);
     int64_t b = (int64_t)ray_block_size(v);
     if (v->type == RAY_STR && v->str_pool) b += (int64_t)ray_block_size(v->str_pool);
     return b;
@@ -1255,7 +1255,7 @@ static bool ast_collect_syms_at(ray_t *ast, ray_t **out, bool *dynamic, int dept
     }
     if (ast->type == RAY_SYM) {
         for (int64_t i = 0; i < ast->len; i++) {
-            int64_t id = ray_read_sym(ray_data(ast), i, RAY_SYM, ast->attrs);
+            int64_t id = ray_read_sym(ray_data(ast), i, RAY_SYM, ray_sym_w(ast));
             const int64_t *have = (const int64_t*)ray_data(*out);
             bool seen = false;
             for (int64_t k = 0; k < (*out)->len; k++) if (have[k] == id) { seen = true; break; }
@@ -1325,7 +1325,7 @@ static ray_t *closure_capture_names(ray_t *lambda, bool *failed) {
         int64_t *out = (int64_t*)ray_data(names);
         names->len = 0;
         for (int64_t i = 0; i < keys->len; i++) {
-            int64_t id = ray_read_sym(ray_data(keys), i, RAY_SYM, keys->attrs);
+            int64_t id = ray_read_sym(ray_data(keys), i, RAY_SYM, ray_sym_w(keys));
             if (id == sf_self) continue;
             if (dynamic || syms_contain(mentioned, id)) out[names->len++] = id;
         }
@@ -1383,7 +1383,7 @@ static bool compile_fn_template_at(compiler_t *c, ray_t *ast) {
         return false;
     }
     for (int64_t i = 0; i < params->len; i++)
-        if (ray_sym_is_reserved(ray_read_sym(ray_data(params), i, RAY_SYM, params->attrs))) {
+        if (ray_sym_is_reserved(ray_read_sym(ray_data(params), i, RAY_SYM, ray_sym_w(params)))) {
             if (own_params) ray_release(params);
             return false;
         }
@@ -1488,7 +1488,7 @@ ray_t *ray_closure_names_from(ray_t *closure, ray_t *mentioned, bool dynamic) {
     int64_t *out = (int64_t*)ray_data(names);
     names->len = 0;
     for (int64_t i = 0; i < keys->len; i++) {
-        int64_t id = ray_read_sym(ray_data(keys), i, RAY_SYM, keys->attrs);
+        int64_t id = ray_read_sym(ray_data(keys), i, RAY_SYM, ray_sym_w(keys));
         if (id == sf_self) continue;
         if (dynamic || syms_contain(mentioned, id)) out[names->len++] = id;
     }
@@ -1581,7 +1581,7 @@ static bool compile_lambda_deps(ray_t *lambda, ray_t *capnames, bool dynamic_glo
             pairs->len  = 0;
             int64_t *pv = (int64_t*)ray_data(pairs);
             for (int64_t i = 0; i < capnames->len && !c.error; i++) {
-                int64_t id = ray_read_sym(ray_data(capnames), i, RAY_SYM, capnames->attrs);
+                int64_t id = ray_read_sym(ray_data(capnames), i, RAY_SYM, ray_sym_w(capnames));
                 if (find_local(&c, id) >= 0) continue;   /* a parameter shadows its capture */
                 int32_t slot = add_local(&c, id);
                 if (slot < 0) { c.error = true; break; }

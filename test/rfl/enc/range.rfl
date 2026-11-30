@@ -1,0 +1,144 @@
+;; range.rfl — the Range encoding (an integer vector start, start+step, ...).
+;;
+;; Encodings are invisible to the language: every consumer gives a Range
+;; input the answer it gives the plain vector it was made from.  Plain
+;; sequences are built with arithmetic and copied with `.sys.encode .. 'plain`,
+;; their Range twins forced with `.sys.encode .. 'range`.  Lengths cross the
+;; word (64) and morsel (1024) boundaries; steps are positive and negative,
+;; over every integer width and the integer temporals.
+(set same (fn [a b] (let x (ser a)) (let y (ser b)) (and (== (count x) (count y)) (all (== x y)))))
+(set P (fn [v] (.sys.encode v 'plain)))
+(set mk (fn [t a s n] (P (as t (+ a (* s (P (til n))))))))
+;; every shape at the edge lengths; one long length (past the 8192-row fill
+;; block and a multi-morsel scan) for a step up, a step down and a temporal
+(set lens [0 1 63 64 1023 1024 1025])
+(set seqs (raze (map (fn [n] (list (mk 'I64 0 1 n) (mk 'I64 -5 -3 n) (mk 'I64 1000000000000 7 n) (mk 'I32 -100 3 n) (mk 'DATE 100 1 n) (mk 'TIMESTAMP 1000 -1000 n) (mk 'TIME 0 1000 n))) lens)))
+(set seqs (concat seqs (list (mk 'I64 0 1 70000) (mk 'I64 -5 -3 70000) (mk 'TIMESTAMP 1000 -1000 70000))))
+(set small (raze (map (fn [n] (list (mk 'I16 7 -1 n) (mk 'U8 250 -1 n) (mk 'U8 0 1 n))) [1 2 63 64 200])))
+(set ints (fn [p] (in (type p) ['I64 'I32 'I16 'U8])))
+;; every plain sequence p with its Range twin r, checked by f
+(set every (fn [f] (all (map (fn [p] (f p (.sys.encode p 'range))) (concat seqs small)))))
+(set everyi (fn [f] (all (map (fn [p] (if (ints p) (f p (.sys.encode p 'range)) true)) (concat seqs small)))))
+
+;; the encoding and its introspection
+(.sys.enc (.sys.encode [1 2 3] 'range)) -- 'range
+(.sys.enc (.sys.encode [3 1 -1] 'range)) -- 'range
+(.sys.encode [1 2 4] 'range) !- type
+(.sys.encode [1 0Nl 3] 'range) !- type
+(.sys.encode [1.0 2.0] 'range) !- type
+(.sys.encode ['a 'b] 'range) !- type
+(.sys.encode [5 5 5] 'range) !- type
+(.sys.encode [true false] 'range) !- type
+(every (fn [p r] (== (.sys.enc r) 'range))) -- true
+(every (fn [p r] (same r p))) -- true
+(every (fn [p r] (== (type r) (type p)))) -- true
+(every (fn [p r] (same (.sys.encode r 'plain) p))) -- true
+(every (fn [p r] (== (.sys.enc (.sys.encode r 'range)) 'range))) -- true
+
+;; serde round trip and display
+(every (fn [p r] (same (de (ser r)) p))) -- true
+(every (fn [p r] (== (format "%" r) (format "%" p)))) -- true
+
+;; summaries: closed forms
+(everyi (fn [p r] (same (sum r) (sum p)))) -- true
+(every (fn [p r] (if (== (type p) 'TIME) (same (sum r) (sum p)) true))) -- true
+(every (fn [p r] (same (avg r) (avg p)))) -- true
+(every (fn [p r] (and (same (min r) (min p)) (same (max r) (max p))))) -- true
+(every (fn [p r] (and (same (first r) (first p)) (same (last r) (last p))))) -- true
+(every (fn [p r] (== (count r) (count p)))) -- true
+(every (fn [p r] (same (distinct r) (distinct p)))) -- true
+(sum (.sys.encode [9223372036854775806 9223372036854775807] 'range)) -- (sum [9223372036854775806 9223372036854775807])
+(avg (.sys.encode [9223372036854775806 9223372036854775807] 'range)) -- (avg [9223372036854775806 9223372036854775807])
+
+;; element access and lookups
+(set probes [0 1 62 63 64 1023 1024 69999 70000 -1])
+(every (fn [p r] (all (map (fn [i] (same (at r i) (at p i))) probes)))) -- true
+(every (fn [p r] (same (at r (reverse (P (til (count p))))) (at p (reverse (P (til (count p)))))))) -- true
+(every (fn [p r] (same (at r [0 -1 99999 3]) (at p [0 -1 99999 3])))) -- true
+(everyi (fn [p r] (same (at p r) (at p p)))) -- true
+(every (fn [p r] (if (> (count p) 2) (and (same (find r (at p 2)) (find p (at p 2))) (same (find r (last p)) (find p (last p)))) true))) -- true
+(everyi (fn [p r] (and (same (find r 3) (find p 3)) (same (find r -1000000) (find p -1000000)) (same (find r 251i) (find p 251i))))) -- true
+
+;; comparisons against an atom: Bits runs
+(set th (fn [p] (if (> (count p) 0) (list (first p) (last p) (at p (div (count p) 2)) (+ (first p) 1) (- (last p) 1)) (list))))
+(set cmps (list < <= > >= == !=))
+(every (fn [p r] (all (map (fn [c] (all (map (fn [x] (and (same (c r x) (c p x)) (same (c x r) (c x p)))) (th p)))) cmps)))) -- true
+(everyi (fn [p r] (all (map (fn [c] (all (map (fn [x] (same (c r x) (c p x))) [-2000000000 -7 0 2 5 254 1000 69999 9000000000]))) cmps)))) -- true
+(every (fn [p r] (if (> (count p) 0) (== (.sys.enc (> r (first p))) 'bits) true))) -- true
+(every (fn [p r] (if (> (count p) 1) (same (where (>= r (at p 1))) (where (>= p (at p 1)))) true))) -- true
+(.sys.enc (where (> (til 100) 50))) -- 'range
+(where (> (til 100) 95)) -- [96 97 98 99]
+(.sys.enc (where (.sys.encode [false true true false] 'bits))) -- 'range
+(.sys.enc (where (.sys.encode [true false true] 'bits))) -- 'packed
+(where (.sys.encode [true false true] 'bits)) -- [0 2]
+
+;; arithmetic with a constant keeps a Range, overflow falls back to plain rows
+(everyi (fn [p r] (and (same (+ r 5) (+ p 5)) (same (- r 5) (- p 5)) (same (- 5 r) (- 5 p)) (same (* r 3) (* p 3)) (same (* -2 r) (* -2 p))))) -- true
+(everyi (fn [p r] (and (if (== (type p) 'U8) true (same (neg r) (neg p))) (same (* r 0) (* p 0))))) -- true
+(everyi (fn [p r] (and (same (+ r 2147483000) (+ p 2147483000)) (same (* r 100000) (* p 100000)) (same (+ r 9223372036854775000) (+ p 9223372036854775000))))) -- true
+(everyi (fn [p r] (and (same (+ r 1i) (+ p 1i)) (same (+ 1h r) (+ 1h p)) (same (- 7i r) (- 7i p))))) -- true
+(everyi (fn [p r] (and (same (+ r r) (+ p p)) (same (- r r) (- p p)) (if (== (type p) 'I64) (same (* r r) (* p p)) true)))) -- true
+(every (fn [p r] (if (in (type p) ['DATE 'TIMESTAMP 'TIME]) (and (same (+ r 3) (+ p 3)) (same (- r 3) (- p 3))) true))) -- true
+;; result types follow the kernels' table: the wider integer, a temporal kept
+(everyi (fn [p r] (and (same (* r 0x02) (* p 0x02)) (same (- 0x03 r) (- 0x03 p)) (same (+ 2h r) (+ 2h p)) (same (* r 3i) (* p 3i))))) -- true
+(everyi (fn [p r] (and (same (+ r (.sys.encode (take 7i (count p)) 'const)) (+ p (P (take 7i (count p))))) (same (- (.sys.encode (take 9h (count p)) 'const) r) (- (P (take 9h (count p))) p))))) -- true
+(every (fn [p r] (if (== (type p) 'TIME) (and (same (* r 2) (* p 2)) (same (- 5 r) (- 5 p)) (same (* 3i r) (* 3i p))) true))) -- true
+(every (fn [p r] (and (same (< r r) (< p p)) (same (== r (reverse r)) (== p (reverse p))) (same (<= r (reverse r)) (<= p (reverse p)))))) -- true
+(type (- 5 (as 'I32 (til 10)))) -- (type (- 5 (as 'I32 (P (til 10)))))
+(* (as 'DATE (til 3)) 2) !- type
+(- 1 (as 'DATE (til 3))) !- type
+(.sys.enc (+ (til 100) 5)) -- 'range
+(.sys.enc (* (til 100) -2)) -- 'range
+(.sys.enc (neg (til 100))) -- 'range
+(.sys.enc (- 10 (til 100))) -- 'range
+(.sys.enc (* (til 100) 0)) -- 'const
+(.sys.enc (+ (til 100) (til 100))) -- 'range
+(+ (as 'I32 (.sys.encode [2147483646 2147483647] 'range)) 1i) -- (+ (as 'I32 [2147483646 2147483647]) 1i)
+(+ (as 'U8 (.sys.encode [254 255] 'range)) 1) -- (+ (as 'U8 [254 255]) 1)
+(* (as 'I16 (.sys.encode [100 200] 'range)) 200h) -- (* (as 'I16 [100 200]) 200h)
+
+;; shape: reverse, take, drop, concat, sort
+(every (fn [p r] (and (same (reverse r) (reverse p)) (same (reverse (reverse r)) p)))) -- true
+(every (fn [p r] (all (map (fn [k] (same (take r k) (take p k))) (list 0 1 5 -5 63 -64 1025 -1025 (+ (count p) 7) (- -7 (count p))))))) -- true
+(every (fn [p r] (all (map (fn [k] (same (drop r k) (drop p k))) [0 1 5 -5 1025 -1025 80000])))) -- true
+(every (fn [p r] (same (take r [3 10]) (take p [3 10])))) -- true
+(every (fn [p r] (and (same (concat r r) (concat p p)) (same (concat r p) (concat p p))))) -- true
+(every (fn [p r] (if (> (count p) 3) (same (concat (take r 3) (drop r 3)) p) true))) -- true
+(every (fn [p r] (and (same (asc r) (asc p)) (same (desc r) (desc p))))) -- true
+(every (fn [p r] (and (same (iasc r) (iasc p)) (same (idesc r) (idesc p))))) -- true
+(.sys.enc (reverse (til 10))) -- 'range
+(.sys.enc (take (til 100) 10)) -- 'range
+(.sys.enc (take (til 100) -10)) -- 'range
+(.sys.enc (drop (til 100) 10)) -- 'range
+(.sys.enc (iasc (reverse (til 100)))) -- 'range
+(.sys.enc (desc (til 100))) -- 'range
+(.sys.enc (concat (til 10) (+ (til 10) 10))) -- 'range
+
+;; casts between integer widths keep a Range when every row fits
+(everyi (fn [p r] (and (same (as 'I64 r) (as 'I64 p)) (same (as 'I32 r) (as 'I32 p)) (same (as 'I16 r) (as 'I16 p)) (same (as 'U8 r) (as 'U8 p))))) -- true
+(everyi (fn [p r] (and (same (as 'F64 r) (as 'F64 p)) (same (as 'DATE r) (as 'DATE p))))) -- true
+(.sys.enc (as 'I32 (til 100))) -- 'range
+
+;; gathers by a Range of positions
+(set v (P (* 3 (til 2000))))
+(set s (as 'SYM (P (til 2000))))
+(same (at v (til 100)) (at v (P (til 100)))) -- true
+(.sys.enc (at v (+ (til 100) 7))) -- 'view
+(same (at v (+ (til 100) 7)) (at v (P (+ (til 100) 7)))) -- true
+(same (at s (+ (til 100) 7)) (at s (P (+ (til 100) 7)))) -- true
+(same (at v (* (til 100) 3)) (at v (P (* (til 100) 3)))) -- true
+(same (at v (+ (til 100) 1950)) (at v (P (+ (til 100) 1950)))) -- true
+(same (at v (- (til 100) 50)) (at v (P (- (til 100) 50)))) -- true
+
+;; tables with Range columns: scans generate morsels
+(set tr (fn [p] (table [a b] (list (.sys.encode p 'range) p))))
+(every (fn [p r] (== (format "%" (select {from: (tr p) where: (> a (first p))})) (format "%" (select {from: (table [a b] (list p p)) where: (> a (first p))}))))) -- true
+(everyi (fn [p r] (== (format "%" (select {s: (sum a) c: (count a) m: (max a) from: (tr p) by: (% b 7)})) (format "%" (select {s: (sum a) c: (count a) m: (max a) from: (table [a b] (list p p)) by: (% b 7)}))))) -- true
+(everyi (fn [p r] (== (format "%" (select {x: (+ a b) y: (* a 2) from: (tr p)})) (format "%" (select {x: (+ a b) y: (* a 2) from: (table [a b] (list p p))}))))) -- true
+(everyi (fn [p r] (== (format "%" (select {s: (sum a) f: (first a) l: (last a) mn: (min a) mx: (max a) av: (avg a) from: (tr p) where: (> b (first p))})) (format "%" (select {s: (sum a) f: (first a) l: (last a) mn: (min a) mx: (max a) av: (avg a) from: (table [a b] (list p p)) where: (> b (first p))}))))) -- true
+(everyi (fn [p r] (== (format "%" (select {s: (sum a) f: (first a) l: (last a) mn: (min a) mx: (max a) from: (tr p)})) (format "%" (select {s: (sum a) f: (first a) l: (last a) mn: (min a) mx: (max a) from: (table [a b] (list p p))}))))) -- true
+(every (fn [p r] (== (format "%" (xdesc (tr p) 'a)) (format "%" (xdesc (table [a b] (list p p)) 'a))))) -- true
+(everyi (fn [p r] (== (format "%" (group r)) (format "%" (group p))))) -- true
+(everyi (fn [p r] (same (med r) (med p)))) -- true
+(everyi (fn [p r] (same (in r [3 5 -8]) (in p [3 5 -8])))) -- true
+(everyi (fn [p r] (same (in [3 5 -8] r) (in [3 5 -8] p)))) -- true

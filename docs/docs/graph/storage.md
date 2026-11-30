@@ -271,17 +271,17 @@ Since CSR arrays are standard `ray_t` vectors, they benefit from the same infras
 
 - **Buddy allocator** — vectors are allocated from thread-local heaps with order-based block sizing
 - **COW ref counting** — multiple graphs can share the same CSR vectors without copying; mutations trigger copy-on-write
-- **Null bitmaps** — the 16-byte nullmap in each `ray_t` header is unused for CSR vectors (edge indices are never null)
+- **No nulls** — edge indices are never null, so CSR vectors hold no null sentinels
 - **mmap support** — persisted vectors can be memory-mapped with the `mmod` flag set
 
 The total memory footprint of a CSR with N nodes and E edges is:
 
 ```text
-offsets:  (N + 1) * 8 bytes  +  32 bytes header
-targets:  E * 8 bytes        +  32 bytes header
-rowmap:   E * 8 bytes        +  32 bytes header  (if properties exist)
+offsets:  (N + 1) * 8 bytes  +  64 bytes header
+targets:  E * 8 bytes        +  64 bytes header
+rowmap:   E * 8 bytes        +  64 bytes header  (if properties exist)
 
-Total (without props): ~16E + 8N + 96 bytes
+Total (without props): ~16E + 8N + 192 bytes
 ```
 
 ## Integration with the DAG Pipeline

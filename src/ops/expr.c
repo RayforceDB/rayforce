@@ -23,6 +23,7 @@
 
 #include "ops/internal.h"
 #include "core/platform.h"   /* ray_env_flag */
+#include "vec/bits.h"      /* Bits operands and user-visible BOOL results */
 #include "lang/internal.h"  /* sym_domain_rep (sym-domain Phase 2) */
 #include "lang/format.h"    /* ray_type_name */
 #include "ops/rowsel.h"
@@ -502,7 +503,7 @@ static bool np_eval(const np_prog_t* p, const np_iv_t* terms, np_iv_t* root) {
 /* A term column's bounds from what it carries, never scanning. */
 static bool np_meta_bounds(ray_col_src_t* src, np_iv_t* out) {
     ray_t* col = ray_col_src_ready(src);
-    if (col && ray_is_vec(col) && !(col->attrs & RAY_ATTR_SLICE) && col->len > 0) {
+    if (col && ray_is_vec(col) && !ray_is_view(col) && col->len > 0) {
         int64_t lo, hi;
         if (ray_idx_int_bounds(col, &lo, &hi)) { *out = (np_iv_t){ lo, hi }; return true; }
         if ((col->attrs & RAY_ATTR_SORTED) && !src->may_null) {
@@ -1188,10 +1189,10 @@ bool try_linear_sumavg_input_i64(ray_graph_t* g, ray_t* tbl, ray_op_t* input_op,
                 op_child(g,input_op,0)->opcode == OP_SCAN && op_child(g,input_op,1)->opcode == OP_SCAN;
     if (lone && !avg && nrows >= NP_SLICE && (lin.n_terms == 1 || pair) && input_op->arity == 2 &&
         op_base_type(input_op) == RAY_I64 && srcs[0]->type == RAY_I64 &&
-        srcs[0]->obj->type == RAY_I64 && !(srcs[0]->attrs & RAY_ATTR_SLICE) && srcs[0]->len == nrows &&
+        srcs[0]->obj->type == RAY_I64 && !ray_is_view(srcs[0]->obj) && srcs[0]->len == nrows &&
         !np_meta_bounds(srcs[0], &existing_bounds)) {
         if (pair && (srcs[1]->type != RAY_I64 || srcs[1]->obj->type != RAY_I64 ||
-                     (srcs[1]->attrs & RAY_ATTR_SLICE) || srcs[1]->len != nrows ||
+                     ray_is_view(srcs[1]->obj) || srcs[1]->len != nrows ||
                      np_meta_bounds(srcs[1], &existing_bounds))) pair = false;
         parity_sum_ctx_t q = {.x = ray_col_src_base(srcs[0])};
         if (pair) q.y = ray_col_src_base(srcs[1]);
@@ -1288,14 +1289,14 @@ bool try_prod_sumavg_input_f64(ray_graph_t* g, ray_t* tbl, ray_op_t* input_op,
     *err = ray_col_src_plain(sb, &cb);   /* ready-only */
     if (*err) return false;
     out->enabled = true;
-    out->pa = ray_data(ca); out->ta = sa->type; out->aa = sa->attrs;
-    out->pb = ray_data(cb); out->tb = sb->type; out->ab = sb->attrs;
+    out->pa = ray_data(ca); out->ta = sa->type; out->aa = sa->sym_w;
+    out->pb = ray_data(cb); out->tb = sb->type; out->ab = sb->sym_w;
     return true;
 }
 
 /* The affine plan's column object: the ready plain column (generation 0,
  * or a published materialization), else the bound source's own object (a
- * RAY_ENCCOL), which the caller binds and reads by range.  Never decodes. */
+ * Stored vector), which the caller binds and reads by range.  Never decodes. */
 static ray_t* affine_base_obj(ray_col_src_t* src) {
     ray_t* ready = ray_col_src_ready(src);
     return ready ? ready : src->obj;
@@ -1322,7 +1323,7 @@ static bool affine_int_f64_bias_exact(int8_t bt, double bias, int64_t nrows,
 }
 
 /* Detect SUM/AVG affine inputs of form (scan +/- const) and return the scan's
- * column object (a plain vector, or a RAY_ENCCOL the caller binds: see
+ * column object (a plain vector, or a Stored vector the caller binds: see
  * affine_base_obj) plus the additive bias so we can adjust results from
  * (sum,count) directly.  f64_bias_ok: the caller emits a FLOAT bias over an
  * integer column as F64 (agg_affine_t.f64). */
@@ -1902,9 +1903,9 @@ bool expr_compile(ray_graph_t* g, ray_t* tbl, ray_op_t* root, ray_expr_t* out, r
                 if (!((elem >= RAY_BOOL && elem <= RAY_TIMESTAMP) ||
                       elem == RAY_SYM))
                     EXPR_BAIL(EXPR_BAIL_OTHER);
-                /* An encoded source is never a slice (a slice of a parted or
-                 * encoded column does not bind: ray_col_bind_declines). */
-                if (src->obj->type != RAY_ENCCOL && (src->obj->attrs & RAY_ATTR_SLICE))
+                /* A Stored source is never a slice (a slice of a parted or
+                 * Stored column does not bind: ray_col_bind_declines). */
+                if (ray_is_view(src->obj))
                     EXPR_BAIL(EXPR_BAIL_SLICE);
                 /* Length-1 columns used as scalar broadcasts are handled by the
                  * fallback's exec_elementwise_binary (which has vec/scalar routing).
@@ -1936,7 +1937,7 @@ bool expr_compile(ray_graph_t* g, ray_t* tbl, ray_op_t* root, ray_expr_t* out, r
                  * non-nullable whether or not id 0 is present. */
                 bool need_proof = !(elem == RAY_SYM && node->id < nc &&
                                     sym_cmp_safe[node->id]);
-                bool enc_src = src->obj->type == RAY_ENCCOL;
+                bool enc_src = ray_is_stored(src->obj);
                 bool col_nulls = false;
                 if (need_proof && enc_src) col_nulls = src->may_null;
                 else if (need_proof && !src->may_null) col_nulls = false;
@@ -1961,7 +1962,7 @@ bool expr_compile(ray_graph_t* g, ray_t* tbl, ray_op_t* root, ray_expr_t* out, r
                  * range-read per morsel (expr_eval_morsel), never
                  * materialized here.  An encoded parted source without a
                  * published materialization keeps is_parted over the
-                 * RAY_ENCCOL itself: expr_eval_full_parted binds each
+                 * the Stored vector itself: expr_eval_full_parted binds each
                  * encoded segment and reads it by range. */
                 ray_t* ready = ray_col_src_ready(src);
                 bool enc = !src->parted && !ready;
@@ -1975,10 +1976,12 @@ bool expr_compile(ray_graph_t* g, ray_t* tbl, ray_op_t* root, ray_expr_t* out, r
                 out->regs[r].enc = enc;
                 if (enc) {
                     out->regs[r].col_type = src->type;
-                    out->regs[r].col_attrs = src->attrs;
+                    out->regs[r].col_sym_w = src->sym_w;
                     out->regs[r].data = NULL;
                     out->regs[r].is_parted = false;
-                    out->regs[r].col_obj = NULL;
+                    /* a generated encoding (a Dict, Packed) keeps its column for
+                     * zone skipping by the chunk zone it carries */
+                    out->regs[r].col_obj = ray_is_fill(src->obj) ? src->obj : NULL;
                     out->regs[r].parted_col = NULL;
                     out->regs[r].type = (src->type == RAY_F64 || src->type == RAY_F32)
                                       ? RAY_F64 : RAY_I64;
@@ -2005,7 +2008,7 @@ bool expr_compile(ray_graph_t* g, ray_t* tbl, ray_op_t* root, ray_expr_t* out, r
                         out->has_parted = true;
                     } else {
                         out->regs[r].col_type = col->type;
-                        out->regs[r].col_attrs = col->attrs;
+                        out->regs[r].col_sym_w = ray_sym_w(col);
                         out->regs[r].data = ray_data(col);
                         out->regs[r].is_parted = false;
                         out->regs[r].col_obj = col;
@@ -2400,7 +2403,7 @@ bool expr_compile(ray_graph_t* g, ray_t* tbl, ray_op_t* root, ray_expr_t* out, r
  * has_nulls: if true, narrow sentinels are mapped to NULL_I64 during widen
  * so kernels only ever see the canonical NULL_I64 (INT64_MIN) sentinel. */
 static void expr_load_i64(int64_t* dst, const void* data, int8_t col_type,
-                          uint8_t col_attrs, bool has_nulls,
+                          uint8_t col_sym_w, bool has_nulls,
                           int64_t start, int64_t n) {
     switch (col_type) {
         case RAY_I64: case RAY_TIMESTAMP:
@@ -2409,7 +2412,7 @@ static void expr_load_i64(int64_t* dst, const void* data, int8_t col_type,
             break;
         case RAY_SYM: {
             for (int64_t j = 0; j < n; j++)
-                dst[j] = ray_read_sym(data, start + j, col_type, col_attrs);
+                dst[j] = ray_read_sym(data, start + j, col_type, col_sym_w);
         } break;
         case RAY_I32: case RAY_DATE: case RAY_TIME: {
             const int32_t* s = (const int32_t*)data + start;
@@ -2440,7 +2443,7 @@ static void expr_load_i64(int64_t* dst, const void* data, int8_t col_type,
  * has_nulls: if true, integer sentinels are mapped to NULL_F64 (NaN) so the
  * f64 kernel receives the canonical NaN null and IEEE propagation works. */
 static void expr_load_f64(double* dst, const void* data, int8_t col_type,
-                          uint8_t col_attrs, bool has_nulls,
+                          uint8_t col_sym_w, bool has_nulls,
                           int64_t start, int64_t n) {
     switch (col_type) {
         case RAY_F64:
@@ -2465,7 +2468,7 @@ static void expr_load_f64(double* dst, const void* data, int8_t col_type,
         } break;
         case RAY_SYM: {
             for (int64_t j = 0; j < n; j++)
-                dst[j] = (double)ray_read_sym(data, start + j, col_type, col_attrs);
+                dst[j] = (double)ray_read_sym(data, start + j, col_type, col_sym_w);
         } break;
         case RAY_I32: case RAY_DATE: case RAY_TIME: {
             const int32_t* s = (const int32_t*)data + start;
@@ -3168,6 +3171,66 @@ static bool expr_enc_null_fill(const ray_expr_t* expr, uint8_t r, int64_t start,
  * converted into scratch[r]; an encoded one by range, at most one vector
  * per read), a constant broadcast into scratch[r], or scratch[r] for a
  * scratch register.  NULL, or an owned error when a range read fails. */
+/* A Dict source's dictionary as register lanes of type rt (RAY_I64 /
+ * RAY_F64), the null code's lane after the entries: the same conversion
+ * expr_load_* gives the rows, made once per bound source and published. */
+static const void* expr_dict_lanes(ray_col_src_t* src, int8_t rt) {
+    int li = rt == RAY_F64 ? 1 : 0;
+    void* l = atomic_load_explicit(&src->dict_lane[li], memory_order_acquire);
+    if (l) return l;
+    ray_t* v = src->obj;
+    ray_t* d = v->enc_dict;
+    int64_t m = d->len;
+    uint8_t esz = v->type == RAY_SYM ? 8 : ray_elem_size(v->type);
+    uint8_t* raw = (uint8_t*)ray_alloc_raw(((size_t)m + 1) * 8);
+    void* out = ray_alloc_raw(((size_t)m + 1) * 8);
+    if (!raw || !out) { ray_free_raw(raw); ray_free_raw(out); return NULL; }
+    if (m) memcpy(raw, d->data, (size_t)m * esz);
+    memset(raw + (size_t)m * esz, 0, esz);
+    if (v->type != RAY_SYM) {                        /* the null row: the type's null element */
+        ray_t* one = ray_vec_new(v->type, 1);
+        if (!one || RAY_IS_ERR(one)) { ray_free_raw(raw); ray_free_raw(out); return NULL; }
+        one->len = 1;
+        ray_vec_set_null(one, 0, true);
+        memcpy(raw + (size_t)m * esz, one->data, esz);
+        ray_release(one);
+    }
+    if (li) expr_load_f64((double*)out, raw, v->type, RAY_SYM_W64, true, 0, m + 1);
+    else    expr_load_i64((int64_t*)out, raw, v->type, RAY_SYM_W64, true, 0, m + 1);
+    ray_free_raw(raw);
+    void* exp = NULL;
+    if (!atomic_compare_exchange_strong(&src->dict_lane[li], &exp, out)) { ray_free_raw(out); return exp; }
+    return out;
+}
+
+/* Rows [start, start + n) of a Dict source as register lanes through its
+ * dictionary lanes: one load per row. */
+static void expr_dict_rows(const ray_t* v, const void* lanes, int64_t start, int64_t n, void* dst) {
+    uint32_t m = (uint32_t)ray_vdict_n(v);
+    const uint64_t* l = (const uint64_t*)lanes;
+    uint64_t* o = (uint64_t*)dst;
+    if (ray_is_vdictb(v)) {                          /* sub-byte codes: the null code is m */
+        const uint64_t* w = (const uint64_t*)(const void*)v->data;
+        uint8_t b = ray_vdictb_bits(v);
+        uint64_t mk = (1u << b) - 1u;
+        for (int64_t j = 0; j < n; j++) {
+            uint64_t bit = (uint64_t)(start + j) * b;
+            uint32_t k = (uint32_t)((w[bit >> 6] >> (bit & 63u)) & mk);
+            o[j] = l[k > m ? m : k];
+        }
+        return;
+    }
+    uint32_t nc = ray_vdict_null_code(ray_vdict_cw(v));
+    #define EDR(C) do { const C* cs = (const C*)(const void*)v->data + start; \
+        for (int64_t j = 0; j < n; j++) { uint32_t k = cs[j]; o[j] = l[k == nc ? m : k]; } } while (0)
+    switch (ray_vdict_cw(v)) {
+    case 1:  EDR(uint8_t);  break;
+    case 2:  EDR(uint16_t); break;
+    default: EDR(uint32_t); break;
+    }
+    #undef EDR
+}
+
 RAY_INLINE ray_t* expr_load_reg(const ray_expr_t* expr, uint8_t r, void** scratch,
                                 ray_col_scratch_t* rsc, int64_t start, int64_t n, void** rptr) {
     int8_t rt = expr->regs[r].type;
@@ -3179,11 +3242,11 @@ RAY_INLINE ray_t* expr_load_reg(const ray_expr_t* expr, uint8_t r, void** scratc
              * sentinels (NaN / NULL_I64) are already canonical in place.
              * Narrow types always go through expr_load_* for sentinel
              * normalization. */
-            uint8_t ca = expr->regs[r].col_attrs;
+            uint8_t ca = expr->regs[r].col_sym_w;
             bool hn = expr->regs[r].nullable;
             bool direct = (rt == RAY_F64 && ct == RAY_F64) ||
                           (rt == RAY_I64 && (ct == RAY_I64 || ct == RAY_TIMESTAMP)) ||
-                          (rt == RAY_I64 && ct == RAY_SYM && (ca & RAY_SYM_W_MASK) == RAY_SYM_W64);
+                          (rt == RAY_I64 && ct == RAY_SYM && ca == RAY_SYM_W64);
             if (expr->regs[r].enc) {
                 /* generation 2: at most one vector per range read; a
                  * morsel that straddles a vector boundary is assembled
@@ -3194,6 +3257,15 @@ RAY_INLINE ray_t* expr_load_reg(const ray_expr_t* expr, uint8_t r, void** scratc
                  * partition's synthetic segment) loads as the nulls the
                  * decode would give, without decoding */
                 if (expr_enc_null_fill(expr, r, start, n, scratch[r])) return NULL;
+                /* a Dict column: each row's lane looked up by its code */
+                if (!expr->regs[r].src->parted && expr->regs[r].src->obj &&
+                    ray_is_dict_any(expr->regs[r].src->obj) && (rt == RAY_I64 || rt == RAY_F64)) {
+                    const void* lanes = expr_dict_lanes(expr->regs[r].src, rt);
+                    if (lanes) {
+                        expr_dict_rows(expr->regs[r].src->obj, lanes, start, n, scratch[r]);
+                        break;
+                    }
+                }
                 /* a narrow integer register over one whole vector is
                  * widened straight from the packed values into the
                  * register (no range scratch, no expr_load pass) */
@@ -3212,9 +3284,9 @@ RAY_INLINE ray_t* expr_load_reg(const ray_expr_t* expr, uint8_t r, void** scratc
                     if (direct)
                         memcpy((char*)scratch[r] + at * 8, v.data, (size_t)v.n * 8);
                     else if (rt == RAY_F64)
-                        expr_load_f64((double*)scratch[r] + at, v.data, ct, v.attrs, hn, 0, v.n);
+                        expr_load_f64((double*)scratch[r] + at, v.data, ct, v.sym_w, hn, 0, v.n);
                     else
-                        expr_load_i64((int64_t*)scratch[r] + at, v.data, ct, v.attrs, hn, 0, v.n);
+                        expr_load_i64((int64_t*)scratch[r] + at, v.data, ct, v.sym_w, hn, 0, v.n);
                     at += v.n;
                 }
             } else if (direct) {
@@ -3580,8 +3652,8 @@ static int zone_vec_decision_f64(const ray_col_src_t* src, int64_t v, uint16_t c
 
 /* Does `col` carry a fresh, integer/temporal chunk-zone index? */
 static inline const ray_index_t* zone_fresh_index(const ray_t* col) {
-    if (!col || !(col->attrs & RAY_ATTR_HAS_INDEX) || !col->index) return NULL;
-    const ray_index_t* ix = ray_index_payload(col->index);
+    if (!col || !ray_vec_index(col)) return NULL;
+    const ray_index_t* ix = ray_index_payload(ray_vec_index(col));
     if (ix->kind != RAY_IDX_CHUNK_ZONE ||
         ix->built_for_len != col->len ||
         ix->u.chunk_zone.is_f64) return NULL;
@@ -3645,7 +3717,13 @@ static int expr_zone_decide(const ray_expr_t* expr, int64_t ms, int64_t me) {
              * a null constant, EXPR_BAIL_CONST), it guards every arm if that
              * bail is ever relaxed. */
             if (src_reg >= 0 && cval == NULL_I64) { src_reg = -1; col = NULL; }
-            if (src_reg >= 0 && expr->regs[src_reg].enc && expr->regs[src_reg].col_type == RAY_SYM) {
+            const ray_index_t* fzx = src_reg >= 0 && expr->regs[src_reg].enc && col ? zone_fresh_index(col) : NULL;
+            if (fzx) {                               /* a generated encoding's chunk zone */
+                uint8_t log2 = fzx->u.chunk_zone.chunk_log2;
+                int64_t s_ch = ms >> log2, e_ch = (me - 1) >> log2;
+                if (s_ch == e_ch && (uint32_t)s_ch < fzx->u.chunk_zone.n_chunks)
+                    d = zone_cmp_decision(fzx, s_ch, cmp, cval);
+            } else if (src_reg >= 0 && expr->regs[src_reg].enc && expr->regs[src_reg].col_type == RAY_SYM) {
                 /* SYM: the membership rule on ids, EQ / NE only */
                 const ray_col_src_t* ss = expr->regs[src_reg].src;
                 if ((ms >> 16) == ((me - 1) >> 16))
@@ -3873,6 +3951,8 @@ typedef struct {
                                         * segment's first row, so keys are global */
     const expr_enc_plan_t* plan;       /* encoded leaves (NULL or none: every
                                         * register is loaded, generation 0's loop) */
+    ray_t*            bits_out;        /* a BOOL result packed as Bits per morsel
+                                        * (expr_eval_full_bits), or NULL */
 } expr_full_ctx_t;
 
 static _Atomic(int64_t) g_expr_zone_skips;      /* test hook */
@@ -3948,6 +4028,9 @@ static void expr_full_block(void* ctx, uint32_t worker_id, int64_t start, int64_
                     uint32_t lseg = (uint32_t)(ms / RAY_MORSEL_ELEMS) - local_base_seg;
                     memset(scratch[0], d, (size_t)(me - ms));
                     rowsel_emit_segment(sb, lseg, (const uint8_t*)scratch[0], me - ms);
+                } else if (c->bits_out) {
+                    memset(scratch[0], d, (size_t)(me - ms));
+                    ray_bits_pack_seg(c->bits_out, ms / RAY_BITS_SEG_ROWS, (const uint8_t*)scratch[0], me - ms);
                 } else {
                     memset((char*)c->out_data + ms * esz, d, (size_t)(me - ms) * esz);
                 }
@@ -3974,6 +4057,9 @@ static void expr_full_block(void* ctx, uint32_t worker_id, int64_t start, int64_
             uint32_t lseg = (uint32_t)(ms / RAY_MORSEL_ELEMS) - local_base_seg;
             if (!result) { memset(scratch[0], 0, (size_t)(me - ms)); result = scratch[0]; }
             rowsel_emit_segment(sb, lseg, (const uint8_t*)result, me - ms);
+        } else if (result && c->bits_out) {
+            /* the morsel's bools packed into its segment while in cache */
+            ray_bits_pack_seg(c->bits_out, ms / RAY_BITS_SEG_ROWS, (const uint8_t*)result, me - ms);
         } else if (result) {
             /* Combine copy and detection while the final register is hot. */
             if (c->int_null && !found_null) {
@@ -4073,13 +4159,13 @@ static bool g_expr_test_parted_all_segs;
 void ray_expr_test_parted_all_segments(bool on) { g_expr_test_parted_all_segs = on; }
 
 /* Segment s of a parted register's object: a plain segment vector, a
- * RAY_ENCCOL (generation 2 or synthetic), or NULL for a missing segment. */
+ * Stored vector (generation 2 or synthetic), or NULL for a missing segment. */
 static ray_t* expr_seg(ray_t* parted_col, int64_t s) {
-    if (parted_col->type == RAY_ENCCOL) return ray_enccol_seg(parted_col, s);
+    if (ray_is_stored(parted_col)) return ray_enccol_seg(parted_col, s);
     return ((ray_t**)ray_data(parted_col))[s];     /* not-a-table: a parted wrapper */
 }
 static int64_t expr_nsegs(ray_t* parted_col) {
-    return parted_col->type == RAY_ENCCOL ? ray_enccol_of(parted_col)->wrapper->len : parted_col->len;
+    return parted_col->len;                        /* plain or Stored: the segment count */
 }
 
 /* Evaluate compiled expression over parted (segmented) columns.
@@ -4148,18 +4234,18 @@ static ray_t* expr_eval_full_parted(const ray_expr_t* expr, int64_t nrows) {
                 seg_ok = false; break;
             }
             ray_t* segp = seg;
-            if (seg->type == RAY_ENCCOL) {
+            if (ray_is_stored(seg)) {
                 ray_t* pk = ray_enccol_decoded_peek(seg);   /* published: read it in place */
                 if (pk) segp = pk;
             }
             seg_expr.regs[r].is_parted = false;
-            if (segp->type == RAY_ENCCOL) {
+            if (ray_is_stored(segp)) {
                 ray_t* be = ray_col_src_bind(seg, &seg_src[n_seg_src]);
                 if (be) { ray_scan_fail_note(&fail, global_off, be); seg_ok = false; break; }
                 seg_expr.regs[r].src = &seg_src[n_seg_src++];
                 seg_expr.regs[r].enc = true;
                 seg_expr.regs[r].data = NULL;
-                seg_expr.regs[r].col_attrs = seg_expr.regs[r].src->attrs;
+                seg_expr.regs[r].col_sym_w = seg_expr.regs[r].src->sym_w;
                 ray_col_src_advise(seg_expr.regs[r].src, 0, seg_len);
             } else {
                 seg_expr.regs[r].enc = false;
@@ -4167,7 +4253,7 @@ static ray_t* expr_eval_full_parted(const ray_expr_t* expr, int64_t nrows) {
                 /* SYM index width is PER SEGMENT (partitions saved at
                  * different vocabulary sizes legitimately differ) — the
                  * compile-time reg carries no width for parted scans. */
-                seg_expr.regs[r].col_attrs = segp->attrs;
+                seg_expr.regs[r].col_sym_w = ray_sym_w(segp);
             }
         }
         if (seg_ok) {
@@ -4207,12 +4293,15 @@ static ray_t* expr_eval_full_parted(const ray_expr_t* expr, int64_t nrows) {
 }
 
 /* Evaluate compiled expression into a full-length output vector.
- * Replaces exec_node() for expression subtrees — no intermediate vectors. */
-ray_t* expr_eval_full(const ray_expr_t* expr, int64_t nrows) {
+ * Replaces exec_node() for expression subtrees — no intermediate vectors.
+ * bits: a BOOL result is emitted as Bits, each morsel packed as it is
+ * produced (a user-visible result; expr_eval_full_bits). */
+static ray_t* expr_eval_full_impl(const ray_expr_t* expr, int64_t nrows, bool bits) {
     if (expr->has_parted)
         return expr_eval_full_parted(expr, nrows);
 
-    ray_t* out = ray_vec_new(expr->out_type, nrows);
+    bits = bits && expr->out_type == RAY_BOOL;
+    ray_t* out = bits ? ray_bits_new(nrows) : ray_vec_new(expr->out_type, nrows);
     if (!out || RAY_IS_ERR(out)) return out;
     out->len = nrows;
 
@@ -4221,8 +4310,8 @@ ray_t* expr_eval_full(const ray_expr_t* expr, int64_t nrows) {
     expr_enc_plan_t plan;
     expr_full_ctx_t ctx = {
         .int_null = expr_track_int_null(expr) ? &int_null : NULL,
-        .expr = expr, .out_data = ray_data(out), .out_type = expr->out_type, .fail = &fail,
-        .plan = expr_enc_plan_build(expr, &plan),
+        .expr = expr, .out_data = bits ? NULL : ray_data(out), .out_type = expr->out_type, .fail = &fail,
+        .plan = expr_enc_plan_build(expr, &plan), .bits_out = bits ? out : NULL,
     };
     for (uint8_t r = 0; r < expr->n_regs; r++)
         if (expr->regs[r].kind == REG_SCAN && expr->regs[r].enc)
@@ -4237,8 +4326,17 @@ ray_t* expr_eval_full(const ray_expr_t* expr, int64_t nrows) {
 
     ray_t* ferr = ray_scan_fail_finish(&fail, par ? pool : NULL);
     if (ferr) { ray_release(out); return ferr; }
+    if (bits) { ray_bits_seal(out); return out; }    /* BOOL has no nulls */
     expr_flag_output_nulls(expr, out, nrows, &int_null);
     return out;
+}
+
+ray_t* expr_eval_full(const ray_expr_t* expr, int64_t nrows) {
+    return expr_eval_full_impl(expr, nrows, false);
+}
+
+ray_t* expr_eval_full_bits(const ray_expr_t* expr, int64_t nrows) {
+    return expr_eval_full_impl(expr, nrows, true);
 }
 
 /* Run the morsel evaluator of a BOOL program over [start, end) (at most
@@ -4708,7 +4806,7 @@ static bool ew_pow_type_admitted(int8_t t) {
 /* Resolve data pointer for a vector, accounting for slices.
  * For slices, returns the parent's data and adjusts *offset. */
 static void* resolve_vec_data(ray_t* v, int64_t* offset) {
-    if (v->attrs & RAY_ATTR_SLICE) {
+    if (ray_is_view(v)) {
         *offset += v->slice_offset;
         return ray_data(v->slice_parent);
     }
@@ -4718,10 +4816,20 @@ static void* resolve_vec_data(ray_t* v, int64_t* offset) {
 /* For comparisons: force result to false for any element where either input is null. */
 /* Fix comparison results at null positions using null-as-minimum semantics.
  * null == null → true, null < x → true, x > null → true, etc. */
+static void fix_null_cmp_range(ray_t* lhs, ray_t* rhs, uint8_t* dst,
+                               bool l_scalar, bool r_scalar, int64_t start, int64_t len,
+                               uint16_t opcode);
 static void fix_null_comparisons(ray_t* lhs, ray_t* rhs, ray_t* result,
                                   bool l_scalar, bool r_scalar, int64_t len,
                                   uint16_t opcode) {
-    uint8_t* dst = (uint8_t*)ray_data(result);
+    fix_null_cmp_range(lhs, rhs, (uint8_t*)ray_data(result), l_scalar, r_scalar, 0, len, opcode);
+}
+
+/* fix_null_comparisons over rows [start, start + len): dst holds row
+ * start's cell (a morsel buffer when the result is packed as Bits). */
+static void fix_null_cmp_range(ray_t* lhs, ray_t* rhs, uint8_t* dst,
+                               bool l_scalar, bool r_scalar, int64_t start, int64_t len,
+                               uint16_t opcode) {
     bool ln_s = l_scalar && scalar_is_null(lhs);
     bool rn_s = r_scalar && scalar_is_null(rhs);
     bool l_has = !l_scalar && vec_may_have_nulls(lhs);
@@ -4739,14 +4847,14 @@ static void fix_null_comparisons(ray_t* lhs, ray_t* rhs, ray_t* result,
         uint8_t right_bits = (opcode == OP_GT || opcode == OP_GE || opcode == OP_NE);
         uint8_t fill = src_left ? left_bits : right_bits;
         for (int64_t i = 0; i < len; i++) {
-            if (ray_vec_is_null(src, i)) dst[i] = fill;
+            if (ray_vec_is_null(src, start + i)) dst[i] = fill;
         }
         return;
     }
 
     for (int64_t i = 0; i < len; i++) {
-        bool ln = ln_s || (l_has && ray_vec_is_null(lhs, i));
-        bool rn = rn_s || (r_has && ray_vec_is_null(rhs, i));
+        bool ln = ln_s || (l_has && ray_vec_is_null(lhs, start + i));
+        bool rn = rn_s || (r_has && ray_vec_is_null(rhs, start + i));
         if (!ln && !rn) continue;
         /* Both null */
         if (ln && rn) {
@@ -4845,7 +4953,79 @@ static bool ew_unary_math_type_admitted(uint16_t opcode, int8_t t) {
            t == RAY_I32 || t == RAY_I64 || t == RAY_F32 || t == RAY_F64;
 }
 
+static ray_t* ew_unary_bytes(ray_graph_t* g, ray_op_t* op, ray_t* input);
+
+/* A user-visible BOOL result of a unary op (not, null test, cast to B8) is
+ * Bits: each block of rows (a slice of the input) goes through the byte
+ * kernel and is packed while in cache, never a whole byte result plus a
+ * second pass.  `not` of a Bits vector is the words negated. */
+/* ray_vdict_map's ops in the DAG: the node over the dictionary (plus a
+ * null row), alone or with its atom. */
+typedef struct { ray_graph_t* g; ray_op_t* op; ray_t* atom; bool dict_left; } ew_vmap_ctx_t;
+static ray_t* ew_vmap_unary(void* ctx, ray_t* plain) {
+    ew_vmap_ctx_t* c = (ew_vmap_ctx_t*)ctx;
+    return exec_elementwise_unary(c->g, c->op, plain);
+}
+static ray_t* ew_vmap_binary(void* ctx, ray_t* plain) {
+    ew_vmap_ctx_t* c = (ew_vmap_ctx_t*)ctx;
+    return c->dict_left ? exec_elementwise_binary(c->g, c->op, plain, c->atom)
+                        : exec_elementwise_binary(c->g, c->op, c->atom, plain);
+}
+
 ray_t* exec_elementwise_unary(ray_graph_t* g, ray_op_t* op, ray_t* input) {
+    /* A Dict input of a value handed out: the op over its dictionary once,
+     * a Dict of the answers (vec/vdict.h) */
+    if (RAY_UNLIKELY(input && !RAY_IS_ERR(input) && ray_is_vec(input) && ray_is_dict_any(input) &&
+                     (op->flags & OP_FLAG_VISIBLE))) {
+        ew_vmap_ctx_t vc = { g, op, NULL, true };
+        ray_t* r = ray_vdict_map(input, ew_vmap_unary, &vc);
+        if (r) return r;
+    }
+    if (RAY_UNLIKELY(input && !RAY_IS_ERR(input) && ray_is_vec(input) && ray_is_runs(input) &&
+                     (op->flags & OP_FLAG_VISIBLE))) {
+        ew_vmap_ctx_t vc = { g, op, NULL, true };
+        ray_t* r = ray_runs_map(input, ew_vmap_unary, &vc);
+        if (r) return r;
+    }
+    /* A Range / Const / Packed input: a plain copy for this op only (vec/fill.h) */
+    if (RAY_UNLIKELY(input && !RAY_IS_ERR(input) && ray_is_vec(input) && ray_is_fill(input))) {
+        ray_t* p = ray_fill_decode_par(input);
+        if (!p || RAY_IS_ERR(p)) return p ? p : ray_error("oom", NULL);
+        ray_t* out = exec_elementwise_unary(g, op, p);
+        ray_release(p);
+        return out;
+    }
+    if (!input || RAY_IS_ERR(input) || !ray_is_vec(input) || ray_has_timespan(input))
+        return ew_unary_bytes(g, op, input);
+    if (RAY_UNLIKELY(ray_is_bits(input) && op->opcode == OP_NOT)) return ray_bits_not(input);
+    if (RAY_LIKELY(!(op->flags & OP_FLAG_VISIBLE)) ||
+        ew_runtime_out_type(op->out_type, input->type) != RAY_BOOL)
+        return ew_unary_bytes(g, op, input);
+    int64_t len = input->len;
+    ray_t* o = ray_bits_new(len);
+    if (!o || RAY_IS_ERR(o)) return o;
+    for (int64_t b = 0; b < len; b += RAY_BITS_BUILD_ROWS) {
+        int64_t m = len - b < RAY_BITS_BUILD_ROWS ? len - b : RAY_BITS_BUILD_ROWS;
+        ray_t* sl = (b == 0 && m == len) ? (ray_retain(input), input) : ray_vec_slice(input, b, m);
+        ray_t* part = (!sl || RAY_IS_ERR(sl)) ? sl : ew_unary_bytes(g, op, sl);
+        if (sl && !RAY_IS_ERR(sl)) ray_release(sl);
+        if (!part || RAY_IS_ERR(part)) { ray_release(o); return part ? part : ray_error("oom", NULL); }
+        if (part->type != RAY_BOOL || part->len != m || ray_is_bits(part)) {   /* not the byte kernel's shape */
+            ray_release(part);
+            ray_release(o);
+            return ew_unary_bytes(g, op, input);
+        }
+        const uint8_t* pb = (const uint8_t*)ray_data(part);
+        for (int64_t k = 0; k < m; k += RAY_BITS_SEG_ROWS)
+            ray_bits_pack_seg(o, (b + k) / RAY_BITS_SEG_ROWS, pb + k,
+                              m - k < RAY_BITS_SEG_ROWS ? m - k : RAY_BITS_SEG_ROWS);
+        ray_release(part);
+    }
+    ray_bits_seal(o);
+    return o;
+}
+
+static ray_t* ew_unary_bytes(ray_graph_t* g, ray_op_t* op, ray_t* input) {
     if (input && !RAY_IS_ERR(input) && (ray_has_timespan(input) || op->out_type == RAY_TIMESPAN)) {
         if (op->opcode == OP_CAST) {
             const char* name = ray_type_name(op->out_type);
@@ -5460,11 +5640,10 @@ ray_t* exec_elementwise_unary(ray_graph_t* g, ray_op_t* op, ray_t* input) {
 }
 
 /* Inner loop for binary element-wise string comparison over [start, end) */
-static void binary_range_str(ray_op_t* op, ray_t* lhs, ray_t* rhs, ray_t* result,
+static void binary_range_str(ray_op_t* op, ray_t* lhs, ray_t* rhs, uint8_t* dst,
                              bool l_scalar, bool r_scalar,
                              int64_t start, int64_t end) {
-    uint8_t* dst = (uint8_t*)ray_data(result) + start;
-    int64_t n = end - start;
+    int64_t n = end - start;   /* dst: row start's cell */
     uint16_t opc = op->opcode;
 
     const ray_str_t* l_elems = NULL;
@@ -5547,12 +5726,14 @@ typedef struct {
 static void par_binary_str_fn(void* ctx, uint32_t worker_id, int64_t start, int64_t end) {
     (void)worker_id;
     par_binary_str_ctx_t* c = (par_binary_str_ctx_t*)ctx;
-    binary_range_str(c->op, c->lhs, c->rhs, c->result,
+    binary_range_str(c->op, c->lhs, c->rhs, (uint8_t*)ray_data(c->result) + start,
                      c->l_scalar, c->r_scalar, start, end);
 }
 
-/* Inner loop for binary element-wise over a range [start, end) */
-/* rdata is the result's data pointer, resolved ONCE by the caller on the
+/* Inner loop for binary element-wise over a range [start, end), written
+ * to dst (row `start`'s cell: the result's data at start, or a morsel
+ * buffer when the result is packed as Bits). */
+/* The result's data pointer is resolved ONCE by the caller on the
  * dispatching thread.  Workers must not call ray_data(result) themselves:
  * that reads result->attrs to test the slice bit, which races (per TSan)
  * with the relaxed-atomic OR of HAS_NULLS other workers perform below.
@@ -5584,13 +5765,11 @@ _Atomic(uint64_t) ray_narrow_left_ranges;
 #endif
 
 static void binary_range(ray_op_t* op, int8_t out_type,
-                         ray_t* lhs, ray_t* rhs, ray_t* result, void* rdata,
+                         ray_t* lhs, ray_t* rhs, ray_t* result, void* dst,
                          bool l_scalar, bool r_scalar,
                          double l_f64, double r_f64,
                          int64_t l_i64, int64_t r_i64,
                          int64_t start, int64_t end) {
-    uint8_t out_esz = ray_elem_size(out_type);
-    void* dst = (char*)rdata + start * out_esz;
     int64_t n = end - start;
 
     /* Fast path: integer-family column vs integer scalar → bool comparison.
@@ -5619,7 +5798,7 @@ static void binary_range(ray_op_t* op, int8_t out_type,
     {
         int64_t l_off = start;
         void* l_data = resolve_vec_data(lhs, &l_off);
-        uint8_t l_esz = ray_sym_elem_size(lhs->type, lhs->attrs);
+        uint8_t l_esz = ray_sym_elem_size(lhs->type, ray_sym_w(lhs));
         const uint8_t* lbase = (const uint8_t*)l_data + l_off * l_esz;
         uint8_t* odst = (uint8_t*)dst;
         int64_t cv = r_i64;
@@ -5858,7 +6037,7 @@ static void binary_range(ray_op_t* op, int8_t out_type,
     {
         int64_t l_off = start;
         void* l_data = resolve_vec_data(lhs, &l_off);
-        uint8_t l_esz = ray_sym_elem_size(lhs->type, lhs->attrs);
+        uint8_t l_esz = ray_sym_elem_size(lhs->type, ray_sym_w(lhs));
         const uint8_t* lbase = (const uint8_t*)l_data + l_off * l_esz;
         int64_t cv = r_i64;
         uint16_t opc = op->opcode;
@@ -5910,18 +6089,18 @@ static void binary_range(ray_op_t* op, int8_t out_type,
     if (!l_scalar) {
         int64_t l_off = start;
         void* l_data = resolve_vec_data(lhs, &l_off);
-        void* lbase = (char*)l_data + l_off * ray_sym_elem_size(lhs->type, lhs->attrs);
+        void* lbase = (char*)l_data + l_off * ray_sym_elem_size(lhs->type, ray_sym_w(lhs));
         if (lhs->type == RAY_F64) lp_f64 = (double*)lbase;
         else if (lhs->type == RAY_F32) lp_f32 = (float*)lbase;
         else if (lhs->type == RAY_I64 || lhs->type == RAY_TIMESTAMP) lp_i64 = (int64_t*)lbase;
         else if (RAY_IS_SYM(lhs->type)) {
-            uint8_t w = lhs->attrs & RAY_SYM_W_MASK;
+            uint8_t w = ray_sym_w(lhs);
             if (w == RAY_SYM_W64) lp_i64 = (int64_t*)lbase;
             else if (w == RAY_SYM_W32) lp_u32 = (uint32_t*)lbase;
             else {
                 lsym_buf = (int64_t*)ray_alloc_raw((size_t)n * sizeof(int64_t));
                 if (!lsym_buf) goto done;
-                for (int64_t j = 0; j < n; j++) lsym_buf[j] = ray_read_sym(l_data, l_off+j, lhs->type, lhs->attrs);
+                for (int64_t j = 0; j < n; j++) lsym_buf[j] = ray_read_sym(l_data, l_off+j, lhs->type, ray_sym_w(lhs));
                 lp_i64 = lsym_buf;
             }
         }
@@ -5932,12 +6111,12 @@ static void binary_range(ray_op_t* op, int8_t out_type,
     if (!r_scalar) {
         int64_t r_off = start;
         void* r_data = resolve_vec_data(rhs, &r_off);
-        void* rbase = (char*)r_data + r_off * ray_sym_elem_size(rhs->type, rhs->attrs);
+        void* rbase = (char*)r_data + r_off * ray_sym_elem_size(rhs->type, ray_sym_w(rhs));
         if (rhs->type == RAY_F64) rp_f64 = (double*)rbase;
         else if (rhs->type == RAY_F32) rp_f32 = (float*)rbase;
         else if (rhs->type == RAY_I64 || rhs->type == RAY_TIMESTAMP) rp_i64 = (int64_t*)rbase;
         else if (RAY_IS_SYM(rhs->type)) {
-            uint8_t w = rhs->attrs & RAY_SYM_W_MASK;
+            uint8_t w = ray_sym_w(rhs);
             if (sym_xlate) {
                 /* cross-domain: translate every rhs cell (any width) */
                 rsym_buf = (int64_t*)ray_alloc_raw((size_t)n * sizeof(int64_t));
@@ -5945,7 +6124,7 @@ static void binary_range(ray_op_t* op, int8_t out_type,
                 struct ray_sym_domain_s* ld = ray_sym_vec_domain(lhs);
                 struct ray_sym_domain_s* rd = ray_sym_vec_domain(rhs);
                 for (int64_t j = 0; j < n; j++) {
-                    int64_t rid = ray_read_sym(r_data, r_off+j, rhs->type, rhs->attrs);
+                    int64_t rid = ray_read_sym(r_data, r_off+j, rhs->type, ray_sym_w(rhs));
                     ray_t* s = ray_sym_domain_str(rd, rid);
                     rsym_buf[j] = s ? ray_sym_domain_find(ld, ray_str_ptr(s),
                                                           ray_str_len(s)) : -1;
@@ -5957,7 +6136,7 @@ static void binary_range(ray_op_t* op, int8_t out_type,
             else {
                 rsym_buf = (int64_t*)ray_alloc_raw((size_t)n * sizeof(int64_t));
                 if (!rsym_buf) goto done;
-                for (int64_t j = 0; j < n; j++) rsym_buf[j] = ray_read_sym(r_data, r_off+j, rhs->type, rhs->attrs);
+                for (int64_t j = 0; j < n; j++) rsym_buf[j] = ray_read_sym(r_data, r_off+j, rhs->type, ray_sym_w(rhs));
                 rp_i64 = rsym_buf;
             }
         }
@@ -6379,7 +6558,8 @@ static void par_binary_fn(void* ctx, uint32_t worker_id, int64_t start, int64_t 
     (void)worker_id;
     par_binary_ctx_t* c = (par_binary_ctx_t*)ctx;
     if (!c->sel_flg) {
-        binary_range(c->op, c->out_type, c->lhs, c->rhs, c->result, c->result_data,
+        binary_range(c->op, c->out_type, c->lhs, c->rhs, c->result,
+                     (char*)c->result_data + start * ray_elem_size(c->out_type),
                      c->l_scalar, c->r_scalar,
                      c->l_f64, c->r_f64, c->l_i64, c->r_i64,
                      start, end);
@@ -6400,7 +6580,8 @@ static void par_binary_fn(void* ctx, uint32_t worker_id, int64_t start, int64_t 
         if (s_lo < start) s_lo = start;
         if (s_hi > end)   s_hi = end;
         if (c->sel_flg[seg] == RAY_SEL_NONE) continue;
-        binary_range(c->op, c->out_type, c->lhs, c->rhs, c->result, c->result_data,
+        binary_range(c->op, c->out_type, c->lhs, c->rhs, c->result,
+                     (char*)c->result_data + s_lo * ray_elem_size(c->out_type),
                      c->l_scalar, c->r_scalar,
                      c->l_f64, c->r_f64, c->l_i64, c->r_i64,
                      s_lo, s_hi);
@@ -6409,9 +6590,237 @@ static void par_binary_fn(void* ctx, uint32_t worker_id, int64_t start, int64_t 
     }
 }
 
+/* A BOOL result emitted as Bits: binary_range (or binary_range_str) of one
+ * block of rows into the build buffer, then the comparison null fix over
+ * the same rows. */
+typedef struct {
+    ray_op_t* op;
+    ray_t*    lhs;
+    ray_t*    rhs;
+    bool      ls, rs;
+    bool      str;      /* the STR comparison kernel */
+    bool      fix;      /* fix_null_comparisons applies */
+    double    lf, rf;
+    int64_t   li, ri;
+} bin_bits_ctx_t;
+
+static bool bin_bits_fill(void* vc, int64_t start, int64_t rows, uint8_t* out) {
+    bin_bits_ctx_t* c = (bin_bits_ctx_t*)vc;
+    if (c->str)
+        binary_range_str(c->op, c->lhs, c->rhs, out, c->ls, c->rs, start, start + rows);
+    else
+        binary_range(c->op, RAY_BOOL, c->lhs, c->rhs, NULL, out, c->ls, c->rs,
+                     c->lf, c->rf, c->li, c->ri, start, start + rows);
+    if (c->fix) fix_null_cmp_range(c->lhs, c->rhs, out, c->ls, c->rs, start, rows, c->op->opcode);
+    return true;
+}
+
+/* A binary element-wise op with a Bits operand.  Boolean and / or / == /
+ * != of two booleans read the words in place (Bits out); any other op reads
+ * the operand through a byte copy made for this op only, never the
+ * vector's pinned decode. */
+static ray_t* ew_binary_bits_operand(ray_graph_t* g, ray_op_t* op, ray_t* lhs, ray_t* rhs) {
+    uint16_t opc = op->opcode;
+    if ((opc == OP_AND || opc == OP_OR || opc == OP_EQ || opc == OP_NE) && ray_bits_pair(lhs, rhs)) {
+        ray_bits_op_t bop = opc == OP_AND ? RAY_BITS_AND : opc == OP_OR ? RAY_BITS_OR
+                          : opc == OP_EQ ? RAY_BITS_XNOR : RAY_BITS_XOR;
+        if (lhs->type == RAY_BOOL && rhs->type == RAY_BOOL) {
+            if (lhs->len != rhs->len && lhs->len != 1 && rhs->len != 1)
+                return ray_error("length", "expr eval: binary op operand lengths must match, got %lld and %lld",
+                                 (long long)lhs->len, (long long)rhs->len);
+            if (lhs->len == rhs->len)
+                return ray_is_bits(lhs) ? ray_bits_binop(bop, lhs, rhs) : ray_bits_binop(bop, rhs, lhs);
+        } else {
+            ray_t* v = lhs->type == RAY_BOOL ? lhs : rhs;
+            ray_t* a = v == lhs ? rhs : lhs;
+            if (v->len != 1) return ray_bits_binop_scalar(bop, v, a->b8 != 0);
+        }
+    }
+    ray_t* l = ray_is_vec(lhs) && ray_is_bits(lhs) ? ray_bits_decode(lhs) : lhs;
+    if (!l || RAY_IS_ERR(l)) return l ? l : ray_error("oom", NULL);
+    ray_t* r = ray_is_vec(rhs) && ray_is_bits(rhs) ? ray_bits_decode(rhs) : rhs;
+    if (!r || RAY_IS_ERR(r)) { if (l != lhs) ray_release(l); return r ? r : ray_error("oom", NULL); }
+    ray_t* out = exec_elementwise_binary(g, op, l, r);
+    if (l != lhs) ray_release(l);
+    if (r != rhs) ray_release(r);
+    return out;
+}
+
+/* A numeric binary op with a generated-encoding operand (vec/fill.h: a
+ * Dict, Packed, Range or Const column) and another column or an atom: each
+ * task generates its rows a morsel at a time into its own scratch and runs
+ * the typed range kernel on them, skipping the morsels a prior WHERE
+ * conjunct dropped, so no whole-column copy is made. */
+typedef struct {
+    ray_op_t* op;
+    int8_t    out_type;
+    ray_t*    lhs;
+    ray_t*    rhs;
+    ray_t*    result;
+    void*     result_data;
+    bool      l_scalar, r_scalar;
+    double    l_f64, r_f64;
+    int64_t   l_i64, r_i64;
+    const uint8_t* sel_flg;
+    uint32_t  sel_n_segs;
+    _Atomic(int) oom;
+} ew_fill_ctx_t;
+
+/* Rows [s, s + m) of a column v into scratch block b (v's type): a
+ * generated encoding's generated, a plain column's copied. */
+static void ew_fill_block(ray_t* v, int64_t s, int64_t m, ray_t* b) {
+    if (ray_is_fill(v)) ray_fill_rows(v, s, m, b->data);
+    else {
+        int64_t off = s;
+        uint8_t esz = ray_elem_size(v->type);
+        const char* d = (const char*)resolve_vec_data(v, &off);
+        memcpy(b->data, d + (size_t)off * esz, (size_t)m * esz);
+    }
+    b->len = m;
+}
+
+static void ew_fill_fn(void* ctx, uint32_t wid, int64_t start, int64_t end) {
+    (void)wid;
+    ew_fill_ctx_t* c = (ew_fill_ctx_t*)ctx;
+    ray_t* lb = c->l_scalar ? NULL : ray_vec_new(c->lhs->type, RAY_MORSEL_ELEMS);
+    ray_t* rb = c->r_scalar ? NULL : ray_vec_new(c->rhs->type, RAY_MORSEL_ELEMS);
+    if ((!c->l_scalar && (!lb || RAY_IS_ERR(lb))) || (!c->r_scalar && (!rb || RAY_IS_ERR(rb)))) {
+        atomic_store(&c->oom, 1);
+        if (lb && !RAY_IS_ERR(lb)) ray_release(lb);
+        if (rb && !RAY_IS_ERR(rb)) ray_release(rb);
+        return;
+    }
+    if (lb) lb->attrs |= c->lhs->attrs & RAY_ATTR_HAS_NULLS;
+    if (rb) rb->attrs |= c->rhs->attrs & RAY_ATTR_HAS_NULLS;
+    uint8_t oesz = ray_elem_size(c->out_type);
+    for (int64_t s = start; s < end; ) {
+        int64_t e = (s / RAY_MORSEL_ELEMS + 1) * RAY_MORSEL_ELEMS;
+        if (e > end) e = end;
+        uint32_t seg = (uint32_t)(s / RAY_MORSEL_ELEMS);
+        if (c->sel_flg && seg < c->sel_n_segs && c->sel_flg[seg] == RAY_SEL_NONE) { s = e; continue; }
+        int64_t m = e - s;
+        if (lb) ew_fill_block(c->lhs, s, m, lb);
+        if (rb) ew_fill_block(c->rhs, s, m, rb);
+        binary_range(c->op, c->out_type, lb ? lb : c->lhs, rb ? rb : c->rhs, c->result,
+                     (char*)c->result_data + (size_t)s * oesz,
+                     c->l_scalar, c->r_scalar, c->l_f64, c->r_f64, c->l_i64, c->r_i64, 0, m);
+        s = e;
+    }
+    if (lb) ray_release(lb);
+    if (rb) ray_release(rb);
+}
+
+static bool ew_fill_num_type(int8_t t) {
+    return t == RAY_F64 || t == RAY_F32 || t == RAY_I64 || t == RAY_I32 || t == RAY_I16 ||
+           t == RAY_DATE || t == RAY_TIME || t == RAY_TIMESTAMP;
+}
+
+/* The atom's value as binary_range reads a scalar. */
+static void ew_scalar_vals(ray_t* x, double* f, int64_t* i) {
+    if (x->type == -RAY_F64 || x->type == -RAY_F32) *f = x->f64;
+    else if (x->type == -RAY_I32 || x->type == -RAY_DATE || x->type == -RAY_TIME) *i = (int64_t)x->i32;
+    else if (x->type == -RAY_I16) *i = (int64_t)x->i16;
+    else if (x->type == -RAY_U8 || x->type == -RAY_BOOL) *i = (int64_t)x->u8;
+    else *i = x->i64;
+}
+
+/* NULL when the op is not of that shape (the caller decodes the operands
+ * whole); the result, or an owned error, otherwise. */
+static ray_t* ew_binary_fill_ranges(ray_graph_t* g, ray_op_t* op, ray_t* lhs, ray_t* rhs) {
+    uint16_t opc = op->opcode;
+    if (opc != OP_ADD && opc != OP_SUB && opc != OP_MUL && opc != OP_MIN2 && opc != OP_MAX2) return NULL;
+    bool ls = ray_is_atom(lhs), rs = ray_is_atom(rhs);
+    if (ls && rs) return NULL;
+    if ((!ls && !ray_is_vec(lhs)) || (!rs && !ray_is_vec(rhs))) return NULL;
+    if (!ls && !rs && lhs->len != rhs->len) return NULL;
+    int8_t lt = ls ? (int8_t)-lhs->type : lhs->type, rt = rs ? (int8_t)-rhs->type : rhs->type;
+    if (!ew_fill_num_type(lt) || !ew_fill_num_type(rt)) return NULL;
+    if ((!ls && ray_is_view(lhs) && ray_is_fill(lhs)) || (!rs && ray_is_view(rhs) && ray_is_fill(rhs))) return NULL;
+    int64_t len = ls ? rhs->len : lhs->len;
+    ray_pool_t* pool = ray_pool_get();
+    if (len < RAY_PARALLEL_THRESHOLD || !pool) return NULL;
+    int8_t out_type = ew_runtime_out_type(op->out_type, ls ? rhs->type : lhs->type);
+    if (!ew_fill_num_type(out_type)) return NULL;
+    ray_t* result = ray_vec_new(out_type, len);
+    if (!result || RAY_IS_ERR(result)) return result ? result : ray_error("oom", NULL);
+    result->len = len;
+    ew_fill_ctx_t c = { .op = op, .out_type = out_type, .lhs = lhs, .rhs = rhs, .result = result,
+                        .result_data = ray_data(result), .l_scalar = ls, .r_scalar = rs };
+    if (ls) ew_scalar_vals(lhs, &c.l_f64, &c.l_i64);
+    if (rs) ew_scalar_vals(rhs, &c.r_f64, &c.r_i64);
+    if (g && g->selection) {
+        ray_rowsel_t* sm = ray_rowsel_meta(g->selection);
+        if (sm->nrows == len) { c.sel_flg = ray_rowsel_flags(g->selection); c.sel_n_segs = sm->n_segs; }
+    }
+    atomic_init(&c.oom, 0);
+    ray_pool_dispatch(pool, ew_fill_fn, &c, len);
+    if (atomic_load(&c.oom)) { ray_release(result); return ray_error("oom", NULL); }
+    propagate_nulls_binary(lhs, rhs, result, ls, rs, len);
+    return result;
+}
+
+/* ray_vdict_map_bool's op in the DAG: the node's comparison over the
+ * dictionary (plus a null row) and the atom. */
+typedef struct { ray_graph_t* g; ray_op_t* op; ray_t* atom; bool dict_left; } ew_vdict_ctx_t;
+static ray_t* ew_vdict_apply(void* ctx, ray_t* plain) {
+    ew_vdict_ctx_t* c = (ew_vdict_ctx_t*)ctx;
+    return c->dict_left ? exec_elementwise_binary(c->g, c->op, plain, c->atom)
+                        : exec_elementwise_binary(c->g, c->op, c->atom, plain);
+}
+
 ray_t* exec_elementwise_binary(ray_graph_t* g, ray_op_t* op, ray_t* lhs, ray_t* rhs) {
     if (!lhs || RAY_IS_ERR(lhs)) return lhs;
     if (!rhs || RAY_IS_ERR(rhs)) return rhs;
+    if (RAY_UNLIKELY((ray_is_vec(lhs) && ray_is_bits(lhs)) || (ray_is_vec(rhs) && ray_is_bits(rhs))))
+        return ew_binary_bits_operand(g, op, lhs, rhs);
+    /* A Dict operand compared with an atom: the node's comparison once per
+     * dictionary entry, the rows by code; Bits when the value is handed
+     * out, bytes for an interior node (vec/vdict.h). */
+    if (RAY_UNLIKELY(op->opcode >= OP_EQ && op->opcode <= OP_GE &&
+                     ((ray_is_vec(lhs) && ray_is_dict_any(lhs) && ray_is_atom(rhs)) ||
+                      (ray_is_vec(rhs) && ray_is_dict_any(rhs) && ray_is_atom(lhs))))) {
+        bool dl = ray_is_vec(lhs) && ray_is_dict_any(lhs);
+        ew_vdict_ctx_t vc = { g, op, dl ? rhs : lhs, dl };
+        ray_t* r = ray_vdict_map_bool(dl ? lhs : rhs, ew_vdict_apply, &vc, (op->flags & OP_FLAG_VISIBLE) != 0);
+        if (r) return r;
+    }
+    /* A Runs operand and an atom: the op once per run value; a comparison
+     * gives whole runs (Bits handed out, bytes inside), another op Runs
+     * of the answers when the value is handed out (vec/runs.h). */
+    if (RAY_UNLIKELY((ray_is_vec(lhs) && ray_is_runs(lhs) && ray_is_atom(rhs)) ||
+                     (ray_is_vec(rhs) && ray_is_runs(rhs) && ray_is_atom(lhs)))) {
+        bool dl = ray_is_vec(lhs) && ray_is_runs(lhs);
+        ew_vdict_ctx_t vc = { g, op, dl ? rhs : lhs, dl };
+        ray_t* r = op->opcode >= OP_EQ && op->opcode <= OP_GE
+                 ? ray_runs_map_bool(dl ? lhs : rhs, ew_vdict_apply, &vc, (op->flags & OP_FLAG_VISIBLE) != 0)
+                 : (op->flags & OP_FLAG_VISIBLE) ? ray_runs_map(dl ? lhs : rhs, ew_vdict_apply, &vc) : NULL;
+        if (r) return r;
+    }
+    /* A Range / Const / Packed operand the closed forms did not take
+     * (vec/fill.h): its rows generated into a plain copy for this op only,
+     * never the vector's pinned decode. */
+    if (RAY_UNLIKELY((ray_is_vec(lhs) && ray_is_fill(lhs)) || (ray_is_vec(rhs) && ray_is_fill(rhs)))) {
+        /* a Dict and an atom, the value handed out: the op over the
+         * dictionary once, a Dict of the answers */
+        if ((op->flags & OP_FLAG_VISIBLE) &&
+            ((ray_is_vec(lhs) && ray_is_dict_any(lhs) && ray_is_atom(rhs)) ||
+             (ray_is_vec(rhs) && ray_is_dict_any(rhs) && ray_is_atom(lhs)))) {
+            bool dl = ray_is_vec(lhs) && ray_is_dict_any(lhs);
+            ew_vmap_ctx_t vc = { g, op, dl ? rhs : lhs, dl };
+            ray_t* r = ray_vdict_map(dl ? lhs : rhs, ew_vmap_binary, &vc);
+            if (r) return r;
+        }
+        ray_t* fr = ew_binary_fill_ranges(g, op, lhs, rhs);   /* rows a morsel at a time */
+        if (fr) return fr;
+        ray_t* l = ray_is_vec(lhs) && ray_is_fill(lhs) ? ray_fill_decode_par(lhs) : lhs;
+        if (!l || RAY_IS_ERR(l)) return l ? l : ray_error("oom", NULL);
+        ray_t* r = ray_is_vec(rhs) && ray_is_fill(rhs) ? ray_fill_decode_par(rhs) : rhs;
+        if (!r || RAY_IS_ERR(r)) { if (l != lhs) ray_release(l); return r ? r : ray_error("oom", NULL); }
+        ray_t* out = exec_elementwise_binary(g, op, l, r);
+        if (l != lhs) ray_release(l);
+        if (r != rhs) ray_release(r);
+        return out;
+    }
     int8_t left_type = g->nodes[op->in_id[0]].out_type;
     int8_t right_type = g->nodes[op->in_id[1]].out_type;
     if (ray_has_timespan(lhs) || ray_has_timespan(rhs) ||
@@ -6499,6 +6908,12 @@ ray_t* exec_elementwise_binary(ray_graph_t* g, ray_op_t* op, ray_t* lhs, ray_t* 
             if (!l_scalar && !l_is_str) { ray_release(result); return ray_error("type", "expr eval: string comparison left operand must be a str column, got %s", ray_type_name(lhs->type)); }
             if (!r_scalar && !r_is_str) { ray_release(result); return ray_error("type", "expr eval: string comparison right operand must be a str column, got %s", ray_type_name(rhs->type)); }
 
+            if (RAY_UNLIKELY(op->flags & OP_FLAG_VISIBLE)) {
+                bin_bits_ctx_t bc = { .op = op, .lhs = lhs, .rhs = rhs, .ls = l_scalar,
+                                      .rs = r_scalar, .str = true, .fix = true };
+                ray_release(result);
+                return ray_bits_build(len, bin_bits_fill, &bc, true);
+            }
             ray_pool_t* pool = ray_pool_get();
             if (pool && len >= RAY_PARALLEL_THRESHOLD) {
                 par_binary_str_ctx_t ctx = {
@@ -6509,7 +6924,7 @@ ray_t* exec_elementwise_binary(ray_graph_t* g, ray_op_t* op, ray_t* lhs, ray_t* 
                 fix_null_comparisons(lhs, rhs, result, l_scalar, r_scalar, len, op->opcode);
                 return result;
             }
-            binary_range_str(op, lhs, rhs, result, l_scalar, r_scalar, 0, len);
+            binary_range_str(op, lhs, rhs, (uint8_t*)ray_data(result), l_scalar, r_scalar, 0, len);
             fix_null_comparisons(lhs, rhs, result, l_scalar, r_scalar, len, op->opcode);
             return result;
         }
@@ -6669,7 +7084,7 @@ ray_t* exec_elementwise_binary(ray_graph_t* g, ray_op_t* op, ray_t* lhs, ray_t* 
             void* data = resolve_vec_data(lhs, &elem);
             if (t == RAY_F64) l_f64_val = ((double*)data)[elem];
             else if (t == RAY_F32) l_f64_val = (double)((float*)data)[elem];
-            else l_i64_val = read_col_i64(data, elem, t, lhs->attrs);
+            else l_i64_val = read_col_i64(data, elem, t, ray_sym_w(lhs));
         }
     }
     if (r_scalar) {
@@ -6689,7 +7104,7 @@ ray_t* exec_elementwise_binary(ray_graph_t* g, ray_op_t* op, ray_t* lhs, ray_t* 
             void* data = resolve_vec_data(rhs, &elem);
             if (t == RAY_F64) r_f64_val = ((double*)data)[elem];
             else if (t == RAY_F32) r_f64_val = (double)((float*)data)[elem];
-            else r_i64_val = read_col_i64(data, elem, t, rhs->attrs);
+            else r_i64_val = read_col_i64(data, elem, t, ray_sym_w(rhs));
         }
     }
 
@@ -6719,6 +7134,16 @@ ray_t* exec_elementwise_binary(ray_graph_t* g, ray_op_t* op, ray_t* lhs, ray_t* 
             l_i64_val = s ? ray_sym_domain_find(cdom, ray_str_ptr(s),
                                                 ray_str_len(s)) : -1;
         }
+    }
+
+    /* A user-visible BOOL result is Bits: each block's bytes, then their
+     * null fix, packed into the words in cache (vec/bits.h). */
+    if (RAY_UNLIKELY(out_type == RAY_BOOL && (op->flags & OP_FLAG_VISIBLE))) {
+        bin_bits_ctx_t bc = { .op = op, .lhs = lhs, .rhs = rhs, .ls = l_scalar, .rs = r_scalar,
+                              .lf = l_f64_val, .rf = r_f64_val, .li = l_i64_val, .ri = r_i64_val,
+                              .fix = !str_resolved };
+        ray_release(result);
+        return ray_bits_build(len, bin_bits_fill, &bc, true);
     }
 
     /* The OP_MOD of an xbar: a zero or null divisor is the builtin's domain
@@ -6762,7 +7187,7 @@ ray_t* exec_elementwise_binary(ray_graph_t* g, ray_op_t* op, ray_t* lhs, ray_t* 
         ray_pool_dispatch(pool, par_binary_fn, &ctx, len);
         xbad = ctx.xbad;
     } else {
-        binary_range(op, out_type, lhs, rhs, result, ray_data(result),
+        binary_range(op, out_type, lhs, rhs, result, ray_data(result),   /* row 0 */
                      l_scalar, r_scalar,
                      l_f64_val, r_f64_val, l_i64_val, r_i64_val,
                      0, len);

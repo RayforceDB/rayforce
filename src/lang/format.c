@@ -23,6 +23,8 @@
 
 #include "core/platform.h"   /* ray_stack_short: the depth guard */
 #include "ops/colgather.h"   /* fmt_enc_window: the shown rows of an encoded column */
+#include "vec/bits.h"     /* BOOL rows of any encoding */
+#include "vec/fill.h"     /* Range / Const rows from the header, Packed from its lanes */
 #include "core/timespan.h"
 #include "ops/walkmemo.h"   /* ray_dup_t */
 #include "lang/format.h"
@@ -318,6 +320,7 @@ const char* ray_type_name(int8_t type) {
     case RAY_DICT:      return "DICT";
     case RAY_LIST:      return "LIST";
     case RAY_INDEX:     return "INDEX";
+    case RAY_SIDECAR:   return "SIDECAR";
     case RAY_LAMBDA:    return "LAMBDA";
     case RAY_UNARY:     return "UNARY";
     case RAY_BINARY:    return "BINARY";
@@ -696,19 +699,25 @@ static void fmt_raw_elem(fmt_buf_t* b, ray_t* vec, int64_t idx, int mode) {
         return;
     }
 
+    /* A Range / Const / Packed row: computed into a cell of its own, never
+     * a decode (a SYM Const holds a runtime id). */
+    _Alignas(8) uint8_t cell[16];
+    bool gen = ray_is_fill(vec);
+    if (RAY_UNLIKELY(gen) && vec->type != RAY_SYM) ray_fill_rows(vec, idx, 1, cell);
+    #define ELEM(T) (gen ? *(const T*)(const void*)cell : ((T*)ray_data(vec))[idx])
     switch (vec->type) {
-    case RAY_BOOL:      fmt_bool(b, ((bool*)ray_data(vec))[idx]); break;
-    case RAY_U8:        fmt_u8(b, ((uint8_t*)ray_data(vec))[idx]); break;
+    case RAY_BOOL:      fmt_bool(b, ray_bool_at(vec, idx)); break;   /* any encoding, no decode */
+    case RAY_U8:        fmt_u8(b, ELEM(uint8_t)); break;
 
-    case RAY_I16:       fmt_i16(b, ((int16_t*)ray_data(vec))[idx], mode); break;
-    case RAY_I32:       fmt_i32(b, ((int32_t*)ray_data(vec))[idx], mode); break;
-    case RAY_I64:       fmt_i64(b, ((int64_t*)ray_data(vec))[idx]); break;
-    case RAY_F32:       fmt_f32(b, ((float*)ray_data(vec))[idx], mode); break;
-    case RAY_F64:       fmt_f64(b, ((double*)ray_data(vec))[idx], mode); break;
-    case RAY_DATE:      fmt_date(b, ((int32_t*)ray_data(vec))[idx]); break;
-    case RAY_TIME:      fmt_time(b, ((int32_t*)ray_data(vec))[idx]); break;
-    case RAY_TIMESPAN: fmt_timespan(b, ((int64_t*)ray_data(vec))[idx]); break;
-    case RAY_TIMESTAMP: fmt_timestamp(b, ((int64_t*)ray_data(vec))[idx]); break;
+    case RAY_I16:       fmt_i16(b, ELEM(int16_t), mode); break;
+    case RAY_I32:       fmt_i32(b, ELEM(int32_t), mode); break;
+    case RAY_I64:       fmt_i64(b, ELEM(int64_t)); break;
+    case RAY_F32:       fmt_f32(b, ELEM(float), mode); break;
+    case RAY_F64:       fmt_f64(b, ELEM(double), mode); break;
+    case RAY_DATE:      fmt_date(b, ELEM(int32_t)); break;
+    case RAY_TIME:      fmt_time(b, ELEM(int32_t)); break;
+    case RAY_TIMESPAN: fmt_timespan(b, ELEM(int64_t)); break;
+    case RAY_TIMESTAMP: fmt_timestamp(b, ELEM(int64_t)); break;
     case RAY_SYM:
         /* cell-data: resolve through the column's domain */
         fmt_sym_atom(b, ray_sym_vec_cell(vec, idx));
@@ -721,7 +730,7 @@ static void fmt_raw_elem(fmt_buf_t* b, ray_t* vec, int64_t idx, int mode) {
     }
     case RAY_GUID:
         if (mode == RAY_FMT_ROUNDTRIP) fmt_puts(b, "(as 'GUID \"");
-        fmt_guid(b, ((uint8_t*)ray_data(vec)) + idx * 16);
+        fmt_guid(b, gen ? cell : ((uint8_t*)ray_data(vec)) + idx * 16);
         if (mode == RAY_FMT_ROUNDTRIP) fmt_puts(b, "\")");
         break;
     case RAY_LIST: {
@@ -899,6 +908,9 @@ static void fmt_dict_key(fmt_buf_t* b, ray_t* keys, int64_t i, int mode) {
         const char* sp = ray_str_vec_get(keys, i, &slen);
         k_atom = ray_str(sp ? sp : "", sp ? slen : 0);
         k_owned = true;
+    } else if (keys->type != RAY_LIST && ray_is_fill(keys)) {
+        k_atom = ray_fill_atom(keys, i);              /* the row alone, never a decode */
+        k_owned = true;
     } else if (keys->type == RAY_I64 || keys->type == RAY_TIMESPAN || keys->type == RAY_TIMESTAMP) {
         k_atom_storage.type = (int8_t)-keys->type;
         k_atom_storage.i64  = ((int64_t*)ray_data(keys))[i];
@@ -913,7 +925,8 @@ static void fmt_dict_key(fmt_buf_t* b, ray_t* keys, int64_t i, int mode) {
         k_atom = &k_atom_storage;
     } else if (keys->type == RAY_BOOL || keys->type == RAY_U8) {
         k_atom_storage.type = (int8_t)-keys->type;
-        k_atom_storage.u8   = ((uint8_t*)ray_data(keys))[i];
+        k_atom_storage.u8   = keys->type == RAY_BOOL ? (uint8_t)ray_bool_at(keys, i)
+                                                     : ((uint8_t*)ray_data(keys))[i];
         k_atom = &k_atom_storage;
     } else if (keys->type == RAY_F64) {
         k_atom_storage.type = -RAY_F64;
@@ -934,7 +947,7 @@ static void fmt_dict_key(fmt_buf_t* b, ray_t* keys, int64_t i, int mode) {
         /* Borrowed — do NOT release. */
         k_atom = ((ray_t**)ray_data(keys))[i];
     }
-    if (k_is_null && k_atom) k_atom->aux[0] |= 1;
+    if (k_is_null && k_atom) k_atom->b16[0] |= 1;
     if (k_atom) fmt_obj(b, k_atom, mode);
     if (k_owned && k_atom) ray_release(k_atom);
 }
@@ -953,7 +966,8 @@ static void fmt_dict_val(fmt_buf_t* b, ray_t* vals, int64_t i, int mode) {
         switch (vals->type) {
             case RAY_BOOL:
             case RAY_U8:        v_storage.type = (int8_t)-vals->type;
-                                v_storage.u8   = ((uint8_t*)ray_data(vals))[i];
+                                v_storage.u8   = vals->type == RAY_BOOL ? (uint8_t)ray_bool_at(vals, i)
+                                                                        : ((uint8_t*)ray_data(vals))[i];
                                 v_atom = &v_storage; break;
             case RAY_I16:       v_storage.type = -RAY_I16;
                                 v_storage.i16  = ((int16_t*)ray_data(vals))[i];
@@ -992,7 +1006,7 @@ static void fmt_dict_val(fmt_buf_t* b, ray_t* vals, int64_t i, int mode) {
                 break;
             default: break;
         }
-        if (v_is_null && v_atom) v_atom->aux[0] |= 1;
+        if (v_is_null && v_atom) v_atom->b16[0] |= 1;
         if (v_atom) fmt_obj(b, v_atom, mode);
         if (v_owned && v_atom) ray_release(v_atom);
     }

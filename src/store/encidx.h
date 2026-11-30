@@ -141,7 +141,7 @@ static inline int ray_enc_idx_kind_in_file(uint8_t k) {   /* a region follows th
 typedef struct {
     const ray_t* root;          /* RAY_INDEX block: HASH, SORT, BLOOM or PART */
     int8_t       parent_type;   /* the column's logical type */
-    uint8_t      attrs;         /* the column's persisted attrs (width of SYM PART keys) */
+    uint8_t      sym_w;         /* the column's SYM width code (width of PART keys) */
     int64_t      len;           /* the column's rows */
     const char*  order_name;    /* NULL: order_name -1 */
     uint32_t     order_len;
@@ -157,7 +157,7 @@ ray_t*  ray_enc_index_write(FILE* f, const ray_enc_idx_src_t* s, uint64_t* bytes
 typedef struct {
     uint8_t        kind;
     int8_t         parent_type;
-    uint8_t        attrs;
+    uint8_t        sym_w;
     int64_t        len;
     const uint8_t* base;          /* the region */
     uint64_t       size;
@@ -170,10 +170,10 @@ typedef struct {
 } ray_enc_idx_view_t;
 
 /* `size` bytes at `region`, an index of `kind` for a column of
- * (parent_type, attrs, len) that rayforce wrote, as a view: the kind's
+ * (parent_type, sym_w, len) that rayforce wrote, as a view: the kind's
  * fields and the order name, read as written. */
 void   ray_enc_index_view(const uint8_t* region, uint64_t size, uint8_t kind,
-                          int8_t parent_type, uint8_t attrs, int64_t len, ray_enc_idx_view_t* out);
+                          int8_t parent_type, uint8_t sym_w, int64_t len, ray_enc_idx_view_t* out);
 
 /* A fresh heap RAY_INDEX root from a view, every child copied into a heap
  * vector of its slot's type.  SYM PART keys adopt the domain of `vec` (the

@@ -36,8 +36,8 @@
 #include "core/types.h"
 #include <stdbool.h>
 
-/* Symbol width encoding (lower 2 bits of attrs when type == RAY_SYM).
- * RAY_SYM_W{8,16,32,64} are now declared in <rayforce.h> for embedders. */
+/* Symbol width code (ray_sym_w(v): the vector's Codes encoding).
+ * RAY_SYM_W{8,16,32,64} are declared in <rayforce.h> for embedders. */
 #define RAY_SYM_W_MASK   0x03
 #ifndef RAY_SYM_W8
 #define RAY_SYM_W8       0x00
@@ -48,7 +48,7 @@
 
 /* Helper macros */
 #define RAY_IS_SYM(t)         ((t) == RAY_SYM)
-#define RAY_SYM_ELEM(attrs)   (1u << ((attrs) & RAY_SYM_W_MASK))  /* 1,2,4,8 */
+#define RAY_SYM_ELEM(w)       (1u << ((w) & RAY_SYM_W_MASK))  /* 1,2,4,8 */
 
 /* Private ids: names of a query's private columns (the free vectors an
  * aggregate reads as rows, #1462).  The symbol table never issues one: its
@@ -72,16 +72,17 @@ static inline uint8_t ray_sym_dict_width(int64_t dict_size) {
     return RAY_SYM_W64;
 }
 
-/* SYM-aware element size: returns adaptive width for RAY_SYM columns */
-static inline uint8_t ray_sym_elem_size(int8_t type, uint8_t attrs) {
-    if (type == RAY_SYM) return (uint8_t)RAY_SYM_ELEM(attrs);
+/* SYM-aware element size: returns adaptive width for RAY_SYM columns
+ * (`w` is the width code, ray_sym_w(v); ignored for other types) */
+static inline uint8_t ray_sym_elem_size(int8_t type, uint8_t w) {
+    if (type == RAY_SYM) return (uint8_t)RAY_SYM_ELEM(w);
     return ray_elem_size(type);
 }
 
 /* Read a dictionary index from a RAY_SYM column (adaptive width) */
-static inline int64_t ray_read_sym(const void* data, int64_t row, int8_t type, uint8_t attrs) {
+static inline int64_t ray_read_sym(const void* data, int64_t row, int8_t type, uint8_t w) {
     (void)type; /* only RAY_SYM now */
-    switch (attrs & RAY_SYM_W_MASK) {
+    switch (w & RAY_SYM_W_MASK) {
         case RAY_SYM_W8:  return ((const uint8_t*)data)[row];
         case RAY_SYM_W16: return ((const uint16_t*)data)[row];
         case RAY_SYM_W32: return ((const uint32_t*)data)[row];
@@ -91,9 +92,9 @@ static inline int64_t ray_read_sym(const void* data, int64_t row, int8_t type, u
 }
 
 /* Write a dictionary index into a RAY_SYM column (adaptive width) */
-static inline void ray_write_sym(void* data, int64_t row, uint64_t val, int8_t type, uint8_t attrs) {
+static inline void ray_write_sym(void* data, int64_t row, uint64_t val, int8_t type, uint8_t w) {
     (void)type; /* only RAY_SYM now */
-    switch (attrs & RAY_SYM_W_MASK) {
+    switch (w & RAY_SYM_W_MASK) {
         case RAY_SYM_W8:  ((uint8_t*)data)[row]  = (uint8_t)val;  break;
         case RAY_SYM_W16: ((uint16_t*)data)[row] = (uint16_t)val; break;
         case RAY_SYM_W32: ((uint32_t*)data)[row] = (uint32_t)val; break;
@@ -116,10 +117,32 @@ static inline void ray_write_sym(void* data, int64_t row, uint64_t val, int8_t t
 extern uint8_t ray_g_sym_audit;
 void ray_sym_audit_cell(ray_t* vec, int64_t row, int64_t pos, ray_t* resolved);
 
+/* A SYM Gather's row as a cell of its domain (vec/gather.h). */
+int64_t ray_gather_sym_cell(ray_t* v, int64_t i);
+/* A SYM sub-byte Dict's / Runs' row as a cell (vec/vdict.h, vec/runs.h). */
+int64_t ray_vdictb_sym_cell(ray_t* v, int64_t i);
+int64_t ray_runs_sym_cell(ray_t* v, int64_t i);
+
 /* Resolve one cell of a SYM vector through ITS domain.  Borrowed atom
  * (valid for the domain's lifetime; do not release). */
 static inline ray_t* ray_sym_vec_cell(ray_t* vec, int64_t row) {
-    int64_t pos = ray_read_sym(ray_data(vec), row, RAY_SYM, vec->attrs);
+    int64_t pos;
+    if (__builtin_expect(RAY_VENC_GEN(vec->enc), 0))   /* a Const: its id, no decode */
+        __builtin_memcpy(&pos, &vec->enc_a, 8);
+    else if (__builtin_expect(RAY_VENC_KIND(vec->enc) == RAY_VENC_DICT, 0)) {   /* a Dict: its code's cell */
+        uint32_t c = (vec->enc & 3u) == 0 ? ((const uint8_t*)(const void*)vec->data)[row]
+                   : (vec->enc & 3u) == 1 ? ((const uint16_t*)(const void*)vec->data)[row]
+                   : ((const uint32_t*)(const void*)vec->data)[row];
+        uint32_t nc = (uint32_t)((1ull << (8u << (vec->enc & 3u))) - 1u);
+        pos = c == nc ? 0 : ((const int64_t*)(const void*)vec->enc_dict->data)[c];
+    } else if (__builtin_expect(vec->enc == RAY_VENC_GATHER, 0))   /* a Gather: the source's cell */
+        pos = ray_gather_sym_cell(vec, row);
+    else if (__builtin_expect(RAY_VENC_KIND(vec->enc) == RAY_VENC_DICTB, 0))
+        pos = ray_vdictb_sym_cell(vec, row);
+    else if (__builtin_expect(vec->enc == RAY_VENC_RUNS, 0))
+        pos = ray_runs_sym_cell(vec, row);
+    else
+        pos = ray_read_sym(ray_data(vec), row, RAY_SYM, ray_sym_w(vec));
     ray_t* s = ray_sym_domain_str(ray_sym_vec_domain(vec), pos);
     if (__builtin_expect(ray_g_sym_audit != 0, 0))
         ray_sym_audit_cell(vec, row, pos, s);
@@ -198,9 +221,9 @@ ray_err_t ray_sym_rebuild_segments(void);
  * Exposed as inline so tests can verify the bound against actual arena
  * consumption for every length in a range. */
 static inline size_t ray_sym_bytes_upper(size_t len) {
-    if (len < 7) return 32;
-    size_t chars_block = ((size_t)32 + len + 1 + 31) & ~(size_t)31;
-    return 32 + chars_block;
+    if (len < 7) return RAY_HDR_SIZE;
+    size_t chars_block = ((size_t)RAY_HDR_SIZE + len + 1 + 31) & ~(size_t)31;
+    return RAY_HDR_SIZE + chars_block;
 }
 
 /* Test hooks: addresses and size of the lock, g_sym and g_sym_inited. */

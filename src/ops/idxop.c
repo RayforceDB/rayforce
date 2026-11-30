@@ -22,6 +22,11 @@
  */
 
 #include "idxop.h"
+#include "vec/runs.h"
+#include "vec/bits.h"     /* zones of a Bits column from its words */
+#include "vec/gen.h"      /* zones of a Range / Const column in closed form */
+#include "vec/packed.h"   /* zones of a Packed column from its lanes */
+#include "vec/fill.h"     /* a Dict column decoded for a zone scan */
 #include "ops/internal.h"
 #include "mem/heap.h"
 #include "mem/cow.h"
@@ -71,8 +76,9 @@ static void idx_use_add(const void* key) {
 
 void ray_idx_note_use(const ray_t* col) {
     if (!atomic_load_explicit(&g_idx_use_armed, memory_order_relaxed)) return;
-    if (!col || RAY_IS_ERR(col) || !(col->attrs & RAY_ATTR_HAS_INDEX) || !col->index) return;
-    idx_use_add(col->index);
+    if (!col || RAY_IS_ERR(col)) return;
+    ray_t* ix = ray_vec_index(col);
+    if (ix) idx_use_add(ix);
 }
 
 /* A directory answer counts under the encoded payload (it has no index
@@ -80,7 +86,7 @@ void ray_idx_note_use(const ray_t* col) {
  * of the column reports the same uses. */
 void ray_idx_note_use_enc(const ray_t* encv) {
     if (!atomic_load_explicit(&g_idx_use_armed, memory_order_relaxed)) return;
-    if (encv && !RAY_IS_ERR(encv) && encv->type == RAY_ENCCOL) {
+    if (encv && !RAY_IS_ERR(encv) && ray_is_stored(encv)) {
         const ray_enccol_t* e = ray_enccol_of((ray_t*)encv);
         if (e) idx_use_add(e);
     }
@@ -120,7 +126,7 @@ ray_t* ray_idx_uses_fn(ray_t* tbl) {
         if (!col && !enc) continue;
         /* A lazy in-memory hash counts under the column it was built for,
          * a directory answer under the encoded object. */
-        const void* own = (col && (col->attrs & RAY_ATTR_HAS_INDEX)) ? (const void*)col->index : NULL;
+        const void* own = col ? (const void*)ray_vec_index(col) : NULL;
         const void* lazy = lazy_use_key(enc ? enc : col);
         const void* dir = enc ? (const void*)ray_enccol_of(enc) : NULL;   /* ray_idx_note_use_enc */
         /* a parted column: the uses of its segments' own indexes (#1422) */
@@ -136,9 +142,9 @@ ray_t* ray_idx_uses_fn(ray_t* tbl) {
             for (int64_t i = 0; i < pw->len; i++) {
                 ray_t* sg = segs[i];
                 if (!sg || RAY_IS_ERR(sg)) continue;
-                ray_t* sv = sg->type == RAY_ENCCOL ? ray_enccol_decoded_peek(sg) : sg;
-                const void* sown = (sv && (sv->attrs & RAY_ATTR_HAS_INDEX)) ? (const void*)sv->index : NULL;
-                const void* sdir = sg->type == RAY_ENCCOL ? (const void*)ray_enccol_of(sg) : NULL;
+                ray_t* sv = ray_is_stored(sg) ? ray_enccol_decoded_peek(sg) : sg;
+                const void* sown = sv ? (const void*)ray_vec_index(sv) : NULL;
+                const void* sdir = ray_is_stored(sg) ? (const void*)ray_enccol_of(sg) : NULL;
                 if (!sown && !sdir) continue;
                 for (uint32_t s = 0; s < ns; s++)
                     if (snap[s].key == sown || snap[s].key == sdir) cnt += (int64_t)snap[s].n;
@@ -246,7 +252,7 @@ static inline bool hash_byte_keyed(int8_t t) {
  * SYM → the column-domain id (width-aware), STR → str_key_word, GUID →
  * guid_key_word. */
 static uint64_t hash_row_key_word(ray_t* v, const uint8_t* base, int64_t i) {
-    if (v->type == RAY_SYM) return (uint64_t)ray_read_sym(base, i, RAY_SYM, v->attrs);
+    if (v->type == RAY_SYM) return (uint64_t)ray_read_sym(base, i, RAY_SYM, ray_sym_w(v));
     if (v->type == RAY_STR) {
         size_t l = 0;
         const char* p = ray_str_vec_get(v, i, &l);
@@ -377,7 +383,7 @@ static bool vec_all_distinct(const ray_t* v) {
 /* --------------------------------------------------------------------------
  * Index ray_t allocation / destruction helpers
  *
- * The block layout: 32-byte ray_t header + ray_index_t payload in data[].
+ * The block layout: ray_t header + ray_index_t payload in data[].
  * type = RAY_INDEX, attrs = 0 (the index itself is never sliced or aliased),
  * len = sizeof(ray_index_t) (so callers can sanity-check the payload size).
  * -------------------------------------------------------------------------- */
@@ -389,7 +395,7 @@ static ray_t* ray_index_alloc(ray_idx_kind_t kind, int8_t parent_type, int64_t p
     idx->attrs = 0;
     idx->len   = (int64_t)sizeof(ray_index_t);
     memset(idx->data, 0, sizeof(ray_index_t));
-    idx->index = NULL;   /* a hash index's delta slot (ray_index_delta_slot) */
+    *ray_index_delta_slot(ray_index_payload(idx)) = NULL;   /* a hash index's delta slot */
     ray_index_t* ix = ray_index_payload(idx);
     ix->kind         = (uint8_t)kind;
     ix->parent_type  = parent_type;
@@ -400,12 +406,10 @@ static ray_t* ray_index_alloc(ray_idx_kind_t kind, int8_t parent_type, int64_t p
 /* --------------------------------------------------------------------------
  * Table-resident key index (RAY_IDX_UKEY)
  *
- * A table's aux is zero-init, so unlike a vector there is nothing to snapshot
- * and restore — attach is a pointer write plus the attrs bit, detach clears
- * both.  Refcounting rides the type-agnostic RAY_ATTR_HAS_INDEX arms of
- * ray_retain_owned_refs / ray_release_owned_refs, so the index dies with the
- * table and a copied table is handled by the caller (a fresh table starts
- * without one).
+ * As for a vector the index rides the table's sidecar (mem/heap.h): attach
+ * sets it, detach drops the sidecar.  The sidecar arms of
+ * ray_retain_owned_refs / ray_release_owned_refs make the index die with the
+ * table, and a copied table starts without one (ray_alloc_copy).
  * -------------------------------------------------------------------------- */
 
 ray_t* ray_index_build_ukey(const int64_t* kci, int64_t nk, int64_t entries) {
@@ -436,17 +440,13 @@ ray_t* ray_index_build_ukey(const int64_t* kci, int64_t nk, int64_t entries) {
 
 bool ray_table_ukey_attach(ray_t* tbl, ray_t* idx) {
     if (!tbl || tbl->type != RAY_TABLE || !idx || RAY_IS_ERR(idx)) return false;
-    if (tbl->attrs & RAY_ATTR_HAS_INDEX) return false;
-    tbl->index    = idx;
-    tbl->_idx_pad = NULL;
-    tbl->attrs   |= RAY_ATTR_HAS_INDEX;
-    return true;
+    if (ray_vec_index(tbl)) return false;
+    return ray_vec_index_set(tbl, idx);
 }
 
 ray_index_t* ray_table_ukey_get(ray_t* tbl) {
     if (!tbl || tbl->type != RAY_TABLE) return NULL;
-    if (!(tbl->attrs & RAY_ATTR_HAS_INDEX)) return NULL;
-    ray_t* idx = tbl->index;
+    ray_t* idx = ray_vec_index(tbl);
     if (!idx || RAY_IS_ERR(idx) || idx->type != RAY_INDEX) return NULL;
     ray_index_t* ix = ray_index_payload(idx);
     return ix->kind == RAY_IDX_UKEY ? ix : NULL;
@@ -454,25 +454,16 @@ ray_index_t* ray_table_ukey_get(ray_t* tbl) {
 
 void ray_table_ukey_drop(ray_t* tbl) {
     if (!tbl || tbl->type != RAY_TABLE) return;
-    if (!(tbl->attrs & RAY_ATTR_HAS_INDEX)) return;
-    ray_t* idx = tbl->index;
-    tbl->index    = NULL;
-    tbl->_idx_pad = NULL;
-    tbl->attrs   &= (uint8_t)~RAY_ATTR_HAS_INDEX;
-    if (idx && !RAY_IS_ERR(idx)) ray_release(idx);
+    ray_vec_side_drop(tbl);
 }
 
 /* --------------------------------------------------------------------------
  * Saved-aux retain / release
  *
- * The 16 byte snapshot preserves the parent's original aux-union bytes
- * across attach/detach.  Since index attach is restricted to numeric
- * types (see prepare_attach), the snapshot contains either:
- *   - all-zero bytes (no link, no nulls), or
- *   - bytes 8-15 hold an int64 link_target (HAS_LINK on I32/I64 cols).
- * Neither case carries an owning ray_t* reference, so retain/release
- * are no-ops.  The functions remain to preserve the heap.c / vec.c
- * call sites symmetric with the pre-migration layout. */
+ * saved_aux is reserved and always zero (the index has its own header
+ * slot), so it never carries an owning ray_t* reference and retain /
+ * release are no-ops.  The functions remain to keep the heap.c / vec.c
+ * call sites symmetric. */
 
 void ray_index_release_saved(ray_index_t* ix) {
     (void)ix;
@@ -635,7 +626,7 @@ void ray_index_retain_payload(ray_index_t* ix) {
 /* Deep-clone a RAY_INDEX block, sharing (retaining) its payload child vectors.
  * ray_alloc_copy CANNOT be used here: a RAY_INDEX block's type (97) is outside
  * the vector-type range, so ray_alloc_copy computes data_size==0 and copies
- * only the 32-byte header, silently dropping the ray_index_t payload (kind,
+ * only the header, silently dropping the ray_index_t payload (kind,
  * markers, child pointers).  Used when a marker must be set on an index block
  * that is shared after copy-on-write. */
 static ray_t* clone_index_block(ray_t* blk) {
@@ -654,7 +645,7 @@ static ray_t* clone_index_block(ray_t* blk) {
 /* --------------------------------------------------------------------------
  * Zone scan -- compute min/max + null count
  *
- * Reads the parent vector before the aux is displaced.  Integer paths
+ * Reads the parent vector before the index is attached.  Integer paths
  * cover BOOL/U8/I16/I32/I64/DATE/TIME/TIMESTAMP (all stored in int slots);
  * float paths cover F32/F64.  RAY_SYM/STR/GUID return RAY_ERR_NYI for now;
  * those types will get string-aware min/max in the P4 zone work.
@@ -750,7 +741,53 @@ static ray_err_t chunk_zone_scan_int(ray_t* v, ray_index_t* ix,
     int64_t* mins     = (int64_t*)ray_data(ix->u.chunk_zone.mins);
     int64_t* maxs     = (int64_t*)ray_data(ix->u.chunk_zone.maxs);
     uint8_t* nbits    = (uint8_t*)ray_data(ix->u.chunk_zone.null_bits);
-    const uint8_t* base = (const uint8_t*)ray_data(v);
+    if (RAY_UNLIKELY(ray_is_bits(v))) {
+        /* Bits: each chunk's true count from its words (a chunk is a whole
+         * number of words: 2^log2 >= 256 rows); BOOL has no null */
+        const uint64_t* w = ray_bits_words(v);
+        for (uint32_t g = 0; g < n_chunks; g++) {
+            int64_t s = (int64_t)g * csz;
+            int64_t e = s + csz; if (e > n) e = n;
+            int64_t c = 0;
+            for (int64_t k = s >> 6; k < (e + 63) >> 6; k++) c += __builtin_popcountll(w[k]);
+            if (ix->u.chunk_zone.aggs) {
+                int64_t* ag = (int64_t*)ray_data(ix->u.chunk_zone.aggs);
+                ag[g] = c;
+                ag[n_chunks + g] = e - s;
+                if (ix->u.chunk_zone.aggs->len >= 3 * (int64_t)n_chunks)
+                    ag[2 * (int64_t)n_chunks + g] = 0;
+            }
+            mins[g] = c == e - s ? 1 : 0;
+            maxs[g] = c > 0 ? 1 : 0;
+        }
+        return RAY_OK;
+    }
+    if (RAY_UNLIKELY(ray_is_gen(v))) {
+        /* Range / Const: each chunk's bounds and exact sum in closed form;
+         * a null Const is null in every chunk */
+        bool nul = (v->attrs & RAY_ATTR_HAS_NULLS) != 0;
+        for (uint32_t g = 0; g < n_chunks; g++) {
+            int64_t s = (int64_t)g * csz;
+            int64_t e = s + csz; if (e > n) e = n;
+            int64_t mn = INT64_MAX, mx = INT64_MIN, hi = 0;
+            uint64_t sum = 0;
+            if (!nul && !ray_gen_window_i64(v, s, e, &mn, &mx, &hi, &sum)) return RAY_ERR_TYPE;
+            if (ix->u.chunk_zone.aggs) {
+                int64_t* ag = (int64_t*)ray_data(ix->u.chunk_zone.aggs);
+                ag[g] = (int64_t)sum;
+                ag[n_chunks + g] = nul ? 0 : e - s;
+                if (ix->u.chunk_zone.aggs->len >= 3 * (int64_t)n_chunks)
+                    ag[2 * (int64_t)n_chunks + g] = hi;
+            }
+            mins[g] = mn;
+            maxs[g] = mx;
+            if (nul) nbits[g >> 3] |= (uint8_t)(1u << (g & 7));
+        }
+        return RAY_OK;
+    }
+    /* a Packed vector: each row from its lane (vec/packed.h), no decode */
+    bool pk = ray_is_packed(v);
+    const uint8_t* base = pk ? NULL : (const uint8_t*)ray_data(v);
 
     for (uint32_t g = 0; g < n_chunks; g++) {
         if (RAY_UNLIKELY(ray_interrupted())) return RAY_ERR_CANCEL;
@@ -764,7 +801,8 @@ static ray_err_t chunk_zone_scan_int(ray_t* v, ray_index_t* ix,
         for (int64_t i = s; i < e; i++) {
             if (ray_vec_is_null(v, i)) { any_null = true; continue; }
             int64_t val = 0;
-            switch (elem_size) {
+            if (pk) val = ray_packed_at(v, i);
+            else switch (elem_size) {
             case 1: val = (int64_t)base[i]; break;
             case 2: { int16_t t; memcpy(&t, base + i*2, 2); val = (int64_t)t; break; }
             case 4: { int32_t t; memcpy(&t, base + i*4, 4); val = (int64_t)t; break; }
@@ -801,6 +839,19 @@ static ray_err_t chunk_zone_scan_float(ray_t* v, ray_index_t* ix,
     double*  mins     = (double*)ray_data(ix->u.chunk_zone.mins);
     double*  maxs     = (double*)ray_data(ix->u.chunk_zone.maxs);
     uint8_t* nbits    = (uint8_t*)ray_data(ix->u.chunk_zone.null_bits);
+    if (RAY_UNLIKELY(ray_is_gen(v))) {
+        /* a Const: its one value (or null) in every chunk */
+        double val = 0.0;
+        if (elem_size == 4) { float t; memcpy(&t, ray_const_elem(v), 4); val = (double)t; }
+        else memcpy(&val, ray_const_elem(v), 8);
+        bool nul = isnan(val);
+        for (uint32_t g = 0; g < n_chunks; g++) {
+            mins[g] = nul ? INFINITY : val;
+            maxs[g] = nul ? -INFINITY : val;
+            if (nul) nbits[g >> 3] |= (uint8_t)(1u << (g & 7));
+        }
+        return RAY_OK;
+    }
     const uint8_t* base = (const uint8_t*)ray_data(v);
 
     for (uint32_t g = 0; g < n_chunks; g++) {
@@ -831,6 +882,13 @@ static ray_err_t chunk_zone_scan_float(ray_t* v, ray_index_t* ix,
 }
 
 static ray_err_t chunk_zone_scan(ray_t* v, ray_index_t* ix) {
+    if (RAY_UNLIKELY(ray_is_dict_any(v) || ray_is_runs(v))) {   /* a Dict / Runs: its rows in a copy made for this scan */
+        ray_t* p = ray_fill_decode(v);
+        if (!p || RAY_IS_ERR(p)) { if (p) ray_error_free(p); return RAY_ERR_OOM; }
+        ray_err_t e = chunk_zone_scan(p, ix);
+        ray_release(p);
+        return e;
+    }
     switch (v->type) {
     case RAY_BOOL:
     case RAY_U8:        return chunk_zone_scan_int(v, ix, 1);
@@ -849,37 +907,29 @@ static ray_err_t chunk_zone_scan(ray_t* v, ray_index_t* ix) {
 /* --------------------------------------------------------------------------
  * Attach
  *
- * The 16-byte snapshot preserves the parent's aux-union bytes across
- * the attachment so detach can restore them byte-for-byte.  For numeric
- * vectors (the only types that may attach) bytes 0-7 are unused and
- * bytes 8-15 carry link_target when HAS_LINK is set — no owned pointers
- * either way.  We do NOT retain anything here; the index pointer install
- * at bytes 0-7 transfers a single ref to the parent (no extra retain).
+ * The index rides the parent's sidecar (side), so attaching displaces no
+ * other header state.  We do NOT retain anything here; installing the
+ * pointer transfers the caller's single ref to the sidecar.  A sidecar
+ * shared with another header copy is not changed: ray_vec_index_set builds
+ * a fresh one.
  * -------------------------------------------------------------------------- */
 
 static ray_t* attach_finalize(ray_t* parent, ray_t* idx) {
     ray_index_t* ix = ray_index_payload(idx);
-    /* Snapshot the parent's 16 raw bytes verbatim. */
-    memcpy(ix->saved_aux, parent->aux, 16);
     ix->saved_attrs = parent->attrs & RAY_ATTR_HAS_NULLS;
 
-    /* Install the index pointer — overwrites bytes 0-7 with the index ptr.
-     * Bytes 8-15 carry link_target when HAS_LINK is set; preserve them.
-     * Otherwise zero _idx_pad as a tidy default.
+    /* Install the index in the sidecar: link_target and every other header
+     * field are untouched.
      *
      * IMPORTANT: HAS_NULLS is *preserved* on the parent so the many call
      * sites that use it as a cheap "do I need null logic at all?" gate
      * continue to give correct answers.  The actual null state is read
      * via ray_vec_is_null (sentinel-based), which is unaffected by the
-     * index pointer overlay at bytes 0-7. */
-    parent->index    = idx;
-    /* _idx_pad (bytes 8-15) aliases str_pool on a RAY_STR parent and
-     * sym_domain on a RAY_SYM parent — NEVER clear it for either, or
-     * we'd null the column's pool/domain.  HAS_LINK uses it too. */
-    if (!(parent->attrs & RAY_ATTR_HAS_LINK) &&
-        parent->type != RAY_STR && parent->type != RAY_SYM)
-        parent->_idx_pad = NULL;
-    parent->attrs   |= RAY_ATTR_HAS_INDEX;
+     * sidecar. */
+    if (!ray_vec_index_set(parent, idx)) {
+        if (idx->mmod != 1) ray_release(idx);
+        return ray_error("oom", NULL);
+    }
     return parent;
 }
 
@@ -893,9 +943,9 @@ static ray_t* prepare_attach_ex(ray_t** vp, const char* what,
     ray_t* v = *vp;
     if (!ray_is_vec(v))
         return ray_error("type", "%s: index can only attach to a vector", what);
-    if (v->attrs & RAY_ATTR_SLICE)
+    if (ray_is_view(v))
         return ray_error("type", "%s: cannot index a slice; materialize first", what);
-    if (v->attrs & RAY_ATTR_HAS_INDEX) {
+    if (v->side) {
         ray_index_drop(&v);
         if (!v) return ray_error("oom", NULL);  /* keep *vp intact */
         if (RAY_IS_ERR(v)) return v;
@@ -1249,7 +1299,7 @@ ray_t* ray_index_dict_compute(ray_t* v) {
     if (n <= 0 || n > INT32_MAX)
         return ray_error("domain", "dict: row count out of int32 code range");
 
-    ray_t* owner = (v->attrs & RAY_ATTR_SLICE) ? v->slice_parent : v;
+    ray_t* owner = ray_is_view(v) ? v->slice_parent : v;
     const ray_str_t* desc = (const ray_str_t*)ray_data(v);
     const char* pool = (owner && owner->str_pool && !RAY_IS_ERR(owner->str_pool))
                        ? (const char*)ray_data(owner->str_pool) : NULL;
@@ -1307,6 +1357,12 @@ ray_t* ray_index_attach_built(ray_t** vp, ray_t* idx) {
     bool is_hash = ix->kind == RAY_IDX_HASH;
     bool is_part = ix->kind == RAY_IDX_PART;
     bool is_marker = ix->kind == RAY_IDX_NONE && (ix->markers & RAY_MARK_UNIQUE);
+    /* A column mapped in its encoding (Bits / Range / Const / Packed, no
+     * sidecar yet): the index rides its mapping as it is.  ray_cow would
+     * make a plain copy and unmap the region the index lives in. */
+    ray_t* ev = *vp;
+    if (ev && !RAY_IS_ERR(ev) && (ray_is_bits(ev) || ray_is_fill(ev)) && !ev->side)
+        return attach_finalize(ev, idx);
     /* STR carries the dict and (since the vector-needle find work) the hash;
      * SYM carries the hash and the part; GUID the hash.  rc=1 → ray_cow no-op. */
     ray_t* v = prepare_attach_ex(vp, "index", is_dict || is_hash || is_marker,
@@ -1329,7 +1385,7 @@ ray_t* ray_index_attach_persisted(ray_t** vp, ray_t* root) {
     ray_index_t* ix = ray_index_payload(root);
     ray_t* v = vp ? *vp : NULL;
     if (!v || RAY_IS_ERR(v) || !ray_is_vec(v) ||
-        (v->attrs & (RAY_ATTR_SLICE | RAY_ATTR_HAS_INDEX))) {
+        (ray_is_view(v) || ray_vec_index(v))) {
         ray_release(root);
         return ray_error("type", "attach_persisted: needs a fresh plain vector");
     }
@@ -1583,15 +1639,15 @@ ray_t* ray_dict_acc_finish(ray_dict_acc_t* a, int64_t len) {
 
 /* ── Inline on-disk index region (zero-copy mmap) ───────────────────────────
  * An attached index is persisted at the (32-aligned) tail of its column file as
- * a run of contiguous 32-byte-aligned ray_t blocks:
- *   [RAY_INDEX block: 32B hdr + ray_index_t payload][child vec block]…
+ * a run of contiguous 32-aligned ray_t blocks:
+ *   [RAY_INDEX block: RAY_HDR_SIZE hdr + ray_index_t payload][child vec block]…
  * The ray_index_t's child-pointer fields hold REGION-RELATIVE byte offsets on
  * disk; ray_index_inline_map patches them to absolute pointers in place after
  * mmap (one COW'd header page) and flags the index RAY_MARK_MMAP so the parent
  * column frees the whole region with one munmap and never frees children by
  * pointer.  All blocks are 32-aligned so each is a directly-usable ray_t. */
 #define IDX_ALIGN32(n) (((n) + 31) & ~(int64_t)31)
-#define IDX_HEAD_BYTES IDX_ALIGN32(32 + (int64_t)sizeof(ray_index_t))   /* the RAY_INDEX block */
+#define IDX_HEAD_BYTES IDX_ALIGN32(RAY_HDR_SIZE + (int64_t)sizeof(ray_index_t))   /* the RAY_INDEX block */
 
 /* Addresses of this kind's child ray_t* fields (so write/map read+patch them
  * uniformly).  Returns count 0..4. */
@@ -1628,12 +1684,12 @@ static int idx_child_slots(ray_index_t* ix, ray_t** slots[4]) {
 }
 
 static int64_t idx_blk_bytes(const ray_t* v) {
-    return IDX_ALIGN32(32 + (int64_t)v->len * ray_elem_size(v->type));
+    return IDX_ALIGN32(RAY_HDR_SIZE + (int64_t)v->len * ray_elem_size(v->type));
 }
 
 /* Total byte size of the inline region for `ix` (32-aligned blocks). */
 int64_t ray_index_inline_size(const ray_index_t* ix) {
-    int64_t total = IDX_ALIGN32(32 + (int64_t)sizeof(ray_index_t));  /* RAY_INDEX block */
+    int64_t total = IDX_ALIGN32(RAY_HDR_SIZE + (int64_t)sizeof(ray_index_t));  /* RAY_INDEX block */
     ray_t** slots[4];
     int nch = idx_child_slots((ray_index_t*)ix, slots);
     for (int i = 0; i < nch; i++) {
@@ -1646,7 +1702,7 @@ int64_t ray_index_inline_size(const ray_index_t* ix) {
 /* The same blocks for a DICT: the head, the I32 codes, the I32
  * first-occurrence rows (ray_index_dict_compute, ray_dict_acc_finish). */
 int64_t ray_index_dict_inline_size(int64_t len, int64_t n_distinct) {
-    return IDX_HEAD_BYTES + IDX_ALIGN32(32 + len * 4) + IDX_ALIGN32(32 + n_distinct * 4);
+    return IDX_HEAD_BYTES + IDX_ALIGN32(RAY_HDR_SIZE + len * 4) + IDX_ALIGN32(RAY_HDR_SIZE + n_distinct * 4);
 }
 
 /* Persisted-index layout generation, carried in the RAY_INDEX block's
@@ -2105,7 +2161,7 @@ static uint8_t idx_format_of(const ray_index_t* ix) {
  * another process the id can name another column, and the as-of route
  * would trust an unsorted one as ordered (generation 2 stores the name; a
  * splayed save then stores the column's position, splay_note_orders).
- * A SYM child's header holds this process's domain pointer at bytes 8-15;
+ * A SYM child's header holds this process's domain pointer (ctx, bytes 32-39);
  * the column file's symfile is the keys' domain on load, so none is kept. */
 static void idx_region_head_scrub(ray_index_t* on) {
     /* a file holds no delta: a writer folds a non-empty one first, and an
@@ -2130,13 +2186,13 @@ static void idx_region_child_scrub(ray_t* chdr) {
  * caller for clean 32-pad).  Child pointers become region-relative offsets. */
 void ray_index_inline_write(uint8_t* dst, const ray_index_t* ix) {
     ray_t blkhdr;
-    memset(&blkhdr, 0, 32);
+    memset(&blkhdr, 0, RAY_HDR_SIZE);
     blkhdr.type = RAY_INDEX; blkhdr.len = (int64_t)sizeof(ray_index_t);
     blkhdr.mmod = 1; blkhdr.rc = 1;
     blkhdr.order = idx_format_of(ix);
-    memcpy(dst, &blkhdr, 32);
+    memcpy(dst, &blkhdr, RAY_HDR_SIZE);
 
-    ray_index_t* on = (ray_index_t*)(dst + 32);
+    ray_index_t* on = (ray_index_t*)(dst + RAY_HDR_SIZE);
     memcpy(on, ix, sizeof(ray_index_t));   /* scalars + child ptrs (overwritten below) */
     on->markers |= RAY_MARK_MMAP;           /* on-disk indexes are always mmap-resident */
     idx_region_head_scrub(on);
@@ -2145,17 +2201,17 @@ void ray_index_inline_write(uint8_t* dst, const ray_index_t* ix) {
     ray_t** on_slots[4];
     int nch = idx_child_slots((ray_index_t*)ix, src_slots);
     idx_child_slots(on, on_slots);
-    int64_t off = IDX_ALIGN32(32 + (int64_t)sizeof(ray_index_t));
+    int64_t off = IDX_ALIGN32(RAY_HDR_SIZE + (int64_t)sizeof(ray_index_t));
     for (int i = 0; i < nch; i++) {
         ray_t* c = *src_slots[i];
         if (!c || RAY_IS_ERR(c)) { *on_slots[i] = NULL; continue; }
         ray_t chdr;
-        memcpy(&chdr, c, 32);
+        memcpy(&chdr, c, RAY_HDR_SIZE);
         chdr.mmod = 1; chdr.rc = 1;
         idx_region_child_scrub(&chdr);
-        memcpy(dst + off, &chdr, 32);
+        memcpy(dst + off, &chdr, RAY_HDR_SIZE);
         size_t dbytes = (size_t)c->len * ray_elem_size(c->type);
-        if (dbytes) memcpy(dst + off + 32, ray_data(c), dbytes);
+        if (dbytes) memcpy(dst + off + RAY_HDR_SIZE, ray_data(c), dbytes);
         *on_slots[i] = (ray_t*)(intptr_t)off;   /* region-relative offset */
         off += idx_blk_bytes(c);
     }
@@ -2167,12 +2223,12 @@ void ray_index_inline_write(uint8_t* dst, const ray_index_t* ix) {
 static void idx_inline_head(uint8_t* head, const ray_index_t* ix) {
     memset(head, 0, (size_t)IDX_HEAD_BYTES);
     ray_t blkhdr;
-    memset(&blkhdr, 0, 32);
+    memset(&blkhdr, 0, RAY_HDR_SIZE);
     blkhdr.type = RAY_INDEX; blkhdr.len = (int64_t)sizeof(ray_index_t);
     blkhdr.mmod = 1; blkhdr.rc = 1;
     blkhdr.order = idx_format_of(ix);
-    memcpy(head, &blkhdr, 32);
-    ray_index_t* on = (ray_index_t*)(head + 32);
+    memcpy(head, &blkhdr, RAY_HDR_SIZE);
+    ray_index_t* on = (ray_index_t*)(head + RAY_HDR_SIZE);
     memcpy(on, ix, sizeof(ray_index_t));
     on->markers |= RAY_MARK_MMAP;
     idx_region_head_scrub(on);
@@ -2201,13 +2257,13 @@ bool ray_index_inline_write_file(FILE* f, const ray_index_t* ix) {
         ray_t* c = *src_slots[i];
         if (!c || RAY_IS_ERR(c)) continue;
         ray_t chdr;
-        memcpy(&chdr, c, 32);
+        memcpy(&chdr, c, RAY_HDR_SIZE);
         chdr.mmod = 1; chdr.rc = 1;
         idx_region_child_scrub(&chdr);
-        if (fwrite(&chdr, 1, 32, f) != 32) return false;
+        if (fwrite(&chdr, 1, RAY_HDR_SIZE, f) != RAY_HDR_SIZE) return false;
         size_t dbytes = (size_t)c->len * ray_elem_size(c->type);
         if (dbytes && fwrite(ray_data(c), 1, dbytes, f) != dbytes) return false;
-        size_t pad = (size_t)idx_blk_bytes(c) - 32 - dbytes;
+        size_t pad = (size_t)idx_blk_bytes(c) - RAY_HDR_SIZE - dbytes;
         if (pad && fwrite(zeros, 1, pad, f) != pad) return false;
     }
     return true;
@@ -2259,7 +2315,7 @@ ray_err_t ray_dict_acc_write_region(FILE* f, ray_dict_acc_t* a, int64_t len) {
     for (int i = 0; i < 2; i++) {
         ray_t chdr = ch[i];
         chdr.mmod = 1; chdr.rc = 1;
-        if (fwrite(&chdr, 1, 32, f) != 32) return RAY_ERR_IO;
+        if (fwrite(&chdr, 1, RAY_HDR_SIZE, f) != RAY_HDR_SIZE) return RAY_ERR_IO;
         size_t dbytes = (size_t)ch[i].len * sizeof(int32_t);
         if (i == 0 && a->spill) {
             ray_err_t e = dict_acc_copy_spill(a, f, dbytes);
@@ -2267,7 +2323,7 @@ ray_err_t ray_dict_acc_write_region(FILE* f, ray_dict_acc_t* a, int64_t len) {
         } else if (dbytes && fwrite(data[i], 1, dbytes, f) != dbytes) {
             return RAY_ERR_IO;
         }
-        size_t pad = (size_t)idx_blk_bytes(&ch[i]) - 32 - dbytes;
+        size_t pad = (size_t)idx_blk_bytes(&ch[i]) - RAY_HDR_SIZE - dbytes;
         if (pad && fwrite(zeros, 1, pad, f) != pad) return RAY_ERR_IO;
     }
     return RAY_OK;
@@ -2279,7 +2335,7 @@ ray_err_t ray_dict_acc_write_region(FILE* f, ray_dict_acc_t* a, int64_t len) {
  * Returns NULL for a stale layout generation or a payload-size mismatch —
  * the caller loads the column unindexed (the index is rebuildable). */
 ray_t* ray_index_inline_map(uint8_t* region, int64_t region_size) {
-    int64_t head = IDX_ALIGN32(32 + (int64_t)sizeof(ray_index_t));
+    int64_t head = IDX_ALIGN32(RAY_HDR_SIZE + (int64_t)sizeof(ray_index_t));
     if (region_size < head) return NULL;
     ray_t* idx = (ray_t*)region;
     if (idx->order != RAY_IDX_FORMAT_MAJOR && idx->order != RAY_IDX_FORMAT_NARROW &&
@@ -2294,11 +2350,11 @@ ray_t* ray_index_inline_map(uint8_t* region, int64_t region_size) {
         /* A child must lie inside the region: a region re-saved by a
          * binary that knows fewer child slots keeps a stale offset in a
          * slot it did not write. */
-        if (o >= head && o <= region_size - 32) {
+        if (o >= head && o <= region_size - RAY_HDR_SIZE) {
             ray_t* cand = (ray_t*)(region + o);
             int64_t esz = ray_elem_size(cand->type);
             if (cand->len >= 0 && esz > 0 &&
-                cand->len <= (region_size - o - 32) / esz)
+                cand->len <= (region_size - o - RAY_HDR_SIZE) / esz)
                 c = cand;
         }
         if (o && !c) {
@@ -2732,7 +2788,7 @@ static uint8_t hb_alloc_order(size_t bytes) {
  * vector of `type` holding `len` entries in room for `cap`. */
 static ray_t* hb_region_vec(uint8_t* at, int8_t type, int64_t len, int64_t cap) {
     ray_t* b = (ray_t*)at;
-    memset(b, 0, 32);
+    memset(b, 0, RAY_HDR_SIZE);
     b->mmod = 1; b->rc = 1;
     b->order = hb_alloc_order((size_t)cap * (size_t)ray_elem_size(type));
     b->type = type;
@@ -2777,10 +2833,10 @@ static bool hb_dst_open(hb_dst_t* d, int8_t aw, int64_t n_keys, int64_t n_groups
         d->rows->len  = n_keys;
         return true;
     }
-    int64_t tb = IDX_ALIGN32(32 + (int64_t)cap * (int64_t)es);
-    int64_t gb = IDX_ALIGN32(32 + n_groups * 8);
-    int64_t ob = IDX_ALIGN32(32 + (n_groups + 1) * (int64_t)es);
-    int64_t rb = IDX_ALIGN32(32 + n_keys * (int64_t)es);
+    int64_t tb = IDX_ALIGN32(RAY_HDR_SIZE + (int64_t)cap * (int64_t)es);
+    int64_t gb = IDX_ALIGN32(RAY_HDR_SIZE + n_groups * 8);
+    int64_t ob = IDX_ALIGN32(RAY_HDR_SIZE + (n_groups + 1) * (int64_t)es);
+    int64_t rb = IDX_ALIGN32(RAY_HDR_SIZE + n_keys * (int64_t)es);
     d->base = d->map(d->ctx, IDX_HEAD_BYTES + tb + gb + ob + rb);
     if (!d->base) { d->err = RAY_ERR_IO; return false; }
     d->zeroed = true;
@@ -2895,7 +2951,7 @@ static int hash_build_part(ray_t* v, hb_dst_t* d, uint64_t* mask_out,
     hb_sweep_t sw;
     memset(&sw, 0, sizeof(sw));
     ray_hash_mark_t tm = tr ? ray_hash_trace_mark() : (ray_hash_mark_t){0};
-    int64_t colb = n * (int64_t)ray_sym_elem_size(v->type, v->attrs);
+    int64_t colb = n * (int64_t)ray_sym_elem_size(v->type, ray_sym_w(v));
     h.cnt      = (int64_t*)ray_alloc_raw(cnt_b);
     h.part_off = (int64_t*)ray_alloc_raw((size_t)(h.n_part + 1) * sizeof(int64_t));
     h.part     = (hb_part_t*)ray_calloc_raw((size_t)max_batch * sizeof(hb_part_t));
@@ -3039,9 +3095,40 @@ done:
     return 1;
 }
 
+/* A grouped (hash) or parted index on a Dict column (vec/vdict.h): built
+ * over a plain copy of its rows made for the build (a SYM's at its domain's
+ * width, the cells the index keys and its probes are in), then attached to
+ * the Dict itself, which keeps its codes.  The index's consumers read keys
+ * and row slices from the index, not the rows. */
+static ray_t* attach_on_dict(ray_t** vp, ray_t* (*attach)(ray_t**)) {
+    ray_t* v = *vp;
+    /* a Runs: through its Dict codes, so a SYM's copy holds its domain's
+     * width, not 8-byte cells */
+    ray_t* rd = ray_is_runs(v) ? ray_runs_dict(v) : NULL;
+    if (rd && RAY_IS_ERR(rd)) { ray_error_free(rd); rd = NULL; }
+    ray_t* src = ray_fill_decode_par(rd ? rd : v);
+    if (rd) ray_release(rd);
+    if (!src || RAY_IS_ERR(src)) return src ? src : ray_error("oom", NULL);
+    ray_t* r = attach(&src);
+    if (!r || RAY_IS_ERR(r)) { ray_release(src); return r ? r : ray_error("oom", NULL); }
+    ray_t* idx = ray_vec_index(src);
+    if (!idx) { ray_release(src); return ray_error("oom", NULL); }
+    ray_retain(idx);
+    ray_release(src);
+    if (v->side || ray_atomic_load(&v->rc) > 1) {    /* a fresh header: the column is shared */
+        ray_t* c = ray_fill_slice(v, 0, v->len);
+        if (!c || RAY_IS_ERR(c)) { ray_release(idx); return c ? c : ray_error("oom", NULL); }
+        c->attrs |= v->attrs & RAY_ATTR_HAS_NULLS;
+        ray_release(v);
+        v = c;
+        *vp = v;
+    }
+    return attach_finalize(v, idx);
+}
+
 /* A hash index over v's values, not attached: the RAY_INDEX block, or an
- * error ("oom", "cancel").  v may carry an index of its own (it occupies
- * aux bytes 0-7, which no read below touches). */
+ * error ("oom", "cancel").  v may carry an index of its own (in its
+ * sidecar, which no read below touches). */
 static ray_t* hash_build_block(ray_t* v) {
     bool bytes = hash_byte_keyed(v->type);
     /* GUID: every row is a key, the zero guid included.  `find` and `in`
@@ -3235,6 +3322,8 @@ hash_cancel_csr:
 }
 
 ray_t* ray_index_attach_hash(ray_t** vp) {
+    if (vp && *vp && !RAY_IS_ERR(*vp) && ray_is_vec(*vp) && (ray_is_dict_any(*vp) || ray_is_runs(*vp)))
+        return attach_on_dict(vp, ray_index_attach_hash);
     /* allow_str / allow_guid: keyed on a byte hash with payload-verified
      * compares; allow_sym: RAY_SYM uses domain ids. */
     ray_t* v = prepare_attach_ex(vp, "hash", true, true, true);
@@ -3248,9 +3337,9 @@ static ray_t* hash_index_copy(const ray_index_t* sx);
 
 ray_t* ray_index_hash_rebuild(ray_t* v) {
     if (!v || RAY_IS_ERR(v) || ray_index_kind(v) != RAY_IDX_HASH) return NULL;
-    const ray_index_t* ox = ray_index_payload(v->index);
+    const ray_index_t* ox = ray_index_payload(ray_vec_index(v));
     /* A delta is folded on a private copy: one pass over the rows, no
-     * rehash.  The copy keeps the saved aux, attrs and markers. */
+     * rehash.  The copy keeps the saved attrs and markers. */
     if (ray_index_hash_delta_rows(ox) > 0 && ox->built_for_len == v->len) {
         ray_t* c = hash_index_copy(ox);
         if (!c) return NULL;
@@ -3260,8 +3349,7 @@ ray_t* ray_index_hash_rebuild(ray_t* v) {
     ray_t* idx = hash_build_block(v);
     if (!idx || RAY_IS_ERR(idx)) { if (idx) ray_error_free(idx); return NULL; }
     ray_index_t* nx = ray_index_payload(idx);
-    /* the column's own aux and null hint, as the attached index saved them */
-    memcpy(nx->saved_aux, ox->saved_aux, 16);
+    /* the column's null hint, as the attached index saved it */
     nx->saved_attrs = ox->saved_attrs;
     nx->markers |= (uint8_t)(ox->markers & RAY_MARK_UNIQUE);
     return idx;
@@ -3339,7 +3427,7 @@ bool ray_index_hash_legacy(const ray_index_t* ix, ray_t** table, ray_t** gkeys,
 ray_err_t ray_index_hash_build_region(ray_t* v, ray_index_region_fn map, void* ctx,
                                       ray_hash_trace_t* tr) {
     if (!v || RAY_IS_ERR(v) || !map) return RAY_ERR_DOMAIN;
-    if (!ray_is_vec(v) || (v->attrs & RAY_ATTR_SLICE) ||
+    if (!ray_is_vec(v) || ray_is_view(v) ||
         (numeric_elem_size(v->type) == 0 && v->type != RAY_SYM))
         return RAY_ERR_NYI;
     hb_dst_t d;
@@ -3350,21 +3438,19 @@ ray_err_t ray_index_hash_build_region(ray_t* v, ray_index_region_fn map, void* c
     if (hash_build_part(v, &d, &mask, &n_keys, &n_groups, tr) < 0)
         return d.err != RAY_OK ? d.err
              : hb_stopped(ray_pool_get()) ? RAY_ERR_CANCEL : RAY_ERR_OOM;
-    /* The head as ray_index_attach_hash fills it: the parent's aux and
-     * HAS_NULLS snapshot — the aux it had before any index of its own, which
-     * an attach drops first. */
+    /* The head as ray_index_attach_hash fills it: kind, type, length,
+     * markers and the parent's HAS_NULLS bit. */
     ray_index_t ix;
     memset(&ix, 0, sizeof(ix));
     ix.kind = RAY_IDX_HASH;
     ix.parent_type = v->type;
     ix.built_for_len = v->len;
     ix.markers = RAY_MARK_HASH_HIGH;
-    bool has_ix = (v->attrs & RAY_ATTR_HAS_INDEX) && v->index && !RAY_IS_ERR(v->index);
-    memcpy(ix.saved_aux, has_ix ? ray_index_payload(v->index)->saved_aux : v->aux, 16);
+    ray_t* vix = ray_vec_index(v);
     ix.saved_attrs = v->attrs & RAY_ATTR_HAS_NULLS;
     /* UNIQUE rides on the root the caller attached, as in the in-memory
      * attach (a property of the values, so of any re-keying of them). */
-    if (has_ix) ix.markers |= ray_index_payload(v->index)->markers & RAY_MARK_UNIQUE;
+    if (vix && !RAY_IS_ERR(vix)) ix.markers |= ray_index_payload(vix)->markers & RAY_MARK_UNIQUE;
     ix.u.hash.table     = d.table;
     ix.u.hash.gkeys     = d.gkeys;
     ix.u.hash.offs      = d.offs;
@@ -3446,8 +3532,8 @@ static ray_index_t* hash_probe_setup(ray_t* col, int64_t key,
                                      int64_t* gid) {
     *gid = -1;
     if (!col || RAY_IS_ERR(col) || !ray_is_vec(col)) return NULL;
-    if (!(col->attrs & RAY_ATTR_HAS_INDEX) || !col->index) return NULL;
-    ray_index_t* ix = ray_index_payload(col->index);
+    if (!ray_vec_index(col)) return NULL;
+    ray_index_t* ix = ray_index_payload(ray_vec_index(col));
     if (ix->kind != RAY_IDX_HASH) return NULL;
     if (ix->built_for_len != col->len) return NULL;
     if (!hash_key_in_range(col->type, key)) return NULL;
@@ -3487,8 +3573,8 @@ static ray_index_t* hash_probe_setup_str(ray_t* col, const char* p, size_t l,
                                          int64_t* gid) {
     *gid = -1;
     if (!col || RAY_IS_ERR(col) || !ray_is_vec(col) || col->type != RAY_STR) return NULL;
-    if (!(col->attrs & RAY_ATTR_HAS_INDEX) || !col->index) return NULL;
-    ray_index_t* ix = ray_index_payload(col->index);
+    if (!ray_vec_index(col)) return NULL;
+    ray_index_t* ix = ray_index_payload(ray_vec_index(col));
     if (ix->kind != RAY_IDX_HASH) return NULL;
     if (ix->built_for_len != col->len) return NULL;
     if (!ix->u.hash.table || !ix->u.hash.gkeys ||
@@ -3515,8 +3601,8 @@ static ray_index_t* hash_probe_setup_str(ray_t* col, const char* p, size_t l,
 static ray_index_t* hash_probe_setup_guid(ray_t* col, const uint8_t* p, int64_t* gid) {
     *gid = -1;
     if (!col || RAY_IS_ERR(col) || !ray_is_vec(col) || col->type != RAY_GUID) return NULL;
-    if (!(col->attrs & RAY_ATTR_HAS_INDEX) || !col->index) return NULL;
-    ray_index_t* ix = ray_index_payload(col->index);
+    if (!ray_vec_index(col)) return NULL;
+    ray_index_t* ix = ray_index_payload(ray_vec_index(col));
     if (ix->kind != RAY_IDX_HASH) return NULL;
     if (ix->built_for_len != col->len) return NULL;
     if (!ix->u.hash.table || !ix->u.hash.gkeys ||
@@ -3552,7 +3638,7 @@ static bool idx_fresh_any(ray_t* col, ray_idx_kind_t kind) {
     if (!col || RAY_IS_ERR(col)) return false;
     if (RAY_IS_PARTED(col->type) || col->type == RAY_MAPCOMMON) return false;
     if (!ray_index_has(col)) return false;
-    ray_index_t* ix = ray_index_payload(col->index);
+    ray_index_t* ix = ray_index_payload(ray_vec_index(col));
     return ix->kind == (uint8_t)kind && ix->built_for_len == col->len;
 }
 
@@ -3562,7 +3648,7 @@ static bool idx_fresh(ray_t* col, ray_idx_kind_t kind) {
 
 bool ray_index_hash_has_delta(const ray_t* col) {
     return col && !RAY_IS_ERR(col) && ray_index_kind((ray_t*)col) == RAY_IDX_HASH &&
-           ray_index_hash_delta_rows(ray_index_payload(col->index)) > 0;
+           ray_index_hash_delta_rows(ray_index_payload(ray_vec_index((ray_t*)col))) > 0;
 }
 
 /* The freshness a find / in / dict probe of `col`'s hash needs — the key's
@@ -3584,7 +3670,7 @@ static bool idx_find_fresh(ray_t* col) {
 static bool idx_fresh_nonull(ray_t* col, ray_idx_kind_t kind) {
     if (!idx_fresh(col, kind)) return false;
     if (col->type == RAY_SYM) {
-        ray_index_t* ix = ray_index_payload(col->index);
+        ray_index_t* ix = ray_index_payload(ray_vec_index(col));
         /* Builders already counted non-null rows. Keep admission O(1)
          * instead of rescanning the column on each indexed lookup. */
         if (kind == RAY_IDX_HASH)
@@ -3641,7 +3727,7 @@ static bool idx_fresh_nonull(ray_t* col, ray_idx_kind_t kind) {
 ray_zone_class_t ray_index_zone_class(ray_t* col, uint16_t cmp_op,
                                       int64_t key_i, double key_f) {
     if (!idx_fresh_nonull(col, RAY_IDX_ZONE)) return RAY_ZONE_UNKNOWN;
-    ray_index_t* ix = ray_index_payload(col->index);
+    ray_index_t* ix = ray_index_payload(ray_vec_index(col));
 
     /* Dispatch to integer or float path based on column type. */
     bool is_float = (col->type == RAY_F32 || col->type == RAY_F64);
@@ -3665,7 +3751,7 @@ ray_zone_class_t ray_index_zone_class(ray_t* col, uint16_t cmp_op,
  * src/store/enccol.c); these answer what the synthesized zone would, from
  * the same entries, without decoding. */
 static ray_enccol_t* enc_zone_col(ray_t* encv, uint8_t kind) {
-    if (!encv || RAY_IS_ERR(encv) || encv->type != RAY_ENCCOL) return NULL;
+    if (!encv || RAY_IS_ERR(encv) || !ray_is_stored(encv)) return NULL;
     ray_enccol_t* e = ray_enccol_of(encv);
     if (!e || e->kind != RAY_ENCCOL_SINGLE || e->hdr.index_kind != kind) return NULL;
     return e;
@@ -3722,7 +3808,7 @@ ray_t* rowsel_sorted_body(int64_t n, ray_idx_rows_t ids, int64_t mcnt) {
 
     /* All segments default to NONE; the loop below flips MIX where
      * a match lands.  ray_alloc does NOT zero the data area
-     * (only the 32-byte header), so explicit init is required. */
+     * (only the header), so explicit init is required. */
     memset(seg_flags, RAY_SEL_NONE, (size_t)n_segs);
     /* seg_offsets is built by linear sweep below — initialize to a
      * sentinel that the sweep will overwrite. */
@@ -4186,7 +4272,7 @@ ray_t* ray_index_part_eq_rowsel(ray_t* col, int64_t key) {
     if (col->type != RAY_SYM && !hash_key_in_range(col->type, key))
         return rowsel_from_sorted_ids(col->len, NULL, 0);
 
-    ray_index_t* ix = ray_index_payload(col->index);
+    ray_index_t* ix = ray_index_payload(ray_vec_index(col));
     ray_t* keys = ix->u.part.keys;
     ray_t* starts = ix->u.part.starts;
     ray_t* lens = ix->u.part.lens;
@@ -4200,7 +4286,7 @@ ray_t* ray_index_part_eq_rowsel(ray_t* col, int64_t key) {
     const int64_t* ln = (const int64_t*)ray_data(lens);
     for (int64_t p = 0; p < nparts; p++) {
         int64_t pkey = keys->type == RAY_SYM
-            ? ray_read_sym(kb, p, RAY_SYM, keys->attrs)
+            ? ray_read_sym(kb, p, RAY_SYM, ray_sym_w(keys))
             : set_vec_read_i64(kb, keys->type, p);
         if (pkey != key) continue;
         /* A direct FILTER rowsel still feeds the generic table compactor.
@@ -4407,7 +4493,7 @@ ray_t* ray_index_in_rowsel(ray_t* col, ray_t* set_vec) {
     }
 
     if (kind == RAY_IDX_PART) {
-        ray_index_t* ix = ray_index_payload(col->index);
+        ray_index_t* ix = ray_index_payload(ray_vec_index(col));
         ray_t* keys = ix->u.part.keys;
         ray_t* starts = ix->u.part.starts;
         ray_t* lens = ix->u.part.lens;
@@ -4431,7 +4517,7 @@ ray_t* ray_index_in_rowsel(ray_t* col, ray_t* set_vec) {
         int64_t total = 0;
         for (int64_t p = 0; p < nparts; p++) {
             int64_t key = col_is_sym
-                ? ray_read_sym(kb, p, RAY_SYM, keys->attrs)
+                ? ray_read_sym(kb, p, RAY_SYM, ray_sym_w(keys))
                 : set_vec_read_i64(kb, keys->type, p);
             if (!sorted_i64_contains(set_scratch, set_len, key)) continue;
             spans[nspans].start = stv[p];
@@ -4456,7 +4542,7 @@ ray_t* ray_index_in_rowsel(ray_t* col, ray_t* set_vec) {
 
     int64_t total = 0;
     {
-        ray_index_t* ix = ray_index_payload(col->index);
+        ray_index_t* ix = ray_index_payload(ray_vec_index(col));
         if (!ix->u.hash.table || !ix->u.hash.gkeys ||
             !ix->u.hash.offs  || !ix->u.hash.rows) {
             scratch_free(gid_hdr);
@@ -4487,7 +4573,7 @@ ray_t* ray_index_in_rowsel(ray_t* col, ray_t* set_vec) {
         set_len = ngid;
     }
     ray_release(set_hdr);
-    return hash_in_rowsel_from_gids(ray_index_payload(col->index), n, gids, set_len, total, gid_hdr);
+    return hash_in_rowsel_from_gids(ray_index_payload(ray_vec_index(col)), n, gids, set_len, total, gid_hdr);
 }
 
 /* --------------------------------------------------------------------------
@@ -4636,7 +4722,7 @@ ray_t* ray_index_range_rowsel(ray_t* col, uint16_t cmp_op,
     bool col_is_float = (col->type == RAY_F32 || col->type == RAY_F64);
     if ((bool)is_float != col_is_float) return NULL;
 
-    ray_index_t* ix = ray_index_payload(col->index);
+    ray_index_t* ix = ray_index_payload(ray_vec_index(col));
     if (!ix->u.sort.perm) return NULL;
 
     int64_t n = col->len;
@@ -4707,9 +4793,14 @@ ray_t* ray_sorted_range_rowsel(ray_t* col, uint16_t cmp_op,
     if ((bool)is_float != col_is_float) return NULL;
 
     int64_t n = col->len;
+    int64_t lower = 0, upper = 0;
+    if (RAY_UNLIKELY(ray_is_delta(col))) {           /* the block bases, then one block's lanes */
+        lower = ray_delta_search(col, key_i, false);
+        upper = ray_delta_search(col, key_i, true);
+        goto bounds;
+    }
     const uint8_t* base = (const uint8_t*)ray_data(col);
     int8_t t = col->type;
-    int64_t lower = 0, upper = 0;
     if (!is_float) {
         int64_t hi = n;
         while (lower < hi) {
@@ -4740,6 +4831,7 @@ ray_t* ray_sorted_range_rowsel(ray_t* col, uint16_t cmp_op,
         }
     }
 
+bounds:;
     int64_t lo, hi;
     switch (cmp_op) {
     case OP_LT: lo = 0;     hi = lower; break;
@@ -4798,7 +4890,7 @@ bool ray_index_bloom_absent(ray_t* col, int64_t key) {
     default: kbits = (uint64_t)key;                         break;
     }
 
-    ray_index_t* ix    = ray_index_payload(col->index);
+    ray_index_t* ix    = ray_index_payload(ray_vec_index(col));
     uint64_t     mask  = ix->u.bloom.m_mask;
     uint32_t     k     = ix->u.bloom.k;
     const uint8_t* bbuf = (const uint8_t*)ray_data(ix->u.bloom.bits);
@@ -4852,7 +4944,7 @@ ray_t* ray_index_attach_sort(ray_t** vp) {
 
 ray_t* ray_index_sort_perm_fresh(ray_t* col) {
     if (!idx_fresh_nonull(col, RAY_IDX_SORT)) return NULL;
-    ray_index_t* ix = ray_index_payload(col->index);
+    ray_index_t* ix = ray_index_payload(ray_vec_index(col));
     return ix->u.sort.perm;
 }
 
@@ -4874,7 +4966,7 @@ ray_t* ray_index_distinct_ids(ray_t* col, int64_t* out_count) {
     *out_count = 0;
     if (!idx_fresh_nonull(col, RAY_IDX_SORT)) return NULL;
 
-    ray_index_t* ix  = ray_index_payload(col->index);
+    ray_index_t* ix  = ray_index_payload(ray_vec_index(col));
     ray_t*       perm = ix->u.sort.perm;
     int64_t      n    = perm->len;
     if (n == 0) {
@@ -4919,7 +5011,7 @@ ray_t* ray_index_distinct_ids(ray_t* col, int64_t* out_count) {
 static ray_index_t* guid_distinct_index(ray_t* col) {
     if (!col || RAY_IS_ERR(col) || col->type != RAY_GUID) return NULL;
     if (!idx_fresh_any(col, RAY_IDX_HASH)) return NULL;
-    ray_index_t* ix = ray_index_payload(col->index);
+    ray_index_t* ix = ray_index_payload(ray_vec_index(col));
     if (!ix->u.hash.offs || !ix->u.hash.rows ||
         ix->u.hash.offs->len != ix->u.hash.n_groups + 1) return NULL;
     return ix;
@@ -5019,26 +5111,26 @@ ray_t* ray_index_attach_bloom(ray_t** vp) {
  * -------------------------------------------------------------------------- */
 
 ray_t* ray_index_attach_part(ray_t** vp) {
+    if (vp && *vp && !RAY_IS_ERR(*vp) && ray_is_vec(*vp) && (ray_is_dict_any(*vp) || ray_is_runs(*vp)))
+        return attach_on_dict(vp, ray_index_attach_part);
     ray_t* v = prepare_attach_ex(vp, "part", false, true, false);
     if (RAY_IS_ERR(v)) return v;
     int64_t n = v->len;
 
     if (v->type != RAY_SYM && !vec_is_ascending(v))
         return ray_error("domain", "parted: column is not laid out as ascending value-blocks");
-    if (v->type == RAY_SYM && ray_vec_may_have_nulls(v)) {
-        for (int64_t i = 0; i < n; i++)
-            if (ray_vec_is_null(v, i))
-                return ray_error("domain", "parted: column contains nulls");
-    }
+    if (v->type == RAY_SYM && ray_vec_has_nulls(v))
+        return ray_error("domain", "parted: column contains nulls");
 
     const uint8_t* base = (const uint8_t*)ray_data(v);
     int es = numeric_elem_size(v->type);
+    const uint8_t sw = ray_sym_w(v);
 
     /* Row i starts a new value-block iff it differs from i-1. */
     #define PART_NEW_BLOCK(i) \
         ((v->type == RAY_SYM) \
-            ? (ray_read_sym(base, (i), RAY_SYM, v->attrs) != \
-               ray_read_sym(base, (i)-1, RAY_SYM, v->attrs)) \
+            ? (ray_read_sym(base, (i), RAY_SYM, sw) != \
+               ray_read_sym(base, (i)-1, RAY_SYM, sw)) \
             : (numeric_key_word(base, v->type, (i)) != \
                numeric_key_word(base, v->type, (i)-1)))
 
@@ -5083,7 +5175,7 @@ ray_t* ray_index_attach_part(ray_t** vp) {
         bool boundary = (i == n) || PART_NEW_BLOCK(i);
         if (boundary && n > 0) {
             if (v->type == RAY_SYM && seen) {
-                int64_t kv = ray_read_sym(base, run_start, RAY_SYM, v->attrs);
+                int64_t kv = ray_read_sym(base, run_start, RAY_SYM, sw);
                 uint64_t slot = mix64((uint64_t)kv) & seen_mask;
                 for (;;) {
                     if (seen[slot] == -1) { seen[slot] = kv; break; }
@@ -5098,8 +5190,8 @@ ray_t* ray_index_attach_part(ray_t** vp) {
             st[p] = run_start;
             ln[p] = i - run_start;
             if (v->type == RAY_SYM) {
-                int64_t kv = ray_read_sym(base, run_start, RAY_SYM, v->attrs);
-                write_col_i64(kb, p, kv, RAY_SYM, keys->attrs);
+                int64_t kv = ray_read_sym(base, run_start, RAY_SYM, sw);
+                write_col_i64(kb, p, kv, RAY_SYM, ray_sym_w(keys));
             } else {
                 memcpy(kb + (size_t)p*es, base + (size_t)run_start*es, (size_t)es);
             }
@@ -5127,60 +5219,32 @@ ray_t* ray_index_attach_part(ray_t** vp) {
 /* --------------------------------------------------------------------------
  * Detach (drop)
  *
- * Restore the parent's 16-byte aux union from the saved snapshot, then
- * release the index ray_t.  The release path of RAY_INDEX would otherwise
- * also try to release the saved-aux pointers, so we clear the saved
- * snapshot and saved_attrs first to neutralize that — ownership is moving
- * back to the parent.
+ * Drop the parent's sidecar reference; the sidecar releases the index when
+ * no other header copy shares it.  Nothing was displaced at attach, so
+ * nothing is restored.
  * -------------------------------------------------------------------------- */
 
 ray_t* ray_index_drop(ray_t** vp) {
     if (!vp || !*vp || RAY_IS_ERR(*vp)) return *vp;
     ray_t* v = *vp;
-    if (!(v->attrs & RAY_ATTR_HAS_INDEX)) return v;
+    if (!v->side) return v;
+    /* A Stored vector's sidecar may hold only its pinned decode, which
+     * stays: nothing to drop, and no plain copy. */
+    if (ray_is_stored(v) && !ray_vec_index(v)) return v;
 
     /* Detach mutates the parent in place; require sole ownership. */
     v = ray_cow(v);
     if (!v || RAY_IS_ERR(v)) { *vp = v; return v; }
     *vp = v;
 
-    /* After ray_cow, *vp may be a freshly copied block.  In ray_alloc_copy,
-     * the index pointer was retained by ray_retain_owned_refs (via the
-     * RAY_ATTR_HAS_INDEX branch we add in heap.c), so v->index here is
-     * still the live, owned index ray_t — EXCEPT for a table, whose key map
-     * ray_alloc_copy deliberately does not carry to the copy.  The copy has
-     * no index left to detach, which is the state this function exists to
-     * reach, so it is already done. */
-    if (!(v->attrs & RAY_ATTR_HAS_INDEX) || !v->index) return v;
-    ray_t* idx = v->index;
-    ray_index_t* ix = ray_index_payload(idx);
-
-    /* Shared-index case: another vec may share this RAY_INDEX block via
-     * ray_alloc_copy (rc>1).  Don't clobber the snapshot in that case —
-     * the other holder still reads it.  See vec_drop_index_inplace for
-     * the same pattern. */
-    /* A mapped index (mmod 1) rides the column file's mapping: copies of
-     * the column borrow it without a reference, and the mapping's owner
-     * unmaps it.  Dropping it from a vector only detaches it — the
-     * snapshot stays for the other holders and nothing is released. */
-    bool mapped = idx->mmod == 1;
-    bool shared = mapped || ray_atomic_load(&idx->rc) > 1;
-    if (shared) {
-        ray_index_retain_saved(ix);
-    }
-    memcpy(v->aux, ix->saved_aux, 16);
-    if (!shared) {
-        memset(ix->saved_aux, 0, 16);
-        ix->saved_attrs = 0;
-    }
-
-    /* Restore parent attrs.  HAS_NULLS was preserved through the
-     * attachment so it needs no restoration. */
-    v->attrs &= (uint8_t)~RAY_ATTR_HAS_INDEX;
-
-    /* Release the index.  Per-kind children are released by the RAY_INDEX
-     * branch of ray_release_owned_refs (added in heap.c). */
-    if (!mapped) ray_release(idx);
+    /* After ray_cow, *vp may be a freshly copied block sharing the sidecar
+     * (ray_retain_owned_refs took a reference) — or, for a table, carrying
+     * none: ray_alloc_copy does not carry a table's key map to the copy.
+     * Dropping this vector's reference leaves any other holder's sidecar,
+     * and the index in it, untouched.  A mapped index (mmod 1) rides the
+     * column file's mapping and is never released by the sidecar.
+     * HAS_NULLS was preserved through the attachment. */
+    ray_vec_side_drop(v);
     return v;
 }
 
@@ -5257,7 +5321,7 @@ static ray_t* dict_append_sym_obj(ray_t** keys, ray_t** vals, const char* k, ray
 
 ray_t* ray_index_info(ray_t* v) {
     if (!ray_index_has(v)) return RAY_NULL_OBJ;
-    ray_index_t* ix = ray_index_payload(v->index);
+    ray_index_t* ix = ray_index_payload(ray_vec_index(v));
 
     ray_t* keys = ray_sym_vec_new(RAY_SYM_W64, 8);
     if (RAY_IS_ERR(keys)) return keys;
@@ -5508,7 +5572,7 @@ static ray_t* attr_set_unique(ray_t* v) {
         return ray_error("type", "unique: attribute applies to vectors only");
     if (numeric_elem_size(v->type) == 0 && v->type != RAY_SYM && v->type != RAY_STR)
         return ray_error("nyi", "unique: only numeric/sym/str vectors supported (type %d)", (int)v->type);
-    if (v->attrs & RAY_ATTR_SLICE)
+    if (ray_is_view(v))
         return ray_error("type", "unique: cannot attribute a slice; materialize first");
     if (!vec_all_distinct(v))
         return ray_error("domain", "unique: column contains duplicate values");
@@ -5517,15 +5581,16 @@ static ray_t* attr_set_unique(ray_t* v) {
     ray_t* w = ray_cow(v);
     if (!w || RAY_IS_ERR(w)) return w ? w : ray_error("oom", NULL);
 
-    if (w->attrs & RAY_ATTR_HAS_INDEX) {
-        /* Post-cow w->index is SHARED with the original (ray_cow retains the
-         * block, it does not deep-copy it).  Clone it before mutating markers
-         * so the original's block is untouched.  Then the clone is sole-owned. */
-        ray_t* nb = clone_index_block(w->index);
+    ray_t* wix = ray_vec_index(w);
+    if (wix) {
+        /* Post-cow the index is SHARED with the original (ray_cow shares the
+         * sidecar, it does not deep-copy it).  Clone it before mutating
+         * markers so the original's block is untouched; ray_vec_index_set
+         * gives w a sidecar of its own when the old one is shared. */
+        ray_t* nb = clone_index_block(wix);
         if (!nb || RAY_IS_ERR(nb)) { ray_release(w); return nb ? nb : ray_error("oom", NULL); }
-        ray_release(w->index);
-        w->index = nb;
         ray_index_payload(nb)->markers |= RAY_MARK_UNIQUE;
+        if (!ray_vec_index_set(w, nb)) { ray_release(nb); ray_release(w); return ray_error("oom", NULL); }
         return w;
     }
     /* No backing index: attach a marker-only block (kind NONE). */
@@ -5543,7 +5608,7 @@ static ray_t* attr_set_unique(ray_t* v) {
 static int64_t index_order_sym(ray_t* v) {
     if (!v || RAY_IS_ERR(v) || !ray_index_has(v))
         return -1;
-    ray_index_t* ix = ray_index_payload(v->index);
+    ray_index_t* ix = ray_index_payload(ray_vec_index(v));
     if (!ix || ix->built_for_len != v->len)
         return -1;
     if (ix->kind == RAY_IDX_HASH)
@@ -5556,7 +5621,7 @@ static int64_t index_order_sym(ray_t* v) {
 static void index_set_order_sym(ray_t* v, int64_t order_sym) {
     if (!v || RAY_IS_ERR(v) || order_sym < 0 || !ray_index_has(v))
         return;
-    ray_index_t* ix = ray_index_payload(v->index);
+    ray_index_t* ix = ray_index_payload(ray_vec_index(v));
     if (!ix || ix->built_for_len != v->len)
         return;
     if (ix->kind == RAY_IDX_HASH)
@@ -5568,12 +5633,12 @@ static void index_set_order_sym(ray_t* v, int64_t order_sym) {
 static ray_t* attach_backing_index_carry_markers(ray_t* v, ray_t* (*fn)(ray_t**)) {
     /* The rebuilt table keeps its own home rule, and holds every row. */
     uint8_t carry = (v && !RAY_IS_ERR(v) && ray_index_has(v))
-                    ? (uint8_t)(ray_index_payload(v->index)->markers &
+                    ? (uint8_t)(ray_index_payload(ray_vec_index(v))->markers &
                                 ~(RAY_MARK_HASH_HIGH | RAY_MARK_HASH_DELTA)) : 0;
     int64_t order_sym = index_order_sym(v);
     ray_t* w = attach_via(v, fn);
-    if (w && !RAY_IS_ERR(w) && carry && (w->attrs & RAY_ATTR_HAS_INDEX))
-        ray_index_payload(w->index)->markers |= carry;
+    if (w && !RAY_IS_ERR(w) && carry && ray_vec_index(w))
+        ray_index_payload(ray_vec_index(w))->markers |= carry;
     index_set_order_sym(w, order_sym);
     return w;
 }
@@ -5595,14 +5660,14 @@ static ray_t* attr_set_parted(ray_t* v) {
  * without decoding the column (a parted one is streamed and records none). */
 static int64_t slot_order_sym(ray_t* slot) {
     if (!slot || RAY_IS_ERR(slot)) return -1;
-    if (slot->type != RAY_ENCCOL) return ray_is_vec(slot) ? index_order_sym(slot) : -1;
+    if (!ray_is_stored(slot)) return ray_is_vec(slot) ? index_order_sym(slot) : -1;
     if (ray_enccol_is_parted(slot)) return -1;
     ray_enccol_t* e = ray_enccol_of(slot);
     if (!e || (e->hdr.index_kind != RAY_IDX_HASH && e->hdr.index_kind != RAY_IDX_PART))
         return -1;
     ray_enc_idx_view_t iv;
     ray_enc_index_view(e->base + e->hdr.index_off, e->hdr.end_off - e->hdr.index_off,
-                       e->hdr.index_kind, e->type, e->attrs, e->len, &iv);
+                       e->hdr.index_kind, e->type, e->sym_w, e->len, &iv);
     if (!iv.order_name || iv.order_len == 0) return -1;
     return ray_sym_intern(iv.order_name, iv.order_len);
 }
@@ -5667,7 +5732,7 @@ void ray_table_carry_order_notes(ray_t* out, ray_t* src) {
  * as attach_backing_index_carry_markers carries them).  Owned result. */
 static ray_t* col_without_order(ray_t* col) {
     if (index_order_sym(col) == -1) { ray_retain(col); return col; }
-    ray_index_t* sx = ray_index_payload(col->index);
+    ray_index_t* sx = ray_index_payload(ray_vec_index(col));
     ray_idx_kind_t kind = (ray_idx_kind_t)sx->kind;
     uint8_t carry = (uint8_t)(sx->markers &
                     ~(RAY_MARK_HASH_HIGH | RAY_MARK_HASH_DELTA | RAY_MARK_MMAP));
@@ -5680,8 +5745,8 @@ static ray_t* col_without_order(ray_t* col) {
     /* a rebuild that fails leaves the copy without an index: the save
      * keeps the values, and a reload answers by scanning */
     if (r && RAY_IS_ERR(r)) ray_error_free(r);
-    if (carry && (w->attrs & RAY_ATTR_HAS_INDEX))
-        ray_index_payload(w->index)->markers |= carry;
+    if (carry && ray_vec_index(w))
+        ray_index_payload(ray_vec_index(w))->markers |= carry;
     return w;
 }
 
@@ -5702,7 +5767,7 @@ ray_t* ray_table_without_order_notes(ray_t* tbl) {
             ray_retain(col);
         } else {
             /* an encoded one is decoded: its index is rebuilt in memory */
-            ray_t* plain = slot->type == RAY_ENCCOL ? ray_enccol_materialize(slot) : slot;
+            ray_t* plain = ray_is_stored(slot) ? ray_enccol_materialize(slot) : slot;
             if (!plain || RAY_IS_ERR(plain)) {
                 ray_release(out);
                 return plain ? plain : ray_error("oom", NULL);
@@ -5745,7 +5810,7 @@ ray_t* ray_attr_get_fn(ray_t* v) {
     if (ray_attr_is_sorted(v))
         out[syms->len++] = ray_sym_intern_runtime("sorted", 6);
     if (ray_index_has(v)) {
-        ray_index_t* ix = ray_index_payload(v->index);
+        ray_index_t* ix = ray_index_payload(ray_vec_index(v));
         if (ix->markers & RAY_MARK_UNIQUE)
             out[syms->len++] = ray_sym_intern_runtime("unique", 6);
         /* a hash holds every row of each key, a delta's rows included */
@@ -5762,7 +5827,7 @@ ray_t* ray_attr_drop_fn(ray_t* v) {
     if (!v || RAY_IS_ERR(v)) return v;
     ray_t* w = v;
     ray_retain(w);
-    if (w->attrs & RAY_ATTR_HAS_INDEX) {
+    if (w->side) {
         ray_t* r = ray_index_drop(&w);
         if (RAY_IS_ERR(r)) { ray_release(w); return r; }
     }
@@ -5861,7 +5926,7 @@ int64_t ray_index_sym_slices(ray_t* col, ray_t* keys,
      * copied into the slices block after the slice array (one block, freed
      * by the caller as before).  First pass: the room that takes. */
     int64_t extra = 0;
-    if (kind == RAY_IDX_HASH && ray_index_hash_delta(ray_index_payload(col->index))) {
+    if (kind == RAY_IDX_HASH && ray_index_hash_delta(ray_index_payload(ray_vec_index(col)))) {
         for (int64_t i = 0; i < nd; i++) {
             int64_t gid = -1;
             ray_index_t* ix = hash_probe_setup(col, doms[i], &gid);
@@ -5897,7 +5962,7 @@ int64_t ray_index_sym_slices(ray_t* col, ray_t* keys,
             sl[k].first = 0; sl[k].n = n; k++;
         }
     } else {
-        ray_index_t* ix = ray_index_payload(col->index);
+        ray_index_t* ix = ray_index_payload(ray_vec_index(col));
         ray_t* pkeys = ix->u.part.keys;
         ray_t* starts = ix->u.part.starts;
         ray_t* lens = ix->u.part.lens;
@@ -5911,7 +5976,7 @@ int64_t ray_index_sym_slices(ray_t* col, ray_t* keys,
         const int64_t* pl = (const int64_t*)ray_data(lens);
         for (int64_t i = 0; i < nd; i++) {
             for (int64_t p = 0; p < np; p++) {
-                int64_t pdom = ray_read_sym(pk, p, RAY_SYM, pkeys->attrs);
+                int64_t pdom = ray_read_sym(pk, p, RAY_SYM, ray_sym_w(pkeys));
                 if (pdom != doms[i]) continue;
                 if (pl[p] > 0) {
                     sl[k].dom = doms[i]; sl[k].rows = (ray_idx_rows_t){ NULL, false };
@@ -6068,7 +6133,7 @@ int ray_index_find_vec(ray_t* col, ray_t* nd, int64_t* out, bool* any_miss) {
         for (int64_t i = 0; i < m; i++) {
             int64_t id;
             if (same_dom) {
-                id = ray_read_sym(nb, i, RAY_SYM, nd->attrs);
+                id = ray_read_sym(nb, i, RAY_SYM, ray_sym_w(nd));
             } else {
                 ray_t* s = ray_sym_vec_cell(nd, i);
                 id = s ? ray_sym_vec_lookup(col, ray_str_ptr(s), ray_str_len(s)) : -1;
@@ -6242,14 +6307,14 @@ static void hx_key_words(ray_t* v, int64_t r0, int64_t r1, uint64_t* kw, int8_t*
     int64_t n = r1 - r0;
     if (t == RAY_SYM) {
         /* one loop per id width (ray_read_sym switches per call) */
-        switch (v->attrs & RAY_SYM_W_MASK) {
+        switch (ray_sym_w(v)) {
 #define HXK_SYM(T) for (int64_t i = 0; i < n; i++) { kw[i] = (uint64_t)((const T*)base)[r0 + i]; nul[i] = kw[i] == 0; }
         case RAY_SYM_W8:  HXK_SYM(uint8_t);  break;
         case RAY_SYM_W16: HXK_SYM(uint16_t); break;
         case RAY_SYM_W32: HXK_SYM(uint32_t); break;
         default:
             for (int64_t i = 0; i < n; i++) {
-                kw[i] = (uint64_t)ray_read_sym(base, r0 + i, RAY_SYM, v->attrs);
+                kw[i] = (uint64_t)ray_read_sym(base, r0 + i, RAY_SYM, ray_sym_w(v));
                 nul[i] = kw[i] == 0;
             }
             break;
@@ -6259,7 +6324,7 @@ static void hx_key_words(ray_t* v, int64_t r0, int64_t r1, uint64_t* kw, int8_t*
     }
     if (t == RAY_STR || t == RAY_GUID) {
         for (int64_t i = 0; i < n; i++) {
-            nul[i] = t == RAY_STR && ray_raw_is_null(t, v->attrs, base, r0 + i);
+            nul[i] = t == RAY_STR && ray_raw_is_null(t, ray_sym_w(v), base, r0 + i);
             kw[i] = nul[i] ? 0 : hash_row_key_word(v, base, r0 + i);
         }
         return;
@@ -6267,7 +6332,7 @@ static void hx_key_words(ray_t* v, int64_t r0, int64_t r1, uint64_t* kw, int8_t*
     if (t == RAY_F32 || t == RAY_F64) {      /* NaN / -0 rules: numeric_key_word */
         for (int64_t i = 0; i < n; i++) {
             kw[i] = numeric_key_word(base, t, r0 + i);
-            nul[i] = ray_raw_is_null(t, v->attrs, base, r0 + i) ? -1 : 0;
+            nul[i] = ray_raw_is_null(t, ray_sym_w(v), base, r0 + i) ? -1 : 0;
         }
         return;
     }
@@ -6487,41 +6552,45 @@ static bool hash_extend(ray_index_t* ix, ray_t* v, int64_t n0, int64_t n1) {
 }
 
 ray_t* ray_index_append_take(ray_t* v) {
-    if (!v || RAY_IS_ERR(v) || !ray_is_vec(v) || (v->attrs & RAY_ATTR_SLICE)) return NULL;
+    if (!v || RAY_IS_ERR(v) || !ray_is_vec(v) || ray_is_view(v)) return NULL;
     if (v->type == RAY_STR) return NULL;          /* its appends go through ray_str_vec_append */
     if (!idx_fresh_any(v, RAY_IDX_HASH)) return NULL;
-    ray_t* idx = v->index;
+    ray_t* idx = ray_vec_index(v);
     ray_index_t* ix = ray_index_payload(idx);
     if (!ix->u.hash.table || !ix->u.hash.gkeys || !ix->u.hash.offs || !ix->u.hash.rows) return NULL;
     /* A mapped index rides the column file's mapping and holds no reference
-     * of v's; a shared one is another holder's too.  Either is copied. */
+     * of v's; a shared one (the index, or the sidecar holding it: another
+     * header copy reads it) is another holder's too.  Either is copied. */
     bool mapped = idx->mmod == 1;
     bool own = !mapped && !(ix->markers & RAY_MARK_MMAP) &&
+               ray_atomic_load(&v->side->rc) == 1 &&
                ray_atomic_load(&idx->rc) == 1 &&
                hx_sole(ix->u.hash.table) && hx_sole(ix->u.hash.gkeys) &&
                hx_sole(ix->u.hash.offs) && hx_sole(ix->u.hash.rows) &&
                (!ray_index_hash_delta(ix) || hx_sole(ray_index_hash_delta(ix)));
     ray_t* keep = own ? idx : hash_index_copy(ix);
     if (!keep) return NULL;
-    /* Detach as vec_drop_index_inplace does: the saved aux holds no owned
-     * reference.  v's reference to its index moves to `keep` when it is
-     * that index; a shared one is released, a mapped one held none. */
-    memcpy(v->aux, ix->saved_aux, 16);
-    v->attrs &= (uint8_t)~RAY_ATTR_HAS_INDEX;
-    if (!own && !mapped) ray_release(idx);
+    /* Detach: v's sidecar reference goes (the index and any pinned decode
+     * describe the rows before the append).  When `keep` is that index it
+     * takes a reference of its own first, so the sidecar's release leaves
+     * it alive; a shared index stays its other holders', a mapped one is
+     * never released by the sidecar. */
+    if (own) ray_retain(idx);
+    ray_vec_side_drop(v);
     return keep;
 }
 
 void ray_index_append_extend(ray_t* v, ray_t* idx, int64_t n0) {
     if (!idx) return;
     if (!v || RAY_IS_ERR(v) || !ray_is_vec(v) ||
-        (v->attrs & (RAY_ATTR_SLICE | RAY_ATTR_HAS_INDEX)) ||
+        ray_is_view(v) || ray_vec_index(v) ||
         ray_index_payload(idx)->parent_type != v->type ||
         !hash_extend(ray_index_payload(idx), v, n0, v->len)) {
         ray_release(idx);
         return;
     }
-    attach_finalize(v, idx);
+    ray_t* r = attach_finalize(v, idx);
+    if (RAY_IS_ERR(r)) ray_error_free(r);   /* oom: v stays unindexed */
 }
 
 /* Carry `src`'s hash index onto `dst`, a fresh vector holding src's rows
@@ -6531,12 +6600,12 @@ void ray_index_append_extend(ray_t* v, ray_t* idx, int64_t n0) {
 void ray_index_carry_append(ray_t* src, ray_t* dst) {
     if (!src || RAY_IS_ERR(src) || !dst || RAY_IS_ERR(dst)) return;
     if (!ray_is_vec(dst) || dst->type != src->type || dst->len < src->len) return;
-    if (dst->attrs & (RAY_ATTR_SLICE | RAY_ATTR_HAS_INDEX)) return;
+    if (ray_is_view(dst) || ray_vec_index(dst)) return;
     if (!idx_find_fresh(src)) return;
     int8_t t = src->type;
     if (t == RAY_F32 || t == RAY_F64) return;
     if (t == RAY_SYM && ray_sym_vec_domain(src) != ray_sym_vec_domain(dst)) return;
-    ray_index_t* sx = ray_index_payload(src->index);
+    ray_index_t* sx = ray_index_payload(ray_vec_index(src));
     if (!sx->u.hash.table || !sx->u.hash.gkeys || !sx->u.hash.offs || !sx->u.hash.rows) return;
     ray_t* idx = hash_index_copy(sx);
     if (!idx) return;
@@ -6544,7 +6613,8 @@ void ray_index_carry_append(ray_t* src, ray_t* dst) {
         ray_release(idx);
         return;
     }
-    attach_finalize(dst, idx);
+    ray_t* r = attach_finalize(dst, idx);
+    if (RAY_IS_ERR(r)) ray_error_free(r);   /* oom: dst stays unindexed */
 }
 
 /* ---- Lazy in-memory HASH (index policy) ----------------------------------
@@ -6557,10 +6627,10 @@ void ray_index_carry_append(ray_t* src, ray_t* dst) {
  * chunks, or false (no such zone, or every chunk empty).  *nc_eff: the
  * non-empty chunks. */
 static bool chunk_zone_extrema(const ray_t* col, int64_t* gmin, int64_t* gmax, uint32_t* nc_eff) {
-    if (!col || RAY_IS_ERR(col) || !ray_is_vec(col) || (col->attrs & RAY_ATTR_SLICE)) return false;
+    if (!col || RAY_IS_ERR(col) || !ray_is_vec(col) || ray_is_view(col)) return false;
     if (numeric_elem_size(col->type) == 0 || col->type == RAY_F32 || col->type == RAY_F64) return false;
     if (ray_index_kind(col) != RAY_IDX_CHUNK_ZONE) return false;
-    const ray_index_t* ix = ray_index_payload(col->index);
+    const ray_index_t* ix = ray_index_payload(ray_vec_index(col));
     if (ix->built_for_len != col->len || ix->u.chunk_zone.is_f64) return false;
     uint32_t nc = ix->u.chunk_zone.n_chunks;
     if (nc == 0 || !ix->u.chunk_zone.mins || !ix->u.chunk_zone.maxs) return false;
@@ -6582,9 +6652,9 @@ static bool chunk_zone_extrema(const ray_t* col, int64_t* gmin, int64_t* gmax, u
 
 bool ray_idx_int_bounds(ray_t* col, int64_t* lo, int64_t* hi) {
     if (chunk_zone_extrema(col, lo, hi, NULL)) return true;
-    if (!idx_fresh(col, RAY_IDX_ZONE) || (col->attrs & RAY_ATTR_SLICE)) return false;
+    if (!idx_fresh(col, RAY_IDX_ZONE) || ray_is_view(col)) return false;
     if (numeric_elem_size(col->type) == 0 || col->type == RAY_F32 || col->type == RAY_F64) return false;
-    const ray_index_t* ix = ray_index_payload(col->index);
+    const ray_index_t* ix = ray_index_payload(ray_vec_index(col));
     if (ix->u.zone.n_nulls >= col->len) return false;   /* no value: min = max = 0 */
     *lo = ix->u.zone.min_i; *hi = ix->u.zone.max_i;
     return true;
@@ -6612,7 +6682,7 @@ bool ray_idx_lazy_hash_wanted(const ray_t* col) {
     int64_t gmin, gmax;
     uint32_t n_eff = 0;
     if (!chunk_zone_extrema(col, &gmin, &gmax, &n_eff)) return false;
-    const ray_index_t* ix = ray_index_payload(col->index);
+    const ray_index_t* ix = ray_index_payload(ray_vec_index(col));
     uint32_t nc = ix->u.chunk_zone.n_chunks;
     if (nc < 4 || n_eff < 4) return false;
     const int64_t* mins = (const int64_t*)ray_data(ix->u.chunk_zone.mins);
@@ -6742,7 +6812,7 @@ static const ray_t* lazy_enc_decoded(const ray_enccol_t* e) {
     if (atomic_load_explicit(&e->once.state, memory_order_acquire) != RAY_ENC_ONCE_DONE) return NULL;
     return e->decoded;
 }
-/* The entry for col (a plain vector or a RAY_ENCCOL header): keyed by col,
+/* The entry for col (a plain vector or a Stored header): keyed by col,
  * a memo of col's encoded payload, or (an encoded header whose column is
  * published) keyed by its materialization; a plain col also meets the memo
  * of the payload it materializes.  So a column's probes meet one entry
@@ -6750,7 +6820,7 @@ static const ray_t* lazy_enc_decoded(const ray_enccol_t* e) {
 static int lazy_find(const ray_t* col) {
     const ray_enccol_t* ce = NULL;
     const ray_t* cdec = NULL;
-    if (col->type == RAY_ENCCOL) {
+    if (ray_is_stored(col)) {
         ce = ray_enccol_of((ray_t*)col);
         if (ce) cdec = lazy_enc_decoded(ce);
     }
@@ -6789,12 +6859,13 @@ static int lazy_slot(lazy_drop_t* d) {
 }
 
 /* The key's rows, element type, shape test and plain column.  A
- * generation-2 key (its RAY_ENCCOL) answers the first three from its header
- * and directory; lazy_plain materializes it, and runs only when a build fires. */
-static int64_t lazy_len(const ray_t* key)  { return key->type == RAY_ENCCOL ? ray_enccol_of((ray_t*)key)->len : key->len; }
-static int8_t  lazy_type(const ray_t* key) { return key->type == RAY_ENCCOL ? ray_enccol_of((ray_t*)key)->type : key->type; }
-static bool    lazy_wanted(ray_t* key)     { return key->type == RAY_ENCCOL ? ray_enc_lazy_hash_wanted(key) : ray_idx_lazy_hash_wanted(key); }
-static ray_t*  lazy_plain(ray_t* key)      { return key->type == RAY_ENCCOL ? ray_enccol_materialize(key) : key; }
+ * generation-2 key (a single-file Stored vector) answers the first three
+ * from its header and directory; lazy_plain materializes it, and runs only
+ * when a build fires. */
+static int64_t lazy_len(const ray_t* key)  { return key->len; }
+static int8_t  lazy_type(const ray_t* key) { return key->type; }
+static bool    lazy_wanted(ray_t* key)     { return ray_is_stored(key) ? ray_enc_lazy_hash_wanted(key) : ray_idx_lazy_hash_wanted(key); }
+static ray_t*  lazy_plain(ray_t* key)      { return ray_is_stored(key) ? ray_enccol_materialize(key) : key; }
 
 /* Record col without an index: pending (this probe's scan counted as its
  * first work) or declined.  An entry another probe made meanwhile stands. */
@@ -6806,7 +6877,7 @@ static void lazy_memo(ray_t* col, bool declined) {
         if (declined && !g_lazy[i].hcol) g_lazy[i].declined = true;
     } else {
         int s = lazy_slot(&d);
-        bool enc = col->type == RAY_ENCCOL;            /* a payload memo, unreferenced */
+        bool enc = ray_is_stored(col);            /* a payload memo, unreferenced */
         if (!enc) ray_retain(col);
         g_lazy[s] = (lazy_ent_t){ .key = col, .col = enc ? NULL : col,
                                   .enc = enc ? ray_enccol_of(col) : NULL,
@@ -6840,7 +6911,7 @@ int64_t ray_idx_lazy_work(const ray_t* col) {
 static const void* lazy_use_key(const ray_t* col) {
     lazy_lock();
     int i = col ? lazy_find(col) : -1;
-    const void* k = i >= 0 && g_lazy[i].hcol ? (const void*)g_lazy[i].hcol->index : NULL;
+    const void* k = i >= 0 && g_lazy[i].hcol ? (const void*)ray_vec_index(g_lazy[i].hcol) : NULL;
     lazy_unlock();
     return k;
 }
@@ -6940,7 +7011,7 @@ ray_t* ray_idx_lazy_hash(ray_t* col, ray_t** out) {
 
 ray_t* ray_idx_lazy_hash_enc(ray_t* encv, ray_t** out) {
     *out = NULL;
-    if (!encv || RAY_IS_ERR(encv) || encv->type != RAY_ENCCOL) return NULL;
+    if (!encv || RAY_IS_ERR(encv) || !ray_is_stored(encv)) return NULL;
     ray_enccol_t* e = ray_enccol_of(encv);
     if (!e || e->kind != RAY_ENCCOL_SINGLE) return NULL;
     return lazy_hash_keyed(encv, out);

@@ -69,8 +69,8 @@ typedef ray_t* (*ray_vary_fn)(ray_t**, int64_t);
 
 /* DAG opcode stored in aux[0..1] for binary builtins with DAG-exec paths.
  * Eliminates dispatch table lookups in atomic_map_binary — just read the opcode. */
-#define RAY_FN_OPCODE(fn)        (*(uint16_t*)(fn)->aux)
-#define RAY_FN_SET_OPCODE(fn,op) (*(uint16_t*)(fn)->aux = (uint16_t)(op))
+#define RAY_FN_OPCODE(fn)        (*(uint16_t*)(fn)->b16)
+#define RAY_FN_SET_OPCODE(fn,op) (*(uint16_t*)(fn)->b16 = (uint16_t)(op))
 
 /* ===== VM Bytecode Opcodes ===== */
 
@@ -274,8 +274,10 @@ void ray_compile(ray_t* lambda);
  * bindings its code depends on (see compile.c). */
 bool ray_compile_definition(ray_t* lambda, ray_t** deps);
 /* The most bytes a literal's text may hold for the template table to keep
- * it (eval.c), and where the compiler's weight count may stop. */
-#define RAY_CLOSURE_TMPL_MAX_BYTES ((int64_t)64 * 1024)
+ * it (eval.c), and where the compiler's weight count may stop.  Counted in
+ * block bytes, so it scales with the 64-byte header (96 KB keeps the node
+ * capacity the 32-byte header had at 64 KB). */
+#define RAY_CLOSURE_TMPL_MAX_BYTES ((int64_t)96 * 1024)
 /* The capture names a closure's body can reach (its dict keys the body
  * mentions; all of them under eval/resolve), as a SYM vector or NULL. */
 ray_t* ray_closure_capture_names(ray_t* lambda);

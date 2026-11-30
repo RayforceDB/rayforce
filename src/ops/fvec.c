@@ -76,7 +76,7 @@ ray_t* ray_ftable_materialize(ray_ftable_t* ft) {
             col->len = fv->cardinality;
             void* val = ray_vec_get(fv->vec, fv->cur_idx);
             if (!val) { int64_t idx = fv->cur_idx; ray_release(col); ray_release(tbl); return ray_error("range", "fvec materialize: flat value index out of range, got %lld", (long long)idx); }
-            uint8_t esz = ray_sym_elem_size(fv->vec->type, fv->vec->attrs);
+            uint8_t esz = ray_sym_elem_size(fv->vec->type, ray_sym_w(fv->vec));
             char* dst = (char*)ray_data(col);
             for (int64_t r = 0; r < fv->cardinality; r++)
                 memcpy(dst + r * esz, val, esz);

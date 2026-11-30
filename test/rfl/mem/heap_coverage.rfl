@@ -185,7 +185,7 @@ FV1 -- [1.5 2.5 3.5]
 
 ;; SLICE attribute: dict range-take returns a slice over keys/vals
 ;; (collection.c:1258 → ray_vec_slice).  Drives heap.c:534-538,
-;; 639-643, 726-731 (RAY_ATTR_SLICE retain/release/detach).
+;; 639-643, 726-731 (a View encoding (enc = RAY_VENC_VIEW) retain/release/detach).
 (set DSRC (dict ['a 'b 'c 'd 'e 'f 'g 'h] [10 20 30 40 50 60 70 80]))
 (set DSL (take DSRC [2 4]))
 (count DSL) -- 4

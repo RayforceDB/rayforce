@@ -32,7 +32,7 @@
 static inline size_t ray_cell_growth_limit(void) {
     size_t limit = SIZE_MAX;
     if ((uint64_t)limit > (uint64_t)INT64_MAX) limit = (size_t)INT64_MAX;
-    return (limit & ~(size_t)4095) - RAY_DIRECT_HDR - 32;
+    return (limit & ~(size_t)4095) - RAY_DIRECT_HDR - RAY_HDR_SIZE;
 }
 
 /* Check actual growth requests; no signed sum or byte product may wrap.

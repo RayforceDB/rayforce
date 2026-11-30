@@ -18,10 +18,13 @@
 #include "table/sym.h"    /* ray_read_sym */
 #include "store/col.h"    /* ray_col_cold — sampled-row read-ahead */
 #include "core/pool.h"     /* ray_pool_want — a column asked for whole */
+#include "core/block.h"    /* ray_block_size — an encoded column's file bytes */
 #include "core/platform.h" /* ray_cache_llc_bytes — replicated slab bound */
 #include "store/enc.h"      /* RAY_ENC_CHUNK: directory statistics per chunk */
 #include "store/enccol.h"   /* ray_enc_chunk_stat_t */
 #include "store/enceval.h"  /* ray_enc_runs: COUNT groups on key runs */
+#include "vec/bits.h"         /* Bits keys: a run-owned byte copy */
+#include "vec/fill.h"         /* Range / Const / Packed keys: a run-owned plain copy */
 #include <stdlib.h>
 #include <math.h>
 #include <string.h>
@@ -366,7 +369,7 @@ typedef struct {
     const void* const*    plain;     /* [n_src] row-0 pointers; NULL for staged sources and COUNT */
     const uint8_t*        esz;       /* [n_src] element widths (keys: the column's SYM width) */
     const int8_t*         key_types; /* [n_keys] */
-    const uint8_t*        key_attrs; /* [n_keys] the plain columns' (stand-ins') attrs */
+    const uint8_t*        key_sym_w; /* [n_keys] the plain columns' (stand-ins') attrs */
     uint32_t              n_src, n_keys, n_aggs;
     ray_scan_fail_t*      fail;
     bool                  staged;    /* some source is staged */
@@ -377,21 +380,21 @@ typedef struct {
  * at the piece's first row and carries the pieces' SYM widths. */
 typedef struct {
     const void* const* key_data;    /* [n_keys] */
-    const uint8_t*     key_attrs;   /* [n_keys] SYM widths of key_data */
+    const uint8_t*     key_sym_w;   /* [n_keys] SYM widths of key_data */
     const void* const* val_data;    /* [n_aggs]; NULL: no input (COUNT) */
     const void* const* val2_data;   /* [n_aggs] y-sides of binary aggregates */
     int64_t            base;
 } agg_view_t;
 
 static inline agg_view_t agg_view_whole(const agg_rr_t* rr) {
-    return (agg_view_t){ .key_data = rr->plain, .key_attrs = rr->key_attrs,
+    return (agg_view_t){ .key_data = rr->plain, .key_sym_w = rr->key_sym_w,
                          .val_data = rr->plain + rr->n_keys,
                          .val2_data = rr->plain + rr->n_keys + rr->n_aggs, .base = 0 };
 }
 
 /* Key k of view v at absolute row r. */
 static inline int64_t agg_vkey(const agg_view_t* v, const int8_t* key_types, uint32_t k, int64_t r) {
-    return agg_read_key_i64_raw(key_types[k], v->key_attrs[k], v->key_data[k], r - v->base);
+    return agg_read_key_i64_raw(key_types[k], v->key_sym_w[k], v->key_data[k], r - v->base);
 }
 
 /* A body over rows [start, end) (or over indices [start, end) of an index
@@ -405,9 +408,9 @@ static void agg_view_set(const agg_rr_t* rr, int64_t b, const void** ptr, uint8_
     for (uint32_t i = 0; i < rr->n_src; i++)
         if (!rr->srcs[i]) ptr[i] = rr->plain[i] ? (const char*)rr->plain[i] + (size_t)b * rr->esz[i] : NULL;
     for (uint32_t k = 0; k < rr->n_keys; k++)
-        if (!rr->srcs[k] || rr->key_types[k] != RAY_SYM) kat[k] = rr->key_attrs[k];
+        if (!rr->srcs[k] || rr->key_types[k] != RAY_SYM) kat[k] = rr->key_sym_w[k];
     v->key_data = ptr;
-    v->key_attrs = kat;
+    v->key_sym_w = kat;
     v->val_data = ptr + rr->n_keys;
     v->val2_data = ptr + rr->n_keys + rr->n_aggs;
     v->base = b;
@@ -428,7 +431,7 @@ static void agg_piece(void* ctx, uint32_t wid, int64_t b, int64_t e, const ray_c
     for (uint32_t i = 0; i < rr->n_src; i++)
         if (rr->srcs[i]) ptr[i] = p[i].data;
     for (uint32_t k = 0; k < rr->n_keys; k++)
-        if (rr->srcs[k]) kat[k] = p[k].attrs;
+        if (rr->srcs[k]) kat[k] = p[k].sym_w;
     agg_view_t v;
     agg_view_set(rr, b, ptr, kat, &v);
     pc->body(pc->ctx, &v, wid, b, e);
@@ -566,7 +569,7 @@ static ray_t* agg_idx_walk(const agg_rr_t* rr, agg_curs_t* cs, const int64_t* id
                         int pr = agg_src_points(rr->srcs[s], idx + i, j - i, x, &err);
                         if (pr < 0) return err;
                         if (pr > 0) {
-                            uint8_t esz = ray_sym_elem_size(rr->srcs[s]->type, rr->srcs[s]->attrs);
+                            uint8_t esz = ray_sym_elem_size(rr->srcs[s]->type, rr->srcs[s]->sym_w);
                             char* d = (char*)spb[slot];
                             for (int64_t q = 0; q < j - i; q++) {
                                 size_t at = (size_t)(idx[i + q] - vlo) * esz;
@@ -582,9 +585,9 @@ static ray_t* agg_idx_walk(const agg_rr_t* rr, agg_curs_t* cs, const int64_t* id
                     }
                 }
                 if (!covered && b >= sp_lo[slot] && b < sp_hi[slot]) {
-                    uint8_t esz = ray_sym_elem_size(rr->srcs[s]->type, rr->srcs[s]->attrs);
+                    uint8_t esz = ray_sym_elem_size(rr->srcs[s]->type, rr->srcs[s]->sym_w);
                     ptr[s] = (const char*)spb[slot] + (size_t)(b - sp_lo[slot]) * esz;
-                    if (s < rr->n_keys) kat[s] = rr->srcs[s]->attrs;
+                    if (s < rr->n_keys) kat[s] = rr->srcs[s]->sym_w;
                     if (sp_hi[slot] < e) e = sp_hi[slot];
                     continue;
                 }
@@ -592,8 +595,8 @@ static ray_t* agg_idx_walk(const agg_rr_t* rr, agg_curs_t* cs, const int64_t* id
             const ray_col_range_t* v;
             ray_t* err = ray_col_cursor_at(&cs->cur[s], b, &v);
             if (err) return err;
-            ptr[s] = (const char*)v->data + (size_t)(b - v->start) * ray_sym_elem_size(v->type, v->attrs);
-            if (s < rr->n_keys) kat[s] = v->attrs;
+            ptr[s] = (const char*)v->data + (size_t)(b - v->start) * ray_sym_elem_size(v->type, v->sym_w);
+            if (s < rr->n_keys) kat[s] = v->sym_w;
             if (v->start + v->n < e) e = v->start + v->n;
         }
         int64_t j = i + 1;
@@ -610,14 +613,14 @@ static ray_t* agg_idx_walk(const agg_rr_t* rr, agg_curs_t* cs, const int64_t* id
  * from a staged source's packed vector (a point read, no vector decode),
  * else through its cursor.  *err is set on a range error. */
 static inline int64_t agg_key_at(const agg_rr_t* rr, agg_curs_t* cs, uint32_t k, int64_t r, ray_t** err) {
-    if (!rr->srcs[k]) return agg_read_key_i64_raw(rr->key_types[k], rr->key_attrs[k], rr->plain[k], r);
+    if (!rr->srcs[k]) return agg_read_key_i64_raw(rr->key_types[k], rr->key_sym_w[k], rr->plain[k], r);
     int64_t x;
     int pr = rr->srcs[k]->type == RAY_SYM ? agg_src_points(rr->srcs[k], &r, 1, &x, err)
                                           : ray_col_src_point_i64(rr->srcs[k], r, &x, err);
     if (pr) return pr > 0 ? x : 0;
     const ray_col_range_t* v;
     if ((*err = ray_col_cursor_at(&cs->cur[k], r, &v)) != NULL) return 0;
-    return agg_read_key_i64_raw(rr->key_types[k], v->attrs, v->data, r - v->start);
+    return agg_read_key_i64_raw(rr->key_types[k], v->sym_w, v->data, r - v->start);
 }
 /* The staged keys' pages that agg_key_at of rows[0, n) touches, asked
  * for ahead (ray_col_src_want_points): a sampler's strided rows of a cold
@@ -640,7 +643,7 @@ static ray_t* agg_src_standin(const ray_col_src_t* s) {
     /* a parted SYM source's own width is not authoritative (segments may
      * differ): the stand-in takes the widest segment's, which plans and
      * emits size their slots and output by */
-    uint8_t w = s->parted ? parted_sym_width(s->obj) : (s->attrs & RAY_SYM_W_MASK);
+    uint8_t w = s->parted ? parted_sym_width(s->obj) : s->sym_w;
     ray_t* v = s->type == RAY_SYM ? ray_sym_vec_new(w, 0)
                                   : ray_vec_new(s->type, 0);
     if (!v || RAY_IS_ERR(v)) {
@@ -663,8 +666,9 @@ typedef struct {
     ray_col_src_t** srcs;        /* [n] staged keys' sources */
     const void**    plain;       /* [n] */
     int8_t*         types;
-    uint8_t*        attrs;
+    uint8_t*        sym_w;
     uint8_t*        esz;
+    ray_t**         standins;    /* [n] owned stand-ins (released with the run) */
     ray_scan_fail_t fail;
 } agg_keyset_t;
 
@@ -675,13 +679,23 @@ static ray_t* agg_keys_unstage(ray_t** key_cols, agg_keyset_t* ks) {
     for (uint32_t k = 0; k < ks->rr.n_keys; k++) {
         if (!ks->srcs[k]) continue;
         ray_t* plain = NULL;
-        ray_t* err = ray_col_src_plain(ks->srcs[k], &plain);   /* random: unstage: v2 whole-column strategy */
-        if (err) return err;
+        if (ray_is_bits(ks->srcs[k]->obj) || ray_is_fill(ks->srcs[k]->obj)) {
+            /* a Bits / Range / Const / Packed key: a plain copy owned by the
+             * run (in the stand-in's slot), never the vector's pinned decode */
+            ray_t* o = ks->srcs[k]->obj;
+            plain = ray_is_bits(o) ? ray_bits_decode(o) : ray_fill_decode_par(o);
+            if (!plain || RAY_IS_ERR(plain)) return plain ? plain : ray_error("oom", NULL);
+            if (ks->standins[k]) ray_release(ks->standins[k]);
+            ks->standins[k] = plain;
+        } else {
+            ray_t* err = ray_col_src_plain(ks->srcs[k], &plain);   /* random: unstage: v2 whole-column strategy */
+            if (err) return err;
+        }
         if (!plain) return ray_error("domain", "group key: no column");
         key_cols[k] = plain;               /* borrowed: valid while the source is bound */
         ks->plain[k] = ray_data(plain);
-        ks->attrs[k] = plain->attrs;
-        ks->esz[k] = ray_sym_elem_size(plain->type, plain->attrs);
+        ks->sym_w[k] = ray_sym_w(plain);
+        ks->esz[k] = ray_sym_elem_size(plain->type, ray_sym_w(plain));
         ks->srcs[k] = NULL;
     }
     ks->rr.staged = false;
@@ -690,7 +704,7 @@ static ray_t* agg_keys_unstage(ray_t** key_cols, agg_keyset_t* ks) {
 
 /* Hoist type and null handling out of range scans so native integer
  * reductions can vectorize, including nullable temporal keys. */
-static void agg_key_bounds_raw(int8_t type, uint8_t attrs, const void* data,
+static void agg_key_bounds_raw(int8_t type, uint8_t sym_w, const void* data,
                                int64_t start, int64_t end, bool nullable,
                                int64_t null, int64_t* lo, int64_t* hi) {
     int64_t mn = INT64_MAX, mx = INT64_MIN;
@@ -718,7 +732,7 @@ static void agg_key_bounds_raw(int8_t type, uint8_t attrs, const void* data,
         case RAY_I16: KEY_BOUNDS(int16_t); break;
         case RAY_U8: case RAY_BOOL: KEY_BOUNDS(uint8_t); break;
         case RAY_SYM:
-            switch (attrs & RAY_SYM_W_MASK) {
+            switch (sym_w & RAY_SYM_W_MASK) {
                 case RAY_SYM_W8: KEY_BOUNDS(uint8_t); break;
                 case RAY_SYM_W16: KEY_BOUNDS(uint16_t); break;
                 case RAY_SYM_W32: KEY_BOUNDS(uint32_t); break;
@@ -731,7 +745,7 @@ static void agg_key_bounds_raw(int8_t type, uint8_t attrs, const void* data,
 }
 static void agg_key_bounds(ray_t* key, int64_t start, int64_t end, bool nullable,
                            int64_t null, int64_t* lo, int64_t* hi) {
-    agg_key_bounds_raw(key->type, key->attrs, ray_data(key), start, end, nullable, null, lo, hi);
+    agg_key_bounds_raw(key->type, ray_sym_w(key), ray_data(key), start, end, nullable, null, lo, hi);
 }
 
 typedef struct {
@@ -778,7 +792,7 @@ static void agg_key_scan_piece(void* raw, const agg_view_t* v, uint32_t wid, int
     (void)wid;
     agg_key_scan_task_t* t = raw;
     int64_t lo, hi;
-    agg_key_bounds_raw(t->c->rr->key_types[0], v->key_attrs[0], v->key_data[0],
+    agg_key_bounds_raw(t->c->rr->key_types[0], v->key_sym_w[0], v->key_data[0],
                        0, end - start, t->c->nullable, t->c->null, &lo, &hi);
     if (lo < t->lo) t->lo = lo;
     if (hi > t->hi) t->hi = hi;
@@ -874,7 +888,7 @@ static ray_t* agg_key_bounds_staged(const agg_rr_t* krr, uint32_t k, int64_t row
         ray_scan_fail_t fail;
         ray_scan_fail_init(&fail);
         agg_rr_t rr = { .srcs = one_src, .plain = one_plain, .esz = one_esz,
-            .key_types = krr->key_types + k, .key_attrs = krr->key_attrs + k,
+            .key_types = krr->key_types + k, .key_sym_w = krr->key_sym_w + k,
             .n_src = 1, .n_keys = 1, .n_aggs = 0, .fail = &fail, .staged = true };
         agg_key_scan_ctx_t c = { &rr, nullable, null, spans, bounds };
         ray_col_src_advise(src, 0, rows);
@@ -951,7 +965,7 @@ static void agg_compact_mark_rows(void* raw, const agg_view_t* v, uint32_t wid, 
         bool nullable = c->dp->nullable[k];
         int64_t null = c->dp->nulls[k];
         const int8_t kt = c->krr->key_types[k];       /* hoisted: the bitmap stores */
-        const uint8_t ka = v->key_attrs[k];           /* would reload them per row */
+        const uint8_t ka = v->key_sym_w[k];           /* would reload them per row */
         const void* kd = v->key_data[k];
         const int64_t base = v->base;
         for (int64_t r = begin; r < limit; r++) {
@@ -1142,13 +1156,13 @@ enum { AGG_EST_SAMPLE = AGG_EST_SAMPLE_ROWS, AGG_EST_PREFETCH = 16,
 
 /* A sampled key value as int64: the integer itself (a null is its sentinel,
  * one more value), a SYM's code. */
-static inline int64_t agg_est_read(const void* d, int8_t t, uint8_t attrs, int64_t r) {
+static inline int64_t agg_est_read(const void* d, int8_t t, uint8_t sym_w, int64_t r) {
     switch (t) {
     case RAY_TIMESPAN: case RAY_I64: case RAY_TIMESTAMP: return ((const int64_t*)d)[r];
     case RAY_I32: case RAY_DATE: case RAY_TIME: return ((const int32_t*)d)[r];
     case RAY_I16: return ((const int16_t*)d)[r];
     case RAY_U8: case RAY_BOOL: return ((const uint8_t*)d)[r];
-    default: return ray_read_sym(d, r, t, attrs);
+    default: return ray_read_sym(d, r, t, sym_w);
     }
 }
 
@@ -1244,7 +1258,7 @@ static bool agg_est_blocks(ray_t** cols, uint32_t n, uint32_t n_prefix,
             uint64_t hp = 0, ha = 0;
             for (uint32_t k = 0; k < n; k++) {
                 ha = agg_est_mix(ha, agg_est_read(ray_data(cols[k]), cols[k]->type,
-                                                  cols[k]->attrs, r));
+                                                  ray_sym_w(cols[k]), r));
                 if (k + 1 == n_prefix) hp = ha;
             }
             if (i == 0 || hp != hp_prev) runs++;
@@ -1282,7 +1296,9 @@ bool agg_group_card_sample(ray_t** cols, uint32_t n, uint32_t n_prefix,
         default:
             return false;
         }
-        data[k] = ray_data(c);
+        /* a Range / Const key's sampled rows are computed from its header,
+         * a Packed key's from its lanes */
+        data[k] = ray_is_fill(c) ? NULL : ray_data(c);
         esz[k]  = col_esz(c);
     }
     const bool    tuples = prefix_est || prefix_max || all_est;
@@ -1321,9 +1337,14 @@ bool agg_group_card_sample(ray_t** cols, uint32_t n, uint32_t n_prefix,
     for (uint32_t k = 0; k < n; k++) {
         const size_t span = (size_t)(hi_r - lo_r + 1) * esz[k];
         if (pop >= (int64_t)(span >> 12)) {
-            if (cols[k]->mmod == 1 && ray_pool_scan_on()) {
-                const uint8_t* p = (const uint8_t*)data[k] + (size_t)lo_r * esz[k];
-                if (!ray_vm_resident(p, span)) ray_pool_want(p, span);
+            /* the mapped rows' own memory (a Packed key's lanes; a Range /
+             * Const has none, a Bits key reads its decode) */
+            const uint8_t* rb;
+            size_t re;
+            if (ray_pool_scan_on() && ray_col_rows_mem(cols[k], &rb, &re)) {
+                const uint8_t* p = rb + (size_t)lo_r * re;
+                size_t sp = (size_t)(hi_r - lo_r + 1) * re;
+                if (!ray_vm_resident(p, sp)) ray_pool_want(p, sp);
             }
         } else {
             ray_col_want_rows(cols[k], pos, sample);
@@ -1346,12 +1367,18 @@ bool agg_group_card_sample(ray_t** cols, uint32_t n, uint32_t n_prefix,
             /* the strided reads miss the cache; keep several in flight */
             const size_t rp = (size_t)pos[i + AGG_EST_PREFETCH];
             for (uint32_t k = 0; k < n; k++)
-                __builtin_prefetch((const char*)data[k] + rp * esz[k]);
+                if (data[k]) __builtin_prefetch((const char*)data[k] + rp * esz[k]);
         }
         uint64_t hp = 0, ha = 0;
         int cmp = 0;   /* the prefix tuple against the previous sample's */
         for (uint32_t k = 0; k < n; k++) {
-            const int64_t v = agg_est_read(data[k], cols[k]->type, cols[k]->attrs, r);
+            int64_t v;
+            if (RAY_LIKELY(data[k] != NULL)) v = agg_est_read(data[k], cols[k]->type, ray_sym_w(cols[k]), r);
+            else {
+                _Alignas(8) uint8_t cell[8];
+                ray_fill_rows(cols[k], r, 1, cell);
+                v = agg_est_read(cell, cols[k]->type, ray_sym_w(cols[k]), 0);
+            }
             if (v < lo[k]) lo[k] = v;
             if (v > hi[k]) hi[k] = v;
             agg_est_set_add(&sets[k], mask, v);
@@ -1580,7 +1607,7 @@ static bool agg_dense_plan_src(ray_t** key_cols, const agg_rr_t* krr, uint32_t n
          * bound only when it is no larger than the input; otherwise prescan the
          * actual used range so dense state remains O(input). */
         if (kc->type == RAY_SYM) {
-            switch (kc->attrs & RAY_SYM_W_MASK) {
+            switch (ray_sym_w(kc)) {
                 case RAY_SYM_W8:
                     if (nrows >= (int64_t)UINT8_MAX + 1) {
                         out->mins[k] = 0; out->ranges[k] = (int64_t)UINT8_MAX + 1; continue;
@@ -1606,6 +1633,19 @@ static bool agg_dense_plan_src(ray_t** key_cols, const agg_rr_t* krr, uint32_t n
         }
 
         int64_t mn, mx;
+        /* A lone Packed key bounds its non-null rows in its header (exact
+         * or wider): its lanes are the direct-index slots, no prescan.  A
+         * null row takes the null slot, as for a plain key.  Bounds wider
+         * than the rows go through the prescan, so the stats never turn
+         * away a key the actual range admits. */
+        ray_t* ko = (krr && krr->srcs[k]) ? krr->srcs[k]->obj : kc;
+        if (n_keys == 1 && ko && ray_is_vec(ko) && ray_is_packed(ko) && ko->len == nrows &&
+            (uint64_t)ko->stat_hi - (uint64_t)ko->stat_lo < (uint64_t)nrows - 1) {
+            mn = ko->stat_lo;
+            mx = ko->stat_hi;
+            if (!agg_dense_range(out, k, mn, mx)) return false;
+            continue;
+        }
         if (krr && krr->srcs[k]) {
             if ((*err = agg_key_bounds_staged(krr, k, nrows, out->nullable[k], out->nulls[k], &mn, &mx)) != NULL)
                 return false;
@@ -1674,14 +1714,14 @@ static agg_rr_t agg_keys_plain_rr(ray_t** key_cols, uint32_t n_keys, ray_t** hdr
     const void** plain = (const void**)(srcs + nk);
     uint8_t* esz = (uint8_t*)(plain + nk);
     int8_t* types = (int8_t*)(esz + nk);
-    uint8_t* attrs = (uint8_t*)(types + nk);
+    uint8_t* kw = (uint8_t*)(types + nk);
     for (uint32_t k = 0; k < n_keys; k++) {
         plain[k] = ray_data(key_cols[k]);
         types[k] = key_cols[k]->type;
-        attrs[k] = key_cols[k]->attrs;
-        esz[k] = ray_sym_elem_size(key_cols[k]->type, key_cols[k]->attrs);
+        kw[k] = ray_sym_w(key_cols[k]);
+        esz[k] = ray_sym_elem_size(key_cols[k]->type, ray_sym_w(key_cols[k]));
     }
-    rr.srcs = srcs; rr.plain = plain; rr.esz = esz; rr.key_types = types; rr.key_attrs = attrs;
+    rr.srcs = srcs; rr.plain = plain; rr.esz = esz; rr.key_types = types; rr.key_sym_w = kw;
     return rr;
 }
 
@@ -1765,6 +1805,7 @@ typedef struct {
     size_t width;
     char null_value[16];
     _Atomic(bool) any_null;
+    ray_t* gen;                  /* a Range / Const source: rows computed */
 } agg_gather_native_t;
 
 static void agg_gather_native_run(void* raw, uint32_t wid, int64_t start, int64_t end) {
@@ -1782,7 +1823,14 @@ static void agg_gather_native_run(void* raw, uint32_t wid, int64_t start, int64_
                           c->source + (size_t)row * (WIDTH), (WIDTH)); \
         }
     assert(c->width > 0 && c->width <= sizeof(c->null_value));
-    switch (c->width) {
+    if (RAY_UNLIKELY(c->gen != NULL)) {
+        for (int64_t i = start; i < end; i++) {
+            int64_t row = c->rows[i];
+            char* o = c->output + (size_t)i * c->width;
+            if (row < 0) { memcpy(o, c->null_value, c->width); any_null = true; }
+            else ray_fill_rows(c->gen, row, 1, o);
+        }
+    } else switch (c->width) {
         case 1: GATHER_NATIVE(1); break;
         case 2: GATHER_NATIVE(2); break;
         case 4: GATHER_NATIVE(4); break;
@@ -1851,6 +1899,12 @@ void ray_group_key_settle_nulls(ray_t* kc) {
 /* Build a result key column of src_col's type by gathering the first-row cell
  * of each group at native (type-exact) byte width.  For SYM, adopts the source
  * domain so the intern ids resolve correctly.  Caller owns the returned column. */
+/* The group being run (agg_out_ctx_set). */
+static _Thread_local agg_out_ctx_t g_agg_out;
+/* The aggregate a shared kernel (agg_run_one, agg_index_streaming) is
+ * emitting for the indexed route, -1 outside it: its index in g_agg_out. */
+static _Thread_local int64_t g_agg_out_cur = -1;
+
 ray_t* ray_group_gather(ray_t* src_col, const int64_t* first_row, int64_t n) {
     if (src_col->type == RAY_LIST) {
         ray_t* out = ray_list_new(n);
@@ -1881,13 +1935,19 @@ ray_t* ray_group_gather(ray_t* src_col, const int64_t* first_row, int64_t n) {
         ray_free_raw(ptrs); ray_free_raw(lens);
         return out;
     }
+    /* a user-visible group's rows of a Packed / Dict column (keys, first /
+     * last winners) keep the encoding: its lanes / codes gathered (a Dict's
+     * dictionary shared), a missing row null */
+    if (RAY_UNLIKELY(ray_is_lanes(src_col)) && g_agg_out.visible)
+        return ray_packed_gather(src_col, first_row, n, true);
     ray_t* out = col_vec_new(src_col, n);
     if (!out || RAY_IS_ERR(out)) return out;
     if (out->type == RAY_SYM)
         ray_sym_vec_adopt_domain(out, sym_domain_rep(src_col));
     out->len = n;
-    agg_gather_native_t c = {.source = ray_data(src_col), .output = ray_data(out),
-        .rows = first_row, .width = col_esz(src_col)};
+    bool gen = ray_is_fill(src_col);
+    agg_gather_native_t c = {.source = gen ? NULL : ray_data(src_col), .output = ray_data(out),
+        .rows = first_row, .width = col_esz(src_col), .gen = gen ? src_col : NULL};
     #define GATHER_NULL(TYPE, VALUE) do { TYPE value = (VALUE); memcpy(c.null_value, &value, sizeof(value)); } while (0)
     switch (src_col->type) {
         case RAY_F64: GATHER_NULL(double, NULL_F64); break;
@@ -2128,7 +2188,7 @@ typedef struct {
     const void**    val_id;    const void** val2_id;
     int64_t*        agg_syms;
     uint8_t*        key_esz;
-    int8_t*         key_types; uint8_t* key_attrs;
+    int8_t*         key_types; uint8_t* key_sym_w;
     int8_t*         val_types; int8_t*  val2_types;
     bool*           val_hasnull; bool*  val2_hasnull;
     uint8_t*        val_esz;   uint8_t* val2_esz;
@@ -2169,7 +2229,7 @@ static bool agg_desc_init(agg_desc_t* d, ray_graph_t* g, ray_op_ext_t* ext,
     uint32_t nk = ext->n_keys, na = ext->n_aggs;
     uint32_t ns = nk + 2u * na;
     size_t n8 = 2u * (size_t)ns + 3u * na;         /* plain, srcs, ids, agg_syms */
-    size_t n1 = 3u * (size_t)nk + 6u * na;         /* esz, key types/attrs, val types/hasnull */
+    size_t n1 = 3u * (size_t)nk + 6u * na;         /* esz, key types/widths, val types/hasnull */
     d->key_data = (const void**)scratch_calloc(&d->hdr, n8 * 8 + n1 + 1);
     if (!d->key_data) return false;
     d->val_data   = d->key_data + nk;
@@ -2184,8 +2244,8 @@ static bool agg_desc_init(agg_desc_t* d, ray_graph_t* g, ray_op_ext_t* ext,
     d->val_esz    = d->key_esz + nk;
     d->val2_esz   = d->val_esz + na;
     d->key_types  = (int8_t*)(d->val2_esz + na);
-    d->key_attrs  = (uint8_t*)(d->key_types + nk);
-    d->val_types  = (int8_t*)(d->key_attrs + nk);
+    d->key_sym_w  = (uint8_t*)(d->key_types + nk);
+    d->val_types  = (int8_t*)(d->key_sym_w + nk);
     d->val2_types = d->val_types + na;
     d->val_hasnull  = (bool*)(d->val2_types + na);
     d->val2_hasnull = d->val_hasnull + na;
@@ -2193,8 +2253,8 @@ static bool agg_desc_init(agg_desc_t* d, ray_graph_t* g, ray_op_ext_t* ext,
     for (uint32_t k = 0; k < nk; k++) {
         ray_t* kc = key_cols[k];
         d->key_types[k] = kc->type;
-        d->key_attrs[k] = kc->attrs;
-        d->key_esz[k] = ray_sym_elem_size(kc->type, kc->attrs);
+        d->key_sym_w[k] = ray_sym_w(kc);
+        d->key_esz[k] = ray_sym_elem_size(kc->type, ray_sym_w(kc));
         d->key_data[k] = ray_data(kc);
         ray_op_ext_t* kext = find_ext(g, ext->keys[k]);
         if (!kext || ray_col_bind_declines(tbl, kext->sym)) continue;   /* today's column */
@@ -2235,7 +2295,7 @@ static bool agg_desc_init(agg_desc_t* d, ray_graph_t* g, ray_op_ext_t* ext,
     }
     ray_scan_fail_init(&d->fail);
     d->rr = (agg_rr_t){ .srcs = d->key_srcs, .plain = d->key_data, .esz = d->key_esz,
-        .key_types = d->key_types, .key_attrs = d->key_attrs,
+        .key_types = d->key_types, .key_sym_w = d->key_sym_w,
         .n_src = ns, .n_keys = nk, .n_aggs = na, .fail = &d->fail, .staged = d->staged };
     d->whole = agg_view_whole(&d->rr);
     return true;
@@ -2466,7 +2526,7 @@ AGG_ONE_COPY static void agg_sel_bounds_rows(void* raw, const agg_view_t* v, uin
 
 /* The min/max of key k over rows[ib, ie), element 0 of data being row
  * `base` (the SEL_BOUNDS_LOOP fold of agg_sel_bounds_rows, for one key). */
-static void agg_sel_bounds_fold(const agg_sel_bounds_ctx_t* c, uint32_t k, uint8_t attrs, const void* kd,
+static void agg_sel_bounds_fold(const agg_sel_bounds_ctx_t* c, uint32_t k, uint8_t sym_w, const void* kd,
                                 int64_t base, const int64_t* rows, int64_t ib, int64_t ie,
                                 int64_t* mnp, int64_t* mxp) {
     int64_t mn = *mnp, mx = *mxp;
@@ -2483,7 +2543,7 @@ static void agg_sel_bounds_fold(const agg_sel_bounds_ctx_t* c, uint32_t k, uint8
     case RAY_I32: case RAY_DATE: case RAY_TIME: SEL_BOUNDS_LOOP(((const int32_t*)kd)[rows[i] - base]); break;
     case RAY_I16:                            SEL_BOUNDS_LOOP(((const int16_t*)kd)[rows[i] - base]); break;
     case RAY_U8: case RAY_BOOL:              SEL_BOUNDS_LOOP(((const uint8_t*)kd)[rows[i] - base]); break;
-    default: SEL_BOUNDS_LOOP(agg_read_key_i64_raw(c->krr->key_types[k], attrs, kd, rows[i] - base)); break;
+    default: SEL_BOUNDS_LOOP(agg_read_key_i64_raw(c->krr->key_types[k], sym_w, kd, rows[i] - base)); break;
     }
 #undef SEL_BOUNDS_LOOP
     *mnp = mn; *mxp = mx;
@@ -2545,7 +2605,7 @@ static __attribute__((noinline)) ray_t* agg_sel_bounds_staged(agg_sel_bounds_run
     for (uint32_t k = 0; k < c->n_keys; k++) {
         ray_col_src_t* src = krr->srcs[k];
         if (!src) {
-            agg_sel_bounds_fold(c, k, krr->key_attrs[k], krr->plain[k], 0, rows, 0, cn, &t->mins[k], &t->maxs[k]);
+            agg_sel_bounds_fold(c, k, krr->key_sym_w[k], krr->plain[k], 0, rows, 0, cn, &t->mins[k], &t->maxs[k]);
             continue;
         }
         const bool point = krr->key_types[k] != RAY_SYM && ray_col_src_encoded(src);
@@ -2589,7 +2649,7 @@ static __attribute__((noinline)) ray_t* agg_sel_bounds_staged(agg_sel_bounds_run
             if (err) return err;
             int64_t end = v->start + v->n, j = i + 1;
             while (j < cn && rows[j] < end) j++;
-            agg_sel_bounds_fold(c, k, v->attrs, v->data, v->start, rows, i, j, &t->mins[k], &t->maxs[k]);
+            agg_sel_bounds_fold(c, k, v->sym_w, v->data, v->start, rows, i, j, &t->mins[k], &t->maxs[k]);
             i = j;
         }
     }
@@ -2770,7 +2830,7 @@ typedef struct {
     agg_rr_t       rr;
     ray_col_src_t* srcs[16];
     const void*    plain[16];
-    uint8_t        esz[16], attrs[16];
+    uint8_t        esz[16], sym_w[16];
     int8_t         types[16];
     bool           nullable[16];
     int64_t        nulls[16];
@@ -2784,14 +2844,14 @@ static void agg_sel_keys(const agg_sel_bounds_ctx_t* bc, const uint32_t* ks, uin
         o->srcs[i] = krr->srcs[k];
         o->plain[i] = krr->plain[k];
         o->esz[i] = krr->esz[k];
-        o->attrs[i] = krr->key_attrs[k];
+        o->sym_w[i] = krr->key_sym_w[k];
         o->types[i] = krr->key_types[k];
         o->nullable[i] = bc->nullable[k];
         o->nulls[i] = bc->nulls[k];
         staged |= o->srcs[i] != NULL;
     }
     o->rr = (agg_rr_t){ .srcs = o->srcs, .plain = o->plain, .esz = o->esz, .key_types = o->types,
-                        .key_attrs = o->attrs, .n_src = n, .n_keys = n, .n_aggs = 0,
+                        .key_sym_w = o->sym_w, .n_src = n, .n_keys = n, .n_aggs = 0,
                         .fail = krr->fail, .staged = staged };
     *sub = *bc;
     sub->krr = &o->rr; sub->nullable = o->nullable; sub->nulls = o->nulls; sub->n_keys = n;
@@ -2901,7 +2961,7 @@ static bool agg_sel_bounds_impossible(const agg_sel_bounds_ctx_t* bc) {
             /* in place, or a point read; a declined one skips the row for
              * this key (fewer rows only weaken the bound: nothing decodes) */
             int64_t x;
-            if (!krr->srcs[k]) x = agg_read_key_i64_raw(krr->key_types[k], krr->key_attrs[k], krr->plain[k], row);
+            if (!krr->srcs[k]) x = agg_read_key_i64_raw(krr->key_types[k], krr->key_sym_w[k], krr->plain[k], row);
             else {
                 ray_t* err = NULL;
                 int pr = krr->srcs[k]->type == RAY_SYM ? agg_src_points(krr->srcs[k], &row, 1, &x, &err)
@@ -3253,11 +3313,91 @@ static void agg_dense_merge_fn(void* raw, uint32_t wid, int64_t start, int64_t e
     }
 }
 static inline bool agg_put_cell_value(ray_t* out, int64_t i, ray_t* cell);
+
+/* Whether the group being run hands its columns to the user (its node is
+ * OP_FLAG_VISIBLE): set by exec_group around its routes, read where an
+ * aggregate's output column is made. */
+agg_out_ctx_t agg_out_ctx_set(agg_out_ctx_t ctx) {
+    agg_out_ctx_t prev = g_agg_out;
+    g_agg_out = ctx;
+    return prev;
+}
+
+/* The bounds of aggregate a's answers (kind told by its vtable): a COUNT
+ * lies in [0, nrows]; a MIN / MAX / FIRST / LAST in its input's bounds; a
+ * SUM of integers in nrows times them (with 0).  False when nothing bounds
+ * them for free. */
+static bool agg_out_bounds(const agg_vtable_t* vt, int64_t a, int64_t nrows, int64_t* lo, int64_t* hi) {
+    if (vt == agg_resolve(OP_COUNT, RAY_I64)) { *lo = 0; *hi = nrows; return true; }
+    if (a < 0 || a >= (int64_t)g_agg_out.n || !g_agg_out.in || !g_agg_out.in[a].ok) return false;
+    const agg_in_bound_t* b = &g_agg_out.in[a];
+    if (vt->out_type == b->type &&
+        (vt == agg_resolve(OP_MIN, b->type) || vt == agg_resolve(OP_MAX, b->type) ||
+         vt == agg_resolve(OP_FIRST, b->type) || vt == agg_resolve(OP_LAST, b->type))) {
+        *lo = b->lo; *hi = b->hi;
+        return true;
+    }
+    if (vt->out_type == RAY_I64 && vt == agg_resolve(OP_SUM, b->type) &&
+        (b->type == RAY_I16 || b->type == RAY_I32 || b->type == RAY_I64)) {
+        __int128 l = (__int128)(b->lo < 0 ? b->lo : 0) * nrows;
+        __int128 h = (__int128)(b->hi > 0 ? b->hi : 0) * nrows;
+        if (l <= INT64_MIN || h >= INT64_MAX) return false;
+        *lo = (int64_t)l; *hi = (int64_t)h;
+        return true;
+    }
+    return false;
+}
+
+/* The output column of aggregate vt (index a of the group's aggregates, -1
+ * when unknown) over ng groups of at most nrows rows: in a user-visible
+ * group, Packed when its answers are bounded for free (agg_out_bounds) and
+ * a lane narrower than the type holds them (lanes written by
+ * agg_finalize_value as the groups finalize); anything else the plain
+ * out_type vector.  len set to ng. */
+static ray_t* agg_out_new(const agg_vtable_t* vt, int64_t a, int64_t ng, int64_t nrows) {
+    int64_t lo, hi;
+    if (a < 0) a = g_agg_out_cur;
+    if (g_agg_out.visible && ng > 0 && nrows >= 0 && agg_out_bounds(vt, a, nrows, &lo, &hi)) {
+        uint8_t lw = ray_packed_width(vt->out_type, lo, hi);
+        ray_t* o = lw ? ray_packed_new(vt->out_type, lw, lo, ng) : NULL;
+        if (o && !RAY_IS_ERR(o)) { ray_packed_set_stats(o, lo, hi, false); return o; }
+        if (o) return o;
+    }
+    ray_t* o = ray_vec_new(vt->out_type, ng);
+    if (o && !RAY_IS_ERR(o)) o->len = ng;
+    return o;
+}
+
+/* Value v (NULL_I64 for null) into Packed out's lane i. */
+static inline void agg_put_lane(ray_t* out, int64_t i, int64_t v) {
+    uint8_t lw = ray_packed_lw(out);
+    uint32_t lane = v == NULL_I64 ? ray_packed_null_lane(lw) : (uint32_t)((uint64_t)v - (uint64_t)ray_packed_base(out));
+    switch (lw) {
+    case 1:  ((uint8_t*)out->data)[i] = (uint8_t)lane; break;
+    case 2:  ((uint16_t*)(void*)out->data)[i] = (uint16_t)lane; break;
+    default: ((uint32_t*)(void*)out->data)[i] = lane; break;
+    }
+}
+
 /* Caller owns null metadata: parallel emitters reduce this flag after the
  * barrier, while serial emitters may set it immediately. LISTs retain their
- * separate ownership-aware path. */
+ * separate ownership-aware path.  A Packed out (agg_out_new) gets lanes. */
 static inline bool agg_finalize_value(const agg_vtable_t* vt, const void* state,
                                       ray_t* out, int64_t i, int64_t param) {
+    if (RAY_UNLIKELY(ray_is_packed(out))) {
+        int64_t v;
+        bool is_null;
+        if (vt->finalize_value) {
+            is_null = vt->finalize_value(state, &v);
+        } else {
+            ray_t* cell = vt->finalize(state, NULL, param);
+            is_null = RAY_ATOM_IS_NULL(cell);
+            v = cell->i64;
+            ray_release(cell);
+        }
+        agg_put_lane(out, i, is_null ? NULL_I64 : v);
+        return is_null;
+    }
     if (vt->finalize_value)
         return vt->finalize_value(state, (char*)ray_data(out) + (size_t)i * col_esz(out));
     ray_t* cell = vt->finalize(state, NULL, param);
@@ -3430,10 +3570,10 @@ static inline int64_t agg_dense_slot(const agg_dense_ctx_t* c, const agg_view_t*
     const int64_t i = r - v->base;
     if (compacted) {
         for (uint32_t k = 0; k < c->n_keys; k++)
-            slot += agg_dense_component(c->dp, k, agg_read_key_i64_raw(c->key_cols[k]->type, v->key_attrs[k], v->key_data[k], i)) * c->dp->strides[k];
+            slot += agg_dense_component(c->dp, k, agg_read_key_i64_raw(c->key_cols[k]->type, v->key_sym_w[k], v->key_data[k], i)) * c->dp->strides[k];
     } else {
         for (uint32_t k = 0; k < c->n_keys; k++)
-            slot += agg_dense_component_raw(c->dp, k, agg_read_key_i64_raw(c->key_cols[k]->type, v->key_attrs[k], v->key_data[k], i)) * c->dp->strides[k];
+            slot += agg_dense_component_raw(c->dp, k, agg_read_key_i64_raw(c->key_cols[k]->type, v->key_sym_w[k], v->key_data[k], i)) * c->dp->strides[k];
     }
     return slot;
 }
@@ -3631,7 +3771,7 @@ static void agg_dense_phaseA_fn(void* vctx, const agg_view_t* v, uint32_t wid, i
             case RAY_I16: DENSE_SLOT1(((const int16_t*)kd)[r - kbase]); break;
             case RAY_U8: case RAY_BOOL: DENSE_SLOT1(((const uint8_t*)kd)[r - kbase]); break;
             case RAY_SYM:
-                switch (v->key_attrs[0] & RAY_SYM_W_MASK) {
+                switch (v->key_sym_w[0] & RAY_SYM_W_MASK) {
                     case RAY_SYM_W8:  DENSE_SLOT1(((const uint8_t*)kd)[r - kbase]);  break;
                     case RAY_SYM_W16: DENSE_SLOT1(((const uint16_t*)kd)[r - kbase]); break;
                     case RAY_SYM_W32: DENSE_SLOT1(((const uint32_t*)kd)[r - kbase]); break;
@@ -3937,7 +4077,7 @@ static void agg_dense_key_emit(void* raw, uint32_t wid, int64_t start, int64_t e
         int64_t slot = c->bits ? ((index % c->part_slots) << c->bits) + index / c->part_slots : index;
         uint32_t k = c->component;
         int64_t component = (slot / c->plan->strides[k]) % c->plan->ranges[k];
-        write_col_i64(data, r, agg_dense_code(c->plan, k, component), c->out->type, c->out->attrs);
+        write_col_i64(data, r, agg_dense_code(c->plan, k, component), c->out->type, ray_sym_w(c->out));
     }
 }
 
@@ -4569,8 +4709,9 @@ static ray_t* agg_dense_finish(ray_t** key_cols, int64_t* key_syms, ray_op_ext_t
         int64_t total_slots, char* gstates, int64_t* gfirst, const uint64_t* occ,
         const dense_plan_t* key_plan, int64_t key_part_slots, uint32_t key_bits,
         const ray_group_emit_filter_t* ef, int64_t group_limit, const dense_plan_t* slot_plan,
-        bool u32c, int64_t* pre_slots, int64_t pre_n) {
+        bool u32c, int64_t* pre_slots, int64_t pre_n, int64_t dense_rows) {
     uint32_t n_keys = ext->n_keys, n_aggs = ext->n_aggs;
+    /* dense_rows: the rows grouped, a bound on every group's count */
     const agg_vtable_t** vts = vo->vts;
     const size_t* off = vo->off;
     size_t block = vo->block;
@@ -4809,15 +4950,18 @@ emit:
 
     for (uint32_t a = 0; a < n_aggs; a++) {
         if (u32c) {   /* the slab's counters are the count column */
-            ray_t* cnt_out = ray_vec_new(RAY_I64, ng);
+            ray_t* cnt_out = agg_out_new(vts[a], a, ng, dense_rows);
             if (!cnt_out || RAY_IS_ERR(cnt_out)) {
                 ray_free_raw(occupied_slot); ray_free_raw(first_row_ordered); ray_free_raw(gstates); ray_free_raw(gfirst); ray_free_raw((void*)occ);
                 ray_release(result); return cnt_out ? cnt_out : ray_error(agg_cancelled() ? "cancel" : "oom", NULL);
             }
-            cnt_out->len = ng;
             const uint32_t* cnt = (const uint32_t*)gstates;
-            int64_t* dst = (int64_t*)ray_data(cnt_out);
-            for (int64_t i = 0; i < ng; i++) dst[i] = cnt[occupied_slot[i]];
+            if (ray_is_packed(cnt_out)) {
+                for (int64_t i = 0; i < ng; i++) agg_put_lane(cnt_out, i, (int64_t)cnt[occupied_slot[i]]);
+            } else {
+                int64_t* dst = (int64_t*)ray_data(cnt_out);
+                for (int64_t i = 0; i < ng; i++) dst[i] = cnt[occupied_slot[i]];
+            }
             result = ray_table_add_col(result, agg_result_col_name(agg_syms[a], ext->agg_ops[a]), cnt_out);
             ray_release(cnt_out);
             continue;
@@ -4826,7 +4970,7 @@ emit:
          * median and all streaming aggs produce a scalar out_type cell. */
         bool is_list = (vts[a]->out_type == RAY_LIST);
         ray_t* out = is_list ? ray_list_new(ng)
-                             : ray_vec_new(vts[a]->out_type, ng);
+                             : agg_out_new(vts[a], a, ng, dense_rows);
         if (!out || RAY_IS_ERR(out)) {
             agg_dense_slab_destroy_states(gstates, total_slots, vts, off, block, n_aggs);
             ray_free_raw(occupied_slot); ray_free_raw(first_row_ordered); ray_free_raw(gstates); ray_free_raw(gfirst); ray_free_raw((void*)occ);
@@ -4948,7 +5092,7 @@ static void agg_dense_partition_count_rows(void* raw, const agg_view_t* v, uint3
                 int64_t source = (c->selected_rows ? c->selected_rows[r] : r) - kbase; \
                 int64_t slot = 0;                                        \
                 for (uint32_t k = 0; k < c->plan->n_keys; k++)           \
-                    slot += COMPONENT(c->plan, k, agg_read_key_i64_raw(c->keys[k]->type, v->key_attrs[k], v->key_data[k], source)) * c->plan->strides[k]; \
+                    slot += COMPONENT(c->plan, k, agg_read_key_i64_raw(c->keys[k]->type, v->key_sym_w[k], v->key_data[k], source)) * c->plan->strides[k]; \
                 c->gids[r] = (uint32_t)slot;                             \
                 count[slot & (c->parts - 1)]++;                          \
             }
@@ -4971,7 +5115,7 @@ static void agg_dense_partition_count_rows(void* raw, const agg_view_t* v, uint3
         case RAY_I16: PART_COUNT(int16_t); break;
         case RAY_U8: case RAY_BOOL: PART_COUNT(uint8_t); break;
         case RAY_SYM:
-            switch (v->key_attrs[0] & RAY_SYM_W_MASK) {
+            switch (v->key_sym_w[0] & RAY_SYM_W_MASK) {
                 case RAY_SYM_W8: PART_COUNT(uint8_t); break;
                 case RAY_SYM_W16: PART_COUNT(uint16_t); break;
                 case RAY_SYM_W32: PART_COUNT(uint32_t); break;
@@ -5322,7 +5466,7 @@ static ray_t* agg_dense_partitioned(ray_t** key_cols, int64_t* key_syms, ray_op_
     route_stats.dense_strategy = AGG_DENSE_PARTITIONED;
     route_stats.dense_tasks = c.n_tasks;
     route_stats.dense_local_slots = slots + extra_slots;
-    return agg_dense_finish(key_cols, key_syms, ext, pool, vo, d, slots, c.states, c.first, NULL, plan, part_slots, bits, ef, 0, plan, false, NULL, -1);
+    return agg_dense_finish(key_cols, key_syms, ext, pool, vo, d, slots, c.states, c.first, NULL, plan, part_slots, bits, ef, 0, plan, false, NULL, -1, rows);
 failed:
     ray_free_raw(c.counts); ray_free_raw(c.gids); ray_free_raw(c.tasks);
     ray_free_raw(c.payload); ray_free_raw(c.value_offsets); ray_release(c.selection_indices); ray_free_raw(c.states); ray_free_raw(c.first);
@@ -5423,7 +5567,7 @@ static void agg_dense_shared_block(void* raw, const agg_view_t* v, uint32_t wid,
         case RAY_I16: SHARED_GIDS(int16_t); break;
         case RAY_U8: case RAY_BOOL: SHARED_GIDS(uint8_t); break;
         case RAY_SYM:
-            switch (v->key_attrs[0] & RAY_SYM_W_MASK) {
+            switch (v->key_sym_w[0] & RAY_SYM_W_MASK) {
                 case RAY_SYM_W8: SHARED_GIDS(uint8_t); break;
                 case RAY_SYM_W16: SHARED_GIDS(uint16_t); break;
                 case RAY_SYM_W32: SHARED_GIDS(uint32_t); break;
@@ -5456,7 +5600,7 @@ static void agg_dense_shared_sel_run(void* raw, const agg_view_t* v, uint32_t wi
     agg_dense_shared_ctx_t* c = t->c;
     for (int64_t i = ib; i < ie; i++) {
         int64_t r = t->rows[i];
-        int64_t k = agg_read_key_i64_raw(c->key->type, v->key_attrs[0], v->key_data[0], r - v->base);
+        int64_t k = agg_read_key_i64_raw(c->key->type, v->key_sym_w[0], v->key_data[0], r - v->base);
         uint32_t slot = (uint32_t)agg_dense_component_raw(c->plan, 0, k);
         t->gid[i - ib] = slot;
         if (c->probe) { agg_probe_note(c, slot, r); continue; }
@@ -5625,7 +5769,7 @@ static ray_t* agg_dense_shared(ray_t** key_cols, int64_t* key_syms, ray_op_ext_t
             goto failed;
         }
     }
-    return agg_dense_finish(key_cols, key_syms, ext, pool, vo, d, slots, c.states, NULL, (const uint64_t*)c.occupied, plan, slots, 0, ef, 0, plan, u32c, pre, pre_n);
+    return agg_dense_finish(key_cols, key_syms, ext, pool, vo, d, slots, c.states, NULL, (const uint64_t*)c.occupied, plan, slots, 0, ef, 0, plan, u32c, pre, pre_n, rows);
 failed:
     ray_free_raw(c.states); ray_free_raw(c.occupied);
     return ferr ? ferr : ray_error(agg_cancelled() ? "cancel" : "oom", NULL);
@@ -5804,7 +5948,7 @@ static ray_t* exec_group_v2_parallel_dense(
     ray_free_raw(locals);
 
     ray_t* result = agg_dense_finish(key_cols, key_syms, ext, pool, &vo, &d,
-                                      total_slots, gstates, gfirst, NULL, NULL, 0, 0, efp, group_limit, dp, false, NULL, -1);
+                                      total_slots, gstates, gfirst, NULL, NULL, 0, 0, efp, group_limit, dp, false, NULL, -1, nrows);
     agg_vo_free(&vo); agg_desc_free(&d);
     return result;
 }
@@ -5847,7 +5991,7 @@ static ray_t* agg_keycol_from_words(ray_t* like, const int64_t* w, size_t stride
     for (int64_t g = 0; g < ng; g++) {
         int64_t v = w[(size_t)g * stride];
         if (nullable_type && v == null) nulls = true;
-        write_col_i64(dst, g, v, out->type, out->attrs);
+        write_col_i64(dst, g, v, out->type, ray_sym_w(out));
     }
     if (nulls) out->attrs |= RAY_ATTR_HAS_NULLS;
     return out;
@@ -6255,7 +6399,7 @@ static ray_t* exec_group_v2_parallel_smallhash(
         ray_release(kc);
     }
     for (uint32_t a = 0; a < n_aggs; a++) {
-        ray_t* out = ray_vec_new(vts[a]->out_type, ng);   /* streaming → never LIST */
+        ray_t* out = agg_out_new(vts[a], a, ng, nrows);   /* streaming → never LIST */
         if (!out || RAY_IS_ERR(out)) {
             agg_sh_destroy(&gt); agg_desc_free(&d); ray_release(result);
             return out ? out : ray_error("oom", NULL);
@@ -6441,12 +6585,12 @@ RAY_INLINE void agg_key_emit_range(const agg_key_emit_ctx_t* c,
         ray_t* out = c->outs[k];
         void* dst = ray_data(out);
         int8_t type = c->key_cols[k]->type;
-        uint8_t attrs = c->key_cols[k]->attrs;
+        uint8_t kw = ray_sym_w(c->key_cols[k]);
         for (int64_t i = start; i < end; i++) {
             uint32_t p  = (uint32_t)(c->pairs[i].idx >> 32);
             uint32_t gg = (uint32_t)c->pairs[i].idx;
             write_col_i64(dst, i,
-                c->parts[p].keys[(size_t)gg * n_keys + k], type, attrs);
+                c->parts[p].keys[(size_t)gg * n_keys + k], type, kw);
         }
     }
 }
@@ -6619,7 +6763,7 @@ RAY_INLINE int64_t agg_radix_key_at(const ray_t* col, const void* data, int64_t 
         case RAY_I32: case RAY_DATE: case RAY_TIME: return ((const int32_t*)data)[row];
         case RAY_I16: return ((const int16_t*)data)[row];
         case RAY_U8:  case RAY_BOOL: return ((const uint8_t*)data)[row];
-        case RAY_SYM: return (int64_t)ray_read_sym(data, row, RAY_SYM, col->attrs);
+        case RAY_SYM: return (int64_t)ray_read_sym(data, row, RAY_SYM, ray_sym_w(col));
         default: return 0;  /* the gate admits only the above */
     }
 }
@@ -6654,7 +6798,7 @@ RAY_INLINE void agg_radix_put_view(const agg_radix_ctx_t* c, const agg_view_t* v
     const int64_t i = r - v->base;
     int64_t* kdst = (int64_t*)rec;
     for (uint32_t k = 0; k < n_keys; k++)
-        kdst[k] = agg_read_key_i64_raw(c->key_cols[k]->type, v->key_attrs[k], v->key_data[k], i);
+        kdst[k] = agg_read_key_i64_raw(c->key_cols[k]->type, v->key_sym_w[k], v->key_data[k], i);
     int64_t input_order = pos;
     for (uint32_t a = 0; a < n_aggs; a++) {
         if (v->val_data[a]) {
@@ -6715,7 +6859,7 @@ RAY_INLINE void agg_radix_visit_view(agg_radix_ctx_t* c, const agg_view_t* v, ui
         const int64_t i = r - v->base;
         uint64_t h = 1469598103934665603ULL;
         for (uint32_t k = 0; k < n_keys; k++) {
-            int64_t val = agg_read_key_i64_raw(c->key_cols[k]->type, v->key_attrs[k], v->key_data[k], i);
+            int64_t val = agg_read_key_i64_raw(c->key_cols[k]->type, v->key_sym_w[k], v->key_data[k], i);
             h ^= (uint64_t)val; h *= 1099511628211ULL;
         }
         h = agg_radix_fmix64(h);
@@ -6743,7 +6887,7 @@ RAY_INLINE void agg_radix_stage_view(agg_radix_ctx_t* c, const agg_view_t* v, ui
     int64_t* kdst = (int64_t*)rec;
     uint64_t h = 1469598103934665603ULL;
     for (uint32_t k = 0; k < n_keys; k++) {
-        int64_t val = agg_read_key_i64_raw(c->key_cols[k]->type, v->key_attrs[k], v->key_data[k], i);
+        int64_t val = agg_read_key_i64_raw(c->key_cols[k]->type, v->key_sym_w[k], v->key_data[k], i);
         kdst[k] = val;
         h ^= (uint64_t)val; h *= 1099511628211ULL;
     }
@@ -6837,7 +6981,7 @@ static void agg_radix_stage_block(agg_radix_stage_t* t, const agg_view_t* v, int
             case RAY_I16: STAGE_KEY(int16_t); break;
             case RAY_U8: case RAY_BOOL: STAGE_KEY(uint8_t); break;
             case RAY_SYM:
-                switch (v->key_attrs[k] & RAY_SYM_W_MASK) {
+                switch (v->key_sym_w[k] & RAY_SYM_W_MASK) {
                     case RAY_SYM_W8: STAGE_KEY(uint8_t); break;
                     case RAY_SYM_W16: STAGE_KEY(uint16_t); break;
                     case RAY_SYM_W32: STAGE_KEY(uint32_t); break;
@@ -6948,7 +7092,7 @@ static void agg_radix_stage_block_c(agg_radix_stage_t* t, const agg_view_t* v, i
                 case RAY_I16: STAGE_KEY(int16_t); break;
                 case RAY_U8: case RAY_BOOL: STAGE_KEY(uint8_t); break;
                 case RAY_SYM:
-                    switch (v->key_attrs[k] & RAY_SYM_W_MASK) {
+                    switch (v->key_sym_w[k] & RAY_SYM_W_MASK) {
                         case RAY_SYM_W8: STAGE_KEY(uint8_t); break;
                         case RAY_SYM_W16: STAGE_KEY(uint16_t); break;
                         case RAY_SYM_W32: STAGE_KEY(uint32_t); break;
@@ -8711,7 +8855,7 @@ static ray_t* agg_parts_emit(ray_op_ext_t* ext, agg_desc_t* d,
          * median and all streaming aggs produce a scalar out_type cell. */
         bool is_list = (vts[a]->out_type == RAY_LIST);
         ray_t* out = is_list ? ray_list_new(n_emit)
-                             : ray_vec_new(vts[a]->out_type, n_emit);
+                             : agg_out_new(vts[a], a, n_emit, input_count);
         if (!out || RAY_IS_ERR(out)) {
             for (uint32_t b = 0; b < a; b++) ray_release(outs[b]);
             ray_free_raw(pairs);
@@ -8936,7 +9080,7 @@ static void agg_radix_recount(agg_radix_ctx_t* c, ray_pool_t* pool) {
  * in-memory column.  Never decodes. */
 static int64_t agg_col_file_bytes(const ray_t* col) {
     if (!col || RAY_IS_ERR(col)) return 0;
-    if (col->type == RAY_ENCCOL) {
+    if (ray_is_stored(col)) {
         ray_enccol_t* e = ray_enccol_of((ray_t*)col);
         if (!e) return 0;
         if (e->kind == RAY_ENCCOL_SINGLE) return e->synthetic ? 0 : (int64_t)e->size;
@@ -8949,8 +9093,11 @@ static int64_t agg_col_file_bytes(const ray_t* col) {
         return b;
     }
     if (!ray_is_vec(col)) return 0;
-    const ray_t* base = (col->attrs & RAY_ATTR_SLICE) && col->slice_parent ? col->slice_parent : col;
-    return base->mmod == 1 ? col->len * (int64_t)col_esz(col) : 0;
+    const ray_t* base = ray_is_view(col) && col->slice_parent ? col->slice_parent : col;
+    if (base->mmod != 1) return 0;
+    /* an encoded column's file holds its payload (lanes, bits, none) */
+    if (base->enc & RAY_VENC_NONRESIDENT) return (int64_t)(ray_block_size((ray_t*)base) - RAY_HDR_SIZE);
+    return col->len * (int64_t)col_esz(col);
 }
 
 /* Re-scan or spill the later waves?  A re-scan reads the input columns once
@@ -9111,7 +9258,7 @@ typedef struct {
     ray_col_src_t*  src[AGG_RUN_MAX_KEYS];      /* a key read by range when staged */
     const void*     plain[AGG_RUN_MAX_KEYS];    /* or in place */
     int8_t          type[AGG_RUN_MAX_KEYS];
-    uint8_t         attrs[AGG_RUN_MAX_KEYS];
+    uint8_t         sym_w[AGG_RUN_MAX_KEYS];
     uint32_t        n_keys;
     int64_t         nrows, grain, ntasks;
     uint32_t        nw, n_parts;
@@ -9141,13 +9288,13 @@ static bool agg_run_views(const agg_run_ctx_t* c, int64_t r, int64_t hi, ray_col
                           const void** data, int8_t* ty, uint8_t* at, int64_t* i0, int64_t* n) {
     *n = hi - r;
     for (uint32_t k = 0; k < c->n_keys; k++) {
-        ty[k] = c->type[k]; at[k] = c->attrs[k];
+        ty[k] = c->type[k]; at[k] = c->sym_w[k];
         if (c->plain[k]) { data[k] = c->plain[k]; i0[k] = r; continue; }
         ray_col_range_t v;
         ray_t* err = ray_col_range(c->src[k], r, hi - r, &scr[k], &v);
         if (err) { if (c->fail) ray_scan_fail_note(c->fail, r, err); else ray_error_free(err); return false; }
         if (v.n <= 0) return false;
-        data[k] = v.data; ty[k] = v.type; at[k] = v.attrs; i0[k] = 0;
+        data[k] = v.data; ty[k] = v.type; at[k] = v.sym_w; i0[k] = 0;
         if (v.n < *n) *n = v.n;
     }
     return true;
@@ -9379,7 +9526,7 @@ static ray_t* exec_group_v2_count_runs(
         c.plain[k] = d.key_data[k];
         c.src[k] = c.plain[k] ? NULL : (d.key_srcs ? d.key_srcs[k] : NULL);
         if (!kok || (!c.plain[k] && !c.src[k])) { agg_desc_free(&d); return NULL; }
-        c.type[k] = kt; c.attrs[k] = d.key_attrs[k];
+        c.type[k] = kt; c.sym_w[k] = d.key_sym_w[k];
     }
     double avg = agg_run_sample(&c);
     if (avg < (ext->n_keys == 1 ? AGG_RUN_MIN_LEN_1 : AGG_RUN_MIN_LEN_N)) { agg_desc_free(&d); return NULL; }
@@ -9508,7 +9655,7 @@ static ray_t* exec_group_v2_parallel_radix(
             case RAY_I16: f->kind = AGG_CF_KEY_I16; break;
             case RAY_U8: case RAY_BOOL: f->kind = AGG_CF_KEY_U8; break;
             case RAY_SYM:
-                switch (d.rr.key_attrs[i] & RAY_SYM_W_MASK) {
+                switch (d.rr.key_sym_w[i] & RAY_SYM_W_MASK) {
                     case RAY_SYM_W8:  f->kind = AGG_CF_KEY_U8; break;
                     case RAY_SYM_W16: f->kind = AGG_CF_KEY_U16; break;
                     case RAY_SYM_W32: f->kind = AGG_CF_KEY_U32; break;
@@ -9772,7 +9919,7 @@ static ray_t* exec_group_v2_parallel_radix(
                 vc = d.val_srcs[a]->obj;
             } else if (d.val_data[a] && d.agg_syms[a]) {
                 ray_t* slot = ray_table_slot(tbl, d.agg_syms[a]);
-                vc = slot && slot->type != RAY_ENCCOL ? slot : NULL;
+                vc = slot && !ray_is_stored(slot) ? slot : NULL;
             }
             bool dup = false;
             for (uint32_t k = 0; k < n_keys && vc; k++)
@@ -10199,7 +10346,7 @@ static void agg_ts_idx_rows(void* raw, const agg_view_t* v, uint32_t wid, int64_
     uint32_t nkv = n_keys ? n_keys : 1;
     int8_t kt[nkv]; uint8_t ka[nkv]; const void* kd[nkv];
     for (uint32_t k = 0; k < n_keys; k++) {
-        kt[k] = c->key_cols[k]->type; ka[k] = v->key_attrs[k]; kd[k] = v->key_data[k];
+        kt[k] = c->key_cols[k]->type; ka[k] = v->key_sym_w[k]; kd[k] = v->key_data[k];
     }
     const int8_t kt0 = kt[0];
     const uint8_t ka0 = ka[0];
@@ -11404,15 +11551,30 @@ static ray_t* agg_index_streaming(const agg_vtable_t* vt, ray_t* x, ray_t* y,
     c.states = ray_alloc_raw((size_t)(c.ng + 2 * tasks) * vt->state_size);
     c.partial_groups = ray_alloc_raw((size_t)2 * tasks * sizeof(int64_t));
     ray_t* result = NULL;
+    ray_t* xd = NULL;
+    ray_t* yd = NULL;
     if (!c.states || !c.partial_groups) goto done;
     for (uint32_t t = 0; t < 2 * tasks; t++) c.partial_groups[t] = -1;
+    /* The tasks read their rows through ray_data: an encoded input is
+     * decoded once here (a plain copy for this call), never by each task
+     * racing to pin its own whole decode on the column. */
+    if (x && ray_is_vec(x) && (ray_is_fill(x) || ray_is_bits(x))) {
+        xd = ray_is_bits(x) ? ray_bits_decode(x) : ray_fill_decode_par(x);
+        if (!xd || RAY_IS_ERR(xd)) { if (xd && RAY_IS_ERR(xd)) ray_error_free(xd); xd = NULL; goto done; }
+        c.x = xd;
+    }
+    if (y && ray_is_vec(y) && (ray_is_fill(y) || ray_is_bits(y))) {
+        yd = ray_is_bits(y) ? ray_bits_decode(y) : ray_fill_decode_par(y);
+        if (!yd || RAY_IS_ERR(yd)) { if (yd && RAY_IS_ERR(yd)) ray_error_free(yd); yd = NULL; goto done; }
+        c.y = yd;
+    }
     ray_pool_dispatch(pool, agg_index_stream_init, &c, c.ng);
     ray_pool_dispatch_n(pool, agg_index_stream_reduce, &c, tasks);
     if (agg_cancelled() || atomic_load(&c.failed)) goto done;
     for (uint32_t t = 0; t < 2 * tasks; t++) if (c.partial_groups[t] >= 0)
         vt->merge(c.states + c.partial_groups[t] * vt->state_size,
                   c.states + (c.ng + t) * vt->state_size, NULL);
-    result = ray_vec_new(vt->out_type, c.ng);
+    result = agg_out_new(vt, -1, c.ng, nrows);
     if (!result || RAY_IS_ERR(result)) goto done;
     result->len = c.ng;
     agg_dense_emit_ctx_t emit = {.vt = vt, .out = result, .states = c.states,
@@ -11421,6 +11583,8 @@ static ray_t* agg_index_streaming(const agg_vtable_t* vt, ray_t* x, ray_t* y,
     if (atomic_load(&emit.any_null)) result->attrs |= RAY_ATTR_HAS_NULLS;
 done:
     ray_free_raw(c.states); ray_free_raw(c.partial_groups);
+    if (xd) ray_release(xd);
+    if (yd) ray_release(yd);
     if (agg_cancelled()) { ray_release(result); return ray_error("cancel", NULL); }
     return result ? result : ray_error("oom", NULL);
 }
@@ -11575,7 +11739,7 @@ static bool agg_sym_rank_build(ray_t* src, const int64_t* rows, int64_t nrows, a
     if (!held) return false;
     int64_t n = 0;
     for (int64_t i = 0; i < nrows; i++) {
-        int64_t c = ray_read_sym(data, rows[i], src->type, src->attrs);
+        int64_t c = ray_read_sym(data, rows[i], src->type, ray_sym_w(src));
         if (c < 0 || c >= raw.count) { ray_free_raw(held); return false; }
         if (!held[c]) { held[c] = 1; n++; }
     }
@@ -11650,12 +11814,23 @@ typedef struct {
 } agg_index_winners_t;
 static int64_t agg_index_winner(void* raw, const int64_t* rows, int64_t count) {
     agg_index_winners_t* c = raw;
-    const void* data = ray_data(c->src);
     if (c->kind == OP_FIRST || c->kind == OP_LAST) {
         bool last = c->kind == OP_LAST;
         if (!count || ray_interrupted()) return -1;
         if (!ray_vec_may_have_nulls(c->src) && c->src->type != RAY_SYM && c->src->type != RAY_STR)
             return rows[last ? count - 1 : 0];
+        if (RAY_UNLIKELY(ray_is_fill(c->src))) {     /* the lanes / codes / blocks: each row's own null */
+            for (int64_t j = 0; j < count; j++) {
+                if ((j & 65535) == 0 && ray_interrupted()) return -1;
+                int64_t row = rows[last ? count - 1 - j : j];
+                if (!ray_fill_is_null(c->src, row)) return row;
+            }
+            return -1;
+        }
+    }
+    const void* data = ray_data(c->src);
+    if (c->kind == OP_FIRST || c->kind == OP_LAST) {
+        bool last = c->kind == OP_LAST;
 #define INDEX_FIRST_VALID(TYPE, VALID) do { \
             const TYPE* values = data; \
             for (int64_t j = 0; j < count; j++) { \
@@ -11686,16 +11861,19 @@ static int64_t agg_index_winner(void* raw, const int64_t* rows, int64_t count) {
     struct ray_sym_domain_s* dom = ray_sym_vec_domain(c->src);
     ray_sym_domain_raw_t vocab;
     bool vocab_ok = ray_sym_domain_raw_pin(dom, &vocab);
+    int64_t ord = ray_sym_domain_ordered(dom);     /* positions below it compare as integers */
     for (int64_t j = 0; j < count; j++) {
         if ((j & 65535) == 0 && ray_interrupted()) return -1;
         int64_t r = rows[c->kind == OP_LAST ? count - 1 - j : j];
         if (ray_vec_is_null(c->src, r)) continue;
         if (best < 0) best = r;
         if (c->kind == OP_FIRST || c->kind == OP_LAST) break;
-        int64_t ir = ray_read_sym(data, r, c->src->type, c->src->attrs);
-        int64_t ib = ray_read_sym(data, best, c->src->type, c->src->attrs);
+        int64_t ir = ray_read_sym(data, r, c->src->type, ray_sym_w(c->src));
+        int64_t ib = ray_read_sym(data, best, c->src->type, ray_sym_w(c->src));
         int cmp;
-        if (c->rank) {
+        if ((uint64_t)ir < (uint64_t)ord && (uint64_t)ib < (uint64_t)ord) {
+            cmp = (ir > ib) - (ir < ib);
+        } else if (c->rank) {
             uint32_t a = agg_sym_rank_of(c->rank, ir), b = agg_sym_rank_of(c->rank, ib);
             cmp = (a > b) - (a < b);
         } else if (vocab_ok && ir >= 0 && ib >= 0 && ir < vocab.count && ib < vocab.count) {
@@ -11720,12 +11898,23 @@ typedef struct {
     const int64_t* offsets;
     const int64_t* counts;
     ray_t** values;
+    bool enc;                 /* each group's rows as Packed positions */
     _Atomic(bool) failed;
 } agg_index_vectors_t;
 static void agg_index_vectors_run(void* raw, uint32_t wid, int64_t start, int64_t end) {
     (void)wid; agg_index_vectors_t* c = raw;
     for (int64_t g = start; g < end && !agg_cancelled(); g++) {
-        ray_t* value = ray_vec_new(RAY_I64, c->counts[g]);
+        const int64_t* src = c->rows + c->offsets[g];
+        int64_t cnt = c->counts[g];
+        /* a group's rows ascend: its first and last bound the lanes */
+        ray_t* value = c->enc && cnt > 0 ? ray_packed_from_i64(RAY_I64, src, cnt, src[0], src[cnt - 1]) : NULL;
+        if (!value) {
+            value = ray_vec_new(RAY_I64, cnt);
+            if (value && !RAY_IS_ERR(value)) {
+                value->len = cnt;
+                memcpy(ray_data(value), src, (size_t)cnt * sizeof(int64_t));
+            }
+        }
         if (!value || RAY_IS_ERR(value)) {
             /* the failed vector's error, made on this task and owned here;
              * ray_release leaves an error object (#1848) */
@@ -11733,12 +11922,10 @@ static void agg_index_vectors_run(void* raw, uint32_t wid, int64_t start, int64_
             atomic_store(&c->failed, true);
             return;
         }
-        value->len = c->counts[g];
-        memcpy(ray_data(value), c->rows + c->offsets[g], (size_t)value->len * sizeof(int64_t));
         c->values[g] = value;
     }
 }
-ray_t* agg_group_indices(ray_t* source) {
+ray_t* agg_group_indices(ray_t* source, bool enc) {
     ray_pool_t* pool = ray_pool_get();
     int64_t n = source->len;
     if (n > INT32_MAX || !ray_pool_par_dispatch_ok(pool, n, RAY_PARALLEL_THRESHOLD) ||
@@ -11773,7 +11960,7 @@ ray_t* agg_group_indices(ray_t* source) {
     if (!values || RAY_IS_ERR(values)) goto failed;
     memset(ray_data(values), 0, (size_t)ng * sizeof(ray_t*));
     values->len = ng;
-    agg_index_vectors_t emit = {rows, offsets, scratch, ray_data(values), false};
+    agg_index_vectors_t emit = {rows, offsets, scratch, ray_data(values), enc, false};
     ray_group_dispatch(agg_index_vectors_run, &emit, scratch, ng);
     if (agg_cancelled() || atomic_load(&emit.failed)) goto failed;
     result = ray_dict_new(keys, values);
@@ -11893,13 +12080,22 @@ static ray_t* agg_indexed_run(ray_graph_t* g, ray_op_t* op, ray_t* tbl,
             ray_op_ext_t* ye = find_ext(g, ext->agg_ins2[a]);
             ray_t* ycol = ray_table_col(tbl, ye->sym);
             if (ycol && RAY_IS_ERR(ycol)) { ray_release(result); result = ycol; goto var_pre_fail; }
+            g_agg_out_cur = a;
             col = agg_index_streaming(agg_vt(g, kind, src->type), src,
                 ycol, &groups, rows, offsets, nrows, param);
+            g_agg_out_cur = -1;
         } else if (kind == OP_COUNT) {
-            col = ray_vec_new(RAY_I64, ng);
-            if (col && !RAY_IS_ERR(col)) { col->len = ng; memcpy(ray_data(col), counts, (size_t)ng * sizeof(int64_t)); }
-        } else col = agg_index_streaming(agg_vt(g, kind, src ? src->type : RAY_I64),
-                                        src, NULL, &groups, rows, offsets, nrows, param);
+            col = agg_out_new(agg_resolve(OP_COUNT, RAY_I64), a, ng, nrows);
+            if (col && !RAY_IS_ERR(col)) {
+                if (ray_is_packed(col)) for (int64_t i = 0; i < ng; i++) agg_put_lane(col, i, counts[i]);
+                else memcpy(ray_data(col), counts, (size_t)ng * sizeof(int64_t));
+            }
+        } else {
+            g_agg_out_cur = a;
+            col = agg_index_streaming(agg_vt(g, kind, src ? src->type : RAY_I64),
+                                      src, NULL, &groups, rows, offsets, nrows, param);
+            g_agg_out_cur = -1;
+        }
 emit_col:
         if (!col || RAY_IS_ERR(col)) { ray_release(result); result = col; goto var_pre_fail; }
         ray_profile_tick("indexed: emitted aggregate");
@@ -12216,7 +12412,7 @@ static inline __attribute__((always_inline)) void agg_firstn_hash_block(uint64_t
             break;
         }
         case RAY_SYM:
-            switch (col->attrs & RAY_SYM_W_MASK) {
+            switch (ray_sym_w(col)) {
                 case RAY_SYM_W8: {
                     const uint8_t* d = (const uint8_t*)data + b;
                     for (int64_t i = 0; i < n; i++) AGG_FIRSTN_MIX(h[i], (int64_t)d[i]);
@@ -12247,7 +12443,7 @@ static inline __attribute__((always_inline)) void agg_firstn_hash_block(uint64_t
 /* agg_firstn_hash_block over a type and SYM width instead of a column:
  * the staged passes' instance (a view's width is per piece), kept apart so
  * the plain passes keep their code. */
-static inline __attribute__((always_inline)) void agg_firstn_hash_raw(uint64_t* h, int8_t type, uint8_t attrs,
+static inline __attribute__((always_inline)) void agg_firstn_hash_raw(uint64_t* h, int8_t type, uint8_t sym_w,
                                   const void* data, int64_t b, int64_t n) {
     switch (type) {
         case RAY_TIMESPAN: case RAY_I64: case RAY_TIMESTAMP: {
@@ -12271,7 +12467,7 @@ static inline __attribute__((always_inline)) void agg_firstn_hash_raw(uint64_t* 
             break;
         }
         case RAY_SYM:
-            switch (attrs & RAY_SYM_W_MASK) {
+            switch (sym_w & RAY_SYM_W_MASK) {
                 case RAY_SYM_W8: {
                     const uint8_t* d = (const uint8_t*)data + b;
                     for (int64_t i = 0; i < n; i++) AGG_FIRSTN_MIX(h[i], (int64_t)d[i]);
@@ -12295,7 +12491,7 @@ static inline __attribute__((always_inline)) void agg_firstn_hash_raw(uint64_t* 
             }
             break;
         default:   /* admission keeps every other type out */
-            for (int64_t i = 0; i < n; i++) AGG_FIRSTN_MIX(h[i], agg_read_key_i64_raw(type, attrs, data, b + i));
+            for (int64_t i = 0; i < n; i++) AGG_FIRSTN_MIX(h[i], agg_read_key_i64_raw(type, sym_w, data, b + i));
             break;
     }
 }
@@ -12376,10 +12572,10 @@ static void agg_firstn_fn(void* raw, uint32_t wid, int64_t start, int64_t end) {
 /* Key k at row r through the cursor set: in place for a plain key, else
  * from its cursor's view.  *err set on a range error. */
 static inline int64_t agg_firstn_key_cur(const agg_rr_t* rr, agg_curs_t* cs, uint32_t k, int64_t r, ray_t** err) {
-    if (!rr->srcs[k]) return agg_read_key_i64_raw(rr->key_types[k], rr->key_attrs[k], rr->plain[k], r);
+    if (!rr->srcs[k]) return agg_read_key_i64_raw(rr->key_types[k], rr->key_sym_w[k], rr->plain[k], r);
     const ray_col_range_t* v;
     if ((*err = ray_col_cursor_at(&cs->cur[k], r, &v)) != NULL) return 0;
-    return agg_read_key_i64_raw(rr->key_types[k], v->attrs, v->data, r - v->start);
+    return agg_read_key_i64_raw(rr->key_types[k], v->sym_w, v->data, r - v->start);
 }
 
 /* Pass 1 over staged keys: the first group_limit distinct tuples from the
@@ -12503,7 +12699,7 @@ static void agg_firstn_piece(void* ctx, uint32_t wid, int64_t b, int64_t e, cons
     for (int64_t i = 0; i < n; i++) t->hb[i] = AGG_FIRSTN_SEED;
     for (uint32_t k = 0; k < nk; k++) {
         kd[k] = rr->srcs[k] ? p[k].data : (const char*)rr->plain[k] + (size_t)b * rr->esz[k];
-        ka[k] = rr->srcs[k] ? p[k].attrs : rr->key_attrs[k];
+        ka[k] = rr->srcs[k] ? p[k].sym_w : rr->key_sym_w[k];
         agg_firstn_hash_raw(t->hb, rr->key_types[k], ka[k], kd[k], 0, n);
     }
     const uint32_t bshift = 64 - set->bbits;
@@ -12583,7 +12779,7 @@ typedef struct {
     ray_enc_vview_t* vv;
     uint32_t        ri;          /* runs: the current run */
     const void*     data;        /* values: element 0 is the segment's row 0 */
-    uint8_t         attrs;
+    uint8_t         sym_w;
 } agg_firstn_kr_t;
 
 static inline int64_t agg_firstn_run_val(const ray_enc_vview_t* vv, uint32_t r) {
@@ -12602,7 +12798,7 @@ static ray_t* agg_firstn_kr_open(const agg_rr_t* rr, agg_curs_t* cs, uint32_t k,
     if (kr->runs) return NULL;
     if (!rr->srcs[k]) {
         kr->data = (const char*)rr->plain[k] + (size_t)b * rr->esz[k];
-        kr->attrs = rr->key_attrs[k];
+        kr->sym_w = rr->key_sym_w[k];
         return NULL;
     }
     const ray_col_range_t* v;
@@ -12610,8 +12806,8 @@ static ray_t* agg_firstn_kr_open(const agg_rr_t* rr, agg_curs_t* cs, uint32_t k,
     kr->data = NULL;                   /* the segment across views (a published materialization
                                         * read from an earlier row): the caller walks it */
     if (v->start > b || v->start + v->n < b + len) return NULL;
-    kr->data = (const char*)v->data + (size_t)(b - v->start) * ray_sym_elem_size(v->type, v->attrs);
-    kr->attrs = v->attrs;
+    kr->data = (const char*)v->data + (size_t)(b - v->start) * ray_sym_elem_size(v->type, v->sym_w);
+    kr->sym_w = v->sym_w;
     return NULL;
 }
 
@@ -12679,7 +12875,7 @@ static int agg_firstn_runs(agg_firstn_piece_t* t, agg_curs_t* cs, ray_enc_vview_
                 oval = agg_firstn_run_val(o.vv, o.ri);
                 span_end = o.vv->run_ends.h[o.ri] < e ? o.vv->run_ends.h[o.ri] : e;
             } else {
-                oval = agg_read_key_i64_raw(rr->key_types[ok], o.attrs, o.data, row);
+                oval = agg_read_key_i64_raw(rr->key_types[ok], o.sym_w, o.data, row);
                 span_end = row + 1;
             }
             int64_t z1 = z + 1;        /* the indices the span covers */
@@ -13221,7 +13417,8 @@ static ray_t* exec_group_v2_run_inner(ray_graph_t* g, ray_op_t* op, ray_t* tbl,
     ks.plain = (const void**)(ks.srcs + nkc);
     ks.esz   = (uint8_t*)(ks.plain + nkc);
     ks.types = (int8_t*)(ks.esz + nkc);
-    ks.attrs = (uint8_t*)(ks.types + nkc);
+    ks.sym_w = (uint8_t*)(ks.types + nkc);
+    ks.standins = standins;
     ray_t* result = NULL;
     bool staged = false;
     for (uint32_t k = 0; k < nk; k++) {
@@ -13245,15 +13442,15 @@ static ray_t* exec_group_v2_run_inner(ray_graph_t* g, ray_op_t* op, ray_t* tbl,
             if (key_cols[k] && RAY_IS_ERR(key_cols[k])) { result = key_cols[k]; key_cols[k] = NULL; goto out; }
         }
         ks.types[k] = key_cols[k]->type;
-        ks.attrs[k] = key_cols[k]->attrs;
-        ks.esz[k] = ray_sym_elem_size(key_cols[k]->type, key_cols[k]->attrs);
+        ks.sym_w[k] = ray_sym_w(key_cols[k]);
+        ks.esz[k] = ray_sym_elem_size(key_cols[k]->type, ray_sym_w(key_cols[k]));
         ks.plain[k] = ks.srcs[k] ? NULL : ray_data(key_cols[k]);
         if (key_cols[k]->type != RAY_SYM && ray_vec_may_have_nulls(key_cols[k]))
             route_stats.nullable_key = true;
     }
     ray_scan_fail_init(&ks.fail);
     ks.rr = (agg_rr_t){ .srcs = ks.srcs, .plain = ks.plain, .esz = ks.esz,
-        .key_types = ks.types, .key_attrs = ks.attrs,
+        .key_types = ks.types, .key_sym_w = ks.sym_w,
         .n_src = nk, .n_keys = nk, .n_aggs = 0, .fail = &ks.fail, .staged = staged };
     result = exec_group_v2_run_keys(g, op, tbl, nrows, sel, sel_prefix, n_sel, group_limit, efp,
                                     ext, key_cols, key_syms, &ks);
@@ -13926,14 +14123,22 @@ ray_t* agg_run_one(const agg_vtable_t* vt, ray_t* val_col,
     for (int64_t gi = 0; gi < ngroups; gi++)
         vt->init(states + (size_t)gi * vt->state_size);
 
+    /* a Bits column: a byte copy for this run (the batch reads rows by
+     * group id), never its pinned decode */
+    ray_t* bytes = !(val_col && ray_is_vec(val_col)) ? NULL
+                 : ray_is_bits(val_col) ? ray_bits_decode(val_col)
+                 : ray_is_fill(val_col) ? ray_fill_decode_par(val_col) : NULL;   /* for this run only */
+    if (bytes && RAY_IS_ERR(bytes)) { ray_free_raw(states); return bytes; }
+    if (bytes) val_col = bytes;
     ray_valid_t valid = { val_col ? ray_data(val_col) : NULL,
                           val_col ? val_col->type : RAY_I64,
                           val_col ? ray_vec_may_have_nulls(val_col) : false };
     const void* vals = val_col ? ray_data(val_col) : NULL;
     vt->update_batch(states, vt->state_size, gids, vals, &valid, nrows, NULL);
+    if (bytes) ray_release(bytes);
 
     bool is_list = (vt->out_type == RAY_LIST);
-    ray_t* out = is_list ? ray_list_new(ngroups) : ray_vec_new(vt->out_type, ngroups);
+    ray_t* out = is_list ? ray_list_new(ngroups) : agg_out_new(vt, -1, ngroups, nrows);
     if (!out || RAY_IS_ERR(out)) {
         if (vt->destroy)
             for (int64_t gi = 0; gi < ngroups; gi++)
@@ -13967,12 +14172,26 @@ ray_t* agg_run_one_bin(const agg_vtable_t* vt, ray_t* x_col, ray_t* y_col,
     for (int64_t gi = 0; gi < ngroups; gi++)
         vt->init(states + (size_t)gi * vt->state_size);
 
+    /* generated encodings (vec/fill.h): plain copies for this run only */
+    ray_t* xb = x_col && ray_is_vec(x_col) && ray_is_fill(x_col) ? ray_fill_decode_par(x_col) : NULL;
+    ray_t* yb = y_col == x_col ? xb : y_col && ray_is_vec(y_col) && ray_is_fill(y_col) ? ray_fill_decode_par(y_col) : NULL;
+    if ((xb && RAY_IS_ERR(xb)) || (yb && RAY_IS_ERR(yb))) {
+        ray_t* e = xb && RAY_IS_ERR(xb) ? xb : yb;
+        if (xb && !RAY_IS_ERR(xb)) ray_release(xb);
+        if (yb && yb != xb && !RAY_IS_ERR(yb)) ray_release(yb);
+        ray_free_raw(states);
+        return e;
+    }
+    if (xb) x_col = xb;
+    if (yb) y_col = yb;
     ray_valid_t vx = { ray_data(x_col), x_col->type,
                        ray_vec_may_have_nulls(x_col) };
     ray_valid_t vy = { ray_data(y_col), y_col->type,
                        ray_vec_may_have_nulls(y_col) };
     vt->update_batch2(states, vt->state_size, gids,
                       ray_data(x_col), ray_data(y_col), &vx, &vy, nrows, NULL);
+    if (yb && yb != xb) ray_release(yb);
+    if (xb) ray_release(xb);
 
     ray_t* out = ray_vec_new(vt->out_type, ngroups);
     if (!out || RAY_IS_ERR(out)) {

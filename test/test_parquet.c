@@ -2184,7 +2184,7 @@ static test_result_t test_pq_splayed_inline_indexes(void) {
         ray_t* plain = ray_vec_from_raw(RAY_I32,ray_data(x),x->len);
         ray_t* want = ray_index_chunk_zone_compute(plain,16);
         TEST_ASSERT_TRUE(want && !RAY_IS_ERR(want));
-        const ray_index_t* g = ray_index_payload(x->index);
+        const ray_index_t* g = ray_index_payload(ray_vec_index(x));
         const ray_index_t* w = ray_index_payload(want);
         TEST_ASSERT_EQ_I(g->u.chunk_zone.n_chunks,4);
         TEST_ASSERT_EQ_I(memcmp(ray_data(g->u.chunk_zone.mins),ray_data(w->u.chunk_zone.mins),4*8),0);
@@ -2269,7 +2269,7 @@ static test_result_t test_pq_chunk_flush_error(void) {
     char dir[160]; snprintf(dir,sizeof(dir),"/tmp/rayforce-pq-flush-%d",(int)getpid());
     struct rlimit old, lim;
     TEST_ASSERT_EQ_I(getrlimit(RLIMIT_FSIZE,&old),0);
-    lim = old; lim.rlim_cur = 32 + 5003*4 - 1;
+    lim = old; lim.rlim_cur = RAY_HDR_SIZE + 5003*4 - 1;
     void (*prev)(int) = signal(SIGXFSZ,SIG_IGN);
     pq_set_layout(NULL);
     TEST_ASSERT_EQ_I(setrlimit(RLIMIT_FSIZE,&lim),0);
@@ -2667,6 +2667,7 @@ static int64_t pq_sym_count(const char* dir) {
     uint8_t head[12];
     int64_t count = -1;
     if (f && fread(head, 1, 12, f) == 12) memcpy(&count, head + 4, 8);
+    if (count > 0) count &= (int64_t)0xFFFFFFFF;   /* the count; the high 32 bits: the ordered prefix */
     if (f) fclose(f);
     return count;
 }
@@ -2890,7 +2891,7 @@ static test_result_t test_pq_sym_grouped_layout(void) {
             int64_t distinct = 0, run1 = 0;
             for (int64_t p = 0; p < words; p++) { first[p] = -1; again[p] = 0; }
             for (int64_t r = 0; r < rows; r++) {
-                int64_t p = ray_read_sym(ray_data(s), r, RAY_SYM, s->attrs);
+                int64_t p = ray_read_sym(ray_data(s), r, RAY_SYM, ray_sym_w(s));
                 if (p <= 0 || p >= words) continue;
                 if (first[p] < 0) { first[p] = r; distinct++; }
                 else if (first[p] * groups / rows != r * groups / rows) again[p] = 1;
@@ -3439,7 +3440,7 @@ static bool pq_edge_check(const char* dir, int64_t rows, pq_synth_fn fn, const c
             ok = text && ray_str_len(text) == len && (!len || !memcmp(ray_str_ptr(text), want, len));
             if (!ok) fprintf(stderr, "  [%s] col %d row %lld: want len %u, got len %lld pos %lld\n", what, c, (long long)r,
                              len, text ? (long long)ray_str_len(text) : -1LL,
-                             (long long)ray_read_sym(ray_data(s), r, RAY_SYM, s->attrs));
+                             (long long)ray_read_sym(ray_data(s), r, RAY_SYM, ray_sym_w(s)));
         }
     }
     ray_release(t);
@@ -5849,6 +5850,7 @@ static int64_t pq_symfile_count(const char* path) {
     uint8_t head[12];
     int64_t count = -1;
     if (f && fread(head, 1, 12, f) == 12) memcpy(&count, head + 4, 8);
+    if (count > 0) count &= (int64_t)0xFFFFFFFF;   /* the count; the high 32 bits: the ordered prefix */
     if (f) fclose(f);
     return count;
 }
@@ -5919,7 +5921,7 @@ static int64_t pq_col_distinct(const char* dir, int c) {
         memset(seen, 0, (size_t)words);
         seen[0] = 1;
         for (int64_t r = 0; r < col->len; r++) {
-            int64_t pos = ray_read_sym(ray_data(col), r, RAY_SYM, col->attrs);
+            int64_t pos = ray_read_sym(ray_data(col), r, RAY_SYM, ray_sym_w(col));
             if (pos >= 0 && pos < words && !seen[pos]) { seen[pos] = 1; n++; }
         }
     } else n = -1;
@@ -5973,7 +5975,7 @@ static test_result_t test_pq_sym_prefix_bounds(void) {
             for (int64_t v = 0; v * RAY_ENC_VEC < rows; v++) {
                 uint32_t mn = UINT32_MAX, mx = 0; bool have = false;
                 for (int64_t r = v * RAY_ENC_VEC; r < rows && r < (v + 1) * RAY_ENC_VEC; r++) {
-                    if (ray_read_sym(ray_data(col), r, RAY_SYM, col->attrs) == 0) continue;   /* null */
+                    if (ray_read_sym(ray_data(col), r, RAY_SYM, ray_sym_w(col)) == 0) continue;   /* null */
                     ray_t* a = ray_sym_vec_cell(col, r);
                     uint32_t p = pq_pfx4(ray_str_ptr(a), ray_str_len(a));
                     if (p < mn) mn = p;
@@ -6311,7 +6313,7 @@ static test_result_t test_pq_stage_early_sym_count(void) {
             snprintf(path, sizeof(path), "%s/%s", dir, names[1 + c]);
             FILE* f = fopen(path, "rb");
             ray_t hdr;
-            if (f && fread(&hdr, 1, 32, f) == 32 && ray_col_gen_of(&hdr) == 2) saved[c] = (int64_t)hdr.rc;
+            if (f && fread(&hdr, 1, RAY_HDR_SIZE, f) == RAY_HDR_SIZE && ray_col_gen_of(&hdr) == 2) saved[c] = (int64_t)hdr.rc;
             if (f) fclose(f);
         }
         int64_t lo = saved[0] < saved[1] ? saved[0] : saved[1], hi = saved[0] < saved[1] ? saved[1] : saved[0];

@@ -55,7 +55,6 @@ static test_result_t test_type_sizes_known_types(void) {
     TEST_ASSERT_EQ_U(ray_type_sizes[RAY_TIMESTAMP], 8);
     TEST_ASSERT_EQ_U(ray_type_sizes[RAY_TIMESPAN], 8);
     TEST_ASSERT_TRUE(RAY_TIMESPAN != RAY_SEL);
-    TEST_ASSERT_TRUE(RAY_TIMESPAN != RAY_ENCCOL);
     TEST_ASSERT_EQ_U(ray_type_sizes[RAY_GUID], 16);
 
     PASS();
@@ -97,7 +96,7 @@ static test_result_t test_type_sizes_pointer_types(void) {
 
     /* SEL has no fixed element size */
     TEST_ASSERT_EQ_U(ray_type_sizes[RAY_SEL], 0);
-    TEST_ASSERT_EQ_U(ray_type_sizes[RAY_ENCCOL], 0);
+    TEST_ASSERT_EQ_U(ray_type_sizes[15], 0);   /* 15 is unused */
 
     PASS();
 }
@@ -194,7 +193,7 @@ static test_result_t test_fn_name_builtin(void) {
 
     /* The pointer must be inside the function object's aux region
      * (offset 2 from the aux base). */
-    TEST_ASSERT_EQ_PTR(sum_name, (const char*)sum->aux + 2);
+    TEST_ASSERT_EQ_PTR(sum_name, (const char*)sum->b16 + 2);
 
     PASS();
 }
@@ -253,7 +252,7 @@ static test_result_t test_timespan_storage_tag(void) {
     TEST_ASSERT_FALSE(ray_vec_is_null(vector, 1));
     TEST_ASSERT_FALSE(ray_vec_is_null(vector, 2));
     ray_release(vector);
-    const int8_t internal[] = {RAY_SEL, RAY_ENCCOL};
+    const int8_t internal[] = {RAY_SEL, 15};   /* 15 is unused */
     for (size_t i = 0; i < sizeof(internal); i++) {
         ray_t* bad = ray_vec_new(internal[i], 1);
         TEST_ASSERT_TRUE(RAY_IS_ERR(bad));

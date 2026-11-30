@@ -26,6 +26,9 @@
 #include "mem/heap.h"
 #include "mem/cow.h"
 #include "vec/growth.h"
+#include "vec/bits.h"
+#include "vec/fill.h"
+#include "vec/gen.h"
 #include "table/sym.h"
 #include "table/domain.h"
 #include "vec/embedding.h"
@@ -47,16 +50,16 @@ static int pair_cmp_idx_then_k(const void* a, const void* b) {
 }
 
 /* Sentinel null test on a raw generation-0 element array.  F64/F32 use
- * (x != x) to detect any NaN bit pattern; SYM tests id 0 at the width class
- * in `attrs`; BOOL/U8 are non-nullable and return false. */
-bool ray_raw_is_null(int8_t type, uint8_t attrs, const void* p, int64_t idx) {
+ * (x != x) to detect any NaN bit pattern; SYM tests id 0 at width code
+ * `sym_w`; BOOL/U8 are non-nullable and return false. */
+bool ray_raw_is_null(int8_t type, uint8_t sym_w, const void* p, int64_t idx) {
     switch (type) {
         case RAY_F64: { double x = ((const double*)p)[idx]; return x != x; }
         case RAY_F32: { float x = ((const float*)p)[idx];   return x != x; }
         case RAY_I64: case RAY_TIMESPAN: case RAY_TIMESTAMP: return ((const int64_t*)p)[idx] == NULL_I64;
         case RAY_I32: case RAY_DATE: case RAY_TIME: return ((const int32_t*)p)[idx] == NULL_I32;
         case RAY_I16: return ((const int16_t*)p)[idx] == NULL_I16;
-        case RAY_SYM: return ray_read_sym(p, idx, RAY_SYM, attrs) == 0;
+        case RAY_SYM: return ray_read_sym(p, idx, RAY_SYM, sym_w) == 0;
         case RAY_STR: return ((const ray_str_t*)p)[idx].len == 0;
         case RAY_GUID: {
             /* GUID null = 16 all-zero bytes (canonical convention). */
@@ -72,7 +75,7 @@ bool ray_raw_is_null(int8_t type, uint8_t attrs, const void* p, int64_t idx) {
  * payload[idx] equals the type-correct NULL_* sentinel.  SYM is resolved
  * (width-aware) by ray_vec_is_null before it gets here. */
 static inline bool sentinel_is_null(const ray_t* v, int64_t idx) {
-    return ray_raw_is_null(v->type, v->attrs, ray_data((ray_t*)v), idx);
+    return ray_raw_is_null(v->type, ray_sym_w(v), ray_data((ray_t*)v), idx);
 }
 
 /* In-place drop of attached index — caller must hold a unique ref (rc==1)
@@ -80,43 +83,14 @@ static inline bool sentinel_is_null(const ray_t* v, int64_t idx) {
  * index before writing.  HAS_NULLS was preserved through the attachment
  * so it needs no restoration.
  *
- * Shared-index case: `v` may share its index ray_t with another vec
- * (e.g. after ray_cow followed by ray_retain_owned_refs, both copies
- * point at the same RAY_INDEX with rc==2).  We must NOT clobber the
- * saved-aux bytes inside a shared index — the other holder still
- * reads them.  Detect rc>1 and copy the saved pointers via
- * ray_index_retain_saved instead of moving them out. */
+ * The sidecar may be shared with another header copy (ray_cow retains it):
+ * dropping this vector's reference leaves the other holder's index intact,
+ * and the sidecar never releases a mapped (passenger) index. */
 static inline void vec_drop_index_inplace(ray_t* v) {
     /* Any payload/length mutation invalidates the physical-order promise,
      * even when no accelerator index is attached. */
     v->attrs &= (uint8_t)~RAY_ATTR_SORTED;
-    if (!(v->attrs & RAY_ATTR_HAS_INDEX)) return;
-    ray_t* idx = v->index;
-    ray_index_t* ix = ray_index_payload(idx);
-    /* A mapped index (mmod 1) rides the column file's mapping: copies of
-     * the column borrow it without a reference, and the mapping's owner
-     * unmaps it.  Dropping it from a vector only detaches it — the
-     * snapshot stays for the other holders and nothing is released. */
-    bool mapped = idx->mmod == 1;
-    bool shared = mapped || ray_atomic_load(&idx->rc) > 1;
-
-    if (shared) {
-        /* Take our own retained references to the saved-pointer slots
-         * (str_pool etc.) so the bytes we copy into v->aux
-         * are validly owned by v.  Leave the index's snapshot intact for
-         * the other holder. */
-        ray_index_retain_saved(ix);
-    }
-    memcpy(v->aux, ix->saved_aux, 16);
-    if (!shared) {
-        /* Sole owner: about to release idx, so neutralize its snapshot
-         * to prevent ray_index_release_saved from double-releasing the
-         * pointers we just transferred to v. */
-        memset(ix->saved_aux, 0, 16);
-        ix->saved_attrs = 0;
-    }
-    v->attrs &= (uint8_t)~RAY_ATTR_HAS_INDEX;
-    if (!mapped) ray_release(idx);
+    ray_vec_side_drop(v);
 }
 
 /* An append that grows `v` in place keeps a hash index: it is taken off v
@@ -125,7 +99,7 @@ static inline void vec_drop_index_inplace(ray_t* v) {
  * mutation drops it.  Returns the taken index, or NULL. */
 static inline ray_t* vec_take_index_for_append(ray_t* v) {
     v->attrs &= (uint8_t)~RAY_ATTR_SORTED;
-    if (!(v->attrs & RAY_ATTR_HAS_INDEX)) return NULL;
+    if (!ray_vec_index(v)) return NULL;
     ray_t* keep = ray_index_append_take(v);
     if (!keep) vec_drop_index_inplace(v);
     return keep;
@@ -143,7 +117,7 @@ static inline void vec_index_untake(ray_t* vec, const ray_t* original, ray_t* ke
  * Capacity helpers
  *
  * A vector's capacity is determined by its buddy order:
- *   capacity = (2^order - 32) / elem_size
+ *   capacity = (2^order - RAY_HDR_SIZE) / elem_size
  * Growth requests include header-aware buddy rounding or explicit direct-block
  * doubling; payload alone is not pre-rounded.
  * -------------------------------------------------------------------------- */
@@ -153,7 +127,7 @@ static int64_t vec_capacity(ray_t* vec) {
      * mmap'd blocks (exact size - prefix - header); the latter carry a sentinel
      * order, so 1<<order would be garbage. */
     size_t data_space = ray_block_data_bytes(vec);
-    uint8_t esz = ray_sym_elem_size(vec->type, vec->attrs);
+    uint8_t esz = ray_sym_elem_size(vec->type, ray_sym_w(vec));
     if (esz == 0) return 0;
     return (int64_t)(data_space / esz);
 }
@@ -182,7 +156,7 @@ ray_t* ray_vec_new(int8_t type, int64_t capacity) {
     v->type = type;
     v->len = 0;
     v->attrs = 0;
-    memset(v->aux, 0, 16);
+    ray_hdr_clear_ext(v);
     if (type == RAY_STR) v->str_pool = NULL;
 
     return v;
@@ -212,8 +186,9 @@ ray_t* ray_sym_vec_new(uint8_t sym_width, int64_t capacity) {
 
     v->type = RAY_SYM;
     v->len = 0;
-    v->attrs = sym_width;  /* lower 2 bits encode width */
-    memset(v->aux, 0, 16);
+    v->attrs = 0;
+    ray_sym_set_w(v, sym_width);   /* the width is the Codes encoding */
+    ray_hdr_clear_ext(v);
     /* Every SYM vec carries a non-NULL resolution domain.  This is the
      * single chokepoint all runtime SYM vec construction funnels through;
      * loaded columns are patched in src/store/col.c.  The singleton is
@@ -237,7 +212,7 @@ ray_t* ray_sym_vec_new(uint8_t sym_width, int64_t capacity) {
 void ray_sym_vec_adopt_domain(ray_t* out, ray_t* in) {
     if (!out || !in) return;
     if (out->type != RAY_SYM || in->type != RAY_SYM) return;
-    if (out->attrs & RAY_ATTR_SLICE) return;
+    if (ray_is_view(out)) return;
 
     struct ray_sym_domain_s* dom = ray_sym_vec_domain(in);
     if (out->sym_domain == dom) return;
@@ -252,13 +227,13 @@ void ray_sym_vec_adopt_domain(ray_t* out, ray_t* in) {
 static __attribute__((cold, noinline))
 ray_t* vec_splice_slice_cow(ray_t* vec, int64_t idx, const void* src,
                             int64_t count, bool scalar) {
-    uint8_t esz = ray_sym_elem_size(vec->type, vec->attrs);
+    uint8_t esz = ray_sym_elem_size(vec->type, ray_sym_w(vec));
     size_t required;
     if (!ray_cell_growth_bytes(vec->len, count, esz, &required))
         return ray_error("oom", NULL);
     int64_t len = vec->len + count;
     ray_t* out = vec->type == RAY_SYM
-        ? ray_sym_vec_new(vec->attrs & RAY_SYM_W_MASK, len)
+        ? ray_sym_vec_new(ray_sym_w(vec), len)
         : ray_vec_new(vec->type, len);
     if (!out || RAY_IS_ERR(out))
         return out ? out : ray_error("oom", NULL);
@@ -274,7 +249,7 @@ ray_t* vec_splice_slice_cow(ray_t* vec, int64_t idx, const void* src,
     out->len = len;
     if (vec->type == RAY_SYM) ray_sym_vec_adopt_domain(out, vec);
     out->attrs |= (vec->attrs | vec->slice_parent->attrs) & RAY_ATTR_HAS_NULLS;
-    if (scalar && ray_raw_is_null(out->type, out->attrs, ray_data(out), idx))
+    if (scalar && ray_raw_is_null(out->type, ray_sym_w(out), ray_data(out), idx))
         out->attrs |= RAY_ATTR_HAS_NULLS;
     ray_release(vec);
     return out;
@@ -290,11 +265,11 @@ ray_t* ray_vec_append(ray_t* vec, const void* elem) {
         return ray_error("type", "vec_append: expects a concrete vector type, got %s", ray_type_name(vec->type));
     if (vec->type == RAY_STR) return ray_error("type", "vec_append: str vectors use ray_str_vec_append, got %s", ray_type_name(vec->type));
 
-    if (RAY_UNLIKELY(vec->attrs & RAY_ATTR_SLICE))
+    if (RAY_UNLIKELY(ray_is_view(vec)))
         return vec_splice_slice_cow(vec, vec->len, elem, 1, true);
 
     /* COW: if shared, copy first */
-    uint8_t esz = ray_sym_elem_size(vec->type, vec->attrs);
+    uint8_t esz = ray_sym_elem_size(vec->type, ray_sym_w(vec));
     ray_t* original = vec;
     if (!ray_cow_can_reuse_header(vec)) {
         vec = ray_cow(vec);
@@ -323,7 +298,7 @@ ray_t* ray_vec_append(ray_t* vec, const void* elem) {
     char* dst = (char*)ray_data(vec) + vec->len * esz;
     memcpy(dst, elem, esz);
     if (vec->type == RAY_SYM &&
-        ray_read_sym(elem, 0, RAY_SYM, vec->attrs) == 0)
+        ray_read_sym(elem, 0, RAY_SYM, ray_sym_w(vec)) == 0)
         vec->attrs |= RAY_ATTR_HAS_NULLS;
     vec->len++;
     if (keep) ray_index_append_extend(vec, keep, n0);
@@ -356,12 +331,12 @@ ray_t* ray_vec_append_raw(ray_t* vec, const void* src, int64_t count) {
     if (count == 0) return vec;
     if (!src) return ray_error("domain", "vec_append_raw: source pointer is null but count is %lld", (long long)count);
 
-    uint8_t esz = ray_sym_elem_size(vec->type, vec->attrs);
+    uint8_t esz = ray_sym_elem_size(vec->type, ray_sym_w(vec));
     size_t required;
     if (!ray_cell_growth_bytes(vec->len, count, esz, &required))
         return ray_error("oom", NULL);
 
-    if (RAY_UNLIKELY(vec->attrs & RAY_ATTR_SLICE))
+    if (RAY_UNLIKELY(ray_is_view(vec)))
         return vec_splice_slice_cow(vec, vec->len, src, count, false);
 
     ray_t* original = vec;
@@ -409,9 +384,9 @@ fail:
  * last retained parent. Ordinary vector writes do not take this cold path. */
 static __attribute__((cold, noinline))
 ray_t* vec_set_slice_cow(ray_t* vec, int64_t idx, const void* elem) {
-    uint8_t esz = ray_sym_elem_size(vec->type, vec->attrs);
+    uint8_t esz = ray_sym_elem_size(vec->type, ray_sym_w(vec));
     ray_t* out = vec->type == RAY_SYM
-        ? ray_sym_vec_new(vec->attrs & RAY_SYM_W_MASK, vec->len)
+        ? ray_sym_vec_new(ray_sym_w(vec), vec->len)
         : ray_vec_new(vec->type, vec->len);
     if (!out) return ray_error("oom", NULL);
     if (RAY_IS_ERR(out)) return out;
@@ -423,7 +398,7 @@ ray_t* vec_set_slice_cow(ray_t* vec, int64_t idx, const void* elem) {
     if ((vec->attrs | vec->slice_parent->attrs) & RAY_ATTR_HAS_NULLS)
         out->attrs |= RAY_ATTR_HAS_NULLS;
     memcpy((char*)ray_data(out) + (size_t)idx * esz, elem, esz);
-    if (ray_raw_is_null(out->type, out->attrs, ray_data(out), idx))
+    if (ray_raw_is_null(out->type, ray_sym_w(out), ray_data(out), idx))
         out->attrs |= RAY_ATTR_HAS_NULLS;
     ray_release(vec);
     return out;
@@ -435,7 +410,7 @@ ray_t* ray_vec_set(ray_t* vec, int64_t idx, const void* elem) {
     if (idx < 0 || idx >= vec->len)
         return ray_error("range", "vec_set: index out of bounds [0,%lld), got %lld", (long long)vec->len, (long long)idx);
 
-    if (RAY_UNLIKELY(vec->attrs & RAY_ATTR_SLICE))
+    if (RAY_UNLIKELY(ray_is_view(vec)))
         return vec_set_slice_cow(vec, idx, elem);
 
     /* COW: if shared, copy first */
@@ -445,11 +420,11 @@ ray_t* ray_vec_set(ray_t* vec, int64_t idx, const void* elem) {
     /* Writing a slot value invalidates any attached accelerator index. */
     vec_drop_index_inplace(vec);
 
-    uint8_t esz = ray_sym_elem_size(vec->type, vec->attrs);
+    uint8_t esz = ray_sym_elem_size(vec->type, ray_sym_w(vec));
     char* dst = (char*)ray_data(vec) + idx * esz;
     memcpy(dst, elem, esz);
     if (vec->type == RAY_SYM &&
-        ray_read_sym(elem, 0, RAY_SYM, vec->attrs) == 0)
+        ray_read_sym(elem, 0, RAY_SYM, ray_sym_w(vec)) == 0)
         vec->attrs |= RAY_ATTR_HAS_NULLS;
 
     return vec;
@@ -464,8 +439,15 @@ ray_t* ray_vec_set(ray_t* vec, int64_t idx, const void* elem) {
  * code, and llvm-cov sees the rare slice path once rather than as a
  * dead inline copy in every TU that includes the public header. */
 void* ray_data_slice_path(ray_t* v) {
+    if (RAY_UNLIKELY(RAY_VENC_DECODES(v->enc)))
+        return ray_is_bits(v) ? ray_bits_data(v) : ray_is_gen(v) ? ray_gen_data(v) :
+               ray_is_packed(v) ? ray_packed_data(v) : ray_is_vdict(v) ? ray_vdict_data(v) :
+               ray_is_gather(v) ? ray_gather_data(v) : ray_is_delta(v) ? ray_delta_data(v) :
+               ray_is_vdictb(v) ? ray_vdict_data(v) : ray_is_runs(v) ? ray_runs_data(v) : ray_stored_data(v);
+    /* a View's parent is resident: ray_vec_slice windows a Stored vector's
+     * pinned decode, never the Stored header */
     return (char*)v->slice_parent->data
-           + v->slice_offset * ray_sym_elem_size(v->type, v->attrs);
+           + v->slice_offset * ray_sym_elem_size(v->type, ray_sym_w(v));
 }
 
 void* ray_vec_get(ray_t* vec, int64_t idx) {
@@ -473,16 +455,16 @@ void* ray_vec_get(ray_t* vec, int64_t idx) {
     if (vec->type == RAY_STR) return NULL;
 
     /* Slice path: redirect to parent */
-    if (vec->attrs & RAY_ATTR_SLICE) {
+    if (ray_is_view(vec)) {
         ray_t* parent = vec->slice_parent;
         int64_t offset = vec->slice_offset;
         if (idx < 0 || idx >= vec->len) return NULL;
-        uint8_t esz = ray_sym_elem_size(parent->type, parent->attrs);
+        uint8_t esz = ray_sym_elem_size(parent->type, ray_sym_w(parent));
         return (char*)ray_data(parent) + (offset + idx) * esz;
     }
 
     if (idx < 0 || idx >= vec->len) return NULL;
-    uint8_t esz = ray_sym_elem_size(vec->type, vec->attrs);
+    uint8_t esz = ray_sym_elem_size(vec->type, ray_sym_w(vec));
     return (char*)ray_data(vec) + idx * esz;
 }
 
@@ -498,9 +480,17 @@ ray_t* ray_vec_slice(ray_t* vec, int64_t offset, int64_t len) {
     /* If input is already a slice, resolve to ultimate parent */
     ray_t* parent = vec;
     int64_t parent_offset = offset;
-    if (vec->attrs & RAY_ATTR_SLICE) {
+    if (ray_is_view(vec)) {
         parent = vec->slice_parent;
         parent_offset = vec->slice_offset + offset;
+    } else if (RAY_UNLIKELY(RAY_VENC_DECODES(vec->enc))) {
+        /* Bits: a Bits copy of the window (a word shift per 64 rows, and
+         * the slice stays readable in place); Stored: a window of the
+         * pinned decode (a View's parent is resident) */
+        if (ray_is_bits(vec)) return ray_bits_slice(vec, offset, len);
+        if (ray_is_fill(vec)) return ray_fill_slice(vec, offset, len);   /* Range / Const / Packed of the window */
+        parent = ray_stored_pin(vec);
+        if (RAY_IS_ERR(parent)) return parent;
     }
 
     /* Allocate a header-only block for the slice view */
@@ -514,7 +504,8 @@ ray_t* ray_vec_slice(ray_t* vec, int64_t offset, int64_t len) {
      * path) would otherwise read a window with nulls as null-free and
      * fold the sentinel in as a value (#495).  Over-approximation when
      * the window happens to hold no null is the bit's documented role. */
-    s->attrs = RAY_ATTR_SLICE | (parent->attrs & (RAY_SYM_W_MASK | RAY_ATTR_HAS_NULLS));
+    s->attrs = parent->attrs & RAY_ATTR_HAS_NULLS;
+    s->enc   = (uint8_t)(RAY_VENC_VIEW | (parent->enc & 3u));   /* + the parent's Codes width */
     s->len = len;
     s->slice_parent = parent;
     s->slice_offset = parent_offset;
@@ -540,6 +531,29 @@ ray_t* ray_vec_concat(ray_t* a, ray_t* b) {
     if (RAY_IS_PARTED(a->type) || a->type == RAY_MAPCOMMON)
         return ray_error("type", "concat: %s is a parted column and cannot be concatenated; read the table into memory first",
                          ray_type_name(a->type));
+    /* BOOL with a Bits side: the words shifted into place, Bits out */
+    if (RAY_UNLIKELY(a->type == RAY_BOOL && (ray_is_bits(a) || ray_is_bits(b))))
+        return ray_bits_concat(a, b);
+    /* two Range / Const pieces of one sequence: one Range / Const */
+    if (RAY_UNLIKELY(ray_is_gen(a) && ray_is_gen(b))) {
+        ray_t* r = ray_gen_concat(a, b);
+        if (r) return r;
+    }
+    /* two Dict pieces over one dictionary: one Dict */
+    if (RAY_UNLIKELY(ray_is_vdict(a) && ray_is_vdict(b))) {
+        ray_t* r = ray_vdict_concat(a, b);
+        if (r) return r;
+    }
+    /* two Packed pieces: one Packed over a shared base when a lane holds both */
+    if (RAY_UNLIKELY(ray_is_packed(a) && ray_is_packed(b))) {
+        ray_t* r = ray_packed_concat(a, b);
+        if (r) return r;
+    }
+    /* a Packed piece and a shorter plain one (an append): Packed over both */
+    else if (RAY_UNLIKELY(ray_is_packed(a) || ray_is_packed(b))) {
+        ray_t* r = ray_packed_concat_plain(a, b);
+        if (r) return r;
+    }
 
     if (a->type == RAY_STR) {
         int64_t total_len = a->len + b->len;
@@ -552,16 +566,16 @@ ray_t* ray_vec_concat(ray_t* a, ray_t* b) {
         ray_str_t* dst = (ray_str_t*)ray_data(result);
 
         /* Resolve a's data (may be a slice) */
-        const ray_str_t* a_elems = (a->attrs & RAY_ATTR_SLICE)
+        const ray_str_t* a_elems = ray_is_view(a)
             ? &((const ray_str_t*)ray_data(a->slice_parent))[a->slice_offset]
             : (const ray_str_t*)ray_data(a);
-        ray_t* a_pool_owner = (a->attrs & RAY_ATTR_SLICE) ? a->slice_parent : a;
+        ray_t* a_pool_owner = ray_is_view(a) ? a->slice_parent : a;
 
         /* Resolve b's data (may be a slice) */
-        const ray_str_t* b_elems = (b->attrs & RAY_ATTR_SLICE)
+        const ray_str_t* b_elems = ray_is_view(b)
             ? &((const ray_str_t*)ray_data(b->slice_parent))[b->slice_offset]
             : (const ray_str_t*)ray_data(b);
-        ray_t* b_pool_owner = (b->attrs & RAY_ATTR_SLICE) ? b->slice_parent : b;
+        ray_t* b_pool_owner = ray_is_view(b) ? b->slice_parent : b;
 
         /* Copy a's elements as-is */
         memcpy(dst, a_elems, (size_t)a->len * sizeof(ray_str_t));
@@ -611,11 +625,11 @@ ray_t* ray_vec_concat(ray_t* a, ray_t* b) {
         return result;
     }
 
-    uint8_t a_esz = ray_sym_elem_size(a->type, a->attrs);
-    uint8_t b_esz = ray_sym_elem_size(b->type, b->attrs);
-    /* Use the wider of the two widths for SYM columns — carry only width bits,
-     * not flags like RAY_ATTR_SLICE or RAY_ATTR_HAS_NULLS from inputs. */
-    uint8_t out_attrs = (a_esz >= b_esz) ? (a->attrs & RAY_SYM_W_MASK) : (b->attrs & RAY_SYM_W_MASK);
+    uint8_t a_esz = ray_sym_elem_size(a->type, ray_sym_w(a));
+    uint8_t b_esz = ray_sym_elem_size(b->type, ray_sym_w(b));
+    /* Use the wider of the two widths for SYM columns — carry only the
+     * width, not a View encoding or RAY_ATTR_HAS_NULLS from inputs. */
+    uint8_t out_w = (a_esz >= b_esz) ? ray_sym_w(a) : ray_sym_w(b);
     uint8_t esz = (a_esz >= b_esz) ? a_esz : b_esz;
 
     /* SYM cross-domain concat (post-flip reachable: a loaded FILE-domain
@@ -641,7 +655,7 @@ ray_t* ray_vec_concat(ray_t* a, ray_t* b) {
             if ((da != concat_dom && !sym_lut_a) ||
                 (db != concat_dom && !sym_lut_b))
                 return ray_error("oom", "concat: sym domain LUT build failed");
-            out_attrs = RAY_SYM_W64;
+            out_w = RAY_SYM_W64;
             esz = 8;
         }
     }
@@ -657,8 +671,9 @@ ray_t* ray_vec_concat(ray_t* a, ray_t* b) {
 
     result->type = a->type;
     result->len = total_len;
-    result->attrs = out_attrs;
-    memset(result->aux, 0, 16);
+    result->attrs = 0;
+    if (result->type == RAY_SYM) ray_sym_set_w(result, out_w);
+    ray_hdr_clear_ext(result);
 
     /* SYM: propagate the resolution domain — inputs agree → that domain;
      * mixed → runtime (cells re-expressed below). */
@@ -675,7 +690,7 @@ ray_t* ray_vec_concat(ray_t* a, ray_t* b) {
         /* An out-of-range position means corrupt input — never silently
          * map it to 0 (the SYM null ''): loud error instead. */
         for (int64_t i = 0; i < a->len; i++) {
-            int64_t val = ray_read_sym(ray_data(a), i, a->type, a->attrs);
+            int64_t val = ray_read_sym(ray_data(a), i, a->type, ray_sym_w(a));
             if (sym_lut_a) {
                 if (val < 0 || val >= cnt_a) {
                     ray_release(result);
@@ -688,7 +703,7 @@ ray_t* ray_vec_concat(ray_t* a, ray_t* b) {
             dst[i] = val;
         }
         for (int64_t i = 0; i < b->len; i++) {
-            int64_t val = ray_read_sym(ray_data(b), i, b->type, b->attrs);
+            int64_t val = ray_read_sym(ray_data(b), i, b->type, ray_sym_w(b));
             if (sym_lut_b) {
                 if (val < 0 || val >= cnt_b) {
                     ray_release(result);
@@ -704,25 +719,32 @@ ray_t* ray_vec_concat(ray_t* a, ray_t* b) {
         /* Same domain, mismatched widths: widen element-by-element */
         void* dst = ray_data(result);
         for (int64_t i = 0; i < a->len; i++) {
-            int64_t val = ray_read_sym(ray_data(a), i, a->type, a->attrs);
-            ray_write_sym(dst, i, (uint64_t)val, result->type, result->attrs);
+            int64_t val = ray_read_sym(ray_data(a), i, a->type, ray_sym_w(a));
+            ray_write_sym(dst, i, (uint64_t)val, result->type, ray_sym_w(result));
         }
         for (int64_t i = 0; i < b->len; i++) {
-            int64_t val = ray_read_sym(ray_data(b), i, b->type, b->attrs);
-            ray_write_sym(dst, a->len + i, (uint64_t)val, result->type, result->attrs);
+            int64_t val = ray_read_sym(ray_data(b), i, b->type, ray_sym_w(b));
+            ray_write_sym(dst, a->len + i, (uint64_t)val, result->type, ray_sym_w(result));
         }
     } else {
-        /* Same width: fast memcpy path */
-        void* a_data = (a->attrs & RAY_ATTR_SLICE) ?
-            ((char*)ray_data(a->slice_parent) + a->slice_offset * esz) :
-            ray_data(a);
-        memcpy(ray_data(result), a_data, (size_t)a->len * esz);
+        /* Same width: fast memcpy path (a Range / Const side's rows are
+         * generated straight into the result) */
+        if (RAY_UNLIKELY(ray_is_fill(a))) ray_fill_rows(a, 0, a->len, ray_data(result));
+        else {
+            void* a_data = ray_is_view(a) ?
+                ((char*)ray_data(a->slice_parent) + a->slice_offset * esz) :
+                ray_data(a);
+            memcpy(ray_data(result), a_data, (size_t)a->len * esz);
+        }
 
-        void* b_data = (b->attrs & RAY_ATTR_SLICE) ?
-            ((char*)ray_data(b->slice_parent) + b->slice_offset * esz) :
-            ray_data(b);
-        memcpy((char*)ray_data(result) + (size_t)a->len * esz, b_data,
-               (size_t)b->len * esz);
+        if (RAY_UNLIKELY(ray_is_fill(b))) ray_fill_rows(b, 0, b->len, (char*)ray_data(result) + (size_t)a->len * esz);
+        else {
+            void* b_data = ray_is_view(b) ?
+                ((char*)ray_data(b->slice_parent) + b->slice_offset * esz) :
+                ray_data(b);
+            memcpy((char*)ray_data(result) + (size_t)a->len * esz, b_data,
+                   (size_t)b->len * esz);
+        }
     }
 
     /* SYM's zero id survives copying, widening and domain translation.
@@ -773,11 +795,11 @@ ray_t* ray_vec_insert_at(ray_t* vec, int64_t idx, const void* elem) {
     if (vec->type == RAY_STR) return ray_error("type", "vec_insert_at: str vectors use ray_str_vec_insert_at, got %s", ray_type_name(vec->type));
     if (idx < 0 || idx > vec->len) return ray_error("range", "vec_insert_at: index out of bounds [0,%lld], got %lld", (long long)vec->len, (long long)idx);
 
-    if (RAY_UNLIKELY(vec->attrs & RAY_ATTR_SLICE))
+    if (RAY_UNLIKELY(ray_is_view(vec)))
         return vec_splice_slice_cow(vec, idx, elem, 1, true);
 
     /* COW: if shared, copy first */
-    uint8_t esz = ray_sym_elem_size(vec->type, vec->attrs);
+    uint8_t esz = ray_sym_elem_size(vec->type, ray_sym_w(vec));
     ray_t* original = vec;
     if (!ray_cow_can_reuse_header(vec)) {
         vec = ray_cow(vec);
@@ -886,7 +908,7 @@ ray_t* ray_vec_insert_many(ray_t* vec, ray_t* idxs, ray_t* vals) {
 
     int64_t N = idxs->len;
     int64_t old_len = vec->len;
-    uint8_t esz = ray_sym_elem_size(vec->type, vec->attrs);
+    uint8_t esz = ray_sym_elem_size(vec->type, ray_sym_w(vec));
 
     /* Fast path: N == 0 returns a fresh retain */
     if (N == 0) { ray_retain(vec); return vec; }
@@ -906,8 +928,8 @@ ray_t* ray_vec_insert_many(ray_t* vec, ray_t* idxs, ray_t* vals) {
     } else if (vals->type == vec->type) {
         /* SYM width must match — dispatcher should widen upstream */
         if (vec->type == RAY_SYM &&
-            (vals->attrs & RAY_SYM_W_MASK) != (vec->attrs & RAY_SYM_W_MASK))
-            return ray_error("type", "vec_insert_many: sym value width must match dest width, got vals width %u dest width %u", (unsigned)(vals->attrs & RAY_SYM_W_MASK), (unsigned)(vec->attrs & RAY_SYM_W_MASK));
+            ray_sym_w(vals) != ray_sym_w(vec))
+            return ray_error("type", "vec_insert_many: sym value width must match dest width, got vals width %u dest width %u", (unsigned)(ray_sym_w(vals)), (unsigned)(ray_sym_w(vec)));
         if (vals->len == 1) broadcast = 1;
         else if (vals->len == N) broadcast = 0;
         else return ray_error("range", "vec_insert_many: value count must be 1 or match index count %lld, got %lld", (long long)N, (long long)vals->len);
@@ -945,8 +967,9 @@ ray_t* ray_vec_insert_many(ray_t* vec, ray_t* idxs, ray_t* vals) {
     if (!result || RAY_IS_ERR(result)) { ray_release(pair_vec); return result ? result : ray_error("oom", NULL); }
     result->type = vec->type;
     result->len = new_len;
-    result->attrs = vec->attrs & RAY_SYM_W_MASK;
-    memset(result->aux, 0, 16);
+    result->attrs = 0;
+    if (result->type == RAY_SYM) ray_sym_set_w(result, ray_sym_w(vec));
+    ray_hdr_clear_ext(result);
     if (result->type == RAY_SYM) {
         /* Fresh SYM result inherits the source vec's domain. */
         struct ray_sym_domain_s* dom = ray_sym_vec_domain(vec);
@@ -955,7 +978,7 @@ ray_t* ray_vec_insert_many(ray_t* vec, ray_t* idxs, ray_t* vals) {
     }
 
     /* Source pointers */
-    const char* src_base = (vec->attrs & RAY_ATTR_SLICE)
+    const char* src_base = ray_is_view(vec)
         ? ((const char*)ray_data(vec->slice_parent) + (size_t)vec->slice_offset * esz)
         : (const char*)ray_data(vec);
 
@@ -976,7 +999,7 @@ ray_t* ray_vec_insert_many(ray_t* vec, ray_t* idxs, ray_t* vals) {
     }
     const char* val_vec_base = NULL;
     if (val_atom_bytes == NULL) {
-        val_vec_base = (vals->attrs & RAY_ATTR_SLICE)
+        val_vec_base = ray_is_view(vals)
             ? ((const char*)ray_data(vals->slice_parent) + (size_t)vals->slice_offset * esz)
             : (const char*)ray_data(vals);
     }
@@ -1050,8 +1073,8 @@ ray_t* ray_vec_from_raw(int8_t type, const void* data, int64_t count) {
 
     v->type = type;
     v->len = count;
-    v->attrs = sym_w;
-    memset(v->aux, 0, 16);
+    v->attrs = 0;      /* a W64 SYM is PLAIN */
+    ray_hdr_clear_ext(v);
     if (type == RAY_SYM)
         v->sym_domain = ray_sym_runtime_domain();  /* immortal — no retain */
 
@@ -1069,7 +1092,7 @@ ray_t* ray_vec_from_raw(int8_t type, const void* data, int64_t count) {
     switch (type) {
         case RAY_SYM:
             for (int64_t i = 0; i < count; i++) {
-                if (ray_read_sym(ray_data(v), i, RAY_SYM, v->attrs) == 0) {
+                if (ray_read_sym(ray_data(v), i, RAY_SYM, ray_sym_w(v)) == 0) {
                     v->attrs |= RAY_ATTR_HAS_NULLS;
                     break;
                 }
@@ -1113,7 +1136,7 @@ ray_t* ray_vec_from_raw(int8_t type, const void* data, int64_t count) {
 
 ray_err_t ray_vec_set_null_checked(ray_t* vec, int64_t idx, bool is_null) {
     if (!vec || RAY_IS_ERR(vec)) return RAY_ERR_TYPE;
-    if (vec->attrs & RAY_ATTR_SLICE) return RAY_ERR_TYPE; /* cannot set null on slice — COW first */
+    if (vec->enc & RAY_VENC_NONRESIDENT) return RAY_ERR_TYPE; /* cannot set null on a slice or Stored vector — COW first */
     if (idx < 0 || idx >= vec->len) return RAY_ERR_RANGE;
 
     /* BOOL / U8 are non-nullable; they have nowhere to store a
@@ -1141,7 +1164,7 @@ ray_err_t ray_vec_set_null_checked(ray_t* vec, int64_t idx, bool is_null) {
             case RAY_I32: case RAY_DATE: case RAY_TIME: ((int32_t*)p)[idx] = NULL_I32; break;
             case RAY_I16:                          ((int16_t*)p)[idx] = NULL_I16; break;
             case RAY_SYM:
-                ray_write_sym(p, idx, 0, RAY_SYM, vec->attrs);
+                ray_write_sym(p, idx, 0, RAY_SYM, ray_sym_w(vec));
                 break;
             case RAY_STR:
                 /* Empty string is STR's canonical in-band null. */
@@ -1186,7 +1209,7 @@ static ray_t* str_pool_cow(ray_t* vec) {
 
     uint8_t saved_order = new_pool->order;
     uint8_t saved_mmod  = new_pool->mmod;
-    memcpy(new_pool, vec->str_pool, 32 + copy_bytes);
+    memcpy(new_pool, vec->str_pool, RAY_HDR_SIZE + copy_bytes);
     new_pool->order = saved_order;
     new_pool->mmod  = saved_mmod;
     ray_atomic_store(&new_pool->rc, 1);
@@ -1215,14 +1238,14 @@ static ray_t* str_pool_cow(ray_t* vec) {
 static inline uint32_t str_pool_dead(ray_t* vec) {
     if (!vec->str_pool) return 0;
     uint32_t d;
-    memcpy(&d, vec->str_pool->aux, 4);
+    memcpy(&d, vec->str_pool->b16, 4);
     return d;
 }
 
 static inline void str_pool_add_dead(ray_t* vec, uint32_t bytes) {
     uint32_t d = str_pool_dead(vec);
     d = (d > UINT32_MAX - bytes) ? UINT32_MAX : d + bytes;
-    memcpy(vec->str_pool->aux, &d, 4);
+    memcpy(vec->str_pool->b16, &d, 4);
 }
 
 /* --------------------------------------------------------------------------
@@ -1422,10 +1445,23 @@ const char* ray_str_vec_get(ray_t* vec, int64_t idx, size_t* out_len) {
     if (!vec || RAY_IS_ERR(vec) || vec->type != RAY_STR) return NULL;
     if (idx < 0 || idx >= vec->len) return NULL;
 
+    /* A Gather (vec/gather.h): the source's row, no decode */
+    if (RAY_UNLIKELY(ray_is_gather(vec))) {
+        int64_t p = ray_gather_pos_at(vec->enc_pos, idx);
+        if (p < 0) return "";
+        return ray_str_vec_get(vec->enc_src, p, out_len);
+    }
+    /* A Dict (vec/vdict.h): the dictionary's entry, no decode */
+    if (RAY_UNLIKELY(ray_is_dict_any(vec))) {
+        uint32_t c = ray_dict_code_any(vec, idx);
+        if (c >= (uint32_t)vec->enc_dict->len) return "";
+        return ray_str_vec_get(vec->enc_dict, (int64_t)c, out_len);
+    }
+
     /* Slice: redirect to parent */
     ray_t* data_owner = vec;
     int64_t data_idx = idx;
-    if (vec->attrs & RAY_ATTR_SLICE) {
+    if (ray_is_view(vec)) {
         data_owner = vec->slice_parent;
         data_idx = vec->slice_offset + idx;
     }
@@ -1596,7 +1632,7 @@ ray_t* ray_str_vec_compact(ray_t* vec) {
     if (!new_pool || RAY_IS_ERR(new_pool)) return vec;
     new_pool->type = RAY_U8;
     new_pool->len = 0;
-    memset(new_pool->aux, 0, 16);
+    ray_hdr_clear_ext(new_pool);
 
     char* old_base = (char*)ray_data(vec->str_pool);
     char* new_base = (char*)ray_data(new_pool);
@@ -1654,7 +1690,7 @@ ray_t* ray_embedding_new(int64_t nrows, int32_t dim) {
 bool ray_vec_text_has_nulls(const ray_t* v) {
     if (!v || RAY_IS_ERR(v)) return false;
     int64_t len = v->len, off = 0;
-    while ((v->attrs & RAY_ATTR_SLICE) && v->slice_parent) {
+    while (ray_is_view(v) && v->slice_parent) {
         off += v->slice_offset;
         v = v->slice_parent;
     }
@@ -1664,8 +1700,26 @@ bool ray_vec_text_has_nulls(const ray_t* v) {
         RAY_TEXT_NULL_SCAN(ray_str_t, p[j].len == 0);
     }
     if (v->type != RAY_SYM) return false;
+    if (RAY_UNLIKELY(ray_is_fill(v))) {               /* a Const / Dict SYM: the header, the null codes */
+        if (!(v->attrs & RAY_ATTR_HAS_NULLS)) return false;
+        if (ray_is_gather(v)) {                      /* a Gather: each row's source row */
+            for (int64_t j = 0; j < len; j++) if (ray_gather_is_null((ray_t*)v, off + j)) return true;
+            return false;
+        }
+        if (ray_is_vdictb(v) || ray_is_runs(v)) {    /* each row's code / run */
+            for (int64_t j = 0; j < len; j++) if (ray_fill_is_null((ray_t*)v, off + j)) return true;
+            return false;
+        }
+        if (!ray_is_lanes(v)) return ray_fill_is_null((ray_t*)v, off);
+        const uint8_t* base = v->data;
+        switch (v->enc & 3u) {
+        case 0:  { const void* data = base + off;     RAY_TEXT_NULL_SCAN(uint8_t,  p[j] == 0xFFu); }
+        case 1:  { const void* data = base + off * 2; RAY_TEXT_NULL_SCAN(uint16_t, p[j] == 0xFFFFu); }
+        default: { const void* data = base + off * 4; RAY_TEXT_NULL_SCAN(uint32_t, p[j] == 0xFFFFFFFFu); }
+        }
+    }
     const uint8_t* base = (const uint8_t*)ray_data((ray_t*)v);
-    switch (v->attrs & RAY_SYM_W_MASK) {
+    switch (ray_sym_w(v)) {
         case RAY_SYM_W8:  { const void* data = base + off;     RAY_TEXT_NULL_SCAN(uint8_t,  p[j] == 0); }
         case RAY_SYM_W16: { const void* data = base + off * 2; RAY_TEXT_NULL_SCAN(uint16_t, p[j] == 0); }
         case RAY_SYM_W32: { const void* data = base + off * 4; RAY_TEXT_NULL_SCAN(uint32_t, p[j] == 0); }
@@ -1674,22 +1728,73 @@ bool ray_vec_text_has_nulls(const ray_t* v) {
 }
 #undef RAY_TEXT_NULL_SCAN
 
+/* mask[i] |= 1 for every null row i of v (len v->len): one typed pass
+ * instead of a ray_vec_is_null call per row.  Views read their window of
+ * the root; a vector that cannot hold nulls leaves the mask alone. */
+void ray_vec_null_mask_or(const ray_t* v, uint8_t* mask) {
+    if (!v || RAY_IS_ERR(v) || !ray_vec_may_have_nulls(v)) return;
+    int64_t n = v->len, off = 0;
+    const ray_t* r = v;
+    while (ray_is_view(r)) { off += r->slice_offset; r = r->slice_parent; }
+    #define NM_SCAN(T, cond) do { const T* p = (const T*)base + off; \
+        for (int64_t i = 0; i < n; i++) mask[i] |= (uint8_t)(cond); } while (0)
+    if (RAY_UNLIKELY(ray_is_lanes(r))) {             /* Packed / Dict: the all-ones lanes, typed */
+        const uint8_t* base = r->data;
+        switch (r->enc & 3u) {
+        case 0:  NM_SCAN(uint8_t,  p[i] == 0xFFu); break;
+        case 1:  NM_SCAN(uint16_t, p[i] == 0xFFFFu); break;
+        default: NM_SCAN(uint32_t, p[i] == 0xFFFFFFFFu); break;
+        }
+        return;
+    }
+    if (RAY_UNLIKELY(ray_is_fill(r))) {              /* the header, no decode */
+        for (int64_t i = 0; i < n; i++) mask[i] |= (uint8_t)ray_fill_is_null((ray_t*)r, off + i);
+        return;
+    }
+    const uint8_t* base = (const uint8_t*)ray_data((ray_t*)r);
+    switch (r->type) {
+        case RAY_F64: NM_SCAN(double,  p[i] != p[i]); break;
+        case RAY_F32: NM_SCAN(float,   p[i] != p[i]); break;
+        case RAY_I64: case RAY_TIMESPAN: case RAY_TIMESTAMP: NM_SCAN(int64_t, p[i] == NULL_I64); break;
+        case RAY_I32: case RAY_DATE: case RAY_TIME: NM_SCAN(int32_t, p[i] == NULL_I32); break;
+        case RAY_I16: NM_SCAN(int16_t, p[i] == NULL_I16); break;
+        case RAY_STR: NM_SCAN(ray_str_t, p[i].len == 0); break;
+        case RAY_SYM:
+            switch (ray_sym_w(r)) {
+                case RAY_SYM_W8:  NM_SCAN(uint8_t,  p[i] == 0); break;
+                case RAY_SYM_W16: NM_SCAN(uint16_t, p[i] == 0); break;
+                case RAY_SYM_W32: NM_SCAN(uint32_t, p[i] == 0); break;
+                default:          NM_SCAN(int64_t,  p[i] == 0); break;
+            }
+            break;
+        default:
+            for (int64_t i = 0; i < n; i++)
+                if (ray_raw_is_null(r->type, ray_sym_w(r), base, off + i)) mask[i] = 1;
+            break;
+    }
+    #undef NM_SCAN
+}
+
 bool ray_vec_is_null(ray_t* vec, int64_t idx) {
     if (!vec || RAY_IS_ERR(vec)) return false;
     if (idx < 0 || idx >= vec->len) return false;
 
     /* Slice: delegate to parent with adjusted index */
-    if (vec->attrs & RAY_ATTR_SLICE) {
+    if (ray_is_view(vec)) {
         ray_t* parent = vec->slice_parent;
         int64_t pidx = vec->slice_offset + idx;
         return ray_vec_is_null(parent, pidx);
     }
 
+    /* Range / Const: from the header (a null Const is null everywhere);
+     * Packed: the lane */
+    if (RAY_UNLIKELY(ray_is_fill(vec))) return ray_fill_is_null(vec, idx);
+
     /* SYM/STR nulls are canonical empty payloads.  Check them directly even
      * when HAS_NULLS is absent so older/persisted vectors and raw gathers
      * observe the same semantics. */
     if (vec->type == RAY_SYM)
-        return ray_read_sym(ray_data(vec), idx, RAY_SYM, vec->attrs) == 0;
+        return ray_read_sym(ray_data(vec), idx, RAY_SYM, ray_sym_w(vec)) == 0;
     if (vec->type == RAY_STR)
         return ((const ray_str_t*)ray_data(vec))[idx].len == 0;
 

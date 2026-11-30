@@ -25,6 +25,15 @@
 #include "ops/rowsel.h"
 #include "lang/internal.h"  /* sym_domain_rep (sym-domain Phase 2) */
 #include "ops/colgather.h"
+#include "vec/bits.h"         /* a Bits predicate under where: + take: */
+#include "vec/fill.h"
+#include "vec/gather.h"
+
+/* Rows idx[0..n) of a Bits (Bits out), Range / Const or Packed (Packed
+ * out) vector, read from the encoding. */
+static ray_t* enc_gather(ray_t* col, const int64_t* idx, int64_t n) {
+    return ray_is_bits(col) ? ray_bits_gather(col, idx, n) : ray_fill_gather(col, idx, n);
+}
 #include <stdatomic.h>
 
 /* ============================================================================
@@ -62,6 +71,19 @@ static ray_t* exec_filter_vec(ray_t* input, ray_t* pred, int64_t pass_count) {
         return result;
     }
 
+    /* A Bits input: its kept bits gathered as Bits, in place; a Range /
+     * Const input: the kept rows computed (a Const stays one). */
+    if (RAY_UNLIKELY(ray_is_bits(input) || ray_is_fill(input))) {
+        if (input->len != pred->len)
+            return ray_error("length", "filter: predicate length must match input, got %lld and %lld",
+                             (long long)input->len, (long long)pred->len);
+        ray_t* rows = ray_where_plain(pred);
+        if (!rows || RAY_IS_ERR(rows)) return rows ? rows : ray_error("oom", NULL);
+        ray_t* r = enc_gather(input, (const int64_t*)ray_data(rows), rows->len);
+        ray_release(rows);
+        return r;
+    }
+
     uint8_t esz = col_esz(input);
     ray_t* result = col_vec_new(input, pass_count);
     if (!result || RAY_IS_ERR(result)) return result;
@@ -93,8 +115,7 @@ static ray_t* exec_filter_vec(ray_t* input, ray_t* pred, int64_t pass_count) {
      * singleton. */
     if (result->type == RAY_SYM)
         ray_sym_vec_adopt_domain(result, input);
-    col_propagate_nulls_filter(result, input,
-                               (const uint8_t*)ray_data(pred), input->len);
+    col_propagate_nulls_filter(result, input, pred, input->len);
     return result;
 }
 
@@ -146,9 +167,9 @@ static ray_t* exec_filter_parted_vec(ray_t* parted_col, ray_t* pred,
         return result;
     }
 
-    uint8_t base_attrs = (base == RAY_SYM)
-                       ? parted_sym_max_attrs(segs, n_segs) : 0;
-    ray_t* result = typed_vec_new(base, base_attrs, pass_count);
+    uint8_t base_sym_w = (base == RAY_SYM)
+                       ? parted_sym_max_w(segs, n_segs) : 0;
+    ray_t* result = typed_vec_new(base, base_sym_w, pass_count);
     if (!result || RAY_IS_ERR(result)) return result;
     result->len = pass_count;
 
@@ -172,7 +193,7 @@ static ray_t* exec_filter_parted_vec(ray_t* parted_col, ray_t* pred,
         if (seg_has_nulls) {
             for (int64_t i = 0; i < seg_len; i++) {
                 if (pred_data[pred_off + i]) {
-                    parted_copy_cells(dst, base, base_attrs, out_idx,
+                    parted_copy_cells(dst, base, base_sym_w, out_idx,
                                       segs[s], i, 1);
                     if (ray_vec_is_null(segs[s], i))
                         ray_vec_set_null(result, out_idx, true);
@@ -182,7 +203,7 @@ static ray_t* exec_filter_parted_vec(ray_t* parted_col, ray_t* pred,
         } else {
             for (int64_t i = 0; i < seg_len; i++) {
                 if (pred_data[pred_off + i]) {
-                    parted_copy_cells(dst, base, base_attrs, out_idx,
+                    parted_copy_cells(dst, base, base_sym_w, out_idx,
                                       segs[s], i, 1);
                     out_idx++;
                 }
@@ -386,8 +407,9 @@ ray_t* exec_filter(ray_graph_t* g, ray_op_t* op, ray_t* input, ray_t* pred) {
      * pred, small input) keeps the sequential morsel sweep. */
     ray_pool_t* fidx_pool = ray_pool_get();
     const int64_t fidx_rows = pred->len;   /* == table nrows for table input */
+    bool pred_bits = ray_is_bits(pred);
     bool fidx_par = ray_pool_par_dispatch_ok(fidx_pool, fidx_rows, RAY_PARALLEL_THRESHOLD) &&
-                    pred->type == RAY_BOOL && !ray_is_lazy(pred);
+                    pred->type == RAY_BOOL && !ray_is_lazy(pred) && !pred_bits;
     ray_t* fidx_hdr = NULL;
     fidx_ctx_t fidx = { .bits = NULL, .nrows = 0, .chunk_rows = FIDX_CHUNK_ROWS,
                         .chunk_counts = NULL, .match_idx = NULL };
@@ -423,6 +445,8 @@ ray_t* exec_filter(ray_graph_t* g, ray_op_t* op, ray_t* input, ray_t* pred) {
             cum += n;
         }
         pass_count = cum;
+    } else if (pred_bits) {
+        pass_count = ray_bits_count(pred);         /* the summaries' total */
     } else {
         ray_morsel_t mp;
         ray_morsel_init(&mp, pred);
@@ -473,6 +497,8 @@ ray_t* exec_filter(ray_graph_t* g, ray_op_t* op, ray_t* input, ray_t* pred) {
         fidx.match_idx = match_idx;
         ray_pool_dispatch_n(fidx_pool, fidx_fill_fn, &fidx,
                             (uint32_t)fidx_n_chunks);
+    } else if (pred_bits) {
+        ray_bits_fill_rows(pred, match_idx);
     } else {
         int64_t j = 0;
         ray_morsel_t mp;
@@ -527,6 +553,22 @@ ray_t* exec_filter(ray_graph_t* g, ray_op_t* op, ray_t* input, ray_t* pred) {
             return col;
         }
         if (!col) { new_cols[c] = NULL; continue; }
+        if (RAY_UNLIKELY(ray_is_bits(col) || ray_is_fill(col))) {
+            /* Bits / Range / Const: gathered from the encoding, in place;
+             * src_cols[c] NULL as for a generation-2 slot, so the passes
+             * below skip it */
+            src_cols[c] = NULL;
+            new_cols[c] = enc_gather(col, match_idx, pass_count);
+            if (!new_cols[c] || RAY_IS_ERR(new_cols[c])) {
+                ray_t* e = new_cols[c] ? new_cols[c] : ray_error("oom", NULL);
+                for (int64_t k = 0; k < c; k++)
+                    if (new_cols[k]) ray_release(new_cols[k]);
+                scratch_free(idx_hdr);
+                ray_release(tbl);
+                return e;
+            }
+            continue;
+        }
         if (col->type == RAY_MAPCOMMON) {
             /* Materialize MAPCOMMON through filter predicate */
             new_cols[c] = materialize_mapcommon_filter(col, pred, pass_count);
@@ -536,13 +578,13 @@ ray_t* exec_filter(ray_graph_t* g, ray_op_t* op, ray_t* input, ray_t* pred) {
         int8_t out_type = RAY_IS_PARTED(col->type)
                         ? (int8_t)RAY_PARTED_BASETYPE(col->type)
                         : col->type;
-        uint8_t out_attrs = 0;
+        uint8_t out_sym_w = 0;
         if (out_type == RAY_SYM) {
             if (RAY_IS_PARTED(col->type)) {
                 ray_t** sp = (ray_t**)ray_data(col);
-                out_attrs = parted_sym_max_attrs(sp, col->len);
+                out_sym_w = parted_sym_max_w(sp, col->len);
             } else {
-                out_attrs = col->attrs;
+                out_sym_w = ray_sym_w(col);
             }
         }
         if (RAY_IS_PARTED(col->type)) has_parted_cols = true;
@@ -552,7 +594,7 @@ ray_t* exec_filter(ray_graph_t* g, ray_op_t* op, ray_t* input, ray_t* pred) {
          * dedicated LIST pass below. */
         ray_t* nc = (out_type == RAY_LIST)
                   ? ray_list_new(pass_count)
-                  : typed_vec_new(out_type, out_attrs, pass_count);
+                  : typed_vec_new(out_type, out_sym_w, pass_count);
         if (!nc || RAY_IS_ERR(nc)) { new_cols[c] = NULL; continue; }
         nc->len = pass_count;
         new_cols[c] = nc;
@@ -727,6 +769,14 @@ ray_t* ray_table_gather_rows(ray_t* input, const int64_t* match_idx, int64_t fou
         ray_t* col = ray_table_col_idx(input, c);
         if (col && RAY_IS_ERR(col)) { ray_release(tbl); return col; }
         if (!col) continue;
+        if (RAY_UNLIKELY(ray_is_bits(col) || ray_is_fill(col))) {   /* gathered from the encoding */
+            ray_t* gb = enc_gather(col, match_idx, found);
+            if (!gb || RAY_IS_ERR(gb)) { ray_release(tbl); return gb ? gb : ray_error("oom", NULL); }
+            tbl = ray_table_add_col(tbl, name_id, gb);
+            ray_release(gb);
+            if (!tbl || RAY_IS_ERR(tbl)) { return tbl ? tbl : ray_error("oom", NULL); }
+            continue;
+        }
         if (col->type == RAY_MAPCOMMON) {
             ray_t* mc = materialize_mapcommon_gather(col, match_idx, found);
             if (!mc || RAY_IS_ERR(mc)) {
@@ -739,12 +789,12 @@ ray_t* ray_table_gather_rows(ray_t* input, const int64_t* match_idx, int64_t fou
         }
         int8_t out_type = RAY_IS_PARTED(col->type)
                         ? (int8_t)RAY_PARTED_BASETYPE(col->type) : col->type;
-        uint8_t out_attrs = 0;
+        uint8_t out_sym_w = 0;
         if (out_type == RAY_SYM) {
             if (RAY_IS_PARTED(col->type)) {
                 ray_t** sp = (ray_t**)ray_data(col);
-                out_attrs = parted_sym_max_attrs(sp, col->len);
-            } else out_attrs = col->attrs;
+                out_sym_w = parted_sym_max_w(sp, col->len);
+            } else out_sym_w = ray_sym_w(col);
         }
         /* LIST (flat or parted-LIST): gather element pointers with a
          * retain — the byte-copy gather below would alias them without a
@@ -775,8 +825,8 @@ ray_t* ray_table_gather_rows(ray_t* input, const int64_t* match_idx, int64_t fou
             ray_release(lcol);
             continue;
         }
-        uint8_t esz = ray_sym_elem_size(out_type, out_attrs);
-        ray_t* new_col = typed_vec_new(out_type, out_attrs, found);
+        uint8_t esz = ray_sym_elem_size(out_type, out_sym_w);
+        ray_t* new_col = typed_vec_new(out_type, out_sym_w, found);
         if (!new_col || RAY_IS_ERR(new_col)) continue;
         new_col->len = found;
         char* dst = (char*)ray_data(new_col);
@@ -873,7 +923,20 @@ ray_t* exec_filter_head(ray_t* input, ray_t* pred, int64_t limit) {
     if (!match_idx) return ray_error("oom", NULL);
 
     int64_t found = 0;
-    {
+    if (RAY_UNLIKELY(ray_is_bits(pred))) {
+        /* Bits: NONE segments skipped, set bits taken from the words */
+        const uint64_t* w = ray_bits_words(pred);
+        const uint8_t*  fl = ray_bits_flags(pred);
+        int64_t ns = ray_bits_nsegs(pred->len);
+        for (int64_t s = 0; s < ns && found < limit; s++) {
+            if (fl[s] == RAY_BITS_NONE) continue;
+            int64_t base = s * RAY_BITS_SEG_ROWS;
+            int64_t nw = (ray_bits_seg_rows(pred->len, s) + 63) >> 6;
+            for (int64_t k = 0; k < nw && found < limit; k++)
+                for (uint64_t x = w[(base >> 6) + k]; x && found < limit; x &= x - 1)
+                    match_idx[found++] = base + 64 * k + __builtin_ctzll(x);
+        }
+    } else {
         ray_morsel_t mp;
         ray_morsel_init(&mp, pred);
         int64_t row_base = 0;
@@ -976,7 +1039,7 @@ static void sym_zero_scan_fn(void* raw, uint32_t wid, int64_t start, int64_t end
 
 static void sym_gather_set_nulls(ray_t* dst, int64_t n, ray_pool_t* pool) {
     if (n <= 0) return;
-    sym_zero_scan_t c = { .data = ray_data(dst), .w = (uint8_t)(dst->attrs & RAY_SYM_W_MASK) };
+    sym_zero_scan_t c = { .data = ray_data(dst), .w = ray_sym_w(dst) };
     atomic_init(&c.zero, 0);
     if (ray_pool_par_dispatch_ok(pool, n, RAY_PARALLEL_THRESHOLD))
         ray_pool_dispatch(pool, sym_zero_scan_fn, &c, n);
@@ -1013,7 +1076,7 @@ typedef struct {
     char*           dst;
     uint8_t         esz;
     int8_t          base;
-    uint8_t         out_attrs;
+    uint8_t         out_w;        /* the output's SYM width code */
     bool            plain;        /* every segment's cells at the output's width */
 } sel_runs_ctx_t;
 
@@ -1026,7 +1089,7 @@ static inline void sel_runs_span(const sel_runs_ctx_t* c, int64_t* seg, int64_t 
         int64_t k = c->seg_ends[*seg] - row;
         if (k > n) k = n;
         ray_t* sv = c->segs[*seg];
-        if (!c->plain) parted_copy_cells(c->dst, c->base, c->out_attrs, d, sv, row - s0, k);
+        if (!c->plain) parted_copy_cells(c->dst, c->base, c->out_w, d, sv, row - s0, k);
         else memcpy(c->dst + (size_t)d * c->esz, (const char*)ray_data(sv) + (size_t)(row - s0) * c->esz,
                     (size_t)k * c->esz);
         row += k; d += k; n -= k;
@@ -1206,16 +1269,16 @@ static bool sel_runs_flat_ok(const ray_t* col) {
  * pool's dispatch was cancelled: dst's cells are then not all written. */
 static bool sel_runs_gather(ray_pool_t* pool, const sel_runs_plan_t* p, ray_t* const* segs,
                             const int64_t* ends, int64_t n_segs, int8_t base, bool parted, ray_t* dst) {
-    uint8_t out_attrs = base == RAY_SYM ? dst->attrs : 0;
+    uint8_t out_w = base == RAY_SYM ? ray_sym_w(dst) : 0;
     bool plain = true;
     for (int64_t s = 0; s < n_segs && plain; s++)
-        plain = base != RAY_SYM || ((segs[s]->attrs ^ out_attrs) & RAY_SYM_W_MASK) == 0;
+        plain = base != RAY_SYM || ray_sym_w(segs[s]) == out_w;
     sel_runs_ctx_t c = {
         .segs = segs, .seg_ends = ends, .n_segs = n_segs,
         .flags = p->flags, .offsets = p->offsets, .idx = p->idx, .mdst = p->mdst,
         .nrows = p->nrows, .n_morsels = p->n_morsels, .per_task = p->n_morsels,
-        .dst = (char*)ray_data(dst), .esz = (uint8_t)ray_sym_elem_size(base, out_attrs),
-        .base = base, .out_attrs = out_attrs, .plain = plain,
+        .dst = (char*)ray_data(dst), .esz = (uint8_t)ray_sym_elem_size(base, out_w),
+        .base = base, .out_w = out_w, .plain = plain,
     };
     if (p->n_morsels > 1 && ray_pool_par_dispatch_ok(pool, p->count, RAY_PARALLEL_THRESHOLD)) {
         /* morsels a task, so the tasks fit the pool's ring (see sel_compact's index fill) */
@@ -1322,8 +1385,178 @@ static inline bool sel_compact_keep(int64_t nm, const int64_t* keep_syms, int ke
     return false;
 }
 
+static ray_t* sel_compact_impl(ray_graph_t* g, ray_t* tbl, ray_t* sel,
+                               const int64_t* keep_syms, int keep_n, bool gather);
+
 ray_t* sel_compact(ray_graph_t* g, ray_t* tbl, ray_t* sel,
                    const int64_t* keep_syms, int keep_n) {
+    return sel_compact_impl(g, tbl, sel, keep_syms, keep_n, false);
+}
+
+/* The passing rows of a rowsel as a positions vector (vec/gather.h): a
+ * Range for one run, Packed lanes (base 0, width from nrows) written per
+ * segment across the pool, plain I64 past the widest lane. */
+typedef struct {
+    const uint8_t*  flags;
+    const uint32_t* offsets;
+    const uint16_t* idx;
+    const int64_t*  seg_out;
+    uint8_t*        lanes;
+    uint8_t         lw;
+    int64_t         nrows;
+    uint32_t        n_segs;
+    uint32_t        spc;       /* segments per parallel task */
+} scpos_ctx_t;
+
+#define SCPOS_PUT(L) do {                                                               L* o = (L*)(void*)c->lanes + j;                                                 if (f == RAY_SEL_ALL) for (int64_t r = s0; r < s1; r++) *o++ = (L)r;            else for (uint32_t i = 0; i < nk; i++) *o++ = (L)(s0 + sl[i]);              } while (0)
+
+static void scpos_fill_fn(void* ctxp, uint32_t wid, int64_t start, int64_t end) {
+    (void)wid;
+    scpos_ctx_t* c = (scpos_ctx_t*)ctxp;
+    for (int64_t seg = start; seg < end; seg++) {
+        uint8_t f = c->flags[seg];
+        if (f == RAY_SEL_NONE) continue;
+        int64_t s0 = seg * RAY_MORSEL_ELEMS;
+        int64_t s1 = s0 + RAY_MORSEL_ELEMS < c->nrows ? s0 + RAY_MORSEL_ELEMS : c->nrows;
+        int64_t j = c->seg_out[seg];
+        const uint16_t* sl = c->idx + c->offsets[seg];
+        uint32_t nk = c->offsets[seg + 1] - c->offsets[seg];
+        switch (c->lw) {
+        case 1:  SCPOS_PUT(uint8_t);  break;
+        case 2:  SCPOS_PUT(uint16_t); break;
+        case 4:  SCPOS_PUT(uint32_t); break;
+        default: SCPOS_PUT(int64_t);  break;
+        }
+    }
+}
+#undef SCPOS_PUT
+
+static void scpos_chunk_fn(void* ctxp, uint32_t wid, int64_t start, int64_t end) {
+    scpos_ctx_t* c = (scpos_ctx_t*)ctxp;
+    for (int64_t ch = start; ch < end; ch++) {
+        int64_t s0 = ch * c->spc, s1 = s0 + c->spc < c->n_segs ? s0 + c->spc : c->n_segs;
+        scpos_fill_fn(c, wid, s0, s1);
+    }
+}
+
+static ray_t* sel_positions(ray_t* sel, int64_t nrows, int64_t pass) {
+    ray_rowsel_t* meta = ray_rowsel_meta(sel);
+    const uint8_t* flags = ray_rowsel_flags(sel);
+    const uint32_t* offsets = ray_rowsel_offsets(sel);
+    const uint16_t* idx = ray_rowsel_idx(sel);
+    uint32_t n_segs = meta->n_segs;
+    int64_t first = -1, last = -1;
+    for (uint32_t s = 0; s < n_segs && first < 0; s++) {
+        if (flags[s] == RAY_SEL_NONE) continue;
+        first = (int64_t)s * RAY_MORSEL_ELEMS + (flags[s] == RAY_SEL_ALL ? 0 : idx[offsets[s]]);
+    }
+    for (uint32_t s = n_segs; s-- > 0 && last < 0;) {
+        if (flags[s] == RAY_SEL_NONE) continue;
+        int64_t s0 = (int64_t)s * RAY_MORSEL_ELEMS;
+        last = flags[s] == RAY_SEL_ALL ? (s0 + RAY_MORSEL_ELEMS < nrows ? s0 + RAY_MORSEL_ELEMS : nrows) - 1
+                                       : s0 + idx[offsets[s + 1] - 1];
+    }
+    if (first >= 0 && last - first + 1 == pass) {   /* one run */
+        ray_t* r = ray_range_try(RAY_I64, first, 1, pass);
+        if (r) return r;
+    }
+    ray_t* p = ray_packed_positions(pass, nrows);
+    if (p && RAY_IS_ERR(p)) return p;
+    if (!p) {
+        p = ray_vec_new(RAY_I64, pass);
+        if (!p || RAY_IS_ERR(p)) return p ? p : ray_error("oom", NULL);
+        p->len = pass;
+    }
+    ray_t* so_hdr = NULL;
+    int64_t* seg_out = (int64_t*)scratch_alloc(&so_hdr, (size_t)n_segs * sizeof(int64_t));
+    if (!seg_out) { ray_release(p); return ray_error("oom", NULL); }
+    int64_t cum = 0;
+    for (uint32_t s = 0; s < n_segs; s++) {
+        seg_out[s] = cum;
+        uint8_t f = flags[s];
+        if (f == RAY_SEL_NONE) continue;
+        int64_t s0 = (int64_t)s * RAY_MORSEL_ELEMS;
+        int64_t s1 = s0 + RAY_MORSEL_ELEMS < nrows ? s0 + RAY_MORSEL_ELEMS : nrows;
+        cum += f == RAY_SEL_ALL ? s1 - s0 : (int64_t)(offsets[s + 1] - offsets[s]);
+    }
+    scpos_ctx_t c = { .flags = flags, .offsets = offsets, .idx = idx, .seg_out = seg_out,
+                      .lanes = p->data, .lw = ray_is_packed(p) ? ray_packed_lw(p) : 8,
+                      .nrows = nrows, .n_segs = n_segs };
+    ray_pool_t* pool = ray_pool_get();
+    if (ray_pool_par_dispatch_ok(pool, nrows, RAY_PARALLEL_THRESHOLD)) {
+        /* one task per segment chunk (dispatch_n, capped at the pool's
+         * initial ring as in sel_compact) */
+        uint32_t spc = 64;
+        while ((n_segs + spc - 1) / spc > RAY_POOL_INIT_TASKS) spc *= 2;
+        c.spc = spc;
+        ray_pool_dispatch_n(pool, scpos_chunk_fn, &c, (n_segs + spc - 1) / spc);
+    } else
+        scpos_fill_fn(&c, 0, 0, n_segs);
+    scratch_free(so_hdr);
+    p->attrs |= RAY_ATTR_SORTED;                     /* a rowsel's rows ascend: readers may search them */
+    return p;
+}
+
+/* Whether a kept column of tbl comes out as a Gather: the policy holds
+ * and the column outlives this compaction anyway (the table or the column
+ * is shared, or the column is mapped), or the selection keeps nearly every
+ * row.  A column only this table holds — a projection computed for it,
+ * freed with it — is otherwise compacted: a Gather would keep all its rows
+ * alive.  Under a dense selection those rows are the compacted copy's
+ * bytes give or take an eighth, and the copy would be a second full-length
+ * vector alive beside the projection while it is made. */
+static bool scg_gather(ray_t* tbl, ray_t* col, int64_t pass) {
+    return ray_gather_want(col, pass) &&
+           (tbl->rc > 1 || col->rc > 1 || col->mmod != 0 ||
+            pass >= col->len - col->len / 8);
+}
+
+/* Whether sel_compact_gather handles a kept column itself: a Gather, or a
+ * compaction from the shared positions (vec/gather.h). */
+static bool scg_col_ok(ray_t* tbl, ray_t* col, int64_t pass) {
+    return col && !RAY_IS_ERR(col) && (scg_gather(tbl, col, pass) || ray_gather_compact_ok(col));
+}
+
+ray_t* sel_compact_gather(ray_graph_t* g, ray_t* tbl, ray_t* sel,
+                          const int64_t* keep_syms, int keep_n) {
+    if (!tbl || RAY_IS_ERR(tbl) || !sel || tbl->type != RAY_TABLE)
+        return sel_compact_impl(g, tbl, sel, keep_syms, keep_n, true);
+    bool use_keep = (keep_syms != NULL && keep_n > 0);
+    int64_t ncols = ray_table_ncols(tbl);
+    int64_t nrows = ray_table_nrows(tbl);
+    ray_rowsel_t* meta = ray_rowsel_meta(sel);
+    int64_t pass = meta->total_pass;
+    if (ncols <= 0 || ncols > 256 || meta->nrows != nrows || pass == nrows || pass == 0)
+        return sel_compact_impl(g, tbl, sel, keep_syms, keep_n, true);
+    /* Every kept column a Gather or compacted from the positions: no
+     * int64 row list at all.  Anything else (a STR, a parted or
+     * generation-2 column, a LIST) takes the row-list path. */
+    for (int64_t c = 0; c < ncols; c++) {
+        if (use_keep && !sel_compact_keep(ray_table_col_name(tbl, c), keep_syms, keep_n)) continue;
+        if (ray_table_get_col_enc_idx(tbl, c)) return sel_compact_impl(g, tbl, sel, keep_syms, keep_n, true);
+        ray_t* col = ray_table_col_idx(tbl, c);
+        if (!scg_col_ok(tbl, col, pass) || col->len != nrows)
+            return sel_compact_impl(g, tbl, sel, keep_syms, keep_n, true);
+    }
+    ray_t* pos = sel_positions(sel, nrows, pass);
+    if (!pos || RAY_IS_ERR(pos)) return pos ? pos : ray_error("oom", NULL);
+    ray_t* out = ray_table_new(ncols);
+    for (int64_t c = 0; c < ncols && out && !RAY_IS_ERR(out); c++) {
+        int64_t nm = ray_table_col_name(tbl, c);
+        if (use_keep && !sel_compact_keep(nm, keep_syms, keep_n)) continue;
+        ray_t* col = ray_table_col_idx(tbl, c);
+        ray_t* nc = scg_gather(tbl, col, pass) ? ray_gather_new(col, pos) : NULL;
+        if (!nc) nc = ray_gather_compact(col, pos);
+        if (!nc || RAY_IS_ERR(nc)) { ray_release(out); out = nc ? nc : ray_error("oom", NULL); break; }
+        out = ray_table_add_col(out, nm, nc);
+        ray_release(nc);
+    }
+    ray_release(pos);
+    return out ? out : ray_error("oom", NULL);
+}
+
+static ray_t* sel_compact_impl(ray_graph_t* g, ray_t* tbl, ray_t* sel,
+                               const int64_t* keep_syms, int keep_n, bool gather) {
     int64_t ncnt = 0;
     const int64_t* cnt = parted_table_counts(tbl, &ncnt);   /* ragged partitions */
     /* A projection of parted columns carries no partition-key column: the
@@ -1458,6 +1691,7 @@ ray_t* sel_compact(ray_graph_t* g, ray_t* tbl, ray_t* sel,
     memset(new_cols, 0, sizeof new_cols);
     ray_t* plan_hdr = NULL;
     ray_t* sc_err = NULL;
+    ray_t* gpos = NULL;       /* the Gathers' shared positions, built on first use */
 
 
     for (int64_t c = 0; c < ncols; c++) {
@@ -1469,6 +1703,24 @@ ray_t* sel_compact(ray_graph_t* g, ray_t* tbl, ray_t* sel,
 #ifdef DEBUG
         atomic_fetch_add_explicit(&g_cols_gathered, 1, memory_order_relaxed);
 #endif
+        if (gather && !ray_table_get_col_enc_idx(tbl, c)) {
+            /* a Gather over the kept rows (the policy in vec/gather.h);
+             * src_cols[c] stays NULL, as for a generation-2 slot */
+            ray_t* col = ray_table_col_idx(tbl, c);
+            if (col && !RAY_IS_ERR(col) && scg_gather(tbl, col, pass_count)) {
+                if (!gpos) {
+                    gpos = sel_positions(sel, nrows, pass_count);
+                    if (!gpos || RAY_IS_ERR(gpos)) {
+                        sc_err = gpos ? gpos : ray_error("oom", NULL);
+                        gpos = NULL;
+                        goto sc_fail;
+                    }
+                }
+                ray_t* gc = ray_gather_new(col, gpos);
+                if (gc && RAY_IS_ERR(gc)) { sc_err = gc; goto sc_fail; }
+                if (gc) { new_cols[c] = gc; continue; }
+            }
+        }
         /* A generation-2 slot (single file or parted) gathers under the
          * selection into its finished column; src_cols[c] stays NULL, so
          * the batch gather, the LIST and parted passes and the fix-ups
@@ -1494,6 +1746,19 @@ ray_t* sel_compact(ray_graph_t* g, ray_t* tbl, ray_t* sel,
             return col;
         }
         if (!col) { new_cols[c] = NULL; continue; }
+        if (RAY_UNLIKELY(ray_is_bits(col) || ray_is_fill(col))) {
+            /* Bits / Range / Const: the kept rows gathered from the
+             * encoding by match_idx (built here if not yet); src_cols[c]
+             * stays NULL, as for a generation-2 slot */
+            if (!match_idx) {
+                ray_t* fail = sel_compact_idx(sel, nrows, pass_count, NULL, &match_idx, &idx_hdr);
+                if (fail || !match_idx) { sc_err = fail ? fail : ray_error("oom", NULL); goto sc_fail; }
+            }
+            ray_t* gb = enc_gather(col, match_idx, pass_count);
+            if (!gb || RAY_IS_ERR(gb)) { sc_err = gb ? gb : ray_error("oom", NULL); goto sc_fail; }
+            new_cols[c] = gb;
+            continue;
+        }
         src_cols[c] = col;
         if (col->type == RAY_MAPCOMMON) {
             /* materialized from match_idx once it is built, below */
@@ -1507,8 +1772,8 @@ ray_t* sel_compact(ray_graph_t* g, ray_t* tbl, ray_t* sel,
         if (ct == RAY_SYM) {
             if (RAY_IS_PARTED(col->type)) {
                 ray_t** sp = (ray_t**)ray_data(col);
-                ca = parted_sym_max_attrs(sp, col->len);
-            } else ca = col->attrs;
+                ca = parted_sym_max_w(sp, col->len);
+            } else ca = ray_sym_w(col);
         }
         if (RAY_IS_PARTED(col->type)) has_parted = true;
         /* RAY_LIST == 0; typed_vec_new/ray_vec_new reject type <= 0, which
@@ -1539,7 +1804,7 @@ ray_t* sel_compact(ray_graph_t* g, ray_t* tbl, ray_t* sel,
             /* its null bits from match_idx, but for a SYM's (a zero cell,
              * sym_gather_set_nulls) */
             if (ray_vec_may_have_nulls(col) &&
-                !(col->type == RAY_SYM && !(col->attrs & RAY_ATTR_SLICE)))
+                !(col->type == RAY_SYM && !ray_is_view(col)))
                 need_idx = true;
         }
         if (by_runs[c]) any_runs = true; else need_idx = true;
@@ -1583,7 +1848,7 @@ ray_t* sel_compact(ray_graph_t* g, ray_t* tbl, ray_t* sel,
         if (!kv || !rc || col->len < 2) continue;
         int64_t n_parts = kv->len;
         int8_t kv_type = kv->type;
-        size_t esz = (size_t)ray_sym_elem_size(kv_type, kv->attrs);
+        size_t esz = (size_t)ray_sym_elem_size(kv_type, ray_sym_w(kv));
         const char* kdata = (const char*)ray_data(kv);
         const int64_t* counts = (const int64_t*)ray_data(rc);
         ray_t* flat = ray_vec_new(kv_type, pass_count);
@@ -1720,6 +1985,7 @@ ray_t* sel_compact(ray_graph_t* g, ray_t* tbl, ray_t* sel,
         for (int64_t c = 0; c < ncols; c++)
             if (new_cols[c]) ray_release(new_cols[c]);
         ray_release(out);
+        if (gpos) ray_release(gpos);
         scratch_free(idx_hdr);
         scratch_free(plan_hdr);
         return ray_error("cancel", NULL);
@@ -1740,8 +2006,8 @@ ray_t* sel_compact(ray_graph_t* g, ray_t* tbl, ray_t* sel,
             /* Parted null propagation handled in parted_gather_col / parted_gather_str_rows */
         } else if (scol) {
             col_propagate_str_pool(new_cols[c], scol);
-            if (scol->type == RAY_SYM && !(scol->attrs & RAY_ATTR_SLICE) && new_cols[c]->type == RAY_SYM &&
-                (new_cols[c]->attrs & RAY_SYM_W_MASK) == (scol->attrs & RAY_SYM_W_MASK))
+            if (scol->type == RAY_SYM && !ray_is_view(scol) && new_cols[c]->type == RAY_SYM &&
+                ray_sym_w(new_cols[c]) == ray_sym_w(scol))
                 sym_gather_set_nulls(new_cols[c], pass_count, pool);
             else if (match_idx)   /* built whenever such a column may hold nulls */
                 col_propagate_nulls_gather(new_cols[c], scol, match_idx, pass_count);
@@ -1756,6 +2022,7 @@ ray_t* sel_compact(ray_graph_t* g, ray_t* tbl, ray_t* sel,
         new_cols[c] = NULL;
     }
 
+    if (gpos) ray_release(gpos);
     scratch_free(idx_hdr);
     scratch_free(plan_hdr);
     return out;
@@ -1764,6 +2031,7 @@ sc_fail:
     for (int64_t c = 0; c < ncols; c++)
         if (new_cols[c]) ray_release(new_cols[c]);
     if (out) ray_release(out);
+    if (gpos) ray_release(gpos);
     scratch_free(idx_hdr);
     scratch_free(plan_hdr);
     return sc_err;

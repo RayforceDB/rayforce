@@ -1,0 +1,73 @@
+;; subbyte.rfl — Dict with sub-byte codes (vec/vdict.h): 1, 2 or 4-bit
+;; codes for a dictionary of at most 2 / 4 / 16 values; the null is the
+;; code equal to the dictionary's size.  .sys.enc reports 'dict.
+(set P (fn [v] (.sys.encode v 'plain)))
+(set B (fn [v] (.sys.encode v 'dictb)))
+(set I (fn [n] (P (til n))))
+(set same (fn [a0 b0] (let a (first (list a0))) (let b (first (list b0))) (and (== (type a) (type b)) (== (count a) (count b)) (all (== (nil? a) (nil? b))) (all (or (nil? a) (== a b))))))
+(set N 5000)
+(set side (P (at ['B 'S] (% (* (I N) 7919) 2))))
+(set q4 (P (at [10 20 30 0N] (% (* (I N) 31) 4))))
+(set f16 (P (* 0.5 (as 'F64 (% (* (I N) 13) 16)))))
+(set t3 (P (as 'TIME (at [1000 2000 3000] (% (I N) 3)))))
+(set bs (B side))
+(set bq (B q4))
+(set bf (B f16))
+(set bt (B t3))
+(map .sys.enc (list bs bq bf bt)) -- ['dict 'dict 'dict 'dict]
+;; 2 symbols, no null: one bit a row (5000 bits = 79 words)
+(< (.mem.objsize bs) 900) -- true
+;; 3 values and the null: 2 bits; 16 values: 4 bits
+(< (.mem.objsize bq) 1500) -- true
+(< (.mem.objsize bf) 2900) -- true
+(same bs side) -- true
+(same bq q4) -- true
+(same bf f16) -- true
+(same bt t3) -- true
+(.sys.encode (P (I 40)) 'dictb) !- type
+;; rows, shape ops
+(at bq 3) -- (at q4 3)
+(at bq 7) -- (at q4 7)
+(same (at bs [1 4999 2 7]) (at side [1 4999 2 7])) -- true
+(same (take bq 1001) (take q4 1001)) -- true
+(same (drop bf 77) (drop f16 77)) -- true
+(.sys.enc (take bq 1001)) -- 'dict
+(same (at bq (P (% (* (I 2000) 7919) N))) (at q4 (P (% (* (I 2000) 7919) N)))) -- true
+;; reductions
+(sum bq) -- (sum q4)
+(avg bq) -- (avg q4)
+(min bf) -- (min f16)
+(max bq) -- (max q4)
+(sum bf) -- (sum f16)
+;; comparisons: once per code
+(same (== bs 'S) (== side 'S)) -- true
+(same (< bq 25) (< q4 25)) -- true
+(same (in bq [20 0N]) (in q4 [20 0N])) -- true
+(same (within bf [1.0 3.0]) (within f16 [1.0 3.0])) -- true
+(same (nil? bq) (nil? q4)) -- true
+(same (+ bq 1) (+ q4 1)) -- true
+;; distinct, group, sorts
+(same (distinct bs) (distinct side)) -- true
+(same (distinct bq) (distinct q4)) -- true
+(same (asc bq) (asc q4)) -- true
+(same (iasc bf) (iasc f16)) -- true
+(do (let g1 (group bs)) (let g2 (group side)) (and (same (key g1) (key g2)) (same (raze (value g1)) (raze (value g2))))) -- true
+;; tables
+(set T (table [s q v] (list bs bq (I N))))
+(set TP (table [s q v] (list side q4 (I N))))
+(same (at (select {from: T where: (== s 'B)}) 'v) (at (select {from: TP where: (== s 'B)}) 'v)) -- true
+(same (at (select {t: (sum v) from: T by: q}) 't) (at (select {t: (sum v) from: TP by: q}) 't)) -- true
+(same (at (select {t: (sum v) from: T where: (> q 15) by: s}) 't) (at (select {t: (sum v) from: TP where: (> q 15) by: s}) 't)) -- true
+(same (at (xasc T ['q 'v]) 'v) (at (xasc TP ['q 'v]) 'v)) -- true
+;; in-place consumers make no pinned decode
+(set K (fn [] (at (.sys.decodes) 'dict)))
+(set dec (fn [p f] (let r (B p)) (let c0 (K)) (let x (ser (f r))) (- (K) c0)))
+(dec q4 sum) -- 0
+(dec q4 min) -- 0
+(dec q4 (fn [r] (< r 25))) -- 0
+(dec side (fn [r] (== r 'S))) -- 0
+(dec q4 (fn [r] (take r 100))) -- 0
+(dec q4 (fn [r] (at r [1 2 3]))) -- 0
+(dec side (fn [r] (select {from: (table [s v] (list r (I N))) where: (== s 'B)}))) -- 0
+(dec q4 distinct) -- 0
+(dec q4 group) -- 0

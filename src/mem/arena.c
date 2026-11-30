@@ -26,7 +26,7 @@
 #include "sys.h"
 #include <string.h>
 
-/* 32-byte alignment for ray_t */
+/* 32-byte alignment for ray_t (header and payload stay 32-aligned) */
 #define ARENA_ALIGN 32
 #define ARENA_ALIGN_UP(x) (((x) + ARENA_ALIGN - 1) & ~(size_t)(ARENA_ALIGN - 1))
 
@@ -97,8 +97,8 @@ ray_arena_t* ray_arena_new(size_t chunk_size) {
 
 ray_t* ray_arena_alloc(ray_arena_t* arena, size_t nbytes) {
     if (!arena) return NULL;
-    if (nbytes > SIZE_MAX - 32 - (ARENA_ALIGN - 1)) return NULL;
-    size_t block_size = ARENA_ALIGN_UP(32 + nbytes);
+    if (nbytes > SIZE_MAX - RAY_HDR_SIZE - (ARENA_ALIGN - 1)) return NULL;
+    size_t block_size = ARENA_ALIGN_UP(RAY_HDR_SIZE + nbytes);
 
     ray_arena_chunk_t* c = arena->chunks;
 
@@ -115,7 +115,7 @@ ray_t* ray_arena_alloc(ray_arena_t* arena, size_t nbytes) {
     ray_t* v = (ray_t*)(base + c->used);
     c->used += block_size;
 
-    memset(v, 0, 32);
+    memset(v, 0, RAY_HDR_SIZE);
     v->attrs = RAY_ATTR_ARENA;
     v->rc = 1;
 
@@ -123,9 +123,9 @@ ray_t* ray_arena_alloc(ray_arena_t* arena, size_t nbytes) {
 }
 
 size_t ray_arena_str_bytes(size_t len) {
-    if (len < 7) return 32;
-    /* [U8 header (32) | data (len+1) | pad to 32 | STR header (32)] */
-    return (((32 + len + 1) + 31) & ~(size_t)31) + 32;
+    if (len < 7) return RAY_HDR_SIZE;
+    /* [U8 header | data (len+1) | pad to 32 | STR header] */
+    return (((RAY_HDR_SIZE + len + 1) + 31) & ~(size_t)31) + RAY_HDR_SIZE;
 }
 
 void* ray_arena_alloc_raw(ray_arena_t* arena, size_t nbytes) {
@@ -149,7 +149,7 @@ ray_t* ray_arena_str_at(void* at, const char* s, size_t len) {
     if (len < 7) {
         /* SSO: bytes inline in the header. */
         ray_t* v = (ray_t*)at;
-        memset(v, 0, 32);
+        memset(v, 0, RAY_HDR_SIZE);
         v->attrs = RAY_ATTR_ARENA;
         ray_atomic_store(&v->rc, 1);
         v->type = -RAY_STR;
@@ -159,13 +159,13 @@ ray_t* ray_arena_str_at(void* at, const char* s, size_t len) {
         return v;
     }
     /* Long string: fused single block for the U8 data vec + the STR atom.
-     * Layout: [U8 ray_t header (32) | data (len+1) | pad to 32 | STR header (32)].
+     * Layout: [U8 ray_t header | data (len+1) | pad to 32 | STR header].
      * 32-byte arena alignment keeps the atom's obj pointer low byte out of
      * is_sso()'s 1..7 SSO range. */
     size_t data_size = len + 1;
-    size_t chars_block = ((32 + data_size) + 31) & ~(size_t)31;  /* align up to 32 */
+    size_t chars_block = ((RAY_HDR_SIZE + data_size) + 31) & ~(size_t)31;  /* align up to 32 */
     ray_t* chars = (ray_t*)at;
-    memset(chars, 0, 32);
+    memset(chars, 0, RAY_HDR_SIZE);
     chars->attrs = RAY_ATTR_ARENA;
     ray_atomic_store(&chars->rc, 1);
     chars->type = RAY_U8;
@@ -174,7 +174,7 @@ ray_t* ray_arena_str_at(void* at, const char* s, size_t len) {
     ((char*)ray_data(chars))[len] = '\0';
 
     ray_t* v = (ray_t*)((char*)chars + chars_block);
-    memset(v, 0, 32);
+    memset(v, 0, RAY_HDR_SIZE);
     v->attrs = RAY_ATTR_ARENA;
     ray_atomic_store(&v->rc, 1);
     v->type  = -RAY_STR;

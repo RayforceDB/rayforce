@@ -167,7 +167,7 @@ static ray_t* error_obj(const char* code, size_t msg_len) {
         if (!err) return &__ray_oom;  /* sentinel — see __ray_oom comment */
     }
     err->type = RAY_ERROR;
-    memset(err->aux, 0, sizeof err->aux);
+    ray_hdr_clear_ext(err);
     err->err_msg_len = (uint16_t)msg_len;
     err->slen = 0;
     memset(err->sdata, 0, 7);
@@ -563,7 +563,7 @@ double ray_vec_get_f64(ray_t* vec, int64_t idx) {
 int64_t ray_vec_get_sym_id(ray_t* vec, int64_t idx) {
     if (!vec || idx < 0 || idx >= vec->len) return 0;
     if (vec->type != RAY_SYM) return 0;
-    return ray_read_sym(ray_data(vec), idx, vec->type, vec->attrs);
+    return ray_read_sym(ray_data(vec), idx, vec->type, ray_sym_w(vec));
 }
 
 void ray_runtime_destroy(ray_runtime_t* rt) {

@@ -1,0 +1,55 @@
+;; gather.rfl — the Gather encoding: the rows of a source vector at a
+;; vector of positions, the source shared by reference (vec/gather.h).
+;;
+;; Every consumer answers what it answers on the plain vector: `chk` runs f
+;; on the plain rows (the source's rows at the positions, copied) and on a
+;; Gather over the source in each encoding it can have (plain, a View,
+;; Range, Const, Packed, Dict) and compares the answers (type, values,
+;; nulls).  `.sys.gather` makes a Gather whatever the producers' policy
+;; would choose.  Sources: each type a Gather holds, a null every 7 rows,
+;; 3000 rows; positions: 2500 scattered ones with repeats, and runs.
+(set P (fn [v] (.sys.encode v 'plain)))
+(set same (fn [a0 b0] (let a (first (list a0))) (let b (first (list b0))) (if (and (== (type a) (type b)) (== (format "%" a) (format "%" b))) true (do (println "plain" a "gather" b) false))))
+(set ev (fn [f x] (try (first (list (f x))) (fn [e] (format "error %" (at e 'code))))))
+(set I (fn [n] (P (til n))))
+(set nul (fn [p] (P (at p (+ (I (count p)) (* (count p) (as 'I64 (== (% (I (count p)) 7) 3))))))))
+(set ints (fn [n k] (nul (- (% (* (I n) 7919) k) (div k 3)))))
+(set mk (fn [ty n k] (let v (ints n k)) (if (== ty 'SYM) (P (as 'SYM (map (fn [x] (if (nil? x) "" (format "s%" (+ x 1000)))) v))) (if (== ty 'F64) (P (* 0.25 (as 'F64 v))) (if (== ty 'F32) (P (as 'F32 (* 0.5 (as 'F64 v)))) (P (as ty v)))))))
+(set POS (P (% (* (I 2500) 104729) 3000)))
+;; f on the plain rows of p at POS, and on Gathers over p's encodings
+(set encs (fn [p] (let e (list p (.sys.encode p 'dict) (try (.sys.encode p 'packed) (fn [e] p)))) e))
+(set chk (fn [f p] (let ref (ev f (P (at p POS)))) (all (map (fn [s] (same ref (ev f (.sys.gather s POS)))) (encs p)))))
+
+;; the encoding: the source and the positions held, no payload
+(.sys.enc (.sys.gather (I 3000) POS)) -- 'gather
+(.mem.objsize (.sys.gather (mk 'F64 3000 13) [1 5 2 9])) -- (+ 64 (+ (+ 64 24000) (+ 64 4)))
+(count (.sys.gather (I 3000) POS)) -- 2500
+;; the narrowest form when one is free: a run is a window, a Const stays one
+(.sys.enc (.sys.gather (I 3000) (+ (I 100) 7))) -- 'view
+(.sys.enc (.sys.gather (.sys.encode (take 3 3000) 'const) POS)) -- 'const
+(.sys.gather (I 30) [0 31]) !- index
+(.sys.gather [true false] [0 1]) !- type
+(.sys.enc (.sys.gather ["a" "b"] [1 0])) -- 'gather
+;; a Gather of a Gather composes the positions: one level, the first source
+(set G1 (.sys.gather (mk 'I64 3000 1500) POS))
+(set G2 (.sys.gather G1 (% (* (I 2000) 31) 2500)))
+(.sys.enc G2) -- 'gather
+(.mem.objsize G2) -- (.mem.objsize (.sys.gather (mk 'I64 3000 1500) (P (at POS (% (* (I 2000) 31) 2500)))))
+(same G2 (at (P G1) (% (* (I 2000) 31) 2500))) -- true
+
+(set ops (list (fn [x] x) count first last (fn [x] (at x 0)) (fn [x] (at x [0 2 1 5000])) sum avg min max med dev var asc desc iasc idesc rank reverse distinct group (fn [x] (take x 5)) (fn [x] (take x -5)) (fn [x] (take x 4000)) (fn [x] (drop x 3)) (fn [x] (== x (at x 1))) (fn [x] (!= x (at x 1))) (fn [x] (< x (at x 1))) (fn [x] (>= x (at x 0))) (fn [x] (in x (take (distinct x) 3))) nil? (fn [x] (where (nil? x))) (fn [x] (concat x x)) sums deltas (fn [x] (select {c: (count v) s: (sum v) from: (table [k v] (list x (I (count x)))) by: k})) (fn [x] (select {k: k from: (table [k v] (list x (I (count x)))) where: (> v 7)})) (fn [x] (select {m: (min k) n: (max k) f: (first k) l: (last k) from: (table [k] (list x))})) (fn [x] (xasc (table [k v] (list x (I (count x)))) 'k)) (fn [x] (xdesc (table [k v] (list x (I (count x)))) 'k)) (fn [x] (de (ser x))) (fn [x] (* x 2)) (fn [x] (+ x 1)) (fn [x] (- 1 x)) neg abs (fn [x] (+ x x)) (fn [x] (- x (reverse x))) (fn [x] (xbar x 3)) (fn [x] (as 'F64 x)) (fn [x] (wavg x x)) (fn [x] (select {y: (* k 3) z: (- k k) from: (table [k] (list x))})) (fn [x] (if (> x (at x 1)) x (at x 2))) (fn [x] (inner-join ['k] (table [k a] (list x (I (count x)))) (table [k b] (list (take (distinct x) 7) (I 7))))) (fn [x] (left-join ['k] (table [k a] (list x (I (count x)))) (table [k b] (list (take (distinct x) 7) (I 7))))) (fn [x] (asof-join ['k 't] (table [k t a] (list (take x 50) (I 50) (I 50))) (table [k t b] (list x (I (count x)) (I (count x))))))))
+(set types ['F64 'F32 'I16 'I32 'I64 'DATE 'TIME 'TIMESTAMP 'SYM])
+(set run (fn [k] (all (map (fn [ty] (do (let p (mk ty 3000 k)) (all (map (fn [f] (chk f p)) ops)))) types))))
+(run 13) -- true
+(run 255) -- true
+;; Range and Const sources (the rows from the header)
+(set R (.sys.encode (* 3 (I 3000)) 'range))
+(all (map (fn [f] (same (ev f (P (at (P R) POS))) (ev f (.sys.gather R POS)))) ops)) -- true
+(set C (.sys.encode (P (take 2.5 3000)) 'const))
+(.sys.enc (.sys.gather C POS)) -- 'const
+;; a View source: the window's rows, its parent shared
+(set W (at (mk 'I64 3000 1500) (+ (til 2900) 50)))
+(.sys.enc W) -- 'view
+(all (map (fn [f] (same (ev f (P (at (P W) (% POS 2900)))) (ev f (.sys.gather W (% POS 2900))))) ops)) -- true
+;; a Gather of a Gather: every consumer as for one level
+(all (map (fn [f] (same (ev f (P (at (P G1) (% (* (I 2000) 31) 2500)))) (ev f G2))) ops)) -- true

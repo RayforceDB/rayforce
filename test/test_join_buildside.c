@@ -1089,7 +1089,7 @@ static ray_t* jb_sym_table1(const char* name, const char* const* vals, int64_t n
     col->len = n;
     for (int64_t i = 0; i < n; i++) {
         int64_t id = vals[i][0] ? ray_sym_intern(vals[i], strlen(vals[i])) : 0;
-        ray_write_sym(ray_data(col), i, (uint64_t)id, RAY_SYM, col->attrs);
+        ray_write_sym(ray_data(col), i, (uint64_t)id, RAY_SYM, ray_sym_w(col));
     }
     ray_t* tbl = ray_table_new(1);
     int64_t sym = ray_sym_intern(name, strlen(name));
@@ -1355,7 +1355,7 @@ static test_result_t test_jb_left_identity_slice(void) {
     for (int64_t i = 0; i < 4; i++)
         TEST_ASSERT(*(int64_t*)ray_vec_get(parent, i) == values[i],
                     "source parent unchanged");
-    TEST_ASSERT(!(out->attrs & RAY_ATTR_SLICE), "slice output is gathered");
+    TEST_ASSERT(!ray_is_view(out), "slice output is gathered");
     TEST_ASSERT(ray_table_col_idx(got, 0) == ray_table_col_idx(lt, 0),
                 "ordinary column still shares in mixed representation table");
     ray_release(changed);

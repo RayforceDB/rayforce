@@ -36,7 +36,7 @@ ray_t* ray_fn_vary(const char* name, uint8_t fn_attrs, ray_vary_fn fn);
 /* Read builtin name from aux[2..15] (null-terminated, max 13 chars).
  * Bytes 0-1 reserved for DAG opcode on all function types. */
 static inline const char* ray_fn_name(const ray_t* fn) {
-    return (const char*)fn->aux + 2;
+    return (const char*)fn->b16 + 2;
 }
 
 /* Global environment: symbol -> function object dict */

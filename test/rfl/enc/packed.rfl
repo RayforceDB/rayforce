@@ -1,0 +1,201 @@
+;; packed.rfl — the Packed encoding (an integer vector as narrow unsigned
+;; lanes over a base, the all-ones lane null).
+;;
+;; Encodings are invisible to the language: every consumer gives a Packed
+;; input the answer it gives the plain vector it was made from.  Plain
+;; vectors are built with arithmetic and copied with `.sys.encode .. 'plain`,
+;; their Packed twins forced with `.sys.encode .. 'packed` (the narrowest
+;; lanes the values admit).  Values span 8, 16 and 32-bit lanes, reach lane
+;; max - 1, sit on negative bases, and hold nulls at the start, the end and
+;; everywhere; lengths cross the word (64) and morsel (1024) boundaries.  Every
+;; shape runs at the edge lengths; one long length (past the 8192-row fill
+;; block and a multi-morsel scan) covers one shape per lane width, with and
+;; without nulls.
+(set same (fn [a0 b0] (let a (first (list a0))) (let b (first (list b0))) (and (== (type a) (type b)) (== (count a) (count b)) (all (== a b)))))
+(set P (fn [v] (.sys.encode v 'plain)))
+;; n rows of `type` cycling over [lo, lo + span] (both ends present when n allows)
+(set mk (fn [t lo span n] (P (as t (+ lo (% (* (P (til n)) 7919) (+ span 1)))))))
+;; nulls where the mask is true (a position past the end gathers a null)
+(set nul (fn [p m] (P (at p (+ (P (til (count p))) (* (count p) (as 'I64 m)))))))
+(set at0 (fn [n] (== (P (til n)) 0)))
+(set atn (fn [n] (== (P (til n)) (- n 1))))
+(set every5 (fn [n] (== (% (P (til n)) 5) 2)))
+(set lens [0 1 63 64 1023 1024 1025])
+(set base (fn [n] (list (mk 'I64 0 254 n) (mk 'I64 -1000 254 n) (mk 'I64 5000000000 65534 n) (mk 'I64 -70000 4000000000 n) (mk 'I32 -100 200 n) (mk 'I32 7 65534 n) (mk 'I16 -120 254 n) (mk 'I16 30000 254 n) (mk 'DATE 7000 254 n) (mk 'TIME 1000 60000 n) (mk 'TIMESTAMP 1000000000 3000000000 n))))
+(set withnulls (fn [n] (raze (map (fn [p] (list (nul p (at0 n)) (nul p (atn n)) (nul p (every5 n)))) (base n)))))
+(set seqs (raze (map (fn [n] (concat (base n) (withnulls n))) lens)))
+(set long (fn [n] (raze (map (fn [p] (list p (nul p (every5 n)))) (list (mk 'I64 -1000 254 n) (mk 'I64 7 65534 n) (mk 'I64 -70000 4000000000 n))))))
+(set longs (long 70000))
+(set seqs (concat seqs longs))
+(set ints (fn [p] (in (type p) ['I64 'I32 'I16])))
+;; every plain vector p with its Packed twin r, checked by f; everys / everysi
+;; at the edge lengths only, everyl at the long length only (checks whose
+;; cross product there would only repeat the lane logic the edges cover)
+(set every_in (fn [vs f] (all (map (fn [p] (f p (.sys.encode p 'packed))) vs))))
+(set every (fn [f] (every_in seqs f)))
+(set everyi (fn [f] (all (map (fn [p] (if (ints p) (f p (.sys.encode p 'packed)) true)) seqs))))
+(set everysi (fn [f] (all (map (fn [p] (if (and (ints p) (< (count p) 2000)) (f p (.sys.encode p 'packed)) true)) seqs))))
+(set everyl (fn [f] (every_in longs f)))
+
+;; the encoding and its introspection
+(.sys.enc (.sys.encode [1 2 3] 'packed)) -- 'packed
+(.sys.enc (.sys.encode [1 0Nl 300] 'packed)) -- 'packed
+(.sys.encode [0 9223372036854775807] 'packed) !- type
+(.sys.encode (as 'I16 [0 300]) 'packed) !- type
+(.sys.encode [1.0 2.0] 'packed) !- type
+(.sys.encode ['a 'b] 'packed) !- type
+(.sys.encode (as 'U8 [1 2]) 'packed) !- type
+(.mem.objsize (.sys.encode (P (til 1000)) 'packed)) -- (+ 64 2000)
+(.mem.objsize (.sys.encode (P (% (til 1000) 255)) 'packed)) -- (+ 64 1000)
+(.mem.objsize (.sys.encode (P (% (til 1000) 256)) 'packed)) -- (+ 64 2000)
+(every (fn [p r] (== (.sys.enc r) 'packed))) -- true
+(every (fn [p r] (same r p))) -- true
+(every (fn [p r] (same (.sys.encode r 'plain) p))) -- true
+(every (fn [p r] (== (.sys.enc (.sys.encode r 'packed)) 'packed))) -- true
+
+;; serde round trip and display
+(every (fn [p r] (same (de (ser r)) p))) -- true
+(every (fn [p r] (same (ser r) (ser p)))) -- true
+(every (fn [p r] (== (format "%" r) (format "%" p)))) -- true
+
+;; reductions: the lanes plus base * count
+(every (fn [p r] (if (in (type p) ['DATE 'TIMESTAMP]) true (same (sum r) (sum p))))) -- true
+(every (fn [p r] (same (avg r) (avg p)))) -- true
+(every (fn [p r] (and (same (min r) (min p)) (same (max r) (max p))))) -- true
+(every (fn [p r] (and (same (first r) (first p)) (same (last r) (last p))))) -- true
+(every (fn [p r] (== (count r) (count p)))) -- true
+(sum (.sys.encode (as 'DATE [1 2]) 'packed)) !- type
+(set allnull (.sys.encode [0Nl 0Nl 0Nl] 'packed))
+(.sys.enc allnull) -- 'packed
+(list (sum allnull) (avg allnull) (min allnull) (max allnull)) -- (list (sum [0Nl 0Nl 0Nl]) (avg [0Nl 0Nl 0Nl]) (min [0Nl 0Nl 0Nl]) (max [0Nl 0Nl 0Nl]))
+
+;; element access and gathers
+(set probes [0 1 62 63 64 1023 1024 69999 70000 -1])
+(every (fn [p r] (all (map (fn [i] (same (at r i) (at p i))) probes)))) -- true
+(every (fn [p r] (same (at r (reverse (P (til (count p))))) (at p (reverse (P (til (count p)))))))) -- true
+(every (fn [p r] (same (at r [0 -1 99999 3]) (at p [0 -1 99999 3])))) -- true
+(every (fn [p r] (same (at r (as 'I32 [0 2 99999])) (at p (as 'I32 [0 2 99999]))))) -- true
+(every (fn [p r] (if (> (count p) 1) (== (.sys.enc (at r [1 0])) 'packed) true))) -- true
+(set ix (.sys.encode [2 0 1 2] 'packed))
+(at [10 20 30] ix) -- [30 10 20 30]
+
+;; comparisons against an atom: a lane-range test, Bits out; null is the minimum
+;; a middle row, the bounds and one past each, null and atoms past every lane
+;; (past the word lengths, the first three: the lane test does not change with
+;; length, only the Bits blocks it fills do)
+(set th (fn [p] (concat (if (> (count p) 0) (list (at p (div (count p) 2)) (min p) (max p) (+ (max p) 1) (- (min p) 1)) (list)) (list 0Nl -9000000000 9000000000))))
+(set cmps (list < <= > >= == !=))
+(everysi (fn [p r] (all (map (fn [c] (all (map (fn [x] (and (same (c r x) (c p x)) (same (c x r) (c x p)))) (if (< (count p) 1000) (th p) (take (th p) 3))))) cmps)))) -- true
+(everyl (fn [p r] (all (map (fn [c] (all (map (fn [x] (and (same (c r x) (c p x)) (same (c x r) (c x p)))) (list (at p 35000) (max p))))) cmps)))) -- true
+(every (fn [p r] (if (in (type p) ['DATE 'TIME 'TIMESTAMP]) (all (map (fn [c] (and (same (c r (first p)) (c p (first p))) (same (c (last p) r) (c (last p) p)))) cmps)) true))) -- true
+(every (fn [p r] (if (and (> (count p) 0) (ints p)) (== (.sys.enc (> r 0)) 'bits) true))) -- true
+(everyi (fn [p r] (same (where (> r 5)) (where (> p 5))))) -- true
+(everysi (fn [p r] (and (same (< r 0Ni) (< p 0Ni)) (same (>= r 0Nh) (>= p 0Nh)) (same (== r 7h) (== p 7h)) (same (> r 3i) (> p 3i))))) -- true
+;; whole answers from the stats, no row read
+(.sys.enc (> (.sys.encode [5 6 7] 'packed) 100)) -- 'bits
+(> (.sys.encode [5 6 7] 'packed) 100) -- [false false false]
+(< (.sys.encode [5 0Nl 7] 'packed) 100) -- [true true true]
+(> (.sys.encode [5 0Nl 7] 'packed) 1) -- [true false true]
+
+;; within and in
+(every (fn [p r] (if (and (> (count p) 0) (in (type p) ['I64 'I32 'DATE 'TIME])) (and (same (within r (P (as (type p) (list (min p) (max p))))) (within p (P (as (type p) (list (min p) (max p)))))) (same (within r (P (as (type p) (list (+ (min p) 3) (- (max p) 3))))) (within p (P (as (type p) (list (+ (min p) 3) (- (max p) 3))))))) true))) -- true
+(everyi (fn [p r] (and (same (in r [3 5 -8]) (in p [3 5 -8])) (same (in r [0Nl 7]) (in p [0Nl 7])) (same (in r (as 'I32 [2 1000])) (in p (as 'I32 [2 1000])))))) -- true
+(every (fn [p r] (if (> (count p) 2) (same (in r (take p 3)) (in p (take p 3))) true))) -- true
+(.sys.enc (in (.sys.encode [1 2 3] 'packed) [2])) -- 'bits
+
+;; + and - by a constant move the base; overflow falls back to plain rows
+(everyi (fn [p r] (and (same (+ r 5) (+ p 5)) (same (- r 5) (- p 5)) (same (+ 5 r) (+ 5 p)) (same (- 5 r) (- 5 p))))) -- true
+(everyi (fn [p r] (and (same (+ r 1i) (+ p 1i)) (same (+ 1h r) (+ 1h p)) (same (- r 7i) (- p 7i)) (same (+ r -9000000000) (+ p -9000000000))))) -- true
+(everyi (fn [p r] (and (same (+ r 9223372036854775000) (+ p 9223372036854775000)) (same (- r 9223372036854775000) (- p 9223372036854775000))))) -- true
+(everyi (fn [p r] (and (same (+ r 32000h) (+ p 32000h)) (same (+ r 2147483000i) (+ p 2147483000i))))) -- true
+(every (fn [p r] (if (in (type p) ['DATE 'TIMESTAMP 'TIME]) (and (same (+ r 3) (+ p 3)) (same (- r 3) (- p 3))) true))) -- true
+(.sys.enc (+ (.sys.encode (P (% (til 5000) 7)) 'packed) 1000)) -- 'packed
+(.sys.enc (- (.sys.encode (P (% (til 5000) 7)) 'packed) 1000)) -- 'packed
+(.sys.enc (+ (.sys.encode (as 'I16 (P (% (til 5000) 7))) 'packed) 32765h)) -- 'plain
+(+ (.sys.encode (as 'I16 (P (% (til 5000) 7))) 'packed) 32765h) -- (+ (as 'I16 (P (% (til 5000) 7))) 32765h)
+
+;; div, % and xbar by a constant
+(everysi (fn [p r] (all (map (fn [k] (and (same (div r k) (div p k)) (same (% r k) (% p k)) (same (xbar r k) (xbar p k)))) [1 7 1000 70000])))) -- true
+(everyl (fn [p r] (and (same (div r 7) (div p 7)) (same (% r 70000) (% p 70000)) (same (xbar r 1000) (xbar p 1000))))) -- true
+(every (fn [p r] (if (in (type p) ['DATE 'TIMESTAMP 'TIME]) (same (xbar r 7) (xbar p 7)) true))) -- true
+(.sys.enc (div (.sys.encode (P (% (til 5000) 200)) 'packed) 7)) -- 'packed
+(.sys.enc (% (.sys.encode (P (% (til 5000) 60000)) 'packed) 10)) -- 'packed
+(.sys.enc (xbar (.sys.encode (P (% (til 5000) 200)) 'packed) 10)) -- 'packed
+
+;; deltas
+(every (fn [p r] (same (deltas r) (deltas p)))) -- true
+(.sys.enc (deltas (.sys.encode (P (% (til 5000) 200)) 'packed))) -- 'packed
+
+;; casts between integer widths keep Packed when every row fits
+(everyi (fn [p r] (and (same (as 'I64 r) (as 'I64 p)) (same (as 'I32 r) (as 'I32 p)) (same (as 'I16 r) (as 'I16 p)) (same (as 'U8 r) (as 'U8 p))))) -- true
+(every (fn [p r] (and (same (as 'F64 r) (as 'F64 p)) (same (as 'F32 r) (as 'F32 p))))) -- true
+(.sys.enc (as 'I32 (.sys.encode [1 2 300] 'packed))) -- 'packed
+(.sys.enc (as 'I16 (.sys.encode [1 2 3000000] 'packed))) -- 'plain
+
+;; shape: reverse, take, drop, concat, sort, distinct
+(every (fn [p r] (and (same (reverse r) (reverse p)) (same (reverse (reverse r)) p)))) -- true
+(every (fn [p r] (all (map (fn [k] (same (take r k) (take p k))) (list 0 5 -64 1025 -1025 (+ (count p) 7) (- -7 (count p))))))) -- true
+(every (fn [p r] (all (map (fn [k] (same (drop r k) (drop p k))) [0 1 5 -5 1025 -1025 80000])))) -- true
+(every (fn [p r] (same (take r [3 10]) (take p [3 10])))) -- true
+(every (fn [p r] (and (same (concat r r) (concat p p)) (same (concat r p) (concat p p)) (same (concat p r) (concat p p))))) -- true
+(every (fn [p r] (if (> (count p) 3) (same (concat (take r 3) (drop r 3)) p) true))) -- true
+(every (fn [p r] (same (concat r (.sys.encode (+ p 100000) 'packed)) (concat p (+ p 100000))))) -- true
+(every (fn [p r] (and (same (asc r) (asc p)) (same (desc r) (desc p))))) -- true
+(every (fn [p r] (and (same (iasc r) (iasc p)) (same (idesc r) (idesc p))))) -- true
+(every (fn [p r] (same (distinct r) (distinct p)))) -- true
+(.sys.enc (reverse (.sys.encode [1 2 3] 'packed))) -- 'packed
+(.sys.enc (take (.sys.encode [1 2 3] 'packed) 10)) -- 'packed
+(.sys.enc (drop (.sys.encode [1 2 3] 'packed) 1)) -- 'packed
+(.sys.enc (asc (.sys.encode (P (% (til 5000) 300)) 'packed))) -- 'packed
+(.sys.enc (distinct (.sys.encode (P (% (til 5000) 300)) 'packed))) -- 'packed
+(.sys.enc (concat (.sys.encode [1 2 3] 'packed) (.sys.encode [400 500] 'packed))) -- 'packed
+
+;; tables with Packed columns: scans decode a morsel at a time
+(set tp (fn [p] (table [a b] (list (.sys.encode p 'packed) p))))
+(set tq (fn [p] (table [a b] (list p p))))
+(set fq (fn [x] (format "%" x)))
+(set tsame (fn [x y] (and (same (at x 'a) (at y 'a)) (same (at x 'b) (at y 'b)))))
+(every (fn [p r] (if (> (count p) 0) (tsame (select {from: (tp p) where: (> a (first p))}) (select {from: (tq p) where: (> a (first p))})) true))) -- true
+(everyi (fn [p r] (== (fq (select {s: (sum a) c: (count a) m: (max a) from: (tp p) by: (% b 7)})) (fq (select {s: (sum a) c: (count a) m: (max a) from: (tq p) by: (% b 7)}))))) -- true
+(everyi (fn [p r] (== (fq (select {s: (sum b) c: (count b) from: (tp p) by: a})) (fq (select {s: (sum b) c: (count b) from: (tq p) by: a}))))) -- true
+(everyi (fn [p r] (== (fq (select {x: (+ a b) y: (* a 2) from: (tp p)})) (fq (select {x: (+ a b) y: (* a 2) from: (tq p)}))))) -- true
+(everyi (fn [p r] (== (fq (select {s: (sum a) f: (first a) l: (last a) mn: (min a) mx: (max a) av: (avg a) from: (tp p)})) (fq (select {s: (sum a) f: (first a) l: (last a) mn: (min a) mx: (max a) av: (avg a) from: (tq p)}))))) -- true
+(every (fn [p r] (tsame (xdesc (tp p) 'a) (xdesc (tq p) 'a)))) -- true
+(every (fn [p r] (tsame (xasc (tp p) 'a) (xasc (tq p) 'a)))) -- true
+(everysi (fn [p r] (== (fq (group r)) (fq (group p))))) -- true
+(everyl (fn [p r] (do (let gr (group r)) (let gp (group p)) (and (same (key gr) (key gp)) (same (raze (value gr)) (raze (value gp))))))) -- true
+(everyi (fn [p r] (same (med r) (med p)))) -- true
+
+;; writers copy to plain first: the Packed value is untouched
+(set w (.sys.encode [1 2 3 4] 'packed))
+(set w2 w)
+(set w2 (concat w2 5))
+w -- [1 2 3 4]
+(.sys.enc w) -- 'packed
+(set t (table [a] (list (.sys.encode [1 2 3] 'packed))))
+(update {a: (+ a 1) from: 't})
+t -- (table [a] (list [2 3 4]))
+(set t2 (table [k v] (list (.sys.encode [1 2 3] 'packed) (.sys.encode [10 20 30] 'packed))))
+(upsert 't2 'k (table [k v] (list [2 4] [99 98])))
+(at t2 'v) -- [10 99 30 98]
+(set u (.sys.encode [5 6 7] 'packed))
+(set u2 u)
+(alter 'u 'set 1 100)
+u -- [5 100 7]
+u2 -- [5 6 7]
+(.sys.enc u2) -- 'packed
+(set u3 (.sys.encode [5 6 7] 'packed))
+(alter 'u3 'concat 9)
+u3 -- [5 6 7 9]
+
+;; rand: Packed at the narrowest lanes max allows, stats [0, max)
+(.sys.enc (rand 100 10)) -- 'packed
+(.sys.enc (rand 100 255)) -- 'packed
+(.mem.objsize (rand 1000 255)) -- (+ 64 1000)
+(.mem.objsize (rand 1000 256)) -- (+ 64 2000)
+(.mem.objsize (rand 1000 70000)) -- (+ 64 4000)
+(type (rand 10 10)) -- 'I64
+(all (< (rand 10000 7) 7)) -- true
+(all (>= (rand 10000 7) 0)) -- true
+(count (distinct (rand 10000 3))) -- 3
+(rand 0 5) -- (as 'I64 [])

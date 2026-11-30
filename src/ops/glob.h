@@ -83,6 +83,12 @@ ray_glob_compiled_t ray_glob_compile(const char* p, size_t pn);
 bool ray_glob_match_compiled(const ray_glob_compiled_t* c,
                              const char* s, size_t sn);
 
+/* The first occurrence of nd[0 .. L) in h[0 .. n) (h itself for L == 0),
+ * or NULL: a vector filter on the needle's first and last bytes, then the
+ * bytes between; a short haystack by memchr on the first byte.  Faster
+ * than the general memmem both on long buffers and on short strings. */
+const char* ray_glob_find(const char* h, size_t n, const char* nd, size_t L);
+
 /* Literal substring search (str-find): first byte offset of the needle in
  * s, no wildcards. The empty needle matches at offset 0. */
 bool ray_str_find_literal(const char* s, size_t sn, const char* nd, size_t nl,

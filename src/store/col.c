@@ -29,7 +29,11 @@
 
 #include "col.h"
 #include "ops/walkmemo.h"   /* RAY_DUP_BUDGET */
+#include "vec/esum.h"
+#include "vec/bits.h"     /* a Bits column saves as plain bytes */
+#include "vec/fill.h"     /* a Range / Const / Packed / Dict column saves as plain rows */
 #include "core/platform.h"
+#include "core/block.h"    /* ray_block_size — a file's payload extent */
 #include "core/pool.h"     /* ray_pool_want — large scattered-row requests */
 #include "mem/heap.h"
 #include "mem/sys.h"   /* ray_sys_alloc — the shared-mapping descriptor */
@@ -59,8 +63,6 @@
 #include <stdlib.h>
 #include <stdatomic.h>
 
-_Static_assert(COL_DISK_ATTRS_MASK == (uint8_t)(RAY_SYM_W_MASK | RAY_ATTR_SORTED | RAY_ATTR_HAS_NULLS),
-               "COL_DISK_ATTRS_MASK literal values drifted");
 #ifdef RAY_OS_WINDOWS
 #include <io.h>
 #else
@@ -82,19 +84,19 @@ _Static_assert(COL_DISK_ATTRS_MASK == (uint8_t)(RAY_SYM_W_MASK | RAY_ATTR_SORTED
  * -------------------------------------------------------------------------- */
 
 static ray_err_t validate_sym_bounds(const void* data, int64_t len,
-                                     uint8_t attrs, uint32_t sym_count) {
+                                     uint8_t sym_w, uint32_t sym_count) {
     if (len == 0) return RAY_OK;
     /* No bound to check against: still never a query's private id
      * (table/sym.h), which only a W32 or W64 cell can hold. */
     if (sym_count == 0) {
-        int w = attrs & RAY_SYM_W_MASK;
+        int w = sym_w & RAY_SYM_W_MASK;
         for (int64_t i = 0; (w == RAY_SYM_W32 || w == RAY_SYM_W64) && i < len; i++)
-            if (ray_sym_is_private(ray_read_sym(data, i, RAY_SYM, attrs))) return RAY_ERR_CORRUPT;
+            if (ray_sym_is_private(ray_read_sym(data, i, RAY_SYM, sym_w))) return RAY_ERR_CORRUPT;
         return RAY_OK;
     }
 
     uint64_t max_id = 0;
-    switch (attrs & RAY_SYM_W_MASK) {
+    switch (sym_w & RAY_SYM_W_MASK) {
     case RAY_SYM_W8: {
         const uint8_t* p = (const uint8_t*)data;
         for (int64_t i = 0; i < len; i++)
@@ -173,18 +175,13 @@ bool ray_col_header_is_ext(const void* head, size_t n) {
  * streaming splayed-column writer (src/io/csv.c) shares the exact same
  * on-disk identity. */
 
-/* Allowlist of attr bits the save path legitimately persists (col_save_impl
- * strips HAS_INDEX / HAS_LINK / SLICE before writing the header; what
- * survives is the SYM width bits, SORTED, and HAS_NULLS).  Disk attrs are
- * untrusted: runtime-only bits like HAS_INDEX/HAS_LINK/SLICE route aux
- * bytes as owned pointers (ray_release_owned_refs would release an
- * attacker-controlled pointer), and ARENA would defeat refcounting.
- * Loaders must mask loaded attrs to this set immediately after header
- * materialization, BEFORE any error path can release the object.  Link
- * sidecar reattach (try_load_link_sidecar) runs after masking and sets
- * HAS_LINK with a freshly interned sym ID, so legit links are unaffected. */
-/* The definition lives in col.h so the generation-2 writer and reader
- * share it. */
+/* Attr bits the writers persist: COL_DISK_ATTRS_MASK (col.h).  Writers
+ * strip everything else (HAS_LINK / ARENA are runtime state) and zero the
+ * header's pointer words, the sidecar (`side`) among them; loaders take the
+ * header as written — disk is trusted.  A SYM's width is the header enc
+ * (RAY_VENC_CODES*), not an attr.  Link sidecar reattach
+ * (try_load_link_sidecar) sets HAS_LINK, and the index-region attach gives
+ * the loaded column its sidecar. */
 
 /* "Index present" marker written to the on-disk header's reserved aux[0..3]
  * (see col.h: aux is reserved for index persistence).  Existing files leave
@@ -274,9 +271,9 @@ static uint64_t col_dup_size(ray_t* obj, col_dup_t* t, int depth) {
             n = col_dup_add(n, 4 + (s ? (uint64_t)ray_str_len(s) : 0));
         }
     } else if (is_serializable_type(type)) {
-        ray_t* pool_owner = (obj->attrs & RAY_ATTR_SLICE) ? obj->slice_parent : obj;
+        ray_t* pool_owner = ray_is_view(obj) ? obj->slice_parent : obj;
         n += 8 + (type == RAY_STR ? 1 : 0);
-        n = col_dup_add(n, (uint64_t)(obj->len > 0 ? obj->len : 0) * ray_sym_elem_size(type, obj->attrs));
+        n = col_dup_add(n, (uint64_t)(obj->len > 0 ? obj->len : 0) * ray_sym_elem_size(type, ray_sym_w(obj)));
         if (type == RAY_STR) n = col_dup_add(n, 8 + (uint64_t)col_str_pool_payload_len(pool_owner));
     } else if (type == RAY_LIST) {
         n += 8;
@@ -326,7 +323,7 @@ static ray_err_t col_preflight_recursive(ray_t* obj) {
 static ray_err_t col_preflight_rec(ray_t* obj) {
     if (!obj || RAY_IS_ERR(obj)) return RAY_ERR_TYPE;
     int8_t type = obj->type;
-    if (type == RAY_ENCCOL) return RAY_OK;
+    if (ray_is_stored(obj)) return RAY_OK;
     if (type < 0 || is_serializable_type(type)) return RAY_OK;
 
     if (type == RAY_LIST) {
@@ -364,7 +361,7 @@ ray_err_t ray_col_save_preflight(ray_t* vec) {
     if (!vec || RAY_IS_ERR(vec)) return RAY_ERR_TYPE;
     /* An encoded column's logical type is always storable; a parted one
      * (like a plain parted wrapper) has no single-file form. */
-    if (vec->type == RAY_ENCCOL) return ray_enccol_is_parted(vec) ? RAY_ERR_NYI : RAY_OK;
+    if (ray_is_stored(vec)) return ray_enccol_is_parted(vec) ? RAY_ERR_NYI : RAY_OK;
     if (is_serializable_type(vec->type)) return RAY_OK;
     if (vec->type == RAY_LIST || vec->type == RAY_TABLE)
         return col_repeats(vec) ? RAY_ERR_LIMIT : col_preflight_recursive(vec);
@@ -547,12 +544,12 @@ static ray_err_t col_write_rec(ray_t* obj, FILE* f) {
         /* A slice has no pool of its own (its header words are slice_parent and
          * slice_offset) and its SLICE bit means nothing in a file: the pool is
          * the owner's, and only the attrs that may live on disk are written. */
-        ray_t* pool_owner = (obj->attrs & RAY_ATTR_SLICE) ? obj->slice_parent : obj;
+        ray_t* pool_owner = ray_is_view(obj) ? obj->slice_parent : obj;
         if (type == RAY_STR) {
             uint8_t attrs = obj->attrs & COL_DISK_ATTRS_MASK;
             if (fwrite(&attrs, 1, 1, f) != 1) return RAY_ERR_IO;
         }
-        uint8_t esz = ray_sym_elem_size(type, obj->attrs);
+        uint8_t esz = ray_sym_elem_size(type, ray_sym_w(obj));
         size_t data_size = (size_t)len * esz;
         if (data_size > 0 && fwrite(ray_data(obj), 1, data_size, f) != data_size)
             return RAY_ERR_IO;
@@ -707,7 +704,7 @@ static ray_t* col_read_rec(const uint8_t** pp, size_t* remaining) {
             *pp += 1; *remaining -= 1;
         }
 
-        uint8_t esz = ray_sym_elem_size(type, attrs);
+        uint8_t esz = ray_elem_size(type);     /* SYM is written as strings above */
         if (esz > 0 && (uint64_t)len > SIZE_MAX / esz)
             return ray_error("corrupt", "column file: vector length %lld overflows the address space", (long long)len);
         size_t data_size = (size_t)len * esz;
@@ -761,9 +758,8 @@ static ray_t* col_read_rec(const uint8_t** pp, size_t* remaining) {
                 memcpy(ray_data(vec->str_pool), *pp, (size_t)pool_size);
             }
             *pp += pool_size; *remaining -= (size_t)pool_size;
-            /* Stream attrs byte is untrusted — same allowlist as the
-             * column-file loaders (COL_DISK_ATTRS_MASK). */
-            vec->attrs = attrs & COL_DISK_ATTRS_MASK;
+            /* The stream's attrs byte is taken as written (disk is trusted). */
+            vec->attrs = attrs;
         }
 
         return vec;
@@ -934,7 +930,7 @@ ray_err_t ray_col_write_index_region(FILE* f, const void* ix_v, int64_t* payload
 #else
     int64_t fsz = (int64_t)ftello(f);
 #endif
-    if (fsz < 32) return RAY_ERR_CORRUPT;
+    if (fsz < RAY_HDR_SIZE) return RAY_ERR_CORRUPT;
     int64_t payload_end = fsz;
     if (payload_end_out) *payload_end_out = payload_end;
     int64_t region_off = (payload_end + 31) & ~(int64_t)31;
@@ -969,9 +965,8 @@ ray_err_t ray_col_write_dict_region(FILE* f, void* acc, int64_t len, int64_t* pa
 }
 
 void ray_col_stamp_index(ray_t* hdr) {
-    memset(hdr->aux, 0, 16);
     uint32_t mg = COL_IDX_AUX_MAGIC;
-    memcpy(hdr->aux, &mg, 4);
+    memcpy((uint8_t*)hdr + ray_col_idx_mark_off(hdr->enc), &mg, 4);
 }
 
 ray_err_t ray_col_append_index(const char* path, const void* ix_v,
@@ -980,16 +975,17 @@ ray_err_t ray_col_append_index(const char* path, const void* ix_v,
     (void)col_len; (void)col_type;
     FILE* f = fopen(path, "r+b");
     if (!f) return RAY_ERR_IO;
-    uint8_t h32[32];
-    if (fread(h32, 1, 32, f) != 32) { fclose(f); return RAY_ERR_CORRUPT; }
+    uint8_t h32[RAY_HDR_SIZE];
+    if (fread(h32, 1, RAY_HDR_SIZE, f) != RAY_HDR_SIZE) { fclose(f); return RAY_ERR_CORRUPT; }
     int gen = ray_col_gen_of(h32);
     if (gen != 0) { fclose(f); return gen == RAY_ENC_GEN_CORRUPT ? RAY_ERR_CORRUPT : RAY_ERR_VERSION; }
-    uint32_t cur_mg; memcpy(&cur_mg, h32, 4);
+    long mark_off = (long)ray_col_idx_mark_off(((const ray_t*)(const void*)h32)->enc);
+    uint32_t cur_mg; memcpy(&cur_mg, h32 + mark_off, 4);
     if (cur_mg == COL_IDX_AUX_MAGIC) { fclose(f); return RAY_ERR_CORRUPT; }
     int64_t payload_end = 0;
     ray_err_t err = ray_col_write_index_region(f, ix_v, &payload_end);
     if (err == RAY_OK) {
-        if (fseek(f, 0, SEEK_SET) != 0) err = RAY_ERR_IO;
+        if (fseek(f, mark_off, SEEK_SET) != 0) err = RAY_ERR_IO;
         else {
             uint32_t mg = COL_IDX_AUX_MAGIC;
             if (fwrite(&mg, 1, 4, f) != 4) err = RAY_ERR_IO;
@@ -1115,7 +1111,10 @@ ray_err_t ray_col_build_hash_index(const char* path, ray_t* col, void* trace) {
     if (fd < 0) return RAY_ERR_IO;
     uint32_t mg = 0;
     struct stat st;
-    if (pread(fd, &mg, 4, 0) != 4 || fstat(fd, &st) != 0 || st.st_size < 32) {
+    uint8_t enc = 0;
+    if (pread(fd, &enc, 1, offsetof(ray_t, enc)) != 1) { close(fd); return RAY_ERR_IO; }
+    off_t mark_off = (off_t)ray_col_idx_mark_off(enc);
+    if (pread(fd, &mg, 4, mark_off) != 4 || fstat(fd, &st) != 0 || st.st_size < RAY_HDR_SIZE) {
         close(fd);
         return RAY_ERR_IO;
     }
@@ -1131,7 +1130,7 @@ ray_err_t ray_col_build_hash_index(const char* path, ray_t* col, void* trace) {
         if (col_hash_inject("premarker")) _exit(86);
         /* the region is in the file before the marker claims it */
         mg = COL_IDX_AUX_MAGIC;
-        if (pwrite(fd, &mg, 4, 0) != 4) err = RAY_ERR_IO;
+        if (pwrite(fd, &mg, 4, mark_off) != 4) err = RAY_ERR_IO;
     }
     /* Without the marker the loader requires the exact payload length.
      * Best effort, as in ray_col_append_index. */
@@ -1153,7 +1152,19 @@ ray_err_t ray_col_build_hash_index(const char* path, ray_t* col, void* trace) {
  * or absent, and the bit means nothing to them on disk. */
 static bool col_payload_has_nulls(ray_t* vec) {
     int64_t n = vec->len;
-    if (n <= 0) return false;
+    if (n <= 0 || vec->type == RAY_BOOL) return false;   /* BOOL has no null (and Bits no bytes) */
+    if (ray_is_gen(vec) || ray_is_delta(vec) || ray_is_runs(vec)) return (vec->attrs & RAY_ATTR_HAS_NULLS) != 0;   /* exact for Range / Const / Delta / Runs */
+    if (ray_is_vdictb(vec)) {                        /* the null code is the dictionary's size */
+        if (!(vec->attrs & RAY_ATTR_HAS_NULLS)) return false;
+        uint32_t m = (uint32_t)ray_vdict_n(vec);
+        for (int64_t i = 0; i < n; i++) if (ray_vdictb_code(vec, i) >= m) return true;
+        return false;
+    }
+    if (ray_is_lanes(vec)) {                         /* the null lanes / codes */
+        if (!(vec->attrs & RAY_ATTR_HAS_NULLS)) return false;
+        for (int64_t i = 0; i < n; i++) if (ray_packed_is_null(vec, i)) return true;
+        return false;
+    }
     const void* p = ray_data(vec);
     switch (vec->type) {
         case RAY_F64: {
@@ -1185,9 +1196,226 @@ static bool col_payload_has_nulls(ray_t* vec) {
     }
 }
 
-static ray_err_t col_save_impl(ray_t* vec, const char* path, bool durable) {
+/* --------------------------------------------------------------------------
+ * Column file layouts (major 6): a fixed-width column file is the 64-byte
+ * header followed by the payload in the header's encoding, exactly the
+ * in-memory layout.  Plain rows (enc PLAIN / a SYM's Codes width) keep bytes
+ * 0-31 zero; Bits, Range, Const and Packed persist their stats (0-15) and
+ * operands (16-31: Range start / step, Const value, Packed base) and their
+ * payload (Bits words and summaries, Packed lanes, none for Range / Const).
+ * Bytes 32-47 (ctx, side) are pointers and go to disk zero, but for the
+ * index marker in the side word.  Loading maps the file and rebuilds the
+ * pointers only: the column arrives encoded, nothing decoded.
+ * -------------------------------------------------------------------------- */
+
+/* Bytes of the payload a header describes (rows, bits, lanes; 0 for a
+ * Range / Const); the STR pool region is not part of it. */
+static size_t col_payload_bytes(const ray_t* h) {
+    return ray_block_size((ray_t*)h) - RAY_HDR_SIZE;
+}
+
+/* A Dict file (vec/vdict.h): the codes, then the dictionary's values from
+ * the next 8-byte boundary (a SYM's: 8-byte positions in the table's
+ * symfile); opB on disk holds the dictionary's size, opA (a pointer) zero.
+ * One file per column keeps a splayed table's file set as it is (no sidecar
+ * name to rename, sweep or list), and the dictionary is small: the loader
+ * copies it to the heap and maps the codes in place. */
+static inline uint8_t col_dict_esz(int8_t t) { return t == RAY_SYM ? 8 : ray_elem_size(t); }
+static inline size_t col_dict_off(const ray_t* h) {
+    return (col_payload_bytes(h) + 7) & ~(size_t)7;          /* from the payload's start */
+}
+/* Bytes after the header the file holds for its payload: the payload, and
+ * for a Dict its dictionary. */
+static size_t col_file_payload_bytes(const ray_t* h) {
+    if (!ray_is_dict_any(h)) return col_payload_bytes(h);
+    return col_dict_off(h) + (size_t)h->enc_dict_pad * col_dict_esz(h->type);
+}
+
+/* A Dict file's sum stat (vec/esum.h), kept in ctx on disk; read before
+ * the pointer words are cleared. */
+static inline int64_t col_disk_dict_sum(const ray_t* h) {
+    int64_t s = 0;
+    if (ray_is_dict_any(h)) memcpy(&s, (const uint8_t*)h + 32, 8);
+    return s;
+}
+
+/* Rebuild a loaded header's runtime words: an encoding keeps its stats and
+ * operands (bytes 0-31) and zeroes ctx and side (where its index marker
+ * sits); plain rows zero all of 0-47 (b16 held the marker). */
+static inline void col_hdr_clear_ptrs(ray_t* h) {
+    if (h->enc & RAY_VENC_NONRESIDENT) memset((uint8_t*)h + 32, 0, 16);
+    else ray_hdr_clear_ext(h);
+}
+
+/* Bits / Range / Const / Packed / Dict: written as the payload itself (a
+ * Gather never: its rows are decoded and encoded afresh). */
+static bool col_layout_encoded(const ray_t* v) {
+    return (ray_is_bits(v) || ray_is_fill(v)) && !ray_is_gather(v) &&
+           !(ray_is_delta(v) && ray_delta_is_win(v));   /* a window saves compacted */
+}
+
+/* Distinct values a column's dictionary may hold when its codes are 4 bytes
+ * (the writer's hash stays bounded). */
+#define COL_DICT_MAX ((int64_t)1 << 20)
+
+/* rows d (n of type t) as a Dict whose codes are narrower than row_w bytes
+ * and whose codes and dictionary are smaller than n * row_w; NULL when none
+ * is (an owned error on oom). */
+/* Bytes a Dict (byte or sub-byte codes) takes on disk: codes, dictionary, pad. */
+static uint64_t col_dict_bytes(const ray_t* o) {
+    uint64_t codes = ray_is_vdictb(o) ? ray_vdictb_bytes(o->len, ray_vdictb_bits(o))
+                                      : (uint64_t)o->len * ray_vdict_cw(o);
+    return codes + (uint64_t)ray_vdict_n(o) * col_dict_esz(o->type) + 8;
+}
+
+static ray_t* col_layout_dict(int8_t t, const uint8_t* d, int64_t n, uint8_t row_w) {
+    if (row_w <= 1 || !ray_vdict_type_ok(t)) return NULL;
+    int64_t maxd = row_w == 2 ? 255 : row_w == 4 ? 65535 : COL_DICT_MAX;
+    ray_t* o = ray_vdict_build(t, d, n, maxd);
+    if (!o || RAY_IS_ERR(o)) return o;
+    ray_t* b = ray_vdictb_narrow(o);                 /* at most 16 values: sub-byte codes */
+    if (b && RAY_IS_ERR(b)) { ray_release(o); return b; }
+    if (b) { ray_release(o); o = b; }
+    if (col_dict_bytes(o) >= (uint64_t)n * row_w) { ray_release(o); return NULL; }
+    return o;
+}
+
+/* Bytes a Runs file of nr runs of type t takes past its header. */
+static inline uint64_t col_runs_bytes(int8_t t, int64_t nr) { return ray_runs_bytes(t, nr); }
+
+/* rows d (n of type t) as Runs when its runs take fewer than `best` bytes;
+ * NULL otherwise.  The count stops as soon as it passes the budget. */
+static ray_t* col_layout_runs(int8_t t, const uint8_t* d, int64_t n, uint64_t best) {
+    if (!ray_runs_type_ok(t) || n < 2) return NULL;
+    int64_t max = (int64_t)(best / (8u + (uint64_t)ray_runs_esz(t)));
+    if (max < 1) return NULL;
+    int64_t nr = ray_runs_count(t, d, n, max);
+    if (nr > max || col_runs_bytes(t, nr) >= best) return NULL;
+    return ray_runs_build(t, d, n, nr, NULL);
+}
+
+/* A plain fixed-width column in the narrowest encoding its rows admit, or
+ * NULL (written as rows): BOOL as Bits; one value as Const; an integer
+ * arithmetic sequence as Range; an integer column whose bounds fit a
+ * narrower lane as Packed; few distinct values as Dict when its codes and
+ * dictionary are smaller than the rows (or the Packed lanes); an I32 / I64
+ * / temporal column whose neighbouring rows lie close (a sorted time
+ * column) as Delta when its blocks are smaller than all of those and than
+ * three quarters of the rows (vec/delta.h).  One pass finds the bounds, the
+ * null rows and whether the rows are one value or one sequence; the Packed
+ * lanes are a second; a Dict a bounded hash pass and its codes; a Delta a
+ * block scan (across the pool) and its lanes.  An owned error on oom. */
+static ray_t* col_layout_encode(ray_t* vec) {
+    int64_t n = vec->len;
+    int8_t t = vec->type;
+    if (n <= 0 || ((vec->enc & RAY_VENC_NONRESIDENT) && !ray_is_view(vec))) return NULL;
+    if (vec->attrs & RAY_ATTR_HAS_LINK) return NULL;   /* a linked column keeps its row ids as rows */
+    if (t == RAY_BOOL) return ray_bits_from_bool(vec);
+    if (t == RAY_SYM || t == RAY_STR || !ray_const_type_ok(t)) return NULL;
+    const uint8_t* d = (const uint8_t*)ray_data(vec);
+    if (!d) return ray_error("oom", NULL);
+    uint8_t esz = ray_elem_size(t);
+    bool ints = t == RAY_U8 || t == RAY_I16 || t == RAY_I32 || t == RAY_I64 || t == RAY_DATE ||
+                t == RAY_TIME || t == RAY_TIMESTAMP || t == RAY_TIMESPAN;
+    if (!ints) {                                     /* floats, GUID: one value, Runs, a Dict or rows */
+        bool one = true;
+        for (int64_t i = 1; i < n && one; i++) one = memcmp(d + (size_t)i * esz, d, esz) == 0;
+        if (one) return ray_const_new(t, d, n);
+        ray_t* dv = col_layout_dict(t, d, n, esz);
+        if (dv && RAY_IS_ERR(dv)) return dv;
+        ray_t* rv = col_layout_runs(t, d, n, dv ? col_dict_bytes(dv) : (uint64_t)n * esz);
+        if (rv && RAY_IS_ERR(rv)) { if (dv) ray_release(dv); return rv; }
+        if (rv) { if (dv) ray_release(dv); return rv; }
+        return dv;
+    }
+    #define COL_ROW(i) (esz == 1 ? (int64_t)d[i] : esz == 2 ? (int64_t)((const int16_t*)(const void*)d)[i] : \
+                        esz == 4 ? (int64_t)((const int32_t*)(const void*)d)[i] : ((const int64_t*)(const void*)d)[i])
+    int64_t nullv = esz == 1 ? INT64_MIN : esz == 2 ? NULL_I16 : esz == 4 ? NULL_I32 : NULL_I64;
+    int64_t r0 = COL_ROW(0), lo = INT64_MAX, hi = INT64_MIN, prev = r0;
+    bool nulls = false, same = true, seq = n >= 2;
+    int64_t step = 0;
+    if (seq) {
+        int64_t r1 = COL_ROW(1);
+        __int128 st = (__int128)r1 - r0;
+        seq = st != 0 && st >= INT64_MIN && st <= INT64_MAX;
+        step = (int64_t)st;
+    }
+    for (int64_t i = 0; i < n; i++) {
+        int64_t r = COL_ROW(i);
+        same &= r == r0;
+        if (i) seq &= (__int128)r - prev == step;
+        prev = r;
+        if (r == nullv) { nulls = true; continue; }
+        if (r < lo) lo = r;
+        if (r > hi) hi = r;
+    }
+    if (same) return ray_const_new(t, d, n);
+    if (seq && !nulls && ray_range_type_ok(t)) {
+        ray_t* r = ray_range_try(t, r0, step, n);
+        if (r) return r;
+    }
+    uint8_t lw = ray_packed_type_ok(t) ? ray_packed_width(t, lo > hi ? 0 : lo, lo > hi ? 0 : hi) : 0;
+    ray_t* dv = col_layout_dict(t, d, n, lw ? lw : esz);   /* codes narrower than the lanes / rows */
+    if (dv && RAY_IS_ERR(dv)) return dv;
+    /* Runs when its runs beat the Dict, the lanes and the rows */
+    size_t best = dv ? (size_t)col_dict_bytes(dv) : (size_t)n * (lw ? lw : esz);
+    ray_t* rv = col_layout_runs(t, d, n, best);
+    if (rv && RAY_IS_ERR(rv)) { if (dv) ray_release(dv); return rv; }
+    if (rv) best = (size_t)col_runs_bytes(t, ray_runs_n(rv));
+    if (ray_delta_type_ok(t) && n >= RAY_DELTA_MIN_ROWS) {
+        /* Delta when its blocks beat all of those */
+        size_t cap = ray_delta_want_bytes(t, n);
+        if (best - 1 < cap) cap = best - 1;
+        ray_t* dl = ray_delta_from_plain(t, d, n, cap);
+        if (dl && RAY_IS_ERR(dl)) { if (dv) ray_release(dv); if (rv) ray_release(rv); return dl; }
+        if (dl) { if (dv) ray_release(dv); if (rv) ray_release(rv); return dl; }
+    }
+    if (rv) { if (dv) ray_release(dv); return rv; }
+    if (dv) return dv;
+    if (!lw) return NULL;
+    if (lo > hi) lo = hi = 0;
+    ray_t* o = ray_packed_new(t, lw, lo, n);
+    if (!o || RAY_IS_ERR(o)) return o;
+    uint32_t nl = ray_packed_null_lane(lw);
+    int64_t sum = 0;
+    bool sok = true;
+    for (int64_t i = 0; i < n; i++) {
+        int64_t r = COL_ROW(i);
+        if (r != nullv) ray_esum_add(&sum, &sok, r);
+        uint32_t lane = r == nullv ? nl : (uint32_t)((uint64_t)r - (uint64_t)lo);
+        switch (lw) {
+        case 1:  ((uint8_t*)(void*)o->data)[i]  = (uint8_t)lane; break;
+        case 2:  ((uint16_t*)(void*)o->data)[i] = (uint16_t)lane; break;
+        default: ((uint32_t*)(void*)o->data)[i] = lane; break;
+        }
+    }
+    #undef COL_ROW
+    ray_packed_set_stats(o, lo, hi, nulls);
+    ray_enc_sum_set(o, sum, sok);                    /* the exact total, free in this pass (vec/esum.h) */
+    return o;
+}
+
+static ray_err_t col_save_impl(ray_t* vec, const char* path, bool durable,
+                               uint8_t layout) {
     if (!vec || RAY_IS_ERR(vec)) return RAY_ERR_TYPE;
     if (!path) return RAY_ERR_IO;
+    if (RAY_UNLIKELY(ray_is_delta(vec) && ray_delta_is_win(vec))) {
+        /* a Delta window: its rows with blocks of their own */
+        ray_t* d = ray_delta_compact(vec);
+        if (!d || RAY_IS_ERR(d)) { if (d) ray_error_free(d); return RAY_ERR_OOM; }
+        ray_err_t e = col_save_impl(d, path, durable, layout);
+        ray_release(d);
+        return e;
+    }
+    if (RAY_UNLIKELY(ray_is_gather(vec))) {
+        /* the gathered rows, in the encoding the writer picks for them */
+        ray_t* d = ray_gather_decode(vec);
+        if (!d || RAY_IS_ERR(d)) { if (d) ray_error_free(d); return RAY_ERR_OOM; }
+        ray_err_t e = col_save_impl(d, path, durable,
+                                    layout == RAY_COL_LAYOUT_KEEP ? RAY_COL_LAYOUT_ENCODE : layout);
+        ray_release(d);
+        return e;
+    }
 
     /* Build temp path for crash-safe write: write tmp, fsync, atomic rename */
     char tmp_path[1024];
@@ -1236,7 +1464,7 @@ static ray_err_t col_save_impl(ray_t* vec, const char* path, bool durable) {
      * the same thing every bare-save file means.  Splayed table saves
      * never come here for SYM columns (ray_col_save_sym_encoded). */
     void*   sym_xlate = NULL;
-    uint8_t sym_xlate_attrs = 0;
+    uint8_t sym_xlate_w = 0;
     if (vec->type == RAY_SYM &&
         ray_sym_vec_domain(vec) != ray_sym_runtime_domain()) {
         struct ray_sym_domain_s* dom = ray_sym_vec_domain(vec);
@@ -1251,7 +1479,7 @@ static ray_err_t col_save_impl(ray_t* vec, const char* path, bool durable) {
         if (!sym_xlate) return RAY_ERR_OOM;
         const void* src = ray_data(vec); /* slice-safe */
         for (int64_t i = 0; i < vec->len; i++) {
-            int64_t pos = ray_read_sym(src, i, RAY_SYM, vec->attrs);
+            int64_t pos = ray_read_sym(src, i, RAY_SYM, ray_sym_w(vec));
             if (pos < 0 || pos >= dcount) {
                 ray_free_raw(sym_xlate);
                 return RAY_ERR_CORRUPT;
@@ -1259,62 +1487,75 @@ static ray_err_t col_save_impl(ray_t* vec, const char* path, bool durable) {
             ray_write_sym(sym_xlate, i, (uint64_t)lut[pos], RAY_SYM, w);
         }
         /* Translation reorders ids — SORTED no longer holds. */
-        sym_xlate_attrs = w;
+        sym_xlate_w = w;
     }
+
+    /* The layout: an encoded column as itself, a plain one encoded when
+     * the save asks for it (col_layout_encode), else rows. */
+    ray_t* enc_tmp = NULL;
+    if (layout == RAY_COL_LAYOUT_ENCODE && !sym_xlate) {
+        enc_tmp = col_layout_encode(vec);
+        if (enc_tmp && RAY_IS_ERR(enc_tmp)) {
+            ray_err_t e = ray_err_from_obj(enc_tmp);
+            ray_error_free(enc_tmp);
+            return e;
+        }
+    }
+    ray_t* const src_vec = vec;
+    if (enc_tmp) vec = enc_tmp;
+    /* a SYM (a Const of runtime ids) is always rows: the loaders bound-check
+     * a SYM file's cells */
+    const bool as_is = layout != RAY_COL_LAYOUT_ROWS && col_layout_encoded(vec) && vec->type != RAY_SYM;
 
     {
         FILE* f = fopen(tmp_path, "wb");
-        if (!f) { ray_free_raw(sym_xlate); return RAY_ERR_IO; }
+        if (!f) { ray_free_raw(sym_xlate); if (enc_tmp) ray_release(enc_tmp); return RAY_ERR_IO; }
 
         /* Write a clean header (mmod=0, rc=0) */
         ray_t header;
-        memcpy(&header, vec, 32);
+        memcpy(&header, vec, RAY_HDR_SIZE);
         header.mmod = 0;
         /* Stamp the format major version into `order` (replaces the prior
-         * `header.order = 0`); see col.h.  aux is left to the
-         * index/null/SYM stripping below — reserved for postponed index
-         * persistence, never the version. */
+         * `header.order = 0`); see col.h.  The runtime bytes are cleared
+         * below. */
         ray_col_stamp_format(&header);
         /* For RAY_SYM: store sym count in rc field (always 0 on disk otherwise).
          * This serves as O(1) fast-reject metadata on load. */
         header.rc = (vec->type == RAY_SYM) ? ray_sym_count() : 0;
         /* STR: every pooled descriptor goes to disk with its content hash
-         * (filled in below), and the header says so (col.h). */
-        if (vec->type == RAY_STR) ray_col_stamp_str_hashed(&header);
+         * (filled in below; col.h). */
 
-        /* HAS_INDEX rebase: an attached accelerator index displaces the
-         * 16-byte aux union with an index pointer.  Strip HAS_INDEX from the
-         * on-disk attrs and restore the pre-attach aux bytes; the persisted
-         * index (if any) is signaled by the aux marker stamped after all aux
-         * manipulation below, and its data is appended at the 32-aligned tail. */
-        bool persist_index = false;
-        if (vec->attrs & RAY_ATTR_HAS_INDEX) {
-            ray_index_t* ix = ray_index_payload(vec->index);
-            header.attrs &= ~RAY_ATTR_HAS_INDEX;
-            memcpy(header.aux, ix->saved_aux, 16);
-            /* STR indexes (dict, hash) are appended after the pool by the
-             * splayed builder (ray_col_append_index), which stamps the marker
-             * itself and refuses a file already carrying one — so a STR save
-             * must not stamp it here. */
-            persist_index = (vec->index != NULL) && vec->type != RAY_STR;
-        }
-
-        /* HAS_LINK rebase: target sym ID lives at header.aux[8..15],
-         * but sym IDs are process-local — the on-disk file would be
-         * useless across runs.  Strip the bit and zero the slot; the
-         * sidecar `.link` file (written below after rename) carries the
-         * target table name in text form for portable restoration. */
-        if (vec->attrs & RAY_ATTR_HAS_LINK) {
-            header.attrs &= (uint8_t)~RAY_ATTR_HAS_LINK;
-            memset(header.aux + 8, 0, 8);
-        }
-
-        /* Clear slice flag — slices are materialized on save.  A slice's
-         * aux holds the parent pointer and window offset, which must
-         * never reach disk. */
-        if (vec->attrs & RAY_ATTR_SLICE) {
-            header.attrs &= (uint8_t)~RAY_ATTR_SLICE;
-            memset(header.aux, 0, 16);
+        /* Bytes 0-47 (statistics, operands, ctx, side) are runtime state:
+         * the index pointer, link target (sym IDs are process-local; the
+         * `.link` sidecar written below carries the target by name), slice
+         * parent/offset, SYM domain and STR pool pointers never reach disk.
+         * b16[0..3] is the generation discriminator: only the index marker
+         * stamped below lives there. */
+        /* STR indexes (dict, hash) are appended after the pool by the
+         * splayed builder (ray_col_append_index), which stamps the marker
+         * itself and refuses a file already carrying one — so a STR save
+         * must not stamp it here. */
+        bool persist_index = ray_vec_index(src_vec) != NULL && vec->type != RAY_STR;
+        /* Only the persisted bits reach disk (HAS_LINK, ARENA are runtime
+         * state; the sidecar pointer is zeroed below); loaders take the
+         * header as written. */
+        header.attrs &= COL_DISK_ATTRS_MASK;
+        if (as_is) {
+            /* the encoding's stats and operands (bytes 0-31) are its data;
+             * a verified order the source carried stays */
+            header.attrs |= (uint8_t)(src_vec->attrs & RAY_ATTR_SORTED);
+            memset((uint8_t*)&header + 32, 0, 16);
+            if (ray_is_dict_any(vec)) {              /* the dictionary's size, not its pointer; */
+                int64_t es = vec->enc_dict_pad;      /* the sum stat (vec/esum.h) rides in ctx */
+                header.enc_dict = NULL;
+                header.enc_dict_pad = vec->enc_dict->len;
+                memcpy((uint8_t*)&header + 32, &es, 8);
+            }
+        } else {
+            /* A view is written as its elements; a SYM's width is its Codes enc. */
+            header.enc = RAY_VENC_PLAIN;
+            if (vec->type == RAY_SYM) ray_sym_set_w(&header, sym_xlate ? sym_xlate_w : ray_sym_w(vec));
+            ray_hdr_clear_ext(&header);
         }
         /* The persisted HAS_NULLS bit is load-bearing for every reader
          * (nothing rescans on load), so derive it from the payload rather
@@ -1324,33 +1565,10 @@ static ray_err_t col_save_impl(ray_t* vec, const char* path, bool durable) {
          * missing one costs the answer. */
         if (!(header.attrs & RAY_ATTR_HAS_NULLS) && col_payload_has_nulls(vec))
             header.attrs |= RAY_ATTR_HAS_NULLS;
-        if (!(header.attrs & RAY_ATTR_HAS_NULLS))
-            memset(header.aux, 0, 16);
-
-        /* RAY_SYM: aux bytes 8-15 hold the runtime-only domain pointer
-         * (rayforce.h), which must never reach disk — zero the slot
-         * unconditionally (SYM aux carried no on-disk state before the
-         * domain pointer either, so the file bytes are unchanged).
-         * Load/mmap reattach the domain below. */
-        if (vec->type == RAY_SYM)
-            memset(header.aux, 0, 16);
-        /* RAY_STR: aux bytes 8-15 hold the runtime str_pool pointer; it used
-         * to reach the file whenever HAS_NULLS kept aux above (a heap address
-         * on disk, different on every run).  No reader uses those bytes: both
-         * loaders zero aux before attaching the pool. */
-        if (vec->type == RAY_STR)
-            memset(header.aux + 8, 0, 8);
         /* FILE-domain SYM re-expressed to runtime ids: width follows the
          * global table, SORTED dropped (id order changed). */
         if (sym_xlate)
-            header.attrs = (uint8_t)((header.attrs &
-                ~(uint8_t)(RAY_SYM_W_MASK | RAY_ATTR_SORTED)) | sym_xlate_attrs);
-
-        /* aux[0..3] is the generation discriminator on disk: nothing durable
-         * lives there except the index marker stamped below, so zero it
-         * unconditionally (in-memory aux bytes, e.g. a saved_aux restore on a
-         * nullable column, must never reach the file). */
-        memset(header.aux, 0, 4);
+            header.attrs &= (uint8_t)~RAY_ATTR_SORTED;
 
         /* Stamp the "index present" marker into the reserved aux (after all
          * other aux manipulation). */
@@ -1358,16 +1576,48 @@ static ray_err_t col_save_impl(ray_t* vec, const char* path, bool durable) {
             ray_col_stamp_index(&header);
         }
 
-        size_t written = fwrite(&header, 1, 32, f);
-        if (written != 32) { fclose(f); remove(tmp_path); ray_free_raw(sym_xlate); return RAY_ERR_IO; }
+        size_t written = fwrite(&header, 1, RAY_HDR_SIZE, f);
+        if (written != RAY_HDR_SIZE) { fclose(f); remove(tmp_path); ray_free_raw(sym_xlate); if (enc_tmp) ray_release(enc_tmp); return RAY_ERR_IO; }
+
+        if (as_is) {
+            /* the payload as it is in memory: Bits words and summaries,
+             * Packed lanes, nothing for a Range / Const */
+            size_t pb = col_payload_bytes(vec);
+            if (pb && fwrite(vec->data, 1, pb, f) != pb) {
+                fclose(f); remove(tmp_path); if (enc_tmp) ray_release(enc_tmp); return RAY_ERR_IO;
+            }
+            if (ray_is_dict_any(vec)) {              /* the dictionary after the codes */
+                static const uint8_t z8[8] = {0};
+                size_t pad = col_dict_off(vec) - pb, db = (size_t)vec->enc_dict->len * col_dict_esz(vec->type);
+                if ((pad && fwrite(z8, 1, pad, f) != pad) ||
+                    (db && fwrite(vec->enc_dict->data, 1, db, f) != db)) {
+                    fclose(f); remove(tmp_path); if (enc_tmp) ray_release(enc_tmp); return RAY_ERR_IO;
+                }
+                pb = col_dict_off(vec) + db;
+            }
+            ray_err_t ie = RAY_OK;
+            if (persist_index) {
+                int64_t pend = RAY_HDR_SIZE + (int64_t)pb;
+                int64_t pad = ((pend + 31) & ~(int64_t)31) - pend;
+                static const uint8_t z32[32] = {0};
+                if (pad > 0 && fwrite(z32, 1, (size_t)pad, f) != (size_t)pad) ie = RAY_ERR_IO;
+                ray_index_t* ix = ray_index_payload(ray_vec_index(src_vec));
+                if (ie == RAY_OK && !ray_index_inline_write_file(f, ix)) ie = RAY_ERR_IO;
+            }
+            if (enc_tmp) ray_release(enc_tmp);
+            vec = src_vec;
+            if (fclose(f) != 0 && ie == RAY_OK) ie = RAY_ERR_IO;
+            if (ie != RAY_OK) { remove(tmp_path); return ie; }
+            goto fsync_and_rename;
+        }
 
         /* Write data */
         if (vec->len < 0) { fclose(f); remove(tmp_path); ray_free_raw(sym_xlate); return RAY_ERR_CORRUPT; }
         uint8_t esz = ray_sym_elem_size(vec->type,
-                                        sym_xlate ? sym_xlate_attrs : vec->attrs);
+                                        sym_xlate ? sym_xlate_w : ray_sym_w(vec));
         if (esz == 0 && vec->len > 0) { fclose(f); remove(tmp_path); ray_free_raw(sym_xlate); return RAY_ERR_TYPE; }
-        /* Overflow check: ensure len*esz fits in size_t with 32-byte header room */
-        if ((uint64_t)vec->len > (SIZE_MAX - 32) / (esz ? esz : 1)) {
+        /* Overflow check: ensure len*esz fits in size_t with header room */
+        if ((uint64_t)vec->len > (SIZE_MAX - RAY_HDR_SIZE) / (esz ? esz : 1)) {
             fclose(f);
             remove(tmp_path);
             ray_free_raw(sym_xlate);
@@ -1378,7 +1628,7 @@ static ray_err_t col_save_impl(ray_t* vec, const char* path, bool durable) {
         void* data;
         if (sym_xlate) {
             data = sym_xlate;
-        } else if (vec->attrs & RAY_ATTR_SLICE) {
+        } else if (ray_is_view(vec)) {
             /* Validate slice bounds before computing data pointer */
             ray_t* parent = vec->slice_parent;
             if (!parent || vec->slice_offset < 0 ||
@@ -1388,16 +1638,18 @@ static ray_err_t col_save_impl(ray_t* vec, const char* path, bool durable) {
                 return RAY_ERR_IO;
             }
             data = (char*)ray_data(parent) + vec->slice_offset * esz;
+        } else if (ray_is_bits(vec) || ray_is_fill(vec)) {
+            data = NULL;                  /* Bits / Range / Const / Packed: generated block by block below */
         } else {
             data = ray_data(vec);
         }
 
         /* A slice uses this union arm for slice_offset, not str_pool. */
-        ray_t* str_pool_owner = (vec->attrs & RAY_ATTR_SLICE) ? vec->slice_parent : vec;
+        ray_t* str_pool_owner = ray_is_view(vec) ? vec->slice_parent : vec;
         size_t str_pool_start = SIZE_MAX, str_pool_end = 0;
         if (data_size > 0 && vec->type == RAY_STR) {
             /* Pooled descriptors are written with their content hash filled
-             * in (RAY_COL_STR_HASHED).  They are staged through a bounded
+             * in (col.h).  They are staged through a bounded
              * buffer: the source may be a mapped or shared column, and a
              * save must not write into it.  A hash the column already
              * caches is reused; a missing one (lazy, 0) is computed here. */
@@ -1437,6 +1689,29 @@ static ray_err_t col_save_impl(ray_t* vec, const char* path, bool durable) {
                 }
                 off += cnt;
             }
+        } else if (data_size > 0 && ray_is_bits(vec)) {
+            /* the file holds plain bytes: a Bits column unpacks a block at a
+             * time into the write, never through its pinned decode */
+            uint8_t bbuf[8192];
+            for (int64_t off = 0; off < vec->len; off += (int64_t)sizeof bbuf) {
+                int64_t cnt = vec->len - off < (int64_t)sizeof bbuf ? vec->len - off : (int64_t)sizeof bbuf;
+                ray_bits_decode_range(vec, off, cnt, bbuf);
+                if (fwrite(bbuf, 1, (size_t)cnt, f) != (size_t)cnt) {
+                    fclose(f); remove(tmp_path); ray_free_raw(sym_xlate); return RAY_ERR_IO;
+                }
+            }
+        } else if (data_size > 0 && ray_is_fill(vec)) {
+            /* the file holds plain rows: a Range / Const / Packed generates
+             * a block at a time into the write, never through a pinned decode */
+            _Alignas(8) uint8_t gbuf[8192];
+            int64_t per = (int64_t)(sizeof gbuf / esz);
+            for (int64_t off = 0; off < vec->len; off += per) {
+                int64_t cnt = vec->len - off < per ? vec->len - off : per;
+                ray_fill_rows(vec, off, cnt, gbuf);
+                if (fwrite(gbuf, esz, (size_t)cnt, f) != (size_t)cnt) {
+                    fclose(f); remove(tmp_path); ray_free_raw(sym_xlate); return RAY_ERR_IO;
+                }
+            }
         } else if (data_size > 0) {
             written = fwrite(data, 1, data_size, f);
             if (written != data_size) { fclose(f); remove(tmp_path); ray_free_raw(sym_xlate); return RAY_ERR_IO; }
@@ -1455,13 +1730,13 @@ static ray_err_t col_save_impl(ray_t* vec, const char* path, bool durable) {
             ray_t pool_header;
             memset(&pool_header, 0, sizeof(pool_header));
             if (str_pool_owner->str_pool && !RAY_IS_ERR(str_pool_owner->str_pool)) {
-                memcpy(&pool_header, str_pool_owner->str_pool, 32);
+                memcpy(&pool_header, str_pool_owner->str_pool, RAY_HDR_SIZE);
                 /* aux is runtime-only state and one of its arms is a live
                  * heap pointer — the shared-mapping descriptor a mapped pool
                  * carries.  Only bytes 16-31 were being scrubbed, so that
                  * address went to disk verbatim and survived into the next
                  * generation of the file. */
-                memset(pool_header.aux, 0, 16);
+                ray_hdr_clear_ext(&pool_header);
             }
             pool_header.mmod = 0;
             pool_header.order = 0;
@@ -1469,8 +1744,8 @@ static ray_err_t col_save_impl(ray_t* vec, const char* path, bool durable) {
             pool_header.attrs = 0;
             pool_header.rc = 0;
             pool_header.len = (int64_t)pool_size;
-            written = fwrite(&pool_header, 1, 32, f);
-            if (written != 32) { fclose(f); remove(tmp_path); return RAY_ERR_IO; }
+            written = fwrite(&pool_header, 1, RAY_HDR_SIZE, f);
+            if (written != RAY_HDR_SIZE) { fclose(f); remove(tmp_path); return RAY_ERR_IO; }
             if (pool_size > 0) {
                 if (!str_pool_owner->str_pool || RAY_IS_ERR(str_pool_owner->str_pool)) {
                     fclose(f);
@@ -1488,17 +1763,17 @@ static ray_err_t col_save_impl(ray_t* vec, const char* path, bool durable) {
          * the existing `persist_index && vec->type != RAY_STR` guard already
          * admits it.  Pad the payload to a 32-byte boundary, then append the
          * raw 32-aligned ray_t blocks (RAY_INDEX object + child vecs) the
-         * loader mmaps in place.  Payload end here is 32 + data_size (no
+         * loader mmaps in place.  Payload end here is RAY_HDR_SIZE + data_size (no
          * str_pool on an indexed numeric/SYM column). */
         if (persist_index && vec->type != RAY_STR) {
-            int64_t payload_end = 32 + (int64_t)data_size;
+            int64_t payload_end = RAY_HDR_SIZE + (int64_t)data_size;
             int64_t region_off  = (payload_end + 31) & ~(int64_t)31;
             int64_t pad         = region_off - payload_end;
             static const uint8_t zeros[32] = {0};
             if (pad > 0 && fwrite(zeros, 1, (size_t)pad, f) != (size_t)pad) {
                 fclose(f); remove(tmp_path); return RAY_ERR_IO;
             }
-            ray_index_t* ix = ray_index_payload(vec->index);
+            ray_index_t* ix = ray_index_payload(ray_vec_index(vec));
             /* A file holds no delta (#595): a hash carrying one is
              * written with it folded in. */
             ray_t* full = NULL;
@@ -1588,11 +1863,15 @@ fsync_and_rename:;
 }
 
 ray_err_t ray_col_save(ray_t* vec, const char* path) {
-    return col_save_impl(vec, path, true);
+    return col_save_impl(vec, path, true, RAY_COL_LAYOUT_KEEP);
 }
 
 ray_err_t ray_col_save_bulk(ray_t* vec, const char* path) {
-    return col_save_impl(vec, path, false);
+    return col_save_impl(vec, path, false, RAY_COL_LAYOUT_KEEP);
+}
+
+ray_err_t ray_col_save_layout(ray_t* vec, const char* path, bool durable, uint8_t layout) {
+    return col_save_impl(vec, path, durable, layout);
 }
 
 /* --------------------------------------------------------------------------
@@ -1609,14 +1888,69 @@ ray_err_t ray_col_save_bulk(ray_t* vec, const char* path) {
  * domain before publishing the root. An absent symbol is RAY_ERR_CORRUPT.
  * -------------------------------------------------------------------------- */
 
+/* Row ids of a SYM column, a block at a time, in its own domain: a Const /
+ * Dict's (runtime ids) generated, never its pinned decode. */
+static void col_sym_rows(ray_t* vec, const void* sdata, int64_t off, int64_t cnt, int64_t* out) {
+    if (RAY_UNLIKELY(ray_is_fill(vec))) { ray_fill_rows(vec, off, cnt, out); return; }
+    uint8_t w = ray_sym_w(vec);
+    for (int64_t i = 0; i < cnt; i++) out[i] = ray_read_sym(sdata, off + i, RAY_SYM, w);
+}
+
+/* A row's position in the target domain (the source's id when they are one
+ * domain), through a small cache of the source ids met; -1 when absent. */
+typedef struct { int64_t* key; int64_t* val; uint64_t mask; int64_t n; } col_symmap_t;
+
+static int64_t col_sym_tpos(col_symmap_t* m, struct ray_sym_domain_s* src,
+                            struct ray_sym_domain_s* target, int64_t pos) {
+    if (src == target) return pos;
+    uint64_t h = ((uint64_t)pos * 0x9E3779B97F4A7C15ull) >> 20;
+    for (;;) {
+        h &= m->mask;
+        if (m->key[h] == pos) return m->val[h];
+        if (m->key[h] == INT64_MIN) break;
+        h++;
+    }
+    ray_t* s = ray_sym_domain_str(src, pos);
+    int64_t t = s ? ray_sym_domain_find(target, ray_str_ptr(s), ray_str_len(s)) : -1;
+    if ((uint64_t)m->n * 2 < m->mask) { m->key[h] = pos; m->val[h] = t; m->n++; }   /* full: uncached */
+    return t;
+}
+
+typedef struct { int64_t pos; const char* p; size_t l; } col_sym_ent_t;
+static int col_sym_ent_cmp(const void* a, const void* b) {
+    const col_sym_ent_t* l = (const col_sym_ent_t*)a;
+    const col_sym_ent_t* r = (const col_sym_ent_t*)b;
+    size_t n = l->l < r->l ? l->l : r->l;
+    int c = n ? memcmp(l->p, r->p, n) : 0;
+    return c ? c : (l->l > r->l) - (l->l < r->l);
+}
+
+
 ray_err_t ray_col_save_sym_encoded(ray_t* vec, const char* path,
                                    struct ray_sym_domain_s* target,
                                    bool durable) {
-    return ray_col_save_sym_encoded_n(vec, path, target, durable, 0);
+    return ray_col_save_sym_layout_n(vec, path, target, durable, RAY_COL_LAYOUT_ROWS, 0);
 }
 ray_err_t ray_col_save_sym_encoded_n(ray_t* vec, const char* path,
                                      struct ray_sym_domain_s* target,
                                      bool durable, int64_t count) {
+    return ray_col_save_sym_layout_n(vec, path, target, durable, RAY_COL_LAYOUT_ROWS, count);
+}
+ray_err_t ray_col_save_sym_layout(ray_t* vec, const char* path,
+                                  struct ray_sym_domain_s* target,
+                                  bool durable, uint8_t layout) {
+    return ray_col_save_sym_layout_n(vec, path, target, durable, layout, 0);
+}
+
+/* Domains this large keep their positions as rows (the code table is
+ * indexed by position). */
+#define COL_SYM_ENC_MAX_DOMAIN ((int64_t)1 << 26)
+
+/* The one writer: `layout` as ray_col_save_sym_layout, `count` as
+ * ray_col_save_sym_encoded_n (0: the domain's count now). */
+ray_err_t ray_col_save_sym_layout_n(ray_t* vec, const char* path,
+                                    struct ray_sym_domain_s* target,
+                                    bool durable, uint8_t layout, int64_t count) {
     if (!vec || RAY_IS_ERR(vec) || vec->type != RAY_SYM) return RAY_ERR_TYPE;
     if (!path || !target) return RAY_ERR_IO;
     if (vec->len < 0) return RAY_ERR_CORRUPT;
@@ -1627,18 +1961,118 @@ ray_err_t ray_col_save_sym_encoded_n(ray_t* vec, const char* path,
     if (dcount > UINT32_MAX) return RAY_ERR_RANGE;
     uint8_t w = ray_sym_dict_width(dcount);
     uint8_t esz = (uint8_t)(1u << w);
-
-    char tmp_path[1024];
-    if (snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", path) >= (int)sizeof(tmp_path))
-        return RAY_ERR_IO;
-
-    FILE* f = fopen(tmp_path, "wb");
-    if (!f) return RAY_ERR_IO;
+    int64_t n = vec->len;
+    const void* sdata = ray_is_fill(vec) ? NULL : ray_data(vec); /* slice-safe */
 
     ray_err_t err = RAY_OK;
+    col_symmap_t mp = { 0 };
+    if (src != target) {
+        mp.mask = 4095;
+        mp.key = (int64_t*)ray_alloc_raw(4096 * 8);
+        mp.val = (int64_t*)ray_alloc_raw(4096 * 8);
+        if (!mp.key || !mp.val) { ray_free_raw(mp.key); ray_free_raw(mp.val); return RAY_ERR_OOM; }
+        for (int i = 0; i < 4096; i++) mp.key[i] = INT64_MIN;
+    }
+    int64_t rbuf[1024];
+
+    /* The encoding: one symbol a Const, few a Dict (codes narrower than
+     * the domain width's; at most 16 symbols sub-byte codes), runs of one
+     * symbol (a table sorted by it) Runs, whichever is smallest, else the
+     * positions. */
+    uint8_t kind = 0;                                /* 0 rows, 1 Const, 2 Dict, 3 sub-byte Dict, 4 Runs */
+    uint8_t cw = 0, cb = 0;
+    int64_t cpos = 0, nd = 0;
+    bool nulls = false;
+    uint32_t* code_of = NULL;                        /* position -> code + 1 */
+    int64_t* dpos = NULL;                            /* the dictionary: positions by string */
+    int64_t nr = 0, rcap = 0, prevt = -1;            /* runs: count, buffer size, the last row's position */
+    int64_t* rend = NULL;                            /* run ends, then (rval) their positions */
+    int64_t* rval = NULL;
+    /* a run budget: Runs must beat the positions by 4x to be worth a search per row */
+    int64_t rmax = (int64_t)((uint64_t)n * esz / 16 / 4);
+    bool want = n > 0 && !ray_vec_index(vec) && dcount <= COL_SYM_ENC_MAX_DOMAIN &&
+                (layout == RAY_COL_LAYOUT_ENCODE ||
+                 (layout == RAY_COL_LAYOUT_KEEP && (ray_is_dict_any(vec) || ray_is_const(vec) || ray_is_runs(vec))));
+    if (want) {
+        code_of = (uint32_t*)ray_calloc_raw((size_t)(dcount ? dcount : 1) * 4);
+        dpos = (int64_t*)ray_alloc_raw(65536 * 8);
+        if (!code_of || !dpos) err = RAY_ERR_OOM;
+        bool many = false, runs = rmax > 0;
+        for (int64_t off = 0; err == RAY_OK && (!many || runs) && off < n; off += 1024) {
+            int64_t cnt = n - off < 1024 ? n - off : 1024;
+            col_sym_rows(vec, sdata, off, cnt, rbuf);
+            for (int64_t i = 0; i < cnt; i++) {
+                int64_t t = col_sym_tpos(&mp, src, target, rbuf[i]);
+                if (t < 0 || t >= dcount) { err = RAY_ERR_CORRUPT; break; }
+                if (off + i == 0) cpos = t;
+                if (runs && t != prevt) {             /* a new run */
+                    if (nr == rmax) { runs = false; if (many) break; }
+                    else {
+                        if (nr == rcap) {
+                            int64_t nc = rcap ? rcap * 2 : 256;
+                            if (nc > rmax) nc = rmax;
+                            int64_t* ne = (int64_t*)ray_alloc_raw((size_t)nc * 16);
+                            if (!ne) { err = RAY_ERR_OOM; break; }
+                            if (nr) { memcpy(ne, rend, (size_t)nr * 8); memcpy(ne + nc, rval, (size_t)nr * 8); }
+                            ray_free_raw(rend);
+                            rend = ne; rval = ne + nc; rcap = nc;
+                        }
+                        if (nr) rend[nr - 1] = off + i;
+                        rval[nr++] = t;
+                        prevt = t;
+                    }
+                }
+                if (t == 0) { nulls = true; continue; }
+                if (many || code_of[t]) continue;
+                if (nd == 65535) { many = true; if (!runs) break; continue; }
+                dpos[nd++] = t;
+                code_of[t] = (uint32_t)nd;
+            }
+        }
+        if (err == RAY_OK && runs && nr) rend[nr - 1] = n;
+        if (err == RAY_OK) {
+            uint64_t best = (uint64_t)n * esz;       /* the positions */
+            if (!many && nd + (nulls ? 1 : 0) == 1) kind = 1;     /* one symbol (or every row null) */
+            else {
+                if (!many && (cb = ray_vdictb_width(nd, nulls)) != 0 &&
+                    ray_vdictb_bytes(n, cb) + (uint64_t)nd * 8 + 8 < best) {
+                    kind = 3; best = ray_vdictb_bytes(n, cb) + (uint64_t)nd * 8 + 8;
+                } else if (!many && (cw = ray_vdict_width(RAY_SYM, nd)) != 0 && cw < esz &&
+                           (uint64_t)n * cw + (uint64_t)nd * 8 + 8 < best) {
+                    kind = 2; best = (uint64_t)n * cw + (uint64_t)nd * 8 + 8;
+                }
+                if (runs && nr && ray_runs_bytes(RAY_SYM, nr) * 4 < best) kind = 4;   /* a search per row: 4x smaller */
+            }
+        }
+        if (err == RAY_OK && (kind == 2 || kind == 3)) {   /* the dictionary by string, codes by rank */
+            col_sym_ent_t* e = (col_sym_ent_t*)ray_alloc_raw((size_t)nd * sizeof(*e));
+            if (!e) err = RAY_ERR_OOM;
+            for (int64_t k = 0; e && k < nd; k++) {
+                ray_t* s = ray_sym_domain_str(target, dpos[k]);
+                if (!s) { err = RAY_ERR_CORRUPT; break; }
+                e[k] = (col_sym_ent_t){ dpos[k], ray_str_ptr(s), ray_str_len(s) };
+            }
+            if (err == RAY_OK) {
+                qsort(e, (size_t)nd, sizeof(*e), col_sym_ent_cmp);
+                for (int64_t k = 0; k < nd; k++) { dpos[k] = e[k].pos; code_of[e[k].pos] = (uint32_t)k + 1; }
+            }
+            ray_free_raw(e);
+        }
+    }
+
+    char tmp_path[1024];
+    if (err == RAY_OK && snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", path) >= (int)sizeof(tmp_path))
+        err = RAY_ERR_IO;
+    FILE* f = err == RAY_OK ? fopen(tmp_path, "wb") : NULL;
+    if (err == RAY_OK && !f) err = RAY_ERR_IO;
+    if (err != RAY_OK) {
+        ray_free_raw(code_of); ray_free_raw(dpos); ray_free_raw(mp.key); ray_free_raw(mp.val); ray_free_raw(rend);
+        return err;
+    }
+
     {
         ray_t header;
-        memcpy(&header, vec, 32);
+        memcpy(&header, vec, RAY_HDR_SIZE);
         header.mmod = 0;
         /* Stamp the format major version into `order` (replaces the prior
          * `header.order = 0`); see col.h. */
@@ -1646,49 +2080,104 @@ ray_err_t ray_col_save_sym_encoded_n(ray_t* vec, const char* path,
         header.rc = (uint32_t)dcount;
         /* Same-domain saves preserve positions, hence order; re-encoding
          * from another domain reorders ids — drop SORTED then. */
-        uint8_t keep_sorted = (src == target) ? (vec->attrs & RAY_ATTR_SORTED) : 0;
-        /* attrs is REBUILT here rather than inherited, because the width bits
-         * change with the target domain's size.  Every other persisted bit has
-         * to be carried across explicitly: HAS_NULLS is one, and forgetting it
-         * silently dropped canonical sym-0 nulls on every splayed SYM column
-         * (issue #416) — an all-empty SYM column round-tripped as attrs 0.
-         * Re-encoding cannot change WHETHER a null is present: position 0 of
-         * any domain is the empty symbol, so a sym-0 cell stays sym-0. */
-        header.attrs = (uint8_t)(w | keep_sorted |
-                                 (vec->attrs & RAY_ATTR_HAS_NULLS));
-        memset(header.aux, 0, 16); /* domain ptr is runtime-only state;
-                                    * aux reserved (postponed index), never
-                                    * the version (lives in `order` above). */
-        if (fwrite(&header, 1, 32, f) != 32) err = RAY_ERR_IO;
+        uint8_t keep_sorted = (src == target && kind == 0) ? (vec->attrs & RAY_ATTR_SORTED) : 0;
+        /* attrs is REBUILT here rather than inherited.  Every persisted bit
+         * has to be carried across explicitly: HAS_NULLS is one, and
+         * forgetting it silently dropped canonical sym-0 nulls on every
+         * splayed SYM column (issue #416) — an all-empty SYM column
+         * round-tripped as attrs 0.  Re-encoding cannot change WHETHER a
+         * null is present: position 0 of any domain is the empty symbol, so
+         * a sym-0 cell stays sym-0.  The width follows the target domain's
+         * size and is the header enc (a view is written as its elements). */
+        header.attrs = (uint8_t)(keep_sorted | (vec->attrs & RAY_ATTR_HAS_NULLS));
+        ray_hdr_clear_ext(&header); /* domain ptr is runtime-only state */
+        if (kind == 0) ray_sym_set_w(&header, w);
+        else if (kind == 1) {                         /* the position in opA */
+            header.enc = RAY_VENC_CONST;
+            header.enc_a = cpos;
+            header.attrs = (uint8_t)(cpos == 0 ? RAY_ATTR_HAS_NULLS : 0);
+        } else if (kind == 4) {                       /* the runs' count and order in opA */
+            bool asc = true;
+            for (int64_t k = 1; k < nr && asc; k++) {
+                ray_t* a = ray_sym_domain_str(target, rval[k - 1]);
+                ray_t* b = ray_sym_domain_str(target, rval[k]);
+                if (!a || !b) { asc = false; break; }
+                size_t la = ray_str_len(a), lb = ray_str_len(b), m = la < lb ? la : lb;
+                int c = m ? memcmp(ray_str_ptr(a), ray_str_ptr(b), m) : 0;
+                asc = c ? c < 0 : la < lb;
+            }
+            header.enc = RAY_VENC_RUNS;
+            header.enc_a = nr | (asc ? RAY_RUNS_ASC : 0);
+            header.attrs = (uint8_t)((nulls ? RAY_ATTR_HAS_NULLS : 0) | (src == target ? (vec->attrs & RAY_ATTR_SORTED) : 0));
+        } else {                                      /* the dictionary's size in opB */
+            header.enc = kind == 3 ? (uint8_t)(RAY_VENC_DICTB | (cb == 1 ? 0 : cb == 2 ? 1 : 2))
+                                   : (uint8_t)(RAY_VENC_DICT | (cw == 1 ? 0 : cw == 2 ? 1 : 2));
+            header.enc_dict_pad = nd;
+            header.attrs = (uint8_t)(nulls ? RAY_ATTR_HAS_NULLS : 0);
+        }
+        if (fwrite(&header, 1, RAY_HDR_SIZE, f) != RAY_HDR_SIZE) err = RAY_ERR_IO;
     }
 
-    if (err == RAY_OK) {
-        uint8_t buf[8192];
-        int64_t per = (int64_t)(sizeof(buf) / esz);
-        const void* sdata = ray_data(vec); /* slice-safe */
-        for (int64_t off = 0; err == RAY_OK && off < vec->len; off += per) {
-            int64_t cnt = vec->len - off;
-            if (cnt > per) cnt = per;
-            for (int64_t i = 0; i < cnt; i++) {
-                int64_t pos = ray_read_sym(sdata, off + i, RAY_SYM, vec->attrs);
-                int64_t tpos;
-                if (src == target) {
-                    tpos = pos; /* already positions in the target */
+    if (err == RAY_OK && kind == 4) {               /* the run ends, then their positions */
+        if ((nr && fwrite(rend, 8, (size_t)nr, f) != (size_t)nr) ||
+            (nr && fwrite(rval, 8, (size_t)nr, f) != (size_t)nr)) err = RAY_ERR_IO;
+    }
+    if (err == RAY_OK && kind == 3) {               /* sub-byte codes, a word at a time; the null code is nd */
+        uint64_t wbuf[1024];
+        int64_t per = (int64_t)(64 / cb) * 1024;     /* rows per buffer: whole words */
+        for (int64_t off = 0; err == RAY_OK && off < n; off += per) {
+            int64_t cnt = n - off < per ? n - off : per;
+            memset(wbuf, 0, sizeof(wbuf));
+            for (int64_t s = 0; err == RAY_OK && s < cnt; s += 1024) {
+                int64_t c2 = cnt - s < 1024 ? cnt - s : 1024;
+                col_sym_rows(vec, sdata, off + s, c2, rbuf);
+                for (int64_t i = 0; i < c2; i++) {
+                    int64_t tpos = col_sym_tpos(&mp, src, target, rbuf[i]);
                     if (tpos < 0 || tpos >= dcount) { err = RAY_ERR_CORRUPT; break; }
-                } else {
-                    ray_t* s = ray_sym_domain_str(src, pos);
-                    if (!s) { err = RAY_ERR_CORRUPT; break; }
-                    tpos = ray_sym_domain_find(target, ray_str_ptr(s),
-                                               ray_str_len(s));
-                    if (tpos < 0 || tpos >= dcount) { err = RAY_ERR_CORRUPT; break; }
+                    uint64_t c = tpos == 0 ? (uint64_t)nd : (uint64_t)(code_of[tpos] - 1);
+                    uint64_t bit = (uint64_t)(s + i) * cb;
+                    wbuf[bit >> 6] |= c << (bit & 63u);
                 }
-                ray_write_sym(buf, i, (uint64_t)tpos, RAY_SYM, w);
+            }
+            size_t nw = ((size_t)cnt * cb + 63) / 64;
+            if (err == RAY_OK && fwrite(wbuf, 8, nw, f) != nw) err = RAY_ERR_IO;
+        }
+        if (err == RAY_OK && nd && fwrite(dpos, 8, (size_t)nd, f) != (size_t)nd) err = RAY_ERR_IO;   /* the dictionary: codes end on a word */
+    }
+    if (err == RAY_OK && (kind == 0 || kind == 2)) {
+        uint8_t buf[8192];
+        uint8_t ow = kind == 2 ? cw : esz;
+        uint32_t nc = kind == 2 ? ray_vdict_null_code(cw) : 0;
+        int64_t per = (int64_t)(sizeof(buf) / ow);
+        if (per > 1024) per = 1024;
+        for (int64_t off = 0; err == RAY_OK && off < n; off += per) {
+            int64_t cnt = n - off;
+            if (cnt > per) cnt = per;
+            col_sym_rows(vec, sdata, off, cnt, rbuf);
+            for (int64_t i = 0; i < cnt; i++) {
+                int64_t tpos = col_sym_tpos(&mp, src, target, rbuf[i]);
+                if (tpos < 0 || tpos >= dcount) { err = RAY_ERR_CORRUPT; break; }
+                if (kind == 2) {
+                    uint32_t c = tpos == 0 ? nc : code_of[tpos] - 1;
+                    switch (cw) {
+                    case 1:  buf[i] = (uint8_t)c; break;
+                    case 2:  ((uint16_t*)(void*)buf)[i] = (uint16_t)c; break;
+                    default: ((uint32_t*)(void*)buf)[i] = c; break;
+                    }
+                } else ray_write_sym(buf, i, (uint64_t)tpos, RAY_SYM, w);
             }
             if (err == RAY_OK && cnt > 0 &&
-                fwrite(buf, esz, (size_t)cnt, f) != (size_t)cnt)
+                fwrite(buf, ow, (size_t)cnt, f) != (size_t)cnt)
                 err = RAY_ERR_IO;
         }
+        if (err == RAY_OK && kind == 2) {             /* the dictionary after the codes, 8-aligned */
+            static const uint8_t z8[8] = {0};
+            size_t cb = (size_t)n * cw, pad = ((cb + 7) & ~(size_t)7) - cb;
+            if ((pad && fwrite(z8, 1, pad, f) != pad) ||
+                (nd && fwrite(dpos, 8, (size_t)nd, f) != (size_t)nd)) err = RAY_ERR_IO;
+        }
     }
+    ray_free_raw(code_of); ray_free_raw(dpos); ray_free_raw(mp.key); ray_free_raw(mp.val); ray_free_raw(rend);
 
     if (fclose(f) != 0 && err == RAY_OK) err = RAY_ERR_IO;
     if (err != RAY_OK) { remove(tmp_path); return err; }
@@ -1764,20 +2253,17 @@ static ray_t* col_copy_str_pool(const col_mapped_t* cm) {
 
     uint8_t saved_order = pool->order;
     uint8_t saved_mmod = pool->mmod;
-    memcpy(pool, src, 32 + cm->str_pool_size);
+    memcpy(pool, src, RAY_HDR_SIZE + cm->str_pool_size);
     pool->order = saved_order;
     pool->mmod = saved_mmod;
-    /* Pool header attrs are untrusted disk bytes (save writes 0) — mask
-     * to the persisted allowlist, see COL_DISK_ATTRS_MASK. */
-    pool->attrs &= COL_DISK_ATTRS_MASK;
     ray_atomic_store(&pool->rc, 1);
     return pool;
 }
 
 static ray_err_t col_validate_str_region(ray_t* hdr, const void* ptr,
                                          size_t mapped_size, col_mapped_t* out) {
-    size_t offset = 32 + out->data_size;
-    if (offset > mapped_size || mapped_size - offset < 32)
+    size_t offset = RAY_HDR_SIZE + out->data_size;
+    if (offset > mapped_size || mapped_size - offset < RAY_HDR_SIZE)
         return RAY_ERR_CORRUPT;
 
     ray_t* pool = (ray_t*)((char*)ptr + offset);
@@ -1785,45 +2271,15 @@ static ray_err_t col_validate_str_region(ray_t* hdr, const void* ptr,
         return RAY_ERR_CORRUPT;
 
     size_t pool_size = (size_t)pool->len;
-    if (pool_size > mapped_size - offset - 32)
+    if (pool_size > mapped_size - offset - RAY_HDR_SIZE)
         return RAY_ERR_CORRUPT;
 
-    /* the region's extents only: the descriptors are taken as written */
-    ray_str_t* elems = (ray_str_t*)((char*)ptr + 32);
-    const char* pool_base = (const char*)ptr + offset + 32;
-
-    /* A current writer stores every pooled descriptor's content hash and
-     * marks the header (RAY_COL_STR_HASHED, col.h): those descriptors are
-     * taken as written, so mapping the column reads no string bytes and
-     * dirties no descriptor page.
-     *
-     * Pre-hash-cache column files persisted the descriptor's final four
-     * bytes as uninitialized padding.  A nonzero legacy value must never be
-     * trusted as a content hash: equal strings could otherwise probe
-     * different join/group slots and silently produce wrong results.
-     *
-     * ray_vm_map_file is MAP_PRIVATE / copy-on-write, so refreshing the
-     * validated descriptors repairs both callers: ray_col_load copies these
-     * values into its buddy block, while ray_col_mmap retains the private
-     * repaired mapping without modifying the file.  Only a descriptor whose
-     * stored value is wrong is written, so pages that happen to be right
-     * stay shared with the page cache.  Read rc with memcpy: file bytes are
-     * not atomic storage. */
-    uint32_t disk_rc;
-    memcpy(&disk_rc, (const char*)hdr + offsetof(ray_t, rc), sizeof(disk_rc));
-    if (disk_rc != RAY_COL_STR_HASHED) {
-        for (int64_t i = 0; i < hdr->len; i++) {
-            if (ray_str_is_inline(&elems[i])) continue;
-            uint32_t h = (uint32_t)ray_str_t_hash(&elems[i], pool_base);
-            h = h != 0 ? h : 1u;
-            if (elems[i].hash32 != h) elems[i].hash32 = h;
-        }
-    }
-
+    /* the region's extents only: the descriptors are taken as written,
+     * every writer stores the content hash (col.h) */
     out->has_str_pool = true;
     out->str_pool_offset = offset;
     out->str_pool_size = pool_size;
-    out->tail_offset = offset + 32 + pool_size;
+    out->tail_offset = offset + RAY_HDR_SIZE + pool_size;
     return RAY_OK;
 }
 
@@ -1833,12 +2289,12 @@ static ray_t* col_validate_mapped(const char* path, col_mapped_t* out) {
     if (!ptr) return ray_error("io", "column \"%s\": cannot map the file: %s", EPATH(path), COL_MAP_REASON);
 
     /* Reject extended-format files early.  STRV / STRL / LIST / TABLE
-     * encode their payload and cannot satisfy the raw 32-byte ray_t
+     * encode their payload and cannot satisfy the raw ray_t
      * header contract that the rest of this validator assumes;
      * ray_col_load handles them via the magic-dispatch fast path
      * higher up.  Returning "nyi" here lets ray_col_mmap callers
      * fall back to ray_col_load (see splay_load_impl).  This must
-     * come before the mapped_size < 32 check: 0-row STRV files are
+     * come before the mapped_size < RAY_HDR_SIZE check: 0-row STRV files are
      * 14 bytes, 1-row STRV files with content < 10 bytes also fall
      * under 32, and either would otherwise be rejected as "corrupt"
      * with no fallback path. */
@@ -1852,7 +2308,7 @@ static ray_t* col_validate_mapped(const char* path, col_mapped_t* out) {
         }
     }
 
-    if (mapped_size < 32) {
+    if (mapped_size < RAY_HDR_SIZE) {
         ray_vm_unmap_file(ptr, mapped_size);
         return ray_error("corrupt", "column \"%s\": the file is shorter than its 32-byte header", EPATH(path));
     }
@@ -1893,20 +2349,22 @@ static ray_t* col_validate_mapped(const char* path, col_mapped_t* out) {
         return ray_error("corrupt", "column \"%s\": negative length %lld", EPATH(path), (long long)hdr->len);
     }
 
-    uint8_t esz = ray_sym_elem_size(hdr->type, hdr->attrs);
+    uint8_t esz = ray_sym_elem_size(hdr->type, ray_sym_w(hdr));
     if (esz == 0 && hdr->len > 0) {
         const char* ht = ray_type_name(hdr->type);
         ray_vm_unmap_file(ptr, mapped_size);
         return ray_error("type", "col mmap %s: on-disk type %s has no fixed element size for %lld rows",
                          path, ht, (long long)hdr->len);
     }
-    /* Overflow check: ensure len*esz fits in size_t with 32-byte header room */
-    if ((uint64_t)hdr->len > (SIZE_MAX - 32) / (esz ? esz : 1)) {
+    /* Overflow check: ensure len*esz fits in size_t with header room */
+    if ((uint64_t)hdr->len > (SIZE_MAX - RAY_HDR_SIZE) / (esz ? esz : 1)) {
         ray_vm_unmap_file(ptr, mapped_size);
         return ray_error("io", "column \"%s\": length %lld overflows the address space", EPATH(path), (long long)hdr->len);
     }
-    size_t data_size = (size_t)hdr->len * esz;
-    if (32 + data_size > mapped_size) {
+    /* the payload in the header's encoding: rows, Bits words and
+     * summaries, Packed lanes, nothing for a Range / Const */
+    size_t data_size = col_layout_encoded(hdr) ? col_file_payload_bytes(hdr) : (size_t)hdr->len * esz;
+    if (RAY_HDR_SIZE + data_size > mapped_size) {
         ray_vm_unmap_file(ptr, mapped_size);
         return ray_error("corrupt", "column \"%s\": the file is shorter than its data", EPATH(path));
     }
@@ -1922,7 +2380,7 @@ static ray_t* col_validate_mapped(const char* path, col_mapped_t* out) {
         out->has_str_pool = false;
         out->str_pool_offset = 0;
         out->str_pool_size = 0;
-        out->tail_offset = 32 + data_size;
+        out->tail_offset = RAY_HDR_SIZE + data_size;
     }
 
     /* RAY_SYM: record the saved dictionary count from the header rc
@@ -1948,11 +2406,11 @@ static ray_t* col_validate_mapped(const char* path, col_mapped_t* out) {
          * every column type — numeric and STR alike.  tail_offset already
          * accounts for the str_pool on STR, so region_off lands after it. */
         uint32_t idxmg;
-        memcpy(&idxmg, ptr, 4);
+        memcpy(&idxmg, (const uint8_t*)ptr + ray_col_idx_mark_off(hdr->enc), 4);
         if (idxmg == COL_IDX_AUX_MAGIC) {
             size_t region_off = (out->tail_offset + 31) & ~(size_t)31;
-            /* Need at least one RAY_INDEX block (32 hdr + sizeof payload). */
-            if (region_off + 32 + sizeof(ray_index_t) <= mapped_size) {
+            /* Need at least one RAY_INDEX block (RAY_HDR_SIZE hdr + sizeof payload). */
+            if (region_off + RAY_HDR_SIZE + sizeof(ray_index_t) <= mapped_size) {
                 out->has_index = true;
                 out->index_offset = region_off;
             }
@@ -1977,10 +2435,10 @@ ray_err_t ray_col_set_index_order(const char* path, int64_t code) {
     if (ok) {
         const ray_t* blk = (const ray_t*)((const char*)cm.mapped + cm.index_offset);
         ray_index_t ix;
-        memcpy(&ix, (const char*)blk + 32, sizeof ix);
+        memcpy(&ix, (const char*)blk + RAY_HDR_SIZE, sizeof ix);
         ok = blk->type == RAY_INDEX && blk->len == (int64_t)sizeof(ray_index_t) &&
              (ix.kind == RAY_IDX_HASH || ix.kind == RAY_IDX_PART);
-        if (ok) at = cm.index_offset + 32 +
+        if (ok) at = cm.index_offset + RAY_HDR_SIZE +
                      (ix.kind == RAY_IDX_HASH ? offsetof(ray_index_t, u.hash.order_sym)
                                               : offsetof(ray_index_t, u.part.order_sym));
     }
@@ -1997,6 +2455,39 @@ ray_err_t ray_col_set_index_order(const char* path, int64_t code) {
     if (err == RAY_OK && fwrite(&code, sizeof code, 1, f) != 1) err = RAY_ERR_IO;
     if (fclose(f) != 0 && err == RAY_OK) err = RAY_ERR_IO;
     return err;
+}
+
+/* The runtime words of a loaded encoding that names values: a Dict's
+ * dictionary, copied from the file bytes after its codes (`file` is the
+ * file's header) to the heap; a SYM Dict / Const keeps its symfile
+ * positions as cells over the table's domain, as a plain column's (one
+ * symfile serves every column and partition, and its positions are
+ * permanent: the file survives a reload of the domain).  NULL, or an owned
+ * error. */
+static ray_t* col_enc_attach(ray_t* vec, const uint8_t* file, struct ray_sym_domain_s* dom, int64_t dsum) {
+    int8_t t = vec->type;
+    if (ray_is_dict_any(vec)) {
+        int64_t m = vec->enc_dict_pad;
+        uint8_t esz = col_dict_esz(t);
+        vec->enc_dict = NULL;                        /* opA held nothing on disk: no dictionary yet */
+        ray_t* dict = t == RAY_SYM ? ray_sym_vec_new(RAY_SYM_W64, m) : ray_vec_new(t, m);
+        if (!dict || RAY_IS_ERR(dict)) return dict ? dict : ray_error("oom", NULL);
+        dict->len = m;
+        if (m) memcpy(dict->data, file + RAY_HDR_SIZE + col_dict_off(vec), (size_t)m * esz);
+        vec->enc_dict = dict;
+        vec->enc_dict_pad = dsum;                    /* the sum stat the file kept in ctx */
+        if (t == RAY_SYM) {                          /* positions in the symfile, as a plain column's cells */
+            if (dom) { dict->sym_domain = dom; ray_sym_domain_retain(dom); }
+            vec->sym_domain = ray_sym_vec_domain(dict);
+            ray_sym_domain_retain(vec->sym_domain);
+        }
+        return NULL;
+    }
+    if ((ray_is_const(vec) || ray_is_runs(vec)) && t == RAY_SYM) {   /* positions, cells of the symfile's domain */
+        vec->sym_domain = dom ? dom : ray_sym_runtime_domain();
+        if (dom) ray_sym_domain_retain(dom);
+    }
+    return NULL;
 }
 
 /* --------------------------------------------------------------------------
@@ -2058,14 +2549,14 @@ static ray_t* col_load_impl(const char* path, struct ray_sym_domain_s* dom,
         return vec ? vec : ray_error("oom", NULL);
     }
     uint8_t saved_order = vec->order;  /* preserve buddy order */
-    memcpy(vec, cm.mapped, 32 + cm.data_size);
-    /* The on-disk aux is reserved (postponed index persistence) — written
-     * zero today, but foreign files may carry untrusted bytes.  Reconstruct
-     * runtime aux by zeroing it BEFORE attaching str_pool / sym_domain
-     * (which write aux[8..15]).  The on-disk `order` held the format
-     * version; it is reset to saved_order below.  Plain columns want
-     * all-zero aux. */
-    memset(vec->aux, 0, 16);
+    memcpy(vec, cm.mapped, RAY_HDR_SIZE + cm.data_size);
+    int64_t dsum = col_disk_dict_sum(vec);
+    /* Bytes 0-31 are values as written (an encoding's stats and operands,
+     * zero for plain rows); the pointer words (ctx, side: the index marker)
+     * are rebuilt, zeroed BEFORE attaching str_pool / sym_domain.  The
+     * on-disk `order` held the format version; it is reset to saved_order
+     * below. */
+    col_hdr_clear_ptrs(vec);
 
     if (vec->type == RAY_STR) {
         ray_t* pool = col_copy_str_pool(&cm);
@@ -2079,17 +2570,28 @@ static ray_t* col_load_impl(const char* path, struct ray_sym_domain_s* dom,
 
     ray_vm_unmap_file(cm.mapped, cm.mapped_size);
 
-    /* Fix up header for buddy-allocated block.  Mask attrs to the
-     * persisted allowlist (covers the old SLICE strip) — see
-     * COL_DISK_ATTRS_MASK.  Must precede the SYM release path below. */
+    /* Fix up header for buddy-allocated block.  The attrs and enc are
+     * taken as written (disk is trusted). */
     vec->mmod = 0;
     vec->order = saved_order;
-    vec->attrs &= COL_DISK_ATTRS_MASK;
     ray_atomic_store(&vec->rc, 1);
 
-    /* RAY_SYM: attach the resolution domain + bounds check.  The masked
-     * attrs + zeroed aux above mean no release path can run owned-ref
-     * handling over a garbage pointer; attach the domain now. */
+    /* A Dict's dictionary, a SYM Const's id (runtime words of an encoding
+     * naming values).  A SYM one needs the symfile its positions are in. */
+    if (RAY_UNLIKELY(ray_is_dict_any(vec) || ((ray_is_const(vec) || ray_is_runs(vec)) && vec->type == RAY_SYM))) {
+        if (vec->type == RAY_SYM && !dom && require_dom) {
+            vec->sym_domain = ray_sym_runtime_domain();
+            ray_release(vec);
+            return ray_error("sym",
+                "column %s: SYM data but no symfile resolved "
+                "(missing <dir>/.sym -- a file named \"sym\" is not read -- or explicit sym argument)", path);
+        }
+        ray_t* ae = col_enc_attach(vec, (const uint8_t*)vec, dom, dsum);
+        if (ae) { if (vec->type == RAY_SYM) vec->sym_domain = ray_sym_runtime_domain(); ray_release(vec); return ae; }
+    } else
+    /* RAY_SYM: attach the resolution domain + bounds check.  The zeroed
+     * aux above means no release path can run owned-ref handling over a
+     * garbage pointer; attach the domain now. */
     if (vec->type == RAY_SYM) {
         if (dom) {
             /* Splayed/parted load: on-disk cells are positions in the
@@ -2109,7 +2611,7 @@ static ray_t* col_load_impl(const char* path, struct ray_sym_domain_s* dom,
             if (cm.saved_sym_count == 0) {
                 uint32_t bound = dcount > UINT32_MAX ? UINT32_MAX : (uint32_t)dcount;
                 ray_err_t sym_err = validate_sym_bounds(ray_data(vec), vec->len,
-                                                        vec->attrs, bound);
+                                                        ray_sym_w(vec), bound);
                 if (sym_err != RAY_OK) {
                     ray_release(vec);
                     return ray_error(ray_err_code_str(sym_err), "column \"%s\": a SYM cell is outside the symfile's %u symbols", EPATH(path), bound);
@@ -2132,7 +2634,7 @@ static ray_t* col_load_impl(const char* path, struct ray_sym_domain_s* dom,
                 return ray_error("corrupt", "column \"%s\": saved with %u symbols, the runtime table holds %u", EPATH(path), cm.saved_sym_count, cur_sc);
             }
             ray_err_t sym_err = validate_sym_bounds(ray_data(vec), vec->len,
-                                                    vec->attrs, cur_sc);
+                                                    ray_sym_w(vec), cur_sc);
             if (sym_err != RAY_OK) {
                 ray_release(vec);
                 return ray_error(ray_err_code_str(sym_err), "column \"%s\": a SYM cell is outside the runtime table's %u symbols", EPATH(path), cur_sc);
@@ -2179,8 +2681,9 @@ static ray_t* col_mmap_impl(const char* path, struct ray_sym_domain_s* dom,
      * files and validate headers; walking every symbol column would turn mmap
      * open into an eager cold-disk scan.  Files carry a saved dictionary
      * count for an O(1) reject — post-flip that is the SYMFILE's count at
-     * save time, checked against the attached FILE domain. */
-    if (vec->type == RAY_SYM) {
+     * save time, checked against the attached FILE domain.  A SYM Dict /
+     * Const names its symbols in its header and dictionary (below). */
+    if (vec->type == RAY_SYM && !(vec->enc & RAY_VENC_NONRESIDENT)) {
         if (dom) {
             int64_t dcount = ray_sym_domain_count(dom);
             if (cm.saved_sym_count > 0 && (int64_t)cm.saved_sym_count > dcount) {
@@ -2193,7 +2696,7 @@ static ray_t* col_mmap_impl(const char* path, struct ray_sym_domain_s* dom,
                 uint32_t bound = dcount > UINT32_MAX ? UINT32_MAX
                                                      : (uint32_t)dcount;
                 ray_err_t sym_err = validate_sym_bounds(
-                    (const char*)cm.mapped + 32, vec->len, vec->attrs, bound);
+                    (const char*)cm.mapped + RAY_HDR_SIZE, vec->len, ray_sym_w(vec), bound);
                 if (sym_err != RAY_OK) {
                     ray_vm_unmap_file(cm.mapped, cm.mapped_size);
                     return ray_error(ray_err_code_str(sym_err), "column \"%s\": a SYM cell is outside the symfile's %u symbols", EPATH(path), bound);
@@ -2215,7 +2718,7 @@ static ray_t* col_mmap_impl(const char* path, struct ray_sym_domain_s* dom,
                 return ray_error("corrupt", "column \"%s\": saved with %u symbols, the runtime table holds %u", EPATH(path), cm.saved_sym_count, cur_sc);
             }
             ray_err_t sym_err = validate_sym_bounds(
-                (const char*)cm.mapped + 32, vec->len, vec->attrs, cur_sc);
+                (const char*)cm.mapped + RAY_HDR_SIZE, vec->len, ray_sym_w(vec), cur_sc);
             if (sym_err != RAY_OK) {
                 ray_vm_unmap_file(cm.mapped, cm.mapped_size);
                 return ray_error(ray_err_code_str(sym_err), "column \"%s\": a SYM cell is outside the runtime table's %u symbols", EPATH(path), cur_sc);
@@ -2224,26 +2727,22 @@ static ray_t* col_mmap_impl(const char* path, struct ray_sym_domain_s* dom,
     }
 
     /* Patch header -- MAP_PRIVATE COW: only the header page gets copied.
-     * Mask attrs to the persisted allowlist (covers the old SLICE strip)
-     * — see COL_DISK_ATTRS_MASK.  Must precede the link-sidecar reattach
-     * below and any release of the loaded header. */
+     * The attrs and enc are taken as written (disk is trusted). */
     vec->mmod = 1;
     vec->order = 0;  /* on-disk `order` held the format version; the mmap
                       * free path uses mapped_size, not order — reset it to
                       * the prior runtime value (0) so nothing reads the
                       * version as a live block order. */
-    vec->attrs &= COL_DISK_ATTRS_MASK;
     ray_atomic_store(&vec->rc, 1);
-    /* COW header page: the mapped aux is reserved (postponed index) and
-     * written zero today; reconstruct runtime aux by zeroing it.  The
-     * str_pool / RAY_SYM domain patches below overwrite aux[8..15]. */
-    memset(vec->aux, 0, 16);
+    /* COW header page: bytes 0-31 are values as written (an encoding's
+     * stats and operands); the pointer words (ctx, side: the index marker)
+     * are rebuilt.  The str_pool / RAY_SYM domain patches below set ctx. */
+    int64_t dsum = col_disk_dict_sum(vec);
+    col_hdr_clear_ptrs(vec);
 
     if (vec->type == RAY_STR) {
         ray_t* pool = (ray_t*)((char*)cm.mapped + cm.str_pool_offset);
         pool->order = 0;
-        /* Untrusted disk attrs — mask, see COL_DISK_ATTRS_MASK. */
-        pool->attrs &= COL_DISK_ATTRS_MASK;
         ray_atomic_store(&pool->rc, 1);
 
         /* The column and its pool are one mapping, and a gathered result
@@ -2279,6 +2778,30 @@ static ray_t* col_mmap_impl(const char* path, struct ray_sym_domain_s* dom,
         vec->str_pool = pool;
     }
 
+    /* A Dict's dictionary (copied to the heap; the codes stay mapped), a
+     * SYM Const's id. */
+    if (RAY_UNLIKELY(ray_is_dict_any(vec) || ((ray_is_const(vec) || ray_is_runs(vec)) && vec->type == RAY_SYM))) {
+        if (vec->type == RAY_SYM && !dom && require_dom) {
+            ray_vm_unmap_file(cm.mapped, cm.mapped_size);
+            return ray_error("sym",
+                "column %s: SYM data but no symfile resolved "
+                "(missing <dir>/.sym -- a file named \"sym\" is not read -- or explicit sym argument)", path);
+        }
+        ray_t* ae = col_enc_attach(vec, (const uint8_t*)cm.mapped, dom, dsum);
+        if (ae) { ray_vm_unmap_file(cm.mapped, cm.mapped_size); return ae; }
+        /* the mapping runs past the codes by the dictionary: its true
+         * length for the free (as for an inline index, below) */
+        if (ray_is_dict_any(vec) && !cm.has_index) {
+            ray_file_map_t* m = (ray_file_map_t*)ray_sys_alloc(sizeof(*m));
+            if (m) {
+                m->base = cm.mapped;
+                m->len  = cm.mapped_size;
+                m->rc   = 1;
+                m->next = NULL;
+                ray_file_map_register(vec, m);
+            }
+        }
+    } else
     /* RAY_SYM: attach the resolution domain (header page is MAP_PRIVATE
      * COW, same mechanism as the str_pool patch above).  Splayed loads
      * attach the table's symfile domain (cells are positions in it);
@@ -2299,8 +2822,9 @@ static ray_t* col_mmap_impl(const char* path, struct ray_sym_domain_s* dom,
 
     /* Attach the inline index region: mapped in place (zero-copy), patched to
      * absolute child pointers, and flagged RAY_MARK_MMAP so it rides the
-     * column's single mapping.  ray_free reads the full mapping size from the
-     * reserved _idx_pad slot to munmap the whole region (payload + index). */
+     * column's single mapping, held by the column's sidecar.  ray_free sizes
+     * the munmap of the whole region (payload + index) from the descriptor
+     * registered below, or else from that index. */
     if (cm.has_index) {
         ray_t* idx = ray_index_inline_map((uint8_t*)cm.mapped + cm.index_offset,
                                           (int64_t)cm.mapped_size - (int64_t)cm.index_offset);
@@ -2319,7 +2843,7 @@ static ray_t* col_mmap_impl(const char* path, struct ray_sym_domain_s* dom,
          * its own address with the true length, exactly as str_pool_cow does
          * for a string column whose pool pointer stops leading to it; a
          * string column already reaches the region through its pool. */
-        if (vec->type != RAY_STR && (vec->attrs & RAY_ATTR_HAS_INDEX)) {
+        if (vec->type != RAY_STR && (ray_vec_index(vec) || ray_is_dict_any(vec))) {
             ray_file_map_t* m = (ray_file_map_t*)ray_sys_alloc(sizeof(*m));
             if (m) {
                 m->base = cm.mapped;
@@ -2340,22 +2864,36 @@ ray_t* ray_col_mmap(const char* path) {
     return col_mmap_impl(path, NULL, false);
 }
 
-static size_t col_fixed_esz(const ray_t* col) {
+bool ray_col_rows_mem(ray_t* col, const uint8_t** base, size_t* esz) {
     if (!col || col->mmod != 1 || col->type <= 0 || RAY_IS_PARTED(col->type) ||
         col->type == RAY_MAPCOMMON || col->type == RAY_LIST || col->type == RAY_STR ||
-        col->len <= 0) return 0;
-    return ray_sym_elem_size(col->type, col->attrs);
+        col->len <= 0) return false;
+    if (RAY_UNLIKELY(col->enc & RAY_VENC_NONRESIDENT)) {
+        /* a mapped column is never a View; Packed rows are its lanes, a
+         * Dict's its codes, Bits and Range / Const rows have no page of
+         * their own (never ray_data: that would decode the column) */
+        if (!ray_is_lanes(col)) return false;
+        *base = col->data;
+        *esz = ray_packed_lw(col);
+        return true;
+    }
+    *base = (const uint8_t*)col->data;
+    *esz = ray_sym_elem_size(col->type, ray_sym_w(col));
+    return *esz != 0;
 }
 
 bool ray_col_cold(ray_t* col) {
-    size_t esz = col_fixed_esz(col);
-    return esz && !ray_vm_resident(ray_data(col), (size_t)col->len * esz);
+    const uint8_t* base;
+    size_t esz;
+    return ray_col_rows_mem(col, &base, &esz) && !ray_vm_resident(base, (size_t)col->len * esz);
 }
 
 void ray_col_want_row(ray_t* col, int64_t row) {
     if (!ray_pool_scan_on()) return;
-    size_t esz = ray_sym_elem_size(col->type, col->attrs);
-    ray_vm_advise_willneed((uint8_t*)ray_data(col) + (size_t)row * esz, esz);
+    const uint8_t* base;
+    size_t esz;
+    if (!ray_col_rows_mem(col, &base, &esz)) return;
+    ray_vm_advise_willneed((uint8_t*)base + (size_t)row * esz, esz);
 }
 
 /* A run of pages to request, and the pool task that requests a range of
@@ -2372,9 +2910,9 @@ static void col_want_runs_fn(void* raw, uint32_t wid, int64_t start, int64_t end
 }
 
 void ray_col_want_rows(ray_t* col, const int64_t* idx, int64_t n) {
-    size_t esz = col_fixed_esz(col);
-    if (!esz || n <= 0 || !ray_pool_scan_on()) return;
-    const uint8_t* base = (const uint8_t*)ray_data(col);
+    const uint8_t* base;
+    size_t esz;
+    if (n <= 0 || !ray_col_rows_mem(col, &base, &esz) || !ray_pool_scan_on()) return;
     /* A few rows: the first one's page stands for the column (one probe);
      * more: a sample of the column's pages. */
     if (n <= 64 ? (idx[0] >= 0 && idx[0] < col->len &&

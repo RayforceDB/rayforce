@@ -1,0 +1,172 @@
+;; @requires: posix  (fixtures/checks run through a POSIX shell via .sys.exec)
+;; Column files carry their encoding: the file is the 64-byte header (enc
+;; byte, operands, stats) followed by the payload in that encoding, and a
+;; load maps it as is.
+;;
+;; A splayed or parted save writes an encoded column as itself and a plain
+;; one in the narrowest encoding its rows admit: BOOL as Bits, one value as
+;; Const, an integer sequence as Range, integers whose bounds fit a narrower
+;; lane as Packed, few distinct values as Dict (codes plus the dictionary,
+;; when smaller than the rows or lanes); anything else as rows.  `encode:
+;; false` writes rows.
+;; Every encoding round-trips through splayed and parted saves at the edge
+;; lengths, with nulls; partitions choose their encodings independently;
+;; loading decodes nothing.
+(.sys.exec "rm -rf /tmp/rfl_collay_*")
+(set same (fn [a0 b0] (let a (first (list a0))) (let b (first (list b0))) (and (== (type a) (type b)) (== (count a) (count b)) (all (== a b)) (all (== (nil? a) (nil? b))))))
+(set P (fn [v] (.sys.encode v 'plain)))
+(set I (fn [n] (P (til n))))
+;; nulls where the mask is true (a position past the end gathers a null)
+(set nul (fn [p m] (P (at p (+ (I (count p)) (* (count p) (as 'I64 m)))))))
+(set every7 (fn [n] (== (% (I n) 7) 3)))
+;; one column per layout the writer chooses, all plain in memory: b bt Bits
+;; (mixed, all true); c cn Const (a value, a null); r rd Range (step 1, a DATE
+;; step -2); p pn Packed8 (nulls in pn); p16 Packed16; p32 t Packed32; w Dict
+;; (no lane holds w, 1000 values: 2-byte codes); f rows (F64, every value
+;; distinct); fc Const (F64); s Dict (SYM, 3 symbols: 2-bit codes)
+(set mk (fn [n] (table [b bt c cn r rd p pn p16 p32 t w f fc s] (list (P (== 0 (% (I n) 3))) (P (>= (I n) 0)) (P (+ 7 (* 0 (I n)))) (nul (P (+ 7 (* 0 (I n)))) (>= (I n) 0)) (P (+ 100 (I n))) (P (as 'DATE (- 20000 (* 2 (I n))))) (P (- (% (* 13 (I n)) 200) 50)) (nul (P (- (% (* 13 (I n)) 200) 50)) (every7 n)) (P (as 'I32 (- (% (* 7919 (I n)) 60000) 30000))) (P (- (* 1000 (% (* 7919 (I n)) 1000003)) 2000000000)) (P (as 'TIMESTAMP (+ 1000000000 (% (* 7919 (I n)) 3000000)))) (P (* 1000000000000 (% (* 13 (I n)) 1000))) (P (* 0.5 (as 'F64 (I n)))) (P (+ 2.5 (* 0.0 (as 'F64 (I n))))) (P (at ['x 'yy 'zzz] (% (I n) 3)))))))
+(set cols (fn [t] (key t)))
+(set eqt (fn [a b] (all (map (fn [c] (same (at a c) (at b c))) (cols b)))))
+(set encs (fn [t] (map (fn [c] (.sys.enc (at t c))) (cols t))))
+
+;; ─── splayed: every edge length round-trips with its values and nulls ───
+(set rt (fn [n] (let d (format "/tmp/rfl_collay_s%/" n)) (let t (mk n)) (.db.splayed.set d t {compress: false}) (eqt (.db.splayed.get d) t)))
+(all (map rt [1 2 63 64 65 1023 1024 1025 3000])) -- true
+;; the layout the writer chose, per column
+(encs (.db.splayed.get "/tmp/rfl_collay_s3000/")) -- ['bits 'bits 'const 'const 'range 'range 'packed 'packed 'packed 'packed 'packed 'dict 'plain 'const 'dict]
+;; one row: a Const wherever a row is one value
+(encs (.db.splayed.get "/tmp/rfl_collay_s1/")) -- ['bits 'bits 'const 'const 'const 'const 'const 'const 'const 'const 'const 'const 'const 'const 'const]
+;; the files are the payloads: a Range / Const file is its header alone,
+;; Bits 1 bit a row (plus the segment summaries), Packed its lanes, Dict its
+;; codes then its dictionary (3000 2-byte codes, 1000 8-byte values), plain
+;; rows 8 bytes a row
+(.sys.exec "cd /tmp/rfl_collay_s3000 && [ $(stat -c %s r) = 64 ] && [ $(stat -c %s c) = 64 ] && [ $(stat -c %s fc) = 64 ] && [ $(stat -c %s p) = 3064 ] && [ $(stat -c %s p16) = 6064 ] && [ $(stat -c %s p32) = 12064 ] && [ $(stat -c %s w) = 14064 ] && [ $(stat -c %s f) = 24064 ] && [ $(stat -c %s b) -lt 500 ]") -- 0
+;; the enc byte (offset 50) and the major (51) as written: Packed16 and 4
+(.sys.exec "[ \"$(xxd -s 50 -l 2 -p /tmp/rfl_collay_s3000/p16)\" = 5504 ]") -- 0
+
+;; an encoded file of an older major (the 32-byte header era: 0) is refused
+(.db.splayed.set "/tmp/rfl_collay_old/" (mk 100) {compress: false})
+(.sys.exec "printf '\\000' | dd of=/tmp/rfl_collay_old/p bs=1 seek=51 count=1 conv=notrunc 2>/dev/null") -- 0
+(.db.splayed.get "/tmp/rfl_collay_old/") !- version
+
+;; no rows: written and read back as rows
+(set E (mk 0))
+(.db.splayed.set "/tmp/rfl_collay_e/" E {compress: false})
+(eqt (.db.splayed.get "/tmp/rfl_collay_e/") E) -- true
+(count (.db.splayed.get "/tmp/rfl_collay_e/")) -- 0
+
+;; ─── an encoded column is written as itself ───
+(set X (table [r k q] (list (til 5000) (.sys.encode (P (% (I 5000) 9)) 'packed) (> (til 5000) 2500))))
+(encs X) -- ['range 'packed 'bits]
+(.db.splayed.set "/tmp/rfl_collay_x/" X {compress: false})
+(encs (.db.splayed.get "/tmp/rfl_collay_x/")) -- ['range 'packed 'bits]
+(eqt (.db.splayed.get "/tmp/rfl_collay_x/") X) -- true
+;; and a loaded encoded table saved again keeps its layout
+(.db.splayed.set "/tmp/rfl_collay_x2/" (.db.splayed.get "/tmp/rfl_collay_x/") {compress: false})
+(encs (.db.splayed.get "/tmp/rfl_collay_x2/")) -- ['range 'packed 'bits]
+
+;; ─── encode: false writes plain rows (an encoded column decoded) ───
+(.db.splayed.set "/tmp/rfl_collay_rows/" (mk 3000) {compress: false encode: false})
+(encs (.db.splayed.get "/tmp/rfl_collay_rows/")) -- ['plain 'plain 'plain 'plain 'plain 'plain 'plain 'plain 'plain 'plain 'plain 'plain 'plain 'plain 'codes8]
+(eqt (.db.splayed.get "/tmp/rfl_collay_rows/") (mk 3000)) -- true
+(.db.splayed.set "/tmp/rfl_collay_xrows/" X {compress: false encode: false})
+(encs (.db.splayed.get "/tmp/rfl_collay_xrows/")) -- ['plain 'plain 'plain]
+(eqt (.db.splayed.get "/tmp/rfl_collay_xrows/") X) -- true
+(.sys.exec "[ $(stat -c %s /tmp/rfl_collay_rows/r) = 24064 ]") -- 0
+(.db.splayed.set "/tmp/rfl_collay_bad/" X {compress: false encode: 1}) !- domain
+(.db.splayed.set "/tmp/rfl_collay_bad/" X {compress: false encoding: false}) !- domain
+;; with compress the column files are generation 2 whatever the encode option
+(.db.splayed.set "/tmp/rfl_collay_gen2/" (mk 3000) {compress: true})
+(eqt (.db.splayed.get "/tmp/rfl_collay_gen2/") (mk 3000)) -- true
+
+;; ─── an indexed column (hashing gives a plain copy) is saved encoded, its index after the lanes ───
+(set H (table [k v] (list (.idx.hash (.sys.encode (P (% (* 7 (I 4096)) 1000)) 'packed)) (til 4096))))
+(.sys.enc (at H 'k)) -- 'plain
+(.db.splayed.set "/tmp/rfl_collay_h/" H {compress: false})
+(set HL (.db.splayed.get "/tmp/rfl_collay_h/"))
+(.sys.enc (at HL 'k)) -- 'packed
+(.idx.has? (at HL 'k)) -- true
+(count (select {from: HL where: (== k 7)})) -- (count (select {from: H where: (== k 7)}))
+(eqt HL H) -- true
+
+;; ─── chunk zones (a save builds them from 65536 rows) beside encoded payloads ───
+(set Z (table [r p c] (list (P (I 70000)) (P (% (* 13 (I 70000)) 200)) (P (+ 3 (* 0 (I 70000)))))))
+(.db.splayed.set "/tmp/rfl_collay_z/" Z {compress: false})
+(set ZL (.db.splayed.get "/tmp/rfl_collay_z/"))
+(encs ZL) -- ['range 'packed 'const]
+(.idx.has? (at ZL 'p)) -- true
+(.idx.has? (at ZL 'r)) -- true
+(count (select {from: ZL where: (> r 65000)})) -- 4999
+(count (select {from: ZL where: (< p 10)})) -- (count (select {from: Z where: (< p 10)}))
+(count (select {from: ZL where: (== c 3)})) -- 70000
+(count (select {from: ZL where: (and (> r 1000) (< p 50))})) -- (count (select {from: Z where: (and (> r 1000) (< p 50))}))
+(eqt ZL Z) -- true
+
+;; ─── parted: each partition chooses its own layout ───
+(set S "/tmp/rfl_collay_p/.sym")
+;; partition 1: a sequence, one value, narrow integers
+(set A (table [id v z m] (list (P (+ 1 (I 2000))) (P (+ 5 (* 0 (I 2000)))) (P (% (I 2000) 100)) (P (> (% (I 2000) 3) 0)))))
+;; partition 2: wide values (rows), a null, a different lane width
+(set B (table [id v z m] (list (P (* 1000000000000 (I 1500))) (nul (P (% (* 7 (I 1500)) 70000)) (every7 1500)) (P (- (% (* 37 (I 1500)) 30000) 15000)) (P (== (% (I 1500) 2) 0)))))
+;; partition 3: rows as given, a single row
+(set C (table [id v z m] (list [42] [0Nl] [-3] [true])))
+(.db.splayed.set "/tmp/rfl_collay_p/2024.01.01/t/" A S {compress: false})
+(.db.splayed.set "/tmp/rfl_collay_p/2024.01.02/t/" B S {compress: false})
+(.db.splayed.set "/tmp/rfl_collay_p/2024.01.03/t/" C S {compress: false})
+(encs (.db.splayed.get "/tmp/rfl_collay_p/2024.01.01/t/" S)) -- ['range 'const 'packed 'bits]
+(encs (.db.splayed.get "/tmp/rfl_collay_p/2024.01.02/t/" S)) -- ['range 'packed 'packed 'bits]
+(encs (.db.splayed.get "/tmp/rfl_collay_p/2024.01.03/t/" S)) -- ['const 'const 'const 'bits]
+(set PT (.db.parted.get "/tmp/rfl_collay_p" 't))
+(count PT) -- 3501
+(set all3 (fn [c] (concat (concat (at A c) (at B c)) (at C c))))
+(same (at PT 'id) (all3 'id)) -- true
+(same (at PT 'v) (all3 'v)) -- true
+(same (at PT 'z) (all3 'z)) -- true
+(same (at PT 'm) (all3 'm)) -- true
+;; the parted scans, aggregates and groupings over mixed segments
+(set U (table [id v z m] (list (all3 'id) (all3 'v) (all3 'z) (all3 'm))))
+(sum (at (select {s: (sum v) from: PT}) 's)) -- (sum (at (select {s: (sum v) from: U}) 's))
+(at (select {mn: (min z) mx: (max z) a: (avg id) from: PT}) 'a) -- (at (select {mn: (min z) mx: (max z) a: (avg id) from: U}) 'a)
+(at (select {mn: (min z) from: PT}) 'mn) -- (at (select {mn: (min z) from: U}) 'mn)
+(at (select {mx: (max v) from: PT}) 'mx) -- (at (select {mx: (max v) from: U}) 'mx)
+(count (select {from: PT where: m})) -- (count (select {from: U where: m}))
+(count (select {from: PT where: (> z 50)})) -- (count (select {from: U where: (> z 50)}))
+(count (select {from: PT where: (in z [1 2 3 -3])})) -- (count (select {from: U where: (in z [1 2 3 -3])}))
+(count (select {from: PT where: (nil? v)})) -- (count (select {from: U where: (nil? v)}))
+(count (select {from: PT where: (and m (< id 1000))})) -- (count (select {from: U where: (and m (< id 1000))}))
+(set g1 (select {n: (count id) s: (sum z) from: PT by: m}))
+(set g2 (select {n: (count id) s: (sum z) from: U by: m}))
+(at g1 'n) -- (at g2 'n)
+(at g1 's) -- (at g2 's)
+(set h1 (select {n: (count id) from: PT by: date}))
+(at h1 'n) -- [2000 1500 1]
+(set k1 (select {n: (count id) from: PT by: z}))
+(set k2 (select {n: (count id) from: U by: z}))
+(count k1) -- (count k2)
+(sum (at k1 'n)) -- 3501
+(sum (at (select {s: (sum id) from: PT where: (== date 2024.01.02)}) 's)) -- (sum (at B 'id))
+
+;; ─── loading decodes nothing; the encoding-aware consumers read it in place ───
+(set D (fn [] (sum (value (.sys.decodes)))))
+(set d0 (D))
+(set L (.db.splayed.get "/tmp/rfl_collay_s3000/"))
+(set PT2 (.db.parted.get "/tmp/rfl_collay_p" 't))
+(- (D) d0) -- 0
+(set d0 (D))
+(sum (at L 'p)) -- (sum (P (at L 'p)))
+(sum (at L 'r)) -- 4798500
+(min (at L 'p32)) -- (min (P (at L 'p32)))
+(max (at L 'pn)) -- 149
+(avg (at L 'c)) -- 7.0
+(sum (at L 'b)) -- 1000
+(count (where (at L 'b))) -- 1000
+(first (at L 'rd)) -- 2054.10.04
+(last (at L 'p16)) -- (last (P (at L 'p16)))
+(count (select {from: L where: (> p 100)})) -- (count (select {from: (mk 3000) where: (> p 100)}))
+(sum (at (select {s: (sum p) from: L where: b}) 's)) -- (sum (at (select {s: (sum p) from: (mk 3000) where: b}) 's))
+(- (D) d0) -- 0
+;; a mapped encoded column serializes as its plain rows
+(eqt (de (ser L)) (mk 3000)) -- true
+(same (de (ser (at PT2 'z))) (all3 'z)) -- true
+
+(.sys.exec "rm -rf /tmp/rfl_collay_*")

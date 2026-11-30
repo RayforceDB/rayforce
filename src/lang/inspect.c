@@ -82,7 +82,7 @@ static ray_t* insp_sym(const char* s) { return ray_sym(ray_sym_intern(s, strlen(
  * global and no member the caller asks for), or interned when `intern`. */
 static int64_t insp_cell_sym(ray_t* vec, int64_t i, bool intern) {
     if (ray_sym_vec_domain(vec) == ray_sym_runtime_domain())
-        return ray_read_sym(ray_data(vec), i, RAY_SYM, vec->attrs);
+        return ray_read_sym(ray_data(vec), i, RAY_SYM, ray_sym_w(vec));
     ray_t* s = ray_sym_vec_cell(vec, i);
     if (!s) return -1;
     return intern ? ray_sym_intern(ray_str_ptr(s), ray_str_len(s))
@@ -343,17 +343,11 @@ ray_t* ray_repl_definition_fn(ray_t* name) {
 
 #define INSP_LIMIT 1000
 
-/* The type a value reads as, from its header alone: a parted or encoded
- * column its element type, a partition column the type of its key values.
+/* The type a value reads as, from its header alone: a parted column its
+ * element type (an encoded vector carries its own), a partition column the type of its key values.
  * False when that is not known without a read. */
 static bool insp_logical_type(ray_t* v, int8_t* t) {
     if (!v || RAY_IS_ERR(v)) return false;
-    if (v->type == RAY_ENCCOL) {
-        ray_enccol_t* e = ray_enccol_of(v);
-        if (!e) return false;
-        *t = e->type;
-        return true;
-    }
     if (RAY_IS_PARTED(v->type)) { *t = (int8_t)RAY_PARTED_BASETYPE(v->type); return true; }
     if (v->type == RAY_MAPCOMMON) {
         ray_t* kv = ((ray_t**)ray_data(v))[0];
@@ -390,7 +384,7 @@ static ray_t* insp_len(ray_t* v) {
         int64_t nc = ray_table_ncols(v);
         if (nc == 0) n = 0;
         for (int64_t i = 0; i < nc && n < 0; i++) n = insp_col_rows(ray_table_slot_idx(v, i));
-    } else if (v->type == RAY_ENCCOL || v->type == RAY_MAPCOMMON || RAY_IS_PARTED(v->type)) {
+    } else if (v->type == RAY_MAPCOMMON || RAY_IS_PARTED(v->type)) {
         n = insp_col_rows(v);
     } else if (v->type >= 0 && v->type != RAY_LAMBDA && !insp_is_builtin(v) && !RAY_IS_NULL(v)) {
         n = v->len;
@@ -409,7 +403,7 @@ static const char* insp_kind(ray_t* v) {
     default: break;
     }
     if (insp_is_builtin(v)) return "builtin";
-    if (ray_is_vec(v) || v->type == RAY_ENCCOL || v->type == RAY_MAPCOMMON || RAY_IS_PARTED(v->type))
+    if (ray_is_vec(v) || v->type == RAY_MAPCOMMON || RAY_IS_PARTED(v->type))
         return "vector";
     return "other";
 }
@@ -466,7 +460,7 @@ static bool insp_members(ray_t* v, const char* pfx, size_t plen, int64_t limit,
          * is interned only if it is returned */
         bool cell = !table && ray_sym_vec_domain(dk) != ray_sym_runtime_domain();
         int64_t id = table ? ray_table_col_name(v, i)
-                   : cell ? -1 : ray_read_sym(ray_data(dk), i, RAY_SYM, dk->attrs);
+                   : cell ? -1 : ray_read_sym(ray_data(dk), i, RAY_SYM, ray_sym_w(dk));
         ray_t* nm = cell ? ray_sym_vec_cell(dk, i) : ray_sym_str(id);
         const char* s = nm ? ray_str_ptr(nm) : "";
         size_t len = nm ? ray_str_len(nm) : 0;

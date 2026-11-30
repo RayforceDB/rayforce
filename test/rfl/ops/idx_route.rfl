@@ -131,7 +131,7 @@
 ;; ════════════════════════════════════════════════════════════════════════════
 ;; routes through exec fast path: NO after the mutation.
 ;; `alter set` calls ray_index_drop() before writing the new value, so after
-;; the alter the column has HAS_INDEX cleared.  Subsequent queries fall through
+;; the alter the column carries no index.  Subsequent queries fall through
 ;; to the scan path and still return correct values.
 ;;
 ;; Before: st_vec = [10 20 30 10 50], hash index attached.

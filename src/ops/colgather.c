@@ -58,7 +58,7 @@ static ray_t* acc_open(gather_acc_t* a, const ray_col_src_t* src, int64_t n) {
     if (src->type == RAY_SYM)
         /* a parted source's own width is not authoritative (segments may
          * differ): the widest segment's, as agg_src_standin sizes it */
-        a->ow = src->parted ? parted_sym_width(src->obj) : (uint8_t)(src->attrs & RAY_SYM_W_MASK);
+        a->ow = src->parted ? parted_sym_width(src->obj) : (uint8_t)(src->sym_w);
     ray_t* v = src->type == RAY_SYM ? ray_sym_vec_new(a->ow, n > 0 ? n : 1) : ray_vec_new(src->type, n > 0 ? n : 1);
     if (!v || RAY_IS_ERR(v)) return v ? v : ray_error("oom", NULL);
     v->len = n;
@@ -145,29 +145,29 @@ static ray_t* acc_put(gather_acc_t* a, const ray_col_range_t* v, int64_t i, int6
         return NULL;
     }
     if (v->type == RAY_SYM) {
-        uint8_t vw = v->attrs & RAY_SYM_W_MASK;
+        uint8_t vw = v->sym_w;
         void* d = ray_data(o);
         if (vw == a->ow) {
-            uint8_t esz = ray_sym_elem_size(RAY_SYM, v->attrs);
+            uint8_t esz = ray_sym_elem_size(RAY_SYM, v->sym_w);
             memcpy((char*)d + (size_t)pos * esz, (const char*)v->data + (size_t)i * esz, (size_t)cnt * esz);
         }
         uint64_t lim = a->ow == RAY_SYM_W8 ? UINT8_MAX : a->ow == RAY_SYM_W16 ? UINT16_MAX
                      : a->ow == RAY_SYM_W32 ? UINT32_MAX : UINT64_MAX;
         for (int64_t k = 0; k < cnt; k++) {
-            uint64_t id = (uint64_t)ray_read_sym(v->data, i + k, RAY_SYM, v->attrs);
+            uint64_t id = (uint64_t)ray_read_sym(v->data, i + k, RAY_SYM, v->sym_w);
             if (id == 0) a->nulls = true;
             if (vw == a->ow) continue;
             if (id > lim)    /* the width scan said every segment fits */
                 return ray_error("corrupt", "gather: symbol id %llu above its width class", (unsigned long long)id);
-            ray_write_sym(d, pos + k, id, RAY_SYM, o->attrs);
+            ray_write_sym(d, pos + k, id, RAY_SYM, ray_sym_w(o));
         }
         return NULL;
     }
-    uint8_t esz = ray_sym_elem_size(v->type, v->attrs);
+    uint8_t esz = ray_sym_elem_size(v->type, v->sym_w);
     memcpy((char*)ray_data(o) + (size_t)pos * esz, (const char*)v->data + (size_t)i * esz, (size_t)cnt * esz);
     if (v->may_null)
         for (int64_t k = 0; k < cnt; k++)
-            if (ray_raw_is_null(v->type, v->attrs, v->data, i + k)) acc_null(a, pos + k);
+            if (ray_raw_is_null(v->type, v->sym_w, v->data, i + k)) acc_null(a, pos + k);
     return NULL;
 }
 
@@ -187,25 +187,25 @@ static ray_t* acc_put(gather_acc_t* a, const ray_col_range_t* v, int64_t i, int6
     } while (0)
 static ray_t* acc_put_list(gather_acc_t* a, const ray_col_range_t* v, int64_t base, const uint16_t* li16,
                            const int64_t* li64, int64_t cnt, int64_t pos) {
-    if (v->type == RAY_STR || (v->type == RAY_SYM && (v->attrs & RAY_SYM_W_MASK) != a->ow)) {
+    if (v->type == RAY_STR || (v->type == RAY_SYM && (v->sym_w) != a->ow)) {
         for (int64_t q = 0; q < cnt; q++) {
             ray_t* err = acc_put(a, v, base + (li16 ? (int64_t)li16[q] : li64[q]), pos + q, 1);
             if (err) return err;
         }
         return NULL;
     }
-    uint8_t esz = ray_sym_elem_size(v->type, v->attrs);
+    uint8_t esz = ray_sym_elem_size(v->type, v->sym_w);
     const char* sd = (const char*)v->data;
     char* d = (char*)ray_data(a->out) + (size_t)pos * esz;
     if (li16) ACC_LIST_COPY(base + (int64_t)li16[q]);
     else      ACC_LIST_COPY(base + li64[q]);
     if (v->type == RAY_SYM) {
         for (int64_t q = 0; q < cnt && !a->nulls; q++)
-            if (ray_read_sym(ray_data(a->out), pos + q, RAY_SYM, a->out->attrs) == 0) a->nulls = true;
+            if (ray_read_sym(ray_data(a->out), pos + q, RAY_SYM, ray_sym_w(a->out)) == 0) a->nulls = true;
     } else if (v->may_null) {
         for (int64_t q = 0; q < cnt; q++) {
             int64_t r = base + (li16 ? (int64_t)li16[q] : li64[q]);
-            if (ray_raw_is_null(v->type, v->attrs, v->data, r)) acc_null(a, pos + q);
+            if (ray_raw_is_null(v->type, v->sym_w, v->data, r)) acc_null(a, pos + q);
         }
     }
     return NULL;
@@ -297,7 +297,7 @@ static inline ray_t* acc_point(gather_acc_t* a, int64_t pos, int64_t x, bool nul
             return ray_error("corrupt", "gather: symbol id %llu above its width class", (unsigned long long)x);
         if (x == 0) a->nulls = true;
     }
-    switch (ray_sym_elem_size(a->out->type, a->out->attrs)) {
+    switch (ray_sym_elem_size(a->out->type, ray_sym_w(a->out))) {
     case 1:  ((uint8_t*)d)[pos]  = (uint8_t)x;  break;
     case 2:  ((int16_t*)d)[pos]  = (int16_t)x;  break;
     case 4:  ((int32_t*)d)[pos]  = (int32_t)x;  break;
@@ -789,7 +789,7 @@ ray_t* ray_col_gather_span(ray_col_src_t* src, int64_t lo, int64_t hi, ray_t** o
 }
 
 ray_t* ray_col_gather_slot(ray_t* enc) {
-    return (enc && enc->type == RAY_ENCCOL && !(enc->attrs & RAY_ATTR_SLICE)) ? enc : NULL;
+    return (enc && ray_is_stored(enc)) ? enc : NULL;
 }
 
 ray_t* ray_col_gather_enc(ray_t* enc, ray_t* sel, bool by_rows, const int64_t* ids, int64_t n, ray_t** out) {

@@ -2466,6 +2466,7 @@ ray_t* ray_lazy_materialize(ray_t* val) {
     /* Run the full optimizer pipeline before execution. ray_optimize
        may return a different root (e.g. predicate pushdown). */
     op = ray_optimize(g, op);
+    if (op) op->flags |= OP_FLAG_VISIBLE;   /* the value handed back: a BOOL result is Bits */
 
     ray_t* result = ray_execute(g, op);
 

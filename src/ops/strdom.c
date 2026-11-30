@@ -176,7 +176,7 @@ static inline __attribute__((always_inline)) int64_t* sd_slot(sd_build_t* b, int
  * decoded column) or without a published materialization (read by range
  * otherwise). */
 static ray_enccol_t* sd_codes_col(ray_t* o) {
-    if (!o || o->type != RAY_ENCCOL) return NULL;
+    if (!o || !ray_is_stored(o)) return NULL;
     ray_enccol_t* e = ray_enccol_of(o);
     if (!e || e->kind != RAY_ENCCOL_SINGLE || e->synthetic) return NULL;
     if (e->hdr.index_kind != RAY_IDX_DICT && ray_enccol_decoded_peek(o)) return NULL;

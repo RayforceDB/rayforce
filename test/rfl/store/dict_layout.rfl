@@ -1,0 +1,115 @@
+;; @requires: posix  (fixtures/checks run through a POSIX shell via .sys.exec)
+;; Dict and SYM Const column files: a splayed or parted save writes a column
+;; of few distinct values as codes plus its dictionary (the dictionary after
+;; the codes, from the next 8-byte boundary), and a SYM column of one symbol
+;; as a Const holding its position in the table's symfile.  Positions are
+;; permanent in a symfile, so the file means the same thing after the
+;; domain is opened again; a load maps the codes and copies the dictionary.
+;; Gathers, sorts and filters keep the codes over the shared dictionary.
+(.sys.exec "rm -rf /tmp/rfl_dictlay_*")
+(set same (fn [a0 b0] (let a (first (list a0))) (let b (first (list b0))) (and (== (type a) (type b)) (== (count a) (count b)) (all (== a b)) (all (== (nil? a) (nil? b))))))
+(set P (fn [v] (.sys.encode v 'plain)))
+(set I (fn [n] (P (til n))))
+(set nul (fn [p] (P (at p (+ (I (count p)) (* (count p) (as 'I64 (== (% (I (count p)) 7) 3))))))))
+(set cols (fn [t] (key t)))
+(set eqt (fn [a b] (all (map (fn [c] (same (at a c) (at b c))) (cols b)))))
+(set encs (fn [t] (map (fn [c] (.sys.enc (at t c))) (cols t))))
+;; a vocabulary of 400 symbols makes the symfile's codes 2 bytes wide
+(set V (P (as 'SYM (map (fn [i] (format "v%" i)) (I 400)))))
+(set S "/tmp/rfl_dictlay_s/.sym")
+;; w: every symbol (rows); one: one symbol (Const); nn: every row null
+;; (Const of the null); few: 5 symbols and nulls (Dict, 1-byte codes);
+;; f: F64 over 13 values (Dict 8); g: F32 over 500 (Dict 16); k: I64 over
+;; 300 (Dict 16: no lane holds it); x: I32 over 3 large values (Dict 8)
+(set mk (fn [n] (table [w one nn few f g k x] (list (P (at V (% (* 7 (I n)) 400))) (P (take ['abc] n)) (P (take (as 'SYM [""]) n)) (nul (P (at ['p 'q 'r 's 't] (% (I n) 5)))) (nul (P (* 0.5 (as 'F64 (% (* 7919 (I n)) 13))))) (P (as 'F32 (* 0.25 (as 'F64 (% (* 7919 (I n)) 500))))) (P (* 1000000000000 (% (* 13 (I n)) 300))) (P (as 'I32 (at [-2000000000 5 2000000000] (% (I n) 3))))))))
+(set T (mk 3000))
+(.db.splayed.set "/tmp/rfl_dictlay_s/t/" T S {compress: false})
+(set L (.db.splayed.get "/tmp/rfl_dictlay_s/t/" S))
+(encs L) -- ['codes16 'const 'const 'dict 'dict 'dict 'dict 'dict]
+(eqt L T) -- true
+;; the files: a Const is its header; a Dict its codes, then the dictionary
+;; (few and f hold at most 15 values and the null: 4-bit codes in whole
+;; 64-bit words, 3000 rows -> 188 words)
+(.sys.exec "cd /tmp/rfl_dictlay_s/t && [ $(stat -c %s one) = 64 ] && [ $(stat -c %s nn) = 64 ] && [ $(stat -c %s few) = $((64 + 1504 + 40)) ] && [ $(stat -c %s f) = $((64 + 1504 + 104)) ] && [ $(stat -c %s k) = $((64 + 6000 + 2400)) ]") -- 0
+;; enc bytes: Const 0x50, Dict sub-byte 4-bit 0x5E, Dict16 0x59
+(.sys.exec "cd /tmp/rfl_dictlay_s/t && [ \"$(xxd -s 50 -l 1 -p one)\" = 50 ] && [ \"$(xxd -s 50 -l 1 -p few)\" = 5e ] && [ \"$(xxd -s 50 -l 1 -p g)\" = 59 ]") -- 0
+;; the SYM cells are the symfile's: symbols and nulls read back as written
+(at L 'one) -- (at T 'one)
+(count (where (nil? (at L 'nn)))) -- 3000
+(count (where (nil? (at L 'few)))) -- (count (where (nil? (at T 'few))))
+(first (at L 'few)) -- 'p
+(distinct (at L 'few)) -- (distinct (at T 'few))
+(asc (distinct (at L 'few))) -- [' p q r s t]
+;; a second open of the symfile (the table loaded again) reads the same symbols
+(set L2 (.db.splayed.get "/tmp/rfl_dictlay_s/t/" S))
+(eqt L2 T) -- true
+
+;; gathers, sorts, filters and groups keep the codes over the dictionary
+(set G (xasc L 'f))
+(encs G) -- ['codes16 'const 'const 'dict 'dict 'dict 'dict 'dict]
+(eqt G (xasc T 'f)) -- true
+(set Q (select {from: L where: (== few 'q)}))
+(encs Q) -- ['codes16 'const 'const 'dict 'dict 'dict 'dict 'dict]
+(eqt Q (select {from: T where: (== few 'q)})) -- true
+(encs (xasc L ['few 'f])) -- ['codes16 'const 'const 'dict 'dict 'dict 'dict 'dict]
+(eqt (xasc L ['few 'f]) (xasc T ['few 'f])) -- true
+(.sys.enc (at L 'few)) -- 'dict
+(.sys.enc (reverse (at L 'one))) -- 'const
+(.sys.enc (at (at L 'one) [5 1])) -- 'const
+(at (select {n: (count k) s: (sum k) from: L by: few}) 's) -- (at (select {n: (count k) s: (sum k) from: T by: few}) 's)
+(at (select {n: (count f) from: L by: one}) 'n) -- [3000]
+(sum (at L 'f)) -- (sum (at T 'f))
+(sum (at L 'k)) -- (sum (at T 'k))
+(min (at L 'g)) -- (min (at T 'g))
+(max (at L 'few)) -- 't
+;; a symbol Dict key keeps its symfile cells through every grouping route:
+;; a binary aggregate over an expression, an expression key input, an index
+;; (groups compared as sets: their order follows the key cells, and a
+;; symfile's positions are not the runtime table's ids)
+(set gsame (fn [a b c] (eqt (xasc a c) (xasc b c))))
+(gsame (select {w: (wavg k (- f x)) by: few from: L}) (select {w: (wavg k (- f x)) by: few from: T}) 'few) -- true
+(gsame (select {w: (wavg k (- f x)) d: (dev (+ f f)) by: {few: few one: one} from: L}) (select {w: (wavg k (- f x)) d: (dev (+ f f)) by: {few: few one: one} from: T}) 'few) -- true
+(set GL (table [few k] (list (.attr.set 'grouped (at L 'few)) (at L 'k))))
+(.sys.enc (at GL 'few)) -- 'dict
+(gsame (select {s: (sum k) from: GL where: (in few ['q 'r]) by: few}) (select {s: (sum k) from: T where: (in few ['q 'r]) by: few}) 'few) -- true
+;; loading and these consumers decode nothing
+(set D (fn [] (sum (value (.sys.decodes)))))
+(set d0 (D))
+(set L3 (.db.splayed.get "/tmp/rfl_dictlay_s/t/" S))
+(set x (xasc L3 'g))
+(set x (select {from: L3 where: (> f 2.0)}))
+(set x (sum (at L3 'k)))
+(set x (count (where (== (at L3 'few) 'r))))
+(- (D) d0) -- 0
+
+;; a loaded Dict table saved again keeps its layout; encode: false writes rows
+(.db.splayed.set "/tmp/rfl_dictlay_s/t2/" L S {compress: false})
+(encs (.db.splayed.get "/tmp/rfl_dictlay_s/t2/" S)) -- ['codes16 'const 'const 'dict 'dict 'dict 'dict 'dict]
+(.db.splayed.set "/tmp/rfl_dictlay_s/t3/" L S {compress: false encode: false})
+(encs (.db.splayed.get "/tmp/rfl_dictlay_s/t3/" S)) -- ['codes16 'codes16 'codes16 'codes16 'plain 'plain 'plain 'plain]
+(eqt (.db.splayed.get "/tmp/rfl_dictlay_s/t3/" S) T) -- true
+;; a hashed SYM column keeps its positions as rows (the index is keyed on them)
+(set H (table [s v] (list (.attr.set 'grouped (at T 'few)) (I 3000))))
+(.db.splayed.set "/tmp/rfl_dictlay_s/h/" H S {compress: false})
+(encs (.db.splayed.get "/tmp/rfl_dictlay_s/h/" S)) -- ['codes16 'range]
+(count (select {from: (.db.splayed.get "/tmp/rfl_dictlay_s/h/" S) where: (== s 'q)})) -- (count (select {from: H where: (== s 'q)}))
+
+;; ─── parted: every partition writes its own encodings over one symfile ───
+(set PS "/tmp/rfl_dictlay_p/.sym")
+(set A (mk 2000))
+(set B (table [w one nn few f g k x] (list (P (at V (% (I 1500) 400))) (P (take ['zz] 1500)) (P (take ['y] 1500)) (P (at ['q 'u] (% (I 1500) 2))) (P (* 1.5 (as 'F64 (% (I 1500) 3)))) (P (as 'F32 (as 'F64 (I 1500)))) (P (* 1000000000000 (I 1500))) (P (as 'I32 (I 1500))))))
+(.db.splayed.set "/tmp/rfl_dictlay_p/2024.01.01/t/" A PS {compress: false})
+(.db.splayed.set "/tmp/rfl_dictlay_p/2024.01.02/t/" B PS {compress: false})
+(encs (.db.splayed.get "/tmp/rfl_dictlay_p/2024.01.02/t/" PS)) -- ['codes16 'const 'const 'dict 'dict 'plain 'range 'range]
+(set PT (.db.parted.get "/tmp/rfl_dictlay_p" 't))
+(count PT) -- 3500
+(set all2 (fn [c] (concat (at A c) (at B c))))
+(all (map (fn [c] (same (at PT c) (all2 c))) (cols A))) -- true
+(set U (table (cols A) (map all2 (cols A))))
+(at (select {n: (count k) from: PT by: few}) 'n) -- (at (select {n: (count k) from: U by: few}) 'n)
+(at (select {n: (count k) from: PT by: one}) 'n) -- (at (select {n: (count k) from: U by: one}) 'n)
+(count (select {from: PT where: (== one 'zz)})) -- 1500
+(count (select {from: PT where: (in few ['q 'u])})) -- (count (select {from: U where: (in few ['q 'u])}))
+(sum (at (select {s: (sum f) from: PT}) 's)) -- (sum (at (select {s: (sum f) from: U}) 's))
+
+(.sys.exec "rm -rf /tmp/rfl_dictlay_*")

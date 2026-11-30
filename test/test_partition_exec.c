@@ -1290,7 +1290,7 @@ static test_result_t test_sel_compact_sym_nulls(void) {
                     uint64_t id = 1 + (uint64_t)(i % 50);
                     if (c == 0 && i % 3 == 0 && i % 7 == 0) id = 0;
                     if (c == 1 && i == 1000) id = 0;
-                    ray_write_sym(ray_data(cols[c]), i, id, RAY_SYM, cols[c]->attrs);
+                    ray_write_sym(ray_data(cols[c]), i, id, RAY_SYM, ray_sym_w(cols[c]));
                 }
             }
             ray_t* pred = ray_vec_new(RAY_BOOL, N);
@@ -1314,13 +1314,13 @@ static test_result_t test_sel_compact_sym_nulls(void) {
             for (int c = 0; c < 3; c++) {
                 ray_t* rc = ray_table_get_col(res, ray_sym_intern(names[c], 2));
                 TEST_ASSERT_NOT_NULL(rc);
-                TEST_ASSERT_EQ_I(rc->attrs & RAY_SYM_W_MASK, widths[wi]);
+                TEST_ASSERT_EQ_I(ray_sym_w(rc), widths[wi]);
                 TEST_ASSERT_EQ_I((rc->attrs & RAY_ATTR_HAS_NULLS) != 0, c == 1);
             }
             ray_t* r1 = ray_table_get_col(res, ray_sym_intern("n1", 2));
             int64_t zeros = 0;
             for (int64_t i = 0; i < kept; i++)
-                zeros += ray_read_sym(ray_data(r1), i, RAY_SYM, r1->attrs) == 0;
+                zeros += ray_read_sym(ray_data(r1), i, RAY_SYM, ray_sym_w(r1)) == 0;
             TEST_ASSERT_EQ_I(zeros, 1);
             ray_rowsel_release(sel);
             ray_release(res);

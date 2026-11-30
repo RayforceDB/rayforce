@@ -17,8 +17,10 @@
 ;; value-level operation.
 (== (at _mts 'result-bytes) (.mem.objsize (at _mts 'result))) -- true
 
-;; A parallel aggregation must report allocation churn and return its value.
-(set _mtsp (.mem.ts (sum (til 1000000))))
+;; A parallel aggregation must report allocation churn and return its value
+;; (over plain rows: the sum of a `til` Range is a closed form).
+(set _mtsv (.sys.encode (til 1000000) 'plain))
+(set _mtsp (.mem.ts (sum _mtsv)))
 (at _mtsp 'result) -- 499999500000
 (> (at _mtsp 'allocated-bytes) 0) -- true
 (> (at _mtsp 'workers) 0) -- true

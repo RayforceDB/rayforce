@@ -381,7 +381,7 @@ static ray_t* help_name(const char* p, size_t len, ray_syscmd_ctx_t* ctx) {
         if (params && !RAY_IS_ERR(params) && params->type == RAY_SYM)
             for (int64_t i = 0; i < params->len; i++) {
                 fputc(' ', stdout);
-                print_sym(ray_read_sym(ray_data(params), i, RAY_SYM, params->attrs));
+                print_sym(ray_read_sym(ray_data(params), i, RAY_SYM, ray_sym_w(params)));
             }
         fprintf(stdout, ")\n");
         if (color) fprintf(stdout, "\033[0m");

@@ -46,14 +46,14 @@ static const char* ei_kind_name(uint8_t k) {
     }
 }
 
-/* Bytes of one PART key of parent type t (SYM: the width class in attrs). */
-static int ei_key_esz(int8_t t, uint8_t attrs) {
+/* Bytes of one PART key of parent type t (SYM: width code sym_w). */
+static int ei_key_esz(int8_t t, uint8_t sym_w) {
     switch (t) {
     case RAY_BOOL: case RAY_U8: return 1;
     case RAY_I16: return 2;
     case RAY_I32: case RAY_DATE: case RAY_TIME: case RAY_F32: return 4;
     case RAY_I64: case RAY_TIMESPAN: case RAY_TIMESTAMP: case RAY_F64: return 8;
-    case RAY_SYM: return ray_sym_elem_size(RAY_SYM, attrs);
+    case RAY_SYM: return ray_sym_elem_size(RAY_SYM, sym_w);
     default: return 0;
     }
 }
@@ -240,7 +240,7 @@ static ray_t* ei_index_write(FILE* f, const ray_enc_idx_src_t* s, const ray_inde
         int64_t np = ix->u.part.n_parts;
         ei_rule_t r = ei_part_rule(np, s->len);
         if (r) EI_NYI("index region: %s", ei_rule_text(r));
-        kesz = ei_key_esz(s->parent_type, s->attrs);
+        kesz = ei_key_esz(s->parent_type, s->sym_w);
         if (!kesz || !ei_child_ok(ix->u.part.keys, s->parent_type, np) ||
             !ei_child_ok(ix->u.part.starts, RAY_I64, np) || !ei_child_ok(ix->u.part.lens, RAY_I64, np))
             EI_NYI("index region: PART child of the wrong type or length");
@@ -249,7 +249,7 @@ static ray_t* ei_index_write(FILE* f, const ray_enc_idx_src_t* s, const ray_inde
              * checked before the first byte is written. */
             const ray_t* kv = ix->u.part.keys;
             for (int64_t j = 0; j < np; j++)
-                if ((uint64_t)ray_read_sym(ray_data((ray_t*)kv), j, RAY_SYM, kv->attrs) >> (8 * kesz))
+                if ((uint64_t)ray_read_sym(ray_data((ray_t*)kv), j, RAY_SYM, ray_sym_w(kv)) >> (8 * kesz))
                     EI_NYI("index region: PART key wider than the column's symbol width");
         }
         ch[0] = ix->u.part.keys; ch[1] = ix->u.part.starts; ch[2] = ix->u.part.lens;
@@ -293,8 +293,8 @@ static ray_t* ei_index_write(FILE* f, const ray_enc_idx_src_t* s, const ray_inde
             for (int64_t at = 0; at < c->len; at += per) {
                 int64_t k = c->len - at < per ? c->len - at : per;
                 for (int64_t j = 0; j < k; j++)
-                    ray_write_sym(buf, j, (uint64_t)ray_read_sym(ray_data((ray_t*)c), at + j, RAY_SYM, c->attrs),
-                                  RAY_SYM, s->attrs);
+                    ray_write_sym(buf, j, (uint64_t)ray_read_sym(ray_data((ray_t*)c), at + j, RAY_SYM, ray_sym_w(c)),
+                                  RAY_SYM, s->sym_w);
                 if (!ei_put(f, buf, (size_t)(k * kesz), &pos)) return ray_error("io", "index region: short write");
             }
         } else if (!ei_put(f, ray_data((ray_t*)c), (size_t)L.bytes[i], &pos)) {
@@ -415,10 +415,10 @@ void ray_enc_dict_parse(const uint8_t* b, ray_enc_dict_view_t* v) {
 }
 
 /* ---- HASH / SORT / BLOOM / PART: the kind's fields and the name ---- */
-void ray_enc_index_view(const uint8_t* b, uint64_t size, uint8_t kind, int8_t pt, uint8_t attrs, int64_t len,
+void ray_enc_index_view(const uint8_t* b, uint64_t size, uint8_t kind, int8_t pt, uint8_t sym_w, int64_t len,
                         ray_enc_idx_view_t* v) {
     memset(v, 0, sizeof *v);
-    v->kind = kind; v->parent_type = pt; v->attrs = attrs; v->len = len; v->base = b; v->size = size;
+    v->kind = kind; v->parent_type = pt; v->sym_w = sym_w; v->len = len; v->base = b; v->size = size;
     const uint8_t* ka = b + 16;
     int64_t name_field = -1;
     switch (kind) {
@@ -481,7 +481,7 @@ static ray_t* ep_copy(int8_t type, const uint8_t* p, int64_t n, size_t esz) {
 ray_t* ray_enc_index_parse(const ray_enc_idx_view_t* v, ray_t* vec, ray_t** root_out) {
     *root_out = NULL;
     const uint8_t* b = v->base;
-    int kesz = v->kind == RAY_IDX_PART ? ei_key_esz(v->parent_type, v->attrs) : 0;
+    int kesz = v->kind == RAY_IDX_PART ? ei_key_esz(v->parent_type, v->sym_w) : 0;
     /* SYM PART keys resolve over the decoded column's domain. */
     if (v->kind == RAY_IDX_PART && v->parent_type == RAY_SYM && (!vec || RAY_IS_ERR(vec) || vec->type != RAY_SYM))
         return ray_error("type", "index parse: SYM PART keys need the decoded SYM column");
@@ -517,7 +517,7 @@ ray_t* ray_enc_index_parse(const ray_enc_idx_view_t* v, ray_t* vec, ray_t** root
             /* the column's width class, as written; ids are positions in
              * the column's domain */
             ray_t* k = ray_enccol_test_nth_alloc_fails() ? NULL
-                     : ray_sym_vec_new(v->attrs & RAY_SYM_W_MASK, np > 0 ? np : 1);
+                     : ray_sym_vec_new(v->sym_w, np > 0 ? np : 1);
             if (k && RAY_IS_ERR(k)) { ray_error_free(k); k = NULL; }
             if (k) {
                 k->len = np;

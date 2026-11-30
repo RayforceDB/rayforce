@@ -344,7 +344,7 @@ ray_t* ray_null_fill(int8_t type, int64_t rows, struct ray_sym_domain_s* dom) {
             break;
         case RAY_SYM: case RAY_STR: case RAY_GUID:     /* id 0, the empty string, the zero GUID */
         case RAY_BOOL: case RAY_U8:
-            memset(p, 0, (size_t)rows * ray_sym_elem_size(type, v->attrs));
+            memset(p, 0, (size_t)rows * ray_sym_elem_size(type, ray_sym_w(v)));
             break;
         default:
             ray_release(v);
@@ -365,7 +365,7 @@ ray_t* ray_null_fill(int8_t type, int64_t rows, struct ray_sym_domain_s* dom) {
  * missing segment (#724).
  *
  * Every type generation 2 stores gets a lazy all-null segment: a
- * generation-2 RAY_ENCCOL over an in-memory image (ray_encw_null_image, an
+ * generation-2 Stored vector over an in-memory image (ray_encw_null_image, an
  * anonymous mapping the enccol owns and unmaps), so opening costs about
  * n_chunks x (64 B + one chunk body) of mapped memory — 11.5 KiB per 65536
  * rows of I64, ~18 MB per 100M rows where a heap fill held 800 MB — and the
@@ -387,7 +387,7 @@ static ray_t* missing_seg(int8_t type, int64_t rows, struct ray_sym_domain_s* do
     ray_t* fill = ray_null_fill(type, rows < RAY_ENC_CHUNK ? rows : RAY_ENC_CHUNK, dom);
     if (!fill || RAY_IS_ERR(fill)) return fill ? fill : ray_error("oom", NULL);
     void* img = NULL; size_t size = 0;
-    ray_err_t e = ray_encw_null_image(type, fill->attrs, rows, 0, ray_data(fill), &img, &size);
+    ray_err_t e = ray_encw_null_image(type, fill->attrs, ray_sym_w(fill), rows, 0, ray_data(fill), &img, &size);
     ray_release(fill);
     if (e != RAY_OK) return ray_error(ray_err_code_str(e), "%s: null segment", what);
     ray_t* v = ray_enccol_open(img, size, what, type == RAY_SYM ? dom : NULL, false);
@@ -678,7 +678,7 @@ static bool part_domain_matches(ray_t* tbl, struct ray_sym_domain_s* dom) {
     for (int64_t i = 0; i < ray_table_ncols(tbl); i++) {
         ray_t* col = ray_table_slot_idx(tbl, i);   /* the slot itself: never decoded */
         if (!col) continue;
-        if (col->type == RAY_ENCCOL) {
+        if (ray_is_stored(col)) {
             ray_enccol_t* e = ray_enccol_of(col);
             if (e && e->type == RAY_SYM && e->dom != dom) return false;
         } else if (col->type == RAY_SYM && ray_sym_vec_domain(col) != dom) {
@@ -917,7 +917,7 @@ ray_t* ray_read_parted(const char* db_root, const char* table_name) {
      * segments of nulls (supported ragged mode, missing_seg) — but
      * never more, and never a
      * renamed/retyped column (silent mis-association otherwise).  SYM
-     * index width (attrs) may legally differ per partition — partitions
+     * index width (enc) may legally differ per partition — partitions
      * written at different dictionary sizes carry different index
      * widths; compare types only. */
     for (int64_t p = 1; p < part_count; p++) {
@@ -1009,7 +1009,7 @@ ray_t* ray_read_parted(const char* db_root, const char* table_name) {
         mapcommon->type = RAY_MAPCOMMON;
         mapcommon->len = 2;
         mapcommon->attrs = mc_type;
-        memset(mapcommon->aux, 0, 16);
+        ray_hdr_clear_ext(mapcommon);
 
         ray_t** mc_ptrs = (ray_t**)ray_data(mapcommon);
         mc_ptrs[0] = key_values;  ray_retain(key_values);
@@ -1046,7 +1046,7 @@ ray_t* ray_read_parted(const char* db_root, const char* table_name) {
         parted->type = RAY_PARTED_BASE + m0.type;
         parted->len = part_count;
         parted->attrs = 0;
-        memset(parted->aux, 0, 16);
+        ray_hdr_clear_ext(parted);
 
         /* Segments are the slot objects themselves, encoded or plain, never
          * decoded here: a decode failure surfaces on materialization. */
@@ -1071,7 +1071,7 @@ ray_t* ray_read_parted(const char* db_root, const char* table_name) {
                 snprintf(what, sizeof what, "%s/%s/%s/%.*s (absent: nulls)", db_root, part_dirs[p],
                          table_name, na ? (int)ray_str_len(na) : 1, na ? ray_str_ptr(na) : "?");
                 seg = missing_seg(m0.type, ray_table_nrows(part_tables[p]), dom, what);
-                if (seg && !RAY_IS_ERR(seg) && seg->type == RAY_ENCCOL) any_enc = true;
+                if (seg && !RAY_IS_ERR(seg) && ray_is_stored(seg)) any_enc = true;
             }
             if (!seg || RAY_IS_ERR(seg)) {
                 ray_release(parted);                           /* releases the filled segs */

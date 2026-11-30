@@ -1609,7 +1609,7 @@ static test_result_t test_sym_group_top_count_emit_filter(void) {
 
     int got_a = 0, got_b = 0;
     for (int64_t i = 0; i < ray_table_nrows(res); i++) {
-        int64_t k = ray_read_sym(ray_data(out_key), i, out_key->type, out_key->attrs);
+        int64_t k = ray_read_sym(ray_data(out_key), i, out_key->type, ray_sym_w(out_key));
         int64_t c = ((int64_t*)ray_data(out_cnt))[i];
         if (k == sym_a && c == 4) got_a = 1;
         if (k == sym_b && c == 3) got_b = 1;

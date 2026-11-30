@@ -1,0 +1,109 @@
+;; bits_producers.rfl — every vector-producing boolean op emits Bits.
+;;
+;; Encodings are invisible to the language: each producer's result is
+;; checked against the same answer computed row by row from atoms (one
+;; scalar op per row), and against its own plain copy.  `.sys.enc` names
+;; the encoding: every non-empty boolean vector result is 'bits, whatever its length;
+;; an atom result stays an atom.  Lengths cross the word (64), segment
+;; (1024) and pool (65536) boundaries.
+(set same (fn [a b] (let x (ser a)) (let y (ser b)) (and (== (count x) (count y)) (all (== x y)))))
+;; r is Bits and holds the rows `ref` computes one atom at a time
+(set ok (fn [r ref] (and (== (.sys.enc r) 'bits) (same r ref) (same r (.sys.encode r 'plain)) (== (sum r) (sum ref)) (same (where r) (where ref)))))
+(set rows (fn [n f] (map f (til n))))
+(set lens [1 63 64 65 1023 1024 1025 3000 70000])
+;; an empty result holds no rows: its encoding is not part of the contract
+(type (> (til 0) 5)) -- 'B8
+(count (> (til 0) 5)) -- 0
+(count (not (.sys.encode (take [true] 0) 'plain))) -- 0
+
+;; comparisons, eager: every operator, vector against atom and vector
+(set v (fn [n] (% (* (til n) 7919) 101)))
+(all (map (fn [n] (let x (v n)) (and (ok (> x 50) (rows n (fn [i] (> (at x i) 50)))) (ok (< x 50) (rows n (fn [i] (< (at x i) 50)))) (ok (>= x 50) (rows n (fn [i] (>= (at x i) 50)))) (ok (<= x 50) (rows n (fn [i] (<= (at x i) 50)))) (ok (== x 50) (rows n (fn [i] (== (at x i) 50)))) (ok (!= x 50) (rows n (fn [i] (!= (at x i) 50)))))) lens)) -- true
+(all (map (fn [n] (let x (v n)) (let y (reverse x)) (and (ok (> x y) (rows n (fn [i] (> (at x i) (at y i))))) (ok (== x y) (rows n (fn [i] (== (at x i) (at y i))))))) lens)) -- true
+(all (map (fn [n] (let x (v n)) (ok (> 50 x) (rows n (fn [i] (> 50 (at x i)))))) lens)) -- true
+;; floats with nulls: the null-as-minimum fix-up lands in the packed rows
+(set fv (fn [n] (map (fn [i] (if (== 0 (% i 5)) 0Nf (as 'F64 (% i 7)))) (til n))))
+(all (map (fn [n] (let x (fv n)) (and (ok (> x 3.0) (rows n (fn [i] (> (at x i) 3.0)))) (ok (< x 3.0) (rows n (fn [i] (< (at x i) 3.0)))) (ok (== x 0Nf) (rows n (fn [i] (== (at x i) 0Nf)))))) [5 64 1025 3000])) -- true
+;; symbols, strings, dates, guids
+(set sv (fn [n] (as 'SYM (map (fn [i] (format "s%" (% i 13))) (til n)))))
+(all (map (fn [n] (let x (sv n)) (let y (reverse x)) (and (ok (== x 's3) (rows n (fn [i] (== (at x i) 's3)))) (ok (!= x 's3) (rows n (fn [i] (!= (at x i) 's3)))) (ok (< x 's3) (rows n (fn [i] (< (at x i) 's3)))) (ok (== x y) (rows n (fn [i] (== (at x i) (at y i))))))) [1 65 1025 3000])) -- true
+(set tv (fn [n] (map (fn [i] (format "t%" (% i 11))) (til n))))
+(all (map (fn [n] (let x (tv n)) (and (ok (== x "t3") (rows n (fn [i] (== (at x i) "t3")))) (ok (> x "t3") (rows n (fn [i] (> (at x i) "t3")))))) [1 65 1025 3000])) -- true
+(ok (> (+ 2024.01.01 (til 100)) 2024.02.01) (rows 100 (fn [i] (> (+ 2024.01.01 i) 2024.02.01)))) -- true
+(set g (guid 70))
+(ok (== g (at g 3)) (rows 70 (fn [i] (== (at g i) (at g 3))))) -- true
+;; atoms stay atoms
+(type (> 3 2)) -- 'b8
+(type (== 's1 's1)) -- 'b8
+(type (not true)) -- 'b8
+(type (and true false)) -- 'b8
+
+;; not, and, or over byte vectors and numeric vectors
+(set bm (fn [n] (.sys.encode (== 0 (% (til n) 3)) 'plain)))
+(set bk (fn [n] (.sys.encode (== 0 (% (til n) 5)) 'plain)))
+(all (map (fn [n] (let a (bm n)) (let b (bk n)) (and (ok (not a) (rows n (fn [i] (not (at a i))))) (ok (and a b) (rows n (fn [i] (and (at a i) (at b i))))) (ok (or a b) (rows n (fn [i] (or (at a i) (at b i))))) (ok (and a true) a) (ok (and a false) (rows n (fn [i] false))) (ok (or a true) (rows n (fn [i] true))) (ok (or false a) a))) lens)) -- true
+(all (map (fn [n] (let x (v n)) (ok (not x) (rows n (fn [i] (not (at x i)))))) [1 64 1025 70000])) -- true
+(ok (not [1.0 0.0 0Nf 2.5]) [false true true false]) -- true
+
+;; membership, ranges, null tests, patterns
+(all (map (fn [n] (let x (v n)) (and (ok (in x [3 50 77]) (rows n (fn [i] (in (at x i) [3 50 77])))) (ok (not-in x [3 50 77]) (rows n (fn [i] (not-in (at x i) [3 50 77])))) (ok (within x [20 40]) (rows n (fn [i] (and (>= (at x i) 20) (<= (at x i) 40))))))) [1 64 1025 70000])) -- true
+(set T3 (tv 3000))
+(set S3 (sv 3000))
+(set F3 (fv 3000))
+(set T7 (tv 70000))
+(ok (in T3 ["t1" "t4"]) (rows 3000 (fn [i] (in (at T3 i) ["t1" "t4"])))) -- true
+(ok (in S3 ['s1 's4]) (rows 3000 (fn [i] (in (at S3 i) ['s1 's4])))) -- true
+(ok (nil? F3) (rows 3000 (fn [i] (nil? (at F3 i))))) -- true
+(ok (nil? (til 3000)) (rows 3000 (fn [i] false))) -- true
+(ok (nil? (list 1 0N "a")) [false true false]) -- true
+(ok (like T3 "t1*") (rows 3000 (fn [i] (like (at T3 i) "t1*")))) -- true
+(ok (like S3 "*1") (rows 3000 (fn [i] (like (at S3 i) "*1")))) -- true
+(ok (like T7 "*3") (rows 70000 (fn [i] (like (at T7 i) "*3")))) -- true
+(ok (in "abc" "bz") [false true false]) -- true
+
+;; the boxed per-row map and the list collapse
+(ok (map (fn [x] (> x 2)) (til 5)) [false false false true true]) -- true
+(ok (map (fn [a b] (== a b)) 2 [0 0 2 0 4]) [false false true false false]) -- true
+
+;; queries: a projected or updated boolean column is Bits; a where:
+;; predicate is not visible and takes the bytes it always did
+(set t (table [a s y] (list (til 3000) (tv 3000) (sv 3000))))
+(set r (select {x: (> a 1500) e: (== s "t3") z: (in y ['s1 's2]) q: (like s "t1*") from: t}))
+(.sys.enc (at r 'x)) -- 'bits
+(.sys.enc (at r 'e)) -- 'bits
+(.sys.enc (at r 'z)) -- 'bits
+(.sys.enc (at r 'q)) -- 'bits
+(same (at r 'x) (> (til 3000) 1500)) -- true
+(same (at r 'e) (== (tv 3000) "t3")) -- true
+(same (at r 'z) (in (sv 3000) ['s1 's2])) -- true
+(same (at r 'q) (like (tv 3000) "t1*")) -- true
+(.sys.enc (at (update {x: (< a 10) from: t}) 'x)) -- 'bits
+(same (at (update {x: (< a 10) from: t}) 'x) (< (til 3000) 10)) -- true
+(count (select {from: t where: (> a 2990)})) -- 9
+(.sys.enc (at (select {x: (not (> a 5)) from: t}) 'x)) -- 'bits
+(same (at (select {x: (not (> a 5)) from: t}) 'x) (<= (til 3000) 5)) -- true
+;; chains of lazy operations end visible
+(.sys.enc (> (reverse (til 3000)) 5)) -- 'bits
+(same (> (reverse (til 3000)) 5) (rows 3000 (fn [i] (> (- 2999 i) 5)))) -- true
+
+;; csv: a boolean column parses into Bits
+(.sys.exec "rm -rf /tmp/rf_bits_csv*")
+(.sys.exec "printf 'a,b\\n1,true\\n2,false\\n3,true\\n' > /tmp/rf_bits_csv.csv")
+(set c (.csv.read "/tmp/rf_bits_csv.csv"))
+(.sys.enc (at c 'b)) -- 'bits
+(same (at c 'b) [true false true]) -- true
+(.sys.exec "rm -rf /tmp/rf_bits_csv*")
+
+;; a Bits column saves as its bits (the file holds the payload as is), never
+;; through a decode; a splayed load maps the bits back, nothing decoded
+(.sys.exec "rm -rf /tmp/rf_bits_sp*")
+(set D (fn [] (at (.sys.decodes) 'bits)))
+(set t2 (table [a f] (list (til 3000) (> (til 3000) 1000))))
+(set c0 (D))
+(set z (.db.splayed.set "/tmp/rf_bits_sp/" t2 {compress: false}))
+(- (D) c0) -- 0
+(set u (.db.splayed.get "/tmp/rf_bits_sp/"))
+(.sys.enc (at u 'f)) -- 'bits
+(- (D) c0) -- 0
+(same (at u 'f) (at t2 'f)) -- true
+(.sys.exec "rm -rf /tmp/rf_bits_sp*")

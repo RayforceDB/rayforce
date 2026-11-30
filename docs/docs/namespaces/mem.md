@@ -21,8 +21,8 @@ symbol dictionaries, and opaque native handles, making it stable across
 allocator tuning. It is an in-memory size, not a serialized-wire size.
 
 ```lisp
-(.mem.objsize 42)       ;; 32: one ray_t header
-(.mem.objsize [1 2 3])  ;; 56: 32-byte header + three I64 cells
+(.mem.objsize 42)       ;; 64: one ray_t header
+(.mem.objsize [1 2 3])  ;; 88: 64-byte header + three I64 cells
 ```
 
 ## `.mem.ts` { #mem-ts }

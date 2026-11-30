@@ -1,0 +1,87 @@
+;; bits_decodes.rfl — which consumers read a Bits vector in place.
+;;
+;; `.sys.decodes` counts the decodes ray_data makes per decoding encoding.
+;; `dec` runs f on a fresh Bits vector (3000 rows: an all-true segment, an
+;; all-false one and a mixed one) and answers how many decodes the call
+;; made.  The in-place consumers make none; an unaware consumer makes one,
+;; pinned on the vector: a second unaware call on the same vector makes none.
+(set seg3 (concat (concat (take [true] 1024) (take [false] 1024)) (== 0 (% (til 952) 3))))
+(set D (fn [] (at (.sys.decodes) 'bits)))
+(set dec (fn [f] (let b (.sys.encode seg3 'bits)) (let c0 (D)) (let r (f b)) (- (D) c0)))
+(type (.sys.decodes)) -- 'DICT
+(key (.sys.decodes)) -- ['stored 'bits 'range 'const 'packed 'dict 'gather 'delta 'runs]
+
+;; read in place
+(dec sum) -- 0
+(dec all) -- 0
+(dec any) -- 0
+(dec count) -- 0
+(dec type) -- 0
+(dec not) -- 0
+(dec where) -- 0
+(dec first) -- 0
+(dec last) -- 0
+(dec (fn [b] (at b 1500))) -- 0
+(dec (fn [b] (and b seg3))) -- 0
+(dec (fn [b] (or seg3 b))) -- 0
+(dec (fn [b] (and b b))) -- 0
+(dec (fn [b] (and b true))) -- 0
+(dec (fn [b] (or b false))) -- 0
+(dec (fn [b] (== b seg3))) -- 0
+(dec (fn [b] (!= seg3 b))) -- 0
+(dec (fn [b] (== b true))) -- 0
+(dec (fn [b] (sum (not (not b))))) -- 0
+(dec (fn [b] (filter (til 3000) b))) -- 0
+(dec (fn [b] (.sys.enc b))) -- 0
+(dec (fn [b] (count (select {from: (table [a] (list (til 3000))) where: b})))) -- 0
+(dec (fn [b] (count (select {from: (table [a f] (list (til 3000) b)) where: f})))) -- 0
+(dec (fn [b] (select {s: (sum a) from: (table [a f] (list (til 3000) b)) where: f by: (% a 3)}))) -- 0
+(dec (fn [b] (select {from: (table [a] (list (til 3000))) where: b take: 4}))) -- 0
+(dec (fn [b] (select {a: a from: (table [a f] (list (til 3000) b)) where: f take: 4}))) -- 0
+(dec (fn [b] (.mem.objsize b))) -- 0
+
+;; consumers that used to decode (stage B2): Bits out or bits read in place
+(dec ser) -- 0
+(dec reverse) -- 0
+(dec (fn [b] (format "%" b))) -- 0
+(dec (fn [b] (concat b b))) -- 0
+(dec (fn [b] (concat b seg3))) -- 0
+(dec (fn [b] (take b 10))) -- 0
+(dec (fn [b] (take b -10))) -- 0
+(dec (fn [b] (take b 5000))) -- 0
+(dec (fn [b] (drop b 10))) -- 0
+(dec (fn [b] (at b [1 2 3 2999]))) -- 0
+(dec (fn [b] (at b [1 -1 5000]))) -- 0
+(dec (fn [b] (filter b seg3))) -- 0
+(dec (fn [b] (avg b))) -- 0
+(dec (fn [b] (min b))) -- 0
+(dec (fn [b] (max b))) -- 0
+(dec distinct) -- 0
+(dec asc) -- 0
+(dec desc) -- 0
+(dec iasc) -- 0
+(dec idesc) -- 0
+(dec group) -- 0
+(dec (fn [b] (as 'I64 b))) -- 0
+(dec (fn [b] (as 'F64 b))) -- 0
+(dec (fn [b] (as 'B8 b))) -- 0
+(dec (fn [b] (de (ser b)))) -- 0
+(dec (fn [b] (.sys.encode b 'plain))) -- 0
+;; a Bits column in a query: aggregates, keys, DAG ops, gathers
+(set T (fn [b] (table [a f] (list (til 3000) b))))
+(dec (fn [b] (select {s: (sum a) c: (count f) from: (T b) by: f}))) -- 0
+(dec (fn [b] (select {x: (not f) from: (T b)}))) -- 0
+(dec (fn [b] (select {x: (== f true) from: (T b)}))) -- 0
+(dec (fn [b] (select {x: (and f (> a 5)) from: (T b)}))) -- 0
+(dec (fn [b] (select {s: (sum f) m: (max f) v: (avg f) from: (T b)}))) -- 0
+(dec (fn [b] (select {s: (sum f) from: (T b) by: (% a 3)}))) -- 0
+(dec (fn [b] (select {s: (sum f) from: (T b) where: (> a 1500)}))) -- 0
+(dec (fn [b] (select {from: (T b) where: (> a 5)}))) -- 0
+(dec (fn [b] (select {from: (T b) where: f take: 4}))) -- 0
+(dec (fn [b] (select {x: (as 'I64 f) from: (T b)}))) -- 0
+(dec (fn [b] (xasc (T b) 'f))) -- 0
+(dec (fn [b] (format "%" (T b)))) -- 0
+
+;; an unaware consumer: one decode, pinned for the vector's lifetime
+(dec med) -- 1
+(dec (fn [b] (med b) (med b))) -- 1

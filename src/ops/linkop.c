@@ -45,7 +45,7 @@ ray_t* ray_link_attach(ray_t** vp, int64_t target_sym_id) {
     if (!ray_is_vec(v) || (v->type != RAY_I32 && v->type != RAY_I64))
         return ray_error("type", "link: column must be RAY_I32 or RAY_I64 (got %d)",
                          (int)v->type);
-    if (v->attrs & RAY_ATTR_SLICE)
+    if (ray_is_view(v))
         return ray_error("type", "link: cannot attach to a slice; materialize first");
     if (target_sym_id < 0)
         return ray_error("type", "link: invalid target sym ID");
@@ -83,13 +83,6 @@ ray_t* ray_link_attach(ray_t** vp, int64_t target_sym_id) {
     v->link_target = target_sym_id;
     v->attrs |= RAY_ATTR_HAS_LINK;
 
-    /* If an accelerator index is also attached, the index's saved snapshot
-     * captured the pre-link bytes 8-15 (which were _idx_pad / NULL).  Update
-     * the snapshot so a future index-drop restores the link too. */
-    if (v->attrs & RAY_ATTR_HAS_INDEX) {
-        ray_index_t* ix = ray_index_payload(v->index);
-        memcpy(&ix->saved_aux[8], &target_sym_id, 8);
-    }
     return v;
 }
 
@@ -109,10 +102,6 @@ ray_t* ray_link_detach(ray_t** vp) {
     v->link_target = 0;
     v->attrs &= (uint8_t)~RAY_ATTR_HAS_LINK;
 
-    if (v->attrs & RAY_ATTR_HAS_INDEX) {
-        ray_index_t* ix = ray_index_payload(v->index);
-        memset(&ix->saved_aux[8], 0, 8);
-    }
     return v;
 }
 
@@ -132,7 +121,7 @@ ray_t* ray_link_deref(ray_t* v, int64_t sym_id) {
     /* Slice-through: a slice over a linked parent inherits the link.
      * link_target lives on the parent; the slice's own bytes 8-15 are
      * slice_offset, which would be garbage if we read it as a sym ID. */
-    int64_t target_sym = (v->attrs & RAY_ATTR_SLICE)
+    int64_t target_sym = ray_is_view(v)
                          ? v->slice_parent->link_target
                          : v->link_target;
     ray_t* target_tab = ray_env_get(target_sym);
@@ -172,14 +161,14 @@ ray_t* ray_link_deref(ray_t* v, int64_t sym_id) {
      * itself.  The slice contributes only its [slice_offset, len) view.
      * Compute the canonical width and base-pointer once here so the
      * gather loop stays correct for narrow-width sliced sym columns. */
-    ray_t* col_owner = (target_col->attrs & RAY_ATTR_SLICE)
+    ray_t* col_owner = ray_is_view(target_col)
                        ? target_col->slice_parent : target_col;
-    int64_t col_off  = (target_col->attrs & RAY_ATTR_SLICE)
+    int64_t col_off  = ray_is_view(target_col)
                        ? target_col->slice_offset : 0;
-    uint8_t target_width = col_owner->attrs & RAY_SYM_W_MASK;
+    uint8_t target_width = ray_sym_w(col_owner);
     uint8_t target_esz   = (out_type == RAY_SYM)
                            ? (uint8_t)(1u << target_width)
-                           : ray_sym_elem_size(out_type, col_owner->attrs);
+                           : ray_sym_elem_size(out_type, ray_sym_w(col_owner));
 
     /* Allocate result.  For RAY_SYM mirror the parent's width so the
      * subsequent memcpy is byte-correct; otherwise the canonical size
@@ -196,13 +185,13 @@ ray_t* ray_link_deref(ray_t* v, int64_t sym_id) {
      * column — resolve over its domain (slice-aware via slice_parent). */
     if (out_type == RAY_SYM) ray_sym_vec_adopt_domain(result, target_col);
 
-    uint8_t out_esz = ray_sym_elem_size(out_type, result->attrs);
+    uint8_t out_esz = ray_sym_elem_size(out_type, ray_sym_w(result));
     if (out_esz > 0) memset(ray_data(result), 0, (size_t)n * out_esz);
     /* By construction, out_esz == target_esz: SYM widths match,
      * STR is always 16, numeric types match because out_type == target. */
 
     const uint8_t* link_base = (const uint8_t*)ray_data(v);
-    uint8_t link_esz = ray_sym_elem_size(v->type, v->attrs);
+    uint8_t link_esz = ray_sym_elem_size(v->type, ray_sym_w(v));
     char* out_base = (char*)ray_data(result);
     /* Compute the source-data base by hand (not via ray_data on the
      * slice) because ray_data_fn assumes ray_type_sizes[RAY_SYM] = 8

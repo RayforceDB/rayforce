@@ -393,6 +393,23 @@ bool ray_sym_domain_intern_batch64(ray_sym_domain_t* dom, int64_t n,
 /* Number of entries in the domain. */
 int64_t ray_sym_domain_count(ray_sym_domain_t* dom);
 
+/* Ordered prefix: positions [0, n) of a FILE domain hold their strings in
+ * strictly ascending byte order (shorter first on a common prefix: the
+ * order `<` and `asc` give symbols), so two cells below n compare as their
+ * positions do.  0 when nothing is known (always for the runtime domain).
+ * A writer that interned a vocabulary in that order notes it; the symfile
+ * keeps it in the high 32 bits of its header's count word (the count is the
+ * low 32), so an open knows it and a flush writes it on.  Never lowered:
+ * positions are permanent, an append leaves the prefix as it was. */
+int64_t ray_sym_domain_ordered(const ray_sym_domain_t* dom);
+void    ray_sym_domain_note_ordered(ray_sym_domain_t* dom, int64_t n);
+/* Whether cells a and b of `dom` compare as positions (both below its
+ * ordered prefix). */
+static inline bool ray_sym_domain_cells_ordered(const ray_sym_domain_t* dom, int64_t a, int64_t b) {
+    int64_t n = ray_sym_domain_ordered(dom);
+    return (uint64_t)a < (uint64_t)n && (uint64_t)b < (uint64_t)n;
+}
+
 /* Resolved (realpath) symfile path; NULL for the runtime domain. */
 const char* ray_sym_domain_path(ray_sym_domain_t* dom);
 

@@ -253,7 +253,7 @@
 (at dp 'v) -- [10 20 30 40]
 (.sys.exec "rm -rf /tmp/rfl_delpart")
 
-;; NOT covered: the guard that refuses a column carrying RAY_ATTR_SLICE.  No
+;; NOT covered: the guard that refuses a column carrying a View encoding (enc = RAY_VENC_VIEW).  No
 ;; producer reachable from the language puts a slice into a table column —
 ;; drop/take/select/by all materialise — so the guard is defensive only and
 ;; cannot be exercised from a .rfl case.

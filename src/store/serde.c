@@ -26,9 +26,10 @@
 #endif
 
 #include "serde.h"
+#include "vec/bits.h"     /* Bits vectors on the wire as bytes */
+#include "vec/fill.h"     /* Range / Const / Packed on the wire as plain rows */
 #include "store/col.h"
 #include "store/fileio.h"
-#include "store/enccol.h"   /* ray_enccol_is_parted */
 #include "core/types.h"
 #include "mem/heap.h"
 #include "core/platform.h"   /* ray_stack_short: the depth guard */
@@ -88,7 +89,7 @@ static int64_t ser_size(ray_t* obj);   /* the size pass, below */
 
 /* Attribute bits that may cross the wire and be reconstructed verbatim on
  * an object built by the deserializer.  Every OTHER attr bit — SLICE,
- * HAS_INDEX, HAS_LINK, GRAPH, HNSW, ARENA — implies a backing pointer or
+ * HAS_LINK, GRAPH, HNSW, ARENA — implies a backing pointer or
  * an allocation arena that a freshly-deserialized object does not own.
  * Trusting those from an untrusted frame is a memory-safety hole: e.g. a
  * LIST payload with SLICE set makes ray_data() follow an uninitialised
@@ -150,7 +151,7 @@ static int64_t schema_names_serde_size(ray_t* schema) {
 static int64_t ser_schema_names(uint8_t* buf, ray_t* schema) {
     if (!schema || schema->type != RAY_I64) return 0;
     buf[0] = (uint8_t)RAY_SYM;
-    buf[1] = RAY_SYM_W64;
+    buf[1] = 0;                  /* wire attrs: no HAS_NULLS (a SYM's width is not an attr) */
     memcpy(buf + 2, &schema->len, 8);
     int64_t c = 10;
     int64_t* ids = (int64_t*)ray_data(schema);
@@ -235,6 +236,7 @@ static _Thread_local uint64_t    g_sym_enc_epoch;
 static inline bool sym_enc_cacheable(ray_t* obj) {
     if (ray_g_sym_audit) return false;
     if (ray_sym_vec_domain(obj) != ray_sym_runtime_domain()) return false;
+    if (RAY_UNLIKELY(ray_is_dict_any(obj) || ray_is_gather(obj) || ray_is_runs(obj))) return false;   /* a Dict / Gather: its rows' cells, ray_sym_vec_cell */
     uint64_t ep = ray_sym_epoch();
     if (ep != g_sym_enc_epoch) {
         memset(g_sym_enc_cache, 0, sizeof(g_sym_enc_cache));
@@ -263,6 +265,13 @@ static int64_t serde_fixed_esz(int8_t type) {
     }
 }
 
+/* A fixed-width vector's rows, dsz bytes, into the wire buffer: a Range /
+ * Const / Packed generates them (the wire format holds plain rows). */
+static void ser_fixed(uint8_t* buf, ray_t* obj, int64_t dsz) {
+    if (RAY_UNLIKELY(ray_is_fill(obj))) { ray_fill_rows(obj, 0, obj->len, buf); return; }
+    if (dsz > 0) memcpy(buf, ray_data(obj), (size_t)dsz);
+}
+
 /* SYM VECTOR cells are positions in THE VEC's domain — resolve each
  * through ray_sym_vec_cell, not the global table (sym-domain Phase 2;
  * identical strings while the domain is the runtime singleton).  Also
@@ -271,12 +280,16 @@ static int64_t serde_fixed_esz(int8_t type) {
 static int64_t sym_cells_size(ray_t* obj) {
     int64_t size = 0;
     int64_t i = 0;
+    if (RAY_UNLIKELY(ray_is_gen(obj))) {             /* a Const: one string, len times */
+        ray_t* a = obj->len ? ray_sym_vec_cell(obj, 0) : NULL;
+        return obj->len * ((a ? (int64_t)ray_str_len(a) : 0) + 1);
+    }
     if (sym_enc_cacheable(obj)) {
         const void* data = ray_data(obj);
-        uint8_t attrs = obj->attrs;
+        uint8_t w = ray_sym_w(obj);
         uint32_t seen = 0, hits = 0;
         for (; i < obj->len; i++) {
-            int64_t id = ray_read_sym(data, i, RAY_SYM, attrs);
+            int64_t id = ray_read_sym(data, i, RAY_SYM, w);
             sym_enc_ent* e = &g_sym_enc_cache[(uint64_t)id & (SYM_ENC_CACHE_N - 1)];
             if (e->ptr && e->id == id) { size += (int64_t)e->len + 1; hits++; }
             else {
@@ -302,12 +315,21 @@ static int64_t sym_cells_size(ray_t* obj) {
 static int64_t sym_cells_write(uint8_t* buf, ray_t* obj) {
     int64_t c = 0;
     int64_t i = 0;
+    if (RAY_UNLIKELY(ray_is_gen(obj))) {             /* a Const: one string, len times */
+        ray_t* a = obj->len ? ray_sym_vec_cell(obj, 0) : NULL;
+        size_t slen = a ? ray_str_len(a) : 0;
+        for (; i < obj->len; i++) {
+            if (slen) { memcpy(buf + c, ray_str_ptr(a), slen); c += (int64_t)slen; }
+            buf[c++] = '\0';
+        }
+        return c;
+    }
     if (sym_enc_cacheable(obj)) {
         const void* data = ray_data(obj);
-        uint8_t attrs = obj->attrs;
+        uint8_t w = ray_sym_w(obj);
         uint32_t seen = 0, hits = 0;
         for (; i < obj->len; i++) {
-            int64_t id = ray_read_sym(data, i, RAY_SYM, attrs);
+            int64_t id = ray_read_sym(data, i, RAY_SYM, w);
             sym_enc_ent* e = &g_sym_enc_cache[(uint64_t)id & (SYM_ENC_CACHE_N - 1)];
             const char* pp; uint32_t slen;
             if (e->ptr && e->id == id) { pp = e->ptr; slen = e->len; hits++; }
@@ -335,8 +357,20 @@ static int64_t sym_cells_write(uint8_t* buf, ray_t* obj) {
 }
 
 /* STR cells: each as i64 length + raw bytes. */
+/* An encoded STR vector's (Dict, Gather) descriptors, a block at a time,
+ * over its pool (the vector's ctx): never its pinned decode. */
+#define STR_FILL_BLK 1024
 static int64_t str_cells_size(ray_t* obj) {
     int64_t size = 0;
+    if (RAY_UNLIKELY(ray_is_fill(obj))) {
+        ray_str_t blk[STR_FILL_BLK];
+        for (int64_t s = 0; s < obj->len; s += STR_FILL_BLK) {
+            int64_t m = obj->len - s < STR_FILL_BLK ? obj->len - s : STR_FILL_BLK;
+            ray_fill_rows(obj, s, m, blk);
+            for (int64_t i = 0; i < m; i++) size += 8 + blk[i].len;
+        }
+        return size;
+    }
     ray_str_t* elems = (ray_str_t*)ray_data(obj);
     for (int64_t i = 0; i < obj->len; i++)
         size += 8 + elems[i].len;
@@ -344,13 +378,27 @@ static int64_t str_cells_size(ray_t* obj) {
 }
 
 static int64_t str_cells_write(uint8_t* buf, ray_t* obj) {
-    ray_str_t* elems = (ray_str_t*)ray_data(obj);
-    /* A slice (a segment of split, a take or drop of a vector) has no pool of its
-     * own: its header words hold slice_parent and slice_offset, and str_pool read
-     * from it is the offset taken for a pointer.  The pool is the owner's. */
-    ray_t* own = (obj->attrs & RAY_ATTR_SLICE) ? obj->slice_parent : obj;
-    const char* pool = own->str_pool ? (const char*)ray_data(own->str_pool) : NULL;
+    /* A view (a segment of split, a take or drop of a vector) has no pool of
+     * its own: the pool is its parent's (ray_str_pool_of). */
+    ray_t* pool_obj = ray_str_pool_of(obj);
+    const char* pool = pool_obj ? (const char*)ray_data(pool_obj) : NULL;
     int64_t c = 0;
+    if (RAY_UNLIKELY(ray_is_fill(obj))) {
+        ray_str_t blk[STR_FILL_BLK];
+        for (int64_t s = 0; s < obj->len; s += STR_FILL_BLK) {
+            int64_t m = obj->len - s < STR_FILL_BLK ? obj->len - s : STR_FILL_BLK;
+            ray_fill_rows(obj, s, m, blk);
+            for (int64_t i = 0; i < m; i++) {
+                int64_t slen = (int64_t)blk[i].len;
+                memcpy(buf + c, &slen, 8);
+                c += 8;
+                memcpy(buf + c, ray_str_t_ptr(&blk[i], pool), (size_t)slen);
+                c += slen;
+            }
+        }
+        return c;
+    }
+    ray_str_t* elems = (ray_str_t*)ray_data(obj);
     for (int64_t i = 0; i < obj->len; i++) {
         int64_t slen = (int64_t)elems[i].len;
         memcpy(buf + c, &slen, 8);
@@ -380,15 +428,14 @@ static bool serde_col_is_parted(ray_t* col) {
            (RAY_IS_PARTED(col->type) || col->type == RAY_MAPCOMMON);
 }
 
-/* A table slot is parted: a plain parted wrapper or MAPCOMMON, or an
- * encoded column over a parted wrapper (generation-2 segments). */
+/* A table slot is parted: a parted wrapper (plain, or Stored over
+ * generation-2 segments) or MAPCOMMON. */
 static bool serde_table_is_parted(ray_t* tbl) {
     ray_t* cols = ((ray_t**)ray_data(tbl))[1];   /* plain-table */
     if (!cols || RAY_IS_ERR(cols) || cols->type != RAY_LIST) return false;
     for (int64_t c = 0; c < cols->len; c++) {
         ray_t* slot = ray_table_slot_idx(tbl, c);
         if (serde_col_is_parted(slot)) return true;
-        if (slot && slot->type == RAY_ENCCOL && ray_enccol_is_parted(slot)) return true;
     }
     return false;
 }
@@ -1215,7 +1262,7 @@ static int64_t ser_raw_impl(uint8_t* buf, ray_t* obj) {
         if (ray_is_handle_atom(obj)) return 0;
         buf[0] = (uint8_t)type;
         buf++;
-        uint8_t aflags = (uint8_t)(obj->aux[0] & 1);
+        uint8_t aflags = (uint8_t)(obj->b16[0] & 1);
         if (type == -RAY_SYM && (obj->attrs & ATTR_QUOTED))
             aflags |= ATTR_QUOTED;
         buf[0] = aflags;
@@ -1296,7 +1343,9 @@ static int64_t ser_raw_impl(uint8_t* buf, ray_t* obj) {
     case RAY_U8: {
         buf[0] = wire_attrs; buf++;
         memcpy(buf, &obj->len, 8); buf += 8;
-        memcpy(buf, ray_data(obj), obj->len);
+        /* the wire holds bytes: a Bits vector unpacks straight into it */
+        if (RAY_UNLIKELY(ray_is_bits(obj))) ray_bits_decode_range(obj, 0, obj->len, buf);
+        else ser_fixed(buf, obj, obj->len);
         c = 1 + 1 + 8 + obj->len;
         return c;
     }
@@ -1304,7 +1353,7 @@ static int64_t ser_raw_impl(uint8_t* buf, ray_t* obj) {
         buf[0] = wire_attrs; buf++;
         memcpy(buf, &obj->len, 8); buf += 8;
         int64_t dsz = obj->len * 2;
-        memcpy(buf, ray_data(obj), dsz);
+        ser_fixed(buf, obj, dsz);
         c = 1 + 1 + 8 + dsz;
         return c;
     }
@@ -1315,7 +1364,7 @@ static int64_t ser_raw_impl(uint8_t* buf, ray_t* obj) {
         buf[0] = wire_attrs; buf++;
         memcpy(buf, &obj->len, 8); buf += 8;
         int64_t dsz = obj->len * 4;
-        memcpy(buf, ray_data(obj), dsz);
+        ser_fixed(buf, obj, dsz);
         c = 1 + 1 + 8 + dsz;
         return c;
     }
@@ -1325,7 +1374,7 @@ static int64_t ser_raw_impl(uint8_t* buf, ray_t* obj) {
         buf[0] = wire_attrs; buf++;
         memcpy(buf, &obj->len, 8); buf += 8;
         int64_t dsz = obj->len * 8;
-        memcpy(buf, ray_data(obj), dsz);
+        ser_fixed(buf, obj, dsz);
         c = 1 + 1 + 8 + dsz;
         return c;
     }
@@ -1333,7 +1382,7 @@ static int64_t ser_raw_impl(uint8_t* buf, ray_t* obj) {
         buf[0] = wire_attrs; buf++;
         memcpy(buf, &obj->len, 8); buf += 8;
         int64_t dsz = obj->len * 16;
-        memcpy(buf, ray_data(obj), dsz);
+        ser_fixed(buf, obj, dsz);
         c = 1 + 1 + 8 + dsz;
         return c;
     }
@@ -1858,7 +1907,7 @@ static ray_t* de_raw_inner(uint8_t* buf, int64_t* len) {
         for (int64_t i = 0; i < ncols; i++) {   /* ncols == schema->len (guarded above) */
             int64_t name_id = (schema->type == RAY_I64)
                 ? ((int64_t*)name_data)[i]
-                : ray_read_sym(name_data, i, RAY_SYM, schema->attrs);
+                : ray_read_sym(name_data, i, RAY_SYM, ray_sym_w(schema));
             /* A legacy numeric schema carries raw ids: none may be a query's
              * private column id (table/sym.h), which no name can reach. */
             if (schema->type == RAY_I64 && ray_sym_is_private(name_id)) {

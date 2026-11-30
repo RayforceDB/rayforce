@@ -61,8 +61,8 @@ static test_result_t test_ray_data(void) {
     ray_t block;
     memset(&block, 0, sizeof(block));
     void* data = ray_data(&block);
-    /* Data should be exactly 32 bytes past the start of the block */
-    TEST_ASSERT_EQ_I((char*)data - (char*)&block, 32);
+    /* Data should be exactly RAY_HDR_SIZE bytes past the start of the block */
+    TEST_ASSERT_EQ_I((char*)data - (char*)&block, RAY_HDR_SIZE);
 
     PASS();
 }
@@ -93,7 +93,7 @@ static test_result_t test_block_size_atom(void) {
     atom.f64  = 3.14;
 
     size_t sz = ray_block_size(&atom);
-    TEST_ASSERT_EQ_U(sz, 32);
+    TEST_ASSERT_EQ_U(sz, RAY_HDR_SIZE);
 
     PASS();
 }
@@ -105,8 +105,8 @@ static test_result_t test_block_size_vec(void) {
     vec.len  = 10;
 
     size_t sz = ray_block_size(&vec);
-    /* 32 header + 10 * 8 bytes = 112 */
-    TEST_ASSERT_EQ_U(sz, 112);
+    /* header + 10 * 8 bytes */
+    TEST_ASSERT_EQ_U(sz, RAY_HDR_SIZE + 80);
 
     PASS();
 }
@@ -118,8 +118,8 @@ static test_result_t test_block_size_vec_bool(void) {
     vec.len  = 1024;
 
     size_t sz = ray_block_size(&vec);
-    /* 32 header + 1024 * 1 = 1056 */
-    TEST_ASSERT_EQ_U(sz, 1056);
+    /* header + 1024 * 1 */
+    TEST_ASSERT_EQ_U(sz, RAY_HDR_SIZE + 1024);
 
     PASS();
 }
@@ -131,7 +131,7 @@ static test_result_t test_block_size_empty_vec(void) {
     vec.len  = 0;
 
     size_t sz = ray_block_size(&vec);
-    TEST_ASSERT_EQ_U(sz, 32);
+    TEST_ASSERT_EQ_U(sz, RAY_HDR_SIZE);
 
     PASS();
 }
@@ -139,8 +139,8 @@ static test_result_t test_block_size_empty_vec(void) {
 /* ---- ray_t struct size check -------------------------------------------- */
 
 static test_result_t test_ray_t_size(void) {
-    /* ray_t must be exactly 32 bytes */
-    TEST_ASSERT_EQ_U(sizeof(ray_t), 32);
+    /* ray_t must be exactly RAY_HDR_SIZE bytes */
+    TEST_ASSERT_EQ_U(sizeof(ray_t), RAY_HDR_SIZE);
 
     PASS();
 }
@@ -154,12 +154,12 @@ static test_result_t test_block_size_list(void) {
     list.len  = 3;
 
     size_t sz = ray_block_size(&list);
-    /* 32 header + 3 * sizeof(ray_t*) = 32 + 24 = 56 */
-    TEST_ASSERT_EQ_U(sz, 32 + (size_t)3 * sizeof(ray_t*));
+    /* header + 3 * sizeof(ray_t*) = RAY_HDR_SIZE + 24 */
+    TEST_ASSERT_EQ_U(sz, RAY_HDR_SIZE + (size_t)3 * sizeof(ray_t*));
 
     /* Empty list: still goes through the LIST branch */
     list.len = 0;
-    TEST_ASSERT_EQ_U(ray_block_size(&list), 32);
+    TEST_ASSERT_EQ_U(ray_block_size(&list), RAY_HDR_SIZE);
 
     PASS();
 }
@@ -173,8 +173,8 @@ static test_result_t test_block_size_dict(void) {
     d.len  = 2;
 
     size_t sz = ray_block_size(&d);
-    /* 32 header + 2 * sizeof(ray_t*) = 32 + 16 = 48 */
-    TEST_ASSERT_EQ_U(sz, 32 + 2 * sizeof(ray_t*));
+    /* header + 2 * sizeof(ray_t*) = RAY_HDR_SIZE + 16 */
+    TEST_ASSERT_EQ_U(sz, RAY_HDR_SIZE + 2 * sizeof(ray_t*));
 
     PASS();
 }
@@ -194,8 +194,8 @@ static test_result_t test_block_size_sel(void) {
      *      + align8(2)=8          (seg_popcnt)
      *      + 16*8=128             (bits)
      *      = 160
-     * total = 32 + 160 = 192 */
-    TEST_ASSERT_EQ_U(sz, 192);
+     * total = RAY_HDR_SIZE + 160 */
+    TEST_ASSERT_EQ_U(sz, RAY_HDR_SIZE + 160);
 
     ray_free(sel);
     PASS();
@@ -204,27 +204,27 @@ static test_result_t test_block_size_sel(void) {
 static test_result_t test_block_size_sel_zero(void) {
     /* nrows=0: n_segs=0, n_words=0
      * dsz = sizeof(ray_sel_meta_t)=16 + 0 + 0 + 0 = 16
-     * total = 32 + 16 = 48 */
+     * total = RAY_HDR_SIZE + 16 */
     ray_t* sel = ray_sel_new(0);
     TEST_ASSERT_NOT_NULL(sel);
     TEST_ASSERT_FMT(!RAY_IS_ERR(sel), "ray_sel_new(0) failed");
 
     size_t sz = ray_block_size(sel);
-    TEST_ASSERT_EQ_U(sz, 32 + sizeof(ray_sel_meta_t));
+    TEST_ASSERT_EQ_U(sz, RAY_HDR_SIZE + sizeof(ray_sel_meta_t));
 
     ray_free(sel);
     PASS();
 }
 
 static test_result_t test_block_size_sel_negative(void) {
-    /* nrows < 0: defensive path — returns 32 */
+    /* nrows < 0: defensive path — returns the bare header */
     ray_t fake_sel;
     memset(&fake_sel, 0, sizeof(fake_sel));
     fake_sel.type = RAY_SEL;
     fake_sel.len  = -1;   /* negative */
 
     size_t sz = ray_block_size(&fake_sel);
-    TEST_ASSERT_EQ_U(sz, 32);
+    TEST_ASSERT_EQ_U(sz, RAY_HDR_SIZE);
 
     PASS();
 }
@@ -240,7 +240,7 @@ static test_result_t test_block_size_bad_type(void) {
     v.len  = 10;
 
     size_t sz = ray_block_size(&v);
-    TEST_ASSERT_EQ_U(sz, 32);
+    TEST_ASSERT_EQ_U(sz, RAY_HDR_SIZE);
 
     PASS();
 }

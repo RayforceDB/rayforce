@@ -1,0 +1,76 @@
+;; const.rfl — the Const encoding (len copies of one value).
+;;
+;; Every consumer gives a Const input the answer it gives the plain vector
+;; it was made from.  Plain vectors come from `take` of an atom copied with
+;; `.sys.encode .. 'plain`; their Const twins are forced with
+;; `.sys.encode .. 'const`.  Values cover every fixed-width type but B8 (a
+;; constant B8 vector is Bits), nulls included.
+(set same (fn [a b] (let x (ser a)) (let y (ser b)) (and (== (count x) (count y)) (all (== x y)))))
+(set P (fn [v] (.sys.encode v 'plain)))
+;; every value at the edge lengths; one long length (past the 8192-row fill
+;; block and a multi-morsel scan) for a value of each kind
+(set lens [0 1 63 64 1023 1024 1025])
+(set vals (list 7 -3 0Nl 5i 0Ni 9h 0x1f 1.5 0Nf 'abc 2024.01.02 0Nd 12:30:00.000 2024.01.02D10:20:30.000000001 0Np))
+(set cs (concat (raze (map (fn [n] (map (fn [x] (P (take x n))) vals)) lens)) (map (fn [x] (P (take x 70000))) (list 7 0Nl 5i 1.5 'abc 2024.01.02D10:20:30.000000001))))
+(set num (fn [p] (in (type p) ['I64 'I32 'I16 'U8 'F64])))
+(set every (fn [f] (all (map (fn [p] (f p (.sys.encode p 'const))) cs))))
+(set everyn (fn [f] (all (map (fn [p] (if (num p) (f p (.sys.encode p 'const)) true)) cs))))
+
+;; the encoding and its introspection
+(.sys.enc (.sys.encode [5 5 5] 'const)) -- 'const
+(.sys.encode [5 6] 'const) !- type
+(.sys.encode [true true] 'const) !- type
+(.sys.encode (as 'STR ['a 'a]) 'const) !- type
+(.sys.enc (take 5 4)) -- 'const
+(.sys.enc (take 'a 4)) -- 'const
+(.sys.enc (take 1.5 4)) -- 'const
+(.sys.enc (take true 4)) -- 'bits
+(.sys.enc (take 0Nl 4)) -- 'const
+(.sys.enc (take [7] 4)) -- 'const
+(.sys.enc (take 5 0)) -- 'plain
+(.sys.enc (take "ab" 4)) -- 'plain
+(every (fn [p r] (if (> (count p) 0) (== (.sys.enc r) 'const) true))) -- true
+(every (fn [p r] (same r p))) -- true
+(every (fn [p r] (same (de (ser r)) p))) -- true
+(every (fn [p r] (== (format "%" r) (format "%" p)))) -- true
+(every (fn [p r] (same (nil? r) (nil? p)))) -- true
+
+;; summaries
+(everyn (fn [p r] (same (sum r) (sum p)))) -- true
+(everyn (fn [p r] (same (avg r) (avg p)))) -- true
+(every (fn [p r] (if (in (type p) ['SYM]) true (and (same (min r) (min p)) (same (max r) (max p)))))) -- true
+(every (fn [p r] (and (same (first r) (first p)) (same (last r) (last p))))) -- true
+(every (fn [p r] (same (distinct r) (distinct p)))) -- true
+(every (fn [p r] (all (map (fn [i] (same (at r i) (at p i))) [0 1 63 64 1024 69999 70000 -1])))) -- true
+(every (fn [p r] (if (> (count p) 0) (same (find r (first p)) (find p (first p))) true))) -- true
+(everyn (fn [p r] (same (find r 7) (find p 7)))) -- true
+
+;; element-wise: a Const of the one answer
+(everyn (fn [p r] (and (same (+ r 1) (+ p 1)) (same (- 2 r) (- 2 p)) (same (* r 3) (* p 3)) (if (== (type p) 'U8) true (same (neg r) (neg p)))))) -- true
+(everyn (fn [p r] (and (same (< r 0) (< p 0)) (same (== r 7) (== p 7)) (same (>= 1 r) (>= 1 p)) (same (!= r r) (!= p p))))) -- true
+(everyn (fn [p r] (and (same (/ r 2) (/ p 2)) (same (% r 4) (% p 4)) (same (+ r r) (+ p p)) (if (== (type p) 'U8) true (same (abs r) (abs p)))))) -- true
+(every (fn [p r] (if (> (count p) 0) (same (== r (first p)) (== p (first p))) true))) -- true
+(.sys.enc (+ (take 5 100) 1)) -- 'const
+(.sys.enc (> (take 5 100) 1)) -- 'bits
+(.sys.enc (neg (take 5 100))) -- 'const
+
+;; shape and order
+(every (fn [p r] (all (map (fn [k] (same (take r k) (take p k))) (list 0 3 -3 (+ (count p) 1) (- -1 (count p))))))) -- true
+(every (fn [p r] (all (map (fn [k] (same (drop r k) (drop p k))) [0 3 -3 70001])))) -- true
+(every (fn [p r] (and (same (reverse r) (reverse p)) (same (concat r r) (concat p p)) (same (concat p r) (concat p p))))) -- true
+(every (fn [p r] (and (same (asc r) (asc p)) (same (desc r) (desc p)) (same (iasc r) (iasc p)) (same (idesc r) (idesc p))))) -- true
+(every (fn [p r] (same (at r [0 2 -1 99999]) (at p [0 2 -1 99999])))) -- true
+(every (fn [p r] (same (at (P (til (count p))) (take 0 (count p))) (at (P (til (count p))) (P (take 0 (count p))))))) -- true
+(everyn (fn [p r] (and (same (as 'F64 r) (as 'F64 p)) (same (as 'I64 r) (as 'I64 p)) (same (as 'I32 r) (as 'I32 p))))) -- true
+(.sys.enc (as 'I32 (take 5 10))) -- 'const
+
+;; select projections of an atom are Const columns
+(set t (table [a k] (list (P (til 3000)) (% (P (til 3000)) 5))))
+(same (at (select {a: a one: 1 from: t}) 'one) (P (take 1 3000))) -- true
+(.sys.enc (at (select {one: 1 from: t}) 'one)) -- 'const
+(.sys.enc (at (select {one: 1 s: (sum a) from: t by: k}) 'one)) -- 'const
+(at (select {one: 'x s: (sum a) from: t by: k}) 'one) -- ['x 'x 'x 'x 'x]
+(every (fn [p r] (== (format "%" (select {c: (count k) s: (sum k) from: (table [a k] (list r (P (% (til (count p)) 3)))) by: a})) (format "%" (select {c: (count k) s: (sum k) from: (table [a k] (list p (P (% (til (count p)) 3)))) by: a}))))) -- true
+(everyn (fn [p r] (== (format "%" (select {s: (sum a) m: (max a) from: (table [a k] (list r (P (% (til (count p)) 3)))) by: k})) (format "%" (select {s: (sum a) m: (max a) from: (table [a k] (list p (P (% (til (count p)) 3)))) by: k}))))) -- true
+(every (fn [p r] (== (format "%" (select {from: (table [a k] (list r (P (til (count p))))) where: (> k 10)})) (format "%" (select {from: (table [a k] (list p (P (til (count p))))) where: (> k 10)}))))) -- true
+(everyn (fn [p r] (== (format "%" (select {s: (sum a) f: (first a) l: (last a) mn: (min a) mx: (max a) from: (table [a k] (list r (P (til (count p))))) where: (> k 5)})) (format "%" (select {s: (sum a) f: (first a) l: (last a) mn: (min a) mx: (max a) from: (table [a k] (list p (P (til (count p))))) where: (> k 5)}))))) -- true

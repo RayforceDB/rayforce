@@ -36,7 +36,7 @@ ray_err_t ray_col_stream_open(ray_col_stream_t* w,
     if (gen == 2 && !ray_enc_gen2_supported()) return RAY_ERR_NYI;
     w->gen = gen;
     w->type = type;
-    w->attrs = (type == RAY_SYM) ? RAY_SYM_W32 : 0;
+    w->sym_w = (type == RAY_SYM) ? RAY_SYM_W32 : 0;
     w->dom = dom;
     if (type == RAY_SYM && !dom) return RAY_ERR_IO;
 
@@ -61,7 +61,7 @@ ray_err_t ray_col_stream_open(ray_col_stream_t* w,
     w->fp = fopen(w->tmp_path, "wb+");
     if (!w->fp) return RAY_ERR_IO;
     ray_t zero = {0};
-    if (fwrite(&zero, 1, 32, w->fp) != 32) return RAY_ERR_IO;
+    if (fwrite(&zero, 1, RAY_HDR_SIZE, w->fp) != RAY_HDR_SIZE) return RAY_ERR_IO;
     return RAY_OK;
 }
 
@@ -77,7 +77,7 @@ bool ray_col_stream_stage_mem(ray_col_stream_t* w) {
     FILE* f = fdopen(fd, "r+b");   /* the writer's one descriptor of it, as the file's */
     if (!f) { ray_file_close(fd); return false; }
     ray_t zero = {0};
-    if (fwrite(&zero, 1, 32, f) != 32 || fflush(f) != 0) { fclose(f); return false; }
+    if (fwrite(&zero, 1, RAY_HDR_SIZE, f) != RAY_HDR_SIZE || fflush(f) != 0) { fclose(f); return false; }
     fclose(w->fp);
     remove(w->tmp_path);   /* finish writes the column file there */
     w->fp = f; w->in_mem = true;
@@ -89,7 +89,7 @@ bool ray_col_stream_stage_mem(ray_col_stream_t* w) {
 ray_err_t ray_col_stream_sym_width(ray_col_stream_t* w, uint8_t width) {
     if (w->type != RAY_SYM || w->gen != 0 || !w->fp || w->ew || w->rows) return RAY_ERR_DOMAIN;
     if (width > RAY_SYM_W32) return RAY_OK;       /* positions stay 32-bit */
-    w->attrs = (uint8_t)((w->attrs & ~RAY_SYM_W_MASK) | width);
+    w->sym_w = width;
     w->pos_w = (uint8_t)(width + 1);
     return RAY_OK;
 }
@@ -131,7 +131,7 @@ ray_err_t ray_col_stream_chunked_begin(ray_col_stream_t* w, int64_t rows) {
     /* stream_finish_gen2's index kind: the zone a converter began */
     uint8_t ik = (w->zone && rows >= RAY_ENC_CHUNK &&
                   ray_index_kind_admits(RAY_IDX_CHUNK_ZONE, w->type)) ? RAY_IDX_CHUNK_ZONE : 0;
-    ray_err_t err = ray_encw_begin(w->ew, w->fp, w->type, w->attrs, rows, 0, ik, 0);
+    ray_err_t err = ray_encw_begin(w->ew, w->fp, w->type, 0, w->sym_w, rows, 0, ik, 0);
     if (err != RAY_OK) { ray_encw_free(w->ew); ray_free_raw(w->ew); w->ew = NULL; }
     return err;
 }
@@ -222,7 +222,7 @@ static void stream_drop_index(ray_col_stream_t* w) {
 
 ray_err_t ray_col_stream_append(ray_col_stream_t* w,
                                            ray_t* col) {
-    if (!w->fp || w->ew || !col || RAY_IS_ERR(col) || (col->type != w->type && !(w->type == RAY_SYM && col->type == RAY_STR)) || (col->attrs & RAY_ATTR_SLICE)) return RAY_ERR_TYPE;
+    if (!w->fp || w->ew || !col || RAY_IS_ERR(col) || (col->type != w->type && !(w->type == RAY_SYM && col->type == RAY_STR)) || ray_is_view(col)) return RAY_ERR_TYPE;
     int64_t n = col->len;
     if (n < 0 || n > INT64_MAX-w->rows) return RAY_ERR_RANGE;
 
@@ -274,7 +274,7 @@ ray_err_t ray_col_stream_append(ray_col_stream_t* w,
             for (int64_t i = 0; i < count; i++) {
                 if (buf[i].len > RAY_STR_INLINE_MAX) {
                     if (buf[i].pool_off > bytes || buf[i].len > bytes-buf[i].pool_off) return RAY_ERR_CORRUPT;
-                    /* Stored with its content hash (RAY_COL_STR_HASHED):
+                    /* Stored with its content hash (col.h):
                      * reuse a cached one, compute a missing one against the
                      * chunk's own pool, before the offset is rebased. */
                     buf[i].hash32 = ray_str_t_hash32(&buf[i], pool_base);
@@ -297,7 +297,7 @@ ray_err_t ray_col_stream_append(ray_col_stream_t* w,
         }
         w->pool_bytes += bytes;
     } else if (w->type == RAY_SYM && ray_sym_vec_domain(col) == w->dom &&
-               (col->attrs & RAY_SYM_W_MASK) == RAY_SYM_W32) {
+               ray_sym_w(col) == RAY_SYM_W32) {
         /* Already encoded over the target domain at the file's width (a
          * converter's own symbol decode): the cells are the positions,
          * written as they are in one request.  HAS_NULLS from a position 0
@@ -335,9 +335,9 @@ ray_err_t ray_col_stream_append(ray_col_stream_t* w,
                 int64_t pos;
                 if (direct) {
                     /* Already encoded over the target domain. */
-                    pos = ray_read_sym(cd, off + i, RAY_SYM, col->attrs);
+                    pos = ray_read_sym(cd, off + i, RAY_SYM, ray_sym_w(col));
                 } else if (cached) {
-                    int64_t id = ray_read_sym(cd, off + i, RAY_SYM, col->attrs);
+                    int64_t id = ray_read_sym(cd, off + i, RAY_SYM, ray_sym_w(col));
                     uint32_t slot = (uint32_t)(((uint64_t)id * 0x9E3779B97F4A7C15ull) >> (64 - COL_STREAM_LUT_BITS));
                     if (w->lut_id[slot] == id) {
                         pos = w->lut_pos[slot];
@@ -390,7 +390,7 @@ ray_err_t ray_col_stream_append(ray_col_stream_t* w,
 }
 
 /* Generation-2 finish: the staging file holds the raw generation-0 payload
- * ([32 B zero header][rows x element][STR: 32 B pool header + pool]); it is
+ * ([zero header][rows x element][STR: pool header + pool]); it is
  * mapped and transcoded chunk by chunk into a second staging file, which
  * then replaces the first (published by ray_col_stream_publish as today).
  * A payload staged in memory is transcoded straight into tmp_path.
@@ -412,22 +412,22 @@ static ray_err_t stream_finish_gen2(ray_col_stream_t* w, bool durable) {
     }
     if (err != RAY_OK) { stream_drop_mem(w); return err; }
     uint8_t esz = w->type == RAY_SYM ? 4 : ray_sym_elem_size(w->type, 0);
-    uint64_t need = 32 + (uint64_t)w->rows * esz + (w->type == RAY_STR ? 32 + w->pool_bytes : 0);
+    uint64_t need = RAY_HDR_SIZE + (uint64_t)w->rows * esz + (w->type == RAY_STR ? RAY_HDR_SIZE + w->pool_bytes : 0);
     size_t msz = 0;
     void* m = ray_vm_map_file(w->stage_path, &msz);
     stream_drop_mem(w);                           /* the mapping keeps its pages */
     /* the index was dropped above, so the staging file is exactly the payload */
     if (!m || msz != need) { if (m) ray_vm_unmap_file(m, msz); return RAY_ERR_IO; }
-    const uint8_t* data = (const uint8_t*)m + 32;
-    const char* pool = w->type == RAY_STR ? (const char*)m + 32 + (size_t)w->rows * 16 + 32 : NULL;
+    const uint8_t* data = (const uint8_t*)m + RAY_HDR_SIZE;
+    const char* pool = w->type == RAY_STR ? (const char*)m + RAY_HDR_SIZE + (size_t)w->rows * 16 + RAY_HDR_SIZE : NULL;
     char enc_path[1100];
     snprintf(enc_path, sizeof enc_path, mem ? "%s" : "%s.g2", w->tmp_path);
     FILE* f = fopen(enc_path, "wb+");
     err = f ? RAY_OK : RAY_ERR_IO;
     ray_encw_t ew; memset(&ew, 0, sizeof ew);
-    uint8_t attrs = (uint8_t)(w->attrs | (w->had_nulls ? RAY_ATTR_HAS_NULLS : 0));
+    uint8_t attrs = w->had_nulls ? RAY_ATTR_HAS_NULLS : 0;
     uint32_t sc = w->type == RAY_SYM ? (uint32_t)ray_sym_domain_count(w->dom) : 0;
-    if (err == RAY_OK) err = ray_encw_begin(&ew, f, w->type, attrs, w->rows, sc, ik, 0);
+    if (err == RAY_OK) err = ray_encw_begin(&ew, f, w->type, attrs, w->sym_w, w->rows, sc, ik, 0);
     ew.keep_dict = w->keep_dict;
     /* the DICT's codes go to a file as the chunks are encoded (see
      * ray_col_stream_index_begin) */
@@ -461,7 +461,7 @@ static ray_err_t stream_finish_gen2(ray_col_stream_t* w, bool durable) {
  * and a SYM column's header the domain's count. */
 static ray_err_t stream_finish_chunked(ray_col_stream_t* w, bool durable) {
     stream_drop_index(w);
-    w->ew->attrs = (uint8_t)(w->attrs | (w->had_nulls ? RAY_ATTR_HAS_NULLS : 0));
+    w->ew->attrs = w->had_nulls ? RAY_ATTR_HAS_NULLS : 0;
     /* SYM: the domain's count now, as stream_finish_gen2 saves it */
     if (w->type == RAY_SYM) w->ew->sym_count = (uint32_t)ray_sym_domain_count(w->dom);
     ray_err_t err = ray_encw_finish(w->ew);
@@ -486,7 +486,7 @@ ray_err_t ray_col_stream_finish(ray_col_stream_t* w, bool durable) {
 
     if (w->type == RAY_STR) {
         ray_t pool_header = {0}; pool_header.type = RAY_U8; pool_header.len = (int64_t)w->pool_bytes;
-        if (fwrite(&pool_header,1,32,w->fp) != 32) err = RAY_ERR_IO;
+        if (fwrite(&pool_header,1,RAY_HDR_SIZE,w->fp) != RAY_HDR_SIZE) err = RAY_ERR_IO;
         if (err == RAY_OK && w->pool_fp) {
             uint8_t* buffer = ray_alloc_raw(65536);
             if (!buffer) err = RAY_ERR_OOM;
@@ -557,14 +557,13 @@ ray_err_t ray_col_stream_finish(ray_col_stream_t* w, bool durable) {
     if (err == RAY_OK) {
         ray_t hdr = {0};
         hdr.type = w->type;
-        hdr.attrs = w->attrs;
+        if (w->type == RAY_SYM) ray_sym_set_w(&hdr, w->sym_w);   /* the width is the Codes enc */
         hdr.len = w->rows;
         /* SYM: header rc = the symfile's count (the loader's O(1)
          * fast-reject against the FILE domain). */
         hdr.rc = (w->type == RAY_SYM)
             ? (uint32_t)ray_sym_domain_count(w->dom) : 0;
         /* STR: every pooled descriptor was appended with its content hash. */
-        if (w->type == RAY_STR) ray_col_stamp_str_hashed(&hdr);
         if (w->had_nulls) hdr.attrs |= RAY_ATTR_HAS_NULLS;
         /* Stamp the on-disk format major version into `order` so the
          * streamed column file shares the exact identity ray_col_save
@@ -573,7 +572,7 @@ ray_err_t ray_col_stream_finish(ray_col_stream_t* w, bool durable) {
         ray_col_stamp_format(&hdr);
         if (inline_index) ray_col_stamp_index(&hdr);
         if (fseek(w->fp, 0, SEEK_SET) != 0 ||
-            fwrite(&hdr, 1, 32, w->fp) != 32)
+            fwrite(&hdr, 1, RAY_HDR_SIZE, w->fp) != RAY_HDR_SIZE)
             err = RAY_ERR_IO;
     }
 

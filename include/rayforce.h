@@ -125,11 +125,12 @@ const char* ray_git_commit(void);
 #define RAY_SYM       12
 /* Variable-length string column (inline + pool) */
 #define RAY_STR       13
-/* Signed nanosecond duration; 14/15 belong to internal selection/encoded columns. */
+/* Signed nanosecond duration; 14 is the internal selection bitmap, 15 is unused. */
 #define RAY_TIMESPAN  16
 
 /* Compound types */
-#define RAY_INDEX     97   /* Accelerator index attached to a vector (see ops/idxop.h) */
+#define RAY_SIDECAR   96   /* Runtime sidecar of a vector or table, held in `side` (mem/heap.h) */
+#define RAY_INDEX     97   /* Accelerator index, held by a sidecar (see ops/idxop.h) */
 #define RAY_TABLE     98
 #define RAY_DICT      99
 
@@ -167,7 +168,7 @@ typedef enum {
 
 #define RAY_IS_ERR(p)    ((p) != NULL && (uintptr_t)(p) > 31 && ((ray_t*)(p))->type == RAY_ERROR)
 
-/* ===== Core Type: ray_t (32-byte block/object header) ===== */
+/* ===== Core Type: ray_t (64-byte block/object header) ===== */
 
 /* Symbol-resolution domain (src/table/domain.h): every RAY_SYM vector
  * carries a non-NULL pointer to one — either the immortal runtime
@@ -176,58 +177,32 @@ struct ray_sym_domain_s;
 
 /* One file mapping shared by more than one block (src/mem/heap.h): a mapped
  * string column and its pool live in the same region, so neither can end it
- * alone.  Held by the pool at aux[8..15] under mmod 3. */
+ * alone.  Held by the pool in ctx under mmod 3. */
 struct ray_file_map_s;
 
 typedef union ray_t {
-    /* Allocated: object header */
+    /* Allocated: object header — one cache line; the payload starts at +64.
+     *
+     *   0-15  b16:   vectors: statistics (bounds); other objects: raw bytes
+     *                (atom typed-null bit b16[0]&1, builtin name @ b16[2..15],
+     *                DAG opcode @ b16[0..1], str-pool dead bytes @ b16[0..3],
+     *                lazy graph/op, error message length @ b16[0..1] and
+     *                IPC frames @ b16[8..15]).  Allocator free-list links
+     *                when free.
+     *  16-31  opA / opB: encoding operands (slice: parent / offset).
+     *  32-39  ctx:   by type — SYM domain | STR pool | link target | file map.
+     *  40-47  side:  the sidecar (RAY_SIDECAR) or NULL: attached index and
+     *                pinned decode (see ray_vec_index).
+     *  48     type   49 attrs   50 enc   51 order:6 | mmod:2
+     *  52-55  rc     56-63 atom value | vector length
+     *
+     * Pointer fields are runtime-only: writers zero them on disk and loaders
+     * rebuild them. */
     struct {
-        /* Bytes 0-15: slice / str_pool / index / link arm.  Null state is
-         * sentinel-encoded in the payload (see src/vec/vec.c); this 16-byte
-         * slot carries no bitmap bits.  `aux` is the raw-byte view used by
-         * atoms (aux[0]&1 typed-null bit), envs (builtin name @ aux[2..15]),
-         * functions (DAG opcode @ aux[0..1]), str-pools (dead-bytes @
-         * aux[0..3]), tables/dicts/lists (zero-init), and the on-disk col
-         * header. */
         union {
-            uint8_t  aux[16];
-            struct { union ray_t* slice_parent;  int64_t slice_offset; };
-            struct { uint8_t _aux_str_lo[8];     union ray_t* str_pool; };
-            /* RAY_SYM (vectors): bytes 8-15 hold the symbol-domain
-             * pointer (see src/table/domain.h) — every non-slice SYM vec
-             * carries a non-NULL domain; runtime-created vecs point at
-             * the immortal singleton wrapping the global intern table.
-             * Layout audit (updated 2026-07): bytes 8-15 hold the domain;
-             * bytes 0-7 are free for a SYM vec to carry an index —
-             *   - str_pool uses 8-15 but only for RAY_STR;
-             *   - HAS_INDEX CAN be set on a SYM vec (as of the SYM hash
-             *     index): the index pointer occupies bytes 0-7 while
-             *     sym_domain stays at bytes 8-15.  attach_finalize
-             *     (ops/idxop.c) preserves _idx_pad (8-15) for RAY_SYM,
-             *     exactly as it does for RAY_STR's str_pool.  That guard is
-             *     the MANDATORY backstop — do NOT restore the _idx_pad
-             *     clearing for SYM or it nulls the domain pointer;
-             *   - HAS_LINK's link_target (8-15) is RAY_I32/RAY_I64 only;
-             *   - slices use both 0-7 and 8-15, but slice headers do not
-             *     store a domain — ray_sym_vec_domain follows
-             *     slice_parent, mirroring ray_data_fn's slice walk.
-             * The pointer is runtime-only state: serde strips aux, and
-             * col_save zeroes the SYM header aux slot on disk. */
-            struct { uint8_t _aux_sym_lo[8];     struct ray_sym_domain_s* sym_domain; };
-            /* RAY_ATTR_HAS_INDEX (vectors): ray_t* of type RAY_INDEX
-             * carrying the accelerator payload and the saved aux
-             * bytes.  _idx_pad (8-15) is NULL for numeric columns, but
-             * holds str_pool for RAY_STR and sym_domain for RAY_SYM
-             * (attach_finalize preserves it there).  See ops/idxop.h. */
-            struct { union ray_t* index;         union ray_t* _idx_pad; };
-            /* RAY_ATTR_HAS_LINK (vectors, RAY_I32/RAY_I64 only): bytes
-             * 8-15 hold an int64 sym ID naming the target table.
-             * link_lo[8] aliases bytes 0-7.  See ops/linkop.h. */
-            struct { uint8_t link_lo[8];         int64_t link_target; };
-            /* mmod 3 (string pools only): the shared mapping this block
-             * lives in.  Typed rather than reached by offset, so it moves
-             * with the union if the layout is ever reshuffled. */
-            struct { uint8_t _aux_map_lo[8];     struct ray_file_map_s* file_map; };
+            uint8_t  b16[16];
+            struct { int64_t stat_lo, stat_hi; };
+            struct { double  stat_flo, stat_fhi; };
             /* RAY_ERROR: the length of the error's own message, which is
              * stored NUL-terminated in data[] right after the header; 0 is
              * no message (the block then has no data).  Read it with
@@ -237,23 +212,49 @@ typedef union ray_t {
             struct { uint16_t err_msg_len;       uint8_t _err_aux[6];
                      union ray_t* err_trace; };
         };
-        /* Bytes 16-31: metadata + value */
-        /* Where this block's memory came from, and who ends it:
-         *   0  heap — the buddy allocator owns it
-         *   1  file-mmap — this block's own free munmaps the region, whose
-         *      size it derives from its type and length
-         *   2  borrowed — somebody else owns the memory and ends it on its
-         *      own schedule; free does nothing at all
-         *   3  file-mmap, shared — the region is described by a heap-side
-         *      ray_file_map_t held in aux[8..15] and ends when the last
-         *      block referencing it is freed.  A string column and its pool
-         *      live in one mapping, and a selection may keep the pool after
-         *      the column is gone, so the pool carries this and the column
-         *      merely holds a reference to it. */
-        uint8_t  mmod;
-        uint8_t  order;      /* block order (block size = 2^order) */
+        union {
+            struct { union ray_t* slice_parent; int64_t slice_offset; };
+            struct { void* op_a; uint64_t op_b; };
+            /* Range: start / step; Const: the element's bytes (gen.h) */
+            struct { int64_t enc_a, enc_b; };
+            /* Dict: the dictionary vector (vdict.h) */
+            struct { union ray_t* enc_dict; int64_t enc_dict_pad; };
+            /* Gather: the source vector and the positions (gather.h) */
+            struct { union ray_t* enc_src; union ray_t* enc_pos; };
+            /* RAY_SIDECAR: the attached index (RAY_INDEX or NULL) and the
+             * pinned decode of a Stored vector (NULL until ray_data
+             * publishes one; released with the sidecar). */
+            struct { union ray_t* sc_index; union ray_t* sc_decoded; };
+        };
+        /* RAY_SYM vectors: every non-slice SYM vec carries a non-NULL domain
+         * (src/table/domain.h); runtime-created vecs point at the immortal
+         * singleton wrapping the global intern table.  Slices do not store
+         * one — ray_sym_vec_domain follows slice_parent.
+         * RAY_STR: the string pool.  RAY_ATTR_HAS_LINK (I32/I64): the sym ID
+         * naming the target table (src/ops/linkop.h).  mmod 3 string pools:
+         * the shared mapping this block lives in. */
+        union {
+            void*                     ctx;
+            union ray_t*              str_pool;
+            struct ray_sym_domain_s*  sym_domain;
+            int64_t                   link_target;
+            struct ray_file_map_s*    file_map;
+        };
+        /* Vectors and tables: a refcounted RAY_SIDECAR, or NULL for none.
+         * Header copies share it (one retain); it is never changed while
+         * shared.  Read the index through ray_vec_index. */
+        union ray_t* side;
         int8_t   type;       /* negative=atom, positive=vector, 0=LIST */
         uint8_t  attrs;      /* attribute flags */
+        uint8_t  enc;        /* physical encoding; 0 = plain */
+        /* Where this block's memory came from, and who ends it (mmod):
+         *   0  heap — the buddy allocator owns it
+         *   1  file-mmap — this block's own free munmaps the region
+         *   2  borrowed — somebody else owns the memory; free does nothing
+         *   3  file-mmap, shared — region described by the ray_file_map_t in
+         *      ctx, ended when the last block referencing it is freed. */
+        uint8_t  order : 6;  /* block order (block size = 2^order) */
+        uint8_t  mmod  : 2;
         uint32_t rc;         /* reference count (0=free) */
         union {
             uint8_t  b8;     /* BOOL atom */
@@ -275,6 +276,19 @@ typedef union ray_t {
         union ray_t* fl_next;
     };
 } ray_t;
+
+/* Zero the runtime part of a header (bytes 0-47: statistics, operands, ctx,
+ * side) without touching type/attrs/enc/order/mmod/rc/len.  The equivalent of
+ * clearing the old 16-byte aux union on a hand-built or copied header. */
+#define ray_hdr_clear_ext(v) __builtin_memset((void*)(v), 0, 48)
+
+/* Header size: the payload of every block starts here. */
+#define RAY_HDR_SIZE 64
+/* Byte holding order:6 | mmod:2 (file-format readers inspect it raw). */
+#define RAY_HDR_ORDER_BYTE 51
+_Static_assert(sizeof(ray_t) == RAY_HDR_SIZE, "ray_t header must be 64 bytes");
+/* store/encfmt.h reads the enc byte of a file header as byte 50. */
+_Static_assert(offsetof(ray_t, enc) == 50, "ray_t enc must sit at header byte 50");
 
 /* Global null singleton — always valid, retain/release are no-ops (ARENA flag) */
 extern ray_t __ray_null;
@@ -356,7 +370,167 @@ void        ray_error_clear(void);
 
 /* ===== Accessor Macros ===== */
 
-#define RAY_ATTR_SLICE  0x10
+/* Physical encoding of a vector (header `enc`).  Encodings are invisible
+ * to the language: type, display, equality and serde are those of the
+ * plain vector.  ray_data() resolves any non-resident encoding.
+ * Encodings below RAY_VENC_NONRESIDENT keep the elements in the payload:
+ *   RAY_VENC_PLAIN    elements in the payload
+ *   RAY_VENC_CODES8   RAY_SYM: 1-byte codes over the vector's domain
+ *   RAY_VENC_CODES16  RAY_SYM: 2-byte codes
+ *   RAY_VENC_CODES32  RAY_SYM: 4-byte codes (an 8-byte SYM is PLAIN)
+ * At and above it the payload does not hold the elements:
+ *   RAY_VENC_VIEW     a window of slice_parent (opA) from slice_offset (opB);
+ *                     the low 2 bits repeat the parent's Codes width, so a
+ *                     View of a CODES16 SYM is RAY_VENC_VIEW|RAY_VENC_CODES16
+ *   RAY_VENC_STORED   a compressed column file read in place: opA is its
+ *                     refcounted handle (src/store/enccol.h), the payload is
+ *                     empty, len counts rows (a parted column: segments, as
+ *                     for any parted wrapper); the low 2 bits are a SYM's
+ *                     Codes width.  Readers that know the encoding scan it
+ *                     by range; ray_data decodes it whole once and pins the
+ *                     decode in the sidecar for the object's lifetime.  A
+ *                     write (ray_cow) yields a plain copy.
+ *   RAY_VENC_BITS     a RAY_BOOL vector stored one bit per row (src/vec/bits.h):
+ *                     the payload holds the bit words, then per-1024-row
+ *                     segment flags and popcounts; stat_lo counts the true
+ *                     rows.  Readers that know the encoding read it in place;
+ *                     ray_data decodes it to bytes once and pins the decode
+ *                     as for Stored.  A write (ray_cow) yields a plain copy.
+ *   RAY_VENC_RANGE    an integer vector start, start+step, ... (src/vec/gen.h):
+ *                     opA = start, opB = step (nonzero, any sign), no payload;
+ *                     U8/I16/I32/I64 and DATE/TIME/TIMESTAMP, never null.
+ *                     stat_lo / stat_hi hold min / max (the step's sign is
+ *                     the order; RAY_ATTR_SORTED stays a verified marker).
+ *   RAY_VENC_CONST    len copies of one value (src/vec/gen.h): opA (and opB
+ *                     for a GUID) holds the element's bytes, no payload; any
+ *                     fixed-width type but BOOL (whose constant is Bits),
+ *                     SYM at 8 bytes.  A null value is a null vector
+ *                     (RAY_ATTR_HAS_NULLS); stat_lo / stat_hi hold the value
+ *                     for the integer types.
+ *   RAY_VENC_PACKED   an integer vector stored as narrow unsigned lanes
+ *                     (src/vec/packed.h): row = base + lane, base in opB;
+ *                     the low 2 bits are the lane width (PACKED8 / 16 / 32),
+ *                     narrower than the type's; the all-ones lane is null.
+ *                     I16 / I32 / I64 and DATE / TIME / TIMESTAMP.  The
+ *                     payload holds the lanes; stat_lo / stat_hi bound the
+ *                     non-null rows (exact or conservative).
+ *   RAY_VENC_DICT     a low-cardinality vector as codes into a dictionary
+ *                     (src/vec/vdict.h): opA is the dictionary, a plain
+ *                     vector of the type holding the distinct non-null
+ *                     values strictly ascending (SYM: by string), shared by
+ *                     reference; the low 2 bits are the code width (DICT8 /
+ *                     16 / 32); the all-ones code is null.  F32 / F64, I16 /
+ *                     I32 / I64, the temporals and SYM (cells of the
+ *                     dictionary's domain, shared in ctx).  The
+ *                     payload holds the codes; code order is value order.
+ *   RAY_VENC_GATHER   the rows of a source vector at positions
+ *                     (src/vec/gather.h): opA is the source (any encoding
+ *                     but Gather), opB an I64 positions vector (plain,
+ *                     Range or Packed), one reference held on each, no
+ *                     payload; the source's type (numeric, temporal, SYM:
+ *                     cells of the source's domain, shared in ctx).
+ *                     Filtered tables, join sides and positional `at` /
+ *                     `take` results hand it out when the policy there
+ *                     holds; a Gather keeps its whole source alive.
+ *   RAY_VENC_DELTA    an integer vector whose neighbouring rows lie close
+ *                     (a sorted time column) as a frame of reference per
+ *                     128-row block (src/vec/delta.h): the payload holds a
+ *                     block directory (base, lane width 0-8 bytes, offset)
+ *                     then the lanes, row = base + lane, the all-ones lane
+ *                     null; opA = order flags (RAY_DELTA_ASC: rows ascend,
+ *                     nulls first), opB = the lane bytes; stat_lo / stat_hi
+ *                     the exact min / max.  I32 / I64 and DATE / TIME /
+ *                     TIMESTAMP.  Any row is two loads, no running sum.
+ *                     A block may carry a common step (the GCD of its
+ *                     offsets): row = base + lane * step.
+ *   RAY_VENC_DICTB    a Dict with sub-byte codes (src/vec/vdict.h): the
+ *                     low 2 bits are the code width in bits (DICTB1 / 2 / 4),
+ *                     codes packed little-endian within bytes; the null is
+ *                     the code equal to the dictionary's size, so a vector
+ *                     without nulls may spend every code on a value (2 / 4
+ *                     / 16 values, or 1 / 3 / 15 and the null).  Otherwise
+ *                     as Dict: opA the dictionary, SYM cells of its domain.
+ *   RAY_VENC_RUNS     a vector of runs of equal rows (src/vec/runs.h): the
+ *                     payload holds the runs' exclusive end rows (int64,
+ *                     ascending) then their values (the type's elements,
+ *                     a SYM's 8-byte cells of the vector's domain in ctx);
+ *                     opA = the number of runs; row i is a binary search
+ *                     over the ends.  Integers, temporals, floats and SYM.
+ * Packed, Dict, Dict sub-byte, Runs and Delta (integer types) may carry the
+ * exact sum of their non-null rows (src/vec/esum.h), so sum and avg answer
+ * from the header.
+ * Stored, Bits, Range, Const, Packed, Dict, Gather and Delta are the decoding
+ * encodings (RAY_VENC_DECODES): ray_data hands out a decode pinned in the sidecar,
+ * never the payload.  Range and Const (RAY_VENC_GEN) compute their rows from
+ * the header; with Packed, Dict, Gather and Delta (RAY_VENC_FILL) a reader that
+ * knows them generates the rows it reads (src/vec/fill.h) or uses the
+ * closed forms. */
+#define RAY_VENC_PLAIN        0x00
+#define RAY_VENC_CODES8       0x01
+#define RAY_VENC_CODES16      0x02
+#define RAY_VENC_CODES32      0x03
+#define RAY_VENC_NONRESIDENT  0x40
+#define RAY_VENC_VIEW         0x40
+#define RAY_VENC_STORED       0x44
+#define RAY_VENC_BITS         0x48
+#define RAY_VENC_RANGE        0x4C
+#define RAY_VENC_CONST        0x50
+#define RAY_VENC_PACKED       0x54   /* | lane width code: 8-bit lanes */
+#define RAY_VENC_PACKED8      0x54
+#define RAY_VENC_PACKED16     0x55
+#define RAY_VENC_PACKED32     0x56
+#define RAY_VENC_DICT         0x58   /* | code width code: 8-bit codes */
+#define RAY_VENC_DICT8        0x58
+#define RAY_VENC_DICT16       0x59
+#define RAY_VENC_DICT32       0x5A
+/* Dict sub-byte sits next to Dict (0x58-0x5F): one mask names both */
+#define RAY_VENC_DICTB        0x5C   /* | code width code: 1-bit codes */
+#define RAY_VENC_DICTB1       0x5C
+#define RAY_VENC_DICTB2       0x5D
+#define RAY_VENC_DICTB4       0x5E
+#define RAY_VENC_DELTA        0x60
+#define RAY_VENC_GATHER       0x64
+#define RAY_VENC_RUNS         0x68
+#define RAY_VENC_KIND(e)  ((uint8_t)((e) & 0xFCu))   /* encoding without the Codes / lane width */
+#define RAY_VENC_DECODES(e) (RAY_VENC_KIND(e) > RAY_VENC_VIEW)   /* Stored, Bits, Range, Const, Packed, Dict, Gather, Delta, Dict sub-byte, Runs */
+/* Range or Const: rows computed from the header */
+#define RAY_VENC_GEN(e)   ((uint8_t)(RAY_VENC_KIND(e) - RAY_VENC_RANGE) <= (uint8_t)(RAY_VENC_CONST - RAY_VENC_RANGE))
+#define ray_is_view(v)    (RAY_VENC_KIND((v)->enc) == RAY_VENC_VIEW)
+#define ray_is_stored(v)  (RAY_VENC_KIND((v)->enc) == RAY_VENC_STORED)
+#define ray_is_bits(v)    ((v)->enc == RAY_VENC_BITS)
+#define ray_is_range(v)   ((v)->enc == RAY_VENC_RANGE)
+#define ray_is_const(v)   ((v)->enc == RAY_VENC_CONST)
+#define ray_is_gen(v)     RAY_VENC_GEN((v)->enc)
+/* Range, Const, Packed, Dict, Gather, Delta, Dict sub-byte or Runs: rows generated for the reader (src/vec/fill.h) */
+#define RAY_VENC_FILL(e)  ((uint8_t)(RAY_VENC_KIND(e) - RAY_VENC_RANGE) <= (uint8_t)(RAY_VENC_RUNS - RAY_VENC_RANGE))
+#define ray_is_packed(v)  (RAY_VENC_KIND((v)->enc) == RAY_VENC_PACKED)
+#define ray_is_vdict(v)   (RAY_VENC_KIND((v)->enc) == RAY_VENC_DICT)
+#define ray_is_gather(v)  ((v)->enc == RAY_VENC_GATHER)
+#define ray_is_delta(v)   ((v)->enc == RAY_VENC_DELTA)
+#define ray_is_vdictb(v)  (RAY_VENC_KIND((v)->enc) == RAY_VENC_DICTB)
+#define ray_is_runs(v)    ((v)->enc == RAY_VENC_RUNS)
+/* Dict or Dict sub-byte: codes into the dictionary in opA (enc_dict) */
+#define ray_is_dict_any(v) (((v)->enc & 0xF8u) == RAY_VENC_DICT)
+/* Packed or Dict: narrow lanes / codes in the payload, enc low 2 bits the width */
+#define ray_is_lanes(v)   ((uint8_t)(RAY_VENC_KIND((v)->enc) - RAY_VENC_PACKED) <= (uint8_t)(RAY_VENC_DICT - RAY_VENC_PACKED))
+#define ray_is_fill(v)    RAY_VENC_FILL((v)->enc)
+
+/* Sidecar (`side`, header bytes 40-47): runtime state hung off a vector or
+ * table, in a header-only refcounted block of type RAY_SIDECAR:
+ *   sc_index    (opA)  the accelerator index (RAY_INDEX), or NULL
+ *   sc_decoded  (opB)  a decoding vector's (RAY_VENC_DECODES) pinned whole decode
+ *                      (ray_data's), published once by CAS; NULL until then
+ *                      and for every other encoding; released with the
+ *                      sidecar
+ *   b16                reserved (exact null / distinct counts)
+ * NULL `side` is no sidecar.  A header copy shares the sidecar by taking a
+ * reference; a shared sidecar is never changed (attaching builds a new one),
+ * and a mutation of the vector drops its reference.  Views carry none.
+ * Attach / detach: ray_vec_index_set / ray_vec_side_drop (mem/heap.h). */
+static inline ray_t* ray_vec_index(const ray_t* v) {
+    const ray_t* s = v->side;
+    return s ? s->sc_index : NULL;
+}
 
 #define ray_type(v)       ((v)->type)
 #define ray_is_atom(v)    ((v)->type < 0 || (v)->type >= RAY_LAMBDA)
@@ -370,16 +544,18 @@ static inline bool ray_is_vector_type(int8_t type) {
  * Only concrete vector types and LIST have non-zero entries. */
 extern const uint8_t ray_type_sizes[256];
 
-/* Out-of-line slice deref: keeps the hot path of ray_data_fn (a single
- * load + return) trivially inlinable while the rare slice arm lives in
- * one TU (vec.c) — avoids N inline instantiations of the slice branch
- * across every translation unit that includes this header. */
-void* ray_data_slice_path(ray_t* v);   /* borrowed: v's payload, through its parent */
+/* Out-of-line encoded deref: keeps the hot path of ray_data_fn (a single
+ * load + return) trivially inlinable while the rare non-resident arm lives in
+ * one TU (vec.c).  A View resolves to its parent's payload; a decoding
+ * vector to its pinned decode (decoded on first use; NULL when that decode fails:
+ * oom, cancel or the floating-point environment, the message left in
+ * ray_error_msg).  Borrowed: valid while v lives. */
+void* ray_data_slice_path(ray_t* v);
 
 /* Borrowed: v's payload (a slice's through its parent), valid while v
  * lives and is not grown. */
 static inline void* ray_data_fn(ray_t* v) {
-    if (__builtin_expect(!!(v->attrs & RAY_ATTR_SLICE), 0))
+    if (__builtin_expect(!!(v->enc & RAY_VENC_NONRESIDENT), 0))
         return ray_data_slice_path(v);
     return (void*)v->data;
 }
@@ -398,7 +574,7 @@ struct ray_sym_domain_s* ray_sym_runtime_domain(void);
  * producer that builds SYM headers by hand); uniform non-NULL guarantee
  * for consumers.  Borrowed: the vector's own reference, valid while v lives. */
 static inline struct ray_sym_domain_s* ray_sym_vec_domain(ray_t* v) {
-    if (v->attrs & RAY_ATTR_SLICE) v = v->slice_parent;
+    if (ray_is_view(v)) v = v->slice_parent;
     struct ray_sym_domain_s* d = v->sym_domain;
     return d ? d : ray_sym_runtime_domain();
 }
@@ -681,7 +857,7 @@ ray_t* ray_typed_null(int8_t type);
  *   DATE/TIME/TS      width-correct NULL_*      width-correct NULL_*
  *   F32/F64           NaN                       NaN
  *   GUID              16 all-zero bytes         16 all-zero bytes
- *   BOOL/U8           ray_typed_null aux bit    non-nullable
+ *   BOOL/U8           ray_typed_null b16 bit    non-nullable
  *   SYM/STR           canonical empty value     canonical empty value
  *
  * Empty SYM/STR values are their canonical in-band nulls.  A requested typed
@@ -698,7 +874,7 @@ ray_t* ray_typed_null(int8_t type);
 
 /* Atom null check.  RAY_NULL_OBJ is the untyped null singleton.
  * Sentinel-backed atoms use payload comparison.  BOOL/U8 typed-null atoms
- * use the aux[0]&1 bit written by ray_typed_null.  SYM/STR use their
+ * use the b16[0]&1 bit written by ray_typed_null.  SYM/STR use their
  * canonical in-band empty values (sym 0 / "") as null. */
 static inline bool ray_atom_is_null_fn(const union ray_t* x) {
     if (RAY_IS_NULL(x)) return true;
@@ -733,7 +909,7 @@ static inline bool ray_atom_is_null_fn(const union ray_t* x) {
             for (int i = 0; i < 16; i++) if (b[i]) return false;
             return true;
         }
-        default:            return (x->aux[0] & 1) != 0;
+        default:            return (x->b16[0] & 1) != 0;
     }
 }
 #define RAY_ATOM_IS_NULL(x) ray_atom_is_null_fn(x)
@@ -742,13 +918,29 @@ static inline bool ray_atom_is_null_fn(const union ray_t* x) {
 
 ray_t* ray_vec_new(int8_t type, int64_t capacity);   /* owned, length 0, or owned error */
 
-/* RAY_SYM index width — encoded in the lower 2 bits of the vector's
- * `attrs` byte.  Pick the smallest width that fits the destination
- * symbol-table size; W64 is the safe default when growing globally. */
+/* RAY_SYM index width code — carried by the vector's encoding (`enc`):
+ * W8/W16/W32 are RAY_VENC_CODES8/16/32, W64 is RAY_VENC_PLAIN.  Pick the
+ * smallest width that fits the destination symbol-table size; W64 is the
+ * safe default when growing globally. */
 #define RAY_SYM_W8    0  /* uint8_t  indices, ≤255 entries */
 #define RAY_SYM_W16   1  /* uint16_t indices, ≤65,535 */
 #define RAY_SYM_W32   2  /* uint32_t indices, ≤4,294,967,295 */
 #define RAY_SYM_W64   3  /* int64_t  indices, unbounded */
+
+/* Width code of a RAY_SYM vector: the single source of truth.  The low 2
+ * bits of enc carry it for plain and View vectors alike (a View repeats its
+ * parent's), so this is one load and no branch.  PLAIN maps to W64, CODESn
+ * to n-1.  Defined for any vector; only a SYM consumer interprets it. */
+static inline uint8_t ray_sym_w(const ray_t* v) {
+    /* a Dict SYM (byte or sub-byte codes, 0x58-0x5F) decodes to 8-byte ids
+     * whatever its code width; Gather 0x64, Delta 0x60 and Runs 0x68 read W64 */
+    return (uint8_t)(((v->enc - 1u) & 3u) | ((v->enc & 0xF8u) == RAY_VENC_DICT ? 3u : 0u));
+}
+
+/* Set the width code of a non-view RAY_SYM vector (W64 -> PLAIN). */
+static inline void ray_sym_set_w(ray_t* v, uint8_t w) {
+    v->enc = (uint8_t)((w + 1u) & 3u);
+}
 
 ray_t* ray_sym_vec_new(uint8_t sym_width, int64_t capacity);  /* RAY_SYM with adaptive width; owned */
 

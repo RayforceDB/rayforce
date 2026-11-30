@@ -1,0 +1,22 @@
+;; runs_sweep.rfl — every consumer of the Dict sweep (dict.rfl) over Runs
+;; (vec/runs.h): f on the plain vector and on its Runs copy give the same
+;; answer.  Clustered vectors (a sorted copy: few runs) and scattered ones
+;; (a run a row) of each type Runs holds, with nulls, at edge lengths.
+(set P (fn [v] (.sys.encode v 'plain)))
+(set same (fn [a0 b0] (let a (first (list a0))) (let b (first (list b0))) (if (and (== (type a) (type b)) (== (format "%" a) (format "%" b))) true (do (println "plain" a "enc" b) false))))
+(set ev (fn [f x] (try (first (list (f x))) (fn [e] (format "error %" (at e 'code))))))
+(set I (fn [n] (P (til n))))
+(set nul (fn [p] (P (at p (+ (I (count p)) (* (count p) (as 'I64 (== (% (I (count p)) 7) 3))))))))
+(set ints (fn [n k] (nul (- (% (* (I n) 7919) k) (div k 3)))))
+(set mk (fn [ty n k] (let v (ints n k)) (if (== ty 'SYM) (P (as 'SYM (map (fn [x] (if (nil? x) "" (format "s%" (+ x 1000)))) v))) (if (== ty 'F64) (P (* 0.25 (as 'F64 v))) (if (== ty 'F32) (P (as 'F32 (* 0.5 (as 'F64 v)))) (P (as ty v)))))))
+(set exkey (fn [ex] (if (in ex (take (distinct ex) 2)) ex (at ex 0))))
+(set E (fn [v] (.sys.encode v 'runs)))
+(set chk (fn [f p] (same (ev f p) (ev f (E p)))))
+(set ops (list (fn [x] x) count first last (fn [x] (at x 0)) (fn [x] (at x [0 2 1 5000])) sum avg min max asc desc iasc idesc reverse distinct group (fn [x] (take x 5)) (fn [x] (take x -5)) (fn [x] (take x 4000)) (fn [x] (drop x 3)) (fn [x] (== x (at x 1))) (fn [x] (!= x (at x 1))) (fn [x] (< x (at x 1))) (fn [x] (<= x (at x 1))) (fn [x] (> (at x 1) x)) (fn [x] (>= x (at x 0))) (fn [x] (== x (at x 3))) (fn [x] (in x (take (distinct x) 3))) nil? (fn [x] (where (nil? x))) (fn [x] (concat x x)) (fn [x] (select {c: (count v) s: (sum v) from: (table [k v] (list x (I (count x)))) by: k})) (fn [x] (select {k: k from: (table [k v] (list x (I (count x)))) where: (> v 7)})) (fn [x] (select {m: (min k) n: (max k) f: (first k) l: (last k) from: (table [k] (list x))})) (fn [x] (xasc (table [k v] (list x (I (count x)))) 'k)) (fn [x] (xdesc (table [k v] (list x (I (count x)))) 'k)) (fn [x] (de (ser x))) (fn [x] (* x 2)) (fn [x] (+ x 1)) (fn [x] (- 1 x)) neg abs (fn [x] (+ x x)) (fn [x] (- x (reverse x))) (fn [x] (exkey x)) (fn [x] (select {y: (* k 3) z: (- k k) from: (table [k] (list x))})) (fn [x] (select {y: (if (> k (at x 1)) k (at x 0)) from: (table [k] (list x))})) (fn [x] (if (nil? x) (at x 0) x)) (fn [x] (if (> x (at x 1)) x (at x 2))) (fn [x] (select {s: (sum v) w: (wavg v v) mx: (max v) d: (dev v) from: (table [g v] (list (.attr.set 'grouped (P (% (I (count x)) 5))) x)) where: (in g [1 2 3]) by: g})) (fn [x] (select {s: (sum v) n: (count v) from: (table [g v] (list (.attr.set 'grouped x) (as 'F64 (I (count x))))) by: g})) (fn [x] (select {s: (sum v) from: (table [g v] (list (.attr.set 'parted (asc x)) (as 'F64 (I (count x))))) by: g})) (fn [x] (asof-join ['k 't] (table [k t a] (list (take x 50) (I 50) (I 50))) (table [k t b] (list x (I (count x)) (I (count x))))))))
+(set types ['F64 'F32 'I16 'I32 'I64 'DATE 'TIME 'TIMESTAMP 'SYM])
+(set run (fn [n k srt] (all (map (fn [ty] (do (let p0 (mk ty n k)) (let p (if srt (P (asc p0)) p0)) (all (map (fn [f] (chk f p)) ops)))) types))))
+(run 3000 13 true) -- true
+(run 1025 13 true) -- true
+(run 1024 200 false) -- true
+(run 2 13 true) -- true
+(run 1 13 false) -- true

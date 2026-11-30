@@ -616,7 +616,7 @@ static bool compare_dir(stress_ctx_t* c, const char* dir,
     const int64_t* qd = (const int64_t*)ray_data(qty);
     for (int64_t i = 0; i < shadow->len; i++) {
         const stress_row_t* ex = &shadow->rows[i];
-        int64_t disk_id = ray_read_sym(td, i, RAY_SYM, tick->attrs);
+        int64_t disk_id = ray_read_sym(td, i, RAY_SYM, ray_sym_w(tick));
         int64_t want_id = ray_sym_vec_lookup(tick, ex->ticker, strlen(ex->ticker));
         if (disk_id != want_id) {
             ray_t* s = ray_sym_vec_cell(tick, i); /* borrowed; may be NULL */
@@ -665,6 +665,7 @@ bool stress_check_invariants(stress_ctx_t* c) {
                      ok);
         return false;
     }
+    cnt &= (int64_t)0xFFFFFFFF;   /* the count; the high 32 bits: the ordered prefix */
     if (magic != 0x4C525453u) { /* "STRL" */
         stress_dump_failure(c, "invariant: symfile bad magic 0x%x", magic);
         return false;

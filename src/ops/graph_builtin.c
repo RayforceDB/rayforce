@@ -124,7 +124,7 @@ static ray_t* widen_to_i64(ray_t* col) {
             break;
         case RAY_SYM:
             for (int64_t i = 0; i < n; i++)
-                dst[i] = read_col_i64(src, i, RAY_SYM, col->attrs);
+                dst[i] = read_col_i64(src, i, RAY_SYM, ray_sym_w(col));
             break;
         default:
             ray_release(out);

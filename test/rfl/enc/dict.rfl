@@ -1,0 +1,71 @@
+;; dict.rfl — the Dict encoding: a low-cardinality vector as 8 / 16 / 32-bit
+;; codes into a sorted dictionary shared by reference (vec/vdict.h).
+;;
+;; Every consumer answers what it answers on the plain vector: `chk` runs f
+;; on the plain vector and on its Dict copy and compares the answers (type,
+;; values, nulls).  The vectors: each type a Dict holds, 8-bit codes (13
+;; values) and 16-bit codes (1500 values), a null every 7 rows, at the edge
+;; lengths 1, 2, 1023, 1024, 1025 and 3000.
+(set P (fn [v] (.sys.encode v 'plain)))
+(set D (fn [v] (.sys.encode v 'dict)))
+(set same (fn [a0 b0] (let a (first (list a0))) (let b (first (list b0))) (if (and (== (type a) (type b)) (== (format "%" a) (format "%" b))) true (do (println "plain" a "dict" b) false))))
+(set ev (fn [f x] (try (first (list (f x))) (fn [e] (format "error %" (at e 'code))))))
+(set chk (fn [f p] (same (ev f p) (ev f (D p)))))
+(set I (fn [n] (P (til n))))
+(set nul (fn [p] (P (at p (+ (I (count p)) (* (count p) (as 'I64 (== (% (I (count p)) 7) 3))))))))
+;; a vector of n rows over k distinct integers (a multiplicative walk), nulls
+(set ints (fn [n k] (nul (- (% (* (I n) 7919) k) (div k 3)))))
+(set mk (fn [ty n k] (let v (ints n k)) (if (== ty 'SYM) (P (as 'SYM (map (fn [x] (if (nil? x) "" (format "s%" (+ x 1000)))) v))) (if (== ty 'F64) (P (* 0.25 (as 'F64 v))) (if (== ty 'F32) (P (as 'F32 (* 0.5 (as 'F64 v)))) (P (as ty v)))))))
+
+;; encodings and sizes: codes plus a shared dictionary
+(.sys.enc (D (mk 'F64 3000 13))) -- 'dict
+(.sys.enc (D (mk 'SYM 3000 13))) -- 'dict
+(.sys.enc (D (mk 'I16 3000 13))) -- 'dict
+(.mem.objsize (D (P (take [1.5 2.5] 3000)))) -- (+ (+ 64 3000) (+ 64 16))
+(.mem.objsize (D (mk 'F64 3000 1500))) -- (+ (+ 64 6000) (+ 64 (* 8 1500)))
+;; a type or a vector the encoding cannot hold
+(.sys.encode (I 10) 'dict) -- (I 10)
+(.sys.encode [true false] 'dict) !- type
+(.sys.enc (.sys.encode ["a" "b"] 'dict)) -- 'dict
+(.sys.encode (mk 'I16 3000 1500) 'dict) !- type
+(.sys.encode [0.0 -0.0 1.0] 'dict) !- type
+(.sys.enc (.sys.encode (P [0.0 1.0 0.0]) 'dict)) -- 'dict
+
+(set ops (list (fn [x] x) count first last (fn [x] (at x 0)) (fn [x] (at x [0 2 1 5000])) sum avg min max asc desc iasc idesc reverse distinct group (fn [x] (take x 5)) (fn [x] (take x -5)) (fn [x] (take x 4000)) (fn [x] (drop x 3)) (fn [x] (== x (at x 1))) (fn [x] (!= x (at x 1))) (fn [x] (< x (at x 1))) (fn [x] (<= x (at x 1))) (fn [x] (> (at x 1) x)) (fn [x] (>= x (at x 0))) (fn [x] (== x (at x 3))) (fn [x] (in x (take (distinct x) 3))) nil? (fn [x] (where (nil? x))) (fn [x] (concat x x)) (fn [x] (select {c: (count v) s: (sum v) from: (table [k v] (list x (I (count x)))) by: k})) (fn [x] (select {k: k from: (table [k v] (list x (I (count x)))) where: (> v 7)})) (fn [x] (select {m: (min k) n: (max k) f: (first k) l: (last k) from: (table [k] (list x))})) (fn [x] (xasc (table [k v] (list x (I (count x)))) 'k)) (fn [x] (xdesc (table [k v] (list x (I (count x)))) 'k)) (fn [x] (de (ser x))) (fn [x] (* x 2)) (fn [x] (+ x 1)) (fn [x] (- 1 x)) neg abs (fn [x] (+ x x)) (fn [x] (- x (reverse x))) (fn [x] (exkey x)) (fn [x] (select {y: (* k 3) z: (- k k) from: (table [k] (list x))})) (fn [x] (select {y: (if (> k (at x 1)) k (at x 0)) from: (table [k] (list x))})) (fn [x] (if (nil? x) (at x 0) x)) (fn [x] (if (> x (at x 1)) x (at x 2))) (fn [x] (select {s: (sum v) w: (wavg v v) mx: (max v) d: (dev v) from: (table [g v] (list (.attr.set 'grouped (P (% (I (count x)) 5))) x)) where: (in g [1 2 3]) by: g})) (fn [x] (select {s: (sum v) n: (count v) from: (table [g v] (list (.attr.set 'grouped x) (as 'F64 (I (count x))))) by: g})) (fn [x] (select {s: (sum v) from: (table [g v] (list (.attr.set 'parted (asc x)) (as 'F64 (I (count x))))) by: g})) (fn [x] (asof-join ['k 't] (table [k t a] (list (take x 50) (I 50) (I 50))) (table [k t b] (list x (I (count x)) (I (count x))))))))
+(set exkey (fn [ex] (if (in ex (take (distinct ex) 2)) ex (at ex 0))))
+(set types ['F64 'F32 'I16 'I32 'I64 'DATE 'TIME 'TIMESTAMP 'SYM])
+;; (an I16 holds no 16-bit codes: its 1500-value vectors are left out)
+(set run (fn [n k] (all (map (fn [ty] (if (and (== ty 'I16) (> k 255)) true (do (let p (mk ty n k)) (all (map (fn [f] (chk f p)) ops))))) types))))
+(run 3000 13) -- true
+(run 1025 13) -- true
+(run 1024 200) -- true
+(run 1023 1500) -- true
+(run 2 13) -- true
+(run 1 13) -- true
+;; within (the types it takes)
+(all (map (fn [ty] (let p (mk ty 3000 1500)) (chk (fn [x] (within x (as ty (list (at x 1) (at x 2))))) p)) ['F64 'I32 'I64 'DATE 'TIME])) -- true
+
+;; every row null, one value, a NaN null among floats
+(chk asc (P (as 'F64 (take [0Nf] 100)))) -- true
+(chk sum (P (take [0Nf 2.5] 101))) -- true
+(chk (fn [x] (< x 2.0)) (P (take [0Nf 2.5 1.5] 101))) -- true
+(chk distinct (P (take [0Nf 2.5 1.5] 101))) -- true
+
+;; float sums: the plain kernel's association, bit for bit, serial and
+;; parallel (2100000 rows pass the parallel threshold)
+(set fs (fn [n] (P (+ 1e16 (* 0.1 (as 'F64 (% (* (I n) 7919) 997)))))))
+(chk sum (fs 70000)) -- true
+(== (sum (fs 2100000)) (sum (D (fs 2100000)))) -- true
+(== (avg (fs 2100000)) (avg (D (fs 2100000)))) -- true
+(== (sum (P (as 'F32 (fs 70000)))) (sum (D (P (as 'F32 (fs 70000)))))) -- true
+
+;; the dictionary is shared: shape ops keep the codes over it
+(.sys.enc (asc (D (mk 'F64 3000 13)))) -- 'dict
+(.sys.enc (reverse (D (mk 'SYM 3000 13)))) -- 'dict
+(.sys.enc (at (D (mk 'I32 3000 13)) [5 1 2])) -- 'dict
+(.sys.enc (take (D (mk 'I32 3000 13)) 5)) -- 'dict
+(.sys.enc (distinct (D (mk 'I32 3000 13)))) -- 'dict
+(.sys.enc (at (xasc (table [k v] (list (D (mk 'F64 3000 13)) (I 3000))) 'v) 'k)) -- 'dict
+(.sys.enc (< (D (mk 'F64 3000 13)) 1.0)) -- 'bits
+;; a write is a plain copy
+(.sys.enc (concat (D (mk 'I32 30 13)) (P (as 'I32 [1 2])))) -- 'plain

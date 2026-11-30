@@ -1,0 +1,83 @@
+;; delta_decodes.rfl — which consumers read a Delta in place.
+;;
+;; `.sys.decodes` counts the decodes ray_data makes per decoding encoding
+;; (a decode pinned on the vector for its lifetime).  `decall` runs f on
+;; fresh Deltas of three 3000-row columns (an ascending I64 time column, an
+;; I32 column scattered with a null every 7 rows, an ascending TIMESTAMP),
+;; and of windows over them, and answers how many Delta decodes the calls
+;; made: the consumers that read the rows by morsel, by range or by block
+;; make none, and the whole-vector kernels (sorts, hashes, scans) read a
+;; plain copy made for the call.
+(set K (fn [] (at (.sys.decodes) 'delta)))
+(set P (fn [v] (.sys.encode v 'plain)))
+(set I (fn [n] (P (til n))))
+(set nul (fn [p] (P (at p (+ (I (count p)) (* (count p) (as 'I64 (== (% (I (count p)) 7) 3))))))))
+(set a64 (P (+ 1000000 (* 3 (I 3000)))))
+(set i32 (nul (P (as 'I32 (- (% (* (I 3000) 7919) 1500) 700)))))
+(set ts (P (as 'TIMESTAMP (+ 1700000000000000000 (* 977 (I 3000))))))
+(set dec (fn [p f] (let r (.sys.encode p 'delta)) (let w (take (drop r 77) 2500)) (let c0 (K)) (let x (ser (f r))) (let y (ser (f w))) (- (K) c0)))
+(set decall (fn [f] (+ (+ (dec a64 f) (dec i32 f)) (dec ts f))))
+(set decnum (fn [f] (+ (dec a64 f) (dec i32 f))))
+(key (.sys.decodes)) -- ['stored 'bits 'range 'const 'packed 'dict 'gather 'delta 'runs]
+
+;; reductions: the stats, the blocks, the rows a morsel at a time
+(decnum sum) -- 0
+(decnum avg) -- 0
+(decall min) -- 0
+(decall max) -- 0
+(decall count) -- 0
+(decall first) -- 0
+(decall last) -- 0
+(decnum med) -- 0
+(decnum dev) -- 0
+(decnum (fn [r] (wavg r r))) -- 0
+;; element access and shape ops: two loads a row, windows over the blocks
+(decall (fn [r] (at r 1500))) -- 0
+(decall (fn [r] (at r [3 1 2499 2400]))) -- 0
+(decall (fn [r] (take r 100))) -- 0
+(decall (fn [r] (take r 5000))) -- 0
+(decall (fn [r] (drop r 100))) -- 0
+(decall reverse) -- 0
+;; comparisons: Bits from the blocks, searches when ascending
+(decall (fn [r] (== r (at r 5)))) -- 0
+(decall (fn [r] (> r (at r 5)))) -- 0
+(decall (fn [r] (in r (take r 3)))) -- 0
+(decall nil?) -- 0
+(decnum (fn [r] (within r (take r 2)))) -- 0
+(decnum (fn [r] (+ r 1))) -- 0
+(decnum (fn [r] (* r r))) -- 0
+(decnum (fn [r] (xbar r 7))) -- 0
+(decnum (fn [r] (div r 7))) -- 0
+(decnum (fn [r] (as 'F64 r))) -- 0
+(dec a64 (fn [r] (bin (P (take r 10)) r))) -- 0
+(dec a64 (fn [r] (bin r (P (take r 10))))) -- 0
+(dec a64 (fn [r] (find r (P (take r 10))))) -- 0
+;; sorts: closed forms when ascending, a plain copy of the keys otherwise;
+;; distinct / group / scans
+(decall asc) -- 0
+(decall desc) -- 0
+(decall iasc) -- 0
+(decall rank) -- 0
+(decall distinct) -- 0
+(decall group) -- 0
+(decnum sums) -- 0
+(decnum deltas) -- 0
+(decall differ) -- 0
+(decall fills) -- 0
+;; tables of Deltas: group keys and aggregate inputs by morsel, filters,
+;; joins on Delta keys, sorts by Delta keys, asof on a Delta time
+(set T (fn [r] (table [k v] (list r (I (count r))))))
+(decall (fn [r] (select {c: (count v) s: (sum v) by: k from: (T r)}))) -- 0
+(decnum (fn [r] (select {s: (sum k) from: (T r) where: (> v 10)}))) -- 0
+(decall (fn [r] (select {k: k from: (T r) where: (> v 10)}))) -- 0
+(decall (fn [r] (select {v: v from: (T r) where: (> k (at r 100))}))) -- 0
+(decall (fn [r] (select {c: (count v) by: {m: (xbar k 100)} from: (T r)}))) -- 0
+(decall (fn [r] (xasc (T r) 'k))) -- 0
+(decall (fn [r] (xasc (T r) ['v 'k]))) -- 0
+(decall (fn [r] (inner-join ['k] (T r) (table [k b] (list (take (distinct r) 7) (I 7)))))) -- 0
+(decall (fn [r] (left-join ['k] (T r) (table [k b] (list (take (distinct r) 7) (I 7)))))) -- 0
+(dec a64 (fn [r] (asof-join ['k] (table [k b] (list (P (take r 7)) (I 7))) (T r)))) -- 0
+;; display and serialization generate the rows
+(decall (fn [r] (format "%" r))) -- 0
+(decall (fn [r] (de (ser r)))) -- 0
+(decall (fn [r] (count (distinct r)))) -- 0

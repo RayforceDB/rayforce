@@ -27,6 +27,9 @@
 #include "mem/heap.h"
 #include "table/sym.h"
 #include "ops/idxop.h"
+#include "vec/bits.h"
+#include "vec/fill.h"
+#include "core/block.h"     /* ray_block_size — a mapped encoded column's payload */
 #include <string.h>
 
 /* --------------------------------------------------------------------------
@@ -41,15 +44,19 @@ void ray_morsel_init(ray_morsel_t* m, ray_t* vec) {
     m->vec = vec;
     m->offset = 0;
     m->len = ray_len(vec);
-    m->elem_size = ray_sym_elem_size(vec->type, vec->attrs);
+    m->elem_size = ray_sym_elem_size(vec->type, ray_sym_w(vec));
     m->morsel_len = 0;
     m->morsel_ptr = NULL;
     m->null_bits = NULL;
 
     /* One-time hint for mmap'd vectors */
     if (vec->mmod == 1) {
-        /* generation-2 scans hint through ray_col_src_advise (store/colrange.c) */
-        ray_vm_advise_seq(ray_data(vec), (size_t)m->len * m->elem_size);
+        /* generation-2 scans hint through ray_col_src_advise (store/colrange.c);
+         * an encoded column hints its payload (never ray_data: a decode) */
+        if (RAY_UNLIKELY(vec->enc & RAY_VENC_NONRESIDENT))
+            ray_vm_advise_seq(vec->data, ray_block_size(vec) - RAY_HDR_SIZE);
+        else
+            ray_vm_advise_seq(ray_data(vec), (size_t)m->len * m->elem_size);
     }
 }
 
@@ -68,6 +75,34 @@ bool ray_morsel_next(ray_morsel_t* m) {
 
     int64_t remaining = m->len - m->offset;
     m->morsel_len = remaining < RAY_MORSEL_ELEMS ? remaining : RAY_MORSEL_ELEMS;
+    if (RAY_UNLIKELY(ray_is_bits(m->vec))) {
+        /* decode on entry: this morsel's rows, from the words */
+        ray_bits_decode_range(m->vec, m->offset, m->morsel_len, m->bits_buf);
+        m->morsel_ptr = m->bits_buf;
+        m->null_bits = NULL;                       /* BOOL has no nulls */
+        return true;
+    }
+    if (RAY_UNLIKELY(ray_is_fill(m->vec)) && m->elem_size <= 8) {
+        /* Range / Const: this morsel's rows generated from the header;
+         * Packed: decoded from its lanes */
+        ray_fill_rows(m->vec, m->offset, m->morsel_len, m->bits_buf);
+        m->morsel_ptr = m->bits_buf;
+        m->null_bits = NULL;
+        if (m->vec->attrs & RAY_ATTR_HAS_NULLS) {  /* a null Const: every row; Packed: null lanes */
+            int64_t bit0 = m->offset & 7, nbytes = (bit0 + m->morsel_len + 7) / 8;
+            memset(m->null_bits_buf, 0, (size_t)nbytes);
+            bool pk = ray_is_lanes(m->vec);       /* Packed / Dict: the null lanes */
+            bool rw = !pk && !ray_is_gen(m->vec); /* Gather / Delta: each row's own null */
+            for (int64_t k = 0; k < m->morsel_len; k++) {
+                if (pk && !ray_packed_is_null(m->vec, m->offset + k)) continue;
+                if (rw && !ray_fill_is_null(m->vec, m->offset + k)) continue;
+                int64_t b = bit0 + k;
+                m->null_bits_buf[b >> 3] |= (uint8_t)(1u << (b & 7));
+            }
+            m->null_bits = m->null_bits_buf;
+        }
+        return true;
+    }
     m->morsel_ptr = (uint8_t*)ray_data(m->vec) + (size_t)m->offset * m->elem_size;
 
     /* Null bitmap: synthesized per-morsel from sentinel reads.
@@ -121,7 +156,7 @@ void ray_morsel_init_range(ray_morsel_t* m, ray_t* vec, int64_t start, int64_t e
     m->vec = vec;
     m->offset = start;
     m->len = end;
-    m->elem_size = ray_sym_elem_size(vec->type, vec->attrs);
+    m->elem_size = ray_sym_elem_size(vec->type, ray_sym_w(vec));
     m->morsel_len = 0;
     m->morsel_ptr = NULL;
     m->null_bits = NULL;

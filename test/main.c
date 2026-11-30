@@ -174,6 +174,9 @@ extern const test_entry_t repl_entries[];
 extern const test_entry_t rowsel_entries[];
 extern const test_entry_t runtime_entries[];
 extern const test_entry_t sel_entries[];
+extern const test_entry_t bits_entries[];
+extern const test_entry_t gen_entries[];
+extern const test_entry_t packed_entries[];
 extern const test_entry_t select_merge_entries[];
 extern const test_entry_t sort_entries[];
 extern const test_entry_t splay_entries[];
@@ -245,7 +248,7 @@ static const test_entry_t* const compiled_groups[] = {
     pool_entries,     progress_entries, shm_entries,      rdma_entries,
     public_api_entries,
     ownership_entries,
-    repl_entries,     rowsel_entries,   runtime_entries,  sel_entries, select_merge_entries,
+    repl_entries,     rowsel_entries,   runtime_entries,  sel_entries, bits_entries, gen_entries, packed_entries, select_merge_entries,
     sort_entries,     splay_entries,    srccheck_entries, builtin_names_entries, store_entries,    enc_entries,
     encfmt_entries,   encidx_entries,   encfloat_entries, encstr_entries, enconce_entries,   enccol_entries,
     large_entries,
@@ -846,12 +849,12 @@ bool ray_test_nulls_agree(ray_t* v, char* why, size_t cap) {
     }
     /* A slice has no flag of its own: readers consult the parent's.
      * ray_data resolves the slice's window into the parent's payload. */
-    const ray_t* base = (v->attrs & RAY_ATTR_SLICE) ? v->slice_parent : v;
+    const ray_t* base = ray_is_view(v) ? v->slice_parent : v;
     bool flag = (base->attrs & RAY_ATTR_HAS_NULLS) != 0;
     const void* data = ray_data(v);
     int64_t first = -1, count = 0;
     for (int64_t i = 0; i < v->len; i++) {
-        if (ray_raw_is_null(v->type, base->attrs, data, i)) {
+        if (ray_raw_is_null(v->type, ray_sym_w(base), data, i)) {
             if (first < 0) first = i;
             count++;
         }
@@ -862,7 +865,7 @@ bool ray_test_nulls_agree(ray_t* v, char* why, size_t cap) {
                  (long long)v->len, (long long)count, (long long)first);
         return false;
     }
-    if (flag && count == 0 && !(v->attrs & RAY_ATTR_SLICE)) {
+    if (flag && count == 0 && !ray_is_view(v)) {
         snprintf(why, cap, "%s vector of %lld has HAS_NULLS set but no null sentinel",
                  ray_type_name(v->type), (long long)v->len);
         return false;

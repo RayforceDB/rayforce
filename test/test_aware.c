@@ -21,6 +21,7 @@
  *   SOFTWARE.
  */
 
+#include "vec/gather.h"
 #include "test.h"
 #include <rayforce.h>
 #include "mem/heap.h"
@@ -248,7 +249,7 @@ static test_result_t aw_check_view(const char* name, const char* col, int enc) {
             bool isnull = v.nullmap && ((v.nullmap[i >> 3] >> (i & 7)) & 1);
             nn += isnull;
             if (isnull) { TEST_ASSERT_TRUE(ray_vec_is_null(plain, r)); continue; }
-            TEST_ASSERT_FMT(vals[i] == read_col_i64(ray_data(plain), r, plain->type, plain->attrs),
+            TEST_ASSERT_FMT(vals[i] == read_col_i64(ray_data(plain), r, plain->type, ray_sym_w(plain)),
                             "%s row %lld", col, (long long)r);
         }
         if (v.nullmap) TEST_ASSERT_EQ_I(nn, v.n_nulls);
@@ -322,7 +323,7 @@ static test_result_t test_vview_near_top(void) {
 }
 
 /* ---- Declines: single-column files patched in place (the P2 corrupt-test
- * pattern of test_enc_corrupt.c: the directory at byte 96, 64 bytes per
+ * pattern of test_enc_corrupt.c: the directory at RAY_ENC_DIR_OFF, 64 bytes per
  * chunk; 48-byte descriptors; payloads after the descriptor area) ---- */
 
 static bool img_load(const char* p) {
@@ -341,8 +342,8 @@ static bool img_store(const char* p) {
     return fclose(f) == 0 && ok;
 }
 static uint64_t rd64(size_t off) { uint64_t x; memcpy(&x, g_img + off, 8); return x; }
-#define DIR(c) (96 + 64 * (size_t)(c))
-#define EH 32
+#define DIR(c) (RAY_ENC_DIR_OFF + 64 * (size_t)(c))
+#define EH RAY_ENC_HDR_OFF
 static size_t desc_at(int j)    { return (size_t)rd64(DIR(0)) + 48 * (size_t)j; }
 /* Save v (owned) as one generation-2 column file, top-level encoding forced
  * to `enc` (-1: the encoder's choice), and load its image. */
@@ -359,7 +360,7 @@ static bool dv_save_sym_n(const uint8_t* ids, int n, int enc, uint32_t count, co
     if (!f) return false;
     ray_encw_t w;
     ray_encw_test_force(enc);
-    bool ok = ray_encw_begin(&w, f, RAY_SYM, RAY_SYM_W8, n, count, 0, 0) == RAY_OK &&
+    bool ok = ray_encw_begin(&w, f, RAY_SYM, 0, RAY_SYM_W8, n, count, 0, 0) == RAY_OK &&
               ray_encw_chunk(&w, ids, NULL, n) == RAY_OK && ray_encw_finish(&w) == RAY_OK;
     ray_encw_test_force(-1);
     ray_encw_free(&w); fclose(f);
@@ -1551,7 +1552,7 @@ static test_result_t test_gather_rows_contract(void) {
     ray_t* venc = ray_table_get_col_enc(t, ray_sym_intern("v", 1));
     TEST_ASSERT_NOT_NULL(venc);
     ray_t* vseg0 = ray_enccol_seg(venc, 0);
-    TEST_ASSERT_TRUE(vseg0 && vseg0->type == RAY_ENCCOL);
+    TEST_ASSERT_TRUE(vseg0 && ray_is_stored(vseg0));
     const ray_enc_desc_t* vd = ray_enccol_descs(ray_enccol_of(vseg0), 0);
     for (int j = 0; j < 3; j++) TEST_ASSERT_EQ_I(vd[j].encoding, RAY_ENC_DELTA_BP);
     TEST_ASSERT_EQ_U(atomic_load(&ray_enccol_of(vseg0)->decoded_bytes), (1024 + 1024 + 952) * 8);
@@ -1562,13 +1563,13 @@ static test_result_t test_gather_rows_contract(void) {
         size_t len = 0; const char* got = ray_str_vec_get(res[0], i, &len);
         TEST_ASSERT_FMT(len == (size_t)wl && memcmp(got, want, len) == 0, "s[%lld]", (long long)i);
         TEST_ASSERT_EQ_I(((int64_t*)ray_data(res[2]))[i], ids[i]);
-        int64_t yid = ray_read_sym(ray_data(res[1]), i, RAY_SYM, res[1]->attrs);
+        int64_t yid = ray_read_sym(ray_data(res[1]), i, RAY_SYM, ray_sym_w(res[1]));
         ray_t* ys = ray_sym_domain_str(ray_sym_vec_domain(res[1]), yid);
         int64_t local = ids[i] < 3000 ? ids[i] % 30 : (ids[i] - 3000) % 400;
         int yl = snprintf(want, sizeof want, "y%lld", (long long)local);
         TEST_ASSERT_TRUE(ys && ray_str_len(ys) == (size_t)yl && memcmp(ray_str_ptr(ys), want, (size_t)yl) == 0);
     }
-    TEST_ASSERT_EQ_I(res[1]->attrs & RAY_SYM_W_MASK, RAY_SYM_W16);   /* widened for the 400-symbol segment */
+    TEST_ASSERT_EQ_I(ray_sym_w(res[1]), RAY_SYM_W16);   /* widened for the 400-symbol segment */
     for (int c = 0; c < 3; c++) ray_release(res[c]);
     PASS();
 }
@@ -1644,7 +1645,7 @@ static test_result_t aw_vec_same(ray_t* a, ray_t* b, const char* what) {
     TEST_ASSERT_FMT(a->type == b->type && a->len == b->len && a->attrs == b->attrs,
                     "%s: type %d/%d len %lld/%lld attrs %x/%x", what, a->type, b->type,
                     (long long)a->len, (long long)b->len, a->attrs, b->attrs);
-    size_t esz = ray_sym_elem_size(a->type, a->attrs);
+    size_t esz = ray_sym_elem_size(a->type, ray_sym_w(a));
     if (a->type != RAY_SYM)
         TEST_ASSERT_FMT(memcmp(ray_data(a), ray_data(b), (size_t)a->len * esz) == 0, "%s: data", what);
     if (a->type == RAY_STR) {
@@ -1655,8 +1656,8 @@ static test_result_t aw_vec_same(ray_t* a, ray_t* b, const char* what) {
                             "%s: pool", what);
     }
     for (int64_t i = 0; a->type == RAY_SYM && i < a->len; i++) {   /* each copy has its own symfile */
-        ray_t* sa = ray_sym_domain_str(ray_sym_vec_domain(a), ray_read_sym(ray_data(a), i, RAY_SYM, a->attrs));
-        ray_t* sb = ray_sym_domain_str(ray_sym_vec_domain(b), ray_read_sym(ray_data(b), i, RAY_SYM, b->attrs));
+        ray_t* sa = ray_sym_domain_str(ray_sym_vec_domain(a), ray_read_sym(ray_data(a), i, RAY_SYM, ray_sym_w(a)));
+        ray_t* sb = ray_sym_domain_str(ray_sym_vec_domain(b), ray_read_sym(ray_data(b), i, RAY_SYM, ray_sym_w(b)));
         TEST_ASSERT_FMT(sa && sb && ray_str_len(sa) == ray_str_len(sb) &&
                         memcmp(ray_str_ptr(sa), ray_str_ptr(sb), ray_str_len(sa)) == 0, "%s[%lld]: symbol", what, (long long)i);
     }
@@ -1665,14 +1666,33 @@ static test_result_t aw_vec_same(ray_t* a, ray_t* b, const char* what) {
 /* A gather result against its generation-0 reference (`at`): type, length,
  * HAS_NULLS, SYM width, values (STR by bytes; SYM by raw id and domain when
  * both resolve over one symfile, else by symbol). */
+static test_result_t aw_gather_ref_rows(ray_t* got, ray_t* ref, bool one_symfile, const char* what);
 static test_result_t aw_gather_ref(ray_t* got, ray_t* ref, bool one_symfile, const char* what) {
+    /* an `at` over a mapped column may come back a Gather (vec/gather.h):
+     * its rows compacted in the source's encoding and SYM width */
+    ray_t* refc = NULL;
+    if (ray_is_vec(ref) && ray_is_gather(ref)) {
+        refc = ray_gather_compact(ray_gather_src(ref), ray_gather_pos(ref));
+        if (!refc) refc = ray_gather_decode(ref);   /* a STR's rows: descriptors over its pool */
+        TEST_ASSERT_TRUE(refc && !RAY_IS_ERR(refc));
+        ref = refc;
+    }
+    test_result_t res = aw_gather_ref_rows(got, ref, one_symfile, what);
+    if (refc) ray_release(refc);
+    return res;
+}
+
+static test_result_t aw_gather_ref_rows(ray_t* got, ray_t* ref, bool one_symfile, const char* what) {
     /* a parted SYM `at` widens to W64; the contract's width is the widest
      * segment's (parted_sym_width), pinned by gather_rows_contract */
-    uint8_t wm = (ref->type == RAY_SYM && (ref->attrs & RAY_SYM_W_MASK) == RAY_SYM_W64) ? 0 : RAY_SYM_W_MASK;
+    bool cmp_w = ref->type == RAY_SYM && ray_sym_w(ref) != RAY_SYM_W64;   /* a width is a SYM's (an
+                                                                            * I64 ref may be Packed) */
     TEST_ASSERT_FMT(got->len == ref->len && got->type == ref->type &&
-                    (got->attrs & (RAY_ATTR_HAS_NULLS | wm)) == (ref->attrs & (RAY_ATTR_HAS_NULLS | wm)),
-                    "%s: type %d/%d len %lld/%lld attrs %x/%x", what, got->type, ref->type,
-                    (long long)got->len, (long long)ref->len, got->attrs, ref->attrs);
+                    (got->attrs & RAY_ATTR_HAS_NULLS) == (ref->attrs & RAY_ATTR_HAS_NULLS) &&
+                    (!cmp_w || ray_sym_w(got) == ray_sym_w(ref)),
+                    "%s: type %d/%d len %lld/%lld attrs %x/%x width %d/%d", what, got->type, ref->type,
+                    (long long)got->len, (long long)ref->len, got->attrs, ref->attrs,
+                    ray_sym_w(got), ray_sym_w(ref));
     for (int64_t i = 0; i < ref->len; i++) {
         if (ref->type == RAY_STR) {
             size_t la = 0, lb = 0;
@@ -1680,12 +1700,12 @@ static test_result_t aw_gather_ref(ray_t* got, ray_t* ref, bool one_symfile, con
             const char* pb = ray_str_vec_get(ref, i, &lb);
             TEST_ASSERT_FMT(la == lb && (la == 0 || memcmp(pa, pb, la) == 0), "%s[%lld]", what, (long long)i);
         } else if (ref->type == RAY_SYM && !one_symfile) {
-            ray_t* sa = ray_sym_domain_str(ray_sym_vec_domain(got), ray_read_sym(ray_data(got), i, RAY_SYM, got->attrs));
-            ray_t* sb = ray_sym_domain_str(ray_sym_vec_domain(ref), ray_read_sym(ray_data(ref), i, RAY_SYM, ref->attrs));
+            ray_t* sa = ray_sym_domain_str(ray_sym_vec_domain(got), ray_read_sym(ray_data(got), i, RAY_SYM, ray_sym_w(got)));
+            ray_t* sb = ray_sym_domain_str(ray_sym_vec_domain(ref), ray_read_sym(ray_data(ref), i, RAY_SYM, ray_sym_w(ref)));
             TEST_ASSERT_FMT(sa && sb && ray_str_len(sa) == ray_str_len(sb) &&
                             memcmp(ray_str_ptr(sa), ray_str_ptr(sb), ray_str_len(sa)) == 0, "%s[%lld]: symbol", what, (long long)i);
         } else {
-            size_t esz = ray_sym_elem_size(ref->type, ref->attrs);
+            size_t esz = ray_sym_elem_size(ref->type, ray_sym_w(ref));
             TEST_ASSERT_FMT(memcmp((char*)ray_data(got) + i * esz, (char*)ray_data(ref) + i * esz, esz) == 0,
                             "%s[%lld]", what, (long long)i);
         }
@@ -1974,9 +1994,11 @@ static test_result_t aw_widths_same(const char* what, ray_t* a, ray_t* b) {
         ray_t* y = ray_table_col_idx(b, c);
         TEST_ASSERT_TRUE(x && y && !RAY_IS_ERR(x) && !RAY_IS_ERR(y));
         TEST_ASSERT_EQ_I(x->type, y->type);
-        if (x->type == RAY_SYM)
-            TEST_ASSERT_FMT((x->attrs & RAY_SYM_W_MASK) == (y->attrs & RAY_SYM_W_MASK), "%s: SYM width %d vs %d",
-                            what, x->attrs & RAY_SYM_W_MASK, y->attrs & RAY_SYM_W_MASK);
+        /* a SYM column the writer encoded (a Dict of either code kind,
+         * Runs) reads at 8-byte cells: only plain rows compare widths */
+        if (x->type == RAY_SYM && !ray_is_fill(x) && !ray_is_fill(y) && ray_sym_w(x) != RAY_SYM_W64)
+            TEST_ASSERT_FMT(ray_sym_w(x) == ray_sym_w(y), "%s: SYM width %d vs %d",
+                            what, ray_sym_w(x), ray_sym_w(y));
     }
     PASS();
 }
@@ -2123,7 +2145,7 @@ static test_result_t test_gather_parted_sym(void) {
     TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r));
     ray_t* s = ray_table_col_idx(r, 0);
     TEST_ASSERT_TRUE(s && s->type == RAY_SYM);
-    TEST_ASSERT_EQ_I(s->attrs & RAY_SYM_W_MASK, RAY_SYM_W16);
+    TEST_ASSERT_EQ_I(ray_sym_w(s), RAY_SYM_W16);
     ray_release(r);
     PASS();
 }
@@ -4727,8 +4749,9 @@ static test_result_t test_sparse_walk_points(void) {
 
 /* A SYM group key read like ClickBench q13 (P3 Task 14b).  Its rows are
  * 600000 (ten chunks): the selected third (f == 0) holds 100 bulk symbols
- * and, once each, the symbol interned first (row 0) and the last selected
- * row's symbol, interned after 400000 unselected ones.  The exact id range
+ * and, once each, a symbol below every other (row 0) and the last selected
+ * row's symbol, above the 400000 unselected ones (the saved vocabulary is in
+ * string order, so those are the lowest and highest codes).  The exact id range
  * of the selected rows exceeds their count, so the dense plan is
  * impossible; 64 evenly spaced selected rows span only the bulk (and row
  * 0), so the row probe alone is undecided, and the chunks holding the
@@ -4736,7 +4759,7 @@ static test_result_t test_sparse_walk_points(void) {
  * no bounds scan of every selected row.  The answer (a tied top 5: emit
  * order) is generation 0's; nothing is materialized. */
 static test_result_t test_sym_key_chunk_extremes(void) {
-    aw_save("pq", "(table [s f] (list (as 'SYMBOL (map (fn [j] (if (== j 0) \"plo\" (if (== j 599997) \"phi\" "
+    aw_save("pq", "(table [s f] (list (as 'SYMBOL (map (fn [j] (if (== j 0) \"a0\" (if (== j 599997) \"zz\" "
                   "(if (== 0 (% j 3)) (format \"b%\" (% j 100)) (format \"u%\" j))))) (til 600000))) "
                   "(as 'I32 (% (til 600000) 3))))", -1);
     const char* q = "(select {c: (count s) from: T where: (== f 0) by: s desc: c take: 5})";
@@ -4747,7 +4770,7 @@ static test_result_t test_sym_key_chunk_extremes(void) {
      * within the selected count of each other) the plan is not proved
      * impossible, and the answer still agrees */
     p0 = ray_agg_test_sel_probe_hits();
-    AW_SAME("pq", "(select {c: (count s) from: T where: (and (== f 0) (!= s 'plo) (!= s 'phi)) by: s desc: c take: 5})", 0);
+    AW_SAME("pq", "(select {c: (count s) from: T where: (and (== f 0) (!= s 'a0) (!= s 'zz)) by: s desc: c take: 5})", 0);
     TEST_ASSERT_EQ_U(ray_agg_test_sel_probe_hits(), p0);
     PASS();
 }
@@ -5328,11 +5351,11 @@ static uint64_t aw_parted_col_decoded(const char* tbl, const char* col) {
     ray_t* t = ray_eval_str(tbl);
     ray_t* encv = t && !RAY_IS_ERR(t) ? ray_table_get_col_enc(t, ray_sym_intern(col, strlen(col))) : NULL;
     uint64_t b = 0;
-    ray_enccol_t* e = encv && encv->type == RAY_ENCCOL ? ray_enccol_of(encv) : NULL;
+    ray_enccol_t* e = encv && ray_is_stored(encv) ? ray_enccol_of(encv) : NULL;
     if (e && e->kind == RAY_ENCCOL_PARTED && e->wrapper) {
         ray_t** segs = (ray_t**)ray_data(e->wrapper);
         for (int64_t i = 0; i < e->wrapper->len; i++)
-            if (segs[i] && segs[i]->type == RAY_ENCCOL) b += atomic_load(&ray_enccol_of(segs[i])->decoded_bytes);
+            if (segs[i] && ray_is_stored(segs[i])) b += atomic_load(&ray_enccol_of(segs[i])->decoded_bytes);
     }
     if (t && !RAY_IS_ERR(t)) ray_release(t);
     return b;
@@ -6716,7 +6739,7 @@ static int aw_sym_width(const char* name, const char* col) {
     ray_t* t = aw_load(name, 2);
     ray_t* encv = t ? ray_table_get_col_enc(t, ray_sym_intern(col, strlen(col))) : NULL;
     ray_enccol_t* e = encv ? ray_enccol_of(encv) : NULL;
-    int w = e ? (int)(e->attrs & RAY_SYM_W_MASK) : -1;
+    int w = e ? (int)(e->sym_w) : -1;
     if (t) ray_release(t);
     return w;
 }
@@ -7437,7 +7460,55 @@ static test_result_t test_cell_box_alloc_fail(void) {
     PASS();
 }
 
+/* A Stored vector in the language: (type), display, == and ser answer as
+ * for the plain column, and the deserialized copy is plain. */
+static test_result_t aw_fmt_same(const char* qa, const char* qb) {
+    ray_t* a = ray_eval_str(qa);
+    ray_t* b = ray_eval_str(qb);
+    TEST_ASSERT_FMT(a && b && !RAY_IS_ERR(a) && !RAY_IS_ERR(b), "%s / %s: %s", qa, qb, ray_error_msg() ? ray_error_msg() : "");
+    ray_t* fa = ray_fmt(a, 1);
+    ray_t* fb = ray_fmt(b, 1);
+    TEST_ASSERT_FMT(ray_str_len(fa) == ray_str_len(fb) && memcmp(ray_str_ptr(fa), ray_str_ptr(fb), ray_str_len(fb)) == 0,
+                    "%s: %.*s / %s: %.*s", qa, (int)ray_str_len(fa), ray_str_ptr(fa), qb, (int)ray_str_len(fb), ray_str_ptr(fb));
+    ray_release(fa); ray_release(fb); ray_release(a); ray_release(b);
+    PASS();
+}
+static test_result_t test_stored_like_plain(void) {
+    aw_save("lp", "(table [i f y s] (list (til 3000) (as 'F64 (map (fn [j] (if (== 0 (% j 7)) 0N j)) (til 3000)))"
+                  " (take ['a 'bb 'ccc] 3000) (as 'STR (take ['a_string_longer_than_twelve 'b 'c] 3000))))", -1);
+    ray_t* t2 = aw_load("lp", 2);
+    ray_t* t0 = aw_load("lp", 0);
+    TEST_ASSERT_TRUE(t2 && t0);
+    static const char* cols[] = { "i", "f", "y", "s" };
+    for (int k = 0; k < 4; k++) {
+        int64_t id = ray_sym_intern(cols[k], 1);
+        ray_t* c = ray_table_slot(t2, id);
+        ray_t* p = ray_table_col(t0, id);
+        TEST_ASSERT_FMT(c && ray_is_stored(c), "%s: Stored slot", cols[k]);
+        /* the generation-0 column: rows, or its file's own encoding (til is a Range) */
+        TEST_ASSERT_TRUE(p && !RAY_IS_ERR(p) && !ray_is_stored(p) && !ray_is_view(p));
+        TEST_ASSERT_EQ_I(c->type, p->type);
+        TEST_ASSERT_EQ_I(ray_enccol_decoded_peek(c) != NULL, 0);
+        TEST_ASSERT_EQ_I(ray_env_set(ray_sym_intern("SC", 2), c), RAY_OK);
+        TEST_ASSERT_EQ_I(ray_env_set(ray_sym_intern("SP", 2), p), RAY_OK);
+        test_result_t r;
+        if ((r = aw_fmt_same("(type SC)", "(type SP)")).status != TEST_PASS) return r;
+        if ((r = aw_fmt_same("SC", "SP")).status != TEST_PASS) return r;
+        if ((r = aw_fmt_same("(== SC SP)", "(== SP SP)")).status != TEST_PASS) return r;
+        if ((r = aw_fmt_same("(ser SC)", "(ser SP)")).status != TEST_PASS) return r;
+        if ((r = aw_fmt_same("(type (de (ser SC)))", "(type SP)")).status != TEST_PASS) return r;
+        if ((r = aw_fmt_same("(count SC)", "(count SP)")).status != TEST_PASS) return r;
+        TEST_ASSERT_TRUE(ray_stored_pinned(c) != NULL);           /* the unaware reads pinned one decode */
+        TEST_ASSERT_EQ_PTR(ray_stored_pinned(c), ray_enccol_decoded_peek(c));
+    }
+    aw_eval_ok("(set SC 0)");
+    aw_eval_ok("(set SP 0)");
+    ray_release(t2); ray_release(t0);
+    PASS();
+}
+
 const test_entry_t aware_entries[] = {
+    { "aware/stored_like_plain",   test_stored_like_plain,   aw_setup, aw_teardown },
     { "aware/vview_encodings", test_vview_encodings, aw_setup, aw_teardown },
     { "aware/vview_near_top",  test_vview_near_top,  aw_setup, aw_teardown },
     { "aware/vview_declines",  test_vview_declines,  aw_setup, aw_teardown },

@@ -20,7 +20,7 @@ typedef struct {
     char stage_path[1024];
     bool in_mem;            /* ray_col_stream_stage_mem: fp is the memory file's, open until finish maps it */
     int8_t type;
-    uint8_t attrs;
+    uint8_t sym_w;
     int64_t rows;
     bool had_nulls;
     /* SYM columns: the target symfile's domain (shared, borrowed from

@@ -39,17 +39,22 @@ struct ray_enc_cellbuf_s;      /* store/enccol.h */
  * The struct owns seg_off: never copy it by value (bind it in place, share
  * it by pointer, release it once). */
 typedef struct {
-    ray_t*  obj;                    /* retained: plain vector, slice, RAY_ENCCOL, or plain parted wrapper */
+    ray_t*  obj;                    /* retained: plain vector, slice, Stored vector, or plain parted wrapper */
     struct ray_sym_domain_s* dom;   /* SYM: the domain ids resolve over */
     bool    dom_owned;              /* dom was retained */
     int8_t  type;                   /* logical element type (parted: base) */
     uint8_t attrs;                  /* persisted attrs; parted: not authoritative, see ray_col_range */
+    uint8_t sym_w;                  /* SYM width code; parted: not authoritative, as attrs */
     int64_t len;                    /* rows (parted: sum over segments) */
     bool    may_null;               /* HAS_NULLS, or directory null counts for generation 2 */
     bool    parted;                 /* a parted source (per-range attrs are authoritative) */
     _Atomic(int64_t*) seg_off;      /* parted: segment row offsets (n_segs + 1), built on the
                                      * first range read, published once, owned (a by-value
                                      * copy would free it twice), freed on release */
+    /* A Dict source (vec/vdict.h): its dictionary as fused-expression lanes,
+     * [0] I64 / [1] F64, the null code's sentinel after the entries; built
+     * by the first reader that asks (published once), freed on release */
+    _Atomic(void*) dict_lane[2];
 } ray_col_src_t;
 
 /* A view of rows [start, start + n): elements in the generation-0
@@ -59,6 +64,7 @@ typedef struct {
     bool        may_null;
     int8_t      type;
     uint8_t     attrs;
+    uint8_t     sym_w;              /* SYM: width code of data */
     int64_t     start, n;
     const char* str_pool;           /* STR: base of pooled ray_str_t offsets */
     struct ray_sym_domain_s* dom;   /* SYM: the domain the ids resolve over */
@@ -120,8 +126,8 @@ uint64_t ray_col_test_fixed_allocs(void);
  * matching ray_parted_nrows, and the executor refuses a table whose parted
  * columns' row counts differ, so a scan never reads one.
  * For a parted source the SYM element width and SORTED are per range only
- * (segments may differ): read them from the view's `attrs`, never from the
- * source's. */
+ * (segments may differ): read them from the view's `sym_w` / `attrs`, never
+ * from the source's. */
 ray_t* ray_col_range(ray_col_src_t* src, int64_t start, int64_t n,
                      ray_col_scratch_t* scratch, ray_col_range_t* out);
 
@@ -138,12 +144,12 @@ ray_t* ray_col_range_wide(ray_col_src_t* src, int64_t start, int64_t n, ray_col_
  * encoded segment, neither with a published materialization) that starts
  * at row `start`, decoded straight into dst at the generation-0 width,
  * when it ends inside [start, start + n) and is not STR or GUID (SYM: of
- * the width in `attrs`): *got = its rows (a RAW vector: with the RAW
+ * width code `sym_w`): *got = its rows (a RAW vector: with the RAW
  * vectors after it inside the range, copied at once).  Else *got = 0 and nothing is
  * read: read the rows with ray_col_range or a cursor.  dst may hold a
  * partial vector on an error.  NULL or an owned error. */
 ray_t* ray_col_range_into(ray_col_src_t* src, int64_t start, int64_t n, ray_col_scratch_t* sc,
-                          uint8_t attrs, void* dst, int64_t* got);
+                          uint8_t sym_w, void* dst, int64_t* got);
 /* Test hook: ray_col_range_into's deliveries and the rows they held
  * since process start. */
 void ray_col_test_into(uint64_t* calls, uint64_t* rows);
@@ -173,14 +179,14 @@ int64_t ray_col_src_dict_code(const ray_col_src_t* s, const char* str, size_t le
 /* The contiguous-mode block bound: the pool's task grain (8192 rows). */
 #define RAY_COL_BLOCK_ROWS (RAY_DISPATCH_MORSELS * RAY_MORSEL_ELEMS)
 
-/* The source's object is a RAY_ENCCOL (generation 2, or a parted column
+/* The source's object is a Stored vector (generation 2, or a parted column
  * with an encoded or synthetic segment). */
 static inline bool ray_col_src_encoded(const ray_col_src_t* s) {
-    return s && s->obj && s->obj->type == RAY_ENCCOL;
+    return s && s->obj && ray_is_stored(s->obj);
 }
 
 /* The plain column a scan can read in place, without decoding: a plain
- * object (vector, slice, plain parted wrapper) itself, or a RAY_ENCCOL's
+ * object (vector, slice, plain parted wrapper) itself, or a Stored vector's
  * published materialization; NULL when reading it would decode.
  * Borrowed from the source; never decodes. */
 ray_t*  ray_col_src_ready(const ray_col_src_t* s);
@@ -214,7 +220,7 @@ int  ray_col_src_vview(const ray_col_src_t* s, int64_t v, struct ray_enc_vview_s
 typedef void (*ray_col_chunk_fn)(void* ctx, int64_t lo, int64_t hi, const struct ray_enc_chunk_stat_s* st);
 bool ray_col_src_parted_chunks(ray_col_src_t* s, void* ctx, ray_col_chunk_fn fn, ray_t** err);
 /* The segments of a parted source: *n of them in row order (borrowed
- * RAY_ENCCOL or plain vectors, NULL for a missing one), segment i holding
+ * Stored vector or plain vectors, NULL for a missing one), segment i holding
  * rows [off[i], off[i + 1]).  False when the source is not parted, or with
  * an owned *err (OOM).  Publishes the segment offsets on first use. */
 bool ray_col_src_parted_segs(ray_col_src_t* s, int64_t* n, ray_t*** segs, const int64_t** off, ray_t** err);
@@ -297,7 +303,7 @@ void   ray_col_cursor_init_lent(ray_col_cursor_t* c, ray_col_src_t* src, ray_col
 void   ray_col_cursor_free(ray_col_cursor_t* c);
 /* The view covering row r (0 <= r < len): the current one when it covers
  * r, else a range read of [r, len) (generation 2: up to the end of r's
- * vector; plain: to the source, segment or slice end).  A RAY_ENCCOL whose
+ * vector; plain: to the source, segment or slice end).  A Stored vector whose
  * materialization is published is read from that vector.  NULL or an
  * owned error; *out is valid until the next call or the cursor's free. */
 ray_t* ray_col_cursor_at(ray_col_cursor_t* c, int64_t r, const ray_col_range_t** out);
@@ -305,7 +311,7 @@ ray_t* ray_col_cursor_at(ray_col_cursor_t* c, int64_t r, const ray_col_range_t**
 /* One source's view of a piece: data points at the piece's first row. */
 typedef struct {
     const void* data;
-    uint8_t     attrs;          /* SYM: the width class of data */
+    uint8_t     sym_w;          /* SYM: the width code of data */
     bool        may_null;
     const char* str_pool;       /* STR */
     struct ray_sym_domain_s* dom;

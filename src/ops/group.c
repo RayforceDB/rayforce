@@ -38,8 +38,11 @@
 #include "store/enceval.h"   /* ray_enc_vec_sum: a selected vector's sum from its encoding */
 #include "store/encw.h"      /* ray_encw_type_summable: the types whose directory has sums */
 #include "store/part.h"      /* ray_null_fill: a ragged stand-in's plain nulls */
+#include "vec/bits.h"        /* Bits inputs read one morsel at a time */
+#include "vec/fill.h"        /* generated encodings read by the slice kernel */
 #include "core/runtime.h"   /* __VM — per-thread group-key cardinality hint */
 #include "core/profile.h"
+#include "vec/gather.h"
 
 #include <stdlib.h>
 
@@ -110,11 +113,11 @@ static inline double group_fp_at(const void* data, int8_t t, int64_t row) {
  * encoding agg_entry_is_null and the y-side pair-skip can see in an F64
  * slot; a raw (double)sentinel cast would read as a huge finite value.
  * FP cells go through group_fp_at directly: their nulls are NaN already. */
-/* The cell at `row` of a raw element array of type t (SYM width from
- * attrs); may_null is the column's nullability. */
+/* The cell at `row` of a raw element array of type t (SYM width
+ * code sym_w); may_null is the column's nullability. */
 static inline double group_pack_i64_as_f64_at(const void* data, int64_t row, int8_t t,
-                                              uint8_t attrs, bool may_null) {
-    int64_t v = read_col_i64(data, row, t, attrs);
+                                              uint8_t sym_w, bool may_null) {
+    int64_t v = read_col_i64(data, row, t, sym_w);
     if (may_null) {
         int64_t sent = agg_int_null_sentinel_for(t);
         if (sent != 0 && v == sent) return (double)NAN;
@@ -122,8 +125,8 @@ static inline double group_pack_i64_as_f64_at(const void* data, int64_t row, int
     return (double)v;
 }
 static inline double group_pack_i64_as_f64(ray_t* col, int64_t row) {
-    ray_t* src = (col->attrs & RAY_ATTR_SLICE) ? col->slice_parent : col;
-    return group_pack_i64_as_f64_at(ray_data(col), row, col->type, col->attrs,
+    ray_t* src = ray_is_view(col) ? col->slice_parent : col;
+    return group_pack_i64_as_f64_at(ray_data(col), row, col->type, ray_sym_w(col),
                                     src && ray_vec_may_have_nulls(src));
 }
 
@@ -131,8 +134,8 @@ static inline double group_pack_i64_as_f64(ray_t* col, int64_t row) {
  * Declared nulls canonicalize to NULL_I64 regardless of the source width so
  * the accumulator's pair-skip needs no per-agg y-side sentinel plumbing. */
 static inline int64_t group_pack_y_i64_at(const void* data, int64_t row, int8_t t,
-                                          uint8_t attrs, bool may_null) {
-    int64_t v = read_col_i64(data, row, t, attrs);
+                                          uint8_t sym_w, bool may_null) {
+    int64_t v = read_col_i64(data, row, t, sym_w);
     if (may_null) {
         int64_t sent = agg_int_null_sentinel_for(t);
         if (sent != 0 && v == sent) return NULL_I64;
@@ -140,8 +143,8 @@ static inline int64_t group_pack_y_i64_at(const void* data, int64_t row, int8_t 
     return v;
 }
 static inline int64_t group_pack_y_i64(ray_t* col, int64_t row) {
-    ray_t* src = (col->attrs & RAY_ATTR_SLICE) ? col->slice_parent : col;
-    return group_pack_y_i64_at(ray_data(col), row, col->type, col->attrs,
+    ray_t* src = ray_is_view(col) ? col->slice_parent : col;
+    return group_pack_y_i64_at(ray_data(col), row, col->type, ray_sym_w(col),
                                src && ray_vec_may_have_nulls(src));
 }
 
@@ -408,6 +411,7 @@ static void reduce_acc_init(reduce_acc_t* acc) {
 static inline bool sym_lex_lt(struct ray_sym_domain_s* dom,
                               int64_t a, int64_t b) {
     if (a == b) return false;
+    if (ray_sym_domain_cells_ordered(dom, a, b)) return a < b;   /* an ordered prefix */
     const char* pa; const char* pb;
     size_t la, lb;
     /* A FILE domain's entries are read off the mapped vocabulary: no atom
@@ -469,7 +473,7 @@ static inline bool agg_needs_row_gather(int8_t t, uint16_t op) {
  * (>12 B) descriptors resolve against it (inline ≤12 B are self-contained). */
 static inline void out_col_adopt_str_pool(ray_t* dst, const ray_t* src) {
     if (!dst || RAY_IS_ERR(dst) || dst->type != RAY_STR || !src) return;
-    const ray_t* owner = (src->attrs & RAY_ATTR_SLICE) ? src->slice_parent : src;
+    const ray_t* owner = ray_is_view(src) ? src->slice_parent : src;
     if (owner && owner->str_pool && !RAY_IS_ERR(owner->str_pool)) {
         ray_retain(owner->str_pool);
         dst->str_pool = owner->str_pool;
@@ -828,7 +832,7 @@ static ray_t* agg_wide_reduce(ray_t* input, uint16_t op,
     do { \
         for (int64_t i = start; i < end; i++) { \
             int64_t row = (HAS_IDX) ? (idx)[i] : i; \
-            int64_t v = read_col_i64(base, row, (input)->type, (input)->attrs); \
+            int64_t v = read_col_i64(base, row, (input)->type, ray_sym_w(input)); \
             if ((HAS_NULLS) && v == 0) continue; \
             if ((acc)->cnt == 0) { \
                 if (WANT_MIN) (acc)->min_i = v; else (acc)->max_i = v; \
@@ -893,11 +897,11 @@ static inline void reduce_lanes_fold(reduce_acc_t* acc, int8_t type, uint16_t op
  * the BOOL / U8 bitmap null test, which never runs: those types are
  * non-nullable.  A raw caller (ray_reduce_src) passes input NULL and never
  * a SYM column. */
-static void reduce_range_raw(int8_t type, uint8_t attrs, const void* cbase,
+static void reduce_range_raw(int8_t type, uint8_t sym_w, const void* cbase,
                              struct ray_sym_domain_s* dom, ray_t* input,
                              int64_t start, int64_t end, int64_t key0, reduce_acc_t* acc,
                              bool has_nulls, const int64_t* idx, uint16_t opcode) {
-    (void)attrs;
+    (void)sym_w;
     void* base = (void*)cbase;      /* the loops only read */
     switch (type) {
     case RAY_BOOL: case RAY_U8:
@@ -940,7 +944,46 @@ static void reduce_range_raw(int8_t type, uint8_t attrs, const void* cbase,
 static void reduce_range(ray_t* input, int64_t start, int64_t end,
                          reduce_acc_t* acc, bool has_nulls,
                          const int64_t* idx, uint16_t opcode) {
-    reduce_range_raw(input->type, input->attrs, ray_data(input),
+    if (RAY_UNLIKELY(ray_is_bits(input))) {
+        /* Bits: each morsel's rows (or its selected rows) unpacked as
+         * bytes and folded in row order, as the byte loop folds them */
+        uint8_t buf[RAY_MORSEL_ELEMS] __attribute__((aligned(64)));
+        for (int64_t b = start; b < end; b += RAY_MORSEL_ELEMS) {
+            int64_t m = end - b < RAY_MORSEL_ELEMS ? end - b : RAY_MORSEL_ELEMS;
+            if (idx) for (int64_t j = 0; j < m; j++) buf[j] = (uint8_t)ray_bits_get(input, idx[b + j]);
+            else     ray_bits_decode_range(input, b, m, buf);
+            reduce_range_raw(RAY_BOOL, 0, buf, NULL, NULL, 0, m, b, acc, false, NULL, opcode);
+        }
+        return;
+    }
+    if (RAY_UNLIKELY(ray_is_fill(input)) && input->type != RAY_SYM && input->type != RAY_U8 &&
+        input->type != RAY_GUID) {
+        /* Range / Const / Packed: each morsel's rows (or its selected rows)
+         * generated and folded in row order, as the plain loop folds them
+         * (a float sum's lanes keyed from the morsel's first row, b) */
+        _Alignas(64) uint8_t buf[RAY_MORSEL_ELEMS * 8];
+        uint8_t esz = ray_elem_size(input->type);
+        for (int64_t b = start; b < end; b += RAY_MORSEL_ELEMS) {
+            int64_t m = end - b < RAY_MORSEL_ELEMS ? end - b : RAY_MORSEL_ELEMS;
+            if (idx) for (int64_t j = 0; j < m; j++) ray_fill_rows(input, idx[b + j], 1, buf + j * esz);
+            else     ray_fill_rows(input, b, m, buf);
+            reduce_range_raw(input->type, ray_sym_w(input), buf, NULL, input, 0, m, b, acc, has_nulls, NULL, opcode);
+        }
+        return;
+    }
+    if (RAY_UNLIKELY(ray_is_gather(input)) && input->type == RAY_SYM) {
+        /* a SYM Gather: each morsel's cells (8 bytes, of its domain)
+         * generated through the positions and folded in row order */
+        _Alignas(64) int64_t buf[RAY_MORSEL_ELEMS];
+        for (int64_t b = start; b < end; b += RAY_MORSEL_ELEMS) {
+            int64_t m = end - b < RAY_MORSEL_ELEMS ? end - b : RAY_MORSEL_ELEMS;
+            if (idx) for (int64_t j = 0; j < m; j++) ray_gather_fill(input, idx[b + j], 1, buf + j);
+            else     ray_gather_fill(input, b, m, buf);
+            reduce_range_raw(RAY_SYM, RAY_SYM_W64, buf, ray_sym_vec_domain(input), input, 0, m, b, acc, has_nulls, NULL, opcode);
+        }
+        return;
+    }
+    reduce_range_raw(input->type, ray_sym_w(input), ray_data(input),
                      input->type == RAY_SYM ? ray_sym_vec_domain(input) : NULL, input,
                      start, end, start, acc, has_nulls, idx, opcode);
 }
@@ -1185,7 +1228,7 @@ typedef struct {
     uint8_t     stride_log2;   /* log2(elem size) for plain int paths */
     uint8_t     is_f64;
     int8_t      type;
-    uint8_t     attrs;
+    uint8_t     sym_w;
     bool        runs;          /* a run of equal values is one record (counting only) */
 } cd_count_ctx_t;
 
@@ -1249,7 +1292,7 @@ static void cd_hist_fn(void* ctx, uint32_t worker_id,
     const bool runs_ = x->runs;
     const void* base = x->base;
     int8_t in_type = x->type;
-    uint8_t in_attrs = x->attrs;
+    uint8_t in_sym_w = x->sym_w;
     const unsigned p_shift = cd_part_shift(x->p_mask);
     if (x->is_f64) {
         const double* d = (const double*)base;
@@ -1267,7 +1310,7 @@ static void cd_hist_fn(void* ctx, uint32_t worker_id,
         const uint8_t* d = (const uint8_t*)base;
         CD_RUN_LOOP(d[i], hist[p]++);
     } else if (in_type == RAY_SYM) {
-        CD_RUN_LOOP(read_col_i64(base, i, in_type, in_attrs), hist[p]++);
+        CD_RUN_LOOP(read_col_i64(base, i, in_type, in_sym_w), hist[p]++);
     }
 }
 
@@ -1281,7 +1324,7 @@ typedef struct {
     int64_t     total;         /* total row count */
     uint8_t     is_f64;
     int8_t      type;
-    uint8_t     attrs;
+    uint8_t     sym_w;
 } cd_scatter_ctx_t;
 
 static void cd_scatter_fn(void* ctx, uint32_t worker_id,
@@ -1300,7 +1343,7 @@ static void cd_scatter_fn(void* ctx, uint32_t worker_id,
     int64_t* out = x->out_buf;
     const void* base = x->base;
     int8_t in_type = x->type;
-    uint8_t in_attrs = x->attrs;
+    uint8_t in_sym_w = x->sym_w;
     const unsigned p_shift = cd_part_shift(x->p_mask);
     if (x->is_f64) {
         const double* d = (const double*)base;
@@ -1318,14 +1361,14 @@ static void cd_scatter_fn(void* ctx, uint32_t worker_id,
         const uint8_t* d = (const uint8_t*)base;
         CD_RUN_LOOP(d[i], out[cur[p]++] = val);
     } else { /* RAY_SYM */
-        CD_RUN_LOOP(read_col_i64(base, i, in_type, in_attrs), out[cur[p]++] = val);
+        CD_RUN_LOOP(read_col_i64(base, i, in_type, in_sym_w), out[cur[p]++] = val);
     }
 }
 #undef CD_RUN_LOOP
 
 /* Sequential fallback for small inputs / when the pool isn't available.
  * Same algorithm as the original: open-addressing hash set, single pass. */
-static int64_t cd_seq_count(int8_t in_type, uint8_t in_attrs,
+static int64_t cd_seq_count(int8_t in_type, uint8_t in_sym_w,
                             const void* base, int64_t len) {
     uint64_t cap = (uint64_t)(len < 16 ? 32 : len) * 2;
     uint64_t c = 1;
@@ -1360,7 +1403,7 @@ static int64_t cd_seq_count(int8_t in_type, uint8_t in_attrs,
             else fv = clear_neg_zero(fv);
             memcpy(&val, &fv, sizeof(int64_t));
         } else {
-            val = read_col_i64(base, i, in_type, in_attrs);
+            val = read_col_i64(base, i, in_type, in_sym_w);
         }
         uint64_t h = (uint64_t)val * CD_HASH_K1;
         uint64_t slot = h >> cd_shift;   /* Fibonacci hash: use the high bits */
@@ -1386,16 +1429,29 @@ typedef struct {
     uint8_t            esz;
     uint32_t           nsyms;
     _Atomic(uint64_t)* bits;
+    uint64_t*          own;      /* per-worker bitmaps (words each), or NULL: shared bits */
+    size_t             words;
     _Atomic(int)       bad;      /* a code outside the domain */
 } cd_sym_bits_ctx_t;
 
 static void cd_sym_bits_fn(void* raw, uint32_t wid, int64_t start, int64_t end) {
-    (void)wid;
     cd_sym_bits_ctx_t* c = (cd_sym_bits_ctx_t*)raw;
     const uint32_t nsyms = c->nsyms;
     _Atomic(uint64_t)* bits = c->bits;
+    uint64_t* own = c->own ? c->own + (size_t)wid * c->words : NULL;
 #define CD_SYM_BITS_LOOP(T) do {                                                     \
         const T* ids = (const T*)c->base;                                            \
+        if (own) {                                                                   \
+            for (int64_t i = start; i < end; i++) {                                  \
+                uint64_t id = (uint64_t)ids[i];                                      \
+                if (RAY_UNLIKELY(id >= nsyms)) {                                     \
+                    atomic_store_explicit(&c->bad, 1, memory_order_relaxed);         \
+                    return;                                                          \
+                }                                                                    \
+                own[id >> 6] |= (uint64_t)1 << (id & 63);                            \
+            }                                                                        \
+            break;                                                                   \
+        }                                                                            \
         for (int64_t i = start; i < end; i++) {                                      \
             uint64_t id = (uint64_t)ids[i];                                          \
             if (RAY_UNLIKELY(id >= nsyms)) {                                         \
@@ -1416,6 +1472,11 @@ static void cd_sym_bits_fn(void* raw, uint32_t wid, int64_t start, int64_t end) 
 #undef CD_SYM_BITS_LOOP
 }
 
+/* Per-worker bitmaps when they stay small: a domain whose codes the rows
+ * name in no particular order (an ordered symfile's) makes the shared
+ * bitmap's words bounce between the workers' caches. */
+#define CD_SYM_OWN_BYTES ((size_t)4 << 20)
+
 static int64_t cd_sym_dense_count(ray_t* input) {
     /* Cell ids are positions in the COLUMN's domain — size seen[] by that
      * domain's count, not the global intern count (a FILE-domain position
@@ -1429,7 +1490,7 @@ static int64_t cd_sym_dense_count(ray_t* input) {
     const void* base = ray_data(input);
     int64_t distinct = 0;
     int64_t len = input->len;
-    uint8_t esz = ray_sym_elem_size(input->type, input->attrs);
+    uint8_t esz = ray_sym_elem_size(input->type, ray_sym_w(input));
 
     ray_pool_t* pool = ray_pool_get();
     if (ray_pool_par_dispatch_ok(pool, len, RAY_PARALLEL_THRESHOLD)) {
@@ -1437,12 +1498,20 @@ static int64_t cd_sym_dense_count(ray_t* input) {
         ray_t* bits_hdr = NULL;
         _Atomic(uint64_t)* bits = scratch_calloc(&bits_hdr, words * sizeof(uint64_t));   /* void*: no cast */
         if (!bits) return -1;
-        cd_sym_bits_ctx_t c = { .base = base, .esz = esz, .nsyms = nsyms, .bits = bits, .bad = 0 };
+        cd_sym_bits_ctx_t c = { .base = base, .esz = esz, .nsyms = nsyms, .bits = bits, .words = words, .bad = 0 };
+        uint32_t nw = ray_pool_total_workers(pool);
+        ray_t* own_hdr = NULL;
+        if (words * 8 <= CD_SYM_OWN_BYTES && (int64_t)words * 64 <= len)
+            c.own = (uint64_t*)scratch_calloc(&own_hdr, (size_t)nw * words * 8);
         ray_pool_dispatch(pool, cd_sym_bits_fn, &c, len);
-        if (pool_cancelled(pool)) { scratch_free(bits_hdr); return -3; }   /* tasks were skipped */
-        if (atomic_load_explicit(&c.bad, memory_order_relaxed)) { scratch_free(bits_hdr); return -2; }
-        for (size_t w = 0; w < words; w++)
-            distinct += __builtin_popcountll(atomic_load_explicit(&bits[w], memory_order_relaxed));
+        if (pool_cancelled(pool)) { scratch_free(own_hdr); scratch_free(bits_hdr); return -3; }   /* tasks were skipped */
+        if (atomic_load_explicit(&c.bad, memory_order_relaxed)) { scratch_free(own_hdr); scratch_free(bits_hdr); return -2; }
+        for (size_t w = 0; w < words; w++) {
+            uint64_t m = atomic_load_explicit(&bits[w], memory_order_relaxed);
+            if (c.own) for (uint32_t k = 0; k < nw; k++) m |= c.own[(size_t)k * words + w];
+            distinct += __builtin_popcountll(m);
+        }
+        scratch_free(own_hdr);
         scratch_free(bits_hdr);
         return distinct;
     }
@@ -1491,7 +1560,7 @@ static int64_t cd_sym_dense_count(ray_t* input) {
 #define CD_SAMPLE_ROWS   4096
 #define CD_SAMPLE_F2_MIN 4
 #define CD_SAMPLE_SLOTS  8192           /* power of two, twice the sample */
-static int64_t cd_distinct_estimate(int8_t type, uint8_t attrs, const void* base, int64_t len) {
+static int64_t cd_distinct_estimate(int8_t type, uint8_t sym_w, const void* base, int64_t len) {
     if (len < (int64_t)CD_SAMPLE_ROWS * 4) return len;
     ray_t* key_hdr = NULL; ray_t* cnt_hdr = NULL;
     int64_t*  key = (int64_t*)scratch_alloc(&key_hdr, CD_SAMPLE_SLOTS * sizeof(int64_t));
@@ -1509,7 +1578,7 @@ static int64_t cd_distinct_estimate(int8_t type, uint8_t attrs, const void* base
         x ^= x >> 31;
         int64_t i = r * stride + (int64_t)(x % (uint64_t)stride);
         int64_t v = type == RAY_F64 ? cd_f64_key(((const double*)base)[i])
-                                    : read_col_i64(base, i, type, attrs);
+                                    : read_col_i64(base, i, type, sym_w);
         uint64_t sl = ((uint64_t)v * CD_HASH_K1) >> (64 - 13);
         while (cnt[sl] && key[sl] != v) sl = (sl + 1) & (CD_SAMPLE_SLOTS - 1);
         if (!cnt[sl]) { key[sl] = v; d++; }
@@ -1559,6 +1628,7 @@ static ray_t* distinct_guid_scan(ray_t* input, bool count_only);   /* below */
 ray_t* exec_count_distinct(ray_graph_t* g, ray_op_t* op, ray_t* input) {
     (void)g; (void)op;
     if (!input || RAY_IS_ERR(input)) return input;
+    RAY_GATHER_CALL_PLAIN(input, exec_count_distinct(g, op, input));
 
     if (input->type == RAY_F32) {
         ray_t* wide = cd_widen_f32(input);
@@ -1570,6 +1640,10 @@ ray_t* exec_count_distinct(ray_graph_t* g, ray_op_t* op, ray_t* input) {
     int64_t len = input->len;
 
     if (len == 0) return ray_i64(0);
+    if (RAY_UNLIKELY(ray_is_bits(input))) {        /* Bits: false and / or true, from the count */
+        int64_t c = ray_bits_count(input);
+        return ray_i64((c > 0) + (c < len));
+    }
 
     /* For inputs above this row count, switch to the HyperLogLog
      * cardinality sketch (~0.8% std error at P=14, 16 KB per shard).
@@ -1632,7 +1706,7 @@ ray_t* exec_count_distinct(ray_graph_t* g, ray_op_t* op, ray_t* input) {
     /* Small-input fast path: per-row dispatch overhead would dwarf the
      * actual work. */
     if (!pool || len < (1 << 16)) {
-        int64_t cnt = cd_seq_count(in_type, input->attrs, base, len);
+        int64_t cnt = cd_seq_count(in_type, ray_sym_w(input), base, len);
         if (cnt < 0) return ray_error("oom", NULL);
         return ray_i64(cnt);
     }
@@ -1649,7 +1723,7 @@ ray_t* exec_count_distinct(ray_graph_t* g, ray_op_t* op, ray_t* input) {
     if (nw <= 8) p_bits = 4;       /* 16 partitions */
     else if (nw <= 32) p_bits = 5;  /* 32 partitions */
     else p_bits = 6;                /* 64 partitions */
-    int64_t est = cd_distinct_estimate(in_type, input->attrs, base, len);
+    int64_t est = cd_distinct_estimate(in_type, ray_sym_w(input), base, len);
     while (p_bits < 10 && ((est >> (16 + p_bits)) > 0 ||
            (((uint64_t)1 << p_bits) < (uint64_t)nw * 8 && (est >> (10 + p_bits)) > 0)))
         p_bits++;
@@ -1674,7 +1748,7 @@ ray_t* exec_count_distinct(ray_graph_t* g, ray_op_t* op, ray_t* input) {
      * count is the uint32 ray_pool_dispatch_n takes (a vector that long
      * cannot exist, so the sequential kernel below is a formality). */
     if (n_tasks_64 > UINT32_MAX) {
-        int64_t cnt = cd_seq_count(in_type, input->attrs, base, len);
+        int64_t cnt = cd_seq_count(in_type, ray_sym_w(input), base, len);
         if (cnt < 0) return ray_error("oom", NULL);
         return ray_i64(cnt);
     }
@@ -1692,7 +1766,7 @@ ray_t* exec_count_distinct(ray_graph_t* g, ray_op_t* op, ray_t* input) {
         .p_bits = p_bits, .p_mask = p_mask,
         .grain = grain, .total = len,
         .stride_log2 = 0, .is_f64 = (in_type == RAY_F64),
-        .type = in_type, .attrs = input->attrs, .runs = true,
+        .type = in_type, .sym_w = ray_sym_w(input), .runs = true,
     };
     ray_pool_dispatch_n(pool, cd_hist_fn, &hctx, n_tasks);
 
@@ -1740,7 +1814,7 @@ ray_t* exec_count_distinct(ray_graph_t* g, ray_op_t* op, ray_t* input) {
         .p_bits = p_bits, .p_mask = p_mask,
         .grain = grain, .total = len,
         .is_f64 = (in_type == RAY_F64),
-        .type = in_type, .attrs = input->attrs,
+        .type = in_type, .sym_w = ray_sym_w(input),
     };
     ray_pool_dispatch_n(pool, cd_scatter_fn, &sctx, n_tasks);
 
@@ -1810,7 +1884,7 @@ typedef struct {
     int64_t     total;
     uint8_t     is_f64;
     int8_t      type;
-    uint8_t     attrs;         /* a SYM column's width */
+    uint8_t     sym_w;         /* a SYM column's width code (ray_sym_w) */
 } dv_scatter_ctx_t;
 
 static void dv_scatter_fn(void* ctx, uint32_t worker_id,
@@ -1859,7 +1933,7 @@ static void dv_scatter_fn(void* ctx, uint32_t worker_id,
         DV_SCATTER_BODY(d[i])
     } else if (x->type == RAY_SYM) {
         /* the symbol ids at the column's width, as cd_hist_fn reads them */
-        switch (x->attrs & RAY_SYM_W_MASK) {
+        switch (x->sym_w) {
             case RAY_SYM_W8:  { const uint8_t*  d = (const uint8_t*)base;  DV_SCATTER_BODY((int64_t)d[i]) break; }
             case RAY_SYM_W16: { const uint16_t* d = (const uint16_t*)base; DV_SCATTER_BODY((int64_t)d[i]) break; }
             case RAY_SYM_W32: { const uint32_t* d = (const uint32_t*)base; DV_SCATTER_BODY((int64_t)d[i]) break; }
@@ -2253,7 +2327,7 @@ ray_t* distinct_radix_first_ids(ray_t* input) {
         .p_bits = p_bits, .p_mask = p_mask,
         .grain = grain, .total = len,
         .stride_log2 = 0, .is_f64 = (in_type == RAY_F64),
-        .type = in_type, .attrs = input->attrs,
+        .type = in_type, .sym_w = ray_sym_w(input),
     };
     ray_pool_dispatch_n(pool, cd_hist_fn, &hctx, n_tasks);
 
@@ -2302,7 +2376,7 @@ ray_t* distinct_radix_first_ids(ray_t* input) {
     dv_scatter_ctx_t sctx = {
         .base = base, .out_buf = out_buf, .rid_buf = rid_buf, .cursor = cursor,
         .p_mask = p_mask, .grain = grain, .total = len,
-        .is_f64 = (in_type == RAY_F64), .type = in_type, .attrs = input->attrs,
+        .is_f64 = (in_type == RAY_F64), .type = in_type, .sym_w = ray_sym_w(input),
     };
     ray_pool_dispatch_n(pool, dv_scatter_fn, &sctx, n_tasks);
 
@@ -2414,7 +2488,7 @@ ray_t* distinct_radix_first_ids(ray_t* input) {
 typedef struct {
     /* Inputs (read-only) */
     int8_t          in_type;
-    uint8_t         in_attrs;
+    uint8_t         in_sym_w;
     const void*     base;
     const int64_t*  row_gid;
     int64_t         n_rows;
@@ -2472,7 +2546,7 @@ static void cdpg_hist_fn(void* ctx_, uint32_t worker_id,
      * we wrote here.  No atomics: each task owns its row. */
     int64_t task_id = start / x->grain;
     int64_t* my_hist = &x->hist[task_id * (int64_t)(p_mask + 1)];
-    uint8_t esz = ray_sym_elem_size(x->in_type, x->in_attrs);
+    uint8_t esz = ray_sym_elem_size(x->in_type, x->in_sym_w);
     for (int64_t r = start; r < end; r++) {
         int64_t gid = x->row_gid[r];
         if (gid < 0 || gid >= x->n_groups) continue;
@@ -2488,7 +2562,7 @@ static void cdpg_scat_fn(void* ctx_, uint32_t worker_id,
                          int64_t start, int64_t end) {
     (void)worker_id;
     cdpg_ctx_t* x = (cdpg_ctx_t*)ctx_;
-    uint8_t esz = ray_sym_elem_size(x->in_type, x->in_attrs);
+    uint8_t esz = ray_sym_elem_size(x->in_type, x->in_sym_w);
     uint64_t p_mask = x->p_mask;
     /* Each task uses its private cursor — pre-computed by the
      * orchestrator from per-task hist counts so writes are guaranteed
@@ -2697,7 +2771,7 @@ static ray_t* count_distinct_per_group_parallel(
 
     cdpg_ctx_t ctx = {
         .in_type = src->type,
-        .in_attrs = src->attrs,
+        .in_sym_w = ray_sym_w(src),
         .base = ray_data(src),
         .row_gid = row_gid,
         .n_rows = n_rows,
@@ -3015,7 +3089,7 @@ ray_t* ray_count_distinct_per_group(ray_t* src, const int64_t* row_gid,
     /* Per-type read width — hoist the type dispatch out of the hot loop.
      * read_col_i64 was branching on `in_type` every iteration plus paying
      * an indirect call. */
-    uint8_t esz = ray_sym_elem_size(in_type, src->attrs);
+    uint8_t esz = ray_sym_elem_size(in_type, ray_sym_w(src));
 
     /* Macro: insert (val) for current row, given that (gid, val) is the
      * candidate pair; expects local vars `slot`, `cur`, `gid_p1`. */
@@ -3631,7 +3705,7 @@ static inline uint64_t mode_scalar_key(ray_t* src, int64_t row) {
             return (uint64_t)k32;
         }
         case RAY_SYM:
-            return (uint64_t)ray_read_sym(base, row, src->type, src->attrs);
+            return (uint64_t)ray_read_sym(base, row, src->type, ray_sym_w(src));
         case RAY_I64:
         case RAY_TIMESPAN: case RAY_TIMESTAMP: {
             int64_t v;
@@ -4273,7 +4347,7 @@ static void topk_per_group_fn(void* ctx_v, uint32_t worker_id,
              * to the result cell's physical width.  Its size follows this
              * group's actual min(K, count); no fixed K limit is involved. */
             void* dst = ray_data(cell);
-            uint8_t esz = ray_sym_elem_size(t, cell->attrs);
+            uint8_t esz = ray_sym_elem_size(t, ray_sym_w(cell));
             int64_t heap_nmax = cnt < K ? cnt : K;
             ray_t* heap_hdr = NULL;
             int64_t* heap = NULL;
@@ -4345,8 +4419,12 @@ static int topk_row_cmp(ray_t* src, int64_t a, int64_t b, const ray_group_sym_vi
     if (src->type == RAY_GUID)
         return memcmp((const char*)data + (size_t)a * 16, (const char*)data + (size_t)b * 16, 16);
     if (src->type == RAY_SYM) {
-        ray_t* x = ray_group_sym_read(view, ray_sym_vec_domain(src), ray_read_sym(data, a, src->type, src->attrs));
-        ray_t* y = ray_group_sym_read(view, ray_sym_vec_domain(src), ray_read_sym(data, b, src->type, src->attrs));
+        struct ray_sym_domain_s* dom = ray_sym_vec_domain(src);
+        int64_t ia = ray_read_sym(data, a, src->type, ray_sym_w(src));
+        int64_t ib = ray_read_sym(data, b, src->type, ray_sym_w(src));
+        if (ray_sym_domain_cells_ordered(dom, ia, ib)) return (ia > ib) - (ia < ib);
+        ray_t* x = ray_group_sym_read(view, dom, ia);
+        ray_t* y = ray_group_sym_read(view, dom, ib);
         return ray_str_cmp(x, y);
     }
     size_t na = 0, nb = 0;
@@ -5286,10 +5364,17 @@ ray_t* exec_reduction(ray_graph_t* g, ray_op_t* op, ray_t* input) {
         if (sel_idx_block) ray_release(sel_idx_block);
         if (row < 0 || row >= len)
             return ray_typed_null(-in_type);
-        void* base = ray_data(input);
+        if (RAY_UNLIKELY(ray_is_bits(input))) return ray_bool(ray_bits_get(input, row));
+        _Alignas(8) uint8_t cell[16];
+        void* base;
+        if (RAY_UNLIKELY(ray_is_fill(input)) && in_type != RAY_SYM) {   /* the row alone, generated */
+            ray_fill_rows(input, row, 1, cell);
+            base = cell;
+            row = 0;
+        } else base = ray_data(input);
         if (in_type == RAY_F64) return ray_f64(((const double*)base)[row]);
         if (in_type == RAY_F32) return ray_f32(((const float*)base)[row]);
-        return reduction_i64_result(read_col_i64(base, row, in_type, input->attrs), in_type,
+        return reduction_i64_result(read_col_i64(base, row, in_type, ray_sym_w(input)), in_type,
                                     in_type == RAY_SYM ? input : NULL);
     }
 
@@ -5369,7 +5454,7 @@ typedef struct { const par_reduce_src_ctx_t* c; reduce_acc_t* acc; } reduce_piec
 static void reduce_piece(void* ctx, uint32_t wid, int64_t b, int64_t e, const ray_col_piece_t* p) {
     (void)wid;
     reduce_piece_ctx_t* x = (reduce_piece_ctx_t*)ctx;
-    reduce_range_raw(x->c->src->type, p[0].attrs, p[0].data, NULL, NULL, 0, e - b, b - x->c->lo,
+    reduce_range_raw(x->c->src->type, p[0].sym_w, p[0].data, NULL, NULL, 0, e - b, b - x->c->lo,
                      x->acc, x->c->has_nulls, NULL, x->c->opcode);
 }
 
@@ -5403,7 +5488,7 @@ static bool reduce_src_type(int8_t t) {
 static ray_t* src_row_value(int8_t t, const ray_col_range_t* v, int64_t i) {
     if (t == RAY_F64) return ray_f64(((const double*)v->data)[i]);
     if (t == RAY_F32) return ray_f32(((const float*)v->data)[i]);
-    return reduction_i64_result(read_col_i64(v->data, i, t, v->attrs), t, NULL);
+    return reduction_i64_result(read_col_i64(v->data, i, t, v->sym_w), t, NULL);
 }
 
 /* First (last) value of a served source.  skip_nulls: the first (last)
@@ -5428,14 +5513,14 @@ static ray_t* reduce_src_edge(ray_col_src_t* src, bool last, bool skip_nulls) {
         out = ray_col_cursor_at(&cur, r, &v);
         if (!out) {
             int64_t i = r - v->start;
-            out = (mn && ray_raw_is_null(t, v->attrs, v->data, i)) ? ray_typed_null(-t) : src_row_value(t, v, i);
+            out = (mn && ray_raw_is_null(t, v->sym_w, v->data, i)) ? ray_typed_null(-t) : src_row_value(t, v, i);
         }
     } else if (!last) {
         for (int64_t r = 0; r < len && !out; ) {
             if ((out = ray_col_cursor_at(&cur, r, &v)) != NULL) break;
             int64_t ve = v->start + v->n;
             for (; r < ve; r++)
-                if (!mn || !ray_raw_is_null(t, v->attrs, v->data, r - v->start)) {
+                if (!mn || !ray_raw_is_null(t, v->sym_w, v->data, r - v->start)) {
                     out = src_row_value(t, v, r - v->start);
                     break;
                 }
@@ -5449,7 +5534,7 @@ static ray_t* reduce_src_edge(ray_col_src_t* src, bool last, bool skip_nulls) {
                 if (err) { if (found) ray_release(found); found = err; break; }
                 int64_t ve = v->start + v->n < hi ? v->start + v->n : hi;
                 for (int64_t q = ve - 1; q >= r; q--)
-                    if (!mn || !ray_raw_is_null(t, v->attrs, v->data, q - v->start)) {
+                    if (!mn || !ray_raw_is_null(t, v->sym_w, v->data, q - v->start)) {
                         if (found) ray_release(found);
                         found = src_row_value(t, v, q - v->start);
                         break;
@@ -5514,7 +5599,7 @@ static ray_t* reduce_src_parted(ray_col_src_t* src, uint16_t opcode, reduce_acc_
         if (i < n) {
             ray_t* sg = segs[i];
             int64_t sl = off[i + 1] - off[i];
-            ray_enccol_t* e = sg && sg->type == RAY_ENCCOL ? ray_enccol_of(sg) : NULL;
+            ray_enccol_t* e = sg && ray_is_stored(sg) ? ray_enccol_of(sg) : NULL;
             if (sl <= 0) empty = true;
             else if (e && e->kind == RAY_ENCCOL_SINGLE && e->len == sl && e->type == t) {
                 /* a nullable stand-in is all null: no rows, no extremes; a BOOL / U8 one is
@@ -5916,7 +6001,7 @@ bool ght_compute_layout(ght_layout_t* out, uint32_t n_keys, uint32_t n_aggs,
             }
         }
         if (vslot >= 0 && agg_vecs[a]) {
-            ray_t* src = (agg_vecs[a]->attrs & RAY_ATTR_SLICE)
+            ray_t* src = ray_is_view(agg_vecs[a])
                          ? agg_vecs[a]->slice_parent : agg_vecs[a];
             if (src && ray_vec_may_have_nulls(src)) {
                 af2 |= GHT_AF2_NULLABLE;
@@ -5930,7 +6015,7 @@ bool ght_compute_layout(ght_layout_t* out, uint32_t n_keys, uint32_t n_aggs,
          * either side is null — truth_weighted_stats.rfl asserts it). */
         if (vslot >= 0 && agg_ops && agg_is_binary_agg(agg_ops[a]) &&
             agg_vecs2 && agg_vecs2[a]) {
-            ray_t* ysrc = (agg_vecs2[a]->attrs & RAY_ATTR_SLICE)
+            ray_t* ysrc = ray_is_view(agg_vecs2[a])
                           ? agg_vecs2[a]->slice_parent : agg_vecs2[a];
             if (ysrc && ray_vec_may_have_nulls(ysrc)) {
                 af2 |= GHT_AF2_Y_NULLABLE;
@@ -6161,7 +6246,7 @@ static inline void derive_key_pool(const ght_layout_t* ly, ray_t* const* key_vec
         if ((ly->key_flags[k] & GHT_KEYF_WIDE) && ly->wide_key_type[k] == RAY_STR
             && key_vecs && key_vecs[k]) {
             ray_t* kv = key_vecs[k];
-            ray_t* owner = (kv->attrs & RAY_ATTR_SLICE) ? kv->slice_parent : kv;
+            ray_t* owner = ray_is_view(kv) ? kv->slice_parent : kv;
             ray_t* pool = owner ? owner->str_pool : NULL;
             out[k] = (pool && !RAY_IS_ERR(pool)) ? ray_data(pool) : NULL;
         }
@@ -6284,7 +6369,7 @@ static inline uint64_t ght_hash_lanes(const int64_t* lane, uint32_t lanes) {
 }
 
 /* Gather one key column's lanes for a batch of rows.  Semantically
- * `dst[j] = read_col_i64(data, rows[j] - base, type, attrs)` for every j
+ * `dst[j] = read_col_i64(data, rows[j] - base, type, sym_w)` for every j
  * (`data` holds row `base` first: a piece of a range read, else 0) — the type
  * (and, for SYM, the stored-id-width) dispatch is hoisted OUT of the row loop,
  * which is the whole point: read_col_i64's switch lowers to a jump table, so
@@ -6295,13 +6380,13 @@ static inline uint64_t ght_hash_lanes(const int64_t* lane, uint32_t lanes) {
  * types sign-extend, SYM ids zero-extend. */
 static inline void group_keys_gather(int64_t* dst, const void* data,
                                      const int64_t* rows, int64_t base, uint32_t m,
-                                     int8_t type, uint8_t attrs) {
+                                     int8_t type, uint8_t sym_w) {
     switch (type) {
     case RAY_I64: case RAY_TIMESPAN: case RAY_TIMESTAMP:
         for (uint32_t j = 0; j < m; j++) dst[j] = ((const int64_t*)data)[rows[j] - base];
         return;
     case RAY_SYM:
-        switch (attrs & RAY_SYM_W_MASK) {
+        switch (sym_w) {
         case RAY_SYM_W8:
             for (uint32_t j = 0; j < m; j++) dst[j] = (int64_t)((const uint8_t*)data)[rows[j] - base];
             return;
@@ -6333,7 +6418,7 @@ static inline void group_keys_gather(int64_t* dst, const void* data,
  * this reads each column as a straight run and the widening loads vectorise. */
 static inline void group_keys_gather_seq(int64_t* dst, const void* data,
                                          int64_t row0, uint32_t m,
-                                         int8_t type, uint8_t attrs) {
+                                         int8_t type, uint8_t sym_w) {
     switch (type) {
     case RAY_I64: case RAY_TIMESPAN: case RAY_TIMESTAMP: {
         const int64_t* p = (const int64_t*)data + row0;
@@ -6341,7 +6426,7 @@ static inline void group_keys_gather_seq(int64_t* dst, const void* data,
         return;
     }
     case RAY_SYM:
-        switch (attrs & RAY_SYM_W_MASK) {
+        switch (sym_w) {
         case RAY_SYM_W8: {
             const uint8_t* p = (const uint8_t*)data + row0;
             for (uint32_t j = 0; j < m; j++) dst[j] = (int64_t)p[j];
@@ -6405,7 +6490,7 @@ static inline const int64_t* ght_null_words_at(const ght_layout_t* ly,
  * (unbounded-slots cut 4). */
 static inline bool ray_key_may_be_null(const ray_t* kv) {
     if (!kv || kv->type == RAY_SYM || kv->type == RAY_STR) return false;
-    const ray_t* src = (kv->attrs & RAY_ATTR_SLICE) ? kv->slice_parent : kv;
+    const ray_t* src = ray_is_view(kv) ? kv->slice_parent : kv;
     return src && ray_vec_may_have_nulls(src);
 }
 
@@ -6448,7 +6533,7 @@ static inline uint64_t inline_layout_key_hash(const ght_layout_t* ly, uint8_t k,
  * (entry+8 / row+8) and returns the combined hash.  Mirrors the legacy
  * fixed-8 build but addresses every slot via key_off[k]. */
 static inline uint64_t inline_build_keys(const ght_layout_t* ly, const int8_t* key_types,
-        void* const* key_data, const uint8_t* key_attrs, const void* const* key_pool,
+        void* const* key_data, const uint8_t* key_sym_w, const void* const* key_pool,
         ray_t* const* key_vecs, uint8_t any_nullable, int64_t row,
         char* keybase) {
     uint64_t h = 0;
@@ -6485,7 +6570,7 @@ static inline uint64_t inline_build_keys(const ght_layout_t* ly, const int8_t* k
             *(int64_t*)slot = kv;
             kh = ray_hash_f64(dv);
         } else {
-            int64_t kv = read_col_i64(key_data[k], row, key_types[k], key_attrs[k]);
+            int64_t kv = read_col_i64(key_data[k], row, key_types[k], key_sym_w[k]);
             *(int64_t*)slot = kv;
             kh = ray_hash_i64(kv);
         }
@@ -7434,29 +7519,29 @@ typedef struct {
  * else (selection, entry row ids, FIRST/LAST order). */
 typedef struct {
     void* const*       key_data;
-    const uint8_t*     key_attrs;   /* the pieces' SYM widths when walked */
+    const uint8_t*     key_sym_w;   /* the pieces' SYM widths when walked */
     int64_t            key_base;
     bool               key_raw;     /* null tests read the key pieces' sentinels */
     const void* const* agg_ptrs;    /* [n_aggs] input pieces at row_base; NULL: the
                                      * inputs are read whole through agg_vecs */
     const void* const* agg_ptrs2;   /* y-sides */
-    const uint8_t*     agg_attrs;   /* the input pieces' SYM widths */
-    const uint8_t*     agg_attrs2;
+    const uint8_t*     agg_sym_w;   /* the input pieces' SYM widths */
+    const uint8_t*     agg_sym_w2;
     int64_t            row_base;
 } grp_view_t;
 
-static inline grp_view_t grp_view_whole(void* const* key_data, const uint8_t* key_attrs) {
-    return (grp_view_t){ .key_data = key_data, .key_attrs = key_attrs };
+static inline grp_view_t grp_view_whole(void* const* key_data, const uint8_t* key_sym_w) {
+    return (grp_view_t){ .key_data = key_data, .key_sym_w = key_sym_w };
 }
 
 /* Key k (type t) is null at `row`: from the piece's sentinel when the keys
  * are walked, else from the column (ray_vec_is_null). */
 static inline bool grp_key_null(ray_t* kv, const grp_view_t* v, uint32_t k, int8_t t, int64_t row) {
-    return v->key_raw ? ray_raw_is_null(t, v->key_attrs[k], v->key_data[k], row - v->key_base)
+    return v->key_raw ? ray_raw_is_null(t, v->key_sym_w[k], v->key_data[k], row - v->key_base)
                       : ray_vec_is_null(kv, row);
 }
 
-static inline int64_t sym_strlen_raw(const void* data, int64_t row, uint8_t attrs,
+static inline int64_t sym_strlen_raw(const void* data, int64_t row, uint8_t sym_w,
                                      struct ray_sym_domain_s* dom);
 
 /* Pack one row's aggregate input values into an entry's value slots: the
@@ -7495,7 +7580,7 @@ RAY_INLINE void ght_pack_aggs(const ght_layout_t* ly, ray_t* const* agg_vecs,
                 memcpy(&ev[vi], &d, sizeof(d));
             }
             else
-                ev[vi] = read_col_i64(ray_data(ac), row, ac->type, ac->attrs);
+                ev[vi] = read_col_i64(ray_data(ac), row, ac->type, ray_sym_w(ac));
             vi++;
             /* Binary aggregator: the y-side value in the next slot.
              * Non-F64 pairs keep i64 slots (group_pack_y_i64
@@ -7535,28 +7620,28 @@ static void ght_pack_aggs_piece(const ght_layout_t* ly, ray_t* const* agg_vecs,
         uint8_t af2 = ly->agg_flags2[a];
         if (agg_strlen && agg_strlen[a])
             ev[vi] = ac->type == RAY_STR ? (int64_t)((const ray_str_t*)xd)[r].len
-                   : sym_strlen_raw(xd, r, v->agg_attrs[a], ray_sym_vec_domain(ac));
+                   : sym_strlen_raw(xd, r, v->agg_sym_w[a], ray_sym_vec_domain(ac));
         else if ((af & GHT_AF_F64) && !(af2 & GHT_AF2_X_I64)) {
             double d = group_fp_type(ac->type)
                 ? group_fp_at(xd, ac->type, r)
-                : group_pack_i64_as_f64_at(xd, r, ac->type, v->agg_attrs[a],
+                : group_pack_i64_as_f64_at(xd, r, ac->type, v->agg_sym_w[a],
                                            ray_vec_may_have_nulls(ac));
             memcpy(&ev[vi], &d, sizeof(d));
         }
         else
-            ev[vi] = read_col_i64(xd, r, ac->type, v->agg_attrs[a]);
+            ev[vi] = read_col_i64(xd, r, ac->type, v->agg_sym_w[a]);
         vi++;
         if ((af & GHT_AF_BINARY) && agg_vecs2 && agg_vecs2[a]) {
             ray_t* ay = agg_vecs2[a];
             const void* yd = v->agg_ptrs2[a];
             if ((af & GHT_AF_F64) && !(af2 & GHT_AF2_Y_I64)) {
                 double d = group_fp_type(ay->type) ? group_fp_at(yd, ay->type, r)
-                         : group_pack_i64_as_f64_at(yd, r, ay->type, v->agg_attrs2[a],
+                         : group_pack_i64_as_f64_at(yd, r, ay->type, v->agg_sym_w2[a],
                                                     ray_vec_may_have_nulls(ay));
                 memcpy(&ev[vi], &d, sizeof(d));
             }
             else
-                ev[vi] = group_pack_y_i64_at(yd, r, ay->type, v->agg_attrs2[a],
+                ev[vi] = group_pack_y_i64_at(yd, r, ay->type, v->agg_sym_w2[a],
                                              ray_vec_may_have_nulls(ay));
             vi++;
         }
@@ -7591,7 +7676,7 @@ static ray_t* group_idx_walk(ray_col_src_t* const* srcs, const void* const* plai
     for (uint32_t s = 0; s < n; s++) {
         pc[s] = (ray_col_piece_t){ 0 };
         if (!srcs[s]) continue;
-        pc[s].attrs = srcs[s]->attrs;
+        pc[s].sym_w = srcs[s]->sym_w;
         pc[s].may_null = srcs[s]->may_null;
         pc[s].dom = srcs[s]->dom;
         if (!plain[s]) ray_col_cursor_init(&cur[s], srcs[s]);
@@ -7605,9 +7690,9 @@ static ray_t* group_idx_walk(ray_col_src_t* const* srcs, const void* const* plai
             if (plain[s]) { pc[s].data = (const char*)plain[s] + (size_t)b * ray_col_src_esz(src); continue; }
             const ray_col_range_t* v;
             if ((err = ray_col_cursor_at(&cur[s], b, &v)) != NULL) break;
-            uint8_t vesz = ray_sym_elem_size(v->type, v->attrs);
+            uint8_t vesz = ray_sym_elem_size(v->type, v->sym_w);
             pc[s].data = (const char*)v->data + (size_t)(b - v->start) * vesz;
-            pc[s].attrs = v->attrs; pc[s].may_null = v->may_null;
+            pc[s].sym_w = v->sym_w; pc[s].may_null = v->may_null;
             pc[s].str_pool = v->str_pool; pc[s].dom = v->dom;
             if (v->start + v->n < e) e = v->start + v->n;
         }
@@ -7643,23 +7728,23 @@ static void grp_view_bind(const grp_piece_ctx_t* pc, int64_t b, const ray_col_pi
     if (rr->keys_walked) {
         for (uint32_t k = 0; k < nk; k++) {
             kd[k] = (void*)p[k].data;
-            kat[k] = rr->key_types[k] == RAY_SYM ? p[k].attrs : pc->whole->key_attrs[k];
+            kat[k] = rr->key_types[k] == RAY_SYM ? p[k].sym_w : pc->whole->key_sym_w[k];
         }
         v->key_data = kd;
-        v->key_attrs = kat;
+        v->key_sym_w = kat;
         v->key_base = b;
         v->key_raw = true;
     }
     for (uint32_t a = 0; a < na; a++) {
         ap[a] = p[nk + a].data;          /* NULL for an input without a source */
-        at[a] = p[nk + a].attrs;
+        at[a] = p[nk + a].sym_w;
         ap2[a] = p[nk + na + a].data;
-        at2[a] = p[nk + na + a].attrs;
+        at2[a] = p[nk + na + a].sym_w;
     }
     v->agg_ptrs = ap;
     v->agg_ptrs2 = ap2;
-    v->agg_attrs = at;
-    v->agg_attrs2 = at2;
+    v->agg_sym_w = at;
+    v->agg_sym_w2 = at2;
     v->row_base = b;
 }
 
@@ -7724,7 +7809,7 @@ static void group_rows_body(void* vctx, const grp_view_t* v, uint32_t wid,
     ray_t* rowsel = c->rowsel;
     const int64_t* match_idx = c->match_idx;
     void* const* key_data = v->key_data;
-    const uint8_t* key_attrs = v->key_attrs;
+    const uint8_t* key_sym_w = v->key_sym_w;
     const int64_t kb = v->key_base;   /* keys are read at row - kb */
     const ght_layout_t* ly = &ht->layout;
     uint16_t nk = ly->n_keys;
@@ -7774,7 +7859,7 @@ static void group_rows_body(void* vctx, const grp_view_t* v, uint32_t wid,
         int64_t* ek = (int64_t*)(ebuf + 8);
         if (ly->any_inline_str) {
             /* inline STR: a wide-key layout, whose keys are whole columns */
-            h = inline_build_keys(ly, key_types, c->key_data, key_attrs,
+            h = inline_build_keys(ly, key_types, c->key_data, key_sym_w,
                                   ht->key_pool, key_vecs, any_nullable, row, ebuf + 8);
         } else {
         /* Non-inline keys are 8 B each, so the null-mask words start at ek[nk]
@@ -7794,7 +7879,7 @@ static void group_rows_body(void* vctx, const grp_view_t* v, uint32_t wid,
                     nullw[k >> 6] |= (int64_t)((uint64_t)1 << (k & 63));
                     ek[k] = 0;
                 } else {
-                    ek[k] = read_col_i64(key_data[k], row - kb, key_types[k], key_attrs[k]);
+                    ek[k] = read_col_i64(key_data[k], row - kb, key_types[k], key_sym_w[k]);
                 }
             }
             h = ght_hash_lanes(ek, (uint32_t)nk + null_words);
@@ -7820,7 +7905,7 @@ static void group_rows_body(void* vctx, const grp_view_t* v, uint32_t wid,
                 ek[k] = kv;
                 kh = ray_hash_f64(dv);
             } else {
-                int64_t kv = read_col_i64(key_data[k], row - kb, t, key_attrs[k]);
+                int64_t kv = read_col_i64(key_data[k], row - kb, t, key_sym_w[k]);
                 ek[k] = kv;
                 kh = ray_hash_i64(kv);
             }
@@ -7844,7 +7929,7 @@ static void group_rows_body(void* vctx, const grp_view_t* v, uint32_t wid,
 }
 
 void group_rows_range(group_ht_t* ht, void** key_data, int8_t* key_types,
-                              uint8_t* key_attrs, ray_t** key_vecs, ray_t** agg_vecs,
+                              uint8_t* key_sym_w, ray_t** key_vecs, ray_t** agg_vecs,
                               ray_t** agg_vecs2,
                               uint8_t* agg_strlen,
                               ray_t* rowsel,
@@ -7855,7 +7940,7 @@ void group_rows_range(group_ht_t* ht, void** key_data, int8_t* key_types,
         .agg_vecs = agg_vecs, .agg_vecs2 = agg_vecs2, .agg_strlen = agg_strlen,
         .rowsel = rowsel, .match_idx = match_idx,
     };
-    grp_view_t v = grp_view_whole(key_data, key_attrs);
+    grp_view_t v = grp_view_whole(key_data, key_sym_w);
     group_rows_body(&c, &v, 0, start, end);
 }
 
@@ -8168,7 +8253,7 @@ typedef struct {
     void**       key_data;
     const void** key_pool;        /* [n_keys] str-pool base per wide STR key (NULL else) */
     int8_t*      key_types;
-    uint8_t*     key_attrs;
+    uint8_t*     key_sym_w;
     ray_t**      key_vecs;
     uint8_t      nullable_mask;   /* 0/1: any key may be null (see build) */
     ray_t**       agg_vecs;
@@ -8208,7 +8293,7 @@ static void radix_phase1_body(void* ctx, const grp_view_t* v, uint32_t worker_id
                               int64_t start, int64_t end) {
     radix_phase1_ctx_t* c = (radix_phase1_ctx_t*)ctx;
     void* const* key_data = v->key_data;
-    const uint8_t* key_attrs = v->key_attrs;
+    const uint8_t* key_sym_w = v->key_sym_w;
     const int64_t kb = v->key_base;   /* keys are read at row - kb */
     const ght_layout_t* ly = &c->layout;
     radix_buf_t* my_bufs = &c->bufs[(size_t)worker_id * c->n_parts];
@@ -8283,10 +8368,10 @@ static void radix_phase1_body(void* ctx, const grp_view_t* v, uint32_t worker_id
             for (uint32_t k = 0; k < nk; k++) {
                 if (contiguous)
                     group_keys_gather_seq(stage[k], key_data[k], rowbuf[0] - kb, m,
-                                          c->key_types[k], key_attrs[k]);
+                                          c->key_types[k], key_sym_w[k]);
                 else
                     group_keys_gather(stage[k], key_data[k], rowbuf, kb, m,
-                                      c->key_types[k], key_attrs[k]);
+                                      c->key_types[k], key_sym_w[k]);
             }
             for (uint32_t j = 0; j < m; j++) {
                 int64_t row = rowbuf[j];
@@ -8312,7 +8397,7 @@ static void radix_phase1_body(void* ctx, const grp_view_t* v, uint32_t worker_id
         uint64_t h = 0;
         if (inline_str) {
             /* inline STR: a wide-key layout, whose keys are whole columns */
-            h = inline_build_keys(ly, c->key_types, c->key_data, key_attrs,
+            h = inline_build_keys(ly, c->key_types, c->key_data, key_sym_w,
                                   c->key_pool, c->key_vecs, nullable, row,
                                   keybuf);
         } else {
@@ -8335,7 +8420,7 @@ static void radix_phase1_body(void* ctx, const grp_view_t* v, uint32_t worker_id
                     keys[k] = 0;
                 } else {
                     keys[k] = read_col_i64(key_data[k], row - kb, c->key_types[k],
-                                           key_attrs[k]);
+                                           key_sym_w[k]);
                 }
             }
             h = ght_hash_lanes(keys, (uint32_t)nk + null_words);
@@ -8359,7 +8444,7 @@ static void radix_phase1_body(void* ctx, const grp_view_t* v, uint32_t worker_id
                 keys[k] = kv;
                 kh = ray_hash_f64(dv);
             } else {
-                int64_t kv = read_col_i64(key_data[k], row - kb, t, key_attrs[k]);
+                int64_t kv = read_col_i64(key_data[k], row - kb, t, key_sym_w[k]);
                 keys[k] = kv;
                 kh = ray_hash_i64(kv);
             }
@@ -8381,7 +8466,7 @@ static void radix_phase1_body(void* ctx, const grp_view_t* v, uint32_t worker_id
 
 static void radix_phase1_fn(void* ctx, uint32_t worker_id, int64_t start, int64_t end) {
     radix_phase1_ctx_t* c = (radix_phase1_ctx_t*)ctx;
-    grp_view_t v = grp_view_whole(c->key_data, c->key_attrs);
+    grp_view_t v = grp_view_whole(c->key_data, c->key_sym_w);
     grp_run(c, radix_phase1_body, &v, &c->rr, c->match_idx ? NULL : c->rowsel, NULL,
             worker_id, start, end);
 }
@@ -8448,7 +8533,7 @@ typedef struct {
     const uint32_t* group_out;      /* flat partition gid -> first-seen output row */
     char**        key_dsts;
     int8_t*       key_types;
-    uint8_t*      key_attrs;
+    uint8_t*      key_sym_w;
     uint8_t*      key_esizes;
     uint32_t      n_keys;         /* full width — a uint8 here wrapped 256 keys to 0 */
     agg_out_t*    agg_outs;
@@ -8557,7 +8642,7 @@ static void radix_phase3_fn(void* ctx, uint32_t worker_id, int64_t start, int64_
                 } else if (kt == RAY_F64) {
                     memcpy(dst + doff, &kv, 8);
                 } else {
-                    write_col_i64(dst, di, kv, kt, c->key_attrs[k]);
+                    write_col_i64(dst, di, kv, kt, c->key_sym_w[k]);
                 }
             }
 
@@ -8709,7 +8794,7 @@ static void radix_phase3_fn(void* ctx, uint32_t worker_id, int64_t start, int64_
                      * a fixed 8-byte store overshoots a narrower slot,
                      * corrupting/segfaulting past index 0. */
                     topk_write_i64(ao->dst, di, v,
-                                   ray_sym_elem_size(ao->out_type, ao->vec->attrs));
+                                   ray_sym_elem_size(ao->out_type, ray_sym_w(ao->vec)));
                 }
             }
         }
@@ -8895,7 +8980,7 @@ static inline uint32_t group_merge_row(group_ht_t* ht,
 typedef struct {
     void**         key_data;
     int8_t*        key_types;
-    uint8_t*       key_attrs;
+    uint8_t*       key_sym_w;
     ray_t**        key_vecs;
     ray_t**        agg_vecs;        /* may be NULL for pure COUNT (n_agg_vals==0) */
     ray_t**        agg_vecs2;
@@ -8962,7 +9047,7 @@ static void radix_v2_phase1_body(void* ctx, const grp_view_t* v, uint32_t worker
     char* ebuf = tk->ebuf;
     const void** kpool = tk->kpool;
     void* const* key_data = v->key_data;
-    const uint8_t* key_attrs = v->key_attrs;
+    const uint8_t* key_sym_w = v->key_sym_w;
     const int64_t kb = v->key_base;   /* keys are read at row - kb */
 
     /* Partition-major fast path (spec Part A): stage a morsel of rows
@@ -9035,7 +9120,7 @@ static void radix_v2_phase1_body(void* ctx, const grp_view_t* v, uint32_t worker
                         if (!v2_packed) kh = ray_hash_f64(dv);
                     } else {
                         int64_t kv = read_col_i64(key_data[k], row - kb, t,
-                                                  key_attrs[k]);
+                                                  key_sym_w[k]);
                         mk[(size_t)mn * nk + k] = kv;
                         if (!v2_packed) kh = ray_hash_i64(kv);
                     }
@@ -9142,7 +9227,7 @@ v2_morsel_done:
         int64_t* ek = (int64_t*)(ebuf + 8);
         if (inline_str) {
             /* inline STR: a wide-key layout, whose keys are whole columns */
-            h = inline_build_keys(ly, c->key_types, c->key_data, key_attrs,
+            h = inline_build_keys(ly, c->key_types, c->key_data, key_sym_w,
                                   kpool, c->key_vecs, nullable, row, ebuf + 8);
         } else {
         int64_t* nullw = ek + nk;   /* null-mask words at key_off[nk]==nk*8 */
@@ -9160,7 +9245,7 @@ v2_morsel_done:
                     nullw[k >> 6] |= (int64_t)((uint64_t)1 << (k & 63));
                     ek[k] = 0;
                 } else {
-                    ek[k] = read_col_i64(key_data[k], row - kb, c->key_types[k], key_attrs[k]);
+                    ek[k] = read_col_i64(key_data[k], row - kb, c->key_types[k], key_sym_w[k]);
                 }
             }
             h = ght_hash_lanes(ek, (uint32_t)nk + null_words);
@@ -9184,7 +9269,7 @@ v2_morsel_done:
                 ek[k] = kv;
                 kh = ray_hash_f64(dv);
             } else {
-                int64_t kv = read_col_i64(key_data[k], row - kb, t, key_attrs[k]);
+                int64_t kv = read_col_i64(key_data[k], row - kb, t, key_sym_w[k]);
                 ek[k] = kv;
                 kh = ray_hash_i64(kv);
             }
@@ -9281,7 +9366,7 @@ static void radix_v2_phase1_fn(void* ctx, uint32_t worker_id,
         }
     }
     radix_v2_task_t tk = { c, my_hts, masks, ebuf, kpool, hist };
-    grp_view_t v = grp_view_whole(c->key_data, c->key_attrs);
+    grp_view_t v = grp_view_whole(c->key_data, c->key_sym_w);
     grp_run(&tk, radix_v2_phase1_body, &v, &c->rr, c->match_idx ? NULL : c->rowsel,
             c->rr.staged ? c->match_idx : NULL, worker_id, start, end);
     scratch_free(hist_hdr);
@@ -9391,7 +9476,7 @@ static ray_t* group_sel_walk(ray_col_src_t* const* srcs, const void* const* plai
 typedef struct {
     const void* key_data;
     int8_t      key_type;
-    uint8_t     key_attrs;
+    uint8_t     key_sym_w;
     int64_t*    per_worker_min;  /* [n_workers] */
     int64_t*    per_worker_max;  /* [n_workers] */
     uint32_t    n_workers;
@@ -9403,7 +9488,7 @@ typedef struct {
     _Atomic(int)*    abort_flag;
     /* Range reads (R-WALK).  src NULL: key_data is the whole column (row
      * base 0).  A staged key (generation 2) is read by pieces: key_data and
-     * key_attrs then describe the piece starting at row_base.  scan_chunk:
+     * key_sym_w then describe the piece starting at row_base.  scan_chunk:
      * NULL scans every row; else only the directory chunks marked 1 (the
      * others' bounds came from their statistics). */
     int64_t          row_base;
@@ -9453,7 +9538,7 @@ static void minmax_scan_body(minmax_ctx_t* c, uint32_t worker_id, int64_t start,
     if (t == RAY_I64 || t == RAY_TIMESPAN || t == RAY_TIMESTAMP)
         MINMAX_SEG_LOOP(int64_t, );
     else if (RAY_IS_SYM(t)) {
-        uint8_t w = c->key_attrs & RAY_SYM_W_MASK;
+        uint8_t w = c->key_sym_w;
         if (w == RAY_SYM_W64) MINMAX_SEG_LOOP(int64_t, );
         else if (w == RAY_SYM_W32) MINMAX_SEG_LOOP(uint32_t, );
         else if (w == RAY_SYM_W16) MINMAX_SEG_LOOP(uint16_t, );
@@ -9481,7 +9566,7 @@ static void minmax_piece(void* ctx, uint32_t wid, int64_t b, int64_t e, const ra
     if (atomic_load_explicit(c->abort_flag, memory_order_relaxed)) return;
     minmax_ctx_t local = *c;
     local.key_data = p[0].data;
-    local.key_attrs = p[0].attrs;
+    local.key_sym_w = p[0].sym_w;
     local.row_base = b;
     minmax_scan_body(&local, wid, b, e);
     atomic_fetch_add_explicit(&ray_group_minmax_staged_rows_ctr, e - b, memory_order_relaxed);
@@ -9879,7 +9964,7 @@ static void emit_agg_columns(ray_t** result, ray_graph_t* g, const ray_op_ext_t*
             if (agg_op == OP_PROD && nn == 0 && ext->n_keys == 0) {
                 if (out_type == RAY_F64) ((double*)ray_data(new_col))[gi] = 1.0;
                 else topk_write_i64(ray_data(new_col), gi, 1,
-                                    ray_sym_elem_size(out_type, new_col->attrs));
+                                    ray_sym_elem_size(out_type, ray_sym_w(new_col)));
                 continue;
             }
             if (out_type == RAY_F64 || out_type == RAY_F32) {
@@ -10013,7 +10098,7 @@ static void emit_agg_columns(ray_t** result, ray_graph_t* g, const ray_op_ext_t*
                  * 8-byte int64 store overshoots narrow slots, leaving every
                  * group past index 0 unwritten (correct only at gi==0). */
                 topk_write_i64(ray_data(new_col), gi, v,
-                               ray_sym_elem_size(out_type, new_col->attrs));
+                               ray_sym_elem_size(out_type, ray_sym_w(new_col)));
             }
         }
         /* Generate unique column name: base_name + agg suffix (e.g. "v1_sum") */
@@ -10088,7 +10173,7 @@ typedef struct {
     uint32_t       n_accums;     /* number of accumulator sets (may < pool workers) */
     void**         key_ptrs;     /* key data pointers [n_keys] */
     int8_t*        key_types;    /* key type codes [n_keys] */
-    uint8_t*       key_attrs;    /* key attrs for RAY_SYM width [n_keys] */
+    uint8_t*       key_sym_w;    /* key RAY_SYM width codes [n_keys] */
     uint8_t*       key_esz;      /* pre-computed per-key elem size [n_keys] */
     int64_t*       key_mins;     /* per-key minimum [n_keys] */
     int64_t*       key_strides;  /* per-key stride [n_keys] */
@@ -10119,18 +10204,18 @@ typedef struct {
     ray_sym_domain_raw_t* agg_raw;
     uint8_t*       agg_raw_ok;
     /* Range reads (R-WALK).  A plain context (staged false) reads whole
-     * columns: row_base 0, srcs/plain/piece_attrs/fail unused.  A staged
+     * columns: row_base 0, srcs/plain/piece_sym_w/fail unused.  A staged
      * one (some key or input is generation 2) runs each task through
      * ray_col_walk over n_src sources, the keys first, then the inputs,
      * then the binary aggregates' y-sides: key_ptrs / agg_ptrs / agg_ptrs2
-     * then address row row_base of the piece, and piece_attrs[i] is source
+     * then address row row_base of the piece, and piece_sym_w[i] is source
      * i's SYM width there.  Rows stay absolute (selection, FIRST/LAST,
      * fused-product terms); only the piece reads subtract row_base. */
     int64_t          row_base;
     ray_col_src_t**  srcs;         /* [n_src]; NULL: nothing read (COUNT, fused, absent) */
     const void**     plain;        /* [n_src]: a ready source's base, NULL for a staged one */
     uint32_t         n_src;
-    const uint8_t*   piece_attrs;
+    const uint8_t*   piece_sym_w;
     ray_scan_fail_t* fail;
     bool             staged;
     /* Per-agg STR descriptors of a strlen fusion's column, resolved once
@@ -10141,12 +10226,12 @@ typedef struct {
     int32_t        sl_agg;
 } da_ctx_t;
 
-/* SYM attrs (width) of agg input a: the piece's when staged.  `staged` is
+/* SYM width code of agg input a: the piece's when staged.  `staged` is
  * a compile-time constant in every caller: the plain instances fold the
  * piece test away. */
-static inline uint8_t da_agg_attrs(const da_ctx_t* c, uint32_t a, const bool staged) {
-    if (staged && c->piece_attrs) return c->piece_attrs[c->n_keys + a];
-    return c->agg_cols[a] ? c->agg_cols[a]->attrs : 0;
+static inline uint8_t da_agg_sym_w(const da_ctx_t* c, uint32_t a, const bool staged) {
+    if (staged && c->piece_sym_w) return c->piece_sym_w[c->n_keys + a];
+    return c->agg_cols[a] ? ray_sym_w(c->agg_cols[a]) : 0;
 }
 
 typedef struct {
@@ -10446,13 +10531,13 @@ DEFINE_DA_COMPOSITE_GID_TYPED(i32, int32_t)
 DEFINE_DA_COMPOSITE_GID_TYPED(i64, int64_t)
 #undef DEFINE_DA_COMPOSITE_GID_TYPED
 
-static inline void da_read_val(const void* ptr, int8_t type, uint8_t attrs,
+static inline void da_read_val(const void* ptr, int8_t type, uint8_t sym_w,
                                int64_t r, double* out_f64, int64_t* out_i64) {
     if (group_fp_type(type)) {
         *out_f64 = group_fp_at(ptr, type, r);
         *out_i64 = NULL_I64;
     } else {
-        *out_i64 = read_col_i64(ptr, r, type, attrs);
+        *out_i64 = read_col_i64(ptr, r, type, sym_w);
         *out_f64 = (double)*out_i64;
     }
 }
@@ -10482,7 +10567,7 @@ static inline int64_t group_strlen_at(const ray_t* col, int64_t row) {
      * the domain lock; positions past the mapped prefix and other domains
      * resolve as before. */
     {
-        int64_t sid = ray_read_sym(ray_data((ray_t*)col), row, col->type, col->attrs);
+        int64_t sid = ray_read_sym(ray_data((ray_t*)col), row, col->type, ray_sym_w(col));
         ray_sym_domain_raw_t raw;
         if (ray_sym_domain_raw_pin(ray_sym_vec_domain((ray_t*)col), &raw) && sid >= 0 && sid < raw.count) {
             int64_t sl;
@@ -10495,10 +10580,10 @@ static inline int64_t group_strlen_at(const ray_t* col, int64_t row) {
 }
 
 /* group_strlen_at's SYM arm on a raw id array: element `row` of `data`
- * (width from attrs), resolved over `dom`.  Id 0 is the null (length 0). */
-static inline int64_t sym_strlen_raw(const void* data, int64_t row, uint8_t attrs,
+ * (width code sym_w), resolved over `dom`.  Id 0 is the null (length 0). */
+static inline int64_t sym_strlen_raw(const void* data, int64_t row, uint8_t sym_w,
                                      struct ray_sym_domain_s* dom) {
-    int64_t sid = ray_read_sym(data, row, RAY_SYM, attrs);
+    int64_t sid = ray_read_sym(data, row, RAY_SYM, sym_w);
     if (sid == 0) return 0;
     ray_sym_domain_raw_t raw;
     if (ray_sym_domain_raw_pin(dom, &raw) && sid > 0 && sid < raw.count) {
@@ -10527,7 +10612,7 @@ static inline int64_t group_strlen_at_cached(const ray_t* col, int64_t row,
     if (col->type == RAY_SYM && sym_strings &&
         ray_sym_vec_domain((ray_t*)col) == ray_sym_runtime_domain()) {
         int64_t sym_id = ray_read_sym(ray_data((ray_t*)col), row,
-                                      col->type, col->attrs);
+                                      col->type, ray_sym_w(col));
         if (sym_id < 0 || (uint64_t)sym_id >= sym_count) return 0;
         ray_t* atom = sym_strings[sym_id];
         return atom ? (int64_t)ray_str_len(atom) : 0;
@@ -10536,7 +10621,7 @@ static inline int64_t group_strlen_at_cached(const ray_t* col, int64_t row,
 }
 
 /* SUM/AVG(strlen scan): *out_vec is the STR / SYM column, plain when it is
- * ready, else (an encoded SYM column) its RAY_ENCCOL, which the caller binds
+ * ready, else (an encoded SYM column) its Stored vector, which the caller binds
  * and reads by range.  An encoded STR column is read through its plain
  * column (R-RANDOM), materialized here, so every route reads what it reads
  * at generation 0: declining left the input to the expression path, whose
@@ -10567,7 +10652,7 @@ static bool try_strlen_sumavg_input(ray_graph_t* g, ray_t* tbl,
         }
     }
     if (!col) return false;
-    if (col->type != RAY_ENCCOL && col->type != RAY_STR && col->type != RAY_SYM) return false;
+    if (!ray_is_stored(col) && col->type != RAY_STR && col->type != RAY_SYM) return false;
     *out_vec = col;
     return true;
 }
@@ -10794,14 +10879,14 @@ struct scalar_ctx_s {
     const bool*    agg_int_null_has;
     int64_t*       agg_int_null_sentinel;
     /* Range reads (R-WALK).  A plain context (staged false) reads whole
-     * columns: row_base 0, srcs/plain/piece_attrs/fail unused.  A staged
+     * columns: row_base 0, srcs/plain/piece_sym_w/fail unused.  A staged
      * one (some input is generation 2) runs each task through
      * ray_col_walk: agg_ptrs[a] then address row row_base of the piece,
-     * and piece_attrs[a] is the piece's SYM width. */
+     * and piece_sym_w[a] is the piece's SYM width. */
     int64_t          row_base;
     ray_col_src_t**  srcs;         /* per input; NULL: no column read (COUNT, fused, absent) */
     const void**     plain;        /* per input: a ready source's base, NULL for a staged one */
-    const uint8_t*   piece_attrs;
+    const uint8_t*   piece_sym_w;
     ray_scan_fail_t* fail;
     bool             staged;
     /* Chunk route (sc_rows): per input, the earlier input reading the same
@@ -10838,10 +10923,10 @@ static void scalar_chunk_acc(const scalar_ctx_t* c, int64_t k, da_accum_t* acc) 
     if (c->off_var_n)  acc->var_n     = blk + c->off_var_n;
 }
 
-/* SYM attrs (width) of input a in this context: the piece's when staged. */
-static inline uint8_t scalar_attrs(const scalar_ctx_t* c, uint32_t a) {
-    if (c->piece_attrs) return c->piece_attrs[a];
-    return c->agg_cols[a] ? c->agg_cols[a]->attrs : 0;
+/* SYM width code of input a in this context: the piece's when staged. */
+static inline uint8_t scalar_sym_w(const scalar_ctx_t* c, uint32_t a) {
+    if (c->piece_sym_w) return c->piece_sym_w[a];
+    return c->agg_cols[a] ? ray_sym_w(c->agg_cols[a]) : 0;
 }
 
 /* The domain SYM input a's ids resolve over (the bound source's when the
@@ -10863,15 +10948,15 @@ static void scalar_piece(void* ctx, uint32_t wid, int64_t b, int64_t e, const ra
     scalar_ctx_t local = *pc->c;
     uint32_t n = local.n_aggs ? local.n_aggs : 1;
     void* ptrs[n];
-    uint8_t attrs[n];
+    uint8_t sw[n];
     for (uint32_t a = 0; a < local.n_aggs; a++) {
         uint32_t q = local.alias ? local.alias[a] : a;
         ptrs[a] = (void*)p[q].data;     /* NULL for an input without a source */
-        attrs[a] = p[q].attrs;
+        sw[a] = p[q].sym_w;
     }
     local.row_base = b;
     local.agg_ptrs = ptrs;
-    local.piece_attrs = attrs;
+    local.piece_sym_w = sw;
     pc->body(&local, wid, b, e);
 }
 
@@ -10889,7 +10974,7 @@ static void scalar_run_staged(scalar_ctx_t* c, uint32_t wid, int64_t start, int6
 }
 
 static inline int64_t scalar_i64_at(const void* ptr, int8_t type, int64_t r) {
-    return read_col_i64(ptr, r, type, 0);  /* attrs=0: agg columns are numeric, never SYM */
+    return read_col_i64(ptr, r, type, 0);  /* width 0: agg columns are numeric, never SYM */
 }
 
 /* The wrapping int64 sum of rows [start, end) of a column, each read as
@@ -11222,13 +11307,15 @@ static ray_t* agg_unstage(ray_col_src_t* src, ray_t** vec, uint8_t* owned) {
  * a route reads the column's type, SYM width and domain (layouts, emits);
  * NULL on OOM. */
 static ray_t* group_src_standin(const ray_col_src_t* s) {
-    ray_t* v = s->type == RAY_SYM ? ray_sym_vec_new(s->attrs & RAY_SYM_W_MASK, 0)
+    ray_t* v = s->type == RAY_SYM ? ray_sym_vec_new(s->sym_w, 0)
                                   : ray_vec_new(s->type, 0);
     if (!v || RAY_IS_ERR(v)) {
         if (v) ray_error_free(v);
         return NULL;
     }
-    if (s->type == RAY_SYM && s->obj->type == RAY_ENCCOL) ray_enccol_adopt_domain(v, s->obj);
+    if (s->type == RAY_SYM && ray_is_stored(s->obj)) ray_enccol_adopt_domain(v, s->obj);
+    else if (s->type == RAY_SYM && s->obj && s->obj->type == RAY_SYM)
+        ray_sym_vec_adopt_domain(v, s->obj);         /* a Dict / Const source's cells are of its domain */
     v->len = 0;
     return v;
 }
@@ -11314,7 +11401,7 @@ static inline void scalar_accum_agg(scalar_ctx_t* c, da_accum_t* acc, int64_t r,
                 if (!c->agg_cols[a]) {
                     /* Encoded SYM: read the current piece, not a whole column. */
                     iv = sym_strlen_raw(c->agg_ptrs[a], r - c->row_base,
-                                        scalar_attrs(c, a), scalar_sym_dom(c, a));
+                                        scalar_sym_w(c, a), scalar_sym_dom(c, a));
                 } else {
                     /* STR: the descriptor's length (a null is the empty
                      * string, length 0); SYM: a FILE-domain id from the pinned
@@ -11323,7 +11410,7 @@ static inline void scalar_accum_agg(scalar_ctx_t* c, da_accum_t* acc, int64_t r,
                         iv = (int64_t)c->agg_str[a][r].len;
                     } else if (c->agg_raw_ok[a]) {   /* a pinned SYM column */
                         const ray_t* scol = c->agg_cols[a];
-                        int64_t sid = ray_read_sym(ray_data((ray_t*)scol), r, RAY_SYM, scol->attrs);
+                        int64_t sid = ray_read_sym(ray_data((ray_t*)scol), r, RAY_SYM, ray_sym_w(scol));
                         if (sid > 0 && sid < c->agg_raw[a].count) {
                             int64_t sl;
                             sl = raw_len_or0(&c->agg_raw[a], sid);
@@ -11337,7 +11424,7 @@ static inline void scalar_accum_agg(scalar_ctx_t* c, da_accum_t* acc, int64_t r,
                 }
                 fv = (double)iv;
             } else {
-                da_read_val(c->agg_ptrs[a], c->agg_types[a], scalar_attrs(c, a),
+                da_read_val(c->agg_ptrs[a], c->agg_types[a], scalar_sym_w(c, a),
                             r - c->row_base, &fv, &iv);
             }
         }
@@ -11915,7 +12002,7 @@ static int64_t sc_sel_rows(ray_t* sel, int64_t lo, int64_t hi) {
 static ray_enccol_t* sc_unit_col(const sc_chunk_ctx_t* cc, uint32_t a, const sc_unit_t* u, ray_t** obj) {
     const ray_col_src_t* s = cc->c->srcs[a];
     ray_t* o = s->obj;
-    if (!o || o->type != RAY_ENCCOL) return NULL;
+    if (!o || !ray_is_stored(o)) return NULL;
     ray_enccol_t* e = ray_enccol_of(o);
     if (!e || e->kind != RAY_ENCCOL_SINGLE || e->synthetic || e->type != s->type ||
         e->len != cc->nrows || u->chunk >= e->n_chunks) return NULL;
@@ -12187,22 +12274,22 @@ static void scalar_red_chunk_fn(void* ctx, uint32_t wid, int64_t start, int64_t 
 RAY_INLINE int64_t da_strlen_at(const da_ctx_t* c, uint32_t a, int64_t r, int64_t rr,
                                 const bool staged) {
     const ray_t* col = c->agg_cols[a];
-    if (staged && c->piece_attrs && col->type == RAY_SYM) {
+    if (staged && c->piece_sym_w && col->type == RAY_SYM) {
         /* staged context: the id from the piece (row rr); agg_cols[a] is
          * the column or its stand-in, carrying the domain */
-        int64_t sid = ray_read_sym(c->agg_ptrs[a], rr, RAY_SYM, da_agg_attrs(c, a, staged));
+        int64_t sid = ray_read_sym(c->agg_ptrs[a], rr, RAY_SYM, da_agg_sym_w(c, a, staged));
         if (sid == 0) return 0;
         if (c->agg_raw_ok && c->agg_raw_ok[a] && sid > 0 && sid < c->agg_raw[a].count) {
             int64_t sl;
             sl = raw_len_or0(&c->agg_raw[a], sid);
             return (int64_t)sl;
         }
-        return sym_strlen_raw(c->agg_ptrs[a], rr, da_agg_attrs(c, a, staged), ray_sym_vec_domain((ray_t*)col));
+        return sym_strlen_raw(c->agg_ptrs[a], rr, da_agg_sym_w(c, a, staged), ray_sym_vec_domain((ray_t*)col));
     }
     /* STR: descriptors resolved once at setup (every strlen-on-STR agg). */
     if (col->type == RAY_STR) return (int64_t)c->agg_str[a][r].len;
     if (col->type == RAY_SYM) {
-        int64_t sid = ray_read_sym(ray_data((ray_t*)col), r, RAY_SYM, col->attrs);
+        int64_t sid = ray_read_sym(ray_data((ray_t*)col), r, RAY_SYM, ray_sym_w(col));
         if (sid == 0) return 0;
         if (c->agg_raw_ok && c->agg_raw_ok[a] && sid > 0 && sid < c->agg_raw[a].count) {
             int64_t sl;
@@ -12218,6 +12305,8 @@ RAY_INLINE int64_t da_strlen_at(const da_ctx_t* c, uint32_t a, int64_t r, int64_
  * otherwise. */
 static inline bool da_sym_lex_lt(const da_ctx_t* c, uint32_t a_idx, int64_t x, int64_t y) {
     if (x == y) return false;
+    if (c->agg_raw_ok && c->agg_raw_ok[a_idx] &&
+        ray_sym_domain_cells_ordered(c->agg_raw[a_idx].dom, x, y)) return x < y;
     if (c->agg_raw_ok && c->agg_raw_ok[a_idx] && x >= 0 && y >= 0 &&
         x < c->agg_raw[a_idx].count && y < c->agg_raw[a_idx].count) {
         size_t lx, ly;
@@ -12328,7 +12417,7 @@ RAY_INLINE void da_accum_row_body(da_ctx_t* c, da_accum_t* acc, int32_t gid, int
                  * INT_MIN value in a HAS_NULLS column is indistinguishable
                  * from a null and is dropped — this is the standard cost of
                  * sentinel-based null encoding for integers. */
-                int64_t v = read_col_i64(c->agg_ptrs[a], rr, c->agg_types[a], da_agg_attrs(c, a, staged));
+                int64_t v = read_col_i64(c->agg_ptrs[a], rr, c->agg_types[a], da_agg_sym_w(c, a, staged));
                 if (RAY_LIKELY(!((inm >> a) & 1) || v != c->agg_int_null_sentinel[a])) {
                     if (acc->sum_hi) ray_i128_add(&acc->sum_hi[idx], (uint64_t*)&acc->sum[idx].i, v);
                     else acc->sum[idx].i = wrap_add_i64(acc->sum[idx].i, v);
@@ -12376,7 +12465,7 @@ RAY_INLINE void da_accum_row_body(da_ctx_t* c, da_accum_t* acc, int32_t gid, int
             if (RAY_UNLIKELY(len == 0) && acc->sl_null) acc->sl_null[idx]++;
             continue;
         } else {
-            da_read_val(c->agg_ptrs[a], c->agg_types[a], da_agg_attrs(c, a, staged), rr, &fv, &iv);
+            da_read_val(c->agg_ptrs[a], c->agg_types[a], da_agg_sym_w(c, a, staged), rr, &fv, &iv);
         }
         uint16_t op = c->agg_ops[a];
         bool is_f = group_fp_type(c->agg_types[a]);
@@ -12537,7 +12626,7 @@ da_sid_len_slow(const da_ctx_t* c, uint32_t a, int64_t r) {
 
 static int64_t __attribute__((noinline, cold))
 da_sid_len_piece_slow(const da_ctx_t* c, uint32_t a, int64_t rr) {
-    return sym_strlen_raw(c->agg_ptrs[a], rr, da_agg_attrs(c, a, true),
+    return sym_strlen_raw(c->agg_ptrs[a], rr, da_agg_sym_w(c, a, true),
                           ray_sym_vec_domain((ray_t*)c->agg_cols[a]));
 }
 
@@ -12585,7 +12674,7 @@ RAY_INLINE void da_accum_strlen_range(da_ctx_t* c, da_accum_t* acc,
     /* Staged admission is SYM only; STR retains its whole-column descriptors. */
     const ray_str_t* desc = staged ? NULL : c->agg_str[sa];
     const void* ids = desc ? NULL : (staged ? c->agg_ptrs[sa] : ray_data((ray_t*)col));
-    const uint8_t sw = (staged ? da_agg_attrs(c, sa, true) : col->attrs) & RAY_SYM_W_MASK;
+    const uint8_t sw = staged ? da_agg_sym_w(c, sa, true) : ray_sym_w(col);
     const ray_sym_domain_raw_t* raw =
         (!desc && c->agg_raw_ok && c->agg_raw_ok[sa]) ? &c->agg_raw[sa] : NULL;
     const bool rt = !staged && !desc && c->sym_strings &&
@@ -12696,7 +12785,7 @@ RAY_INLINE void da_accum_strlen_rows(da_ctx_t* c, da_accum_t* acc, int64_t base,
     const int64_t rb = staged ? c->row_base : 0;
     const ray_str_t* desc = staged ? NULL : c->agg_str[sa];
     const void* ids = desc ? NULL : (staged ? c->agg_ptrs[sa] : ray_data((ray_t*)col));
-    const uint8_t attrs = staged ? da_agg_attrs(c, sa, true) : col->attrs;
+    const uint8_t sw = staged ? da_agg_sym_w(c, sa, true) : ray_sym_w(col);
     const ray_sym_domain_raw_t* raw =
         (!desc && c->agg_raw_ok && c->agg_raw_ok[sa]) ? &c->agg_raw[sa] : NULL;
     const bool rt = !staged && !desc && c->sym_strings &&
@@ -12706,7 +12795,7 @@ RAY_INLINE void da_accum_strlen_rows(da_ctx_t* c, da_accum_t* acc, int64_t base,
         if (r < lo) continue;
         if (r >= hi) break;
         int64_t len = desc ? (int64_t)desc[r].len
-                           : da_sid_len(c, sa, ray_read_sym(ids, r - rb, RAY_SYM, attrs),
+                           : da_sid_len(c, sa, ray_read_sym(ids, r - rb, RAY_SYM, sw),
                                         raw, rt, r, r - rb, staged);
         int32_t gid = da_composite_gid(c, r - rb);
         da_touch(c, acc, gid);
@@ -12947,11 +13036,11 @@ static void da_piece(void* ctx, uint32_t wid, int64_t b, int64_t e, const ray_co
     uint8_t kat[nk ? nk : 1], kesz[nk ? nk : 1];
     void* ap[na ? na : 1];
     void* ap2[na ? na : 1];
-    uint8_t attrs[local.n_src ? local.n_src : 1];
-    for (uint32_t i = 0; i < local.n_src; i++) attrs[i] = p[i].attrs;
+    uint8_t sw[local.n_src ? local.n_src : 1];
+    for (uint32_t i = 0; i < local.n_src; i++) sw[i] = p[i].sym_w;
     for (uint32_t k = 0; k < nk; k++) {
         kp[k] = (void*)p[k].data;
-        kat[k] = local.key_types[k] == RAY_SYM ? p[k].attrs : local.key_attrs[k];
+        kat[k] = local.key_types[k] == RAY_SYM ? p[k].sym_w : local.key_sym_w[k];
         kesz[k] = ray_sym_elem_size(local.key_types[k], kat[k]);
     }
     for (uint32_t a = 0; a < na; a++) {
@@ -12960,11 +13049,11 @@ static void da_piece(void* ctx, uint32_t wid, int64_t b, int64_t e, const ray_co
     }
     local.row_base = b;
     local.key_ptrs = kp;
-    local.key_attrs = kat;
+    local.key_sym_w = kat;
     local.key_esz = kesz;
     local.agg_ptrs = ap;
     local.agg_ptrs2 = ap2;
-    local.piece_attrs = attrs;
+    local.piece_sym_w = sw;
     pc->body(&local, wid, b, e);
 }
 
@@ -13262,7 +13351,7 @@ static inline uint32_t group_ht_lookup_gid(const group_ht_t* ht,
 typedef struct {
     void**        key_data;
     int8_t*       key_types;
-    uint8_t*      key_attrs;
+    uint8_t*      key_sym_w;
     ray_t**       key_vecs;
     uint32_t      n_keys;           /* widened from uint8_t (unbounded-ready) */
     uint8_t       nullable_mask;    /* 0/1: any key may be null (see build) */
@@ -13285,7 +13374,7 @@ static inline int64_t reprobe_flat_gid(const reprobe_ctx_t* c, const grp_view_t*
     uint32_t nk = c->n_keys;
     int8_t* key_types = c->key_types;
     void* const* key_data = v->key_data;
-    const uint8_t* key_attrs = v->key_attrs;
+    const uint8_t* key_sym_w = v->key_sym_w;
     const int64_t kb = v->key_base;   /* keys are read at row - kb */
     ray_t** key_vecs = c->key_vecs;
     uint8_t nullable = c->nullable_mask;
@@ -13296,7 +13385,7 @@ static inline int64_t reprobe_flat_gid(const reprobe_ctx_t* c, const grp_view_t*
 
     if (c->layout->any_inline_str) {
         /* inline STR: a wide-key layout, whose keys are whole columns */
-        h = inline_build_keys(c->layout, key_types, c->key_data, key_attrs,
+        h = inline_build_keys(c->layout, key_types, c->key_data, key_sym_w,
                               c->key_pool, key_vecs, nullable, row, keybuf);
         lookup_keys = (const int64_t*)keybuf;
     } else {
@@ -13315,7 +13404,7 @@ static inline int64_t reprobe_flat_gid(const reprobe_ctx_t* c, const grp_view_t*
                     nullw[k >> 6] |= (int64_t)((uint64_t)1 << (k & 63));
                     ek_buf[k] = 0;
                 } else {
-                    ek_buf[k] = read_col_i64(key_data[k], row - kb, key_types[k], key_attrs[k]);
+                    ek_buf[k] = read_col_i64(key_data[k], row - kb, key_types[k], key_sym_w[k]);
                 }
             }
             h = ght_hash_lanes(ek_buf, (uint32_t)nk + null_words);
@@ -13340,7 +13429,7 @@ static inline int64_t reprobe_flat_gid(const reprobe_ctx_t* c, const grp_view_t*
                 ek_buf[k] = kv;
                 kh = ray_hash_f64(dv);
             } else {
-                int64_t kv = read_col_i64(key_data[k], row - kb, t, key_attrs[k]);
+                int64_t kv = read_col_i64(key_data[k], row - kb, t, key_sym_w[k]);
                 ek_buf[k] = kv;
                 kh = ray_hash_i64(kv);
             }
@@ -13405,7 +13494,7 @@ static void reprobe_rows_body(void* vctx, const grp_view_t* v, uint32_t worker_i
  * pre-fills row_gid with -1. */
 static void reprobe_rows_fn(void* vctx, uint32_t worker_id, int64_t start, int64_t end) {
     reprobe_ctx_t* c = (reprobe_ctx_t*)vctx;
-    grp_view_t v = grp_view_whole(c->key_data, c->key_attrs);
+    grp_view_t v = grp_view_whole(c->key_data, c->key_sym_w);
     grp_run(c, reprobe_rows_body, &v, &c->rr, c->match_idx ? NULL : c->rowsel, NULL,
             worker_id, start, end);
 }
@@ -13581,14 +13670,14 @@ static ray_t* grp_seg_bind(ray_t* tbl, int64_t sym, int64_t p, ray_col_src_t* s)
 
 /* Rows [lo, hi) of a bound segment source read by range (zero copy for a
  * plain or already materialized segment, one vector at a time for an
- * encoded one): fn(ctx, piece data, piece attrs, n) per piece.  NULL, or an
- * owned error. */
-typedef void (*grp_seg_fn)(void* ctx, const void* data, uint8_t attrs, int64_t n);
+ * encoded one): fn(ctx, piece data, piece SYM width code, n) per piece.
+ * NULL, or an owned error. */
+typedef void (*grp_seg_fn)(void* ctx, const void* data, uint8_t sym_w, int64_t n);
 typedef struct { void* ctx; grp_seg_fn fn; } grp_seg_walk_t;
 static void grp_seg_piece(void* ctx, uint32_t wid, int64_t b, int64_t e, const ray_col_piece_t* p) {
     (void)wid;
     grp_seg_walk_t* w = (grp_seg_walk_t*)ctx;
-    w->fn(w->ctx, p[0].data, p[0].attrs, e - b);
+    w->fn(w->ctx, p[0].data, p[0].sym_w, e - b);
 }
 static ray_t* grp_seg_read(ray_col_src_t* s, int64_t lo, int64_t hi, void* ctx, grp_seg_fn fn) {
     if (hi > s->len) hi = s->len;
@@ -13600,19 +13689,19 @@ static ray_t* grp_seg_read(ray_col_src_t* s, int64_t lo, int64_t hi, void* ctx, 
 }
 
 /* parted_flatten_fixed's copy of one piece into the flat vector. */
-typedef struct { void* out; int8_t base; uint8_t out_attrs; } grp_flat_t;
+typedef struct { void* out; int8_t base; uint8_t out_sym_w; } grp_flat_t;
 static void grp_flat_piece(void* ctx, uint32_t wid, int64_t b, int64_t e, const ray_col_piece_t* p) {
     (void)wid;
     grp_flat_t* f = (grp_flat_t*)ctx;
-    uint8_t esz = ray_sym_elem_size(f->base, f->out_attrs);
-    if (f->base != RAY_SYM || ((p[0].attrs ^ f->out_attrs) & RAY_SYM_W_MASK) == 0) {
+    uint8_t esz = ray_sym_elem_size(f->base, f->out_sym_w);
+    if (f->base != RAY_SYM || p[0].sym_w == f->out_sym_w) {
         memcpy((char*)f->out + (size_t)b * esz, p[0].data, (size_t)(e - b) * esz);
         return;
     }
     /* a narrower segment: ids are positions in the shared domain, widened verbatim */
     for (int64_t i = 0; i < e - b; i++)
-        ray_write_sym(f->out, b + i, (uint64_t)ray_read_sym(p[0].data, i, RAY_SYM, p[0].attrs),
-                      RAY_SYM, f->out_attrs);
+        ray_write_sym(f->out, b + i, (uint64_t)ray_read_sym(p[0].data, i, RAY_SYM, p[0].sym_w),
+                      RAY_SYM, f->out_sym_w);
 }
 
 /* parted_flatten_fixed on the pool: task i walks its own slice of the
@@ -13630,21 +13719,21 @@ typedef struct {
  * other rows through one cursor (decoding into its lent vector) and
  * copied.  NULL or an owned error. */
 static ray_t* grp_flat_rows(ray_col_src_t* src, grp_flat_t* f, uint32_t wid, int64_t lo, int64_t hi) {
-    const uint8_t esz = ray_sym_elem_size(f->base, f->out_attrs);
+    const uint8_t esz = ray_sym_elem_size(f->base, f->out_sym_w);
     ray_col_fixed_t fixed;
     ray_col_cursor_t cur;
     ray_col_cursor_init_lent(&cur, src, &fixed);
     ray_t* err = NULL;
     for (int64_t r = lo; r < hi && !err; ) {
         int64_t got = 0;
-        err = ray_col_range_into(src, r, hi - r, &cur.sc, f->out_attrs, (char*)f->out + (size_t)r * esz, &got);
+        err = ray_col_range_into(src, r, hi - r, &cur.sc, f->out_sym_w, (char*)f->out + (size_t)r * esz, &got);
         if (err) break;
         if (got) { r += got; continue; }
         const ray_col_range_t* v;
         if ((err = ray_col_cursor_at(&cur, r, &v)) != NULL) break;
         int64_t e = v->start + v->n < hi ? v->start + v->n : hi;
-        ray_col_piece_t p = { .data = (const char*)v->data + (size_t)(r - v->start) * ray_sym_elem_size(v->type, v->attrs),
-                              .attrs = v->attrs };
+        ray_col_piece_t p = { .data = (const char*)v->data + (size_t)(r - v->start) * ray_sym_elem_size(v->type, v->sym_w),
+                              .sym_w = v->sym_w };
         grp_flat_piece(f, wid, r, e, &p);
         r = e;
     }
@@ -13667,12 +13756,12 @@ static void parted_seg_scan(ray_t* col, int64_t n_segs, uint8_t* width, bool* nu
     *width = 0;
     *nulls = false;
     for (int64_t i = 0; i < n_segs; i++) {
-        ray_t* sg = col->type == RAY_ENCCOL ? ray_enccol_seg(col, i) : ((ray_t**)ray_data(col))[i];
+        ray_t* sg = ray_is_stored(col) ? ray_enccol_seg(col, i) : ((ray_t**)ray_data(col))[i];
         if (!sg) continue;
         ray_col_meta_t sm;
         ray_col_meta_of(sg, &sm);
-        if ((sm.attrs & RAY_SYM_W_MASK) > *width) *width = sm.attrs & RAY_SYM_W_MASK;
-        if (sg->type == RAY_ENCCOL ? (sm.null_count >= 0 ? sm.null_count > 0 : (sm.attrs & RAY_ATTR_HAS_NULLS) != 0)
+        if (sm.sym_w > *width) *width = sm.sym_w;
+        if (ray_is_stored(sg) ? (sm.null_count >= 0 ? sm.null_count > 0 : (sm.attrs & RAY_ATTR_HAS_NULLS) != 0)
                                    : (sg->attrs & RAY_ATTR_HAS_NULLS) != 0)
             *nulls = true;
     }
@@ -13697,7 +13786,7 @@ int64_t ray_group_test_flat_copies(void) { return atomic_load_explicit(&g_flat_c
 static ray_t* parted_flatten_fixed_gaps(ray_t* col, int64_t total, const int64_t* cnt, int64_t ncnt) {
     int8_t base = (int8_t)RAY_PARTED_BASETYPE(col->type);
     ray_t** segs = (ray_t**)ray_data(col);
-    uint8_t sba = base == RAY_SYM ? parted_sym_max_attrs(segs, col->len) : 0;
+    uint8_t sba = base == RAY_SYM ? parted_sym_max_w(segs, col->len) : 0;
     int64_t rows = parted_rows_counted(col, cnt, ncnt);
     if (rows > total) rows = total;
     ray_t* flat = typed_vec_new(base, sba, total > 0 ? total : 1);
@@ -13720,7 +13809,7 @@ static ray_t* parted_flatten_fixed_gaps(ray_t* col, int64_t total, const int64_t
 }
 
 ray_t* parted_flatten_fixed_c(ray_t* col, int64_t total, const int64_t* cnt, int64_t ncnt) {
-    if (col && col->type != RAY_ENCCOL && RAY_IS_PARTED(col->type)) {
+    if (col && !ray_is_stored(col) && RAY_IS_PARTED(col->type)) {
         ray_t** segs = (ray_t**)ray_data(col);
         for (int64_t s = 0; s < col->len; s++)
             if (!segs[s]) {
@@ -13796,16 +13885,16 @@ typedef struct {
     int64_t   lo, hi;
     bool      any, has_null;
 } grp_card_t;
-static void grp_card_sym(void* ctx, const void* data, uint8_t attrs, int64_t n) {
+static void grp_card_sym(void* ctx, const void* data, uint8_t sym_w, int64_t n) {
     grp_card_t* c = (grp_card_t*)ctx;
     for (int64_t r = 0; r < n; r++) {
-        uint32_t id = (uint32_t)ray_read_sym(data, r, RAY_SYM, attrs);
+        uint32_t id = (uint32_t)ray_read_sym(data, r, RAY_SYM, sym_w);
         if (id < c->sym_n) c->bits[id / 64] |= 1ULL << (id % 64);
     }
 }
 #define GRP_CARD_FOLD(NAME, T)                                                  \
-static void NAME(void* ctx, const void* data, uint8_t attrs, int64_t n) {      \
-    (void)attrs;                                                                \
+static void NAME(void* ctx, const void* data, uint8_t sym_w, int64_t n) {      \
+    (void)sym_w;                                                                \
     grp_card_t* c = (grp_card_t*)ctx;                                           \
     const T* v = (const T*)data;                                                \
     int64_t lo = c->any ? c->lo : INT64_MAX, hi = c->any ? c->hi : INT64_MIN;   \
@@ -13899,7 +13988,7 @@ static int g_group_test_route;   /* defined with ray_group_test_route below */
  * error. */
 #define GRP_NULL_FILL_BUDGET ((int64_t)AGG_COMPACT_BITMAP_BUDGET)
 static int64_t grp_synth_fill_bytes(ray_t* sg) {
-    if (!sg || sg->type != RAY_ENCCOL || !ray_enccol_is_synthetic(sg) || ray_enccol_is_parted(sg)) return -1;
+    if (!sg || !ray_is_stored(sg) || !ray_enccol_is_synthetic(sg) || ray_enccol_is_parted(sg)) return -1;
     if (ray_enccol_decoded_peek(sg)) return 0;
     ray_col_meta_t sm;
     if (!ray_col_meta_of(sg, &sm)) return -1;
@@ -13947,14 +14036,14 @@ static ray_t* grp_synth_plain(ray_t* sg, int64_t* budget) {
  * budget (the slot is grouped as it is, by the piece walk); else an owned
  * wrapper or error. */
 static ray_t* grp_ragged_plain(ray_t* slot, int64_t* budget) {
-    if (!slot || slot->type != RAY_ENCCOL || !ray_enccol_is_parted(slot) ||
+    if (!slot || !ray_is_stored(slot) || !ray_enccol_is_parted(slot) ||
         !ray_enccol_is_synthetic(slot)) return NULL;
     ray_col_meta_t m;
     if (!ray_col_meta_of(slot, &m) || !RAY_IS_PARTED(m.type)) return NULL;
     int64_t ns = m.n_segs, need = 0;
     for (int64_t i = 0; i < ns; i++) {                  /* every stand-in fits, or none is filled */
         ray_t* sg = ray_enccol_seg(slot, i);
-        if (!sg || sg->type != RAY_ENCCOL) continue;
+        if (!sg || !ray_is_stored(sg)) continue;
         int64_t b = grp_synth_fill_bytes(sg);
         if (b < 0) return NULL;
         need += b;
@@ -13965,13 +14054,13 @@ static ray_t* grp_ragged_plain(ray_t* slot, int64_t* budget) {
     w->type = m.type;
     w->len = ns;
     w->attrs = 0;
-    memset(w->aux, 0, 16);
+    ray_hdr_clear_ext(w);
     ray_t** segs = (ray_t**)ray_data(w);
     memset(segs, 0, (size_t)(ns > 0 ? ns : 1) * sizeof(ray_t*));
     for (int64_t i = 0; i < ns; i++) {
         ray_t* sg = ray_enccol_seg(slot, i);
         if (!sg) continue;
-        if (sg->type != RAY_ENCCOL) { ray_retain(sg); segs[i] = sg; continue; }
+        if (!ray_is_stored(sg)) { ray_retain(sg); segs[i] = sg; continue; }
         ray_t* f = grp_synth_plain(sg, budget);
         if (!f || RAY_IS_ERR(f)) { ray_release(w); return f; }   /* NULL: the slot as it is */
         segs[i] = f;
@@ -13995,7 +14084,7 @@ static ray_t* grp_ragged_plain(ray_t* slot, int64_t* budget) {
  * stream does not read (ray_read_parted builds no such wrapper). */
 static bool grp_plain_seg_gap(ray_t* parted_tbl, int64_t sym) {
     ray_t* slot = ray_table_slot(parted_tbl, sym);
-    if (!slot || slot->type == RAY_ENCCOL || !RAY_IS_PARTED(slot->type)) return false;
+    if (!slot || ray_is_stored(slot) || !RAY_IS_PARTED(slot->type)) return false;
     ray_t** segs = (ray_t**)ray_data(slot);
     for (int64_t s = 0; s < slot->len; s++) if (!segs[s]) return true;
     return false;
@@ -14817,7 +14906,7 @@ static int64_t ray_grp_card_lookup(int64_t sym) {
     return 0;
 }
 
-/* A generation-2 STR key (its source a RAY_ENCCOL: single file, or a parted
+/* A generation-2 STR key (its source a Stored vector: single file, or a parted
  * column with an encoded segment) groups on query-wide string-domain ids
  * (strdom.c) read by range, never materializing the column: the key's
  * column is swapped for the ids, as a DICT key's for its codes, and the
@@ -14892,7 +14981,7 @@ static ray_t* strdom_key_col(ray_t* tbl, int64_t sym, ray_t* sel, ray_strdom_t**
             ids->type = RAY_PARTED_BASE + RAY_I64;
             ids->len = 0;
             ids->attrs = 0;
-            memset(ids->aux, 0, 16);
+            ray_hdr_clear_ext(ids);
             ray_t** wseg = (ray_t**)ray_data(ids);
             memset(wseg, 0, (size_t)(ns > 0 ? ns : 1) * sizeof(ray_t*));
             for (int64_t i = 0; i < ns; i++) {
@@ -15127,6 +15216,25 @@ __attribute__((noinline)) static ray_t* exec_group_core(ray_graph_t* g, ray_op_t
      * for this group (nest-safe, mirrors proj_keep in query.c); restore it on
      * every exit at the `grp_done:` label.  All consumption happens inside the
      * exec_group_run() calls below, before restore. */
+    /* a user-visible group's bounded aggregates come out Packed: the
+     * bounds of each input with stats (Packed / Range / Const), for free */
+    agg_out_ctx_t out_ctx = { (op->flags & OP_FLAG_VISIBLE) != 0, NULL, 0 };
+    ray_t* bounds_hdr = NULL;
+    ray_op_ext_t* bext = out_ctx.visible && tbl && !RAY_IS_ERR(tbl) && tbl->type == RAY_TABLE
+                       ? find_ext(g, op->id) : NULL;
+    if (bext && bext->n_aggs > 0) {
+        agg_in_bound_t* bs = (agg_in_bound_t*)scratch_calloc(&bounds_hdr, (size_t)bext->n_aggs * sizeof(agg_in_bound_t));
+        for (uint32_t a = 0; bs && a < bext->n_aggs; a++) {
+            ray_op_ext_t* ie = bext->agg_ins ? find_ext(g, bext->agg_ins[a]) : NULL;
+            ray_t* c = ie && ie->base.opcode == OP_SCAN ? ray_table_slot(tbl, ie->sym) : NULL;   /* borrowed, never decodes */
+            if (!c || !ray_is_vec(c) || !(ray_is_packed(c) || ray_is_gen(c))) continue;
+            if (ray_is_const(c) && (c->attrs & RAY_ATTR_HAS_NULLS)) continue;
+            if (!ray_packed_type_ok(c->type)) continue;
+            bs[a] = (agg_in_bound_t){ c->stat_lo, c->stat_hi, c->type, true };
+        }
+        if (bs) { out_ctx.in = bs; out_ctx.n = bext->n_aggs; }
+    }
+    agg_out_ctx_t sv_out = agg_out_ctx_set(out_ctx);
     ray_vm_t* gvm = __VM;
     int64_t sv_grp_sym[8], sv_grp_val[8]; uint8_t sv_grp_n = 0;
     if (gvm) {
@@ -15267,7 +15375,7 @@ __attribute__((noinline)) static ray_t* exec_group_core(ray_graph_t* g, ray_op_t
                 ray_grp_card_add(name, ray_strdom_count(sdom[k]));
                 break;
             } else if (key_col[k] && dict_sym[k] == name) {
-                const ray_index_t* dix = ray_index_payload(key_col[k]->index);
+                const ray_index_t* dix = ray_index_payload(ray_vec_index(key_col[k]));
                 use = dix->u.dict.codes;
                 /* Record the dict's distinct-count so exec_group_v2's DA
                  * check can reject an infeasible composite without a scan. */
@@ -15351,10 +15459,10 @@ __attribute__((noinline)) static ray_t* exec_group_core(ray_graph_t* g, ray_op_t
                 if (nk == 1) {
                     ray_dict_cd_stash(codes_col, ray_table_nrows(result),
                                       dict_sym[k], tbl,
-                                      ray_index_payload(key_col[k]->index)->u.dict.n_distinct);
+                                      ray_index_payload(ray_vec_index(key_col[k]))->u.dict.n_distinct);
                 }
                 ray_t* str_col = dict_codes_to_str(
-                    codes_col, key_col[k], ray_index_payload(key_col[k]->index));
+                    codes_col, key_col[k], ray_index_payload(ray_vec_index(key_col[k])));
                 if (str_col && !RAY_IS_ERR(str_col)) {
                     ray_err_t se = ray_table_set_col_idx(result, k, str_col);
                     ray_release(str_col);
@@ -15369,6 +15477,8 @@ grp_done:
         ray_strdom_free(sdom[k]);
     }
     scratch_free(wrap_hdr);   /* NULL on early bails → no-op */
+    agg_out_ctx_set(sv_out);
+    if (bounds_hdr) scratch_free(bounds_hdr);
     if (gvm) {
         gvm->grp_card_n = sv_grp_n;
         memcpy(gvm->grp_card_sym, sv_grp_sym, sizeof sv_grp_sym);
@@ -15537,7 +15647,88 @@ typedef struct {
     int8_t            fused_by[16];
     int64_t*          wide;     /* [workers * SG_CHUNK_ROWS]: widened
                                  * narrow row ids (NULL if none narrow) */
+    /* [workers * 2 * n_aggs] plain scratch vectors of the longest task's rows for
+     * the aggregates over a generated encoding (vec/fill.h: a Dict, Packed,
+     * Range or Const column), NULL when none is: a task's rows are made
+     * there (and its plain partner's beside them), then read as one run */
+    ray_t**           enc_scr;
+    /* [2 * n_aggs]: an F64-read aggregate (a float one or a pair's side)
+     * over a Dict: its dictionary as doubles, then a NaN for the null code
+     * (index ndict); NULL otherwise.  Its scratch is F64. */
+    const double* const* dlut;
 } sg_ctx_t;
+
+/* Rows of a task (contiguous from r0, or the ids in rows) of v into dst:
+ * a generated encoding's generated (a Dict's looked up code by code), a
+ * plain vector's copied. */
+static inline double sg_num_at(ray_t* v, int64_t row);
+static void sg_task_rows(ray_t* v, const int64_t* rows, bool contig, int64_t r0, int64_t n, void* dst);
+
+/* A task's rows of v as doubles into dst: a Dict's through lut (its
+ * dictionary as doubles, the null code's NaN at index ndict), any other
+ * vector's converted as the kernel reads them (sg_num_at). */
+static void sg_task_rows_f64(ray_t* v, const double* lut, const int64_t* rows, bool contig,
+                             int64_t r0, int64_t n, double* dst) {
+    if (lut && ray_is_vdict(v)) {
+        int64_t m = ray_vdict_n(v);
+        uint32_t nc = ray_vdict_null_code(ray_vdict_cw(v));
+        #define SG_DL(C) do { const C* cs = (const C*)(const void*)v->data;                   \
+            if (contig) { cs += r0; for (int64_t j = 0; j < n; j++) { uint32_t k = cs[j]; dst[j] = lut[k == nc ? (uint32_t)m : k]; } } \
+            else for (int64_t j = 0; j < n; j++) { uint32_t k = cs[rows[j]]; dst[j] = lut[k == nc ? (uint32_t)m : k]; } } while (0)
+        switch (ray_vdict_cw(v)) {
+        case 1:  SG_DL(uint8_t);  break;
+        case 2:  SG_DL(uint16_t); break;
+        default: SG_DL(uint32_t); break;
+        }
+        #undef SG_DL
+        return;
+    }
+    if (ray_is_fill(v)) {                            /* rows generated, then widened */
+        uint8_t esz = ray_elem_size(v->type);
+        uint8_t buf[256 * 8];
+        for (int64_t j = 0; j < n; j += 256) {
+            int64_t m = n - j < 256 ? n - j : 256;
+            if (contig) ray_fill_rows(v, r0 + j, m, buf);
+            else for (int64_t q = 0; q < m; q++) ray_fill_rows(v, rows[j + q], 1, buf + (size_t)q * esz);
+            for (int64_t q = 0; q < m; q++) {
+                switch (v->type) {
+                case RAY_F64: dst[j + q] = ((const double*)(const void*)buf)[q]; break;
+                case RAY_F32: dst[j + q] = (double)((const float*)(const void*)buf)[q]; break;
+                default: dst[j + q] = (double)read_col_i64(buf, q, v->type, ray_sym_w(v)); break;
+                }
+            }
+        }
+        return;
+    }
+    for (int64_t j = 0; j < n; j++) dst[j] = sg_num_at(v, contig ? r0 + j : rows[j]);
+}
+
+static void sg_task_rows(ray_t* v, const int64_t* rows, bool contig, int64_t r0, int64_t n, void* dst) {
+    uint8_t esz = ray_elem_size(v->type);
+    if (ray_is_fill(v)) {
+        if (contig) { ray_fill_rows(v, r0, n, dst); return; }
+        if (ray_is_vdict(v)) {
+            const uint8_t* dv = v->enc_dict->data;
+            uint32_t nc = ray_vdict_null_code(ray_vdict_cw(v));
+            #define SG_DG(T, NV) do { T* o = (T*)dst; const T* d = (const T*)(const void*)dv; \
+                for (int64_t j = 0; j < n; j++) { uint32_t k = ray_vdict_code(v, rows[j]); o[j] = k == nc ? (NV) : d[k]; } } while (0)
+            switch (v->type) {
+            case RAY_F64: SG_DG(double, NULL_F64); break;
+            case RAY_F32: SG_DG(float, NULL_F32); break;
+            case RAY_I16: SG_DG(int16_t, NULL_I16); break;
+            case RAY_I32: case RAY_DATE: case RAY_TIME: SG_DG(int32_t, NULL_I32); break;
+            default:      SG_DG(int64_t, NULL_I64); break;
+            }
+            #undef SG_DG
+            return;
+        }
+        for (int64_t j = 0; j < n; j++) ray_fill_rows(v, rows[j], 1, (char*)dst + (size_t)j * esz);
+        return;
+    }
+    const char* src = (const char*)ray_data(v);
+    if (contig) { memcpy(dst, src + (size_t)r0 * esz, (size_t)n * esz); return; }
+    for (int64_t j = 0; j < n; j++) memcpy((char*)dst + (size_t)j * esz, src + (size_t)rows[j] * esz, esz);
+}
 
 /* Fused-product partial over a CONTIGUOUS row range — type-specialized
  * so the inner loop is a plain FMA-able stream (the per-row type switch
@@ -15620,7 +15811,7 @@ static inline double sg_prod_range(const agg_prod_t* p, int64_t r0, int64_t n,
 static inline double sg_num_at(ray_t* v, int64_t row) {
     if (group_fp_type(v->type))
         return group_fp_at(ray_data(v), v->type, row);
-    return (double)read_col_i64(ray_data(v), row, v->type, v->attrs);
+    return (double)read_col_i64(ray_data(v), row, v->type, ray_sym_w(v));
 }
 
 static inline void sg_pair_accum(ray_t* x, ray_t* y, uint16_t op,
@@ -15630,7 +15821,15 @@ static inline void sg_pair_accum(ray_t* x, ray_t* y, uint16_t op,
                                  double* syy, double* sxy) {
     (void)op;
     double ax = 0.0, ay = 0.0, axx = 0.0, ayy = 0.0, axy = 0.0;
-    if (contig) {
+    if (contig && x->type == RAY_F64 && y->type == RAY_F64) {   /* two double runs: a typed stream */
+        const double* xs = (const double*)ray_data(x) + r0;
+        const double* ys = (const double*)ray_data(y) + r0;
+        for (int64_t j = 0; j < n; j++) {
+            double xv = xs[j], yv = ys[j];
+            ax += xv; ay += yv;
+            axx += xv * xv; ayy += yv * yv; axy += xv * yv;
+        }
+    } else if (contig) {
         for (int64_t j = 0; j < n; j++) {
             int64_t r = r0 + j;
             double xv = sg_num_at(x, r);
@@ -15668,8 +15867,8 @@ static void sg_comom_accum(ray_t* x, ray_t* y, const int64_t* rows, int64_t n, b
     bool sq = sxx != NULL;
     if (n > 0) {
         int64_t rk = contig ? r0 : rows[0];
-        pivx = imx ? ray_comom_pivot_i(read_col_i64(xd, rk, x->type, x->attrs)) : sg_num_at(x, rk);
-        pivy = imy ? ray_comom_pivot_i(read_col_i64(yd, rk, y->type, y->attrs)) : sg_num_at(y, rk);
+        pivx = imx ? ray_comom_pivot_i(read_col_i64(xd, rk, x->type, ray_sym_w(x))) : sg_num_at(x, rk);
+        pivy = imy ? ray_comom_pivot_i(read_col_i64(yd, rk, y->type, ray_sym_w(y))) : sg_num_at(y, rk);
     }
     #define SG_COMOM_SEG1(ROW, SQ) do {                                              \
         for (int64_t j_ = j; j_ < e; j_++) {                                         \
@@ -15694,9 +15893,9 @@ static void sg_comom_accum(ray_t* x, ray_t* y, const int64_t* rows, int64_t n, b
             const int32_t* yi = (const int32_t*)yd;
             SG_COMOM_SEG((dx = xf[r] - pivx, dy = (double)yi[r] - pivy));
         } else if (im) {
-            SG_COMOM_SEG((dx = imx ? ray_comom_d_i(read_col_i64(xd, r, x->type, x->attrs), pivx)
+            SG_COMOM_SEG((dx = imx ? ray_comom_d_i(read_col_i64(xd, r, x->type, ray_sym_w(x)), pivx)
                                : sg_num_at(x, r) - pivx,
-                          dy = imy ? ray_comom_d_i(read_col_i64(yd, r, y->type, y->attrs), pivy)
+                          dy = imy ? ray_comom_d_i(read_col_i64(yd, r, y->type, ray_sym_w(y)), pivy)
                                : sg_num_at(y, r) - pivy));
         } else {
             SG_COMOM_SEG((dx = sg_num_at(x, r) - pivx, dy = sg_num_at(y, r) - pivy));
@@ -15723,8 +15922,16 @@ static int64_t sg_slice_var_k(const ray_idx_slice_t* sl, ray_t* vec) {
         int64_t rj = !sl->rows.p ? sl->first + j
                    : sl->rows.narrow ? (int64_t)((const uint32_t*)sl->rows.p)[j]
                                      : ((const int64_t*)sl->rows.p)[j];
-        if (!fp) return read_col_i64(ray_data(vec), rj, vec->type, vec->attrs);
-        double k = group_fp_at(ray_data(vec), vec->type, rj);
+        /* a generated encoding: the row alone, never the whole decode */
+        _Alignas(8) uint8_t cell[16];
+        const void* base;
+        if (ray_is_vec(vec) && ray_is_fill(vec) && vec->type != RAY_SYM) {
+            ray_fill_rows(vec, rj, 1, cell);
+            base = cell;
+            rj = 0;
+        } else base = ray_data(vec);
+        if (!fp) return read_col_i64(base, rj, vec->type, ray_sym_w(vec));
+        double k = group_fp_at(base, vec->type, rj);
         if (k == k || j + 1 == sl->n) { int64_t b; memcpy(&b, &k, sizeof b); return b; }
     }
     return 0;
@@ -15750,20 +15957,51 @@ static void sg_accum_fn(void* raw, uint32_t wid, int64_t tstart, int64_t tend) {
          * accumulate then streams raw column pointers and vectorizes. */
         bool contig = (n > 0 && (!rows || rows[n - 1] - rows[0] + 1 == n));
         int64_t r0 = n > 0 ? (rows ? rows[0] : sl->first + tk->lo) : 0;
+        ray_t* made_src[32];
+        ray_t* made_scr[32];
+        int n_made = 0;
         for (uint32_t a = 0; a < c->n_aggs; a++) {
             size_t idx = (size_t)ti * c->n_aggs + a;
             uint16_t op = c->agg_ops[a];
+            /* an aggregate over a generated encoding: this task's rows (and
+             * its partner's) made into the worker's scratch, read as one run */
+            ray_t* AV = c->agg_vecs[a];
+            ray_t* AV2 = c->agg_vecs2[a];
+            const int64_t* rows_a = rows;
+            bool contig_a = contig;
+            int64_t r0_a = r0;
+            if (c->enc_scr && n > 0 && ((AV && ray_is_vec(AV) && ray_is_fill(AV)) ||
+                                        (AV2 && ray_is_vec(AV2) && ray_is_fill(AV2)))) {
+                ray_t** scr = c->enc_scr + ((size_t)wid * c->n_aggs + a) * 2;
+                for (int s2 = 0; s2 < 2; s2++) {
+                    ray_t* v = s2 ? AV2 : AV;
+                    if (!v) continue;
+                    /* a column this task already made in the same lane type */
+                    ray_t* hit = NULL;
+                    for (int q = 0; q < n_made && !hit; q++)
+                        if (made_src[q] == v && made_scr[q]->type == scr[s2]->type) hit = made_scr[q];
+                    if (!hit) {
+                        if (scr[s2]->type == RAY_F64 && (v->type != RAY_F64 || ray_is_vdict(v)))
+                            sg_task_rows_f64(v, c->dlut ? c->dlut[a * 2 + s2] : NULL, rows, contig, r0, n, (double*)(void*)scr[s2]->data);
+                        else sg_task_rows(v, rows, contig, r0, n, scr[s2]->data);
+                        hit = scr[s2];
+                        if (n_made < 32) { made_src[n_made] = v; made_scr[n_made] = hit; n_made++; }
+                    }
+                    if (s2) AV2 = hit; else AV = hit;
+                }
+                rows_a = NULL; contig_a = true; r0_a = 0;
+            }
             if (agg_is_binary_agg(op)) {
                 double sx = 0.0, sy = 0.0, sxx = 0.0, syy = 0.0, sxy = 0.0;
                 if (agg_is_comoment_agg(op) && c->partial_k)
                     /* about the task's own pivot; the fold re-centres (#1847) */
-                    sg_comom_accum(c->agg_vecs[a], c->agg_vecs2[a], rows, n, contig, r0,
+                    sg_comom_accum(AV, AV2, rows_a, n, contig_a, r0_a,
                                    &c->partial_k[2 * idx], &c->partial_k[2 * idx + 1],
                                    &sx, &sy, &sxy, op == OP_PEARSON_CORR ? &sxx : NULL,
                                    op == OP_PEARSON_CORR ? &syy : NULL);
                 else
-                    sg_pair_accum(c->agg_vecs[a], c->agg_vecs2[a], op, rows, n,
-                                  contig, r0, &sx, &sy, &sxx, &syy, &sxy);
+                    sg_pair_accum(AV, AV2, op, rows_a, n,
+                                  contig_a, r0_a, &sx, &sy, &sxx, &syy, &sxy);
                 c->partials[idx].f = sx;
                 if (c->partial_sumsq)   c->partial_sumsq[idx] = sxx;
                 if (c->partial_sum_y)   c->partial_sum_y[idx] = sy;
@@ -15772,28 +16010,28 @@ static void sg_accum_fn(void* raw, uint32_t wid, int64_t tstart, int64_t tend) {
             } else if (c->prod[a].enabled) {
                 /* Fused product: gated null-free, every row counts. */
                 double acc = 0.0;
-                if (contig) {
+                if (contig_a) {
                     int8_t pb_slot = c->pair_sum[a];
                     if (pb_slot >= 0) {
                         int64_t iss = 0;
-                        acc = sg_prod_range(&c->prod[a], r0, n, &iss);
+                        acc = sg_prod_range(&c->prod[a], r0_a, n, &iss);
                         c->partials[(size_t)ti * c->n_aggs + pb_slot].i = iss;
                     } else {
-                        acc = sg_prod_range(&c->prod[a], r0, n, NULL);
+                        acc = sg_prod_range(&c->prod[a], r0_a, n, NULL);
                     }
                 } else {
                     for (int64_t j = 0; j < n; j++)
-                        acc += prod_val_f64(&c->prod[a], rows[j]);
+                        acc += prod_val_f64(&c->prod[a], rows_a[j]);
                 }
                 c->partials[idx].f = acc;
-            } else if (contig && c->fused_by[a] >= 0) {
+            } else if (contig_a && c->fused_by[a] >= 0) {
                 /* SUM computed by its paired product loop above (aggs
                  * iterate ascending and pairing enforces prod < sum? no —
                  * pairing is order-free: the prod branch writes this slot
                  * directly whichever order they appear in). */
             } else if (op == OP_COUNT) {
                 /* counts[gi] above suffices. */
-            } else if (group_fp_type(c->agg_vecs[a]->type)) {
+            } else if (group_fp_type(AV->type)) {
                 /* NaN payload = null, skip from sum (mirror all_sum). */
                 double acc = 0.0;
                 double ssq = 0.0;
@@ -15801,18 +16039,19 @@ static void sg_accum_fn(void* raw, uint32_t wid, int64_t tstart, int64_t tend) {
                     agg_op_is_var(op);
                 if (need_sq) {
                     /* the slice's first non-NaN value (a NaN is skipped as a
-                     * null below; every task of the slice finds the same) */
+                     * null below; every task of the slice finds the same):
+                     * read from the column itself, the slice's rows */
                     int64_t kb = sg_slice_var_k(sl, c->agg_vecs[a]);
                     double k; memcpy(&k, &kb, sizeof k);
+                    const void* ap = ray_data(AV);
                     for (int64_t j = 0; j < n; j++) {
-                        double v = group_fp_at(ray_data(c->agg_vecs[a]), c->agg_vecs[a]->type,
-                                               contig ? r0 + j : rows[j]);
+                        double v = group_fp_at(ap, AV->type, contig_a ? r0_a + j : rows_a[j]);
                         if (RAY_LIKELY(v == v)) { double d = v - k; acc += d; ssq += d * d; }
                     }
-                } else if (contig) {
+                } else if (contig_a) {
                     for (int64_t j = 0; j < n; j++) {
-                        double v = group_fp_at(ray_data(c->agg_vecs[a]),
-                                               c->agg_vecs[a]->type, r0 + j);
+                        double v = group_fp_at(ray_data(AV),
+                                               AV->type, r0_a + j);
                         if (RAY_LIKELY(v == v)) {
                             acc += v;
                             if (need_sq) ssq += v * v;
@@ -15820,8 +16059,8 @@ static void sg_accum_fn(void* raw, uint32_t wid, int64_t tstart, int64_t tend) {
                     }
                 } else {
                     for (int64_t j = 0; j < n; j++) {
-                        double v = group_fp_at(ray_data(c->agg_vecs[a]),
-                                               c->agg_vecs[a]->type, rows[j]);
+                        double v = group_fp_at(ray_data(AV),
+                                               AV->type, rows_a[j]);
                         if (RAY_LIKELY(v == v)) {
                             acc += v;
                             if (need_sq) ssq += v * v;
@@ -15833,38 +16072,39 @@ static void sg_accum_fn(void* raw, uint32_t wid, int64_t tstart, int64_t tend) {
             } else {
                 /* Integer family, null-free by admission (unsigned wrap
                  * add mirrors da_accum_row). */
-                ray_t* av = c->agg_vecs[a];
+                ray_t* av = AV;
                 const void* p = ray_data(av);
                 int8_t t = av->type;
-                uint8_t at = av->attrs;
+                uint8_t at = ray_sym_w(av);
                 uint64_t acc = 0;
                 int64_t hi = 0;     /* 128-bit high word (integer AVG) */
                 double ssq = 0.0;
                 bool need_sq = c->partial_sumsq &&
                     agg_op_is_var(op);
                 if (need_sq) {
-                    /* about the slice's first value: the difference in
-                     * integer arithmetic (exact), its square in double */
-                    int64_t k = sg_slice_var_k(sl, av);
+                    /* about the slice's first value (read from the column
+                     * itself): the difference in integer arithmetic (exact),
+                     * its square in double */
+                    int64_t k = sg_slice_var_k(sl, c->agg_vecs[a]);
                     double s1 = 0.0;   /* in double, as da_var_add */
 #define SG_VAR_ROW(V) do { int64_t v_ = (V); \
                            double d_ = red_shift_diff(v_, k); s1 += d_; ssq += d_ * d_; } while (0)
-                    if (contig && (t == RAY_I64 || t == RAY_TIMESPAN || t == RAY_TIMESTAMP)) {
-                        const int64_t* restrict x = (const int64_t*)p + r0;
+                    if (contig_a && (t == RAY_I64 || t == RAY_TIMESPAN || t == RAY_TIMESTAMP)) {
+                        const int64_t* restrict x = (const int64_t*)p + r0_a;
                         for (int64_t j = 0; j < n; j++) SG_VAR_ROW(x[j]);
-                    } else if (contig && (t == RAY_I32 || t == RAY_DATE || t == RAY_TIME)) {
-                        const int32_t* restrict x = (const int32_t*)p + r0;
+                    } else if (contig_a && (t == RAY_I32 || t == RAY_DATE || t == RAY_TIME)) {
+                        const int32_t* restrict x = (const int32_t*)p + r0_a;
                         for (int64_t j = 0; j < n; j++) SG_VAR_ROW((int64_t)x[j]);
                     } else {
                         for (int64_t j = 0; j < n; j++)
-                            SG_VAR_ROW(read_col_i64(p, contig ? r0 + j : rows[j], t, at));
+                            SG_VAR_ROW(read_col_i64(p, contig_a ? r0_a + j : rows_a[j], t, at));
                     }
 #undef SG_VAR_ROW
                     c->partials[idx].f = s1;
                     c->partial_sumsq[idx] = ssq;
                     continue;
-                } else if (contig && (t == RAY_I64 || t == RAY_TIMESPAN || t == RAY_TIMESTAMP)) {
-                    const int64_t* restrict x = (const int64_t*)p + r0;
+                } else if (contig_a && (t == RAY_I64 || t == RAY_TIMESPAN || t == RAY_TIMESTAMP)) {
+                    const int64_t* restrict x = (const int64_t*)p + r0_a;
                     if (c->partials_hi) {
                         /* exact 128-bit total, still a vectorized stream */
                         group_i128_sum_i64_range(x, n, &hi, &acc);
@@ -15877,9 +16117,9 @@ static void sg_accum_fn(void* raw, uint32_t wid, int64_t tstart, int64_t tend) {
                             if (need_sq) { double d = (double)v; ssq += d * d; }
                         }
                     }
-                } else if (contig && (t == RAY_I32 || t == RAY_DATE || t == RAY_TIME)) {
+                } else if (contig_a && (t == RAY_I32 || t == RAY_DATE || t == RAY_TIME)) {
                     /* the 4-byte family: I32 and the day / millisecond temporals */
-                    const int32_t* restrict x = (const int32_t*)p + r0;
+                    const int32_t* restrict x = (const int32_t*)p + r0_a;
                     for (int64_t j = 0; j < n; j++) {
                         int64_t v = (int64_t)x[j];
                         acc += (uint64_t)v;
@@ -15890,7 +16130,7 @@ static void sg_accum_fn(void* raw, uint32_t wid, int64_t tstart, int64_t tend) {
                     hi = (int64_t)acc < 0 ? -1 : 0;
                 } else {
                     for (int64_t j = 0; j < n; j++) {
-                        int64_t v = read_col_i64(p, rows[j], t, at);
+                        int64_t v = read_col_i64(p, rows_a[j], t, at);
                         ray_i128_add(&hi, &acc, v);
                         if (need_sq) { double d = (double)v; ssq += d * d; }
                     }
@@ -16205,7 +16445,7 @@ static ray_t* exec_group_slices(ray_graph_t* g, ray_op_t* op, ray_t* tbl,
         }
         sg_ctx_t ctx = { slices, tasks, agg_vecs, agg_vecs2, prod, ext->agg_ops,
                          n_aggs, partials, part_hi, part_sumsq, part_sum_y,
-                         part_sumsq_y, part_sumxy, part_k, {0}, {0}, NULL };
+                         part_sumsq_y, part_sumxy, part_k, {0}, {0}, NULL, NULL, NULL };
         /* Shared-stream pairing: a bare-scan SUM/AVG over the same column
          * a product's int side already streams rides the product loop —
          * one pass over the column instead of two. */
@@ -16255,6 +16495,79 @@ static ray_t* exec_group_slices(ray_graph_t* g, ray_op_t* op, ray_t* tbl,
             }
             break;
         }
+        /* generated-encoding aggregates: per-worker scratch run vectors */
+        ray_t* scr_hdr = NULL;
+        ray_t* sg_lut_hdr = NULL;
+        size_t nw_scr = par ? ray_pool_total_workers(pool) : 1;
+        bool any_fill = false;
+        for (uint32_t a = 0; a < n_aggs; a++)
+            any_fill |= (agg_vecs[a] && ray_is_vec(agg_vecs[a]) && ray_is_fill(agg_vecs[a])) ||
+                        (agg_vecs2[a] && ray_is_vec(agg_vecs2[a]) && ray_is_fill(agg_vecs2[a]));
+        int64_t max_task = 1;                          /* the scratch holds the longest task */
+        for (int64_t t = 0; any_fill && t < n_tasks; t++)
+            if (tasks[t].hi - tasks[t].lo > max_task) max_task = tasks[t].hi - tasks[t].lo;
+        if (any_fill) {
+            size_t ns = nw_scr * n_aggs * 2;
+            ctx.enc_scr = (ray_t**)scratch_calloc(&scr_hdr, ns * sizeof(ray_t*));
+            for (size_t w = 0; ctx.enc_scr && w < nw_scr; w++)
+                for (uint32_t a = 0; a < n_aggs; a++)
+                    for (int s2 = 0; s2 < 2; s2++) {
+                        ray_t* src = s2 ? agg_vecs2[a] : agg_vecs[a];
+                        if (!src) continue;
+                        /* a float aggregate or a pair's side reads doubles */
+                        bool f64 = agg_is_binary_agg(ext->agg_ops[a]) || group_fp_type(src->type);
+                        /* a column another aggregate of this worker reads the
+                         * same way shares its scratch: a task makes each
+                         * column's rows once (sg_accum_fn's made list) */
+                        ray_t* same = NULL;
+                        for (uint32_t b = 0; b <= a && !same; b++)
+                            for (int t2 = 0; t2 < 2 && !same; t2++) {
+                                if (b == a && t2 >= s2) break;
+                                ray_t* bs = t2 ? agg_vecs2[b] : agg_vecs[b];
+                                ray_t* bv = ctx.enc_scr[(w * n_aggs + b) * 2 + t2];
+                                if (bs == src && bv && bv->type == (f64 ? RAY_F64 : src->type)) same = bv;
+                            }
+                        if (same) {
+                            ray_retain(same);
+                            ctx.enc_scr[(w * n_aggs + a) * 2 + s2] = same;
+                            continue;
+                        }
+                        ray_t* v = ray_vec_new(f64 ? RAY_F64 : src->type, max_task);
+                        if (!v || RAY_IS_ERR(v)) continue;
+                        v->len = max_task;
+                        v->attrs |= src->attrs & RAY_ATTR_HAS_NULLS;
+                        ctx.enc_scr[(w * n_aggs + a) * 2 + s2] = v;
+                    }
+            bool ok = ctx.enc_scr != NULL;
+            for (size_t w = 0; ok && w < nw_scr; w++)
+                for (uint32_t a = 0; a < n_aggs; a++)
+                    if ((agg_vecs[a] && !ctx.enc_scr[(w * n_aggs + a) * 2]) ||
+                        (agg_vecs2[a] && !ctx.enc_scr[(w * n_aggs + a) * 2 + 1])) ok = false;
+            /* the Dict sides read as doubles: their dictionaries as doubles, once */
+            ray_t* lut_hdr = NULL;
+            double** luts = ok ? (double**)scratch_calloc(&lut_hdr, (size_t)n_aggs * 2 * sizeof(double*)) : NULL;
+            if (ok && !luts) ok = false;
+            for (uint32_t a = 0; ok && a < n_aggs; a++)
+                for (int s2 = 0; s2 < 2; s2++) {
+                    ray_t* src = s2 ? agg_vecs2[a] : agg_vecs[a];
+                    if (!src || !ray_is_vec(src) || !ray_is_vdict(src)) continue;
+                    if (!(agg_is_binary_agg(ext->agg_ops[a]) || group_fp_type(src->type))) continue;
+                    ray_t* d = src->enc_dict;
+                    double* l = (double*)ray_alloc_raw(((size_t)d->len + 1) * sizeof(double));
+                    if (!l) { ok = false; break; }
+                    for (int64_t k = 0; k < d->len; k++) l[k] = sg_num_at(d, k);
+                    l[d->len] = NAN;
+                    luts[a * 2 + s2] = l;
+                }
+            ctx.dlut = (const double* const*)luts;
+            sg_lut_hdr = lut_hdr;
+            if (!ok) {   /* oom: the rows read through ray_data as before */
+                if (ctx.enc_scr) for (size_t q = 0; q < nw_scr * n_aggs * 2; q++) if (ctx.enc_scr[q]) ray_release(ctx.enc_scr[q]);
+                scratch_free(scr_hdr); scr_hdr = NULL; ctx.enc_scr = NULL;
+                if (ctx.dlut) { for (size_t q = 0; q < (size_t)n_aggs * 2; q++) ray_free_raw((void*)ctx.dlut[q]); scratch_free(sg_lut_hdr); }
+                ctx.dlut = NULL; sg_lut_hdr = NULL;
+            }
+        }
         /* dispatch_n: n_tasks is a task count (tens), far below the
          * element-grain of ray_pool_dispatch, which would lump them
          * into ONE serial task. */
@@ -16263,6 +16576,14 @@ static ray_t* exec_group_slices(ray_graph_t* g, ray_op_t* op, ray_t* tbl,
         else
             sg_accum_fn(&ctx, 0, 0, n_tasks);
         scratch_free(wide_hdr);
+        if (ctx.enc_scr) {
+            for (size_t q = 0; q < nw_scr * n_aggs * 2; q++) if (ctx.enc_scr[q]) ray_release(ctx.enc_scr[q]);
+            scratch_free(scr_hdr);
+        }
+        if (ctx.dlut) {
+            for (size_t q = 0; q < (size_t)n_aggs * 2; q++) ray_free_raw((void*)ctx.dlut[q]);
+            scratch_free(sg_lut_hdr);
+        }
         /* Fold task partials in task order — chunk-sequential per group,
          * independent of worker count. */
         for (int64_t ti = 0; ti < n_tasks; ti++) {
@@ -16354,7 +16675,7 @@ static ray_t* exec_group_slices(ray_graph_t* g, ray_op_t* op, ray_t* tbl,
     kc->len = K;
     for (int64_t gi = 0; gi < K; gi++)
         write_col_i64(ray_data(kc), gi, slices[gi].dom,
-                      key_col->type, kc->attrs);
+                      key_col->type, ray_sym_w(kc));
     result = ray_table_add_col(result, ke->sym, kc);
     ray_release(kc);
     if (!result || RAY_IS_ERR(result)) {
@@ -16677,6 +16998,47 @@ static bool grp_has_computed_key(ray_graph_t* g, ray_op_t* op) {
     return false;
 }
 
+/* Two aggregate inputs that compute the same column: the same operators
+ * over the same columns and constants (an operator carrying more than its
+ * children — an extension node — is never taken as the same).  A select
+ * names `(- ask bid)` once per aggregate; materialized once, it is one
+ * column alive, not one per aggregate. */
+static bool grp_input_same(ray_graph_t* g, ray_op_t* a, ray_op_t* b, int depth) {
+    if (a == b) return true;
+    if (!a || !b || depth > 32) return false;
+    if (a->opcode != b->opcode || a->arity != b->arity || a->out_type != b->out_type) return false;
+    ray_op_ext_t* ae = find_ext(g, a->id);
+    ray_op_ext_t* be = find_ext(g, b->id);
+    if (a->opcode == OP_SCAN) return ae && be && ae->sym == be->sym;
+    if (a->opcode == OP_CONST) {
+        ray_t* x = ae ? ae->literal : NULL;
+        ray_t* y = be ? be->literal : NULL;
+        if (!x || !y) return false;
+        if (x == y) return true;
+        return ray_is_atom(x) && ray_is_atom(y) && x->type == y->type &&
+               x->type != -RAY_STR && x->type != -RAY_GUID && x->i64 == y->i64;
+    }
+    if (ae || be) return false;
+    for (int i = 0; i < a->arity && i < 2; i++)
+        if (!grp_input_same(g, op_child(g, a, i), op_child(g, b, i), depth + 1)) return false;
+    return true;
+}
+
+/* An expression input already materialized for another aggregate of this
+ * group (ins: the first inputs' nodes, vecs/owned theirs; ins2 the second
+ * inputs'), retained for `op`; NULL when none. */
+static ray_t* grp_input_reuse(ray_graph_t* g, ray_op_t* op, uint32_t n,
+                              const uint32_t* ins, ray_t* const* vecs, const uint8_t* owned,
+                              const uint32_t* ins2, ray_t* const* vecs2, const uint8_t* owned2) {
+    for (uint32_t j = 0; j < n; j++) {
+        if (owned[j] && vecs[j] && ins[j] != RAY_OP_NONE &&
+            grp_input_same(g, op, op_node(g, ins[j]), 0)) { ray_retain(vecs[j]); return vecs[j]; }
+        if (ins2 && owned2[j] && vecs2[j] && ins2[j] != RAY_OP_NONE &&
+            grp_input_same(g, op, op_node(g, ins2[j]), 0)) { ray_retain(vecs2[j]); return vecs2[j]; }
+    }
+    return NULL;
+}
+
 /* v2 bridge for computed keys and expression agg inputs — see the call
  * site in exec_group_run.  Returns the v2 result (or an error), or NULL when
  * the shape is ineligible and the caller should continue on the legacy
@@ -16804,6 +17166,14 @@ static ray_t* exec_group_v2_exprs_run(ray_graph_t* g, ray_op_t* op, ray_t* tbl,
         if (in->opcode == OP_SCAN) continue;
         if (in->opcode == OP_CONST && !group_const_input_spreads(g, in, nrows)) continue;
         if (grp_synth_name(tbl, "_e", a, names[a], sizeof(names[a])) < 0) { ok = false; break; }
+        /* the same expression as an earlier aggregate's input: its column */
+        ray_t* same = NULL;
+        for (uint32_t j = 0; j < a && !same; j++)
+            if (synth[j] && grp_input_same(g, in, op_node(g, ext->agg_ins[j]), 0)) {
+                same = synth[j];
+                ray_retain(same);
+            }
+        if (same) { synth[a] = same; continue; }
         ok = grp_expr_materialize(g, tbl, in, nrows, false, &synth[a], &cerr);
     }
     if (ok) {
@@ -17013,7 +17383,7 @@ RAY_INLINE void sp_dyn_pcount_body(sp_dyn_pcount_ctx_t* c, const void* kd, uint8
 
 static void sp_dyn_pcount_piece(void* ctx, uint32_t wid, int64_t b, int64_t e, const ray_col_piece_t* p) {
     sp_dyn_pcount_ctx_t* c = (sp_dyn_pcount_ctx_t*)ctx;
-    sp_dyn_pcount_body(c, p[0].data, ray_sym_elem_size(c->src->type, p[0].attrs), b, wid, b, e);
+    sp_dyn_pcount_body(c, p[0].data, ray_sym_elem_size(c->src->type, p[0].sym_w), b, wid, b, e);
 }
 
 static void sp_dyn_pcount_fn(void* vctx, uint32_t wid, int64_t start,
@@ -17039,7 +17409,7 @@ static inline const ray_col_range_t* sp_cur_view(ray_col_cursor_t* cur, int64_t 
 }
 static inline int64_t sp_cur_key(ray_col_cursor_t* cur, int64_t r, ray_t** err) {
     const ray_col_range_t* v = sp_cur_view(cur, r, err);
-    return v ? read_by_esz(v->data, r - v->start, ray_sym_elem_size(v->type, v->attrs)) : 0;
+    return v ? read_by_esz(v->data, r - v->start, ray_sym_elem_size(v->type, v->sym_w)) : 0;
 }
 static inline double sp_cur_f64(ray_col_cursor_t* cur, int64_t r, int8_t t, ray_t** err) {
     const ray_col_range_t* v = sp_cur_view(cur, r, err);
@@ -17047,11 +17417,11 @@ static inline double sp_cur_f64(ray_col_cursor_t* cur, int64_t r, int8_t t, ray_
 }
 static inline int64_t sp_cur_i64(ray_col_cursor_t* cur, int64_t r, int8_t t, ray_t** err) {
     const ray_col_range_t* v = sp_cur_view(cur, r, err);
-    return v ? read_col_i64(v->data, r - v->start, t, v->attrs) : 0;
+    return v ? read_col_i64(v->data, r - v->start, t, v->sym_w) : 0;
 }
 static inline int64_t sp_cur_strlen(ray_col_cursor_t* cur, int64_t r, ray_t** err) {
     const ray_col_range_t* v = sp_cur_view(cur, r, err);
-    return v ? sym_strlen_raw(v->data, r - v->start, v->attrs, v->dom ? v->dom : cur->src->dom) : 0;
+    return v ? sym_strlen_raw(v->data, r - v->start, v->sym_w, v->dom ? v->dom : cur->src->dom) : 0;
 }
 
 /* sp_cur: a staged context's cursors (the key's first, then one per input;
@@ -17434,7 +17804,7 @@ dyn_dense_done:
                             continue;
                         }
                         write_col_i64(ray_data(key_col), gi, (int64_t)off,
-                                      key_col->type, key_col->attrs);
+                                      key_col->type, ray_sym_w(key_col));
                         dense_count[gi] = (int64_t)cnt;
                         if (range_sum) {
                             memcpy(&dense_sum[(size_t)gi * n_aggs],
@@ -17695,7 +18065,7 @@ static void sp_walk_piece(void* ctx, uint32_t wid, int64_t b, int64_t e, const r
     const bool ks = c->srcs[0] != NULL;
     const void* kd = ks ? p[0].data : c->key_plain;
     const int64_t kb = ks ? b : 0;                  /* the key is read at r - kb */
-    const uint8_t kesz = ks ? ray_sym_elem_size(c->key_type, p[0].attrs) : c->key_esz;
+    const uint8_t kesz = ks ? ray_sym_elem_size(c->key_type, p[0].sym_w) : c->key_esz;
 #define SPW_WIDTHS(P) do { switch (kesz) {                                              \
     case 1:  sp_walk_rows(c, p, b, e, kd, kb, (P), 1); break;                               \
     case 2:  sp_walk_rows(c, p, b, e, kd, kb, (P), 2); break;                               \
@@ -17756,7 +18126,7 @@ static ray_t* sp_walk_key_range(sp_walk_ctx_t* c, int64_t n_scan) {
         return sp_walk_run(c, SPW_MINMAX, 0, n_scan);
     bool have = false;
     int64_t mn = 0, mx = 0;
-    uint8_t esz = ray_sym_elem_size(c->key_type, src->attrs);
+    uint8_t esz = ray_sym_elem_size(c->key_type, src->sym_w);
     for (int64_t ch = 0; ch < nch; ch++) {
         (void)ray_col_src_chunk_stat(src, ch, &st);
         if (st.has_minmax && st.null_count == 0 && (esz == 8 || st.min >= 0)) {
@@ -18057,7 +18427,7 @@ static ray_t* exec_group_run(ray_graph_t* g, ray_op_t* op, ray_t* tbl,
      * (inline-or-spill); group_ht_t's key_data/key_pool wide-key tables are
      * base pointers (inline ≤8, heap-spilled wider); every fixed entry-staging
      * buffer on this path (ebuf/keys/agg_vals/keybuf/ek_buf/kpool + the driver
-     * key_data/key_types/key_attrs) is layout-sized; and per-key null tracking
+     * key_data/key_types/key_sym_w) is layout-sized; and per-key null tracking
      * uses ceil(n_keys/64) mask words (no <64 cap).  Shapes that reach here are
      * exactly the v2/v2-exprs declines (F64/STR/GUID/expression keys, or
      * v2-ineligible aggs like FIRST/LAST/PROD/narrow-int-SUM), at any width. */
@@ -18268,7 +18638,7 @@ static ray_t* exec_group_run(ray_graph_t* g, ray_op_t* op, ray_t* tbl,
             try_affine_sumavg_pair(g, tbl, agg_input_op, sc_route, sc_lone,
                                    pair ? &bounds : NULL,
                                     &agg_vecs[a], &agg_affine[a], &rerr)) {
-            if (agg_vecs[a] && agg_vecs[a]->type == RAY_ENCCOL) {   /* staged base */
+            if (agg_vecs[a] && ray_is_stored(agg_vecs[a])) {   /* staged base */
                 rerr = ray_col_src_bind(agg_vecs[a], &agg_own_src[a]);
                 agg_vecs[a] = NULL;
                 if (rerr) goto resolve_fail;
@@ -18281,7 +18651,7 @@ static ray_t* exec_group_run(ray_graph_t* g, ray_op_t* op, ray_t* tbl,
         if ((agg_kind == OP_SUM || agg_kind == OP_AVG) &&
             try_strlen_sumavg_input(g, tbl, agg_input_op, &agg_vecs[a], &rerr)) {
             agg_strlen[a] = 1;
-            if (agg_vecs[a] && agg_vecs[a]->type == RAY_ENCCOL) {   /* staged SYM */
+            if (agg_vecs[a] && ray_is_stored(agg_vecs[a])) {   /* staged SYM */
                 rerr = ray_col_src_bind(agg_vecs[a], &agg_own_src[a]);
                 agg_vecs[a] = NULL;
                 if (rerr) goto resolve_fail;
@@ -18333,6 +18703,14 @@ static ray_t* exec_group_run(ray_graph_t* g, ray_op_t* op, ray_t* tbl,
         } else if (agg_ext && agg_ext->base.opcode == OP_CONST && agg_ext->literal) {
             agg_vecs[a] = agg_ext->literal;
         } else {
+            /* the same expression as an earlier aggregate's input: its column */
+            ray_t* same = grp_input_reuse(g, agg_input_op, a, ext->agg_ins, agg_vecs, agg_owned,
+                                          ext->agg_ins2, agg_vecs2, agg_owned2);
+            if (same) {
+                agg_vecs[a] = same;
+                agg_owned[a] = 1;
+                goto resolve_ins2;
+            }
             /* Expression node (ADD/MUL etc) — try compiled expression first */
             ray_expr_t agg_expr;
             if (expr_compile(g, tbl, agg_input_op, &agg_expr, &rerr)) {
@@ -18395,7 +18773,15 @@ static ray_t* exec_group_run(ray_graph_t* g, ray_op_t* op, ray_t* tbl,
             } else {
                 ray_expr_t agg_expr2;
                 int compiled2 = 0;
-                if (expr_compile(g, tbl, agg_input_op2, &agg_expr2, &rerr)) {
+                /* the same expression as an earlier input (this aggregate's
+                 * first one included): its column */
+                ray_t* same2 = grp_input_reuse(g, agg_input_op2, a + 1, ext->agg_ins, agg_vecs, agg_owned,
+                                               ext->agg_ins2, agg_vecs2, agg_owned2);
+                if (same2) {
+                    agg_vecs2[a] = same2;
+                    agg_owned2[a] = 1;
+                    compiled2 = 1;
+                } else if (expr_compile(g, tbl, agg_input_op2, &agg_expr2, &rerr)) {
                     ray_t* vec = expr_eval_full(&agg_expr2, nrows);
                     if (vec && !RAY_IS_ERR(vec)) {
                         agg_vecs2[a] = vec;
@@ -18509,20 +18895,20 @@ static ray_t* exec_group_run(ray_graph_t* g, ray_op_t* op, ray_t* tbl,
      * is provably within the vla_keys-sized array. */
     void* key_data[vla_keys];
     int8_t key_types[vla_keys];
-    uint8_t key_attrs[vla_keys];
+    uint8_t key_sym_w[vla_keys];
     for (uint32_t k = 0; k < n_keys; k++) {
         if (key_vecs[k]) {
             key_data[k]  = ray_data(key_vecs[k]);
             key_types[k] = key_vecs[k]->type;
-            key_attrs[k] = key_vecs[k]->attrs;
+            key_sym_w[k] = ray_sym_w(key_vecs[k]);
         } else if (key_srcs[k]) {
             key_data[k]  = NULL;                 /* staged: read by range */
             key_types[k] = key_srcs[k]->type;
-            key_attrs[k] = key_srcs[k]->attrs;
+            key_sym_w[k] = key_srcs[k]->sym_w;
         } else {
             key_data[k]  = NULL;
             key_types[k] = 0;
-            key_attrs[k] = 0;
+            key_sym_w[k] = 0;
         }
     }
     ray_group_emit_filter_t emit_filter = ray_group_emit_filter_active();
@@ -19006,7 +19392,7 @@ static ray_t* exec_group_run(ray_graph_t* g, ray_op_t* op, ray_t* tbl,
             .row_base   = 0,
             .srcs       = sc_staged ? sc_srcs : NULL,
             .plain      = sc_staged ? sc_plain : NULL,
-            .piece_attrs = NULL,
+            .piece_sym_w = NULL,
             .fail       = &sc_fail,
             .staged     = sc_staged,
             /* 8-byte words from the first line boundary of the carve */
@@ -19464,7 +19850,7 @@ da_path:;
                     bool y_int = (t2 == RAY_I16 || t2 == RAY_I32 || t2 == RAY_I64 ||
                                   t2 == RAY_DATE || t2 == RAY_TIME || t2 == RAY_TIMESTAMP ||
                                   t2 == RAY_BOOL || t2 == RAY_U8);
-                    ray_t* ysrc = (yv2->attrs & RAY_ATTR_SLICE)
+                    ray_t* ysrc = ray_is_view(yv2)
                                   ? yv2->slice_parent : yv2;
                     if (!y_fp && !y_int) da_eligible = false;           /* SYM/STR/GUID/… */
                     else if (!y_fp && ysrc && ray_vec_may_have_nulls(ysrc))
@@ -19496,7 +19882,7 @@ da_path:;
             /* SYM zero is a valid dense group index. Other nullable key
              * types still require the hash path for their sentinels. */
             if (key_vecs[k]) {
-                ray_t* src = (key_vecs[k]->attrs & RAY_ATTR_SLICE)
+                ray_t* src = ray_is_view(key_vecs[k])
                              ? key_vecs[k]->slice_parent : key_vecs[k];
                 if (t != RAY_SYM && ray_vec_may_have_nulls(src))
                     da_eligible = false;
@@ -19593,7 +19979,7 @@ da_path:;
                     minmax_ctx_t mm_ctx = {
                         .key_data       = key_data[k],
                         .key_type       = key_types[k],
-                        .key_attrs      = key_attrs[k],
+                        .key_sym_w      = key_sym_w[k],
                         .per_worker_min = mm_mins,
                         .per_worker_max = mm_maxs,
                         .n_workers      = mm_n,
@@ -19736,7 +20122,7 @@ da_path:;
                 } else if (agg_is_binary_agg(ext->agg_ops[a]) && agg_vecs2 && agg_vecs2[a]) {
                     agg_ptrs2[a]  = ray_data(agg_vecs2[a]);
                     agg_types2[a] = agg_vecs2[a]->type;
-                    ray_t* ysrc = (agg_vecs2[a]->attrs & RAY_ATTR_SLICE)
+                    ray_t* ysrc = ray_is_view(agg_vecs2[a])
                                   ? agg_vecs2[a]->slice_parent : agg_vecs2[a];
                     if (group_fp_type(agg_vecs2[a]->type) &&
                         ysrc && ray_vec_may_have_nulls(ysrc))
@@ -19956,7 +20342,7 @@ da_path:;
             /* Pre-compute per-key element sizes for fast DA reads */
             uint8_t da_key_esz[n_keys];
             for (uint32_t k = 0; k < n_keys; k++)
-                da_key_esz[k] = ray_sym_elem_size(key_types[k], key_attrs[k]);
+                da_key_esz[k] = ray_sym_elem_size(key_types[k], key_sym_w[k]);
 
             /* strlen-on-SYM aggs (e.g. avg(strlen URL)) read the sym
              * string per row.  ray_sym_str takes a lock per call — 10M
@@ -20036,7 +20422,7 @@ da_path:;
                 .n_accums    = da_n_workers,
                 .key_ptrs    = key_data,
                 .key_types   = key_types,
-                .key_attrs   = key_attrs,
+                .key_sym_w   = key_sym_w,
                 .key_esz     = da_key_esz,
                 .key_mins    = da_key_min,
                 .key_strides = da_key_stride,
@@ -20063,7 +20449,7 @@ da_path:;
                 .srcs        = grp_staged ? da_srcs : NULL,
                 .plain       = grp_staged ? da_plain : NULL,
                 .n_src       = da_n_src,
-                .piece_attrs = NULL,
+                .piece_sym_w = NULL,
                 .fail        = &da_fail,
                 .staged      = grp_staged,
             };
@@ -20462,7 +20848,7 @@ da_path:;
                     int64_t offset = ((int64_t)s / da_key_stride[k]) % da_key_range[k];
                     int64_t key_val = (src_col->type == RAY_SYM && offset == 0)
                         ? 0 : da_key_min[k] + offset;
-                    write_col_i64(ray_data(key_col), gi, key_val, src_col->type, key_col->attrs);
+                    write_col_i64(ray_data(key_col), gi, key_val, src_col->type, ray_sym_w(key_col));
                     gi++;
                 }
                 ray_op_ext_t* key_ext = find_ext(g, ext->keys[k]);
@@ -20573,7 +20959,7 @@ da_path:;
             kt != RAY_TIME && kt != RAY_TIMESTAMP && kt != RAY_SYM)
             sp_eligible = false;
         if (sp_eligible && key_vecs[0]) {
-            ray_t* src = (key_vecs[0]->attrs & RAY_ATTR_SLICE)
+            ray_t* src = ray_is_view(key_vecs[0])
                          ? key_vecs[0]->slice_parent : key_vecs[0];
             if (kt != RAY_SYM && ray_vec_may_have_nulls(src))
                 sp_eligible = false;
@@ -20654,7 +21040,7 @@ da_path:;
                 }
             }
 
-            uint8_t key_esz = ray_sym_elem_size(key_types[0], key_attrs[0]);
+            uint8_t key_esz = ray_sym_elem_size(key_types[0], key_sym_w[0]);
 
             /* Dense-cap vs survivor gate: the dyn-dense emit path callocs
              * and slot-scans a key-range-sized array (1<<20 initial for
@@ -20939,7 +21325,7 @@ da_path:;
                         }
                         int64_t key = (int64_t)((uint64_t)min_key + off);
                         write_col_i64(ray_data(key_col), gi, key,
-                                      key_col->type, key_col->attrs);
+                                      key_col->type, ray_sym_w(key_col));
                         dense_count[gi] = (int64_t)cnt;
                         if (range_sum) {
                             memcpy(&dense_sum[(size_t)gi * n_aggs],
@@ -21209,7 +21595,7 @@ da_path:;
                 if (!sp_ht.used[s]) continue;
                 if (sp_ht.counts[s] < keep_min) continue;
                 write_col_i64(ray_data(key_col), gi, sp_ht.keys[s],
-                              key_col->type, key_col->attrs);
+                              key_col->type, ray_sym_w(key_col));
                 dense_count[gi] = sp_ht.counts[s];
                 if (use_emit_filter) {
                     int32_t hslot;
@@ -21339,7 +21725,7 @@ ht_path:;
             key_srcs[k]  = NULL;
             key_data[k]  = ray_data(key_vecs[k]);
             key_types[k] = key_vecs[k]->type;
-            key_attrs[k] = key_vecs[k]->attrs;
+            key_sym_w[k] = ray_sym_w(key_vecs[k]);
         }
         for (uint32_t a = 0; a < n_aggs; a++) {
             if (agg_vecs[a] || !agg_srcs[a]) continue;
@@ -21710,7 +22096,7 @@ ht_path:;
                 break;
             }
             if (agg_vecs[a]) {
-                ray_t* src = (agg_vecs[a]->attrs & RAY_ATTR_SLICE)
+                ray_t* src = ray_is_view(agg_vecs[a])
                              ? agg_vecs[a]->slice_parent : agg_vecs[a];
                 if (src && ray_vec_may_have_nulls(src))
                     v2_ok = false;
@@ -21781,7 +22167,7 @@ ht_path:;
             radix_v2_phase1_ctx_t v2p1 = {
                 .key_data      = key_data,
                 .key_types     = key_types,
-                .key_attrs     = key_attrs,
+                .key_sym_w     = key_sym_w,
                 .key_vecs      = key_vecs,
                 .agg_vecs      = agg_vecs,
                 .agg_vecs2     = agg_vecs2,
@@ -21919,7 +22305,7 @@ v2_done:;
         radix_phase1_ctx_t p1ctx = {
             .key_data      = key_data,
             .key_types     = key_types,
-            .key_attrs     = key_attrs,
+            .key_sym_w     = key_sym_w,
             .key_vecs      = key_vecs,
             .nullable_mask = p1_nullable,
             .agg_vecs      = agg_vecs,
@@ -22438,10 +22824,10 @@ v2_emit:;
             key_out_types[k] = 0;
             key_esizes[k] = 0;
             if (!src_col) { emit_oom = true; continue; }
-            uint8_t esz = ray_sym_elem_size(src_col->type, src_col->attrs);
+            uint8_t esz = ray_sym_elem_size(src_col->type, ray_sym_w(src_col));
             ray_t* new_col;
             if (src_col->type == RAY_SYM) {
-                new_col = ray_sym_vec_new(src_col->attrs & RAY_SYM_W_MASK, (int64_t)total_grps);
+                new_col = ray_sym_vec_new(ray_sym_w(src_col), (int64_t)total_grps);
                 /* raw key cell ids copied from src_col — adopt its domain */
                 if (new_col && !RAY_IS_ERR(new_col))
                     ray_sym_vec_adopt_domain(new_col, sym_domain_rep(src_col));
@@ -22452,7 +22838,7 @@ v2_emit:;
                  * (inline ≤12 B descriptors are self-contained). */
                 new_col = ray_vec_new(RAY_STR, (int64_t)total_grps);
                 if (new_col && !RAY_IS_ERR(new_col)) {
-                    ray_t* owner = (src_col->attrs & RAY_ATTR_SLICE)
+                    ray_t* owner = ray_is_view(src_col)
                                    ? src_col->slice_parent : src_col;
                     if (owner && owner->str_pool && !RAY_IS_ERR(owner->str_pool)) {
                         ray_retain(owner->str_pool);
@@ -22484,7 +22870,7 @@ v2_emit:;
              * sentinel types (grp_finalize_nulls rescans), but GUID nullness
              * rests SOLELY on this attr — its reader gates on HAS_NULLS before
              * looking at the 16 zero bytes. */
-            const ray_t* null_src = (src_col->attrs & RAY_ATTR_SLICE)
+            const ray_t* null_src = ray_is_view(src_col)
                                     ? src_col->slice_parent : src_col;
             if (null_src && (null_src->attrs & RAY_ATTR_HAS_NULLS))
                 new_col->attrs |= RAY_ATTR_HAS_NULLS;
@@ -22582,7 +22968,7 @@ v2_emit:;
                 .group_out    = group_out,
                 .key_dsts     = key_dsts,
                 .key_types    = key_out_types,
-                .key_attrs    = key_attrs,
+                .key_sym_w    = key_sym_w,
                 .key_esizes   = key_esizes,
                 .n_keys       = n_keys,
                 .agg_outs     = agg_outs,
@@ -22621,7 +23007,7 @@ v2_emit:;
             reprobe_ctx_t rp = {
                 .key_data = key_data,
                 .key_types = key_types,
-                .key_attrs = key_attrs,
+                .key_sym_w = key_sym_w,
                 .key_vecs = key_vecs,
                 .n_keys = n_keys,
                 .nullable_mask = reprobe_nullable,
@@ -22930,13 +23316,13 @@ sequential_fallback:;
             .agg_strlen = agg_strlen, .rowsel = rowsel, .match_idx = match_idx,
             .rr = ht_rr,
         };
-        grp_view_t gv = grp_view_whole(key_data, key_attrs);
+        grp_view_t gv = grp_view_whole(key_data, key_sym_w);
         ray_scan_fail_init(&ht_fail);
         grp_run(&grc, group_rows_body, &gv, &grc.rr, match_idx ? NULL : rowsel, NULL, 0, 0, n_scan);
         ray_t* sq_ferr = ray_scan_fail_finish(&ht_fail, NULL);
         if (sq_ferr) { result = sq_ferr; goto cleanup; }
     } else {
-        group_rows_range(&single_ht, key_data, key_types, key_attrs, key_vecs, agg_vecs,
+        group_rows_range(&single_ht, key_data, key_types, key_sym_w, key_vecs, agg_vecs,
                          agg_vecs2, agg_strlen, rowsel,
                          0, n_scan, match_idx);
     }
@@ -23021,7 +23407,7 @@ sequential_fallback:;
                 char* dst = (char*)ray_data(new_col) + (size_t)gi * esz;
                 memcpy(dst, &kv, 8);
             } else {
-                write_col_i64(ray_data(new_col), gi, kv, kt, new_col->attrs);
+                write_col_i64(ray_data(new_col), gi, kv, kt, ray_sym_w(new_col));
             }
         }
 
@@ -23089,7 +23475,7 @@ sequential_fallback:;
                 memset(row_gid, 0xff, (size_t)nrows * sizeof(int64_t));
                 uint32_t srp_off0 = 0;
                 reprobe_ctx_t srp = {
-                    .key_data = key_data, .key_types = key_types, .key_attrs = key_attrs,
+                    .key_data = key_data, .key_types = key_types, .key_sym_w = key_sym_w,
                     .key_vecs = key_vecs, .n_keys = n_keys,
                     .nullable_mask = reprobe_nullable_s, .layout = ly,
                     .key_pool = reprobe_pool, .part_hts = final_ht,
@@ -23393,7 +23779,7 @@ sequential_fallback:;
                  * comment in the DA emit path above. A fixed int64 store
                  * corrupts groups past index 0 for I32/I16/U8 out_types. */
                 topk_write_i64(ray_data(new_col), gi, v,
-                               ray_sym_elem_size(out_type, new_col->attrs));
+                               ray_sym_elem_size(out_type, ray_sym_w(new_col)));
             }
         }
 
@@ -23613,7 +23999,7 @@ static bool grp_first_keys_scan(ray_t* pt, const int64_t* key_syms, uint32_t n_k
                 const ray_col_range_t* v;
                 ray_t* cerr = ray_col_cursor_at(&cur[k], r, &v);
                 if (cerr) { *err = cerr; ok = false; break; }
-                kv[k] = agg_read_key_i64_raw(src[k].type, v->attrs, v->data, r - v->start);
+                kv[k] = agg_read_key_i64_raw(src[k].type, v->sym_w, v->data, r - v->start);
             }
             if (!ok) break;
             grp_keyset_probe(ks, kv, true);
@@ -23912,7 +24298,7 @@ static int64_t pp_strlen_scan_sym(ray_graph_t* g, ray_t* parted_tbl, ray_op_ext_
  * none.  False when unknown.  Every row null: [0, 0]. */
 static bool pp_seg_i64_bounds(ray_t* seg, int64_t* lo, int64_t* hi) {
     if (!seg || RAY_IS_ERR(seg)) return false;
-    if (seg->type == RAY_ENCCOL) {
+    if (ray_is_stored(seg)) {
         ray_enccol_t* e = ray_enccol_of(seg);
         if (!e) return false;
         int64_t l = INT64_MAX, h = INT64_MIN;
@@ -24142,7 +24528,9 @@ static bool pp_var_fold(ray_t* mt, uint32_t n_keys, uint32_t n_std, const uint8_
         ray_t* cols[4] = { kv, dv, vv, cv };
         for (int c = 0; c < 4; c++)
             if (!cols[c] || RAY_IS_ERR(cols[c]) || cols[c]->len != nr ||
-                (cols[c]->attrs & RAY_ATTR_SLICE) || cols[c]->type != (c < 3 ? RAY_F64 : RAY_I64))
+                /* written in place below: a view or an encoded column (whose
+                 * ray_data is a decode) is not */
+                (cols[c]->enc & RAY_VENC_NONRESIDENT) || cols[c]->type != (c < 3 ? RAY_F64 : RAY_I64))
                 ok = false;
         if (!ok) break;
         double* K = (double*)ray_data(kv);
@@ -25066,27 +25454,27 @@ exec_group_per_partition(ray_graph_t* g, ray_t* parted_tbl, ray_op_ext_t* ext,
              * width, so partials in one batch can legitimately differ —
              * size the merged flat at the max width and convert per
              * source (mixed-width parted tables). */
-            uint8_t out_attrs = tref->attrs;
+            uint8_t out_sym_w = ray_sym_w(tref);
             if (tref->type == RAY_SYM) {
-                uint8_t w = tref->attrs & RAY_SYM_W_MASK;
+                uint8_t w = ray_sym_w(tref);
                 if (running) {
                     ray_t* rc = ray_table_col_idx(running, (int64_t)k);
                     if (rc && RAY_IS_ERR(rc)) { ret = rc; goto batch_fail; }
                     if (rc && rc->type == RAY_SYM &&
-                        (rc->attrs & RAY_SYM_W_MASK) > w)
-                        w = rc->attrs & RAY_SYM_W_MASK;
+                        ray_sym_w(rc) > w)
+                        w = ray_sym_w(rc);
                 }
                 for (int32_t i = 0; i < batch_n; i++) {
                     ray_t* pc = is_mc ? NULL
                               : ray_table_col_idx(bp[i], (int64_t)pk_pos);
                     if (pc && RAY_IS_ERR(pc)) { ret = pc; goto batch_fail; }
                     if (pc && pc->type == RAY_SYM &&
-                        (pc->attrs & RAY_SYM_W_MASK) > w)
-                        w = pc->attrs & RAY_SYM_W_MASK;
+                        ray_sym_w(pc) > w)
+                        w = ray_sym_w(pc);
                 }
-                out_attrs = w;
+                out_sym_w = w;
             }
-            ray_t* flat = typed_vec_new(tref->type, out_attrs, mrows);
+            ray_t* flat = typed_vec_new(tref->type, out_sym_w, mrows);
             if (!flat || RAY_IS_ERR(flat)) {
                 if (flat) ray_error_free(flat);
                 goto batch_fail;
@@ -25107,7 +25495,7 @@ exec_group_per_partition(ray_graph_t* g, ray_t* parted_tbl, ray_op_ext_t* ext,
                 ray_t* rc = ray_table_col_idx(running, (int64_t)k);
                 if (rc && RAY_IS_ERR(rc)) { ray_release(flat); ret = rc; goto batch_fail; }
                 if (rc && rc->len > 0) {
-                    parted_copy_cells(out, flat->type, out_attrs, 0,
+                    parted_copy_cells(out, flat->type, out_sym_w, 0,
                                       rc, 0, rc->len);
                     src_nulls |= rc->attrs & RAY_ATTR_HAS_NULLS;
                     off = rc->len;
@@ -25131,7 +25519,7 @@ exec_group_per_partition(ray_graph_t* g, ray_t* parted_tbl, ray_op_ext_t* ext,
                             ret = ray_error("cancel", NULL);
                             goto batch_fail;
                         }
-                        parted_copy_cells(out, flat->type, out_attrs,
+                        parted_copy_cells(out, flat->type, out_sym_w,
                                           off + r, mc_kv, p, 1);
                     }
                     src_nulls |= mc_kv->attrs & RAY_ATTR_HAS_NULLS;
@@ -25140,7 +25528,7 @@ exec_group_per_partition(ray_graph_t* g, ray_t* parted_tbl, ray_op_ext_t* ext,
                     ray_t* pc = ray_table_col_idx(bp[i], (int64_t)pk_pos);
                     if (pc && RAY_IS_ERR(pc)) { ray_release(flat); ret = pc; goto batch_fail; }
                     if (pc && pc->len > 0) {
-                        parted_copy_cells(out, flat->type, out_attrs, off,
+                        parted_copy_cells(out, flat->type, out_sym_w, off,
                                           pc, 0, pc->len);
                         src_nulls |= pc->attrs & RAY_ATTR_HAS_NULLS;
                         off += pc->len;
@@ -25192,20 +25580,20 @@ exec_group_per_partition(ray_graph_t* g, ray_t* parted_tbl, ray_op_ext_t* ext,
 
             /* SYM partials (FIRST/LAST/MIN/MAX) keep their partition's
              * index width — size at max width, convert per source. */
-            uint8_t out_attrs = tref->attrs;
+            uint8_t out_sym_w = ray_sym_w(tref);
             if (tref->type == RAY_SYM) {
-                uint8_t w = tref->attrs & RAY_SYM_W_MASK;
+                uint8_t w = ray_sym_w(tref);
                 for (int32_t i = 0; i < batch_n; i++) {
                     ray_t* pc = ray_table_col_idx(bp[i],
                                                   (int64_t)n_part_keys + a);
                     if (pc && RAY_IS_ERR(pc)) { ret = pc; goto batch_fail; }
                     if (pc && pc->type == RAY_SYM &&
-                        (pc->attrs & RAY_SYM_W_MASK) > w)
-                        w = pc->attrs & RAY_SYM_W_MASK;
+                        ray_sym_w(pc) > w)
+                        w = ray_sym_w(pc);
                 }
-                out_attrs = w;
+                out_sym_w = w;
             }
-            ray_t* flat = typed_vec_new(tref->type, out_attrs, mrows);
+            ray_t* flat = typed_vec_new(tref->type, out_sym_w, mrows);
             if (!flat || RAY_IS_ERR(flat)) {
                 if (flat) ray_error_free(flat);
                 goto batch_fail;
@@ -25223,7 +25611,7 @@ exec_group_per_partition(ray_graph_t* g, ray_t* parted_tbl, ray_op_ext_t* ext,
                 ray_t* rc = ray_table_col_idx(running, (int64_t)n_keys + a);
                 if (rc && RAY_IS_ERR(rc)) { ray_release(flat); ret = rc; goto batch_fail; }
                 if (rc && rc->len > 0) {
-                    parted_copy_cells(out, flat->type, out_attrs, 0,
+                    parted_copy_cells(out, flat->type, out_sym_w, 0,
                                       rc, 0, rc->len);
                     src_nulls |= rc->attrs & RAY_ATTR_HAS_NULLS;
                     off = rc->len;
@@ -25235,7 +25623,7 @@ exec_group_per_partition(ray_graph_t* g, ray_t* parted_tbl, ray_op_ext_t* ext,
                                               (int64_t)n_part_keys + a);
                 if (pc && RAY_IS_ERR(pc)) { ray_release(flat); ret = pc; goto batch_fail; }
                 if (pc && pc->len > 0) {
-                    parted_copy_cells(out, flat->type, out_attrs, off,
+                    parted_copy_cells(out, flat->type, out_sym_w, off,
                                       pc, 0, pc->len);
                     src_nulls |= pc->attrs & RAY_ATTR_HAS_NULLS;
                     off += pc->len;
@@ -25626,202 +26014,4 @@ pp_cleanup:
     scratch_free(local_ids_hdr);
     g->selection = saved_sel;
     return ret;
-}
-
-/* ══════════════════════════════════════════════════════════════════════
- * pivot_ingest_run — shared parallel hash-aggregate for pivot
- *
- * Mirrors the phase1+phase2 radix pipeline exec_group uses, leaving
- * the result in per-partition HTs with prefix offsets so the caller
- * can iterate grouped rows without knowing about the radix internals.
- * Falls back to a single sequential HT for tiny inputs or when no
- * pool is available — the caller iterates the returned n_parts value.
- * ══════════════════════════════════════════════════════════════════════ */
-
-static void pivot_ingest_sequential(pivot_ingest_t* out, const ght_layout_t* ly,
-                                     void** key_data, int8_t* key_types,
-                                     uint8_t* key_attrs, ray_t** key_vecs,
-                                     ray_t** agg_vecs, int64_t n_scan,
-                                     group_ht_t* scratch_ht) {
-    (void)key_data;
-    out->part_hts = scratch_ht;
-    out->n_parts = 1;
-    out->row_stride = ly->row_stride;
-    group_rows_range(scratch_ht, key_data, key_types, key_attrs, key_vecs,
-                     agg_vecs, NULL, NULL, NULL, 0, n_scan, NULL);
-    out->total_grps = scratch_ht->grp_count;
-    out->part_offsets[0] = 0;
-    out->part_offsets[1] = scratch_ht->grp_count;
-    out->part_hts = scratch_ht;
-}
-
-bool pivot_ingest_run(pivot_ingest_t* out,
-                      const ght_layout_t* ly,
-                      void** key_data, int8_t* key_types, uint8_t* key_attrs,
-                      ray_t** key_vecs, ray_t** agg_vecs,
-                      int64_t n_scan) {
-    memset(out, 0, sizeof(*out));
-    out->row_stride = ly->row_stride;
-
-    ray_pool_t* pool = ray_pool_get();
-    uint32_t n_total = pool ? ray_pool_total_workers(pool) : 1;
-    bool parallel_ok = (pool && n_scan >= RAY_PARALLEL_THRESHOLD && n_total > 1);
-    uint32_t n_parts = parallel_ok
-        ? group_radix_part_count(n_total, n_scan) : 1;
-
-    /* Prefix offsets are sized by the execution-derived partition count. */
-    out->part_offsets = (uint32_t*)scratch_alloc(&out->_offsets_hdr,
-        ((size_t)n_parts + 1) * sizeof(uint32_t));
-    if (!out->part_offsets) return false;
-
-    /* uint32_t, not uint8_t: ly->n_keys is uint16_t (unbounded-ready, Task
-     * 1).  This local used to truncate mod 256 — dormant while every
-     * caller's n_keys stayed <=8, but pivot.c (the only caller of this
-     * function) now admits any n_idx, so n_keys > 255 is reachable.  A
-     * truncated value here undersizes the key_pool carve below while
-     * derive_key_pool still writes ly->n_keys (untruncated) entries into
-     * it — a heap buffer overflow, not just a wrong answer, once any
-     * index key is wide (RAY_GUID/RAY_STR) and n_keys > 255. */
-    uint32_t n_keys = ly->n_keys;
-
-    if (!parallel_ok) {
-        /* Sequential single-HT path — allocate the HT in its own scratch
-         * block and wire part_hts/n_parts immediately so every failure
-         * below funnels through pivot_ingest_free for cleanup. */
-        group_ht_t* seq = (group_ht_t*)scratch_calloc(&out->_part_hts_hdr,
-            sizeof(group_ht_t));
-        if (!seq) return false;
-        out->part_hts = seq;
-        out->n_parts = 1;
-        if (!group_ht_init(seq, 2, ly)) return false;
-        pivot_ingest_sequential(out, ly, key_data, key_types, key_attrs,
-                                key_vecs, agg_vecs, n_scan, seq);
-        /* Surface grow-path OOM from group_probe_entry so callers don't
-         * silently see a truncated result. */
-        if (seq->oom) return false;
-        return true;
-    }
-
-    /* ═════ Parallel radix path ═════ */
-    size_t n_bufs = (size_t)n_total * n_parts;
-    out->_n_bufs = n_bufs;
-    radix_buf_t* radix_bufs = (radix_buf_t*)scratch_calloc(&out->_radix_bufs_hdr,
-        n_bufs * sizeof(radix_buf_t));
-    if (!radix_bufs) return false;
-    out->_radix_bufs = radix_bufs;
-
-    /* Buffers start empty and grow from observed partition demand. */
-
-    uint8_t p1_nullable = 0;   /* 0/1: any key may be null (per-key re-checked in phase1) */
-    for (uint32_t k = 0; k < n_keys; k++)
-        if (ray_key_may_be_null(key_vecs[k])) { p1_nullable = 1; break; }
-
-    radix_phase1_ctx_t p1ctx = {
-        .key_data      = key_data,
-        .key_types     = key_types,
-        .key_attrs     = key_attrs,
-        .key_vecs      = key_vecs,
-        .nullable_mask = p1_nullable,
-        .agg_vecs      = agg_vecs,
-        .agg_vecs2     = NULL,   /* this scratch path doesn't use binary aggs */
-        .n_workers     = n_total,
-        .n_parts       = n_parts,
-        .bufs          = radix_bufs,
-        .match_idx     = NULL,
-        .buf_prime     = (uint32_t)((uint64_t)(n_scan > 0 ? n_scan : 1)
-                            / ((uint64_t)n_total * n_parts) * 5 / 4 + 8),
-    };
-    ght_layout_copy(&p1ctx.layout, ly);
-    /* Wide-key str-pool table (n_keys slots): carved once, freed post-dispatch. */
-    ray_t* p1_kp_hdr = NULL;
-    if (ly->any_wide_key) {
-        p1ctx.key_pool = (const void**)scratch_alloc(&p1_kp_hdr,
-            (size_t)n_keys * sizeof(void*));
-        if (!p1ctx.key_pool) return false;
-        derive_key_pool(ly, key_vecs, p1ctx.key_pool);
-    }
-    ray_pool_dispatch(pool, radix_phase1_fn, &p1ctx, n_scan);
-    scratch_free(p1_kp_hdr);
-    if (ray_interrupted()) return true; /* caller checks ray_interrupted() */
-    /* Sync point — phase1 drained all rows, so rows_done == n_scan. */
-    ray_progress_update(NULL, "hash-partition", (uint64_t)n_scan, (uint64_t)n_scan);
-
-    for (size_t i = 0; i < n_bufs; i++)
-        if (radix_bufs[i].oom) return false;
-
-    group_ht_t* part_hts = (group_ht_t*)scratch_calloc(&out->_part_hts_hdr,
-        (size_t)n_parts * sizeof(group_ht_t));
-    if (!part_hts) return false;
-    /* Wire out->part_hts/n_parts at alloc time (like the sequential path) so
-     * every failure below funnels through pivot_ingest_free — the calloc-zeroed
-     * HTs are skipped by its rows||slots guard until phase2 fills them. */
-    out->part_hts = part_hts;
-    out->n_parts = n_parts;
-
-    radix_phase2_ctx_t p2ctx = {
-        .key_types = key_types,
-        .n_keys    = n_keys,
-        .n_workers = n_total,
-        .n_parts   = n_parts,
-        .bufs      = radix_bufs,
-        .part_hts  = part_hts,
-        .key_data  = key_data,
-    };
-    ght_layout_copy(&p2ctx.layout, ly);
-    /* Wide-key str-pool table: copied into part_hts by phase2, freed after. */
-    ray_t* p2_kp_hdr = NULL;
-    if (ly->any_wide_key) {
-        p2ctx.key_pool = (const void**)scratch_alloc(&p2_kp_hdr,
-            (size_t)n_keys * sizeof(void*));
-        if (!p2ctx.key_pool) return false;
-        derive_key_pool(ly, key_vecs, p2ctx.key_pool);
-    }
-    ray_pool_dispatch_n(pool, radix_phase2_fn, &p2ctx, n_parts);
-    scratch_free(p2_kp_hdr);
-    if (ray_interrupted()) return true;
-    /* Sync point — every execution-derived partition is materialized. */
-    ray_progress_update(NULL, "per-partition aggregate", n_parts, n_parts);
-
-    /* OOM detection for the parallel path. Two distinct failure modes
-     * must be caught here so callers never see a silently-truncated
-     * result:
-     *   (a) phase2 init failed — radix_phase2_fn `continue`s when
-     *       group_ht_init_sized returns false, leaving the partition
-     *       HT with NULL rows despite a non-zero buffer count. Every
-     *       entry routed into that partition would be dropped.
-     *   (b) grow-path OOM — group_probe_entry sets part_hts[p].oom
-     *       on scratch_realloc failure and returns without inserting
-     *       the key, silently truncating later groups. */
-    for (uint32_t p = 0; p < n_parts; p++) {
-        if (part_hts[p].oom) return false;
-        if (part_hts[p].rows) continue;
-        uint32_t pcount = 0;
-        for (uint32_t w = 0; w < n_total; w++)
-            pcount += radix_bufs[(size_t)w * n_parts + p].count;
-        if (pcount) return false;
-    }
-
-    out->part_offsets[0] = 0;
-    for (uint32_t p = 0; p < n_parts; p++)
-        out->part_offsets[p + 1] = out->part_offsets[p] + part_hts[p].grp_count;
-    out->total_grps = out->part_offsets[n_parts];
-    return true;
-}
-
-void pivot_ingest_free(pivot_ingest_t* out) {
-    if (!out) return;
-    if (out->part_hts) {
-        for (uint32_t p = 0; p < out->n_parts; p++) {
-            if (out->part_hts[p].rows || out->part_hts[p].slots)
-                group_ht_free(&out->part_hts[p]);
-        }
-        scratch_free(out->_part_hts_hdr);
-    }
-    if (out->_radix_bufs) {
-        radix_buf_t* bufs = (radix_buf_t*)out->_radix_bufs;
-        for (size_t i = 0; i < out->_n_bufs; i++) scratch_free(bufs[i]._hdr);
-        scratch_free(out->_radix_bufs_hdr);
-    }
-    scratch_free(out->_offsets_hdr);
-    memset(out, 0, sizeof(*out));
 }

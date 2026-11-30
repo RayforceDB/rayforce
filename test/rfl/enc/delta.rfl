@@ -1,0 +1,148 @@
+;; delta.rfl — the Delta encoding: an integer vector as a frame of
+;; reference per 128-row block (base + narrow lanes, the all-ones lane null),
+;; and windows over its blocks (vec/delta.h).
+;;
+;; Every consumer answers what it answers on the plain vector: `chk` runs f
+;; on the plain rows and on Delta copies of them (the whole vector, and
+;; windows cut at block edges and inside blocks) and compares the answers
+;; (type, values, nulls).  Sources: each type Delta holds, ascending (a
+;; time column), ascending with nulls first, and scattered with a null
+;; every 7 rows; 3000 rows (DATE and TIME share I32's 4-byte path).
+(set P (fn [v] (.sys.encode v 'plain)))
+(set same (fn [a0 b0] (let a (first (list a0))) (let b (first (list b0))) (if (and (== (type a) (type b)) (== (format "%" a) (format "%" b))) true (do (println "plain" a "delta" b) false))))
+(set ev (fn [f x] (try (first (list (f x))) (fn [e] (format "error %" (at e 'code))))))
+(set I (fn [n] (P (til n))))
+(set N 3000)
+(set nul (fn [p] (P (at p (+ (I (count p)) (* (count p) (as 'I64 (== (% (I (count p)) 7) 3))))))))
+(set up (P (+ 1000000 (+ (* 37 (I N)) (% (* (I N) 7919) 23)))))
+(set upn (P (at up (+ (I N) (* N (as 'I64 (< (I N) 300)))))))
+(set mix (nul (- (% (* (I N) 7919) 100003) 50000)))
+(set mk (fn [ty v] (P (as ty v))))
+(set D (fn [p] (.sys.encode p 'delta)))
+;; windows: [off, off + len) of the Delta against the same rows plain
+(set WIN (list [0 3000] [1 2999] [127 300] [129 1] [1000 1500]))
+(set chk (fn [f p] (let d (D p)) (all (map (fn [w] (do (let o (at w 0)) (let l (at w 1)) (same (ev f (P (take (drop p o) l))) (ev f (take (drop d o) l))))) WIN))))
+(set chkall (fn [f] (all (map (fn [ty] (and (chk f (mk ty up)) (and (chk f (mk ty upn)) (chk f (mk ty mix))))) ['I64 'I32 'TIMESTAMP]))))
+
+;; the encoding: blocks of their own, a window over them
+(.sys.enc (D up)) -- 'delta
+(.sys.enc (take (drop (D up) 129) 300)) -- 'delta
+(count (D up)) -- 3000
+(.sys.enc (D (mk 'DATE upn))) -- 'delta
+(chk (fn [v] (< v (at v 9))) (mk 'TIME mix)) -- true
+(.sys.encode [1.5 2.5] 'delta) !- type
+;; ascending rows are much smaller than the plain I64 rows: 37-wide steps
+;; take 2-byte lanes plus a 16-byte block entry
+(< (.mem.objsize (D up)) (* 3 N)) -- true
+(> (.mem.objsize (D up)) (* 2 N)) -- true
+;; a window holds no rows of its own: its parent is shared
+(set dw (D up))
+(- (.mem.objsize (list dw (take (drop dw 1) 10))) (.mem.objsize (list dw))) -- 72
+;; order: the exact ascending flag drives the closed forms; the verified
+;; sorted marker stays the sort's (a window of a sorted vector keeps it)
+(.attr.get (D up)) -- (as 'SYM (list))
+(.attr.get (asc (D mix))) -- (as 'SYM (list))
+(set ST (xasc (table [t] (list (D (P (reverse (+ 1000000 (* 37 (I 5000)))))))) 't))
+(.sys.enc (at ST 't)) -- 'delta
+(.attr.get (take (drop (at ST 't) 1000) 10)) -- [sorted]
+
+;; rows, atoms, nulls
+(chkall (fn [v] v)) -- true
+(chkall (fn [v] (at v 0))) -- true
+(chkall (fn [v] (at v (- (count v) 1)))) -- true
+(chkall nil?) -- true
+(chkall (fn [v] (at v [0 3 0]))) -- true
+(chkall (fn [v] (take v 3))) -- true
+(chkall (fn [v] (take v -3))) -- true
+(chkall (fn [v] (take v (+ 2 (count v))))) -- true
+(chkall reverse) -- true
+;; reductions: stats and blocks
+(chkall min) -- true
+(chkall max) -- true
+(chkall first) -- true
+(chkall last) -- true
+(chkall count) -- true
+(chkall (fn [v] (sum (as 'I64 v)))) -- true
+(chk sum up) -- true
+(chk sum mix) -- true
+(chk avg up) -- true
+(chk avg mix) -- true
+(chk (fn [v] (sum (mk 'I32 v))) mix) -- true
+(chk (fn [v] (sum (mk 'TIME v))) up) -- true
+(chkall med) -- true
+;; comparisons with an atom: Bits from block bounds, two searches when ascending
+(chkall (fn [v] (< v (at v 7)))) -- true
+(chkall (fn [v] (>= v (at v 2500)))) -- true
+(chkall (fn [v] (== v (at v 11)))) -- true
+(chkall (fn [v] (!= v (at v 11)))) -- true
+(chkall (fn [v] (> (at v 7) v))) -- true
+(chkall (fn [v] (<= v (first (list (min v)))))) -- true
+(chk (fn [v] (< v 0Nl)) upn) -- true
+(chk (fn [v] (>= v 0Nl)) upn) -- true
+(chk (fn [v] (== v 0Nl)) mix) -- true
+(chk (fn [v] (within v [1050000 1100000])) up) -- true
+(chk (fn [v] (within v [-100 100])) mix) -- true
+(chk (fn [v] (within (mk 'I32 v) (mk 'I32 [-100 100]))) mix) -- true
+;; arithmetic with a constant: moved bases, monotone maps as Delta
+(chkall (fn [v] (+ v 5))) -- true
+(chk (fn [v] (- v 5)) mix) -- true
+(chk (fn [v] (xbar v 1000)) up) -- true
+(chk (fn [v] (xbar v 1000)) upn) -- true
+(chk (fn [v] (xbar v 7)) mix) -- true
+(chk (fn [v] (div v 1000)) up) -- true
+(set U5 (D (P (+ 1000000 (* 37 (I 5000))))))
+(.sys.enc (+ U5 5)) -- 'delta
+(.sys.enc (xbar U5 1000)) -- 'delta
+(.sys.enc (+ (D up) 5)) -- 'plain
+(.attr.get (xbar (at ST 't) 1000)) -- [sorted]
+;; sorts, searches and their closed forms on ascending rows
+(chkall asc) -- true
+(chkall desc) -- true
+(chkall iasc) -- true
+(chkall idesc) -- true
+(chkall rank) -- true
+(chkall distinct) -- true
+(chkall group) -- true
+(.sys.enc (iasc (D up))) -- 'range
+(chk (fn [v] (bin v [1000000 1050000 1050000 2000000])) up) -- true
+(chk (fn [v] (bin [1050000 1060000 1060005] v)) up) -- true
+(chk (fn [v] (binr [1050000 1060000 1060005] v)) up) -- true
+(chk (fn [v] (bin [1050000 1060000] v)) upn) -- true
+(chk (fn [v] (bin [-100 0 100] v)) mix) -- true
+(chk (fn [v] (find v [1037000 1000000 5])) up) -- true
+;; scans and element-wise ops read the rows
+(chkall deltas) -- true
+(chkall sums) -- true
+(chkall differ) -- true
+(chkall fills) -- true
+(chkall (fn [v] (* (as 'I64 v) 2))) -- true
+(chkall (fn [v] (as 'F64 v))) -- true
+(chkall (fn [v] (in v (take v 5)))) -- true
+(chkall (fn [v] (concat v v))) -- true
+;; queries read the rows a morsel at a time, nulls included
+(set Q (fn [v] (table [k g] (list v (P (% (I (count v)) 5))))))
+(chkall (fn [v] (select {s: (sum (as 'I64 k)) c: (count k) n: (sum (as 'I64 (nil? k))) from: (Q v)}))) -- true
+(chkall (fn [v] (select {s: (sum (as 'I64 k)) c: (count k) mn: (min k) mx: (max k) f: (first k) l: (last k) by: g from: (Q v)}))) -- true
+(chkall (fn [v] (select {c: (count g) by: k from: (Q v)}))) -- true
+(chkall (fn [v] (select {k: k from: (Q v) where: (> g 2)}))) -- true
+(chkall (fn [v] (select {g: g from: (Q v) where: (< k (at v 40))}))) -- true
+(chkall (fn [v] (xasc (Q v) ['g 'k]))) -- true
+;; display and serialization generate the rows
+(chkall (fn [v] (format "%" v))) -- true
+(chkall (fn [v] (de (ser v)))) -- true
+;; writers copy to plain first: the Delta value and its windows untouched
+(set u (D up))
+(set u2 u)
+(set uw (take (drop u 100) 50))
+(alter 'u 'set 1 100)
+(at u 1) -- 100
+(at u2 1) -- (at up 1)
+(.sys.enc u2) -- 'delta
+(same uw (P (take (drop up 100) 50))) -- true
+(set u3 (D up))
+(alter 'u3 'concat 9)
+(last u3) -- 9
+(count u3) -- 3001
+(set t (table [a] (list (D up))))
+(update {a: (+ a 1) from: 't})
+(same (at t 'a) (+ up 1)) -- true

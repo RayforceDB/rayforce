@@ -26,7 +26,7 @@
 #include <stdatomic.h>
 #include <rayforce.h>
 #include "mem/heap.h"          /* ray_file_map_t */
-#include "ops/ops.h"           /* RAY_ENCCOL */
+#include "ops/ops.h"           /* RAY_IS_PARTED */
 #include "store/encfmt.h"
 #include "store/enc_once.h"
 #include "table/table.h"      /* ray_col_meta_t */
@@ -53,10 +53,11 @@ typedef struct {
 } ray_enc_col_totals_t;
 
 typedef struct ray_enccol_s {
-    _Atomic(uint32_t) rc;           /* shared by RAY_ENCCOL header copies */
+    _Atomic(uint32_t) rc;           /* shared by the Stored vector's header copies (opA) */
     uint8_t  kind;                  /* RAY_ENCCOL_SINGLE / RAY_ENCCOL_PARTED */
     int8_t   type;                  /* logical element type (parted: base type) */
     uint8_t  attrs;                 /* persisted attrs (masked) */
+    uint8_t  sym_w;                 /* SYM: width code (persisted enc) */
     int64_t  len;                   /* logical rows (parted: sum over segments) */
     /* single file */
     ray_file_map_t* map;            /* one reference to the mapping */
@@ -87,7 +88,7 @@ typedef struct ray_enccol_s {
     ray_enc_once_t  icodes_once;
     ray_t*          icodes;         /* RAY_I32: a heap copy of the codes */
     /* parted (Task 12) */
-    ray_t*          wrapper;        /* RAY_PARTED_BASE + type; segments are RAY_ENCCOL or plain */
+    ray_t*          wrapper;        /* RAY_PARTED_BASE + type; segments are Stored or plain */
     /* materialization (Task 8) */
     ray_enc_once_t  once;
     ray_t*          decoded;
@@ -123,6 +124,8 @@ static inline void ray_enc_sdict_entry(const ray_enc_sdict_t* d, uint32_t k, con
     *p = (const char*)d->bytes + d->offs[k]; *len = (uint32_t)(d->offs[k + 1] - d->offs[k]);
 }
 
+/* The handle of a Stored vector (RAY_VENC_STORED: opA), or NULL for any
+ * other object. */
 ray_enccol_t* ray_enccol_of(ray_t* v);
 ray_t*  ray_enccol_open(void* mapped, size_t size, const char* path,
                         struct ray_sym_domain_s* dom, bool require_dom);
@@ -236,7 +239,7 @@ void ray_enccol_unpack_resid(const ray_enc_vview_t* v, void* out);
  * the lane width, unsigned) against t, unpacked and compared in one pass
  * of the lane kernels without storing them (perf fix 6's count). */
 uint32_t ray_enccol_count_resid(const ray_enc_vview_t* v, uint16_t op, uint64_t t);
-/* A reference on the column's payload (the RAY_ENCCOL headers share it). */
+/* A reference on the column's payload (the Stored headers share it). */
 void   ray_enccol_ref(ray_enccol_t* e);
 void   ray_enccol_unref(ray_enccol_t* e);
 /* Count decoded bytes (global and per column counters). */
@@ -346,13 +349,13 @@ void   ray_enccol_test_parted_mode(int mode);
 /* Encoded column objects alive (opened, not yet freed). */
 int64_t  ray_enccol_test_live(void);
 /* One top-level integer vector body (`enc`, `width`) of a column of `type`
- * (SYM: `attrs` width class), vlen rows, `bm` the null bitmap or NULL,
+ * (SYM: width code `sym_w`), vlen rows, `bm` the null bitmap or NULL,
  * n_nulls as its descriptor says.  fast: through the fast kernel only,
  * writing `wide` elements (0: the generation-0 width; RAY_I64 / RAY_F64:
  * an expression register); else through the reference path (wide must be
  * 0).  1 decoded, 0 the fast kernel declined, -1 the reference path
  * failed (oom). */
-int    ray_enccol_test_decode_body(int8_t type, uint8_t attrs, uint8_t enc,
+int    ray_enccol_test_decode_body(int8_t type, uint8_t sym_w, uint8_t enc,
                                    uint8_t width, int n_nulls, const uint8_t* bm, const uint8_t* body,
                                    uint64_t avail, int vlen, bool fast, int8_t wide, void* out);
 /* One top-level DICT vector body of a column of `type` whose VALUE_DICT
@@ -380,11 +383,12 @@ int    ray_enccol_test_point_body(int8_t type, const uint64_t* dict, uint32_t n_
                                   int vlen, int64_t* out, int8_t* res);
 
 /* Wrap a plain-type parted wrapper (RAY_PARTED_BASE + base) whose segments
- * include at least one RAY_ENCCOL; retains the wrapper. */
+ * include at least one Stored vector; retains the wrapper.  The result is a
+ * Stored vector of the wrapper's type and segment count. */
 ray_t* ray_enccol_parted_new(ray_t* wrapper);
-/* Segment i: its RAY_ENCCOL or plain vector (borrowed; NULL for a missing
+/* Segment i: its Stored or plain vector (borrowed; NULL for a missing
  * segment, which ray_read_parted never builds: a ragged partition's absent
- * column is a lazy all-null RAY_ENCCOL segment, or for LIST a heap fill). */
+ * column is a lazy all-null Stored segment, or for LIST a heap fill). */
 ray_t* ray_enccol_seg(ray_t* encv, int64_t i);
 /* Segment i materialized (borrowed plain vector, NULL for a missing one)
  * or an owned error. */

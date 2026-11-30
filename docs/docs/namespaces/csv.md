@@ -81,7 +81,7 @@ The default path costs nothing for the option: the lenient parse is unchanged, a
      (fn [e] (at e 'msg)))                                          ;; ".csv.read \"/tmp/rayforce-strict.csv\": line 3: expected 3 cells, got 2"
 ```
 
-The reader memory-maps the input, splits it into chunks, parses chunks in parallel, then merges column types and symbol-intern tables. Scaling depends on parsing, dictionary work, memory pressure, and output I/O; see the [measured load comparisons](../guides/storage.md#full-clickbench-load-proof).
+The reader memory-maps the input, splits it into chunks, parses chunks in parallel, then merges column types and symbol-intern tables. A `B8` column is parsed straight into one bit per row (the Bits encoding, see [Physical Encodings](../data-types/index.md#physical-encodings)): `.csv.read` returns it packed, and `.csv.splayed` / `.csv.parted` write it to the column files as one byte per row, the unchanged file format. Scaling depends on parsing, dictionary work, memory pressure, and output I/O; see the [measured load comparisons](../guides/storage.md#full-clickbench-load-proof).
 
 ## `.csv.write` { #csv-write }
 

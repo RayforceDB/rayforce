@@ -176,7 +176,7 @@ static ray_t* pivot_cells_col(ray_t** cells, int64_t n) {
             }
             return v;
         }
-        memset(ray_data(v), 0, (size_t)n * ray_sym_elem_size(t, v->attrs));
+        memset(ray_data(v), 0, (size_t)n * ray_sym_elem_size(t, ray_sym_w(v)));
         for (int64_t r = 0; r < n; r++) {
             if (cells[r]) store_typed_elem(v, r, cells[r]);
             else ray_vec_set_null(v, r, true);
@@ -362,7 +362,7 @@ static __attribute__((noinline)) ray_t* pivot_fb_number_values(ray_t* g_pcol, in
     if (!ht) { ray_release(out); return NULL; }
     memset(ht, 0xFF, (size_t)cap * sizeof(int64_t));
     uint64_t mask = cap - 1;
-    bool nullable = (g_pcol->attrs & (RAY_ATTR_HAS_NULLS | RAY_ATTR_SLICE)) != 0;
+    bool nullable = (g_pcol->attrs & RAY_ATTR_HAS_NULLS) || ray_is_view(g_pcol);
     int64_t n = 0;
     for (int64_t gi = 0; gi < n_grps; gi++) {
         uint64_t h;
@@ -374,7 +374,7 @@ static __attribute__((noinline)) ray_t* pivot_fb_number_values(ray_t* g_pcol, in
             double d = ((const double*)ray_data(g_pcol))[gi];
             h = d != d ? 0x9E3779B97F4A7C15ULL : ray_hash_f64(d);   /* NaN is the F64 null */
         } else
-            h = ray_hash_i64(read_col_i64(ray_data(g_pcol), gi, g_pcol->type, g_pcol->attrs));
+            h = ray_hash_i64(read_col_i64(ray_data(g_pcol), gi, g_pcol->type, ray_sym_w(g_pcol)));
         uint64_t slot = h & mask;
         int a1 = 0;
         ray_t* v = collection_elem(g_pcol, gi, &a1);
@@ -833,14 +833,15 @@ static ray_t* pivot_fn_impl(ray_t* tbl, ray_t* index_arg, ray_t* pivot_col_name,
             if (RAY_UNLIKELY(_cc->type == RAY_STR || _cc->type == RAY_GUID || \
                              _cc->type == RAY_LIST))                          \
                 _ch = fb_wide_hash(_cc, _r, fb_spans);                        \
-            else if (RAY_UNLIKELY(_cc->attrs & (RAY_ATTR_HAS_NULLS | RAY_ATTR_SLICE)) && \
+            else if (RAY_UNLIKELY((_cc->attrs & RAY_ATTR_HAS_NULLS) ||       \
+                                  ray_is_view(_cc)) &&                        \
                      ray_vec_is_null(_cc, _r))                                \
                 _ch = 0x9E3779B97F4A7C15ULL;                                  \
             else if (_cc->type == RAY_F64)                                    \
                 _ch = ray_hash_f64(((double*)ray_data(_cc))[_r]);             \
             else                                                              \
                 _ch = ray_hash_i64(read_col_i64(ray_data(_cc), _r,            \
-                                                _cc->type, _cc->attrs));      \
+                                                _cc->type, ray_sym_w(_cc)));  \
             _ch;                                                              \
         })
     #define FB_ROW_HASH(cols, ncols, pv, rid)                                \
@@ -1788,7 +1789,7 @@ static ray_t* alter_sym_to_runtime(ray_t* v) {
     nv->len = v->len;
     int64_t* out = (int64_t*)ray_data(nv);
     for (int64_t r = 0; r < v->len; r++) {
-        int64_t p = ray_read_sym(ray_data(v), r, RAY_SYM, v->attrs);
+        int64_t p = ray_read_sym(ray_data(v), r, RAY_SYM, ray_sym_w(v));
         out[r] = (p >= 0 && p < cnt) ? lut[p] : 0;
     }
     if (v->attrs & RAY_ATTR_HAS_NULLS) nv->attrs |= RAY_ATTR_HAS_NULLS;
@@ -2040,7 +2041,7 @@ static ray_t* alter_target(ray_t** args, int64_t n,
                 for (int64_t k = 0; k < nidx; k++) {
                     /* an integer index vector (checked above), read in
                      * place: no box that could fail (#1854) */
-                    int64_t i = read_col_i64(ray_data(idx), k, idx->type, idx->attrs);
+                    int64_t i = read_col_i64(ray_data(idx), k, idx->type, ray_sym_w(idx));
                     if (i >= 0 && i < vlen) { ray_release(out[i]); ray_retain(val); out[i] = val; }
                 }
             }
@@ -2116,7 +2117,7 @@ static ray_t* alter_target(ray_t** args, int64_t n,
          * ray_vec_set's mutation guard.  Now that we know the write
          * will reach the data array, drop any attached accelerator
          * index so it can't outlive the mutation. */
-        if (var->attrs & RAY_ATTR_HAS_INDEX) {
+        if (var->side) {
             ray_t* drop_r = ray_index_drop(&var);
             if (RAY_IS_ERR(drop_r)) {
                 ray_release(var);
@@ -2141,7 +2142,7 @@ static ray_t* alter_target(ray_t** args, int64_t n,
             for (int64_t k = 0; k < nidx; k++) {
                 /* an integer index vector (idx_is_vec), read in place: no
                  * box that could fail (#1854) */
-                int64_t i = read_col_i64(ray_data(idx), k, idx->type, idx->attrs);
+                int64_t i = read_col_i64(ray_data(idx), k, idx->type, ray_sym_w(idx));
                 if (i < 0 || i >= var->len) continue;
                 ray_t* nv;
                 if (val_is_vec) {
@@ -2223,7 +2224,7 @@ static ray_t* alter_target(ray_t** args, int64_t n,
             nremove = idx->len;
             if (nremove > 256) { ray_release(idx); ray_release(name_sym); return ray_error("limit", "alter: more than 256 indices to remove, got %lld", (long long)nremove); }
             for (int64_t i = 0; i < nremove; i++)   /* an integer index vector, read in place (#1854) */
-                remove_idx[i] = read_col_i64(ray_data(idx), i, idx->type, idx->attrs);
+                remove_idx[i] = read_col_i64(ray_data(idx), i, idx->type, ray_sym_w(idx));
         } else {
             int8_t it = idx->type;
             ray_release(idx); ray_release(name_sym);

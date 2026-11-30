@@ -1,0 +1,141 @@
+;; packed_producers.rfl — results that come out Packed (or Range) because
+;; the producer proves their bounds for free: positions (where, iasc, idesc,
+;; rank, group, find, bin), clock and calendar parts, string lengths, neg /
+;; abs of Packed, bounded aggregates of a user-visible group and select
+;; columns over Packed.  Each is checked against an answer computed another
+;; way (atoms, a plain input, the plain copy), at the edge lengths.
+(set P (fn [v] (.sys.encode v 'plain)))
+(set same (fn [a0 b0] (let a (first (list a0))) (let b (first (list b0))) (and (== (type a) (type b)) (== (count a) (count b)) (all (== a b)))))
+(set fq (fn [x] (format "%" x)))
+(set lens [0 1 63 64 1023 1024 1025 70000])
+(set mk (fn [n span] (P (% (* (P (til n)) 7919) span))))
+(set enc (fn [x] (.sys.enc x)))
+
+;; where: Packed positions over the first one, a Range for one run, plain
+;; when no row is true; the same rows as the plain mask gives
+(set wh (fn [m] (let w (where m)) (and (same (P w) (P (where (P m)))) (== (enc w) (enc (where (P m)))))))
+(all (map (fn [n] (wh (> (mk n 10) 5))) lens)) -- true
+(all (map (fn [n] (wh (> (mk n 10) 20))) lens)) -- true
+(all (map (fn [n] (wh (< (P (til n)) 3))) lens)) -- true
+(enc (where (> (mk 70000 10) 5))) -- 'packed
+(.mem.objsize (where (> (mk 70000 10) 5))) -- (+ 64 (* 4 (count (where (> (mk 70000 10) 5)))))
+(enc (where (> (mk 1000 10) 5))) -- 'packed
+(enc (where (< (P (til 1000)) 300))) -- 'range
+(where (> [1 5 9 2 8] 4)) -- [1 2 4]
+(at (where (> [1 5 9 2 8] 4)) 0) -- 1
+(set m (> (mk 3000 10) 5))
+(same (at (P (til 3000)) (where m)) (P (where m))) -- true
+
+;; iasc / idesc / rank: Packed positions, the permutation a Packed key's
+;; counting sort and a plain key's radix sort agree on
+(set pr (fn [n] (let v (mk n 1000)) (let r (.sys.encode v 'packed)) (and (same (P (iasc v)) (P (iasc r))) (same (P (idesc v)) (P (idesc r))) (same (at v (iasc v)) (P (asc v))) (same (P (rank v)) (P (iasc (iasc v)))))))
+(all (map pr [1 63 64 1023 1024 1025 70000])) -- true
+(enc (iasc (mk 70000 1000))) -- 'packed
+(enc (idesc (mk 300 1000))) -- 'packed
+(enc (rank (mk 300 1000))) -- 'packed
+(enc (iasc (.sys.encode (mk 70000 1000) 'packed))) -- 'packed
+(.mem.objsize (iasc (mk 70000 1000))) -- (+ 64 (* 4 70000))
+(iasc [3 1 2]) -- [1 2 0]
+(idesc [3 1 2]) -- [0 2 1]
+(rank [30 10 20]) -- [2 0 1]
+(iasc (as 'I64 [])) -- (as 'I64 [])
+(set fv (P (* 1.5 (mk 3000 100))))
+(same (at fv (iasc fv)) (P (asc fv))) -- true
+
+;; group: each group's rows as Packed positions over its first row
+(set gk (fn [v] (let g (group v)) (all (map (fn [k] (same (P (at g k)) (P (where (== v k))))) (key g)))))
+(gk (mk 70000 10)) -- true
+(gk (.sys.encode (mk 70000 10) 'packed)) -- true
+(gk (.sys.encode (mk 3000 60000) 'packed)) -- true
+(gk (.sys.encode (- (mk 3000 3000000000) 1500000000) 'packed)) -- true
+(gk (> (mk 70000 10) 5)) -- true
+(enc (first (value (group (.sys.encode (mk 3000 10) 'packed))))) -- 'packed
+(enc (first (value (group (.sys.encode (mk 3000 3000000000) 'packed))))) -- 'packed
+
+;; find: Packed positions into the haystack, a miss null
+(set h (mk 3000 2000))
+(set nd (P [5 7 99999 0 1999]))
+(same (P (find h nd)) (P (map (fn [x] (find h x)) nd))) -- true
+(same (P (find (.sys.encode h 'packed) nd)) (P (find h nd))) -- true
+(enc (find h nd)) -- 'packed
+(find [10 20 30] [30 40 10]) -- [2 0Nl 0]
+
+;; bin / binr: Packed positions, the atom path's answers
+(set sv (P (asc (mk 3000 2000))))
+(set q (P [-5 0 7 1500 1999 5000]))
+(same (P (bin sv q)) (P (map (fn [x] (bin sv x)) q))) -- true
+(same (P (binr sv q)) (P (map (fn [x] (binr sv x)) q))) -- true
+(same (P (bin (.sys.encode sv 'packed) q)) (P (bin sv q))) -- true
+(same (P (binr (.sys.encode sv 'packed) q)) (P (binr sv q))) -- true
+(enc (bin sv q)) -- 'packed
+
+;; neg / abs of Packed: Packed over the moved bounds
+(set na (fn [p] (let r (.sys.encode p 'packed)) (and (same (P (abs r)) (abs p)) (same (P (neg r)) (neg p)) (== (enc (abs r)) 'packed) (== (enc (neg r)) 'packed))))
+(na (P [-5 3 0Nl 7 -100])) -- true
+(na (P [1 2 3])) -- true
+(na (P [-1 -9 0Nl])) -- true
+(na (P (as 'I16 [-100 5 0Nl]))) -- true
+(na (P (as 'I32 [-30000 30000]))) -- true
+(all (map (fn [n] (na (- (mk n 250) 125))) [1 63 64 1023 1024 1025 70000])) -- true
+
+;; clock and calendar parts: Packed, the atoms' answers
+(set ts (fn [n] (P (+ 2024.01.02D10:20:30.000000001 (* 3700000000123 (P (til n)))))))
+(set parts (fn [v] (and (same (P v.yyyy) (P (map yyyy v))) (same (P v.mm) (P (map mm v))) (same (P v.dd) (P (map dd v))) (same (P v.hh) (P (map hh v))) (same (P v.minute) (P (map minute v))) (same (P v.ss) (P (map ss v))) (same (P v.dow) (P (map dow v))) (same (P v.doy) (P (map doy v))))))
+(all (map (fn [n] (parts (ts n))) [1 63 64 1023 1024 1025])) -- true
+(parts (P (+ 2000.01.01 (* 37 (P (til 1025)))))) -- true
+(parts (P [2024.01.02D10:20:30.000000001 0Np])) -- true
+(parts (P [2001.02.03 0Nd])) -- true
+(set t7 (ts 70000))
+(enc t7.hh) -- 'packed
+(enc t7.yyyy) -- 'packed
+(.mem.objsize t7.hh) -- (+ 64 70000)
+(.mem.objsize t7.yyyy) -- (+ 64 140000)
+(set tt (table [t] (list (ts 3000))))
+(enc (at (select {y: t.yyyy from: tt}) 'y)) -- 'packed
+(set t3 (ts 3000))
+(same (P (at (select {y: t.yyyy m: t.minute from: tt}) 'y)) (P t3.yyyy)) -- true
+
+;; string lengths: Packed under the pool's size
+(set ss (P (as 'STR (map (fn [i] (format "%" (* i 1000003))) (til 1025)))))
+(same (P (strlen ss)) (P (map strlen ss))) -- true
+(enc (strlen ss)) -- 'packed
+(strlen (P (as 'STR ["ab" "" "xyz"]))) -- [2 0Nl 3]
+
+;; bounded aggregates of a user-visible group: COUNT, and SUM / MIN / MAX
+;; / FIRST / LAST of a Packed input
+(set ka (fn [n] (table [k a] (list (mk n 10) (.sys.encode (- (mk n 200) 100) 'packed)))))
+(set kp (fn [n] (table [k a] (list (mk n 10) (P (- (mk n 200) 100))))))
+(set gq (fn [t] (select {c: (count a) s: (sum a) mn: (min a) mx: (max a) f: (first a) l: (last a) from: t by: k})))
+(all (map (fn [n] (== (fq (gq (ka n))) (fq (gq (kp n))))) [1 63 1025 70000])) -- true
+(map (fn [c] (enc (at (gq (ka 70000)) c))) ['c 's 'mn 'mx 'f 'l]) -- ['packed 'packed 'packed 'packed 'packed 'packed]
+(enc (at (gq (kp 70000)) 'c)) -- 'packed
+(enc (at (gq (kp 70000)) 's)) -- 'plain
+(set gc (select {c: (count a) from: (kp 70000) by: k}))
+(same (P (at gc 'c)) (P (map count (value (group (mk 70000 10)))))) -- true
+
+;; select columns: a Packed column's projections keep it, arithmetic by a
+;; constant moves its base
+(set sp (fn [n] (table [a b] (list (.sys.encode (mk n 100) 'packed) (P (til n))))))
+(enc (at (select {from: (sp 3000)}) 'a)) -- 'packed
+(enc (at (select {x: a from: (sp 3000) where: (> b 10)}) 'x)) -- 'packed
+(enc (at (select {x: (+ a 1) from: (sp 3000)}) 'x)) -- 'packed
+(enc (at (select {x: (- a 7) from: (sp 3000)}) 'x)) -- 'packed
+(all (map (fn [n] (same (P (at (select {x: (+ a 1) y: (- 5 a) from: (sp n)}) 'x)) (+ (mk n 100) 1))) [1 63 1025 70000])) -- true
+
+;; concat with a shorter plain piece: Packed over both
+(set cr (.sys.encode (P [5 0Nl 7 9]) 'packed))
+(concat cr [1 2]) -- [5 0Nl 7 9 1 2]
+(enc (concat cr [1 2])) -- 'packed
+(concat [1 0Nl] cr) -- [1 0Nl 5 0Nl 7 9]
+(enc (concat [1 0Nl] cr)) -- 'packed
+(concat cr [100000]) -- [5 0Nl 7 9 100000]
+(all (map (fn [n] (let p (- (mk n 250) 125)) (same (P (concat (.sys.encode p 'packed) [7 0Nl -3])) (concat p [7 0Nl -3]))) [1 63 1025 70000])) -- true
+
+;; distinct / group over 4-byte lanes past the lane bitmap's span (2^27):
+;; the parallel kernels over a plain copy for the call, nothing pinned
+(set wide (fn [n] (.sys.encode (- (mk n 3000000000) 1500000000) 'packed)))
+(set dw (fn [n] (let r (wide n)) (let c0 (at (.sys.decodes) 'packed)) (let d (distinct r)) (let g (group r)) (let c1 (at (.sys.decodes) 'packed)) (let gp (group (P r))) (and (== c0 c1) (same (P d) (distinct (P r))) (same (P (key g)) (key gp)) (same (P (raze (value g))) (P (raze (value gp)))) (== (count g) (count gp)))))
+(all (map dw [1 1025 70000])) -- true
+(set near (.sys.encode (mk 70000 134000000) 'packed))
+(same (P (distinct near)) (distinct (P near))) -- true
+(same (P (raze (value (group near)))) (P (raze (value (group (P near)))))) -- true

@@ -211,7 +211,7 @@ static test_result_t test_domain_slice_accessor(void) {
 
     ray_t* s = ray_vec_slice(v, 2, 4);
     TEST_ASSERT_FALSE(RAY_IS_ERR(s));
-    TEST_ASSERT_TRUE(s->attrs & RAY_ATTR_SLICE);
+    TEST_ASSERT_TRUE(ray_is_view(s));
     /* Slice header carries slice_parent/slice_offset in aux — the
      * accessor must resolve the domain through the parent. */
     TEST_ASSERT_EQ_PTR(ray_sym_vec_domain(s), rt);
@@ -856,7 +856,7 @@ static test_result_t test_domain_vec_cell_runtime_equiv(void) {
     d[0] = ida; d[1] = idb; d[2] = ida;
 
     for (int64_t i = 0; i < 3; i++) {
-        int64_t id = ray_read_sym(ray_data(v), i, RAY_SYM, v->attrs);
+        int64_t id = ray_read_sym(ray_data(v), i, RAY_SYM, ray_sym_w(v));
         TEST_ASSERT_EQ_PTR(ray_sym_vec_cell(v, i), ray_sym_str(id));
     }
 
@@ -1843,7 +1843,7 @@ static test_result_t test_domain_parted_flatten_adopts(void) {
     k->type = (int8_t)(RAY_PARTED_BASE + RAY_SYM);
     k->len = 2;
     k->attrs = 0;
-    memset(k->aux, 0, 16);
+    ray_hdr_clear_ext(k);
     ((ray_t**)ray_data(k))[0] = seg0;   /* ownership moves to the carrier */
     ((ray_t**)ray_data(k))[1] = seg1;
 
@@ -1861,7 +1861,7 @@ static test_result_t test_domain_parted_flatten_adopts(void) {
     v->type = (int8_t)(RAY_PARTED_BASE + RAY_I64);
     v->len = 2;
     v->attrs = 0;
-    memset(v->aux, 0, 16);
+    ray_hdr_clear_ext(v);
     ((ray_t**)ray_data(v))[0] = vs0;
     ((ray_t**)ray_data(v))[1] = vs1;
 
@@ -2340,7 +2340,7 @@ static test_result_t test_domain_concat_text_nulls(void) {
         file->sym_domain = dom;
         file->len = 4;
         const int64_t vals[] = {pos_b, pos_a, 0, pos_b};
-        for (int i = 0; i < 4; i++) ray_write_sym(ray_data(file), i, vals[i], RAY_SYM, file->attrs);
+        for (int i = 0; i < 4; i++) ray_write_sym(ray_data(file), i, vals[i], RAY_SYM, ray_sym_w(file));
         int64_t ids[] = {0, ray_sym_intern("dq_b", 4)};
         ray_t* runtime = ray_vec_from_raw(RAY_SYM, ids, 2);
         ray_t* slice = ray_vec_slice(file, 1, 2);
@@ -2349,9 +2349,9 @@ static test_result_t test_domain_concat_text_nulls(void) {
             TEST_ASSERT_NOT_NULL(out);
             TEST_ASSERT_FALSE(RAY_IS_ERR(out));
             TEST_ASSERT_EQ_PTR(ray_sym_vec_domain(out), ray_sym_runtime_domain());
-            TEST_ASSERT_EQ_I(out->attrs & RAY_SYM_W_MASK, RAY_SYM_W64);
+            TEST_ASSERT_EQ_I(ray_sym_w(out), RAY_SYM_W64);
             TEST_ASSERT_TRUE(out->attrs & RAY_ATTR_HAS_NULLS);
-            TEST_ASSERT_FALSE(out->attrs & (RAY_ATTR_SLICE | RAY_ATTR_HAS_INDEX));
+            TEST_ASSERT_FALSE(ray_is_view(out) || (ray_vec_index(out) != NULL));
             int64_t expected[] = {ray_sym_intern("dq_a", 4), 0, 0, ids[1]};
             for (int i = 0; i < 4; i++) {
                 int64_t value = expected[(i + (side ? 2 : 0)) % 4];

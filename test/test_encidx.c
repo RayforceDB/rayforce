@@ -67,7 +67,7 @@ static uint8_t* ix_slurp(const char* path, size_t* n) {
 /* The region of `v`'s attached index, written to a file and read back. */
 static uint8_t* ix_region(ray_t* v, const char* name, uint32_t nlen, size_t* n, ray_t** err) {
     FILE* f = fopen(ray_test_tmp(IDX_TMP "/r"), "wb");
-    ray_enc_idx_src_t s = { v->index, v->type, v->attrs, v->len, name, nlen };
+    ray_enc_idx_src_t s = { ray_vec_index(v), v->type, ray_sym_w(v), v->len, name, nlen };
     uint64_t bytes = 0;
     *err = ray_enc_index_write(f, &s, &bytes);
     fclose(f);
@@ -150,7 +150,7 @@ static test_result_t test_write_hash_layout(void) {
     size_t n; ray_t* err;
     uint8_t* b = ix_region(v, NULL, 0, &n, &err);
     TEST_ASSERT_NULL(err);
-    ray_index_t* ix = ray_index_payload(v->index);
+    ray_index_t* ix = ray_index_payload(ray_vec_index(v));
     TEST_ASSERT_EQ_I((int8_t)b[0], RAY_I64);
     for (int i = 1; i < 8; i++) TEST_ASSERT_EQ_I(b[i], 0);
     TEST_ASSERT_EQ_I(rd64(b + 8), 6);
@@ -241,7 +241,7 @@ static test_result_t test_write_sort_bloom(void) {
     b = ix_region(bl, NULL, 0, &n, &err);
     TEST_ASSERT_NULL(err);
     ray_enc_idx_bloom_t bb; memcpy(&bb, b + 16, 32);
-    ray_index_t* ix = ray_index_payload(bl->index);
+    ray_index_t* ix = ray_index_payload(ray_vec_index(bl));
     TEST_ASSERT_EQ_I(bb.bits, 96);
     TEST_ASSERT_EQ_U(bb.m_mask, ix->u.bloom.m_mask);
     TEST_ASSERT_EQ_I(bb.k, 3);
@@ -257,7 +257,7 @@ static test_result_t test_write_sort_bloom(void) {
 static test_result_t test_write_rejects(void) {
     int64_t d[3] = { 1, 2, 3 };
     ray_t* v = with_index(i64_vec(d, 3), ray_index_attach_part);
-    ray_index_t* ix = ray_index_payload(v->index);
+    ray_index_t* ix = ray_index_payload(ray_vec_index(v));
     ray_t* keys = ix->u.part.keys;
     ray_t* fake = ray_vec_new(RAY_STR, 3);
     for (int i = 0; i < 3; i++) fake = ray_str_vec_append(fake, "k", 1);
@@ -287,11 +287,11 @@ static test_result_t test_write_rejects(void) {
     int32_t bd[5] = { 9, 3, 7, 1, 3 };
     ray_t* bl = with_index(ray_vec_from_raw(RAY_I32, bd, 5), ray_index_attach_bloom);
     TEST_ASSERT_NOT_NULL(bl);
-    ray_index_t* bx = ray_index_payload(bl->index);
-    bx->u.bloom.k = 0;                       WRITE_REFUSED(bl->index, RAY_I32, 5, "BLOOM k");
-    bx->u.bloom.k = RAY_ENC_IDX_BLOOM_K_MAX + 1; WRITE_REFUSED(bl->index, RAY_I32, 5, "BLOOM k");
+    ray_index_t* bx = ray_index_payload(ray_vec_index(bl));
+    bx->u.bloom.k = 0;                       WRITE_REFUSED(ray_vec_index(bl), RAY_I32, 5, "BLOOM k");
+    bx->u.bloom.k = RAY_ENC_IDX_BLOOM_K_MAX + 1; WRITE_REFUSED(ray_vec_index(bl), RAY_I32, 5, "BLOOM k");
     bx->u.bloom.k = 3;
-    bx->u.bloom.n_keys = 6;                  WRITE_REFUSED(bl->index, RAY_I32, 5, "BLOOM n_keys");
+    bx->u.bloom.n_keys = 6;                  WRITE_REFUSED(ray_vec_index(bl), RAY_I32, 5, "BLOOM n_keys");
     bx->u.bloom.n_keys = 5;
     ray_release(bl);
     int64_t t8[8] = { 0 }, gk3[3] = { 10, 20, 30 }, of4[4] = { 0, 1, 2, 2 }, rw2[2] = { 0, 1 };
@@ -338,11 +338,11 @@ static test_result_t test_write_normalized(void) {
 static test_result_t test_trusted_order(void) {
     int64_t d[4] = { 1, 1, 2, 2 };
     ray_t* v = with_index(i64_vec(d, 4), ray_index_attach_part);
-    ray_index_t* ix = ray_index_payload(v->index);
+    ray_index_t* ix = ray_index_payload(ray_vec_index(v));
     ix->u.part.order_sym = ray_sym_intern("ts", 2);
-    TEST_ASSERT_EQ_I(ray_enc_index_trusted_order(v->index), ray_sym_intern("ts", 2));
+    TEST_ASSERT_EQ_I(ray_enc_index_trusted_order(ray_vec_index(v)), ray_sym_intern("ts", 2));
     ix->markers |= RAY_MARK_MMAP;
-    TEST_ASSERT_EQ_I(ray_enc_index_trusted_order(v->index), -1);
+    TEST_ASSERT_EQ_I(ray_enc_index_trusted_order(ray_vec_index(v)), -1);
     ix->markers &= (uint8_t)~RAY_MARK_MMAP;
     ray_release(v);
     PASS();
@@ -369,7 +369,7 @@ static test_result_t test_write_sym_part(void) {
     TEST_ASSERT_EQ_I(p.starts, (int64_t)ix_p32(96 + 2 * 2));
     free(b);
     /* a wider class widens the keys */
-    ray_enc_idx_src_t s = { v->index, RAY_SYM, RAY_SYM_W64, 4, NULL, 0 };
+    ray_enc_idx_src_t s = { ray_vec_index(v), RAY_SYM, RAY_SYM_W64, 4, NULL, 0 };
     FILE* f = fopen(ray_test_tmp(IDX_TMP "/r"), "wb");
     uint64_t bytes = 0;
     err = ray_enc_index_write(f, &s, &bytes);
@@ -382,7 +382,7 @@ static test_result_t test_write_sym_part(void) {
     TEST_ASSERT_EQ_I(rd64(b + p.keys + 8), 700);
     free(b);
     /* a narrower class would truncate: nyi, nothing written */
-    s.attrs = RAY_SYM_W8;
+    s.sym_w = RAY_SYM_W8;
     f = fopen(ray_test_tmp(IDX_TMP "/r"), "wb");
     err = ray_enc_index_write(f, &s, &bytes);
     long at = ftell(f);
@@ -417,7 +417,7 @@ static test_result_t test_write_core_count(void) {
         if (ray_pool_init_total(ws[w]) != RAY_OK) { ok = false; break; }
         ray_t* v = with_index(i64_vec(d, N), ray_index_attach_hash);
         if (!v) { ok = false; break; }
-        ng[w] = ray_index_payload(v->index)->u.hash.n_groups;
+        ng[w] = ray_index_payload(ray_vec_index(v))->u.hash.n_groups;
         ray_t* err = NULL;
         r[w] = ix_region(v, "ts", 2, &n[w], &err);
         if (err) { ray_error_free(err); ok = false; }
@@ -446,8 +446,8 @@ static test_result_t test_write_core_count(void) {
 
 /* The view of the region of v's index. */
 static void ix_view(const uint8_t* b, size_t n, ray_t* v, ray_enc_idx_view_t* out) {
-    ray_index_t* ix = ray_index_payload(v->index);
-    ray_enc_index_view(b, n, ix->kind, v->type, v->attrs, v->len, out);
+    ray_index_t* ix = ray_index_payload(ray_vec_index(v));
+    ray_enc_index_view(b, n, ix->kind, v->type, ray_sym_w(v), v->len, out);
 }
 
 /* The view of a written region names its fields. */
@@ -571,7 +571,7 @@ static test_result_t ix_zero_fill(ray_t* v, const char* name, uint32_t nlen) {
     uint8_t* used = calloc(n, 1);
     #define USE(o, k) do { for (uint64_t u_ = 0; u_ < (uint64_t)(k); u_++) used[(o) + u_] = 1; } while (0)
     USE(0, 1); USE(8, 8);
-    ray_index_t* ix = ray_index_payload(v->index);
+    ray_index_t* ix = ray_index_payload(ray_vec_index(v));
     int64_t name_at = -1;
     if (ix->kind == RAY_IDX_HASH) {
         ray_enc_idx_hash_t h; memcpy(&h, b + 16, 64);
@@ -638,7 +638,7 @@ static test_result_t ix_parse_same(ray_t* v, const ray_enc_idx_view_t* iv, const
     if (e) ray_error_free(e);
     TEST_ASSERT_FMT(e == NULL && root != NULL, "%s: parse failed", what);
     ray_index_t a_view; ray_t* a_hold[4];
-    const ray_index_t* a = ix_region_view(ray_index_payload(v->index), &a_view, a_hold);
+    const ray_index_t* a = ix_region_view(ray_index_payload(ray_vec_index(v)), &a_view, a_hold);
     const ray_index_t* p = ray_index_payload(root);
     bool hdr = p->kind == a->kind && p->parent_type == a->parent_type && p->built_for_len == a->built_for_len;
     bool mapped = (p->markers & RAY_MARK_MMAP) != 0;
@@ -665,12 +665,12 @@ static test_result_t ix_parse_same(ray_t* v, const ray_enc_idx_view_t* iv, const
              pk && pk->type == ak->type && pk->len == ak->len;
         if (ok && v->type == RAY_SYM) {
             ok = ray_sym_vec_domain((ray_t*)pk) == ray_sym_vec_domain(v) &&
-                 ray_sym_elem_size(RAY_SYM, pk->attrs) == ray_sym_elem_size(RAY_SYM, v->attrs);
+                 ray_sym_elem_size(RAY_SYM, ray_sym_w(pk)) == ray_sym_elem_size(RAY_SYM, ray_sym_w(v));
             for (int64_t i = 0; ok && i < pk->len; i++)
-                ok = ray_read_sym(ray_data((ray_t*)pk), i, RAY_SYM, pk->attrs) ==
-                     ray_read_sym(ray_data((ray_t*)ak), i, RAY_SYM, ak->attrs);
+                ok = ray_read_sym(ray_data((ray_t*)pk), i, RAY_SYM, ray_sym_w(pk)) ==
+                     ray_read_sym(ray_data((ray_t*)ak), i, RAY_SYM, ray_sym_w(ak));
         } else if (ok) {
-            ok = memcmp(ray_data((ray_t*)pk), ray_data((ray_t*)ak), (size_t)pk->len * ray_sym_elem_size(pk->type, pk->attrs)) == 0;
+            ok = memcmp(ray_data((ray_t*)pk), ray_data((ray_t*)ak), (size_t)pk->len * ray_sym_elem_size(pk->type, ray_sym_w(pk))) == 0;
         }
         break;
     }
@@ -812,7 +812,7 @@ static test_result_t test_view_engine_matrix(void) {
             TEST_ASSERT_FMT(v && ray_index_kind(v) == RAY_IDX_HASH, "carried HASH type %d step %d: no index", t, step);
             rows += m;
         }
-        TEST_ASSERT_TRUE(ray_index_payload(v->index)->u.hash.mask + 1 >= 32);
+        TEST_ASSERT_TRUE(ray_index_payload(ray_vec_index(v))->u.hash.mask + 1 >= 32);
         size_t n; ray_t* err; uint8_t* b = ix_region(v, t == 2 ? NULL : "ts", 2, &n, &err);
         TEST_ASSERT_FMT(b != NULL, "carried HASH type %d: not written", t);
         ix_view(b, n, v, &iv);
@@ -831,9 +831,9 @@ static ray_t* ix_roundtrip(ray_t* v, const char* name, uint32_t nlen) {
     if (!b) { if (err) ray_error_free(err); return NULL; }
     ray_enc_idx_view_t iv;
     ray_t* fresh = ray_vec_new(v->type, v->len);
-    if (v->type == RAY_SYM) { ray_release(fresh); fresh = ray_sym_vec_new(v->attrs & RAY_SYM_W_MASK, v->len); ray_sym_vec_adopt_domain(fresh, v); }
+    if (v->type == RAY_SYM) { ray_release(fresh); fresh = ray_sym_vec_new(ray_sym_w(v), v->len); ray_sym_vec_adopt_domain(fresh, v); }
     fresh->len = v->len;
-    memcpy(ray_data(fresh), ray_data(v), (size_t)v->len * ray_sym_elem_size(v->type, v->attrs));
+    memcpy(ray_data(fresh), ray_data(v), (size_t)v->len * ray_sym_elem_size(v->type, ray_sym_w(v)));
     ix_view(b, n, v, &iv);
     ray_t* root = NULL;
     ray_t* pe = ray_enc_index_parse(&iv, fresh, &root);
@@ -850,8 +850,8 @@ static test_result_t test_parse_hash_probes(void) {
     ray_t* v = with_index(i64_vec(d, 5000), ray_index_attach_hash);
     ray_t* p = ix_roundtrip(v, NULL, 0);
     TEST_ASSERT_NOT_NULL(p);
-    ray_index_t* a = ray_index_payload(v->index);
-    ray_index_t* b = ray_index_payload(p->index);
+    ray_index_t* a = ray_index_payload(ray_vec_index(v));
+    ray_index_t* b = ray_index_payload(ray_vec_index(p));
     TEST_ASSERT_EQ_I(b->kind, RAY_IDX_HASH);
     TEST_ASSERT_EQ_U(b->u.hash.mask, a->u.hash.mask);
     TEST_ASSERT_EQ_I(b->u.hash.n_groups, a->u.hash.n_groups);
@@ -875,7 +875,7 @@ static test_result_t test_parse_part_order_sym(void) {
     ray_t* v = with_index(i64_vec(d, 8), ray_index_attach_part);
     ray_t* p = ix_roundtrip(v, "ordcol_p4", 9);
     TEST_ASSERT_NOT_NULL(p);
-    TEST_ASSERT_EQ_I(ray_index_payload(p->index)->u.part.order_sym, ray_sym_intern("ordcol_p4", 9));
+    TEST_ASSERT_EQ_I(ray_index_payload(ray_vec_index(p))->u.part.order_sym, ray_sym_intern("ordcol_p4", 9));
     ray_release(p); ray_release(v);
     for (int i = 0; i < 20; i++) { char b[8]; int n = snprintf(b, sizeof b, "q%d", i); (void)ray_sym_intern(b, (size_t)n); }
     ray_t* s = ray_sym_vec_new(RAY_SYM_W8, 6);
@@ -886,10 +886,10 @@ static test_result_t test_parse_part_order_sym(void) {
     TEST_ASSERT_NOT_NULL(sp);
     ray_t* q = ix_roundtrip(sp, NULL, 0);
     TEST_ASSERT_NOT_NULL(q);
-    ray_t* keys = ray_index_payload(q->index)->u.part.keys;
+    ray_t* keys = ray_index_payload(ray_vec_index(q))->u.part.keys;
     TEST_ASSERT_EQ_I(keys->type, RAY_SYM);
     TEST_ASSERT_EQ_I(keys->len, 3);
-    TEST_ASSERT_EQ_I(ray_read_sym(ray_data(keys), 1, RAY_SYM, keys->attrs), 7);
+    TEST_ASSERT_EQ_I(ray_read_sym(ray_data(keys), 1, RAY_SYM, ray_sym_w(keys)), 7);
     TEST_ASSERT_TRUE(ray_sym_vec_domain(keys) == ray_sym_vec_domain(q));
     ray_release(q); ray_release(sp);
     /* a column over a private domain: the keys resolve over that domain */
@@ -907,11 +907,11 @@ static test_result_t test_parse_part_order_sym(void) {
     TEST_ASSERT_NOT_NULL(fp);
     ray_t* fq = ix_roundtrip(fp, NULL, 0);
     TEST_ASSERT_NOT_NULL(fq);
-    keys = ray_index_payload(fq->index)->u.part.keys;
+    keys = ray_index_payload(ray_vec_index(fq))->u.part.keys;
     TEST_ASSERT_TRUE(ray_sym_vec_domain(keys) == dom);
     TEST_ASSERT_TRUE(ray_sym_vec_domain(keys) != ray_sym_runtime_domain());
     TEST_ASSERT_EQ_I(keys->len, 3);
-    ray_t* w1 = ray_sym_domain_str(ray_sym_vec_domain(keys), ray_read_sym(ray_data(keys), 1, RAY_SYM, keys->attrs));
+    ray_t* w1 = ray_sym_domain_str(ray_sym_vec_domain(keys), ray_read_sym(ray_data(keys), 1, RAY_SYM, ray_sym_w(keys)));
     TEST_ASSERT_TRUE(w1 && ray_str_len(w1) == 6 && memcmp(ray_str_ptr(w1), "pd_one", 6) == 0);
     ray_release(fq); ray_release(fp);
     PASS();
@@ -1000,7 +1000,7 @@ static uint8_t* ix_file_region(const char* path, size_t* rn, ray_enc_hdr_t* eh, 
     *fn = b ? n : 0;
     if (!b) return NULL;
     if (n < 96) { free(b); return NULL; }
-    memcpy(eh, b + 32, 64);
+    memcpy(eh, b + RAY_ENC_HDR_OFF, 64);
     if (!eh->index_off || eh->index_off >= n) { free(b); return NULL; }
     *rn = n - eh->index_off;
     uint8_t* r = malloc(*rn);
@@ -1037,7 +1037,7 @@ static test_result_t test_unique_and_stale(void) {
     int64_t d[100]; for (int i = 0; i < 100; i++) d[i] = i;
     ray_t* v = with_index(i64_vec(d, 100), ray_index_attach_hash);
     TEST_ASSERT_NOT_NULL(v);
-    ray_index_payload(v->index)->markers |= RAY_MARK_UNIQUE;
+    ray_index_payload(ray_vec_index(v))->markers |= RAY_MARK_UNIQUE;
     size_t rn = 0, dn = 0; ray_enc_hdr_t eh;
     TEST_ASSERT_EQ_I(ray_col_save_gen(v, ray_test_tmp(IDX_TMP "/u"), 2), RAY_OK);
     uint64_t fn = 0;
@@ -1049,11 +1049,11 @@ static test_result_t test_unique_and_stale(void) {
     TEST_ASSERT_TRUE(same);
     TEST_ASSERT_EQ_I(eh.index_kind, RAY_IDX_HASH);
     TEST_ASSERT_EQ_I(eh.col_flags, RAY_ENC_FLAG_UNIQUE);
-    ray_index_payload(v->index)->built_for_len = 99;           /* stale */
+    ray_index_payload(ray_vec_index(v))->built_for_len = 99;           /* stale */
     TEST_ASSERT_EQ_I(ray_col_save_gen(v, ray_test_tmp(IDX_TMP "/s"), 2), RAY_OK);
     r = ix_file_region(ray_test_tmp(IDX_TMP "/s"), &rn, &eh, &fn);
     TEST_ASSERT_TRUE(fn > 0 && eh.end_off == fn);              /* the header covers the whole file */
-    ray_index_payload(v->index)->built_for_len = 100;
+    ray_index_payload(ray_vec_index(v))->built_for_len = 100;
     ray_release(v);
     TEST_ASSERT_NULL(r);
     TEST_ASSERT_EQ_U(ray_col_file_gen(ray_test_tmp(IDX_TMP "/s")), 2);
@@ -1069,7 +1069,7 @@ static test_result_t test_save_nyi_names_kind(void) {
     int64_t d[3] = { 1, 2, 3 };
     ray_t* v = with_index(i64_vec(d, 3), ray_index_attach_part);
     TEST_ASSERT_NOT_NULL(v);
-    ray_index_t* ix = ray_index_payload(v->index);
+    ray_index_t* ix = ray_index_payload(ray_vec_index(v));
     ray_t* keys = ix->u.part.keys;
     ray_t* fake = ray_vec_new(RAY_STR, 3);
     for (int i = 0; i < 3; i++) fake = ray_str_vec_append(fake, "k", 1);
@@ -1144,8 +1144,8 @@ static ray_err_t idx_golden_sym(const char* dir, const char* name, uint8_t kind)
     FILE* f = fopen(path, "wb+");
     if (!f) { ray_release(iv); return RAY_ERR_IO; }
     ray_encw_t w;
-    ray_err_t e = ray_encw_begin(&w, f, RAY_SYM, RAY_SYM_W8, 600, 64, 0, 0);
-    ray_enc_idx_src_t s = { iv->index, RAY_SYM, RAY_SYM_W8, 600, NULL, 0 };
+    ray_err_t e = ray_encw_begin(&w, f, RAY_SYM, 0, RAY_SYM_W8, 600, 64, 0, 0);
+    ray_enc_idx_src_t s = { ray_vec_index(iv), RAY_SYM, RAY_SYM_W8, 600, NULL, 0 };
     if (e == RAY_OK) { ray_encw_set_index(&w, &s); e = ray_encw_chunk(&w, ray_data(iv), NULL, 600); }
     if (e == RAY_OK) e = ray_encw_finish(&w);
     ray_encw_free(&w); fclose(f); ray_release(iv);
@@ -1177,10 +1177,10 @@ static const char* idx_golden_emit(const char* dir) {
     GOLD("idx_part_f64", with_index(ray_vec_from_raw(RAY_F64, f, 8), ray_index_attach_part));
     ray_encw_test_force(-1);
     ray_t* o = with_index(i64_vec(p, 1000), ray_index_attach_part);
-    if (o) ray_index_payload(o->index)->u.part.order_sym = ray_sym_intern("ts", 2);
+    if (o) ray_index_payload(ray_vec_index(o))->u.part.order_sym = ray_sym_intern("ts", 2);
     GOLD("idx_part_order", o);
     ray_t* u = with_index(i64_vec(a, 1000), ray_index_attach_hash);
-    if (u) ray_index_payload(u->index)->markers |= RAY_MARK_UNIQUE;
+    if (u) ray_index_payload(ray_vec_index(u))->markers |= RAY_MARK_UNIQUE;
     GOLD("idx_hash_unique", u);
     #undef GOLD
     if (idx_golden_sym(dir, "idx_hash_sym", RAY_IDX_HASH) != RAY_OK) return "idx_hash_sym";
@@ -1197,7 +1197,7 @@ static const char* idx_golden_emit(const char* dir) {
         FILE* f = fopen(path, "wb+");
         ray_encw_t w; memset(&w, 0, sizeof w);
         ray_encw_test_force_str(RAY_ENC_RAW);                  /* the subject is the region */
-        ray_err_t e = f ? ray_encw_begin(&w, f, RAY_STR, 0, 300, 0, RAY_IDX_DICT, 0) : RAY_ERR_IO;
+        ray_err_t e = f ? ray_encw_begin(&w, f, RAY_STR, 0, 0, 300, 0, RAY_IDX_DICT, 0) : RAY_ERR_IO;
         w.keep_dict = true;                                    /* whatever the DICT costs */
         const ray_t* own = ds;
         const char* pool = own->str_pool ? (const char*)ray_data(own->str_pool) : NULL;
@@ -1245,7 +1245,7 @@ static ray_t* ix_hash_col(int64_t n) {
 static ray_enc_hdr_t ix_hdr(const char* path) {
     ray_enc_hdr_t eh; memset(&eh, 0, sizeof eh);
     size_t n; uint8_t* b = ix_slurp(path, &n);
-    if (b && n >= 96) memcpy(&eh, b + 32, 64);
+    if (b && n >= RAY_ENC_DIR_OFF) memcpy(&eh, b + RAY_ENC_HDR_OFF, 64);
     free(b);
     return eh;
 }
@@ -1271,21 +1271,21 @@ static test_result_t test_idx_golden_read(void) {
         char path[512]; snprintf(path, sizeof path, "%s/%s.bin", IDX_GOLDEN_DIR, fx[i].name);
         /* the column: loads, materializes, attaches */
         ray_t* c = ray_col_mmap(path);
-        TEST_ASSERT_FMT(c && !RAY_IS_ERR(c) && c->type == RAY_ENCCOL, "%s: load", fx[i].name);
+        TEST_ASSERT_FMT(c && !RAY_IS_ERR(c) && ray_is_stored(c), "%s: load", fx[i].name);
         ray_error_clear();
         ray_t* m = ray_enccol_materialize(c);
         TEST_ASSERT_FMT(m && !RAY_IS_ERR(m), "%s: %s", fx[i].name, ray_error_msg() ? ray_error_msg() : "?");
         TEST_ASSERT_FMT(ray_index_kind(m) == fx[i].kind, "%s: attached kind %d", fx[i].name, (int)ray_index_kind(m));
-        ray_index_t* aix = ray_index_payload(m->index);
+        ray_index_t* aix = ray_index_payload(ray_vec_index(m));
         TEST_ASSERT_EQ_I(aix->built_for_len, m->len);
         TEST_ASSERT_FALSE(aix->markers & RAY_MARK_MMAP);
         TEST_ASSERT_FMT(((aix->markers & RAY_MARK_UNIQUE) != 0) == fx[i].unique, "%s: UNIQUE", fx[i].name);
         /* the region alone, from the file's own header */
         size_t n = 0; uint8_t* b = ix_slurp(path, &n);
         TEST_ASSERT_TRUE(b && n >= 96);
-        ray_t h; memcpy(&h, b, 32);
+        ray_t h; memcpy(&h, b, RAY_HDR_SIZE);
         uint32_t saved; memcpy(&saved, b + offsetof(ray_t, rc), 4);
-        ray_enc_hdr_t eh; memcpy(&eh, b + 32, 64);
+        ray_enc_hdr_t eh; memcpy(&eh, b + RAY_ENC_HDR_OFF, 64);
         TEST_ASSERT_TRUE(eh.end_off == n && eh.index_off > 0 && eh.index_off < n);
         TEST_ASSERT_EQ_I(eh.index_kind, fx[i].kind);
         TEST_ASSERT_EQ_I(h.type, m->type);
@@ -1307,7 +1307,7 @@ static test_result_t test_idx_golden_read(void) {
             continue;
         }
         ray_enc_idx_view_t iv; ray_t* root = NULL;
-        ray_enc_index_view(b + eh.index_off, n - eh.index_off, eh.index_kind, h.type, h.attrs, h.len, &iv);
+        ray_enc_index_view(b + eh.index_off, n - eh.index_off, eh.index_kind, h.type, ray_sym_w(&h), h.len, &iv);
         ray_t* e = ray_enc_index_parse(&iv, m, &root);
         free(b);
         TEST_ASSERT_FMT(e == NULL && root, "%s: parse", fx[i].name);
@@ -1339,7 +1339,7 @@ static test_result_t test_materialize_attaches(void) {
     TEST_ASSERT_NOT_NULL(v);
     TEST_ASSERT_EQ_I(ray_col_save_gen(v, p, 2), RAY_OK);
     ray_t* c = ray_col_mmap(p);
-    TEST_ASSERT_TRUE(c && !RAY_IS_ERR(c) && c->type == RAY_ENCCOL);
+    TEST_ASSERT_TRUE(c && !RAY_IS_ERR(c) && ray_is_stored(c));
     ray_enc_counters_reset();
     ray_t* m = ray_enccol_materialize(c);                           /* borrowed */
     TEST_ASSERT_TRUE(m && !RAY_IS_ERR(m));
@@ -1350,8 +1350,8 @@ static test_result_t test_materialize_attaches(void) {
     ray_t* sb = ray_index_hash_eq_rowsel(m, 4242);
     TEST_ASSERT_TRUE(sa && sb && ray_rowsel_meta(sa)->total_pass == ray_rowsel_meta(sb)->total_pass);
     ray_rowsel_release(sa); ray_rowsel_release(sb);
-    TEST_ASSERT_FALSE(ray_index_payload(m->index)->markers & RAY_MARK_MMAP);
-    TEST_ASSERT_FALSE(ray_index_payload(m->index)->markers & RAY_MARK_UNIQUE);
+    TEST_ASSERT_FALSE(ray_index_payload(ray_vec_index(m))->markers & RAY_MARK_MMAP);
+    TEST_ASSERT_FALSE(ray_index_payload(ray_vec_index(m))->markers & RAY_MARK_UNIQUE);
     ray_release(c); ray_release(v);
     PASS();
 }
@@ -1373,11 +1373,11 @@ static test_result_t test_materialize_all_kinds(void) {
         TEST_ASSERT_EQ_I(ray_col_save_gen(v, p, 2), RAY_OK);
         TEST_ASSERT_EQ_I(ix_hdr(p).index_kind, want[k]);
         ray_t* c = ray_col_mmap(p);
-        TEST_ASSERT_TRUE(c && !RAY_IS_ERR(c) && c->type == RAY_ENCCOL);
+        TEST_ASSERT_TRUE(c && !RAY_IS_ERR(c) && ray_is_stored(c));
         ray_t* m = ray_enccol_materialize(c);
         TEST_ASSERT_FMT(m && !RAY_IS_ERR(m), "kind %d: %s", want[k], ray_error_msg() ? ray_error_msg() : "?");
         TEST_ASSERT_EQ_I(ray_index_kind(m), want[k]);
-        TEST_ASSERT_FALSE(ray_index_payload(m->index)->markers & RAY_MARK_MMAP);
+        TEST_ASSERT_FALSE(ray_index_payload(ray_vec_index(m))->markers & RAY_MARK_MMAP);
         size_t na = 0, nb = 0; ray_t* ea = NULL; ray_t* eb = NULL;
         uint8_t* ra = ix_region(v, NULL, 0, &na, &ea);
         uint8_t* rb = ix_region(m, NULL, 0, &nb, &eb);
@@ -1398,7 +1398,7 @@ static test_result_t test_materialize_unique(void) {
     int64_t d[3000]; for (int i = 0; i < 3000; i++) d[i] = 3000 - i;
     ray_t* v = with_index(i64_vec(d, 3000), ray_index_attach_hash);
     TEST_ASSERT_NOT_NULL(v);
-    ray_index_payload(v->index)->markers |= RAY_MARK_UNIQUE;
+    ray_index_payload(ray_vec_index(v))->markers |= RAY_MARK_UNIQUE;
     const char* p = ray_test_tmp(IDX_TMP "/uq");
     TEST_ASSERT_EQ_I(ray_col_save_gen(v, p, 2), RAY_OK);
     ray_enc_hdr_t eh = ix_hdr(p);
@@ -1408,7 +1408,7 @@ static test_result_t test_materialize_unique(void) {
     size_t n; uint8_t* b = ix_slurp(p, &n);
     TEST_ASSERT_NOT_NULL(b);
     ray_enc_idx_view_t iv; ray_t* root = NULL;
-    ray_enc_index_view(b + eh.index_off, n - eh.index_off, RAY_IDX_HASH, RAY_I64, v->attrs, 3000, &iv);
+    ray_enc_index_view(b + eh.index_off, n - eh.index_off, RAY_IDX_HASH, RAY_I64, ray_sym_w(v), 3000, &iv);
     ray_t* e = ray_enc_index_parse(&iv, v, &root);
     free(b);
     TEST_ASSERT_TRUE(!e && root);
@@ -1420,8 +1420,8 @@ static test_result_t test_materialize_unique(void) {
     ray_t* m = ray_enccol_materialize(c);
     TEST_ASSERT_TRUE(m && !RAY_IS_ERR(m));
     TEST_ASSERT_EQ_I(ray_index_kind(m), RAY_IDX_HASH);
-    TEST_ASSERT_TRUE(ray_index_payload(m->index)->markers & RAY_MARK_UNIQUE);
-    TEST_ASSERT_FALSE(ray_index_payload(m->index)->markers & RAY_MARK_MMAP);
+    TEST_ASSERT_TRUE(ray_index_payload(ray_vec_index(m))->markers & RAY_MARK_UNIQUE);
+    TEST_ASSERT_FALSE(ray_index_payload(ray_vec_index(m))->markers & RAY_MARK_MMAP);
     ray_release(c); ray_release(v);
     PASS();
 }
@@ -1536,7 +1536,7 @@ static test_result_t test_retained_index_outlives_table(void) {
     int64_t live = ray_enccol_test_live();
     ray_mem_stats_t m0, m1; ray_mem_stats(&m0);
     ray_t* c = ray_col_mmap(p);
-    TEST_ASSERT_TRUE(c && !RAY_IS_ERR(c) && c->type == RAY_ENCCOL);
+    TEST_ASSERT_TRUE(c && !RAY_IS_ERR(c) && ray_is_stored(c));
     ray_t* tbl = ray_table_add_col(ray_table_new(1), sym, c);
     ray_release(c);
     TEST_ASSERT_TRUE(tbl && !RAY_IS_ERR(tbl));
@@ -1573,7 +1573,7 @@ static void ix_thr(void* p) {
     if (t->which & 1) {
         ray_t* col = ray_table_col(t->tbl, t->sym);
         e = (col && RAY_IS_ERR(col)) ? col : NULL;
-        t->index = (col && !RAY_IS_ERR(col)) ? col->index : NULL;
+        t->index = (col && !RAY_IS_ERR(col)) ? ray_vec_index(col) : NULL;
     } else {
         e = ray_table_col_index(t->tbl, t->sym, &t->index);
     }
@@ -1969,9 +1969,9 @@ static test_result_t test_sym_rebuild_remap(void) {
     for (int i = 0; i < 5000; i++) { int n = snprintf(wb, sizeof wb, "w%d", (i * 7) % 1000); ((int64_t*)ray_data(v))[i] = ray_sym_intern(wb, (size_t)n); }
     v = with_index(v, ray_index_attach_hash);
     TEST_ASSERT_NOT_NULL(v);
-    ray_index_payload(v->index)->markers |= RAY_MARK_UNIQUE;    /* flag only: the builder does not check it */
+    ray_index_payload(ray_vec_index(v))->markers |= RAY_MARK_UNIQUE;    /* flag only: the builder does not check it */
     int64_t ts = ray_sym_intern("ts", 2);
-    ray_index_payload(v->index)->u.hash.order_sym = ts;          /* a heap root of this process: trusted */
+    ray_index_payload(ray_vec_index(v))->u.hash.order_sym = ts;          /* a heap root of this process: trusted */
     ray_sym_domain_t* dom = ray_sym_domain_open_or_create(ray_test_tmp(IDX_TMP "/sym"));
     TEST_ASSERT_NOT_NULL(dom);
     for (int i = 0; i < 300; i++) { int n = snprintf(wb, sizeof wb, "pre%d", i); (void)ray_sym_domain_intern(dom, wb, (size_t)n); }
@@ -1979,15 +1979,15 @@ static test_result_t test_sym_rebuild_remap(void) {
     const char* ps = ray_test_tmp(IDX_TMP "/s");
     TEST_ASSERT_EQ_I(ix_save_ctx(v, ps, dom, RAY_COL_IDX_KEEP), RAY_OK);
     ray_t* c = ray_col_mmap_splayed_dom(ps, dom);
-    TEST_ASSERT_TRUE(c && !RAY_IS_ERR(c) && c->type == RAY_ENCCOL);
+    TEST_ASSERT_TRUE(c && !RAY_IS_ERR(c) && ray_is_stored(c));
     TEST_ASSERT_EQ_I(ray_enccol_of(c)->hdr.index_kind, RAY_IDX_HASH);
     TEST_ASSERT_EQ_I(ray_enccol_of(c)->hdr.col_flags, RAY_ENC_FLAG_UNIQUE);   /* the source's UNIQUE */
-    TEST_ASSERT_EQ_I(ray_enccol_of(c)->attrs & RAY_SYM_W_MASK, RAY_SYM_W16);   /* 1301 entries: a wider class */
+    TEST_ASSERT_EQ_I(ray_enccol_of(c)->sym_w, RAY_SYM_W16);   /* 1301 entries: a wider class */
     ray_t* m = ray_enccol_materialize(c);
     TEST_ASSERT_TRUE(m && !RAY_IS_ERR(m));
     TEST_ASSERT_EQ_I(ray_index_kind(m), RAY_IDX_HASH);
-    TEST_ASSERT_TRUE(ray_index_payload(m->index)->markers & RAY_MARK_UNIQUE);
-    TEST_ASSERT_EQ_I(ray_index_payload(m->index)->u.hash.order_sym, ts);   /* the source's order name */
+    TEST_ASSERT_TRUE(ray_index_payload(ray_vec_index(m))->markers & RAY_MARK_UNIQUE);
+    TEST_ASSERT_EQ_I(ray_index_payload(ray_vec_index(m))->u.hash.order_sym, ts);   /* the source's order name */
     for (int w = 0; w < 1000; w += 111) {
         int n = snprintf(wb, sizeof wb, "w%d", w);
         int64_t pos = ray_sym_domain_find(dom, wb, (size_t)n);
@@ -2006,13 +2006,13 @@ static test_result_t test_sym_rebuild_remap(void) {
     TEST_ASSERT_EQ_U(k.materialized, 1);
     ray_release(c);
     c = ray_col_mmap_splayed_dom(ray_test_tmp(IDX_TMP "/s2"), dom);
-    TEST_ASSERT_TRUE(c && !RAY_IS_ERR(c) && c->type == RAY_ENCCOL);
+    TEST_ASSERT_TRUE(c && !RAY_IS_ERR(c) && ray_is_stored(c));
     TEST_ASSERT_EQ_I(ray_enccol_of(c)->hdr.index_kind, RAY_IDX_HASH);
     TEST_ASSERT_EQ_I(ray_enccol_of(c)->hdr.col_flags, RAY_ENC_FLAG_UNIQUE);
     m = ray_enccol_materialize(c);
     TEST_ASSERT_TRUE(m && !RAY_IS_ERR(m));
-    TEST_ASSERT_TRUE(ray_index_payload(m->index)->markers & RAY_MARK_UNIQUE);
-    TEST_ASSERT_EQ_I(ray_index_payload(m->index)->u.hash.order_sym, ts);   /* kept through the encoded re-save */
+    TEST_ASSERT_TRUE(ray_index_payload(ray_vec_index(m))->markers & RAY_MARK_UNIQUE);
+    TEST_ASSERT_EQ_I(ray_index_payload(ray_vec_index(m))->u.hash.order_sym, ts);   /* kept through the encoded re-save */
     ray_t* sel = ray_index_hash_eq_rowsel(m, ray_sym_domain_find(dom, "w7", 2));
     TEST_ASSERT_TRUE(sel && ray_rowsel_meta(sel)->total_pass == 5);
     ray_rowsel_release(sel);
@@ -2030,7 +2030,7 @@ static test_result_t test_sym_part_rebuild(void) {
     for (int i = 0; i < 600; i++) { int n = snprintf(wb, sizeof wb, "pk%d", i / 100); ((int64_t*)ray_data(v))[i] = ray_sym_intern(wb, (size_t)n); }
     v = with_index(v, ray_index_attach_part);
     TEST_ASSERT_NOT_NULL(v);
-    ray_index_payload(v->index)->u.part.order_sym = ray_sym_intern("ts", 2);
+    ray_index_payload(ray_vec_index(v))->u.part.order_sym = ray_sym_intern("ts", 2);
     ray_sym_domain_t* dom = ray_sym_domain_open_or_create(ray_test_tmp(IDX_TMP "/symp"));
     TEST_ASSERT_NOT_NULL(dom);
     for (int i = 0; i < 400; i++) { int n = snprintf(wb, sizeof wb, "pre%d", i); (void)ray_sym_domain_intern(dom, wb, (size_t)n); }
@@ -2038,13 +2038,13 @@ static test_result_t test_sym_part_rebuild(void) {
     const char* p = ray_test_tmp(IDX_TMP "/sp");
     TEST_ASSERT_EQ_I(ix_save_ctx(v, p, dom, RAY_COL_IDX_KEEP), RAY_OK);
     ray_t* c = ray_col_mmap_splayed_dom(p, dom);
-    TEST_ASSERT_TRUE(c && !RAY_IS_ERR(c) && c->type == RAY_ENCCOL);
+    TEST_ASSERT_TRUE(c && !RAY_IS_ERR(c) && ray_is_stored(c));
     TEST_ASSERT_EQ_I(ray_enccol_of(c)->hdr.index_kind, RAY_IDX_PART);
-    TEST_ASSERT_EQ_I(ray_enccol_of(c)->attrs & RAY_SYM_W_MASK, RAY_SYM_W16);
+    TEST_ASSERT_EQ_I(ray_enccol_of(c)->sym_w, RAY_SYM_W16);
     ray_t* m = ray_enccol_materialize(c);
     TEST_ASSERT_FMT(m && !RAY_IS_ERR(m), "materialize: %s", m && RAY_IS_ERR(m) ? ray_error_msg() : "null");
     TEST_ASSERT_EQ_I(ray_index_kind(m), RAY_IDX_PART);
-    ray_index_t* ix = ray_index_payload(m->index);
+    ray_index_t* ix = ray_index_payload(ray_vec_index(m));
     TEST_ASSERT_EQ_I(ix->u.part.order_sym, ray_sym_intern("ts", 2));      /* the source's order name */
     TEST_ASSERT_EQ_I(ix->u.part.n_parts, 6);
     for (int i = 0; i < 6; i++) {
@@ -2065,7 +2065,7 @@ static test_result_t test_encoded_keep_copies(void) {
     const char* pa = ray_test_tmp(IDX_TMP "/a");
     TEST_ASSERT_EQ_I(ray_col_save_gen(v, pa, 2), RAY_OK);
     ray_t* c = ray_col_mmap(pa);
-    TEST_ASSERT_TRUE(c && !RAY_IS_ERR(c) && c->type == RAY_ENCCOL);
+    TEST_ASSERT_TRUE(c && !RAY_IS_ERR(c) && ray_is_stored(c));
     ray_enc_counters_reset();
     TEST_ASSERT_EQ_I(ix_save_ctx(c, ray_test_tmp(IDX_TMP "/b"), NULL, RAY_COL_IDX_KEEP), RAY_OK);
     ray_enc_counters_t k; ray_enc_counters_get(&k);
@@ -2123,11 +2123,11 @@ static test_result_t test_sym_stale_rebuild(void) {
     g = with_index(g, ray_index_attach_hash);
     p = with_index(p, ray_index_attach_part);
     TEST_ASSERT_TRUE(g && p);
-    ray_index_payload(g->index)->markers |= RAY_MARK_UNIQUE;
-    ray_index_payload(g->index)->u.hash.order_sym = ray_sym_intern("ts", 2);   /* heap roots: trusted unless stale */
-    ray_index_payload(p->index)->u.part.order_sym = ray_sym_intern("ts", 2);
-    ray_index_payload(g->index)->built_for_len = 3999;              /* stale */
-    ray_index_payload(p->index)->built_for_len = 3999;
+    ray_index_payload(ray_vec_index(g))->markers |= RAY_MARK_UNIQUE;
+    ray_index_payload(ray_vec_index(g))->u.hash.order_sym = ray_sym_intern("ts", 2);   /* heap roots: trusted unless stale */
+    ray_index_payload(ray_vec_index(p))->u.part.order_sym = ray_sym_intern("ts", 2);
+    ray_index_payload(ray_vec_index(g))->built_for_len = 3999;              /* stale */
+    ray_index_payload(ray_vec_index(p))->built_for_len = 3999;
     ray_t* t = ray_table_new(2);
     t = ray_table_add_col(t, ray_sym_intern("g", 1), g);
     t = ray_table_add_col(t, ray_sym_intern("p", 1), p);
@@ -2138,8 +2138,8 @@ static test_result_t test_sym_stale_rebuild(void) {
         TEST_ASSERT_EQ_I(ray_splay_save_mode(t, ray_test_tmp(d), ray_test_tmp(y), gen ? RAY_COMPRESS_ON : RAY_COMPRESS_OFF),
                          RAY_OK);
     }
-    ray_index_payload(g->index)->built_for_len = 4000;
-    ray_index_payload(p->index)->built_for_len = 4000;
+    ray_index_payload(ray_vec_index(g))->built_for_len = 4000;
+    ray_index_payload(ray_vec_index(p))->built_for_len = 4000;
     ray_t* l0 = ray_read_splayed(ray_test_tmp(IDX_TMP "/st0/"), ray_test_tmp(IDX_TMP "/st0.sym"));
     ray_t* l2 = ray_read_splayed(ray_test_tmp(IDX_TMP "/st2/"), ray_test_tmp(IDX_TMP "/st2.sym"));
     TEST_ASSERT_TRUE(l0 && !RAY_IS_ERR(l0) && l2 && !RAY_IS_ERR(l2));
@@ -2150,21 +2150,21 @@ static test_result_t test_sym_stale_rebuild(void) {
     TEST_ASSERT_TRUE(g2 && !RAY_IS_ERR(g2) && p2 && !RAY_IS_ERR(p2));
     TEST_ASSERT_EQ_I(ray_index_kind(g0), RAY_IDX_HASH);              /* generation 0 rebuilds the HASH */
     TEST_ASSERT_EQ_I(ray_index_kind(p0), RAY_IDX_PART);              /* and the PART (#838) */
-    TEST_ASSERT_EQ_I(ray_index_payload(p0->index)->u.part.order_sym, -1);
-    TEST_ASSERT_EQ_I(ray_index_payload(p0->index)->u.part.n_parts, 8);
+    TEST_ASSERT_EQ_I(ray_index_payload(ray_vec_index(p0))->u.part.order_sym, -1);
+    TEST_ASSERT_EQ_I(ray_index_payload(ray_vec_index(p0))->u.part.n_parts, 8);
     TEST_ASSERT_EQ_I(ray_index_kind(g2), RAY_IDX_HASH);
     TEST_ASSERT_EQ_I(ray_index_kind(p2), RAY_IDX_PART);
-    TEST_ASSERT_FALSE(ray_index_payload(g2->index)->markers & RAY_MARK_UNIQUE);   /* a stale flag is not kept */
-    TEST_ASSERT_EQ_I(ray_index_payload(g2->index)->u.hash.order_sym, -1);         /* nor a stale order name */
-    TEST_ASSERT_EQ_I(ray_index_payload(p2->index)->u.part.order_sym, -1);
-    TEST_ASSERT_EQ_I(ray_index_payload(g2->index)->built_for_len, 4000);
+    TEST_ASSERT_FALSE(ray_index_payload(ray_vec_index(g2))->markers & RAY_MARK_UNIQUE);   /* a stale flag is not kept */
+    TEST_ASSERT_EQ_I(ray_index_payload(ray_vec_index(g2))->u.hash.order_sym, -1);         /* nor a stale order name */
+    TEST_ASSERT_EQ_I(ray_index_payload(ray_vec_index(p2))->u.part.order_sym, -1);
+    TEST_ASSERT_EQ_I(ray_index_payload(ray_vec_index(g2))->built_for_len, 4000);
     /* the rebuilt indexes answer by the file's ids */
     ray_t* cell = ray_sym_vec_cell(g2, 7);
-    int64_t key = ray_read_sym(ray_data(g2), 7, RAY_SYM, g2->attrs);
+    int64_t key = ray_read_sym(ray_data(g2), 7, RAY_SYM, ray_sym_w(g2));
     ray_t* sel = ray_index_hash_eq_rowsel(g2, key);
     TEST_ASSERT_TRUE(cell && sel && ray_rowsel_meta(sel)->total_pass == 5);
     ray_rowsel_release(sel);
-    key = ray_read_sym(ray_data(p2), 1000, RAY_SYM, p2->attrs);
+    key = ray_read_sym(ray_data(p2), 1000, RAY_SYM, ray_sym_w(p2));
     sel = ray_index_part_eq_rowsel(p2, key);
     TEST_ASSERT_TRUE(sel && ray_rowsel_meta(sel)->total_pass == 500);
     ray_rowsel_release(sel);
@@ -2180,7 +2180,7 @@ static test_result_t test_sym_stale_part_unbuildable(void) {
     for (int i = 0; i < 600; i++) { int n = snprintf(wb, sizeof wb, "q%d", i / 100); ((int64_t*)ray_data(p))[i] = ray_sym_intern(wb, (size_t)n); }
     p = with_index(p, ray_index_attach_part);
     TEST_ASSERT_NOT_NULL(p);
-    ray_index_payload(p->index)->built_for_len = 599;              /* stale */
+    ray_index_payload(ray_vec_index(p))->built_for_len = 599;              /* stale */
     ((int64_t*)ray_data(p))[599] = ray_sym_intern("q0", 2);        /* q0 again after q5: not contiguous */
     ray_sym_domain_t* dom = ray_sym_domain_open_or_create(ray_test_tmp(IDX_TMP "/symq"));
     for (int i = 0; i < 6; i++) { int n = snprintf(wb, sizeof wb, "q%d", i); (void)ray_sym_domain_intern(dom, wb, (size_t)n); }
@@ -2192,7 +2192,7 @@ static test_result_t test_sym_stale_part_unbuildable(void) {
     ray_t* c = ray_col_mmap_splayed_dom(pa, dom);
     TEST_ASSERT_TRUE(c && !RAY_IS_ERR(c));
     ray_release(c);
-    ray_index_payload(p->index)->built_for_len = 600;
+    ray_index_payload(ray_vec_index(p))->built_for_len = 600;
     ray_sym_domain_release(dom); ray_release(p);
     PASS();
 }
@@ -2242,7 +2242,7 @@ static test_result_t test_sym_hash_null_key(void) {
  * materializes without an index; UNIQUE, a header flag, stays. */
 static test_result_t test_drop_records_none(void) {
     ray_t* v = ix_hash_col(3000);
-    ray_index_payload(v->index)->markers |= RAY_MARK_UNIQUE;
+    ray_index_payload(ray_vec_index(v))->markers |= RAY_MARK_UNIQUE;
     const char* p = ray_test_tmp(IDX_TMP "/dp");
     TEST_ASSERT_EQ_I(ix_save_ctx(v, p, NULL, RAY_COL_IDX_DROP), RAY_OK);
     size_t n; ray_enc_hdr_t eh; uint64_t fn;
@@ -2289,7 +2289,7 @@ static test_result_t test_reload_keeps_kind(void) {
         snprintf(a, sizeof a, IDX_TMP "/rk%d_a", k); snprintf(b, sizeof b, IDX_TMP "/rk%d_b", k);
         TEST_ASSERT_EQ_I(ray_col_save_gen(v, ray_test_tmp(a), 2), RAY_OK);
         ray_t* c = ray_col_mmap(ray_test_tmp(a));
-        TEST_ASSERT_TRUE(c && !RAY_IS_ERR(c) && c->type == RAY_ENCCOL);
+        TEST_ASSERT_TRUE(c && !RAY_IS_ERR(c) && ray_is_stored(c));
         ray_enc_counters_reset();
         TEST_ASSERT_EQ_I(ray_col_save_gen(c, ray_test_tmp(b), 2), RAY_OK);
         ray_enc_counters_t kc; ray_enc_counters_get(&kc);
@@ -2314,11 +2314,11 @@ static test_result_t test_passenger_order_absent(void) {
     int64_t d[8] = { 1, 1, 2, 2, 3, 3, 4, 4 };
     ray_t* v = with_index(i64_vec(d, 8), ray_index_attach_part);
     TEST_ASSERT_NOT_NULL(v);
-    ray_index_payload(v->index)->u.part.order_sym = ray_sym_intern("ts", 2);
+    ray_index_payload(ray_vec_index(v))->u.part.order_sym = ray_sym_intern("ts", 2);
     TEST_ASSERT_EQ_I(ray_col_save(v, ray_test_tmp(IDX_TMP "/g0")), RAY_OK);          /* generation 0 */
     ray_t* g0 = ray_col_mmap(ray_test_tmp(IDX_TMP "/g0"));
     TEST_ASSERT_TRUE(g0 && !RAY_IS_ERR(g0) && ray_index_kind(g0) == RAY_IDX_PART);
-    TEST_ASSERT_TRUE(ray_index_payload(g0->index)->markers & RAY_MARK_MMAP);
+    TEST_ASSERT_TRUE(ray_index_payload(ray_vec_index(g0))->markers & RAY_MARK_MMAP);
     TEST_ASSERT_EQ_I(ray_col_save_gen(g0, ray_test_tmp(IDX_TMP "/g2"), 2), RAY_OK);
     size_t n; ray_enc_hdr_t eh; uint64_t fn;
     uint8_t* r = ix_file_region(ray_test_tmp(IDX_TMP "/g2"), &n, &eh, &fn);
@@ -2357,8 +2357,8 @@ static int ix_children_equal_raw(const ray_index_t* a, const ray_index_t* b) {
         if (ca[i]->type != cb[i]->type || ca[i]->len != cb[i]->len) return 0;
         if (ca[i]->type == RAY_SYM) {
             for (int64_t k = 0; k < ca[i]->len; k++)
-                if (ray_read_sym(ray_data(ca[i]), k, RAY_SYM, ca[i]->attrs) != ray_read_sym(ray_data(cb[i]), k, RAY_SYM, cb[i]->attrs)) return 0;
-        } else if (memcmp(ray_data(ca[i]), ray_data(cb[i]), (size_t)ca[i]->len * ray_sym_elem_size(ca[i]->type, ca[i]->attrs)) != 0) {
+                if (ray_read_sym(ray_data(ca[i]), k, RAY_SYM, ray_sym_w(ca[i])) != ray_read_sym(ray_data(cb[i]), k, RAY_SYM, ray_sym_w(cb[i]))) return 0;
+        } else if (memcmp(ray_data(ca[i]), ray_data(cb[i]), (size_t)ca[i]->len * ray_sym_elem_size(ca[i]->type, ray_sym_w(ca[i]))) != 0) {
             return 0;
         }
     }
@@ -2366,7 +2366,7 @@ static int ix_children_equal_raw(const ray_index_t* a, const ray_index_t* b) {
 }
 /* Row r of a numeric or SYM column as the int64 key the probes take. */
 static int64_t ix_key_at(ray_t* v, int64_t r) {
-    if (v->type == RAY_SYM) return ray_read_sym(ray_data(v), r, RAY_SYM, v->attrs);
+    if (v->type == RAY_SYM) return ray_read_sym(ray_data(v), r, RAY_SYM, ray_sym_w(v));
     const uint8_t* d = ray_data(v);
     switch (ray_sym_elem_size(v->type, 0)) {
     case 1: return d[r];
@@ -2411,8 +2411,8 @@ static test_result_t test_admitted_roundtrip(void) {
             TEST_ASSERT_FMT(v != NULL, "builder kind %u type %d", kinds[k], types[t]);
             ray_t* p = ix_roundtrip(v, NULL, 0);
             TEST_ASSERT_FMT(p != NULL, "round trip kind %u type %d", kinds[k], types[t]);
-            ray_index_t* a = ray_index_payload(v->index);
-            ray_index_t* b = ray_index_payload(p->index);
+            ray_index_t* a = ray_index_payload(ray_vec_index(v));
+            ray_index_t* b = ray_index_payload(ray_vec_index(p));
             TEST_ASSERT_FMT(a->kind == b->kind && a->built_for_len == b->built_for_len && ix_children_equal(a, b),
                             "children kind %u type %d", kinds[k], types[t]);
             if (kinds[k] == RAY_IDX_PART && types[t] != RAY_F32 && types[t] != RAY_F64)
@@ -2431,7 +2431,7 @@ static test_result_t test_admitted_roundtrip(void) {
     for (int i = 0; i < 600; i++) { char b[32]; int n = snprintf(b, sizeof b, "string key %d long", i % 23); s = ray_str_vec_append(s, b, (size_t)n); }
     ray_t* sv = with_index(s, ray_index_attach_hash);
     ray_t* sp = ix_roundtrip(sv, NULL, 0);
-    TEST_ASSERT_TRUE(sp && ix_children_equal(ray_index_payload(sv->index), ray_index_payload(sp->index)));
+    TEST_ASSERT_TRUE(sp && ix_children_equal(ray_index_payload(ray_vec_index(sv)), ray_index_payload(ray_vec_index(sp))));
     ray_release(sp); ray_release(sv);
     /* GUID HASH: keyed on the bytes like STR, the zero guid a key */
     ray_t* g = ray_vec_new(RAY_GUID, 600);
@@ -2441,8 +2441,8 @@ static test_result_t test_admitted_roundtrip(void) {
     for (int i = 0; i < 600; i++) { uint64_t k = (uint64_t)(i % 37); memcpy(gd + i * 16 + 3, &k, 8); }
     ray_t* gv = with_index(g, ray_index_attach_hash);
     ray_t* gp = ix_roundtrip(gv, NULL, 0);
-    TEST_ASSERT_TRUE(gp && ix_children_equal(ray_index_payload(gv->index), ray_index_payload(gp->index)));
-    TEST_ASSERT_EQ_I(ray_index_payload(gp->index)->u.hash.n_groups, 37);
+    TEST_ASSERT_TRUE(gp && ix_children_equal(ray_index_payload(ray_vec_index(gv)), ray_index_payload(ray_vec_index(gp))));
+    TEST_ASSERT_EQ_I(ray_index_payload(ray_vec_index(gp))->u.hash.n_groups, 37);
     ray_release(gp); ray_release(gv);
     TEST_ASSERT_EQ_I(done, 10 * 4 + 2);          /* ten numeric types x four kinds, SYM HASH and PART */
     PASS();
@@ -2486,7 +2486,7 @@ static test_result_t test_admission_through_all(void) {
 static test_result_t test_stale_root_chunk_zone(void) {
     ray_t* v = ix_hash_col(70000);
     TEST_ASSERT_NOT_NULL(v);
-    ray_index_payload(v->index)->built_for_len = 69999;                 /* stale */
+    ray_index_payload(ray_vec_index(v))->built_for_len = 69999;                 /* stale */
     ray_t* t = ray_table_new(1);
     t = ray_table_add_col(t, ray_sym_intern("v", 1), v);
     TEST_ASSERT_TRUE(t && !RAY_IS_ERR(t));
@@ -2497,7 +2497,7 @@ static test_result_t test_stale_root_chunk_zone(void) {
     size_t n; ray_enc_hdr_t eh; uint64_t fn;
     TEST_ASSERT_NULL(ix_file_region(p, &n, &eh, &fn));
     TEST_ASSERT_EQ_I(eh.index_kind, RAY_IDX_CHUNK_ZONE);
-    ray_index_payload(v->index)->built_for_len = 70000;
+    ray_index_payload(ray_vec_index(v))->built_for_len = 70000;
     ray_release(t); ray_release(v);
     PASS();
 }
@@ -2882,11 +2882,11 @@ static test_result_t test_order_sym_fast_path(void) {
     TEST_ASSERT_TRUE(q && !RAY_IS_ERR(q));
     ray_t* qc = ray_table_col(q, ray_sym_intern("id", 2));
     TEST_ASSERT_EQ_I(ray_index_kind(qc), RAY_IDX_PART);
-    int64_t keep = ray_index_payload(qc->index)->u.part.order_sym;
+    int64_t keep = ray_index_payload(ray_vec_index(qc))->u.part.order_sym;
     TEST_ASSERT_EQ_I(keep, ray_sym_intern("ts", 2));
-    ray_index_payload(qc->index)->u.part.order_sym = ray_sym_intern("no_such_col", 11);
+    ray_index_payload(ray_vec_index(qc))->u.part.order_sym = ray_sym_intern("no_such_col", 11);
     r = ixr_eval("(.db.splayed.set \"" IDX_TMP "/osn/\" Q {compress: true})"); if (r) ray_release(r);
-    ray_index_payload(qc->index)->u.part.order_sym = keep;
+    ray_index_payload(ray_vec_index(qc))->u.part.order_sym = keep;
     ray_release(q);
     /* os2 and osn are generation-2 files that record the PART */
     TEST_ASSERT_EQ_I(ixr_i64("(at (.idx.info (.db.splayed.get \"" IDX_TMP "/os2/\") 'id) 'gen)"), 2);
