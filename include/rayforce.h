@@ -243,7 +243,7 @@ typedef union ray_t {
         /* Vectors and tables: a refcounted RAY_SIDECAR, or NULL for none.
          * Header copies share it (one retain); it is never changed while
          * shared.  Read the index through ray_vec_index. */
-        union ray_t* side;
+        union { union ray_t* side; uint64_t _side_word; };   /* 8 bytes on 32-bit targets too */
         int8_t   type;       /* negative=atom, positive=vector, 0=LIST */
         uint8_t  attrs;      /* attribute flags */
         uint8_t  enc;        /* physical encoding; 0 = plain */
@@ -289,6 +289,11 @@ typedef union ray_t {
 _Static_assert(sizeof(ray_t) == RAY_HDR_SIZE, "ray_t header must be 64 bytes");
 /* store/encfmt.h reads the enc byte of a file header as byte 50. */
 _Static_assert(offsetof(ray_t, enc) == 50, "ray_t enc must sit at header byte 50");
+/* The layout is the same on 32-bit targets: every pointer field shares an
+ * 8-byte union slot, so no offset depends on the pointer size. */
+_Static_assert(offsetof(ray_t, side) == 40 && offsetof(ray_t, type) == 48 &&
+               offsetof(ray_t, rc) == 52 && offsetof(ray_t, len) == 56,
+               "ray_t field offsets are fixed");
 
 /* Global null singleton — always valid, retain/release are no-ops (ARENA flag) */
 extern ray_t __ray_null;
