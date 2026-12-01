@@ -169,6 +169,19 @@ struct ray_pool {
      * 2 taken for heap maintenance by another thread). */
     void*              owner_heap;
     _Atomic(int)       owner_state;
+    /* A window of the shared set as its scheduler sees it (pool.c, "Core
+     * sharing").  ws_nw: workers of the set serving the window (assigned
+     * and not yet gone; its dispatcher is not counted), changed under the
+     * scheduler's lock, read anywhere.  ws_work: the open round may still
+     * have unclaimed tickets (cleared by a participant that found none).
+     * The rest is the lock's: the round is open, the participants it can
+     * use (min(tasks, W)), rounds opened so far, the next open window. */
+    _Atomic(uint32_t)  ws_nw;
+    _Atomic(bool)      ws_work;
+    bool               ws_open;
+    uint32_t           ws_cap;
+    uint64_t           ws_round;
+    struct ray_pool*   ws_link;
 };
 
 /* Total workers = n_workers + 1 (main thread is worker 0) */
@@ -342,10 +355,15 @@ void ray_pool_each_worker_heap(void (*fn)(struct ray_heap* h, void* ctx), void* 
  *
  * Core tokens: the windows share `cores` tokens.  A thread evaluating a
  * request holds one for its own core (hold/unhold, which may take the count
- * below zero); each window takes up to min(tasks, W) - 1 more from what is
- * free and assigns that many idle workers, and each worker gives its token
- * back as its window lets it go.  One request alone thus has every core at
- * every stage.  The worker-heap walks (ray_pool_each_worker_heap, the
+ * below zero), and each busy worker holds one: workers never outnumber the
+ * cores the requests leave.  Sharing is work-conserving and fair (pool.c,
+ * "Core sharing"): a request's share is cores / requests running, its own
+ * thread included; a free token goes to the open window with the fewest
+ * participants that still has work; a worker whose window runs dry moves
+ * to such a window instead of sleeping; and while a window is below its
+ * share, a worker of a window above its share leaves it at its next task
+ * boundary and joins the one below.  One request alone thus has every core
+ * at every stage.  The worker-heap walks (ray_pool_each_worker_heap, the
  * reclaim after a window) visit only idle workers, each taken while it is
  * worked on. */
 ray_err_t   ray_pool_shared_start(uint32_t cores);
@@ -376,5 +394,8 @@ void        ray_pool_dispatcher_idle(ray_pool_t* pool);
 bool        ray_pool_any_req_cancel(void);
 bool        ray_pool_req_cancelled_here(void);
 bool        ray_pool_req_cancelled(ray_pool_t* pool);
+/* Workers that left a running window above its share for one below it
+ * (core sharing), since the process started: (.sys.mem) 'workers-moved. */
+uint64_t    ray_pool_shared_moves(void);
 
 #endif /* RAY_POOL_H */

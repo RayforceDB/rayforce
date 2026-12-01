@@ -5512,6 +5512,61 @@ static test_result_t test_ipc_par_admission(void) {
     PASS();
 }
 
+/* The cores are shared between running requests by share, not by who
+ * started a step first.  A runs a parallel select (a sum of sin/cos over a
+ * 2M-row table) back to back until released, so its steps hold the workers
+ * nearly all the time; B's requests start steps beside it.  With 4 cores and two requests
+ * a share is 2: a step of B's that opens while A's step holds A's thread
+ * and 3 workers is below its share, and a worker of A's leaves A between
+ * two of A's tasks and joins it ((.sys.mem) 'workers-moved).  A server
+ * that hands a step only the cores free when it starts left B's step on
+ * its own thread, and nothing ever moved.  Every B answer is checked, and
+ * A ends normally once released. */
+static test_result_t test_ipc_par_fair_share(void) {
+    const char* dir = "/tmp/ipc_par_fair";
+    uint16_t port = par_server(dir);
+    if (!port) serve_stop(dir);
+    TEST_ASSERT(port, "server started");
+    ray_sock_t a = wire_connect(port), b = wire_connect(port), c = wire_connect(port);
+    char code[32];
+    int64_t v = 0;
+    bool set_ok = strcmp(par_ask(c, "(do (set fsGo 0) (set fsA 0) (set fsT (table [v] (list (as 'F64 (til 2000000))))) 0)",
+                                 10000, code, sizeof code, &v), "value") == 0;
+    int64_t moved0 = -1;
+    par_ask(c, "(at (.sys.mem) 'workers-moved)", 5000, code, sizeof code, &moved0);
+    bool sent = par_send(a, "(do (set fsA 1) (let i 0)"
+                            " (while (== fsGo 0) (let i (+ i (count (select {s: (sum (sin (cos (sin (cos v))))) from: fsT})))))"
+                            " 1)") == 0;
+    bool running = par_wait_eq(c, "fsA", 1, 10000);
+    int64_t moved = moved0, t_end = ray_time_now_ms() + 30000;
+    int asked = 0, right = 0;
+    while (running && moved == moved0 && ray_time_now_ms() < t_end) {
+        int64_t n = -1;
+        if (strcmp(par_ask(b, "(at (at (select {s: (sum (cos v)) c: (count v) from: fsT}) 'c) 0)",
+                           10000, code, sizeof code, &n), "value") == 0 &&
+            n == 2000000)
+            right++;
+        asked++;
+        par_ask(c, "(at (.sys.mem) 'workers-moved)", 5000, code, sizeof code, &moved);
+    }
+    bool a_pending = par_no_reply(a);
+    par_ask(c, "(set fsGo 1)", 5000, code, sizeof code, &v);
+    char ca[32];
+    int64_t va = 0;
+    wire_reply_code(a, 30000, ca, sizeof ca, &va);
+    ray_sock_close(a); ray_sock_close(b); ray_sock_close(c);
+    serve_stop(dir);
+    TEST_ASSERT(set_ok && sent && running, "the table set, A sent and running");
+    TEST_ASSERT_FMT(moved0 == 0 && moved > moved0,
+                    "a worker of A's step moved to a step of B's below its share: workers-moved %lld -> %lld "
+                    "over %d of B's requests", (long long)moved0, (long long)moved, asked);
+    TEST_ASSERT(a_pending, "A still ran then");
+    TEST_ASSERT_FMT(right == asked, "%d of B's %d answers right", right, asked);
+    TEST_ASSERT_FMT(strcmp(ca, "value") == 0 && va == 1, "A ends normally once released: %s %lld",
+                    ca, (long long)va);
+    PASS();
+}
+
 /* Many short requests from several connections at once: every one is
  * answered.  The executors hand their replies to the loop thread through
  * a wakeup; one lost there leaves a client waiting for good (bounded here). */
@@ -6125,6 +6180,7 @@ const test_entry_t ipc_entries[] = {
     { "ipc/par/close_cancels",            test_ipc_par_close_cancels,            ipc_setup, ipc_teardown },
     { "ipc/par/many_short",               test_ipc_par_many_short,               ipc_setup, ipc_teardown },
     { "ipc/par/admission",                test_ipc_par_admission,                ipc_setup, ipc_teardown },
+    { "ipc/par/fair_share",               test_ipc_par_fair_share,               ipc_setup, ipc_teardown },
 #endif
     { "ipc/sigurg_keeps_errno",         test_ipc_sigurg_keeps_errno,             ipc_setup, ipc_teardown },
     { "ipc/cancel_outer_byte_at_nested_start", test_ipc_cancel_outer_byte_at_nested_start, ipc_setup, ipc_teardown },

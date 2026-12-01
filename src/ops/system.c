@@ -1514,6 +1514,9 @@ ray_t* ray_memstat_fn(ray_t** args, int64_t n) {
         /* the parallel read server (-r): requests not started because the
          * footprint is at the watermark while others run */
         { "requests-waiting", 16, (int64_t)ray_ipc_par_waiting() },
+        /* and the workers that left a running request's parallel step,
+         * above its share of the cores, for one below its share */
+        { "workers-moved",   13, (int64_t)ray_pool_shared_moves() },
         /* the heap's mappings locked against swap-out (bytes mapped, not
          * resident), the kernel's refusals, and the bytes left unlocked */
         { "locked-bytes",    12, ray_heap_locked_bytes()       },

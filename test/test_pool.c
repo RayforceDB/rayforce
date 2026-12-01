@@ -2728,10 +2728,13 @@ static void tok_thread(void* raw) {
         for (int r = 0; r < t->rounds; r++) ray_pool_dispatch_n(&win, tok_task, t->ctx, 64);
         atomic_fetch_sub(&t->ctx->holding, 1);
         ray_pool_tokens_unhold();
-        ray_pool_bind(NULL);
     }
-    /* freed once the set is stopped: a worker may still be leaving it */
     t->ok = t->ok && ray_pool_total_workers(&win) == ray_pool_size();
+    if (t->ok) {
+        ray_pool_bind(NULL);
+        /* waits out the workers still leaving it */
+        ray_pool_free(&win);
+    }
     ray_heap_abandon();
 }
 
@@ -2801,6 +2804,198 @@ static test_result_t test_pool_tokens_shared(void) {
     PASS();
 }
 
+/* --------------------------------------------------------------------------
+ * Core sharing between running windows: work-conserving and fair.  A
+ * request's share is T / requests running (its own thread one of them).
+ * Window A starts alone and takes every core; then request B starts and
+ * opens a window while A's workers hold every core: B reaches its share
+ * (T / 2) while A still runs, by workers that leave A between two of A's
+ * tasks; once B's window ends its workers go back to A (A still running,
+ * above its share now: nothing else wants them), and once B's request ends
+ * A has every core again.
+ *
+ * A's tasks wait until the test bumps an epoch (or opens the gate), so a
+ * task boundary happens only when the test makes one: each bump ends the
+ * tasks running and lets at most T new ones start, so A's 1024 tasks last
+ * as long as the test needs: after a bump the test waits until the tasks
+ * it ended have all returned and every worker serving a window (ws_nw) is
+ * in a task of it again, before it looks or bumps again.  B's tasks wait
+ * for B's gate.  A window's participants are counted as its tasks running
+ * at once: each participant is in a task that waits, so the count settles
+ * on them.  Every wait is on those counts, bounded so a wrong scheduler
+ * fails instead of hanging.
+ * -------------------------------------------------------------------------- */
+typedef struct {
+    _Atomic(int)      gate;      /* open: every task returns at once */
+    _Atomic(uint64_t) epoch;     /* bumped: the tasks running return */
+    _Atomic(int64_t)  started;
+    _Atomic(int64_t)  calls;
+    _Atomic(int)      running;   /* tasks running now: the participants */
+    _Atomic(int)      live[2];   /* running, by the parity of the epoch they began in */
+} fair_ctx_t;
+
+static void fair_task(void* raw, uint32_t wid, int64_t start, int64_t end) {
+    (void)wid; (void)start; (void)end;
+    fair_ctx_t* c = (fair_ctx_t*)raw;
+    uint64_t e0 = atomic_load(&c->epoch);
+    atomic_fetch_add(&c->live[e0 & 1], 1);
+    atomic_fetch_add(&c->running, 1);
+    atomic_fetch_add(&c->started, 1);
+    while (!atomic_load(&c->gate) && atomic_load(&c->epoch) == e0) sched_yield();
+    atomic_fetch_add(&c->calls, 1);
+    atomic_fetch_sub(&c->running, 1);
+    atomic_fetch_sub(&c->live[e0 & 1], 1);
+}
+
+typedef struct {
+    fair_ctx_t             c;
+    _Atomic(ray_pool_t*)   win;
+    _Atomic(int)           go;       /* 1 dispatch, 2 end the request, 3 free the window */
+    _Atomic(int)           at;       /* 1 holding, 2 dispatched, 3 request ended */
+    bool                   ok;
+} fair_thr_t;
+
+static void fair_wait_go(fair_thr_t* t, int step) {
+    while (atomic_load(&t->go) < step) sched_yield();
+}
+
+static void fair_thread(void* raw) {
+    fair_thr_t* t = (fair_thr_t*)raw;
+    ray_heap_init();
+    ray_pool_t win;
+    t->ok = ray_pool_create_virtual(&win) == RAY_OK;
+    if (t->ok) {
+        ray_pool_bind(&win);
+        ray_pool_tokens_hold();
+        atomic_store(&t->win, &win);
+        atomic_store(&t->at, 1);
+        fair_wait_go(t, 1);
+        ray_pool_dispatch_n(&win, fair_task, &t->c, 1024);
+        atomic_store(&t->at, 2);
+        fair_wait_go(t, 2);
+        ray_pool_tokens_unhold();
+        atomic_store(&t->at, 3);
+    }
+    fair_wait_go(t, 3);
+    if (t->ok) {
+        ray_pool_bind(NULL);
+        ray_pool_free(&win);
+    }
+    ray_heap_abandon();
+}
+
+/* Every worker serving `t`'s window is in a task of it, as its thread is. */
+static bool fair_settled(fair_thr_t* t) {
+    ray_pool_t* w = atomic_load(&t->win);
+    return atomic_load(&t->c.running) == 1 + (int)atomic_load(&w->ws_nw);
+}
+
+/* Until `t` has `n` participants (tasks running at once); with `bump`, one
+ * task boundary of A's (`a`) at a time while waiting: the tasks running
+ * return, and once they all have and both windows have settled (every
+ * worker that left one is in a task of the other, or idle), `t` is looked
+ * at again. */
+static bool fair_until(fair_thr_t* t, int n, fair_thr_t* a, bool bump) {
+    int64_t t_end = ray_profile_now_ns() + (int64_t)10e9;
+    for (;;) {
+        if (atomic_load(&t->c.running) == n) return true;
+        if (ray_profile_now_ns() > t_end) return false;
+        if (!bump) { sched_yield(); continue; }
+        uint64_t e = atomic_fetch_add(&a->c.epoch, 1);
+        while (atomic_load(&a->c.live[e & 1]) && ray_profile_now_ns() < t_end) sched_yield();
+        while (!(fair_settled(a) && fair_settled(t)) && ray_profile_now_ns() < t_end) sched_yield();
+    }
+}
+
+/* Until a task of `t`'s has started: its window is open. */
+static bool fair_open(fair_thr_t* t) {
+    int64_t t_end = ray_profile_now_ns() + (int64_t)10e9;
+    while (atomic_load(&t->c.started) == 0 && ray_profile_now_ns() < t_end) sched_yield();
+    return atomic_load(&t->c.started) > 0;
+}
+
+static bool fair_at(fair_thr_t* t, int step) {
+    int64_t t_end = ray_profile_now_ns() + (int64_t)10e9;
+    while (atomic_load(&t->at) < step && ray_profile_now_ns() < t_end) sched_yield();
+    return atomic_load(&t->at) >= step;
+}
+
+static test_result_t test_pool_tokens_fair(void) {
+    ray_heap_init();
+    const int32_t T = 6;
+    TEST_ASSERT_EQ_I(ray_pool_shared_start((uint32_t)T), RAY_OK);
+    fair_thr_t a, b;
+    memset(&a, 0, sizeof a);
+    memset(&b, 0, sizeof b);
+    ray_thread_t ta, tb;
+    ray_thread_create(&ta, fair_thread, &a);
+
+    /* A alone: its thread and every worker (T - 1). */
+    bool a_held = fair_at(&a, 1);
+    atomic_store(&a.go, 1);
+    bool alone = fair_until(&a, T, &a, false);
+
+    /* B starts while A's workers hold every core, and opens a window:
+     * B reaches its share, T / 2 (its thread and T / 2 - 1 workers), at
+     * A's task boundaries, and A is left with its own, A still running. */
+    ray_thread_create(&tb, fair_thread, &b);
+    bool b_held = fair_at(&b, 1);
+    atomic_store(&b.go, 1);
+    /* A's boundaries only once B's window is open: each costs A tasks. */
+    bool shared = fair_open(&b) && fair_until(&b, T / 2, &a, true);
+    int sh_ar = atomic_load(&a.c.running), sh_br = atomic_load(&b.c.running);
+    int64_t sh_as = atomic_load(&a.c.started), sh_bs = atomic_load(&b.c.started);
+    int sh_at = atomic_load(&a.at);
+    uint32_t sh_anw = atomic_load(&atomic_load(&a.win)->ws_nw), sh_bnw = atomic_load(&atomic_load(&b.win)->ws_nw);
+    int32_t sh_free = ray_pool_tokens_free();
+    bool a_share = fair_until(&a, T / 2, &a, false);
+    bool a_running = atomic_load(&a.at) == 1;
+    int32_t free_shared = ray_pool_tokens_free();
+
+    /* B's window ends (B's request still running): its workers go back to
+     * A, the one window with work, though above its share. */
+    atomic_store(&b.c.gate, 1);
+    bool b_done = fair_at(&b, 2);
+    bool back = fair_until(&a, T - 1, &a, false);
+    bool a_running2 = atomic_load(&a.at) == 1;
+
+    /* B's request ends: its core goes to A too. */
+    atomic_store(&b.go, 2);
+    bool b_ended = fair_at(&b, 3);
+    bool all = fair_until(&a, T, &a, false);
+    bool a_running3 = atomic_load(&a.at) == 1;
+
+    atomic_store(&a.c.gate, 1);
+    bool a_done = fair_at(&a, 2);
+    atomic_store(&a.go, 3);
+    atomic_store(&b.go, 3);
+    ray_thread_join(ta);
+    ray_thread_join(tb);
+    bool tokens_back = tok_all_back(T);
+    ray_pool_shared_stop();
+    ray_heap_destroy();
+
+    TEST_ASSERT(a.ok && b.ok && a_held && b_held, "both dispatchers had a window and held a core");
+    TEST_ASSERT(alone, "a window alone serves every worker of the set");
+    TEST_ASSERT_FMT(shared, "a window opened beside one holding every core reached its share "
+                    "(T / 2) while that one still ran: running A %d B %d, started A %lld B %lld, "
+                    "A at %d, serving A %u B %u, free %d", sh_ar, sh_br, (long long)sh_as,
+                    (long long)sh_bs, sh_at, sh_anw, sh_bnw, sh_free);
+    TEST_ASSERT(a_share, "the window that held every core was left with its share (T / 2)");
+    TEST_ASSERT(a_running, "B reached its share while A's window still ran");
+    TEST_ASSERT_EQ_I(free_shared, 0);
+    TEST_ASSERT(b_done, "B's window drained once its gate opened");
+    TEST_ASSERT(back, "B's workers went back to A once B's window ended (T - 2)");
+    TEST_ASSERT(a_running2, "A still ran when B's workers came back");
+    TEST_ASSERT(b_ended && all, "A had every core once B's request ended");
+    TEST_ASSERT(a_running3, "A still ran then");
+    TEST_ASSERT(a_done, "A's window drained once its gate opened");
+    TEST_ASSERT_EQ_I(atomic_load(&a.c.calls), 1024);
+    TEST_ASSERT_EQ_I(atomic_load(&b.c.calls), 1024);
+    TEST_ASSERT(tokens_back, "every token back after both requests");
+    PASS();
+}
+
 const test_entry_t pool_entries[] = {
 #if defined(__linux__) || defined(__APPLE__)
     { "pool/auto_all_logical_cpus", test_auto_all_logical_cpus, NULL, NULL },
@@ -2821,6 +3016,7 @@ const test_entry_t pool_entries[] = {
     { "pool/dispatch_n_small",      test_dispatch_n_small,      NULL, NULL },
     { "pool/dispatch_narrow",       test_dispatch_narrower_than_pool, NULL, NULL },
     { "pool/tokens_shared",         test_pool_tokens_shared,    NULL, NULL },
+    { "pool/tokens_fair",           test_pool_tokens_fair,      NULL, NULL },
     { "pool/dispatch_n_ring_grow",  test_dispatch_n_ring_growth, NULL, NULL },
     { "pool/dispatch_ring_grow",    test_dispatch_ring_growth,  NULL, NULL },
     { "pool/dispatch_n_cancelled",  test_dispatch_n_cancelled,  NULL, NULL },

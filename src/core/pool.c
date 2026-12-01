@@ -393,12 +393,40 @@ static inline void pool_scan_ticket(ray_pool_t* pool, uint32_t tk, uint32_t unti
                     (int64_t)(uint32_t)(until - base) * pool->scan_grain, 0);
 }
 
-static void pool_run_steal(ray_pool_t* pool, uint32_t w, bool prog) {
+/* Core sharing (the shared worker set, see "Core sharing" below).  `rebal`
+ * is set while an open window is below its share or the busy threads
+ * outnumber the cores; `share` is cores / requests running.  A worker of a
+ * window above its share then asks, between two tickets, whether it is to
+ * leave (ws_preempt).  One relaxed load per ticket otherwise, and nothing
+ * on a pool of its own (`virt` clear). */
+static struct {
+    _Alignas(64) _Atomic(uint32_t) rebal;
+    _Atomic(uint32_t) share;
+} g_shr;
+
+static bool ws_preempt(ray_pool_t* pool, uint32_t w);
+
+static inline bool ws_leave_now(ray_pool_t* pool, uint32_t w) {
+    if (RAY_LIKELY(!pool->virt) || !w) return false;
+    if (RAY_LIKELY(!atomic_load_explicit(&g_shr.rebal, memory_order_relaxed))) return false;
+    return ws_preempt(pool, w);
+}
+
+/* True when worker w left the window for another (or for idle) at a ticket
+ * boundary; false once the window had nothing left for it.  A worker
+ * leaves only between two tickets of its own range: what is left of the
+ * range stays in its slot, where the window's other participants steal it
+ * as they do the range of a worker that was never woken.  A chunk run
+ * privately (cut while the window was being published) is run to its end
+ * first, as nobody else can see it. */
+static bool pool_run_steal(ray_pool_t* pool, uint32_t w, bool prog) {
     ray_pool_slot_t* s = &pool->slots[w];
     uint32_t ch0 = 0, ch1 = 0;    /* installed chunk [ch0, ch1), empty at entry */
     for (;;) {
         uint32_t tk;
-        while (pool_range_take(s, &tk)) {
+        for (;;) {
+            if (RAY_UNLIKELY(ws_leave_now(pool, w))) return true;
+            if (!pool_range_take(s, &tk)) break;
             if ((uint32_t)(tk - ch0) < (uint32_t)(ch1 - ch0)) s->stolen++; else s->own++;
             pool_scan_ticket(pool, tk, 0, s);
             pool_exec(pool, w, tk);
@@ -406,7 +434,7 @@ static void pool_run_steal(ray_pool_t* pool, uint32_t w, bool prog) {
         }
 
         uint32_t c0, c1;
-        if (!pool_steal(pool, w, &c0, &c1)) return;
+        if (!pool_steal(pool, w, &c0, &c1)) return false;
         s->steals++;
 
         /* Install the chunk as own range so others can halve it in turn —
@@ -461,6 +489,8 @@ static void pool_main_run_steal(ray_pool_t* pool, bool prog) {
     unsigned spin_count = 0;
     for (;;) {
         pool_run_steal(pool, 0, prog);
+        /* Nothing left unclaimed: no worker is to come for this round. */
+        if (pool->virt) atomic_store_explicit(&pool->ws_work, false, memory_order_relaxed);
         if (atomic_load_explicit(&pool->pending, memory_order_acquire) == 0) break;
         for (int i = 0; i < 16; i++) {
             RAY_CPU_RELAX();
@@ -505,30 +535,14 @@ static RAY_TLS bool t_pool_worker = false;
 static RAY_TLS ray_pool_t* t_pool = NULL;
 
 /* --------------------------------------------------------------------------
- * Core tokens (parallel read server, see pool.h)
+ * Core tokens (parallel read server, see pool.h; the scheduler that hands
+ * them out is "Core sharing" below)
  * -------------------------------------------------------------------------- */
 static _Atomic(bool)    g_tokens_on;
 static _Atomic(int32_t) g_tokens_free;
 
-void ray_pool_tokens_init(int32_t total) {
-    atomic_store(&g_tokens_free, total > 0 ? total : 0);
-    atomic_store(&g_tokens_on, total > 0);
-}
 bool    ray_pool_tokens_on(void)   { return atomic_load_explicit(&g_tokens_on, memory_order_relaxed); }
 int32_t ray_pool_tokens_free(void) { return atomic_load(&g_tokens_free); }
-void ray_pool_tokens_hold(void)   { if (ray_pool_tokens_on()) atomic_fetch_sub(&g_tokens_free, 1); }
-void ray_pool_tokens_unhold(void) { if (ray_pool_tokens_on()) atomic_fetch_add(&g_tokens_free, 1); }
-
-/* Up to `want` tokens from what is free (none when the count is at or below
- * zero: requests hold more cores than there are). */
-static uint32_t pool_tokens_take(uint32_t want) {
-    int32_t cur = atomic_load(&g_tokens_free);
-    for (;;) {
-        if (cur <= 0 || want == 0) return 0;
-        int32_t take = (int32_t)want < cur ? (int32_t)want : cur;
-        if (atomic_compare_exchange_weak(&g_tokens_free, &cur, cur - take)) return (uint32_t)take;
-    }
-}
 
 ray_pool_t* ray_pool_bind(ray_pool_t* pool) {
     ray_pool_t* prev = t_pool;
@@ -588,10 +602,13 @@ void ray_pool_windows_arm(bool on) {
 }
 
 /* Claim and execute tasks of the window until it is drained (the shared
- * cursor, RAY_POOL_STEAL=0). */
-static void pool_cursor_run(ray_pool_t* pool, uint32_t worker_id) {
+ * cursor, RAY_POOL_STEAL=0).  True when the worker left the window between
+ * two tasks (core sharing, see pool_run_steal), false once it was drained. */
+static bool pool_cursor_run(ray_pool_t* pool, uint32_t worker_id) {
     uint64_t idx;
-    while (pool_claim(pool, &idx)) {
+    for (;;) {
+        if (RAY_UNLIKELY(ws_leave_now(pool, worker_id))) return true;
+        if (!pool_claim(pool, &idx)) return false;
         /* Skip execution if query was cancelled */
         if (RAY_UNLIKELY(atomic_load_explicit(&pool->cancelled,
                                               memory_order_relaxed))) {
@@ -618,19 +635,62 @@ static void pool_cursor_run(ray_pool_t* pool, uint32_t worker_id) {
  * pool is only the window state -- ring, ranges, pending, cancel flag --
  * and its W = n + 1 slots, so worker ids (1..n, the dispatcher 0) index the
  * per-worker arrays of a window exactly as on a pool of its own.  A worker
- * serves one window at a time.  It is IDLE, BUSY (assigned to a window:
- * `win`, woken on its own semaphore) or MAINT (heap maintenance has taken
- * it, see ws_claim).  A window takes core tokens, assigns that many IDLE
- * workers (CAS IDLE -> BUSY), and each worker, once its window has
- * nothing left for it, drains its own foreign list, goes IDLE and gives
- * its token back.  The ranges of the workers a window did not get are
- * drained by its participants, as for any unsignalled worker.
+ * serves one window at a time.  It is IDLE, BUSY (serving a window: `win`,
+ * woken on its own semaphore) or MAINT (heap maintenance has taken it, see
+ * ws_claim).  A busy worker holds a core token.  The ranges of the workers
+ * a window does not have are drained by its participants, as for any
+ * unsignalled worker.
+ *
+ * Core sharing.  Which window a worker serves follows from counts alone,
+ * nothing timed:
+ *
+ *   share  S = max(1, cores / requests running): a request's fair part of
+ *          the machine, its own thread one of them.
+ *   parts  a window's participants: its dispatcher and the workers serving
+ *          it (1 + ws_nw).
+ *   wants  an open window whose round may have unclaimed tickets (ws_work)
+ *          and fewer parts than it can use (ws_cap = min(tasks, W)).
+ *   below  a window that wants, with fewer parts than min(S, ws_cap).
+ *
+ *   1. A free token goes to an IDLE worker for the window that wants with
+ *      the fewest parts (sch_fill): when a window opens, when a request
+ *      ends, when a worker goes IDLE and when maintenance gives one back.
+ *   2. A worker whose window has nothing left for it moves straight to the
+ *      window that wants with the fewest parts, its token with it; when
+ *      none wants, it goes IDLE and gives the token back (ws_after).
+ *   3. While some window is below its share, a worker of a window with
+ *      more than S parts leaves it between two tickets for the window most
+ *      below (ws_preempt).  Only a window above its share gives and only
+ *      one below it takes, so no worker goes back and forth between two.
+ *   4. While the busy threads outnumber the cores (a request started with
+ *      every token out: free < 0), a worker of a window above its share
+ *      goes IDLE at its next ticket and gives its token back.
+ *
+ * So no core idles while an open window has a ticket nobody claimed (1, 2),
+ * a window that opens while the others hold every worker reaches its share
+ * at the next ticket boundary of theirs (3), and one request alone has
+ * every core.  The decisions run under one lock, held for a walk of the
+ * open windows and at most one pass over the workers, never across a
+ * wakeup: a worker assigned under it is flagged (`kick`), and whoever
+ * flagged it signals it once the lock is released (ws_signal).
+ *
+ * A worker leaving a window between two tickets holds nothing of it: what
+ * is left of its range stays in its slot for the other participants to
+ * steal (pool_run_steal), t_pool is rebound to the window it joins (its
+ * cancel flags, its worker arrays under the same id), and its heap's
+ * foreign list is drained and its empty pools handed back as when it goes
+ * IDLE.  The tasks it runs next are the other request's, inside that
+ * request's evaluation (and reclamation section) as any of its tasks.  A
+ * window's descriptor is not freed while a worker may still be in it
+ * (ray_pool_free waits ws_nw out).
  * -------------------------------------------------------------------------- */
 enum { WS_IDLE = 0, WS_BUSY = 1, WS_MAINT = 2 };
 typedef struct {
     _Alignas(64) _Atomic(int) state;
     _Atomic(ray_pool_t*) win;
     _Atomic(void*)       heap;
+    _Atomic(bool)        kick;    /* assigned under the lock, not yet signalled */
+    uint64_t             round;   /* the round of `win` it joined (the lock's) */
     ray_sem_t            sem;
 } ws_worker_t;
 
@@ -646,6 +706,253 @@ static struct {
 
 static inline bool ws_on(void) { return atomic_load_explicit(&g_ws.on, memory_order_relaxed); }
 
+/* Rule 3 moves so far (ray_pool_shared_moves). */
+static _Atomic(uint64_t) g_ws_moves;
+uint64_t ray_pool_shared_moves(void) { return atomic_load_explicit(&g_ws_moves, memory_order_relaxed); }
+
+/* The scheduler: its lock and what only the lock's holder touches, but
+ * `want` (open windows that want a part more), which a worker going IDLE
+ * reads to know whether anything could use it. */
+static struct {
+    atomic_flag        lock;
+    ray_pool_t*        open;      /* open windows, linked by ws_link */
+    int32_t            total;     /* cores */
+    int32_t            held;      /* requests running */
+    _Atomic(uint32_t)  want;
+} g_sch = { .lock = ATOMIC_FLAG_INIT };
+
+static inline void sch_lock(void) {
+    while (atomic_flag_test_and_set_explicit(&g_sch.lock, memory_order_acquire)) RAY_CPU_RELAX();
+}
+static inline void sch_unlock(void) { atomic_flag_clear_explicit(&g_sch.lock, memory_order_release); }
+
+static inline uint32_t ws_parts(const ray_pool_t* p) {
+    return 1 + atomic_load_explicit(&p->ws_nw, memory_order_relaxed);
+}
+static inline uint32_t sch_share(void) { return atomic_load_explicit(&g_shr.share, memory_order_relaxed); }
+
+/* The parts a window can take: min(S, cap) for `below`, else cap. */
+static inline uint32_t ws_limit(const ray_pool_t* p, uint32_t S, bool below) {
+    return below && S < p->ws_cap ? S : p->ws_cap;
+}
+
+/* The open window that wants a part more with the fewest parts, among
+ * those below their share with `below`; NULL when none.  Under the lock. */
+static ray_pool_t* sch_pick(bool below) {
+    uint32_t S = sch_share();
+    ray_pool_t* best = NULL;
+    uint32_t bp = 0;
+    for (ray_pool_t* p = g_sch.open; p; p = p->ws_link) {
+        if (!atomic_load_explicit(&p->ws_work, memory_order_relaxed)) continue;
+        uint32_t parts = ws_parts(p);
+        if (parts >= ws_limit(p, S, below)) continue;
+        if (!best || parts < bp) { best = p; bp = parts; }
+    }
+    return best;
+}
+
+/* The share, the windows that want, and whether workers are to look at
+ * their window between tickets (rules 3, 4), from the counts as they are.
+ * Under the lock, after every change of them; stores only what changed:
+ * workers read `rebal` per ticket. */
+static void sch_update(void) {
+    int32_t r = g_sch.held > 0 ? g_sch.held : 1;
+    uint32_t S = (uint32_t)(g_sch.total / r);
+    if (S < 1) S = 1;
+    if (sch_share() != S) atomic_store(&g_shr.share, S);
+    uint32_t want = 0;
+    bool below = false;
+    for (ray_pool_t* p = g_sch.open; p; p = p->ws_link) {
+        if (!atomic_load_explicit(&p->ws_work, memory_order_relaxed)) continue;
+        uint32_t parts = ws_parts(p);
+        if (parts < ws_limit(p, S, false)) want++;
+        if (parts < ws_limit(p, S, true)) below = true;
+    }
+    if (atomic_load(&g_sch.want) != want) atomic_store(&g_sch.want, want);
+    uint32_t rebal = below || atomic_load(&g_tokens_free) < 0;
+    if (atomic_load_explicit(&g_shr.rebal, memory_order_relaxed) != rebal)
+        atomic_store(&g_shr.rebal, rebal);
+}
+
+/* Rule 1: free tokens to IDLE workers, each for the window that wants with
+ * the fewest parts at that moment.  Under the lock, the counts updated
+ * (sch_update) before: a worker that went IDLE meanwhile reads them in
+ * ws_kick, and one of the two sees the other (seq_cst both sides).  The
+ * workers are flagged, not signalled (ws_signal, after the lock); *any is
+ * set when one was.  Returns how many went to `mine`. */
+static uint32_t sch_fill(ray_pool_t* mine, bool* any) {
+    uint32_t got = 0, i = 0;
+    while (atomic_load(&g_tokens_free) > 0) {
+        ray_pool_t* p = sch_pick(false);
+        if (!p) break;
+        for (; i < g_ws.n; i++) {
+            int idle = WS_IDLE;
+            if (atomic_compare_exchange_strong(&g_ws.w[i].state, &idle, WS_BUSY)) break;
+        }
+        if (i == g_ws.n) break;
+        ws_worker_t* w = &g_ws.w[i++];
+        atomic_store_explicit(&w->win, p, memory_order_release);
+        w->round = p->ws_round;
+        atomic_fetch_add(&p->ws_nw, 1);
+        atomic_fetch_sub(&g_tokens_free, 1);
+        atomic_store_explicit(&w->kick, true, memory_order_release);
+        *any = true;
+        if (p == mine) got++;
+    }
+    return got;
+}
+
+/* Wake the workers flagged under the lock, by this thread or another: each
+ * flag is taken once, so each assignment is one signal. */
+static void ws_signal(void) {
+    for (uint32_t i = 0; i < g_ws.n; i++) {
+        ws_worker_t* w = &g_ws.w[i];
+        if (atomic_load_explicit(&w->kick, memory_order_relaxed) &&
+            atomic_exchange_explicit(&w->kick, false, memory_order_acq_rel))
+            ray_sem_signal(&w->sem);
+    }
+}
+
+/* A worker became IDLE (its windows let it go, or maintenance gave it
+ * back): a free token may be waiting for a window that found no IDLE worker
+ * a moment ago (rule 1).  The caller's IDLE store comes first. */
+static void ws_kick(void) {
+    if (atomic_load(&g_tokens_free) <= 0 || atomic_load(&g_sch.want) == 0) return;
+    bool any = false;
+    sch_lock();
+    sch_update();
+    sch_fill(NULL, &any);
+    sch_update();
+    sch_unlock();
+    if (any) ws_signal();
+}
+
+void ray_pool_tokens_init(int32_t total) {
+    sch_lock();
+    g_sch.total = total > 0 ? total : 0;
+    g_sch.held = 0;
+    atomic_store(&g_tokens_free, g_sch.total);
+    atomic_store(&g_tokens_on, total > 0);
+    sch_update();
+    sch_unlock();
+}
+
+/* A request starts: one core is its thread's, and the share shrinks. */
+void ray_pool_tokens_hold(void) {
+    if (!ray_pool_tokens_on()) return;
+    sch_lock();
+    g_sch.held++;
+    atomic_fetch_sub(&g_tokens_free, 1);
+    sch_update();
+    sch_unlock();
+}
+
+/* A request ends: its core goes to a window that wants (rule 1), and the
+ * share grows. */
+void ray_pool_tokens_unhold(void) {
+    if (!ray_pool_tokens_on()) return;
+    bool any = false;
+    sch_lock();
+    g_sch.held--;
+    atomic_fetch_add(&g_tokens_free, 1);
+    sch_update();
+    if (ws_on()) sch_fill(NULL, &any);
+    sch_update();
+    sch_unlock();
+    if (any) ws_signal();
+}
+
+/* The dispatcher of `pool` has published a round of n_tasks tickets: the
+ * window is open, and free tokens go out (rule 1, to this window first
+ * when it has the fewest parts).  Returns the workers it got. */
+static uint32_t ws_open(ray_pool_t* pool, uint32_t n_tasks) {
+    uint32_t W = ray_pool_total_workers(pool);
+    bool any = false;
+    sch_lock();
+    pool->ws_round++;
+    pool->ws_cap = n_tasks < W ? n_tasks : W;
+    atomic_store_explicit(&pool->ws_work, true, memory_order_relaxed);
+    if (!pool->ws_open) {
+        pool->ws_open = true;
+        pool->ws_link = g_sch.open;
+        g_sch.open = pool;
+    }
+    sch_update();
+    uint32_t got = sch_fill(pool, &any);
+    sch_update();
+    sch_unlock();
+    if (any) ws_signal();
+    return got;
+}
+
+/* The round has drained: the window takes no one any more.  Workers still
+ * in it find nothing and leave by rule 2. */
+static void ws_close(ray_pool_t* pool) {
+    sch_lock();
+    for (ray_pool_t** pp = &g_sch.open; *pp; pp = &(*pp)->ws_link)
+        if (*pp == pool) { *pp = pool->ws_link; break; }
+    pool->ws_link = NULL;
+    pool->ws_open = false;
+    atomic_store_explicit(&pool->ws_work, false, memory_order_relaxed);
+    sch_update();
+    sch_unlock();
+}
+
+/* Rule 2: worker `me` found nothing left in `from`.  Returns the window it
+ * moves to (`win`), or NULL: it is out of every window and its token is
+ * back (it goes IDLE next).  Its last touch of `from` is here, under the
+ * lock. */
+static ray_pool_t* ws_after(ws_worker_t* me, ray_pool_t* from) {
+    sch_lock();
+    atomic_fetch_sub(&from->ws_nw, 1);
+    /* Only the round it joined: a newer one it never looked at may have
+     * tickets nobody claimed. */
+    if (from->ws_round == me->round)
+        atomic_store_explicit(&from->ws_work, false, memory_order_relaxed);
+    sch_update();
+    ray_pool_t* to = atomic_load(&g_tokens_free) >= 0 ? sch_pick(false) : NULL;
+    if (to) {
+        atomic_fetch_add(&to->ws_nw, 1);
+        me->round = to->ws_round;
+    } else {
+        atomic_fetch_add(&g_tokens_free, 1);
+    }
+    atomic_store_explicit(&me->win, to, memory_order_relaxed);
+    sch_update();
+    sch_unlock();
+    return to;
+}
+
+/* Rules 3 and 4, between two tickets of worker w in `pool` while `rebal`
+ * is set: leave a window above its share for the window most below its
+ * own, or for IDLE while the busy threads outnumber the cores.  True when
+ * it left (`win` is where to, NULL for IDLE, the token then back); the
+ * caller touches nothing of `pool` after that. */
+static bool ws_preempt(ray_pool_t* pool, uint32_t w) {
+    if (ws_parts(pool) <= sch_share()) return false;
+    ws_worker_t* me = &g_ws.w[w - 1];
+    bool left = false;
+    sch_lock();
+    if (ws_parts(pool) > sch_share()) {
+        ray_pool_t* to = NULL;
+        if (atomic_load(&g_tokens_free) < 0 || (to = sch_pick(true)) != NULL) {
+            atomic_fetch_sub(&pool->ws_nw, 1);
+            if (to) {
+                atomic_fetch_add(&to->ws_nw, 1);
+                me->round = to->ws_round;
+                atomic_fetch_add_explicit(&g_ws_moves, 1, memory_order_relaxed);
+            } else {
+                atomic_fetch_add(&g_tokens_free, 1);
+            }
+            atomic_store_explicit(&me->win, to, memory_order_relaxed);
+            sch_update();
+            left = true;
+        }
+    }
+    sch_unlock();
+    return left;
+}
+
 /* Take an IDLE worker for heap maintenance (its heap is then this thread's
  * to work on: the worker touches nothing of it until it is assigned, and
  * no window can assign it meanwhile); ws_release gives it back. */
@@ -653,10 +960,13 @@ static inline ray_heap_t* ws_claim(uint32_t i) {
     int idle = WS_IDLE;
     if (!atomic_compare_exchange_strong(&g_ws.w[i].state, &idle, WS_MAINT)) return NULL;
     ray_heap_t* h = (ray_heap_t*)atomic_load_explicit(&g_ws.w[i].heap, memory_order_acquire);
-    if (!h) atomic_store(&g_ws.w[i].state, WS_IDLE);
+    if (!h) { atomic_store(&g_ws.w[i].state, WS_IDLE); ws_kick(); }
     return h;
 }
-static inline void ws_release(uint32_t i) { atomic_store(&g_ws.w[i].state, WS_IDLE); }
+static inline void ws_release(uint32_t i) {
+    atomic_store(&g_ws.w[i].state, WS_IDLE);
+    ws_kick();
+}
 
 static void ws_worker_loop(void* arg) {
     uint32_t id = (uint32_t)(uintptr_t)arg;   /* 1-based */
@@ -671,36 +981,27 @@ static void ws_worker_loop(void* arg) {
         ray_sem_wait(&me->sem);
         if (atomic_load_explicit(&g_ws.shutdown, memory_order_acquire)) break;
         ray_pool_t* p = atomic_load_explicit(&me->win, memory_order_acquire);
-        t_pool = p;
-        /* What other threads freed to this heap since its last window. */
-        ray_heap_flush_foreign();
-        if (p->steal) pool_run_steal(p, id, false);
-        else pool_cursor_run(p, id);
-        t_pool = NULL;
-        ray_heap_flush_foreign();
-        /* Past the watermark: this heap's empty pools back, by the one
-         * thread that may touch it (the walks of others skip a busy one). */
-        ray_heap_give_back_own();
-        atomic_store_explicit(&me->state, WS_IDLE, memory_order_release);
-        atomic_fetch_add(&g_tokens_free, 1);
+        while (p) {
+            t_pool = p;
+            /* What other threads freed to this heap meanwhile. */
+            ray_heap_flush_foreign();
+            bool left = p->steal ? pool_run_steal(p, id, false) : pool_cursor_run(p, id);
+            t_pool = NULL;
+            ray_heap_flush_foreign();
+            /* Past the watermark: this heap's empty pools back, by the one
+             * thread that may touch it (the walks of others skip a busy
+             * one). */
+            ray_heap_give_back_own();
+            p = left ? atomic_load_explicit(&me->win, memory_order_relaxed) : ws_after(me, p);
+        }
+        /* Out of every window, its token back: IDLE, and a token that is
+         * free for a window that found no IDLE worker meanwhile comes here
+         * (seq_cst store, then the loads in ws_kick). */
+        atomic_store(&me->state, WS_IDLE);
+        ws_kick();
     }
     atomic_store_explicit(&me->heap, NULL, memory_order_release);
     ray_heap_abandon();
-}
-
-/* Wake up to `want` IDLE workers for `pool`'s window, published already;
- * the tokens taken for them were `want`, and those not used go back. */
-static uint32_t ws_assign(ray_pool_t* pool, uint32_t want) {
-    uint32_t sent = 0;
-    for (uint32_t i = 0; i < g_ws.n && sent < want; i++) {
-        int idle = WS_IDLE;
-        if (!atomic_compare_exchange_strong(&g_ws.w[i].state, &idle, WS_BUSY)) continue;
-        atomic_store_explicit(&g_ws.w[i].win, pool, memory_order_release);
-        ray_sem_signal(&g_ws.w[i].sem);
-        sent++;
-    }
-    if (sent < want) atomic_fetch_add(&g_tokens_free, (int32_t)(want - sent));
-    return sent;
 }
 
 static void worker_loop(void* arg) {
@@ -801,6 +1102,8 @@ static ray_err_t ray_pool_create_impl(ray_pool_t* pool, uint32_t n_workers,
     atomic_init(&pool->win_state, 0);
     atomic_init(&pool->req_cancel, 0);
     atomic_init(&pool->owner_state, 0);
+    atomic_init(&pool->ws_nw, 0);
+    atomic_init(&pool->ws_work, false);
 
     /* Claiming mode and tracing, read once here so one binary can be A/B'd:
      * RAY_POOL_STEAL=0 keeps the shared cursor, anything else (or unset)
@@ -961,6 +1264,17 @@ void ray_pool_free(ray_pool_t* pool) {
      * none of its own) */
     atomic_store_explicit(&pool->shutdown, 1, memory_order_release);
     uint32_t own = pool->virt ? 0 : pool->n_workers;
+    /* A window of the shared set: the workers still leaving it are done
+     * with it first.  Each one's last touch of it is in the critical
+     * section that takes it off ws_nw, so the count is read under the
+     * same lock: once it reads 0 nothing of the set touches the window. */
+    while (pool->virt && ws_on()) {
+        sch_lock();
+        uint32_t nw = atomic_load(&pool->ws_nw);
+        sch_unlock();
+        if (!nw) break;
+        sched_yield();
+    }
     for (uint32_t i = 0; i < own; i++) {
         ray_sem_signal(&pool->work_ready);
     }
@@ -1130,9 +1444,9 @@ static void pool_run_window(ray_pool_t* pool, uint64_t base, uint32_t n_tasks, b
      * signal count, so an unsignalled worker simply stays asleep. */
     uint32_t wake = n_tasks > 0 ? n_tasks - 1 : 0;
     if (wake > pool->n_workers) wake = pool->n_workers;
-    /* Shared cores: as many more as are free; the ranges of the workers not
-     * woken are drained by the stealers, as for any unsignalled worker. */
-    if (shared) wake = ws_assign(pool, pool_tokens_take(wake));
+    /* Shared cores: the window opens to the set, and takes free tokens as
+     * it has the fewest parts (core sharing); more come as others leave. */
+    if (shared) wake = ws_open(pool, n_tasks);
     pool->last_grant = wake;
     if (RAY_UNLIKELY(atomic_load_explicit(&g_pool_windows_armed, memory_order_relaxed)) && wake)
         atomic_fetch_add_explicit(&g_pool_windows, 1, memory_order_relaxed);
@@ -1149,6 +1463,7 @@ static void pool_run_window(ray_pool_t* pool, uint64_t base, uint32_t n_tasks, b
             pool_exec(pool, 0, (uint32_t)idx);
             if (prog) ray_progress_pump();
         }
+        if (shared) atomic_store_explicit(&pool->ws_work, false, memory_order_relaxed);
 
         /* Spin-wait for workers to finish remaining tasks.
          * No semaphore — avoids surplus-signal bug between consecutive dispatches. */
@@ -1158,6 +1473,10 @@ static void pool_run_window(ray_pool_t* pool, uint64_t base, uint32_t n_tasks, b
             if (++spin_count % 1024 == 0) { sched_yield(); if (prog) ray_progress_pump(); }
         }
     }
+
+    /* Drained: the window takes no worker any more (those still in it
+     * leave as they find nothing). */
+    if (shared) ws_close(pool);
 
     pool_scan_end(pool);
 
@@ -1634,6 +1953,8 @@ ray_err_t ray_pool_shared_start(uint32_t cores) {
             atomic_init(&g_ws.w[i].state, WS_IDLE);
             atomic_init(&g_ws.w[i].win, NULL);
             atomic_init(&g_ws.w[i].heap, NULL);
+            atomic_init(&g_ws.w[i].kick, false);
+            g_ws.w[i].round = 0;
             if (ray_sem_init(&g_ws.w[i].sem, 0) != RAY_OK) return RAY_ERR_OOM;
         }
         for (uint32_t i = 0; i < n; i++) {
@@ -1662,6 +1983,10 @@ void ray_pool_shared_stop(void) {
     atomic_store(&g_ws.shutdown, true);
     for (uint32_t i = 0; i < g_ws.n; i++) ray_sem_signal(&g_ws.w[i].sem);
     for (uint32_t i = 0; i < g_ws.n; i++) ray_thread_join(g_ws.threads[i]);
+    /* The workers are gone: a window's count of them means nothing now (one
+     * assigned as the set stopped may have left without its decrement),
+     * and ray_pool_free waits on that count only while the set is on. */
+    atomic_store(&g_ws.on, false);
     for (uint32_t i = 0; i < g_ws.n; i++) ray_sem_destroy(&g_ws.w[i].sem);
     ray_sem_destroy(&g_ws.started);
     ray_pool_free(&g_main_window);
@@ -1669,5 +1994,4 @@ void ray_pool_shared_stop(void) {
     if (g_ws.threads) ray_sys_free(g_ws.threads);
     g_ws.w_raw = NULL; g_ws.w = NULL; g_ws.threads = NULL; g_ws.n = 0;
     ray_pool_tokens_init(0);
-    atomic_store(&g_ws.on, false);
 }
