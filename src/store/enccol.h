@@ -300,6 +300,11 @@ void   ray_enccol_test_cache_drop_all(void);
  * (a request served from inside a statement's sync send) or a dispatch is in
  * flight, and without a watermark. */
 void   ray_enccol_cache_trim(void);
+/* With requests running at once (mem/qsbr.h): drop kept decodes no running
+ * request reads, least recently asked for first, until `need` bytes are
+ * gone or none is left to drop; nothing otherwise, nor under the
+ * conditions the trim does nothing under.  Returns the bytes dropped. */
+int64_t ray_enccol_cache_shed(int64_t need);
 /* Bytes of the whole-column decodes currently kept ((.sys.mem) 'decode-cache-bytes). */
 int64_t ray_enccol_cache_bytes(void);
 

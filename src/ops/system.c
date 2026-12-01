@@ -49,6 +49,7 @@
 #include "store/part.h"
 #include "store/journal.h"   /* ray_journal_in_replay -- (.time.sleep) */
 #include "core/ipc.h"
+#include "core/ipc_par.h"   /* ray_ipc_par_waiting */
 #include "core/mcast.h"
 #include "core/poll.h"
 #include "core/timer.h"
@@ -1510,6 +1511,9 @@ ray_t* ray_memstat_fn(ray_t** args, int64_t n) {
          * to the next (ray_enccol_cache_trim keeps them within a quarter of
          * the watermark), pools and parted segments included */
         { "decode-cache-bytes", 18, ray_enccol_cache_bytes()   },
+        /* the parallel read server (-r): requests not started because the
+         * footprint is at the watermark while others run */
+        { "requests-waiting", 16, (int64_t)ray_ipc_par_waiting() },
         /* the heap's mappings locked against swap-out (bytes mapped, not
          * resident), the kernel's refusals, and the bytes left unlocked */
         { "locked-bytes",    12, ray_heap_locked_bytes()       },

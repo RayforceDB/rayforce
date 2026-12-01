@@ -145,6 +145,11 @@ static bool dec_drop_ok(void* raw) {
     return atomic_load(&c->e->dec_used) < c->min;
 }
 
+static void dec_release(ray_t* d) {
+    ray_idx_lazy_forget(d);                  /* a lazy hash goes with its object */
+    ray_release(d);
+}
+
 static void dec_trim_shared(int64_t cap) {
     dec_lock();
     int64_t total = dec_total_locked();
@@ -166,8 +171,16 @@ static void dec_trim_shared(int64_t cap) {
         ray_t* d = ray_enc_once_take_if(&v->once, &v->decoded, dec_drop_ok, &ctx);
         if (!d) continue;
         dec_unlink(v);
-        ray_idx_lazy_forget(d);
-        ray_release(d);
+        /* A request also reads a decode through a pointer it peeked (a
+         * column source's published decode, ray_col_src_ready and the range
+         * reads): the peek stamps before it looks at the once, the take
+         * reset the once before this look at the stamp (both in the one
+         * seq_cst order).  So a peek that found the decode still published
+         * has a stamp this load sees, and that decode is released only once
+         * every request running now has ended; otherwise nobody holds it. */
+        atomic_thread_fence(memory_order_seq_cst);
+        if (atomic_load(&v->dec_used) >= min) ray_qsbr_retire_fn(d, dec_release);
+        else dec_release(d);
         total = dec_total_locked();
     }
     dec_unlock();
@@ -206,6 +219,13 @@ void ray_enccol_cache_trim(void) {
     }
     dec_unlock();
     (void)stmt;
+}
+
+int64_t ray_enccol_cache_shed(int64_t need) {
+    if (need <= 0 || !ray_qsbr_on() || ray_eval_depth() > 0 || ray_par_active()) return 0;
+    int64_t total = ray_enccol_cache_bytes();
+    dec_trim_shared(total > need ? total - need : 0);
+    return total - ray_enccol_cache_bytes();
 }
 
 void ray_enccol_test_cache_drop_all(void) {
@@ -2972,6 +2992,16 @@ bool ray_enccol_may_have_index(ray_t* encv) {
 ray_t* ray_enccol_decoded_peek(ray_t* encv) {
     ray_enccol_t* e = ray_enccol_of(encv);
     if (!e) return NULL;
+    /* With requests running at once a peek hands the decode out as a
+     * materialize does: stamped first, so the cache trim neither drops nor
+     * releases what a running request reads (dec_trim_shared).  Stored only
+     * when it rises (once an epoch): the read is per range. */
+    if (ray_qsbr_on()) {
+        uint64_t now = ray_qsbr_now();
+        if (atomic_load(&e->dec_used) < now) atomic_store(&e->dec_used, now);
+        if (atomic_load(&e->once.state) != RAY_ENC_ONCE_DONE) return NULL;
+        return __atomic_load_n(&e->decoded, __ATOMIC_ACQUIRE);
+    }
     if (atomic_load_explicit(&e->once.state, memory_order_acquire) != RAY_ENC_ONCE_DONE) return NULL;
     return __atomic_load_n(&e->decoded, __ATOMIC_ACQUIRE);
 }

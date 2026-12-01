@@ -56,6 +56,9 @@ void      ray_ipc_par_stop(void);
 bool      ray_ipc_par_on(void);
 /* The executor count and core tokens of the running mode (0 when off). */
 int       ray_ipc_par_executors(void);
+/* Requests held back because memory is at the watermark (see the
+ * admission in ipc_par.c): (.sys.mem) 'requests-waiting.  0 when off. */
+int       ray_ipc_par_waiting(void);
 
 /* What an executor needs of the connection a request came on, copied when
  * the frame is read: the executor never touches the selector. */

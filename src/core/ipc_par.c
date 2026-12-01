@@ -75,7 +75,7 @@ struct ray_ipc_par_conn {
 
 /* An executor: its thread, its pool and VM, and what it runs now, read by
  * the cancel paths (SIGURG, a closed connection). */
-typedef struct {
+typedef struct par_exec_s {
     ray_thread_t tid;
     int          idx;
     int          qslot;
@@ -84,6 +84,7 @@ typedef struct {
     ray_pool_t   pool;
     _Atomic(int) fd;                          /* socket of the running request, -1 */
     _Atomic(ray_ipc_par_conn_t*) conn;        /* its connection, NULL */
+    ray_sem_t    wsem;                        /* admission: a request ended, or it is first */
 } par_exec_t;
 
 static struct {
@@ -107,7 +108,14 @@ static struct {
     ray_poll_t*    poll;
     int64_t        wake_id;
     int            loop_qslot;       /* the event-loop thread's reclamation slot */
-} P = { .qlock = ATOMIC_FLAG_INIT, .dlock = ATOMIC_FLAG_INIT, .wake_rd = -1, .wake_wr = -1 };
+
+    atomic_flag    alock;            /* admission */
+    int            running;          /* requests started and not yet ended */
+    struct par_exec_s** q;           /* [k]: executors holding a request back, oldest first */
+    int            qh, qn;
+    _Atomic(int)   waiting;          /* qn, for (.sys.mem) */
+} P = { .qlock = ATOMIC_FLAG_INIT, .dlock = ATOMIC_FLAG_INIT, .alock = ATOMIC_FLAG_INIT,
+        .wake_rd = -1, .wake_wr = -1 };
 
 /* Cancellers (SIGURG, a closed connection) between their read of an
  * executor's running request and their cancel of it: an executor ending a
@@ -120,6 +128,7 @@ static void unlock_(atomic_flag* f) { atomic_flag_clear_explicit(f, memory_order
 
 bool ray_ipc_par_on(void) { return atomic_load_explicit(&P.on, memory_order_relaxed); }
 int  ray_ipc_par_executors(void) { return ray_ipc_par_on() ? P.k : 0; }
+int  ray_ipc_par_waiting(void)   { return ray_ipc_par_on() ? atomic_load(&P.waiting) : 0; }
 
 /* ===== Cancel ===== */
 
@@ -179,10 +188,75 @@ static void job_free(par_job_t* j) {
     ray_free_raw(j);
 }
 
+/* ===== Admission =====
+ *
+ * Requests share one anonymous watermark (-m).  One that grows past it
+ * spills, as alone; but several started while the footprint is already
+ * past it each spill what the others hold, and all of them crawl.  So a
+ * request is not started while the footprint is at the watermark (the next
+ * pool would go to a spill file: ray_heap_anon_full) and another request
+ * runs: first what is free goes back (the decodes no
+ * running request reads, the empty pools of every heap that can be taken
+ * for it), and if that is not enough the executor waits until a request
+ * ends, and looks again.  It only decides when a request starts: a running
+ * one is never stopped or changed, and a request alone always starts, so
+ * one larger than memory runs and spills as before.  A connection's next
+ * request is queued only once its last one has ended, so the order of a
+ * connection's requests stands. */
+static bool adm_room(void) {                  /* under alock */
+    return P.running == 0 || !ray_heap_anon_full();
+}
+
+static void adm_begin(par_exec_t* x) {
+    lock_(&P.alock);
+    if (P.qn == 0 && adm_room()) {
+        P.running++;
+        unlock_(&P.alock);
+        return;
+    }
+    /* In the order they came: one held back is not overtaken. */
+    P.q[(P.qh + P.qn++) % P.k] = x;
+    atomic_store(&P.waiting, P.qn);
+    unlock_(&P.alock);
+    for (bool gave = false;;) {
+        lock_(&P.alock);
+        bool head = P.q[P.qh] == x;
+        if (head && adm_room()) {
+            P.qh = (P.qh + 1) % P.k;
+            P.qn--;
+            atomic_store(&P.waiting, P.qn);
+            P.running++;
+            if (P.qn) ray_sem_signal(&P.q[P.qh]->wsem);   /* the next may fit too */
+            unlock_(&P.alock);
+            return;
+        }
+        unlock_(&P.alock);
+        if (head && !gave) {
+            /* What is free first: the decodes no running request reads,
+             * then the empty pools (the decodes' blocks among them). */
+            ray_enccol_cache_shed(ray_heap_anon_committed() + (int64_t)BSIZEOF(RAY_HEAP_POOL_ORDER)
+                                  - ray_heap_anon_watermark());
+            ray_heap_give_back();
+            gave = true;
+            continue;
+        }
+        gave = false;
+        ray_sem_wait(&x->wsem);   /* a request ended, or this one became the first */
+    }
+}
+
+static void adm_end(void) {
+    lock_(&P.alock);
+    P.running--;
+    if (P.qn) ray_sem_signal(&P.q[P.qh]->wsem);
+    unlock_(&P.alock);
+}
+
 /* ===== Executors ===== */
 
 static void exec_run(par_exec_t* x, par_job_t* j) {
     ray_ipc_par_conn_t* c = j->conn;
+    adm_begin(x);
     ray_qsbr_begin(x->qslot);
     ray_pool_tokens_hold();
     /* Published before the look at the socket: a byte that comes after the
@@ -209,6 +283,9 @@ static void exec_run(par_exec_t* x, par_job_t* j) {
     ray_enccol_cache_trim();
     ray_qsbr_reclaim();
     ray_heap_relieve();
+    ray_heap_give_back_own();
+    /* Its memory is back where it can be had: the waiters look again. */
+    adm_end();
 }
 
 static void exec_main(void* arg) {
@@ -417,13 +494,15 @@ ray_err_t ray_ipc_par_start(ray_poll_t* poll, int executors, int cores) {
     if (ray_sem_init(&P.qsem, 0) != RAY_OK || ray_sem_init(&P.started, 0) != RAY_OK)
         return RAY_ERR_OOM;
     P.ex = (par_exec_t*)ray_sys_alloc((size_t)executors * sizeof(par_exec_t));
-    if (!P.ex) return RAY_ERR_OOM;
+    P.q = (par_exec_t**)ray_sys_alloc((size_t)executors * sizeof(par_exec_t*));
+    if (!P.ex || !P.q) return RAY_ERR_OOM;
     memset(P.ex, 0, (size_t)executors * sizeof(par_exec_t));
     for (int i = 0; i < executors; i++) {
         P.ex[i].idx = i;
         P.ex[i].qslot = -1;
         atomic_init(&P.ex[i].fd, -1);
         atomic_init(&P.ex[i].conn, NULL);
+        if (ray_sem_init(&P.ex[i].wsem, 0) != RAY_OK) return RAY_ERR_OOM;
     }
     /* Published before the threads start: the SIGURG path reads P.ex. */
     atomic_store(&P.on, true);

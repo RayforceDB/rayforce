@@ -40,7 +40,8 @@
  *     ended (min over the running requests' epochs > its epoch);
  *   - a decode is stamped with the current epoch each time it is handed
  *     out, and the cache drops only decodes stamped before every running
- *     request began.
+ *     request began (a peek of the published decode stamps it too); one
+ *     a peek racing the drop may still read is retired as a global is.
  *
  * Off (the default, and always outside `-r`), nothing here runs: env and
  * the decode cache release as they always did.
@@ -65,6 +66,8 @@ uint64_t ray_qsbr_now(void);
 uint64_t ray_qsbr_min_active(void);
 /* Release `v` once no request running now can still hold it. */
 void     ray_qsbr_retire(ray_t* v);
+/* The same, releasing it with `fin` (which then owns the reference). */
+void     ray_qsbr_retire_fn(ray_t* v, void (*fin)(ray_t* v));
 /* Release what has become safe; returns how many objects were released. */
 int64_t  ray_qsbr_reclaim(void);
 /* Objects waiting to be released (tests, reports). */

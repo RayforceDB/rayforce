@@ -47,9 +47,13 @@
 #include "ops/cdfuse.h"        /* ray_cd_bounded, ray_cd_bounded_all */
 #include "core/platform.h"
 #include "core/pool.h"
+#include "mem/qsbr.h"
 #include <math.h>
 #include <fcntl.h>
 #include <unistd.h>
+#if !defined(RAY_OS_WINDOWS) && !defined(RAY_OS_WASM)
+#include <sys/wait.h>
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -2388,6 +2392,63 @@ static test_result_t test_cache_trim_at_boundary(void) {
     PASS();
 }
 
+/* With requests running at once (the parallel read server, mem/qsbr.h) a
+ * request reads a column's published decode in place, through a pointer it
+ * peeked (a source's ready decode, the range reads), without asking the
+ * cache for it.  Another request ending meanwhile trims the cache: a decode
+ * that some earlier request materialized, before this one began, was taken
+ * for nobody's and released under the reader, which then faulted in its
+ * group-by.  Here request B decodes the column and ends, request A begins
+ * and reads the decode in place, and B's trim runs with no room at all: the
+ * decode stays readable while A runs, the cache keeps it (A's read stamps
+ * it), and it is released once A has ended.
+ * In a forked child: the mode is on for the rest of its process. */
+#if !defined(RAY_OS_WINDOWS) && !defined(RAY_OS_WASM)
+static int peek_trim_child(void) {
+    ray_t* src = NULL;
+    ray_t* c = trim_col(ENCCOL_TMP "/pk", 70000, 7919, &src);
+    if (!c || RAY_IS_ERR(c) || c->type != RAY_ENCCOL) return 2;
+    ray_qsbr_enable(2);
+    int ra = ray_qsbr_register(), rb = ray_qsbr_register();
+    if (ra < 0 || rb < 0) return 3;
+    trim_with(1);
+    ray_qsbr_begin(rb);
+    ray_t* m = ray_enccol_materialize(c);          /* B decodes; published */
+    ray_qsbr_end(rb);
+    if (!trim_same(m, src)) return 4;
+    ray_qsbr_begin(ra);
+    ray_col_src_t s;
+    if (ray_col_src_bind(c, &s)) return 5;
+    ray_t* pk = ray_col_src_ready(&s);             /* A reads it in place */
+    if (pk != m) return 6;
+    trim_with(1);                                   /* B's end of request: no room */
+    if (ray_atomic_load(&pk->rc) < 1 || !trim_same(pk, src)) return 7;
+    if (ray_enccol_decoded_peek(c) != m) return 9;  /* a running request reads it: kept */
+    ray_col_src_release(&s);
+    ray_qsbr_end(ra);
+    trim_with(1);                                   /* A has ended: nothing keeps it */
+    ray_qsbr_reclaim();
+    if (ray_enccol_cache_bytes() != 0 || ray_qsbr_pending() != 0 || ray_enccol_decoded_peek(c)) return 8;
+    ray_release(c); ray_release(src);
+    return 0;
+}
+#endif
+
+static test_result_t test_cache_trim_spares_peeked_decode(void) {
+#if defined(RAY_OS_WINDOWS) || defined(RAY_OS_WASM)
+    SKIP("fork() is POSIX-only");
+#else
+    fflush(stdout); fflush(stderr);
+    pid_t c = fork();
+    if (c == 0) _exit(peek_trim_child());
+    int st = -1;
+    TEST_ASSERT_TRUE(c > 0 && waitpid(c, &st, 0) == c);
+    int code = WIFEXITED(st) ? WEXITSTATUS(st) : 128 + WTERMSIG(st);
+    TEST_ASSERT_FMT(code == 0, "child: %d (7: the decode A reads was released under it; 9: dropped from the cache)", code);
+    PASS();
+#endif
+}
+
 /* A STR decode is kept with its pool: the cache counts both, the keep
  * decision takes both, and a budget that holds the slots alone drops it. */
 static test_result_t cache_trim_str_pool_body(ray_t* v, ray_t* c, int64_t n) {
@@ -2700,6 +2761,7 @@ const test_entry_t enccol_entries[] = {
     { "enccol/decode_kept_budget",    test_decode_kept_budget,    enccol_setup, enccol_teardown },
     { "enccol/gather_span_bounded_read_window", test_gather_span_bounded_read_window, enccol_setup, enccol_teardown },
     { "enccol/cache_trim_at_boundary", test_cache_trim_at_boundary, enccol_setup, enccol_teardown },
+    { "enccol/cache_trim_spares_peeked_decode", test_cache_trim_spares_peeked_decode, enccol_setup, enccol_teardown },
     { "enccol/cache_trim_str_pool",   test_cache_trim_str_pool,   enccol_setup, enccol_teardown },
     { "enccol/cache_trim_parted",     test_cache_trim_parted,     enccol_setup, enccol_teardown },
     { "enccol/point_raw",           test_point_raw,           enccol_setup, enccol_teardown },

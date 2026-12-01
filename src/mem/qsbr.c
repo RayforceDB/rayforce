@@ -37,7 +37,7 @@ static _Atomic(uint64_t)* g_active;          /* [g_cap]; 0 = idle */
 static _Atomic(int)      g_nslots;
 static int               g_cap;
 
-typedef struct { ray_t* v; uint64_t epoch; } qsbr_ent_t;
+typedef struct { ray_t* v; uint64_t epoch; void (*fin)(ray_t*); } qsbr_ent_t;
 static atomic_flag g_lock = ATOMIC_FLAG_INIT;
 static qsbr_ent_t* g_ents;      /* retired, oldest first */
 static int64_t     g_n, g_ents_cap;
@@ -87,7 +87,9 @@ uint64_t ray_qsbr_min_active(void) {
     return m;
 }
 
-void ray_qsbr_retire(ray_t* v) {
+void ray_qsbr_retire(ray_t* v) { ray_qsbr_retire_fn(v, NULL); }
+
+void ray_qsbr_retire_fn(ray_t* v, void (*fin)(ray_t* v)) {
     if (!v || RAY_IS_ERR(v)) return;
     uint64_t e = atomic_fetch_add(&g_epoch, 1) + 1;
     q_lock();
@@ -103,25 +105,28 @@ void ray_qsbr_retire(ray_t* v) {
         g_ents = n;
         g_ents_cap = cap;
     }
-    g_ents[g_n++] = (qsbr_ent_t){ v, e };
+    g_ents[g_n++] = (qsbr_ent_t){ v, e, fin };
     q_unlock();
 }
 
 int64_t ray_qsbr_reclaim(void) {
     int64_t total = 0;
     for (;;) {
-        ray_t* batch[64];
+        qsbr_ent_t batch[64];
         int nb = 0;
         uint64_t min = ray_qsbr_min_active();
         q_lock();
         int64_t keep = 0;
         for (int64_t i = 0; i < g_n; i++) {
-            if (g_ents[i].epoch < min && nb < 64) batch[nb++] = g_ents[i].v;
+            if (g_ents[i].epoch < min && nb < 64) batch[nb++] = g_ents[i];
             else g_ents[keep++] = g_ents[i];
         }
         g_n = keep;
         q_unlock();
-        for (int i = 0; i < nb; i++) ray_release(batch[i]);
+        for (int i = 0; i < nb; i++) {
+            if (batch[i].fin) batch[i].fin(batch[i].v);
+            else ray_release(batch[i].v);
+        }
         total += nb;
         if (nb < 64) return total;
     }

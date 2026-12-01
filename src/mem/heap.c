@@ -1020,6 +1020,11 @@ retry:
      * can't be OOM-killed.  Otherwise take the fast anon path (and still fall
      * back to a spill file below if the kernel refuses the mapping). */
     over = heap_anon_would_exceed(pool_size);
+    /* Requests running at once (the parallel read server): the free pools
+     * of every heap first, as for a large block (heap_make_room).  Not on
+     * a single dispatcher: there a heap that spilled keeps its pools for
+     * the next statement (ray_heap_relieve). */
+    if (over && h == ray_tl_heap && ray_pool_shared_on()) over = heap_make_room(pool_size);
     if (heap_pool_refused_for_test(pool_order)) goto refused;
     if (!over)
         mem = ray_vm_alloc_aligned(pool_size, pool_size);
@@ -4096,12 +4101,54 @@ static bool heap_make_room(size_t bytes) {
     heap_drain_foreign(h);
     heap_flush_slabs(h);
     make_room_t m = { bytes, heap_reclaim_empty_pools(h, RAY_RECLAIM_ANON) };
-    if (heap_anon_would_exceed(bytes) && heap_make_room_workers_ok())
+    /* With the shared worker set (the parallel read server) the walk takes
+     * each heap it visits for the visit — an idle worker's, an idle
+     * executor's — so it may run from any thread, inside a dispatch too;
+     * the heaps busy meanwhile give theirs back themselves
+     * (ray_heap_give_back_own). */
+    if (heap_anon_would_exceed(bytes) &&
+        (heap_make_room_workers_ok() || (ray_pool_shared_on())))
         ray_pool_each_worker_heap(heap_make_room_worker, &m);
     return m.got == 0 || heap_anon_would_exceed(bytes);
 #else
     return true;   /* past the watermark the block comes from RAM all the same */
 #endif
+}
+
+/* Requests running at once (the parallel read server).  What a heap holds
+ * free — the pools it emptied, parked ones too — stays mapped and counted
+ * against the watermark until something hands it back, and under constant
+ * load the idle decay never runs: the pools of earlier peaks then pushed
+ * the running requests' working sets into spill files.  Two points hand
+ * them back.  The heap's own thread, between two units of work (a worker
+ * after its window, an executor after its request), when the footprint is
+ * past the watermark: it is the one thread that may touch the heap while
+ * it is busy.  And ray_heap_give_back: every heap taken for the walk
+ * (ray_pool_each_worker_heap: the idle workers and executors) and the
+ * caller's own. */
+static void heap_give_back_one(ray_heap_t* h, void* ctx) {
+    heap_drain_foreign(h);
+    heap_flush_slabs(h);
+    *(int64_t*)ctx += heap_reclaim_empty_pools(h, RAY_RECLAIM_ANON);
+}
+
+bool ray_heap_anon_full(void) {
+    return heap_anon_would_exceed(BSIZEOF(RAY_HEAP_POOL_ORDER));
+}
+
+int64_t ray_heap_give_back_own(void) {
+    int64_t got = 0;
+    if (ray_tl_heap && heap_anon_would_exceed(0)) heap_give_back_one(ray_tl_heap, &got);
+    return got;
+}
+
+int64_t ray_heap_give_back(void) {
+    if (!ray_pool_shared_on()) return 0;
+    direct_cache_drain();
+    int64_t got = 0;
+    if (ray_tl_heap) heap_give_back_one(ray_tl_heap, &got);
+    ray_pool_each_worker_heap(heap_give_back_one, &got);
+    return got;
 }
 
 void ray_heap_release_pages(void) {

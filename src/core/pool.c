@@ -678,6 +678,9 @@ static void ws_worker_loop(void* arg) {
         else pool_cursor_run(p, id);
         t_pool = NULL;
         ray_heap_flush_foreign();
+        /* Past the watermark: this heap's empty pools back, by the one
+         * thread that may touch it (the walks of others skip a busy one). */
+        ray_heap_give_back_own();
         atomic_store_explicit(&me->state, WS_IDLE, memory_order_release);
         atomic_fetch_add(&g_tokens_free, 1);
     }
@@ -1650,6 +1653,7 @@ ray_err_t ray_pool_shared_start(uint32_t cores) {
 }
 
 uint32_t ray_pool_shared_workers(void) { return ws_on() ? g_ws.n : 0; }
+bool     ray_pool_shared_on(void) { return ws_on(); }
 
 /* Every window must have ended (its dispatcher stopped). */
 void ray_pool_shared_stop(void) {

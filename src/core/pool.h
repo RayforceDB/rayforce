@@ -351,6 +351,8 @@ void ray_pool_each_worker_heap(void (*fn)(struct ray_heap* h, void* ctx), void* 
 ray_err_t   ray_pool_shared_start(uint32_t cores);
 void        ray_pool_shared_stop(void);
 uint32_t    ray_pool_shared_workers(void);
+/* The shared set is up (the parallel read server). */
+bool        ray_pool_shared_on(void);
 ray_err_t   ray_pool_create_virtual(ray_pool_t* pool);
 ray_pool_t* ray_pool_bind(ray_pool_t* pool);
 /* The calling thread dispatches on a pool bound to it (not a worker). */

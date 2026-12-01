@@ -374,6 +374,18 @@ int64_t ray_heap_release_now(void);
  * No-op inside parallel work and without file spill (Windows). */
 int64_t ray_heap_relieve(void);
 
+/* The parallel read server (requests running at once).  give_back_own:
+ * the calling thread's heap, between two units of work, hands back its
+ * empty anonymous pools when the footprint is past the anon watermark.
+ * give_back: the same for every heap that can be taken for it now (the
+ * caller's, the idle workers' and executors'), and the direct-block cache;
+ * nothing without the shared worker set.  Both return the bytes unmapped. */
+int64_t ray_heap_give_back_own(void);
+/* The next standard pool would go past the anon watermark (to a spill
+ * file): the footprint is at the watermark.  False without one. */
+bool    ray_heap_anon_full(void);
+int64_t ray_heap_give_back(void);
+
 /* Set the threshold directly; negative disables.  The environment is read
  * once on first use, so this exists to let a test drive the policy without
  * re-exec — not as a runtime knob. */

@@ -5225,9 +5225,9 @@ static test_result_t test_ipc_cancel_scoped_client_ctrl_c(void) {
  * set by another connection: under the single-request server that other
  * connection's request never runs, which is what the tests tell apart. */
 #if defined(__linux__)
-static uint16_t par_server(const char* dir) {
+static uint16_t par_server_args(const char* dir, const char* args) {
     char cmd[512], path[512];
-    snprintf(cmd, sizeof cmd, "rm -rf %s; test/serve.sh %s -r 4 -c 4", dir, dir);
+    snprintf(cmd, sizeof cmd, "rm -rf %s; test/serve.sh %s %s", dir, dir, args);
     if (system(ray_test_tmp(cmd)) != 0) return 0;
     snprintf(path, sizeof path, "%s/port", dir);
     FILE* f = fopen(ray_test_tmp(path), "r");
@@ -5235,6 +5235,8 @@ static uint16_t par_server(const char* dir) {
     if (f) { if (fscanf(f, "%u", &port) != 1) port = 0; fclose(f); }
     return (uint16_t)port;
 }
+
+static uint16_t par_server(const char* dir) { return par_server_args(dir, "-r 4 -c 4"); }
 
 static int par_send(ray_sock_t s, const char* text) {
     ray_t* m = ray_str(text, strlen(text));
@@ -5442,6 +5444,71 @@ static test_result_t test_ipc_par_close_cancels(void) {
     TEST_ASSERT(d_running, "the closed client's request was running");
     TEST_ASSERT(all, "three new requests and their watcher ran: the closed client's request ended");
     TEST_ASSERT(r[0] == 0 && r[1] == 1 && r[2] == 2, "the three spins answer once released");
+    PASS();
+}
+
+/* The server's log (its stdout) has shown `text`, within `ms`. */
+static bool par_log_has(const char* dir, const char* text, int ms) {
+    char path[512];
+    snprintf(path, sizeof path, "%s/server.log", dir);
+    int64_t t_end = ray_time_now_ms() + ms;
+    for (;;) {
+        FILE* f = fopen(ray_test_tmp(path), "r");
+        bool hit = false;
+        if (f) {
+            char line[256];
+            while (!hit && fgets(line, sizeof line, f)) hit = strstr(line, text) != NULL;
+            fclose(f);
+        }
+        if (hit) return true;
+        if (ray_time_now_ms() >= t_end) return false;
+        sleep_ms(5);
+    }
+}
+
+/* Memory at the watermark (-m) holds new requests back, never a running
+ * one.  A's working set (40 vectors of 8 MB) is past the 256 MB watermark:
+ * it runs alone, spills and completes.  B comes while A holds that memory:
+ * it does not start until A has ended (it reads A's last write first),
+ * while A waits only until the server shows B held back ((.sys.mem)
+ * 'requests-waiting).  A server that started B at once ran it beside A:
+ * B then read A's flag still 0, and A ended on B's mark instead. */
+static test_result_t test_ipc_par_admission(void) {
+    const char* dir = "/tmp/ipc_par_admit";
+    uint16_t port = par_server_args(dir, "-r 4 -c 4 -m 256M");
+    if (!port) serve_stop(dir);
+    TEST_ASSERT(port, "server started");
+    ray_sock_t a = wire_connect(port), b = wire_connect(port);
+    char code[32];
+    int64_t v = 0;
+    bool set_ok = strcmp(par_ask(b, "(do (set admIn 0) (set admDone 0))", 5000, code, sizeof code, &v),
+                         "value") == 0;
+    bool sent = par_send(a, "(do (let x (map (fn [i] (til 1000000)) (til 40))) (println \"admFilled\")"
+                            " (while (and (== admIn 0) (== 0 (at (.sys.mem) 'requests-waiting))) 0)"
+                            " (set admDone 1) (count x))") == 0;
+    bool filled = par_log_has(dir, "admFilled", 30000);
+    bool sent_b = filled && par_send(b, "(do (let d admDone) (set admIn 1) d)") == 0;
+    char ca[32], cb[32];
+    int64_t va = -1, vb = -1;
+    wire_reply_code(a, 60000, ca, sizeof ca, &va);
+    if (sent_b) wire_reply_code(b, 60000, cb, sizeof cb, &vb);
+    else snprintf(cb, sizeof cb, "not sent");
+    char cp[32], cw[32];
+    int64_t peak = -1, waiting = -1;
+    par_ask(b, "(at (.sys.mem) 'anon-peak)", 5000, cp, sizeof cp, &peak);
+    par_ask(b, "(at (.sys.mem) 'requests-waiting)", 5000, cw, sizeof cw, &waiting);
+    ray_sock_close(a); ray_sock_close(b);
+    serve_stop(dir);
+    TEST_ASSERT(set_ok && sent, "globals set and the large request sent");
+    TEST_ASSERT(filled, "the large request allocated its working set");
+    TEST_ASSERT_FMT(strcmp(ca, "value") == 0 && va == 40, "the large request completes: %s %lld",
+                    ca, (long long)va);
+    TEST_ASSERT_FMT(peak > 0 && peak < 40 * 8000000, "part of it spilled: anon-peak %lld", (long long)peak);
+    TEST_ASSERT_FMT(strcmp(cb, "value") == 0 && vb == 1,
+                    "the request that came meanwhile started after the large one ended: %s %lld",
+                    cb, (long long)vb);
+    TEST_ASSERT_FMT(strcmp(cw, "value") == 0 && waiting == 0, "none held back after: %s %lld",
+                    cw, (long long)waiting);
     PASS();
 }
 
@@ -6057,6 +6124,7 @@ const test_entry_t ipc_entries[] = {
     { "ipc/par/cancel_one",               test_ipc_par_cancel_one,               ipc_setup, ipc_teardown },
     { "ipc/par/close_cancels",            test_ipc_par_close_cancels,            ipc_setup, ipc_teardown },
     { "ipc/par/many_short",               test_ipc_par_many_short,               ipc_setup, ipc_teardown },
+    { "ipc/par/admission",                test_ipc_par_admission,                ipc_setup, ipc_teardown },
 #endif
     { "ipc/sigurg_keeps_errno",         test_ipc_sigurg_keeps_errno,             ipc_setup, ipc_teardown },
     { "ipc/cancel_outer_byte_at_nested_start", test_ipc_cancel_outer_byte_at_nested_start, ipc_setup, ipc_teardown },
