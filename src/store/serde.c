@@ -1036,7 +1036,7 @@ __attribute__((noinline)) static int64_t ser_size_shared(ray_t* obj) {
 }
 
 static int64_t ser_size(ray_t* obj) {
-    if (obj && RAY_UNLIKELY(obj->rc != 1) && !RAY_IS_ERR(obj) &&
+    if (obj && RAY_UNLIKELY(ray_wm_rc(obj) != 1) && !RAY_IS_ERR(obj) &&
         (obj->type >= 0 ? obj->type < RAY_LAMBDA : obj->type == -RAY_STR))
         return ser_size_shared(obj);
     return ser_size_body(obj);

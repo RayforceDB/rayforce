@@ -30,6 +30,7 @@
 #include "ops/linkop.h"
 #include "ops/ops.h"       /* ray_is_lazy, ray_lazy_materialize — lazy captures */
 #include "mem/sys.h"
+#include "mem/qsbr.h"
 #include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
@@ -576,21 +577,36 @@ static ray_t* env_call_frame_value(ray_scope_frame_t* f, int64_t sym_id) {
  * own work.  A per-thread hint remembers where a name was found; it is
  * only a hint, checked against the slot it names, so a rebinding, a new
  * name or a deletion that moves the slots is seen at once. */
+/* The table is read without the lock: by other threads while a writer
+ * holds it (the parallel read server's requests, pool workers).  Slots are
+ * published value first, key, then count (release); a reader acquires them
+ * in the other order.  A replaced value is released only once no request
+ * that may have read it runs (env_drop_old). */
+#define ENV_LD(x)     __atomic_load_n(&(x), __ATOMIC_ACQUIRE)
+#define ENV_ST(x, v)  __atomic_store_n(&(x), (v), __ATOMIC_RELEASE)
+
 static ray_t* env_global_lookup(int64_t sym_id) {
     enum { HINT_BITS = 10 };
     static _Thread_local struct { int64_t sym; int32_t idx; } hint[1 << HINT_BITS];
     uint32_t h = (uint32_t)(((uint64_t)sym_id * UINT64_C(0x9E3779B97F4A7C15)) >> (64 - HINT_BITS));
     int32_t i = hint[h].idx;
-    int32_t n = g_env.count;
-    if (hint[h].sym == sym_id && i < n && g_env.keys[i] == sym_id) return g_env.vals[i];
+    int32_t n = ENV_LD(g_env.count);
+    if (hint[h].sym == sym_id && i < n && ENV_LD(g_env.keys[i]) == sym_id) return ENV_LD(g_env.vals[i]);
     if (ray_sym_is_dotted(sym_id) && !env_slot_filter_may_have(sym_id)) return NULL;
     for (i = 0; i < n; i++) {
-        if (g_env.keys[i] != sym_id) continue;
+        if (ENV_LD(g_env.keys[i]) != sym_id) continue;
         hint[h].sym = sym_id;
         hint[h].idx = i;
-        return g_env.vals[i];
+        return ENV_LD(g_env.vals[i]);
     }
     return NULL;
+}
+
+/* A global's value that its binding let go of: released now, or, while
+ * requests run at once (mem/qsbr.h), once none that may hold it runs. */
+static void env_drop_old(ray_t* old) {
+    if (ray_qsbr_on()) ray_qsbr_retire(old);
+    else ray_release(old);
 }
 
 /* `rows`, when given, is set when the value is a query source column (or
@@ -919,15 +935,17 @@ static ray_err_t env_bind_global_impl(int64_t sym_id, ray_t* val, int is_user) {
     int32_t i = (int32_t)g_env.write_index[bucket] - 1;
     if (i >= 0) {
         if (val == NULL) {
-            if (g_env.vals[i]) ray_release(g_env.vals[i]);
+            ray_t* gone = g_env.vals[i];
             for (int32_t j = i; j + 1 < g_env.count; j++) {
-                g_env.keys[j] = g_env.keys[j + 1];
-                g_env.vals[j] = g_env.vals[j + 1];
+                ENV_ST(g_env.vals[j], g_env.vals[j + 1]);
+                ENV_ST(g_env.keys[j], g_env.keys[j + 1]);
                 g_env.user[j] = g_env.user[j + 1];
             }
-            g_env.count--;
+            ENV_ST(g_env.count, g_env.count - 1);
             env_write_index_rebuild();
             env_unlock();
+            if (gone) env_drop_old(gone);
+            env_globals_moved();
             return RAY_OK;
         }
         /* The new value is retained before the old one is released (#1946):
@@ -935,10 +953,11 @@ static ray_err_t env_bind_global_impl(int64_t sym_id, ray_t* val, int is_user) {
          * the only reference to it (the same value bound again) or to a value
          * that holds it.  The same value is a no-op. */
         ray_t* old = g_env.vals[i];
+        ray_t* drop = NULL;
         if (old != val) {
-            g_env.vals[i] = val;
             ray_retain(val);
-            if (old) ray_release(old);
+            ENV_ST(g_env.vals[i], val);
+            drop = old;
         }
         /* User write upgrades a builtin slot to user-defined, so a
          * (set + 42) override survives snapshot/restore.  A builtin
@@ -947,6 +966,11 @@ static ray_err_t env_bind_global_impl(int64_t sym_id, ray_t* val, int is_user) {
          * deleted. */
         if (is_user) g_env.user[i] = 1;
         env_unlock();
+        if (drop) env_drop_old(drop);
+        /* Moved again once the value is in: a reader on another thread that
+         * cached what it read between the first move and the store would
+         * otherwise keep the old value under the current epoch. */
+        env_globals_moved();
         return RAY_OK;
     }
     if (val == NULL) {   /* deleting an absent binding: no-op */
@@ -958,13 +982,14 @@ static ray_err_t env_bind_global_impl(int64_t sym_id, ray_t* val, int is_user) {
         return RAY_ERR_OOM;
     }
     env_slot_filter_add(sym_id);
-    g_env.keys[g_env.count] = sym_id;
     ray_retain(val);
-    g_env.vals[g_env.count] = val;
+    ENV_ST(g_env.vals[g_env.count], val);
+    ENV_ST(g_env.keys[g_env.count], sym_id);
     g_env.user[g_env.count] = is_user ? 1 : 0;
     g_env.write_index[bucket] = (uint16_t)(g_env.count + 1);
-    g_env.count++;
+    ENV_ST(g_env.count, g_env.count + 1);
     env_unlock();
+    env_globals_moved();
     return RAY_OK;
 }
 
@@ -1048,7 +1073,8 @@ ray_err_t ray_env_set_local_rows(int64_t sym_id, ray_t* val, uint8_t rows) {
     if (!__VM || ray_sym_is_dotted(sym_id) || __VM->scope_depth <= __VM->scope_base) return ray_env_set_local(sym_id, val);
     if (ray_sym_is_reserved(sym_id) && !ray_sym_is_ipc_hook(sym_id)) return RAY_ERR_RESERVED;
     /* Not a frame the restricted request opened (see ray_env_set_local). */
-    if (__VM->restricted && __VM->scope_depth <= __VM->restricted_base) return RAY_ERR_ACCESS;
+    if (__VM->restricted && __VM->scope_depth <= __VM->restricted_base &&
+        !(__VM->ro_set && __VM->scope_depth <= __VM->scope_base)) return RAY_ERR_ACCESS;
     return env_frame_bind_rows(&__VM->scope_stack[__VM->scope_depth - 1], sym_id, val, rows);
 }
 
@@ -1303,6 +1329,11 @@ ray_err_t ray_env_set(int64_t sym_id, ray_t* val) {
      * dotted system namespaces remain unsettable. */
     if (ray_sym_is_reserved(sym_id) && !ray_sym_is_ipc_hook(sym_id))
         return RAY_ERR_RESERVED;
+    /* A read-only request (-r) binds plain names only: a hook would change
+     * how every other connection is served, and a dotted name writes into
+     * a value other requests read. */
+    if (__VM && __VM->ro_set && (ray_sym_is_ipc_hook(sym_id) || ray_sym_is_dotted(sym_id)))
+        return RAY_ERR_ACCESS;
     /* Same machinery as ray_env_bind, but routes through the user-flagged
      * binder so the journal snapshot can pick this slot.  Without this
      * flip, env_bind_global would also be reached via ray_env_bind below
@@ -1729,7 +1760,8 @@ ray_err_t ray_env_set_local(int64_t sym_id, ray_t* val) {
      * rebind a name other code reads.  restricted_base is the depth the
      * request began at (ray_eval_restrict_enter).  A `let` inside a lambda
      * or `do` of the request's own stays allowed. */
-    if (__VM->restricted && __VM->scope_depth <= __VM->restricted_base)
+    if (__VM->restricted && __VM->scope_depth <= __VM->restricted_base &&
+        !(__VM->ro_set && __VM->scope_depth <= __VM->scope_base))   /* a read-only request's global */
         return RAY_ERR_ACCESS;
     if (__VM->scope_depth <= __VM->scope_base) return ray_env_set(sym_id, val);
     if (ray_sym_is_dotted(sym_id)) {

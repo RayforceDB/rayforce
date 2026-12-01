@@ -815,6 +815,7 @@ static void heap_id_release(int id) {
  * Parallel flag
  * -------------------------------------------------------------------------- */
 _Atomic(uint32_t) ray_parallel_flag = 0;
+RAY_TLS bool ray_tl_dispatch = false;
 
 /* --------------------------------------------------------------------------
  * Helpers
@@ -908,7 +909,7 @@ static void heap_coalesce(ray_heap_t* h, ray_t* blk,
      * (rc==0) buddy lives only on our own freelist — which only we touch
      * during parallel.  rc!=0 excludes in-flight cross-thread frees.  The
      * heap_id guard is belt-and-suspenders against unexpected aliasing. */
-    if (atomic_load_explicit(&ray_parallel_flag, memory_order_relaxed) != 0) {
+    if (ray_par_active()) {
         for (;; order++) {
             if (order >= pool_order) break;
             ray_t* buddy = ray_buddy_of(blk, order, pool_base);
@@ -3806,7 +3807,7 @@ void ray_heap_gc(void) {
     dfd_validate_freelists();
 #endif
 
-    bool safe = (atomic_load_explicit(&ray_parallel_flag, memory_order_relaxed) == 0);
+    bool safe = !ray_par_active();
 
     /* Pass 1: take back whatever other threads freed to us, and fold the
      * slab caches back into the freelists.  The drain needs no idle-worker
@@ -4083,8 +4084,7 @@ static void heap_make_room_worker(ray_heap_t* h, void* ctx) {
  * registry lock is needed: nothing here reads another heap's lists or the
  * registry. */
 static bool heap_make_room_workers_ok(void) {
-    return __VM && __VM->id == 0
-        && atomic_load_explicit(&ray_parallel_flag, memory_order_acquire) == 0;
+    return __VM && (__VM->id == 0 || ray_pool_dispatcher_here()) && !ray_par_active();
 }
 
 static bool heap_make_room(size_t bytes) {
@@ -4239,7 +4239,7 @@ static void heap_decay_sweep(ray_heap_t* h, void* ctx) {
 
 int64_t ray_heap_decay(void) {
     if (ray_heap_decay_due_ms() != 0) return -1;
-    if (atomic_load_explicit(&ray_parallel_flag, memory_order_relaxed) != 0)
+    if (ray_par_active())
         return -1;
 
     /* Disarm before sweeping: what follows is everything this idle period
@@ -4261,7 +4261,7 @@ int64_t ray_heap_decay(void) {
  * heap_release_free_pages may release.  Disarms the decay as a sweep does:
  * until new work, another sweep has nothing more to give back. */
 int64_t ray_heap_release_now(void) {
-    if (atomic_load_explicit(&ray_parallel_flag, memory_order_relaxed) != 0)
+    if (ray_par_active())
         return -1;
     atomic_store_explicit(&g_heap_decay_armed, false, memory_order_relaxed);
 
@@ -4417,7 +4417,7 @@ static _Atomic(bool)    g_relieve_other  = false;   /* the last relief took othe
  * Returns the number of blocks whose pages were released. */
 int64_t ray_heap_relieve(void) {
     if (!RAY_HEAP_FILE_SPILL) return 0;
-    if (atomic_load_explicit(&ray_parallel_flag, memory_order_relaxed) != 0)
+    if (ray_par_active())
         return 0;
     const int64_t pool = (int64_t)BSIZEOF(RAY_HEAP_POOL_ORDER);
     int64_t wm = heap_anon_watermark();
@@ -4645,7 +4645,7 @@ void ray_heap_flush_foreign(void) {
 
 void ray_heap_reclaim_worker(ray_heap_t* h) {
     if (!h) return;
-    if (atomic_load_explicit(&ray_parallel_flag, memory_order_acquire) != 0)
+    if (ray_par_active())
         return;
     if (!atomic_load_explicit(&h->foreign, memory_order_relaxed)) return;
     heap_drain_foreign(h);

@@ -105,6 +105,10 @@ void     ray_cancel_request_begin(ray_cancel_save_t* save);
 void     ray_cancel_request_end(const ray_cancel_save_t* save);
 void     ray_cancel_waiter(int delta);        /* a sync send waits (+1) or is done (-1) */
 void     ray_cancel_dispatch(bool open);      /* the calling thread's pool dispatch */
+/* The parallel read server's per-request cancel (one executor's pool) and
+ * its end at the request's end (src/lang/eval.c). */
+void     ray_cancel_exec(ray_pool_t* pool);   /* async-signal-safe */
+void     ray_cancel_exec_clear(ray_pool_t* pool);
 void     ray_cancel_state_reset_for_test(void);
 /* The calling thread is one of the pool's workers (src/core/pool.c). */
 bool     ray_pool_on_worker(void);

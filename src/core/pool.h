@@ -155,6 +155,20 @@ struct ray_pool {
 
     /* Query cancellation — set by ray_cancel(), checked per-morsel */
     _Atomic(uint32_t)  cancelled;
+
+    /* Parallel read server (core/ipc_par.c).  req_cancel: the request this
+     * pool's dispatcher evaluates was cancelled (ray_cancel_exec); the
+     * thread and its workers see it in ray_interrupted.  last_grant:
+     * workers the last window woke (tests).  virt: the pool is a window of
+     * the shared worker set, with no threads of its own (pool.c). */
+    _Atomic(uint32_t)  req_cancel;
+    uint32_t           last_grant;
+    bool               virt;          /* a window of the shared worker set */
+    /* A registered dispatcher (ray_pool_register_dispatcher): its thread's
+     * heap, and whether that thread is between requests (0 idle, 1 busy,
+     * 2 taken for heap maintenance by another thread). */
+    void*              owner_heap;
+    _Atomic(int)       owner_state;
 };
 
 /* Total workers = n_workers + 1 (main thread is worker 0) */
@@ -180,8 +194,7 @@ struct ray_pool {
  * (ray_parallel_flag is raised for the duration of a dispatch). */
 static inline bool ray_pool_par_dispatch_ok(ray_pool_t* p, int64_t n,
                                             int64_t min_elems) {
-    return p && p->n_workers > 0 && n >= min_elems &&
-           atomic_load_explicit(&ray_parallel_flag, memory_order_relaxed) == 0;
+    return p && p->n_workers > 0 && n >= min_elems && !ray_par_active();
 }
 
 /* Initialize pool with n_workers background threads.
@@ -315,5 +328,51 @@ void     ray_pool_destroy(void);
  * worked on from there — which holds for no other thread's heap. */
 struct ray_heap;
 void ray_pool_each_worker_heap(void (*fn)(struct ray_heap* h, void* ctx), void* ctx);
+
+/* ===== Parallel read server (core/ipc_par.c) =====
+ *
+ * One shared set of cores - 1 worker threads serves several dispatching
+ * threads (ray_pool_shared_start; the singleton's workers are ended and
+ * their heaps adopted by the set).  Each dispatching thread has a window
+ * descriptor of its own (ray_pool_create_virtual: ring, ranges, pending,
+ * cancel flag, W = cores slots, no threads) and binds it (NULL unbinds):
+ * ray_pool_get, ray_pool_live, ray_pool_size and the cancel flag then mean
+ * that window on the thread and on the workers serving it.  The thread that
+ * starts the set gets one bound too; other threads get no pool.
+ *
+ * Core tokens: the windows share `cores` tokens.  A thread evaluating a
+ * request holds one for its own core (hold/unhold, which may take the count
+ * below zero); each window takes up to min(tasks, W) - 1 more from what is
+ * free and assigns that many idle workers, and each worker gives its token
+ * back as its window lets it go.  One request alone thus has every core at
+ * every stage.  The worker-heap walks (ray_pool_each_worker_heap, the
+ * reclaim after a window) visit only idle workers, each taken while it is
+ * worked on. */
+ray_err_t   ray_pool_shared_start(uint32_t cores);
+void        ray_pool_shared_stop(void);
+uint32_t    ray_pool_shared_workers(void);
+ray_err_t   ray_pool_create_virtual(ray_pool_t* pool);
+ray_pool_t* ray_pool_bind(ray_pool_t* pool);
+/* The calling thread dispatches on a pool bound to it (not a worker). */
+bool        ray_pool_dispatcher_here(void);
+void        ray_pool_tokens_init(int32_t total);
+bool        ray_pool_tokens_on(void);
+int32_t     ray_pool_tokens_free(void);
+void        ray_pool_tokens_hold(void);
+void        ray_pool_tokens_unhold(void);
+/* Request cancel of a pool's dispatcher (eval.c ray_cancel_exec): pools
+ * that dispatch requests are registered so the cancel bit can be judged
+ * (ray_pool_any_req_cancel); the calling thread's own (or its pool's, on a
+ * worker), and one pool's. */
+void        ray_pool_register_dispatcher(ray_pool_t* pool);
+/* The registered dispatcher of `pool` starts (busy) or ends (idle) a
+ * request.  While it is idle its heap is quiescent, and the heap walks of
+ * other threads (ray_pool_each_worker_heap: the idle decay, the relief)
+ * take it as they take an idle worker; busy waits out such a walk. */
+void        ray_pool_dispatcher_busy(ray_pool_t* pool);
+void        ray_pool_dispatcher_idle(ray_pool_t* pool);
+bool        ray_pool_any_req_cancel(void);
+bool        ray_pool_req_cancelled_here(void);
+bool        ray_pool_req_cancelled(ray_pool_t* pool);
 
 #endif /* RAY_POOL_H */

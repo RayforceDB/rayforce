@@ -30,6 +30,7 @@
 #include "core/poll.h"
 #include "core/mcast.h"
 #include "core/timer.h"
+#include "core/ipc_par.h"
 #include "mem/sys.h"
 #include "mem/heap.h"   /* idle decay: bound the wait, sweep after wakeup */
 #include <sys/epoll.h>
@@ -370,6 +371,9 @@ int64_t ray_poll_run_for(ray_poll_t* poll, int timeout_ms)
             if (wait_errno == EINTR) continue;
             return -1;
         }
+        /* The parallel read server: what this pass's hooks and timers read
+         * stays alive while they run (mem/qsbr.h). */
+        ray_ipc_par_loop_begin();
 
         for (int i = 0; i < n; i++) {
             uint64_t eid = events[i].data.u64;
@@ -433,6 +437,7 @@ int64_t ray_poll_run_for(ray_poll_t* poll, int timeout_ms)
          * above has just re-stamped the activity clock, so a busy loop
          * finds nothing due and pays one timestamp comparison. */
         ray_heap_decay();
+        ray_ipc_par_loop_end();
         if (bounded) break;
     }
 

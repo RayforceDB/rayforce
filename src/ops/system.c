@@ -1970,6 +1970,8 @@ ray_t* ray_build_sys_args(int argc, char** argv) {
             i++;   /* journal setting: read it with (.log.status) */
         else if ((strcmp(argv[i], "-m") == 0 || strcmp(argv[i], "--mem") == 0) && i + 1 < argc)
             i++;   /* RAM budget is configured by the launcher, not exposed here */
+        else if ((strcmp(argv[i], "-r") == 0 || strcmp(argv[i], "--read-only") == 0) && i + 1 < argc)
+            i++;   /* the parallel read server's executor count */
         else if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) { /* ignore */ }
         else file = argv[i];
     }

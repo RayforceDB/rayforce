@@ -7665,8 +7665,7 @@ ray_t* ray_execute(ray_graph_t* g, ray_op_t* root) {
      * (a per-row expression on a worker) is at depth 0 on its own thread
      * yet inside the query, so a call under an in-flight dispatch is never
      * the outermost one either. */
-    bool outermost = exec_depth++ == 0 &&
-                     atomic_load_explicit(&ray_parallel_flag, memory_order_relaxed) == 0;
+    bool outermost = exec_depth++ == 0 && !ray_par_active();
     ray_t* result = ray_execute_inner(g, root, outermost);
     exec_depth--;
     if (own_scan) ray_pool_scan_set(prev_scan);

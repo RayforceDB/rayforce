@@ -124,6 +124,25 @@ void ray_enc_once_test_waiter_done(ray_enc_once_t* o, ray_enc_snap_t* out) {
     once_unlock(o);
 }
 
+/* Take the published result back (the slot cleared, the once reset so the
+ * next get runs the attempt again), under the once's lock, when `drop`
+ * says so there; NULL otherwise.  A get running concurrently either read
+ * the result before (and `drop` must then refuse, see the decode cache's
+ * stamps) or reads the reset state after. */
+ray_t* ray_enc_once_take_if(ray_enc_once_t* o, ray_t** slot, bool (*drop)(void* ctx), void* ctx) {
+    once_lock(o);
+    if (atomic_load_explicit(&o->state, memory_order_relaxed) != RAY_ENC_ONCE_DONE ||
+        o->waiters || !drop(ctx)) {
+        once_unlock(o);
+        return NULL;
+    }
+    ray_t* v = *slot;
+    __atomic_store_n(slot, NULL, __ATOMIC_RELEASE);
+    atomic_store_explicit(&o->state, RAY_ENC_ONCE_IDLE, memory_order_release);
+    once_unlock(o);
+    return v;
+}
+
 ray_t* ray_enc_once_get(ray_enc_once_t* o, ray_t** slot, ray_enc_once_fn fn, void* ctx) {
     once_lock(o);
     for (;;) {
@@ -175,7 +194,7 @@ ray_t* ray_enc_once_get(ray_enc_once_t* o, ray_t** slot, ray_enc_once_fn fn, voi
     if (!v) fail.is_transient = ray_enc_code_transient(fail.code);
     once_lock(o);
     if (v) {
-        *slot = v;
+        __atomic_store_n(slot, v, __ATOMIC_RELEASE);   /* read unlocked by peeks */
         atomic_store_explicit(&o->state, RAY_ENC_ONCE_DONE, memory_order_release);
         once_unlock(o);
         /* fn returns a heap object, not the address of its output-only

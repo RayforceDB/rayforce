@@ -5213,6 +5213,275 @@ static test_result_t test_ipc_cancel_scoped_client_ctrl_c(void) {
 #endif
 }
 
+/* ---- the parallel read server (-r) -------------------------------------
+ * A ./rayforce server started with -r 4 -c 4 (test/serve.sh): requests of
+ * different connections are evaluated at once on 4 executors that share 4
+ * cores, a connection's requests one at a time and in order, writes are
+ * refused while `set` of a global works, and a cancel byte stops only its
+ * own connection's request.  Clients are raw sockets on this thread, so
+ * several can have a request out at once.  Every wait is on state a request
+ * shows (a global it sets, a reply), bounded so a wrong server fails the
+ * test instead of hanging it.  A "spin" request loops until a global is
+ * set by another connection: under the single-request server that other
+ * connection's request never runs, which is what the tests tell apart. */
+#if defined(__linux__)
+static uint16_t par_server(const char* dir) {
+    char cmd[512], path[512];
+    snprintf(cmd, sizeof cmd, "rm -rf %s; test/serve.sh %s -r 4 -c 4", dir, dir);
+    if (system(ray_test_tmp(cmd)) != 0) return 0;
+    snprintf(path, sizeof path, "%s/port", dir);
+    FILE* f = fopen(ray_test_tmp(path), "r");
+    unsigned port = 0;
+    if (f) { if (fscanf(f, "%u", &port) != 1) port = 0; fclose(f); }
+    return (uint16_t)port;
+}
+
+static int par_send(ray_sock_t s, const char* text) {
+    ray_t* m = ray_str(text, strlen(text));
+    int rc = wire_send(s, RAY_IPC_MSG_SYNC, m);
+    ray_release(m);
+    return rc;
+}
+
+/* Ask and wait at most `ms` for the reply: its code ("value", an error
+ * code, "none"), the i64 value in *val. */
+static const char* par_ask(ray_sock_t s, const char* text, int ms, char* out, size_t cap, int64_t* val) {
+    if (par_send(s, text) != 0) { snprintf(out, cap, "send"); return out; }
+    return wire_reply_code(s, ms, out, cap, val);
+}
+
+/* Ask for `name` until it is `want` (a request on another connection sets
+ * it), at most `ms` in all. */
+static bool par_wait_eq(ray_sock_t s, const char* name, int64_t want, int ms) {
+    int64_t t_end = ray_time_now_ms() + ms;
+    char code[32];
+    while (ray_time_now_ms() < t_end) {
+        int64_t v = INT64_MIN;
+        int left = (int)(t_end - ray_time_now_ms());
+        if (left < 1) left = 1;
+        if (strcmp(par_ask(s, name, left, code, sizeof code, &v), "value") == 0 && v == want) return true;
+        if (strcmp(code, "none") == 0) return false;   /* no reply: it waits behind a request */
+    }
+    return false;
+}
+
+/* Nothing has come back on `s` yet. */
+static bool par_no_reply(ray_sock_t s) {
+    char b;
+    ssize_t n = recv((int)s, &b, 1, MSG_PEEK | MSG_DONTWAIT);
+    return n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK);
+}
+
+#define PAR_SPIN(mark, gate, val) \
+    "(do (set " mark " 1) (while (== " gate " 0) 0) " val ")"
+
+/* A short request on another connection is answered while a long one runs. */
+static test_result_t test_ipc_par_short_overtakes_long(void) {
+    const char* dir = "/tmp/ipc_par_overtake";
+    uint16_t port = par_server(dir);
+    if (!port) serve_stop(dir);
+    TEST_ASSERT(port, "server started");
+    ray_sock_t a = wire_connect(port), b = wire_connect(port);
+    char code[32];
+    int64_t v = 0;
+    bool set_ok = strcmp(par_ask(b, "(do (set parGo 0) (set parA 0))", 5000, code, sizeof code, &v), "value") == 0;
+    bool sent = par_send(a, PAR_SPIN("parA", "parGo", "7")) == 0;
+    bool running = par_wait_eq(b, "parA", 1, 10000);
+    int64_t t0 = ray_time_now_ms();
+    v = 0;
+    const char* short_code = par_ask(b, "(+ 1 2)", 5000, code, sizeof code, &v);
+    bool short_ok = strcmp(short_code, "value") == 0 && v == 3;
+    int64_t short_ms = ray_time_now_ms() - t0;
+    bool long_pending = par_no_reply(a);
+    char c2[32]; int64_t v2 = 0;
+    par_ask(b, "(set parGo 1)", 5000, c2, sizeof c2, &v2);
+    int64_t lv = 0;
+    bool long_ok = strcmp(wire_reply_code(a, 10000, c2, sizeof c2, &lv), "value") == 0 && lv == 7;
+    ray_sock_close(a); ray_sock_close(b);
+    serve_stop(dir);
+    TEST_ASSERT(set_ok && sent, "globals set and the long request sent");
+    TEST_ASSERT(running, "the long request is running (it set its mark)");
+    TEST_ASSERT_FMT(short_ok, "the short request is answered while the long one runs: got %s after %lld ms",
+                    short_code, (long long)short_ms);
+    TEST_ASSERT(long_pending, "the long request had not answered when the short one did");
+    TEST_ASSERT(long_ok, "the long request answers once released");
+    PASS();
+}
+
+/* A connection's second request starts only once its first has answered,
+ * though executors are free: the first spins, the second marks itself. */
+static test_result_t test_ipc_par_conn_order(void) {
+    const char* dir = "/tmp/ipc_par_order";
+    uint16_t port = par_server(dir);
+    if (!port) serve_stop(dir);
+    TEST_ASSERT(port, "server started");
+    ray_sock_t a = wire_connect(port), b = wire_connect(port);
+    char code[32];
+    int64_t v = 0;
+    par_ask(b, "(do (set ordGo 0) (set ordA 0) (set ordF2 0) (set ordDone 0))", 5000, code, sizeof code, &v);
+    bool sent = par_send(a, "(do (set ordA 1) (while (== ordGo 0) 0) (set ordDone 1) 1)") == 0 &&
+                par_send(a, "(do (set ordF2 1) ordDone)") == 0;
+    bool running = par_wait_eq(b, "ordA", 1, 10000);
+    /* A request a free executor could have taken: let it get there. */
+    for (int i = 0; i < 20; i++) par_ask(b, "(+ 1 1)", 5000, code, sizeof code, &v);
+    int64_t f2 = -1;
+    par_ask(b, "ordF2", 5000, code, sizeof code, &f2);
+    par_ask(b, "(set ordGo 1)", 5000, code, sizeof code, &v);
+    int64_t r1 = -1, r2 = -1;
+    char c1[32], c2[32];
+    wire_reply_code(a, 10000, c1, sizeof c1, &r1);
+    wire_reply_code(a, 10000, c2, sizeof c2, &r2);
+    ray_sock_close(a); ray_sock_close(b);
+    serve_stop(dir);
+    TEST_ASSERT(sent && running, "both requests sent, the first running");
+    TEST_ASSERT_FMT(f2 == 0, "the second request had not started while the first ran (ordF2 = %lld)", (long long)f2);
+    TEST_ASSERT_FMT(r1 == 1 && r2 == 1, "replies in order, the second after the first ended: %s %lld, %s %lld",
+                    c1, (long long)r1, c2, (long long)r2);
+    PASS();
+}
+
+/* Read-only: writes and system commands are refused, `set` and a top-level
+ * `let` of a plain global work, a dotted or hook name is refused. */
+static test_result_t test_ipc_par_readonly(void) {
+    const char* dir = "/tmp/ipc_par_ro";
+    uint16_t port = par_server(dir);
+    if (!port) serve_stop(dir);
+    TEST_ASSERT(port, "server started");
+    ray_sock_t a = wire_connect(port);
+    char wr[32], ex[32], st[32], rd[32], lt[32], dt[32], hk[32];
+    int64_t v1 = 0, v2 = 0, v3 = 0, d = 0;
+    char path[256], q[400];
+    snprintf(path, sizeof path, "%s", ray_test_tmp("/tmp/ipc_par_ro_written"));
+    unlink(path);
+    snprintf(q, sizeof q, "(write \"%s\" \"1\")", path);
+    par_ask(a, q, 5000, wr, sizeof wr, &d);
+    par_ask(a, "(.sys.exec \"true\")", 5000, ex, sizeof ex, &d);
+    par_ask(a, "(set roX 41)", 5000, st, sizeof st, &v1);
+    par_ask(a, "(+ roX 1)", 5000, rd, sizeof rd, &v2);
+    par_ask(a, "(let roY 5)", 5000, lt, sizeof lt, &v3);
+    par_ask(a, "(set roD.k 1)", 5000, dt, sizeof dt, &d);
+    par_ask(a, "(set .ipc.on.open (fn [h] h))", 5000, hk, sizeof hk, &d);
+    bool written = access(path, F_OK) == 0;
+    ray_sock_close(a);
+    serve_stop(dir);
+    TEST_ASSERT_FMT(strcmp(wr, "access") == 0 && !written, "write refused: %s", wr);
+    TEST_ASSERT_FMT(strcmp(ex, "access") == 0, ".sys.exec refused: %s", ex);
+    TEST_ASSERT_FMT(strcmp(st, "value") == 0 && v1 == 41, "set of a global works: %s %lld", st, (long long)v1);
+    TEST_ASSERT_FMT(strcmp(rd, "value") == 0 && v2 == 42, "the global reads back: %s %lld", rd, (long long)v2);
+    TEST_ASSERT_FMT(strcmp(lt, "value") == 0 && v3 == 5, "a top-level let binds: %s", lt);
+    TEST_ASSERT_FMT(strcmp(dt, "value") != 0, "a dotted set is refused: %s", dt);
+    TEST_ASSERT_FMT(strcmp(hk, "value") != 0, "a hook set is refused: %s", hk);
+    PASS();
+}
+
+/* A cancel byte stops the request of its own connection only. */
+static test_result_t test_ipc_par_cancel_one(void) {
+    const char* dir = "/tmp/ipc_par_cancel";
+    uint16_t port = par_server(dir);
+    if (!port) serve_stop(dir);
+    TEST_ASSERT(port, "server started");
+    ray_sock_t a = wire_connect(port), b = wire_connect(port), c = wire_connect(port);
+    char code[32];
+    int64_t v = 0;
+    par_ask(c, "(do (set cnGo 0) (set cnA 0) (set cnB 0))", 5000, code, sizeof code, &v);
+    par_send(a, PAR_SPIN("cnA", "cnGo", "1"));
+    par_send(b, PAR_SPIN("cnB", "cnGo", "2"));
+    bool running = par_wait_eq(c, "cnA", 1, 10000) && par_wait_eq(c, "cnB", 1, 10000);
+    ray_sock_send_oob(a, 1);
+    char ca[32], cb[32];
+    int64_t va = 0, vb = 0;
+    wire_reply_code(a, 10000, ca, sizeof ca, &va);
+    bool b_pending = par_no_reply(b);
+    /* B is still evaluating: it answers once released, with its value. */
+    par_ask(c, "(set cnGo 1)", 5000, code, sizeof code, &v);
+    wire_reply_code(b, 10000, cb, sizeof cb, &vb);
+    /* A's connection answers its next request. */
+    char cn[32]; int64_t vn = 0;
+    par_ask(a, "(+ 2 2)", 5000, cn, sizeof cn, &vn);
+    ray_sock_close(a); ray_sock_close(b); ray_sock_close(c);
+    serve_stop(dir);
+    TEST_ASSERT(running, "both spins running");
+    TEST_ASSERT_FMT(strcmp(ca, "cancel") == 0, "the cancelled request answers cancel: %s", ca);
+    TEST_ASSERT(b_pending, "the other request was still running after the cancel");
+    TEST_ASSERT_FMT(strcmp(cb, "value") == 0 && vb == 2, "the other request ends normally: %s %lld", cb, (long long)vb);
+    TEST_ASSERT_FMT(strcmp(cn, "value") == 0 && vn == 4, "the cancelled connection answers the next request: %s", cn);
+    PASS();
+}
+
+/* A client that hangs up mid-request frees its executor: its request is
+ * cancelled.  4 executors: one runs the closed client's spin; three new
+ * spins and the asks that watch them need all four, so the asks are
+ * answered only if the closed client's request ended. */
+static test_result_t test_ipc_par_close_cancels(void) {
+    const char* dir = "/tmp/ipc_par_close";
+    uint16_t port = par_server(dir);
+    if (!port) serve_stop(dir);
+    TEST_ASSERT(port, "server started");
+    ray_sock_t e = wire_connect(port), d = wire_connect(port);
+    char code[32];
+    int64_t v = 0;
+    par_ask(e, "(do (set clGo 0) (set clD 0) (set cl0 0) (set cl1 0) (set cl2 0))", 5000, code, sizeof code, &v);
+    par_send(d, PAR_SPIN("clD", "clGo", "9"));
+    bool d_running = par_wait_eq(e, "clD", 1, 10000);
+    ray_sock_close(d);
+    ray_sock_t s[3];
+    static const char* const q[3] = { PAR_SPIN("cl0", "clGo", "0"), PAR_SPIN("cl1", "clGo", "1"),
+                                      PAR_SPIN("cl2", "clGo", "2") };
+    static const char* const m[3] = { "cl0", "cl1", "cl2" };
+    for (int i = 0; i < 3; i++) { s[i] = wire_connect(port); par_send(s[i], q[i]); }
+    bool all = true;
+    for (int i = 0; i < 3 && all; i++) all = par_wait_eq(e, m[i], 1, 10000);
+    char gc[32]; int64_t gv = 0;
+    par_ask(e, "(set clGo 1)", 10000, gc, sizeof gc, &gv);
+    int64_t r[3] = { -1, -1, -1 };
+    char rc[32];
+    for (int i = 0; i < 3; i++) wire_reply_code(s[i], 10000, rc, sizeof rc, &r[i]);
+    for (int i = 0; i < 3; i++) ray_sock_close(s[i]);
+    ray_sock_close(e);
+    serve_stop(dir);
+    TEST_ASSERT(d_running, "the closed client's request was running");
+    TEST_ASSERT(all, "three new requests and their watcher ran: the closed client's request ended");
+    TEST_ASSERT(r[0] == 0 && r[1] == 1 && r[2] == 2, "the three spins answer once released");
+    PASS();
+}
+
+/* Many short requests from several connections at once: every one is
+ * answered.  The executors hand their replies to the loop thread through
+ * a wakeup; one lost there leaves a client waiting for good (bounded here). */
+static test_result_t test_ipc_par_many_short(void) {
+    const char* dir = "/tmp/ipc_par_many";
+    uint16_t port = par_server(dir);
+    if (!port) serve_stop(dir);
+    TEST_ASSERT(port, "server started");
+    enum { NC = 6, NR = 300 };
+    ray_sock_t s[NC];
+    for (int i = 0; i < NC; i++) s[i] = wire_connect(port);
+    int answered = 0, wrong = 0;
+    char code[32];
+    for (int r = 0; r < NR; r++) {
+        /* one request out on every connection, then every reply */
+        for (int i = 0; i < NC; i++) {
+            char q[64];
+            snprintf(q, sizeof q, "(+ %d %d)", r, i);
+            par_send(s[i], q);
+        }
+        for (int i = 0; i < NC; i++) {
+            int64_t v = -1;
+            if (strcmp(wire_reply_code(s[i], 10000, code, sizeof code, &v), "value") == 0) {
+                answered++;
+                if (v != r + i) wrong++;
+            }
+        }
+        if (answered != (r + 1) * NC) break;
+    }
+    for (int i = 0; i < NC; i++) ray_sock_close(s[i]);
+    serve_stop(dir);
+    TEST_ASSERT_FMT(answered == NC * NR, "%d of %d requests answered", answered, NC * NR);
+    TEST_ASSERT_EQ_I(wrong, 0);
+    PASS();
+}
+#endif
+
 /* ---- the SIGURG handler leaves errno as it found it ----------------------
  * The handler runs on whatever thread SIGURG lands on, between two of its
  * instructions.  Its recv(MSG_OOB) fails whenever there is no urgent byte
@@ -5781,6 +6050,14 @@ const test_entry_t ipc_entries[] = {
     { "ipc/time_sleep_cancel_urg_blocked", test_ipc_time_sleep_cancel_urg_blocked, ipc_setup, ipc_teardown },
     { "ipc/cancel_scoped_server_request", test_ipc_cancel_scoped_server_request, ipc_setup, ipc_teardown },
     { "ipc/cancel_scoped_client_ctrl_c",  test_ipc_cancel_scoped_client_ctrl_c,  ipc_setup, ipc_teardown },
+#if defined(__linux__)
+    { "ipc/par/short_overtakes_long",     test_ipc_par_short_overtakes_long,     ipc_setup, ipc_teardown },
+    { "ipc/par/conn_order",               test_ipc_par_conn_order,               ipc_setup, ipc_teardown },
+    { "ipc/par/readonly",                 test_ipc_par_readonly,                 ipc_setup, ipc_teardown },
+    { "ipc/par/cancel_one",               test_ipc_par_cancel_one,               ipc_setup, ipc_teardown },
+    { "ipc/par/close_cancels",            test_ipc_par_close_cancels,            ipc_setup, ipc_teardown },
+    { "ipc/par/many_short",               test_ipc_par_many_short,               ipc_setup, ipc_teardown },
+#endif
     { "ipc/sigurg_keeps_errno",         test_ipc_sigurg_keeps_errno,             ipc_setup, ipc_teardown },
     { "ipc/cancel_outer_byte_at_nested_start", test_ipc_cancel_outer_byte_at_nested_start, ipc_setup, ipc_teardown },
     { "ipc/listen_bind_addr",           test_ipc_listen_bind_addr,               ipc_setup, ipc_teardown },

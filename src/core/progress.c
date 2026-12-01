@@ -249,6 +249,10 @@ void ray_progress_span_set(uint64_t bytes_done) {
 }
 
 void ray_progress_span_end(void) {
+    /* Nothing to end unless a span began (a callback is set): no write at
+     * all then, so threads evaluating at once (the parallel read server)
+     * do not store into this single-query state. */
+    if (!g_span_total && !g_span_done && !g_span_base && !g_span_len) return;
     g_span_total = 0;
     g_span_done  = 0;
     g_span_base  = 0;
@@ -258,7 +262,7 @@ void ray_progress_span_end(void) {
 void ray_progress_end(void) {
     ray_progress_span_end();
     if (!g_cb) {
-        g_start_ns = 0;
+        if (g_start_ns) g_start_ns = 0;
         return;
     }
     if (g_showing) {

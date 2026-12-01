@@ -358,6 +358,17 @@ void ray_cache_llc_set_for_test(uint64_t bytes);
 void ray_parallel_begin(void);
 void ray_parallel_end(void);
 extern _Atomic(uint32_t) ray_parallel_flag;
+/* Set on a pool's worker threads for good, and on a dispatching thread for
+ * the length of its window (core/pool.c). */
+extern RAY_TLS bool ray_tl_dispatch;
+/* A dispatch is in flight that the calling thread must stay out of: its
+ * own (it runs inside one, as a worker or as the dispatcher), or, in the
+ * single-dispatcher process, any (ray_parallel_flag).  The parallel read
+ * server never raises the flag: each executor's pool is its own, so only
+ * the thread's own dispatch counts there. */
+static inline bool ray_par_active(void) {
+    return atomic_load_explicit(&ray_parallel_flag, memory_order_relaxed) != 0 || ray_tl_dispatch;
+}
 
 /* --------------------------------------------------------------------------
  * Semaphore (platform-specific, not in the public header)

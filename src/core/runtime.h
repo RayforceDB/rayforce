@@ -105,6 +105,9 @@ typedef struct {
     int32_t          rows_cond;
     int32_t          scope_depth;
     bool             restricted; /* -U connection on this stack */
+    /* With `restricted`: a request of the parallel read server (-r), which
+     * may still bind a plain global name (`set`, a top-level `let`). */
+    bool             ro_set;
     /* scope_depth when the restricted request began: frames at or below
      * it belong to the code it was dispatched from, not to the request */
     int32_t          restricted_base;

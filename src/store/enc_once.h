@@ -57,6 +57,7 @@ typedef ray_t* (*ray_enc_once_fn)(void* ctx, ray_enc_snap_t* fail);
 void     ray_enc_once_init(ray_enc_once_t* o);
 ray_t*   ray_enc_once_get(ray_enc_once_t* o, ray_t** slot, ray_enc_once_fn fn, void* ctx);
 uint32_t ray_enc_once_waiters(ray_enc_once_t* o);
+ray_t*   ray_enc_once_take_if(ray_enc_once_t* o, ray_t** slot, bool (*drop)(void* ctx), void* ctx);
 bool     ray_enc_code_transient(const char* code);
 void     ray_enc_snap_take(ray_enc_snap_t* s, ray_t* err);
 void     ray_enc_snap_set(ray_enc_snap_t* s, const char* code, const char* fmt, ...);

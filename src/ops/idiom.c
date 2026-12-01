@@ -27,6 +27,9 @@
 #include "table/table.h"   /* ray_table_col_meta */
 #include "mem/heap.h"
 #include <string.h>
+#if !defined(RAY_OS_WINDOWS) && !defined(RAY_OS_WASM)
+#include <pthread.h>
+#endif
 
 /* Local accessors mirroring ops/internal.h.  idiom.c includes "opt.h" (which
  * provides a non-static find_ext); including internal.h here would redefine
@@ -201,10 +204,10 @@ _Static_assert(sizeof(ray_idioms) / sizeof(ray_idioms[0]) <= RAY_IDIOM_MAX_ROWS,
 
 static int8_t first_idiom[RAY_IDIOM_OPCODE_CAP];
 static int8_t next_idiom [RAY_IDIOM_MAX_ROWS];
-static bool   index_built;
 
-static void build_index(void) {
-    if (index_built) return;
+/* Built once per process: queries on several threads at once (the
+ * parallel read server) all reach the first pass. */
+static void build_index_once(void) {
     memset(first_idiom, -1, sizeof(first_idiom));
     memset(next_idiom,  -1, sizeof(next_idiom));
     for (int i = 0; i < ray_idioms_count; i++) {
@@ -213,7 +216,18 @@ static void build_index(void) {
         next_idiom[i]   = first_idiom[op];
         first_idiom[op] = (int8_t)i;
     }
+}
+
+static void build_index(void) {
+#if defined(RAY_OS_WINDOWS) || defined(RAY_OS_WASM)
+    static bool index_built;
+    if (index_built) return;
+    build_index_once();
     index_built = true;
+#else
+    static pthread_once_t once = PTHREAD_ONCE_INIT;
+    pthread_once(&once, build_index_once);
+#endif
 }
 
 static bool is_ext_root(uint16_t opcode) {

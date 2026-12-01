@@ -1464,7 +1464,7 @@ _Atomic(uint64_t) ray_expr_bounded_narrows;
 #endif
 
 #define EXPR_BAIL(reason) do {                          \
-    ray_expr_bail_counts[(reason)]++;                   \
+    __atomic_fetch_add(&ray_expr_bail_counts[(reason)], 1, __ATOMIC_RELAXED); \
     return false;                                       \
 } while (0)
 
@@ -2390,7 +2390,7 @@ bool expr_compile(ray_graph_t* g, ray_t* tbl, ray_op_t* root, ray_expr_t* out, r
     if (xdom && ray_rowsel_meta(xdom)->nrows == ray_table_nrows(tbl))
         for (uint8_t i = 0; i < out->n_ins; i++)
             if (out->ins[i].xbar) { out->sel = xdom; break; }
-    ray_expr_compile_ok++;
+    __atomic_fetch_add(&ray_expr_compile_ok, 1, __ATOMIC_RELAXED);   /* compiled on several threads at once (-r) */
     return true;
 }
 

@@ -2664,6 +2664,143 @@ out:
 }
 #endif
 
+/* --------------------------------------------------------------------------
+ * The shared worker set and its core tokens (the parallel read server, -r):
+ * one set of T - 1 workers serves every dispatching thread, each through a
+ * window of its own; the windows share T tokens.  A request holds one; a
+ * window assigns only as many idle workers as it takes tokens, and each
+ * worker gives its token back once its window lets it go.  So (a) a window
+ * alone takes every core, (b) a window takes no more than is free, its
+ * tasks all run all the same (its participants drain the ranges of the
+ * workers it did not get), and (c) two dispatchers run at most one task
+ * more at once than there are tokens (the second dispatcher's own core),
+ * on T - 1 worker threads in all.
+ * -------------------------------------------------------------------------- */
+typedef struct {
+    _Atomic(int) running;
+    _Atomic(int) max;
+    _Atomic(int64_t) calls;
+    _Atomic(uint64_t) workers;   /* bit per worker id that ran a task */
+    _Atomic(int) wrunning;       /* tasks running on workers (id > 0) */
+    _Atomic(int) wmax;
+    _Atomic(int) holding;        /* dispatchers holding their core */
+} tok_ctx_t;
+
+static void tok_task(void* raw, uint32_t wid, int64_t start, int64_t end) {
+    (void)start; (void)end;
+    tok_ctx_t* c = (tok_ctx_t*)raw;
+    int now = atomic_fetch_add(&c->running, 1) + 1;
+    int m = atomic_load(&c->max);
+    while (now > m && !atomic_compare_exchange_weak(&c->max, &m, now)) { }
+    if (wid < 64) atomic_fetch_or(&c->workers, UINT64_C(1) << wid);
+    if (wid) {
+        int w = atomic_fetch_add(&c->wrunning, 1) + 1;
+        /* counted only while both requests hold their core */
+        int wm = atomic_load(&c->wmax);
+        while (atomic_load(&c->holding) == 2 && w > wm &&
+               !atomic_compare_exchange_weak(&c->wmax, &wm, w)) { }
+    }
+    int64_t t_end = ray_profile_now_ns() + 200000;   /* overlap, so a breach shows */
+    while (ray_profile_now_ns() < t_end) { }
+    if (wid) atomic_fetch_sub(&c->wrunning, 1);
+    atomic_fetch_sub(&c->running, 1);
+    atomic_fetch_add(&c->calls, 1);
+}
+
+typedef struct {
+    tok_ctx_t*  ctx;
+    int         rounds;
+    bool        ok;
+} tok_thread_t;
+
+static void tok_thread(void* raw) {
+    tok_thread_t* t = (tok_thread_t*)raw;
+    ray_heap_init();
+    ray_pool_t win;
+    t->ok = ray_pool_create_virtual(&win) == RAY_OK;
+    if (t->ok) {
+        ray_pool_bind(&win);
+        ray_pool_tokens_hold();
+        /* both hold their core before either dispatches: every window then
+         * has T - 2 tokens to share */
+        atomic_fetch_add(&t->ctx->holding, 1);
+        while (atomic_load(&t->ctx->holding) < 2) sched_yield();
+        for (int r = 0; r < t->rounds; r++) ray_pool_dispatch_n(&win, tok_task, t->ctx, 64);
+        atomic_fetch_sub(&t->ctx->holding, 1);
+        ray_pool_tokens_unhold();
+        ray_pool_bind(NULL);
+    }
+    /* freed once the set is stopped: a worker may still be leaving it */
+    t->ok = t->ok && ray_pool_total_workers(&win) == ray_pool_size();
+    ray_heap_abandon();
+}
+
+/* Every token back once the workers have let their windows go (each gives
+ * its own back as it does): bounded wait on the count itself. */
+static bool tok_all_back(int32_t total) {
+    int64_t t_end = ray_profile_now_ns() + (int64_t)5e9;
+    while (ray_pool_tokens_free() != total && ray_profile_now_ns() < t_end) sched_yield();
+    return ray_pool_tokens_free() == total;
+}
+
+static test_result_t test_pool_tokens_shared(void) {
+    ray_heap_init();
+    const int32_t T = 4;
+    TEST_ASSERT_EQ_I(ray_pool_shared_start((uint32_t)T), RAY_OK);
+    uint32_t set = ray_pool_shared_workers();
+    ray_pool_t* mine = ray_pool_get();   /* this thread's window */
+    bool have = mine && mine->virt && ray_pool_total_workers(mine) == (uint32_t)T;
+
+    /* (a) alone: the request's own core and T - 1 more. */
+    tok_ctx_t c0 = {0};
+    ray_pool_tokens_hold();
+    if (have) ray_pool_dispatch_n(mine, tok_task, &c0, 64);
+    uint32_t alone = have ? mine->last_grant : 0;
+    /* (b) nothing free (other requests hold every core): no worker woken,
+     * every task run. */
+    for (int i = 1; i < T; i++) ray_pool_tokens_hold();
+    bool back_a = tok_all_back(0);
+    tok_ctx_t c1 = {0};
+    if (have) ray_pool_dispatch_n(mine, tok_task, &c1, 64);
+    uint32_t starved = have ? mine->last_grant : 99;
+    int32_t free_during = ray_pool_tokens_free();
+    for (int i = 0; i < T; i++) ray_pool_tokens_unhold();
+    bool back_b = tok_all_back(T);
+
+    /* (c) two dispatchers at once, each with a window of its own. */
+    tok_ctx_t c2 = {0};
+    tok_thread_t a = { &c2, 20, false }, b = { &c2, 20, false };
+    ray_thread_t ta, tb;
+    ray_thread_create(&ta, tok_thread, &a);
+    ray_thread_create(&tb, tok_thread, &b);
+    ray_thread_join(ta);
+    ray_thread_join(tb);
+    bool back_c = tok_all_back(T);
+
+    ray_pool_shared_stop();
+    ray_heap_destroy();
+
+    TEST_ASSERT_EQ_I(set, (uint32_t)T - 1);
+    TEST_ASSERT(have, "the starting thread has a window of the set, W = T");
+    TEST_ASSERT_EQ_I(atomic_load(&c0.calls), 64);
+    TEST_ASSERT_FMT(alone == (uint32_t)T - 1, "a window alone woke %u workers, want %d", alone, T - 1);
+    TEST_ASSERT(back_a, "the window's workers gave their tokens back");
+    TEST_ASSERT_FMT(starved == 0, "with no token free a window woke %u workers", starved);
+    TEST_ASSERT_EQ_I(free_during, 0);
+    TEST_ASSERT_EQ_I(atomic_load(&c1.calls), 64);
+    TEST_ASSERT(back_b, "every token back after the held ones were returned");
+    TEST_ASSERT(a.ok && b.ok, "each dispatcher had a window of the one set");
+    TEST_ASSERT_EQ_I(atomic_load(&c2.calls), 2 * 20 * 64);
+    TEST_ASSERT_FMT(atomic_load(&c2.max) <= T + 1, "two dispatchers ran %d tasks at once on %d tokens",
+                    atomic_load(&c2.max), T);
+    TEST_ASSERT_FMT(atomic_load(&c2.wmax) <= T - 2, "workers ran %d tasks at once while two requests held %d of %d cores",
+                    atomic_load(&c2.wmax), 2, T);
+    /* ids 0 (the dispatchers) and the set's 1..T-1: no worker of its own */
+    TEST_ASSERT_FMT((atomic_load(&c2.workers) >> T) == 0, "a task ran on worker id >= %d", T);
+    TEST_ASSERT(back_c, "every token back after both dispatchers");
+    PASS();
+}
+
 const test_entry_t pool_entries[] = {
 #if defined(__linux__) || defined(__APPLE__)
     { "pool/auto_all_logical_cpus", test_auto_all_logical_cpus, NULL, NULL },
@@ -2683,6 +2820,7 @@ const test_entry_t pool_entries[] = {
     { "pool/dispatch_small",        test_dispatch_small,        NULL, NULL },
     { "pool/dispatch_n_small",      test_dispatch_n_small,      NULL, NULL },
     { "pool/dispatch_narrow",       test_dispatch_narrower_than_pool, NULL, NULL },
+    { "pool/tokens_shared",         test_pool_tokens_shared,    NULL, NULL },
     { "pool/dispatch_n_ring_grow",  test_dispatch_n_ring_growth, NULL, NULL },
     { "pool/dispatch_ring_grow",    test_dispatch_ring_growth,  NULL, NULL },
     { "pool/dispatch_n_cancelled",  test_dispatch_n_cancelled,  NULL, NULL },

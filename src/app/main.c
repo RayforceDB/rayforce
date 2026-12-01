@@ -31,6 +31,7 @@
 #include "core/termesc.h"   /* argv, paths and hosts printed escaped (#1935) */
 #include "app/repl.h"
 #include "core/runtime.h"
+#include "core/ipc_par.h"
 #include "store/journal.h"
 #include "ops/internal.h"
 #include "ops/idxop.h"
@@ -91,7 +92,7 @@ static int64_t parse_size_arg(const char* s) {
 static const char* const k_known_flags[] = {
     "-i", "--interactive", "-p", "--port", "-c", "--cores",
     "-t", "--timeit", "-Q", "--querylog", "-f", "--file",
-    "-u", "-U", "-l", "-L", "--log-posts", "-m", "--mem", "-h", "--help",
+    "-u", "-U", "-l", "-L", "--log-posts", "-m", "--mem", "-r", "--read-only", "-h", "--help",
     "--",   /* the app-args terminator is not a value either */
     NULL
 };
@@ -146,6 +147,7 @@ int main(int argc, char** argv) {
     const char* log_base = NULL;
     ray_journal_mode_t log_mode = RAY_JOURNAL_OFF;
     int log_posts = -1;    /* --log-posts N: journal async requests too; -1 unset */
+    int read_only = -1;    /* -r K: parallel read server with K executors (0 = default); -1 off */
 
     /* Parse args. Supported flags:
      *   -f FILE          run script file
@@ -264,6 +266,18 @@ int main(int argc, char** argv) {
             }
             log_posts = (parsed != 0);
         }
+        else if (strcmp(argv[i], "-r") == 0 || strcmp(argv[i], "--read-only") == 0) {
+            const char* flag = argv[i];
+            const char* v = flag_value(argc, argv, &i, flag);
+            if (!v) { ray_runtime_destroy(rt); return 2; }
+            int64_t parsed;
+            if (!parse_sys_int_arg(v, true, true, &parsed) || parsed > 255) {
+                ray_esc_fprintf(stderr, "error: %s expects an executor count in 0..255, got '%s'\n", flag, v);
+                ray_runtime_destroy(rt);
+                return 2;
+            }
+            read_only = (int)parsed;
+        }
         else if (strcmp(argv[i], "-m") == 0 || strcmp(argv[i], "--mem") == 0) {
             const char* mv = flag_value(argc, argv, &i, argv[i]);
             if (!mv) { ray_runtime_destroy(rt); return 2; }
@@ -278,7 +292,7 @@ int main(int argc, char** argv) {
         else if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
             fprintf(stdout,
                 "usage: %s [-f file] [-p port] [-c cores] [-t 0|1] [-Q 0|1] [-i]"
-                " [-u PW | -U PW] [-l BASE | -L BASE] [--log-posts N] [-m SIZE] [file.rfl] [-- app args]\n"
+                " [-u PW | -U PW] [-l BASE | -L BASE] [--log-posts N] [-m SIZE] [-r K] [file.rfl] [-- app args]\n"
                 "  -f, --file FILE     run script file (or pass as a positional arg);\n"
                 "                      FILE may be a pipe or FIFO, and - is stdin\n"
                 "  -p, --port PORT     listen for IPC clients on PORT (all interfaces)\n"
@@ -298,6 +312,9 @@ int main(int argc, char** argv) {
                 "  -L BASE             enable journal logging with fsync per write\n"
                 "      --log-posts N   journal async requests (.ipc.post) too (N != 0);\n"
                 "                      off by default, see (.log.posts)\n"
+                "  -r, --read-only K   serve requests in parallel on K executors that share\n"
+                "                      the cores (0: RAYFORCE_READERS or 4); requests are\n"
+                "                      read-only: writes are refused, `set` of a global works\n"
                 "  -m, --mem SIZE      RAM budget (e.g. 4G, 512M); allocations past it\n"
                 "                      spill to disk instead of OOM (default: RAM or the\n"
                 "                      cgroup limit, less a quarter: 3G to half of it)\n"
@@ -448,6 +465,32 @@ int main(int argc, char** argv) {
         }
     }
 
+    /* The parallel read server: after the startup script (which may load
+     * and write as it likes), before the loop serves anything. */
+    if (read_only >= 0) {
+        if (!(port > 0) || !poll) {
+            fprintf(stderr, "error: -r needs a listener (-p)\n");
+            rc = 2;
+            goto done;
+        }
+        if (log_base) {
+            fprintf(stderr, "error: -r serves read-only requests; it cannot journal (-l/-L)\n");
+            rc = 2;
+            goto done;
+        }
+        if (timeit_init || qlog_init)
+            fprintf(stderr, "warning: -t/-Q profile one query at a time; off under -r\n");
+        g_ray_profile.active = false;
+        ray_err_t pe = ray_ipc_par_start(poll, read_only, n_cores > 0 ? n_cores : 0);
+        if (pe != RAY_OK) {
+            fprintf(stderr, "error: cannot start the parallel read server (%d)\n", (int)pe);
+            rc = 2;
+            goto done;
+        }
+        fprintf(stderr, "parallel read server: %d executors sharing %u cores\n",
+                ray_ipc_par_executors(), n_cores > 0 ? (unsigned)n_cores : ray_pool_size());
+    }
+
     /* REPL or pure server mode.
      *
      * Auto-detect server-only when launched as a daemon-style service:
@@ -499,6 +542,7 @@ int main(int argc, char** argv) {
     }
 
 done:
+    ray_ipc_par_stop();
     /* Flush + close the journal before the rest of the runtime tears
      * down — fclose triggers a final fflush, which is what `-l` mode
      * relies on for "best-effort" durability at clean shutdown. */

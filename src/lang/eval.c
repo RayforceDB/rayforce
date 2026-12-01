@@ -166,6 +166,9 @@ static void affine_sum_cache_clear(void) {
  * the signal handlers set the bits and read the request owner. */
 #define CANCEL_PROCESS 1u
 #define CANCEL_REQUEST 2u
+/* Some request of the parallel read server was cancelled (ray_cancel_exec):
+ * the request's own pool says whose. */
+#define CANCEL_EXEC    4u
 static _Atomic unsigned g_eval_interrupted = 0;
 _Static_assert(ATOMIC_INT_LOCK_FREE == 2,
                "the interrupt flag is set from signal handlers: it must be lock-free");
@@ -196,6 +199,7 @@ static bool cancel_on_request_thread(void) {
 
 /* Whether the cancels pending in `w` are addressed to the calling thread. */
 static bool cancel_applies(unsigned w) {
+    if ((w & CANCEL_EXEC) && ray_pool_req_cancelled_here()) return true;
     bool req = cancel_on_request_thread();
     if ((w & CANCEL_REQUEST) && req) return true;
     if (w & CANCEL_PROCESS)
@@ -282,8 +286,28 @@ void ray_cancel_request(void) {
         ray_cancel();
 }
 bool ray_request_cancelled(void) {
-    return (atomic_load_explicit(&g_eval_interrupted, memory_order_acquire) & CANCEL_REQUEST) &&
-           cancel_on_request_thread();
+    unsigned w = atomic_load_explicit(&g_eval_interrupted, memory_order_acquire);
+    if ((w & CANCEL_EXEC) && ray_pool_req_cancelled_here()) return true;
+    return (w & CANCEL_REQUEST) && cancel_on_request_thread();
+}
+
+/* ── The parallel read server's request cancel (src/core/ipc_par.c) ──
+ * Each executor evaluates its requests on a pool of its own, so the cancel
+ * of one request is a flag on that pool, which its thread and its workers
+ * read (ray_pool_req_cancelled_here); the CANCEL_EXEC bit only sends the
+ * checkpoints to look.  The bit is cleared when no registered pool has a
+ * cancel left, and set again if one came while it was being cleared. */
+void ray_cancel_exec(ray_pool_t* pool) {   /* async-signal-safe */
+    atomic_store(&pool->req_cancel, 1);
+    atomic_store(&pool->cancelled, 1);
+    atomic_fetch_or(&g_eval_interrupted, CANCEL_EXEC);
+}
+void ray_cancel_exec_clear(ray_pool_t* pool) {
+    atomic_store(&pool->req_cancel, 0);
+    atomic_store(&pool->cancelled, 0);
+    if (!(atomic_load(&g_eval_interrupted) & CANCEL_EXEC) || ray_pool_any_req_cancel()) return;
+    atomic_fetch_and(&g_eval_interrupted, ~CANCEL_EXEC);
+    if (ray_pool_any_req_cancel()) atomic_fetch_or(&g_eval_interrupted, CANCEL_EXEC);
 }
 
 /* A request starts on the calling thread: it owns the request cancel, which
@@ -553,7 +577,9 @@ bool ray_fn_restricted_named(const ray_t* fn_obj) {
 }
 
 static inline bool fn_is_restricted(ray_t* fn_obj) {
-    return __VM->restricted && (fn_obj->attrs & RAY_FN_RESTRICTED) && !ray_fn_restricted_named(fn_obj);
+    return __VM->restricted && (fn_obj->attrs & RAY_FN_RESTRICTED) && !ray_fn_restricted_named(fn_obj) &&
+           !(__VM->ro_set && fn_obj->type == RAY_BINARY &&
+             (ray_binary_fn)(uintptr_t)fn_obj->i64 == ray_set_fn);
 }
 
 /* A lambda the server marked with .sys.trust, called by restricted code:
@@ -6005,7 +6031,7 @@ op_storeglobal: {
     ray_t *name_obj = cpool[idx];
     /* `set` returns its value, so the result must stay on the stack;
      * PEEK rather than POP.  ray_env_set retains its own ref. */
-    if (RAY_UNLIKELY(__VM->restricted)) {
+    if (RAY_UNLIKELY(__VM->restricted && !__VM->ro_set)) {
         ray_release(POP());
         vm_err_obj = ray_error("access", "restricted");
         goto vm_error;
@@ -6024,7 +6050,7 @@ op_storeglobal_w: {
     uint16_t idx = (uint16_t)((code[ip] << 8) | code[ip + 1]);
     ip += 2;
     ray_t *name_obj = cpool[idx];
-    if (RAY_UNLIKELY(__VM->restricted)) {
+    if (RAY_UNLIKELY(__VM->restricted && !__VM->ro_set)) {
         ray_release(POP());
         vm_err_obj = ray_error("access", "restricted");
         goto vm_error;

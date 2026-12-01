@@ -27,6 +27,7 @@
 
 #include "store/enccol.h"    /* ray_enccol_cache_trim after a request */
 #include "core/ipc.h"
+#include "core/ipc_par.h"
 #include "core/ipc_limits.h"
 #include "core/mcast.h"
 #include "core/timer.h"
@@ -1005,7 +1006,9 @@ static ray_t* eval_payload(uint8_t* payload, size_t payload_len,
     if (!(hdr->flags & RAY_IPC_FLAG_VERBOSE))
         return eval_payload_core(payload, payload_len, hdr);
 
-    FILE* cap = ipc_tmpfile();
+    /* The process's stdout is one for every request the parallel read
+     * server runs at once: the capture comes back empty there. */
+    FILE* cap = ray_ipc_par_on() ? NULL : ipc_tmpfile();
     int saved_out = -1, saved_err = -1;
     bool capturing = false;
 
@@ -1068,6 +1071,127 @@ static ray_t* eval_payload(uint8_t* payload, size_t payload_len,
     return response;
 }
 
+/* The reply frame of `result` (header and body in one buffer), as
+ * send_response_impl writes it, for a sender on another thread: the
+ * parallel read server builds it on the executor and the event loop writes
+ * it.  NULL when even the error stand-in cannot be serialized. */
+static ray_poll_buf_t* reply_frame_build(ray_t* result, size_t threshold, uint8_t extra_flags)
+{
+    ray_serde_fail_clear();
+    int64_t ser_size = ray_serde_size(result);
+    ray_t* fallback = NULL;
+    if (!ray_ipc_body_size_ok(ser_size)) {
+        if (ser_size > RAY_IPC_BODY_MAX_BYTES) {
+            fallback = ray_error("io", "IPC result exceeds the 256 MiB decoded payload limit");
+        } else {
+            const char* fcode = ray_serde_fail_code();
+            if (fcode) {
+                char code[8], msg[256];
+                snprintf(code, sizeof code, "%s", fcode);
+                snprintf(msg, sizeof msg, "%s", ray_error_msg() ? ray_error_msg() : "");
+                fallback = ray_error(code, "%s", msg);
+            } else {
+                fallback = ray_error("type", "result of type %s is not serializable over IPC",
+                                     result ? ray_type_name(result->type) : "null");
+            }
+        }
+        if (!fallback) return NULL;
+        result   = fallback;
+        ser_size = ray_serde_size(result);
+        if (!ray_ipc_body_size_ok(ser_size)) { ray_error_free(fallback); return NULL; }
+    }
+    const size_t H = sizeof(ray_ipc_header_t);
+    ray_poll_buf_t* frame = ray_poll_buf_new((int64_t)H + ser_size);
+    if (!frame) { if (fallback) ray_error_free(fallback); return NULL; }
+    if (ray_ser_raw(frame->data + H, result) != ser_size) {
+        ray_poll_buf_free(frame);
+        if (fallback) { ray_error_free(fallback); return NULL; }
+        fallback = ray_error("io", "result could not be serialized over IPC");
+        result   = fallback;
+        ser_size = ray_serde_size(result);
+        frame = ray_ipc_body_size_ok(ser_size) ? ray_poll_buf_new((int64_t)H + ser_size) : NULL;
+        if (!frame || ray_ser_raw(frame->data + H, result) != ser_size) {
+            if (frame) ray_poll_buf_free(frame);
+            ray_error_free(fallback);
+            return NULL;
+        }
+    }
+    uint8_t flags = 0;
+    int64_t body = ser_size;
+    if ((size_t)ser_size > threshold) {
+        ray_poll_buf_t* cf = ray_poll_buf_new((int64_t)H + 4 + ser_size);
+        if (cf) {
+            size_t clen = ray_ipc_compress_at(frame->data + H, (size_t)ser_size,
+                                              cf->data + H + 4, (size_t)ser_size, threshold);
+            if (clen > 0 && clen + 4 < (size_t)ser_size) {
+                uint32_t uncomp = (uint32_t)ser_size;
+                memcpy(cf->data + H, &uncomp, 4);
+                ray_poll_buf_free(frame);
+                frame = cf;
+                body  = (int64_t)clen + 4;
+                flags = RAY_IPC_FLAG_COMPRESSED;
+            } else {
+                ray_poll_buf_free(cf);
+            }
+        }
+    }
+    ray_ipc_header_t hdr = {
+        .prefix  = RAY_SERDE_PREFIX,
+        .version = RAY_SERDE_WIRE_VERSION,
+        .flags   = (uint8_t)(flags | extra_flags),
+        .endian  = RAY_SERDE_ENDIAN,
+        .msgtype = RAY_IPC_MSG_RESP,
+        .size    = body,
+    };
+    memcpy(frame->data, &hdr, H);
+    frame->size = (int64_t)H + body;
+    frame->offset = 0;
+    if (fallback) ray_error_free(fallback);
+    return frame;
+}
+
+ray_poll_buf_t* ray_ipc_par_eval(const ray_ipc_par_peer_t* peer, const ray_ipc_header_t* hdr_in,
+                                 uint8_t* payload, size_t len, bool cancelled)
+{
+    ray_ipc_header_t hdr = *hdr_in;
+    /* Read-only: what -U refuses is refused, but a plain global may be
+     * bound (`set`), unless the connection itself is a -U one. */
+    ray_restrict_save_t prev_restricted;
+    ray_eval_restrict_enter(true, &prev_restricted);
+    bool prev_ro = __VM->ro_set;
+    __VM->ro_set = !peer->restricted;
+    /* `.ipc.handle` answers the connection; its poll is the loop's, which
+     * this thread must not drive. */
+    int64_t prev_handle = ipc_ctx_handle();
+    ray_poll_t* prev_poll = ipc_ctx_poll();
+    ipc_ctx_set(peer->id, NULL);
+
+    ray_t* result;
+    if (cancelled) {
+        result = ray_error("cancel", "interrupted");
+    } else {
+        g_reply_trace = (ipc_reply_trace_t){
+            .want = hdr.msgtype == RAY_IPC_MSG_SYNC && (peer->peer_caps & RAY_IPC_CAP_ETRACE),
+            .restricted = true,
+        };
+        result = eval_payload(payload, len, &hdr);
+        g_reply_trace = (ipc_reply_trace_t){0};
+    }
+
+    ipc_ctx_set(prev_handle, prev_poll);
+    __VM->ro_set = prev_ro;
+    ray_eval_restrict_leave(&prev_restricted);
+
+    ray_poll_buf_t* frame = NULL;
+    if (hdr.msgtype == RAY_IPC_MSG_SYNC) {
+        bool prev = ray_serde_error_trace(peer->peer_caps & RAY_IPC_CAP_ETRACE);
+        frame = reply_frame_build(result, peer->threshold, 0);
+        ray_serde_error_trace(prev);
+    }
+    ipc_drop(result);
+    return frame;
+}
+
 /* ======================================================================
  * Poll-based IPC (new API)
  * ====================================================================== */
@@ -1121,6 +1245,9 @@ typedef struct {
     /* When the connection was accepted or opened (RAY_TIMESTAMP units), for
      * (.ipc.handles). */
     int64_t          opened_ns;
+    /* The parallel read server's state of this connection (core/ipc_par.c),
+     * made on its first request; NULL otherwise. */
+    ray_ipc_par_conn_t* par;
 } ray_ipc_conn_data_t;
 
 /* Send `result` as the reply on `sel`.  An error goes with the frames hung
@@ -1417,6 +1544,8 @@ static void ipc_sigurg_handler(int sig)
         ray_cancel_request();
     if (took) atomic_store_explicit(&g_ipc_oob_taken, 1, memory_order_seq_cst);
     atomic_fetch_sub_explicit(&g_ipc_oob_busy, 1, memory_order_seq_cst);
+    /* The parallel read server: the requests its executors run. */
+    ray_ipc_par_sigurg();
     errno = saved_errno;
 }
 #endif
@@ -1797,6 +1926,17 @@ static ray_t* ipc_read_payload(ray_poll_t* poll, ray_selector_t* sel)
         return NULL;
     }
 
+    /* The parallel read server: an executor evaluates it, and its reply
+     * comes back to this thread to be written (core/ipc_par.c). */
+    if (ray_ipc_par_on()) {
+        ray_ipc_par_peer_t peer = {
+            .id = id, .fd = (int)sel->fd, .cd = cd, .restricted = cd->restricted,
+            .peer_caps = cd->peer_caps, .threshold = cd->compress_threshold,
+        };
+        ray_ipc_par_submit(poll, &cd->par, &peer, &hdr, payload);
+        return NULL;
+    }
+
     ray_restrict_save_t prev_restricted;
     ray_eval_restrict_enter(cd->restricted, &prev_restricted);
 
@@ -1923,8 +2063,12 @@ static void ipc_on_close(ray_poll_t* poll, ray_selector_t* sel)
 #ifdef RAY_IPC_XPORT
         shm_offers_drop_conn(poll, sel->id, cd);
 #endif
+        /* A request of it still running keeps the socket open: its cancel
+         * byte is read there; the read server closes it once it ends. */
+        bool kept = cd->par && ray_ipc_par_conn_close(cd->par);
         ray_sys_free(sel->data);
         sel->data = NULL;
+        if (kept) return;
     }
     ray_sock_close((ray_sock_t)sel->fd);
 }

@@ -39,6 +39,7 @@
 #include "mem/heap.h"            /* ray_heap_anon_watermark: the trim budget */
 #include "core/block.h"          /* ray_block_size: what a kept decode occupies */
 #include "lang/eval.h"           /* ray_eval_depth: the trim waits for the statement */
+#include "mem/qsbr.h"            /* the cache under requests running at once */
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
@@ -82,7 +83,7 @@ static void dec_unlink(ray_enccol_t* e) {   /* under the lock */
  * the parted decode holds them (rc 2), and under their own entries once it
  * is dropped (rc 1), so each is counted once whichever holds it. */
 static int64_t dec_bytes(const ray_enccol_t* e) {
-    ray_t* d = e->decoded;
+    ray_t* d = __atomic_load_n(&e->decoded, __ATOMIC_ACQUIRE);
     if (!d || ray_atomic_load(&d->rc) > 1) return 0;
     int64_t b = (int64_t)ray_block_size(d);
     if (e->kind == RAY_ENCCOL_PARTED) {
@@ -100,8 +101,11 @@ static int64_t dec_bytes(const ray_enccol_t* e) {
 }
 
 static void dec_note(ray_enccol_t* e) {
-    atomic_store_explicit(&e->dec_used, atomic_load_explicit(&g_dec_stmt, memory_order_relaxed),
-                          memory_order_relaxed);
+    /* With requests running at once the stamp is taken before the decode is
+     * handed out (ray_enccol_materialize), from the request epochs. */
+    if (!ray_qsbr_on())
+        atomic_store_explicit(&e->dec_used, atomic_load_explicit(&g_dec_stmt, memory_order_relaxed),
+                              memory_order_relaxed);
     if (atomic_load_explicit(&e->dec_listed, memory_order_acquire)) return;
     dec_lock();
     if (!atomic_load_explicit(&e->dec_listed, memory_order_relaxed) && e->decoded) {
@@ -127,13 +131,56 @@ int64_t ray_enccol_cache_bytes(void) {
     return total;
 }
 
+/* The decode cache with requests running at once (the parallel read
+ * server): a request may hold any decode it was handed, borrowed, until it
+ * ends.  Each hand-out stamps the decode with the request epoch of the
+ * moment, before the decode is read (ray_enccol_materialize); a decode
+ * stamped below the begin epoch of every running request is no running
+ * request's, and is dropped under its once's lock with the stamp looked at
+ * again there, so a hand-out racing the drop either stamped first (kept)
+ * or reads the reset once after (decodes again). */
+typedef struct { ray_enccol_t* e; uint64_t min; } dec_drop_ctx_t;
+static bool dec_drop_ok(void* raw) {
+    dec_drop_ctx_t* c = (dec_drop_ctx_t*)raw;
+    return atomic_load(&c->e->dec_used) < c->min;
+}
+
+static void dec_trim_shared(int64_t cap) {
+    dec_lock();
+    int64_t total = dec_total_locked();
+    uint64_t min = ray_qsbr_min_active();
+    int64_t tries = 0;
+    for (ray_enccol_t* e = g_dec_head; e; e = e->dec_next) tries++;
+    while (total > cap && tries-- > 0) {
+        ray_enccol_t* v = NULL;
+        uint64_t vu = 0; int64_t vb = 0;
+        for (ray_enccol_t* e = g_dec_head; e; e = e->dec_next) {
+            int64_t  b = dec_bytes(e);
+            if (b == 0) continue;
+            uint64_t u = atomic_load(&e->dec_used);
+            if (u >= min) continue;          /* a running request may hold it */
+            if (!v || u < vu || (u == vu && b > vb)) { v = e; vu = u; vb = b; }
+        }
+        if (!v) break;
+        dec_drop_ctx_t ctx = { v, min };
+        ray_t* d = ray_enc_once_take_if(&v->once, &v->decoded, dec_drop_ok, &ctx);
+        if (!d) continue;
+        dec_unlink(v);
+        ray_idx_lazy_forget(d);
+        ray_release(d);
+        total = dec_total_locked();
+    }
+    dec_unlock();
+}
+
 void ray_enccol_cache_trim(void) {
     uint64_t stmt = atomic_fetch_add_explicit(&g_dec_stmt, 1, memory_order_relaxed);
     int64_t wm = ray_heap_anon_watermark();
     if (wm <= 0) return;
     if (ray_eval_depth() > 0) return;     /* a statement is still on the stack */
-    if (atomic_load_explicit(&ray_parallel_flag, memory_order_acquire) != 0) return;
+    if (ray_par_active()) return;
     int64_t cap = wm / 4;
+    if (ray_qsbr_on()) { dec_trim_shared(cap); return; }
     dec_lock();
     int64_t total = dec_total_locked();
     while (total > cap) {
@@ -2794,6 +2841,7 @@ ray_t* ray_enccol_materialize(ray_t* encv) {
      * permanent property of the file, and workers can have distinct state. */
     if ((e->type == RAY_F32 || e->type == RAY_F64) && !ray_enc_fp_env_ok())
         return ray_error("fpenv", "column %s: " RAY_ENC_FPENV_MSG, EPATH(e->path));
+    if (ray_qsbr_on()) atomic_store(&e->dec_used, ray_qsbr_now());
     ray_t* r = ray_enc_once_get(&e->once, &e->decoded,
                                 e->kind == RAY_ENCCOL_PARTED ? enc_materialize_parted : enc_materialize_single, e);
     if (r && !RAY_IS_ERR(r)) dec_note(e);
@@ -2925,7 +2973,7 @@ ray_t* ray_enccol_decoded_peek(ray_t* encv) {
     ray_enccol_t* e = ray_enccol_of(encv);
     if (!e) return NULL;
     if (atomic_load_explicit(&e->once.state, memory_order_acquire) != RAY_ENC_ONCE_DONE) return NULL;
-    return e->decoded;
+    return __atomic_load_n(&e->decoded, __ATOMIC_ACQUIRE);
 }
 
 void ray_enccol_chunk_stat(const ray_enccol_t* e, int64_t c, ray_enc_chunk_stat_t* out) {
