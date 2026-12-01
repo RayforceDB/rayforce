@@ -34,6 +34,7 @@
 #include "core/platform.h"   /* RAY_OS_WINDOWS */
 #include "lang/env.h"
 #include "lang/inspect.h"
+#include "mem/sys.h"
 #include "table/sym.h"
 
 /* Forward decls of the bare runtime accessors — defined in
@@ -238,9 +239,15 @@ static const char* type_label_short(ray_t* v) {
 
 static ray_t* h_env(ray_t* arg, ray_syscmd_ctx_t* ctx) {
     (void)arg;
-    int64_t sym_ids[512];
-    ray_t*  vals[512];
-    int32_t n = ray_env_list(sym_ids, vals, 512);
+    int32_t cap = ray_env_global_count();
+    int64_t* sym_ids = cap > 0 ? (int64_t*)ray_sys_alloc((size_t)cap * sizeof(int64_t)) : NULL;
+    ray_t**  vals = cap > 0 ? (ray_t**)ray_sys_alloc((size_t)cap * sizeof(ray_t*)) : NULL;
+    if (cap > 0 && (!sym_ids || !vals)) {
+        if (sym_ids) ray_sys_free(sym_ids);
+        if (vals) ray_sys_free(vals);
+        return ray_error("oom", NULL);
+    }
+    int32_t n = cap > 0 ? ray_env_list(sym_ids, vals, cap) : 0;
     if (ctx && ctx->repl) {
         for (int32_t i = 0; i < n; i++) {
             ray_t* s = ray_sym_str(sym_ids[i]);
@@ -248,8 +255,12 @@ static ray_t* h_env(ray_t* arg, ray_syscmd_ctx_t* ctx) {
             ray_esc_fprintf(stdout, "  %-20s %s\n", name, type_label_short(vals[i]));
         }
         fprintf(stdout, "(%d entries)\n", n);
+        if (sym_ids) ray_sys_free(sym_ids);
+        if (vals) ray_sys_free(vals);
         return NULL;
     }
+    if (sym_ids) ray_sys_free(sym_ids);
+    if (vals) ray_sys_free(vals);
     /* Non-REPL: just return the count.  Returning the full env as a
      * Rayfall list is doable but not needed for the .sys.cmd "env"
      * use case (which is purely informational). */

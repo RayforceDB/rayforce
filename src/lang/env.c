@@ -88,15 +88,63 @@ static inline void env_unlock(void) {
     atomic_store_explicit(&g_env_lock, 0, memory_order_release);
 }
 
-#define ENV_CAP 1024
-#define ENV_WRITE_INDEX_BITS 11
-#define ENV_WRITE_INDEX_CAP (1u << ENV_WRITE_INDEX_BITS)
-_Static_assert(ENV_CAP < UINT16_MAX, "write index stores slot plus one");
-_Static_assert(ENV_WRITE_INDEX_CAP >= 2 * ENV_CAP, "write index needs empty buckets");
+/* The global bindings.
+ *
+ * Ordered slots (keys/vals/user): the order names were bound in, which the
+ * listings ((env 0), the snapshot, the prefix search) show.  They start in
+ * g_env_inline and double when full; a delete compacts them.  Only writers
+ * (under env_lock) and the listings read them.
+ *
+ * Cells: what a read uses.  Every name has one cell, found by its symbol
+ * id alone: the ids are issued in sequence from 0, so the cells are pages
+ * of ENV_PAGE_CELLS under a directory indexed by the id's high bits, and a
+ * read is the directory, the page and the cell, on any thread with no lock
+ * and no search.  A cell holds the value bound to the name, or NULL.  A
+ * binding, a rebinding and a delete each store one pointer in the name's
+ * cell and touch no other; a page, once in the directory, stays there and
+ * never moves, so a cell's address is the name's for as long as the runtime
+ * lives.  Names bound together have ids, and so cells, next to each other.
+ *
+ * A page is allocated when the first name in its id range is bound.  The
+ * directory doubles until it spans the id; the pages are shared with the
+ * one it replaces.  A reader takes no lock, so what a growth replaces (slot
+ * arrays, directory) is never freed while the runtime lives: a reader that
+ * loaded the old pointer still reads memory that holds what it held.  The
+ * sizes double, so what is kept is less than what is in use;
+ * ray_env_destroy frees it with the pages. */
+#define ENV_INLINE_CAP 1024
+#define ENV_RETIRED_MAX 32          /* doublings of 32-bit counts */
+#define ENV_PAGE_BITS 10
+#define ENV_PAGE_CELLS (1 << ENV_PAGE_BITS)
+#define ENV_DIR_MAX (UINT64_C(1) << (32 - ENV_PAGE_BITS))   /* symbol ids are 32-bit */
+
+typedef struct {
+    _Atomic(ray_t*) val[ENV_PAGE_CELLS];    /* NULL: the name is not bound */
+    uint32_t slot[ENV_PAGE_CELLS];          /* writers only: its slot + 1, 0 when not bound */
+} env_page_t;
+
+typedef struct {
+    uint64_t n;                             /* pages spanned */
+    _Atomic(env_page_t*) page[];            /* NULL: no name bound in its range yet */
+} env_dir_t;
 
 static struct {
-    int64_t keys[ENV_CAP];
-    ray_t*   vals[ENV_CAP];
+    int64_t  keys[ENV_INLINE_CAP];
+    ray_t*   vals[ENV_INLINE_CAP];
+    uint8_t  user[ENV_INLINE_CAP];
+    env_page_t page;                        /* the first ids: the builtins */
+} g_env_inline;
+
+/* The first directory: env_dir_t with room for the inline page. */
+static struct {
+    uint64_t n;
+    _Atomic(env_page_t*) page[1];
+} g_env_dir_inline = { .n = 1, .page = { &g_env_inline.page } };
+#define ENV_DIR_INLINE ((env_dir_t*)(void*)&g_env_dir_inline)
+
+static struct {
+    int64_t* keys;
+    ray_t**  vals;
     /* Per-slot flag: 1 iff this binding was last written by user code
      * (ray_env_set / ray_env_set_local-promoted-to-global), 0 if the
      * latest writer was builtin registration (ray_env_bind / _flat).
@@ -104,33 +152,29 @@ static struct {
      * pick which globals to dump to <base>.qdb.  A user `(set + 42)`
      * over a builtin flips the slot to user=1 so the override is
      * preserved across snapshot/restore. */
-    uint8_t  user[ENV_CAP];
-    int32_t count;
-    /* Writers hold env_lock. Zero is an empty bucket, otherwise slot + 1.
-     * Readers retain their existing validated hints and value-cache epochs. */
-    uint16_t write_index[ENV_WRITE_INDEX_CAP];
-} g_env;
+    uint8_t* user;
+    int32_t  count;
+    int32_t  cap;
+    env_dir_t* dir;
+    /* What a growth replaced: the three slot arrays or the directory,
+     * freed by ray_env_destroy. */
+    void*    retired[ENV_RETIRED_MAX * 4];
+    int32_t  n_retired;
+} g_env = {
+    .keys = g_env_inline.keys, .vals = g_env_inline.vals, .user = g_env_inline.user,
+    .cap = ENV_INLINE_CAP,
+    .dir = ENV_DIR_INLINE,
+};
 
-/* Every name ever given a slot in g_env, as a one-hash Bloom filter.
- * A dotted read (`d.k`) first looks the whole name up flat, and only the
- * reserved builtins (`.sys.gc`, `.os.getenv`, ...) have dotted slots, so
- * that lookup nearly always misses, and a miss scans every slot.  A clear
- * bit answers it at once.  Bits are set under env_lock before the slot is
- * published and only cleared by ray_env_init: a clear bit proves the name
- * has no slot, and a collision only costs the scan.  Plain names keep the
- * scan, which their hint makes rare. */
-#define ENV_SLOT_FILTER_BITS 15
-static _Atomic uint64_t g_env_slot_filter[(1 << ENV_SLOT_FILTER_BITS) / 64];
-static inline uint32_t env_slot_filter_bit(int64_t sym_id) {
-    return (uint32_t)(((uint64_t)sym_id * UINT64_C(0x9E3779B97F4A7C15)) >> (64 - ENV_SLOT_FILTER_BITS));
-}
-static inline void env_slot_filter_add(int64_t sym_id) {
-    uint32_t b = env_slot_filter_bit(sym_id);
-    atomic_fetch_or_explicit(&g_env_slot_filter[b / 64], UINT64_C(1) << (b % 64), memory_order_release);
-}
-static inline bool env_slot_filter_may_have(int64_t sym_id) {
-    uint32_t b = env_slot_filter_bit(sym_id);
-    return (atomic_load_explicit(&g_env_slot_filter[b / 64], memory_order_acquire) >> (b % 64)) & 1;
+static void env_use_inline(void) {
+    memset(&g_env_inline, 0, sizeof(g_env_inline));
+    g_env.keys = g_env_inline.keys;
+    g_env.vals = g_env_inline.vals;
+    g_env.user = g_env_inline.user;
+    g_env.cap = ENV_INLINE_CAP;
+    g_env.dir = ENV_DIR_INLINE;
+    g_env.dir->n = 1;
+    atomic_store_explicit(&g_env.dir->page[0], &g_env_inline.page, memory_order_relaxed);
 }
 
 /* What a name compiled code resolves stays the same while neither moves:
@@ -510,8 +554,7 @@ int64_t ray_sym_ipc_hook(int idx) {
 ray_err_t ray_env_init(void) {
     env_globals_moved();
     memset(&g_env, 0, sizeof(g_env));
-    for (size_t i = 0; i < sizeof(g_env_slot_filter) / sizeof(g_env_slot_filter[0]); i++)
-        atomic_store_explicit(&g_env_slot_filter[i], 0, memory_order_relaxed);
+    env_use_inline();
     __VM->scope_depth = 0;
     /* The IPC hook sym IDs are interned lazily on first probe via
      * `ipc_hook_syms_ensure`.  We deliberately do NOT pre-intern here:
@@ -533,7 +576,19 @@ void ray_env_destroy(void) {
     for (int32_t i = 0; i < g_env.count; i++) {
         if (g_env.vals[i]) ray_release(g_env.vals[i]);
     }
+    for (int32_t i = 0; i < g_env.n_retired; i++) ray_sys_free(g_env.retired[i]);
+    if (g_env.keys != g_env_inline.keys) {
+        ray_sys_free(g_env.keys);
+        ray_sys_free(g_env.vals);
+        ray_sys_free(g_env.user);
+    }
+    for (uint64_t i = 0; i < g_env.dir->n; i++) {
+        env_page_t* p = atomic_load_explicit(&g_env.dir->page[i], memory_order_relaxed);
+        if (p && p != &g_env_inline.page) ray_sys_free(p);
+    }
+    if (g_env.dir != ENV_DIR_INLINE) ray_sys_free(g_env.dir);
     memset(&g_env, 0, sizeof(g_env));
+    env_use_inline();
     /* Invalidate the IPC hook sym cache: the runtime destroy path tears
      * down the sym table too, so the cached sym IDs in `g_ipc_hook_syms`
      * are stale by the time the next runtime spins up.  Reset the flag
@@ -570,27 +625,16 @@ static ray_t* env_call_frame_value(ray_scope_frame_t* f, int64_t sym_id) {
     return err == RAY_OK ? f->vals[f->count - 1] : NULL;
 }
 
-/* A global by name.  The table is a flat array of some hundreds of names,
- * builtins first, so a scan per lookup cost a closure body, which
- * resolves every builtin it names when it runs, more than the builtin's
- * own work.  A per-thread hint remembers where a name was found; it is
- * only a hint, checked against the slot it names, so a rebinding, a new
- * name or a deletion that moves the slots is seen at once. */
-static ray_t* env_global_lookup(int64_t sym_id) {
-    enum { HINT_BITS = 10 };
-    static _Thread_local struct { int64_t sym; int32_t idx; } hint[1 << HINT_BITS];
-    uint32_t h = (uint32_t)(((uint64_t)sym_id * UINT64_C(0x9E3779B97F4A7C15)) >> (64 - HINT_BITS));
-    int32_t i = hint[h].idx;
-    int32_t n = g_env.count;
-    if (hint[h].sym == sym_id && i < n && g_env.keys[i] == sym_id) return g_env.vals[i];
-    if (ray_sym_is_dotted(sym_id) && !env_slot_filter_may_have(sym_id)) return NULL;
-    for (i = 0; i < n; i++) {
-        if (g_env.keys[i] != sym_id) continue;
-        hint[h].sym = sym_id;
-        hint[h].idx = i;
-        return g_env.vals[i];
-    }
-    return NULL;
+/* A global by name, on any thread, with no lock: the name's cell (see
+ * g_env).  An id past the directory, or in a range with no page, was never
+ * bound. */
+static inline ray_t* env_global_lookup(int64_t sym_id) {
+    env_dir_t* d = __atomic_load_n(&g_env.dir, __ATOMIC_ACQUIRE);
+    uint64_t hi = (uint64_t)sym_id >> ENV_PAGE_BITS;
+    if (__builtin_expect(hi >= d->n, 0)) return NULL;
+    env_page_t* p = atomic_load_explicit(&d->page[hi], memory_order_acquire);
+    if (__builtin_expect(!p, 0)) return NULL;
+    return atomic_load_explicit(&p->val[sym_id & (ENV_PAGE_CELLS - 1)], memory_order_acquire);
 }
 
 /* `rows`, when given, is set when the value is a query source column (or
@@ -845,13 +889,8 @@ RAY_INLINE ray_t* env_walk_path(ray_t* v, const int64_t* segs, int n) {
             if (f->kind == RAY_SCOPE_CALL) break;
         }
         if (!fn) {
-            for (int32_t k = 0; k < g_env.count; k++) {
-                if (g_env.keys[k] == segs[i] && g_env.vals[k]
-                    && g_env.vals[k]->type == RAY_UNARY) {
-                    fn = g_env.vals[k];
-                    break;
-                }
-            }
+            ray_t* g = env_global_lookup(segs[i]);
+            if (g && g->type == RAY_UNARY) fn = g;
         }
         if (fn) {
             ray_unary_fn f = (ray_unary_fn)(uintptr_t)fn->i64;
@@ -890,43 +929,92 @@ ray_t* ray_env_path_get(ray_t* head, int64_t sym_id) {
  * ray_del_fn's contract via ray_env_set(sym, NULL) and also covers the
  * cascade-up case in env_set_dotted where every dict in a dotted path was
  * emptied by the delete. */
-/* Index only write lookup. Keep lock acquisition, global value epochs, slot
- * order, user flags, and the read path unchanged. At most half the buckets
- * can be occupied because the binding table is still capped at ENV_CAP. */
-static uint32_t env_write_bucket(int64_t sym_id) {
-    uint32_t bucket = (uint32_t)(((uint64_t)sym_id * UINT64_C(0x9E3779B97F4A7C15))
-                                 >> (64 - ENV_WRITE_INDEX_BITS));
-    while (g_env.write_index[bucket]) {
-        int32_t slot = (int32_t)g_env.write_index[bucket] - 1;
-        if (g_env.keys[slot] == sym_id) break;
-        bucket = (bucket + 1) & (ENV_WRITE_INDEX_CAP - 1);
+/* The page holding the cell of `sym_id`, under env_lock.  With `create`,
+ * the directory grows to span the id and the page is allocated; NULL then
+ * means no memory (or an id no symbol has).  Without, NULL means no name
+ * in the page's range was ever bound. */
+static env_page_t* env_page_of(int64_t sym_id, bool create) {
+    env_dir_t* d = g_env.dir;
+    uint64_t hi = (uint64_t)sym_id >> ENV_PAGE_BITS;
+    if (hi >= d->n) {
+        if (!create || hi >= ENV_DIR_MAX ||
+            g_env.n_retired + 1 > (int32_t)(sizeof g_env.retired / sizeof g_env.retired[0]))
+            return NULL;
+        uint64_t n = d->n;
+        while (n <= hi) n *= 2;
+        env_dir_t* nd = (env_dir_t*)ray_sys_alloc(sizeof(env_dir_t) + n * sizeof(nd->page[0]));
+        if (!nd) return NULL;
+        nd->n = n;
+        for (uint64_t i = 0; i < d->n; i++)
+            atomic_store_explicit(&nd->page[i], atomic_load_explicit(&d->page[i], memory_order_relaxed),
+                                  memory_order_relaxed);
+        if (d != ENV_DIR_INLINE) g_env.retired[g_env.n_retired++] = d;
+        __atomic_store_n(&g_env.dir, nd, __ATOMIC_RELEASE);
+        d = nd;
     }
-    return bucket;
+    env_page_t* p = atomic_load_explicit(&d->page[hi], memory_order_relaxed);
+    if (!p && create) {
+        p = (env_page_t*)ray_sys_alloc(sizeof(env_page_t));   /* zero-filled: nothing bound */
+        if (p) atomic_store_explicit(&d->page[hi], p, memory_order_release);
+    }
+    return p;
 }
 
-/* Delete already compacts the ordered slot arrays. Rebuild the small index
- * under the same lock so no shifted slot or probe-chain hole can survive. */
-static void env_write_index_rebuild(void) {
-    memset(g_env.write_index, 0, sizeof(g_env.write_index));
-    for (int32_t i = 0; i < g_env.count; i++)
-        g_env.write_index[env_write_bucket(g_env.keys[i])] = (uint16_t)(i + 1);
+/* Twice the slots, under env_lock.  The slots are copied before the new
+ * arrays are published (release), and the count a listing loads passes
+ * the old capacity only after that, in env_bind_global_impl. */
+static ray_err_t env_grow(void) {
+    if (g_env.cap > INT32_MAX / 2 || g_env.n_retired + 3 > (int32_t)(sizeof g_env.retired / sizeof g_env.retired[0]))
+        return RAY_ERR_OOM;
+    int32_t ncap = g_env.cap * 2;
+    int64_t*  nk = (int64_t*)ray_sys_alloc(sizeof(int64_t) * (size_t)ncap);
+    ray_t**   nv = (ray_t**)ray_sys_alloc(sizeof(ray_t*) * (size_t)ncap);
+    uint8_t*  nu = (uint8_t*)ray_sys_alloc((size_t)ncap);
+    if (!nk || !nv || !nu) {
+        if (nk) ray_sys_free(nk);
+        if (nv) ray_sys_free(nv);
+        if (nu) ray_sys_free(nu);
+        return RAY_ERR_OOM;
+    }
+    memcpy(nk, g_env.keys, sizeof(int64_t) * (size_t)g_env.count);
+    memcpy(nv, g_env.vals, sizeof(ray_t*) * (size_t)g_env.count);
+    memcpy(nu, g_env.user, (size_t)g_env.count);
+    if (g_env.keys != g_env_inline.keys) {
+        g_env.retired[g_env.n_retired++] = g_env.keys;
+        g_env.retired[g_env.n_retired++] = g_env.vals;
+        g_env.retired[g_env.n_retired++] = g_env.user;
+    }
+    __atomic_store_n(&g_env.keys, nk, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_env.vals, nv, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_env.user, nu, __ATOMIC_RELEASE);
+    g_env.cap = ncap;
+    return RAY_OK;
 }
 
 static ray_err_t env_bind_global_impl(int64_t sym_id, ray_t* val, int is_user) {
+    enum { LO = ENV_PAGE_CELLS - 1 };
     env_globals_moved();
     env_lock();
-    uint32_t bucket = env_write_bucket(sym_id);
-    int32_t i = (int32_t)g_env.write_index[bucket] - 1;
+    env_page_t* page = env_page_of(sym_id, val != NULL);
+    if (!page) {         /* deleting a name never bound: no-op */
+        env_unlock();
+        return val ? RAY_ERR_OOM : RAY_OK;
+    }
+    int32_t i = (int32_t)page->slot[sym_id & LO] - 1;
     if (i >= 0) {
         if (val == NULL) {
+            /* The cell is emptied; the slots after the name's move down
+             * one, and their cells are told. */
+            atomic_store_explicit(&page->val[sym_id & LO], NULL, memory_order_release);
+            page->slot[sym_id & LO] = 0;
             if (g_env.vals[i]) ray_release(g_env.vals[i]);
             for (int32_t j = i; j + 1 < g_env.count; j++) {
                 g_env.keys[j] = g_env.keys[j + 1];
                 g_env.vals[j] = g_env.vals[j + 1];
                 g_env.user[j] = g_env.user[j + 1];
+                env_page_of(g_env.keys[j], false)->slot[g_env.keys[j] & LO] = (uint32_t)(j + 1);
             }
             g_env.count--;
-            env_write_index_rebuild();
             env_unlock();
             return RAY_OK;
         }
@@ -936,8 +1024,9 @@ static ray_err_t env_bind_global_impl(int64_t sym_id, ray_t* val, int is_user) {
          * that holds it.  The same value is a no-op. */
         ray_t* old = g_env.vals[i];
         if (old != val) {
-            g_env.vals[i] = val;
             ray_retain(val);
+            g_env.vals[i] = val;
+            atomic_store_explicit(&page->val[sym_id & LO], val, memory_order_release);
             if (old) ray_release(old);
         }
         /* User write upgrades a builtin slot to user-defined, so a
@@ -953,17 +1042,18 @@ static ray_err_t env_bind_global_impl(int64_t sym_id, ray_t* val, int is_user) {
         env_unlock();
         return RAY_OK;
     }
-    if (g_env.count >= ENV_CAP) {
+    if (g_env.count >= g_env.cap && env_grow() != RAY_OK) {
         env_unlock();
         return RAY_ERR_OOM;
     }
-    env_slot_filter_add(sym_id);
     g_env.keys[g_env.count] = sym_id;
     ray_retain(val);
     g_env.vals[g_env.count] = val;
     g_env.user[g_env.count] = is_user ? 1 : 0;
-    g_env.write_index[bucket] = (uint16_t)(g_env.count + 1);
-    g_env.count++;
+    atomic_store_explicit(&page->val[sym_id & LO], val, memory_order_release);
+    page->slot[sym_id & LO] = (uint32_t)(g_env.count + 1);
+    /* The slot, and the arrays it is in, before the count that reaches it. */
+    __atomic_store_n(&g_env.count, g_env.count + 1, __ATOMIC_RELEASE);
     env_unlock();
     return RAY_OK;
 }
@@ -1087,8 +1177,8 @@ bool ray_env_in_query_helper(bool* named) {
  * of the same function, sets the flag and makes this false. */
 static bool env_global_is_builtin_registration(int64_t sym_id) {
     env_lock();
-    uint32_t bucket = env_write_bucket(sym_id);
-    int32_t i = (int32_t)g_env.write_index[bucket] - 1;
+    env_page_t* page = env_page_of(sym_id, false);
+    int32_t i = page ? (int32_t)page->slot[sym_id & (ENV_PAGE_CELLS - 1)] - 1 : -1;
     bool r = i >= 0 && g_env.keys[i] == sym_id && !g_env.user[i] &&
              g_env.vals[i] &&
              (g_env.vals[i]->type == RAY_UNARY || g_env.vals[i]->type == RAY_BINARY ||

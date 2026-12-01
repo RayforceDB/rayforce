@@ -15419,40 +15419,317 @@ static test_result_t test_env_write_index_lifecycle(void) {
     PASS();
 }
 
-static test_result_t test_env_write_index_flags_and_capacity(void) {
+/* The global bindings grow past the first 1024 slots (a server that is
+ * sent `set` of a new name per request used to answer oom after some 630
+ * of them): every name stays readable, through a lookup and through the
+ * listings, and rebinding, deleting and binding again keep working across
+ * the growths. */
+static test_result_t test_env_write_index_flags_and_growth(void) {
     int64_t plus = ray_sym_intern("+", 1);
     ray_t* value = ray_i64(99);
     TEST_ASSERT_EQ_I(ray_env_set(plus, value), RAY_OK);
     TEST_ASSERT_EQ_I(ray_env_bind(plus, value), RAY_OK); /* must stay user-defined */
     ray_release(value);
-    int64_t ids[1024];
-    ray_t* vals[1024];
-    int32_t count = ray_env_list_user(ids, vals, 1024);
-    bool found = false;
-    for (int32_t i = 0; i < count; i++)
-        if (ids[i] == plus) { found = true; TEST_ASSERT_EQ_I(vals[i]->i64, 99); }
-    TEST_ASSERT_TRUE(found);
-    value = ray_i64(7);
-    int64_t first = -1, rejected = -1;
-    for (int i = 0; i < 2048; i++) {
+    enum { N = 5000 };   /* past three doublings of 1024 slots */
+    int32_t before = ray_env_global_count();
+    static int64_t ids[N + 2048];
+    static ray_t* vals[N + 2048];
+    static int64_t names[N];
+    for (int i = 0; i < N; i++) {
         char name[64];
-        snprintf(name, sizeof(name), "write_index_capacity_%d", i);
-        int64_t id = ray_sym_intern(name, strlen(name));
-        ray_err_t err = ray_env_set(id, value);
-        if (err != RAY_OK) {
-            TEST_ASSERT_EQ_I(err, RAY_ERR_OOM);
-            rejected = id;
-            break;
-        }
-        if (first < 0) first = id;
+        snprintf(name, sizeof(name), "write_index_growth_%d", i);
+        names[i] = ray_sym_intern(name, strlen(name));
+        value = ray_i64(i);
+        TEST_ASSERT_EQ_I(ray_env_set(names[i], value), RAY_OK);
+        ray_release(value);
     }
-    TEST_ASSERT_TRUE(first >= 0 && rejected >= 0);
-    TEST_ASSERT_EQ_I(ray_env_set(first, value), RAY_OK); /* rebind while full */
-    TEST_ASSERT_EQ_I(ray_env_set(first, NULL), RAY_OK);
-    TEST_ASSERT_EQ_I(ray_env_set(rejected, value), RAY_OK); /* reuse after shift */
-    TEST_ASSERT_EQ_I(ray_env_get_global(rejected)->i64, 7);
-    TEST_ASSERT_EQ_I(ray_env_get_global(plus)->i64, 99);
+    TEST_ASSERT_EQ_I(ray_env_global_count(), before + N);
+    for (int i = 0; i < N; i++) {
+        ray_t* got = ray_env_get_global(names[i]);
+        TEST_ASSERT_NOT_NULL(got);
+        TEST_ASSERT_EQ_I(got->i64, i);
+    }
+    /* Rebind, delete one near the start (the slots after it shift), bind
+     * it again (it goes to the end). */
+    value = ray_i64(-1);
+    TEST_ASSERT_EQ_I(ray_env_set(names[N - 1], value), RAY_OK);
     ray_release(value);
+    TEST_ASSERT_EQ_I(ray_env_get_global(names[N - 1])->i64, -1);
+    TEST_ASSERT_EQ_I(ray_env_set(names[3], NULL), RAY_OK);
+    TEST_ASSERT_NULL(ray_env_get_global(names[3]));
+    TEST_ASSERT_EQ_I(ray_env_get_global(names[4])->i64, 4);
+    TEST_ASSERT_EQ_I(ray_env_get_global(names[N - 2])->i64, N - 2);
+    value = ray_i64(3);
+    TEST_ASSERT_EQ_I(ray_env_set(names[3], value), RAY_OK);
+    ray_release(value);
+    TEST_ASSERT_EQ_I(ray_env_get_global(names[3])->i64, 3);
+    /* The listings see every name, the user flags with them. */
+    int32_t count = ray_env_list_user(ids, vals, N + 2048);
+    bool found = false;
+    int32_t ours = 0;
+    for (int32_t i = 0; i < count; i++) {
+        if (ids[i] == plus) { found = true; TEST_ASSERT_EQ_I(vals[i]->i64, 99); }
+        for (int k = 0; k < N; k += 997)
+            if (ids[i] == names[k]) ours++;
+    }
+    TEST_ASSERT_TRUE(found);
+    TEST_ASSERT_EQ_I(ours, (N + 996) / 997);
+    ray_t* r = ray_eval_str("(count (env 0))");
+    TEST_ASSERT_NOT_NULL(r);
+    TEST_ASSERT_FALSE(RAY_IS_ERR(r));
+    TEST_ASSERT_EQ_I(r->i64, before + N);
+    ray_release(r);
+    r = ray_eval_str("(at (env 0) 'write_index_growth_4999)");
+    TEST_ASSERT_NOT_NULL(r);
+    TEST_ASSERT_FALSE(RAY_IS_ERR(r));
+    TEST_ASSERT_EQ_I(r->i64, -1);
+    ray_release(r);
+    TEST_ASSERT_EQ_I(ray_env_get_global(plus)->i64, 99);
+    PASS();
+}
+
+/* The global bindings against a model, past the first 1024 names: random
+ * binds, rebinds and deletes of 3000 names keep every name's value, the
+ * order the listing shows (the order of binding, a deleted name bound again
+ * going to the end) and the count, while the slots grow, the names' cells
+ * spread over several pages and the deletes compact the slots. */
+static test_result_t test_env_cells_model(void) {
+    enum { NAMES = 3000, STEPS = 40000 };
+    static int64_t names[NAMES], expected[NAMES];
+    static int32_t order[NAMES], pos[NAMES];     /* model: slots in order; a name's place or -1 */
+    static int64_t ids[NAMES + 2048];
+    static ray_t* vals[NAMES + 2048];
+    int32_t live = 0;
+    int32_t before = ray_env_global_count();
+    for (int i = 0; i < NAMES; i++) {
+        char name[64];
+        snprintf(name, sizeof(name), "index_model_%d", i);
+        names[i] = ray_sym_intern(name, strlen(name));
+        pos[i] = -1;
+    }
+    uint64_t rng = UINT64_C(0x8f1bbcdc0a3ce1d7);
+    for (int step = 0; step < STEPS; step++) {
+        rng = rng * UINT64_C(6364136223846793005) + 1;
+        int at = (int)((rng >> 33) % NAMES);
+        /* mostly binds until the names are many, then one delete in three */
+        bool remove = live > NAMES / 2 ? ((rng >> 20) % 3) == 0 : ((rng >> 20) % 16) == 0;
+        ray_t* value = remove ? NULL : ray_i64(step);
+        TEST_ASSERT_EQ_I(ray_env_set(names[at], value), RAY_OK);
+        if (value) ray_release(value);
+        if (remove && pos[at] >= 0) {
+            for (int32_t j = pos[at]; j + 1 < live; j++) { order[j] = order[j + 1]; pos[order[j]] = j; }
+            live--;
+            pos[at] = -1;
+        } else if (!remove) {
+            if (pos[at] < 0) { pos[at] = live; order[live++] = at; }
+            expected[at] = step;
+        }
+        /* the name written, its neighbours in the model and a few others */
+        for (int k = 0; k < 8; k++) {
+            int i = k == 0 ? at : (int)((rng >> (8 + k)) % NAMES);
+            ray_t* got = ray_env_get_global(names[i]);
+            TEST_ASSERT_EQ_I(got != NULL, pos[i] >= 0);
+            if (got) TEST_ASSERT_EQ_I(got->i64, expected[i]);
+        }
+        if (step % 4096 && step != STEPS - 1) continue;
+        TEST_ASSERT_EQ_I(ray_env_global_count(), before + live);
+        int32_t count = ray_env_list(ids, vals, NAMES + 2048);
+        TEST_ASSERT_EQ_I(count, before + live);
+        for (int32_t j = 0; j < live; j++) {
+            TEST_ASSERT_EQ_I(ids[before + j], names[order[j]]);
+            TEST_ASSERT_EQ_I(vals[before + j]->i64, expected[order[j]]);
+        }
+        for (int i = 0; i < NAMES; i++) {
+            ray_t* got = ray_env_get_global(names[i]);
+            TEST_ASSERT_EQ_I(got != NULL, pos[i] >= 0);
+            if (got) TEST_ASSERT_EQ_I(got->i64, expected[i]);
+            uint8_t rows = 0;
+            ray_t* resolved = ray_env_resolve_compiled(names[i], &rows);
+            TEST_ASSERT_EQ_I(resolved != NULL, pos[i] >= 0);
+            if (resolved) { TEST_ASSERT_EQ_I(resolved->i64, expected[i]); ray_release(resolved); }
+        }
+    }
+    TEST_ASSERT_TRUE(live > 1024);
+    /* a builtin and a dotted builtin are where they were */
+    ray_t* r = ray_eval_str("(+ 1 (count (.sys.info)))");
+    TEST_ASSERT_NOT_NULL(r);
+    TEST_ASSERT_FALSE(RAY_IS_ERR(r));
+    ray_release(r);
+    PASS();
+}
+
+/* Names bound and deleted leave nothing bound: 6000 of them, a few at a
+ * time, pass through cells on six pages while the slots never pass their
+ * first 1024.  The names bound throughout stay readable, the deleted ones
+ * read as undefined, and a deleted name can be bound again. */
+static test_result_t test_env_cells_deleted_names(void) {
+    enum { KEEP = 64, TEMP = 6000 };
+    static int64_t keep[KEEP], temp[TEMP];
+    int32_t before = ray_env_global_count();
+    char name[64];
+    for (int i = 0; i < KEEP; i++) {
+        snprintf(name, sizeof(name), "index_keep_%d", i);
+        keep[i] = ray_sym_intern(name, strlen(name));
+        ray_t* v = ray_i64(i);
+        TEST_ASSERT_EQ_I(ray_env_set(keep[i], v), RAY_OK);
+        ray_release(v);
+    }
+    for (int i = 0; i < TEMP; i++) {
+        snprintf(name, sizeof(name), "index_temp_%d", i);
+        temp[i] = ray_sym_intern(name, strlen(name));
+        ray_t* v = ray_i64(-i);
+        TEST_ASSERT_EQ_I(ray_env_set(temp[i], v), RAY_OK);
+        ray_release(v);
+        TEST_ASSERT_EQ_I(ray_env_get_global(temp[i])->i64, -i);
+        if (i >= 3) TEST_ASSERT_EQ_I(ray_env_set(temp[i - 3], NULL), RAY_OK);
+        TEST_ASSERT_TRUE(ray_env_global_count() <= before + KEEP + 4);
+        for (int k = 0; k < KEEP; k += 7)
+            TEST_ASSERT_EQ_I(ray_env_get_global(keep[k])->i64, k);
+    }
+    for (int i = 0; i < TEMP - 3; i++) TEST_ASSERT_NULL(ray_env_get_global(temp[i]));
+    for (int i = TEMP - 3; i < TEMP; i++) TEST_ASSERT_EQ_I(ray_env_get_global(temp[i])->i64, -i);
+    for (int i = 0; i < KEEP; i++) TEST_ASSERT_EQ_I(ray_env_get_global(keep[i])->i64, i);
+    /* an undefined name, deleted or never bound, is an error to read */
+    ray_t* r = ray_eval_str("index_temp_17");
+    TEST_ASSERT_TRUE(r && RAY_IS_ERR(r));
+    ray_error_free(r);
+    r = ray_eval_str("(do (set index_temp_17 5) (+ index_temp_17 index_keep_3))");
+    TEST_ASSERT_NOT_NULL(r);
+    TEST_ASSERT_FALSE(RAY_IS_ERR(r));
+    TEST_ASSERT_EQ_I(r->i64, 8);
+    ray_release(r);
+    TEST_ASSERT_EQ_I(ray_env_global_count(), before + KEEP + 4);
+    PASS();
+}
+
+/* Names whose symbol ids lie far apart (symbols interned between them, as
+ * data does): each is bound in a page of its own, the directory widening to
+ * reach it; every other symbol reads as undefined, whether its page exists,
+ * was never allocated or lies past the directory, and so does an id no
+ * symbol has. */
+static test_result_t test_env_cells_sparse_ids(void) {
+    enum { SYMS = 40000, STEP = 1531 };
+    static int64_t ids[SYMS];
+    char name[64];
+    for (int i = 0; i < SYMS; i++) {
+        snprintf(name, sizeof(name), "cells_sparse_%d", i);
+        ids[i] = ray_sym_intern(name, strlen(name));
+    }
+    int32_t before = ray_env_global_count();
+    int32_t bound = 0;
+    for (int i = SYMS - 1; i >= 0; i -= STEP, bound++) {     /* the farthest first */
+        ray_t* v = ray_i64(i);
+        TEST_ASSERT_EQ_I(ray_env_set(ids[i], v), RAY_OK);
+        ray_release(v);
+        for (int k = SYMS - 1; k >= 0; k -= STEP) {
+            ray_t* got = ray_env_get_global(ids[k]);
+            TEST_ASSERT_EQ_I(got != NULL, k >= i);
+            if (got) TEST_ASSERT_EQ_I(got->i64, k);
+        }
+    }
+    TEST_ASSERT_EQ_I(ray_env_global_count(), before + bound);
+    for (int i = 0; i < SYMS; i++) {
+        ray_t* got = ray_env_get_global(ids[i]);
+        TEST_ASSERT_EQ_I(got != NULL, (SYMS - 1 - i) % STEP == 0);
+        if (got) TEST_ASSERT_EQ_I(got->i64, i);
+    }
+    TEST_ASSERT_NULL(ray_env_get_global(ids[SYMS - 1] + 5000000));
+    TEST_ASSERT_NULL(ray_env_get_global(ray_sym_private(0)));
+    TEST_ASSERT_NULL(ray_env_get_global(-1));
+    TEST_ASSERT_EQ_I(ray_env_set(ids[SYMS - 1 - 3 * STEP], NULL), RAY_OK);
+    TEST_ASSERT_NULL(ray_env_get_global(ids[SYMS - 1 - 3 * STEP]));
+    TEST_ASSERT_EQ_I(ray_env_get_global(ids[SYMS - 1 - 4 * STEP])->i64, SYMS - 1 - 4 * STEP);
+    ray_t* r = ray_eval_str("(+ cells_sparse_39999 (count (env 0)))");
+    TEST_ASSERT_NOT_NULL(r);
+    TEST_ASSERT_FALSE(RAY_IS_ERR(r));
+    TEST_ASSERT_EQ_I(r->i64, 39999 + before + bound - 1);
+    ray_release(r);
+    PASS();
+}
+
+/* Readers on the pool's threads while one task binds, rebinds and deletes:
+ * a name bound before and left alone is found with its value on every read,
+ * through the growths of the slots and of the cell directory, new pages and the compaction of
+ * each delete; a name being written reads as one of the values it was given
+ * or as undefined.  The values are held here, so no read meets a freed one,
+ * and they are compared by address only. */
+enum { ENV_RD_STABLE = 1500, ENV_RD_CHURN = 3000, ENV_RD_ROUNDS = 3 };
+typedef struct {
+    int64_t stable[ENV_RD_STABLE];
+    ray_t*  stable_val[ENV_RD_STABLE];
+    int64_t churn[ENV_RD_CHURN * ENV_RD_ROUNDS];
+    ray_t*  va;
+    ray_t*  vb;
+    _Atomic int done;
+    _Atomic int64_t bad, reads;
+    _Atomic int write_err;
+} env_readers_t;
+
+static void env_readers_task(void* arg, uint32_t worker, int64_t start, int64_t end) {
+    (void)worker; (void)end;
+    env_readers_t* x = (env_readers_t*)arg;
+    if (start == 0) {
+        int err = 0;
+        for (int r = 0; r < ENV_RD_ROUNDS; r++) {
+            /* new names each round: their cells are on further pages */
+            int64_t* c = x->churn + (size_t)r * ENV_RD_CHURN;
+            for (int i = 0; i < ENV_RD_CHURN; i++) err |= ray_env_set(c[i], x->va) != RAY_OK;
+            for (int i = 0; i < ENV_RD_CHURN; i += 2) err |= ray_env_set(c[i], x->vb) != RAY_OK;
+            for (int i = 0; i < 200; i++) err |= ray_env_set(c[i], NULL) != RAY_OK;              /* from the front */
+            for (int i = ENV_RD_CHURN - 1; i >= 200; i--) err |= ray_env_set(c[i], NULL) != RAY_OK;
+        }
+        atomic_store(&x->write_err, err);
+        atomic_store(&x->done, 1);
+        return;
+    }
+    int64_t bad = 0, reads = 0;
+    bool last = false;
+    for (;;) {
+        for (int i = 0; i < ENV_RD_STABLE; i++)
+            bad += ray_env_get_global(x->stable[i]) != x->stable_val[i];
+        for (int i = (int)start; i < ENV_RD_CHURN * ENV_RD_ROUNDS; i += 5) {
+            ray_t* got = ray_env_get_global(x->churn[i]);
+            bad += got && got != x->va && got != x->vb;
+        }
+        reads += ENV_RD_STABLE;
+        if (last) break;
+        last = atomic_load(&x->done) != 0;     /* one more pass over the final state */
+    }
+    atomic_fetch_add(&x->bad, bad);
+    atomic_fetch_add(&x->reads, reads);
+}
+
+static test_result_t test_env_cells_readers(void) {
+    ray_pool_t* pool = ray_pool_get();
+    if (!pool || pool->n_workers == 0) SKIP("no pool workers");
+    static env_readers_t x;
+    memset(&x, 0, sizeof x);
+    char name[64];
+    for (int i = 0; i < ENV_RD_STABLE; i++) {
+        snprintf(name, sizeof(name), "index_stable_%d", i);
+        x.stable[i] = ray_sym_intern(name, strlen(name));
+        x.stable_val[i] = ray_i64(i);
+        TEST_ASSERT_EQ_I(ray_env_set(x.stable[i], x.stable_val[i]), RAY_OK);
+    }
+    for (int i = 0; i < ENV_RD_CHURN * ENV_RD_ROUNDS; i++) {
+        snprintf(name, sizeof(name), "index_churn_%d", i);
+        x.churn[i] = ray_sym_intern(name, strlen(name));
+    }
+    x.va = ray_i64(-1);
+    x.vb = ray_i64(-2);
+    int32_t before = ray_env_global_count();
+    ray_pool_dispatch_n(pool, env_readers_task, &x, ray_pool_total_workers(pool) + 1);
+    TEST_ASSERT_EQ_I(atomic_load(&x.write_err), 0);
+    TEST_ASSERT_EQ_I(atomic_load(&x.bad), 0);
+    TEST_ASSERT_TRUE(atomic_load(&x.reads) > 0);
+    TEST_ASSERT_EQ_I(ray_env_global_count(), before);
+    for (int i = 0; i < ENV_RD_STABLE; i++) {
+        TEST_ASSERT_TRUE(ray_env_get_global(x.stable[i]) == x.stable_val[i]);
+        ray_release(x.stable_val[i]);
+    }
+    for (int i = 0; i < ENV_RD_CHURN * ENV_RD_ROUNDS; i++) TEST_ASSERT_NULL(ray_env_get_global(x.churn[i]));
+    ray_release(x.va);
+    ray_release(x.vb);
     PASS();
 }
 
@@ -17231,7 +17508,11 @@ const test_entry_t lang_entries[] = {
     { "lang/query/narrow_sum_bound_cancel", test_narrow_sum_bound_cancel, lang_setup, lang_teardown },
     { "lang/query/group_classifier_membership_fallback", test_query_group_classifier_membership_fallback, lang_setup, lang_teardown },
     { "lang/env/write_index_lifecycle", test_env_write_index_lifecycle, lang_setup, lang_teardown },
-    { "lang/env/write_index_flags_capacity", test_env_write_index_flags_and_capacity, lang_setup, lang_teardown },
+    { "lang/env/write_index_flags_growth", test_env_write_index_flags_and_growth, lang_setup, lang_teardown },
+    { "lang/env/cells_model", test_env_cells_model, lang_setup, lang_teardown },
+    { "lang/env/cells_deleted_names", test_env_cells_deleted_names, lang_setup, lang_teardown },
+    { "lang/env/cells_sparse_ids", test_env_cells_sparse_ids, lang_setup, lang_teardown },
+    { "lang/env/cells_readers", test_env_cells_readers, lang_setup, lang_teardown },
     { "lang/env/scope_private_slots", test_env_scope_private_slots, lang_setup, lang_teardown },
     { "lang/local_mutation_fast_paths", test_local_mutation_fast_paths, lang_setup, lang_teardown },
     { "lang/local_mutation_walker_fixture", test_local_mutation_walker_fixture, lang_setup, lang_teardown },
