@@ -1665,6 +1665,25 @@ typedef struct {
     int64_t*         offsets;    /* flat [n_tasks * 256] */
 } radix_pass_ctx_t;
 
+/* Lexical ranks of the symbols one SYM column holds (build_sym_rank).
+ * Only the ids that occur in the column are ranked: a dense rank in
+ * 0..n-1 by (string, id).  blk holds, per 64 ids, the presence bits and
+ * how many present ids lie below the word; rank is indexed by an id's
+ * position among the present ids.  Defined only for ids the column holds. */
+typedef struct ray_sym_rank_s {
+    const uint64_t* blk;    /* [2*w]: presence bits of ids 64w..64w+63; [2*w+1]: present ids below 64w */
+    const uint32_t* rank;   /* by present position: lexical rank */
+    uint32_t        n;      /* distinct ids present */
+    bool            full;   /* every id 0..n-1 ranked: rank is by id */
+} ray_sym_rank_t;
+
+static inline uint32_t ray_sym_rank_of(const ray_sym_rank_t* r, uint32_t id) {
+    if (r->full) return r->rank[id];
+    const uint64_t* b = r->blk + 2 * (size_t)(id >> 6);
+    uint64_t below = b[0] & ((1ULL << (id & 63)) - 1);
+    return r->rank[b[1] + (uint64_t)__builtin_popcountll(below)];
+}
+
 /* Key-encoding context for parallel encode phase */
 typedef struct {
     uint64_t*       keys;      /* output */
@@ -1680,7 +1699,7 @@ typedef struct {
      * not consult it and declines a nullable F64 key instead. */
     bool            nulls_first;
     /* SYM rank mapping (NULL if not sym): */
-    const uint32_t* enum_rank; /* intern_id → sort rank */
+    const ray_sym_rank_t* enum_rank; /* intern_id → sort rank */
     /* Composite-key fields (n_keys > 1): */
     uint8_t         n_keys; /* uint8: filled only under the <=16 radix gates (sort.c/window.c) */
     ray_t**          vecs;
@@ -1688,13 +1707,13 @@ typedef struct {
     int64_t         ranges[16];
     uint8_t         bit_shifts[16]; /* bit offset for key k in composite */
     uint8_t         descs[16];
-    const uint32_t* enum_ranks[16]; /* per-key rank mappings */
+    const ray_sym_rank_t* enum_ranks[16]; /* per-key rank mappings */
 } radix_encode_ctx_t;
 
 /* Parallel multi-key min/max prescan context */
 typedef struct {
     ray_t*     const* vecs;
-    uint32_t* const* enum_ranks;
+    const ray_sym_rank_t* const* enum_ranks;
     uint32_t         n_keys;
     int64_t          nrows;
     uint32_t         n_workers;
@@ -2014,7 +2033,9 @@ static inline void radix_key_bounds_finish(ray_t* col, int64_t* kmin, int64_t* k
     if (ray_vec_may_have_nulls(col)) *kmin = (int64_t)((uint64_t)*kmin - 1);
 }
 void mk_prescan_fn(void* arg, uint32_t wid, int64_t start, int64_t end);
-uint32_t* build_enum_rank(ray_t* col, int64_t nrows, ray_t** hdr_out);
+/* Lexical ranks of the ids `col` holds over its first nrows rows; caller
+ * scratch_free()s *hdr_out.  NULL on OOM or an id past UINT32_MAX - 1. */
+const ray_sym_rank_t* build_sym_rank(ray_t* col, int64_t nrows, ray_t** hdr_out);
 ray_t* exec_sort(ray_graph_t* g, ray_op_t* op, ray_t* tbl, int64_t limit);
 /* HEAD(SORT) of `limit` rows under the lazy selection `sel` (borrowed),
  * late materialization: the keys compacted and top-k'd, then only the

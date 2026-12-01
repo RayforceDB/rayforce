@@ -398,7 +398,7 @@ static void reduce_acc_init(reduce_acc_t* acc) {
 
 /* Lexicographic SYM compare — resolves both sym_ids to strings and
  * memcmps.  Used by SYM MIN/MAX so the result is consistent with
- * asc/desc (sort.c uses build_enum_rank for the same lex semantic).
+ * asc/desc (sort.c uses build_sym_rank for the same lex semantic).
  * Sym-id comparison would expose intern-order which is a global session
  * state — not a stable, user-visible ordering.
  *

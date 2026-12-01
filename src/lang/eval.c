@@ -2993,7 +2993,7 @@ static inline bool cmp_apply(uint16_t opc, int c) {
 
 /* Union-rank LUTs for SYM ordering compares: sort the domain vocabularies
  * (one or two) with the canonical string comparator (memcmp over the
- * common prefix, then length — build_enum_rank / char_str_cmp order) and
+ * common prefix, then length — build_sym_rank / char_str_cmp order) and
  * assign EQUAL strings EQUAL ranks, so per-element ordering reduces to an
  * integer rank compare that pool workers can run without touching the
  * domains.  Returns 0 on success; fills rankL (size dl) and, when rdom
@@ -4297,7 +4297,7 @@ static inline __attribute__((always_inline)) ray_t* atomic_map_binary_op_c(ray_b
     }
 
     /* R9 fast path: SYM ordering compares (< <= > >=), vec-vec and
-     * vec-vs-atom.  Lexicographic order (the char_str_cmp / build_enum_rank
+     * vec-vs-atom.  Lexicographic order (the char_str_cmp / build_sym_rank
      * comparator) is precomputed once over the domain VOCABULARY — a rank
      * LUT for vec-vec (union-ranked across two domains so equal strings
      * rank equal), a three-way verdict LUT for vec-vs-atom — then the row
