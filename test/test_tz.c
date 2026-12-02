@@ -25,7 +25,11 @@
 
 #include "core/tz.h"
 #include "mem/heap.h"
+#include "ops/temporal.h"
+#include "table/sym.h"
 
+#include <pthread.h>
+#include <stdatomic.h>
 #include <string.h>
 
 static void tz_setup(void)    { ray_heap_init(); }
@@ -480,6 +484,42 @@ static test_result_t test_tzdata_known_offsets(void) {
     PASS();
 }
 
+/* The first use of a zone from several threads at once: each parses it, one
+ * publishes its table by compare-and-swap, and the others free theirs and
+ * take the winner's.  Every thread gets the zone; the sanitizers (make
+ * tsan-test TSAN_FILTER=tz/) watch the publication itself. */
+#define TZ_RACERS 4
+static atomic_int g_tz_go;
+static int64_t    g_tz_sym;
+
+static void* tz_first_use(void* out) {
+    while (!atomic_load(&g_tz_go)) {}
+    *(int32_t*)out = ray_temporal_tz_index(g_tz_sym);
+    return NULL;
+}
+
+static test_result_t test_tz_concurrent_first_use(void) {
+    g_tz_sym = ray_sym_intern("America/New_York", 16);
+    int32_t want = ray_tzdata_index("America/New_York", 16);
+    TEST_ASSERT_TRUE(want >= 0);
+    for (int round = 0; round < 50; round++) {
+        pthread_t th[TZ_RACERS];
+        int32_t   got[TZ_RACERS];
+        ray_temporal_tz_reset();   /* so that this round's use is the first */
+        atomic_store(&g_tz_go, 0);
+        for (int i = 0; i < TZ_RACERS; i++)
+            TEST_ASSERT_EQ_I(pthread_create(&th[i], NULL, tz_first_use, &got[i]), 0);
+        atomic_store(&g_tz_go, 1);
+        for (int i = 0; i < TZ_RACERS; i++) pthread_join(th[i], NULL);
+        for (int i = 0; i < TZ_RACERS; i++) TEST_ASSERT_EQ_I(got[i], want);
+    }
+    ray_temporal_tz_reset();
+    PASS();
+}
+
+static void tz_sym_setup(void)    { ray_heap_init(); (void)ray_sym_init(); }
+static void tz_sym_teardown(void) { ray_sym_destroy(); ray_heap_destroy(); }
+
 const test_entry_t tz_entries[] = {
     { "tz/name",                 test_tz_name,                 NULL,     NULL },
     { "tz/listed_changes",       test_tz_listed_changes,       tz_setup, tz_teardown },
@@ -494,5 +534,6 @@ const test_entry_t tz_entries[] = {
     { "tz/data/every_zone_parses", test_tzdata_every_zone_parses, tz_setup, tz_teardown },
     { "tz/data/lookup",          test_tzdata_lookup,           NULL,     NULL },
     { "tz/data/known_offsets",   test_tzdata_known_offsets,    tz_setup, tz_teardown },
+    { "tz/concurrent_first_use", test_tz_concurrent_first_use, tz_sym_setup, tz_sym_teardown },
     { NULL, NULL, NULL, NULL },
 };
