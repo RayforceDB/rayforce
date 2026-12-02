@@ -35,6 +35,14 @@
 ;; nested: pmap inside a pmapped body runs as map
 (pmap (fn [x] (sum (pmap neg (til (% x 7))))) (til 50)) -- (map (fn [x] (sum (map neg (til (% x 7))))) (til 50))
 
+;; a global atom every worker reads: the workers count it at the same
+;; time, and the body's I64 + makes a new atom for each sum (it never reads
+;; that shared count as its own)
+(set pa 5)
+(set pshared (fn [x] (+ (+ pa x) (count (distinct (% B (+ 1 (% x 97))))))))
+(pmap pshared N) -- (map pshared N)
+pa -- 5
+
 ;; Errors: the one map reports, at the lowest failing element.
 (set bad (fn [x] (if (== x 2500) (+ x 'a) (count (distinct (% (* B 7) (+ 1 (% x 97))))))))
 (pmap bad N) !- type

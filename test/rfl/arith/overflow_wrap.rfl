@@ -52,3 +52,19 @@
 (sum (nil? (* [1 4611686018427387904] [3 2]))) -- 1
 ;; Other overflows still wrap to ordinary values.
 (* [1 9223372036854775807] 2) -- [2 -2]
+
+;; ── inside a compiled function ──────────────────────────────────────
+;; The executor computes + - * < > == on two non-null I64 atoms itself
+;; and may write a sum into a left operand it holds alone.  Every pair of
+;; edge values answers exactly as the builtin does (eval of the call),
+;; wrapping to the null included, and a wrapped null then takes the
+;; builtin's null rule.
+(set xs_w [0 1 -1 2 -2 7 -7 9223372036854775807 9223372036854775806 -9223372036854775807 -9223372036854775806 4611686018427387904 -4611686018427387904 3037000499 3037000500 -3037000500 4294967296 -4294967296 999 -548])
+(set cops_w (fn [a b] (list (+ a b) (- a b) (* a b) (< a b) (> a b) (== a b) (+ (+ a b) 0) (- (* a b) a) (+ (- a b) 1))))
+(set gops_w (fn [a b] (list (eval (list + a b)) (eval (list - a b)) (eval (list * a b)) (eval (list < a b)) (eval (list > a b)) (eval (list == a b)) (eval (list + (eval (list + a b)) 0)) (eval (list - (eval (list * a b)) a)) (eval (list + (eval (list - a b)) 1)))))
+(map (fn [a] (map (fn [b] (cops_w a b)) xs_w)) xs_w) -- (map (fn [a] (map (fn [b] (gops_w a b)) xs_w)) xs_w)
+((fn [a b] (+ a b)) 9223372036854775807 1) -- 0Nl
+((fn [a b] (+ (+ a b) 1)) 9223372036854775807 1) -- 0Nl
+((fn [a b] (- (- a b) 1)) -9223372036854775807 0) -- 0Nl
+((fn [a b] (* (* a b) 2)) -9223372036854775807 -1) -- -2
+((fn [a b] (list (< a b) (> a b) (== a b))) -9223372036854775807 -2) -- (list true false false)
