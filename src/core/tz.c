@@ -340,15 +340,15 @@ bool ray_tz_instant(const ray_tz_t* z, int64_t wall, bool later, int32_t* k, int
     const int64_t m = (int64_t)TZ_OFF_MAX * 1000000000LL;
     if (wall < INT64_MIN + 2 * m || wall > INT64_MAX - 2 * m) return false;
 
+    /* The offsets in force from `wall - m` to `wall + m`.  *k is the first
+     * of them for the row before, and is searched for only when this row has
+     * left it; the last is a change or two further on. */
+    int32_t i, lo = *k, hi;
+    if (!((lo == 0 || z->at[lo - 1] <= wall - m) && (lo == z->n || wall - m < z->at[lo])))
+        *k = lo = ray_tz_find(z, wall - m);
+    for (hi = lo; hi < z->n && z->at[hi] <= wall + m; hi++) {}
     /* No change within reach on either side: one offset, one reading. */
-    int32_t i = *k;
-    if ((i == 0 || z->at[i - 1] <= wall - m) && (i == z->n || wall + m < z->at[i])) {
-        *out = wall - z->off[i];
-        return true;
-    }
-    int32_t lo = ray_tz_find(z, wall - m), hi = ray_tz_find(z, wall + m);
     if (lo == hi) {
-        *k = lo;
         *out = wall - z->off[lo];
         return true;
     }

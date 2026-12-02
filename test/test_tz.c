@@ -301,6 +301,16 @@ static test_result_t test_tz_instant(void) {
         int64_t c = 0;
         TEST_ASSERT_TRUE(ray_tz_instant(z, wall, false, &fresh, &c) && c == a);
     }
+    /* the same within two days of the spring change, where the hint holds a
+     * window with the change in it, a few seconds a step */
+    k = 0;
+    for (int64_t t = spring - 3 * 86400; t < spring + 3 * 86400; t += 7) {
+        int64_t wall = (t - 18000) * 1000000000LL, a = 0, b = 0, c = 0, d = 0;
+        int32_t fresh = 0;
+        TEST_ASSERT_TRUE(ray_tz_instant(z, wall, false, &k, &a) && ray_tz_instant(z, wall, true, &k, &b));
+        TEST_ASSERT_TRUE(ray_tz_instant(z, wall, false, &fresh, &c) && ray_tz_instant(z, wall, true, &fresh, &d));
+        TEST_ASSERT_FMT(a == c && b == d, "a carried hint changes the answer at wall %lld", (long long)t);
+    }
 
     /* the ends of the range are not instants */
     int64_t out = 0;
