@@ -131,6 +131,13 @@ typedef struct {
      * RAY_VM_REENTRY_MAX, a backstop to the stack reserve where the
      * platform gives no bound (ulimit -s unlimited). */
     int32_t          vm_reentry;
+    /* The ray_exec_t of the outermost compiled call on this stack, and
+     * whether a call is running in it; a call nested through a builtin
+     * takes a heap block while it is.  A runtime's VM sys-allocates it on
+     * first use and frees it with the VM; a VM bound for one pmap task or
+     * one hook dispatch takes it from the thread's heap. */
+    void            *exec_area;
+    bool             exec_busy;
     bool             proj_active;
     ray_t           *proj_dict;   /* the publisher's query dict (borrowed): a join
                                    * judges its clauses against the joined columns */

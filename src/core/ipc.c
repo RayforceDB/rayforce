@@ -329,10 +329,11 @@ static ray_t* hook_lookup(int idx) {
  * release raise_val and trace, then free.  Grown scope frames are not
  * walked, matching that same teardown — a hook that returns normally has
  * already popped its scopes. */
-typedef struct { ray_vm_t* owned; } hook_vm_t;
+typedef struct { ray_vm_t* owned; ray_t* exec; } hook_vm_t;
 
 static bool hook_vm_bind(hook_vm_t* hv) {
     hv->owned = NULL;
+    hv->exec = NULL;
     if (__VM) return true;                      /* already on a VM thread */
     ray_vm_t* vm = (ray_vm_t*)ray_alloc_raw(sizeof(ray_vm_t));
     if (!vm) {
@@ -342,6 +343,11 @@ static bool hook_vm_bind(hook_vm_t* hv) {
         return false;
     }
     ray_vm_init(vm, -1);                        /* id -1: not a pool VM */
+    /* The hook's calls run in an exec area from this thread's heap, not
+     * in a sys mapping made and unmade per dispatch. */
+    hv->exec = ray_alloc(sizeof(ray_exec_t));
+    if (hv->exec && !RAY_IS_ERR(hv->exec)) vm->exec_area = ray_data(hv->exec);
+    else { hv->exec = NULL; vm->exec_busy = true; }
     __VM = vm;
     hv->owned = vm;
     return true;
@@ -352,6 +358,7 @@ static void hook_vm_unbind(hook_vm_t* hv) {
     if (hv->owned->raise_val) ray_release(hv->owned->raise_val);
     if (hv->owned->return_val) ray_release(hv->owned->return_val);
     if (hv->owned->trace) ray_release(hv->owned->trace);
+    if (hv->exec) { ray_free(hv->exec); hv->exec = NULL; }
     __VM = NULL;
     ray_free_raw(hv->owned);
     hv->owned = NULL;

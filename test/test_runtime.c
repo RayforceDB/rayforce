@@ -27,6 +27,7 @@
 #include <rayforce.h>
 #include <rayforce.h>
 #include "core/runtime.h"   /* ray_runtime_t, ray_runtime_create*, __RUNTIME */
+#include "core/pool.h"      /* ray_pool_get: the process-wide worker pool */
 #include "core/sock.h"      /* ray_sock_* */
 #include "core/poll.h"      /* ray_poll_t, ray_poll_create/destroy */
 #include "core/timer.h"     /* ray_timers_t, ray_timers_pump_for */
@@ -247,6 +248,66 @@ static test_result_t test_lambda_self_sym_per_runtime(void) {
     /* Guard the premise: with equal IDs a stale cache would go unnoticed. */
     TEST_ASSERT(self_ids[0] != self_ids[1],
                 "padding must give \"self\" a different ID in each runtime");
+    PASS();
+}
+
+/* A compiled call runs in an exec area its thread's VM owns: the first call
+ * allocates it, every outermost call after it reuses it, and the VM frees it
+ * when the runtime goes.  A call nested through a builtin (a lambda mapping
+ * a lambda) takes a heap block while the area is in use, and an error that
+ * unwinds through calls, caught or not, leaves the area free for the next
+ * call: that call allocates exactly what the same call did before. */
+static int64_t exec_area_allocs(const char* src, int64_t want) {
+    ray_mem_stats_t st;
+    ray_mem_stats(&st);
+    size_t a0 = st.alloc_count;
+    ray_t* r = ray_eval_str(src);
+    bool ok = r && !RAY_IS_ERR(r) && r->type == -RAY_I64 && r->i64 == want;
+    if (r) { if (RAY_IS_ERR(r)) ray_error_free(r); else ray_release(r); }
+    ray_mem_stats(&st);
+    return ok ? (int64_t)(st.alloc_count - a0) : -1;
+}
+static test_result_t test_vm_exec_area_freed_with_runtime(void) {
+    /* The worker pool is process-wide: the first kernel that may dispatch
+     * creates it (task ring, worker slots, thread table: sys blocks) and
+     * every runtime after it reuses it, so it stays when a runtime goes.
+     * It is made before the first measurement. */
+    (void)ray_pool_get();
+    for (int pass = 0; pass < 3; pass++) {
+        int64_t base = ray_heap_anon_committed();
+        ray_runtime_t* rt = ray_runtime_create(0, NULL);
+        TEST_ASSERT_NOT_NULL(rt);
+        ray_t* r = ray_eval_str(
+            "(do (set f (fn [x] (+ x 1)))"
+            "    (set inner (fn [x] (if (== x 3) (+ x 'a) (* x 2))))"
+            "    (set outer (fn [v] (sum (map inner v))))"
+            "    (set mid (fn [y] (+ (f y) (outer [1 2]))))"
+            "    (set nest (fn [v] (sum (map mid v)))) 0)");
+        TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r));
+        ray_release(r);
+        TEST_ASSERT_TRUE(exec_area_allocs("(f 1)", 2) >= 0);   /* compiles f */
+        int64_t d0 = exec_area_allocs("(f 1)", 2);
+        int64_t d1 = exec_area_allocs("(f 1)", 2);
+        TEST_ASSERT_FMT(d0 >= 0 && d0 == d1, "%lld then %lld allocations", (long long)d0, (long long)d1);
+        /* lambda -> map -> lambda -> map -> lambda */
+        TEST_ASSERT_TRUE(exec_area_allocs("(nest [1 2 3])", 27) >= 0);
+        /* errors unwinding through nested calls, uncaught and caught */
+        r = ray_eval_str("(outer [1 2 3])");
+        TEST_ASSERT_TRUE(r && RAY_IS_ERR(r));
+        ray_error_free(r);
+        r = ray_eval_str("(nest [5 6])");
+        TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r) && r->i64 == 25);
+        ray_release(r);
+        r = ray_eval_str("(map outer (list [1] [3]))");
+        TEST_ASSERT_TRUE(r && RAY_IS_ERR(r));
+        ray_error_free(r);
+        TEST_ASSERT_EQ_I(exec_area_allocs("(try (outer [3]) (fn [e] -1))", -1) >= 0, 1);
+        TEST_ASSERT_EQ_I(exec_area_allocs("(f 1)", 2), d0);
+        ray_runtime_destroy(rt);
+        TEST_ASSERT_FMT(ray_heap_anon_committed() == base,
+                        "pass %d: %lld bytes left committed",
+                        pass, (long long)(ray_heap_anon_committed() - base));
+    }
     PASS();
 }
 
@@ -1809,6 +1870,7 @@ const test_entry_t runtime_entries[] = {
     { "runtime/create_with_sym_corrupt_file", test_create_with_sym_corrupt_file, NULL, NULL },
     { "runtime/create_with_sym_load_preserves_user_ids", test_create_with_sym_load_preserves_user_ids, NULL, NULL },
     { "runtime/lambda_self_sym_per_runtime", test_lambda_self_sym_per_runtime, NULL, NULL },
+    { "runtime/vm_exec_area_freed_with_runtime", test_vm_exec_area_freed_with_runtime, NULL, NULL },
     { "runtime/create_with_sym_oversized_file", test_create_with_sym_oversized_file, NULL, NULL },
     { "runtime/oom_sentinel_is_well_formed", test_oom_sentinel_is_well_formed, NULL, NULL },
     { "runtime/ram_limit_caps_total_ram", test_ram_limit_caps_total_ram, NULL, NULL },
