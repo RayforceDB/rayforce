@@ -6,30 +6,33 @@ Connect to a Rayforce server (`./rayforce -p <port>`) and exchange messages. A c
     A handle is a handle, whichever side of the wire you are on: the `i64` returned by `.ipc.open` and the `h` a server-side hook receives (or reads via `.ipc.handle`) name connections in the same namespace, and `.ipc.send`, `.ipc.post`, and `.ipc.close` accept either. A server can therefore push messages back through the handle its hooks were given — from inside the hook or any time later. Handles are only meaningful inside the process that owns the connection; they are not stable identifiers across processes or reconnects.
 
 !!! note "Restricted under `-U`"
-    `.ipc.open`, `.ipc.close`, `.ipc.send`, and `.ipc.post` are `RAY_FN_RESTRICTED` — IPC chaining is blocked on a `-U` server (a peer cannot dial outward to a third server). `.ipc.handle` is always available so hooks can read the current connection ID.
+    `.ipc.open`, `.ipc.close`, `.ipc.send`, and `.ipc.post` are `RAY_FN_RESTRICTED` — IPC chaining is blocked on a `-U` server (a peer cannot dial outward to a third server). `.ipc.handle` and `.ipc.handles` are always available: hooks read the current connection ID, and a client of a `-U` server can list its connections.
 
 ## Reference
 
 | Function | Arity | Flags | Description |
 |---|---|---|---|
-| [`.ipc.open`](#ipc-open) | variadic | restricted | Open a connection (optional connect timeout or options dict); return an i64 handle. |
-| [`.ipc.send`](#ipc-send) | variadic | restricted | Send a message synchronously (optional deadline); return the server's result. |
-| [`.ipc.post`](#ipc-post) | binary | restricted | Send a message asynchronously (fire-and-forget); return the null object. |
-| [`.ipc.close`](#ipc-close) | unary | restricted | Close a connection handle. |
-| [`.ipc.handle`](#ipc-handle) | variadic | — | The current connection's handle inside a server-side hook; `-1` otherwise. Given a live handle, that connection's view, transport included. |
-| [`.ipc.transport`](#ipc-transport) | variadic | restricted | Read or set the process's transport policy: `auto`, `tcp`, `shm` or `rdma`. |
+| [`.ipc.open`](#ipc-open) | variadic | restricted | Open a connection to host:port (optional connect timeout in ms, or an options dict with `timeout`, `compress`, `keepalive`, `transport`), returns handle |
+| [`.ipc.send`](#ipc-send) | variadic | restricted | Send a value over an IPC handle (sync request); optional third argument is a deadline in ms |
+| [`.ipc.post`](#ipc-post) | binary | restricted | Send a message asynchronously (fire-and-forget); return the null object |
+| [`.ipc.close`](#ipc-close) | unary | restricted | Close an IPC connection handle |
+| [`.ipc.handle`](#ipc-handle) | variadic | — | Current connection handle inside any `.ipc.on.*` hook, `-1` outside |
+| [`.ipc.handles`](#ipc-handles) | variadic | — | Every open IPC connection of this process as a table, one row per connection in handle order: the columns of `(.ipc.handle h)` and `opened`, when it was accepted or opened. Allowed under `-U` |
+| [`.ipc.transport`](#ipc-transport) | variadic | restricted | Read or set the transport policy, `'auto`, `'tcp`, `'shm` or `'rdma`: what this process offers as a server and asks for as a client |
 
 ## `.ipc.open` { #ipc-open }
 
 Signature: `(.ipc.open "host:port")` or `(.ipc.open "host:port:user:password")`, with an optional second argument: a connect timeout in milliseconds, `(.ipc.open "host:port" 2000)`, or an options dict, `(.ipc.open "host:port" (dict [timeout keepalive] [2000 30000]))`.
+
+In `host:port:user:password` the user ends at its `:` and holds none; the password is the rest of the string, `:` included (`"h:5000:u:p:w"` sends `p:w`), and other punctuation stays as written. Each is at most 127 bytes, and `user:password` together at most 254 bytes, the most the handshake carries (a 127-byte user with a 127-byte password is a `domain` error, `credentials too long`).
 
 Returns: an `i64` handle. Negative handles never escape — errors are surfaced as Rayfall error objects:
 
 - `type` — address argument is not a string, or the timeout argument is not an integer.
 - `rank` — called with fewer than 1 or more than 2 arguments.
 - `domain` — malformed address (missing port, port out of `(0, 65535]`, oversized host/user/password), a negative timeout, an unknown option key, or an out-of-range option value.
-- `access` — server requires auth and you didn't supply credentials, **or** the password is wrong.
-- `io` — connection refused / network error, or `connection timed out` when the connect did not complete within the timeout.
+- `access` — server requires auth and you didn't supply credentials, **or** the server rejected the password (it answered with a rejection; no answer within the timeout is `connection timed out`).
+- `io` — `connection refused` (nothing listens on the port), `connection timed out` when the connect or the handshake did not complete within the timeout, `wire version mismatch`, `handshake failed` (`the server closed the connection` before the handshake finished, or `unexpected reply`), `transport ... unavailable`, `transport upgrade failed`, `connect failed: <reason>` for any other socket error, or, where no event loop is attached (a program embedding Rayforce that has not called `ray_poll_create` and `ray_runtime_set_poll`), `no event loop to connect to HOST:PORT from`.
 
 The optional timeout bounds **both** the TCP connect and the handshake I/O. A blocking `connect()` ignores socket send/receive timeouts, so without an explicit bound a dead or packet-filtered peer would otherwise hang for the operating-system default (often minutes). When omitted, a default budget of 5 seconds applies.
 
@@ -81,7 +84,7 @@ The receiving side's behaviour depends on `msg`'s type:
 | `STR` | Parsed as Rayfall, evaluated, result returned. |
 | anything else | Passed straight into `ray_eval` — identity for plain data, execution for an expression list. |
 
-Errors: `type` (`h` not an `i64`/`i32`, `msg` not serialisable, or the timeout not an integer), `domain` (timeout `0` or negative), `rank` (not 2 or 3 arguments), `io` (handle does not name an open connection, the deadline expired, or writing the request failed: `ipc send failed; connection closed`. Part of the request may already be on the wire, so the connection is closed and `.ipc.on.close` fires; on a shared-memory or RDMA connection also when an earlier Ctrl-C was never confirmed by the server, see [the transports](../storage/ipc.md)). Server-side errors are returned as error objects too — `.ipc.send` does not raise them, the caller decides what to do.
+Errors: `type` (`h` not an `i64`/`i32`, `msg` not serialisable, or the timeout not an integer), `domain` (timeout `0` or negative), `rank` (not 2 or 3 arguments), `io` (handle does not name an open connection, the deadline expired, or writing the request failed: `ipc send failed; connection closed`. Part of the request may already be on the wire, so the connection is closed and `.ipc.on.close` fires; on a shared-memory or RDMA connection also when an earlier Ctrl-C was never confirmed by the server, see [the transports](../storage/ipc.md)). Server-side errors are returned as error objects too — `.ipc.send` does not raise them, the caller decides what to do. Caught with `try`, such an error has the server's frames as `remote`: `{file line col}` dicts, innermost first, as `trace` has the local ones; a `-U` server sends only the frames in the request's own text and one `{hidden: n}` for the rest (see [Errors From a Server](../guides/errors.md#errors-from-a-server)). A reply that cannot be serialized (nested deeper than 512 levels, or a value that [repeats its parts](../data-types/collections.md#values-that-repeat-their-parts) beyond 1 GiB of extra output) comes back as a `limit` error, and the connection stays open.
 
 **Deadline.** With a timeout, the whole round trip (writing the request and waiting for the reply) must finish within `timeout-ms`, or `.ipc.send` returns `io` (`ipc send timed out after N ms; connection closed`). `0N` means no deadline, the same as leaving the argument out. On expiry the connection is **closed** and `.ipc.on.close` fires. A reply carries no request id, so a reply that arrived later would otherwise be taken as the answer to the next `.ipc.send` on the handle. Reconnect with `.ipc.open`. Before closing, the peer is sent the same best-effort cancel as Ctrl-C, so a server still evaluating the request stops. Use a deadline where you know the call's latency budget: a cheap poll can have a tight one, while a long query should have a loose one or none. For a peer that disappears without closing the connection, see dead-peer detection under [`.ipc.open`](#ipc-open).
 
@@ -103,6 +106,20 @@ While waiting for its response, `.ipc.send` keeps servicing the connection: an a
 ```
 
 For async fire-and-forget, see `.ipc.post` below. See [IPC & Serialization](../storage/ipc.md) for the wire format and message-type byte.
+
+### Remote assignments { #remote-assignments }
+
+The reply to `.ipc.send` is the value of the expression the peer evaluated, and `set` and `let` evaluate to the value they bind. So `(.ipc.send h "(set x expr)")` sends the whole value of `expr` back to the caller. That costs the transfer and the memory on both sides. Past the 256 MiB decoded payload limit ([IPC & Serialization](../storage/ipc.md)), the call fails for the caller with an `io` error, although the assignment succeeded on the server.
+
+To assign without receiving the value, make the expression return `null`: `(do (set x expr) null)`. Only a null crosses the wire, and an error raised on the server still comes back as the reply. `.ipc.post` sends no reply at all, so it avoids the transfer too, but it also drops a server error.
+
+```text
+(set h (.ipc.open "127.0.0.1:5078"))
+(.ipc.send h "(set e1 (til 50000000))")            ;; a 400 MB vector
+;; => io error: IPC result exceeds the 256 MiB decoded payload limit
+(.ipc.send h "(do (set e2 (til 50000000)) null)")  ;; => null
+(.ipc.send h "(list (count e1) (count e2))")       ;; => [50000000 50000000]
+```
 
 ## `.ipc.post` { #ipc-post }
 
@@ -151,6 +168,29 @@ This is the only way to read the handle inside `on.sync` / `on.async` / `on.auth
 ;; Outside any hook
 (.ipc.handle)
 ;; => -1
+```
+
+## `.ipc.handles` { #ipc-handles }
+
+Signature: `(.ipc.handles)`. It takes no argument; any argument is a `rank` error.
+
+Returns a table with one row per open IPC connection of this process, in handle order: the connections it accepted and the ones it opened with `.ipc.open`. Only connections past the handshake are listed, the same set `(.ipc.handle h)` answers for. The columns are the keys of `(.ipc.handle h)`, in that order, then `opened`:
+
+| Column | Type | Meaning |
+|---|---|---|
+| `handle` | i64 | The connection's handle. |
+| `inbound` | b8 | Accepted here (`true`) or opened by `.ipc.open` (`false`). |
+| `transport` | sym | Where its bytes go: `tcp`, `shm` or `rdma`. |
+| `limit_bytes`, `limit_frames` | i64 | Its transmit backlog limits (`.ipc.txlimit`; `0` frames is unlimited). |
+| `queued_bytes`, `queued_frames` | i64 | Its backlog right now. |
+| `hwm_bytes` | i64 | The largest backlog it has held. |
+| `opened` | timestamp | When it was accepted or opened. |
+
+With no connection open it returns an empty table with these columns. It only reads state, so it is not restricted: a client of a `-U` server can call it to watch the server's connections, for example a subscriber whose `queued_bytes` keeps growing.
+
+```lisp
+(select {handle: handle queued_bytes: queued_bytes from: (.ipc.handles) where: (> queued_bytes 1048576)})
+(count (.ipc.handles))
 ```
 
 ## `.ipc.transport` { #ipc-transport }

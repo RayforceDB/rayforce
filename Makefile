@@ -217,6 +217,10 @@ FP_STRICT_src/store/enc_alp := $(STRICT_FP_CFLAGS)
 # a product's bits depend on its order, so it multiplies row by row in every
 # profile, as the generic per-row path does (#1628).
 FP_STRICT_src/ops/aggseq := $(STRICT_FP_CFLAGS)
+# The pivoted co-moment sums' exact pivot move (TwoSum), re-expression,
+# merge and overflow-safe final correction (src/ops/comom.c): their argument
+# holds for the operations in the order written (#1897).
+FP_STRICT_src/ops/comom := $(STRICT_FP_CFLAGS)
 
 CFLAGS  = $(DEBUG_CFLAGS)
 LDFLAGS = $(DEBUG_LDFLAGS)
@@ -686,6 +690,17 @@ cppcheck:
 tzdata:
 	@test -n "$(TZDATA)" || { echo "usage: make tzdata TZDATA=path/to/tzdataYYYYx.tar.gz"; exit 2; }
 	python3 scripts/gen-tzdata.py $(TZDATA) -o src/core/tzdata.c
+
+# Every registered builtin is listed in the reference with its summary, and
+# the generated parts of the reference pages match src/lang/sig.c.
+docs-check:
+	python3 scripts/check-builtin-docs.py
+.PHONY: docs-check
+
+# Write the generated parts of the reference pages from src/lang/sig.c.
+docs-gen:
+	python3 scripts/check-builtin-docs.py --write
+.PHONY: docs-gen
 
 clean:
 	-rm -f $(LIB_OBJ) $(MAIN_OBJ) $(TEST_OBJ) $(REL_LIB_OBJ) $(REL_MAIN_OBJ) $(LIB_LIB_OBJ)

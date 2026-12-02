@@ -3611,7 +3611,10 @@ ray_t* ray_topk_table_multi(ray_t* tbl, ray_t** key_cols, uint8_t* descs,
 ray_t* topk_take_vec(ray_t* v, int64_t k, uint8_t desc) {
     if (!v) return ray_error("type", "top/bot: expected a vector, got null");
     if (ray_is_lazy(v)) v = ray_lazy_materialize(v);
-    if (!ray_is_vec(v)) return ray_error("type", "top/bot expects a vector");
+    if (!ray_is_vec(v)) {
+        if (ray_is_empty_list(v)) { ray_retain(v); return v; }   /* (list) in, (list) out (#1790) */
+        return ray_error("type", "top/bot expects a vector");
+    }
     int64_t len = ray_len(v);
     if (k <= 0) return ray_vec_new(v->type, 0);
 
@@ -3820,11 +3823,11 @@ ray_t* exec_sort(ray_graph_t* g, ray_op_t* op, ray_t* tbl, int64_t limit) {
     if (!tbl || RAY_IS_ERR(tbl)) return tbl;
 
     ray_op_ext_t* ext = find_ext(g, op->id);
-    if (!ext) return ray_error("nyi", NULL);
+    if (!ext) return ray_error("nyi", "sort: the plan node has no extension");
 
     int64_t nrows = ray_table_nrows(tbl);
     int64_t ncols = ray_table_ncols(tbl);
-    if (ncols > 4096) return ray_error("nyi", NULL); /* stack safety */
+    if (ncols > 4096) return ray_error("nyi", "sort: more than 4096 columns"); /* stack safety */
     uint32_t n_sort = ext->sort.n_cols;
 
     /* ---- Top-K shortcut ----
@@ -3900,7 +3903,7 @@ ray_t* exec_sort(ray_graph_t* g, ray_op_t* op, ray_t* tbl, int64_t limit) {
                                 name ? (int)ray_str_len(name) : 0,
                                 name ? ray_str_ptr(name) : "");
             }
-            if (!err) err = ray_error("nyi", NULL);
+            if (!err) err = ray_error("nyi", "sort: a sort key has no value");
             for (uint32_t j = 0; j < k; j++) {
                 if (sort_owned[j] && sort_vecs[j] && !RAY_IS_ERR(sort_vecs[j]))
                     ray_release(sort_vecs[j]);
@@ -4288,7 +4291,8 @@ ray_t* exec_sort_head_sel(ray_graph_t* g, ray_op_t* op, ray_t* tbl, ray_t* sel, 
     if (!pr || !rows || !perm || RAY_IS_ERR(perm)) {
         if (ph) scratch_free(ph);
         if (rh) scratch_free(rh);
-        if (perm && !RAY_IS_ERR(perm)) ray_release(perm);
+        if (perm && RAY_IS_ERR(perm)) ray_error_free(perm);   /* errors are not refcounted */
+        else if (perm) ray_release(perm);
         ray_release(idx);
         return ray_error("oom", NULL);
     }
@@ -4350,7 +4354,10 @@ ray_t* ray_asc_fn(ray_t* x) {
     if (ray_is_lazy(x)) return ray_lazy_append(x, OP_ASC);
 
     if (ray_is_atom(x)) { ray_retain(x); return x; }
-    if (!ray_is_vec(x)) return ray_error("type", "asc expects a vector");
+    if (!ray_is_vec(x)) {
+        if (ray_is_empty_list(x)) { ray_retain(x); return x; }   /* (list) in, (list) out (#1790) */
+        return ray_error("type", "asc expects a vector");
+    }
     int64_t n = ray_len(x);
     if (n <= 1) { ray_retain(x); return x; }
 
@@ -4377,7 +4384,10 @@ ray_t* ray_desc_fn(ray_t* x) {
     if (ray_is_lazy(x)) return ray_lazy_append(x, OP_DESC);
 
     if (ray_is_atom(x)) { ray_retain(x); return x; }
-    if (!ray_is_vec(x)) return ray_error("type", "desc expects a vector");
+    if (!ray_is_vec(x)) {
+        if (ray_is_empty_list(x)) { ray_retain(x); return x; }   /* (list) in, (list) out (#1790) */
+        return ray_error("type", "desc expects a vector");
+    }
     int64_t n = ray_len(x);
     if (n <= 1) { ray_retain(x); return x; }
 
@@ -4392,7 +4402,11 @@ ray_t* ray_desc_fn(ray_t* x) {
 /* (iasc v) — ascending sort indices */
 ray_t* ray_iasc_fn(ray_t* x) {
     if (!x || RAY_IS_ERR(x)) return x;
-    if (!ray_is_vec(x)) return ray_error("type", "iasc expects a vector");
+    if (!ray_is_vec(x)) {
+        ray_t* el_ = ray_empty_list_as(x, RAY_I64);   /* (list): as the empty I64 vector (#1790) */
+        if (el_) { ray_t* r_ = ray_iasc_fn(el_); ray_release(el_); return r_; }
+        return ray_error("type", "iasc expects a vector");
+    }
 
     int64_t n = ray_len(x);
     uint8_t desc = 0;
@@ -4402,7 +4416,11 @@ ray_t* ray_iasc_fn(ray_t* x) {
 /* (idesc v) — descending sort indices */
 ray_t* ray_idesc_fn(ray_t* x) {
     if (!x || RAY_IS_ERR(x)) return x;
-    if (!ray_is_vec(x)) return ray_error("type", "idesc expects a vector");
+    if (!ray_is_vec(x)) {
+        ray_t* el_ = ray_empty_list_as(x, RAY_I64);   /* (list): as the empty I64 vector (#1790) */
+        if (el_) { ray_t* r_ = ray_idesc_fn(el_); ray_release(el_); return r_; }
+        return ray_error("type", "idesc expects a vector");
+    }
 
     int64_t n = ray_len(x);
     uint8_t desc = 1;
@@ -4412,7 +4430,11 @@ ray_t* ray_idesc_fn(ray_t* x) {
 /* (rank v) — rank positions (inverse permutation of iasc) */
 ray_t* ray_rank_fn(ray_t* x) {
     if (!x || RAY_IS_ERR(x)) return x;
-    if (!ray_is_vec(x)) return ray_error("type", "rank expects a vector");
+    if (!ray_is_vec(x)) {
+        ray_t* el_ = ray_empty_list_as(x, RAY_I64);   /* (list): as the empty I64 vector (#1790) */
+        if (el_) { ray_t* r_ = ray_rank_fn(el_); ray_release(el_); return r_; }
+        return ray_error("type", "rank expects a vector");
+    }
 
     int64_t n = ray_len(x);
     uint8_t desc = 0;
@@ -4700,7 +4722,7 @@ static ray_t* sort_stamp_part_col_owned(ray_t* col, int64_t order_sym) {
     ray_t* w = col;
     ray_t* r = ray_index_attach_part(&w);
     if (!r || RAY_IS_ERR(r)) {
-        if (r && RAY_IS_ERR(r)) ray_release(r);
+        ray_error_free(r);   /* owned here; ray_release leaves an error (#1854) */
         return NULL;
     }
     sort_note_part_order(w, order_sym);
@@ -4728,7 +4750,7 @@ static ray_t* sort_stamp_ordered_table(ray_t* tbl, int64_t key_id,
     ray_retain(stamped);
     ray_t* r = ray_index_attach_part(&stamped);
     if (!r || RAY_IS_ERR(r)) {
-        if (r && RAY_IS_ERR(r)) ray_release(r);
+        ray_error_free(r);   /* owned here; ray_release leaves an error (#1854) */
         ray_release(stamped);
         ray_retain(tbl);
         return tbl;
@@ -5134,9 +5156,12 @@ ray_t* ray_xrank_fn(ray_t* n_obj, ray_t* vec) {
          n_obj->type != -RAY_I16 && n_obj->type != -RAY_U8))
         return ray_error("type", "xrank: first arg must be an integer atom, got %s",
                          n_obj ? ray_type_name(n_obj->type) : "null");
-    if (!ray_is_vec(vec))
+    if (!ray_is_vec(vec)) {
+        ray_t* el_ = ray_empty_list_as(vec, RAY_I64);   /* (list): as the empty I64 vector (#1790) */
+        if (el_) { ray_t* r_ = ray_xrank_fn(n_obj, el_); ray_release(el_); return r_; }
         return ray_error("type", "xrank: second arg must be a vector, got %s",
                          vec ? ray_type_name(vec->type) : "null");
+    }
 
     int64_t n_groups = as_i64(n_obj);
     int64_t len = ray_len(vec);

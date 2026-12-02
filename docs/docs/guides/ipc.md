@@ -202,7 +202,7 @@ Clients must supply the password when connecting:
 (set h (.ipc.open "127.0.0.1:5000:user:secretpass"))
 ```
 
-The connection string format is `host:port:user:password`. The username is transmitted but not validated on the server — only the password is checked.
+The connection string format is `host:port:user:password`. The username is transmitted but not validated on the server — only the password is checked. The user ends at its `:` and cannot contain one; the password is everything after it, `:` included, so `"127.0.0.1:5000:admin:p:w"` sends the password `p:w`. Any other punctuation (`@`, `!`) stays as written in either. Each of the user and the password is at most 127 bytes in `.ipc.open`, and the two together, as `user:password`, at most 254 bytes (so a 127-byte user with a 127-byte password is refused: `credentials too long`); a server's password is at most 253 bytes (`-u` and `-U` refuse a longer one at startup), the most the handshake carries.
 
 ### Read-Only Mode
 
@@ -212,7 +212,7 @@ Use `-U` instead of `-u` to enable authentication with read-only restrictions:
 ./rayforce -p 5000 -U secretpass
 ```
 
-In read-only mode, clients can run queries and read data, but mutating operations (`set`, a top-level `let`, `insert`, `upsert`, `update`, file writes, system commands) are blocked; a `let` inside the request's own lambda or `do` still binds a local. The server returns an error if a restricted builtin is called.
+In read-only mode, clients can run queries and read data, but mutating operations (`set`, a top-level `let`, an `update`, `delete`, `insert` or `upsert` on a named table such as `from: 't`, file writes, system commands) are blocked; a `let` inside the request's own lambda or `do` still binds a local, and the same four forms on a table value (`from: t`) answer a new table and bind nothing (see [restricted mode](../storage/ipc.md#-u-password-restricted-mode)). The server returns an error if a restricted builtin is called.
 
 The rule covers the server's own functions too. A read verb that needs a restricted builtin itself, such as one that asks another process for its half over `.ipc.send`, can be marked with [`.sys.trust`](../namespaces/sys.md#sys-trust) in the server's boot script. A client calling it runs its body unrestricted, isolated from the client's own bindings, while everything else the client sends stays read-only:
 
@@ -320,8 +320,10 @@ If the server is not running or the port is wrong, `.ipc.open` returns an error:
 
 ```text
 (.ipc.open "127.0.0.1:9999")
-;; => error: connection refused
+;; => error: io: connection refused: 127.0.0.1:9999
 ```
+
+Each other way a connect can fail has its own message: `connection timed out` (no answer within the timeout, the answer to a login included), `wire version mismatch`, `handshake failed: the server closed the connection` (it closed before the handshake finished) or `handshake failed: unexpected reply`, `transport ... unavailable`, `connect failed: <reason>` for any other socket error, and, in a program that embeds Rayforce and has not attached an event loop, `no event loop to connect to HOST:PORT from: attach a poll with ray_poll_create and ray_runtime_set_poll before connecting` (see [C API](#9-c-api)).
 
 ### Authentication Errors
 
@@ -330,11 +332,11 @@ Connecting without credentials to a password-protected server, or supplying the 
 ```text
 ;; No credentials — server requires auth
 (.ipc.open "127.0.0.1:5000")
-;; => error: authentication required
+;; => error: access: server requires authentication
 
 ;; Wrong password
 (.ipc.open "127.0.0.1:5000:user:wrongpass")
-;; => error: authentication failed
+;; => error: access: authentication failed
 ```
 
 ### Read-Only Restriction
@@ -365,8 +367,8 @@ The IPC layer is also accessible from C, enabling you to embed Rayforce clients 
 
 | Function | Description |
 |---|---|
-| `ray_ipc_connect(host, port, user, password, timeout_ms)` | Open a connection. Returns a handle. Pass `NULL` for user/password if no auth, and `0` for `timeout_ms` to use the default connect timeout. The connection moves to shared memory or RDMA under the process policy, as `.ipc.open` does. |
-| `ray_ipc_connect_with(host, port, user, password, &opts)` | The same with every `.ipc.open` option in a `ray_ipc_open_opts_t`: `timeout_ms`, `compress_threshold`, `keepalive_ms` and `transport` (`RAY_IPC_XPORT_AUTO`, `_TCP`, `_SHM`, `_RDMA`). Returns `-7` when the transport asked for cannot be taken. |
+| `ray_ipc_connect(host, port, user, password, timeout_ms)` | Open a connection. Returns a handle, or a negative code: `RAY_IPC_ERR_REFUSED` (-1) to `RAY_IPC_ERR_UPGRADE` (-12), listed next to its declaration in `rayforce.h`. Needs a poll attached to the runtime (`ray_poll_create`, `ray_runtime_set_poll`): without one it returns `RAY_IPC_ERR_NO_POLL` (-8) before opening a socket. Pass `NULL` for user/password if no auth, and `0` for `timeout_ms` to use the default connect timeout. The connection moves to shared memory or RDMA under the process policy, as `.ipc.open` does. |
+| `ray_ipc_connect_with(host, port, user, password, &opts)` | The same with every `.ipc.open` option in a `ray_ipc_open_opts_t`: `timeout_ms`, `compress_threshold`, `keepalive_ms` and `transport` (`RAY_IPC_XPORT_AUTO`, `_TCP`, `_SHM`, `_RDMA`). Returns `RAY_IPC_ERR_TRANSPORT` (-7) when the transport asked for cannot be taken. |
 | `ray_ipc_xport_policy_set(policy)` / `ray_ipc_xport_policy_get()` | The process transport policy behind `.ipc.transport`. |
 | `ray_ipc_send(handle, msg)` | Synchronous send: serialize `msg`, send, wait for response, return deserialized result. |
 | `ray_ipc_send_async(handle, msg)` | Fire-and-forget send: serialize and send `msg` without waiting for a response. |
@@ -392,28 +394,47 @@ existing connections keep their original evaluation mode.
 
 ### Example: C Client
 
+A connection lives in the runtime's event loop (its poll): create one and
+attach it before connecting, and detach and destroy it after the last
+handle is closed.
+
 ```c
+#include <stdio.h>
 #include <rayforce.h>
-#include "core/ipc.h"
 
 int main(int argc, char** argv) {
     ray_runtime_t* rt = ray_runtime_create(argc, argv);
+    if (!rt) return 1;
+    ray_poll_t* poll = ray_poll_create();
+    ray_runtime_set_poll(poll);
 
-    // Connect to a running server (returns handle or negative error)
+    // Connect to a running server (returns a handle, or a negative
+    // RAY_IPC_ERR_* code: see rayforce.h)
     int64_t h = ray_ipc_connect("127.0.0.1", 5000, NULL, NULL, 0);
-    if (h < 0) { printf("Connection failed\n"); return 1; }
+    if (h < 0) {
+        printf("Connection failed: code %lld\n", (long long)h);
+        ray_runtime_set_poll(NULL);
+        ray_poll_destroy(poll);
+        ray_runtime_destroy(rt);
+        return 1;
+    }
 
     // Send a query string
     ray_t* query = ray_str("(+ 1 2)", 7);
     ray_t* result = ray_ipc_send(h, query);
     ray_release(query);
 
-    if (!RAY_IS_ERR(result)) {
-        printf("Result: %lld\n", result->i64);
+    if (RAY_IS_ERR(result)) {
+        printf("Error: %s\n", ray_err_code(result));
+        ray_error_free(result);
+    } else {
+        if (result->type == -RAY_I64) printf("Result: %lld\n", (long long)result->i64);
         ray_release(result);
     }
 
     ray_ipc_close(h);
+    ray_runtime_set_poll(NULL);
+    ray_poll_destroy(poll);
     ray_runtime_destroy(rt);
     return 0;
 }

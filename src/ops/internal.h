@@ -51,6 +51,66 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+/* A serial loop over rows polls for a cancel once per RAY_CANCEL_ROWS rows
+ * (#1747): it runs its rows in blocks of that many and calls
+ * ray_cancel_poll() before each, so a cancel stops it within a block and the
+ * per-row work is the loop's alone.  ray_cancel_poll() is ray_interrupted();
+ * in DEBUG builds (every test flavour) it is that plus a test seam that
+ * raises the cancel at the nth poll (ray_test_cancel_at_poll; 0 disarms
+ * it), compiled out of release so a poll costs the release build no more
+ * than ray_interrupted() does. */
+#define RAY_CANCEL_ROWS ((int64_t)65536)
+
+#ifdef DEBUG
+/* Test seam (group.c): the nth allocation of the calling thread's own code
+ * (not the pool tasks it runs) while the outermost group (exec_group) runs
+ * fails; fired says whether it was reached, count how many the last
+ * unfired run made.  nth 0 disarms. */
+void ray_group_alloc_fail_for_test(int64_t nth);
+bool ray_group_alloc_fail_fired_for_test(void);
+int64_t ray_group_alloc_count_for_test(void);
+/* Test seam (group.c): the radix route's buffer table fails to allocate,
+ * so the route takes its sequential fallback. */
+void ray_group_test_radix_bufs_fail(bool on);
+int64_t ray_group_test_radix_bufs_forced(void);   /* times it forced the fallback */
+/* Test seam (query.c): the nth allocation of the calling thread's own code
+ * while a keys-only `select by:` builds its result fails; fired says
+ * whether it was reached. */
+void ray_select_keys_alloc_fail_for_test(int64_t nth);
+bool ray_select_keys_alloc_fail_fired_for_test(void);
+#endif
+
+/* Test seam (DEBUG): a holistic aggregate's per-group buffers fail their
+ * nth allocation on the calling thread.  HOLISTIC_FAIL_ARM/_DISARM bound
+ * the code that computes a median, quantile or mode column from its
+ * row-index buffers (group.c, query.c); each region entered counts in
+ * ray_holistic_fail_regions_for_test. */
+#ifdef DEBUG
+extern _Thread_local int64_t g_holistic_fail_nth;
+extern _Thread_local int64_t g_holistic_fail_regions;
+void ray_holistic_alloc_fail_for_test(int64_t nth);
+int64_t ray_holistic_fail_regions_for_test(void);
+#define HOLISTIC_FAIL_ARM() do { if (g_holistic_fail_nth) { g_holistic_fail_regions++; \
+        ray_alloc_fail_set_for_test(g_holistic_fail_nth, 1); } } while (0)
+#define HOLISTIC_FAIL_DISARM() do { if (g_holistic_fail_nth) ray_alloc_fail_set_for_test(0, 0); } while (0)
+#else
+#define HOLISTIC_FAIL_ARM() do { } while (0)
+#define HOLISTIC_FAIL_DISARM() do { } while (0)
+#endif
+#ifdef DEBUG
+/* Test seam (group.c): the nth partition-table init of a radix route's
+ * phase 2 (v2 or classic) from now, on any thread, fails as a failed rows
+ * allocation does (its slots allocated); with cancel it also raises the
+ * cancel.  nth 0 disarms. */
+void ray_group_test_ht_rows_fail(int64_t nth, bool cancel);
+#endif
+#ifdef DEBUG
+bool ray_cancel_poll(void);
+void ray_test_cancel_at_poll(uint32_t nth);
+#else
+static inline bool ray_cancel_poll(void) { return ray_interrupted(); }
+#endif
+
 /* Shared strict parser for launcher flags and .sys.args.  When core_count is
  * true, values are limited to the heap registry's total worker capacity. */
 int parse_sys_int_arg(const char* s, bool nonnegative, bool core_count,
@@ -124,9 +184,19 @@ static inline void parted_copy_cells(void* out_data, int8_t base,
     uint8_t out_esz = ray_sym_elem_size(base, out_attrs);
     if (base != RAY_SYM ||
         ((src->attrs ^ out_attrs) & RAY_SYM_W_MASK) == 0) {
-        memcpy((char*)out_data + (size_t)dst_off * out_esz,
-               (const char*)ray_data(src) + (size_t)src_off * out_esz,
-               (size_t)n * out_esz);
+        char* d = (char*)out_data + (size_t)dst_off * out_esz;
+        const char* s = (const char*)ray_data(src) + (size_t)src_off * out_esz;
+        /* One cell (a selection's scattered rows: a run of one) is a move of
+         * a known size, not a call. */
+        switch (n == 1 ? out_esz : 0) {
+            case 1:  *d = *s; return;
+            case 2:  memcpy(d, s, 2); return;
+            case 4:  memcpy(d, s, 4); return;
+            case 8:  memcpy(d, s, 8); return;
+            case 16: memcpy(d, s, 16); return;
+            default: break;
+        }
+        memcpy(d, s, (size_t)n * out_esz);
         return;
     }
     const void* src_data = ray_data(src);
@@ -648,9 +718,11 @@ static inline ray_t* parted_tail_str(ray_t** segs, int64_t n_segs, int64_t n) {
 }
 
 /* Deep-copy flatten all rows from parted RAY_STR segments; a NULL segment
- * yields its partition's rows as null (empty) strings. */
-static inline ray_t* parted_flatten_str_c(ray_t** segs, int64_t n_segs,
-                                          const int64_t* cnt, int64_t ncnt) {
+ * yields its partition's rows as null (empty) strings.  One string at a
+ * time through ray_str_vec_append: the general form, kept for a sliced
+ * segment and for a pool past what an offset can address. */
+static inline ray_t* parted_flatten_str_append_c(ray_t** segs, int64_t n_segs,
+                                                 const int64_t* cnt, int64_t ncnt) {
     int64_t total = 0;
     for (int64_t s = 0; s < n_segs; s++) total += parted_seg_rows(segs, s, cnt, ncnt);
     ray_t* out = ray_vec_new(RAY_STR, total);
@@ -668,11 +740,93 @@ static inline ray_t* parted_flatten_str_c(ray_t** segs, int64_t n_segs,
         if (segs[s]->len <= 0) continue;
         const char* pool_base = segs[s]->str_pool
                               ? (const char*)ray_data(segs[s]->str_pool) : NULL;
-        for (int64_t i = 0; i < segs[s]->len; i++) {
-            out = parted_str_append_elem(out, segs[s], i, pool_base);
-            if (RAY_IS_ERR(out)) return out;
+        for (int64_t b = 0; b < segs[s]->len; b += RAY_CANCEL_ROWS) {
+            if (ray_cancel_poll()) {
+                ray_release(out);
+                return ray_error("cancel", "interrupted");
+            }
+            int64_t e = segs[s]->len - b > RAY_CANCEL_ROWS ? b + RAY_CANCEL_ROWS : segs[s]->len;
+            for (int64_t i = b; i < e; i++) {
+                out = parted_str_append_elem(out, segs[s], i, pool_base);
+                if (RAY_IS_ERR(out)) return out;
+            }
         }
     }
+    return out;
+}
+
+/* Deep-copy flatten all rows from parted RAY_STR segments; a NULL segment
+ * yields its partition's rows as null (empty) strings.  The same vector
+ * parted_flatten_str_append_c builds, in two passes: the pool is sized once,
+ * then each descriptor is copied and each pooled string copied to its new
+ * offset, without the copy-on-write and pool checks of an append per
+ * string (#1692).  An empty string is the STR null, as an append marks it. */
+static inline ray_t* parted_flatten_str_c(ray_t** segs, int64_t n_segs,
+                                          const int64_t* cnt, int64_t ncnt) {
+    int64_t total = 0;
+    uint64_t pool_bytes = 0;
+    for (int64_t s = 0; s < n_segs; s++) {
+        total += parted_seg_rows(segs, s, cnt, ncnt);
+        if (!segs[s] || RAY_IS_ERR(segs[s])) continue;
+        if (segs[s]->attrs & RAY_ATTR_SLICE) return parted_flatten_str_append_c(segs, n_segs, cnt, ncnt);
+        const ray_str_t* e = (const ray_str_t*)ray_data(segs[s]);
+        for (int64_t i = 0; i < segs[s]->len; i++)
+            if (e[i].len > RAY_STR_INLINE_MAX) pool_bytes += e[i].len;
+    }
+    if (pool_bytes > UINT32_MAX) return parted_flatten_str_append_c(segs, n_segs, cnt, ncnt);
+    ray_t* out = ray_vec_new(RAY_STR, total);
+    if (!out || RAY_IS_ERR(out)) return out;
+    char* pool = NULL;
+    if (pool_bytes > 0) {
+        out->str_pool = ray_alloc((size_t)pool_bytes + 32);
+        if (!out->str_pool || RAY_IS_ERR(out->str_pool)) {
+            out->str_pool = NULL;
+            ray_release(out);
+            return ray_error("oom", NULL);
+        }
+        out->str_pool->type = RAY_U8;
+        out->str_pool->len = 0;
+        pool = (char*)ray_data(out->str_pool);
+    }
+    ray_str_t* d = (ray_str_t*)ray_data(out);
+    uint64_t used = 0;
+    bool nulls = false;
+    int64_t r = 0;
+    for (int64_t s = 0; s < n_segs; s++) {
+        if (!segs[s] || RAY_IS_ERR(segs[s])) {
+            int64_t n = parted_seg_rows(segs, s, cnt, ncnt);
+            memset(d + r, 0, (size_t)n * sizeof(ray_str_t));
+            r += n;
+            nulls |= n > 0;
+            continue;
+        }
+        const ray_str_t* e = (const ray_str_t*)ray_data(segs[s]);
+        const char* src_pool = segs[s]->str_pool ? (const char*)ray_data(segs[s]->str_pool) : NULL;
+        /* the rows in blocks, a cancel poll before each (#1747) */
+        for (int64_t b = 0; b < segs[s]->len; b += RAY_CANCEL_ROWS) {
+            if (ray_cancel_poll()) {
+                ray_release(out);
+                return ray_error("cancel", "interrupted");
+            }
+            int64_t end = segs[s]->len - b > RAY_CANCEL_ROWS ? b + RAY_CANCEL_ROWS : segs[s]->len;
+            for (int64_t i = b; i < end; i++, r++) {
+                uint32_t len = e[i].len;
+                memset(&d[r], 0, sizeof(ray_str_t));
+                d[r].len = len;
+                if (len == 0) { nulls = true; continue; }
+                if (len <= RAY_STR_INLINE_MAX) { memcpy(d[r].data, e[i].data, len); continue; }
+                const char* str = src_pool + e[i].pool_off;
+                memcpy(pool + used, str, len);
+                memcpy(d[r].prefix, str, 4);
+                d[r].pool_off = (uint32_t)used;
+                ray_str_t_cache_hash(&d[r], pool);
+                used += len;
+            }
+        }
+    }
+    if (out->str_pool) out->str_pool->len = (int64_t)used;
+    out->len = r;
+    if (nulls) out->attrs |= RAY_ATTR_HAS_NULLS;
     return out;
 }
 
@@ -1130,6 +1284,10 @@ extern uint64_t ray_join_nullfree_keys;
 /* #595: right-side key bitmap prefilter on the chained probe */
 extern bool     ray_join_no_prefilter;
 extern uint64_t ray_join_prefilter_builds;
+/* #595 step 3: a switch (set from C) suppressing the index-probe access
+ * path, and the joins (and masks) whose left rows it took from an index. */
+extern bool     ray_join_no_index_probe;
+extern uint64_t ray_join_index_probes;
 extern _Atomic(uint64_t) ray_join_prefilter_skips;
 /* #599: settable dispatch floor of the chained probe (.sys.join.par.min).
  * The default is one join morsel plus one row: the split rule before #599. */
@@ -1558,6 +1716,9 @@ uint64_t ray_query_test_parted_pruned_sources(bool reset);
 /* exec.c test hook: later `in` conjuncts over a single-file generation-2
  * column answered by range (in_sel_single_within) since process start. */
 uint64_t ray_exec_test_in_single_within(void);
+/* temporal.c test hook: extract ops (exec_extract) the DAG executor ran
+ * since process start. */
+uint64_t ray_temporal_test_dag_extracts(void);
 /* query.c test hook: counts the (count (select ... where <compare>)) fast
  * path answered since process start. */
 uint64_t ray_query_test_count_fast(void);
@@ -1581,6 +1742,8 @@ void ray_query_test_cd_firstn_set_max(int64_t cap);
 /* query.c test hook: selects whose parted source was pruned before fetch,
  * and the partitions they dropped, since process start. */
 void ray_query_test_part_prune(uint64_t* runs, uint64_t* pruned_parts);
+/* Expressions a grouped select evaluated once per group (#1729; debug). */
+uint64_t ray_query_test_group_evals(void);
 /* query.c test hook: rows of data[0, n) of `type` (BOOL, U8, I16, I32,
  * I64, DATE, TIME, TIMESTAMP) for which `x op rhs` holds, op 1..6 = == !=
  * < <= > >=; ref: through the reference widening compare instead of the
@@ -1733,7 +1896,14 @@ int64_t ray_sort_test_topk_pairs(void);
 uint64_t ray_sort_test_topk_inplace(void);
 /* Parted columns sel_compact gathered on the pool (sel_parted_gather). */
 uint64_t ray_filter_test_parted_runs(void);
+/* Columns a filter gathered: sel_compact's kept columns, and every column
+ * of exec_filter_head's input (#1691). */
+uint64_t ray_filter_test_cols_gathered(void);
 #endif
+
+/* exec.c: the rows of ids[0..n) the filter keeps (#1695). */
+ray_t* exec_filter_keep_rows(ray_graph_t* g, ray_op_t* filter_op, int64_t* ids, int64_t n,
+                             int64_t* kept);
 
 /* ── join.c ── */
 ray_t* exec_join(ray_graph_t* g, ray_op_t* op, ray_t* left_table, ray_t* right_table);
@@ -1766,6 +1936,10 @@ void ray_group_test_fail_scalar_alloc(int fail);
  * Disarmed by ray_test_hooks_off. */
 void ray_distinct_guid_test_fail_alloc(int64_t nth);
 void ray_distinct_guid_test_table_cap(int64_t slots);
+/* Test hook (C tests only): fail the nth slot table of the parallel
+ * per-group count distinct's partitions, in the order the workers take
+ * them (0 = off).  Disarmed by ray_test_hooks_off. */
+void ray_cdpg_test_fail_slots(int64_t nth);
 /* Test hook (C tests only): the scalar route's chunk walk (scalar_chunk_fn)
  * runs serially in tasks of `rows` rows, any cut (as ray_pool_dispatch's
  * grain after its ring clamp); 0 dispatches as usual.  Disarmed by
@@ -1806,6 +1980,12 @@ ray_t* distinct_radix_first_ids(ray_t* input);
  * n_groups, or NULL if `src->type` isn't a supported scalar/SYM type
  * (caller falls back to per-group exec_count_distinct).  Errors are
  * returned as RAY_IS_ERR ray_t*. */
+/* Up to this many groups, ray_count_distinct_per_group partitions the rows
+ * by (group, value), so few large groups spread over the workers; the
+ * select routes such shapes to it (ray_cd_few_groups_kernel_ok: workers to
+ * spread over, room for its buffers) instead of the per-group slices. */
+#define CDPG_FEW_GROUPS 4096
+bool ray_cd_few_groups_kernel_ok(int64_t n_rows, int64_t n_groups);
 ray_t* ray_count_distinct_per_group(ray_t* src, const int64_t* row_gid,
                                     int64_t n_rows, int64_t n_groups);
 
@@ -1856,6 +2036,14 @@ ray_t* exec_group(ray_graph_t* g, ray_op_t* op, ray_t* tbl, int64_t group_limit)
 /* Monotonic count of streaming parted-GROUP kernel (exec_group_per_partition)
  * entries.  O(1) per query; surfaced via (.sys.mem)'s "group-perpart-runs". */
 int64_t ray_group_perpart_runs(void);
+/* Runs of the per-distinct-code string path (ops/string.c, sym_map_by_code)
+ * that served since process start: (.sys.mem)'s sym-map-runs. */
+int64_t ray_string_sym_map_runs(void);
+/* Of them, the runs over rows (a domain of more than 64 positions per row)
+ * and the runs whose every entry mapped to its own string (the column is
+ * the result): (.sys.mem)'s sym-map-row-runs and sym-map-same-runs. */
+int64_t ray_string_sym_map_row_runs(void);
+int64_t ray_string_sym_map_same_runs(void);
 /* Serial grouping invocations that used exact boxed-I64 hashing. */
 int64_t ray_group_boxed_i64_runs(void);
 /* Monotonic count of exec_group_per_partition runs that returned their
@@ -2027,6 +2215,56 @@ ray_t* desc_vec_eager(ray_t* x);
  * in idxop.h).  Set whenever an OP_AVG agg has a non-float input; SUM keeps
  * reading off_sum alone (int64 wraparound is its contract). */
 #define GHT_NEED_SUM128  0x20
+/* The variance family, OP_VAR_K / OP_VAR_D included: one accumulator
+ * (sums about a value k of the group, #1666). */
+static inline bool agg_op_is_var(uint16_t op) {
+    return op == OP_VAR || op == OP_VAR_POP || op == OP_STDDEV || op == OP_STDDEV_POP ||
+           op == OP_VAR_K || op == OP_VAR_D;
+}
+
+/* k minus k rounded to double, exact (its magnitude is at most half an ulp
+ * of k, below 2^10): OP_VAR_D's integer remainder. */
+static inline double ray_var_k_rem(int64_t k) {
+    double kf = (double)k;
+    if (kf >= 9223372036854775808.0)          /* k rounded up to 2^63 */
+        return (double)(int64_t)((uint64_t)k - (uint64_t)INT64_MAX) - 1.0;
+    return (double)(int64_t)((uint64_t)k - (uint64_t)(int64_t)kf);
+}
+
+/* A variance-family result from its shifted state: n non-null values,
+ * s1 = sum(x - k), s2 = sum((x - k)^2), k as an int64 (k_is_f false) or the
+ * bits of a double.  *is_null is set for too few values. */
+static inline double ray_var_final(uint16_t op, int64_t n, double s1, double s2,
+                                   bool k_is_f, int64_t k_bits, bool* is_null) {
+    bool sample = op == OP_VAR || op == OP_STDDEV;
+    *is_null = sample ? n <= 1 : n <= 0;
+    if (*is_null) return 0.0;
+    double dn = (double)n;
+    if (op == OP_VAR_K || op == OP_VAR_D) {
+        double kd;
+        if (k_is_f) memcpy(&kd, &k_bits, sizeof kd); else kd = (double)k_bits;
+        if (op == OP_VAR_K) return kd;
+        double dv = (k_is_f ? 0.0 : ray_var_k_rem(k_bits)) + s1 / dn;
+        *is_null = !isfinite(dv);
+        return dv;
+    }
+    /* An intermediate that overflowed (#1669: the sums are doubles) makes
+     * the result null, never a number: only a finite rounding residue
+     * below 0 is taken as 0. */
+    double mean = s1 / dn;
+    double vp = s2 / dn - mean * mean;   /* an overflowed mean^2 leaves -inf */
+    if (!isfinite(s1) || !isfinite(s2) || !isfinite(vp)) { *is_null = true; return 0.0; }
+    if (vp < 0) vp = 0;
+    if (op == OP_VAR_POP) return vp;
+    if (op == OP_VAR) return vp * dn / (dn - 1);
+    if (op == OP_STDDEV_POP) return sqrt(vp);
+    return sqrt(vp * dn / (dn - 1));
+}
+
+/* VAR/STDDEV about the group's first value (#1666): an int64 block
+ * (off_var_k) holds each such slot's value, an integer or a double's bits,
+ * and off_sum / off_sumsq then hold the sums of (x - k) and its square. */
+#define GHT_NEED_VARK    0x40
 
 /* ── ght_layout_t — inline-or-spill, fixed-size, by-value embeddable ──
  *
@@ -2068,10 +2306,22 @@ ray_t* desc_vec_eager(ray_t* x);
                                * path (pair-skip contract).  Entry packing
                                * canonicalizes int y nulls (NaN in F64-packed
                                * entries, NULL_I64 in int-packed ones). */
+#define GHT_AF2_VAR      8u  /* VAR/STDDEV slot: accumulates about off_var_k */
+#define GHT_AF2_COMOM   16u  /* cov/scov/pearson_corr slot (#1847): a pair whose
+                              * co-moments accumulate about the pivot in
+                              * off_var_k at slots s (x) and s+1 (y) */
+#define GHT_AF2_X_I64   32u  /* a COMOM slot packed F64 (the other side is a
+                              * float) whose x is a 64-bit integer column
+                              * (ray_comom_im): its entry slot keeps the
+                              * int64 (#1847) */
+#define GHT_AF2_Y_I64   64u  /* the same for the y side */
+#define GHT_AF2_COMOM_SQ 128u /* a COMOM slot that keeps the squares too, in
+                               * off_sumsq and off_sumsq_y (pearson_corr,
+                               * #1870) */
 /* key_flags bits */
 #define GHT_KEYF_WIDE       1u  /* key does not fit in 8 B (RAY_GUID / RAY_STR) */
 #define GHT_KEYF_INLINE_STR 2u  /* key stores a 16 B ray_str_t descriptor inline */
-typedef struct {
+typedef struct ght_layout_s {
     uint16_t entry_stride;
     uint16_t row_stride;
     uint16_t n_keys;           /* widened from uint8_t (unbounded-ready) */
@@ -2102,6 +2352,9 @@ typedef struct {
     /* High words of the 128-bit integer sums (GHT_NEED_SUM128); 0 when the
      * layout carries none. */
     uint16_t off_sum_hi;
+    /* The value each VAR/STDDEV slot centres on (GHT_NEED_VARK); 0 when the
+     * layout carries none. */
+    uint16_t off_var_k;
     /* Earliest contributing source row for this group.  Every packed entry
      * carries its source row in the tail slot; partition merges retain the
      * minimum so output order is independent of radix partition count. */
@@ -2133,6 +2386,12 @@ typedef struct {
      * group_key_f64_bits).  Pinned by group_extra/ght_packed_key_excludes_f64. */
     uint8_t  packed_key;
     uint8_t  any_agg_null;     /* OR of GHT_AF2_NULLABLE over aggs — hoisted hot-loop gate */
+    /* The row accumulator for an existing group (group.c ght_accum_fns):
+     * 0 plain, 1 plain with VAR / STDDEV about each slot's first value
+     * (#1666), 2 null-aware, 3 null-aware with VAR / STDDEV.  Chosen once by
+     * ght_compute_layout, so the per-entry call carries no test; a byte in
+     * the padding, so the layout keeps its size. */
+    uint8_t  accum_kind;
     /* ── base pointers: aim at the *_in inline arrays (≤8) or the spill block ── */
     int8_t*  agg_val_slot;     /* [n_aggs] accum slot per agg, -1 = none */
     uint8_t* agg_flags;        /* [n_aggs] GHT_AF_* per agg */
@@ -2326,6 +2585,14 @@ ray_group_emit_filter_t ray_group_emit_filter_get(void);
  * depth (or no VM is bound); a disabled filter otherwise. */
 ray_group_emit_filter_t ray_group_emit_filter_active(void);
 void ray_group_emit_filter_set(ray_group_emit_filter_t filter);
+/* A grouped select that sorts its groups (asc:/desc:) arms this for its own
+ * group node: the sort is stable and the group whose first source row comes
+ * first wins a tie, so its input must come in first-seen order on every route
+ * (#1664).  The dense slot routes emit slot (key value) order otherwise.  The
+ * depth is the select's eval depth; -1 disarms.  Returns the previous depth. */
+int32_t ray_group_first_seen_set(int32_t depth);
+/* Whether the calling thread's eval depth is the armed depth. */
+bool ray_group_first_seen_active(void);
 /* Hash-aggregate rows [start, end) into ht.
  *
  * When match_idx is non-NULL, the loop iterates `i` in [start, end)
@@ -2426,6 +2693,15 @@ typedef struct {
 } ray_exec_memo_save_t;
 void ray_exec_memo_push(ray_graph_t* g, ray_op_t* root, ray_exec_memo_save_t* save);
 void ray_exec_memo_pop(ray_graph_t* g, const ray_exec_memo_save_t* save);
+/* After a push for an `if` arm over rows ids[0..count) of the outer table's
+ * `nrows` rows of `ids_table` (the table before the arm's sub-table was
+ * swapped in; a memo armed over another table seeds nothing): the arm's
+ * memo takes, for every node it reads that the set-aside
+ * outer memo holds a fixed-width value for, that value's rows at `ids` (the
+ * value itself when count == nrows), so the arm reads shared nodes instead
+ * of computing them again over its rows. */
+void ray_exec_memo_seed(ray_graph_t* g, const ray_exec_memo_save_t* outer, ray_op_t* branch,
+                        ray_t* ids_table, const int64_t* ids, int64_t count, int64_t nrows);
 ray_t* exec_pivot(ray_graph_t* g, ray_op_t* op, ray_t* tbl);
 ray_t* pivot_flatten_parted(ray_t* tbl);
 /* A flattened copy of a table with a parted / mapcommon column (a ragged
@@ -2437,6 +2713,8 @@ ray_t* pivot_col_names(ray_t* pcol, int64_t* rows, int64_t n, ray_t* tbl);
 /* ── embedding_exec.c ── */
 ray_t* exec_ann_rerank(ray_graph_t* g, ray_op_t* op, ray_t* src);
 ray_t* exec_knn_rerank(ray_graph_t* g, ray_op_t* op, ray_t* src);
+/* The rows idx[0, n) of `tbl`, ascending, as a flat table (ops/filter.c). */
+ray_t* ray_table_gather_rows(ray_t* tbl, const int64_t* idx, int64_t n);
 
 /* ── temporal_exec.c ── */
 ray_t* exec_extract(ray_graph_t* g, ray_op_t* op);
@@ -2449,6 +2727,9 @@ ray_t* exec_like(ray_graph_t* g, ray_op_t* op);
 ray_t* ray_like_vec(ray_t* input, ray_t* pat_v, ray_t* selection);
 /* LIKE / ILIKE with a STR column as the pattern: row i against pattern i (#1615). */
 ray_t* ray_like_rows(ray_t* x, ray_t* pat, bool ci);
+/* Test hook: segments of a generation-2 STR column a like read by vector
+ * (#1645), since process start. */
+uint64_t ray_like_test_by_vector(void);
 bool   ray_like_pat_rows(ray_t* pat);
 ray_t* exec_ilike(ray_graph_t* g, ray_op_t* op);
 ray_t* exec_string_unary(ray_graph_t* g, ray_op_t* op);

@@ -61,6 +61,8 @@ Supported predicates:
 
 Multiple filter predicates on the partition column are combined with AND — each narrows the set of active partitions further.
 
+A date part of the partition column compared with a constant prunes as well. For example, `(== (yyyy date) 2024)` or `(in (mm date) [6 7 8])`: the accessor is applied to the partition keys and the comparison to its answers (see [Partition Pruning](../storage/index.md#partition-pruning)).
+
 !!! note "Pruning applies to all partition types"
     Date-partitioned (`YYYY.MM.DD`), integer-partitioned, and symbol-partitioned tables all support pruning. Symbol partition keys in `MAPCOMMON` are stored as 64-bit intern IDs (the key_values vector is always `RAY_SYM_W64`), and SYM atom constants also carry the intern ID, so equality comparisons work correctly.
 
@@ -160,7 +162,7 @@ What falls back to the flat path (the whole table in memory, the same answer):
 - a vector held by a lambda parameter, a `let` or a global, of any length (a mask, a projected vector), and anything computed to the table's or a partition's length (`til`, a helper returning a vector, a nested `select`);
 - aggregates, scans and windows (`avg`, `sums`, `deltas`, `fills`), also inside a helper or through a chain of helpers;
 - the set of `in`/`not-in` computed from columns;
-- forms the compiler does not lower: `rand`, `eval`, the clock functions `date`, `time` and `timestamp`, a computed callee, a closure, a path into a dict or table (`c.lo`, `(at c 'lo)`), a lookup `(at d x)`, `sym-name`, a cast to `STR`, elementwise `min`/`max`, `bin`/`binr`, `find`, `map`/`pmap`;
+- forms the compiler does not lower: `rand`, `eval`, the clocks (`date` and `time` of now, `.time.utc`, `.time.local`), a computed callee, a closure, a path into a dict or table (`c.lo`, `(at c 'lo)`), a lookup `(at d x)`, `sym-name`, a cast to `STR`, elementwise `min`/`max`, `bin`/`binr`, `find`, `map`/`pmap`;
 - a clause that reads no column and is not one scalar constant.
 
 ## Current Limitations

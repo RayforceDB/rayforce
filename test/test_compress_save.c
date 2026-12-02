@@ -4553,7 +4553,13 @@ static test_result_t test_select_parted_prunes_local_shapes(void) {
         { "a: a", "(and (>= date 2024.01.02) (> a (avg a)))", 3300, false },
         { "a: a", "(and (== date 2024.01.02) (== (and (> a 0) (< a 12000)) true))", 2999, true },
         { "by: b s: (sum (if (< a 8) a 0))", "(== date 2024.01.02)", 3000, true },
-        { "a: (if (< a 8) a 0)", "(== date 2024.01.02)", 3000, false },
+        /* an IF named like a column: pruned when no later output reads
+         * that name (#1698) */
+        { "a: (if (< a 8) a 0)", "(== date 2024.01.02)", 3000, true },
+        { "b: (if (< a 8) a 0)", "(== date 2024.01.02)", 3000, true },
+        { "a: (if (< a 8) a 0) z: a", "(== date 2024.01.02)", 3000, false },
+        { "a: (if (< a 8) a 0) z: (+ b 1)", "(== date 2024.01.02)", 3000, true },
+        { "b: (+ a 1) a: (if (< b 8) a 0)", "(== date 2024.01.02)", 3000, false },
         /* an IF beside other row-local outputs (#1181) */
         { "b: b a: a q: (if (or (< a 8) (> a 11990)) a 0)", "(== date 2024.01.02)", 3000, true },
         { "q: (if (< a 8) a b) r: (if (> b a) 1 0) s: (+ a b)", "(and (== date 2024.01.02) (> a 5))", 2998, true },
@@ -4809,12 +4815,15 @@ static test_result_t test_select_parted_prunes_if_f64_sym(void) {
         { "q: qty", true, "(and (== date 2024.01.02) (> (if (>= px 1.0) px 0.0) 1.2))", 5 },
         { "by: g n: (count qty)", true, "(and (== date 2024.01.02) (!= (if (> px 0.5) act 'none) 'none))", 2 },
         { "q: qty", true, "(and (== date 2024.01.02) (in (if (== side 'b) act side) ['New 's]))", 5 },
-        /* not an operand: a bare conjunct, under a logic head, in by: */
+        /* not an operand: a bare conjunct, under a logic head */
         { "q: qty", false, "(and (== date 2024.01.02) (if (> px 1.0) (> qty 2) (< qty 2)))", -1 },
         { "q: qty", false, "(and (== date 2024.01.02) (if (> px 1.0) qty 0))", -1 },
         { "q: qty", false, "(and (== date 2024.01.02) (if (> px 1.0) act side))", -1 },
         { "q: qty", false, "(and (== date 2024.01.02) (or (if (> px 1.0) (> qty 2) (< qty 2)) (> qty 4)))", -1 },
-        { "by: {k: (if (> px 1.0) 1 0)} n: (count qty)", false, NULL, -1 },
+        /* a by: key computing an if reads only its row (#1604, after #1605);
+         * one whose branches have two types stays declined */
+        { "by: {k: (if (> px 1.0) 1 0)} n: (count qty)", true, NULL, 2 },
+        { "by: {k: (if (> px 1.0) 1 0.5)} n: (count qty)", false, NULL, 2 },
     };
     for (int gen = 0; gen < 2; gen++) {
         char root[256], sym_path[512];
@@ -5297,21 +5306,76 @@ static test_result_t test_select_parted_prunes_grouped_if_mixed(void) {
     PASS();
 }
 
+/* A cast of literals used as a comparison's bound prunes as the literal it
+ * denotes (#1742): (as 'DATE "…") and (as (quote DATE) "…") on the
+ * partition key drop the partitions the literal drops, also beside another
+ * conjunct.  A cast that raises narrows nothing and raises as unpruned.
+ * Each answer equals the select with pruning off, (or false p p). */
+static test_result_t test_select_parted_prunes_cast_bound(void) {
+    static const struct { const char* pred; uint64_t pruned; } cases[] = {
+        { "(== date 2024.01.02)", 2 },
+        { "(== date (as 'DATE \"2024.01.02\"))", 2 },
+        { "(== date (as (quote DATE) \"2024.01.02\"))", 2 },
+        { "(>= date (as (quote DATE) 8767))", 1 },
+        { "(and (== date (as (quote DATE) \"2024.01.03\")) (> qty 0))", 2 },
+        /* an in set is left as written: admitted, not folded */
+        { "(in date (as (quote DATE) (list 8766 8768)))", 0 },
+        { "(== date (as (quote DATE) 0Nl))", 0 },
+    };
+    for (int gen = 0; gen < 2; gen++) {
+        char root[256];
+        snprintf(root, sizeof root, "%s/cast_bound%d", ray_test_tmp(CS_TMP), gen);
+        if (!pdb_mix_bind(root, gen != 0)) { pdb_mix_unbind(); FAIL("cast bound fixture"); }
+        for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+            char q[512], ref[768];
+            snprintf(q, sizeof q, "(select {from:_pm_p where:%s n:(count qty) s:(sum qty) a:(min a)})", cases[i].pred);
+            snprintf(ref, sizeof ref, "(select {from:_pm_p where:(or false %s %s) n:(count qty) s:(sum qty) a:(min a)})",
+                     cases[i].pred, cases[i].pred);
+            uint64_t runs0, parts0, runs1, parts1;
+            ray_query_test_part_prune(&runs0, &parts0);
+            ray_t* r = ray_eval_str(q);
+            ray_query_test_part_prune(&runs1, &parts1);
+            ray_t* u = ray_eval_str(ref);
+            bool counted = parts1 - parts0 == cases[i].pruned && runs1 - runs0 == (cases[i].pruned ? 1u : 0u);
+            bool values = r && !RAY_IS_ERR(r) && u && !RAY_IS_ERR(u) && sp_same(r, u);
+            drop_out(r); drop_out(u);
+            if (!values || !counted) {
+                pdb_mix_unbind();
+                TEST_ASSERT_FMT(values && counted, "cast bound gen %d: %s: values=%d pruned %llu, want %llu",
+                                gen, cases[i].pred, (int)values, (unsigned long long)(parts1 - parts0),
+                                (unsigned long long)cases[i].pruned);
+            }
+        }
+        /* a cast that raises: the same error pruned and unpruned, and nothing pruned by it */
+        uint64_t runs0, parts0, runs1, parts1;
+        ray_query_test_part_prune(&runs0, &parts0);
+        ray_t* e1 = ray_eval_str("(select {from:_pm_p where:(== date (as (quote DATE) \"bad\")) n:(count qty)})");
+        ray_query_test_part_prune(&runs1, &parts1);
+        ray_t* e2 = ray_eval_str("(select {from:_pm_p where:(or false (== date (as (quote DATE) \"bad\")) (== date (as (quote DATE) \"bad\"))) n:(count qty)})");
+        bool raised = e1 && RAY_IS_ERR(e1) && e2 && RAY_IS_ERR(e2) &&
+                      strcmp(ray_err_code(e1), ray_err_code(e2)) == 0 && parts1 == parts0;
+        if (e1 && RAY_IS_ERR(e1)) ray_error_free(e1); else drop_out(e1);
+        if (e2 && RAY_IS_ERR(e2)) ray_error_free(e2); else drop_out(e2);
+        if (!raised) { pdb_mix_unbind(); FAIL("a raising cast bound"); }
+        pdb_mix_unbind();
+    }
+    PASS();
+}
+
 /* Local canonical-looking heads and earlier output aliases must not be
  * mistaken for the native, fresh-name grammar. Keep one admitted control so
  * blanket rejection cannot satisfy the decline assertions. */
 static test_result_t test_select_parted_prunes_grouped_if_captures(void) {
     /* These concrete lexical calls intentionally retain their evaluator
-     * semantics. A local IF is no `if` to the planner: the evaluator's `if`
-     * gets the condition vector, which differs between the rows, and raises
-     * `nyi` rather than give every row its first arm (#1630; expected[] is
-     * unused for it). A local NOT only stops the DAG
+     * semantics. A local IF is no special form, but the builtin it holds
+     * chooses per row over a boolean condition vector, as `if` does, so it
+     * answers the same values; only the pruning is declined. A local NOT only stops the DAG
      * lowering; the `if` still chooses per row over the evaluated condition
      * (#1300). A local SUM still aggregates the rowwise-lowered inner IF in
      * this query shape. */
     static const struct { const char* local; bool pruned; int64_t expected[4]; } heads[] = {
         { NULL,  true,  { 370, 13, 300, 13 } },
-        { "if",  false, {  70,  6, 600, 20 } },
+        { "if",  false, { 370, 13, 300, 13 } },
         { "sum", false, { 370, 13, 300, 13 } },
         { "not", false, { 370, 13, 300, 13 } },
     };
@@ -5348,12 +5412,8 @@ static test_result_t test_select_parted_prunes_grouped_if_captures(void) {
             uint64_t created = ray_query_test_parted_pruned_sources(true);
 #endif
             ray_t* u = ray_eval_str(reference);
-            bool raises = heads[i].local && strcmp(heads[i].local, "if") == 0;
-            bool values = raises
-                ? (r && RAY_IS_ERR(r) && strcmp(ray_err_code(r), "nyi") == 0 &&
-                   u && RAY_IS_ERR(u) && strcmp(ray_err_code(u), "nyi") == 0)
-                : (pdb_grouped_if_values(r, false, expected) &&
-                   pdb_grouped_if_values(u, false, expected) && sp_same(r, u));
+            bool values = pdb_grouped_if_values(r, false, expected) &&
+                          pdb_grouped_if_values(u, false, expected) && sp_same(r, u);
             bool structural = true;
 #ifdef DEBUG
             structural = created == (uint64_t)heads[i].pruned &&
@@ -5676,7 +5736,9 @@ static test_result_t test_select_parted_prunes_dictionary_key_widths(void) {
                               r->type == RAY_TABLE && u->type == RAY_TABLE && sp_same(r, u);
                 bool structural = true;
 #ifdef DEBUG
-                structural = created == (alias ? 0u : 1u) && ref_created == 0;
+                /* named like the column `a` it reads, the IF is pruned too:
+                 * no later output reads `a` (#1698) */
+                structural = created == 1u && ref_created == 0;
 #endif
                 drop_out(r); drop_out(u);
                 if (!values || !structural) {
@@ -6097,6 +6159,56 @@ static test_result_t test_parted_group_null_i64_estimate(void) {
     PASS();
 }
 
+/* A cast of a literal used as a comparison's bound skips the chunks inside
+ * the kept partitions the literal skips (#1745): the encoded columns' chunk
+ * statistics see the atom the cast denotes, so the kept partition's
+ * columns are decoded as far as for the literal, a chunk at most (the cast
+ * decoded both columns whole before, 3.2 MB).  The same for each spelling
+ * of the cast, an alias of `as` included, and the same rows. */
+static test_result_t test_select_parted_cast_bound_skips_chunks(void) {
+    char root[256], q[2048];
+    snprintf(root, sizeof root, "%.200s/cast_chunks", ray_test_tmp(CS_TMP));
+    (void)ray_test_rm_rf(root);
+    snprintf(q, sizeof q,
+             "(do (set _cc_n 200000)"
+             " (set _cc_mk (fn [d] (table [ts s v] (list (+ d (* 60000000000 (til _cc_n))) (at ['x 'y 'z] (%% (til _cc_n) 3)) (til _cc_n)))))"
+             " (.db.splayed.set \"%s/2026.01.05/t/\" (_cc_mk 2026.01.05D00:00:00.000) \"%s/.sym\" {compress: true})"
+             " (.db.splayed.set \"%s/2026.01.06/t/\" (_cc_mk 2026.01.06D00:00:00.000) \"%s/.sym\" {compress: true})"
+             " (set _cc_p (.db.parted.get \"%s/\" 't)) (set _cc_as as) 0)", root, root, root, root, root);
+    ray_t* mk = ray_eval_str(q);
+    bool made = mk && !RAY_IS_ERR(mk);
+    drop_out(mk);
+    TEST_ASSERT_TRUE(made);
+    /* 2026.01.06D10:00:00 and 11:00:00 are these ns from 2000.01.01 */
+    static const char* bounds[] = {
+        "(>= ts 2026.01.06D10:00:00.000) (< ts 2026.01.06D11:00:00.000)",
+        "(>= ts (as 'TIMESTAMP 821008800000000000)) (< ts (as 'TIMESTAMP 821012400000000000))",
+        "(>= ts (as (quote TIMESTAMP) 821008800000000000)) (< ts (as (quote TIMESTAMP) 821012400000000000))",
+        "(>= ts (_cc_as 'TIMESTAMP 821008800000000000)) (> (_cc_as 'TIMESTAMP 821012400000000000) ts)",
+    };
+    ray_t* lit = NULL;
+    uint64_t lit_vecs = 0, lit_bytes = 0;
+    bool ok = true;
+    for (size_t i = 0; i < sizeof bounds / sizeof *bounds && ok; i++) {
+        snprintf(q, sizeof q, "(select {from:_cc_p where:(and (== s 'x) %s) c:(count v) m:(max v)})", bounds[i]);
+        ray_enc_counters_t e0, e1;
+        ray_enc_counters_get(&e0);
+        ray_t* r = ray_eval_str(q);
+        ray_enc_counters_get(&e1);
+        uint64_t vecs = e1.materialized - e0.materialized, bytes = e1.decoded_bytes - e0.decoded_bytes;
+        ok = r && !RAY_IS_ERR(r);
+        if (i == 0) { lit = r; lit_vecs = vecs; lit_bytes = bytes; ok = ok && bytes < 1048576; }
+        else { ok = ok && vecs == lit_vecs && bytes == lit_bytes && sp_same(r, lit); drop_out(r); }
+        if (!ok) fprintf(stderr, "  bound %zu: %llu vectors, %llu bytes decoded; the literal %llu, %llu\n",
+                         i, (unsigned long long)vecs, (unsigned long long)bytes,
+                         (unsigned long long)lit_vecs, (unsigned long long)lit_bytes);
+    }
+    drop_out(lit);
+    (void)ray_test_rm_rf(root);
+    TEST_ASSERT_TRUE(ok);
+    PASS();
+}
+
 const test_entry_t compress_entries[] = {
     { "compress/select_planning_no_materialize", test_select_planning_no_materialize, rt_setup, rt_teardown },
     { "compress/stream_matches_resident", test_stream_matches_resident, cs_setup, cs_teardown },
@@ -6216,10 +6328,12 @@ const test_entry_t compress_entries[] = {
     { "compress/select_parted_prunes_take_head_effects", test_select_parted_prunes_take_head_effects, rt_setup, rt_teardown },
     { "compress/select_parted_prunes_shadow",  test_select_parted_prunes_shadow,  rt_setup, rt_teardown },
     { "compress/select_parted_prunes_none",    test_select_parted_prunes_none,    rt_setup, rt_teardown },
+    { "compress/select_parted_prunes_cast_bound", test_select_parted_prunes_cast_bound, rt_setup, rt_teardown },
     { "compress/select_parted_prunes_by_key_uneven", test_select_parted_prunes_by_key_uneven, rt_setup, rt_teardown },
     { "compress/select_gen2_equal",          test_select_gen2_equal,          rt_setup, rt_teardown },
     { "compress/select_parted_bydict_streams", test_select_parted_bydict_streams, rt_setup, rt_teardown },
     { "compress/select_parted_empty_nullable", test_select_parted_empty_nullable, rt_setup, rt_teardown },
     { "compress/parted_group_null_i64_estimate", test_parted_group_null_i64_estimate, rt_setup, rt_teardown },
+    { "compress/select_parted_cast_bound_skips_chunks", test_select_parted_cast_bound_skips_chunks, rt_setup, rt_teardown },
     { NULL, NULL, NULL, NULL },
 };

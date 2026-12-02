@@ -90,6 +90,8 @@ ray_t* ray_tz_offset_fn(ray_t* zone, ray_t* x);
 ray_t* ray_tz_utc_fn(ray_t** args, int64_t n);
 /* (.time.tz.version): the IANA release of the database built in, "2026f". */
 ray_t* ray_tz_version_fn(ray_t** args, int64_t n);
+/* What a time zone kernel answers for each row. */
+enum { RTE_TZ_LOCAL, RTE_TZ_OFFSET, RTE_TZ_UTC_EARLIER, RTE_TZ_UTC_LATER };
 /* The database's index of the zone `zone_sym` names, with its table loaded;
  * -1 when the database has no such zone.  The query compiler asks before it
  * builds an OP_TZ_SHIFT and leaves the index in the node, so that executing

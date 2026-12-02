@@ -133,6 +133,12 @@ static void nth_element_i64(int64_t* a, int64_t lo, int64_t hi, int64_t k) {
     if (!g) return ray_error("oom", NULL);                  \
     ray_op_t* in = ray_graph_input_vec(g, x);              \
     ray_op_t* op = ctor(g, in);                            \
+    if (!op && g->compile_err) {   /* a node failed: its error */ \
+        ray_t* err_ = g->compile_err;                       \
+        g->compile_err = NULL;                              \
+        ray_graph_free(g);                                  \
+        return err_;                                        \
+    }                                                       \
     return ray_lazy_wrap(g, op);                            \
 } while(0)
 
@@ -318,7 +324,7 @@ static int agg_numeric_flat_type(int8_t t) {
            t == RAY_I32 || t == RAY_I64 || t == RAY_F32 || t == RAY_F64;
 }
 
-static int agg_read_vec_f64(ray_t* v, int64_t i, double* out) {
+static inline __attribute__((always_inline)) int agg_read_vec_f64(ray_t* v, int64_t i, double* out) {
     void* d = ray_data(v);
     switch (v->type) {
     case RAY_F64: *out = ((double*)d)[i]; return 1;
@@ -329,6 +335,17 @@ static int agg_read_vec_f64(ray_t* v, int64_t i, double* out) {
     case RAY_U8:
     case RAY_BOOL: *out = (double)((uint8_t*)d)[i]; return 1;
     default: return 0;
+    }
+}
+
+/* An integer element (agg_numeric_flat_type's integer types). */
+static inline __attribute__((always_inline)) int64_t agg_read_vec_i64(ray_t* v, int64_t i) {
+    const void* d = ray_data(v);
+    switch (v->type) {
+    case RAY_I64: return ((const int64_t*)d)[i];
+    case RAY_I32: return ((const int32_t*)d)[i];
+    case RAY_I16: return ((const int16_t*)d)[i];
+    default:      return ((const uint8_t*)d)[i];   /* U8, BOOL */
     }
 }
 
@@ -423,6 +440,227 @@ static ray_t* agg_truth_list(ray_t* x, int want_all) {
     return ray_bool(want_all ? (truthy == seen) : (truthy > 0));
 }
 
+/* One side's differences about its pivot slot k for rows lo..hi into d,
+ * by the side's type, once per block: a float side, or an integer side in
+ * float mode, as v - k in doubles; an I64 side in integer mode in int64
+ * (ray_comom_d_i); a narrower integer side in integer mode as v - k in
+ * doubles too, exact, since its pivot is one of its values or their mean
+ * rounded, and both and their difference fit the double.  With ok, a side
+ * that may hold nulls also clears ok[i] at a null: its sentinel, as
+ * ray_vec_is_null reads it (NaN, or the integer type's least value). */
+#define AGG_COMOM_LOAD(T, DIFF, ISNULL) do {                                         \
+        const T* s = (const T*)p + lo;                                               \
+        if (ok) for (int64_t i = 0; i < m; i++) { T v = s[i]; ok[i] &= !(ISNULL); d[i] = DIFF; } \
+        else    for (int64_t i = 0; i < m; i++) { T v = s[i]; d[i] = DIFF; }          \
+    } while (0)
+static void agg_comom_load(ray_t* v, bool im, int64_t lo, int64_t hi, double k, double* d,
+                           uint8_t* ok) {
+    const void* p = ray_data(v);
+    int64_t m = hi - lo;
+    double kd = im ? (double)ray_comom_pivot_iv(k) : k;
+    switch (v->type) {
+    case RAY_F64: AGG_COMOM_LOAD(double, v - k, v != v); break;
+    case RAY_F32: AGG_COMOM_LOAD(float, (double)v - k, v != v); break;
+    case RAY_I64:
+        if (im) AGG_COMOM_LOAD(int64_t, ray_comom_d_i(v, k), v == NULL_I64);
+        else    AGG_COMOM_LOAD(int64_t, (double)v - k, v == NULL_I64);
+        break;
+    case RAY_I32: AGG_COMOM_LOAD(int32_t, (double)v - kd, v == NULL_I32); break;
+    case RAY_I16: AGG_COMOM_LOAD(int16_t, (double)v - kd, v == NULL_I16); break;
+    default:      AGG_COMOM_LOAD(uint8_t, (double)v - kd, 0); break;   /* U8, BOOL: no null */
+    }
+}
+#undef AGG_COMOM_LOAD
+
+/* cov, scov and pearson_corr of two validated vectors (#1847, #1870):
+ * about the first non-null pair, moved to the running mean at the due
+ * counts as every accumulator moves it (ray_comom_repivot_cold); an integer
+ * side's differences taken in integers, per side.  Out of agg_pair_vec so
+ * that wsum's and wavg's raw loop keeps its code. */
+static __attribute__((noinline)) ray_t* agg_pair_comom(ray_t* x, ray_t* y, uint16_t op) {
+    bool xn = ray_vec_may_have_nulls(x);
+    bool yn = ray_vec_may_have_nulls(y);
+    int64_t cnt = 0;
+    double sx = 0.0, sy = 0.0, sxx = 0.0, syy = 0.0, sxy = 0.0;
+    unsigned im = ray_comom_im(x->type, y->type);
+    bool imx = (im & RAY_COMOM_IMX) != 0, imy = (im & RAY_COMOM_IMY) != 0;
+    bool sq = op == OP_PEARSON_CORR;
+    bool tight = x->type == y->type && !xn && !yn &&
+                 (x->type == RAY_F64 || x->type == RAY_F32 || x->type == RAY_I64);
+    double pivx = 0.0, pivy = 0.0;
+    int64_t i0 = 0;
+    while (i0 < x->len && ((xn && ray_vec_is_null(x, i0)) || (yn && ray_vec_is_null(y, i0)))) i0++;
+    if (i0 < x->len) {
+        if (imx) pivx = ray_comom_pivot_i(agg_read_vec_i64(x, i0));
+        else agg_read_vec_f64(x, i0, &pivx);
+        if (imy) pivy = ray_comom_pivot_i(agg_read_vec_i64(y, i0));
+        else agg_read_vec_f64(y, i0, &pivy);
+    }
+    /* The null-free pairs of one type: in segments between the due counts,
+     * the pivot and the sums in locals, so a segment is a plain reduction
+     * the compiler can vectorize; the pivot moves at each segment's end. */
+    #define COMOM_LOOP(T, D, SQ) COMOM_LOOPXY(T, T, D, D, SQ)
+    #define COMOM_LOOP2(TX, TY, SQ) COMOM_LOOPXY(TX, TY, D_F, D_F, SQ)
+    #define COMOM_LOOPXY(TX, TY, DX_, DY_, SQ) do {                                  \
+        const TX* xd = (const TX*)ray_data(x);                                       \
+        const TY* yd = (const TY*)ray_data(y);                                       \
+        int64_t len = x->len;                                                        \
+        double ax = 0.0, ay = 0.0, axy = 0.0, axx = 0.0, ayy = 0.0;                  \
+        double lkx = pivx, lky = pivy;                                               \
+        for (int64_t j = 0; j < len; ) {                                             \
+            int64_t due = j ? 2 * j : RAY_COMOM_DUE0, e = due < len ? due : len;     \
+            for (int64_t lo = j; lo < e; ) {                                         \
+                int64_t hi = e - lo > 65536 ? lo + 65536 : e;                        \
+                if (hi - lo == 65536 && ray_interrupted())                           \
+                    return ray_error("cancel", "interrupted");                       \
+                for (int64_t i = lo; i < hi; i++) {                                  \
+                    double dx = DX_(xd[i], lkx), dy = DY_(yd[i], lky);               \
+                    ax += dx; ay += dy; axy += dx * dy;                              \
+                    if (SQ) { axx += dx * dx; ayy += dy * dy; }                      \
+                }                                                                    \
+                lo = hi;                                                             \
+            }                                                                        \
+            j = e;                                                                   \
+            if (j == due)                                                            \
+                ray_comom_repivot_local(im, (double)j, &lkx, &lky, &ax, &ay, &axy,    \
+                                       SQ ? &axx : NULL, SQ ? &ayy : NULL);          \
+        }                                                                            \
+        sx = ax; sy = ay; sxy = axy; sxx = axx; syy = ayy;                           \
+        cnt = len;                                                                   \
+    } while (0)
+    /* Typed pairs of two kinds, or with nulls: row by row, the pivot and the
+     * sums in locals, the due count tested per counted pair.  DX(i) and
+     * DY(i) are a row's differences, SKIP(i) a pair with a null side. */
+    #define COMOM_ROWS(DX, DY, SKIP, SQ) do {                                        \
+        double ax = 0.0, ay = 0.0, axy = 0.0, axx = 0.0, ayy = 0.0;                  \
+        double lkx = pivx, lky = pivy;                                               \
+        int64_t c = 0, due = RAY_COMOM_DUE0, len = x->len;                           \
+        for (int64_t lo = 0; lo < len; lo += 65536) {                                \
+            if (ray_interrupted()) return ray_error("cancel", "interrupted");        \
+            int64_t hi = len - lo > 65536 ? lo + 65536 : len;                        \
+            for (int64_t i = lo; i < hi; i++) {                                      \
+                if (SKIP(i)) continue;                                               \
+                double dx = DX(i), dy = DY(i);                                       \
+                ax += dx; ay += dy; axy += dx * dy;                                  \
+                if (SQ) { axx += dx * dx; ayy += dy * dy; }                          \
+                if (RAY_UNLIKELY(++c == due)) {                                      \
+                    ray_comom_repivot_local(im, (double)c, &lkx, &lky, &ax, &ay, &axy, \
+                                           SQ ? &axx : NULL, SQ ? &ayy : NULL);      \
+                    due *= 2;                                                        \
+                }                                                                    \
+            }                                                                        \
+        }                                                                            \
+        sx = ax; sy = ay; sxy = axy; sxx = axx; syy = ayy;                           \
+        cnt = c;                                                                     \
+    } while (0)
+    /* Every other pair: blocks of up to 256 rows, each side's differences
+     * loaded by type (agg_comom_load), a pair with a null side zeroed (it
+     * adds nothing to the sums) and not counted, then the sums a plain loop
+     * over the block.  A block holding the due pair is summed up to it, the
+     * pivot moves, and the rest is loaded again about the new pivot. */
+    #define COMOM_BLOCKS(SQ) do {                                                    \
+        double dxb[256], dyb[256];                                                   \
+        uint8_t okb[256];                                                            \
+        double ax = 0.0, ay = 0.0, axy = 0.0, axx = 0.0, ayy = 0.0;                  \
+        double lkx = pivx, lky = pivy;                                               \
+        int64_t c = 0, due = RAY_COMOM_DUE0, len = x->len, poll = 65536;             \
+        for (int64_t lo = 0; lo < len; ) {                                           \
+            if (lo >= poll) {                                                        \
+                if (ray_interrupted()) return ray_error("cancel", "interrupted");    \
+                poll += 65536;                                                       \
+            }                                                                        \
+            int64_t m = len - lo > 256 ? 256 : len - lo, nv = m;                     \
+            if (nulls) memset(okb, 1, (size_t)m);                                    \
+            agg_comom_load(x, imx, lo, lo + m, lkx, dxb, xn ? okb : NULL);           \
+            agg_comom_load(y, imy, lo, lo + m, lky, dyb, yn ? okb : NULL);           \
+            if (nulls) {                                                             \
+                nv = 0;                                                              \
+                for (int64_t i = 0; i < m; i++) {   /* a null's difference is NaN or junk */ \
+                    dxb[i] = okb[i] ? dxb[i] : 0.0;                                  \
+                    dyb[i] = okb[i] ? dyb[i] : 0.0;                                  \
+                    nv += okb[i];                                                    \
+                }                                                                    \
+            }                                                                        \
+            int64_t k = m;                                                           \
+            if (c + nv >= due) {   /* the due pair is in this block */               \
+                if (!nulls) k = due - c;                                             \
+                else for (int64_t need = due - c, i = 0; ; i++)                      \
+                         if (okb[i] && --need == 0) { k = i + 1; break; }            \
+                nv = due - c;                                                        \
+            }                                                                        \
+            for (int64_t i = 0; i < k; i++) {                                        \
+                double dx = dxb[i], dy = dyb[i];                                     \
+                ax += dx; ay += dy; axy += dx * dy;                                  \
+                if (SQ) { axx += dx * dx; ayy += dy * dy; }                          \
+            }                                                                        \
+            c += nv; lo += k;                                                        \
+            if (c == due) {                                                          \
+                ray_comom_repivot_local(im, (double)c, &lkx, &lky, &ax, &ay, &axy,    \
+                                       SQ ? &axx : NULL, SQ ? &ayy : NULL);          \
+                due *= 2;                                                            \
+            }                                                                        \
+        }                                                                            \
+        sx = ax; sy = ay; sxy = axy; sxx = axx; syy = ayy;                           \
+        cnt = c;                                                                     \
+    } while (0)
+    #define D_F(v, k) ((double)(v) - (k))
+    #define NOSKIP(i) 0
+    #define SKIPN(i) ((xn && ray_vec_is_null(x, i)) || (yn && ray_vec_is_null(y, i)))
+    #define ROWS2(DX, DY, SKIP) do { if (sq) COMOM_ROWS(DX, DY, SKIP, 1); else COMOM_ROWS(DX, DY, SKIP, 0); } while (0)
+    const void* xv = ray_data(x);
+    const void* yv = ray_data(y);
+    #define XF64(i) (((const double*)xv)[i] - lkx)
+    #define YF64(i) (((const double*)yv)[i] - lky)
+    #define XI32F(i) ((double)((const int32_t*)xv)[i] - lkx)
+    #define YI32F(i) ((double)((const int32_t*)yv)[i] - lky)
+    #define XI64(i) ray_comom_d_i(((const int64_t*)xv)[i], lkx)
+    #define YI64(i) ray_comom_d_i(((const int64_t*)yv)[i], lky)
+    int8_t tx = x->type, ty = y->type;
+    bool nulls = xn || yn;
+    if (tight && tx == RAY_F64) { if (sq) COMOM_LOOP(double, D_F, 1); else COMOM_LOOP(double, D_F, 0); }
+    else if (tight && tx == RAY_F32) { if (sq) COMOM_LOOP(float, D_F, 1); else COMOM_LOOP(float, D_F, 0); }
+    else if (tight) { if (sq) COMOM_LOOP(int64_t, ray_comom_d_i, 1); else COMOM_LOOP(int64_t, ray_comom_d_i, 0); }
+    else if (tx == RAY_F64 && ty == RAY_F64) ROWS2(XF64, YF64, SKIPN);   /* with nulls */
+    /* an I32 side beside a float side is in float mode (ray_comom_im) */
+    else if (tx == RAY_F64 && ty == RAY_I32 && !nulls) { if (sq) COMOM_LOOP2(double, int32_t, 1); else COMOM_LOOP2(double, int32_t, 0); }
+    else if (tx == RAY_I32 && ty == RAY_F64 && !nulls) { if (sq) COMOM_LOOP2(int32_t, double, 1); else COMOM_LOOP2(int32_t, double, 0); }
+    else if (tx == RAY_F64 && ty == RAY_I32) ROWS2(XF64, YI32F, SKIPN);
+    else if (tx == RAY_I32 && ty == RAY_F64) ROWS2(XI32F, YF64, SKIPN);
+    else if (tx == RAY_F64 && ty == RAY_I64) { if (nulls) ROWS2(XF64, YI64, SKIPN); else ROWS2(XF64, YI64, NOSKIP); }
+    else if (tx == RAY_I64 && ty == RAY_F64) { if (nulls) ROWS2(XI64, YF64, SKIPN); else ROWS2(XI64, YF64, NOSKIP); }
+    else if (sq) COMOM_BLOCKS(1);
+    else COMOM_BLOCKS(0);
+    #undef XF64
+    #undef YF64
+    #undef XI32F
+    #undef YI32F
+    #undef XI64
+    #undef YI64
+    #undef ROWS2
+    #undef SKIPN
+    #undef NOSKIP
+    #undef D_F
+    #undef COMOM_ROWS
+    #undef COMOM_BLOCKS
+    #undef COMOM_LOOP
+    #undef COMOM_LOOP2
+    #undef COMOM_LOOPXY
+
+    if (op == OP_COV) {
+        if (cnt <= 0) return ray_typed_null(-RAY_F64);
+        double dn = (double)cnt;
+        return ray_f64(ray_f64_fin(ray_comom_cov(dn, sx, sy, sxy, dn)));
+    }
+    if (op == OP_SCOV) {
+        if (cnt <= 1) return ray_typed_null(-RAY_F64);
+        double dn = (double)cnt;
+        return ray_f64(ray_f64_fin(ray_comom_cov(dn, sx, sy, sxy, dn - 1.0)));
+    }
+    if (cnt < 2) return ray_typed_null(-RAY_F64);
+    double r = ray_f64_fin(ray_comom_pearson((double)cnt, sx, sy, sxx, syy, sxy));
+    return r == r ? ray_f64(r) : ray_typed_null(-RAY_F64);
+}
+
 static ray_t* agg_pair_vec(ray_t* x, ray_t* y, uint16_t op) {
     const char* name = op == OP_COV ? "cov" :
                        op == OP_SCOV ? "scov" :
@@ -437,10 +675,14 @@ static ray_t* agg_pair_vec(ray_t* x, ray_t* y, uint16_t op) {
     if (!agg_numeric_flat_type(x->type) || !agg_numeric_flat_type(y->type))
         return ray_error("type", "%s expects numeric vectors, got %s and %s", name, ray_type_name(x->type), ray_type_name(y->type));
 
+    /* cov, scov and pearson_corr sum about a pivot that follows the running
+     * mean (#1847, #1870), in agg_pair_comom; wsum and wavg read the raw
+     * sums here. */
+    if (agg_is_comoment_agg(op)) return agg_pair_comom(x, y, op);
     bool xn = ray_vec_may_have_nulls(x);
     bool yn = ray_vec_may_have_nulls(y);
     int64_t cnt = 0;
-    double sx = 0.0, sy = 0.0, sxx = 0.0, syy = 0.0, sxy = 0.0;
+    double sx = 0.0, sxy = 0.0;
     for (int64_t i = 0; i < x->len; i++) {
         if ((i & 65535) == 0 && ray_interrupted())
             return ray_error("cancel", "interrupted");
@@ -449,33 +691,13 @@ static ray_t* agg_pair_vec(ray_t* x, ray_t* y, uint16_t op) {
         double xv = 0.0, yv = 0.0;
         agg_read_vec_f64(x, i, &xv);
         agg_read_vec_f64(y, i, &yv);
-        sx += xv; sy += yv; sxx += xv * xv; syy += yv * yv;
-        sxy += xv * yv;
+        sx += xv; sxy += xv * yv;
         cnt++;
     }
 
     if (op == OP_WSUM) return ray_f64(ray_f64_fin(sxy));
-    if (op == OP_WAVG) {
-        if (cnt <= 0 || sx == 0.0) return ray_typed_null(-RAY_F64);
-        return ray_f64(ray_f64_fin(sxy / sx));
-    }
-    if (op == OP_COV) {
-        if (cnt <= 0) return ray_typed_null(-RAY_F64);
-        double dn = (double)cnt;
-        return ray_f64(ray_f64_fin((sxy - sx * sy / dn) / dn));
-    }
-    if (op == OP_SCOV) {
-        if (cnt <= 1) return ray_typed_null(-RAY_F64);
-        double dn = (double)cnt;
-        return ray_f64(ray_f64_fin((sxy - sx * sy / dn) / (dn - 1.0)));
-    }
-    if (cnt < 2) return ray_typed_null(-RAY_F64);
-    double dn = (double)cnt;
-    double num = dn * sxy - sx * sy;
-    double dx = dn * sxx - sx * sx;
-    double dy = dn * syy - sy * sy;
-    if (dx <= 0.0 || dy <= 0.0) return ray_typed_null(-RAY_F64);
-    return ray_f64(ray_f64_fin(num / sqrt(dx * dy)));
+    if (cnt <= 0 || sx == 0.0) return ray_typed_null(-RAY_F64);
+    return ray_f64(ray_f64_fin(sxy / sx));
 }
 
 /* Per-chunk aggregates of an integer column's chunk-zone index, or NULL:
@@ -1043,7 +1265,8 @@ ray_t* ray_avg_fn(ray_t* x) {
     }
     if (!is_list(x)) return ray_error("type", "avg expects a numeric vector, atom, or list, got %s", ray_type_name(x->type));
     int64_t len = ray_len(x);
-    if (len == 0) return ray_error("domain", "avg: empty list has no average");
+    /* the answer for every empty vector but a TIMESPAN one (#1790) */
+    if (len == 0) return ray_typed_null(-RAY_F64);
     ray_t** elems = (ray_t**)ray_data(x);
     double sum = 0.0;
     int64_t cnt = 0;
@@ -1216,7 +1439,11 @@ ray_t* ray_max_fn(ray_t* x) {
  * take the positional cell, and the first(asc) -> min idiom still applies. */
 static bool lazy_null_free(ray_t* x) {
     if (!x || x->type != RAY_LAZY) return false;
+    /* a shared or settled handle is not walked: another owner may be
+     * settling it (graph.c, #1860); not known null-free, no shortcut */
+    if (__atomic_load_n(&x->rc, __ATOMIC_RELAXED) > 1) return false;
     ray_graph_t* g = RAY_LAZY_GRAPH(x);
+    if (RAY_LAZY_G_STATE(g)) return false;
     ray_op_t* op = RAY_LAZY_OP(x);
     if (!g || !op) return false;
     while (op && (op->opcode == OP_ASC || op->opcode == OP_DESC ||
@@ -1325,6 +1552,19 @@ ray_t* ray_last_fn(ray_t* x) {
 /* Helper: copy non-null vec elements to double scratch buffer, compacted.
  * scratch->len is set to the number of non-null values copied.
  * Returns scratch ray_t* (caller must ray_release), or error. */
+/* The vector types med, quantile, var and stddev read (vec_to_f64_scratch,
+ * var_shifted_scratch); any other is a type error, empty or not (#1677). */
+static bool vec_stat_type_ok(int8_t t) {
+    switch (t) {
+    case RAY_I64: case RAY_TIMESTAMP: case RAY_TIMESPAN:
+    case RAY_F64: case RAY_F32: case RAY_I32: case RAY_DATE: case RAY_TIME:
+    case RAY_I16: case RAY_U8: case RAY_BOOL:
+        return true;
+    default:
+        return false;
+    }
+}
+
 static ray_t* vec_to_f64_scratch(ray_t* x, double** out_vals) {
     int64_t len = ray_len(x);
     ray_t* scratch = ray_alloc(len * sizeof(double));
@@ -1383,7 +1623,8 @@ static ray_t* med_f64(ray_t* x) {
 
     if (ray_is_vec(x)) {
         len = ray_len(x);
-        if (len == 0) return ray_typed_null(-RAY_F64);
+        /* an empty vector is checked for its type like any other (#1677) */
+        if (len == 0 && vec_stat_type_ok(x->type)) return ray_typed_null(-RAY_F64);
         scratch = vec_to_f64_scratch(x, &vals);
         if (RAY_IS_ERR(scratch)) return scratch;
     } else if (is_list(x)) {
@@ -1562,7 +1803,8 @@ static ray_t* quantile_f64(ray_t* x, double q, const char* name) {
 
     if (ray_is_vec(x)) {
         len = ray_len(x);
-        if (len == 0) return ray_typed_null(-RAY_F64);
+        /* an empty vector is checked for its type like any other (#1677) */
+        if (len == 0 && vec_stat_type_ok(x->type)) return ray_typed_null(-RAY_F64);
         scratch = vec_to_f64_scratch(x, &vals);
         if (RAY_IS_ERR(scratch)) return scratch;
     } else if (is_list(x)) {
@@ -1652,6 +1894,66 @@ static ray_t* stddev_core(ray_t* x, int sample) {
 
 ray_t* ray_dev_fn(ray_t* x) { return stddev_core(x, 0); }
 
+/* A numeric vector's non-null values as their differences from its first
+ * non-null one, into a fresh F64 scratch (#1666): an integer's difference
+ * exact in integer arithmetic (rounded once, to double, as the grouped
+ * routes take it), a float's in double.  Its spread, not its magnitude,
+ * then sets the error of the two passes over it.  Nulls are tested only on a
+ * vector that may hold them, as ray_vec_is_null would. */
+#define VAR_SHIFT_I(T)                                                         \
+    do {                                                                       \
+        const T* d = (const T*)ray_data(x);                                    \
+        for (int64_t i = 0; i < len; i++) {                                    \
+            if (hn && ray_vec_is_null(x, i)) continue;                         \
+            int64_t v = (int64_t)d[i];                                         \
+            if (!seen) { k = v; seen = true; }                                 \
+            int64_t dv;                                                        \
+            vals[cnt++] = __builtin_sub_overflow(v, k, &dv) ? (double)v - (double)k : (double)dv; \
+        }                                                                      \
+    } while (0)
+#define VAR_SHIFT_F(T)                                                         \
+    do {                                                                       \
+        const T* d = (const T*)ray_data(x);                                    \
+        for (int64_t i = 0; i < len; i++) {                                    \
+            if (hn && ray_vec_is_null(x, i)) continue;                         \
+            double v = (double)d[i];                                           \
+            if (!seen) { kf = v; seen = true; }                                \
+            vals[cnt++] = v - kf;                                              \
+        }                                                                      \
+    } while (0)
+static ray_t* var_shifted_scratch(ray_t* x, double** out_vals) {
+    int64_t len = ray_len(x);
+    bool hn = ray_vec_may_have_nulls(x), seen = false;
+    int64_t k = 0, cnt = 0;
+    double kf = 0.0;
+    double* vals;
+    switch (x->type) {
+    case RAY_I64: case RAY_TIMESTAMP: case RAY_TIMESPAN:
+    case RAY_F64: case RAY_F32: case RAY_I32: case RAY_DATE: case RAY_TIME:
+    case RAY_I16: case RAY_U8: case RAY_BOOL:
+        break;
+    default:
+        return ray_error("type", "expects a numeric or temporal vector, got %s", ray_type_name(x->type));
+    }
+    ray_t* scratch = ray_alloc(len * sizeof(double));
+    if (!scratch) return ray_error("oom", NULL);
+    scratch->type = RAY_F64;
+    vals = (double*)ray_data(scratch);
+    switch (x->type) {
+    case RAY_I64: case RAY_TIMESTAMP: case RAY_TIMESPAN: VAR_SHIFT_I(int64_t); break;
+    case RAY_I32: case RAY_DATE: case RAY_TIME:          VAR_SHIFT_I(int32_t); break;
+    case RAY_I16:                                        VAR_SHIFT_I(int16_t); break;
+    case RAY_U8: case RAY_BOOL:                          VAR_SHIFT_I(uint8_t); break;
+    case RAY_F64:                                        VAR_SHIFT_F(double);  break;
+    default:                                             VAR_SHIFT_F(float);   break;
+    }
+    scratch->len = cnt;
+    *out_vals = vals;
+    return scratch;
+}
+#undef VAR_SHIFT_I
+#undef VAR_SHIFT_F
+
 /* Shared core for variance / stddev in sample or population mode.
  * sample=1 -> divide sum-of-squares by (n-1); sample=0 -> divide by n.
  * take_sqrt=1 -> stddev; take_sqrt=0 -> variance. */
@@ -1670,8 +1972,9 @@ static ray_t* var_stddev_core(ray_t* x, int sample, int take_sqrt) {
     int64_t cnt = 0;
 
     if (ray_is_vec(x)) {
-        if (ray_len(x) == 0) return ray_typed_null(-RAY_F64);
-        scratch = vec_to_f64_scratch(x, &vals);
+        /* an empty vector is checked for its type like any other (#1677) */
+        if (ray_len(x) == 0 && vec_stat_type_ok(x->type)) return ray_typed_null(-RAY_F64);
+        scratch = var_shifted_scratch(x, &vals);
         if (RAY_IS_ERR(scratch)) return scratch;
         cnt = scratch->len;
     } else if (is_list(x)) {
@@ -1687,6 +1990,8 @@ static ray_t* var_stddev_core(ray_t* x, int sample, int take_sqrt) {
             if (!RAY_ATOM_IS_NULL(elems[i])) vals[cnt++] = as_f64(elems[i]);
         }
         scratch->len = cnt;
+        /* about the first value, as a vector's (var_shifted_scratch) */
+        for (int64_t i = cnt - 1; i >= 0; i--) vals[i] -= vals[0];
     } else {
         return ray_error("type", "var/stddev expects a numeric atom, vector, or list, got %s", ray_type_name(x->type));
     }
@@ -1704,6 +2009,8 @@ static ray_t* var_stddev_core(ray_t* x, int sample, int take_sqrt) {
     ray_release(scratch);
     double divisor = sample ? (double)(cnt - 1) : (double)cnt;
     double v = sqdiff / divisor;
+    /* an intermediate that overflowed is null, never a number (#1669) */
+    if (!isfinite(sum) || !isfinite(v)) return ray_typed_null(-RAY_F64);
     return make_f64(take_sqrt ? sqrt(v) : v);
 }
 

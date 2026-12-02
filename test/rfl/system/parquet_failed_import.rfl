@@ -1,0 +1,22 @@
+;; @requires: posix  (the directories are checked through a POSIX shell via .sys.exec)
+;; A failed .parquet.splayed or .parquet.parted leaves nothing behind
+;; (#1298), as a failed .csv.splayed does: its staging directory
+;; <destination>.parquet-partial goes with the error.  Before, it stayed and
+;; refused every later import into the same destination.  projection.parquet
+;; holds a corrupt page in its `name` column, which fails the import midway.
+(.sys.exec "rm -rf rf_test_pq_fail rf_test_pq_fail.parquet-partial rf_test_pq_failp rf_test_pq_failp.parquet-partial") -- 0
+
+(.parquet.splayed "test/data/parquet/projection.parquet" "rf_test_pq_fail") !- parquet
+(.sys.exec "test -e rf_test_pq_fail.parquet-partial") -- 1
+(.sys.exec "test -e rf_test_pq_fail") -- 1
+;; the same destination takes the next import
+(.parquet.splayed "test/data/parquet/flat-1-v2.parquet" "rf_test_pq_fail") -- 18
+(count (.db.splayed.get "rf_test_pq_fail")) -- 18
+
+(.parquet.parted "test/data/parquet/projection.parquet" "rf_test_pq_failp" 'pq) !- parquet
+(.sys.exec "test -e rf_test_pq_failp.parquet-partial") -- 1
+(.sys.exec "test -e rf_test_pq_failp") -- 1
+(.parquet.parted "test/data/parquet/flat-1-v2.parquet" "rf_test_pq_failp" 'pq) -- 18
+(count (select {from: (.db.parted.get "rf_test_pq_failp" 'pq)})) -- 18
+
+(.sys.exec "rm -rf rf_test_pq_fail rf_test_pq_failp") -- 0

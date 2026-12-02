@@ -25,6 +25,7 @@
 #  define _GNU_SOURCE   /* fileno(), gmtime_r() */
 #endif
 
+#include "core/termesc.h"   /* paths and codes printed escaped (#1935) */
 #include "journal.h"
 #include "fileio.h"
 #include "serde.h"
@@ -118,7 +119,7 @@ static ray_err_t journal_lock(const char* base, bool* missing) {
             if (fd == RAY_FD_INVALID) {
                 /* Only a missing directory means nobody can hold it. */
                 if (missing) *missing = e == ENOENT;
-                fprintf(stderr, "log: ERROR  cannot open %s: %s\n", path, strerror(e));
+                ray_esc_fprintf(stderr, "log: ERROR  cannot open %s: %s\n", path, strerror(e));
                 return RAY_ERR_IO;
             }
         }
@@ -136,10 +137,10 @@ static ray_err_t journal_lock(const char* base, bool* missing) {
 #endif
             ray_file_close(fd);
             if (held)
-                fprintf(stderr, "log: ERROR  journal %s is open in another process\n", base);
+                ray_esc_fprintf(stderr, "log: ERROR  journal %s is open in another process\n", base);
 #ifndef RAY_OS_WINDOWS
             else
-                fprintf(stderr, "log: ERROR  cannot lock %s: %s\n", path, strerror(e));
+                ray_esc_fprintf(stderr, "log: ERROR  cannot lock %s: %s\n", path, strerror(e));
 #endif
             return RAY_ERR_IO;
         }
@@ -156,7 +157,7 @@ static ray_err_t journal_lock(const char* base, bool* missing) {
         return RAY_OK;
     }
     if (open_err)
-        fprintf(stderr, "log: ERROR  cannot open %s: %s\n", path, strerror(open_err));
+        ray_esc_fprintf(stderr, "log: ERROR  cannot open %s: %s\n", path, strerror(open_err));
     return RAY_ERR_IO;
 }
 
@@ -613,7 +614,7 @@ static ray_err_t journal_replay_from(const char*           path,
 
         if (result && RAY_IS_ERR(result)) {
             const char* code = ray_err_code(result);
-            fprintf(stderr, "log: WARN  chunk %lld raised: %s (during replay)\n",
+            ray_esc_fprintf(stderr, "log: WARN  chunk %lld raised: %s (during replay)\n",
                     (long long)chunks, code ? code : "?");
             errs++;
             ray_error_free(result);
@@ -784,13 +785,13 @@ ray_err_t ray_journal_recover(const char* base) {
 
         if (!snap || RAY_IS_ERR(snap)) {
             const char* code = (snap && RAY_IS_ERR(snap)) ? ray_err_code(snap) : "io";
-            fprintf(stderr, "log: ERROR  failed to load snapshot %s (%s)\n",
+            ray_esc_fprintf(stderr, "log: ERROR  failed to load snapshot %s (%s)\n",
                     qdb_path, code ? code : "io");
             if (snap) ray_error_free(snap);
             return RAY_ERR_IO;
         }
         if (snap->type != RAY_DICT) {
-            fprintf(stderr, "log: ERROR  snapshot %s is not a dict\n", qdb_path);
+            ray_esc_fprintf(stderr, "log: ERROR  snapshot %s is not a dict\n", qdb_path);
             ray_release(snap);
             return RAY_ERR_DOMAIN;
         }
@@ -850,7 +851,7 @@ ray_err_t ray_journal_recover(const char* base) {
             bound++;
         }
         ray_release(snap);
-        fprintf(stderr, "log: loaded snapshot %s (%lld bound, %lld skipped, %lld errors)\n",
+        ray_esc_fprintf(stderr, "log: loaded snapshot %s (%lld bound, %lld skipped, %lld errors)\n",
                 qdb_path, (long long)bound, (long long)skipped, (long long)bind_errs);
         if (bind_errs > 0) {
             /* Partial state is a footgun.  The caller should treat this as
@@ -880,7 +881,7 @@ ray_err_t ray_journal_recover(const char* base) {
         journal_replay_from(log_path, start, &chunks, &errs, &status);
         switch (status) {
         case RAY_JREPLAY_OK: {
-            fprintf(stderr, "log: replayed %lld entries (%lld eval errors) from %s\n",
+            ray_esc_fprintf(stderr, "log: replayed %lld entries (%lld eval errors) from %s\n",
                     (long long)chunks, (long long)errs, log_path);
             break;
         }
@@ -908,7 +909,7 @@ ray_err_t ray_journal_recover(const char* base) {
         }
         case RAY_JREPLAY_OOM:
         case RAY_JREPLAY_IO: {
-            fprintf(stderr, "log: ERROR replay aborted at chunk %lld in %s (%s)\n",
+            ray_esc_fprintf(stderr, "log: ERROR replay aborted at chunk %lld in %s (%s)\n",
                     (long long)chunks, log_path,
                     status == RAY_JREPLAY_OOM ? "out of memory" : "I/O failure");
             return RAY_ERR_IO;
@@ -916,7 +917,7 @@ ray_err_t ray_journal_recover(const char* base) {
         case RAY_JREPLAY_CANCEL: {
             /* Interrupted: the log is intact and partially applied.  Report a
              * clean abort — must NOT advise truncation like BADTAIL. */
-            fprintf(stderr, "log: replay interrupted after %lld entries in %s "
+            ray_esc_fprintf(stderr, "log: replay interrupted after %lld entries in %s "
                     "(log intact, partially applied)\n",
                     (long long)chunks, log_path);
             return RAY_ERR_CANCEL;
@@ -971,6 +972,8 @@ ray_err_t ray_journal_open(const char* base, ray_journal_mode_t mode) {
 static ray_err_t journal_close_fp(void);
 
 ray_err_t ray_journal_close(void) {
+    ray_t* why = ray_journal_take_error();   /* a snapshot error nobody took */
+    if (why) ray_error_free(why);
     ray_err_t r = journal_close_fp();
     journal_unlock();
     return r;
@@ -1152,7 +1155,7 @@ ray_err_t ray_journal_roll(void) {
         /* Rename failed but the log file is still on disk under its
          * original name.  Reopen for append so we don't silently
          * disable journaling for the rest of the process. */
-        fprintf(stderr, "log: ERROR  roll: rename %s -> %s failed\n",
+        ray_esc_fprintf(stderr, "log: ERROR  roll: rename %s -> %s failed\n",
                 g_journal.log_path, archive);
         (void)open_log_for_append();
         return RAY_ERR_IO;
@@ -1167,7 +1170,17 @@ ray_err_t ray_journal_roll(void) {
     return open_log_for_append();
 }
 
+/* Why the last snapshot failed, when the serializer gave a reason (its
+ * code and message): .log.snapshot reports it instead of a bare code. */
+static ray_t* g_snap_err;
+ray_t* ray_journal_take_error(void) {
+    ray_t* e = g_snap_err;
+    g_snap_err = NULL;
+    return e;
+}
+
 ray_err_t ray_journal_snapshot(void) {
+    if (g_snap_err) { ray_error_free(g_snap_err); g_snap_err = NULL; }
     if (!g_journal.fp) return RAY_ERR_DOMAIN;
 
     /* Enumerate ONLY user-defined globals (slots last written via
@@ -1194,6 +1207,11 @@ ray_err_t ray_journal_snapshot(void) {
      * The probe runs with the marks kept, as the save below does. */
     int32_t kept = 0;
     bool probe_marks = ray_serde_keep_marks(true);
+    /* The snapshot is the server's own data, written whole: a value bound
+     * under several names is written once per name, as it always was, and
+     * not charged to the budget of repeated output (#1627); the probe walks
+     * it the same way. */
+    bool charge = ray_serde_charge_repeats(false);
     for (int32_t i = 0; i < listed; i++) {
         if (ray_serde_holds_handle(vals_buf[i])) {
             ray_t* ks = ray_sym_str(sym_ids[i]);   /* borrowed */
@@ -1210,6 +1228,7 @@ ray_err_t ray_journal_snapshot(void) {
         kept++;
     }
     ray_serde_keep_marks(probe_marks);
+    (void)ray_serde_charge_repeats(charge);
 
     ray_t* keys = ray_sym_vec_new(RAY_SYM_W64, kept);
     if (!keys || RAY_IS_ERR(keys)) {
@@ -1231,7 +1250,7 @@ ray_err_t ray_journal_snapshot(void) {
          * owns the original pointer which is now stale.  Take the
          * pre-call pointer so we can release whichever survived. */
         ray_t* prev_keys = keys;
-        keys = ray_vec_append(keys, &sym_ids[i]);
+        keys = ray_vec_append(keys, &sym_ids[i]);   /* plain: keeps the input for its own failure path (#1864) */
         if (RAY_IS_ERR(keys)) {
             ray_error_free(keys);
             ray_release(prev_keys);
@@ -1240,7 +1259,7 @@ ray_err_t ray_journal_snapshot(void) {
             return RAY_ERR_OOM;
         }
         ray_t* prev_vals = vals;
-        vals = ray_list_append(vals, vals_buf[i]);
+        vals = ray_list_append(vals, vals_buf[i]);   /* plain: keeps the input for its own failure path (#1864) */
         if (RAY_IS_ERR(vals)) {
             ray_error_free(vals);
             ray_release(prev_vals);
@@ -1272,7 +1291,7 @@ ray_err_t ray_journal_snapshot(void) {
             int64_t mk = ray_sym_intern(RAY_JLOG_COVER_KEY,
                                         (int64_t)strlen(RAY_JLOG_COVER_KEY));
             ray_t* prev_keys = keys;
-            keys = ray_vec_append(keys, &mk);
+            keys = ray_vec_append(keys, &mk);   /* plain: keeps the input for its own failure path (#1864) */
             if (RAY_IS_ERR(keys)) {
                 ray_error_free(keys);
                 ray_release(prev_keys);
@@ -1281,7 +1300,7 @@ ray_err_t ray_journal_snapshot(void) {
                 return RAY_ERR_OOM;
             }
             ray_t* prev_vals = vals;
-            vals = ray_list_append(vals, mv);
+            vals = ray_list_append(vals, mv);   /* plain: keeps the input for its own failure path (#1864) */
             ray_release(mv);
             if (RAY_IS_ERR(vals)) {
                 ray_error_free(vals);
@@ -1310,7 +1329,9 @@ ray_err_t ray_journal_snapshot(void) {
      * lambdas keep their .sys.trust marks and stored request arguments
      * their literal-fallback marks, which recovery restores. */
     bool prev_marks = ray_serde_keep_marks(true);
-    ray_err_t e = ray_obj_save(snap, qdb_tmp);
+    bool prev_charge = ray_serde_charge_repeats(false);
+    ray_err_t e = ray_obj_save_ex(snap, qdb_tmp, &g_snap_err);
+    (void)ray_serde_charge_repeats(prev_charge);
     ray_serde_keep_marks(prev_marks);
     ray_release(snap);
     if (e != RAY_OK) {

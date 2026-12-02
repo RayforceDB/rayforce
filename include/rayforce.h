@@ -33,6 +33,44 @@
 extern "C" {
 #endif
 
+/* ===== Ownership conventions =====
+ *
+ * Values are reference-counted ray_t blocks.  Unless the comment on a
+ * function says otherwise:
+ *   - A ray_t* argument is borrowed: the function neither keeps nor releases
+ *     the caller's reference.  A function that stores it (a list item, a
+ *     table column, an env binding) takes a reference of its own, so the
+ *     caller still releases its own.  "consumes" marks an argument whose
+ *     reference the function takes: the caller does not use or release it
+ *     afterwards.  The growing writes take theirs on success only (see the
+ *     Vector API).
+ *   - A ray_t* result is owned: the caller holds one reference and ends it
+ *     with ray_release.  "borrowed" marks a result that points into a value
+ *     the caller already holds, or into process state: it is not released,
+ *     it is valid while what it points into lives and is not changed, and
+ *     ray_retain keeps it longer.  Each such comment says what it points into.
+ *   - An error result (RAY_IS_ERR) is owned too, but is freed with
+ *     ray_error_free: ray_release is a no-op on errors.  RAY_OOM_OBJ, the
+ *     error made when there is no memory for one, needs no freeing, and
+ *     ray_error_free ignores it.  Given an error where they expect a value,
+ *     the writes and the functions that answer an owned value built from
+ *     their argument (ray_vec_slice, ray_vec_concat, the inserts,
+ *     ray_table_add_col, ray_dict_new, ray_dict_upsert, ray_dict_remove)
+ *     answer that same error, not a copy: free it once.  The getters
+ *     (ray_vec_get, ray_list_get, ray_table_col, ray_table_get_col,
+ *     ray_table_schema, ray_dict_keys, ray_dict_vals, ray_dict_get) answer
+ *     NULL.  Functions marked otherwise (ray_table_validate_rectangular,
+ *     ray_fmt, the IPC sends) treat it as their comment says.  In every case
+ *     the caller still frees its own error once.
+ *   - A const char* result points into the value it was read from (valid
+ *     while that lives and is unchanged), or into static or thread-local
+ *     storage, as each comment says.  It is never freed, and it is not
+ *     NUL-terminated unless the comment says so.
+ *   - A const char* or byte argument is read during the call, or copied,
+ *     unless the comment says it is kept.
+ * Functions that take and return no ray_t* and no pointer to keep say
+ * nothing. */
+
 /* ===== Semantic Versioning ===== */
 
 /* The real version is injected at build time via -D from the git tag (the
@@ -63,10 +101,10 @@ extern "C" {
 int  ray_version_major(void);
 int  ray_version_minor(void);
 int  ray_version_patch(void);
-const char* ray_version_string(void);
+const char* ray_version_string(void);   /* static, NUL-terminated */
 /* The commit this library was built from, as its build saw it ("unknown"
  * outside a git checkout).  A compile-time constant: safe to call before
- * any runtime exists. */
+ * any runtime exists.  Static, NUL-terminated. */
 const char* ray_git_commit(void);
 
 /* ===== Type Constants ===== */
@@ -193,8 +231,11 @@ typedef union ray_t {
             /* RAY_ERROR: the length of the error's own message, which is
              * stored NUL-terminated in data[] right after the header; 0 is
              * no message (the block then has no data).  Read it with
-             * ray_err_msg. */
-            struct { uint16_t err_msg_len;       uint8_t _err_aux[14]; };
+             * ray_err_msg.  Bytes 8-15: the frames that travel with the
+             * error over IPC (ray_err_trace), owned, NULL for a local
+             * error. */
+            struct { uint16_t err_msg_len;       uint8_t _err_aux[6];
+                     union ray_t* err_trace; };
         };
         /* Bytes 16-31: metadata + value */
         /* Where this block's memory came from, and who ends it:
@@ -269,22 +310,40 @@ extern ray_t __ray_oom;
  * thread frees it.  With fmt == NULL the error has no message, except that
  * "fpenv" supplies a default explanatory one.  The message is also left as
  * the thread's last message (ray_error_msg). */
-ray_t* ray_error(const char* code, const char* fmt, ...);
-const char* ray_err_code_str(ray_err_t e);
-ray_err_t ray_err_from_obj(ray_t* err);
+ray_t* ray_error(const char* code, const char* fmt, ...);   /* owned error */
+const char* ray_err_code_str(ray_err_t e);   /* static, NUL-terminated */
+ray_err_t ray_err_from_obj(ray_t* err);      /* borrows err */
+/* The error's code, NUL-terminated, or NULL when `err` is not an error.
+ * Borrows err.  The text is static: one copy per distinct code, never freed
+ * and valid for the life of the process, after the error is freed and on
+ * any thread; two answers can be held at once, and equal codes answer the
+ * same pointer.  There is no limit on the number of codes (a peer can send
+ * any over IPC; each costs 32 to 64 bytes, kept); only when no memory is
+ * left to keep a new code does it answer the static "error". */
 const char* ray_err_code(ray_t* err);
 /* The message `err` was raised with, NUL-terminated, owned by `err` and valid
  * while it is; NULL when it has none, when `err` is not an error, and for
  * RAY_OOM_OBJ (made when there was no memory for a message). */
 const char* ray_err_msg(ray_t* err);
+/* The frames that travel with an error over IPC (#1789), borrowed: on a
+ * server, its own frames, hung on the error it answers a request with; on
+ * the client, the server's frames received with it, which `try` hands a
+ * handler as `remote`.  A RAY_LIST of {file line col} dicts and markers,
+ * or NULL (a local error, not an error, RAY_OOM_OBJ). */
+ray_t* ray_err_trace(ray_t* err);
+/* Hang `trace` (owned, taken over; NULL to drop) on `err`, releasing what
+ * it held.  On anything but a heap error object the trace is released. */
+void   ray_err_set_trace(ray_t* err, ray_t* trace);
 /* Free a RAY_ERROR object.  ray_release() is a deliberate no-op for
  * error ray_t* (see src/mem/cow.c), so callers that hold the sole
  * reference and want the block reclaimed must use this helper instead —
- * otherwise the error leaks until heap teardown. */
+ * otherwise the error leaks until heap teardown.  NULL, a value that is not
+ * an error, and RAY_OOM_OBJ are ignored. */
 void ray_error_free(ray_t* err);
 /* Thread-local message of the last error made on this thread (NULL when
- * empty), and clearing it.  For an error object at hand, ray_err_msg(err)
- * is its own message, whatever was raised since. */
+ * empty), and clearing it.  NUL-terminated, valid until the next error is
+ * made or the message cleared on this thread.  For an error object at hand,
+ * ray_err_msg(err) is its own message, whatever was raised since. */
 const char* ray_error_msg(void);
 /* The call shape of the builtin the thread's last error was raised against, NULL when
  * it was not a bad call of a builtin.  A separate field of the error, next to the message:
@@ -315,8 +374,10 @@ extern const uint8_t ray_type_sizes[256];
  * load + return) trivially inlinable while the rare slice arm lives in
  * one TU (vec.c) — avoids N inline instantiations of the slice branch
  * across every translation unit that includes this header. */
-void* ray_data_slice_path(ray_t* v);
+void* ray_data_slice_path(ray_t* v);   /* borrowed: v's payload, through its parent */
 
+/* Borrowed: v's payload (a slice's through its parent), valid while v
+ * lives and is not grown. */
 static inline void* ray_data_fn(ray_t* v) {
     if (__builtin_expect(!!(v->attrs & RAY_ATTR_SLICE), 0))
         return ray_data_slice_path(v);
@@ -327,15 +388,15 @@ static inline void* ray_data_fn(ray_t* v) {
 
 /* ===== Symbol domain access (RAY_SYM vectors) ===== */
 
-/* The immortal runtime domain singleton wrapping the global intern table.
- * Full domain API lives in src/table/domain.h. */
+/* The immortal runtime domain singleton wrapping the global intern table:
+ * borrowed, never released.  Full domain API lives in src/table/domain.h. */
 struct ray_sym_domain_s* ray_sym_runtime_domain(void);
 
 /* Resolution domain of a RAY_SYM vector.  Slices don't carry a domain of
  * their own — follow slice_parent, the same walk ray_data_fn performs.
  * Defensively returns the runtime singleton if the field is zero (e.g. a
  * producer that builds SYM headers by hand); uniform non-NULL guarantee
- * for consumers. */
+ * for consumers.  Borrowed: the vector's own reference, valid while v lives. */
 static inline struct ray_sym_domain_s* ray_sym_vec_domain(ray_t* v) {
     if (v->attrs & RAY_ATTR_SLICE) v = v->slice_parent;
     struct ray_sym_domain_s* d = v->sym_domain;
@@ -345,7 +406,9 @@ static inline struct ray_sym_domain_s* ray_sym_vec_domain(ray_t* v) {
 /* Domain resolution primitives (full API + docs: src/table/domain.h).
  * Declared here so the inline cell-resolution helpers next to
  * ray_read_sym (src/table/sym.h) compile without internal headers.
- *   str:  borrowed string atom for position `pos` (NULL if out of range);
+ *   str:  borrowed string atom for position `pos` (NULL if out of range),
+ *         held by the domain and valid while it lives (for the runtime
+ *         domain, ray_sym_str's rule); not released;
  *   find: position of the bytes in the domain, -1 if absent. */
 ray_t*  ray_sym_domain_str(struct ray_sym_domain_s* dom, int64_t pos);
 int64_t ray_sym_domain_find(struct ray_sym_domain_s* dom, const char* str, size_t len);
@@ -353,7 +416,8 @@ int64_t ray_sym_domain_find(struct ray_sym_domain_s* dom, const char* str, size_
 /* Entry count, and the position → runtime-intern-id LUT (NULL for the
  * runtime domain — ids pass through; for FILE domains the FIRST request
  * interns the vocabulary sequentially: obtain the LUT BEFORE handing
- * cell ids to ray_pool_dispatch workers).  Docs: src/table/domain.h. */
+ * cell ids to ray_pool_dispatch workers).  The LUT is borrowed: held by the
+ * domain, valid while it lives.  Docs: src/table/domain.h. */
 int64_t ray_sym_domain_count(struct ray_sym_domain_s* dom);
 const int64_t* ray_sym_domain_runtime_lut(struct ray_sym_domain_s* dom);
 
@@ -365,7 +429,8 @@ const int64_t* ray_sym_domain_runtime_lut(struct ray_sym_domain_s* dom);
  * in src/vec/vec.c. */
 void ray_sym_vec_adopt_domain(ray_t* out, ray_t* in);
 
-/* ===== Introspection helpers (FFI-safe access for foreign consumers) ===== */
+/* ===== Introspection helpers (FFI-safe access for foreign consumers) =====
+ * All borrow their argument; NULL or an index out of range reads as 0. */
 
 int8_t   ray_obj_type(ray_t* v);
 uint8_t  ray_obj_attrs(ray_t* v);
@@ -375,8 +440,13 @@ int64_t  ray_vec_get_sym_id(ray_t* vec, int64_t idx);
 
 /* ===== Memory Allocator API ===== */
 
+/* Owned block (rc 1) of at least data_size payload bytes, header fields for
+ * the caller to set; NULL (not an error) when out of memory. */
 ray_t*    ray_alloc(size_t data_size);
-/* NOTE: ray_free supports cross-thread free via foreign_blocks list.
+/* Ends v and what it owns whatever its reference count: only for a block
+ * whose one reference the caller holds; ray_release otherwise.  NULL, errors
+ * and arena or static values are ignored.
+ * NOTE: ray_free supports cross-thread free via foreign_blocks list.
  * Blocks freed from a non-owning thread are deferred and coalesced
  * when the owning heap flushes foreign blocks. */
 void     ray_free(ray_t* v);
@@ -386,7 +456,11 @@ void     ray_free(ray_t* v);
  * are NOT ray_t values — backed by the tuned slab/buddy heap (fast for the many
  * small per-partition allocations the agg engine makes), thread-safe, with
  * cross-thread free.  ray_alloc_raw returns uninitialised memory; ray_calloc_raw
- * zeroes it.  Free with ray_free_raw, grow with ray_realloc_raw. */
+ * zeroes it.  Free with ray_free_raw, grow with ray_realloc_raw.  Each
+ * answers an owned buffer, or NULL when out of memory; ray_free_raw ignores
+ * NULL.  ray_realloc_raw is realloc: a NULL p allocates, p is answered
+ * itself when n fits, and when a new buffer is answered p is freed (on NULL
+ * p is kept and still the caller's). */
 void*    ray_alloc_raw(size_t n);
 void*    ray_calloc_raw(size_t n);
 void*    ray_realloc_raw(void* p, size_t n);
@@ -422,7 +496,11 @@ int64_t  ray_heap_anon_peak(void);
  * Long-running queries poll ray_interrupted() at morsel granularity
  * and bail out with a "cancel" error. The REPL's SIGINT handler wires
  * Ctrl-C to ray_request_interrupt(); embedders can call it from their
- * own signal handlers or cancellation threads. */
+ * own signal handlers or cancellation threads.  ray_interrupted() answers
+ * for the calling thread: in a process that serves IPC on one thread
+ * while another waits on a sync send, an interrupt requested meanwhile is
+ * the waiting send's (it forwards it to its server), and a client's cancel
+ * of a served request stops only that request. */
 
 void     ray_request_interrupt(void);
 void     ray_clear_interrupt(void);
@@ -463,12 +541,17 @@ typedef void (*ray_progress_cb)(const ray_progress_t* snapshot, void* user);
 
 /* Register a progress callback. Set cb=NULL to disable. min_ms is the
  * show-after threshold: queries finishing under it fire
- * zero callbacks. tick_interval_ms throttles updates once active. */
+ * zero callbacks. tick_interval_ms throttles updates once active.  cb and
+ * user are kept until the next call replaces them; user is passed back to
+ * cb as it is, never read or freed. */
 void ray_progress_set_callback(ray_progress_cb cb, void* user,
                                 uint64_t min_ms, uint64_t tick_interval_ms);
 
 /* Update progress state. Safe to call from the main thread only.
- * phase/op_name may be NULL to keep the previous value. Counters
+ * phase/op_name may be NULL to keep the previous value.  The pointers are
+ * kept, not copied, and handed to the callback until replaced or until
+ * ray_progress_end: pass static strings (here, to ray_progress_label and to
+ * the span calls alike). Counters
  * always overwrite — 0 is a valid "starting fresh" value. Fires the
  * registered callback if the show-after and tick-interval gates pass. */
 void ray_progress_update(const char* op_name, const char* phase,
@@ -518,6 +601,9 @@ void ray_progress_span_end(void);
 
 /* ===== COW / Ref Counting API ===== */
 
+/* Take or end one reference.  NULL, errors (freed with ray_error_free) and
+ * arena or static values (RAY_NULL_OBJ, interned symbol strings) are
+ * ignored.  The last release ends the value and releases what it owns. */
 void     ray_retain(ray_t* v);
 void     ray_release(ray_t* v);
 
@@ -554,11 +640,16 @@ void     ray_release(ray_t* v);
  * shared part.  Meant for diagnostics; drive GC pressure with the shallow
  * figure.
  *
- * Errors are ordinary blocks (a RAY_ERROR reports its block).  NULL → 0. */
+ * Errors are ordinary blocks (a RAY_ERROR reports its block).  NULL → 0.
+ * Both borrow v. */
 size_t   ray_shallow_bytes(const ray_t* v);
 size_t   ray_retained_bytes(const ray_t* v);
 
-/* ===== Atom Constructors ===== */
+/* ===== Atom Constructors =====
+ * Each answers an owned atom, or an owned error when out of memory.
+ * ray_str copies its len bytes (and NUL-terminates its own copy); ray_guid
+ * copies 16 bytes.  ray_typed_null answers a "type" error for a type tag
+ * that is not an atom's (not negative). */
 
 ray_t* ray_bool(bool val);
 ray_t* ray_u8(uint8_t val);
@@ -649,7 +740,7 @@ static inline bool ray_atom_is_null_fn(const union ray_t* x) {
 
 /* ===== Vector API ===== */
 
-ray_t* ray_vec_new(int8_t type, int64_t capacity);
+ray_t* ray_vec_new(int8_t type, int64_t capacity);   /* owned, length 0, or owned error */
 
 /* RAY_SYM index width — encoded in the lower 2 bits of the vector's
  * `attrs` byte.  Pick the smallest width that fits the destination
@@ -659,46 +750,165 @@ ray_t* ray_vec_new(int8_t type, int64_t capacity);
 #define RAY_SYM_W32   2  /* uint32_t indices, ≤4,294,967,295 */
 #define RAY_SYM_W64   3  /* int64_t  indices, unbounded */
 
-ray_t* ray_sym_vec_new(uint8_t sym_width, int64_t capacity);  /* RAY_SYM with adaptive width */
-ray_t* ray_vec_append(ray_t* vec, const void* elem);
-ray_t* ray_vec_append_raw(ray_t* vec, const void* src, int64_t count);  /* one reserve + one memcpy */
+ray_t* ray_sym_vec_new(uint8_t sym_width, int64_t capacity);  /* RAY_SYM with adaptive width; owned */
+
+/* The growing writes: ray_vec_append, ray_vec_append_raw, ray_vec_set,
+ * ray_vec_insert_at, ray_str_vec_append, ray_str_vec_set,
+ * ray_str_vec_insert_at, ray_str_vec_compact, ray_list_append,
+ * ray_list_set and ray_list_insert_at.
+ *   On success they take the caller's reference to `vec` (or `list`) and
+ *   answer an owned vector: the same block, or a copy or a grown block when
+ *   it was shared or full.
+ *   On failure they answer an owned error and leave `vec` untouched: still
+ *   the caller's, with its reference, to release or keep using.  A shared
+ *   input that was copied gets back the reference the copy took (#1857).
+ *   So keep the input until the answer is checked:
+ *       ray_t* nv = ray_vec_append(v, &x);
+ *       if (RAY_IS_ERR(nv)) { ray_release(v); return nv; }
+ *       v = nv;
+ *   `v = ray_vec_append(v, &x)` would lose `v` on a failure: for that form
+ *   use the consuming `_take` writes below (#1864).
+ *
+ * The consuming writes take the input on every answer: on success as above,
+ * and on failure they release it and answer the error.  So
+ *       v = ray_vec_append_take(v, &x);
+ *       if (RAY_IS_ERR(v)) return v;
+ * loses nothing.  They are ray_vec_append_take, ray_vec_append_raw_take,
+ * ray_vec_insert_at_take, ray_str_vec_append_take, ray_str_vec_set_take,
+ * ray_str_vec_insert_at_take, ray_list_append_take and
+ * ray_list_insert_at_take; ray_table_add_col,
+ * ray_dict_upsert and ray_dict_remove consume their input the same way.
+ *
+ * A consuming write is right only where `v` holds the only live reference
+ * to the input on the failure path: a failure releases it, so any other
+ * name that reaches the same block (a table or list slot, a struct field,
+ * an out-parameter, a value the cleanup reads again) is left pointing at
+ * a freed block.  Where the input is reachable another way, keep the plain
+ * write and its untouched input, marked `plain:` (ray_insert's in-place
+ * loop, whose column is also the table's slot, is one).  The check used to
+ * convert the sites (#1864) proves this by rule for a `v` that is a local,
+ * not a parameter, never has its address taken, is never copied into
+ * another name and is assigned only from calls.  It cannot see a borrowed
+ * pointer: a `v` taken from a getter (ray_table_col_idx, ray_list_get,
+ * ray_dict_vals and the like) passes those rules but is not the caller's
+ * to release.  Read such a site by hand; it keeps the plain write, or
+ * retains first. */
+ray_t* ray_vec_append(ray_t* vec, const void* elem);   /* growing write; elem copied */
+ray_t* ray_vec_append_raw(ray_t* vec, const void* src, int64_t count);  /* one reserve + one memcpy; growing write */
+/* Growing write (it takes vec on success: release the answer, not vec);
+ * elem copied.  A failure (type, range, oom) answers an owned error, vec
+ * untouched and still the caller's. */
 ray_t* ray_vec_set(ray_t* vec, int64_t idx, const void* elem);
+/* Borrowed: element idx in vec's payload, valid until vec is written,
+ * grown or released; NULL for RAY_STR (use ray_str_vec_get) or out of range. */
 void* ray_vec_get(ray_t* vec, int64_t idx);
+/* Owned view of len elements from offset; borrows vec (the view retains
+ * the vector it reads, so vec may be released first). */
 ray_t* ray_vec_slice(ray_t* vec, int64_t offset, int64_t len);
-ray_t* ray_vec_concat(ray_t* a, ray_t* b);
-ray_t* ray_vec_from_raw(int8_t type, const void* data, int64_t count);
-ray_t* ray_vec_insert_at(ray_t* vec, int64_t idx, const void* elem);
+ray_t* ray_vec_concat(ray_t* a, ray_t* b);   /* borrows both; owned new vector */
+ray_t* ray_vec_from_raw(int8_t type, const void* data, int64_t count);   /* copies data; owned */
+ray_t* ray_vec_insert_at(ray_t* vec, int64_t idx, const void* elem);   /* growing write; elem copied */
+/* Borrow all their arguments and answer an owned new vector (for
+ * insert_many, vec itself retained when there is nothing to insert): the
+ * caller still releases vec. */
 ray_t* ray_vec_insert_vec_at(ray_t* vec, int64_t idx, ray_t* src);
 ray_t* ray_vec_insert_many(ray_t* vec, ray_t* idxs, ray_t* vals);
 
-/* Null bitmap ops */
+/* Null bitmap ops.  The setters write vec in place, without a copy: the
+ * caller holds its only reference.  A slice is refused: the checked form
+ * answers RAY_ERR_TYPE, the void form does nothing. */
 void     ray_vec_set_null(ray_t* vec, int64_t idx, bool is_null);
 ray_err_t ray_vec_set_null_checked(ray_t* vec, int64_t idx, bool is_null);
-bool     ray_vec_is_null(ray_t* vec, int64_t idx);
+bool     ray_vec_is_null(ray_t* vec, int64_t idx);   /* borrows vec */
 
 /* ===== String Vector API ===== */
 
-ray_t* ray_str_vec_append(ray_t* vec, const char* s, size_t len);
-ray_t* ray_str_vec_from_parts(const char* const* ptrs, const uint32_t* lens, const uint8_t* nulls, int64_t n);
+ray_t* ray_str_vec_append(ray_t* vec, const char* s, size_t len);   /* growing write; s copied */
+ray_t* ray_str_vec_from_parts(const char* const* ptrs, const uint32_t* lens, const uint8_t* nulls, int64_t n);   /* copies; owned */
+/* Borrowed: the bytes of string idx in vec's payload or pool, *out_len of
+ * them, not NUL-terminated; valid until vec is written or released.  NULL
+ * for a non-STR vector or an index out of range. */
 const char* ray_str_vec_get(ray_t* vec, int64_t idx, size_t* out_len);
-ray_t* ray_str_vec_set(ray_t* vec, int64_t idx, const char* s, size_t len);
+ray_t* ray_str_vec_set(ray_t* vec, int64_t idx, const char* s, size_t len);   /* growing write; s copied */
+/* Growing write (#1942), as ray_vec_insert_at: on success it takes vec
+ * (release the answer, not vec); on failure an owned error, vec untouched
+ * and still the caller's.  s copied.  It borrowed vec before. */
 ray_t* ray_str_vec_insert_at(ray_t* vec, int64_t idx, const char* s, size_t len);
-ray_t* ray_str_vec_compact(ray_t* vec);
+ray_t* ray_str_vec_compact(ray_t* vec);   /* growing write */
 
 /* ===== String API ===== */
 
+/* Borrowed: the bytes of string atom s, ray_str_len(s) of them, valid while
+ * s lives; read ray_str_len rather than rely on a NUL (one made by ray_str
+ * has it).  NULL for NULL or an error. */
 const char* ray_str_ptr(ray_t* s);
-size_t      ray_str_len(ray_t* s);
-int         ray_str_cmp(ray_t* a, ray_t* b);
+size_t      ray_str_len(ray_t* s);              /* borrows s */
+int         ray_str_cmp(ray_t* a, ray_t* b);    /* borrows both */
 
 /* ===== List API ===== */
 
-ray_t* ray_list_new(int64_t capacity);
+ray_t* ray_list_new(int64_t capacity);   /* owned, length 0, or owned error */
+/* Growing write for `list`; `item` is retained (the list takes a reference
+ * of its own, the caller keeps and releases its own). */
 ray_t* ray_list_append(ray_t* list, ray_t* item);
+/* Borrowed: the list's own reference to item idx, valid while the list holds
+ * it (until that slot is set or the list released); NULL out of range. */
 ray_t* ray_list_get(ray_t* list, int64_t idx);
+/* As ray_vec_set for `list`; `item` is retained before the slot's old item
+ * is released, so an item the slot or the old item holds is kept (#1941);
+ * setting a slot to the item it holds changes nothing. */
 ray_t* ray_list_set(ray_t* list, int64_t idx, ray_t* item);
-ray_t* ray_list_insert_at(ray_t* list, int64_t idx, ray_t* item);
+ray_t* ray_list_insert_at(ray_t* list, int64_t idx, ray_t* item);   /* growing write; item retained */
+/* Borrows all three; owned new list, each inserted item retained (list
+ * itself, retained, when nothing is inserted). */
 ray_t* ray_list_insert_many(ray_t* list, ray_t* idxs, ray_t* vals);
+
+/* The consuming forms of the growing writes (see above, #1864): on a
+ * failure the input, the caller's, is released.  An error given as the
+ * input is answered as it is, as the plain writes answer it. */
+#define RAY_TAKE_FAILED_(in, out) \
+    (__builtin_expect((out) != (in), 0) && (!(out) || RAY_IS_ERR(out)) && (in) && !RAY_IS_ERR(in))
+static inline ray_t* ray_vec_append_take(ray_t* v, const void* e) {
+    ray_t* r = ray_vec_append(v, e);
+    if (RAY_TAKE_FAILED_(v, r)) ray_release(v);
+    return r ? r : ray_error("oom", NULL);
+}
+static inline ray_t* ray_vec_append_raw_take(ray_t* v, const void* src, int64_t n) {
+    ray_t* r = ray_vec_append_raw(v, src, n);
+    if (RAY_TAKE_FAILED_(v, r)) ray_release(v);
+    return r ? r : ray_error("oom", NULL);
+}
+static inline ray_t* ray_vec_insert_at_take(ray_t* v, int64_t idx, const void* e) {
+    ray_t* r = ray_vec_insert_at(v, idx, e);
+    if (RAY_TAKE_FAILED_(v, r)) ray_release(v);
+    return r ? r : ray_error("oom", NULL);
+}
+static inline ray_t* ray_str_vec_append_take(ray_t* v, const char* s, size_t len) {
+    ray_t* r = ray_str_vec_append(v, s, len);
+    if (RAY_TAKE_FAILED_(v, r)) ray_release(v);
+    return r ? r : ray_error("oom", NULL);
+}
+static inline ray_t* ray_str_vec_set_take(ray_t* v, int64_t idx, const char* s, size_t len) {
+    ray_t* r = ray_str_vec_set(v, idx, s, len);
+    if (RAY_TAKE_FAILED_(v, r)) ray_release(v);
+    return r ? r : ray_error("oom", NULL);
+}
+static inline ray_t* ray_str_vec_insert_at_take(ray_t* v, int64_t idx, const char* s, size_t len) {
+    ray_t* r = ray_str_vec_insert_at(v, idx, s, len);
+    if (RAY_TAKE_FAILED_(v, r)) ray_release(v);
+    return r ? r : ray_error("oom", NULL);
+}
+static inline ray_t* ray_list_append_take(ray_t* l, ray_t* item) {
+    ray_t* r = ray_list_append(l, item);
+    if (RAY_TAKE_FAILED_(l, r)) ray_release(l);
+    return r ? r : ray_error("oom", NULL);
+}
+static inline ray_t* ray_list_insert_at_take(ray_t* l, int64_t idx, ray_t* item) {
+    ray_t* r = ray_list_insert_at(l, idx, item);
+    if (RAY_TAKE_FAILED_(l, r)) ray_release(l);
+    return r ? r : ray_error("oom", NULL);
+}
+
 
 /* ===== Symbol Intern Table API ===== */
 
@@ -707,6 +917,12 @@ void     ray_sym_destroy(void);
 int64_t  ray_sym_intern(const char* str, size_t len);
 int64_t  ray_sym_intern_runtime(const char* str, size_t len);
 int64_t  ray_sym_find(const char* str, size_t len);
+/* Borrowed: the symbol table's own string atom for id; NULL for an id not
+ * interned, before ray_sym_init, or when a loaded symbol's string cannot be
+ * made (out of memory).  Never released (it lives in the table's arena, where
+ * ray_release is a no-op).  Valid until ray_sym_destroy or
+ * ray_runtime_destroy: later interning grows the table but never moves an
+ * atom, so it may be called and kept while other threads intern. */
 ray_t*    ray_sym_str(int64_t id);
 uint32_t ray_sym_count(void);
 /* Bytes of string storage the global symbol table holds (its arena). */
@@ -715,7 +931,8 @@ size_t   ray_sym_bytes(void);
 /* Borrow a snapshot of the sym → string array.  Returns a pointer to
  * the underlying ray_t** strings table along with its length; valid
  * only while no concurrent ray_sym_intern occurs (i.e. read-only
- * execution phases).  Lock is taken once for the snapshot and dropped
+ * execution phases): interning can move the array, though never the
+ * atoms it points to.  Lock is taken once for the snapshot and dropped
  * before return — caller may iterate freely.  Both *out_strings and
  * *out_count must be non-NULL. */
 void ray_sym_strings_borrow(ray_t*** out_strings, uint32_t* out_count);
@@ -737,7 +954,15 @@ ray_err_t ray_sym_load(const char* path);
  * to ray_env_get() and ray_env_set() require external synchronization by
  * the caller. */
 
+/* Borrowed: the binding's own value, NULL when the name is unbound.  Valid
+ * until the name is rebound or removed (a later ray_env_set, or Rayfall
+ * that sets it), and for a dotted name (`a.b`) also until its head `a` is
+ * rebound or written; retain it to keep it past that. */
 ray_t*    ray_env_get(int64_t sym_id);
+/* Binds sym_id to val, retained (the caller keeps and releases its own
+ * reference), releasing the value bound before.  Either way the caller
+ * still releases val; on an error code (RAY_ERR_RESERVED for a reserved
+ * name) the binding is unchanged. */
 ray_err_t ray_env_set(int64_t sym_id, ray_t* val);
 
 /* ===== Table API =====
@@ -752,40 +977,55 @@ ray_err_t ray_env_set(int64_t sym_id, ray_t* val);
  *   ray_table_col_name                         -> -1
  *   ray_table_schema / ray_table_get_col*      -> NULL
  *   ray_table_col / ray_table_col_idx          -> NULL
- *   ray_table_set_col_name / ray_table_set_col_idx -> no-op
+ *   ray_table_set_col_name / ray_table_set_col_idx -> no-op, RAY_OK
  *   ray_table_add_col                          -> typed "type" error
  *   ray_table_validate_rectangular             -> typed "type" error
  *
  * ray_table_add_col consumes its `tbl` ref on every path, the error path
- * included, so a wrong tag releases the argument exactly as a bad column does.
+ * included, so a wrong tag releases the argument exactly as a bad column does,
+ * and so does a failed copy: it is a consuming write, as the `_take` writes
+ * are (#1864).  Its `col_vec` is retained: the caller keeps and releases its
+ * own reference.
+ *
+ * ray_table_set_col_name and ray_table_set_col_idx write in place, without
+ * copying the table: the caller holds its only reference.  set_col_idx
+ * retains col_vec and releases the column it replaces.  They
+ * answer RAY_OK, or RAY_ERR_OOM when their copy of the schema or the column
+ * list fails, the table then left as it was.  The caller tests it: a column
+ * not replaced is a wrong answer, not an error, if the failure is ignored.
  *
  * The two that return a typed error are the ones to reach for when the
  * distinction matters: the accessors answer 0/NULL indistinguishably from a
  * genuinely empty table, so they cannot tell you *why* the answer was empty.
  */
 
-ray_t*       ray_table_new(int64_t ncols);
-ray_t*       ray_table_add_col(ray_t* tbl, int64_t name_id, ray_t* col_vec);
+ray_t*       ray_table_new(int64_t ncols);   /* owned, no columns, or owned error */
+ray_t*       ray_table_add_col(ray_t* tbl, int64_t name_id, ray_t* col_vec);   /* consumes tbl; owned */
+/* Borrows tbl: NULL when it is a well-formed table, else a new owned error
+ * whose message starts with `context`.  For an error given as tbl the
+ * answer is a new error with its code, not tbl: free both. */
 ray_t*       ray_table_validate_rectangular(ray_t* tbl, const char* context);
-/* Borrowed column, or NULL.  NULL also covers an encoded column that fails
+/* Borrowed column (valid while the table lives and that column is not
+ * replaced), or NULL.  NULL also covers an encoded column that fails
  * to decode (corruption, OOM, cancel, fpenv): these two getters have no error
  * channel, so a failed load reads as "no such column".  Use ray_table_col /
  * ray_table_col_idx below when the reason matters. */
 ray_t*       ray_table_get_col(ray_t* tbl, int64_t name_id);
 ray_t*       ray_table_get_col_idx(ray_t* tbl, int64_t idx);
-/* Plain column (borrowed; valid for the table's lifetime; retain to keep it
- * longer), NULL when absent or `tbl` is not a table, or an owned RAY_ERROR
- * when an encoded column fails to materialize (corruption, OOM, cancel, fpenv).
+/* Plain column (borrowed: valid while the table lives and that column is
+ * not replaced; retain to keep it longer), NULL when absent or `tbl` is not
+ * a table, or an owned RAY_ERROR when an encoded column fails to materialize
+ * (corruption, OOM, cancel, fpenv).
  * Compressed float access requires the FP controls documented below under
  * Runtime + Rayfall Eval API, including when a decoded cache exists. */
 ray_t*       ray_table_col(ray_t* tbl, int64_t name_id);
 ray_t*       ray_table_col_idx(ray_t* tbl, int64_t idx);
 int64_t     ray_table_col_name(ray_t* tbl, int64_t idx);
-void        ray_table_set_col_name(ray_t* tbl, int64_t idx, int64_t name_id);
-void        ray_table_set_col_idx(ray_t* tbl, int64_t idx, ray_t* col_vec);
+ray_err_t   ray_table_set_col_name(ray_t* tbl, int64_t idx, int64_t name_id);
+ray_err_t   ray_table_set_col_idx(ray_t* tbl, int64_t idx, ray_t* col_vec);
 int64_t     ray_table_ncols(ray_t* tbl);
 int64_t     ray_table_nrows(ray_t* tbl);
-ray_t*       ray_table_schema(ray_t* tbl);
+ray_t*       ray_table_schema(ray_t* tbl);   /* borrowed I64 vector of name ids, valid while tbl lives */
 
 /* ===== Dict API =====
  *
@@ -811,8 +1051,10 @@ ray_t*  ray_dict_keys(ray_t* d);                         /* borrowed */
 ray_t*  ray_dict_vals(ray_t* d);                         /* borrowed */
 int64_t ray_dict_len(ray_t* d);                          /* keys->len */
 ray_t*  ray_dict_get(ray_t* d, ray_t* key_atom);         /* owned, NULL if missing */
-ray_t*  ray_dict_upsert(ray_t* d, ray_t* key_atom, ray_t* val); /* COW; consumes d */
+ray_t*  ray_dict_upsert(ray_t* d, ray_t* key_atom, ray_t* val); /* COW; consumes d; val retained */
 ray_t*  ray_dict_remove(ray_t* d, ray_t* key_atom);             /* COW; consumes d */
+/* In both, key_atom is borrowed.  An error given as d, or as upsert's val,
+ * is answered as it is (upsert then releases d). */
 
 /* ===== Runtime + Rayfall Eval API =====
  *
@@ -827,7 +1069,8 @@ ray_t*  ray_dict_remove(ray_t* d, ray_t* key_atom);             /* COW; consumes
  *   int64_t name_id = ray_sym_intern("t", 1);
  *   ray_env_set(name_id, my_table);            // rayforce retains
  *   ray_t* result = ray_eval_str("select count from t");
- *   if (RAY_IS_ERR(result)) { ... } else { ...; ray_release(result); }
+ *   if (RAY_IS_ERR(result)) { ...; ray_error_free(result); }
+ *   else { ...; ray_release(result); }
  *   ray_runtime_destroy(rt);
  *
  * Floating-point controls: generation-2 compressed F32/F64 I/O requires
@@ -894,15 +1137,24 @@ void ray_poll_set_restricted(ray_poll_t* poll, bool restricted);
 /* Embedders can require this API before starting a password-protected
  * listener on an older core. */
 #define RAY_POLL_AUTH_API 1
+/* The longest password a server can be given and a client can send: the
+ * native handshake carries the credentials in one length byte, NUL
+ * included, as "user:password" (at least ":password"), so 253 bytes. */
+#define RAY_POLL_PASSWORD_MAX 253
 /* Configure one optional password for every listener on the poll, native IPC
  * and embedder-provided wire protocols alike. A NULL/empty password disables
- * authentication. The same password is truncated to 255 bytes as before.
+ * authentication. A password longer than RAY_POLL_PASSWORD_MAX can never be
+ * sent, so it is not cut to a prefix: the poll then refuses every login
+ * (it fails closed), and the server's -u / -U refuse to start with one.
  * A NULL password with restricted=true still selects the restricted role. */
 void ray_poll_auth_set(ray_poll_t* poll, const char* password, bool restricted);
 /* Check "user:password" (or a bare password) against the poll's secret in
  * constant time. With no configured password, any credentials are accepted.
- * A single trailing NUL (as on a q or native login) is ignored. No secret is
- * returned. */
+ * The password is everything after the first ':' (a user holds none; the
+ * password may). A single trailing NUL (as on a q or native login) is
+ * ignored. The whole password is compared: a longer one than
+ * RAY_POLL_PASSWORD_MAX never matches, and none is matched by a prefix.
+ * No secret is returned. */
 bool ray_poll_auth_check(const ray_poll_t* poll, const uint8_t* credentials, size_t len);
 /* The evaluation role selected by the poll's password option. Embedders
  * should snapshot it on accepted connections, as ray_poll_set_restricted. */
@@ -926,15 +1178,27 @@ void* ray_runtime_get_poll(void);
 /* Parse and evaluate a Rayfall source string against the global env.
  * Returns RAY_NULL_OBJ for successful void / null results, an error ray_t*
  * on failure (test with RAY_IS_ERR and inspect with ray_err_code), or the
- * result value otherwise.  Caller owns the returned reference; release
- * with ray_release. */
+ * result value otherwise.  Caller owns the returned reference: release a
+ * value with ray_release, free an error with ray_error_free. */
 ray_t* ray_eval_str(const char* source);
 
+/* The special forms behind Rayfall's select, update, insert, upsert and
+ * delete, for a live runtime: args are the call's n unevaluated forms (for
+ * select, a query dict such as `(quote {s: (sum x) from: t})` evaluates to),
+ * borrowed, as the evaluator passes them.  Owned result, or owned error. */
 ray_t* ray_select(ray_t** args, int64_t n);
 ray_t* ray_update(ray_t** args, int64_t n);
 ray_t* ray_insert(ray_t** args, int64_t n);
 ray_t* ray_upsert(ray_t** args, int64_t n);
 ray_t* ray_delete(ray_t** args, int64_t n);
+/* Text of obj as an owned string atom (borrows obj), or an owned error.
+ * An error given as obj is formatted like any value, not answered.
+ * mode 0: compact, on one line, as Rayfall's value comparisons read it;
+ * mode 1: the REPL's display, long vectors, lists and tables cut short;
+ * mode 2: the same display without row or column limits;
+ * mode 3: round-trip, parseable and type-preserving (`7i`, `(as 'SYM ...)`),
+ *         an error for a value it cannot write that way.
+ * Other values are not defined. */
 ray_t* ray_fmt(ray_t* obj, int mode);
 
 /* ===== IPC Client API =====
@@ -944,16 +1208,80 @@ ray_t* ray_fmt(ray_t* obj, int mode);
  * ray_ipc_close. ray_ipc_send performs a synchronous request/response
  * exchange; ray_ipc_send_async sends a fire-and-forget frame. */
 
+/* ray_ipc_connect opens a connection and returns its handle (>= 0).  The
+ * connection lives in the poll attached to the runtime (or the poll of
+ * the hook or request running on this thread): an embedder creates one
+ * and attaches it before connecting, and keeps it attached while the
+ * handle is in use:
+ *
+ *     ray_poll_t* poll = ray_poll_create();
+ *     ray_runtime_set_poll(poll);
+ *     int64_t h = ray_ipc_connect("127.0.0.1", 5000, NULL, NULL, 0);
+ *
+ * timeout_ms > 0 bounds the TCP connect and the handshake; <= 0 takes the
+ * default (5 s).  A failure is one of these negative codes (each keeps its
+ * value from one release to the next; new causes get new codes):
+ *
+ *   -1  RAY_IPC_ERR_REFUSED     the server refused the connection
+ *                               (nothing listens on the port)
+ *   -2  RAY_IPC_ERR_AUTH_NEEDED the server requires a password; none given
+ *   -3  RAY_IPC_ERR_AUTH_FAILED the server rejected the credentials (it
+ *                               answered with a rejection)
+ *   -4  RAY_IPC_ERR_WIRE        the server speaks another wire version
+ *   -5  RAY_IPC_ERR_TIMEOUT     no connection or no handshake within the
+ *                               timeout (a server busy evaluating, or a
+ *                               host that does not answer), the auth
+ *                               result included
+ *   -6  RAY_IPC_ERR_SOCKET      any other socket error; errno holds it
+ *   -7  RAY_IPC_ERR_TRANSPORT   the transport policy (.ipc.transport, or
+ *                               a connection's own) names a transport the
+ *                               link cannot take; the connection is closed
+ *   -8  RAY_IPC_ERR_NO_POLL     no poll is attached: create one with
+ *                               ray_poll_create and attach it with
+ *                               ray_runtime_set_poll before connecting
+ *   -9  RAY_IPC_ERR_HANDSHAKE   the handshake was cut short: the server
+ *                               closed the connection before it finished
+ *                               (errno ECONNRESET), or its reply is not one
+ *                               this client knows (errno 0)
+ *   -10 RAY_IPC_ERR_CREDENTIALS "user:password" is longer than the
+ *                               handshake carries: 254 bytes (so a
+ *                               password of RAY_POLL_PASSWORD_MAX, 253
+ *                               bytes, with no user)
+ *   -11 RAY_IPC_ERR_RESOURCES   out of memory, or the poll took no more
+ *                               connections
+ *   -12 RAY_IPC_ERR_UPGRADE     moving the connection off TCP failed
+ *                               midway; the connection is closed */
+#define RAY_IPC_ERR_REFUSED      (-1)
+#define RAY_IPC_ERR_AUTH_NEEDED  (-2)
+#define RAY_IPC_ERR_AUTH_FAILED  (-3)
+#define RAY_IPC_ERR_WIRE         (-4)
+#define RAY_IPC_ERR_TIMEOUT      (-5)
+#define RAY_IPC_ERR_SOCKET       (-6)
+#define RAY_IPC_ERR_TRANSPORT    (-7)
+#define RAY_IPC_ERR_NO_POLL      (-8)
+#define RAY_IPC_ERR_HANDSHAKE    (-9)
+#define RAY_IPC_ERR_CREDENTIALS  (-10)
+#define RAY_IPC_ERR_RESOURCES    (-11)
+#define RAY_IPC_ERR_UPGRADE      (-12)
 int64_t   ray_ipc_connect(const char* host, uint16_t port,
                           const char* user, const char* password,
                           int timeout_ms);
 void      ray_ipc_close(int64_t handle);
+/* Every send borrows msg (a lazy value is materialised on a copy): the
+ * caller releases it after the call, whatever the answer.  An error given
+ * as msg is sent or refused like any value, never answered: free it too.  The synchronous
+ * sends answer an owned reply, or an owned error (a closed connection, a
+ * timeout, or the server's error, its frames in ray_err_trace). */
 ray_t*    ray_ipc_send(int64_t handle, ray_t* msg);
 /* As ray_ipc_send, bounded: timeout_ms > 0 caps the whole round trip.
  * On expiry the connection is closed (on.close fires) and an `io` error
  * is returned; timeout_ms <= 0 waits indefinitely, like ray_ipc_send. */
 ray_t*    ray_ipc_send_timeout(int64_t handle, ray_t* msg, int64_t timeout_ms);
-ray_err_t ray_ipc_send_async(int64_t handle, ray_t* msg);
+ray_err_t ray_ipc_send_async(int64_t handle, ray_t* msg);   /* borrows msg; nothing to free */
+/* As ray_ipc_send; the owned reply is a two-element list: the text the
+ * server's evaluation printed, and its result (an error object when the
+ * evaluation failed).  A server out of memory for the list answers the bare
+ * result instead: check the reply's type. */
 ray_t*    ray_ipc_send_verbose(int64_t handle, ray_t* msg);
 
 /* ===== Append-Only Log (AOF) API =====
@@ -1001,8 +1329,8 @@ typedef struct ray_aof_s ray_aof_t;
 ray_aof_t* ray_aof_open(const char* dir, int64_t segment_limit,
                         ray_err_t* out_err);
 
-/* Buffered append of `len` bytes; returns the reserved LSN (>= 0), or
- * -1 with *out_err set.  Durable only after ray_aof_commit(). */
+/* Buffered append of `len` bytes (copied); returns the reserved LSN (>= 0),
+ * or -1 with *out_err set.  Durable only after ray_aof_commit(). */
 int64_t    ray_aof_append(ray_aof_t* log, const void* payload,
                           int64_t len, ray_err_t* out_err);
 
@@ -1012,7 +1340,8 @@ ray_err_t  ray_aof_commit(ray_aof_t* log);
 /* The LSN the next append will receive. */
 int64_t    ray_aof_next_lsn(const ray_aof_t* log);
 
-/* Scan callback: return true to continue, false to stop the scan. */
+/* Scan callback: return true to continue, false to stop the scan.  The
+ * payload is the scan's buffer, valid only during the call: copy it to keep. */
 typedef bool (*ray_aof_scan_cb_t)(int64_t lsn, const void* payload,
                                   int64_t len, void* ctx);
 

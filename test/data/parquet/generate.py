@@ -122,7 +122,7 @@ def page(kind, header, body, codec=1, prefix=b'', compressed=True, crc=False):
     header_bytes = fields(f)
     return Page(header_bytes+payload,len(header_bytes)+len(prefix)+len(body))
 
-def write(path, specs, groups, codec=1, v2=False, dictionary=True, crc=False, legacy=False, statistics=True, compress_v2=True, indexes=False, bloom=False, bad_index=False, bad_bloom=False, mismatched=False, corrupt_column=None, rle_ids=False, rle_bools=False, all_dict=False):
+def write(path, specs, groups, codec=1, v2=False, dictionary=True, crc=False, legacy=False, statistics=True, compress_v2=True, indexes=False, bloom=False, bad_index=False, bad_bloom=False, mismatched=False, corrupt_column=None, corrupt_group=None, rle_ids=False, rle_bools=False, all_dict=False, one_page=False, hybrid=None):
     data = bytearray(b'PAR1')
     schema = [[(3,I32,0),(4,BINARY,'schema'),(5,I32,len(specs))]]
     for name,pt,optional,converted in specs:
@@ -141,7 +141,7 @@ def write(path, specs, groups, codec=1, v2=False, dictionary=True, crc=False, le
         elif converted is not None: s.append((6,I32,converted))
         schema.append(s)
     rowgroups=[]
-    for group in groups:
+    for gi, group in enumerate(groups):
         cols=[]; rgsize=0
         for ci, ((name,pt,optional,converted), values) in enumerate(zip(specs,group)):
             pages=[]; start=len(data); dict_off=None
@@ -156,6 +156,7 @@ def write(path, specs, groups, codec=1, v2=False, dictionary=True, crc=False, le
             # Three pages force dictionary->plain fallback and independent
             # page boundaries between columns; last page is always PLAIN.
             cuts=[0,max(1,len(values)//3),max(2,2*len(values)//3),len(values)]
+            if one_page: cuts=[0,len(values)]
             if mismatched and ci: cuts=[0,2,7,len(values)]
             cuts=sorted(set(min(x,len(values)) for x in cuts))
             vocab=list(dict.fromkeys(x for x in values if x is not None))
@@ -178,11 +179,11 @@ def write(path, specs, groups, codec=1, v2=False, dictionary=True, crc=False, le
                     from itertools import groupby
                     bits=[int(x) for x in valid]
                     half=len(bits)//2
-                    hybrid=b''.join(var(len(list(run))*2)+bytes([v]) for v,run in groupby(bits[:half]))+packed(bits[half:],1)
-                    body=struct.pack('<I',len(hybrid))+hybrid; enc=3
+                    stream=hybrid(bits,1) if hybrid else b''.join(var(len(list(run))*2)+bytes([v]) for v,run in groupby(bits[:half]))+packed(bits[half:],1)
+                    body=struct.pack('<I',len(stream))+stream; enc=3
                 else:
-                    body=bytes([width])+packed([vocab.index(x) for x in valid],width) if enc else plain(pt,valid)
-                levels=packed([int(x is not None) for x in vals],1) if optional else b''
+                    body=bytes([width])+(hybrid or packed)([vocab.index(x) for x in valid],width) if enc else plain(pt,valid)
+                levels=(hybrid if hybrid and not enc else packed)([int(x is not None) for x in vals],1) if optional else b''
                 if v2:
                     h=[(1,I32,len(vals)),(2,I32,len(vals)-len(valid)),(3,I32,len(vals)),(4,I32,enc),(5,I32,len(levels)),(6,I32,0),(7,TRUE if compress_v2 else FALSE,compress_v2)]
                     pages.append(page(3,h,body,codec,prefix=levels,crc=crc,compressed=compress_v2))
@@ -191,7 +192,7 @@ def write(path, specs, groups, codec=1, v2=False, dictionary=True, crc=False, le
                     h=[(1,I32,len(vals)),(2,I32,enc),(3,I32,3),(4,I32,3)]
                     pages.append(page(0,h,body,codec,crc=crc))
             chunk=b''.join(pages); data+=chunk
-            if name == corrupt_column: data[start+len(pages[0])-1] ^= 0x80
+            if name == corrupt_column and corrupt_group in (None, gi): data[start+len(pages[0])-1] ^= 0x80
             raw_size=sum(p.uncompressed for p in pages); rgsize+=raw_size
             md=[(1,I32,pt),(2,LIST,(I32,[0,3,2 if legacy else 8] if use_dict else [3] if pt==0 and rle_bools else [0,3])),(3,LIST,(BINARY,[name])),(4,I32,codec),(5,I64,len(values)),(6,I64,raw_size),(7,I64,len(chunk)),(9,I64,data_off)]
             if dict_off is not None: md.append((11,I64,dict_off))
@@ -291,6 +292,43 @@ if __name__ == '__main__':
           [[list(range(n)),[i*10000000001 for i in range(n)],['s'+str(i%11) for i in range(n)]]],dictionary=False)
 
     write(root/'projection.parquet',specs,[rows],crc=True,corrupt_column='name')
+    # Hybrid RLE/bit-packed streams whose end is the question (#1658), as
+    # one page of one column: the dictionary ids of a required column, or
+    # the definition levels of an optional PLAIN one.  Each `shape` writes
+    # the page's values as the stream, then shapes its end.
+    def hybrid_end(shape):
+        def stream(values, width):
+            n=len(values)
+            if shape == 'padded':     # the final run declares 3 groups: 24 values for n <= 7
+                return var(3*2+1) + sum(v << (i*width) for i,v in enumerate(values)).to_bytes(3*width,'little')
+            if shape == 'truncated':  # 3 groups declared, the bytes of one
+                return var(3*2+1) + sum(v << (i*width) for i,v in enumerate(values)).to_bytes(width,'little')
+            if shape == 'long-rle':   # the last value as an RLE run of 9
+                return packed(values[:-1],width) + var(9*2) + values[-1].to_bytes((width+7)//8,'little')
+            if shape == 'zero-run':   # a run of no values first
+                return var(0) + packed(values,width)
+            if shape == 'run-after':  # a run once the values are complete
+                return packed(values,width) + rle([values[0]],width)
+            raise ValueError(shape)
+        return stream
+    (root/'hybrid').mkdir(exist_ok=True)
+    ids=['alpha','beta','gamma','beta','alpha']
+    levels=['one',None,'three',None,'five','six']
+    for shape in ('padded','truncated','long-rle','zero-run','run-after'):
+        write(root/'hybrid'/f'ids-{shape}.parquet',[('s',6,False,0)],[[ids]],codec=0,all_dict=True,one_page=True,hybrid=hybrid_end(shape))
+        write(root/'hybrid'/f'bools-{shape}.parquet',[('b',0,False,None)],[[[True,False,True,True,False]]],codec=0,v2=True,
+              one_page=True,rle_bools=True,hybrid=hybrid_end(shape))
+        for v2 in (False,True):
+            write(root/'hybrid'/f'defs-{shape}-v{2 if v2 else 1}.parquet',[('s',6,True,0)],[[levels]],codec=0,v2=v2,
+                  dictionary=False,one_page=True,hybrid=hybrid_end(shape))
+    # Columns named like builtins, and a payload that is corrupt only in the
+    # second row group (x 101..109): a query the reader plans reads only the
+    # columns it names and prunes that group by x's statistics, any other
+    # decodes the corrupt pages and fails (#1921).
+    write(root/'heads.parquet',[('x',2,False,None),('sum',2,False,None),('max',2,False,None),('and',2,False,None),('like',6,False,0),('tag',6,False,0),('pad',6,False,0)],
+          [[list(range(1,10)),list(range(10,19)),list(range(20,29)),[0]*9,['l']*9,['ab','b','ac','c','ad','d','ae','e','af'],['p']*9],
+           [list(range(101,110)),list(range(10,19)),list(range(20,29)),[0]*9,['l']*9,['ab','b','ac','c','ad','d','ae','e','af'],['p']*9]],
+          crc=True,corrupt_column='pad',corrupt_group=1)
     write(root/'simd-sentinels.parquet',[('x',1,False,None),('y',2,False,None)],
           [[[(-2**31 if i%7==0 else i) for i in range(39)],[(-2**63 if i%5==0 else i) for i in range(39)]]],dictionary=False)
     # Distinct row groups, pooled strings and nulls expose ordering/merge bugs.
@@ -389,3 +427,16 @@ if __name__ == '__main__':
     rows_unsupported=[[1,2,3],[1500,-250,0],[b'\x01',b'\x02',b'\x03'],[bytes([i])*16 for i in (1,2,3)],[bytes([i])*12 for i in (1,2,3)]]
     write(root/'unsupported-columns.parquet',specs_unsupported,[rows_unsupported],codec=0,dictionary=False)
     write(root/'decimal-bad-scale.parquet',[('d',2,False,('decimal',5,3,True))],[[[1,2,3]]],dictionary=False)
+    # Raw infinities, which the reader turns into the float null (#1769):
+    # DOUBLE and FLOAT, plain and dictionary-encoded, required and optional.
+    inf, ninf = float('inf'), float('-inf')
+    inf_rows=[[inf,1.5,ninf,2.5,inf,3.5,ninf,4.5,5.5],[inf,1.5,ninf,2.5,inf,3.5,ninf,4.5,5.5],
+              [inf,None,ninf,2.5,None,3.5,inf,4.5,5.5],[inf,None,ninf,2.5,None,3.5,inf,4.5,5.5]]
+    inf_specs=[('d',5,False,None),('f',4,False,None),('od',5,True,None),('of',4,True,None)]
+    for dictionary in (False,True):
+        write(root/f'infinities-{int(dictionary)}.parquet',inf_specs,[inf_rows],codec=0,dictionary=dictionary)
+    # Column names longer than a string cell holds inline (12 bytes), so a
+    # text vector of them takes its pool: the parted import's schema of
+    # names (#1916), with a text column to import as SYM.
+    write(root/'long-names.parquet',[('a_long_integer_column',1,False,None),('a_long_text_column',6,False,0)],
+          [[[1,2,3,4],['alpha','beta','alpha','gamma']]],codec=0)

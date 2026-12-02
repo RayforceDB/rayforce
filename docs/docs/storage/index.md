@@ -217,7 +217,17 @@ What this guarantees:
 (.db.splayed.set "/data/merged/2024.01/trades" (xcols P (drop (cols P) 1)) "/data/merged/.sym")
 ```
 
-The written table is the one an in-memory copy of `P` would be, so it keeps the partition key (`date` here) as an ordinary column unless the key is dropped first, as above. `SYM` columns are re-encoded into the destination's symbol file, and a partition without a column contributes its rows as nulls (`false` / `0` for `BOOL` and `U8`, which have no null). The writer's memory is one chunk per column, a cache of symbol positions and the indexes the save builds; only a string column's dictionary index (up to about 12 bytes a row while it is built, `{index: false}` skips it) grows with the rows. See [`.db.splayed.set`](../namespaces/db.md#db-splayed-set) for the options and errors.
+The written table is the one an in-memory copy of `P` would be, so it keeps the partition key (`date` here) as an ordinary column unless the key is dropped first, as above. `SYM` columns are re-encoded into the destination's symbol file, and a partition without a column contributes its rows as nulls (`false` / `0` for `BOOL` and `U8`, which have no null). The writer's memory is one chunk per column, a cache of symbol positions and the indexes the save builds. None of these grows with the row count. A string column's dictionary index writes its codes to a file next to the column as they are made and keeps one copy of each distinct string in memory, so its memory grows with the number of distinct strings, not with the rows. See [`.db.splayed.set`](../namespaces/db.md#db-splayed-set) for the options and errors.
+
+### Appending to a Splayed Table on Disk
+
+`.db.splayed.append` adds a table's rows to the splayed table in a directory without loading it. The table on disk is mapped, and each column is written into a new generation, first its rows on disk, then the new ones, through the same writer. The new generation is then published as a save publishes one (see [Atomic table replacement](#atomic-table-replacement)). A partition can be merged into a larger table one at a time this way, and a growing table can take the rows that arrived:
+
+```lisp
+(.db.splayed.append "/data/merged/2024.01/trades" (.db.splayed.get "/data/db/2024.01.15/trades" "/data/db/.sym") "/data/merged/.sym")
+```
+
+The process's own memory does not grow with the number of rows on disk. It does grow with the number of distinct strings and symbols, because a string column's dictionary and the symbol vocabulary keep one copy of each. The time grows with the rows on disk: they are copied into the new generation, and compressed columns are encoded again. A cost proportional to the new rows alone would need a different layout, with immutable tails added to a column instead of a rewritten generation. See [`.db.splayed.append`](../namespaces/db.md#db-splayed-append) for the rules and errors.
 
 ### Loading Partitioned Data
 
@@ -238,7 +248,7 @@ ray_t* trades = ray_read_parted("db", "trades");
 
 `xasc` and `xdesc` sort a parted table across all of its partitions, as `select` with `asc:`/`desc:` does: `(xasc trades 'price)` answers an in-memory table holding every row of every partition, the partition-key column included, in the order `(select {from: trades asc: price})` gives. The rows are copied into memory first, so the table must fit there; the stored partitions are not changed.
 
-Mounting the same root again on the same thread reuses unchanged partitions while the earlier view is held. Cache entries record the resolved generation directory and the device, inode, size, modification time and change time of the schema and every column file. A changed partition is loaded afresh; a disappeared partition is dropped. Symbol columns must match the root's current domain, so a missing `.sym` is still an error.
+Mounting the same root again on the same thread reuses unchanged partitions while the earlier view is held. Cache entries record the resolved generation directory and the device, inode, size, modification time and change time of the schema and every column file. A changed partition is loaded afresh; a disappeared partition is dropped. Symbol columns must match the root's current domain, so a missing `.sym` is still an error. A `.sym` replaced at the same path is read afresh, and the partitions are loaded over it (see [Append-Only .sym Files](#append-only-sym-files)).
 
 The cache holds at most 1024 partition tables per thread. GC, symbol-domain opens and the next mount discard entries whose columns have no external references; heap abandonment, heap teardown and runtime shutdown clear the thread's entries. To release a dropped view's mappings and copied LIST values immediately, call `(.sys.gc)`. C callers can also use `ray_parted_cache_clear()` from `store/part.h` to clear their thread's cache.
 
@@ -253,12 +263,14 @@ A partition may hold fewer columns than the first one, as long as the columns it
 
 The optimizer can derive a necessary partition mask from literal comparisons or literal `in` sets on the virtual `MAPCOMMON` partition column. It applies that mask only when the remaining query shape is safe to evaluate over the retained partitions. The original `where` still runs. This is not a guarantee that every query with a date bound prunes, nor a count of physical file opens or reads.
 
-Ordinary row-local atomic expressions retain their uncapped admission walk. Canonical nested `and`/`or`, restricted `not` conditions, grouped unary `first`/`last`, and output `count(distinct column)` can retain pruning too. So do these row-local spellings, in `where:` and in outputs: `like` with a constant pattern string, `nil?`, a symbol written `(quote x)` (always the symbol, even when a column is named `x`), and a cast of literals such as `(as 'GUID "…")`, or `(as 'GUID (list "…" "…"))` as the set of an `in`; in `where:`, a `not` over such an `in` or over `nil?` too. Call heads shadowed by lexical bindings or source columns are not assumed to be the corresponding builtin.
+Ordinary row-local atomic expressions retain their uncapped admission walk. Canonical nested `and`/`or`, restricted `not` conditions, grouped unary `first`/`last`, and output `count(distinct column)` can retain pruning too. So do these row-local spellings, in `where:` and in outputs: `like` with a constant pattern string, `nil?`, a symbol written `(quote x)` (always the symbol, even when a column is named `x`), and a cast of literals such as `(as 'GUID "…")` or `(as (quote GUID) "…")`, or `(as 'GUID (list "…" "…"))` as the set of an `in`; in `where:`, a `not` over such an `in` or over `nil?` too. Used as a comparison's bound (`==`, `!=`, `<`, `<=`, `>`, `>=`, on either side, under canonical `and`/`or`), a cast of one literal (not a name or a vector) to a fixed-width numeric or temporal type is the atom it denotes: `(>= ts (as 'TIMESTAMP 820972800000000000))` skips the partitions `(>= ts 2026.01.06D00:00:00.000)` skips, on the partition key and by a column's statistics, and the chunks inside the kept partitions it skips. The cast is the builtin the head holds, so an alias of `as` folds too; a head or type name that a lexical binding, a column or an output shadows is left as written. The value is the cast's own, computed once as the evaluator computes it, so the rows are the ones the comparison evaluated outside the select gives; a cast that raises is left as written and raises as before. An `in` set and a `within` range stay as written. Call heads shadowed by lexical bindings or source columns are not assumed to be the corresponding builtin.
 
 Two additional IF shapes have deliberately bounded proofs:
 
-- **Ungrouped:** fresh outputs, beside any outputs the ordinary proof admits (a source column among them only as itself, `a: a`), with `from` and `where` and no other clause (no `by`, `take` or sorting), and an explicit ELSE. Both branches must have one type, I64, F64 or SYM: columns or literals of it, or nested `if` expressions with explicit ELSE. Conditions use BOOL literals, I64 or F64 comparisons of one type (a null, NaN included, is the lowest value and equals itself) or SYM equality/inequality, with canonical `and`/`or` and unary `not`. The proof allows 128 visits and depth 32 per IF expression. Quoted SYM names that resolve to source columns decline this proof. An `if` of this grammar may also be an operand in `where:`, as in `(== (if (== src 'x) 'A 'B) 'B)`, beside any outputs the ordinary proof admits; a comparison inside it never narrows the partition mask.
+- **Ungrouped:** outputs under a fresh name, or under the name of a source column when no output after it mentions that name (a relabel, `k: (if (== k 'x) 'X k)`: the `if` reads the source's `k`, and only later outputs would see the relabelled one), beside any outputs the ordinary proof admits (a source column among them only as itself, `a: a`), with `from` and `where` and no other clause (an `if` output takes no `by`, `take` or sorting), and an explicit ELSE. Both branches must have one type, I64, F64, SYM or STR: columns or literals of it, or nested `if` expressions with explicit ELSE. Conditions use BOOL literals, I64, F64 or STR comparisons of one type (a null, NaN and `""` included, is the lowest value and equals itself), SYM equality/inequality, or SYM equality/inequality with a string literal, `(== s "x")`, which compares the symbol's text (a null symbol equals `""`), with canonical `and`/`or` and unary `not`. A SYM compared with a STR column, or a STR with a symbol, is a type error and keeps the full source. The proof allows 128 visits and depth 32 per IF expression. Quoted SYM names that resolve to source columns decline this proof. An `if` of this grammar may also be an operand in `where:`, as in `(== (if (== src 'x) 'A 'B) 'B)`, beside any outputs the ordinary proof admits; a comparison inside it never narrows the partition mask. The same grammar also admits an `if` as a `by:` key rather than an output, `by: {k: (if (== src 'x) 'X 'O)}` or a bare `by: (if …)`, beside keys the ordinary proof admits, with the outputs any grouped select of the ordinary proof has.
 - **Grouped:** one bare I64 or SYM group key (not the partition key unless it is I64) and up to 32 outputs, each a fresh `sum(if condition then else)` with explicit ELSE and two I64 or two F64 branches, or an aggregate beside them: a native aggregate (`sum`, `count`, `avg`, `min`, `max`, `med`, `dev`, ...) or `first`/`last` of row-local arguments. Conditions must depend on a column; supported predicates include I64 or F64 comparisons and SYM equality/inequality against one unambiguous non-NULL literal. The `where` may also compare a DATE or TIMESTAMP column with a value of its own type, such as the partition key or `(>= ts 2024.01.06D00:00:00.000)` on a timestamp column. The shared proof allows 256 visits, depth 24 and 256 recorded references. No output, `where` or `by` may spell another output's name; only an aggregate beside the `sum(if)`s may spell its own (`qty: (sum qty)`). A bare projection or `count(distinct ...)` beside a `sum(if)` keeps the full source.
+
+A `by:` key that calls a helper with an effect (one that sets a global, say) runs that helper once per kept row and keeps the full source, in either spelling, `by: (h x)` or `by: {k: (h x)}`.
 
 These limits apply only to the added proofs, not ordinary atomic traversal. Unsupported shapes conservatively keep the original source. In particular, arbitrary calls, lexical heads, IF branches of mixed types (I64 beside F64), composite, computed or other-typed grouping, `take`/sorting in the grouped IF proof, and variadic grouped logical predicates are not covered. Nonliteral partition bounds are not resolved by this pass. Ordinary nonlocal operations such as running sums or an aggregate inside `where` can require all rows and therefore prevent pruning.
 
@@ -284,6 +296,13 @@ A top-level `or` narrows to the partitions any of its operands keeps; an operand
 
 `(within c [lo hi])` narrows as `(and (>= c lo) (<= c hi))` does, on the key and on a data column, when the range is a typed two-element vector, written or bound to a name. A null bound narrows nothing; the other bound still narrows. Under `not`, `within` narrows as `(or (< c lo) (> c hi))` does, and only when both bounds are usable.
 
+A date part of the partition key compared with an integer literal narrows too: `yyyy`, `mm`, `dd`, `dow` and `doy` on a date key, and also `hh`, `minute` and `ss` on a timestamp key. Every row of a partition holds its key, so the part is the partition's, and the partitions narrow as their keys' parts compare:
+- `(== (yyyy date) 2024)` reads the partitions of 2024;
+- `(in (mm date) [6 7 8])` reads the summer's;
+- `(>= (hh part) 9)` reads those from nine o'clock.
+
+This holds for every comparison, `in`, `within`, and under `and`, `or` and `not`, and in `by:` and outputs as well, e.g. `by: {m: (mm date)}`. The accessor is the function the head holds, so an alias of `yyyy` narrows as `yyyy` does. A name rebound to another function, or a lexical local of that name, narrows nothing. The literal is an `I64` atom, or an `I64` vector for an `in`. Another type (`2024i`), a computed bound or a column keeps every partition, and the where still decides the rows.
+
 ## Symbol Table Persistence
 
 The global symbol intern table maps strings to integer IDs. When saving data to disk, the symbol table must be persisted so that symbol vectors can be correctly interpreted when reloaded.
@@ -297,6 +316,17 @@ The file is a header (the `STRL` magic and the number of symbols) followed by on
 The first write of a symbol file builds it under a temporary name and renames it into place. Every later `.db.splayed.set` that brings new symbols appends their records to the existing file, in place, and then writes the new count into the header; a save with no new symbols does not write the file. The header count is the commit point: the records are written first (and, in a durable save, synced to media before the count is written), so a crash leaves either the old count, or a count whose records are all there. Records past the count, left by an append that did not finish, are a torn tail: opening the file ignores them, and the next append cuts them off before it writes its own records. A file that holds fewer records than its count says is damaged and fails with a `corrupt` error.
 
 A process that opens the file while another appends to it reads the symbols the header counted when it opened the file, never a count over records it cannot see. The records appended meanwhile are read at its next open of the file. An append cuts only bytes that no count covers: when the header no longer holds the count the process last read, its append fails with a `corrupt` error and leaves the file as it is.
+
+A symbol file can also be replaced at the same path, for example when another process rebuilds the root and moves it into place, or removes the file and writes it again. The next `.db.parted.get` or `.db.splayed.get` of the root then reads the new file, even while this process still holds tables read from the old one. Those tables keep the old file's symbols for as long as they live, after the old file's last link is gone too. Comparing or joining a symbol column of an old table with one of a new table matches by string. A symbol added in memory to an old table (a live `insert`) stays with that table; writing it out goes through the path's current file, as for any table. Before this change, such a mount failed with `corrupt` until every old table was released. A file is replaced when the path names another file (another inode). A file that changed in place other than by an append, and a replacement that is not a symbol file, still fail with `corrupt`. On Windows, which has no file identity here, a replaced file also still fails with `corrupt`.
+
+A symbol file changed **in place** (the same file, as `cp` over an existing file leaves it) is taken only when the change is an append. The symbols this process already read must still be there, byte for byte, whatever the lengths of the records written over them, including those in the last block of the index. Anything else fails with `corrupt`. The check compares content hashes taken when the symbols were read. It does not compare against the file's own mapping, which shows the rewritten bytes once the file has been written over. A table held while its files are overwritten in place is not supported. Its column and symbol bytes are mapped, so it may read other strings, other values or garbage until it is released. No read checks for this. To change a root that a process has mounted, write the new files elsewhere and rename them into place, as every Rayforce writer does. A held table then keeps the files it read, and the next mount reads the new ones.
+
+Next to a symbol file of 1 MiB or more, Rayforce keeps two cache files, never synced and rebuilt when missing:
+
+- `<symfile>.ix`, the index of the records' offsets and lengths, so an open reads no records.
+- `<symfile>.ixh`, the content hash of each block of 28 records in that index, so the check above reads no records either.
+
+Each is used only for the exact image of the symbol file it was written for: the same inode, modification and status-change times, entry count and size. An open reads the sidecar's hashes and holds them to the sum in its header, never the records. A sidecar that is missing, stale, truncated or that does not sum is never trusted, and it is never an error by itself: the open hashes the records once (about 37 ms for a 280 MB file in the page cache, 210 ms cold) and writes it anew. A bulk write (an import, a compression) takes the hashes as it writes the records, so it reads none back. An append writes into the sidecar in place: the hashes of the blocks it touched and then the header, at the cost of what was appended. When the sidecar has no room left, it is written whole to a new file renamed over it. A remount that sees the file grown holds the hashes the process opened to the sum it read: no append changes them. When they no longer sum, or the sidecar's size changed under the process, the sidecar was written over in place since the open (as a copy of a whole root over a live one does), and the remount fails with `corrupt`. A release without the sidecar keeps reading and writing `.ix` as before and leaves `.ixh` alone. After such a release appends, the next open by this one hashes the records once, and so does an open that finds a sidecar of the earlier format. Removing a table's index removes its sidecar too.
 
 The C functions below work on the runtime's global symbol table instead. `ray_sym_save` writes the whole table to a temporary file and renames it over the target, and `ray_sym_load` merges a file into the running table.
 
@@ -397,7 +427,7 @@ All file operations go through a portable abstraction layer in `src/store/fileio
 
 ## Rayfall Storage Builtins {#rayfall-storage}
 
-Rayfall provides three builtins for working with on-disk storage directly from the REPL or scripts.
+Rayfall provides builtins for working with on-disk storage directly from the REPL or scripts.
 
 ### `.db.splayed.set` — Save a Splayed Table
 
@@ -417,9 +447,13 @@ An optional third argument specifies a custom symbol table path: `(.db.splayed.s
 
 The table may be a parted one: it is then written a partition segment at a time, never held in memory (see [Writing a Parted Table as One Splayed Table](#writing-a-parted-table-as-one-splayed-table)).
 
+To add rows to a table already on disk, use `.db.splayed.append` (see [Appending to a Splayed Table on Disk](#appending-to-a-splayed-table-on-disk)).
+
 A trailing options dict selects the column file format: `(.db.splayed.set "/tmp/weather" t {compress: true})`, also after the symbol path. `true` writes generation-2 (compressed) files where eligible, `false` generation 0; when absent each file inherits (generation 2 when its source is an encoded column or the destination's current file is generation 2). Unknown keys or a non-bool value are a `domain` error. Linked and nested/list columns are always written uncompressed. Compressed files record their indexes in the file header: those you built, and the dictionary or chunk zone a save builds on its own.
 
 A compressed float column is lossless, and a `sum` or `avg` over it gives the same bits as over its generation-0 file, at any worker count and whatever floating-point flags the library was built with. `(sum v)` and `(avg v)` of an F64 or F32 column or vector, nulls or not, and a `select` whose only aggregate is that `sum` or `avg` (no `by:`, no `where:`) add the rows in one order: row r into the r mod 32nd of thirty-two running sums inside chunks fixed by the row count, the sums combined in a fixed tree and the chunks added in order. So these forms also agree with each other. It is not the rows' left-to-right order, so the low bits can differ from a sum written as a loop. A `select` with `where:`, `by:` or other aggregates beside the sum adds row by row in its own order, again the same for both generations at a given worker count; its low bits can differ from `(sum v)`. For a `by:` over more than 65,536 rows those bits can also change with the worker count, since the groups' partial sums are combined per worker. Because each of the thirty-two running sums takes every 32nd row, data that alternates near the largest magnitudes (for example ±1.7e308) can overflow a running sum that a left-to-right loop would not, and the sum is then null.
+
+A query that keeps a few rows of a compressed string column reads those cells where the file has them: the block of strings around each is not decoded, whether the block is a dictionary's codes or compressed text, and whether or not the filter also pruned partitions. Numbers and symbols are read the same way in most encodings. A point lookup such as `(select {from: t where: (== id 42) text: text})` therefore does not depend on a decoded copy of the column being kept in memory (`decode-cache-bytes` in [`(.sys.mem)`](../guides/memory.md)). What a column loads once, on its first read, it still loads once: a string dictionary or the table its compressed text is decoded with. A query that keeps many rows of a block decodes the block.
 
 A save also builds indexes of its own for columns of at least 65 536 rows: a dictionary for a string column and a chunk zone (per-chunk min/max) for a numeric or temporal one. `{index: false}` builds neither, in either generation, for a table that is never queried by value (read by partition, by position or whole); the write is faster and the files are smaller. It governs only what the save builds. An index the column already carries is written as it always is: one you built (`.idx.hash`, `.idx.sort`, `.idx.bloom`), or a chunk zone a loaded column brought from its file, as when a table read from one splayed store is saved to another. A dictionary is only ever built, never carried over from the source, so `{index: false}` leaves a loaded string column without one. A column without an index reads as it does after a save of a short one. A generation-2 (compressed) save keeps a string column's dictionary only while the file with it is no larger than the generation-0 file of the same column with its dictionary, headers and padding included: 16 bytes a row plus the bytes of every string over 12 bytes for the column, 4 bytes a row and 4 bytes per distinct string for the dictionary (generation 0 reads the dictionary's strings through the column), plus 256 bytes of headers, each part padded to 32 bytes. A generation-2 dictionary also stores an uncompressed copy of every distinct string, so for mostly distinct strings (IDs, raw messages, payloads) it is left out and the column is the file `{index: false}` writes: `.idx.info` reports `index: 'none`. 140 000 distinct 264-byte strings save as 39.2 MB, as raw, instead of 78.4 MB. Each file decides for its own rows, on every save, re-save, partition, write of a parted table and `.csv.splayed` or Parquet import; generation 0 is unchanged. Such a column answers equality filters, `distinct` and group-by without the dictionary's codes, so they read the strings: on 1 000 000 distinct short IDs a point filter took 0.94 ms instead of 0.04 ms and a group-by 45 ms instead of 3.8 ms, with a 3.6 MB file instead of 27.5 MB (one measurement, 28-core Linux). `{index: true}` keeps the dictionary whatever it costs, for a column filtered or grouped by value: the 140 000 strings above then take 78.4 MB. So the option has three states: absent builds the automatic indexes under this size rule, `true` builds them all, `false` builds none; a non-bool value is a `domain` error. The CSV and Parquet converters take no `index` option and follow the size rule. `compress`, `symfile` and `index` combine in one dict: `{compress: true index: false}`.
 
@@ -563,3 +597,34 @@ generation-2 storage, or save the column without its index
 (`.idx.drop`). Hash indexes on other column types, including one an
 append extended, keep the format older readers read. Existing column
 tags and format generations retain their meanings.
+
+## Float infinity compatibility
+
+An F64 or F32 infinity now becomes the null where float data enters the
+engine: in the deserializer (`de`, an IPC message, the journal, an object
+file) and in the Parquet reader, including the `.parquet.splayed` and
+`.parquet.parted` imports (see [Floats](../language/syntax.md#floats)).
+
+Splayed and parted column files are not such a door: a column is read as it
+is stored, mapped or copied, and nothing is converted when a table is mounted
+or loaded. That holds for every column type. A LIST column is included: its
+F64 and F32 cells are rebuilt by the column reader, not by the deserializer.
+
+Builds before this change could write raw infinities into such files, for
+example by importing a Parquet file that held one with `.parquet.splayed`, or
+by saving with `.db.splayed.set` a vector read through `de` or
+`.parquet.read`, or a `select` whose output was a constant such as
+`(log 0.0)`. A column written that way, or a LIST column whose float cells
+hold one, keeps its infinities when it is loaded:
+
+- a direct call and a `select` over it both see the infinity (`(neg c)` is
+  `-inf` for an `inf` cell);
+- a cell taken as an atom (`(first c)`) is the infinity too, but the same atom
+  read through the deserializer (`(de (ser (first c)))`) is the null, and so
+  is a builtin's answer for it (`(neg (first c))` is `0Nf`).
+
+To clean a table, re-import it from its source, or read it through a door and
+write it again, for example `(.db.splayed.set dir (de (ser t)))` for a loaded
+table `t`. This build writes an infinity into a column file only when it
+copies one from such an old column.
+

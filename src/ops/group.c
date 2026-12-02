@@ -50,6 +50,8 @@ static inline bool group_fp_type(int8_t t) {
     return t == RAY_F32 || t == RAY_F64;
 }
 
+/* The variance family: accumulated about a value of the data (#1666). */
+
 /* Does an integer AVG over this input need the 128-bit high word next to
  * its int64 sum?  Only a 64-bit input can push a group's total past int64
  * in fewer than 2^31 rows; a narrower input (and a strlen fusion, whose
@@ -360,12 +362,14 @@ static inline double red_shift_diff(int64_t v, int64_t shift) {
 typedef struct {
     double sum_f, min_f, max_f, prod_f, first_f, last_f, sum_sq_f;
     int64_t sum_i, min_i, max_i, prod_i, first_i, last_i;
-    /* Variance / stddev of integers: sums of (x - shift_i) and its square,
-     * the shift being the first value this accumulator saw.  Squares of the
-     * raw values lose the variance to cancellation (a constant column of
-     * hour-long durations would not come out as 0). */
+    /* Variance / stddev: sums of (x - shift) and its square, the shift being
+     * the first non-null value this accumulator saw (shift_i for integers,
+     * exact; shift_f for floats).  Squares of the raw values lose the
+     * variance to cancellation once the values are large next to their
+     * spread (#1666: 1e8 + [0 1 2 3] came out 0 or 18927.75, not 1.25). */
     double sum_c, sum_sq_c;
     int64_t shift_i;
+    double shift_f;
     bool shift_set;
     /* High word of the exact 128-bit sum of the integer stream; sum_i is
      * its low word.  AVG of an integer column divides this exact total,
@@ -386,7 +390,7 @@ static void reduce_acc_init(reduce_acc_t* acc) {
     acc->sum_i = 0; acc->min_i = INT64_MAX; acc->max_i = INT64_MIN;
     acc->prod_i = 1; acc->first_i = 0; acc->last_i = 0;
     acc->sum_hi = 0;
-    acc->sum_c = 0; acc->sum_sq_c = 0; acc->shift_i = 0; acc->shift_set = false;
+    acc->sum_c = 0; acc->sum_sq_c = 0; acc->shift_i = 0; acc->shift_f = 0; acc->shift_set = false;
     acc->cnt = 0; acc->zero_count = 0; acc->has_first = false;
     memset(&acc->sum_l, 0, sizeof acc->sum_l);
 }
@@ -471,6 +475,15 @@ static inline void out_col_adopt_str_pool(ray_t* dst, const ray_t* src) {
         dst->str_pool = owner->str_pool;
     }
 }
+#ifdef DEBUG
+_Thread_local int64_t g_holistic_fail_nth;
+_Thread_local int64_t g_holistic_fail_regions;
+void ray_holistic_alloc_fail_for_test(int64_t nth) { g_holistic_fail_nth = nth; g_holistic_fail_regions = 0; }
+int64_t ray_holistic_fail_regions_for_test(void) { return g_holistic_fail_regions; }
+#endif
+
+/* WIDE_CANCELLED: the scan saw a cancel (#1780), apart from -1, no row. */
+#define WIDE_CANCELLED (-2)
 /* Scan rows [optionally via sel] and return the winning row index for
  * op (OP_MIN/OP_MAX/OP_FIRST/OP_LAST), or -1 if every scanned row is null.
  *
@@ -486,7 +499,7 @@ static int64_t wide_winner_row(ray_t* input, uint16_t op,
     /* first/last: positional — return the first/last non-null row, no compare. */
     if (op == OP_FIRST) {
         for (int64_t i = 0; i < scan_n; i++) {
-            if ((i & 65535) == 0 && ray_interrupted()) return -1;
+            if ((i & 65535) == 0 && ray_interrupted()) return WIDE_CANCELLED;
             int64_t row = sel ? sel[i] : i;
             if (input->type == RAY_LIST) {
                 ray_t* e = ((ray_t**)ray_data(input))[row];
@@ -499,7 +512,7 @@ static int64_t wide_winner_row(ray_t* input, uint16_t op,
     }
     if (op == OP_LAST) {
         for (int64_t i = scan_n - 1; i >= 0; i--) {
-            if ((i & 65535) == 0 && ray_interrupted()) return -1;
+            if ((i & 65535) == 0 && ray_interrupted()) return WIDE_CANCELLED;
             int64_t row = sel ? sel[i] : i;
             if (input->type == RAY_LIST) {
                 ray_t* e = ((ray_t**)ray_data(input))[row];
@@ -516,7 +529,7 @@ static int64_t wide_winner_row(ray_t* input, uint16_t op,
     if (input->type == RAY_GUID) {
         const uint8_t* d = (const uint8_t*)ray_data(input);
         for (int64_t i = 0; i < scan_n; i++) {
-            if ((i & 65535) == 0 && ray_interrupted()) return -1;
+            if ((i & 65535) == 0 && ray_interrupted()) return WIDE_CANCELLED;
             int64_t row = sel ? sel[i] : i;
             if (has_nulls && ray_vec_is_null(input, row)) continue;
             if (best < 0) { best = row; continue; }
@@ -525,7 +538,7 @@ static int64_t wide_winner_row(ray_t* input, uint16_t op,
         }
     } else {  /* RAY_STR — lexicographic over the pooled bytes */
         for (int64_t i = 0; i < scan_n; i++) {
-            if ((i & 65535) == 0 && ray_interrupted()) return -1;
+            if ((i & 65535) == 0 && ray_interrupted()) return WIDE_CANCELLED;
             int64_t row = sel ? sel[i] : i;
             if (has_nulls && ray_vec_is_null(input, row)) continue;
             if (best < 0) { best = row; continue; }
@@ -546,6 +559,7 @@ static ray_t* agg_wide_reduce(ray_t* input, uint16_t op,
                               const int64_t* sel, int64_t scan_n,
                               bool has_nulls) {
     int64_t best = wide_winner_row(input, op, sel, scan_n, has_nulls);
+    if (best == WIDE_CANCELLED) return ray_error("cancel", NULL);
     if (best < 0)
         return input->type == RAY_LIST
             ? ray_typed_null(-RAY_I64)
@@ -581,7 +595,7 @@ static ray_t* agg_wide_reduce(ray_t* input, uint16_t op,
 #define RED_MASK_AVG_I     (RED_NEED_SUM_128 | RED_NEED_COUNT)
 #define RED_MASK_AVG_F     (RED_NEED_SUM | RED_NEED_COUNT)
 #define RED_MASK_STATS_I   (RED_NEED_SUM_SQ | RED_NEED_COUNT)
-#define RED_MASK_STATS_F   (RED_NEED_SUM | RED_NEED_SUM_SQ | RED_NEED_COUNT)
+#define RED_MASK_STATS_F   (RED_NEED_SUM_SQ | RED_NEED_COUNT)   /* the shifted sums: sum_c, sum_sq_c */
 
 /* Integer reduction loop — reads native type T, accumulates as i64.
  * HAS_NULLS and HAS_IDX must be integer literal constants (0 or 1) so the
@@ -679,12 +693,26 @@ static ray_t* agg_wide_reduce(ray_t* input, uint16_t op,
 #define REDUCE_LOOP_F(T, base, start, end, acc, HAS_NULLS, HAS_IDX, idx, NEEDS) \
     do { \
         const T* d = (const T*)(base); \
+        if (((NEEDS) & RED_NEED_SUM_SQ) && !(acc)->shift_set) \
+            for (int64_t j = start; j < end; j++) { \
+                int64_t r_ = (HAS_IDX) ? (idx)[j] : j; \
+                double v_ = (double)d[r_]; \
+                if (v_ != v_) continue; \
+                (acc)->shift_f = v_; (acc)->shift_set = true; break; \
+            } \
+        /* the shifted sums and the count in locals: a loop of them alone \
+         * (VAR / STDDEV by themselves) runs in lanes */ \
+        double sc_ = (acc)->sum_c, sq_ = (acc)->sum_sq_c, k_ = (acc)->shift_f; \
+        int64_t cn_ = (acc)->cnt; \
         for (int64_t i = start; i < end; i++) { \
             int64_t row = (HAS_IDX) ? (idx)[i] : i; \
             double v = (double)d[row]; \
             if ((HAS_NULLS) && v != v) continue; \
             if ((NEEDS) & RED_NEED_SUM) (acc)->sum_f += v; \
-            if ((NEEDS) & RED_NEED_SUM_SQ) (acc)->sum_sq_f += v * v; \
+            if ((NEEDS) & RED_NEED_SUM_SQ) { \
+                double dv_ = v - k_; \
+                sc_ += dv_; sq_ += dv_ * dv_; \
+            } \
             if ((NEEDS) & RED_NEED_PROD) (acc)->prod_f *= v; \
             if (((NEEDS) & RED_NEED_ZERO) && v == 0.0) (acc)->zero_count++; \
             if (((NEEDS) & RED_NEED_MIN) && v < (acc)->min_f) (acc)->min_f = v; \
@@ -695,8 +723,9 @@ static ray_t* agg_wide_reduce(ray_t* input, uint16_t op,
             if ((NEEDS) & RED_NEED_LAST) { \
                 (acc)->last_f = v; (acc)->has_first = true; /* a value seen */ \
             } \
-            if ((NEEDS) & RED_NEED_COUNT) (acc)->cnt++; \
+            if ((NEEDS) & RED_NEED_COUNT) cn_++; \
         } \
+        (acc)->sum_c = sc_; (acc)->sum_sq_c = sq_; (acc)->cnt = cn_; \
     } while (0)
 
 /* Dispatch helper: expand REDUCE_LOOP_I/F with compile-time 0/1 constants for
@@ -751,7 +780,7 @@ static ray_t* agg_wide_reduce(ray_t* input, uint16_t op,
         case OP_MIN:  DISPATCH_I(T, NULL_SENT, base, start, end, acc, has_nulls, idx, RED_MASK_MIN); break; \
         case OP_MAX:  DISPATCH_I(T, NULL_SENT, base, start, end, acc, has_nulls, idx, RED_MASK_MAX); break; \
         case OP_AVG:  DISPATCH_I(T, NULL_SENT, base, start, end, acc, has_nulls, idx, RED_MASK_AVG_I); break; \
-        case OP_VAR: case OP_VAR_POP: case OP_STDDEV: case OP_STDDEV_POP: \
+        case OP_VAR: case OP_VAR_POP: case OP_STDDEV: case OP_STDDEV_POP: case OP_VAR_K: case OP_VAR_D: \
             DISPATCH_I(T, NULL_SENT, base, start, end, acc, has_nulls, idx, RED_MASK_STATS_I); break; \
         case OP_FIRST: DISPATCH_I(T, NULL_SENT, base, start, end, acc, has_nulls, idx, RED_MASK_FIRST); break; \
         case OP_LAST:  DISPATCH_I(T, NULL_SENT, base, start, end, acc, has_nulls, idx, RED_MASK_LAST); break; \
@@ -769,7 +798,7 @@ static ray_t* agg_wide_reduce(ray_t* input, uint16_t op,
         case OP_MIN:  DISPATCH_BITMAP_I(T, input, base, start, end, acc, has_nulls, idx, RED_MASK_MIN); break; \
         case OP_MAX:  DISPATCH_BITMAP_I(T, input, base, start, end, acc, has_nulls, idx, RED_MASK_MAX); break; \
         case OP_AVG:  DISPATCH_BITMAP_I(T, input, base, start, end, acc, has_nulls, idx, RED_MASK_AVG_I); break; \
-        case OP_VAR: case OP_VAR_POP: case OP_STDDEV: case OP_STDDEV_POP: \
+        case OP_VAR: case OP_VAR_POP: case OP_STDDEV: case OP_STDDEV_POP: case OP_VAR_K: case OP_VAR_D: \
             DISPATCH_BITMAP_I(T, input, base, start, end, acc, has_nulls, idx, RED_MASK_STATS_I); break; \
         case OP_FIRST: DISPATCH_BITMAP_I(T, input, base, start, end, acc, has_nulls, idx, RED_MASK_FIRST); break; \
         case OP_LAST:  DISPATCH_BITMAP_I(T, input, base, start, end, acc, has_nulls, idx, RED_MASK_LAST); break; \
@@ -787,7 +816,7 @@ static ray_t* agg_wide_reduce(ray_t* input, uint16_t op,
         case OP_MIN:  DISPATCH_F(T, base, start, end, acc, has_nulls, idx, RED_MASK_MIN); break; \
         case OP_MAX:  DISPATCH_F(T, base, start, end, acc, has_nulls, idx, RED_MASK_MAX); break; \
         case OP_AVG:  DISPATCH_F(T, base, start, end, acc, has_nulls, idx, RED_MASK_AVG_F); break; \
-        case OP_VAR: case OP_VAR_POP: case OP_STDDEV: case OP_STDDEV_POP: \
+        case OP_VAR: case OP_VAR_POP: case OP_STDDEV: case OP_STDDEV_POP: case OP_VAR_K: case OP_VAR_D: \
             DISPATCH_F(T, base, start, end, acc, has_nulls, idx, RED_MASK_STATS_F); break; \
         case OP_FIRST: DISPATCH_F(T, base, start, end, acc, has_nulls, idx, RED_MASK_FIRST); break; \
         case OP_LAST:  DISPATCH_F(T, base, start, end, acc, has_nulls, idx, RED_MASK_LAST); break; \
@@ -1029,22 +1058,18 @@ static void reduce_merge(reduce_acc_t* dst, const reduce_acc_t* src, int8_t in_t
         }
         dst->cnt += src->cnt;
         break;
-    case OP_VAR: case OP_VAR_POP: case OP_STDDEV: case OP_STDDEV_POP:
-        if (fp) {
-            dst->sum_f += src->sum_f;
-            dst->sum_sq_f += src->sum_sq_f;
-        } else {
-            if (src->shift_set) {
-                if (!dst->shift_set) {
-                    dst->shift_i = src->shift_i; dst->shift_set = true;
-                    dst->sum_c = src->sum_c; dst->sum_sq_c = src->sum_sq_c;
-                } else {
-                    /* src's sums re-expressed about dst's shift */
-                    double d = red_shift_diff(src->shift_i, dst->shift_i);
-                    double n = (double)src->cnt;
-                    dst->sum_c += src->sum_c + n * d;
-                    dst->sum_sq_c += src->sum_sq_c + 2 * d * src->sum_c + n * d * d;
-                }
+    case OP_VAR: case OP_VAR_POP: case OP_STDDEV: case OP_STDDEV_POP: case OP_VAR_K: case OP_VAR_D:
+        if (src->shift_set) {
+            if (!dst->shift_set) {
+                dst->shift_i = src->shift_i; dst->shift_f = src->shift_f; dst->shift_set = true;
+                dst->sum_c = src->sum_c; dst->sum_sq_c = src->sum_sq_c;
+            } else {
+                /* src's sums re-expressed about dst's shift */
+                double d = fp ? src->shift_f - dst->shift_f
+                              : red_shift_diff(src->shift_i, dst->shift_i);
+                double n = (double)src->cnt;
+                dst->sum_c += src->sum_c + n * d;
+                dst->sum_sq_c += src->sum_sq_c + 2 * d * src->sum_c + n * d * d;
             }
         }
         dst->cnt += src->cnt;
@@ -1785,6 +1810,7 @@ typedef struct {
     int64_t     total;
     uint8_t     is_f64;
     int8_t      type;
+    uint8_t     attrs;         /* a SYM column's width */
 } dv_scatter_ctx_t;
 
 static void dv_scatter_fn(void* ctx, uint32_t worker_id,
@@ -1831,6 +1857,14 @@ static void dv_scatter_fn(void* ctx, uint32_t worker_id,
     } else if (x->type == RAY_I16) {
         const int16_t* d = (const int16_t*)base;
         DV_SCATTER_BODY(d[i])
+    } else if (x->type == RAY_SYM) {
+        /* the symbol ids at the column's width, as cd_hist_fn reads them */
+        switch (x->attrs & RAY_SYM_W_MASK) {
+            case RAY_SYM_W8:  { const uint8_t*  d = (const uint8_t*)base;  DV_SCATTER_BODY((int64_t)d[i]) break; }
+            case RAY_SYM_W16: { const uint16_t* d = (const uint16_t*)base; DV_SCATTER_BODY((int64_t)d[i]) break; }
+            case RAY_SYM_W32: { const uint32_t* d = (const uint32_t*)base; DV_SCATTER_BODY((int64_t)d[i]) break; }
+            default:          { const int64_t*  d = (const int64_t*)base;  DV_SCATTER_BODY(d[i]) break; }
+        }
     }
     #undef DV_SCATTER_BODY
 }
@@ -2176,6 +2210,7 @@ ray_t* distinct_radix_first_ids(ray_t* input) {
     switch (in_type) {
     case RAY_I16: case RAY_I32: case RAY_I64:
     case RAY_DATE: case RAY_TIME: case RAY_TIMESPAN: case RAY_TIMESTAMP:
+    case RAY_SYM:   /* the ids: a symbol is its id within the column's domain */
         break;
     case RAY_GUID:
         return distinct_guid_scan(input, false);
@@ -2267,7 +2302,7 @@ ray_t* distinct_radix_first_ids(ray_t* input) {
     dv_scatter_ctx_t sctx = {
         .base = base, .out_buf = out_buf, .rid_buf = rid_buf, .cursor = cursor,
         .p_mask = p_mask, .grain = grain, .total = len,
-        .is_f64 = (in_type == RAY_F64), .type = in_type,
+        .is_f64 = (in_type == RAY_F64), .type = in_type, .attrs = input->attrs,
     };
     ray_pool_dispatch_n(pool, dv_scatter_fn, &sctx, n_tasks);
 
@@ -2385,6 +2420,13 @@ typedef struct {
     int64_t         n_rows;
     int64_t         n_groups;
     uint64_t        p_mask;          /* P - 1, P = number of partitions */
+    /* Few groups (n_groups <= CDPG_FEW_GROUPS): partition by the (gid,
+     * val) hash instead, so the rows of one large group spread over every
+     * partition rather than one serial dedup; each partition then counts
+     * into its own pcnt[p * n_groups + gid], summed into odata at the end. */
+    bool            by_val;
+    int64_t*        pcnt;            /* [P * n_groups] when by_val */
+    uint16_t*       gids16_out;      /* by_val: the gid + 1 fits 16 bits (2 B a row, not 8) */
     /* Pass 1 outputs / pass 2 inputs.  Per-task counters: each worker
      * writes to its own slice of hist[task_id * P] / cursor[task_id * P]
      * so there's no atomic contention.  task_id is start / grain, both
@@ -2405,6 +2447,7 @@ typedef struct {
     int64_t*        vals_out;
     /* Pass 3 outputs */
     int64_t*        odata;           /* n_groups, atomic per-group distinct count */
+    _Atomic bool    oom;             /* a partition could not get its table */
 } cdpg_ctx_t;
 
 /* Read column row r as int64.  Width-typed fast path; F64 bitcasts. */
@@ -2429,12 +2472,14 @@ static void cdpg_hist_fn(void* ctx_, uint32_t worker_id,
      * we wrote here.  No atomics: each task owns its row. */
     int64_t task_id = start / x->grain;
     int64_t* my_hist = &x->hist[task_id * (int64_t)(p_mask + 1)];
+    uint8_t esz = ray_sym_elem_size(x->in_type, x->in_attrs);
     for (int64_t r = start; r < end; r++) {
         int64_t gid = x->row_gid[r];
         if (gid < 0 || gid >= x->n_groups) continue;
         /* Partition by gid (not gid×val) so the dedup pass can write to
-         * odata[gid] without atomics. */
-        uint64_t h = CDPG_PART_HASH(gid + 1);
+         * odata[gid] without atomics; by (gid, val) under few groups. */
+        uint64_t h = x->by_val ? CDPG_HASH(gid + 1, cdpg_read(x->base, r, x->in_type, esz))
+                               : CDPG_PART_HASH(gid + 1);
         my_hist[h & p_mask]++;
     }
 }
@@ -2455,15 +2500,79 @@ static void cdpg_scat_fn(void* ctx_, uint32_t worker_id,
         if (gid < 0 || gid >= x->n_groups) continue;
         int64_t val = cdpg_read(x->base, r, x->in_type, esz);
         int64_t gid_p1 = gid + 1;
-        uint64_t h = CDPG_PART_HASH(gid_p1);
+        uint64_t h = x->by_val ? CDPG_HASH(gid_p1, val) : CDPG_PART_HASH(gid_p1);
         int64_t pos = my_cur[h & p_mask]++;
-        x->gids_out[pos] = gid_p1;
+        if (x->by_val) x->gids16_out[pos] = (uint16_t)gid_p1;
+        else x->gids_out[pos] = gid_p1;
         x->vals_out[pos] = val;
     }
 }
 
 /* Per-partition dedup: open-addressing hash sized for the partition, then
  * atomic fetch-add into odata[gid] for each new distinct (gid, val). */
+typedef struct { int64_t gid_p1; int64_t val; } cdpg_slot_t;   /* 0 = empty */
+
+#ifdef DEBUG
+static _Atomic(int64_t) g_cdpg_test_fail_at;   /* fail the nth slot table */
+void ray_cdpg_test_fail_slots(int64_t nth) { atomic_store(&g_cdpg_test_fail_at, nth); }
+#endif
+
+/* A partition's slot table; zeroed, NULL if it can't be had. */
+static cdpg_slot_t* cdpg_slots_alloc(ray_t** hdr, uint64_t cap) {
+#ifdef DEBUG
+    int64_t v = atomic_load(&g_cdpg_test_fail_at);
+    while (v > 0)
+        if (atomic_compare_exchange_weak(&g_cdpg_test_fail_at, &v, v - 1)) {
+            if (v == 1) { *hdr = NULL; return NULL; }
+            break;
+        }
+#endif
+    return (cdpg_slot_t*)scratch_calloc(hdr, (size_t)cap * sizeof(cdpg_slot_t));
+}
+
+/* A partition's table starts at CDPG_SLOTS_START slots and grows by rehash
+ * when half full, up to the size its pairs would need were they all
+ * distinct (twice the pairs, a power of two).  Sized for the pairs at
+ * once, a partition of 78k pairs zeroed 262,144 slots (4 MB) to hold the
+ * five values of a column of few distinct ones: 128 MB of zeroing a query
+ * over 64 partitions.  The growth reads what the table has seen: while
+ * most pairs so far were new (more than half) the column is of many
+ * distinct values and the table goes straight to its full size — one
+ * rehash of a few hundred entries — otherwise it quadruples, so a table
+ * of few values stays in a few KB.  The per-value mode only (few groups,
+ * 64 partitions sized from a 64th of the rows). */
+#define CDPG_SLOTS_START 1024
+
+/* The pairs [i, cnt) into a table that no longer grows; one loop per width
+ * of the gid stream. */
+#define CDPG_PROBE_FULL(GID)                                                \
+    for (; i < cnt; i++) {                                                  \
+        int64_t gid_p1 = (int64_t)(GID);                                    \
+        int64_t val    = vals[i];                                           \
+        uint64_t slot = CDPG_HASH(gid_p1, val) & mask;                      \
+        for (;;) {                                                          \
+            cdpg_slot_t* sl = &slots[slot];                                 \
+            if (sl->gid_p1 == 0) {                                          \
+                sl->gid_p1 = gid_p1;                                        \
+                sl->val = val;                                              \
+                /* Partition is keyed on gid (CDPG_PART_HASH), so each gid  \
+                 * is owned by exactly one task — no atomic; by (gid,       \
+                 * val), the partition's own counts. */                     \
+                cnt_out[gid_p1 - 1]++;                                      \
+                break;                                                      \
+            }                                                               \
+            if (sl->gid_p1 == gid_p1 && sl->val == val) break;              \
+            slot = (slot + 1) & mask;                                       \
+        }                                                                   \
+    }
+static void cdpg_probe_full(cdpg_slot_t* restrict slots, uint64_t mask,
+                            const int64_t* gids, const uint16_t* gids16, const int64_t* vals,
+                            int64_t* restrict cnt_out, int64_t i, int64_t cnt) {
+    if (gids) { CDPG_PROBE_FULL(gids[i]) }
+    else      { CDPG_PROBE_FULL(gids16[i]) }
+}
+#undef CDPG_PROBE_FULL
+
 static void cdpg_dedup_fn(void* ctx_, uint32_t worker_id,
                           int64_t start, int64_t end) {
     (void)worker_id;
@@ -2473,50 +2582,86 @@ static void cdpg_dedup_fn(void* ctx_, uint32_t worker_id,
         int64_t cnt = x->part_off[p + 1] - off;
         if (cnt == 0) continue;
 
-        uint64_t cap = (uint64_t)cnt * 2;
-        if (cap < 32) cap = 32;
+        uint64_t cap_full = (uint64_t)cnt * 2;
+        if (cap_full < 32) cap_full = 32;
         uint64_t c = 1;
-        while (c && c < cap) c <<= 1;
-        if (!c) continue;
-        cap = c;
+        while (c && c < cap_full) c <<= 1;
+        if (!c) { atomic_store_explicit(&x->oom, true, memory_order_relaxed); continue; }
+        cap_full = c;
+        /* (per value only: per group — many groups, up to 256 partitions
+         * of about 1 MB tables — keeps the table sized at once, as it was) */
+        uint64_t cap = cap_full < CDPG_SLOTS_START || !x->by_val ? cap_full : CDPG_SLOTS_START;
         uint64_t mask = cap - 1;
 
-        ray_t* k_hdr = NULL;
-        ray_t* v_hdr = NULL;
-        int64_t* slot_gid = (int64_t*)scratch_calloc(&k_hdr,
-                                                     (size_t)cap * sizeof(int64_t));
-        int64_t* slot_val = (int64_t*)scratch_alloc(&v_hdr,
-                                                    (size_t)cap * sizeof(int64_t));
-        if (!slot_gid || !slot_val) {
-            if (k_hdr) scratch_free(k_hdr);
-            if (v_hdr) scratch_free(v_hdr);
-            continue;
+        /* gid and value side by side: one cache line per probe, where
+         * two arrays cost a miss each.  The starting table is on the
+         * stack (16 KB): a table that outgrows it takes one block from
+         * the heap, as the table sized at once did. */
+        cdpg_slot_t first[CDPG_SLOTS_START];
+        ray_t* s_hdr = NULL;
+        cdpg_slot_t* slots = first;
+        if (cap <= CDPG_SLOTS_START) {
+            memset(first, 0, (size_t)cap * sizeof(cdpg_slot_t));
+#ifdef DEBUG
+            /* the test seam counts a partition's first table too */
+            ray_t* t_hdr = NULL;
+            cdpg_slot_t* t = cdpg_slots_alloc(&t_hdr, 1);
+            /* a partition left uncounted would undercount its groups */
+            if (!t) { atomic_store_explicit(&x->oom, true, memory_order_relaxed); continue; }
+            scratch_free(t_hdr);
+#endif
+        } else {
+            slots = cdpg_slots_alloc(&s_hdr, cap);
+            if (!slots) { atomic_store_explicit(&x->oom, true, memory_order_relaxed); continue; }
         }
 
-        const int64_t* gids = x->gids_out + off;
+        const int64_t* gids = x->by_val ? NULL : x->gids_out + off;
+        const uint16_t* gids16 = x->by_val ? x->gids16_out + off : NULL;
         const int64_t* vals = x->vals_out + off;
-        for (int64_t i = 0; i < cnt; i++) {
-            int64_t gid_p1 = gids[i];
+        int64_t* cnt_out = x->by_val ? x->pcnt + p * x->n_groups : x->odata;
+        uint64_t used = 0;
+        bool failed = false;
+        int64_t i = 0;
+        /* while the table may still grow: count what it holds */
+        for (; i < cnt && cap < cap_full; i++) {
+            int64_t gid_p1 = gids ? gids[i] : (int64_t)gids16[i];
             int64_t val    = vals[i];
-            uint64_t h = CDPG_HASH(gid_p1, val);
-            uint64_t slot = h & mask;
+            uint64_t slot = CDPG_HASH(gid_p1, val) & mask;
             for (;;) {
-                int64_t cur = slot_gid[slot];
-                if (cur == 0) {
-                    slot_gid[slot] = gid_p1;
-                    slot_val[slot] = val;
-                    /* Partition is keyed on gid (CDPG_PART_HASH), so
-                     * each gid is owned by exactly one task — drop the
-                     * atomic. */
-                    x->odata[gid_p1 - 1]++;
+                cdpg_slot_t* sl = &slots[slot];
+                if (sl->gid_p1 == 0) {
+                    sl->gid_p1 = gid_p1;
+                    sl->val = val;
+                    cnt_out[gid_p1 - 1]++;
+                    used++;
                     break;
                 }
-                if (cur == gid_p1 && slot_val[slot] == val) break;
+                if (sl->gid_p1 == gid_p1 && sl->val == val) break;
                 slot = (slot + 1) & mask;
             }
+            if (used * 2 > cap) {
+                /* half full: the full size when most pairs so far were
+                 * new, else four times the slots */
+                uint64_t ncap = used * 2 > (uint64_t)(i + 1) ? cap_full : cap * 4;
+                if (ncap > cap_full) ncap = cap_full;
+                ray_t* n_hdr = NULL;
+                cdpg_slot_t* ns = cdpg_slots_alloc(&n_hdr, ncap);
+                if (!ns) { failed = true; break; }
+                uint64_t nmask = ncap - 1;
+                for (uint64_t k = 0; k < cap; k++) {
+                    if (slots[k].gid_p1 == 0) continue;
+                    uint64_t q = CDPG_HASH(slots[k].gid_p1, slots[k].val) & nmask;
+                    while (ns[q].gid_p1 != 0) q = (q + 1) & nmask;
+                    ns[q] = slots[k];
+                }
+                if (s_hdr) scratch_free(s_hdr);
+                s_hdr = n_hdr; slots = ns; cap = ncap; mask = nmask;
+            }
         }
-        scratch_free(k_hdr);
-        scratch_free(v_hdr);
+        /* at its full size: the plain probe loop */
+        if (!failed && i < cnt) cdpg_probe_full(slots, mask, gids, gids16, vals, cnt_out, i, cnt);
+        if (s_hdr) scratch_free(s_hdr);
+        if (failed) atomic_store_explicit(&x->oom, true, memory_order_relaxed);
     }
 }
 
@@ -2536,6 +2681,17 @@ static ray_t* count_distinct_per_group_parallel(
      * room for skew; per-partition dedup data ~2 × (n_rows/64) × 16 B
      * which is well inside L2 even on 1 M-row inputs. */
     uint8_t p_bits = 6;
+    bool by_val = n_groups <= CDPG_FEW_GROUPS;
+    /* Per group (many groups), above 1M rows, one more bit per doubling up
+     * to 256 partitions: the dedup table of a partition (2-4 slots a pair,
+     * 16 B a slot) then stays within about 1 MB, an L2 instead of an L3
+     * working set (the 64 partitions of 5M rows took 4 MB tables and 37 ms;
+     * 256 take 10).  Per value (few groups) stays at 64: each partition
+     * also carries n_groups counters, and four times the scatter streams
+     * cost more than the smaller tables save (5M rows, 256 groups, 4
+     * workers: 10-65% slower at 256 partitions). */
+    if (!by_val)
+        while (p_bits < 8 && (n_rows >> p_bits) > (int64_t)1 << 14) p_bits++;
     uint64_t P = (uint64_t)1 << p_bits;
     uint64_t p_mask = P - 1;
 
@@ -2548,9 +2704,15 @@ static ray_t* count_distinct_per_group_parallel(
         .n_groups = n_groups,
         .p_mask = p_mask,
         .odata = (int64_t*)ray_data(out),
+        .by_val = by_val,
     };
 
     if (P > 256) return NULL;
+    ray_t* pcnt_hdr = NULL;
+    if (ctx.by_val) {
+        ctx.pcnt = (int64_t*)scratch_calloc(&pcnt_hdr, (size_t)P * (size_t)n_groups * sizeof(int64_t));
+        if (!ctx.pcnt) return NULL;
+    }
 
     /* Counters per dispatch task, sized from the geometry the pool takes
      * (its clamp included), computed once: both passes dispatch at that
@@ -2568,13 +2730,16 @@ static ray_t* count_distinct_per_group_parallel(
     ray_t* hist_hdr = NULL;
     ctx.hist = (int64_t*)scratch_calloc(&hist_hdr,
                                         (size_t)n_tasks * (size_t)P * sizeof(int64_t));
-    if (!ctx.hist) { return NULL; }
+    if (!ctx.hist) { if (pcnt_hdr) scratch_free(pcnt_hdr); return NULL; }
     ray_pool_dispatch_grain(pool, cdpg_hist_fn, &ctx, n_rows, grain);
     /* Each pass reads the one before it: the histogram sizes and places the
      * scatter, the scatter feeds the dedup.  The tasks a cancel skips leave
      * their part unwritten (a short histogram would send the scatter past
      * its partitions). */
-    if (pool_cancelled(pool)) { scratch_free(hist_hdr); return ray_error("cancel", NULL); }
+    if (pool_cancelled(pool)) {
+        scratch_free(hist_hdr); if (pcnt_hdr) scratch_free(pcnt_hdr);
+        return ray_error("cancel", NULL);
+    }
 
     /* Compute global per-partition totals + prefix offsets, then per-task
      * scatter cursors.  Layout invariant: tasks within a partition write
@@ -2588,7 +2753,7 @@ static ray_t* count_distinct_per_group_parallel(
     if (!ctx.part_off || !ctx.cursor) {
         if (off_hdr) scratch_free(off_hdr);
         if (cur_hdr) scratch_free(cur_hdr);
-        scratch_free(hist_hdr);
+        scratch_free(hist_hdr); if (pcnt_hdr) scratch_free(pcnt_hdr);
         return NULL;
     }
     /* Two-step prefix: per-partition global offset, then per-(task,
@@ -2609,14 +2774,17 @@ static ray_t* count_distinct_per_group_parallel(
     /* Pass 2: scatter (gid+1, val) pairs into partitioned out_buf. */
     ray_t* gids_hdr = NULL;
     ray_t* vals_hdr = NULL;
-    ctx.gids_out = (int64_t*)scratch_alloc(&gids_hdr,
-                                           (size_t)total * sizeof(int64_t));
+    if (ctx.by_val)
+        ctx.gids16_out = (uint16_t*)scratch_alloc(&gids_hdr, (size_t)total * sizeof(uint16_t));
+    else
+        ctx.gids_out = (int64_t*)scratch_alloc(&gids_hdr, (size_t)total * sizeof(int64_t));
     ctx.vals_out = (int64_t*)scratch_alloc(&vals_hdr,
                                            (size_t)total * sizeof(int64_t));
-    if (!ctx.gids_out || !ctx.vals_out) {
+    if (!(ctx.gids_out || ctx.gids16_out) || !ctx.vals_out) {
         if (gids_hdr) scratch_free(gids_hdr);
         if (vals_hdr) scratch_free(vals_hdr);
         scratch_free(cur_hdr); scratch_free(off_hdr); scratch_free(hist_hdr);
+        if (pcnt_hdr) scratch_free(pcnt_hdr);
         return NULL;
     }
     if (total > 0)
@@ -2630,11 +2798,15 @@ static ray_t* count_distinct_per_group_parallel(
         ray_pool_dispatch_n(pool, cdpg_dedup_fn, &ctx, (uint32_t)P);
         cancelled = pool_cancelled(pool);
     }
+    if (ctx.by_val && !cancelled && !atomic_load_explicit(&ctx.oom, memory_order_relaxed))
+        for (uint64_t p = 0; p < P; p++)
+            for (int64_t g = 0; g < n_groups; g++) ctx.odata[g] += ctx.pcnt[p * n_groups + g];
 
     scratch_free(vals_hdr); scratch_free(gids_hdr);
     scratch_free(cur_hdr);  scratch_free(off_hdr);
-    scratch_free(hist_hdr);
-    return cancelled ? ray_error("cancel", NULL) : out;
+    scratch_free(hist_hdr); if (pcnt_hdr) scratch_free(pcnt_hdr);
+    if (cancelled) return ray_error("cancel", NULL);
+    return atomic_load_explicit(&ctx.oom, memory_order_relaxed) ? ray_error("oom", NULL) : out;
 }
 
 /* Approximate per-group count(distinct) via HyperLogLog with sparse
@@ -2730,6 +2902,33 @@ __attribute__((unused)) static ray_t* count_distinct_per_group_hll(ray_t* src, c
  * are distinct pairs → load factor 0.5, no rehash needed.  Slot stores
  * gid+1 (so 0 means empty) and the int64-encoded value.  64-bit composite
  * hash mixes both halves so rare-gid collisions don't cluster. */
+/* Few groups over many rows: the kernel above, partitioned by (group,
+ * value), instead of the per-group slices (whose largest group is one
+ * serial dedup).  Only with workers to spread over, and only when its
+ * buffers fit the heap's room: 10 B a row (the values and 16-bit group
+ * ids) beside the row map both routes hold, where the slices hold 8 B a
+ * row (their index) plus a table of twice the largest group's rows. */
+bool ray_cd_few_groups_kernel_ok(int64_t n_rows, int64_t n_groups) {
+    if (n_groups <= 0 || n_groups > CDPG_FEW_GROUPS || n_rows < 200000) return false;
+    ray_pool_t* pool = ray_pool_live();
+    if (!pool || ray_pool_total_workers(pool) < 2) return false;
+    /* The partitioned kernel is three passes over the rows (count, scatter,
+     * dedup) and stops scaling near 8 workers; the slices do less total work
+     * and keep scaling with the groups.  Measured on 5M rows: with 2-3
+     * workers the slices win below ~64 groups (the kernel's fixed work is
+     * ~2x theirs); from 16 workers on they win from ~64 groups up, so the
+     * kernel keeps only the few-group and skewed shapes there. */
+    int64_t workers = ray_pool_total_workers(pool);
+    if (workers < 4 && n_groups < 64) return false;
+    if (workers >= 16 && n_groups > 32) return false;
+    int64_t wm = ray_heap_anon_watermark();
+    if (wm > 0) {
+        int64_t room = wm - ray_heap_anon_committed();
+        if ((double)n_rows * 10.0 > (double)room / 2) return false;
+    }
+    return true;
+}
+
 ray_t* ray_count_distinct_per_group(ray_t* src, const int64_t* row_gid,
                                     int64_t n_rows, int64_t n_groups) {
     if (!src || RAY_IS_ERR(src)) return ray_error("domain", "count distinct per group: invalid source column");
@@ -2778,7 +2977,7 @@ ray_t* ray_count_distinct_per_group(ray_t* src, const int64_t* row_gid,
     if (n_rows >= 200000) {
         ray_t* par = count_distinct_per_group_parallel(src, row_gid,
                                                         n_rows, n_groups, out);
-        if (par && RAY_IS_ERR(par)) ray_release(out);   /* a cancel */
+        if (par && RAY_IS_ERR(par)) ray_release(out);   /* a cancel, or a partition short of memory */
         if (par) return par;
         /* par == NULL → no pool / OOM in scratch alloc → fall through to
          * serial path with the already-allocated `out` (still zeroed). */
@@ -3140,9 +3339,17 @@ static void med_per_group_fn(void* ctx_v, uint32_t worker_id,
             c->out_data[g] = NULL_F64;
             any_null = true;
         } else {
-            c->out_data[g] = c->use_quantile
+            /* A midpoint or an interpolation of two finite values can
+             * overflow ((1e308 + 1e308) / 2): the answer is the null, as
+             * the direct call's make_f64 gives.  Checked once per group. */
+            double a = c->use_quantile
                 ? ray_quantile_dbl_inplace(slice, actual, c->q)
                 : ray_median_dbl_inplace(slice, actual);
+            if (__builtin_expect(!(__builtin_fabs(a) <= DBL_MAX), 0)) {
+                a = NULL_F64;
+                any_null = true;
+            }
+            c->out_data[g] = a;
         }
     }
     if (any_null) atomic_store_explicit(&c->any_null, true, memory_order_relaxed);
@@ -3285,9 +3492,12 @@ static bool rank_large_group(med_par_ctx_t* source, int64_t group,
         lower = ray_nth_dbl_inplace(c.input, c.n, lo);
         upper = hi == lo ? lower : ray_nth_dbl_inplace(c.input, c.n, hi);
     }
-    *answer = source->use_quantile
+    /* Overflow from finite values is the null, as in med_per_group_fn. */
+    *answer = ray_f64_fin(source->use_quantile
         ? (fraction > 0 ? lower + fraction * (upper - lower) : lower)
-        : (valid % 2 ? lower : (lower + upper) / 2.0);
+        : (valid % 2 ? lower : (lower + upper) / 2.0));
+    if (*answer != *answer)
+        atomic_store_explicit(&source->any_null, true, memory_order_relaxed);
     return true;
 }
 
@@ -4230,7 +4440,9 @@ static void topk_wide_run(void* raw, uint32_t wid, int64_t start, int64_t end) {
         if (!cell || RAY_IS_ERR(cell)) {
             if (cell) {
                 ray_t* expected = NULL;
-                if (!atomic_compare_exchange_strong(&c->error, &expected, cell)) ray_release(cell);
+                /* another task's error is the answer: this one, owned here, is
+                 * freed (ray_release leaves an error object) */
+                if (!atomic_compare_exchange_strong(&c->error, &expected, cell)) ray_error_free(cell);
             }
             atomic_store(&c->oom, true); break;
         }
@@ -4933,25 +5145,20 @@ static ray_t* reduce_result(uint16_t opcode, int8_t op_out_type, int8_t in_type,
         case OP_FIRST: return m->has_first ? (group_fp_type(in_type) ? ray_f64(m->first_f) : reduction_i64_result(m->first_i, in_type, sym_src)) : ray_typed_null(-(op_out_type ? op_out_type : in_type));
         case OP_LAST:  return m->has_first ? (group_fp_type(in_type) ? ray_f64(m->last_f) : reduction_i64_result(m->last_i, in_type, sym_src)) : ray_typed_null(-(op_out_type ? op_out_type : in_type));
         case OP_VAR: case OP_VAR_POP:
-        case OP_STDDEV: case OP_STDDEV_POP: {
-            bool insufficient = (opcode == OP_VAR || opcode == OP_STDDEV) ? m->cnt <= 1 : m->cnt <= 0;
+        case OP_STDDEV: case OP_STDDEV_POP:
+        case OP_VAR_K: case OP_VAR_D: {
             /* the standard deviation of durations is a duration, null or not */
             bool dur_dev = in_type == RAY_TIMESPAN && (opcode == OP_STDDEV || opcode == OP_STDDEV_POP);
-            if (insufficient)
+            int64_t kb = m->shift_i;
+            if (fp) memcpy(&kb, &m->shift_f, sizeof kb);
+            bool vnull;
+            double val = ray_var_final(opcode, m->cnt, m->sum_c, m->sum_sq_c, fp, kb, &vnull);
+            if (vnull)
                 return dur_dev ? ray_typed_null(-RAY_TIMESPAN) : ray_typed_null(-RAY_F64);
-            double mean, var_pop;
-            if (fp) { mean = m->sum_f / m->cnt; var_pop = m->sum_sq_f / m->cnt - mean * mean; }
-            else { mean = m->sum_c / m->cnt; var_pop = m->sum_sq_c / m->cnt - mean * mean; }
-            if (var_pop < 0) var_pop = 0;
-            double val;
-            if (opcode == OP_VAR_POP) val = var_pop;
-            else if (opcode == OP_VAR) val = var_pop * m->cnt / (m->cnt - 1);
-            else if (opcode == OP_STDDEV_POP) val = sqrt(var_pop);
-            else val = sqrt(var_pop * m->cnt / (m->cnt - 1));
             ray_t* r = ray_f64(ray_f64_fin(val));
             return dur_dev ? ray_timespan_of_f64_atom(r) : r;
         }
-        default:       return ray_error("nyi", NULL);
+        default:       return ray_error("nyi", "group: aggregate opcode %d has no final value", (int)opcode);
     }
 }
 
@@ -5345,7 +5552,7 @@ ray_t* ray_reduce_src(ray_col_src_t* src, uint16_t opcode, int8_t out_type) {
     switch (opcode) {
     case OP_SUM: case OP_PROD: case OP_ALL: case OP_ANY: case OP_MIN: case OP_MAX:
     case OP_AVG: case OP_FIRST: case OP_LAST:
-    case OP_VAR: case OP_VAR_POP: case OP_STDDEV: case OP_STDDEV_POP: break;
+    case OP_VAR: case OP_VAR_POP: case OP_STDDEV: case OP_STDDEV_POP: case OP_VAR_K: case OP_VAR_D: break;
     default: return NULL;
     }
     /* BOOL / U8 nulls would be a bitmap the raw kernel cannot read; the
@@ -5516,6 +5723,24 @@ void ght_layout_copy(ght_layout_t* dst, const ght_layout_t* src) {
 
 static inline bool ray_key_may_be_null(const ray_t* kv);
 
+/* The value slot of an earlier variance-family agg over the same input
+ * vector as agg a, when either of them is internal (OP_VAR_K / OP_VAR_D, only
+ * the parted merge asks for them), else -1. */
+static int ght_var_alias_slot(const ght_layout_t* out, const uint16_t* agg_ops,
+                              ray_t** agg_vecs, uint32_t a) {
+    if (!agg_ops || !agg_op_is_var(agg_ops[a])) return -1;
+    for (uint32_t b = 0; b < a; b++) {
+        if (!agg_op_is_var(agg_ops[b]) || agg_vecs[b] != agg_vecs[a]) continue;
+        if (agg_ops[a] != OP_VAR_K && agg_ops[a] != OP_VAR_D &&
+            agg_ops[b] != OP_VAR_K && agg_ops[b] != OP_VAR_D) continue;
+        if (out->agg_val_slot[b] >= 0) return out->agg_val_slot[b];
+    }
+    return -1;
+}
+
+/* An agg's slot for its emit: its own, or the slot it reads (-2 - s). */
+static inline int8_t ght_emit_slot(int8_t s) { return s <= -2 ? (int8_t)(-2 - s) : s; }
+
 bool ght_compute_layout(ght_layout_t* out, uint32_t n_keys, uint32_t n_aggs,
                         ray_t** agg_vecs, ray_t** agg_vecs2,
                         uint8_t need_flags,
@@ -5622,6 +5847,12 @@ bool ght_compute_layout(ght_layout_t* out, uint32_t n_keys, uint32_t n_aggs,
             out->agg_val_slot[a] = -1;
         } else if (valueless) {
             out->agg_val_slot[a] = -1;
+        } else if (agg_vecs[a] && ght_var_alias_slot(out, agg_ops, agg_vecs, a) >= 0) {
+            /* reads an earlier variance slot's sums (the parted merge's
+             * OP_VAR_K / OP_VAR_D / OP_VAR_POP of one input): no slot of
+             * its own, so nothing accumulates twice; -2 - s names the
+             * source slot s for the emit (ght_emit_slot) */
+            out->agg_val_slot[a] = (int8_t)(-2 - ght_var_alias_slot(out, agg_ops, agg_vecs, a));
         } else if (agg_vecs[a]) {
             out->agg_val_slot[a] = (int8_t)nv;
             bool pair = agg_ops && agg_is_binary_agg(agg_ops[a]);
@@ -5669,6 +5900,21 @@ bool ght_compute_layout(ght_layout_t* out, uint32_t n_keys, uint32_t n_aggs,
         int8_t vslot = out->agg_val_slot[a];
         if (agg_ops && (agg_ops[a] == OP_ALL || agg_ops[a] == OP_ANY))
             af2 |= GHT_AF2_TRUTHY;
+        if (agg_ops && vslot >= 0 && agg_op_is_var(agg_ops[a])) {
+            af2 |= GHT_AF2_VAR;
+            out->need_flags |= GHT_NEED_VARK;
+        }
+        if (agg_ops && vslot >= 0 && agg_is_comoment_agg(agg_ops[a])) {
+            af2 |= GHT_AF2_COMOM;
+            if (agg_ops[a] == OP_PEARSON_CORR) af2 |= GHT_AF2_COMOM_SQ;
+            out->need_flags |= GHT_NEED_VARK;
+            /* a mixed pair keeps its integer side's int64 (#1847) */
+            if ((af & GHT_AF_F64) && agg_vecs[a] && agg_vecs2 && agg_vecs2[a]) {
+                unsigned im = ray_comom_im(agg_vecs[a]->type, agg_vecs2[a]->type);
+                if (im & RAY_COMOM_IMX) af2 |= GHT_AF2_X_I64;
+                if (im & RAY_COMOM_IMY) af2 |= GHT_AF2_Y_I64;
+            }
+        }
         if (vslot >= 0 && agg_vecs[a]) {
             ray_t* src = (agg_vecs[a]->attrs & RAY_ATTR_SLICE)
                          ? agg_vecs[a]->slice_parent : agg_vecs[a];
@@ -5767,6 +6013,7 @@ bool ght_compute_layout(ght_layout_t* out, uint32_t n_keys, uint32_t n_aggs,
     if (need_flags & GHT_NEED_SUMSQ) { out->off_sumsq = (uint16_t)off; off += block; }
     /* High words of the exact 128-bit integer sums (integer AVG). */
     if (need_flags & GHT_NEED_SUM128) { out->off_sum_hi = (uint16_t)off; off += block; }
+    if (out->need_flags & GHT_NEED_VARK) { out->off_var_k = (uint16_t)off; off += block; }
     /* Per-slot row-index bounds for FIRST/LAST.  Two int64 blocks of
      * n_agg_vals slots each, allocated only when needed. */
     if (has_first_last) {
@@ -5787,6 +6034,12 @@ bool ght_compute_layout(ght_layout_t* out, uint32_t n_keys, uint32_t n_aggs,
      * Null-free shapes leave off_nn == 0 and finalize on the group row count,
      * so their row_stride and layout are byte-identical to before. */
     if (out->any_agg_null) { out->off_nn = (uint16_t)off; off += block; }
+    /* The row accumulator: VAR / STDDEV about each slot's k get their own
+     * copies (#1666), so every other layout runs the loops as before. */
+    {
+        bool var = (out->need_flags & GHT_NEED_VARK) != 0;
+        out->accum_kind = (uint8_t)((out->any_agg_null ? 2 : 0) + (var ? 1 : 0));
+    }
     /* Refuse (not wrap) any layout past the int8 value-slot count or the
      * uint16 entry/row-stride budget.  On overflow the off_* casts above
      * stored wrapped junk, but nothing reads it — the layout is freed and
@@ -5834,6 +6087,20 @@ static bool group_ht_wire_wide(group_ht_t* ht, uint32_t nk) {
     return true;
 }
 
+#ifdef DEBUG
+/* Test seam (ray_group_test_ht_rows_fail): the nth partition-table init of
+ * a radix route's phase 2 (v2 or classic) from now, on any thread, fails
+ * as a failed rows allocation does (slots allocated, rows NULL); with
+ * cancel, it also raises the cancel.  t_ht_seam_site marks the inits it
+ * counts. */
+static _Atomic int64_t g_ht_rows_fail_for_test;
+static _Atomic bool    g_ht_rows_fail_cancel_for_test;
+static _Thread_local bool t_ht_seam_site;
+void ray_group_test_ht_rows_fail(int64_t nth, bool cancel) {
+    atomic_store(&g_ht_rows_fail_cancel_for_test, cancel);
+    atomic_store(&g_ht_rows_fail_for_test, nth);
+}
+#endif
 static bool group_ht_init_sized(group_ht_t* ht, uint32_t cap,
                                  const ght_layout_t* ly, uint32_t init_grp_cap) {
     ht->ht_cap = cap;
@@ -5853,6 +6120,13 @@ static bool group_ht_init_sized(group_ht_t* ht, uint32_t cap,
     memset(ht->slots, 0xFF, (size_t)cap * sizeof(uint32_t)); /* HT_EMPTY = all-1s */
     ht->grp_cap = init_grp_cap;
     ht->grp_count = 0;
+#ifdef DEBUG
+    if (RAY_UNLIKELY(atomic_load_explicit(&g_ht_rows_fail_for_test, memory_order_relaxed)) && t_ht_seam_site &&
+        atomic_fetch_sub_explicit(&g_ht_rows_fail_for_test, 1, memory_order_relaxed) == 1) {
+        if (g_ht_rows_fail_cancel_for_test) ray_request_interrupt();
+        return false;                      /* slots allocated, rows NULL */
+    }
+#endif
     ht->rows = (char*)scratch_alloc(&ht->_h_rows,
         (size_t)init_grp_cap * ly->row_stride);
     if (!ht->rows) return false;
@@ -6294,7 +6568,11 @@ static void group_ht_rehash(group_ht_t* ht, const int8_t* key_types) {
     if (tgt > new_cap) new_cap = tgt;
     ray_t* new_h = NULL;
     uint32_t* new_slots = (uint32_t*)scratch_alloc(&new_h, (size_t)new_cap * sizeof(uint32_t));
-    if (!new_slots) return; /* OOM: keep old HT, it still works (just slower) */
+    /* OOM: the old table stays, but it fills; marked oom, it takes no more
+     * groups (the probes check it before inserting one), so it never fills
+     * (a full table has no empty slot to end a probe: it looped forever),
+     * and the caller answers `oom` (#1811). */
+    if (!new_slots) { ht->oom = 1; return; }
     scratch_free(ht->_h_slots);
     ht->_h_slots = new_h;
     ht->slots = new_slots;
@@ -6418,6 +6696,14 @@ static inline void init_accum_from_entry(char* row, const char* entry,
                 memcpy(row + ly->off_sumsq + s * 8, &sq, 8);
             }
         }
+        if ((nf & GHT_NEED_VARK) && (aflags2[a] & GHT_AF2_VAR)) {
+            /* VAR/STDDEV about the opening value: it is k, and its own
+             * difference and square are 0 (#1666) */
+            memcpy(row + ly->off_var_k + s * 8, agg_data + s * 8, 8);
+            memset(row + ly->off_sum + s * 8, 0, 8);
+            memset(row + ly->off_sumsq + s * 8, 0, 8);
+            if (nf & GHT_NEED_SUM128) memset(row + ly->off_sum_hi + s * 8, 0, 8);
+        }
         /* PEARSON y-side: seed Σy, Σy², Σxy from the (x, y) pair packed
          * at slots (s, s+1).  x-side Σx/Σx² are seeded by the SUM/SUMSQ
          * blocks above (OP_PEARSON_CORR sets both need-flags).  Reads
@@ -6439,6 +6725,26 @@ static inline void init_accum_from_entry(char* row, const char* entry,
             memcpy(row + ly->off_sumsq_y + s * 8, &yy, 8);
             double xy = x * y;
             memcpy(row + ly->off_sumxy   + s * 8, &xy, 8);
+            if (aflags2[a] & GHT_AF2_COMOM) {
+                /* cov / scov / pearson_corr about the opening pair (#1847): it is the
+                 * pivot (an integer pair's exactly, ray_comom_pivot_i), so
+                 * the sums start at 0 */
+                double pivx, pivy, dx = 0.0, dy = 0.0;
+                /* each side's slot as it is packed: a double, or an int64's
+                 * bits (ray_comom_pivot_i) */
+                memcpy(&pivx, agg_data +  s      * 8, 8);
+                memcpy(&pivy, agg_data + (s + 1) * 8, 8);
+                memcpy(row + ly->off_var_k + s * 8, &pivx, 8);
+                memcpy(row + ly->off_var_k + (s + 1) * 8, &pivy, 8);
+                double dxy = dx * dy;
+                memcpy(row + ly->off_sum + s * 8, &dx, 8);
+                memcpy(row + ly->off_sum_y + s * 8, &dy, 8);
+                memcpy(row + ly->off_sumxy + s * 8, &dxy, 8);
+                if (aflags2[a] & GHT_AF2_COMOM_SQ) {
+                    memcpy(row + ly->off_sumsq + s * 8, &dxy, 8);    /* 0 */
+                    memcpy(row + ly->off_sumsq_y + s * 8, &dxy, 8);
+                }
+            }
         }
         /* Seed per-slot row-index bounds with the row that opened this
          * group.  Only writes the populated slots; unpopulated slot
@@ -6455,10 +6761,76 @@ static inline void init_accum_from_entry(char* row, const char* entry,
  * All row offsets are 8-byte aligned by construction. */
 /* ROW_RD/WR macros defined in exec_internal.h */
 
+/* A VAR/STDDEV value into slot s of an HT row, about the slot's k
+ * (off_var_k, #1666): off_sum takes x - k as a double for every type (an
+ * integer's difference taken exactly first, as da_var_add), off_sumsq its
+ * square. */
+static inline void ght_var_add(char* row, const ght_layout_t* ly, int8_t s, uint8_t af,
+                               const char* val) {
+    if (af & GHT_AF_F64) {
+        double v, k;
+        memcpy(&v, val, 8);
+        memcpy(&k, row + ly->off_var_k + s * 8, 8);
+        double d = v - k;
+        ROW_WR_F64(row, ly->off_sum, s) += d;
+        ROW_WR_F64(row, ly->off_sumsq, s) += d * d;
+    } else {
+        int64_t v, k;
+        memcpy(&v, val, 8);
+        memcpy(&k, row + ly->off_var_k + s * 8, 8);
+        double d = red_shift_diff(v, k);
+        ROW_WR_F64(row, ly->off_sum, s) += d;
+        ROW_WR_F64(row, ly->off_sumsq, s) += d * d;
+    }
+}
+
+/* A cov / scov / pearson_corr pair (GHT_AF2_COMOM, #1847) at slots s, s+1 of an entry into
+ * slot s of an HT row, the n-th pair of the slot: about the row's pivot in
+ * off_var_k (slots s, s+1), which the first pair seeds and each due count
+ * moves to the running mean (ray_comom_repivot_cold); an integer pair's (no
+ * GHT_AF_F64) differences in int64. */
+/* The per-side integer mode of a COMOM slot: a side is an integer when the
+ * slot packs int64s, or it packs F64 but keeps that side's int64. */
+static inline unsigned ght_comom_im(uint8_t af, uint8_t af2) {
+    if (!(af & GHT_AF_F64)) return RAY_COMOM_IMX | RAY_COMOM_IMY;
+    return ((af2 & GHT_AF2_X_I64) ? RAY_COMOM_IMX : 0u) | ((af2 & GHT_AF2_Y_I64) ? RAY_COMOM_IMY : 0u);
+}
+static inline __attribute__((always_inline)) void
+ght_comom_add_sq(char* row, const ght_layout_t* ly, int8_t s, uint8_t af, uint8_t af2,
+                 const char* agg_data, int64_t n, const bool sq) {
+    double* pivx = &ROW_WR_F64(row, ly->off_var_k, s);
+    double* pivy = &ROW_WR_F64(row, ly->off_var_k, s + 1);
+    double dx, dy, cx, cy;   /* the pair: a double, or an int64's bits per side */
+    unsigned im = ght_comom_im(af, af2);
+    memcpy(&cx, agg_data + s * 8, 8);
+    memcpy(&cy, agg_data + (s + 1) * 8, 8);
+    if (n == 1) { *pivx = cx; *pivy = cy; }
+    dx = (im & RAY_COMOM_IMX) ? ray_comom_d_i(ray_comom_pivot_iv(cx), *pivx) : cx - *pivx;
+    dy = (im & RAY_COMOM_IMY) ? ray_comom_d_i(ray_comom_pivot_iv(cy), *pivy) : cy - *pivy;
+    double* sx = &ROW_WR_F64(row, ly->off_sum, s);
+    double* sy = &ROW_WR_F64(row, ly->off_sum_y, s);
+    double* sxy = &ROW_WR_F64(row, ly->off_sumxy, s);
+    double* sxx = sq ? &ROW_WR_F64(row, ly->off_sumsq, s) : NULL;
+    double* syy = sq ? &ROW_WR_F64(row, ly->off_sumsq_y, s) : NULL;
+    ray_comom_add(dx, dy, sx, sy, sxy, sxx, syy);
+    if (RAY_UNLIKELY(ray_comom_due(n))) {
+        if (sq) ray_comom_repivot_cold(im, (double)n, pivx, pivy, sx, sy, sxy, sxx, syy);
+        else    ray_comom_repivot_cold3(im, (double)n, pivx, pivy, sx, sy, sxy);
+    }
+}
+/* cov and scov (no squares) and pearson_corr (GHT_AF2_COMOM_SQ) each with
+ * its own copy of the row step, the squares' test out of it */
+static inline __attribute__((always_inline)) void
+ght_comom_add(char* row, const ght_layout_t* ly, int8_t s, uint8_t af, uint8_t af2,
+              const char* agg_data, int64_t n) {
+    if (af2 & GHT_AF2_COMOM_SQ) ght_comom_add_sq(row, ly, s, af, af2, agg_data, n, true);
+    else                        ght_comom_add_sq(row, ly, s, af, af2, agg_data, n, false);
+}
+
 /* Accumulate into existing group from entry's inline agg values */
-static inline void accum_from_entry(char* row, const char* entry,
-                                    const ght_layout_t* ly) {
-    if (ly->any_agg_null) { accum_from_entry_nullable(row, entry, ly); return; }
+static inline __attribute__((always_inline)) void
+accum_from_entry_body(char* row, const char* entry, const ght_layout_t* ly, const bool with_var) {
+    const uint8_t alt2 = with_var ? (GHT_AF2_TRUTHY | GHT_AF2_VAR | GHT_AF2_COMOM) : GHT_AF2_TRUTHY;
     const char* agg_data = entry + 8 + (size_t)ly->key_region;
     uint16_t na = ly->n_aggs;
     uint8_t nf = ly->need_flags;
@@ -6502,7 +6874,22 @@ static inline void accum_from_entry(char* row, const char* entry,
             if (nf & GHT_NEED_SUM) {
                 if (af & GHT_AF_FIRST) { if (take_first) memcpy(row + ly->off_sum + s * 8, val, 8); }
                 else if (af & GHT_AF_LAST) { if (take_last) memcpy(row + ly->off_sum + s * 8, val, 8); }
-                else if (aflags2[a] & GHT_AF2_TRUTHY) { ROW_WR_I64(row, ly->off_sum, s) += (v != 0.0); }
+                else if (RAY_UNLIKELY(aflags2[a] & alt2)) {
+                    if (aflags2[a] & GHT_AF2_TRUTHY) { ROW_WR_I64(row, ly->off_sum, s) += (v != 0.0); }
+                    else if (aflags2[a] & GHT_AF2_COMOM) {
+                        /* cov / scov about the row's pivot
+                         * (#1847): its own sums only; the group's count is
+                         * its pairs' (no nulls on this layout) */
+                        ght_comom_add(row, ly, s, af, aflags2[a], agg_data, *(const int64_t*)row);
+                        continue;
+                    }
+                    else {
+                        /* VAR / STDDEV about the slot's k (#1666, its first
+                         * value): its own sums only */
+                        ght_var_add(row, ly, s, af, val);
+                        continue;
+                    }
+                }
                 else if (af & GHT_AF_PROD) { ROW_WR_F64(row, ly->off_sum, s) *= v; }
                 else { ROW_WR_F64(row, ly->off_sum, s) += v; }
             }
@@ -6523,7 +6910,20 @@ static inline void accum_from_entry(char* row, const char* entry,
             if (nf & GHT_NEED_SUM) {
                 if (af & GHT_AF_FIRST) { if (take_first) memcpy(row + ly->off_sum + s * 8, val, 8); }
                 else if (af & GHT_AF_LAST) { if (take_last) memcpy(row + ly->off_sum + s * 8, val, 8); }
-                else if (aflags2[a] & GHT_AF2_TRUTHY) { ROW_WR_I64(row, ly->off_sum, s) += (v != 0); }
+                else if (RAY_UNLIKELY(aflags2[a] & alt2)) {
+                    if (aflags2[a] & GHT_AF2_TRUTHY) { ROW_WR_I64(row, ly->off_sum, s) += (v != 0); }
+                    else if (aflags2[a] & GHT_AF2_COMOM) {
+                        /* an integer pair's co-moments (#1847) */
+                        ght_comom_add(row, ly, s, af, aflags2[a], agg_data, *(const int64_t*)row);
+                        continue;
+                    }
+                    else {
+                        /* VAR / STDDEV about the slot's k (#1666, its first
+                         * value): its own sums only */
+                        ght_var_add(row, ly, s, af, val);
+                        continue;
+                    }
+                }
                 else if (af & GHT_AF_PROD) { ROW_WR_I64(row, ly->off_sum, s) = (int64_t)((uint64_t)ROW_RD_I64(row, ly->off_sum, s) * (uint64_t)v); }
                 else if (nf & GHT_NEED_SUM128) { ray_i128_add(&ROW_WR_I64(row, ly->off_sum_hi, s), (uint64_t*)&ROW_WR_I64(row, ly->off_sum, s), v); }
                 else { ROW_WR_I64(row, ly->off_sum, s) = wrap_add_i64(ROW_RD_I64(row, ly->off_sum, s), v); }
@@ -6559,6 +6959,15 @@ static inline void accum_from_entry(char* row, const char* entry,
     }
 }
 
+static void accum_from_entry_var(char* row, const char* entry, const ght_layout_t* ly) {
+    accum_from_entry_body(row, entry, ly, true);
+}
+
+/* Accumulate into existing group, the plain loop (ght_accum_fns). */
+static void accum_from_entry(char* row, const char* entry, const ght_layout_t* ly) {
+    accum_from_entry_body(row, entry, ly, false);
+}
+
 /* ── Null-aware row-layout accumulators ──────────────────────────────────
  * Reached only when the layout carries a nullable agg input.  They skip
  * null values (F64 NaN, or the per-agg NULL_I* sentinel for integer/temporal
@@ -6572,12 +6981,13 @@ static inline void accum_from_entry(char* row, const char* entry,
 static inline bool agg_entry_is_null(uint8_t af, uint8_t af2, int64_t sentinel,
                                      const char* val) {
     if (!(af2 & GHT_AF2_NULLABLE)) return false;
-    if (af & GHT_AF_F64) { double v; memcpy(&v, val, 8); return v != v; }
+    if ((af & GHT_AF_F64) && !(af2 & GHT_AF2_X_I64)) { double v; memcpy(&v, val, 8); return v != v; }
     int64_t v; memcpy(&v, val, 8); return v == sentinel;
 }
 
-static void accum_from_entry_nullable(char* row, const char* entry,
-                                      const ght_layout_t* ly) {
+static inline __attribute__((always_inline)) void
+accum_from_entry_nullable_body(char* row, const char* entry, const ght_layout_t* ly, const bool with_var) {
+    const uint8_t alt2 = with_var ? (GHT_AF2_TRUTHY | GHT_AF2_VAR | GHT_AF2_COMOM) : GHT_AF2_TRUTHY;
     const char* agg_data = entry + 8 + (size_t)ly->key_region;
     uint16_t na = ly->n_aggs;
     uint8_t nf = ly->need_flags;
@@ -6604,7 +7014,7 @@ static void accum_from_entry_nullable(char* row, const char* entry,
          * 10.0).  Entry packing canonicalizes y nulls: NaN in F64-packed
          * entries (incl. int y beside an FP x), NULL_I64 in int×int ones. */
         if ((af & GHT_AF_BINARY) && (aflags2[a] & GHT_AF2_Y_NULLABLE)) {
-            if (af & GHT_AF_F64) {
+            if ((af & GHT_AF_F64) && !(aflags2[a] & GHT_AF2_Y_I64)) {
                 double y; memcpy(&y, agg_data + (s + 1) * 8, 8);
                 if (y != y) continue;
             } else {
@@ -6626,7 +7036,22 @@ static void accum_from_entry_nullable(char* row, const char* entry,
                         memcpy(row + ly->off_sum + s * 8, val, 8);
                         ROW_WR_I64(row, ly->off_last_row, s) = entry_row;
                     }
-                } else if (aflags2[a] & GHT_AF2_TRUTHY) { ROW_WR_I64(row, ly->off_sum, s) += (v != 0.0); }
+                } else if (RAY_UNLIKELY(aflags2[a] & alt2)) {
+                    if (aflags2[a] & GHT_AF2_TRUTHY) { ROW_WR_I64(row, ly->off_sum, s) += (v != 0.0); }
+                    else if (aflags2[a] & GHT_AF2_COMOM) {
+                        /* cov / scov about the slot's pivot
+                         * (#1847), its count the non-null pairs */
+                        ght_comom_add(row, ly, s, af, aflags2[a], agg_data, nn[s]);
+                        continue;
+                    }
+                    else {
+                        /* VAR / STDDEV about the slot's k (#1666, its first
+                         * value): its own sums only */
+                        if (nn[s] == 1) memcpy(row + ly->off_var_k + s * 8, val, 8);
+                        ght_var_add(row, ly, s, af, val);
+                        continue;
+                    }
+                }
                 else if (af & GHT_AF_PROD) { ROW_WR_F64(row, ly->off_sum, s) *= v; }
                 else { ROW_WR_F64(row, ly->off_sum, s) += v; }
             }
@@ -6652,7 +7077,21 @@ static void accum_from_entry_nullable(char* row, const char* entry,
                         memcpy(row + ly->off_sum + s * 8, val, 8);
                         ROW_WR_I64(row, ly->off_last_row, s) = entry_row;
                     }
-                } else if (aflags2[a] & GHT_AF2_TRUTHY) { ROW_WR_I64(row, ly->off_sum, s) += (v != 0); }
+                } else if (RAY_UNLIKELY(aflags2[a] & alt2)) {
+                    if (aflags2[a] & GHT_AF2_TRUTHY) { ROW_WR_I64(row, ly->off_sum, s) += (v != 0); }
+                    else if (aflags2[a] & GHT_AF2_COMOM) {
+                        /* an integer pair's co-moments (#1847) */
+                        ght_comom_add(row, ly, s, af, aflags2[a], agg_data, nn[s]);
+                        continue;
+                    }
+                    else {
+                        /* VAR / STDDEV about the slot's k (#1666, its first
+                         * value): its own sums only */
+                        if (nn[s] == 1) memcpy(row + ly->off_var_k + s * 8, val, 8);
+                        ght_var_add(row, ly, s, af, val);
+                        continue;
+                    }
+                }
                 else if (af & GHT_AF_PROD) { ROW_WR_I64(row, ly->off_sum, s) = (int64_t)((uint64_t)ROW_RD_I64(row, ly->off_sum, s) * (uint64_t)v); }
                 else if (nf & GHT_NEED_SUM128) { ray_i128_add(&ROW_WR_I64(row, ly->off_sum_hi, s), (uint64_t*)&ROW_WR_I64(row, ly->off_sum, s), v); }
                 else { ROW_WR_I64(row, ly->off_sum, s) = wrap_add_i64(ROW_RD_I64(row, ly->off_sum, s), v); }
@@ -6678,6 +7117,19 @@ static void accum_from_entry_nullable(char* row, const char* entry,
         }
     }
 }
+
+static void accum_from_entry_nullable(char* row, const char* entry, const ght_layout_t* ly) {
+    accum_from_entry_nullable_body(row, entry, ly, false);
+}
+
+static void accum_from_entry_nullable_var(char* row, const char* entry, const ght_layout_t* ly) {
+    accum_from_entry_nullable_body(row, entry, ly, true);
+}
+
+/* By ght_layout_t.accum_kind */
+static void (* const ght_accum_fns[4])(char*, const char*, const ght_layout_t*) = {
+    accum_from_entry, accum_from_entry_var, accum_from_entry_nullable, accum_from_entry_nullable_var,
+};
 
 static void init_accum_from_entry_nullable(char* row, const char* entry,
                                             const ght_layout_t* ly) {
@@ -6717,7 +7169,7 @@ static void init_accum_from_entry_nullable(char* row, const char* entry,
         }
     }
     /* Fold the opening row in through the same null-aware update. */
-    accum_from_entry_nullable(row, entry, ly);
+    ght_accum_fns[ly->accum_kind](row, entry, ly);   /* the null-aware one, VAR or not */
 }
 
 /* ── Lane-wise key-region copy / compare ───────────────────────────────────
@@ -6864,7 +7316,19 @@ static inline uint32_t group_probe_entry(group_ht_t* ht,
     for (;;) {
         uint32_t sv = ht->slots[slot];
         if (sv == HT_EMPTY) {
-            /* New group */
+            /* New group.  The slot table doubles before the insert that
+             * would take it past half full, and the probe starts again in
+             * the new table: a rehash that fails then leaves it at most
+             * half full, never full (a full table has no empty slot to end
+             * a probe), and the table takes no more groups (oom). */
+            if (RAY_UNLIKELY(ht->oom)) return mask;
+            if ((ht->grp_count + 1) * 2 > ht->ht_cap) {
+                group_ht_rehash(ht, key_types);
+                if (RAY_UNLIKELY(ht->oom)) return mask;
+                mask = ht->ht_cap - 1;
+                slot = (uint32_t)(hash & mask);
+                continue;
+            }
             if (ht->grp_count >= ht->grp_cap) {
                 if (!group_ht_grow(ht)) { ht->oom = 1; return mask; }
             }
@@ -6880,10 +7344,6 @@ static inline uint32_t group_probe_entry(group_ht_t* ht,
             /* Accumulator initialization clears the row-state region. */
             memcpy(row + ly->off_group_first, &entry_row, 8);
             ht->slots[slot] = HT_PACK(salt, gid);
-            if (ht->grp_count * 2 > ht->ht_cap) {
-                group_ht_rehash(ht, key_types);
-                mask = ht->ht_cap - 1;
-            }
             return mask;
         }
         if (HT_SALT_V(sv) == salt) {
@@ -6897,7 +7357,7 @@ static inline uint32_t group_probe_entry(group_ht_t* ht,
                 if (entry_row < first)
                     memcpy(row + ly->off_group_first, &entry_row, 8);
                 if (!accum_skip)
-                    accum_from_entry(row, entry, ly);
+                    ght_accum_fns[ly->accum_kind](row, entry, ly);
                 return mask;
             }
         }
@@ -7025,9 +7485,10 @@ RAY_INLINE void ght_pack_aggs(const ght_layout_t* ly, ray_t* const* agg_vecs,
             uint8_t vi = (uint8_t)vs;
             ray_t* ac = agg_vecs ? agg_vecs[a] : NULL;
             if (!ac) continue;
+            uint8_t af2 = ly->agg_flags2[a];
             if (agg_strlen && agg_strlen[a])
                 ev[vi] = group_strlen_at(ac, row);
-            else if (af & GHT_AF_F64) {
+            else if ((af & GHT_AF_F64) && !(af2 & GHT_AF2_X_I64)) {
                 double d = group_fp_type(ac->type)
                     ? group_fp_at(ray_data(ac), ac->type, row)
                     : group_pack_i64_as_f64(ac, row);
@@ -7041,7 +7502,7 @@ RAY_INLINE void ght_pack_aggs(const ght_layout_t* ly, ray_t* const* agg_vecs,
              * canonicalizes nulls). */
             if ((af & GHT_AF_BINARY) && agg_vecs2 && agg_vecs2[a]) {
                 ray_t* ay = agg_vecs2[a];
-                if (af & GHT_AF_F64) {
+                if ((af & GHT_AF_F64) && !(af2 & GHT_AF2_Y_I64)) {
                     double d = group_fp_type(ay->type)
                         ? group_fp_at(ray_data(ay), ay->type, row)
                         : group_pack_i64_as_f64(ay, row);
@@ -7071,10 +7532,11 @@ static void ght_pack_aggs_piece(const ght_layout_t* ly, ray_t* const* agg_vecs,
         ray_t* ac = agg_vecs ? agg_vecs[a] : NULL;
         if (!ac) continue;
         const void* xd = v->agg_ptrs[a];
+        uint8_t af2 = ly->agg_flags2[a];
         if (agg_strlen && agg_strlen[a])
             ev[vi] = ac->type == RAY_STR ? (int64_t)((const ray_str_t*)xd)[r].len
                    : sym_strlen_raw(xd, r, v->agg_attrs[a], ray_sym_vec_domain(ac));
-        else if (af & GHT_AF_F64) {
+        else if ((af & GHT_AF_F64) && !(af2 & GHT_AF2_X_I64)) {
             double d = group_fp_type(ac->type)
                 ? group_fp_at(xd, ac->type, r)
                 : group_pack_i64_as_f64_at(xd, r, ac->type, v->agg_attrs[a],
@@ -7087,7 +7549,7 @@ static void ght_pack_aggs_piece(const ght_layout_t* ly, ray_t* const* agg_vecs,
         if ((af & GHT_AF_BINARY) && agg_vecs2 && agg_vecs2[a]) {
             ray_t* ay = agg_vecs2[a];
             const void* yd = v->agg_ptrs2[a];
-            if (af & GHT_AF_F64) {
+            if ((af & GHT_AF_F64) && !(af2 & GHT_AF2_Y_I64)) {
                 double d = group_fp_type(ay->type) ? group_fp_at(yd, ay->type, r)
                          : group_pack_i64_as_f64_at(yd, r, ay->type, v->agg_attrs2[a],
                                                     ray_vec_may_have_nulls(ay));
@@ -8108,7 +8570,7 @@ static void radix_phase3_fn(void* ctx, uint32_t worker_id, int64_t start, int64_
                 if (!ao->dst) continue; /* allocation failed (OOM) */
                 uint16_t op = ao->agg_op;
                 bool sf = ao->src_f64;
-                int8_t s = vslot[a];
+                int8_t s = ght_emit_slot(vslot[a]);
                 /* nn = per-slot non-null count (nullable layout) or the group
                  * row count (null-free).  Drives the AVG/VAR/STDDEV divisor
                  * and the all-null → typed-null decision, matching the DA path. */
@@ -8161,19 +8623,15 @@ static void radix_phase3_fn(void* ctx, uint32_t worker_id, int64_t start, int64_
                                    : (double)ROW_RD_I64(row, ly->off_sum, s);
                             break;
                         case OP_VAR: case OP_VAR_POP:
-                        case OP_STDDEV: case OP_STDDEV_POP: {
-                            bool insuf = (op == OP_VAR || op == OP_STDDEV) ? nn <= 1 : nn <= 0;
-                            if (insuf) { v = NULL_F64; grp_set_null(ao->vec, di); break; }
-                            double sum_val = sf ? ROW_RD_F64(row, ly->off_sum, s)
-                                                : (double)ROW_RD_I64(row, ly->off_sum, s);
-                            double sq_val = ly->off_sumsq ? ROW_RD_F64(row, ly->off_sumsq, s) : 0.0;
-                            double mean = sum_val / nn;
-                            double var_pop = sq_val / nn - mean * mean;
-                            if (var_pop < 0) var_pop = 0;
-                            if (op == OP_VAR_POP) v = var_pop;
-                            else if (op == OP_VAR) v = var_pop * nn / (nn - 1);
-                            else if (op == OP_STDDEV_POP) v = sqrt(var_pop);
-                            else v = sqrt(var_pop * nn / (nn - 1));
+                        case OP_STDDEV: case OP_STDDEV_POP:
+                        case OP_VAR_K: case OP_VAR_D: {
+                            /* about the slot's k, sums in double for every
+                             * type (ght_var_add, #1666) */
+                            bool vnull;
+                            v = ray_var_final(op, nn, ROW_RD_F64(row, ly->off_sum, s),
+                                              ly->off_sumsq ? ROW_RD_F64(row, ly->off_sumsq, s) : 0.0,
+                                              sf, ly->off_var_k ? ROW_RD_I64(row, ly->off_var_k, s) : 0, &vnull);
+                            if (vnull) { v = NULL_F64; grp_set_null(ao->vec, di); }
                             break;
                         }
                         case OP_PEARSON_CORR:
@@ -8188,7 +8646,8 @@ static void radix_phase3_fn(void* ctx, uint32_t worker_id, int64_t start, int64_
                              * NaN (canonicalize folds to null upstream). */
                             if ((op == OP_PEARSON_CORR || op == OP_SCOV) && nn < 2) { v = NULL_F64; grp_set_null(ao->vec, di); break; }
                             if ((op == OP_COV || op == OP_WAVG) && nn < 1) { v = NULL_F64; grp_set_null(ao->vec, di); break; }
-                            double sx  = sf ? ROW_RD_F64(row, ly->off_sum,    s)
+                            /* a co-moment slot sums doubles whatever its types (#1847) */
+                            double sx  = sf || agg_is_comoment_agg(op) ? ROW_RD_F64(row, ly->off_sum, s)
                                             : (double)ROW_RD_I64(row, ly->off_sum, s);
                             double sxx = ly->off_sumsq ? ROW_RD_F64(row, ly->off_sumsq, s) : 0.0;
                             double sy  = ly->off_sum_y   ? ROW_RD_F64(row, ly->off_sum_y,   s) : 0.0;
@@ -8200,15 +8659,12 @@ static void radix_phase3_fn(void* ctx, uint32_t worker_id, int64_t start, int64_
                              * count otherwise.  cnt here would overcount and
                              * skew pearson/cov whenever the group has nulls. */
                             double dn  = (double)nn;
-                            double num = dn * sxy - sx * sy;
-                            double dx  = dn * sxx - sx * sx;
-                            double dy  = dn * syy - sy * sy;
                             if (op == OP_WSUM) { v = sxy; break; }
                             if (op == OP_WAVG) { if (sx == 0.0) { v = NULL_F64; break; } v = sxy / sx; break; }
-                            if (op == OP_COV) { v = (sxy - sx * sy / dn) / dn; break; }
-                            if (op == OP_SCOV) { v = (sxy - sx * sy / dn) / (dn - 1.0); break; }
-                            if (dx <= 0.0 || dy <= 0.0) { v = NULL_F64; break; }
-                            v = num / sqrt(dx * dy);
+                            if (op == OP_COV) { v = ray_comom_cov(dn, sx, sy, sxy, dn); break; }
+                            if (op == OP_SCOV) { v = ray_comom_cov(dn, sx, sy, sxy, dn - 1.0); break; }
+                            /* about the slot's pivot (#1870); a side with no spread is NaN */
+                            v = ray_comom_pearson(dn, sx, sy, sxx, syy, sxy);
                             break;
                         }
                         default: v = 0.0; break;
@@ -8298,8 +8754,19 @@ static void radix_phase2_fn(void* ctx, uint32_t worker_id, int64_t start, int64_
         uint32_t fe_target = total < 4096 ? total : 4096;
         while (fe_cap < fe_target) fe_cap <<= 1;
         uint32_t fe_blk = total < 256 ? total : 256;
-        if (!group_ht_init_sized(&c->part_hts[p], fe_cap, &c->layout, fe_blk))
+#ifdef DEBUG
+        t_ht_seam_site = true;
+#endif
+        bool inited = group_ht_init_sized(&c->part_hts[p], fe_cap, &c->layout, fe_blk);
+#ifdef DEBUG
+        t_ht_seam_site = false;
+#endif
+        if (!inited) {
+            /* its groups would be missing from the answer: the caller
+             * answers `oom` (the same flag a failed grow sets) */
+            c->part_hts[p].oom = 1;
             continue;
+        }
         /* Wide keys need source-column resolution during probe/rehash. */
         if (c->layout.any_wide_key && c->key_data) {
             group_ht_set_key_data(&c->part_hts[p], c->key_data);
@@ -8364,6 +8831,16 @@ static inline uint32_t group_merge_row(group_ht_t* ht,
     for (;;) {
         uint32_t sv = ht->slots[slot];
         if (sv == HT_EMPTY) {
+            /* as group_probe_entry: rehash before the insert that would
+             * pass half full, then probe again */
+            if (RAY_UNLIKELY(ht->oom)) return mask;
+            if ((ht->grp_count + 1) * 2 > ht->ht_cap) {
+                group_ht_rehash(ht, key_types);
+                if (RAY_UNLIKELY(ht->oom)) return mask;
+                mask = ht->ht_cap - 1;
+                slot = (uint32_t)(h & mask);
+                continue;
+            }
             if (ht->grp_count >= ht->grp_cap) {
                 if (!group_ht_grow(ht)) { ht->oom = 1; return mask; }
             }
@@ -8372,10 +8849,6 @@ static inline uint32_t group_merge_row(group_ht_t* ht,
             /* Whole-row copy: count + keys/null_mask + aggregator state. */
             memcpy(row, src_row, ly->row_stride);
             ht->slots[slot] = HT_PACK(salt, gid);
-            if (ht->grp_count * 2 > ht->ht_cap) {
-                group_ht_rehash(ht, key_types);
-                mask = ht->ht_cap - 1;
-            }
             return mask;
         }
         if (HT_SALT_V(sv) == salt) {
@@ -8851,8 +9324,14 @@ static void radix_v2_phase2_fn(void* ctx, uint32_t worker_id,
         uint32_t merge_cap = 2;
         while (merge_cap < total_grps && merge_cap < (1u << 30)) merge_cap <<= 1;
         uint32_t merge_blk = total_grps < 256 ? total_grps : 256;
-        if (!group_ht_init_sized(&c->part_hts[p], merge_cap, &c->layout,
-                                 merge_blk)) {
+#ifdef DEBUG
+        t_ht_seam_site = true;
+#endif
+        bool inited = group_ht_init_sized(&c->part_hts[p], merge_cap, &c->layout, merge_blk);
+#ifdef DEBUG
+        t_ht_seam_site = false;
+#endif
+        if (!inited) {
             atomic_store_explicit(&c->oom, 1, memory_order_relaxed);
             return;
         }
@@ -9086,6 +9565,18 @@ typedef struct {
      * for a set seeded whole. */
     uint64_t* touched;
     int64_t   unseeded;  /* chunks not yet seeded; 0 for a set seeded whole */
+    /* VAR/STDDEV (#1666): per slot, the value this accumulator centres on
+     * (its first non-null value: an integer, or a double's bits) and the
+     * count of values taken about it.  sum and sumsq_f64 then hold the sums
+     * of (x - k) and its square.  NULL without a variance-family aggregate
+     * (DA_NEED_VARK). */
+    int64_t*  var_k;
+    int64_t*  var_n;
+    /* cov / scov (#1847): the co-moments are taken about the slot's first
+     * pair, x's in var_k (a double's bits), y's here, counted in var_n;
+     * sum, sum_y and sumxy then hold the sums about it.  NULL without such
+     * an aggregate. */
+    double*   cov_ky;
     /* Arena headers */
     ray_t* _h_sum;
     ray_t* _h_sum_hi;
@@ -9101,6 +9592,9 @@ typedef struct {
     ray_t* _h_sumsq_y;
     ray_t* _h_sumxy;
     ray_t* _h_touched;
+    ray_t* _h_var_k;
+    ray_t* _h_var_n;
+    ray_t* _h_cov_ky;
     /* A fused product overflowed while no nn_count is kept (#1349): an AVG
      * over it reruns on ht_path.  The partitioned DA path's drain tasks
      * share accums[0], so it is set with a relaxed atomic store (always
@@ -9136,6 +9630,145 @@ static inline void da_accum_free(da_accum_t* a) {
     scratch_free(a->_h_sumsq_y);
     scratch_free(a->_h_sumxy);
     scratch_free(a->_h_touched);
+    scratch_free(a->_h_var_k);
+    scratch_free(a->_h_var_n);
+    scratch_free(a->_h_cov_ky);
+}
+
+
+/* A variance-family value into slot idx, about the slot's first value
+ * (#1666).  The sum of squares of the raw values cancels once they are large
+ * next to their spread (1e8 + [0 1 2 3] repeated came out 0, or 18927.75,
+ * where the population variance is 1.25); about a value of the data both
+ * sums stay the size of the spread.  An integer's difference is taken in
+ * integer arithmetic (exact), then both sums are doubles, sum[].f for every
+ * type: an integer total of differences can pass int64 (timestamps a few
+ * years apart over a thousand rows), a double's error is relative. */
+__attribute__((noinline)) static void da_var_add(da_accum_t* acc, size_t idx, bool is_f, double fv, int64_t iv) {
+    int64_t* kn = &acc->var_n[idx];
+    if (*kn == 0) {
+        if (is_f) memcpy(&acc->var_k[idx], &fv, sizeof fv);
+        else acc->var_k[idx] = iv;
+    }
+    (*kn)++;
+    if (is_f) {
+        double k; memcpy(&k, &acc->var_k[idx], sizeof k);
+        double d = fv - k;
+        acc->sum[idx].f += d;
+        acc->sumsq_f64[idx] += d * d;
+    } else {
+        double d = red_shift_diff(iv, acc->var_k[idx]);
+        acc->sum[idx].f += d;
+        acc->sumsq_f64[idx] += d * d;
+    }
+}
+
+/* Slot si of src into slot di of dst: src's sums re-expressed about dst's
+ * value, then added (n = src's count, dk = k_src - k_dst):
+ *   sum'   = sum   + n*dk
+ *   sumsq' = sumsq + 2*dk*sum + n*dk^2
+ * src's sum and sumsq are left zero, so a merge that adds every slot's sums
+ * afterwards adds nothing more for this one. */
+static inline void da_var_merge(da_accum_t* dst, size_t di, da_accum_t* src, size_t si, bool is_f) {
+    int64_t ns = src->var_n[si];
+    if (ns == 0) return;
+    int64_t nd = dst->var_n[di];
+    if (nd == 0) {
+        dst->var_k[di] = src->var_k[si];
+        dst->var_n[di] = ns;
+        dst->sum[di] = src->sum[si];
+        dst->sumsq_f64[di] = src->sumsq_f64[si];
+    } else {
+        double dk;
+        if (is_f) {
+            double ks, kd;
+            memcpy(&ks, &src->var_k[si], sizeof ks);
+            memcpy(&kd, &dst->var_k[di], sizeof kd);
+            dk = ks - kd;
+        } else {
+            dk = red_shift_diff(src->var_k[si], dst->var_k[di]);
+        }
+        double s1 = src->sum[si].f;
+        dst->sum[di].f += s1 + (double)ns * dk;
+        dst->sumsq_f64[di] += src->sumsq_f64[si] + 2 * dk * s1 + (double)ns * dk * dk;
+        dst->var_n[di] = nd + ns;
+    }
+    src->sum[si].f = 0;
+    if (src->sum_hi) src->sum_hi[si] = 0;
+    src->sumsq_f64[si] = 0;
+}
+
+/* A cov / scov / pearson_corr slot (#1847, #1870) si of src into di of
+ * dst: src's sums re-expressed about dst's pair (ray_comom_merge), with the
+ * squares when sq, then left zero, as da_var_merge leaves them, for the
+ * merge that adds the rest. */
+static void da_comom_merge(da_accum_t* dst, size_t di, da_accum_t* src, size_t si, bool sq) {
+    int64_t ns = src->var_n[si] & RAY_COMOM_N_MASK;
+    if (ns == 0) return;
+    int64_t nd = dst->var_n[di] & RAY_COMOM_N_MASK;
+    unsigned im = RAY_COMOM_N_IMOF(src->var_n[si] | dst->var_n[di]);
+    double kxd = 0.0, kxs;
+    if (nd) memcpy(&kxd, &dst->var_k[di], sizeof kxd);
+    memcpy(&kxs, &src->var_k[si], sizeof kxs);
+    sq = sq && dst->sumsq_f64 && src->sumsq_f64;
+    ray_comom_merge(im, (double)nd, &kxd, &dst->cov_ky[di], &dst->sum[di].f, &dst->sum_y[di],
+                    &dst->sumxy[di], sq ? &dst->sumsq_f64[di] : NULL, sq ? &dst->sumsq_y[di] : NULL,
+                    (double)ns, kxs, src->cov_ky[si], src->sum[si].f, src->sum_y[si],
+                    src->sumxy[si], sq ? src->sumsq_f64[si] : 0.0, sq ? src->sumsq_y[si] : 0.0);
+    memcpy(&dst->var_k[di], &kxd, sizeof kxd);
+    dst->var_n[di] = RAY_COMOM_N_IM(im) | (nd + ns);
+    src->sum[si].f = 0;
+    src->sum_y[si] = 0;
+    src->sumxy[si] = 0;
+    if (sq) { src->sumsq_f64[si] = 0; src->sumsq_y[si] = 0; }
+}
+
+/* Every variance-family and co-moment slot of slots [lo, hi) (n_aggs per
+ * slot) of src into dst, ahead of a merge that adds the rest. */
+static void da_var_merge_slots(da_accum_t* dst, da_accum_t* src, size_t lo, size_t hi, uint32_t n_aggs,
+                               const uint16_t* ops, const int8_t* types) {
+    if (!dst->var_n || !src->var_n) return;
+    bool comom = dst->cov_ky && src->cov_ky;
+    for (size_t sl = lo; sl < hi; sl++)
+        for (uint32_t a = 0; a < n_aggs; a++) {
+            if (agg_op_is_var(ops[a]))
+                da_var_merge(dst, sl * n_aggs + a, src, sl * n_aggs + a, group_fp_type(types[a]));
+            else if (comom && agg_is_comoment_agg(ops[a]))
+                da_comom_merge(dst, sl * n_aggs + a, src, sl * n_aggs + a, ops[a] == OP_PEARSON_CORR);
+        }
+}
+
+/* emit_agg_columns' per-group arms, one value each.  The switch that picks
+ * the arm sits in the per-group loop on a value fixed for the column, and
+ * gcc 13.3 -O3 unswitches that loop on it: when one arm's case labels form
+ * three disjoint ranges (the variance ops, 59 / 73-75 / 148-149), the copy
+ * for "none of these" drops the other live arms into default, and keyless
+ * sum / avg / min / max / first / last came back 0.  Dense kinds, one
+ * label per arm, keep each unswitch test a single comparison. */
+typedef enum {
+    EMIT_SUM, EMIT_PROD, EMIT_AVG, EMIT_MIN, EMIT_MAX, EMIT_FIRST_LAST,
+    EMIT_COUNT, EMIT_ALL, EMIT_ANY, EMIT_VAR, EMIT_PAIR, EMIT_OTHER
+} emit_kind_t;
+
+static inline emit_kind_t emit_kind_of(uint16_t op) {
+    switch (op) {
+        case OP_SUM:   return EMIT_SUM;
+        case OP_PROD:  return EMIT_PROD;
+        case OP_AVG:   return EMIT_AVG;
+        case OP_MIN:   return EMIT_MIN;
+        case OP_MAX:   return EMIT_MAX;
+        case OP_FIRST: case OP_LAST: return EMIT_FIRST_LAST;
+        case OP_COUNT: return EMIT_COUNT;
+        case OP_ALL:   return EMIT_ALL;
+        case OP_ANY:   return EMIT_ANY;
+        case OP_VAR: case OP_VAR_POP:
+        case OP_STDDEV: case OP_STDDEV_POP:
+        case OP_VAR_K: case OP_VAR_D: return EMIT_VAR;
+        case OP_PEARSON_CORR:
+        case OP_COV: case OP_SCOV:
+        case OP_WSUM: case OP_WAVG: return EMIT_PAIR;
+        default:       return EMIT_OTHER;
+    }
 }
 
 /* Unified agg result emitter — used by both DA and HT paths.
@@ -9164,9 +9797,11 @@ static void emit_agg_columns(ray_t** result, ray_graph_t* g, const ray_op_ext_t*
                               const int64_t* nn_counts,
                               const double*  sum_y_f64,
                               const double*  sumsq_y_f64,
-                              const double*  sumxy_f64) {
+                              const double*  sumxy_f64,
+                              const int64_t* var_k) {
     for (uint32_t a = 0; a < n_aggs; a++) {
         uint16_t agg_op = ext->agg_ops[a];
+        emit_kind_t kind = emit_kind_of(agg_op);
         ray_t* agg_col = agg_vecs[a];
         /* agg_col == NULL means a fused input.  The accumulator family
          * follows the FUSION, not the expression's out_type: a fused
@@ -9182,6 +9817,7 @@ static void emit_agg_columns(ray_t** result, ray_graph_t* g, const ray_op_ext_t*
             case OP_AVG:
             case OP_STDDEV: case OP_STDDEV_POP:
             case OP_VAR: case OP_VAR_POP:
+            case OP_VAR_K: case OP_VAR_D:
             case OP_PEARSON_CORR:
             case OP_COV: case OP_SCOV:
             case OP_WSUM: case OP_WAVG:
@@ -9217,7 +9853,13 @@ static void emit_agg_columns(ray_t** result, ray_graph_t* g, const ray_op_ext_t*
         ray_t* new_col = out_type == RAY_LIST
             ? ray_list_new((int64_t)grp_count)
             : ray_vec_new(out_type, (int64_t)grp_count);
-        if (!new_col || RAY_IS_ERR(new_col)) continue;
+        if (!new_col || RAY_IS_ERR(new_col)) {
+            /* a column it cannot allocate is the answer's failure, never a
+             * column short: *result becomes the error (#1811) */
+            ray_release(*result);
+            *result = new_col ? new_col : ray_error("oom", NULL);
+            return;
+        }
         /* SYM MIN/MAX/FIRST/LAST: the emitted values are RAW cell ids
          * accumulated from ONE source column — the output resolves over
          * that column's dictionary (no-op while runtime-domain). */
@@ -9242,8 +9884,8 @@ static void emit_agg_columns(ray_t** result, ray_graph_t* g, const ray_op_ext_t*
             }
             if (out_type == RAY_F64 || out_type == RAY_F32) {
                 double v;
-                switch (agg_op) {
-                    case OP_SUM:
+                switch (kind) {
+                    case EMIT_SUM:
                         v = is_f64 ? sum_f64[idx]
                           : sum_hi64 ? ray_i128_to_f64(sum_hi64[idx], (uint64_t)sum_i64[idx])
                           : (double)sum_i64[idx];
@@ -9251,14 +9893,14 @@ static void emit_agg_columns(ray_t** result, ray_graph_t* g, const ray_op_ext_t*
                         if (affine && affine[a].enabled)
                             v += affine[a].bias_f64 * nn;
                         break;
-                    case OP_PROD:
+                    case EMIT_PROD:
                         /* no row at all: the empty product, as the builtin
                          * and the evaluator give it (#1577) */
                         if (counts[gi] == 0) { v = 1.0; break; }
                         if (nn == 0) { v = NULL_F64; ray_vec_set_null(new_col, gi, true); break; }
                         v = is_f64 ? sum_f64[idx] : (double)sum_i64[idx];
                         break;
-                    case OP_AVG:
+                    case EMIT_AVG:
                         if (nn == 0) { v = NULL_F64; ray_vec_set_null(new_col, gi, true); break; }
                         if (f64_bias) {
                             /* the sum of the F64 values over their count,
@@ -9280,36 +9922,25 @@ static void emit_agg_columns(ray_t** result, ray_graph_t* g, const ray_op_ext_t*
                         if (affine && affine[a].enabled)
                             v += affine[a].bias_f64;
                         break;
-                    case OP_MIN:
+                    case EMIT_MIN:
                         if (nn == 0) { v = NULL_F64; ray_vec_set_null(new_col, gi, true); break; }
                         v = is_f64 ? min_f64[idx] : (double)min_i64[idx]; break;
-                    case OP_MAX:
+                    case EMIT_MAX:
                         if (nn == 0) { v = NULL_F64; ray_vec_set_null(new_col, gi, true); break; }
                         v = is_f64 ? max_f64[idx] : (double)max_i64[idx]; break;
-                    case OP_FIRST: case OP_LAST:
+                    case EMIT_FIRST_LAST:
                         if (nn == 0) { v = NULL_F64; ray_vec_set_null(new_col, gi, true); break; }
                         v = is_f64 ? sum_f64[idx] : (double)sum_i64[idx]; break;
-                    case OP_VAR: case OP_VAR_POP:
-                    case OP_STDDEV: case OP_STDDEV_POP: {
-                        int64_t cnt = nn;
-                        bool insuf = (agg_op == OP_VAR || agg_op == OP_STDDEV) ? cnt <= 1 : cnt <= 0;
-                        if (insuf) { v = NULL_F64; ray_vec_set_null(new_col, gi, true); break; }
-                        double sum_val = is_f64 ? sum_f64[idx] : (double)sum_i64[idx];
-                        double sq_val = sumsq_f64 ? sumsq_f64[idx] : 0.0;
-                        double mean = sum_val / cnt;
-                        double var_pop = sq_val / cnt - mean * mean;
-                        if (var_pop < 0) var_pop = 0;
-                        if (agg_op == OP_VAR_POP) v = var_pop;
-                        else if (agg_op == OP_VAR) v = var_pop * cnt / (cnt - 1);
-                        else if (agg_op == OP_STDDEV_POP) v = sqrt(var_pop);
-                        else v = sqrt(var_pop * cnt / (cnt - 1));
+                    case EMIT_VAR: {
+                        /* about the slot's first value, sums in double for
+                         * every type (da_var_add, #1666) */
+                        bool vnull;
+                        v = ray_var_final(agg_op, nn, sum_f64[idx], sumsq_f64 ? sumsq_f64[idx] : 0.0,
+                                          is_f64, var_k ? var_k[idx] : 0, &vnull);
+                        if (vnull) { v = NULL_F64; ray_vec_set_null(new_col, gi, true); }
                         break;
                     }
-                    case OP_PEARSON_CORR:
-                    case OP_COV:
-                    case OP_SCOV:
-                    case OP_WSUM:
-                    case OP_WAVG: {
+                    case EMIT_PAIR: {
                         int64_t cnt = nn;
                         if ((agg_op == OP_PEARSON_CORR || agg_op == OP_SCOV) && cnt < 2) {
                             v = NULL_F64; ray_vec_set_null(new_col, gi, true); break;
@@ -9328,15 +9959,11 @@ static void emit_agg_columns(ray_t** result, ray_graph_t* g, const ray_op_ext_t*
                             v = sxy / sx; break;
                         }
                         double dn = (double)cnt;
-                        if (agg_op == OP_COV) { v = (sxy - sx * sy / dn) / dn; break; }
-                        if (agg_op == OP_SCOV) { v = (sxy - sx * sy / dn) / (dn - 1.0); break; }
-                        double num = dn * sxy - sx * sy;
-                        double dx = dn * sxx - sx * sx;
-                        double dy = dn * syy - sy * sy;
-                        if (dx <= 0.0 || dy <= 0.0) {
-                            v = NULL_F64; ray_vec_set_null(new_col, gi, true); break;
-                        }
-                        v = num / sqrt(dx * dy);
+                        if (agg_op == OP_COV) { v = ray_comom_cov(dn, sx, sy, sxy, dn); break; }
+                        if (agg_op == OP_SCOV) { v = ray_comom_cov(dn, sx, sy, sxy, dn - 1.0); break; }
+                        /* about the slot's pivot (#1870); a side with no spread is the null */
+                        v = ray_comom_pearson(dn, sx, sy, sxx, syy, sxy);
+                        if (v != v) { v = NULL_F64; ray_vec_set_null(new_col, gi, true); }
                         break;
                     }
                     default:     v = 0.0; break;
@@ -9356,26 +9983,26 @@ static void emit_agg_columns(ray_t** result, ray_graph_t* g, const ray_op_ext_t*
                  * into a narrow (I32/I16) slot by topk_write_i64 collapses to 0
                  * and shadows the null. */
                 int64_t int_null = agg_int_null_sentinel_for(out_type);
-                switch (agg_op) {
-                    case OP_SUM:
+                switch (kind) {
+                    case EMIT_SUM:
                         v = sum_i64[idx];
                         if (affine && affine[a].enabled)
                             v = wrap_add_i64(v, wrap_mul_i64(affine[a].bias_i64, nn));
                         break;
-                    case OP_PROD:
+                    case EMIT_PROD:
                         if (counts[gi] == 0) { v = 1; break; }   /* the empty product (#1577) */
                         if (nn == 0) { v = int_null; ray_vec_set_null(new_col, gi, true); break; }
                         v = sum_i64[idx]; break;
-                    case OP_COUNT: v = counts[gi]; break;
-                    case OP_ALL:   v = (sum_i64[idx] == nn) ? 1 : 0; break;
-                    case OP_ANY:   v = (sum_i64[idx] > 0) ? 1 : 0; break;
-                    case OP_MIN:
+                    case EMIT_COUNT: v = counts[gi]; break;
+                    case EMIT_ALL:   v = (sum_i64[idx] == nn) ? 1 : 0; break;
+                    case EMIT_ANY:   v = (sum_i64[idx] > 0) ? 1 : 0; break;
+                    case EMIT_MIN:
                         if (nn == 0) { v = int_null; ray_vec_set_null(new_col, gi, true); break; }
                         v = min_i64[idx]; break;
-                    case OP_MAX:
+                    case EMIT_MAX:
                         if (nn == 0) { v = int_null; ray_vec_set_null(new_col, gi, true); break; }
                         v = max_i64[idx]; break;
-                    case OP_FIRST: case OP_LAST:
+                    case EMIT_FIRST_LAST:
                         if (nn == 0) { v = int_null; ray_vec_set_null(new_col, gi, true); break; }
                         v = sum_i64[idx]; break;
                     default:       v = 0; break;
@@ -9423,6 +10050,8 @@ static void emit_agg_columns(ray_t** result, ray_graph_t* g, const ray_op_ext_t*
                 case OP_STDDEV_POP: nsfx = "_stddev_pop"; nslen = 11; break;
                 case OP_VAR:        nsfx = "_var";        nslen = 4; break;
                 case OP_VAR_POP:    nsfx = "_var_pop";    nslen = 8; break;
+                case OP_VAR_K:      nsfx = "_var_k";      nslen = 6; break;
+                case OP_VAR_D:      nsfx = "_var_d";      nslen = 6; break;
                 case OP_MEDIAN:     nsfx = "_median";     nslen = 7; break;
                 case OP_QUANTILE:   nsfx = "_quantile";   nslen = 9; break;
                 case OP_MODE:       nsfx = "_mode";       nslen = 5; break;
@@ -9452,6 +10081,7 @@ static void emit_agg_columns(ray_t** result, ray_graph_t* g, const ray_op_ext_t*
 #define DA_NEED_COUNT 0x08  /* count array */
 #define DA_NEED_SUMSQ 0x10  /* sumsq_f64 array (for STDDEV/VAR) */
 #define DA_NEED_PAIR  0x20  /* sum_y/sumsq_y/sumxy co-moments (PEARSON/COV/WAVG) */
+#define DA_NEED_VARK  0x40  /* var_k/var_n: VAR/STDDEV about a value (#1666) */
 
 typedef struct {
     da_accum_t*    accums;
@@ -9572,6 +10202,15 @@ ray_group_emit_filter_t ray_group_emit_filter_get(void) {
 
 void ray_group_emit_filter_set(ray_group_emit_filter_t filter) {
     tl_group_emit_filter = filter;
+}
+static _Thread_local int32_t tl_group_first_seen = -1;
+int32_t ray_group_first_seen_set(int32_t depth) {
+    int32_t prev = tl_group_first_seen;
+    tl_group_first_seen = depth;
+    return prev;
+}
+bool ray_group_first_seen_active(void) {
+    return tl_group_first_seen >= 0 && (!__VM || __VM->eval_depth == tl_group_first_seen);
 }
 ray_group_emit_filter_t ray_group_emit_filter_active(void) {
     ray_group_emit_filter_t f = ray_group_emit_filter_get();
@@ -10108,7 +10747,7 @@ static bool group_materialize_prod_slots(agg_prod_t* prod, ray_t** agg_vecs,
     for (uint32_t a = 0; a < n_aggs; a++) {
         if (!prod[a].enabled) continue;
         ray_t* v = ray_vec_new(RAY_F64, nrows > 0 ? nrows : 1);
-        if (!v || RAY_IS_ERR(v)) return false;
+        if (!v || RAY_IS_ERR(v)) { ray_error_free(v); return false; }
         v->len = nrows;
         prod_fill_ctx_t fc = { .prod = &prod[a], .dst = (double*)ray_data(v), .vec = v };
         ray_pool_t* pool = ray_pool_get();
@@ -10154,12 +10793,6 @@ struct scalar_ctx_s {
      * silently alias past that many aggregates. */
     const bool*    agg_int_null_has;
     int64_t*       agg_int_null_sentinel;
-    /* Per agg: the value an integer VAR/STDDEV input is centered on (0: none).
-     * Variance is shift-invariant, and squares of the raw values lose it to
-     * cancellation once they exceed 2^53 (a constant column of hours of
-     * nanoseconds would not come out as 0).  One value for the whole scan, so
-     * the chunk and worker accumulators merge by plain addition. */
-    const int64_t* var_shift;
     /* Range reads (R-WALK).  A plain context (staged false) reads whole
      * columns: row_base 0, srcs/plain/piece_attrs/fail unused.  A staged
      * one (some input is generation 2) runs each task through
@@ -10181,7 +10814,7 @@ struct scalar_ctx_s {
      * an offset of 0 marks an array the query does not use. */
     int64_t*       acc_base;
     size_t         acc_words;
-    size_t         off_sum, off_sum_hi, off_min, off_max, off_sumsq, off_nn;
+    size_t         off_sum, off_sum_hi, off_min, off_max, off_sumsq, off_nn, off_var_k, off_var_n;
     int64_t        n_scan;
     int64_t        chunk_rows;
     scalar_range_fn_t range_fn;
@@ -10201,6 +10834,8 @@ static void scalar_chunk_acc(const scalar_ctx_t* c, int64_t k, da_accum_t* acc) 
     if (c->off_max)    acc->max_val   = (da_val_t*)(void*)(blk + c->off_max);
     if (c->off_sumsq)  acc->sumsq_f64 = (double*)(void*)(blk + c->off_sumsq);
     if (c->off_nn)     acc->nn_count  = blk + c->off_nn;
+    if (c->off_var_k)  acc->var_k     = blk + c->off_var_k;
+    if (c->off_var_n)  acc->var_n     = blk + c->off_var_n;
 }
 
 /* SYM attrs (width) of input a in this context: the piece's when staged. */
@@ -10555,7 +11190,7 @@ static bool scalar_stageable(int8_t t, uint16_t op) {
     switch (op) {
     case OP_SUM: case OP_AVG: case OP_MIN: case OP_MAX:
     case OP_FIRST: case OP_LAST: case OP_PROD: case OP_ALL: case OP_ANY:
-    case OP_VAR: case OP_VAR_POP: case OP_STDDEV: case OP_STDDEV_POP:
+    case OP_VAR: case OP_VAR_POP: case OP_STDDEV: case OP_STDDEV_POP: case OP_VAR_K: case OP_VAR_D:
         return !agg_needs_row_gather(t, op);
     default:
         return false;
@@ -10717,25 +11352,23 @@ static inline void scalar_accum_agg(scalar_ctx_t* c, da_accum_t* acc, int64_t r,
                 acc->sum[a].i += (is_f ? (fv != 0.0) : (iv != 0)) ? 1 : 0;
                 if (nn) nn[a]++;
             }
-        } else if (op == OP_SUM || op == OP_AVG || op == OP_STDDEV || op == OP_STDDEV_POP || op == OP_VAR || op == OP_VAR_POP) {
+        } else if (op == OP_SUM || op == OP_AVG || agg_op_is_var(op)) {
             if (is_f) {
                 /* NaN payload = null, skip from sum/sumsq. */
                 if (RAY_LIKELY(fv == fv)) {
-                    acc->sum[a].f += fv;
-                    if (acc->sumsq_f64) acc->sumsq_f64[a] += fv * fv;
+                    /* the variance family about the slot's first value
+                     * (da_var_add, #1666); var_n is there whenever one is */
+                    if (RAY_UNLIKELY(acc->var_n != NULL) && agg_op_is_var(op))
+                        da_var_add(acc, a, true, fv, 0);
+                    else
+                        acc->sum[a].f += fv;
                     if (nn) nn[a]++;
                 }
             } else if (RAY_LIKELY(!int_null)) {
-                /* a variance input is centered (see var_shift); every other
-                 * aggregate has shift 0 */
-                int64_t sh = c->var_shift ? c->var_shift[a] : 0;
-                if (sh) {
-                    fv = red_shift_diff(iv, sh);
-                    iv = (int64_t)((uint64_t)iv - (uint64_t)sh);
-                }
-                if (acc->sum_hi) ray_i128_add(&acc->sum_hi[a], (uint64_t*)&acc->sum[a].i, iv);
+                if (RAY_UNLIKELY(acc->var_n != NULL) && agg_op_is_var(op))
+                    da_var_add(acc, a, false, 0.0, iv);
+                else if (acc->sum_hi) ray_i128_add(&acc->sum_hi[a], (uint64_t*)&acc->sum[a].i, iv);
                 else acc->sum[a].i = wrap_add_i64(acc->sum[a].i, iv);
-                if (acc->sumsq_f64) acc->sumsq_f64[a] += fv * fv;
                 if (nn) nn[a]++;
             }
         } else if (op == OP_PROD) {
@@ -10994,6 +11627,73 @@ static bool scalar_pick_takes(const scalar_ctx_t* c, uint32_t a) {
     }
 }
 
+/* A variance-family input over the run, about the slot's first value as
+ * da_var_add takes it (#1666): a plain F64 / F32 column skipping NaN, or an
+ * integer one without a null sentinel, its differences exact in integers
+ * (both sums in double, as da_var_add).
+ * The run's sums gather in locals and land once. */
+#define SC_VAR_RUN_F(T)                                                        \
+    do {                                                                       \
+        const T* restrict x = (const T*)base + off;                            \
+        int64_t i = 0, m = 0;                                                  \
+        if (acc->var_n[a] == 0) {                                              \
+            for (; i < n; i++) { double v = (double)x[idx ? idx[i] : i]; if (v == v) break; } \
+            if (i == n) return true;                                           \
+            double v0 = (double)x[idx ? idx[i] : i];                           \
+            memcpy(&acc->var_k[a], &v0, sizeof v0);                            \
+        }                                                                      \
+        double k; memcpy(&k, &acc->var_k[a], sizeof k);                        \
+        double s1 = 0, s2 = 0;                                                 \
+        if (idx) {                                                             \
+            for (; i < n; i++) { double v = (double)x[idx[i]];                 \
+                if (v == v) { double d = v - k; s1 += d; s2 += d * d; m++; } } \
+        } else {                                                               \
+            for (; i < n; i++) { double v = (double)x[i];                      \
+                if (v == v) { double d = v - k; s1 += d; s2 += d * d; m++; } } \
+        }                                                                      \
+        acc->sum[a].f += s1; acc->sumsq_f64[a] += s2;                          \
+        acc->var_n[a] += m;                                                    \
+        if (acc->nn_count) acc->nn_count[a] += m;                              \
+    } while (0)
+#define SC_VAR_RUN_I(T, DIFF)                                                  \
+    do {                                                                       \
+        const T* restrict x = (const T*)base + off;                            \
+        if (acc->var_n[a] == 0) acc->var_k[a] = (int64_t)x[idx ? idx[0] : 0];  \
+        int64_t k = acc->var_k[a];                                             \
+        double s1 = 0, s2 = 0;                                                 \
+        if (idx) {                                                             \
+            for (int64_t i = 0; i < n; i++) { int64_t v = (int64_t)x[idx[i]];  \
+                double d = DIFF; s1 += d; s2 += d * d; }                       \
+        } else {                                                               \
+            for (int64_t i = 0; i < n; i++) { int64_t v = (int64_t)x[i];       \
+                double d = DIFF; s1 += d; s2 += d * d; }                       \
+        }                                                                      \
+        acc->sum[a].f += s1;                                                   \
+        acc->sumsq_f64[a] += s2;                                               \
+        acc->var_n[a] += n;                                                    \
+        if (acc->nn_count) acc->nn_count[a] += n;                              \
+    } while (0)
+static bool scalar_var_run(scalar_ctx_t* c, da_accum_t* acc, uint32_t a,
+                           int64_t start, int64_t n, const uint16_t* idx) {
+    const void* base = c->agg_ptrs[a];
+    size_t off = (size_t)(start - c->row_base);
+    int8_t t = c->agg_types[a];
+    if (n <= 0) return true;
+    if (t == RAY_F64) { SC_VAR_RUN_F(double); return true; }
+    if (t == RAY_F32) { SC_VAR_RUN_F(float); return true; }
+    if (c->agg_int_null_has[a]) return false;
+    switch (t) {
+    case RAY_I64: case RAY_TIMESPAN: case RAY_TIMESTAMP:
+        SC_VAR_RUN_I(int64_t, red_shift_diff(v, k)); return true;
+    case RAY_I32: case RAY_DATE: case RAY_TIME: SC_VAR_RUN_I(int32_t, (double)(v - k)); return true;
+    case RAY_I16:                               SC_VAR_RUN_I(int16_t, (double)(v - k)); return true;
+    case RAY_U8: case RAY_BOOL:                 SC_VAR_RUN_I(uint8_t, (double)(v - k)); return true;
+    default: return false;
+    }
+}
+#undef SC_VAR_RUN_F
+#undef SC_VAR_RUN_I
+
 /* Input a over the run, if one of the tight loops computes it exactly as
  * scalar_accum_agg would row by row; false leaves it to the caller. */
 static bool scalar_column_run(scalar_ctx_t* c, da_accum_t* acc, uint32_t a,
@@ -11052,6 +11752,9 @@ static bool scalar_column_run(scalar_ctx_t* c, da_accum_t* acc, uint32_t a,
             : ray_aggseq_minmax_f32(*slot, (const float*)base + off, idx, n, op == OP_MIN, nnp);
         return true;
     }
+    if (base && acc->var_n && agg_op_is_var(op) &&
+        !(c->agg_prod && c->agg_prod[a].enabled) && !(c->agg_strlen && c->agg_strlen[a]))
+        return scalar_var_run(c, acc, a, start, n, idx);
     if (!base || (c->agg_prod && c->agg_prod[a].enabled) ||
         (c->agg_strlen && c->agg_strlen[a]) || c->agg_int_null_has[a])
         return false;
@@ -11546,6 +12249,7 @@ da_chunk_seed(const da_ctx_t* c, da_accum_t* acc, uint64_t ch) {
     if (acc->sum_y)     memset(acc->sum_y + lo * na, 0, n * na * sizeof(double));
     if (acc->sumsq_y)   memset(acc->sumsq_y + lo * na, 0, n * na * sizeof(double));
     if (acc->sumxy)     memset(acc->sumxy + lo * na, 0, n * na * sizeof(double));
+    if (acc->var_n)     memset(acc->var_n + lo * na, 0, n * na * sizeof(int64_t));
     for (size_t i = lo * na; i < hi * na; i++) {
         bool fp = group_fp_type(c->agg_types[i % na]);
         if (acc->min_val) { if (fp) acc->min_val[i].f = DBL_MAX;  else acc->min_val[i].i = INT64_MAX; }
@@ -11687,18 +12391,23 @@ RAY_INLINE void da_accum_row_body(da_ctx_t* c, da_accum_t* acc, int32_t gid, int
                 acc->sum[idx].i += (is_f ? (fv != 0.0) : (iv != 0)) ? 1 : 0;
                 if (nn) nn[idx]++;
             }
-        } else if (op == OP_SUM || op == OP_AVG || op == OP_STDDEV || op == OP_STDDEV_POP || op == OP_VAR || op == OP_VAR_POP) {
+        } else if (op == OP_SUM || op == OP_AVG || agg_op_is_var(op)) {
             if (is_f) {
                 /* NaN payload = null, skip from sum/sumsq. */
                 if (RAY_LIKELY(fv == fv)) {
-                    acc->sum[idx].f += fv;
-                    if (acc->sumsq_f64) acc->sumsq_f64[idx] += fv * fv;
+                    /* the variance family about the slot's first value
+                     * (da_var_add, #1666); var_n is there whenever one is */
+                    if (RAY_UNLIKELY(acc->var_n != NULL) && agg_op_is_var(op))
+                        da_var_add(acc, idx, true, fv, 0);
+                    else
+                        acc->sum[idx].f += fv;
                     if (nn) nn[idx]++;
                 }
             } else if (RAY_LIKELY(!int_null)) {
-                if (acc->sum_hi) ray_i128_add(&acc->sum_hi[idx], (uint64_t*)&acc->sum[idx].i, iv);
+                if (RAY_UNLIKELY(acc->var_n != NULL) && agg_op_is_var(op))
+                    da_var_add(acc, idx, false, 0.0, iv);
+                else if (acc->sum_hi) ray_i128_add(&acc->sum_hi[idx], (uint64_t*)&acc->sum[idx].i, iv);
                 else acc->sum[idx].i = (int64_t)((uint64_t)acc->sum[idx].i + (uint64_t)iv);
-                if (acc->sumsq_f64) acc->sumsq_f64[idx] += fv * fv;
                 if (nn) nn[idx]++;
             }
         } else if (op == OP_PEARSON_CORR || op == OP_COV || op == OP_SCOV ||
@@ -11714,11 +12423,42 @@ RAY_INLINE void da_accum_row_body(da_ctx_t* c, da_accum_t* acc, int32_t gid, int
             double yval = y_is_f ? yv : (double)yi;
             bool y_null = y_is_f ? !(yval == yval) : false;
             if (RAY_LIKELY(!is_null && !y_null)) {
-                acc->sum[idx].f    += xv;
-                if (acc->sumsq_f64) acc->sumsq_f64[idx] += xv * xv;
-                acc->sum_y[idx]    += yval;
-                acc->sumsq_y[idx]  += yval * yval;
-                acc->sumxy[idx]    += xv * yval;
+                if (acc->cov_ky && agg_is_comoment_agg(op)) {
+                    /* about the slot's pivot (#1847, #1870): an integer side's
+                     * differences in integers, the per-side mode in var_n
+                     * (RAY_COMOM_N_IM) */
+                    unsigned im = ray_comom_im(c->agg_types[a], c->agg_types2[a]);
+                    bool fx = !(im & RAY_COMOM_IMX), fy = !(im & RAY_COMOM_IMY);
+                    double pivx;
+                    int64_t* vn = &acc->var_n[idx];
+                    if (*vn == 0) {
+                        pivx = fx ? xv : ray_comom_pivot_i(iv);
+                        acc->cov_ky[idx] = fy ? yval : ray_comom_pivot_i(yi);
+                        memcpy(&acc->var_k[idx], &pivx, sizeof pivx);
+                        *vn = RAY_COMOM_N_IM(im);
+                    }
+                    int64_t vc = (++*vn) & RAY_COMOM_N_MASK;
+                    memcpy(&pivx, &acc->var_k[idx], sizeof pivx);
+                    double pivy = acc->cov_ky[idx];
+                    double dx = fx ? xv - pivx : ray_comom_d_i(iv, pivx);
+                    double dy = fy ? yval - pivy : ray_comom_d_i(yi, pivy);
+                    bool sq = op == OP_PEARSON_CORR && acc->sumsq_f64;
+                    double* pxx = sq ? &acc->sumsq_f64[idx] : NULL;
+                    double* pyy = sq ? &acc->sumsq_y[idx] : NULL;
+                    ray_comom_add(dx, dy, &acc->sum[idx].f, &acc->sum_y[idx], &acc->sumxy[idx], pxx, pyy);
+                    if (RAY_UNLIKELY(ray_comom_due(vc))) {
+                        ray_comom_repivot_cold(im, (double)vc, &pivx, &acc->cov_ky[idx],
+                                               &acc->sum[idx].f, &acc->sum_y[idx], &acc->sumxy[idx],
+                                               pxx, pyy);
+                        memcpy(&acc->var_k[idx], &pivx, sizeof pivx);
+                    }
+                } else {
+                    acc->sum[idx].f    += xv;
+                    if (acc->sumsq_f64) acc->sumsq_f64[idx] += xv * xv;
+                    acc->sum_y[idx]    += yval;
+                    acc->sumsq_y[idx]  += yval * yval;
+                    acc->sumxy[idx]    += xv * yval;
+                }
                 if (nn) nn[idx]++;
             }
         } else if (op == OP_PROD) {
@@ -12374,6 +13114,7 @@ static void da_merge_fn(void* ctx, uint32_t wid, int64_t start, int64_t end) {
         for (int64_t s = start; s < end; s++) {
             if (!da_chunk_touched(wa, s)) { s |= DA_LZ_MASK; skipped++; continue; }   /* nothing there */
             size_t base = (size_t)s * n_aggs;
+            da_var_merge_slots(merged, wa, (size_t)s, (size_t)s + 1, n_aggs, c->agg_ops, agg_types);
             if (c->need_flags & DA_NEED_SUMSQ) {
                 for (uint32_t a = 0; a < n_aggs; a++)
                     merged->sumsq_f64[base + a] += wa->sumsq_f64[base + a];
@@ -13124,7 +13865,7 @@ static ray_t* group_eval_part_expr(ray_graph_t* g, ray_t* parted_tbl,
                                    const int64_t* src_syms, int n_src,
                                    uint32_t root, int32_t p) {
     ray_t* sub = ray_table_new(n_src > 0 ? (int64_t)n_src : 1);
-    if (!sub || RAY_IS_ERR(sub)) return NULL;
+    if (!sub || RAY_IS_ERR(sub)) { ray_error_free(sub); return NULL; }
     for (int j = 0; j < n_src; j++) {
         ray_t* seg = ray_table_parted_seg(parted_tbl, src_syms[j], p);
         if (!seg) { ray_release(sub); return NULL; }
@@ -13331,13 +14072,116 @@ static ray_t* parted_empty_flat(ray_t* parted_tbl) {
 /* --------------------------------------------------------------------------
  * exec_group_parted — dispatch per-partition or concat-fallback
  * -------------------------------------------------------------------------- */
+/* Does every key and aggregate input of the group give, on a subset of the
+ * rows, what it gives on all of them (ray_expr_subset_invariant)?  Then the
+ * group of a where:'s kept rows is the group of all rows under that where:. */
+static bool group_inputs_subset_invariant(ray_graph_t* g, const ray_op_ext_t* ext) {
+    for (uint32_t k = 0; k < ext->n_keys; k++)
+        if (!ray_expr_subset_invariant(g, ext->keys[k])) return false;
+    for (uint32_t a = 0; a < ext->n_aggs; a++) {
+        if (ext->agg_ins && ext->agg_ins[a] != RAY_OP_NONE &&
+            !ray_expr_subset_invariant(g, ext->agg_ins[a])) return false;
+        if (ext->agg_ins2 && ext->agg_ins2[a] != RAY_OP_NONE &&
+            !ray_expr_subset_invariant(g, ext->agg_ins2[a])) return false;
+    }
+    return true;
+}
+
+/* The columns a group reads: its keys' and both inputs' of every aggregate
+ * (a scan its column, an expression the columns its subtree scans), deduped,
+ * into *needed_out (scratch, freed through *hdr_out).  0 when an input
+ * cannot be characterized (every column is read then), -1 out of memory. */
+static int group_needed_cols(ray_graph_t* g, const ray_op_ext_t* ext, int64_t ncols,
+                             int64_t** needed_out, ray_t** hdr_out) {
+    *needed_out = NULL; *hdr_out = NULL;
+    uint32_t n_keys = ext->n_keys, n_aggs = ext->n_aggs;
+    /* Collect needed column sym IDs (keys + agg inputs).  A bare OP_SCAN
+     * key/agg contributes its own source column; an EXPRESSION key (e.g.
+     * `(xbar time N)`) contributes the distinct source columns its subtree
+     * scans — those MUST be carried into flat_tbl or exec_group's re-eval
+     * of the key over flat_tbl fails "by: column not found" (the former
+     * collector silently dropped expression-key sources).  A distinct
+     * source column can never exceed the table's column count, and each
+     * slot may reference several, so bound the union at
+     * n_keys+2*n_aggs+ncols (min 1; an agg has up to two inputs); the
+     * dedup keeps the live count ≤ ncols. */
+    int64_t needed_max = (int64_t)n_keys + 2 * (int64_t)n_aggs + ncols;
+    if (needed_max < 1) needed_max = 1;
+    ray_t* needed_hdr = NULL;
+    int64_t* needed = (int64_t*)scratch_alloc(&needed_hdr,
+            (size_t)needed_max * sizeof(int64_t));
+    int64_t esrc_max = ncols > 0 ? ncols : 1;
+    ray_t* c_esrc_hdr = NULL;
+    int64_t* c_esrc = (int64_t*)scratch_alloc(&c_esrc_hdr,
+            (size_t)esrc_max * sizeof(int64_t));
+    if (!needed || !c_esrc) {
+        scratch_free(needed_hdr); scratch_free(c_esrc_hdr);
+        return -1;
+    }
+    int n_needed = 0;
+    int copy_all = 0;   /* 1 = an unbounded/unknown ref forces "copy all" */
+    for (uint32_t k = 0; k < n_keys && !copy_all; k++) {
+        ray_op_ext_t* ke = find_ext(g, ext->keys[k]);
+        if (ke && ke->base.opcode == OP_SCAN) {
+            int dup = 0;
+            for (int i = 0; i < n_needed; i++)
+                if (needed[i] == ke->sym) { dup = 1; break; }
+            if (!dup) needed[n_needed++] = ke->sym;
+        } else {
+            /* Expression key — carry its source columns.  If the walk
+             * can't characterize the subtree, copy everything (safe). */
+            int ns = group_expr_src_syms(g, ext->keys[k], c_esrc, (int)esrc_max);
+            if (ns < 0) { copy_all = 1; break; }
+            for (int s = 0; s < ns; s++) {
+                int dup = 0;
+                for (int i = 0; i < n_needed; i++)
+                    if (needed[i] == c_esrc[s]) { dup = 1; break; }
+                if (!dup) needed[n_needed++] = c_esrc[s];
+            }
+        }
+    }
+    /* Both inputs of every agg: agg_ins2 carries the second operand of a
+     * binary agg (wsum/wavg/cov/scov/pearson_corr) — a column referenced
+     * only there must be carried into flat_tbl too. */
+    for (uint32_t s2 = 0; !copy_all && s2 < 2 * n_aggs; s2++) {
+        uint32_t a = s2 >> 1;
+        uint32_t in_id = (s2 & 1)
+            ? (ext->agg_ins2 ? ext->agg_ins2[a] : RAY_OP_NONE)
+            : ext->agg_ins[a];
+        if (in_id == RAY_OP_NONE) continue;
+        ray_op_ext_t* ae = find_ext(g, in_id);
+        if (ae && ae->base.opcode == OP_SCAN) {
+            int dup = 0;
+            for (int i = 0; i < n_needed; i++)
+                if (needed[i] == ae->sym) { dup = 1; break; }
+            if (!dup) needed[n_needed++] = ae->sym;
+        } else {
+            /* Expression agg input — carry its source columns; unknown
+             * subtrees copy everything (safe). */
+            int ns = group_expr_src_syms(g, in_id, c_esrc, (int)esrc_max);
+            if (ns < 0) { copy_all = 1; break; }
+            for (int s = 0; s < ns; s++) {
+                int dup = 0;
+                for (int i = 0; i < n_needed; i++)
+                    if (needed[i] == c_esrc[s]) { dup = 1; break; }
+                if (!dup) needed[n_needed++] = c_esrc[s];
+            }
+        }
+    }
+    if (copy_all) n_needed = 0;   /* 0 ⇒ downstream copies all ncols */
+    scratch_free(c_esrc_hdr);
+    *needed_out = needed;
+    *hdr_out = needed_hdr;
+    return n_needed;
+}
+
 static ray_t* exec_group_parted(ray_graph_t* g, ray_op_t* op, ray_t* parted_tbl,
                                int64_t group_limit) {
     int64_t ncols = ray_table_ncols(parted_tbl);
-    if (ncols <= 0) return ray_error("nyi", NULL);
+    if (ncols <= 0) return ray_error("nyi", "parted group: the table has no columns");
 
     ray_op_ext_t* ext = find_ext(g, op->id);
-    if (!ext) return ray_error("nyi", NULL);
+    if (!ext) return ray_error("nyi", "parted group: the plan node has no extension");
 
     uint32_t n_keys = ext->n_keys;
     uint32_t n_aggs = ext->n_aggs;
@@ -13353,7 +14197,7 @@ static ray_t* exec_group_parted(ray_graph_t* g, ray_op_t* op, ray_t* parted_tbl,
             break;
         }
     }
-    if (n_parts <= 0) return ray_error("nyi", NULL);
+    if (n_parts <= 0) return ray_error("nyi", "parted group: the table has no partitions");
     /* Every partition empty: the answer of an empty plain table of the same
      * columns (#1621) -- one row of the aggregates over no values keyless,
      * no group under by:. */
@@ -13710,81 +14554,40 @@ static ray_t* exec_group_parted(ray_graph_t* g, ray_op_t* op, ray_t* parted_tbl,
      * Used when query has AVG or expression keys/aggs.
      * Only concatenates the columns actually referenced by the GROUP BY. */
     {
-        /* Collect needed column sym IDs (keys + agg inputs).  A bare OP_SCAN
-         * key/agg contributes its own source column; an EXPRESSION key (e.g.
-         * `(xbar time N)`) contributes the distinct source columns its subtree
-         * scans — those MUST be carried into flat_tbl or exec_group's re-eval
-         * of the key over flat_tbl fails "by: column not found" (the former
-         * collector silently dropped expression-key sources).  A distinct
-         * source column can never exceed the table's column count, and each
-         * slot may reference several, so bound the union at
-         * n_keys+2*n_aggs+ncols (min 1; an agg has up to two inputs); the
-         * dedup keeps the live count ≤ ncols. */
-        int64_t needed_max = (int64_t)n_keys + 2 * (int64_t)n_aggs + ncols;
-        if (needed_max < 1) needed_max = 1;
         ray_t* needed_hdr = NULL;
-        int64_t* needed = (int64_t*)scratch_alloc(&needed_hdr,
-                (size_t)needed_max * sizeof(int64_t));
-        int64_t esrc_max = ncols > 0 ? ncols : 1;
-        ray_t* c_esrc_hdr = NULL;
-        int64_t* c_esrc = (int64_t*)scratch_alloc(&c_esrc_hdr,
-                (size_t)esrc_max * sizeof(int64_t));
-        if (!needed || !c_esrc) {
-            scratch_free(needed_hdr); scratch_free(c_esrc_hdr);
-            return ray_error("oom", NULL);
-        }
-        int n_needed = 0;
-        int copy_all = 0;   /* 1 = an unbounded/unknown ref forces "copy all" */
-        for (uint32_t k = 0; k < n_keys && !copy_all; k++) {
-            ray_op_ext_t* ke = find_ext(g, ext->keys[k]);
-            if (ke && ke->base.opcode == OP_SCAN) {
-                int dup = 0;
-                for (int i = 0; i < n_needed; i++)
-                    if (needed[i] == ke->sym) { dup = 1; break; }
-                if (!dup) needed[n_needed++] = ke->sym;
-            } else {
-                /* Expression key — carry its source columns.  If the walk
-                 * can't characterize the subtree, copy everything (safe). */
-                int ns = group_expr_src_syms(g, ext->keys[k], c_esrc, (int)esrc_max);
-                if (ns < 0) { copy_all = 1; break; }
-                for (int s = 0; s < ns; s++) {
-                    int dup = 0;
-                    for (int i = 0; i < n_needed; i++)
-                        if (needed[i] == c_esrc[s]) { dup = 1; break; }
-                    if (!dup) needed[n_needed++] = c_esrc[s];
-                }
+        int64_t* needed = NULL;
+        int n_needed = group_needed_cols(g, ext, ncols, &needed, &needed_hdr);
+        if (n_needed < 0) return ray_error("oom", NULL);
+
+        /* Under a where: (#1748), the flat table below would hold every
+         * row of the columns the group reads, and the group would evaluate
+         * its inputs at that length before the selection drops rows.  When
+         * every key and aggregate input gives on a subset of the rows what
+         * it gives on all of them (ray_expr_subset_invariant: scans,
+         * constants, pointwise operators; not an input that reads other
+         * rows, such as sums, whose rows are the whole table's under a
+         * where:), the kept rows of those columns are gathered from the
+         * segments instead (sel_compact) and grouped without the selection.
+         * A keyless group keeps the selection: an empty where: still makes
+         * its one row (#679).  Any decline keeps the flat table. */
+        if (g->selection && n_needed > 0 && n_keys > 0 && group_inputs_subset_invariant(g, ext)) {
+            ray_t* kept = sel_compact(g, parted_tbl, g->selection, needed, n_needed);
+            if (kept && !RAY_IS_ERR(kept) && kept != parted_tbl) {
+                ray_t* sel = g->selection;
+                ray_t* saved = g->table;
+                g->selection = NULL;
+                g->table = kept;
+                ray_t* result = exec_group(g, op, kept, group_limit);
+                g->table = saved;
+                g->selection = sel;
+                ray_graph_unbind_table(g, kept);   /* before its address can be reused */
+                ray_release(kept);
+                scratch_free(needed_hdr);
+                return result;
             }
+            if (kept && RAY_IS_ERR(kept)) ray_error_free(kept);
+            else if (kept) ray_release(kept);
         }
-        /* Both inputs of every agg: agg_ins2 carries the second operand of a
-         * binary agg (wsum/wavg/cov/scov/pearson_corr) — a column referenced
-         * only there must be carried into flat_tbl too. */
-        for (uint32_t s2 = 0; !copy_all && s2 < 2 * n_aggs; s2++) {
-            uint32_t a = s2 >> 1;
-            uint32_t in_id = (s2 & 1)
-                ? (ext->agg_ins2 ? ext->agg_ins2[a] : RAY_OP_NONE)
-                : ext->agg_ins[a];
-            if (in_id == RAY_OP_NONE) continue;
-            ray_op_ext_t* ae = find_ext(g, in_id);
-            if (ae && ae->base.opcode == OP_SCAN) {
-                int dup = 0;
-                for (int i = 0; i < n_needed; i++)
-                    if (needed[i] == ae->sym) { dup = 1; break; }
-                if (!dup) needed[n_needed++] = ae->sym;
-            } else {
-                /* Expression agg input — carry its source columns; unknown
-                 * subtrees copy everything (safe). */
-                int ns = group_expr_src_syms(g, in_id, c_esrc, (int)esrc_max);
-                if (ns < 0) { copy_all = 1; break; }
-                for (int s = 0; s < ns; s++) {
-                    int dup = 0;
-                    for (int i = 0; i < n_needed; i++)
-                        if (needed[i] == c_esrc[s]) { dup = 1; break; }
-                    if (!dup) needed[n_needed++] = c_esrc[s];
-                }
-            }
-        }
-        if (copy_all) n_needed = 0;   /* 0 ⇒ downstream copies all ncols */
-        scratch_free(c_esrc_hdr);
 
         /* Build flat table with only needed columns (or all if n_needed==0) */
         ray_t* flat_tbl = ray_table_new(n_needed > 0 ? (int64_t)n_needed : ncols);
@@ -13903,10 +14706,10 @@ static ray_t* dict_codes_to_str(const ray_t* codes_col, ray_t* src_col,
     if (!out || RAY_IS_ERR(out)) return out;
     for (int64_t i = 0; i < n; i++) {
         int32_t code = cd[i];
-        if (code < 0 || code >= ndist) { out = ray_str_vec_append(out, "", 0); }
+        if (code < 0 || code >= ndist) { out = ray_str_vec_append_take(out, "", 0); }
         else {
             size_t vl; const char* vp = ray_str_vec_get(src_col, focc[code], &vl);
-            out = ray_str_vec_append(out, vp ? vp : "", vp ? vl : 0);
+            out = ray_str_vec_append_take(out, vp ? vp : "", vp ? vl : 0);
         }
         if (!out || RAY_IS_ERR(out)) return out;
     }
@@ -14195,6 +14998,128 @@ static ray_t* group_const_inputs_check(ray_graph_t* g, ray_op_ext_t* ext, ray_t*
     return NULL;
 }
 
+/* Does every aggregate of the group give the same bits whatever order its
+ * rows are reduced in: a count, a distinct count, first and last (by row,
+ * kept in order), and sum, min and max of an integer or temporal input
+ * (integer arithmetic wraps the same either way)?  Not a float sum, avg,
+ * var or dev, whose rounding follows the order (a sum of 1e16, 1.0 and
+ * -1e16 keeps the 1.0 only when it is added last), nor a float min or max
+ * (0.0 and -0.0 compare equal: the first one met wins); nor a paired
+ * aggregate.  #1784: the gathered rows are reduced in one pass, where the
+ * parted route reduced each partition and merged the partials. */
+static bool group_aggs_order_free(ray_graph_t* g, const ray_op_ext_t* ext) {
+    for (uint32_t a = 0; a < ext->n_aggs; a++) {
+        if (ext->agg_ins2 && ext->agg_ins2[a] != RAY_OP_NONE) return false;
+        uint16_t op = ext->agg_ops[a];
+        if (op == OP_COUNT || op == OP_COUNT_DISTINCT || op == OP_FIRST || op == OP_LAST) continue;
+        if (op != OP_SUM && op != OP_MIN && op != OP_MAX) return false;
+        ray_op_t* in = op_node(g, ext->agg_ins[a]);
+        switch (in ? in->out_type : 0) {
+        case RAY_BOOL: case RAY_U8: case RAY_I16: case RAY_I32: case RAY_I64:
+        case RAY_DATE: case RAY_TIME: case RAY_TIMESPAN: case RAY_TIMESTAMP:
+            continue;
+        default:
+            return false;
+        }
+    }
+    return true;
+}
+
+/* A group under a where: by one key, a generation-2 STR column of a parted
+ * table (#1784): the ids of the key's kept rows only, one per kept row
+ * (ray_strdom_build_kept), beside the kept rows of the other columns the
+ * group reads (sel_compact, as exec_group_parted gathers them for #1748),
+ * and the group over that table without the selection, its groups as the
+ * domain's strings.  The parted route built the ids over every row of
+ * every segment, then gathered them.  One key only: its ids are
+ * first-occurrence over the kept rows, so every route emits its groups in
+ * the order the parted route did; several keys order by route (a
+ * per-partition merge against a composite of the ids) and keep it; so do
+ * aggregates whose bits follow the order of reduction
+ * (group_aggs_order_free).  *done false (and NULL) when this does not
+ * apply -- no selection, another key, an aggregate whose answer could
+ * change, an input that reads other rows (group_inputs_subset_invariant), a column
+ * set it cannot name, a declined gather -- and the caller groups as before. */
+static ray_t* group_strdom_kept(ray_graph_t* g, ray_op_t* op, ray_op_ext_t* ext, ray_t* tbl,
+                                int64_t group_limit, bool* done) {
+    *done = false;
+    if (!g->selection || g->grp_seg_stream || ext->n_keys != 1) return NULL;
+    ray_op_ext_t* ke = find_ext(g, ext->keys[0]);
+    if (!ke || ke->base.opcode != OP_SCAN) return NULL;
+    const int64_t sym = ke->sym;
+    ray_col_meta_t km;
+    if (!ray_table_col_meta(tbl, sym, &km) || !km.enc || !RAY_IS_PARTED(km.type) ||
+        RAY_PARTED_BASETYPE(km.type) != RAY_STR || !strdom_key_ok(g, ext, sym) ||
+        !group_inputs_subset_invariant(g, ext) || !group_aggs_order_free(g, ext)) return NULL;
+    ray_t* needed_hdr = NULL;
+    int64_t* needed = NULL;
+    int n_needed = group_needed_cols(g, ext, ray_table_ncols(tbl), &needed, &needed_hdr);
+    if (n_needed < 0) return ray_error("oom", NULL);
+    if (n_needed == 0) { scratch_free(needed_hdr); return NULL; }
+    /* the other columns' kept rows: the key's are its ids */
+    int n_keep = 0;
+    for (int i = 0; i < n_needed; i++)
+        if (needed[i] != sym) needed[n_keep++] = needed[i];
+    const int64_t pass = ray_rowsel_meta(g->selection)->total_pass;
+    ray_t* kept;
+    if (n_keep > 0) {
+        kept = sel_compact(g, tbl, g->selection, needed, n_keep);
+        scratch_free(needed_hdr);
+        if (!kept || RAY_IS_ERR(kept)) return kept ? kept : ray_error("oom", NULL);
+        if (kept == tbl || ray_table_nrows(kept) != pass) { ray_release(kept); return NULL; }
+    } else {
+        scratch_free(needed_hdr);
+        kept = ray_table_new(1);
+        if (!kept || RAY_IS_ERR(kept)) return kept ? kept : ray_error("oom", NULL);
+    }
+    *done = true;
+    ray_strdom_t* dom = NULL;
+    ray_t* ids = ray_vec_new(RAY_I64, pass > 0 ? pass : 1);
+    ray_t* err = !ids || RAY_IS_ERR(ids) ? (ids ? ids : ray_error("oom", NULL)) : NULL;
+    if (!err) {
+        ids->len = pass;
+        ray_col_src_t src;
+        err = ray_table_col_src(tbl, sym, &src);
+        if (!err && !src.obj) err = ray_error("domain", "group: key column not found");
+        else if (!err) {
+            err = ray_strdom_build_kept(&src, g->selection, (int64_t*)ray_data(ids), &dom);
+            ray_col_src_release(&src);
+        }
+    }
+    /* no cardinality hint (ray_grp_card_add): the parted route grouped the
+     * gathered ids without one */
+    if (!err) {
+        kept = ray_table_add_col(kept, sym, ids);
+        if (!kept || RAY_IS_ERR(kept)) { err = kept ? kept : ray_error("oom", NULL); kept = NULL; }
+    }
+    if (ids && !RAY_IS_ERR(ids)) ray_release(ids);
+    ray_t* result = err;
+    if (!err) {
+        ray_t* sel = g->selection;
+        ray_t* saved = g->table;
+        g->selection = NULL;
+        g->table = kept;
+        result = exec_group_run(g, op, kept, group_limit);
+        g->table = saved;
+        g->selection = sel;
+        ray_graph_unbind_table(g, kept);   /* before its address can be reused */
+    }
+    if (kept) ray_release(kept);
+    if (result && !RAY_IS_ERR(result)) {
+        ray_t* ids_col = result->type == RAY_TABLE ? ray_table_col_idx(result, 0) : NULL;
+        ray_t* str_col = NULL;
+        ray_t* eerr = !ids_col ? ray_error("nyi", "group: a swapped STR key without a table result")
+                    : RAY_IS_ERR(ids_col) ? ids_col : strdom_key_emit(dom, ids_col, &str_col);
+        if (eerr) { ray_release(result); result = eerr; }
+        else {
+            ray_err_t se = ray_table_set_col_idx(result, 0, str_col); ray_release(str_col);
+            if (se != RAY_OK) { ray_release(result); result = ray_error("oom", NULL); }   /* the column not replaced is the failure (#1864) */
+        }
+    }
+    ray_strdom_free(dom);
+    return result;
+}
+
 /* Kept out of line: inlined into exec_group, GCC cannot see that the saved
  * group-key hint is only restored when it was saved. */
 __attribute__((noinline)) static ray_t* exec_group_core(ray_graph_t* g, ray_op_t* op, ray_t* tbl, int64_t group_limit) {
@@ -14234,6 +15159,11 @@ __attribute__((noinline)) static ray_t* exec_group_core(ray_graph_t* g, ray_op_t
     if (ext && (result = group_const_inputs_check(g, ext, tbl))) goto grp_done;
     if (!ext || ext->n_keys == 0) {
         result = exec_group_run(g, op, tbl, group_limit); goto grp_done;
+    }
+    {
+        bool kept_done = false;
+        result = group_strdom_kept(g, op, ext, tbl, group_limit, &kept_done);
+        if (kept_done || result) goto grp_done;
     }
 
     uint32_t nk = ext->n_keys;
@@ -14324,7 +15254,7 @@ __attribute__((noinline)) static ray_t* exec_group_core(ray_graph_t* g, ray_op_t
     /* Substitute each dict'd STR key column with its int32 code vector. */
     int64_t ncols = ray_table_ncols(tbl);
     ray_t* sub = ray_table_new(ncols);
-    if (!sub || RAY_IS_ERR(sub)) { result = exec_group_run(g, op, tbl, group_limit); goto grp_done; }
+    if (!sub || RAY_IS_ERR(sub)) { ray_error_free(sub); result = exec_group_run(g, op, tbl, group_limit); goto grp_done; }
     for (int64_t c = 0; c < ncols; c++) {
         int64_t name = ray_table_col_name(tbl, c);
         ray_t* use = ray_table_slot_idx(tbl, c);     /* pass encoded slots on undecoded */
@@ -14346,7 +15276,7 @@ __attribute__((noinline)) static ray_t* exec_group_core(ray_graph_t* g, ray_op_t
                 break;
             }
         sub = ray_table_add_col(sub, name, use);
-        if (!sub || RAY_IS_ERR(sub)) { result = exec_group_run(g, op, tbl, group_limit); goto grp_done; }
+        if (!sub || RAY_IS_ERR(sub)) { ray_error_free(sub); result = exec_group_run(g, op, tbl, group_limit); goto grp_done; }
     }
 
     result = exec_group_run(g, op, sub, group_limit);
@@ -14388,8 +15318,9 @@ __attribute__((noinline)) static ray_t* exec_group_core(ray_graph_t* g, ray_op_t
                     result = str_col ? str_col : ray_error("oom", NULL);
                     break;
                 }
-                ray_table_set_col_idx(result, k, str_col);
+                ray_err_t se = ray_table_set_col_idx(result, k, str_col);
                 ray_release(str_col);
+                if (se != RAY_OK) { ray_release(result); result = ray_error("oom", NULL); break; }   /* the column not replaced is the failure (#1864) */
                 continue;
             }
             if (sd >= 0) {
@@ -14402,8 +15333,9 @@ __attribute__((noinline)) static ray_t* exec_group_core(ray_graph_t* g, ray_op_t
                 ray_t* str_col = NULL;
                 ray_t* eerr = strdom_key_emit(sdom[sd], ids_col, &str_col);
                 if (eerr) { ray_release(result); result = eerr; break; }
-                ray_table_set_col_idx(result, k, str_col);
+                ray_err_t se = ray_table_set_col_idx(result, k, str_col);
                 ray_release(str_col);
+                if (se != RAY_OK) { ray_release(result); result = ray_error("oom", NULL); break; }   /* the column not replaced is the failure (#1864) */
                 continue;
             }
             if (!key_col[k]) continue;
@@ -14425,9 +15357,10 @@ __attribute__((noinline)) static ray_t* exec_group_core(ray_graph_t* g, ray_op_t
                 ray_t* str_col = dict_codes_to_str(
                     codes_col, key_col[k], ray_index_payload(key_col[k]->index));
                 if (str_col && !RAY_IS_ERR(str_col)) {
-                    ray_table_set_col_idx(result, k, str_col);
+                    ray_err_t se = ray_table_set_col_idx(result, k, str_col);
                     ray_release(str_col);
-                } else if (str_col) ray_release(str_col);
+                    if (se != RAY_OK) { ray_release(result); result = ray_error("oom", NULL); break; }   /* the column not replaced is the failure (#1864) */
+                } else ray_error_free(str_col);   /* owned; ray_release leaves an error */
             }
         }
     }
@@ -14473,15 +15406,85 @@ static ray_t* group_retag_duration_means(ray_graph_t* g, uint32_t gid, ray_t* re
             ray_release(result);
             return ts ? ts : ray_error("oom", NULL);
         }
-        ray_table_set_col_idx(result, ci, ts);
+        ray_err_t se = ray_table_set_col_idx(result, ci, ts);
         ray_release(ts);
+        if (se != RAY_OK) { ray_release(result); return ray_error("oom", NULL); }   /* the column not replaced is the failure (#1864) */
     }
     return result;
 }
 
+/* A deferred where: (g->firstn_where, #1695) reaches the group's first-N
+ * route only through v2 over a flat table with plain integer, temporal or
+ * SYM keys: every other shape declines here, before any route reads rows. */
+static bool group_firstn_where_ok(ray_graph_t* g, ray_op_t* op, ray_t* tbl, int64_t group_limit) {
+    if (!tbl || RAY_IS_ERR(tbl) || tbl->type != RAY_TABLE || tbl != g->table || g->selection ||
+        g->sg_col || g->grp_seg_stream || group_limit <= 0 || group_limit > AGG_FIRSTN_MAX ||
+        !ray_agg_engine_v2 || g_group_test_route != 0 || ray_group_emit_filter_active().enabled)
+        return false;
+    int64_t nc = ray_table_ncols(tbl);
+    for (int64_t c = 0; c < nc; c++) {
+        ray_col_meta_t cm;
+        if (!ray_table_col_meta_idx(tbl, c, &cm) || RAY_IS_PARTED(cm.type) || cm.type == RAY_MAPCOMMON)
+            return false;
+    }
+    ray_op_ext_t* ext = find_ext(g, op->id);
+    if (!ext || ext->n_keys == 0) return false;
+    for (uint32_t k = 0; k < ext->n_keys; k++) {
+        ray_op_ext_t* ke = find_ext(g, ext->keys[k]);
+        ray_col_meta_t km;
+        if (!ke || ke->base.opcode != OP_SCAN || !ray_table_col_meta(tbl, ke->sym, &km)) return false;
+        switch (km.type) {
+            case RAY_I64: case RAY_I32: case RAY_I16: case RAY_U8: case RAY_SYM:
+            case RAY_DATE: case RAY_TIME: case RAY_TIMESTAMP: case RAY_TIMESPAN: break;
+            default: return false;
+        }
+    }
+    return agg_v2_admission(g, op, tbl) == AGG_V2_ADMITTED;
+}
+
+#ifdef DEBUG
+/* Test seam (ray_group_alloc_fail_for_test): the nth allocation of the
+ * calling thread's own code (not the pool tasks it runs) while the
+ * outermost group runs fails. */
+/* ray_group_test_radix_bufs_fail: the radix route's buffer table fails to
+ * allocate, as a failed calloc does, so the route takes its sequential
+ * fallback. */
+static _Atomic bool g_radix_bufs_fail_for_test;
+static _Atomic int64_t g_radix_bufs_forced;
+void ray_group_test_radix_bufs_fail(bool on) { atomic_store(&g_radix_bufs_fail_for_test, on); }
+int64_t ray_group_test_radix_bufs_forced(void) { return atomic_load(&g_radix_bufs_forced); }
+static _Thread_local int64_t g_group_fail_nth;
+static _Thread_local bool    g_group_fail_fired;
+static _Thread_local int64_t g_group_fail_left;
+static _Thread_local int     g_group_fail_depth;
+void ray_group_alloc_fail_for_test(int64_t nth) { g_group_fail_nth = nth; g_group_fail_fired = false; }
+bool ray_group_alloc_fail_fired_for_test(void) { return g_group_fail_fired; }
+/* The allocations the last armed group made on this thread, when its
+ * failure did not fire (armed past them). */
+int64_t ray_group_alloc_count_for_test(void) { return g_group_fail_nth - g_group_fail_left; }
+#endif
+
 ray_t* exec_group(ray_graph_t* g, ray_op_t* op, ray_t* tbl, int64_t group_limit) {
     uint32_t gid = op->id;
-    return group_retag_duration_means(g, gid, exec_group_core(g, op, tbl, group_limit));
+    if (g->firstn_where && !group_firstn_where_ok(g, op, tbl, group_limit)) {
+        g->firstn_declined = true;
+        return NULL;
+    }
+#ifdef DEBUG
+    bool arm = g_group_fail_nth && g_group_fail_depth++ == 0;
+    if (arm) { ray_alloc_fail_skip_tasks_for_test(true); ray_alloc_fail_set_for_test(g_group_fail_nth, 1); }
+#endif
+    ray_t* r = group_retag_duration_means(g, gid, exec_group_core(g, op, tbl, group_limit));
+#ifdef DEBUG
+    if (g_group_fail_nth) g_group_fail_depth--;
+    if (arm) {
+        g_group_fail_left = ray_alloc_fail_armed_for_test();
+        g_group_fail_fired = g_group_fail_left == 0;
+        ray_alloc_fail_set_for_test(0, 0);
+        ray_alloc_fail_skip_tasks_for_test(false);
+    }
+#endif
+    return r;
 }
 
 /* ============================================================================
@@ -14525,6 +15528,9 @@ typedef struct {
     double*           partial_sum_y;
     double*           partial_sumsq_y;
     double*           partial_sumxy;
+    /* cov / scov (#1847): each task's pivot pair,
+     * [n_tasks * n_aggs * 2] (NULL without a pair aggregate) */
+    double*           partial_k;
     /* Shared-stream fusion: pair_sum[a] = sibling SUM agg slot whose bare
      * scan is prod[a]'s int side (-1 = none); fused_by[b] = the prod slot
      * that computes SUM b (-1 = b runs its own loop). */
@@ -14645,6 +15651,86 @@ static inline void sg_pair_accum(ray_t* x, ray_t* y, uint16_t op,
     *sx = ax; *sy = ay; *sxx = axx; *syy = ayy; *sxy = axy;
 }
 
+
+/* A task's cov / scov sums (#1847) of differences about its pivot, its
+ * first row's pair, moved to the running mean at each due count as every
+ * accumulator moves it (ray_comom_repivot_local); an integer pair's differences
+ * exact in int64.  The rows run in segments between the due counts, the
+ * pivot held in locals.  The slice path admits no null. */
+static void sg_comom_accum(ray_t* x, ray_t* y, const int64_t* rows, int64_t n, bool contig,
+                           int64_t r0, double* kxo, double* kyo, double* sx, double* sy,
+                           double* sxy, double* sxx, double* syy) {
+    unsigned im = ray_comom_im(x->type, y->type);
+    bool imx = (im & RAY_COMOM_IMX) != 0, imy = (im & RAY_COMOM_IMY) != 0;
+    bool f64 = x->type == RAY_F64 && y->type == RAY_F64;
+    const void* xd = ray_data(x);
+    const void* yd = ray_data(y);
+    double ax = 0.0, ay = 0.0, axy = 0.0, axx = 0.0, ayy = 0.0, pivx = 0.0, pivy = 0.0;
+    bool sq = sxx != NULL;
+    if (n > 0) {
+        int64_t rk = contig ? r0 : rows[0];
+        pivx = imx ? ray_comom_pivot_i(read_col_i64(xd, rk, x->type, x->attrs)) : sg_num_at(x, rk);
+        pivy = imy ? ray_comom_pivot_i(read_col_i64(yd, rk, y->type, y->attrs)) : sg_num_at(y, rk);
+    }
+    #define SG_COMOM_SEG1(ROW, SQ) do {                                              \
+        for (int64_t j_ = j; j_ < e; j_++) {                                         \
+            int64_t r = contig ? r0 + j_ : rows[j_];                                 \
+            double dx, dy;                                                           \
+            ROW;                                                                     \
+            ax += dx; ay += dy; axy += dx * dy;                                      \
+            if (SQ) { axx += dx * dx; ayy += dy * dy; }                              \
+        }                                                                            \
+    } while (0)
+    #define SG_COMOM_SEG(ROW) do {                                                   \
+        if (sq) SG_COMOM_SEG1(ROW, 1); else SG_COMOM_SEG1(ROW, 0);                   \
+    } while (0)
+    for (int64_t j = 0; j < n; ) {
+        int64_t due = j ? 2 * j : RAY_COMOM_DUE0, e = due < n ? due : n;
+        if (f64) {
+            const double* xf = (const double*)xd;
+            const double* yf = (const double*)yd;
+            SG_COMOM_SEG((dx = xf[r] - pivx, dy = yf[r] - pivy));
+        } else if (x->type == RAY_F64 && y->type == RAY_I32 && !im) {
+            const double* xf = (const double*)xd;
+            const int32_t* yi = (const int32_t*)yd;
+            SG_COMOM_SEG((dx = xf[r] - pivx, dy = (double)yi[r] - pivy));
+        } else if (im) {
+            SG_COMOM_SEG((dx = imx ? ray_comom_d_i(read_col_i64(xd, r, x->type, x->attrs), pivx)
+                               : sg_num_at(x, r) - pivx,
+                          dy = imy ? ray_comom_d_i(read_col_i64(yd, r, y->type, y->attrs), pivy)
+                               : sg_num_at(y, r) - pivy));
+        } else {
+            SG_COMOM_SEG((dx = sg_num_at(x, r) - pivx, dy = sg_num_at(y, r) - pivy));
+        }
+        j = e;
+        if (j == due)
+            ray_comom_repivot_local(im, (double)j, &pivx, &pivy, &ax, &ay, &axy,
+                                   sq ? &axx : NULL, sq ? &ayy : NULL);
+    }
+    #undef SG_COMOM_SEG
+    #undef SG_COMOM_SEG1
+    *kxo = pivx; *kyo = pivy;
+    *sx = ax; *sy = ay; *sxy = axy;
+    if (sq) { *sxx = axx; *syy = ayy; }
+}
+
+/* The value a slice's VAR/STDDEV sums are taken about (#1666): its first
+ * row's value for an integer input (the slice path admits no integer null),
+ * else its first non-NaN value; an int64, or a double's bits.  Every task of
+ * the slice centres on it, so the task-order fold is a plain addition. */
+static int64_t sg_slice_var_k(const ray_idx_slice_t* sl, ray_t* vec) {
+    bool fp = group_fp_type(vec->type);
+    for (int64_t j = 0; j < sl->n; j++) {
+        int64_t rj = !sl->rows.p ? sl->first + j
+                   : sl->rows.narrow ? (int64_t)((const uint32_t*)sl->rows.p)[j]
+                                     : ((const int64_t*)sl->rows.p)[j];
+        if (!fp) return read_col_i64(ray_data(vec), rj, vec->type, vec->attrs);
+        double k = group_fp_at(ray_data(vec), vec->type, rj);
+        if (k == k || j + 1 == sl->n) { int64_t b; memcpy(&b, &k, sizeof b); return b; }
+    }
+    return 0;
+}
+
 static void sg_accum_fn(void* raw, uint32_t wid, int64_t tstart, int64_t tend) {
     sg_ctx_t* c = (sg_ctx_t*)raw;
     for (int64_t ti = tstart; ti < tend; ti++) {
@@ -14670,8 +15756,15 @@ static void sg_accum_fn(void* raw, uint32_t wid, int64_t tstart, int64_t tend) {
             uint16_t op = c->agg_ops[a];
             if (agg_is_binary_agg(op)) {
                 double sx = 0.0, sy = 0.0, sxx = 0.0, syy = 0.0, sxy = 0.0;
-                sg_pair_accum(c->agg_vecs[a], c->agg_vecs2[a], op, rows, n,
-                              contig, r0, &sx, &sy, &sxx, &syy, &sxy);
+                if (agg_is_comoment_agg(op) && c->partial_k)
+                    /* about the task's own pivot; the fold re-centres (#1847) */
+                    sg_comom_accum(c->agg_vecs[a], c->agg_vecs2[a], rows, n, contig, r0,
+                                   &c->partial_k[2 * idx], &c->partial_k[2 * idx + 1],
+                                   &sx, &sy, &sxy, op == OP_PEARSON_CORR ? &sxx : NULL,
+                                   op == OP_PEARSON_CORR ? &syy : NULL);
+                else
+                    sg_pair_accum(c->agg_vecs[a], c->agg_vecs2[a], op, rows, n,
+                                  contig, r0, &sx, &sy, &sxx, &syy, &sxy);
                 c->partials[idx].f = sx;
                 if (c->partial_sumsq)   c->partial_sumsq[idx] = sxx;
                 if (c->partial_sum_y)   c->partial_sum_y[idx] = sy;
@@ -14706,9 +15799,18 @@ static void sg_accum_fn(void* raw, uint32_t wid, int64_t tstart, int64_t tend) {
                 double acc = 0.0;
                 double ssq = 0.0;
                 bool need_sq = c->partial_sumsq &&
-                    (op == OP_STDDEV || op == OP_STDDEV_POP ||
-                     op == OP_VAR || op == OP_VAR_POP);
-                if (contig) {
+                    agg_op_is_var(op);
+                if (need_sq) {
+                    /* the slice's first non-NaN value (a NaN is skipped as a
+                     * null below; every task of the slice finds the same) */
+                    int64_t kb = sg_slice_var_k(sl, c->agg_vecs[a]);
+                    double k; memcpy(&k, &kb, sizeof k);
+                    for (int64_t j = 0; j < n; j++) {
+                        double v = group_fp_at(ray_data(c->agg_vecs[a]), c->agg_vecs[a]->type,
+                                               contig ? r0 + j : rows[j]);
+                        if (RAY_LIKELY(v == v)) { double d = v - k; acc += d; ssq += d * d; }
+                    }
+                } else if (contig) {
                     for (int64_t j = 0; j < n; j++) {
                         double v = group_fp_at(ray_data(c->agg_vecs[a]),
                                                c->agg_vecs[a]->type, r0 + j);
@@ -14740,9 +15842,29 @@ static void sg_accum_fn(void* raw, uint32_t wid, int64_t tstart, int64_t tend) {
                 int64_t hi = 0;     /* 128-bit high word (integer AVG) */
                 double ssq = 0.0;
                 bool need_sq = c->partial_sumsq &&
-                    (op == OP_STDDEV || op == OP_STDDEV_POP ||
-                     op == OP_VAR || op == OP_VAR_POP);
-                if (contig && (t == RAY_I64 || t == RAY_TIMESPAN || t == RAY_TIMESTAMP)) {
+                    agg_op_is_var(op);
+                if (need_sq) {
+                    /* about the slice's first value: the difference in
+                     * integer arithmetic (exact), its square in double */
+                    int64_t k = sg_slice_var_k(sl, av);
+                    double s1 = 0.0;   /* in double, as da_var_add */
+#define SG_VAR_ROW(V) do { int64_t v_ = (V); \
+                           double d_ = red_shift_diff(v_, k); s1 += d_; ssq += d_ * d_; } while (0)
+                    if (contig && (t == RAY_I64 || t == RAY_TIMESPAN || t == RAY_TIMESTAMP)) {
+                        const int64_t* restrict x = (const int64_t*)p + r0;
+                        for (int64_t j = 0; j < n; j++) SG_VAR_ROW(x[j]);
+                    } else if (contig && (t == RAY_I32 || t == RAY_DATE || t == RAY_TIME)) {
+                        const int32_t* restrict x = (const int32_t*)p + r0;
+                        for (int64_t j = 0; j < n; j++) SG_VAR_ROW((int64_t)x[j]);
+                    } else {
+                        for (int64_t j = 0; j < n; j++)
+                            SG_VAR_ROW(read_col_i64(p, contig ? r0 + j : rows[j], t, at));
+                    }
+#undef SG_VAR_ROW
+                    c->partials[idx].f = s1;
+                    c->partial_sumsq[idx] = ssq;
+                    continue;
+                } else if (contig && (t == RAY_I64 || t == RAY_TIMESPAN || t == RAY_TIMESTAMP)) {
                     const int64_t* restrict x = (const int64_t*)p + r0;
                     if (c->partials_hi) {
                         /* exact 128-bit total, still a vectorized stream */
@@ -14876,9 +15998,7 @@ static bool sg_shape_eligible(ray_graph_t* g, ray_op_t* op, ray_t* tbl,
         if (aop == OP_COUNT) continue;    /* group size; input unused */
         bool pair = agg_is_binary_agg(aop);
         if (!pair &&
-            aop != OP_SUM && aop != OP_AVG &&
-            aop != OP_STDDEV && aop != OP_STDDEV_POP &&
-            aop != OP_VAR && aop != OP_VAR_POP)
+            aop != OP_SUM && aop != OP_AVG && !agg_op_is_var(aop))
             return false;
         ray_op_t* in = op_node(g, ext->agg_ins[a]);
         if (!in) return false;
@@ -14977,9 +16097,7 @@ static ray_t* exec_group_slices(ray_graph_t* g, ray_op_t* op, ray_t* tbl,
     bool need_sumsq = false, need_pair = false, need_sum128 = false;
     for (uint32_t a = 0; a < n_aggs; a++) {
         uint16_t aop = ext->agg_ops[a];
-        if (aop == OP_STDDEV || aop == OP_STDDEV_POP ||
-            aop == OP_VAR || aop == OP_VAR_POP ||
-            agg_is_binary_agg(aop))
+        if (agg_op_is_var(aop) || agg_is_binary_agg(aop))
             need_sumsq = true;
         if (agg_is_binary_agg(aop))
             need_pair = true;
@@ -15026,6 +16144,21 @@ static ray_t* exec_group_slices(ray_graph_t* g, ray_op_t* op, ray_t* tbl,
         da_val_t* partials = NULL;
         int64_t* part_hi = NULL;
         double *part_sumsq = NULL, *part_sum_y = NULL, *part_sumsq_y = NULL, *part_sumxy = NULL;
+        /* the pivots of the cov / scov aggregates (#1847): a task's and a group's */
+        ray_t *part_k_hdr = NULL, *grp_k_hdr = NULL;
+        double *part_k = NULL, *grp_k = NULL;
+        if (need_pair && sums && counts) {
+            part_k = (double*)scratch_calloc(&part_k_hdr, (size_t)n_tasks * n_aggs * 2 * sizeof(double));
+            grp_k = (double*)scratch_calloc(&grp_k_hdr, (size_t)K * n_aggs * 2 * sizeof(double));
+            if (!part_k || !grp_k) {
+                scratch_free(part_k_hdr); scratch_free(grp_k_hdr);
+                scratch_free(sum_hdr); scratch_free(cnt_hdr);
+                scratch_free(sumsq_hdr); scratch_free(sum_y_hdr);
+                scratch_free(sumsq_y_hdr); scratch_free(sumxy_hdr);
+                scratch_free(sum_hi_hdr);
+                return NULL;    /* OOM → generic path via fallback */
+            }
+        }
         if (sums && counts) {
             task_hdr = ray_alloc((size_t)n_tasks * (int64_t)sizeof(sg_task_t));
             tasks = task_hdr ? (sg_task_t*)ray_data(task_hdr) : NULL;
@@ -15059,6 +16192,7 @@ static ray_t* exec_group_slices(ray_graph_t* g, ray_op_t* op, ray_t* tbl,
             scratch_free(part_hdr);
             scratch_free(part_sumsq_hdr); scratch_free(part_sum_y_hdr);
             scratch_free(part_sumsq_y_hdr); scratch_free(part_sumxy_hdr);
+            scratch_free(part_k_hdr); scratch_free(grp_k_hdr);
             return NULL;    /* OOM → generic path via fallback */
         }
         int64_t total_rows = 0, tw = 0;
@@ -15072,7 +16206,7 @@ static ray_t* exec_group_slices(ray_graph_t* g, ray_op_t* op, ray_t* tbl,
         }
         sg_ctx_t ctx = { slices, tasks, agg_vecs, agg_vecs2, prod, ext->agg_ops,
                          n_aggs, partials, part_hi, part_sumsq, part_sum_y,
-                         part_sumsq_y, part_sumxy, {0}, {0}, NULL };
+                         part_sumsq_y, part_sumxy, part_k, {0}, {0}, NULL };
         /* Shared-stream pairing: a bare-scan SUM/AVG over the same column
          * a product's int side already streams rides the product loop —
          * one pass over the column instead of two. */
@@ -15117,6 +16251,7 @@ static ray_t* exec_group_slices(ray_graph_t* g, ray_op_t* op, ray_t* tbl,
                 scratch_free(part_hdr);
                 scratch_free(part_sumsq_hdr); scratch_free(part_sum_y_hdr);
                 scratch_free(part_sumsq_y_hdr); scratch_free(part_sumxy_hdr);
+                scratch_free(part_k_hdr); scratch_free(grp_k_hdr);
                 return NULL;    /* OOM → generic path via fallback */
             }
             break;
@@ -15138,8 +16273,22 @@ static ray_t* exec_group_slices(ray_graph_t* g, ray_op_t* op, ray_t* tbl,
                 size_t di = (size_t)gi * n_aggs + a;
                 size_t si = (size_t)ti * n_aggs + a;
                 bool pair = agg_is_binary_agg(ext->agg_ops[a]);
+                if (pair && agg_is_comoment_agg(ext->agg_ops[a])) {
+                    /* re-centred onto the larger part's pivot (#1847) */
+                    double ns = (double)(tasks[ti].hi - tasks[ti].lo);
+                    double nd = (double)counts[gi] - ns;
+                    unsigned im = ray_comom_im(agg_vecs[a]->type, agg_vecs2[a]->type);
+                    bool sq = ext->agg_ops[a] == OP_PEARSON_CORR && sumsq && sumsq_y;
+                    ray_comom_merge(im, nd, &grp_k[2 * di], &grp_k[2 * di + 1], &sums[di].f, &sum_y[di],
+                                    &sumxy[di], sq ? &sumsq[di] : NULL, sq ? &sumsq_y[di] : NULL,
+                                    ns, part_k[2 * si], part_k[2 * si + 1],
+                                    partials[si].f, part_sum_y[si], part_sumxy[si],
+                                    sq ? part_sumsq[si] : 0.0, sq ? part_sumsq_y[si] : 0.0);
+                    continue;
+                }
                 if (pair || prod[a].enabled || ext->agg_ops[a] == OP_COUNT ||
-                    (agg_vecs[a] && group_fp_type(agg_vecs[a]->type)))
+                    (agg_vecs[a] && group_fp_type(agg_vecs[a]->type)) ||
+                    (sumsq && agg_op_is_var(ext->agg_ops[a])))   /* a double (#1666) */
                     sums[di].f += partials[si].f;
                 else if (sums_hi)
                     ray_i128_add128(&sums_hi[di], (uint64_t*)&sums[di].i,
@@ -15159,6 +16308,7 @@ static ray_t* exec_group_slices(ray_graph_t* g, ray_op_t* op, ray_t* tbl,
         scratch_free(part_hdr); scratch_free(part_hi_hdr);
         scratch_free(part_sumsq_hdr); scratch_free(part_sum_y_hdr);
         scratch_free(part_sumsq_y_hdr); scratch_free(part_sumxy_hdr);
+        scratch_free(part_k_hdr); scratch_free(grp_k_hdr);
     }
 
     /* A fused product that overflowed is a null the slice loops count as
@@ -15183,6 +16333,7 @@ static ray_t* exec_group_slices(ray_graph_t* g, ray_op_t* op, ray_t* tbl,
      * DA path. */
     ray_t* result = ray_table_new(1 + n_aggs);
     if (!result || RAY_IS_ERR(result)) {
+        ray_error_free(result);
         scratch_free(sum_hdr); scratch_free(cnt_hdr);
         scratch_free(sumsq_hdr); scratch_free(sum_y_hdr);
         scratch_free(sumsq_y_hdr); scratch_free(sumxy_hdr);
@@ -15191,7 +16342,7 @@ static ray_t* exec_group_slices(ray_graph_t* g, ray_op_t* op, ray_t* tbl,
     }
     ray_t* kc = col_vec_new(key_col, K > 0 ? K : 1);
     if (!kc || RAY_IS_ERR(kc)) {
-        if (kc) ray_release(kc);
+        ray_error_free(kc);
         ray_release(result);
         scratch_free(sum_hdr); scratch_free(cnt_hdr);
         scratch_free(sumsq_hdr); scratch_free(sum_y_hdr);
@@ -15215,10 +16366,30 @@ static ray_t* exec_group_slices(ray_graph_t* g, ray_op_t* op, ray_t* tbl,
         return result;
     }
 
+    /* OP_VAR_K / OP_VAR_D read each slice's k (sg_slice_var_k) */
+    ray_t* sg_vk_hdr = NULL;
+    int64_t* sg_var_k = NULL;
+    for (uint32_t a = 0; a < n_aggs && !sg_var_k && K > 0; a++) {
+        if (ext->agg_ops[a] != OP_VAR_K && ext->agg_ops[a] != OP_VAR_D) continue;
+        sg_var_k = (int64_t*)scratch_calloc(&sg_vk_hdr, (size_t)K * n_aggs * sizeof(int64_t));
+        if (!sg_var_k) {
+            ray_release(result);
+            scratch_free(sum_hdr); scratch_free(cnt_hdr);
+            scratch_free(sumsq_hdr); scratch_free(sum_y_hdr);
+            scratch_free(sumsq_y_hdr); scratch_free(sumxy_hdr);
+            scratch_free(sum_hi_hdr);
+            return NULL;
+        }
+        for (int64_t gi = 0; gi < K; gi++)
+            for (uint32_t b = 0; b < n_aggs; b++)
+                if (agg_op_is_var(ext->agg_ops[b]) && agg_vecs[b])
+                    sg_var_k[(size_t)gi * n_aggs + b] = sg_slice_var_k(&slices[gi], agg_vecs[b]);
+    }
     emit_agg_columns(&result, g, ext, agg_vecs, (uint32_t)K, n_aggs,
                      (double*)sums, (int64_t*)sums, sums_hi,
                      NULL, NULL, NULL, NULL,
-                     counts, NULL, prod, sumsq, NULL, sum_y, sumsq_y, sumxy);
+                     counts, NULL, prod, sumsq, NULL, sum_y, sumsq_y, sumxy, sg_var_k);
+    scratch_free(sg_vk_hdr);
 
     scratch_free(sum_hdr); scratch_free(cnt_hdr);
     scratch_free(sumsq_hdr); scratch_free(sum_y_hdr);
@@ -15657,6 +16828,9 @@ static ray_t* exec_group_v2_exprs_run(ray_graph_t* g, ray_op_t* op, ray_t* tbl,
                     ray_sym_intern(knames[k], strlen(knames[k])), ksynth[k]);
             if (!sub || RAY_IS_ERR(sub)) ok = false;
         }
+        /* a failed table or add_col: its error goes (add_col consumed the
+         * table), and the legacy path runs */
+        if (sub && RAY_IS_ERR(sub)) { ray_error_free(sub); sub = NULL; }
     }
     ray_op_t* op2 = NULL;
     if (ok) {
@@ -16365,7 +17539,7 @@ dyn_dense_done:
                                      (double*)dense_sum, (int64_t*)dense_sum, dense_sum_hi,
                                      NULL, NULL, NULL, NULL,
                                      dense_count, agg_affine, agg_prod, NULL, NULL,
-                                     NULL, NULL, NULL);
+                                     NULL, NULL, NULL, NULL);
 
                     scratch_free(_h_sum); scratch_free(_h_sum_hi); scratch_free(_h_cnt);
                     scratch_free(range_sum_hdr); scratch_free(range_hi_hdr); scratch_free(cnt_hdr);
@@ -16667,7 +17841,7 @@ static ray_t* exec_group_run(ray_graph_t* g, ray_op_t* op, ray_t* tbl,
     }
 
     ray_op_ext_t* ext = find_ext(g, op->id);
-    if (!ext) return ray_error("nyi", NULL);
+    if (!ext) return ray_error("nyi", "group: the plan node has no extension");
 
     /* group_limit is a HINT (HEAD(GROUP) fusion), not a semantic: v2 threads
      * it down to the radix strategy's bounded emit and the caller trims the
@@ -16851,14 +18025,12 @@ static ray_t* exec_group_run(ray_graph_t* g, ray_op_t* op, ray_t* tbl,
                         int64_t out_ncols = out_nkeys + n_aggs;
                         ray_t* result = ray_table_new((int64_t)out_ncols);
                         if (!result || RAY_IS_ERR(result))
-                            return ray_error("oom", NULL);
+                            return result ? result : ray_error("oom", NULL);
                         ray_retain(src_col);
                         ray_t* tmp_r = ray_table_add_col(result, src_sym, src_col);
                         ray_release(src_col);
-                        if (!tmp_r || RAY_IS_ERR(tmp_r)) {
-                            ray_release(result);
-                            return ray_error("oom", NULL);
-                        }
+                        if (!tmp_r || RAY_IS_ERR(tmp_r))   /* add_col consumed result */
+                            return tmp_r ? tmp_r : ray_error("oom", NULL);
                         result = tmp_r;
                         for (uint32_t a = 0; a < n_aggs; a++) {
                             ray_retain(cnt_col);
@@ -16870,10 +18042,8 @@ static ray_t* exec_group_run(ray_graph_t* g, ray_op_t* op, ray_t* tbl,
                             }
                             tmp_r = ray_table_add_col(result, agg_name, cnt_col);
                             ray_release(cnt_col);
-                            if (!tmp_r || RAY_IS_ERR(tmp_r)) {
-                                ray_release(result);
-                                return ray_error("oom", NULL);
-                            }
+                            if (!tmp_r || RAY_IS_ERR(tmp_r))   /* add_col consumed result */
+                                return tmp_r ? tmp_r : ray_error("oom", NULL);
                             result = tmp_r;
                         }
                         return result;
@@ -17405,8 +18575,8 @@ static ray_t* exec_group_run(ray_graph_t* g, ray_op_t* op, ray_t* tbl,
             uint16_t aop = ext->agg_ops[a];
             if (aop == OP_SUM || aop == OP_PROD || aop == OP_AVG || aop == OP_ALL || aop == OP_ANY || aop == OP_FIRST || aop == OP_LAST)
                 need_flags |= DA_NEED_SUM;
-            else if (aop == OP_STDDEV || aop == OP_STDDEV_POP || aop == OP_VAR || aop == OP_VAR_POP)
-                { need_flags |= DA_NEED_SUM; need_flags |= DA_NEED_SUMSQ; }
+            else if (agg_op_is_var(aop))
+                { need_flags |= DA_NEED_SUM; need_flags |= DA_NEED_SUMSQ; need_flags |= DA_NEED_VARK; }
             else if (aop == OP_MIN) need_flags |= DA_NEED_MIN;
             else if (aop == OP_MAX) need_flags |= DA_NEED_MAX;
             if (aop == OP_FIRST || aop == OP_LAST) has_first_last = true;
@@ -17432,8 +18602,7 @@ static ray_t* exec_group_run(ray_graph_t* g, ray_op_t* op, ray_t* tbl,
         const void**    sc_plain       = (const void**)(sc_srcs + vla_aggs);       /* staged only */
         const ray_str_t** sc_agg_str = (const ray_str_t**)(sc_plain + vla_aggs);
         int64_t  *sc_int_null_sentinel = (int64_t*)(sc_agg_str + vla_aggs);
-        int64_t  *sc_var_shift         = sc_int_null_sentinel + vla_aggs;
-        int8_t   *agg_types            = (int8_t*)(sc_var_shift + vla_aggs);
+        int8_t   *agg_types            = (int8_t*)(sc_int_null_sentinel + 2 * vla_aggs);
         /* Per-element flag, not a bitmask: this path's n_aggs is VLA-sized
          * with no fixed cap, so a fixed-width bitmask would silently alias
          * once n_aggs exceeded its bit width. */
@@ -17672,7 +18841,7 @@ static ray_t* exec_group_run(ray_graph_t* g, ray_op_t* op, ray_t* tbl,
                                          sums_f64, sums_i64, sums_hi,
                                          NULL, NULL, NULL, NULL,
                                          counts, agg_affine, agg_prod,
-                                         NULL, NULL, NULL, NULL, NULL);
+                                         NULL, NULL, NULL, NULL, NULL, NULL);
                         scalar_emit_vecs_free(sv_hdr, emit_vecs, agg_vecs, n_aggs);
                         scratch_free(sum_hdr);
                         scratch_free(cnt_hdr);
@@ -17762,13 +18931,15 @@ static ray_t* exec_group_run(ray_graph_t* g, ray_op_t* op, ray_t* tbl,
         const size_t sc_line = 128;
         size_t sc_words = 1;                                   /* count[1] */
         size_t sc_off_sum = 0, sc_off_hi = 0, sc_off_min = 0, sc_off_max = 0;
-        size_t sc_off_sq = 0, sc_off_nn = 0;
+        size_t sc_off_sq = 0, sc_off_nn = 0, sc_off_vk = 0, sc_off_vn = 0;
         if (need_flags & DA_NEED_SUM)   { sc_off_sum = sc_words; sc_words += n_aggs; }
         if (sc_need_sum128)             { sc_off_hi  = sc_words; sc_words += n_aggs; }
         if (need_flags & DA_NEED_MIN)   { sc_off_min = sc_words; sc_words += n_aggs; }
         if (need_flags & DA_NEED_MAX)   { sc_off_max = sc_words; sc_words += n_aggs; }
         if (need_flags & DA_NEED_SUMSQ) { sc_off_sq  = sc_words; sc_words += n_aggs; }
         if (sc_any_nullable)            { sc_off_nn  = sc_words; sc_words += n_aggs; }
+        if (need_flags & DA_NEED_VARK)  { sc_off_vk  = sc_words; sc_words += n_aggs;
+                                          sc_off_vn  = sc_words; sc_words += n_aggs; }
         size_t sc_bytes = ((sc_words * sizeof(int64_t)) + sc_line - 1) / sc_line * sc_line;
         ray_t* sc_hdr = NULL;
         /* After the per-chunk blocks: one pinned vocabulary per aggregate. */
@@ -17812,23 +18983,6 @@ static ray_t* exec_group_run(ray_graph_t* g, ray_op_t* op, ray_t* tbl,
                     ray_sym_strings_borrow(&sc_sym_strings, &sc_sym_count);
             }
         }
-        /* Center each integer VAR/STDDEV input on its first non-null cell.  A
-         * staged input (read by range) keeps shift 0. */
-        for (uint32_t a = 0; a < n_aggs; a++) {
-            sc_var_shift[a] = 0;
-            uint16_t vop = ext->agg_ops[a];
-            if (!(vop == OP_VAR || vop == OP_VAR_POP || vop == OP_STDDEV || vop == OP_STDDEV_POP))
-                continue;
-            if (!agg_ptrs[a] || !agg_vecs[a] || agg_strlen[a] || group_fp_type(agg_types[a]))
-                continue;
-            int64_t lim = agg_vecs[a]->len < 4096 ? agg_vecs[a]->len : 4096;
-            for (int64_t r = 0; r < lim; r++) {
-                int64_t v = scalar_i64_at(agg_ptrs[a], agg_types[a], r);
-                if (sc_int_null_has[a] && v == sc_int_null_sentinel[a]) continue;
-                sc_var_shift[a] = v;
-                break;
-            }
-        }
 
         scalar_ctx_t sc_ctx = {
             .agg_ptrs   = agg_ptrs,
@@ -17850,7 +19004,6 @@ static ray_t* exec_group_run(ray_graph_t* g, ray_op_t* op, ray_t* tbl,
             .rowsel     = rowsel,
             .agg_int_null_has = sc_int_null_has,
             .agg_int_null_sentinel = sc_int_null_sentinel,
-            .var_shift  = sc_var_shift,
             .row_base   = 0,
             .srcs       = sc_staged ? sc_srcs : NULL,
             .plain      = sc_staged ? sc_plain : NULL,
@@ -17866,6 +19019,8 @@ static ray_t* exec_group_run(ray_graph_t* g, ray_op_t* op, ray_t* tbl,
             .off_max    = sc_off_max,
             .off_sumsq  = sc_off_sq,
             .off_nn     = sc_off_nn,
+            .off_var_k  = sc_off_vk,
+            .off_var_n  = sc_off_vn,
             .n_scan     = n_scan,
             .chunk_rows = red_chunk_rows(n_scan),
         };
@@ -17960,6 +19115,7 @@ static ray_t* exec_group_run(ray_graph_t* g, ray_op_t* op, ray_t* tbl,
         scalar_chunk_acc(&sc_ctx, 0, m);
         for (int64_t w = 1; w < sc_n; w++) {
             scalar_chunk_acc(&sc_ctx, w, wa);
+            da_var_merge_slots(m, wa, 0, 1, n_aggs, ext->agg_ops, agg_types);
             if (need_flags & DA_NEED_SUM) {
                 for (uint32_t a = 0; a < n_aggs; a++) {
                     uint16_t merge_op = ext->agg_ops[a];
@@ -18071,14 +19227,19 @@ static ray_t* exec_group_run(ray_graph_t* g, ray_op_t* op, ray_t* tbl,
                          (double*)m->min_val, (double*)m->max_val,
                          (int64_t*)m->min_val, (int64_t*)m->max_val,
                          m->count, agg_affine, agg_prod, m->sumsq_f64, sc_nn,
-                         NULL, NULL, NULL);
+                         NULL, NULL, NULL, m->var_k);
         scalar_emit_vecs_free(sv_hdr, emit_vecs, agg_vecs, n_aggs);
 
         /* Row-gathered min/max/first/last cannot be represented in
          * emit_agg_columns' fixed-width accumulator slots.  Recompute those
          * 1-row columns by materialising the winning row — mirroring
-         * exec_reduction — and override them in the result table. */
-        for (uint32_t a = 0; a < n_aggs; a++) {
+         * exec_reduction — and override them in the result table.  A failure
+         * in these recomputes, or in the holistic ones below (a cancel,
+         * #1780; an allocation), is the answer: the columns it left are the
+         * integer default, not the aggregate. */
+        ray_t* recompute_err = NULL;
+        if (RAY_IS_ERR(result)) { recompute_err = result; result = NULL; }   /* emit_agg_columns failed */
+        for (uint32_t a = 0; a < n_aggs && !recompute_err; a++) {
             uint16_t aop = ext->agg_ops[a];
             if (!(agg_vecs[a] &&
                   agg_needs_row_gather(agg_vecs[a]->type, aop)))
@@ -18088,17 +19249,24 @@ static ray_t* exec_group_run(ray_graph_t* g, ray_op_t* op, ray_t* tbl,
                 ray_rowsel_t* sm = ray_rowsel_meta(g->selection);
                 if (sm && sm->nrows == nrows) {
                     wsel_blk = ray_rowsel_to_indices(g->selection);
-                    wsel = wsel_blk ? (const int64_t*)ray_data(wsel_blk) : NULL;
+                    if (!wsel_blk) { recompute_err = ray_error("oom", NULL); break; }
+                    wsel = (const int64_t*)ray_data(wsel_blk);
                     wscan = sm->total_pass;
                 }
             }
             bool hn = ray_vec_may_have_nulls(agg_vecs[a]);
             ray_t* atom = agg_wide_reduce(agg_vecs[a], aop, wsel, wscan, hn);
             if (wsel_blk) ray_release(wsel_blk);
+            if (!atom || RAY_IS_ERR(atom)) { recompute_err = atom ? atom : ray_error("oom", NULL); break; }
             ray_t* col = agg_vecs[a]->type == RAY_LIST
                 ? ray_list_new(1)
                 : col_vec_new(agg_vecs[a], 1);
-            if (col && !RAY_IS_ERR(col)) {
+            if (!col || RAY_IS_ERR(col)) {
+                ray_release(atom);
+                recompute_err = col ? col : ray_error("oom", NULL);
+                break;
+            }
+            {
                 col->len = 1;
                 if (agg_vecs[a]->type == RAY_LIST) {
                     /* agg_wide_reduce returned an owned child reference,
@@ -18112,12 +19280,22 @@ static ray_t* exec_group_run(ray_graph_t* g, ray_op_t* op, ray_t* tbl,
                     ray_vec_set_null(col, 0, true);
                 } else if (agg_vecs[a]->type == RAY_STR) {
                     ray_t* nv = ray_str_vec_set(col, 0, ray_str_ptr(atom), ray_str_len(atom));
-                    if (nv && !RAY_IS_ERR(nv)) col = nv;
+                    if (!nv || RAY_IS_ERR(nv)) {   /* col is still the caller's */
+                        ray_release(col); ray_release(atom);
+                        recompute_err = nv ? nv : ray_error("oom", NULL);
+                        break;
+                    }
+                    col = nv;
                 } else {
                     store_typed_elem(col, 0, atom);
                 }
-                ray_table_set_col_idx(result, a, col);
+                ray_err_t se = ray_table_set_col_idx(result, a, col);
                 ray_release(col);
+                if (se != RAY_OK) {   /* the column not replaced is the failure (#1864) */
+                    if (atom) ray_release(atom);
+                    recompute_err = ray_error("oom", NULL);
+                    break;
+                }
             }
             if (atom) ray_release(atom);
         }
@@ -18134,26 +19312,29 @@ static ray_t* exec_group_run(ray_graph_t* g, ray_op_t* op, ray_t* tbl,
                 if (ext->agg_ops[a] == OP_MEDIAN ||
                     ext->agg_ops[a] == OP_QUANTILE ||
                     ext->agg_ops[a] == OP_MODE) { any_rank = true; break; }
-            if (any_rank) {
+            if (any_rank && !recompute_err) {
+                HOLISTIC_FAIL_ARM();
                 ray_t* hsel_blk = NULL; const int64_t* hsel = NULL; int64_t hscan = nrows;
                 if (g->selection) {
                     ray_rowsel_t* sm = ray_rowsel_meta(g->selection);
                     if (sm && sm->nrows == nrows) {
                         hsel_blk = ray_rowsel_to_indices(g->selection);
-                        hsel = hsel_blk ? (const int64_t*)ray_data(hsel_blk) : NULL;
+                        if (!hsel_blk) recompute_err = ray_error("oom", NULL);
+                        else hsel = (const int64_t*)ray_data(hsel_blk);
                         hscan = sm->total_pass;
                     }
                 }
                 ray_t* ix_hdr = NULL;
-                int64_t* idxb = (int64_t*)scratch_alloc(&ix_hdr,
+                int64_t* idxb = recompute_err ? NULL : (int64_t*)scratch_alloc(&ix_hdr,
                     (size_t)(hscan > 0 ? hscan : 1) * sizeof(int64_t));
+                if (!idxb && !recompute_err) recompute_err = ray_error("oom", NULL);
                 if (idxb) {
                     /* selection branch hoisted out of the fill loop */
                     if (hsel) { for (int64_t i = 0; i < hscan; i++) idxb[i] = hsel[i]; }
                     else      { for (int64_t i = 0; i < hscan; i++) idxb[i] = i; }
                     int64_t offs[1] = {0};
                     int64_t cnts[1] = {hscan};
-                    for (uint32_t a = 0; a < n_aggs; a++) {
+                    for (uint32_t a = 0; a < n_aggs && !recompute_err; a++) {
                         if (!agg_vecs[a]) continue;
                         uint16_t aop = ext->agg_ops[a];
                         ray_t* hv = NULL;
@@ -18168,12 +19349,19 @@ static ray_t* exec_group_run(ray_graph_t* g, ray_op_t* op, ray_t* tbl,
                         } else {
                             continue;
                         }
-                        if (hv && !RAY_IS_ERR(hv)) ray_table_set_col_idx(result, a, hv);
-                        if (hv) ray_release(hv);
+                        /* NULL: a type the kernel does not take, the column
+                         * as emitted; an error (oom, cancel) is the answer */
+                        if (hv && RAY_IS_ERR(hv)) { recompute_err = hv; break; }
+                        if (hv) {
+                            ray_err_t se = ray_table_set_col_idx(result, a, hv);
+                            ray_release(hv);
+                            if (se != RAY_OK) { recompute_err = ray_error("oom", NULL); break; }   /* the column not replaced is the failure (#1864) */
+                        }
                     }
                     scratch_free(ix_hdr);
                 }
                 if (hsel_blk) ray_release(hsel_blk);
+                HOLISTIC_FAIL_DISARM();
             }
         }
 
@@ -18185,6 +19373,7 @@ static ray_t* exec_group_run(ray_graph_t* g, ray_op_t* op, ray_t* tbl,
             if (key_owned[k] && key_vecs[k]) ray_release(key_vecs[k]);
         AGG_OWN_SRC_RELEASE();
         if (match_idx_block) { ray_release(match_idx_block); } scratch_free(vla_hdr);
+        if (recompute_err) { ray_release(result); return recompute_err; }
         return result;
     }
 
@@ -18472,15 +19661,19 @@ da_path:;
         if (da_fits) {
             /* Recompute need_flags (da_fits may have changed scope) */
             uint8_t need_flags = DA_NEED_COUNT;
+            bool da_need_comom = false;
             bool all_sum = true;
             bool da_has_first_last = false;
             for (uint32_t a = 0; a < n_aggs; a++) {
                 uint16_t aop = ext->agg_ops[a];
                 if (aop == OP_SUM || aop == OP_PROD || aop == OP_AVG || aop == OP_ALL || aop == OP_ANY || aop == OP_FIRST || aop == OP_LAST) need_flags |= DA_NEED_SUM;
-                else if (aop == OP_STDDEV || aop == OP_STDDEV_POP || aop == OP_VAR || aop == OP_VAR_POP)
-                    { need_flags |= DA_NEED_SUM; need_flags |= DA_NEED_SUMSQ; }
-                else if (agg_is_binary_agg(aop))
-                    { need_flags |= DA_NEED_SUM; need_flags |= DA_NEED_SUMSQ; need_flags |= DA_NEED_PAIR; }
+                else if (agg_op_is_var(aop))
+                    { need_flags |= DA_NEED_SUM; need_flags |= DA_NEED_SUMSQ; need_flags |= DA_NEED_VARK; }
+                else if (agg_is_binary_agg(aop)) {
+                    need_flags |= DA_NEED_SUM; need_flags |= DA_NEED_SUMSQ; need_flags |= DA_NEED_PAIR;
+                    /* a cov / scov slot keeps its pair in var_k/cov_ky (#1847) */
+                    if (agg_is_comoment_agg(aop)) { need_flags |= DA_NEED_VARK; da_need_comom = true; }
+                }
                 else if (aop == OP_MIN) need_flags |= DA_NEED_MIN;
                 else if (aop == OP_MAX) need_flags |= DA_NEED_MAX;
                 if (aop != OP_SUM && aop != OP_AVG && aop != OP_COUNT)
@@ -18613,6 +19806,8 @@ da_path:;
             if (need_flags & DA_NEED_MAX) arrays_per_agg += 1;
             if (need_flags & DA_NEED_SUMSQ) arrays_per_agg += 1;
             if (need_flags & DA_NEED_PAIR) arrays_per_agg += 3; /* sum_y+sumsq_y+sumxy */
+            if (need_flags & DA_NEED_VARK) arrays_per_agg += 2; /* var_k+var_n */
+            if (da_need_comom) arrays_per_agg += 1;             /* cov_ky */
             /* Nullable aggs add a per-(group, agg) non-null count array.
              * ~8 bytes per (group, agg). */
             if (da_any_nullable) arrays_per_agg += 1;
@@ -18687,6 +19882,17 @@ da_path:;
                 if (need_flags & DA_NEED_SUMSQ) {
                     accums[w].sumsq_f64 = DA_ARR(double, &accums[w]._h_sumsq, total);
                     if (!accums[w].sumsq_f64) { alloc_ok = false; break; }
+                }
+                if (need_flags & DA_NEED_VARK) {
+                    /* var_k is read only where var_n says it was set */
+                    accums[w].var_k = DA_ARR(int64_t, &accums[w]._h_var_k, total);
+                    accums[w].var_n = DA_ARR(int64_t, &accums[w]._h_var_n, total);
+                    if (!accums[w].var_k || !accums[w].var_n) { alloc_ok = false; break; }
+                }
+                if (da_need_comom) {
+                    /* read only where var_n says it was set */
+                    accums[w].cov_ky = DA_ARR(double, &accums[w]._h_cov_ky, total);
+                    if (!accums[w].cov_ky) { alloc_ok = false; break; }
                 }
                 if (need_flags & DA_NEED_PAIR) {
                     accums[w].sum_y = DA_ARR(double, &accums[w]._h_sum_y, total);
@@ -18962,6 +20168,7 @@ da_path:;
             if (has_first_last) {
                 for (uint32_t w = 1; w < da_n_workers; w++) {
                     da_accum_t* wa = &accums[w];
+                    da_var_merge_slots(merged, wa, 0, n_slots, n_aggs, ext->agg_ops, agg_types);
                     if (need_flags & DA_NEED_SUMSQ) {
                         for (size_t i = 0; i < total; i++)
                             merged->sumsq_f64[i] += wa->sumsq_f64[i];
@@ -18983,7 +20190,7 @@ da_path:;
                             for (uint32_t a = 0; a < n_aggs; a++) {
                                 size_t idx = base + a;
                                 uint16_t aop = ext->agg_ops[a];
-                                if (aop == OP_SUM || aop == OP_AVG || aop == OP_ALL || aop == OP_ANY || aop == OP_STDDEV || aop == OP_STDDEV_POP || aop == OP_VAR || aop == OP_VAR_POP || agg_is_binary_agg(aop)) {
+                                if (aop == OP_SUM || aop == OP_AVG || aop == OP_ALL || aop == OP_ANY || agg_op_is_var(aop) || agg_is_binary_agg(aop)) {
                                     if (group_fp_type(agg_types[a]) || agg_is_binary_agg(aop)) merged->sum[idx].f += wa->sum[idx].f;
                                     else if (merged->sum_hi) ray_i128_add128(&merged->sum_hi[idx], (uint64_t*)&merged->sum[idx].i, wa->sum_hi[idx], (uint64_t)wa->sum[idx].i);
                                     else merged->sum[idx].i = wrap_add_i64(merged->sum[idx].i, wa->sum[idx].i);
@@ -19082,6 +20289,7 @@ da_path:;
                 /* Sequential merge for small slot counts */
                 for (uint32_t w = 1; w < da_n_workers; w++) {
                     da_accum_t* wa = &accums[w];
+                    da_var_merge_slots(merged, wa, 0, n_slots, n_aggs, ext->agg_ops, agg_types);
                     if (need_flags & DA_NEED_SUMSQ) {
                         for (size_t i = 0; i < total; i++)
                             merged->sumsq_f64[i] += wa->sumsq_f64[i];
@@ -19224,13 +20432,25 @@ da_path:;
                 return result ? result : ray_error("oom", NULL);
             }
 
+            /* A column or buffer the emit cannot allocate is the answer's
+             * failure (da_emit_err), never a column short or a write through NULL
+             * (#1811): the scratch below is declared first so its exit can
+             * free it. */
+            ray_t* da_emit_err = NULL;
+            ray_t *_h_dsum = NULL, *_h_dmin = NULL, *_h_dmax = NULL;
+            ray_t *_h_dsq = NULL, *_h_dcnt = NULL, *_h_dnn = NULL;
+            ray_t *_h_dsy = NULL, *_h_dsqy = NULL, *_h_dxy = NULL, *_h_dshi = NULL, *_h_dvk = NULL;
+
             /* Key columns — decompose composite slot back to per-key values */
             for (uint32_t k = 0; k < n_keys; k++) {
                 ray_t* src_col = da_key_cols[k];   /* the column or its stand-in */
                 if (!src_col) continue;
                 ray_t* key_col = col_vec_new(src_col, (int64_t)grp_count);
+                if (!key_col || RAY_IS_ERR(key_col)) {
+                    da_emit_err = key_col ? key_col : ray_error("oom", NULL);
+                    goto da_emit_done;
+                }
                 out_col_adopt_str_pool(key_col, src_col);
-                if (!key_col || RAY_IS_ERR(key_col)) continue;
                 /* group keys are RAW cell ids reconstructed from the DA
                  * slot — the output resolves over the source column's
                  * dictionary (no-op while runtime-domain). */
@@ -19250,13 +20470,12 @@ da_path:;
                 int64_t name_id = key_ext ? key_ext->sym : (int64_t)k;
                 result = ray_table_add_col(result, name_id, key_col);
                 ray_release(key_col);
+                if (RAY_IS_ERR(result)) { da_emit_err = result; result = NULL; goto da_emit_done; }
             }
 
             /* Agg columns — compact sparse DA arrays into dense, then emit */
             size_t dense_total = (size_t)grp_count * n_aggs;
-            ray_t *_h_dsum = NULL, *_h_dmin = NULL, *_h_dmax = NULL;
-            ray_t *_h_dsq = NULL, *_h_dcnt = NULL, *_h_dnn = NULL;
-            ray_t *_h_dsy = NULL, *_h_dsqy = NULL, *_h_dxy = NULL, *_h_dshi = NULL;
+            int64_t*  dense_var_k   = merged->var_k ? (int64_t*)scratch_alloc(&_h_dvk, dense_total * sizeof(int64_t)) : NULL;
             da_val_t* dense_sum     = da_sum     ? (da_val_t*)scratch_alloc(&_h_dsum, dense_total * sizeof(da_val_t)) : NULL;
             int64_t*  dense_sum_hi  = da_sum_hi  ? (int64_t*)scratch_alloc(&_h_dshi, dense_total * sizeof(int64_t)) : NULL;
             da_val_t* dense_min_val = da_min_val ? (da_val_t*)scratch_alloc(&_h_dmin, dense_total * sizeof(da_val_t)) : NULL;
@@ -19272,6 +20491,17 @@ da_path:;
             int64_t*  dense_nn_counts = ((da_nn_count || da_sl_null) && grp_count)
                 ? (int64_t*)scratch_alloc(&_h_dnn, dense_total * sizeof(int64_t))
                 : NULL;
+            /* every buffer asked for above must be there (dense_total > 0) */
+            if (grp_count && n_aggs &&
+                ((merged->var_k && !dense_var_k) || (da_sum && !dense_sum) ||
+                 (da_sum_hi && !dense_sum_hi) || (da_min_val && !dense_min_val) ||
+                 (da_max_val && !dense_max_val) || (da_sumsq && !dense_sumsq) ||
+                 (da_sum_y && !dense_sum_y) || (da_sumsq_y && !dense_sumsq_y) ||
+                 (da_sumxy && !dense_sumxy) || ((da_nn_count || da_sl_null) && !dense_nn_counts))) {
+                da_emit_err = ray_error("oom", NULL);
+                goto da_emit_done;
+            }
+            if (grp_count && !dense_counts) { da_emit_err = ray_error("oom", NULL); goto da_emit_done; }
 
             uint32_t gi = 0;
             for (uint32_t s = 0; s < n_slots; s++) {
@@ -19288,6 +20518,7 @@ da_path:;
                     if (dense_sum_y)   dense_sum_y[di]   = da_sum_y[si];
                     if (dense_sumsq_y) dense_sumsq_y[di] = da_sumsq_y[si];
                     if (dense_sumxy)   dense_sumxy[di]   = da_sumxy[si];
+                    if (dense_var_k)   dense_var_k[di]   = merged->var_k[si];
                     if (dense_nn_counts) {
                         /* An AVG(strlen) divides by its non-empty rows. */
                         int64_t nnv = da_nn_count ? da_nn_count[si] : da_count[s];
@@ -19304,14 +20535,16 @@ da_path:;
                              (double*)dense_min_val, (double*)dense_max_val,
                              (int64_t*)dense_min_val, (int64_t*)dense_max_val,
                              dense_counts, agg_affine, agg_prod, dense_sumsq,
-                             dense_nn_counts, dense_sum_y, dense_sumsq_y, dense_sumxy);
+                             dense_nn_counts, dense_sum_y, dense_sumsq_y, dense_sumxy, dense_var_k);
 
+        da_emit_done:
+            if (da_emit_err) { ray_release(result); result = da_emit_err; }
             scratch_free(_h_dsum); scratch_free(_h_dmin);
             scratch_free(_h_dmax);
             scratch_free(_h_dsq); scratch_free(_h_dcnt);
             scratch_free(_h_dnn);
             scratch_free(_h_dsy); scratch_free(_h_dsqy); scratch_free(_h_dxy);
-            scratch_free(_h_dshi);
+            scratch_free(_h_dshi); scratch_free(_h_dvk);
 
             da_accum_free(&accums[0]); scratch_free(accums_hdr);
             scalar_emit_vecs_free(da_ac_hdr, da_agg_cols, agg_vecs, n_aggs);
@@ -19780,7 +21013,7 @@ da_path:;
                                      (double*)dense_sum, (int64_t*)dense_sum, dense_sum_hi,
                                      NULL, NULL, NULL, NULL,
                                      dense_count, agg_affine, agg_prod, NULL, NULL,
-                                     NULL, NULL, NULL);
+                                     NULL, NULL, NULL, NULL);
 
                     scratch_free(_h_sum); scratch_free(_h_sum_hi);
                     scratch_free(_h_cnt);
@@ -20064,7 +21297,7 @@ da_path:;
                              (double*)dense_sum, (int64_t*)dense_sum, dense_sum_hi,
                              NULL, NULL, NULL, NULL,
                              dense_count, agg_affine, agg_prod, NULL, NULL,
-                             NULL, NULL, NULL);
+                             NULL, NULL, NULL, NULL);
 
             scratch_free(_h_sum); scratch_free(_h_sum_hi);
             scratch_free(_h_cnt);
@@ -20186,7 +21419,7 @@ ht_path:;
         if (aop == OP_AVG && agg_vecs[a] && !group_fp_type(agg_vecs[a]->type) &&
             !agg_strlen[a] && group_avg_needs_hi(agg_vecs[a]->type, nrows))
             ght_need |= GHT_NEED_SUM128;
-        if (aop == OP_STDDEV || aop == OP_STDDEV_POP || aop == OP_VAR || aop == OP_VAR_POP)
+        if (agg_op_is_var(aop))
             { ght_need |= GHT_NEED_SUM; ght_need |= GHT_NEED_SUMSQ; }
         if (agg_is_binary_agg(aop))
             { ght_need |= GHT_NEED_SUM; ght_need |= GHT_NEED_SUMSQ;
@@ -20585,7 +21818,16 @@ ht_path:;
                 result = v2_ferr;
                 goto cleanup;
             }
-            CHECK_CANCEL_GOTO(pool, cleanup);
+            /* A cancel frees the worker HTs and both partition-table
+             * blocks, which are local here (cleanup frees part_hts only) */
+            if (pool_cancelled(pool)) {
+                for (size_t i = 0; i < v2_n_w; i++)
+                    group_ht_free(&wpart_hts[i]);
+                scratch_free(wpart_hdr);
+                scratch_free(v2_part_hdr);
+                result = ray_error("cancel", NULL);
+                goto cleanup;
+            }
             if (atomic_load_explicit(&v2p1.oom, memory_order_relaxed)) {
                 for (size_t i = 0; i < v2_n_w; i++)
                     group_ht_free(&wpart_hts[i]);
@@ -20626,11 +21868,21 @@ ht_path:;
             ray_pool_dispatch_n(pool, radix_v2_phase2_fn, &v2p2,
                                 radix_n_parts);
             scratch_free(v2p2_kp_hdr);
-            CHECK_CANCEL_GOTO(pool, cleanup);
-            /* Worker HTs are no longer needed once the merge is done. */
+            /* Worker HTs are no longer needed once the merge is done (or
+             * cancelled). */
             for (size_t i = 0; i < v2_n_w; i++)
                 group_ht_free(&wpart_hts[i]);
             scratch_free(wpart_hdr);
+            if (pool_cancelled(pool)) {
+                /* every partition, as the OOM exit below: one whose init
+                 * failed has its slots but no rows, which cleanup's
+                 * rows-only free would keep */
+                for (uint32_t p = 0; p < radix_n_parts; p++)
+                    group_ht_free(&v2_part_hts[p]);
+                scratch_free(v2_part_hdr);
+                result = ray_error("cancel", NULL);
+                goto cleanup;
+            }
             if (atomic_load_explicit(&v2p2.oom, memory_order_relaxed)) {
                 for (uint32_t p = 0; p < radix_n_parts; p++)
                     group_ht_free(&v2_part_hts[p]);
@@ -20646,6 +21898,13 @@ v2_done:;
         size_t n_bufs = (size_t)n_total * radix_n_parts;
         radix_bufs = (radix_buf_t*)scratch_calloc(&radix_bufs_hdr,
             n_bufs * sizeof(radix_buf_t));
+#ifdef DEBUG
+        if (radix_bufs && g_radix_bufs_fail_for_test) {   /* as a failed calloc */
+            atomic_fetch_add(&g_radix_bufs_forced, 1);
+            scratch_free(radix_bufs_hdr);
+            radix_bufs = NULL; radix_bufs_hdr = NULL;
+        }
+#endif
         if (!radix_bufs) goto sequential_fallback;
 
         /* Buffers start empty and grow from observed partition demand. */
@@ -20744,6 +22003,23 @@ v2_done:;
         ray_pool_dispatch_n(pool, radix_phase2_fn, &p2ctx, radix_n_parts);
         scratch_free(p2_kp_hdr);
         CHECK_CANCEL_GOTO(pool, cleanup);
+        /* A partition that could not allocate (its init, or a grow while
+         * folding rows in) lost groups: the query's `oom`.  Every partition
+         * is freed here, one whose init failed holding slots but no rows,
+         * which cleanup's rows-only free would keep. */
+        {
+            bool p2_oom = false;
+            for (uint32_t p = 0; p < radix_n_parts && !p2_oom; p++)
+                p2_oom = part_hts[p].oom != 0;
+            if (p2_oom) {
+                for (uint32_t p = 0; p < radix_n_parts; p++) group_ht_free(&part_hts[p]);
+                scratch_free(part_hts_hdr);
+                part_hts = NULL;
+                part_hts_hdr = NULL;
+                result = ray_error("oom", NULL);
+                goto cleanup;
+            }
+        }
 
         if (radix_bufs) {
             size_t n_bufs_free = (size_t)n_total * radix_n_parts;
@@ -21149,13 +22425,20 @@ v2_emit:;
         char* key_dsts[vla_keys];
         int8_t key_out_types[vla_keys];
         uint8_t key_esizes[vla_keys];
+        /* Every key and aggregate column is written by phase 3, so one that
+         * is missing (a failed allocation, or a key left unread by one) is
+         * the query's `oom`, checked once both loops have set every slot.
+         * Skipping it wrote phase 3 through a NULL key column, or dropped
+         * the aggregate's column from the answer. */
+        bool emit_oom = false;
+        ray_t* emit_err = NULL;   /* the first allocation's own error, the answer */
         for (uint32_t k = 0; k < n_keys; k++) {
             ray_t* src_col = key_vecs[k];
             key_cols[k] = NULL;
             key_dsts[k] = NULL;
             key_out_types[k] = 0;
             key_esizes[k] = 0;
-            if (!src_col) continue;
+            if (!src_col) { emit_oom = true; continue; }
             uint8_t esz = ray_sym_elem_size(src_col->type, src_col->attrs);
             ray_t* new_col;
             if (src_col->type == RAY_SYM) {
@@ -21179,7 +22462,12 @@ v2_emit:;
                 }
             } else
                 new_col = ray_vec_new(src_col->type, (int64_t)total_grps);
-            if (!new_col || RAY_IS_ERR(new_col)) continue;
+            if (!new_col || RAY_IS_ERR(new_col)) {
+                emit_oom = true;
+                if (new_col && !emit_err) emit_err = new_col;
+                else if (new_col) ray_error_free(new_col);
+                continue;
+            }
             new_col->len = (int64_t)total_grps;
             /* Seed HAS_NULLS from the source key column, exactly as the
              * gather-based emit does (agg_gather_key_col).  radix_phase3_fn
@@ -21225,6 +22513,7 @@ v2_emit:;
                 case OP_AVG:
                 case OP_STDDEV: case OP_STDDEV_POP:
                 case OP_VAR: case OP_VAR_POP:
+                case OP_VAR_K: case OP_VAR_D:
                 case OP_PEARSON_CORR:
                 case OP_COV: case OP_SCOV:
                 case OP_WSUM: case OP_WAVG:
@@ -21255,6 +22544,9 @@ v2_emit:;
             if (!new_col || RAY_IS_ERR(new_col)) {
                 agg_cols[a] = NULL;
                 memset(&agg_outs[a], 0, sizeof(agg_outs[a]));
+                emit_oom = true;
+                if (new_col && !emit_err) emit_err = new_col;
+                else if (new_col) ray_error_free(new_col);
                 continue;
             }
             /* SYM MIN/MAX/FIRST/LAST emit RAW cell ids accumulated from
@@ -21273,6 +22565,14 @@ v2_emit:;
                 .dst = ray_data(new_col),
                 .vec = new_col,
             };
+        }
+
+        if (emit_oom) {
+            for (uint32_t k = 0; k < n_keys; k++) if (key_cols[k]) ray_release(key_cols[k]);
+            for (uint32_t a = 0; a < n_aggs; a++) if (agg_cols[a]) ray_release(agg_cols[a]);
+            ray_release(result);
+            result = emit_err ? emit_err : ray_error("oom", NULL);
+            goto cleanup;
         }
 
         /* Pass 3: parallel key gather + agg result building from inline rows */
@@ -21307,7 +22607,13 @@ v2_emit:;
             ray_t* rg_hdr = NULL;
             int64_t* row_gid = (int64_t*)scratch_alloc(&rg_hdr,
                 (size_t)nrows * sizeof(int64_t));
-            if (!row_gid) { result = ray_error("oom", NULL); goto cleanup; }
+            /* An exit before the columns are attached discards the result
+             * under construction, as the R-FAIL exit below does. */
+            #define HOL_DISCARD_RESULT() do { \
+                for (uint32_t k_ = 0; k_ < n_keys; k_++) if (key_cols[k_]) ray_release(key_cols[k_]); \
+                for (uint32_t a_ = 0; a_ < n_aggs; a_++) if (agg_cols[a_]) ray_release(agg_cols[a_]); \
+                ray_release(result); } while (0)
+            if (!row_gid) { HOL_DISCARD_RESULT(); result = ray_error("oom", NULL); goto cleanup; }
             memset(row_gid, 0xff, (size_t)nrows * sizeof(int64_t));
 
             uint8_t reprobe_nullable = 0;   /* 0/1: any key may be null */
@@ -21336,7 +22642,7 @@ v2_emit:;
             if (ght_layout.any_wide_key) {
                 rp.key_pool = (const void**)scratch_alloc(&rp_kp_hdr,
                     (size_t)n_keys * sizeof(void*));
-                if (!rp.key_pool) { scratch_free(rg_hdr); result = ray_error("oom", NULL); goto cleanup; }
+                if (!rp.key_pool) { scratch_free(rg_hdr); HOL_DISCARD_RESULT(); result = ray_error("oom", NULL); goto cleanup; }
                 derive_key_pool(&ght_layout, key_vecs, rp.key_pool);
             }
             ray_scan_fail_init(&ht_fail);
@@ -21431,6 +22737,7 @@ v2_emit:;
                     uint16_t aop = ext->agg_ops[a];
                     ray_t* hol_vec = NULL;
                     const char* err_tag = "median: type";
+                    HOLISTIC_FAIL_ARM();
                     if (aop == OP_MEDIAN) {
                         hol_vec = ray_median_per_group_buf(
                             agg_vecs[a], idx_buf, offsets, grp_cnt, n_groups);
@@ -21458,6 +22765,7 @@ v2_emit:;
                             agg_vecs[a], aop, idx_buf, offsets, grp_cnt, n_groups);
                         err_tag = "minmax: type";
                     }
+                    HOLISTIC_FAIL_DISARM();
                     if (!hol_vec) {
                         if (hist_hdr) scratch_free(hist_hdr);
                         if (cur_hdr)  scratch_free(cur_hdr);
@@ -21465,6 +22773,7 @@ v2_emit:;
                         if (off_hdr)  scratch_free(off_hdr);
                         if (idx_hdr)  scratch_free(idx_hdr);
                         scratch_free(rg_hdr);
+                        HOL_DISCARD_RESULT();
                         result = ray_error("nyi", err_tag);
                         goto cleanup;
                     }
@@ -21475,6 +22784,7 @@ v2_emit:;
                         if (off_hdr)  scratch_free(off_hdr);
                         if (idx_hdr)  scratch_free(idx_hdr);
                         scratch_free(rg_hdr);
+                        HOL_DISCARD_RESULT();
                         result = hol_vec;
                         goto cleanup;
                     }
@@ -21495,6 +22805,7 @@ v2_emit:;
                 if (off_hdr)  scratch_free(off_hdr);
                 if (idx_hdr)  scratch_free(idx_hdr);
                 scratch_free(rg_hdr);
+                HOL_DISCARD_RESULT();
                 result = ray_error("oom", NULL);
                 goto cleanup;
             }
@@ -21505,6 +22816,7 @@ v2_emit:;
             if (off_hdr)  scratch_free(off_hdr);
             if (idx_hdr)  scratch_free(idx_hdr);
             scratch_free(rg_hdr);
+            #undef HOL_DISCARD_RESULT
         }
 
         /* Finalize null flags after parallel execution.  Holistic slots
@@ -21561,6 +22873,8 @@ v2_emit:;
                     case OP_STDDEV_POP: sfx = "_stddev_pop"; slen = 11; break;
                     case OP_VAR:        sfx = "_var";        slen = 4; break;
                     case OP_VAR_POP:    sfx = "_var_pop";    slen = 8; break;
+                    case OP_VAR_K:      sfx = "_var_k";      slen = 6; break;
+                    case OP_VAR_D:      sfx = "_var_d";      slen = 6; break;
                     case OP_MEDIAN:     sfx = "_median";     slen = 7; break;
                     case OP_QUANTILE:   sfx = "_quantile";   slen = 9; break;
                     case OP_MODE:       sfx = "_mode";       slen = 5; break;
@@ -21599,8 +22913,12 @@ v2_emit:;
     }
 
 sequential_fallback:;
-    /* Sequential path using row-layout HT */
+    /* Sequential path using row-layout HT.  An init that fails part-way
+     * keeps what it allocated (its slots): zeroed first, it is freed here,
+     * since cleanup frees single_ht only once it is final_ht (#1811). */
+    memset(&single_ht, 0, sizeof single_ht);
     if (!group_ht_init(&single_ht, ht_cap, &ght_layout)) {
+        group_ht_free(&single_ht);
         result = ray_error("oom", NULL);
         goto cleanup;
     }
@@ -21644,7 +22962,12 @@ sequential_fallback:;
         int8_t kt = src_col->type;
 
         ray_t* new_col = col_vec_new(src_col, (int64_t)grp_count);
-        if (!new_col || RAY_IS_ERR(new_col)) continue;
+        if (!new_col || RAY_IS_ERR(new_col)) {
+            /* the answer's failure, never a column short (#1811) */
+            ray_release(result);
+            result = new_col ? new_col : ray_error("oom", NULL);
+            goto cleanup;
+        }
         out_col_adopt_str_pool(new_col, src_col);
         /* HT rows hold RAW key cell ids copied from src_col — the
          * output resolves over its dictionary (no-op while runtime). */
@@ -21714,10 +23037,12 @@ sequential_fallback:;
      * Built lazily on first need and reused across all median slots. */
     ray_t** med_out = NULL;
     ray_t* med_hdr = NULL;
-    ray_t* hol_err = NULL;   /* the reprobe's range error or a cancel */
+    ray_t* hol_err = NULL;   /* the reprobe's range error, a cancel or an oom */
     if (ly->agg_flags_any & GHT_AF_HOLISTIC) {
+        HOLISTIC_FAIL_ARM();
         med_out = (ray_t**)scratch_calloc(&med_hdr,
             (size_t)n_aggs * sizeof(ray_t*));
+        if (!med_out) hol_err = ray_error("oom", NULL);
         if (med_out) {
             /* Build row_gid + grp_cnt + idx_buf sequentially.  The
              * seq path runs at small nrows so a single-thread pass is
@@ -21735,6 +23060,7 @@ sequential_fallback:;
             ray_t* pos_hdr_s = NULL;
             int64_t* pos_s = (int64_t*)scratch_alloc(&pos_hdr_s,
                 (size_t)grp_count * sizeof(int64_t));
+            if (!(row_gid && grp_cnt_s && offsets_s && pos_s)) hol_err = ray_error("oom", NULL);
             if (row_gid && grp_cnt_s && offsets_s && pos_s) {
                 uint8_t reprobe_nullable_s = 0;   /* 0/1: any key may be null */
                 for (uint32_t k = 0; k < n_keys; k++)
@@ -21748,9 +23074,10 @@ sequential_fallback:;
                     reprobe_pool = (const void**)scratch_alloc(&hol_stage_hdr,
                         (size_t)n_keys * sizeof(void*));
                     if (!reprobe_pool) {
-                        scratch_free(rg_hdr); scratch_free(cnt_hdr_s);
-                        scratch_free(off_hdr_s); scratch_free(pos_hdr_s);
-                        result = ray_error("oom", NULL); goto cleanup;
+                        /* the fill's own exit: its buffers below, then the
+                         * columns and the result with hol_err */
+                        hol_err = ray_error("oom", NULL);
+                        goto hol_fill_done;
                     }
                 }
                 derive_key_pool(ly, key_vecs, reprobe_pool);
@@ -21790,6 +23117,7 @@ sequential_fallback:;
                 ray_t* ix_hdr_s = NULL;
                 int64_t* idx_buf_s = hol_err ? NULL : (int64_t*)scratch_alloc(&ix_hdr_s,
                     (size_t)(total_s > 0 ? total_s : 1) * sizeof(int64_t));
+                if (!idx_buf_s && !hol_err) hol_err = ray_error("oom", NULL);
                 if (idx_buf_s) {
                     for (int64_t i = 0; i < n_scan; i++) {
                         int64_t row = match_idx ? match_idx[i] : i;
@@ -21830,20 +23158,28 @@ sequential_fallback:;
                                 agg_vecs[a], aop, idx_buf_s, offsets_s,
                                 grp_cnt_s, (int64_t)grp_count);
                         }
-                        med_out[a] = hol_vec;  /* NULL or RAY_IS_ERR handled below */
+                        /* NULL: a type the kernel does not take, the
+                         * column skipped below; an error (oom, cancel) is
+                         * the answer */
+                        if (hol_vec && RAY_IS_ERR(hol_vec)) { hol_err = hol_vec; break; }
+                        med_out[a] = hol_vec;
                     }
                     scratch_free(ix_hdr_s);
                 }
                 scratch_free(hol_stage_hdr);   /* NULL (inline staging) → no-op */
             }
+        hol_fill_done:
             scratch_free(rg_hdr);
             scratch_free(cnt_hdr_s);
             scratch_free(off_hdr_s);
             scratch_free(pos_hdr_s);
         }
+        HOLISTIC_FAIL_DISARM();
     }
     if (hol_err) {
-        scratch_free(med_hdr);   /* no column was filled */
+        /* the columns filled before the failure */
+        for (uint32_t a = 0; med_out && a < n_aggs; a++) ray_release(med_out[a]);
+        scratch_free(med_hdr);
         ray_release(result);
         result = hol_err;
         goto cleanup;
@@ -21859,6 +23195,7 @@ sequential_fallback:;
             case OP_AVG:
             case OP_STDDEV: case OP_STDDEV_POP:
             case OP_VAR: case OP_VAR_POP:
+            case OP_VAR_K: case OP_VAR_D:
             case OP_PEARSON_CORR:
             case OP_COV: case OP_SCOV:
             case OP_WSUM: case OP_WAVG:
@@ -21903,7 +23240,18 @@ sequential_fallback:;
             continue;
         } else {
             new_col = ray_vec_new(out_type, (int64_t)grp_count);
-            if (!new_col || RAY_IS_ERR(new_col)) continue;
+            if (!new_col || RAY_IS_ERR(new_col)) {
+                /* the answer's failure, never a column short (#1811): the
+                 * holistic columns not yet attached go with the result */
+                if (med_out) {
+                    for (uint32_t b = 0; b < n_aggs; b++)
+                        if (med_out[b] && !RAY_IS_ERR(med_out[b])) ray_release(med_out[b]);
+                    scratch_free(med_hdr);
+                }
+                ray_release(result);
+                result = new_col ? new_col : ray_error("oom", NULL);
+                goto cleanup;
+            }
             /* SYM MIN/MAX/FIRST/LAST emit RAW cell ids accumulated from
              * agg_col — the output resolves over its dictionary. */
             if (out_type == RAY_SYM)
@@ -21911,7 +23259,7 @@ sequential_fallback:;
             new_col->len = (int64_t)grp_count;
         }
 
-        int8_t s = ly->agg_val_slot[a]; /* unified accum slot */
+        int8_t s = ght_emit_slot(ly->agg_val_slot[a]); /* unified accum slot */
         /* Holistic agg (OP_MEDIAN / OP_TOP_N / OP_BOT_N) is already
          * filled — skip row-layout reads.  Naming + add_col below
          * still applies. */
@@ -21970,19 +23318,15 @@ sequential_fallback:;
                                    : (double)ROW_RD_I64(row, ly->off_sum, s);
                         break;
                     case OP_VAR: case OP_VAR_POP:
-                    case OP_STDDEV: case OP_STDDEV_POP: {
-                        bool insuf = (agg_op == OP_VAR || agg_op == OP_STDDEV) ? nn <= 1 : nn <= 0;
-                        if (insuf) { v = NULL_F64; ray_vec_set_null(new_col, gi, true); break; }
-                        double sum_val = is_f64 ? ROW_RD_F64(row, ly->off_sum, s)
-                                                : (double)ROW_RD_I64(row, ly->off_sum, s);
-                        double sq_val = ly->off_sumsq ? ROW_RD_F64(row, ly->off_sumsq, s) : 0.0;
-                        double mean = sum_val / nn;
-                        double var_pop = sq_val / nn - mean * mean;
-                        if (var_pop < 0) var_pop = 0;
-                        if (agg_op == OP_VAR_POP) v = var_pop;
-                        else if (agg_op == OP_VAR) v = var_pop * nn / (nn - 1);
-                        else if (agg_op == OP_STDDEV_POP) v = sqrt(var_pop);
-                        else v = sqrt(var_pop * nn / (nn - 1));
+                    case OP_STDDEV: case OP_STDDEV_POP:
+                    case OP_VAR_K: case OP_VAR_D: {
+                        /* about the slot's k, sums in double for every type
+                         * (ght_var_add, #1666) */
+                        bool vnull;
+                        v = ray_var_final(agg_op, nn, ROW_RD_F64(row, ly->off_sum, s),
+                                          ly->off_sumsq ? ROW_RD_F64(row, ly->off_sumsq, s) : 0.0,
+                                          is_f64, ly->off_var_k ? ROW_RD_I64(row, ly->off_var_k, s) : 0, &vnull);
+                        if (vnull) { v = NULL_F64; ray_vec_set_null(new_col, gi, true); }
                         break;
                     }
                     case OP_PEARSON_CORR:
@@ -21992,7 +23336,8 @@ sequential_fallback:;
                     case OP_WAVG: {
                         if ((agg_op == OP_PEARSON_CORR || agg_op == OP_SCOV) && nn < 2) { v = NULL_F64; ray_vec_set_null(new_col, gi, true); break; }
                         if ((agg_op == OP_COV || agg_op == OP_WAVG) && nn < 1) { v = NULL_F64; ray_vec_set_null(new_col, gi, true); break; }
-                        double sx  = is_f64 ? ROW_RD_F64(row, ly->off_sum,    s)
+                        /* a co-moment slot sums doubles whatever its types (#1847) */
+                        double sx  = is_f64 || agg_is_comoment_agg(agg_op) ? ROW_RD_F64(row, ly->off_sum, s)
                                             : (double)ROW_RD_I64(row, ly->off_sum, s);
                         double sxx = ly->off_sumsq ? ROW_RD_F64(row, ly->off_sumsq, s) : 0.0;
                         double sy  = ly->off_sum_y   ? ROW_RD_F64(row, ly->off_sum_y,   s) : 0.0;
@@ -22001,15 +23346,12 @@ sequential_fallback:;
                         /* Divisor = number of accumulated (x,y) pairs (see the
                          * radix emitter): nn on nullable layouts, cnt otherwise. */
                         double dn  = (double)nn;
-                        double num = dn * sxy - sx * sy;
-                        double dx  = dn * sxx - sx * sx;
-                        double dy  = dn * syy - sy * sy;
                         if (agg_op == OP_WSUM) { v = sxy; break; }
                         if (agg_op == OP_WAVG) { if (sx == 0.0) { v = NULL_F64; break; } v = sxy / sx; break; }
-                        if (agg_op == OP_COV) { v = (sxy - sx * sy / dn) / dn; break; }
-                        if (agg_op == OP_SCOV) { v = (sxy - sx * sy / dn) / (dn - 1.0); break; }
-                        if (dx <= 0.0 || dy <= 0.0) { v = NULL_F64; break; }
-                        v = num / sqrt(dx * dy);
+                        if (agg_op == OP_COV) { v = ray_comom_cov(dn, sx, sy, sxy, dn); break; }
+                        if (agg_op == OP_SCOV) { v = ray_comom_cov(dn, sx, sy, sxy, dn - 1.0); break; }
+                        /* about the slot's pivot (#1870); a side with no spread is NaN */
+                        v = ray_comom_pearson(dn, sx, sy, sxx, syy, sxy);
                         break;
                     }
                     default: v = 0.0; break;
@@ -22091,6 +23433,8 @@ sequential_fallback:;
                 case OP_STDDEV_POP: nsfx = "_stddev_pop"; nslen = 11; break;
                 case OP_VAR:        nsfx = "_var";        nslen = 4; break;
                 case OP_VAR_POP:    nsfx = "_var_pop";    nslen = 8; break;
+                case OP_VAR_K:      nsfx = "_var_k";      nslen = 6; break;
+                case OP_VAR_D:      nsfx = "_var_d";      nslen = 6; break;
                 case OP_MEDIAN:     nsfx = "_median";     nslen = 7; break;
                 case OP_QUANTILE:   nsfx = "_quantile";   nslen = 9; break;
                 case OP_MODE:       nsfx = "_mode";       nslen = 5; break;
@@ -22735,9 +24079,12 @@ static bool pp_wide_avg_split(ray_t** partp, int64_t si, int64_t mi, int64_t ci,
     }
     if (ok) {
         c0->len = c1->len = c2->len = n;
-        ray_table_set_col_idx(part, si, c0);
-        ray_table_set_col_idx(part, mi, c1);
-        part = ray_table_add_col(part, hi_name, c2);
+        if (ray_table_set_col_idx(part, si, c0) != RAY_OK ||
+            ray_table_set_col_idx(part, mi, c1) != RAY_OK) {   /* the column not replaced is the failure (#1864) */
+            ray_release(part);   /* ours, as add_col below would consume it */
+            part = NULL;
+        } else
+            part = ray_table_add_col(part, hi_name, c2);
         if (!part || RAY_IS_ERR(part)) {
             if (part) ray_error_free(part);
             part = NULL;
@@ -22751,6 +24098,96 @@ static bool pp_wide_avg_split(ray_t** partp, int64_t si, int64_t mi, int64_t ci,
     return ok;
 }
 
+/* The variance partials of a merge table, combined per group (#1666).  Each
+ * row is a partition's (or the running result's) state of one STDDEV/VAR
+ * column: its count n, K (a value of the group, as a double), D (the mean
+ * about K) and its population variance.  Rows fold in row order, grouped by
+ * the key columns as agg_group_keys groups them, by the Chan update
+ *   delta = (K_r + D_r) - (K + D)      (K_r - K first: values of the data)
+ *   D    += delta * n_r / (N + n_r)
+ *   M2   += n_r * var_r + delta^2 * N * n_r / (N + n_r)
+ * and every row of a group then holds the group's K, D and M2 / N, which
+ * the merge takes as FIRST (its count merges as a SUM).  A group with no
+ * value yet (n = 0 everywhere: absent, or all null) stays null.  Four
+ * doubles per group; false on a shape it cannot read (the caller bails to
+ * the concat path), and false with *cancelled set when the query was
+ * cancelled while it grouped (the caller answers `cancel`, #1780). */
+static bool pp_var_fold(ray_t* mt, uint32_t n_keys, uint32_t n_std, const uint8_t* k_slot,
+                        const uint8_t* d_slot, const uint8_t* vp_slot, const uint8_t* cnt_slot,
+                        bool* cancelled) {
+    int64_t nr = ray_table_nrows(mt);
+    if (nr <= 0) return true;
+    agg_groups_t gr = { 0 };
+    int64_t ng = 1;
+    if (n_keys) {
+        ray_t* kc_hdr = NULL;
+        ray_t** kc = (ray_t**)scratch_alloc(&kc_hdr, n_keys * sizeof(ray_t*));
+        if (!kc) return false;
+        for (uint32_t k = 0; k < n_keys; k++) {
+            kc[k] = ray_table_col_idx(mt, (int64_t)k);
+            if (!kc[k] || RAY_IS_ERR(kc[k])) { scratch_free(kc_hdr); return false; }
+        }
+        int rc = agg_group_keys(kc, n_keys, nr, &gr);
+        scratch_free(kc_hdr);
+        if (rc != 0) { *cancelled = rc == AGG_KEYS_CANCELLED; return false; }
+        ng = gr.ngroups;
+    }
+    ray_t* st_hdr = NULL;
+    double* st = (double*)scratch_alloc(&st_hdr, (size_t)ng * 4 * sizeof(double));
+    bool ok = st != NULL;
+    for (uint32_t i = 0; ok && i < n_std; i++) {
+        ray_t* kv = ray_table_col_idx(mt, (int64_t)n_keys + k_slot[i]);
+        ray_t* dv = ray_table_col_idx(mt, (int64_t)n_keys + d_slot[i]);
+        ray_t* vv = ray_table_col_idx(mt, (int64_t)n_keys + vp_slot[i]);
+        ray_t* cv = ray_table_col_idx(mt, (int64_t)n_keys + cnt_slot[i]);
+        ray_t* cols[4] = { kv, dv, vv, cv };
+        for (int c = 0; c < 4; c++)
+            if (!cols[c] || RAY_IS_ERR(cols[c]) || cols[c]->len != nr ||
+                (cols[c]->attrs & RAY_ATTR_SLICE) || cols[c]->type != (c < 3 ? RAY_F64 : RAY_I64))
+                ok = false;
+        if (!ok) break;
+        double* K = (double*)ray_data(kv);
+        double* D = (double*)ray_data(dv);
+        double* V = (double*)ray_data(vv);
+        const int64_t* C = (const int64_t*)ray_data(cv);
+        memset(st, 0, (size_t)ng * 4 * sizeof(double));
+        for (int64_t r = 0; r < nr; r++) {
+            if (C[r] <= 0) continue;
+            double* x = st + 4 * (n_keys ? gr.gids[r] : 0);
+            double n = (double)C[r];
+            if (x[0] == 0) { x[0] = n; x[1] = K[r]; x[2] = D[r]; x[3] = V[r] * n; continue; }
+            double tot = x[0] + n;
+            /* the difference of the K first, held so that the release
+             * profile's -fassociative-math cannot regroup it into
+             * (K_r + D_r) - (K + D), which cancels at magnitude */
+            volatile double dk = K[r] - x[1];
+            double delta = dk + (D[r] - x[2]);
+            x[2] += delta * n / tot;
+            x[3] += V[r] * n + delta * delta * (x[0] * n / tot);
+            x[0] = tot;
+        }
+        for (int64_t r = 0; r < nr; r++) {
+            const double* x = st + 4 * (n_keys ? gr.gids[r] : 0);
+            if (x[0] == 0) {
+                K[r] = D[r] = V[r] = NULL_F64;
+                ray_vec_set_null(kv, r, true);
+                ray_vec_set_null(dv, r, true);
+                ray_vec_set_null(vv, r, true);
+                continue;
+            }
+            double vp = x[3] / x[0];
+            K[r] = x[1]; D[r] = x[2];
+            /* an intermediate that overflowed is +inf here, a value the
+             * merge's FIRST keeps (a null would read as an absent one), and
+             * the final read makes it 0Nf, never a number (#1669) */
+            V[r] = !isfinite(vp) || !isfinite(x[2]) ? INFINITY : vp < 0 ? 0 : vp;
+        }
+    }
+    scratch_free(st_hdr);
+    if (n_keys) agg_groups_free(&gr);
+    return ok;
+}
+
 /* --------------------------------------------------------------------------
  * exec_group_per_partition — per-partition GROUP BY with merge
  *
@@ -22760,8 +24197,11 @@ static bool pp_wide_avg_split(ray_t** partp, int64_t si, int64_t mi, int64_t ci,
  * Merge ops: SUM→SUM, COUNT→SUM, MIN→MIN, MAX→MAX, FIRST→FIRST, LAST→LAST.
  * AVG: decomposed into SUM+N per partition, merged, then divided, where N is
  *   the input's non-null count (a SUM of its not-null indicator).
- * STDDEV/VAR: decomposed into SUM(x)+SUM(x²)+N per partition,
- *   merged with SUM, then final variance/stddev computed from merged totals.
+ * STDDEV/VAR: each partition ships its variance state, OP_VAR_K (k, a value
+ *   of the group, as a double) + OP_VAR_D (the mean about it) + OP_VAR_POP +
+ *   N, and pp_var_fold combines the partials with the Chan update before the
+ *   merge takes them as FIRST (#1666): the same accuracy as one in-memory
+ *   group, at any magnitude, groups present in any subset of partitions.
  *
  * Pushed-down WHERE (g->selection set): the global selection covers the parted
  * table's concatenated row space in segment order.  It is flattened once to a
@@ -22810,8 +24250,9 @@ exec_group_per_partition(ray_graph_t* g, ray_t* parted_tbl, ray_op_ext_t* ext,
         else if (aop == OP_STDDEV || aop == OP_STDDEV_POP ||
                  aop == OP_VAR || aop == OP_VAR_POP) n_std++;
     }
-    /* + the first-row slot, + two hidden slots per wide AVG (pp_wide_avg_split) */
-    uint32_t part_n_aggs_max = n_aggs + 3 * n_avg + 2 * n_std + 1;
+    /* + the first-row slot, + two hidden slots per wide AVG (pp_wide_avg_split),
+     * + three per STDDEV/VAR (OP_VAR_D, its count, OP_VAR_POP) */
+    uint32_t part_n_aggs_max = n_aggs + 3 * n_avg + 3 * n_std + 1;
 
     size_t key_n = n_keys ? n_keys : 1;             /* min-1 guarded */
     size_t agg_n = n_aggs ? n_aggs : 1;
@@ -22844,11 +24285,12 @@ exec_group_per_partition(ray_graph_t* g, ray_t* parted_tbl, ray_op_ext_t* ext,
 
     /* per-agg decomposition carves (sized n_aggs) */
     ray_t *avg_idx_hdr = NULL, *std_idx_hdr = NULL, *std_orig_op_hdr = NULL,
-          *std_sq_slot_hdr = NULL, *std_cnt_slot_hdr = NULL;
+          *std_sq_slot_hdr = NULL, *std_cnt_slot_hdr = NULL, *std_vp_slot_hdr = NULL;
     uint8_t*  avg_idx      = scratch_alloc(&avg_idx_hdr,      agg_n * sizeof(uint8_t));
     uint8_t*  std_idx      = scratch_alloc(&std_idx_hdr,      agg_n * sizeof(uint8_t));
     uint16_t* std_orig_op  = scratch_alloc(&std_orig_op_hdr,  agg_n * sizeof(uint16_t));
-    uint8_t*  std_sq_slot  = scratch_alloc(&std_sq_slot_hdr,  agg_n * sizeof(uint8_t));
+    uint8_t*  std_sq_slot  = scratch_alloc(&std_sq_slot_hdr,  agg_n * sizeof(uint8_t));   /* OP_VAR_D */
+    uint8_t*  std_vp_slot  = scratch_alloc(&std_vp_slot_hdr,  agg_n * sizeof(uint8_t));   /* OP_VAR_POP */
     uint8_t*  std_cnt_slot = scratch_alloc(&std_cnt_slot_hdr, agg_n * sizeof(uint8_t));
     ray_t* cnt_nn_hdr = NULL;   /* per count slot (AVG's, then STDDEV/VAR's): counts non-nulls */
     uint8_t*  cnt_nn       = scratch_alloc(&cnt_nn_hdr,       agg_n * sizeof(uint8_t));
@@ -22861,12 +24303,11 @@ exec_group_per_partition(ray_graph_t* g, ray_t* parted_tbl, ray_op_ext_t* ext,
 
     /* decomposed per-partition/merge slot carves (sized part_n_aggs_max) */
     ray_t *part_ops_hdr = NULL, *merge_ops_hdr = NULL, *part_agg_syms_hdr = NULL,
-          *part_needs_sq_hdr = NULL, *agg_name_ids_hdr = NULL, *pagg_ins_hdr = NULL,
+          *agg_name_ids_hdr = NULL, *pagg_ins_hdr = NULL,
           *magg_ins_hdr = NULL, *unique_agg_hdr = NULL;
     uint16_t* part_ops      = scratch_alloc(&part_ops_hdr,      pna_n * sizeof(uint16_t));
     uint16_t* merge_ops     = scratch_alloc(&merge_ops_hdr,     pna_n * sizeof(uint16_t));
     int64_t*  part_agg_syms = scratch_alloc(&part_agg_syms_hdr, pna_n * sizeof(int64_t));
-    int*      part_needs_sq = scratch_alloc(&part_needs_sq_hdr, pna_n * sizeof(int));
     int64_t*  agg_name_ids  = scratch_alloc(&agg_name_ids_hdr,  pna_n * sizeof(int64_t));
     ray_op_t** pagg_ins     = scratch_alloc(&pagg_ins_hdr,      pna_n * sizeof(ray_op_t*));
     ray_op_t** magg_ins     = scratch_alloc(&magg_ins_hdr,      pna_n * sizeof(ray_op_t*));
@@ -22877,8 +24318,8 @@ exec_group_per_partition(ray_graph_t* g, ray_t* parted_tbl, ray_op_ext_t* ext,
                                         (key_n + pna_n) * sizeof(int64_t));
 
     if (!mc_sym_ids || !pk_syms || !pkeys || !mkeys || !avg_idx || !std_idx ||
-        !std_orig_op || !std_sq_slot || !std_cnt_slot || !cnt_nn || !wide_slot || !part_ops ||
-        !merge_ops || !part_agg_syms || !part_needs_sq || !agg_name_ids ||
+        !std_orig_op || !std_sq_slot || !std_vp_slot || !std_cnt_slot || !cnt_nn || !wide_slot || !part_ops ||
+        !merge_ops || !part_agg_syms || !agg_name_ids ||
         !pagg_ins || !magg_ins || !unique_agg || !mcol_names)
         goto pp_cleanup;
 
@@ -22972,7 +24413,8 @@ exec_group_per_partition(ray_graph_t* g, ray_t* parted_tbl, ray_op_ext_t* ext,
     }
 
     /* Decomposition: AVG(x) → SUM(x) + COUNT(x).
-     * STDDEV/VAR(x) → SUM(x) + SUM(x²) + COUNT(x).
+     * STDDEV/VAR(x) → VAR_K(x) + VAR_D(x) + COUNT(x) + VAR_POP(x), the
+     * partition's variance state (pp_var_fold merges it).
      * COUNT(x) here is the NON-NULL count (SUM skips null x, so the divisor
      * must too).  OP_COUNT is the group row count (nulls included), so it is
      * used only for a partition whose segment cannot hold nulls; otherwise
@@ -22992,17 +24434,17 @@ exec_group_per_partition(ray_graph_t* g, ray_t* parted_tbl, ray_op_ext_t* ext,
             avg_idx[n_avg++] = a;
         } else if (aop == OP_STDDEV || aop == OP_STDDEV_POP ||
                    aop == OP_VAR || aop == OP_VAR_POP) {
-            part_ops[a] = OP_SUM;     /* partition: compute SUM(x) */
+            part_ops[a] = OP_VAR_K;   /* partition: its k, as a double */
             std_orig_op[n_std] = aop;
             std_idx[n_std++] = a;
         } else {
             part_ops[a] = aop;
         }
     }
-    /* Append SUM(x²) for each STDDEV/VAR slot. */
+    /* Append VAR_D (the mean about k) for each STDDEV/VAR slot. */
     for (uint32_t i = 0; i < n_std; i++) {
         std_sq_slot[i] = part_n_aggs;
-        part_ops[part_n_aggs++] = OP_SUM;  /* SUM(x²) */
+        part_ops[part_n_aggs++] = OP_VAR_D;
     }
     /* Append the count of each AVG column, then of each STDDEV/VAR column.
      * OP_COUNT counts rows, nulls included, while SUM(x) and SUM(x²) skip
@@ -23022,6 +24464,11 @@ exec_group_per_partition(ray_graph_t* g, ray_t* parted_tbl, ray_op_ext_t* ext,
             : !pp_input_null_free(parted_tbl, agg_syms[a], n_parts);
         std_cnt_slot[i] = part_n_aggs;
         part_ops[part_n_aggs++] = cnt_nn[n_avg + i] ? OP_SUM : OP_COUNT;
+    }
+    /* and the population variance of each STDDEV/VAR column */
+    for (uint32_t i = 0; i < n_std; i++) {
+        std_vp_slot[i] = part_n_aggs;
+        part_ops[part_n_aggs++] = OP_VAR_POP;
     }
 
     /* First-row slot: an unordered `take: N` (group_limit > 0) keeps the
@@ -23119,20 +24566,21 @@ exec_group_per_partition(ray_graph_t* g, ray_t* parted_tbl, ray_op_ext_t* ext,
     }
     for (uint32_t i = 0; i < n_avg; i++)
         if (wide_slot[i]) merge_ops[wide_slot[i]] = merge_ops[wide_hi[i]] = OP_SUM;
+    /* pp_var_fold writes each group's combined state to all its rows */
+    for (uint32_t i = 0; i < n_std; i++)
+        merge_ops[std_idx[i]] = merge_ops[std_sq_slot[i]] = merge_ops[std_vp_slot[i]] = OP_FIRST;
 
     /* Agg input syms for the decomposed ops.
      * AVG's COUNT uses same input column as the AVG itself.
      * STDDEV's SUM(x²) and COUNT use same input column as the STDDEV. */
-    /* part_agg_syms/part_needs_sq carved above (sized part_n_aggs_max).
-     * part_needs_sq flags slots that need an x*x graph node (for SUM(x²)). */
-    memset(part_needs_sq, 0, pna_n * sizeof(int));
+    /* part_agg_syms carved above (sized part_n_aggs_max). */
 
     for (uint32_t a = 0; a < n_aggs; a++)
         part_agg_syms[a] = agg_syms[a];
-    /* SUM(x²) slots for STDDEV/VAR */
+    /* VAR_D and VAR_POP slots for STDDEV/VAR: the same input */
     for (uint32_t i = 0; i < n_std; i++) {
         part_agg_syms[std_sq_slot[i]] = agg_syms[std_idx[i]];
-        part_needs_sq[std_sq_slot[i]] = 1;
+        part_agg_syms[std_vp_slot[i]] = agg_syms[std_idx[i]];
     }
     /* COUNT slots for AVG */
     for (uint32_t i = 0; i < n_avg; i++)
@@ -23296,7 +24744,7 @@ exec_group_per_partition(ray_graph_t* g, ray_t* parted_tbl, ray_op_ext_t* ext,
              * borrow_syms, which is already deduplicated.) */
             (void)unique_agg;
             ray_t* sub = ray_table_new((int64_t)(n_borrow + n_keys + n_aggs + 1));
-            if (!sub || RAY_IS_ERR(sub)) goto batch_fail;
+            if (!sub || RAY_IS_ERR(sub)) { ray_error_free(sub); goto batch_fail; }
 
             int64_t part_nrows = -1;
             int64_t fill_budget = GRP_NULL_FILL_BUDGET;     /* one sub-table's fills live at a time */
@@ -23440,16 +24888,6 @@ exec_group_per_partition(ray_graph_t* g, ray_t* parted_tbl, ray_op_ext_t* ext,
             /* strlen is null exactly when its STR/SYM source is null.
              * The auxiliary count scans that source directly: its null
              * predicate can run by range without decoding a strlen vector. */
-            for (uint32_t j = 0; j < n_std; j++) {
-                uint8_t sq = std_sq_slot[j];
-                ray_op_t* x = pagg_ins[sq];
-                /* STDDEV/VAR is inherently F64 (mean, sqrt).  Cast input to
-                 * F64 before squaring so SUM(x²) is F64 across partitions —
-                 * readout below assumes F64 sumsq.  Also avoids I64 overflow
-                 * for large x (matters near INT_MAX). */
-                ray_op_t* xf = (x->out_type == RAY_F64) ? x : ray_cast(pg, x, RAY_F64);
-                pagg_ins[sq] = ray_mul(pg, xf, xf);
-            }
             /* SUM over TIME emits TIME (4 bytes) on both engines, while the
              * readout below takes every non-F64 sum partial as I64 (and a
              * clock-value sum overflows 32 bits within a few thousand rows):
@@ -23462,6 +24900,10 @@ exec_group_per_partition(ray_graph_t* g, ray_t* parted_tbl, ray_op_ext_t* ext,
                     if (!pagg_ins[a]) { ray_graph_free(pg); pp_release_sub(g, sub); goto batch_fail; }
                 }
             }
+            /* A STDDEV/VAR column's VAR_K, VAR_D and VAR_POP read one input
+             * node: one accumulation, so VAR_D is about VAR_K's k. */
+            for (uint32_t j = 0; j < n_std; j++)
+                pagg_ins[std_sq_slot[j]] = pagg_ins[std_vp_slot[j]] = pagg_ins[std_idx[j]];
             /* The non-null count slots of nullable inputs (AVG's, then
              * STDDEV/VAR's): SUM of the input's not-null indicator as I64. */
             for (uint32_t j = 0; j < n_avg + n_std; j++) {
@@ -23565,7 +25007,7 @@ exec_group_per_partition(ray_graph_t* g, ray_t* parted_tbl, ray_op_ext_t* ext,
         if (merge_tbl) { ray_release(merge_tbl); merge_tbl = NULL; }
         merge_tbl = ray_table_new((int64_t)(n_keys + part_n_aggs));
         if (!merge_tbl || RAY_IS_ERR(merge_tbl)) {
-            merge_tbl = NULL; goto batch_fail;
+            ray_error_free(merge_tbl); merge_tbl = NULL; goto batch_fail;
         }
 
         /* Key columns.  Read by position: running keeps key k at column k,
@@ -23818,6 +25260,14 @@ exec_group_per_partition(ray_graph_t* g, ray_t* parted_tbl, ray_op_ext_t* ext,
             bp[i] = NULL;
         }
 
+        /* The variance partials, combined per group (pp_var_fold) */
+        bool var_cancelled = false;
+        if (n_std && !pp_var_fold(merge_tbl, n_keys, n_std, std_idx, std_sq_slot,
+                                  std_vp_slot, std_cnt_slot, &var_cancelled)) {
+            if (var_cancelled) ret = ray_error("cancel", NULL);
+            goto batch_fail;
+        }
+
         /* Pass 3: merge GROUP BY */
         ray_graph_t* mg = ray_graph_new(merge_tbl);
         if (!mg) goto batch_fail;
@@ -23839,14 +25289,24 @@ exec_group_per_partition(ray_graph_t* g, ray_t* parted_tbl, ray_op_ext_t* ext,
         running = new_running;
 
         if (!running || RAY_IS_ERR(running)) {
+            /* the concat fallback runs; the merge's error goes with it */
+            ray_error_free(running);
+            running = NULL;
             ray_release(merge_tbl);
             goto pp_cleanup;
         }
 
         /* Rename running's agg columns back to the original partial names.
          * Without this, each merge adds an extra suffix (e.g. v1_sum → v1_sum_sum). */
-        for (uint32_t a = 0; a < part_n_aggs; a++)
-            ray_table_set_col_name(running, (int64_t)n_keys + a, agg_name_ids[a]);
+        bool renamed = true;
+        for (uint32_t a = 0; a < part_n_aggs && renamed; a++)
+            renamed = ray_table_set_col_name(running, (int64_t)n_keys + a, agg_name_ids[a]) == RAY_OK;
+        if (!renamed) {   /* a name not set is the failure: the concat fallback runs (#1864) */
+            ray_release(running);
+            running = NULL;
+            ray_release(merge_tbl);
+            goto pp_cleanup;
+        }
 
         continue;
 
@@ -23891,6 +25351,7 @@ batch_fail:
     ray_t* result = running;
 
     if (!result || RAY_IS_ERR(result)) {
+        ray_error_free(result);   /* the concat fallback runs */
         if (merge_tbl) ray_release(merge_tbl);
         goto pp_cleanup;
     }
@@ -23930,6 +25391,7 @@ batch_fail:
     if (has_avg || has_stddev || frow_sym >= 0) {   /* drops the decomposed and hidden slots */
         ray_t* trimmed = ray_table_new((int64_t)(n_keys + n_aggs));
         if (!trimmed || RAY_IS_ERR(trimmed)) {
+            ray_error_free(trimmed);
             ray_release(result);
             if (merge_tbl) ray_release(merge_tbl);
             goto pp_cleanup;
@@ -23978,6 +25440,7 @@ batch_fail:
                 int64_t nrows = sum_col->len;
                 ray_t* avg_col = ray_vec_new(RAY_F64, nrows);
                 if (!avg_col || RAY_IS_ERR(avg_col)) {
+                    ray_error_free(avg_col);   /* the concat fallback runs */
                     ray_release(trimmed); ray_release(result);
                     if (merge_tbl) ray_release(merge_tbl);
                     goto pp_cleanup;
@@ -24030,36 +25493,32 @@ batch_fail:
                 trimmed = ray_table_add_col(trimmed, nm, avg_col);
                 ray_release(avg_col);
             } else if (is_std_slot) {
-                /* STDDEV/VAR from merged SUM(x), SUM(x²), COUNT(x):
-                 * var_pop = SUM_SQ/N - (SUM/N)²
-                 * var_samp = var_pop * N/(N-1)
-                 * stddev_pop = sqrt(var_pop), stddev_samp = sqrt(var_samp) */
-                int64_t sum_ci = c;
-                int64_t sq_ci  = (int64_t)n_keys + std_sq_slot[std_i];
+                /* STDDEV/VAR from the merged state (pp_var_fold): the
+                 * population variance and the non-null count
+                 *   var_samp = var_pop * N/(N-1)
+                 *   dev_pop = sqrt(var_pop), stddev_samp = sqrt(var_samp) */
+                int64_t vp_ci  = (int64_t)n_keys + std_vp_slot[std_i];
                 int64_t cnt_ci = (int64_t)n_keys + std_cnt_slot[std_i];
-                ray_t* sum_col = ray_table_col_idx(result, sum_ci);
-                ray_t* sq_col  = (sq_ci < rncols) ? ray_table_col_idx(result, sq_ci) : NULL;
+                ray_t* vp_col  = (vp_ci < rncols) ? ray_table_col_idx(result, vp_ci) : NULL;
                 ray_t* cnt_col = (cnt_ci < rncols) ? ray_table_col_idx(result, cnt_ci) : NULL;
-                ray_t* rd[3] = { sum_col, sq_col, cnt_col };
-                ray_t* rd_err = group_first_err(rd, 3);
+                ray_t* rd[2] = { vp_col, cnt_col };
+                ray_t* rd_err = group_first_err(rd, 2);
                 if (rd_err) {
                     ray_release(trimmed); ray_release(result);
                     if (merge_tbl) ray_release(merge_tbl);
                     ret = rd_err;
                     goto pp_cleanup;
                 }
-                if (!sum_col || !sq_col || !cnt_col) {
-                    if (sum_col) {
-                        ray_retain(sum_col);
-                        trimmed = ray_table_add_col(trimmed, nm, sum_col);
-                        ray_release(sum_col);
-                    }
-                    continue;
+                if (!vp_col || !cnt_col || vp_col->type != RAY_F64 || cnt_col->type != RAY_I64) {
+                    ray_release(trimmed); ray_release(result);
+                    if (merge_tbl) ray_release(merge_tbl);
+                    goto pp_cleanup;
                 }
 
-                int64_t nrows = sum_col->len;
+                int64_t nrows = vp_col->len;
                 ray_t* out_col = ray_vec_new(RAY_F64, nrows);
                 if (!out_col || RAY_IS_ERR(out_col)) {
+                    ray_error_free(out_col);   /* the concat fallback runs */
                     ray_release(trimmed); ray_release(result);
                     if (merge_tbl) ray_release(merge_tbl);
                     goto pp_cleanup;
@@ -24068,40 +25527,17 @@ batch_fail:
                 double* out = (double*)ray_data(out_col);
 
                 uint16_t orig_op = std_orig_op[std_i];
-                /* SUM(x) is always F64 after merge (SUM produces F64 for F64 input,
-                 * I64 for integer input; SUM(x²) via ray_mul always produces F64). */
-                const double* sq = (const double*)ray_data(sq_col);
+                const double* vpv = (const double*)ray_data(vp_col);
                 const int64_t* cv = (const int64_t*)ray_data(cnt_col);
-                if (sum_col->type == RAY_F64) {
-                    const double* sv = (const double*)ray_data(sum_col);
-                    for (int64_t r = 0; r < nrows; r++) {
-                        double n = (double)cv[r];
-                        if (n <= 0) { out[r] = NULL_F64; ray_vec_set_null(out_col, r, true); continue; }
-                        double mean = sv[r] / n;
-                        double var_pop = sq[r] / n - mean * mean;
-                        if (var_pop < 0) var_pop = 0;
-                        bool insuf = (orig_op == OP_VAR || orig_op == OP_STDDEV) && n <= 1;
-                        if (insuf) { out[r] = NULL_F64; ray_vec_set_null(out_col, r, true); continue; }
-                        if (orig_op == OP_VAR_POP)         out[r] = ray_f64_fin(var_pop);
-                        else if (orig_op == OP_VAR)         out[r] = ray_f64_fin(var_pop * n / (n - 1));
-                        else if (orig_op == OP_STDDEV_POP)  out[r] = ray_f64_fin(sqrt(var_pop));
-                        else /* OP_STDDEV */                out[r] = ray_f64_fin(sqrt(var_pop * n / (n - 1)));
-                    }
-                } else {
-                    const int64_t* sv = (const int64_t*)ray_data(sum_col);
-                    for (int64_t r = 0; r < nrows; r++) {
-                        double n = (double)cv[r];
-                        if (n <= 0) { out[r] = NULL_F64; ray_vec_set_null(out_col, r, true); continue; }
-                        double mean = (double)sv[r] / n;
-                        double var_pop = sq[r] / n - mean * mean;
-                        if (var_pop < 0) var_pop = 0;
-                        bool insuf = (orig_op == OP_VAR || orig_op == OP_STDDEV) && n <= 1;
-                        if (insuf) { out[r] = NULL_F64; ray_vec_set_null(out_col, r, true); continue; }
-                        if (orig_op == OP_VAR_POP)         out[r] = ray_f64_fin(var_pop);
-                        else if (orig_op == OP_VAR)         out[r] = ray_f64_fin(var_pop * n / (n - 1));
-                        else if (orig_op == OP_STDDEV_POP)  out[r] = ray_f64_fin(sqrt(var_pop));
-                        else /* OP_STDDEV */                out[r] = ray_f64_fin(sqrt(var_pop * n / (n - 1)));
-                    }
+                for (int64_t r = 0; r < nrows; r++) {
+                    double n = (double)cv[r];
+                    bool insuf = (orig_op == OP_VAR || orig_op == OP_STDDEV) ? n <= 1 : n <= 0;
+                    if (insuf) { out[r] = NULL_F64; ray_vec_set_null(out_col, r, true); continue; }
+                    double var_pop = vpv[r];
+                    if (orig_op == OP_VAR_POP)         out[r] = ray_f64_fin(var_pop);
+                    else if (orig_op == OP_VAR)         out[r] = ray_f64_fin(var_pop * n / (n - 1));
+                    else if (orig_op == OP_STDDEV_POP)  out[r] = ray_f64_fin(sqrt(var_pop));
+                    else /* OP_STDDEV */                out[r] = ray_f64_fin(sqrt(var_pop * n / (n - 1)));
                 }
                 /* Single-null float model: flip HAS_NULLS for any var/stddev
                  * canonicalized to NULL_F64 (overflow). */
@@ -24130,15 +25566,21 @@ batch_fail:
      * when it has no ext) — so the streaming result is name-for-name identical
      * to the concat fallback and the in-memory path (a select on a bare
      * computed by-key inherits this name directly). */
-    for (uint32_t k = 0; k < n_keys && (int64_t)k < rncols; k++) {
+    bool named = true;
+    for (uint32_t k = 0; k < n_keys && (int64_t)k < rncols && named; k++) {
         ray_op_ext_t* ke = find_ext(g, ext->keys[k]);
-        ray_table_set_col_name(result, (int64_t)k, ke ? ke->sym : (int64_t)k);
+        named = ray_table_set_col_name(result, (int64_t)k, ke ? ke->sym : (int64_t)k) == RAY_OK;
     }
 
     /* Agg column names already fixed by ray_table_set_col_name inside batch loop.
      * Apply final name fixup for the user-facing n_aggs columns (trim decomposed extras). */
-    for (uint32_t a = 0; a < n_aggs && (int64_t)(n_keys + a) < rncols; a++)
-        ray_table_set_col_name(result, (int64_t)n_keys + a, agg_name_ids[a]);
+    for (uint32_t a = 0; a < n_aggs && (int64_t)(n_keys + a) < rncols && named; a++)
+        named = ray_table_set_col_name(result, (int64_t)n_keys + a, agg_name_ids[a]) == RAY_OK;
+    if (!named) {   /* a name not set is the failure: the concat fallback runs (#1864) */
+        ray_release(result);
+        if (merge_tbl) ray_release(merge_tbl);
+        goto pp_cleanup;
+    }
 
     if (merge_tbl) ray_release(merge_tbl);
     ret = result;
@@ -24165,13 +25607,13 @@ pp_cleanup:
     scratch_free(std_idx_hdr);
     scratch_free(std_orig_op_hdr);
     scratch_free(std_sq_slot_hdr);
+    scratch_free(std_vp_slot_hdr);
     scratch_free(std_cnt_slot_hdr);
     scratch_free(cnt_nn_hdr);
     scratch_free(wide_slot_hdr);
     scratch_free(part_ops_hdr);
     scratch_free(merge_ops_hdr);
     scratch_free(part_agg_syms_hdr);
-    scratch_free(part_needs_sq_hdr);
     scratch_free(agg_name_ids_hdr);
     scratch_free(pagg_ins_hdr);
     scratch_free(magg_ins_hdr);

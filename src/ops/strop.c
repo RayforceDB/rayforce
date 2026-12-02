@@ -148,6 +148,8 @@ ray_t* ray_strlen_fn(ray_t* x) {
     if (ray_is_vec(x)) return strlen_vec(x);
     if (x->type == RAY_MAPCOMMON) return strlen_mapcommon(x);
     if (RAY_IS_PARTED(x->type)) return strlen_parted(x);
+    ray_t* el_ = ray_empty_list_as(x, RAY_STR);   /* (list): as the empty STR vector (#1790) */
+    if (el_) { ray_t* r_ = ray_strlen_fn(el_); ray_release(el_); return r_; }
     return ray_error("type", "strlen: expected string or symbol");
 }
 
@@ -257,17 +259,22 @@ static ray_t* string_unary_fn(ray_t* x, uint16_t opcode,
                               ray_op_t* (*ctor)(ray_graph_t*, ray_op_t*)) {
     if (!x || RAY_IS_ERR(x)) return x;
     if (ray_is_lazy(x)) {
-        ray_t* perr = ray_lazy_promote(x);              /* a column reference becomes its scan */
-        if (perr) return perr;
-        ray_op_t* prev = RAY_LAZY_OP(x);
-        if (!prev || (prev->out_type != RAY_STR && prev->out_type != RAY_SYM))
-            return ray_error("type", "string transform: expected string or symbol vector");
-        return ray_lazy_append(x, opcode);
+        /* a handle to extend: x, or a fresh one when x is shared (#1860) */
+        ray_t* own = ray_lazy_own(x);
+        if (!own || RAY_IS_ERR(own)) return own ? own : ray_error("oom", NULL);
+        ray_op_t* prev = RAY_LAZY_OP(own);
+        ray_t* res = (!prev || (prev->out_type != RAY_STR && prev->out_type != RAY_SYM))
+            ? ray_error("type", "string transform: expected string or symbol vector")
+            : ray_lazy_append(own, opcode);
+        if (own != x) ray_release(own);
+        return res;
     }
     if (ray_is_atom(x))
         return string_unary_atom(x, opcode);
-    if (!ray_is_vec(x) || (x->type != RAY_STR && x->type != RAY_SYM))
+    if (!ray_is_vec(x) || (x->type != RAY_STR && x->type != RAY_SYM)) {
+        if (ray_is_empty_list(x)) { ray_retain(x); return x; }   /* (list) in, (list) out (#1790) */
         return ray_error("type", "string transform: expected string or symbol, got %s", ray_type_name(x->type));
+    }
 
     ray_graph_t* g = ray_graph_new(NULL);
     if (!g) return ray_error("oom", NULL);
@@ -350,19 +357,23 @@ ray_t* ray_substr_fn(ray_t** args, int64_t n) {
         return ray_error("type", "substr: length must be an integer atom or I64/I32 vector");
 
     if (ray_is_lazy(str)) {
-        ray_t* perr = ray_lazy_promote(str);            /* a column reference becomes its scan */
-        if (perr) return perr;
-        ray_graph_t* g = RAY_LAZY_GRAPH(str);
-        ray_op_t* prev = RAY_LAZY_OP(str);
-        if (!prev || (prev->out_type != RAY_STR && prev->out_type != RAY_SYM))
+        /* a handle to extend in place: str, or a fresh one when str is
+         * shared (#1860); the result is owned either way */
+        ray_t* own = ray_lazy_own(str);
+        if (!own || RAY_IS_ERR(own)) return own ? own : ray_error("oom", NULL);
+        if (own == str) ray_retain(own);
+        ray_graph_t* g = RAY_LAZY_GRAPH(own);
+        ray_op_t* prev = RAY_LAZY_OP(own);
+        if (!prev || (prev->out_type != RAY_STR && prev->out_type != RAY_SYM)) {
+            ray_release(own);
             return ray_error("type", "substr: expected string or symbol vector");
+        }
         ray_op_t* s = const_node_from_obj(g, start);
         ray_op_t* l = const_node_from_obj(g, len);
         ray_op_t* op = (s && l) ? ray_substr(g, prev, s, l) : NULL;
-        if (!op) return ray_error("oom", NULL);
-        RAY_LAZY_OP(str) = op;
-        ray_retain(str);
-        return str;
+        if (!op) { ray_release(own); return ray_error("oom", NULL); }
+        RAY_LAZY_OP(own) = op;
+        return own;
     }
 
     if (ray_is_atom(str))
@@ -449,19 +460,23 @@ ray_t* ray_replace_fn(ray_t** args, int64_t n) {
         return ray_error("type", "replace: to must be string or symbol atom");
 
     if (ray_is_lazy(str)) {
-        ray_t* perr = ray_lazy_promote(str);            /* a column reference becomes its scan */
-        if (perr) return perr;
-        ray_graph_t* g = RAY_LAZY_GRAPH(str);
-        ray_op_t* prev = RAY_LAZY_OP(str);
-        if (!prev || (prev->out_type != RAY_STR && prev->out_type != RAY_SYM))
+        /* a handle to extend in place: str, or a fresh one when str is
+         * shared (#1860); the result is owned either way */
+        ray_t* own = ray_lazy_own(str);
+        if (!own || RAY_IS_ERR(own)) return own ? own : ray_error("oom", NULL);
+        if (own == str) ray_retain(own);
+        ray_graph_t* g = RAY_LAZY_GRAPH(own);
+        ray_op_t* prev = RAY_LAZY_OP(own);
+        if (!prev || (prev->out_type != RAY_STR && prev->out_type != RAY_SYM)) {
+            ray_release(own);
             return ray_error("type", "replace: expected string or symbol vector");
+        }
         ray_op_t* f = const_node_from_obj(g, from);
         ray_op_t* t = const_node_from_obj(g, to);
         ray_op_t* op = (f && t) ? ray_replace(g, prev, f, t) : NULL;
-        if (!op) return ray_error("oom", NULL);
-        RAY_LAZY_OP(str) = op;
-        ray_retain(str);
-        return str;
+        if (!op) { ray_release(own); return ray_error("oom", NULL); }
+        RAY_LAZY_OP(own) = op;
+        return own;
     }
 
     if (ray_is_atom(str))
@@ -625,18 +640,22 @@ static ray_t* str_find_impl(ray_t* hay, ray_t* pattern) {
     str_needle_t search = { np, nl };
 
     if (ray_is_lazy(hay)) {
-        ray_t* perr = ray_lazy_promote(hay);            /* a column reference becomes its scan */
-        if (perr) return perr;
-        ray_graph_t* g = RAY_LAZY_GRAPH(hay);
-        ray_op_t* prev = RAY_LAZY_OP(hay);
-        if (!prev || (prev->out_type != RAY_STR && prev->out_type != RAY_SYM))
+        /* a handle to extend in place: hay, or a fresh one when hay is
+         * shared (#1860); the result is owned either way */
+        ray_t* own = ray_lazy_own(hay);
+        if (!own || RAY_IS_ERR(own)) return own ? own : ray_error("oom", NULL);
+        if (own == hay) ray_retain(own);
+        ray_graph_t* g = RAY_LAZY_GRAPH(own);
+        ray_op_t* prev = RAY_LAZY_OP(own);
+        if (!prev || (prev->out_type != RAY_STR && prev->out_type != RAY_SYM)) {
+            ray_release(own);
             return ray_error("type", "str-find: expected string or symbol vector");
+        }
         ray_op_t* p = const_node_from_obj(g, pattern);
         ray_op_t* op = p ? ray_str_find_op(g, prev, p) : NULL;
-        if (!op) return ray_error("oom", NULL);
-        RAY_LAZY_OP(hay) = op;
-        ray_retain(hay);
-        return hay;
+        if (!op) { ray_release(own); return ray_error("oom", NULL); }
+        RAY_LAZY_OP(own) = op;
+        return own;
     }
 
     const char* hp = NULL;
@@ -807,7 +826,7 @@ static ray_t* split_bytes(const char* sp, size_t slen, const char* dp, size_t dl
             if (memcmp(sp + i, dp, dlen) == 0) {
                 ray_t* part = ray_str(sp + start, i - start);
                 if (!part || RAY_IS_ERR(part)) { ray_release(result); return part ? part : ray_error("oom", NULL); }
-                result = ray_list_append(result, part);
+                result = ray_list_append_take(result, part);
                 ray_release(part);
                 if (RAY_IS_ERR(result)) return result;
                 i += dlen;
@@ -819,7 +838,7 @@ static ray_t* split_bytes(const char* sp, size_t slen, const char* dp, size_t dl
     }
     ray_t* part = ray_str(sp + start, slen - start);
     if (!part || RAY_IS_ERR(part)) { ray_release(result); return part ? part : ray_error("oom", NULL); }
-    result = ray_list_append(result, part);
+    result = ray_list_append_take(result, part);
     ray_release(part);
     return result;
 }
@@ -854,11 +873,22 @@ static ray_t* split_cells(ray_t* v, const char* dp, size_t dlen) {
         }
         ray_t* parts = split_bytes(sp, sl, dp, dlen);
         if (!parts || RAY_IS_ERR(parts)) { ray_release(out); return parts ? parts : ray_error("oom", NULL); }
-        out = ray_list_append(out, parts);
+        out = ray_list_append_take(out, parts);
         ray_release(parts);
         if (RAY_IS_ERR(out)) return out;
     }
     return out;
+}
+
+/* The cut positions of an I64, I32 or I16 vector, read in place: boxing
+ * each as an atom could fail and was read through unchecked (#1851).  A
+ * null cut reads as its sentinel, as the boxed atom's value did. */
+static void split_read_cuts(ray_t* delim, int64_t n, int64_t* out) {
+    const void* d = ray_data(delim);
+    for (int64_t i = 0; i < n; i++)
+        out[i] = delim->type == RAY_I64 ? ((const int64_t*)d)[i]
+               : delim->type == RAY_I32 ? (int64_t)((const int32_t*)d)[i]
+               :                          (int64_t)((const int16_t*)d)[i];
 }
 
 ray_t* ray_split_fn(ray_t* str, ray_t* delim) {
@@ -868,13 +898,8 @@ ray_t* ray_split_fn(ray_t* str, ray_t* delim) {
         int64_t nidx = delim->len;
         if (nidx == 0) return RAY_NULL_OBJ; /* null for empty indices */
         int64_t idx_buf[256];
-        if (nidx > 256) return ray_error("limit", NULL);
-        for (int64_t ii = 0; ii < nidx; ii++) {
-            int alloc = 0;
-            ray_t* ie = collection_elem(delim, ii, &alloc);
-            idx_buf[ii] = as_i64(ie);
-            if (alloc) ray_release(ie);
-        }
+        if (nidx > 256) return ray_error("limit", "split: more than 256 cut positions, got %lld", (long long)nidx);
+        split_read_cuts(delim, nidx, idx_buf);
         ray_t* bad_pos = split_positions_check(idx_buf, nidx, str->len);
         if (bad_pos) return bad_pos;
         int64_t total = str->len;
@@ -896,11 +921,15 @@ ray_t* ray_split_fn(ray_t* str, ray_t* delim) {
                 if (all_same && first_type < 0 && first_type != -RAY_STR) {
                     int8_t vtype = -first_type;
                     ray_t* vec = ray_vec_new(vtype, seglen);
-                    if (!RAY_IS_ERR(vec)) {
+                    if (!vec || RAY_IS_ERR(vec)) {   /* never a list segment in its place (#1851) */
+                        ray_release(result);          /* owned here, with the segments made */
+                        return vec ? vec : ray_error("oom", NULL);
+                    }
+                    {
                         vec->len = seglen;
                         for (int64_t j = 0; j < seglen && start + j < total; j++)
                             store_typed_elem(vec, j, items[start + j]);
-                        result = ray_list_append(result, vec);
+                        result = ray_list_append_take(result, vec);
                         ray_release(vec);
                         if (RAY_IS_ERR(result)) return result;
                         continue;
@@ -912,11 +941,11 @@ ray_t* ray_split_fn(ray_t* str, ray_t* delim) {
             if (RAY_IS_ERR(seg)) { ray_release(result); return seg; }
             for (int64_t j = 0; j < seglen && start + j < total; j++) {
                 ray_retain(items[start + j]);
-                seg = ray_list_append(seg, items[start + j]);
+                seg = ray_list_append_take(seg, items[start + j]);
                 ray_release(items[start + j]);
                 if (RAY_IS_ERR(seg)) { ray_release(result); return seg; }
             }
-            result = ray_list_append(result, seg);
+            result = ray_list_append_take(result, seg);
             ray_release(seg);
             if (RAY_IS_ERR(result)) return result;
         }
@@ -929,13 +958,8 @@ ray_t* ray_split_fn(ray_t* str, ray_t* delim) {
         if (nidx == 0) return RAY_NULL_OBJ; /* null for empty indices */
         /* Extract indices as i64 */
         int64_t idx_buf[256];
-        if (nidx > 256) return ray_error("limit", NULL);
-        for (int64_t ii = 0; ii < nidx; ii++) {
-            int alloc = 0;
-            ray_t* ie = collection_elem(delim, ii, &alloc);
-            idx_buf[ii] = as_i64(ie);
-            if (alloc) ray_release(ie);
-        }
+        if (nidx > 256) return ray_error("limit", "split: more than 256 cut positions, got %lld", (long long)nidx);
+        split_read_cuts(delim, nidx, idx_buf);
         ray_t* bad_pos = split_positions_check(idx_buf, nidx,
             ray_is_atom(str) ? (int64_t)ray_str_len(str) : str->len);
         if (bad_pos) return bad_pos;
@@ -954,7 +978,7 @@ ray_t* ray_split_fn(ray_t* str, ray_t* delim) {
                 if (start + seglen > (int64_t)total) seglen = (int64_t)total - start;
                 ray_t* seg = ray_str(sp2 + start, (size_t)seglen);
                 if (RAY_IS_ERR(seg)) { ray_release(result); return seg; }
-                result = ray_list_append(result, seg);
+                result = ray_list_append_take(result, seg);
                 ray_release(seg);
                 if (RAY_IS_ERR(result)) return result;
             }
@@ -988,7 +1012,7 @@ ray_t* ray_split_fn(ray_t* str, ray_t* delim) {
                 seg = ray_vec_slice(str, start, seglen);
             }
             if (RAY_IS_ERR(seg)) { ray_release(result); return seg; }
-            result = ray_list_append(result, seg);
+            result = ray_list_append_take(result, seg);
             ray_release(seg);
             if (RAY_IS_ERR(result)) return result;
         }
@@ -1021,8 +1045,11 @@ ray_t* ray_like_fn(ray_t* x, ray_t* pattern) {
     /* A string column matches row by row, as in a query (#1615); otherwise
      * the pattern is a string atom. */
     if (ray_like_pat_rows(pattern)) return ray_like_rows(x, pattern, false);
-    if (pattern->type != -RAY_STR)
+    if (pattern->type != -RAY_STR) {
+        ray_t* el_ = ray_empty_list_as(pattern, RAY_STR);   /* (list): as the empty STR vector (#1790) */
+        if (el_) { ray_t* r_ = ray_like_fn(x, el_); ray_release(el_); return r_; }
         return ray_error("type", "like: pattern must be a STR atom or a STR vector, got %s", ray_type_name(pattern->type));
+    }
     const char* pat = ray_str_ptr(pattern);
     size_t pat_len = ray_str_len(pattern);
 
@@ -1111,7 +1138,7 @@ ray_t* ray_sym_name_fn(ray_t* x) {
         ray_t* out = ray_vec_new(RAY_SYM, n);
         if (RAY_IS_ERR(out)) return out;
         for (int64_t i = 0; i < n; i++) {
-            out = ray_vec_append(out, &data[i]);
+            out = ray_vec_append_take(out, &data[i]);
             if (RAY_IS_ERR(out)) return out;
         }
         return out;
@@ -1121,5 +1148,7 @@ ray_t* ray_sym_name_fn(ray_t* x) {
         ((x->type == RAY_I64 || x->type == RAY_SYM) && x->len == 0)) {
         ray_retain(x); return x;
     }
+    ray_t* el_ = ray_empty_list_as(x, RAY_I64);   /* (list): as the empty I64 vector (#1790) */
+    if (el_) { ray_t* r_ = ray_sym_name_fn(el_); ray_release(el_); return r_; }
     return ray_error("type", "sym-name: expected i64 or i64 vector");
 }

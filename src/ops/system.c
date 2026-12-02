@@ -30,6 +30,7 @@
 #include "lang/eval.h"  /* LAMBDA_PARAMS */
 #include "lang/nfo.h"   /* NFO_FILENAME */
 #include "lang/parse.h"
+#include "lang/syscmd.h"   /* ray_shell_exit_code */
 #include "ops/ops.h"    /* ray_is_lazy, ray_lazy_materialize */
 #include "ops/internal.h"   /* ray_group_perpart_runs — (.sys.mem) counter */
 #include "mem/heap.h"
@@ -62,6 +63,9 @@ void* ray_runtime_get_sys_args(void);
 #include <time.h>
 #include <ctype.h>
 #include <errno.h>
+#include "core/errpath.h"
+/* a path as messages show it: a long one by its tail (#1886) */
+#define EPATH(p) ray_err_path((p), (char[RAY_ERR_PATH_MAX + 1]){0})
 #include <limits.h>
 #include <stdlib.h>
 #include <string.h>
@@ -267,8 +271,73 @@ ray_t* ray_set_splayed_fn(ray_t** args, int64_t n) {
         const char* why = ray_col_limit_msg();
         if (why) return ray_error("limit", "%s", why);
     }
-    if (err != RAY_OK) return ray_error(ray_err_code_str(err), NULL);
+    /* the save answers a code only, and its cleanup makes calls after the
+     * failing one: the reason is what the code says, never errno (#1886) */
+    if (err != RAY_OK)
+        return ray_error(ray_err_code_str(err), ".db.splayed.set \"%s\": the save failed (%s)",
+                         EPATH(dir), ray_err_code_str(err));
 
+    ray_retain(tbl);
+    return tbl;
+}
+
+/* (.db.splayed.append "dir" table), (... "sym_path"), (... opts), (... "sym_path" opts):
+ * the table's rows appended to the splayed table in dir (#1182) */
+ray_t* ray_append_splayed_fn(ray_t** args, int64_t n) {
+    if (n < 2 || n > 4)
+        return ray_error("domain", ".db.splayed.append expects 2 to 4 arguments, got %lld", (long long)n);
+
+    char dir[1024];
+    if (!str_to_cpath(args[0], dir, sizeof(dir)))
+        return ray_error("type", ".db.splayed.append expects a string dir path, got %s", ray_type_name(args[0]->type));
+
+    ray_t* tbl = args[1];
+    if (!tbl || tbl->type != RAY_TABLE)
+        return ray_error("type", ".db.splayed.append expects a table, got %s", ray_type_name(tbl->type));
+
+    char sym[1024];
+    const char* sym_path = NULL;
+    ray_t* opts = NULL;
+    bool sym_given = false;
+    for (int64_t i = 2; i < n; i++) {
+        ray_t* a = args[i];
+        if (a && a->type == RAY_DICT) {
+            if (opts) return ray_error("domain", ".db.splayed.append: a second options dict");
+            opts = a;
+        } else if (i == 2 && a && a->type == -RAY_STR) {
+            sym_given = true;
+            sym_path = str_to_cpath(a, sym, sizeof(sym));
+            if (!sym_path)
+                return ray_error("domain", ".db.splayed.append: an empty or over-long symfile path");
+        } else {
+            return ray_error("type", ".db.splayed.append: argument %lld must be %s, got %s",
+                             (long long)(i + 1), i == 2 ? "a symfile path or an options dict"
+                                                       : "an options dict",
+                             a ? ray_type_name(a->type) : "null");
+        }
+    }
+    /* options: index and durable, as .db.splayed.set takes them; an append
+     * keeps each column's generation and the target's symfile layout, so
+     * compress and symfile are not taken */
+    ray_t* okeys = opts ? ray_dict_keys(opts) : NULL;
+    for (int64_t i = 0; okeys && okeys->type == RAY_SYM && i < okeys->len; i++) {
+        ray_t* k = ray_sym_vec_cell(okeys, i);
+        bool known = k && ((ray_str_len(k) == 5 && memcmp(ray_str_ptr(k), "index", 5) == 0) ||
+                           (ray_str_len(k) == 7 && memcmp(ray_str_ptr(k), "durable", 7) == 0));
+        if (!known)
+            return ray_error("domain", "unknown option '%.*s' (index and durable are accepted)",
+                             k ? (int)ray_str_len(k) : 1, k ? ray_str_ptr(k) : "?");
+    }
+    ray_index_opt_t index;
+    ray_t* oerr = ray_splay_index_opt_parse(opts, &index);
+    if (oerr) return oerr;
+    bool durable;
+    oerr = ray_splay_durable_opt_parse(opts, &durable);
+    if (oerr) return oerr;
+    if (!sym_given) sym_path = splay_resolve_sym(dir, sym, sizeof(sym), true);
+
+    ray_t* err = ray_splay_append(tbl, dir, sym_path, sym_given, index, durable);
+    if (err) return err;
     ray_retain(tbl);
     return tbl;
 }
@@ -309,7 +378,7 @@ ray_t* ray_get_parted_fn(ray_t** args, int64_t n) {
     if (!args[1] || args[1]->type != -RAY_SYM)
         return ray_error("type", ".db.parted.get expects a sym table name, got %s", ray_type_name(args[1]->type));
     ray_t* name_atom = ray_sym_str(args[1]->i64);
-    if (!name_atom) return ray_error("name", NULL);
+    if (!name_atom) return ray_error("name", ".db.parted.get: the table name symbol has no text");
 
     char name[256];
     size_t nlen = ray_str_len(name_atom);
@@ -592,7 +661,7 @@ ray_t* ray_parse_builtin_fn(ray_t* x) {
     const char* src = ray_str_ptr(x);
     if (!src) return ray_error("domain", "parse: empty or invalid source string");
     ray_t* parsed = ray_parse(src);
-    return parsed ? parsed : ray_error("parse", NULL);
+    return parsed ? parsed : ray_error("parse", "parse: no result at byte 0");
 }
 
 /* (print val) -- print without newline, return the value */
@@ -614,23 +683,25 @@ ray_t* ray_meta_fn(ray_t* x) {
     ray_t* vals = ray_list_new(cap);
     if (RAY_IS_ERR(vals)) { ray_release(keys); return vals; }
 
-    keys = ray_vec_append(keys, &type_sym);
+    keys = ray_vec_append_take(keys, &type_sym);
     if (RAY_IS_ERR(keys)) { ray_release(vals); return keys; }
     ray_t* tv = ray_sym(type_id);
-    vals = ray_list_append(vals, tv);
+    if (!tv || RAY_IS_ERR(tv)) { ray_release(keys); ray_release(vals); return tv ? tv : ray_error("oom", NULL); }   /* never an error as the type (#1864) */
+    vals = ray_list_append_take(vals, tv);
     ray_release(tv);
     if (RAY_IS_ERR(vals)) { ray_release(keys); return vals; }
 
     if (!ray_is_atom(x)) {
         int64_t len_sym = ray_sym_intern("len", 3);
-        keys = ray_vec_append(keys, &len_sym);
+        keys = ray_vec_append_take(keys, &len_sym);
         if (RAY_IS_ERR(keys)) { ray_release(vals); return keys; }
         int64_t row_count;
         if (x->type == RAY_DICT)       row_count = ray_dict_len(x);
         else if (x->type == RAY_TABLE) row_count = ray_table_ncols(x);
         else                            row_count = x->len;
         ray_t* lv = make_i64(row_count);
-        vals = ray_list_append(vals, lv);
+        if (!lv || RAY_IS_ERR(lv)) { ray_release(keys); ray_release(vals); return lv ? lv : ray_error("oom", NULL); }   /* never an error as the length */
+        vals = ray_list_append_take(vals, lv);
         ray_release(lv);
         if (RAY_IS_ERR(vals)) { ray_release(keys); return vals; }
     }
@@ -743,6 +814,7 @@ static bool objsize_push_index_children(ray_objsize_walk_t* w, ray_index_t* ix) 
     case RAY_IDX_HASH:
         OBJSIZE_PUSH(ix->u.hash.table); OBJSIZE_PUSH(ix->u.hash.gkeys);
         OBJSIZE_PUSH(ix->u.hash.offs);  OBJSIZE_PUSH(ix->u.hash.rows);
+        if (ray_index_hash_delta(ix)) OBJSIZE_PUSH(ray_index_hash_delta(ix));
         break;
     case RAY_IDX_SORT:       OBJSIZE_PUSH(ix->u.sort.perm); break;
     case RAY_IDX_BLOOM:      OBJSIZE_PUSH(ix->u.bloom.bits); break;
@@ -934,13 +1006,13 @@ ray_t* ray_mem_ts_fn(ray_t** args, int64_t n) {
 
     for (int i = 0; i < MEM_TS_FIELDS; i++) {
         int64_t sid = ray_sym_intern(names[i], name_lens[i]);
-        keys = ray_vec_append(keys, &sid);
+        keys = ray_vec_append_take(keys, &sid);
         if (RAY_IS_ERR(keys)) {
             ray_release(vals);
             for (int j = i; j < MEM_TS_FIELDS; j++) ray_release(items[j]);
             return keys;
         }
-        vals = ray_list_append(vals, items[i]);
+        vals = ray_list_append_take(vals, items[i]);
         ray_release(items[i]);
         if (RAY_IS_ERR(vals)) {
             ray_release(keys);
@@ -988,22 +1060,6 @@ ray_t* ray_gc_fn(ray_t** args, int64_t n) {
  * compiles out — guard them so the fuzz build does not trip
  * -Werror,-Wunused-function. */
 #ifndef RAY_FUZZING
-/* Turn a wait(2)-style status into the exit code a shell would report.
- * system() and pclose() hand back an encoded status, not a code: "exit 3"
- * arrives as 768 (3 << 8).  Signals follow the shell's 128+N convention, so
- * a command killed by SIGTERM reads as 143 rather than as a bare 15 that
- * could be confused with a real exit status. */
-static int64_t exec_exit_code(int status) {
-#if defined(RAY_OS_WINDOWS)
-    /* The CRT's system()/_pclose() already return the child's exit code. */
-    return (int64_t)status;
-#else
-    if (WIFEXITED(status))   return (int64_t)WEXITSTATUS(status);
-    if (WIFSIGNALED(status)) return (int64_t)(128 + WTERMSIG(status));
-    return (int64_t)status;
-#endif
-}
-
 /* Read everything the child writes to stdout.  Grows geometrically rather
  * than sizing from any stat(), so output from a pipe — which has no size to
  * ask for — comes back whole (cf. #572). */
@@ -1041,7 +1097,7 @@ static ray_t* exec_capture(const char* cmd, int64_t* code_out) {
 
     int status = RAY_PCLOSE(fp);
     if (status == -1) { ray_free_raw(buf); return ray_error("io", ".sys.exec: command did not complete: %s", strerror(errno)); }
-    *code_out = exec_exit_code(status);
+    *code_out = ray_shell_exit_code(status);
 
     ray_t* out = ray_str(buf, len);
     ray_free_raw(buf);
@@ -1111,7 +1167,7 @@ ray_t* ray_system_fn(ray_t** args, int64_t n) {
             if (heapbuf) ray_free_raw(heapbuf);
             return ray_error("io", ".sys.exec: failed to run command: %s", strerror(errno));
         }
-        result = make_i64(exec_exit_code(rc));
+        result = make_i64(ray_shell_exit_code(rc));
     } else {
         int64_t code = 0;
         ray_t* out = exec_capture(cmd, &code);
@@ -1127,12 +1183,12 @@ ray_t* ray_system_fn(ray_t** args, int64_t n) {
                 return RAY_IS_ERR(keys) ? keys : vals;
             }
             int64_t k1 = ray_sym_intern("code", 4);
-            keys = ray_vec_append(keys, &k1);
+            keys = ray_vec_append_take(keys, &k1);
             ray_t* v1 = make_i64(code);
-            vals = ray_list_append(vals, v1); ray_release(v1);
+            vals = ray_list_append_take(vals, v1); ray_release(v1);
             int64_t k2 = ray_sym_intern("out", 3);
-            keys = ray_vec_append(keys, &k2);
-            vals = ray_list_append(vals, out); ray_release(out);
+            keys = ray_vec_append_take(keys, &k2);
+            vals = ray_list_append_take(vals, out); ray_release(out);
             result = ray_dict_new(keys, vals);
         }
     }
@@ -1266,10 +1322,11 @@ ray_t* ray_remove_fn(ray_t* dict, ray_t* key) {
     return ray_dict_remove(dict, key);
 }
 
-/* (.time.now) -- current monotonic time in milliseconds */
-ray_t* ray_time_now_fn(ray_t** args, int64_t n) {
+/* (.time.mono) -- the monotonic clock in milliseconds, from a platform-
+ * defined epoch: for intervals and timer deadlines, never a date */
+ray_t* ray_time_mono_fn(ray_t** args, int64_t n) {
     (void)args;
-    if (n != 0) return ray_error("domain", ".time.now takes no arguments");
+    if (n != 0) return ray_error("domain", ".time.mono takes no arguments");
     return make_i64(ray_time_now_ms());
 }
 
@@ -1387,9 +1444,9 @@ ray_t* ray_env_fn(ray_t* x) {
     if (RAY_IS_ERR(vals)) { ray_release(keys); return vals; }
 
     for (int32_t i = 0; i < count; i++) {
-        keys = ray_vec_append(keys, &sym_ids[i]);
+        keys = ray_vec_append_take(keys, &sym_ids[i]);
         if (RAY_IS_ERR(keys)) { ray_release(vals); return keys; }
-        vals = ray_list_append(vals, vals_buf[i]);
+        vals = ray_list_append_take(vals, vals_buf[i]);
         if (RAY_IS_ERR(vals)) { ray_release(keys); return vals; }
     }
     return ray_dict_new(keys, vals);
@@ -1405,22 +1462,22 @@ ray_t* ray_internals_fn(ray_t** args, int64_t n) {
     if (RAY_IS_ERR(vals)) { ray_release(keys); return vals; }
 
     int64_t ver_sym = ray_sym_intern("version", 7);
-    keys = ray_vec_append(keys, &ver_sym);
+    keys = ray_vec_append_take(keys, &ver_sym);
 #ifdef RAYFORCE_VERSION
     ray_t* v1 = ray_str(RAYFORCE_VERSION, strlen(RAYFORCE_VERSION));
 #else
     ray_t* v1 = ray_str("unknown", 7);
 #endif
-    vals = ray_list_append(vals, v1); ray_release(v1);
+    vals = ray_list_append_take(vals, v1); ray_release(v1);
 
     int64_t date_sym = ray_sym_intern("build-date", 10);
-    keys = ray_vec_append(keys, &date_sym);
+    keys = ray_vec_append_take(keys, &date_sym);
 #ifdef RAYFORCE_BUILD_DATE
     ray_t* v2 = ray_str(RAYFORCE_BUILD_DATE, strlen(RAYFORCE_BUILD_DATE));
 #else
     ray_t* v2 = ray_str("unknown", 7);
 #endif
-    vals = ray_list_append(vals, v2); ray_release(v2);
+    vals = ray_list_append_take(vals, v2); ray_release(v2);
 
     return ray_dict_new(keys, vals);
 }
@@ -1464,6 +1521,9 @@ ray_t* ray_memstat_fn(ray_t** args, int64_t n) {
         { "sort-perpart-runs",  17, ray_sort_perpart_runs()    },
         { "window-perpart-runs", 19, ray_window_perpart_runs() },
         { "join-perpart-runs",   17, ray_join_perpart_runs()   },
+        { "sym-map-runs",        12, ray_string_sym_map_runs() },
+        { "sym-map-row-runs",    16, ray_string_sym_map_row_runs() },
+        { "sym-map-same-runs",   17, ray_string_sym_map_same_runs() },
         /* the global symbol table: entries and the bytes of their strings,
          * so a test can assert that a query leaves it where it found it */
         { "sym-count",        9, (int64_t)ray_sym_count()       },
@@ -1471,9 +1531,9 @@ ray_t* ray_memstat_fn(ray_t** args, int64_t n) {
     };
     for (size_t i = 0; i < sizeof(rows)/sizeof(rows[0]); i++) {
         int64_t s = ray_sym_intern(rows[i].name, rows[i].nlen);
-        keys = ray_vec_append(keys, &s);
+        keys = ray_vec_append_take(keys, &s);
         ray_t* v = make_i64(rows[i].v);
-        vals = ray_list_append(vals, v); ray_release(v);
+        vals = ray_list_append_take(vals, v); ray_release(v);
     }
 
     return ray_dict_new(keys, vals);
@@ -1634,8 +1694,11 @@ ray_t* ray_prof_fn(ray_t** args, int64_t n) {
  * back with ordinary queries, no extra protocol.  Each call materializes a
  * fresh snapshot, so anything a caller does to the returned table (upsert,
  * delete) touches the copy, never the ring.  Empty until logging is enabled
- * (`-Q` flag or `(.sys.querylog.enable 1)`).  Columns:
+ * (`-Q` flag or `(.sys.querylog.enable 1)`).  `(.sys.querylog n)` answers
+ * only the kept rows with seq >= n (#1159): an empty table past the next
+ * seq, every kept row below the oldest.  Columns:
  *
+ *   seq          the row's number among all rows logged since start
  *   time         wall-clock time the query finished (timestamp)
  *   duration-ms  total wall time
  *   result-rows  rows in the result (scalar => 1)
@@ -1646,9 +1709,22 @@ ray_t* ray_prof_fn(ray_t** args, int64_t n) {
  *   query        source text (truncated)
  */
 ray_t* ray_qlog_fn(ray_t** args, int64_t n) {
+    if (n == 0) return ray_qlog_table(1);
+    if (n != 1) return ray_error("domain", ".sys.querylog takes 0 or 1 arguments");
+    if (args[0]->type != -RAY_I64)
+        return ray_error("type", ".sys.querylog: from must be i64, got %s", ray_type_name(args[0]->type));
+    if (args[0]->i64 < 0)
+        return ray_error("domain", ".sys.querylog: from must be >= 0, got %lld", (long long)args[0]->i64);
+    return ray_qlog_table(args[0]->i64);
+}
+
+/* (.sys.querylog.stats) — {next dropped capacity}: the seq the next logged
+ * query gets, the rows overwritten since start, the ring's capacity.  A
+ * reader that asked from n and got a first seq above n lost the difference. */
+ray_t* ray_qlog_stats_fn(ray_t** args, int64_t n) {
     (void)args;
-    if (n != 0) return ray_error("domain", ".sys.querylog takes no arguments");
-    return ray_qlog_table();
+    if (n != 0) return ray_error("domain", ".sys.querylog.stats takes no arguments");
+    return ray_qlog_stats();
 }
 
 /* (.sys.querylog.enable [flag]) — toggle query-statistics logging.  No arg
@@ -1781,61 +1857,61 @@ ray_t* ray_sysinfo_fn(ray_t** args, int64_t n) {
 #if !defined(RAY_OS_WINDOWS)
     /* cores: the CPUs this process may run on (its affinity mask) */
     int64_t s1 = ray_sym_intern("cores", 5);
-    keys = ray_vec_append(keys, &s1);
+    keys = ray_vec_append_take(keys, &s1);
     ray_t* v1 = make_i64((int64_t)ray_cpu_set_count());
-    vals = ray_list_append(vals, v1); ray_release(v1);
+    vals = ray_list_append_take(vals, v1); ray_release(v1);
 
     int64_t s2 = ray_sym_intern("page-size", 9);
-    keys = ray_vec_append(keys, &s2);
+    keys = ray_vec_append_take(keys, &s2);
     ray_t* v2 = make_i64(sysconf(_SC_PAGESIZE));
-    vals = ray_list_append(vals, v2); ray_release(v2);
+    vals = ray_list_append_take(vals, v2); ray_release(v2);
 
     int64_t s3 = ray_sym_intern("total-mem", 9);
-    keys = ray_vec_append(keys, &s3);
+    keys = ray_vec_append_take(keys, &s3);
     ray_t* v3 = make_i64(ray_sys_total_ram());
-    vals = ray_list_append(vals, v3); ray_release(v3);
+    vals = ray_list_append_take(vals, v3); ray_release(v3);
 #else
     SYSTEM_INFO si;
     GetSystemInfo(&si);
 
     int64_t s1 = ray_sym_intern("cores", 5);
-    keys = ray_vec_append(keys, &s1);
+    keys = ray_vec_append_take(keys, &s1);
     ray_t* v1 = make_i64((int64_t)si.dwNumberOfProcessors);
-    vals = ray_list_append(vals, v1); ray_release(v1);
+    vals = ray_list_append_take(vals, v1); ray_release(v1);
 
     int64_t s2 = ray_sym_intern("page-size", 9);
-    keys = ray_vec_append(keys, &s2);
+    keys = ray_vec_append_take(keys, &s2);
     ray_t* v2 = make_i64((int64_t)si.dwPageSize);
-    vals = ray_list_append(vals, v2); ray_release(v2);
+    vals = ray_list_append_take(vals, v2); ray_release(v2);
 
     int64_t s3 = ray_sym_intern("total-mem", 9);
-    keys = ray_vec_append(keys, &s3);
+    keys = ray_vec_append_take(keys, &s3);
     ray_t* v3 = make_i64(ray_sys_total_ram());
-    vals = ray_list_append(vals, v3); ray_release(v3);
+    vals = ray_list_append_take(vals, v3); ray_release(v3);
 #endif
 
     /* workers: the threads of the execution pool, main included (the size
      * a default pool would get while none exists; none is created here) */
     int64_t sw = ray_sym_intern("workers", 7);
-    keys = ray_vec_append(keys, &sw);
+    keys = ray_vec_append_take(keys, &sw);
     ray_t* vw = make_i64((int64_t)ray_pool_size());
-    vals = ray_list_append(vals, vw); ray_release(vw);
+    vals = ray_list_append_take(vals, vw); ray_release(vw);
 
     /* Process and host identity (#573).  An embedded process previously had
      * no way to name itself: pid plus hostname plus a start timestamp is a
      * diagnosable epoch, where a random token only tells you that two runs
      * differ, not which machine or process either one was. */
     int64_t sp = ray_sym_intern("pid", 3);
-    keys = ray_vec_append(keys, &sp);
+    keys = ray_vec_append_take(keys, &sp);
     ray_t* vp = make_i64(ray_os_pid());
-    vals = ray_list_append(vals, vp); ray_release(vp);
+    vals = ray_list_append_take(vals, vp); ray_release(vp);
 
     char host[256];
     int64_t sh = ray_sym_intern("hostname", 8);
-    keys = ray_vec_append(keys, &sh);
+    keys = ray_vec_append_take(keys, &sh);
     ray_t* vh = ray_os_hostname(host, sizeof(host)) ? ray_str(host, strlen(host))
                                                     : ray_str("", 0);
-    vals = ray_list_append(vals, vh); ray_release(vh);
+    vals = ray_list_append_take(vals, vh); ray_release(vh);
 
     return ray_dict_new(keys, vals);
 }
@@ -1933,22 +2009,22 @@ ray_t* ray_build_sys_args(int argc, char** argv) {
 
     int64_t k;
     ray_t* v;
-    k = ray_sym_intern("file", 4);        keys = ray_vec_append(keys, &k);
-    v = ray_str(file, strlen(file));      vals = ray_list_append(vals, v); ray_release(v);
-    k = ray_sym_intern("port", 4);        keys = ray_vec_append(keys, &k);
-    v = ray_i64(port);                    vals = ray_list_append(vals, v); ray_release(v);
-    k = ray_sym_intern("cores", 5);       keys = ray_vec_append(keys, &k);
-    v = ray_i64(cores);                   vals = ray_list_append(vals, v); ray_release(v);
-    k = ray_sym_intern("timeit", 6);      keys = ray_vec_append(keys, &k);
-    v = ray_bool(timeit);                 vals = ray_list_append(vals, v); ray_release(v);
-    k = ray_sym_intern("querylog", 8);    keys = ray_vec_append(keys, &k);
-    v = ray_bool(querylog);               vals = ray_list_append(vals, v); ray_release(v);
-    k = ray_sym_intern("interactive", 11);keys = ray_vec_append(keys, &k);
-    v = ray_bool(interactive);            vals = ray_list_append(vals, v); ray_release(v);
-    k = ray_sym_intern("log", 3);         keys = ray_vec_append(keys, &k);
-    v = ray_str(log, strlen(log));        vals = ray_list_append(vals, v); ray_release(v);
-    k = ray_sym_intern("user", 4);        keys = ray_vec_append(keys, &k);
-    vals = ray_list_append(vals, user);   ray_release(user);
+    k = ray_sym_intern("file", 4);        keys = ray_vec_append_take(keys, &k);
+    v = ray_str(file, strlen(file));      vals = ray_list_append_take(vals, v); ray_release(v);
+    k = ray_sym_intern("port", 4);        keys = ray_vec_append_take(keys, &k);
+    v = ray_i64(port);                    vals = ray_list_append_take(vals, v); ray_release(v);
+    k = ray_sym_intern("cores", 5);       keys = ray_vec_append_take(keys, &k);
+    v = ray_i64(cores);                   vals = ray_list_append_take(vals, v); ray_release(v);
+    k = ray_sym_intern("timeit", 6);      keys = ray_vec_append_take(keys, &k);
+    v = ray_bool(timeit);                 vals = ray_list_append_take(vals, v); ray_release(v);
+    k = ray_sym_intern("querylog", 8);    keys = ray_vec_append_take(keys, &k);
+    v = ray_bool(querylog);               vals = ray_list_append_take(vals, v); ray_release(v);
+    k = ray_sym_intern("interactive", 11);keys = ray_vec_append_take(keys, &k);
+    v = ray_bool(interactive);            vals = ray_list_append_take(vals, v); ray_release(v);
+    k = ray_sym_intern("log", 3);         keys = ray_vec_append_take(keys, &k);
+    v = ray_str(log, strlen(log));        vals = ray_list_append_take(vals, v); ray_release(v);
+    k = ray_sym_intern("user", 4);        keys = ray_vec_append_take(keys, &k);
+    vals = ray_list_append_take(vals, user);   ray_release(user);
 
     return ray_dict_new(keys, vals);
 }
@@ -1972,6 +2048,11 @@ ray_t* ray_sys_args_fn(ray_t** args, int64_t n) {
     } else {
         keys = ray_sym_vec_new(RAY_SYM_W64, 1);
         vals = ray_list_new(1);
+        if (!keys || RAY_IS_ERR(keys) || !vals || RAY_IS_ERR(vals)) {   /* each ours: a value released, an error freed */
+            if (keys && RAY_IS_ERR(keys)) ray_error_free(keys); else ray_release(keys);
+            if (vals && RAY_IS_ERR(vals)) ray_error_free(vals); else ray_release(vals);
+            return ray_error("oom", NULL);
+        }
     }
     ray_t* nfo = ray_eval_get_nfo();
     ray_t* src = (nfo && !RAY_IS_ERR(nfo)) ? NFO_FILENAME(nfo) : NULL;
@@ -1980,10 +2061,14 @@ ray_t* ray_sys_args_fn(ray_t** args, int64_t n) {
                      memcmp(ray_str_ptr(src), RAY_NFO_REPL_NAME, ray_str_len(src)) == 0);
     ray_t* sv = is_file ? (ray_retain(src), src) : ray_str("", 0);
     int64_t k = ray_sym_intern("source", 6);
-    keys = ray_vec_append(keys, &k);
-    if (RAY_IS_ERR(keys)) { ray_release(vals); ray_release(sv); return keys; }
-    vals = ray_list_append(vals, sv); ray_release(sv);
-    if (RAY_IS_ERR(vals)) { ray_release(keys); return vals; }
+    /* keys and vals are ours (retained above, or new); a failed append
+     * leaves its input with our reference (#1857), released here */
+    ray_t* nk = ray_vec_append(keys, &k);
+    if (!nk || RAY_IS_ERR(nk)) { ray_release(keys); ray_release(vals); ray_release(sv); return nk ? nk : ray_error("oom", NULL); }
+    keys = nk;
+    ray_t* nv = ray_list_append(vals, sv); ray_release(sv);
+    if (!nv || RAY_IS_ERR(nv)) { ray_release(keys); ray_release(vals); return nv ? nv : ray_error("oom", NULL); }
+    vals = nv;
     return ray_dict_new(keys, vals);
 }
 
@@ -2026,13 +2111,15 @@ ray_t* ray_hopen_fn(ray_t** args, int64_t n) {
     const char* s = ray_str_ptr(x);
     size_t slen = ray_str_len(x);
 
-    /* Split on colons */
+    /* Split on colons: host, port and user end at the next ':', and the
+     * password is the rest of the string, colons and all (#1947).  A user
+     * holds no ':' (the server splits the credentials at the first one). */
     const char* parts[4] = {0};
     size_t part_lens[4] = {0};
     int n_parts = 0;
     const char* start = s;
     for (size_t i = 0; i <= slen && n_parts < 4; i++) {
-        if (i == slen || s[i] == ':') {
+        if (i == slen || (s[i] == ':' && n_parts < 3)) {
             parts[n_parts] = start;
             part_lens[n_parts] = (size_t)(&s[i] - start);
             n_parts++;
@@ -2061,33 +2148,61 @@ ray_t* ray_hopen_fn(ray_t** args, int64_t n) {
         return ray_error("domain", ".ipc.open port must be in 1..65535, got \"%s\"", port_str);
     int port = (int)port_l;
 
+    /* A user or password longer than its field is refused, as the host
+     * and port are: left empty, a long password was sent as no password
+     * at all (#1939). */
     char user[128] = "";
     char password[128] = "";
     if (n_parts >= 4) {
-        if (part_lens[2] < sizeof(user)) {
-            memcpy(user, parts[2], part_lens[2]);
-            user[part_lens[2]] = '\0';
-        }
-        if (part_lens[3] < sizeof(password)) {
-            memcpy(password, parts[3], part_lens[3]);
-            password[part_lens[3]] = '\0';
-        }
+        if (part_lens[2] >= sizeof(user))
+            return ray_error("domain", ".ipc.open user too long, got %lld bytes (at most %d)",
+                             (long long)part_lens[2], (int)sizeof(user) - 1);
+        if (part_lens[3] >= sizeof(password))
+            return ray_error("domain", ".ipc.open password too long, got %lld bytes (at most %d)",
+                             (long long)part_lens[3], (int)sizeof(password) - 1);
+        memcpy(user, parts[2], part_lens[2]);
+        user[part_lens[2]] = '\0';
+        memcpy(password, parts[3], part_lens[3]);
+        password[part_lens[3]] = '\0';
     }
 
     const char* pw_ptr = (n_parts >= 4) ? password : NULL;
     const char* us_ptr = (n_parts >= 4) ? user : NULL;
 
     int64_t h = ray_ipc_connect_with(host, (uint16_t)port, us_ptr, pw_ptr, &opts);
-    if (h == -7) return ray_error("io", "transport %s unavailable: %s:%d",
-                                  ray_ipc_xport_policy_name(opts.transport == RAY_IPC_XPORT_AUTO
-                                                            ? ray_ipc_xport_policy_get() : opts.transport),
-                                  host, port);
-    if (h == -2) return ray_error("access", "server requires authentication");
-    if (h == -3) return ray_error("access", "authentication failed");
-    if (h == -4) return ray_error("io", "wire version mismatch: %s:%d", host, port);
-    if (h == -5) return ray_error("io", "connection timed out: %s:%d", host, port);
-    if (h == -6) return ray_error("io", "connect failed: %s:%d: %s", host, port, strerror(errno));
-    if (h < 0) return ray_error("io", "connection refused: %s:%d", host, port);
+    /* One message per code (include/rayforce.h lists them): "refused" only
+     * for a refused connection, and a code this build does not name says
+     * its number rather than guess (#1939). */
+    switch (h) {
+    case RAY_IPC_ERR_TRANSPORT:
+        return ray_error("io", "transport %s unavailable: %s:%d",
+                         ray_ipc_xport_policy_name(opts.transport == RAY_IPC_XPORT_AUTO
+                                                   ? ray_ipc_xport_policy_get() : opts.transport),
+                         host, port);
+    case RAY_IPC_ERR_AUTH_NEEDED: return ray_error("access", "server requires authentication");
+    case RAY_IPC_ERR_AUTH_FAILED: return ray_error("access", "authentication failed");
+    case RAY_IPC_ERR_WIRE:    return ray_error("io", "wire version mismatch: %s:%d", host, port);
+    case RAY_IPC_ERR_TIMEOUT: return ray_error("io", "connection timed out: %s:%d", host, port);
+    case RAY_IPC_ERR_SOCKET:  return ray_error("io", "connect failed: %s:%d: %s", host, port, strerror(errno));
+    case RAY_IPC_ERR_REFUSED: return ray_error("io", "connection refused: %s:%d", host, port);
+    case RAY_IPC_ERR_NO_POLL:
+        return ray_error("io", "no event loop to connect to %s:%d from: attach a poll with "
+                         "ray_poll_create and ray_runtime_set_poll before connecting", host, port);
+    case RAY_IPC_ERR_HANDSHAKE:
+        /* errno says which: ECONNRESET when the server closed the
+         * connection during the handshake, else an unexpected reply. */
+        if (errno == ECONNRESET)
+            return ray_error("io", "handshake failed: the server closed the connection: %s:%d", host, port);
+        return ray_error("io", "handshake failed: unexpected reply from %s:%d", host, port);
+    case RAY_IPC_ERR_CREDENTIALS:
+        return ray_error("domain", "credentials too long for %s:%d: user:password is at most 254 bytes", host, port);
+    case RAY_IPC_ERR_RESOURCES:
+        return ray_error("io", "connect failed: out of memory or connection slots: %s:%d", host, port);
+    case RAY_IPC_ERR_UPGRADE:
+        return ray_error("io", "transport upgrade failed: %s:%d", host, port);
+    default:
+        if (h < 0) return ray_error("io", "connect failed (code %lld): %s:%d", (long long)h, host, port);
+    }
 
     return make_i64(h);
 }
@@ -2175,7 +2290,7 @@ static ray_t* ipc_tx_info_dict(int64_t h, const ray_ipc_tx_info_t* ti) {
     }
     for (int i = 0; i < 8; i++) {
         int64_t k = ray_sym_intern(names[i], strlen(names[i]));
-        keys = ray_vec_append(keys, &k);
+        keys = ray_vec_append_take(keys, &k);
         if (RAY_IS_ERR(keys)) { ray_release(vals); return keys; }
         /* `inbound` is the direction: accepted here, or opened by .ipc.open;
          * `transport` where its bytes go: `tcp`, `shm` or `rdma`. */
@@ -2186,7 +2301,7 @@ static ray_t* ipc_tx_info_dict(int64_t h, const ray_ipc_tx_info_t* ti) {
             if (!tn) tn = "tcp";
             v = ray_sym(ray_sym_intern(tn, strlen(tn)));
         } else v = make_i64(vals_i[i]);
-        vals = ray_list_append(vals, v); ray_release(v);
+        vals = ray_list_append_take(vals, v); ray_release(v);
         if (RAY_IS_ERR(vals)) { ray_release(keys); return vals; }
     }
     return ray_dict_new(keys, vals);
@@ -2213,6 +2328,55 @@ ray_t* ray_ipc_handle_fn(ray_t** args, int64_t n) {
     return make_i64(ray_ipc_current_handle());
 }
 
+/* (.ipc.handles) -> a table, one row per open IPC connection of the active
+ * poll, inbound and outbound, in handle order (#1158): the keys of
+ * (.ipc.handle h) as columns, and `opened`, when the connection was
+ * accepted or opened.  Only handshake-complete connections, the set
+ * (.ipc.handle h) answers for.  It reads state only, so it is allowed
+ * under -U, as .ipc.handle is. */
+ray_t* ray_ipc_handles_fn(ray_t** args, int64_t n) {
+    (void)args;
+    if (n != 0) return ray_error("rank", ".ipc.handles takes no arguments, got %lld", (long long)n);
+    enum { NC = 9 };
+    static const char* const names[NC] = { "handle", "inbound", "transport", "limit_bytes", "limit_frames",
+                                           "queued_bytes", "queued_frames", "hwm_bytes", "opened" };
+    static const int8_t types[NC] = { RAY_I64, RAY_BOOL, RAY_SYM, RAY_I64, RAY_I64,
+                                      RAY_I64, RAY_I64, RAY_I64, RAY_TIMESTAMP };
+    int64_t bound = ray_ipc_handle_bound(), rows = 0;
+    ray_ipc_tx_info_t ti;
+    for (int64_t h = 0; h < bound; h++)
+        if (ray_ipc_tx_info(h, &ti) == RAY_OK) rows++;
+    ray_t* cols[NC];
+    for (int c = 0; c < NC; c++) {
+        cols[c] = types[c] == RAY_SYM ? ray_sym_vec_new(RAY_SYM_W64, rows) : ray_vec_new(types[c], rows);
+        if (!cols[c] || RAY_IS_ERR(cols[c])) {
+            for (int j = 0; j < c; j++) ray_release(cols[j]);
+            return cols[c] && RAY_IS_ERR(cols[c]) ? cols[c] : ray_error("oom", NULL);
+        }
+    }
+    int64_t r = 0;
+    for (int64_t h = 0; h < bound && r < rows; h++) {
+        if (ray_ipc_tx_info(h, &ti) != RAY_OK) continue;
+        const char* tn = ray_ipc_xport_kind_name(ti.transport);
+        if (!tn) tn = "tcp";
+        int64_t iv[NC] = { h, 0, ray_sym_intern(tn, strlen(tn)), ti.limit_bytes, ti.limit_frames,
+                           ti.queued_bytes, ti.queued_frames, ti.hwm_bytes, ti.opened_ns };
+        for (int c = 0; c < NC; c++) {
+            if (c == 1) ((uint8_t*)ray_data(cols[c]))[r] = ti.inbound ? 1 : 0;
+            else ((int64_t*)ray_data(cols[c]))[r] = iv[c];
+        }
+        r++;
+    }
+    ray_t* tbl = ray_table_new(NC);
+    for (int c = 0; c < NC; c++) {
+        cols[c]->len = r;
+        if (tbl && !RAY_IS_ERR(tbl))
+            tbl = ray_table_add_col(tbl, ray_sym_intern(names[c], strlen(names[c])), cols[c]);
+        ray_release(cols[c]);
+    }
+    return tbl ? tbl : ray_error("oom", NULL);
+}
+
 /* `(.ipc.auto_journal_eval)` answers true while the current evaluation
  * runs inside an auto-journaled IPC request: the engine (or an embedder
  * such as a q-wire layer, through ray_ipc_set_auto_journal_eval) has
@@ -2233,13 +2397,13 @@ static ray_t* ipc_txlimit_dict(int64_t bytes, int64_t frames) {
         if (vals && !RAY_IS_ERR(vals)) ray_release(vals);
         return ray_error("oom", NULL);
     }
-    int64_t k = ray_sym_intern("bytes", 5);  keys = ray_vec_append(keys, &k);
+    int64_t k = ray_sym_intern("bytes", 5);  keys = ray_vec_append_take(keys, &k);
     if (RAY_IS_ERR(keys)) { ray_release(vals); return keys; }
-    k = ray_sym_intern("frames", 6);         keys = ray_vec_append(keys, &k);
+    k = ray_sym_intern("frames", 6);         keys = ray_vec_append_take(keys, &k);
     if (RAY_IS_ERR(keys)) { ray_release(vals); return keys; }
-    ray_t* v = make_i64(bytes);  vals = ray_list_append(vals, v); ray_release(v);
+    ray_t* v = make_i64(bytes);  vals = ray_list_append_take(vals, v); ray_release(v);
     if (RAY_IS_ERR(vals)) { ray_release(keys); return vals; }
-    v = make_i64(frames);        vals = ray_list_append(vals, v); ray_release(v);
+    v = make_i64(frames);        vals = ray_list_append_take(vals, v); ray_release(v);
     if (RAY_IS_ERR(vals)) { ray_release(keys); return vals; }
     return ray_dict_new(keys, vals);
 }

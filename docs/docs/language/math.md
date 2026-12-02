@@ -28,6 +28,16 @@ Atoms report the lowercase name (`'i32`), vectors and columns the uppercase one 
 
 `min` and `max` of a TIMESPAN and a number are a TIMESPAN, whichever wins: the number counts nanoseconds (see the [timespan guide](../guides/timespan.md#min-and-max-with-a-number)).
 
+Over a nonempty list (a `LIST`, whose cells may be of different types), an atomic builtin maps each cell on its own. What it returns depends on the builtin:
+
+- **`+ - * / % div`** return a `LIST` of the cells' results, each the cell promoted with the other operand (the table above): `(+ (list 1 2.5) 0)` is `(list 1 2.5)`. With every cell of one type it is still a `LIST`: `(+ (list 1 2) 0)` is `(list 1 2)`, which prints as `[1 2]`, not an I64 vector.
+- **`min` and `max`** promote each cell the same way, but return a typed vector when every cell's result is an atom of one type: `(min (list 1 2) 1)` is the I64 vector `[1 1]`, while `(min (list 1 2.5) 1)` is `(list 1 1.0)`, an I64 and an F64 cell.
+- **The comparisons** (`== != < <= > >=`) return a `B8` vector, whatever the cells: `(== (list 1 2.5) 2.5)` is `[false true]`.
+- **A unary one** (`neg`, `abs`, `floor`, `ceil`, ...) returns what `(map f x)` returns: a typed vector when every cell's result is an atom of one type, `(neg (list 1 2))` is `[-1 -2]` and `(sqrt (list 4 2.25))` is `[2.0 1.5]`, and otherwise the `LIST` of the cells' results, each in its own type, in either order of the cells: `(neg (list 1 2.5))` is `(list -1 -2.5)`, as `(- 0 (list 1 2.5))` is. Nothing is converted to the first cell's type. Cells whose results are vectors stay a `LIST` even when the vectors share a type: `(neg (list [1 2] [3 4]))` is a `LIST` of two I64 vectors.
+- **Unary against binary:** a unary builtin has no other operand to promote a cell with, so on cells of different integer widths it keeps each width. `(neg (list 1 -3i))` is a list of an I64 `-1` and an I32 `3`, where `(- 0 (list 1 -3i))` is a list of two I64 cells, each promoted with the I64 `0`.
+
+The empty list is the exception to `(map f x)`: `(neg (list))` is an empty I64 vector, where `(map neg (list))` is an empty `LIST`; `abs`, `floor` and `ceil` do the same, and `round`, `sqrt`, `log` and `exp` give an empty F64 vector.
+
 Two operands of one type keep it, and an integer result wraps in that width, as i64 does: `(+ 0xff 0x01)` is `0x00`, `(* 300h 300h)` is `24464`. A result that wraps exactly onto the i16, i32 or i64 minimum is that type's null (`(+ 32767h 1h)` is `0Nh`), and both vector and indexed reads report it as null even if neither input contains a null (see the [types guide](../guides/types.md#implicit-coercion)).
 
 Because `update` keeps a column's type, the f64 that f32 with an integer gives does not go back into an f32 column: `(update {f: (+ f 1) from: t})` over an `F32` column `f` is a `type` error. Add an f32 literal, `(+ f 1e)`, or cast the result with `as 'F32` (see [Column types](../queries/select.md#column-types)).
@@ -255,9 +265,23 @@ symbol against a number. `==` and `!=` against a null answer without
 looking at the other type: `(== 2024.01.02 0N)` is `false`.
 
 The same rule holds inside a query, with the same errors. The one difference
-is a string literal, which a query reads as a symbol, so `(== sym "AAPL")`
-compares a `SYM` column with the symbol `AAPL`, and `in` reads a set of
-strings the same way: `(in sym (list "AAPL" "MSFT"))` and
+is a string, which a query reads as a symbol, so `(== sym "AAPL")`
+compares a `SYM` column with the symbol `AAPL`. This holds for every
+comparison (`==` `!=` `<` `<=` `>` `>=`, and `within`, their pair) and
+for every string atom, written or computed while the query runs, against
+any `SYM` value, whether the planner runs the comparison or the evaluator
+does (a mapped column, a lambda's result, an output, `by:`, `update`).
+`==` and `!=` look the string up in the value's own symbols: a string no
+symbol spells matches nothing, and `""` is the null symbol. `<` `<=` `>`
+`>=` order a symbol by its text against the string's bytes, the order of
+`asc` on symbols, so `(>= sym "c")` keeps `kiwi` and `zoo` but not `Kiwi`.
+Nothing is interned: a string that is not yet a symbol stays one. A string
+vector, or a string column, against a symbol is still a `type` error, as
+outside a query. A list of strings is compared cell by cell, each string as
+the symbol it spells, as a list of symbols would be, on both routes; a cell
+that is not a string compares as itself (a number is a `type` error), and
+outside a query a list of strings against a symbol stays a `type` error. `min` and `max` of a symbol and a string stay a `type`
+error too. `in` reads a set of strings the same way: `(in sym (list "AAPL" "MSFT"))` and
 `(in sym ["AAPL" "MSFT"])` keep the rows holding either symbol. Each string
 is looked up in the column's own symbols, so a string no row holds matches
 nothing, and `""` selects the null rows, as `(== sym "")` does. A set
@@ -354,12 +378,22 @@ Greater than or equal.
 (>= 5 5)  ; true
 ```
 
-### `(within vec [lo hi])`
+### `(within x [lo hi])`
 
-Check if each element of a vector is within a range (inclusive). The second argument is a 2-element vector `[lo hi]`.
+Check whether each element of `x` (or `x` itself, an atom) lies in the inclusive range `[lo hi]`. The range is a two-element vector or list. `within` is `(and (>= x lo) (<= x hi))`, in a query and outside one. So it accepts every pair of types `>=` and `<=` accept and answers as they do:
+
+- mixed widths, and an integer against a float;
+- a `DATE` against a `TIMESTAMP` range, and a `TIMESPAN`;
+- a null ranks below every value;
+- a reversed range (`lo` above `hi`) holds nothing.
+
+A pair the comparisons reject, such as a `DATE` against an integer range, raises their `type` error.
 
 ```lisp
 (within [1 5 9] [3 7])  ; [false true false]
+(within [1 2 3] [2h 3h])  ; [false true true]
+(within 2.5 [2 3])  ; true
+(within [2026.01.05 2026.01.06] [2026.01.06D00:00:00.000 2026.01.07D00:00:00.000])  ; [false true]
 ```
 
 ## Logic
@@ -572,6 +606,10 @@ Median value.
 (med [1 3 5 7 9])  ; 5.0
 ```
 
+For a float vector, a midpoint or an interpolation that overflows, as in
+`(med [1e308 1e308])` or `(quantile [-1e308 1e308] 0.5)`, is the null `0Nf`,
+in a direct call and in a `select`, with or without `by:`, alike.
+
 For a TIMESPAN vector, the median is a TIMESPAN: a median of durations is a
 duration. An even-sized input takes the midpoint of the two middle values,
 rounded to the nanosecond (half away from zero); an odd-sized input answers one
@@ -586,7 +624,7 @@ or quantile of a vector is exact at any magnitude.
 ### `(dev x)` — aggregate
 
 Population standard deviation. The standard deviation of a TIMESPAN vector
-(`dev`, `stddev`, `stddev_pop`, `mdev`) is a TIMESPAN, rounded to the
+(`dev`, `stddev`, `dev_pop`, `mdev`) is a TIMESPAN, rounded to the
 nanosecond; a variance of durations is a squared duration and stays F64.
 
 ```lisp
@@ -601,12 +639,12 @@ Sample standard deviation.
 (stddev [1 2 3])  ; 1.0
 ```
 
-### `(stddev_pop x)` / `(dev_pop x)` — aggregate
+### `(dev_pop x)` — aggregate
 
 Population standard deviation.
 
 ```lisp
-(stddev_pop [1 2 3])  ; 0.816...
+(dev_pop [1 2 3])  ; 0.816...
 ```
 
 ### `(var x)` / `(var_pop x)` — aggregate
@@ -618,9 +656,66 @@ Sample and population variance.
 (var_pop [1 2 3])  ; 0.666...
 ```
 
+#### Variance and standard deviation accuracy
+
+`var`, `var_pop`, `stddev`, `dev` and `dev_pop` give the same
+value, to the bound below, on every route a query takes: keyless or
+grouped, `select` or `update`, in-memory, splayed or partitioned, any key
+type, any number of workers. Each sums the differences of the values from a
+value of the data (the first value of the group, or of the part of it one
+worker or one partition summed) and the squares of those differences; an
+integer's difference is taken exactly in 64-bit integer arithmetic and
+rounded once. The parts combine exactly: each re-centres its sums on the
+others' value, and a partition hands its value, its mean about it and its
+variance to the merge. So the error
+follows the spread of the data, not its magnitude: values near 1e8 or at
+timestamp scale (1e18 nanoseconds) are as accurate as values near 1.
+
+For n values, the relative error of the variance is at most
+c·n·ε·(1 + z0²), with ε = 2⁻⁵³ ≈ 1.1e-16, c a small constant, and z0 the
+largest distance, in standard deviations, between the mean and a value
+the sums were taken about. A standard deviation's relative error is half
+that. The eager builtin on a vector (`(var v)` outside a query) takes two
+passes over the differences from the first value and is tighter: at most
+c·n·ε, whatever the data's first value is.
+
+z0 is a few at most when the data does not start far out in its own tail:
+for values in no particular order the values summed about are typical
+ones, and for values sorted by size the farthest is the minimum or the
+maximum (under 2 standard deviations for evenly spread values, about 5 for
+a million normally distributed ones). z0 is large when data starts far
+from its mean, for example a group whose first value is an outlier a
+thousand standard deviations from the rest: the error then grows with
+z0², a million-fold in that example, and stays within the bound. That is
+the one kind of data where the result can be less accurate than summing
+the raw squares, which was accurate for values near 0 and lost everything
+once their magnitude was large next to their spread (1e8 + [0 1 2 3] gave
+0). A variance of values that are all equal is exactly 0.
+
+Overflow. The sums are doubles; Rayfall has no infinity, and an
+overflowing float is `0Nf`, as in `(* 1e300 1e300)`. When an intermediate
+of the variance (a difference, the sum of differences or its square, the
+sum of squares) overflows, every member of the family returns `0Nf`,
+standard deviations included, never a wrong number. Only a tiny negative
+residue from rounding is taken as 0. The sum of differences is the one to
+watch: it is about n·|x − first value|, and its square overflows once that
+passes roughly 1e154. For example, a million values alternating 0 and 1e149
+sum to about 5e154: a grouped `(var_pop v)` over them gives `0Nf`, while
+the eager builtin (two passes, the second about the mean) and, here, the
+keyless routes (whose partial sums per chunk stay smaller) give the
+variance 2.5e297. Squares that overflow outright overflow on
+every route: `(stddev [1e300 -1e300 1e300])` is `0Nf`. Routes may differ
+in whether they overflow, since each takes its sums about a different value
+(the first of the group, of a worker's part or of a partition). Ordinary
+data is far from these magnitudes and is unaffected.
+
 ### `(pearson_corr x y)` — aggregate
 
-Pearson correlation over paired non-null numeric inputs.
+Pearson correlation over paired non-null numeric inputs. A side with no
+spread (a constant column, or fewer than two pairs) gives `0Nf`, and so
+does a side whose sum of squared differences from its mean is below 2^-1000
+(about 9e-302) or overflows; see
+[Covariance and correlation accuracy](#covariance-and-correlation-accuracy).
 
 ```lisp
 (pearson_corr [1 2 3] [2 4 6])  ; 1.0
@@ -633,6 +728,94 @@ Population and sample covariance over paired non-null numeric inputs.
 ```lisp
 (cov [1 3] [2 6])   ; 2.0
 (scov [1 3] [2 6])  ; 4.0
+```
+
+#### Covariance and correlation accuracy
+
+`cov`, `scov` and `pearson_corr` sum the differences of the pairs from a
+pivot pair, and their products (and, for `pearson_corr`, their squares):
+- the pivot starts at the first pair of each part a route sums (a group,
+  the part of it one worker or one partition sums);
+- at every power of two from 8 pairs, it moves to the running mean, and
+  the sums are re-expressed about it exactly;
+- parts combine exactly: the smaller part is re-expressed about the larger
+  part's pivot, which lies within about a standard deviation of the
+  combined mean.
+
+After the move at the largest power of two up to the count, the pivot is
+the mean of at least half the pairs, so it lies within about a standard
+deviation of the final mean whatever the order of the rows. Below 8 pairs
+the pivot is the first pair: one pair at distance d from the mean of m
+pairs makes their variance at least d²/m, so the correction it leaves is
+at most m < 8 times the spread's rounding, inside the bound below.
+
+For values whose magnitudes are all below 1e150, the error is that of
+rounding sums of n pairs, whatever the order of the rows, on every route,
+at any worker count and any partition split. For `cov` and `scov` it is
+at most about 3·n·u times the pairs' spread, sqrt(var x · var y), where
+u = 2^-53 ≈ 1.1e-16 is the double's unit roundoff: the sum of products
+adds n terms that each round, and with the pivot within a standard
+deviation of the mean their sizes add up to at most about 2n times the
+spread. So `cov` is within 1e-9 of the spread for groups of up to 3
+million pairs, and within 3.3e-8 at 100 million. `pearson_corr` combines
+that sum with the two sums of squares: its error is at most about 6·n·u,
+within 1e-9 for groups of up to 1.5 million pairs. The bounds are worst
+cases: rounding errors mostly cancel, and typical errors grow like the
+square root of n. Different worker counts and splits add the parts in a
+different order, so their answers can differ from each other, within the
+same bounds.
+
+Large values close together are as accurate as small ones: values near
+1e8 or 1e15, or 3e38 in F32, give the covariance and correlation of their
+spread, and outliers among them, first, last or anywhere, do not leave
+cancellation behind.
+
+Two cases hold exactly:
+- a column whose values are all equal, of any type, has a covariance of
+  exactly 0 and a correlation of `0Nf`;
+- the covariance of `1e8 + [0 1 2 3]` with itself is its population
+  variance, 1.25.
+
+Integers. When both sides of a pair are integers or temporals, each
+side's pivot is an integer: the first value exactly, then the mean rounded
+to an integer, anywhere in the int64 range. The differences are taken in
+integer arithmetic, with one rounding to a double, so integer data keeps
+integer-valued sums. Beside a float side, a 64-bit integer side (I64,
+TIMESTAMP, TIMESPAN) keeps that integer arithmetic. A narrower integer
+side (I32, I16, U8, BOOL, DATE, TIME) takes the float side's arithmetic:
+its values and their differences are exact as doubles. A float side takes
+its differences in doubles. So the covariance of
+`10000000000000000 + [0 1 2 3]` with `[0 1 2 3]` is 1.25, with the second
+side integer or float, and a column of 9223372036854775807 has a
+covariance of 0.
+
+The final correction is formed so that no intermediate passes the largest
+double where the sums themselves do not: a covariance whose sums fit is
+never `0Nf` from the correction alone. The sums hold about n·cov, so they
+must fit the double range themselves.
+
+Limits, at both ends of the double range:
+- **Values from 1e150.** A difference, a product or the final correction
+  can overflow or cancel, so for such magnitudes the answer may be `0Nf` or
+  inaccurate, as the raw formula's was.
+- **Spreads below about 1e-150.** The products and squares of the
+  differences underflow into subnormals or to zero, so `cov` and `scov`
+  may be `0Nf` or inaccurate. `pearson_corr` is `0Nf` when a side's sum of
+  squared differences from its mean is below 2^-1000, about 9e-302, or is
+  not finite: below that, the rounding of subnormal squares can reach the
+  leading digits (x²/3 for x = 2^-537 rounds to 0). Above it, that rounding
+  adds less than a millionth of the bound above. So
+  `(pearson_corr [0.0 1e-160 2e-160] [0.0 1e-160 3e-160])` is `0Nf`, and
+  `[0 0 1]` times 2^-537 against `[0 1 0]` is `0Nf` up to 2^-500 and -0.5
+  from 2^-499.
+
+Neither range carries a guarantee.
+
+```lisp
+(cov (take 3e38e 200000) (take 3e38e 200000))   ; 0.0
+(cov (+ 1e8 [0 1 2 3]) (- 7 (* 2 (+ 1e8 [0 1 2 3]))))   ; -2.5
+(cov [10000000000000000 10000000000000001 10000000000000002 10000000000000003] [0 1 2 3])   ; 1.25
+(pearson_corr (+ 1e8 [0 1 2 3]) (- 7 (* 2 (+ 1e8 [0 1 2 3]))))   ; -1.0
 ```
 
 ### `(wsum weights values)` / `(wavg weights values)` — aggregate
@@ -693,7 +876,11 @@ group whose cells are all `""` gives `""`. To get the positional answer in
 a `by:` select, index the group instead: `(at s (- (count s) 1))` gives
 `["" ""]` above.
 
-The skip applies wherever `first` or `last` aggregates a group's rows.
+The skip applies wherever `first` or `last` aggregates a group's rows,
+including inside the body of a helper called from a query, for a value of
+the query's rows: `(fn [x] (let q 1) (first x))` applied to a column gives
+the first non-null cell, as `(first h)` does
+([#1673](https://github.com/RayforceDB/rayforce/issues/1673)).
 Which arguments a query reads as rows is set out in
 [Aggregate sources](../queries/select.md#aggregate-sources).
 
@@ -847,6 +1034,9 @@ empty result, with no error.
 ## Higher-order Functions
 
 Functions that take other functions as arguments for flexible iteration patterns.
+Inside a query, a helper they call sees the source columns its body reads, as a
+direct call of the helper does, however the helper was reached
+([Names in queries](name-resolution.md#names-in-queries)).
 
 ### `(map f x)`
 
@@ -948,27 +1138,94 @@ Keep elements of `vec` where the boolean `mask` is true.
 
 ### `(pmap f x)`
 
-Currently a **sequential alias for `map`**: it calls the function for each
-input element in order on the calling thread's VM and returns the same result as
-`map`. A larger input or a larger `-c` setting does not distribute these callback
-invocations across workers. The name can signal intent, but does not currently
-provide parallel lambda evaluation.
+`map` with its calls run in parallel on the thread pool's workers when that is
+safe and worth it. It takes the same forms as `map`: `(pmap f x)` or
+`(pmap f val x)`, and `domain` for any other number of arguments. It returns
+the value `map` returns, of the same type and in the input's order, and the
+error `map` reports.
 
 ```lisp
-(pmap (fn [x] (* x x)) [1 2 3])  ; [1 4 9], evaluated sequentially
+(set B (til 3000))
+(set heavy (fn [x] (count (distinct (% (* B 7) (+ 1 (% x 97)))))))
+(pmap heavy (til 10000))         ; heavy's calls spread over the workers
+(pmap (fn [x] (* x x)) [1 2 3])  ; [1 4 9]: too cheap to dispatch, runs as map
 (pmap + 100 [1 2 3])             ; [101 102 103]
 ```
 
-It takes the same forms as `map`: exactly 2 or 3 arguments (`(pmap f x)` or
-`(pmap f val x)`), and `domain` otherwise.
+The calls run on the workers only when the function is proven pure, so the
+order the calls run in cannot be seen. The proof judges the functions a call
+will reach, not the names written in the body. A builtin is recognized by its
+own registered name, whatever names it is bound to now: with `reverse` bound
+to `rand`, a call of `reverse` is a call of `rand`. A lambda that was already
+compiled is judged by what its compiled code holds: a builtin the compiler
+baked in stays the function it was then, and a name resolved at call time is
+judged by its binding when `pmap` is called. The proof is taken at every call,
+so a rebinding between two calls is seen. A function is proven pure when it
+is:
 
-Eligible vector builtins and query operators can use the morsel-driven thread
-pool **inside** a callback; that is separate from scheduling callbacks in
-parallel. Eligibility, input-size thresholds and worker availability depend on
-the operator; a large vector alone is not a guarantee of parallel execution.
-See [Thread Pool](../architecture/pipeline.md#thread-pool). For independent
-Rayfall task sweeps today, use separate processes and budget their workers as
-described in [Multiple Instances](../guides/instances.md).
+- A builtin that is deterministic, has no effect, reads nothing but its
+  arguments and never calls back into user code: arithmetic and comparisons,
+  aggregates (`sum`, `avg`, `min`, `max`, `count`, ...), the string verbs
+  (`upper`, `lower`, `trim`, `like`, ...), the collection verbs (`til`, `take`,
+  `drop`, `distinct`, `asc`, `in`, `where`, `group`, `at`, ...) and the casts
+  the query planner lowers.
+- A lambda whose body is built only from such calls, its parameters, its
+  captures, `let` locals, literals and global data, with the forms `if`, `do`,
+  `let`, `and`, `or` and `quote`.
+
+Anything else runs as `map` does, on the calling thread, in order. That includes
+a body that uses `set`, prints, does I/O, calls `rand`, `eval` or a dotted
+(`.sys`, `.ipc`, `.db`, ...) builtin, calls a user function, a local or a lambda
+literal, or is a trusted (`.sys.trust`) lambda. It also includes any call
+inside a `select`, inside another `pmap`'s calls, under `.sys.profile` or the
+query profiler, and on a pool with no workers (`-c 1`).
+
+**Choosing the route.** `pmap` decides between running the rest of the calls on
+the workers and running them on the calling thread, as `map` does, from a
+timing probe of its first calls. The route therefore depends on time, and the
+same input can run sequentially on one call and in parallel on another. The
+results, the errors and the effects never differ between the two routes: only a
+function proven pure is ever run on the workers.
+
+- An input of fewer than 16 elements runs as `map` outright, with no probe.
+- Otherwise the calls start on the calling thread, in `map`'s own loop. The clock
+  is read after 1, 2, 4, 8, … calls. The first call is not counted: it pays for
+  cold caches and page faults. Each later reading closes a window of calls, and a
+  call's cost is the lower of the last two windows' per-call times. One window
+  stretched by a stall or a clock jump therefore cannot make cheap calls look
+  heavy. A clock that does not move forwards ends the probe, and the calls stay
+  on the calling thread.
+- After the windows cover about 100 µs, the rest go to the workers only when:
+  - one call costs at least about 4 µs;
+  - the remaining calls would take at least about 1 ms;
+  - the probed calls did not use the thread pool themselves.
+- A body that uses the pool itself (one over large vectors, whose kernels already
+  run on the workers) stays on the calling thread. Running several such calls at
+  once would give up that parallelism, and it would hold several large vectors at
+  once instead of one that the caches hold.
+- Each worker evaluates its share on a VM of its own, with the caller's `-U`
+  restriction. Builtins inside a call that would use the pool run inline on that
+  worker. The workers take the calls in chunks of about 50 µs each at the
+  probe's estimate.
+- The workers time their own calls. Once a worker's last 8 calls average under
+  an eighth of the probe's estimate and under about 4 µs, no more calls go to
+  the workers, and the rest run on the calling thread as in `map`.
+
+When the probe is right, `pmap` costs at most what `map` costs plus the probe:
+a few clock reads, plus the calls made before the decision, which `map` makes
+anyway. A probe on the first calls can be wrong when later calls are much
+cheaper, for example after a few heavy elements. A cheap call costs more on a
+worker than on the calling thread, because the calls share the function's
+objects across cores. In that case the workers stop after a few calls each, and
+the wrong dispatch costs those calls plus waking the pool. The workers judge by
+their own timings, and those include that sharing cost. So a tail that still
+measures above the cutoff on the workers keeps running there.
+
+An error at one element stops the workers from starting later elements. The
+first element left without a value is then evaluated again on the calling
+thread, and the rest follow there in order, as in `map`. So the error you get,
+with its source position, is the one `map` gives, from the lowest failing
+element. An interrupt also ends as it does in `map`.
 
 ## Quick Reference Table
 

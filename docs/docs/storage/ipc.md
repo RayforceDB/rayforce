@@ -35,6 +35,8 @@ Every IPC connection opens with a 2-byte exchange before any framed payload flow
 
 The high four bits of the second byte are capabilities. A client that can move a connection off TCP sets `0x10` (`RAY_IPC_CAP_XPORT`); a server that can too answers with the bit set, in the same byte as the auth flag. A server only ever sets capability bits when the client advertised some, so an older client, which sends a zero and refuses any reply byte but `0x00` or `0x01`, never sees one; an older server ignores the client's byte and answers as before, so a newer client simply stays on TCP. See [Transports](#transports).
 
+Every client also sets `0x20` (`RAY_IPC_CAP_ETRACE`): it takes errors with the server's frames. A server that knows the bit answers it, and then an error it replies with carries a trace record (see [Errors with the server's frames](#errors-with-the-servers-frames)). A server that does not know the bit leaves it out of its answer and sends errors as before, and a client that does not set it (an older one, or a peer that sends a zero) gets errors as before from any server. No version changes: both directions keep working with peers on either side of the change.
+
 ## Transports { #transports }
 
 A connection between two Rayforce processes starts on TCP and, once the handshake has shown that both sides can, moves to a faster road for its bytes. The frames stay exactly the same — header, serialised payload, sync/async/response semantics, hooks, journaling, restricted mode — only where the bytes travel changes. The TCP socket stays open and carries nothing more; it is how either side learns that the peer has gone.
@@ -64,7 +66,7 @@ Across hosts the link was the limit and the transport removes it; on one host lo
 
 ## Authentication
 
-The `-u` and `-U` flags enable password authentication for IPC connections. Clients must provide valid credentials during the handshake or the connection is rejected.
+The `-u` and `-U` flags enable password authentication for IPC connections. Clients must provide valid credentials during the handshake or the connection is rejected. The password is at most 253 bytes (`RAY_POLL_PASSWORD_MAX`), the most a client's handshake carries: the server refuses to start with a longer one rather than check a prefix of it, and it compares the whole password a client sends, its length included, in constant time over a fixed 256-byte buffer: only the exact password matches (one trailing NUL, as a client sends, is ignored; more bytes after it, NULs included, are not). A password may contain `:`; the client's user may not, since the credentials are split at their first `:`.
 
 ### -u (password required)
 
@@ -93,7 +95,7 @@ In restricted mode, specific builtins that write files, mutate state, or control
 
 | Category | Blocked Builtins |
 |---|---|
-| Mutation | `set`, `del`, `update`, `insert`, `upsert`, `modify` |
+| Mutation | `set`, `del`, `modify`; `update`, `delete`, `insert` and `upsert` on a named target (below) |
 | File writes | `write`, `write-bytes`, `.csv.write`, `load`, `.db.splayed.set` |
 | File reads | `read`, `read-bytes`, `.csv.read` |
 | System | `.sys.exec`, `.os.getenv`, `.os.setenv`, `exit` |
@@ -101,6 +103,16 @@ In restricted mode, specific builtins that write files, mutate state, or control
 
 !!! note "Scope"
     Restricted mode blocks every builtin registered with `RAY_FN_RESTRICTED` (the table above is a representative subset). A request binds only in frames it opens itself: a top-level `let` or `times` loop variable, which would bind in the global frame, is refused with `access` just as `set` is, and so is one in a request the server evaluates while its own code waits inside a frame (a request a peer sends back during a sync `.ipc.send`), which would bind into that code's frame. A client therefore cannot rebind a name other code reads or install a [connection hook](ipc-hooks.md). A `let` inside the request's own lambda or `do` block binds a local and is allowed. It does not provide full sandboxing — `select`, `.db.splayed.get`, `.db.parted.get`, and other read operations on already-loaded data or splayed tables remain available.
+
+!!! note "update, delete, insert and upsert"
+    These four run on a restricted connection when their target is a table value: `from:` (or `insert`'s and `upsert`'s first argument) evaluates to a table, such as a global read by name, a `select` result or a table the request builds. The form answers a new table and binds nothing. The table it read is unchanged: the form copies every column it writes, as it does on any connection, and a mapped (splayed or parted) table gives a new in-memory table, never a write to its files.
+
+    A target that evaluates to a symbol names a binding: `from: 't`, `(insert 't row)`, or a symbol computed at run time, `from: (first ['t])`. That form would rebind the global or write it in place, so it is refused with `access` before anything runs. So is the three-argument `insert` into a parted table, even into a value, because it grows the table's file symbol domain, which a later save writes to its symfile. A write the form's own expressions try, such as a `set`, a named `update` or a lambda that calls one, is refused where it runs, as anywhere else in the request.
+
+    ```text
+    (.ipc.send h "(update {c: (+ a b) from: t})")   ;; => a new table with columns a b c; t unchanged
+    (.ipc.send h "(update {c: 0 from: 't})")        ;; => error: access
+    ```
 
 Attempting a restricted operation returns an `"access"` error:
 
@@ -218,9 +230,48 @@ Every connection queues outbound bytes the socket cannot take immediately (async
 (.ipc.txlimit 8388608 64)      ; at most 8 MiB or 64 queued frames, whichever first
 (.ipc.txlimit h 67108864 0)    ; one connection may hold 64 MiB
 (.ipc.handle h)                ; {handle inbound transport limit_bytes limit_frames queued_bytes queued_frames hwm_bytes}
+(.ipc.handles)                 ; every open connection: those columns and `opened`, one row each
 ```
 
 The default is 256 MiB with no frame cap; the minimum is 4 KiB, and `frames` of `0` means unlimited. Changing the default applies to every connection without an override, including ones already open. `.mc.stats` reports the default as `tx_limit_bytes` / `tx_limit_frames` and the largest backlog any connection has held as `tx_hwm_bytes`. `.ipc.txlimit` is restricted: it decides when a peer is dropped.
+
+## Multicast topics { #multicast }
+
+A server can fan one stream of updates out to many connected clients with the `.mc.*` builtins: clients subscribe to a named topic, and the server publishes to it.
+
+| Function | Arity | Flags | Description |
+|---|---|---|---|
+| `.mc.sub` | variadic (1-2) | — | Subscribe the calling connection to a multicast topic (symbol or string); the filter argument must be null. Returns the sequence number the next publication will carry. A non-null filter raises `nyi`. See [Multicast topics](../storage/ipc.md#multicast) |
+| `.mc.unsub` | unary | — | Remove the calling connection's subscription to a topic; null; an unknown topic is not an error |
+| `.mc.pub` | binary | restricted | Publish a payload to every subscriber of a topic as an async `(upd topic seq payload)`; returns the sequence number, or `0` when the topic has no subscribers (nothing is sent and the sequence does not advance) |
+| `.mc.stats` | variadic (0) | — | Multicast counters as a dict: `topics`, `subscriptions`, `published`, `delivered`, `dropped`, `framed`, `tx_limit_bytes`, `tx_limit_frames`, `tx_hwm_bytes` |
+
+`.mc.sub` and `.mc.unsub` act on the connection that sent the request, so they are called over IPC, from the client's side of an `.ipc.send`; called outside a connection they raise `domain`.
+
+A subscriber receives each publication as an asynchronous call of a function it defines, named `upd`: `(upd topic seq payload)`, where `topic` is a string, `seq` an `i64` and `payload` the published value. Sequence numbers start at `1` for each topic and rise by one for every publication that had at least one subscriber, so a subscriber detects a gap by comparing `seq` with the previous value plus one. A topic whose last subscriber leaves is forgotten, so its numbering starts again at `1` with the next subscription.
+
+```lisp
+;; publisher process (port 5000)
+(.mc.pub "depth" (table [px] (list [10 11])))   ;; => 0 while nobody subscribes
+
+;; subscriber process
+(set upd (fn [topic seq batch] (println topic seq (count batch))))
+(set h (.ipc.open "localhost:5000"))
+(.ipc.send h (list '.mc.sub "depth" null))      ;; => 1, the next sequence number
+;; each later .mc.pub on the publisher now calls upd here
+```
+
+A publication is serialized once for each distinct compression policy among the subscribers, not once per subscriber. Each connection queues what its socket cannot take immediately, bounded by [`.ipc.txlimit`](#ipctxlimit): a subscriber whose backlog would exceed the limit is removed from the topic and its connection is closed, so a lagging consumer finds out instead of silently missing updates. `.mc.stats` reports:
+
+| Key | Meaning |
+|---|---|
+| `topics`, `subscriptions` | Topics with at least one subscriber, and subscriptions across all of them. |
+| `published` | Publications that had at least one subscriber. |
+| `delivered` | Frames successfully queued to a subscriber. |
+| `dropped` | Subscribers removed because a send failed or the backlog limit was exceeded. |
+| `framed` | Wire frames built: one per distinct compression policy per publication. |
+| `tx_limit_bytes`, `tx_limit_frames` | The backlog policy in force. |
+| `tx_hwm_bytes` | The largest backlog any connection has held. |
 
 ## Connection Hooks
 
@@ -249,6 +300,8 @@ The `ser` builtin converts any value to a binary buffer (a `U8` vector). Pass it
 The result is always a `U8` byte vector containing the IPC header followed by the serialized payload.
 
 A value nested deeper than 512 levels (a list inside a list, 513 times) is not serialized: `ser` fails with `limit`, because 512 is the nesting `de` reads. A server whose reply is such a value answers with that error, and the connection stays open.
+
+The wire format writes a value out in full, so each repeat of a shared part is written again. A value may repeat shared parts up to 1 GiB of extra output: past that, `ser` fails with `limit` before writing anything, and a reply that is such a value is that error (see [Values that repeat their parts](../data-types/collections.md#values-that-repeat-their-parts)).
 
 ## Deserialization with `de`
 
@@ -285,6 +338,37 @@ The `de` builtin reconstructs a value from its binary representation. Compose it
 ;; => the same 3-row table with columns x (i64) and y (sym)
 ```
 
+### A list holding an error value { #a-list-holding-an-error-value }
+
+A list that holds an error value among its cells deserializes to its first
+error, not to the list: `de` and an IPC reply give that error alone, with its
+own code and message, and the other cells are lost. Journal replay does not
+pass that error on: a frame whose payload is such a list stops the replay
+there, after the entries before it have run, and
+[`.log.replay`](../namespaces/log.md#log-replay) fails with `deser`
+("deserialization failed at chunk N — framing intact, content/version
+skew"), not with the cell's code or message (`RAY_JREPLAY_DESER` from
+`ray_journal_replay` in C).
+
+No Rayfall program builds such a list. A caught error is a dict,
+`{code msg}` (`{code msg usage}` when it is about a builtin's call), and a
+list of those round-trips whole:
+
+```lisp
+(type (try (+ 1 "a") (fn [e] e)))            ;; => 'DICT
+(set L (list (try (+ 1 "a") (fn [e] e)) 3))
+(de (ser L))                                 ;; => the same two-cell list
+```
+
+An error that is not caught cannot become a cell: `(list 1 (+ 1 "a"))`
+raises the error instead of making a list. The case arises only for a list
+built in C, or read from the wire, whose cells hold `RAY_ERROR` objects. One
+is the reply to a request sent with `RAY_IPC_FLAG_VERBOSE`
+(`[captured, result]`): when the result is an error, the client reads that
+error, not the two cells. A C program that needs a list of errors to arrive
+whole carries each one as its dict form (see the
+[C API notes](../c-api/core.md#ray_err_code-ray_err_msg)).
+
 ## Wire Format
 
 Every serialized payload begins with a 16-byte `ray_ipc_header_t` header, followed by the serialized object bytes. The header layout:
@@ -318,6 +402,48 @@ Version 4 extends an error payload from its eight-byte category field to
 error's own message, the text it was raised with. Version
 3 error records remain readable as category-only errors so persisted objects
 and journals survive the upgrade.
+
+### Errors with the server's frames { #errors-with-the-servers-frames }
+
+An error a server answers with may carry its frames, where it was raised
+there (the frames `try` hands a handler as `trace`). Only a server that
+agreed `RAY_IPC_CAP_ETRACE` with the client writes them, and only in a
+reply: `ser`, saved objects, `.qdb` snapshots and the journal never do. The
+record follows the message. Byte 7 of the category field, zero otherwise,
+is `0x01`, and then come a one-byte count of entries (1 to 18) and the
+entries, each a kind byte followed by its fields, in the frame's byte order:
+
+| Kind | Fields | The entry |
+|---|---|---|
+| `0` | `file_len` (2 bytes, at most 4096), `file`, `line` (4), `col` (4) | a frame, `{file line col}` |
+| `1` | `n` (4) | `{more: n}`, the frames past the first 16 |
+| `2` | `n` (4) | `{hidden: n}`, server-side frames a restricted server leaves out |
+
+The client checks the whole record against these bounds and the bytes it
+has before it reads or allocates anything; a record that breaks one is a
+`domain` error in place of the reply.
+
+A server started with `-U` keeps only the frames that lie in the
+request's own text, the text the client sent, and puts one `{hidden: n}`
+in place of all the others, so no file name, line or function of its own
+code reaches the client. A frame is the request's own when it was
+recorded from the text object the server made when it parsed the
+request: server-side text that merely equals the request, or has the
+same name (`repl`), stays hidden, so the rule cannot be used to test a
+guess of a server file's text. A request sent as a parsed expression
+rather than text has no text of its own: all its frames are hidden.
+
+A file name a server sends, like the message of its error, is shown
+escaped in the REPL's error line and its `on server:` lines: control
+bytes, C1 controls and bytes that are not UTF-8 are written `\033`,
+`\r`, `\302\233` and the like (see [Text from elsewhere in an error
+line](../guides/errors.md#text-from-elsewhere-in-an-error-line)), and a
+printed `remote` escapes them as any string inside a list is. A server
+cannot put terminal control sequences on the client's screen through
+them.
+
+A server started with `-u` (a password only) is not restricted and sends every
+frame, its file names as they were given.
 
 The compatibility is one way. Journals, `.qdb` snapshots and serialized
 objects written by a version 4 binary cannot be read by a version 3 binary,
@@ -406,6 +532,8 @@ The serialization functions are declared in `src/store/serde.h`:
 
 - **No streaming** — the entire object is serialized at once; there is no chunked or incremental mode
 - **Nesting depth** — a value nested deeper than 512 levels cannot be sent or received (`limit` when sending, `domain` when reading one)
+- **Repeated parts** — a value whose repeated shared parts would add more than 1 GiB of output cannot be sent (`limit`)
+- **Error cells** — a list built in C whose cells hold error objects reads back as its first error, not as the list, and stops a journal replay with `deser` (see [A list holding an error value](#a-list-holding-an-error-value)); a caught error, a dict, round-trips
 - **Single-threaded server** — the server processes queries sequentially on the main thread. Long-running queries block other clients.
 - **Plaintext transport** — data travels unencrypted over TCP. Use on trusted networks or tunnel through SSH for security.
 - **Shared secret only** — authentication uses a single password for all clients (`-u`/`-U`). There is no per-user access control.

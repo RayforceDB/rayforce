@@ -1,0 +1,33 @@
+;; @requires: posix  (fixtures/checks run through a POSIX shell via .sys.exec)
+;; Error lines escape what they print (#1935).  A server raises a message
+;; holding an escape sequence, a bare CR, a C1 control (U+009B) and a
+;; stray byte, from a script whose file name holds a control byte (0x01;
+;; a name on disk must be valid UTF-8 on macOS, so the stray byte is in
+;; the message only): the client's error line and its "on server:" lines
+;; show them as \NNN, \r, and no ESC, CR, 0x01, 0x9b or stray byte reaches
+;; the client's output.  File names are matched by their end: the
+;; temporary directory differs.
+(.sys.exec "rm -rf /tmp/rftest_repl_esc; mkdir -p /tmp/rftest_repl_esc; true") -- 0
+(write "/tmp/rftest_repl_esc/srv.rfl" "(set bad (fn [] (raise \"x\\033[31mred\\rz\\302\\233 q\\377\")))\n")
+(.sys.exec "f=$(printf '/tmp/rftest_repl_esc/s\\001.rfl'); cp /tmp/rftest_repl_esc/srv.rfl \"$f\" && test/serve.sh /tmp/rftest_repl_esc/a \"$f\"") -- 0
+(write "/tmp/rftest_repl_esc/cli.rfl" (concat "(set h (.ipc.open \"127.0.0.1:" (concat (trim (read "/tmp/rftest_repl_esc/a/port")) "\"))\n(.ipc.send h \"(bad)\")\n")))
+(.sys.exec "./rayforce -f /tmp/rftest_repl_esc/cli.rfl > /tmp/rftest_repl_esc/out 2>&1; true") -- 0
+(.sys.exec "grep -F -q 'error: domain: x\\033[31mred\\rz\\302\\233 q\\377' /tmp/rftest_repl_esc/out") -- 0
+(.sys.exec "grep -F -q 's\\001.rfl:1:17' /tmp/rftest_repl_esc/out") -- 0
+(.sys.exec "[ $(tr -d '\\001\\033\\015\\233\\377' < /tmp/rftest_repl_esc/out | wc -c) -eq $(wc -c < /tmp/rftest_repl_esc/out) ]") -- 0
+(.sys.exec "test/serve.sh --stop /tmp/rftest_repl_esc/a") -- 0
+
+;; Error lines off the REPL's printer, from the command line and typed
+;; input: an unknown option, a failed startup script of a server (its path
+;; holds ESC), and an unknown REPL command.  Escaped, none passes raw.
+(.sys.exec "./rayforce \"$(printf '%s\\033x' --bad)\" > /tmp/rftest_repl_esc/o1 2>&1; grep -F -q \"error: unknown option '--bad\\033x'\" /tmp/rftest_repl_esc/o1") -- 0
+(.sys.exec "f=$(printf '/tmp/rftest_repl_esc/st\\033x.rfl'); printf '(+ 1 (quote a))\\n' > \"$f\"; ./rayforce -p $(test/serve.sh --port) \"$f\" </dev/null > /tmp/rftest_repl_esc/o2 2>&1; grep -F -q 'st\\033x.rfl failed; closing listener' /tmp/rftest_repl_esc/o2") -- 0
+(.sys.exec "printf ':zz\\033x\\n' | ./rayforce > /tmp/rftest_repl_esc/o3 2>&1; grep -F -q 'Unknown command: :zz\\033x.' /tmp/rftest_repl_esc/o3") -- 0
+;; A long path with nothing to escape prints whole, as before.  main.c's
+;; line with a 3000-byte base; the journal's own line with a base of 1008
+;; bytes, near the longest it takes (its paths are bounded at 1024 bytes,
+;; RAY_JOURNAL_PATH_MAX, on dev too).  Neither directory exists.
+(.sys.exec "p=/tmp/rftest_repl_esc/$(printf '%03000d' 0); ./rayforce -l \"$p\" < /dev/null > /tmp/rftest_repl_esc/o5 2>&1; grep -F -q \"log: open failed for base=$p (rc=\" /tmp/rftest_repl_esc/o5") -- 0
+(.sys.exec "b=/tmp/rftest_repl_esc/no/; p=$b$(printf \"%0$((1008 - ${#b}))d\" 0); [ ${#p} -eq 1008 ] && ./rayforce -l \"$p\" < /dev/null > /tmp/rftest_repl_esc/o6 2>&1; grep -F -q \"log: ERROR  cannot open $p.lk: \" /tmp/rftest_repl_esc/o6") -- 0
+(.sys.exec "cat /tmp/rftest_repl_esc/o1 /tmp/rftest_repl_esc/o2 /tmp/rftest_repl_esc/o3 > /tmp/rftest_repl_esc/o4; [ $(tr -d '\\033' < /tmp/rftest_repl_esc/o4 | wc -c) -eq $(wc -c < /tmp/rftest_repl_esc/o4) ]") -- 0
+(.sys.exec "rm -rf /tmp/rftest_repl_esc") -- 0

@@ -31,6 +31,7 @@
 #include "ops/internal.h"  /* ray_dict_cd_runtime_gone — the group-by DICT code stash */
 #include "store/part.h"
 #include <stdarg.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -221,6 +222,7 @@ void ray_error_free(ray_t* err) {
     /* The static OOM sentinel lives in BSS, not the heap.  Freeing it
      * would corrupt the buddy allocator's bookkeeping. */
     if (err == RAY_OOM_OBJ) return;
+    if (err->err_trace) { ray_release(err->err_trace); err->err_trace = NULL; }
     /* Both ray_free and ray_release_owned_refs short-circuit on RAY_IS_ERR
      * as a safety default (the refcount system deliberately does not track
      * error objects).  Retype the block to a leaf atom (-RAY_I64) so those
@@ -232,13 +234,92 @@ void ray_error_free(ray_t* err) {
     ray_free(err);
 }
 
+/* The codes ray_err_code answers (#1943): one NUL-terminated copy of each
+ * distinct code, kept for the life of the process, so that two answers can
+ * be held at once and an answer outlives its error and its thread.
+ *
+ * An error's code is at most 7 bytes in its sdata (unterminated when full),
+ * so a code and its NUL fit one 64-bit word: the copy is that word, stored
+ * in a slot, and the answer points at the slot.  Slots live in open-address
+ * hash tables: the first static, each later one twice the last, made when
+ * the last is half full.  Codes are mostly the engine's own small
+ * vocabulary, but a peer can send any code over IPC, so the tables grow as
+ * the symbol table does for a peer's symbols, 32 to 64 bytes a code (an
+ * 8-byte slot, tables grown at half load and the old ones kept),
+ * and a lookup stays a few probes per table.  A lookup reads without a lock
+ * (a slot and a table are published with release before they are counted);
+ * a new code is added under the lock, after a second lookup, so equal codes
+ * always answer one slot.  Only when no memory is left for a new table does
+ * a new code answer the static "error". */
+#define ERRC_T0_BITS 12
+#define ERRC_TABLES  40
+_Static_assert(sizeof(_Atomic(uint64_t)) == 8, "an error-code slot is one 8-byte word");
+static _Atomic(uint64_t) g_errc_t0[1u << ERRC_T0_BITS];
+static _Atomic(uint64_t)* _Atomic g_errc_tab[ERRC_TABLES] = { g_errc_t0 };
+static _Atomic(int) g_errc_ntab = 1;
+static uint64_t g_errc_used[ERRC_TABLES];   /* under the lock */
+static atomic_flag g_errc_lock = ATOMIC_FLAG_INIT;
+
+static inline unsigned errc_bits(int t) { return ERRC_T0_BITS + (unsigned)t; }
+static inline uint64_t errc_hash(uint64_t k) { return k * UINT64_C(0x9E3779B97F4A7C15); }
+
+/* The slot holding k in table t, or NULL when t does not hold it. */
+static const char* errc_find_in(int t, uint64_t k) {
+    _Atomic(uint64_t)* tab = atomic_load_explicit(&g_errc_tab[t], memory_order_acquire);
+    unsigned bits = errc_bits(t);
+    uint64_t mask = (UINT64_C(1) << bits) - 1, i = errc_hash(k) >> (64 - bits);
+    for (;;) {
+        uint64_t v = atomic_load_explicit(&tab[i], memory_order_acquire);
+        if (v == k) return (const char*)&tab[i];
+        if (!v) return NULL;
+        i = (i + 1) & mask;
+    }
+}
+static const char* errc_find(uint64_t k, int ntab) {
+    for (int t = 0; t < ntab; t++) {
+        const char* c = errc_find_in(t, k);
+        if (c) return c;
+    }
+    return NULL;
+}
+
 const char* ray_err_code(ray_t* err) {
     if (!err || err->type != RAY_ERROR) return NULL;
-    /* sdata is 7 bytes and may not be null-terminated when full */
-    static _Thread_local char buf[8];
-    memcpy(buf, err->sdata, err->slen);
-    buf[err->slen] = '\0';
-    return buf;
+    uint8_t n = err->slen > 7 ? 7 : err->slen;
+    if (!n) return "";
+    uint64_t k = 0;
+    memcpy(&k, err->sdata, n);                 /* the code, NUL-padded */
+    const char* code = errc_find(k, atomic_load_explicit(&g_errc_ntab, memory_order_acquire));
+    if (code) return code;
+    while (atomic_flag_test_and_set_explicit(&g_errc_lock, memory_order_acquire)) {}
+    int ntab = atomic_load_explicit(&g_errc_ntab, memory_order_relaxed);
+    code = errc_find(k, ntab);                 /* added meanwhile */
+    if (!code) {
+        int t = ntab - 1;
+        uint64_t size = UINT64_C(1) << errc_bits(t);
+        if (g_errc_used[t] * 2 >= size && ntab < ERRC_TABLES) {
+            uint64_t nsize = size * 2;
+            _Atomic(uint64_t)* nt = (_Atomic(uint64_t)*)ray_sys_alloc((size_t)nsize * sizeof(*nt));
+            if (nt) {
+                memset((void*)nt, 0, (size_t)nsize * sizeof(*nt));
+                atomic_store_explicit(&g_errc_tab[ntab], nt, memory_order_release);
+                atomic_store_explicit(&g_errc_ntab, ntab + 1, memory_order_release);
+                t = ntab;
+            }
+        }
+        /* a table past three quarters with no room to grow refuses */
+        if (g_errc_used[t] * 4 < (UINT64_C(3) << errc_bits(t))) {
+            _Atomic(uint64_t)* tab = atomic_load_explicit(&g_errc_tab[t], memory_order_relaxed);
+            unsigned bits = errc_bits(t);
+            uint64_t mask = (UINT64_C(1) << bits) - 1, i = errc_hash(k) >> (64 - bits);
+            while (atomic_load_explicit(&tab[i], memory_order_relaxed)) i = (i + 1) & mask;
+            atomic_store_explicit(&tab[i], k, memory_order_release);
+            g_errc_used[t]++;
+            code = (const char*)&tab[i];
+        }
+    }
+    atomic_flag_clear_explicit(&g_errc_lock, memory_order_release);
+    return code ? code : "error";
 }
 
 const char* ray_error_msg(void) {
@@ -249,6 +330,20 @@ const char* ray_error_msg(void) {
 const char* ray_err_msg(ray_t* err) {
     if (!err || !RAY_IS_ERR(err) || err == RAY_OOM_OBJ || !err->err_msg_len) return NULL;
     return (const char*)err->data;
+}
+
+ray_t* ray_err_trace(ray_t* err) {
+    if (!err || !RAY_IS_ERR(err) || err == RAY_OOM_OBJ) return NULL;
+    return err->err_trace;
+}
+
+void ray_err_set_trace(ray_t* err, ray_t* trace) {
+    if (!err || !RAY_IS_ERR(err) || err == RAY_OOM_OBJ) {
+        if (trace) ray_release(trace);
+        return;
+    }
+    if (err->err_trace) ray_release(err->err_trace);
+    err->err_trace = trace;
 }
 
 const char* ray_error_usage(void) {

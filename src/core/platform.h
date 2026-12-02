@@ -236,15 +236,37 @@ bool  ray_vm_resident(const void* ptr, size_t size);
  * queried. */
 size_t ray_vm_resident_end(const void* ptr, size_t size);
 void  ray_vm_release(void* ptr, size_t size);
-/* Release physical pages for a free block.  When hugepage is true, only the
- * 2MB-aligned interior is released so a partial MADV_DONTNEED does not
- * shatter the transparent huge page. */
-void ray_vm_release_block(void* blk, size_t bsize, bool hugepage);
+/* Release the physical pages of a free block, but for its first page, which
+ * holds the free-list links. */
+void ray_vm_release_block(void* blk, size_t bsize);
 void* ray_vm_alloc_aligned(size_t size, size_t alignment);
 /* Hint the kernel to back [ptr, ptr+size) with huge pages.  Returns true
  * if the hint was issued (Linux THP); false where unsupported (macOS, WASM,
  * Windows). */
 bool ray_vm_hugepage(void* ptr, size_t size);
+/* Whether the kernel grants the huge pages ray_vm_hugepage advises: Linux
+ * with transparent huge pages in "always" or "madvise" mode (read once) —
+ * the PMD size's own mode (hugepages-<size>kB/enabled, Linux 6.8 and up)
+ * where the kernel has one and it is not "inherit", else the global one.
+ * False elsewhere. */
+bool ray_vm_thp_enabled(void);
+/* The size of a PMD-mapped transparent huge page: Linux's hpage_pmd_size
+ * (2 MB on x86-64 with 4 KB pages, 512 MB on arm64 with 64 KB pages), read
+ * once; 2 MB on x86-64 without that file.  0 where there is none. */
+size_t ray_vm_pmd_size(void);
+/* Free memory the kernel holds in blocks of a PMD huge page or larger, per
+ * NUMA node: /proc/buddyinfo, the free blocks of order >= the PMD order
+ * over each node's zones, in bytes, read anew on each call.  Fills
+ * bytes[i] for the i-th node listed and returns the node count; 0 when it
+ * cannot tell (no file, a line it cannot parse, more than `max` nodes,
+ * no PMD size) and everywhere but Linux. */
+#define RAY_VM_MAX_NODES 128
+int ray_vm_free_huge_bytes(int64_t* bytes, int max);
+#ifdef DEBUG
+/* Read the free huge-page blocks from `path` instead of /proc/buddyinfo
+ * (NULL: the real file).  For tests. */
+void ray_vm_test_buddyinfo_path_set(const char* path);
+#endif
 /* Lock [ptr, ptr+size) of an anonymous mapping against swap-out, page by
  * page as each is faulted in (Linux: mlock2 MLOCK_ONFAULT); munmap unlocks
  * it.  False where it cannot be — RLIMIT_MEMLOCK, a kernel before 4.4, a
@@ -257,10 +279,10 @@ void    ray_vm_unlock(void* ptr, size_t size);
  * release and lock again.  0: released, still locked; 1: released, left
  * unlocked (the lock again failed); -1: nothing released. */
 int     ray_vm_release_locked(void* ptr, size_t size);
-int     ray_vm_release_block_locked(void* blk, size_t bsize, bool hugepage);
+int     ray_vm_release_block_locked(void* blk, size_t bsize);
 /* For a block whose lock is not known: MADV_DONTNEED, and where that is
  * refused for a lock, as ray_vm_release_block_locked.  Same returns. */
-int     ray_vm_release_block_any(void* blk, size_t bsize, bool hugepage);
+int     ray_vm_release_block_any(void* blk, size_t bsize);
 /* Whether this process holds CAP_IPC_LOCK, past RLIMIT_MEMLOCK (Linux). */
 bool    ray_os_has_ipc_lock(void);
 /* Bytes of this process's locked mappings (VmLck); 0 where unknown. */

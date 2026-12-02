@@ -22,6 +22,7 @@
  */
 
 #include "journal.h"
+#include "core/errpath.h"
 #include "store/journal.h"
 #include "store/serde.h"
 #include "core/ipc.h"
@@ -44,10 +45,20 @@ static const char* str_to_cpath(ray_t* s, char* buf, size_t bufsz) {
 }
 
 /* Map a ray_err_t into a Rayfall error object so callers can `try` them. */
-static ray_t* err_to_ray(ray_err_t e, const char* fallback) {
+static ray_t* err_to_ray(ray_err_t e, const char* fallback, const char* op) {
     if (e == RAY_OK) return RAY_NULL_OBJ;
     const char* code = ray_err_code_str(e);
-    return ray_error(code ? code : (fallback ? fallback : "io"), NULL);
+    code = code ? code : (fallback ? fallback : "io");
+    return ray_error(code, "%s: the journal failed (%s)", op, code);   /* named (#1886) */
+}
+
+/* As err_to_ray, for a builtin given a path: it names the path too. */
+static ray_t* err_to_ray_path(ray_err_t e, const char* op, const char* path) {
+    if (e == RAY_OK) return RAY_NULL_OBJ;
+    const char* code = ray_err_code_str(e);
+    code = code ? code : "io";
+    char pbuf[RAY_ERR_PATH_MAX + 1];
+    return ray_error(code, "%s \"%s\": the journal failed (%s)", op, ray_err_path(path, pbuf), code);
 }
 
 /* (.log.open args) — args is a 2-tuple (`async; "base") or (`sync; "base").
@@ -79,7 +90,7 @@ ray_t* ray_log_open_fn(ray_t** args, int64_t n) {
         return ray_error("type", ".log.open base path too long or not a string");
 
     ray_err_t e = ray_journal_open_append(base, mode);
-    return err_to_ray(e, "io");
+    return err_to_ray_path(e, ".log.open", base);
 }
 
 /* Checked atom construction for (.log.status).  ray_bool and ray_i64 test
@@ -165,9 +176,9 @@ ray_t* ray_log_status_fn(ray_t** args, int64_t n) {
             return ray_error("oom", NULL);
         }
         ray_t* nk = ray_vec_append(keys, &k);
-        if (RAY_IS_ERR(nk)) {   /* append consumed keys */
+        if (RAY_IS_ERR(nk)) {   /* a failed append leaves keys, which is ours (#1857) */
             if (v != RAY_NULL_OBJ) ray_release(v);
-            ray_release(vals);
+            ray_release(keys); ray_release(vals);
             return nk;
         }
         keys = nk;
@@ -201,9 +212,20 @@ ray_t* ray_log_write_fn(ray_t* expr) {
         owned = true;
     }
 
+    ray_serde_fail_clear();
     int64_t pay_size = ray_serde_size(expr);
     if (pay_size <= 0) {
         if (owned) ray_release(expr);
+        /* the serializer's own refusal (limit: nested too deep, or shared
+         * parts repeated beyond the budget; a column that cannot be read)
+         * passes through with its code and message */
+        const char* fcode = ray_serde_fail_code();
+        if (pay_size < 0 && fcode) {
+            char code[8], msg[256];
+            snprintf(code, sizeof code, "%s", fcode);
+            snprintf(msg, sizeof msg, "%s", ray_error_msg() ? ray_error_msg() : "");
+            return ray_error(code, ".log.write: %s", msg);
+        }
         return ray_error("domain", ".log.write: serde size 0");
     }
 
@@ -217,7 +239,7 @@ ray_t* ray_log_write_fn(ray_t* expr) {
     if (written != pay_size) {
         ray_sys_free(payload);
         if (owned) ray_release(expr);
-        return ray_error("io", NULL);
+        return ray_error("io", ".log.write: serialized %lld of %lld bytes", (long long)written, (long long)pay_size);
     }
 
     ray_ipc_header_t hdr = {
@@ -231,7 +253,7 @@ ray_t* ray_log_write_fn(ray_t* expr) {
     ray_err_t e = ray_journal_write_bytes(&hdr, payload, pay_size);
     ray_sys_free(payload);
     if (owned) ray_release(expr);
-    return err_to_ray(e, "io");
+    return err_to_ray(e, "io", ".log.write");
 }
 
 /* Prepare the private report BEFORE evaluating any journal entry.  A result-
@@ -329,15 +351,21 @@ ray_t* ray_log_validate_fn(ray_t* path) {
 
     int64_t chunks = 0, valid_bytes = 0;
     ray_err_t e = ray_journal_validate(p, &chunks, &valid_bytes);
-    if (e != RAY_OK) return err_to_ray(e, "io");
+    if (e != RAY_OK) return err_to_ray_path(e, ".log.validate", p);
 
     ray_t* list = ray_list_new(2);
-    if (!list || RAY_IS_ERR(list)) return ray_error("oom", NULL);
     ray_t* a = ray_i64(chunks);
     ray_t* b = ray_i64(valid_bytes);
-    list = ray_list_append(list, a); ray_release(a);
+    if (!list || RAY_IS_ERR(list) || !a || RAY_IS_ERR(a) || !b || RAY_IS_ERR(b)) {
+        /* every error is ours: free it as one */
+        if (list && RAY_IS_ERR(list)) ray_error_free(list); else if (list) ray_release(list);
+        if (a && RAY_IS_ERR(a)) ray_error_free(a); else if (a) ray_release(a);
+        if (b && RAY_IS_ERR(b)) ray_error_free(b); else if (b) ray_release(b);
+        return ray_error("oom", NULL);
+    }
+    list = ray_list_append_take(list, a); ray_release(a);
     if (RAY_IS_ERR(list)) { ray_release(b); return list; }
-    list = ray_list_append(list, b); ray_release(b);
+    list = ray_list_append_take(list, b); ray_release(b);
     return list;
 }
 
@@ -346,7 +374,7 @@ ray_t* ray_log_roll_fn(ray_t** args, int64_t n) {
     if (n != 0) return ray_error("arity", ".log.roll takes no arguments");
     if (!ray_journal_is_open())
         return ray_error("domain", ".log.roll: no journal open");
-    return err_to_ray(ray_journal_roll(), "io");
+    return err_to_ray(ray_journal_roll(), "io", ".log.roll");
 }
 
 ray_t* ray_log_snapshot_fn(ray_t** args, int64_t n) {
@@ -354,7 +382,10 @@ ray_t* ray_log_snapshot_fn(ray_t** args, int64_t n) {
     if (n != 0) return ray_error("arity", ".log.snapshot takes no arguments");
     if (!ray_journal_is_open())
         return ray_error("domain", ".log.snapshot: no journal open");
-    return err_to_ray(ray_journal_snapshot(), "io");
+    ray_err_t e = ray_journal_snapshot();
+    ray_t* why = e != RAY_OK ? ray_journal_take_error() : NULL;
+    if (why) return why;   /* the serializer's own code and message */
+    return err_to_ray(e, "io", ".log.snapshot");
 }
 
 /* (.log.posts [flag]) — the posts switch (#1608).  No argument reads it;
@@ -378,13 +409,13 @@ ray_t* ray_log_posts_fn(ray_t** args, int64_t n) {
 ray_t* ray_log_sync_fn(ray_t** args, int64_t n) {
     (void)args;
     if (n != 0) return ray_error("arity", ".log.sync takes no arguments");
-    return err_to_ray(ray_journal_sync(), "io");
+    return err_to_ray(ray_journal_sync(), "io", ".log.sync");
 }
 
 ray_t* ray_log_close_fn(ray_t** args, int64_t n) {
     (void)args;
     if (n != 0) return ray_error("arity", ".log.close takes no arguments");
-    return err_to_ray(ray_journal_close(), "io");
+    return err_to_ray(ray_journal_close(), "io", ".log.close");
 }
 
 /* (.log.purge) — close the active journal (if open) and unlink ALL files
@@ -395,5 +426,5 @@ ray_t* ray_log_close_fn(ray_t** args, int64_t n) {
 ray_t* ray_log_purge_fn(ray_t** args, int64_t n) {
     (void)args;
     if (n != 0) return ray_error("arity", ".log.purge takes no arguments");
-    return err_to_ray(ray_journal_purge(), "io");
+    return err_to_ray(ray_journal_purge(), "io", ".log.purge");
 }

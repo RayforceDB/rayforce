@@ -4,9 +4,9 @@ Reads JSON text into values and writes values out as JSON. The reader is strict 
 
 | Function | Arity | Flags | Description |
 |---|---|---|---|
-| [`.json.parse`](#json-parse) | variadic | — | JSON text to a value; element-wise over a string vector. |
-| [`.json.get`](#json-get) | variadic | — | One field of each document, by a dotted path, without building the rest. |
-| [`.json.format`](#json-format) | unary | — | A value to JSON text. |
+| [`.json.parse`](#json-parse) | variadic | — | JSON text to a value (object to dict with string keys, array to a vector or list); element-wise over a string vector; strict, the limits of `read-value` |
+| [`.json.get`](#json-get) | variadic | — | One field of each JSON document by a dotted path (or one path per row), without building the rest |
+| [`.json.format`](#json-format) | unary | — | A value as JSON text (a table as an array of objects); in a query element-wise: one string per row of a column, on every route |
 
 All three are pure and always available, including in [restricted mode](../storage/ipc.md).
 
@@ -158,7 +158,7 @@ In a `select`, a `.json.get` or `.json.parse` of a column is called once over th
 
 ## `.json.format` { #json-format }
 
-Signature: `(.json.format v)`. Returns a string of JSON text.
+Signature: `(.json.format v)`. Returns a string of JSON text. In a query it is element-wise, as `format` is: over a column it writes each row's value, on every route. JSON writes a value out in full, so a value that [repeats its parts](../data-types/collections.md#values-that-repeat-their-parts) beyond 1 GiB of extra output is refused with `limit` before any text is written.
 
 | Value | JSON |
 |---|---|

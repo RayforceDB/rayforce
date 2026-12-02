@@ -278,7 +278,7 @@ The lazy descriptor accepts `types` and `strict`; projections and predicates bel
 in the query. Schema conversions are validated when a query opens the file.
 
 `strict: true` rejects decoded nonnull values that would become native nulls
-(including empty text, NaNs, and sentinel integers after type conversion), and
+(including empty text, NaNs, infinities, and sentinel integers after type conversion), and
 validates UTF-8 for annotated text. Actual Parquet nulls remain supported.
 Widening an integer type can preserve a value otherwise reserved as null.
 Strict mode validates decoded values; projections, footer-only counts, and
@@ -327,7 +327,8 @@ table operations.
   dictionary tag and dictionary-to-plain fallback within a chunk; RLE-encoded
   BOOLEAN values (the v2 default of common writers). Zero-row row groups are
   skipped.
-- RLE/bit-packed definition levels and dictionary IDs; page CRC32 validation
+- RLE/bit-packed definition levels and dictionary IDs, a final bit-packed run
+  padded past the page's values included; page CRC32 validation
   when a checksum is present on a decoded page. Pruned pages are not read for
   checksum validation.
 - BOOLEAN, INT32, INT64, FLOAT, DOUBLE, and BYTE_ARRAY physical types. Strings
@@ -352,8 +353,8 @@ table operations.
 - Parquet dates/timestamps are converted from the Unix epoch to Rayforce's
   2000 epoch. Timestamp timezone annotations are not retained as separate
   metadata. Unannotated integer columns remain integers.
-- Existing Rayforce null semantics apply: empty strings, NaNs, and native
-  integer null sentinels are represented as nulls. Their original distinction
+- Existing Rayforce null semantics apply: empty strings, NaNs, DOUBLE and
+  FLOAT infinities, and native integer null sentinels are represented as nulls. Their original distinction
   from Parquet nulls is not preserved. This is not a lossless interchange path
   for those values. Enable `strict: true` to reject these collisions instead.
 - Timestamps outside the native nanosecond range (a 9999-12-31 "end of time"
@@ -395,7 +396,9 @@ decoding, and streaming grouped queries remain future work.
 Both `.parquet.splayed [types] path directory` and
 `.parquet.parted [types] path-or-paths root table-name` return the imported row count.
 An options dict in place of the type vector may add `compress: true` for
-compressed (generation-2) column files; `.csv.splayed` and `.csv.parted` take
+compressed (generation-2) column files, and `reproducible: true` for the same
+files at any worker count whatever the strings' encoding (see
+[`.parquet.parted`](../namespaces/parquet.md#parquet-parted)); `.csv.splayed` and `.csv.parted` take
 `{compress: true}` as a leading argument.
 The optional positional type vector has one entry per source column. It accepts
 matching native types, checked signed integer widths, and `SYM` for text. Raw
@@ -467,14 +470,16 @@ durability at publication.
 
 Parquet conversions write to `<destination>.parquet-partial` and publish the
 result after successful writes. Existing destinations or staging directories
-are rejected; failed staging data is retained for inspection. The destination's
+are rejected. A failed import removes the staging directory it created, so
+nothing is left and the import can be retried (a directory that cannot be
+removed is named in the error). The destination's
 parent must already exist. Column names must be safe native filenames; parted
 imports also reject an input `part` column. These imports are not resumable.
 Publication uses the host's exclusive rename primitive so a destination
 created during the import cannot be overwritten. Linux uses
 [`RENAME_NOREPLACE`](https://man7.org/linux/man-pages/man2/renameat2.2.html);
 macOS uses [`RENAME_EXCL`](https://developer.apple.com/documentation/foundation/urlresourcevalues/volumesupportsexclusiverenaming).
-An unsupported host or filesystem returns an error and retains the staging
+An unsupported host or filesystem returns an error and removes the staging
 directory; it does not fall back to an overwrite-capable rename.
 
 CSV parted imports into a new root use `<destination>.csv-partial` and publish

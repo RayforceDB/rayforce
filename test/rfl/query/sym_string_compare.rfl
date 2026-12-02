@@ -1,0 +1,162 @@
+;; In a query, a SYM value compared with a string atom reads the string as
+;; the symbol it spells on every route (#1936): the planner's and the
+;; evaluator's (a mapped column, a computed string, an output, by:, update,
+;; a computed within range) answer alike, flat, splayed and compressed parted.
+;; == and != look the string up (a string no symbol spells matches nothing,
+;; "" is the null symbol); < <= > >= order by the symbol's text against the
+;; string's bytes.  Nothing is interned.  Outside a query, a string vector
+;; against a symbol, min/max, a STR column and a SYM against a non-string
+;; keep their answers and errors.
+(.sys.exec "rm -rf /tmp/rfl_symstr_q")
+(set L (concat [apple kiwi banana zoo caf] (concat (enlist (as 'SYM "café")) (concat [Kiwi c] (concat (enlist (as 'SYM "")) [m])))))
+(set F (table [id s] (list (til 20) (take L 20))))
+(.db.splayed.set "/tmp/rfl_symstr_q/d/t/" F "/tmp/rfl_symstr_q/d/.sym")
+(set D (.db.splayed.get "/tmp/rfl_symstr_q/d/t/" "/tmp/rfl_symstr_q/d/.sym"))
+(.db.splayed.set "/tmp/rfl_symstr_q/c/2026.01.05/t/" (take F 10) "/tmp/rfl_symstr_q/c/.sym" {compress: true})
+(.db.splayed.set "/tmp/rfl_symstr_q/c/2026.01.06/t/" (drop F 10) "/tmp/rfl_symstr_q/c/.sym" {compress: true})
+(set C (.db.parted.get "/tmp/rfl_symstr_q/c/" 't))
+;; W keeps the planner off its argument: the evaluator compares
+(set W (fn [v] (reverse (reverse v))))
+(set S (fn [x] x))
+(set V (fn [a b] (list a b)))
+(set ids (fn [t] (at t 'id)))
+(ids (select {from: F where: (== (W s) "c")})) -- [7 17]
+(ids (select {from: F where: (== (W s) "kiwi")})) -- [1 11]
+(ids (select {from: F where: (== (W s) "nosuch1936x")})) -- []
+(ids (select {from: F where: (== (W s) "")})) -- [8 18]
+(ids (select {from: F where: (== (W s) "café")})) -- [5 15]
+(ids (select {from: F where: (== (W s) "Kiwi")})) -- [6 16]
+(ids (select {from: F where: (!= (W s) "c")})) -- [0 1 2 3 4 5 6 8 9 10 11 12 13 14 15 16 18 19]
+(ids (select {from: F where: (!= (W s) "kiwi")})) -- [0 2 3 4 5 6 7 8 9 10 12 13 14 15 16 17 18 19]
+(ids (select {from: F where: (!= (W s) "nosuch1936x")})) -- [0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19]
+(ids (select {from: F where: (!= (W s) "")})) -- [0 1 2 3 4 5 6 7 9 10 11 12 13 14 15 16 17 19]
+(ids (select {from: F where: (!= (W s) "café")})) -- [0 1 2 3 4 6 7 8 9 10 11 12 13 14 16 17 18 19]
+(ids (select {from: F where: (!= (W s) "Kiwi")})) -- [0 1 2 3 4 5 7 8 9 10 11 12 13 14 15 17 18 19]
+(ids (select {from: F where: (< (W s) "c")})) -- [0 2 6 8 10 12 16 18]
+(ids (select {from: F where: (< (W s) "kiwi")})) -- [0 2 4 5 6 7 8 10 12 14 15 16 17 18]
+(ids (select {from: F where: (< (W s) "nosuch1936x")})) -- [0 1 2 4 5 6 7 8 9 10 11 12 14 15 16 17 18 19]
+(ids (select {from: F where: (< (W s) "")})) -- []
+(ids (select {from: F where: (< (W s) "café")})) -- [0 2 4 6 7 8 10 12 14 16 17 18]
+(ids (select {from: F where: (< (W s) "Kiwi")})) -- [8 18]
+(ids (select {from: F where: (<= (W s) "c")})) -- [0 2 6 7 8 10 12 16 17 18]
+(ids (select {from: F where: (<= (W s) "kiwi")})) -- [0 1 2 4 5 6 7 8 10 11 12 14 15 16 17 18]
+(ids (select {from: F where: (<= (W s) "nosuch1936x")})) -- [0 1 2 4 5 6 7 8 9 10 11 12 14 15 16 17 18 19]
+(ids (select {from: F where: (<= (W s) "")})) -- [8 18]
+(ids (select {from: F where: (<= (W s) "café")})) -- [0 2 4 5 6 7 8 10 12 14 15 16 17 18]
+(ids (select {from: F where: (<= (W s) "Kiwi")})) -- [6 8 16 18]
+(ids (select {from: F where: (> (W s) "c")})) -- [1 3 4 5 9 11 13 14 15 19]
+(ids (select {from: F where: (> (W s) "kiwi")})) -- [3 9 13 19]
+(ids (select {from: F where: (> (W s) "nosuch1936x")})) -- [3 13]
+(ids (select {from: F where: (> (W s) "")})) -- [0 1 2 3 4 5 6 7 9 10 11 12 13 14 15 16 17 19]
+(ids (select {from: F where: (> (W s) "café")})) -- [1 3 9 11 13 19]
+(ids (select {from: F where: (> (W s) "Kiwi")})) -- [0 1 2 3 4 5 7 9 10 11 12 13 14 15 17 19]
+(ids (select {from: F where: (>= (W s) "c")})) -- [1 3 4 5 7 9 11 13 14 15 17 19]
+(ids (select {from: F where: (>= (W s) "kiwi")})) -- [1 3 9 11 13 19]
+(ids (select {from: F where: (>= (W s) "nosuch1936x")})) -- [3 13]
+(ids (select {from: F where: (>= (W s) "")})) -- [0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19]
+(ids (select {from: F where: (>= (W s) "café")})) -- [1 3 5 9 11 13 15 19]
+(ids (select {from: F where: (>= (W s) "Kiwi")})) -- [0 1 2 3 4 5 6 7 9 10 11 12 13 14 15 16 17 19]
+(ids (select {from: D where: (== (W s) "kiwi")})) -- [1 11]
+(ids (select {from: C where: (== (W s) "kiwi")})) -- [1 11]
+(ids (select {from: C where: (== s "kiwi")})) -- [1 11]
+(ids (select {from: D where: (== (W s) "")})) -- [8 18]
+(ids (select {from: C where: (== (W s) "")})) -- [8 18]
+(ids (select {from: C where: (== s "")})) -- [8 18]
+(ids (select {from: D where: (== (W s) "café")})) -- [5 15]
+(ids (select {from: C where: (== (W s) "café")})) -- [5 15]
+(ids (select {from: C where: (== s "café")})) -- [5 15]
+(ids (select {from: D where: (!= (W s) "kiwi")})) -- [0 2 3 4 5 6 7 8 9 10 12 13 14 15 16 17 18 19]
+(ids (select {from: C where: (!= (W s) "kiwi")})) -- [0 2 3 4 5 6 7 8 9 10 12 13 14 15 16 17 18 19]
+(ids (select {from: C where: (!= s "kiwi")})) -- [0 2 3 4 5 6 7 8 9 10 12 13 14 15 16 17 18 19]
+(ids (select {from: D where: (!= (W s) "")})) -- [0 1 2 3 4 5 6 7 9 10 11 12 13 14 15 16 17 19]
+(ids (select {from: C where: (!= (W s) "")})) -- [0 1 2 3 4 5 6 7 9 10 11 12 13 14 15 16 17 19]
+(ids (select {from: C where: (!= s "")})) -- [0 1 2 3 4 5 6 7 9 10 11 12 13 14 15 16 17 19]
+(ids (select {from: D where: (!= (W s) "café")})) -- [0 1 2 3 4 6 7 8 9 10 11 12 13 14 16 17 18 19]
+(ids (select {from: C where: (!= (W s) "café")})) -- [0 1 2 3 4 6 7 8 9 10 11 12 13 14 16 17 18 19]
+(ids (select {from: C where: (!= s "café")})) -- [0 1 2 3 4 6 7 8 9 10 11 12 13 14 16 17 18 19]
+(ids (select {from: D where: (< (W s) "kiwi")})) -- [0 2 4 5 6 7 8 10 12 14 15 16 17 18]
+(ids (select {from: C where: (< (W s) "kiwi")})) -- [0 2 4 5 6 7 8 10 12 14 15 16 17 18]
+(ids (select {from: C where: (< s "kiwi")})) -- [0 2 4 5 6 7 8 10 12 14 15 16 17 18]
+(ids (select {from: D where: (< (W s) "")})) -- []
+(ids (select {from: C where: (< (W s) "")})) -- []
+(ids (select {from: C where: (< s "")})) -- []
+(ids (select {from: D where: (< (W s) "café")})) -- [0 2 4 6 7 8 10 12 14 16 17 18]
+(ids (select {from: C where: (< (W s) "café")})) -- [0 2 4 6 7 8 10 12 14 16 17 18]
+(ids (select {from: C where: (< s "café")})) -- [0 2 4 6 7 8 10 12 14 16 17 18]
+(ids (select {from: D where: (<= (W s) "kiwi")})) -- [0 1 2 4 5 6 7 8 10 11 12 14 15 16 17 18]
+(ids (select {from: C where: (<= (W s) "kiwi")})) -- [0 1 2 4 5 6 7 8 10 11 12 14 15 16 17 18]
+(ids (select {from: C where: (<= s "kiwi")})) -- [0 1 2 4 5 6 7 8 10 11 12 14 15 16 17 18]
+(ids (select {from: D where: (<= (W s) "")})) -- [8 18]
+(ids (select {from: C where: (<= (W s) "")})) -- [8 18]
+(ids (select {from: C where: (<= s "")})) -- [8 18]
+(ids (select {from: D where: (<= (W s) "café")})) -- [0 2 4 5 6 7 8 10 12 14 15 16 17 18]
+(ids (select {from: C where: (<= (W s) "café")})) -- [0 2 4 5 6 7 8 10 12 14 15 16 17 18]
+(ids (select {from: C where: (<= s "café")})) -- [0 2 4 5 6 7 8 10 12 14 15 16 17 18]
+(ids (select {from: D where: (> (W s) "kiwi")})) -- [3 9 13 19]
+(ids (select {from: C where: (> (W s) "kiwi")})) -- [3 9 13 19]
+(ids (select {from: C where: (> s "kiwi")})) -- [3 9 13 19]
+(ids (select {from: D where: (> (W s) "")})) -- [0 1 2 3 4 5 6 7 9 10 11 12 13 14 15 16 17 19]
+(ids (select {from: C where: (> (W s) "")})) -- [0 1 2 3 4 5 6 7 9 10 11 12 13 14 15 16 17 19]
+(ids (select {from: C where: (> s "")})) -- [0 1 2 3 4 5 6 7 9 10 11 12 13 14 15 16 17 19]
+(ids (select {from: D where: (> (W s) "café")})) -- [1 3 9 11 13 19]
+(ids (select {from: C where: (> (W s) "café")})) -- [1 3 9 11 13 19]
+(ids (select {from: C where: (> s "café")})) -- [1 3 9 11 13 19]
+(ids (select {from: D where: (>= (W s) "kiwi")})) -- [1 3 9 11 13 19]
+(ids (select {from: C where: (>= (W s) "kiwi")})) -- [1 3 9 11 13 19]
+(ids (select {from: C where: (>= s "kiwi")})) -- [1 3 9 11 13 19]
+(ids (select {from: D where: (>= (W s) "")})) -- [0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19]
+(ids (select {from: C where: (>= (W s) "")})) -- [0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19]
+(ids (select {from: C where: (>= s "")})) -- [0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19]
+(ids (select {from: D where: (>= (W s) "café")})) -- [1 3 5 9 11 13 15 19]
+(ids (select {from: C where: (>= (W s) "café")})) -- [1 3 5 9 11 13 15 19]
+(ids (select {from: C where: (>= s "café")})) -- [1 3 5 9 11 13 15 19]
+(ids (select {from: F where: (== "c" (W s))})) -- [7 17]
+(ids (select {from: F where: (!= "c" (W s))})) -- [0 1 2 3 4 5 6 8 9 10 11 12 13 14 15 16 18 19]
+(ids (select {from: F where: (< "c" (W s))})) -- [1 3 4 5 9 11 13 14 15 19]
+(ids (select {from: F where: (<= "c" (W s))})) -- [1 3 4 5 7 9 11 13 14 15 17 19]
+(ids (select {from: F where: (> "c" (W s))})) -- [0 2 6 8 10 12 16 18]
+(ids (select {from: F where: (>= "c" (W s))})) -- [0 2 6 7 8 10 12 16 17 18]
+;; each route equals the planned one
+(identical (ids (select {from: F where: (== s (S "kiwi"))})) (ids (select {from: F where: (== s "kiwi")}))) -- true
+(identical (at (select {r: (== (W s) "kiwi") from: F}) 'r) (at (select {r: (== s "kiwi") from: F}) 'r)) -- true
+(identical (at (select {n: (count id) from: F by: (== (W s) "kiwi")}) 'n) (at (select {n: (count id) from: F by: (== s "kiwi")}) 'n)) -- true
+(identical (at (update {r: (== (W s) "kiwi") from: F}) 'r) (at (update {r: (== s "kiwi") from: F}) 'r)) -- true
+(identical (ids (select {from: F where: (< s (S "kiwi"))})) (ids (select {from: F where: (< s "kiwi")}))) -- true
+(identical (at (select {r: (< (W s) "kiwi") from: F}) 'r) (at (select {r: (< s "kiwi") from: F}) 'r)) -- true
+(identical (at (select {n: (count id) from: F by: (< (W s) "kiwi")}) 'n) (at (select {n: (count id) from: F by: (< s "kiwi")}) 'n)) -- true
+(identical (at (update {r: (< (W s) "kiwi") from: F}) 'r) (at (update {r: (< s "kiwi") from: F}) 'r)) -- true
+(identical (ids (select {from: F where: (>= s (S "kiwi"))})) (ids (select {from: F where: (>= s "kiwi")}))) -- true
+(identical (at (select {r: (>= (W s) "kiwi") from: F}) 'r) (at (select {r: (>= s "kiwi") from: F}) 'r)) -- true
+(identical (at (select {n: (count id) from: F by: (>= (W s) "kiwi")}) 'n) (at (select {n: (count id) from: F by: (>= s "kiwi")}) 'n)) -- true
+(identical (at (update {r: (>= (W s) "kiwi") from: F}) 'r) (at (update {r: (>= s "kiwi") from: F}) 'r)) -- true
+(identical (ids (select {from: F where: (within s (V "c" "m"))})) (ids (select {from: F where: (within s ["c" "m"])}))) -- true
+(identical (ids (select {from: C where: (within (W s) ["c" "m"])})) (ids (select {from: F where: (and (>= s "c") (<= s "m"))}))) -- true
+(ids (select {from: F where: (within (W s) ["c" "m"])})) -- [1 4 5 7 9 11 14 15 17 19]
+(at (select {r: (> (first s) "a") from: F}) 'r) -- [true]
+;; nothing is interned: fresh strings compared on both routes add no symbol
+(set fresh (map (fn [i] (format "fresh1936_%d" i)) (til 200)))
+(set f1 (fn [x] (count (select {from: F where: (== (W s) x)}))))
+(set f2 (fn [x] (count (select {from: F where: (< (W s) x)}))))
+(set f3 (fn [x] (count (select {from: F where: (>= s x)}))))
+(f1 "w") (f2 "w") (f3 "w")
+;; (.sys.mem names its fields as symbols the first time it is called)
+(count (.sys.mem))
+(do (set n0 (at (.sys.mem) 'sym-count)) (set r (list (sum (map f1 fresh)) (sum (map f2 fresh)) (sum (map f3 fresh)))) (list r (- (at (.sys.mem) 'sym-count) n0))) -- (list [0 2800 1200] 0)
+;; still errors: a string vector, a non-string, min and max, a STR column
+(select {from: F where: (== (W s) (take ["c" "kiwi"] 20))}) !- type
+(select {from: F where: (< (W s) (take ["c" "kiwi"] 20))}) !- type
+(select {from: F where: (< (W s) 5)}) !- type
+(select {from: F where: (== (W s) 2026.01.01)}) !- type
+(select {r: (min (W s) "c") from: F}) !- type
+(select {r: (max (W s) "c") from: F}) !- type
+(select {from: (table [t] (list (list "a" "b"))) where: (== (W t) 'a)}) !- type
+;; outside a query, unchanged
+(>= (at F 's) "c") !- type
+(== (at F 's) "kiwi") !- type
+(< 'kiwi "c") !- type
+(min 'kiwi "c") !- type
+(within (at F 's) ["c" "m"]) !- type
+(ids (select {from: (table [id t] (list (til 3) (list "apple" "kiwi" "zoo"))) where: (>= (W t) "c")})) -- [1 2]
+;; a list of strings: cell by cell, each string as the symbol it spells
+(ids (select {from: (table [id s] (list (til 4) ['apple 'kiwi 'banana 'zoo])) where: (>= (W s) (list "apple" "x" "c" "zoo"))})) -- [0 3]
+(.sys.exec "rm -rf /tmp/rfl_symstr_q")

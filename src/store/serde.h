@@ -42,7 +42,15 @@
  *               trips (previously decoded as ray_i64(0) and dropped the
  *               null bit).
  *   Version 4 — errors: code(8) + message-length(1) + message bytes, so IPC
- *               callers receive the diagnostic text as well as its code. */
+ *               callers receive the diagnostic text as well as its code.
+ *
+ *   Not a version: an error record may carry the frames of the server
+ *   that raised it (#1789).  Byte 7 of its code field, always zero
+ *   before, is then 0x01 and a trace record follows the message (the
+ *   layout is in serde.c, ser_error_trace).  A server writes one only to
+ *   a client that advertised RAY_IPC_CAP_ETRACE in the handshake, so a
+ *   peer that does not know it never receives one; .ser, saved objects
+ *   and the journal never write it. */
 #define RAY_SERDE_WIRE_VERSION_MIN 3
 #define RAY_SERDE_ERROR_MESSAGE_VERSION 4
 #define RAY_SERDE_WIRE_VERSION 4
@@ -114,6 +122,11 @@ void ray_serde_fail_clear(void);              /* call before ray_serde_size */
  * leave the binding out instead of failing as a whole. */
 bool ray_serde_holds_handle(ray_t* obj);
 
+/* While on, an error record carries the trace record of the frames hung on
+ * the error (ray_err_trace): the IPC reply to a client that asked for
+ * them.  Off by default, per thread; returns the previous setting. */
+bool ray_serde_error_trace(bool on);
+
 /* Whether the server-internal marks are written and read, on this thread:
  * a lambda's .sys.trust mark, and a list's literal-fallback mark (a request
  * argument a handler stored, which evaluates to itself).  Off by default, so
@@ -123,8 +136,18 @@ bool ray_serde_holds_handle(ray_t* obj);
  * the log recovers.  Returns the previous setting. */
 bool ray_serde_keep_marks(bool on);
 
+/* Whether the size pass charges a value's repeated parts to the budget of
+ * repeated output (#1627), on this thread.  On by default.  The trusted
+ * local writers that write the whole environment (the journal snapshot,
+ * and its handle probe) turn it off: a value bound under several names is
+ * saved as it is, whatever its size.  Returns the previous setting. */
+bool ray_serde_charge_repeats(bool on);
+
 /* File I/O: save/load any object in binary format */
 ray_err_t ray_obj_save(ray_t* obj, const char* path);
+/* ray_obj_save; when the serializer refuses obj, *err (if non-NULL)
+ * receives its error (its code and message), owned by the caller. */
+ray_err_t ray_obj_save_ex(ray_t* obj, const char* path, ray_t** err);
 ray_t*    ray_obj_load(const char* path);
 
 #endif /* RAY_SERDE_H */

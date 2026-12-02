@@ -41,6 +41,7 @@
 #include <stdio.h>
 #include <errno.h>
 #include <signal.h>
+#include <stdatomic.h>
 
 #ifdef RAY_OS_WINDOWS
   #define WIN32_LEAN_AND_MEAN
@@ -579,8 +580,8 @@ static int conn_tx_drain_blocking(ray_poll_t* poll, ray_selector_t* sel,
     return 0;
 }
 
-static void send_response(ray_selector_t* sel, ray_t* result, size_t threshold,
-                          uint8_t extra_flags)
+static void send_response_impl(ray_selector_t* sel, ray_t* result, size_t threshold,
+                               uint8_t extra_flags)
 {
     ray_serde_fail_clear();
     int64_t ser_size = ray_serde_size(result);
@@ -743,9 +744,25 @@ static ray_err_t journal_lift_note(int64_t gen, int64_t off, const int64_t* ids,
  * single inbound payload.  The wrapper eval_payload() below decides
  * whether to capture stdout/stderr (RAY_IPC_FLAG_VERBOSE) and whether
  * to wrap the result in a [captured_str, result] list. */
+/* The request being evaluated on this thread is a sync request from a
+ * client that takes errors with the server's frames (RAY_IPC_CAP_ETRACE),
+ * and whether its connection is restricted.  Set by the read pump around
+ * eval_payload; eval_payload_core hangs the frames on the error it
+ * answers with (ray_err_set_trace). */
+typedef struct { bool want; bool restricted; } ipc_reply_trace_t;
+static _Thread_local ipc_reply_trace_t g_reply_trace;
+
 static ray_t* eval_payload_core(uint8_t* payload, size_t payload_len,
                                 ray_ipc_header_t* hdr)
 {
+    /* The frames the reply carries are this request's: none an earlier
+     * evaluation left behind. */
+    ipc_reply_trace_t reply_trace = g_reply_trace;
+    g_reply_trace = (ipc_reply_trace_t){0};
+    if (reply_trace.want) ray_clear_error_trace();
+    ray_t* req_source = NULL; /* the source object made for the request's text, owned */
+    bool eval_error = false;  /* result is the evaluation's own error */
+
     /* An inbound frame is a top-level evaluation boundary even when its
      * payload is a raw expression LIST (which bypasses ray_eval_str's
      * boundary cleanup).  Detach any outer/nested evaluation's pending
@@ -877,7 +894,9 @@ static ray_t* eval_payload_core(uint8_t* payload, size_t payload_len,
                 if (tmp) {
                     memcpy(tmp, str, slen);
                     tmp[slen] = '\0';
-                    result = ray_eval_str(tmp);
+                    /* The source object of the request's text: the frames
+                     * recorded from it are the request's own. */
+                    result = ray_eval_str_source(tmp, reply_trace.want ? &req_source : NULL);
                     ray_sys_free(tmp);
                 }
             }
@@ -903,6 +922,7 @@ static ray_t* eval_payload_core(uint8_t* payload, size_t payload_len,
      * client blocks forever waiting for a reply (issue #285). */
     if (result && ray_is_lazy(result))
         result = ray_lazy_materialize(result);  /* consumes the retain */
+    eval_error = result && RAY_IS_ERR(result);
 
     if (record_lifts) {
         ray_err_t ne = lifts.n > 0 ? journal_lift_note(req_gen, req_off, lifts.ids, lifts.n) : RAY_OK;
@@ -913,6 +933,7 @@ static ray_t* eval_payload_core(uint8_t* payload, size_t payload_len,
             if (result && RAY_IS_ERR(result)) ray_error_free(result);
             else if (result) ray_release(result);
             result = ray_error("io", "journal write failed; the trusted calls of this request will not replay");
+            eval_error = false;   /* not raised where the frames say */
         }
     }
 
@@ -932,6 +953,12 @@ static ray_t* eval_payload_core(uint8_t* payload, size_t payload_len,
             }
         }
     }
+
+    /* The frames the client asked for, on the error it gets back.  A raise
+     * made again above keeps the frames of the raise. */
+    if (reply_trace.want && eval_error && result && RAY_IS_ERR(result) && result != RAY_OOM_OBJ)
+        ray_err_set_trace(result, ray_error_reply_trace(req_source, reply_trace.restricted));
+    if (req_source) ray_release(req_source);
 
     ray_qlog_end(&qc, qsrc, qsrc_len, result);
     if (__VM) {
@@ -1091,7 +1118,22 @@ typedef struct {
      * and the request number it carries.  At most one is outstanding. */
     bool             cancel_unconfirmed;
     uint8_t          cancel_tag;
+    /* When the connection was accepted or opened (RAY_TIMESTAMP units), for
+     * (.ipc.handles). */
+    int64_t          opened_ns;
 } ray_ipc_conn_data_t;
+
+/* Send `result` as the reply on `sel`.  An error goes with the frames hung
+ * on it only to a client that asked for them (RAY_IPC_CAP_ETRACE). */
+static void send_response(ray_selector_t* sel, ray_t* result, size_t threshold,
+                          uint8_t extra_flags)
+{
+    ray_ipc_conn_data_t* cd = (ray_ipc_conn_data_t*)sel->data;
+    bool prev = ray_serde_error_trace(cd && (cd->peer_caps & RAY_IPC_CAP_ETRACE));
+    send_response_impl(sel, result, threshold, extra_flags);
+    ray_serde_error_trace(prev);
+}
+
 
 #ifdef RAY_IPC_XPORT
 static void rdma_pending_forget(ray_ipc_conn_data_t* cd);
@@ -1140,15 +1182,16 @@ int ray_ipc_xport_policy_parse(const char* s, size_t n)
     return -1;
 }
 
-/* What this process puts in its greeting: the upgrade capability, when
- * the policy allows any transport and the build has them. */
+/* What this process puts in its greeting: errors with the server's frames,
+ * always, and the upgrade capability, when the policy allows any transport
+ * and the build has them. */
 static uint8_t our_caps(int policy)
 {
 #ifdef RAY_IPC_XPORT
-    return policy == RAY_IPC_XPORT_TCP ? 0 : RAY_IPC_CAP_XPORT;
+    return (uint8_t)(RAY_IPC_CAP_ETRACE | (policy == RAY_IPC_XPORT_TCP ? 0 : RAY_IPC_CAP_XPORT));
 #else
     (void)policy;
-    return 0;
+    return RAY_IPC_CAP_ETRACE;
 #endif
 }
 
@@ -1221,12 +1264,39 @@ static int64_t ipc_send_fn(int64_t fd, uint8_t* buf, int64_t len)
  * finished.  A client instead sends one byte of TCP urgent data (see the
  * sync-send await loop), which raises SIGURG here even mid-eval.  The handler
  * drains the byte and requests interrupt; the running query's checkpoints then
- * unwind it and a "cancel" error is returned.  g_ipc_active_fd names the
- * connection whose payload is currently being evaluated (-1 when idle) so the
- * handler knows which socket to drain.  Everything here is async-signal-safe:
- * a sig_atomic_t read, recv(MSG_OOB), and the flag stores in
- * ray_request_interrupt(). */
-static volatile sig_atomic_t g_ipc_active_fd = -1;
+ * unwind it and a "cancel" error is returned.  g_ipc_active names the
+ * connection whose payload is currently being evaluated (fd -1 when idle) so
+ * the handler knows which socket to drain.  Everything here is
+ * async-signal-safe: lock-free atomics, recv(MSG_OOB), and the atomic stores
+ * in ray_cancel_request(), which cancels only the request being evaluated: a
+ * client thread of the same process never sees it (#1623).
+ *
+ * SIGURG is sent to the process, so the handler runs on whichever thread
+ * does not block it: the thread evaluating the request, or another one (a
+ * server on a spawned thread beside a main thread that takes signals, or any
+ * thread on macOS, where a sigprocmask(2) inside libc sets every thread's
+ * mask, #1637).  So the running request's connection and cancel number are
+ * one atomic word, published with release and read with acquire: a handler
+ * on any thread sees a matching pair, never a new fd with the previous
+ * request's number (#1758).  The byte-taken flag is atomic too, and a
+ * request's end waits out any handler still using its fd (ipc_unpublish),
+ * so no handler drains a socket whose fd has been closed and reused. */
+#define CANCEL_ANY  (-1)
+#define CANCEL_NONE (-2)
+#define IPC_ACTIVE(fd, seq) (((uint64_t)(uint32_t)(seq) << 32) | (uint64_t)(uint32_t)(fd))
+static inline int ipc_active_fd(uint64_t w)  { return (int)(uint32_t)w; }
+static inline int ipc_active_seq(uint64_t w) { return (int)(uint32_t)(w >> 32); }
+/* The handler may run on any thread and must not take a lock: every atomic
+ * it touches is lock-free, the active word (uint64_t: long on LP64, long
+ * long elsewhere), the busy count and taken flag (int), and through
+ * ray_cancel_request the interrupt word (unsigned int) and the request
+ * owner (a pointer). */
+_Static_assert(ATOMIC_INT_LOCK_FREE == 2 && ATOMIC_LONG_LOCK_FREE == 2 &&
+               ATOMIC_LLONG_LOCK_FREE == 2 && ATOMIC_POINTER_LOCK_FREE == 2,
+               "the SIGURG handler's atomics (int, long, long long, pointer) must be lock-free");
+static _Atomic uint64_t g_ipc_active = IPC_ACTIVE(-1, CANCEL_ANY);
+/* Handlers between their read of g_ipc_active and the end of their recv. */
+static _Atomic int g_ipc_oob_busy = 0;
 
 /* Which cancel byte the running query answers to.  On TCP any byte does:
  * the stream is read past a byte sent after its query was answered,
@@ -1237,13 +1307,40 @@ static volatile sig_atomic_t g_ipc_active_fd = -1;
  * connection, nested sends on a busy handle are refused) and a byte for
  * any other request is dropped.  CANCEL_ANY on TCP, CANCEL_NONE while a
  * moved connection's async message runs (the client only cancels a sync
- * request; its byte waits for that one). */
-#define CANCEL_ANY  (-1)
-#define CANCEL_NONE (-2)
-static volatile sig_atomic_t g_ipc_active_seq = CANCEL_ANY;
+ * request; its byte waits for that one).  It is the high half of
+ * g_ipc_active. */
 /* Set by the SIGURG handler when it takes a numbered byte off the running
  * request's socket, so the reply can confirm it. */
-static volatile sig_atomic_t g_ipc_oob_taken = 0;
+static _Atomic int g_ipc_oob_taken = 0;
+
+#ifdef DEBUG
+/* Test gate (ray_ipc_oob_gate_for_test): a handler that read a published
+ * fd stops there, as one descheduled between its read and its recv would,
+ * until a request on the serving thread starts waiting it out. */
+static _Atomic int g_oob_gate_for_test = 0;        /* 0 off, 1 armed, 2 holding */
+static _Atomic int g_unpublish_waited_for_test = 0;
+#endif
+
+/* Publish the request whose connection and cancel number a SIGURG acts on. */
+static void ipc_publish(int fd, int seq)
+{
+    atomic_store_explicit(&g_ipc_active, IPC_ACTIVE(fd, seq), memory_order_seq_cst);
+}
+
+/* Unpublish it, keeping its number, and wait out a handler on another thread
+ * that read the fd before this store: once this returns no handler holds the
+ * fd, so its connection may close.  A handler on this thread cannot be
+ * waited on: it interrupts this loop, finds the fd unpublished and leaves. */
+static void ipc_unpublish(void)
+{
+    uint64_t w = atomic_load_explicit(&g_ipc_active, memory_order_relaxed);
+    atomic_store_explicit(&g_ipc_active, IPC_ACTIVE(-1, ipc_active_seq(w)), memory_order_seq_cst);
+#ifdef DEBUG
+    if (atomic_load_explicit(&g_ipc_oob_busy, memory_order_seq_cst) > 0)
+        atomic_store(&g_unpublish_waited_for_test, 1);
+#endif
+    while (atomic_load_explicit(&g_ipc_oob_busy, memory_order_seq_cst) > 0) { }
+}
 
 /* The message type (RAY_IPC_MSG_SYNC or _ASYNC) of the request being
  * evaluated, -1 when none is.  Main thread only, so a plain int; saved and
@@ -1254,22 +1351,30 @@ int ray_ipc_request_kind(void) { return g_ipc_active_kind; }
 
 bool ray_ipc_request_peer_gone(void)
 {
-    int fd = g_ipc_active_fd;
+    int fd = ipc_active_fd(atomic_load_explicit(&g_ipc_active, memory_order_relaxed));
     return g_ipc_active_kind == RAY_IPC_MSG_SYNC && fd >= 0 &&
            ray_sock_peer_closed((ray_sock_t)fd) == 1;
 }
 
+void ray_ipc_cancel_active_fd_for_test(int fd)
+{
+    uint64_t w = atomic_load_explicit(&g_ipc_active, memory_order_relaxed);
+    if (fd < 0) ipc_unpublish();
+    else ipc_publish(fd, ipc_active_seq(w));
+}
+
 void ray_ipc_cancel_state_reset_for_test(void)
 {
-    g_ipc_active_fd  = -1;
-    g_ipc_active_seq = CANCEL_ANY;
-    g_ipc_oob_taken  = 0;
+    ray_cancel_state_reset_for_test();
+    ipc_unpublish();
+    ipc_publish(-1, CANCEL_ANY);
+    atomic_store(&g_ipc_oob_taken, 0);
 }
 
 /* Whether a pending cancel byte on `fd` is for the request `want` names,
  * taking it when it is and dropping it when it names another request.
  * A numbered byte taken either way sets *taken.  Async-signal-safe. */
-static bool oob_cancel_for(int fd, int want, volatile sig_atomic_t* taken)
+static bool oob_cancel_for(int fd, int want, int* taken)
 {
     if (want == CANCEL_ANY) return ray_sock_take_oob((ray_sock_t)fd) != 0;
     if (want == CANCEL_NONE) return false;
@@ -1283,17 +1388,61 @@ static bool oob_cancel_for(int fd, int want, volatile sig_atomic_t* taken)
 #ifndef RAY_OS_WINDOWS   /* no SIGURG on Windows: OOB cancel is POSIX-only */
 static void ipc_sigurg_handler(int sig)
 {
+    /* The recv(MSG_OOB) below sets errno whenever there is no byte to take
+     * (EWOULDBLOCK, EINVAL), and the handler runs in the middle of whatever
+     * the interrupted thread was doing: a read of errno after a failed call
+     * of its own would see the handler's instead.  Saved first and given
+     * back on every way out. */
+    int saved_errno = errno;
     (void)sig;
-    int fd = g_ipc_active_fd;
-    if (fd < 0) return;   /* nothing running — a queued client's cancel is
-                           * honored when its own request is dispatched */
-    /* Cancel ONLY if the urgent byte is on the RUNNING query's connection.
-     * OOB from any OTHER (queued) client must not touch this query; that byte
-     * stays pending on its socket and is honored when that client runs. */
-    if (oob_cancel_for(fd, g_ipc_active_seq, &g_ipc_oob_taken))
-        ray_request_interrupt();
+    /* Counted busy before the read: a request ending on another thread
+     * waits for the count to fall before its fd may close (ipc_unpublish). */
+    atomic_fetch_add_explicit(&g_ipc_oob_busy, 1, memory_order_seq_cst);
+    uint64_t w = atomic_load_explicit(&g_ipc_active, memory_order_seq_cst);
+    int fd = ipc_active_fd(w);
+#ifdef DEBUG
+    if (fd >= 0 && atomic_load(&g_oob_gate_for_test) == 1) {
+        atomic_store(&g_oob_gate_for_test, 2);
+        for (long spin = 0; !atomic_load(&g_unpublish_waited_for_test) && spin < 2000000000L; spin++) { }
+        atomic_store(&g_oob_gate_for_test, 0);
+    }
+#endif
+    /* fd < 0: nothing running — a queued client's cancel is honored when its
+     * own request is dispatched.  Otherwise cancel ONLY if the urgent byte is
+     * on the RUNNING query's connection.  OOB from any OTHER (queued) client
+     * must not touch this query; that byte stays pending on its socket and is
+     * honored when that client runs. */
+    int took = 0;
+    if (fd >= 0 && oob_cancel_for(fd, ipc_active_seq(w), &took))
+        ray_cancel_request();
+    if (took) atomic_store_explicit(&g_ipc_oob_taken, 1, memory_order_seq_cst);
+    atomic_fetch_sub_explicit(&g_ipc_oob_busy, 1, memory_order_seq_cst);
+    errno = saved_errno;
 }
 #endif
+
+/* Let SIGURG reach the thread about to run a request.  Its mask cannot be
+ * taken as found.  A process starts with the mask of the thread that
+ * spawned it, and on macOS one sigprocmask(2) call sets the caller's mask
+ * on every thread of the process.  Threads from ray_thread_create block
+ * SIGURG (src/core/platform.c), and libc calls sigprocmask inside tmpfile
+ * (a verbose request's capture), system and popen: one such call on a
+ * server thread blocked SIGURG on the main thread too, and so in every
+ * process spawned from it after.  A server in that state never got its
+ * SIGURG, so a cancel byte arriving mid-request was not seen and the
+ * client waited out its deadline (#1637).  Done before every request,
+ * since the mask can change while the server runs.  A SIGURG left pending
+ * is delivered here, before the request is published: the handler leaves
+ * its byte, and the look after the publish takes it. */
+static void ipc_oob_cancel_unblock(void)
+{
+#ifndef RAY_OS_WINDOWS
+    sigset_t urg;
+    sigemptyset(&urg);
+    sigaddset(&urg, SIGURG);
+    pthread_sigmask(SIG_UNBLOCK, &urg, NULL);
+#endif
+}
 
 static void ipc_install_oob_cancel(void)
 {
@@ -1310,6 +1459,96 @@ static void ipc_install_oob_cancel(void)
 #endif
 }
 
+/* The cancel context of a request being evaluated, and what it replaced:
+ * an eval can dispatch another connection's request inside it (a sync
+ * send pumps its peer's frames while it waits), so the running request's
+ * context is saved and given back.  A byte taken in the nested request is
+ * that request's, and the outer one answers to its own byte again once it
+ * resumes. */
+typedef struct {
+    ray_cancel_save_t csave;
+    int prev_fd, prev_seq, prev_taken, prev_kind;
+} ipc_req_ctx_t;
+
+/* A request on `fd` answering to cancel number `seq` starts.  The order
+ * matters (#1758).  The outer request's pair is unpublished and any
+ * handler that read it is waited out FIRST: such a handler may still take
+ * the outer client's byte and raise a cancel, and that cancel and its
+ * taken flag are the outer request's.  Only then are they saved, the
+ * outer one's cancel into csave by ray_cancel_request_begin, which clears
+ * any stale cancel for the new request (the server is single-threaded, so
+ * each request starts a fresh query; only the request cancel is cleared: a
+ * client's Ctrl-C waiting to be forwarded by a sync send on another thread
+ * is that client's, #1623).  A handler on this thread between the
+ * unpublish and the begin sees no fd and does nothing. */
+static void ipc_request_enter(ipc_req_ctx_t* c, int fd, int seq, int kind)
+{
+    uint64_t prev = atomic_load_explicit(&g_ipc_active, memory_order_relaxed);
+    c->prev_fd   = ipc_active_fd(prev);
+    c->prev_seq  = ipc_active_seq(prev);
+    ipc_unpublish();
+    c->prev_taken = atomic_load(&g_ipc_oob_taken);
+    ray_cancel_request_begin(&c->csave);
+    c->prev_kind = g_ipc_active_kind;
+    g_ipc_active_kind = kind;
+    ipc_oob_cancel_unblock();
+    atomic_store(&g_ipc_oob_taken, 0);
+    ipc_publish(fd, seq);
+    /* A byte that came after the dispatch's first look but before the fd
+     * was published raised its SIGURG with no request to cancel: the
+     * handler left it pending.  Look again now the handler would act. */
+    int took = 0;
+    if (oob_cancel_for(fd, seq, &took)) ray_cancel_request();
+    if (took) atomic_store(&g_ipc_oob_taken, 1);
+}
+
+/* The request has returned: unpublished, its handlers waited out (so its
+ * connection may close and its taken flag is final), its cancel ended and
+ * the outer request's context given back.  True when the request's byte
+ * was taken. */
+static bool ipc_request_leave(ipc_req_ctx_t* c)
+{
+    ipc_unpublish();
+    ray_cancel_request_end(&c->csave);
+    bool taken = atomic_load(&g_ipc_oob_taken) != 0;
+    atomic_store(&g_ipc_oob_taken, c->prev_taken);
+    ipc_publish(c->prev_fd, c->prev_seq);
+    g_ipc_active_kind = c->prev_kind;
+    /* A byte for the outer request that came while the nested one ran
+     * raised its SIGURG then, against the nested connection: look again. */
+    int took = 0;
+    if (c->prev_fd >= 0 && oob_cancel_for(c->prev_fd, c->prev_seq, &took))
+        ray_cancel_request();
+    if (took) atomic_store(&g_ipc_oob_taken, 1);
+    return taken;
+}
+
+#ifdef DEBUG
+/* Test hooks (ipc.h). */
+static ipc_req_ctx_t g_req_ctx_for_test[4];
+static int g_req_depth_for_test = 0;
+void ray_ipc_request_enter_for_test(int fd, int seq)
+{
+    if (g_req_depth_for_test < 4)
+        ipc_request_enter(&g_req_ctx_for_test[g_req_depth_for_test++], fd, seq, RAY_IPC_MSG_SYNC);
+}
+bool ray_ipc_request_leave_for_test(void)
+{
+    return g_req_depth_for_test > 0 &&
+           ipc_request_leave(&g_req_ctx_for_test[--g_req_depth_for_test]);
+}
+void ray_ipc_oob_gate_for_test(bool on)
+{
+    atomic_store(&g_unpublish_waited_for_test, 0);
+    atomic_store(&g_oob_gate_for_test, on ? 1 : 0);
+}
+bool ray_ipc_oob_gate_holding_for_test(void) { return atomic_load(&g_oob_gate_for_test) == 2; }
+bool ray_ipc_oob_taken_for_test(void) { return atomic_load(&g_ipc_oob_taken) != 0; }
+#ifndef RAY_OS_WINDOWS
+void ray_ipc_sigurg_for_test(void) { ipc_sigurg_handler(SIGURG); }
+#endif
+#endif
+
 /* Accept callback — called when listener fd is readable */
 static ray_t* ipc_accept(ray_poll_t* poll, ray_selector_t* sel)
 {
@@ -1324,7 +1563,8 @@ static ray_t* ipc_accept(ray_poll_t* poll, ray_selector_t* sel)
     memset(cd, 0, sizeof(*cd));
     cd->phase = RAY_IPC_PHASE_HANDSHAKE;
     cd->listener_id = sel->id;
-    cd->auth_required = (poll->auth_secret[0] != '\0');
+    cd->opened_ns = ray_timestamp_now_ns();
+    cd->auth_required = ray_poll_auth_required(poll);
     cd->restricted    = poll->restricted;
     cd->compress_threshold = ray_ipc_link_threshold(new_fd);
 
@@ -1578,46 +1818,21 @@ static ray_t* ipc_read_payload(ray_poll_t* poll, ray_selector_t* sel)
     if (hdr.msgtype == RAY_IPC_MSG_SYNC) cd->rx_sync_seq++;
     int cancel_seq = !sel->xport ? CANCEL_ANY
                    : hdr.msgtype == RAY_IPC_MSG_SYNC ? (int)cd->rx_sync_seq : CANCEL_NONE;
-    volatile sig_atomic_t taken = 0;
+    int taken = 0;
     if (oob_cancel_for((int)sel->fd, cancel_seq, &taken)) {
         result = ray_error("cancel", "interrupted");
     } else {
-        /* Clear any stale cancel first: the server is single-threaded, so each
-         * request starts a fresh query — without this reset a prior cancel
-         * would make every later query fail spuriously (the REPL clears per
-         * line the same way).  Publish the active fd so a SIGURG for THIS
-         * connection cancels this query. */
-        ray_clear_interrupt();
-        /* An eval can dispatch another connection's request inside it
-         * (a sync send pumps its peer's frames while it waits), so the
-         * running request's cancel context is saved and given back: a
-         * byte taken in the nested request is that request's, and the
-         * outer one answers to its own byte again once it resumes. */
-        int prev_fd    = g_ipc_active_fd;
-        int prev_seq   = g_ipc_active_seq;
-        int prev_taken = g_ipc_oob_taken;
-        int prev_kind  = g_ipc_active_kind;
-        g_ipc_active_kind = (int)hdr.msgtype;
-        g_ipc_active_fd  = -1;
-        g_ipc_oob_taken  = 0;
-        g_ipc_active_seq = cancel_seq;
-        g_ipc_active_fd  = (int)sel->fd;
-        /* A byte that came after the look above but before the fd was
-         * published raised its SIGURG with no request to cancel: the
-         * handler left it pending.  Look again now the handler would act. */
-        if (oob_cancel_for((int)sel->fd, cancel_seq, &g_ipc_oob_taken))
-            ray_request_interrupt();
+        /* Publish this connection so a SIGURG for it cancels this query
+         * (ipc_request_enter says in what order, and why). */
+        ipc_req_ctx_t rc;
+        ipc_request_enter(&rc, (int)sel->fd, cancel_seq, (int)hdr.msgtype);
+        g_reply_trace = (ipc_reply_trace_t){
+            .want = hdr.msgtype == RAY_IPC_MSG_SYNC && (cd->peer_caps & RAY_IPC_CAP_ETRACE),
+            .restricted = cd->restricted,
+        };
         result = eval_payload(payload->data, (size_t)payload->offset, &hdr);
-        g_ipc_active_fd  = -1;
-        if (g_ipc_oob_taken) taken = 1;
-        g_ipc_oob_taken  = prev_taken;
-        g_ipc_active_seq = prev_seq;
-        g_ipc_active_fd  = prev_fd;
-        g_ipc_active_kind = prev_kind;
-        /* A byte for the outer request that came while the nested one ran
-         * raised its SIGURG then, against the nested connection: look again. */
-        if (prev_fd >= 0 && oob_cancel_for(prev_fd, prev_seq, &g_ipc_oob_taken))
-            ray_request_interrupt();
+        g_reply_trace = (ipc_reply_trace_t){0};
+        if (ipc_request_leave(&rc)) taken = 1;
     }
 
     ipc_ctx_set(prev_handle, prev_poll);
@@ -2675,18 +2890,33 @@ static int64_t conn_write_msg(ray_selector_t* sel, ray_t* msg, uint8_t msgtype,
  * EWOULDBLOCK — a server that is alive and listening but inside a long
  * evaluation.  That must not read as "refused", which is what a dead
  * port says, instantly.
- *   -5  no answer within the budget (ETIMEDOUT, EAGAIN, EWOULDBLOCK)
- *   -1  ECONNREFUSED
- *   -6  anything else; errno is left holding it for the caller's
- *       strerror. */
+ *   RAY_IPC_ERR_TIMEOUT  no answer within the budget (ETIMEDOUT, EAGAIN,
+ *                        EWOULDBLOCK)
+ *   RAY_IPC_ERR_REFUSED  ECONNREFUSED
+ *   RAY_IPC_ERR_SOCKET   anything else; errno is left holding it for the
+ *                        caller's strerror. */
 static int64_t connect_fail_code(int err) {
-    if (err == ETIMEDOUT || err == EAGAIN) return -5;
+    if (err == ETIMEDOUT || err == EAGAIN) return RAY_IPC_ERR_TIMEOUT;
 #if defined(EWOULDBLOCK) && EWOULDBLOCK != EAGAIN
-    if (err == EWOULDBLOCK) return -5;
+    if (err == EWOULDBLOCK) return RAY_IPC_ERR_TIMEOUT;
 #endif
-    if (err == ECONNREFUSED) return -1;
+    if (err == ECONNREFUSED) return RAY_IPC_ERR_REFUSED;
     errno = err;
-    return -6;
+    return RAY_IPC_ERR_SOCKET;
+}
+
+/* A failed read or write of the handshake (the greeting, the credentials,
+ * the auth result).  The server closing the connection there, an end of
+ * stream or a reset, is RAY_IPC_ERR_HANDSHAKE with errno ECONNRESET: the
+ * handshake was cut short, which is neither a refused connection nor a
+ * rejected login.  Everything else as connect_fail_code (a stall is
+ * RAY_IPC_ERR_TIMEOUT). */
+static int64_t handshake_fail_code(int err) {
+    if (err == ECONNRESET || err == EPIPE) {
+        errno = ECONNRESET;
+        return RAY_IPC_ERR_HANDSHAKE;
+    }
+    return connect_fail_code(err);
 }
 
 int64_t ray_ipc_connect(const char* host, uint16_t port,
@@ -2721,10 +2951,11 @@ int64_t ray_ipc_connect_with(const char* host, uint16_t port,
     int    want = opts->transport == RAY_IPC_XPORT_AUTO ? g_xport_policy : opts->transport;
 
     /* The connection lives in the active poll's selector table — its
-     * selector id IS the handle.  No poll, no handle namespace: refuse
-     * up front rather than hand out an integer nothing can resolve. */
+     * selector id IS the handle.  No poll, no handle namespace: say so up
+     * front, before any socket, rather than hand out an integer nothing
+     * can resolve (or a code that reads as a refused connection, #1939). */
     ray_poll_t* poll = ray_ipc_active_poll();
-    if (!poll) return -1;
+    if (!poll) return RAY_IPC_ERR_NO_POLL;
 
     /* Default the connect/handshake budget to 5s when the caller gives
      * no explicit timeout, matching the long-standing handshake timeout. */
@@ -2736,14 +2967,14 @@ int64_t ray_ipc_connect_with(const char* host, uint16_t port,
     if (ray_sock_send(fd, hs, 2) < 0) {
         int e = errno;                  /* close() may clobber it */
         ray_sock_close(fd);
-        return connect_fail_code(e);
+        return handshake_fail_code(e);
     }
 
     uint8_t resp[2];
     if (recv_full(fd, resp, 2) < 0) {
         int e = errno;
         ray_sock_close(fd);
-        return connect_fail_code(e);
+        return handshake_fail_code(e);
     }
 
     /* Refuse a peer that speaks a different wire version.  This gives
@@ -2752,7 +2983,7 @@ int64_t ray_ipc_connect_with(const char* host, uint16_t port,
      * every atom. */
     if (resp[0] != RAY_SERDE_WIRE_VERSION) {
         ray_sock_close(fd);
-        return -4; /* wire version mismatch */
+        return RAY_IPC_ERR_WIRE;
     }
 
     /* The high bits are the capabilities both sides share; an older
@@ -2764,7 +2995,7 @@ int64_t ray_ipc_connect_with(const char* host, uint16_t port,
     if (resp[1] == 0x01) {
         if (!password) {
             ray_sock_close(fd);
-            return -2; /* auth required but no creds */
+            return RAY_IPC_ERR_AUTH_NEEDED;
         }
         char cred[256];
         int cred_len;
@@ -2772,25 +3003,37 @@ int64_t ray_ipc_connect_with(const char* host, uint16_t port,
             cred_len = snprintf(cred, sizeof(cred), "%s:%s", user, password);
         else
             cred_len = snprintf(cred, sizeof(cred), ":%s", password);
-        if (cred_len < 0 || cred_len >= (int)sizeof(cred)) {
+        /* One length byte carries the credentials and their NUL: 254
+         * bytes at most.  (255 passed this check before and wrapped the
+         * length byte to 0, #1947.) */
+        if (cred_len < 0 || cred_len > 254) {
             ray_sock_close(fd);
-            return -1;
+            return RAY_IPC_ERR_CREDENTIALS;
         }
         cred_len++; /* include null terminator */
         uint8_t len_byte = (uint8_t)cred_len;
         if (ray_sock_send(fd, &len_byte, 1) < 0 ||
             ray_sock_send(fd, cred, cred_len) < 0) {
+            int e = errno;
             ray_sock_close(fd);
-            return -1;
+            return handshake_fail_code(e);
         }
+        /* A rejection is the byte 0x01 (ipc_read_creds).  No byte at all
+         * is no answer: a stall (timeout) or a close (handshake). */
         uint8_t auth_result;
-        if (recv_full(fd, &auth_result, 1) < 0 || auth_result != 0x00) {
+        if (recv_full(fd, &auth_result, 1) < 0) {
+            int e = errno;
             ray_sock_close(fd);
-            return -3; /* auth rejected */
+            return handshake_fail_code(e);
+        }
+        if (auth_result != 0x00) {
+            ray_sock_close(fd);
+            return RAY_IPC_ERR_AUTH_FAILED;
         }
     } else if (resp[1] != 0x00) {
         ray_sock_close(fd);
-        return -1;
+        errno = 0;                      /* not a close: an unexpected byte */
+        return RAY_IPC_ERR_HANDSHAKE;   /* an auth byte this client does not know */
     }
 
 #ifdef RAY_OS_WINDOWS
@@ -2817,10 +3060,11 @@ int64_t ray_ipc_connect_with(const char* host, uint16_t port,
      * from the server dispatchable on this side. */
     ray_ipc_conn_data_t* cd = (ray_ipc_conn_data_t*)ray_sys_alloc(
                                     sizeof(ray_ipc_conn_data_t));
-    if (!cd) { ray_sock_close(fd); return -1; }
+    if (!cd) { ray_sock_close(fd); return RAY_IPC_ERR_RESOURCES; }
     memset(cd, 0, sizeof(*cd));
     cd->phase       = RAY_IPC_PHASE_HEADER;
     cd->listener_id = -1;               /* outbound: on.open never fires, on.close does */
+    cd->opened_ns   = ray_timestamp_now_ns();
     cd->restricted  = poll->restricted; /* -U narrows pushed evals too */
     cd->compress_threshold = (compress_threshold == RAY_IPC_COMPRESS_AUTO)
                            ? ray_ipc_link_threshold(fd)
@@ -2843,7 +3087,7 @@ int64_t ray_ipc_connect_with(const char* host, uint16_t port,
     if (id < 0) {
         ray_sock_close(fd);
         ray_sys_free(cd);
-        return -1;
+        return RAY_IPC_ERR_RESOURCES;
     }
     ray_selector_t* ns = ray_poll_get(poll, id);
     if (ns) ray_poll_rx_request(poll, ns, sizeof(ray_ipc_header_t));
@@ -2857,7 +3101,7 @@ int64_t ray_ipc_connect_with(const char* host, uint16_t port,
         if (rc < 0) {
             ray_selector_t* cur = ray_poll_get(poll, id);
             if (cur && cur->data == (void*)cd) ray_poll_deregister(poll, id);
-            return rc == -7 ? -7 : -1;
+            return rc == RAY_IPC_ERR_TRANSPORT ? RAY_IPC_ERR_TRANSPORT : RAY_IPC_ERR_UPGRADE;
         }
     }
 
@@ -2951,8 +3195,24 @@ static ray_t* sync_expire(ray_poll_t* poll, int64_t id, int64_t timeout_ms)
  * just before a wait is forwarded within this (see the loop below). */
 #define SYNC_WAIT_SLICE_MS 50
 
+static ray_t* sync_send_wait(int64_t handle, ray_t* msg, uint8_t extra_flags,
+                             int64_t timeout_ms);
+
+/* A sync send, counted as waiting from its first byte to its reply: while
+ * it waits, a process cancel (Ctrl-C) is its to forward, and a server
+ * request evaluated meanwhile on another thread neither clears nor acts on
+ * it (#1623). */
 static ray_t* sync_send(int64_t handle, ray_t* msg, uint8_t extra_flags,
                         int64_t timeout_ms)
+{
+    ray_cancel_waiter(1);
+    ray_t* r = sync_send_wait(handle, msg, extra_flags, timeout_ms);
+    ray_cancel_waiter(-1);
+    return r;
+}
+
+static ray_t* sync_send_wait(int64_t handle, ray_t* msg, uint8_t extra_flags,
+                             int64_t timeout_ms)
 {
     int64_t deadline = timeout_ms > 0 ? ray_time_now_ms() + timeout_ms : -1;
 
@@ -3025,6 +3285,9 @@ static ray_t* sync_send(int64_t handle, ray_t* msg, uint8_t extra_flags,
     cd->sync_ready   = false;
     cd->sync_resp    = NULL;
     int64_t id = sel->id;
+    /* The request this thread evaluates was cancelled: its server is told
+     * once, and the cancel stays the request's (it unwinds on the reply). */
+    bool req_cancel_sent = false;
 
     for (;;) {
         /* Process anything already buffered/readable first, then block
@@ -3066,8 +3329,13 @@ static ray_t* sync_send(int64_t handle, ray_t* msg, uint8_t extra_flags,
          * before each wait (and handled as a wake-up by a signal).  One
          * that lands between this look and the wait starting cannot wake
          * it either; the wait is cut into slices so the next look finds it
-         * within SYNC_WAIT_SLICE_MS. */
-        int w = ray_interrupted() ? -2 : conn_wait_readable(sel, wait_ms);
+         * within SYNC_WAIT_SLICE_MS.  The cancels looked at are the
+         * process cancel (a Ctrl-C), which this send consumes, and the
+         * cancel of a request this thread is evaluating, which it passes on
+         * without consuming; never another thread's request cancel (#1623). */
+        bool req_cancel = !req_cancel_sent && ray_request_cancelled();
+        int w = (ray_interrupt_pending() || req_cancel) ? -2
+                                                       : conn_wait_readable(sel, wait_ms);
         if (w == -3) {
             /* The socket of an upgraded connection spoke: the peer is
              * gone.  Deregistering frees cd; nothing of it is touched. */
@@ -3081,7 +3349,9 @@ static ray_t* sync_send(int64_t handle, ray_t* msg, uint8_t extra_flags,
              * there and cancels the running query.  Then keep awaiting its
              * cancel reply.  Best-effort: a server without OOB-cancel support
              * ignores the byte and the query completes as before. */
-            if (ray_take_interrupt()) {  /* consume: never resent, never cancels locally */
+            bool fwd = ray_take_interrupt();  /* consume: never resent, never cancels locally */
+            if (!fwd && req_cancel) { fwd = true; req_cancel_sent = true; }
+            if (fwd) {
                 bool sent = send_cancel(sel);
                 if (!sent) {
                     /* An earlier request's cancel is still unconfirmed, so
@@ -3306,7 +3576,14 @@ ray_err_t ray_ipc_tx_info(int64_t handle, ray_ipc_tx_info_t* out)
     out->inbound      = sel->data &&
                         ((ray_ipc_conn_data_t*)sel->data)->listener_id >= 0;
     out->transport    = sel->xport ? sel->xport->kind : RAY_XPORT_TCP;
+    out->opened_ns    = ((ray_ipc_conn_data_t*)sel->data)->opened_ns;
     return RAY_OK;
+}
+
+int64_t ray_ipc_handle_bound(void)
+{
+    ray_poll_t* poll = ray_ipc_active_poll();
+    return poll ? (int64_t)poll->n_sels : 0;
 }
 
 int64_t ray_ipc_tx_hwm_bytes(ray_poll_t* poll)

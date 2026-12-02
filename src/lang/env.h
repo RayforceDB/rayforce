@@ -169,6 +169,14 @@ int32_t ray_env_global_count(void);
  * 13 bytes (ray_fn_name). */
 int64_t ray_env_builtin_sym(const ray_t* fn);
 
+/* A builtin's own registered name, read from the function object: after
+ * (set first raise) the object `first` holds reports `raise`, where
+ * ray_env_builtin_sym answers the first global holding it.  A name longer
+ * than the object inlines is completed from the global env.  -1 when `fn`
+ * is no builtin. */
+#define RAY_FN_NAME_INLINE 13
+int64_t ray_env_builtin_own_sym(const ray_t* fn);
+
 /* Local scope stack for lexical binding (let, do, lambda) */
 ray_err_t ray_env_push_scope(void);
 void      ray_env_mark_lexical_scope(int32_t below);
@@ -221,6 +229,11 @@ int32_t   ray_env_scope_depth(void);
 bool      ray_env_query_scope_above(int32_t depth);
 ray_err_t ray_env_set_local(int64_t sym_id, ray_t* val);
 ray_t*    ray_env_get_lexical_local(int64_t sym_id);
+/* A read of the lazy handle `lazy` a lookup found bound to `sym_id`: forced
+ * at that binding, as any read of the name forces it (#1860).  The concrete
+ * value, owned; the value's own error, owned; or `lazy` retained when no
+ * frame binds that very object. */
+ray_t*    ray_env_read_bound(int64_t sym_id, ray_t* lazy);
 /* The same for a body an `eval` window's text calls: every window is
  * passed by (see ray_scope_frame_t.eval_window). */
 ray_t*    ray_env_get_lexical_local_callee(int64_t sym_id);

@@ -53,8 +53,12 @@ static _Thread_local agg_route_stats_t route_stats;
 void agg_route_reset(void) { memset(&route_stats, 0, sizeof(route_stats)); }
 agg_route_stats_t agg_route_stats(void) { return route_stats; }
 void agg_route_note_key_domain(void) { route_stats.key_domain_evals++; }
+void agg_route_note_key_text(void) { route_stats.key_text_syms++; }
+void agg_route_note_key_if_coded(void) { route_stats.key_if_coded++; }
+void agg_route_note_key_slot_tasks(uint32_t tasks) { route_stats.key_slot_tasks = tasks; }
 void agg_route_note_key_where_deferred(void) { route_stats.key_where_deferred++; }
 void agg_route_note_vocab_order(void) { route_stats.key_vocab_order++; }
+void agg_route_note_cd_row_map(void) { route_stats.cd_row_map++; }
 void agg_route_note_da_lazy(uint64_t skipped_chunks) {
     route_stats.da_lazy_merges++;
     route_stats.da_lazy_skipped += skipped_chunks;
@@ -86,7 +90,8 @@ void agg_route_reason(agg_v2_reason_t reason) {
 /* Dense direct-index serial grouping; defined below agg_run_one. */
 static int agg_group_keys_dense(ray_t** key_cols, int64_t nrows,
                                 const dense_plan_t* dp, agg_groups_t* out);
-/* 0, -1 on failure, or AGG_KEYS_SERIAL: a LIST key needs the serial scan. */
+/* 0, -1 on failure, AGG_KEYS_CANCELLED (agg_engine.h) on a cancel, or
+ * AGG_KEYS_SERIAL: a LIST key needs the serial scan. */
 enum { AGG_KEYS_SERIAL = -2 };
 static int agg_group_keys_parallel(ray_t** keys, uint32_t nkeys, int64_t rows,
                                     const dense_plan_t* dp, int hash_mode, agg_groups_t* out);
@@ -96,6 +101,12 @@ static int agg_group_keys_mode(ray_t** key_cols, uint32_t n_keys, int64_t nrows,
 static bool agg_cancelled(void) {
     ray_pool_t* pool = ray_pool_get();
     return pool && atomic_load_explicit(&pool->cancelled, memory_order_relaxed);
+}
+
+/* The error for a failed key grouping: `cancel` when it was cancelled,
+ * `oom` for anything else (#1780). */
+static ray_t* agg_keys_error(int rc) {
+    return ray_error(rc == AGG_KEYS_CANCELLED ? "cancel" : "oom", NULL);
 }
 
 /* Row-index consumers share one grouping and one stable index layout. */
@@ -161,6 +172,12 @@ bool agg_v2_parallel_wide(ray_graph_t* g, ray_op_t* op, ray_t* tbl, const int8_t
     return floating && !indexed;
 }
 
+/* The accumulator of agg_kind over in_type for execution g: the checked
+ * 64-bit variance ones on g's second run (exec_group_v2, #1670). */
+static inline const agg_vtable_t* agg_vt(const ray_graph_t* g, uint16_t agg_kind, int8_t in_type) {
+    return g && g->var_checked ? agg_resolve_checked(agg_kind, in_type) : agg_resolve(agg_kind, in_type);
+}
+
 agg_v2_reason_t agg_v2_admission(ray_graph_t* g, ray_op_t* op, ray_t* tbl) {
     if (!g || !op || !tbl) return AGG_V2_SHAPE;
     ray_op_ext_t* ext = find_ext(g, op->id);
@@ -210,7 +227,7 @@ agg_v2_reason_t agg_v2_admission(ray_graph_t* g, ray_op_t* op, ray_t* tbl) {
         switch (km.type) {
             case RAY_I64: case RAY_I32: case RAY_I16: case RAY_U8:
             case RAY_BOOL: case RAY_DATE: case RAY_TIME:
-            case RAY_TIMESTAMP: case RAY_SYM:
+            case RAY_TIMESTAMP: case RAY_TIMESPAN: case RAY_SYM:
             case RAY_F32: case RAY_F64: case RAY_GUID: case RAY_STR: case RAY_LIST: break;
             default: return AGG_V2_KEY_TYPE;
         }
@@ -524,7 +541,7 @@ static ray_t* agg_idx_walk(const agg_rr_t* rr, agg_curs_t* cs, const int64_t* id
         if (!src || !ray_col_src_encoded(src)) continue;
         switch (src->type) {
         case RAY_I64: case RAY_I32: case RAY_I16: case RAY_U8: case RAY_BOOL:
-        case RAY_DATE: case RAY_TIME: case RAY_TIMESTAMP: case RAY_SYM:
+        case RAY_DATE: case RAY_TIME: case RAY_TIMESTAMP: case RAY_TIMESPAN: case RAY_SYM:
             sp_src[nsp] = s; sp_lo[nsp] = sp_hi[nsp] = -1; nsp++; break;
         default: break;
         }
@@ -1260,7 +1277,7 @@ bool agg_group_card_sample(ray_t** cols, uint32_t n, uint32_t n_prefix,
         switch (c->type) {
         case RAY_I64: case RAY_I32: case RAY_I16: case RAY_U8:
         case RAY_BOOL: case RAY_DATE: case RAY_TIME: case RAY_TIMESTAMP:
-        case RAY_SYM:
+        case RAY_TIMESPAN: case RAY_SYM:
             break;
         default:
             return false;
@@ -1706,6 +1723,8 @@ static const char* agg_name_suffix(uint16_t agg_op, size_t* slen_out) {
         case OP_STDDEV_POP: sfx = "_stddev_pop"; slen = 11; break;
         case OP_VAR:        sfx = "_var";        slen = 4; break;
         case OP_VAR_POP:    sfx = "_var_pop";    slen = 8; break;
+        case OP_VAR_K:      sfx = "_var_k";      slen = 6; break;
+        case OP_VAR_D:      sfx = "_var_d";      slen = 6; break;
         case OP_MEDIAN:     sfx = "_median";     slen = 7; break;
         case OP_QUANTILE:   sfx = "_quantile";   slen = 9; break;
         case OP_MODE:       sfx = "_mode";       slen = 5; break;
@@ -1886,8 +1905,16 @@ ray_t* ray_group_gather(ray_t* src_col, const int64_t* first_row, int64_t n) {
     if (agg_cancelled()) { ray_release(out); return ray_error("cancel", NULL); }
     bool gathered_null = atomic_load_explicit(&c.any_null, memory_order_relaxed) &&
                          src_col->type != RAY_BOOL && src_col->type != RAY_U8;
-    if (gathered_null || ray_vec_may_have_nulls(src_col)) out->attrs |= RAY_ATTR_HAS_NULLS;
-    if (!gathered_null) ray_group_key_settle_nulls(out);
+    /* A text column may hold nulls whatever its attrs say, so its keys are
+     * scanned (one cell per group): flagged only when one is null, as the
+     * other routes' key columns are. */
+    if (gathered_null) out->attrs |= RAY_ATTR_HAS_NULLS;
+    else if (src_col->type == RAY_SYM || src_col->type == RAY_STR) {
+        if (ray_vec_text_has_nulls(out)) out->attrs |= RAY_ATTR_HAS_NULLS;
+    } else if (ray_vec_may_have_nulls(src_col)) {
+        out->attrs |= RAY_ATTR_HAS_NULLS;
+        ray_group_key_settle_nulls(out);
+    }
     return out;
 }
 
@@ -2235,19 +2262,59 @@ typedef struct {
     size_t               block;
 } agg_vo_t;
 
+static void agg_alias_init(void* s) { (void)s; }
+static void agg_alias_update(void* base, size_t stride, const uint32_t* gids, const void* vals,
+                             const ray_valid_t* valid, int64_t n, acc_arena_t* a) {
+    (void)base; (void)stride; (void)gids; (void)vals; (void)valid; (void)n; (void)a;
+}
+static void agg_alias_merge(void* d, const void* s, acc_arena_t* a) { (void)d; (void)s; (void)a; }
+
+/* The parted merge's variance slots (#1666): a partition's group asks for
+ * OP_VAR_K, OP_VAR_D and OP_VAR_POP of one input, one state read three ways.
+ * A later slot of the variance family over the same input node as an earlier
+ * one, either of them internal (OP_VAR_K / OP_VAR_D: never a user's query),
+ * reads the earlier slot's state through a copy of its own vtable whose
+ * init, update and merge do nothing; only its finalize reads. */
+static bool agg_vo_var_alias(ray_op_ext_t* ext, uint32_t a, uint32_t b) {
+    uint16_t oa = ext->agg_ops[a], ob = ext->agg_ops[b];
+    if (!agg_op_is_var(oa) || !agg_op_is_var(ob)) return false;
+    if (oa != OP_VAR_K && oa != OP_VAR_D && ob != OP_VAR_K && ob != OP_VAR_D) return false;
+    if (ext->agg_ins[a] != ext->agg_ins[b]) return false;
+    if (ext->agg_ins2 && (ext->agg_ins2[a] != RAY_OP_NONE || ext->agg_ins2[b] != RAY_OP_NONE)) return false;
+    return true;
+}
+
 static bool agg_vo_init(agg_vo_t* vo, ray_graph_t* g, ray_op_ext_t* ext, ray_t* tbl) {
     uint32_t na = ext->n_aggs;
     vo->vts = (const agg_vtable_t**)scratch_alloc(&vo->hdr,
-                (size_t)na * (sizeof(void*) + sizeof(size_t)));
+                (size_t)na * (sizeof(void*) + sizeof(size_t) + sizeof(agg_vtable_t)));
     if (!vo->vts) return false;
     vo->off = (size_t*)(vo->vts + na);
+    agg_vtable_t* alias = (agg_vtable_t*)(vo->off + na);   /* per-agg copies */
     vo->block = 0;
     for (uint32_t a = 0; a < na; a++) {
         ray_op_ext_t* ie = find_ext(g, ext->agg_ins[a]);
         ray_col_meta_t vm;
         bool vh = ext->agg_ops[a] != OP_COUNT && ie && agg_col_meta(g, tbl, ie->sym, &vm);
         int8_t in_type = vh ? vm.type : RAY_I64;
-        vo->vts[a] = agg_resolve(ext->agg_ops[a], in_type);
+        vo->vts[a] = agg_vt(g, ext->agg_ops[a], in_type);
+        uint32_t b = 0;
+        for (; b < a; b++)
+            if (vo->vts[a] && vo->vts[b] && vo->vts[b]->init != agg_alias_init &&
+                vo->vts[b]->update_batch == vo->vts[a]->update_batch &&
+                vo->vts[b]->merge == vo->vts[a]->merge && agg_vo_var_alias(ext, a, b))
+                break;
+        if (b < a) {
+            alias[a] = *vo->vts[a];
+            alias[a].init = agg_alias_init;
+            alias[a].update_batch = agg_alias_update;
+            alias[a].update_shared = NULL;
+            alias[a].shared_add = false;
+            alias[a].merge = agg_alias_merge;
+            vo->vts[a] = &alias[a];
+            vo->off[a] = vo->off[b];
+            continue;
+        }
         vo->off[a] = vo->block;
         vo->block += vo->vts[a]->state_size;
     }
@@ -4450,6 +4517,49 @@ static int agg_occ_collect(ray_pool_t* pool, const uint64_t* occ, int64_t slots,
     return ok;
 }
 
+/* Orders n groups, slot[i] with first row first[i], by first row: the
+ * first-seen order the other routes emit (#1664).  First rows are distinct
+ * row ids, so the order is total.  Groups already in that order (keys that
+ * rise with the rows) cost one compare each; otherwise an LSD radix sort on
+ * 11-bit digits of the row id.  False on allocation failure. */
+static bool agg_order_by_first(int64_t* slot, int64_t* first, int64_t n) {
+    int64_t i = 1;
+    while (i < n && first[i - 1] < first[i]) i++;
+    if (i >= n) return true;
+    if (n <= 64) {
+        for (int64_t a = 1; a < n; a++) {
+            int64_t f = first[a], s = slot[a], b = a;
+            for (; b > 0 && first[b - 1] > f; b--) { first[b] = first[b - 1]; slot[b] = slot[b - 1]; }
+            first[b] = f; slot[b] = s;
+        }
+        return true;
+    }
+    int64_t* tf = ray_alloc_raw((size_t)n * sizeof(int64_t));
+    int64_t* ts = ray_alloc_raw((size_t)n * sizeof(int64_t));
+    if (!tf || !ts) { ray_free_raw(tf); ray_free_raw(ts); return false; }
+    uint64_t mx = 0;
+    for (int64_t k = 0; k < n; k++) if ((uint64_t)first[k] > mx) mx = (uint64_t)first[k];
+    int64_t *sf = first, *ss = slot, *df = tf, *ds = ts;
+    for (unsigned shift = 0; shift < 64 && (mx >> shift) != 0; shift += 11) {
+        int64_t cnt[2048] = {0};
+        for (int64_t k = 0; k < n; k++) cnt[((uint64_t)sf[k] >> shift) & 2047]++;
+        int64_t at = 0;
+        for (int d = 0; d < 2048; d++) { int64_t c = cnt[d]; cnt[d] = at; at += c; }
+        for (int64_t k = 0; k < n; k++) {
+            int64_t o = cnt[((uint64_t)sf[k] >> shift) & 2047]++;
+            df[o] = sf[k]; ds[o] = ss[k];
+        }
+        int64_t* t = sf; sf = df; df = t;
+        t = ss; ss = ds; ds = t;
+    }
+    if (sf != first) {
+        memcpy(first, sf, (size_t)n * sizeof(int64_t));
+        memcpy(slot, ss, (size_t)n * sizeof(int64_t));
+    }
+    ray_free_raw(tf); ray_free_raw(ts);
+    return true;
+}
+
 /* Shared output stage. Takes ownership of states/first/occ (occ: a bitmap of
  * the occupied slots that stands in for first; first is then NULL), borrows the
  * prepared aggregate layout and descriptors.  u32c: gstates is a count-only slab
@@ -4472,6 +4582,12 @@ static ray_t* agg_dense_finish(ray_t** key_cols, int64_t* key_syms, ray_op_ext_t
     int64_t ng = 0;
     int64_t* occupied_slot = NULL;
     int64_t* first_row_ordered = NULL;
+    /* A sorted grouped select wants the groups in first-seen order: its
+     * stable sort gives a tie to the group seen first (#1664).  Task-local
+     * slabs keep a true first row per slot, which orders the slots below.
+     * The shared and partitioned slabs keep none: their groups stay in slot
+     * order (#1678 tracks that gap). */
+    bool first_seen = group_limit <= 0 && gfirst && !key_plan && ray_group_first_seen_active();
     /* A first-row array of a key-planned output (the keys are rebuilt from
      * the slots, the array only says which are occupied): its occupancy as
      * a bitmap, so the selection and the collection below walk the words on
@@ -4645,6 +4761,16 @@ static ray_t* agg_dense_finish(ray_t** key_cols, int64_t* key_syms, ray_op_ext_t
         }
         ray_free_raw(keep);
         ray_profile_tick("dense: selected top-N groups");
+    }
+
+    /* First-seen order, after the top-N cut (which keeps the threshold's
+     * ties, so the order only has to rank what it kept). */
+    if (first_seen && first_row_ordered && ng > 1 &&
+        !agg_order_by_first(occupied_slot, first_row_ordered, ng)) {
+        ray_free_raw(occupied_slot); ray_free_raw(first_row_ordered);
+        agg_dense_slab_destroy_states(gstates, total_slots, vts, off, block, n_aggs);
+        ray_free_raw(gstates); ray_free_raw(gfirst); ray_free_raw((void*)occ);
+        return ray_error("oom", NULL);
     }
 
 emit:
@@ -8259,6 +8385,48 @@ static void agg_ord_fill_fn(void* raw, uint32_t wid, int64_t start, int64_t end)
     memset(c->pairs + start, 0xFF, (size_t)(end - start) * sizeof(agg_radix_order_t));
 }
 
+/* ray_free_raw of an input-sized block (the radix payload, the order map).
+ * One the direct cache will not keep (ray_raw_transient_bytes: over its
+ * budget) is unmapped at once, and that munmap is single-threaded: it
+ * walked 5.6M page-table entries for 3.5 s of a 13 s query on the 23 GB
+ * payload of a 1B-row grouping.  The heap maps such a block advised for
+ * huge pages where the kernel has them free, which makes that unmap short;
+ * a block in small pages (ray_raw_transient_bytes says which: transparent
+ * huge pages off, or too few free) has its pages dropped by the workers
+ * first instead, a 2 MB slice a task, and the unmap finds them gone.
+ * The first slice holds the headers and is left to the unmap, as is the
+ * tail.  Linux only: elsewhere the free alone.  Kept noinline, out of the
+ * hot bodies of its callers (see agg_radix_select_first_n). */
+#if defined(RAY_OS_LINUX)
+#define AGG_FREE_SLICE ((uintptr_t)2 << 20)
+typedef struct { uintptr_t lo, hi; } agg_free_ctx_t;
+static void agg_free_slice_fn(void* raw, uint32_t wid, int64_t start, int64_t end) {
+    (void)wid;
+    const agg_free_ctx_t* c = raw;
+    uintptr_t lo = c->lo + (uintptr_t)start * AGG_FREE_SLICE;
+    uintptr_t hi = c->lo + (uintptr_t)end * AGG_FREE_SLICE;
+    if (hi > c->hi) hi = c->hi;
+    if (hi > lo) ray_vm_release((void*)lo, hi - lo);
+}
+#endif
+static void __attribute__((noinline)) agg_free_input_sized(ray_pool_t* pool, void* p) {
+#if defined(RAY_OS_LINUX)
+    size_t bytes = pool ? ray_raw_transient_bytes(p) : 0;
+    if (bytes) {
+        agg_free_ctx_t c = {
+            .lo = ((uintptr_t)p + AGG_FREE_SLICE - 1) & ~(AGG_FREE_SLICE - 1),
+            .hi = ((uintptr_t)p + bytes) & ~(AGG_FREE_SLICE - 1),
+        };
+        if (c.hi > c.lo)
+            ray_pool_dispatch_n(pool, agg_free_slice_fn, &c,
+                                (uint32_t)((c.hi - c.lo + AGG_FREE_SLICE - 1) / AGG_FREE_SLICE));
+    }
+#else
+    (void)pool;
+#endif
+    ray_free_raw(p);
+}
+
 /* Largest group count whose first-seen order is restored by sorting the
  * groups rather than by the input-sized order map (see agg_parts_emit). */
 #define AGG_ORDER_SORT_MAX_GROUPS 16384
@@ -8418,7 +8586,7 @@ static ray_t* agg_parts_emit(ray_op_ext_t* ext, agg_desc_t* d,
                     ray_pool_dispatch_n(pool, agg_ord_compact_fn, &cctx, (uint32_t)n_chunks);
                     ord_cancel = pool_cancelled(pool);   /* else the key emit reads them */
                     order_ok = !ord_cancel;
-                    ray_free_raw(pairs);
+                    agg_free_input_sized(pool, pairs);
                     pairs = compacted;
                     compacted = NULL;
                 }
@@ -9709,7 +9877,7 @@ static ray_t* exec_group_v2_parallel_radix(
     /* Phases 1+2 done (every dispatch joined); val_off/val2_off and the
      * payload records are no longer read — groups keep copies of their keys. */
     scratch_free(off_hdr);
-    ray_free_raw(pay); ctx.pay = NULL;
+    agg_free_input_sized(pool, pay); ctx.pay = NULL;
     ray_free_raw(part_start); ctx.part_start = NULL;
 
     if (cancelled || oom) {
@@ -11257,6 +11425,114 @@ done:
     return result ? result : ray_error("oom", NULL);
 }
 
+/* agg_index_streaming over one state for nv results (the parted merge's
+ * variance slots, agg_vo_var_alias): vts[0]'s init, update and merge build
+ * the states once, and each vts[i]'s finalize reads them into outs[i].  A
+ * streaming unary state with no destroy.  False on failure (outs released). */
+static bool agg_index_streaming_n(const agg_vtable_t* const* vts, int nv, ray_t* x,
+        const agg_groups_t* groups, const int64_t* rows, const int64_t* offsets,
+        int64_t nrows, ray_t** outs) {
+    const agg_vtable_t* vt = vts[0];
+    ray_pool_t* pool = ray_pool_get();
+    int64_t ng = groups->ngroups;
+    bool par = rows && offsets && ray_pool_par_dispatch_ok(pool, nrows, RAY_PARALLEL_THRESHOLD);
+    uint32_t tasks = par ? ray_pool_total_workers(pool) * 4 : 0;
+    if (tasks > RAY_POOL_INIT_TASKS) tasks = RAY_POOL_INIT_TASKS;
+    agg_index_stream_t c = {.vt = vt, .x = x, .y = NULL, .rows = rows, .offsets = offsets,
+        .ng = ng, .nrows = nrows, .tasks = tasks, .failed = false};
+    c.states = ray_calloc_raw((size_t)(ng + 2 * tasks + 1) * vt->state_size);
+    c.partial_groups = par ? ray_alloc_raw((size_t)2 * tasks * sizeof(int64_t)) : NULL;
+    for (int i = 0; i < nv; i++) outs[i] = NULL;
+    bool ok = false;
+    if (!c.states || (par && !c.partial_groups)) goto done;
+    if (par) {
+        for (uint32_t t = 0; t < 2 * tasks; t++) c.partial_groups[t] = -1;
+        ray_pool_dispatch(pool, agg_index_stream_init, &c, ng);
+        ray_pool_dispatch_n(pool, agg_index_stream_reduce, &c, tasks);
+        if (agg_cancelled() || atomic_load(&c.failed)) goto done;
+        for (uint32_t t = 0; t < 2 * tasks; t++) if (c.partial_groups[t] >= 0)
+            vt->merge(c.states + c.partial_groups[t] * vt->state_size,
+                      c.states + (ng + t) * vt->state_size, NULL);
+    } else {
+        for (int64_t gi = 0; gi < ng; gi++) vt->init(c.states + (size_t)gi * vt->state_size);
+        ray_valid_t valid = { x ? ray_data(x) : NULL, x ? x->type : RAY_I64,
+                              x ? ray_vec_may_have_nulls(x) : false };
+        vt->update_batch(c.states, vt->state_size, groups->gids, x ? ray_data(x) : NULL,
+                         &valid, nrows, NULL);
+    }
+    for (int i = 0; i < nv; i++) {
+        ray_t* r = ray_vec_new(vts[i]->out_type, ng);
+        if (!r || RAY_IS_ERR(r)) { outs[i] = r; goto done; }
+        r->len = ng;
+        agg_dense_emit_ctx_t emit = {.vt = vts[i], .out = r, .states = c.states,
+            .block = vt->state_size, .param = 0, .any_null = false};
+        if (par) ray_pool_dispatch(pool, agg_dense_emit_fn, &emit, ng);
+        else agg_dense_emit_fn(&emit, 0, 0, ng);
+        if (atomic_load(&emit.any_null)) r->attrs |= RAY_ATTR_HAS_NULLS;
+        outs[i] = r;
+    }
+    ok = !agg_cancelled();
+done:
+    ray_free_raw(c.states); ray_free_raw(c.partial_groups);
+    if (!ok)
+        for (int i = 0; i < nv; i++) {
+            if (outs[i] && RAY_IS_ERR(outs[i])) ray_error_free(outs[i]);
+            else if (outs[i]) ray_release(outs[i]);
+            outs[i] = NULL;
+        }
+    return ok;
+}
+
+/* Slot a of a whole-column group and the later slots that read its state
+ * (agg_vo_var_alias): computed together, the later ones parked in pre[]
+ * for their turn.  1 with *col set (a's column, or a parked one), 0 when a
+ * shares with no other slot, -1 on failure.  rows / offsets: the indexed
+ * layout (NULL for the serial run over groups->gids). */
+static int agg_var_shared_col(const ray_graph_t* g, ray_op_ext_t* ext, uint32_t a, ray_t* src, const agg_groups_t* groups,
+                              const int64_t* rows, const int64_t* offsets, int64_t nrows,
+                              ray_t** pre, ray_t** col) {
+    *col = NULL;
+    if (!pre) return 0;
+    if (pre[a]) { *col = pre[a]; pre[a] = NULL; return 1; }
+    if (!src || !agg_op_is_var(ext->agg_ops[a])) return 0;
+    const agg_vtable_t* vtl[16];
+    uint32_t slot[16];
+    int nv = 0;
+    vtl[nv] = agg_vt(g, ext->agg_ops[a], src->type); slot[nv++] = a;
+    if (!vtl[0]) return 0;
+    for (uint32_t b = a + 1; b < ext->n_aggs && nv < 16; b++) {
+        if (!agg_vo_var_alias(ext, b, a)) continue;
+        const agg_vtable_t* vb = agg_vt(g, ext->agg_ops[b], src->type);
+        if (!vb || vb->update_batch != vtl[0]->update_batch || vb->merge != vtl[0]->merge) continue;
+        vtl[nv] = vb; slot[nv++] = b;
+    }
+    if (nv < 2) return 0;
+    ray_t* outs[16];
+    if (!agg_index_streaming_n(vtl, nv, src, groups, rows, offsets, nrows, outs)) return -1;
+    *col = outs[0];
+    for (int i = 1; i < nv; i++) pre[slot[i]] = outs[i];
+    return 1;
+}
+
+/* pre[] for agg_var_shared_col when the group holds an internal variance
+ * slot (only the parted merge asks for one), else NULL. */
+static ray_t** agg_var_shared_pre(ray_op_ext_t* ext, ray_t** hdr, bool* oom) {
+    *hdr = NULL; *oom = false;
+    for (uint32_t a = 1; a < ext->n_aggs; a++)
+        if (ext->agg_ops[a] == OP_VAR_K || ext->agg_ops[a] == OP_VAR_D) {
+            ray_t** pre = (ray_t**)scratch_calloc(hdr, ext->n_aggs * sizeof(ray_t*));
+            *oom = pre == NULL;
+            return pre;
+        }
+    return NULL;
+}
+
+static void agg_var_shared_free(ray_op_ext_t* ext, ray_t** pre, ray_t* hdr) {
+    if (pre)
+        for (uint32_t a = 0; a < ext->n_aggs; a++) if (pre[a]) ray_release(pre[a]);
+    scratch_free(hdr);
+}
+
 /* The lexical ranks of the positions a SYM MIN / MAX names, for a column
  * whose FILE dictionary is cold.  Compared group by group, the strings are
  * read in row order, each where a row first names it: one page fault and a
@@ -11450,7 +11726,13 @@ static void agg_index_vectors_run(void* raw, uint32_t wid, int64_t start, int64_
     (void)wid; agg_index_vectors_t* c = raw;
     for (int64_t g = start; g < end && !agg_cancelled(); g++) {
         ray_t* value = ray_vec_new(RAY_I64, c->counts[g]);
-        if (!value || RAY_IS_ERR(value)) { ray_release(value); atomic_store(&c->failed, true); return; }
+        if (!value || RAY_IS_ERR(value)) {
+            /* the failed vector's error, made on this task and owned here;
+             * ray_release leaves an error object (#1848) */
+            ray_error_free(value);
+            atomic_store(&c->failed, true);
+            return;
+        }
         value->len = c->counts[g];
         memcpy(ray_data(value), c->rows + c->offsets[g], (size_t)value->len * sizeof(int64_t));
         c->values[g] = value;
@@ -11474,7 +11756,7 @@ ray_t* agg_group_indices(ray_t* source) {
                    : agg_group_keys_mode(&source, 1, n,
                                          source->type == RAY_LIST ? RAY_KEY_EXACT_INT : 0,
                                          &groups);
-    if (rc) return ray_error(agg_cancelled() ? "cancel" : "oom", NULL);
+    if (rc) return agg_keys_error(rc);
     int64_t ng = groups.ngroups;
     int64_t* scratch = ray_calloc_raw((size_t)(n + 3 * ng + 1) * sizeof(int64_t));
     if (!scratch) { agg_groups_free(&groups); return ray_error("oom", NULL); }
@@ -11497,7 +11779,11 @@ ray_t* agg_group_indices(ray_t* source) {
     result = ray_dict_new(keys, values);
     keys = values = NULL;
 failed:
-    ray_release(keys); ray_release(values); ray_free_raw(scratch); agg_groups_free(&groups);
+    /* keys and values are owned here until the dict takes them; a failed
+     * one is an error object, which ray_release leaves (#1848) */
+    if (keys && RAY_IS_ERR(keys)) ray_error_free(keys); else ray_release(keys);
+    if (values && RAY_IS_ERR(values)) ray_error_free(values); else ray_release(values);
+    ray_free_raw(scratch); agg_groups_free(&groups);
     return result ? result : ray_error(agg_cancelled() ? "cancel" : "oom", NULL);
 }
 
@@ -11515,7 +11801,7 @@ static ray_t* agg_indexed_run(ray_graph_t* g, ray_op_t* op, ray_t* tbl,
                                          ext->n_keys == 1 && keys[0]->type == RAY_LIST ? RAY_KEY_EXACT_INT : 0,
                                          &groups);
     agg_dense_plan_free(&dp);   /* compaction tables serve the key build only */
-    if (rc) return ray_error(agg_cancelled() ? "cancel" : "oom", NULL);
+    if (rc) return agg_keys_error(rc);
     if (agg_cancelled()) { agg_groups_free(&groups); return ray_error("cancel", NULL); }
     int64_t ng = groups.ngroups;
     int64_t* counts = ray_calloc_raw((size_t)(ng + 1) * sizeof(int64_t));
@@ -11547,24 +11833,43 @@ static ray_t* agg_indexed_run(ray_graph_t* g, ray_op_t* op, ray_t* tbl,
         if (!result || RAY_IS_ERR(result)) goto done;
     }
     ray_profile_tick("indexed: emitted keys");
+    /* The parted merge's variance slots of one input read one state
+     * (agg_vo_var_alias): the first computes every alias's column too. */
+    ray_t* var_pre_hdr = NULL;
+    bool var_oom;
+    ray_t** var_pre = agg_var_shared_pre(ext, &var_pre_hdr, &var_oom);
+    if (var_oom) { ray_release(result); result = ray_error("oom", NULL); goto done; }
     for (uint32_t a = 0; a < ext->n_aggs; a++) {
-        if (agg_cancelled()) { ray_release(result); result = ray_error("cancel", NULL); goto done; }
+        if (agg_cancelled()) { ray_release(result); result = ray_error("cancel", NULL); goto var_pre_fail; }
         uint16_t kind = ext->agg_ops[a];
         ray_op_ext_t* ie = find_ext(g, ext->agg_ins[a]);
         ray_t* src = ie ? ray_table_col(tbl, ie->sym) : NULL;
-        if (src && RAY_IS_ERR(src)) { ray_release(result); result = src; goto done; }
+        if (src && RAY_IS_ERR(src)) { ray_release(result); result = src; goto var_pre_fail; }
         int64_t param = ext->agg_k ? ext->agg_k[a] : 0;
         ray_t* col = NULL;
+        {
+            if (var_pre && src && ray_pool_scan_on()) ray_col_want_rows(src, rows, nrows);
+            int vr = agg_var_shared_col(g, ext, a, src, &groups, rows, offsets, nrows, var_pre, &col);
+            if (vr < 0) {
+                ray_release(result);
+                result = ray_error(agg_cancelled() ? "cancel" : "oom", NULL);
+                goto var_pre_fail;
+            }
+            if (vr > 0) goto emit_col;
+        }
         /* The kernels below read src at every row, group by group, so at
          * scattered rows: a cold mapped column is requested first, whole
          * (scan read-ahead). */
         if (src && ray_pool_scan_on()) ray_col_want_rows(src, rows, nrows);
-        if (kind == OP_MEDIAN) col = ray_median_per_group_buf(src, rows, offsets, counts, ng);
-        else if (kind == OP_QUANTILE) {
-            double q = 0.5; if (ext->agg_k) memcpy(&q, &param, sizeof(q));
-            col = ray_quantile_per_group_buf(src, rows, offsets, counts, ng, q);
-        } else if (kind == OP_MODE) col = ray_mode_per_group_buf(src, rows, offsets, counts, ng);
-        else if (kind == OP_TOP_N || kind == OP_BOT_N)
+        if (kind == OP_MEDIAN || kind == OP_QUANTILE || kind == OP_MODE) {
+            HOLISTIC_FAIL_ARM();
+            if (kind == OP_MEDIAN) col = ray_median_per_group_buf(src, rows, offsets, counts, ng);
+            else if (kind == OP_QUANTILE) {
+                double q = 0.5; if (ext->agg_k) memcpy(&q, &param, sizeof(q));
+                col = ray_quantile_per_group_buf(src, rows, offsets, counts, ng, q);
+            } else col = ray_mode_per_group_buf(src, rows, offsets, counts, ng);
+            HOLISTIC_FAIL_DISARM();
+        } else if (kind == OP_TOP_N || kind == OP_BOT_N)
             col = ray_topk_per_group_buf(src, param, kind == OP_TOP_N, rows, offsets, counts, ng);
         else if (agg_indexed_supported(kind, src ? src->type : RAY_I64)) {
             col = ray_wide_minmax_per_group_buf(src, kind, rows, offsets, counts, ng);
@@ -11580,27 +11885,30 @@ static ray_t* agg_indexed_run(ray_graph_t* g, ray_op_t* op, ray_t* tbl,
                     agg_sym_rank_build(src, rows, nrows, &rank)) work.rank = &rank;
                 ray_group_winners(agg_index_winner, &work, rows, offsets, counts, ng, winners);
                 agg_sym_rank_free(&rank);
-                if (agg_cancelled()) { ray_release(result); result = ray_error("cancel", NULL); goto done; }
+                if (agg_cancelled()) { ray_release(result); result = ray_error("cancel", NULL); goto var_pre_fail; }
                 ray_profile_tick("indexed: selected winning rows");
                 col = ray_group_gather(src, winners, ng);
             }
         } else if (ext->agg_ins2 && ext->agg_ins2[a] != RAY_OP_NONE) {
             ray_op_ext_t* ye = find_ext(g, ext->agg_ins2[a]);
             ray_t* ycol = ray_table_col(tbl, ye->sym);
-            if (ycol && RAY_IS_ERR(ycol)) { ray_release(result); result = ycol; goto done; }
-            col = agg_index_streaming(agg_resolve(kind, src->type), src,
+            if (ycol && RAY_IS_ERR(ycol)) { ray_release(result); result = ycol; goto var_pre_fail; }
+            col = agg_index_streaming(agg_vt(g, kind, src->type), src,
                 ycol, &groups, rows, offsets, nrows, param);
         } else if (kind == OP_COUNT) {
             col = ray_vec_new(RAY_I64, ng);
             if (col && !RAY_IS_ERR(col)) { col->len = ng; memcpy(ray_data(col), counts, (size_t)ng * sizeof(int64_t)); }
-        } else col = agg_index_streaming(agg_resolve(kind, src ? src->type : RAY_I64),
+        } else col = agg_index_streaming(agg_vt(g, kind, src ? src->type : RAY_I64),
                                         src, NULL, &groups, rows, offsets, nrows, param);
-        if (!col || RAY_IS_ERR(col)) { ray_release(result); result = col; goto done; }
+emit_col:
+        if (!col || RAY_IS_ERR(col)) { ray_release(result); result = col; goto var_pre_fail; }
         ray_profile_tick("indexed: emitted aggregate");
         result = ray_table_add_col(result, agg_result_col_name(ie ? ie->sym : 0, kind), col);
         ray_release(col);
-        if (!result || RAY_IS_ERR(result)) goto done;
+        if (!result || RAY_IS_ERR(result)) goto var_pre_fail;
     }
+var_pre_fail:
+    agg_var_shared_free(ext, var_pre, var_pre_hdr);
 done:
     if (result && !RAY_IS_ERR(result) && agg_cancelled()) { ray_release(result); result = ray_error("cancel", NULL); }
     ray_free_raw(counts); ray_free_raw(offsets); ray_free_raw(cursor); ray_free_raw(rows);
@@ -12446,7 +12754,7 @@ static bool agg_firstn_admitted(ray_graph_t* g, ray_op_ext_t* ext, ray_t* tbl,
         switch (key_cols[k]->type) {
             case RAY_I64: case RAY_I32: case RAY_I16: case RAY_U8:
             case RAY_BOOL: case RAY_DATE: case RAY_TIME:
-            case RAY_TIMESTAMP: case RAY_SYM: break;
+            case RAY_TIMESTAMP: case RAY_TIMESPAN: case RAY_SYM: break;
             default: return false;
         }
     for (uint32_t a = 0; a < ext->n_aggs; a++) {
@@ -12507,13 +12815,103 @@ static __attribute__((noinline)) int64_t agg_firstn_pick(
     return found;
 }
 
+/* Pass 1 under a deferred where: (#1695): the first group_limit distinct
+ * tuples among the rows the filter keeps, from row 0.
+ *
+ * The rows themselves come first: when the first 16 * group_limit + 1024
+ * rows hold fewer than group_limit distinct tuples, the rows the filter
+ * keeps there hold fewer too (few groups, or long runs): decline at once,
+ * before testing the filter, and leave the full selection's pass 1 to
+ * decide over its budget as before.  Then the filter is tested a chunk at a
+ * time (exec_filter_keep_rows), the chunks doubling from one morsel, until
+ * the set is full or the budget of kept rows is read.  A filter that keeps
+ * fewer than half the first chunk's rows declines: its selection is cheap
+ * to build and spares pass 2 most of its probes.
+ *
+ * *ok is false on any decline (also when more than two budgets of rows
+ * would be tested, or the filter compacted): the caller then runs the
+ * filter over the table and the full group.  NULL or an owned error. */
+static _Atomic(uint64_t) g_firstn_where_rows;   /* test hook: rows a deferred where: was tested at */
+uint64_t ray_agg_test_firstn_where_rows(void) {
+    return atomic_load_explicit(&g_firstn_where_rows, memory_order_relaxed);
+}
+static void agg_firstn_where_note(int64_t rows) {
+#ifdef DEBUG
+    atomic_fetch_add_explicit(&g_firstn_where_rows, (uint64_t)rows, memory_order_relaxed);
+#else
+    (void)rows;
+#endif
+}
+
+static ray_t* agg_firstn_seen_where(ray_graph_t* g, ray_op_t* fw, const agg_rr_t* krr,
+                                    ray_t** key_cols, const void** key_data, agg_firstn_set_t* set,
+                                    int64_t nrows, int64_t group_limit, int64_t* kv, bool* ok) {
+    *ok = false;
+    uint32_t n_keys = set->n_keys;
+    int64_t budget = group_limit * 64 > AGG_FIRSTN_PROBE_ROWS ? group_limit * 64 : AGG_FIRSTN_PROBE_ROWS;
+    int64_t cap = 2 * budget;
+    int64_t chunk = RAY_MORSEL_ELEMS, scanned = 0;
+    ray_t* ids_hdr = NULL;
+    int64_t* ids = NULL;
+    int64_t ids_cap = 0;
+    agg_curs_t cs;
+    memset(&cs, 0, sizeof cs);
+    if (krr && !agg_curs_init(&cs, krr)) return ray_error("oom", NULL);
+    ray_t* err = NULL;
+    /* the rows themselves: enough distinct tuples early on? */
+    int64_t pre = group_limit * 16 + RAY_MORSEL_ELEMS;
+    for (int64_t r = 0; r < nrows && r < pre && set->n < group_limit; r++) {
+        for (uint32_t k = 0; k < n_keys && !err; k++)
+            kv[k] = krr ? agg_firstn_key_cur(krr, &cs, k, r, &err)
+                        : agg_read_key_i64(key_cols[k], key_data[k], r);
+        if (err) goto out;
+        agg_firstn_probe(set, kv, agg_firstn_hash(kv, n_keys), true);
+    }
+    if (set->n < group_limit) goto out;
+    memset(set->rank, 0xFF, ((size_t)1 << set->bits) * sizeof(int32_t));
+    set->n = 0;
+    int64_t b = 0;
+    while (b < nrows && set->n < group_limit && scanned < budget) {
+        if (b >= cap) goto out;
+        int64_t e = nrows - b > chunk ? b + chunk : nrows;
+        if (e - b > ids_cap) {
+            if (ids_hdr) scratch_free(ids_hdr);
+            ids_hdr = NULL;
+            ids_cap = e - b;
+            ids = (int64_t*)scratch_alloc(&ids_hdr, (size_t)ids_cap * sizeof(int64_t));
+            if (!ids) { err = ray_error("oom", NULL); goto out; }
+        }
+        for (int64_t r = b; r < e; r++) ids[r - b] = r;
+        int64_t kept = -1;
+        if ((err = exec_filter_keep_rows(g, fw, ids, e - b, &kept)) != NULL || kept < 0) goto out;
+        agg_firstn_where_note(e - b);
+        if (b == 0 && kept * 2 < e - b) goto out;      /* a selective filter */
+        for (int64_t i = 0; i < kept && set->n < group_limit && scanned < budget; i++, scanned++) {
+            for (uint32_t k = 0; k < n_keys && !err; k++)
+                kv[k] = krr ? agg_firstn_key_cur(krr, &cs, k, ids[i], &err)
+                            : agg_read_key_i64(key_cols[k], key_data[k], ids[i]);
+            if (err) goto out;
+            agg_firstn_probe(set, kv, agg_firstn_hash(kv, n_keys), true);
+        }
+        b = e;
+        chunk *= 2;
+    }
+    *ok = set->n >= group_limit;
+out:
+    if (krr) agg_curs_free(&cs, krr);
+    if (ids_hdr) scratch_free(ids_hdr);
+    return err;
+}
+
 /* The first `group_limit` groups in first-seen order, an error, or NULL when
  * the shape or the data is not one the pre-pass serves (the caller then runs
- * the full aggregation). */
+ * the full aggregation).  With defer_where (#1695) there is no selection: the
+ * filter is tested at the rows pass 1 reads and at the rows pass 2 finds,
+ * and every decline goes back to the HEAD(GROUP) arm. */
 static ray_t* agg_first_n_run(ray_graph_t* g, ray_op_t* op, ray_t* tbl, int64_t nrows,
                               ray_t** key_cols, agg_keyset_t* ks, ray_t* sel, const int64_t* sel_prefix,
                               int64_t n_sel, int64_t group_limit,
-                              bool allow_heavy, bool* heavy_out) {
+                              bool allow_heavy, bool* heavy_out, ray_op_t* defer_where) {
     ray_op_ext_t* ext = find_ext(g, op->id);
     ray_pool_t* pool = ray_pool_get();
     int64_t eff_n = sel ? n_sel : nrows;
@@ -12561,7 +12959,13 @@ static ray_t* agg_first_n_run(ray_graph_t* g, ray_op_t* op, ray_t* tbl, int64_t 
     uint32_t n_segs = (uint32_t)((nrows + RAY_MORSEL_ELEMS - 1) / RAY_MORSEL_ELEMS);
 
     /* 1. the first N distinct tuples, serially from the first selected row */
-    if (krr) {
+    if (defer_where) {
+        bool ok = false;
+        ray_t* e1 = agg_firstn_seen_where(g, defer_where, krr, key_cols, key_data, &set, nrows,
+                                          group_limit, kv, &ok);
+        if (e1) { res = e1; goto done; }
+        if (!ok) goto done;                   /* declined: the filter and the full run */
+    } else if (krr) {
         ray_t* e1 = agg_firstn_seen_staged(krr, &set, sel, nrows, n_segs, group_limit, kv);
         if (e1) { res = e1; goto done; }
         if (set.n < group_limit) goto done;   /* few groups or long runs: full run */
@@ -12685,6 +13089,16 @@ static ray_t* agg_first_n_run(ray_graph_t* g, ray_op_t* op, ray_t* tbl, int64_t 
         }
     }
 
+    if (defer_where) {
+        /* the rows of the N groups the where: keeps: tested at those rows
+         * alone (ascending, as pass 2 wrote them) */
+        int64_t kept = -1;
+        ray_t* fe = exec_filter_keep_rows(g, defer_where, idx, m, &kept);
+        if (fe) { res = fe; goto done; }
+        agg_firstn_where_note(m);
+        if (kept <= 0) goto done;
+        m = kept;
+    }
     compact = agg_build_compact(g, op, tbl, idx, m);
     if (!compact || RAY_IS_ERR(compact)) {
         res = compact ? compact : ray_error("oom", NULL); compact = NULL; goto done;
@@ -12865,6 +13279,16 @@ static ray_t* exec_group_v2_run_keys(ray_graph_t* g, ray_op_t* op, ray_t* tbl,
         ray_col_meta_t cm;
         if (ie && agg_col_meta(g, tbl, ie->sym, &cm) && agg_indexed_supported(ext->agg_ops[a], cm.type)) indexed = true;
     }
+    /* A deferred where: (#1695): the first-N route alone, testing it at the
+     * rows it reads; any decline goes back to the HEAD(GROUP) arm, which
+     * runs the filter and the group as before. */
+    if (g->firstn_where && !firstn_nested) {
+        ray_t* fr = indexed || efp || sel || group_limit <= 0 ? NULL
+            : agg_first_n_run(g, op, tbl, nrows, key_cols, ks, NULL, NULL, 0,
+                              group_limit, false, NULL, g->firstn_where);
+        if (!fr) g->firstn_declined = true;
+        return fr;
+    }
     if (indexed) {
         if (sel) {
             ray_t* idx = ray_rowsel_to_indices(sel);
@@ -12889,7 +13313,7 @@ static ray_t* exec_group_v2_run_keys(ray_graph_t* g, ray_op_t* op, ray_t* tbl,
     bool firstn_heavy = false;   /* the N groups hold a large share: see agg_first_n_run */
     if (group_limit > 0 && !efp) {
         ray_t* fr = agg_first_n_run(g, op, tbl, nrows, key_cols, ks, sel, sel_prefix, n_sel,
-                                    group_limit, false, &firstn_heavy);
+                                    group_limit, false, &firstn_heavy, NULL);
         if (fr) { return fr; }
     }
 
@@ -13169,7 +13593,7 @@ static ray_t* exec_group_v2_run_keys(ray_graph_t* g, ray_op_t* op, ray_t* tbl,
             switch (kc->type) {
                 case RAY_I64: case RAY_I32: case RAY_I16: case RAY_U8:
                 case RAY_BOOL: case RAY_DATE: case RAY_TIME:
-                case RAY_TIMESTAMP: case RAY_SYM: break;
+                case RAY_TIMESTAMP: case RAY_TIMESPAN: case RAY_SYM: break;
                 default: keys_intsym = false;
             }
             /* Signed null sentinels are distinct canonical radix keys. */
@@ -13201,7 +13625,7 @@ static ray_t* exec_group_v2_run_keys(ray_graph_t* g, ray_op_t* op, ray_t* tbl,
              * picked from it.  Without a dense plan both runs are radix and
              * the bounded one selects the N groups itself. */
             ray_t* fr = agg_first_n_run(g, op, tbl, nrows, key_cols, ks, sel, sel_prefix, n_sel,
-                                        group_limit, true, NULL);
+                                        group_limit, true, NULL, NULL);
             if (fr) { agg_vo_free(&vo); agg_dense_plan_free(&dp); return fr; }
         }
         if (keys_intsym) {
@@ -13262,10 +13686,10 @@ static ray_t* exec_group_v2_run_keys(ray_graph_t* g, ray_op_t* op, ray_t* tbl,
     agg_groups_t groups = {0};
     int grp_rc = dense ? agg_group_keys_dense(key_cols, nrows, &dp, &groups)
                        : agg_group_keys(key_cols, ext->n_keys, nrows, &groups);
-    if (grp_rc != 0) { agg_dense_plan_free(&dp); return ray_error("oom", NULL); }
+    if (grp_rc != 0) { agg_dense_plan_free(&dp); return agg_keys_error(grp_rc); }
 
     ray_t* result = ray_table_new(ext->n_keys + ext->n_aggs);
-    if (!result || RAY_IS_ERR(result)) { agg_dense_plan_free(&dp); agg_groups_free(&groups); return ray_error("oom", NULL); }
+    if (!result || RAY_IS_ERR(result)) { agg_dense_plan_free(&dp); agg_groups_free(&groups); return result ? result : ray_error("oom", NULL); }
 
     for (uint32_t k = 0; k < ext->n_keys; k++) {
         ray_t* kc = ray_group_gather(key_cols[k], groups.first_row, groups.ngroups);
@@ -13275,32 +13699,49 @@ static ray_t* exec_group_v2_run_keys(ray_graph_t* g, ray_op_t* op, ray_t* tbl,
     }
     agg_dense_plan_free(&dp);   /* key_cols/key_syms done — agg loop below reads neither */
 
+    ray_t* var_pre_hdr = NULL;
+    bool var_oom;
+    ray_t** var_pre = agg_var_shared_pre(ext, &var_pre_hdr, &var_oom);
+    if (var_oom) { agg_groups_free(&groups); ray_release(result); return ray_error("oom", NULL); }
     for (uint32_t a = 0; a < ext->n_aggs; a++) {
         ray_op_ext_t* ie = find_ext(g, ext->agg_ins[a]);
         int64_t kparam = (ext->agg_k ? ext->agg_k[a] : 0);
         ray_t* col;
-        if (ext->agg_ins2 && ext->agg_ins2[a] != RAY_OP_NONE) {       /* binary agg (pearson) */
+        ray_t* vsrc = var_pre && ie && agg_op_is_var(ext->agg_ops[a]) ? ray_table_col(tbl, ie->sym) : NULL;
+        int vr = vsrc && !RAY_IS_ERR(vsrc)
+            ? agg_var_shared_col(g, ext, a, vsrc, &groups, NULL, NULL, nrows, var_pre, &col) : 0;
+        if (vr < 0) {
+            agg_var_shared_free(ext, var_pre, var_pre_hdr);
+            agg_groups_free(&groups); ray_release(result);
+            return ray_error(agg_cancelled() ? "cancel" : "oom", NULL);
+        }
+        if (vr > 0) {
+        } else if (ext->agg_ins2 && ext->agg_ins2[a] != RAY_OP_NONE) {       /* binary agg (pearson) */
             ray_op_ext_t* ye = find_ext(g, ext->agg_ins2[a]);
             ray_t* x_col = ray_table_col(tbl, ie->sym);
-            if (x_col && RAY_IS_ERR(x_col)) { agg_groups_free(&groups); ray_release(result); return x_col; }
+            if (x_col && RAY_IS_ERR(x_col)) { agg_var_shared_free(ext, var_pre, var_pre_hdr); agg_groups_free(&groups); ray_release(result); return x_col; }
             ray_t* y_col = ray_table_col(tbl, ye->sym);
-            if (y_col && RAY_IS_ERR(y_col)) { agg_groups_free(&groups); ray_release(result); return y_col; }
-            const agg_vtable_t* vt = agg_resolve(ext->agg_ops[a], x_col->type);
+            if (y_col && RAY_IS_ERR(y_col)) { agg_var_shared_free(ext, var_pre, var_pre_hdr); agg_groups_free(&groups); ray_release(result); return y_col; }
+            const agg_vtable_t* vt = agg_vt(g, ext->agg_ops[a], x_col->type);
             col = agg_run_one_bin(vt, x_col, y_col, groups.gids, nrows, groups.ngroups, kparam);
         } else {
             ray_t* val_col = (ext->agg_ops[a] != OP_COUNT && ie) ? ray_table_col(tbl, ie->sym) : NULL;
-            if (val_col && RAY_IS_ERR(val_col)) { agg_groups_free(&groups); ray_release(result); return val_col; }
+            if (val_col && RAY_IS_ERR(val_col)) { agg_var_shared_free(ext, var_pre, var_pre_hdr); agg_groups_free(&groups); ray_release(result); return val_col; }
             int8_t in_type = val_col ? val_col->type : RAY_I64;
-            const agg_vtable_t* vt = agg_resolve(ext->agg_ops[a], in_type);
+            const agg_vtable_t* vt = agg_vt(g, ext->agg_ops[a], in_type);
             col = agg_run_one(vt, val_col, groups.gids, nrows, groups.ngroups, kparam);
         }
-        if (!col || RAY_IS_ERR(col)) { agg_groups_free(&groups); ray_release(result); return col ? col : ray_error("oom", NULL); }
+        if (!col || RAY_IS_ERR(col)) {
+            agg_var_shared_free(ext, var_pre, var_pre_hdr);
+            agg_groups_free(&groups); ray_release(result); return col ? col : ray_error("oom", NULL);
+        }
         /* A COUNT reads no input column, so its input node need not be a
          * scan (`(count (* price 2))`) and has no ext to name it by. */
         int64_t agg_name = agg_result_col_name(ie ? ie->sym : 0, ext->agg_ops[a]);
         result = ray_table_add_col(result, agg_name, col);
         ray_release(col);
     }
+    agg_var_shared_free(ext, var_pre, var_pre_hdr);
     agg_groups_free(&groups);
     return result;
     #undef AGG_RUN_COMPACT_FALLBACK
@@ -13378,7 +13819,7 @@ static ray_t* agg_build_compact(ray_graph_t* g, ray_op_t* op, ray_t* tbl,
         }
         ray_t* src = ray_table_col(tbl, want[i]);
         if (src && RAY_IS_ERR(src)) { ray_release(compact); scratch_free(want_hdr); return src; }
-        if (!src) { ray_release(compact); scratch_free(want_hdr); return ray_error("nyi", NULL); }
+        if (!src) { ray_release(compact); scratch_free(want_hdr); return ray_error("nyi", "group: a column the aggregate reads is not in the table"); }
         assert(!RAY_IS_PARTED(src->type));
         gcol = gather_by_idx(src, idx, n_sel);   /* fresh, no alias */
         if (!gcol || RAY_IS_ERR(gcol)) {
@@ -13412,8 +13853,33 @@ static ray_t* agg_build_compact(ray_graph_t* g, ray_op_t* op, ray_t* tbl,
  * with sel=NULL).  Representative (first_row) indices stay in ORIGINAL-row space
  * throughout so result key columns gather correctly (SYM domains preserved); the
  * output order is unspecified per the v2 contract. */
+static ray_t* exec_group_v2_once(ray_graph_t* g, ray_op_t* op, ray_t* tbl,
+                                 int64_t group_limit);
+
+/* A 64-bit integer variance whose difference may have wrapped
+ * (ray_var_wrap_suspects, agg_stream.c, #1670) runs again with every row's
+ * difference overflow-checked: values more than INT64_MAX apart, so the
+ * plain path's cost stays where it was.  The checked mode is the graph's
+ * (g->var_checked, read by agg_vt where this execution resolves its
+ * vtables), so concurrent executions never share it.  The suspect count is
+ * process-wide: a concurrent query's suspect only repeats this run, never
+ * changing an answer. */
 ray_t* exec_group_v2(ray_graph_t* g, ray_op_t* op, ray_t* tbl,
                      int64_t group_limit) {
+    uint64_t s0 = atomic_load_explicit(&ray_var_wrap_suspects, memory_order_relaxed);
+    ray_t* r = exec_group_v2_once(g, op, tbl, group_limit);
+    if (RAY_LIKELY(atomic_load_explicit(&ray_var_wrap_suspects, memory_order_relaxed) == s0) ||
+        !r || RAY_IS_ERR(r) || !g || g->var_checked)
+        return r;
+    ray_release(r);
+    g->var_checked = true;   /* this execution only: agg_vt */
+    r = exec_group_v2_once(g, op, tbl, group_limit);
+    g->var_checked = false;
+    return r;
+}
+
+static ray_t* exec_group_v2_once(ray_graph_t* g, ray_op_t* op, ray_t* tbl,
+                                 int64_t group_limit) {
     if (agg_cancelled()) return ray_error("cancel", NULL);
     /* The top-N emit filter (`desc: AGG take: N`) is read once here and
      * handed to every strategy: radix and the dense finishes select the kept
@@ -13422,7 +13888,7 @@ ray_t* exec_group_v2(ray_graph_t* g, ray_op_t* op, ray_t* tbl,
     const ray_group_emit_filter_t* efp = ef.enabled ? &ef : NULL;
     /* exec_group_v2_run reads g's op extensions unconditionally; a NULL
      * graph is an error here, not a request for an unfiltered run. */
-    if (!g) return ray_error("nyi", NULL);
+    if (!g) return ray_error("nyi", "group: no plan to run");
     if (!g->selection)
         return exec_group_v2_run(g, op, tbl, ray_table_nrows(tbl), NULL, NULL, 0,
                                  group_limit, efp);
@@ -13472,7 +13938,7 @@ ray_t* agg_run_one(const agg_vtable_t* vt, ray_t* val_col,
         if (vt->destroy)
             for (int64_t gi = 0; gi < ngroups; gi++)
                 vt->destroy(states + (size_t)gi * vt->state_size);
-        ray_free_raw(states); return ray_error("oom", NULL);
+        ray_free_raw(states); return out ? out : ray_error("oom", NULL);
     }
     out->len = ngroups;
     for (int64_t gi = 0; gi < ngroups; gi++) {
@@ -13513,7 +13979,7 @@ ray_t* agg_run_one_bin(const agg_vtable_t* vt, ray_t* x_col, ray_t* y_col,
         if (vt->destroy)
             for (int64_t gi = 0; gi < ngroups; gi++)
                 vt->destroy(states + (size_t)gi * vt->state_size);
-        ray_free_raw(states); return ray_error("oom", NULL);
+        ray_free_raw(states); return out ? out : ray_error("oom", NULL);
     }
     out->len = ngroups;
     for (int64_t gi = 0; gi < ngroups; gi++) {
@@ -13796,6 +14262,9 @@ static void agg_key_directory_insert(void* raw, uint32_t wid, int64_t start, int
                     atomic_fetch_or_explicit(&c->inexact, RAY_KEY_FLOAT, memory_order_relaxed); \
                     break; \
                 } \
+                hash ^= hash >> 33; hash *= UINT64_C(0xff51afd7ed558ccd); \
+                hash ^= hash >> 33; hash *= UINT64_C(0xc4ceb9fe1a85ec53); \
+                hash ^= hash >> 33; \
                 slot = hash & (c->capacity - 1); \
             } \
             for (;;) { \
@@ -13902,7 +14371,7 @@ retry_insert:
     ray_profile_tick("directory: initialized");
     ray_pool_dispatch(pool, agg_key_directory_insert, &c, rows);
     ray_profile_tick("directory: inserted keys");
-    if (agg_cancelled()) goto done;
+    if (agg_cancelled()) { rc = AGG_KEYS_CANCELLED; goto done; }
     uint8_t inexact = atomic_load(&c.inexact);
     if (c.hash_mode == RAY_KEY_EXACT_INT && (inexact & RAY_KEY_FLOAT)) {
         /* The joined speculative pass may have skipped rows. Discard its
@@ -13918,7 +14387,7 @@ retry_insert:
     }
     ray_pool_dispatch_n(pool, agg_key_directory_count, &c, tasks);
     ray_profile_tick("directory: counted groups");
-    if (agg_cancelled()) goto done;
+    if (agg_cancelled()) { rc = AGG_KEYS_CANCELLED; goto done; }
     for (uint32_t t = 0; t < tasks; t++) c.offsets[t + 1] += c.offsets[t];
     out->ngroups = c.offsets[tasks];
     /* Representatives need one entry per group, not per input row. Delay
@@ -13929,7 +14398,7 @@ retry_insert:
     ray_profile_tick("directory: compacted groups");
     ray_pool_dispatch(pool, agg_key_directory_remap, &c, rows);
     ray_profile_tick("directory: remapped rows");
-    if (!agg_cancelled()) rc = 0;
+    rc = agg_cancelled() ? AGG_KEYS_CANCELLED : 0;
 done:
     ray_free_raw(c.data); ray_free_raw(c.first); ray_free_raw(c.unique); ray_free_raw(c.offsets);
     if (rc) agg_groups_free(out);
@@ -14005,6 +14474,9 @@ rescan:
             goto rescan;
         }
         if (RAY_UNLIKELY(spanned && !spans)) goto rescan;
+        h ^= h >> 33; h *= 0xff51afd7ed558ccdULL;
+        h ^= h >> 33; h *= 0xc4ceb9fe1a85ec53ULL;
+        h ^= h >> 33;
         uint64_t slot = h & mask;
         for (;;) {
             int32_t gptr = ht_gid[slot];
@@ -14093,8 +14565,8 @@ ray_t* agg_select_distinct(ray_t* tbl, ray_t** key_cols, const int64_t* key_syms
                            uint32_t nk, int64_t nrows,
                            const int64_t* keep_syms, int keep_n) {
     agg_groups_t groups = {0};
-    if (agg_group_keys(key_cols, nk, nrows, &groups) != 0)
-        return ray_error("oom", NULL);
+    int grp_rc = agg_group_keys(key_cols, nk, nrows, &groups);
+    if (grp_rc != 0) return agg_keys_error(grp_rc);
     int64_t ncol = ray_table_ncols(tbl);
     ray_t* result = ray_table_new(ncol);
     if (!result || RAY_IS_ERR(result)) {

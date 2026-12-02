@@ -22,6 +22,8 @@
  */
 
 #include "core/pool.h"
+extern _Atomic(uint64_t) g_pool_windows;
+extern _Atomic(int32_t) g_pool_windows_armed;
 #include "core/platform.h"   /* RAY_CPU_RELAX */
 #include "core/qstats.h"     /* per-worker query-stats slab */
 #include "mem/cow.h"
@@ -30,6 +32,7 @@
 #ifdef DEBUG
 #include "rayforce.h"       /* ray_request_interrupt: the cancel-at test hook */
 #endif
+#include "ops/ops.h"        /* ray_cancel_dispatch, ray_pool_on_worker */
 #include <string.h>
 #include <stdlib.h>
 #include <stdio.h>
@@ -67,6 +70,9 @@ ray_qstats_t g_qstats;
 
 /* Task granularity: RAY_DISPATCH_MORSELS * RAY_MORSEL_ELEMS elements per task */
 #define TASK_GRAIN  ((int64_t)RAY_DISPATCH_MORSELS * RAY_MORSEL_ELEMS)
+/* Workers that keep a slot per morsel (the if split's counts) rely on task
+ * ranges starting on morsel boundaries. */
+_Static_assert(TASK_GRAIN % RAY_MORSEL_ELEMS == 0, "TASK_GRAIN is a whole number of morsels");
 
 /* Maximum ring capacity (power of 2) — mirrors RAY_POOL_MAX_TASKS in pool.h */
 #define MAX_RING_CAP  RAY_POOL_MAX_TASKS
@@ -154,7 +160,13 @@ static inline void pool_exec(ray_pool_t* pool, uint32_t worker_id, uint32_t tick
     }
     ray_pool_task_t* t = &pool->tasks[ticket & (pool->task_cap - 1)];
     int64_t _qs_t0; uint32_t _qs_m = ray_qstats_task_begin(&_qs_t0);
+#ifdef DEBUG
+    ray_test_in_pool_task++;
+#endif
     t->fn(t->ctx, worker_id, t->start, t->end);
+#ifdef DEBUG
+    ray_test_in_pool_task--;
+#endif
     ray_qstats_task_end(_qs_m, worker_id, t->end - t->start, _qs_t0);
     atomic_fetch_sub_explicit(&pool->pending, 1, memory_order_acq_rel);
 }
@@ -484,8 +496,24 @@ static void pool_trace_dump(const ray_pool_t* pool) {
     }
 }
 
+/* Set on the pool's worker threads: a request's cancel reaches the workers
+ * running its dispatch (src/lang/eval.c). */
+static RAY_TLS bool t_pool_worker = false;
+bool ray_pool_on_worker(void) { return t_pool_worker; }
+
+/* Windows that woke at least one worker, counted only while a pmap probe
+ * is timing its first calls (armed, #1248): pmap asks whether those calls
+ * used the pool themselves.  Other dispatches pay a plain load. */
+_Atomic(uint64_t) g_pool_windows;
+_Atomic(int32_t) g_pool_windows_armed;
+uint64_t ray_pool_windows(void) { return atomic_load_explicit(&g_pool_windows, memory_order_relaxed); }
+void ray_pool_windows_arm(bool on) {
+    atomic_fetch_add_explicit(&g_pool_windows_armed, on ? 1 : -1, memory_order_relaxed);
+}
+
 static void worker_loop(void* arg) {
     worker_ctx_t wctx = *(worker_ctx_t*)arg;
+    t_pool_worker = true;
     ray_sys_free(arg);
 
     ray_pool_t* pool = wctx.pool;
@@ -865,6 +893,9 @@ static void pool_run_window(ray_pool_t* pool, uint64_t base, uint32_t n_tasks, b
      * only).  A worker holding a surplus token from an earlier window may
      * claim a ticket the moment it is published, so the flag goes first. */
     atomic_store_explicit(&ray_parallel_flag, 1, memory_order_release);
+    /* The dispatch is the calling thread's: a cancel addressed to it stops
+     * the workers, one addressed elsewhere does not (#1623). */
+    ray_cancel_dispatch(true);
     /* Main thread enters atomic refcount mode during parallel dispatch */
     ray_rc_sync = true;
 
@@ -890,6 +921,8 @@ static void pool_run_window(ray_pool_t* pool, uint64_t base, uint32_t n_tasks, b
      * signal count, so an unsignalled worker simply stays asleep. */
     uint32_t wake = n_tasks > 0 ? n_tasks - 1 : 0;
     if (wake > pool->n_workers) wake = pool->n_workers;
+    if (RAY_UNLIKELY(atomic_load_explicit(&g_pool_windows_armed, memory_order_relaxed)) && wake)
+        atomic_fetch_add_explicit(&g_pool_windows, 1, memory_order_relaxed);
     for (uint32_t i = 0; i < wake; i++) {
         ray_sem_signal(&pool->work_ready);
     }
@@ -917,6 +950,7 @@ static void pool_run_window(ray_pool_t* pool, uint64_t base, uint32_t n_tasks, b
 
     /* All tasks done, workers heading to sem_wait (no GC in loop).
      * Safe for main to modify worker heaps between dispatches. */
+    ray_cancel_dispatch(false);
     atomic_store_explicit(&ray_parallel_flag, 0, memory_order_release);
 
     /* Memory fence ensures all worker RC operations are visible before
@@ -968,9 +1002,26 @@ static void dispatch_round(ray_pool_t* pool, ray_pool_fn fn, void* ctx,
  * TASK_GRAIN for ray_pool_dispatch): callers index per-task state by
  * start / grain (fused WHERE rowsel builders, per-task histograms) and rely
  * on grain-aligned starts. */
+/* A dispatch made while another is in flight: from a task, on a worker
+ * or on the dispatching thread (a lambda pmap runs calls a builtin that
+ * dispatches, #1248).  The ring has one producer, so such a dispatch runs
+ * its tasks here, in order, as worker 0 of its own; callers that pick a
+ * parallel algorithm ask ray_pool_par_dispatch_ok first and never get
+ * here. */
+static inline bool pool_nested(void) {
+    return atomic_load_explicit(&ray_parallel_flag, memory_order_acquire) != 0;
+}
+
 static void pool_dispatch_at(ray_pool_t* pool, ray_pool_fn fn, void* ctx,
                              int64_t total_elems, int64_t grain) {
     if (total_elems <= 0) return;
+    if (RAY_UNLIKELY(pool_nested())) {
+        for (int64_t s0 = 0; s0 < total_elems; s0 += grain) {
+            if (atomic_load_explicit(&pool->cancelled, memory_order_relaxed)) return;
+            fn(ctx, 0, s0, total_elems - s0 < grain ? total_elems : s0 + grain);
+        }
+        return;
+    }
     pool_test_cancel_tick(pool);
 
     /* Calculate number of tasks.
@@ -1052,6 +1103,13 @@ static void dispatch_n_round(ray_pool_t* pool, ray_pool_fn fn, void* ctx,
 void ray_pool_dispatch_n(ray_pool_t* pool, ray_pool_fn fn, void* ctx,
                          uint32_t n_tasks) {
     if (n_tasks == 0) return;
+    if (RAY_UNLIKELY(pool_nested())) {   /* see pool_dispatch_at */
+        for (uint32_t i = 0; i < n_tasks; i++) {
+            if (atomic_load_explicit(&pool->cancelled, memory_order_relaxed)) return;
+            fn(ctx, 0, i, i + 1);
+        }
+        return;
+    }
     pool_test_cancel_tick(pool);
 
     pool_ring_grow(pool, (int64_t)n_tasks);

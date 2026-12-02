@@ -1,0 +1,76 @@
+;; @requires: posix  (fixtures/checks run through a POSIX shell via .sys.exec)
+;; An error that comes back from a server carries the server's frames
+;; (#1789): `try` hands them to the handler as `remote`, next to `trace`
+;; (the client's own frames), and the REPL prints them under the error
+;; line.  An unrestricted server sends the file names as given; a
+;; restricted one (-U) only the frames in the request's own text, and one
+;; {hidden: n} for its own code.  File names are matched by their end:
+;; the temporary directory differs between hosts.
+(.sys.exec "rm -rf /tmp/rftest_etrace; mkdir -p /tmp/rftest_etrace; true") -- 0
+(write "/tmp/rftest_etrace/srv.rfl" "(set inner (fn [x] (column x 'a)))\n(set outer (fn [x] (+ 1 (count (inner x)))))\n")
+(.sys.exec "test/serve.sh /tmp/rftest_etrace/a /tmp/rftest_etrace/srv.rfl") -- 0
+(.sys.exec "test/serve.sh --listen /tmp/rftest_etrace/r /tmp/rftest_etrace/srv.rfl -U pw") -- 0
+;; A server file whose whole text is the request below, byte for byte.
+(set same "(if (== 0 (try (do g 1) 0)) (set g (fn [y] (+ y 'a))) (g 1))")
+(write "/tmp/rftest_etrace/same.rfl" same)
+(.sys.exec "test/serve.sh --listen /tmp/rftest_etrace/q /tmp/rftest_etrace/same.rfl -U pw") -- 0
+;; A server script under a file name holding an escape sequence.
+(.sys.exec "f=$(printf '/tmp/rftest_etrace/e\\033[31mx.rfl'); cp /tmp/rftest_etrace/srv.rfl \"$f\" && test/serve.sh /tmp/rftest_etrace/e \"$f\"") -- 0
+(set ha (.ipc.open (concat "127.0.0.1:" (trim (read "/tmp/rftest_etrace/a/port")))))
+(set hr (.ipc.open (concat "127.0.0.1:" (concat (trim (read "/tmp/rftest_etrace/r/port")) ":u:pw"))))
+(set hq (.ipc.open (concat "127.0.0.1:" (concat (trim (read "/tmp/rftest_etrace/q/port")) ":u:pw"))))
+
+;; Unrestricted: the server's functions, then the request's own call.
+(set e (try (.ipc.send ha "(outer 5)") (fn [e] e)))
+(key e) -- [code msg remote]
+(at e 'code) -- 'name
+(count (at e 'remote)) -- 3
+(like (at (at (at e 'remote) 0) 'file) "*srv.rfl") -- true
+(at (at (at e 'remote) 0) 'line) -- 1
+(at (at (at e 'remote) 0) 'col) -- 20
+(at (at (at e 'remote) 1) 'line) -- 2
+(at (at e 'remote) 2) -- (dict [file line col] (list "repl" 1 1))
+;; Sent from inside a function: the client's frames too.
+(set f (fn [] (.ipc.send ha "(outer 5)")))
+(key (try (f) (fn [e] e))) -- [code msg trace remote]
+;; An error outside any function on the server: no frames.
+(key (try (.ipc.send ha "(+ 1 'a)") (fn [e] e))) -- [code msg]
+;; A raise on the server comes back as a domain error with the raised
+;; value as its message, as before; raised inside a function, its frames.
+(try (.ipc.send ha "(raise 5)") (fn [e] e)) -- (dict [code msg] (list 'domain "5"))
+(count (at (try (.ipc.send ha "((fn [] (raise 5)))") (fn [e] e)) 'remote)) -- 2
+
+;; Restricted: nothing of the server's file, one marker in its place.
+(set e (try (.ipc.send hr "(+ 1 (outer 5))") (fn [e] e)))
+(at e 'remote) -- (list (dict [hidden] (list 2)) (dict [file line col] (list "repl" 1 6)))
+(at (try (.ipc.send hr "((fn [y] (+ y 'a)) 1)") (fn [e] e)) 'remote) -- (list (dict [file line col] (list "repl" 1 10)) (dict [file line col] (list "repl" 1 1)))
+
+;; Which frames are the request's own is decided by identity, not by text:
+;; the server file's text equals the request, and its frame stays hidden.
+(at (try (.ipc.send hq same) (fn [e] e)) 'remote) -- (list (dict [hidden] (list 1)) (dict [file line col] (list "repl" 1 55)))
+(at (try (.ipc.send hq (concat same " ")) (fn [e] e)) 'remote) -- (list (dict [hidden] (list 1)) (dict [file line col] (list "repl" 1 55)))
+
+;; The REPL prints the server's chain under the error line.
+(write "/tmp/rftest_etrace/cli.rfl" (concat "(set h (.ipc.open \"127.0.0.1:" (concat (trim (read "/tmp/rftest_etrace/a/port")) "\"))\n(.ipc.send h \"(outer 5)\")\n")))
+(.sys.exec "./rayforce -f /tmp/rftest_etrace/cli.rfl > /tmp/rftest_etrace/out 2>&1; true") -- 0
+(.sys.exec "[ $(grep -c '^  on server: ' /tmp/rftest_etrace/out) -eq 3 ]") -- 0
+(.sys.exec "grep -q '^  on server: .*srv.rfl:1:20$' /tmp/rftest_etrace/out") -- 0
+
+
+;; A file name with control bytes, from an unrestricted server: the REPL
+;; line and a printed dict show them escaped (\033), so no byte of an
+;; escape sequence reaches the terminal.
+(write "/tmp/rftest_etrace/cle.rfl" (concat "(set h (.ipc.open \"127.0.0.1:" (concat (trim (read "/tmp/rftest_etrace/e/port")) "\"))\n(println (try (.ipc.send h \"(outer 5)\") (fn [e] (at e 'remote))))\n(.ipc.send h \"(outer 5)\")\n")))
+(.sys.exec "./rayforce -f /tmp/rftest_etrace/cle.rfl > /tmp/rftest_etrace/oute 2>&1; true") -- 0
+(.sys.exec "grep -F -q '  on server: /tmp/rftest_etrace/e\\033[31mx.rfl:1:20' /tmp/rftest_etrace/oute") -- 0
+(.sys.exec "grep -F -q 'e\\033[31mx.rfl' /tmp/rftest_etrace/oute && [ $(grep -c 'e.033' /tmp/rftest_etrace/oute) -eq 3 ]") -- 0
+(.sys.exec "[ $(tr -d '\\033' < /tmp/rftest_etrace/oute | wc -c) -eq $(wc -c < /tmp/rftest_etrace/oute) ]") -- 0
+
+(.ipc.close ha)
+(.ipc.close hr)
+(.ipc.close hq)
+(.sys.exec "test/serve.sh --stop /tmp/rftest_etrace/a") -- 0
+(.sys.exec "test/serve.sh --stop /tmp/rftest_etrace/r") -- 0
+(.sys.exec "test/serve.sh --stop /tmp/rftest_etrace/q") -- 0
+(.sys.exec "test/serve.sh --stop /tmp/rftest_etrace/e") -- 0
+(.sys.exec "rm -rf /tmp/rftest_etrace") -- 0

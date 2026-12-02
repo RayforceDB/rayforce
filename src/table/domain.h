@@ -130,6 +130,15 @@ ray_sym_domain_t* ray_sym_domain_new(void);
 void ray_sym_domain_retain(ray_sym_domain_t* dom);
 void ray_sym_domain_release(ray_sym_domain_t* dom);
 
+/* A private domain holding TEXT: the strings of a STR column a query keeps
+ * as symbol positions while it groups and sorts (a few bytes a row instead
+ * of a 16-byte descriptor), to be given back as a STR column when the query
+ * answers (ray_select_impl: sym_text_columns_to_str).  Set on the domain a
+ * derived key or projection interned its STR results into; never on a
+ * FILE or the runtime domain. */
+void ray_sym_domain_set_text(ray_sym_domain_t* dom);
+bool ray_sym_domain_is_text(const ray_sym_domain_t* dom);
+
 /* Borrowed string atom for position `pos` (NULL if out of range).
  * RUNTIME: delegates to ray_sym_str.  FILE: lazily materialized atom
  * owned by the domain (arena-backed, RAY_ATTR_ARENA) — valid for the
@@ -264,9 +273,16 @@ bool ray_sym_domain_ix_info(ray_sym_domain_t* dom, ray_sym_domain_ix_info_t* out
  * entry k * RAY_SYM_INDEX_STRIDE, n = ceil(count / RAY_SYM_INDEX_STRIDE),
  * lens[i] the length of entry i's string (65535: 65535 or longer), the first
  * `count` records ending at byte `end`; best effort, and a no-op for a small
- * file.  Remove: before a new file is made under the name. */
+ * file.  `bh`: the n blocks' content hashes (ray_sym_domain_block_hash of
+ * each block's record bytes), for the hash sidecar, from a writer that took
+ * them as it wrote the records; NULL: the image is read once for them.
+ * Remove: before a new file is made under the name. */
 void ray_sym_domain_index_save(const char* path, const uint64_t* ckpt, int64_t n,
-                               const uint16_t* lens, int64_t count, uint64_t end);
+                               const uint16_t* lens, int64_t count, uint64_t end,
+                               const uint64_t* bh);
+/* The content hash of one index block: of the bytes of its records
+ * (length prefixes included), as they are in the file. */
+uint64_t ray_sym_domain_block_hash(const uint8_t* p, uint64_t len);
 void ray_sym_domain_index_remove(const char* path);
 
 /* Position of `str` in the domain, or -1 if absent.
@@ -351,9 +367,25 @@ enum {
     RAY_SYM_DOMAIN_EV_HEADER    = 5    /* a symfile's header count was just read, before it is mapped */
 };
 void ray_sym_domain_test_hook(void (*fn)(int event, const char* path));
+/* Test hook: domains detached from the cache because their file was
+ * replaced at its path (#1497) and not yet freed. */
+int64_t ray_sym_domain_test_replaced_live(void);
+/* Test hook: images whose block hashes were computed from their records
+ * for want of a sidecar (`<symfile>.ixh`) that is theirs (#1730). */
+int64_t ray_sym_domain_test_ixh_hashed(void);
+/* Test hook: bytes written to hash sidecars so far (whole writes and appends). */
+int64_t ray_sym_domain_test_ixh_written(void);
 /* The same with hashes[i] = ray_hash_bytes of strs[i], all 64 bits: the
  * import dictionary keys on them (the 32-bit entry point hashes its strings
  * again for it); the other domains take their low 32 bits. */
+/* The positions of the strings the domain holds, -1 for the others (or
+ * for any it could not tell), adding none: an import dictionary's or a
+ * file domain's lock-free lookups, safe from several threads at once and
+ * beside an intern.  False when nothing was looked up (no index yet,
+ * another kind of domain). */
+bool ray_sym_domain_find_batch64(ray_sym_domain_t* dom, int64_t n,
+                                 const char* const* strs, const size_t* lens,
+                                 const uint64_t* hashes, int64_t* out_pos);
 bool ray_sym_domain_intern_batch64(ray_sym_domain_t* dom, int64_t n,
                                    const char* const* strs, const size_t* lens,
                                    const uint64_t* hashes, int64_t* out_pos);

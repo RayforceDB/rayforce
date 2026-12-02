@@ -372,8 +372,11 @@ ray_t* ray_temporal_extract(ray_t* input, int field) {
 
     /* Vector input. */
     int8_t t = input->type;
-    if (t != RAY_DATE && t != RAY_TIME && t != RAY_TIMESTAMP)
+    if (t != RAY_DATE && t != RAY_TIME && t != RAY_TIMESTAMP) {
+        ray_t* el_ = ray_empty_list_as(input, RAY_DATE);   /* (list): as the empty DATE vector (#1790) */
+        if (el_) { ray_t* r_ = ray_temporal_extract(el_, field); ray_release(el_); return r_; }
         return ray_error("type", "extract: expected date/time/timestamp, got %s", ray_type_name(t));
+    }
 
     int64_t len = input->len;
     ray_t* result = ray_vec_new(RAY_I64, len);
@@ -739,12 +742,16 @@ static void xtr_extract_fn(void* ctx, uint32_t worker_id, int64_t start, int64_t
     xtr_extract_range((xtr_par_ctx_t*)ctx, start, end);
 }
 
+static _Atomic(uint64_t) g_dag_extracts;
+uint64_t ray_temporal_test_dag_extracts(void) { return atomic_load_explicit(&g_dag_extracts, memory_order_relaxed); }
+
 ray_t* exec_extract(ray_graph_t* g, ray_op_t* op) {
+    atomic_fetch_add_explicit(&g_dag_extracts, 1, memory_order_relaxed);
     ray_t* input = exec_node(g, op_child(g, op, 0));
     if (!input || RAY_IS_ERR(input)) return input;
 
     ray_op_ext_t* ext = find_ext(g, op->id);
-    if (!ext) { ray_release(input); return ray_error("nyi", NULL); }
+    if (!ext) { ray_release(input); return ray_error("nyi", "extract: the plan node has no extension"); }
 
     int64_t field = ext->sym;
     if (field == RAY_EXTRACT_DATE || field == RAY_EXTRACT_TIME) {
@@ -755,7 +762,11 @@ ray_t* exec_extract(ray_graph_t* g, ray_op_t* op) {
     /* A literal (`(year 2020.01.01)`) arrives as an atom, whose len field
      * aliases its value: the date became a vector of 7305 rows.  The atom
      * path of the builtin answers it as one value. */
-    if (input->type < 0) {
+    /* The kernel reads DATE/TIME as 32-bit and anything else as TIMESTAMP
+     * nanoseconds; another column type takes the builtin's own answer
+     * (its type error), not a misread payload. */
+    if (input->type < 0 || (input->type != RAY_DATE && input->type != RAY_TIME &&
+                            input->type != RAY_TIMESTAMP)) {
         ray_t* r = ray_temporal_extract(input, (int)field);
         ray_release(input);
         return r;
@@ -805,7 +816,7 @@ ray_t* exec_date_trunc(ray_graph_t* g, ray_op_t* op) {
     if (!input || RAY_IS_ERR(input)) return input;
 
     ray_op_ext_t* ext = find_ext(g, op->id);
-    if (!ext) { ray_release(input); return ray_error("nyi", NULL); }
+    if (!ext) { ray_release(input); return ray_error("nyi", "trunc: the plan node has no extension"); }
 
     ray_t* result = ray_temporal_truncate(input, (int)ext->sym);
     ray_release(input);
@@ -926,9 +937,10 @@ ray_t* ray_time_clock_fn(ray_t* arg) {
     return ray_time(ms);
 }
 
-/* (timestamp 'local) or (timestamp 'global) — returns current timestamp (ns since 2000.01.01) */
-ray_t* ray_timestamp_clock_fn(ray_t* arg) {
-    bool local = !is_global_arg(arg);
+/* The wall clock now as a TIMESTAMP (ns since 2000.01.01): UTC, or the
+ * local time of day read as a timestamp.  The one reader behind .time.utc
+ * and .time.local, which replace the removed `timestamp` builtin (#1859). */
+static ray_t* wall_clock_now(bool local) {
     int64_t now_ns = unix_now_ns();
     int64_t sub_ns = now_ns % 1000000000LL;
     if (!local)
@@ -936,7 +948,7 @@ ray_t* ray_timestamp_clock_fn(ray_t* arg) {
 
     time_t now = (time_t)(now_ns / 1000000000LL);
     struct tm* t = localtime(&now);
-    if (!t) return ray_error("domain", "timestamp: failed to get current time");
+    if (!t) return ray_error("domain", ".time.local: failed to get current time");
 
     /* Local wall clock as a timestamp: the broken-down local fields read
      * as UTC (timegm).  mktime converts them straight back to the same
@@ -963,9 +975,6 @@ ray_t* ray_timestamp_clock_fn(ray_t* arg) {
  * take, the earlier or the later, and that covers both cases
  * (ray_tz_instant).
  * ========================================================================== */
-
-/* What a kernel answers for each row. */
-enum { RTE_TZ_LOCAL, RTE_TZ_OFFSET, RTE_TZ_UTC_EARLIER, RTE_TZ_UTC_LATER };
 
 static const char* rte_tz_name(int mode) {
     return mode == RTE_TZ_LOCAL ? ".time.tz.local" : mode == RTE_TZ_OFFSET ? ".time.tz.offset" : ".time.tz.utc";
@@ -1159,10 +1168,11 @@ ray_t* ray_tz_utc_fn(ray_t** args, int64_t n) {
 ray_t* exec_tz_shift(ray_graph_t* g, ray_op_t* op) {
     ray_t* input = exec_node(g, op_child(g, op, 0));
     if (!input || RAY_IS_ERR(input)) return input;
-    int mode = (op->flags & OP_FLAG_TZ_OFFSET) ? RTE_TZ_OFFSET : RTE_TZ_LOCAL;
     ray_op_ext_t* ext = find_ext(g, op->id);
-    const ray_tz_t* z = ext && ext->sym >= 0 && ext->sym < ray_tzdata_count
-                            ? __atomic_load_n(&g_zone_tables[ext->sym], __ATOMIC_ACQUIRE) : NULL;
+    int64_t zone = ext ? ext->sym & 0xffffffff : -1;   /* the mode is above it (ray_tz_shift) */
+    int mode = ext ? (int)(ext->sym >> 32) : RTE_TZ_LOCAL;
+    const ray_tz_t* z = zone >= 0 && zone < ray_tzdata_count && mode >= RTE_TZ_LOCAL && mode <= RTE_TZ_UTC_LATER
+                            ? __atomic_load_n(&g_zone_tables[zone], __ATOMIC_ACQUIRE) : NULL;
     ray_t* result = rte_tz_type_err(input, mode);
     /* No table: the compiler loaded it, so the tables were reset since or the
      * node was built by hand; answer as the direct call would on a failed load. */
@@ -1175,4 +1185,19 @@ ray_t* ray_tz_version_fn(ray_t** args, int64_t n) {
     (void)args;
     if (n != 0) return ray_error("domain", ".time.tz.version takes no arguments");
     return ray_str(ray_tzdata_version, strlen(ray_tzdata_version));
+}
+
+/* (.time.utc) and (.time.local): the wall clock, in UTC and in local time.
+ * A TIMESTAMP carries no zone: .time.local compared with UTC data is off by
+ * the zone's offset. */
+ray_t* ray_time_utc_fn(ray_t** args, int64_t n) {
+    (void)args;
+    if (n != 0) return ray_error("domain", ".time.utc takes no arguments");
+    return wall_clock_now(false);
+}
+
+ray_t* ray_time_local_fn(ray_t** args, int64_t n) {
+    (void)args;
+    if (n != 0) return ray_error("domain", ".time.local takes no arguments");
+    return wall_clock_now(true);
 }

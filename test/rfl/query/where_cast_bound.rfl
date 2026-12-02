@@ -1,0 +1,213 @@
+;; A where: comparison whose bound is a cast of a literal compares with the
+;; atom the cast denotes (#1745), so it takes every route a literal written in
+;; its place takes (chunk skipping in compress/select_parted_cast_bound_skips_chunks).
+;; Its answer is the cast's as the evaluator computes it: each select below
+;; equals the comparison evaluated outside a select over the same rows (W),
+;; on a flat table and on a compressed parted copy, for casts that raise,
+;; round, saturate, wrap, give a null or lose precision, and every temporal
+;; pair.  An `in` set and a `within` range are left as written.
+(.sys.exec "rm -rf /tmp/rfl_where_castb")
+(set n 40)
+(set F (table [id ts d tm sp h i j f b] (list (til n) (+ 2026.01.06D00:00:00.000 (* 3600000000000 (- (til n) 20))) (+ 2026.01.06 (- (til n) 20)) (as 'TIME (* 3600000 (- (til n) 20))) (as 'TIMESPAN (* 3600000000000 (- (til n) 20))) (as 'I16 (* 1000 (- (til n) 20))) (as 'I32 (* 100000 (- (til n) 20))) (* 1000000000 (- (til n) 20)) (* 0.5 (- (til n) 20)) (as 'U8 (* 7 (til n))))))
+(.db.splayed.set "/tmp/rfl_where_castb/2026.01.05/t/" (take F 20) "/tmp/rfl_where_castb/.sym" {compress: true})
+(.db.splayed.set "/tmp/rfl_where_castb/2026.01.06/t/" (drop F 20) "/tmp/rfl_where_castb/.sym" {compress: true})
+(set P (.db.parted.get "/tmp/rfl_where_castb/" 't))
+;; the rows of the select, or its error's code
+(set ids (fn [t] (at t 'id)))
+(identical (try (ids (select {from: F where: (== ts (as 'TIMESTAMP 820972800000000000))})) (fn [e] (at e 'code))) (try (at (at F 'id) (where (== (at F 'ts) (as 'TIMESTAMP 820972800000000000)))) (fn [e] (at e 'code)))) -- true
+(identical (try (ids (select {from: P where: (== ts (as 'TIMESTAMP 820972800000000000))})) (fn [e] (at e 'code))) (try (at (at F 'id) (where (== (at F 'ts) (as 'TIMESTAMP 820972800000000000)))) (fn [e] (at e 'code)))) -- true
+(identical (try (ids (select {from: F where: (!= ts (as 'TIMESTAMP 820972800000000000))})) (fn [e] (at e 'code))) (try (at (at F 'id) (where (!= (at F 'ts) (as 'TIMESTAMP 820972800000000000)))) (fn [e] (at e 'code)))) -- true
+(identical (try (ids (select {from: P where: (!= ts (as 'TIMESTAMP 820972800000000000))})) (fn [e] (at e 'code))) (try (at (at F 'id) (where (!= (at F 'ts) (as 'TIMESTAMP 820972800000000000)))) (fn [e] (at e 'code)))) -- true
+(identical (try (ids (select {from: F where: (< ts (as 'TIMESTAMP 820972800000000000))})) (fn [e] (at e 'code))) (try (at (at F 'id) (where (< (at F 'ts) (as 'TIMESTAMP 820972800000000000)))) (fn [e] (at e 'code)))) -- true
+(identical (try (ids (select {from: P where: (< ts (as 'TIMESTAMP 820972800000000000))})) (fn [e] (at e 'code))) (try (at (at F 'id) (where (< (at F 'ts) (as 'TIMESTAMP 820972800000000000)))) (fn [e] (at e 'code)))) -- true
+(identical (try (ids (select {from: F where: (<= ts (as 'TIMESTAMP 820972800000000000))})) (fn [e] (at e 'code))) (try (at (at F 'id) (where (<= (at F 'ts) (as 'TIMESTAMP 820972800000000000)))) (fn [e] (at e 'code)))) -- true
+(identical (try (ids (select {from: P where: (<= ts (as 'TIMESTAMP 820972800000000000))})) (fn [e] (at e 'code))) (try (at (at F 'id) (where (<= (at F 'ts) (as 'TIMESTAMP 820972800000000000)))) (fn [e] (at e 'code)))) -- true
+(identical (try (ids (select {from: F where: (> ts (as 'TIMESTAMP 820972800000000000))})) (fn [e] (at e 'code))) (try (at (at F 'id) (where (> (at F 'ts) (as 'TIMESTAMP 820972800000000000)))) (fn [e] (at e 'code)))) -- true
+(identical (try (ids (select {from: P where: (> ts (as 'TIMESTAMP 820972800000000000))})) (fn [e] (at e 'code))) (try (at (at F 'id) (where (> (at F 'ts) (as 'TIMESTAMP 820972800000000000)))) (fn [e] (at e 'code)))) -- true
+(identical (try (ids (select {from: F where: (>= ts (as 'TIMESTAMP 820972800000000000))})) (fn [e] (at e 'code))) (try (at (at F 'id) (where (>= (at F 'ts) (as 'TIMESTAMP 820972800000000000)))) (fn [e] (at e 'code)))) -- true
+(identical (try (ids (select {from: P where: (>= ts (as 'TIMESTAMP 820972800000000000))})) (fn [e] (at e 'code))) (try (at (at F 'id) (where (>= (at F 'ts) (as 'TIMESTAMP 820972800000000000)))) (fn [e] (at e 'code)))) -- true
+(identical (try (ids (select {from: F where: (< ts (as (quote TIMESTAMP) 2026.01.06))})) (fn [e] (at e 'code))) (try (at (at F 'id) (where (< (at F 'ts) (as (quote TIMESTAMP) 2026.01.06)))) (fn [e] (at e 'code)))) -- true
+(identical (try (ids (select {from: P where: (< ts (as (quote TIMESTAMP) 2026.01.06))})) (fn [e] (at e 'code))) (try (at (at F 'id) (where (< (at F 'ts) (as (quote TIMESTAMP) 2026.01.06)))) (fn [e] (at e 'code)))) -- true
+(identical (try (ids (select {from: F where: (>= ts (as (quote TIMESTAMP) 2026.01.06))})) (fn [e] (at e 'code))) (try (at (at F 'id) (where (>= (at F 'ts) (as (quote TIMESTAMP) 2026.01.06)))) (fn [e] (at e 'code)))) -- true
+(identical (try (ids (select {from: P where: (>= ts (as (quote TIMESTAMP) 2026.01.06))})) (fn [e] (at e 'code))) (try (at (at F 'id) (where (>= (at F 'ts) (as (quote TIMESTAMP) 2026.01.06)))) (fn [e] (at e 'code)))) -- true
+(identical (try (ids (select {from: F where: (< ts (as 'DATE 2026.01.06D10:00:00.000))})) (fn [e] (at e 'code))) (try (at (at F 'id) (where (< (at F 'ts) (as 'DATE 2026.01.06D10:00:00.000)))) (fn [e] (at e 'code)))) -- true
+(identical (try (ids (select {from: P where: (< ts (as 'DATE 2026.01.06D10:00:00.000))})) (fn [e] (at e 'code))) (try (at (at F 'id) (where (< (at F 'ts) (as 'DATE 2026.01.06D10:00:00.000)))) (fn [e] (at e 'code)))) -- true
+(identical (try (ids (select {from: F where: (>= ts (as 'DATE 2026.01.06D10:00:00.000))})) (fn [e] (at e 'code))) (try (at (at F 'id) (where (>= (at F 'ts) (as 'DATE 2026.01.06D10:00:00.000)))) (fn [e] (at e 'code)))) -- true
+(identical (try (ids (select {from: P where: (>= ts (as 'DATE 2026.01.06D10:00:00.000))})) (fn [e] (at e 'code))) (try (at (at F 'id) (where (>= (at F 'ts) (as 'DATE 2026.01.06D10:00:00.000)))) (fn [e] (at e 'code)))) -- true
+(identical (try (ids (select {from: F where: (== ts (as 'DATE 2026.01.06D10:00:00.000))})) (fn [e] (at e 'code))) (try (at (at F 'id) (where (== (at F 'ts) (as 'DATE 2026.01.06D10:00:00.000)))) (fn [e] (at e 'code)))) -- true
+(identical (try (ids (select {from: P where: (== ts (as 'DATE 2026.01.06D10:00:00.000))})) (fn [e] (at e 'code))) (try (at (at F 'id) (where (== (at F 'ts) (as 'DATE 2026.01.06D10:00:00.000)))) (fn [e] (at e 'code)))) -- true
+(identical (try (ids (select {from: F where: (== ts (as 'TIMESTAMP 0Nl))})) (fn [e] (at e 'code))) (try (at (at F 'id) (where (== (at F 'ts) (as 'TIMESTAMP 0Nl)))) (fn [e] (at e 'code)))) -- true
+(identical (try (ids (select {from: P where: (== ts (as 'TIMESTAMP 0Nl))})) (fn [e] (at e 'code))) (try (at (at F 'id) (where (== (at F 'ts) (as 'TIMESTAMP 0Nl)))) (fn [e] (at e 'code)))) -- true
+(identical (try (ids (select {from: F where: (!= ts (as 'TIMESTAMP 0Nl))})) (fn [e] (at e 'code))) (try (at (at F 'id) (where (!= (at F 'ts) (as 'TIMESTAMP 0Nl)))) (fn [e] (at e 'code)))) -- true
+(identical (try (ids (select {from: P where: (!= ts (as 'TIMESTAMP 0Nl))})) (fn [e] (at e 'code))) (try (at (at F 'id) (where (!= (at F 'ts) (as 'TIMESTAMP 0Nl)))) (fn [e] (at e 'code)))) -- true
+(identical (try (ids (select {from: F where: (< ts (as 'TIMESTAMP 0Nl))})) (fn [e] (at e 'code))) (try (at (at F 'id) (where (< (at F 'ts) (as 'TIMESTAMP 0Nl)))) (fn [e] (at e 'code)))) -- true
+(identical (try (ids (select {from: P where: (< ts (as 'TIMESTAMP 0Nl))})) (fn [e] (at e 'code))) (try (at (at F 'id) (where (< (at F 'ts) (as 'TIMESTAMP 0Nl)))) (fn [e] (at e 'code)))) -- true
+(identical (try (ids (select {from: F where: (>= ts (as 'TIMESTAMP 0Nl))})) (fn [e] (at e 'code))) (try (at (at F 'id) (where (>= (at F 'ts) (as 'TIMESTAMP 0Nl)))) (fn [e] (at e 'code)))) -- true
+(identical (try (ids (select {from: P where: (>= ts (as 'TIMESTAMP 0Nl))})) (fn [e] (at e 'code))) (try (at (at F 'id) (where (>= (at F 'ts) (as 'TIMESTAMP 0Nl)))) (fn [e] (at e 'code)))) -- true
+(identical (try (ids (select {from: F where: (> ts (as 'TIMESTAMP "x"))})) (fn [e] (at e 'code))) (try (at (at F 'id) (where (> (at F 'ts) (as 'TIMESTAMP "x")))) (fn [e] (at e 'code)))) -- true
+(identical (try (ids (select {from: P where: (> ts (as 'TIMESTAMP "x"))})) (fn [e] (at e 'code))) (try (at (at F 'id) (where (> (at F 'ts) (as 'TIMESTAMP "x")))) (fn [e] (at e 'code)))) -- true
+(identical (try (ids (select {from: F where: (== ts (as 'I64 0Nl))})) (fn [e] (at e 'code))) (try (at (at F 'id) (where (== (at F 'ts) (as 'I64 0Nl)))) (fn [e] (at e 'code)))) -- true
+(identical (try (ids (select {from: P where: (== ts (as 'I64 0Nl))})) (fn [e] (at e 'code))) (try (at (at F 'id) (where (== (at F 'ts) (as 'I64 0Nl)))) (fn [e] (at e 'code)))) -- true
+(identical (try (ids (select {from: F where: (!= ts (as 'I64 0Nl))})) (fn [e] (at e 'code))) (try (at (at F 'id) (where (!= (at F 'ts) (as 'I64 0Nl)))) (fn [e] (at e 'code)))) -- true
+(identical (try (ids (select {from: P where: (!= ts (as 'I64 0Nl))})) (fn [e] (at e 'code))) (try (at (at F 'id) (where (!= (at F 'ts) (as 'I64 0Nl)))) (fn [e] (at e 'code)))) -- true
+(identical (try (ids (select {from: F where: (== ts (as 'F64 0Nf))})) (fn [e] (at e 'code))) (try (at (at F 'id) (where (== (at F 'ts) (as 'F64 0Nf)))) (fn [e] (at e 'code)))) -- true
+(identical (try (ids (select {from: P where: (== ts (as 'F64 0Nf))})) (fn [e] (at e 'code))) (try (at (at F 'id) (where (== (at F 'ts) (as 'F64 0Nf)))) (fn [e] (at e 'code)))) -- true
+(identical (try (ids (select {from: F where: (!= ts (as 'F64 0Nf))})) (fn [e] (at e 'code))) (try (at (at F 'id) (where (!= (at F 'ts) (as 'F64 0Nf)))) (fn [e] (at e 'code)))) -- true
+(identical (try (ids (select {from: P where: (!= ts (as 'F64 0Nf))})) (fn [e] (at e 'code))) (try (at (at F 'id) (where (!= (at F 'ts) (as 'F64 0Nf)))) (fn [e] (at e 'code)))) -- true
+(identical (try (ids (select {from: F where: (== d (as 'DATE 2026.01.06D10:00:00.000))})) (fn [e] (at e 'code))) (try (at (at F 'id) (where (== (at F 'd) (as 'DATE 2026.01.06D10:00:00.000)))) (fn [e] (at e 'code)))) -- true
+(identical (try (ids (select {from: P where: (== d (as 'DATE 2026.01.06D10:00:00.000))})) (fn [e] (at e 'code))) (try (at (at F 'id) (where (== (at F 'd) (as 'DATE 2026.01.06D10:00:00.000)))) (fn [e] (at e 'code)))) -- true
+(identical (try (ids (select {from: F where: (< d (as 'DATE 2026.01.06D10:00:00.000))})) (fn [e] (at e 'code))) (try (at (at F 'id) (where (< (at F 'd) (as 'DATE 2026.01.06D10:00:00.000)))) (fn [e] (at e 'code)))) -- true
+(identical (try (ids (select {from: P where: (< d (as 'DATE 2026.01.06D10:00:00.000))})) (fn [e] (at e 'code))) (try (at (at F 'id) (where (< (at F 'd) (as 'DATE 2026.01.06D10:00:00.000)))) (fn [e] (at e 'code)))) -- true
+(identical (try (ids (select {from: F where: (>= d (as 'DATE 2026.01.06D10:00:00.000))})) (fn [e] (at e 'code))) (try (at (at F 'id) (where (>= (at F 'd) (as 'DATE 2026.01.06D10:00:00.000)))) (fn [e] (at e 'code)))) -- true
+(identical (try (ids (select {from: P where: (>= d (as 'DATE 2026.01.06D10:00:00.000))})) (fn [e] (at e 'code))) (try (at (at F 'id) (where (>= (at F 'd) (as 'DATE 2026.01.06D10:00:00.000)))) (fn [e] (at e 'code)))) -- true
+(identical (try (ids (select {from: F where: (< d (as 'DATE 9500))})) (fn [e] (at e 'code))) (try (at (at F 'id) (where (< (at F 'd) (as 'DATE 9500)))) (fn [e] (at e 'code)))) -- true
+(identical (try (ids (select {from: P where: (< d (as 'DATE 9500))})) (fn [e] (at e 'code))) (try (at (at F 'id) (where (< (at F 'd) (as 'DATE 9500)))) (fn [e] (at e 'code)))) -- true
+(identical (try (ids (select {from: F where: (>= d (as 'DATE 9500))})) (fn [e] (at e 'code))) (try (at (at F 'id) (where (>= (at F 'd) (as 'DATE 9500)))) (fn [e] (at e 'code)))) -- true
+(identical (try (ids (select {from: P where: (>= d (as 'DATE 9500))})) (fn [e] (at e 'code))) (try (at (at F 'id) (where (>= (at F 'd) (as 'DATE 9500)))) (fn [e] (at e 'code)))) -- true
+(identical (try (ids (select {from: F where: (< d (as 'TIMESTAMP 2026.01.06))})) (fn [e] (at e 'code))) (try (at (at F 'id) (where (< (at F 'd) (as 'TIMESTAMP 2026.01.06)))) (fn [e] (at e 'code)))) -- true
+(identical (try (ids (select {from: P where: (< d (as 'TIMESTAMP 2026.01.06))})) (fn [e] (at e 'code))) (try (at (at F 'id) (where (< (at F 'd) (as 'TIMESTAMP 2026.01.06)))) (fn [e] (at e 'code)))) -- true
+(identical (try (ids (select {from: F where: (> d (as 'TIMESTAMP 2026.01.06))})) (fn [e] (at e 'code))) (try (at (at F 'id) (where (> (at F 'd) (as 'TIMESTAMP 2026.01.06)))) (fn [e] (at e 'code)))) -- true
+(identical (try (ids (select {from: P where: (> d (as 'TIMESTAMP 2026.01.06))})) (fn [e] (at e 'code))) (try (at (at F 'id) (where (> (at F 'd) (as 'TIMESTAMP 2026.01.06)))) (fn [e] (at e 'code)))) -- true
+(identical (try (ids (select {from: F where: (== d (as 'TIMESTAMP 2026.01.06))})) (fn [e] (at e 'code))) (try (at (at F 'id) (where (== (at F 'd) (as 'TIMESTAMP 2026.01.06)))) (fn [e] (at e 'code)))) -- true
+(identical (try (ids (select {from: P where: (== d (as 'TIMESTAMP 2026.01.06))})) (fn [e] (at e 'code))) (try (at (at F 'id) (where (== (at F 'd) (as 'TIMESTAMP 2026.01.06)))) (fn [e] (at e 'code)))) -- true
+(identical (try (ids (select {from: F where: (> d (as 'DATE 1.5))})) (fn [e] (at e 'code))) (try (at (at F 'id) (where (> (at F 'd) (as 'DATE 1.5)))) (fn [e] (at e 'code)))) -- true
+(identical (try (ids (select {from: P where: (> d (as 'DATE 1.5))})) (fn [e] (at e 'code))) (try (at (at F 'id) (where (> (at F 'd) (as 'DATE 1.5)))) (fn [e] (at e 'code)))) -- true
+(identical (try (ids (select {from: F where: (== d (as 'I32 0Nl))})) (fn [e] (at e 'code))) (try (at (at F 'id) (where (== (at F 'd) (as 'I32 0Nl)))) (fn [e] (at e 'code)))) -- true
+(identical (try (ids (select {from: P where: (== d (as 'I32 0Nl))})) (fn [e] (at e 'code))) (try (at (at F 'id) (where (== (at F 'd) (as 'I32 0Nl)))) (fn [e] (at e 'code)))) -- true
+(identical (try (ids (select {from: F where: (!= d (as 'I32 0Nl))})) (fn [e] (at e 'code))) (try (at (at F 'id) (where (!= (at F 'd) (as 'I32 0Nl)))) (fn [e] (at e 'code)))) -- true
+(identical (try (ids (select {from: P where: (!= d (as 'I32 0Nl))})) (fn [e] (at e 'code))) (try (at (at F 'id) (where (!= (at F 'd) (as 'I32 0Nl)))) (fn [e] (at e 'code)))) -- true
+(identical (try (ids (select {from: F where: (< tm (as 'TIME 2026.01.06D10:00:00.123))})) (fn [e] (at e 'code))) (try (at (at F 'id) (where (< (at F 'tm) (as 'TIME 2026.01.06D10:00:00.123)))) (fn [e] (at e 'code)))) -- true
+(identical (try (ids (select {from: P where: (< tm (as 'TIME 2026.01.06D10:00:00.123))})) (fn [e] (at e 'code))) (try (at (at F 'id) (where (< (at F 'tm) (as 'TIME 2026.01.06D10:00:00.123)))) (fn [e] (at e 'code)))) -- true
+(identical (try (ids (select {from: F where: (>= tm (as 'TIME 2026.01.06D10:00:00.123))})) (fn [e] (at e 'code))) (try (at (at F 'id) (where (>= (at F 'tm) (as 'TIME 2026.01.06D10:00:00.123)))) (fn [e] (at e 'code)))) -- true
+(identical (try (ids (select {from: P where: (>= tm (as 'TIME 2026.01.06D10:00:00.123))})) (fn [e] (at e 'code))) (try (at (at F 'id) (where (>= (at F 'tm) (as 'TIME 2026.01.06D10:00:00.123)))) (fn [e] (at e 'code)))) -- true
+(identical (try (ids (select {from: F where: (== tm (as 'TIME 2026.01.06D10:00:00.123))})) (fn [e] (at e 'code))) (try (at (at F 'id) (where (== (at F 'tm) (as 'TIME 2026.01.06D10:00:00.123)))) (fn [e] (at e 'code)))) -- true
+(identical (try (ids (select {from: P where: (== tm (as 'TIME 2026.01.06D10:00:00.123))})) (fn [e] (at e 'code))) (try (at (at F 'id) (where (== (at F 'tm) (as 'TIME 2026.01.06D10:00:00.123)))) (fn [e] (at e 'code)))) -- true
+(identical (try (ids (select {from: F where: (< tm (as 'TIME 1D02:00:00))})) (fn [e] (at e 'code))) (try (at (at F 'id) (where (< (at F 'tm) (as 'TIME 1D02:00:00)))) (fn [e] (at e 'code)))) -- true
+(identical (try (ids (select {from: P where: (< tm (as 'TIME 1D02:00:00))})) (fn [e] (at e 'code))) (try (at (at F 'id) (where (< (at F 'tm) (as 'TIME 1D02:00:00)))) (fn [e] (at e 'code)))) -- true
+(identical (try (ids (select {from: F where: (>= tm (as 'TIME 1D02:00:00))})) (fn [e] (at e 'code))) (try (at (at F 'id) (where (>= (at F 'tm) (as 'TIME 1D02:00:00)))) (fn [e] (at e 'code)))) -- true
+(identical (try (ids (select {from: P where: (>= tm (as 'TIME 1D02:00:00))})) (fn [e] (at e 'code))) (try (at (at F 'id) (where (>= (at F 'tm) (as 'TIME 1D02:00:00)))) (fn [e] (at e 'code)))) -- true
+(identical (try (ids (select {from: F where: (< tm (as 'TIMESPAN 10:00:00.000))})) (fn [e] (at e 'code))) (try (at (at F 'id) (where (< (at F 'tm) (as 'TIMESPAN 10:00:00.000)))) (fn [e] (at e 'code)))) -- true
+(identical (try (ids (select {from: P where: (< tm (as 'TIMESPAN 10:00:00.000))})) (fn [e] (at e 'code))) (try (at (at F 'id) (where (< (at F 'tm) (as 'TIMESPAN 10:00:00.000)))) (fn [e] (at e 'code)))) -- true
+(identical (try (ids (select {from: F where: (>= tm (as 'TIMESPAN 10:00:00.000))})) (fn [e] (at e 'code))) (try (at (at F 'id) (where (>= (at F 'tm) (as 'TIMESPAN 10:00:00.000)))) (fn [e] (at e 'code)))) -- true
+(identical (try (ids (select {from: P where: (>= tm (as 'TIMESPAN 10:00:00.000))})) (fn [e] (at e 'code))) (try (at (at F 'id) (where (>= (at F 'tm) (as 'TIMESPAN 10:00:00.000)))) (fn [e] (at e 'code)))) -- true
+(identical (try (ids (select {from: F where: (< tm (as 'TIME 70000.7))})) (fn [e] (at e 'code))) (try (at (at F 'id) (where (< (at F 'tm) (as 'TIME 70000.7)))) (fn [e] (at e 'code)))) -- true
+(identical (try (ids (select {from: P where: (< tm (as 'TIME 70000.7))})) (fn [e] (at e 'code))) (try (at (at F 'id) (where (< (at F 'tm) (as 'TIME 70000.7)))) (fn [e] (at e 'code)))) -- true
+(identical (try (ids (select {from: F where: (< sp (as 'TIMESPAN 10:00:00.000))})) (fn [e] (at e 'code))) (try (at (at F 'id) (where (< (at F 'sp) (as 'TIMESPAN 10:00:00.000)))) (fn [e] (at e 'code)))) -- true
+(identical (try (ids (select {from: P where: (< sp (as 'TIMESPAN 10:00:00.000))})) (fn [e] (at e 'code))) (try (at (at F 'id) (where (< (at F 'sp) (as 'TIMESPAN 10:00:00.000)))) (fn [e] (at e 'code)))) -- true
+(identical (try (ids (select {from: F where: (>= sp (as 'TIMESPAN 10:00:00.000))})) (fn [e] (at e 'code))) (try (at (at F 'id) (where (>= (at F 'sp) (as 'TIMESPAN 10:00:00.000)))) (fn [e] (at e 'code)))) -- true
+(identical (try (ids (select {from: P where: (>= sp (as 'TIMESPAN 10:00:00.000))})) (fn [e] (at e 'code))) (try (at (at F 'id) (where (>= (at F 'sp) (as 'TIMESPAN 10:00:00.000)))) (fn [e] (at e 'code)))) -- true
+(identical (try (ids (select {from: F where: (== sp (as 'TIMESPAN 10:00:00.000))})) (fn [e] (at e 'code))) (try (at (at F 'id) (where (== (at F 'sp) (as 'TIMESPAN 10:00:00.000)))) (fn [e] (at e 'code)))) -- true
+(identical (try (ids (select {from: P where: (== sp (as 'TIMESPAN 10:00:00.000))})) (fn [e] (at e 'code))) (try (at (at F 'id) (where (== (at F 'sp) (as 'TIMESPAN 10:00:00.000)))) (fn [e] (at e 'code)))) -- true
+(identical (try (ids (select {from: F where: (< sp (as 'TIMESPAN 2026.01.06D10:00:00.000))})) (fn [e] (at e 'code))) (try (at (at F 'id) (where (< (at F 'sp) (as 'TIMESPAN 2026.01.06D10:00:00.000)))) (fn [e] (at e 'code)))) -- true
+(identical (try (ids (select {from: P where: (< sp (as 'TIMESPAN 2026.01.06D10:00:00.000))})) (fn [e] (at e 'code))) (try (at (at F 'id) (where (< (at F 'sp) (as 'TIMESPAN 2026.01.06D10:00:00.000)))) (fn [e] (at e 'code)))) -- true
+(identical (try (ids (select {from: F where: (>= sp (as 'TIMESPAN 2026.01.06D10:00:00.000))})) (fn [e] (at e 'code))) (try (at (at F 'id) (where (>= (at F 'sp) (as 'TIMESPAN 2026.01.06D10:00:00.000)))) (fn [e] (at e 'code)))) -- true
+(identical (try (ids (select {from: P where: (>= sp (as 'TIMESPAN 2026.01.06D10:00:00.000))})) (fn [e] (at e 'code))) (try (at (at F 'id) (where (>= (at F 'sp) (as 'TIMESPAN 2026.01.06D10:00:00.000)))) (fn [e] (at e 'code)))) -- true
+(identical (try (ids (select {from: F where: (< sp (as 'TIME 1D02:00:00))})) (fn [e] (at e 'code))) (try (at (at F 'id) (where (< (at F 'sp) (as 'TIME 1D02:00:00)))) (fn [e] (at e 'code)))) -- true
+(identical (try (ids (select {from: P where: (< sp (as 'TIME 1D02:00:00))})) (fn [e] (at e 'code))) (try (at (at F 'id) (where (< (at F 'sp) (as 'TIME 1D02:00:00)))) (fn [e] (at e 'code)))) -- true
+(identical (try (ids (select {from: F where: (> sp (as 'TIME 1D02:00:00))})) (fn [e] (at e 'code))) (try (at (at F 'id) (where (> (at F 'sp) (as 'TIME 1D02:00:00)))) (fn [e] (at e 'code)))) -- true
+(identical (try (ids (select {from: P where: (> sp (as 'TIME 1D02:00:00))})) (fn [e] (at e 'code))) (try (at (at F 'id) (where (> (at F 'sp) (as 'TIME 1D02:00:00)))) (fn [e] (at e 'code)))) -- true
+(identical (try (ids (select {from: F where: (== h (as 'I16 70000))})) (fn [e] (at e 'code))) (try (at (at F 'id) (where (== (at F 'h) (as 'I16 70000)))) (fn [e] (at e 'code)))) -- true
+(identical (try (ids (select {from: P where: (== h (as 'I16 70000))})) (fn [e] (at e 'code))) (try (at (at F 'id) (where (== (at F 'h) (as 'I16 70000)))) (fn [e] (at e 'code)))) -- true
+(identical (try (ids (select {from: F where: (< h (as 'I16 70000))})) (fn [e] (at e 'code))) (try (at (at F 'id) (where (< (at F 'h) (as 'I16 70000)))) (fn [e] (at e 'code)))) -- true
+(identical (try (ids (select {from: P where: (< h (as 'I16 70000))})) (fn [e] (at e 'code))) (try (at (at F 'id) (where (< (at F 'h) (as 'I16 70000)))) (fn [e] (at e 'code)))) -- true
+(identical (try (ids (select {from: F where: (>= h (as 'I16 70000))})) (fn [e] (at e 'code))) (try (at (at F 'id) (where (>= (at F 'h) (as 'I16 70000)))) (fn [e] (at e 'code)))) -- true
+(identical (try (ids (select {from: P where: (>= h (as 'I16 70000))})) (fn [e] (at e 'code))) (try (at (at F 'id) (where (>= (at F 'h) (as 'I16 70000)))) (fn [e] (at e 'code)))) -- true
+(identical (try (ids (select {from: F where: (== h (as 'I16 -1))})) (fn [e] (at e 'code))) (try (at (at F 'id) (where (== (at F 'h) (as 'I16 -1)))) (fn [e] (at e 'code)))) -- true
+(identical (try (ids (select {from: P where: (== h (as 'I16 -1))})) (fn [e] (at e 'code))) (try (at (at F 'id) (where (== (at F 'h) (as 'I16 -1)))) (fn [e] (at e 'code)))) -- true
+(identical (try (ids (select {from: F where: (< h (as 'I16 -1))})) (fn [e] (at e 'code))) (try (at (at F 'id) (where (< (at F 'h) (as 'I16 -1)))) (fn [e] (at e 'code)))) -- true
+(identical (try (ids (select {from: P where: (< h (as 'I16 -1))})) (fn [e] (at e 'code))) (try (at (at F 'id) (where (< (at F 'h) (as 'I16 -1)))) (fn [e] (at e 'code)))) -- true
+(identical (try (ids (select {from: F where: (< h (as 'U8 300))})) (fn [e] (at e 'code))) (try (at (at F 'id) (where (< (at F 'h) (as 'U8 300)))) (fn [e] (at e 'code)))) -- true
+(identical (try (ids (select {from: P where: (< h (as 'U8 300))})) (fn [e] (at e 'code))) (try (at (at F 'id) (where (< (at F 'h) (as 'U8 300)))) (fn [e] (at e 'code)))) -- true
+(identical (try (ids (select {from: F where: (>= h (as 'U8 300))})) (fn [e] (at e 'code))) (try (at (at F 'id) (where (>= (at F 'h) (as 'U8 300)))) (fn [e] (at e 'code)))) -- true
+(identical (try (ids (select {from: P where: (>= h (as 'U8 300))})) (fn [e] (at e 'code))) (try (at (at F 'id) (where (>= (at F 'h) (as 'U8 300)))) (fn [e] (at e 'code)))) -- true
+(identical (try (ids (select {from: F where: (== h (as 'I16 0Nl))})) (fn [e] (at e 'code))) (try (at (at F 'id) (where (== (at F 'h) (as 'I16 0Nl)))) (fn [e] (at e 'code)))) -- true
+(identical (try (ids (select {from: P where: (== h (as 'I16 0Nl))})) (fn [e] (at e 'code))) (try (at (at F 'id) (where (== (at F 'h) (as 'I16 0Nl)))) (fn [e] (at e 'code)))) -- true
+(identical (try (ids (select {from: F where: (!= h (as 'I16 0Nl))})) (fn [e] (at e 'code))) (try (at (at F 'id) (where (!= (at F 'h) (as 'I16 0Nl)))) (fn [e] (at e 'code)))) -- true
+(identical (try (ids (select {from: P where: (!= h (as 'I16 0Nl))})) (fn [e] (at e 'code))) (try (at (at F 'id) (where (!= (at F 'h) (as 'I16 0Nl)))) (fn [e] (at e 'code)))) -- true
+(identical (try (ids (select {from: F where: (< h (as 'I16 0Nl))})) (fn [e] (at e 'code))) (try (at (at F 'id) (where (< (at F 'h) (as 'I16 0Nl)))) (fn [e] (at e 'code)))) -- true
+(identical (try (ids (select {from: P where: (< h (as 'I16 0Nl))})) (fn [e] (at e 'code))) (try (at (at F 'id) (where (< (at F 'h) (as 'I16 0Nl)))) (fn [e] (at e 'code)))) -- true
+(identical (try (ids (select {from: F where: (< i (as 'I32 1e10))})) (fn [e] (at e 'code))) (try (at (at F 'id) (where (< (at F 'i) (as 'I32 1e10)))) (fn [e] (at e 'code)))) -- true
+(identical (try (ids (select {from: P where: (< i (as 'I32 1e10))})) (fn [e] (at e 'code))) (try (at (at F 'id) (where (< (at F 'i) (as 'I32 1e10)))) (fn [e] (at e 'code)))) -- true
+(identical (try (ids (select {from: F where: (>= i (as 'I32 1e10))})) (fn [e] (at e 'code))) (try (at (at F 'id) (where (>= (at F 'i) (as 'I32 1e10)))) (fn [e] (at e 'code)))) -- true
+(identical (try (ids (select {from: P where: (>= i (as 'I32 1e10))})) (fn [e] (at e 'code))) (try (at (at F 'id) (where (>= (at F 'i) (as 'I32 1e10)))) (fn [e] (at e 'code)))) -- true
+(identical (try (ids (select {from: F where: (== i (as 'I32 1e10))})) (fn [e] (at e 'code))) (try (at (at F 'id) (where (== (at F 'i) (as 'I32 1e10)))) (fn [e] (at e 'code)))) -- true
+(identical (try (ids (select {from: P where: (== i (as 'I32 1e10))})) (fn [e] (at e 'code))) (try (at (at F 'id) (where (== (at F 'i) (as 'I32 1e10)))) (fn [e] (at e 'code)))) -- true
+(identical (try (ids (select {from: F where: (< i (as 'I32 -2.5))})) (fn [e] (at e 'code))) (try (at (at F 'id) (where (< (at F 'i) (as 'I32 -2.5)))) (fn [e] (at e 'code)))) -- true
+(identical (try (ids (select {from: P where: (< i (as 'I32 -2.5))})) (fn [e] (at e 'code))) (try (at (at F 'id) (where (< (at F 'i) (as 'I32 -2.5)))) (fn [e] (at e 'code)))) -- true
+(identical (try (ids (select {from: F where: (>= i (as 'I32 -2.5))})) (fn [e] (at e 'code))) (try (at (at F 'id) (where (>= (at F 'i) (as 'I32 -2.5)))) (fn [e] (at e 'code)))) -- true
+(identical (try (ids (select {from: P where: (>= i (as 'I32 -2.5))})) (fn [e] (at e 'code))) (try (at (at F 'id) (where (>= (at F 'i) (as 'I32 -2.5)))) (fn [e] (at e 'code)))) -- true
+(identical (try (ids (select {from: F where: (== i (as 'I32 4294967296))})) (fn [e] (at e 'code))) (try (at (at F 'id) (where (== (at F 'i) (as 'I32 4294967296)))) (fn [e] (at e 'code)))) -- true
+(identical (try (ids (select {from: P where: (== i (as 'I32 4294967296))})) (fn [e] (at e 'code))) (try (at (at F 'id) (where (== (at F 'i) (as 'I32 4294967296)))) (fn [e] (at e 'code)))) -- true
+(identical (try (ids (select {from: F where: (< i (as 'I32 4294967296))})) (fn [e] (at e 'code))) (try (at (at F 'id) (where (< (at F 'i) (as 'I32 4294967296)))) (fn [e] (at e 'code)))) -- true
+(identical (try (ids (select {from: P where: (< i (as 'I32 4294967296))})) (fn [e] (at e 'code))) (try (at (at F 'id) (where (< (at F 'i) (as 'I32 4294967296)))) (fn [e] (at e 'code)))) -- true
+(identical (try (ids (select {from: F where: (< j (as 'I64 1.5))})) (fn [e] (at e 'code))) (try (at (at F 'id) (where (< (at F 'j) (as 'I64 1.5)))) (fn [e] (at e 'code)))) -- true
+(identical (try (ids (select {from: P where: (< j (as 'I64 1.5))})) (fn [e] (at e 'code))) (try (at (at F 'id) (where (< (at F 'j) (as 'I64 1.5)))) (fn [e] (at e 'code)))) -- true
+(identical (try (ids (select {from: F where: (>= j (as 'I64 1.5))})) (fn [e] (at e 'code))) (try (at (at F 'id) (where (>= (at F 'j) (as 'I64 1.5)))) (fn [e] (at e 'code)))) -- true
+(identical (try (ids (select {from: P where: (>= j (as 'I64 1.5))})) (fn [e] (at e 'code))) (try (at (at F 'id) (where (>= (at F 'j) (as 'I64 1.5)))) (fn [e] (at e 'code)))) -- true
+(identical (try (ids (select {from: F where: (== j (as 'I64 1.5))})) (fn [e] (at e 'code))) (try (at (at F 'id) (where (== (at F 'j) (as 'I64 1.5)))) (fn [e] (at e 'code)))) -- true
+(identical (try (ids (select {from: P where: (== j (as 'I64 1.5))})) (fn [e] (at e 'code))) (try (at (at F 'id) (where (== (at F 'j) (as 'I64 1.5)))) (fn [e] (at e 'code)))) -- true
+(identical (try (ids (select {from: F where: (< j (as 'I64 -2.5))})) (fn [e] (at e 'code))) (try (at (at F 'id) (where (< (at F 'j) (as 'I64 -2.5)))) (fn [e] (at e 'code)))) -- true
+(identical (try (ids (select {from: P where: (< j (as 'I64 -2.5))})) (fn [e] (at e 'code))) (try (at (at F 'id) (where (< (at F 'j) (as 'I64 -2.5)))) (fn [e] (at e 'code)))) -- true
+(identical (try (ids (select {from: F where: (>= j (as 'I64 -2.5))})) (fn [e] (at e 'code))) (try (at (at F 'id) (where (>= (at F 'j) (as 'I64 -2.5)))) (fn [e] (at e 'code)))) -- true
+(identical (try (ids (select {from: P where: (>= j (as 'I64 -2.5))})) (fn [e] (at e 'code))) (try (at (at F 'id) (where (>= (at F 'j) (as 'I64 -2.5)))) (fn [e] (at e 'code)))) -- true
+(identical (try (ids (select {from: F where: (> j (as 'BOOL 2))})) (fn [e] (at e 'code))) (try (at (at F 'id) (where (> (at F 'j) (as 'BOOL 2)))) (fn [e] (at e 'code)))) -- true
+(identical (try (ids (select {from: P where: (> j (as 'BOOL 2))})) (fn [e] (at e 'code))) (try (at (at F 'id) (where (> (at F 'j) (as 'BOOL 2)))) (fn [e] (at e 'code)))) -- true
+(identical (try (ids (select {from: F where: (== j (as 'BOOL 2))})) (fn [e] (at e 'code))) (try (at (at F 'id) (where (== (at F 'j) (as 'BOOL 2)))) (fn [e] (at e 'code)))) -- true
+(identical (try (ids (select {from: P where: (== j (as 'BOOL 2))})) (fn [e] (at e 'code))) (try (at (at F 'id) (where (== (at F 'j) (as 'BOOL 2)))) (fn [e] (at e 'code)))) -- true
+(identical (try (ids (select {from: F where: (< f (as 'F32 0.1))})) (fn [e] (at e 'code))) (try (at (at F 'id) (where (< (at F 'f) (as 'F32 0.1)))) (fn [e] (at e 'code)))) -- true
+(identical (try (ids (select {from: P where: (< f (as 'F32 0.1))})) (fn [e] (at e 'code))) (try (at (at F 'id) (where (< (at F 'f) (as 'F32 0.1)))) (fn [e] (at e 'code)))) -- true
+(identical (try (ids (select {from: F where: (>= f (as 'F32 0.1))})) (fn [e] (at e 'code))) (try (at (at F 'id) (where (>= (at F 'f) (as 'F32 0.1)))) (fn [e] (at e 'code)))) -- true
+(identical (try (ids (select {from: P where: (>= f (as 'F32 0.1))})) (fn [e] (at e 'code))) (try (at (at F 'id) (where (>= (at F 'f) (as 'F32 0.1)))) (fn [e] (at e 'code)))) -- true
+(identical (try (ids (select {from: F where: (== f (as 'F32 0.1))})) (fn [e] (at e 'code))) (try (at (at F 'id) (where (== (at F 'f) (as 'F32 0.1)))) (fn [e] (at e 'code)))) -- true
+(identical (try (ids (select {from: P where: (== f (as 'F32 0.1))})) (fn [e] (at e 'code))) (try (at (at F 'id) (where (== (at F 'f) (as 'F32 0.1)))) (fn [e] (at e 'code)))) -- true
+(identical (try (ids (select {from: F where: (< f (as 'F64 1e400))})) (fn [e] (at e 'code))) (try (at (at F 'id) (where (< (at F 'f) (as 'F64 1e400)))) (fn [e] (at e 'code)))) -- true
+(identical (try (ids (select {from: P where: (< f (as 'F64 1e400))})) (fn [e] (at e 'code))) (try (at (at F 'id) (where (< (at F 'f) (as 'F64 1e400)))) (fn [e] (at e 'code)))) -- true
+(identical (try (ids (select {from: F where: (>= f (as 'F64 1e400))})) (fn [e] (at e 'code))) (try (at (at F 'id) (where (>= (at F 'f) (as 'F64 1e400)))) (fn [e] (at e 'code)))) -- true
+(identical (try (ids (select {from: P where: (>= f (as 'F64 1e400))})) (fn [e] (at e 'code))) (try (at (at F 'id) (where (>= (at F 'f) (as 'F64 1e400)))) (fn [e] (at e 'code)))) -- true
+(identical (try (ids (select {from: F where: (< f (as 'I64 1.5))})) (fn [e] (at e 'code))) (try (at (at F 'id) (where (< (at F 'f) (as 'I64 1.5)))) (fn [e] (at e 'code)))) -- true
+(identical (try (ids (select {from: P where: (< f (as 'I64 1.5))})) (fn [e] (at e 'code))) (try (at (at F 'id) (where (< (at F 'f) (as 'I64 1.5)))) (fn [e] (at e 'code)))) -- true
+(identical (try (ids (select {from: F where: (> f (as 'I64 1.5))})) (fn [e] (at e 'code))) (try (at (at F 'id) (where (> (at F 'f) (as 'I64 1.5)))) (fn [e] (at e 'code)))) -- true
+(identical (try (ids (select {from: P where: (> f (as 'I64 1.5))})) (fn [e] (at e 'code))) (try (at (at F 'id) (where (> (at F 'f) (as 'I64 1.5)))) (fn [e] (at e 'code)))) -- true
+(identical (try (ids (select {from: F where: (< b (as 'U8 300))})) (fn [e] (at e 'code))) (try (at (at F 'id) (where (< (at F 'b) (as 'U8 300)))) (fn [e] (at e 'code)))) -- true
+(identical (try (ids (select {from: P where: (< b (as 'U8 300))})) (fn [e] (at e 'code))) (try (at (at F 'id) (where (< (at F 'b) (as 'U8 300)))) (fn [e] (at e 'code)))) -- true
+(identical (try (ids (select {from: F where: (>= b (as 'U8 300))})) (fn [e] (at e 'code))) (try (at (at F 'id) (where (>= (at F 'b) (as 'U8 300)))) (fn [e] (at e 'code)))) -- true
+(identical (try (ids (select {from: P where: (>= b (as 'U8 300))})) (fn [e] (at e 'code))) (try (at (at F 'id) (where (>= (at F 'b) (as 'U8 300)))) (fn [e] (at e 'code)))) -- true
+(identical (try (ids (select {from: F where: (== b (as 'U8 300))})) (fn [e] (at e 'code))) (try (at (at F 'id) (where (== (at F 'b) (as 'U8 300)))) (fn [e] (at e 'code)))) -- true
+(identical (try (ids (select {from: P where: (== b (as 'U8 300))})) (fn [e] (at e 'code))) (try (at (at F 'id) (where (== (at F 'b) (as 'U8 300)))) (fn [e] (at e 'code)))) -- true
+(identical (try (ids (select {from: F where: (< b (as 'U8 -1))})) (fn [e] (at e 'code))) (try (at (at F 'id) (where (< (at F 'b) (as 'U8 -1)))) (fn [e] (at e 'code)))) -- true
+(identical (try (ids (select {from: P where: (< b (as 'U8 -1))})) (fn [e] (at e 'code))) (try (at (at F 'id) (where (< (at F 'b) (as 'U8 -1)))) (fn [e] (at e 'code)))) -- true
+(identical (try (ids (select {from: F where: (>= b (as 'U8 -1))})) (fn [e] (at e 'code))) (try (at (at F 'id) (where (>= (at F 'b) (as 'U8 -1)))) (fn [e] (at e 'code)))) -- true
+(identical (try (ids (select {from: P where: (>= b (as 'U8 -1))})) (fn [e] (at e 'code))) (try (at (at F 'id) (where (>= (at F 'b) (as 'U8 -1)))) (fn [e] (at e 'code)))) -- true
+(identical (try (ids (select {from: F where: (> j (as 'I16 "x"))})) (fn [e] (at e 'code))) (try (at (at F 'id) (where (> (at F 'j) (as 'I16 "x")))) (fn [e] (at e 'code)))) -- true
+(identical (try (ids (select {from: P where: (> j (as 'I16 "x"))})) (fn [e] (at e 'code))) (try (at (at F 'id) (where (> (at F 'j) (as 'I16 "x")))) (fn [e] (at e 'code)))) -- true
+;; the bound on the left; conjunctions and disjunctions
+(identical (ids (select {from: F where: (> (as 'TIMESTAMP 820972800000000000) ts)})) (at (at F 'id) (where (> (as 'TIMESTAMP 820972800000000000) (at F 'ts))))) -- true
+(identical (ids (select {from: F where: (and (>= ts (as 'TIMESTAMP 820962000000000000)) (< ts (as 'DATE 2026.01.07)) (!= h (as 'I16 0Nl)))})) (at (at F 'id) (where (and (>= (at F 'ts) (as 'TIMESTAMP 820962000000000000)) (< (at F 'ts) (as 'DATE 2026.01.07)) (!= (at F 'h) (as 'I16 0Nl)))))) -- true
+(identical (ids (select {from: F where: (or (< d (as 'DATE 9480)) (> j (as 'I64 15.5)))})) (at (at F 'id) (where (or (< (at F 'd) (as 'DATE 9480)) (> (at F 'j) (as 'I64 15.5)))))) -- true
+(identical (ids (select {from: P where: (> (as 'TIMESTAMP 820972800000000000) ts)})) (at (at F 'id) (where (> (as 'TIMESTAMP 820972800000000000) (at F 'ts))))) -- true
+(identical (ids (select {from: P where: (and (>= ts (as 'TIMESTAMP 820962000000000000)) (< ts (as 'DATE 2026.01.07)) (!= h (as 'I16 0Nl)))})) (at (at F 'id) (where (and (>= (at F 'ts) (as 'TIMESTAMP 820962000000000000)) (< (at F 'ts) (as 'DATE 2026.01.07)) (!= (at F 'h) (as 'I16 0Nl)))))) -- true
+(identical (ids (select {from: P where: (or (< d (as 'DATE 9480)) (> j (as 'I64 15.5)))})) (at (at F 'id) (where (or (< (at F 'd) (as 'DATE 9480)) (> (at F 'j) (as 'I64 15.5)))))) -- true
+;; an in set and a within range are left as written: the answers they gave
+;; (a within range is the comparison pair since #1931)
+(ids (select {from: F where: (in h (as 'I16 -1000))})) -- [19]
+(ids (select {from: F where: (within ts (as 'TIMESTAMP [820962000000000000 820972800000000000]))})) -- [17 18 19 20]
+(ids (select {from: P where: (in h (as 'I16 -1000))})) -- [19]
+(ids (select {from: P where: (within ts (as 'TIMESTAMP [820962000000000000 820972800000000000]))})) -- [17 18 19 20]
+;; the cast is the builtin the head holds, not its spelling: an alias of as
+;; is the cast; a parameter named as holding a lambda, and a column named as,
+;; are left as written, and answer as the evaluator does
+(set cast as)
+(identical (ids (select {from: F where: (>= ts (cast 'TIMESTAMP 820972800000000000))})) (at (at F 'id) (where (>= (at F 'ts) (as 'TIMESTAMP 820972800000000000))))) -- true
+(identical (ids (select {from: P where: (>= ts (cast 'TIMESTAMP 820972800000000000))})) (at (at F 'id) (where (>= (at F 'ts) (as 'TIMESTAMP 820972800000000000))))) -- true
+(set viaparam (fn [as] (ids (select {from: F where: (> j (as 'I64 0))}))))
+(viaparam (fn [t x] 15000000000)) -- [36 37 38 39]
+(set CA (table [id as] (list [0 1 2] [5 6 7])))
+;; a column named as is no function, so the call is the builtin's, unfolded
+(ids (select {from: CA where: (> id (as 'I64 1))})) -- [2]
+;; the type is a literal symbol: one a column, local or output names is left
+;; as written
+(set CT (table [id TIMESTAMP] (list [0 1] [10 20])))
+(ids (select {from: CT where: (>= id (as 'I64 1))})) -- [1]
+(set viatype (fn [I64] (ids (select {from: F where: (> j (as 'I64 15.5))}))))
+(identical (viatype 'F64) (at (at F 'id) (where (> (at F 'j) (as 'I64 15.5))))) -- true
+(.sys.exec "rm -rf /tmp/rfl_where_castb")

@@ -52,7 +52,11 @@ print with the suffix so parsing the output preserves the element type;
 the configured display precision still controls decimal rounding.
 
 F64 and F32 values have a null sentinel but no positive or negative infinity
-value. Non-finite arithmetic results are returned as null (`0Nf`, `0Ne`), so an
+value; an infinity arriving through `de`, IPC or the Parquet reader is read as
+the null, and only a splayed or parted column (a LIST column's float cells
+included) written by an older build can still hold one (see
+[Float infinity compatibility](../storage/index.md#float-infinity-compatibility)).
+Non-finite arithmetic results are returned as null (`0Nf`, `0Ne`), so an
 overflowed result is treated as missing by null-aware operations such as `fill`
 and aggregates, except where a vector kernel does not flag the null it produces:
 `(sums [1e308 1e308])` ends in a null that `fill` replaces but `nil?` does not
@@ -129,12 +133,15 @@ unchanged, and an atom, a dict or a table is a `type` error
 (as 'LIST 1)          ; type error: as: cannot cast i64 to list
 ```
 
-In a query the verb decides how `as 'LIST` is evaluated, so the same
-expression can succeed or fail. With `T: (table [k v] (list [1 1 2] [10 20 30]))`:
+In a query `as 'LIST` is a container cast: it reads the whole column, as the
+eager cast does, on every route. Element-wise builtins work row by row in a
+query; a cast to `LIST` boxes the column instead. With
+`T: (table [k v] (list [1 1 2] [10 20 30]))`:
 
 | Query | Evaluation | Result |
 |---|---|---|
-| `(select {r: (as 'LIST v) from: T})` | per row | `type` error `as: cannot cast i64 to list`, since each cell is an atom |
+| `(select {r: (as 'LIST v) from: T})` | whole column | `r` is a `LIST` column of i64 atoms, `(as 'LIST v)` |
+| `(select {r: (as 'LIST v) from: T where: (> v 15)})` | whole column of the kept rows | `r` holds the atoms `20` and `30` |
 | `(select {r: (as 'LIST v) from: T by: k})` | per group | one `LIST` per group, holding that group's boxed cells |
 | `(update {w: (as 'LIST v) from: T})` | whole column | `w` is a `LIST` column of i64 atoms |
 | `(update {w: (as 'LIST v) from: T where: (> v 15)})` | whole column | `type` error `update: a new column under where: must be a typed vector, got LIST` |
@@ -211,7 +218,7 @@ Rayfall performs automatic type promotion in certain contexts. These coercions h
     - **f32 selection keeps f32:** `min`, `max`, `first`, `last` (also as `select` or `by:` columns), the scans `mins`, `maxs`, `mmin`, `mmax`, and `fill` return f32 for an f32 vector. `sum`, `avg`, `med`, `var`, and `dev` widen to f64.
     - **Query `if` arms:** in a `select` or `update`, the two arms of an `if` give one column. Numeric arms take the promotion table; two arms of one temporal type keep it, and a temporal arm beside a null literal keeps its own type. Two different temporal types (DATE, TIME, TIMESTAMP, TIMESPAN) have no common type: `(if c d ts)` raises `type` rather than mixing day and nanosecond counts. Neither has a temporal arm beside a numeric one: `(if c d i)` raises `type` rather than putting the date's day count among the integers. Convert one arm with `as` first, for example `(if c (as 'I64 d) i)` for the raw count.
     - **bool → 1/0:** Booleans count as 1/0 in arithmetic contexts.
-    - **i64 → bool:** In boolean contexts (if, cond), 0 is false, non-zero is true.
+    - **i64 → bool:** In boolean contexts (if, and, or), 0 is false, non-zero is true.
     - **Narrower → wider:** Comparisons across numeric types promote the narrower operand.
     - **No string coercion:** Strings never implicitly convert to numbers. Use `as` explicitly.
 
@@ -229,6 +236,7 @@ Rayfall performs automatic type promotion in certain contexts. These coercions h
 (type (sum (as 'F32 [1.5 2.5])))                    ; 'f64
 (mins (as 'F32 [2.5 -3.5 0Nf 1.25]))                ; [2.5e -3.5e -3.5e -3.5e]
 (fill 0.0 (as 'F32 [2.5 0Nf]))                      ; [2.5e 0.0e]
+(fill 3 [0Nf 1.5])                                  ; [3.0 1.5]: fill keeps the vector's type
 
 ; The wider type wins, whichever side it is on
 (type (+ [1h 2h] [3i 4i]))  ; 'I32

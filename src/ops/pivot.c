@@ -172,65 +172,105 @@ static bool if_make_branch_plan(ray_graph_t* g, ray_op_t* root,
     return ok;
 }
 
-static int64_t if_selected_true_count(const uint8_t* cond, int64_t nrows,
-                                      ray_t* outer_sel) {
-    int64_t total = 0;
-    if (!outer_sel) {
-        for (int64_t i = 0; i < nrows; i++) total += cond[i] ? 1 : 0;
-        return total;
-    }
-    ray_rowsel_t* m = ray_rowsel_meta(outer_sel);
-    const uint8_t* flags = ray_rowsel_flags(outer_sel);
-    const uint32_t* offsets = ray_rowsel_offsets(outer_sel);
-    const uint16_t* idx = ray_rowsel_idx(outer_sel);
-    for (uint32_t seg = 0; seg < m->n_segs; seg++) {
-        uint8_t f = flags[seg];
-        if (f == RAY_SEL_NONE) continue;
-        int64_t base = (int64_t)seg * RAY_MORSEL_ELEMS;
+/* The selected rows split by the condition into the ids the then arm runs
+ * over and the ids the else arm runs over, in row order: a count per
+ * morsel segment in parallel, a prefix sum over the segments, then the
+ * segments written at their offsets in parallel.  The selection's segments
+ * are morsel-aligned, as the pool's tasks are, so no segment straddles two
+ * tasks.  Serially this was two passes over every row per `if` of a chain. */
+typedef struct {
+    const uint8_t*  cond;
+    int64_t         nrows;
+    const uint8_t*  sel_flg;      /* NULL: every row */
+    const uint32_t* sel_offs;
+    const uint16_t* sel_idx;
+    uint32_t*       tcnt;         /* [n_segs] true rows of the segment */
+    uint32_t*       fcnt;         /* [n_segs] false rows of the segment */
+    const int64_t*  toff;         /* [n_segs] where the segment's true ids go */
+    const int64_t*  foff;
+    int64_t*        tids;
+    int64_t*        fids;
+    bool            fill;
+} if_split_ctx_t;
+
+static void if_split_fn(void* vctx, uint32_t wid, int64_t lo, int64_t hi) {
+    (void)wid;
+    const if_split_ctx_t* c = (const if_split_ctx_t*)vctx;
+    const uint8_t* cond = c->cond;
+    int64_t seg0 = lo / RAY_MORSEL_ELEMS, seg1 = (hi + RAY_MORSEL_ELEMS - 1) / RAY_MORSEL_ELEMS;
+    for (int64_t seg = seg0; seg < seg1; seg++) {
+        uint8_t f = c->sel_flg ? c->sel_flg[seg] : RAY_SEL_ALL;
+        if (f == RAY_SEL_NONE) { if (!c->fill) { c->tcnt[seg] = 0; c->fcnt[seg] = 0; } continue; }
+        int64_t base = seg * RAY_MORSEL_ELEMS;
         int64_t end = base + RAY_MORSEL_ELEMS;
-        if (end > nrows) end = nrows;
+        if (end > c->nrows) end = c->nrows;
+        uint32_t t = 0, fl = 0;
+        if (!c->fill) {
+            if (f == RAY_SEL_ALL) {
+                for (int64_t r = base; r < end; r++) t += cond[r] ? 1 : 0;
+                fl = (uint32_t)(end - base) - t;
+            } else {
+                uint32_t off = c->sel_offs[seg], cnt = c->sel_offs[seg + 1] - off;
+                for (uint32_t i = 0; i < cnt; i++) t += cond[base + c->sel_idx[off + i]] ? 1 : 0;
+                fl = cnt - t;
+            }
+            c->tcnt[seg] = t; c->fcnt[seg] = fl;
+            continue;
+        }
+        int64_t* tp = c->tids + c->toff[seg];
+        int64_t* fp = c->fids + c->foff[seg];
         if (f == RAY_SEL_ALL) {
-            for (int64_t r = base; r < end; r++) total += cond[r] ? 1 : 0;
+            for (int64_t r = base; r < end; r++) { if (cond[r]) *tp++ = r; else *fp++ = r; }
         } else {
-            uint32_t off = offsets[seg];
-            uint32_t cnt = offsets[seg + 1] - off;
+            uint32_t off = c->sel_offs[seg], cnt = c->sel_offs[seg + 1] - off;
             for (uint32_t i = 0; i < cnt; i++) {
-                int64_t r = base + idx[off + i];
-                total += cond[r] ? 1 : 0;
+                int64_t r = base + c->sel_idx[off + i];
+                if (cond[r]) *tp++ = r; else *fp++ = r;
             }
         }
     }
-    return total;
 }
 
-static void if_fill_branch_ids(const uint8_t* cond, int64_t nrows,
-                               ray_t* outer_sel, int64_t* true_ids,
-                               int64_t* false_ids) {
-    int64_t ti = 0, fi = 0;
-#define IF_ADD_ROW(R) do { int64_t _r = (R); if (cond[_r]) true_ids[ti++] = _r; else false_ids[fi++] = _r; } while (0)
-    if (!outer_sel) {
-        for (int64_t r = 0; r < nrows; r++) IF_ADD_ROW(r);
-    } else {
-        ray_rowsel_t* m = ray_rowsel_meta(outer_sel);
-        const uint8_t* flags = ray_rowsel_flags(outer_sel);
-        const uint32_t* offsets = ray_rowsel_offsets(outer_sel);
-        const uint16_t* idx = ray_rowsel_idx(outer_sel);
-        for (uint32_t seg = 0; seg < m->n_segs; seg++) {
-            uint8_t f = flags[seg];
-            if (f == RAY_SEL_NONE) continue;
-            int64_t base = (int64_t)seg * RAY_MORSEL_ELEMS;
-            int64_t end = base + RAY_MORSEL_ELEMS;
-            if (end > nrows) end = nrows;
-            if (f == RAY_SEL_ALL) {
-                for (int64_t r = base; r < end; r++) IF_ADD_ROW(r);
-            } else {
-                uint32_t off = offsets[seg];
-                uint32_t cnt = offsets[seg + 1] - off;
-                for (uint32_t i = 0; i < cnt; i++) IF_ADD_ROW(base + idx[off + i]);
-            }
-        }
+/* ids[0..*true_count) the rows the condition holds for, ids[*true_count..
+ * selected) the others; false on OOM or a cancel (pool_cancelled).  `ids` holds `selected` entries. */
+static bool if_split_ids(const uint8_t* cond, int64_t nrows, ray_t* outer_sel,
+                         int64_t* ids, int64_t selected, int64_t* true_count) {
+    int64_t n_segs = (nrows + RAY_MORSEL_ELEMS - 1) / RAY_MORSEL_ELEMS;
+    if (n_segs <= 0) { *true_count = 0; return true; }
+    ray_t* hdr = NULL;
+    char* mem = (char*)scratch_alloc(&hdr, (size_t)n_segs * (2 * sizeof(uint32_t) + 2 * sizeof(int64_t)));
+    if (!mem) return false;
+    int64_t*  toff = (int64_t*)mem;
+    int64_t*  foff = toff + n_segs;
+    uint32_t* tcnt = (uint32_t*)(foff + n_segs);
+    uint32_t* fcnt = tcnt + n_segs;
+    if_split_ctx_t c = { .cond = cond, .nrows = nrows, .tcnt = tcnt, .fcnt = fcnt,
+                         .toff = toff, .foff = foff, .fill = false };
+    if (outer_sel) {
+        c.sel_flg  = ray_rowsel_flags(outer_sel);
+        c.sel_offs = ray_rowsel_offsets(outer_sel);
+        c.sel_idx  = ray_rowsel_idx(outer_sel);
     }
-#undef IF_ADD_ROW
+    ray_pool_t* pool = ray_pool_get();
+    bool par = ray_pool_par_dispatch_ok(pool, nrows, RAY_PARALLEL_THRESHOLD);
+    if (par) ray_pool_dispatch(pool, if_split_fn, &c, nrows);
+    else     if_split_fn(&c, 0, 0, nrows);
+    /* a cancelled dispatch left the counts of the tasks it skipped unwritten */
+    if (pool_cancelled(pool)) { scratch_free(hdr); return false; }
+    int64_t t = 0, fl = 0;
+    for (int64_t seg = 0; seg < n_segs; seg++) {
+        toff[seg] = t; foff[seg] = fl;
+        t += tcnt[seg]; fl += fcnt[seg];
+    }
+    if (t + fl != selected) { scratch_free(hdr); return false; }
+    *true_count = t;
+    c.fill = true;
+    c.tids = ids;
+    c.fids = ids + t;
+    if (par) ray_pool_dispatch(pool, if_split_fn, &c, nrows);
+    else     if_split_fn(&c, 0, 0, nrows);
+    scratch_free(hdr);
+    return !pool_cancelled(pool);
 }
 
 static ray_t* if_eval_branch(ray_graph_t* g, ray_op_t* branch,
@@ -259,6 +299,10 @@ static ray_t* if_eval_branch(ray_graph_t* g, ray_op_t* branch,
      * outer memo (values of the full table) is set aside meanwhile. */
     ray_exec_memo_save_t memo_save;
     ray_exec_memo_push(g, branch, &memo_save);
+    /* ... seeded with the outer values' rows the arm runs over, so a shared
+     * node (a lower-cased column every condition of a chain reads) is
+     * computed once, not once per arm. */
+    ray_exec_memo_seed(g, &memo_save, branch, saved_table, ids, count, nrows);
     ray_t* value = exec_node(g, branch);
     ray_exec_memo_pop(g, &memo_save);
     if (g->selection) {
@@ -328,6 +372,27 @@ static bool if_val_has_null(ray_t* v) {
      * different width from the promoted result, so `(if c f 0N)` over an F64
      * column wrote the I64 sentinel as a number with no null marked. */
     return RAY_ATOM_IS_NULL(v);
+}
+
+/* Whether the output of `op` may hold a null, from its sides' values.  The
+ * else side's nulls do not reach the output of (if (nil? x) k x), the shape
+ * a fill lowers to: x's null rows take k, and its other rows are not null.
+ * An else side that is not a column arrives as its own rows' cells only,
+ * flagged by what those hold, so only a scan of x's column is matched. */
+static bool if_out_has_null(ray_graph_t* g, ray_op_t* op, ray_op_t* else_op,
+                            ray_t* then_v, ray_t* else_v) {
+    if (if_val_has_null(then_v)) return true;
+    if (!if_val_has_null(else_v)) return false;
+    ray_op_t* c = op_child(g, op, 0);
+    if (!c || c->opcode != OP_ISNULL || !else_op) return true;
+    ray_op_t* x = op_child(g, c, 0);
+    if (!x) return true;
+    if (x->opcode == OP_SCAN && else_op->opcode == OP_SCAN) {
+        ray_op_ext_t* xe = find_ext(g, x->id);
+        ray_op_ext_t* ee = find_ext(g, else_op->id);
+        if (xe && ee && xe->sym == ee->sym) return false;
+    }
+    return true;
 }
 
 static int64_t if_vec_i64(ray_t* v, int64_t idx) {
@@ -1039,17 +1104,18 @@ static __attribute__((noinline)) ray_t* exec_if_selected(ray_graph_t* g, ray_op_
         return NULL;
 
     uint8_t* cond = (uint8_t*)ray_data(cond_v);
-    int64_t true_count = if_selected_true_count(cond, nrows, outer_sel);
-    int64_t false_count = selected - true_count;
-    if (true_count < 0 || false_count < 0) return NULL;
-
+    int64_t true_count = 0;
     ray_t* ids_hdr = NULL;
     int64_t* ids = NULL;
     if (selected > 0) {
         ids = (int64_t*)scratch_alloc(&ids_hdr, (size_t)selected * sizeof(int64_t));
         if (!ids) return ray_error("oom", NULL);
-        if_fill_branch_ids(cond, nrows, outer_sel, ids, ids + true_count);
+        if (!if_split_ids(cond, nrows, outer_sel, ids, selected, &true_count)) {
+            scratch_free(ids_hdr);
+            return ray_error(pool_cancelled(ray_pool_get()) ? "cancel" : "oom", NULL);
+        }
     }
+    int64_t false_count = selected - true_count;
     int64_t* true_ids = ids;
     int64_t* false_ids = ids ? ids + true_count : NULL;
 
@@ -1078,7 +1144,7 @@ static __attribute__((noinline)) ray_t* exec_if_selected(ray_graph_t* g, ray_op_
         return result;
     }
     result->len = nrows;
-    if (if_val_has_null(then_v) || if_val_has_null(else_v))
+    if (if_out_has_null(g, op, else_op, then_v, else_v))
         result->attrs |= RAY_ATTR_HAS_NULLS;
     if (out_type == RAY_STR)
         memset(ray_data(result), 0, (size_t)nrows * sizeof(ray_str_t));
@@ -1551,7 +1617,10 @@ static ray_t* if_str_text_build(ray_t* result, const uint8_t* cond, int64_t len,
                                 ray_t* else_v, bool else_scalar) {
     bool t_sym = then_v->type == -RAY_SYM || RAY_IS_SYM(then_v->type);
     bool e_sym = else_v->type == -RAY_SYM || RAY_IS_SYM(else_v->type);
-    if (!t_sym && !e_sym) return NULL;
+    /* Two STR vectors take the descriptor path below; a STR literal beside
+     * a STR vector or literal (`(if c "directory" "other")`) builds here
+     * too — it ran the row loop, an append per row. */
+    if (!t_sym && !e_sym && !then_scalar && !else_scalar) return NULL;
     if (len <= 0) return NULL;
 
     if_txt_side_t t, e;
@@ -1731,7 +1800,7 @@ static ray_t* exec_if_eager(ray_graph_t* g, ray_op_t* op, ray_t* cond_in) {
     /* Same reason as the selected arm: an atom null is the sentinel value and
      * carries no attr of its own, so without this the sentinel is rendered as
      * an ordinary date or timestamp. */
-    if (if_val_has_null(then_v) || if_val_has_null(else_v))
+    if (if_out_has_null(g, op, op_node(g, else_id), then_v, else_v))
         result->attrs |= RAY_ATTR_HAS_NULLS;
 
     uint8_t* cond_p = (uint8_t*)ray_data(cond_v);
@@ -1870,7 +1939,7 @@ static ray_t* exec_if_eager(ray_graph_t* g, ray_op_t* op, ray_t* cond_in) {
                     sl = sa ? ray_str_len(sa) : 0;
                 }
             }
-            result = ray_str_vec_append(result, sp, sl);
+            result = ray_str_vec_append_take(result, sp, sl);
             if (RAY_IS_ERR(result)) break;
         }
     } else {
@@ -2076,7 +2145,7 @@ ray_t* exec_pivot(ray_graph_t* g, ray_op_t* op, ray_t* tbl) {
     }
 
     ray_op_ext_t* ext = find_ext(g, op->id);
-    if (!ext) return ray_error("nyi", NULL);
+    if (!ext) return ray_error("nyi", "pivot: the plan node has no extension");
 
     uint32_t n_idx  = ext->pivot.n_index;
     uint16_t agg_op = ext->pivot.agg_op;
@@ -2598,7 +2667,7 @@ ray_t* exec_pivot(ray_graph_t* g, ray_op_t* op, ray_t* tbl) {
     /* Index columns */
     for (uint32_t k = 0; k < n_idx; k++) {
         ray_t* new_col = col_vec_new(idx_vecs[k], (int64_t)ix_count);
-        if (!new_col || RAY_IS_ERR(new_col)) { ray_release(result); result = ray_error("oom", NULL); goto pivot_cleanup; }
+        if (!new_col || RAY_IS_ERR(new_col)) { ray_error_free(new_col); ray_release(result); result = ray_error("oom", NULL); goto pivot_cleanup; }   /* its error, owned here (#1854) */
         new_col->len = (int64_t)ix_count;
         uint8_t esz = col_esz(idx_vecs[k]);
         int8_t kt = idx_vecs[k]->type;
@@ -2669,7 +2738,7 @@ ray_t* exec_pivot(ray_graph_t* g, ray_op_t* op, ray_t* tbl) {
         ray_t* new_col = (out_agg_type == vcol->type)
                         ? col_vec_new(vcol, (int64_t)ix_count)
                         : ray_vec_new(out_agg_type, (int64_t)ix_count);
-        if (!new_col || RAY_IS_ERR(new_col)) { ray_release(result); result = ray_error("oom", NULL); goto pivot_cleanup; }
+        if (!new_col || RAY_IS_ERR(new_col)) { ray_error_free(new_col); ray_release(result); result = ray_error("oom", NULL); goto pivot_cleanup; }   /* its error, owned here (#1854) */
         new_col->len = (int64_t)ix_count;
 
         /* Initialize missing cells with the type-correct NULL sentinel —

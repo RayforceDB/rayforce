@@ -53,6 +53,8 @@
 #include "lang/eval.h"     /* ray_get_error_trace: the parse error frame */
 #include "lang/nfo.h"      /* ray_span_t */
 #include "lang/parse.h"    /* ray_parse: the parse error frame out of memory */
+#include "lang/syscmd.h"   /* ray_syscmd_dispatch: :h NAME */
+#include "lang/inspect.h"  /* ray_repl_inspect_fn: options held as typed vectors */
 #include "mem/heap.h"       /* ray_alloc_fail_set_for_test: frame building out of memory */
 #include "store/serde.h"   /* RAY_SERDE_WIRE_VERSION: the listen probe */
 #include "mem/sys.h"
@@ -862,6 +864,24 @@ int repl_child_main(const char* variant) {
 /* ─── PTY helper for interactive (run_interactive) coverage ──────── */
 
 #ifndef RAY_OS_WINDOWS
+/* Wait (5 s at most) until the REPL in the pty child has printed
+ * something: it prints its banner only once its terminal is set up, so
+ * input written from then on is read, not discarded by the switch to raw
+ * mode, however slowly the child started (#1685). */
+static void pty_wait_first_output(int master_fd) {
+    for (int waited = 0; waited < 5000; waited += 10) {
+        char buf[1024];
+        ssize_t n = read(master_fd, buf, sizeof(buf));
+        if (n > 0) return;
+        if (n < 0 && errno != EAGAIN && errno != EINTR) return;
+        usleep(10 * 1000);
+    }
+}
+
+/* Set by a test: write the input at once, before the REPL can have
+ * printed anything (type-ahead), instead of waiting for its output. */
+static bool g_pty_type_ahead = false;
+
 /* Run ray_repl_run inside a forkpty()ed child so stdin/stdout/stderr
  * are real ptys.  ray_repl_create therefore takes the isatty=true
  * branch and ray_repl_run dispatches to run_interactive — the only
@@ -892,16 +912,7 @@ static int run_pty_with_input(const char* input, int use_poll)
     int flags = fcntl(master_fd, F_GETFL, 0);
     if (flags >= 0) fcntl(master_fd, F_SETFL, flags | O_NONBLOCK);
 
-    /* The REPL puts the terminal in raw mode with TCSAFLUSH before it
-     * prints anything, discarding what was typed before: wait for its
-     * first output (5 s at most), then type. */
-    for (int waited = 0; waited < 5000; waited += 10) {
-        char buf[1024];
-        ssize_t n = read(master_fd, buf, sizeof(buf));
-        if (n > 0) break;
-        if (n < 0 && errno != EAGAIN && errno != EINTR) break;
-        usleep(10 * 1000);
-    }
+    if (!g_pty_type_ahead) pty_wait_first_output(master_fd);
 
     if (input && *input) {
         const char* sigint_marker = strchr(input, '\x01');
@@ -980,6 +991,19 @@ done:
     return -1;
 }
 #endif /* !RAY_OS_WINDOWS */
+
+/* What a user types before the prompt appears is read, not discarded by
+ * the switch to raw mode (#1685): written at once after the fork, while
+ * the child is still starting, the line still runs. */
+static test_result_t test_repl_pty_type_ahead(void) {
+#ifndef RAY_OS_WINDOWS
+    g_pty_type_ahead = true;
+    int rc = run_pty_with_input("(exit 5)\n", 1);
+    g_pty_type_ahead = false;
+    TEST_ASSERT_FMT(rc == 5, "type-ahead before the prompt was lost: child rc %d", rc);
+#endif
+    PASS();
+}
 
 /* :q from a pty drives the poll branch of run_interactive: print_banner,
  * ray_repl_create's tty-true branch (terminal alloc + signal install +
@@ -1258,6 +1282,112 @@ static test_result_t test_repl_run_file_error_with_trace(void) {
     TEST_ASSERT_EQ_I(rc, 1);   /* error rc */
     PASS();
 }
+
+#ifndef RAY_OS_WINDOWS
+/* No byte an error line may not pass raw (#1935): below 0x20 but line
+ * breaks, DEL, a C1 byte alone or as U+0080..U+009F, a byte that is not
+ * well-formed UTF-8.  Independent of the escaper. */
+static bool repl_esc_clean(const char* s, size_t n) {
+    const unsigned char* u = (const unsigned char*)s;
+    for (size_t i = 0; i < n; i++) {
+        unsigned char b = u[i];
+        if (b == '\n') continue;
+        if (b < 0x20 || b == 0x7f) return false;
+        if (b < 0x80) continue;
+        size_t k = b >= 0xF0 && b <= 0xF4 ? 4 : b >= 0xE0 && b <= 0xEF ? 3 : b >= 0xC2 && b <= 0xDF ? 2 : 0;
+        if (k == 0 || i + k > n) return false;
+        for (size_t j = 1; j < k; j++) if ((u[i + j] & 0xC0) != 0x80) return false;
+        if (b == 0xC2 && u[i + 1] <= 0x9F) return false;
+        i += k - 1;
+    }
+    return true;
+}
+
+/* Run the script at `path` with stderr, where its errors go, captured. */
+static int32_t repl_run_file_stderr(const char* path, char* out, int32_t cap, int* rc) {
+    char cpath[128];
+    snprintf(cpath, sizeof cpath, "/tmp/ray_test_repl_err_%d", (int)getpid());
+    fflush(stderr);
+    int saved = dup(fileno(stderr));
+    int fd = open(cpath, O_RDWR | O_CREAT | O_TRUNC, 0600);
+    if (fd < 0) return -1;
+    dup2(fd, fileno(stderr));
+    *rc = ray_repl_run_file(path);
+    fflush(stderr);
+    dup2(saved, fileno(stderr));
+    close(saved);
+    lseek(fd, 0, SEEK_SET);
+    ssize_t n = read(fd, out, (size_t)cap - 1);
+    out[n > 0 ? n : 0] = '\0';
+    close(fd);
+    unlink(cpath);
+    return (int32_t)(n > 0 ? n : 0);
+}
+
+/* The one-line error of a raised string holding an escape sequence, a
+ * bare CR, a C1 control and a stray byte: escaped, nothing raw gets
+ * through. */
+static test_result_t test_repl_error_line_escaped(void) {
+    TEST_ASSERT_EQ_I(write_rfl("(raise \"red\\033[31m\\rcsi\\302\\233 bad\\377\")\n"), 0);
+    char out[4096];
+    int rc = 0;
+    int32_t n = repl_run_file_stderr(tmp_rfl_path(), out, sizeof out, &rc);
+    unlink_rfl();
+    TEST_ASSERT_EQ_I(rc, 1);
+    TEST_ASSERT_NOT_NULL(strstr(out, "error: domain: red\\033[31m\\rcsi\\302\\233 bad\\377"));
+    TEST_ASSERT_TRUE(repl_esc_clean(out, (size_t)n));
+    PASS();
+}
+
+/* The report of an error in a file whose name holds an escape sequence,
+ * at a line holding raw control and stray bytes before the failing call:
+ * name and line escaped, the marker under the failing call as the line is
+ * printed, and valid text (é, 日) as it is. */
+static test_result_t test_repl_report_escaped(void) {
+    char path[128];
+    snprintf(path, sizeof path, "/tmp/ray_test_repl_%d_\033[31m.rfl", (int)getpid());
+    FILE* f = fopen(path, "w");
+    TEST_ASSERT_NOT_NULL(f);
+    fputs("(set f (fn [x] (do \"\033[2J\377\001 caf\303\251 \346\227\245\" (+ x 'a))))\n(f 1)\n", f);
+    fclose(f);
+    char out[8192];
+    int rc = 0;
+    int32_t n = repl_run_file_stderr(path, out, sizeof out, &rc);
+    unlink(path);
+    TEST_ASSERT_EQ_I(rc, 1);
+    TEST_ASSERT_TRUE(repl_esc_clean(out, (size_t)n));
+    TEST_ASSERT_NOT_NULL(strstr(out, "_\\033[31m.rfl:1:"));
+    const char* line = strstr(out, "(set f (fn [x] (do \"\\033[2J\\377\\001 caf\303\251 \346\227\245\" (+ x 'a))))");
+    TEST_ASSERT_NOT_NULL(line);
+    /* The marker row follows the source row; both begin with the same
+     * gutter, so the marker's offset is the failing call's. */
+    const char* row = line;
+    while (row > out && row[-1] != '\n') row--;
+    const char* mrow = strchr(line, '\n');
+    TEST_ASSERT_NOT_NULL(mrow);
+    mrow++;
+    const char* caret = strstr(mrow, "\xe2\x96\xb2");
+    TEST_ASSERT_NOT_NULL(caret);
+    /* Columns in cells: é and 日 are one and two cells, and their bytes
+     * are 2 and 3, so count the source row's prefix by cells. */
+    const char* call = strstr(line, "(+ x 'a)");
+    int cells = 0;
+    for (const char* c = row; c < call; ) {
+        unsigned char b = (unsigned char)*c;
+        size_t k = b < 0x80 ? 1 : b >= 0xF0 ? 4 : b >= 0xE0 ? 3 : 2;
+        cells += k == 3 && b == 0xE6 ? 2 : 1;   /* 日 is wide; the gutter's │ is not */
+        c += k;
+    }
+    int mcells = 0;
+    for (const char* c = mrow; c < caret; ) {
+        unsigned char b = (unsigned char)*c;
+        c += b < 0x80 ? 1 : b >= 0xF0 ? 4 : b >= 0xE0 ? 3 : 2;
+        mcells++;
+    }
+    TEST_ASSERT_FMT(cells == mcells, "marker at cell %d, the call at %d", mcells, cells);
+    PASS();
+}
+#endif
 
 /* Same trace path but driven through the piped REPL — eval_and_print
  * path's repl_print_result(stdout, ...) call sees the trace and
@@ -1573,6 +1703,106 @@ static test_result_t test_repl_run_piped_help(void) {
 static test_result_t test_repl_run_piped_help_full(void) {
     int rc = run_piped_with_input(":help\n");
     TEST_ASSERT_EQ_I(rc, 0);
+    PASS();
+}
+
+/* `:h NAME` / `:help NAME` (#1726): what .repl.signature reports, for a
+ * person.  A builtin's documented forms one per line, a lambda's call shape
+ * from its parameters, special form / restricted where they apply, and one
+ * line for a value or a missing name.  (Every builtin has a usage entry since
+ * #1736; system/usage_coverage keeps it so.)
+ * Bare `:h` and `:help` still list the commands, `:h` among them. */
+static test_result_t test_repl_help_name(void) {
+    const char* defs[] = { "(set zhn_add (fn [a b] (+ a b)))", "(set zhn_m min)",
+                           "(set zhn_x 5)", "(set zhn_plus +)", "(set zhn_none0 (fn [] 1))" };
+    for (size_t i = 0; i < sizeof defs / sizeof defs[0]; i++) {
+        ray_t* r = ray_eval_str(defs[i]);
+        TEST_ASSERT_FMT(r && !RAY_IS_ERR(r), "%s failed", defs[i]);
+        ray_release(r);
+    }
+    ray_repl_t* repl = ray_repl_create(NULL);
+    TEST_ASSERT_NOT_NULL(repl);
+    ray_syscmd_ctx_t ctx = { repl, false };
+    const char* cmds[] = { "h min", "help zhn_add", "h 'zhn_m", "h if", "h .sys.exec",
+                           "h .ipc.open", "h zhn_x", "h zhn_nosuch", "h zhn_none0",
+                           "h a b", "h", "help", "h .sys.querylog.enable", "h .sys.profile.reset",
+                           "h .ipc", "h true", "h zhn_plus", "h in" };
+    char path[256];
+    char buf[8192];
+    int saved = cap_begin(path, sizeof path);
+    bool all_null = true;
+    for (size_t i = 0; i < sizeof cmds / sizeof cmds[0]; i++) {
+        ray_t* r = ray_syscmd_dispatch(cmds[i], strlen(cmds[i]), &ctx, false);
+        if (r != RAY_NULL_OBJ) all_null = false;
+        if (r && r != RAY_NULL_OBJ) { if (RAY_IS_ERR(r)) ray_error_free(r); else ray_release(r); }
+    }
+    cap_end(saved, path, buf, sizeof buf);
+    ray_repl_destroy(repl);
+    TEST_ASSERT_TRUE(all_null);
+    const char* want[] = {
+        /* the usage lines, then the summary right under them */
+        "min: builtin (unary), aggregate\n  (min <x: vector, atom or list>)\n  (min <a: num> <b: num>)\n  Reduce one vector, or choose the element-wise minimum of two values",
+        "zhn_add: lambda\n  (zhn_add a b)\n",
+        "zhn_m: builtin min (unary), aggregate\n  (min <x: vector, atom or list>)\n",
+        "if: builtin (vary), special form, element-wise\n  (if <cond: bool or bool vector>",
+        ".sys.exec: builtin (vary), restricted under -U\n  (.sys.exec <command: str> [<mode: sym, 'out>])\n",
+        ".ipc.open: builtin (vary), restricted under -U\n  (.ipc.open <address: str, \"host:port[:user:password]\">",
+        "zhn_x: a value, not a function\n",
+        "zhn_nosuch: not defined\n",
+        "zhn_none0: lambda\n  (zhn_none0)\n",
+        ". :h takes one name, e.g. :h min\n",
+        "  :h             - How NAME is called: :h NAME (or :help NAME).\n",
+        ".sys.querylog.enable: builtin (vary), restricted under -U\n  (.sys.querylog.enable [<on: i64, 0 or 1>])\n",
+        ".sys.profile.reset: builtin (vary), restricted under -U\n  (.sys.profile.reset)\n",
+        ".ipc: namespace of ",
+        "; :h .ipc.<name> for one of them\n",
+        "true: a literal (b8)\n",
+        "zhn_plus: builtin + (binary), atomic\n",
+        "in: builtin (binary), element-wise in argument 1\n",
+    };
+    for (size_t i = 0; i < sizeof want / sizeof want[0]; i++)
+        TEST_ASSERT_FMT(strstr(buf, want[i]) != NULL, "no \"%s\" in:\n%.1500s", want[i], buf);
+    /* both bare forms list the commands */
+    const char* first = strstr(buf, ". Commands list:");
+    TEST_ASSERT_FMT(first && strstr(first + 1, ". Commands list:"), "two command lists in:\n%.1500s", buf);
+    PASS();
+}
+
+/* .repl.inspect options whose values are a typed STR vector (as a dict
+ * built in C or received over IPC can hold them, unlike a {…} literal's
+ * list): the prefix is a fresh atom read out of the vector, and must stay
+ * alive while the member names are filtered.  Under ASan the prefix used
+ * to be read after the atom was freed. */
+static test_result_t test_repl_inspect_str_vector_opts(void) {
+    ray_t* r = ray_eval_str("(set zri_w (dict ['bx 'ab 'ba 'bb 'aa] (list 1 2 3 4 5)))");
+    TEST_ASSERT_FMT(r && !RAY_IS_ERR(r), "set failed");
+    ray_release(r);
+    ray_t* k = ray_vec_new(RAY_SYM, 1);
+    TEST_ASSERT_NOT_NULL(k);
+    ((int64_t*)ray_data(k))[0] = ray_sym_intern("prefix", 6);
+    k->len = 1;
+    ray_t* vals = ray_str_vec_append(ray_vec_new(RAY_STR, 1), "b", 1);
+    TEST_ASSERT_FMT(vals && !RAY_IS_ERR(vals) && vals->type == RAY_STR, "STR vector");
+    ray_t* opts = ray_dict_new(k, vals);
+    TEST_ASSERT_FMT(opts && !RAY_IS_ERR(opts), "dict");
+    ray_t* path = ray_sym(ray_sym_intern("zri_w", 5));
+    ray_t* args[2] = { path, opts };
+    ray_t* res = ray_repl_inspect_fn(args, 2);
+    TEST_ASSERT_FMT(res && !RAY_IS_ERR(res), "inspect failed");
+    ray_t* kk = ray_sym(ray_sym_intern("keys", 4));
+    ray_t* keys = ray_dict_get(res, kk);
+    TEST_ASSERT_FMT(keys && keys->type == RAY_SYM && keys->len == 3, "three keys");
+    const char* want[] = { "ba", "bb", "bx" };
+    for (int64_t i = 0; i < 3; i++) {
+        ray_t* s = ray_sym_str(((int64_t*)ray_data(keys))[i]);
+        TEST_ASSERT_FMT(s && ray_str_len(s) == 2 && memcmp(ray_str_ptr(s), want[i], 2) == 0,
+                        "key %lld", (long long)i);
+    }
+    ray_release(keys);
+    ray_release(kk);
+    ray_release(res);
+    ray_release(opts);
+    ray_release(path);
     PASS();
 }
 
@@ -2172,7 +2402,7 @@ static int run_pty_with_env_and_input(const char* input, int use_poll,
 
     int flags = fcntl(master_fd, F_GETFL, 0);
     if (flags >= 0) fcntl(master_fd, F_SETFL, flags | O_NONBLOCK);
-    usleep(80 * 1000);
+    pty_wait_first_output(master_fd);
 
     if (input && *input) {
         const char* p   = input;
@@ -2476,7 +2706,7 @@ static int run_pty_listen_with_poll(const char* input)
 
     int flags = fcntl(master_fd, F_GETFL, 0);
     if (flags >= 0) fcntl(master_fd, F_SETFL, flags | O_NONBLOCK);
-    usleep(80 * 1000);
+    pty_wait_first_output(master_fd);
 
     if (input && *input) {
         const char* p = input;
@@ -3384,6 +3614,35 @@ static test_result_t test_repl_cli_cores_reject_malformed(void) {
 
 /* ─── Suite definition ───────────────────────────────────────────── */
 
+/* `:h` for update, delete, insert and upsert (#1878): under -U they are
+ * refused only on a named target, so the line says so, and set, refused
+ * whatever its arguments, keeps the plain marker. */
+static test_result_t test_repl_help_restricted_named(void) {
+    ray_repl_t* repl = ray_repl_create(NULL);
+    TEST_ASSERT_NOT_NULL(repl);
+    ray_syscmd_ctx_t ctx = { repl, false };
+    const char* cmds[] = { "h update", "h delete", "h insert", "h upsert", "h set" };
+    char path[256];
+    char buf[8192];
+    int saved = cap_begin(path, sizeof path);
+    for (size_t i = 0; i < sizeof cmds / sizeof cmds[0]; i++) {
+        ray_t* r = ray_syscmd_dispatch(cmds[i], strlen(cmds[i]), &ctx, false);
+        if (r && r != RAY_NULL_OBJ) { if (RAY_IS_ERR(r)) ray_error_free(r); else ray_release(r); }
+    }
+    cap_end(saved, path, buf, sizeof buf);
+    ray_repl_destroy(repl);
+    const char* want[] = {
+        "update: builtin (vary), special form, restricted under -U on a named target\n",
+        "delete: builtin (vary), special form, restricted under -U on a named target\n",
+        "insert: builtin (vary), special form, restricted under -U on a named target\n",
+        "upsert: builtin (vary), special form, restricted under -U on a named target\n",
+        "set: builtin (binary), special form, restricted under -U\n",
+    };
+    for (size_t i = 0; i < sizeof want / sizeof want[0]; i++)
+        TEST_ASSERT_FMT(strstr(buf, want[i]) != NULL, "no \"%s\" in:\n%.1500s", want[i], buf);
+    PASS();
+}
+
 const test_entry_t repl_entries[] = {
 #if defined(__linux__)
     { "repl/cli/cores_are_total",       test_repl_cli_cores_are_total,       NULL,       NULL          },
@@ -3408,6 +3667,10 @@ const test_entry_t repl_entries[] = {
     { "repl/run_file/lazy_result",      test_repl_run_file_lazy_result,      repl_setup, repl_teardown },
     { "repl/run_file/profile_active",   test_repl_run_file_profile_active,   repl_setup, repl_teardown },
     { "repl/run_file/error_trace",      test_repl_run_file_error_with_trace, repl_setup, repl_teardown },
+#ifndef RAY_OS_WINDOWS
+    { "repl/error_line_escaped",        test_repl_error_line_escaped,        repl_setup, repl_teardown },
+    { "repl/report_escaped",            test_repl_report_escaped,            repl_setup, repl_teardown },
+#endif
     { "repl/run/piped/error_trace",     test_repl_run_piped_error_with_trace, repl_setup, repl_teardown },
 
     /* lifecycle */
@@ -3449,6 +3712,8 @@ const test_entry_t repl_entries[] = {
     { "repl/run/piped/timeit_bad_arg",  test_repl_run_piped_timeit_bad_arg,      repl_setup, repl_teardown },
     { "repl/run/piped/help",            test_repl_run_piped_help,                repl_setup, repl_teardown },
     { "repl/run/piped/help_full",       test_repl_run_piped_help_full,           repl_setup, repl_teardown },
+    { "repl/help/name",                 test_repl_help_name,                     repl_setup, repl_teardown },
+    { "repl/inspect/str_vector_opts",   test_repl_inspect_str_vector_opts,       repl_setup, repl_teardown },
     { "repl/run/piped/clear",           test_repl_run_piped_clear,               repl_setup, repl_teardown },
     { "repl/run/piped/listen_no_arg",   test_repl_run_piped_listen_no_arg,       repl_setup, repl_teardown },
     { "repl/run/piped/listen_bad_port", test_repl_run_piped_listen_bad_port,     repl_setup, repl_teardown },
@@ -3480,6 +3745,7 @@ const test_entry_t repl_entries[] = {
 
     /* PTY-driven interactive (run_interactive) coverage */
     { "repl/pty/quit",                       test_repl_pty_quit,                       repl_setup, repl_teardown },
+    { "repl/pty/type_ahead",                 test_repl_pty_type_ahead,                 repl_setup, repl_teardown },
     { "repl/pty/backslash_exit",             test_repl_pty_backslash_exit,             repl_setup, repl_teardown },
     { "repl/pty/eval_then_quit",             test_repl_pty_eval_then_quit,             repl_setup, repl_teardown },
     { "repl/pty/ctrl_d",                     test_repl_pty_ctrl_d,                     repl_setup, repl_teardown },
@@ -3514,6 +3780,7 @@ const test_entry_t repl_entries[] = {
     { "repl/pty/sigint_during_eval",        test_repl_pty_sigint_during_eval,        repl_setup, repl_teardown },
     { "repl/pty/ctrl_c_during_lazy_materialize", test_repl_pty_ctrl_c_during_lazy_materialize, repl_setup, repl_teardown },
     { "repl/run/piped/with_poll_listen",    test_repl_run_piped_with_poll_listen,    repl_setup, repl_teardown },
+    { "repl/help_restricted_named",          test_repl_help_restricted_named,          repl_setup, repl_teardown },
 
     { NULL, NULL, NULL, NULL },
 };

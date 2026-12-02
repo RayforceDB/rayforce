@@ -3,30 +3,31 @@
 Process-level introspection (build, memory, host info) and command-style operations (shell-out, profiler toggle, IPC listener bind, env dump, GC trigger). The dotted `.sys.<name>` builtins are the typed entry points; `.sys.cmd` parses a colon-style command string and dispatches to the same handlers — used by the REPL's `:listen 5000` style commands.
 
 !!! note "Restricted under `-U`"
-    `.sys.exec`, `.sys.cmd`, `.sys.listen`, `.sys.querylog.enable`, `.sys.join.par.min`, `.sys.profile.enable`, `.sys.profile.reset` and `.sys.trust` are `RAY_FN_RESTRICTED` — they can run arbitrary shell commands, change the process's network surface, change server-wide logging, profiling or execution behaviour, or hand restricted callers more rights. The introspection entries (`.sys.args`, `.sys.build`, `.sys.info`, `.sys.mem`, `.sys.prof`, `.sys.profile`, `.sys.querylog`, `.sys.gc`, `.sys.env`, `.sys.timeit`) are unrestricted.
+    `.sys.exec`, `.sys.cmd`, `.sys.listen`, `.sys.querylog.enable`, `.sys.join.par.min`, `.sys.profile.enable`, `.sys.profile.reset` and `.sys.trust` are `RAY_FN_RESTRICTED` — they can run arbitrary shell commands, change the process's network surface, change server-wide logging, profiling or execution behaviour, or hand restricted callers more rights. The introspection entries (`.sys.args`, `.sys.build`, `.sys.info`, `.sys.mem`, `.sys.prof`, `.sys.profile`, `.sys.querylog`, `.sys.querylog.stats`, `.sys.gc`, `.sys.env`, `.sys.timeit`) are unrestricted.
 
 ## Reference
 
 | Function | Arity | Flags | Description |
 |---|---|---|---|
-| [`.sys.args`](#sys-args) | variadic | — | Command-line arguments as a typed dict. |
-| [`.sys.build`](#sys-build) | nullary | — | Version + build date as a dict. |
-| [`.sys.info`](#sys-info) | nullary | — | Host and process facts: cores, page size, total memory, pool size, pid, hostname. |
-| [`.sys.mem`](#sys-mem) | nullary | — | Allocator statistics. |
-| [`.sys.prof`](#sys-prof) | nullary | — | Last profiled query's per-step statistics as a table. |
-| [`.sys.profile`](#sys-profile) | nullary | — | Per-call-site profile of Rayfall code (file, line, function) as a table. |
-| [`.sys.profile.enable`](#sys-profile-enable) | variadic | restricted | Toggle the call profiler. |
-| [`.sys.profile.reset`](#sys-profile-reset) | nullary | restricted | Drop the call profiler's rows. |
-| [`.sys.querylog`](#sys-querylog) | variadic | — | Ambient per-query statistics ring as a table. |
-| [`.sys.querylog.enable`](#sys-querylog-enable) | variadic | restricted | Toggle query-statistics logging. |
-| [`.sys.join.par.min`](#sys-join-par-min) | variadic (0–1) | restricted | Read or set the probe-side row count from which a hash join's probe is split across the pool. |
-| [`.sys.gc`](#sys-gc) | variadic (0–1) | — | Run allocator maintenance and return `0`; `(.sys.gc 1)` also releases free pages now, best effort. |
-| [`.sys.env`](#sys-env) | variadic (0–1) | — | Count or list of globally bound names. |
-| [`.sys.exec`](#sys-exec) | variadic | restricted | Run a shell command; return its exit code, optionally with stdout. |
-| [`.sys.cmd`](#sys-cmd) | unary | restricted | Dispatch a colon-command string. |
-| [`.sys.listen`](#sys-listen) | unary | restricted | Bind an IPC listener on a TCP port. |
-| [`.sys.trust`](#sys-trust) | unary | restricted | Let restricted (`-U`) callers run these lambdas with the restriction lifted. |
-| [`.sys.timeit`](#sys-timeit) | variadic (0–1) | — | Toggle / set the per-expression profiler. |
+| [`.sys.args`](#sys-args) | variadic | — | Application arguments as a typed dict; `user` subdict holds post-`--` args |
+| [`.sys.build`](#sys-build) | nullary | — | Build metadata dict with `version` + `build-date` |
+| [`.sys.info`](#sys-info) | nullary | — | Host and process info (cores, page size, total memory, workers, pid, hostname) |
+| [`.sys.mem`](#sys-mem) | nullary | — | Memory allocator statistics (alloc / peak / slab hits) |
+| [`.sys.prof`](#sys-prof) | nullary | — | Last profiled query's per-step statistics as a table (opt-in via `:t`) |
+| [`.sys.profile`](#sys-profile) | nullary | — | Per-call-site profile of Rayfall code as a table (opt-in via `.sys.profile.enable`) |
+| [`.sys.profile.enable`](#sys-profile-enable) | variadic | restricted | Toggle the call profiler; returns new state |
+| [`.sys.profile.reset`](#sys-profile-reset) | nullary | restricted | Drop the call profiler's rows |
+| [`.sys.querylog`](#sys-querylog) | variadic (0–1) | — | Ambient per-query statistics ring as a table (opt-in via `-Q` / `.sys.querylog.enable`); a `seq` column numbers every logged query from 1, and `(.sys.querylog n)` answers only the rows with `seq >= n` |
+| [`.sys.querylog.stats`](#sys-querylog-stats) | nullary | — | The query-statistics ring's counters: `next` seq, rows `dropped` by the wrap, `capacity` |
+| [`.sys.querylog.enable`](#sys-querylog-enable) | variadic | restricted | Toggle query-statistics logging; returns new state |
+| [`.sys.join.par.min`](#sys-join-par-min) | variadic (0–1) | restricted | Read or set the probe-side rows from which a hash join's probe goes parallel; returns the value in effect |
+| [`.sys.gc`](#sys-gc) | variadic (0–1) | — | Trigger GC / heap flush, returns `0`; mode `1` also releases free pages now, best effort |
+| [`.sys.env`](#sys-env) | variadic (0–1) | — | Number of global bindings (the REPL's `:env` lists them) |
+| [`.sys.exec`](#sys-exec) | variadic | restricted | Execute a shell command; exit code, or `{code, out}` with `'out` |
+| [`.sys.cmd`](#sys-cmd) | unary | restricted | Run a system command by name (`env`, `timeit`, `listen`), or else the string as a shell command, returning its exit code (128 + the signal number for a command a signal killed) |
+| [`.sys.listen`](#sys-listen) | unary | restricted | Bind an IPC listener on a TCP port |
+| [`.sys.trust`](#sys-trust) | unary | restricted | Mark lambdas a restricted (`-U`) caller may run with the restriction lifted, isolated from the caller; returns its argument |
+| [`.sys.timeit`](#sys-timeit) | variadic (0–1) | — | Toggle / set the per-expression profiler |
 
 ## `.sys.args` { #sys-args }
 
@@ -98,13 +99,13 @@ peer can check a stale cursor against:
 ```lisp
 (format "%-%-%" (get (.sys.info) 'hostname)
                 (get (.sys.info) 'pid)
-                (timestamp 'global))
+                (.time.utc))
 ;; => "tp-prod-01-48213-2026.09.18D10:05:59.482917304"
 ```
 
 That identity is worth preferring over a random token because it is
 diagnosable: reading it back tells you which host and which process produced
-it. `(timestamp 'global)` carries the system clock's sub-second part, so two
+it. `(.time.utc)` carries the system clock's sub-second part, so two
 starts rarely share a stamp; pid is what still separates them when they do.
 
 If `hostname` cannot be obtained, it reports `""` rather than failing the whole
@@ -138,6 +139,9 @@ watermark, a few diagnostic counters and the symbol-table size, all `i64`:
 | `sort-perpart-runs` | Diagnostic: partitions processed by the streaming parted `asc:` / `desc:` paths (ordered concat of pre-sorted partitions, or per-partition top-k). |
 | `window-perpart-runs` | Diagnostic: segments processed by the streaming parted window path (the window's partition key includes the table's partition key). |
 | `join-perpart-runs` | Diagnostic: segments processed by the broadcast-streaming join (one side parted, each segment joined against the whole other side). |
+| `sym-map-runs` | Diagnostic: calls of `upper` / `lower` / `trim`, `substr` at scalar bounds, `replace` with atom arguments or `concat` with constants over a SYM column of 4096 rows or more that ran once per distinct symbol — one per call, not per symbol. |
+| `sym-map-row-runs` | Diagnostic: of those, the calls over a column whose dictionary has more than 64 entries per row (a few rows of a column over a large symbol table): the rows are transformed, no pass over the dictionary. |
+| `sym-map-same-runs` | Diagnostic: of those, the calls in which every symbol mapped to its own string (`trim` of trimmed text, `lower` of lowercase): the column is the result, nothing interned. |
 | `sym-count` | Entries in the global symbol table. |
 | `sym-bytes` | Bytes held by the symbol table's string arena (every interned name). |
 
@@ -167,6 +171,7 @@ symbol table where it found it.
 ;;     group-perpart-runs: 0, group-boxed-i64-runs: 0, asof-perpart-runs: 0,
 ;;     sort-perpart-runs: 0,
 ;;     window-perpart-runs: 0, join-perpart-runs: 0,
+;;     sym-map-runs: 0, sym-map-row-runs: 0, sym-map-same-runs: 0,
 ;;     sym-count: 424, sym-bytes: 30336}
 ```
 
@@ -308,8 +313,10 @@ whether profiling is on does not change. Returns null. Restricted under `-U`.
 
 ## `.sys.querylog` { #sys-querylog }
 
-Signature: `(.sys.querylog)`. Returns the **query-statistics ring** as a table —
-one row per completed query, oldest first, capped at the ring capacity (4096).
+Signature: `(.sys.querylog)` or `(.sys.querylog n)`. Returns the
+**query-statistics ring** as a table — one row per completed query, oldest
+first, capped at the ring capacity (4096). With `n`, only the kept rows whose
+`seq` is `n` or more.
 This is the ambient, server-side statistics feed: when logging is enabled the
 server records a summary of every query it handles, and you read it back with an
 ordinary query (an IPC client needs no extra protocol). The model mirrors a
@@ -322,10 +329,10 @@ logging is enabled with the `-Q` startup flag or `(.sys.querylog.enable 1)`.
 
 | Column | Meaning |
 |---|---|
-| `time` | Wall-clock time the query finished (timestamp). |
+| `seq` | The row's number among all queries logged since the process started: 1, 2, 3, … with no gap and no repeat, whichever connection a query came from. |
+| `time` | Wall-clock time the query finished (timestamp, nanosecond resolution). |
 | `duration-ms` | Total wall time to answer the query. |
 | `result-rows` | Rows in the result (a scalar counts as 1). |
-| `output-kib` | Serialized result footprint, KiB. |
 | `memory-kib` | Net process allocation across the query, KiB. |
 | `workers` | Worker threads that ran a task. |
 | `parallelism` | Effective parallelism = worker busy time ÷ wall time. |
@@ -335,7 +342,7 @@ logging is enabled with the `-Q` startup flag or `(.sys.querylog.enable 1)`.
 ```lisp
 ;; start the server with -Q 1 (or toggle at runtime), then:
 (.sys.querylog)
-;; a table: time | duration-ms | result-rows | output-kib | memory-kib |
+;; a table: seq | time | duration-ms | result-rows | memory-kib |
 ;;          workers | parallelism | status | query
 
 ;; it is a normal table, so query it — slowest queries first:
@@ -347,6 +354,33 @@ logging is enabled with the `-Q` startup flag or `(.sys.querylog.enable 1)`.
 
 Capturing a row adds no measurable cost to a query, and logging is off by
 default — the disabled path is a single predicted branch.
+
+**Reading incrementally.** A poller keeps the `seq` it has read up to and asks
+for the rows after it: `(.sys.querylog (+ upto 1))` builds only those rows, so a
+poll costs what is new, not the whole ring, and a `select` of the columns it
+needs leaves the `query` text out. `n` past the next `seq` gives an empty table
+with the same columns; `n` below the oldest kept row gives every kept row. A
+negative `n` is a `domain` error and anything but an `i64` a `type` error. When
+the first row's `seq` is above the `n` asked for, the ring wrapped in between
+and the difference is the number of rows lost.
+
+```lisp
+(set upto 0)
+(set rows (select {seq: seq status: status duration-ms: duration-ms from: (.sys.querylog (+ upto 1))}))
+(set lost (if (> (count rows) 0) (- (first (at rows 'seq)) (+ upto 1)) 0))
+(set upto (if (> (count rows) 0) (last (at rows 'seq)) upto))
+```
+
+## `.sys.querylog.stats` { #sys-querylog-stats }
+
+Signature: `(.sys.querylog.stats)`. Returns the ring's counters as a dict:
+`next`, the `seq` the next logged query will get; `dropped`, the rows
+overwritten since the process started (logged beyond the capacity); and
+`capacity`, 4096. Unrestricted, like `.sys.querylog`.
+
+```lisp
+(.sys.querylog.stats)   ;; => {next:4201 dropped:104 capacity:4096}
+```
 
 ## `.sys.querylog.enable` { #sys-querylog-enable }
 
@@ -490,7 +524,7 @@ or did not complete), `oom`.
 
 ## `.sys.cmd` { #sys-cmd }
 
-Signature: `(.sys.cmd "name args")`. Parses a colon-style command name (without the leading `:`) and dispatches. Names supported: `timeit`/`t`, `listen`, `env`, `clear`, `help`/`?`, `q`/`quit`. Unknown names fall back to `system()` (so `(.sys.cmd "ls /tmp")` works too).
+Signature: `(.sys.cmd "name args")`. Parses a colon-style command name (without the leading `:`) and dispatches. Names supported: `timeit`/`t`, `listen`, `env`, `clear`, `help`/`?`, `q`/`quit`. An unknown name hands the whole string to the shell (so `(.sys.cmd "ls /tmp")` works too) and returns the command's **exit code**, as [`.sys.exec`](#sys-exec) does: the code of a normal exit, and `128 + signum` for a command a signal killed (`143` for `SIGTERM`).
 
 `clear`, `help`, and `q` are REPL-only — invoking them from a script returns a `domain` error rather than silently no-op'ing.
 
@@ -498,7 +532,15 @@ Signature: `(.sys.cmd "name args")`. Parses a colon-style command name (without 
 (.sys.cmd "listen 5000")   ;; => listener id
 (.sys.cmd "env")           ;; => binding count
 (.sys.cmd "timeit 1")      ;; => 1   (profiler enabled)
+(.sys.cmd "exit 3")        ;; => 3   (the shell's exit code)
 ```
+
+!!! warning "Behaviour change"
+    Before this, the shell fallback returned the raw `waitpid`-encoded status
+    `system()` gives, so `(.sys.cmd "exit 3")` was `768`, `(.sys.cmd "false")`
+    was `256`, and a command killed by `SIGTERM` was `15`. Success was `0`
+    either way, so code that only checks for zero is unaffected; code
+    comparing against an encoded value needs updating.
 
 ## `.sys.listen` { #sys-listen }
 
@@ -556,4 +598,4 @@ Signature: `(.sys.timeit [flag])`. Toggles the per-expression profiler. Calling 
 
 - [`.os.*`](os.md) — filesystem and env-variable primitives that don't shell out.
 - [`.ipc.*`](ipc.md) — the client side; `.sys.listen` binds the server.
-- [`.time.*`](time.md) — `.time.now` / `.time.timer.set` for measurement and scheduling without the profiler.
+- [`.time.*`](time.md) — `.time.mono` / `.time.timer.set` for measurement and scheduling without the profiler.

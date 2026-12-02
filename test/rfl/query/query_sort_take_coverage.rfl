@@ -332,11 +332,13 @@
 (select {c: (count x) by: (+ nosuch 1) from: Trk}) !- schema
 (select {c: (count x) by: (reverse nosuch) from: Trk where: (> x 1)}) !- schema
 (select {c: (count x) by: (nosuchfn x) from: Trk}) !- name
-;; a name the key binds itself, by let or set in a do, is no column; a key
-;; that binds names is left to the evaluator, which reports any unknown one
+;; a name the key binds itself, by let or set in a do, is no column: the
+;; do's earlier forms run first, once, and its last form is then planned as
+;; if it stood alone, so an unknown column in it reads as schema, as above,
+;; and a name read before the form that binds it is unknown (#1650)
 (value (select {c: (count x) by: (do (let qk x) (reverse qk)) from: Trk})) -- (value (select {c: (count x) by: (reverse x) from: Trk}))
 (at (select {c: (count x) by: (do (set qkg x) (reverse qkg)) from: Trk}) (quote c)) -- [2 2 1 1]
-(select {c: (count x) by: (do (let qk x) (reverse nosuch)) from: Trk}) !- name
+(select {c: (count x) by: (do (let qk x) (reverse nosuch)) from: Trk}) !- schema
 (select {c: (count x) by: (do (reverse qk2) (let qk2 x)) from: Trk}) !- name
 ;; a name bound inside nested forms, by set or let in a do, an if, or
 ;; through a binder called by another name, is the evaluator's to resolve:
@@ -870,12 +872,10 @@
 (set Lwm (list [true false true false true true]))
 (set gwm (fn [] [true false true false true true]))
 (set cyl (fn [t] (at t 'y)))
-(select {x: x from: Qlc where: (first Lwm) desc: x take: 3}) !- schema
-(select {x: x from: Ulc where: (first Lwm) desc: x take: 3}) !- schema
-;; xfail BUG: the first of a global list holding a mask raises schema
-;; ("column 'Lwm' not found") in a where: on the flat table too, where it
-;; should filter by the mask
-;; (at (select {x: x from: Ulc where: (first Lwm) desc: x take: 3}) 'x) -- [6 5 3]
+;; a global list is one whole value (#1570): its first is the mask, which
+;; filters the rows, parted and flat alike
+(at (select {x: x from: Qlc where: (first Lwm) desc: x take: 3}) 'x) -- [6 5 3]
+(at (select {x: x from: Ulc where: (first Lwm) desc: x take: 3}) 'x) -- [6 5 3]
 (at (select {x: x from: Qlc where: (gwm) desc: x take: 3}) 'x) -- [6 5 3]
 (select {x: x from: Qlc where: (gwm) asc: x}) -- (select {x: x from: Ulc where: (gwm) asc: x})
 (at (select {x: x from: Qlc where: (in y (cyl (select {y: y from: Qlc where: (> x 4)}))) desc: x take: 3}) 'x) -- [6 5]
@@ -1016,7 +1016,7 @@
 (- (at (.sys.mem) 'sort-perpart-runs) Brw) -- 2
 ;; the clock verbs read the clock, not a row: answered on the whole table
 (set Brw (at (.sys.mem) 'sort-perpart-runs))
-(at (select {x: x from: Pwr where: (< 0 (as 'I64 (timestamp 'local))) desc: x take: 2}) 'x) -- [6 5]
+(at (select {x: x from: Pwr where: (< 0 (as 'I64 (.time.local))) desc: x take: 2}) 'x) -- [6 5]
 (- (at (.sys.mem) 'sort-perpart-runs) Brw) -- 0
 ;; a concat of collections is not row-wise (it changes the length)
 (set Brw (at (.sys.mem) 'sort-perpart-runs))
@@ -1120,14 +1120,15 @@
 (value (cdkw Tcd Kcd)) -- (value ((fn [tbl k] (select {c: (count y) by: k from: tbl where: (> y 15)})) Tcd Kcd))
 ;; a bound list is a collection; a bound vector of another length than the
 ;; table is a length error, as in every aggregate (#1462); an operand over a
-;; column of another length (a take of it) has no value for some rows: the
-;; per-group kernel read past it
+;; column that gives no value per row (a take of it) is each group's, as in
+;; every other aggregate (#1803): the per-group kernel read past it whole
 (set Tln (table [k y] (list (% (til 1000) 10) (til 1000))))
 (cdl Tln (list "a" "b")) -- (cdz Tln (list "a" "b"))
 (distinct (cdl Tln (list "a" "b"))) -- [2]
 (cdl Tln [1 2]) !- length
 (cdl Thc [1 2]) !- length
-(select {c: (count (distinct (take y 2))) by: k from: Tln}) !- length
+(at (select {c: (count (distinct (take y 2))) by: k from: Tln}) 'c) -- [2 2 2 2 2 2 2 2 2 2]
+(at (select {c: (count (distinct (take y 2))) by: k from: Tln}) 'c) -- (at (select {c: (count (take y 2)) by: k from: Tln}) 'c)
 ;; a named key must have one value per row of the table, under a where: too
 ;; (a key as long as the rows the where: keeps is no key of the table)
 ((fn [t k] (select {c: (count (distinct y)) by: k from: t where: (> y 15)})) Tcd [7 7 8 8]) !- length

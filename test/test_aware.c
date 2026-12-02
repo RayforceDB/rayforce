@@ -31,7 +31,6 @@
 #include "table/sym.h"
 #include "table/table.h"
 #include "core/runtime.h"
-#include "lang/format.h"
 #include "store/col.h"
 #include "ops/idxop.h"      /* RAY_IDX_DICT */
 #include "store/enc.h"
@@ -43,6 +42,8 @@
 #include "lang/env.h"
 #include "store/splay.h"
 #include "store/part.h"
+#include "lang/parse.h"
+#include "lang/eval.h"
 #include "ops/colgather.h"
 #include "ops/agg_engine.h"   /* agg_route_stats: the first-n route */
 #include "core/pool.h"      /* ray_cancel */
@@ -65,6 +66,7 @@ static uint8_t* g_img; static size_t g_len;
 static void aw_setup(void)    { g_awrt = ray_runtime_create(0, NULL); (void)ray_test_rm_rf(aw_root()); (void)ray_test_mkdir_p(aw_root()); }
 static void aw_teardown(void) {
     ray_test_hooks_off(); ray_encw_test_force(-1);
+    ray_agg_engine_v2 = true;   /* a test that turned the v2 engine off and failed */
     free(g_img); g_img = NULL; g_len = 0;
     (void)ray_test_rm_rf(aw_root()); ray_runtime_destroy(g_awrt);
 }
@@ -2993,6 +2995,136 @@ static test_result_t test_gather_sym_points(void) {
     PASS();
 }
 
+/* A few rows of an encoded STR column are read cell by cell: no vector of
+ * strings is decoded for them, by a selection and by row ids, and the cells
+ * are what generation 0 gives.  The columns: d a dictionary, f FSST with
+ * short cells, c one string in every row, w FSST with cells from a few
+ * bytes to over two kilobytes (past the gather's own room, and growing, so
+ * the room is taken from the heap and taken again larger), e all empty.
+ * The encodings a writer chooses for these are asserted below; a CONST or a
+ * RAW vector of strings it does not choose for any of them.  And a parted column made anew
+ * over segments that are already decoded, as a pruned source is, reads
+ * those decodes in place.  Before, a string was reached only by decoding
+ * its whole vector, on every query. */
+static test_result_t test_gather_str_points(void) {
+    static const int64_t np[2] = { 3000, 5000 };
+    for (int gen = 0; gen <= 2; gen += 2)
+        for (int p = 0; p < 2; p++) {
+            char q[2600];
+            snprintf(q, sizeof q, "(.db.splayed.set \"" AW_TMP "/st%d/2024.01.0%d/t/\" "
+                     "(table [k d f c w e] (list (+ %lld (til %lld)) "
+                     "(map (fn [j] (if (== 0 (%% j 11)) \"\" (at [\"a string long enough to be pooled, one\" \"short\" \"another string long enough to be pooled\"] (%% j 3)))) (+ %lld (til %lld))) "
+                     "(map (fn [j] (if (== 0 (%% j 13)) \"\" (format \"a line of the journal, row %% of many, in words that repeat again and again and again\" (* j 7919)))) (+ %lld (til %lld))) "
+                     "(take [\"the same string, long enough to be pooled, in every row\"] %lld) "
+                     "(map (fn [j] (str-join (take [\"words of a line that grows,\"] (+ 1 (%% (* j 37) 90))) (format \" %% \" j))) (+ %lld (til %lld))) "
+                     "(take [\"\"] %lld))) "
+                     "\"" AW_TMP "/st%d/.sym\" {compress: %s})", gen, p + 1, (long long)(p ? np[0] : 0), (long long)np[p],
+                     (long long)(p ? np[0] : 0), (long long)np[p], (long long)(p ? np[0] : 0), (long long)np[p],
+                     (long long)np[p], (long long)(p ? np[0] : 0), (long long)np[p], (long long)np[p],
+                     gen, gen ? "true" : "false");
+            aw_eval_ok(q);
+        }
+    ray_t* tp[2] = { aw_eval("(.db.parted.get \"" AW_TMP "/st0\" 't)"), aw_eval("(.db.parted.get \"" AW_TMP "/st2\" 't)") };
+    TEST_ASSERT_TRUE(tp[0] && tp[1] && !RAY_IS_ERR(tp[0]) && !RAY_IS_ERR(tp[1]));
+    static const char* const cols[] = { "d", "f", "c", "w", "e" };
+    enum { NC = 5 };
+    /* the encodings the three columns took: the cell read has an arm for each */
+    int64_t encs[16] = { 0 };
+    for (int c = 0; c < NC; c++) {
+        ray_t* encv = ray_table_get_col_enc(tp[1], ray_sym_intern(cols[c], 1));
+        TEST_ASSERT_FMT(encv != NULL, "%s is not encoded", cols[c]);
+        for (int64_t sg = 0; ; sg++) {
+            ray_t* seg = ray_enccol_seg(encv, sg);
+            if (!seg) break;
+            ray_enccol_t* e = ray_enccol_of(seg);
+            for (int64_t v = 0; e && v * RAY_ENC_VEC < e->len; v++) {
+                int enc = ray_enccol_descs(e, v / RAY_ENC_VECS_PER_CHUNK)[v % RAY_ENC_VECS_PER_CHUNK].encoding;
+                if (enc >= 0 && enc < 16) encs[enc]++;
+            }
+        }
+    }
+    /* (a column of one string takes a dictionary of one entry) */
+    TEST_ASSERT_FMT(encs[RAY_ENC_STR_DICT] > 0 && encs[RAY_ENC_FSST] > 0,
+                    "STR_DICT %lld, FSST %lld, CONST %lld, RAW %lld", (long long)encs[RAY_ENC_STR_DICT],
+                    (long long)encs[RAY_ENC_FSST], (long long)encs[RAY_ENC_CONST], (long long)encs[RAY_ENC_RAW]);
+    const int64_t n = np[0] + np[1];
+    ray_t* pred = ray_vec_new(RAY_BOOL, n); pred->len = n;
+    memset(ray_data(pred), 0, (size_t)n);
+    int64_t ids[128], ni = 0;
+    for (int64_t r = 0; r < n; r++)
+        if (r % 997 == 5 || (r >= 2998 && r <= 3001) || r == n - 1 || r == 0 || r == 13 * 11) {
+            ((uint8_t*)ray_data(pred))[r] = 1;
+            if (ni < 128) ids[ni++] = r;
+        }
+    for (int64_t i = 0; i < ni / 2; i++) { int64_t x = ids[i]; ids[i] = ids[ni - 1 - i]; ids[ni - 1 - i] = x; }  /* unsorted */
+    ray_t* sel = ray_rowsel_from_pred(pred);
+    TEST_ASSERT_NOT_NULL(sel);
+    for (int c = 0; c < NC; c++) {
+        ray_t* refs[2];
+        for (int w = 0; w < 2; w++) {
+            char q[1600];
+            if (w) {
+                char lst[128 * 8] = "[";
+                for (int64_t i = 0; i < ni; i++)
+                    snprintf(lst + strlen(lst), sizeof lst - strlen(lst), "%s%lld", i ? " " : "", (long long)ids[i]);
+                strcat(lst, "]");
+                snprintf(q, sizeof q, "(at (at (.db.parted.get \"" AW_TMP "/st0\" 't) '%s) %s)", cols[c], lst);
+            } else {
+                snprintf(q, sizeof q, "(at (at (.db.parted.get \"" AW_TMP "/st0\" 't) '%s) (where (or (== 5 (%% (til %lld) 997)) "
+                         "(and (>= (til %lld) 2998) (<= (til %lld) 3001)) (== (til %lld) %lld) (== (til %lld) 0) (== (til %lld) 143))))",
+                         cols[c], (long long)n, (long long)n, (long long)n, (long long)n, (long long)(n - 1), (long long)n, (long long)n);
+            }
+            refs[w] = aw_eval(q);
+            TEST_ASSERT_FMT(refs[w] && !RAY_IS_ERR(refs[w]), "%s: %s", q, ray_error_msg());
+        }
+        for (int g = 0; g < 2; g++) {
+            ray_col_src_t s;
+            ray_t* out[2];
+            TEST_ASSERT_NULL(ray_table_col_src(tp[g], ray_sym_intern(cols[c], 1), &s));
+            ray_enc_counters_reset();
+            TEST_ASSERT_NULL(ray_col_gather_sel(&s, sel, &out[0]));
+            TEST_ASSERT_NULL(ray_col_gather_rows(&s, ids, ni, &out[1]));
+            ray_col_src_release(&s);
+            ray_enc_counters_t k; ray_enc_counters_get(&k);
+            if (g)
+                TEST_ASSERT_FMT(k.decoded_bytes == 0 && k.materialized == 0, "%s: decoded %llu bytes, materialized %llu",
+                                cols[c], (unsigned long long)k.decoded_bytes, (unsigned long long)k.materialized);
+            AW_GATHER_REF(out[0], refs[0], false, cols[c]);
+            AW_GATHER_REF(out[1], refs[1], false, cols[c]);
+            ray_release(out[0]); ray_release(out[1]);
+        }
+        /* The segments decoded, and a parted column made anew over them: the
+         * decodes are read where they are, nothing is decoded again. */
+        ray_t* encv = ray_table_get_col_enc(tp[1], ray_sym_intern(cols[c], 1));
+        for (int64_t sg = 0; ; sg++) {
+            ray_t* seg = ray_enccol_seg(encv, sg);
+            if (!seg) break;
+            ray_t* dec = ray_enccol_materialize(seg);
+            TEST_ASSERT_FMT(dec && !RAY_IS_ERR(dec), "%s: segment %lld does not decode", cols[c], (long long)sg);
+        }
+        ray_t* anew = ray_enccol_parted_new(ray_enccol_of(encv)->wrapper);
+        TEST_ASSERT_TRUE(anew && !RAY_IS_ERR(anew));
+        ray_col_src_t s;
+        ray_t* out[2];
+        TEST_ASSERT_NULL(ray_col_src_bind(anew, &s));
+        ray_enc_counters_reset();
+        TEST_ASSERT_NULL(ray_col_gather_sel(&s, sel, &out[0]));
+        TEST_ASSERT_NULL(ray_col_gather_rows(&s, ids, ni, &out[1]));
+        ray_col_src_release(&s);
+        ray_enc_counters_t k; ray_enc_counters_get(&k);
+        TEST_ASSERT_FMT(k.decoded_bytes == 0 && k.materialized == 0, "%s over decoded segments: decoded %llu bytes, materialized %llu",
+                        cols[c], (unsigned long long)k.decoded_bytes, (unsigned long long)k.materialized);
+        AW_GATHER_REF(out[0], refs[0], false, cols[c]);
+        AW_GATHER_REF(out[1], refs[1], false, cols[c]);
+        ray_release(out[0]); ray_release(out[1]);
+        ray_release(anew);
+        ray_release(refs[0]); ray_release(refs[1]);
+    }
+    ray_rowsel_release(sel); ray_release(pred);
+    ray_release(tp[0]); ray_release(tp[1]);
+    PASS();
+}
+
 /* Task 10b: HEAD(SORT) under a lazy selection over a parted table (late
  * materialization).  The keys are compacted and top-k'd, then only the
  * winners' rows of every column gathered: the answer is the full sort's
@@ -3134,6 +3266,193 @@ static bool aw_rows_same(const char* q, int64_t k) {
     return ok;
 }
 
+/* A select whose only clauses are where: (and take:), read by an outer
+ * select that names its columns, gathers only those columns (#1691): the
+ * filter used to gather every column of every row it kept, on a parted table
+ * every column of every partition.  Each shape matches the form that lists
+ * the columns itself, on a table in memory, splayed in both generations and
+ * parted in both generations with an empty partition, with nulls. */
+static test_result_t test_filter_only_columns(void) {
+#define AW_FO_COLS(R) "(table [r a b w x y] (list " R " (% " R " 3) (% (* " R " 7) 5) " \
+    "(+ (* 0.5 " R ") (at [0.0 0Nf] (+ 0 (== 0 (% " R " 11))))) (+ (% " R " 100) (at [0 0N] (+ 0 (== 0 (% " R " 13))))) " \
+    "(as 'SYMBOL (at [\"p\" \"q\" \"\"] (% " R " 3)))))"
+    aw_eval_ok("(set X (table [r] (list (til 90000))))");
+    aw_eval_ok("(set M " AW_FO_COLS("(at X 'r)") ")");
+    aw_eval_ok("(.db.splayed.set \"" AW_TMP "/fos0/\" M {compress: false})");
+    aw_eval_ok("(.db.splayed.set \"" AW_TMP "/fos2/\" M {compress: true})");
+    for (int gen = 0; gen < 2; gen++)
+        for (int p = 0; p < 4; p++) {
+            char q[1400];
+            snprintf(q, sizeof q, "(set X (table [r] (list (+ %d (til %d)))))", p * 30000, p < 3 ? 30000 : 0);
+            aw_eval_ok(q);
+            snprintf(q, sizeof q, "(.db.splayed.set \"" AW_TMP "/fop%d/2024.01.0%d/t/\" %s \"" AW_TMP "/fop%d/.sym\" {compress: %s})",
+                     gen * 2, p + 1, AW_FO_COLS("(at X 'r)"), gen * 2, gen ? "true" : "false");
+            aw_eval_ok(q);
+        }
+#undef AW_FO_COLS
+    static const char* const srcs[] = {
+        "M", "(.db.splayed.get \"" AW_TMP "/fos0/\")", "(.db.splayed.get \"" AW_TMP "/fos2/\")",
+        "(.db.parted.get \"" AW_TMP "/fop0/\" 't)", "(.db.parted.get \"" AW_TMP "/fop2/\" 't)",
+    };
+    /* the fast form, the form listing its columns, the columns it reads */
+    static const char* const q[][3] = {
+        { "(select {from: (select {from: S where: (== a 1)}) by: b n: (count r) m: (max x)})",
+          "(select {from: (select {b: b r: r x: x from: S where: (== a 1)}) by: b n: (count r) m: (max x)})", "3" },
+        { "(select {n: (sum w) m: (max r) from: (select {from: S where: (and (== a 2) (> x 40)) take: 500})})",
+          "(select {n: (sum w) m: (max r) from: (select {w: w r: r from: S where: (and (== a 2) (> x 40)) take: 500})})", "2" },
+        { "(select {n: (count y) c: (first y) from: (select {from: S where: (> r 89990)}) by: y})",
+          "(select {n: (count y) c: (first y) from: (select {y: y from: S where: (> r 89990)}) by: y})", "1" },
+        /* a symbol literal in the outer select keeps the narrowing: its
+         * name is kept, whatever it names (#1746) */
+        { "(select {from: (select {from: S where: (== a 1)}) by: b n: (sum (== y 'p))})",
+          "(select {from: (select {b: b y: y from: S where: (== a 1)}) by: b n: (sum (== y 'p))})", "2" },
+        { "(select {from: (select {from: S where: (== a 1)}) by: b n: (sum (== y (quote p)))})",
+          "(select {from: (select {b: b y: y from: S where: (== a 1)}) by: b n: (sum (== y (quote p)))})", "2" },
+        { "(select {from: (select {from: S where: (== a 1)}) by: b n: (sum (in y ['p 'q]))})",
+          "(select {from: (select {b: b y: y from: S where: (== a 1)}) by: b n: (sum (in y ['p 'q]))})", "2" },
+        { "(select {from: (select {from: S where: (== a 2)}) where: (== y 'q) by: b n: (count r)})",
+          "(select {from: (select {b: b y: y r: r from: S where: (== a 2)}) where: (== y 'q) by: b n: (count r)})", "3" },
+        { "(select {from: (select {from: S where: (== a 2) take: 800}) n: (count r) m: (first (== y 'p))})",
+          "(select {from: (select {r: r y: y from: S where: (== a 2) take: 800}) n: (count r) m: (first (== y 'p))})", "2" },
+        /* a symbol-vector by: names its columns too */
+        { "(select {n: (count r) from: (select {from: S where: (== a 1)}) by: [b y]})",
+          "(select {n: (count r) from: (select {b: b y: y r: r from: S where: (== a 1)}) by: [b y]})", "3" },
+        { "(select {r: r from: (select {from: S where: (== a 7)})})",
+          "(select {r: r from: (select {r: r from: S where: (== a 7)})})", "1" },
+    };
+    for (size_t si = 0; si < sizeof srcs / sizeof *srcs; si++) {
+        char buf[600];
+        snprintf(buf, sizeof buf, "(set S %s)", srcs[si]);
+        aw_eval_ok(buf);
+        for (size_t k = 0; k < sizeof q / sizeof *q; k++) {
+            uint64_t g0 = ray_filter_test_cols_gathered();
+            ray_t* a = aw_eval(q[k][0]);
+            uint64_t gathered = ray_filter_test_cols_gathered() - g0;
+            ray_t* b = aw_eval(q[k][1]);
+            TEST_ASSERT_FMT(a && !RAY_IS_ERR(a) && b && !RAY_IS_ERR(b), "%s on %s failed", q[k][0], srcs[si]);
+            ray_t* fa = ray_fmt(a, 0); ray_t* fb = ray_fmt(b, 0);
+            bool same = ray_str_len(fa) == ray_str_len(fb) && memcmp(ray_str_ptr(fa), ray_str_ptr(fb), ray_str_len(fa)) == 0;
+            TEST_ASSERT_FMT(same, "%s on %s: %.*s, listing its columns: %.*s", q[k][0], srcs[si],
+                            (int)ray_str_len(fa), ray_str_ptr(fa), (int)ray_str_len(fb), ray_str_ptr(fb));
+            ray_release(fa); ray_release(fb); ray_release(a); ray_release(b);
+            /* In memory and splayed generation 0 the two selects merge into
+             * one (select_merge), whose filter gathers nothing but a 64-row
+             * probe of every column; the rest filter the inner select. */
+            if (si < 2) continue;
+            TEST_ASSERT_FMT(gathered <= (uint64_t)atoi(q[k][2]), "%s on %s: the filter gathered %llu columns, it reads %s",
+                            q[k][0], srcs[si], (unsigned long long)gathered, q[k][2]);
+        }
+    }
+    aw_eval_ok("(set S 0)"); aw_eval_ok("(set M 0)"); aw_eval_ok("(set X 0)");
+    PASS();
+}
+
+/* An unordered take of a few groups under a where: finds its groups before
+ * the where: has run over every row (#1695): the first-N route tests the
+ * filter at the rows its first pass reads and at the rows of the N groups
+ * its second pass finds, not over the table.  Each shape gives what the same
+ * group over the materialized where: gives, in memory and over a compressed
+ * splayed copy (keys read through their sources), and the rows tested are
+ * counted (ray_agg_test_firstn_where_rows): a filter that keeps most rows is
+ * tested at a few thousand of the 400000; one that keeps few, or a key with
+ * fewer groups than the take, declines and runs the filter as before. */
+static test_result_t test_firstn_where_deferred(void) {
+    aw_eval_ok("(set N 400000)");
+    aw_eval_ok("(set M (table [k s f v] (list (% (* (til N) 7919) 50000) (at ['a 'b 'c 'd 'e 'f 'g] (% (til N) 7)) "
+               "(% (til N) 10) (+ (- (% (* (til N) 31) 1000) 500) (at [0 0N] (+ 0 (== 0 (% (til N) 37))))))))");
+    aw_eval_ok("(.db.splayed.set \"" AW_TMP "/fw2/\" M {compress: true})");
+    static const char* const srcs[] = { "M", "(.db.splayed.get \"" AW_TMP "/fw2/\")" };
+    /* the shape with its where: as W; the rows it may test: -1 at least one
+     * and under N/8, else at most that many */
+    static const struct { const char* q; const char* w; int64_t rows; } c[] = {
+        { "(select {c: (count v) s: (sum v) mn: (min v) mx: (max v) by: k from: W take: 10})", "(> f 0)", -1 },
+        { "(select {c: (count v) a: (avg v) by: [k s] from: W take: 50})", "(and (> f 0) (> v -400))", -1 },
+        { "(select {c: (count v) by: k from: W take: 1000})", "(>= f 2)", -1 },
+        { "(select {c: (count v) by: k from: W take: 10})", "(== f 0)", RAY_MORSEL_ELEMS },
+        { "(select {c: (count v) by: s from: W take: 10})", "(> f 0)", 0 },
+        /* within compares one shared operand twice: each test of the rows
+         * reads it computed over those rows, not a memo of other ones */
+        { "(select {c: (count v) mx: (max v) by: k from: W take: 10})", "(within (+ v f) [-450 600])", -1 },
+        { "(select {c: (count v) by: k from: W take: 10})", "(within (+ v f) [0 40])", RAY_MORSEL_ELEMS },
+    };
+    for (size_t si = 0; si < sizeof srcs / sizeof *srcs; si++)
+        for (size_t k = 0; k < sizeof c / sizeof *c; k++) {
+            char fast[600], slow[600], buf[700];
+            snprintf(buf, sizeof buf, "(set S %s)", srcs[si]);
+            aw_eval_ok(buf);
+            /* "from: W" spelled as the select's own where: and as a materialized one */
+            const char* at = strstr(c[k].q, "from: W");
+            snprintf(fast, sizeof fast, "%.*sfrom: S where: %s%s", (int)(at - c[k].q), c[k].q, c[k].w, at + 7);
+            snprintf(slow, sizeof slow, "%.*sfrom: (select {from: S where: %s})%s", (int)(at - c[k].q), c[k].q, c[k].w, at + 7);
+            uint64_t r0 = ray_agg_test_firstn_where_rows();
+            ray_t* a = aw_eval(fast);
+            uint64_t rows = ray_agg_test_firstn_where_rows() - r0;
+            ray_t* b = aw_eval(slow);
+            TEST_ASSERT_FMT(a && !RAY_IS_ERR(a) && b && !RAY_IS_ERR(b), "%s on %s failed", fast, srcs[si]);
+            ray_t* fa = ray_fmt(a, 0); ray_t* fb = ray_fmt(b, 0);
+            bool same = ray_str_len(fa) == ray_str_len(fb) && memcmp(ray_str_ptr(fa), ray_str_ptr(fb), ray_str_len(fa)) == 0;
+            TEST_ASSERT_FMT(same, "%s on %s: %.*s, over the materialized where: %.*s", fast, srcs[si],
+                            (int)ray_str_len(fa), ray_str_ptr(fa), (int)ray_str_len(fb), ray_str_ptr(fb));
+            ray_release(fa); ray_release(fb); ray_release(a); ray_release(b);
+#ifdef DEBUG   /* the counter counts in debug builds */
+            if (c[k].rows < 0)
+                TEST_ASSERT_FMT(rows > 0 && rows < 400000 / 8, "%s on %s: the where: was tested at %llu rows",
+                                fast, srcs[si], (unsigned long long)rows);
+            else
+                TEST_ASSERT_FMT(rows <= (uint64_t)c[k].rows, "%s on %s: the where: was tested at %llu rows",
+                                fast, srcs[si], (unsigned long long)rows);
+#else
+            (void)rows;
+#endif
+        }
+    aw_eval_ok("(set S 0)"); aw_eval_ok("(set M 0)");
+    PASS();
+}
+
+/* The grouped select's plans for grade and rank verbs (#1414), asserted by
+ * route rather than by wall time (#1729): a shape the planner keeps on the
+ * group node or on the row-aligned scatter evaluates nothing once per group
+ * (ray_query_test_group_evals); a whole-column verb that must see its
+ * group's rows does.  A row-local output nested past the bounded walk's
+ * depth stays row-aligned; (first (asc v)) is planned as (min v), and
+ * (count (iasc w)) and (count (rank w)) as (count w). */
+static test_result_t test_grouped_grade_routes(void) {
+    aw_eval_ok("(set n5 20000)");
+    aw_eval_ok("(set K5 (table [k v w] (list (at (as 'SYM (map (fn [i] (format \"k%\" i)) (til 4000))) (% (* (til n5) 7919) 4000)) "
+               "(% (* (til n5) 104729) 1000003) (as 'I64 (map (fn [i] (if (== 0 (% i 9)) 0N i)) (til n5))))))");
+    static const struct { const char* out; bool per_group; } c[] = {
+        { "(+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 v))))))))))))))))))))", false },
+        { "(+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 v))))))))))))))))", false },
+        { "(first (asc v))", false },
+        { "(min v)", false },
+        { "(count (iasc w))", false },
+        { "(count (rank w))", false },
+        { "(count w)", false },
+        /* whole-column verbs that need their group: evaluated per group */
+        { "(rank w)", true },
+        { "(sum (rank w))", true },
+        { "(count (xrank 0 w))", true },
+    };
+    for (size_t i = 0; i < sizeof c / sizeof *c; i++) {
+        char q[600];
+        snprintf(q, sizeof q, "(select {from: K5 by: k r: %s})", c[i].out);
+        uint64_t e0 = ray_query_test_group_evals();
+        ray_t* r = aw_eval(q);
+        uint64_t evals = ray_query_test_group_evals() - e0;
+        TEST_ASSERT_FMT(r && !RAY_IS_ERR(r), "%s failed", q);
+        TEST_ASSERT_FMT(ray_table_nrows(r) == 4000, "%s: %lld groups", q, (long long)ray_table_nrows(r));
+        ray_release(r);
+#ifdef DEBUG   /* the counter counts in debug builds */
+        TEST_ASSERT_FMT(c[i].per_group ? evals > 0 : evals == 0, "%s: evaluated per group %llu times",
+                        q, (unsigned long long)evals);
+#else
+        (void)evals;
+#endif
+    }
+    aw_eval_ok("(set K5 0)");
+    PASS();
+}
+
 static test_result_t test_sort_head_late_chunked(void) {
 #define AW_TKC_COLS(R) "(table [r up dn c d n f i] (list " R " " R " (- 0 " R ") (+ 7 (* 0 " R ")) (div " R " 3000) " \
     "(+ (% (* " R " 7919) 1000) (at [0 0N] (+ 0 (== 0 (% " R " 97))))) " \
@@ -3193,6 +3512,711 @@ static int64_t aw_live_blocks(void) {
     ray_mem_stats_t st;
     ray_mem_stats(&st);
     return (int64_t)st.alloc_count - (int64_t)st.free_count;
+}
+
+/* A failed allocation in a median, quantile or mode answers `oom`, never a
+ * table with the aggregate's default column or without it.  The whole-table
+ * recompute after the shared reduction kept the integer default (0) when
+ * its per-group kernel or its row-index buffer failed, and the grouped
+ * holistic fill dropped the column.  The seam fails the nth allocation of
+ * the code that computes those columns (HOLISTIC_FAIL_ARM, ops/internal.h),
+ * for n = 1 to 48: each run answers `oom` or the reference answer, and
+ * keeps nothing.  "Keeps nothing" is the process's allocation trace over
+ * the run, its answer's release and a GC (every heap, workers' too): the
+ * calling thread's own count misses a block a worker allocated and keeps,
+ * and counts one it frees for a worker as a free (#1804 review). */
+static test_result_t test_holistic_oom(void) {
+    ray_pool_destroy();
+    TEST_ASSERT_EQ_I(ray_pool_init_total(4), RAY_OK);
+    aw_eval_ok("(set i (til 262144))");
+    aw_eval_ok("(set T (table [k v] (list (% i 1000) (+ 17 (% (* i 7919) 100003)))))");
+    aw_eval_ok("(set S (table [k v] (list (% (til 2000) 10) (+ 17 (% (* (til 2000) 7919) 1003)))))");
+    aw_eval_ok("(set U (table [k v s] (list (% (til 20000) 100) (+ 17 (% (* (til 20000) 7919) 100003)) (as 'SYM (% (til 20000) 50)))))");
+    /* nine keys: the hash route's fill carves its key-pool table (> 8) */
+    aw_eval_ok("(set w2 (% (til 2000) 2))");
+    aw_eval_ok("(set w3 (% (til 2000) 3))");
+    aw_eval_ok("(set W (table [a b c d e f g h j v] (list w2 w3 w2 w3 w2 w3 w2 w3 w2 (til 2000))))");
+    /* a global vector key: select-by's eval-level route over a dict of groups */
+    aw_eval_ok("(set K (% (til 2000) 13))");
+    static const char* const qs[] = {
+        "(select {m: (med v) t: (sum v) from: T})",
+        "(select {m: (quantile v 0.5) t: (sum v) from: T})",
+        "(select {m: (mode v) t: (sum v) from: T})",
+        "(select {m: (med v) t: (sum v) from: T where: (> v 100)})",
+        "(select {m: (med v) t: (sum v) from: T by: k})",
+        "(select {m: (quantile v 0.25) from: T by: k})",
+        "(select {m: (mode v) from: T by: k})",
+        "(select {m: (med v) t: (sum v) from: S by: k})",
+        "(select {m: (mode v) from: S by: k})",
+        /* eval-level grouping: a non-aggregate output over two keys */
+        "(select {m: (med v) x: (+ v 1) from: U by: [k s]})",
+        "(select {m: (med v) from: W by: [a b c d e f g h j]})",
+        "(select {m: (med v) x: (+ v 1) from: S by: K})",
+    };
+    /* with the v2 group engine (agg_indexed_run's kernels) and without it
+     * (exec_group's holistic fills) */
+    for (int v2 = 1; v2 >= 0; v2--)
+    for (size_t q = 0; q < sizeof qs / sizeof *qs; q++) {
+        ray_agg_engine_v2 = v2;
+        char setq[200];
+        snprintf(setq, sizeof setq, "(set R0 %s)", qs[q]);
+        aw_eval_ok(setq);
+        int failed = 0;
+        int64_t regions = 0;
+        for (int64_t n = 1; n <= 48; n++) {
+            ray_heap_gc();
+            bool traced = ray_mem_trace_begin();
+            ray_holistic_alloc_fail_for_test(n);
+            ray_t* got = aw_eval(qs[q]);
+            regions = ray_holistic_fail_regions_for_test();
+            ray_holistic_alloc_fail_for_test(0);
+            if (got && RAY_IS_ERR(got)) {
+                char code[32];
+                snprintf(code, sizeof code, "%s", ray_err_code(got));
+                ray_error_free(got);
+                ray_heap_gc();
+                ray_mem_trace_t tr = {0};
+                if (traced) ray_mem_trace_end(&tr);
+                int64_t kept = tr.net_bytes;
+                if (!traced || strcmp(code, "oom") != 0 || kept > 0) ray_agg_engine_v2 = true;
+                TEST_ASSERT_FMT(traced, "no allocation trace");
+                TEST_ASSERT_FMT(strcmp(code, "oom") == 0, "%s (v2 %d), allocation %lld fails: %s, not oom", qs[q], v2, (long long)n, code);
+                TEST_ASSERT_FMT(kept <= 0, "%s (v2 %d), allocation %lld fails: %lld bytes kept", qs[q], v2, (long long)n, (long long)kept);
+                failed++;
+                continue;
+            }
+            if (traced) { ray_mem_trace_t t0; ray_mem_trace_end(&t0); }
+            if (!got) ray_agg_engine_v2 = true;
+            TEST_ASSERT_NOT_NULL(got);
+            ray_env_set(ray_sym_intern("Q", 1), got);
+            ray_release(got);
+            ray_t* v = ray_eval_str("(and (== (count (ser Q)) (count (ser R0))) (all (== (ser Q) (ser R0))))");
+            bool ok = v && !RAY_IS_ERR(v) && v->type == -RAY_BOOL && v->b8;
+            if (v && RAY_IS_ERR(v)) ray_error_free(v); else if (v) ray_release(v);
+            if (!ok) ray_agg_engine_v2 = true;
+            TEST_ASSERT_FMT(ok, "%s (v2 %d), allocation %lld fails: an answer, not the reference", qs[q], v2, (long long)n);
+        }
+        if (regions <= 0 || failed <= 0) ray_agg_engine_v2 = true;
+        TEST_ASSERT_FMT(regions > 0, "%s (v2 %d): never reached a holistic region", qs[q], v2);
+        TEST_ASSERT_FMT(failed > 0, "%s (v2 %d): no allocation failed", qs[q], v2);
+    }
+    ray_agg_engine_v2 = true;
+    aw_eval_ok("(set Q 0)"); aw_eval_ok("(set R0 0)"); aw_eval_ok("(set T 0)"); aw_eval_ok("(set S 0)"); aw_eval_ok("(set U 0)"); aw_eval_ok("(set W 0)"); aw_eval_ok("(set w2 0)"); aw_eval_ok("(set w3 0)"); aw_eval_ok("(set K 0)"); aw_eval_ok("(set i 0)");
+    PASS();
+}
+
+/* A cancelled group by one F64 key over the v2 radix route keeps nothing:
+ * the worker hash tables and the partition tables of radix_v2 are local to
+ * the route, and its two cancel checks (after phase 1 and after phase 2)
+ * jumped to the shared cleanup, which frees neither, so every cancel at
+ * the second dispatch kept about 21 MB of committed memory.  The query is
+ * cancelled at each of its dispatches, ten rounds after one to warm the
+ * heaps; the process's committed memory (sys-current, every heap) must not
+ * grow, and each run answers `cancel` or the full answer.  Then a table
+ * init failure and a cancel in the same dispatch (#1806 review). */
+static int64_t aw_sys_current(void) {
+    ray_t* r = ray_eval_str("(at (.sys.mem) 'sys-current)");
+    int64_t v = r && !RAY_IS_ERR(r) ? r->i64 : -1;
+    if (r && RAY_IS_ERR(r)) ray_error_free(r); else if (r) ray_release(r);
+    return v;
+}
+static test_result_t test_radix_cancel_keeps_nothing(void) {
+    ray_pool_destroy();
+    TEST_ASSERT_EQ_I(ray_pool_init_total(4), RAY_OK);
+    aw_eval_ok("(set F (table [k v] (list (as 'F64 (% (* (til 262144) 7919) 100003)) (til 262144))))");
+    const char* q = "(select {from: F by: k})";
+    aw_eval_ok("(set R0 (count (select {from: F by: k})))");
+    int last = 0;
+    for (int k = 1; k <= 40 && !last; k++) {
+        ray_pool_test_cancel_at((uint32_t)k, false);
+        ray_t* r = aw_eval(q);
+        ray_pool_test_cancel_at(0, false);
+        ray_clear_interrupt();
+        bool err = r && RAY_IS_ERR(r);
+        bool is_cancel = err && strcmp(ray_err_code(r), "cancel") == 0;
+        if (err) ray_error_free(r); else if (r) ray_release(r);
+        TEST_ASSERT_FMT(!err || is_cancel, "cancel before dispatch %d: an error other than cancel", k);
+        if (!err) last = k - 1;
+    }
+    TEST_ASSERT_FMT(last >= 2, "only %d dispatches cancelled", last);
+    int64_t c0 = 0;
+    for (int round = 0; round <= 10; round++) {
+        if (round == 1) { ray_heap_gc(); c0 = aw_sys_current(); }
+        for (int k = 1; k <= last; k++) {
+            ray_pool_test_cancel_at((uint32_t)k, false);
+            ray_t* r = aw_eval(q);
+            ray_pool_test_cancel_at(0, false);
+            ray_clear_interrupt();
+            bool is_cancel = r && RAY_IS_ERR(r) && strcmp(ray_err_code(r), "cancel") == 0;
+            if (r && RAY_IS_ERR(r)) ray_error_free(r); else if (r) ray_release(r);
+            TEST_ASSERT_FMT(is_cancel, "round %d, cancel before dispatch %d: no cancel", round, k);
+        }
+    }
+    ray_heap_gc();
+    int64_t grown = aw_sys_current() - c0;
+    TEST_ASSERT_FMT(grown < ((int64_t)1 << 20), "ten rounds of %d cancels: committed memory grew by %lld bytes",
+                    last, (long long)grown);
+    /* a partition-table init of phase 2 that fails (slots allocated, rows
+     * NULL) in the same dispatch as a cancel, at the nth partition from 1
+     * to 24: every run answers `cancel` and keeps nothing (the process's
+     * allocation trace) */
+    for (int64_t n = 1; n <= 24; n++) {
+        ray_heap_gc();
+        bool traced = ray_mem_trace_begin();
+        ray_group_test_ht_rows_fail(n, true);
+        ray_t* r = aw_eval(q);
+        ray_group_test_ht_rows_fail(0, false);
+        ray_clear_interrupt();
+        char code[32] = "ok";
+        if (r && RAY_IS_ERR(r)) { snprintf(code, sizeof code, "%s", ray_err_code(r)); ray_error_free(r); }
+        else if (r) ray_release(r);
+        ray_heap_gc();
+        ray_mem_trace_t tr = {0};
+        if (traced) ray_mem_trace_end(&tr);
+        TEST_ASSERT_TRUE(traced);
+        TEST_ASSERT_FMT(strcmp(code, "cancel") == 0, "init %lld fails, with a cancel: %s, not cancel", (long long)n, code);
+        TEST_ASSERT_FMT(tr.net_bytes <= 0, "init %lld fails, with a cancel: %lld bytes kept", (long long)n, (long long)tr.net_bytes);
+    }
+    ray_t* v = ray_eval_str("(== R0 (count (select {from: F by: k})))");
+    bool ok = v && !RAY_IS_ERR(v) && v->type == -RAY_BOOL && v->b8;
+    if (v && RAY_IS_ERR(v)) ray_error_free(v); else if (v) ray_release(v);
+    TEST_ASSERT_FMT(ok, "the uncancelled query after the cancels: not its answer");
+    aw_eval_ok("(set F 0)"); aw_eval_ok("(set R0 0)");
+    PASS();
+}
+
+/* An allocation that fails while a group on the radix route runs (an F64
+ * key, alone or beside another) answers `oom` and keeps nothing, or the
+ * answer the group gives without the failure; never a crash or another
+ * answer.  The radix emit skipped a key column it could not allocate
+ * (phase 3 then wrote through its NULL data: SIGSEGV) and an aggregate
+ * column (the answer lost that column), leaking the allocation's error;
+ * the classic route's phase 2 skipped a partition whose table it could not
+ * allocate (the answer lost its groups).  The seam fails the nth
+ * allocation of the calling thread's own code while the outermost group
+ * runs (not of the pool tasks it steals, whose share varies from run to
+ * run), every n the group makes; a second seam fails the nth partition
+ * table init inside phase 2's tasks, on any thread.  "Keeps nothing" is
+ * the process's allocation trace (every heap) over the run, the error's
+ * release and a GC. */
+/* Q equals R0: byte for byte, or by the expression `cmp`. */
+static bool aw_q_same(const char* cmp) {
+    ray_t* v = ray_eval_str(cmp ? cmp : "(and (== (count (ser Q)) (count (ser R0))) (all (== (ser Q) (ser R0))))");
+    bool ok = v && !RAY_IS_ERR(v) && v->type == -RAY_BOOL && v->b8;
+    if (v && RAY_IS_ERR(v)) ray_error_free(v); else if (v) ray_release(v);
+    return ok;
+}
+
+/* A SYM key column is flagged has-nulls only when a key is null, on the v2
+ * serial routes as on the legacy ones: the two engines answer the same
+ * bytes, in key order (each emits its strategy's order), a null key
+ * included (#1819). */
+static test_result_t test_group_sym_key_nulls_flag(void) {
+    aw_eval_ok("(set KS (as 'SYM (at ['aa 'bb 'cc 'dd 'ee 'ff 'gg 'hh] (% (til 40000) 8))))");
+    aw_eval_ok("(set KN (as 'SYM (at ['aa ' 'cc 'dd] (% (til 40000) 4))))");
+    aw_eval_ok("(set TP (table [s n v] (list KS KN (til 40000))))");
+    static const char* const fq[] = {
+        "(select {c: (count v) from: TP by: s})",
+        "(select {c: (count v) from: TP by: s where: (in s ['aa 'cc])})",
+        "(select {c: (sum v) from: TP by: s where: (> v 5)})",
+        "(select {c: (count v) from: TP by: n})",
+    };
+    for (size_t q = 0; q < sizeof fq / sizeof *fq; q++) {
+        ray_t* r[2];
+        for (int e = 0; e < 2; e++) {
+            ray_agg_engine_v2 = e == 0;
+            r[e] = aw_eval(fq[q]);
+            TEST_ASSERT_TRUE(r[e] && !RAY_IS_ERR(r[e]) && r[e]->type == RAY_TABLE);
+        }
+        ray_agg_engine_v2 = true;
+        ray_t* k = ray_table_col_idx(r[0], 0);
+        bool has_null = q == 3;
+        TEST_ASSERT_FMT(((k->attrs & RAY_ATTR_HAS_NULLS) != 0) == has_null, "%s: key attrs %x", fq[q], k->attrs);
+        ray_env_set(ray_sym_intern("Q", 1), r[0]);
+        ray_env_set(ray_sym_intern("R0", 2), r[1]);
+        ray_release(r[0]); ray_release(r[1]);
+        char cmp[300];
+        snprintf(cmp, sizeof cmp, "(all (== (ser (select {from: Q asc: %s})) (ser (select {from: R0 asc: %s}))))", q == 3 ? "n" : "s", q == 3 ? "n" : "s");
+        TEST_ASSERT_FMT(aw_q_same(cmp), "%s: v2 and the legacy engine answer different bytes", fq[q]);
+    }
+    aw_eval_ok("(set KS 0)"); aw_eval_ok("(set KN 0)"); aw_eval_ok("(set TP 0)"); aw_eval_ok("(set Q 0)"); aw_eval_ok("(set R0 0)");
+    PASS();
+}
+
+/* A direct (dense) route whose allocation fails falls back to the hash
+ * route, which answers its groups in first-seen order: the order of a
+ * result without asc: or desc: follows the strategy (pipeline.md).  The
+ * groups and their values are the unfailed ones (#1819). */
+static test_result_t test_group_fallback_order(void) {
+    aw_eval_ok("(set F (table [j v w] (list (% (til 70000) 7) (til 70000) (% (* (til 70000) 7919) 50000))))");
+    static const char* const oq[] = {
+        "(select {s: (sum v) c: (count v) from: F where: (> v 5) by: j})",
+        "(select {s: (sum v) from: F by: w})",
+    };
+    static const char* const ok[] = { "j", "w" };
+    int reordered = 0;
+    for (int e = 0; e < 2; e++) {
+        ray_agg_engine_v2 = e == 0;
+        for (size_t q = 0; q < sizeof oq / sizeof *oq; q++) {
+            char setq[200], cmp[300];
+            snprintf(setq, sizeof setq, "(set R0 %s)", oq[q]);
+            aw_eval_ok(setq);
+            snprintf(cmp, sizeof cmp, "(all (== (ser (select {from: Q asc: %s})) (ser (select {from: R0 asc: %s}))))", ok[q], ok[q]);
+            for (int64_t n = 1; n <= 4000; n++) {
+                ray_group_alloc_fail_for_test(n);
+                ray_t* got = aw_eval(oq[q]);
+                bool fired = ray_group_alloc_fail_fired_for_test();
+                ray_group_alloc_fail_for_test(0);
+                if (got && RAY_IS_ERR(got)) {
+                    TEST_ASSERT_FMT(strcmp(ray_err_code(got), "oom") == 0, "%s, allocation %lld fails: %s, not oom", oq[q], (long long)n, ray_err_code(got));
+                    ray_error_free(got);
+                    continue;
+                }
+                TEST_ASSERT_NOT_NULL(got);
+                ray_env_set(ray_sym_intern("Q", 1), got);
+                ray_release(got);
+                if (!aw_q_same(NULL)) reordered++;
+                TEST_ASSERT_FMT(aw_q_same(cmp), "%s (v2 %d), allocation %lld fails: other groups or values", oq[q], e == 0, (long long)n);
+                if (!fired) break;
+            }
+        }
+    }
+    ray_agg_engine_v2 = true;
+    TEST_ASSERT_FMT(reordered > 0, "no failure took the hash fallback");
+    aw_eval_ok("(set F 0)"); aw_eval_ok("(set Q 0)"); aw_eval_ok("(set R0 0)");
+    PASS();
+}
+
+/* A parted table's group runs per partition (exec_group_per_partition):
+ * each partition's graph, its scans and group node, and the merge graph
+ * are built under the failure; the nth allocation of the group fails,
+ * every n it reaches.  A failure the route cannot answer sends the group
+ * to the flattened table, whose variance may differ in its last bits. */
+static test_result_t test_group_parted_alloc_fail(void) {
+    for (int p = 0; p < 3; p++) {
+        char q[600];
+        snprintf(q, sizeof q, "(.db.splayed.set \"" AW_TMP "/gp/2024.01.0%d/t/\" "
+                 "(table [j v w] (list (%% (til 30000) 7) (+ (til 30000) %d) (as 'F64 (%% (til 30000) 13)))) {compress: false})",
+                 p + 1, p * 30000);
+        aw_eval_ok(q);
+    }
+    aw_eval_ok("(set P (.db.parted.get \"" AW_TMP "/gp\" 't))");
+    static const char* const pq[] = {
+        "(select {s: (sum v) c: (count v) from: P by: j})",
+        "(select {a: (avg w) m: (max v) from: P by: j})",
+        "(select {d: (dev w) from: P by: j})",
+    };
+    static const char* const pcmp[] = {
+        NULL, NULL,
+        "(and (all (== (at Q 'j) (at R0 'j))) (all (< (abs (- (at Q 'd) (at R0 'd))) 1e-9)))",
+    };
+    for (size_t q = 0; q < sizeof pq / sizeof *pq; q++) {
+        int64_t runs0 = ray_group_perpart_runs();
+        char setq[200];
+        snprintf(setq, sizeof setq, "(set R0 %s)", pq[q]);
+        aw_eval_ok(setq);
+        TEST_ASSERT_FMT(ray_group_perpart_runs() > runs0, "%s: not grouped per partition", pq[q]);
+        int failed = 0;
+        for (int64_t n = 1; n <= 4000; n++) {
+            ray_heap_gc();
+            bool traced = ray_mem_trace_begin();
+            ray_group_alloc_fail_for_test(n);
+            ray_t* got = aw_eval(pq[q]);
+            bool fired = ray_group_alloc_fail_fired_for_test();
+            ray_group_alloc_fail_for_test(0);
+            if (got && RAY_IS_ERR(got)) {
+                char code[32];
+                snprintf(code, sizeof code, "%s", ray_err_code(got));
+                ray_error_free(got);
+                ray_heap_gc();
+                ray_mem_trace_t tr = {0};
+                if (traced) ray_mem_trace_end(&tr);
+                TEST_ASSERT_FMT(strcmp(code, "oom") == 0, "%s, allocation %lld fails: %s, not oom", pq[q], (long long)n, code);
+                TEST_ASSERT_FMT(tr.net_bytes <= 0, "%s, allocation %lld fails: %lld bytes kept", pq[q], (long long)n, (long long)tr.net_bytes);
+                failed++;
+                continue;
+            }
+            if (traced) { ray_mem_trace_t t0; ray_mem_trace_end(&t0); }
+            TEST_ASSERT_NOT_NULL(got);
+            ray_env_set(ray_sym_intern("Q", 1), got);
+            ray_release(got);
+            TEST_ASSERT_FMT(aw_q_same(pcmp[q]), "%s, allocation %lld fails: an answer, not the reference", pq[q], (long long)n);
+            if (!fired) break;
+        }
+        TEST_ASSERT_FMT(failed > 0, "%s: no allocation failure answered oom", pq[q]);
+    }
+    aw_eval_ok("(set P 0)"); aw_eval_ok("(set R0 0)"); aw_eval_ok("(set Q 0)");
+    PASS();
+}
+
+static int aw_sweep_eval(const char* const* qs, const char* const* cmps, size_t nq);
+
+/* Building the select's graph: the nth allocation of the whole evaluation
+ * (parse, plan, the graph's nodes, the group) fails, every n it reaches.
+ * A node that failed to allocate answers `oom` keeping nothing, never
+ * "not implemented" or a crash (aw_sweep_eval). */
+static test_result_t test_group_build_alloc_fail(void) {
+    aw_eval_ok("(set F (table [k j v w] (list (% (* (til 70000) 7919) 1000) (% (til 70000) 7) (til 70000) (as 'F64 (% (til 70000) 13)))))");
+    for (int p = 0; p < 3; p++) {
+        char q[600];
+        snprintf(q, sizeof q, "(.db.splayed.set \"" AW_TMP "/gb/2024.01.0%d/t/\" "
+                 "(table [j v w] (list (%% (til 30000) 7) (+ (til 30000) %d) (as 'F64 (%% (til 30000) 13)))) {compress: false})",
+                 p + 1, p * 30000);
+        aw_eval_ok(q);
+    }
+    aw_eval_ok("(set P (.db.parted.get \"" AW_TMP "/gb\" 't))");
+    static const char* const bq[] = {
+        "(select {from: F by: k})",
+        "(select {s: (sum v) from: F by: k})",
+        "(select {s: (sum v) c: (count v) from: F by: [k j]})",
+        "(select {q: (med v) from: F by: j})",
+        "(select {c: (pearson_corr v w) from: F by: j})",
+        "(select {s: (sum v) a: (avg w) from: F})",
+        "(select {c: (wavg w v) from: F})",
+        "(select {t: (sum (* v w)) from: F by: j})",
+        "(select {s: (sum v) c: (count v) from: P by: j})",
+        "(select {s: (sum v) from: P})",
+        "(select {s: (sum (* v w)) from: P by: j})",
+        "(select {v: v j: j from: P asc: v take: 5})",
+        "(select {from: P take: 7})",
+        "(select {a: (avg v) from: P})",
+        "(select {a: (avg w) d: (dev w) from: P})",
+        "(inner-join [j] (select {j: j v: v from: P}) R2)",
+        "(sum (at (insert P 2024.01.03 (list 3 99 1.5)) 'v))",   /* a scalar append to a parted segment */
+        "(select {from: P desc: w take: 6})",
+        "(select {from: P asc: [j v] take: 4})",
+    };
+    aw_eval_ok("(set R2 (table [j b] (list (til 7) (* 10 (til 7)))))");
+    /* a per-partition failure the route cannot answer sends the group to
+     * the flattened table, which sums in another order (#1819) */
+    const char* bcmp[sizeof bq / sizeof *bq] = {0};
+    bcmp[sizeof bq / sizeof *bq - 5] =
+        "(and (all (< (abs (- (at Q 'a) (at R0 'a))) 1e-9)) (all (< (abs (- (at Q 'd) (at R0 'd))) 1e-9)))";
+    int failed = aw_sweep_eval(bq, bcmp, sizeof bq / sizeof *bq);
+    TEST_ASSERT_FMT(failed >= 0, "a failed allocation while building the select answered other than oom keeping nothing");
+    TEST_ASSERT_FMT(failed > 0, "no allocation failure answered oom");
+    aw_eval_ok("(set F 0)"); aw_eval_ok("(set P 0)"); aw_eval_ok("(set R2 0)"); aw_eval_ok("(set R0 0)"); aw_eval_ok("(set Q 0)");
+    PASS();
+}
+
+static test_result_t test_group_alloc_fail(void) {
+    ray_pool_destroy();
+    TEST_ASSERT_EQ_I(ray_pool_init_total(4), RAY_OK);
+    aw_eval_ok("(set F (table [k j v] (list (as 'F64 (% (* (til 262144) 7919) 3001)) (% (til 262144) 7) (til 262144))))");
+    static const char* const qs[] = {
+        "(select {from: F by: k})",                      /* v2 radix */
+        "(select {c: (count v) s: (sum v) from: F by: [k j]})",
+        "(select {m: (max v) from: F by: k})",           /* classic radix */
+        /* the dense array (#1811), which the v2 engine would take: run
+         * with it off */
+        "(select {s: (sum v) n: (min v) from: F by: j})",
+    };
+    int part_failed = 0;
+    for (size_t q = 0; q < sizeof qs / sizeof *qs; q++) {
+        ray_agg_engine_v2 = q != 3;
+        char setq[200];
+        snprintf(setq, sizeof setq, "(set R0 %s)", qs[q]);
+        aw_eval_ok(setq);
+        /* the route's allocations on this thread, armed past them */
+        ray_group_alloc_fail_for_test((int64_t)1 << 40);
+        ray_t* r0 = aw_eval(qs[q]);
+        int64_t total = ray_group_alloc_count_for_test();
+        ray_group_alloc_fail_for_test(0);
+        if (r0 && RAY_IS_ERR(r0)) ray_error_free(r0); else if (r0) ray_release(r0);
+        TEST_ASSERT_FMT(total > 0, "%s: the group made no allocation", qs[q]);
+        int failed = 0;
+        for (int64_t n = 1; n <= total; n++) {
+            ray_heap_gc();
+            bool traced = ray_mem_trace_begin();
+            ray_group_alloc_fail_for_test(n);
+            ray_t* got = aw_eval(qs[q]);
+            ray_group_alloc_fail_for_test(0);
+            if (got && RAY_IS_ERR(got)) {
+                char code[32];
+                snprintf(code, sizeof code, "%s", ray_err_code(got));
+                ray_error_free(got);
+                ray_heap_gc();
+                ray_mem_trace_t tr = {0};
+                if (traced) ray_mem_trace_end(&tr);
+                TEST_ASSERT_FMT(traced, "no allocation trace");
+                TEST_ASSERT_FMT(strcmp(code, "oom") == 0, "%s, allocation %lld of %lld fails: %s, not oom", qs[q], (long long)n, (long long)total, code);
+                TEST_ASSERT_FMT(tr.net_bytes <= 0, "%s, allocation %lld of %lld fails: %lld bytes kept", qs[q], (long long)n, (long long)total, (long long)tr.net_bytes);
+                failed++;
+                continue;
+            }
+            if (traced) { ray_mem_trace_t t0; ray_mem_trace_end(&t0); }
+            TEST_ASSERT_NOT_NULL(got);
+            ray_env_set(ray_sym_intern("Q", 1), got);
+            ray_release(got);
+            ray_t* v = ray_eval_str("(and (== (count (ser Q)) (count (ser R0))) (all (== (ser Q) (ser R0))))");
+            bool ok = v && !RAY_IS_ERR(v) && v->type == -RAY_BOOL && v->b8;
+            if (v && RAY_IS_ERR(v)) ray_error_free(v); else if (v) ray_release(v);
+            TEST_ASSERT_FMT(ok, "%s, allocation %lld of %lld fails: an answer, not the reference", qs[q], (long long)n, (long long)total);
+        }
+        TEST_ASSERT_FMT(failed > 0, "%s: no allocation failure answered oom", qs[q]);
+        /* inside phase 2's tasks: the nth partition-table init fails (its
+         * slots allocated, rows NULL), on whichever thread runs it */
+        for (int64_t n = 1; n <= 32; n++) {
+            ray_heap_gc();
+            bool traced = ray_mem_trace_begin();
+            ray_group_test_ht_rows_fail(n, false);
+            ray_t* got = aw_eval(qs[q]);
+            ray_group_test_ht_rows_fail(0, false);
+            bool err = got && RAY_IS_ERR(got);
+            char code[32] = "";
+            if (err) { snprintf(code, sizeof code, "%s", ray_err_code(got)); ray_error_free(got); }
+            ray_heap_gc();
+            ray_mem_trace_t tr = {0};
+            if (traced) ray_mem_trace_end(&tr);
+            if (!err) {
+                TEST_ASSERT_NOT_NULL(got);
+                ray_env_set(ray_sym_intern("Q", 1), got);
+                ray_release(got);
+                ray_t* v = ray_eval_str("(and (== (count (ser Q)) (count (ser R0))) (all (== (ser Q) (ser R0))))");
+                bool ok = v && !RAY_IS_ERR(v) && v->type == -RAY_BOOL && v->b8;
+                if (v && RAY_IS_ERR(v)) ray_error_free(v); else if (v) ray_release(v);
+                TEST_ASSERT_FMT(ok, "%s, partition init %lld fails: an answer, not the reference", qs[q], (long long)n);
+                continue;
+            }
+            TEST_ASSERT_FMT(strcmp(code, "oom") == 0, "%s, partition init %lld fails: %s, not oom", qs[q], (long long)n, code);
+            TEST_ASSERT_FMT(tr.net_bytes <= 0, "%s, partition init %lld fails: %lld bytes kept", qs[q], (long long)n, (long long)tr.net_bytes);
+            part_failed++;
+        }
+    }
+    /* the v2 route falls back to the classic one on a failed init and
+     * answers; the classic route's failed init answers `oom` */
+    ray_agg_engine_v2 = true;
+    TEST_ASSERT_FMT(part_failed > 0, "no partition init failure answered oom");
+    /* two failures: the radix route's buffer table (forced) sends the group
+     * to its sequential fallback, and then the nth allocation of the
+     * group's own code fails, every n, the fallback's emit included */
+    aw_eval_ok("(set G (table [k j v] (list (as 'F64 (% (* (til 70000) 7919) 61)) (% (til 70000) 7) (til 70000))))");
+    static const char* const fq[] = {
+        "(select {m: (max v) from: G by: k})",
+        "(select {m: (max v) s: (sum v) from: G by: [k j]})",
+    };
+    for (size_t q = 0; q < sizeof fq / sizeof *fq; q++) {
+        int64_t forced0 = ray_group_test_radix_bufs_forced();
+        char setq[200];
+        snprintf(setq, sizeof setq, "(set R0 %s)", fq[q]);
+        aw_eval_ok(setq);
+        int failed = 0;
+        for (int64_t n = 1; n <= 4000; n++) {
+            ray_heap_gc();
+            bool traced = ray_mem_trace_begin();
+            ray_group_test_radix_bufs_fail(true);
+            ray_group_alloc_fail_for_test(n);
+            ray_t* got = aw_eval(fq[q]);
+            bool fired = ray_group_alloc_fail_fired_for_test();
+            ray_group_alloc_fail_for_test(0);
+            ray_group_test_radix_bufs_fail(false);
+            if (got && RAY_IS_ERR(got)) {
+                char code[32];
+                snprintf(code, sizeof code, "%s", ray_err_code(got));
+                ray_error_free(got);
+                ray_heap_gc();
+                ray_mem_trace_t tr = {0};
+                if (traced) ray_mem_trace_end(&tr);
+                TEST_ASSERT_FMT(strcmp(code, "oom") == 0, "%s, buffers and allocation %lld fail: %s, not oom", fq[q], (long long)n, code);
+                TEST_ASSERT_FMT(tr.net_bytes <= 0, "%s, buffers and allocation %lld fail: %lld bytes kept", fq[q], (long long)n, (long long)tr.net_bytes);
+                failed++;
+                continue;
+            }
+            if (traced) { ray_mem_trace_t t0; ray_mem_trace_end(&t0); }
+            TEST_ASSERT_NOT_NULL(got);
+            ray_env_set(ray_sym_intern("Q", 1), got);
+            ray_release(got);
+            ray_t* v = ray_eval_str("(and (== (count (ser Q)) (count (ser R0))) (all (== (ser Q) (ser R0))))");
+            bool ok = v && !RAY_IS_ERR(v) && v->type == -RAY_BOOL && v->b8;
+            if (v && RAY_IS_ERR(v)) ray_error_free(v); else if (v) ray_release(v);
+            TEST_ASSERT_FMT(ok, "%s, buffers and allocation %lld fail: an answer, not the reference", fq[q], (long long)n);
+            if (!fired) break;
+        }
+        TEST_ASSERT_FMT(ray_group_test_radix_bufs_forced() > forced0, "%s: never reached the radix buffers", fq[q]);
+        TEST_ASSERT_FMT(failed > 0, "%s: no second failure answered oom", fq[q]);
+    }
+    /* two more emit_agg_columns callers: the slice-group route (an indexed
+     * key under `where: (in s ...)`, exec_group_slices) and the keyless
+     * whole-table route, whose row-gathered GUID max is recomputed after
+     * it; v2 on and off.  A failed slice route groups the selection on
+     * another route, whose SYM key column may carry the has-nulls flag:
+     * the slice answers compare by value. */
+    aw_eval_ok("(set KS (as 'SYM (at ['aa 'bb 'cc 'dd 'ee 'ff 'gg 'hh] (% (til 40000) 8))))");
+    aw_eval_ok("(set TI (table [s v f] (list (.attr.set 'grouped KS) (til 40000) (as 'F64 (% (til 40000) 64)))))");
+    aw_eval_ok("(set H (table [k v g] (list (% (til 70000) 7) (til 70000) (take (guid 3) 70000))))");
+    static const char* const eq[] = {
+        "(select {sv: (sum f) n: (count v) a: (avg v) from: TI by: s where: (in s ['aa 'cc])})",
+        "(select {s: (sum v) m: (max v) a: (avg v) from: H})",
+        "(select {s: (sum v) g: (max g) from: H})",
+    };
+    static const char* const ecmp[] = {
+        "(and (== (count Q) (count R0)) (all (== (at Q 's) (at R0 's))) (all (== (at Q 'sv) (at R0 'sv))) (all (== (at Q 'n) (at R0 'n))) (all (== (at Q 'a) (at R0 'a))))",
+        NULL, NULL,
+    };
+    for (int e = 0; e < 2; e++) {
+        ray_agg_engine_v2 = e == 0;
+        for (size_t q = 0; q < sizeof eq / sizeof *eq; q++) {
+            uint64_t sl0 = agg_route_stats().routes[AGG_ROUTE_SLICES];
+            char setq[200];
+            snprintf(setq, sizeof setq, "(set R0 %s)", eq[q]);
+            aw_eval_ok(setq);
+            if (q == 0)
+                TEST_ASSERT_FMT(agg_route_stats().routes[AGG_ROUTE_SLICES] > sl0, "%s: not on the slice route", eq[q]);
+            int failed = 0;
+            for (int64_t n = 1; n <= 4000; n++) {
+                ray_heap_gc();
+                bool traced = ray_mem_trace_begin();
+                ray_group_alloc_fail_for_test(n);
+                ray_t* got = aw_eval(eq[q]);
+                bool fired = ray_group_alloc_fail_fired_for_test();
+                ray_group_alloc_fail_for_test(0);
+                if (got && RAY_IS_ERR(got)) {
+                    char code[32];
+                    snprintf(code, sizeof code, "%s", ray_err_code(got));
+                    ray_error_free(got);
+                    ray_heap_gc();
+                    ray_mem_trace_t tr = {0};
+                    if (traced) ray_mem_trace_end(&tr);
+                    TEST_ASSERT_FMT(strcmp(code, "oom") == 0, "%s (v2 %d), allocation %lld fails: %s, not oom", eq[q], e == 0, (long long)n, code);
+                    TEST_ASSERT_FMT(tr.net_bytes <= 0, "%s (v2 %d), allocation %lld fails: %lld bytes kept", eq[q], e == 0, (long long)n, (long long)tr.net_bytes);
+                    failed++;
+                    continue;
+                }
+                if (traced) { ray_mem_trace_t t0; ray_mem_trace_end(&t0); }
+                TEST_ASSERT_NOT_NULL(got);
+                ray_env_set(ray_sym_intern("Q", 1), got);
+                ray_release(got);
+                TEST_ASSERT_FMT(aw_q_same(ecmp[q]), "%s (v2 %d), allocation %lld fails: an answer, not the reference", eq[q], e == 0, (long long)n);
+                if (!fired) break;
+            }
+            TEST_ASSERT_FMT(failed > 0, "%s (v2 %d): no allocation failure answered oom", eq[q], e == 0);
+        }
+    }
+    ray_agg_engine_v2 = true;
+    aw_eval_ok("(set KS 0)"); aw_eval_ok("(set TI 0)"); aw_eval_ok("(set H 0)");
+    /* a keys-only `select by:` builds its result after the group (first
+     * rows, the table, the gathered columns): the nth allocation of that
+     * build fails, every n it reaches (#1811) */
+    static const char* const ks[] = {
+        "(select {from: F by: k})",
+        "(select {from: F by: j})",
+    };
+    for (size_t q = 0; q < sizeof ks / sizeof *ks; q++) {
+        char setq[200];
+        snprintf(setq, sizeof setq, "(set R0 %s)", ks[q]);
+        aw_eval_ok(setq);
+        int failed = 0;
+        for (int64_t n = 1; n <= 2000; n++) {
+            ray_heap_gc();
+            bool traced = ray_mem_trace_begin();
+            ray_select_keys_alloc_fail_for_test(n);
+            ray_t* got = aw_eval(ks[q]);
+            bool fired = ray_select_keys_alloc_fail_fired_for_test();
+            ray_select_keys_alloc_fail_for_test(0);
+            if (got && RAY_IS_ERR(got)) {
+                char code[32];
+                snprintf(code, sizeof code, "%s", ray_err_code(got));
+                ray_error_free(got);
+                ray_heap_gc();
+                ray_mem_trace_t tr = {0};
+                if (traced) ray_mem_trace_end(&tr);
+                TEST_ASSERT_FMT(strcmp(code, "oom") == 0, "%s, result allocation %lld fails: %s, not oom", ks[q], (long long)n, code);
+                TEST_ASSERT_FMT(tr.net_bytes <= 0, "%s, result allocation %lld fails: %lld bytes kept", ks[q], (long long)n, (long long)tr.net_bytes);
+                failed++;
+                continue;
+            }
+            if (traced) { ray_mem_trace_t t0; ray_mem_trace_end(&t0); }
+            TEST_ASSERT_NOT_NULL(got);
+            ray_env_set(ray_sym_intern("Q", 1), got);
+            ray_release(got);
+            ray_t* v = ray_eval_str("(and (== (count (ser Q)) (count (ser R0))) (all (== (ser Q) (ser R0))))");
+            bool ok = v && !RAY_IS_ERR(v) && v->type == -RAY_BOOL && v->b8;
+            if (v && RAY_IS_ERR(v)) ray_error_free(v); else if (v) ray_release(v);
+            TEST_ASSERT_FMT(ok, "%s, result allocation %lld fails: an answer, not the reference", ks[q], (long long)n);
+            if (!fired) break;   /* past the build's last allocation */
+        }
+        TEST_ASSERT_FMT(failed > 0, "%s: no result allocation failure answered oom", ks[q]);
+    }
+    aw_eval_ok("(set F 0)"); aw_eval_ok("(set G 0)"); aw_eval_ok("(set R0 0)"); aw_eval_ok("(set Q 0)");
+    PASS();
+}
+
+/* #1780: a cancel that lands while a group runs answers `cancel`, never
+ * `oom` and never an answer it did not finish.  For each query, the nth
+ * pool dispatch finds the query cancelled (mode 0: a cancel request; mode
+ * 1: the pool's flag alone), for every n up to past the query's last
+ * dispatch: each run answers `cancel` with no block left behind, or the
+ * same answer as the uncancelled run.
+ *  - a group by two keys with nothing else: agg_select_distinct mapped any
+ *    failure of agg_group_keys to `oom`;
+ *  - a whole-table median beside a sum: the median's recompute after the
+ *    shared reduction dropped its `cancel` error (leaking it) and left the
+ *    integer default in the column;
+ *  - a deviation by group over a parted table, 80,000 groups of the two
+ *    partitions' partials, so the variance fold groups them on the pool:
+ *    the fold took a cancel for a shape it cannot read and declined, and
+ *    the whole query ran again on the concat path before it answered. */
+static test_result_t test_group_cancel_status(void) {
+    ray_pool_destroy();
+    TEST_ASSERT_EQ_I(ray_pool_init_total(4), RAY_OK);
+    aw_eval_ok("(set i (til 262144))");
+    aw_eval_ok("(set T (table [a b v] (list (% i 1000) (% i 7) (% (* i 7919) 100003))))");
+    for (int p = 0; p < 2; p++) {
+        char q[400];
+        snprintf(q, sizeof q, "(.db.splayed.set \"" AW_TMP "/gcs/2024.01.0%d/t/\" "
+                 "(table [k v] (list (%% (+ %d (til 140000)) 40000) (as 'F64 (%% (* 7 (+ %d (til 140000))) 1009)))) "
+                 "\"" AW_TMP "/gcs/.sym\")", p + 1, p * 140000, p * 140000);
+        aw_eval_ok(q);
+    }
+    aw_eval_ok("(set P (.db.parted.get \"" AW_TMP "/gcs\" 't))");
+    static const char* const qs[] = {
+        "(select {from: T by: [a b]})",
+        "(select {m: (med v) t: (sum v) from: T})",
+        "(select {d: (dev v) from: P by: k})",
+    };
+    for (size_t i = 0; i < sizeof qs / sizeof *qs; i++) {
+        char setq[300];
+        snprintf(setq, sizeof setq, "(set R0 %s)", qs[i]);
+        aw_eval_ok(setq);
+        int cancelled = 0, answered = 0;
+        for (int mode = 0; mode < 2; mode++)
+            for (int k = 1; k <= 40; k++) {
+                ray_heap_gc();
+                int64_t live0 = aw_live_blocks();
+                ray_pool_test_cancel_at((uint32_t)k, mode == 1);
+                ray_t* got = aw_eval(qs[i]);
+                ray_pool_test_cancel_at(0, false);
+                ray_clear_interrupt();
+                TEST_ASSERT_NOT_NULL(got);
+                if (RAY_IS_ERR(got)) {
+                    char code[32];
+                    snprintf(code, sizeof code, "%s", ray_err_code(got));
+                    ray_error_free(got);
+                    ray_heap_gc();
+                    int64_t live = aw_live_blocks() - live0;
+                    TEST_ASSERT_FMT(strcmp(code, "cancel") == 0, "%s, mode %d, cancel before dispatch %d: %s, not cancel",
+                                    qs[i], mode, k, code);
+                    /* no block more than before.  The count is this
+                     * thread's heap: a block a pool worker allocated and this
+                     * thread frees counts as a free only, so the parted query
+                     * reads one or two below, cancelled or not (on dev too) */
+                    TEST_ASSERT_FMT(live <= 0, "%s, mode %d, cancel before dispatch %d: %lld blocks left",
+                                    qs[i], mode, k, (long long)live);
+                    cancelled++;
+                    continue;
+                }
+                ray_env_set(ray_sym_intern("Q", 1), got);
+                ray_release(got);
+                ray_t* v = ray_eval_str("(and (== (count (ser Q)) (count (ser R0))) (all (== (ser Q) (ser R0))))");
+                bool ok = v && !RAY_IS_ERR(v) && v->type == -RAY_BOOL && v->b8;
+                if (v && RAY_IS_ERR(v)) ray_error_free(v); else if (v) ray_release(v);
+                TEST_ASSERT_FMT(ok, "%s, mode %d, cancel before dispatch %d: not the uncancelled answer", qs[i], mode, k);
+                answered++;
+            }
+        TEST_ASSERT_FMT(cancelled > 0 && answered > 0, "%s: %d cancelled, %d answered", qs[i], cancelled, answered);
+    }
+    aw_eval_ok("(set Q 0)"); aw_eval_ok("(set R0 0)"); aw_eval_ok("(set T 0)"); aw_eval_ok("(set P 0)"); aw_eval_ok("(set i 0)");
+    PASS();
 }
 
 static test_result_t test_topk_cancel_at_dispatch(void) {
@@ -3269,12 +4293,257 @@ static test_result_t test_topk_cancel_at_dispatch(void) {
     PASS();
 }
 
-/* sel_compact's row list over a selection of 80000 rows is filled on the
- * pool; a cancel landing before that dispatch (its first) leaves the list
- * unwritten, which fresh blocks fill with 0xA5 (ray_heap_test_scribble).
- * The compaction answers `cancel` and leaves no block behind, never a
- * gather of the parted key or the flat column over garbage rows (the
- * pooled parted gather read them as offsets far past its segments); both
+/* #1782: the walkers that call a function per element, and the serial
+ * hash build of `in` over a long I64 set, poll for a cancel once per
+ * 65,536 elements (ray_cancel_poll).  The seam raises the cancel at the
+ * nth poll: each n the walk reaches answers `cancel` with no block left
+ * behind; past its polls it answers in full.  140,000 elements: a walk
+ * from 0 polls at 0, 65,536 and 131,072 (3 polls), one from 1 at the last
+ * two (2).  On a walker that never polls the seam never fires and every n
+ * answers in full. */
+static test_result_t test_walk_cancel(void) {
+    ray_pool_destroy();
+    TEST_ASSERT_EQ_I(ray_pool_init_total(4), RAY_OK);
+    aw_eval_ok("(set V (til 140000))");
+    aw_eval_ok("(set W (reverse V))");
+    aw_eval_ok("(set f (fn [x] (+ x 1)))");
+    aw_eval_ok("(set g (fn [a b] (+ a b)))");
+    static const struct { const char* q; uint32_t polls; } ws[] = {
+        { "(map f V)", 3 },
+        { "(map g 1 V)", 3 },
+        { "(map-left g V 1)", 3 },
+        { "(map-right g 1 V)", 3 },
+        { "(apply g V W)", 3 },
+        { "(fold g V)", 2 },
+        { "(fold g 0 V)", 3 },
+        { "(fold-right g V)", 3 },
+        { "(fold-while (fn [a] true) g 0 V)", 3 },
+        { "(scan g V)", 2 },
+        { "(scan-right g V)", 3 },
+        { "(prior g V)", 3 },
+        { "(in V W)", 3 },
+    };
+    for (size_t k = 0; k < sizeof ws / sizeof *ws; k++) {
+        char setq[200];
+        snprintf(setq, sizeof setq, "(set R0 %s)", ws[k].q);
+        aw_eval_ok(setq);
+        for (uint32_t n = 1; n <= ws[k].polls + 1; n++) {
+            ray_heap_gc();
+            int64_t live0 = aw_live_blocks();
+            ray_test_cancel_at_poll(n);
+            ray_t* got = aw_eval(ws[k].q);
+            ray_test_cancel_at_poll(0);
+            ray_clear_interrupt();
+            TEST_ASSERT_NOT_NULL(got);
+            if (n <= ws[k].polls) {
+                bool is_cancel = RAY_IS_ERR(got) && strcmp(ray_err_code(got), "cancel") == 0;
+                if (RAY_IS_ERR(got)) ray_error_free(got); else ray_release(got);
+                TEST_ASSERT_FMT(is_cancel, "%s, cancel at poll %u: no cancel", ws[k].q, n);
+                ray_heap_gc();
+                int64_t live = aw_live_blocks() - live0;
+                TEST_ASSERT_FMT(live <= 0, "%s, cancel at poll %u: %lld blocks left", ws[k].q, n, (long long)live);
+                continue;
+            }
+            TEST_ASSERT_FMT(!RAY_IS_ERR(got), "%s: an error past its polls", ws[k].q);
+            ray_env_set(ray_sym_intern("Q", 1), got);
+            ray_release(got);
+            ray_t* v = ray_eval_str("(and (== (count (ser Q)) (count (ser R0))) (all (== (ser Q) (ser R0))))");
+            bool ok = v && !RAY_IS_ERR(v) && v->type == -RAY_BOOL && v->b8;
+            if (v && RAY_IS_ERR(v)) ray_error_free(v); else if (v) ray_release(v);
+            TEST_ASSERT_FMT(ok, "%s: not the answer", ws[k].q);
+        }
+    }
+    aw_eval_ok("(set Q 0)"); aw_eval_ok("(set R0 0)"); aw_eval_ok("(set V 0)"); aw_eval_ok("(set W 0)");
+    PASS();
+}
+
+/* #1747: a distinct over a STR column, flat or parted, polls for a cancel
+ * while it copies the parted column and while it dedups, once per 65,536
+ * rows (ray_cancel_poll), so a cancel landing in either loop stops it
+ * within a block.  The seam raises the cancel at the nth poll: each n the
+ * route reaches answers `cancel` and leaves no block behind; past its polls
+ * the route answers in full.  140,000 rows in two partitions of 70,000:
+ * the flat dedup polls at rows 0, 65,536 and 131,072 (3 polls), each
+ * partition's copy at 0 and 65,536 (4), the parted distinct copies and then
+ * dedups (7).  On a route that never polls the seam never fires, and every
+ * n answers in full. */
+static test_result_t test_distinct_str_cancel(void) {
+    for (int p = 0; p < 2; p++) {
+        char q[400];
+        snprintf(q, sizeof q, "(.db.splayed.set \"" AW_TMP "/dsc/2024.01.0%d/t/\" "
+                 "(table [id u] (list (+ %d (til 70000)) "
+                 "(map (fn [i] (format \"row %% of a column of unique strings\" i)) (+ %d (til 70000))))) "
+                 "\"" AW_TMP "/dsc/.sym\")", p + 1, p * 70000, p * 70000);
+        aw_eval_ok(q);
+    }
+    aw_eval_ok("(set T (.db.parted.get \"" AW_TMP "/dsc\" 't))");
+    aw_eval_ok("(set V (get T 'u))");
+    ray_t* tbl = ray_env_get(ray_sym_intern("T", 1));
+    ray_t* pcol = ray_table_get_col(tbl, ray_sym_intern("u", 1));
+    ray_t* flat = ray_env_get(ray_sym_intern("V", 1));
+    TEST_ASSERT_TRUE(pcol && RAY_IS_PARTED(pcol->type) && flat && flat->type == RAY_STR && flat->len == 140000);
+    static const uint32_t polls[] = { 3, 7, 4 };
+    for (int k = 0; k < 3; k++)
+        for (uint32_t n = 1; n <= polls[k] + 1; n++) {
+            ray_heap_gc();
+            int64_t live0 = aw_live_blocks();
+            ray_test_cancel_at_poll(n);
+            ray_t* got = k == 0 ? distinct_vec_eager(flat)
+                       : k == 1 ? ray_distinct_fn(pcol)
+                       : parted_flatten_str_c((ray_t**)ray_data(pcol), pcol->len, NULL, 0);
+            ray_test_cancel_at_poll(0);
+            ray_clear_interrupt();
+            TEST_ASSERT_NOT_NULL(got);
+            if (n <= polls[k]) {
+                TEST_ASSERT_FMT(RAY_IS_ERR(got) && strcmp(ray_err_code(got), "cancel") == 0,
+                                "route %d, cancel at poll %u: no cancel", k, n);
+                ray_error_free(got);
+                ray_heap_gc();
+                TEST_ASSERT_FMT(aw_live_blocks() == live0, "route %d, cancel at poll %u: %lld blocks left",
+                                k, n, (long long)(aw_live_blocks() - live0));
+            } else {
+                TEST_ASSERT_FMT(!RAY_IS_ERR(got) && got->type == RAY_STR && got->len == 140000,
+                                "route %d, cancel at poll %u: not the answer", k, n);
+                ray_env_set(ray_sym_intern("Q", 1), got);
+                ray_release(got);
+                ray_t* v = ray_eval_str("(and (== (count Q) 140000) (all (== Q V)))");
+                bool ok = v && !RAY_IS_ERR(v) && v->type == -RAY_BOOL && v->b8;
+                if (v && RAY_IS_ERR(v)) ray_error_free(v); else if (v) ray_release(v);
+                TEST_ASSERT_FMT(ok, "route %d: not the rows", k);
+            }
+        }
+    /* the same hashset build and probe in in, except, sect, find and union
+     * over STR: 3 polls building over 140,000 rows, 3 probing.  With fewer
+     * needles than rows, in and find hash the needles, scan the rows (3
+     * polls: the last needle is row 139,999) and answer each needle: 1,000
+     * needles poll once inserting and once answering, 70,000 twice each.
+     * A cancel there answers `cancel` at once, without the fallback's
+     * hashset over the 140,000 rows (bytes < 1 MiB, the 1,000-needle
+     * cases; "needles": the fallback alone allocates more). */
+    aw_eval_ok("(set W (reverse V))");
+    aw_eval_ok("(set S (take W 1000))");
+    aw_eval_ok("(set B (take W 70000))");
+    static const struct { const char* q; const char* ok; uint32_t polls; bool needles; } vs[] = {
+        { "(in W V)",     "(and (== (count Q) 140000) (all Q))", 6, false },
+        { "(except V W)", "(== (count Q) 0)", 6, false },
+        { "(sect V W)",   "(all (== Q V))", 6, false },
+        { "(find V W)",   "(all (== Q (reverse (til 140000))))", 6, false },
+        { "(union V W)",  "(all (== Q V))", 6, false },
+        { "(in S V)",     "(and (== (count Q) 1000) (all Q))", 5, true },
+        { "(find V S)",   "(all (== Q (take (reverse (til 140000)) 1000)))", 5, true },
+        { "(in B V)",     "(and (== (count Q) 70000) (all Q))", 7, false },
+        { "(find V B)",   "(all (== Q (take (reverse (til 140000)) 70000)))", 7, false },
+    };
+    for (size_t k = 0; k < sizeof vs / sizeof *vs; k++)
+        for (uint32_t n = 1; n <= vs[k].polls + 1; n++) {
+            ray_heap_gc();
+            int64_t live0 = aw_live_blocks();
+            ray_test_cancel_at_poll(n);
+            bool traced = vs[k].needles && ray_mem_trace_begin();
+            ray_t* got = aw_eval(vs[k].q);
+            ray_mem_trace_t tr = {0};
+            if (traced) ray_mem_trace_end(&tr);
+            ray_test_cancel_at_poll(0);
+            ray_clear_interrupt();
+            TEST_ASSERT_NOT_NULL(got);
+            if (n <= vs[k].polls) {
+                TEST_ASSERT_FMT(RAY_IS_ERR(got) && strcmp(ray_err_code(got), "cancel") == 0,
+                                "%s, cancel at poll %u: no cancel", vs[k].q, n);
+                TEST_ASSERT_FMT(!traced || tr.allocated_bytes < ((uint64_t)1 << 20),
+                                "%s, cancel at poll %u: %llu bytes allocated", vs[k].q, n,
+                                (unsigned long long)tr.allocated_bytes);
+                ray_error_free(got);
+                ray_heap_gc();
+                TEST_ASSERT_FMT(aw_live_blocks() == live0, "%s, cancel at poll %u: %lld blocks left",
+                                vs[k].q, n, (long long)(aw_live_blocks() - live0));
+                continue;
+            }
+            TEST_ASSERT_FMT(!RAY_IS_ERR(got), "%s: an error", vs[k].q);
+            ray_env_set(ray_sym_intern("Q", 1), got);
+            ray_release(got);
+            ray_t* v = ray_eval_str(vs[k].ok);
+            bool ok = v && !RAY_IS_ERR(v) && v->type == -RAY_BOOL && v->b8;
+            if (v && RAY_IS_ERR(v)) ray_error_free(v); else if (v) ray_release(v);
+            TEST_ASSERT_FMT(ok, "%s: not the answer", vs[k].q);
+        }
+    aw_eval_ok("(set Q 0)"); aw_eval_ok("(set V 0)"); aw_eval_ok("(set W 0)"); aw_eval_ok("(set S 0)"); aw_eval_ok("(set B 0)"); aw_eval_ok("(set T 0)");
+    PASS();
+}
+
+/* #1783: a group by one key column with no outputs finds each group's
+ * first row on the calling thread as far as every group has one, the rest
+ * on the pool, and gathers every column at those rows; each pass polls for
+ * a cancel (ray_cancel_poll).  The seam raises the cancel at the nth poll:
+ * each n the route reaches answers `cancel` and leaves no block behind
+ * (no more live blocks than before it);
+ * past its polls it answers in full, the answer of the uncancelled run.
+ * The routes: integer keys read through a direct table (unique, 140,000
+ * rows), F64 keys through a hash table, a few groups with one seen last
+ * (the calling thread stops at no early row), and a where:.  On a route
+ * that never polls the seam never fires: the first n answers in full. */
+static test_result_t test_group_keys_only_cancel(void) {
+    aw_eval_ok("(set T (table [k v s] (list (reverse (til 140000)) (til 140000) (at ['a 'b 'c] (% (til 140000) 3)))))");
+    aw_eval_ok("(set F (table [k v] (list (as 'F64 (% (* (til 140000) 7919) 70001)) (til 140000))))");
+    aw_eval_ok("(set L (table [k v] (list (+ (% (til 140000) 3) (* 10 (== (til 140000) 139999))) (til 140000))))");
+    static const char* const qs[] = {
+        "(select {from: T by: k})",
+        "(select {from: F by: k})",
+        "(select {from: L by: k})",
+        "(select {from: T where: (> v 5) by: k})",
+    };
+    for (size_t q = 0; q < sizeof qs / sizeof *qs; q++) {
+        ray_t* want = ray_eval_str(qs[q]);
+        TEST_ASSERT_FMT(want && !RAY_IS_ERR(want) && want->type == RAY_TABLE, "%s: no answer", qs[q]);
+        ray_env_set(ray_sym_intern("W", 1), want);
+        ray_release(want);
+        ray_t* warm = ray_eval_str(qs[q]);   /* the caches a run fills, filled */
+        if (warm && RAY_IS_ERR(warm)) ray_error_free(warm); else if (warm) ray_release(warm);
+        uint32_t polls = 0;
+        for (uint32_t n = 1; n <= 64; n++) {
+            ray_heap_gc();
+            int64_t live0 = aw_live_blocks();
+            ray_test_cancel_at_poll(n);
+            ray_t* got = ray_eval_str(qs[q]);
+            ray_test_cancel_at_poll(0);
+            ray_clear_interrupt();
+            TEST_ASSERT_NOT_NULL(got);
+            if (RAY_IS_ERR(got)) {
+                TEST_ASSERT_FMT(strcmp(ray_err_code(got), "cancel") == 0, "%s, cancel at poll %u: %s",
+                                qs[q], n, ray_err_code(got));
+                ray_error_free(got);
+                ray_heap_gc();
+                /* no block left: a cancelled run may reclaim an earlier
+                 * run's freed blocks, so it may end below where it began */
+                /* No block left behind.  The count is the calling thread's:
+                 * the F64 grouping's blocks come from the workers' heaps and
+                 * are freed here, so even an uncancelled run of it ends a
+                 * few thousand below where it began; no run may end above. */
+                TEST_ASSERT_FMT(aw_live_blocks() <= live0, "%s, cancel at poll %u: %lld blocks left",
+                                qs[q], n, (long long)(aw_live_blocks() - live0));
+                polls = n;
+                continue;
+            }
+            ray_env_set(ray_sym_intern("Q", 1), got);
+            ray_release(got);
+            ray_t* v = ray_eval_str("(== (repr Q) (repr W))");
+            bool ok = v && !RAY_IS_ERR(v) && v->type == -RAY_BOOL && v->b8;
+            if (v && RAY_IS_ERR(v)) ray_error_free(v); else if (v) ray_release(v);
+            TEST_ASSERT_FMT(ok, "%s, cancel at poll %u: not the answer", qs[q], n);
+            break;
+        }
+        TEST_ASSERT_FMT(polls >= 1, "%s: no cancel poll", qs[q]);
+    }
+    aw_eval_ok("(set T 0)"); aw_eval_ok("(set F 0)"); aw_eval_ok("(set L 0)");
+    aw_eval_ok("(set W 0)"); aw_eval_ok("(set Q 0)");
+    PASS();
+}
+
+/* sel_compact over a selection of 80000 rows gathers its columns on the
+ * pool from the selection's morsels (#1757); a cancel landing before its
+ * first dispatch leaves the cells unwritten, which fresh blocks fill with
+ * 0xA5 (ray_heap_test_scribble).  The compaction answers `cancel` and
+ * leaves no block behind, never a table over unwritten cells (nor, as
+ * when it filled a row list first, a gather over garbage rows); both
  * cancel modes, then the plain run answers the selected rows. */
 static test_result_t test_sel_compact_cancel_at_dispatch(void) {
     ray_pool_destroy();
@@ -5894,6 +7163,280 @@ static test_result_t test_parted_strlen_avg(void) {
     PASS();
 }
 
+/* The temporal accessor builtins in a projection, (dd d) as d.dd, compile
+ * to the DAG extract over the whole column, with the builtin's per-row
+ * answer (nulls included), instead of the per-row eval fallback. */
+static test_result_t test_temporal_accessor_dag(void) {
+    aw_save("ta", "(table [d ts t] (list "
+                  "(at (concat (+ 2013.07.01 (til 400)) (as 'DATE [0N])) (% (til 70000) 401)) "
+                  "(as 'TIMESTAMP (at (concat (* (til 997) 3700000000123) [0N]) (% (til 70000) 998))) "
+                  "(as 'TIME (* (% (til 70000) 86400) 1000))))", -1);
+    static const char* const ac[][2] = {
+        {"yyyy", "d"}, {"mm", "d"}, {"dd", "d"}, {"dow", "d"}, {"doy", "d"},
+        {"yyyy", "ts"}, {"mm", "ts"}, {"dd", "ts"}, {"hh", "ts"}, {"minute", "ts"},
+        {"ss", "ts"}, {"dow", "ts"}, {"doy", "ts"}, {"hh", "t"}, {"minute", "t"}, {"ss", "t"},
+    };
+    for (size_t i = 0; i < sizeof ac / sizeof *ac; i++) {
+        char q[512];
+        snprintf(q, sizeof q,
+                 "(do (set R (at (select {v: (%s %s) from: T}) 'v)) (set E (%s (at T '%s))) "
+                 "(and (== (count R) 70000) (all (== (nil? R) (nil? E))) (all (== (fill 0 R) (fill 0 E)))))",
+                 ac[i][0], ac[i][1], ac[i][0], ac[i][1]);
+        uint64_t x0 = ray_temporal_test_dag_extracts();
+        AW_EXPECT("ta", q, "true");
+        TEST_ASSERT_FMT(ray_temporal_test_dag_extracts() >= x0 + 2, "(%s %s): not the DAG extract", ac[i][0], ac[i][1]);
+    }
+    /* an accessor under a grouped aggregate: one extract over the column,
+     * not an evaluation per group */
+    uint64_t g0 = ray_temporal_test_dag_extracts();
+    AW_EXPECT("ta", "(do (set G (select {from: (table [k d] (list (% (til 70000) 5003) (at T 'd))) by: k a: (min (dd d))})) "
+                    "(set O (select {from: (table [k x] (list (% (til 70000) 5003) (dd (at T 'd)))) by: k a: (min x)})) "
+                    "(set A (at (select {from: G asc: k}) 'a)) (set B (at (select {from: O asc: k}) 'a)) "
+                    "(and (== (count G) 5003) (all (== (nil? A) (nil? B))) (all (== (fill 0 A) (fill 0 B)))))", "true");
+    TEST_ASSERT_FMT(ray_temporal_test_dag_extracts() >= g0 + 1 && ray_temporal_test_dag_extracts() < g0 + 100,
+                    "(min (dd d)) by k: %llu extracts, want the column's own",
+                    (unsigned long long)(ray_temporal_test_dag_extracts() - g0));
+    aw_eval_ok("(set G 0)");
+    aw_eval_ok("(set A 0)");
+    aw_eval_ok("(set B 0)");
+    aw_eval_ok("(set O 0)");
+    aw_eval_ok("(set R 0)");
+    aw_eval_ok("(set E 0)");
+    aw_eval_ok("(set T 0)");
+    PASS();
+}
+
+/* `src` parsed once, evaluated as ray_eval_str does: a sweep then counts
+ * the evaluation's allocations, not the parser's. */
+static ray_t* aw_eval_parsed(ray_t* parsed) {
+    ray_clear_error_trace();
+    ray_raise_clear();
+    ray_t* r = ray_eval(parsed);
+    ray_eval_request_end();
+    if (r && !RAY_IS_ERR(r) && ray_is_lazy(r)) r = ray_lazy_materialize(r);
+    return r;
+}
+
+/* Sweep each query in qs: the nth allocation of its evaluation fails,
+ * every n it reaches: of the parsed query on the calling thread's own
+ * code, then on its pool tasks too, then of the text, parse included (on
+ * the calling thread).
+ * Each run answers R0 (by `cmp` when given, else byte for byte) or `oom`
+ * keeping nothing; the error's trace, which the next request clears, is
+ * cleared first, and a run that keeps memory runs again: a cache a route
+ * builds once stays once, a leak keeps it again.  Returns the oom count, or -1 after a failure (reported). */
+static int aw_sweep_eval(const char* const* qs, const char* const* cmps, size_t nq) {
+    int failed = 0;
+    aw_eval_ok("(set Q 0)");   /* bound before the trace: an answer rebinds it */
+    for (int skip = 2; skip >= 0; skip--) {
+        ray_alloc_fail_skip_tasks_for_test(skip != 0);   /* parse included: on the calling thread */
+        for (size_t q = 0; q < nq; q++) {
+            char setq[600];
+            snprintf(setq, sizeof setq, "(set R0 %s)", qs[q]);
+            aw_eval_ok(setq);
+            ray_t* parsed = ray_parse(qs[q]);
+            if (!parsed || RAY_IS_ERR(parsed)) { fprintf(stderr, "  %s: does not parse\n", qs[q]); return -1; }
+            bool again = false;   /* this n once more: memory a path caches stays once */
+            for (int64_t n = 1; n <= 40000; n += again ? 0 : 1) {
+                ray_heap_gc();
+                bool traced = ray_mem_trace_begin();
+                ray_alloc_fail_set_for_test(n, 1);
+                ray_t* got = skip == 2 ? ray_eval_str(qs[q]) : aw_eval_parsed(parsed);
+                bool fired = ray_alloc_fail_armed_for_test() == 0;
+                ray_alloc_fail_set_for_test(0, 0);
+                ray_clear_error_trace();
+                const char* what = NULL;
+                char msg[96];
+                if (got && RAY_IS_ERR(got)) {
+                    bool oom = strcmp(ray_err_code(got), "oom") == 0;
+                    snprintf(msg, sizeof msg, "%s, not oom", ray_err_code(got));
+                    ray_error_free(got);
+                    ray_heap_gc();
+                    ray_mem_trace_t tr = {0};
+                    if (traced) ray_mem_trace_end(&tr);
+                    if (!oom) what = msg;
+                    else if (tr.net_bytes > 0) { snprintf(msg, sizeof msg, "%lld bytes kept", (long long)tr.net_bytes); what = msg; }
+                    else failed++;
+                } else if (!got) {
+                    if (traced) { ray_mem_trace_t t0; ray_mem_trace_end(&t0); }
+                    what = "no answer";
+                } else {
+                    /* compared, then released: an answer keeps nothing either */
+                    ray_env_set(ray_sym_intern("Q", 1), got);
+                    ray_release(got);
+                    bool same = aw_q_same(cmps ? cmps[q] : NULL);
+                    ray_t* zero = ray_i64(0);
+                    ray_env_set(ray_sym_intern("Q", 1), zero);
+                    ray_release(zero);
+                    ray_heap_gc();
+                    ray_mem_trace_t tr = {0};
+                    if (traced) ray_mem_trace_end(&tr);
+                    if (!same) what = "an answer, not the reference";
+                    else if (tr.net_bytes > 0) { snprintf(msg, sizeof msg, "an answer, %lld bytes kept", (long long)tr.net_bytes); what = msg; }
+                }
+                bool kept = what && strstr(what, "bytes kept");
+                if (kept && !again) { again = true; continue; }   /* a leak keeps it again */
+                again = false;
+                if (what) {
+                    fprintf(stderr, "  %s (%s), allocation %lld fails: %s\n", qs[q], skip == 2 ? "parse included" : skip ? "tasks skipped" : "tasks too", (long long)n, what);
+                    ray_release(parsed);
+                    ray_alloc_fail_skip_tasks_for_test(false);
+                    return -1;
+                }
+                if (!fired) break;
+            }
+            ray_release(parsed);
+        }
+    }
+    ray_alloc_fail_skip_tasks_for_test(false);
+    return failed;
+}
+
+/* Planning under a failure: every select shape builds its graph's nodes
+ * (scans, constants, the filter, group, join, sort, window and select
+ * nodes) while the nth allocation of the evaluation fails.  A node that
+ * failed to build is refused by every builder it is handed to, and the
+ * plan answers the recorded `oom`: never a crash, "not implemented", or
+ * memory kept (#1817).  (The where: shapes are swept with the filter's
+ * own failures, aware/filter_alloc_fail.) */
+static test_result_t test_plan_alloc_fail(void) {
+    aw_eval_ok("(set F (table [k j v w] (list (% (* (til 70000) 7919) 1000) (% (til 70000) 7) (til 70000) (as 'F64 (% (til 70000) 13)))))");
+    aw_eval_ok("(set L (table [k a] (list (% (til 3000) 700) (til 3000))))");
+    aw_eval_ok("(set R (table [k b] (list (til 500) (* 2 (til 500)))))");
+    static const char* const pq[] = {
+        "(select {s: (sum v) from: F by: k})",
+        "(select {s: (sum v) c: (count w) from: F by: [k j]})",
+        "(select {v: v from: F asc: [j v] take: 9})",
+        "(select {m: (max v) a: (avg w) from: F})",
+        "(select {r: (sums v) m: (mavg 3 w) from: F})",
+        "(inner-join [k] L R)",
+        "(left-join [k] L R)",
+        "(select {s: (sum a) n: (count b) from: (inner-join [k] L R) by: k})",
+        "(select {r: (if (> v 5) 1 0) from: C})",
+        "(select {s: (sum ((at D 'f) v)) from: C})",
+        "(select {c: (pearson_corr v (* 2.0 w)) from: F by: j})",   /* a second argument that compiles a literal */
+        "(update {v: (+ (sum v) 0) from: C})",   /* a one-element scalar broadcast as its atom */
+        "(select {r: (if (> v 5) 1 (if (> v 2) 2 0)) from: C})",   /* a nested if: its branches compacted (#1818) */
+    };
+    static const char* const pcmp[] = {
+        "(all (== (ser (select {from: Q asc: k})) (ser (select {from: R0 asc: k}))))",
+        "(all (== (ser (select {from: Q asc: [k j]})) (ser (select {from: R0 asc: [k j]}))))",
+        NULL, NULL, NULL, NULL, NULL,
+        "(all (== (ser (select {from: Q asc: k})) (ser (select {from: R0 asc: k}))))",
+        NULL, NULL,
+        /* pearson_corr sums about each route's running mean (#1870): the
+         * same keys, nulls in the same places, the values to 1e-12 */
+        "(and (all (== (at (select {from: Q asc: j}) 'j) (at (select {from: R0 asc: j}) 'j))) "
+        "(all (== (nil? (at (select {from: Q asc: j}) 'c)) (nil? (at (select {from: R0 asc: j}) 'c)))) "
+        "(all (< (abs (- (at (select {from: Q asc: j}) 'c) (at (select {from: R0 asc: j}) 'c))) 1e-12)))",
+        NULL, NULL,
+    };
+    aw_eval_ok("(set D (dict ['f] (list neg)))");   /* a computed call head: rewritten to its name */
+    aw_eval_ok("(set C (table [v] (list (til 2000))))");
+    int failed = aw_sweep_eval(pq, pcmp, sizeof pq / sizeof *pq);
+    TEST_ASSERT_FMT(failed >= 0, "a failed allocation while planning answered other than oom keeping nothing");
+    TEST_ASSERT_FMT(failed > 0, "no allocation failure answered oom");
+    aw_eval_ok("(set F 0)"); aw_eval_ok("(set L 0)"); aw_eval_ok("(set R 0)"); aw_eval_ok("(set D 0)"); aw_eval_ok("(set C 0)"); aw_eval_ok("(set R0 0)"); aw_eval_ok("(set Q 0)");
+    PASS();
+}
+
+/* The where: path under a failure: the filter, its selection and every
+ * gather of the kept rows, over an in-memory table, a splayed one, a
+ * compressed splayed one and a parted one, swept as aw_sweep_eval does.
+ * Never the rows the where: drops, a column short, a crash or an abort
+ * (#1818). */
+static test_result_t test_filter_alloc_fail(void) {
+    aw_eval_ok("(set T (table [k v f s t d] (list (% (til 100000) 7) (til 100000) (as 'F64 (% (til 100000) 13)) "
+               "(as 'SYM (at ['aa 'bb 'cc 'dd] (% (til 100000) 4))) (at (as 'STR (til 50)) (% (til 100000) 50)) "
+               "(+ 2024.01.01 (% (til 100000) 30)))))");
+    char q[700];
+    snprintf(q, sizeof q, "(.db.splayed.set \"" AW_TMP "/fs/\" T {compress: false})");
+    aw_eval_ok(q);
+    snprintf(q, sizeof q, "(set S (.db.splayed.get \"" AW_TMP "/fs/\"))");
+    aw_eval_ok(q);
+    snprintf(q, sizeof q, "(.db.splayed.set \"" AW_TMP "/fz/\" T {compress: true})");
+    aw_eval_ok(q);
+    snprintf(q, sizeof q, "(set Z (.db.splayed.get \"" AW_TMP "/fz/\"))");
+    aw_eval_ok(q);
+    for (int p = 0; p < 3; p++) {
+        snprintf(q, sizeof q, "(.db.splayed.set \"" AW_TMP "/fp/2024.01.0%d/t/\" "
+                 "(table [k v f s t] (list (%% (til 40000) 7) (+ (til 40000) %d) (as 'F64 (%% (til 40000) 13)) "
+                 "(as 'SYM (at ['aa 'bb 'cc 'dd] (%% (til 40000) 4))) (at (as 'STR (til 50)) (%% (til 40000) 50)))) {compress: false})",
+                 p + 1, p * 40000);
+        aw_eval_ok(q);
+    }
+    snprintf(q, sizeof q, "(set P (.db.parted.get \"" AW_TMP "/fp\" 't))");
+    aw_eval_ok(q);
+    static const char* const tabs[] = { "T", "S", "Z", "P" };
+    /* a grouped answer compares in its key's order: the fallback of a
+     * failed dense route answers its groups first seen (#1819) */
+    static const struct { const char* q; const char* key; } shapes[] = {
+        { "(select {from: %s where: (> v 5000)})", NULL },
+        { "(select {from: %s where: (and (== k 3) (< f 7.0))})", NULL },
+        { "(select {from: %s where: (and (> v 50) (< f 7.0))})", NULL },
+        { "(select {from: %s where: (in s ['aa 'cc])})", NULL },
+        { "(select {v: v t: t from: %s where: (== k 2)})", NULL },
+        { "(count (select {from: %s where: (< v 77777)}))", NULL },
+        { "(select {c: (sum v) n: (count f) from: %s where: (> v 5) by: k})", "k" },
+        { "(select {from: %s where: (> v 5) by: s})", "s" },
+        { "(select {from: %s where: (== s 'bb) asc: f take: 20})", NULL },
+        { "(select {m: (max v) from: %s where: (!= k 1)})", NULL },
+        { "(select {r: (sums v) from: %s where: (< v 3000)})", NULL },
+        { "(select {from: %s by: s})", NULL },
+        { "(update {b: (xbar 10 v) from: %s where: (> v 5000)})", NULL },   /* xbar over the where: rows */
+        { "(select {c: (sum v) from: %s where: (> v 5) by: k desc: c take: 3})", NULL },   /* sorted after the group */
+    };
+    enum { NT = sizeof tabs / sizeof *tabs, NS = sizeof shapes / sizeof *shapes };
+    static char qbuf[NT * NS][200], cbuf[NT * NS][200];
+    const char* qs[NT * NS];
+    const char* cs[NT * NS];
+    for (size_t t = 0; t < NT; t++)
+        for (size_t h = 0; h < NS; h++) {
+            size_t i = t * NS + h;
+            snprintf(qbuf[i], sizeof qbuf[i], shapes[h].q, tabs[t]);
+            qs[i] = qbuf[i];
+            cs[i] = NULL;
+            if (shapes[h].key) {
+                snprintf(cbuf[i], sizeof cbuf[i], "(all (== (ser (select {from: Q asc: %s})) (ser (select {from: R0 asc: %s}))))",
+                         shapes[h].key, shapes[h].key);
+                cs[i] = cbuf[i];
+            }
+        }
+    int failed = aw_sweep_eval(qs, cs, NT * NS);
+    TEST_ASSERT_FMT(failed >= 0, "a failed allocation on the where: path answered other than oom keeping nothing");
+    TEST_ASSERT_FMT(failed > 0, "no allocation failure answered oom");
+    aw_eval_ok("(set T 0)"); aw_eval_ok("(set S 0)"); aw_eval_ok("(set Z 0)"); aw_eval_ok("(set P 0)"); aw_eval_ok("(set R0 0)"); aw_eval_ok("(set Q 0)");
+    PASS();
+}
+
+/* A cell that fails to box (collection_elem) in the builtins outside the
+ * query engine: a row-wise call, `identical`, `in`, `except`, `find`,
+ * `map-left`, `fold-while`, the generic pivot and `alter`.  Each run answers
+ * the unfailed answer or `oom`, keeping nothing (aw_sweep_eval); a failed
+ * box was compared, passed or stored as a value (#1854). */
+static test_result_t test_cell_box_alloc_fail(void) {
+    aw_eval_ok("(set TB (table [k s v f] (list (% (til 40) 4) (at ['a 'b 'c] (% (til 40) 3)) (til 40) (as 'F64 (% (til 40) 5)))))");
+    aw_eval_ok("(set X9 [1 2 3 4])");
+    static const char* const qs[] = {
+        "(identical (list 1 2) [1 2])",
+        "(in \"b\" [\"a\" \"b\"])",
+        "(in 1.5 (as 'F32 [1.0 1.5]))",
+        "(except (as 'F32 [1.0 2.0 3.0]) (as 'F32 2.0))",
+        "(find [\"a\" \"b\"] \"b\")",
+        "(find (as 'F32 [1.0 2.0]) (as 'F32 2.0))",
+        "(map-left + 1 [1 2 3])",
+        "(fold-while not + 0 [0 0 1 2])",
+        "(pivot TB 'k 'f 'v sum)",
+        "(pivot TB 'k 's 'v sum)",
+        "(do (set X9 [1 2 3 4]) (alter 'X9 set [0 2] [9 8]) X9)",
+    };
+    int failed = aw_sweep_eval(qs, NULL, sizeof qs / sizeof *qs);
+    TEST_ASSERT_FMT(failed >= 0, "a failed allocation answered other than oom keeping nothing");
+    TEST_ASSERT_FMT(failed > 0, "no allocation failure answered oom");
+    aw_eval_ok("(set TB 0)"); aw_eval_ok("(set X9 0)"); aw_eval_ok("(set R0 0)"); aw_eval_ok("(set Q 0)");
+    PASS();
+}
+
 const test_entry_t aware_entries[] = {
     { "aware/vview_encodings", test_vview_encodings, aw_setup, aw_teardown },
     { "aware/vview_near_top",  test_vview_near_top,  aw_setup, aw_teardown },
@@ -5942,10 +7485,22 @@ const test_entry_t aware_entries[] = {
     { "aware/gather_points",      test_gather_points,      aw_setup, aw_teardown },
     { "aware/gather_raw_points",  test_gather_raw_points,  aw_setup, aw_teardown },
     { "aware/gather_sym_points",  test_gather_sym_points,  aw_setup, aw_teardown },
+    { "aware/gather_str_points",  test_gather_str_points,  aw_setup, aw_teardown },
     { "aware/sort_head_late",     test_sort_head_late,     aw_setup, aw_teardown },
     { "aware/sort_head_late_chunked", test_sort_head_late_chunked, aw_setup, aw_teardown },
     { "aware/topk_cancel_at_dispatch", test_topk_cancel_at_dispatch, aw_setup, aw_teardown },
+    { "aware/group_cancel_status", test_group_cancel_status, aw_setup, aw_teardown },
+    { "aware/group_sym_key_nulls_flag", test_group_sym_key_nulls_flag, aw_setup, aw_teardown },
+    { "aware/group_fallback_order", test_group_fallback_order, aw_setup, aw_teardown },
+    { "aware/group_alloc_fail", test_group_alloc_fail, aw_setup, aw_teardown },
+    { "aware/group_parted_alloc_fail", test_group_parted_alloc_fail, aw_setup, aw_teardown },
+    { "aware/group_build_alloc_fail", test_group_build_alloc_fail, aw_setup, aw_teardown },
+    { "aware/holistic_oom", test_holistic_oom, aw_setup, aw_teardown },
+    { "aware/radix_cancel_keeps_nothing", test_radix_cancel_keeps_nothing, aw_setup, aw_teardown },
     { "aware/sel_compact_cancel_at_dispatch", test_sel_compact_cancel_at_dispatch, aw_setup, aw_teardown },
+    { "aware/distinct_str_cancel", test_distinct_str_cancel, aw_setup, aw_teardown },
+    { "aware/group_keys_only_cancel", test_group_keys_only_cancel, aw_setup, aw_teardown },
+    { "aware/walk_cancel", test_walk_cancel, aw_setup, aw_teardown },
     { "aware/topk_inplace", test_topk_inplace, aw_setup, aw_teardown },
     { "aware/firstn_runs",        test_firstn_runs,        aw_setup, aw_teardown },
     { "aware/firstn_sel",         test_firstn_sel,         aw_setup, aw_teardown },
@@ -5989,10 +7544,17 @@ const test_entry_t aware_entries[] = {
     { "aware/parted_in",            test_parted_in,            aw_setup, aw_teardown },
     { "aware/splayed_in_later",     test_splayed_in_later,     aw_setup, aw_teardown },
     { "aware/parted_strlen_avg",    test_parted_strlen_avg,    aw_setup, aw_teardown },
+    { "aware/temporal_accessor_dag", test_temporal_accessor_dag, aw_setup, aw_teardown },
     { "aware/signed_zeros",      test_signed_zeros,      aw_setup, aw_teardown },
     { "aware/symbol_order",      test_symbol_order,      aw_setup, aw_teardown },
     { "aware/agg_admission",     test_agg_admission,     aw_setup, aw_teardown },
     { "aware/sign_bit_widths",   test_sign_bit_widths,   aw_setup, aw_teardown },
     { "aware/topk_never_pruned", test_topk_never_pruned, aw_setup, aw_teardown },
+    { "aware/filter_only_columns", test_filter_only_columns, aw_setup, aw_teardown },
+    { "aware/firstn_where_deferred", test_firstn_where_deferred, aw_setup, aw_teardown },
+    { "aware/grouped_grade_routes", test_grouped_grade_routes, aw_setup, aw_teardown },
+    { "aware/plan_alloc_fail", test_plan_alloc_fail, aw_setup, aw_teardown },
+    { "aware/filter_alloc_fail", test_filter_alloc_fail, aw_setup, aw_teardown },
+    { "aware/cell_box_alloc_fail", test_cell_box_alloc_fail, aw_setup, aw_teardown },
     { NULL, NULL, NULL, NULL },
 };

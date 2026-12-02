@@ -36,6 +36,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
+#include <stdio.h>
 #include <stdlib.h>   /* getenv: whether the counts are kept */
 #include <string.h>
 #include <sys/mman.h>
@@ -52,6 +53,9 @@
 #define SI_GROW_MAX  ((int64_t)1 << 30)
 
 #define SI_BATCH     8192                 /* strings deduplicated together */
+#define SI_FIN       256                  /* runs of final positions tracked apart */
+#define SI_BH_LOG    16                   /* block hashes in chunks of 2^16 */
+#define SI_BH_CHUNKS 4096                 /* 2^32 entries / 28 a block, and room */
 _Static_assert(SI_BATCH <= 65535, "a batch's dedupe slots hold uint16 indexes");
 
 /* ray_symimp_stats counters: a batch sums them locally and adds them once */
@@ -89,6 +93,7 @@ struct ray_symimp_s {
     int64_t  synced;               /* bytes whose writeback was started */
     int64_t  ix_count, ix_tail;    /* the last durable sync's: its index is
                                     * written at free when nothing came after */
+    int64_t  hfull;                /* the count whose blocks' hashes are all in bh, or 0 */
     _Atomic(int64_t)* count_out;
     /* A replaced shard table may still be read by a lock-free lookup that
      * loaded it.  Lookups register in the parity of the epoch they start
@@ -105,6 +110,20 @@ struct ray_symimp_s {
                                     * read there; a lookup reads it after
                                     * registering in active[] (si_batch) */
     si_shard_t shards[SI_SHARDS];
+    /* The index blocks' content hashes (the hash sidecar's, domain.h),
+     * taken from the mapping as runs of positions get their final records
+     * (ray_symimp_final), while their pages are still in memory: the
+     * finished file is not read again for them.  Under hlock. */
+    pthread_mutex_t hlock;
+    bool      hlock_ok;
+    bool      hoff;                /* an allocation failed: no hashes (the index's writer reads the file) */
+    uint64_t* bhc[SI_BH_CHUNKS];   /* block k's hash, where its bit of hbc is set */
+    uint64_t* hbc[SI_BH_CHUNKS];
+    int64_t   bchunks;
+    uint64_t* bh_all;              /* the finished file's, every block's (the last durable sync's) */
+    struct { int64_t lo, hi, done; } fin[SI_FIN];   /* runs of final positions; blocks below `done` taken */
+    int       nfin;
+    int64_t   res0;                /* the count at the first reservation */
     bool     stats;                /* RAY_CSV_TRACE at create: the counts below are kept */
     _Atomic(int64_t) st[SI_ST_N];  /* ray_symimp_stats, past what lookups read */
 };
@@ -344,6 +363,56 @@ bool ray_symimp_intern_batch(ray_symimp_t* m, int64_t n, const char* const* strs
     return true;
 }
 
+bool ray_symimp_add_batch(ray_symimp_t* m, int64_t n, const char* const* strs,
+                          const size_t* lens, const uint64_t* hashes, int64_t* out_pos) {
+    for (int64_t o = 0; o < n; o += SI_BATCH) {
+        int64_t k = n - o < SI_BATCH ? n - o : SI_BATCH;
+        bool ok = true;
+        pthread_mutex_lock(&m->alock);
+        if (atomic_load_explicit(&m->reserved, memory_order_relaxed)) ok = false;
+        /* a named array, not a compound literal in the ?: arm, which the
+         * static analyser cannot parse (#1717); zeroed each batch as before */
+        int64_t counts[SI_ST_N] = {0};
+        int64_t* sp = m->stats ? counts : NULL;
+        for (int64_t i = o; i < o + k && ok; i++) {
+            const char* s = strs[i] ? strs[i] : "";
+            size_t len = strs[i] ? lens[i] : 0;
+            if (len > UINT32_MAX - 4) { ok = false; break; }
+            si_shard_t* sh = &m->shards[si_shard_of(hashes[i])];
+            int64_t pos = si_find(m, atomic_load_explicit(&sh->tab, memory_order_relaxed), (uint32_t)hashes[i], s, len, sp);
+            if (pos < 0) pos = si_add(m, sh, (uint32_t)hashes[i], s, len, sp);
+            if (pos < 0) ok = false;
+            else out_pos[i] = pos;
+        }
+        si_tab_t* done = si_reclaim(m);
+        pthread_mutex_unlock(&m->alock);
+        for (int j = 0; sp && j < SI_ST_N; j++)
+            if (sp[j]) atomic_fetch_add_explicit(&m->st[j], sp[j], memory_order_relaxed);
+        for (si_tab_t* t = done; t;) { si_tab_t* nx = t->next; ray_sys_free(t); t = nx; }
+        if (!ok) return false;
+    }
+    return true;
+}
+
+bool ray_symimp_find_batch(ray_symimp_t* m, int64_t n, const char* const* strs,
+                           const size_t* lens, const uint64_t* hashes, int64_t* out_pos) {
+    uint64_t e;
+    for (;;) {   /* registered as si_batch's lookups are */
+        e = atomic_load_explicit(&m->epoch, memory_order_seq_cst);
+        atomic_fetch_add_explicit(&m->active[e & 1], 1, memory_order_seq_cst);
+        if (atomic_load_explicit(&m->epoch, memory_order_seq_cst) == e) break;
+        atomic_fetch_sub_explicit(&m->active[e & 1], 1, memory_order_release);
+    }
+    bool ok = !atomic_load_explicit(&m->reserved, memory_order_seq_cst);
+    for (int64_t i = 0; ok && i < n; i++) {
+        const si_shard_t* sh = &m->shards[si_shard_of(hashes[i])];
+        out_pos[i] = si_find(m, atomic_load_explicit(&sh->tab, memory_order_acquire), (uint32_t)hashes[i],
+                             strs[i] ? strs[i] : "", strs[i] ? lens[i] : 0, NULL);
+    }
+    atomic_fetch_sub_explicit(&m->active[e & 1], 1, memory_order_release);
+    return ok;
+}
+
 bool ray_symimp_reserve(ray_symimp_t* m, int64_t n, int64_t bytes, int64_t* pos0, int64_t* off0) {
     if (n < 0 || bytes < 0) return false;
     pthread_mutex_lock(&m->alock);
@@ -360,6 +429,7 @@ bool ray_symimp_reserve(ray_symimp_t* m, int64_t n, int64_t bytes, int64_t* pos0
         if (ok) m->fsize = want;
     }
     bool first = ok && !atomic_load_explicit(&m->reserved, memory_order_relaxed);
+    if (first) m->res0 = m->count;   /* the records before it are all written */
     if (first) atomic_store_explicit(&m->reserved, true, memory_order_seq_cst);
     if (first &&
         !atomic_load_explicit(&m->active[0], memory_order_seq_cst) &&
@@ -425,6 +495,106 @@ void ray_symimp_writeback(ray_symimp_t* m, int64_t off, int64_t len) {
     ray_file_writeback_start(m->fd, off, len);
 }
 
+/* Room for the hashes of blocks [0, nb): chunks, so that a hash is written
+ * without the lock while another run's blocks make room.  Under hlock. */
+static bool si_bh_room(ray_symimp_t* m, int64_t nb) {
+    if (m->hoff) return false;
+    for (int64_t c = m->bchunks; c <= (nb - 1) >> SI_BH_LOG; c++) {
+        if (c >= SI_BH_CHUNKS) { m->hoff = true; return false; }
+        uint64_t* bh = (uint64_t*)ray_sys_alloc(((size_t)1 << SI_BH_LOG) * sizeof(uint64_t));
+        uint64_t* hb = (uint64_t*)ray_sys_alloc(((size_t)1 << (SI_BH_LOG - 6)) * sizeof(uint64_t));   /* zero-filled */
+        if (!bh || !hb) { ray_sys_free(bh); ray_sys_free(hb); m->hoff = true; return false; }
+        m->bhc[c] = bh; m->hbc[c] = hb;
+        m->bchunks = c + 1;
+    }
+    return true;
+}
+
+static inline bool si_bh_has(const ray_symimp_t* m, int64_t k) {
+    const uint64_t* w = &m->hbc[k >> SI_BH_LOG][(k & ((1 << SI_BH_LOG) - 1)) >> 6];
+    return __atomic_load_n(w, __ATOMIC_RELAXED) >> (k & 63) & 1;
+}
+
+/* Block k's hash, its records ending at byte `end`, unless taken: the
+ * block is the caller's alone (a run's claim, or the last pass). */
+static inline void si_bh_take(ray_symimp_t* m, int64_t k, uint64_t end) {
+    if (si_bh_has(m, k)) return;
+    uint64_t lo = si_off(m, k * RAY_SYM_INDEX_STRIDE);
+    m->bhc[k >> SI_BH_LOG][k & ((1 << SI_BH_LOG) - 1)] = ray_sym_domain_block_hash(m->map + lo, end - lo);
+    __atomic_fetch_or(&m->hbc[k >> SI_BH_LOG][(k & ((1 << SI_BH_LOG) - 1)) >> 6],
+                      UINT64_C(1) << (k & 63), __ATOMIC_RELAXED);
+}
+
+void ray_symimp_final(ray_symimp_t* m, int64_t lo, int64_t hi) {
+    if (!m || !m->hlock_ok || lo < 0 || hi <= lo) return;
+    /* the blocks this call takes, claimed under the lock and hashed after it */
+    int64_t ca[2 * SI_FIN + 2], cb[2 * SI_FIN + 2];
+    int nc = 0;
+    pthread_mutex_lock(&m->hlock);
+    int i = -1;
+    for (int j = 0; j < m->nfin && i < 0; j++)
+        if (lo >= m->fin[j].lo && lo <= m->fin[j].hi) i = j;
+    if (i < 0 && m->nfin < SI_FIN) {
+        i = m->nfin++;
+        m->fin[i].lo = lo; m->fin[i].hi = lo;
+        m->fin[i].done = (lo + RAY_SYM_INDEX_STRIDE - 1) / RAY_SYM_INDEX_STRIDE;
+    }
+    /* no room for another run: its blocks are left to the last pass */
+    if (i >= 0 && hi > m->fin[i].hi && si_bh_room(m, hi / RAY_SYM_INDEX_STRIDE + 1)) {
+        m->fin[i].hi = hi;
+        /* A run b starting inside a run a (at its end) continues it, once
+         * the blocks between a's and b's can be taken: b's are claimed
+         * already.  A block is taken when its records and the record after
+         * them (its end) are in the run. */
+        for (bool again = true; again;) {
+            again = false;
+            for (int a = 0; a < m->nfin && !again; a++)
+                for (int b = 0; b < m->nfin && !again; b++) {
+                    if (a == b || m->fin[b].lo < m->fin[a].lo || m->fin[b].lo > m->fin[a].hi) continue;
+                    int64_t top = m->fin[a].hi > m->fin[b].hi ? m->fin[a].hi : m->fin[b].hi;
+                    int64_t jb = (m->fin[b].lo + RAY_SYM_INDEX_STRIDE - 1) / RAY_SYM_INDEX_STRIDE;
+                    if (jb > m->fin[a].done && jb * RAY_SYM_INDEX_STRIDE >= top) continue;
+                    if (jb > m->fin[a].done) { ca[nc] = m->fin[a].done; cb[nc++] = jb; m->fin[a].done = jb; }
+                    if (m->fin[b].done > m->fin[a].done) m->fin[a].done = m->fin[b].done;
+                    m->fin[a].hi = top;
+                    m->fin[b] = m->fin[--m->nfin];
+                    again = true;
+                }
+        }
+        for (int a = 0; a < m->nfin; a++) {
+            int64_t k1 = (m->fin[a].hi - 1) / RAY_SYM_INDEX_STRIDE;
+            if (k1 > m->fin[a].done) { ca[nc] = m->fin[a].done; cb[nc++] = k1; m->fin[a].done = k1; }
+        }
+    }
+    pthread_mutex_unlock(&m->hlock);
+    for (int c = 0; c < nc; c++)
+        for (int64_t k = ca[c]; k < cb[c]; k++)
+            si_bh_take(m, k, si_off(m, (k + 1) * RAY_SYM_INDEX_STRIDE));
+}
+
+/* Every block's hash for the finished file of `count` entries ending at
+ * `tail`, into one array (the caller's to free), or NULL: the blocks not
+ * taken as their runs were written (the last one, those of a run not
+ * reported) are read now.  No run is being reported any more. */
+static uint64_t* si_bh_all(ray_symimp_t* m, int64_t count, int64_t tail) {
+    if (!m->hlock_ok) return NULL;
+    int64_t n = (count + RAY_SYM_INDEX_STRIDE - 1) / RAY_SYM_INDEX_STRIDE;
+    pthread_mutex_lock(&m->hlock);
+    bool ok = n > 0 && si_bh_room(m, n);
+    pthread_mutex_unlock(&m->hlock);
+    uint64_t* all = ok ? (uint64_t*)ray_sys_alloc((size_t)n * sizeof(uint64_t)) : NULL;
+    if (!all) return NULL;
+    for (int64_t k = 0; k + 1 < n; k++) {
+        si_bh_take(m, k, si_off(m, (k + 1) * RAY_SYM_INDEX_STRIDE));
+        all[k] = m->bhc[k >> SI_BH_LOG][k & ((1 << SI_BH_LOG) - 1)];
+    }
+    /* the last block may still take records (a sync is not the end of the
+     * file): its hash is this image's alone, never kept */
+    uint64_t lo = si_off(m, (n - 1) * RAY_SYM_INDEX_STRIDE);
+    all[n - 1] = ray_sym_domain_block_hash(m->map + lo, (uint64_t)tail - lo);
+    return all;
+}
+
 int64_t ray_symimp_count(const ray_symimp_t* m) {
     return atomic_load_explicit(m->count_out, memory_order_acquire);
 }
@@ -472,6 +642,7 @@ ray_symimp_t* ray_symimp_create(const char* path, _Atomic(int64_t)* count) {
     }
     if (!m->map) goto fail;
     if (pthread_mutex_init(&m->alock, NULL) != 0) goto fail;
+    m->hlock_ok = pthread_mutex_init(&m->hlock, NULL) == 0;   /* without it: no hashes taken here */
     for (int i = 0; i < SI_SHARDS; i++) {
         si_tab_t* t = si_tab_new(SI_TAB0);
         if (!t) goto fail;
@@ -516,7 +687,9 @@ static void si_save_index(ray_symimp_t* m, int64_t count, int64_t tail) {
             uint64_t l = b - a - 4;
             lens[i] = l < 65535 ? (uint16_t)l : (uint16_t)65535;
         }
-        ray_sym_domain_index_save(m->path, ck, n, lens, count, (uint64_t)tail);
+        /* its blocks' hashes, when all were taken (ray_symimp_sync) */
+        ray_sym_domain_index_save(m->path, ck, n, lens, count, (uint64_t)tail,
+                                  m->hfull == count ? m->bh_all : NULL);
     }
     ray_sys_free(ck);
     ray_sys_free(lens);
@@ -526,6 +699,9 @@ ray_err_t ray_symimp_sync(ray_symimp_t* m, bool durable) {
     if (!m) return RAY_ERR_TYPE;
     pthread_mutex_lock(&m->alock);
     int64_t count = m->count, tail = m->tail, from = m->synced;
+    /* records added one by one are whole once the lock is free; reserved
+     * ones are reported by their writer as they are written */
+    int64_t whole = atomic_load_explicit(&m->reserved, memory_order_relaxed) ? m->res0 : count;
     memcpy(m->map + 4, &count, 8);
     m->synced = tail;
     ray_err_t err = RAY_OK;
@@ -535,6 +711,7 @@ ray_err_t ray_symimp_sync(ray_symimp_t* m, bool durable) {
     }
     pthread_mutex_unlock(&m->alock);
     if (err != RAY_OK) return err;
+    ray_symimp_final(m, 0, whole);
     if (!durable) {
         ray_file_writeback_start(m->fd, from, tail - from);
         /* A lookup reads one record of the written part, anywhere in it:
@@ -551,6 +728,12 @@ ray_err_t ray_symimp_sync(ray_symimp_t* m, bool durable) {
      * written shared mapping still moves (its modification time): it is
      * written at free, once the mapping is gone. */
     if (err == RAY_OK) { m->ix_count = count; m->ix_tail = tail; }
+    /* the file is finished: the hashes not taken yet, while it is mapped */
+    if (err == RAY_OK) {
+        ray_sys_free(m->bh_all);
+        m->bh_all = si_bh_all(m, count, tail);
+        m->hfull = m->bh_all ? count : 0;
+    }
     return err;
 }
 
@@ -598,6 +781,9 @@ void ray_symimp_free(ray_symimp_t* m) {
     if (m->fd >= 0) close(m->fd);
     if (m->ix_count > 0 && m->tail == m->ix_tail) si_save_index(m, m->ix_count, m->ix_tail);
     for (int c = 0; c < SI_OFF_CHUNKS; c++) ray_sys_free(m->offc[c]);
+    for (int64_t c = 0; c < m->bchunks; c++) { ray_sys_free(m->bhc[c]); ray_sys_free(m->hbc[c]); }
+    ray_sys_free(m->bh_all);
+    if (m->hlock_ok) pthread_mutex_destroy(&m->hlock);
     ray_sys_free(m->path);
     ray_sys_free(m);
 }
@@ -607,6 +793,14 @@ void ray_symimp_free(ray_symimp_t* m) {
 ray_symimp_t* ray_symimp_create(const char* path, _Atomic(int64_t)* count) { (void)path; (void)count; return NULL; }
 bool ray_symimp_intern_batch(ray_symimp_t* m, int64_t n, const char* const* strs,
                              const size_t* lens, const uint64_t* hashes, int64_t* out_pos) {
+    (void)m; (void)n; (void)strs; (void)lens; (void)hashes; (void)out_pos; return false;
+}
+bool ray_symimp_add_batch(ray_symimp_t* m, int64_t n, const char* const* strs,
+                          const size_t* lens, const uint64_t* hashes, int64_t* out_pos) {
+    (void)m; (void)n; (void)strs; (void)lens; (void)hashes; (void)out_pos; return false;
+}
+bool ray_symimp_find_batch(ray_symimp_t* m, int64_t n, const char* const* strs,
+                           const size_t* lens, const uint64_t* hashes, int64_t* out_pos) {
     (void)m; (void)n; (void)strs; (void)lens; (void)hashes; (void)out_pos; return false;
 }
 ray_err_t ray_symimp_sync(ray_symimp_t* m, bool durable) { (void)m; (void)durable; return RAY_ERR_IO; }
@@ -622,6 +816,7 @@ void ray_symimp_put(ray_symimp_t* m, int64_t pos, int64_t off, const char* s, ui
 void ray_symimp_place(ray_symimp_t* m, int64_t pos, int64_t off) { (void)m; (void)pos; (void)off; }
 bool ray_symimp_write(ray_symimp_t* m, int64_t off, const void* buf, size_t n) { (void)m; (void)off; (void)buf; (void)n; return false; }
 void ray_symimp_writeback(ray_symimp_t* m, int64_t off, int64_t len) { (void)m; (void)off; (void)len; }
+void ray_symimp_final(ray_symimp_t* m, int64_t lo, int64_t hi) { (void)m; (void)lo; (void)hi; }
 int64_t ray_symimp_count(const ray_symimp_t* m) { (void)m; return 0; }
 int64_t ray_symimp_offset(const ray_symimp_t* m, int64_t pos) { (void)m; (void)pos; return -1; }
 const char* ray_symimp_get(const ray_symimp_t* m, int64_t pos, uint32_t* len) { (void)m; (void)pos; *len = 0; return NULL; }

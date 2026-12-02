@@ -39,6 +39,7 @@
 #include "lang/eval.h"
 #include "lang/internal.h"
 #include "lang/nfo.h"
+#include "core/termesc.h"   /* every error line and report is escaped (#1935) */
 #include "lang/parse.h"
 #include "lang/syscmd.h"
 #include "mem/heap.h"
@@ -47,6 +48,7 @@
 #include "core/profile.h"
 #include "core/qlog.h"
 #include "table/sym.h"
+#include "table/dict.h"
 #include <inttypes.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -443,16 +445,6 @@ static const char* repl_error_detail(ray_t* err, char* buf, size_t cap) {
  * with "...". */
 #define SNIPPET_CONTEXT 160
 
-/* Byte length of the UTF-8 character at `c`, never past `end`; a malformed
- * byte counts as one character of its own. */
-static size_t snippet_char_len(const char* c, const char* end) {
-    unsigned char b = (unsigned char)*c;
-    size_t n = b < 0x80 ? 1 : b >= 0xF0 && b < 0xF8 ? 4 : b >= 0xE0 ? 3 : b >= 0xC0 ? 2 : 1;
-    if ((size_t)(end - c) < n) return 1;
-    for (size_t i = 1; i < n; i++)
-        if (((unsigned char)c[i] & 0xC0) != 0x80) return 1;
-    return n;
-}
 
 /* Code point ranges a terminal shows in no cell (combining marks: the
  * main nonspacing and enclosing ranges, variation selectors, zero-width
@@ -541,7 +533,8 @@ static void fmt_error_with_trace(FILE* fp, ray_t* err, ray_t* trace, bool use_co
 
     fprintf(fp, "\n");
     if (use_color) fprintf(fp, "\033[1;31m");
-    fprintf(fp, "  \xc3\x97 Error: %s", err_code);
+    fputs("  \xc3\x97 Error: ", fp);
+    ray_esc_puts(fp, err_code);
     if (use_color) fprintf(fp, "\033[0m");
     fprintf(fp, "\n");
 
@@ -550,56 +543,23 @@ static void fmt_error_with_trace(FILE* fp, ray_t* err, ray_t* trace, bool use_co
 
     for (int64_t fi = 0; fi < show; fi++) {
         ray_t* frame = ((ray_t**)ray_data(trace))[fi];
-        if (!frame || frame->type != RAY_LIST || ray_len(frame) < 4) continue;
+        /* Where it points: the same computation `try` gives a handler
+         * its frames by (ray_error_frame_locate). */
+        ray_frame_loc_t loc;
+        if (!ray_error_frame_locate(frame, &loc)) continue;
         ray_t** felems = (ray_t**)ray_data(frame);
-
-        ray_span_t span;
-        span.id = felems[0] ? felems[0]->i64 : 0;
-        if (span.id == 0) continue;
-
-        const char* fname = "repl";
-        size_t fname_len = 4;
-        if (felems[1] && !RAY_IS_ERR(felems[1])) {
-            fname = ray_str_ptr(felems[1]);
-            fname_len = ray_str_len(felems[1]);
-        }
-
-        const char* source = "";
-        size_t src_len = 0;
-        if (felems[3] && !RAY_IS_ERR(felems[3])) {
-            source = ray_str_ptr(felems[3]);
-            src_len = ray_str_len(felems[3]);
-        }
-
-        /* Locate the failing position: by the frame's byte offset when it
-         * has one (a parse frame; the span's 16-bit fields saturate on
-         * very long lines and sources), else by the span. */
-        const char* src_end = source + src_len;
-        const char* line_start = source;
-        const char* at;
-        int64_t line_num = 0;
-        if (ray_len(frame) >= 5 && felems[4] && felems[4]->type == -RAY_I64 &&
-            felems[4]->i64 >= 0 && (size_t)felems[4]->i64 <= src_len) {
-            at = source + felems[4]->i64;
-            for (const char* c = source; c < at; c++)
-                if (*c == '\n') { line_num++; line_start = c + 1; }
-        } else {
-            line_num = span.start_line;
-            int64_t current_line = 0;
-            while (current_line < line_num && line_start < src_end) {
-                if (*line_start == '\n') current_line++;
-                line_start++;
-            }
-            at = line_start;
-            for (int i = 0; i < span.start_col && at < src_end && *at != '\n'; i++) at++;
-        }
+        const char* fname = loc.file;
+        size_t fname_len = loc.file_len;
+        const char* src_end = loc.source + loc.src_len;
+        const char* line_start = loc.line_start;
+        const char* at = loc.at;
+        int64_t line_num = loc.line;
         const char* line_end = at;
         while (line_end < src_end && *line_end != '\n') line_end++;
 
         /* The header's column counts characters (a tab is one); the
          * snippet shows a window of a very long line. */
-        int64_t char_col = 0;
-        for (const char* c = line_start; c < at; c += snippet_char_len(c, at)) char_col++;
+        int64_t char_col = loc.col;
         const char* win_start = line_start;
         if (at - line_start > SNIPPET_CONTEXT) {
             win_start = at - SNIPPET_CONTEXT / 2;
@@ -620,7 +580,7 @@ static void fmt_error_with_trace(FILE* fp, ray_t* err, ray_t* trace, bool use_co
         if (use_color) fprintf(fp, "\033[90m");
         fprintf(fp, "   \xe2\x95\xad\xe2\x94\x80[");
         if (use_color) fprintf(fp, "\033[36m");
-        fprintf(fp, "%.*s", (int)fname_len, fname);
+        ray_esc_write(fp, fname, fname_len, false);
         if (use_color) fprintf(fp, "\033[33m");
         fprintf(fp, ":%" PRId64 ":%" PRId64, display_line, char_col + 1);
         if (use_color) fprintf(fp, "\033[90m");
@@ -631,19 +591,24 @@ static void fmt_error_with_trace(FILE* fp, ray_t* err, ray_t* trace, bool use_co
         if (use_color) fprintf(fp, "\033[90m");
         fprintf(fp, " \xe2\x94\x82 ");
         if (use_color) fprintf(fp, "\033[0m");
-        fprintf(fp, "%s%.*s%s\n", cut_left ? "..." : "", (int)(win_end - win_start),
-                win_start, cut_right ? "..." : "");
+        fputs(cut_left ? "..." : "", fp);
+        ray_esc_write(fp, win_start, (size_t)(win_end - win_start), true);
+        fputs(cut_right ? "...\n" : "\n", fp);
 
-        /* The marker sits under the failing character: the text before it
-         * is echoed as its tabs and, for everything else, as many spaces
-         * as cells it takes on a terminal. */
+        /* The marker sits under the failing character as the line is
+         * printed: the text before it is echoed as its tabs and, for
+         * everything else, as many spaces as cells it takes on a terminal,
+         * an escaped byte as many as its spelling (ray_esc_unit). */
         for (int row = 0; row < 2; row++) {
             if (use_color) fprintf(fp, "\033[90m");
             fprintf(fp, " %*s \xe2\x94\x82 ", gutter, "");
             if (cut_left) fputs("   ", fp);
             for (const char* c = win_start; c < at; ) {
-                size_t n = snippet_char_len(c, at);
-                if (*c == '\t') fputc('\t', fp);
+                char esc[RAY_ESC_UNIT_MAX];
+                bool escaped;
+                size_t n = ray_esc_unit(c, at, true, esc, &escaped);
+                if (escaped) for (size_t w = strlen(esc); w > 0; w--) fputc(' ', fp);
+                else if (*c == '\t') fputc('\t', fp);
                 else for (int w = snippet_char_width(c, n); w > 0; w--) fputc(' ', fp);
                 c += n;
             }
@@ -655,9 +620,9 @@ static void fmt_error_with_trace(FILE* fp, ray_t* err, ray_t* trace, bool use_co
         fprintf(fp, "\xe2\x95\xb0\xe2\x94\x80 ");
         if (use_color) fprintf(fp, "\033[1;31m");
         if (fi == 0) {
-            fprintf(fp, "%s", err_code);
-            if (detail) fprintf(fp, ": %s", detail);
-            if (ray_error_usage()) fprintf(fp, "; usage: %s", ray_error_usage());
+            ray_esc_puts(fp, err_code);
+            if (detail) { fputs(": ", fp); ray_esc_puts(fp, detail); }
+            if (ray_error_usage()) { fputs("; usage: ", fp); ray_esc_puts(fp, ray_error_usage()); }
         }
         if (use_color) fprintf(fp, "\033[0m");
         fprintf(fp, "\n");
@@ -666,7 +631,7 @@ static void fmt_error_with_trace(FILE* fp, ray_t* err, ray_t* trace, bool use_co
         fprintf(fp, "   \xe2\x95\xb0\xe2\x94\x80 in ");
         if (felems[2] && !RAY_IS_ERR(felems[2])) {
             if (use_color) fprintf(fp, "\033[32m");
-            fprintf(fp, "%.*s", (int)ray_str_len(felems[2]), ray_str_ptr(felems[2]));
+            ray_esc_write(fp, ray_str_ptr(felems[2]), ray_str_len(felems[2]), false);
         } else {
             if (use_color) fprintf(fp, "\033[32m");
             fprintf(fp, "\xce\xbb");
@@ -683,6 +648,42 @@ static void fmt_error_with_trace(FILE* fp, ray_t* err, ray_t* trace, bool use_co
     fprintf(fp, "\n");
 }
 
+/* The integer or string under `key` in the dict `d`, or NULL (borrowed). */
+static ray_t* repl_frame_at(ray_t* d, const char* key) {
+    if (!d || RAY_IS_ERR(d) || d->type != RAY_DICT) return NULL;
+    int64_t i = ray_dict_find_sym(d, ray_sym_intern(key, strlen(key)));
+    ray_t* vals = ray_dict_vals(d);
+    if (i < 0 || !vals || vals->type != RAY_LIST || i >= vals->len) return NULL;
+    return ((ray_t**)ray_data(vals))[i];
+}
+
+/* Under the line of an error that came back from a server, the server's
+ * frames (ray_err_trace): where it was raised there, innermost first. */
+static void repl_print_remote_trace(FILE* fp, ray_t* err, bool use_color) {
+    ray_t* t = ray_err_trace(err);
+    if (!t || t->type != RAY_LIST) return;
+    for (int64_t i = 0; i < t->len; i++) {
+        ray_t* f = ((ray_t**)ray_data(t))[i];
+        ray_t* file = repl_frame_at(f, "file");
+        ray_t* line = repl_frame_at(f, "line");
+        ray_t* col = repl_frame_at(f, "col");
+        ray_t* more = repl_frame_at(f, "more");
+        ray_t* hidden = repl_frame_at(f, "hidden");
+        if (use_color) fprintf(fp, "\033[90m");
+        bool ints = line && line->type == -RAY_I64 && col && col->type == -RAY_I64;
+        if (file && file->type == -RAY_STR && ints) {
+            fputs("  on server: ", fp);
+            ray_esc_write(fp, ray_str_ptr(file), ray_str_len(file), false);
+            fprintf(fp, ":%" PRId64 ":%" PRId64 "\n", line->i64, col->i64);
+        }
+        else if (more && more->type == -RAY_I64)
+            fprintf(fp, "  on server: ... %" PRId64 " more frames\n", more->i64);
+        else if (hidden && hidden->type == -RAY_I64)
+            fprintf(fp, "  on server: %" PRId64 " frames of the server's own code\n", hidden->i64);
+        if (use_color) fprintf(fp, "\033[0m");
+    }
+}
+
 /* Pretty-print a result value */
 static void repl_print_result(FILE* fp, ray_t* val, bool use_color) {
     RAY_ASSERT_VALUE(val);
@@ -696,14 +697,16 @@ static void repl_print_result(FILE* fp, ray_t* val, bool use_color) {
             char err_code[8] = {0};
             memcpy(err_code, val->sdata, val->slen < 7 ? val->slen : 7);
             if (use_color) fprintf(fp, "\033[1;31m");
-            fprintf(fp, "error: %s", err_code);
+            fputs("error: ", fp);
+            ray_esc_puts(fp, err_code);
             char raised[512];
             const char* detail = repl_error_detail(val, raised, sizeof(raised));
-            if (detail) fprintf(fp, ": %s", detail);
-            if (ray_error_usage()) fprintf(fp, "; usage: %s", ray_error_usage());
+            if (detail) { fputs(": ", fp); ray_esc_puts(fp, detail); }
+            if (ray_error_usage()) { fputs("; usage: ", fp); ray_esc_puts(fp, ray_error_usage()); }
             if (use_color) fprintf(fp, "\033[0m");
             fprintf(fp, "\n");
         }
+        repl_print_remote_trace(fp, val, use_color);
         return;
     }
     ray_fmt_pp_print(fp, val);
@@ -898,11 +901,15 @@ static void eval_and_print_remote(const char* input) {
         return;
     }
     if (RAY_IS_ERR(resp)) {
-        const char* what = (const char*)resp->sdata;
-        fprintf(stderr, "error: %s\n", what && *what ? what : "ipc");
+        const char* what = ray_err_code(resp);
+        fputs("error: ", stderr);
+        ray_esc_puts(stderr, what && *what ? what : "ipc");
+        fputc('\n', stderr);
+        repl_print_remote_trace(stderr, resp, false);
         /* Do NOT auto-disconnect on error — most rayfall errors (type,
          * domain, parse, etc.) are recoverable at the REPL level.  The
          * user can call (.repl.disconnect) explicitly if they prefer. */
+        ray_error_free(resp);   /* not reference counted: freed, not released */
         return;
     }
 
@@ -924,9 +931,19 @@ static void eval_and_print_remote(const char* input) {
         ray_lang_print(stdout, result);
         fputc('\n', stdout);
     } else if (result && RAY_IS_ERR(result)) {
-        fprintf(stderr, "error: %s\n", (const char*)result->sdata);
+        fputs("error: ", stderr);
+        ray_esc_puts(stderr, ray_err_code(result));
+        fputc('\n', stderr);
+        repl_print_remote_trace(stderr, result, false);
     }
     fflush(stdout);
+    /* An error cell is not reference counted: freed, not released with
+     * the list. */
+    if (resp->type == RAY_LIST && resp->rc == 1)
+        for (int64_t i = 0; i < resp->len; i++) {
+            ray_t** cells = (ray_t**)ray_data(resp);
+            if (cells[i] && RAY_IS_ERR(cells[i])) { ray_error_free(cells[i]); cells[i] = NULL; }
+        }
     ray_release(resp);
 }
 
@@ -1073,7 +1090,7 @@ static bool handle_command(ray_repl_t* repl, const char* str, size_t len) {
             /* Unknown command — keep the v1-style hint so muscle memory
              * for `:?` and `:t` still works on typos. */
             if (color) fprintf(stdout, "\033[1;33m");
-            fprintf(stdout, ". Unknown command: %.*s.", (int)len, str);
+            ray_esc_fprintf(stdout, ". Unknown command: %.*s.", (int)len, str);
             if (color) fprintf(stdout, "\033[0m");
             fprintf(stdout, "\n");
             if (color) fprintf(stdout, "\033[90m");
@@ -1628,7 +1645,9 @@ int ray_repl_run_file(const char* path) {
     bool from_stdin = path[0] == '-' && path[1] == '\0';
     FILE* f = from_stdin ? stdin : fopen(path, "r");
     if (!f) {
-        fprintf(stderr, "error: cannot open '%s'\n", path);
+        fputs("error: cannot open '", stderr);
+        ray_esc_puts(stderr, path);
+        fputs("'\n", stderr);
         return 1;
     }
     if (from_stdin) path = "<stdin>";
@@ -1657,7 +1676,11 @@ int ray_repl_run_file(const char* path) {
     }
     if (!from_stdin) fclose(f);
     if (!block) {
-        if (too_big) fprintf(stderr, "error: script '%s' is larger than %zu MiB\n", path, REPL_SCRIPT_MAX >> 20);
+        if (too_big) {
+            fputs("error: script '", stderr);
+            ray_esc_puts(stderr, path);
+            fprintf(stderr, "' is larger than %zu MiB\n", (size_t)(REPL_SCRIPT_MAX >> 20));
+        }
         else fprintf(stderr, "error: out of memory\n");
         return 1;
     }

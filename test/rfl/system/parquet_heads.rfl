@@ -1,0 +1,78 @@
+;; A query over a Parquet scan judges each call's head by the function the
+;; name holds, never by its spelling (#1921), as plain evaluation does: an
+;; alias of a builtin is that builtin, a parameter or global holding another
+;; function is that function, and a column named like a builtin does not hide
+;; it.  Every site that pushes work into the reader is covered: the streamed
+;; aggregates, the where range and its `and`, `within`, the `like` prefilter
+;; and the projection.
+;;
+;; heads.parquet has columns named sum, max, and, like, and a `pad` column
+;; whose pages are corrupt in the second row group (x 101..109): a query the
+;; reader plans prunes that group or never reads pad, any other fails.
+(set H (.parquet.scan "test/data/parquet/heads.parquet"))
+(.parquet.read "test/data/parquet/heads.parquet") !- parquet
+(set V (fn [r] (first (at r (first (key r))))))
+
+;; the plain spellings take the reader's paths
+(V (select {s: (sum x) from: H})) -- 990
+(V (select {n: (count tag) from: H where: (< x 10)})) -- 9
+
+;; a column named like the head does not hide it: streamed, pushed down,
+;; prefiltered and projected as before the column existed
+(V (select {s: (sum x) from: H})) -- 990
+(V (select {m: (max x) from: H})) -- 109
+(V (select {n: (count tag) from: H where: (and (> x 2) (< x 10))})) -- 7
+(V (select {n: (count tag) from: H where: (like tag "a*")})) -- 10
+(V (select {s: (+ (sum x) (max x)) from: H})) -- 1099
+
+;; an alias of a builtin is the builtin, at every site
+(set pqh-sum sum)
+(set pqh-max max)
+(set pqh-lt <)
+(set pqh-ge >=)
+(set pqh-and and)
+(set pqh-within within)
+(set pqh-like like)
+(set pqh-add +)
+(V (select {s: (pqh-sum x) from: H})) -- 990
+(V (select {m: (pqh-max x) from: H})) -- 109
+(V (select {n: (count tag) from: H where: (pqh-lt x 10)})) -- 9
+(V (select {n: (count tag) from: H where: (pqh-ge 9 x)})) -- 9
+(V (select {n: (count tag) from: H where: (pqh-and (> x 2) (pqh-lt x 10))})) -- 7
+(V (select {n: (count tag) from: H where: (pqh-within x [3 9])})) -- 7
+(V (select {n: (count tag) from: H where: (pqh-like tag "a*")})) -- 10
+(V (select {s: (pqh-add (pqh-sum x) 1) from: H})) -- 991
+;; a parameter holding a builtin is the builtin
+((fn [f] (V (select {s: (f x) from: H}))) sum) -- 990
+((fn [f] (V (select {n: (count tag) from: H where: (f x 10)}))) <) -- 9
+((fn [f] (V (select {s: (f x 1) from: H}))) +) -- 2
+;; a name holding a lambda, or a let over a builtin's name, is unknown to
+;; the reader: every column is read, so the corrupt group fails
+((fn [strlen] (select {s: (strlen x) from: H})) (fn [a] a)) !- parquet
+(select {s: (let sum (fn [a] a) (sum x)) from: H}) !- parquet
+
+;; A parameter or global spelled like a builtin but holding another
+;; function is that function: the scan answers what the table read in full
+;; answers.  Before, the reader computed the builtin of that spelling.
+(set F "test/data/parquet/flat-1-v2.parquet")
+(set S (.parquet.scan F))
+(set T (.parquet.read F))
+;; streamed aggregates
+((fn [sum] (list (V (select {s: (sum x) from: S})) (V (select {s: (sum x) from: T})))) max) -- [9 9]
+((fn [count] (list (V (select {s: (count x) from: S})) (V (select {s: (count x) from: T})))) sum) -- [74 74]
+((fn [avg] (list (V (select {s: (avg x) from: S})) (V (select {s: (avg x) from: T})))) min) -- [1 1]
+;; the where range
+((fn [>] (list (V (select {c: (count x) from: S where: (> x 3)})) (V (select {c: (count x) from: T where: (> x 3)})))) <) -- [6 6]
+((fn [==] (list (V (select {c: (count x) from: S where: (== x 4)})) (V (select {c: (count x) from: T where: (== x 4)})))) !=) -- [16 16]
+((fn [within] (list (count (select {from: S where: (within x [2 5])})) (count (select {from: T where: (within x [2 5])})))) (fn [a b] (> a 6))) -- [6 6]
+;; the and split of the range and of the residual predicates
+((fn [and] (list (V (select {c: (count x) from: S where: (and (> x 3) (< x 6))})) (V (select {c: (count x) from: T where: (and (> x 3) (< x 6))})))) or) -- [18 18]
+((fn [and] (list (V (select {c: (count wide) from: S where: (and (>= x 4) (< wide 105))})) (V (select {c: (count wide) from: T where: (and (>= x 4) (< wide 105))})))) or) -- [16 16]
+;; the like prefilter
+((fn [like] (list (V (select {c: (count x) from: S where: (like name "a*")})) (V (select {c: (count x) from: T where: (like name "a*")})))) !=) -- [18 18]
+;; a global rebound, then restored
+(set pqh-sum0 sum)
+(set sum max)
+(list (V (select {s: (sum x) from: S})) (V (select {s: (sum x) from: T}))) -- [9 9]
+(set sum pqh-sum0)
+(V (select {s: (sum x) from: S})) -- 74

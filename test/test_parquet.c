@@ -27,6 +27,7 @@
 #include <string.h>
 #include <unistd.h>
 #include <fcntl.h>
+#include <assert.h>
 #include <sys/stat.h>
 #if !defined(RAY_OS_WINDOWS) && !defined(RAY_OS_WASM)
 #include <pthread.h>
@@ -57,6 +58,7 @@ static ray_err_t pq_pool(int cores) {
     return e;
 }
 #define FIX "test/data/parquet/"
+#define DELTA_FIX "test/data/parquet/delta/"
 
 static test_result_t test_pq_snappy(void) {
     uint8_t dst[256];
@@ -585,7 +587,8 @@ static test_result_t test_pq_parted_many_files(void) {
 }
 /* A corrupt file in the middle of a pack is named: four small files land in one
  * partition, the third is damaged, and the error says file 3 whatever file the
- * pack began with. The staging directory is left behind, as for any failed import. */
+ * pack began with. Nothing is left behind, as for any failed import (#1298):
+ * the staging directory goes, and the good files import after it. */
 static test_result_t test_pq_parted_pack_error(void) {
     int64_t ids[] = {ray_sym_intern("I32",3),ray_sym_intern("SYM",3),ray_sym_intern("I16",3),
         ray_sym_intern("I64",3),ray_sym_intern("DATE",4),ray_sym_intern("TIMESTAMP",9),ray_sym_intern("F64",3)};
@@ -609,8 +612,12 @@ static test_result_t test_pq_parted_pack_error(void) {
     const char* msg = ray_error_msg();
     TEST_ASSERT_TRUE(msg && strstr(msg,"file 3 (") && strstr(msg,"f2.parquet") && !strstr(msg,"file 1 ("));
     ray_error_free(n);
-    TEST_ASSERT_TRUE(access(partial,F_OK) == 0);     /* kept for inspection */
+    TEST_ASSERT_TRUE(access(partial,F_OK) != 0);     /* nothing left (#1298) */
     TEST_ASSERT_TRUE(access(root,F_OK) != 0);        /* nothing published */
+    /* ...so the same import of the good files can be retried */
+    const char* good[] = {files[0],files[1],files[3]};
+    n = ray_parquet_parted_files(good,3,root,"hits",types);
+    TEST_ASSERT_FALSE(RAY_IS_ERR(n)); TEST_ASSERT_EQ_I(n->i64,54); ray_release(n);
     pq_rm_rf(dir); ray_release(types);
     PASS();
 }
@@ -857,8 +864,8 @@ static test_result_t test_pq_parallel(void) {
 static void pq_remove_native(const char* dir, const char** columns, int n) {
     char path[512];
     for (int i = 0; i < n; i++) { snprintf(path,sizeof(path),"%s/%s",dir,columns[i]); unlink(path); }
-    const char* special[] = {".d",".sym",".sym.lk",".sym.ix"};
-    for (int i = 0; i < 4; i++) { snprintf(path,sizeof(path),"%s/%s",dir,special[i]); unlink(path); }
+    const char* special[] = {".d",".sym",".sym.lk",".sym.ix",".sym.ixh"};
+    for (int i = 0; i < 5; i++) { snprintf(path,sizeof(path),"%s/%s",dir,special[i]); unlink(path); }
     rmdir(dir);
 }
 /* The direct import picks its pass layout from memory; RAY_PQ_PASS_COLS
@@ -1864,11 +1871,156 @@ static test_result_t test_pq_writebehind_failed(void) {
     ray_pool_destroy();
     TEST_ASSERT(err, "the import fails");
     TEST_ASSERT(!published, "nothing published");
-    TEST_ASSERT(staged, "the staging directory retained");
+    TEST_ASSERT(!staged, "no staging directory left (#1298)");
     TEST_ASSERT(ok, "the same import succeeds without the hook");
     PASS();
 #endif
 }
+#if defined(DEBUG)
+void ray_table_add_col_fail_for_test(int nth);   /* src/lang/internal.h */
+int  ray_table_add_col_fail_left_for_test(void);
+/* One import of the sweep below, by `shape`, of flat-1-v2.parquet (18 rows;
+ * x, name, flag, wide, day, ts, f), into `dir` when it writes one:
+ *   0 a parted import as the file types it (`name` STR);
+ *   1 a read into memory;
+ *   2 a parted import typed with `name` SYM: the column takes the import
+ *     domain, so it decodes as symbols (pq_decode_symbols) and each partition
+ *     is written by pq_save_partition with its schema vector;
+ *   3 the typed read with a range filter: the domain is dropped at decode
+ *     and the kept rows interned after it (pq_intern_selected), 14 rows;
+ *   4 a splayed import typed with `name` SYM in the grouped symbol mode,
+ *     whose dictionary writer makes a symbol vector per task (pq_g2_task);
+ *     on the sweep's one-thread pool its tasks run on this thread, where
+ *     the failure is injected;
+ *   6 long-names.parquet (4 rows; I32, text), a parted import typed SYM:
+ *     its column names pass a string cell's 12 inline bytes, so the
+ *     partition's schema of names grows its pool (pq_save_partition's
+ *     append), which flat-1-v2's short names never do.
+ *   7 the typed parted import of 2 with its types in an options dict,
+ *     {types: rows: compress: reproducible:}: pq_import_types' lookups.
+ * The answer's row count, or the error. */
+static ray_t* pq_afail_run(int shape, const char* dir, ray_t* types, ray_t* opts, int64_t* rows) {
+    ray_t* got;
+    *rows = 18;
+    if (shape == 0) return ray_parquet_parted(FIX "flat-1-v2.parquet",dir,"hits");
+    if (shape == 7) return ray_parquet_parted_typed(FIX "flat-1-v2.parquet",dir,"hits",opts);
+    if (shape == 6) {
+        int64_t ids[] = {ray_sym_intern("I32",3),ray_sym_intern("SYM",3)};
+        ray_t* t2 = ray_vec_from_raw(RAY_SYM,ids,2);
+        if (!t2 || RAY_IS_ERR(t2)) return t2 ? t2 : ray_error("oom",NULL);
+        *rows = 4;
+        got = ray_parquet_parted_typed(FIX "long-names.parquet",dir,"hits",t2);
+        ray_release(t2);
+        return got;
+    }
+    if (shape == 1) got = ray_parquet_read(FIX "flat-1-v2.parquet",NULL);
+    else if (shape == 2) return ray_parquet_parted_typed(FIX "flat-1-v2.parquet",dir,"hits",types);
+    else if (shape == 3) { got = ray_parquet_read(FIX "flat-1-v2.parquet",opts); *rows = 14; }
+    else {
+        pq_set_symmode("grouped");
+        got = ray_parquet_splayed_typed(FIX "flat-1-v2.parquet",dir,types);
+        pq_set_symmode(NULL);
+        return got;
+    }
+    if (!got || RAY_IS_ERR(got)) return got;
+    ray_t* n = ray_i64(ray_table_nrows(got));
+    ray_release(got);
+    return n;
+}
+/* A Parquet import under a failure at every position it reaches: each run
+ * answers its rows or oom, and keeps no memory.  A failed allocation's
+ * error was released, not freed (a release leaves an error), keeping 128
+ * bytes a failure (#1916); and many answered a message naming the file, as
+ * if it were bad (#1918).  Shapes 0 to 4, 6 and 7 (pq_afail_run) fail each
+ * allocation of the calling thread in turn; shape 5 fails each column add
+ * of a read's table (ray_table_add_col), whose error the batch builder's
+ * failure path then holds in place of the table.  A failed import leaves
+ * no <destination>.parquet-partial (#1298). */
+static test_result_t test_pq_parted_alloc_fail(void) {
+    int64_t ids[] = {ray_sym_intern("I32",3),ray_sym_intern("SYM",3),ray_sym_intern("I16",3),
+        ray_sym_intern("I64",3),ray_sym_intern("DATE",4),ray_sym_intern("TIMESTAMP",9),ray_sym_intern("F64",3)};
+    ray_t* types = ray_vec_from_raw(RAY_SYM,ids,7);
+    /* {types: types range: {column: 'x min: 0 max: 1000}} */
+    int64_t rk[] = {ray_sym_intern("column",6),ray_sym_intern("min",3),ray_sym_intern("max",3)};
+    ray_t* rv = ray_list_new(3);
+    ray_t* items[] = {ray_sym(ray_sym_intern("x",1)),ray_i64(0),ray_i64(1000)};
+    for (int i = 0; i < 3; i++) { rv = ray_list_append(rv,items[i]); ray_release(items[i]); }
+    ray_t* range = ray_dict_new(ray_vec_from_raw(RAY_SYM,rk,3),rv);
+    int64_t ok_[] = {ray_sym_intern("types",5),ray_sym_intern("range",5)};
+    ray_t* ov = ray_list_new(2);
+    ov = ray_list_append(ov,types); ov = ray_list_append(ov,range); ray_release(range);
+    ray_t* opts = ray_dict_new(ray_vec_from_raw(RAY_SYM,ok_,2),ov);
+    /* {types: types rows: 9 compress: false reproducible: true} */
+    int64_t ik[] = {ray_sym_intern("types",5),ray_sym_intern("rows",4),ray_sym_intern("compress",8),
+                    ray_sym_intern("reproducible",12)};
+    ray_t* iv = ray_list_new(4);
+    ray_t* iitems[] = {types,ray_i64(9),ray_bool(false),ray_bool(true)};
+    for (int i = 0; i < 4; i++) { iv = ray_list_append(iv,iitems[i]); if (i) ray_release(iitems[i]); }
+    ray_t* iopts = ray_dict_new(ray_vec_from_raw(RAY_SYM,ik,4),iv);
+    TEST_ASSERT_TRUE(types && !RAY_IS_ERR(types) && opts && !RAY_IS_ERR(opts) && iopts && !RAY_IS_ERR(iopts));
+    char dir[128]; snprintf(dir,sizeof(dir),"/tmp/rayforce-pq-afail-%d",(int)getpid());
+    char partial[200]; snprintf(partial,sizeof(partial),"%s.parquet-partial",dir);
+    /* one thread in all, whatever the machine: every task runs here,
+     * where the failure is injected */
+    TEST_ASSERT_EQ_I(pq_pool(1), RAY_OK);
+    for (int shape = 0; shape < 8; shape++) {
+        pq_rm_rf(dir); pq_rm_rf(partial);
+        int64_t ooms = 0, n = 1;
+        for (; n <= 100000; n++) {
+            ray_heap_gc();
+            bool traced = ray_mem_trace_begin();
+            int64_t rows = 0;
+            ray_t* got;
+            bool fired;
+            if (shape != 5) {
+                ray_alloc_fail_set_for_test(n, 1);
+                got = pq_afail_run(shape,dir,types,shape == 7 ? iopts : opts,&rows);
+                fired = ray_alloc_fail_armed_for_test() == 0;
+                ray_alloc_fail_set_for_test(0, 0);
+            } else {
+                ray_table_add_col_fail_for_test((int)n);
+                got = pq_afail_run(1,dir,types,opts,&rows);
+                fired = ray_table_add_col_fail_left_for_test() == 0;
+                ray_table_add_col_fail_for_test(0);
+            }
+            bool ok;
+            if (got && RAY_IS_ERR(got)) {
+                /* a failed allocation answers oom, not a message naming the
+                 * file (#1918) */
+                ok = strcmp(ray_err_code(got),"oom") == 0;
+                if (!ok) fprintf(stderr,"  shape %d, failure %lld: %s: %s, not oom\n",shape,(long long)n,
+                                 ray_err_code(got),ray_err_msg(got) ? ray_err_msg(got) : "");
+                ray_error_free(got);
+                ooms++;
+                /* a failed import leaves no staging directory (#1298) */
+                if (ok && access(partial,F_OK) == 0) {
+                    fprintf(stderr,"  shape %d, failure %lld: %s left behind\n",shape,(long long)n,partial);
+                    ok = false;
+                }
+            } else {
+                ok = got && got->i64 == rows;
+                if (!ok) fprintf(stderr,"  shape %d, failure %lld: an answer, not %lld rows\n",shape,(long long)n,(long long)rows);
+                if (got) ray_release(got);
+            }
+            pq_rm_rf(dir); pq_rm_rf(partial);
+            ray_heap_gc();
+            ray_mem_trace_t tr = {0};
+            if (traced) ray_mem_trace_end(&tr);
+            if (ok && tr.net_bytes != 0) {
+                fprintf(stderr,"  shape %d, failure %lld: %lld bytes kept\n",shape,(long long)n,(long long)tr.net_bytes);
+                ok = false;
+            }
+            TEST_ASSERT_TRUE(ok);
+            if (!fired) break;
+        }
+        TEST_ASSERT_TRUE(ooms > 0);
+        fprintf(stderr,"  shape %d: %lld failure positions, %lld answered oom\n",shape,(long long)n,(long long)ooms);
+    }
+    ray_release(types); ray_release(opts); ray_release(iopts);
+    ray_pool_destroy();
+    PASS();
+}
+#endif
 static test_result_t test_pq_native_edges(void) {
     int64_t ids[] = {ray_sym_intern("I32",3),ray_sym_intern("I64",3),ray_sym_intern("SYM",3)};
     ray_t* types = ray_vec_from_raw(RAY_SYM,ids,3);
@@ -1912,14 +2064,18 @@ static test_result_t test_pq_native_edges(void) {
     snprintf(sym,sizeof(sym),"%s/.sym",dir);
     t = ray_read_splayed(dir,sym); TEST_ASSERT_FALSE(RAY_IS_ERR(t)); TEST_ASSERT_EQ_I(ray_table_nrows(t),0); ray_release(t);
     const char* enames[] = {"x","name","flag","wide","day","ts","f"}; pq_remove_native(dir,enames,7);
-    /* A corrupt worker must join the others and leave the final name absent. */
+    /* A corrupt worker must join the others and leave the final name absent,
+     * and the import nothing behind (#1298). */
     char partial[200];
     for (int grouped = 0; grouped < 2; grouped++) {
         pq_set_symmode(grouped ? "grouped" : NULL);
         t = ray_parquet_splayed_typed(FIX "projection.parquet",dir,types);
         pq_set_symmode(NULL);
         TEST_ASSERT_TRUE(RAY_IS_ERR(t)); ray_release(t); TEST_ASSERT_TRUE(access(dir,F_OK) != 0);
-        snprintf(partial,sizeof(partial),"%s.parquet-partial",dir); pq_remove_native(partial,enames,7);
+        snprintf(partial,sizeof(partial),"%s.parquet-partial",dir);
+        bool left = access(partial,F_OK) == 0;   /* nothing left (#1298) */
+        pq_remove_native(partial,enames,7);
+        TEST_ASSERT_FALSE(left);
     }
     /* Typed partition import uses the same native epoch/width contract. */
     snprintf(dir,sizeof(dir),"/tmp/rayforce-pq-typed-parts-%d",(int)getpid());
@@ -2167,6 +2323,295 @@ static const char* pq_synth_long(int64_t r, char* buf, uint32_t* len) {
 }
 /* An import with RAY_CSV_TRACE set, its trace (stderr) kept in buf, which
  * ends with a NUL; buf is empty when stderr cannot be redirected. */
+/* Two staged trees alike: the same names under each directory, every file
+ * the same bytes (pq_same_file). */
+static bool pq_same_tree(const char* a, const char* b) {
+    DIR* da = opendir(a);
+    if (!da) return !opendir(b) ? pq_same_file(a,b) : false;
+    bool ok = true; int na = 0, nb = 0;
+    struct dirent* e;
+    while (ok && (e = readdir(da))) {
+        if (!strcmp(e->d_name,".") || !strcmp(e->d_name,"..")) continue;
+        char x[1400], y[1400];
+        snprintf(x,sizeof(x),"%s/%s",a,e->d_name); snprintf(y,sizeof(y),"%s/%s",b,e->d_name);
+        ok = pq_same_tree(x,y); na++;
+    }
+    closedir(da);
+    DIR* db = opendir(b);
+    if (!db) return false;
+    while ((e = readdir(db))) if (strcmp(e->d_name,".") && strcmp(e->d_name,"..")) nb++;
+    closedir(db);
+    return ok && na == nb;
+}
+/* A .parquet.parted import of src into root with the `rows` option and
+ * types (NULL: the defaults); *msg the error's message, "" on success. */
+static ray_t* pq_parted_rows(const char* src, const char* root, int64_t rows, ray_t* types,
+                             char* msg, size_t cap) {
+    int64_t keys[] = {ray_sym_intern("rows",4),ray_sym_intern("types",5)};
+    ray_t* vals = ray_list_new(2);
+    ((ray_t**)ray_data(vals))[0] = ray_i64(rows);
+    if (types) { ray_retain(types); ((ray_t**)ray_data(vals))[1] = types; }
+    vals->len = types ? 2 : 1;
+    ray_t* opts = ray_dict_new(ray_vec_from_raw(RAY_SYM,keys,types ? 2 : 1),vals);
+    pq_rm_rf(root);
+    ray_t* r = ray_parquet_parted_typed(src,root,"t",opts);
+    ray_release(opts);
+    snprintf(msg,cap,"%s",r && RAY_IS_ERR(r) ? ray_error_msg() : "");
+    return r;
+}
+/* The same import with the large row groups split into slices and as one
+ * task each: the same result or error, and the same files, byte for byte. */
+static bool pq_slices_alike(const char* src, int64_t rows, ray_t* types, int64_t* sliced) {
+    /* one destination for both, so that the messages name the same paths;
+     * the first import's tree is moved aside before the second */
+    char a[160], b[160], part[200], ma[512], mb[512];
+    snprintf(a,sizeof(a),"/tmp/rayforce-pq-slices-%d",(int)getpid());
+    snprintf(b,sizeof(b),"/tmp/rayforce-pq-slices-%d-whole",(int)getpid());
+    snprintf(part,sizeof(part),"%s.parquet-partial",a);
+    pq_rm_rf(b); pq_rm_rf(part);
+    ray_parquet_test_slices(false);
+    ray_t* rb = pq_parted_rows(src,a,rows,types,mb,sizeof(mb));
+    rename(a,b); pq_rm_rf(part);
+    ray_parquet_test_slices(true);
+    ray_t* ra = pq_parted_rows(src,a,rows,types,ma,sizeof(ma));
+    *sliced = ray_parquet_test_sliced();
+    bool ok = ra && rb && RAY_IS_ERR(ra) == RAY_IS_ERR(rb) && !strcmp(ma,mb) &&
+              (RAY_IS_ERR(ra) || (ra->i64 == rb->i64 && pq_same_tree(a,b)));
+    if (!ok) fprintf(stderr,"  slices differ: %s rows %lld: '%s' vs '%s'\n",src,(long long)rows,ma,mb);
+    if (ra) { if (RAY_IS_ERR(ra)) ray_error_free(ra); else ray_release(ra); }
+    if (rb) { if (RAY_IS_ERR(rb)) ray_error_free(rb); else ray_release(rb); }
+    pq_rm_rf(a); pq_rm_rf(b); pq_rm_rf(part);
+    return ok;
+}
+/* Each group's dictionary in its own order: of the 12000 rows in two
+ * groups, column s's first group takes 60 strings forwards, its second 80
+ * backwards, 20 of them new; column t the other way round. */
+static const char* pq_synth_two_orders(int64_t r, char* buf, uint32_t* len) {
+    int64_t k = r < 6000 ? r % 60 : 79 - r % 80;
+    *len = (uint32_t)snprintf(buf, 256, "order-%02lld", (long long)k);
+    return buf;
+}
+static const char* pq_synth_two_orders_t(int64_t r, char* buf, uint32_t* len) {
+    int64_t k = r < 6000 ? 59 - r % 60 : r % 80;
+    *len = (uint32_t)snprintf(buf, 256, "order-%02lld", (long long)k);
+    return buf;
+}
+/* Several sliced groups: their dictionaries reach the symbol file in the
+ * groups' order, and each partition's SYM header the symbol count, as
+ * with one worker, whatever the workers' timing. */
+static test_result_t test_pq_group_slices_order(void) {
+    char path[160], a[160], b[160], part[200], msg[512];
+    snprintf(path,sizeof(path),"/tmp/rayforce-pq-order-%d.parquet",(int)getpid());
+    snprintf(a,sizeof(a),"/tmp/rayforce-pq-order-%d",(int)getpid());
+    snprintf(b,sizeof(b),"/tmp/rayforce-pq-order-%d-one",(int)getpid());
+    snprintf(part,sizeof(part),"%s.parquet-partial",a);
+    int64_t ids[] = {ray_sym_intern("I32",3),ray_sym_intern("SYM",3),ray_sym_intern("SYM",3)};
+    ray_t* syms = ray_vec_from_raw(RAY_SYM,ids,3);
+    pq_synth_dict = 6; pq_synth_t = pq_synth_two_orders_t;
+    TEST_ASSERT_TRUE(pq_synth(path,12000,2,pq_synth_two_orders));
+    pq_synth_dict = 0; pq_synth_t = NULL;
+    pq_rm_rf(b); pq_rm_rf(part);
+    ray_parquet_test_slices(true);
+    TEST_ASSERT_EQ_I(pq_pool(1), RAY_OK);
+    ray_t* r = pq_parted_rows(path,a,500,syms,msg,sizeof(msg));
+    TEST_ASSERT_FALSE(RAY_IS_ERR(r)); TEST_ASSERT_EQ_I(r->i64,12000); ray_release(r);
+    TEST_ASSERT_EQ_I(ray_parquet_test_sliced(),0);
+    TEST_ASSERT_EQ_I(rename(a,b),0);
+    static const int workers[] = {4,8,16};
+    bool same = true;
+    for (size_t w = 0; same && w < sizeof(workers)/sizeof(*workers); w++) {
+        TEST_ASSERT_EQ_I(pq_pool(workers[w]), RAY_OK);
+        for (int k = 0; same && k < 8; k++) {
+            ray_parquet_test_slices(true);
+            r = pq_parted_rows(path,a,500,syms,msg,sizeof(msg));
+            TEST_ASSERT_FALSE(RAY_IS_ERR(r)); TEST_ASSERT_EQ_I(r->i64,12000); ray_release(r);
+            TEST_ASSERT_TRUE(ray_parquet_test_sliced() >= 2);
+            same = pq_same_tree(a,b);
+            if (!same) fprintf(stderr,"  symbol order differs at %d workers, run %d\n",workers[w],k);
+            pq_rm_rf(a);
+        }
+    }
+    pq_rm_rf(b); pq_rm_rf(part); unlink(path); ray_release(syms);
+    ray_pool_destroy();
+    TEST_ASSERT_TRUE(same);
+    PASS();
+}
+/* One import of src into dest for test_pq_sym_order: kind 0 partitioned a
+ * partition a row group, 1 several partitions a group, 2 splayed; with the
+ * reproducible option when asked. */
+static ray_t* pq_sym_order_import_opt(int kind, const char* src, const char* dest, ray_t* types, bool reproducible,
+                                      bool strict, char* msg, size_t cap) {
+    int64_t keys[4]; ray_t* vals = ray_list_new(4); int64_t n = 0;
+    keys[n] = ray_sym_intern("types",5); ray_retain(types); ((ray_t**)ray_data(vals))[n++] = types;
+    if (kind < 2) { keys[n] = ray_sym_intern("rows",4); ((ray_t**)ray_data(vals))[n++] = ray_i64(kind ? 2500 : 65536); }
+    if (reproducible) { keys[n] = ray_sym_intern("reproducible",12); ((ray_t**)ray_data(vals))[n++] = ray_bool(true); }
+    if (strict) { keys[n] = ray_sym_intern("strict",6); ((ray_t**)ray_data(vals))[n++] = ray_bool(true); }
+    vals->len = n;
+    ray_t* opts = ray_dict_new(ray_vec_from_raw(RAY_SYM,keys,n),vals);
+    pq_rm_rf(dest);
+    ray_t* r = kind < 2 ? ray_parquet_parted_typed(src,dest,"t",opts) : ray_parquet_splayed_typed(src,dest,opts);
+    ray_release(opts);
+    snprintf(msg,cap,"%s",r && RAY_IS_ERR(r) ? ray_error_msg() : "");
+    return r;
+}
+static ray_t* pq_sym_order_import(int kind, const char* src, const char* dest, ray_t* types, bool reproducible,
+                                  char* msg, size_t cap) {
+    return pq_sym_order_import_opt(kind,src,dest,types,reproducible,false,msg,cap);
+}
+/* An import of two symbol columns sharing the symbol file (pq_synth_dict:
+ * those written as dictionaries, the others PLAIN), over row groups the
+ * pool decodes at once, at 1 worker, then 20 times at 2, 4 and 16: every
+ * tree the one-worker tree, byte for byte, partitioned (a partition a
+ * group, and several a group) and splayed. */
+static bool pq_sym_order_run(unsigned dict, bool reproducible) {
+    char path[160], a[160], b[160], part[200], msg[512];
+    snprintf(path,sizeof(path),"/tmp/rayforce-pq-symorder-%d.parquet",(int)getpid());
+    snprintf(a,sizeof(a),"/tmp/rayforce-pq-symorder-%d",(int)getpid());
+    snprintf(b,sizeof(b),"/tmp/rayforce-pq-symorder-%d-one",(int)getpid());
+    snprintf(part,sizeof(part),"%s.parquet-partial",a);
+    int64_t ids[] = {ray_sym_intern("I32",3),ray_sym_intern("SYM",3),ray_sym_intern("SYM",3)};
+    ray_t* syms = ray_vec_from_raw(RAY_SYM,ids,3);
+    pq_synth_dict = dict;
+    bool made = pq_synth(path,24000,4,pq_synth_mixed);
+    pq_synth_dict = 0;
+    static const int workers[] = {2,4,16};
+    bool same = made;
+    for (int kind = 0; same && kind < 3; kind++) {
+        pq_rm_rf(b); pq_rm_rf(part);
+        ray_t* r = pq_pool(1) == RAY_OK ? pq_sym_order_import(kind,path,a,syms,reproducible,msg,sizeof(msg)) : NULL;
+        same = r && !RAY_IS_ERR(r) && r->i64 == 24000 && rename(a,b) == 0;
+        if (!same) fprintf(stderr,"  import %d at 1 worker: %s\n",kind,msg);
+        if (r) { if (RAY_IS_ERR(r)) ray_error_free(r); else ray_release(r); }
+        for (size_t w = 0; same && w < sizeof(workers)/sizeof(*workers); w++) {
+            same = pq_pool(workers[w]) == RAY_OK;
+            for (int k = 0; same && k < 20; k++) {
+                r = pq_sym_order_import(kind,path,a,syms,reproducible,msg,sizeof(msg));
+                same = r && !RAY_IS_ERR(r) && r->i64 == 24000 && pq_same_tree(a,b);
+                if (!same) fprintf(stderr,"  import %d differs at %d workers, run %d%s%s\n",kind,workers[w],k,*msg ? ": " : "",msg);
+                if (r) { if (RAY_IS_ERR(r)) ray_error_free(r); else ray_release(r); }
+                pq_rm_rf(a);
+            }
+        }
+    }
+    pq_rm_rf(a); pq_rm_rf(b); pq_rm_rf(part); unlink(path); ray_release(syms);
+    ray_pool_destroy();
+    return same;
+}
+/* #1681: two symbol columns of dictionary chunks: the same files at any
+ * worker count, without an option. */
+static test_result_t test_pq_sym_order(void) {
+    TEST_ASSERT_TRUE(pq_sym_order_run(6,false));   /* s and t dictionaries */
+    PASS();
+}
+/* #1706: one of them PLAIN (s), the other a dictionary (t), with the
+ * reproducible option: the same files at any worker count.  And under
+ * strict: true, whose checks the seeding makes as the decoder does (the
+ * rows' "" in s's PLAIN pages, t's dictionary entry ""), the import fails
+ * with the words it fails with without the option. */
+static test_result_t test_pq_sym_order_plain(void) {
+    TEST_ASSERT_TRUE(pq_sym_order_run(4,true));
+    char path[160], dest[160], m0[512], m1[512];
+    snprintf(path,sizeof(path),"/tmp/rayforce-pq-symstrict-%d.parquet",(int)getpid());
+    snprintf(dest,sizeof(dest),"/tmp/rayforce-pq-symstrict-%d",(int)getpid());
+    int64_t ids[] = {ray_sym_intern("I32",3),ray_sym_intern("SYM",3),ray_sym_intern("SYM",3)};
+    ray_t* syms = ray_vec_from_raw(RAY_SYM,ids,3);
+    pq_synth_dict = 4;
+    bool made = pq_synth(path,24000,4,pq_synth_mixed);
+    pq_synth_dict = 0;
+    TEST_ASSERT_TRUE(made);
+    TEST_ASSERT_EQ_I(pq_pool(4), RAY_OK);
+    for (int kind = 0; kind < 3; kind++) {
+        ray_t* r0 = pq_sym_order_import_opt(kind,path,dest,syms,false,true,m0,sizeof(m0));
+        bool e0 = r0 && RAY_IS_ERR(r0);
+        if (r0) { if (e0) ray_error_free(r0); else ray_release(r0); }
+        char part[200]; snprintf(part,sizeof(part),"%s.parquet-partial",dest); pq_rm_rf(part);
+        ray_t* r1 = pq_sym_order_import_opt(kind,path,dest,syms,true,true,m1,sizeof(m1));
+        bool e1 = r1 && RAY_IS_ERR(r1);
+        if (r1) { if (e1) ray_error_free(r1); else ray_release(r1); }
+        pq_rm_rf(part); pq_rm_rf(dest);
+        if (!e0 || !e1 || strcmp(m0,m1)) fprintf(stderr,"  strict import %d: '%s' vs '%s'\n",kind,m0,m1);
+        TEST_ASSERT_TRUE(e0 && e1 && !strcmp(m0,m1));
+    }
+    unlink(path); ray_release(syms); ray_pool_destroy();
+    PASS();
+}
+/* #1206: a row group of many partitions is written by several tasks, each a
+ * slice of its rows, and the import is the one a task per group makes. */
+static test_result_t test_pq_group_slices(void) {
+    TEST_ASSERT_EQ_I(pq_pool(8), RAY_OK);
+    static const char* files[] = {
+        "flat-0-v1","flat-0-v2","flat-1-v1","flat-1-v2","flat-5-v1","flat-5-v2","flat-5raw-v1",
+        "flat-5raw-v2","flat-7-v1","flat-7-v2","v2-uncompressed","legacy","no-statistics",
+        "decimal-0-0","decimal-0-1","decimal-1-0","decimal-1-1","decimal-wide-0-0","decimal-wide-1-1",
+        "decimal-round","uint64-0","uint64-1","uint64-bulk","uint64-edge-opt-1","uint64-max-nul-1",
+        "rle-runs","parallel","row-groups","zones","sentinels","simd-sentinels","all-null",
+        "bool","bool-rle-v1","bool-rle-v2","nested","indexed-v1","indexed-v2","indexed-null",
+        "indexed-v1-bad","timestamp-range","unix","multichunk-dict","multichunk-plain",
+        "empty-group","empty","projection","bloom","strict-good","unsupported-columns"};
+    /* partitions of a few rows, within a page, and of several pages; the
+     * large files only of several pages */
+    static const int64_t rows[] = {7,100,1000,20000};
+    int64_t total = 0, sliced;
+    char src[200];
+    for (size_t f = 0; f < sizeof(files)/sizeof(*files); f++)
+        for (size_t k = 0; k < sizeof(rows)/sizeof(*rows); k++) {
+            bool large = strstr(" uint64-bulk rle-runs parallel row-groups zones ",files[f]) != NULL;
+            if (large ? rows[k] < 1000 : rows[k] > 1000) continue;
+            snprintf(src,sizeof(src),FIX "%s.parquet",files[f]);
+            TEST_ASSERT_TRUE(pq_slices_alike(src,rows[k],NULL,&sliced));
+            total += sliced;
+        }
+    TEST_ASSERT_TRUE(total > 0);
+    /* A damaged page in any slice, header or body: the import fails, or not,
+     * as when one task reads the group, with the same message. */
+    char path[160];
+    snprintf(path,sizeof(path),"/tmp/rayforce-pq-slices-%d.parquet",(int)getpid());
+    static const char* damaged[] = {"flat-1-v1","flat-0-v2","flat-5-v1"};
+    for (size_t f = 0; f < sizeof(damaged)/sizeof(*damaged); f++) {
+        snprintf(src,sizeof(src),FIX "%s.parquet",damaged[f]);
+        FILE* in = fopen(src,"rb"); TEST_ASSERT_TRUE(in != NULL);
+        uint8_t bytes[8192]; size_t n = fread(bytes,1,sizeof(bytes),in); fclose(in);
+        TEST_ASSERT_TRUE(n > 12 && n < sizeof(bytes));
+        uint32_t flen; memcpy(&flen,bytes+n-8,4);
+        for (size_t at = 4; at + 8 + flen < n; at += 17) {
+            bytes[at] ^= 0x5a;
+            FILE* out = fopen(path,"wb"); TEST_ASSERT_TRUE(out != NULL);
+            TEST_ASSERT_TRUE(fwrite(bytes,1,n,out) == n); fclose(out);
+            bytes[at] ^= 0x5a;
+            TEST_ASSERT_TRUE(pq_slices_alike(path,7,NULL,&sliced));
+        }
+    }
+    /* One group of 5000 rows: symbols from a dictionary page (sliced, each
+     * slice reading the page) or plain (one task: the intern order is the
+     * rows'), with nulls. */
+    int64_t ids[] = {ray_sym_intern("I32",3),ray_sym_intern("SYM",3),ray_sym_intern("SYM",3)};
+    ray_t* syms = ray_vec_from_raw(RAY_SYM,ids,3);
+    pq_synth_dict = 6;
+    TEST_ASSERT_TRUE(pq_synth(path,5000,1,pq_synth_mixed));
+    TEST_ASSERT_TRUE(pq_slices_alike(path,700,syms,&sliced)); TEST_ASSERT_EQ_I(sliced,8);
+    TEST_ASSERT_TRUE(pq_slices_alike(path,700,NULL,&sliced)); TEST_ASSERT_EQ_I(sliced,8);
+    pq_synth_dict = 0;
+    TEST_ASSERT_TRUE(pq_synth(path,5000,1,pq_synth_mixed));
+    TEST_ASSERT_TRUE(pq_slices_alike(path,700,syms,&sliced)); TEST_ASSERT_EQ_I(sliced,0);
+    TEST_ASSERT_TRUE(pq_slices_alike(path,700,NULL,&sliced));
+    /* the slices' rows, read back: every row in its place */
+    char root[160];
+    snprintf(root,sizeof(root),"/tmp/rayforce-pq-slices-r-%d",(int)getpid());
+    pq_synth_dict = 6;
+    TEST_ASSERT_TRUE(pq_synth(path,5000,1,pq_synth_mixed));
+    pq_synth_dict = 0;
+    ray_parquet_test_slices(true);
+    char msg[512];
+    ray_t* r = pq_parted_rows(path,root,700,syms,msg,sizeof(msg));
+    TEST_ASSERT_FALSE(RAY_IS_ERR(r)); TEST_ASSERT_EQ_I(r->i64,5000); ray_release(r);
+    TEST_ASSERT_EQ_I(ray_parquet_test_sliced(),8);
+    ray_t* t = ray_read_parted(root,"t"); TEST_ASSERT_FALSE(RAY_IS_ERR(t));
+    TEST_ASSERT_EQ_I(ray_table_nrows(t),5000);
+    ray_release(t);
+    pq_rm_rf(root); unlink(path); ray_release(syms);
+    ray_parquet_test_slices(true);
+    ray_pool_destroy(); PASS();
+}
 static ray_t* pq_traced_import(const char* src, const char* dir, ray_t* types, char* buf, size_t cap) {
     char path[160]; snprintf(path, sizeof(path), "/tmp/rayforce-pq-trace-%d.txt", (int)getpid());
     buf[0] = 0;
@@ -4002,6 +4447,187 @@ static test_result_t test_pq_sym_seeded_chunked(void) {
 /* A file of no row groups, forced grouped: imported, no rows; a step
  * failing (resolve still runs, over no tasks) reports its error, publishes
  * nothing and keeps no memory, run after run. */
+/* The end of a hybrid RLE/bit-packed stream through the symbol import
+ * (#1658), the direct and the grouped one: a final bit-packed run padded
+ * past the page's values imports, as on .parquet.read
+ * (rfl/system/parquet_hybrid_end); a run whose bytes end past the stream, an
+ * over-long RLE run, a run of no values and a run after the values are
+ * refused, publishing nothing.  Dictionary ids of a required column, and the
+ * definition levels of an optional one on v1 and v2 pages. */
+static test_result_t test_pq_hybrid_end_import(void) {
+    pq_sym_env_clear();
+    char dir[256], partial[300], sym[300], path[300];
+    snprintf(dir, sizeof(dir), "%s", ray_test_tmp("/tmp/rayforce-pq-hybrid"));
+    snprintf(partial, sizeof(partial), "%s.parquet-partial", dir);
+    snprintf(sym, sizeof(sym), "%s/.sym", dir);
+    const char* names[] = {"s"};
+    const char* files[] = {"ids-%s.parquet", "defs-%s-v1.parquet", "defs-%s-v2.parquet"};
+    const char* shapes[] = {"padded", "truncated", "long-rle", "zero-run", "run-after"};
+    const char* ids[] = {"alpha", "beta", "gamma", "beta", "alpha"};
+    const char* defs[] = {"one", "", "three", "", "five", "six"};
+    int64_t tid = ray_sym_intern("SYM", 3);
+    ray_t* types = ray_vec_from_raw(RAY_SYM, &tid, 1);
+    pq_remove_native(dir, names, 1); pq_remove_native(partial, names, 1);
+    for (int grouped = 0; grouped < 2; grouped++)
+        for (int f = 0; f < 3; f++)
+            for (int k = 0; k < 5; k++) {
+                char name[64];
+                snprintf(name, sizeof(name), files[f], shapes[k]);
+                snprintf(path, sizeof(path), FIX "hybrid/%s", name);
+                pq_set_symmode(grouped ? "grouped" : "direct");
+                ray_t* res = ray_parquet_splayed_typed(path, dir, types);
+                pq_set_symmode(NULL);
+                bool failed = !res || RAY_IS_ERR(res);
+                if (failed != (k != 0)) {
+                    fprintf(stderr, "  %s, %s import: %s\n", name, grouped ? "grouped" : "direct",
+                            failed ? (res ? ray_err_code(res) : "null") : "imported");
+                    if (res) ray_release(res);
+                    pq_remove_native(dir, names, 1); pq_remove_native(partial, names, 1);
+                    ray_release(types);
+                    FAIL("padded runs import, the other shapes are refused");
+                }
+#if defined(DEBUG)
+                int64_t m = -1, e = -1, g = -1;
+                ray_parquet_test_import_seam(0, &m, &e, &g);
+                TEST_ASSERT_EQ_I(g, grouped);
+#endif
+                if (failed) {
+                    if (res) ray_release(res);
+                    TEST_ASSERT_TRUE(access(dir, F_OK) != 0);
+                } else {
+                    int64_t n = f ? 6 : 5;
+                    TEST_ASSERT_EQ_I(res->i64, n);
+                    ray_release(res);
+                    ray_t* t = ray_read_splayed(dir, sym);
+                    TEST_ASSERT_FALSE(RAY_IS_ERR(t));
+                    ray_t* col = ray_table_get_col_idx(t, 0);
+                    TEST_ASSERT_EQ_I(col->type, RAY_SYM);
+                    for (int64_t i = 0; i < n; i++) {
+                        ray_t* text = ray_sym_vec_cell(col, i);
+                        const char* want = f ? defs[i] : ids[i];
+                        TEST_ASSERT_EQ_I((int64_t)ray_str_len(text), (int64_t)strlen(want));
+                        TEST_ASSERT_TRUE(memcmp(ray_str_ptr(text), want, strlen(want)) == 0);
+                    }
+                    ray_release(t);
+                }
+                pq_remove_native(dir, names, 1); pq_remove_native(partial, names, 1);
+            }
+    ray_release(types);
+    pq_sym_env_clear();
+    PASS();
+}
+/* A failed import leaves nothing behind (#1298), as .csv.splayed does: the
+ * staging directory <destination>.parquet-partial it made goes on every error
+ * exit, so the same import can be retried; before, it stayed and refused
+ * every later import into the destination.  A page that fails to decode
+ * midway (the splayed import, direct and grouped, and the parted one) and an
+ * unwritable destination; a staging directory this import did not make is
+ * refused and kept, and one that cannot be removed is named in the error.
+ * Once the rename has published the destination, a later failure (its
+ * directory sync) removes nothing. */
+static bool pq_unstage_failed(ray_t* res, const char* code, const char* names) {
+    bool ok = res && RAY_IS_ERR(res) && (!code || !strcmp(ray_err_code(res), code));
+    const char* msg = ok ? ray_err_msg(res) : NULL;
+    if (ok && names) ok = msg && strstr(msg, names) && strstr(msg, "is left");
+    else if (ok) ok = !msg || (!strstr(msg, "retained") && !strstr(msg, "is left"));
+    if (!ok) fprintf(stderr, "  %s: %s\n", res && RAY_IS_ERR(res) ? ray_err_code(res) : "an answer",
+                     res && RAY_IS_ERR(res) && ray_err_msg(res) ? ray_err_msg(res) : "");
+    if (res) { if (RAY_IS_ERR(res)) ray_error_free(res); else ray_release(res); }
+    return ok;
+}
+static ray_t* pq_unstage_import(int k, const char* src, const char* dir, ray_t* types) {
+    pq_set_symmode(k == 1 ? "grouped" : k == 0 ? "direct" : NULL);
+    ray_t* res = k < 2 ? ray_parquet_splayed_typed(src, dir, types)
+                       : ray_parquet_parted_typed(src, dir, "t", types);
+    pq_set_symmode(NULL);
+    return res;
+}
+static test_result_t test_pq_failed_import_leaves_nothing(void) {
+    pq_sym_env_clear();
+    int64_t ids[] = {ray_sym_intern("I32",3),ray_sym_intern("SYM",3),ray_sym_intern("I16",3),
+        ray_sym_intern("I64",3),ray_sym_intern("DATE",4),ray_sym_intern("TIMESTAMP",9),ray_sym_intern("F64",3)};
+    ray_t* types = ray_vec_from_raw(RAY_SYM, ids, 7);
+    char dir[256], partial[300];
+    snprintf(dir, sizeof(dir), "%s", ray_test_tmp("/tmp/rayforce-pq-unstage"));
+    snprintf(partial, sizeof(partial), "%s.parquet-partial", dir);
+    pq_rm_rf(dir); pq_rm_rf(partial);
+    int bad = 0;
+    for (int k = 0; k < 3; k++) {   /* splayed direct, splayed grouped, parted */
+        if (!pq_unstage_failed(pq_unstage_import(k, FIX "projection.parquet", dir, types), "parquet", NULL)) bad++;
+        if (access(partial, F_OK) == 0) { fprintf(stderr, "  import %d: %s left\n", k, partial); bad++; }
+        if (access(dir, F_OK) == 0) { fprintf(stderr, "  import %d: published\n", k); bad++; }
+        pq_rm_rf(partial);
+        /* the retry into the same destination */
+        ray_t* res = pq_unstage_import(k, FIX "flat-1-v2.parquet", dir, types);
+        if (!res || RAY_IS_ERR(res) || res->i64 != 18) { fprintf(stderr, "  import %d: the retry failed\n", k); bad++; }
+        if (res) { if (RAY_IS_ERR(res)) ray_error_free(res); else ray_release(res); }
+        pq_rm_rf(dir);
+    }
+    /* a staging directory this import did not make (an earlier failure's,
+     * or another import's under way) is refused and kept */
+    TEST_ASSERT_EQ_I(mkdir(partial, 0755), 0);
+    for (int k = 0; k < 3; k += 2) {
+        ray_t* res = pq_unstage_import(k, FIX "flat-1-v2.parquet", dir, types);
+        bool named = res && RAY_IS_ERR(res) && ray_err_msg(res) && strstr(ray_err_msg(res), partial);
+        if (!named) { fprintf(stderr, "  import %d: a leftover staging directory not named\n", k); bad++; }
+        if (res) { if (RAY_IS_ERR(res)) ray_error_free(res); else ray_release(res); }
+        if (access(partial, F_OK) != 0) { fprintf(stderr, "  import %d: removed a staging directory not its own\n", k); bad++; }
+        if (access(dir, F_OK) == 0) { fprintf(stderr, "  import %d: published\n", k); bad++; }
+    }
+    pq_rm_rf(partial);
+#if defined(DEBUG)
+    /* a staging directory that cannot be removed is named, with the error's
+     * own code and message */
+    ray_parquet_test_unstage_keep(true);
+    for (int k = 0; k < 3; k++) {
+        if (!pq_unstage_failed(pq_unstage_import(k, FIX "projection.parquet", dir, types), "parquet", partial)) bad++;
+        if (access(partial, F_OK) != 0) { fprintf(stderr, "  import %d: the kept directory is gone\n", k); bad++; }
+        pq_rm_rf(partial);
+    }
+    ray_parquet_test_unstage_keep(false);
+    /* a failure after the rename (the destination's sync): the finished
+     * destination stays, and nothing is removed, not even a directory made
+     * at the vacated staging name meanwhile (the seam makes one) */
+    ray_parquet_test_publish_sync_fail(true);
+    for (int k = 0; k < 3; k++) {
+        ray_t* res = pq_unstage_import(k, FIX "flat-1-v2.parquet", dir, types);
+        bool synced_err = res && RAY_IS_ERR(res) && ray_err_msg(res) && strstr(ray_err_msg(res), "directory sync failed") &&
+                          !strstr(ray_err_msg(res), "is left");
+        if (!synced_err) { fprintf(stderr, "  import %d: not the sync's error\n", k); bad++; }
+        if (res) { if (RAY_IS_ERR(res)) ray_error_free(res); else ray_release(res); }
+        if (access(partial, F_OK) != 0) { fprintf(stderr, "  import %d: removed a directory after the rename\n", k); bad++; }
+        char symp[300]; snprintf(symp, sizeof(symp), "%s/.sym", dir);
+        ray_t* t = k < 2 ? ray_read_splayed(dir, symp) : ray_read_parted(dir, "t");
+        if (!t || RAY_IS_ERR(t) || ray_table_nrows(t) != 18) { fprintf(stderr, "  import %d: the destination is not intact\n", k); bad++; }
+        if (t) { if (RAY_IS_ERR(t)) ray_error_free(t); else ray_release(t); }
+        pq_rm_rf(partial); pq_rm_rf(dir);
+    }
+    ray_parquet_test_publish_sync_fail(false);
+#endif
+#if !defined(RAY_OS_WINDOWS)
+    /* an unwritable destination: nothing is staged, nothing left */
+    if (geteuid() != 0) {
+        char parent[256], dest[300], dpart[340];
+        snprintf(parent, sizeof(parent), "%s", ray_test_tmp("/tmp/rayforce-pq-unstage-ro"));
+        snprintf(dest, sizeof(dest), "%s/out", parent);
+        snprintf(dpart, sizeof(dpart), "%s.parquet-partial", dest);
+        pq_rm_rf(parent);
+        TEST_ASSERT_EQ_I(mkdir(parent, 0755), 0);
+        TEST_ASSERT_EQ_I(chmod(parent, 0555), 0);
+        for (int k = 0; k < 3; k++) {
+            ray_t* res = pq_unstage_import(k, FIX "flat-1-v2.parquet", dest, types);
+            if (!pq_unstage_failed(res, NULL, NULL)) bad++;
+            if (access(dpart, F_OK) == 0 || access(dest, F_OK) == 0) { fprintf(stderr, "  import %d: left output\n", k); bad++; }
+        }
+        TEST_ASSERT_EQ_I(chmod(parent, 0755), 0);
+        pq_rm_rf(parent);
+    }
+#endif
+    ray_release(types);
+    pq_sym_env_clear();
+    TEST_ASSERT_EQ_I(bad, 0);
+    PASS();
+}
 static test_result_t test_pq_sym_grouped_empty(void) {
 #if !defined(DEBUG)
     SKIP("failure injection is a debug-build knob");
@@ -4545,7 +5171,7 @@ static test_result_t test_pq_symgrp_empty_group(void) {
     TEST_ASSERT_FALSE(!res || RAY_IS_ERR(res)); ray_release(res);
     if (!pqx_check(dir, 2400, 3, nm, fns, "empty group, small", NULL)) bad++;
     bool ud = pq_trace_line_has(trace, "parquet symcol: col=u ", " mode=direct");
-    if (!ud || strstr(trace, "parquet symseed:")) { fprintf(stderr, "  empty group, small: u %s\n", ud ? "direct, seeded" : "grouped"); bad++; }
+    if (!ud) { fprintf(stderr, "  empty group, small: u grouped\n"); bad++; }
     pq_remove_native(dir, fnames, 4);
     unlink(src);
     ray_pool_destroy();
@@ -4692,7 +5318,11 @@ static test_result_t test_pq_sk_codec_message(void) {
             TEST_ASSERT_EQ_I(pq_pool(cores), RAY_OK);
             if (mixed) pq_set_env("RAY_PQ_SYM_RAM", ramv); else pq_set_symmode("direct");
             ray_error_clear();
+            /* a failed import removes its staging (#1298): the bad page's
+             * case keeps it, to read what the seeding put in its .sym */
+            if (cases[v].flags & PQX_CRCFLIP) ray_parquet_test_unstage_keep(true);
             ray_t* res = pq_traced_import(src, dir, types, trace, cap);
+            ray_parquet_test_unstage_keep(false);
             pq_sym_env_clear();
             const char* msg = ray_error_msg();
             bool failed = !res || RAY_IS_ERR(res);
@@ -4713,9 +5343,10 @@ static test_result_t test_pq_sk_codec_message(void) {
             }
             fprintf(stderr, "  sk codec %zu %s %d: %s: %s%s\n", v, mixed ? "mixed" : "direct", cores, failed ? "failed" : "imported",
                     msg ? msg : "(no message)", mixed ? "" : pd ? " (p direct)" : " (p grouped)");
-            /* the mixed import fails in its seeding, before its symcol lines:
-             * the seeding checks what it interns as the decoder would (no
-             * page the pass then refuses is interned first: no symseed line) */
+            /* every import fails in its seeding (the direct ones' too, since
+             * #1681): the seeding checks what it interns as the decoder would
+             * (no page the pass then refuses is interned first: no symseed
+             * line) */
             if (!failed || !msg || !strstr(msg, cases[v].want) || !strstr(msg, "(column p)") || (!mixed && !pd)) bad++;
             if (!run && msg) snprintf(first, sizeof(first), "%s", msg);
             if (run && (!msg || strcmp(first, msg))) bad++;   /* the same words on any worker, and seeding */
@@ -5104,6 +5735,79 @@ static test_result_t test_pq_sk4_grouped_message(void) {
  * (the worker's message carried to the thread that reports the error). */
 static void pq_lang_setup(void) { ray_runtime_create(0, NULL); }
 static void pq_lang_teardown(void) { ray_runtime_destroy(__RUNTIME); }
+#if defined(DEBUG)
+#include "lang/eval.h"     /* ray_eval_request_end, ray_clear_error_trace, ray_raise_clear */
+#include "lang/format.h"   /* ray_fmt */
+#include "lang/parse.h"    /* ray_parse */
+/* A select over a Parquet source dict (ray_parquet_select_source) under an
+ * allocation failure at every position its evaluation reaches: each run
+ * answers the unfailed answer or oom, and keeps no memory.  Its
+ * lookups of the source's path and options, the options' types and the
+ * query's where: (pq_option) answered a failed key allocation's error,
+ * which was released (#1916).  The query is parsed once, outside the
+ * sweep. */
+static test_result_t test_pq_select_source_alloc_fail(void) {
+    static const char* const qs[] = {
+        "(select {from: {.parquet.source: \"" FIX "flat-1-v2.parquet\"} c: (count x)})",
+        "(select {from: {.parquet.source: \"" FIX "flat-1-v2.parquet\" "
+        ".parquet.options: {types: ['I32 'SYM 'I16 'I64 'DATE 'TIMESTAMP 'F64]}} c: (count name)})",
+        "(select {from: {.parquet.source: \"" FIX "flat-1-v2.parquet\"} c: (count x) where: (> x 2)})",
+        "(select {from: {.parquet.source: \"" FIX "flat-1-v2.parquet\" "
+        ".parquet.options: {types: ['I32 'SYM 'I16 'I64 'DATE 'TIMESTAMP 'F64]}} n: name where: (> x 2)})",
+    };
+    TEST_ASSERT_EQ_I(pq_pool(1), RAY_OK);   /* every task on this thread, where the failure is injected */
+    for (size_t q = 0; q < sizeof qs / sizeof *qs; q++) {
+        ray_t* parsed = ray_parse(qs[q]);
+        TEST_ASSERT_TRUE(parsed && !RAY_IS_ERR(parsed));
+        ray_t* ref = ray_eval(parsed); ray_eval_request_end();
+        TEST_ASSERT_FMT(ref && !RAY_IS_ERR(ref), "%s: no reference", qs[q]);
+        ray_t* rf = ray_fmt(ref, 1); ray_release(ref);
+        TEST_ASSERT_TRUE(rf && !RAY_IS_ERR(rf));
+        int64_t n = 1, errs = 0;
+        for (; n <= 100000; n++) {
+            ray_heap_gc();
+            bool traced = ray_mem_trace_begin();
+            ray_clear_error_trace(); ray_raise_clear();
+            ray_alloc_fail_set_for_test(n, 1);
+            ray_t* got = ray_eval(parsed);
+            ray_eval_request_end();
+            bool fired = ray_alloc_fail_armed_for_test() == 0;
+            ray_alloc_fail_set_for_test(0, 0);
+            ray_clear_error_trace();
+            bool ok = true;
+            if (got && RAY_IS_ERR(got)) {
+                /* a failed allocation answers oom (#1918) */
+                ok = strcmp(ray_err_code(got), "oom") == 0;
+                if (!ok) fprintf(stderr, "  query %zu, failure %lld: %s: %s, not oom\n", q, (long long)n,
+                                 ray_err_code(got), ray_err_msg(got) ? ray_err_msg(got) : "");
+                ray_error_free(got); errs++;
+            }
+            else {
+                ray_t* gf = got ? ray_fmt(got, 1) : NULL;
+                ok = gf && !RAY_IS_ERR(gf) && ray_str_len(gf) == ray_str_len(rf) &&
+                     !memcmp(ray_str_ptr(gf), ray_str_ptr(rf), ray_str_len(rf));
+                if (!ok) fprintf(stderr, "  query %zu, failure %lld: an answer, not the reference\n", q, (long long)n);
+                if (gf && RAY_IS_ERR(gf)) ray_error_free(gf); else if (gf) ray_release(gf);
+                if (got) ray_release(got);
+            }
+            ray_heap_gc();
+            ray_mem_trace_t tr = {0};
+            if (traced) ray_mem_trace_end(&tr);
+            if (ok && tr.net_bytes != 0) {
+                fprintf(stderr, "  query %zu, failure %lld: %lld bytes kept\n", q, (long long)n, (long long)tr.net_bytes);
+                ok = false;
+            }
+            TEST_ASSERT_TRUE(ok);
+            if (!fired) break;
+        }
+        TEST_ASSERT_TRUE(errs > 0);
+        fprintf(stderr, "  query %zu: %lld failure positions, %lld answered oom\n", q, (long long)n, (long long)errs);
+        ray_release(rf); ray_release(parsed);
+    }
+    ray_pool_destroy();
+    PASS();
+}
+#endif
 static test_result_t test_pq_worker_messages(void) {
     char src[160];
     snprintf(src, sizeof(src), "/tmp/rayforce-pqwm-%d.parquet", (int)getpid());
@@ -5151,10 +5855,42 @@ static int64_t pq_symfile_count(const char* path) {
 /* An import under symfile 'column: its column symbol files too. */
 static void pq_remove_symcol(const char* dir, const char** columns, int n) {
     char path[512];
-    const char* sfx[] = {"", ".ix", ".lk"};
+    const char* sfx[] = {"", ".ix", ".ixh", ".lk"};
     for (int i = 0; i < n; i++)
-        for (int k = 0; k < 3; k++) { snprintf(path, sizeof(path), "%s/.%s.sym%s", dir, columns[i], sfx[k]); unlink(path); }
+        for (int k = 0; k < 4; k++) { snprintf(path, sizeof(path), "%s/.%s.sym%s", dir, columns[i], sfx[k]); unlink(path); }
     pq_remove_native(dir, columns, n);
+}
+/* A file's bytes (ray_sys_free), NULL if it cannot be read. */
+static uint8_t* pq_file_bytes(const char* path, size_t* len) {
+    FILE* f = fopen(path, "rb");
+    struct stat st;
+    uint8_t* b = f && fstat(fileno(f), &st) == 0 && st.st_size > 0 ? (uint8_t*)ray_sys_alloc((size_t)st.st_size) : NULL;
+    *len = 0;
+    if (b && fread(b, 1, (size_t)st.st_size, f) == (size_t)st.st_size) *len = (size_t)st.st_size;
+    if (f) fclose(f);
+    if (b && !*len) { ray_sys_free(b); b = NULL; }
+    return b;
+}
+/* Whether the hash sidecar an import wrote for `sym` (from the hashes its
+ * writers took as they wrote the records) is the one an open derives from
+ * the file's records: the sidecar is removed, the open hashes the image
+ * once and writes it anew, and the two are the same bytes. */
+static bool pq_ixh_is_images(const char* sym) {
+    char hp[560];
+    snprintf(hp, sizeof(hp), "%s.ixh", sym);
+    size_t la = 0, lb = 0;
+    uint8_t* a = pq_file_bytes(hp, &la);
+    if (!a) return false;
+    unlink(hp);
+    int64_t h0 = ray_sym_domain_test_ixh_hashed();
+    ray_sym_domain_t* d = ray_sym_domain_open(sym);
+    bool ok = d && ray_sym_domain_test_ixh_hashed() == h0 + 1;
+    if (d) ray_sym_domain_release(d);
+    uint8_t* b = pq_file_bytes(hp, &lb);
+    ok = ok && b && la == lb && memcmp(a, b, la) == 0;
+    ray_sys_free(a);
+    ray_sys_free(b);
+    return ok;
 }
 /* {types: [...] symfile: 'column}, with compress: true when asked. */
 static ray_t* pq_symcol_opts(ray_t* types, const char* layout, bool compress) {
@@ -5261,6 +5997,7 @@ static test_result_t test_pq_sym_prefix_bounds(void) {
         if (l == 0) pq_remove_native(dir, names, 3); else pq_remove_symcol(dir, names, 3);
         snprintf(sym, sizeof(sym), "%s/.sym", dir); unlink(sym);
         snprintf(sym, sizeof(sym), "%s/.sym.ix", dir); unlink(sym);
+        snprintf(sym, sizeof(sym), "%s/.sym.ixh", dir); unlink(sym);
     }
     unlink(src);
     ray_release(types);
@@ -5275,9 +6012,13 @@ static test_result_t test_pq_sym_prefix_bounds(void) {
  * column, grouped (a grouped import over each column's own dictionary), on
  * one worker and four, generation 2 too, and (debug builds) mixed: s direct
  * from its seeded dictionaries, t grouped.  'shared is the default's
- * layout; any other value is refused, and so is 'column for .parquet.parted. */
-static test_result_t test_pq_symfile_column(void) {
+ * layout; any other value is refused, and so is 'column for .parquet.parted.
+ * Every symbol file's hash sidecar (written for files this small under
+ * RAY_SYM_INDEX_MIN 0) holds the hashes of the file's records, whichever
+ * writer took them: the import as it wrote the records, or the coder. */
+static test_result_t pq_symfile_column_run(void) {
     pq_sym_env_clear();
+    setenv("RAY_SYM_INDEX_MIN", "0", 1);
     char src[160], dir[160], ref[160], path[220];
     snprintf(src, sizeof(src), "/tmp/rayforce-pq-symcol-%d.parquet", (int)getpid());
     snprintf(dir, sizeof(dir), "/tmp/rayforce-pq-symcol-%d", (int)getpid());
@@ -5360,6 +6101,10 @@ static test_result_t test_pq_symfile_column(void) {
                         (long long)ns, (long long)want_s, (long long)nt, (long long)want_t);
                 bad++;
             }
+            for (int c = 1; c < 3; c++) {
+                snprintf(path, sizeof(path), "%s/.%s.sym", dir, names[c]);
+                if (!pq_ixh_is_images(path)) { fprintf(stderr, "  %d/%d: %s: sidecar hashes differ\n", data, run, names[c]); bad++; }
+            }
             if (!pq_synth_check(dir, rows, fn)) { fprintf(stderr, "  %d/%d: rows differ\n", data, run); bad++; }
             /* the two columns over two domains, each its own file */
             ray_t* t = ray_read_splayed(dir, NULL);
@@ -5383,6 +6128,9 @@ static test_result_t test_pq_symfile_column(void) {
     ray_t* res = ray_parquet_splayed_typed(src, dir, opts);
     ray_release(opts);
     TEST_ASSERT_FALSE(!res || RAY_IS_ERR(res)); ray_release(res);
+    snprintf(path, sizeof(path), "%s/.sym", dir);
+    TEST_ASSERT_TRUE(pq_ixh_is_images(path));
+    unsetenv("RAY_SYM_INDEX_MIN");
     TEST_ASSERT_TRUE(pq_sym_count(dir) > 1);
     snprintf(path, sizeof(path), "%s/.s.sym", dir);
     struct stat st;
@@ -5409,6 +6157,14 @@ static test_result_t test_pq_symfile_column(void) {
     ray_pool_destroy();
     TEST_ASSERT_EQ_I(bad, 0);
     PASS();
+}
+
+/* RAY_SYM_INDEX_MIN is cleared whichever way the run ends: an assertion
+ * that returns early must not leave it to the next tests of this worker. */
+static test_result_t test_pq_symfile_column(void) {
+    test_result_t r = pq_symfile_column_run();
+    unsetenv("RAY_SYM_INDEX_MIN");
+    return r;
 }
 
 /* Whether this host has memory files (ray_file_open_mem): optional even on
@@ -5575,7 +6331,2309 @@ static test_result_t test_pq_stage_early_sym_count(void) {
     PASS();
 }
 
+/* ===== DELTA encoding fixtures ===== */
+
+/* MD5 (RFC 1321) for the canonical-stream digest. Test-local: the reader
+ * itself has no hash dependency. */
+typedef struct { uint32_t h[4]; uint64_t bytes; uint8_t buf[64]; size_t n; } pq_md5;
+static uint32_t pq_md5_rot(uint32_t x, unsigned c) { return (x << c) | (x >> (32 - c)); }
+static void pq_md5_block(pq_md5* m, const uint8_t* p) {
+    static const uint32_t K[64] = {
+        0xd76aa478,0xe8c7b756,0x242070db,0xc1bdceee,0xf57c0faf,0x4787c62a,0xa8304613,0xfd469501,
+        0x698098d8,0x8b44f7af,0xffff5bb1,0x895cd7be,0x6b901122,0xfd987193,0xa679438e,0x49b40821,
+        0xf61e2562,0xc040b340,0x265e5a51,0xe9b6c7aa,0xd62f105d,0x02441453,0xd8a1e681,0xe7d3fbc8,
+        0x21e1cde6,0xc33707d6,0xf4d50d87,0x455a14ed,0xa9e3e905,0xfcefa3f8,0x676f02d9,0x8d2a4c8a,
+        0xfffa3942,0x8771f681,0x6d9d6122,0xfde5380c,0xa4beea44,0x4bdecfa9,0xf6bb4b60,0xbebfbc70,
+        0x289b7ec6,0xeaa127fa,0xd4ef3085,0x04881d05,0xd9d4d039,0xe6db99e5,0x1fa27cf8,0xc4ac5665,
+        0xf4292244,0x432aff97,0xab9423a7,0xfc93a039,0x655b59c3,0x8f0ccc92,0xffeff47d,0x85845dd1,
+        0x6fa87e4f,0xfe2ce6e0,0xa3014314,0x4e0811a1,0xf7537e82,0xbd3af235,0x2ad7d2bb,0xeb86d391};
+    static const unsigned S[64] = {
+        7,12,17,22,7,12,17,22,7,12,17,22,7,12,17,22,
+        5,9,14,20,5,9,14,20,5,9,14,20,5,9,14,20,
+        4,11,16,23,4,11,16,23,4,11,16,23,4,11,16,23,
+        6,10,15,21,6,10,15,21,6,10,15,21,6,10,15,21};
+    uint32_t w[16];
+    for (int i = 0; i < 16; i++)
+        w[i] = (uint32_t)p[4*i] | (uint32_t)p[4*i+1]<<8 | (uint32_t)p[4*i+2]<<16 | (uint32_t)p[4*i+3]<<24;
+    uint32_t a = m->h[0], b = m->h[1], c = m->h[2], d = m->h[3];
+    for (int i = 0; i < 64; i++) {
+        uint32_t f, g;
+        if (i < 16) { f = (b & c) | (~b & d); g = (uint32_t)i; }
+        else if (i < 32) { f = (d & b) | (~d & c); g = (uint32_t)(5*i + 1) & 15; }
+        else if (i < 48) { f = b ^ c ^ d; g = (uint32_t)(3*i + 5) & 15; }
+        else { f = c ^ (b | ~d); g = (uint32_t)(7*i) & 15; }
+        uint32_t x = d; d = c; c = b;
+        b = b + pq_md5_rot(a + f + K[i] + w[g], S[i]);
+        a = x;
+    }
+    m->h[0] += a; m->h[1] += b; m->h[2] += c; m->h[3] += d;
+}
+static void pq_md5_init(pq_md5* m) {
+    m->h[0] = 0x67452301; m->h[1] = 0xefcdab89; m->h[2] = 0x98badcfe; m->h[3] = 0x10325476;
+    m->bytes = 0; m->n = 0;
+}
+static void pq_md5_update(pq_md5* m, const void* data, size_t n) {
+    const uint8_t* p = data;
+    m->bytes += n;
+    while (n) {
+        size_t k = 64 - m->n < n ? 64 - m->n : n;
+        memcpy(m->buf + m->n, p, k);
+        m->n += k; p += k; n -= k;
+        if (m->n == 64) { pq_md5_block(m, m->buf); m->n = 0; }
+    }
+}
+static void pq_md5_final(pq_md5* m, uint8_t out[16]) {
+    uint64_t bits = m->bytes * 8;
+    uint8_t pad = 0x80;
+    pq_md5_update(m, &pad, 1);
+    uint8_t zero = 0;
+    while (m->n != 56) pq_md5_update(m, &zero, 1);
+    uint8_t len[8];
+    for (int i = 0; i < 8; i++) len[i] = (uint8_t)(bits >> (8*i));
+    pq_md5_update(m, len, 8);
+    for (int i = 0; i < 4; i++) {
+        out[4*i] = (uint8_t)m->h[i];
+        out[4*i+1] = (uint8_t)(m->h[i] >> 8);
+        out[4*i+2] = (uint8_t)(m->h[i] >> 16);
+        out[4*i+3] = (uint8_t)(m->h[i] >> 24);
+    }
+}
+static void pq_md5_hex(const pq_md5* m, char out[33]) {
+    static const char* hex = "0123456789abcdef";
+    uint8_t d[16];
+    pq_md5 copy = *m;
+    pq_md5_final(&copy, d);
+    for (int i = 0; i < 16; i++) { out[2*i] = hex[d[i] >> 4]; out[2*i+1] = hex[d[i] & 15]; }
+    out[32] = '\0';
+}
+static void pq_md5_token(pq_md5* m, bool first, bool isnull, int64_t v) {
+    char tok[32];
+    if (!first) pq_md5_update(m, ",", 1);
+    if (isnull) pq_md5_update(m, "NULL", 4);
+    else {
+        int n = snprintf(tok, sizeof(tok), "%lld", (long long)v);
+        pq_md5_update(m, tok, (size_t)n);
+    }
+}
+
+/* One fixture's block in expected.txt. */
+typedef struct {
+    char name[64];
+    char key[40][32];
+    char val[40][300];
+    int nkv;
+    char vval[80][64];
+    int nv;
+} pq_expect;
+static void pq_trim(char* s) {
+    size_t n = strlen(s);
+    while (n && (s[n-1] == '\n' || s[n-1] == '\r' || s[n-1] == ' ' || s[n-1] == '\t')) s[--n] = '\0';
+}
+static bool pq_expect_load(pq_expect* e, const char* fixture) {
+    memset(e, 0, sizeof(*e));
+    FILE* f = fopen(DELTA_FIX "expected.txt", "rb");
+    if (!f) return false;
+    char line[512];
+    bool in = false;
+    bool invals = false;
+    while (fgets(line, sizeof(line), f)) {
+        pq_trim(line);
+        if (!line[0] || line[0] == '#') continue;
+        char k[32], v[300], key[64], dir[16], rest[300];
+        v[0] = '\0';
+        if (sscanf(line, "%31s %299[^\n]", k, v) < 1) continue;
+        if (!strcmp(k, "fixture")) {
+            if (in) break;
+            if (!strcmp(v, fixture)) { in = true; snprintf(e->name, sizeof(e->name), "%.63s", v); }
+            continue;
+        }
+        if (!in) continue;
+        if (!strcmp(k, "values")) { invals = true; continue; }
+        if (invals) {
+            char row[8], vv[64];
+            if (sscanf(line, "%7s %63s", row, vv) == 2 && e->nv < 80)
+                snprintf(e->vval[e->nv++], sizeof(e->vval[0]), "%.63s", vv);
+            continue;
+        }
+        /* `anchors first|last` and `anchor_suffix first|last` are two-token
+         * keys: the direction belongs to the key, not to the value list, so
+         * the stored value is the anchor values alone. A non-empty record
+         * prefix carries the same shape (`name_anchors first ...`). */
+        const char* val = v;
+        size_t kl = strlen(k);
+        bool is_anchor = !strcmp(k, "anchors") ||
+                         (kl > 7 && !strcmp(k + kl - 7, "anchors"));
+        bool is_suffix = !strcmp(k, "anchor_suffix") ||
+                         (kl > 13 && !strcmp(k + kl - 13, "anchor_suffix"));
+        if (is_anchor || is_suffix) {
+            if (sscanf(v, "%15s %299[^\n]", dir, rest) != 2) continue;
+            snprintf(key, sizeof(key), "%s %.15s", k, dir);
+            val = rest;
+        } else snprintf(key, sizeof(key), "%.31s", k);
+        if (e->nkv < 40) {
+            snprintf(e->key[e->nkv], sizeof(e->key[0]), "%.31s", key);
+            snprintf(e->val[e->nkv], sizeof(e->val[0]), "%.299s", val);
+            e->nkv++;
+        }
+    }
+    fclose(f);
+    return e->name[0] != '\0';
+}
+static const char* pq_expect_get(const pq_expect* e, const char* key) {
+    for (int i = 0; i < e->nkv; i++) if (!strcmp(e->key[i], key)) return e->val[i];
+    return NULL;
+}
+static int pq_split_tokens(const char* s, char out[][32], int max) {
+    char tmp[300];
+    snprintf(tmp, sizeof(tmp), "%s", s);
+    int n = 0;
+    char* save = NULL;
+    for (char* t = strtok_r(tmp, " ", &save); t && n < max; t = strtok_r(NULL, " ", &save))
+        snprintf(out[n++], 32, "%.31s", t);
+    return n;
+}
+static bool pq_tokens_equal(const char* want, char got[][32], int ngot) {
+    char w[16][32];
+    int nw = pq_split_tokens(want, w, 16);
+    if (nw != ngot) return false;
+    for (int i = 0; i < nw; i++) if (strcmp(w[i], got[i])) return false;
+    return true;
+}
+static int pq_i64_cmp(const void* a, const void* b) {
+    int64_t x = *(const int64_t*)a, y = *(const int64_t*)b;
+    return x < y ? -1 : x > y ? 1 : 0;
+}
+/* One heap copy per non-null string, sorted by content for the distinct
+ * count (qsort needs a context-free comparator, so each value owns its
+ * bytes). */
+typedef struct { const char* s; size_t len; } pq_strref;
+static int pq_strref_cmp(const void* a, const void* b) {
+    const pq_strref* x = (const pq_strref*)a;
+    const pq_strref* y = (const pq_strref*)b;
+    size_t n = x->len < y->len ? x->len : y->len;
+    int c = n ? memcmp(x->s, y->s, n) : 0;
+    if (c) return c;
+    return x->len < y->len ? -1 : x->len > y->len ? 1 : 0;
+}
+/* The trailing `width` bytes of a value, or the whole value when shorter:
+ * the distinguishing suffix expected.txt records for a long-prefix page. */
+static void pq_suffix_token(const char* s, size_t len, size_t width, char out[32]) {
+    size_t take = len < width ? len : width;
+    if (take) memcpy(out, s + len - take, take);
+    out[take] = '\0';
+}
+/* One string column's reader-visible values against the expected block.
+ * `prefix` selects the record-key family: "" reads minlen/maxlen/totallen/
+ * distinct/digest, the anchors and the anchor suffix; "name" reads the same
+ * families under name_ (the mixed fixture records both columns' anchors).
+ * The digest is MD5 over the UTF-8 values in row order,
+ * joined by "|", with NULL as the null token. An empty BYTE_ARRAY value is
+ * the STR native null (reader null policy), so it hashes as NULL and is
+ * outside the length aggregates. */
+static bool pq_delta_string_check(const char* fixture, int col, const char* prefix, int64_t batch) {
+    pq_expect e;
+    if (!pq_expect_load(&e, fixture)) {
+        fprintf(stderr, "  delta %s: no expected block\n", fixture);
+        return false;
+    }
+    const char* srows = pq_expect_get(&e, "rows");
+    int64_t want_rows = srows ? strtoll(srows, NULL, 10) : -1;
+    if (want_rows < 0) { fprintf(stderr, "  delta %s: no rows field\n", fixture); return false; }
+    /* dba-prefix-long records the repeated prefix and the per-row suffix
+     * instead of a 32-byte anchor token; its anchor rows are checked whole. */
+    int64_t long_pre = -1; char long_char = 0;
+    { const char* s = pq_expect_get(&e, "prefix_len"); if (s) long_pre = strtoll(s, NULL, 10); }
+    { const char* s = pq_expect_get(&e, "prefix_char"); if (s && s[0]) long_char = s[0]; }
+    bool long_first[8], long_last[4], long_bad = false;
+    memset(long_first, 0, sizeof(long_first)); memset(long_last, 0, sizeof(long_last));
+    char pfx[16], key[64];
+    snprintf(pfx, sizeof(pfx), "%s%s", prefix, prefix[0] ? "_" : "");
+    /* The suffix width is the recorded anchor_suffix token's width. */
+    snprintf(key, sizeof(key), "%sanchor_suffix first", pfx);
+    size_t suffix_w = 0;
+    const char* asf = pq_expect_get(&e, key);
+    if (asf) { char tok[16][32]; if (pq_split_tokens(asf, tok, 16) > 0) suffix_w = strlen(tok[0]); }
+    char path[256];
+    snprintf(path, sizeof(path), "%s%s", DELTA_FIX, fixture);
+    ray_parquet_t* r = NULL;
+    ray_error_clear();
+    ray_t* err = ray_parquet_open(path, NULL, batch, &r);
+    if (err || !r) {
+        fprintf(stderr, "  delta %s open: %s\n", fixture, err ? ray_err_code(err) : "null");
+        if (err) ray_error_free(err);
+        return false;
+    }
+    pq_strref* refs = (pq_strref*)malloc((size_t)(want_rows > 0 ? want_rows : 1) * sizeof(*refs));
+    if (!refs) { ray_parquet_close(r); return false; }
+    pq_md5 md; pq_md5_init(&md);
+    int64_t seen = 0, nulls = 0, nrefs = 0, minlen = 0, maxlen = 0, totallen = 0;
+    bool first_tok = true, long_value = false, failed = false;
+    enum { PQ_ANCHOR = 8 };
+    char af[PQ_ANCHOR][32], al[4][32], sf_first[PQ_ANCHOR][32], sf_last[4][32];
+    memset(al, 0, sizeof(al)); memset(sf_last, 0, sizeof(sf_last));
+    for (;;) {
+        ray_t* t = ray_parquet_next(r);
+        if (!t) break;
+        if (RAY_IS_ERR(t)) { failed = true; fprintf(stderr, "  delta %s read: %s / %s\n", fixture,
+            ray_err_code(t) ? ray_err_code(t) : "(no code)", ray_error_msg() ? ray_error_msg() : "(no message)");
+            ray_error_free(t); break; }
+        ray_t* colv = ray_table_get_col_idx(t, col);
+        int64_t nr = ray_table_nrows(t);
+        if (!colv || colv->type != RAY_STR) {
+            fprintf(stderr, "  delta %s col %d: not a string column\n", fixture, col);
+            failed = true;
+        }
+        for (int64_t i = 0; !failed && i < nr; i++, seen++) {
+            size_t len = 0;
+            const char* sp = ray_str_vec_get(colv, i, &len);
+            bool isnull = ray_vec_is_null(colv, i);
+            if (e.nv) {   /* the full-value section of a small fixture */
+                char tok[64];
+                if (isnull) snprintf(tok, sizeof(tok), "N");
+                else {
+                    size_t take = len < sizeof(tok)-1 ? len : sizeof(tok)-1;
+                    if (take) memcpy(tok, sp, take);
+                    tok[take] = '\0';
+                }
+                if (seen >= e.nv || strcmp(e.vval[seen], tok)) {
+                    fprintf(stderr, "  delta %s value row %lld: %s want %s\n", fixture,
+                            (long long)seen, isnull ? "N" : tok,
+                            seen < e.nv ? e.vval[seen] : "(none)");
+                    failed = true;
+                    break;
+                }
+            }
+            if (!first_tok) pq_md5_update(&md, "|", 1);
+            first_tok = false;
+            if (isnull) { nulls++; pq_md5_update(&md, "NULL", 4); continue; }
+            if (!sp) { failed = true; fprintf(stderr, "  delta %s col %d: unreadable value\n", fixture, col); break; }
+            pq_md5_update(&md, sp, len);
+            if (nrefs == 0) { minlen = maxlen = (int64_t)len; totallen = 0; }
+            if ((int64_t)len < minlen) minlen = (int64_t)len;
+            if ((int64_t)len > maxlen) maxlen = (int64_t)len;
+            totallen += (int64_t)len;
+            char* copy = (char*)malloc(len);
+            if (!copy) { failed = true; break; }
+            memcpy(copy, sp, len);
+            if (nrefs < want_rows) {
+                refs[nrefs].s = copy; refs[nrefs].len = len; nrefs++;
+            } else { free(copy); continue; }   /* a surplus row fails the count check */
+            if (long_pre >= 0) {   /* the long-prefix anchor, whole values */
+                bool lok = (int64_t)len == long_pre + (int64_t)suffix_w;
+                for (int64_t k = 0; lok && k < long_pre; k++) if (sp[k] != long_char) lok = false;
+                if (!lok) long_bad = true;
+                if (nrefs <= PQ_ANCHOR) long_first[nrefs-1] = lok;
+                long_last[nrefs & 3] = lok;
+            }
+            if (nrefs <= PQ_ANCHOR) {
+                if (len <= 31) { memcpy(af[nrefs - 1], sp, len); af[nrefs - 1][len] = '\0'; }
+                else long_value = true;
+                if (suffix_w) pq_suffix_token(sp, len, suffix_w, sf_first[nrefs - 1]);
+            }
+            if (suffix_w) pq_suffix_token(sp, len, suffix_w, sf_last[nrefs & 3]);
+            if (len <= 31) { memcpy(al[nrefs & 3], sp, len); al[nrefs & 3][len] = '\0'; }
+            else al[nrefs & 3][0] = '\0';
+        }
+        ray_release(t);
+    }
+    ray_parquet_close(r);
+    bool ok = !failed && seen == want_rows;
+    if (!ok) fprintf(stderr, "  delta %s batch %lld: rows %lld/%lld failed=%d\n",
+                     fixture, (long long)batch, (long long)seen, (long long)want_rows, (int)failed);
+    if (ok && !prefix[0]) {
+        const char* sn = pq_expect_get(&e, "nulls");
+        if (sn) {
+            ok = nulls == strtoll(sn, NULL, 10);
+            if (!ok) fprintf(stderr, "  delta %s: nulls %lld want %s\n", fixture, (long long)nulls, sn);
+        }
+    }
+    if (ok) {
+        snprintf(key, sizeof(key), "%sminlen", pfx);
+        const char* s = pq_expect_get(&e, key);
+        if (s && strcmp(s, "-")) {
+            ok = minlen == strtoll(s, NULL, 10);
+            if (!ok) fprintf(stderr, "  delta %s col %d: %sminlen %lld want %s\n", fixture, col, pfx, (long long)minlen, s);
+        }
+    }
+    if (ok) {
+        snprintf(key, sizeof(key), "%smaxlen", pfx);
+        const char* s = pq_expect_get(&e, key);
+        if (s && strcmp(s, "-")) {
+            ok = maxlen == strtoll(s, NULL, 10);
+            if (!ok) fprintf(stderr, "  delta %s col %d: %smaxlen %lld want %s\n", fixture, col, pfx, (long long)maxlen, s);
+        }
+    }
+    if (ok) {
+        snprintf(key, sizeof(key), "%stotallen", pfx);
+        const char* s = pq_expect_get(&e, key);
+        if (s && strcmp(s, "-")) {
+            ok = totallen == strtoll(s, NULL, 10);
+            if (!ok) fprintf(stderr, "  delta %s col %d: %stotallen %lld want %s\n", fixture, col, pfx, (long long)totallen, s);
+        }
+    }
+    if (ok && nrefs) {
+        qsort(refs, (size_t)nrefs, sizeof(*refs), pq_strref_cmp);
+        int64_t distinct = 0;
+        for (int64_t i = 0; i < nrefs; i++)
+            if (!i || pq_strref_cmp(&refs[i-1], &refs[i])) distinct++;
+        snprintf(key, sizeof(key), "%sdistinct", pfx);
+        const char* s = pq_expect_get(&e, key);
+        ok = s && distinct == strtoll(s, NULL, 10);
+        if (!ok) fprintf(stderr, "  delta %s col %d: %sdistinct %lld want %s\n",
+                         fixture, col, pfx, (long long)distinct, s ? s : "(none)");
+    }
+    if (ok) {
+        char hex[33]; pq_md5_hex(&md, hex);
+        snprintf(key, sizeof(key), "%sdigest", pfx);
+        const char* want = pq_expect_get(&e, key);
+        ok = want && !strcmp(hex, want);
+        if (!ok) fprintf(stderr, "  delta %s col %d: %sdigest %s want %s\n",
+                         fixture, col, pfx, hex, want ? want : "(none)");
+    }
+    if (ok) {
+        snprintf(key, sizeof(key), "%sanchors first", pfx);
+        const char* a = pq_expect_get(&e, key);
+        if (a) {
+            char got[PQ_ANCHOR][32];
+            int ng = 0;
+            if (long_value) {
+                ok = false;
+                fprintf(stderr, "  delta %s col %d: %sanchors first exceeds the 31-byte token; use anchor_suffix\n", fixture, col, pfx);
+            } else {
+                for (int i = 0; i < PQ_ANCHOR && i < (int)nrefs; i++) snprintf(got[ng++], 32, "%s", af[i]);
+                ok = pq_tokens_equal(a, got, ng);
+                if (!ok) fprintf(stderr, "  delta %s col %d: %sanchor values (first)\n", fixture, col, pfx);
+            }
+        }
+    }
+    if (ok) {
+        snprintf(key, sizeof(key), "%sanchors last", pfx);
+        const char* a = pq_expect_get(&e, key);
+        if (a) {
+            char got[4][32];
+            int ng = 0;
+            int start = nrefs >= 4 ? (int)((nrefs + 1) & 3) : 0;
+            for (int k = 0; k < 4; k++) {
+                int idx = (start + k) & 3;
+                if (al[idx][0]) snprintf(got[ng++], 32, "%s", al[idx]);
+            }
+            ok = pq_tokens_equal(a, got, ng);
+            if (!ok) fprintf(stderr, "  delta %s col %d: %sanchor values (last)\n", fixture, col, pfx);
+        }
+    }
+    if (ok) {
+        snprintf(key, sizeof(key), "%sanchor_suffix first", pfx);
+        const char* a = pq_expect_get(&e, key);
+        if (a) {
+            char got[PQ_ANCHOR][32];
+            int ng = 0;
+            for (int i = 0; i < PQ_ANCHOR && i < (int)nrefs; i++) snprintf(got[ng++], 32, "%s", sf_first[i]);
+            ok = pq_tokens_equal(a, got, ng);
+            if (!ok) fprintf(stderr, "  delta %s col %d: %sanchor suffix values (first)\n", fixture, col, pfx);
+        }
+    }
+    if (ok) {
+        snprintf(key, sizeof(key), "%sanchor_suffix last", pfx);
+        const char* a = pq_expect_get(&e, key);
+        if (a) {
+            char got[4][32];
+            int ng = 0;
+            int start = nrefs >= 4 ? (int)((nrefs + 1) & 3) : 0;
+            for (int k = 0; k < 4; k++) {
+                int idx = (start + k) & 3;
+                if (sf_last[idx][0]) snprintf(got[ng++], 32, "%s", sf_last[idx]);
+            }
+            ok = pq_tokens_equal(a, got, ng);
+            if (!ok) fprintf(stderr, "  delta %s col %d: %sanchor suffix values (last)\n", fixture, col, pfx);
+        }
+    }
+    if (ok && long_pre >= 0) {
+        ok = !long_bad;
+        for (int i = 0; ok && i < PQ_ANCHOR && i < (int)nrefs; i++) ok = long_first[i];
+        if (ok && nrefs >= 4) for (int k = 0; k < 4; k++) if (!long_last[k]) ok = false;
+        if (!ok) fprintf(stderr, "  delta %s col %d: long-prefix anchor rows\n", fixture, col);
+    }
+    for (int64_t i = 0; i < nrefs; i++) free((void*)refs[i].s);
+    free(refs);
+    return ok;
+}
+/* Decode one fixture through the reader at `batch` rows and compare every
+ * reader-visible aggregate, the canonical digest and the anchors with the
+ * expected.txt block. The RAY_STR call is the same comparison over a string
+ * column 0, so a Stage 2 string fixture entry reaches the anchor_suffix
+ * check without new test code. */
+static bool pq_delta_check(const char* fixture, int type, int64_t batch) {
+    if (type == RAY_STR) return pq_delta_string_check(fixture, 0, "", batch);
+    pq_expect e;
+    if (!pq_expect_load(&e, fixture)) {
+        fprintf(stderr, "  delta %s: no expected block\n", fixture);
+        return false;
+    }
+    const char* srows = pq_expect_get(&e, "rows");
+    int64_t want_rows = srows ? strtoll(srows, NULL, 10) : -1;
+    if (want_rows < 0) { fprintf(stderr, "  delta %s: no rows field\n", fixture); return false; }
+    ray_parquet_t* r = NULL;
+    ray_error_clear();
+    char path[256];
+    snprintf(path, sizeof(path), "%s%s", DELTA_FIX, fixture);
+    ray_t* err = ray_parquet_open(path, NULL, batch, &r);
+    if (err || !r) {
+        fprintf(stderr, "  delta %s open: %s\n", fixture, err ? ray_err_code(err) : "null");
+        if (err) ray_error_free(err);
+        return false;
+    }
+    int64_t* vals = (int64_t*)malloc((size_t)want_rows * sizeof(int64_t));
+    if (!vals) { ray_parquet_close(r); return false; }
+    pq_md5 md; pq_md5_init(&md);
+    int64_t seen = 0, nulls = 0, nvals = 0, min = 0, max = 0, sum = 0;
+    char raw_first[8][32], raw_last[4][32], nn_first[8][32], nn_last[4][32];
+    int nrawf = 0, nnnf = 0;
+    memset(raw_last, 0, sizeof(raw_last)); memset(nn_last, 0, sizeof(nn_last));
+    bool failed = false;
+    for (;;) {
+        ray_t* t = ray_parquet_next(r);
+        if (!t) break;
+        if (RAY_IS_ERR(t)) { failed = true; fprintf(stderr, "  delta %s read: %s / %s\n", fixture,
+            ray_err_code(t) ? ray_err_code(t) : "(no code)", ray_error_msg() ? ray_error_msg() : "(no message)");
+            ray_error_free(t); break; }
+        ray_t* col = ray_table_get_col_idx(t, 0);
+        int64_t nr = ray_table_nrows(t);
+        for (int64_t i = 0; i < nr; i++, seen++) {
+            bool isnull = ray_vec_is_null(col, i);
+            int64_t v = 0;
+            if (!isnull) v = type == RAY_I64 ? ((int64_t*)ray_data(col))[i] : ((int32_t*)ray_data(col))[i];
+            char tok[32];
+            if (isnull) snprintf(tok, sizeof(tok), "N");
+            else snprintf(tok, sizeof(tok), "%lld", (long long)v);
+            if (e.nv && seen < e.nv && strcmp(e.vval[seen], isnull ? "N" : tok)) {
+                fprintf(stderr, "  delta %s value row %lld: %s want %s\n", fixture,
+                        (long long)seen, isnull ? "N" : tok, e.vval[seen]);
+                failed = true;
+            }
+            pq_md5_token(&md, seen == 0, isnull, v);
+            /* The row-window rings record every row, a null row as "N": the
+             * anchor block selects them when its recorded list carries a null
+             * token. The anchor blocks are reader-visible by design, carrying
+             * recorded first/last values rather than internal metadata. */
+            if (nrawf < 8) snprintf(raw_first[nrawf++], 32, "%.31s", tok);
+            snprintf(raw_last[seen & 3], 32, "%.31s", tok);
+            if (isnull) { nulls++; continue; }
+            if (!nvals) { min = max = sum = v; }
+            else {
+                if (v < min) min = v;
+                if (v > max) max = v;
+                sum += v;
+            }
+            if (nvals < want_rows) vals[nvals++] = v;   /* a surplus row fails the count */
+            if (nnnf < 8) snprintf(nn_first[nnnf++], 32, "%.31s", tok);
+            snprintf(nn_last[nvals & 3], 32, "%.31s", tok);
+        }
+        ray_release(t);
+    }
+    ray_parquet_close(r);
+    bool ok = !failed && seen == want_rows;
+    if (!ok) fprintf(stderr, "  delta %s batch %lld: rows %lld/%lld failed=%d\n",
+                     fixture, (long long)batch, (long long)seen, (long long)want_rows, (int)failed);
+    if (ok) {
+        const char* sn = pq_expect_get(&e, "nulls");
+        ok = sn && nulls == strtoll(sn, NULL, 10);
+        if (!ok) fprintf(stderr, "  delta %s: nulls %lld\n", fixture, (long long)nulls);
+    }
+    if (ok) {
+        const char* s = pq_expect_get(&e, "min");
+        if (s && strcmp(s, "-")) ok = min == strtoll(s, NULL, 10);
+        if (ok) { s = pq_expect_get(&e, "max"); if (s && strcmp(s, "-")) ok = max == strtoll(s, NULL, 10); }
+        if (ok) { s = pq_expect_get(&e, "sum"); if (s && strcmp(s, "-")) ok = sum == strtoll(s, NULL, 10); }
+        if (!ok) fprintf(stderr, "  delta %s: min/max/sum %lld %lld %lld\n",
+                         fixture, (long long)min, (long long)max, (long long)sum);
+    }
+    if (ok) {
+        qsort(vals, (size_t)nvals, sizeof(*vals), pq_i64_cmp);
+        int64_t distinct = 0;
+        for (int64_t i = 0; i < nvals; i++) if (!i || vals[i] != vals[i-1]) distinct++;
+        const char* s = pq_expect_get(&e, "distinct");
+        ok = s && distinct == strtoll(s, NULL, 10);
+        if (!ok) fprintf(stderr, "  delta %s: distinct %lld\n", fixture, (long long)distinct);
+    }
+    if (ok) {
+        char hex[33]; pq_md5_hex(&md, hex);
+        const char* want = pq_expect_get(&e, "digest");
+        ok = want && !strcmp(hex, want);
+        if (!ok) fprintf(stderr, "  delta %s: digest %s want %s\n", fixture, hex, want ? want : "(none)");
+    }
+    /* Anchors: a list holding N is read row by row; otherwise it is the
+     * first/last non-null values, as 6.2 records them. */
+    if (ok) {
+        const char* a = pq_expect_get(&e, "anchors first");
+        if (a) {
+            char want[16][32];
+            int nw = pq_split_tokens(a, want, 16);
+            bool has_null = false;
+            for (int i = 0; i < nw; i++) if (!strcmp(want[i], "N")) has_null = true;
+            char got[8][32];
+            int ng = 0;
+            if (has_null) { for (int i = 0; i < nrawf && i < 8; i++) snprintf(got[ng++], 32, "%.31s", raw_first[i]); }
+            else { for (int i = 0; i < nnnf && i < 8; i++) snprintf(got[ng++], 32, "%.31s", nn_first[i]); }
+            ok = pq_tokens_equal(a, got, ng);
+            if (!ok) fprintf(stderr, "  delta %s: first anchors\n", fixture);
+        }
+    }
+    if (ok) {
+        const char* a = pq_expect_get(&e, "anchors last");
+        if (a) {
+            char want[16][32];
+            int nw = pq_split_tokens(a, want, 16);
+            bool has_null = false;
+            for (int i = 0; i < nw; i++) if (!strcmp(want[i], "N")) has_null = true;
+            char got[4][32];
+            int ng = 0;
+            if (has_null) {
+                int start = seen >= 4 ? (int)(seen & 3) : 0;
+                for (int k = 0; k < 4; k++) {
+                    int idx = (start + k) & 3;
+                    if (raw_last[idx][0]) snprintf(got[ng++], 32, "%.31s", raw_last[idx]);
+                }
+            } else {
+                /* nn_last is addressed by the 1-based value count, so the
+                 * oldest slot of the last four sits at (nvals+1) & 3. */
+                int start = nvals >= 4 ? (int)((nvals + 1) & 3) : 0;
+                for (int k = 0; k < 4; k++) {
+                    int idx = (start + k) & 3;
+                    if (nn_last[idx][0]) snprintf(got[ng++], 32, "%.31s", nn_last[idx]);
+                }
+            }
+            ok = pq_tokens_equal(a, got, ng);
+            if (!ok) fprintf(stderr, "  delta %s: last anchors\n", fixture);
+        }
+    }
+    free(vals);
+    return ok;
+}
+
+/* The test writer for delta_errors: one REQUIRED column, one DELTA data page
+ * whose value stream is the crafted bytes. The page header stays consistent
+ * with the file; only the codec stream is malformed.  The column takes an
+ * optional DECIMAL annotation (converted type 5): scale and precision, or -1
+ * for an unannotated column. */
+static bool pq_delta_synth_full(const char* path, int physical, int encoding,
+                                int64_t dec_scale, int64_t dec_prec,
+                                const uint8_t* stream, size_t n, int64_t rows) {
+    pq_buf f = {0};
+    pb_bytes(&f, "PAR1", 4);
+    int64_t start = (int64_t)f.n;
+    int last = 0;
+    pb_i(&f, &last, 1, PB_I32, 0);
+    pb_i(&f, &last, 2, PB_I32, (int64_t)n);
+    pb_i(&f, &last, 3, PB_I32, (int64_t)n);
+    pb_field(&f, &last, 5, PB_STRUCT);
+    { int l = 0; pb_i(&f, &l, 1, PB_I32, rows); pb_i(&f, &l, 2, PB_I32, encoding);
+      pb_i(&f, &l, 3, PB_I32, 3); pb_i(&f, &l, 4, PB_I32, 3); pb_byte(&f, 0); }
+    pb_byte(&f, 0);
+    pb_bytes(&f, stream, n);
+    int64_t size = (int64_t)f.n - start;
+    int64_t footer = (int64_t)f.n;
+    last = 0;
+    pb_i(&f, &last, 1, PB_I32, 1);
+    pb_field(&f, &last, 2, PB_LIST); pb_list(&f, 2, PB_STRUCT);
+    { int l = 0; pb_i(&f, &l, 3, PB_I32, 0); pb_field(&f, &l, 4, PB_BIN);
+      pb_bin(&f, "schema", 6); pb_i(&f, &l, 5, PB_I32, 1); pb_byte(&f, 0); }
+    { int l = 0; pb_i(&f, &l, 1, PB_I32, physical); pb_i(&f, &l, 3, PB_I32, 0);
+      pb_field(&f, &l, 4, PB_BIN); pb_bin(&f, "id", 2);
+      if (dec_scale >= 0) { pb_i(&f, &l, 6, PB_I32, 5);
+                            pb_i(&f, &l, 7, PB_I32, dec_scale);
+                            pb_i(&f, &l, 8, PB_I32, dec_prec); }
+      pb_byte(&f, 0); }
+    pb_i(&f, &last, 3, PB_I64, rows);
+    pb_field(&f, &last, 4, PB_LIST); pb_list(&f, 1, PB_STRUCT);
+    { int l = 0;
+      pb_field(&f, &l, 1, PB_LIST); pb_list(&f, 1, PB_STRUCT);
+      { int lc = 0;
+        pb_i(&f, &lc, 2, PB_I64, start);
+        pb_field(&f, &lc, 3, PB_STRUCT);
+        { int lm = 0; pb_i(&f, &lm, 1, PB_I32, physical);
+          pb_field(&f, &lm, 2, PB_LIST); pb_list(&f, 1, PB_I32); pb_zz(&f, 5);
+          pb_field(&f, &lm, 3, PB_LIST); pb_list(&f, 1, PB_BIN); pb_bin(&f, "id", 2);
+          pb_i(&f, &lm, 4, PB_I32, 0);
+          pb_i(&f, &lm, 5, PB_I64, rows);
+          pb_i(&f, &lm, 6, PB_I64, size);
+          pb_i(&f, &lm, 7, PB_I64, size);
+          pb_i(&f, &lm, 9, PB_I64, start); pb_byte(&f, 0); }
+        pb_byte(&f, 0); }
+      pb_i(&f, &l, 2, PB_I64, size); pb_i(&f, &l, 3, PB_I64, rows); pb_byte(&f, 0); }
+    pb_field(&f, &last, 6, PB_BIN); pb_bin(&f, "rayforce test", 13);
+    pb_byte(&f, 0);
+    uint32_t flen = (uint32_t)(f.n - (size_t)footer);
+    pb_bytes(&f, &flen, 4); pb_bytes(&f, "PAR1", 4);
+    bool ok = !f.bad;
+    FILE* out = ok ? fopen(path, "wb") : NULL;
+    ok = out && fwrite(f.p, 1, f.n, out) == f.n;
+    if (out && fclose(out)) ok = false;
+    ray_sys_free(f.p);
+    return ok;
+}
+static bool pq_delta_synth_enc(const char* path, int physical, int encoding, const uint8_t* stream, size_t n, int64_t rows) {
+    return pq_delta_synth_full(path,physical,encoding,-1,-1,stream,n,rows);
+}
+static bool pq_delta_synth(const char* path, int physical, const uint8_t* stream, size_t n, int64_t rows) {
+    return pq_delta_synth_enc(path,physical,5,stream,n,rows);
+}
+/* The v2 counterpart: an OPTIONAL column, definition levels in the page
+ * body, and a declared null count the crafted case can make disagree. */
+static bool pq_delta_synth_v2(const char* path, int physical, const uint8_t* stream, size_t n,
+                              int64_t rows, const uint8_t* levels, size_t levels_n,
+                              int64_t declared_nulls) {
+    pq_buf f = {0};
+    pb_bytes(&f, "PAR1", 4);
+    int64_t start = (int64_t)f.n;
+    int64_t body_n = (int64_t)levels_n + (int64_t)n;
+    int last = 0;
+    pb_i(&f, &last, 1, PB_I32, 3);
+    pb_i(&f, &last, 2, PB_I32, body_n);
+    pb_i(&f, &last, 3, PB_I32, body_n);
+    pb_field(&f, &last, 8, PB_STRUCT);
+    { int l = 0; pb_i(&f, &l, 1, PB_I32, rows); pb_i(&f, &l, 2, PB_I32, declared_nulls);
+      pb_i(&f, &l, 3, PB_I32, rows); pb_i(&f, &l, 4, PB_I32, 5);
+      pb_i(&f, &l, 5, PB_I32, (int64_t)levels_n); pb_i(&f, &l, 6, PB_I32, 0);
+      pb_field(&f, &l, 7, 1); pb_byte(&f, 0); }
+    pb_byte(&f, 0);
+    pb_bytes(&f, levels, levels_n);
+    pb_bytes(&f, stream, n);
+    int64_t size = (int64_t)f.n - start;
+    int64_t footer = (int64_t)f.n;
+    last = 0;
+    pb_i(&f, &last, 1, PB_I32, 1);
+    pb_field(&f, &last, 2, PB_LIST); pb_list(&f, 2, PB_STRUCT);
+    { int l = 0; pb_i(&f, &l, 3, PB_I32, 0); pb_field(&f, &l, 4, PB_BIN);
+      pb_bin(&f, "schema", 6); pb_i(&f, &l, 5, PB_I32, 1); pb_byte(&f, 0); }
+    { int l = 0; pb_i(&f, &l, 1, PB_I32, physical); pb_i(&f, &l, 3, PB_I32, 1);
+      pb_field(&f, &l, 4, PB_BIN); pb_bin(&f, "id", 2); pb_byte(&f, 0); }
+    pb_i(&f, &last, 3, PB_I64, rows);
+    pb_field(&f, &last, 4, PB_LIST); pb_list(&f, 1, PB_STRUCT);
+    { int l = 0;
+      pb_field(&f, &l, 1, PB_LIST); pb_list(&f, 1, PB_STRUCT);
+      { int lc = 0;
+        pb_i(&f, &lc, 2, PB_I64, start);
+        pb_field(&f, &lc, 3, PB_STRUCT);
+        { int lm = 0; pb_i(&f, &lm, 1, PB_I32, physical);
+          pb_field(&f, &lm, 2, PB_LIST); pb_list(&f, 1, PB_I32); pb_zz(&f, 5);
+          pb_field(&f, &lm, 3, PB_LIST); pb_list(&f, 1, PB_BIN); pb_bin(&f, "id", 2);
+          pb_i(&f, &lm, 4, PB_I32, 0);
+          pb_i(&f, &lm, 5, PB_I64, rows);
+          pb_i(&f, &lm, 6, PB_I64, size);
+          pb_i(&f, &lm, 7, PB_I64, size);
+          pb_i(&f, &lm, 9, PB_I64, start); pb_byte(&f, 0); }
+        pb_byte(&f, 0); }
+      pb_i(&f, &l, 2, PB_I64, size); pb_i(&f, &l, 3, PB_I64, rows); pb_byte(&f, 0); }
+    pb_field(&f, &last, 6, PB_BIN); pb_bin(&f, "rayforce test", 13);
+    pb_byte(&f, 0);
+    uint32_t flen = (uint32_t)(f.n - (size_t)footer);
+    pb_bytes(&f, &flen, 4); pb_bytes(&f, "PAR1", 4);
+    bool ok = !f.bad;
+    FILE* out = ok ? fopen(path, "wb") : NULL;
+    ok = out && fwrite(f.p, 1, f.n, out) == f.n;
+    if (out && fclose(out)) ok = false;
+    ray_sys_free(f.p);
+    return ok;
+}
+/* A crafted DELTA stream: header (block 128, four miniblocks) and the
+ * caller's body bytes. */
+static void pq_delta_head(pq_buf* b, uint64_t total) {
+    pb_var(b, 128); pb_var(b, 4); pb_var(b, total); pb_zz(b, 0);
+}
+/* A crafted DELTA stream must be refused with `want` in the message. `enc`
+ * names the synthesizer: -1 a DELTA_BINARY_PACKED value page of `physical`
+ * (pq_delta_synth); 6 or 7 a DELTA_LENGTH_BYTE_ARRAY / DELTA_BYTE_ARRAY page
+ * (pq_delta_synth_enc); `levels` a v2 page whose recorded null count
+ * disagrees with its definition levels (pq_delta_synth_v2). */
+static bool pq_delta_reject(const char* fixture, int64_t rows, const uint8_t* stream, size_t n,
+                            int physical, int encoding, const uint8_t* levels, size_t levels_n,
+                            const char* want) {
+    char path[160];
+    snprintf(path, sizeof(path), "/tmp/rayforce-pq-delta-reject-%s-%d.parquet", fixture, (int)getpid());
+    bool ok = levels ? pq_delta_synth_v2(path, 1, stream, n, rows, levels, levels_n, 0)
+            : encoding >= 0 ? pq_delta_synth_enc(path, physical, encoding, stream, n, rows)
+            : pq_delta_synth(path, physical, stream, n, rows);
+    if (!ok) return false;
+    ray_error_clear();
+    ray_parquet_t* r = NULL;
+    ray_t* e = ray_parquet_open(path, NULL, 65536, &r);
+    ok = !e && r;
+    if (e) ray_error_free(e);
+    if (ok) {
+        ray_t* t = ray_parquet_next(r);
+        ok = t && RAY_IS_ERR(t);
+        if (t) {
+            if (ok) {
+                const char* msg = ray_error_msg();
+                ok = ray_err_code(t) && !strcmp(ray_err_code(t), "parquet") &&
+                     msg && strstr(msg, want) != NULL;
+                if (!ok) fprintf(stderr, "  delta reject %s: got %s / %s\n", fixture,
+                                 ray_err_code(t) ? ray_err_code(t) : "(no code)", msg ? msg : "(no message)");
+            }
+            ray_error_free(t);
+        }
+    }
+    if (r) ray_parquet_close(r);
+    unlink(path);
+    return ok;
+}
+static test_result_t test_pq_delta_binary_packed(void) {
+    static const struct { const char* name; int type; } fixtures[] = {
+        {"dbp-i64-v1.parquet", RAY_I64},
+        {"dbp-i64-v2page.parquet", RAY_I64},
+        {"dbp-i32-v1.parquet", RAY_I32},
+        {"dbp-i32-nulls-v2.parquet", RAY_I32},
+        {"dbp-i32-date.parquet", RAY_DATE},
+        {"dbp-i32-overflow.parquet", RAY_I32},
+        {"dbp-allnull.parquet", RAY_I32},
+        {"dbp-i64-required.parquet", RAY_I64},
+        {"dbp-i64-2page.parquet", RAY_I64},
+        {"dbp-i64-multirg.parquet", RAY_I64},
+        {"dbp-i64-snappy.parquet", RAY_I64},
+    };
+    int64_t batches[] = {3, 4096, 65536};
+    for (size_t i = 0; i < sizeof(fixtures)/sizeof(fixtures[0]); i++)
+        for (size_t b = 0; b < sizeof(batches)/sizeof(batches[0]); b++)
+            TEST_ASSERT_TRUE(pq_delta_check(fixtures[i].name, fixtures[i].type, batches[b]));
+    /* A one-row batch crosses page and row-group boundaries repeatedly. */
+    TEST_ASSERT_TRUE(pq_delta_check("dbp-i64-2page.parquet", RAY_I64, 1));
+    TEST_ASSERT_TRUE(pq_delta_check("dbp-i64-multirg.parquet", RAY_I64, 1));
+#if defined(DEBUG)
+    /* A certifying PLAIN read primes the seam; the DELTA page must not run
+     * the certification prepass or its counter would move. */
+    char plain[160];
+    snprintf(plain, sizeof(plain), "/tmp/rayforce-pq-delta-cert-%d.parquet", (int)getpid());
+    TEST_ASSERT_TRUE(pq_synth_optional(plain, 20000, 1, 0, false));
+    ray_parquet_t* pr = NULL;
+    TEST_ASSERT_NULL(ray_parquet_open(plain, NULL, 65536, &pr));
+    ray_t* pt = ray_parquet_next(pr);
+    TEST_ASSERT_TRUE(pt && !RAY_IS_ERR(pt));
+    TEST_ASSERT_EQ_I(ray_parquet_test_cert_levels(), 20000);
+    ray_release(pt); ray_parquet_close(pr); unlink(plain);
+    int64_t id = ray_sym_intern("id", 2);
+    ray_t* idcols = ray_vec_from_raw(RAY_SYM, &id, 1);
+    ray_error_clear();
+    ray_parquet_t* dr = NULL;
+    TEST_ASSERT_NULL(ray_parquet_open(DELTA_FIX "dbp-i64-v1.parquet", idcols, 65536, &dr));
+    ray_t* dt = ray_parquet_next(dr);
+    TEST_ASSERT_TRUE(dt && !RAY_IS_ERR(dt));
+    TEST_ASSERT_EQ_I(ray_parquet_test_cert_levels(), 20000);
+    TEST_ASSERT_EQ_I(ray_table_nrows(dt), 10000);
+    ray_release(dt); ray_parquet_close(dr); ray_release(idcols);
+#endif
+    /* Strict mode refuses the first native sentinel (row 0). */
+    ray_error_clear();
+    ray_t* opts = pq_strict_options();
+    TEST_ASSERT_NOT_NULL(opts);
+    ray_t* se = ray_parquet_read(DELTA_FIX "dbp-i32-overflow.parquet", opts);
+    ray_release(opts);
+    TEST_ASSERT_TRUE(se && RAY_IS_ERR(se));
+    TEST_ASSERT_TRUE(ray_err_code(se) && !strcmp(ray_err_code(se), "parquet"));
+    const char* msg = ray_error_msg();
+    TEST_ASSERT_TRUE(msg && strstr(msg, "value conversion or allocation failed"));
+    ray_error_free(se);
+#if defined(DEBUG)
+    /* The value phase is interruptible between coarse checkpoints; the seam
+     * fires at its THIRD checkpoint inside the 10,000-row DELTA page, so the
+     * recorded count proves the 4,096-value cadence ran (a reader that checked
+     * once at page start records 0 and fails this bound). */
+    ray_clear_interrupt();
+    ray_parquet_t* cr = NULL;
+    TEST_ASSERT_NULL(ray_parquet_open(DELTA_FIX "dbp-i64-v1.parquet", NULL, 65536, &cr));
+    ray_parquet_test_delta_interrupt_after(3);
+    ray_t* ct = ray_parquet_next(cr);
+    ray_clear_interrupt();
+    TEST_ASSERT_TRUE(ct && RAY_IS_ERR(ct));
+    TEST_ASSERT_TRUE(ray_err_code(ct) && !strcmp(ray_err_code(ct), "cancel"));
+    TEST_ASSERT_TRUE(ray_parquet_test_delta_values() > 4096 &&
+                     ray_parquet_test_delta_values() <= 8192);
+    ray_error_free(ct);
+    ray_parquet_close(cr);
+#endif
+    PASS();
+}
+/* ---- Stage 2: DELTA byte-array streams ------------------------------------
+ * A minimal DELTA_BINARY_PACKED encoder, enough to build fixture pages and
+ * malformed streams in the test tree. */
+static void pq_dpb_head(pq_buf* b, int64_t total, int64_t first) {
+    pb_var(b, 128); pb_var(b, 4); pb_var(b, (uint64_t)total); pb_zz(b, first);
+}
+static unsigned pq_dpb_width(uint64_t x) { unsigned n = 0; while (x) { n++; x >>= 1; } return n; }
+/* Least-significant-bit-first packing, one bit at a time.  A 64-bit
+ * accumulator cannot hold a wide value shifted by a nonzero bit offset, so
+ * widths above 56 dropped their high bits; the offset is unavoidable in a
+ * miniblock, so the packer emits bits instead of words. */
+static void pq_dpb_pack(pq_buf* b, const uint64_t* v, int n, unsigned width) {
+    if (!width) return;
+    assert(width <= 64);
+    uint64_t acc = 0; unsigned bits = 0;
+    for (int i = 0; i < n; i++)
+        for (unsigned k = 0; k < width; k++) {
+            acc |= (uint64_t)((v[i] >> k) & 1u) << bits;
+            if (++bits == 8) { pb_byte(b, (uint8_t)acc); acc = 0; bits = 0; }
+        }
+    if (bits) pb_byte(b, (uint8_t)acc);
+}
+static void pq_dpb_write(pq_buf* b, const int64_t* v, int n) {
+    pq_dpb_head(b, n, v[0]);
+    for (int start = 1; start < n; start += 128) {
+        int m = n-start < 128 ? n-start : 128;
+        int64_t d[128], mn = INT64_MAX;
+        /* Wrapping subtraction: an extreme value pair is representable in the
+         * unsigned remainder but not in a signed difference. */
+        for (int i = 0; i < m; i++) {
+            d[i] = (int64_t)((uint64_t)v[start+i] - (uint64_t)v[start+i-1]);
+            if (d[i] < mn) mn = d[i];
+        }
+        pb_zz(b, mn);
+        uint64_t rem[128]; unsigned width[4] = {0,0,0,0};
+        for (int i = 0; i < m; i++) rem[i] = (uint64_t)d[i] - (uint64_t)mn;
+        for (int mi = 0; mi < 4; mi++) {
+            uint64_t mx = 0;
+            for (int i = mi*32; i < m && i < mi*32+32; i++) if (rem[i] > mx) mx = rem[i];
+            width[mi] = pq_dpb_width(mx); pb_byte(b, (uint8_t)width[mi]);
+        }
+        for (int mi = 0; mi < 4; mi++) {
+            uint64_t v32[32] = {0}; int cnt = 0;
+            for (int i = mi*32; i < m && i < mi*32+32; i++) v32[cnt++] = rem[i];
+            if (cnt) pq_dpb_pack(b, v32, 32, width[mi]);
+        }
+    }
+}
+/* One all-present definition-level stream, 4-byte length prefixed. */
+static void pq_levels_all(pq_buf* b, int64_t rows) {
+    pq_buf lv = {0};
+    pb_var(&lv, (uint64_t)rows << 1); pb_byte(&lv, 1);   /* level 1: present */
+    uint32_t n = (uint32_t)lv.n;
+    pb_bytes(b, &n, 4); pb_bytes(b, lv.p, lv.n);
+    ray_sys_free(lv.p);
+}
+static void pq_ids_packed(pq_buf* b, const uint8_t* ids, int n, unsigned width) {
+    int groups = (n+7)/8;
+    pb_var(b, (uint64_t)((groups<<1)|1));
+    uint64_t v[8*64]; int cnt = 0;
+    for (int g = 0; g < groups; g++)
+        for (int i = 0; i < 8; i++) v[cnt++] = ids[g*8+i < n ? g*8+i : n-1];
+    pq_dpb_pack(b, v, cnt, width);   /* the bit packer is encoding-agnostic */
+}
+/* A one-page INT64 DELTA file whose stream the packer builds; the decoded
+ * values must match.  Width 63 crosses byte boundaries and width 64 fills a
+ * miniblock, so both reach the packer's full-width path. */
+static bool pq_dpb_width_case(const char* tag, const int64_t* v, int n, const int64_t* want) {
+    pq_buf s = {0};
+    pq_dpb_write(&s, v, n);
+    char path[160];
+    snprintf(path, sizeof(path), "/tmp/rayforce-pq-dpb-%s-%d.parquet", tag, (int)getpid());
+    bool ok = pq_delta_synth(path, 2, s.p, s.n, n);
+    ray_sys_free(s.p);
+    ray_error_clear();
+    ray_t* t = ok ? ray_parquet_read(path, NULL) : NULL;
+    ok = ok && t && !RAY_IS_ERR(t) && ray_table_nrows(t) == n;
+    if (ok) {
+        ray_t* col = ray_table_get_col_idx(t, 0);
+        const int64_t* got = (const int64_t*)ray_data(col);
+        for (int i = 0; i < n; i++)
+            if (got[i] != want[i]) {
+                fprintf(stderr, "  dpb %s row %d: %lld want %lld\n", tag, i,
+                        (long long)got[i], (long long)want[i]);
+                ok = false;
+            }
+    } else if (t && RAY_IS_ERR(t)) {
+        fprintf(stderr, "  dpb %s: %s / %s\n", tag,
+                ray_err_code(t) ? ray_err_code(t) : "(no code)",
+                ray_error_msg() ? ray_error_msg() : "(no message)");
+    }
+    if (t) { if (RAY_IS_ERR(t)) ray_error_free(t); else ray_release(t); }
+    unlink(path);
+    return ok;
+}
+static test_result_t test_pq_delta_dpb_width(void) {
+    static const int64_t v63[] = {0, 0, INT64_MAX};
+    static const int64_t v64[] = {0, INT64_MIN, -1};
+    TEST_ASSERT_TRUE(pq_dpb_width_case("w63", v63, 3, v63));
+    TEST_ASSERT_TRUE(pq_dpb_width_case("w64", v64, 3, v64));
+    PASS();
+}
+/* INT32 DELTA_BINARY_PACKED streams written in 64-bit arithmetic: alternating
+ * values at the INT32 edges give a min delta of -4,294,967,295 and 33-bit
+ * miniblocks, and a header whose first value is 2^31.  Both decode; the
+ * reconstructed values truncate to 32 bits. */
+static test_result_t test_pq_delta_i32_wide(void) {
+    enum { N = 100000 };
+    int64_t* v = ray_alloc_raw((size_t)N*sizeof(*v));
+    TEST_ASSERT_NOT_NULL(v);
+    for (int i = 0; i < N; i++) v[i] = (i & 1) ? INT32_MAX : INT32_MIN;
+    pq_buf s = {0}; pq_dpb_write(&s, v, N);
+    char path[160];
+    snprintf(path, sizeof(path), "/tmp/rayforce-pq-i32wide-%d.parquet", (int)getpid());
+    TEST_ASSERT_TRUE(pq_delta_synth(path, 1, s.p, s.n, N));
+    ray_sys_free(s.p);
+    ray_t* t = ray_parquet_read(path, NULL);
+    TEST_ASSERT_TRUE(t != NULL);
+    TEST_ASSERT_FALSE(RAY_IS_ERR(t));
+    TEST_ASSERT_EQ_I(ray_table_nrows(t), N);
+    ray_t* col = ray_table_get_col_idx(t, 0);
+    TEST_ASSERT_EQ_I(col->type, RAY_I32);
+    {
+        const int32_t* got = (const int32_t*)ray_data(col);
+        int bad = 0, first = -1;
+        for (int i = 0; i < N; i++) if (got[i] != (int32_t)v[i]) { if (!bad) first = i; bad++; }
+        if (bad) fprintf(stderr, "  i32 wide: %d rows differ, first %d: %d\n", bad, first, (int)got[first]);
+        TEST_ASSERT_EQ_I(bad, 0);
+    }
+    ray_release(t);
+    unlink(path);
+    /* A block min delta outside int32: the second value is 0 + 2^31. */
+    pq_buf h = {0};
+    pq_delta_head(&h, 2); pb_zz(&h, INT64_C(2147483648));
+    pb_byte(&h, 0); pb_byte(&h, 0); pb_byte(&h, 0); pb_byte(&h, 0);
+    snprintf(path, sizeof(path), "/tmp/rayforce-pq-i32delta-%d.parquet", (int)getpid());
+    TEST_ASSERT_TRUE(pq_delta_synth(path, 1, h.p, h.n, 2));
+    ray_sys_free(h.p);
+    t = ray_parquet_read(path, NULL);
+    TEST_ASSERT_TRUE(t != NULL);
+    TEST_ASSERT_FALSE(RAY_IS_ERR(t));
+    {
+        const int32_t* got = (const int32_t*)ray_data(ray_table_get_col_idx(t, 0));
+        TEST_ASSERT_EQ_I(got[0], 0);
+        TEST_ASSERT_EQ_I(got[1], INT32_MIN);
+    }
+    ray_release(t);
+    unlink(path);
+    /* A header first value outside int32 truncates the same way. */
+    pq_buf f = {0};
+    pq_dpb_head(&f, 1, INT64_C(2147483648));
+    snprintf(path, sizeof(path), "/tmp/rayforce-pq-i32first-%d.parquet", (int)getpid());
+    TEST_ASSERT_TRUE(pq_delta_synth(path, 1, f.p, f.n, 1));
+    ray_sys_free(f.p);
+    t = ray_parquet_read(path, NULL);
+    TEST_ASSERT_TRUE(t != NULL);
+    TEST_ASSERT_FALSE(RAY_IS_ERR(t));
+    TEST_ASSERT_EQ_I(((const int32_t*)ray_data(ray_table_get_col_idx(t, 0)))[0], INT32_MIN);
+    ray_release(t);
+    unlink(path);
+    ray_free_raw(v);
+    PASS();
+}
+/* A BYTE_ARRAY DECIMAL read through the DELTA string arms: the batch vector
+ * is F64, so the arm's string-pool bound must be guarded by PQ_STRCOL. */
+static test_result_t test_pq_delta_decimal(void) {
+    char path[160];
+    snprintf(path, sizeof(path), "/tmp/rayforce-pq-ddec-%d.parquet", (int)getpid());
+    /* DELTA_LENGTH_BYTE_ARRAY: two big-endian integers, 1 and 2. */
+    pq_buf s = {0};
+    int64_t len[] = {2,2};
+    pq_dpb_write(&s, len, 2);
+    static const uint8_t lbody[] = {0,1,0,2};
+    pb_bytes(&s, lbody, sizeof(lbody));
+    TEST_ASSERT_TRUE(pq_delta_synth_full(path, 6, 6, 2, 10, s.p, s.n, 2));
+    s.n = 0;
+    ray_t* t = ray_parquet_read(path, NULL);
+    TEST_ASSERT_TRUE(t != NULL);
+    TEST_ASSERT_FALSE(RAY_IS_ERR(t));
+    TEST_ASSERT_EQ_I(ray_table_get_col_idx(t, 0)->type, RAY_F64);
+    TEST_ASSERT_TRUE(((double*)ray_data(ray_table_get_col_idx(t,0)))[0] == 1/1e2);
+    TEST_ASSERT_TRUE(((double*)ray_data(ray_table_get_col_idx(t,0)))[1] == 2/1e2);
+    ray_release(t);
+    unlink(path);
+    /* DELTA_BYTE_ARRAY: the second value is the first byte of the first plus
+     * one suffix byte, so the two integers are again 1 and 2. */
+    int64_t pre[] = {0,1}, suf[] = {2,1};
+    pq_dpb_write(&s, pre, 2);
+    pq_dpb_write(&s, suf, 2);
+    static const uint8_t d0[] = {0,1}, d1[] = {2};
+    pb_bytes(&s, d0, sizeof(d0)); pb_bytes(&s, d1, sizeof(d1));
+    TEST_ASSERT_TRUE(pq_delta_synth_full(path, 6, 7, 2, 10, s.p, s.n, 2));
+    ray_sys_free(s.p);
+    t = ray_parquet_read(path, NULL);
+    TEST_ASSERT_TRUE(t != NULL);
+    TEST_ASSERT_FALSE(RAY_IS_ERR(t));
+    TEST_ASSERT_EQ_I(ray_table_get_col_idx(t, 0)->type, RAY_F64);
+    TEST_ASSERT_TRUE(((double*)ray_data(ray_table_get_col_idx(t,0)))[0] == 1/1e2);
+    TEST_ASSERT_TRUE(((double*)ray_data(ray_table_get_col_idx(t,0)))[1] == 2/1e2);
+    ray_release(t);
+    unlink(path);
+    PASS();
+}
+static void pq_page_v1(pq_buf* f, const pq_buf* body, int encoding, int64_t rows) {
+    int last = 0;
+    pb_i(f, &last, 1, PB_I32, 0);
+    pb_i(f, &last, 2, PB_I32, (int64_t)body->n);
+    pb_i(f, &last, 3, PB_I32, (int64_t)body->n);
+    pb_field(f, &last, 5, PB_STRUCT);
+    { int l = 0; pb_i(f, &l, 1, PB_I32, rows); pb_i(f, &l, 2, PB_I32, encoding);
+      pb_i(f, &l, 3, PB_I32, 3); pb_i(f, &l, 4, PB_I32, 3); pb_byte(f, 0); }
+    pb_byte(f, 0);
+    pb_bytes(f, body->p, body->n);
+}
+static void pq_page_dict(pq_buf* f, const pq_buf* body, int64_t entries) {
+    int last = 0;
+    pb_i(f, &last, 1, PB_I32, 2);
+    pb_i(f, &last, 2, PB_I32, (int64_t)body->n);
+    pb_i(f, &last, 3, PB_I32, (int64_t)body->n);
+    pb_field(f, &last, 7, PB_STRUCT);
+    { int l = 0; pb_i(f, &l, 1, PB_I32, entries); pb_i(f, &l, 2, PB_I32, 0); pb_byte(f, 0); }
+    pb_byte(f, 0);
+    pb_bytes(f, body->p, body->n);
+}
+static void pq_plain_str(pq_buf* b, const char* s) {
+    uint32_t n = (uint32_t)strlen(s);
+    pb_bytes(b, &n, 4); pb_bytes(b, s, n);
+}
+/* A one-column file whose single chunk holds a dictionary page and the given
+ * v1 data pages in order: dictionary, PLAIN, DELTA_LENGTH_BYTE_ARRAY,
+ * DELTA_BYTE_ARRAY, dictionary again, then PLAIN, so the DELTA string codecs'
+ * shared length stream is re-initialised across the 6 -> 7 boundary. */
+static bool pq_write_transitions(const char* path) {
+    pq_buf f = {0}; pb_bytes(&f, "PAR1", 4);
+    int64_t dict_off = (int64_t)f.n;
+    { pq_buf d = {0}; pq_plain_str(&d, "alpha"); pq_plain_str(&d, "beta");
+      pq_page_dict(&f, &d, 2); ray_sys_free(d.p); }
+    int64_t data_off = (int64_t)f.n;
+    { pq_buf b = {0}; pq_levels_all(&b, 4); pb_byte(&b, 1);
+      static const uint8_t ids[] = {0,1,0,1}; pq_ids_packed(&b, ids, 4, 1);
+      pq_page_v1(&f, &b, 8, 4); ray_sys_free(b.p); }
+    { pq_buf b = {0}; pq_levels_all(&b, 4);
+      pq_plain_str(&b, "plain"); pq_plain_str(&b, "x"); pq_plain_str(&b, "plain"); pq_plain_str(&b, "x");
+      pq_page_v1(&f, &b, 0, 4); ray_sys_free(b.p); }
+    /* A DLBA page immediately before the DBA page: both codecs share `dlen`,
+     * but here it holds whole lengths rather than suffix lengths, so a stale
+     * stream would surface in the next page's reconstruction. */
+    { pq_buf b = {0}; pq_levels_all(&b, 4);
+      int64_t len[] = {1,2,3,4};
+      pq_dpb_write(&b, len, 4);
+      pb_bytes(&b, "a", 1); pb_bytes(&b, "bb", 2); pb_bytes(&b, "ccc", 3); pb_bytes(&b, "dddd", 4);
+      pq_page_v1(&f, &b, 6, 4); ray_sys_free(b.p); }
+    { pq_buf b = {0}; pq_levels_all(&b, 4);
+      int64_t pre[] = {0,5,0,4}, suf[] = {6,1,5,1};
+      pq_dpb_write(&b, pre, 4); pq_dpb_write(&b, suf, 4);
+      pb_bytes(&b, "alphaX", 6); pb_bytes(&b, "Y", 1); pb_bytes(&b, "betaZ", 5); pb_bytes(&b, "W", 1);
+      pq_page_v1(&f, &b, 7, 4); ray_sys_free(b.p); }
+    /* A dictionary data page after the DELTA page: leaving DELTA state for the
+     * seeded dictionary ids. */
+    { pq_buf b = {0}; pq_levels_all(&b, 4); pb_byte(&b, 1);
+      static const uint8_t ids[] = {1,0,1,0}; pq_ids_packed(&b, ids, 4, 1);
+      pq_page_v1(&f, &b, 8, 4); ray_sys_free(b.p); }
+    { pq_buf b = {0}; pq_levels_all(&b, 2);
+      pq_plain_str(&b, "tail1"); pq_plain_str(&b, "tail2");
+      pq_page_v1(&f, &b, 0, 2); ray_sys_free(b.p); }
+    int64_t size = (int64_t)f.n - dict_off;
+    int64_t footer = (int64_t)f.n, rows = 22;
+    int last = 0;
+    pb_i(&f, &last, 1, PB_I32, 1);
+    pb_field(&f, &last, 2, PB_LIST); pb_list(&f, 2, PB_STRUCT);
+    { int l = 0; pb_i(&f, &l, 3, PB_I32, 0); pb_field(&f, &l, 4, PB_BIN);
+      pb_bin(&f, "schema", 6); pb_i(&f, &l, 5, PB_I32, 1); pb_byte(&f, 0); }
+    { int l = 0; pb_i(&f, &l, 1, PB_I32, 6); pb_i(&f, &l, 3, PB_I32, 1);
+      pb_field(&f, &l, 4, PB_BIN); pb_bin(&f, "name", 4);
+      pb_i(&f, &l, 6, PB_I32, 0); pb_byte(&f, 0); }
+    pb_i(&f, &last, 3, PB_I64, rows);
+    pb_field(&f, &last, 4, PB_LIST); pb_list(&f, 1, PB_STRUCT);
+    { int l = 0;
+      pb_field(&f, &l, 1, PB_LIST); pb_list(&f, 1, PB_STRUCT);
+      { int lc = 0;
+        pb_i(&f, &lc, 2, PB_I64, data_off);
+        pb_field(&f, &lc, 3, PB_STRUCT);
+        { int lm = 0; pb_i(&f, &lm, 1, PB_I32, 6);
+          pb_field(&f, &lm, 2, PB_LIST); pb_list(&f, 5, PB_I32);
+          pb_zz(&f, 0); pb_zz(&f, 2); pb_zz(&f, 8); pb_zz(&f, 7); pb_zz(&f, 6);
+          pb_field(&f, &lm, 3, PB_LIST); pb_list(&f, 1, PB_BIN); pb_bin(&f, "name", 4);
+          pb_i(&f, &lm, 4, PB_I32, 0);
+          pb_i(&f, &lm, 5, PB_I64, rows);
+          pb_i(&f, &lm, 6, PB_I64, size);
+          pb_i(&f, &lm, 7, PB_I64, size);
+          pb_i(&f, &lm, 9, PB_I64, data_off);
+          pb_i(&f, &lm, 11, PB_I64, dict_off); pb_byte(&f, 0); }
+        pb_byte(&f, 0); }
+      pb_i(&f, &l, 2, PB_I64, size); pb_i(&f, &l, 3, PB_I64, rows); pb_byte(&f, 0); }
+    pb_field(&f, &last, 6, PB_BIN); pb_bin(&f, "rayforce test", 13);
+    pb_byte(&f, 0);
+    uint32_t flen = (uint32_t)(f.n - (size_t)footer);
+    pb_bytes(&f, &flen, 4); pb_bytes(&f, "PAR1", 4);
+    bool ok = !f.bad;
+    FILE* out = ok ? fopen(path, "wb") : NULL;
+    ok = out && fwrite(f.p, 1, f.n, out) == f.n;
+    if (out && fclose(out)) ok = false;
+    ray_sys_free(f.p);
+    return ok;
+}
+static test_result_t test_pq_delta_errors(void) {
+    pq_buf b = {0};
+    /* Truncated header varint. */
+    pb_byte(&b, 0x80);
+    TEST_ASSERT_TRUE(pq_delta_reject("header", 1, b.p, b.n, 2, -1, NULL, 0, "truncated delta header"));
+    b.n = 0;
+    /* Truncated block header varint. */
+    pq_delta_head(&b, 2); pb_byte(&b, 0x80);
+    TEST_ASSERT_TRUE(pq_delta_reject("block", 2, b.p, b.n, 2, -1, NULL, 0, "truncated delta block header"));
+    b.n = 0;
+    /* Truncated miniblock body. */
+    pq_delta_head(&b, 2); pb_zz(&b, 0); pb_byte(&b, 8); pb_byte(&b, 0); pb_byte(&b, 0); pb_byte(&b, 0);
+    TEST_ASSERT_TRUE(pq_delta_reject("body", 2, b.p, b.n, 2, -1, NULL, 0, "truncated delta miniblock"));
+    b.n = 0;
+    /* A width above 64 is outside the format for every physical type. */
+    pq_delta_head(&b, 2); pb_zz(&b, 0); pb_byte(&b, 65); pb_byte(&b, 0); pb_byte(&b, 0); pb_byte(&b, 0);
+    TEST_ASSERT_TRUE(pq_delta_reject("width", 2, b.p, b.n, 1, -1, NULL, 0, "invalid delta bit width"));
+    b.n = 0;
+    /* The header count is below the values the rows require. */
+    pq_delta_head(&b, 1);
+    TEST_ASSERT_TRUE(pq_delta_reject("count", 2, b.p, b.n, 2, -1, NULL, 0, "delta value count exceeds the stream header"));
+    b.n = 0;
+    /* Trailing body bytes after the last decoded value. */
+    pq_delta_head(&b, 2); pb_zz(&b, 0); pb_byte(&b, 0); pb_byte(&b, 0); pb_byte(&b, 0); pb_byte(&b, 0); pb_byte(&b, 0);
+    TEST_ASSERT_TRUE(pq_delta_reject("trail", 2, b.p, b.n, 2, -1, NULL, 0, "excess delta values"));
+    b.n = 0;
+    /* A block size that is not a multiple of 128. */
+    pb_var(&b, 100); pb_var(&b, 4); pb_var(&b, 2); pb_zz(&b, 0);
+    TEST_ASSERT_TRUE(pq_delta_reject("block-size", 2, b.p, b.n, 2, -1, NULL, 0, "invalid delta block size"));
+    b.n = 0;
+    /* A miniblock count that divides the block but not into 32-value units. */
+    pb_var(&b, 128); pb_var(&b, 8); pb_var(&b, 2); pb_zz(&b, 0);
+    TEST_ASSERT_TRUE(pq_delta_reject("minis", 2, b.p, b.n, 2, -1, NULL, 0, "invalid delta block size"));
+    b.n = 0;
+    /* A truncated miniblock-widths array: the block header's widths are cut. */
+    pq_delta_head(&b, 2); pb_zz(&b, 0);
+    TEST_ASSERT_TRUE(pq_delta_reject("widths", 2, b.p, b.n, 2, -1, NULL, 0, "truncated delta miniblock widths"));
+    b.n = 0;
+    /* DELTA on a physical type outside INT32/INT64 is refused at the page gate. */
+    pq_delta_head(&b, 2);
+    TEST_ASSERT_TRUE(pq_delta_reject("physical", 2, b.p, b.n, 5, -1, NULL, 0, "unsupported value encoding"));
+    /* The INT32-range cells moved to parquet/delta_i32_wide: the header's
+     * first value and a block's min delta are read as 64-bit values now. */
+    /* A v2 page whose declared null count disagrees with the levels. */
+    b.n = 0;
+    {
+        static const uint8_t levels[] = {0x03, 0x02};   /* one group, row 1 present */
+        pq_buf s = {0};
+        pq_delta_head(&s, 1);
+        TEST_ASSERT_TRUE(pq_delta_reject("nulls", 2, s.p, s.n, 1, -1, levels, sizeof(levels), "v2 null count mismatch"));
+        ray_sys_free(s.p);
+    }
+    ray_sys_free(b.p);
+    /* DELTA_LENGTH_BYTE_ARRAY / DELTA_BYTE_ARRAY stream defects. */
+    {
+        pq_buf s = {0};
+        pb_byte(&s, 0x80);
+        TEST_ASSERT_TRUE(pq_delta_reject("dlba-header", 1, s.p, s.n, 6, 6, NULL, 0, "truncated delta header"));
+        s.n = 0;
+        pq_dpb_head(&s, 2, 0); pb_zz(&s, 1); pb_byte(&s, 8); pb_byte(&s, 0); pb_byte(&s, 0); pb_byte(&s, 0);
+        TEST_ASSERT_TRUE(pq_delta_reject("dlba-body", 2, s.p, s.n, 6, 6, NULL, 0, "truncated delta miniblock"));
+        s.n = 0;
+        pq_dpb_head(&s, 2, 0); pb_zz(&s, 0); pb_byte(&s, 65); pb_byte(&s, 0); pb_byte(&s, 0); pb_byte(&s, 0);
+        TEST_ASSERT_TRUE(pq_delta_reject("dlba-width", 2, s.p, s.n, 6, 6, NULL, 0, "invalid delta bit width"));
+        s.n = 0;
+        pq_dpb_head(&s, 1, 100);
+        TEST_ASSERT_TRUE(pq_delta_reject("dlba-length", 1, s.p, s.n, 6, 6, NULL, 0, "delta length exceeds the page"));
+        s.n = 0;
+        pq_dpb_head(&s, 1, 0); pb_byte(&s, 0x7f);
+        TEST_ASSERT_TRUE(pq_delta_reject("dlba-trail", 1, s.p, s.n, 6, 6, NULL, 0, "excess delta values"));
+        s.n = 0;
+        pq_dpb_head(&s, 1, 0);
+        TEST_ASSERT_TRUE(pq_delta_reject("dlba-count", 2, s.p, s.n, 6, 6, NULL, 0, "delta value count exceeds the stream header"));
+        ray_sys_free(s.p);
+    }
+    {
+        pq_buf s = {0};
+        pq_dpb_head(&s, 1, 1); pq_dpb_head(&s, 1, 0);
+        TEST_ASSERT_TRUE(pq_delta_reject("dba-prefix", 1, s.p, s.n, 6, 7, NULL, 0, "delta prefix exceeds the previous value"));
+        s.n = 0;
+        pq_dpb_head(&s, 1, 0); pb_byte(&s, 0x80);
+        TEST_ASSERT_TRUE(pq_delta_reject("dba-suffix-header", 1, s.p, s.n, 6, 7, NULL, 0, "truncated delta header"));
+        s.n = 0;
+        pq_dpb_head(&s, 1, 0); pq_dpb_head(&s, 2, 0);
+        TEST_ASSERT_TRUE(pq_delta_reject("dba-counts", 2, s.p, s.n, 6, 7, NULL, 0, "invalid delta length count"));
+        /* A stream header whose total exceeds the page row count: the
+         * load-time dpre/dlen count checks, one case each. */
+        s.n = 0;
+        pq_delta_head(&s, 2);
+        TEST_ASSERT_TRUE(pq_delta_reject("dlba-over", 1, s.p, s.n, 6, 6, NULL, 0, "invalid delta length count"));
+        s.n = 0;
+        pq_delta_head(&s, 2);
+        TEST_ASSERT_TRUE(pq_delta_reject("dba-pre-over", 1, s.p, s.n, 6, 7, NULL, 0, "invalid delta length count"));
+        s.n = 0;
+        pq_delta_head(&s, 1); pq_delta_head(&s, 2);
+        TEST_ASSERT_TRUE(pq_delta_reject("dba-suf-over", 1, s.p, s.n, 6, 7, NULL, 0, "invalid delta length count"));
+        s.n = 0;
+        pq_dpb_head(&s, 1, 0); pq_dpb_head(&s, 1, 0); pb_byte(&s, 0x7f);
+        TEST_ASSERT_TRUE(pq_delta_reject("dba-trail", 1, s.p, s.n, 6, 7, NULL, 0, "excess delta values"));
+        ray_sys_free(s.p);
+    }
+    PASS();
+}
+static test_result_t test_pq_delta_refusal(void) {
+    ray_error_clear();
+    ray_parquet_t* r = NULL;
+    ray_t* e = ray_parquet_open(DELTA_FIX "unsupported-bss.parquet", NULL, 65536, &r);
+    TEST_ASSERT_NULL(e);
+    TEST_ASSERT_NOT_NULL(r);
+    ray_t* t = ray_parquet_next(r);
+    TEST_ASSERT_TRUE(t && RAY_IS_ERR(t));
+    TEST_ASSERT_TRUE(ray_err_code(t) && !strcmp(ray_err_code(t), "parquet"));
+    const char* msg = ray_error_msg();
+    TEST_ASSERT_TRUE(msg && !strncmp(msg, "unsupported value encoding", 26));
+    TEST_ASSERT_TRUE(!strstr(msg, "parquet: "));
+    ray_error_free(t);
+    ray_parquet_close(r);
+    PASS();
+}
+
+/* The transitions file's values, in file order. */
+static bool pq_transitions_check(int64_t batch) {
+    char path[160];
+    snprintf(path, sizeof(path), "/tmp/rayforce-pq-transitions-%d.parquet", (int)getpid());
+    if (!pq_write_transitions(path)) return false;
+    static const char* want[] = {"alpha","beta","alpha","beta","plain","x","plain","x",
+                                 "a","bb","ccc","dddd",
+                                 "alphaX","alphaY","betaZ","betaW",
+                                 "beta","alpha","beta","alpha","tail1","tail2"};
+    ray_parquet_t* r = NULL;
+    ray_t* err = ray_parquet_open(path, NULL, batch, &r);
+    bool ok = !err;
+    if (err) ray_error_free(err);
+    int64_t at = 0;
+    while (ok) {
+        ray_t* t = ray_parquet_next(r);
+        if (!t) break;
+        if (RAY_IS_ERR(t)) {
+            fprintf(stderr, "  transitions read: %s / %s\n", ray_err_code(t), ray_error_msg());
+            ray_error_free(t); ok = false; break;
+        }
+        ray_t* col = ray_table_get_col_idx(t, 0);
+        for (int64_t i = 0; ok && i < ray_table_nrows(t); i++, at++) {
+            size_t n = 0; const char* p = ray_str_vec_get(col, i, &n);
+            if (at >= 22 || n != strlen(want[at]) || (n && memcmp(p, want[at], n))) {
+                fprintf(stderr, "  transitions row %lld: %.*s want %s\n", (long long)at,
+                        (int)n, p ? p : "", at < 22 ? want[at] : "?");
+                ok = false;
+            }
+        }
+        ray_release(t);
+    }
+    if (ok && at != 22) { fprintf(stderr, "  transitions rows %lld/22\n", (long long)at); ok = false; }
+    if (r) ray_parquet_close(r);
+    unlink(path);
+    return ok;
+}
+static test_result_t test_pq_delta_transitions(void) {
+    int64_t batches[] = {1, 3, 5, 14, 65536};
+    for (size_t i = 0; i < sizeof(batches)/sizeof(batches[0]); i++)
+        TEST_ASSERT_TRUE(pq_transitions_check(batches[i]));
+    PASS();
+}
+/* The batch path owns its strings: a retained batch survives the next read
+ * and the reader close (section 3.3).  The long-prefix family's values are
+ * above the 12-byte STR inline limit, so its retained batch is pool-backed. */
+static bool pq_keep_value(const char* fixture, int64_t row, const char* p, size_t len) {
+    if (!strcmp(fixture, "dba-prefix-long.parquet")) {
+        char tail[16]; int tn = snprintf(tail, sizeof(tail), "%04d", (int)row);
+        if (len != 65540 || memcmp(p+65536, tail, (size_t)tn)) return false;
+        for (size_t i = 0; i < 65536; i++) if (p[i] != 'P') return false;
+        return true;
+    }
+    char want[32]; int wn = snprintf(want, sizeof(want), "track_%03d", (int)(row % 500));
+    return (int)len == wn && !memcmp(p, want, len);
+}
+static bool pq_delta_keep_batch(const char* fixture, int64_t batch) {
+    char path[220];
+    snprintf(path, sizeof(path), "%s%s", DELTA_FIX, fixture);
+    ray_parquet_t* r = NULL;
+    ray_error_clear();
+    ray_t* err = ray_parquet_open(path, NULL, batch, &r);
+    if (err || !r) { if (err) ray_error_free(err); return false; }
+    ray_t* kept = ray_parquet_next(r);
+    bool ok = kept && !RAY_IS_ERR(kept);
+    if (ok) {
+        ray_t* next = ray_parquet_next(r);
+        if (next && RAY_IS_ERR(next)) { ray_error_free(next); ok = false; }
+        else if (next) ray_release(next);
+    }
+    ray_parquet_close(r);
+    if (ok) {
+        ray_t* col = ray_table_get_col_idx(kept, 0);
+        for (int64_t i = 0; ok && i < ray_table_nrows(kept); i++) {
+            size_t len = 0; const char* p = ray_str_vec_get(col, i, &len);
+            if (!pq_keep_value(fixture, i, p, len)) {
+                fprintf(stderr, "  delta lifetime %s row %lld: bad value\n",
+                        fixture, (long long)i);
+                ok = false;
+            }
+        }
+    }
+    if (kept) ray_release(kept);
+    return ok;
+}
+static test_result_t test_pq_delta_strings(void) {
+    static const char* fixtures[] = {
+        "dlba-v1.parquet", "dlba-v2page.parquet", "dba-v1.parquet",
+        "dba-v2page.parquet", "dba-nulls-v2.parquet", "dba-empty.parquet",
+        "dba-prefix-long.parquet",
+    };
+    int64_t batches[] = {3, 4096, 65536};
+    for (size_t i = 0; i < sizeof(fixtures)/sizeof(fixtures[0]); i++)
+        for (size_t b = 0; b < sizeof(batches)/sizeof(batches[0]); b++)
+            TEST_ASSERT_TRUE(pq_delta_check(fixtures[i], RAY_STR, batches[b]));
+    TEST_ASSERT_TRUE(pq_delta_check("dba-v1.parquet", RAY_STR, 1));
+    TEST_ASSERT_TRUE(pq_delta_check("dba-nulls-v2.parquet", RAY_STR, 7));
+    /* Strict mode refuses the first empty BYTE_ARRAY value (PQ_PUT_FAIL). */
+    ray_error_clear();
+    ray_t* opts = pq_strict_options();
+    TEST_ASSERT_NOT_NULL(opts);
+    ray_t* se = ray_parquet_read(DELTA_FIX "dba-empty.parquet", opts);
+    ray_release(opts);
+    TEST_ASSERT_TRUE(se && RAY_IS_ERR(se));
+    TEST_ASSERT_TRUE(ray_err_code(se) && !strcmp(ray_err_code(se), "parquet"));
+    TEST_ASSERT_TRUE(ray_error_msg() && strstr(ray_error_msg(), "value conversion or allocation failed"));
+    ray_error_free(se);
+    /* The returned strings stay valid after the next read and after close. */
+    TEST_ASSERT_TRUE(pq_delta_keep_batch("dlba-v1.parquet", 1000));
+    TEST_ASSERT_TRUE(pq_delta_keep_batch("dba-v1.parquet", 1000));
+    TEST_ASSERT_TRUE(pq_delta_keep_batch("dba-prefix-long.parquet", 64));
+#if defined(DEBUG)
+    /* The page-local lengths walk is interruptible at its 4,096-value cadence:
+     * the third checkpoint stops a 10,000-value DBA page at 8,192 lengths
+     * (the trimmed dlba pair is 1,000 values, below the cadence). */
+    ray_clear_interrupt();
+    ray_parquet_t* cr = NULL;
+    TEST_ASSERT_NULL(ray_parquet_open(DELTA_FIX "dba-v1.parquet", NULL, 65536, &cr));
+    ray_parquet_test_delta_interrupt_after(3);
+    ray_t* ct = ray_parquet_next(cr);
+    ray_clear_interrupt();
+    TEST_ASSERT_TRUE(ct && RAY_IS_ERR(ct));
+    TEST_ASSERT_TRUE(ray_err_code(ct) && !strcmp(ray_err_code(ct), "cancel"));
+    TEST_ASSERT_TRUE(ray_parquet_test_delta_values() > 4096 &&
+                     ray_parquet_test_delta_values() <= 8192);
+    ray_error_free(ct);
+    ray_parquet_close(cr);
+#endif
+    PASS();
+}
+/* The symbol import's decision for a DELTA string column: DELTA_BYTE_ARRAY is
+ * grouped regardless of the forced mode; DELTA_LENGTH_BYTE_ARRAY takes either. */
+static test_result_t test_pq_delta_symbol_import(void) {
+    int64_t sym = ray_sym_intern("SYM",3);
+    ray_t* types = ray_vec_from_raw(RAY_SYM,&sym,1);
+    struct { const char* fix; const char* mode; int enc; int grouped; int64_t rows; } runs[] = {
+        {"dba-v1.parquet","direct",7,1,10000},
+        {"dba-v1.parquet","grouped",7,1,10000},
+        {"dba-prefix-long.parquet","grouped",7,1,512},
+        {"dlba-v1.parquet","direct",6,0,1000},
+        {"dlba-v1.parquet","grouped",6,1,1000},
+    };
+    const char* names[] = {"name"};
+    for (size_t i = 0; i < sizeof(runs)/sizeof(runs[0]); i++) {
+        char src[220], dir[200], domain[220];
+        snprintf(src, sizeof(src), "%s%s", DELTA_FIX, runs[i].fix);
+        snprintf(dir, sizeof(dir), "/tmp/rayforce-pq-dsym-%d-%zu", (int)getpid(), i);
+        snprintf(domain, sizeof(domain), "%s/.sym", dir);
+        pq_set_symmode(runs[i].mode);
+        ray_t* res = ray_parquet_splayed_typed(src, dir, types);
+        pq_set_symmode(NULL);
+        TEST_ASSERT_FALSE(RAY_IS_ERR(res));
+        TEST_ASSERT_EQ_I(res->i64, runs[i].rows);
+        ray_release(res);
+#if defined(DEBUG)
+        int64_t m = -1, e = -1, g = -1;
+        ray_parquet_test_import_seam(0, &m, &e, &g);
+        TEST_ASSERT_EQ_I(e, runs[i].enc);
+        TEST_ASSERT_EQ_I(g, runs[i].grouped);
+        TEST_ASSERT_EQ_I(m, runs[i].grouped ? 2 : 1);
+#endif
+        ray_t* tbl = ray_read_splayed(dir, domain);
+        TEST_ASSERT_FALSE(RAY_IS_ERR(tbl));
+        TEST_ASSERT_EQ_I(ray_table_nrows(tbl), runs[i].rows);
+        ray_t* col = ray_table_get_col_idx(tbl, 0);
+        TEST_ASSERT_EQ_I(col->type, RAY_SYM);
+        int64_t spots[] = {0, runs[i].rows/2, runs[i].rows-1};
+        for (int k = 0; k < 3; k++) {
+            int64_t row = spots[k];
+            ray_t* atom = ray_sym_vec_cell(col, row);
+            TEST_ASSERT_NOT_NULL(atom);
+            const char* text = ray_str_ptr(atom); size_t len = ray_str_len(atom);
+            if (runs[i].enc == 7 && runs[i].rows == 512) {
+                char tail[16]; int tn = snprintf(tail, sizeof(tail), "%04d", (int)row);
+                TEST_ASSERT_EQ_I(len, 65540);
+                TEST_ASSERT_TRUE(!memcmp(text, "PPPP", 4) && !memcmp(text+65532, "PPPP", 4));
+                TEST_ASSERT_TRUE(!memcmp(text+65536, tail, (size_t)tn));
+            } else {
+                char want[32]; int wn = snprintf(want, sizeof(want), "track_%03d", (int)(row % 500));
+                TEST_ASSERT_EQ_I(len, (size_t)wn);
+                TEST_ASSERT_TRUE(!memcmp(text, want, (size_t)wn));
+            }
+        }
+        ray_release(tbl);
+        pq_remove_native(dir, names, 1);
+    }
+    ray_release(types);
+    PASS();
+}
+/* A DELTA_BYTE_ARRAY page of `rows` values of `value_len` bytes; row 0 carries
+ * the whole value and each later row either repeats it exactly (prefix = the
+ * whole previous value, no suffix) or extends the value's leading bytes with a
+ * four-digit suffix, so every row is a distinct value.  The footer lists only
+ * PLAIN, so the import decision cannot see the encoding and the column takes
+ * the direct path; the page's reconstructed total is rows x value_len. */
+static bool pq_dba_synth(const char* path, int64_t rows, int64_t value_len, bool repeat) {
+    if (rows < 1 || value_len < 4) return false;
+    pq_buf s = {0};
+    int64_t* pre = ray_alloc_raw((size_t)rows*sizeof(*pre));
+    int64_t* suf = ray_alloc_raw((size_t)rows*sizeof(*suf));
+    if (!pre || !suf) { ray_free_raw(pre); ray_free_raw(suf); return false; }
+    pre[0] = 0; suf[0] = value_len;
+    for (int64_t i = 1; i < rows; i++) {
+        pre[i] = repeat ? value_len : value_len-4; suf[i] = repeat ? 0 : 4;
+    }
+    pq_dpb_write(&s, pre, (int)rows);
+    pq_dpb_write(&s, suf, (int)rows);
+    for (int64_t i = 0; i < value_len; i++) pb_byte(&s, 'P');
+    if (!repeat) {
+        char tail[8];
+        for (int64_t i = 1; i < rows; i++) {
+            int tn = snprintf(tail, sizeof(tail), "%04d", (int)(i % 10000));
+            pb_bytes(&s, tail, (size_t)tn);
+        }
+    }
+    bool ok = pq_delta_synth_enc(path, 6, 7, s.p, s.n, rows);
+    ray_sys_free(s.p); ray_free_raw(pre); ray_free_raw(suf);
+    return ok;
+}
+#define PQ_DBA_PAGE_CAP "delta byte array page expands past the 64 MiB page limit"
+/* One symbol import of `src` in a forced mode; the refusal must carry `want`. */
+static bool pq_dba_import_refused(const char* src, const char* mode, const char* want) {
+    char dir[160], partial[200];
+    snprintf(dir, sizeof(dir), "/tmp/rayforce-pq-dba-page-%d", (int)getpid());
+    snprintf(partial, sizeof(partial), "%s.parquet-partial", dir);
+    int64_t sym = ray_sym_intern("SYM",3);
+    ray_t* types = ray_vec_from_raw(RAY_SYM,&sym,1);
+    pq_set_symmode(mode);
+    ray_t* res = ray_parquet_splayed_typed(src, dir, types);
+    pq_set_symmode(NULL);
+    bool ok = res && RAY_IS_ERR(res) &&
+              ray_err_code(res) && !strcmp(ray_err_code(res), "parquet") &&
+              ray_error_msg() && strstr(ray_error_msg(), want) != NULL;
+    if (!ok && res) fprintf(stderr, "  dba import %s: %s / %s\n", mode,
+                            ray_err_code(res) ? ray_err_code(res) : "(no code)",
+                            ray_error_msg() ? ray_error_msg() : "(no message)");
+    if (res) { if (RAY_IS_ERR(res)) ray_error_free(res); else ray_release(res); }
+    pq_rm_rf(dir); pq_rm_rf(partial);
+    ray_release(types);
+    return ok;
+}
+/* The DELTA_BYTE_ARRAY page cap: a page whose prefix expansion would rebuild
+ * past the 64 MiB page bound is refused, on .parquet.read and on both symbol
+ * import paths, before the expansion is allocated.  A page that reconstructs
+ * exactly 64 MiB still reads. */
+static test_result_t test_pq_delta_dba_page_cap(void) {
+    char big[160], edge[160];
+    snprintf(big, sizeof(big), "/tmp/rayforce-pq-pagecap-%d.parquet", (int)getpid());
+    snprintf(edge, sizeof(edge), "/tmp/rayforce-pq-pageedge-%d.parquet", (int)getpid());
+    /* 3,000 rows of 1 MiB: ~3 GiB reconstructed from a ~1 MiB page. */
+    TEST_ASSERT_TRUE(pq_dba_synth(big, 3000, INT64_C(1)<<20, true));
+    ray_t* t = ray_parquet_read(big, NULL);
+    TEST_ASSERT_TRUE(t && RAY_IS_ERR(t));
+    TEST_ASSERT_TRUE(ray_err_code(t) && !strcmp(ray_err_code(t), "parquet"));
+    if (t && RAY_IS_ERR(t) && ray_error_msg())
+        TEST_ASSERT_TRUE(strstr(ray_error_msg(), PQ_DBA_PAGE_CAP) != NULL);
+    if (t) { if (RAY_IS_ERR(t)) ray_error_free(t); else ray_release(t); }
+    TEST_ASSERT_TRUE(pq_dba_import_refused(big, "direct", PQ_DBA_PAGE_CAP));
+    TEST_ASSERT_TRUE(pq_dba_import_refused(big, "grouped", PQ_DBA_PAGE_CAP));
+    unlink(big);
+    /* 64 rows of 1 MiB reconstruct exactly the bound: the read succeeds. */
+    TEST_ASSERT_TRUE(pq_dba_synth(edge, 64, INT64_C(1)<<20, true));
+    t = ray_parquet_read(edge, NULL);
+    TEST_ASSERT_TRUE(t && !RAY_IS_ERR(t));
+    TEST_ASSERT_EQ_I(ray_table_nrows(t), 64);
+    {
+        ray_t* col = ray_table_get_col_idx(t, 0);
+        TEST_ASSERT_EQ_I(col->type, RAY_STR);
+        const char* pool = col->str_pool ? (const char*)ray_data(col->str_pool) : NULL;
+        const ray_str_t* elems = (const ray_str_t*)ray_data(col);
+        for (int64_t row = 0; row < 64; row++) {
+            const ray_str_t* e = &elems[row];
+            TEST_ASSERT_EQ_I((int64_t)e->len, INT64_C(1)<<20);
+            const char* p = ray_str_t_ptr(e, pool);
+            TEST_ASSERT_TRUE(!memcmp(p, "PPPP", 4));
+            TEST_ASSERT_TRUE(!memcmp(p + e->len - 4, "PPPP", 4));
+        }
+    }
+    ray_release(t);
+    unlink(edge);
+    PASS();
+}
+/* The direct symbol path reuses the previous value's arena copy when the page
+ * repeats the value (prefix = the previous length, no suffix).  One distinct
+ * 1 MiB-scale value repeated across a page stays inside a small memory budget
+ * that the per-value copy would exceed. */
+static test_result_t test_pq_delta_symbol_repeat(void) {
+    char src[160], dir[160], partial[200];
+    snprintf(src, sizeof(src), "/tmp/rayforce-pq-repeat-%d.parquet", (int)getpid());
+    snprintf(dir, sizeof(dir), "/tmp/rayforce-pq-repeat-%d", (int)getpid());
+    snprintf(partial, sizeof(partial), "%s.parquet-partial", dir);
+    TEST_ASSERT_TRUE(pq_dba_synth(src, 512, 65540, true));
+    int64_t sym = ray_sym_intern("SYM",3);
+    ray_t* types = ray_vec_from_raw(RAY_SYM,&sym,1);
+    ray_heap_set_anon_watermark(64 << 20);
+    ray_t* res = ray_parquet_splayed_typed(src, dir, types);
+    ray_heap_set_anon_watermark(0);
+    bool loaded = res && !RAY_IS_ERR(res);
+    if (!loaded && res && RAY_IS_ERR(res))
+        fprintf(stderr, "  repeat import: %s: %s\n", ray_err_code(res), ray_error_msg());
+    if (res && RAY_IS_ERR(res)) ray_error_free(res);
+    TEST_ASSERT_TRUE(loaded);
+    TEST_ASSERT_EQ_I(res->i64, 512);
+    ray_release(res);
+    /* The 512 rows intern to one symbol holding the repeated value. */
+    char domain[220]; snprintf(domain, sizeof(domain), "%s/.sym", dir);
+    ray_t* tbl = ray_read_splayed(dir, domain);
+    TEST_ASSERT_FALSE(RAY_IS_ERR(tbl));
+    TEST_ASSERT_EQ_I(ray_table_nrows(tbl), 512);
+    ray_t* col = ray_table_get_col_idx(tbl, 0);
+    for (int64_t row = 0; row < 512; row += 255) {
+        ray_t* atom = ray_sym_vec_cell(col, row);
+        TEST_ASSERT_NOT_NULL(atom);
+        TEST_ASSERT_EQ_I((int64_t)ray_str_len(atom), 65540);
+        const char* text = ray_str_ptr(atom);
+        TEST_ASSERT_TRUE(!memcmp(text, "PPPP", 4) && !memcmp(text + 65532, "PPPP", 4));
+    }
+    ray_release(tbl);
+    pq_rm_rf(dir); pq_rm_rf(partial);
+    unlink(src);
+    ray_release(types);
+    PASS();
+}
+/* The collection arena is bounded by the memory budget the engine was given
+ * (-m; here the heap watermark): 512 distinct 65,540-byte values are ~32 MiB,
+ * and a 64 MiB budget allows the arena a sixteenth of it, so the import
+ * refuses the expansion instead of committing up to the 4 GiB pool ceiling.
+ * The page's reconstruction (33.5 MiB) stays under the page cap, so this path
+ * is the arena's own bound. Every value is distinct, so a repeated offset
+ * cannot stand in for the copy.  The unconstrained read of a long-prefix page
+ * is dba-prefix-long's. */
+static test_result_t test_pq_delta_arena_bound(void) {
+    char src[160], dir[160], partial[200];
+    snprintf(src, sizeof(src), "/tmp/rayforce-pq-arena-%d.parquet", (int)getpid());
+    snprintf(dir, sizeof(dir), "/tmp/rayforce-pq-arena-%d", (int)getpid());
+    snprintf(partial, sizeof(partial), "%s.parquet-partial", dir);
+    TEST_ASSERT_TRUE(pq_dba_synth(src, 512, 65540, false));
+    int64_t sym = ray_sym_intern("SYM",3);
+    ray_t* types = ray_vec_from_raw(RAY_SYM,&sym,1);
+    ray_heap_set_anon_watermark(64 << 20);
+    ray_t* res = ray_parquet_splayed_typed(src, dir, types);
+    ray_heap_set_anon_watermark(0);
+    bool refused = res && RAY_IS_ERR(res) &&
+                   ray_err_code(res) && !strcmp(ray_err_code(res), "parquet") &&
+                   ray_error_msg() &&
+                   strstr(ray_error_msg(), "delta byte array expansion exceeds the memory budget");
+    if (res) { if (RAY_IS_ERR(res)) ray_error_free(res); else ray_release(res); }
+    /* A failed import stages into <destination>.parquet-partial and
+     * removes it (#1298): nothing is left behind. */
+    bool left = access(partial, F_OK) == 0;
+    pq_rm_rf(dir);
+    pq_rm_rf(partial);
+    unlink(src);
+    ray_release(types);
+    TEST_ASSERT_TRUE(refused);
+    TEST_ASSERT_FALSE(left);
+    PASS();
+}
+/* The arena floor: a budget below 16 bytes divides to 0, which must not read as
+ * "unset" and restore the 4 GiB pool ceiling. The floor is 1 MiB, so a 15-byte
+ * budget still refuses a ~32 MiB expansion and still admits the half-megabyte
+ * one. */
+static test_result_t test_pq_delta_arena_floor(void) {
+    char src[160], small[160], dir[160], partial[200];
+    snprintf(src, sizeof(src), "/tmp/rayforce-pq-floor-%d.parquet", (int)getpid());
+    snprintf(small, sizeof(small), "/tmp/rayforce-pq-floor-small-%d.parquet", (int)getpid());
+    snprintf(dir, sizeof(dir), "/tmp/rayforce-pq-floor-%d", (int)getpid());
+    snprintf(partial, sizeof(partial), "%s.parquet-partial", dir);
+    int64_t sym = ray_sym_intern("SYM",3);
+    ray_t* types = ray_vec_from_raw(RAY_SYM,&sym,1);
+    TEST_ASSERT_TRUE(pq_dba_synth(src, 512, 65540, false));
+    ray_heap_set_anon_watermark(15);
+    ray_t* res = ray_parquet_splayed_typed(src, dir, types);
+    ray_heap_set_anon_watermark(0);
+    bool refused = res && RAY_IS_ERR(res) &&
+                   ray_err_code(res) && !strcmp(ray_err_code(res), "parquet") &&
+                   ray_error_msg() &&
+                   strstr(ray_error_msg(), "delta byte array expansion exceeds the memory budget");
+    if (res) { if (RAY_IS_ERR(res)) ray_error_free(res); else ray_release(res); }
+    bool left = access(partial, F_OK) == 0;   /* nothing left (#1298) */
+    pq_rm_rf(dir);
+    pq_rm_rf(partial);
+    TEST_ASSERT_TRUE(refused);
+    TEST_ASSERT_FALSE(left);
+    TEST_ASSERT_TRUE(pq_dba_synth(small, 8, 65540, false));
+    ray_heap_set_anon_watermark(15);
+    res = ray_parquet_splayed_typed(small, dir, types);
+    ray_heap_set_anon_watermark(0);
+    bool loaded = res && !RAY_IS_ERR(res);
+    if (!loaded && res && RAY_IS_ERR(res))
+        fprintf(stderr, "  floor load: %s: %s\n", ray_err_code(res), ray_error_msg());
+    if (res) { if (RAY_IS_ERR(res)) ray_error_free(res); else ray_release(res); }
+    pq_rm_rf(dir);
+    pq_rm_rf(partial);
+    unlink(src); unlink(small);
+    ray_release(types);
+    TEST_ASSERT_TRUE(loaded);
+    PASS();
+}
+/* A two-column file of ten 1,000-row v1 data pages per chunk: `id` INT64
+ * DELTA_BINARY_PACKED (with a ColumnIndex/OffsetIndex so a range excludes
+ * whole pages) and `name` BYTE_ARRAY DELTA_BYTE_ARRAY on a 700-row page grid.
+ * A range read skips pages without decoding, then decodes intermediate pages,
+ * so both codecs' page state resets across the skipped pages; the off-grid
+ * `name` pages make pq_discard drop a PARTIAL page, advancing DBA history.
+ * Each name page starts a chain and every later value reuses a nonzero
+ * prefix of the previous one, so a decoder that loses the chain across that
+ * partial discard yields wrong text (or a prefix error). */
+
+/* Row i's value in that chain: the previous value's first k bytes plus a
+ * four-digit suffix, with k a function of i.  `page_first` resets the chain
+ * (its value has prefix 0).  Writes through val and returns the new length;
+ * `pre` and `suf` are what the DELTA streams record. */
+static int pq_skip_step(int64_t i, int64_t page_first, char* val, size_t prev_len,
+                        int64_t* pre, int64_t* suf) {
+    int k = i == page_first ? 0 : 6 + (int)(i % 9);
+    if ((size_t)k > prev_len) k = (int)prev_len;
+    char suffix[8];
+    int sl = snprintf(suffix, sizeof(suffix), "%04d", (int)(i % 10000));
+    memcpy(val + k, suffix, (size_t)sl);
+    *pre = k; *suf = sl;
+    return k + sl;
+}
+/* The value a correct reader returns for row `row` of that chain. */
+static bool pq_skip_row_value(int64_t row, char* out, size_t cap, size_t* out_len) {
+    int64_t first = row - row % 700;   /* the fixture's name page grid */
+    char val[32]; size_t len = 0;
+    for (int64_t i = first; i <= row; i++) {
+        int64_t k, sl;
+        len = (size_t)pq_skip_step(i, first, val, len, &k, &sl);
+    }
+    if (len + 1 > cap) return false;
+    memcpy(out, val, len); out[len] = 0; *out_len = len;
+    return true;
+}
+static bool pq_write_skip(const char* path) {
+    enum { PAGES = 10, ROWS = 1000, TOTAL = PAGES*ROWS };
+    int64_t page_off[PAGES], page_sz[PAGES];
+    pq_buf f = {0}; pb_bytes(&f, "PAR1", 4);
+    int64_t id_off = (int64_t)f.n;
+    for (int p = 0; p < PAGES; p++) {
+        int64_t v[ROWS];
+        for (int i = 0; i < ROWS; i++) v[i] = p*ROWS+i;
+        pq_buf body = {0}; pq_dpb_write(&body, v, ROWS);
+        page_off[p] = (int64_t)f.n; pq_page_v1(&f, &body, 5, ROWS);
+        page_sz[p] = (int64_t)f.n - page_off[p];
+        ray_sys_free(body.p);
+    }
+    int64_t id_size = (int64_t)f.n - id_off;
+    int64_t name_off = (int64_t)f.n;
+    /* 700-row pages, deliberately not the id column's 1,000: an interval on
+     * the id grid then discards a PARTIAL byte-array page, so pq_discard
+     * decodes and drops part of a page and the DBA history still advances. */
+    for (int64_t first = 0; first < TOTAL; ) {
+        int64_t n = TOTAL-first < 700 ? TOTAL-first : 700;
+        int64_t pre[700], suf[700];
+        pq_buf body = {0};
+        char val[32]; size_t len = 0;
+        for (int64_t i = 0; i < n; i++) {
+            int64_t k, sl;
+            len = (size_t)pq_skip_step(first+i, first, val, len, &k, &sl);
+            pre[i] = k; suf[i] = sl;
+        }
+        pq_dpb_write(&body, pre, (int)n); pq_dpb_write(&body, suf, (int)n);
+        len = 0;
+        for (int64_t i = 0; i < n; i++) {
+            int64_t k, sl;
+            len = (size_t)pq_skip_step(first+i, first, val, len, &k, &sl);
+            pb_bytes(&body, val+k, (size_t)sl);
+        }
+        pq_page_v1(&f, &body, 7, n);
+        ray_sys_free(body.p);
+        first += n;
+    }
+    int64_t name_size = (int64_t)f.n - name_off;
+    int64_t oi_off = (int64_t)f.n;
+    { pq_buf oi = {0}; int last = 0;
+      pb_field(&oi, &last, 1, PB_LIST); pb_list(&oi, PAGES, PB_STRUCT);
+      for (int p = 0; p < PAGES; p++) {
+          int l = 0; pb_i(&oi, &l, 1, PB_I64, page_off[p]);
+          pb_i(&oi, &l, 2, PB_I32, page_sz[p]);
+          pb_i(&oi, &l, 3, PB_I64, p*ROWS); pb_byte(&oi, 0);
+      }
+      pb_byte(&oi, 0);
+      pb_bytes(&f, oi.p, oi.n); ray_sys_free(oi.p); }
+    int64_t oi_len = (int64_t)f.n - oi_off;
+    int64_t ci_off = (int64_t)f.n;
+    { pq_buf ci = {0}; int last = 0;
+      pb_field(&ci, &last, 1, PB_LIST); pb_list(&ci, PAGES, 1);
+      for (int p = 0; p < PAGES; p++) pb_byte(&ci, 2);   /* compact bool false */
+      pb_field(&ci, &last, 2, PB_LIST); pb_list(&ci, PAGES, PB_BIN);
+      for (int p = 0; p < PAGES; p++) { int64_t mn = p*ROWS; pb_bin(&ci, (const char*)&mn, 8); }
+      pb_field(&ci, &last, 3, PB_LIST); pb_list(&ci, PAGES, PB_BIN);
+      for (int p = 0; p < PAGES; p++) { int64_t mx = p*ROWS+ROWS-1; pb_bin(&ci, (const char*)&mx, 8); }
+      pb_i(&ci, &last, 4, PB_I32, 1);
+      pb_byte(&ci, 0);
+      pb_bytes(&f, ci.p, ci.n); ray_sys_free(ci.p); }
+    int64_t ci_len = (int64_t)f.n - ci_off;
+    int64_t footer = (int64_t)f.n;
+    int last = 0;
+    pb_i(&f, &last, 1, PB_I32, 1);
+    pb_field(&f, &last, 2, PB_LIST); pb_list(&f, 3, PB_STRUCT);
+    { int l = 0; pb_i(&f, &l, 3, PB_I32, 0); pb_field(&f, &l, 4, PB_BIN);
+      pb_bin(&f, "schema", 6); pb_i(&f, &l, 5, PB_I32, 2); pb_byte(&f, 0); }
+    { int l = 0; pb_i(&f, &l, 1, PB_I32, 2); pb_i(&f, &l, 3, PB_I32, 0);
+      pb_field(&f, &l, 4, PB_BIN); pb_bin(&f, "id", 2); pb_byte(&f, 0); }
+    { int l = 0; pb_i(&f, &l, 1, PB_I32, 6); pb_i(&f, &l, 3, PB_I32, 0);
+      pb_field(&f, &l, 4, PB_BIN); pb_bin(&f, "name", 4);
+      pb_i(&f, &l, 6, PB_I32, 0); pb_byte(&f, 0); }
+    pb_i(&f, &last, 3, PB_I64, TOTAL);
+    pb_field(&f, &last, 4, PB_LIST); pb_list(&f, 1, PB_STRUCT);
+    { int l = 0;
+      pb_field(&f, &l, 1, PB_LIST); pb_list(&f, 2, PB_STRUCT);
+      { int lc = 0;
+        pb_i(&f, &lc, 2, PB_I64, id_off);
+        pb_field(&f, &lc, 3, PB_STRUCT);
+        { int lm = 0; pb_i(&f, &lm, 1, PB_I32, 2);
+          pb_field(&f, &lm, 2, PB_LIST); pb_list(&f, 1, PB_I32); pb_zz(&f, 5);
+          pb_field(&f, &lm, 3, PB_LIST); pb_list(&f, 1, PB_BIN); pb_bin(&f, "id", 2);
+          pb_i(&f, &lm, 4, PB_I32, 0); pb_i(&f, &lm, 5, PB_I64, TOTAL);
+          pb_i(&f, &lm, 6, PB_I64, id_size); pb_i(&f, &lm, 7, PB_I64, id_size);
+          pb_i(&f, &lm, 9, PB_I64, id_off); pb_byte(&f, 0); }
+        pb_i(&f, &lc, 4, PB_I64, oi_off); pb_i(&f, &lc, 5, PB_I32, oi_len);
+        pb_i(&f, &lc, 6, PB_I64, ci_off); pb_i(&f, &lc, 7, PB_I32, ci_len);
+        pb_byte(&f, 0); }
+      { int lc = 0;
+        pb_i(&f, &lc, 2, PB_I64, name_off);
+        pb_field(&f, &lc, 3, PB_STRUCT);
+        { int lm = 0; pb_i(&f, &lm, 1, PB_I32, 6);
+          pb_field(&f, &lm, 2, PB_LIST); pb_list(&f, 1, PB_I32); pb_zz(&f, 7);
+          pb_field(&f, &lm, 3, PB_LIST); pb_list(&f, 1, PB_BIN); pb_bin(&f, "name", 4);
+          pb_i(&f, &lm, 4, PB_I32, 0); pb_i(&f, &lm, 5, PB_I64, TOTAL);
+          pb_i(&f, &lm, 6, PB_I64, name_size); pb_i(&f, &lm, 7, PB_I64, name_size);
+          pb_i(&f, &lm, 9, PB_I64, name_off); pb_byte(&f, 0); }
+        pb_byte(&f, 0); }
+      pb_i(&f, &l, 2, PB_I64, id_size+name_size); pb_i(&f, &l, 3, PB_I64, TOTAL); pb_byte(&f, 0); }
+    pb_field(&f, &last, 6, PB_BIN); pb_bin(&f, "rayforce test", 13);
+    pb_byte(&f, 0);
+    uint32_t flen = (uint32_t)(f.n - (size_t)footer);
+    pb_bytes(&f, &flen, 4); pb_bytes(&f, "PAR1", 4);
+    bool ok = !f.bad;
+    FILE* out = ok ? fopen(path, "wb") : NULL;
+    ok = out && fwrite(f.p, 1, f.n, out) == f.n;
+    if (out && fclose(out)) ok = false;
+    ray_sys_free(f.p);
+    return ok;
+}
+static test_result_t test_pq_delta_skip(void) {
+    char path[160];
+    snprintf(path, sizeof(path), "/tmp/rayforce-pq-dskip-%d.parquet", (int)getpid());
+    TEST_ASSERT_TRUE(pq_write_skip(path));
+    int64_t id = ray_sym_intern("id",2);
+    ray_parquet_t* r = NULL;
+    TEST_ASSERT_NULL(ray_parquet_open(path, NULL, 65536, &r));
+    TEST_ASSERT_NULL(ray_parquet_range(r, id, 2500, 3499));
+    int64_t count = 0;
+    for (;;) {
+        ray_t* t = ray_parquet_next(r);
+        if (!t) break;
+        TEST_ASSERT_FALSE(RAY_IS_ERR(t));
+        ray_t* idc = ray_table_get_col_idx(t, 0);
+        ray_t* nmc = ray_table_get_col_idx(t, 1);
+        for (int64_t i = 0; i < ray_table_nrows(t); i++, count++) {
+            TEST_ASSERT_EQ_I(((int64_t*)ray_data(idc))[i], 2500+count);
+            char want[32]; size_t wn = 0;
+            TEST_ASSERT_TRUE(pq_skip_row_value(2500+count, want, sizeof(want), &wn));
+            size_t len = 0; const char* s = ray_str_vec_get(nmc, i, &len);
+            TEST_ASSERT_EQ_I(len, wn);
+            TEST_ASSERT_TRUE(!memcmp(s, want, wn));
+        }
+        ray_release(t);
+    }
+    TEST_ASSERT_EQ_I(count, 1000);
+    TEST_ASSERT_TRUE(ray_parquet_pages_skipped(r) >= 8);
+    TEST_ASSERT_EQ_I(ray_parquet_groups_skipped(r), 0);
+    ray_parquet_close(r);
+    /* A whole-file read proves the per-page DELTA reset after the skips. */
+    r = NULL;
+    TEST_ASSERT_NULL(ray_parquet_open(path, NULL, 777, &r));
+    count = 0;
+    for (;;) {
+        ray_t* t = ray_parquet_next(r);
+        if (!t) break;
+        TEST_ASSERT_FALSE(RAY_IS_ERR(t));
+        ray_t* idc = ray_table_get_col_idx(t, 0);
+        ray_t* nmc = ray_table_get_col_idx(t, 1);
+        for (int64_t i = 0; i < ray_table_nrows(t); i++, count++) {
+            TEST_ASSERT_EQ_I(((int64_t*)ray_data(idc))[i], count);
+            char want[32]; size_t wn = 0;
+            TEST_ASSERT_TRUE(pq_skip_row_value(count, want, sizeof(want), &wn));
+            size_t len = 0; const char* s = ray_str_vec_get(nmc, i, &len);
+            TEST_ASSERT_EQ_I(len, wn);
+            TEST_ASSERT_TRUE(!memcmp(s, want, wn));
+        }
+        ray_release(t);
+    }
+    TEST_ASSERT_EQ_I(count, 10000);
+    ray_parquet_close(r);
+    unlink(path);
+    PASS();
+}
+/* A 2,000-value DELTA_BYTE_ARRAY page whose values share a 40,960-byte
+ * prefix plus a ten-byte suffix: one collected batch reconstructs 81,940,000
+ * bytes from a ~90 KB encoded page (prefix expansion).  A valid page per the
+ * format (2,000 rows, length 40,970); the native SYM scan must not refuse it at
+ * the 64 MiB page bound. */
+static bool pq_write_bigprefix(const char* path, int64_t rows, int64_t P) {
+    pq_buf f = {0}; pb_bytes(&f, "PAR1", 4);
+    int64_t data_off = (int64_t)f.n;
+    pq_buf b = {0};
+    pq_levels_all(&b, rows);
+    int64_t* pre = (int64_t*)ray_sys_alloc((size_t)rows*sizeof(int64_t));
+    int64_t* suf = (int64_t*)ray_sys_alloc((size_t)rows*sizeof(int64_t));
+    char* val = (char*)ray_sys_alloc((size_t)(P+10));
+    bool ok = pre && suf && val;
+    if (ok) {
+        for (int64_t i = 0; i < rows; i++) { pre[i] = i ? P : 0; suf[i] = i ? 10 : P+10; }
+        pq_dpb_write(&b, pre, (int)rows);
+        pq_dpb_write(&b, suf, (int)rows);
+        memset(val, 'P', (size_t)P);
+        for (int64_t i = 0; i < rows; i++) {
+            char tail[24]; snprintf(tail, sizeof(tail), "%010lld", (long long)i);
+            memcpy(val+P, tail, 10);
+            if (i == 0) pb_bytes(&b, val, (size_t)(P+10));
+            else pb_bytes(&b, val+P, 10);
+        }
+        pq_page_v1(&f, &b, 7, rows);
+    }
+    ray_sys_free(val); ray_sys_free(pre); ray_sys_free(suf); ray_sys_free(b.p);
+    if (!ok) { ray_sys_free(f.p); return false; }
+    int64_t size = (int64_t)f.n - data_off;
+    int64_t footer = (int64_t)f.n;
+    int last = 0;
+    pb_i(&f, &last, 1, PB_I32, 1);
+    pb_field(&f, &last, 2, PB_LIST); pb_list(&f, 2, PB_STRUCT);
+    { int l = 0; pb_i(&f, &l, 3, PB_I32, 0); pb_field(&f, &l, 4, PB_BIN);
+      pb_bin(&f, "schema", 6); pb_i(&f, &l, 5, PB_I32, 1); pb_byte(&f, 0); }
+    { int l = 0; pb_i(&f, &l, 1, PB_I32, 6); pb_i(&f, &l, 3, PB_I32, 1);
+      pb_field(&f, &l, 4, PB_BIN); pb_bin(&f, "name", 4);
+      pb_i(&f, &l, 6, PB_I32, 0); pb_byte(&f, 0); }
+    pb_i(&f, &last, 3, PB_I64, rows);
+    pb_field(&f, &last, 4, PB_LIST); pb_list(&f, 1, PB_STRUCT);
+    { int l = 0;
+      pb_field(&f, &l, 1, PB_LIST); pb_list(&f, 1, PB_STRUCT);
+      { int lc = 0;
+        pb_i(&f, &lc, 2, PB_I64, data_off);
+        pb_field(&f, &lc, 3, PB_STRUCT);
+        { int lm = 0; pb_i(&f, &lm, 1, PB_I32, 6);
+          pb_field(&f, &lm, 2, PB_LIST); pb_list(&f, 2, PB_I32); pb_zz(&f, 0); pb_zz(&f, 7);
+          pb_field(&f, &lm, 3, PB_LIST); pb_list(&f, 1, PB_BIN); pb_bin(&f, "name", 4);
+          pb_i(&f, &lm, 4, PB_I32, 0);
+          pb_i(&f, &lm, 5, PB_I64, rows);
+          pb_i(&f, &lm, 6, PB_I64, size);
+          pb_i(&f, &lm, 7, PB_I64, size);
+          pb_i(&f, &lm, 9, PB_I64, data_off); pb_byte(&f, 0); }
+        pb_byte(&f, 0); }
+      pb_i(&f, &l, 2, PB_I64, size); pb_i(&f, &l, 3, PB_I64, rows); pb_byte(&f, 0); }
+    pb_field(&f, &last, 6, PB_BIN); pb_bin(&f, "rayforce test", 13);
+    pb_byte(&f, 0);
+    uint32_t flen = (uint32_t)(f.n - (size_t)footer);
+    pb_bytes(&f, &flen, 4); pb_bytes(&f, "PAR1", 4);
+    ok = !f.bad;
+    FILE* out = ok ? fopen(path, "wb") : NULL;
+    ok = out && fwrite(f.p, 1, f.n, out) == f.n;
+    if (out && fclose(out)) ok = false;
+    ray_sys_free(f.p);
+    return ok;
+}
+/* Every byte of every value, against the writer's own composition: a 'P'
+ * prefix of P bytes plus the ten-digit zero-padded row index.  Comparing a
+ * head and tail window leaves the middle unread; this compares it all. */
+static bool pq_bigprefix_values(ray_t* t, int64_t rows, int64_t P) {
+    ray_t* col = ray_table_get_col_idx(t, 0);
+    char* want = (char*)ray_sys_alloc((size_t)(P+10));
+    if (!want) return false;
+    memset(want, 'P', (size_t)P);
+    int64_t bad = 0;
+    for (int64_t i = 0; i < rows; i++) {
+        size_t len = 0; const char* p = NULL; ray_t* atom = NULL;
+        if (col->type == RAY_SYM) {
+            atom = ray_sym_vec_cell(col, i);
+            if (atom) { p = ray_str_ptr(atom); len = ray_str_len(atom); }
+        } else p = ray_str_vec_get(col, i, &len);
+        char tail[24]; int tn = snprintf(tail, sizeof(tail), "%010lld", (long long)i);
+        memcpy(want+P, tail, (size_t)tn);
+        if (!p || len != (size_t)(P+10) || memcmp(p, want, (size_t)(P+10))) bad++;
+        if (atom) ray_release(atom);
+    }
+    ray_sys_free(want);
+    if (bad) fprintf(stderr, "  delta bigprefix: %lld bad values\n", (long long)bad);
+    return bad == 0;
+}
+static test_result_t test_pq_delta_bigprefix(void) {
+    char path[160];
+    snprintf(path, sizeof(path), "/tmp/rayforce-pq-dbig-%d.parquet", (int)getpid());
+    /* 1,000 rows of 40,970 bytes rebuild to ~39 MiB, inside the page bound. */
+    const int64_t rows = 1000, P = 40960;
+    TEST_ASSERT_TRUE(pq_write_bigprefix(path, rows, P));
+    ray_error_clear();
+    /* The plain batch read fills its pool: the control. */
+    ray_t* plain = ray_parquet_read(path, NULL);
+    TEST_ASSERT_FALSE(RAY_IS_ERR(plain));
+    TEST_ASSERT_EQ_I(ray_table_nrows(plain), rows);
+    TEST_ASSERT_TRUE(pq_bigprefix_values(plain, rows, P));
+    ray_release(plain);
+    /* The failing path: the typed native SYM scan. Its collection arena must
+     * admit the prefix-expanded batch. */
+    int64_t sym = ray_sym_intern("SYM",3);
+    ray_t* types = ray_vec_from_raw(RAY_SYM, &sym, 1);
+    int64_t key = ray_sym_intern("types",5);
+    ray_t* vals = ray_list_new(1);
+    TEST_ASSERT_NOT_NULL(vals);
+    ((ray_t**)ray_data(vals))[0] = types; vals->len = 1;
+    ray_t* opts = ray_dict_new(ray_vec_from_raw(RAY_SYM, &key, 1), vals);
+    TEST_ASSERT_NOT_NULL(opts);
+    ray_t* scan = ray_parquet_read(path, opts);
+    ray_release(opts);
+    TEST_ASSERT_FALSE(RAY_IS_ERR(scan));
+    TEST_ASSERT_EQ_I(ray_table_nrows(scan), rows);
+    TEST_ASSERT_TRUE(pq_bigprefix_values(scan, rows, P));
+    ray_release(scan);
+    unlink(path);
+    PASS();
+}
+/* A two-column file for the import decision: `dba` is DELTA_BYTE_ARRAY
+ * (shared prefix plus a four-digit suffix, values of 18 bytes) and `dict` is
+ * RLE_DICTIONARY over 200 entries.  The DELTA column must go grouped; the
+ * dictionary column's metadata bound holds, so it keeps the direct path and
+ * its dictionary is seeded.  Both columns are optional, one v1 page each. */
+static bool pq_write_mixed(const char* path) {
+    enum { ROWS = 4000, ENTRIES = 200, WIDTH = 8 };
+    pq_buf f = {0}; pb_bytes(&f, "PAR1", 4);
+    int64_t dba_off = (int64_t)f.n;
+    { pq_buf b = {0}; pq_levels_all(&b, ROWS);
+      int64_t pre[ROWS], suf[ROWS];
+      for (int64_t i = 0; i < ROWS; i++) {
+          if (i == 0) { pre[i] = 0; suf[i] = 18; }
+          else { pre[i] = 14; suf[i] = 4; }
+      }
+      pq_dpb_write(&b, pre, ROWS); pq_dpb_write(&b, suf, ROWS);
+      char val[32];
+      for (int64_t i = 0; i < ROWS; i++) {
+          int n = snprintf(val, sizeof(val), "shared-prefix-%04d", (int)(i % 10000));
+          if (i == 0) pb_bytes(&b, val, (size_t)n);
+          else pb_bytes(&b, val+14, 4);
+      }
+      pq_page_v1(&f, &b, 7, ROWS); ray_sys_free(b.p); }
+    int64_t dba_size = (int64_t)f.n - dba_off;
+    int64_t dict_off = (int64_t)f.n;
+    { pq_buf d = {0};
+      for (int i = 0; i < ENTRIES; i++) {
+          char s[16]; snprintf(s, sizeof(s), "dict-%03d", i);
+          pq_plain_str(&d, s);
+      }
+      pq_page_dict(&f, &d, ENTRIES); ray_sys_free(d.p); }
+    int64_t data_off = (int64_t)f.n;
+    { pq_buf b = {0}; pq_levels_all(&b, ROWS); pb_byte(&b, WIDTH);
+      uint8_t* ids = (uint8_t*)ray_sys_alloc(ROWS);
+      bool ok = ids != NULL;
+      for (int64_t i = 0; ok && i < ROWS; i++) ids[i] = (uint8_t)(i % ENTRIES);
+      /* pq_ids_packed packs one run of at most 512 values (its stack array):
+       * successive bit-packed runs are legal in one hybrid stream. */
+      for (int64_t at = 0; ok && at < ROWS; at += 512) {
+          int cnt = ROWS-at < 512 ? (int)(ROWS-at) : 512;
+          pq_ids_packed(&b, ids+at, cnt, WIDTH);
+      }
+      ray_sys_free(ids);
+      pq_page_v1(&f, &b, 8, ROWS); ray_sys_free(b.p);
+      if (!ok) { ray_sys_free(f.p); return false; } }
+    int64_t data_size = (int64_t)f.n - data_off;
+    int64_t dict_size = data_off - dict_off;
+    int64_t chunk_size = data_size + dict_size;
+    int64_t footer = (int64_t)f.n;
+    int last = 0;
+    pb_i(&f, &last, 1, PB_I32, 1);
+    pb_field(&f, &last, 2, PB_LIST); pb_list(&f, 3, PB_STRUCT);
+    { int l = 0; pb_i(&f, &l, 3, PB_I32, 0); pb_field(&f, &l, 4, PB_BIN);
+      pb_bin(&f, "schema", 6); pb_i(&f, &l, 5, PB_I32, 2); pb_byte(&f, 0); }
+    { int l = 0; pb_i(&f, &l, 1, PB_I32, 6); pb_i(&f, &l, 3, PB_I32, 1);
+      pb_field(&f, &l, 4, PB_BIN); pb_bin(&f, "dba", 3);
+      pb_i(&f, &l, 6, PB_I32, 0); pb_byte(&f, 0); }
+    { int l = 0; pb_i(&f, &l, 1, PB_I32, 6); pb_i(&f, &l, 3, PB_I32, 1);
+      pb_field(&f, &l, 4, PB_BIN); pb_bin(&f, "dict", 4);
+      pb_i(&f, &l, 6, PB_I32, 0); pb_byte(&f, 0); }
+    pb_i(&f, &last, 3, PB_I64, ROWS);
+    pb_field(&f, &last, 4, PB_LIST); pb_list(&f, 1, PB_STRUCT);
+    { int l = 0;
+      pb_field(&f, &l, 1, PB_LIST); pb_list(&f, 2, PB_STRUCT);
+      { int lc = 0; pb_i(&f, &lc, 2, PB_I64, dba_off); pb_field(&f, &lc, 3, PB_STRUCT);
+        { int lm = 0; pb_i(&f, &lm, 1, PB_I32, 6);
+          pb_field(&f, &lm, 2, PB_LIST); pb_list(&f, 2, PB_I32); pb_zz(&f, 0); pb_zz(&f, 7);
+          pb_field(&f, &lm, 3, PB_LIST); pb_list(&f, 1, PB_BIN); pb_bin(&f, "dba", 3);
+          pb_i(&f, &lm, 4, PB_I32, 0); pb_i(&f, &lm, 5, PB_I64, ROWS);
+          pb_i(&f, &lm, 6, PB_I64, dba_size); pb_i(&f, &lm, 7, PB_I64, dba_size);
+          pb_i(&f, &lm, 9, PB_I64, dba_off);
+          /* encoding_stats: a DATA_PAGE carrying DELTA_BYTE_ARRAY values */
+          pb_field(&f, &lm, 13, PB_LIST); pb_list(&f, 1, PB_STRUCT);
+          { int le = 0; pb_i(&f, &le, 1, PB_I32, 0); pb_i(&f, &le, 2, PB_I32, 7);
+            pb_i(&f, &le, 3, PB_I32, 1); pb_byte(&f, 0); }
+          pb_byte(&f, 0); }
+        pb_byte(&f, 0); }
+      { int lc = 0; pb_i(&f, &lc, 2, PB_I64, dict_off); pb_field(&f, &lc, 3, PB_STRUCT);
+        { int lm = 0; pb_i(&f, &lm, 1, PB_I32, 6);
+          pb_field(&f, &lm, 2, PB_LIST); pb_list(&f, 3, PB_I32); pb_zz(&f, 0); pb_zz(&f, 3); pb_zz(&f, 8);
+          pb_field(&f, &lm, 3, PB_LIST); pb_list(&f, 1, PB_BIN); pb_bin(&f, "dict", 4);
+          pb_i(&f, &lm, 4, PB_I32, 0); pb_i(&f, &lm, 5, PB_I64, ROWS);
+          pb_i(&f, &lm, 6, PB_I64, chunk_size); pb_i(&f, &lm, 7, PB_I64, chunk_size);
+          pb_i(&f, &lm, 9, PB_I64, data_off); pb_i(&f, &lm, 11, PB_I64, dict_off);
+          /* encoding_stats: the dictionary page and a dictionary-encoded
+           * data page say no data page holds values itself */
+          pb_field(&f, &lm, 13, PB_LIST); pb_list(&f, 2, PB_STRUCT);
+          { int le = 0; pb_i(&f, &le, 1, PB_I32, 2); pb_i(&f, &le, 2, PB_I32, 0);
+            pb_i(&f, &le, 3, PB_I32, 1); pb_byte(&f, 0); }
+          { int le = 0; pb_i(&f, &le, 1, PB_I32, 0); pb_i(&f, &le, 2, PB_I32, 8);
+            pb_i(&f, &le, 3, PB_I32, 1); pb_byte(&f, 0); }
+          pb_byte(&f, 0); }
+        pb_byte(&f, 0); }
+      pb_i(&f, &l, 2, PB_I64, chunk_size + dba_size);
+      pb_i(&f, &l, 3, PB_I64, ROWS); pb_byte(&f, 0); }
+    pb_field(&f, &last, 6, PB_BIN); pb_bin(&f, "rayforce test", 13);
+    pb_byte(&f, 0);
+    uint32_t flen = (uint32_t)(f.n - (size_t)footer);
+    pb_bytes(&f, &flen, 4); pb_bytes(&f, "PAR1", 4);
+    bool ok = !f.bad;
+    FILE* out = ok ? fopen(path, "wb") : NULL;
+    ok = out && fwrite(f.p, 1, f.n, out) == f.n;
+    if (out && fclose(out)) ok = false;
+    ray_sys_free(f.p);
+    return ok;
+}
+static bool pq_mixed_cell(ray_t* col, int64_t row, const char* want, int wn) {
+    size_t len = 0; const char* p = NULL; ray_t* atom = NULL;
+    if (col->type == RAY_SYM) {
+        atom = ray_sym_vec_cell(col, row);
+        if (atom) { p = ray_str_ptr(atom); len = ray_str_len(atom); }
+    } else p = ray_str_vec_get(col, row, &len);
+    bool ok = p && len == (size_t)wn && !memcmp(p, want, (size_t)wn);
+    if (atom) ray_release(atom);
+    return ok;
+}
+static test_result_t test_pq_delta_symbol_mixed(void) {
+    char path[160], dir[200], domain[220];
+    snprintf(path, sizeof(path), "/tmp/rayforce-pq-dmix-%d.parquet", (int)getpid());
+    snprintf(dir, sizeof(dir), "/tmp/rayforce-pq-dmix-%d", (int)getpid());
+    snprintf(domain, sizeof(domain), "%s/.sym", dir);
+    TEST_ASSERT_TRUE(pq_write_mixed(path));
+    int64_t sym = ray_sym_intern("SYM",3);
+    int64_t types2[2] = {sym, sym};
+    ray_t* types = ray_vec_from_raw(RAY_SYM, types2, 2);
+    pq_set_symmode(NULL);
+    ray_t* res = ray_parquet_splayed_typed(path, dir, types);
+    pq_set_symmode(NULL);
+    if (res && RAY_IS_ERR(res))
+        fprintf(stderr, "  delta mixed import: %s / %s\n",
+                ray_err_code(res) ? ray_err_code(res) : "(no code)",
+                ray_error_msg() ? ray_error_msg() : "(no message)");
+    TEST_ASSERT_FALSE(RAY_IS_ERR(res));
+    TEST_ASSERT_EQ_I(res->i64, 4000);
+    ray_release(res);
+#if defined(DEBUG)
+    /* Per-column decision: the DELTA column grouped, the dictionary column
+     * direct (seeded), which the pre-fix whole-import grouping could not do. */
+    int64_t m = -1, e = -1, g = -1;
+    ray_parquet_test_import_seam(0, &m, &e, &g);
+    TEST_ASSERT_EQ_I(g, 1);
+    TEST_ASSERT_EQ_I(m, 2);
+    TEST_ASSERT_EQ_I(e, 7);
+    ray_parquet_test_import_seam(1, &m, &e, &g);
+    TEST_ASSERT_EQ_I(g, 0);
+    TEST_ASSERT_EQ_I(m, 1);
+    TEST_ASSERT_EQ_I(e, -1);
+#endif
+    ray_t* tbl = ray_read_splayed(dir, domain);
+    TEST_ASSERT_FALSE(RAY_IS_ERR(tbl));
+    TEST_ASSERT_EQ_I(ray_table_nrows(tbl), 4000);
+    ray_t* a = ray_table_get_col_idx(tbl, 0);
+    ray_t* b = ray_table_get_col_idx(tbl, 1);
+    for (int64_t i = 0; i < 4000; i++) {
+        char want[32];
+        int wn = snprintf(want, sizeof(want), "shared-prefix-%04d", (int)(i % 10000));
+        TEST_ASSERT_TRUE(pq_mixed_cell(a, i, want, wn));
+        wn = snprintf(want, sizeof(want), "dict-%03d", (int)(i % 200));
+        TEST_ASSERT_TRUE(pq_mixed_cell(b, i, want, wn));
+    }
+    ray_release(tbl);
+    const char* names[] = {"dba","dict"};
+    pq_remove_native(dir, names, 2);
+    unlink(path);
+    PASS();
+}
+/* A one-column file of `groups` row groups, each one optional v1
+ * DELTA_BYTE_ARRAY page of `rows` values with no shared prefix; group g's
+ * values ("g<g>-<i>", i read in a stride) are its own, so the symbol domain's
+ * order is the order the groups' strings are interned in. */
+static bool pq_write_dba_groups(const char* path, int groups, int64_t rows) {
+    pq_buf f = {0}; pb_bytes(&f, "PAR1", 4);
+    int64_t off[8], size[8];
+    if (groups < 1 || groups > 8) return false;
+    int64_t* pre = (int64_t*)ray_sys_alloc((size_t)rows*sizeof(int64_t));
+    int64_t* suf = (int64_t*)ray_sys_alloc((size_t)rows*sizeof(int64_t));
+    bool ok = pre && suf;
+    for (int g = 0; ok && g < groups; g++) {
+        off[g] = (int64_t)f.n;
+        pq_buf b = {0};
+        pq_levels_all(&b, rows);
+        char val[32];
+        for (int64_t i = 0; i < rows; i++) {
+            pre[i] = 0;
+            suf[i] = snprintf(val, sizeof(val), "g%d-%05lld", g, (long long)((i*7919) % rows));
+        }
+        pq_dpb_write(&b, pre, (int)rows);
+        pq_dpb_write(&b, suf, (int)rows);
+        for (int64_t i = 0; i < rows; i++) {
+            int n = snprintf(val, sizeof(val), "g%d-%05lld", g, (long long)((i*7919) % rows));
+            pb_bytes(&b, val, (size_t)n);
+        }
+        pq_page_v1(&f, &b, 7, rows);
+        ray_sys_free(b.p);
+        size[g] = (int64_t)f.n - off[g];
+    }
+    ray_sys_free(pre); ray_sys_free(suf);
+    if (!ok) { ray_sys_free(f.p); return false; }
+    int64_t footer = (int64_t)f.n;
+    int last = 0;
+    pb_i(&f, &last, 1, PB_I32, 1);
+    pb_field(&f, &last, 2, PB_LIST); pb_list(&f, 2, PB_STRUCT);
+    { int l = 0; pb_i(&f, &l, 3, PB_I32, 0); pb_field(&f, &l, 4, PB_BIN);
+      pb_bin(&f, "schema", 6); pb_i(&f, &l, 5, PB_I32, 1); pb_byte(&f, 0); }
+    { int l = 0; pb_i(&f, &l, 1, PB_I32, 6); pb_i(&f, &l, 3, PB_I32, 1);
+      pb_field(&f, &l, 4, PB_BIN); pb_bin(&f, "s", 1);
+      pb_i(&f, &l, 6, PB_I32, 0); pb_byte(&f, 0); }
+    pb_i(&f, &last, 3, PB_I64, rows*groups);
+    pb_field(&f, &last, 4, PB_LIST); pb_list(&f, groups, PB_STRUCT);
+    for (int g = 0; g < groups; g++) {
+      int l = 0;
+      pb_field(&f, &l, 1, PB_LIST); pb_list(&f, 1, PB_STRUCT);
+      { int lc = 0;
+        pb_i(&f, &lc, 2, PB_I64, off[g]);
+        pb_field(&f, &lc, 3, PB_STRUCT);
+        { int lm = 0; pb_i(&f, &lm, 1, PB_I32, 6);
+          pb_field(&f, &lm, 2, PB_LIST); pb_list(&f, 2, PB_I32); pb_zz(&f, 0); pb_zz(&f, 7);
+          pb_field(&f, &lm, 3, PB_LIST); pb_list(&f, 1, PB_BIN); pb_bin(&f, "s", 1);
+          pb_i(&f, &lm, 4, PB_I32, 0);
+          pb_i(&f, &lm, 5, PB_I64, rows);
+          pb_i(&f, &lm, 6, PB_I64, size[g]);
+          pb_i(&f, &lm, 7, PB_I64, size[g]);
+          pb_i(&f, &lm, 9, PB_I64, off[g]); pb_byte(&f, 0); }
+        pb_byte(&f, 0); }
+      pb_i(&f, &l, 2, PB_I64, size[g]); pb_i(&f, &l, 3, PB_I64, rows); pb_byte(&f, 0);
+    }
+    pb_field(&f, &last, 6, PB_BIN); pb_bin(&f, "rayforce test", 13);
+    pb_byte(&f, 0);
+    uint32_t flen = (uint32_t)(f.n - (size_t)footer);
+    pb_bytes(&f, &flen, 4); pb_bytes(&f, "PAR1", 4);
+    ok = !f.bad;
+    FILE* out = ok ? fopen(path, "wb") : NULL;
+    ok = out && fwrite(f.p, 1, f.n, out) == f.n;
+    if (out && fclose(out)) ok = false;
+    ray_sys_free(f.p);
+    return ok;
+}
+/* pq_same_tree but for the symbol index files (.ix, .ixh), which record
+ * their file's identity and so differ between two imports alike. */
+static bool pq_same_tree_noix(const char* a, const char* b) {
+    DIR* da = opendir(a);
+    if (!da) return !opendir(b) ? pq_same_file(a,b) : false;
+    bool ok = true; int na = 0, nb = 0;
+    struct dirent* e;
+    while (ok && (e = readdir(da))) {
+        if (!strcmp(e->d_name,".") || !strcmp(e->d_name,"..")) continue;
+        size_t l = strlen(e->d_name);
+        if ((l > 3 && !strcmp(e->d_name+l-3,".ix")) || (l > 4 && !strcmp(e->d_name+l-4,".ixh"))) continue;
+        char x[1400], y[1400];
+        snprintf(x,sizeof(x),"%s/%s",a,e->d_name); snprintf(y,sizeof(y),"%s/%s",b,e->d_name);
+        ok = pq_same_tree_noix(x,y); na++;
+    }
+    closedir(da);
+    DIR* db = opendir(b);
+    if (!db) return false;
+    while ((e = readdir(db))) {
+        if (!strcmp(e->d_name,".") || !strcmp(e->d_name,"..")) continue;
+        size_t l = strlen(e->d_name);
+        if ((l > 3 && !strcmp(e->d_name+l-3,".ix")) || (l > 4 && !strcmp(e->d_name+l-4,".ixh"))) continue;
+        nb++;
+    }
+    closedir(db);
+    return ok && na == nb;
+}
+/* The reproducible import's seeding (pq_seed_read_values) decodes a
+ * DELTA_BYTE_ARRAY symbol chunk with a column of its own: that column takes
+ * the arena's ceiling (pq_cursor_budget) and frees the DELTA buffers.  It did
+ * neither, so every DBA chunk was refused and left to the tasks: the symbol
+ * file depended on the worker count, and each import kept a buffer. */
+static test_result_t test_pq_delta_reproducible_seed(void) {
+    char path[160], a[160], b[160], msg[512];
+    snprintf(path,sizeof(path),"/tmp/rayforce-pq-dbaseed-%d.parquet",(int)getpid());
+    snprintf(a,sizeof(a),"/tmp/rayforce-pq-dbaseed-%d",(int)getpid());
+    snprintf(b,sizeof(b),"/tmp/rayforce-pq-dbaseed-%d-one",(int)getpid());
+    TEST_ASSERT_TRUE(pq_write_dba_groups(path,6,20000));
+    int64_t sym = ray_sym_intern("SYM",3);
+    ray_t* types = ray_vec_from_raw(RAY_SYM,&sym,1);
+    /* the same files at 1 and at 4 workers, partitioned a group a partition
+     * and splayed */
+    bool same = true;
+    for (int kind = 0; same && kind < 3; kind += 2) {
+        pq_rm_rf(b);
+        ray_t* r = pq_pool(1) == RAY_OK ? pq_sym_order_import(kind,path,a,types,true,msg,sizeof(msg)) : NULL;
+        same = r && !RAY_IS_ERR(r) && r->i64 == 120000 && rename(a,b) == 0;
+        if (!same) fprintf(stderr,"  import %d at 1 worker: %s\n",kind,msg);
+        if (r) { if (RAY_IS_ERR(r)) ray_error_free(r); else ray_release(r); }
+        for (int k = 0; same && k < 5; k++) {
+            same = pq_pool(4) == RAY_OK;
+            r = same ? pq_sym_order_import(kind,path,a,types,true,msg,sizeof(msg)) : NULL;
+            same = r && !RAY_IS_ERR(r) && r->i64 == 120000 && pq_same_tree_noix(a,b);
+            if (!same) fprintf(stderr,"  import %d differs at 4 workers, run %d%s%s\n",kind,k,*msg ? ": " : "",msg);
+            if (r) { if (RAY_IS_ERR(r)) ray_error_free(r); else ray_release(r); }
+            pq_rm_rf(a);
+        }
+    }
+    pq_rm_rf(a); pq_rm_rf(b);
+    TEST_ASSERT_TRUE(same);
+    /* and two reproducible imports of a DBA fixture keep no memory */
+    TEST_ASSERT_EQ_I(pq_pool(4), RAY_OK);
+    ray_heap_gc();
+    bool traced = ray_mem_trace_begin();
+    for (int k = 0; k < 2; k++) {
+        ray_t* r = pq_sym_order_import(0,"test/data/parquet/delta/dba-v1.parquet",a,types,true,msg,sizeof(msg));
+        TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r));
+        ray_release(r);
+        pq_rm_rf(a);
+    }
+    ray_heap_gc();
+    ray_mem_trace_t tr = {0};
+    if (traced) ray_mem_trace_end(&tr);
+    if (tr.net_bytes != 0) fprintf(stderr,"  two reproducible DBA imports kept %lld bytes\n",(long long)tr.net_bytes);
+    TEST_ASSERT_EQ_I(tr.net_bytes,0);
+    ray_release(types); unlink(path);
+    ray_pool_destroy();
+    PASS();
+}
 const test_entry_t parquet_entries[] = {
+    {"parquet/delta_binary_packed",test_pq_delta_binary_packed,pq_setup,pq_teardown},
+    {"parquet/delta_dpb_width",test_pq_delta_dpb_width,pq_setup,pq_teardown},
+    {"parquet/delta_strings",test_pq_delta_strings,pq_setup,pq_teardown},
+    {"parquet/delta_transitions",test_pq_delta_transitions,pq_setup,pq_teardown},
+    {"parquet/delta_symbol_import",test_pq_delta_symbol_import,pq_setup,pq_teardown},
+    {"parquet/delta_skip",test_pq_delta_skip,pq_setup,pq_teardown},
+    {"parquet/delta_bigprefix",test_pq_delta_bigprefix,pq_setup,pq_teardown},
+    {"parquet/delta_symbol_mixed",test_pq_delta_symbol_mixed,pq_setup,pq_teardown},
+    {"parquet/delta_errors",test_pq_delta_errors,pq_setup,pq_teardown},
+    {"parquet/delta_arena_bound",test_pq_delta_arena_bound,pq_setup,pq_teardown},
+    {"parquet/delta_arena_floor",test_pq_delta_arena_floor,pq_setup,pq_teardown},
+    {"parquet/delta_dba_page_cap",test_pq_delta_dba_page_cap,pq_setup,pq_teardown},
+    {"parquet/delta_symbol_repeat",test_pq_delta_symbol_repeat,pq_setup,pq_teardown},
+    {"parquet/delta_i32_wide",test_pq_delta_i32_wide,pq_setup,pq_teardown},
+    {"parquet/delta_decimal",test_pq_delta_decimal,pq_setup,pq_teardown},
+    {"parquet/delta_refusal",test_pq_delta_refusal,pq_setup,pq_teardown},
     {"parquet/sk4_grouped_message",test_pq_sk4_grouped_message,pq_setup,pq_teardown},
     {"parquet/worker_messages",test_pq_worker_messages,pq_lang_setup,pq_lang_teardown},
     {"parquet/sk4_unsure_small_text",test_pq_sk4_unsure_small_text,pq_setup,pq_teardown},
@@ -5597,6 +8655,10 @@ const test_entry_t parquet_entries[] = {
     {"parquet/decimal-rounding",test_pq_decimal_rounding,pq_setup,pq_teardown},
     {"parquet/unsupported-columns",test_pq_unsupported_columns,pq_setup,pq_teardown},
     {"parquet/parted_files",test_pq_parted_files,pq_setup,pq_teardown},
+    {"parquet/group_slices",test_pq_group_slices,pq_setup,pq_teardown},
+    {"parquet/group_slices_order",test_pq_group_slices_order,pq_setup,pq_teardown},
+    {"parquet/sym_order",test_pq_sym_order,pq_setup,pq_teardown},
+    {"parquet/sym_order_plain",test_pq_sym_order_plain,pq_setup,pq_teardown},
     {"parquet/parted_many_files",test_pq_parted_many_files,pq_setup,pq_teardown},
     {"parquet/parted_pack_error",test_pq_parted_pack_error,pq_setup,pq_teardown},
     {"parquet/lz4_multichunk",test_pq_lz4_multichunk,pq_setup,pq_teardown},
@@ -5614,6 +8676,10 @@ const test_entry_t parquet_entries[] = {
     {"parquet/read_metadata",test_pq_read_meta,pq_setup,pq_teardown},
     {"parquet/corrupt",test_pq_corrupt,pq_setup,pq_teardown},
     {"parquet/native",test_pq_native,pq_setup,pq_teardown},
+#if defined(DEBUG)
+    {"parquet/parted_alloc_fail",test_pq_parted_alloc_fail,pq_setup,pq_teardown},
+    {"parquet/select_source_alloc_fail",test_pq_select_source_alloc_fail,pq_lang_setup,pq_lang_teardown},
+#endif
     {"parquet/indexes",test_pq_indexes,pq_setup,pq_teardown},
     {"parquet/bloom",test_pq_bloom,pq_setup,pq_teardown},
     {"parquet/native_edges",test_pq_native_edges,pq_setup,pq_teardown},
@@ -5640,6 +8706,8 @@ const test_entry_t parquet_entries[] = {
     {"parquet/symgrp_mixed_columns",test_pq_symgrp_mixed_columns,pq_setup,pq_teardown},
     {"parquet/sym_vocab_bound",test_pq_sym_vocab_bound,pq_setup,pq_teardown},
     {"parquet/sym_grouped_empty",test_pq_sym_grouped_empty,pq_setup,pq_teardown},
+    {"parquet/hybrid_end_import",test_pq_hybrid_end_import,pq_setup,pq_teardown},
+    {"parquet/failed_import_leaves_nothing",test_pq_failed_import_leaves_nothing,pq_setup,pq_teardown},
     {"parquet/sym_direct_caps",test_pq_sym_direct_caps,pq_setup,pq_teardown},
     {"parquet/sym_seeded_chunked",test_pq_sym_seeded_chunked,pq_setup,pq_teardown},
     {"parquet/writebehind_failed",test_pq_writebehind_failed,pq_setup,pq_teardown},
@@ -5650,5 +8718,6 @@ const test_entry_t parquet_entries[] = {
     {"parquet/parted_no_segment_hash",test_pq_parted_no_segment_hash,pq_setup,pq_teardown},
     {"parquet/parallel",test_pq_parallel,pq_setup,pq_teardown},
     {"parquet/range",test_pq_range,pq_setup,pq_teardown},
+    {"parquet/delta_reproducible_seed",test_pq_delta_reproducible_seed,pq_setup,pq_teardown},
     {NULL,NULL,NULL,NULL}
 };

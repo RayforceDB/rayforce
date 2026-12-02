@@ -53,6 +53,7 @@ uint64_t ray_vm_willneed_bytes(void) {
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <errno.h>        /* the failing call's errno, kept by ray_vm_map_file (#1886) */
 #include <stdatomic.h>    /* the lazily read page size and read-ahead step */
 #if defined(RAY_OS_MACOS)
 #include <sys/sysctl.h>   /* sysctlbyname — hw.physicalcpu */
@@ -104,9 +105,13 @@ void* ray_vm_map_file_id(const char* path, size_t* out_size, ray_file_id_t* id) 
     int fd = open(path, O_RDONLY);
     if (fd < 0) return NULL;
 
+    /* A failure leaves errno as the failing call set it (close keeps it),
+     * and an empty file leaves it 0, so a caller can name the reason (#1886). */
     struct stat st;
     if (fstat(fd, &st) != 0) {
+        int e = errno;
         close(fd);
+        errno = e;
         return NULL;
     }
     if (id) {
@@ -125,14 +130,16 @@ void* ray_vm_map_file_id(const char* path, size_t* out_size, ray_file_id_t* id) 
     if (st.st_size <= 0) {
         close(fd);
         if (out_size) *out_size = 0;
+        errno = 0;
         return NULL;
     }
 
     size_t len = (size_t)st.st_size;
     void* p = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0);
+    int map_errno = errno;
     close(fd);
 
-    if (p == MAP_FAILED) return NULL;
+    if (p == MAP_FAILED) { errno = map_errno; return NULL; }
 
     ray_sys_track_file_add((int64_t)len);   /* file-backed mapping */
     if (out_size) *out_size = len;
@@ -536,47 +543,30 @@ void ray_vm_release(void* ptr, size_t size) {
 }
 
 /* The range of free block blk whose pages may go: [*s, *e), empty if none. */
-static void vm_block_range(void* blk, size_t bsize, bool hugepage,
+static void vm_block_range(void* blk, size_t bsize,
                            uintptr_t* s_out, uintptr_t* e_out) {
-    if (!hugepage) {
-        /* Release only whole pages strictly INSIDE the block, keeping its
-         * first page resident: the buddy free-list links (fl_prev/fl_next
-         * at offset 0-15) live there and the block stays linked on the
-         * freelist after this call.
-         *
-         * The page size is not always 4096 — macOS arm64 and some aarch64
-         * Linux kernels use 16K (or 64K) pages.  Worse, Darwin's madvise
-         * rounds an unaligned range OUTWARD (trunc_page(addr),
-         * round_page(addr+len)), so the old `blk + 4096` start was rounded
-         * back to `blk` on 16K pages and MADV_FREE hit the header page of
-         * a linked freelist block; once the kernel reclaimed it, fl_next
-         * read back as zero and the next GC freelist walk crashed on a
-         * NULL link (issue #240).  Rounding inward to page-aligned bounds
-         * makes the kernel's own rounding a no-op on every platform. */
-        size_t pg = vm_page_size();
-        *s_out = ((uintptr_t)blk + 32 + (pg - 1)) & ~(uintptr_t)(pg - 1);
-        *e_out = ((uintptr_t)blk + bsize) & ~(uintptr_t)(pg - 1);
-        return;
-    }
-    /* THP pool: release only the whole 2MB-aligned interior so a partial
-     * MADV_DONTNEED does not shatter the transparent huge page.
+    /* Release only whole pages strictly INSIDE the block, keeping its
+     * first page resident: the buddy free-list links (fl_prev/fl_next
+     * at offset 0-15) live there and the block stays linked on the
+     * freelist after this call.
      *
-     * Crucially, never discard the block's FIRST page: the free-list links
-     * (fl_prev/fl_next at offset 0-15) live there and the block stays linked
-     * after release, so dropping that page zeroes the links and corrupts the
-     * free-list for every later traversal (alloc, GC).  When blk is itself
-     * 2MB-aligned the rounded-up start equals blk and would MADV_DONTNEED the
-     * header; advance past the first 2MB region so the header survives — we
-     * still release only whole 2MB regions, so no THP shatter. */
-    uintptr_t s = ((uintptr_t)blk + (2u << 20) - 1) & ~((uintptr_t)(2u << 20) - 1);
-    if (s == (uintptr_t)blk) s += (2u << 20);
-    *s_out = s;
-    *e_out = ((uintptr_t)blk + bsize) & ~((uintptr_t)(2u << 20) - 1);
+     * The page size is not always 4096 — macOS arm64 and some aarch64
+     * Linux kernels use 16K (or 64K) pages.  Worse, Darwin's madvise
+     * rounds an unaligned range OUTWARD (trunc_page(addr),
+     * round_page(addr+len)), so the old `blk + 4096` start was rounded
+     * back to `blk` on 16K pages and MADV_FREE hit the header page of
+     * a linked freelist block; once the kernel reclaimed it, fl_next
+     * read back as zero and the next GC freelist walk crashed on a
+     * NULL link (issue #240).  Rounding inward to page-aligned bounds
+     * makes the kernel's own rounding a no-op on every platform. */
+    size_t pg = vm_page_size();
+    *s_out = ((uintptr_t)blk + 32 + (pg - 1)) & ~(uintptr_t)(pg - 1);
+    *e_out = ((uintptr_t)blk + bsize) & ~(uintptr_t)(pg - 1);
 }
 
-void ray_vm_release_block(void* blk, size_t bsize, bool hugepage) {
+void ray_vm_release_block(void* blk, size_t bsize) {
     uintptr_t s, e;
-    vm_block_range(blk, bsize, hugepage, &s, &e);
+    vm_block_range(blk, bsize, &s, &e);
     if (e > s) ray_vm_release((void*)s, e - s);
 }
 
@@ -606,15 +596,15 @@ int ray_vm_release_locked(void* ptr, size_t size) {
 #endif
 }
 
-int ray_vm_release_block_locked(void* blk, size_t bsize, bool hugepage) {
+int ray_vm_release_block_locked(void* blk, size_t bsize) {
     uintptr_t s, e;
-    vm_block_range(blk, bsize, hugepage, &s, &e);
+    vm_block_range(blk, bsize, &s, &e);
     return e > s ? ray_vm_release_locked((void*)s, e - s) : 0;
 }
 
-int ray_vm_release_block_any(void* blk, size_t bsize, bool hugepage) {
+int ray_vm_release_block_any(void* blk, size_t bsize) {
     uintptr_t s, e;
-    vm_block_range(blk, bsize, hugepage, &s, &e);
+    vm_block_range(blk, bsize, &s, &e);
     if (e <= s) return 0;
 #if defined(RAY_OS_LINUX)
     if (madvise((void*)s, e - s, MADV_DONTNEED) == 0) return 0;
@@ -657,6 +647,54 @@ bool ray_vm_hugepage(void* ptr, size_t size) {
     return madvise(ptr, size, MADV_HUGEPAGE) == 0;
 #else
     (void)ptr; (void)size; return false;
+#endif
+}
+
+#if defined(RAY_OS_LINUX)
+/* A transparent huge-page mode file: 1 "[always]" or "[madvise]", 0
+ * "[never]", 2 "[inherit]" (the global mode decides), -1 no file or none
+ * of these. */
+static int vm_thp_mode(const char* path) {
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return -1;
+    char buf[128];
+    ssize_t n = read(fd, buf, sizeof(buf) - 1);
+    close(fd);
+    if (n <= 0) return -1;
+    buf[n] = '\0';
+    if (strstr(buf, "[always]") || strstr(buf, "[madvise]")) return 1;
+    if (strstr(buf, "[never]")) return 0;
+    if (strstr(buf, "[inherit]")) return 2;
+    return -1;
+}
+#endif
+
+/* Linux, read once: the PMD size's own mode,
+ * /sys/kernel/mm/transparent_hugepage/hugepages-<size>kB/enabled (Linux 6.8
+ * and up), unless it is "inherit"; else the global mode, .../enabled.
+ * "[always]" or "[madvise]" grants the pages ray_vm_hugepage advises,
+ * "[never]" or a kernel without the files does not (madvise still returns
+ * 0 under "never"). */
+bool ray_vm_thp_enabled(void) {
+#if defined(RAY_OS_LINUX)
+    static _Atomic(int) mode = -1;   /* -1 unread, 0 off, 1 on */
+    int m = atomic_load_explicit(&mode, memory_order_relaxed);
+    if (m < 0) {
+        int own = -1;
+        size_t pmd = ray_vm_pmd_size();
+        if (pmd) {
+            char path[128];
+            snprintf(path, sizeof(path),
+                     "/sys/kernel/mm/transparent_hugepage/hugepages-%zukB/enabled", pmd >> 10);
+            own = vm_thp_mode(path);
+        }
+        if (own == 0 || own == 1) m = own;
+        else m = vm_thp_mode("/sys/kernel/mm/transparent_hugepage/enabled") == 1 ? 1 : 0;
+        atomic_store_explicit(&mode, m, memory_order_relaxed);
+    }
+    return m == 1;
+#else
+    return false;
 #endif
 }
 
@@ -1521,8 +1559,7 @@ void ray_vm_release(void* ptr, size_t size) {
     DiscardVirtualMemory(ptr, size);
 }
 
-void ray_vm_release_block(void* blk, size_t bsize, bool hugepage) {
-    (void)hugepage;
+void ray_vm_release_block(void* blk, size_t bsize) {
     if (bsize > 4096) ray_vm_release((char*)blk + 4096, bsize - 4096);
 }
 
@@ -1549,15 +1586,16 @@ void* ray_vm_alloc_aligned(size_t size, size_t alignment) {
 }
 
 bool ray_vm_hugepage(void* ptr, size_t size) { (void)ptr; (void)size; return false; }
+bool ray_vm_thp_enabled(void) { return false; }
 bool ray_vm_lock(void* ptr, size_t size) { (void)ptr; (void)size; return false; }
 void ray_vm_unlock(void* ptr, size_t size) { (void)ptr; (void)size; }
 int ray_vm_release_locked(void* ptr, size_t size) { ray_vm_release(ptr, size); return 0; }
-int ray_vm_release_block_locked(void* blk, size_t bsize, bool hugepage) {
-    ray_vm_release_block(blk, bsize, hugepage);
+int ray_vm_release_block_locked(void* blk, size_t bsize) {
+    ray_vm_release_block(blk, bsize);
     return 0;
 }
-int ray_vm_release_block_any(void* blk, size_t bsize, bool hugepage) {
-    ray_vm_release_block(blk, bsize, hugepage);
+int ray_vm_release_block_any(void* blk, size_t bsize) {
+    ray_vm_release_block(blk, bsize);
     return 0;
 }
 bool ray_os_has_ipc_lock(void) { return false; }
@@ -1697,6 +1735,7 @@ void ray_sem_signal(ray_sem_t* s) {
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <errno.h>        /* the failing call's errno, kept by ray_vm_map_file (#1886) */
 #include <fcntl.h>
 #include <unistd.h>
 #include "mem/sys.h"
@@ -1736,17 +1775,21 @@ void* ray_vm_map_file(const char* path, size_t* out_size) {
     if (fd < 0) return NULL;
 
     struct stat st;
-    if (fstat(fd, &st) != 0 || st.st_size <= 0) {
+    int st_rc = fstat(fd, &st);
+    if (st_rc != 0 || st.st_size <= 0) {
+        int e = st_rc != 0 ? errno : 0;
         close(fd);
         if (out_size) *out_size = 0;
+        errno = e;   /* the failing call's, or 0 for an empty file (#1886) */
         return NULL;
     }
 
     size_t len = (size_t)st.st_size;
     void* p = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0);
+    int map_errno = errno;
     close(fd);
 
-    if (p == MAP_FAILED) return NULL;
+    if (p == MAP_FAILED) { errno = map_errno; return NULL; }
     ray_sys_track_file_add((int64_t)len);
     if (out_size) *out_size = len;
     return p;
@@ -1801,8 +1844,7 @@ bool ray_vm_resident(const void* ptr, size_t size)  { (void)ptr; (void)size; ret
 size_t ray_vm_resident_end(const void* ptr, size_t size) { (void)ptr; return size; }
 void ray_vm_release(void* ptr, size_t size)         { (void)ptr; (void)size; }
 
-void ray_vm_release_block(void* blk, size_t bsize, bool hugepage) {
-    (void)hugepage;
+void ray_vm_release_block(void* blk, size_t bsize) {
     if (bsize > 4096) ray_vm_release((char*)blk + 4096, bsize - 4096);
 }
 
@@ -1816,15 +1858,16 @@ void* ray_vm_alloc_aligned(size_t size, size_t alignment) {
 }
 
 bool ray_vm_hugepage(void* ptr, size_t size) { (void)ptr; (void)size; return false; }
+bool ray_vm_thp_enabled(void) { return false; }
 bool ray_vm_lock(void* ptr, size_t size) { (void)ptr; (void)size; return false; }
 void ray_vm_unlock(void* ptr, size_t size) { (void)ptr; (void)size; }
 int ray_vm_release_locked(void* ptr, size_t size) { ray_vm_release(ptr, size); return 0; }
-int ray_vm_release_block_locked(void* blk, size_t bsize, bool hugepage) {
-    ray_vm_release_block(blk, bsize, hugepage);
+int ray_vm_release_block_locked(void* blk, size_t bsize) {
+    ray_vm_release_block(blk, bsize);
     return 0;
 }
-int ray_vm_release_block_any(void* blk, size_t bsize, bool hugepage) {
-    ray_vm_release_block(blk, bsize, hugepage);
+int ray_vm_release_block_any(void* blk, size_t bsize) {
+    ray_vm_release_block(blk, bsize);
     return 0;
 }
 bool ray_os_has_ipc_lock(void) { return false; }
@@ -1887,6 +1930,145 @@ uint64_t ray_cache_llc_bytes(void) {
     if (g_llc_for_test) return g_llc_for_test;
 #endif
     return cache_llc_probe();
+}
+
+/* ---- Free huge-page blocks (platform.h) ---------------------------------- */
+size_t ray_vm_pmd_size(void) {
+#if defined(RAY_OS_LINUX)
+    static _Atomic(size_t) cached = 1;   /* 1: unread */
+    size_t v = atomic_load_explicit(&cached, memory_order_relaxed);
+    if (v == 1) {
+        v = 0;
+        size_t pg = vm_page_size();
+        int fd = open("/sys/kernel/mm/transparent_hugepage/hpage_pmd_size", O_RDONLY | O_CLOEXEC);
+        if (fd >= 0) {
+            char buf[32];
+            ssize_t n = read(fd, buf, sizeof(buf) - 1);
+            close(fd);
+            if (n > 0) {
+                buf[n] = '\0';
+                unsigned long long b = strtoull(buf, NULL, 10);
+                if (b > pg && (b & (b - 1)) == 0 && b <= ((unsigned long long)1 << 40)) v = (size_t)b;
+            }
+        } else {
+#if defined(__x86_64__)
+            if (pg == 4096) v = (size_t)2 << 20;
+#endif
+        }
+        atomic_store_explicit(&cached, v, memory_order_relaxed);
+    }
+    return v;
+#else
+    return 0;
+#endif
+}
+
+#if defined(RAY_OS_LINUX)
+#ifdef DEBUG
+static _Atomic(const char*) vm_buddyinfo_test_path;
+void ray_vm_test_buddyinfo_path_set(const char* path) {
+    atomic_store_explicit(&vm_buddyinfo_test_path, path, memory_order_relaxed);
+}
+#endif
+
+typedef struct {
+    int64_t* bytes;
+    int      ids[RAY_VM_MAX_NODES];
+    int      max, nodes, pmd_order;
+    size_t   page;
+} vm_buddy_t;
+
+/* One /proc/buddyinfo line, "Node 0, zone   Normal  87078  43481 ...": the
+ * node, the zone's name, and the free block count of each order from 0.
+ * The orders from the PMD order up add (count << order) pages to the
+ * node's sum.  False for a line of another shape. */
+static bool vm_buddy_line(vm_buddy_t* b, char* s) {
+    while (*s == ' ' || *s == '\t') s++;
+    if (!*s) return true;   /* a blank line */
+    if (strncmp(s, "Node ", 5) != 0) return false;
+    char* e;
+    long id = strtol(s + 5, &e, 10);
+    if (e == s + 5 || id < 0 || id > INT32_MAX || *e != ',') return false;
+    s = e + 1;
+    while (*s == ' ') s++;
+    if (strncmp(s, "zone", 4) != 0 || (s[4] != ' ' && s[4] != '\t')) return false;
+    s += 4;
+    while (*s == ' ' || *s == '\t') s++;
+    if (!*s) return false;
+    while (*s && *s != ' ' && *s != '\t') s++;   /* the zone's name */
+    int slot = -1;
+    for (int i = 0; i < b->nodes; i++)
+        if (b->ids[i] == (int)id) { slot = i; break; }
+    if (slot < 0) {
+        if (b->nodes >= b->max) return false;
+        slot = b->nodes++;
+        b->ids[slot] = (int)id;
+        b->bytes[slot] = 0;
+    }
+    int order = 0;
+    for (;; order++) {
+        while (*s == ' ' || *s == '\t') s++;
+        if (!*s) break;
+        if (*s < '0' || *s > '9') return false;
+        unsigned long long n = strtoull(s, &e, 10);
+        s = e;
+        if (order < b->pmd_order || n == 0) continue;
+        if (order >= 40) return false;
+        uint64_t block = (uint64_t)b->page << order;
+        uint64_t have = (uint64_t)b->bytes[slot];
+        uint64_t room = (uint64_t)INT64_MAX - have;
+        b->bytes[slot] = n > room / block ? INT64_MAX : (int64_t)(have + n * block);
+    }
+    return order > 0;
+}
+#elif defined(DEBUG)
+void ray_vm_test_buddyinfo_path_set(const char* path) { (void)path; }
+#endif
+
+int ray_vm_free_huge_bytes(int64_t* bytes, int max) {
+#if defined(RAY_OS_LINUX)
+    size_t pg = vm_page_size(), pmd = ray_vm_pmd_size();
+    if (!bytes || max <= 0 || pmd <= pg) return 0;
+    vm_buddy_t b = { .bytes = bytes, .max = max < RAY_VM_MAX_NODES ? max : RAY_VM_MAX_NODES,
+                     .page = pg };
+    while (((size_t)pg << b.pmd_order) < pmd) b.pmd_order++;
+    const char* path = "/proc/buddyinfo";
+#ifdef DEBUG
+    const char* tp = atomic_load_explicit(&vm_buddyinfo_test_path, memory_order_relaxed);
+    if (tp) path = tp;
+#endif
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return 0;
+    /* Line by line through a stack buffer: a line holds a node, a zone and
+     * a dozen or so counts, far below its size. */
+    char buf[2048];
+    size_t len = 0;
+    bool ok = true, eof = false;
+    while (ok) {
+        char* nl = len ? memchr(buf, '\n', len) : NULL;
+        if (!nl && !eof) {
+            if (len >= sizeof(buf) - 1) { ok = false; break; }   /* a line past the buffer */
+            ssize_t n = read(fd, buf + len, sizeof(buf) - 1 - len);
+            if (n < 0 && errno == EINTR) continue;
+            if (n < 0) { ok = false; break; }
+            if (n == 0) eof = true;
+            len += (size_t)n;
+            continue;
+        }
+        if (!nl && len == 0) break;               /* the end */
+        size_t take = nl ? (size_t)(nl - buf) : len;   /* the last line may lack its newline */
+        buf[take] = '\0';
+        ok = vm_buddy_line(&b, buf);
+        size_t used = nl ? take + 1 : take;
+        memmove(buf, buf + used, len - used);
+        len -= used;
+    }
+    close(fd);
+    return ok ? b.nodes : 0;
+#else
+    (void)bytes; (void)max;
+    return 0;
+#endif
 }
 
 /* ---- I/O counters for the traces ----------------------------------------- */

@@ -21,6 +21,7 @@
  *   SOFTWARE.
  */
 
+#include "core/termesc.h"   /* names printed escaped (#1935) */
 #include "lang/syscmd.h"
 /* We don't need the VM internals here — only the runtime accessors
  * and the lang-side builtins.  The runtime exposes its main poll via
@@ -30,7 +31,9 @@
 #include "core/poll.h"
 #include "core/ipc.h"
 #include "core/profile.h"
+#include "core/platform.h"   /* RAY_OS_WINDOWS */
 #include "lang/env.h"
+#include "lang/inspect.h"
 #include "table/sym.h"
 
 /* Forward decls of the bare runtime accessors — defined in
@@ -43,6 +46,26 @@ void* ray_runtime_get_poll(void);
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if !defined(RAY_OS_WINDOWS)
+#include <sys/wait.h>   /* WIFEXITED/WEXITSTATUS: shell exit codes */
+#endif
+
+/* Turn a wait(2)-style status into the exit code a shell would report.
+ * system() and pclose() hand back an encoded status, not a code: "exit 3"
+ * arrives as 768 (3 << 8).  Signals follow the shell's 128+N convention, so
+ * a command killed by SIGTERM reads as 143 rather than as a bare 15 that
+ * could be confused with a real exit status.  .sys.exec and the shell
+ * fallback of .sys.cmd both answer through it (#1740). */
+int64_t ray_shell_exit_code(int status) {
+#if defined(RAY_OS_WINDOWS)
+    /* The CRT's system()/_pclose() already return the child's exit code. */
+    return (int64_t)status;
+#else
+    if (WIFEXITED(status))   return (int64_t)WEXITSTATUS(status);
+    if (WIFSIGNALED(status)) return (int64_t)(128 + WTERMSIG(status));
+    return (int64_t)status;
+#endif
+}
 
 /* Public header reaches us through syscmd.h.  These few helpers were
  * previously sourced from lang/internal.h; pulling them in directly
@@ -222,7 +245,7 @@ static ray_t* h_env(ray_t* arg, ray_syscmd_ctx_t* ctx) {
         for (int32_t i = 0; i < n; i++) {
             ray_t* s = ray_sym_str(sym_ids[i]);
             const char* name = s ? ray_str_ptr(s) : "?";
-            fprintf(stdout, "  %-20s %s\n", name, type_label_short(vals[i]));
+            ray_esc_fprintf(stdout, "  %-20s %s\n", name, type_label_short(vals[i]));
         }
         fprintf(stdout, "(%d entries)\n", n);
         return NULL;
@@ -243,11 +266,156 @@ static ray_t* h_clear(ray_t* arg, ray_syscmd_ctx_t* ctx) {
     return NULL;
 }
 
-/* help/? — REPL-only.  Walks the table to print every command's
- * one-liner so we never get out of sync with what's registered. */
+/* One field of a .repl.signature dict, owned, or NULL. */
+static ray_t* sig_field(ray_t* d, const char* key) {
+    ray_t* k = ray_sym(ray_sym_intern(key, strlen(key)));
+    if (!k || RAY_IS_ERR(k)) return NULL;
+    ray_t* v = ray_dict_get(d, k);
+    ray_release(k);
+    return v;
+}
+
+static bool sig_flag(ray_t* d, const char* key) {
+    ray_t* v = sig_field(d, key);
+    bool b = v && !RAY_IS_ERR(v) && v->type == -RAY_BOOL && v->b8;
+    if (v) ray_release(v);
+    return b;
+}
+
+/* Prints a symbol's name. */
+static void print_sym(int64_t id) {
+    ray_t* s = ray_sym_str(id);
+    if (s) ray_esc_write(stdout, ray_str_ptr(s), ray_str_len(s), false);
+}
+
+/* `:h name` — what (.repl.signature name) reports, for a person: the kind,
+ * then a builtin's documented forms one per line, or a lambda's call shape
+ * from its parameter names.  Nothing is evaluated or called. */
+static ray_t* help_name(const char* p, size_t len, ray_syscmd_ctx_t* ctx) {
+    if (len > 0 && p[0] == '\'') { p++; len--; }
+    bool one = len > 0;
+    for (size_t i = 0; i < len; i++)
+        if (p[i] == ' ' || p[i] == '\t') one = false;
+    if (!one) {
+        fprintf(stdout, ". :h takes one name, e.g. :h min\n");
+        return NULL;
+    }
+    int64_t id = ray_sym_intern(p, len);
+    ray_t* name = ray_sym(id);
+    if (!name || RAY_IS_ERR(name)) return name ? name : ray_error("oom", NULL);
+    ray_t* d = ray_repl_signature_fn(name);
+    ray_release(name);
+    if (!d || RAY_IS_ERR(d)) return d ? d : ray_error("oom", NULL);
+
+    ray_t* kind = sig_field(d, "kind");
+    ray_t* usage = sig_field(d, "usage");
+    ray_t* summary = sig_field(d, "summary");
+    ray_t* params = sig_field(d, "params");
+    ray_t* own = sig_field(d, "builtin");
+    const char* k = "";
+    ray_t* ks = kind && !RAY_IS_ERR(kind) && kind->type == -RAY_SYM ? ray_sym_str(kind->i64) : NULL;
+    if (ks) k = ray_str_ptr(ks);
+    bool lambda = strcmp(k, "lambda") == 0;
+    bool builtin = strcmp(k, "unary") == 0 || strcmp(k, "binary") == 0 || strcmp(k, "vary") == 0;
+    bool color = ctx && ctx->color;
+
+    if (color) fprintf(stdout, "\033[1;33m");
+    ray_esc_write(stdout, p, len, false);   /* the name as typed */
+    if (color) fprintf(stdout, "\033[0m");
+    if (builtin) {
+        fprintf(stdout, ": builtin");
+        if (own && !RAY_IS_ERR(own) && own->type == -RAY_SYM && own->i64 != id) {
+            fputc(' ', stdout);
+            print_sym(own->i64);
+        }
+        fprintf(stdout, " (%s)", k);
+        if (sig_flag(d, "special")) fprintf(stdout, ", special form");
+        if (sig_flag(d, "restricted")) fprintf(stdout, ", restricted under -U");
+        if (sig_flag(d, "restricted_named")) fprintf(stdout, ", restricted under -U on a named target");
+        /* how it treats a collection (#1744): atomic, else which arguments
+         * map element by element, and aggregate */
+        if (sig_flag(d, "atomic")) {
+            fprintf(stdout, ", atomic");
+        } else {
+            ray_t* ew = sig_field(d, "elementwise");
+            int64_t n = ew && !RAY_IS_ERR(ew) && ew->type == RAY_BOOL ? ew->len : 0;
+            int64_t on = 0;
+            for (int64_t i = 0; i < n; i++) on += ((uint8_t*)ray_data(ew))[i] != 0;
+            if (on > 0 && on == n) {
+                fprintf(stdout, ", element-wise");
+            } else if (on > 0) {
+                fprintf(stdout, ", element-wise in argument%s", on > 1 ? "s" : "");
+                for (int64_t i = 0, k = 0; i < n; i++)
+                    if (((uint8_t*)ray_data(ew))[i])
+                        fprintf(stdout, "%s%lld", k++ ? " and " : " ", (long long)(i + 1));
+            }
+            if (ew) { if (RAY_IS_ERR(ew)) ray_error_free(ew); else ray_release(ew); }
+        }
+        if (sig_flag(d, "aggregate")) fprintf(stdout, ", aggregate");
+        fputc('\n', stdout);
+        const char* u = usage && !RAY_IS_ERR(usage) && usage->type == -RAY_STR ? ray_str_ptr(usage) : "";
+        size_t ul = usage && !RAY_IS_ERR(usage) && usage->type == -RAY_STR ? ray_str_len(usage) : 0;
+        if (ul == 0) {
+            fprintf(stdout, "  no usage entry\n");
+        } else {
+            /* the usage table joins a builtin's forms with ") or (" */
+            if (color) fprintf(stdout, "\033[90m");
+            size_t s = 0;
+            for (size_t i = 0; i + 6 <= ul; i++) {
+                if (memcmp(u + i, ") or (", 6) != 0) continue;
+                fprintf(stdout, "  %.*s\n", (int)(i + 1 - s), u + s);
+                s = i + 5;
+                i += 5;
+            }
+            fprintf(stdout, "  %.*s\n", (int)(ul - s), u + s);
+            if (color) fprintf(stdout, "\033[0m");
+        }
+        /* what it does, under the forms */
+        if (summary && !RAY_IS_ERR(summary) && summary->type == -RAY_STR && ray_str_len(summary) > 0)
+            fprintf(stdout, "  %.*s\n", (int)ray_str_len(summary), ray_str_ptr(summary));
+    } else if (lambda) {
+        fprintf(stdout, ": lambda\n");
+        if (color) fprintf(stdout, "\033[90m");
+        fprintf(stdout, "  (");
+        ray_esc_write(stdout, p, len, false);
+        if (params && !RAY_IS_ERR(params) && params->type == RAY_SYM)
+            for (int64_t i = 0; i < params->len; i++) {
+                fputc(' ', stdout);
+                print_sym(ray_read_sym(ray_data(params), i, RAY_SYM, params->attrs));
+            }
+        fprintf(stdout, ")\n");
+        if (color) fprintf(stdout, "\033[0m");
+    } else if (strcmp(k, "namespace") == 0) {
+        ray_t* ns = ray_inspect_lookup(id);
+        ray_t* nk = ns && ns->type == RAY_DICT ? ray_dict_keys(ns) : NULL;
+        fprintf(stdout, ": namespace of %lld names; :h ", (long long)(nk ? nk->len : 0));
+        ray_esc_write(stdout, p, len, false);
+        fprintf(stdout, ".<name> for one of them\n");
+        if (ns) ray_release(ns);
+    } else if (strcmp(k, "literal") == 0) {
+        fprintf(stdout, ": a literal (b8)\n");
+    } else if (strcmp(k, "value") == 0) {
+        fprintf(stdout, ": a value, not a function\n");
+    } else {
+        fprintf(stdout, ": not defined\n");
+    }
+    ray_t* held[] = { kind, usage, summary, params, own, d };
+    for (size_t i = 0; i < sizeof held / sizeof held[0]; i++)
+        if (held[i]) { if (RAY_IS_ERR(held[i])) ray_error_free(held[i]); else ray_release(held[i]); }
+    return NULL;
+}
+
+/* help/? — REPL-only.  With a name, what .repl.signature reports for it;
+ * bare, every command's one-liner, walked from the table so it never gets
+ * out of sync with what's registered. */
 static ray_t* h_help(ray_t* arg, ray_syscmd_ctx_t* ctx) {
-    (void)arg;
     if (!ctx || !ctx->repl) return RAY_NULL_OBJ;
+    if (!arg_is_null(arg) && arg->type == -RAY_STR) {
+        const char* p = ray_str_ptr(arg);
+        size_t len = ray_str_len(arg);
+        while (len > 0 && (p[len - 1] == ' ' || p[len - 1] == '\t' || p[len - 1] == '\r')) len--;
+        if (len > 0) return help_name(p, len, ctx);
+    }
     bool color = ctx->color;
     if (color) fprintf(stdout, "\033[1;33m");
     fprintf(stdout, ". Commands list:");
@@ -260,7 +428,7 @@ static ray_t* h_help(ray_t* arg, ray_syscmd_ctx_t* ctx) {
         char tag[32];
         if (tbl[i].alias) snprintf(tag, sizeof(tag), ":%s/:%s", tbl[i].name, tbl[i].alias);
         else              snprintf(tag, sizeof(tag), ":%s",     tbl[i].name);
-        fprintf(stdout, "  %-12s - %s\n", tag, tbl[i].help ? tbl[i].help : "");
+        fprintf(stdout, "  %-14s - %s\n", tag, tbl[i].help ? tbl[i].help : "");
     }
     if (color) fprintf(stdout, "\033[0m");
     fprintf(stdout, "\n");
@@ -285,6 +453,7 @@ static ray_t* h_quit(ray_t* arg, ray_syscmd_ctx_t* ctx) {
 
 static const ray_syscmd_t TABLE[] = {
     { "help",   "?",  h_help,   RAY_SYSCMD_REPL_ONLY,            "Display this help."                       },
+    { "h",      NULL, h_help,   RAY_SYSCMD_REPL_ONLY,            "How NAME is called: :h NAME (or :help NAME)." },
     { "timeit", "t",  h_timeit, 0,                                "Toggle profiling on/off (or :t 0|1)."     },
     { "env",    NULL, h_env,    0,                                "List defined globals."                    },
     { "clear",  NULL, h_clear,  RAY_SYSCMD_REPL_ONLY,            "Clear the screen."                        },
@@ -370,7 +539,9 @@ ray_t* ray_syscmd_dispatch(const char* str, size_t len,
         cmd[len] = '\0';
         int rc = system(cmd);
         if (cmd_block) ray_free(cmd_block);
-        return ray_i64(rc);
+        /* the shell's exit code, as .sys.exec gives it, not the wait
+         * status system() returns ("exit 3" was 768, #1740) */
+        return ray_i64(ray_shell_exit_code(rc));
     }
 
     if (!e->fn) return ray_error("nyi", "command has no handler");
@@ -408,7 +579,7 @@ ray_t* ray_syscmd_string_dispatch_fn(ray_t* x) {
  * straight to the named handler, no string parsing. */
 static ray_t* invoke_by_name(const char* name, ray_t* arg) {
     const ray_syscmd_t* e = ray_syscmd_lookup(name, strlen(name));
-    if (!e || !e->fn) return ray_error("nyi", NULL);
+    if (!e || !e->fn) return ray_error("nyi", "command: :%s is not a known command", name);
     if (e->flags & RAY_SYSCMD_REPL_ONLY)
         return ray_error("domain", "command is REPL-only");
     ray_syscmd_ctx_t ctx = { NULL, false };

@@ -6,6 +6,7 @@
 #ifndef _POSIX_C_SOURCE
 #define _POSIX_C_SOURCE 200809L
 #endif
+#include "core/termesc.h"   /* column names in traces printed escaped (#1935) */
 #include "parquet.h"
 #include "core/platform.h"
 #include "core/pool.h"
@@ -25,6 +26,7 @@
 #include "ops/hash.h"
 #include "ops/glob.h"
 #include "ops/agg_registry.h"
+#include "ops/temporal.h"     /* the date and time part accessors */
 #include "store/splay.h"
 #include "store/stream.h"
 #include "store/col.h"
@@ -62,6 +64,7 @@
  * metadata underestimates its strings. */
 #define PQ_POOL_TARGET (64u * 1024u * 1024u)
 #define PQ_POOL_MAX    ((uint64_t)UINT32_MAX)
+#define PQ_ARENA_MIN   ((uint64_t)1 << 20)   /* pq_arena_limit's floor */
 #define PQ_MAX_FOOTER (64u * 1024u * 1024u)
 #define PQ_EPOCH_DAYS 10957
 #define PQ_EPOCH_NS INT64_C(946684800000000000)
@@ -181,7 +184,53 @@ static bool pq_element(pq_cur* c, uint8_t t, pq_span* s) {
     if (!pq_skip(c, t, 0, true)) return false;
     *s = (pq_span){start, c->p, t}; return true;
 }
-static ray_t* pq_error(const char* msg) { return ray_error("parquet", "%s", msg); }
+/* The reader's messages for a failed allocation (#1918).  Each failure
+ * site answers one of these constants, and an error made from one takes the
+ * class oom: pq_msg_oom compares the message's address with the table, never
+ * its text, so a constant reworded keeps its class.  Any other message, the
+ * conversion failure PQ_PUT_FAIL included, is about the file: parquet. */
+static const char PQ_OOM_ROW_GROUP[] = "row group allocation failed";
+static const char PQ_OOM_VALUE[] = "value allocation failed";
+static const char PQ_OOM_SYM_SCRATCH[] = "symbol scratch allocation failed";
+static const char PQ_OOM_SYM_VECTOR[] = "symbol vector allocation failed";
+static const char PQ_OOM_SYM_SEED[] = "symbol seed allocation failed";
+static const char PQ_OOM_SYM_DOMAIN[] = "symbol domain allocation failed";
+static const char PQ_OOM_VECTOR[] = "vector allocation failed";
+static const char PQ_OOM_SYMBOL[] = "symbol allocation failed";
+static const char PQ_OOM_TASK[] = "task allocation failed";
+static const char PQ_OOM_SELECTION[] = "selection allocation failed";
+static const char PQ_OOM_TABLE[] = "table allocation failed";
+static const char PQ_OOM_SYM_DICT[] = "symbol dictionary allocation failed";
+static const char PQ_OOM_SYM_DEDUPE[] = "symbol dedupe allocation failed";
+static const char PQ_OOM_SYM_STAGING[] = "symbol staging allocation failed";
+static const char PQ_OOM_SYM_CODE[] = "symbol code allocation failed";
+static const char PQ_OOM_PAGE[] = "page allocation failed";
+static const char PQ_OOM_DELTA_REBUILD[] = "delta byte array allocation failed";
+static const char* const pq_oom_msgs[] = {
+    PQ_OOM_ROW_GROUP,
+    PQ_OOM_VALUE,
+    PQ_OOM_SYM_SCRATCH,
+    PQ_OOM_SYM_VECTOR,
+    PQ_OOM_SYM_SEED,
+    PQ_OOM_SYM_DOMAIN,
+    PQ_OOM_VECTOR,
+    PQ_OOM_SYMBOL,
+    PQ_OOM_TASK,
+    PQ_OOM_SELECTION,
+    PQ_OOM_TABLE,
+    PQ_OOM_SYM_DICT,
+    PQ_OOM_SYM_DEDUPE,
+    PQ_OOM_SYM_STAGING,
+    PQ_OOM_SYM_CODE,
+    PQ_OOM_PAGE,
+    PQ_OOM_DELTA_REBUILD,
+};
+static bool pq_msg_oom(const char* msg) {
+    for (size_t i = 0; i < sizeof pq_oom_msgs / sizeof *pq_oom_msgs; i++)
+        if (msg == pq_oom_msgs[i]) return true;
+    return false;
+}
+static ray_t* pq_error(const char* msg) { return ray_error(pq_msg_oom(msg) ? "oom" : "parquet", "%s", msg); }
 
 /* An LZ77 match: n bytes at d copied from d-off, 0 < off <= bytes already
  * written. Only initialized, nonoverlapping spans are copied; a repeat
@@ -306,6 +355,9 @@ static bool pq_lz4_multichunk(const uint8_t* src, size_t len) {
  * 1 Snappy, 5 LZ4 (Hadoop framing, with the raw block some writers store
  * under that name accepted too), 7 LZ4_RAW. */
 #define PQ_MULTICHUNK_ERR "LZ4 page is a multi-chunk Hadoop frame (not supported)"
+/* A page that failed to read: an allocation's failure as oom (pq_msg_oom),
+ * a multi-chunk LZ4 frame by name, else `msg` about its bytes. */
+#define PQ_PAGE_ERR(c, msg) ((c)->oom ? PQ_OOM_PAGE : (c)->lz4_multichunk ? PQ_MULTICHUNK_ERR : (msg))
 #define PQ_CODEC_ERR "unsupported compression codec (supported: uncompressed, Snappy, LZ4)"
 static bool pq_codec_supported(int64_t codec) { return codec == 0 || codec == 1 || codec == 5 || codec == 7; }
 static bool pq_decompress(int codec, const uint8_t* src, size_t len, uint8_t* dst, size_t size) {
@@ -325,6 +377,21 @@ typedef struct {
     uint32_t value;
     unsigned width;
 } pq_rle;
+/* DELTA_BINARY_PACKED decode state. The raw code stays in c->encoding; this
+ * state is reset at every data page and advances one value at a time. */
+typedef struct {
+    pq_cur c;                 /* the value stream, advanced as bodies are taken */
+    const uint8_t* widths;    /* the current block's miniblock width bytes */
+    const uint8_t* body;      /* the current miniblock body */
+    uint64_t block_size, miniblocks, per_block;
+    uint64_t total, read;     /* header count, values produced */
+    uint64_t block_left;      /* deltas left in this block */
+    uint64_t mini;            /* next miniblock in this block */
+    uint64_t body_left, bit;  /* position in the current miniblock body */
+    int64_t last, min_delta;
+    unsigned width;
+    bool active;
+} pq_delta;
 static bool pq_rle_next(pq_rle* r, uint32_t* out) {
     if (!r->left) {
         uint64_t h = pq_var(&r->c);
@@ -350,8 +417,15 @@ static bool pq_rle_next(pq_rle* r, uint32_t* out) {
     } else *out = r->value;
     r->left--; return true;
 }
+/* A page's stream is complete once its values are taken: every byte read
+ * and no run left over, except the rest of a final bit-packed run, whose
+ * bytes were all inside the stream when it began (pq_take).  The format
+ * lets a writer pad that run to its whole length, any number of groups,
+ * so its unused values are ignored (#1658).  An RLE run longer than the
+ * values, a run of no values (pq_rle_next) and any run after the values
+ * are complete stay refused. */
 static bool pq_rle_done(const pq_rle* r) {
-    return !r->c.bad && r->c.p == r->c.end && (!r->left || (r->packed && r->left < 8));
+    return !r->c.bad && r->c.p == r->c.end && (!r->left || r->packed);
 }
 #if defined(DEBUG)
 /* Test seams for the certification phase: the nth coarse checkpoint from now
@@ -364,6 +438,17 @@ void ray_parquet_test_cert_interrupt_after(int64_t nth) {
 }
 int64_t ray_parquet_test_cert_levels(void) {
     return atomic_load_explicit(&g_cert_levels,memory_order_relaxed);
+}
+/* Test seams for the DELTA value phase: the nth coarse checkpoint from now
+ * on requests an interrupt (0 disables), and the last interrupted phase's
+ * decoded count shows how far it ran. Debug builds only. */
+static _Atomic(int64_t) g_delta_interrupt_after;
+static _Atomic(int64_t) g_delta_values;
+void ray_parquet_test_delta_interrupt_after(int64_t nth) {
+    atomic_store_explicit(&g_delta_interrupt_after,nth,memory_order_relaxed);
+}
+int64_t ray_parquet_test_delta_values(void) {
+    return atomic_load_explicit(&g_delta_values,memory_order_relaxed);
 }
 #endif
 /* Every one of the next `n` definition levels is present. The cursor advances
@@ -417,6 +502,7 @@ typedef struct { const uint8_t* p; uint32_t n; } pq_string;
 typedef struct {
     const char* strings[8192];
     size_t lengths[8192];
+    size_t aoffs[8192];      /* DELTA_BYTE_ARRAY: offsets into the column arena */
     uint64_t hashes[8192];   /* ray_hash_bytes, all 64 bits */
     int64_t ids[8192], positions[8192];
 } pq_symbol_scratch;
@@ -434,14 +520,333 @@ typedef struct {
     int codec, encoding;
     bool have_dict, optional;
     bool lz4_multichunk;   /* the last page failed to unpack and looks like a multi-chunk LZ4 frame */
+    bool oom;              /* the last page failed for an allocation, not for its bytes (#1918) */
     bool bool_rle;   /* BOOLEAN values RLE-encoded (encoding 3), in `ids` */
     bool page_all_present; /* OPTIONAL PLAIN page whose definition levels are all present */
+    bool dict_borrowed;    /* dict, strings and symbol_ids are a pq_shared_dict's, not freed here */
+    struct pq_seed_list* seed;   /* the seeding's (pq_seed_read): strings collected, rows given entries */
+    const uint32_t* pre;   /* the chunk's rows' positions, seeded (pq_shared_dict.rows): copied, no page read */
+    uint64_t arena_limit; /* the DELTA_BYTE_ARRAY collection arena's ceiling (pq_arena_limit) */
+    pq_delta delta;
+    /* DELTA_LENGTH_BYTE_ARRAY and DELTA_BYTE_ARRAY state, reset at every data
+     * page.  `dlen` holds the lengths (DLBA) or the suffix lengths (DBA),
+     * `dpre` the DBA prefix lengths; `payload` walks the concatenated bytes.
+     * `rebuild` is the cursor's previous-value buffer for DBA (the returned
+     * batch owns its own copy); `sym_arena` holds one collection's direct
+     * symbol copies, because the 8,192 collected pointers cannot all point
+     * at `rebuild`. */
+    pq_delta dlen, dpre;
+    pq_cur payload;
+    const uint8_t *payload_start, *suffix_start;
+    uint8_t* rebuild;
+    size_t rebuild_cap, rebuild_len;
+    uint64_t rebuild_total; /* this page's reconstructed bytes, capped at PQ_MAX_PAGE */
+    uint8_t* sym_arena;
+    size_t sym_arena_cap, sym_arena_len;
+    size_t last_aoff;       /* the previous value's copy in sym_arena */
+    bool last_aoff_valid;
+    int str_delta;       /* 0, or the page's DELTA byte-array code (6, 7) */
 } pq_column;
+
+#define PQ_DELTA_SUPPORTED "unsupported value encoding (supported: plain, dictionary, RLE booleans, delta binary packed, delta length byte array, delta byte array)"
+/* Read one value from the page's DELTA_BINARY_PACKED stream, reconstructing
+ * the two's-complement wrapping values of the physical type.  The stream is
+ * consumed lazily: only the miniblocks whose values are asked for are read.
+ * Coarse checkpoints every 4096 values bound the work between interrupts.
+ *
+ * A writer may encode an INT32 stream in 64-bit arithmetic (its min delta and
+ * bit widths then exceed 32 bits), so every value is reconstructed in 64 bits
+ * and an INT32 or byte-array value truncates to 32 bits, as the format's
+ * wrapping arithmetic requires. */
+static const char* pq_delta_next(pq_delta* d, const pq_schema* s, int64_t* out) {
+    if (d->read >= d->total) return "delta value count exceeds the stream header";
+    if (!(d->read & 4095)) {
+        if (ray_interrupted()) return "scan interrupted";
+#if defined(DEBUG)
+        int64_t k = atomic_load_explicit(&g_delta_interrupt_after,memory_order_relaxed);
+        while (k > 0 && !atomic_compare_exchange_weak(&g_delta_interrupt_after,&k,k-1)) {}
+        if (k == 1) ray_request_interrupt();
+#endif
+        if (ray_interrupted()) {
+#if defined(DEBUG)
+            atomic_store_explicit(&g_delta_values,d->read,memory_order_relaxed);
+#endif
+            return "scan interrupted";
+        }
+    }
+    if (d->read++ == 0) { *out = d->last; return NULL; }
+    if (!d->block_left) {
+        d->min_delta = pq_int(&d->c);
+        if (d->c.bad) return "truncated delta block header";
+        if (!pq_take(&d->c,d->miniblocks,&d->widths)) return "truncated delta miniblock widths";
+        d->block_left = d->block_size; d->mini = 0; d->body_left = 0;
+    }
+    if (!d->body_left) {
+        if (d->mini >= d->miniblocks) return "truncated delta miniblock";
+        d->width = d->widths[d->mini++];
+        if (d->width > 64) return "invalid delta bit width";
+        uint64_t bytes = ((uint64_t)d->width*d->per_block + 7)/8;
+        if (!pq_take(&d->c,bytes,&d->body)) return "truncated delta miniblock";
+        d->body_left = d->per_block; d->bit = 0;
+    }
+    uint64_t rem = 0;
+    if (d->width) {
+        const uint8_t* p = d->body + (d->bit >> 3);
+        unsigned off = (unsigned)(d->bit & 7);
+        unsigned nb = (off + d->width + 7)/8;
+        uint64_t lo = 0;
+        for (unsigned i = 0; i < nb && i < 8; i++) lo |= (uint64_t)p[i] << (8*i);
+        rem = lo >> off;
+        if (nb > 8) rem |= (uint64_t)p[8] << (64 - off);
+        if (d->width < 64) rem &= (UINT64_C(1) << d->width) - 1;
+    }
+    d->bit += d->width; d->body_left--; d->block_left--;
+    uint64_t delta = (uint64_t)d->min_delta + rem;
+    uint64_t v = (uint64_t)d->last + delta;
+    d->last = (s->physical == 1 || s->physical == 6) ? (int32_t)(uint32_t)v : (int64_t)v;
+    *out = d->last;
+    return NULL;
+}
+/* The page's stream header: block size, miniblock count, total value count
+ * and the first value. The bodies are read on demand. */
+static const char* pq_delta_init(pq_delta* d, const pq_schema* s, pq_cur* v) {
+    memset(d,0,sizeof(*d));
+    d->c = *v;
+    uint64_t block = pq_var(&d->c), minis = pq_var(&d->c), total = pq_var(&d->c);
+    d->last = pq_int(&d->c);
+    if (d->c.bad) return "truncated delta header";
+    if (!block || block % 128 || block > INT32_MAX || !minis || minis > block ||
+        block % minis || !(block/minis) || (block/minis) % 32) return "invalid delta block size";
+    d->block_size = block; d->miniblocks = minis; d->per_block = block/minis;
+    d->total = total; d->active = true;
+    if (s->physical != 1 && s->physical != 2 && s->physical != 6) return PQ_DELTA_SUPPORTED;
+    return NULL;
+}
+/* Page exhaustion: the decoded count is the header's total (the present
+ * values), and the stream ends at the page boundary after the permitted
+ * miniblock padding. */
+static const char* pq_delta_done(pq_column* c) {
+    pq_delta* d = &c->delta;
+    if (!d->active) return NULL;
+    c->values = d->c;
+    if (d->read != d->total)
+        return d->read < d->total ? "truncated delta values" : "delta value count exceeds the stream header";
+    if (c->values.p != c->values.end) return "excess delta values";
+    return NULL;
+}
+static bool pq_reserve(uint8_t** buf, size_t* cap, size_t n);
+/* A DELTA byte-array data page. The page-local walk locates the payload
+ * bytes (the lengths streams end where the payload begins), then both
+ * streams are reset and decoded lazily, one value per present row. The walk
+ * is interruptible through pq_delta_next's 4,096-value checkpoints and is
+ * bounded by the page's row count. */
+static const char* pq_str_delta_page(pq_column* c, const pq_schema* s, int enc, int64_t count) {
+    pq_cur start = c->values, suffix = start;
+    const char* err = NULL;
+    int64_t x;
+    if (s->physical != 6) return PQ_DELTA_SUPPORTED;
+    if (enc == 7) {
+        err = pq_delta_init(&c->dpre,s,&start);
+        if (err) return err;
+        if (c->dpre.total > (uint64_t)count) return "invalid delta length count";
+        for (uint64_t i = 0; i < c->dpre.total && !err; i++) {
+            err = pq_delta_next(&c->dpre,s,&x);
+            if (!err && x < 0) err = "invalid delta length";
+        }
+        if (err) return err;
+        suffix = c->dpre.c;
+    }
+    err = pq_delta_init(&c->dlen,s,&suffix);
+    if (err) return err;
+    if (c->dlen.total > (uint64_t)count ||
+        (enc == 7 && c->dlen.total != c->dpre.total)) return "invalid delta length count";
+    for (uint64_t i = 0; i < c->dlen.total && !err; i++) {
+        err = pq_delta_next(&c->dlen,s,&x);
+        if (!err && x < 0) err = "invalid delta length";
+    }
+    if (err) return err;
+    c->payload = c->dlen.c;
+    c->payload.end = start.end;
+    if (c->payload.p > c->payload.end) return "invalid delta length count";
+    c->payload_start = c->payload.p;
+    c->suffix_start = enc == 7 ? suffix.p : NULL;
+    /* Re-read the streams one value at a time: the walk above consumed them. */
+    if (enc == 7) {
+        err = pq_delta_init(&c->dpre,s,&start);
+        if (!err) err = pq_delta_init(&c->dlen,s,&suffix);
+    } else err = pq_delta_init(&c->dlen,s,&start);
+    if (err) return err;
+    c->str_delta = enc; c->rebuild_len = 0; c->rebuild_total = 0;
+    return NULL;
+}
+/* One present value from the page's streams: a DLBA length plus payload
+ * slice, or a DBA prefix plus suffix reconstruction.  The returned pointer
+ * is page- or cursor-owned; callers copy it into their own storage.  `same`
+ * reports that the value equals the previous one (the whole previous value as
+ * its prefix, no suffix), so a caller holding that copy need not make
+ * another. */
+static const char* pq_str_delta_next(pq_column* c, const pq_schema* s, const uint8_t** p, uint32_t* len, bool* same) {
+    int64_t x;
+    const char* err;
+    if (same) *same = false;
+    if (c->str_delta == 6) {
+        err = pq_delta_next(&c->dlen,s,&x);
+        if (err) return err;
+        if (x < 0) return "invalid delta length";
+        uint64_t n = (uint64_t)x;
+        if (n > (uint64_t)(c->payload.end - c->payload.p)) return "delta length exceeds the page";
+        *p = c->payload.p; *len = (uint32_t)n;
+        c->payload.p += n;
+        return NULL;
+    }
+    /* DBA: the prefix lengths are the first stream, the suffix lengths the
+     * second (a DELTA_LENGTH_BYTE_ARRAY stream over the suffixes). */
+    int64_t pre, suf;
+    err = pq_delta_next(&c->dpre,s,&pre);
+    if (err) return err;
+    err = pq_delta_next(&c->dlen,s,&suf);
+    if (err) return err;
+    if (pre < 0 || suf < 0) return "invalid delta length";
+    if ((uint64_t)pre > c->rebuild_len) return "delta prefix exceeds the previous value";
+    uint64_t n = (uint64_t)pre + (uint64_t)suf;
+    bool repeated = (uint64_t)pre == c->rebuild_len && !suf;
+    if ((uint64_t)suf > (uint64_t)(c->payload.end - c->payload.p))
+        return "delta length exceeds the page";
+    /* A page's prefix expansion is its reconstructed total, which gets the
+     * same bound a PLAIN page's decoded size has. */
+    c->rebuild_total += n;
+    if (c->rebuild_total > PQ_MAX_PAGE)
+        return "delta byte array page expands past the 64 MiB page limit";
+    if (!pq_reserve(&c->rebuild,&c->rebuild_cap,(size_t)n)) return PQ_OOM_DELTA_REBUILD;
+    if (suf) memcpy(c->rebuild + pre,c->payload.p,(size_t)suf);
+    c->payload.p += suf; c->rebuild_len = (size_t)n;
+    if (same) *same = repeated;
+    *p = c->rebuild; *len = (uint32_t)n;
+    return NULL;
+}
+/* Page exhaustion for the byte-array codecs: both streams consumed exactly,
+ * the payload walked exactly, and the counts match the present rows. */
+static const char* pq_str_delta_done(pq_column* c) {
+    if (c->dlen.c.bad) return "truncated delta values";
+    if (c->dlen.read != c->dlen.total)
+        return c->dlen.read < c->dlen.total ? "truncated delta values" : "delta value count exceeds the stream header";
+    if (c->str_delta == 7 && c->dpre.read != c->dpre.total)
+        return c->dpre.read < c->dpre.total ? "truncated delta values" : "delta value count exceeds the stream header";
+    if (c->dlen.c.p != c->payload_start) return "truncated delta values";
+    if (c->str_delta == 7 && c->dpre.c.p != c->suffix_start) return "truncated delta values";
+    if (c->payload.p != c->payload.end) return "excess delta values";
+    return NULL;
+}
+/* The direct symbol read's collection arena: one collected batch of
+ * reconstructed DELTA_BYTE_ARRAY values, copied because their pointers must
+ * all survive until interning and a single rebuild buffer cannot provide
+ * that.  Its ceiling is the string pool's own (PQ_POOL_MAX) but no more than
+ * a sixteenth of the memory the engine was given (ray_heap_mem_budget: the
+ * -m budget when the user set one, else the machine's limit): prefix
+ * expansion makes a valid page decode to a collection far larger than the
+ * page's encoded size, so the growth follows what the user allowed the
+ * engine to use, not the format's ceiling alone (review probe: one long
+ * suffix, then thousands of prefix-only rows).  The cap is per column cursor
+ * and resets with each row group; the vocabulary curb below divides the
+ * machine limit instead, so the two sixteenths agree only when -m is unset.
+ * PQ_ARENA_MIN keeps a budget below 16 bytes from returning 0, which the
+ * arena would otherwise read as unset. */
+static uint64_t pq_arena_limit(void) {
+    int64_t budget = ray_heap_mem_budget();
+    if (budget <= 0) return PQ_POOL_MAX;
+    uint64_t cap = (uint64_t)budget/16;
+    if (cap < PQ_ARENA_MIN) cap = PQ_ARENA_MIN;
+    return cap > PQ_POOL_MAX ? PQ_POOL_MAX : cap;
+}
+static bool pq_reserve_arena(uint8_t** buf, size_t* cap, uint64_t limit, size_t n) {
+    if (n > limit) return false;
+    if (!n) n = 1;
+    if (n <= *cap) return true;
+    size_t nc = *cap ? *cap : 4096;
+    while (nc < n) nc = nc > (size_t)limit/2 ? (size_t)limit : nc*2;
+    void* p = ray_realloc_raw(*buf, nc);
+    if (!p) return false;
+    *buf = p; *cap = nc; return true;
+}
+/* One reconstructed DBA value copied into that arena.  The floor makes a
+ * stored limit always at least PQ_ARENA_MIN, so it is authoritative. */
+static const char* pq_sym_arena_put(pq_column* c, const uint8_t* p, uint32_t len, size_t* off) {
+    uint64_t limit = c->arena_limit;
+    if ((uint64_t)c->sym_arena_len + len > limit) return "delta byte array expansion exceeds the memory budget";
+    if (!pq_reserve_arena(&c->sym_arena,&c->sym_arena_cap,limit,c->sym_arena_len + len)) return PQ_OOM_SYM_SCRATCH;
+    *off = c->sym_arena_len;
+    if (len) memcpy(c->sym_arena + c->sym_arena_len,p,len);
+    c->sym_arena_len += len;
+    return NULL;
+}
 /* A cursor is used by one decoder at a time. Flush each PLAIN batch before
  * advancing pages, so dictionary decoding may reuse the same heap scratch. */
 static pq_symbol_scratch* pq_symbols(pq_column* c) {
     if (!c->symbols) c->symbols = ray_alloc_raw(sizeof(*c->symbols));
     return c->symbols;
+}
+/* A symbol column chunk with PLAIN pages as the seeding reads it
+ * (pq_seed_read_values): every string the decoder meets, in order (its
+ * dictionary page's entries, then its rows'), each with the position its
+ * domain already gives it (looked up without the domain's lock), or -1 and
+ * its bytes copied out of the page for the in-order interning
+ * (pq_seed_intern), which gives repeats their first one's position. */
+typedef struct pq_seed_list {
+    char* bytes; size_t used, bcap;
+    uint64_t* off; uint64_t* hash; uint32_t* len; int64_t* pos;
+    int64_t n, cap;
+    ray_sym_domain_t* dom;
+} pq_seed_list;
+static void pq_seed_list_free(pq_seed_list* l) {
+    ray_free_raw(l->bytes); ray_free_raw(l->off); ray_free_raw(l->hash); ray_free_raw(l->len); ray_free_raw(l->pos);
+    memset(l,0,sizeof(*l));
+}
+/* Up to 8192 strings met, in order; entry: each one's entry. */
+static bool pq_seed_add(pq_seed_list* l, int64_t n, const char* const* strs, const size_t* lens, const uint64_t* hashes,
+                        int64_t* entry) {
+    if (l->n+n > l->cap) {
+        int64_t cap = l->cap ? l->cap : 8192;
+        while (cap < l->n+n) cap *= 2;
+        uint64_t* off = ray_alloc_raw((size_t)cap*sizeof(*off)); uint64_t* hash = ray_alloc_raw((size_t)cap*sizeof(*hash));
+        uint32_t* len = ray_alloc_raw((size_t)cap*sizeof(*len)); int64_t* pos = ray_alloc_raw((size_t)cap*sizeof(*pos));
+        if (!off || !hash || !len || !pos) { ray_free_raw(off); ray_free_raw(hash); ray_free_raw(len); ray_free_raw(pos); return false; }
+        if (l->n) {
+            memcpy(off,l->off,(size_t)l->n*sizeof(*off)); memcpy(hash,l->hash,(size_t)l->n*sizeof(*hash));
+            memcpy(len,l->len,(size_t)l->n*sizeof(*len)); memcpy(pos,l->pos,(size_t)l->n*sizeof(*pos));
+        }
+        ray_free_raw(l->off); ray_free_raw(l->hash); ray_free_raw(l->len); ray_free_raw(l->pos);
+        l->off = off; l->hash = hash; l->len = len; l->pos = pos; l->cap = cap;
+    }
+    int64_t* found = l->pos+l->n;
+    if (!ray_sym_domain_find_batch64(l->dom,n,strs,lens,hashes,found))
+        for (int64_t i = 0; i < n; i++) found[i] = -1;
+    size_t need = 0;
+    for (int64_t i = 0; i < n; i++) {
+        if (strs[i] && lens[i] > UINT32_MAX) return false;
+        if (found[i] < 0 && strs[i]) need += lens[i];
+    }
+    if (l->used+need > l->bcap) {
+        size_t cap = l->bcap ? l->bcap : 1 << 16;
+        while (cap < l->used+need) cap *= 2;
+        char* b = ray_alloc_raw(cap);
+        if (!b) return false;
+        if (l->used) memcpy(b,l->bytes,l->used);
+        ray_free_raw(l->bytes); l->bytes = b; l->bcap = cap;
+    }
+    for (int64_t i = 0; i < n; i++) {
+        int64_t e = l->n+i;
+        size_t len = strs[i] ? lens[i] : 0;
+        l->len[e] = (uint32_t)len; l->hash[e] = hashes[i]; l->off[e] = l->used;
+        if (found[i] < 0 && len) { memcpy(l->bytes+l->used,strs[i],len); l->used += len; }
+        entry[i] = e;
+    }
+    l->n += n;
+    return true;
+}
+/* A cursor's budget-derived state, set when the reader (or a forked reader)
+ * is created: the DELTA_BYTE_ARRAY arena's ceiling. */
+static void pq_cursor_budget(pq_column* c) {
+    c->arena_limit = pq_arena_limit();
 }
 typedef struct { int64_t lo, hi; } pq_interval;
 struct ray_parquet {
@@ -462,6 +867,7 @@ struct ray_parquet {
     bool failed, emitted, borrowed, filter_nulls;
     uint8_t compress;     /* the import's compress option (ray_compress_t; 0 = absent) */
     bool symcol;          /* the import's symfile 'column option: a symbol file per column */
+    bool reproducible;    /* the import's reproducible option: chunks with PLAIN pages seeded too (#1706) */
 };
 static bool pq_reserve(uint8_t** buf, size_t* cap, size_t n) {
     if (n > PQ_MAX_PAGE) return false;
@@ -598,9 +1004,13 @@ static bool pq_schema_type(pq_schema* s, pq_span* f) {
 void ray_parquet_close(ray_parquet_t* r) {
     if (!r) return;
     if (r->cursors) for (int64_t i = 0; i < r->nselected; i++) {
-        ray_free_raw(r->cursors[i].page); ray_free_raw(r->cursors[i].dict);
-        ray_free_raw(r->cursors[i].strings); ray_free_raw(r->cursors[i].symbol_ids);
+        ray_free_raw(r->cursors[i].page);
+        if (!r->cursors[i].dict_borrowed) {
+            ray_free_raw(r->cursors[i].dict);
+            ray_free_raw(r->cursors[i].strings); ray_free_raw(r->cursors[i].symbol_ids);
+        }
         ray_free_raw(r->cursors[i].symbols);
+        ray_free_raw(r->cursors[i].rebuild); ray_free_raw(r->cursors[i].sym_arena);
     }
     ray_free_raw(r->cursors); ray_free_raw(r->selected); ray_free_raw(r->excluded);
     if (!r->borrowed) {
@@ -661,7 +1071,7 @@ static ray_t* pq_open_impl(const char* path, ray_t* columns, int64_t batch_rows,
     if (!pq_element(&sc, 12, &root) || !pq_fields(root,sf,11) || sf[1].type ||
         !pq_num(sf[5],&r->ncols) || r->ncols < 1 || r->ncols > PQ_MAX_COLS) goto fail;
     r->schema = ray_calloc_raw((size_t)r->ncols*sizeof(*r->schema));
-    if (!r->schema) { err = "schema allocation failed"; goto fail; }
+    if (!r->schema) goto oom;
     err = "malformed schema";
     for (int64_t i = 0; i < r->ncols; i++) {
         pq_span se; const uint8_t* name; size_t len;
@@ -683,7 +1093,7 @@ static ray_t* pq_open_impl(const char* path, ray_t* columns, int64_t batch_rows,
         }
         r->nleaves += col->leaves;
         r->schema[i].name = ray_sym_intern((const char*)name,len);
-        if (r->schema[i].name < 0) goto fail;
+        if (r->schema[i].name < 0) goto oom;   /* the interning's allocation failed */
         for (int64_t j = 0; j < i; j++) if (r->schema[j].name == r->schema[i].name) goto fail;
     }
     if (sc.p != sc.end) goto fail;
@@ -692,7 +1102,7 @@ static ray_t* pq_open_impl(const char* path, ray_t* columns, int64_t batch_rows,
     if (gc.bad || gt != 12 || ng > PQ_MAX_FOOTER/sizeof(pq_span)) goto fail;
     r->ngroups = (int64_t)ng;
     r->groups = ray_calloc_raw((size_t)(ng ? ng : 1)*sizeof(*r->groups));
-    if (!r->groups) goto fail;
+    if (!r->groups) goto oom;
     int64_t total = 0;
     err = "invalid row group metadata";
     for (uint64_t i = 0; i < ng; i++) {
@@ -709,7 +1119,8 @@ static ray_t* pq_open_impl(const char* path, ray_t* columns, int64_t batch_rows,
     if (r->nselected > r->ncols) goto fail;
     r->selected = ray_alloc_raw((size_t)r->ncols*sizeof(*r->selected));
     r->cursors = ray_calloc_raw((size_t)r->ncols*sizeof(*r->cursors));
-    if (!r->selected || !r->cursors) goto fail;
+    if (!r->selected || !r->cursors) goto oom;
+    for (int64_t i = 0; i < r->ncols; i++) pq_cursor_budget(&r->cursors[i]);
     err = "unknown or duplicate projection column";
     for (int64_t i = 0; i < r->nselected; i++) {
         ray_t* cs = columns ? ray_sym_vec_cell(columns,i) : NULL;
@@ -727,6 +1138,8 @@ static ray_t* pq_open_impl(const char* path, ray_t* columns, int64_t batch_rows,
     *out = r; return NULL;
 fail:
     ray_parquet_close(r); return pq_error(err);
+oom:   /* an allocation failed: oom, not a message about the file (#1918) */
+    ray_parquet_close(r); return ray_error("oom",NULL);
 }
 
 ray_t* ray_parquet_range(ray_parquet_t* r, int64_t column, int64_t lo, int64_t hi) {
@@ -975,13 +1388,13 @@ static int64_t pq_group_batch(ray_parquet_t* r, int64_t g) {
 static ray_t* pq_col_error(const ray_parquet_t* r, const char* err, int64_t c) {
     if (c < 0) return pq_error(err);
     ray_t* name = ray_sym_str(r->schema[c].name);
-    return ray_error("parquet","%s (column %s)",err,name ? ray_str_ptr(name) : "?");
+    return ray_error(pq_msg_oom(err) ? "oom" : "parquet","%s (column %s)",err,name ? ray_str_ptr(name) : "?");
 }
 /* *bad: the schema column a column's error is of, -1 for the group's own. */
 static const char* pq_start_group(ray_parquet_t* r, int64_t* bad) {
     *bad = -1;
     pq_span* cols = ray_alloc_raw((size_t)r->ncols*sizeof(*cols));
-    if (!cols) return "row group allocation failed";
+    if (!cols) return PQ_OOM_ROW_GROUP;
     pq_span filter_chunk = {0};
     ray_free_raw(r->excluded); r->excluded = NULL; r->nexcluded = r->exclude_pos = 0;
     if (!pq_group_columns(r,r->group,cols,&r->group_left,r->filter_pos >= 0 ? &filter_chunk : NULL)) { ray_free_raw(cols); return "invalid column chunk metadata"; }
@@ -1016,6 +1429,10 @@ static const char* pq_start_group(ray_parquet_t* r, int64_t* bad) {
         c->chunk = (pq_cur){r->map+offset,r->map+offset+bytes,false};
         c->codec = (int)codec; c->page_left = 0; c->chunk_left = r->group_left;
         c->have_dict = false; c->dict_count = 0; c->optional = r->schema[r->selected[i]].optional;
+        c->delta.active = false;
+        c->str_delta = 0; c->rebuild_len = 0; c->rebuild_total = 0; c->sym_arena_len = 0;
+        c->last_aoff_valid = false;
+        c->payload_start = NULL; c->suffix_start = NULL;
         ray_free_raw(c->strings); c->strings = NULL;
         ray_free_raw(c->symbol_ids); c->symbol_ids = NULL;
     }
@@ -1024,9 +1441,10 @@ static const char* pq_start_group(ray_parquet_t* r, int64_t* bad) {
     ray_free_raw(cols); return err;
 }
 static bool pq_unpack(pq_column* c, const uint8_t* p, size_t n, size_t decoded, bool compressed, const uint8_t** out) {
+    c->oom = false;
     if (decoded > PQ_MAX_PAGE) return false;
     if (!compressed || !c->codec) { if (n != decoded) return false; *out = p; return true; }
-    if (!pq_reserve(&c->page,&c->page_cap,decoded)) return false;
+    if (!pq_reserve(&c->page,&c->page_cap,decoded)) { c->oom = true; return false; }   /* within the bound above */
     if (!pq_decompress(c->codec,p,n,c->page,decoded)) {
         c->lz4_multichunk = c->codec == 5 && pq_lz4_multichunk(p,n);
         return false;
@@ -1037,8 +1455,9 @@ static bool pq_unpack(pq_column* c, const uint8_t* p, size_t n, size_t decoded, 
  * straight into c->dict (not through c->page and a copy), or copied there
  * when stored. */
 static bool pq_dictionary(pq_column* c, pq_schema* s, const uint8_t* payload, size_t size, size_t n, int64_t count) {
+    c->oom = false;
     if (c->have_dict || count < 0 || (uint64_t)count > PQ_MAX_PAGE/sizeof(pq_string)) return false;
-    if (!pq_reserve(&c->dict,&c->dict_cap,n)) return false;
+    if (!pq_reserve(&c->dict,&c->dict_cap,n)) { c->oom = n <= PQ_MAX_PAGE; return false; }
     if (c->codec) {
         if (!pq_decompress(c->codec,payload,size,c->dict,n)) {
             c->lz4_multichunk = c->codec == 5 && pq_lz4_multichunk(payload,size);
@@ -1050,7 +1469,7 @@ static bool pq_dictionary(pq_column* c, pq_schema* s, const uint8_t* payload, si
     c->dict_count = count; c->have_dict = true;
     if (s->physical == 6) {
         c->strings = ray_calloc_raw((size_t)(count ? count : 1)*sizeof(*c->strings));
-        if (!c->strings) return false;
+        if (!c->strings) { c->oom = true; return false; }
         pq_cur p = {c->dict,c->dict+n,false};
         for (int64_t i = 0; i < count; i++) {
             const uint8_t* len; const uint8_t* str;
@@ -1063,9 +1482,9 @@ static bool pq_dictionary(pq_column* c, pq_schema* s, const uint8_t* payload, si
         if (p.p != p.end) return false;
         if (s->import_domain) {
             c->symbol_ids = ray_alloc_raw((size_t)(count ? count : 1)*sizeof(*c->symbol_ids));
-            if (!c->symbol_ids) return false;
+            if (!c->symbol_ids) { c->oom = true; return false; }
             pq_symbol_scratch* scratch = pq_symbols(c);
-            if (!scratch) return false;
+            if (!scratch) { c->oom = true; return false; }
             const char** strings = scratch->strings; size_t* lengths = scratch->lengths;
             uint64_t* hashes = scratch->hashes;
             for (int64_t off = 0; off < count; off += 8192) {
@@ -1074,7 +1493,10 @@ static bool pq_dictionary(pq_column* c, pq_schema* s, const uint8_t* payload, si
                     strings[i] = (const char*)c->strings[off+i].p; lengths[i] = c->strings[off+i].n;
                     hashes[i] = ray_hash_bytes(strings[i],lengths[i]);
                 }
-                if (!ray_sym_domain_intern_batch64(s->import_domain,n,strings,lengths,hashes,c->symbol_ids+off)) return false;
+                if (c->seed) {   /* collected: an entry's id is its entry + 1 (0: null) */
+                    if (!pq_seed_add(c->seed,n,strings,lengths,hashes,c->symbol_ids+off)) { c->oom = true; return false; }
+                    for (int64_t i = 0; i < n; i++) c->symbol_ids[off+i]++;
+                } else if (!ray_sym_domain_intern_batch64(s->import_domain,n,strings,lengths,hashes,c->symbol_ids+off)) { c->oom = true; return false; }
             }
         }
         return true;
@@ -1125,6 +1547,10 @@ static const char* pq_page(pq_column* c, pq_schema* s, int64_t* skip, int64_t ad
     while (c->chunk.p < c->chunk.end) {
         pq_span f[10];
         c->page_all_present = false;
+        c->delta.active = false;
+        c->str_delta = 0; c->rebuild_len = 0; c->rebuild_total = 0;
+        c->payload_start = NULL; c->suffix_start = NULL;
+        c->sym_arena_len = 0; c->last_aoff_valid = false;
         int64_t raw, size;
         const uint8_t* payload;
         const char* perr = pq_page_take(&c->chunk,f,&raw,&size,&payload);
@@ -1146,13 +1572,13 @@ static const char* pq_page(pq_column* c, pq_schema* s, int64_t* skip, int64_t ad
         const uint8_t* data = NULL; pq_span h[9]; int64_t count, encoding;
         c->bool_bit = 0; c->bool_rle = false; c->page_nulls = 0; c->expected_nulls = -1;
         if (kind == 2) {
-            if (!pq_dict_page(c,s,f,payload,size,raw,&count)) return c->lz4_multichunk ? PQ_MULTICHUNK_ERR : "invalid dictionary page";
+            if (!pq_dict_page(c,s,f,payload,size,raw,&count)) return PQ_PAGE_ERR(c,"invalid dictionary page");
             continue;
         }
         if (kind == 0) {
             if (!pq_fields(f[5],h,9) || !pq_num(h[1],&count) || !pq_num(h[2],&encoding) ||
                 (c->optional && pq_get(h[3],-1) != 3) ||
-                !pq_unpack(c,payload,(size_t)size,(size_t)raw,true,&data)) return c->lz4_multichunk ? PQ_MULTICHUNK_ERR : "invalid v1 data page";
+                !pq_unpack(c,payload,(size_t)size,(size_t)raw,true,&data)) return PQ_PAGE_ERR(c,"invalid v1 data page");
             c->values = (pq_cur){data,data+raw,false};
             if (c->optional) {
                 const uint8_t* p; const uint8_t* levels;
@@ -1167,7 +1593,7 @@ static const char* pq_page(pq_column* c, pq_schema* s, int64_t* skip, int64_t ad
                 !pq_num(h[6],&rl) || dl < 0 || rl != 0 || dl > size || dl > raw ||
                 (!c->optional && dl) || (h[7].type && h[7].type != 1 && h[7].type != 2)) return "invalid v2 data page";
             c->defs = (pq_rle){.c={payload,payload+dl,false},.width=1};
-            if (!pq_unpack(c,payload+dl,(size_t)(size-dl),(size_t)(raw-dl),h[7].type != 2,&data)) return c->lz4_multichunk ? PQ_MULTICHUNK_ERR : "invalid v2 compressed values";
+            if (!pq_unpack(c,payload+dl,(size_t)(size-dl),(size_t)(raw-dl),h[7].type != 2,&data)) return PQ_PAGE_ERR(c,"invalid v2 compressed values");
             c->values = (pq_cur){data,data+raw-dl,false};
             c->expected_nulls = nulls;
         } else return "unsupported page type";
@@ -1182,8 +1608,24 @@ static const char* pq_page(pq_column* c, pq_schema* s, int64_t* skip, int64_t ad
             c->bool_rle = true; c->encoding = 0; c->page_left = count;
             return NULL;
         }
-        if (encoding != 0 && encoding != 2 && encoding != 8) return "unsupported value encoding (supported: plain, dictionary, RLE booleans)";
+        /* DELTA_BINARY_PACKED on INT32/INT64; the byte-array encodings on
+         * BYTE_ARRAY.  The raw code stays in c->encoding. */
+        bool delta = encoding == 5;
+        bool dstr = encoding == 6 || encoding == 7;
+        if (delta && s->physical != 1 && s->physical != 2) return PQ_DELTA_SUPPORTED;
+        if (dstr && s->physical != 6) return PQ_DELTA_SUPPORTED;
+        if (encoding != 0 && encoding != 2 && encoding != 8 && !delta && !dstr) return PQ_DELTA_SUPPORTED;
         c->encoding = (int)encoding; c->page_left = count;
+        if (delta) {
+            const char* derr = pq_delta_init(&c->delta,s,&c->values);
+            if (derr) return derr;
+            return NULL;
+        }
+        if (dstr) {
+            const char* derr = pq_str_delta_page(c,s,(int)encoding,count);
+            if (derr) return derr;
+            return NULL;
+        }
         if (!encoding && c->optional && pq_optional_bulk(s)) {
             int64_t reach = skip ? *skip : admit;
             if (reach > count) reach = count;
@@ -1266,7 +1708,7 @@ static const char* pq_put_value(ray_t** vp, int64_t row, pq_schema* s, const uin
         if (s->physical == 7) return PQ_PUT_FAIL;
         if (s->strict && s->converted == 0 && !pq_utf8(p,len)) return PQ_PUT_FAIL;
         ray_t* next = ray_str_vec_set(v,row,(const char*)p,len);
-        if (!next || RAY_IS_ERR(next)) { if (next) ray_release(next); return PQ_PUT_FAIL; }
+        if (!next || RAY_IS_ERR(next)) { if (next) ray_error_free(next); return PQ_OOM_VALUE; }
         *vp = v = next; break;
     }
     default: return PQ_PUT_FAIL;
@@ -1362,11 +1804,17 @@ static bool pq_plain_double(ray_t* v, int64_t row, const uint8_t* p, int64_t n) 
  * pages intern bounded batches before their decompression buffer is reused. */
 static const char* pq_decode_symbols(pq_column* c, pq_schema* s, ray_t** out, int64_t rows) {
     pq_symbol_scratch* scratch = pq_symbols(c);
-    if (!scratch) return "symbol scratch allocation failed";
+    if (!scratch) return PQ_OOM_SYM_SCRATCH;
     ray_t* v = ray_sym_vec_new(RAY_SYM_W32,rows);
-    if (!v || RAY_IS_ERR(v)) { if (v) ray_release(v); return "symbol vector allocation failed"; }
+    if (!v || RAY_IS_ERR(v)) { if (v) ray_error_free(v); return PQ_OOM_SYM_VECTOR; }
     v->sym_domain = s->import_domain; ray_sym_domain_retain(v->sym_domain);
     v->len = rows; *out = v; uint32_t* dst = ray_data(v);
+    if (c->pre) {   /* seeded: the rows' positions, the pages read already */
+        memcpy(dst,c->pre,(size_t)rows*sizeof(*dst));
+        for (int64_t i = 0; i < rows; i++) if (!dst[i]) { v->attrs |= RAY_ATTR_HAS_NULLS; break; }
+        c->pre += rows;
+        return NULL;
+    }
     const char** strings = scratch->strings; size_t* lengths = scratch->lengths;
     uint64_t* hashes = scratch->hashes;
     int64_t* ids = scratch->ids; int64_t* positions = scratch->positions;
@@ -1376,6 +1824,43 @@ static const char* pq_decode_symbols(pq_column* c, pq_schema* s, ray_t** out, in
         int64_t n = rows-at < c->page_left ? rows-at : c->page_left, count = 0;
         if (n > 8192) n = 8192;
         for (int64_t i = 0; i < n; i++) {
+            if (c->delta.active) {
+                uint32_t present = 1;
+                if (c->optional && (!pq_rle_next(&c->defs,&present) || present > 1)) return "invalid definition levels";
+                if (!present) { dst[at+i] = 0; v->attrs |= RAY_ATTR_HAS_NULLS; c->page_nulls++; continue; }
+                /* DELTA_BINARY_PACKED is a numeric encoding only; the page
+                 * gate refuses it on a symbol column. */
+                return "unsupported value encoding (delta binary packed on a symbol column)";
+            }
+            if (c->str_delta) {
+                uint32_t present = 1;
+                if (c->optional && (!pq_rle_next(&c->defs,&present) || present > 1)) return "invalid definition levels";
+                if (!present) { dst[at+i] = 0; v->attrs |= RAY_ATTR_HAS_NULLS; c->page_nulls++; continue; }
+                const uint8_t* p; uint32_t len;
+                bool same;
+                const char* derr = pq_str_delta_next(c,s,&p,&len,&same);
+                if (derr) return derr;
+                if (s->strict && (!len || (s->converted == 0 && !pq_utf8(p,len))))
+                    return "nonnull text is empty or invalid UTF-8";
+                if (c->str_delta == 7) {
+                    size_t off;
+                    if (same && c->last_aoff_valid) {
+                        /* The page repeats the previous value: the arena copy
+                         * already holds these bytes. */
+                        off = c->last_aoff;
+                    } else {
+                        const char* aerr = pq_sym_arena_put(c,p,len,&off);
+                        if (aerr) return aerr;
+                        c->last_aoff = off; c->last_aoff_valid = true;
+                    }
+                    scratch->aoffs[count] = off;
+                    strings[count] = NULL;   /* filled from the arena before interning */
+                } else strings[count] = (const char*)p;
+                lengths[count] = len;
+                hashes[count] = ray_hash_bytes((const char*)p,len);
+                positions[count++] = at+i;
+                continue;
+            }
             if (!c->optional && c->encoding && c->ids.left && !c->ids.packed) {
                 uint32_t id = c->ids.value;
                 if (id >= c->dict_count || !c->symbol_ids) return "invalid symbol dictionary index";
@@ -1409,18 +1894,27 @@ static const char* pq_decode_symbols(pq_column* c, pq_schema* s, ray_t** out, in
                 hashes[count] = ray_hash_bytes(p,len); positions[count++] = at+i;
             }
         }
-        if (count) {
-            if (!ray_sym_domain_intern_batch64(s->import_domain,count,strings,lengths,hashes,ids)) return "symbol domain allocation failed";
+        if (count && c->str_delta == 7)   /* the arena moved as it grew */
+            for (int64_t j = 0; j < count; j++) strings[j] = (const char*)(c->sym_arena + scratch->aoffs[j]);
+        if (count && c->seed) {   /* collected: a row's id is its entry + 1 */
+            if (!pq_seed_add(c->seed,count,strings,lengths,hashes,ids)) return PQ_OOM_SYM_SEED;
+            for (int64_t i = 0; i < count; i++) dst[positions[i]] = (uint32_t)ids[i]+1;
+        } else if (count) {
+            if (!ray_sym_domain_intern_batch64(s->import_domain,count,strings,lengths,hashes,ids)) return PQ_OOM_SYM_DOMAIN;
             for (int64_t i = 0; i < count; i++) {
                 if (ids[i] < 0 || (uint64_t)ids[i] >= UINT32_MAX) return "symbol domain exceeds W32";
                 dst[positions[i]] = (uint32_t)ids[i]; if (!ids[i]) v->attrs |= RAY_ATTR_HAS_NULLS;
             }
         }
+        c->sym_arena_len = 0;   /* interned, so this collection's copies can go */
+        c->last_aoff_valid = false;
         at += n; c->page_left -= n; c->chunk_left -= n;
         if (!c->page_left) {
             if (c->optional && !pq_rle_done(&c->defs)) return "excess definition levels";
             if (c->expected_nulls >= 0 && c->page_nulls != c->expected_nulls) return "v2 null count mismatch";
-            if (c->encoding) { if (!pq_rle_done(&c->ids)) return "excess dictionary indices"; }
+            if (c->str_delta) { const char* derr = pq_str_delta_done(c); if (derr) return derr; }
+            else if (c->delta.active) { const char* derr = pq_delta_done(c); if (derr) return derr; }
+            else if (c->encoding) { if (!pq_rle_done(&c->ids)) return "excess dictionary indices"; }
             else if (c->values.p != c->values.end) return "excess string values";
             if (!c->chunk_left && c->chunk.p != c->chunk.end) return "excess column pages";
         }
@@ -1430,13 +1924,48 @@ static const char* pq_decode_symbols(pq_column* c, pq_schema* s, ray_t** out, in
 static const char* pq_decode(pq_column* c, pq_schema* s, ray_t** out, int64_t rows) {
     if (s->import_domain) return pq_decode_symbols(c,s,out,rows);
     ray_t* v = ray_vec_new((int8_t)s->type,rows);
-    if (!v || RAY_IS_ERR(v)) { if (v) ray_release(v); return "vector allocation failed"; }
+    if (!v || RAY_IS_ERR(v)) { if (v) ray_error_free(v); return PQ_OOM_VECTOR; }
     v->len = rows; *out = v;
     if (v->type == RAY_STR) memset(ray_data(v),0,(size_t)rows*sizeof(ray_str_t));
     for (int64_t i = 0; i < rows; i++) {
         if (!(i&1023) && ray_interrupted()) return "scan interrupted";
         if (!c->page_left) { const char* err = pq_page(c,s,NULL,rows-i); if (err) return err; }
-        if (!c->optional && c->encoding && c->ids.left && !c->ids.packed) {
+        if (c->delta.active) {
+            uint32_t present = 1;
+            if (c->optional && (!pq_rle_next(&c->defs,&present) || present > 1)) return "invalid definition levels";
+            if (!present) {
+                if (ray_vec_set_null_checked(v,i,true) != RAY_OK) return "unrepresentable null";
+                c->page_nulls++;
+            } else {
+                int64_t x;
+                const char* derr = pq_delta_next(&c->delta,s,&x);
+                if (derr) return derr;
+                uint8_t buf[8];
+                if (s->physical == 1) { int32_t y = (int32_t)x; memcpy(buf,&y,4); }
+                else memcpy(buf,&x,8);
+                const char* perr = pq_put_value(&v,i,s,buf,s->physical == 1 ? 4 : 8);
+                if (perr) return perr;
+                *out = v;
+            }
+        } else if (c->str_delta) {
+            uint32_t present = 1;
+            if (c->optional && (!pq_rle_next(&c->defs,&present) || present > 1)) return "invalid definition levels";
+            if (!present) {
+                if (ray_vec_set_null_checked(v,i,true) != RAY_OK) return "unrepresentable null";
+                c->page_nulls++;
+            } else {
+                const uint8_t* p; uint32_t len;
+                const char* derr = pq_str_delta_next(c,s,&p,&len,NULL);
+                if (derr) return derr;
+                if (len > PQ_MAX_PAGE) return PQ_PUT_FAIL;
+                /* DELTA pages bypass the per-value PLAIN arm that carries
+                 * the batch pool bound. */
+                if (PQ_STRCOL(s) && v->str_pool && (uint64_t)v->str_pool->len+len > PQ_POOL_MAX) return "batch string pool exceeds 4 GiB";
+                const char* perr = pq_put_value(&v,i,s,p,len);
+                if (perr) return perr;
+                *out = v;
+            }
+        } else if (!c->optional && c->encoding && c->ids.left && !c->ids.packed) {
             uint32_t id = c->ids.value;
             if (id >= c->dict_count) return "dictionary index out of range";
             int64_t n = rows-i < c->page_left ? rows-i : c->page_left;
@@ -1517,7 +2046,8 @@ static const char* pq_decode(pq_column* c, pq_schema* s, ray_t** out, int64_t ro
                     /* PLAIN bytes land in the batch directly; definition
                      * traversal, null/empty and strict rules are unchanged. */
                     if (s->strict && s->converted == 0 && !pq_utf8(p,len)) return PQ_PUT_FAIL;
-                    if (pq_str_plain_put(v,i,p,len) != RAY_OK) return PQ_PUT_FAIL;
+                    ray_err_t pe = pq_str_plain_put(v,i,p,len);
+                    if (pe != RAY_OK) return pe == RAY_ERR_OOM ? PQ_OOM_VALUE : PQ_PUT_FAIL;
                     if (!len) {
                         v->attrs |= RAY_ATTR_HAS_NULLS;
                         if (s->strict) return PQ_PUT_FAIL;
@@ -1533,16 +2063,27 @@ static const char* pq_decode(pq_column* c, pq_schema* s, ray_t** out, int64_t ro
         if (!c->page_left) {
             if (c->optional && !pq_rle_done(&c->defs)) return "excess definition levels";
             if (c->expected_nulls >= 0 && c->page_nulls != c->expected_nulls) return "v2 null count mismatch";
-            if (c->encoding) { if (!pq_rle_done(&c->ids)) return "excess dictionary indices"; }
+            if (c->str_delta) { const char* derr = pq_str_delta_done(c); if (derr) return derr; }
+            else if (c->delta.active) { const char* derr = pq_delta_done(c); if (derr) return derr; }
+            else if (c->encoding) { if (!pq_rle_done(&c->ids)) return "excess dictionary indices"; }
             else if (c->bool_rle) { if (!pq_rle_done(&c->ids)) return "excess RLE boolean data"; }
             else if (s->physical == 0) { if ((c->bool_bit+7)/8 != (uint64_t)(c->values.end-c->values.p)) return "excess boolean data"; }
             else if (c->values.p != c->values.end) return "excess plain data";
             if (!c->chunk_left && c->chunk.p != c->chunk.end) return "excess column pages";
         }
     }
+    /* A FLOAT or DOUBLE infinity is the float null (#1769), whatever page
+     * encoding wrote it; under strict import it collides with the null, as
+     * a NaN does. */
+    if ((s->physical == 4 || s->physical == 5) && *out &&
+        ray_vec_float_noinf(*out, 0, rows) && s->strict)
+        return PQ_PUT_FAIL;
     return NULL;
 }
 static const char* pq_discard(pq_column* c, pq_schema* s, int64_t rows) {
+    /* seeded rows' positions (pq_shared_dict.rows) stand for the chunk's
+     * pages: stepping over rows steps over theirs, no page read */
+    if (c->pre) { c->pre += rows; return NULL; }
     while (rows) {
         if (ray_interrupted()) return "scan interrupted";
         if (!c->page_left) {
@@ -1574,10 +2115,10 @@ static const char* pq_decode_column(ray_parquet_t* r, int64_t i, ray_t** out, in
 }
 static const char* pq_intern_selected(pq_column* c, ray_t** vector, ray_sym_domain_t* domain) {
     pq_symbol_scratch* scratch = pq_symbols(c);
-    if (!scratch) return "symbol scratch allocation failed";
+    if (!scratch) return PQ_OOM_SYM_SCRATCH;
     ray_t* src = *vector;
     ray_t* dst = ray_sym_vec_new(RAY_SYM_W32,src->len);
-    if (!dst || RAY_IS_ERR(dst)) { if (dst) ray_release(dst); return "symbol allocation failed"; }
+    if (!dst || RAY_IS_ERR(dst)) { if (dst) ray_error_free(dst); return PQ_OOM_SYMBOL; }
     dst->sym_domain = domain; ray_sym_domain_retain(domain); dst->len = src->len;
     const char** strings = scratch->strings; size_t* lengths = scratch->lengths;
     uint64_t* hashes = scratch->hashes; int64_t* ids = scratch->ids;
@@ -1588,7 +2129,7 @@ static const char* pq_intern_selected(pq_column* c, ray_t** vector, ray_sym_doma
             hashes[i] = ray_hash_bytes(strings[i],lengths[i]);
         }
         if (!ray_sym_domain_intern_batch64(domain,n,strings,lengths,hashes,ids)) {
-            ray_release(dst); return "symbol domain allocation failed";
+            ray_release(dst); return PQ_OOM_SYM_DOMAIN;
         }
         for (int64_t i = 0; i < n; i++) {
             if (ids[i] < 0 || (uint64_t)ids[i] >= UINT32_MAX) { ray_release(dst); return "symbol domain exceeds W32"; }
@@ -1653,7 +2194,7 @@ ray_t* ray_parquet_next(ray_parquet_t* r) {
     ray_pool_t* pool = rows >= 4096 && r->nselected > 1 ? ray_pool_get() : NULL;
     if (ray_pool_par_dispatch_ok(pool,rows,4096)) {
         errors = ray_calloc_raw((size_t)r->nselected*sizeof(*errors));
-        if (!errors) { err = "task allocation failed"; goto fail; }
+        if (!errors) { err = PQ_OOM_TASK; goto fail; }
         pq_work work = {r,cols,errors,rows};
         ray_pool_dispatch_n(pool,pq_decode_task,&work,(uint32_t)r->nselected);
         r->parallel_batches++;
@@ -1667,7 +2208,7 @@ ray_t* ray_parquet_next(ray_parquet_t* r) {
     int64_t kept = rows;
     if (r->filter_pos >= 0 && rows) {
         keep = ray_alloc_raw((size_t)rows);
-        if (!keep) { err = "selection allocation failed"; goto fail; }
+        if (!keep) { err = PQ_OOM_SELECTION; goto fail; }
         ray_t* f = cols[r->filter_pos]; kept = 0;
         for (int64_t i = 0; i < rows; i++) {
             int64_t value = f->type == RAY_I16 ? ((int16_t*)ray_data(f))[i] :
@@ -1678,7 +2219,7 @@ ray_t* ray_parquet_next(ray_parquet_t* r) {
     }
     if (r->text_pattern && rows) {
         if (!keep) keep = ray_alloc_raw((size_t)rows);
-        if (!keep) { err = "selection allocation failed"; goto fail; }
+        if (!keep) { err = PQ_OOM_SELECTION; goto fail; }
         const char* pat = ray_str_ptr(r->text_pattern); size_t pn = ray_str_len(r->text_pattern);
         ray_glob_compiled_t compiled = ray_glob_compile(pat,pn);
         kept = 0;
@@ -1705,7 +2246,7 @@ ray_t* ray_parquet_next(ray_parquet_t* r) {
             v = cols[c];
         }
         tbl = ray_table_add_col(tbl,r->schema[r->selected[c]].name,v);
-        if (!tbl || RAY_IS_ERR(tbl)) { err = "table allocation failed"; goto fail; }
+        if (!tbl || RAY_IS_ERR(tbl)) { err = PQ_OOM_TABLE; goto fail; }
     }
     r->group_left -= rows; r->emitted = true;
     for (int64_t c = 0; c < r->nselected; c++) ray_release(cols[c]);
@@ -1714,7 +2255,8 @@ ray_t* ray_parquet_next(ray_parquet_t* r) {
 fail:
     for (int64_t c = 0; c < r->nselected; c++) if (cols[c]) ray_release(cols[c]);
     ray_free_raw(cols); ray_free_raw(keep); ray_free_raw(errors);
-    if (tbl) ray_release(tbl);
+    if (tbl && RAY_IS_ERR(tbl)) ray_error_free(tbl);   /* a failed add_col: its error, the table consumed */
+    else if (tbl) ray_release(tbl);
     r->failed = true;
     if (ray_interrupted()) return ray_error("cancel","parquet scan interrupted");
     return pq_col_error(r,err,bad_col >= 0 ? r->selected[bad_col] : -1);
@@ -1727,10 +2269,17 @@ static ray_t* pq_option(ray_t* options, const char* name) {
     if (!key || RAY_IS_ERR(key)) return key;
     ray_t* result = ray_dict_get(options,key); ray_release(key); return result;
 }
+/* An option's value let go: a value released, or the error of a failed key
+ * allocation freed (a release leaves an error, #1916). */
+static void pq_drop(ray_t* v) {
+    if (v && RAY_IS_ERR(v)) ray_error_free(v);
+    else if (v) ray_release(v);
+}
 static ray_t* pq_import_types(ray_parquet_t* r, ray_t* types);
 static ray_t* pq_strict_option(ray_parquet_t* r, ray_t* options) {
     ray_t* strict = pq_option(options,"strict");
     if (!strict) return NULL;
+    if (RAY_IS_ERR(strict)) return strict;   /* the lookup itself failed: its error, owned here */
     bool valid = strict->type == -RAY_BOOL;
     if (valid) for (int64_t c = 0; c < r->ncols; c++) r->schema[c].strict = strict->b8 != 0;
     ray_release(strict);
@@ -1760,23 +2309,34 @@ static ray_t* pq_open_options(const char* path, ray_t* options, ray_parquet_t** 
     ray_t* range = pq_option(options,"range");
     ray_t* types = pq_option(options,"types");
     ray_t* err = NULL;
-    if ((columns && RAY_IS_ERR(columns)) || (range && RAY_IS_ERR(range))) { err = pq_error("invalid scan options"); goto done; }
+    /* a lookup that failed answers its own error (oom), not one about the
+     * options (#1918) */
+    ray_t** got[] = { &columns, &range, &types };
+    for (int i = 0; i < 3; i++)
+        if (*got[i] && RAY_IS_ERR(*got[i])) {
+            if (!err) err = *got[i]; else ray_error_free(*got[i]);
+            *got[i] = NULL;
+        }
+    if (err) goto done;
     err = ray_parquet_open(path,columns,PQ_BATCH,out);
     if (!err) err = pq_scan_types(*out,types);
     if (!err) err = pq_strict_option(*out,options);
     if (err || !range) goto done;
     if (range->type != RAY_DICT) { err = pq_error("range must be {column: name min: lo max: hi}"); goto done; }
     ray_t* name = pq_option(range,"column"); ray_t* lo = pq_option(range,"min"); ray_t* hi = pq_option(range,"max");
-    if (!name || !lo || !hi || name->type != -RAY_SYM || lo->type != -RAY_I64 || hi->type != -RAY_I64)
+    ray_t** rgot[] = { &name, &lo, &hi };
+    for (int i = 0; i < 3; i++)   /* a failed lookup: its own error, as above */
+        if (*rgot[i] && RAY_IS_ERR(*rgot[i])) {
+            if (!err) err = *rgot[i]; else ray_error_free(*rgot[i]);
+            *rgot[i] = NULL;
+        }
+    if (err) {}
+    else if (!name || !lo || !hi || name->type != -RAY_SYM || lo->type != -RAY_I64 || hi->type != -RAY_I64)
         err = pq_error("range expects a symbol column and two I64 bounds");
     else err = ray_parquet_range(*out,name->i64,lo->i64,hi->i64);
-    if (name) ray_release(name);
-    if (lo) ray_release(lo);
-    if (hi) ray_release(hi);
+    pq_drop(name); pq_drop(lo); pq_drop(hi);
 done:
-    if (columns) ray_release(columns);
-    if (range) ray_release(range);
-    if (types) ray_release(types);
+    pq_drop(columns); pq_drop(range); pq_drop(types);
     if (err && *out) { ray_parquet_close(*out); *out = NULL; }
     return err;
 }
@@ -1796,10 +2356,12 @@ static ray_parquet_t* pq_group_reader(const ray_parquet_t* parent, int64_t group
     r->filter_nulls = parent->filter_nulls;
     r->compress = parent->compress;
     r->symcol = parent->symcol;
+    r->reproducible = parent->reproducible;
     r->text_pattern = parent->text_pattern; r->text_pos = parent->text_pos;
     r->selected = ray_alloc_raw((size_t)r->nselected*sizeof(*r->selected));
     r->cursors = ray_calloc_raw((size_t)r->nselected*sizeof(*r->cursors));
     if (!r->selected || !r->cursors) { ray_parquet_close(r); return NULL; }
+    for (int64_t i = 0; i < r->nselected; i++) pq_cursor_budget(&r->cursors[i]);
     memcpy(r->selected,parent->selected,(size_t)r->nselected*sizeof(*r->selected));
     return r;
 }
@@ -2003,7 +2565,8 @@ static ray_t* pq_import_types(ray_parquet_t* r, ray_t* types) {
         if (!keys || keys->type != RAY_SYM) return pq_error("import option keys must be symbols");
         for (int64_t i = 0; i < keys->len; i++) {
             ray_t* key = ray_sym_vec_cell(keys,i); const char* k = key ? ray_str_ptr(key) : NULL;
-            if (!k || (strcmp(k,"types") && strcmp(k,"strict") && strcmp(k,"rows") && strcmp(k,"compress") && strcmp(k,"symfile"))) return pq_error("unknown import option");
+            if (!k || (strcmp(k,"types") && strcmp(k,"strict") && strcmp(k,"rows") && strcmp(k,"compress") && strcmp(k,"symfile") &&
+                       strcmp(k,"reproducible"))) return pq_error("unknown import option");
         }
         ray_t* err = pq_strict_option(r,types);
         ray_t* rows = pq_option(types,"rows");
@@ -2027,12 +2590,26 @@ static ray_t* pq_import_types(ray_parquet_t* r, ray_t* types) {
             else r->compress = cmp->b8 ? RAY_COMPRESS_ON : RAY_COMPRESS_OFF;
         }
         if (cmp) ray_release(cmp);
+        ray_t* rep = pq_option(types,"reproducible");
+        if (rep && RAY_IS_ERR(rep)) {            /* the lookup itself failed */
+            if (!err) err = rep; else ray_error_free(rep);
+            rep = NULL;
+        }
+        if (!err && rep) {
+            if (rep->type != -RAY_BOOL) err = ray_error("domain","parquet: reproducible must be true or false");
+            else r->reproducible = rep->b8;
+        }
+        if (rep) ray_release(rep);
         if (!err) {
             ray_symfile_t layout;
             err = ray_symfile_opt_parse(types,&layout);
             if (!err) r->symcol = layout == RAY_SYMFILE_COLUMN;
         }
         ray_t* schema = pq_option(types,"types");
+        if (schema && RAY_IS_ERR(schema)) {      /* the lookup itself failed */
+            if (!err) err = schema; else ray_error_free(schema);
+            schema = NULL;
+        }
         if (!err && schema && schema->type != RAY_SYM) err = pq_error("types must be a symbol vector");
         if (!err) err = pq_import_types(r,schema);
         if (schema) ray_release(schema);
@@ -2066,9 +2643,10 @@ static ray_t* pq_import_types(ray_parquet_t* r, ray_t* types) {
  * that the groups of many small files run in parallel, not file by file. */
 /* A unit of work is one partition, or several of one row group, or, for small
  * groups, the whole groups [a,b) (positions in the batch's flat list of row
- * groups, across files) packed into one partition. A reader without a row
- * group is a unit of its own with a == b. */
-typedef struct { int f; int64_t a, b, part; } pq_unit;
+ * groups, across files) packed into one partition, or a slice of a large
+ * group: its rows [lo, lo+rows), from partition part on. A reader without a
+ * row group is a unit of its own with a == b. */
+typedef struct { int f; int64_t a, b, part, lo, rows; } pq_unit;   /* rows > 0: a slice (pq_write_slice) */
 typedef struct {
     ray_parquet_t* const* parents; /* the readers */
     const int64_t* starts;         /* per reader: its first flat group; nparents+1 entries */
@@ -2079,12 +2657,362 @@ typedef struct {
     bool durable;
     pq_task_msg* emsg;             /* the failed units' messages */
     int64_t* fail_at;              /* per packed unit: the flat group it failed in, else -1 */
+    struct pq_dicts* dicts;        /* the groups' dictionaries read before the tasks (slices, seeding), or NULL */
 } pq_native_work;
+/* A column chunk's dictionary page, decoded and interned once before the
+ * tasks run, for every reader of the group to borrow (pq_lend_dicts). */
+typedef struct {
+    uint8_t* dict; pq_string* strings; int64_t* symbol_ids;
+    int64_t count;
+    const uint8_t *at, *after; /* the page's start and the chunk past it; NULL: none, read as before */
+    uint32_t* rows;            /* or the chunk's rows' positions (seeded, PLAIN pages), from `at` to `after` */
+} pq_shared_dict;
+static void pq_dicts_free_one(pq_shared_dict* d) {
+    ray_free_raw(d->dict); ray_free_raw(d->strings); ray_free_raw(d->symbol_ids); ray_free_raw(d->rows);
+    memset(d,0,sizeof(*d));
+}
+typedef struct pq_dicts {
+    int64_t nsel;
+    pq_shared_dict* d;      /* [flat group * nsel + selected column] */
+    _Atomic(int64_t)* refs; /* per flat group: the units yet to finish with it */
+    int64_t* counts;        /* the domain's count before the groups and after each, or NULL */
+} pq_dicts;
+/* Whether a symbol column chunk (its metadata fields mf) holds strings
+ * outside its dictionary page: data pages not of dictionary ids, by its
+ * encoding stats, or no stats to say. */
+static int pq_value_pages(pq_span stats);
+static bool pq_chunk_values(const pq_span* mf) {
+    int64_t dict = pq_get(mf[11],-1), data = pq_get(mf[9],-1);
+    return dict < 4 || dict >= data || pq_value_pages(mf[13]) != 0;
+}
+/* The seeding (#1681): the dictionary pages of an import's symbol column
+ * chunks taken into their domains in the order one worker meets them,
+ * before the tasks that decode the chunks, so that every task finds its
+ * dictionary's strings there and the positions are the same at any worker
+ * count.  A chunk whose strings are all its dictionary page's (the
+ * encoding stats say so: pq_chunk_values) is seeded by that page.  One with
+ * strings outside it (PLAIN pages) is seeded only under the reproducible
+ * option (#1706), by decoding it whole: every string the decoder meets
+ * looked up, those not found copied out in order (pq_seed_list), each row
+ * given its entry; without the option its tasks intern its strings as they
+ * meet them, as before.  The chunks are read,
+ * hashed and looked up (against an import dictionary) in parallel, a
+ * window at a time, against the domain as the earlier windows left it, and
+ * their strings not found then interned in chunk order.  A page's ids, then
+ * its positions, or a decoded chunk's rows' positions (4 bytes a row), may
+ * be kept (`lend`) for the chunk's tasks to borrow instead of reading the
+ * chunk's pages again (within a sixty-fourth of memory, freed as the tasks
+ * finish with them); a symbol column's decode reads nothing else of them. */
+typedef struct {
+    ray_parquet_t* r; int64_t c;   /* the reader and the schema column */
+    pq_span meta; int64_t rows;    /* the chunk and its group's rows */
+    bool values;                   /* strings outside its dictionary page (the reproducible option): decoded whole */
+    bool lend;                     /* its ids kept as the positions, in `dict` (no strings), or its rows' */
+    int64_t count;                 /* the domain's count once its strings are in */
+    pq_shared_dict dict;           /* the page read (symbol_ids: the positions, -1 not found yet) */
+    const char** strs; size_t* lens; uint64_t* hashes;   /* its strings, while seeding */
+    const char* err;               /* the decoder's reason the page cannot be read, or NULL */
+    int64_t dict_entries;          /* its page's entries, or its strings met (the trace's) */
+    pq_seed_list* list;            /* values: its strings met, in order */
+    uint32_t* rowpos;              /* values: its rows' entries + 1 (0: null), then their positions */
+} pq_seed_job;
+static void pq_seed_job_scratch_free(pq_seed_job* j) {
+    ray_free_raw(j->strs); ray_free_raw(j->lens); ray_free_raw(j->hashes);
+    j->strs = NULL; j->lens = NULL; j->hashes = NULL;
+    if (j->list) { pq_seed_list_free(j->list); ray_free_raw(j->list); j->list = NULL; }
+}
+/* A chunk with PLAIN pages decoded whole as the decoder decodes it, its
+ * strings into j->list (pq_seed_list) and its rows' entries into j->rowpos:
+ * j->err on failure, the decoder's reason. */
+static void pq_seed_read_values(pq_seed_job* j, int64_t offset, int64_t bytes, int64_t codec) {
+    ray_parquet_t* r = j->r;
+    pq_column col;
+    memset(&col,0,sizeof(col));
+    pq_cursor_budget(&col);   /* the DBA arena's ceiling, as every reader cursor has */
+    col.metadata = j->meta;
+    col.chunk = (pq_cur){r->map+offset,r->map+offset+bytes,false};
+    col.codec = (int)codec; col.chunk_left = j->rows; col.optional = r->schema[j->c].optional;
+    pq_schema s = r->schema[j->c];
+    j->list = ray_calloc_raw(sizeof(*j->list));
+    j->rowpos = ray_alloc_raw((size_t)(j->rows ? j->rows : 1)*sizeof(*j->rowpos));
+    if (!j->list || !j->rowpos) { j->err = PQ_OOM_SYM_SEED; return; }
+    j->list->dom = s.import_domain;
+    col.seed = j->list;
+    j->dict.at = col.chunk.p; j->dict.after = col.chunk.end;   /* the whole chunk, when lent */
+    const char* err = NULL;
+    /* every page decoded (pq_discard would step over whole pages unread) */
+    for (int64_t at = 0; at < j->rows && !err;) {
+        int64_t n = j->rows-at < PQ_BATCH ? j->rows-at : PQ_BATCH;
+        ray_t* v = NULL;
+        err = ray_interrupted() ? "scan interrupted" : pq_decode(&col,&s,&v,n);
+        if (!err) {
+            const uint32_t* e = ray_data(v);
+            memcpy(j->rowpos+at,e,(size_t)n*sizeof(*e));
+            /* the decoder's check on a position 0 that is no null: a
+             * dictionary entry "" (PLAIN pages check their own) */
+            for (int64_t i = 0; s.strict && i < n && !err; i++)
+                if (e[i] && !j->list->len[e[i]-1]) err = "nonnull empty text collides with native null";
+        }
+        if (v) ray_release(v);
+        at += n;
+    }
+    j->dict_entries = j->list->n;
+    ray_free_raw(col.rebuild); ray_free_raw(col.sym_arena);
+    ray_free_raw(col.page); ray_free_raw(col.symbols);
+    ray_free_raw(col.dict); ray_free_raw(col.strings); ray_free_raw(col.symbol_ids);
+    if (err) j->err = err;
+}
+/* A chunk's dictionary page read as the decoder reads it (pq_page), its
+ * strings hashed and looked up in the domain: j->err on failure. */
+static void pq_seed_read(pq_seed_job* j) {
+    ray_parquet_t* r = j->r;
+    pq_span mf[17];
+    if (ray_interrupted()) { j->err = "scan interrupted"; return; }
+    if (!pq_fields(j->meta,mf,17)) { j->err = "invalid column metadata"; return; }
+    int64_t offset = pq_get(mf[9],-1), dict = pq_get(mf[11],-1), bytes = pq_get(mf[7],-1);
+    int64_t codec = pq_get(mf[4],-1);
+    if (!pq_codec_supported(codec)) { j->err = PQ_CODEC_ERR; return; }
+    if (dict >= 0) { if (dict > offset) { j->err = "dictionary follows data"; return; } offset = dict; }
+    if (offset < 4 || bytes < 0 || (uint64_t)offset > r->data_end || (uint64_t)bytes > r->data_end-(size_t)offset) {
+        j->err = "column chunk outside file data"; return;
+    }
+    if (j->values) { pq_seed_read_values(j,offset,bytes,codec); return; }
+    pq_column col;
+    memset(&col,0,sizeof(col));
+    col.codec = (int)codec;
+    pq_schema s = r->schema[j->c];
+    ray_sym_domain_t* dom = s.import_domain;
+    s.import_domain = NULL;   /* the strings only: interned in order by pq_seed_chunks */
+    pq_cur chunk = {r->map+offset,r->map+offset+bytes,false};
+    pq_span f[10]; int64_t raw, size, count = 0;
+    const uint8_t* payload;
+    const char* err;
+    if (!(err = pq_page_take(&chunk,f,&raw,&size,&payload)) && !(err = pq_page_crc(f,payload,size))) {
+        if (pq_get(f[1],-1) != 2) err = "invalid dictionary page";
+        else if (!pq_dict_page(&col,&s,f,payload,size,raw,&count))
+            err = PQ_PAGE_ERR(&col,"invalid dictionary page");
+    }
+    j->dict = (pq_shared_dict){col.dict,col.strings,NULL,col.dict_count,r->map+offset,chunk.p,NULL};
+    ray_free_raw(col.page); ray_free_raw(col.symbols);
+    if (err) { j->err = err; return; }
+    j->dict_entries = count;
+    size_t n = (size_t)(count ? count : 1);
+    j->dict.symbol_ids = ray_alloc_raw(n*sizeof(int64_t));
+    j->strs = ray_alloc_raw(n*sizeof(*j->strs)); j->lens = ray_alloc_raw(n*sizeof(*j->lens));
+    j->hashes = ray_alloc_raw(n*sizeof(*j->hashes));
+    if (!j->dict.symbol_ids || !j->strs || !j->lens || !j->hashes) { j->err = PQ_OOM_SYM_SEED; return; }
+    for (int64_t i = 0; i < count; i++) {
+        j->strs[i] = (const char*)j->dict.strings[i].p; j->lens[i] = j->dict.strings[i].n;
+        j->hashes[i] = ray_hash_bytes(j->strs[i],j->lens[i]);
+    }
+    /* an import dictionary takes the strings in order one at a time
+     * (pq_seed_intern): the ones it holds already, looked up here across
+     * the pool, are not taken again (nothing found when it cannot be looked
+     * up); a file domain's batch looks its strings up across the pool itself */
+    ray_symimp_t* imp = ray_sym_domain_import(dom);
+    if (!count || !imp || !ray_symimp_find_batch(imp,count,j->strs,j->lens,j->hashes,j->dict.symbol_ids))
+        for (int64_t i = 0; i < count; i++) j->dict.symbol_ids[i] = -1;
+}
+/* What the in-order interning keeps between chunks: its scratch arrays
+ * (grown to the largest chunk) and the first failure. */
+typedef struct {
+    int64_t cap; const char** strs; size_t* lens; uint64_t* hashes; uint32_t* h32; int64_t* ids;
+    int64_t* miss; int64_t* added;   /* an import dictionary's: the strings still not found, their positions */
+    const char* err; int64_t bad;
+} pq_seed_state;
+/* An import dictionary's lookups of a chunk's strings, across the pool. */
+typedef struct { ray_symimp_t* imp; const char* const* strs; const size_t* lens; const uint64_t* hashes; int64_t* ids; } pq_seed_find;
+static void pq_seed_find_task(void* ptr, uint32_t worker, int64_t start, int64_t end) {
+    (void)worker; pq_seed_find* f = ptr;
+    if (!ray_symimp_find_batch(f->imp,end-start,f->strs+start,f->lens+start,f->hashes+start,f->ids+start))
+        for (int64_t i = start; i < end; i++) f->ids[i] = -1;
+}
+/* A chunk's strings not found into its domain, in the page's order: as one
+ * batch, which a file domain probes, deduplicates and appends across the
+ * pool (from the coordinator), positions in batch order; an import
+ * dictionary takes it in its own batches. */
+static bool pq_seed_intern(pq_seed_job* j, pq_seed_state* st) {
+    ray_sym_domain_t* dom = j->r->schema[j->c].import_domain;
+    pq_seed_list* l = j->list;
+    int64_t* pos = l ? l->pos : j->dict.symbol_ids, cnt = l ? l->n : j->dict.count, m = 0;
+    for (int64_t i = 0; i < cnt; i++) m += pos[i] < 0;
+    if (!m) return true;
+    if (m > st->cap) {
+        ray_free_raw(st->strs); ray_free_raw(st->lens); ray_free_raw(st->hashes); ray_free_raw(st->h32); ray_free_raw(st->ids);
+        ray_free_raw(st->miss); ray_free_raw(st->added);
+        st->strs = ray_alloc_raw((size_t)m*sizeof(*st->strs)); st->lens = ray_alloc_raw((size_t)m*sizeof(*st->lens));
+        st->hashes = ray_alloc_raw((size_t)m*sizeof(*st->hashes)); st->h32 = ray_alloc_raw((size_t)m*sizeof(*st->h32));
+        st->ids = ray_alloc_raw((size_t)m*sizeof(*st->ids));
+        st->miss = ray_alloc_raw((size_t)m*sizeof(*st->miss)); st->added = ray_alloc_raw((size_t)m*sizeof(*st->added));
+        st->cap = st->strs && st->lens && st->hashes && st->h32 && st->ids && st->miss && st->added ? m : 0;
+        if (!st->cap) return false;
+    }
+    for (int64_t i = 0, k = 0; i < cnt; i++) {
+        if (pos[i] >= 0) continue;
+        st->strs[k] = l ? (l->bytes ? l->bytes+l->off[i] : "") : j->strs[i];
+        st->lens[k] = l ? l->len[i] : j->lens[i];
+        st->hashes[k] = l ? l->hash[i] : j->hashes[i];
+        st->h32[k] = (uint32_t)st->hashes[k]; k++;
+    }
+    ray_symimp_t* imp = ray_sym_domain_import(dom);
+    bool ok;
+    if (imp && j->values) {
+        /* looked up again, across the pool, against what the chunks before
+         * it added since the window was read; only the rest taken in order
+         * under the dictionary's lock */
+        pq_seed_find f = {imp,st->strs,st->lens,st->hashes,st->ids};
+        ray_pool_t* pool = ray_pool_get();
+        if (ray_pool_par_dispatch_ok(pool,m,16384)) ray_pool_dispatch(pool,pq_seed_find_task,&f,m);
+        else pq_seed_find_task(&f,0,0,m);
+        int64_t q = 0;
+        for (int64_t k = 0; k < m; k++) if (st->ids[k] < 0) {
+            st->miss[q] = k; st->strs[q] = st->strs[k]; st->lens[q] = st->lens[k]; st->hashes[q] = st->hashes[k]; q++;
+        }
+        ok = !q || ray_symimp_add_batch(imp,q,st->strs,st->lens,st->hashes,st->added);
+        for (int64_t k = 0; ok && k < q; k++) st->ids[st->miss[k]] = st->added[k];
+    } else if (imp) ok = ray_symimp_add_batch(imp,m,st->strs,st->lens,st->hashes,st->ids);
+    else ok = ray_sym_domain_intern_batch(dom,m,st->strs,st->lens,st->h32,st->ids);
+    for (int64_t i = 0, k = 0; ok && i < cnt; i++) if (pos[i] < 0) pos[i] = st->ids[k++];
+    return ok;
+}
+/* The chunks jobs[b0, b1) interned in order, until the first failure. */
+static void pq_seed_commit(pq_seed_job* jobs, int64_t b0, int64_t b1, pq_seed_state* st) {
+    for (int64_t t = b0; !st->err && t < b1; t++) {
+        pq_seed_job* j = &jobs[t];
+        if (j->err) { st->err = j->err; st->bad = t; break; }
+        if (!pq_seed_intern(j,st)) { st->err = PQ_OOM_SYM_DOMAIN; st->bad = t; break; }
+        j->count = ray_sym_domain_count(j->r->schema[j->c].import_domain);
+        if (j->values) {   /* the rows' entries to their positions */
+            const int64_t* pos = j->list->pos;
+            bool fits = true;
+            for (int64_t i = 0; i < j->rows; i++) {
+                int64_t p = j->rowpos[i] ? pos[j->rowpos[i]-1] : 0;
+                fits &= p >= 0 && (uint64_t)p < UINT32_MAX;
+                j->rowpos[i] = (uint32_t)p;
+            }
+            pq_seed_job_scratch_free(j);
+            if (!fits) { st->err = "symbol domain exceeds W32"; st->bad = t; break; }
+            if (j->lend) { j->dict.rows = j->rowpos; j->rowpos = NULL; }
+            else { ray_free_raw(j->rowpos); j->rowpos = NULL; pq_dicts_free_one(&j->dict); }
+            continue;
+        }
+        pq_seed_job_scratch_free(j);
+        if (!j->lend) { pq_dicts_free_one(&j->dict); continue; }
+        /* lent: its ids, now the positions, are all a symbol column's
+         * decode reads of it (pq_decode_symbols); the page's strings go */
+        ray_free_raw(j->dict.dict); ray_free_raw(j->dict.strings);
+        j->dict.dict = NULL; j->dict.strings = NULL;
+    }
+}
+/* One dispatch of the seeding: the pages of jobs[a0, a0 + na) read, and,
+ * as its first task, the window before them interned (jobs[b0, b1)). */
+typedef struct {
+    pq_seed_job* jobs;
+    int64_t a0, b0, b1;
+    pq_seed_state* st;
+} pq_seed_work;
+static void pq_seed_task(void* ptr, uint32_t worker, int64_t start, int64_t end) {
+    (void)worker; pq_seed_work* w = ptr;
+    bool commit = w->b1 > w->b0;
+    for (int64_t t = start; t < end; t++) {
+        if (commit && t == 0) pq_seed_commit(w->jobs,w->b0,w->b1,w->st);
+        else pq_seed_read(&w->jobs[w->a0+t-commit]);
+    }
+}
+/* Seed the n chunks of jobs[], in order: each job's count set, and its page
+ * kept in its dict when it lends, else freed.  The pages are read a window
+ * at a time across the pool; a file domain interns each window once it is
+ * read (its batches use the pool themselves), the import dictionaries
+ * while the pool reads the next one, their lookups taking no lock (a page
+ * read meanwhile finds what was interned before, or interns it again, to
+ * the same position).  NULL, or the reason the chunk *bad cannot be read
+ * (or "scan interrupted"); the pages are then all freed. */
+static const char* pq_seed_chunks(pq_seed_job* jobs, int64_t n, int64_t* bad) {
+    *bad = -1;
+    ray_pool_t* pool = ray_pool_get();
+    int64_t win = pool ? 2*(int64_t)ray_pool_total_workers(pool) : 1;
+    if (win < 1) win = 1;
+    /* import dictionaries: interned while the pool reads the next window,
+     * unless a chunk with PLAIN pages is seeded (the reproducible option):
+     * then on the coordinator, which looks the strings up again across the
+     * pool before taking them in order (pq_seed_intern) */
+    bool pipe = pool != NULL;
+    for (int64_t t = 0; t < n && pipe; t++)
+        pipe = !jobs[t].values && ray_sym_domain_import(jobs[t].r->schema[jobs[t].c].import_domain) != NULL;
+    pq_seed_state st = {0};
+    st.bad = -1;
+    const char* err = NULL;
+    for (int64_t base = 0, pb = 0, pk = 0; !st.err; ) {
+        int64_t k = n-base < win ? n-base : win;
+        if (!k && !pk) break;
+        pq_seed_work work = {jobs,base,pb,pipe ? pb+pk : pb,&st};
+        int64_t tasks = k + (pipe && pk > 0);
+        if (tasks > 1 && ray_pool_par_dispatch_ok(pool,tasks,1)) ray_pool_dispatch_n(pool,pq_seed_task,&work,(uint32_t)tasks);
+        else pq_seed_task(&work,0,0,tasks);
+        if (ray_interrupted()) { err = "scan interrupted"; *bad = base; break; }
+        if (!pipe) pq_seed_commit(jobs,base,base+k,&st);
+        pb = base; pk = pipe ? k : 0; base += k;
+    }
+    if (!err && st.err) { err = st.err; *bad = st.bad; }
+    for (int64_t t = 0; t < n; t++) {
+        pq_seed_job_scratch_free(&jobs[t]);
+        ray_free_raw(jobs[t].rowpos); jobs[t].rowpos = NULL;
+        if (err) pq_dicts_free_one(&jobs[t].dict);
+    }
+    ray_free_raw(st.ids); ray_free_raw(st.strs); ray_free_raw(st.lens); ray_free_raw(st.hashes); ray_free_raw(st.h32);
+    ray_free_raw(st.miss); ray_free_raw(st.added);
+    return err;
+}
+static void pq_dicts_free_group(pq_dicts* ds, int64_t t) {
+    for (int64_t i = 0; i < ds->nsel; i++) pq_dicts_free_one(&ds->d[t*ds->nsel+i]);
+}
+/* A unit is done with the groups [a,b): the last one frees them. */
+static void pq_dicts_done(pq_dicts* ds, int64_t a, int64_t b) {
+    if (ds) for (int64_t t = a; t < b; t++)
+        if (atomic_fetch_sub_explicit(&ds->refs[t],1,memory_order_acq_rel) == 1) pq_dicts_free_group(ds,t);
+}
+/* The count a unit's partitions stamp in their SYM columns: the domain's
+ * after the unit's last group, as one worker leaves it then; 0, the
+ * domain's count at the write, without the pre-read. */
+static int64_t pq_unit_stamp(const pq_native_work* w, const pq_unit* u) {
+    return w->dicts && w->dicts->counts ? w->dicts->counts[u->b] : 0;
+}
+/* The group's borrowed dictionaries into a started reader's cursors: each
+ * at its chunk's start steps past the page, as reading it would. */
+static void pq_lend_dicts(const pq_native_work* w, ray_parquet_t* r, int64_t t) {
+    if (!w->dicts) return;
+    for (int64_t i = 0; i < r->nselected; i++) {
+        const pq_shared_dict* d = &w->dicts->d[t*w->dicts->nsel+i];
+        pq_column* c = &r->cursors[i];
+        if (!d->after || c->have_dict || c->chunk.p != d->at || d->after > c->chunk.end) continue;
+        if (d->rows) { c->pre = d->rows; continue; }   /* its rows' positions: no page read */
+        c->chunk.p = d->after;
+        c->dict = d->dict; c->dict_cap = 0; c->strings = d->strings; c->symbol_ids = d->symbol_ids;
+        c->dict_count = d->count; c->have_dict = true; c->dict_borrowed = true;
+    }
+}
+/* A reader of flat group t (of reader f), started, with the borrowed
+ * dictionaries; NULL with *e on failure, as the reader's first batch
+ * would fail.  Without borrowed dictionaries the group starts at the first
+ * batch, as before. */
+static ray_parquet_t* pq_unit_reader(const pq_native_work* w, int f, int64_t t, ray_t** e) {
+    ray_parquet_t* p = w->parents[f];
+    ray_parquet_t* r = pq_group_reader(p,t-w->starts[f],p->nselected);
+    *e = NULL;
+    if (!r) { *e = ray_error("oom",NULL); return NULL; }
+    if (!w->dicts) return r;
+    int64_t bad;
+    r->group++;
+    const char* err = pq_start_group(r,&bad);
+    if (err) { r->failed = true; *e = pq_col_error(r,err,bad); ray_parquet_close(r); return NULL; }
+    pq_lend_dicts(w,r,t);
+    return r;
+}
 /* These partitions are private to the import staging directory. Persist the
  * shared vocabulary once after all workers join, before publishing the root.
  * Flushing it here rewrites the growing dictionary for every partition. */
 static ray_err_t pq_save_partition(ray_parquet_t* r, ray_t* batch, const char* leaf,
-                                   const char* sym, bool durable, ray_compress_t mode) {
+                                   const char* sym, bool durable, ray_compress_t mode, int64_t stamp) {
     ray_sym_domain_t* domain = NULL;
     for (int64_t c = 0; c < r->ncols; c++) if (r->schema[c].import_domain) domain = r->schema[c].import_domain;
     /* No import domain means no SYM column, so the vocabulary is untouched.
@@ -2097,7 +3025,7 @@ static ray_err_t pq_save_partition(ray_parquet_t* r, ray_t* batch, const char* l
                                 : ray_splay_save_staged_bulk_mode(batch,leaf,sym,mode);
     ray_err_t e = ray_mkdir_p(leaf); if (e != RAY_OK) return e;
     ray_t* schema = ray_vec_new(RAY_STR,r->ncols);
-    if (!schema || RAY_IS_ERR(schema)) { if (schema) ray_release(schema); return RAY_ERR_OOM; }
+    if (!schema || RAY_IS_ERR(schema)) { if (schema) ray_error_free(schema); return RAY_ERR_OOM; }
     char path[1600];
     for (int64_t c = 0; c < r->ncols; c++) {
         ray_t* name = ray_sym_str(r->schema[c].name);
@@ -2113,12 +3041,13 @@ static ray_err_t pq_save_partition(ray_parquet_t* r, ray_t* batch, const char* l
         cw.name = ray_str_ptr(name);
         e = ray_col_resolve_gen_err(mode,col,NULL,ray_str_ptr(name),ray_str_len(name),&cw.gen);
         cw.target_dom = col->type == RAY_SYM ? domain : NULL;
+        cw.sym_count = stamp;   /* 0: the domain's count now */
         cw.durable = durable;
         if (e == RAY_OK) e = ray_col_save_ctx(&cw,path);
         ray_col_src_release(&cw.src);
         if (e != RAY_OK) break;
         ray_t* next = ray_str_vec_append(schema,ray_str_ptr(name),ray_str_len(name));
-        if (!next || RAY_IS_ERR(next)) { if (next) ray_release(next); e = RAY_ERR_OOM; break; }
+        if (!next || RAY_IS_ERR(next)) { if (next) ray_error_free(next); e = RAY_ERR_OOM; break; }
         schema = next;
     }
     if (e == RAY_OK) {
@@ -2130,7 +3059,7 @@ static ray_err_t pq_save_partition(ray_parquet_t* r, ray_t* batch, const char* l
 }
 /* One decoded batch as the partition `part` of the staged table. */
 static ray_t* pq_write_batch(ray_parquet_t* r, ray_t* batch, const char* root, const char* table,
-                             int64_t part, bool durable) {
+                             int64_t part, bool durable, int64_t stamp) {
     char sym[1200]; snprintf(sym,sizeof(sym),"%s/.sym",root);
     /* Native zones are built while the bounded decoded batch is resident. */
     if (durable) for (int64_t c = 0; c < r->ncols; c++) {
@@ -2140,7 +3069,8 @@ static ray_t* pq_write_batch(ray_parquet_t* r, ray_t* batch, const char* root, c
         ray_retain(col);
         ray_t* e = col->len >= PQ_BATCH ? ray_index_attach_chunk_zone(&col,16) : ray_index_attach_zone(&col);
         if (e && RAY_IS_ERR(e)) { ray_release(col); return e; }
-        ray_table_set_col_idx(batch,c,col); ray_release(col);
+        ray_err_t se = ray_table_set_col_idx(batch,c,col); ray_release(col);
+        if (se != RAY_OK) return ray_error("oom", NULL);   /* the column not replaced is the failure (#1864) */
     }
     char leaf[1400];
     int n = snprintf(leaf,sizeof(leaf),"%s/%lld/%s",root,(long long)part,table);
@@ -2148,16 +3078,16 @@ static ray_t* pq_write_batch(ray_parquet_t* r, ray_t* batch, const char* root, c
      * the workers finish, avoiding a directory fsync per column rename. */
     ray_err_t e = n < 0 || (size_t)n >= sizeof(leaf) ? RAY_ERR_RANGE :
         pq_save_partition(r,batch,leaf,sym,false,
-                          durable ? (ray_compress_t)r->compress : RAY_COMPRESS_OFF);
+                          durable ? (ray_compress_t)r->compress : RAY_COMPRESS_OFF,stamp);
     if (e != RAY_OK) return ray_error(ray_err_code_str(e),"parquet: native partition write failed");
     return NULL;
 }
 static ray_t* pq_write_reader(ray_parquet_t* r, const char* root, const char* table,
-                              int64_t part, bool durable) {
+                              int64_t part, bool durable, int64_t stamp) {
     for (;;) {
         ray_t* batch = ray_parquet_next(r);
         if (!batch || RAY_IS_ERR(batch)) return batch;
-        ray_t* err = pq_write_batch(r,batch,root,table,part++,durable);
+        ray_t* err = pq_write_batch(r,batch,root,table,part++,durable,stamp);
         ray_release(batch);
         if (err) return err;
     }
@@ -2199,8 +3129,8 @@ static ray_t* pq_write_pack(const pq_native_work* w, const pq_unit* u, int64_t* 
     for (int64_t t = u->a; t < u->b && !err; t++) {
         f = pq_flat_reader(w,f,t);
         *fail_at = t;     /* a failure from here on is this group's, so its file is named */
-        ray_parquet_t* r = pq_group_reader(w->parents[f],t-w->starts[f],w->parents[f]->nselected);
-        if (!r) { err = ray_error("oom",NULL); break; }
+        ray_parquet_t* r = pq_unit_reader(w,f,t,&err);
+        if (!r) break;
         for (;;) {
             ray_t* batch = ray_parquet_next(r);
             if (!batch) break;
@@ -2217,27 +3147,96 @@ static ray_t* pq_write_pack(const pq_native_work* w, const pq_unit* u, int64_t* 
         tbl = ray_table_add_col(tbl,p0->schema[p0->selected[c]].name,vectors[c]);
     if (!tbl || RAY_IS_ERR(tbl)) { err = tbl ? tbl : ray_error("oom",NULL); goto done; }
     *fail_at = u->a;
-    err = pq_write_batch(p0,tbl,w->root,w->table,u->part,w->durable);
+    err = pq_write_batch(p0,tbl,w->root,w->table,u->part,w->durable,pq_unit_stamp(w,u));
     ray_release(tbl);
 done:
     for (int64_t c = 0; c < nout; c++) if (vectors[c]) ray_release(vectors[c]);
     ray_free_raw(vectors);
     return err;
 }
+/* One slice of a large row group: its own reader steps over the rows before
+ * the slice (whole pages by their headers, as an excluded range is stepped
+ * over, then the rest of the page the slice starts in), then writes the
+ * slice's rows as its partitions, in the batches the whole group's reader
+ * would make.  Every page is read in full by the slice it starts in or the
+ * one before, and the last slice ends the chunks, so the checks are the
+ * whole group's. */
+static ray_t* pq_write_slice(const pq_native_work* w, const pq_unit* u) {
+    ray_parquet_t* p = w->parents[u->f];
+    ray_parquet_t* r = pq_group_reader(p,u->a-w->starts[u->f],p->nselected);
+    if (!r) return ray_error("oom",NULL);
+    int64_t bad;
+    r->group++;
+    const char* err = pq_start_group(r,&bad);
+    ray_t* e = NULL;
+    if (!err) pq_lend_dicts(w,r,u->a);
+    if (!err && (r->nexcluded || r->group_left < u->lo+u->rows)) err = "invalid row group row count";
+    for (int64_t i = 0; !err && u->lo && i < r->nselected; i++) {
+        /* with the import domain: the dictionary page read here is the one
+         * the slice's own rows decode with */
+        err = pq_discard(&r->cursors[i],&r->schema[r->selected[i]],u->lo);
+        if (err) bad = r->selected[i];
+    }
+    if (err) { r->failed = true; e = pq_col_error(r,err,bad); }
+    else {
+        r->group_left = u->rows;
+        e = pq_write_reader(r,w->root,w->table,u->part,w->durable,pq_unit_stamp(w,u));
+    }
+    ray_parquet_close(r);
+    return e;
+}
 static void pq_write_group(void* ptr, uint32_t worker, int64_t start, int64_t end) {
     (void)worker; pq_native_work* w = ptr;
     for (int64_t t = start; t < end; t++) {
         const pq_unit* u = &w->units[t];
         if (u->b-u->a > 1) w->errors[t] = pq_write_pack(w,u,&w->fail_at[t]);
-        else if (u->a == u->b) w->errors[t] = pq_write_reader(w->parents[u->f],w->root,w->table,u->part,w->durable);
+        else if (u->a == u->b) w->errors[t] = pq_write_reader(w->parents[u->f],w->root,w->table,u->part,w->durable,pq_unit_stamp(w,u));
+        else if (u->rows) w->errors[t] = pq_write_slice(w,u);
         else {
-            ray_parquet_t* r = pq_group_reader(w->parents[u->f],u->a-w->starts[u->f],w->parents[u->f]->nselected);
-            if (!r) { w->errors[t] = ray_error("oom",NULL); pq_task_msg_note(w->emsg,t); continue; }
-            w->errors[t] = pq_write_reader(r,w->root,w->table,u->part,w->durable);
-            ray_parquet_close(r);
+            ray_parquet_t* r = pq_unit_reader(w,u->f,u->a,&w->errors[t]);
+            if (r) {
+                w->errors[t] = pq_write_reader(r,w->root,w->table,u->part,w->durable,pq_unit_stamp(w,u));
+                ray_parquet_close(r);
+            }
         }
+        pq_dicts_done(w->dicts,u->a,u->b);
         if (w->errors[t]) pq_task_msg_note(w->emsg,t);
     }
+}
+static int64_t pq_chunk_vocab(ray_parquet_t* r, pq_span* mf, bool* dict_only);
+static bool pq_dict_header(ray_parquet_t* r, int64_t dict, int64_t* raw, int64_t* entries);
+static inline int64_t pq_sat_add(int64_t a, int64_t b);
+static inline int64_t pq_sat_mul(int64_t a, int64_t b);
+/* Test seams (debug builds only): slicing off, and the slice units
+ * planned.  Without them slicing is always on and nothing is counted. */
+#if defined(DEBUG)
+static bool pq_test_no_slices;
+static int64_t pq_test_sliced;
+void ray_parquet_test_slices(bool on) { pq_test_no_slices = !on; pq_test_sliced = 0; }
+int64_t ray_parquet_test_sliced(void) { return pq_test_sliced; }
+#define PQ_TEST_NO_SLICES pq_test_no_slices
+#define PQ_TEST_SLICED(n) (pq_test_sliced += (n))
+#else
+#define PQ_TEST_NO_SLICES false
+#define PQ_TEST_SLICED(n) ((void)0)
+#endif
+/* Whether group g's partitions may be written by slices: a plain import (no
+ * row filter), and every symbol column's strings its dictionary page's, so
+ * the domain receives them in the dictionary's order whichever slice reads
+ * it first, as when one task reads the whole group. */
+static bool pq_sliceable(ray_parquet_t* r, int64_t g) {
+    if (r->filter_pos >= 0 || r->text_pattern) return false;
+    pq_span* cols = ray_alloc_raw((size_t)r->ncols*sizeof(*cols));
+    int64_t rows;
+    bool ok = cols && pq_group_columns(r,g,cols,&rows,NULL);
+    for (int64_t i = 0; ok && i < r->nselected; i++) {
+        if (!r->schema[r->selected[i]].import_domain) continue;
+        pq_span mf[17]; bool dict_only;
+        ok = pq_fields(cols[r->selected[i]],mf,17);
+        if (ok) { pq_chunk_vocab(r,mf,&dict_only); ok = dict_only; }
+    }
+    ray_free_raw(cols);
+    return ok;
 }
 /* Plan the partitions, numbered from base, of the readers' row groups taken in
  * order: a group over its batch size gets several partitions, the others are
@@ -2246,10 +3245,13 @@ static void pq_write_group(void* ptr, uint32_t worker, int64_t start, int64_t en
  * partitions. A pack never crosses the readers handed in, and the caller ends a batch
  * of readers at PQ_FILE_BATCH files or PQ_BATCH_PARTS*rows rows, so the layout
  * depends on those two constants as well as on `rows`: deterministic, but a batch
- * boundary can cost one partition more than a single batch would make. units has
- * room for every group and every reader; starts for nrs+1 entries. On failure, *failed is the reader at fault. */
+ * boundary can cost one partition more than a single batch would make. A group
+ * over its batch size is one unit, or with `slices` up to that many slice
+ * units of whole partitions.  units NULL: only *nunits is counted, for the
+ * caller to size units; starts has nrs+1 entries. On failure, *failed is the
+ * reader at fault. */
 static ray_t* pq_plan_units(ray_parquet_t* const* rs, int nrs, int64_t base, pq_unit* units,
-                            int64_t* nunits, int64_t* starts, int64_t* parts, int* failed) {
+                            int64_t* nunits, int64_t* starts, int64_t* parts, int* failed, int64_t slices) {
     int64_t nu = 0, flat = 0, packrows = 0, packlimit = 0; bool open = false;
     *parts = 0; starts[0] = 0;
     for (int f = 0; f < nrs; f++) {
@@ -2258,7 +3260,8 @@ static ray_t* pq_plan_units(ray_parquet_t* const* rs, int nrs, int64_t base, pq_
         *failed = f;
         if (!r->ngroups) {   /* its one, empty, partition */
             open = false;
-            units[nu++] = (pq_unit){f,flat,flat,base+*parts}; (*parts)++;
+            if (units) units[nu] = (pq_unit){f,flat,flat,base+*parts,0,0};
+            nu++; (*parts)++;
             continue;
         }
         for (int64_t g = 0; g < r->ngroups; g++, flat++) {
@@ -2269,13 +3272,24 @@ static ray_t* pq_plan_units(ray_parquet_t* const* rs, int nrs, int64_t base, pq_
             int64_t limit = pq_group_batch(r,g);
             int64_t n = rows > limit ? 1+(rows-1)/limit : 1;
             if (base > INT64_MAX-*parts || *parts > INT64_MAX-base-n) return pq_error("too many partitions");
-            if (rows > limit) {
-                units[nu++] = (pq_unit){f,flat,flat+1,base+*parts}; *parts += n; open = false;
+            int64_t per = slices ? (n+slices-1)/slices : 0;
+            if (rows > limit && per && per < n) {
+                for (int64_t k = 0; k < n; k += per) {
+                    int64_t lo = k*limit, len = rows-lo < per*limit ? rows-lo : per*limit;
+                    if (units) units[nu] = (pq_unit){f,flat,flat+1,base+*parts+k,lo,len};
+                    nu++;
+                }
+                *parts += n; open = false;
+            } else if (rows > limit) {
+                if (units) units[nu] = (pq_unit){f,flat,flat+1,base+*parts,0,0};
+                nu++; *parts += n; open = false;
             } else if (open && rows <= (limit < packlimit ? limit : packlimit)-packrows) {
-                units[nu-1].b = flat+1; packrows += rows;
+                if (units) units[nu-1].b = flat+1;
+                packrows += rows;
                 if (limit < packlimit) packlimit = limit;
             } else {
-                units[nu++] = (pq_unit){f,flat,flat+1,base+*parts}; (*parts)++;
+                if (units) units[nu] = (pq_unit){f,flat,flat+1,base+*parts,0,0};
+                nu++; (*parts)++;
                 open = true; packrows = rows; packlimit = limit;
             }
         }
@@ -2283,28 +3297,234 @@ static ray_t* pq_plan_units(ray_parquet_t* const* rs, int nrs, int64_t base, pq_
     *nunits = nu;
     return NULL;
 }
+/* Slices of several groups would read their groups' dictionary pages in
+ * whatever order the workers reach them, and the symbol domain takes the
+ * strings in that order; each slice would also decode its group's
+ * dictionary again.  So, when there are slices, every dictionary page of
+ * the readers' groups is read here once, group by group in file order and
+ * by column within a group, as one worker reaches them; the units borrow
+ * the decoded pages (pq_lend_dicts), and counts[] keeps the domain's size
+ * after each group for the partitions' headers (pq_unit_stamp).  The
+ * decoder's own steps read each page.  A chunk without a dictionary is
+ * passed over; a page that cannot be read stops the reading, its unit and
+ * the later ones read their pages as before (and report the bad one), and
+ * the counts are not kept.  NULL when out of memory: the units read their
+ * pages themselves. */
+static pq_dicts* pq_read_dicts(ray_parquet_t* const* rs, int nrs, int64_t nflat) {
+    int64_t nsel = rs[0]->nselected;
+    ray_sym_domain_t* domain = NULL;
+    for (int64_t i = 0; i < nsel; i++)
+        if (rs[0]->schema[rs[0]->selected[i]].import_domain) domain = rs[0]->schema[rs[0]->selected[i]].import_domain;
+    pq_dicts* ds = ray_calloc_raw(sizeof(*ds));
+    if (!ds) return NULL;
+    ds->nsel = nsel;
+    ds->d = ray_calloc_raw((size_t)(nflat ? nflat : 1)*(size_t)(nsel ? nsel : 1)*sizeof(*ds->d));
+    ds->refs = ray_calloc_raw((size_t)(nflat ? nflat : 1)*sizeof(*ds->refs));
+    ds->counts = domain ? ray_alloc_raw((size_t)(nflat+1)*sizeof(*ds->counts)) : NULL;
+    if (!ds->d || !ds->refs || (domain && !ds->counts)) {
+        ray_free_raw(ds->d); ray_free_raw(ds->refs); ray_free_raw(ds->counts); ray_free_raw(ds);
+        return NULL;
+    }
+    if (ds->counts) ds->counts[0] = ray_sym_domain_count(domain);
+    bool ok = true;
+    for (int f = 0, t = 0; f < nrs; f++) {
+        ray_parquet_t* r = rs[f];
+        pq_span* cols = ok ? ray_calloc_raw((size_t)r->ncols*sizeof(*cols)) : NULL;
+        if (!cols) ok = false;
+        for (int64_t g = 0; g < r->ngroups; g++, t++) {
+            int64_t rows = 0;
+            if (ok && !pq_group_columns(r,g,cols,&rows,NULL)) ok = false;
+            for (int64_t i = 0; ok && rows && i < nsel; i++) {
+                int64_t c = r->selected[i]; pq_span mf[17];
+                if (!pq_fields(cols[c],mf,17)) { ok = false; break; }
+                int64_t dict = pq_get(mf[11],-1), data = pq_get(mf[9],-1), codec = pq_get(mf[4],-1);
+                int64_t bytes = pq_get(mf[7],-1);
+                if (dict < 4 || dict >= data) continue;   /* no dictionary page */
+                if (!pq_codec_supported(codec) || bytes < 0 || (uint64_t)dict > r->data_end ||
+                    (uint64_t)bytes > r->data_end-(uint64_t)dict) { ok = false; break; }
+                pq_cur cur = {r->map+dict,r->map+dict+bytes,false};
+                pq_span pf[10]; int64_t raw, size, count;
+                const uint8_t* payload;
+                if (pq_page_take(&cur,pf,&raw,&size,&payload) || pq_page_crc(pf,payload,size) ||
+                    pq_get(pf[1],-1) != 2) { ok = false; break; }
+                pq_column col = {0};
+                col.codec = (int)codec;
+                pq_schema sch = r->schema[c];
+                ok = pq_dict_page(&col,&sch,pf,payload,size,raw,&count);
+                ray_free_raw(col.symbols);
+                if (!ok) { ray_free_raw(col.dict); ray_free_raw(col.strings); ray_free_raw(col.symbol_ids); break; }
+                ds->d[t*nsel+i] = (pq_shared_dict){col.dict,col.strings,col.symbol_ids,col.dict_count,r->map+dict,cur.p,NULL};
+            }
+            if (ds->counts) ds->counts[t+1] = ray_sym_domain_count(domain);
+        }
+        ray_free_raw(cols);
+    }
+    if (!ok && ds->counts) { ray_free_raw(ds->counts); ds->counts = NULL; }
+    return ds;
+}
+/* Without slices (pq_read_dicts): the dictionary pages of the readers'
+ * groups seeded before the tasks (pq_seed_chunks), group by group in file
+ * order and by column within a group, as one worker meets them, and lent
+ * to the tasks within a share of memory (the others read their pages
+ * again, finding every string there).  counts[] keeps the domain's size
+ * after each group for the partitions' headers (pq_unit_stamp), as one
+ * worker leaves it, unless a chunk has strings outside its dictionary page
+ * (its tasks intern them as they meet them) or a page cannot be read (the
+ * seeding stops there, and the tasks report it).  NULL when out of memory:
+ * as without the seeding. */
+static pq_dicts* pq_seed_groups(ray_parquet_t* const* rs, int nrs, int64_t nflat) {
+    int64_t nsel = rs[0]->nselected, njobs = 0;
+    ray_sym_domain_t* domain = NULL;
+    for (int64_t i = 0; i < nsel; i++)
+        if (rs[0]->schema[rs[0]->selected[i]].import_domain) { domain = rs[0]->schema[rs[0]->selected[i]].import_domain; njobs += nflat; }
+    pq_dicts* ds = ray_calloc_raw(sizeof(*ds));
+    pq_seed_job* jobs = ray_alloc_raw((size_t)(njobs ? njobs : 1)*sizeof(*jobs));
+    int64_t* last = ray_alloc_raw((size_t)(nflat ? nflat : 1)*sizeof(*last));   /* per group: its last job, or -1 */
+    int64_t* slot = ray_alloc_raw((size_t)(njobs ? njobs : 1)*sizeof(*slot));   /* per job: its ds->d entry */
+    int64_t ram = ray_sys_ram_limit();
+    int64_t budget = ram > 0 ? ram/64 : (int64_t)64 << 20, lent = 0;   /* the positions lent */
+    if (ds) {
+        ds->nsel = nsel;
+        ds->d = ray_calloc_raw((size_t)(nflat ? nflat : 1)*(size_t)(nsel ? nsel : 1)*sizeof(*ds->d));
+        ds->refs = ray_calloc_raw((size_t)(nflat ? nflat : 1)*sizeof(*ds->refs));
+        ds->counts = ray_alloc_raw((size_t)(nflat+1)*sizeof(*ds->counts));
+    }
+    if (!ds || !jobs || !last || !slot || !ds->d || !ds->refs || !ds->counts || !domain) {
+        if (ds) { ray_free_raw(ds->d); ray_free_raw(ds->refs); ray_free_raw(ds->counts); ray_free_raw(ds); }
+        ray_free_raw(jobs); ray_free_raw(last); ray_free_raw(slot);
+        return NULL;
+    }
+    ds->counts[0] = ray_sym_domain_count(domain);
+    bool ok = true, plain = false;
+    int64_t n = 0;
+    for (int f = 0, t = 0; ok && f < nrs; f++) {
+        ray_parquet_t* r = rs[f];
+        pq_span* cols = ray_calloc_raw((size_t)r->ncols*sizeof(*cols));
+        if (!cols) ok = false;
+        for (int64_t g = 0; ok && g < r->ngroups; g++, t++) {
+            int64_t rows = 0;
+            last[t] = -1;
+            if (!pq_group_columns(r,g,cols,&rows,NULL)) { ok = false; break; }
+            for (int64_t i = 0; rows && i < nsel; i++) {
+                int64_t c = r->selected[i]; pq_span mf[17];
+                if (!r->schema[c].import_domain) continue;
+                if (!pq_fields(cols[c],mf,17)) { ok = false; break; }
+                /* its positions kept for its tasks (a page's ids, or a
+                 * chunk with PLAIN pages its rows') while those kept stay
+                 * within a share of memory */
+                bool values = pq_chunk_values(mf);
+                /* strings outside the dictionary page without the option:
+                 * interned by the tasks as they meet them, so no header
+                 * counts are kept */
+                if (values && !r->reproducible) { plain = true; continue; }
+                int64_t draw = 0, entries = 0, dict = pq_get(mf[11],-1);
+                int64_t keep = values ? rows*(int64_t)sizeof(uint32_t)
+                             : pq_dict_header(r,dict,&draw,&entries) ? entries*(int64_t)sizeof(int64_t) : INT64_MAX;
+                bool lend = keep <= budget - lent;
+                if (lend) lent += keep;
+                jobs[n] = (pq_seed_job){.r = r, .c = c, .meta = cols[c], .rows = rows, .values = values, .lend = lend};
+                slot[n] = t*nsel+i;
+                last[t] = n++;
+            }
+        }
+        ray_free_raw(cols);
+    }
+    int64_t bad;
+    if (ok && pq_seed_chunks(jobs,n,&bad)) ok = false;
+    for (int64_t t = 0; ok && t < nflat; t++) ds->counts[t+1] = last[t] >= 0 ? jobs[last[t]].count : ds->counts[t];
+    /* the kept pages to the tasks; none after a failure (they read as before) */
+    for (int64_t k = 0; k < n; k++) {
+        if (ok && jobs[k].dict.after) ds->d[slot[k]] = jobs[k].dict;
+        else pq_dicts_free_one(&jobs[k].dict);
+    }
+    if (!ok || plain) { ray_free_raw(ds->counts); ds->counts = NULL; }
+    ray_free_raw(jobs); ray_free_raw(last); ray_free_raw(slot);
+    return ds;
+}
+static void pq_dicts_free(pq_dicts* ds, int64_t nflat) {
+    if (!ds) return;
+    for (int64_t t = 0; t < nflat; t++) pq_dicts_free_group(ds,t);
+    ray_free_raw(ds->d); ray_free_raw(ds->refs); ray_free_raw(ds->counts); ray_free_raw(ds);
+}
+/* Whether slicing the readers' large groups pays.  Only when the units of
+ * one per group are fewer than the workers (else the pool is busy anyway),
+ * every group may be sliced (pq_sliceable), and the estimate, in decoded
+ * values, of the sliced import (every dictionary entry read once before
+ * the tasks, PQ_DICT_ENTRY_COST values each, then all the rows across the
+ * workers) is under three quarters of the import of one task a group
+ * (the largest group: its rows and its own dictionaries). */
+#define PQ_DICT_ENTRY_COST 4
+static bool pq_slicing_pays(ray_parquet_t* const* rs, int nrs, int64_t units, uint32_t workers) {
+    if (workers < 2 || units >= (int64_t)workers) return false;
+    int64_t entries = 0, values = 0, largest = 0;
+    for (int f = 0; f < nrs; f++) {
+        ray_parquet_t* r = rs[f];
+        pq_span* cols = ray_calloc_raw((size_t)r->ncols*sizeof(*cols));
+        if (!cols) return false;
+        for (int64_t g = 0; g < r->ngroups; g++) {
+            int64_t rows = 0, own = 0;
+            if (!pq_group_columns(r,g,cols,&rows,NULL)) { ray_free_raw(cols); return false; }
+            if (!rows) continue;   /* nothing to read, as the decoder skips it */
+            if (!pq_sliceable(r,g)) { ray_free_raw(cols); return false; }
+            for (int64_t i = 0; i < r->nselected; i++) {
+                pq_span mf[17]; int64_t raw, n;
+                if (!pq_fields(cols[r->selected[i]],mf,17)) continue;
+                int64_t dict = pq_get(mf[11],-1), data = pq_get(mf[9],-1);
+                if (dict >= 4 && dict < data && pq_dict_header(r,dict,&raw,&n)) own = pq_sat_add(own,n);
+            }
+            int64_t v = pq_sat_mul(rows,r->nselected);
+            entries = pq_sat_add(entries,own); values = pq_sat_add(values,v);
+            int64_t cost = pq_sat_add(v,pq_sat_mul(own,PQ_DICT_ENTRY_COST));
+            if (cost > largest) largest = cost;
+        }
+        ray_free_raw(cols);
+    }
+    int64_t sliced = pq_sat_add(pq_sat_mul(entries,PQ_DICT_ENTRY_COST),values/(int64_t)workers);
+    return sliced < largest/4*3;
+}
 /* Plan and write the row groups of nrs readers, in parallel across all of them,
  * as partitions from `base`; *parts is how many. On failure, *failed is the reader
  * owning the first failed unit. */
 static ray_t* pq_write_readers(ray_parquet_t* const* rs, int nrs, const char* root, const char* table,
                                bool durable, int64_t base, int64_t* parts, int* failed) {
     *failed = -1;
-    int64_t ngroups = 0;
-    for (int f = 0; f < nrs; f++) ngroups += rs[f]->ngroups;
-    pq_unit* units = ray_alloc_raw((size_t)(ngroups+nrs)*sizeof(*units));
     int64_t* starts = ray_alloc_raw((size_t)(nrs+1)*sizeof(*starts));
-    if (!units || !starts) { ray_free_raw(units); ray_free_raw(starts); return ray_error("oom",NULL); }
-    int64_t nunits = 0;
-    ray_t* err = pq_plan_units(rs,nrs,base,units,&nunits,starts,parts,failed);
+    if (!starts) return ray_error("oom",NULL);
+    /* A group of many partitions is split into about two slices a worker,
+     * so a file of a few large groups keeps the pool busy as one of many
+     * small groups does.  Without workers to share them, one unit a group. */
+    uint32_t workers = PQ_TEST_NO_SLICES ? 0 : ray_pool_size();
+    int64_t nunits = 0, slices = 0, nflat = 0;
+    for (int f = 0; f < nrs; f++) nflat += rs[f]->ngroups;
+    ray_t* err = pq_plan_units(rs,nrs,base,NULL,&nunits,starts,parts,failed,0);
+    if (!err && pq_slicing_pays(rs,nrs,nunits,workers)) {
+        slices = 2*(int64_t)workers;
+        err = pq_plan_units(rs,nrs,base,NULL,&nunits,starts,parts,failed,slices);
+    }
+    pq_unit* units = err ? NULL : ray_alloc_raw((size_t)(nunits ? nunits : 1)*sizeof(*units));
+    if (!err && !units) err = ray_error("oom",NULL);
+    if (!err) err = pq_plan_units(rs,nrs,base,units,&nunits,starts,parts,failed,slices);
+    int64_t nsliced = 0;
+    for (int64_t t = 0; !err && t < nunits; t++) nsliced += units[t].rows > 0;
+    PQ_TEST_SLICED(nsliced);
+    /* The dictionaries interned before the tasks: the slices'
+     * (pq_read_dicts), else the seeding's (pq_seed_groups), unless a row
+     * filter decides which strings are kept or there are none. */
+    bool seed = false;
+    for (int64_t i = 0; i < rs[0]->nselected; i++) if (rs[0]->schema[rs[0]->selected[i]].import_domain) seed = true;
+    for (int f = 0; f < nrs; f++) if (rs[f]->filter_pos >= 0 || rs[f]->text_pattern) seed = false;
+    pq_dicts* dicts = err ? NULL : nsliced ? pq_read_dicts(rs,nrs,nflat) : seed ? pq_seed_groups(rs,nrs,nflat) : NULL;
+    for (int64_t t = 0; dicts && t < nunits; t++)
+        for (int64_t g = units[t].a; g < units[t].b; g++) atomic_fetch_add_explicit(&dicts->refs[g],1,memory_order_relaxed);
     ray_t** errors = err ? NULL : ray_calloc_raw((size_t)(nunits+1)*sizeof(*errors));
     int64_t* fail_at = err || !errors ? NULL : ray_alloc_raw((size_t)(nunits+1)*sizeof(*fail_at));
     if (!err && !fail_at) err = ray_error("oom",NULL);
-    if (err) { ray_free_raw(units); ray_free_raw(starts); ray_free_raw(errors); return err; }
+    if (err) { pq_dicts_free(dicts,nflat); ray_free_raw(units); ray_free_raw(starts); ray_free_raw(errors); return err; }
     for (int64_t t = 0; t <= nunits; t++) fail_at[t] = -1;
     *failed = -1;
     pq_task_msg emsg;
     pq_task_msg_reset(&emsg);
-    pq_native_work work = {rs,starts,units,nrs,root,table,errors,durable,&emsg,fail_at};
+    pq_native_work work = {rs,starts,units,nrs,root,table,errors,durable,&emsg,fail_at,dicts};
     ray_pool_t* pool = nunits > 1 ? ray_pool_get() : NULL;
     if (!ray_pool_par_dispatch_ok(pool,nunits,2)) pool = NULL;
     if (pool) {
@@ -2319,6 +3539,7 @@ static ray_t* pq_write_readers(ray_parquet_t* const* rs, int nrs, const char* ro
         } else ray_error_free(errors[t]);
     }
     if (!err && ray_interrupted()) err = ray_error("cancel","parquet conversion interrupted");
+    pq_dicts_free(dicts,nflat);   /* what an interrupted or failed unit left */
     ray_free_raw(fail_at); ray_free_raw(errors); ray_free_raw(starts); ray_free_raw(units);
     return err;
 }
@@ -2353,7 +3574,48 @@ static ray_t* pq_stage(ray_parquet_t* r, const char* root, char* staging, size_t
 #endif
     return created ? NULL : ray_error("parquet","cannot create staging directory %s (the parent must exist; one left by an earlier failed import is not overwritten, remove it to retry)",staging);
 }
-static ray_t* pq_publish(const char* staging, const char* root, int64_t rows) {
+/* A failed import leaves nothing (#1298), as .csv.splayed does: the staging
+ * directory it created goes on every error exit, once its files are closed.
+ * Nothing in it is usable on its own: a splayed table is one unit, and a
+ * parted import's partitions are written by row group in any order and name
+ * a symbol file flushed only before publication, so none could be read; a
+ * leftover would also block every later import into the destination
+ * (pq_stage).  If the directory cannot be removed, the error names it. */
+#if defined(DEBUG)
+/* Test seam: the next failed imports keep their staging directory, as if
+ * its removal failed (pq_unstage).  Debug builds only. */
+static _Atomic(int) g_unstage_keep;
+void ray_parquet_test_unstage_keep(bool keep) {
+    atomic_store_explicit(&g_unstage_keep,keep ? 1 : 0,memory_order_relaxed);
+}
+#endif
+static ray_t* pq_unstage(ray_t* err, const char* staging) {
+#if defined(DEBUG)
+    if (!atomic_load_explicit(&g_unstage_keep,memory_order_relaxed))
+#endif
+    ray_splay_remove_tree(staging);
+    struct stat st;
+    if (stat(staging,&st) != 0) return err;
+    const char* code = ray_err_code(err);
+    const char* msg = ray_err_msg(err);
+    ray_t* left = ray_error(code && *code ? code : "io","%s%sstaging directory %s is left: remove it to retry",
+                            msg ? msg : "",msg && *msg ? "; " : "",staging);
+    ray_error_free(err);
+    return left;
+}
+#if defined(DEBUG)
+/* Test seam: the next publications fail the destination's directory sync
+ * after their rename (pq_publish), with a directory made at the vacated
+ * staging name meanwhile, as another process could.  Debug builds only. */
+static _Atomic(int) g_publish_sync_fail;
+void ray_parquet_test_publish_sync_fail(bool fail) {
+    atomic_store_explicit(&g_publish_sync_fail,fail ? 1 : 0,memory_order_relaxed);
+}
+#endif
+/* Renames the staging directory into place.  *staged is cleared the moment
+ * the rename succeeds: the staging name is vacated, and nothing after it
+ * (a failed sync of the destination) may remove what is there then. */
+static ray_t* pq_publish(const char* staging, const char* root, int64_t rows, bool* staged) {
     struct stat st;
     if (ray_interrupted()) return ray_error("cancel","parquet conversion interrupted");
     char child[1100];
@@ -2361,8 +3623,14 @@ static ray_t* pq_publish(const char* staging, const char* root, int64_t rows) {
     if (n < 0 || (size_t)n >= sizeof(child) || ray_file_sync_dir(child) != RAY_OK)
         return pq_error("cannot sync staging directory; native destination not published");
     if (stat(root,&st) == 0 || ray_file_rename_new(staging,root) != RAY_OK)
-        return pq_error("cannot publish native destination; staging directory retained");
-    if (ray_file_sync_dir(root) != RAY_OK) return pq_error("native destination published but directory sync failed");
+        return pq_error("cannot publish native destination");
+    *staged = false;
+    bool synced = ray_file_sync_dir(root) == RAY_OK;
+#if defined(DEBUG)
+    /* and a directory made at the vacated staging name in the meantime */
+    if (atomic_load_explicit(&g_publish_sync_fail,memory_order_relaxed)) { synced = false; (void)ray_mkdir(staging); }
+#endif
+    if (!synced) return pq_error("native destination published but directory sync failed");
     return ray_i64(rows);
 }
 /* Make the staged tree durable before it is published. `tree` is the handle
@@ -2454,6 +3722,7 @@ ray_t* ray_parquet_parted_files(const char* const* paths, size_t npaths, const c
     root = dest;
     ray_parquet_t* first = NULL; ray_t* err = NULL;
     char staging[1100] = "", sym[1200] = ""; int64_t parts = 0, rows = 0;
+    bool staged = false;   /* this import made `staging` */
     int tree = RAY_SYNC_TREE_NONE;   /* the flush of the staged tree, opened before its first write */
     ray_sym_domain_t* domain = NULL;
     /* The files go in batches: a batch's readers are open together and the row
@@ -2479,7 +3748,7 @@ ray_t* ray_parquet_parted_files(const char* const* paths, size_t npaths, const c
             if (!err && r->symcol) err = ray_error("domain","parquet: symfile 'column is supported by .parquet.splayed only");
             if (!err && !i) {
                 err = pq_stage(r,root,staging,sizeof(staging),true);
-                if (!err) tree = ray_file_sync_tree_begin(staging);
+                if (!err) { staged = true; tree = ray_file_sync_tree_begin(staging); }
             }
             if (!err && i) err = pq_same_schema(first,r);
             if (!err) {
@@ -2517,9 +3786,10 @@ ray_t* ray_parquet_parted_files(const char* const* paths, size_t npaths, const c
     }
     if (!err) err = pq_sync_partitions(first,staging,table,parts,&tree);
     ray_file_sync_tree_abort(tree);   /* still open: an error before the flush */
-    if (!err) err = pq_publish(staging,root,rows);
+    if (!err) err = pq_publish(staging,root,rows,&staged);
     if (domain) ray_sym_domain_release(domain);
     if (first) ray_parquet_close(first);
+    if (err && RAY_IS_ERR(err) && staged) err = pq_unstage(err,staging);
     return err;
 }
 ray_t* ray_parquet_parted_typed(const char* path, const char* root, const char* table, ray_t* types) {
@@ -2585,6 +3855,7 @@ typedef struct {
     pq_chunked* chunked;           /* [npass] the pass's columns, or NULL: none chunked */
     pq_cbuf* cbuf;                 /* [nspare] */
     bool trace;                   /* converter phase trace, selected once by the coordinator */
+    pq_shared_dict* dicts;         /* [ngroups * ncols] the seeded pages' positions to borrow, or NULL */
 } pq_direct_work;
 
 /* Trade a task cursor's page, dictionary and symbol buffers with its
@@ -2595,14 +3866,38 @@ typedef struct {
 #define PQ_SPARE_MAX ((size_t)4 << 20)
 static void pq_trade_buffers(pq_column* c, pq_column* spare) {
     uint8_t* page = c->page; size_t page_cap = c->page_cap;
-    uint8_t* dict = c->dict; size_t dict_cap = c->dict_cap;
     pq_symbol_scratch* symbols = c->symbols;
     c->page = spare->page; c->page_cap = spare->page_cap;
-    c->dict = spare->dict; c->dict_cap = spare->dict_cap;
     c->symbols = spare->symbols;
     spare->page = page; spare->page_cap = page_cap;
-    spare->dict = dict; spare->dict_cap = dict_cap;
     spare->symbols = symbols;
+    if (c->dict_borrowed) return;   /* a seeded page's (pq_direct_lend), not the worker's */
+    uint8_t* dict = c->dict; size_t dict_cap = c->dict_cap;
+    c->dict = spare->dict; c->dict_cap = spare->dict_cap;
+    spare->dict = dict; spare->dict_cap = dict_cap;
+}
+/* A direct task's reader of chunk (g, c), its buffers the worker's
+ * (spare, or NULL): started, with the chunk's seeded dictionary page
+ * (pq_seed_direct) lent, the worker's own dictionary buffer back in spare.
+ * Nothing when there is none to lend: the reader starts the group itself.
+ * NULL, or the reason the group cannot start (*bad its column). */
+static const char* pq_direct_lend(const pq_direct_work* w, ray_parquet_t* r, int64_t g, int64_t c,
+                                  pq_column* spare, int64_t* bad) {
+    *bad = -1;
+    const pq_shared_dict* d = w->dicts ? &w->dicts[g*w->parent->ncols+c] : NULL;
+    if (!d || !d->after) return NULL;
+    r->group++;
+    const char* err = pq_start_group(r,bad);
+    if (err) { r->failed = true; return err; }
+    pq_column* k = &r->cursors[0];
+    if (k->have_dict || k->chunk.p != d->at || d->after > k->chunk.end) return NULL;
+    if (d->rows) { k->pre = d->rows; return NULL; }   /* its rows' positions: no page read */
+    if (spare) { ray_free_raw(spare->dict); spare->dict = k->dict; spare->dict_cap = k->dict_cap; }
+    else ray_free_raw(k->dict);
+    k->chunk.p = d->after;
+    k->dict = d->dict; k->dict_cap = 0; k->strings = d->strings; k->symbol_ids = d->symbol_ids;
+    k->dict_count = d->count; k->have_dict = true; k->dict_borrowed = true;
+    return NULL;
 }
 
 /* Byte range of every column chunk — from its dictionary page (or first
@@ -2667,6 +3962,88 @@ static int pq_value_pages(pq_span stats) {
         if ((kind == 0 || kind == 3) && enc != 2 && enc != 8 && count != 0) any = 1;
     }
     return any;
+}
+#if defined(DEBUG)
+/* Test seam: the import decision's chosen mode, and per column the value
+ * encoding its chunk metadata names and whether the column went grouped.
+ * Filled where the mode is final (before any pass); debug builds only. */
+typedef struct { int64_t mode, encoding, grouped; } pq_imp_probe;
+static pq_imp_probe g_imp_probe[PQ_MAX_COLS];
+static _Atomic(int64_t) g_imp_probe_n;
+void ray_parquet_test_import_seam(int64_t col, int64_t* mode, int64_t* encoding, int64_t* grouped) {
+    int64_t n = atomic_load_explicit(&g_imp_probe_n,memory_order_relaxed);
+    if (!mode || !encoding || !grouped) return;
+    if (col < 0 || col >= n) { *mode = *encoding = *grouped = -1; return; }
+    *mode = g_imp_probe[col].mode; *encoding = g_imp_probe[col].encoding; *grouped = g_imp_probe[col].grouped;
+}
+#endif
+/* A column chunk's `encodings` list (ColumnMetaData field 2, required
+ * list<Encoding>, element type I32). */
+static bool pq_meta_encodings(pq_span meta, pq_cur* p, uint64_t* n) {
+    pq_span mf[17];
+    if (!pq_fields(meta,mf,17) || mf[2].type != 9) return false;
+    *p = (pq_cur){mf[2].p,mf[2].end,false};
+    uint8_t et;
+    *n = pq_list(p,&et);
+    return !p->bad && et == 5;
+}
+/* Whether the chunk names value encoding `code` in that list. */
+static bool pq_meta_names(pq_span meta, int64_t code) {
+    pq_cur p; uint64_t n;
+    if (!pq_meta_encodings(meta,&p,&n)) return false;
+    for (uint64_t i = 0; i < n && !p.bad; i++)
+        if (pq_int(&p) == code) return true;
+    return false;
+}
+/* The value encoding named by the chunk's `encodings` list: the first code
+ * that is not a PLAIN, dictionary or level encoding. -1 when it cannot be
+ * read. Page headers are parsed later, so the footer's list is what the
+ * import-decision seam can see. */
+static int64_t pq_meta_value_encoding(pq_span meta) {
+    pq_cur p; uint64_t n;
+    if (!pq_meta_encodings(meta,&p,&n)) return -1;
+    for (uint64_t i = 0; i < n && !p.bad; i++) {
+        int64_t e = pq_int(&p);
+        /* 0 PLAIN, 2 PLAIN_DICTIONARY, 3 RLE, 4 BIT_PACKED (a deprecated
+         * level encoding) and 8 RLE_DICTIONARY say nothing about the value
+         * encoding. */
+        if (e != 0 && e != 2 && e != 3 && e != 4 && e != 8) return e;
+    }
+    return -1;
+}
+/* Which of the symbol columns order[from, to) have a row group whose chunk
+ * names value encoding `code` in its required `encodings` list: in `found`,
+ * one flag per schema column. The import decision uses it for
+ * DELTA_BYTE_ARRAY, whose prefix expansion breaks the direct import's
+ * vocabulary bound. ONE pass over the row groups: each group's column chunk
+ * metadata is parsed once (pq_group_columns) and every column still to decide
+ * reads its own encodings list from that array, so the cost is
+ * O(row groups x cols) rather than O(symbol cols x row groups x cols).
+ * `enc0`, when asked for, receives every column's value encoding from row
+ * group 0 - the debug seam's per-column report, computed here so it does not
+ * re-parse the group per column, and -1 when group 0 is never read, as the
+ * deleted per-column parse reported. Zero-row groups are groups the decoder
+ * leaves out; their chunks do not decide the mode. */
+static void pq_chunk_names(ray_parquet_t* r, const int64_t* order, int64_t from, int64_t to,
+                           int64_t code, uint8_t* found, int64_t* enc0) {
+    if (enc0) for (int64_t c = 0; c < r->ncols; c++) enc0[c] = -1;
+    pq_span* cols = ray_calloc_raw((size_t)r->ncols*sizeof(*cols));
+    if (!cols) return;
+    int64_t left = 0;
+    for (int64_t i = from; i < to; i++) if (!found[order[i]]) left++;
+    for (int64_t g = 0; g < r->ngroups && left; g++) {
+        int64_t rows = 0;
+        if (!pq_group_columns(r,g,cols,&rows,NULL)) break;
+        if (!g && enc0)
+            for (int64_t c = 0; c < r->ncols; c++) enc0[c] = pq_meta_value_encoding(cols[c]);
+        if (rows == 0) continue;
+        for (int64_t i = from; i < to && left; i++) {
+            int64_t c = order[i];
+            if (found[c] || !pq_meta_names(cols[c],code)) continue;
+            found[c] = 1; left--;
+        }
+    }
+    ray_free_raw(cols);
 }
 /* Sums and products of a footer's sizes, which are the file's word: never
  * negative, saturating at INT64_MAX instead of wrapping. */
@@ -2748,7 +4125,7 @@ static const char* pq_seed_dicts(ray_parquet_t* r, const int64_t* order, int64_t
                                  int64_t* bad_col) {
     pq_span* cols = ray_calloc_raw((size_t)r->ncols*sizeof(*cols));
     *bad_col = -1;
-    if (!cols) return "symbol dictionary allocation failed";
+    if (!cols) return PQ_OOM_SYM_DICT;
     const char* err = NULL;
     for (int pass = 0; !err && pass < 2; pass++)
         for (int64_t g = 0; !err && g < r->ngroups; g++) {
@@ -2788,13 +4165,68 @@ static const char* pq_seed_dicts(ray_parquet_t* r, const int64_t* order, int64_t
                 col.codec = (int)codec;
                 pq_schema sch = r->schema[c];
                 if (!sch.import_domain) err = "symbol column without an import dictionary";
-                else if (!pq_dict_page(&col,&sch,f,payload,size,raw,&count)) err = col.lz4_multichunk ? PQ_MULTICHUNK_ERR : "invalid dictionary page";
+                else if (!pq_dict_page(&col,&sch,f,payload,size,raw,&count)) err = PQ_PAGE_ERR(&col,"invalid dictionary page");
                 else *entries += count;
                 ray_free_raw(col.dict); ray_free_raw(col.strings); ray_free_raw(col.symbol_ids); ray_free_raw(col.symbols);
             }
         }
     if (!err) *bad_col = -1;
     ray_free_raw(cols);
+    return err;
+}
+
+/* The direct import's symbol columns order[from, to): their chunks'
+ * dictionary pages seeded (pq_seed_chunks), row group by row group and by
+ * column in that order, so the parallel passes find their strings there
+ * and the positions are one worker's at any worker count (a chunk with
+ * strings outside its dictionary page is left to its task, as before).
+ * The positions kept within a share of memory go into *dicts [ngroups *
+ * ncols] for the tasks to borrow (pq_direct_lend), else *dicts is NULL.  NULL, or
+ * the reason a page cannot be read, in *bad_col its column (-1: none). */
+static const char* pq_seed_direct(ray_parquet_t* r, const int64_t* order, int64_t from, int64_t to, int64_t* entries,
+                                  int64_t* bad_col, pq_shared_dict** dicts) {
+    *bad_col = -1; *dicts = NULL;
+    int64_t per = to-from, nd = r->ngroups*r->ncols;
+    pq_span* cols = ray_calloc_raw((size_t)r->ncols*sizeof(*cols));
+    pq_seed_job* jobs = ray_alloc_raw((size_t)(r->ngroups*per > 0 ? r->ngroups*per : 1)*sizeof(*jobs));
+    int64_t* slot = ray_alloc_raw((size_t)(r->ngroups*per > 0 ? r->ngroups*per : 1)*sizeof(*slot));
+    pq_shared_dict* ds = ray_calloc_raw((size_t)(nd > 0 ? nd : 1)*sizeof(*ds));   /* best effort */
+    const char* err = !cols || !jobs || !slot ? PQ_OOM_SYM_DICT : NULL;
+    int64_t ram = ray_sys_ram_limit();
+    int64_t budget = ram > 0 ? ram/64 : (int64_t)64 << 20, lent = 0;   /* the positions lent */
+    int64_t n = 0;
+    for (int64_t g = 0; !err && g < r->ngroups; g++) {
+        int64_t rows = 0;
+        if (!pq_group_columns(r,g,cols,&rows,NULL)) { err = "invalid row group"; break; }
+        if (rows == 0) continue;   /* no rows: the decoder skips it too */
+        for (int64_t i = from; i < to; i++) {
+            int64_t c = order[i]; pq_span mf[17];
+            if (!pq_fields(cols[c],mf,17)) { err = "invalid column metadata"; *bad_col = c; break; }
+            if (!r->schema[c].import_domain) { err = "symbol column without an import dictionary"; *bad_col = c; break; }
+            /* its positions kept for its task (a page's ids, or a chunk with
+             * PLAIN pages its rows') while those kept stay within a share
+             * of memory */
+            bool values = pq_chunk_values(mf);
+            if (values && !r->reproducible) continue;   /* its tasks intern its strings as they meet them */
+            int64_t draw = 0, entries = 0;
+            int64_t keep = values ? rows*(int64_t)sizeof(uint32_t)
+                         : pq_dict_header(r,pq_get(mf[11],-1),&draw,&entries) ? entries*(int64_t)sizeof(int64_t) : INT64_MAX;
+            bool lend = ds && keep <= budget - lent;
+            if (lend) lent += keep;
+            slot[n] = g*r->ncols+c;
+            jobs[n++] = (pq_seed_job){.r = r, .c = c, .meta = cols[c], .rows = rows, .values = values, .lend = lend};
+        }
+    }
+    int64_t bad;
+    if (!err && (err = pq_seed_chunks(jobs,n,&bad)) && bad >= 0) *bad_col = jobs[bad].c;
+    for (int64_t k = 0; k < n; k++) {
+        if (!err) *entries += jobs[k].dict_entries;
+        if (!err && ds && jobs[k].dict.after) ds[slot[k]] = jobs[k].dict;
+        else pq_dicts_free_one(&jobs[k].dict);
+    }
+    if (err || !lent) { ray_free_raw(ds); ds = NULL; }
+    *dicts = ds;
+    ray_free_raw(cols); ray_free_raw(jobs); ray_free_raw(slot);
     return err;
 }
 
@@ -2839,7 +4271,10 @@ RAY_INLINE ray_t* pq_decode_rows_mode(pq_direct_work* w, pq_column* spare, int64
     int8_t type = w->writers[c].type;
     size_t esz = pq_chunked_esz(type);
     ray_t* err = NULL;
-    for (;;) {
+    int64_t bad;
+    const char* le = pq_direct_lend(w,r,g,c,spare,&bad);
+    if (le) err = pq_col_error(r,le,bad);
+    for (; !err;) {
         if (prefix) {
             int64_t left = cap - *got;
             if (!left) break;
@@ -3043,6 +4478,15 @@ static void pq_write_direct_group(void* ptr, uint32_t worker, int64_t start, int
          * workers. Narrow schemas still get one task per row group. */
         r->selected[0] = (int32_t)c; r->nselected = r->noutput = 1;
         if (spare) pq_trade_buffers(&r->cursors[0],spare);
+        {
+            int64_t bad;
+            const char* le = pq_direct_lend(w,r,g,c,spare,&bad);
+            if (le) {
+                w->errors[task] = pq_col_error(r,le,bad);
+                if (spare) pq_trade_buffers(&r->cursors[0],spare);
+                ray_parquet_close(r); goto next;
+            }
+        }
         int64_t row = w->offsets[g];
         ray_col_stream_t local = {0};
         local.type = w->writers[c].type; local.dom = w->writers[c].dom;
@@ -3105,6 +4549,8 @@ static void pq_write_direct_group(void* ptr, uint32_t worker, int64_t start, int
         if (!w->errors[task] && row != w->offsets[g+1]) w->errors[task] = pq_error("row group ended before its assigned output range");
         if (spare) pq_trade_buffers(&r->cursors[0],spare);
         ray_parquet_close(r);
+        /* the chunk's one task is done with its seeded positions */
+        if (w->dicts) pq_dicts_free_one(&w->dicts[g*w->parent->ncols+c]);
     next:
         if (w->errors[task]) pq_task_msg_note(w->emsg,task);
     }
@@ -3176,7 +4622,11 @@ static bool pq_dedup_init(pq_dedup* d, int64_t alim, bool counts) {
     d->slot = ray_calloc_raw((size_t)(d->mask+1)*sizeof(*d->slot));
     d->arena = ray_alloc_raw((size_t)(d->acap > 0 ? d->acap : 1));
     if (counts) d->cnt = ray_calloc_raw((size_t)(d->cap+1)*sizeof(*d->cnt));
-    return d->fp && d->aoff && d->slot && d->arena && (!counts || d->cnt);
+    bool ok = d->fp && d->aoff && d->slot && d->arena && (!counts || d->cnt);
+    /* a part allocated is freed: the next reset inits again (no fp) and
+     * clears the struct, which kept the other buffers' last pointers */
+    if (!ok) pq_dedup_free(d);
+    return ok;
 }
 /* A worker's dedupe for its next chunk, the buffers its earlier chunks grew
  * kept (warm pages, no allocation a task).  The ids depend only on the
@@ -3479,16 +4929,37 @@ static const char* pq_g_walk(pq_column* c, pq_schema* s, int64_t rows, pq_gtask*
         if (c->have_dict && !k->dmapped) {
             if (k->dcap < c->dict_count) {
                 uint32_t* m = ray_realloc_raw(k->dmap,(size_t)c->dict_count*sizeof(*k->dmap));
-                if (!m) return "symbol dictionary allocation failed";
+                if (!m) return PQ_OOM_SYM_DICT;
                 k->dmap = m; k->dcap = c->dict_count;
             }
             k->dmapped = true;
             for (int64_t i = 0; i < c->dict_count; i++)
-                if (!pq_g_local(k,(const char*)c->strings[i].p,c->strings[i].n,&k->dmap[i])) return "symbol allocation failed";
+                if (!pq_g_local(k,(const char*)c->strings[i].p,c->strings[i].n,&k->dmap[i])) return PQ_OOM_SYMBOL;
         }
         int64_t n = rows-at < c->page_left ? rows-at : c->page_left;
         for (int64_t i = 0; i < n; i++) {
             uint32_t local;
+            if (c->delta.active) {
+                uint32_t present = 1;
+                if (c->optional && (!pq_rle_next(&c->defs,&present) || present > 1)) return "invalid definition levels";
+                if (!present) { c->page_nulls++; if (!pq_g_emit(k,0,1)) return "symbol code write failed"; continue; }
+                /* DELTA_BINARY_PACKED is numeric only; the page gate refuses
+                 * it on a symbol column. */
+                return "unsupported value encoding (delta binary packed on a symbol column)";
+            }
+            if (c->str_delta) {
+                uint32_t present = 1;
+                if (c->optional && (!pq_rle_next(&c->defs,&present) || present > 1)) return "invalid definition levels";
+                if (!present) { c->page_nulls++; if (!pq_g_emit(k,0,1)) return "symbol code write failed"; continue; }
+                const uint8_t* p; uint32_t len;
+                const char* derr = pq_str_delta_next(c,s,&p,&len,NULL);
+                if (derr) return derr;
+                if (s->strict && (!len || (s->converted == 0 && !pq_utf8(p,len))))
+                    return "nonnull text is empty or invalid UTF-8";
+                if (!pq_g_local(k,(const char*)p,len,&local)) return PQ_OOM_SYMBOL;
+                if (!pq_g_emit(k,local,1)) return "symbol code write failed";
+                continue;
+            }
             if (!c->optional && c->encoding && c->ids.left && !c->ids.packed) {
                 uint32_t id = c->ids.value;
                 if (id >= c->dict_count || !k->dmapped) return "invalid symbol dictionary index";
@@ -3513,7 +4984,7 @@ static const char* pq_g_walk(pq_column* c, pq_schema* s, int64_t rows, pq_gtask*
                 if (!pq_take(&c->values,len,&p)) return "truncated string data";
                 if (s->strict && (!len || (s->converted == 0 && !pq_utf8(p,len))))
                     return "nonnull text is empty or invalid UTF-8";
-                if (!pq_g_local(k,(const char*)p,len,&local)) return "symbol allocation failed";
+                if (!pq_g_local(k,(const char*)p,len,&local)) return PQ_OOM_SYMBOL;
             }
             if (!pq_g_emit(k,local,1)) return "symbol code write failed";
         }
@@ -3521,7 +4992,9 @@ static const char* pq_g_walk(pq_column* c, pq_schema* s, int64_t rows, pq_gtask*
         if (!c->page_left) {
             if (c->optional && !pq_rle_done(&c->defs)) return "excess definition levels";
             if (c->expected_nulls >= 0 && c->page_nulls != c->expected_nulls) return "v2 null count mismatch";
-            if (c->encoding) { if (!pq_rle_done(&c->ids)) return "excess dictionary indices"; }
+            if (c->str_delta) { const char* derr = pq_str_delta_done(c); if (derr) return derr; }
+            else if (c->delta.active) { const char* derr = pq_delta_done(c); if (derr) return derr; }
+            else if (c->encoding) { if (!pq_rle_done(&c->ids)) return "excess dictionary indices"; }
             else if (c->values.p != c->values.end) return "excess string values";
             if (!c->chunk_left && c->chunk.p != c->chunk.end) return "excess column pages";
         }
@@ -3555,7 +5028,7 @@ static ray_t* pq_g_error(const ray_parquet_t* r, const char* err, int64_t c) {
 static ray_parquet_t* pq_g_reader(pq_gwork* w, int64_t g, uint32_t worker, const char** err, int64_t* bad) {
     pq_direct_work* dw = w->dw;
     ray_parquet_t* r = pq_group_reader(dw->parent,g,1);
-    if (!r) { *err = "row group allocation failed"; return NULL; }
+    if (!r) { *err = PQ_OOM_ROW_GROUP; return NULL; }
     r->selected[0] = (int32_t)w->c; r->nselected = r->noutput = 1;
     if ((int64_t)worker < dw->nspare) pq_trade_buffers(&r->cursors[0],&dw->spare[worker]);
     r->group++;
@@ -3620,8 +5093,8 @@ static void pq_g1_task(void* ptr, uint32_t worker, int64_t start, int64_t end) {
         const char* err = NULL;
         int64_t bad = -1;   /* the column, for its decode errors */
         ray_parquet_t* r = pq_g_reader(w,g,worker,&err,&bad);
-        if (!err && !pq_dedup_reset(&k.d,w->acap,w->counts)) err = "symbol dedupe allocation failed";
-        if (!err && pq_g_inject("r1")) err = "symbol dedupe allocation failed";
+        if (!err && !pq_dedup_reset(&k.d,w->acap,w->counts)) err = PQ_OOM_SYM_DEDUPE;
+        if (!err && pq_g_inject("r1")) err = PQ_OOM_SYM_DEDUPE;
         if (!err && r->group_left) {
             pq_schema schema = r->schema[w->c]; schema.import_domain = NULL;
             err = pq_g_walk(&r->cursors[0],&schema,r->group_left,&k);
@@ -3629,7 +5102,7 @@ static void pq_g1_task(void* ptr, uint32_t worker, int64_t start, int64_t end) {
         }
         if (!err) atomic_fetch_add_explicit(&w->rows,r->group_rows,memory_order_relaxed);
         if (!err && !ray_symgrp_stage(w->g,g,k.d.n,k.d.fp,k.d.cnt ? k.d.cnt+1 : NULL))
-            err = "symbol staging allocation failed";
+            err = PQ_OOM_SYM_STAGING;
         atomic_fetch_add_explicit(&w->gens,k.d.gens,memory_order_relaxed);
         if (err && !dw->errors[g]) { dw->errors[g] = pq_g_error(dw->parent,err,bad); pq_task_msg_note(dw->emsg,g); }
         pq_g_scratch_back(ws,&k);
@@ -3663,15 +5136,15 @@ static void pq_g2_task(void* ptr, uint32_t worker, int64_t start, int64_t end) {
         if (ws && !ws->vec) {
             ray_t* v = ray_sym_vec_new(RAY_SYM_W32,PQ_BATCH);
             if (v && !RAY_IS_ERR(v)) { v->sym_domain = dw->writers[w->c].dom; ray_sym_domain_retain(v->sym_domain); ws->vec = v; }
-            else if (v) ray_release(v);
+            else if (v) ray_error_free(v);
         }
         if (ws && !ws->wbuf) ws->wbuf = ray_alloc_raw((size_t)PQ_GWBUF*2);
         if (ws && ws->rcap >= n+1) { k.res = ws->res; k.map = ws->map; k.pfx = w->sb ? ws->pfx : NULL; }
         k.row = dw->offsets[g]; k.bv = -1;
         if (ws) { k.vec = ws->vec; k.wbuf[0] = ws->wbuf; k.wbuf[1] = ws->wbuf ? ws->wbuf + PQ_GWBUF : NULL; }
         if (!err && (!ws || !k.res || !k.map || !k.vec || !k.wbuf[0] || !pq_dedup_reset(&k.d,w->acap,false)))
-            err = "symbol code allocation failed";
-        if (!err && pq_g_inject("r2")) err = "symbol code allocation failed";
+            err = PQ_OOM_SYM_CODE;
+        if (!err && pq_g_inject("r2")) err = PQ_OOM_SYM_CODE;
         if (!err) (void)pq_g_inject("cancel");   /* the walk below sees it */
         if (!err && !ray_symgrp_task(w->g,g,k.res)) err = "symbol verdicts unavailable";
         io1 = pq_tio_now(w->trace);
@@ -3701,6 +5174,7 @@ static void pq_g2_task(void* ptr, uint32_t worker, int64_t start, int64_t end) {
             if (err) bad = w->c;
         }
         if (!err && !pq_g_wflush(&k)) err = "symbol file write failed";
+        if (!err && !w->redo) ray_symgrp_task_written(w->g,g);
         if (!err) pq_g_bound_merge(&k);
         io2 = pq_tio_now(w->trace);
         if (!err && !pq_g_flush(&k)) err = "native column write failed";
@@ -3846,7 +5320,7 @@ static void pq_sym_grouped(pq_direct_work* dw, ray_symgrp_t* g, ray_symimp_t* im
         for (int64_t i = 0; i < w.nws; i++) arena += w.ws[i].d.acap;
         ray_t* nm = ray_sym_str(r->schema[c].name);
         static const char* orders[] = {"rows","shards","freq","rowsflat"};
-        fprintf(stderr,"parquet symgrp: col=%.*s order=%s groups=%d windows=%lld rows=%lld gens=%lld staged=%lld stage_mb=%.1f arena_mb=%.1f arena_kb=%lld"
+        ray_esc_fprintf(stderr,"parquet symgrp: col=%.*s order=%s groups=%d windows=%lld rows=%lld gens=%lld staged=%lld stage_mb=%.1f arena_mb=%.1f arena_kb=%lld"
                 " owners=%lld again=%lld again_mb=%.1f old=%lld refs=%lld log_loaded=%lld budget_mb=%.0f store_cap_mb=%.0f store_pos=%lld store_spans=%lld store_mb=%.1f"
                 " store_read_mb=%.1f store_kept=%lld deferred=%lld settle_read_mb=%.1f compares=%lld cmp_mb=%.1f collisions=%lld redo=%lld entries=%lld rec_bytes=%lld wb_bytes=%lld adopted=%lld imp_index_kb=%lld\n",
                 (int)ray_str_len(nm),ray_str_ptr(nm),orders[ray_symgrp_order(g)],groups,(long long)st.windows,
@@ -3959,6 +5433,8 @@ static ray_t* pq_write_direct(ray_parquet_t* r, ray_col_stream_t* writers) {
     int64_t* vocab = ray_calloc_raw((size_t)r->ncols*sizeof(*vocab));   /* pq_vocab_bounds */
     uint8_t* donly = ray_calloc_raw((size_t)r->ncols);   /* pq_vocab_bounds */
     uint8_t* pick = ray_calloc_raw((size_t)r->ncols);    /* the direct ones of a grouped import */
+    uint8_t* dba = NULL;   /* [ncols] chunks name DELTA_BYTE_ARRAY */
+    int64_t* enc0 = NULL;   /* debug builds: every column's row-group-0 value encoding */
     int64_t* order = ray_alloc_raw((size_t)r->ncols*sizeof(*order));
     _Atomic uint8_t* prefetched = NULL;
     pq_column* spare = NULL;   /* pq_direct_work.spare */
@@ -3977,6 +5453,7 @@ static ray_t* pq_write_direct(ray_parquet_t* r, ray_col_stream_t* writers) {
     pq_symb psb = {0};   /* the grouped pass column's vector bounds (pq_symb) */
     int* wbf = NULL;     /* [ncols] the column files written back behind the passes (ray_file_writebehind_begin) */
     int64_t nwbf = 0;
+    pq_shared_dict* sdicts = NULL;   /* [ngroups * ncols] the seeded pages the tasks borrow (pq_seed_direct) */
     if (!offsets || !nulls || !locks || !errors || !lo || !hi || !bytes || !vocab || !donly || !pick || !order) { err = ray_error("oom",NULL); goto done; }
     for (int64_t c = 0; c < r->ncols; c++) {
         size_t size = writers[c].type == RAY_SYM ? 4 : ray_elem_size(writers[c].type);
@@ -4060,7 +5537,7 @@ static ray_t* pq_write_direct(ray_parquet_t* r, ray_col_stream_t* writers) {
     }
     pq_task_msg emsg;   /* the failed tasks' messages, a pass at a time */
     pq_task_msg_reset(&emsg);
-    pq_direct_work work = {r,writers,offsets,nulls,locks,errors,NULL,0,lo,hi,NULL,0,0,true,spare,nspare,false,&emsg,0,NULL,cbuf,trace};
+    pq_direct_work work = {r,writers,offsets,nulls,locks,errors,NULL,0,lo,hi,NULL,0,0,true,spare,nspare,false,&emsg,0,NULL,cbuf,trace,NULL};
     /* Starting each chunk's writeback as it is written spares one pass its
      * final sync; column by column the passes end their files anyway and
      * the extra I/O requests only slow the decode. */
@@ -4110,8 +5587,10 @@ static ray_t* pq_write_direct(ray_parquet_t* r, ray_col_stream_t* writers) {
      * its dictionaries interned in row-group order before the passes
      * (pq_seed_dicts): its positions do not depend on the workers, as the
      * grouped ones' do not.  The import direct throughout (its text within a
-     * quarter of memory, or RAY_PQ_SYM_MODE=direct) gives positions in the
-     * order its tasks run, as it always has.
+     * quarter of memory, or RAY_PQ_SYM_MODE=direct) seeds every symbol
+     * column's dictionary pages so (pq_seed_direct), lending them to the
+     * passes: the positions of a file of dictionary chunks are the
+     * one-worker import's at any worker count.
      * RAY_PQ_SYM_MODE=direct|grouped decides for every column instead, and
      * RAY_PQ_SYM_ORDER (rows|shards|freq|rowsflat) and RAY_PQ_SYM_GROUPS set
      * the grouped import's order of new positions and hash groups.  Debug
@@ -4131,10 +5610,55 @@ static ray_t* pq_write_direct(ray_parquet_t* r, ray_col_stream_t* writers) {
     }
 #endif
     simp = nnum < r->ncols ? ray_sym_domain_import(writers[order[nnum]].dom) : NULL;
+    /* DELTA_BYTE_ARRAY columns go grouped: prefix expansion breaks the direct
+     * import's metadata-derived vocabulary bound, and the grouped import's
+     * own arena bounds the reconstruction.  A DICTIONARY-only column beside
+     * them keeps the direct path, its bound permitting: its dictionary pages
+     * are seeded, so its positions do not depend on worker order.  PLAIN
+     * columns go grouped because they have no dictionary to seed. */
+    bool force_grouped = false;
+    dba = ray_calloc_raw((size_t)r->ncols);
+#if defined(DEBUG)
+    if (simp && dba) enc0 = ray_calloc_raw((size_t)r->ncols*sizeof(*enc0));
+#endif
+    if (simp && dba) {
+        pq_chunk_names(r,order,nnum,r->ncols,7,dba,enc0);
+        for (int64_t i = nnum; i < r->ncols; i++) if (dba[order[i]]) force_grouped = true;
+    }
+    if (simp && !dba) { err = ray_error("oom",NULL); goto done; }
     int64_t nd = r->ncols;   /* order[nnum, nd): direct symbol columns, [nd, ncols): grouped */
     bool bounded = false;    /* vocab[] filled (pq_vocab_bounds) */
     bool seed = false;       /* direct columns of a grouped import: pq_seed_dicts */
-    if (mode == PQ_SYM_AUTO && simp) {
+    if (force_grouped) {
+        mode = PQ_SYM_GROUPED;
+        pq_vocab_bounds(r,order,nnum,r->ncols,vocab,donly); bounded = true;
+        /* the direct ones among the columns NOT forced grouped: dictionary
+         * pages and ids only, so their seeding keeps their positions the
+         * workers'.  Unknown memory (sram <= 0) takes every such column, as
+         * the AUTO decision goes direct for everything then. */
+        int64_t sum = 0, ndirect = 0;
+        for (;;) {
+            int64_t best = -1;
+            for (int64_t i = nnum; i < r->ncols; i++) {
+                int64_t c = order[i];
+                if (dba[c] || pick[c] || !donly[c]) continue;
+                if (best < 0 || vocab[c] < vocab[best]) best = c;
+            }
+            if (best < 0) break;
+            if (sram > 0 && (vocab[best] > sram / 64 || vocab[best] > sram / 16 - sum)) break;
+            sum += vocab[best]; pick[best] = 1; ndirect++;
+        }
+        seed = ndirect > 0;
+        /* direct first, each part by size as before (a stable split) */
+        int64_t at = nnum;
+        for (int64_t i = nnum; i < r->ncols; i++) {
+            int64_t c = order[i];
+            if (!pick[c]) continue;
+            for (int64_t j = i; j > at; j--) order[j] = order[j-1];
+            order[at++] = c;
+        }
+        nd = at;
+    } else if (mode == PQ_SYM_AUTO && simp) {
         int64_t text = 0;
         for (int64_t i = nnum; i < r->ncols; i++) text = bytes[order[i]] > INT64_MAX - text ? INT64_MAX : text + bytes[order[i]];
         mode = sram > 0 && text > sram / 4 ? PQ_SYM_GROUPED : PQ_SYM_DIRECT;
@@ -4183,13 +5707,44 @@ static ray_t* pq_write_direct(ray_parquet_t* r, ray_col_stream_t* writers) {
         grouped = true;
         if (nd == r->ncols) nd = nnum;   /* forced: every symbol column grouped */
     } else nd = r->ncols;
+    /* the columns' trace lines before the seeding, which may fail */
+    if (trace && simp && !bounded) pq_vocab_bounds(r,order,nnum,r->ncols,vocab,donly);   /* for the trace */
+    if (trace && simp)
+        for (int64_t i = nnum; i < r->ncols; i++) {
+            ray_t* nm = ray_sym_str(r->schema[order[i]].name);
+            ray_esc_fprintf(stderr,"parquet symcol: col=%.*s text_mb=%.3f text_bytes=%lld vocab_mb=%.3f vocab_bytes=%lld dict_only=%d mode=%s\n",
+                    (int)ray_str_len(nm),ray_str_ptr(nm),(double)bytes[order[i]]/1048576.0,(long long)bytes[order[i]],
+                    (double)vocab[order[i]]/1048576.0,(long long)vocab[order[i]],(int)donly[order[i]],i < nd ? "direct" : "grouped");
+        }
+#if defined(DEBUG)
+    if (simp) {
+        for (int64_t i = 0; i < r->ncols && i < PQ_MAX_COLS; i++) {
+            g_imp_probe[i].mode = (int64_t)mode;
+            g_imp_probe[i].encoding = enc0 ? enc0[i] : -1;
+            g_imp_probe[i].grouped = -1;
+        }
+        /* a symbol column reports the path it took, which a forced-grouped
+         * import can differ on from column to column */
+        for (int64_t i = nnum; i < r->ncols; i++)
+            if (order[i] < PQ_MAX_COLS) {
+                g_imp_probe[order[i]].grouped = i < nd ? 0 : 1;
+                g_imp_probe[order[i]].mode = i < nd ? PQ_SYM_DIRECT : PQ_SYM_GROUPED;
+            }
+        atomic_store_explicit(&g_imp_probe_n,r->ncols,memory_order_relaxed);
+    } else atomic_store_explicit(&g_imp_probe_n,0,memory_order_relaxed);
+#endif
     int64_t seeded = -1, seed0 = 0;   /* the trace's: the dictionary's count after the seeding, and before */
-    if (seed) {
+    /* The direct import: every symbol column's dictionary pages seeded so
+     * (pq_seed_direct), and kept for the passes to borrow. */
+    bool seed_direct = !grouped && nnum < r->ncols;
+    if (seed || seed_direct) {
         int64_t ts = trace ? ray_profile_now_ns() : 0, entries = 0;
         int64_t bad_col;
         seed0 = pq_imp_count(writers,order,nnum,r->ncols);
-        const char* se = pq_seed_dicts(r,order,nnum,nd,&entries,&bad_col);
-        if (se) { err = pq_col_error(r,se,bad_col); goto done; }
+        const char* se = seed_direct ? pq_seed_direct(r,order,nnum,nd,&entries,&bad_col,&sdicts)
+                                     : pq_seed_dicts(r,order,nnum,nd,&entries,&bad_col);
+        if (se) { err = ray_interrupted() ? ray_error("cancel","parquet conversion interrupted") : pq_col_error(r,se,bad_col); goto done; }
+        work.dicts = sdicts;
         seeded = pq_imp_count(writers,order,nnum,r->ncols);
         if (trace) fprintf(stderr,"parquet symseed: cols=%lld groups=%lld entries=%lld ms=%.1f\n",(long long)(nd-nnum),
                            (long long)r->ngroups,(long long)entries,(double)(ray_profile_now_ns()-ts)/1e6);
@@ -4210,14 +5765,6 @@ static ray_t* pq_write_direct(ray_parquet_t* r, ray_col_stream_t* writers) {
             work.cbuf = cbuf;
         }
     }
-    if (trace && simp && !bounded) pq_vocab_bounds(r,order,nnum,r->ncols,vocab,donly);   /* for the trace */
-    if (trace && simp)
-        for (int64_t i = nnum; i < r->ncols; i++) {
-            ray_t* nm = ray_sym_str(r->schema[order[i]].name);
-            fprintf(stderr,"parquet symcol: col=%.*s text_mb=%.3f text_bytes=%lld vocab_mb=%.3f vocab_bytes=%lld dict_only=%d mode=%s\n",
-                    (int)ray_str_len(nm),ray_str_ptr(nm),(double)bytes[order[i]]/1048576.0,(long long)bytes[order[i]],
-                    (double)vocab[order[i]]/1048576.0,(long long)vocab[order[i]],(int)donly[order[i]],i < nd ? "direct" : "grouped");
-        }
     if (!grouped && nnum < r->ncols && writers[order[nnum]].dom) {
         symf.dom = writers[order[nnum]].dom;
         fdoms = ray_alloc_raw((size_t)(r->ncols-nnum)*sizeof(*fdoms));
@@ -4422,7 +5969,7 @@ static ray_t* pq_write_direct(ray_parquet_t* r, ray_col_stream_t* writers) {
         }
         if (trace && !err) {
             ray_t* nm = ray_sym_str(r->schema[work.pass[0]].name);
-            fprintf(stderr,"parquet pass: first=%.*s cols=%lld %s decode=%.1fms close=%.1fms mem_staged=%lld chunked=%lld\n",
+            ray_esc_fprintf(stderr,"parquet pass: first=%.*s cols=%lld %s decode=%.1fms close=%.1fms mem_staged=%lld chunked=%lld\n",
                     (int)ray_str_len(nm),ray_str_ptr(nm),(long long)work.npass,
                     writers[work.pass[0]].type == RAY_SYM ? "sym" : "num",
                     (double)(t1-t0)/1e6,(double)(ray_profile_now_ns()-t1)/1e6,(long long)in_mem,(long long)pchk);
@@ -4460,7 +6007,7 @@ done:
     ray_free_raw(wbf);
     for (int64_t c = 0; c < r->ncols; c++) r->schema[c].import_domain = NULL;
     ray_free_raw(offsets); ray_free_raw(nulls); ray_free_raw(locks); ray_free_raw(errors);
-    ray_free_raw(lo); ray_free_raw(hi); ray_free_raw(bytes); ray_free_raw(vocab); ray_free_raw(donly); ray_free_raw(pick); ray_free_raw(order);
+    ray_free_raw(lo); ray_free_raw(hi); ray_free_raw(bytes); ray_free_raw(vocab); ray_free_raw(donly); ray_free_raw(pick); ray_free_raw(order); ray_free_raw(dba); ray_free_raw(enc0);
     if (prefetched) ray_free_raw((void*)prefetched);
     for (int64_t i = 0; i < nspare; i++) {
         ray_free_raw(spare[i].page); ray_free_raw(spare[i].dict); ray_free_raw(spare[i].symbols);
@@ -4471,6 +6018,8 @@ done:
     ray_free_raw(chk);
     ray_free_raw(fdoms);
     ray_symgrp_free(sgrp);
+    for (int64_t i = 0; sdicts && i < r->ngroups*r->ncols; i++) pq_dicts_free_one(&sdicts[i]);
+    ray_free_raw(sdicts);
     for (int64_t c = 0; c < r->ncols; c++) { writers[c].sym_bmn = writers[c].sym_bmx = NULL; writers[c].sym_bhas = NULL; }
     pq_symb_free(&psb);
     return err;
@@ -4493,11 +6042,13 @@ ray_t* ray_parquet_splayed_typed(const char* path, const char* dir, ray_t* types
     ray_col_stream_t* writers = NULL; int64_t opened = 0, parts = 0;
     ray_err_t e = RAY_OK; ray_sym_domain_t* domain = NULL;
     ray_sym_domain_t** cdoms = NULL;   /* symfile 'column: column c's own domain, or NULL */
+    bool staged = false;   /* this import made `staging` */
     int64_t wb_errs = ray_file_writeback_errors();   /* the write-behinds' failures before */
     err = pq_import_types(r,types);
     if (err) goto done;
     err = pq_stage(r,dir,staging,sizeof(staging),false);
     if (err) goto done;
+    staged = true;
     writers = ray_calloc_raw((size_t)r->ncols*sizeof(*writers));
     if (!writers) { err = ray_error("oom",NULL); goto done; }
     if (r->symcol) {
@@ -4641,14 +6192,16 @@ finish_columns:
     if (trace) { fprintf(stderr,"parquet phase: schema+sync=%.1fms\n",(double)(ray_profile_now_ns()-tp)/1e6); tp = ray_profile_now_ns(); }
     e = ray_file_sync_dir(file);
     if (e != RAY_OK) goto io_fail;
-    err = pq_publish(staging,dir,r->rows);
+    err = pq_publish(staging,dir,r->rows,&staged);
     goto done;
 io_fail:
-    err = ray_error(ray_err_code_str(e),"parquet: splayed write failed; staging directory retained");
+    err = ray_error(ray_err_code_str(e),"parquet: splayed write failed");
 done:
     for (int64_t c = 0; c < opened; c++) ray_col_stream_abort(&writers[c]);
     ray_free_raw(writers); if (domain) ray_sym_domain_release(domain);
-    pq_release_doms(cdoms,r ? r->ncols : 0); ray_parquet_close(r); return err;
+    pq_release_doms(cdoms,r ? r->ncols : 0); ray_parquet_close(r);
+    if (err && RAY_IS_ERR(err) && staged) err = pq_unstage(err,staging);
+    return err;
 }
 
 ray_t* ray_parquet_splayed(const char* path, const char* dir) {
@@ -4738,21 +6291,62 @@ ray_t* ray_parquet_scan_fn(ray_t** args, int64_t n) {
     ray_t* keys = ray_vec_from_raw(RAY_SYM,names,n);
     ray_t* vals = ray_list_new(n);
     if (!keys || RAY_IS_ERR(keys) || !vals || RAY_IS_ERR(vals)) {
-        if (keys) ray_release(keys);
-        if (vals) ray_release(vals);
+        /* each is owned here: a vector released, a failed one's error freed */
+        if (keys && RAY_IS_ERR(keys)) ray_error_free(keys); else ray_release(keys);
+        if (vals && RAY_IS_ERR(vals)) ray_error_free(vals); else ray_release(vals);
         return ray_error("oom",NULL);
     }
     ray_retain(path); ((ray_t**)ray_data(vals))[0] = path; vals->len = 1;
     if (n == 2) { ray_retain(args[0]); ((ray_t**)ray_data(vals))[1] = args[0]; vals->len = 2; }   /* not-a-table */
     return ray_dict_new(keys,vals);
 }
-static const char* pq_symbol_name(ray_t* x) {
-    return x && x->type == -RAY_SYM ? ray_str_ptr(ray_sym_str(x->i64)) : NULL;
+/* The function a call's head `x` names, as evaluation resolves it: a
+ * parameter or let, else the global; a source column does not hide it
+ * (#1814).  NULL for no name, a quoted one or nothing bound. */
+static ray_t* pq_head(ray_t* x) {
+    if (!x || x->type != -RAY_SYM || (x->attrs & ATTR_QUOTED)) return NULL;
+    ray_t* fn = ray_query_head_fn(x->i64);
+    return fn && !RAY_IS_ERR(fn) ? fn : NULL;
 }
-static const char* pq_builtin_name(ray_t* x) {
-    const char* name = pq_symbol_name(x);
-    ray_t* value = name ? ray_env_get(x->i64) : NULL;
-    return value && value->type == RAY_LAMBDA ? NULL : name;
+/* What the reader knows of a head, by the builtin it holds, never by its
+ * spelling (#1921): an alias of a builtin is that builtin, a name rebound
+ * to another function is that function. */
+enum { PQ_UNKNOWN, PQ_ROWWISE, PQ_LET, PQ_AND, PQ_WITHIN, PQ_LIKE,
+       PQ_EQ, PQ_LT, PQ_LE, PQ_GT, PQ_GE };
+static int pq_head_role(ray_t* x) {
+    ray_t* fn = pq_head(x);
+    if (!fn || (fn->type != RAY_UNARY && fn->type != RAY_BINARY && fn->type != RAY_VARY))
+        return PQ_UNKNOWN;
+    /* The calls that read only the columns their arguments name. */
+    static const struct { const void* fn; int8_t type; uint8_t role; } known[] = {
+        { (const void*)ray_add_fn, RAY_BINARY, PQ_ROWWISE }, { (const void*)ray_sub_fn, RAY_BINARY, PQ_ROWWISE },
+        { (const void*)ray_mul_fn, RAY_BINARY, PQ_ROWWISE }, { (const void*)ray_div_fn, RAY_BINARY, PQ_ROWWISE },
+        { (const void*)ray_mod_fn, RAY_BINARY, PQ_ROWWISE }, { (const void*)ray_idiv_fn, RAY_BINARY, PQ_ROWWISE },
+        { (const void*)ray_neq_fn, RAY_BINARY, PQ_ROWWISE }, { (const void*)ray_or_vary_fn, RAY_VARY, PQ_ROWWISE },
+        { (const void*)ray_not_fn, RAY_UNARY, PQ_ROWWISE },
+        { (const void*)ray_sum_fn, RAY_UNARY, PQ_ROWWISE }, { (const void*)ray_count_fn, RAY_UNARY, PQ_ROWWISE },
+        { (const void*)ray_avg_fn, RAY_UNARY, PQ_ROWWISE }, { (const void*)ray_min_fn, RAY_UNARY, PQ_ROWWISE },
+        { (const void*)ray_max_fn, RAY_UNARY, PQ_ROWWISE }, { (const void*)ray_first_fn, RAY_UNARY, PQ_ROWWISE },
+        { (const void*)ray_last_fn, RAY_UNARY, PQ_ROWWISE }, { (const void*)ray_distinct_fn, RAY_UNARY, PQ_ROWWISE },
+        { (const void*)ray_all_fn, RAY_UNARY, PQ_ROWWISE }, { (const void*)ray_any_fn, RAY_UNARY, PQ_ROWWISE },
+        { (const void*)ray_abs_fn, RAY_UNARY, PQ_ROWWISE }, { (const void*)ray_sqrt_fn, RAY_UNARY, PQ_ROWWISE },
+        { (const void*)ray_floor_fn, RAY_UNARY, PQ_ROWWISE }, { (const void*)ray_ceil_fn, RAY_UNARY, PQ_ROWWISE },
+        { (const void*)ray_round_fn, RAY_UNARY, PQ_ROWWISE }, { (const void*)ray_log_fn, RAY_UNARY, PQ_ROWWISE },
+        { (const void*)ray_exp_fn, RAY_UNARY, PQ_ROWWISE }, { (const void*)ray_in_eval_fn, RAY_BINARY, PQ_ROWWISE },
+        { (const void*)ray_strlen_fn, RAY_UNARY, PQ_ROWWISE }, { (const void*)ray_lower_fn, RAY_UNARY, PQ_ROWWISE },
+        { (const void*)ray_upper_fn, RAY_UNARY, PQ_ROWWISE }, { (const void*)ray_xbar_fn, RAY_BINARY, PQ_ROWWISE },
+        { (const void*)ray_cond_fn, RAY_VARY, PQ_ROWWISE }, { (const void*)ray_nil_fn, RAY_UNARY, PQ_ROWWISE },
+        { (const void*)ray_substr_fn, RAY_VARY, PQ_ROWWISE }, { (const void*)ray_str_find_fn, RAY_BINARY, PQ_ROWWISE },
+        { (const void*)ray_let_fn, RAY_BINARY, PQ_LET }, { (const void*)ray_and_vary_fn, RAY_VARY, PQ_AND },
+        { (const void*)ray_within_fn, RAY_BINARY, PQ_WITHIN }, { (const void*)ray_like_fn, RAY_BINARY, PQ_LIKE },
+        { (const void*)ray_eq_fn, RAY_BINARY, PQ_EQ }, { (const void*)ray_lt_fn, RAY_BINARY, PQ_LT },
+        { (const void*)ray_lte_fn, RAY_BINARY, PQ_LE }, { (const void*)ray_gt_fn, RAY_BINARY, PQ_GT },
+        { (const void*)ray_gte_fn, RAY_BINARY, PQ_GE },
+    };
+    const void* f = (const void*)(uintptr_t)fn->i64;
+    for (size_t i = 0; i < sizeof known / sizeof *known; i++)
+        if (known[i].fn == f && known[i].type == fn->type) return known[i].role;
+    return PQ_UNKNOWN;
 }
 static bool pq_reserved(const char* k) {
     return !strcmp(k,"from") || !strcmp(k,"where") || !strcmp(k,"by") ||
@@ -4762,6 +6356,17 @@ static int64_t pq_column_id(ray_parquet_t* r, ray_t* x) {
     if (x && x->type == -RAY_SYM)
         for (int64_t c = 0; c < r->ncols; c++) if (r->schema[c].name == x->i64) return c;
     return -1;
+}
+/* A date or time part accessor (yyyy, mm, dd, hh, minute, ss, dow, doy), by
+ * the function the name `x` holds, not its spelling: it reads only its
+ * argument, row by row. */
+static bool pq_temporal_part(ray_t* x) {
+    ray_t* fn = pq_head(x);
+    if (!fn || fn->type != RAY_UNARY) return false;
+    ray_unary_fn f = (ray_unary_fn)(uintptr_t)fn->i64;
+    return f == ray_extract_yyyy_fn || f == ray_extract_mm_fn || f == ray_extract_dd_fn ||
+           f == ray_extract_hh_fn || f == ray_extract_minute_fn || f == ray_extract_ss_fn ||
+           f == ray_extract_dow_fn || f == ray_extract_doy_fn;
 }
 /* Only statically transparent expressions permit projection. Unknown calls,
  * lambdas and dynamic evaluation may reference columns through local scope. */
@@ -4790,29 +6395,24 @@ static bool pq_references(ray_parquet_t* r, ray_t* e, uint8_t* keep, unsigned de
     }
     if (e->type == RAY_LIST) {
         if (!e->len) return true;
-        const char* fn = pq_builtin_name(ray_list_get(e,0));
-        static const char* const transparent[] = {
-            "+","-","*","/","mod","%","div","==","!=","<","<=",">",">=","and","or","not",
-            "sum","count","avg","min","max","first","last","distinct","all","any",
-            "abs","sqrt","floor","ceil","round","log","exp","like","within","in",
-            "strlen","lower","upper","year","month","day","hour","minute","second","xbar",
-            "if","nil?","substr","str-find"
-        };
-        if (fn && !strcmp(fn,"let")) {
+        ray_t* head = ray_list_get(e,0);
+        int role = pq_head_role(head);
+        if (role == PQ_LET) {
+            /* The body runs with the binding in scope, which is not in scope
+             * here: a binding over a name this walk knows as a function
+             * would be read as that function in the body. */
             if (e->len != 4) return false;
-            const char* binding = pq_symbol_name(ray_list_get(e,1));
-            if (!binding || !strcmp(binding,"let")) return false;
-            for (size_t i = 0; i < sizeof(transparent)/sizeof(*transparent); i++)
-                if (!strcmp(binding,transparent[i])) return false;
+            ray_t* binding = ray_list_get(e,1);
+            if (!binding || binding->type != -RAY_SYM || (binding->attrs & ATTR_QUOTED) ||
+                pq_head_role(binding) != PQ_UNKNOWN || pq_temporal_part(binding)) return false;
             return pq_references(r,ray_list_get(e,2),keep,depth+1) &&
                 pq_references(r,ray_list_get(e,3),keep,depth+1);
         }
-        bool known = false;
-        for (size_t i = 0; fn && i < sizeof(transparent)/sizeof(*transparent); i++)
-            if (!strcmp(fn,transparent[i])) { known = true; break; }
-        if (!known) return false;
-        /* A source column shadows a function name in query scope. */
-        if (pq_column_id(r,ray_list_get(e,0)) >= 0) return false;
+        if (role == PQ_UNKNOWN && !pq_temporal_part(head)) return false;
+        /* A source column of the head's name does not hide the function;
+         * it is read all the same, so the projection holds whatever the
+         * name is taken for. */
+        int64_t hc = pq_column_id(r,head); if (hc >= 0) keep[hc] = 1;
         for (int64_t i = 1; i < e->len; i++)
             if (!pq_references(r,ray_list_get(e,i),keep,depth+1)) return false;
         return true;
@@ -4823,9 +6423,8 @@ static bool pq_references(ray_parquet_t* r, ray_t* e, uint8_t* keep, unsigned de
  * prefiltering an aggregate/vector-dependent predicate changes its meaning. */
 static bool pq_query_range(ray_parquet_t* r, ray_t* e, int64_t* column, int64_t* lo, int64_t* hi, unsigned depth) {
     if (!e || e->type != RAY_LIST || e->len < 3 || depth > 64) return false;
-    const char* fn = pq_builtin_name(ray_list_get(e,0));
-    if (!fn || pq_column_id(r,ray_list_get(e,0)) >= 0) return false;
-    if (!strcmp(fn,"and")) {
+    int role = pq_head_role(ray_list_get(e,0));
+    if (role == PQ_AND) {
         for (int64_t i = 1; i < e->len; i++)
             if (!pq_query_range(r,ray_list_get(e,i),column,lo,hi,depth+1)) return false;
         return true;
@@ -4834,7 +6433,7 @@ static bool pq_query_range(ray_parquet_t* r, ray_t* e, int64_t* column, int64_t*
     ray_t* a = ray_list_get(e,1); ray_t* b = ray_list_get(e,2);
     int64_t c = pq_column_id(r,a); bool reverse = false;
     if (c < 0) { c = pq_column_id(r,b); b = a; reverse = true; }
-    bool within = !strcmp(fn,"within") && !reverse && b->type == RAY_I64 && b->len == 2;
+    bool within = role == PQ_WITHIN && !reverse && b->type == RAY_I64 && b->len == 2;
     if (c < 0 || (!within && (b->type != -RAY_I64 || b->i64 == INT64_MIN))) return false;
     pq_schema* s = &r->schema[c];
     if ((s->type != RAY_I16 && s->type != RAY_I32 && s->type != RAY_I64) ||
@@ -4843,11 +6442,11 @@ static bool pq_query_range(ray_parquet_t* r, ray_t* e, int64_t* column, int64_t*
     if (within) {
         l = ((int64_t*)ray_data(b))[0]; h = ((int64_t*)ray_data(b))[1];
         if (l == INT64_MIN || h == INT64_MIN || l > h) return false;
-    } else if (!strcmp(fn,"==")) l = h = x;
-    else if (!strcmp(fn,reverse ? ">=" : "<=")) h = x;
-    else if (!strcmp(fn,reverse ? ">" : "<")) h = x-1;
-    else if (!strcmp(fn,reverse ? "<=" : ">=")) l = x;
-    else if (!strcmp(fn,reverse ? "<" : ">")) { if (x == INT64_MAX) return false; l = x+1; }
+    } else if (role == PQ_EQ) l = h = x;
+    else if (role == (reverse ? PQ_GE : PQ_LE)) h = x;
+    else if (role == (reverse ? PQ_GT : PQ_LT)) h = x-1;
+    else if (role == (reverse ? PQ_LE : PQ_GE)) l = x;
+    else if (role == (reverse ? PQ_LT : PQ_GT)) { if (x == INT64_MAX) return false; l = x+1; }
     else return false;
     if (*column < 0) *column = c;
     if (*column == c) { if (l > *lo) *lo = l; if (h < *hi) *hi = h; }
@@ -4865,8 +6464,7 @@ typedef struct {
 static bool pq_exact_range(ray_parquet_t* r, ray_t* where) {
     if (!where) return true;
     if (r->filter_pos < 0 || where->type != RAY_LIST) return false;
-    const char* fn = pq_symbol_name(ray_list_get(where,0));
-    if (fn && !strcmp(fn,"and")) {
+    if (pq_head_role(ray_list_get(where,0)) == PQ_AND) {
         for (int64_t i = 1; i < where->len; i++) if (!pq_exact_range(r,ray_list_get(where,i))) return false;
         return true;
     }
@@ -4877,8 +6475,7 @@ typedef struct { int64_t pos, lo, hi; } pq_predicate;
 static bool pq_predicates(ray_parquet_t* r, ray_t* where, pq_predicate* predicates, int64_t* n) {
     if (!where) return true;
     if (where->type != RAY_LIST) return false;
-    const char* fn = pq_symbol_name(ray_list_get(where,0));
-    if (fn && !strcmp(fn,"and")) {
+    if (pq_head_role(ray_list_get(where,0)) == PQ_AND) {
         for (int64_t i = 1; i < where->len; i++)
             if (!pq_predicates(r,ray_list_get(where,i),predicates,n)) return false;
         return true;
@@ -5011,11 +6608,11 @@ static ray_t* pq_stream_aggregates(ray_parquet_t* r, ray_t* query, ray_t* where)
         if (pq_reserved(k)) goto done;
         ray_t* e = ray_list_get(vals,i);
         if (!e || e->type != RAY_LIST || e->len != 2) goto done;
-        const char* fn = pq_builtin_name(ray_list_get(e,0));
+        ray_t* head = ray_list_get(e,0);
         int64_t col = pq_column_id(r,ray_list_get(e,1));
-        if (!fn || col < 0 || pq_column_id(r,ray_list_get(e,0)) >= 0) goto done;
-        uint16_t op = !strcmp(fn,"count") ? OP_COUNT : !strcmp(fn,"sum") ? OP_SUM :
-            !strcmp(fn,"avg") ? OP_AVG : !strcmp(fn,"min") ? OP_MIN : !strcmp(fn,"max") ? OP_MAX : 0;
+        if (!pq_head(head) || col < 0) goto done;
+        uint16_t op = ray_query_agg_opcode(head->i64);
+        if (op != OP_COUNT && op != OP_SUM && op != OP_AVG && op != OP_MIN && op != OP_MAX) goto done;
         int8_t type = (int8_t)r->schema[col].type;
         /* Compact dictionary ids are not raw STR slots or runtime SYM ids.
          * Count is representation-independent; lexical extrema use the
@@ -5071,6 +6668,7 @@ ray_t* ray_parquet_select_source(ray_t* source, ray_t* query, bool* complete) {
     if (!source || source->type != RAY_DICT || ray_dict_len(source) < 1 || ray_dict_len(source) > 2) return NULL;
     ray_t* path = pq_option(source,".parquet.source");
     if (!path) return NULL;
+    if (RAY_IS_ERR(path)) return path;   /* the lookup itself failed: its error */
     if (ray_eval_get_restricted()) { ray_release(path); return ray_error("access","restricted"); }
     const char* p = pq_path_arg(path);
     if (!p) { ray_release(path); return pq_error("invalid lazy source path"); }
@@ -5078,9 +6676,11 @@ ray_t* ray_parquet_select_source(ray_t* source, ray_t* query, bool* complete) {
     ray_t* err = pq_open_impl(p,NULL,PQ_BATCH,&r,true); ray_release(path);
     if (err) return err;
     ray_t* options = pq_option(source,".parquet.options");
+    if (options && RAY_IS_ERR(options)) { ray_parquet_close(r); return options; }   /* the lookup failed */
     if (options) {
         ray_t* types = options->type == RAY_DICT ? pq_option(options,"types") : NULL;
-        err = options->type == RAY_DICT ? pq_scan_types(r,types) : pq_error("invalid lazy scan options");
+        if (types && RAY_IS_ERR(types)) { err = types; types = NULL; }        /* the lookup failed */
+        else err = options->type == RAY_DICT ? pq_scan_types(r,types) : pq_error("invalid lazy scan options");
         if (!err) err = pq_strict_option(r,options);
         if (types) ray_release(types);
         ray_release(options);
@@ -5114,6 +6714,7 @@ ray_t* ray_parquet_select_source(ray_t* source, ray_t* query, bool* complete) {
     err = pq_check_selected(r);
     if (err) { ray_parquet_close(r); return err; }
     ray_t* where = pq_option(query,"where");
+    if (where && RAY_IS_ERR(where)) { ray_parquet_close(r); return where; }   /* the lookup failed */
     int64_t col = -1, lo = INT64_MIN, hi = INT64_MAX;
     if (pq_query_range(r,where,&col,&lo,&hi,0) && col >= 0 && lo <= hi) {
         err = ray_parquet_range(r,r->schema[col].name,lo,hi);
@@ -5124,11 +6725,9 @@ ray_t* ray_parquet_select_source(ray_t* source, ray_t* query, bool* complete) {
     /* A standalone LIKE is row-local. Retain the ordinary WHERE as well so
      * all later query stages use the same language semantics. */
     if (!err && where && where->type == RAY_LIST && where->len == 3) {
-        const char* fn = pq_builtin_name(ray_list_get(where,0));
         int64_t c = pq_column_id(r,ray_list_get(where,1));
         ray_t* pat = ray_list_get(where,2);
-        if (fn && !strcmp(fn,"like") && pq_column_id(r,ray_list_get(where,0)) < 0 &&
-            c >= 0 && r->schema[c].type == RAY_STR && pat && pat->type == -RAY_STR) {
+        if (pq_head_role(ray_list_get(where,0)) == PQ_LIKE && c >= 0 && r->schema[c].type == RAY_STR && pat && pat->type == -RAY_STR) {
             for (int64_t i = 0; i < r->nselected; i++) if (r->selected[i] == c) {
                 r->text_pos = i; r->text_pattern = pat; ray_retain(pat); break;
             }

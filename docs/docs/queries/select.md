@@ -112,7 +112,25 @@ the table has a column named `null`: `(if (> v 1) v null)` keeps each row's
 `v` above 1 and is null elsewhere, and `by: (if (> v 2) g null)` groups the
 rows at or below 2 under a null key. A name that is neither an alias nor a
 column and holds a table or a dict reads that global: `(count W)` with `W` a
-table or a dict counts it. Inside a nested select, a column of its own table, and
+table or a dict counts it. A name holding a list (a `LIST`, such as
+`(list 10 20 30)`) is one whole value too, at any length, on every route:
+- `r: L` gives every row, or every group, the whole list, in `select` and in
+  `update` alike, as an atom fills every row;
+- an aggregate sees the whole list, so `(count L)` is the list's length in
+  every group;
+- `where: L` is the `type` error any value that is no mask gives, and
+  `where: (first L)` filters by the mask `L` holds;
+- `by: L` is the `schema` error a table or a dict there gives (`update`:
+  `domain`), since a whole value is no key.
+
+In `update`, a whole list into a typed column, or a new column of it under
+`by:` or `where:`, is the `type` error any `LIST` value gives there. A name
+holding a vector is read differently: a vector as long as the table is a
+column, sliced per group and filtered by `where:`
+([Aggregate sources](#aggregate-sources)). A vector is one value per row of
+one type, so it lines up with the rows; a list holds arbitrary values (a
+cell may itself be a vector), so it is never taken to be rows. To read a
+list's elements as a column, make it a vector first, e.g. `(as 'I64 L)`. Inside a nested select, a column of its own table, and
 within its outputs its own outputs, are its own, even when the outer table
 has a column of that name (its table given by name, as a parameter or a
 `let`, or as an expression of builtins): in `(count (at (select {from: u by: k x: (sum v)}) 'x))` over a table
@@ -158,6 +176,11 @@ collapses duplicates, `where` keeps the positions of the true rows):
 (select {price: (asc price) from: t})   ; ascending column
 ```
 
+The verb is the builtin the name holds, whatever it is spelled: a global
+alias `(set rv reverse)`, a lambda parameter or a `let` holding `reverse`
+reverses the column as `(reverse price)` does, and a name holding any other
+function keeps its row-by-row call (#1810).
+
 A `where:` clause is applied first, so the verb only sees the surviving rows.
 The positions `where` returns count those rows, not the table's:
 
@@ -190,6 +213,86 @@ A verb inside a running function's argument runs with that function, over
 the whole table (see [running functions](#running-functions-under-where)):
 `(sums (rank v))` by `k` takes each group's rows of the running sum of the
 whole table's ranks, not the running sum of each group's ranks.
+
+Without `by:` the verb also reads the whole column when it sits under a call
+(`(+ 1 (reverse v))`) or is the last form of a `do`, as it does in `update` and
+under `by:`. A helper the planner does not inline (one whose body has more than one
+statement, `(fn [x] (let y 1) (reverse x))`, named or written in place as a
+lambda literal) is called with the column, not a row, when its body applies a
+whole-column verb to its argument: to a parameter, or to a value the body
+derives from one through `let`s and calls (the latest `let` of a name decides,
+so a parameter rebound to a constant no longer counts, nor does a name rebound
+inside a nested `do`, an `if` arm or another argument). The verb may stand at the top of a
+statement, under a call, in a `let`'s value, in a `do`'s last form, or in a
+helper the body calls with such a value. In a `select` projection such a helper
+receives the whole column (the rows `where:` keeps), as it does in `update` and
+under `by:`, so it gives what the verb written in place gives; an effect in it
+happens once, not once per row. Otherwise the helper keeps its per-row call,
+and a verb in it sees one cell: a closure, a verb only reached through an `if`
+arm, a verb applied to a constant or a global
+(`(fn [x] (let k (reverse [1 2])) (+ x (count k)))` adds 2 to each row's
+cell), a verb
+passed in as an argument, and a lambda bound by a `let` in the projection and
+then called, `(do (let h (fn [x] (let y 1) (reverse x))) (h b))`
+([#1654](https://github.com/RayforceDB/rayforce/issues/1654)).
+
+The same holds for an aggregate: a helper the planner does not inline whose
+body applies an aggregate to its argument, by the same rule, means what its
+body written inline means. In a keyless select it is evaluated once over the
+whole column (the rows `where:` keeps), so `(fn [x] (let q 1) (sum x))` gives
+one value, one row alone and spread beside a row output as an inline `(sum h)`
+is, and a body that keeps the rows, `(fn [x] (let q 1) (- x (avg x)))`, gives
+the column `(- h (avg h))` gives; under `by:` it gives each group's value, and
+in `update` the value written to every row. Inside such a body called from a
+query, `first` and `last` of a value of the query's rows skip nulls, as the
+query's own do, so `(fn [x] (let q 1) (first x))` gives the first non-null
+cell on every route. A closure, an aggregate reached only through an `if` arm,
+one applied to a constant or a global, or passed in as an argument, keep the
+per-row call ([#1673](https://github.com/RayforceDB/rayforce/issues/1673)).
+
+```lisp
+(set t (table [g h] (list [0 1 0 1 0 1] [0N 2 3 0N 5 6])))
+(set H (fn [x] (let q 1) (first x)))
+(at (select {v: (H h) from: t}) 'v)         ; [2]
+(at (select {v: (H h) from: t by: g}) 'v)   ; [3 2]
+(at (update {v: (H h) from: t}) 'v)         ; [2 2 2 2 2 2]
+```
+
+A call whose head is computed rather than written as a name, such as a
+dictionary lookup `((at D 'f) i c)`, a helper's result `((rf) i)` or `first`
+of a list `((first (list reverse)) i)`, means the call of the function the head
+gives. In a select without `by:`, a head that reads no column and has no
+effect is evaluated once. A builtin it gives is called as if written by its
+name, when that name holds it there. A lambda it gives with nothing captured
+(no closure) is called as its text written in place. So
+`(sum ((at D 'f) i c))` with `D` holding `filter` gives what
+`(sum (filter i c))` gives, and `(first ((at D 'r) i))` under a `where:`
+gives the first of the kept rows reversed, not one cell. Any other computed
+head is called row by row: one that reads a column, or a name the select
+itself binds (an earlier output, a `let`), has an effect, fails, or gives a
+closure, and every computed head of a select that can have an effect in any
+clause (a helper that sets a global, a lambda the head gives that does) ([#1815](https://github.com/RayforceDB/rayforce/issues/1815)).
+
+Under `by:` the same holds for a head that gives a builtin, outside an
+aggregate's arguments: `((at D 'r) i)` is each group's rows reversed, as
+`(reverse i)` is. A computed head left as written there (one giving a lambda,
+or one the rules above keep) is evaluated per group, so it reads each group's
+rows too. Inside an aggregate's arguments the head is left as written: the
+aggregate already reads each group's rows of its operand
+([#1772](https://github.com/RayforceDB/rayforce/issues/1772)).
+
+```lisp
+(set T (table [i c] (list [10 20 30] [true false true])))
+(set D (dict ['f 'r] (list filter reverse)))
+(at (select {s: (sum ((at D 'f) i c)) from: T}) 's)               ; [40]
+(at (select {r: (first ((at D 'r) i)) from: T where: (> i 10)}) 'r)  ; [30]
+```
+
+Element-wise builtins work row by row on every route. The text renderers
+`format`, `repr` and `.json.format` are element-wise: over a column each gives
+one string per row in a projection, in `update`, in a `by:` output (each
+group's rows) or key, in an aggregate's argument and in `where:`
+([#1594](https://github.com/RayforceDB/rayforce/issues/1594)).
 
 Because a whole-column verb changes the row count, it cannot be mixed with a
 full-length column in the same query — pairing `(distinct price)` with a plain
@@ -227,6 +330,14 @@ volume. Comparisons take the operand types they take outside a query
 ([Comparison](../language/math.md#comparison)): `where: (> date 8000)` over
 a `DATE` column is a `type` error; compare with a date, `(> date 2021.11.26)`.
 
+An `or` of `==` on one column against literals of its own type,
+`(or (== sym 'AAPL) (== sym 'MSFT) ...)`, nested or written as one `or`, is
+planned as that column's `in`, `(in sym ['AAPL 'MSFT ...])`: the column is
+read once, however many values there are. This covers integer, temporal and
+symbol columns. It does not cover an `or` over different columns, a float
+column, a null literal, or a literal symbol that names a column (which reads
+that column). Those keep the `or`, with the same rows.
+
 ### Running functions under `where:`
 
 A running, moving or shift function in a projection (`sums`, `deltas`,
@@ -255,8 +366,11 @@ select them first:
 
 The [whole-column verbs](#whole-column-projections) (`distinct`, `asc`,
 `desc`, `reverse`, `iasc`, `idesc`, `rank`, `xrank`, `rotate`, `take`, `drop`,
-`where`) are different: they see the surviving rows only, and under `by:` each
-group's surviving rows.
+`where`, `filter`, `raze`) are different: they see the surviving rows only, and under `by:` each
+group's surviving rows. An aggregate of one, `(sum (filter i c))` by `g`,
+aggregates what the verb gives over the group's rows: the group's values of
+`i` where `c` holds, `count`, `distinct` and the other aggregates included
+(#1803).
 
 So does every other expression of an output that reads a column whole:
 `fold` over a column (`fold-left`, `fold-right` and `fold-while` too, and a
@@ -474,8 +588,26 @@ of a LIST column, is one cell: `(first l)` over `(list (list 1) …)` is
 `(sum (at c [3 2 1 0]))` is the sum of the kept rows at those indexes. A scalar the argument gives stands for every row on
 every keyless route, as `1` does in `(sum 1)`: `(sum (count v))` over four rows
 is `16` whether or not another output is declined, and over a `where:` that
-keeps no row `(max (count v))` is `0Nl`, the empty column's. A scalar a
-helper with several statements returns is folded once (#1576).
+keeps no row `(max (count v))` is `0Nl`, the empty column's. So does a
+scalar that a helper the planner does not inline returns, here and under
+`by:`, where it stands for each row of the group: with `hq` giving the
+count of its argument in two statements, `(sum (hq v))` over the same four
+rows is `16`, `9` over a `where:` keeping three, and under `by:` each
+group's count times its rows ([#1576](https://github.com/RayforceDB/rayforce/issues/1576)).
+`update` spreads a scalar the same way, on every route
+([#1682](https://github.com/RayforceDB/rayforce/issues/1682)): with `C`
+bound to `4` over five rows, `(update {n: (sum C) from: t})` writes `20` to
+every row; under a `where:` keeping four rows, `16` to those rows; under
+`by:`, each group's `4` times its rows (`8` and `12` for groups of 2 and 3).
+Whether an argument is one value is decided by what it gives when it runs,
+so every form `select` spreads spreads here: inline code (`(sum (count v))`),
+a helper's scalar (with or without arguments), a cast, an `at`, an `if`, a
+quoted symbol (`(count 'x)` is the row count). A null scalar gives
+`select`'s answers too (`(prod 0Nl)` is null under `by:`). So an aggregate
+gives the same value per row or group in `update` as in `select`.
+That includes `select`'s refusal under `by:` of an aggregate of an aggregate
+of the group: `(update {n: (sum (count v)) from: t by: k})` raises
+`domain`.
 
 A vector written as a value — a literal, a global holding one, a global a
 single-expression helper reads, or a bound value: a lambda parameter or a
@@ -483,15 +615,20 @@ single-expression helper reads, or a bound value: a lambda parameter or a
 aggregate reads its rows: as the aggregate's argument (both arguments of
 `wavg`, `wsum`, `cov`, `scov` and `pearson_corr`), through every call in it
 that maps that argument element by element, as the source of
-`distinct`, and as the vector `fold` folds. A call maps an argument element by element when, as the
+`distinct`, as the vector `fold` folds, and as either operand of `filter`,
+whose values and mask pair up row by row: `(sum (filter W c))` by `g` sums
+each group's values of `W` where `c` holds, as `(sum (filter w c))` does over
+a column `w`. A call maps an argument element by element when, as the
 builtin is applied there, each element gives one result from itself alone:
 arithmetic and comparisons, `if`, `and`, `or`, `not`, `nil?`, binary
 `(min W 30)` and `(max W 30)` (the one-argument forms are aggregates), a
 cast's value `(as 'F64 W)`, `xbar`, `neg`, `abs`, `round`, `floor`, `ceil`,
 `sqrt`, `log`, `exp`, `pow`, `fill`, `div`, `sin`, `cos`, `tan`, `asin`,
 `acos`, `atan`, `reciprocal`, `signum`, the date and time parts (`yyyy`,
-`mm`, `dd`, `hh`, `minute`, `ss`, `dow`, `doy`), `upper`, `lower`, `trim`,
-`strlen`, `sym-name`, `substr`'s and `replace`'s text, and the tested side of `in`,
+`mm`, `dd`, `hh`, `minute`, `ss`, `dow`, `doy`), a timestamp's `date` and
+`time`, `trunc`'s values, `upper`, `lower`, `trim`, `strlen`, `sym-name`,
+`substr`'s, `replace`'s and `split`'s text, the texts of `.emb.tokens`, and
+the tested side of `in`,
 `not-in`, `like`, `str-find` and `within`. There, in every
 aggregate, `count` included, in `select` and `update`, keyless, under
 `where:` and under `by:`:
@@ -513,7 +650,8 @@ aggregate, `count` included, in `select` and `update`, keyless, under
 
 The rule is by length alone: over a three-row table with `g` `[a b b]`,
 `(sum [1 2 3])` by `g` is `[1 5]`, while over ten rows it is a `length`
-error. A vector meant as one whole value that happens to be as long as the
+error. A list is never read this way: a name holding one is one whole
+value (see above). A vector meant as one whole value that happens to be as long as the
 table is read as a column too; read it through a call that takes it whole,
 `(sum (raze W))`, or a helper of several statements. An earlier output's alias is that output, not a vector of
 the same name: in `{W: (* x 2) s: (sum W)}` the sum reads the projected
@@ -530,7 +668,27 @@ in every group. To index per row, put the index in a column:
 `(sum (at W i))` with `i` a column reads `W` at each row's index. A helper
 whose body reads a column, itself or through another helper, reads the
 rows: `(count (distinct (f)))` with `f` = `(fn [] y)` counts each group's
-values of `y`. Projections, outputs with no aggregate, are read as before.
+values of `y`. In a projection, an output with no aggregate, a vector as
+long as the table in those positions is a column too (#1760): `(date W)`
+gives one date per row, as `(date ts)` and `(dd W)` do, plain, under
+`where:` and `take:`, in a nested select, under `by:`, under a constructor
+or `type` (`(list (date W))` is `(list (date ts))`), through a helper
+`(h W)` whose body reads its parameter only there, and through such a
+helper in an aggregate, `(first (h W))` by `k`. This is for the builtins a
+projection calls row by row (`date`, `time`, `split`, `.emb.tokens`); others
+such as `(+ W 1)` or `(dd W)` are evaluated over the whole vector, which is
+already the column's answer. A vector written in place as long as the table
+is read the same way. A helper whose body has an effect (a `set`), or
+rebinds, calls or passes on its parameter, keeps the whole vector: given
+`W` it reads `W` whole, as before. The two contexts side by side, over a
+table of `n` rows:
+
+| vector in a row position | in an aggregate, `fold` or `filter` | in a projection |
+|---|---|---|
+| as long as the table (`n` values) | a column | a column |
+| one value | spread over the rows | the per-row reading: each row's cell is the call of the whole vector |
+| any other length | the `length` error | the per-row reading, as above |
+| a list | one whole value | one whole value |
 
 ```lisp
 (set t (table [g x] (list [a a b b b c c c c c] (til 10))))
@@ -673,6 +831,13 @@ they first appear in the source, and in a grouped select the group whose first
 source row comes first wins a tie. A `take:` after the sort therefore returns
 the same rows on every run, on in-memory, splayed and parted tables alike.
 
+There is one exception for now: when the group keys are integer, temporal or
+symbol columns, the order of groups that tie on the sort keys is not
+guaranteed, because the engine may emit such groups in key order
+([#1678](https://github.com/RayforceDB/rayforce/issues/1678)). If the order of
+ties matters, add the group key as a last sort key, as in
+`(select {r: (count v) from: t by: k asc: [r k] take: 10})`.
+
 ### Limiting Rows with `take:`
 
 Limit the number of rows in the result. Positive values take from the beginning, negative from the end:
@@ -780,7 +945,7 @@ So `(update {v: 7 from: t by: k})` over an `F64` column `v` gives `7.0` in every
 
 Integer arithmetic yields `I64`, so to update an `I32`, `I16` or `U8` column, write the literal in the column's type, as in `(update {qty: (+ qty 1i) from: 't})`, or cast the result.
 
-A `LIST` value into a typed column is a `type` error. A `LIST` column keeps its type too: a `LIST` value is stored as it is, and an atom or a typed vector is boxed into it cell by cell, so `(update {l: [1 2 3] from: t})` gives a `LIST` of three `i64` atoms. The same holds with `where:` and `by:`: under `where:` the kept rows take their cell of the value (an atom is boxed into each) and the others keep theirs, so `(update {l: 7 from: t where: (== k 1)})` boxes `7` into the rows of `k` 1; under `by:` each group's result is boxed into its rows, whatever its type. `first` or `last` of a `LIST` column is one cell for the group (or for the rows), as in a select, so every row of the group holds that cell, a vector included: with `U: (table [g l] (list ['a 'a 'b] (list [1 2] [3] [4])))`, `(update {l: (first l) from: U by: g})` gives `(list [1 2] [1 2] [4])`; a `where:` that keeps no row leaves the column as it is. A row-wise value, such as `(at l i)` with `i` a column, gives each row its own cell, its index counting within the group under `by:`. `(at l 0)`, a `LIST` column at a one-value index, is one cell of the group (under `by:`) or of the kept rows, as `first` is, held by every one of those rows. A new column under `where:` from `first` or `last` of a `LIST` column keeps an older reading (#1574): a one-element cell becomes its value, and a longer one is an error. A new column takes the value's type.
+A `LIST` value into a typed column is a `type` error. A `LIST` column keeps its type too: a `LIST` value is stored as it is, and an atom or a typed vector is boxed into it cell by cell, so `(update {l: [1 2 3] from: t})` gives a `LIST` of three `i64` atoms. The same holds with `where:` and `by:`: under `where:` the kept rows take their cell of the value (an atom is boxed into each) and the others keep theirs, so `(update {l: 7 from: t where: (== k 1)})` boxes `7` into the rows of `k` 1; under `by:` each group's result is boxed into its rows, whatever its type. `first` or `last` of a `LIST` column is one cell for the group (or for the rows), as in a select, so every row of the group holds that cell, a vector included: with `U: (table [g l] (list ['a 'a 'b] (list [1 2] [3] [4])))`, `(update {l: (first l) from: U by: g})` gives `(list [1 2] [1 2] [4])`; a `where:` that keeps no row leaves the column as it is. A row-wise value, such as `(at l i)` with `i` a column, gives each row its own cell, its index counting within the group under `by:`. `(at l 0)`, a `LIST` column at a one-value index, is one cell of the group (under `by:`) or of the kept rows, as `first` is, held by every one of those rows. A new column under `where:` from `first` or `last` of a `LIST` column is a `type` error (a new column under `where:` must be a typed vector), whatever the cell's length: `(update {w: (last l) from: U where: (== g 'b)})` raises it even when the cell is `[4]`. A cell that is an atom is a value of its own type and fills the kept rows as any atom does. A new column takes the value's type.
 
 ### Update with Group-by
 
@@ -921,10 +1086,10 @@ To remove rows matching a predicate, use `select` with the inverse condition:
 
 | Form | Syntax | Description |
 |---|---|---|
-| `select` | `(select {from: t col: expr where: pred by: key asc: col desc: col take: n})` | Query with projection, filtering, grouping, sorting, and limiting |
-| `update` | `(update {col: expr from: 't where: pred})` | In-place column mutation |
-| `insert` | `(insert t rows)` or `(insert 't rows)` | Append rows (list, dict, or table) |
-| `upsert` | `(upsert t key-idx rows)` | Insert or update by key column |
+| `select` | `(select {from: t col: expr where: pred by: key asc: col desc: col take: n})` | Query table with optional filter, projection, grouping, and aggregation |
+| `update` | `(update {col: expr from: 't where: pred})` | Add or modify columns: `{from: 't …}` updates the named table in place, `{from: t …}` returns a new table |
+| `insert` | `(insert t rows)` or `(insert 't rows)` | Append rows, or grow a parted table's in-memory live tail with an explicit partition key |
+| `upsert` | `(upsert t key-idx rows)` | Insert or update flat-table rows by key match (target, key, row); a null key matches a null-keyed row for every key type, and a key value the key column cannot hold is a `domain` error |
 | *delete rows* | `(select {from: t where: (not pred)})` | Remove matching rows via inverse filter |
 
 !!! note "Execution model"
