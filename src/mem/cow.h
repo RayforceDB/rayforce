@@ -89,4 +89,25 @@ RAY_INLINE bool ray_release_last(ray_t* v) {
     return true;
 }
 
+/* The steps of ray_retain and ray_release, inline, for a caller where the
+ * out-of-line call costs: the bytecode executor counts on every load, pop
+ * and call of a compiled body.  ray_retain and ray_release (cow.c) are
+ * these two.  NULL, errors and arena blocks are left as they are; DEBUG
+ * builds check that a counted block is still live. */
+RAY_INLINE void ray_retain_inline(ray_t* v) {
+    if (!v || RAY_IS_ERR(v)) return;
+    if (v->attrs & RAY_ATTR_ARENA) return;
+#ifdef DEBUG
+    ray_dfd_check_live(v, "ray_retain (stale retain of freed block)");
+#endif
+    if (RAY_LIKELY(!ray_rc_sync))
+        v->rc++;
+    else
+        ray_atomic_inc(&v->rc);
+}
+
+RAY_INLINE void ray_release_inline(ray_t* v) {
+    if (ray_release_last(v)) ray_free_last_ref(v);
+}
+
 #endif /* RAY_COW_H */
