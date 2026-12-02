@@ -92,6 +92,8 @@ ray_t* ray_tz_utc_fn(ray_t** args, int64_t n);
 ray_t* ray_tz_version_fn(ray_t** args, int64_t n);
 /* What a time zone kernel answers for each row. */
 enum { RTE_TZ_LOCAL, RTE_TZ_OFFSET, RTE_TZ_UTC_EARLIER, RTE_TZ_UTC_LATER };
+/* The mode a choice symbol names, 'earlier or 'later; -1 for any other. */
+int ray_temporal_tz_choice(int64_t choice_sym);
 /* The database's index of the zone `zone_sym` names, with its table loaded;
  * -1 when the database has no such zone.  The query compiler asks before it
  * builds an OP_TZ_SHIFT and leaves the index in the node, so that executing

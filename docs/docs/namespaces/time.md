@@ -225,7 +225,7 @@ Errors: `type` if `Zone` or the choice is not a symbol or `wall` is not a timest
 
 `(.time.tz.utc z c (.time.tz.local z ts))` is `ts` for every instant under one choice or the other: under both outside a repeated hour, under `'earlier` in its first pass and `'later` in its second.
 
-Unlike the two functions above, this one is an ordinary call inside a `select`, not an operator of its own.
+Inside a `select` the call compiles to the same operator as the two functions above when the zone and the choice are quoted symbols, so a table that stores a venue's wall clock is grouped by UTC day partition by partition.
 
 ## `.time.tz.version` { #time-tz-version }
 

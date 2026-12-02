@@ -1146,6 +1146,14 @@ static ray_t* rte_tz_apply(ray_t* zone, ray_t* x, int mode) {
 ray_t* ray_tz_local_fn(ray_t* zone, ray_t* x)  { return rte_tz_apply(zone, x, RTE_TZ_LOCAL); }
 ray_t* ray_tz_offset_fn(ray_t* zone, ray_t* x) { return rte_tz_apply(zone, x, RTE_TZ_OFFSET); }
 
+int ray_temporal_tz_choice(int64_t choice_sym) {
+    ray_t* name = choice_sym < 0 ? NULL : ray_sym_str(choice_sym);
+    const char* p = name ? ray_str_ptr(name) : NULL;
+    size_t len = p ? ray_str_len(name) : 0;
+    return len == 7 && memcmp(p, "earlier", 7) == 0 ? RTE_TZ_UTC_EARLIER
+         : len == 5 && memcmp(p, "later", 5) == 0   ? RTE_TZ_UTC_LATER : -1;
+}
+
 /* (.time.tz.utc 'Zone 'earlier|'later wall).  The choice has no default: the
  * reading of a repeated or skipped hour is in the text of the call. */
 ray_t* ray_tz_utc_fn(ray_t** args, int64_t n) {
@@ -1153,11 +1161,7 @@ ray_t* ray_tz_utc_fn(ray_t** args, int64_t n) {
     ray_t* choice = args[1];
     if (!choice || choice->type != -RAY_SYM)
         return ray_error("type", ".time.tz.utc: the choice must be a symbol, 'earlier or 'later");
-    ray_t* name = ray_sym_str(choice->i64);
-    const char* p = name ? ray_str_ptr(name) : NULL;
-    size_t len = p ? ray_str_len(name) : 0;
-    int mode = len == 7 && memcmp(p, "earlier", 7) == 0 ? RTE_TZ_UTC_EARLIER
-             : len == 5 && memcmp(p, "later", 5) == 0   ? RTE_TZ_UTC_LATER : -1;
+    int mode = ray_temporal_tz_choice(choice->i64);
     if (mode < 0) return ray_error("domain", ".time.tz.utc: the choice is 'earlier or 'later");
     return rte_tz_apply(args[0], args[2], mode);
 }

@@ -37,4 +37,16 @@
 ;; (`date` names the partition column of P, so the day is cut with trunc)
 (at (select {from: P n: (count px) where: (== 2024.03.10D00:00:00.000000000 (trunc 'day (.time.tz.local 'America/New_York ts)))}) 'n) -- [4792]
 
+;; the other direction: ts read as a New York wall clock, grouped by UTC day
+(set UP (select {from: P by: {d: (trunc 'day (.time.tz.utc 'America/New_York 'earlier ts))} a: (avg px) n: (count px)}))
+(set UM (select {from: M by: {d: (trunc 'day (.time.tz.utc 'America/New_York 'earlier ts))} a: (avg px) n: (count px)}))
+(at UP 'd) -- (at UM 'd)
+(at UP 'n) -- (at UM 'n)
+(at UP 'a) -- (at UM 'a)
+(sum (at UP 'n)) -- 15000
+(sum (== (at (select {from: P u: (.time.tz.utc 'America/New_York 'later ts)}) 'u) (.time.tz.utc 'America/New_York 'later (at M 'ts)))) -- 15000
+(sum (== (at (select {from: P u: (.time.tz.utc 'America/New_York 'earlier ts)}) 'u) (.time.tz.utc 'America/New_York 'earlier (at M 'ts)))) -- 15000
+;; a choice that is neither symbol is the evaluator's to refuse
+(select {from: P u: (.time.tz.utc 'America/New_York 'sooner ts)}) !- domain
+
 (.sys.exec "rm -rf /tmp/rfl_tz_part")

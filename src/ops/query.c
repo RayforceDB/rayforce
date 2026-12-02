@@ -3040,18 +3040,24 @@ static ray_op_t* compile_expr_dag_node(ray_graph_t* g, ray_t* expr) {
         }
 
         /* (.time.tz.local 'Zone x), (.time.tz.offset 'Zone x) — a UTC instant
-         * on a zone's wall clock, or the zone's offset at it.  The zone is a
-         * quoted symbol; a zone the database lacks declines the compile so
-         * the evaluator raises the error. */
-        if ((fname_len == 14 && memcmp(fname, ".time.tz.local", 14) == 0) ||
+         * on a zone's wall clock, or the zone's offset at it — and
+         * (.time.tz.utc 'Zone 'earlier|'later x), a wall clock's instant.
+         * The zone and the choice are quoted symbols; a zone the database
+         * lacks, or a choice that is neither, declines the compile so the
+         * evaluator raises the error. */
+        bool tz_utc = fname_len == 12 && memcmp(fname, ".time.tz.utc", 12) == 0;
+        if (tz_utc || (fname_len == 14 && memcmp(fname, ".time.tz.local", 14) == 0) ||
             (fname_len == 15 && memcmp(fname, ".time.tz.offset", 15) == 0)) {
-            if (n != 3) return NULL;
+            if (n != (tz_utc ? 4 : 3)) return NULL;
+            int mode = tz_utc ? ray_temporal_tz_choice(dag_quoted_sym(elems[2]))
+                     : fname_len == 15 ? RTE_TZ_OFFSET : RTE_TZ_LOCAL;
+            if (mode < 0) return NULL;
             int64_t zone_sym = dag_quoted_sym(elems[1]);
             int32_t zone = zone_sym < 0 ? -1 : ray_temporal_tz_index(zone_sym);
             if (zone < 0) return NULL;
-            ray_op_t* col = compile_expr_dag(g, elems[2]);
+            ray_op_t* col = compile_expr_dag(g, elems[n - 1]);
             if (!col) return NULL;
-            return ray_tz_shift(g, col, zone, fname_len == 15 ? RTE_TZ_OFFSET : RTE_TZ_LOCAL);
+            return ray_tz_shift(g, col, zone, mode);
         }
 
         /* (trunc 'unit x) — calendar / clock truncation, in x's own type.
