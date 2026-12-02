@@ -186,6 +186,10 @@
 (.time.tz.utc 'America/New_York 'earlier 2024.07.01) !- type
 ;; a wrong count of arguments names the whole function
 (.time.tz.local 'Asia/Tokyo) !- arity
+(at (try (.time.tz.local 'Asia/Tokyo) (fn [e] e)) 'usage) -- "(.time.tz.local <zone: sym, an IANA name> <x: timestamp>)"
+(at (try (.time.tz.offset 'Asia/Tokyo) (fn [e] e)) 'usage) -- "(.time.tz.offset <zone: sym, an IANA name> <x: timestamp>)"
+(at (try (.time.tz.utc 'Asia/Tokyo 'earlier) (fn [e] e)) 'usage) -- "(.time.tz.utc <zone: sym, an IANA name> <choice: sym, earlier or later> <wall: timestamp>)"
+(at (try (.time.tz.version 1) (fn [e] e)) 'usage) -- "(.time.tz.version)"
 (.time.tz.offset 'Asia/Tokyo) !- arity
 
 ;; ── the database ─────────────────────────────────────────────────────
