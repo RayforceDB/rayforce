@@ -1396,17 +1396,6 @@ static void strsort_emit_fn(void* vctx, uint32_t wid, int64_t s, int64_t e) {
     for (int64_t i = s; i < e; i++) c->out[i] = (int64_t)c->keys[i].row;
 }
 
-/* Packed-key lexicographic compare.  Fast path for run-detection and
- * insertion sort at the radix base case.  No pool access. */
-static inline int strkey_cmp_packed(const ray_strkey_t* a,
-                                    const ray_strkey_t* b, int parts) {
-    for (int p = 0; p < parts; p++) {
-        if (a->parts[p] < b->parts[p]) return -1;
-        if (a->parts[p] > b->parts[p]) return  1;
-    }
-    return (int)a->len - (int)b->len;
-}
-
 /* Sequential run detection over packed keys, with early abort.
  * For random data the first inversion appears within a few elements
  * and the scan exits in O(1).  For fully sorted data it does one
@@ -1425,16 +1414,24 @@ static int strsort_detect_runs(const ray_strkey_t* keys, int64_t n,
     if (n < 2) return 0;
     bool asc = true, desc = true;
     for (int64_t i = 1; i < n; i++) {
-        int r = strkey_cmp_packed(&keys[i - 1], &keys[i], parts);
+        const ray_strkey_t* a = &keys[i - 1];
+        const ray_strkey_t* b = &keys[i];
+        int r = 0;
+        for (int p = 0; p < parts && r == 0; p++)
+            r = (a->parts[p] > b->parts[p]) - (a->parts[p] < b->parts[p]);
         if (r == 0) {
-            if ((int64_t)keys[i - 1].len > parts_bytes ||
-                (int64_t)keys[i].len     > parts_bytes) {
-                /* Tail bytes unresolved — fall through to the real sort. */
+            /* The packed prefixes tie.  If either string runs past them,
+             * its tail decides — a length comparison would order
+             * "<32 bytes>zz" before "<32 bytes>aaa" — so the pair is
+             * unresolved: fall through to the real sort. */
+            if ((int64_t)a->len > parts_bytes || (int64_t)b->len > parts_bytes)
                 return 0;
-            }
-            /* Both fully fit in the packed prefix and their parts tie
-             * → the strings are equal in the sorted order, which is
-             * compatible with both ascending and descending runs. */
+            /* Both fit: the zero-padded prefixes tie, so the shorter one is
+             * the smaller; equal lengths are equal strings, compatible with
+             * both ascending and descending runs. */
+            r = (a->len > b->len) - (a->len < b->len);
+        }
+        if (r == 0) {
         } else if (r > 0) {
             asc = false;
         } else {
@@ -1800,14 +1797,17 @@ static void strsort_lcp_fn(void* vctx, uint32_t wid, int64_t start, int64_t end)
  * (per-task histograms, prefix sum, scatter); bucket b's records land at
  * starts[b], counts[b] of them.  copy_back: dst is only scratch — the
  * partitioned records are copied back into src, and records that all
- * share the byte are not moved at all. */
-static void strsort_split(ray_pool_t* pool, strsort_top_ctx_t* c, bool copy_back,
+ * share the byte are not moved at all.  False when the query was
+ * cancelled: a cancelled pool skips dispatches, so the per-task results
+ * read here were never written. */
+static bool strsort_split(ray_pool_t* pool, strsort_top_ctx_t* c, bool copy_back,
                           int64_t* starts, int64_t* counts) {
     uint32_t n_tasks = c->n_tasks;
     if (copy_back) {
         /* skip the bytes the whole range shares in one pass, not one
          * histogram per byte */
         ray_pool_dispatch_n(pool, strsort_lcp_fn, c, n_tasks);
+        if (pool_cancelled(pool)) return false;
         int lim = c->parts_bytes;
         for (uint32_t t = 0; t < n_tasks; t++)
             if (c->offsets[t * 256] < lim) lim = (int)c->offsets[t * 256];
@@ -1816,10 +1816,11 @@ static void strsort_split(ray_pool_t* pool, strsort_top_ctx_t* c, bool copy_back
             /* the whole window shared: the leaf repacks the next one */
             for (int b = 0; b < 256; b++) { starts[b] = 0; counts[b] = 0; }
             counts[0] = c->n;
-            return;
+            return true;
         }
     }
     ray_pool_dispatch_n(pool, strsort_top_hist_fn, c, n_tasks);
+    if (pool_cancelled(pool)) return false;
     /* Offsets: earlier buckets, then earlier tasks within the bucket. */
     int64_t sum = 0;
     int used = 0;
@@ -1834,12 +1835,15 @@ static void strsort_split(ray_pool_t* pool, strsort_top_ctx_t* c, bool copy_back
         sum += bc;
         used += bc > 0;
     }
-    if (copy_back && used <= 1) return;
+    if (copy_back && used <= 1) return true;
     ray_pool_dispatch_n(pool, strsort_top_scatter_fn, c, n_tasks);
+    if (pool_cancelled(pool)) return false;
     if (copy_back) {
         strsort_copy_ctx_t cc = { .src = c->dst, .dst = (ray_strkey_t*)c->src };
         ray_pool_dispatch(pool, strsort_copy_fn, &cc, c->n);
+        if (pool_cancelled(pool)) return false;
     }
+    return true;
 }
 
 /* Sort keys[0..n) ascending and stably (equal strings keep their record
@@ -1847,7 +1851,8 @@ static void strsort_split(ray_pool_t* pool, strsort_top_ctx_t* c, bool copy_back
  * prefix sum, scatter into a second buffer), then the 256 buckets sorted
  * in parallel; without: one sequential American-Flag pass.  Returns where
  * the sorted records landed (keys or the second buffer, whose header goes
- * to *tmp_hdr_out for the caller to free), NULL on OOM. */
+ * to *tmp_hdr_out for the caller to free), NULL on OOM or when the query
+ * was cancelled (pool_cancelled tells which; nothing is left to free). */
 static ray_strkey_t* strsort_run(ray_strkey_t* keys, int64_t n, int parts,
                                  const strsort_src_t* src, ray_pool_t* pool_p,
                                  ray_t** tmp_hdr_out) {
@@ -1888,7 +1893,11 @@ static ray_strkey_t* strsort_run(ray_strkey_t* keys, int64_t n, int parts,
     };
     int64_t bucket_counts[256];
     int64_t bucket_starts[256];
-    strsort_split(pool_p, &tctx, 0, bucket_starts, bucket_counts);
+    if (!strsort_split(pool_p, &tctx, 0, bucket_starts, bucket_counts)) {
+        scratch_free(hist_hdr); scratch_free(off_hdr);
+        scratch_free(tmp_hdr); *tmp_hdr_out = NULL;
+        return NULL;
+    }
 
     /* The records now sit in tmp, partitioned by byte 0; keys is free and
      * becomes the scratch.  A bucket holding more than one task's share of
@@ -1905,6 +1914,7 @@ static ray_strkey_t* strsort_run(ray_strkey_t* keys, int64_t n, int parts,
     strsort_leaf_t* nx = (strsort_leaf_t*)scratch_alloc(&nx_hdr, (size_t)nx_cap * sizeof(strsort_leaf_t));
     strsort_leaf_t* lf = (strsort_leaf_t*)scratch_alloc(&lf_hdr, (size_t)lf_cap * sizeof(strsort_leaf_t));
     bool ok = lv && nx && lf;
+    bool cancelled = false;
     for (int b = 0; ok && b < 256; b++)
         if (bucket_counts[b] > 1)
             lv[n_lv++] = (strsort_leaf_t){ bucket_starts[b], bucket_counts[b], 1 };
@@ -1924,7 +1934,11 @@ static ray_strkey_t* strsort_run(ray_strkey_t* keys, int64_t n, int parts,
                 .parts_bytes = parts_bytes,
             };
             int64_t cs[256], cc[256];
-            strsort_split(pool_p, &sc, 1, cs, cc);   /* may advance sc.bp */
+            if (!strsort_split(pool_p, &sc, 1, cs, cc)) {   /* may advance sc.bp */
+                cancelled = true;
+                ok = false;
+                break;
+            }
             for (int b = 0; ok && b < 256; b++)
                 if (cc[b] > 1)
                     ok = strsort_leaf_push(&nx, &nx_hdr, &n_nx, &nx_cap,
@@ -1939,6 +1953,11 @@ static ray_strkey_t* strsort_run(ray_strkey_t* keys, int64_t n, int parts,
     scratch_free(nx_hdr);
     scratch_free(hist_hdr);
     scratch_free(off_hdr);
+    if (cancelled) {
+        scratch_free(lf_hdr);
+        scratch_free(tmp_hdr); *tmp_hdr_out = NULL;
+        return NULL;
+    }
     if (!ok) {
         /* bookkeeping OOM: whatever is partitioned stays in tmp, in order of
          * its leading bytes; one sequential pass finishes it */
@@ -1979,6 +1998,10 @@ static ray_strkey_t* strsort_run(ray_strkey_t* keys, int64_t n, int parts,
     if (n_lf > 0)
         ray_pool_dispatch_n(pool_p, strsort_bucket_fn, &bctx, (uint32_t)n_lf);
     scratch_free(la_hdr);
+    if (pool_cancelled(pool_p)) {
+        scratch_free(tmp_hdr); *tmp_hdr_out = NULL;
+        return NULL;
+    }
     return tmp;
 }
 
@@ -2407,6 +2430,10 @@ const ray_sym_rank_t* build_sym_rank(ray_t* col, int64_t nrows, ray_t** hdr_out)
         memset(pw_max, 0, nw * sizeof(uint32_t));
         enum_max_ctx_t ectx = { .data = data, .type = type, .attrs = attrs, .pw_max = pw_max };
         ray_pool_dispatch(pool, enum_max_fn, &ectx, nrows);
+        /* A cancelled query's pool skips dispatches: every per-task result
+         * the main thread reads below is checked for that first, and no
+         * size is taken from a result that was not written. */
+        if (pool_cancelled(pool)) return NULL;
         for (uint32_t w = 0; w < nw; w++)
             if (pw_max[w] > max_id) max_id = pw_max[w];
     } else {
@@ -2440,6 +2467,7 @@ const ray_sym_rank_t* build_sym_rank(ray_t* col, int64_t nrows, ray_t** hdr_out)
     symrank_words_ctx_t wctx = { .bits = bits, .n_words = n_words, .chunk = wchunk,
                                  .base = wbase };
     symrank_tasks(pool, symrank_count_fn, &wctx, wt);
+    if (pool_cancelled(pool)) { scratch_free(base_hdr); scratch_free(bits_hdr); return NULL; }
     int64_t n_present = 0;
     for (uint32_t t = 0; t < wt; t++) {
         int64_t c = wbase[t];
@@ -2503,6 +2531,11 @@ const ray_sym_rank_t* build_sym_rank(ray_t* col, int64_t nrows, ray_t** hdr_out)
     };
     sctx.raw_ok = !sctx.runtime && ray_sym_domain_raw_pin(dom, &sctx.raw);
     symrank_tasks(pool, symrank_str_fn, &sctx, st);
+    if (pool_cancelled(pool)) {
+        scratch_free(ptrs_hdr); scratch_free(lens_hdr); scratch_free(tstat_hdr);
+        scratch_free(ids_hdr); scratch_free(res_hdr);
+        return NULL;
+    }
     int64_t zsum = 0;
     uint32_t maxlen = 0;
     for (uint32_t t = 0; t < st; t++) {
@@ -2542,7 +2575,9 @@ const ray_sym_rank_t* build_sym_rank(ray_t* col, int64_t nrows, ray_t** hdr_out)
             strsort_src_t src = { .ptrs = ptrs, .lens = lens };
             ray_t* tmp_hdr = NULL;
             ray_strkey_t* sorted = keys;
-            if (strsort_detect_runs(keys, n_present, parts, parts * 8) != 1)
+            if (pool_cancelled(pool))   /* the keys (and the decoded strings) were not all made */
+                sorted = NULL;
+            else if (strsort_detect_runs(keys, n_present, parts, parts * 8) != 1)
                 sorted = strsort_run(keys, n_present, parts, &src,
                                      par ? pool : NULL, &tmp_hdr);
             if (!sorted) ok = false;

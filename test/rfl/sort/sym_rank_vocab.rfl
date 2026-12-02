@@ -74,4 +74,11 @@
 (set wv (fn [t n] (let o (xasc t [k s])) (let ix (til n)) (let m0 (select {from: (table [k ix] (list (at o 'k) ix)) by: k m: (min ix)})) (let e (select {from: (left-join [k] (table [k ix v] (list (at o 'k) ix (at o 'v))) m0) v: v pos: (+ 1 (- ix m))})) (let w (window {from: t part: [k] order: [s] frame: 'running funcs: {n: (count v)}})) (all (== (at w 'n) (at (xasc e 'v) 'pos)))))
 (wv big N) -- true
 (wv small M) -- true
+;; two symbols sharing their first 32 bytes, interned (and stored) shorter
+;; first: the ranks come from the tails, not from the lengths
+(set c2 (take (as 'SYM ["https://www.example.com/catalog/zebra" "https://www.example.com/catalog/apples"]) 100))
+(distinct (asc c2)) -- (as 'SYM ["https://www.example.com/catalog/apples" "https://www.example.com/catalog/zebra"])
+(first (at (select {from: (table [s v] (list c2 (til 100))) asc: s}) 'v)) -- 1
+(first (at (xdesc (table [s v] (list c2 (til 100))) 's) 'v)) -- 0
+(take (iasc c2) 2) -- [1 3]
 (.sys.exec "rm -rf /tmp/rfl_sym_rank_vocab")

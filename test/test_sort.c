@@ -2089,6 +2089,65 @@ static test_result_t test_sym_rank_file_vocab(void) {
     PASS();
 }
 
+/* Cancellation inside a parallel string sort (STR) and a SYM rank build.
+ * A cancelled query's pool skips every later dispatch, so per-task output
+ * (histograms, offsets, common-prefix lengths, per-chunk counts and string
+ * statistics) is never written.  (iasc W) runs once per dispatch it makes,
+ * the cancel landing right before that dispatch, over blocks filled with
+ * garbage (ray_heap_test_scribble): every run answers `cancel` until the
+ * one armed past the sort's last dispatch, which answers the reference.
+ * Under the pool's flag alone every one of those runs answers `cancel`.
+ * The strings run past the packed key and fall in two heads, so the
+ * string sort partitions its large buckets again. */
+static test_result_t test_sort_strings_cancel_at_dispatch(void) {
+    ray_runtime_t* rt = ray_runtime_create(0, NULL);
+    TEST_ASSERT_NOT_NULL(rt);
+    ray_pool_destroy();
+    TEST_ASSERT_EQ_I(ray_pool_init_total(4), RAY_OK);
+    static const char* const mk[2] = {
+        "(set W (as 'STR (map (fn [x] (format \"%%\" (if (== 0 (% x 2)) \"the-very-long-shared-prefix-of-forty-bytes-\" \"tho-very-long-shared-prefix-of-forty-bytes-\") x)) (% (* (til 200000) 7919) 1000003))))",
+        "(set W (as 'SYM (map (fn [x] (format \"%%\" (if (== 0 (% x 2)) \"the-very-long-shared-prefix-of-forty-bytes-\" \"tho-very-long-shared-prefix-of-forty-bytes-\") x)) (% (* (til 200000) 7919) 1000003))))",
+    };
+    for (int s = 0; s < 2; s++) {
+        ray_t* w = ray_eval_str(mk[s]);
+        TEST_ASSERT_TRUE(w && !RAY_IS_ERR(w));
+        ray_release(w);
+        ray_t* ref = ray_eval_str("(iasc W)");
+        TEST_ASSERT_TRUE(ref && !RAY_IS_ERR(ref) && ref->len == 200000);
+        ray_heap_test_scribble(true);
+        int last = 0;
+        for (int mode = 0; mode < 2; mode++) {
+            for (int k = 1; k <= 400 && (mode == 0 ? last == 0 : k < last); k++) {
+                ray_pool_test_cancel_at((uint32_t)k, mode == 1);
+                ray_t* r = ray_eval_str("(iasc W)");
+                ray_pool_test_cancel_at(0, false);
+                ray_clear_interrupt();
+                bool err = r && RAY_IS_ERR(r);
+                bool is_cancel = err && strcmp(ray_err_code(r), "cancel") == 0;
+                bool same = r && !err && r->len == ref->len &&
+                            memcmp(ray_data(r), ray_data(ref), (size_t)r->len * 8) == 0;
+                if (r) ray_release(r);
+                if (!(is_cancel || (mode == 0 && same))) ray_heap_test_scribble(false);
+                TEST_ASSERT_FMT(is_cancel || (mode == 0 && same),
+                                "shape %d mode %d, cancel before dispatch %d: %s",
+                                s, mode, k, err ? "an error other than cancel"
+                                                : "an answer that is not the sort's");
+                if (mode == 0 && same) last = k;
+            }
+            if (mode == 0) {
+                if (last <= 1) ray_heap_test_scribble(false);
+                /* the sort dispatched (several times), and a cancel before
+                 * each dispatch answered cancel within the bound */
+                TEST_ASSERT_FMT(last > 1, "shape %d: no run answered within 400 dispatches (%d)", s, last);
+            }
+        }
+        ray_heap_test_scribble(false);
+        ray_release(ref);
+    }
+    ray_runtime_destroy(rt);
+    PASS();
+}
+
 /* ─── Entry table ────────────────────────────────────────────────── */
 
 
@@ -2569,6 +2628,7 @@ const test_entry_t sort_entries[] = {
     { "sort/unsorted_symbol_rank_reuse", test_unsorted_symbol_rank_reuse, NULL, NULL },
     { "sort/sorted_symbol_sparse_fallback", test_sorted_symbol_sparse_fallback, NULL, NULL },
     { "sort/sym_rank_file_vocab", test_sym_rank_file_vocab, NULL, NULL },
+    { "sort/strings_cancel_at_dispatch", test_sort_strings_cancel_at_dispatch, NULL, NULL },
     { "sort/sorted_symbol_rank_check", test_sorted_symbol_rank_check, NULL, NULL },
     /* xrank tests */
     { "sort/xrank_basic",               test_xrank_basic,               NULL, NULL },
