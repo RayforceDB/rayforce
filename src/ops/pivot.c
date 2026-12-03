@@ -3014,6 +3014,26 @@ static inline uint64_t pivot_hash_null_words(uint64_t h, const int64_t* nullw,
  * pivot values into separate output columns.
  * ============================================================================ */
 
+/* Positions 0..n-1 in ascending order of first[], ties in position order
+ * (a bottom-up merge sort); `buf` holds 2n entries, the result is one half
+ * of it. */
+static const uint32_t* pivot_order_by_first(const int64_t* first, uint32_t n, uint32_t* buf) {
+    uint32_t* src = buf; uint32_t* dst = buf + n;
+    for (uint32_t i = 0; i < n; i++) src[i] = i;
+    for (uint32_t w = 1; w < n; w *= 2) {
+        for (uint32_t lo = 0; lo < n; lo += 2 * w) {
+            uint32_t mid = lo + w < n ? lo + w : n;
+            uint32_t hi  = lo + 2 * w < n ? lo + 2 * w : n;
+            uint32_t a = lo, b = mid, o = lo;
+            while (a < mid && b < hi) dst[o++] = (first[src[b]] < first[src[a]]) ? src[b++] : src[a++];
+            while (a < mid) dst[o++] = src[a++];
+            while (b < hi)  dst[o++] = src[b++];
+        }
+        uint32_t* t = src; src = dst; dst = t;
+    }
+    return src;
+}
+
 /* Segment count of a parted table = length of any parted column's segs array
  * (mirrors build_segment_table exec.c). */
 static int64_t pivot_parted_seg_count(ray_t* tbl) {
@@ -3258,9 +3278,33 @@ ray_t* exec_pivot(ray_graph_t* g, ray_op_t* op, ray_t* tbl) {
 
     const char* pvt_base = pvt_wide ? (const char*)key_data[n_idx] : NULL;
     uint32_t pv_null = UINT32_MAX;
+
+    /* Map: group_id -> (ix_row, pv_idx) for result cell placement, after
+     * nw_tmp: a null pivot key's group's index null words (8-byte words
+     * first, so both stay aligned).  The pivot position is known as the
+     * values are collected below, the index row in the pass after. */
+    ray_t* map_hdr = NULL;
+    int64_t* nw_tmp = (int64_t*)scratch_alloc(&map_hdr,
+        (size_t)null_words * sizeof(int64_t) + (size_t)grp_count * 2 * sizeof(uint32_t));
+    uint32_t* grp_ix  = nw_tmp ? (uint32_t*)(nw_tmp + null_words) : NULL;
+    /* Pivot values by hash: slot -> position in pv_vals, empty = UINT32_MAX.
+     * A scan of the values found so far made this groups x values. */
+    uint32_t pvh_cap = 128;
+    ray_t* pvh_hdr = NULL;
+    uint32_t* pvh = grp_ix ? (uint32_t*)scratch_alloc(&pvh_hdr, pvh_cap * sizeof(uint32_t)) : NULL;
+    if (!pvh) {
+        scratch_free(map_hdr); scratch_free(pv_hdr); scratch_free(pv_first_hdr);
+        pivot_ingest_free(&pg); ght_layout_free(&ly); scratch_free(key_hdr);
+        return ray_error("oom", NULL);
+    }
+    memset(pvh, 0xFF, pvh_cap * sizeof(uint32_t));
+    uint32_t* grp_pv = grp_ix + grp_count;
+#define PIVOT_PV_HASH(v) (pvt_wide ? ray_hash_bytes(pvt_base + (size_t)(v) * 16, 16) \
+                                   : ray_hash_i64(v))
     for (uint32_t _p = 0; _p < pg.n_parts; _p++) {
         group_ht_t* ph = &pg.part_hts[_p];
         uint32_t pcount = ph->grp_count;
+        uint32_t gi_base = pg.part_offsets[_p];
         for (uint32_t gi_local = 0; gi_local < pcount; gi_local++) {
             const char* row = ph->rows + (size_t)gi_local * pg.row_stride;
             const int64_t* rkeys = (const int64_t*)(row + 8);
@@ -3268,37 +3312,60 @@ ray_t* exec_pivot(ray_graph_t* g, ray_op_t* op, ray_t* tbl) {
             int64_t pval = rkeys[n_idx];
             int64_t gfirst;
             memcpy(&gfirst, row + ly.off_group_first, 8);
-            bool found = false;
-            if (pnull && pv_null != UINT32_MAX) {
-                found = true;
-                if (gfirst < pv_first[pv_null]) pv_first[pv_null] = gfirst;
-            }
-            for (uint32_t p = 0; p < pv_count && !pnull; p++) {
-                if (p == pv_null) continue;
-                if (pvt_wide) {
-                    if (memcmp(pvt_base + (size_t)pv_vals[p] * 16,
-                               pvt_base + (size_t)pval * 16, 16) == 0) { found = true; if (gfirst < pv_first[p]) pv_first[p] = gfirst; break; }
-                } else {
-                    if (pv_vals[p] == pval) { found = true; if (gfirst < pv_first[p]) pv_first[p] = gfirst; break; }
+            uint32_t found = UINT32_MAX;
+            uint32_t slot = 0;
+            if (pnull) {
+                found = pv_null;
+            } else {
+                slot = (uint32_t)PIVOT_PV_HASH(pval) & (pvh_cap - 1);
+                for (uint32_t e; (e = pvh[slot]) != UINT32_MAX; slot = (slot + 1) & (pvh_cap - 1)) {
+                    if (pvt_wide ? memcmp(pvt_base + (size_t)pv_vals[e] * 16,
+                                          pvt_base + (size_t)pval * 16, 16) == 0
+                                 : pv_vals[e] == pval) { found = e; break; }
                 }
             }
-            if (!found) {
+            if (found != UINT32_MAX) {
+                if (gfirst < pv_first[found]) pv_first[found] = gfirst;
+            } else {
                 if (pv_count >= pv_cap) {
                     uint32_t new_cap = pv_cap * 2;
                     int64_t* new_pv = (int64_t*)scratch_realloc(&pv_hdr,
                         pv_cap * sizeof(int64_t), new_cap * sizeof(int64_t));
-                    int64_t* new_pf = (int64_t*)scratch_realloc(&pv_first_hdr,
-                        pv_first_cap * sizeof(int64_t), new_cap * sizeof(int64_t));
-                    if (!new_pv || !new_pf) { scratch_free(pv_first_hdr); pivot_ingest_free(&pg); ght_layout_free(&ly); scratch_free(key_hdr); return ray_error("oom", NULL); }
+                    int64_t* new_pf = new_pv ? (int64_t*)scratch_realloc(&pv_first_hdr,
+                        pv_first_cap * sizeof(int64_t), new_cap * sizeof(int64_t)) : NULL;
+                    if (!new_pv || !new_pf) { scratch_free(pvh_hdr); scratch_free(map_hdr); scratch_free(pv_hdr); scratch_free(pv_first_hdr); pivot_ingest_free(&pg); ght_layout_free(&ly); scratch_free(key_hdr); return ray_error("oom", NULL); }
                     pv_vals = new_pv; pv_first = new_pf;
                     pv_cap = new_cap; pv_first_cap = new_cap;
                 }
+                found = pv_count;
                 if (pnull) pv_null = pv_count;
                 pv_first[pv_count] = gfirst;
                 pv_vals[pv_count++] = pval;
+                if (!pnull) {
+                    pvh[slot] = found;
+                    /* keep the table at most half full */
+                    if ((uint64_t)pv_count * 2 > pvh_cap) {
+                        uint32_t new_cap = pvh_cap * 2;
+                        ray_t* nh_hdr = NULL;
+                        uint32_t* nh = (uint32_t*)scratch_alloc(&nh_hdr, (size_t)new_cap * sizeof(uint32_t));
+                        if (!nh) { scratch_free(pvh_hdr); scratch_free(map_hdr); scratch_free(pv_hdr); scratch_free(pv_first_hdr); pivot_ingest_free(&pg); ght_layout_free(&ly); scratch_free(key_hdr); return ray_error("oom", NULL); }
+                        memset(nh, 0xFF, (size_t)new_cap * sizeof(uint32_t));
+                        for (uint32_t e = 0; e < pv_count; e++) {
+                            if (e == pv_null) continue;
+                            uint32_t ns = (uint32_t)PIVOT_PV_HASH(pv_vals[e]) & (new_cap - 1);
+                            while (nh[ns] != UINT32_MAX) ns = (ns + 1) & (new_cap - 1);
+                            nh[ns] = e;
+                        }
+                        scratch_free(pvh_hdr);
+                        pvh_hdr = nh_hdr; pvh = nh; pvh_cap = new_cap;
+                    }
+                }
             }
+            grp_pv[gi_base + gi_local] = found;
         }
     }
+#undef PIVOT_PV_HASH
+    scratch_free(pvh_hdr);
 
     /* Collect distinct index keys.
      * Flat append-only entry array + secondary open-addressed HT keyed by
@@ -3315,10 +3382,10 @@ ray_t* exec_pivot(ray_graph_t* g, ray_op_t* op, ray_t* tbl) {
     ray_t* ix_hdr = NULL;
     size_t ix_entry = 8 + (size_t)n_idx * 8 + (size_t)null_words * 8;
     char* ix_rows = (char*)scratch_alloc(&ix_hdr, ix_cap * ix_entry);
-    if (!ix_rows) { scratch_free(pv_first_hdr); scratch_free(pv_hdr); pivot_ingest_free(&pg); ght_layout_free(&ly); scratch_free(key_hdr); return ray_error("oom", NULL); }
+    if (!ix_rows) { scratch_free(map_hdr); scratch_free(pv_first_hdr); scratch_free(pv_hdr); pivot_ingest_free(&pg); ght_layout_free(&ly); scratch_free(key_hdr); return ray_error("oom", NULL); }
     ray_t* ix_first_hdr = NULL;
     int64_t* ix_first = (int64_t*)scratch_alloc(&ix_first_hdr, ix_cap * sizeof(int64_t));
-    if (!ix_first) { scratch_free(ix_hdr); scratch_free(pv_first_hdr); scratch_free(pv_hdr); pivot_ingest_free(&pg); ght_layout_free(&ly); scratch_free(key_hdr); return ray_error("oom", NULL); }
+    if (!ix_first) { scratch_free(map_hdr); scratch_free(ix_hdr); scratch_free(pv_first_hdr); scratch_free(pv_hdr); pivot_ingest_free(&pg); ght_layout_free(&ly); scratch_free(key_hdr); return ray_error("oom", NULL); }
 
     /* Secondary HT: hash slot -> ix_row index; empty = UINT32_MAX. */
     uint32_t ix_ht_cap = 256;
@@ -3326,29 +3393,13 @@ ray_t* exec_pivot(ray_graph_t* g, ray_op_t* op, ray_t* tbl) {
     ray_t* ix_ht_hdr = NULL;
     uint32_t* ix_ht = (uint32_t*)scratch_alloc(&ix_ht_hdr, ix_ht_cap * sizeof(uint32_t));
     if (!ix_ht) {
-        scratch_free(ix_hdr); scratch_free(pv_hdr); pivot_ingest_free(&pg); ght_layout_free(&ly);
+        scratch_free(map_hdr); scratch_free(ix_hdr); scratch_free(pv_hdr); pivot_ingest_free(&pg); ght_layout_free(&ly);
         scratch_free(key_hdr);
         scratch_free(ix_first_hdr); scratch_free(pv_first_hdr);
         return ray_error("oom", NULL);
     }
     memset(ix_ht, 0xFF, ix_ht_cap * sizeof(uint32_t));
     uint32_t ix_ht_mask = ix_ht_cap - 1;
-
-    /* Map: group_id -> (ix_row, pv_idx) for result cell placement, after
-     * nw_tmp: a null pivot key's group's index null words (8-byte words
-     * first, so both stay aligned). */
-    ray_t* map_hdr = NULL;
-    int64_t* nw_tmp = (int64_t*)scratch_alloc(&map_hdr,
-        (size_t)null_words * sizeof(int64_t) + (size_t)grp_count * 2 * sizeof(uint32_t));
-    uint32_t* grp_ix  = nw_tmp ? (uint32_t*)(nw_tmp + null_words) : NULL;
-    if (!grp_ix) {
-        scratch_free(ix_ht_hdr); scratch_free(ix_hdr); scratch_free(pv_hdr);
-        pivot_ingest_free(&pg); ght_layout_free(&ly);
-        scratch_free(key_hdr);
-        scratch_free(ix_first_hdr); scratch_free(pv_first_hdr);
-        return ray_error("oom", NULL);
-    }
-    uint32_t* grp_pv = grp_ix + grp_count;
 
     for (uint32_t _p = 0; _p < pg.n_parts; _p++) {
         group_ht_t* ph = &pg.part_hts[_p];
@@ -3454,23 +3505,7 @@ ray_t* exec_pivot(ray_graph_t* g, ray_op_t* op, ray_t* tbl) {
             ix_ht[slot] = ix_row;
         }
 
-        /* Find pivot column index. For wide pivot keys both slot values
-         * are source row indices — resolve to actual bytes for compare,
-         * otherwise duplicate GUID pivot values map to the wrong column. */
-        int64_t pval = keys[n_idx];
-        uint32_t pv_idx = pnull ? pv_null : UINT32_MAX;
-        for (uint32_t p = 0; p < pv_count && !pnull; p++) {
-            if (p == pv_null) continue;
-            if (pvt_wide) {
-                if (memcmp(pvt_base + (size_t)pv_vals[p] * 16,
-                           pvt_base + (size_t)pval * 16, 16) == 0) { pv_idx = p; break; }
-            } else {
-                if (pv_vals[p] == pval) { pv_idx = p; break; }
-            }
-        }
-
             grp_ix[gi] = ix_row;
-            grp_pv[gi] = pv_idx;
         }
     }
 
@@ -3493,12 +3528,19 @@ ray_t* exec_pivot(ray_graph_t* g, ray_op_t* op, ray_t* tbl) {
             return ray_error("oom", NULL);
         }
         uint32_t* ix_rank = pv_rank + pv_count;
-        /* pivot values: few — insertion sort of old positions by first row */
-        for (uint32_t p = 0; p < pv_count; p++) pv_rank[p] = p;
-        for (uint32_t i = 1; i < pv_count; i++) {
-            uint32_t v = pv_rank[i]; uint32_t j = i;
-            while (j > 0 && pv_first[pv_rank[j - 1]] > pv_first[v]) { pv_rank[j] = pv_rank[j - 1]; j--; }
-            pv_rank[j] = v;
+        /* pivot values: old positions in order of their first rows */
+        if (pv_count > 0) {
+            ray_t* ord_hdr = NULL;
+            uint32_t* ord_buf = (uint32_t*)scratch_alloc(&ord_hdr, 2 * (size_t)pv_count * sizeof(uint32_t));
+            if (!ord_buf) {
+                scratch_free(rank_hdr); scratch_free(map_hdr); scratch_free(ix_ht_hdr); scratch_free(ix_first_hdr);
+                scratch_free(ix_hdr); scratch_free(pv_first_hdr); scratch_free(pv_hdr);
+                pivot_ingest_free(&pg); ght_layout_free(&ly); scratch_free(key_hdr);
+                return ray_error("oom", NULL);
+            }
+            const uint32_t* ord = pivot_order_by_first(pv_first, pv_count, ord_buf);
+            memcpy(pv_rank, ord, (size_t)pv_count * sizeof(uint32_t));
+            scratch_free(ord_hdr);
         }
         for (uint32_t r = 0; r < pv_count; r++) pv_tmp[r] = pv_vals[pv_rank[r]];
         memcpy(pv_vals, pv_tmp, (size_t)pv_count * sizeof(int64_t));
@@ -3538,19 +3580,7 @@ ray_t* exec_pivot(ray_graph_t* g, ray_op_t* op, ray_t* tbl) {
                 pivot_ingest_free(&pg); ght_layout_free(&ly); scratch_free(key_hdr);
                 return ray_error("oom", NULL);
             }
-            uint32_t* src = buf; uint32_t* dst = buf + ix_count;
-            for (uint32_t i = 0; i < ix_count; i++) src[i] = i;
-            for (uint32_t w = 1; w < ix_count; w *= 2) {
-                for (uint32_t lo = 0; lo < ix_count; lo += 2 * w) {
-                    uint32_t mid = lo + w < ix_count ? lo + w : ix_count;
-                    uint32_t hi  = lo + 2 * w < ix_count ? lo + 2 * w : ix_count;
-                    uint32_t a = lo, b = mid, o = lo;
-                    while (a < mid && b < hi) dst[o++] = (ix_first[src[b]] < ix_first[src[a]]) ? src[b++] : src[a++];
-                    while (a < mid) dst[o++] = src[a++];
-                    while (b < hi)  dst[o++] = src[b++];
-                }
-                uint32_t* t = src; src = dst; dst = t;
-            }
+            const uint32_t* src = pivot_order_by_first(ix_first, ix_count, buf);
             for (uint32_t r = 0; r < ix_count; r++) ix_rank[src[r]] = r;   /* old -> new */
             scratch_free(tmp_hdr);
         }
@@ -3662,14 +3692,25 @@ ray_t* exec_pivot(ray_graph_t* g, ray_op_t* op, ray_t* tbl) {
         goto pivot_cleanup;
     }
 
-    /* Value columns — one per distinct pivot value */
+    /* Value columns — one per distinct pivot value.  Every column is made
+     * and null-filled first; then one pass over the groups writes each
+     * group's cell into its column (a pass over every group per column was
+     * groups x values); then the columns join the result in order. */
     {
     int8_t s = ly.agg_val_slot[0]; /* single agg input -> slot 0 */
+    ray_t* vc_hdr = NULL;
+    ray_t** vcols = (ray_t**)scratch_calloc(&vc_hdr, (size_t)(pv_count ? pv_count : 1) * sizeof(ray_t*));
+    if (!vcols) { ray_release(result); result = ray_error("oom", NULL); goto pivot_cleanup; }
     for (uint32_t p = 0; p < pv_count; p++) {
         ray_t* new_col = (out_agg_type == vcol->type)
                         ? col_vec_new(vcol, (int64_t)ix_count)
                         : ray_vec_new(out_agg_type, (int64_t)ix_count);
-        if (!new_col || RAY_IS_ERR(new_col)) { ray_error_free(new_col); ray_release(result); result = ray_error("oom", NULL); goto pivot_cleanup; }   /* its error, owned here (#1854) */
+        if (!new_col || RAY_IS_ERR(new_col)) {
+            ray_error_free(new_col);   /* its error, owned here (#1854) */
+            for (uint32_t q = 0; q < p; q++) ray_release(vcols[q]);
+            scratch_free(vc_hdr);
+            ray_release(result); result = ray_error("oom", NULL); goto pivot_cleanup;
+        }
         new_col->len = (int64_t)ix_count;
 
         /* Initialize missing cells with the type-correct NULL sentinel —
@@ -3712,88 +3753,96 @@ ray_t* exec_pivot(ray_graph_t* g, ray_op_t* op, ray_t* tbl) {
                 break;
         }
 
-        for (uint32_t _pp = 0; _pp < pg.n_parts; _pp++) {
-            group_ht_t* ph = &pg.part_hts[_pp];
-            uint32_t pcount = ph->grp_count;
-            uint32_t gi_base = pg.part_offsets[_pp];
-            for (uint32_t gi_local = 0; gi_local < pcount; gi_local++) {
-                uint32_t gi = gi_base + gi_local;
-                if (grp_pv[gi] != p) continue;
-                uint32_t r = grp_ix[gi];
-                const char* row = ph->rows + (size_t)gi_local * pg.row_stride;
-                int64_t cnt = *(const int64_t*)(const void*)row;
-                /* nn = per-slot non-null count (nullable value column) or the
-                 * group row count (null-free — byte-identical to before). */
-                /* s < 0 for an agg that reserves no value slot (holistic, or
-                 * the now-valueless OP_COUNT): it owns no off_nn slot either,
-                 * so never index with it — mirrors the guard in group.c's
-                 * radix_phase3_fn / sequential emit.  Safe today only because
-                 * off_nn is 0 for every such layout; the guard makes it not
-                 * depend on that coincidence. */
-                int64_t nn = (ly.off_nn && s >= 0)
-                    ? ((const int64_t*)(const void*)(row + ly.off_nn))[s] : cnt;
+        vcols[p] = new_col;
+    }
 
-            if (out_agg_type == RAY_F64 || out_agg_type == RAY_F32) {
-                double v;
-                switch (agg_op) {
-                    case OP_SUM:
-                        v = val_is_f64 ? ROW_RD_F64(row, ly.off_sum, s)
-                                       : (double)ROW_RD_I64(row, ly.off_sum, s);
-                        break;
-                    case OP_AVG:
-                        if (nn == 0) { v = NULL_F64; ray_vec_set_null(new_col, (int64_t)r, true); break; }
-                        v = val_is_f64 ? ROW_RD_F64(row, ly.off_sum, s) / nn
-                          : (ly.need_flags & GHT_NEED_SUM128)
-                            ? ray_i128_to_f64(ROW_RD_I64(row, ly.off_sum_hi, s),
-                                              (uint64_t)ROW_RD_I64(row, ly.off_sum, s)) / nn
-                            : (double)ROW_RD_I64(row, ly.off_sum, s) / nn;
-                        break;
-                    case OP_MIN:
-                        if (nn == 0) { v = NULL_F64; ray_vec_set_null(new_col, (int64_t)r, true); break; }
-                        v = val_is_f64 ? ROW_RD_F64(row, ly.off_min, s)
-                                       : (double)ROW_RD_I64(row, ly.off_min, s);
-                        break;
-                    case OP_MAX:
-                        if (nn == 0) { v = NULL_F64; ray_vec_set_null(new_col, (int64_t)r, true); break; }
-                        v = val_is_f64 ? ROW_RD_F64(row, ly.off_max, s)
-                                       : (double)ROW_RD_I64(row, ly.off_max, s);
-                        break;
-                    case OP_FIRST: case OP_LAST:
-                        if (nn == 0) { v = NULL_F64; ray_vec_set_null(new_col, (int64_t)r, true); break; }
-                        v = val_is_f64 ? ROW_RD_F64(row, ly.off_sum, s)
-                                       : (double)ROW_RD_I64(row, ly.off_sum, s);
-                        break;
-                    default: v = 0.0; break;
-                }
-                /* Single-null float model: canonicalize non-finite (avg
-                 * division, sum overflow) to NULL_F64; HAS_NULLS set by the
-                 * scan below before new_col is added to the result. */
-                v = ray_f64_fin(v);
-                if (out_agg_type == RAY_F32)
-                    ((float*)ray_data(new_col))[r] = v != v ? NULL_F32 : (float)v;
-                else
-                    ((double*)ray_data(new_col))[r] = v;
-            } else {
-                int64_t v;
-                int64_t int_null = agg_int_null_sentinel_for(out_agg_type);
-                switch (agg_op) {
-                    case OP_SUM:   v = ROW_RD_I64(row, ly.off_sum, s); break;
-                    case OP_COUNT: v = cnt; break;
-                    case OP_MIN:
-                        if (nn == 0) { v = int_null; ray_vec_set_null(new_col, (int64_t)r, true); break; }
-                        v = ROW_RD_I64(row, ly.off_min, s); break;
-                    case OP_MAX:
-                        if (nn == 0) { v = int_null; ray_vec_set_null(new_col, (int64_t)r, true); break; }
-                        v = ROW_RD_I64(row, ly.off_max, s); break;
-                    case OP_FIRST: case OP_LAST:
-                        if (nn == 0) { v = int_null; ray_vec_set_null(new_col, (int64_t)r, true); break; }
-                        v = ROW_RD_I64(row, ly.off_sum, s); break;
-                    default:       v = 0; break;
-                }
-                    write_col_i64(ray_data(new_col), (int64_t)r, v, out_agg_type, new_col->attrs);
-                }
+    for (uint32_t _pp = 0; _pp < pg.n_parts; _pp++) {
+        group_ht_t* ph = &pg.part_hts[_pp];
+        uint32_t pcount = ph->grp_count;
+        uint32_t gi_base = pg.part_offsets[_pp];
+        for (uint32_t gi_local = 0; gi_local < pcount; gi_local++) {
+            uint32_t gi = gi_base + gi_local;
+            if (grp_pv[gi] >= pv_count) continue;
+            ray_t* new_col = vcols[grp_pv[gi]];
+            uint32_t r = grp_ix[gi];
+            const char* row = ph->rows + (size_t)gi_local * pg.row_stride;
+            int64_t cnt = *(const int64_t*)(const void*)row;
+            /* nn = per-slot non-null count (nullable value column) or the
+             * group row count (null-free — byte-identical to before). */
+            /* s < 0 for an agg that reserves no value slot (holistic, or
+             * the now-valueless OP_COUNT): it owns no off_nn slot either,
+             * so never index with it — mirrors the guard in group.c's
+             * radix_phase3_fn / sequential emit.  Safe today only because
+             * off_nn is 0 for every such layout; the guard makes it not
+             * depend on that coincidence. */
+            int64_t nn = (ly.off_nn && s >= 0)
+                ? ((const int64_t*)(const void*)(row + ly.off_nn))[s] : cnt;
+
+        if (out_agg_type == RAY_F64 || out_agg_type == RAY_F32) {
+            double v;
+            switch (agg_op) {
+                case OP_SUM:
+                    v = val_is_f64 ? ROW_RD_F64(row, ly.off_sum, s)
+                                   : (double)ROW_RD_I64(row, ly.off_sum, s);
+                    break;
+                case OP_AVG:
+                    if (nn == 0) { v = NULL_F64; ray_vec_set_null(new_col, (int64_t)r, true); break; }
+                    v = val_is_f64 ? ROW_RD_F64(row, ly.off_sum, s) / nn
+                      : (ly.need_flags & GHT_NEED_SUM128)
+                        ? ray_i128_to_f64(ROW_RD_I64(row, ly.off_sum_hi, s),
+                                          (uint64_t)ROW_RD_I64(row, ly.off_sum, s)) / nn
+                        : (double)ROW_RD_I64(row, ly.off_sum, s) / nn;
+                    break;
+                case OP_MIN:
+                    if (nn == 0) { v = NULL_F64; ray_vec_set_null(new_col, (int64_t)r, true); break; }
+                    v = val_is_f64 ? ROW_RD_F64(row, ly.off_min, s)
+                                   : (double)ROW_RD_I64(row, ly.off_min, s);
+                    break;
+                case OP_MAX:
+                    if (nn == 0) { v = NULL_F64; ray_vec_set_null(new_col, (int64_t)r, true); break; }
+                    v = val_is_f64 ? ROW_RD_F64(row, ly.off_max, s)
+                                   : (double)ROW_RD_I64(row, ly.off_max, s);
+                    break;
+                case OP_FIRST: case OP_LAST:
+                    if (nn == 0) { v = NULL_F64; ray_vec_set_null(new_col, (int64_t)r, true); break; }
+                    v = val_is_f64 ? ROW_RD_F64(row, ly.off_sum, s)
+                                   : (double)ROW_RD_I64(row, ly.off_sum, s);
+                    break;
+                default: v = 0.0; break;
+            }
+            /* Single-null float model: canonicalize non-finite (avg
+             * division, sum overflow) to NULL_F64; HAS_NULLS set by the
+             * scan below before new_col is added to the result. */
+            v = ray_f64_fin(v);
+            if (out_agg_type == RAY_F32)
+                ((float*)ray_data(new_col))[r] = v != v ? NULL_F32 : (float)v;
+            else
+                ((double*)ray_data(new_col))[r] = v;
+        } else {
+            int64_t v;
+            int64_t int_null = agg_int_null_sentinel_for(out_agg_type);
+            switch (agg_op) {
+                case OP_SUM:   v = ROW_RD_I64(row, ly.off_sum, s); break;
+                case OP_COUNT: v = cnt; break;
+                case OP_MIN:
+                    if (nn == 0) { v = int_null; ray_vec_set_null(new_col, (int64_t)r, true); break; }
+                    v = ROW_RD_I64(row, ly.off_min, s); break;
+                case OP_MAX:
+                    if (nn == 0) { v = int_null; ray_vec_set_null(new_col, (int64_t)r, true); break; }
+                    v = ROW_RD_I64(row, ly.off_max, s); break;
+                case OP_FIRST: case OP_LAST:
+                    if (nn == 0) { v = int_null; ray_vec_set_null(new_col, (int64_t)r, true); break; }
+                    v = ROW_RD_I64(row, ly.off_sum, s); break;
+                default:       v = 0; break;
+            }
+                write_col_i64(ray_data(new_col), (int64_t)r, v, out_agg_type, new_col->attrs);
             }
         }
+    }
+
+    for (uint32_t p = 0; p < pv_count; p++) {
+        ray_t* new_col = vcols[p];
+        vcols[p] = NULL;
 
         /* Output-vec rule (sym-domain Phase 2): a SYM value column
          * (MIN/MAX/FIRST/LAST over a SYM input) carries raw cell ids
@@ -3814,8 +3863,13 @@ ray_t* exec_pivot(ray_graph_t* g, ray_op_t* op, ray_t* tbl) {
         par_finalize_nulls(new_col);
         result = ray_table_add_col(result, col_sym, new_col);
         ray_release(new_col);
-        if (RAY_IS_ERR(result)) goto pivot_cleanup;
+        if (RAY_IS_ERR(result)) {
+            for (uint32_t q = p + 1; q < pv_count; q++) ray_release(vcols[q]);
+            scratch_free(vc_hdr);
+            goto pivot_cleanup;
+        }
     }
+    scratch_free(vc_hdr);
     }
 
 pivot_cleanup:
