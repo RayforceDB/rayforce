@@ -26,3 +26,142 @@ HF -- (dict ['a 'b] [1 2])
 (set HL (dict [1] [1]))
 ((fn [] (let HL (dict [1] [1])) (alter 'HL set 1 2) HL)) -- (dict [1] [2])
 HL -- (dict [1] [1])
+
+;; ========== WRITES INTO A DICT OR LIST ITS BINDING ALONE HOLDS ==========
+;; One key into a dict, or cells of a list, held only by its binding are
+;; written where they lie (each write copied the whole dict or list before).
+;; Every other holder keeps what it held: a second name, a list or dict
+;; cell, a lambda parameter, the dict's own keys or values, a dotted chain.
+(set HP (dict ['a 'b] [1 2]))
+(set HQ HP)
+(alter 'HP set 'c 3) -- 'HP
+(alter 'HP set 'a 10)
+HP -- (dict ['a 'b 'c] [10 2 3])
+HQ -- (dict ['a 'b] [1 2])
+(alter 'HP set 'd 4)
+HP -- (dict ['a 'b 'c 'd] [10 2 3 4])
+HQ -- (dict ['a 'b] [1 2])
+(set HP (dict ['a] [1]))
+(set HL2 (list HP))
+(set HD2 (dict ['k] (list HP)))
+(alter 'HP set 'b 2)
+(alter 'HP set 'c 3)
+(first HL2) -- (dict ['a] [1])
+(at HD2 'k) -- (dict ['a] [1])
+HP -- (dict ['a 'b 'c] [1 2 3])
+(set HP (dict ['a] [1]))
+((fn [x] (alter 'x set 'z 9) x) HP) -- (dict ['a 'z] [1 9])
+HP -- (dict ['a] [1])
+(set HK ['a 'b])
+(set HV (list 1 2))
+(set HP (dict HK HV))
+(alter 'HP set 'c 3)
+(alter 'HP set 'a 9)
+HK -- ['a 'b]
+HV -- (list 1 2)
+HP -- (dict ['a 'b 'c] [9 2 3])
+(set HP (dict ['a 'b] [1 2]))
+(set HW (value HP))
+(alter 'HP set 'a 5)
+(alter 'HP set 'b 6)
+HW -- [1 2]
+HP -- (dict ['a 'b] [5 6])
+;; built key by key, every key and value kept
+(set HB (dict ['x] [0]))
+(map (fn [i] (alter 'HB set (as 'SYM (concat "k" (as 'STR i))) i)) (til 2000))
+(count HB) -- 2001
+(at HB 'k1999) -- 1999
+(sum (value HB)) -- 1999000
+;; a refused key leaves the dict as it was; other key types keep their rules
+(set HP (dict ['a] [1]))
+(alter 'HP set 5 1) !- type
+HP -- (dict ['a] [1])
+(set HE2 (dict [] []))
+(alter 'HE2 set 'a 1)
+(alter 'HE2 set 'b 2)
+HE2 -- (dict ['a 'b] (list 1 2))
+(set HI (dict [1 2] [10 20]))
+(alter 'HI set 3 30)
+(alter 'HI set 1 0N)
+(nil? (at HI 1)) -- true
+(at HI 3) -- 30
+(set HS (dict ["a" "b"] [1 2]))
+(alter 'HS set "c" 3)
+(alter 'HS set "" 4)
+(alter 'HS set "a" 5)
+HS -- (dict ["a" "b" "c" ""] [5 2 3 4])
+;; a dotted dict: a second name for the namespace keeps its dict
+(set HG.x (dict ['p] [1]))
+(set HGA HG)
+(alter 'HG.x set 'q 2)
+HG.x -- (dict ['p 'q] [1 2])
+HGA.x -- (dict ['p] [1])
+(alter 'HG.x set 'r 3)
+HG.x -- (dict ['p 'q 'r] [1 2 3])
+HGA.x -- (dict ['p] [1])
+
+;; list cells replaced where they lie
+(set LA (list 1 'a "x"))
+(set LB LA)
+(alter 'LA set 0 9)
+LA -- (list 9 'a "x")
+LB -- (list 1 'a "x")
+(alter 'LA set [1 2] 'z)
+LA -- (list 9 'z 'z)
+LB -- (list 1 'a "x")
+(alter 'LA set 5 0)
+LA -- (list 9 'z 'z)
+(alter 'LA set 'q 0) !- type
+LA -- (list 9 'z 'z)
+(set LA (list 1 2))
+(set LC (list LA))
+(alter 'LA set 0 5)
+(alter 'LA set 1 6)
+(first LC) -- (list 1 2)
+LA -- (list 5 6)
+(set LA (list (list 1) 2))
+(set LE (first LA))
+(alter 'LA set 0 7)
+LA -- (list 7 2)
+LE -- (list 1)
+;; a list written into one of its own cells is the value before the write
+(set LA (list 1 2))
+(alter 'LA set 0 LA)
+LA -- (list (list 1 2) 2)
+(set LG (map (fn [i] (list i)) (til 1000)))
+(map (fn [i] (alter 'LG set (% i 1000) i)) (til 3000))
+(at LG 0) -- 2000
+(at LG 999) -- 2999
+
+;; (set d.k v): the dict on the path is written in place while each level
+;; is held once; a second name for any level keeps what it held
+(set DS (dict ['a 'b] [1 2]))
+(set DS.c 3)
+DS -- (dict ['a 'b 'c] [1 2 3])
+(set DT DS)
+(set DS.a 10)
+DS.a -- 10
+DT.a -- 1
+(set DS.a 11)
+DS -- (dict ['a 'b 'c] (list 11 2 3))
+DT.a -- 1
+(set NS.inner.k 1)
+(set NA NS.inner)
+(set NS.inner.k 2)
+NA -- (dict ['k] (list 1))
+NS.inner -- (dict ['k] (list 2))
+(set NS.inner.j 5)
+NA -- (dict ['k] (list 1))
+NS.inner -- (dict ['k 'j] (list 2 5))
+(set DX (dict ['a 'b] [1 2]))
+(map (fn [i] (set DX.a i)) (til 100))
+(set DX.z 9)
+DX -- (dict ['a 'b 'z] (list 99 2 9))
+;; a namespace's values list held by another name: the dict below stays its
+(set N1 (dict ['x 'y] (list (dict ['k] (list 1)) 2)))
+(set NV (value N1))
+(set N1.x.k 5)
+N1.x.k -- 5
+(at (first NV) 'k) -- 1
+(set N1.x.k 6)
+(at (first NV) 'k) -- 1

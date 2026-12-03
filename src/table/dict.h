@@ -51,6 +51,11 @@ static inline ray_t** ray_dict_slots(ray_t* d) {
  * `key_atom` may be of any atom type matching the keys vector. */
 int64_t ray_dict_find_idx(ray_t* d, ray_t* key_atom);
 
+/* ray_dict_upsert written into d itself, for a dict every reference to which
+ * is the caller's (shown alone by the caller): never copied, never consumed.
+ * NULL on success; an owned error otherwise, d holding the pairs it held. */
+ray_t* ray_dict_upsert_sole(ray_t* d, ray_t* key_atom, ray_t* val);
+
 /* Find sym key index without atom boxing.  Returns -1 if d is not a
  * RAY_DICT, keys is not RAY_SYM, or sym_id is missing. */
 int64_t ray_dict_find_sym(ray_t* d, int64_t sym_id);

@@ -34,7 +34,9 @@
 #include "ops/idxop.h"
 #include "ops/linkop.h"
 #include "table/sym.h"
+#include "table/dict.h"        /* ray_dict_upsert_sole: alter set on a sole dict */
 #include "mem/heap.h"
+#include "mem/cow.h"         /* ray_rc_sync: alter writes a sole target in place only single-threaded */
 #include <stdio.h>
 #include <inttypes.h>
 
@@ -1972,6 +1974,24 @@ static ray_t* alter_target(ray_t** args, int64_t n,
             int64_t nkeys = many ? ray_len(idx) : 1;
             bool pairwise = many && (ray_is_vec(val) || val->type == RAY_LIST) &&
                             ray_len(val) == nkeys;
+            /* One key into a dict held only by its binding (and the
+             * wrapper's pin): written into the dict itself.  Copying it
+             * made a loop of writes quadratic in the dict's size.  Decided
+             * after the operands ran; never under shared counts. */
+            if (!many && ray_is_atom(idx) && !ray_rc_sync &&
+                ray_env_target_sole(target, var, 1)) {
+                ray_t* err = ray_dict_upsert_sole(var, idx, val);
+                ray_release(idx); ray_release(val);
+                if (err) { ray_release(name_sym); return err; }
+                /* A dotted leaf written where it lies needs no rebind. */
+                ray_err_t bind_err = target->dotted ? RAY_OK
+                                   : ray_env_target_set(target, var);
+                if (bind_err != RAY_OK) {
+                    ray_release(name_sym);
+                    return ray_error(ray_err_code_str(bind_err), "alter: cannot publish target");
+                }
+                return name_sym;
+            }
             /* ray_dict_upsert consumes its dict and copies anything shared
              * before writing; the caller keeps its own reference to var. */
             ray_retain(var);
@@ -2023,6 +2043,33 @@ static ray_t* alter_target(ray_t** args, int64_t n,
         if (var->type == RAY_LIST) {
             int64_t vlen = ray_len(var);
             ray_t** elems = (ray_t**)ray_data(var);
+            /* A list held only by its binding (and the wrapper's pin) has
+             * its cells replaced where they lie: building a new list made a
+             * loop of writes quadratic in the list's length. */
+            if (!ray_rc_sync && ray_env_target_sole(target, var, 1)) {
+                if (!ray_int_key(idx) && !(ray_is_vec(idx) && ray_int_key_type(idx->type))) {
+                    int8_t it = idx->type;
+                    ray_release(idx); ray_release(val); ray_release(name_sym);
+                    return ray_error("type", "alter set: index must be an integer atom or an integer vector, got %s", ray_type_name(it));
+                }
+                int64_t nidx = ray_is_atom(idx) ? 1 : idx->len;
+                for (int64_t k = 0; k < nidx; k++) {
+                    int64_t i = ray_is_atom(idx) ? as_i64(idx)
+                              : read_col_i64(ray_data(idx), k, idx->type, idx->attrs);
+                    if (i < 0 || i >= vlen) continue;
+                    ray_retain(val);   /* before the cell's release, which may hold it */
+                    ray_release(elems[i]);
+                    elems[i] = val;
+                }
+                ray_release(idx); ray_release(val);
+                ray_err_t bind_err = target->dotted ? RAY_OK
+                                   : ray_env_target_set(target, var);
+                if (bind_err != RAY_OK) {
+                    ray_release(name_sym);
+                    return ray_error(ray_err_code_str(bind_err), "alter: cannot publish target");
+                }
+                return name_sym;
+            }
             ray_t* new_list = ray_alloc(vlen * sizeof(ray_t*));
             if (!new_list) { ray_release(idx); ray_release(val); ray_release(name_sym); return ray_error("oom", NULL); }
             new_list->type = RAY_LIST;

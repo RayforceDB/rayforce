@@ -1833,10 +1833,10 @@ static bool cow_same_str(ray_t* a, ray_t* b) {
 }
 
 /* The writes into a value its binding alone holds (insert and alter concat
- * on a vector or list) go into the bound value, so a failed allocation part
- * way must leave it as it was, never a part of the write.  Each run answers
- * or fails `oom`; after every failure the binding reads as before or as
- * after, and the next write is answered. */
+ * on a vector or list, alter set on a dict, a dotted set) go into the bound
+ * value, so a failed allocation part way must leave it as it was, never a
+ * part of the write.  Each run answers or fails `oom`; after every failure
+ * the binding reads as before or as after, and the next write is answered. */
 static test_result_t test_cow_sole_writes_fail(void) {
     static const struct { const char *bind, *op, *before, *after, *next; } cs[] = {
         { "(set SW [\"ab\" \"cd\"])", "(insert 'SW \"a string longer than twelve\")",
@@ -1845,6 +1845,14 @@ static test_result_t test_cow_sole_writes_fail(void) {
           "(list 1 2 3)", "(list 1 2 3 4 5 6 7 8 9 10 11 12 13)", "(insert 'SW 0)" },
         { "(set SW [1 2 3 4])", "(insert 'SW (til 40))",
           "[1 2 3 4]", "(concat [1 2 3 4] (til 40))", "(insert 'SW 0)" },
+        { "(set SW (dict ['a 'b] [1 2]))", "(alter 'SW set 'c 3)",
+          "(dict ['a 'b] [1 2])", "(dict ['a 'b 'c] (list 1 2 3))", "(alter 'SW set 'd 4)" },
+        { "(set SW (dict ['a 'b] [1 2]))", "(alter 'SW set 'a 9)",
+          "(dict ['a 'b] [1 2])", "(dict ['a 'b] (list 9 2))", "(alter 'SW set 'd 4)" },
+        { "(set SW (dict [\"a\"] [1]))", "(alter 'SW set \"a key longer than twelve\" 2)",
+          "(dict [\"a\"] [1])", "(dict [\"a\" \"a key longer than twelve\"] (list 1 2))", "(alter 'SW set \"b\" 4)" },
+        { "(set SW (dict ['a 'b] [1 2]))", "(set SW.c 3)",
+          "(dict ['a 'b] [1 2])", "(dict ['a 'b 'c] (list 1 2 3))", "(set SW.d 4)" },
     };
     for (size_t ci = 0; ci < sizeof cs / sizeof *cs; ci++) {
         ray_t* w0 = cow_formatted(cs[ci].before);
