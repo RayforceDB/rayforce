@@ -152,10 +152,48 @@
 (count (select {from: B1543 where: (in s (concat ["a"] [""]))})) -- 750000
 (count (select {from: B1543 where: (not-in s (concat ["a"] [""]))})) -- 250000
 (count (select {from: B1543 where: (in s (f1543 "a"))})) -- 500000
-;; outside a query `in` keeps comparing a symbol with a string as different values
-(in (at T1543 's) (f1543 "a")) -- [false false false false]
-(in (at T1543 's) (concat ["a"] [""])) -- [false false false false]
-(in 'a (f1543 "a")) -- false
+;; outside a query `in` reads the strings as the same symbols: a bare call
+;; answers what the select does, for a vector, an atom, a list set, "" and
+;; an empty set, and not-in alike; a string subject against symbols matches
+;; nothing in both
+(in (at T1543 's) (f1543 "a")) -- [true false false true]
+(in (at T1543 's) (concat ["a"] [""])) -- [true false true true]
+(in 'a (f1543 "a")) -- true
+(set S1543 (as 'SYM ["a" "b" "c" "a" "d" ""]))
+(set R1543 ["a" "b" "c" "a" "d" ""])
+(set U1543 (table [s r] (list S1543 R1543)))
+(set E1543 (take ["a"] 0))
+(in S1543 ["a" "b"]) -- [true true false true false false]
+(in S1543 ["a" "b"]) -- (at (select {x: (in s ["a" "b"]) from: U1543}) 'x)
+(in S1543 "a") -- (at (select {x: (in s "a") from: U1543}) 'x)
+(in S1543 ["a" ""]) -- [true false false true false true]
+(in S1543 ["a" ""]) -- (at (select {x: (in s ["a" ""]) from: U1543}) 'x)
+(in S1543 "") -- (at (select {x: (in s "") from: U1543}) 'x)
+(in S1543 E1543) -- [false false false false false false]
+(in S1543 E1543) -- (at (select {x: (in s E1543) from: U1543}) 'x)
+(in S1543 (list "a" 'b)) -- [true true false true false false]
+(in S1543 (list "a" 'b)) -- (at (select {x: (in s (list "a" 'b)) from: U1543}) 'x)
+(in S1543 ["zz_1543_absent"]) -- [false false false false false false]
+(not-in S1543 ["a" "b"]) -- [false false true false true false]
+(not-in S1543 ["a" "b"]) -- (at (select {x: (not-in s ["a" "b"]) from: U1543}) 'x)
+(not-in S1543 ["a" ""]) -- (at (select {x: (not-in s ["a" ""]) from: U1543}) 'x)
+(in R1543 ['a 'b]) -- [false false false false false false]
+(in R1543 ['a 'b]) -- (at (select {x: (in r ['a 'b]) from: U1543}) 'x)
+(in R1543 'a) -- (at (select {x: (in r 'a) from: U1543}) 'x)
+(in 'a ["a" "b"]) -- true
+(in 'z ["a" "b"]) -- false
+(in 'a "a") -- true
+(in ' ["a" ""]) -- true
+(in ' ["a"]) -- false
+(in "a" ['a 'b]) -- false
+(in "a" 'a) -- false
+((fn [v] (in v ["a" "b"])) S1543) -- (at (select {x: ((fn [v] (in v ["a" "b"])) s) from: U1543}) 'x)
+;; a column past the parallel threshold and one read from disk (its own
+;; symbol file) answer the same bare
+(sum (in (at B1543 's) ["a" ""])) -- 750000
+(at (in (at P 's) ["a" "b"]) [0 1 2 3]) -- [true true false true]
+(sum (in (at P 's) ["a" "b"])) -- 6
+(sum (in (at P 's) "zz_1543_absent")) -- 0
 ;; a string no symbol spells matches no row and is never interned: many
 ;; distinct absent strings leave the symbol table where it was
 (set ABS1493 (as 'STR (map (fn [j] (format "b16_absent_%" j)) (til 500))))

@@ -301,9 +301,11 @@
 ;; empty string, an integer null, a date null and the untyped null are
 ;; different values, as 'a, "a", 1 and a date are — rayforce 1 answered so.
 ;; Every null used to equal every other one, and distinct collapsed them.
-(in [' 'a] "") -- [false false]
+;; A string set against a SYM subject is the exception: `in` reads its
+;; strings as the symbols they spell, "" as the null symbol, as a query does.
+(in [' 'a] "") -- [true false]
 (in [0Nl 1] "") -- [false false]
-(in ['a '] [""]) -- [false false]
+(in ['a '] [""]) -- [false true]
 (in [0Nl 1] [""]) -- [false false]
 (in (list 0Nl ') (list "")) -- [false false]
 (in (list null 1) [0Nl]) -- [false false]
@@ -360,9 +362,13 @@
 (select {from: TLS where: (in l ["a"])}) !- nyi
 
 ;; a numeric column against a string set matches no row, as bare; a SYM
-;; column reads the strings as symbols in a query, as == does (#1493)
+;; column reads the strings as symbols, in a query as == does (#1493), and
+;; bare alike
 (set TY (table [y n] (list ['p 'qq] [1 2])))
-(in ['p 'qq] ["qq"]) -- [false false]
+(in ['p 'qq] ["qq"]) -- [false true]
+;; a list's cells keep comparing a symbol with a string as different values
+;; (a query has no answer for a list column: nyi)
+(in (list ['a 'b] 'c) ["a" "c"]) -- (list [false false] false)
 (count (select {from: TY where: (in y ["qq"])})) -- 1
 (count (select {from: TY where: (not-in y ["qq"])})) -- 1
 (count (select {from: TY where: (in n ["qq"])})) -- 0

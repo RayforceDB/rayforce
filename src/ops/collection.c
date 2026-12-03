@@ -4385,7 +4385,14 @@ static ray_t* in_fn_c(ray_t* val, ray_t* vec) {
              * null-free sent any nullable column to the hashset: one null
              * row cost ~25x.  The set is tested first: it is usually the
              * small side, and a null-free set skips the column scan. */
-            if (!(ray_vec_has_nulls(vec) && ray_vec_has_nulls(val))) {
+            /* The kernel reads a string set against a SYM vector as the
+             * symbols it spells; that is `in`'s reading (ray_in_eval_fn),
+             * while the collection operations built on this function
+             * compare a symbol with a string as different values outside
+             * a query. */
+            bool sym_text = val->type == RAY_SYM && vec->type == RAY_STR &&
+                            !ray_env_query_scope_above(0);
+            if (!sym_text && !(ray_vec_has_nulls(vec) && ray_vec_has_nulls(val))) {
                 ray_t* fast = ray_in_vec_exec(val, vec, false);
                 if (fast) return fast;
             }
@@ -4572,6 +4579,28 @@ static bool in_set_of_strings(ray_t* vec) {
     return vec->type == RAY_STR || vec->type == -RAY_STR || vec->type == RAY_LIST;
 }
 
+/* A string set against a SYM subject reads as the symbols it spells,
+ * "" as the null symbol (#1493, #1543): the kernel answers a string
+ * vector or atom, and a computed list holding strings as the string
+ * vector of its texts.  A SYM atom subject answers one bool.  The same
+ * reading in a query and outside one: a bare `in` / `not-in` answers
+ * what the query does.  NULL for any other pair. */
+static ray_t* membership_sym_text(ray_t* val, ray_t* vec, bool negate) {
+    if (val->type != RAY_SYM && val->type != -RAY_SYM) return NULL;
+    ray_t* sv = vec->type == RAY_LIST ? ray_in_sym_list_as_str(vec) : NULL;
+    if (sv && RAY_IS_ERR(sv)) return sv;
+    ray_t* set = sv ? sv : vec;
+    ray_t* fast = (set->type == RAY_STR || set->type == -RAY_STR)
+                ? ray_in_vec_exec(val, set, negate) : NULL;
+    if (sv) ray_release(sv);
+    if (fast && !RAY_IS_ERR(fast) && ray_is_atom(val)) {
+        bool b = fast->len > 0 && ((uint8_t*)ray_data(fast))[0];
+        ray_release(fast);
+        return make_bool(b);
+    }
+    return fast;
+}
+
 static ray_t* eval_membership(ray_t* val, ray_t* vec, bool negate) {
     bool query = ray_env_query_scope_above(0);
     if (query && (RAY_IS_PARTED(val->type) || val->type == RAY_MAPCOMMON)) {
@@ -4590,24 +4619,8 @@ static ray_t* eval_membership(ray_t* val, ray_t* vec, bool negate) {
         ray_release(flat);
         return r;
     }
-    /* A string set against a SYM subject reads as the symbols it spells,
-     * "" as the null symbol (#1493, #1543): the kernel answers a string
-     * vector or atom, and a computed list holding strings as the string
-     * vector of its texts.  A SYM atom subject answers one bool. */
-    if (query && (val->type == RAY_SYM || val->type == -RAY_SYM)) {
-        ray_t* sv = vec->type == RAY_LIST ? ray_in_sym_list_as_str(vec) : NULL;
-        if (sv && RAY_IS_ERR(sv)) return sv;
-        ray_t* set = sv ? sv : vec;
-        ray_t* fast = (set->type == RAY_STR || set->type == -RAY_STR)
-                    ? ray_in_vec_exec(val, set, negate) : NULL;
-        if (sv) ray_release(sv);
-        if (fast && !RAY_IS_ERR(fast) && ray_is_atom(val)) {
-            bool b = fast->len > 0 && ((uint8_t*)ray_data(fast))[0];
-            ray_release(fast);
-            return make_bool(b);
-        }
-        if (fast) return fast;
-    }
+    ray_t* st = membership_sym_text(val, vec, negate);
+    if (st) return st;
     /* The typed kernel already excludes null rows and parallelizes both
      * membership and negation. LIST probes need the general comparator. */
     if (query && ray_is_vec(val) && (ray_is_vec(vec) || ray_is_atom(vec))) {
@@ -4655,7 +4668,10 @@ static ray_t* eval_membership(ray_t* val, ray_t* vec, bool negate) {
 }
 
 ray_t* ray_in_eval_fn(ray_t* val, ray_t* vec) {
-    if (!ray_env_query_scope_above(0)) return ray_in_fn(val, vec);
+    if (!ray_env_query_scope_above(0)) {
+        ray_t* st = membership_sym_text(val, vec, false);
+        return st ? st : ray_in_fn(val, vec);
+    }
     return eval_membership(val, vec, false);
 }
 
