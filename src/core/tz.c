@@ -335,10 +335,45 @@ done:
 
 void ray_tz_free(ray_tz_t* z) { ray_sys_free(z); }
 
+/* ray_tz_instant within two offsets' reach of either end of the TIMESTAMP
+ * range, where `wall - off` and the window `wall +- m` can leave int64.  The
+ * same search in 128-bit arithmetic: a reading that is not a TIMESTAMP (past
+ * the range, or INT64_MIN, its null) is no candidate, and the answer is
+ * refused only when the reading it picks is one of those.  Off the fast path:
+ * these are the four days at each end of the range. */
+static bool tz_instant_edge(const ray_tz_t* z, int64_t wall, bool later, int64_t m, int32_t* k, int64_t* out) {
+    typedef __int128 w_t;
+    if (wall == INT64_MIN) return false;   /* the null, no wall clock */
+    const w_t lo_w = (w_t)wall - m, hi_w = (w_t)wall + m;
+    int32_t i, lo, hi;
+    *k = lo = ray_tz_find(z, lo_w < INT64_MIN ? INT64_MIN : (int64_t)lo_w);
+    for (hi = lo; hi < z->n && (w_t)z->at[hi] <= hi_w; hi++) {}
+
+    bool found = false;
+    w_t best = 0;
+    for (i = lo; i <= hi; i++) {
+        w_t u = (w_t)wall - z->off[i];
+        if ((i == 0 || (w_t)z->at[i - 1] <= u) && (i == z->n || u < (w_t)z->at[i])) {
+            if (!found || (later ? u > best : u < best)) best = u;
+            found = true;
+        }
+    }
+    for (int32_t c = lo; !found && c < hi; c++) {
+        w_t before = (w_t)wall - z->off[c], after = (w_t)wall - z->off[c + 1];
+        if (before >= (w_t)z->at[c] && after < (w_t)z->at[c]) {
+            best = later == (before > after) ? before : after;
+            found = true;
+        }
+    }
+    if (!found || best <= (w_t)INT64_MIN || best > (w_t)INT64_MAX) return false;
+    *out = (int64_t)best;
+    return true;
+}
+
 bool ray_tz_instant(const ray_tz_t* z, int64_t wall, bool later, int32_t* k, int64_t* out) {
     /* No offset is further than this from UTC, so the instant is within it of `wall`. */
     const int64_t m = (int64_t)TZ_OFF_MAX * 1000000000LL;
-    if (wall < INT64_MIN + 2 * m || wall > INT64_MAX - 2 * m) return false;
+    if (wall < INT64_MIN + 2 * m || wall > INT64_MAX - 2 * m) return tz_instant_edge(z, wall, later, m, k, out);
 
     /* The offsets in force from `wall - m` to `wall + m`.  *k is the first
      * of them for the row before, and is searched for only when this row has

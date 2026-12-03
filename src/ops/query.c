@@ -2572,6 +2572,21 @@ static int64_t dag_quoted_sym(ray_t* u) {
     return quote_call_sym(u);
 }
 
+/* dag_quoted_sym for an argument the compiler would take as a literal name
+ * (a zone, a choice), -1 when the query reads it otherwise: a tick-quoted
+ * symbol that names an earlier projection or a column of the from-table is
+ * that projection or column in a query (compile_expr_dag_node), not the
+ * name, so the call is left to the evaluator, which reads it the same way.
+ * (quote X) is the name itself in both. */
+static int64_t dag_literal_sym(ray_graph_t* g, ray_t* u) {
+    int64_t sym = dag_quoted_sym(u);
+    if (sym < 0 || !(u->type == -RAY_SYM && (u->attrs & ATTR_QUOTED)) || g->cexpr_helper_depth) return sym;
+    if (sel_alias_lookup(g, sym)) return -1;
+    ray_col_meta_t lm;
+    if (g->table && g->table->type == RAY_TABLE && ray_table_col_meta(g->table, sym, &lm)) return -1;
+    return sym;
+}
+
 /* A name the query compiles that holds a lazy value (a local a compiled
  * frame's window bound): read here and compiled as its concrete constant,
  * as the same name holding that value would be (#1868).  The handle itself
@@ -3049,10 +3064,10 @@ static ray_op_t* compile_expr_dag_node(ray_graph_t* g, ray_t* expr) {
         if (tz_utc || (fname_len == 14 && memcmp(fname, ".time.tz.local", 14) == 0) ||
             (fname_len == 15 && memcmp(fname, ".time.tz.offset", 15) == 0)) {
             if (n != (tz_utc ? 4 : 3)) return NULL;
-            int mode = tz_utc ? ray_temporal_tz_choice(dag_quoted_sym(elems[2]))
+            int mode = tz_utc ? ray_temporal_tz_choice(dag_literal_sym(g, elems[2]))
                      : fname_len == 15 ? RTE_TZ_OFFSET : RTE_TZ_LOCAL;
             if (mode < 0) return NULL;
-            int64_t zone_sym = dag_quoted_sym(elems[1]);
+            int64_t zone_sym = dag_literal_sym(g, elems[1]);
             int32_t zone = zone_sym < 0 ? -1 : ray_temporal_tz_index(zone_sym);
             if (zone < 0) return NULL;
             ray_op_t* col = compile_expr_dag(g, elems[n - 1]);

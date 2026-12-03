@@ -117,6 +117,18 @@
 (select {from: T l: (.time.tz.local 'Mars/Olympus_Mons ts)}) !- domain
 (select {from: T l: (.time.tz.local 'America/New_York px)}) !- type
 (select {from: T l: (.time.tz.offset "America/New_York" ts)}) !- type
+;; a tick-quoted name that is a column or an earlier projection is that, in
+;; a query, not a zone or a choice; (quote X) is the name itself
+(set TQ (table [ts UTC earlier] (list [2024.01.01D00:00:00.000000000 2024.07.01D00:00:00.000000000] [1 2] [1 2])))
+(select {from: TQ x: (.time.tz.local 'UTC ts)}) !- type
+(select {from: TQ x: (.time.tz.offset 'UTC ts)}) !- type
+(select {from: TQ x: (.time.tz.utc 'UTC (quote earlier) ts)}) !- type
+(select {from: TQ x: (.time.tz.utc (quote UTC) 'earlier ts)}) !- type
+(at (select {from: TQ x: (.time.tz.local (quote UTC) ts)}) 'x) -- (at TQ 'ts)
+(at (select {from: TQ x: (.time.tz.utc (quote UTC) (quote earlier) ts)}) 'x) -- (at TQ 'ts)
+;; an earlier projection of the same name
+(select {from: T Z: px x: (.time.tz.local 'Z ts)}) !- type
+(select {from: T later: px x: (.time.tz.utc 'America/New_York 'later ts)}) !- type
 
 ;; ── refusals ─────────────────────────────────────────────────────────
 (.time.tz.local 'Mars/Olympus_Mons 2024.07.01D12:00:00.000000000) !- domain
@@ -160,6 +172,15 @@
 (.time.tz.utc 'America/New_York 'earlier [2024.07.01D08:00:00.000000000 2024.11.03D01:30:00.000000000 2024.03.10D02:30:00.000000000]) -- [2024.07.01D12:00:00.000000000 2024.11.03D05:30:00.000000000 2024.03.10D06:30:00.000000000]
 (.time.tz.utc 'America/New_York 'later [2024.07.01D08:00:00.000000000 2024.11.03D01:30:00.000000000 2024.03.10D02:30:00.000000000]) -- [2024.07.01D12:00:00.000000000 2024.11.03D06:30:00.000000000 2024.03.10D07:30:00.000000000]
 (nil? (.time.tz.utc 'America/New_York 'earlier 0Np)) -- true
+;; near either end of the range: refused only when the reading is no TIMESTAMP
+(set E (as 'TIMESTAMP [9223372036854775806 -9223372036854775807]))
+(.time.tz.utc 'UTC 'earlier E) -- E
+(.time.tz.utc 'UTC 'later E) -- E
+(.time.tz.local 'UTC E) -- E
+;; Kolkata is 5:30 east: its reading of the highest clock is a TIMESTAMP,
+;; of the lowest it is below the range
+(nil? (.time.tz.utc 'Asia/Kolkata 'earlier E)) -- [false true]
+(.time.tz.local 'Asia/Kolkata (.time.tz.utc 'Asia/Kolkata 'later (as 'TIMESTAMP 9223372036854775806))) -- (as 'TIMESTAMP 9223372036854775806)
 (nil? (.time.tz.utc 'America/New_York 'later N)) -- [false true false]
 ;; every instant of the long column comes back from its own wall clock,
 ;; under one choice or the other

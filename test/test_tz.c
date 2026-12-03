@@ -27,6 +27,8 @@
 #include "mem/heap.h"
 #include "ops/temporal.h"
 #include "table/sym.h"
+#include "core/pool.h"
+#include "core/runtime.h"
 
 #include <pthread.h>
 #include <stdatomic.h>
@@ -316,11 +318,18 @@ static test_result_t test_tz_instant(void) {
         TEST_ASSERT_FMT(a == c && b == d, "a carried hint changes the answer at wall %lld", (long long)t);
     }
 
-    /* the ends of the range are not instants */
+    /* the null is no wall clock, and a reading past the range is no instant:
+     * INT64_MAX on New York's clock is hours beyond the type */
     int64_t out = 0;
     k = 0;
     TEST_ASSERT_FALSE(ray_tz_instant(z, INT64_MIN, false, &k, &out));
     TEST_ASSERT_FALSE(ray_tz_instant(z, INT64_MAX, true, &k, &out));
+    TEST_ASSERT_FALSE(ray_tz_instant(z, INT64_MAX, false, &k, &out));
+    /* but a wall clock near either end whose reading is a TIMESTAMP answers
+     * it: New York is behind UTC, so its readings are later than its clock */
+    int64_t ny_lo = INT64_MIN + 1;
+    TEST_ASSERT_TRUE(ray_tz_instant(z, ny_lo, false, &k, &out));
+    TEST_ASSERT_EQ_I(out, ny_lo - z->off[0]);
     ray_tz_free(z);
 
     /* a zone with no change has one reading everywhere */
@@ -331,6 +340,45 @@ static test_result_t test_tz_instant(void) {
     TEST_ASSERT_NOT_NULL(z);
     TEST_ASSERT_EQ_I(instant(z, 773107200 + 19800, false), 773107200);
     TEST_ASSERT_EQ_I(instant(z, 773107200 + 19800, true), 773107200);
+
+    /* near the ends of the range: an answer is refused only when it is not
+     * a TIMESTAMP.  The reading is wall - 5:30. */
+    const int64_t ist = 19800LL * 1000000000LL;
+    struct { int64_t wall, want; bool ok; } edge[] = {
+        { INT64_MAX,           INT64_MAX - ist,     true  },
+        { INT64_MAX - 1,       INT64_MAX - 1 - ist, true  },
+        { INT64_MIN + ist + 1, INT64_MIN + 1,       true  },   /* the first instant */
+        { INT64_MIN + ist,     0,                   false },   /* the null */
+        { INT64_MIN + 1,       0,                   false },   /* below the range */
+    };
+    for (size_t e = 0; e < sizeof(edge) / sizeof(edge[0]); e++) {
+        for (int later = 0; later < 2; later++) {
+            int32_t ek = 0;
+            int64_t got = 0;
+            bool ok = ray_tz_instant(z, edge[e].wall, later, &ek, &got);
+            TEST_ASSERT_FMT(ok == edge[e].ok, "edge %zu: answered %d, want %d", e, ok, edge[e].ok);
+            if (ok) TEST_ASSERT_EQ_I(got, edge[e].want);
+        }
+    }
+    ray_tz_free(z);
+
+    /* a zone at UTC answers every TIMESTAMP with itself, the ends too */
+    static const int32_t utc0[] = {0};
+    n = tzif(buf, '2', 0, NULL, NULL, 0, utc0, 1, "UTC0");
+    z = ray_tz_parse(buf, n);
+    TEST_ASSERT_NOT_NULL(z);
+    const int64_t ids[] = { INT64_MAX, INT64_MAX - 1, INT64_MIN + 1, INT64_MIN + 2, 0 };
+    for (size_t e = 0; e < sizeof(ids) / sizeof(ids[0]); e++) {
+        for (int later = 0; later < 2; later++) {
+            int32_t ek = 0;
+            int64_t got = 0;
+            TEST_ASSERT_TRUE(ray_tz_instant(z, ids[e], later, &ek, &got));
+            TEST_ASSERT_EQ_I(got, ids[e]);
+        }
+    }
+    int32_t ek = 0;
+    int64_t got = 0;
+    TEST_ASSERT_FALSE(ray_tz_instant(z, INT64_MIN, false, &ek, &got));
     ray_tz_free(z);
     PASS();
 }
@@ -517,6 +565,77 @@ static test_result_t test_tz_concurrent_first_use(void) {
     PASS();
 }
 
+/* A cancel during the conversion of a column is an error, never a vector
+ * with the rows the cancel skipped: local, offset and utc share the run.
+ * Two ways in: the interrupt raised before the call (a dispatch then skips
+ * every task, and the serial path stops early), and a cancel the pool finds
+ * at its first dispatch (ray_pool_test_cancel_at). */
+static ray_runtime_t* g_tz_rt;
+static void tz_rt_setup(void)    { g_tz_rt = ray_runtime_create(0, NULL); }
+static void tz_rt_teardown(void) { ray_test_hooks_off(); ray_clear_interrupt(); ray_runtime_destroy(g_tz_rt); }
+
+static ray_t* tz_conv(int which, ray_t* zone, ray_t* x) {
+    if (which == 0) return ray_tz_local_fn(zone, x);
+    if (which == 1) return ray_tz_offset_fn(zone, x);
+    int64_t e = ray_sym_intern("earlier", 7);
+    ray_t* choice = ray_sym(e);
+    ray_t* args[3] = { zone, choice, x };
+    ray_t* r = ray_tz_utc_fn(args, 3);
+    ray_release(choice);
+    return r;
+}
+
+static bool tz_is_cancel(ray_t* r) {
+    bool c = r && RAY_IS_ERR(r) && strcmp(ray_err_code(r), "cancel") == 0;
+    if (r && RAY_IS_ERR(r)) ray_error_free(r); else if (r) ray_release(r);
+    return c;
+}
+
+static test_result_t test_tz_cancel(void) {
+    ray_pool_destroy();
+    TEST_ASSERT_EQ_I(ray_pool_init_total(4), RAY_OK);
+    const int64_t len = 262144;
+    ray_t* x = ray_vec_new(RAY_TIMESTAMP, len);
+    TEST_ASSERT_TRUE(x && !RAY_IS_ERR(x));
+    x->len = len;
+    int64_t* p = (int64_t*)ray_data(x);
+    for (int64_t i = 0; i < len; i++) p[i] = 757382400000000000LL + i * 1000000000LL;   /* 2024 */
+    ray_t* zone = ray_sym(ray_sym_intern("America/New_York", 16));
+
+    for (int which = 0; which < 3; which++) {
+        /* warm: the zone loads, and the answer is whole */
+        ray_t* r = tz_conv(which, zone, x);
+        TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r) && r->len == len);
+        ray_release(r);
+
+        ray_request_interrupt();
+        r = tz_conv(which, zone, x);
+        ray_clear_interrupt();
+        TEST_ASSERT_FMT(tz_is_cancel(r), "conversion %d under an interrupt answered no cancel", which);
+
+        ray_pool_test_cancel_at(1, false);
+        r = tz_conv(which, zone, x);
+        ray_pool_test_cancel_at(0, false);
+        ray_clear_interrupt();
+        TEST_ASSERT_FMT(tz_is_cancel(r), "conversion %d with its dispatch cancelled answered no cancel", which);
+
+        /* the pool's own flag alone, as ray_cancel sets it */
+        ray_pool_test_cancel_at(1, true);
+        r = tz_conv(which, zone, x);
+        ray_pool_test_cancel_at(0, false);
+        ray_clear_interrupt();
+        TEST_ASSERT_FMT(tz_is_cancel(r), "conversion %d with the pool cancelled answered no cancel", which);
+
+        /* and after the cancels, whole again */
+        r = tz_conv(which, zone, x);
+        TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r) && r->len == len);
+        ray_release(r);
+    }
+    ray_release(zone);
+    ray_release(x);
+    PASS();
+}
+
 static void tz_sym_setup(void)    { ray_heap_init(); (void)ray_sym_init(); }
 static void tz_sym_teardown(void) { ray_sym_destroy(); ray_heap_destroy(); }
 
@@ -535,5 +654,6 @@ const test_entry_t tz_entries[] = {
     { "tz/data/lookup",          test_tzdata_lookup,           NULL,     NULL },
     { "tz/data/known_offsets",   test_tzdata_known_offsets,    tz_setup, tz_teardown },
     { "tz/concurrent_first_use", test_tz_concurrent_first_use, tz_sym_setup, tz_sym_teardown },
+    { "tz/cancel",               test_tz_cancel,               tz_rt_setup,  tz_rt_teardown },
     { NULL, NULL, NULL, NULL },
 };

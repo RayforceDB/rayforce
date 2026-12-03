@@ -1082,6 +1082,10 @@ static void rte_tz_fn(void* ctx, uint32_t worker_id, int64_t start, int64_t end)
     int32_t k = 0;
     bool nulled = false;
     for (int64_t i = start; i < end; i++) {
+        /* A long range, serial or one task of a dispatch, stops soon after a
+         * cancel; rte_tz_run discards the vector then, so what is left
+         * unwritten is never read. */
+        if (RAY_UNLIKELY(((i - start) & 4095) == 4095 && ray_interrupted())) break;
         int64_t v = 0;
         bool ok = !(c->src_has_nulls && ray_vec_is_null(c->input, i)) &&
                   rte_tz_elem(c->z, c->base[i], c->mode, &k, &v);
@@ -1129,6 +1133,13 @@ static ray_t* rte_tz_run(const ray_tz_t* z, ray_t* x, int mode) {
         ray_pool_dispatch(pool, rte_tz_fn, &c, len);
     else
         rte_tz_fn(&c, 0, 0, len);
+    /* A cancel skips the tasks that had not started (pool.h, the order
+     * contract) and stops a running range early: rows are missing, so the
+     * vector is not an answer. */
+    if (ray_interrupted() || (pool && atomic_load_explicit(&pool->cancelled, memory_order_relaxed))) {
+        ray_release(result);
+        return ray_error("cancel", "interrupted");
+    }
     if (atomic_load_explicit(&c.any_null, memory_order_relaxed))
         result->attrs |= RAY_ATTR_HAS_NULLS;
     return result;
