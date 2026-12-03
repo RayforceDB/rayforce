@@ -21,6 +21,21 @@
 ;; dict row (column order independent)
 (insert 't1 {s: 'q b: 6.5 a: 6}) -- 't1
 (get (select {from: t1 where: (== a 6)}) 'b) -- [6.5]
+;; a row's names are matched through a map: a name that is no column is
+;; refused, columns left out are null; a table row's columns likewise, and a
+;; wide row in reverse order (a row or a table holds each name once)
+(set tr (table [a b c] (list [1 2] [10 20] ['x 'y])))
+(dict [a b c a] (list 5 6 'w 7)) !- domain
+(insert tr {a: 3 q: 1}) !- value
+(get (insert tr {c: 'z a: 3}) 'b) -- [10 20 0N]
+(get (insert tr (table [c b a] (list ['p] [70] [7]))) 'b) -- [10 20 70]
+(table [a a b] (list [1] [2] [3])) !- domain
+(set twn (as 'SYM (map (fn [i] (concat "c" (as 'STR i))) (til 300))))
+(set tw (table twn (map (fn [i] (til 3)) (til 300))))
+(set tw2 (insert tw (dict (reverse twn) (map (fn [i] (+ i (til 1))) (til 300)))))
+(at (at tw2 'c0) 3) -- 299
+(at (at tw2 'c299) 3) -- 0
+
 ;; repeated batch inserts stay identical to one big functional insert
 (set t2 (table [a b s] (list [1 2] (as 'F64 [1.5 2.5]) ['x 'y])))
 (set t2b (insert t2 (table [a b s] (list [3 4 5 6] (as 'F64 [3.5 4.5 5.5 6.5]) ['z 'w 'v 'q]))))

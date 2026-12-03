@@ -4898,26 +4898,30 @@ ray_t* ray_concat_fn(ray_t* a, ray_t* b) {
             return ray_error("type", "concat: a parted table is refused; union-all combines parted tables");
         int64_t ncols_a = ray_table_ncols(a);
         int64_t ncols_b = ray_table_ncols(b);
-        /* Match columns of a in b by name */
+        /* Match columns of a in b by name: the first of b's columns of
+         * each name, through a map of b's names (a scan per column was
+         * quadratic in a wide table). */
+        ray_sympos_t bmap;
+        if (!ray_sympos_init(&bmap, ncols_b)) return ray_error("oom", NULL);
+        for (int64_t j = 0; j < ncols_b; j++) ray_sympos_add(&bmap, ray_table_col_name(b, j), j);
         ray_t* result = ray_table_new((int32_t)ncols_a);
-        if (RAY_IS_ERR(result)) return result;
+        if (RAY_IS_ERR(result)) { ray_sympos_free(&bmap); return result; }
         for (int64_t c = 0; c < ncols_a; c++) {
             int64_t col_name_a = ray_table_col_name(a, c);
             ray_t* acol = ray_table_col_idx(a, c);
-            if (acol && RAY_IS_ERR(acol)) { ray_release(result); return acol; }
+            if (acol && RAY_IS_ERR(acol)) { ray_sympos_free(&bmap); ray_release(result); return acol; }
             /* Find matching column in b by name */
             ray_t* bcol = NULL;
-            for (int64_t j = 0; j < ncols_b; j++) {
-                if (ray_table_col_name(b, j) == col_name_a) {
-                    bcol = ray_table_col_idx(b, j);
-                    if (bcol && RAY_IS_ERR(bcol)) { ray_release(result); return bcol; }
-                    break;
-                }
+            int64_t j = ray_sympos_find(&bmap, col_name_a, NULL);
+            if (j >= 0) {
+                bcol = ray_table_col_idx(b, j);
+                if (bcol && RAY_IS_ERR(bcol)) { ray_sympos_free(&bmap); ray_release(result); return bcol; }
             }
             if (!bcol) {
                 /* Column not present in b — schema mismatch is a "value"
                  * error (the table values have incompatible columns), not
                  * a "domain" error (which semantically means out-of-range). */
+                ray_sympos_free(&bmap);
                 ray_release(result);
                 ray_t* nm = ray_sym_str(col_name_a);
                 return ray_error("value", "concat: the right table has no column %.*s",
@@ -4925,15 +4929,17 @@ ray_t* ray_concat_fn(ray_t* a, ray_t* b) {
             }
             /* Type check: columns must have the same type */
             if (acol->type != bcol->type) {
+                ray_sympos_free(&bmap);
                 ray_release(result);
                 return ray_error("type", "concat: column type mismatch, got %s and %s", ray_type_name(acol->type), ray_type_name(bcol->type));
             }
             ray_t* col = ray_concat_fn(acol, bcol);
-            if (RAY_IS_ERR(col)) { ray_release(result); return col; }
+            if (RAY_IS_ERR(col)) { ray_sympos_free(&bmap); ray_release(result); return col; }
             result = ray_table_add_col(result, col_name_a, col);
             ray_release(col);
-            if (RAY_IS_ERR(result)) return result;
+            if (RAY_IS_ERR(result)) { ray_sympos_free(&bmap); return result; }
         }
+        ray_sympos_free(&bmap);
         return result;
     }
     /* Atom + boxed list -> prepend atom to list */

@@ -736,6 +736,58 @@ ray_t* ray_dict_upsert_sole(ray_t* d, ray_t* key_atom, ray_t* val) {
 }
 
 /* --------------------------------------------------------------------------
+ * ray_sympos — symbol id -> its first position and how many times it came.
+ *
+ * Matching the names of a wide row (a dict row's keys, a table's columns)
+ * against a table's columns scanned one list per name: quadratic in the
+ * width.  One map per call answers each name in constant time, with the
+ * first position a scan finds and the count a scan would make.
+ * -------------------------------------------------------------------------- */
+
+bool ray_sympos_init(ray_sympos_t* m, int64_t n) {
+    m->blk = NULL;
+    m->n = 0;
+    if (n <= RAY_SYMPOS_SCAN) {
+        /* A narrow row: the names in order in the struct, scanned, which
+         * costs less than hashing them. */
+        m->ids = m->inl;
+        m->pos = m->ids + RAY_SYMPOS_SCAN;
+        m->cnt = m->pos + RAY_SYMPOS_SCAN;
+        m->mask = 0;
+        return true;
+    }
+    uint64_t cap = 16;
+    while (cap < (uint64_t)n * 2) cap <<= 1;
+    m->blk = ray_alloc(cap * 3 * sizeof(int64_t));
+    if (!m->blk || RAY_IS_ERR(m->blk)) { ray_error_free(m->blk); m->blk = NULL; return false; }
+    m->ids = (int64_t*)ray_data(m->blk);
+    m->pos = m->ids + cap;
+    m->cnt = m->pos + cap;
+    memset(m->pos, 0xff, cap * sizeof(int64_t));   /* -1: empty */
+    m->mask = cap - 1;
+    return true;
+}
+
+void ray_sympos_free(ray_sympos_t* m) {
+    if (m->blk) ray_free(m->blk);
+    m->blk = NULL;
+}
+
+void ray_sympos_add_hashed(ray_sympos_t* m, int64_t id, int64_t p) {
+    for (uint64_t j = ray_hash_i64(id) & m->mask;; j = (j + 1) & m->mask) {
+        if (m->pos[j] < 0) { m->ids[j] = id; m->pos[j] = p; m->cnt[j] = 1; return; }
+        if (m->ids[j] == id) { m->cnt[j]++; return; }
+    }
+}
+
+int64_t ray_sympos_find_hashed(const ray_sympos_t* m, int64_t id, int64_t* count) {
+    for (uint64_t j = ray_hash_i64(id) & m->mask;; j = (j + 1) & m->mask) {
+        if (m->pos[j] < 0) { if (count) *count = 0; return -1; }
+        if (m->ids[j] == id) { if (count) *count = m->cnt[j]; return m->pos[j]; }
+    }
+}
+
+/* --------------------------------------------------------------------------
  * ray_dict_merge — (concat a b) on two dicts.
  *
  * b's pairs upserted, in b's order, into a copy of a: a key of b found in

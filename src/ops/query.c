@@ -67661,11 +67661,22 @@ ray_t* ray_insert(ray_t** args, int64_t n) {
         tbl_row_list->type = RAY_LIST;
         tbl_row_list->len = ncols;
         ray_t** trl = (ray_t**)ray_data(tbl_row_list);
+        /* The row's column of each name, through a map of its names (the
+         * first of a repeated name, as a lookup by name finds it): a
+         * lookup per column was quadratic in a wide row. */
+        ray_sympos_t rmap;
+        if (!ray_sympos_init(&rmap, ncols)) {
+            tbl_row_list->len = 0;
+            ray_free(tbl_row_list);
+            ray_release(tbl); ray_release(row_orig); return ray_error("oom", NULL);
+        }
+        for (int64_t c = 0; c < ncols; c++) ray_sympos_add(&rmap, ray_table_col_name(row, c), c);
         for (int64_t c = 0; c < ncols; c++) {
             int64_t col_name = ray_table_col_name(tbl, c);
-            ray_t* src_col = ray_table_col(row, col_name);
-            if (!src_col) src_col = ray_table_col_idx(row, c);
+            int64_t rc = ray_sympos_find(&rmap, col_name, NULL);
+            ray_t* src_col = ray_table_col_idx(row, rc >= 0 ? rc : c);
             if (src_col && RAY_IS_ERR(src_col)) {
+                ray_sympos_free(&rmap);
                 for (int64_t k = 0; k < c; k++) ray_release(trl[k]);
                 tbl_row_list->len = 0;
                 ray_free(tbl_row_list);
@@ -67673,6 +67684,7 @@ ray_t* ray_insert(ray_t** args, int64_t n) {
                 return src_col;
             }
             if (!src_col) {
+                ray_sympos_free(&rmap);
                 for (int64_t k = 0; k < c; k++) ray_release(trl[k]);
                 tbl_row_list->len = 0;
                 ray_free(tbl_row_list);
@@ -67682,6 +67694,7 @@ ray_t* ray_insert(ray_t** args, int64_t n) {
             trl[c] = src_col;
             ray_retain(src_col);
         }
+        ray_sympos_free(&rmap);
         row = tbl_row_list;
     }
 
@@ -67705,15 +67718,27 @@ ray_t* ray_insert(ray_t** args, int64_t n) {
         dict_vals->len = ncols;
         ray_t** dv = (ray_t**)ray_data(dict_vals);
 
+        /* Each column takes the value of the first dict key naming it,
+         * found through a map of the keys (dict-key cells translated into
+         * the runtime domain, as column NAME ids are); a scan per column
+         * was quadratic in a wide row. */
+        ray_sympos_t dmap, cmap;
+        if (!ray_sympos_init(&dmap, dict_len)) {
+            dict_vals->len = 0; ray_free(dict_vals);
+            ray_release(tbl); ray_release(row_orig); return ray_error("oom", NULL);
+        }
+        if (!ray_sympos_init(&cmap, ncols)) {
+            ray_sympos_free(&dmap);
+            dict_vals->len = 0; ray_free(dict_vals);
+            ray_release(tbl); ray_release(row_orig); return ray_error("oom", NULL);
+        }
+        for (int64_t d = 0; d < dict_len; d++) ray_sympos_add(&dmap, sym_cell_runtime_id(dkeys, d), d);
+        for (int64_t c = 0; c < ncols; c++) ray_sympos_add(&cmap, ray_table_col_name(tbl, c), c);
         for (int64_t c = 0; c < ncols; c++) {
             int64_t col_name = ray_table_col_name(tbl, c);
             dv[c] = NULL;
-            for (int64_t d = 0; d < dict_len; d++) {
-                /* dict-key cell vs runtime column NAME id: translate the
-                 * cell into the runtime domain before comparing (raw
-                 * compare while the dict keys are runtime-domain). */
-                int64_t dk = sym_cell_runtime_id(dkeys, d);
-                if (dk != col_name) continue;
+            int64_t d = ray_sympos_find(&dmap, col_name, NULL);
+            if (d >= 0) {
                 if (dvals->type == RAY_LIST) {
                     dv[c] = ((ray_t**)ray_data(dvals))[d];
                     if (dv[c]) ray_retain(dv[c]);
@@ -67724,6 +67749,7 @@ ray_t* ray_insert(ray_t** args, int64_t n) {
                         ray_error_free(dv[c]);                      /* boxed here, owned here */
                         dv[c] = NULL;
                         for (int64_t j = 0; j < c; j++) if (dv[j]) ray_release(dv[j]);   /* the cells made, owned here */
+                        ray_sympos_free(&dmap); ray_sympos_free(&cmap);
                         dict_vals->len = 0;
                         ray_free(dict_vals);
                         ray_release(tbl); ray_release(row_orig);
@@ -67731,17 +67757,14 @@ ray_t* ray_insert(ray_t** args, int64_t n) {
                     }
                     if (!alloc && dv[c]) ray_retain(dv[c]);
                 }
-                break;
             }
         }
+        ray_sympos_free(&dmap);
         /* Verify all dict keys exist as table columns */
         for (int64_t d = 0; d < dict_len; d++) {
             int64_t dk = sym_cell_runtime_id(dkeys, d);
-            int found_in_tbl = 0;
-            for (int64_t c = 0; c < ncols; c++) {
-                if (ray_table_col_name(tbl, c) == dk) { found_in_tbl = 1; break; }
-            }
-            if (!found_in_tbl) {
+            if (ray_sympos_find(&cmap, dk, NULL) < 0) {
+                ray_sympos_free(&cmap);
                 for (int64_t c = 0; c < ncols; c++) if (dv[c]) ray_release(dv[c]);
                 dict_vals->len = 0;
                 ray_free(dict_vals);
@@ -67749,6 +67772,7 @@ ray_t* ray_insert(ray_t** args, int64_t n) {
                 return ray_error("value", "insert: the row's key '%.*s' is not a column of the table", (int)(ray_sym_str(dk) ? ray_str_len(ray_sym_str(dk)) : 1), ray_sym_str(dk) ? ray_str_ptr(ray_sym_str(dk)) : "?");
             }
         }
+        ray_sympos_free(&cmap);
         row = dict_vals;
     }
 
@@ -69551,12 +69575,26 @@ ray_t* ray_upsert(ray_t** args, int64_t n) {
          * Duplicate target columns whose names don't appear in `row`
          * are harmless — they get null-filled like any other missing
          * column. */
+        /* Names counted through one map per side: a scan per payload
+         * column was quadratic in a wide payload.  The maps also give each
+         * target column its payload column below. */
+        ray_sympos_t tmap, smap;
+        if (!ray_sympos_init(&tmap, ncols)) {
+            ray_release(tbl); ray_release(key_sym); ray_release(row); return ray_error("oom", NULL);
+        }
+        if (!ray_sympos_init(&smap, src_ncols)) {
+            ray_sympos_free(&tmap);
+            ray_release(tbl); ray_release(key_sym); ray_release(row); return ray_error("oom", NULL);
+        }
+        for (int64_t i = 0; i < ncols;     i++) ray_sympos_add(&tmap, ray_table_col_name(tbl, i), i);
+        for (int64_t i = 0; i < src_ncols; i++) ray_sympos_add(&smap, ray_table_col_name(row, i), i);
         for (int64_t sc = 0; sc < src_ncols; sc++) {
             int64_t scn = ray_table_col_name(row, sc);
             int64_t tbl_matches = 0, src_matches = 0;
-            for (int64_t i = 0; i < ncols;     i++) if (ray_table_col_name(tbl, i) == scn) tbl_matches++;
-            for (int64_t i = 0; i < src_ncols; i++) if (ray_table_col_name(row, i) == scn) src_matches++;
+            ray_sympos_find(&tmap, scn, &tbl_matches);
+            ray_sympos_find(&smap, scn, &src_matches);
             if (tbl_matches != 1 || src_matches != 1) {
+                ray_sympos_free(&tmap); ray_sympos_free(&smap);
                 ray_release(tbl); ray_release(key_sym); ray_release(row);
                 return ray_error("value", "upsert: payload column '%.*s' must appear exactly once in the target and in the payload", (int)(ray_sym_str(scn) ? ray_str_len(ray_sym_str(scn)) : 1), ray_sym_str(scn) ? ray_str_ptr(ray_sym_str(scn)) : "?");
             }
@@ -69571,30 +69609,28 @@ ray_t* ray_upsert(ray_t** args, int64_t n) {
         int64_t n_key = 0;
         if (key_sym->type == -RAY_SYM) {
             key_names = (int64_t*)scratch_alloc(&keynames_hdr, sizeof(int64_t));
-            if (!key_names) { ray_release(tbl); ray_release(key_sym); ray_release(row); return ray_error("oom", NULL); }
+            if (!key_names) { ray_sympos_free(&smap); ray_sympos_free(&tmap); ray_release(tbl); ray_release(key_sym); ray_release(row); return ray_error("oom", NULL); }
             key_names[n_key++] = key_sym->i64;
         } else if (key_sym->type == -RAY_I64) {
             int64_t k = key_sym->i64;
             if (k <= 0 || k > ncols) {
-                ray_release(tbl); ray_release(key_sym); ray_release(row);
+                ray_sympos_free(&smap); ray_sympos_free(&tmap); ray_release(tbl); ray_release(key_sym); ray_release(row);
                 return ray_error("domain", "upsert: key count must be 1..ncols, got %lld", (long long)k);
             }
             key_names = (int64_t*)scratch_alloc(&keynames_hdr, (size_t)k * sizeof(int64_t));
-            if (!key_names) { ray_release(tbl); ray_release(key_sym); ray_release(row); return ray_error("oom", NULL); }
+            if (!key_names) { ray_sympos_free(&smap); ray_sympos_free(&tmap); ray_release(tbl); ray_release(key_sym); ray_release(row); return ray_error("oom", NULL); }
             for (int64_t i = 0; i < k; i++)
                 key_names[n_key++] = ray_table_col_name(tbl, i);
         } else {
             int8_t ks_t = key_sym->type;            /* capture BEFORE free */
-            ray_release(tbl); ray_release(key_sym); ray_release(row);
+            ray_sympos_free(&smap); ray_sympos_free(&tmap); ray_release(tbl); ray_release(key_sym); ray_release(row);
             return ray_error("type", "upsert: key must be a symbol or integer, got %s", ray_type_name(ks_t));
         }
         for (int64_t k = 0; k < n_key; k++) {
-            int found = 0;
-            for (int64_t i = 0; i < src_ncols; i++)
-                if (ray_table_col_name(row, i) == key_names[k]) { found = 1; break; }
+            int found = ray_sympos_find(&smap, key_names[k], NULL) >= 0;
             if (!found) {
                 scratch_free(keynames_hdr);
-                ray_release(tbl); ray_release(key_sym); ray_release(row);
+                ray_sympos_free(&smap); ray_sympos_free(&tmap); ray_release(tbl); ray_release(key_sym); ray_release(row);
                 return ray_error("value", "upsert: the payload has no key column '%.*s'", (int)(ray_sym_str(key_names[k]) ? ray_str_len(ray_sym_str(key_names[k])) : 1), ray_sym_str(key_names[k]) ? ray_str_ptr(ray_sym_str(key_names[k])) : "?");
             }
         }
@@ -69603,33 +69639,34 @@ ray_t* ray_upsert(ray_t** args, int64_t n) {
          * target column (checked above), so each resolves uniquely. */
         ray_t* tkci_hdr = NULL;
         int64_t* tkci = (int64_t*)scratch_alloc(&tkci_hdr, (size_t)n_key * sizeof(int64_t));
-        if (!tkci) { scratch_free(keynames_hdr); ray_release(tbl); ray_release(key_sym); ray_release(row); return ray_error("oom", NULL); }
+        if (!tkci) { scratch_free(keynames_hdr); ray_sympos_free(&smap); ray_sympos_free(&tmap); ray_release(tbl); ray_release(key_sym); ray_release(row); return ray_error("oom", NULL); }
         for (int64_t k = 0; k < n_key; k++) {
-            tkci[k] = -1;
-            for (int64_t c = 0; c < ncols; c++)
-                if (ray_table_col_name(tbl, c) == key_names[k]) { tkci[k] = c; break; }
+            tkci[k] = ray_sympos_find(&tmap, key_names[k], NULL);
             if (tkci[k] < 0) {
                 scratch_free(tkci_hdr); scratch_free(keynames_hdr);
-                ray_release(tbl); ray_release(key_sym); ray_release(row);
+                ray_sympos_free(&smap); ray_sympos_free(&tmap); ray_release(tbl); ray_release(key_sym); ray_release(row);
                 return ray_error("domain", "upsert: key column not found in target table");
             }
         }
         scratch_free(keynames_hdr);
+        ray_sympos_free(&tmap);
 
         /* Gather source columns in target order (now guaranteed 1-to-1). */
         ray_t* srcs_hdr = NULL;
         ray_t** src_cols = (ray_t**)scratch_alloc(&srcs_hdr, (size_t)ncols * sizeof(ray_t*));
-        if (!src_cols) { scratch_free(tkci_hdr); ray_release(tbl); ray_release(key_sym); ray_release(row); return ray_error("oom", NULL); }
+        if (!src_cols) { ray_sympos_free(&smap); scratch_free(tkci_hdr); ray_release(tbl); ray_release(key_sym); ray_release(row); return ray_error("oom", NULL); }
         for (int64_t c = 0; c < ncols; c++) {
-            int64_t cn = ray_table_col_name(tbl, c);
-            src_cols[c] = ray_table_col(row, cn);
+            int64_t sc = ray_sympos_find(&smap, ray_table_col_name(tbl, c), NULL);
+            src_cols[c] = sc >= 0 ? ray_table_col_idx(row, sc) : NULL;
             if (src_cols[c] && RAY_IS_ERR(src_cols[c])) {
                 ray_t* e = src_cols[c];
+                ray_sympos_free(&smap);
                 scratch_free(srcs_hdr); scratch_free(tkci_hdr);
                 ray_release(tbl); ray_release(key_sym); ray_release(row);
                 return e;
             }
         }
+        ray_sympos_free(&smap);
 
         bool fast_handled = false;
         ray_t* fast = upsert_apply(tbl, inplace_sym, tkci, n_key, src_cols, NULL, src_nrows, &fast_handled);
@@ -69701,31 +69738,42 @@ ray_t* ray_upsert(ray_t** args, int64_t n) {
          * column and appear once; columns it leaves out are null-filled,
          * as insert fills them.  Requiring every column refused a dict
          * that a one-row table with the same columns upserts. */
+        /* Names counted through one map per side (dict-key cells taken
+         * into the runtime domain, as column NAME ids are; see insert): a
+         * scan per key was quadratic in a wide row. */
+        ray_sympos_t tmap, dmap;
+        if (!ray_sympos_init(&tmap, ncols)) {
+            ray_release(tbl); ray_release(key_sym); ray_release(row); return ray_error("oom", NULL);
+        }
+        if (!ray_sympos_init(&dmap, n_pairs)) {
+            ray_sympos_free(&tmap);
+            ray_release(tbl); ray_release(key_sym); ray_release(row); return ray_error("oom", NULL);
+        }
+        for (int64_t i = 0; i < ncols; i++) ray_sympos_add(&tmap, ray_table_col_name(tbl, i), i);
+        for (int64_t d = 0; d < n_pairs; d++) ray_sympos_add(&dmap, sym_cell_runtime_id(dkeys, d), d);
         for (int64_t d = 0; d < n_pairs; d++) {
-            /* dict-key cell vs runtime column NAME id (see insert) */
             int64_t dk = sym_cell_runtime_id(dkeys, d);
             int64_t tbl_matches = 0, dict_matches = 0;
-            for (int64_t i = 0; i < ncols; i++)
-                if (ray_table_col_name(tbl, i) == dk) tbl_matches++;
-            for (int64_t e = 0; e < n_pairs; e++)
-                if (sym_cell_runtime_id(dkeys, e) == dk) dict_matches++;
+            ray_sympos_find(&tmap, dk, &tbl_matches);
+            ray_sympos_find(&dmap, dk, &dict_matches);
             if (tbl_matches != 1 || dict_matches != 1) {
+                ray_sympos_free(&tmap); ray_sympos_free(&dmap);
                 ray_release(tbl); ray_release(key_sym); ray_release(row);
                 return ray_error("value", "upsert: dict row key must name one target column, once");
             }
         }
+        ray_sympos_free(&tmap);
 
         dict_row_list = ray_alloc(ncols * sizeof(ray_t*));
-        if (!dict_row_list) { ray_release(tbl); ray_release(key_sym); ray_release(row); return ray_error("oom", NULL); }
+        if (!dict_row_list) { ray_sympos_free(&dmap); ray_release(tbl); ray_release(key_sym); ray_release(row); return ray_error("oom", NULL); }
         dict_row_list->type = RAY_LIST;
         dict_row_list->len = ncols;
         ray_t** drl = (ray_t**)ray_data(dict_row_list);
         for (int64_t c = 0; c < ncols; c++) {
             int64_t col_name = ray_table_col_name(tbl, c);
             drl[c] = NULL;
-            for (int64_t d = 0; d < n_pairs; d++) {
-                int64_t dk = sym_cell_runtime_id(dkeys, d);
-                if (dk != col_name) continue;
+            int64_t d = ray_sympos_find(&dmap, col_name, NULL);
+            if (d >= 0) {
                 if (dvals->type == RAY_LIST) {
                     drl[c] = ((ray_t**)ray_data(dvals))[d];
                     if (drl[c]) ray_retain(drl[c]);
@@ -69736,6 +69784,7 @@ ray_t* ray_upsert(ray_t** args, int64_t n) {
                         ray_error_free(drl[c]);                       /* boxed here, owned here */
                         drl[c] = NULL;
                         for (int64_t j = 0; j < c; j++) if (drl[j]) ray_release(drl[j]);   /* the cells made, owned here */
+                        ray_sympos_free(&dmap);
                         dict_row_list->len = 0;
                         ray_free(dict_row_list);
                         ray_release(tbl); ray_release(key_sym); ray_release(row);
@@ -69743,9 +69792,9 @@ ray_t* ray_upsert(ray_t** args, int64_t n) {
                     }
                     if (!alloc && drl[c]) ray_retain(drl[c]);
                 }
-                break;
             }
         }
+        ray_sympos_free(&dmap);
         ray_release(row);
         row = dict_row_list;
     }
