@@ -108,9 +108,10 @@ size_t ray_nfo_char_len(const char* c, const char* end);
 void ray_nfo_locate(const char* file, size_t file_len, ray_t* source,
                     ray_span_t span, int64_t offset, ray_frame_loc_t* loc);
 
-/* Drop this thread's line-start indexes and the references they hold to
- * their texts.  Called before the thread's heap is handed on or torn
- * down, with the error trace. */
+/* Drop this thread's line-start indexes and its record index of a long
+ * nfo (ray_nfo_get), and the references they hold to their texts.  Called
+ * before the thread's heap is handed on or torn down, with the error
+ * trace. */
 void ray_nfo_line_cache_clear(void);
 
 /* Locate an error trace frame ([span file name source] with an optional

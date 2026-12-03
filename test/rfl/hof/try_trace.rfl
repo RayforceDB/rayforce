@@ -56,3 +56,20 @@
 (at (try (rec 40) (fn [e] (at e 'trace))) 16) -- {more: 26}
 (at (try (rec 14) (fn [e] (at e 'trace))) 15) -- (dict [file line col] (list "repl" 1 10))
 (count ((fn [] (try (rec 100) (fn [e] (at e 'trace)))))) -- 17
+
+;; A failure deep in a long body loaded from a file: its frame is the line
+;; and column of the failing call, with thousands of forms before it in the
+;; body, after it in the body and after the body in the file.  A body far
+;; down the file answers the same way.
+(set lines (fn [k f] (str-join (map (fn [i] (format f i)) (til k)) "\n")))
+(write "rf_try_trace_long.rfl" (str-join (list "(set lb (fn [x] (do" (lines 2000 "  (+ x %)") "  (+ x (* 2 'a))" (lines 2000 "  (- x %)") "  0)))" "(set lt (fn [] (do" (lines 3000 "  (+ % 1)") "  0)))" "(set lc (fn [x] (do" (lines 500 "  (+ x %)") "    (+ x 'c))))" "") "\n")) -- 0
+(load "rf_try_trace_long.rfl")
+(at (try (lb 1) (fn [e] (at e 'trace))) 0) -- (dict [file line col] (list "rf_try_trace_long.rfl" 2002 8))
+(at (try (lc 1) (fn [e] (at e 'trace))) 0) -- (dict [file line col] (list "rf_try_trace_long.rfl" 7507 5))
+(count (try (lb 1) (fn [e] (at e 'trace)))) -- 2
+;; Many failing lambdas in one long text, each on its own line: each frame
+;; names its own line, never a node recorded earlier at the same address.
+(write "rf_try_trace_fns.rfl" (str-join (list "(set fns (list" (lines 300 "  (fn [x] (+ x 'a%))") "  0))" "") "\n")) -- 0
+(load "rf_try_trace_fns.rfl")
+(map (fn [i] (at (at (try ((at fns i) 1) (fn [e] (at e 'trace))) 0) 'line)) (til 300)) -- (+ 2 (til 300))
+(distinct (map (fn [i] (at (at (try ((at fns i) 1) (fn [e] (at e 'trace))) 0) 'col)) (til 300))) -- [11]
