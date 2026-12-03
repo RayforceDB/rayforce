@@ -4306,10 +4306,15 @@ static test_result_t test_walk_cancel(void) {
     TEST_ASSERT_EQ_I(ray_pool_init_total(4), RAY_OK);
     aw_eval_ok("(set V (til 140000))");
     aw_eval_ok("(set W (reverse V))");
-    aw_eval_ok("(set f (fn [x] (+ x 1)))");
+    /* f's leading `x` keeps (map f V) on the per-element walk; fw is the
+     * same body alone, which map runs a chunk of 65,536 elements at a
+     * time, polling before each chunk: at the walk's elements */
+    aw_eval_ok("(set f (fn [x] x (+ x 1)))");
+    aw_eval_ok("(set fw (fn [x] (+ x 1)))");
     aw_eval_ok("(set g (fn [a b] (+ a b)))");
     static const struct { const char* q; uint32_t polls; } ws[] = {
         { "(map f V)", 3 },
+        { "(map fw V)", 3 },
         { "(map g 1 V)", 3 },
         { "(map-left g V 1)", 3 },
         { "(map-right g 1 V)", 3 },

@@ -121,6 +121,15 @@
 (Calls 'prof-sel 24) -- 3
 (.sys.profile.reset)
 
+;; map calls its function once per element while profiling, also a body
+;; of element-wise builtins that map otherwise runs a chunk at a time
+(.sys.profile.enable 1) -- 1
+(count (map prof-inc (til 20))) -- 20
+(.sys.profile.enable 0) -- 0
+(set P (.sys.profile))
+(Calls 'prof-inc 4) -- 20
+(.sys.profile.reset)
+
 ;; A row is a site that ran: the calls still open when the table is read
 ;; (the count around it, the read itself) are not rows yet.
 (.sys.profile.enable 1) -- 1
