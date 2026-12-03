@@ -618,6 +618,176 @@ static bool find_sorted_integer(ray_t* hay, ray_t* nd, int64_t* out, bool* any_n
     }
 }
 
+/* The first i in [0, n) with PRED true, else NULL_I64, into *pos.  A block
+ * of rows is reduced to "any hit?" branch-free, which vectorizes; only the
+ * block holding the hit is walked again to place it. */
+#define FIND_ATOM_SCAN(PRED)                                              \
+    do {                                                                  \
+        for (int64_t b_ = 0; b_ < n; b_ += 256) {                         \
+            int64_t e_ = n - b_ > 256 ? b_ + 256 : n;                     \
+            unsigned acc_ = 0;                                            \
+            for (int64_t i = b_; i < e_; i++) acc_ |= (unsigned)(PRED);   \
+            if (!acc_) continue;                                          \
+            for (int64_t i = b_; i < e_; i++)                             \
+                if (PRED) { *pos = i; return true; }                      \
+        }                                                                 \
+        *pos = NULL_I64;                                                  \
+        return true;                                                      \
+    } while (0)
+
+/* A non-null numeric atom against a numeric vector of another type: the
+ * cells meet it through double, as atom_eq's as_f64 does, and a cell
+ * holding its type's null never does. */
+static bool find_atom_as_f64(int8_t t, const void* d, int64_t n, double k, int64_t* pos) {
+    switch (t) {
+    case RAY_I64: { const int64_t* h = d; FIND_ATOM_SCAN(h[i] != NULL_I64 && (double)h[i] == k); }
+    case RAY_I32: { const int32_t* h = d; FIND_ATOM_SCAN(h[i] != NULL_I32 && (double)h[i] == k); }
+    case RAY_I16: { const int16_t* h = d; FIND_ATOM_SCAN(h[i] != NULL_I16 && (double)h[i] == k); }
+    case RAY_U8:  { const uint8_t* h = d; FIND_ATOM_SCAN((double)h[i] == k); }
+    case RAY_BOOL:{ const uint8_t* h = d; FIND_ATOM_SCAN((double)h[i] == k); }
+    case RAY_F64: { const double*  h = d; FIND_ATOM_SCAN(h[i] == k); }
+    default:      { const float*   h = d; FIND_ATOM_SCAN((double)h[i] == k); }   /* RAY_F32 */
+    }
+}
+
+/* An atom needle against a typed vector, on the cells in place: *pos is the
+ * first row atom_eq calls equal to `val` (the boxed scan's answer), NULL_I64
+ * on a miss.  A null needle meets the vector's null rows when the two null
+ * classes agree, a null row never meets a value.  Same types compare
+ * payloads: floats by == (-0.0 meets 0.0, NaN — the float null — meets
+ * nothing), a symbol by its position in the vector's own domain (nothing is
+ * interned), a string by its bytes.  Two numeric types meet through double;
+ * any other pair never meets.  False for the pairs left to the boxed scan:
+ * a TIMESPAN on either side (atom_eq's duration rules), a guid, a parted or
+ * a list vector. */
+static bool find_atom_typed(ray_t* vec, ray_t* val, int64_t* pos) {
+    int8_t t = vec->type;
+    switch (t) {
+    case RAY_I64: case RAY_I32: case RAY_I16: case RAY_U8: case RAY_BOOL:
+    case RAY_F64: case RAY_F32: case RAY_DATE: case RAY_TIME: case RAY_TIMESTAMP:
+    case RAY_SYM: case RAY_STR:
+        break;
+    default:
+        return false;
+    }
+    if (val->type == -RAY_TIMESPAN) return false;
+    const void* d = ray_data(vec);
+    int64_t n = vec->len;
+    if (RAY_ATOM_IS_NULL(val)) {
+        *pos = NULL_I64;
+        if (!ray_vec_may_have_nulls(vec) || ray_null_class(t) != ray_null_class(val->type))
+            return true;
+        switch (t) {
+        case RAY_I64: case RAY_TIMESTAMP: { const int64_t* h = d; FIND_ATOM_SCAN(h[i] == NULL_I64); }
+        case RAY_I32: case RAY_DATE: case RAY_TIME: { const int32_t* h = d; FIND_ATOM_SCAN(h[i] == NULL_I32); }
+        case RAY_I16: { const int16_t* h = d; FIND_ATOM_SCAN(h[i] == NULL_I16); }
+        case RAY_F64: { const double* h = d; FIND_ATOM_SCAN(h[i] != h[i]); }
+        case RAY_F32: { const float* h = d; FIND_ATOM_SCAN(h[i] != h[i]); }
+        case RAY_SYM:
+            switch (vec->attrs & RAY_SYM_W_MASK) {
+            case RAY_SYM_W8:  { const uint8_t*  h = d; FIND_ATOM_SCAN(h[i] == 0); }
+            case RAY_SYM_W16: { const uint16_t* h = d; FIND_ATOM_SCAN(h[i] == 0); }
+            case RAY_SYM_W32: { const uint32_t* h = d; FIND_ATOM_SCAN(h[i] == 0); }
+            default:          { const int64_t*  h = d; FIND_ATOM_SCAN(h[i] == 0); }
+            }
+        case RAY_STR: { const ray_str_t* h = d; FIND_ATOM_SCAN(h[i].len == 0); }
+        default: return true;   /* BOOL, U8: no null rows */
+        }
+    }
+    if (val->type != -t) {
+        *pos = NULL_I64;
+        bool num = t != RAY_DATE && t != RAY_TIME && t != RAY_TIMESTAMP &&
+                   t != RAY_SYM && t != RAY_STR;
+        return num && is_numeric(val) ? find_atom_as_f64(t, d, n, as_f64(val), pos) : true;
+    }
+    switch (t) {
+    case RAY_I64: case RAY_TIMESTAMP: { const int64_t* h = d; int64_t k = val->i64; FIND_ATOM_SCAN(h[i] == k); }
+    case RAY_I32: case RAY_DATE: case RAY_TIME: { const int32_t* h = d; int32_t k = val->i32; FIND_ATOM_SCAN(h[i] == k); }
+    case RAY_I16: { const int16_t* h = d; int16_t k = val->i16; FIND_ATOM_SCAN(h[i] == k); }
+    case RAY_U8:  { const uint8_t* h = d; uint8_t k = val->u8; FIND_ATOM_SCAN(h[i] == k); }
+    case RAY_BOOL:{ const uint8_t* h = d; uint8_t k = (uint8_t)val->b8; FIND_ATOM_SCAN(h[i] == k); }
+    case RAY_F64: { const double* h = d; double k = val->f64; FIND_ATOM_SCAN(h[i] == k); }
+    case RAY_F32: { const float* h = d; float k = (float)val->f64; FIND_ATOM_SCAN(h[i] == k); }
+    case RAY_SYM: {
+        int64_t k = val->i64;
+        if (ray_sym_vec_domain(vec) != ray_sym_runtime_domain()) {
+            ray_t* str = ray_sym_str(k);
+            k = str ? ray_sym_vec_lookup(vec, ray_str_ptr(str), ray_str_len(str)) : -1;
+        }
+        *pos = NULL_I64;
+        if (k < 0) return true;    /* a symbol the vector's domain does not hold */
+        switch (vec->attrs & RAY_SYM_W_MASK) {
+        case RAY_SYM_W8:  { if (k > UINT8_MAX) return true;  const uint8_t*  h = d; uint8_t  c = (uint8_t)k;  FIND_ATOM_SCAN(h[i] == c); }
+        case RAY_SYM_W16: { if (k > UINT16_MAX) return true; const uint16_t* h = d; uint16_t c = (uint16_t)k; FIND_ATOM_SCAN(h[i] == c); }
+        case RAY_SYM_W32: { const uint32_t* h = d; uint32_t c = (uint32_t)k; FIND_ATOM_SCAN(h[i] == c); }
+        default:          { const int64_t* h = d; FIND_ATOM_SCAN(h[i] == k); }
+        }
+    }
+    default: {   /* RAY_STR */
+        const ray_str_t* h = d;
+        ray_t* owner = (vec->attrs & RAY_ATTR_SLICE) ? vec->slice_parent : vec;
+        const char* pool = owner->str_pool ? (const char*)ray_data(owner->str_pool) : NULL;
+        const char* kp = ray_str_ptr(val);
+        uint32_t kl = (uint32_t)ray_str_len(val);
+        /* A cell's first 8 bytes are its length and its first 4 bytes, inline
+         * or pooled alike: from 4 bytes on, one 8-byte compare per row picks
+         * the candidates, which then compare whole. */
+        uint64_t key, km;
+        unsigned char kb[8] = {0}, mb[8];
+        memcpy(kb, &kl, 4);
+        if (kl >= 4) memcpy(kb + 4, kp, 4);
+        memset(mb, 0xff, 4);
+        memset(mb + 4, kl >= 4 ? 0xff : 0, 4);
+        memcpy(&key, kb, 8);
+        memcpy(&km, mb, 8);
+        for (int64_t b = 0; b < n; b += 256) {
+            int64_t e = n - b > 256 ? b + 256 : n;
+            unsigned acc = 0;
+            for (int64_t i = b; i < e; i++) {
+                uint64_t hd;
+                memcpy(&hd, &h[i], 8);
+                acc |= (unsigned)((hd & km) == key);
+            }
+            if (!acc) continue;
+            for (int64_t i = b; i < e; i++) {
+                if (h[i].len != kl) continue;
+                if (kl <= RAY_STR_INLINE_MAX ? memcmp(h[i].data, kp, kl) == 0
+                                             : memcmp(pool + h[i].pool_off, kp, kl) == 0) {
+                    *pos = i;
+                    return true;
+                }
+            }
+        }
+        *pos = NULL_I64;
+        return true;
+    }
+    }
+}
+#undef FIND_ATOM_SCAN
+
+/* (find vec val) and (in val vec) for an atom `val` over a typed vector
+ * without boxing a row: the attached hash index, then the integer kernels
+ * (find_atom_integer), then the typed scan.  *pos as find_atom_typed; false
+ * leaves the pair to the boxed scan.  `no_index` keeps a pair the index
+ * keys by payload but atom_eq meets by duration away from it; `site` is the
+ * index counter slot of the caller. */
+static bool find_atom_fast(ray_t* vec, ray_t* val, bool no_index, idx_site_t site, int64_t* pos) {
+    bool val_null = RAY_ATOM_IS_NULL(val);
+    if (!val_null && !no_index && ray_is_atom(val) && ray_index_has(vec) &&
+        (!ray_vec_may_have_nulls(vec) || vec->type == RAY_SYM || vec->type == RAY_GUID)) {
+        ray_idx_consults[site]++;
+        int64_t row = ray_index_find_atom(vec, val);
+        if (row >= -1) {   /* -2 means not eligible — fall through */
+            ray_idx_hits[site]++;
+            ray_idx_note_use(vec);
+            *pos = row < 0 ? NULL_I64 : row;
+            return true;
+        }
+    }
+    if (!val_null && find_atom_integer(vec, val, pos)) return true;
+    return find_atom_typed(vec, val, pos);
+}
+
 /* An I64 or TIMESPAN vector `w` probed against a float vector `f`, or
  * probing it.  atom_eq meets an integer and a float through double, so the
  * row 2^53.0 equals both 2^53 and 2^53 + 1, and 2^63.0 both 2^63 - 1 and
@@ -4321,6 +4491,12 @@ static ray_t* in_fn_c(ray_t* val, ray_t* vec) {
                 if (memcmp(cells + i * 16, key, 16) == 0) return make_bool(1);
             return make_bool(0);
         }
+        /* The index, the integer kernels or the typed scan, as find
+         * (find_atom_fast); the index itself declines a TIMESPAN against a
+         * TIME or a TIMESTAMP. */
+        int64_t pos;
+        if (find_atom_fast(vec, val, false, IDX_SITE_IN, &pos))
+            return make_bool(pos != NULL_I64);
         int64_t len = vec->len;
         bool has_nulls = ray_vec_may_have_nulls(vec);
         bool val_null = RAY_ATOM_IS_NULL(val);
@@ -6549,30 +6725,12 @@ ray_t* ray_find_fn(ray_t* vec, ray_t* val) {
 
         /* Hash-index fast path: an integer-family, symbol, string or guid
          * needle against an indexed column of the same family
-         * (ray_index_find_atom owns the type matrix).  Float and cross-family
-         * needles fall through to the scan (the scan owns promotion
-         * semantics; we do not replicate them here).  A guid index keys
-         * every row by its bytes, so the column's nulls do not matter. */
-        if (!val_null && !span_atom_scan && ray_is_atom(val) && ray_index_has(vec) &&
-            (!has_nulls || vec->type == RAY_SYM || vec->type == RAY_GUID)) {
-            ray_idx_consults[IDX_SITE_FIND]++;
-            int64_t row = ray_index_find_atom(vec, val);
-            if (row >= -1) {   /* -2 means not eligible — fall through */
-                ray_idx_hits[IDX_SITE_FIND]++;
-                ray_idx_note_use(vec);
-                if (row < 0)
-                    return ray_typed_null(-RAY_I64);
-                return make_i64(row);
-            }
-        }
-
-        /* Same-type integer atom, null-free haystack: typed lower_bound
-         * when SORTED and over 64 rows, else a typed scan (find_atom_integer). */
-        if (!val_null) {
-            int64_t pos;
-            if (find_atom_integer(vec, val, &pos))
-                return pos == NULL_I64 ? ray_typed_null(-RAY_I64) : make_i64(pos);
-        }
+         * (ray_index_find_atom owns the type matrix).  A guid index keys
+         * every row by its bytes, so the column's nulls do not matter.
+         * Then the integer kernels and the typed scan (find_atom_fast). */
+        int64_t pos;
+        if (find_atom_fast(vec, val, span_atom_scan, IDX_SITE_FIND, &pos))
+            return pos == NULL_I64 ? ray_typed_null(-RAY_I64) : make_i64(pos);
 
         /* A guid in a guid vector: compare the cells' bytes in place, a
          * null guid finding the first zero cell, flagged or not (GUID

@@ -41,3 +41,133 @@
 (find ['apple 'banana 'cherry] 'banana) -- 1
 (find ['a] 'a) -- 0
 (find ['a] 'b) -- 0Nl
+
+;; ========== ONE ATOM OVER A TYPED VECTOR, EVERY CELL TYPE ==========
+;; find and in of one atom answer on the cells in place.  Each answer is
+;; the one the vector's cells give as a list (atom_eq, cell by cell): the
+;; first equal row, a null meeting only a null of its class, two numeric
+;; types meeting through double, -0.0 meeting 0.0, NaN (the float null)
+;; meeting no value, a symbol meeting only a symbol and a string only a
+;; string.  Each vector also runs behind 300 filler rows, so its hits land
+;; past the first block of rows, and as a view.
+(set NDL (list 5 5i 5h (as 'U8 5) true false 0 0i 0x00 5.0 (as 'F32 5.0) -0.0 0.0 1.5 (as 'F32 1.5) 0.1 (as 'F32 0.1) 1e300 9007199254740993 9007199254740992.0 -9223372036854775807 -9223372036854775808.0 -2147483648.0 -32768.0 255 256 0Nf 0Nl 0Ni 0Nh 0Nd 0Nt 0Np ' "" 'a 'b 'zz_find_absent "a" "b" "abcd" "abce" "abcdefghijklmnopq" "abcdefghijklmnopz" 2024.01.01 12:00:00.000 2024.01.01D12:00:00.000000000 (as 'TIMESPAN 5)))
+(set fa (fn [v] (map (fn [x] (find v x)) NDL)))
+(set fl (fn [v] (map (fn [x] (find (as 'LIST v) x)) NDL)))
+(set ia (fn [v] (map (fn [x] (in x v)) NDL)))
+(set il (fn [v] (map (fn [x] (in x (as 'LIST v))) NDL)))
+(set pad (fn [f v] (concat (take f 300) v)))
+(set VI64 [7 0N 5 -9223372036854775807 9007199254740993 5 0 255 256])
+(set VI32 (as 'I32 [7 0N 5 -2147483647 5 0 255 256]))
+(set VI16 (as 'I16 [7 0N 5 -32767 5 0 255 256]))
+(set VU8 (as 'U8 [7 1 5 0 255 5]))
+(set VB8 [false true false true])
+(set VF64 [7.0 0Nf 1.5 -0.0 5.0 0.1 1e300 9007199254740992.0 -2147483648.0 -32768.0 0.0 5.0])
+(set VF32 (as 'F32 [7.0 0Nf 1.5 -0.0 5.0 0.1 0.0]))
+(set VDT [2024.01.02 0Nd 2024.01.01 2000.01.06 2024.01.01])
+(set VTM [12:00:00.001 0Nt 12:00:00.000 00:00:00.005])
+(set VTS [2024.01.01D12:00:00.000000001 0Np 2024.01.01D12:00:00.000000000 2000.01.01D00:00:00.000000005])
+(set VSY (as 'SYM ["b" "" "a" "abcdefghijklmnopq" "a"]))
+(set VST ["b" "" "a" "abce" "abcd" "abcdefghijklmnopz" "abcdefghijklmnopq" "a" "abcd"])
+(fa VI64) -- (fl VI64)
+(ia VI64) -- (il VI64)
+(fa (pad 7 VI64)) -- (fl (pad 7 VI64))
+(fa (drop VI64 2)) -- (fl (drop VI64 2))
+(fa VI32) -- (fl VI32)
+(ia VI32) -- (il VI32)
+(fa (pad 7i VI32)) -- (fl (pad 7i VI32))
+(fa VI16) -- (fl VI16)
+(ia VI16) -- (il VI16)
+(fa VU8) -- (fl VU8)
+(ia VU8) -- (il VU8)
+(fa (pad (as 'U8 7) VU8)) -- (fl (pad (as 'U8 7) VU8))
+(fa VB8) -- (fl VB8)
+(ia VB8) -- (il VB8)
+(fa VF64) -- (fl VF64)
+(ia VF64) -- (il VF64)
+(fa (pad 7.0 VF64)) -- (fl (pad 7.0 VF64))
+(fa (drop VF64 3)) -- (fl (drop VF64 3))
+(fa VF32) -- (fl VF32)
+(ia VF32) -- (il VF32)
+(fa VDT) -- (fl VDT)
+(ia VDT) -- (il VDT)
+(fa (pad 2024.01.02 VDT)) -- (fl (pad 2024.01.02 VDT))
+(fa VTM) -- (fl VTM)
+(ia VTM) -- (il VTM)
+(fa VTS) -- (fl VTS)
+(ia VTS) -- (il VTS)
+(fa VSY) -- (fl VSY)
+(ia VSY) -- (il VSY)
+(fa (pad 'b VSY)) -- (fl (pad 'b VSY))
+(fa (drop VSY 1)) -- (fl (drop VSY 1))
+(fa VST) -- (fl VST)
+(ia VST) -- (il VST)
+(fa (pad ["b"] VST)) -- (fl (pad ["b"] VST))
+(fa (drop VST 2)) -- (fl (drop VST 2))
+;; the answers themselves, for the edge values
+(find VF64 0.0) -- 3
+(find VF64 -0.0) -- 3
+(find VF64 0) -- 3
+(find VF64 0Nf) -- 1
+(find VF64 0Nl) -- 1
+(find VF64 0Nd) -- 0Nl
+(find VF64 9007199254740993) -- 7
+(find VF64 5i) -- 4
+(find (drop VF64 2) 0Nf) -- 0Nl
+(in 0Nf [1.0 2.0]) -- false
+(find VI64 9007199254740992.0) -- 4
+(find VI64 -9223372036854775808.0) -- 3
+(find VI64 0Nl) -- 1
+(find VI64 0Ni) -- 1
+(find VI64 0Nf) -- 1
+(find VI64 0Nd) -- 0Nl
+(find VI32 -2147483648.0) -- 0Nl
+(find VI16 -32768.0) -- 0Nl
+(find VI16 255.0) -- 6
+(find VU8 true) -- 1
+(find VB8 1) -- 1
+(find VB8 0.0) -- 0
+(find VDT 2024.01.01) -- 2
+(find VDT 8766) -- 0Nl
+(find VDT 0Nd) -- 1
+(find VDT 0Nl) -- 0Nl
+(find VTS 2024.01.01D12:00:00.000000000) -- 2
+(find VSY 'a) -- 2
+(find VSY ') -- 1
+(find VSY "a") -- 0Nl
+(find VST "abcd") -- 4
+(find VST "abcdefghijklmnopq") -- 6
+(find VST "") -- 1
+(find VST 'a) -- 0Nl
+(find (pad ["b"] VST) "abcd") -- 304
+(find (pad 7.0 VF64) -0.0) -- 303
+(in 'a VSY) -- true
+(in 'zz_find_absent VSY) -- false
+(in "abcdefghijklmnopz" VST) -- true
+(in "abcdefghijklmnopy" VST) -- false
+(in 1e300 VF64) -- true
+(in 5i VI64) -- true
+(find [8766 5] 2024.01.01) -- 0Nl
+(in 2024.01.01 [8766]) -- false
+(find [43200000 5] 12:00:00.000) -- 0Nl
+(find (as 'DATE [1065353216i]) 1.0) -- 0Nl
+(find (as 'TIME [1065353216i]) (as 'F32 1.0)) -- 0Nl
+;; a hit in the last row, in the last block and in a part block
+(find (concat (take 7 255) [5]) 5) -- 255
+(find (concat (take 7 256) [5]) 5) -- 256
+(find (concat (take 7.0 600) [-0.0]) 0.0) -- 600
+(find (concat (take ["abcd"] 600) ["abce"]) "abce") -- 600
+;; a symbol column wider than 16 bits
+(set VW (concat (as 'SYM (map (fn [i] (concat "find_w32_" (as 'STR i))) (til 70000))) (as 'SYM ["a" ""])))
+(fa VW) -- (fl VW)
+(ia VW) -- (il VW)
+(find VW 'a) -- 70000
+(find VW ') -- 70001
+(find VW 'find_w32_69999) -- 69999
+;; a symbol whose id does not fit the vector's cell width meets no cell,
+;; though its low bits equal one
+(find (sym-name [44 45]) (sym-name 300)) -- 0Nl
+(in (sym-name 300) (sym-name [44 45])) -- false
+(find (sym-name [44 45]) (sym-name 45)) -- 1
+(find (sym-name [300 44]) (sym-name 65580)) -- 0Nl
+(in (sym-name 65580) (sym-name [300 44])) -- false
+(find (sym-name [300 44]) (sym-name 44)) -- 1

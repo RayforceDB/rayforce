@@ -24,6 +24,41 @@
 (count (select {from: P where: (== s "a")})) -- 4
 (count (select {from: P where: (in s (list "a" "b"))})) -- 6
 (count (select {from: P where: (in s ["a" "b"])})) -- 6
+;; one symbol found in a column read from disk: looked up in the column's
+;; own symbol file, never interned; a symbol it does not hold is no row
+(set TD (.db.splayed.get "/tmp/rfl_where_in_sym_strings/1/t/" "/tmp/rfl_where_in_sym_strings/.sym"))
+(find (at TD 's) 'c) -- 2
+(find (at TD 's) 'a) -- 0
+(find (drop (at TD 's) 1) 'a) -- 2
+(find (at TD 's) 'zz_find_absent_1493) -- 0Nl
+(find (at TD 's) ') -- 0Nl
+(find (at TD 's) "a") -- 0Nl
+(in 'b (at TD 's)) -- true
+(in 'zz_find_absent_1493 (at TD 's)) -- false
+(find (at TD 's) (list 'c 'a)) -- [2 0]
+;; a file of 255 symbols ("" and 254 more) is one byte a cell.  Another
+;; table saved later with the same symbol file adds symbols past 255: none
+;; of them meets a cell of the first, though the low byte of its position
+;; equals one, nor does a symbol the file does not hold
+(set W8T (table [s] (list (as 'SYM (concat (map (fn [i] (format "fw8_%" i)) (til 254)) [""])))))
+(.db.splayed.set "/tmp/rfl_where_in_sym_strings/w8/a/" W8T "/tmp/rfl_where_in_sym_strings/w8/.sym")
+(set W8N (as 'SYM (map (fn [i] (format "fw8_new_%" i)) (til 300))))
+(.db.splayed.set "/tmp/rfl_where_in_sym_strings/w8/b/" (table [s] (list W8N)) "/tmp/rfl_where_in_sym_strings/w8/.sym")
+(set W8L (at (.db.splayed.get "/tmp/rfl_where_in_sym_strings/w8/a/" "/tmp/rfl_where_in_sym_strings/w8/.sym") 's))
+(sum (map (fn [x] (in x W8L)) W8N)) -- 0
+(sum (map (fn [x] (if (nil? (find W8L x)) 0 1)) W8N)) -- 0
+(find W8L 'zz_fw8_absent) -- 0Nl
+(in 'zz_fw8_absent W8L) -- false
+(find W8L 'fw8_253) -- 253
+(find W8L ') -- 254
+;; the same past 65535: a file of 300 symbols is two bytes a cell
+(set W16T (table [s] (list (as 'SYM (map (fn [i] (format "fw16_%" i)) (til 300))))))
+(.db.splayed.set "/tmp/rfl_where_in_sym_strings/w16/a/" W16T "/tmp/rfl_where_in_sym_strings/w16/.sym")
+(set W16N (as 'SYM (map (fn [i] (format "fw16_new_%" i)) (til 66000))))
+(.db.splayed.set "/tmp/rfl_where_in_sym_strings/w16/b/" (table [s] (list W16N)) "/tmp/rfl_where_in_sym_strings/w16/.sym")
+(set W16L (at (.db.splayed.get "/tmp/rfl_where_in_sym_strings/w16/a/" "/tmp/rfl_where_in_sym_strings/w16/.sym") 's))
+(sum (map (fn [x] (in x W16L)) (drop W16N 65000))) -- 0
+(find W16L 'fw16_299) -- 299
 ;; A fresh process reading the saved tables has not interned their symbols:
 ;; the strings still read as the symbols the columns hold (plain, hashed and
 ;; compressed splayed, parted), with == and in agreeing
