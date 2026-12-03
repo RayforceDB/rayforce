@@ -763,6 +763,22 @@ static test_result_t test_jp_sym_domains(void) {
     ray_release(t);
     TEST_ASSERT_EQ_I(ray_sym_count(), c0 + 8);
     TEST_ASSERT_EQ_I(ray_sym_find("jsd1", 4), -1);
+    /* full join, FILE left, right-only keys from another symfile: d1 has
+     * no jsd1000..jsd1009, so the key column moves to the runtime domain.
+     * Only the strings its cells name are interned (TWO's 20; SML's are
+     * runtime already), not d1's or d2's vocabulary. */
+    t = jsd_eval_rows("(full-join [k] SML TWO)", &rows);
+    TEST_ASSERT_EQ_I(rows, 10 + 20);
+    xk = ray_table_col(t, ray_sym_intern("k", 1));
+    TEST_ASSERT(xk && ray_sym_vec_domain(xk) == ray_sym_runtime_domain(), "mixed keys go runtime");
+    TEST_ASSERT_EQ_I(ray_read_sym(ray_data(xk), 1, RAY_SYM, xk->attrs), ray_sym_find("jsd7", 4));
+    TEST_ASSERT_EQ_I(ray_read_sym(ray_data(xk), 9, RAY_SYM, xk->attrs), 0);
+    TEST_ASSERT_EQ_I(ray_read_sym(ray_data(xk), 10, RAY_SYM, xk->attrs), ray_sym_find("jsd990", 6));
+    TEST_ASSERT_EQ_I(ray_read_sym(ray_data(xk), 29, RAY_SYM, xk->attrs), ray_sym_find("jsd1009", 7));
+    ray_release(t);
+    TEST_ASSERT_EQ_I(ray_sym_count(), c0 + 8 + 20);
+    TEST_ASSERT_EQ_I(ray_sym_find("jsd1", 4), -1);
+    TEST_ASSERT_EQ_I(ray_sym_find("jsd1499", 7), -1);
 
     /* Releasing a domain drops what was translated against it.  TWO's
      * table was the last holder of d2; a fresh symfile takes its place

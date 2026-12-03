@@ -4,7 +4,7 @@
 ;; ONE symfile (root/.sym) — write, read, query, join (same-domain fast
 ;; path), and reload.  On-disk SYM cells are positions in root/.sym; loads
 ;; attach the shared FILE domain to every SYM column of both tables.
-(.sys.exec "rm -rf /tmp/rfl_shared_dom")
+(.sys.exec "rm -rf /tmp/rfl_shared_dom /tmp/rfl_shared_dom_fj")
 
 ;; ── write: two hist partitions ─────────────────────────────────────────
 ;; No explicit sym argument: the partition-shaped parent (2024.01.0x)
@@ -148,5 +148,41 @@
 (.sys.exec "cp /tmp/rfl_col_dom/c2/.URL.sym /tmp/rfl_col_dom/db/2024.01.01/t/.URL.sym") -- 0
 (.db.parted.get "/tmp/rfl_col_dom/db/" 't) !- nyi
 
+;; ── full join across two symfiles ──────────────────────────────────────
+;; Each table writes its own dir/.sym, so a key on the right only is not in
+;; the left key column's file: that column moves to the runtime domain.
+;; The result is the full join of the in-memory copies: keys on one side
+;; only, the null key, and non-key SYM columns of both sides.
+(set FJA (table [k s v] (list (as 'SYM ["a" "b" "c" "" "e"]) [x y z w x] [1 2 3 4 5])))
+(set FJB (table [k t w] (list (as 'SYM ["b" "c" "d" "" "f" "a"]) [p q r p s q] [10 20 30 40 50 60])))
+(.db.splayed.set "/tmp/rfl_shared_dom_fj/a/" FJA)
+(.db.splayed.set "/tmp/rfl_shared_dom_fj/b/" FJB)
+(set SJA (.db.splayed.get "/tmp/rfl_shared_dom_fj/a/"))
+(set SJB (.db.splayed.get "/tmp/rfl_shared_dom_fj/b/"))
+(full-join [k] SJA SJB) -- (full-join [k] FJA FJB)
+(full-join [k] SJB SJA) -- (full-join [k] FJB FJA)
+(left-join [k] SJA SJB) -- (left-join [k] FJA FJB)
+;; one side in memory, with a key no symfile holds
+(set FJC (table [k u] (list (as 'SYM ["e" "zz_fj_only" ""]) [7 8 9])))
+(full-join [k] SJA FJC) -- (full-join [k] FJA FJC)
+(full-join [k] FJC SJB) -- (full-join [k] FJC FJB)
+;; per-column symfiles and a two-column key
+(.db.splayed.set "/tmp/rfl_shared_dom_fj/ca/" FJA {symfile: 'column})
+(.db.splayed.set "/tmp/rfl_shared_dom_fj/cb/" (table [k s w] (list (at FJB 'k) [x x y y z z] [10 20 30 40 50 60])) {symfile: 'column})
+(set CJA (.db.splayed.get "/tmp/rfl_shared_dom_fj/ca/"))
+(set CJB (.db.splayed.get "/tmp/rfl_shared_dom_fj/cb/"))
+(full-join [k] CJA SJB) -- (full-join [k] FJA FJB)
+(full-join [k s] CJA CJB) -- (full-join [k s] FJA (table [k s w] (list (at FJB 'k) [x x y y z z] [10 20 30 40 50 60])))
+(at (full-join [k] SJA SJB) 'k) -- (as 'SYM ["a" "b" "c" "" "e" "d" "f"])
+;; one shared symfile: the right-only keys are in it, at positions past the
+;; narrow width the left key column was saved with
+(set FWA (table [k v] (list (as 'SYM ["wa" "wb" "wc"]) [1 2 3])))
+(set FWB (table [k w] (list (as 'SYM (concat ["wb"] (map (fn [i] (concat "wz" (as 'STR i))) (til 300)))) (til 301))))
+(.db.splayed.set "/tmp/rfl_shared_dom_fj/wa/" FWA "/tmp/rfl_shared_dom_fj/w.sym")
+(.db.splayed.set "/tmp/rfl_shared_dom_fj/wb/" FWB "/tmp/rfl_shared_dom_fj/w.sym")
+(set SWA (.db.splayed.get "/tmp/rfl_shared_dom_fj/wa/" "/tmp/rfl_shared_dom_fj/w.sym"))
+(set SWB (.db.splayed.get "/tmp/rfl_shared_dom_fj/wb/" "/tmp/rfl_shared_dom_fj/w.sym"))
+(full-join [k] SWA SWB) -- (full-join [k] FWA FWB)
+
 ;; ── cleanup ────────────────────────────────────────────────────────────
-(.sys.exec "rm -rf /tmp/rfl_shared_dom /tmp/rfl_shared_dom_lone /tmp/rfl_shared_dom_empty /tmp/rfl_col_dom") -- 0
+(.sys.exec "rm -rf /tmp/rfl_shared_dom /tmp/rfl_shared_dom_lone /tmp/rfl_shared_dom_empty /tmp/rfl_col_dom /tmp/rfl_shared_dom_fj") -- 0
