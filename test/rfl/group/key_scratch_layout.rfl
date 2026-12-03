@@ -1,0 +1,26 @@
+;; Group-key scratch contains int64 symbol names even when pointers are 32-bit.
+;; One key exercises odd-count symbol alignment; nine also exceeds the old
+;; pointer32 allocation extent. Pointer64 geometry is unchanged; the old
+;; layout needs a pointer32 build to discriminate the defect.
+(set _ks32_i (til 12))
+(set _ks32_g (% _ks32_i 2))
+(set _ks32_t (table [k0 k1 k2 k3 k4 k5 k6 k7 k8 v] (list _ks32_g _ks32_g _ks32_g _ks32_g _ks32_g _ks32_g _ks32_g _ks32_g _ks32_g _ks32_i)))
+
+(set _ks32_one (xasc (select {from: _ks32_t s: (sum v) m: (avg v) by: k0}) 'k0))
+(at _ks32_one 'k0) -- [0 1]
+(at _ks32_one 's) -- [30 36]
+(at _ks32_one 'm) -- [5.0 6.0]
+
+(set _ks32_nine (xasc (select {from: _ks32_t s: (sum v) m: (avg v) by: {k0: k0 k1: k1 k2: k2 k3: k3 k4: k4 k5: k5 k6: k6 k7: k7 k8: k8}}) 'k0))
+(count _ks32_nine) -- 2
+(at _ks32_nine 'k0) -- [0 1]
+(at _ks32_nine 'k1) -- [0 1]
+(at _ks32_nine 'k2) -- [0 1]
+(at _ks32_nine 'k3) -- [0 1]
+(at _ks32_nine 'k4) -- [0 1]
+(at _ks32_nine 'k5) -- [0 1]
+(at _ks32_nine 'k6) -- [0 1]
+(at _ks32_nine 'k7) -- [0 1]
+(at _ks32_nine 'k8) -- [0 1]
+(at _ks32_nine 's) -- [30 36]
+(at _ks32_nine 'm) -- [5.0 6.0]
