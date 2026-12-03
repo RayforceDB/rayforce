@@ -47,6 +47,7 @@
 #include "core/profile.h"
 #include "vec/str.h"
 #include "lang/format.h"
+#include "ops/hash.h"     /* ray_hash_bytes: the column-name table */
 #include <string.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -175,19 +176,6 @@ ray_t* ray_splay_durable_opt_parse(ray_t* opts, bool* durable) {
  * ray_splay_save — save a table to a splayed table directory
  * -------------------------------------------------------------------------- */
 
-/* True when `name` (len bytes) names a column of `tbl` that passes the
- * on-disk name-safety filter. */
-static bool table_has_col_named(ray_t* tbl, const char* name, size_t len) {
-    int64_t nc = ray_table_ncols(tbl);
-    for (int64_t c = 0; c < nc; c++) {
-        ray_t* na = ray_sym_str(ray_table_col_name(tbl, c));
-        if (!na) continue;
-        if (ray_str_len(na) == len && memcmp(ray_str_ptr(na), name, len) == 0)
-            return true;
-    }
-    return false;
-}
-
 static bool splay_col_name_safe(const char* name, size_t name_len) {
     return name_len > 0 && name[0] != '.' &&
            !memchr(name, '/', name_len) &&
@@ -195,25 +183,70 @@ static bool splay_col_name_safe(const char* name, size_t name_len) {
            !memchr(name, '\0', name_len);
 }
 
-static ray_err_t splay_validate_persisted_names(ray_t* tbl) {
+/* A table's column names, each resolved once (one sym-table lock a name),
+ * in an open-addressing table over their texts: a save asks it for every
+ * name and every file, where comparing each pair resolved both names per
+ * pair (quadratic in the columns, a lock per resolve). */
+typedef struct {
+    ray_t*       blk;    /* one block: the texts' pointers, lengths, slots */
+    const char** ptr;
+    size_t*      len;
+    int64_t*     slot;   /* index into ptr/len, -1 empty */
+    uint64_t     mask;
+} splay_names_t;
+
+static void splay_names_free(splay_names_t* s) {
+    if (s->blk) ray_free(s->blk);
+    s->blk = NULL;
+}
+
+static int64_t splay_names_probe(const splay_names_t* s, const char* p, size_t n,
+                                 uint64_t* at) {
+    uint64_t i = ray_hash_bytes(p, n) & s->mask;
+    for (; s->slot[i] >= 0; i = (i + 1) & s->mask) {
+        int64_t k = s->slot[i];
+        if (s->len[k] == n && memcmp(s->ptr[k], p, n) == 0) break;
+    }
+    *at = i;
+    return s->slot[i];
+}
+
+/* Resolve `tbl`'s column names into `s`.  A name with no text is left out,
+ * as the comparisons skipped it.  With `check`, RAY_ERR_DOMAIN for a name
+ * a file cannot carry (splay_col_name_safe) or a repeated name. */
+static ray_err_t splay_names_build(ray_t* tbl, splay_names_t* s, bool check) {
     int64_t nc = ray_table_ncols(tbl);
+    uint64_t cap = 16;
+    while (cap < (uint64_t)nc * 2) cap <<= 1;
+    size_t bytes = (size_t)nc * (sizeof(char*) + sizeof(size_t)) + cap * sizeof(int64_t);
+    s->blk = ray_alloc(bytes ? bytes : 1);
+    if (!s->blk || RAY_IS_ERR(s->blk)) { s->blk = NULL; return RAY_ERR_OOM; }
+    s->ptr = (const char**)ray_data(s->blk);
+    s->len = (size_t*)(s->ptr + nc);
+    s->slot = (int64_t*)(s->len + nc);
+    s->mask = cap - 1;
+    for (uint64_t i = 0; i < cap; i++) s->slot[i] = -1;
     for (int64_t c = 0; c < nc; c++) {
         ray_t* a = ray_sym_str(ray_table_col_name(tbl, c));
         if (!a || RAY_IS_ERR(a)) continue;
-        const char* an = ray_str_ptr(a);
-        size_t alen = ray_str_len(a);
-        if (!splay_col_name_safe(an, alen)) return RAY_ERR_DOMAIN;
-        for (int64_t j = c + 1; j < nc; j++) {
-            ray_t* b = ray_sym_str(ray_table_col_name(tbl, j));
-            if (!b || RAY_IS_ERR(b)) continue;
-            const char* bn = ray_str_ptr(b);
-            size_t blen = ray_str_len(b);
-            if (!splay_col_name_safe(bn, blen)) return RAY_ERR_DOMAIN;
-            if (alen == blen && memcmp(an, bn, alen) == 0)
-                return RAY_ERR_DOMAIN;
+        s->ptr[c] = ray_str_ptr(a);
+        s->len[c] = ray_str_len(a);
+        if (check && !splay_col_name_safe(s->ptr[c], s->len[c])) return RAY_ERR_DOMAIN;
+        uint64_t at;
+        if (splay_names_probe(s, s->ptr[c], s->len[c], &at) >= 0) {
+            if (check) return RAY_ERR_DOMAIN;
+            continue;
         }
+        s->slot[at] = c;
     }
     return RAY_OK;
+}
+
+static ray_err_t splay_validate_persisted_names(ray_t* tbl) {
+    splay_names_t s = {0};
+    ray_err_t err = splay_names_build(tbl, &s, true);
+    splay_names_free(&s);
+    return err;
 }
 
 /* Remove regular files in `dir` that are not part of the just-written
@@ -224,19 +257,25 @@ static ray_err_t splay_validate_persisted_names(ray_t* tbl) {
  * already protects them — and a column legitimately named "sym" is now
  * swept like any other column when it leaves the schema. */
 static void splay_sweep_stale(ray_t* tbl, const char* dir) {
+    splay_names_t s = {0};
+    if (splay_names_build(tbl, &s, false) != RAY_OK) {
+        splay_names_free(&s);   /* out of memory: the stale files stay */
+        return;
+    }
     DIR* d = opendir(dir);
-    if (!d) return;
+    if (!d) { splay_names_free(&s); return; }
     struct dirent* ent;
+    uint64_t at;
     while ((ent = readdir(d)) != NULL) {
         const char* n = ent->d_name;
         if (n[0] == '.') continue; /* ".", "..", ".d", ".sym", ".sym.lk" */
         size_t nlen = strlen(n);
-        if (table_has_col_named(tbl, n, nlen)) continue;
+        if (splay_names_probe(&s, n, nlen, &at) >= 0) continue;
         /* `<col>.link` sidecars (store/col.c) belong to their column: keep
          * them while the column is current; ray_col_save already removes a
          * stale sidecar when the column itself is rewritten without a link. */
         if (nlen > 5 && memcmp(n + nlen - 5, ".link", 5) == 0 &&
-            table_has_col_named(tbl, n, nlen - 5))
+            splay_names_probe(&s, n, nlen - 5, &at) >= 0)
             continue;
         char p[1024];
         int pl = snprintf(p, sizeof(p), "%s/%s", dir, n);
@@ -246,6 +285,7 @@ static void splay_sweep_stale(ray_t* tbl, const char* dir) {
         unlink(p);
     }
     closedir(d);
+    splay_names_free(&s);
 }
 
 /* A published splayed table may contain more than one physical generation.

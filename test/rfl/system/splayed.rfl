@@ -34,6 +34,25 @@
 (cols (.db.splayed.get "/tmp/rfl_splayed_dup/join/")) -- [sym qty px venue]
 (asc (at (.db.splayed.get "/tmp/rfl_splayed_dup/join/") 'qty)) -- [20 100 300]
 (.db.splayed.set "/tmp/rfl_splayed_dup/csv/" (table [a a] (list [1 2] [10 20]))) !- domain
+;; a wide table: one name repeated or unstorable anywhere is refused before
+;; anything is written, and names sharing a prefix or a length stay apart
+(set wn (fn [n] (as 'SYM (map (fn [i] (format "c%" i)) (til n)))))
+(set wt (fn [names] (table names (map (fn [i] [1 2]) (til (count names))))))
+(.db.splayed.set "/tmp/rfl_splayed_dup/wide/" (wt (concat (wn 300) ['c7]))) !- domain
+(.db.splayed.set "/tmp/rfl_splayed_dup/wide/" (wt (concat ['c299] (wn 300)))) !- domain
+(.db.splayed.set "/tmp/rfl_splayed_dup/wide/" (wt (concat (wn 300) (as 'SYM [".hidden"])))) !- domain
+(.db.splayed.set "/tmp/rfl_splayed_dup/wide/" (wt (concat (wn 300) (as 'SYM ["a/b"])))) !- domain
+(.db.splayed.set "/tmp/rfl_splayed_dup/wide/" (wt (concat (as 'SYM ["a\\b"]) (wn 300)))) !- domain
+(.sys.exec "test ! -e /tmp/rfl_splayed_dup/wide") -- 0
+;; the first set into a directory holding other files sweeps them but its
+;; dotfiles; every column of the wide table stays
+(.sys.exec "mkdir -p /tmp/rfl_splayed_dup/wide && cd /tmp/rfl_splayed_dup/wide && touch zzz c3000 zzz.link .keep") -- 0
+(.db.splayed.set "/tmp/rfl_splayed_dup/wide/" (wt (concat (wn 300) (as 'SYM ["c30x" "c3x"]))))
+(.sys.exec "cd /tmp/rfl_splayed_dup/wide && test ! -e zzz && test ! -e c3000 && test ! -e zzz.link && test -e .keep && test -e c30x && test $(ls | wc -l) -eq 302") -- 0
+(key (.db.splayed.get "/tmp/rfl_splayed_dup/wide/")) -- (concat (wn 300) (as 'SYM ["c30x" "c3x"]))
+(.db.splayed.append "/tmp/rfl_splayed_dup/wide/" (wt (concat (wn 300) (as 'SYM ["c30x" "c30x"])))) !- domain
+(.db.splayed.append "/tmp/rfl_splayed_dup/wide/" (wt (concat (wn 300) (as 'SYM ["c30x" ".c3x"])))) !- domain
+(count (.db.splayed.get "/tmp/rfl_splayed_dup/wide/")) -- 2
 
 ;; ────────────── morsel-boundary table (1024 rows) ──────────────
 (set T-1024 (table [n] (list (til 1024))))
