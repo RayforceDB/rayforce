@@ -2193,10 +2193,22 @@ static ray_t* alter_target(ray_t** args, int64_t n,
         if (n < 3) { ray_release(name_sym); return ray_error("arity", "alter concat: expects 3 arguments (var, concat, val), got %lld", (long long)n); }
         ray_t* val = ray_eval(args[2]);
         if (!val || RAY_IS_ERR(val)) { ray_release(name_sym); return val ? val : ray_error("type", "alter concat: value argument evaluated to null"); }
-        ray_t* new_vec = ray_concat_fn(var, val);
+        /* A target held only by its binding (and the wrapper's pin) takes
+         * the append in place; ray_append_sole answers holding the
+         * reference retained here, so the wrapper's pin stays its own. */
+        ray_t* new_vec = NULL;
+        if (ray_env_target_sole(target, var, 1)) {
+            ray_retain(var);
+            new_vec = ray_append_sole(var, val, true);
+            if (!new_vec || RAY_IS_ERR(new_vec)) ray_release(var);
+        }
+        bool in_place = new_vec == var;
+        if (!new_vec) new_vec = ray_concat_fn(var, val);
         ray_release(val);
         if (!new_vec || RAY_IS_ERR(new_vec)) { ray_release(name_sym); return new_vec ? new_vec : ray_error("oom", NULL); }
-        ray_err_t bind_err = ray_env_target_set(target, new_vec);
+        /* A dotted leaf written where it lies needs no rebind (as for set). */
+        ray_err_t bind_err = in_place && target->dotted ? RAY_OK
+                           : ray_env_target_set(target, new_vec);
         ray_release(new_vec);
         if (bind_err != RAY_OK) {
             ray_release(name_sym);

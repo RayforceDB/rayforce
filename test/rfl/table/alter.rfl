@@ -107,3 +107,53 @@ DL -- [0 50 7 7]
 DX.v -- [2 1 9]
 (.idx.has? DX.v) -- false
 
+
+;; ── alter concat into a vector or list its binding alone holds ─────────
+;; The append is written into the bound value (it copied every cell before);
+;; a second holder keeps its value, and each shape answers as concat does.
+(set cv [1 2 3])
+(set ca cv)
+(alter 'cv concat 4) -- 'cv
+cv -- [1 2 3 4]
+ca -- [1 2 3]
+(set cv [1 2])
+(map (fn [i] (alter 'cv concat i)) (til 1000))
+(count cv) -- 1002
+(sum cv) -- 499503
+(set cv [1 2])
+(alter 'cv concat [3 0N])
+(alter 'cv concat 0N)
+cv -- [1 2 3 0N 0N]
+(nil? (at cv 4)) -- true
+(set cf (as 'F64 [1.0]))
+(alter 'cf concat 0Nf)
+(alter 'cf concat (as 'F64 [2.0 0Nf]))
+cf -- [1.0 0Nf 2.0 0Nf]
+(set cy ['a])
+(alter 'cy concat 'b)
+(alter 'cy concat ['c 'd])
+cy -- ['a 'b 'c 'd]
+(set cb [true])
+(alter 'cb concat false)
+cb -- [true false]
+;; a string atom joins every string, it is not appended
+(set cs ["ab" "c"])
+(alter 'cs concat "x")
+cs -- ["abx" "cx"]
+;; a list splices a list, takes an atom as one cell, boxes a vector
+(set cl (list 1 'a))
+(alter 'cl concat (list 2 'b))
+(alter 'cl concat 3)
+(alter 'cl concat [4 5])
+cl -- (list 1 'a 2 'b 3 4 5)
+(set ce (list))
+(alter 'ce concat (list))
+ce -- (list)
+;; a hash index on the vector goes as concat carries it: over new integer
+;; keys, never on floats
+(set ci (.idx.hash (til 3)))
+(alter 'ci concat 3)
+(at (.idx.info ci) 'n_keys) -- 4
+(set ci (.idx.hash (as 'F64 [1.0 2.0])))
+(alter 'ci concat 3.0)
+(nil? (.idx.info ci)) -- true

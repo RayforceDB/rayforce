@@ -1818,6 +1818,73 @@ static test_result_t test_cow_window_join_one_key(void) {
     TEST_ASSERT_FMT(bad == 0, "%d window joins kept bytes or raised other than domain", bad);
     PASS();
 }
+
+/* The formatted value of the expression `src`, owned (a STR atom). */
+static ray_t* cow_formatted(const char* src) {
+    char q[512];
+    snprintf(q, sizeof q, "(format \"%%\" %s)", src);
+    return ray_eval_str(q);
+}
+
+static bool cow_same_str(ray_t* a, ray_t* b) {
+    return a && b && !RAY_IS_ERR(a) && !RAY_IS_ERR(b) &&
+           ray_str_len(a) == ray_str_len(b) &&
+           memcmp(ray_str_ptr(a), ray_str_ptr(b), ray_str_len(a)) == 0;
+}
+
+/* The writes into a value its binding alone holds (insert and alter concat
+ * on a vector or list) go into the bound value, so a failed allocation part
+ * way must leave it as it was, never a part of the write.  Each run answers
+ * or fails `oom`; after every failure the binding reads as before or as
+ * after, and the next write is answered. */
+static test_result_t test_cow_sole_writes_fail(void) {
+    static const struct { const char *bind, *op, *before, *after, *next; } cs[] = {
+        { "(set SW [\"ab\" \"cd\"])", "(insert 'SW \"a string longer than twelve\")",
+          "[\"ab\" \"cd\"]", "[\"ab\" \"cd\" \"a string longer than twelve\"]", "(insert 'SW \"e\")" },
+        { "(set SW (list 1 2 3))", "(alter 'SW concat (list 4 5 6 7 8 9 10 11 12 13))",
+          "(list 1 2 3)", "(list 1 2 3 4 5 6 7 8 9 10 11 12 13)", "(insert 'SW 0)" },
+        { "(set SW [1 2 3 4])", "(insert 'SW (til 40))",
+          "[1 2 3 4]", "(concat [1 2 3 4] (til 40))", "(insert 'SW 0)" },
+    };
+    for (size_t ci = 0; ci < sizeof cs / sizeof *cs; ci++) {
+        ray_t* w0 = cow_formatted(cs[ci].before);
+        ray_t* w1 = cow_formatted(cs[ci].after);
+        TEST_ASSERT(w0 && !RAY_IS_ERR(w0) && w1 && !RAY_IS_ERR(w1), "expected values");
+        int ooms = 0;
+        for (int64_t n = 1; n <= 4000; n++) {
+            ray_t* b = ray_eval_str(cs[ci].bind);
+            TEST_ASSERT(b && !RAY_IS_ERR(b), "setup");
+            ray_release(b);
+            ray_alloc_fail_set_for_test(n, 1);
+            ray_t* r = ray_eval_str(cs[ci].op);
+            bool fired = ray_alloc_fail_armed_for_test() == 0;
+            ray_alloc_fail_set_for_test(0, 0);
+            ray_clear_error_trace();
+            if (r && RAY_IS_ERR(r)) {
+                TEST_ASSERT_FMT(strcmp(ray_err_code(r), "oom") == 0, "%s, allocation %lld fails: %s, not oom", cs[ci].op, (long long)n, ray_err_code(r));
+                ray_error_free(r);
+                ooms++;
+                ray_heap_gc();
+                ray_t* f = cow_formatted("SW");
+                TEST_ASSERT_FMT(cow_same_str(f, w0) || cow_same_str(f, w1),
+                                "%s, allocation %lld fails: the value is neither as it was nor whole: %.*s",
+                                cs[ci].op, (long long)n, f && !RAY_IS_ERR(f) ? (int)ray_str_len(f) : 0,
+                                f && !RAY_IS_ERR(f) ? ray_str_ptr(f) : "");
+                ray_release(f);
+                ray_t* nx = ray_eval_str(cs[ci].next);
+                TEST_ASSERT_FMT(nx && !RAY_IS_ERR(nx), "%s, allocation %lld fails: the next write is not answered", cs[ci].op, (long long)n);
+                ray_release(nx);
+            } else if (r) ray_release(r);
+            if (!fired) break;
+        }
+        ray_release(w0);
+        ray_release(w1);
+        TEST_ASSERT_FMT(ooms > 0, "%s: no failure reached", cs[ci].op);
+    }
+    ray_t* z = ray_eval_str("(set SW 0)");
+    if (z && !RAY_IS_ERR(z)) ray_release(z);
+    PASS();
+}
 #endif
 
 const test_entry_t cow_entries[] = {
@@ -1850,6 +1917,7 @@ const test_entry_t cow_entries[] = {
     { "cow/take_forms_fail", test_cow_take_forms_fail, cow_setup, cow_teardown },
     { "cow/insert_inplace_fail", test_cow_insert_inplace_fail, cow_rt_setup, cow_rt_teardown },
     { "cow/window_join_one_key", test_cow_window_join_one_key, cow_rt_setup, cow_rt_teardown },
+    { "cow/sole_writes_fail", test_cow_sole_writes_fail, cow_rt_setup, cow_rt_teardown },
 #endif
     { NULL, NULL, NULL, NULL },
 };

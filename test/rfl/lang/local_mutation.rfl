@@ -230,3 +230,11 @@ capv -- [50 60]
 ((fn [] (let hh neg) (let x 5) x.hh)) -- -5
 ;; ... a head holding the generic null has no members
 ((fn [] (let d null) d.v)) !- name
+
+;; A local vector held only by its frame takes insert and alter concat in
+;; place; an alias or a capture made before keeps the old value.
+((fn [] (let v (til 3)) (let alias v) (insert 'v 9) (list v alias))) -- (list [0 1 2 9] [0 1 2])
+((fn [] (let v (til 3)) (let saved (fn [] v)) (insert 'v 9) (list v (saved)))) -- (list [0 1 2 9] [0 1 2])
+((fn [] (let v (til 3)) (let saved (fn [] v)) (alter 'v concat 9) (list v (saved)))) -- (list [0 1 2 9] [0 1 2])
+((fn [] (let v (til 1)) (insert 'v 1) (insert 'v 2) (alter 'v concat [3 4]) v)) -- [0 1 2 3 4]
+((fn [] (let s (dict [v] (list (til 3)))) (let alias s) (insert 's.v 9) (insert 's.v 10) (list s.v alias.v))) -- (list [0 1 2 9 10] [0 1 2])
