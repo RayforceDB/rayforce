@@ -56,6 +56,10 @@ int64_t ray_dict_find_idx(ray_t* d, ray_t* key_atom);
  * NULL on success; an owned error otherwise, d holding the pairs it held. */
 ray_t* ray_dict_upsert_sole(ray_t* d, ray_t* key_atom, ray_t* val);
 
+/* (concat a b) on two dicts: b's pairs upserted into a copy of a, in b's
+ * order.  Borrows both; owned result. */
+ray_t* ray_dict_merge(ray_t* a, ray_t* b);
+
 /* Find sym key index without atom boxing.  Returns -1 if d is not a
  * RAY_DICT, keys is not RAY_SYM, or sym_id is missing. */
 int64_t ray_dict_find_sym(ray_t* d, int64_t sym_id);
