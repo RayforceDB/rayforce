@@ -1576,39 +1576,64 @@ ray_t* ray_xgroup_fn(ray_t* tbl, ray_t* keys_arg) {
 
     ray_free_raw(ht);
 
+    /* Row ids by group in one counting pass: `counts` becomes each group's
+     * start in `order`, the rows are scattered in table order, and each
+     * group's ids are then one contiguous run.  Scanning every row once per
+     * group made this rows × groups. */
+    int64_t* order = NULL;
+    if (nrows > 0) {
+        order = (int64_t*)ray_alloc_raw((size_t)nrows * sizeof(int64_t));
+        if (!order) {
+            ray_release(keys);
+            ray_free_raw(gids);
+            ray_free_raw(counts);
+            ray_free_raw(key_cols);
+            ray_free_raw(key_syms);
+            return ray_error("oom", NULL);
+        }
+        int64_t run = 0;
+        for (int64_t i = 0; i < ngroups; i++) {
+            int64_t c = counts[i];
+            counts[i] = run;
+            run += c;
+        }
+        for (int64_t r = 0; r < nrows; r++)
+            order[counts[gids[r]]++] = r;
+    }
+    ray_free_raw(gids);
+    gids = NULL;
+
     ray_t* vals = ray_list_new(ngroups);
     if (!vals || RAY_IS_ERR(vals)) {
         ray_release(keys);
-        ray_free_raw(gids);
+        ray_free_raw(order);
         ray_free_raw(counts);
         ray_free_raw(key_cols);
         ray_free_raw(key_syms);
         return vals ? vals : ray_error("oom", NULL);
     }
     for (int64_t i = 0; i < ngroups; i++) {
-        ray_t* ridx = ray_vec_new(RAY_I64, counts[i]);
+        int64_t start = i > 0 ? counts[i - 1] : 0;
+        int64_t len = counts[i] - start;
+        ray_t* ridx = ray_vec_new(RAY_I64, len);
         if (!ridx || RAY_IS_ERR(ridx)) {
             ray_release(keys);
             ray_release(vals);
-            ray_free_raw(gids);
+            ray_free_raw(order);
             ray_free_raw(counts);
             ray_free_raw(key_cols);
             ray_free_raw(key_syms);
             return ridx ? ridx : ray_error("oom", NULL);
         }
-        int64_t* rid = (int64_t*)ray_data(ridx);
-        int64_t pos = 0;
-        for (int64_t r = 0; r < nrows; r++) {
-            if (gids[r] == i) rid[pos++] = r;
-        }
-        ridx->len = counts[i];
+        memcpy(ray_data(ridx), order + start, (size_t)len * sizeof(int64_t));
+        ridx->len = len;
 
         ray_t* slice = ray_at_fn(tbl, ridx);
         ray_release(ridx);
         if (!slice || RAY_IS_ERR(slice)) {
             ray_release(keys);
             ray_release(vals);
-            ray_free_raw(gids);
+            ray_free_raw(order);
             ray_free_raw(counts);
             ray_free_raw(key_cols);
             ray_free_raw(key_syms);
@@ -1619,7 +1644,7 @@ ray_t* ray_xgroup_fn(ray_t* tbl, ray_t* keys_arg) {
         if (!nvals_obj || RAY_IS_ERR(nvals_obj)) {
             ray_release(keys);
             ray_release(vals);
-            ray_free_raw(gids);
+            ray_free_raw(order);
             ray_free_raw(counts);
             ray_free_raw(key_cols);
             ray_free_raw(key_syms);
@@ -1628,7 +1653,7 @@ ray_t* ray_xgroup_fn(ray_t* tbl, ray_t* keys_arg) {
         vals = nvals_obj;
     }
 
-    ray_free_raw(gids);
+    ray_free_raw(order);
     ray_free_raw(counts);
     ray_free_raw(key_cols);
     ray_free_raw(key_syms);
