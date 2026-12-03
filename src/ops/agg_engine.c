@@ -13211,10 +13211,19 @@ static ray_t* exec_group_v2_run_inner(ray_graph_t* g, ray_op_t* op, ray_t* tbl,
      * strategies return. */
     uint32_t nk = ext->n_keys;
     size_t nkc = nk ? nk : 1;
+    /* Symbol IDs remain int64_t on pointer32 targets. Align and size their
+     * scratch slice independently of the four pointer arrays. */
+    const size_t sym_align = _Alignof(int64_t);
+    const size_t tail_per_key = sizeof(int64_t) + 3 * sizeof(void*) + 3;
+    const size_t bytes_per_key = sizeof(void*) + tail_per_key;
+    if (nkc > (SIZE_MAX - (sym_align - 1)) / bytes_per_key)
+        return ray_error("oom", NULL);
+    const size_t sym_offset = (nkc * sizeof(ray_t*) + sym_align - 1) & ~(sym_align - 1);
+    const size_t scratch_bytes = sym_offset + nkc * tail_per_key;
     ray_t* kc_hdr;
-    ray_t** key_cols = (ray_t**)scratch_calloc(&kc_hdr, nkc * (5 * sizeof(void*) + 3));
+    ray_t** key_cols = (ray_t**)scratch_calloc(&kc_hdr, scratch_bytes);
     if (!key_cols) return ray_error("oom", NULL);
-    int64_t* key_syms = (int64_t*)(key_cols + nkc);
+    int64_t* key_syms = (int64_t*)((char*)key_cols + sym_offset);
     ray_t** standins = (ray_t**)(key_syms + nkc);
     agg_keyset_t ks;
     ks.srcs  = (ray_col_src_t**)(standins + nkc);
