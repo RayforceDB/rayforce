@@ -243,6 +243,11 @@ int64_t ray_dict_find_idx(ray_t* d, ray_t* key_atom) {
             if (ray_vec_is_null(keys, i)) return i;
         return -1;
     }
+    /* A symbol's null is id 0 and a string's the empty one, which a
+     * non-null key never equals: the plain loop finds the same position
+     * without testing each cell for null (symbol and string keys always
+     * count as possibly holding nulls). */
+    if (kt == RAY_SYM || kt == RAY_STR) keys_have_nulls = false;
 
     void* base = ray_data(keys);
 #define DICT_FIND_LOOP(EQ_EXPR) do {                              \

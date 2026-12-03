@@ -204,6 +204,21 @@
 ;; Missing non-null key — keys_have_nulls path skips null slot (line 199),
 ;; never matches, returns 0Nl.
 (at Dn 99) -- 0Nl
+;; Symbol and string keys are found by the plain scan: a null probe (the
+;; empty symbol, the empty string) returns before the scan, and a non-null
+;; probe never equals a length-0 cell.
+(dict [A ' B] [1 2 3]) !- domain
+(set Dsy (dict [A D B] [1 2 3]))
+(at Dsy 'B) -- 3
+(at Dsy ') -- 0Nl
+(at Dsy 'C) -- 0Nl
+(set Dst (dict ["a" "d" "bb"] [1 2 3]))
+(at Dst "bb") -- 3
+(at Dst "") -- 0Nl
+(at Dst "c") -- 0Nl
+(set Dsl (dict (drop [Z A D B] 1) [1 2 3]))
+(at Dsl 'B) -- 3
+(at Dsl ') -- 0Nl
 
 ;; ========== CONCAT ON DICTS (exercises ray_dict_upsert append + replace) ==========
 ;; Existing-key replace path (line 461-477 of ray_dict_upsert): keys
