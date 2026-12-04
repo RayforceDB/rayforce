@@ -1647,9 +1647,8 @@ static ray_t* atomic_collapse_wide(ray_t* list) {
  * (ray_atom_is_null_fn), whatever the vector's HAS_NULLS flag says; a null
  * written to the result sets that flag, as store_typed_elem did.  min/max
  * order null lowest (ray_lte_fn / ray_gte_fn): min of a null and a value
- * is the null, max is the value.  DATE cells compare as their saturating
- * nanosecond conversion does (temporal_as_ns): days beyond the TIMESTAMP
- * range all order alike. */
+ * is the null, max is the value.  DATE cells compare their days, as the
+ * atom comparison of two dates does (#1998). */
 static inline bool fastmap_int_type(int8_t t) {
     return t == RAY_I64 || t == RAY_I32 || t == RAY_I16 ||
            t == RAY_DATE || t == RAY_TIME || t == RAY_TIMESTAMP;
@@ -1676,15 +1675,6 @@ static inline void fastmap_write_i64(void* d, int8_t t, int64_t i, int64_t v, bo
     case RAY_I32: case RAY_DATE: case RAY_TIME: ((int32_t*)d)[i] = null ? NULL_I32 : (int32_t)v; break;
     default: ((int16_t*)d)[i] = null ? NULL_I16 : (int16_t)v; break;
     }
-}
-
-/* DATE days as temporal_as_ns orders them: saturated past +-106751 days */
-#define FASTMAP_DATE_SAT 106751
-/* Past +-106751 days temporal_as_ns saturates: all such days compare equal,
- * and strictly beyond every day inside the range — one step out, not on it. */
-static inline int64_t fastmap_date_key(int64_t days) {
-    return days > FASTMAP_DATE_SAT ? FASTMAP_DATE_SAT + 1
-         : days < -FASTMAP_DATE_SAT ? -FASTMAP_DATE_SAT - 1 : days;
 }
 
 static ray_t* fastmap_fill(ray_t* r, ray_t* v) {
@@ -1789,7 +1779,6 @@ static ray_t* fastmap_minmax(bool is_min, ray_t* a, ray_t* b) {
             ot = ray_num_type(sa.type, sb.type);   /* 0 for a temporal against another type */
             if (!ot) return NULL;
         }
-        bool date = ot == RAY_DATE;
         ray_t* out = ray_vec_new(ot, n);
         if (!out || RAY_IS_ERR(out)) return out ? out : ray_error("oom", NULL);
         out->len = n;
@@ -1798,9 +1787,9 @@ static ray_t* fastmap_minmax(bool is_min, ray_t* a, ray_t* b) {
             bool na, nb;
             int64_t x = fastmap_side_i64(&sa, i, &na);
             int64_t y = fastmap_side_i64(&sb, i, &nb);
-            /* null orders lowest; a saturated date orders like its bound */
-            int64_t key_x = na ? INT64_MIN : date ? fastmap_date_key(x) : x;
-            int64_t key_y = nb ? INT64_MIN : date ? fastmap_date_key(y) : y;
+            /* null orders lowest */
+            int64_t key_x = na ? INT64_MIN : x;
+            int64_t key_y = nb ? INT64_MIN : y;
             bool pick_a = is_min ? key_x <= key_y : key_x >= key_y;
             bool nv = pick_a ? na : nb;
             fastmap_write_i64(dst, ot, i, pick_a ? x : y, nv);

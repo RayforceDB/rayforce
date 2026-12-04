@@ -99,11 +99,11 @@
 (min (as 'DATE [8770 0N 8766]) (as 'DATE 8768)) -- (as 'DATE [8768 0N 8766])
 (max (as 'TIME [3723000 0N 10]) (as 'TIME 500)) -- (as 'TIME [3723000 500 500])
 (min (as 'TIMESTAMP [2024.01.02D09:30:00.000000000 0Np]) 2024.01.01D00:00:00.000000000) -- (enlist 2024.01.01D00:00:00.000000000 0Np)
-;; dates past the TIMESTAMP range order as their saturating atoms do
-;; (temporal_as_ns): every such date orders alike, so the left operand wins
+;; dates past the TIMESTAMP range order by their days, as atoms do (#1998)
 (min (as 'DATE [200000 300000]) (as 'DATE 300000)) -- (min (list (as 'DATE 200000) (as 'DATE 300000)) (as 'DATE 300000))
 (min (as 'DATE 300000) (as 'DATE [200000 300000])) -- (min (as 'DATE 300000) (list (as 'DATE 200000) (as 'DATE 300000)))
-(min (as 'DATE 300000) (as 'DATE [200000 300000])) -- (as 'DATE [300000 300000])
+(min (as 'DATE 300000) (as 'DATE [200000 300000])) -- (as 'DATE [200000 300000])
+(max (as 'DATE -300000) (as 'DATE [-200000 -300000])) -- (as 'DATE [-200000 -300000])
 ;; the last day inside the range stays below the first one past it
 (min (as 'DATE [106752 106752]) (as 'DATE 106751)) -- (min (list (as 'DATE 106752) (as 'DATE 106752)) (as 'DATE 106751))
 (min (as 'DATE [106752 106752]) (as 'DATE 106751)) -- (as 'DATE [106751 106751])

@@ -257,7 +257,9 @@ The operand types must be comparable; any other pair is a `type` error:
 
 - numbers (`BOOL`, `U8`, `I16`, `I32`, `I64`, `F32`, `F64`) with each other
   and with `TIMESPAN`;
-- `DATE`, `TIME` and `TIMESTAMP` with each other, on one nanosecond scale;
+- `DATE`, `TIME` and `TIMESTAMP` with each other: two of one type by their
+  stored values (every two dates have an exact order, also past the
+  timestamp range), two of different types on one nanosecond scale;
   `TIME` and `TIMESTAMP` also with `TIMESPAN`;
 - `GUID`, `SYM` and `STR` each with its own type.
 
