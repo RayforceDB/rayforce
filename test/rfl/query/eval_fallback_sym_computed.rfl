@@ -7,25 +7,25 @@
 ;; quoted symbols, or a quoted column name `'name` — came back as a LIST of
 ;; boxed sym atoms.  SYM atoms now collapse like the other scalars.
 
-(set t (table [name ts i] (list [Alice Bob Carol] [2001.01.01D01:01:01.000000000 2002.02.02D02:02:02.000000000 2003.03.03D03:03:03.000000000] [1 2 3])))
+(set t (table [name ts i m] (list [Alice Bob Carol] [2001.01.01D01:01:01.000000000 2002.02.02D02:02:02.000000000 2003.03.03D03:03:03.000000000] [1 2 3] [01:00:00.000 02:00:00.000 03:00:00.000])))
 
 ;; ─── control: the DAG path ──────────────────────────────────────────────────
 (type (at (select {from: t n: (if (> i 1) 'hi 'lo) x: (+ i 1)}) 'n)) -- 'SYM
 (type (at (select {from: t n: 'name x: (+ i 1)}) 'n)) -- 'SYM
 
-;; ─── the fallback (a point difference beside it) ───────────────────────────
-(type (at (select {from: t n: (if (> i 1) 'hi 'lo) x: (- ts ts)}) 'n)) -- 'SYM
-(at (select {from: t n: (if (> i 1) 'hi 'lo) x: (- ts ts)}) 'n) -- [lo hi hi]
-(type (at (select {from: t n: 'name x: (- ts ts)}) 'n)) -- 'SYM
-(at (select {from: t n: 'name x: (- ts ts)}) 'n) -- [Alice Bob Carol]
+;; ─── the fallback (a time-of-day difference beside it, which the DAG declines) 
+(type (at (select {from: t n: (if (> i 1) 'hi 'lo) x: (- m m)}) 'n)) -- 'SYM
+(at (select {from: t n: (if (> i 1) 'hi 'lo) x: (- m m)}) 'n) -- [lo hi hi]
+(type (at (select {from: t n: 'name x: (- m m)}) 'n)) -- 'SYM
+(at (select {from: t n: 'name x: (- m m)}) 'n) -- [Alice Bob Carol]
 
 ;; a mixed-type projection still demotes to LIST rather than mis-typing
-(type (at (select {from: t n: (if (> i 1) 'hi 0) x: (- ts ts)}) 'n)) -- 'LIST
+(type (at (select {from: t n: (if (> i 1) 'hi 0) x: (- m m)}) 'n)) -- 'LIST
 
 ;; ─── per-group fallback: a sym-valued non-aggregate output ──────────────────
-(set g (table [k name ts] (list [a a b] [Alice Bob Carol] [2001.01.01D01:01:01.000000000 2002.02.02D02:02:02.000000000 2003.03.03D03:03:03.000000000])))
-(type (at (select {from: g by: k n: (first name) x: (first (- ts ts))}) 'n)) -- 'SYM
-(at (select {from: g by: k n: (first name) x: (first (- ts ts))}) 'n) -- [Alice Carol]
+(set g (table [k name ts m] (list [a a b] [Alice Bob Carol] [2001.01.01D01:01:01.000000000 2002.02.02D02:02:02.000000000 2003.03.03D03:03:03.000000000] [01:00:00.000 02:00:00.000 03:00:00.000])))
+(type (at (select {from: g by: k n: (first name) x: (first (- m m))}) 'n)) -- 'SYM
+(at (select {from: g by: k n: (first name) x: (first (- m m))}) 'n) -- [Alice Carol]
 
 ;; ─── a plain grouped select whose output is a sym cell ──────────────────────
 ;; `(at name 0)` is no aggregate, so it takes the per-group collector too; it

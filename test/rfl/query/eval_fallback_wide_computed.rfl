@@ -4,31 +4,31 @@
 ;;
 ;; The fallback's per-row cell collector collapsed scalars into a typed vector
 ;; except STR and GUID, so `(if (> i 2) str "zz")` alone was STR but became a
-;; LIST of boxed atoms as soon as a projection the DAG declines (temporal
-;; + - *) sat beside it: a column's type depended on its neighbour.
+;; LIST of boxed atoms as soon as a projection the DAG declines (TIME minus
+;; TIME, below) sat beside it: a column's type depended on its neighbour.
 
-(set T (table [i str d g] (list [1 2 3 4] (list "a" "" "ccc" "dd") [2001.01.01 2002.01.01 2003.01.01 2004.01.01] (guid 4))))
+(set T (table [i str d g m] (list [1 2 3 4] (list "a" "" "ccc" "dd") [2001.01.01 2002.01.01 2003.01.01 2004.01.01] (guid 4) [01:00:00.000 02:00:00.000 03:00:00.000 04:00:00.000])))
 
 ;; ─── control: the compiled path ─────────────────────────────────────────────
 (type (at (select {w: (if (> i 2) str "zz") from: T}) 'w)) -- 'STR
 (type (at (select {w: g from: T}) 'w)) -- 'GUID
 
 ;; ─── STR beside a temporal projection ───────────────────────────────────────
-(type (at (select {w: (if (> i 2) str "zz") x: (- d d) from: T}) 'w)) -- 'STR
-(at (select {w: (if (> i 2) str "zz") x: (- d d) from: T}) 'w) -- (list "zz" "zz" "ccc" "dd")
+(type (at (select {w: (if (> i 2) str "zz") x: (- m m) from: T}) 'w)) -- 'STR
+(at (select {w: (if (> i 2) str "zz") x: (- m m) from: T}) 'w) -- (list "zz" "zz" "ccc" "dd")
 ;; a string past the 12-byte inline size goes through the pool
-(at (select {w: (if (> i 2) str "a-string-longer-than-twelve") x: (- d d) from: T}) 'w) -- (list "a-string-longer-than-twelve" "a-string-longer-than-twelve" "ccc" "dd")
+(at (select {w: (if (> i 2) str "a-string-longer-than-twelve") x: (- m m) from: T}) 'w) -- (list "a-string-longer-than-twelve" "a-string-longer-than-twelve" "ccc" "dd")
 ;; a quoted STR column name
-(type (at (select {w: 'str x: (- d d) from: T}) 'w)) -- 'STR
+(type (at (select {w: 'str x: (- m m) from: T}) 'w)) -- 'STR
 
 ;; ─── GUID beside a temporal projection ──────────────────────────────────────
-(type (at (select {w: (if (> i 2) g g) x: (- d d) from: T}) 'w)) -- 'GUID
-(at (select {w: (if (> i 2) g g) x: (- d d) from: T}) 'w) -- (at T 'g)
+(type (at (select {w: (if (> i 2) g g) x: (- m m) from: T}) 'w)) -- 'GUID
+(at (select {w: (if (> i 2) g g) x: (- m m) from: T}) 'w) -- (at T 'g)
 
 ;; ─── mixed types still demote to LIST ───────────────────────────────────────
-(type (at (select {w: (if (> i 2) str 0) x: (- d d) from: T}) 'w)) -- 'LIST
+(type (at (select {w: (if (> i 2) str 0) x: (- m m) from: T}) 'w)) -- 'LIST
 
 ;; ─── per-group fallback ─────────────────────────────────────────────────────
-(set G (table [k str d] (list [a a b b] (list "a" "" "ccc" "dd") [2001.01.01 2002.01.01 2003.01.01 2004.01.01])))
-(type (at (select {from: G by: k w: (first str) x: (first (- d d))}) 'w)) -- 'STR
-(at (select {from: G by: k w: (first str) x: (first (- d d))}) 'w) -- (list "a" "ccc")
+(set G (table [k str d m] (list [a a b b] (list "a" "" "ccc" "dd") [2001.01.01 2002.01.01 2003.01.01 2004.01.01] [01:00:00.000 02:00:00.000 03:00:00.000 04:00:00.000])))
+(type (at (select {from: G by: k w: (first str) x: (first (- m m))}) 'w)) -- 'STR
+(at (select {from: G by: k w: (first str) x: (first (- m m))}) 'w) -- (list "a" "ccc")

@@ -698,6 +698,65 @@ static ray_op_t* dag_temporal_int_arith(ray_graph_t* g, const char* name, size_t
     return c;
 }
 
+/* `(- a b)` of two DATEs or two TIMESTAMPs (#1989): ray_sub_fn subtracts the
+ * raw counts in the lane, wrapping, and types the difference I32 (days) or
+ * TIMESPAN (nanoseconds); a null on either side, or a difference that wraps
+ * onto the lane's sentinel, is null.  That is the integer SUB with a CAST
+ * to the result type, flagged OP_FLAG_TEMPORAL_INT as dag_temporal_int_arith
+ * flags its pair: the CAST reads the sentinel as null, and the node keeps
+ * that pair's readers (dag_temporal_int_readers_ok).  Each side is a
+ * column, a partition key, a lowered pair or a non-null literal, not both
+ * literals: as there, an expression whose value may sit on the sentinel
+ * without its source saying so stays with the builtin.  A literal is
+ * planned as its raw count.  TIME - TIME converts milliseconds to a
+ * TIMESPAN and two different temporal types convert units: both stay with
+ * the builtin.  So does a difference in an `if` arm: ray_if refuses a
+ * TIMESPAN arm beside a number when the plan is built, where the builtin
+ * `if` refuses it only for a row that takes it (none in an empty table). */
+static ray_op_t* dag_temporal_diff(ray_graph_t* g, const char* name, size_t len,
+                                   ray_op_t* left, ray_op_t* right,
+                                   int8_t left_type, int8_t right_type) {
+    if (len != 1 || name[0] != '-' || left_type != right_type || g->if_arm_depth > 0) return NULL;
+    int8_t tt = left_type;
+    if (tt != RAY_DATE && tt != RAY_TIMESTAMP) return NULL;
+    uint32_t id[2] = { left->id, right->id };
+    int consts = 0;
+    for (int i = 0; i < 2; i++) {
+        ray_op_t* v = &g->nodes[id[i]];
+        if (v->opcode == OP_CONST) {
+            ray_op_ext_t* e = find_ext(g, v->id);
+            ray_t* lit = e ? e->literal : NULL;
+            if (!lit || RAY_IS_ERR(lit) || lit->type != -tt || RAY_ATOM_IS_NULL(lit)) return NULL;
+            consts++;
+            continue;
+        }
+        bool key = v->opcode == OP_SCAN && v->out_type == RAY_MAPCOMMON;
+        if (key ? dag_operand_type(g, v) != tt
+                : !((v->opcode == OP_SCAN || (v->flags & OP_FLAG_TEMPORAL_INT)) && v->out_type == tt))
+            return NULL;
+    }
+    if (consts == 2) return NULL;
+    for (int i = 0; i < 2; i++) {
+        ray_op_t* v = &g->nodes[id[i]];
+        if (v->opcode != OP_CONST) continue;
+        ray_t* lit = find_ext(g, v->id)->literal;
+        ray_t* a = tt == RAY_TIMESTAMP ? ray_i64(lit->i64) : ray_i32((int32_t)lit->i64);
+        if (!a || RAY_IS_ERR(a)) { ray_error_free(a); return NULL; }
+        ray_op_t* c = ray_const_atom(g, a);
+        ray_release(a);
+        if (!c) return NULL;
+        id[i] = c->id;
+    }
+    ray_op_t* m = ray_sub(g, &g->nodes[id[0]], &g->nodes[id[1]]);
+    if (!m) return NULL;
+    m->flags |= OP_FLAG_TEMPORAL_INT;
+    ray_op_t* c = ray_cast(g, m, tt == RAY_TIMESTAMP ? RAY_TIMESPAN : RAY_I32);
+    if (!c) return NULL;
+    c->flags |= OP_FLAG_TEMPORAL_INT;
+    g->temporal_int_nodes++;
+    return c;
+}
+
 /* Where a lowered temporal +/- integer may be read (#1302).  Before it was
  * lowered, the pair failed to compile, and so did every expression around
  * it: the builtins answered the whole of it.  Several DAG consumers of a
@@ -3687,6 +3746,11 @@ static ray_op_t* compile_expr_dag_node(ray_graph_t* g, ray_t* expr) {
                 }
                 if (dag_temporal_arith_needs_eval(fname, fname_len, lvt, rvt)) {
                     uint32_t lid = left->id, rid = right->id;
+                    ray_op_t* td = dag_temporal_diff(g, fname, fname_len,
+                                                     left, right, lvt, rvt);
+                    if (td) return td;
+                    left = &g->nodes[lid];
+                    right = &g->nodes[rid];
                     ray_op_t* ti = dag_temporal_int_arith(g, fname, fname_len,
                                                           left, right, lvt, rvt);
                     if (ti) return ti;
