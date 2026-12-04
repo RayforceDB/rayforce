@@ -751,10 +751,17 @@ static inline ray_t* parted_flatten_str_append_c(ray_t** segs, int64_t n_segs,
     for (int64_t s = 0; s < n_segs; s++) {
         if (!segs[s] || RAY_IS_ERR(segs[s])) {
             int64_t n = parted_seg_rows(segs, s, cnt, ncnt);
-            for (int64_t i = 0; i < n; i++) {
-                out = ray_str_vec_append(out, "", 0);
-                if (RAY_IS_ERR(out)) return out;
-                ray_vec_set_null(out, out->len - 1, true);
+            for (int64_t b = 0; b < n; b += RAY_CANCEL_ROWS) {
+                if (ray_cancel_poll()) {
+                    ray_release(out);
+                    return ray_error("cancel", "interrupted");
+                }
+                int64_t e = n - b > RAY_CANCEL_ROWS ? b + RAY_CANCEL_ROWS : n;
+                for (int64_t i = b; i < e; i++) {
+                    out = ray_str_vec_append(out, "", 0);
+                    if (RAY_IS_ERR(out)) return out;
+                    ray_vec_set_null(out, out->len - 1, true);
+                }
             }
             continue;
         }
@@ -864,6 +871,46 @@ static inline ray_t* parted_flatten_str(ray_t** segs, int64_t n_segs, int64_t to
  * on release (issue #355).  NULL segments contribute zero rows, matching
  * parted_gather_col's row numbering. */
 
+/* Rows [from, to) of parted RAY_LIST segment s shared (retained) into
+ * dst from *pos on; a NULL segment's rows are the null object.  Polls for a
+ * cancel once per RAY_CANCEL_ROWS rows (#1747): false when one stopped it,
+ * *pos then counting the cells retained so far. */
+static inline bool parted_list_share_rows(ray_t** dst, int64_t* pos, ray_t** segs,
+                                          int64_t s, int64_t from, int64_t to) {
+    bool none = !segs[s] || RAY_IS_ERR(segs[s]);
+    ray_t** src = none ? NULL : (ray_t**)ray_data(segs[s]);
+    int64_t p = *pos;
+    for (int64_t b = from; b < to; b += RAY_CANCEL_ROWS) {
+        if (ray_cancel_poll()) { *pos = p; return false; }
+        int64_t e = to - b > RAY_CANCEL_ROWS ? b + RAY_CANCEL_ROWS : to;
+        if (none) {
+            for (int64_t i = b; i < e; i++) {
+                ray_retain(RAY_NULL_OBJ);
+                dst[p++] = RAY_NULL_OBJ;
+            }
+        } else {
+            /* Each retain writes the cell's header, a miss per cell when
+             * the cells are cold: ask for the header 16 cells ahead. */
+            for (int64_t i = b; i < e; i++) {
+                if (i + 16 < e && src[i + 16]) __builtin_prefetch(src[i + 16]);
+                ray_t* x = src[i];
+                if (x) ray_retain(x);
+                dst[p++] = x;
+            }
+        }
+    }
+    *pos = p;
+    return true;
+}
+
+/* A LIST copy a cancel stopped: its pos cells retained so far released
+ * with it, and the answer `cancel`. */
+static inline ray_t* parted_list_cancelled(ray_t* out, int64_t pos) {
+    out->len = pos;
+    ray_release(out);
+    return ray_error("cancel", "interrupted");
+}
+
 /* Flatten all rows from parted RAY_LIST segments; a NULL segment yields its
  * partition's rows as the null object. */
 static inline ray_t* parted_flatten_list_c(ray_t** segs, int64_t n_segs,
@@ -875,20 +922,11 @@ static inline ray_t* parted_flatten_list_c(ray_t** segs, int64_t n_segs,
     ray_t** dst = (ray_t**)ray_data(out);
     int64_t pos = 0;
     for (int64_t s = 0; s < n_segs; s++) {
-        if (!segs[s] || RAY_IS_ERR(segs[s])) {
-            int64_t n = parted_seg_rows(segs, s, cnt, ncnt);
-            for (int64_t i = 0; i < n && pos < total; i++) {
-                ray_retain(RAY_NULL_OBJ);
-                dst[pos++] = RAY_NULL_OBJ;
-            }
-            continue;
-        }
-        ray_t** src = (ray_t**)ray_data(segs[s]);
-        for (int64_t i = 0; i < segs[s]->len && pos < total; i++) {
-            ray_t* e = src[i];
-            if (e) ray_retain(e);
-            dst[pos++] = e;
-        }
+        int64_t n = !segs[s] || RAY_IS_ERR(segs[s]) ? parted_seg_rows(segs, s, cnt, ncnt)
+                                                    : segs[s]->len;
+        if (n > total - pos) n = total - pos;
+        if (!parted_list_share_rows(dst, &pos, segs, s, 0, n))
+            return parted_list_cancelled(out, pos);
     }
     out->len = pos;
     return out;
@@ -910,20 +948,10 @@ static inline ray_t* parted_head_list_c(ray_t** segs, int64_t n_segs, int64_t n,
     ray_t** dst = (ray_t**)ray_data(out);
     int64_t pos = 0;
     for (int64_t s = 0; s < n_segs && pos < n; s++) {
-        int64_t seg_len = parted_seg_rows(segs, s, cnt, ncnt);
-        if (!segs[s] || RAY_IS_ERR(segs[s])) {
-            for (int64_t i = 0; i < seg_len && pos < n; i++) {
-                ray_retain(RAY_NULL_OBJ);
-                dst[pos++] = RAY_NULL_OBJ;
-            }
-            continue;
-        }
-        ray_t** src = (ray_t**)ray_data(segs[s]);
-        for (int64_t i = 0; i < seg_len && pos < n; i++) {
-            ray_t* e = src[i];
-            if (e) ray_retain(e);
-            dst[pos++] = e;
-        }
+        int64_t take = parted_seg_rows(segs, s, cnt, ncnt);
+        if (take > n - pos) take = n - pos;
+        if (!parted_list_share_rows(dst, &pos, segs, s, 0, take))
+            return parted_list_cancelled(out, pos);
     }
     out->len = pos;
     return out;
@@ -949,19 +977,9 @@ static inline ray_t* parted_tail_list_c(ray_t** segs, int64_t n_segs, int64_t n,
         int64_t seg_start = 0;
         if (skipped + seg_len <= skip) { skipped += seg_len; continue; }
         if (skipped < skip) { seg_start = skip - skipped; skipped = skip; }
-        if (!segs[s] || RAY_IS_ERR(segs[s])) {
-            for (int64_t i = seg_start; i < seg_len && pos < n; i++) {
-                ray_retain(RAY_NULL_OBJ);
-                dst[pos++] = RAY_NULL_OBJ;
-            }
-        } else {
-            ray_t** src = (ray_t**)ray_data(segs[s]);
-            for (int64_t i = seg_start; i < seg_len && pos < n; i++) {
-                ray_t* e = src[i];
-                if (e) ray_retain(e);
-                dst[pos++] = e;
-            }
-        }
+        int64_t seg_end = seg_len - seg_start > n - pos ? seg_start + (n - pos) : seg_len;
+        if (!parted_list_share_rows(dst, &pos, segs, s, seg_start, seg_end))
+            return parted_list_cancelled(out, pos);
         skipped += seg_len;
     }
     out->len = pos;
