@@ -30,6 +30,19 @@
 ;; number (test order affects it) — just assert it's positive.
 (> (.sys.env) 0)        -- true
 (> (.sys.cmd "env") 0)  -- true
+;; past 1024 globals both listings still count every name: bind 1,500
+;; more and each count grows by exactly that.  The helpers are bound
+;; before the base counts are taken, so rebinding them adds nothing.
+(set envi 0)
+(set envn0 0)
+(set envc0 0)
+(set envn0 (count (env 0)))
+(set envc0 (.sys.cmd "env"))
+(while (< envi 1500) (do (eval (list 'set (as 'SYM (format "envgrow%" envi)) envi)) (set envi (+ envi 1))))
+(- (count (env 0)) envn0)     -- 1500
+(- (.sys.cmd "env") envc0)    -- 1500
+(> (count (env 0)) 1024)      -- true
+(== (count (env 0)) (.sys.cmd "env")) -- true
 
 ;; ────────────── shell fallback ──────────────
 ;; Unknown command names fall through to system(2) and return the
