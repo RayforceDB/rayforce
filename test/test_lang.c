@@ -4170,6 +4170,66 @@ static test_result_t test_eval_select_temporal_int_dag_admission(void) {
     PASS();
 }
 
+/* ---- Test: a DATE or TIMESTAMP minus its own type lowers (#1989) ----
+ * ray_sub_fn subtracts the raw counts in the lane, wrapping, and types the
+ * difference I32 (days) or TIMESPAN (nanoseconds), null where either side
+ * is or where it wraps onto the sentinel: compile_expr_dag lowers it to
+ * the lane's SUB cast to that type, flagged as a temporal +/- integer is
+ * (dag_temporal_diff), so it keeps that pair's readers.  A side is a
+ * column, a lowered pair or a non-null literal.  TIME - TIME (a unit
+ * conversion), two temporal types, a null literal, two literals, a
+ * difference in an `if` arm and its other readers decline (NULL). */
+static test_result_t test_eval_select_temporal_diff_admission(void) {
+    ray_t* tbl = ray_eval_str(
+        "(table [d e t u ts tz i b] (list [2024.01.01 2024.01.02] [2023.01.01 2025.01.02] "
+        "[10:00:00.000 11:00:00.000] [09:00:00.000 12:00:00.000] "
+        "[2024.01.01D10:00:00.000000000 2024.01.02D10:00:00.000000000] "
+        "[2023.01.01D10:00:00.000000000 2025.01.02D10:00:00.000000000] (as 'I32 [2 3]) [true false]))");
+    TEST_ASSERT_TRUE(tbl && !RAY_IS_ERR(tbl));
+    static const struct { const char* src; int8_t type; int8_t lane; } lowers[] = {
+        { "(- d e)", RAY_I32, RAY_I32 },                { "(- e d)", RAY_I32, RAY_I32 },
+        { "(- d d)", RAY_I32, RAY_I32 },                { "(- d 2024.01.01)", RAY_I32, RAY_I32 },
+        { "(- 2024.01.01 d)", RAY_I32, RAY_I32 },       { "(- (+ d 1) e)", RAY_I32, RAY_I32 },
+        { "(- d (- e i))", RAY_I32, RAY_I32 },          { "(- ts tz)", RAY_TIMESPAN, RAY_I64 },
+        { "(- ts 2024.01.01D00:00:00.000000000)", RAY_TIMESPAN, RAY_I64 },
+        { "(- 2024.01.01D00:00:00.000000000 ts)", RAY_TIMESPAN, RAY_I64 },
+        { "(- (+ ts 1) tz)", RAY_TIMESPAN, RAY_I64 },
+    };
+    static const char* const declines[] = {
+        "(- t u)", "(- t 10:00:00.000)", "(- d ts)", "(- ts d)", "(- d t)", "(- d 0Nd)", "(- 0Np ts)",
+        "(- 2024.01.02 2024.01.01)", "(+ d e)", "(- (- d e) 1)", "(+ (- ts tz) 1)", "(nil? (- d e))",
+        "(== (- d e) 0)", "(abs (- d e))", "(as 'I64 (- ts tz))", "(if b (- d e) 0)",
+        "(if b (- ts tz) (- tz ts))", "(xbar (- d e) 2)",
+    };
+    size_t nl = sizeof lowers / sizeof *lowers, nd = sizeof declines / sizeof *declines;
+    for (size_t k = 0; k < nl + nd; k++) {
+        bool want = k < nl;
+        const char* src = want ? lowers[k].src : declines[k - nl];
+        ray_t* expr = ray_parse(src);
+        TEST_ASSERT_TRUE(expr && !RAY_IS_ERR(expr));
+        ray_graph_t* g = ray_graph_new(tbl);
+        TEST_ASSERT_NOT_NULL(g);
+        ray_op_t* op = compile_expr_dag(g, expr);
+        TEST_ASSERT_FMT((op != NULL) == want, "%s: lowered=%d, want %d", src, op != NULL, want);
+        if (op) {
+            TEST_ASSERT_FMT(op->opcode == OP_CAST && op->out_type == lowers[k].type &&
+                            (op->flags & OP_FLAG_TEMPORAL_INT),
+                            "%s: opcode %d out_type %d", src, (int)op->opcode, (int)op->out_type);
+            ray_op_t* m = &g->nodes[op->in_id[0]];
+            TEST_ASSERT_FMT(m->opcode == OP_SUB && (m->flags & OP_FLAG_TEMPORAL_INT),
+                            "%s: input opcode %d", src, (int)m->opcode);
+            /* planned in the lane, where it wraps as the builtin's does */
+            int8_t mt = m->out_type;
+            int8_t lane = mt == RAY_DATE ? RAY_I32 : mt == RAY_TIMESTAMP || mt == RAY_TIMESPAN ? RAY_I64 : mt;
+            TEST_ASSERT_FMT(lane == lowers[k].lane, "%s: planned %d", src, (int)m->out_type);
+        }
+        ray_graph_free(g);
+        ray_release(expr);
+    }
+    ray_release(tbl);
+    PASS();
+}
+
 /* ---- Test: OP_IN type-mismatch must not leak via atom probe ----
  * Deterministic regression: interns a sym so we know its numeric
  * ID N, builds an i64 column containing exactly N, then runs
@@ -7107,11 +7167,17 @@ static test_result_t test_eval_select_partition_key_temporal_int_impl(const char
         { "(+ date 5000000000)", RAY_DATE, OP_ADD }, { "(+ (+ date 1) w)", RAY_DATE, OP_ADD },
         { "(+ part v)", RAY_TIMESTAMP, OP_ADD }, { "(- part 2)", RAY_TIMESTAMP, OP_SUB },
         { "(+ 2 part)", RAY_TIMESTAMP, OP_ADD },
+        /* and the key minus its own type (dag_temporal_diff) */
+        { "(- date 2024.01.01)", RAY_I32, OP_SUB }, { "(- 2024.01.03 date)", RAY_I32, OP_SUB },
+        { "(- date date)", RAY_I32, OP_SUB },
+        { "(- part 2024.01.01D00:00:00.000000000)", RAY_TIMESPAN, OP_SUB },
+        { "(- part part)", RAY_TIMESPAN, OP_SUB },
     };
     static const char* const declines[] = {
         "(+ date h)", "(+ date u)", "(+ date b)", "(+ date 1h)", "(+ date v)", "(- 5 date)",
         "(+ date 0Ni)", "(* date 2)", "(nil? (+ date 1))", "(== (+ date 1) date)",
         "(+ part w)", "(+ part 1i)", "(+ part h)", "(+ part sp)", "(+ part 1D00:00:00.000000000)",
+        "(- date 0Nd)", "(- date 10:00:00.000)", "(- part 0Np)", "(- part 2024.01.01)",
     };
     for (int t = 0; t < 2; t++) {
         int n = snprintf(src, sizeof(src), "(.db.parted.get \"%s/%c\" 't)", root, t == 0 ? 'd' : 't');
@@ -17704,6 +17770,7 @@ const test_entry_t lang_entries[] = {
     { "lang/eval/select_or_eq_as_in", test_eval_select_or_eq_as_in, lang_setup, lang_teardown },
     { "lang/eval/select_temporal_mod_dag_admission", test_eval_select_temporal_mod_dag_admission, lang_setup, lang_teardown },
     { "lang/eval/select_temporal_int_dag_admission", test_eval_select_temporal_int_dag_admission, lang_setup, lang_teardown },
+    { "lang/eval/select_temporal_diff_admission", test_eval_select_temporal_diff_admission, lang_setup, lang_teardown },
     { "lang/eval/select_partition_key_temporal_int", test_eval_select_partition_key_temporal_int, lang_setup, lang_teardown },
     { "lang/eval/empty_probe_error_ownership", test_eval_empty_probe_error_ownership, lang_setup, lang_teardown },
     { "lang/eval/select_where_in_i64", test_eval_select_where_in_i64, lang_setup, lang_teardown },
