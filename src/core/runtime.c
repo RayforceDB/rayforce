@@ -581,6 +581,7 @@ void ray_runtime_destroy(ray_runtime_t* rt) {
         if (vm->raise_val) ray_release(vm->raise_val);
         if (vm->return_val) ray_release(vm->return_val);
         if (vm->trace) { ray_release(vm->trace); vm->trace = NULL; }
+        if (vm->exec_area) { ray_sys_free(vm->exec_area); vm->exec_area = NULL; }
         ray_sys_free(vm);
     }
     ray_sys_free(rt->vms);

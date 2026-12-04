@@ -36,6 +36,7 @@
 #include "ops/idxop.h"
 #include "ops/ops.h"
 #include "core/runtime.h"   /* __VM: a worker VM for pmap's tasks */
+#include "lang/eval.h"      /* ray_exec_t: a worker VM's exec area */
 #include "core/profile.h"   /* ray_profile_now_ns: pmap times its first call */
 #include "lang/callprof.h"  /* ray_callprof_on: pmap runs as map under .sys.profile */
 #include "store/enccol.h"   /* ray_enccol_is_parted: (at tbl 'col) on an encoded slot */
@@ -1285,11 +1286,18 @@ static void pmap_task(void* raw, uint32_t wid, int64_t t0, int64_t t1) {
     /* a pool worker has no VM: one for this task, as a hook dispatch binds
      * one (core/ipc.c); the calling thread, worker 0, has its own */
     ray_vm_t* own = NULL;
+    ray_t* own_exec = NULL;
     if (!__VM) {
         own = (ray_vm_t*)ray_alloc_raw(sizeof(ray_vm_t));
         if (!own) return;                     /* its elements stay NULL: redone by the caller */
         ray_vm_init(own, -1);
         own->restricted = c->restricted;
+        /* The task's calls run in one exec area from this worker's heap: a
+         * VM's own sys-mapped area would cost a map and an unmap per task.
+         * Without it every call takes a heap block of its own. */
+        own_exec = ray_alloc(sizeof(ray_exec_t));
+        if (own_exec && !RAY_IS_ERR(own_exec)) own->exec_area = ray_data(own_exec);
+        else { own_exec = NULL; own->exec_busy = true; }
         __VM = own;
     }
     int64_t done = 0, win_ns = 0, win_calls = 0;
@@ -1336,6 +1344,7 @@ static void pmap_task(void* raw, uint32_t wid, int64_t t0, int64_t t1) {
         if (own->raise_val) ray_release(own->raise_val);
         if (own->return_val) ray_release(own->return_val);
         if (own->trace) ray_release(own->trace);
+        if (own_exec) ray_free(own_exec);
         __VM = NULL;
         ray_free_raw(own);
     }

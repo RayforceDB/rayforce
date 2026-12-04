@@ -762,6 +762,48 @@ static test_result_t test_ipc_close_hook_on_vmless_thread(void) {
     PASS();
 }
 
+/* The VM a hook binds on a VM-less thread runs the compiled hook in an exec
+ * area of its own and frees it when it unbinds: closing a connection there
+ * with a hook commits no more memory than closing one without. */
+static test_result_t test_ipc_close_hook_vmless_frees_exec_area(void) {
+    ray_test_server_t srv;
+    RAY_TEST_SERVER_START(srv);
+    int64_t h1 = ray_ipc_connect("127.0.0.1", srv.port, NULL, NULL, 2000);
+    int64_t h2 = ray_ipc_connect("127.0.0.1", srv.port, NULL, NULL, 2000);
+    TEST_ASSERT(h1 >= 0 && h2 >= 0, "connect");
+    ray_test_server_stop(&srv);   /* only the client side fires below */
+    g_vmless_poll = ray_ipc_active_poll();
+    TEST_ASSERT_NOT_NULL(g_vmless_poll);
+
+    ray_thread_t tid;
+    int64_t a0 = ray_heap_anon_committed();
+    g_vmless_sel = h1;   /* no hook yet */
+    ray_thread_create(&tid, vmless_close_worker, NULL);
+    ray_thread_join(tid);
+    int64_t plain = ray_heap_anon_committed() - a0;
+
+    ray_t* r = ray_eval_str(
+        "(do (set _vmless_fired 0)"
+        "    (set .ipc.on.close (fn [x] (set _vmless_fired (+ _vmless_fired 1)))) null)");
+    TEST_ASSERT(r && !RAY_IS_ERR(r), "install hook");
+    ray_release(r);
+    a0 = ray_heap_anon_committed();
+    g_vmless_sel = h2;
+    ray_thread_create(&tid, vmless_close_worker, NULL);
+    ray_thread_join(tid);
+    int64_t hooked = ray_heap_anon_committed() - a0;
+
+    ray_t* fired = ray_eval_str("_vmless_fired");
+    TEST_ASSERT(fired && !RAY_IS_ERR(fired), "read counter");
+    TEST_ASSERT_EQ_I(fired->i64, 1);
+    ray_release(fired);
+    TEST_ASSERT_FMT(hooked == plain, "close with a hook: %lld bytes, without: %lld",
+                    (long long)hooked, (long long)plain);
+    r = ray_eval_str("(do (set .ipc.on.close null) null)");
+    if (r) ray_release(r);
+    PASS();
+}
+
 static test_result_t test_ipc_poll_based_listen(void) {
     ray_poll_t* poll = ray_poll_create();
     TEST_ASSERT_NOT_NULL(poll);
@@ -5796,6 +5838,7 @@ const test_entry_t ipc_entries[] = {
     { "ipc/send_invalid_handle",        test_ipc_send_invalid_handle,            ipc_setup, ipc_teardown },
     { "ipc/send_async_invalid_handle",  test_ipc_send_async_invalid_handle,      ipc_setup, ipc_teardown },
     { "ipc/close_hook_vmless_thread",   test_ipc_close_hook_on_vmless_thread,     ipc_setup, ipc_teardown },
+    { "ipc/close_hook_vmless_exec_area", test_ipc_close_hook_vmless_frees_exec_area, ipc_setup, ipc_teardown },
     { "ipc/poll_based_listen",          test_ipc_poll_based_listen,              ipc_setup, ipc_teardown },
     { "ipc/poll_public_restricted",     test_ipc_poll_public_restricted,         ipc_setup, ipc_teardown },
     { "ipc/restricted_trusted_verb",    test_ipc_restricted_trusted_verb,        ipc_setup, ipc_teardown },

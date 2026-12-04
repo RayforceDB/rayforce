@@ -5770,6 +5770,14 @@ ray_t* vm_prof_eval(ray_t* ast, ray_t* self, int32_t ip) {
     return result;
 }
 
+/* The exec state of a compiled call returns to where it came from: the
+ * VM's own area (vm_block NULL) is marked free again, a heap block is
+ * freed. */
+static inline void vm_exec_put(ray_t* vm_block) {
+    if (vm_block) ray_free(vm_block);
+    else __VM->exec_busy = false;
+}
+
 /* `row_args` bit i: parameter i is derived from the rows of the active
  * query.  The flag rides on vm.rows beside every stack slot: loads and
  * stores copy it, a builtin the planner lowers row by row keeps it,
@@ -5851,9 +5859,25 @@ static ray_t* vm_exec_rows(ray_t* lambda, ray_t** call_args, int64_t argc,
      * paths unwind back to this depth. */
     int32_t scope_base = ray_env_scope_depth();
 
-    ray_t *vm_block = ray_alloc(sizeof(ray_exec_t));
-    if (!vm_block || RAY_IS_ERR(vm_block)) return ray_error("oom", NULL);
-    ray_exec_t *vmp = (ray_exec_t *)ray_data(vm_block);
+    /* The outermost compiled call on this thread runs in the VM's own exec
+     * area, allocated on first use and freed with the VM, so a builtin that
+     * calls a lambda per element (map, fold, a sort key) allocates and
+     * frees no ~26 KB block per call.  A call nested through a builtin
+     * while the area is in use takes a heap block. */
+    ray_t *vm_block = NULL;
+    ray_exec_t *vmp;
+    if (RAY_LIKELY(!__VM->exec_busy)) {
+        if (RAY_UNLIKELY(!__VM->exec_area)) {
+            __VM->exec_area = ray_sys_alloc(sizeof(ray_exec_t));
+            if (!__VM->exec_area) return ray_error("oom", NULL);
+        }
+        vmp = (ray_exec_t *)__VM->exec_area;
+        __VM->exec_busy = true;
+    } else {
+        vm_block = ray_alloc(sizeof(ray_exec_t));
+        if (!vm_block || RAY_IS_ERR(vm_block)) return ray_error("oom", NULL);
+        vmp = (ray_exec_t *)ray_data(vm_block);
+    }
     /* Only the header needs clearing: every stack, return and trap slot is
      * written before it is read, and the locals are set below.  Zeroing
      * the whole block cost more than a small call's body. */
@@ -6618,7 +6642,7 @@ op_ret: {
         ray_release(vm.fn);
         __VM->lambda_depth--;
 #undef vm
-        ray_free(vm_block);
+        vm_exec_put(vm_block);
         return result;  /* caller owns the POP'd reference */
 #define vm (*vmp)
     }
@@ -7043,7 +7067,7 @@ vm_error_cleanup: {
         ray_release(vm.ts[i].fn);
     __VM->lambda_depth--;
 #undef vm
-    ray_free(vm_block);
+    vm_exec_put(vm_block);
     if (vm_err_obj)
         return vm_err_obj;
     if (vm_err_detail)

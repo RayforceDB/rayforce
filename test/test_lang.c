@@ -2048,6 +2048,17 @@ static test_result_t test_pmap_parallel(void) {
     int64_t c0 = ray_pmap_test_parallel_elems();
     TEST_ASSERT_TRUE(pm_same("(pmap heavy N)", "(map heavy N)"));
     TEST_ASSERT_TRUE(ray_pmap_test_parallel_elems() > c0);
+    /* each worker's task VM frees its exec area with the VM: once the
+     * workers' heaps have grown, the same pmap commits nothing more */
+    for (int k = 0; k < 2; k++) {
+        int64_t a0 = ray_heap_anon_committed(), e0 = ray_pmap_test_parallel_elems();
+        r = pm_eval("(pmap heavy N)");
+        TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r) && ray_len(r) == 4000);
+        ray_release(r);
+        TEST_ASSERT_TRUE(ray_pmap_test_parallel_elems() > e0);
+        TEST_ASSERT_FMT(ray_heap_anon_committed() == a0, "pmap %d: %lld bytes more committed",
+                        k, (long long)(ray_heap_anon_committed() - a0));
+    }
 
     /* not proven pure: no element reaches a worker */
     const char* impure[] = {
