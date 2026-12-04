@@ -7957,6 +7957,222 @@ static ray_t* parted_cache_seg(ray_t* view) {
     return ((ray_t**)ray_data(ray_table_get_col_idx(view, 1)))[0];
 }
 
+/* ---- the generation check of a partition behind .current (#1965) ------- */
+/* A partition resolved through .current is reused while the generation
+ * directory and its .d are the ones it was read from; its column files are
+ * not looked at, since no writer changes a published generation.  Anything
+ * that publishes a generation (a save, an append, a new column) is seen,
+ * a deleted partition goes, and a generation written but never published
+ * is not seen.  Saved with compression off: the asserts read plain
+ * segments' payloads. */
+static ray_err_t parted_gen_save(ray_t* tbl, const char* dir) {
+    return ray_splay_save_mode(tbl, dir, NULL, RAY_COMPRESS_OFF);
+}
+
+/* <dir>/.current's generation, "<dir>/.generations/g-..." */
+static bool parted_gen_resolved(const char* dir, char* out, size_t sz) {
+    return ray_splay_resolve_dir(dir, out, sz) == RAY_OK && strcmp(out, dir) != 0;
+}
+
+static int64_t parted_gen_first(ray_t* view, int64_t part) {
+    return ((int64_t*)ray_data(((ray_t**)ray_data(ray_table_get_col_idx(view, 1)))[part]))[0];
+}
+
+static test_result_t test_parted_generation_check(void) {
+    (void)ray_test_rm_rf(TMP_PARTED_ROOT);
+    char p1[256], p2[256], gen[1024], path[1200];
+    FILE* f;
+    snprintf(p1, sizeof p1, "%s/1/t", TMP_PARTED_ROOT);
+    snprintf(p2, sizeof p2, "%s/2/t", TMP_PARTED_ROOT);
+    ray_t* a = parted_remount_part(10);
+    ray_t* b = parted_remount_part(20);
+    ray_t* c = parted_remount_part(30);
+    /* Saved twice: the second save publishes a generation. */
+    TEST_ASSERT_EQ_I(parted_gen_save(a, p1), RAY_OK);
+    TEST_ASSERT_EQ_I(parted_gen_save(a, p1), RAY_OK);
+    TEST_ASSERT_EQ_I(parted_gen_save(b, p2), RAY_OK);
+    TEST_ASSERT_EQ_I(parted_gen_save(b, p2), RAY_OK);
+    TEST_ASSERT_TRUE(parted_gen_resolved(p1, gen, sizeof gen));
+
+    ray_t* m1 = ray_read_parted(TMP_PARTED_ROOT, "t");
+    TEST_ASSERT_TRUE(m1 && !RAY_IS_ERR(m1));
+    ray_t* s1 = parted_cache_seg(m1);
+
+    /* A column file of the published generation written in place from
+     * outside the engine: its size, mtime and ctime change, the directory
+     * does not.  Not looked at: the partition is reused. */
+    struct timespec pause = {0, 20 * 1000 * 1000};   /* past a coarse clock's tick */
+    nanosleep(&pause, NULL);
+    snprintf(path, sizeof path, "%s/v", gen);
+    f = fopen(path, "ab");
+    TEST_ASSERT_NOT_NULL(f);
+    int64_t tail = 99;
+    TEST_ASSERT_EQ_U(fwrite(&tail, 1, 8, f), 8);
+    TEST_ASSERT_EQ_I(fclose(f), 0);
+    ray_t* m2 = ray_read_parted(TMP_PARTED_ROOT, "t");
+    TEST_ASSERT_TRUE(m2 && !RAY_IS_ERR(m2));
+    TEST_ASSERT_EQ_PTR(parted_cache_seg(m2), s1);
+
+    /* A crash between writing a generation and publishing it: a complete
+     * generation that .current does not name is not seen. */
+    snprintf(path, sizeof path, "%s/.generations/g-1-1-1", p1);
+    TEST_ASSERT_EQ_I(parted_gen_save(c, path), RAY_OK);
+    ray_t* m3 = ray_read_parted(TMP_PARTED_ROOT, "t");
+    TEST_ASSERT_TRUE(m3 && !RAY_IS_ERR(m3));
+    TEST_ASSERT_EQ_PTR(parted_cache_seg(m3), s1);
+    TEST_ASSERT_EQ_I(parted_gen_first(m3, 0), 10);
+    /* Published: seen. */
+    snprintf(path, sizeof path, "%s/.current", p1);
+    f = fopen(path, "wb");
+    TEST_ASSERT_NOT_NULL(f);
+    TEST_ASSERT_TRUE(fputs(".generations/g-1-1-1\n", f) >= 0);
+    TEST_ASSERT_EQ_I(fclose(f), 0);
+    ray_t* m4 = ray_read_parted(TMP_PARTED_ROOT, "t");
+    TEST_ASSERT_TRUE(m4 && !RAY_IS_ERR(m4));
+    TEST_ASSERT_TRUE(parted_cache_seg(m4) != s1);
+    TEST_ASSERT_EQ_I(parted_gen_first(m4, 0), 30);
+    TEST_ASSERT_EQ_I(parted_gen_first(m4, 1), 20);   /* the other one */
+    TEST_ASSERT_EQ_PTR(((ray_t**)ray_data(ray_table_get_col_idx(m4, 1)))[1],
+                       ((ray_t**)ray_data(ray_table_get_col_idx(m1, 1)))[1]);
+
+    /* An append publishes a generation: its rows are seen. */
+    TEST_ASSERT_NULL(ray_splay_append(a, p1, NULL, false, RAY_INDEX_ABSENT, false));
+    ray_t* m5 = ray_read_parted(TMP_PARTED_ROOT, "t");
+    TEST_ASSERT_TRUE(m5 && !RAY_IS_ERR(m5));
+    TEST_ASSERT_EQ_I(ray_table_nrows(m5), 9);
+    ray_t* s5 = parted_cache_seg(m5);
+    TEST_ASSERT_TRUE(s5 != parted_cache_seg(m4));
+    TEST_ASSERT_EQ_I(s5->len, 6);
+    TEST_ASSERT_EQ_I(((int64_t*)ray_data(s5))[3], 10);
+
+    /* A new column in every partition: seen. */
+    ray_t* wa = parted_remount_part(40);
+    ray_t* wb = parted_remount_part(50);
+    ray_t* w = ray_table_get_col_idx(wa, 0);
+    wa = ray_table_add_col(wa, ray_sym_intern("w", 1), w);
+    w = ray_table_get_col_idx(wb, 0);
+    wb = ray_table_add_col(wb, ray_sym_intern("w", 1), w);
+    TEST_ASSERT_EQ_I(parted_gen_save(wa, p1), RAY_OK);
+    TEST_ASSERT_EQ_I(parted_gen_save(wb, p2), RAY_OK);
+    ray_t* m6 = ray_read_parted(TMP_PARTED_ROOT, "t");
+    TEST_ASSERT_TRUE(m6 && !RAY_IS_ERR(m6));
+    TEST_ASSERT_EQ_I(ray_table_ncols(m6), 3);
+    TEST_ASSERT_EQ_I(ray_table_nrows(m6), 6);
+    TEST_ASSERT_EQ_I(parted_gen_first(m6, 0), 40);
+    TEST_ASSERT_EQ_I(parted_gen_first(m6, 1), 50);
+    ray_t* ws = ((ray_t**)ray_data(ray_table_get_col_idx(m6, 2)))[1];
+    TEST_ASSERT_EQ_I(((int64_t*)ray_data(ws))[2], 52);
+
+    /* A deleted partition: gone, and its entry swept. */
+    ray_t* gone = ((ray_t**)ray_data(ray_table_get_col_idx(m6, 1)))[1];
+    (void)ray_test_rm_rf(ray_test_tmp(TMP_PARTED_ROOT_LIT "/2"));
+    ray_t* m7 = ray_read_parted(TMP_PARTED_ROOT, "t");
+    TEST_ASSERT_TRUE(m7 && !RAY_IS_ERR(m7));
+    TEST_ASSERT_EQ_I(ray_table_nrows(m7), 3);
+    TEST_ASSERT_EQ_PTR(parted_cache_seg(m7), parted_cache_seg(m6));
+    TEST_ASSERT_EQ_U(ray_atomic_load(&gone->rc), 1);   /* only m6's segment list now */
+    ray_release(m6);
+
+    ray_release(m1); ray_release(m2); ray_release(m3); ray_release(m4);
+    ray_release(m5); ray_release(m7);
+    ray_release(a); ray_release(b); ray_release(c); ray_release(wa); ray_release(wb);
+    ray_parted_cache_clear();
+    (void)ray_test_rm_rf(TMP_PARTED_ROOT);
+    PASS();
+}
+
+/* The root's link to a partition retargeted to a copy whose generation has
+ * the same name: the resolved path reads the same, the generation directory
+ * is another one, so the copy is loaded.  With during_load, the link moves
+ * after the load and before the cache keeps it: the table read is the
+ * original, so the entry must not take the copy's signature (it would be
+ * reused at the next mount); the next mount loads the copy. */
+#ifndef RAY_OS_WINDOWS
+typedef struct { const char* link; const char* target; bool done; } parted_relink_t;
+static void parted_relink_hook(const char* path, void* ctx) {
+    (void)path;
+    parted_relink_t* r = (parted_relink_t*)ctx;
+    if (r->done) return;
+    r->done = true;
+    if (unlink(r->link) == 0) (void)!symlink(r->target, r->link);
+}
+#endif
+
+static test_result_t parted_generation_relinked(bool during_load) {
+#ifdef RAY_OS_WINDOWS
+    (void)during_load;
+    SKIP("symbolic links require POSIX");
+#else
+    (void)ray_test_rm_rf(TMP_PARTED_ROOT);
+    const char* da = ray_test_tmp(TMP_PARTED_ROOT_LIT "_a");
+    const char* db = ray_test_tmp(TMP_PARTED_ROOT_LIT "_b");
+    (void)ray_test_rm_rf(da);
+    (void)ray_test_rm_rf(db);
+    char ta[256], tb[256], ga[1024], gb[1024], gb2[1200], link[256], cur[300];
+    snprintf(ta, sizeof ta, "%s/1/t", da);
+    snprintf(tb, sizeof tb, "%s/1/t", db);
+    snprintf(link, sizeof link, "%s/1", TMP_PARTED_ROOT);
+    ray_t* a = parted_remount_part(10);
+    ray_t* b = parted_remount_part(20);
+    TEST_ASSERT_EQ_I(parted_gen_save(a, ta), RAY_OK);
+    TEST_ASSERT_EQ_I(parted_gen_save(a, ta), RAY_OK);
+    TEST_ASSERT_EQ_I(parted_gen_save(b, tb), RAY_OK);
+    TEST_ASSERT_EQ_I(parted_gen_save(b, tb), RAY_OK);
+    TEST_ASSERT_TRUE(parted_gen_resolved(ta, ga, sizeof ga));
+    TEST_ASSERT_TRUE(parted_gen_resolved(tb, gb, sizeof gb));
+    /* The copy's generation takes the original's name. */
+    const char* name = ga + strlen(ta) + 1;   /* ".generations/g-..." */
+    snprintf(gb2, sizeof gb2, "%s/%s", tb, name);
+    TEST_ASSERT_EQ_I(rename(gb, gb2), 0);
+    snprintf(cur, sizeof cur, "%s/.current", tb);
+    FILE* f = fopen(cur, "wb");
+    TEST_ASSERT_NOT_NULL(f);
+    TEST_ASSERT_TRUE(fprintf(f, "%s\n", name) > 0);
+    TEST_ASSERT_EQ_I(fclose(f), 0);
+
+    TEST_ASSERT_EQ_I(ray_test_mkdir_p(TMP_PARTED_ROOT), 0);
+    char target_a[300], target_b[300];
+    snprintf(target_a, sizeof target_a, "%s/1", da);
+    snprintf(target_b, sizeof target_b, "%s/1", db);
+    TEST_ASSERT_EQ_I(symlink(target_a, link), 0);
+    parted_relink_t relink = { link, target_b, false };
+    if (during_load) ray_parted_test_after_load(parted_relink_hook, &relink);
+    ray_t* m1 = ray_read_parted(TMP_PARTED_ROOT, "t");
+    ray_parted_test_after_load(NULL, NULL);
+    TEST_ASSERT_TRUE(m1 && !RAY_IS_ERR(m1));
+    TEST_ASSERT_EQ_I(parted_gen_first(m1, 0), 10);
+    TEST_ASSERT_EQ_I(relink.done, during_load);
+    ray_t* m2 = NULL;
+    if (!during_load) {
+        m2 = ray_read_parted(TMP_PARTED_ROOT, "t");
+        TEST_ASSERT_TRUE(m2 && !RAY_IS_ERR(m2));
+        TEST_ASSERT_EQ_PTR(parted_cache_seg(m2), parted_cache_seg(m1));
+        TEST_ASSERT_EQ_I(unlink(link), 0);
+        TEST_ASSERT_EQ_I(symlink(target_b, link), 0);
+    }
+    ray_t* m3 = ray_read_parted(TMP_PARTED_ROOT, "t");
+    TEST_ASSERT_TRUE(m3 && !RAY_IS_ERR(m3));
+    TEST_ASSERT_TRUE(parted_cache_seg(m3) != parted_cache_seg(m1));
+    TEST_ASSERT_EQ_I(parted_gen_first(m3, 0), 20);
+
+    ray_release(m1); if (m2) ray_release(m2); ray_release(m3);
+    ray_release(a); ray_release(b);
+    ray_parted_cache_clear();
+    (void)ray_test_rm_rf(TMP_PARTED_ROOT);
+    (void)ray_test_rm_rf(da);
+    (void)ray_test_rm_rf(db);
+    PASS();
+#endif
+}
+
+static test_result_t test_parted_generation_relinked(void) {
+    return parted_generation_relinked(false);
+}
+
+static test_result_t test_parted_generation_relinked_during_load(void) {
+    return parted_generation_relinked(true);
+}
+
 /* Remount table i of five, one partition each, replacing its view; whether
  * the mount reused the partition the old view had. */
 static bool parted_cache_remount(ray_t** views, int i, bool* reused) {
@@ -8882,6 +9098,9 @@ const test_entry_t store_entries[] = {
     { "store/parted_symfile_name_in_error", test_parted_symfile_name_in_error, store_setup, store_teardown },
     { "store/parted_restored_mtime", test_parted_restored_mtime, store_setup, store_teardown },
     { "store/parted_generation_and_sweep", test_parted_generation_and_sweep, store_setup, store_teardown },
+    { "store/parted_generation_check", test_parted_generation_check, store_setup, store_teardown },
+    { "store/parted_generation_relinked", test_parted_generation_relinked, store_setup, store_teardown },
+    { "store/parted_generation_relinked_during_load", test_parted_generation_relinked_during_load, store_setup, store_teardown },
     { "store/parted_concurrent_mounts", test_parted_concurrent_mounts, store_setup, store_teardown },
     { "store/col_nested_str_hash_reset", test_col_nested_str_hash_reset, store_setup, store_teardown },
     { "store/col_save_str_bounds", test_col_save_str_bounds, store_setup, store_teardown },
