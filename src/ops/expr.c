@@ -4847,6 +4847,26 @@ static bool ew_unary_math_type_admitted(uint16_t opcode, int8_t t) {
 
 ray_t* exec_elementwise_unary(ray_graph_t* g, ray_op_t* op, ray_t* input) {
     if (input && !RAY_IS_ERR(input) && (ray_has_timespan(input) || op->out_type == RAY_TIMESPAN)) {
+        /* The CAST of a lowered TIMESTAMP - TIMESTAMP (dag_temporal_diff,
+         * #1989) reads the subtraction's own vector: a TIMESPAN from
+         * ray_timespan_binary, or an I64 from the integer kernel beside a
+         * literal.  The cast copies its 8-byte values, carries its nulls and
+         * marks a NULL_I64 cell null (cast_vec_numeric); the vector does that
+         * in place when nothing else holds it, so the output peaks at one
+         * column, as the builtin's does.  A shared vector, a slice, or one
+         * with an index or a link is copied as before. */
+        if (op->opcode == OP_CAST && (op->flags & OP_FLAG_TEMPORAL_INT) &&
+            (input->type == RAY_TIMESPAN || input->type == RAY_I64) &&
+            ray_is_vec(input) && input->rc == 1 &&
+            !(input->attrs & (RAY_ATTR_SLICE | RAY_ATTR_HAS_INDEX | RAY_ATTR_HAS_LINK))) {
+            input->type = RAY_TIMESPAN;
+            input->attrs &= (uint8_t)~RAY_ATTR_SORTED;
+            const int64_t* d = (const int64_t*)ray_data(input);
+            for (int64_t i = 0; i < input->len; i++)
+                if (d[i] == NULL_I64) { input->attrs |= RAY_ATTR_HAS_NULLS; break; }
+            ray_retain(input);
+            return input;
+        }
         if (op->opcode == OP_CAST) {
             const char* name = ray_type_name(op->out_type);
             ray_t* target = ray_sym(ray_sym_intern(name, strlen(name)));
