@@ -68,16 +68,9 @@ static ray_t* ray_f64_unary_math_fn(ray_t* x, ray_unary_fn self,
     return make_f64(fn(as_f64(x)));
 }
 
-/* DATE +/- TIME and TIMESTAMP +/- TIME in nanoseconds (#1995), wrapping
- * modulo 2^64 by unsigned arithmetic, as TIMESTAMP +/- an integer and
- * +/- a TIMESPAN do: the signed form overflowed (undefined behaviour) for a
- * DATE past the TIMESTAMP range or a sum past either end of it.  The
- * answers are those the signed form gave in a release build. */
-static inline int64_t date_time_ns(int64_t days, int64_t ms, bool add) {
-    uint64_t d = (uint64_t)days * UINT64_C(86400000000000);
-    uint64_t t = (uint64_t)ms * UINT64_C(1000000);
-    return (int64_t)(add ? d + t : d - t);
-}
+/* TIMESTAMP +/- TIME in nanoseconds, wrapping modulo 2^64 as TIMESTAMP
+ * +/- an integer or a TIMESPAN does (#1995).  DATE +/- TIME is
+ * date_shift_ns: a result outside the TIMESTAMP range is the null. */
 static inline int64_t ts_time_ns(int64_t ns, int64_t ms, bool add) {
     uint64_t t = (uint64_t)ms * UINT64_C(1000000);
     return (int64_t)(add ? (uint64_t)ns + t : (uint64_t)ns - t);
@@ -126,11 +119,11 @@ ray_t* ray_add_fn(ray_t* a, ray_t* b) {
     /* DATE + TIME → TIMESTAMP */
     if (a->type == -RAY_DATE && b->type == -RAY_TIME) {
         if (RAY_ATOM_IS_NULL(a) || RAY_ATOM_IS_NULL(b)) return ray_typed_null(-RAY_TIMESTAMP);
-        return ray_timestamp(date_time_ns(a->i64, b->i64, true));
+        return ray_timestamp(date_shift_ns(a->i32, false, (int64_t)b->i32 * 1000000, false));
     }
     if (a->type == -RAY_TIME && b->type == -RAY_DATE) {
         if (RAY_ATOM_IS_NULL(a) || RAY_ATOM_IS_NULL(b)) return ray_typed_null(-RAY_TIMESTAMP);
-        return ray_timestamp(date_time_ns(b->i64, a->i64, true));
+        return ray_timestamp(date_shift_ns(b->i32, false, (int64_t)a->i32 * 1000000, false));
     }
     /* TIME + TIME: two points of the day do not add (falls to the error) */
     /* TIME + TIMESTAMP → TIMESTAMP (add ms as ns) */
@@ -196,7 +189,7 @@ ray_t* ray_sub_fn(ray_t* a, ray_t* b) {
     /* DATE - TIME → TIMESTAMP */
     if (a->type == -RAY_DATE && b->type == -RAY_TIME) {
         if (RAY_ATOM_IS_NULL(a) || RAY_ATOM_IS_NULL(b)) return ray_typed_null(-RAY_TIMESTAMP);
-        return ray_timestamp(date_time_ns(a->i64, b->i64, false));
+        return ray_timestamp(date_shift_ns(a->i32, false, (int64_t)b->i32 * 1000000, true));
     }
     /* TIME - int → TIME */
     if (a->type == -RAY_TIME && is_numeric(b)) {

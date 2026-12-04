@@ -432,6 +432,10 @@ types and migration details.
 
 Subtracting two dates returns an I32 count of days, so a date plus the
 difference of two dates is a date again (`d0 + (d - d0)` is `d`).
+A date plus or minus a time, or a duration, is a timestamp
+(`(+ 2024.01.15 09:30:00.000)` is `2024.01.15D09:30:00.000000000`); a result
+outside the timestamp range (about 1708 to 2292) is null, as is one with a
+null side. A timestamp plus or minus a time or a duration wraps instead.
 
 **Date arithmetic:**
 

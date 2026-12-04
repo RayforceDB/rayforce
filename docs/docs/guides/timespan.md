@@ -40,6 +40,7 @@ extracts its time of day; casting a timespan to I64 exposes its raw count.
 |---|---|
 | `timestamp - timestamp`, `time - time` | TIMESPAN |
 | `timestamp + span`, `timestamp - span`, `span + timestamp` | TIMESTAMP |
+| `date + span`, `date - span`, `span + date`, `span - date` | TIMESTAMP, counted exactly; a result outside the TIMESTAMP range is null |
 | `time + span`, `time - span`, `span + time`, `span - time` | TIME, floored to the millisecond; no 24 h wrap, a result past the 32-bit range is null |
 | `time + time` | Type error, as `timestamp + timestamp` |
 | `time div span`, `time / span` | Type error (a span divided by a time reads the time as its millisecond count) |

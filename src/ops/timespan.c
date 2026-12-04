@@ -117,6 +117,15 @@ typedef struct {
 
 static span_result_t span_eval(uint16_t op, ray_t* a, ray_t* b, int8_t out) {
     bool na = RAY_ATOM_IS_NULL(a), nb = RAY_ATOM_IS_NULL(b);
+    if (out == RAY_TIMESTAMP && (op == OP_ADD || op == OP_SUB) &&
+        (a->type == -RAY_DATE || b->type == -RAY_DATE)) {
+        /* a DATE moved by a duration (the other side, its raw count): exact,
+         * the null outside the TIMESTAMP range (#1995) */
+        if (na || nb) return (span_result_t){.missing = true};
+        int64_t v = a->type == -RAY_DATE ? date_shift_ns(a->i32, false, b->i64, op == OP_SUB)
+                                         : date_shift_ns(b->i32, op == OP_SUB, a->i64, false);
+        return v == NULL_I64 ? (span_result_t){.missing = true} : (span_result_t){.i = v};
+    }
     int64_t av = span_value(a, op), bv = span_value(b, op), value = 0;
     /* a TIME bucketed by a duration is bucketed in nanoseconds */
     if (op == SPAN_BUCKET && a->type == -RAY_TIME) av = (int64_t)a->i32 * INT64_C(1000000);
