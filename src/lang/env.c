@@ -105,13 +105,16 @@ static inline void env_unlock(void) {
  * never moves, so a cell's address is the name's for as long as the runtime
  * lives.  Names bound together have ids, and so cells, next to each other.
  *
- * A page is allocated when the first name in its id range is bound.  The
- * directory doubles until it spans the id; the pages are shared with the
- * one it replaces.  A reader takes no lock, so what a growth replaces (slot
- * arrays, directory) is never freed while the runtime lives: a reader that
- * loaded the old pointer still reads memory that holds what it held.  The
- * sizes double, so what is kept is less than what is in use;
- * ray_env_destroy frees it with the pages. */
+ * A page is allocated when the first name in its id range is bound, and
+ * is kept when that name is deleted.  It costs about 16 KB, so globals
+ * bound while many other symbols are interned between them can open a
+ * page each: at worst about 16 bytes per interned symbol, the order of the
+ * symbol table itself.  The directory doubles until it spans the id; the
+ * pages are shared with the one it replaces.  A reader takes no lock, so
+ * what a growth replaces (slot arrays, directory) is never freed while the
+ * runtime lives: a reader that loaded the old pointer still reads memory
+ * that holds what it held.  The sizes double, so what is kept is less than
+ * what is in use; ray_env_destroy frees it with the pages. */
 #define ENV_INLINE_CAP 1024
 #define ENV_RETIRED_MAX 32          /* doublings of 32-bit counts */
 #define ENV_PAGE_BITS 10
