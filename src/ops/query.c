@@ -603,9 +603,12 @@ static ray_op_t* dag_temporal_mod(ray_graph_t* g, const char* name, size_t len,
  *     narrowing; an I64 literal is reduced to its low 32 bits first (the
  *     sum's low 32 bits are the same), and an I64 column stays with the
  *     builtin.
- * The temporal side is a column or a lowered pair (not a literal, not a
- * partition key's MAPCOMMON wrapper); the integer side a column or a
- * non-null integer literal.
+ * The temporal side is a column, a lowered pair or a partition key's
+ * MAPCOMMON wrapper (not a literal); the integer side a column or a
+ * non-null integer literal.  Over a partition key only an integer of the
+ * key's own lane lowers (#1989): an I32 column or an integer literal
+ * beside a DATE or TIME key, an I64 column or literal beside a TIMESTAMP
+ * key.
  *
  * A TIMESPAN beside a TIMESTAMP is an integer side too (#1633): both are
  * nanosecond counts in an I64 lane, and ray_timespan_binary adds them as
@@ -629,7 +632,20 @@ static ray_op_t* dag_temporal_int_arith(ray_graph_t* g, const char* name, size_t
     if (RAY_IS_PARTED(tt) || RAY_IS_PARTED(xt)) return NULL;
     bool xspan = xt == RAY_TIMESPAN && tt == RAY_TIMESTAMP;
     if (!add && !lt_temp && tt != RAY_TIME && !xspan) return NULL;   /* int - DATE: an error */
-    if (tv->out_type != tt || xv->out_type != xt) return NULL;
+    /* A partition key scans as its wrapper (RAY_MAPCOMMON), which holds the
+     * key's values: dag_operand_type types it as them (tt), and the plan
+     * reads its rows a partition at a time as that type's column. */
+    bool tkey = tv->opcode == OP_SCAN && tv->out_type == RAY_MAPCOMMON;
+    if ((tv->out_type != tt && !tkey) || xv->out_type != xt) return NULL;
+    /* Over a partition key the sum is planned in the integer side's width,
+     * not widened to the key's lane: it is right only when that is the
+     * key's own lane, I32 beside a DATE or TIME (an I64 literal is planned
+     * as its low 32 bits below) and I64 beside a TIMESTAMP.  Any other
+     * integer (I16, U8, BOOL, an I32 beside a TIMESTAMP, a span) stays with
+     * the builtin. */
+    if (tkey && xt != (tt == RAY_TIMESTAMP ? RAY_I64 : RAY_I32) &&
+        !(tt != RAY_TIMESTAMP && xt == RAY_I64 && xv->opcode == OP_CONST))
+        return NULL;
     /* The builtin reads a sentinel in either operand as null; the DAG reads
      * it as null only where its source says so.  So the temporal side is a
      * column or a lowered pair (whose wrap is flagged), and the integer side
@@ -2440,7 +2456,10 @@ static int64_t quote_call_sym(ray_t* e) {
 /* An aggregate's argument for the planner's DAG aggregate: a lowered
  * temporal +/- integer at its root declines, as it did before #1302, and
  * the aggregate keeps the builtin's answer (its type error, its float
- * order, its nulls). */
+ * order, its nulls).  The probes that route an aggregate compile its
+ * argument through here too: a pair over a column reaches none of them
+ * (expr_contains_temporal_arith routes it first), and a pair over a
+ * partition key (#1989) is then routed as before it lowered. */
 static ray_op_t* compile_agg_arg_dag(ray_graph_t* g, ray_t* expr) {
     ray_op_t* r = compile_expr_dag(g, expr);
     return r && (r->flags & OP_FLAG_TEMPORAL_INT) ? NULL : r;
@@ -6646,7 +6665,9 @@ static int is_group_dag_agg_expr_dag_safe(ray_t* expr, ray_t* tbl, ray_t** out_e
          * lowering, then disarm before taking/freeing its owned error. */
         if (inject) ray_alloc_fail_set_for_test(1, 1);
 #endif
-        ray_op_t* op_in = compile_expr_dag(g, agg_arg);
+        /* as the planner compiles it: a partition key's lowered pair at
+         * the root (#1989) declines to the per-group builtin, as before */
+        ray_op_t* op_in = compile_agg_arg_dag(g, agg_arg);
 #ifdef DEBUG
         if (inject) ray_alloc_fail_set_for_test(0, 0);
 #endif
@@ -6670,7 +6691,7 @@ static bool group_agg_arg_has_no_node(ray_t* expr, ray_t* tbl) {
     if (!arg || arg->type != RAY_LIST) return false;
     ray_graph_t* g = ray_graph_new(tbl);
     if (!g) return false;
-    bool none = !compile_expr_dag(g, arg);
+    bool none = !compile_agg_arg_dag(g, arg);
     ray_t* err = graph_take_compile_err(g);
     ray_graph_free(g);
     if (err) { ray_error_free(err); return false; }
@@ -26693,7 +26714,7 @@ static bool select_agg_arg_group_local(ray_t* a, ray_t* tbl, bool running) {
     if (expr_contains_temporal_arith(a, tbl)) return false;
     ray_graph_t* pg = ray_graph_new(tbl);
     if (!pg) return false;
-    ray_op_t* op = compile_expr_dag(pg, a);
+    ray_op_t* op = compile_agg_arg_dag(pg, a);
     bool ok = op && (running ? ray_group_expr_whole_table_ok(pg, op->id)
                              : ray_group_expr_rowlocal_ok(pg, op->id));
     ray_t* err = graph_take_compile_err(pg);
