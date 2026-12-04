@@ -607,9 +607,7 @@ static int conn_tx_drain_blocking(ray_poll_t* poll, ray_selector_t* sel,
             conn_send_all(sel, buf->data + buf->offset, (size_t)rem,
                           deadline_ms) < 0)
             return -1;
-        sel->tx.buf = buf->next;
-        buf->next = NULL;
-        ray_poll_buf_free(buf);
+        ray_poll_tx_pop(sel);
     }
     ray_poll_tx_cancel(poll, sel);
     return 0;
@@ -3522,19 +3520,11 @@ static void conn_tx_limits(ray_selector_t* sel, int64_t* bytes, int64_t* frames)
 }
 
 /* Bytes still to be written across the queue, and the number of queued
- * frames.  Saturates at INT64_MAX rather than overflowing. */
+ * frames: the totals the queue keeps as frames join and leave it. */
 static int64_t conn_tx_pending(ray_selector_t* sel, int64_t* frames_out)
 {
-    int64_t pending = 0, frames = 0;
-    for (ray_poll_buf_t* b = sel ? sel->tx.buf : NULL; b; b = b->next) {
-        if (b->size > b->offset) {
-            int64_t rem = b->size - b->offset;
-            pending = (pending > INT64_MAX - rem) ? INT64_MAX : pending + rem;
-            frames++;
-        }
-    }
-    if (frames_out) *frames_out = frames;
-    return pending;
+    if (frames_out) *frames_out = sel ? sel->tx.queued_frames : 0;
+    return sel ? sel->tx.queued_bytes : 0;
 }
 
 /* Admit `frame` to the queue if the configured backlog allows it. */
@@ -3547,14 +3537,17 @@ static int conn_tx_append(ray_poll_t* poll, ray_selector_t* sel, ray_poll_buf_t*
     conn_tx_limits(sel, &limit_bytes, &limit_frames);
     int64_t frames = 0;
     int64_t pending = conn_tx_pending(sel, &frames);
-    if (add < 0 || pending > limit_bytes - add) return -1;
+    if (pending > limit_bytes - add) return -1;
     if (limit_frames > 0 && frames + 1 > limit_frames) return -1;
 
-    ray_poll_buf_t** tail = &sel->tx.buf;
-    while (*tail) tail = &(*tail)->next;
-    *tail = frame;
+    frame->next = NULL;
+    if (sel->tx.buf) sel->tx.tail->next = frame;
+    else             sel->tx.buf = frame;
+    sel->tx.tail = frame;
+    sel->tx.queued_frames = frames + 1;
 
     int64_t now = pending + add;
+    sel->tx.queued_bytes = now;
     if (now > sel->tx.hwm_bytes) sel->tx.hwm_bytes = now;
     if (poll && now > poll->tx_hwm_bytes) poll->tx_hwm_bytes = now;
     return 0;

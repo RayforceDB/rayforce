@@ -897,6 +897,222 @@ static test_result_t test_mcast_sync_reply_after_queued_frame(void) {
     PASS();
 }
 
+#if !defined(RAY_OS_WINDOWS)
+/* Integer `key` of the dict `src` answers over `h`; -1 when it answers none. */
+static int64_t send_dict_i64(int64_t h, const char* src, const char* key) {
+    ray_t* d = send_str(h, src);
+    int64_t v = d && !RAY_IS_ERR(d) ? dict_i64(d, key) : -1;
+    drop(d);
+    return v;
+}
+
+static int64_t handle_i64(int64_t hp, int64_t sh, const char* key) {
+    char src[64];
+    snprintf(src, sizeof(src), "(.ipc.handle %lld)", (long long)sh);
+    return send_dict_i64(hp, src, key);
+}
+
+/* The most a socket's send buffer holds here: the server sets none of its
+ * own, so a new one starts at tcp_wmem's default and grows to its ceiling at
+ * most, whichever is larger.  Where /proc does not say (macOS), 4 MiB. */
+static int64_t sndbuf_max(void) {
+    long long lo, def = 0, max = 0;
+    FILE* f = fopen("/proc/sys/net/ipv4/tcp_wmem", "r");
+    if (f) {
+        if (fscanf(f, "%lld %lld %lld", &lo, &def, &max) != 3) def = max = 0;
+        fclose(f);
+    }
+    long long m = def > max ? def : max;
+    return m > 0 ? m : 4LL << 20;
+}
+
+/* The elements (8 bytes each) of a payload no socket here takes whole: a
+ * megabyte past the send buffer, while a subscriber fixes its receive buffer
+ * at 256 KiB (which the system clamps to net.core.rmem_max and doubles, 512
+ * KiB at most), so each frame of a backlog leaves in several writes.  Past 16
+ * MiB the frames grow no further, and may then go whole. */
+static int64_t backlog_frame_elems(void) {
+    int64_t m = sndbuf_max();
+    if (m > (16LL << 20)) m = 16LL << 20;
+    return (m + (1LL << 20)) / 8;
+}
+
+/* The subscriber's side: `upd` counts the frames and checks that each
+ * payload's first element follows the last one's; the close hook names the
+ * connection that ended. */
+static const char* g_backlog_hooks =
+    "(do (set _mc_count 0) (set _mc_bad 0) (set _mc_next 0) (set _mc_closed -1)"
+    " (set upd (fn [topic seq payload]"
+    "   (if (== (first payload) _mc_next) 0 (set _mc_bad (+ _mc_bad 1)))"
+    "   (set _mc_next (+ (first payload) 1)) (set _mc_count (+ _mc_count 1))))"
+    " (set .ipc.on.close (fn [h] (set _mc_closed h))) 1)";
+
+/* Subscribe `h` to `topic` with its receive buffer fixed at `rcv` bytes, so
+ * that it does not grow while the subscriber does not read.  The server's
+ * handle for the connection, or less than 0. */
+static int64_t backlog_sub(int64_t h, const char* topic, int rcv) {
+    ray_selector_t* sel = ray_poll_get((ray_poll_t*)ray_runtime_get_poll(), h);
+    if (!sel || setsockopt((int)sel->fd, SOL_SOCKET, SO_RCVBUF, &rcv, sizeof rcv) != 0) return -1;
+    char src[96];
+    snprintf(src, sizeof src, "(do (.mc.sub \"%s\" null) (.ipc.handle))", topic);
+    return send_i64(h, src);
+}
+
+/* Have the server publish on `topic` while `cond` holds, `cap` times at most,
+ * in one request (so nothing leaves its queues meanwhile), evaluating `after`
+ * after each: payloads of `len` elements counting up from its _base, which
+ * moves past them, so the subscriber's `upd` sees each first element follow
+ * the last.  The number published. */
+static int64_t pub_while(int64_t hp, const char* topic, const char* cond, const char* after,
+                         int64_t cap, int64_t len) {
+    char src[640];
+    snprintf(src, sizeof src,
+             "(do (set _k 0) (while (and (< _k %lld) %s)"
+             " (.mc.pub \"%s\" (+ (+ _base _k) (til %lld))) %s (set _k (+ _k 1)))"
+             " (set _base (+ _base _k)) _k)",
+             (long long)cap, cond, topic, (long long)len, after);
+    return send_i64(hp, src);
+}
+
+/* ... until `want` frames wait for server handle `sh`. */
+static int64_t pub_until_queued(int64_t hp, const char* topic, int64_t sh, int want, int64_t len) {
+    char cond[128];
+    snprintf(cond, sizeof cond, "(< (at (.ipc.handle %lld) 'queued_frames) %d)", (long long)sh, want);
+    return pub_while(hp, topic, cond, "", 64, len);
+}
+
+/* ... until a subscriber is dropped.  While server handle `sh` (if not
+ * negative) is still there, _q holds the bytes queued for it after each
+ * publication and _p those before. */
+static int64_t pub_until_dropped(int64_t hp, const char* topic, int64_t sh, int64_t cap, int64_t len) {
+    if (send_i64(hp, "(do (set _d (at (.mc.stats) 'dropped)) (set _p 0) (set _q 0) 1)") != 1) return -1;
+    char after[160] = "";
+    if (sh >= 0)
+        snprintf(after, sizeof after, "(if (== _d (at (.mc.stats) 'dropped))"
+                 " (do (set _p _q) (set _q (at (.ipc.handle %lld) 'queued_bytes))) 0)", (long long)sh);
+    return pub_while(hp, topic, "(== _d (at (.mc.stats) 'dropped))", after, cap, len);
+}
+
+/* A subscriber's transmit queue keeps its byte and frame totals as frames
+ * join it, leave it whole (a blocking drain before a reply) or piece by piece
+ * (write readiness: no frame fits the socket buffers, so each leaves in
+ * several writes), so the totals (.ipc.handle h) reports and the frame limit
+ * acts on stay exact across fill-and-drain rounds, and frames leave in the
+ * order published.  The subscriber reads nothing while the server publishes. */
+static test_result_t backlog_totals_on(uint16_t port) {
+    ray_ipc_xport_policy_set(RAY_IPC_XPORT_TCP);   /* the socket buffers are what fills */
+    TEST_ASSERT_EQ_I(eval_i64(g_backlog_hooks), 1);
+    int64_t len = backlog_frame_elems();
+    int64_t h1 = connect_retry(port), hp = connect_retry(port);
+    TEST_ASSERT_TRUE(h1 >= 0 && hp >= 0);
+    int64_t s1 = backlog_sub(h1, "ord", 262144);
+    TEST_ASSERT(s1 >= 0, "subscribed");
+    TEST_ASSERT_EQ_I(send_i64(hp, "(do (set _base 0) 1)"), 1);
+
+    /* Round 1: three frames wait, the first part-written; a request from the
+     * subscriber drains them whole before the reply goes out. */
+    int64_t n1 = pub_until_queued(hp, "ord", s1, 3, len);
+    TEST_ASSERT(n1 >= 3 && n1 < 64, "a backlog formed");
+    int64_t qb = handle_i64(hp, s1, "queued_bytes");
+    TEST_ASSERT_EQ_I(handle_i64(hp, s1, "queued_frames"), 3);
+    TEST_ASSERT(qb > 2 * len * 8 && qb <= 3 * (len * 8 + 200), "queued bytes match the queued frames");
+    TEST_ASSERT(handle_i64(hp, s1, "hwm_bytes") >= qb, "high-water mark covers the backlog");
+    TEST_ASSERT_EQ_I(send_i64(h1, "(+ 21 21)"), 42);
+    TEST_ASSERT_EQ_I(pump_until("_mc_count", n1), n1);
+    TEST_ASSERT_EQ_I(handle_i64(hp, s1, "queued_frames"), 0);
+    TEST_ASSERT_EQ_I(handle_i64(hp, s1, "queued_bytes"), 0);
+
+    /* Round 2: the backlog leaves through write readiness, a frame in several
+     * writes, while the subscriber reads. */
+    int64_t n2 = pub_until_queued(hp, "ord", s1, 3, len);
+    TEST_ASSERT(n2 >= 3 && n2 < 64, "a second backlog formed");
+    TEST_ASSERT_EQ_I(handle_i64(hp, s1, "queued_frames"), 3);
+    TEST_ASSERT_EQ_I(pump_until("_mc_count", n1 + n2), n1 + n2);
+    TEST_ASSERT_EQ_I(handle_i64(hp, s1, "queued_frames"), 0);
+    TEST_ASSERT_EQ_I(handle_i64(hp, s1, "queued_bytes"), 0);
+    TEST_ASSERT_EQ_I(eval_i64("_mc_bad"), 0);
+
+    /* Round 3: at most 4 frames may wait.  The publication that would be the
+     * fifth drops the subscriber; the 4 queued frames are discarded with the
+     * connection, so exactly 4 more frames were admitted than the subscriber
+     * received. */
+    char src[96];
+    snprintf(src, sizeof src, "(.ipc.txlimit %lld 1073741824 4)", (long long)s1);
+    TEST_ASSERT_EQ_I(send_dict_i64(hp, src, "frames"), 4);
+    int64_t n3 = pub_until_dropped(hp, "ord", -1, 64, len);
+    TEST_ASSERT(n3 > 4 && n3 < 64, "the frame limit dropped the subscriber");
+    snprintf(src, sizeof src, "(if (== _mc_closed %lld) 1 0)", (long long)h1);
+    TEST_ASSERT_EQ_I(pump_until(src, 1), 1);
+    TEST_ASSERT_EQ_I(send_dict_i64(hp, "(.mc.stats)", "dropped"), 1);
+    TEST_ASSERT_EQ_I(send_dict_i64(hp, "(.mc.stats)", "delivered") - eval_i64("_mc_count"), 4);
+    TEST_ASSERT_EQ_I(eval_i64("_mc_bad"), 0);
+    ray_ipc_close(hp);
+    PASS();
+}
+
+/* The byte limit acts on the queue's running total: a subscriber limited to
+ * 64 KiB is dropped by the frame that would take its backlog past it, and the
+ * backlog it reached lies within one frame below the limit.  A second
+ * subscriber that hangs up with frames queued is torn down with them: its
+ * handle goes, and the server's heap gives back what its queue held. */
+static test_result_t backlog_bytes_on(uint16_t port) {
+    ray_ipc_xport_policy_set(RAY_IPC_XPORT_TCP);
+    TEST_ASSERT_EQ_I(eval_i64(g_backlog_hooks), 1);
+    int64_t len = backlog_frame_elems();
+    int64_t h1 = connect_retry(port), h2 = connect_retry(port), hp = connect_retry(port);
+    TEST_ASSERT_TRUE(h1 >= 0 && h2 >= 0 && hp >= 0);
+    int64_t s1 = backlog_sub(h1, "lim", 262144), s2 = backlog_sub(h2, "gone", 262144);
+    TEST_ASSERT_TRUE(s1 >= 0 && s2 >= 0);
+    TEST_ASSERT_EQ_I(send_i64(hp, "(do (set _base 0) 1)"), 1);
+
+    /* The second subscriber hangs up with two frames queued; the server tears
+     * the connection down when it notices, and its heap (blocks and direct
+     * mappings) gives back the frames, which held 4 times the slack allowed. */
+    TEST_ASSERT(send_i64(hp, "(set _live (+ (at (.sys.mem) 'bytes-allocated) (at (.sys.mem) 'direct-bytes)))") > 0,
+                "the server's heap");
+    int64_t ng = pub_until_queued(hp, "gone", s2, 2, len);
+    TEST_ASSERT(ng >= 2 && ng < 64, "a backlog formed");
+    TEST_ASSERT_EQ_I(handle_i64(hp, s2, "queued_frames"), 2);
+    ray_ipc_close(h2);
+    char src[256];
+    snprintf(src, sizeof src, "(if (and (== (count (.ipc.handles)) 2) (< (- (+ (at (.sys.mem) 'bytes-allocated)"
+             " (at (.sys.mem) 'direct-bytes)) _live) %lld)) 1 0)", (long long)(len * 4));
+    TEST_ASSERT_EQ_I(send_until(hp, src, 1), 1);
+
+    snprintf(src, sizeof src, "(.ipc.txlimit %lld 65536 0)", (long long)s1);
+    TEST_ASSERT_EQ_I(send_dict_i64(hp, src, "bytes"), 65536);
+    TEST_ASSERT_EQ_I(send_i64(hp, "(do (set _base 0) (set _d0 (at (.mc.stats) 'delivered)) 1)"), 1);
+    TEST_ASSERT_EQ_I(eval_i64("(do (set _mc_next 0) (set _mc_count 0) 1)"), 1);
+    /* Frames of 8000-8200 bytes, until one would take the backlog past the
+     * limit once the socket buffers (the send buffer whole, small frames
+     * being cheap) are full. */
+    int64_t cap = (sndbuf_max() + (1LL << 20)) / 8000 + 64;
+    int64_t nl = pub_until_dropped(hp, "lim", s1, cap, 1000);
+    TEST_ASSERT(nl > 0 && nl < cap, "the byte limit dropped the subscriber");
+    int64_t delivered = send_i64(hp, "(- (at (.mc.stats) 'delivered) _d0)");
+    /* The backlog the refused frame found, and the last whole frame admitted
+     * (of its size): the refused one would have taken it past the limit, and
+     * nothing before it did. */
+    int64_t q = send_i64(hp, "_q"), fr = send_i64(hp, "(- _q _p)");
+    TEST_ASSERT(fr > 8000 && fr < 8200, "a frame's bytes");
+    TEST_ASSERT(q > 65536 - fr && q <= 65536, "the limit refused the frame that would pass it, and only that");
+    snprintf(src, sizeof src, "(if (== _mc_closed %lld) 1 0)", (long long)h1);
+    TEST_ASSERT_EQ_I(pump_until(src, 1), 1);
+    TEST_ASSERT_EQ_I(send_dict_i64(hp, "(.mc.stats)", "dropped"), 1);
+    /* What was admitted and never arrived was what the backlog held: whole
+     * frames behind a head part-written or whole. */
+    TEST_ASSERT_EQ_I(delivered - eval_i64("_mc_count"), (q + fr - 1) / fr);
+    TEST_ASSERT_EQ_I(eval_i64("_mc_bad"), 0);
+    ray_ipc_close(hp);
+    PASS();
+}
+static test_result_t test_mcast_backlog_totals_and_order(void) { return with_server("/tmp/mcast_backlog", backlog_totals_on); }
+static test_result_t test_mcast_backlog_bytes_limit(void)      { return with_server("/tmp/mcast_backlog_bytes", backlog_bytes_on); }
+#else
+static test_result_t test_mcast_backlog_totals_and_order(void) { SKIP("test/serve.sh needs a POSIX shell"); }
+static test_result_t test_mcast_backlog_bytes_limit(void)      { SKIP("test/serve.sh needs a POSIX shell"); }
+#endif
+
 static test_result_t on_rings(test_result_t (*t)(void)) {
 #if defined(__linux__)
     if (!*ray_shm_host_identity()) SKIP("this host names no boot identity: no shared memory");
@@ -936,6 +1152,8 @@ const test_entry_t mcast_entries[] = {
     { "mcast/failed_send_defers_close",   test_mcast_failed_send_defers_close,   mcast_setup, mcast_teardown },
     { "mcast/shared_frame_across_subs",   test_mcast_shared_frame_across_subscribers, mcast_setup, mcast_teardown },
     { "mcast/txlimit_overflow_disconnects", test_mcast_txlimit_overflow_disconnects, mcast_setup, mcast_teardown },
+    { "mcast/backlog_totals_and_order",   test_mcast_backlog_totals_and_order,   mcast_setup, mcast_teardown },
+    { "mcast/backlog_bytes_limit",        test_mcast_backlog_bytes_limit,        mcast_setup, mcast_teardown },
     { "ipc/connect_compress_override",    test_ipc_connect_compress_override,    mcast_setup, mcast_teardown },
     { NULL, NULL, NULL, NULL },
 };

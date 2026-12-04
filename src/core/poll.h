@@ -138,6 +138,12 @@ struct ray_selector {
         int64_t         limit_bytes;   /* per-connection backlog override; 0 = process default */
         int64_t         limit_frames;  /* idem; 0 = process default (which may be unlimited) */
         int64_t         hwm_bytes;     /* largest backlog ever queued on this connection */
+        /* Kept with the queue so admitting a frame need not walk it: the
+         * last node (valid while buf is set), the bytes still to be
+         * written across the queue, and the number of queued nodes. */
+        ray_poll_buf_t* tail;
+        int64_t         queued_bytes;
+        int64_t         queued_frames;
     } tx;
     /* The transport this connection moved to, or NULL while on its socket.
      * Owned by the selector: deregistering it destroys the transport and
@@ -266,6 +272,9 @@ ray_poll_buf_t*   ray_poll_buf_from_frame(ray_poll_frame_t* f); /* node holding 
 void            ray_poll_tx_request(ray_poll_t* poll, ray_selector_t* sel);
 void            ray_poll_tx_cancel(ray_poll_t* poll, ray_selector_t* sel);
 int             ray_poll_tx_flush(ray_poll_t* poll, ray_selector_t* sel);
+/* Unlink and free the head of the transmit queue (which must not be
+ * empty); whatever of it was not written leaves the queue's totals with it. */
+void            ray_poll_tx_pop(ray_selector_t* sel);
 
 /* ===== Transports ===== */
 
