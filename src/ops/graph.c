@@ -1642,6 +1642,28 @@ ray_op_t* ray_date_trunc(ray_graph_t* g, ray_op_t* col, int64_t field) {
     return &g->nodes[ext->base.id];
 }
 
+/* The node holds the zone's index with the mode above it; out_type follows
+ * from the mode and is not what the executor reads.  A column that is not a TIMESTAMP is
+ * built anyway and fails at execution with the type error. */
+ray_op_t* ray_tz_shift(ray_graph_t* g, ray_op_t* col, int32_t zone, int mode) {
+    uint32_t col_id = col->id;
+    uint32_t est = col->est_rows;
+
+    ray_op_ext_t* ext = graph_alloc_ext_node(g);
+    if (!ext) return NULL;
+    col = &g->nodes[col_id];  /* re-resolve after potential realloc */
+
+    ext->base.opcode = OP_TZ_SHIFT;
+    ext->base.arity = 1;
+    ext->base.in_id[0] = col->id;
+    ext->base.out_type = mode == RTE_TZ_OFFSET ? RAY_TIMESPAN : RAY_TIMESTAMP;
+    ext->base.est_rows = est;
+    ext->sym = (int64_t)mode << 32 | zone;
+
+    g->nodes[ext->base.id] = ext->base;
+    return &g->nodes[ext->base.id];
+}
+
 /* --------------------------------------------------------------------------
  * Multi-table support
  * -------------------------------------------------------------------------- */

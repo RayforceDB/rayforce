@@ -2639,6 +2639,28 @@ ray_op_t* compile_expr_dag(ray_graph_t* g, ray_t* expr) {
     return dag_temporal_int_readers_ok(g, base) ? &g->nodes[r->id] : NULL;
 }
 
+/* The id of the symbol a quoted-symbol argument names, 'month or
+ * (quote month); -1 for anything else. */
+static int64_t dag_quoted_sym(ray_t* u) {
+    if (u && u->type == -RAY_SYM && (u->attrs & ATTR_QUOTED)) return u->i64;
+    return quote_call_sym(u);
+}
+
+/* dag_quoted_sym for an argument the compiler would take as a literal name
+ * (a zone, a choice), -1 when the query reads it otherwise: a tick-quoted
+ * symbol that names an earlier projection or a column of the from-table is
+ * that projection or column in a query (compile_expr_dag_node), not the
+ * name, so the call is left to the evaluator, which reads it the same way.
+ * (quote X) is the name itself in both. */
+static int64_t dag_literal_sym(ray_graph_t* g, ray_t* u) {
+    int64_t sym = dag_quoted_sym(u);
+    if (sym < 0 || !(u->type == -RAY_SYM && (u->attrs & ATTR_QUOTED)) || g->cexpr_helper_depth) return sym;
+    if (sel_alias_lookup(g, sym)) return -1;
+    ray_col_meta_t lm;
+    if (g->table && g->table->type == RAY_TABLE && ray_table_col_meta(g->table, sym, &lm)) return -1;
+    return sym;
+}
+
 /* A name the query compiles that holds a lazy value (a local a compiled
  * frame's window bound): read here and compiled as its concrete constant,
  * as the same name holding that value would be (#1868).  The handle itself
@@ -3126,24 +3148,36 @@ static ray_op_t* compile_expr_dag_node(ray_graph_t* g, ray_t* expr) {
             return ray_cast(g, r, temporal);
         }
 
+        /* (.time.tz.local 'Zone x), (.time.tz.offset 'Zone x) — a UTC instant
+         * on a zone's wall clock, or the zone's offset at it — and
+         * (.time.tz.utc 'Zone 'earlier|'later x), a wall clock's instant.
+         * The zone and the choice are quoted symbols; a zone the database
+         * lacks, or a choice that is neither, declines the compile so the
+         * evaluator raises the error. */
+        bool tz_utc = fname_len == 12 && memcmp(fname, ".time.tz.utc", 12) == 0;
+        if (tz_utc || (fname_len == 14 && memcmp(fname, ".time.tz.local", 14) == 0) ||
+            (fname_len == 15 && memcmp(fname, ".time.tz.offset", 15) == 0)) {
+            if (n != (tz_utc ? 4 : 3)) return NULL;
+            int mode = tz_utc ? ray_temporal_tz_choice(dag_literal_sym(g, elems[2]))
+                     : fname_len == 15 ? RTE_TZ_OFFSET : RTE_TZ_LOCAL;
+            if (mode < 0) return NULL;
+            int64_t zone_sym = dag_literal_sym(g, elems[1]);
+            int32_t zone = zone_sym < 0 ? -1 : ray_temporal_tz_index(zone_sym);
+            if (zone < 0) return NULL;
+            ray_op_t* col = compile_expr_dag(g, elems[n - 1]);
+            if (!col) return NULL;
+            return ray_tz_shift(g, col, zone, mode);
+        }
+
         /* (trunc 'unit x) — calendar / clock truncation, in x's own type.
          * The unit is a quoted symbol, 'month or (quote month); an unknown
          * unit, or a column whose type the unit does not fit, declines the
          * compile so the evaluator raises the error. */
         if (fname_len == 5 && memcmp(fname, "trunc", 5) == 0) {
             if (n != 3) return NULL;
-            ray_t* u = elems[1];
-            bool quoted = u && u->type == -RAY_SYM && (u->attrs & ATTR_QUOTED);
-            if (!quoted && u && u->type == RAY_LIST && u->len == 2) {
-                ray_t** ue = (ray_t**)ray_data(u);
-                ray_t* qs = (ue[0] && ue[0]->type == -RAY_SYM) ? ray_sym_str(ue[0]->i64) : NULL;
-                if (qs && ray_str_len(qs) == 5 && memcmp(ray_str_ptr(qs), "quote", 5) == 0) {
-                    u = ue[1];
-                    quoted = u && u->type == -RAY_SYM;
-                }
-            }
-            if (!quoted) return NULL;
-            ray_t* us = ray_sym_str(u->i64);
+            int64_t unit_sym = dag_quoted_sym(elems[1]);
+            if (unit_sym < 0) return NULL;
+            ray_t* us = ray_sym_str(unit_sym);
             int unit = us ? ray_temporal_unit_from_name(ray_str_ptr(us), ray_str_len(us)) : -1;
             if (unit < 0) return NULL;
             ray_op_t* col = compile_expr_dag(g, elems[2]);
@@ -7639,7 +7673,7 @@ static bool key_range_op_rowwise(uint16_t opc) {
     case OP_LIKE: case OP_ILIKE: case OP_UPPER: case OP_LOWER:
     case OP_STRLEN: case OP_SUBSTR: case OP_REPLACE: case OP_TRIM:
     case OP_CONCAT: case OP_STR_FIND:
-    case OP_EXTRACT: case OP_DATE_TRUNC:
+    case OP_EXTRACT: case OP_DATE_TRUNC: case OP_TZ_SHIFT:
         return true;
     default:
         return false;
