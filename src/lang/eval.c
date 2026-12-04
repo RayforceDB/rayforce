@@ -2474,6 +2474,18 @@ static ray_t* tempms_arith(uint16_t dag_opcode, ray_t* left, ray_t* right, int64
     return out;
 }
 
+/* The pass for a planned DATE or TIMESTAMP +/- TIME node (the executor,
+ * src/ops/expr.c): two vectors of one length, or a vector and an atom. */
+ray_t* ray_date_time_arith(uint16_t opcode, ray_t* left, ray_t* right) {
+    bool lvec = ray_is_vec(left), rvec = ray_is_vec(right);
+    if (lvec && rvec && left->len != right->len)
+        return ray_error("length", "expr eval: binary op operand lengths must match, got %lld and %lld",
+                         (long long)left->len, (long long)right->len);
+    int64_t len = lvec ? left->len : rvec ? right->len : 1;
+    ray_t* r = tempms_arith(opcode, left, right, len);
+    return r ? r : ray_error("nyi", "expr eval: not a DATE or TIMESTAMP +/- TIME pair");
+}
+
 /* An element-wise op over a value that holds one list at several positions
  * maps that list once (#1627): the result for a shared list (and the
  * other operand, and the op) is kept for the rest of the outermost map and

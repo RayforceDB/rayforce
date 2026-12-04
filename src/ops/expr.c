@@ -1729,6 +1729,34 @@ static void expr_xbar_guards(ray_graph_t* g, ray_op_t* root, ray_expr_t* out,
     }
 }
 
+/* DATE or TIMESTAMP +/- TIME by its operands' planned types: the pair
+ * dag_temporal_time_arith (src/ops/query.c) plants as one + or - node.  No
+ * fused instruction computes it (a DATE sum is exact, the null outside the
+ * TIMESTAMP range), so the fused compiler leaves such a node to
+ * exec_elementwise_binary, which runs the builtin's typed pass. */
+static bool ew_date_time_pair(uint16_t opcode, int8_t lt, int8_t rt) {
+    if (opcode != OP_ADD && opcode != OP_SUB) return false;
+    if ((lt == RAY_DATE || lt == RAY_TIMESTAMP) && rt == RAY_TIME) return true;
+    return opcode == OP_ADD && lt == RAY_TIME && (rt == RAY_DATE || rt == RAY_TIMESTAMP);
+}
+
+/* A constant operand as an atom of its planned temporal type t (a constant
+ * payload may be held in another integer width); a vector is itself. */
+static ray_t* ew_temporal_atom(ray_t* x, int8_t t, ray_t* buf) {
+    if (!ray_is_atom(x)) return x;
+    int64_t v;
+    switch (x->type) {
+    case -RAY_I32: case -RAY_DATE: case -RAY_TIME:
+        v = x->i32 == NULL_I32 ? NULL_I64 : x->i32; break;
+    default: v = x->i64; break;
+    }
+    memset(buf, 0, sizeof *buf);
+    buf->type = (int8_t)-t;
+    if (t == RAY_TIMESTAMP) buf->i64 = v;
+    else buf->i32 = v == NULL_I64 ? NULL_I32 : (int32_t)v;
+    return buf;
+}
+
 /* Compile expression DAG into flat instruction array.
  * Returns true on success. Only compiles element-wise subtrees. */
 bool expr_compile(ray_graph_t* g, ray_t* tbl, ray_op_t* root, ray_expr_t* out, ray_t** err) {
@@ -1814,6 +1842,10 @@ bool expr_compile(ray_graph_t* g, ray_t* tbl, ray_op_t* root, ray_expr_t* out, r
             int8_t type = n->out_type;
             if (RAY_IS_PARTED(type)) type = (int8_t)RAY_PARTED_BASETYPE(type);
             if (type == RAY_TIMESPAN) EXPR_BAIL(EXPR_BAIL_ROOT);
+            if (n->arity == 2 && n->in_id[0] < nc && n->in_id[1] < nc &&
+                ew_date_time_pair(n->opcode, g->nodes[n->in_id[0]].out_type,
+                                  g->nodes[n->in_id[1]].out_type))
+                EXPR_BAIL(EXPR_BAIL_ROOT);
             bool cmp = n->arity == 2 && n->opcode >= OP_EQ && n->opcode <= OP_GE;
             bool eqne = n->arity == 2 && (n->opcode == OP_EQ || n->opcode == OP_NE);
             for (int i = 0; i < n->arity; i++) {
@@ -6434,6 +6466,13 @@ ray_t* exec_elementwise_binary(ray_graph_t* g, ray_op_t* op, ray_t* lhs, ray_t* 
     if (!rhs || RAY_IS_ERR(rhs)) return rhs;
     int8_t left_type = g->nodes[op->in_id[0]].out_type;
     int8_t right_type = g->nodes[op->in_id[1]].out_type;
+    if (ew_date_time_pair(op->opcode, left_type, right_type)) {
+        /* a planned DATE or TIMESTAMP +/- TIME (dag_temporal_time_arith):
+         * the builtin's typed pass, a literal side retagged to its type */
+        ray_t la, ra;
+        return ray_date_time_arith(op->opcode, ew_temporal_atom(lhs, left_type, &la),
+                                   ew_temporal_atom(rhs, right_type, &ra));
+    }
     if (ray_has_timespan(lhs) || ray_has_timespan(rhs) ||
         left_type == RAY_TIMESPAN || right_type == RAY_TIMESPAN ||
         (op->opcode == OP_SUB && left_type == right_type &&

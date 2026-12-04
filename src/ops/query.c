@@ -589,6 +589,18 @@ static ray_op_t* dag_temporal_mod(ray_graph_t* g, const char* name, size_t len,
     return ray_cast(g, m, lt);
 }
 
+/* The node dag_temporal_time_arith (below) plants.  What reads it beyond
+ * that node's own readers stays with the builtin, as before the pair was
+ * lowered: a comparison of it is refused quietly (the builtin compares the
+ * cells only on the rows there are, none in an empty table, where a plan
+ * raises the type error up front), and a temporal +/- integer or a
+ * difference does not lower over it (a comparison of their value would
+ * raise so). */
+static bool dag_is_date_time_node(const ray_op_t* n) {
+    return (n->flags & OP_FLAG_TEMPORAL_INT) && n->out_type == RAY_TIMESTAMP &&
+           (n->opcode == OP_ADD || n->opcode == OP_SUB);
+}
+
 /* `(+ temporal int)`, `(+ int temporal)`, `(- temporal int)` and
  * `(- int time)` (#1302).  The builtins add the raw day / millisecond /
  * nanosecond count and the integer, wrapped to the temporal lane (a DATE
@@ -637,6 +649,7 @@ static ray_op_t* dag_temporal_int_arith(ray_graph_t* g, const char* name, size_t
      * reads its rows a partition at a time as that type's column. */
     bool tkey = tv->opcode == OP_SCAN && tv->out_type == RAY_MAPCOMMON;
     if ((tv->out_type != tt && !tkey) || xv->out_type != xt) return NULL;
+    if (dag_is_date_time_node(tv)) return NULL;
     /* Over a partition key the sum is planned in the integer side's width,
      * not widened to the key's lane: it is right only when that is the
      * key's own lane, I32 beside a DATE or TIME (an I64 literal is planned
@@ -730,6 +743,7 @@ static ray_op_t* dag_temporal_diff(ray_graph_t* g, const char* name, size_t len,
             consts++;
             continue;
         }
+        if (dag_is_date_time_node(v)) return NULL;
         bool key = v->opcode == OP_SCAN && v->out_type == RAY_MAPCOMMON;
         if (key ? dag_operand_type(g, v) != tt
                 : !((v->opcode == OP_SCAN || (v->flags & OP_FLAG_TEMPORAL_INT)) && v->out_type == tt))
@@ -755,6 +769,52 @@ static ray_op_t* dag_temporal_diff(ray_graph_t* g, const char* name, size_t len,
     c->flags |= OP_FLAG_TEMPORAL_INT;
     g->temporal_int_nodes++;
     return c;
+}
+
+/* `(+ point time)`, `(+ time point)` and `(- point time)` for a DATE or
+ * TIMESTAMP point (#1995): ray_add_fn / ray_sub_fn answer a TIMESTAMP, the
+ * point moved by the TIME's milliseconds; a DATE sum is exact and the null
+ * outside the TIMESTAMP range, a TIMESTAMP sum wraps and reads as null on
+ * the sentinel, and a null on either side is null.  No fused instruction
+ * computes that, so the pair is one + or - node typed TIMESTAMP that the
+ * fused compiler leaves alone and the executor answers with the builtin's
+ * typed pass (ray_date_time_arith, by its operands' types: the node is not
+ * an integer + or -).  It is flagged OP_FLAG_TEMPORAL_INT, so it keeps that
+ * flag's readers (dag_temporal_int_readers_ok) and the aggregate probes
+ * decline it as they decline a lowered temporal +/- integer: anything else
+ * that reads it stays with the builtin, as before.  Each side is a column,
+ * a lowered pair or a non-null literal, not both literals; a partition key,
+ * a parted column, and a pair in an `if` arm stay with the builtin. */
+static ray_op_t* dag_temporal_time_arith(ray_graph_t* g, const char* name, size_t len,
+                                         ray_op_t* left, ray_op_t* right,
+                                         int8_t left_type, int8_t right_type) {
+    if (len != 1 || (name[0] != '+' && name[0] != '-') || g->if_arm_depth > 0) return NULL;
+    bool add = name[0] == '+';
+    bool lp = left_type == RAY_DATE || left_type == RAY_TIMESTAMP;
+    bool rp = right_type == RAY_DATE || right_type == RAY_TIMESTAMP;
+    if (!(lp && right_type == RAY_TIME) && !(add && rp && left_type == RAY_TIME)) return NULL;
+    ray_op_t* side[2] = { left, right };
+    int8_t ty[2] = { left_type, right_type };
+    int consts = 0;
+    for (int i = 0; i < 2; i++) {
+        ray_op_t* v = side[i];
+        if (v->opcode == OP_CONST) {
+            ray_op_ext_t* e = find_ext(g, v->id);
+            ray_t* lit = e ? e->literal : NULL;
+            if (!lit || RAY_IS_ERR(lit) || lit->type != -ty[i] || RAY_ATOM_IS_NULL(lit)) return NULL;
+            consts++;
+            continue;
+        }
+        if (!((v->opcode == OP_SCAN || (v->flags & OP_FLAG_TEMPORAL_INT)) && v->out_type == ty[i]))
+            return NULL;
+    }
+    if (consts == 2) return NULL;
+    ray_op_t* m = add ? ray_add(g, left, right) : ray_sub(g, left, right);
+    if (!m) return NULL;
+    m->out_type = RAY_TIMESTAMP;
+    m->flags |= OP_FLAG_TEMPORAL_INT;
+    g->temporal_int_nodes++;
+    return m;
 }
 
 /* Where a lowered temporal +/- integer may be read (#1302).  Before it was
@@ -3746,6 +3806,11 @@ static ray_op_t* compile_expr_dag_node(ray_graph_t* g, ray_t* expr) {
                 }
                 if (dag_temporal_arith_needs_eval(fname, fname_len, lvt, rvt)) {
                     uint32_t lid = left->id, rid = right->id;
+                    ray_op_t* tm = dag_temporal_time_arith(g, fname, fname_len,
+                                                           left, right, lvt, rvt);
+                    if (tm) return tm;
+                    left = &g->nodes[lid];
+                    right = &g->nodes[rid];
                     ray_op_t* td = dag_temporal_diff(g, fname, fname_len,
                                                      left, right, lvt, rvt);
                     if (td) return td;
@@ -3770,7 +3835,9 @@ static ray_op_t* compile_expr_dag_node(ray_graph_t* g, ray_t* expr) {
                  * (the arm may never be selected) but is not compiled as a
                  * raw compare either: the evaluator takes the expression. */
                 if (!dag_cmp_operands_ok(g, fname, fname_len, left, right, lvt, rvt,
-                                         g->if_arm_depth > 0))
+                                         g->if_arm_depth > 0 ||
+                                         dag_is_date_time_node(left) ||
+                                         dag_is_date_time_node(right)))
                     return NULL;
                 if (fname_len == 3 && memcmp(fname, "pow", 3) == 0 &&
                     (!dag_pow_type_admitted(left->out_type) ||

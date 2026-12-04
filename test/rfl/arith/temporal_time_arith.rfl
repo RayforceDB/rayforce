@@ -1,0 +1,141 @@
+;; @also-unfused
+;; #1995: a DATE or TIMESTAMP plus or minus a TIME in a select plans as one
+;; + or - node typed TIMESTAMP that the executor answers with the builtin's
+;; typed pass (dag_temporal_time_arith, ray_date_time_arith): a DATE sum is
+;; exact and the null outside the TIMESTAMP range, a TIMESTAMP sum wraps and
+;; reads as null on the sentinel, a null on either side is null.  Each side
+;; is a column, a lowered pair or a non-null literal.  A partition key, a
+;; parted column, a pair in an `if` arm, and an expression that reads the
+;; pair other than as an output (a comparison, an aggregate, a temporal
+;; +/- integer over it) stay with the builtin.  Before, every such pair fell
+;; to the per-row evaluator.  Each output answers as the select did then; an
+;; output beside it now answers as on the planned route (below).
+(set QD (as 'DATE (concat (as 'I32 [2147483647 -2147483647 106752 -106752 0 8766 106751]) 0Ni)))
+(set QS (as 'TIMESTAMP (concat [9223372036854775807 -9223372036854775807 1 -1 0 757382400000000000 1000000000000000000] 0Nl)))
+(set QM (as 'TIME (concat (as 'I32 [-86399999 86399999 -763146 1 0 3600000 85636854]) 0Ni)))
+(set Q (table [s v b sp d1 t1 m1 m2] (list ['x 'y 'z 'x 'y 'z 'x 'y] [0 1 2 3 4 5 6 7] [true false true false true false true false] (+ 1D00:00:00.000000000 (* 1000000 (til 8))) QD QS QM (reverse QM))))
+(set E (select {from: Q where: (> 0 1)}))
+(set R (fn [q] (try (repr (eval (parse q))) (fn [e] (format "ERR %" (at e 'code))))))
+
+;; the builtin over the columns: the nulls, the range and the wrap
+(repr (+ (at Q 'd1) (at Q 'm1))) -- "[0Np 0Np 2292.04.10D23:47:16.854000000 0Np 2000.01.01D00:00:00.000000000 2024.01.01D01:00:00.000000000 2292.04.10D23:47:16.854000000 0Np]"
+(repr (- (at Q 'd1) (at Q 'm1))) -- "[0Np 0Np 0Np 0Np 2000.01.01D00:00:00.000000000 2023.12.31D23:00:00.000000000 2292.04.09D00:12:43.146000000 0Np]"
+(repr (+ (at Q 't1) (at Q 'm1))) -- "[2292.04.09D23:47:16.855775807 1707.09.23D00:12:43.144224193 1999.12.31D23:47:16.854000001 2000.01.01D00:00:00.000999999 2000.01.01D00:00:00.000000000 2024.01.01D01:00:00.000000000 2031.09.10D01:33:56.854000000 0Np]"
+(repr (- (at Q 't1) (at Q 'm1))) -- "[1707.09.23D00:12:43.144224191 2292.04.09D23:47:16.855775809 2000.01.01D00:12:43.146000001 1999.12.31D23:59:59.998999999 2000.01.01D00:00:00.000000000 2023.12.31D23:00:00.000000000 2031.09.08D01:59:23.146000000 0Np]"
+
+;; a projection, update, where: and take: equal the builtin over the columns
+(at (select {r: (+ d1 m1) from: Q}) 'r) -- (+ (at Q 'd1) (at Q 'm1))
+(at (update {r: (+ d1 m1) from: Q}) 'r) -- (+ (at Q 'd1) (at Q 'm1))
+(at (select {r: (+ d1 m1) from: Q where: (> v 2)}) 'r) -- (+ (at (select {from: Q where: (> v 2)}) 'd1) (at (select {from: Q where: (> v 2)}) 'm1))
+(at (select {r: (+ d1 m1) from: Q take: 3}) 'r) -- (take (+ (at Q 'd1) (at Q 'm1)) 3)
+(at (select {r: (+ m1 d1) from: Q}) 'r) -- (+ (at Q 'm1) (at Q 'd1))
+(at (update {r: (+ m1 d1) from: Q}) 'r) -- (+ (at Q 'm1) (at Q 'd1))
+(at (select {r: (+ m1 d1) from: Q where: (> v 2)}) 'r) -- (+ (at (select {from: Q where: (> v 2)}) 'm1) (at (select {from: Q where: (> v 2)}) 'd1))
+(at (select {r: (+ m1 d1) from: Q take: 3}) 'r) -- (take (+ (at Q 'm1) (at Q 'd1)) 3)
+(at (select {r: (- d1 m1) from: Q}) 'r) -- (- (at Q 'd1) (at Q 'm1))
+(at (update {r: (- d1 m1) from: Q}) 'r) -- (- (at Q 'd1) (at Q 'm1))
+(at (select {r: (- d1 m1) from: Q where: (> v 2)}) 'r) -- (- (at (select {from: Q where: (> v 2)}) 'd1) (at (select {from: Q where: (> v 2)}) 'm1))
+(at (select {r: (- d1 m1) from: Q take: 3}) 'r) -- (take (- (at Q 'd1) (at Q 'm1)) 3)
+(at (select {r: (- d1 m2) from: Q}) 'r) -- (- (at Q 'd1) (at Q 'm2))
+(at (update {r: (- d1 m2) from: Q}) 'r) -- (- (at Q 'd1) (at Q 'm2))
+(at (select {r: (- d1 m2) from: Q where: (> v 2)}) 'r) -- (- (at (select {from: Q where: (> v 2)}) 'd1) (at (select {from: Q where: (> v 2)}) 'm2))
+(at (select {r: (- d1 m2) from: Q take: 3}) 'r) -- (take (- (at Q 'd1) (at Q 'm2)) 3)
+(at (select {r: (+ d1 12:00:00.000) from: Q}) 'r) -- (+ (at Q 'd1) 12:00:00.000)
+(at (update {r: (+ d1 12:00:00.000) from: Q}) 'r) -- (+ (at Q 'd1) 12:00:00.000)
+(at (select {r: (+ d1 12:00:00.000) from: Q where: (> v 2)}) 'r) -- (+ (at (select {from: Q where: (> v 2)}) 'd1) 12:00:00.000)
+(at (select {r: (+ d1 12:00:00.000) from: Q take: 3}) 'r) -- (take (+ (at Q 'd1) 12:00:00.000) 3)
+(at (select {r: (- 2024.01.01 m1) from: Q}) 'r) -- (- 2024.01.01 (at Q 'm1))
+(at (update {r: (- 2024.01.01 m1) from: Q}) 'r) -- (- 2024.01.01 (at Q 'm1))
+(at (select {r: (- 2024.01.01 m1) from: Q where: (> v 2)}) 'r) -- (- 2024.01.01 (at (select {from: Q where: (> v 2)}) 'm1))
+(at (select {r: (- 2024.01.01 m1) from: Q take: 3}) 'r) -- (take (- 2024.01.01 (at Q 'm1)) 3)
+(at (select {r: (+ t1 m1) from: Q}) 'r) -- (+ (at Q 't1) (at Q 'm1))
+(at (update {r: (+ t1 m1) from: Q}) 'r) -- (+ (at Q 't1) (at Q 'm1))
+(at (select {r: (+ t1 m1) from: Q where: (> v 2)}) 'r) -- (+ (at (select {from: Q where: (> v 2)}) 't1) (at (select {from: Q where: (> v 2)}) 'm1))
+(at (select {r: (+ t1 m1) from: Q take: 3}) 'r) -- (take (+ (at Q 't1) (at Q 'm1)) 3)
+(at (select {r: (+ m1 t1) from: Q}) 'r) -- (+ (at Q 'm1) (at Q 't1))
+(at (update {r: (+ m1 t1) from: Q}) 'r) -- (+ (at Q 'm1) (at Q 't1))
+(at (select {r: (+ m1 t1) from: Q where: (> v 2)}) 'r) -- (+ (at (select {from: Q where: (> v 2)}) 'm1) (at (select {from: Q where: (> v 2)}) 't1))
+(at (select {r: (+ m1 t1) from: Q take: 3}) 'r) -- (take (+ (at Q 'm1) (at Q 't1)) 3)
+(at (select {r: (- t1 m1) from: Q}) 'r) -- (- (at Q 't1) (at Q 'm1))
+(at (update {r: (- t1 m1) from: Q}) 'r) -- (- (at Q 't1) (at Q 'm1))
+(at (select {r: (- t1 m1) from: Q where: (> v 2)}) 'r) -- (- (at (select {from: Q where: (> v 2)}) 't1) (at (select {from: Q where: (> v 2)}) 'm1))
+(at (select {r: (- t1 m1) from: Q take: 3}) 'r) -- (take (- (at Q 't1) (at Q 'm1)) 3)
+(at (select {r: (+ t1 00:00:00.001) from: Q}) 'r) -- (+ (at Q 't1) 00:00:00.001)
+(at (update {r: (+ t1 00:00:00.001) from: Q}) 'r) -- (+ (at Q 't1) 00:00:00.001)
+(at (select {r: (+ t1 00:00:00.001) from: Q where: (> v 2)}) 'r) -- (+ (at (select {from: Q where: (> v 2)}) 't1) 00:00:00.001)
+(at (select {r: (+ t1 00:00:00.001) from: Q take: 3}) 'r) -- (take (+ (at Q 't1) 00:00:00.001) 3)
+(at (select {r: (+ (+ d1 1) m1) from: Q}) 'r) -- (+ (+ (at Q 'd1) 1) (at Q 'm1))
+(at (update {r: (+ (+ d1 1) m1) from: Q}) 'r) -- (+ (+ (at Q 'd1) 1) (at Q 'm1))
+(at (select {r: (+ (+ d1 1) m1) from: Q where: (> v 2)}) 'r) -- (+ (+ (at (select {from: Q where: (> v 2)}) 'd1) 1) (at (select {from: Q where: (> v 2)}) 'm1))
+(at (select {r: (+ (+ d1 1) m1) from: Q take: 3}) 'r) -- (take (+ (+ (at Q 'd1) 1) (at Q 'm1)) 3)
+
+;; beside other outputs: an `if` raises the error it raises on the planned
+;; route (type for mixed branch types, length for a vector arm of another
+;; length), where the pair used to take the whole select to the per-row
+;; evaluator, which made it a LIST column; an output the DAG still declines
+;; (TIME minus TIME) takes the select there as before
+(R "(select {n: (if (> v 1) 'hi 0) from: Q})") -- "ERR type"
+(R "(select {n: (if (> v 1) 'hi 0) from: Q where: (> v 3)})") -- "ERR type"
+(R "(select {n: (if (> v 1) 'hi 0) d: (+ d1 m1) from: Q})") -- "ERR type"
+(R "(select {d: (- t1 m1) n: (if b \"a\" 0) from: Q})") -- "ERR type"
+(R "(select {n: (if (> v 1) 'hi 0) d: (+ 2024.01.01 m1) from: Q where: (> v 3)})") -- "ERR type"
+;; as beside a DATE difference
+(R "(select {n: (if (> v 1) [1 2] 0) d: (- d1 d1) from: Q})") -- "ERR length"
+(R "(select {n: (if (> v 1) [1 2] 0) d: (+ d1 m1) from: Q})") -- "ERR length"
+(R "(select {d: (- t1 m1) n: (if b [1 2] 0) from: Q where: (> v 0)})") -- "ERR length"
+(R "(select {n: (if (> v 1) [1 2] 0) d: (+ d1 m1) from: Q take: 2})") -- "ERR length"
+(type (at (select {n: (if (> v 1) 'hi 0) d: (+ d1 m1) e: (- m1 m2) from: Q}) 'n)) -- 'LIST
+
+;; readers, grouped aggregates and zero rows, as the select answered before
+(R "(select {r: (max (+ d1 m1)) from: Q by: s})") -- "(table (as 'SYM (list \"s\" \"r\")) (list (as 'SYM (list \"x\" \"y\" \"z\")) [2292.04.10D23:47:16.854000000 2000.01.01D00:00:00.000000000 2292.04.10D23:47:16.854000000]))"
+(R "(select {r: (max (+ d1 m1)) from: E by: s})") -- "(table (as 'SYM (list \"s\" \"r\")) (list (as 'SYM (list)) (as 'TIMESTAMP [])))"
+(R "(select {r: (first (+ d1 m1)) from: Q by: s})") -- "(table (as 'SYM (list \"s\" \"r\")) (list (as 'SYM (list \"x\" \"y\" \"z\")) [2292.04.10D23:47:16.854000000 2000.01.01D00:00:00.000000000 2292.04.10D23:47:16.854000000]))"
+(R "(select {r: (first (+ d1 m1)) from: E by: s})") -- "(table (as 'SYM (list \"s\" \"r\")) (list (as 'SYM (list)) (as 'TIMESTAMP [])))"
+(R "(select {r: (nil? (+ d1 m1)) from: Q})") -- "(table (as 'SYM (list \"r\")) (list [true true false true false false false true]))"
+(R "(select {r: (nil? (+ d1 m1)) from: E})") -- "(table (as 'SYM (list \"r\")) (list ()))"
+(R "(select {r: (== (+ d1 m1) 0) from: Q})") -- "ERR type"
+(R "(select {r: (== (+ d1 m1) 0) from: E})") -- "(table (as 'SYM (list \"r\")) (list (as 'I64 [])))"
+(R "(select {r: (> (+ d1 m1) 2024.01.01D00:00:00.000000000) from: Q})") -- "(table (as 'SYM (list \"r\")) (list [false false true false false true true false]))"
+(R "(select {r: (> (+ d1 m1) 2024.01.01D00:00:00.000000000) from: E})") -- "(table (as 'SYM (list \"r\")) (list (as 'B8 [])))"
+(R "(select {r: (if b (+ d1 m1) 0) from: Q})") -- "ERR type"
+(R "(select {r: (if b (+ d1 m1) 0) from: E})") -- "(table (as 'SYM (list \"r\")) (list ()))"
+(R "(select {r: (if b (+ d1 m1) t1) from: Q})") -- "(table (as 'SYM (list \"r\")) (list [0Np 1707.09.22D00:12:43.145224193 2292.04.10D23:47:16.854000000 1999.12.31D23:59:59.999999999 2000.01.01D00:00:00.000000000 2024.01.01D00:00:00.000000000 2292.04.10D23:47:16.854000000 0Np]))"
+(R "(select {r: (if b (+ d1 m1) t1) from: E})") -- "(table (as 'SYM (list \"r\")) (list ()))"
+(R "(select {r: (as 'I64 (+ d1 m1)) from: Q})") -- "(table (as 'SYM (list \"r\")) (list [0Nl 0Nl 9223372036854000000 0Nl 0 757386000000000000 9223372036854000000 0Nl]))"
+(R "(select {r: (as 'I64 (+ d1 m1)) from: E})") -- "(table (as 'SYM (list \"r\")) (list ()))"
+(R "(select {r: (+ (+ d1 m1) 1) from: Q})") -- "(table (as 'SYM (list \"r\")) (list [0Np 0Np 2292.04.10D23:47:16.854000001 0Np 2000.01.01D00:00:00.000000001 2024.01.01D01:00:00.000000001 2292.04.10D23:47:16.854000001 0Np]))"
+(R "(select {r: (+ (+ d1 m1) 1) from: E})") -- "(table (as 'SYM (list \"r\")) (list (as 'TIMESTAMP [])))"
+(R "(select {r: (- (+ d1 m1) t1) from: Q})") -- "(table (as 'SYM (list \"r\")) (list [0Nn 0Nn 106751D23:47:16.853999999 0Nn 0D00:00:00.000000000 0D01:00:00.000000000 95177D22:00:36.854000000 0Nn]))"
+(R "(select {r: (- (+ d1 m1) t1) from: E})") -- "(table (as 'SYM (list \"r\")) (list (as 'TIMESPAN [])))"
+(R "(select {r: (+ d1 m1) from: Q})") -- "(table (as 'SYM (list \"r\")) (list [0Np 0Np 2292.04.10D23:47:16.854000000 0Np 2000.01.01D00:00:00.000000000 2024.01.01D01:00:00.000000000 2292.04.10D23:47:16.854000000 0Np]))"
+(R "(select {r: (+ d1 m1) from: E})") -- "(table (as 'SYM (list \"r\")) (list (as 'TIMESTAMP [])))"
+(R "(select {r: (+ d1 m1) from: Q where: (nil? v)})") -- "(table (as 'SYM (list \"r\")) (list (as 'TIMESTAMP [])))"
+(R "(select {r: (+ d1 m1) from: E where: (nil? v)})") -- "(table (as 'SYM (list \"r\")) (list (as 'TIMESTAMP [])))"
+(R "(select {r: (+ d1 m1) from: Q asc: r})") -- "(table (as 'SYM (list \"r\")) (list [0Np 0Np 0Np 0Np 2000.01.01D00:00:00.000000000 2024.01.01D01:00:00.000000000 2292.04.10D23:47:16.854000000 2292.04.10D23:47:16.854000000]))"
+(R "(select {r: (+ d1 m1) from: E asc: r})") -- "(table (as 'SYM (list \"r\")) (list (as 'TIMESTAMP [])))"
+(R "(select {r: (max (- t1 m1)) from: Q by: s})") -- "(table (as 'SYM (list \"s\" \"r\")) (list (as 'SYM (list \"x\" \"y\" \"z\")) [2031.09.08D01:59:23.146000000 2292.04.09D23:47:16.855775809 2023.12.31D23:00:00.000000000]))"
+(R "(select {r: (max (- t1 m1)) from: E by: s})") -- "(table (as 'SYM (list \"s\" \"r\")) (list (as 'SYM (list)) (as 'TIMESTAMP [])))"
+(R "(select {r: (first (- t1 m1)) from: Q by: s})") -- "(table (as 'SYM (list \"s\" \"r\")) (list (as 'SYM (list \"x\" \"y\" \"z\")) [1707.09.23D00:12:43.144224191 2292.04.09D23:47:16.855775809 2000.01.01D00:12:43.146000001]))"
+(R "(select {r: (first (- t1 m1)) from: E by: s})") -- "(table (as 'SYM (list \"s\" \"r\")) (list (as 'SYM (list)) (as 'TIMESTAMP [])))"
+(R "(select {r: (nil? (- t1 m1)) from: Q})") -- "(table (as 'SYM (list \"r\")) (list [false false false false false false false true]))"
+(R "(select {r: (nil? (- t1 m1)) from: E})") -- "(table (as 'SYM (list \"r\")) (list ()))"
+(R "(select {r: (== (- t1 m1) 0) from: Q})") -- "ERR type"
+(R "(select {r: (== (- t1 m1) 0) from: E})") -- "(table (as 'SYM (list \"r\")) (list (as 'I64 [])))"
+(R "(select {r: (> (- t1 m1) 2024.01.01D00:00:00.000000000) from: Q})") -- "(table (as 'SYM (list \"r\")) (list [false true false false false false true false]))"
+(R "(select {r: (> (- t1 m1) 2024.01.01D00:00:00.000000000) from: E})") -- "(table (as 'SYM (list \"r\")) (list (as 'B8 [])))"
+(R "(select {r: (if b (- t1 m1) 0) from: Q})") -- "ERR type"
+(R "(select {r: (if b (- t1 m1) 0) from: E})") -- "(table (as 'SYM (list \"r\")) (list ()))"
+(R "(select {r: (if b (- t1 m1) t1) from: Q})") -- "(table (as 'SYM (list \"r\")) (list [1707.09.23D00:12:43.144224191 1707.09.22D00:12:43.145224193 2000.01.01D00:12:43.146000001 1999.12.31D23:59:59.999999999 2000.01.01D00:00:00.000000000 2024.01.01D00:00:00.000000000 2031.09.08D01:59:23.146000000 0Np]))"
+(R "(select {r: (if b (- t1 m1) t1) from: E})") -- "(table (as 'SYM (list \"r\")) (list ()))"
+(R "(select {r: (as 'I64 (- t1 m1)) from: Q})") -- "(table (as 'SYM (list \"r\")) (list [-9223285636855775809 9223285636855775809 763146000001 -1000001 0 757378800000000000 999914363146000000 0Nl]))"
+(R "(select {r: (as 'I64 (- t1 m1)) from: E})") -- "(table (as 'SYM (list \"r\")) (list ()))"
+(R "(select {r: (+ (- t1 m1) 1) from: Q})") -- "(table (as 'SYM (list \"r\")) (list [1707.09.23D00:12:43.144224192 2292.04.09D23:47:16.855775810 2000.01.01D00:12:43.146000002 1999.12.31D23:59:59.999000000 2000.01.01D00:00:00.000000001 2023.12.31D23:00:00.000000001 2031.09.08D01:59:23.146000001 0Np]))"
+(R "(select {r: (+ (- t1 m1) 1) from: E})") -- "(table (as 'SYM (list \"r\")) (list (as 'TIMESTAMP [])))"
+(R "(select {r: (- (- t1 m1) t1) from: Q})") -- "(table (as 'SYM (list \"r\")) (list [0D23:59:59.999000000 -0D23:59:59.999000000 0D00:12:43.146000000 -0D00:00:00.001000000 0D00:00:00.000000000 -0D01:00:00.000000000 -0D23:47:16.854000000 0Nn]))"
+(R "(select {r: (- (- t1 m1) t1) from: E})") -- "(table (as 'SYM (list \"r\")) (list (as 'TIMESPAN [])))"
+(R "(select {r: (- t1 m1) from: Q})") -- "(table (as 'SYM (list \"r\")) (list [1707.09.23D00:12:43.144224191 2292.04.09D23:47:16.855775809 2000.01.01D00:12:43.146000001 1999.12.31D23:59:59.998999999 2000.01.01D00:00:00.000000000 2023.12.31D23:00:00.000000000 2031.09.08D01:59:23.146000000 0Np]))"
+(R "(select {r: (- t1 m1) from: E})") -- "(table (as 'SYM (list \"r\")) (list (as 'TIMESTAMP [])))"
+(R "(select {r: (- t1 m1) from: Q where: (nil? v)})") -- "(table (as 'SYM (list \"r\")) (list (as 'TIMESTAMP [])))"
+(R "(select {r: (- t1 m1) from: E where: (nil? v)})") -- "(table (as 'SYM (list \"r\")) (list (as 'TIMESTAMP [])))"
+(R "(select {r: (- t1 m1) from: Q asc: r})") -- "(table (as 'SYM (list \"r\")) (list [0Np 1707.09.23D00:12:43.144224191 1999.12.31D23:59:59.998999999 2000.01.01D00:00:00.000000000 2000.01.01D00:12:43.146000001 2023.12.31D23:00:00.000000000 2031.09.08D01:59:23.146000000 2292.04.09D23:47:16.855775809]))"
+(R "(select {r: (- t1 m1) from: E asc: r})") -- "(table (as 'SYM (list \"r\")) (list (as 'TIMESTAMP [])))"
