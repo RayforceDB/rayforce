@@ -854,9 +854,11 @@
 (set Bsc (at (.sys.mem) 'sort-perpart-runs))
 (select {from: (lcc1 Qlc {lo: 2 hi: 9}) take: 9}) -- (lcc1 Ulc {lo: 2 hi: 9})
 (- (at (.sys.mem) 'sort-perpart-runs) Bsc) -- 0
+;; a call that reads no column, (at c 'lo), is one value: planned as that
+;; constant (#1970), the clause streams day by day
 (set Bsc (at (.sys.mem) 'sort-perpart-runs))
 (lcc2 Qlc {lo: 2 hi: 9}) -- (lcc2 Ulc {lo: 2 hi: 9})
-(- (at (.sys.mem) 'sort-perpart-runs) Bsc) -- 0
+(- (at (.sys.mem) 'sort-perpart-runs) Bsc) -- 2
 (set Bsc (at (.sys.mem) 'sort-perpart-runs))
 (lcc3 Qlc (table [x] (list [1 5]))) -- (table [x] (list [5 1]))
 (- (at (.sys.mem) 'sort-perpart-runs) Bsc) -- 0

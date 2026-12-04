@@ -155,6 +155,7 @@ On the two sort routes every output must be a bare column that no lambda paramet
 - row-wise operations over the columns (the table above), `if`, `within` with constant or row-wise bounds;
 - scalar constants: literals, and lambda parameters, `let`s and globals holding an atom;
 - the set of `in`/`not-in` when it is a constant (a membership list, of any length);
+- a call that reads no column and has no effect (`(at c 'lo)`, `(at V 0)`, `(as 'I64 "1")`): evaluated once when the clause is planned and planned as the value it gives, when that value is an atom, or a vector as the set of `in`/`not-in`; not inside an `if`;
 - a call of a single-expression helper whose body is any of these in its parameters, named or written inline.
 
 What falls back to the flat path (the whole table in memory, the same answer):
@@ -162,7 +163,7 @@ What falls back to the flat path (the whole table in memory, the same answer):
 - a vector held by a lambda parameter, a `let` or a global, of any length (a mask, a projected vector), and anything computed to the table's or a partition's length (`til`, a helper returning a vector, a nested `select`);
 - aggregates, scans and windows (`avg`, `sums`, `deltas`, `fills`), also inside a helper or through a chain of helpers;
 - the set of `in`/`not-in` computed from columns;
-- forms the compiler does not lower: `rand`, `eval`, the clocks (`date` and `time` of now, `.time.utc`, `.time.local`), a computed callee, a closure, a path into a dict or table (`c.lo`, `(at c 'lo)`), a lookup `(at d x)`, `sym-name`, a cast to `STR`, elementwise `min`/`max`, `bin`/`binr`, `find`, `map`/`pmap`;
+- forms the compiler does not lower: `rand`, `eval`, the clocks (`date` and `time` of now, `.time.utc`, `.time.local`), a computed callee, a closure, a dotted path into a dict or table (`c.lo`), a lookup `(at d x)` by a column, `sym-name`, a cast to `STR`, elementwise `min`/`max`, `bin`/`binr`, `find`, `map`/`pmap`;
 - a clause that reads no column and is not one scalar constant.
 
 ## Current Limitations

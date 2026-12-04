@@ -869,6 +869,17 @@ typedef struct ray_graph {
      * quiet inside an arm and let the arm compile as it always did. */
     int             if_arm_depth;
 
+    /* Nesting of compile_expr_dag calls: 0 outside, 1 while the caller's
+     * own expression compiles, more inside its operands.  An operand the
+     * compiler gives no node may be planned as the constant its value is
+     * (compile_const_call, #1970); a vector only at const_whole_depth, the
+     * depth of an operand read whole (the set of in), 0 when none. */
+    int             cexpr_depth;
+    int             const_whole_depth;
+    /* > 0 while any part of an `if`, its conditions and arms, compiles:
+     * no operand there is planned as such a constant. */
+    int             if_depth;
+
     /* Temporal +/- integer pairs compile_expr_dag lowered into this graph
      * (OP_FLAG_TEMPORAL_INT, #1302): while nonzero every compile level
      * holds the nodes it made to the pair's reader rule, an alias of an

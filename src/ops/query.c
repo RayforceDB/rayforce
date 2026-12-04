@@ -2472,34 +2472,29 @@ static bool const_call_names_ok(ray_graph_t* g, ray_t* e, int depth) {
     return true;
 }
 
-/* The pattern of like / ilike written as a call that reads no column and
- * has no effect ((as 'STR (list "a*" "c?")), (take P 3)) is one value
- * whatever the rows: evaluated once here and given to the kernel as a
- * constant, it is matched row by row, or raises the length error, as a
- * literal is.  Left to the evaluator it met each row's text whole, and
- * ilike, which only the planner knows, was not found (#1615).  NULL when
- * the pattern is not such a call (it compiles as before), or when its
- * evaluation raises: the error is dropped here and the expression keeps
- * its deferred route, which raises it only when a row needs the pattern,
- * so a select that keeps no row still answers with no rows.  Nor when a
- * name in it is the compile's own (const_call_names_ok): evaluated here it
- * read a global of that name. */
-static ray_op_t* like_pattern_const(ray_graph_t* g, ray_t* pat) {
-    if (!g->table || !pat || pat->type != RAY_LIST || (pat->attrs & ATTR_QUOTED) || ray_len(pat) < 2)
+/* The value of a call that reads no column and has no effect, which is one
+ * value whatever the rows: evaluated once here, settled when lazy.  Owned;
+ * NULL when `e` is not such a call, when a name in it is the compile's own
+ * (const_call_names_ok: evaluated here it read a global of that name), or
+ * when its evaluation raises.  The evaluation is speculative: its error is
+ * dropped without a trace and the expression keeps its deferred route,
+ * which raises it only when a row needs the value, so a select that keeps
+ * no row still answers with no rows. */
+static ray_t* const_call_value(ray_graph_t* g, ray_t* e) {
+    if (!g->table || !e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || ray_len(e) < 2)
         return NULL;
-    if (!query_inline_pure(pat, 0) || !expr_reads_no_column(pat, g->table) ||
-        !const_call_names_ok(g, pat, 0)) return NULL;
-    /* The evaluation is speculative: when it fails, its error is dropped
-     * and must leave no trace.  Keep the thread's last-error state and the
-     * VM's trace and pending raise to put back (the old trace is held, so a
-     * frame appended meanwhile goes to a copy). */
+    if (!query_inline_pure(e, 0) || !expr_reads_no_column(e, g->table) ||
+        !const_call_names_ok(g, e, 0)) return NULL;
+    /* Keep the thread's last-error state and the VM's trace and pending
+     * raise to put back (the old trace is held, so a frame appended
+     * meanwhile goes to a copy). */
     ray_error_state_t es;
     ray_error_state_save(&es);
     ray_t* trace0 = __VM ? __VM->trace : NULL;
     ray_t* raise0 = __VM ? __VM->raise_val : NULL;
     if (trace0) ray_retain(trace0);
     if (raise0) ray_retain(raise0);
-    ray_t* v = ray_eval(pat);
+    ray_t* v = ray_eval(e);
     if (v && !RAY_IS_ERR(v) && ray_is_lazy(v)) v = ray_lazy_materialize(v);
     bool failed = !v || RAY_IS_ERR(v);
     if (failed) {
@@ -2518,8 +2513,42 @@ static ray_op_t* like_pattern_const(ray_graph_t* g, ray_t* pat) {
     }
     if (trace0) ray_release(trace0);
     if (raise0) ray_release(raise0);
-    if (failed) return NULL;
+    return failed ? NULL : v;
+}
+
+/* The pattern of like / ilike written as a call that reads no column and
+ * has no effect ((as 'STR (list "a*" "c?")), (take P 3)) is one value
+ * whatever the rows: evaluated once here and given to the kernel as a
+ * constant, it is matched row by row, or raises the length error, as a
+ * literal is.  Left to the evaluator it met each row's text whole, and
+ * ilike, which only the planner knows, was not found (#1615).  NULL when
+ * the pattern is not such a call (it compiles as before), or when
+ * const_call_value gives no value. */
+static ray_op_t* like_pattern_const(ray_graph_t* g, ray_t* pat) {
+    ray_t* v = const_call_value(g, pat);
+    if (!v) return NULL;
     ray_op_t* op = v->type < 0 ? ray_const_atom(g, v) : ray_const_vec(g, v);
+    ray_release(v);
+    return op;
+}
+
+/* An operand the compiler gave no node, when it is a call that reads no
+ * column and has no effect ((at v 0), (take v 1), (as 'I64 "1")): its
+ * value, planned as the constant a name bound to it compiles to, so the
+ * clause around it compiles as it does beside (first v) or (+ one 0).
+ * Declined, the whole clause went to the evaluator, which does not know
+ * ilike (#1970).  An atom is one value at every row.  A vector only where
+ * the operand is read whole whatever the rows (`whole`, the set of in):
+ * beside a column, a vector a call returns is the evaluator's to apply
+ * (the free-vector rule reads names and literals, not calls).  A function
+ * is no data a node holds. */
+static ray_op_t* compile_const_call(ray_graph_t* g, ray_t* e, bool whole) {
+    ray_t* v = const_call_value(g, e);
+    if (!v) return NULL;
+    bool fn = v->type >= RAY_LAMBDA && v->type <= RAY_VARY;
+    ray_op_t* op = fn ? NULL
+                 : ray_is_atom(v) ? ray_const_atom(g, v)
+                 : whole && ray_is_vec(v) ? ray_const_vec(g, v) : NULL;
     ray_release(v);
     return op;
 }
@@ -2634,7 +2663,16 @@ static ray_t* or_eq_as_in(ray_t* e, ray_graph_t* g) {
 
 ray_op_t* compile_expr_dag(ray_graph_t* g, ray_t* expr) {
     uint32_t base = g->node_count;
+    g->cexpr_depth++;
     ray_op_t* r = compile_expr_dag_node(g, expr);
+    g->cexpr_depth--;
+    /* An operand with no node may be a call worth one constant (#1970);
+     * never the expression the caller asked for, whose route its caller
+     * chooses by whether it compiles, nor a part of an `if`: the evaluator
+     * picks an arm whole by a condition that is one value, and judges an
+     * arm it computes apart from a literal (a computed null is no 0N). */
+    if (!r && g->cexpr_depth > 0 && g->if_depth == 0 && !g->compile_err)
+        r = compile_const_call(g, expr, g->cexpr_depth == g->const_whole_depth);
     if (!r || !g->temporal_int_nodes) return r;
     return dag_temporal_int_readers_ok(g, base) ? &g->nodes[r->id] : NULL;
 }
@@ -3159,7 +3197,10 @@ static ray_op_t* compile_expr_dag_node(ray_graph_t* g, ray_t* expr) {
          * yields 0), so it is left to the evaluator. */
         if (fname_len == 2 && memcmp(fname, "if", 2) == 0) {
             if (n < 4 || (n & 1)) return NULL;
-            return compile_if_chain_dag(g, elems + 1, n - 1);
+            g->if_depth++;
+            ray_op_t* r = compile_if_chain_dag(g, elems + 1, n - 1);
+            g->if_depth--;
+            return r;
         }
 
         /* (fill k x) with an atom k of x's own type: each row is k where x
@@ -3642,7 +3683,14 @@ static ray_op_t* compile_expr_dag_node(ray_graph_t* g, ray_t* expr) {
                     return NULL;
                 if (!right && (ctor == ray_like || ctor == ray_ilike))
                     right = like_pattern_const(g, elems[2]);
-                if (!right) right = compile_expr_dag(g, elems[2]);
+                if (!right) {
+                    /* the set of in is read whole: a call that reads no
+                     * column may give it as a vector (#1970) */
+                    int whole0 = g->const_whole_depth;
+                    if (ctor == ray_in || ctor == ray_not_in) g->const_whole_depth = g->cexpr_depth;
+                    right = compile_expr_dag(g, elems[2]);
+                    g->const_whole_depth = whole0;
+                }
                 if (!right) return NULL;
                 left = &g->nodes[left_id];
                 if (ctor == ray_and || ctor == ray_or) {
