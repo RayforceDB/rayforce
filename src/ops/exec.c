@@ -141,7 +141,8 @@ ray_t* materialize_mapcommon_head(ray_t* mc, int64_t n) {
     return flat;
 }
 
-/* Materialize the rows `idx[0..n)` (ascending) of a MAPCOMMON column. */
+/* Materialize the rows `idx[0..n)` (ascending) of a MAPCOMMON column.
+ * Polls for a cancel once per RAY_CANCEL_ROWS rows and answers it. */
 ray_t* materialize_mapcommon_gather(ray_t* mc, const int64_t* idx, int64_t n) {
     ray_t** mc_ptrs = (ray_t**)ray_data(mc);
     ray_t* kv = mc_ptrs[0];
@@ -161,17 +162,25 @@ ray_t* materialize_mapcommon_gather(ray_t* mc, const int64_t* idx, int64_t n) {
     char* out = (char*)ray_data(flat);
     int64_t part_idx = 0;
     int64_t part_end = n_parts > 0 ? counts[0] : 0;
-    for (int64_t i = 0; i < n; i++) {
-        while (part_idx < n_parts - 1 && idx[i] >= part_end) {
-            part_idx++;
-            part_end += counts[part_idx];
+    for (int64_t b = 0; b < n; b += RAY_CANCEL_ROWS) {
+        if (ray_cancel_poll()) {
+            ray_release(flat);
+            return ray_error("cancel", "interrupted");
         }
-        memcpy(out + (size_t)i * esz, kdata + (size_t)part_idx * esz, esz);
+        int64_t e = n - b > RAY_CANCEL_ROWS ? b + RAY_CANCEL_ROWS : n;
+        for (int64_t i = b; i < e; i++) {
+            while (part_idx < n_parts - 1 && idx[i] >= part_end) {
+                part_idx++;
+                part_end += counts[part_idx];
+            }
+            memcpy(out + (size_t)i * esz, kdata + (size_t)part_idx * esz, esz);
+        }
     }
     return flat;
 }
 
-/* Materialize MAPCOMMON through a boolean filter predicate. */
+/* Materialize MAPCOMMON through a boolean filter predicate.  Polls for a
+ * cancel once per RAY_CANCEL_ROWS rows of the predicate and answers it. */
 ray_t* materialize_mapcommon_filter(ray_t* mc, ray_t* pred, int64_t pass_count) {
     ray_t** mc_ptrs = (ray_t**)ray_data(mc);
     ray_t* kv = mc_ptrs[0];
@@ -196,7 +205,15 @@ ray_t* materialize_mapcommon_filter(ray_t* mc, ray_t* pred, int64_t pass_count) 
 
     ray_morsel_t mp;
     ray_morsel_init(&mp, pred);
+    int64_t polled = 0;   /* the row of the last poll */
     while (ray_morsel_next(&mp)) {
+        if (row == 0 || row - polled >= RAY_CANCEL_ROWS) {
+            polled = row;
+            if (ray_cancel_poll()) {
+                ray_release(flat);
+                return ray_error("cancel", "interrupted");
+            }
+        }
         const uint8_t* bits = (const uint8_t*)mp.morsel_ptr;
         for (int64_t i = 0; i < mp.morsel_len; i++, row++) {
             while (part_idx < n_parts - 1 && row >= part_end) {
