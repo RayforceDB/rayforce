@@ -602,15 +602,63 @@ of a LIST column, is one cell: `(first l)` over `(list (list 1) …)` is
 `(sum (at c [3 2 1 0]))` is the sum of the kept rows at those indexes. A scalar the argument gives stands for every row on
 every keyless route, as `1` does in `(sum 1)`: `(sum (count v))` over four rows
 is `16` whether or not another output is declined, and over a `where:` that
-keeps no row `(max (count v))` is `0Nl`, the empty column's. So does a
-scalar that a helper the planner does not inline returns, here and under
+keeps no row `(max (count v))` is `0Nl`, the empty column's. That holds
+inside arithmetic or an `if` too, and beside outputs that read the rows
+([#2005](https://github.com/RayforceDB/rayforce/issues/2005)): with `c`
+bound to `2` over three rows, `(* (sum c) 2)` is one row, `12` (`0` over no
+row), as an aggregate of the rows inside arithmetic is; `{a: (sum c) r: (* a
+2)}` is `6` and `12`; `(+ (sum c) n)` adds `6` to each row's `n`, and under
+a `where:` keeping two rows adds `4`. A null spreads as the aggregate takes
+it: `(sum 0Nl)` is `0` and `(min 0Nl)` is `0Nl`. Two forms keep the answer
+they gave before this rule: an aggregate passed to a lambda or a helper,
+`(f (sum c))`, whose use of it shows only when it runs, and an aggregate of
+a string, which beside outputs that read the rows is read as its
+characters. An output that runs a helper `hx` but names no column,
+`(+ (hx 1) (sum c))`, keeps its one row alone, `3`; beside an output the
+evaluator answers it reads the spread value like the rest, `7` on each
+row. A select whose outputs read no row but whose `asc:` or `desc:` names
+a column that is no output keeps its answer: `(* (sum c) 2)` with `desc: n`
+is `4` on each row, sorted by `n`, and `(count 7)` with `desc: n` is the
+schema error a one-row answer sorted by a column it does not hold gives,
+as `(sum n)` with `desc: n` is.
+
+`count` of an atom that reads no column is the exception: it counts the
+atom, not the rows, since the atom is no column. The atom is a number, a
+temporal value, a symbol or a GUID, and the argument is one the query can
+know without running user code: written (`(count 7)`), a name bound to such
+an atom (a global, a parameter, a `let`), a call of builtins without an
+effect over such values (`(count (at V 1))`, `(count (first V))` with `V` a
+global vector, `(count (sum c))`), or a `do` form of more than one
+expression, `(count (do 1 7))`, which a query runs once before it plans.
+A `do` of one expression, `(count (do 7))`, keeps the answer it gave: the
+row count, and `1` beside an output the evaluator answers. Such a
+`count` is `1` on every route: alone, over no row, under `by:` (in every
+group), in `update`, inside arithmetic or an `if`, and beside outputs that
+read the rows. For the row count write
+`(count col)` of a column, or `(sum 1)`. Every other argument keeps the
+row count (each group's under `by:`), as for any value spread over the
+rows: an atom that a call of a lambda or a helper, or a builtin with an
+effect or a random value (`rand`, `guid`), gives. A vector keeps the rule
+for vectors below, and a quoted symbol, however written (`(count 'x)`,
+`(count (quote x))`), is the row count. A string atom (`(count "abc")`, a
+name bound to a string, a string a call gives) is answered as before: alone
+it is the row count, and in `update`, inside arithmetic, or beside an
+output the evaluator answers it counts the string's characters, `3`. A
+`count` inside a call of a lambda or a helper, `(f (count 7))`, is also
+left as written.
+
+A scalar that a helper the planner does not inline returns stands for every
+row too, here and under
 `by:`, where it stands for each row of the group: with `hq` giving the
 count of its argument in two statements, `(sum (hq v))` over the same four
 rows is `16`, `9` over a `where:` keeping three, and under `by:` each
 group's count times its rows ([#1576](https://github.com/RayforceDB/rayforce/issues/1576)).
 `update` spreads a scalar the same way, on every route
-([#1682](https://github.com/RayforceDB/rayforce/issues/1682)): with `C`
-bound to `4` over five rows, `(update {n: (sum C) from: t})` writes `20` to
+([#1682](https://github.com/RayforceDB/rayforce/issues/1682)), and so does
+a one-element vector written as a value (a name's, a parameter's, a
+literal), as `select` does; a one-element collection a call computes is
+aggregated as it stands, `(sum (take v1 1))`: with `C`
+bound to `4`, or to `[4]`, over five rows, `(update {n: (sum C) from: t})` writes `20` to
 every row; under a `where:` keeping four rows, `16` to those rows; under
 `by:`, each group's `4` times its rows (`8` and `12` for groups of 2 and 3).
 Whether an argument is one value is decided by what it gives when it runs,

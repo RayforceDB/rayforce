@@ -1,0 +1,60 @@
+;; @also-unfused
+;; count of an atom that reads no column is 1 in a query, as outside one:
+;; (count 7) is 1, since 7 is no column (#2005).  It counted the rows (or
+;; each group's rows), as an aggregate of one value spreads it.
+(set t (table [k n] (list ['a 'b 'a] [1 2 3])))
+(set e (take t 0))
+(set c 2) (set v1 [7]) (set v2 [7 8]) (set v3 [5 6 7])
+(value (select {r: (count 7) from: t})) -- (list [1])
+(value (select {r: (count c) from: t})) -- (list [1])
+(value (select {r: (count 0Nl) from: t})) -- (list [1])
+(value (select {r: (count (+ c 0)) from: t})) -- (list [1])
+((fn [p] (value (select {r: (count p) from: t}))) 5) -- (list [1])
+(value (select {r: (count c) from: e})) -- (list [1])
+(value (select {r: (count c) from: t where: (> n 9)})) -- (list [1])
+(value (select {r: (count c) by: k from: t})) -- (list ['a 'b] [1 1])
+(at (update {r: (count c) from: t}) 'r) -- [1 1 1]
+(at (update {r: (count c) from: t by: k}) 'r) -- [1 1 1]
+(at (update {r: (count c) from: t where: (> n 1)}) 'r) -- [0Nl 1 1]
+(set tt t)
+(update {r: (count c) from: 'tt})
+(at tt 'r) -- [1 1 1]
+(value (select {r: (* (count c) 2) from: t})) -- (list [2])
+(value (select {r: (if (> (count c) 1) 1 0) from: t})) -- (list [0])
+(value (select {r: (+ (count c) n) from: t})) -- (list [2 3 4])
+(value (select {r: (count c) q: n from: t})) -- (list [1 1 1] [1 2 3])
+;; a do form of more than one expression is run before the query plans:
+;; 1; one of a single expression keeps its answer, the row count (1 beside
+;; an output the evaluator answers, as before)
+(value (select {r: (count (do 1 7)) from: t})) -- (list [1])
+(value (select {r: (count (do 1 7)) by: k from: t})) -- (list ['a 'b] [1 1])
+(at (update {r: (count (do 1 7)) from: t}) 'r) -- [1 1 1]
+(value (select {r: (count (do 7)) from: t})) -- (list [3])
+(value (select {r: (count (do 7)) by: k from: t})) -- (list ['a 'b] [2 1])
+(at (update {r: (count (do 7)) from: t}) 'r) -- [3 3 3]
+;; controls, so before: a column, a vector by the free-vector rule (one
+;; element 1, the table's length its rows, another length the error), a
+;; computed collection, a quoted symbol (the row count), sum of a scalar
+(value (select {r: (count n) from: t})) -- (list [3])
+(value (select {r: (count v1) from: t})) -- (list [1])
+(value (select {r: (count v3) from: t})) -- (list [3])
+(select {r: (count v2) from: t}) !- length
+(value (select {r: (count (til 5)) from: t})) -- (list [5])
+(value (select {r: (count 'x) from: t})) -- (list [3])
+(value (select {r: (sum c) from: t})) -- (list [6])
+(value (select {r: (sum 1) from: t})) -- (list [3])
+;; the rewrite names no builtin: a user's til leaves it alone, and a
+;; count bound to another function is that function
+(set til0 til)
+(set til (fn [x] [9 9]))
+(value (select {r: (count 7) from: t})) -- (list [1])
+(value (select {r: (count c) by: k from: t})) -- (list ['a 'b] [1 1])
+(at (update {r: (count c) from: t}) 'r) -- [1 1 1]
+(value (select {r: (* (count c) 2) from: t})) -- (list [2])
+(at (update {r: (+ (count c) n) from: t by: k}) 'r) -- [2 3 4]
+(set til (fn [x] (+ x 0)))
+(value (select {r: (count 7) from: t})) -- (list [1])
+((fn [count] (value (select {r: (count 7) from: t}))) sum) -- (list [21])
+;; the builtin back, for the unfused pass over this file
+(set til til0)
+(count (til 5)) -- 5

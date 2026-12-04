@@ -124,7 +124,7 @@
 (at (select {x: (count (til 5)) from: TFW by: s asc: s}) 'x) -- [5 5 5 5 5]
 (at (select {x: (count (til 5)) from: TPW by: s asc: s}) 'x) -- [5 5 5 5 5]
 (at (select {x: (sum 1) from: TPW}) 'x) -- [6]
-(at (select {x: (count 1) from: TFW}) 'x) -- [6]
+(at (select {x: (count 1) from: TFW}) 'x) -- [1]
 ;; Grouped, every aggregate over such a source takes it whole in each
 ;; group; the groups are uneven ('a holds two rows), so counting or summing
 ;; the group's rows shows.
@@ -162,7 +162,7 @@
 ;; once per group; it was taken as one value per group (1 per group).
 (at (select {x: (sum (at [1 2 3] 1)) from: TFW by: s asc: s}) 'x) -- [2 4 2 2 2]
 (at (select {x: (sum (at [1 2 3] 1)) from: TPW by: s asc: s}) 'x) -- [2 4 2 2 2]
-(at (select {x: (count (at [1 2 3] 1)) from: TPW by: s asc: s}) 'x) -- [1 2 1 1 1]
+(at (select {x: (count (at [1 2 3] 1)) from: TPW by: s asc: s}) 'x) -- [1 1 1 1 1]
 (at (select {x: (first (at ['p 'q] 1)) from: TFW by: s asc: s}) 'x) -- ['q 'q 'q 'q 'q]
 (set TB (table [a b] (list (til 10) (< (til 10) 3))))
 (at (select {x: (sum (at [1 2 3] 0)) from: TB by: b}) 'x) -- [3 7]
@@ -205,7 +205,7 @@ ticks -- 1
 (at (select {x: (sum (do (set ticks (+ ticks 1)) (at [1 2 3] 0))) from: TFW}) 'x) -- [6]
 ticks -- 1
 (set ticks 0)
-(at (select {x: (count (at (do (set ticks (+ ticks 1)) (til 3)) 1)) from: TPW where: (> k 2)}) 'x) -- [4]
+(at (select {x: (count (at (do (set ticks (+ ticks 1)) (til 3)) 1)) from: TPW where: (> k 2)}) 'x) -- [1]
 ticks -- 1
 (set ticks 0)
 (at (select {x: (count (do (set ticks (+ ticks 1)) (til 5))) from: TPW}) 'x) -- [5]

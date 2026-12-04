@@ -1,0 +1,30 @@
+;; @also-unfused
+;; update spreads a one-element vector written as a value (a name's, a
+;; parameter's, a literal) as an atom, as select does: (sum v1) with v1
+;; bound to [2] over three rows is 6 (#2005).  It was [2 2 2].
+(set t (table [k n] (list ['a 'b 'a] [1 2 3])))
+(set v1 [2]) (set c 2) (set v2 [7 8])
+(at (update {r: (sum v1) from: t}) 'r) -- [6 6 6]
+(at (update {r: (+ (sum v1) 0) from: t}) 'r) -- [6 6 6]
+(at (update {r: (sum [2]) from: t}) 'r) -- [6 6 6]
+(at (update {r: (prod v1) from: t}) 'r) -- [8 8 8]
+((fn [p] (at (update {r: (sum p) from: t}) 'r)) [2]) -- [6 6 6]
+(at (update {r: (sum v1) from: t where: (> n 1)}) 'r) -- [0N 4 4]
+(at (update {r: (sum v1) from: t by: k}) 'r) -- [4 2 4]
+(at (update {r: (+ (sum v1) 0) from: t by: k}) 'r) -- [4 2 4]
+;; the select it agrees with
+(value (select {r: (sum v1) from: t})) -- (list [6])
+(value (select {r: (sum v1) by: k from: t})) -- (list ['a 'b] [4 2])
+;; a grouped prod of a null one-element vector is null in every group, one
+;; row or more, over a one-row table too, as select gives
+(set vn1 [0Nl])
+(at (update {r: (prod vn1) from: t by: k}) 'r) -- [0Nl 0Nl 0Nl]
+(value (select {r: (prod vn1) by: k from: t})) -- (list ['a 'b] [0Nl 0Nl])
+(at (update {r: (prod vn1) from: (take t 1) by: k}) 'r) -- [0Nl]
+(value (select {r: (prod vn1) by: k from: (take t 1)})) -- (list ['a] [0Nl])
+;; controls, so before: an atom, a computed one-element collection (as it
+;; stands, as in select), and count of a written vector (its own length)
+(at (update {r: (sum c) from: t}) 'r) -- [6 6 6]
+(at (update {r: (sum (take v2 1)) from: t}) 'r) -- [7 7 7]
+(value (select {r: (sum (take v2 1)) from: t})) -- (list [7])
+(at (update {r: (count v1) from: t}) 'r) -- [1 1 1]

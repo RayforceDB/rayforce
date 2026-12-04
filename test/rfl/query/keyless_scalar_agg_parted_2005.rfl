@@ -1,0 +1,52 @@
+;; @requires: posix  (parted fixture under /tmp, cleaned through a POSIX shell via .sys.exec)
+;; @also-unfused
+;; The keyless split and bind of an aggregate of one value over a parted
+;; table (#2005): the rows the select reads are taken by one select over the
+;; partitions with the where:, so it runs once, with an effect or without,
+;; and the peak stays that of a plain where: select.  A running function
+;; reads the whole column before the where: keeps rows, as over a flat
+;; table.
+(set c 2)
+(set wk (fn [x] (set cnt (+ cnt 1)) (> x 1)))
+(set R (format "/tmp/rfl_keyless_scalar_agg_parted_2005_%" (get (.sys.info) 'pid)))
+(.sys.exec (format "rm -rf %" R)) -- 0
+(.db.splayed.set (format "%/2024.01.01/t/" R) (table [n] (list [1 2])) (format "%/.sym" R))
+(.db.splayed.set (format "%/2024.01.02/t/" R) (table [n] (list [3])) (format "%/.sym" R))
+(set P (.db.parted.get (format "%/" R) 't))
+(do (set cnt 0) (list (value (select {r: (+ (sum c) n) from: P where: (wk n)})) cnt)) -- (list (list [6 7]) 1)
+(value (select {r: (+ (sum c) n) from: P where: (> n 1)})) -- (list [6 7])
+(value (select {r: (+ (sum c) n) from: P where: (> n 0)})) -- (list [7 8 9])
+(value (select {r: (* (sum c) 2) from: P where: (> n 1)})) -- (list [8])
+(value (select {a: (sum c) r: n from: P where: (> n 1)})) -- (list [4 4] [2 3])
+(value (select {r: (+ (sum c) (sums n)) from: P where: (> n 1)})) -- (list [7 10])
+(do (set cnt 0) (list (value (select {r: (+ (sum c) (sums n)) from: P where: (wk n)})) cnt)) -- (list (list [7 10]) 1)
+;; a sort key naming a column that is no output, beside no output that
+;; reads the rows: as before, sorted by that column
+(value (select {r: (* (sum c) 2) from: P desc: n})) -- (list [4 4 4])
+(value (select {r: (* (sum c) 2) from: P asc: n})) -- (list [4 4 4])
+(value (select {r: (* (sum c) 2) from: P where: (> n 1) desc: n})) -- (list [4 4])
+(select {r: (count 7) from: P desc: n}) !- schema
+(select {r: (count 7) from: P asc: n}) !- schema
+(value (select {r: (+ (sum c) n) from: P desc: n})) -- (list [9 8 7])
+;; a pure where: keeping every partition peaks as a plain where: select over
+;; the same table does: the outputs and the aggregates read one copy of the
+;; kept rows
+(set N 250000)
+(set mk (fn [d off] (.db.splayed.set (format "%/b/%/t/" R d) (table [n] (list (+ off (til N)))) (format "%/b/.sym" R))))
+(mk "2024.01.01" 0) (mk "2024.01.02" N) (mk "2024.01.03" (* 2 N)) (mk "2024.01.04" (* 3 N))
+(set Pb (.db.parted.get (format "%/b/" R) 't))
+(set pk (fn [q] (do (eval q) (get (.mem.ts (eval q)) 'peak-live-bytes))))
+(<= (pk (quote (select {r: (+ (sum c) n) from: Pb where: (> n 0)}))) (* 1.1 (pk (quote (select {r: (+ n 1) from: Pb where: (> n 0)}))))) -- true
+(<= (pk (quote (select {r: (* (sum c) 2) from: Pb where: (> n 0)}))) (* 1.1 (pk (quote (select {r: (+ n 1) from: Pb where: (> n 0)}))))) -- true
+(<= (pk (quote (select {a: (sum c) r: n from: Pb where: (> n 0)}))) (* 1.1 (pk (quote (select {r: (+ n 1) from: Pb where: (> n 0)}))))) -- true
+(first (at (select {r: (+ (sum c) n) from: Pb where: (> n 0)}) 'r)) -- 1999999
+;; a running function: the aggregates take the count of the kept rows from
+;; one column, and the select runs over the partitions with its where:, so
+;; the peak is that of the same select without the aggregate, and a where:
+;; on the partition key reads only the partition it keeps
+(<= (pk (quote (select {r: (+ (sum c) (sums n)) from: Pb where: (> n 0)}))) (* 1.1 (pk (quote (select {r: (+ 1 (sums n)) from: Pb where: (> n 0)}))))) -- true
+(<= (pk (quote (select {r: (+ (sum c) (sums n)) from: Pb where: (== date 2024.01.02)}))) (* 1.1 (pk (quote (select {r: (+ 1 (sums n)) from: Pb where: (== date 2024.01.02)}))))) -- true
+(first (at (select {r: (+ (sum c) (sums n)) from: Pb where: (== date 2024.01.02)}) 'r)) -- 31250625000
+;; no where: the partitions' row counts give the count, no column is copied
+(<= (pk (quote (select {r: (+ (sum c) n) from: Pb}))) (* 1.1 (pk (quote (select {r: (+ n 1) from: Pb}))))) -- true
+(.sys.exec (format "rm -rf %" R)) -- 0

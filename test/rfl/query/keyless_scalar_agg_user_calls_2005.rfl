@@ -1,0 +1,48 @@
+;; @also-unfused
+;; The spread of an aggregate of one value (#2005) leaves two forms as they
+;; answered before: an aggregate passed to a lambda or a helper, whose use
+;; of it shows only when it runs, and an aggregate of a string, which beside
+;; outputs that read the rows is read as its characters.
+(set t (table [k n] (list ['a 'b 'a] [1 2 3])))
+(set c 2) (set sa "ab")
+(set f (fn [x] (* x 10)))
+(set hx (fn [x] (do (set dummy 0) x)))
+(set cond3 (fn [a b c] 42))
+;; a lambda or helper over an aggregate: as before, value and row count
+(value (select {r: (f (sum c)) from: t})) -- (list [20 20 20])
+(value (select {r: (f (sum c)) from: t where: (> n 1)})) -- (list [20 20])
+(value (select {r: (+ (f (sum c)) n) from: t})) -- (list [21 22 23])
+(value (select {r: (hx (sum c)) from: t})) -- (list [2])
+(value (select {r: (hx (sum c)) from: t where: (> n 5)})) -- (list [2])
+(value (select {r: (cond3 (> (sum c) 1) 1 0) from: t})) -- (list [42 42 42])
+(value (select {r: ((fn [x] (* x 3)) (sum c)) from: t})) -- (list [6 6 6])
+(value (select {r: (f (count 7)) from: t})) -- (list [10 10 10])
+;; a helper that reads no column beside an aggregate: one row, as before
+(value (select {r: (+ (hx 1) (sum c)) from: t})) -- (list [3])
+(value (select {r: (+ (hx 1) (sum c)) from: t where: (> n 5)})) -- (list [3])
+;; beside an output the evaluator answers it reads the spread value, as the
+;; rest of that select does
+(value (select {r: (+ (hx 1) (sum c)) z: (hx n) from: t})) -- (list [7 7 7] [1 2 3])
+(value (select {r: (+ (hx 1) (sum c)) z: (hx n) from: t where: (> n 1)})) -- (list [5 5] [2 3])
+;; control: a helper over a column reads the rows, and the aggregate beside
+;; it spreads
+(value (select {r: (+ (sum c) (hx n)) from: t})) -- (list [7 8 9])
+;; a string: its characters beside an output the evaluator answers, inside
+;; arithmetic and in update, as before; alone the row count
+(value (select {r: (count "ab") z: (hx n) from: t})) -- (list [2 2 2] [1 2 3])
+(value (select {r: (count sa) z: (hx n) from: t})) -- (list [2 2 2] [1 2 3])
+(value (select {r: (count (concat "a" "b")) z: (hx n) from: t})) -- (list [2 2 2] [1 2 3])
+(at (update {r: (count "ab") from: t}) 'r) -- [2 2 2]
+(value (select {r: (count "ab") from: t})) -- (list [3])
+(value (select {r: (+ (count sa) n) from: t})) -- (list [3 4 5])
+(at (update {r: (+ (count sa) n) from: t}) 'r) -- [3 4 5]
+(value (select {r: (* (count sa) 2) from: t})) -- (list [4 4 4])
+(value (select {r: (first "ab") z: (hx n) from: t})) -- (list ["a" "a" "a"] [1 2 3])
+;; control: a quoted symbol is the row count beside such an output too
+(value (select {r: (count 'x) z: (hx n) from: t})) -- (list [3 3 3] [1 2 3])
+;; if is known by its function object: rebound to a lambda, it is a lambda
+(set if0 if)
+(set if (fn [a b x] 42))
+(value (select {r: (if (> (sum c) 1) 1 0) from: t})) -- (list [42 42 42])
+(set if if0)
+(value (select {r: (if (> (sum c) 1) 1 0) from: t})) -- (list [1])
