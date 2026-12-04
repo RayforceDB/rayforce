@@ -2375,6 +2375,116 @@ static ray_t* tempint_arith(uint16_t dag_opcode, ray_t* left, ray_t* right,
     return out;
 }
 
+/* ---- DATE / TIMESTAMP +/- TIME ----
+ *
+ * DATE + TIME, TIME + DATE, DATE - TIME, and the same with a TIMESTAMP: a
+ * TIMESTAMP.  ray_add_fn / ray_sub_fn answer a cell as the point plus the
+ * TIME's milliseconds in nanoseconds; a null on either side is null; a DATE
+ * sum is exact and the null outside the TIMESTAMP range (date_shift_ns), a
+ * TIMESTAMP sum wraps in 64 bits and reads as null when it lands on the
+ * sentinel.  No DAG opcode carries the pair, so it ran the boxed
+ * per-element loop; here it is one typed pass with the same answers. */
+enum { TM_VV, TM_VA, TM_AV };              /* point vec time vec, point vec time atom, point atom time vec */
+
+typedef struct {
+    const void* p;  const int32_t* t;  int64_t* out;
+    int64_t pc, tc;                        /* the atom side's value (tc in ns) */
+    bool date, sub;
+    uint8_t shape;
+    _Atomic(uint8_t) has_null;
+} tempms_ctx_t;
+
+static inline __attribute__((always_inline))
+void tempms_span(tempms_ctx_t* c, int64_t lo, int64_t hi,
+                 const bool date, const bool sub, const int shape) {
+    const int32_t* p32 = (const int32_t*)c->p;
+    const int64_t* p64 = (const int64_t*)c->p;
+    bool any = false;
+    for (int64_t j = lo; j < hi; j++) {
+        int64_t pv = shape == TM_AV ? c->pc : date ? (int64_t)p32[j] : p64[j];
+        bool pn = shape != TM_AV && (date ? pv == NULL_I32 : pv == NULL_I64);
+        int64_t tv;
+        bool tn = false;
+        if (shape == TM_VA) tv = c->tc;
+        else { int32_t t = c->t[j]; tn = t == NULL_I32; tv = (int64_t)t * 1000000; }
+        int64_t o;
+        if (date) o = date_shift_ns(pv, false, tv, sub);
+        else o = (int64_t)(sub ? (uint64_t)pv - (uint64_t)tv : (uint64_t)pv + (uint64_t)tv);
+        o = pn || tn ? NULL_I64 : o;
+        c->out[j] = o;
+        any |= o == NULL_I64;
+    }
+    if (any) atomic_store_explicit(&c->has_null, 1, memory_order_relaxed);
+}
+
+#define TEMPMS_SHAPES(D, S)                                                    \
+    switch (c->shape) {                                                        \
+    case TM_VV: tempms_span(c, lo, hi, D, S, TM_VV); break;                    \
+    case TM_VA: tempms_span(c, lo, hi, D, S, TM_VA); break;                    \
+    default:    tempms_span(c, lo, hi, D, S, TM_AV); break;                    \
+    }
+
+static void tempms_fn(void* vctx, uint32_t wid, int64_t lo, int64_t hi) {
+    (void)wid;
+    tempms_ctx_t* c = (tempms_ctx_t*)vctx;
+    if (c->date) { if (c->sub) { TEMPMS_SHAPES(true, true) } else { TEMPMS_SHAPES(true, false) } }
+    else         { if (c->sub) { TEMPMS_SHAPES(false, true) } else { TEMPMS_SHAPES(false, false) } }
+}
+#undef TEMPMS_SHAPES
+
+_Atomic(uint64_t) ray_tempms_routes;
+
+/* NULL when the operands are not a DATE or TIMESTAMP +/- TIME pair of plain
+ * vectors and atoms (the caller then takes its usual route); otherwise the
+ * TIMESTAMP result vector, or an error. */
+static ray_t* tempms_arith(uint16_t dag_opcode, ray_t* left, ray_t* right, int64_t len) {
+    if (dag_opcode != OP_ADD && dag_opcode != OP_SUB) return NULL;
+    bool lvec = ray_is_vec(left), rvec = ray_is_vec(right);
+    if (!lvec && !ray_is_atom(left)) return NULL;
+    if (!rvec && !ray_is_atom(right)) return NULL;
+    if (!lvec && !rvec) return NULL;
+    int8_t lt = lvec ? left->type : (int8_t)-left->type;
+    int8_t rt = rvec ? right->type : (int8_t)-right->type;
+    ray_t *pv, *tv;
+    if ((lt == RAY_DATE || lt == RAY_TIMESTAMP) && rt == RAY_TIME) { pv = left; tv = right; }
+    else if (dag_opcode == OP_ADD && lt == RAY_TIME && (rt == RAY_DATE || rt == RAY_TIMESTAMP)) { pv = right; tv = left; }
+    else return NULL;
+    bool pvec = pv == left ? lvec : rvec, tvec = tv == left ? lvec : rvec;
+    ray_t* out = ray_vec_new(RAY_TIMESTAMP, len);
+    if (!out || RAY_IS_ERR(out)) return out ? out : ray_error("oom", NULL);
+    out->len = len;
+    atomic_fetch_add_explicit(&ray_tempms_routes, 1, memory_order_relaxed);
+    int64_t* d = (int64_t*)ray_data(out);
+    if ((!pvec && RAY_ATOM_IS_NULL(pv)) || (!tvec && RAY_ATOM_IS_NULL(tv))) {
+        for (int64_t j = 0; j < len; j++) d[j] = NULL_I64;
+        if (len) out->attrs |= RAY_ATTR_HAS_NULLS;
+        return out;
+    }
+    bool date = (pv == left ? lt : rt) == RAY_DATE;
+    tempms_ctx_t c = {
+        .p = pvec ? ray_data(pv) : NULL, .t = tvec ? (const int32_t*)ray_data(tv) : NULL,
+        .out = d,
+        .pc = pvec ? 0 : date ? (int64_t)pv->i32 : pv->i64,
+        .tc = tvec ? 0 : (int64_t)tv->i32 * 1000000,
+        .date = date, .sub = dag_opcode == OP_SUB,
+        .shape = pvec && tvec ? TM_VV : pvec ? TM_VA : TM_AV,
+    };
+    ray_pool_t* pool = ray_pool_get();
+    if (pool && len >= RAY_PARALLEL_THRESHOLD) {
+        ray_pool_dispatch(pool, tempms_fn, &c, len);
+        if (ray_interrupted() ||
+            atomic_load_explicit(&pool->cancelled, memory_order_relaxed)) {
+            ray_release(out);
+            return ray_error("cancel", "interrupted");
+        }
+    } else {
+        tempms_fn(&c, 0, 0, len);
+    }
+    if (atomic_load_explicit(&c.has_null, memory_order_relaxed))
+        out->attrs |= RAY_ATTR_HAS_NULLS;
+    return out;
+}
+
 /* An element-wise op over a value that holds one list at several positions
  * maps that list once (#1627): the result for a shared list (and the
  * other operand, and the op) is kept for the rest of the outermost map and
@@ -2696,6 +2806,10 @@ static inline __attribute__((always_inline)) ray_t* atomic_map_binary_op_c(ray_b
     if (!force_boxed) {
         ray_t* r = tempint_arith(dag_opcode, left, right, out_type, len);
         if (r) { ray_release(e0); return r; }
+        if (out_type == RAY_TIMESTAMP) {
+            r = tempms_arith(dag_opcode, left, right, len);
+            if (r) { ray_release(e0); return r; }
+        }
     }
 
     /* DAG executor — for F64 and comparisons */

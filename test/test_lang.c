@@ -3282,6 +3282,36 @@ static test_result_t test_eval_temporal_int_route(void) {
     PASS();
 }
 
+/* DATE or TIMESTAMP +/- TIME over a vector is one typed pass, and nothing
+ * else is: ray_tempms_routes moves once per vector it answers. */
+static test_result_t test_eval_date_time_route(void) {
+    static const struct { const char* src; uint64_t moves; } cases[] = {
+        { "(+ (as 'DATE (til 100)) (as 'TIME (til 100)))", 1 },
+        { "(+ (as 'TIME (til 100)) (as 'DATE (til 100)))", 1 },
+        { "(- (as 'DATE (til 100)) 00:00:01.000)", 1 },
+        { "(+ 2024.01.01 (as 'TIME (til 100)))", 1 },
+        { "(+ (as 'TIMESTAMP (til 100)) (as 'TIME (til 100)))", 1 },
+        { "(+ 00:00:01.000 (as 'TIMESTAMP (til 100)))", 1 },
+        { "(- (as 'TIMESTAMP (til 100)) 0Nt)", 1 },
+        { "(+ 2024.01.01 00:00:01.000)", 0 },
+        { "(+ (as 'TIMESTAMP (til 100)) 1)", 0 },
+        { "(+ (as 'DATE (til 100)) 1D)", 0 },
+        { "(- (as 'TIME (til 100)) (as 'TIME (til 100)))", 0 },
+        { "(try (- (as 'TIME (til 100)) (as 'DATE (til 100))) 0)", 0 },
+        { "(+ (list 2024.01.01 1) (as 'TIME [1 2]))", 0 },
+    };
+    for (size_t k = 0; k < sizeof cases / sizeof *cases; k++) {
+        uint64_t before = atomic_load_explicit(&ray_tempms_routes, memory_order_relaxed);
+        ray_t* r = ray_eval_str(cases[k].src);
+        TEST_ASSERT_FMT(r && !RAY_IS_ERR(r), "%s: failed", cases[k].src);
+        ray_release(r);
+        uint64_t moved = atomic_load_explicit(&ray_tempms_routes, memory_order_relaxed) - before;
+        TEST_ASSERT_FMT(moved == cases[k].moves, "%s: the pass ran %llu times, want %llu",
+                        cases[k].src, (unsigned long long)moved, (unsigned long long)cases[k].moves);
+    }
+    PASS();
+}
+
 /* ---- Test: except ---- */
 static test_result_t test_eval_except(void) {
     ray_t* result = ray_eval_str("(except [1 2 3] [2])");
@@ -17746,6 +17776,7 @@ const test_entry_t lang_entries[] = {
     { "lang/eval/guid_cancel", test_eval_guid_cancel, lang_setup, lang_teardown },
     { "lang/eval/temporal_int_slice", test_eval_temporal_int_slice, lang_setup, lang_teardown },
     { "lang/eval/temporal_int_route", test_eval_temporal_int_route, lang_setup, lang_teardown },
+    { "lang/eval/date_time_route", test_eval_date_time_route, lang_setup, lang_teardown },
     { "lang/eval/except", test_eval_except, lang_setup, lang_teardown },
     { "lang/eval/union", test_eval_union, lang_setup, lang_teardown },
     { "lang/eval/sect", test_eval_sect, lang_setup, lang_teardown },
