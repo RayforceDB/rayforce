@@ -7076,6 +7076,86 @@ static test_result_t test_eval_select_parted_stats(void) {
     return result;
 }
 
+/* ---- Test: a partition key plus or minus an integer lowers (#1989) ----
+ * A partition key scans as its wrapper (RAY_MAPCOMMON), typed as the key's
+ * values (dag_operand_type); dag_temporal_int_arith lowers it beside an
+ * integer of the key's own lane as a column of the key's type (#1302): an
+ * I32 column or any non-null integer literal beside a DATE key (an I64
+ * literal by its low 32 bits), an I64 column or literal beside a TIMESTAMP
+ * key.  The sum is planned in the integer's width, not widened to the
+ * key's lane, so any other integer (I16, U8, BOOL, an I64 column beside a
+ * DATE key, an I32 or a span beside a TIMESTAMP key) declines (NULL) to the
+ * builtin, as do int - DATE and every reader of the pair that declines over
+ * a column.  On dev every pair over a key declined. */
+static test_result_t test_eval_select_partition_key_temporal_int_impl(const char* root) {
+    static const char* const parts[] = { "d/2024.01.01", "d/2024.01.02", "t/2024.01.01.10.00.00", "t/2024.01.02.11.30.00" };
+    char src[1024];
+    for (int i = 0; i < 4; i++) {
+        int n = snprintf(src, sizeof(src),
+                         "(.db.splayed.set \"%s/%s/t/\" (table [v w h u b sp] (list [1 2] (as 'I32 [1 2]) "
+                         "(as 'I16 [1 2]) (as 'U8 [1 2]) [true false] [1D00:00:00.000000000 0Nn])) \"%s/%c/.sym\")",
+                         root, parts[i], root, parts[i][0]);
+        TEST_ASSERT(n > 0 && (size_t)n < sizeof(src), "format splayed set");
+        ray_t* w = ray_eval_str(src);
+        TEST_ASSERT_TRUE(w && !RAY_IS_ERR(w));
+        ray_release(w);
+    }
+    static const struct { const char* src; int8_t type; uint16_t op; } lowers[] = {
+        { "(+ date 2)", RAY_DATE, OP_ADD },      { "(- date 2i)", RAY_DATE, OP_SUB },
+        { "(+ 2 date)", RAY_DATE, OP_ADD },      { "(+ date w)", RAY_DATE, OP_ADD },
+        { "(+ w date)", RAY_DATE, OP_ADD },      { "(- date w)", RAY_DATE, OP_SUB },
+        { "(+ date 5000000000)", RAY_DATE, OP_ADD }, { "(+ (+ date 1) w)", RAY_DATE, OP_ADD },
+        { "(+ part v)", RAY_TIMESTAMP, OP_ADD }, { "(- part 2)", RAY_TIMESTAMP, OP_SUB },
+        { "(+ 2 part)", RAY_TIMESTAMP, OP_ADD },
+    };
+    static const char* const declines[] = {
+        "(+ date h)", "(+ date u)", "(+ date b)", "(+ date 1h)", "(+ date v)", "(- 5 date)",
+        "(+ date 0Ni)", "(* date 2)", "(nil? (+ date 1))", "(== (+ date 1) date)",
+        "(+ part w)", "(+ part 1i)", "(+ part h)", "(+ part sp)", "(+ part 1D00:00:00.000000000)",
+    };
+    for (int t = 0; t < 2; t++) {
+        int n = snprintf(src, sizeof(src), "(.db.parted.get \"%s/%c\" 't)", root, t == 0 ? 'd' : 't');
+        TEST_ASSERT(n > 0 && (size_t)n < sizeof(src), "format parted get");
+        ray_t* tbl = ray_eval_str(src);
+        TEST_ASSERT_TRUE(tbl && !RAY_IS_ERR(tbl) && tbl->type == RAY_TABLE);
+        const char* key = t == 0 ? "date" : "part";
+        size_t nl = sizeof lowers / sizeof *lowers, nd = sizeof declines / sizeof *declines;
+        for (size_t k = 0; k < nl + nd; k++) {
+            bool want = k < nl;
+            const char* e = want ? lowers[k].src : declines[k - nl];
+            if (!strstr(e, key)) continue;   /* the pairs over this table's key */
+            ray_t* expr = ray_parse(e);
+            TEST_ASSERT_TRUE(expr && !RAY_IS_ERR(expr));
+            ray_graph_t* g = ray_graph_new(tbl);
+            TEST_ASSERT_NOT_NULL(g);
+            ray_op_t* op = compile_expr_dag(g, expr);
+            TEST_ASSERT_FMT((op != NULL) == want, "%s: lowered=%d, want %d", e, op != NULL, want);
+            if (op) {
+                TEST_ASSERT_FMT(op->opcode == OP_CAST && op->out_type == lowers[k].type &&
+                                (op->flags & OP_FLAG_TEMPORAL_INT),
+                                "%s: opcode %d out_type %d", e, (int)op->opcode, (int)op->out_type);
+                ray_op_t* m = &g->nodes[op->in_id[0]];
+                TEST_ASSERT_FMT(m->opcode == lowers[k].op, "%s: input opcode %d", e, (int)m->opcode);
+            }
+            ray_graph_free(g);
+            ray_release(expr);
+        }
+        ray_release(tbl);
+    }
+    PASS();
+}
+
+static test_result_t test_eval_select_partition_key_temporal_int(void) {
+    char root[512];
+    int n = snprintf(root, sizeof(root), "/tmp/rayforce_lang_pk_tint_%ld", (long)getpid());
+    if (n <= 0 || (size_t)n >= sizeof(root))
+        return (test_result_t){ TEST_FAIL, "parted fixture path overflow" };
+    lang_parted_insert_rm_rf(root);
+    test_result_t result = test_eval_select_partition_key_temporal_int_impl(root);
+    lang_parted_insert_rm_rf(root);
+    return result;
+}
+
 /* ---- Test: live FILE-domain symbols persist only at explicit rollover - */
 
 static test_result_t test_eval_insert_parted_rollover_impl(const char* root) {
@@ -17624,6 +17704,7 @@ const test_entry_t lang_entries[] = {
     { "lang/eval/select_or_eq_as_in", test_eval_select_or_eq_as_in, lang_setup, lang_teardown },
     { "lang/eval/select_temporal_mod_dag_admission", test_eval_select_temporal_mod_dag_admission, lang_setup, lang_teardown },
     { "lang/eval/select_temporal_int_dag_admission", test_eval_select_temporal_int_dag_admission, lang_setup, lang_teardown },
+    { "lang/eval/select_partition_key_temporal_int", test_eval_select_partition_key_temporal_int, lang_setup, lang_teardown },
     { "lang/eval/empty_probe_error_ownership", test_eval_empty_probe_error_ownership, lang_setup, lang_teardown },
     { "lang/eval/select_where_in_i64", test_eval_select_where_in_i64, lang_setup, lang_teardown },
     { "lang/eval/select_where_in_mixed_numeric", test_eval_select_where_in_mixed_numeric, lang_setup, lang_teardown },
