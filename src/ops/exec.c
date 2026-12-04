@@ -6615,6 +6615,10 @@ static ray_t* exec_node_inner(ray_graph_t* g, ray_op_t* op) {
                                                              sym_domain_rep(col));
                             }
                         }
+                        if (!tail_vec || RAY_IS_ERR(tail_vec)) {
+                            ray_release(result); ray_release(input);
+                            return tail_vec ? tail_vec : ray_error("oom", NULL);
+                        }
                         result = ray_table_add_col(result, name_id, tail_vec);
                         ray_release(tail_vec);
                     } else if (col->type == RAY_LIST) {

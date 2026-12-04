@@ -4565,6 +4565,78 @@ static test_result_t test_parted_select_copy_cancel(void) {
     return r;
 }
 
+/* #1983: a take: with no where: over a parted table copies a str column's
+ * first or last rows on the calling thread (parted_head_str_c,
+ * parted_tail_str_c) and polls for a cancel once per 65,536 rows of each
+ * partition it copies, a partition without the column (null strings)
+ * included, so a cancel stops the take within a block.  The seam raises the
+ * cancel at the nth poll: each n the take reaches answers `cancel` and
+ * leaves no block behind; past its polls it answers in full, the
+ * uncancelled answer.  Three partitions of 70,000 rows, the middle one
+ * without the str column: a take of 150,000 rows copies 70,000, 70,000 and
+ * 10,000 of them (2, 2 and 1 polls), a take of the last 150,000 copies
+ * 10,000, 70,000 and 70,000 (1, 2 and 2).  Those counts are the floor the
+ * test asserts: a route may poll more, never less.  On a copy that never
+ * polls the seam never fires and the first n answers in full.  The pool is
+ * left as the test found it. */
+static test_result_t test_parted_take_str_cancel(void) {
+    for (int p = 0; p < 3; p++) {
+        char q[600];
+        if (p == 1)
+            snprintf(q, sizeof q, "(.db.splayed.set \"" AW_TMP "/pts/2024.01.02/t/\" "
+                     "(table [s] (list (at ['x 'y 'z 'w] (%% (til 70000) 4)))) "
+                     "\"" AW_TMP "/pts/.sym\")");
+        else
+            snprintf(q, sizeof q, "(.db.splayed.set \"" AW_TMP "/pts/2024.01.0%d/t/\" "
+                     "(table [s t] (list (at ['x 'y 'z 'w] (%% (til 70000) 4)) "
+                     "(map (fn [i] (format \"row %% of a column of unique strings\" i)) (+ %d (til 70000))))) "
+                     "\"" AW_TMP "/pts/.sym\")", p + 1, p * 70000);
+        aw_eval_ok(q);
+    }
+    aw_eval_ok("(set T (.db.parted.get \"" AW_TMP "/pts\" 't))");
+    static const struct { const char* q; uint32_t polls; } qs[] = {
+        { "(select {from: T take: 150000})",          5 },
+        { "(select {from: T take: -150000})",         5 },
+        { "(select {t: t from: T take: 150000})",     5 },
+    };
+    for (size_t k = 0; k < sizeof qs / sizeof *qs; k++) {
+        ray_t* want = ray_eval_str(qs[k].q);
+        TEST_ASSERT_FMT(want && !RAY_IS_ERR(want) && want->type == RAY_TABLE, "%s: no answer", qs[k].q);
+        ray_env_set(ray_sym_intern("W", 1), want);
+        ray_release(want);
+        uint32_t polls = 0;
+        for (uint32_t n = 1; n <= 64; n++) {
+            ray_heap_gc();
+            int64_t live0 = aw_live_blocks();
+            ray_test_cancel_at_poll(n);
+            ray_t* got = ray_eval_str(qs[k].q);
+            ray_test_cancel_at_poll(0);
+            ray_clear_interrupt();
+            TEST_ASSERT_NOT_NULL(got);
+            if (RAY_IS_ERR(got)) {
+                TEST_ASSERT_FMT(strcmp(ray_err_code(got), "cancel") == 0, "%s, cancel at poll %u: %s",
+                                qs[k].q, n, ray_err_code(got));
+                ray_error_free(got);
+                ray_heap_gc();
+                TEST_ASSERT_FMT(aw_live_blocks() <= live0, "%s, cancel at poll %u: %lld blocks left",
+                                qs[k].q, n, (long long)(aw_live_blocks() - live0));
+                polls = n;
+                continue;
+            }
+            ray_env_set(ray_sym_intern("Q", 1), got);
+            ray_release(got);
+            ray_t* v = ray_eval_str("(== (repr Q) (repr W))");
+            bool ok = v && !RAY_IS_ERR(v) && v->type == -RAY_BOOL && v->b8;
+            if (v && RAY_IS_ERR(v)) ray_error_free(v); else if (v) ray_release(v);
+            TEST_ASSERT_FMT(ok, "%s, cancel at poll %u: not the answer", qs[k].q, n);
+            break;
+        }
+        TEST_ASSERT_FMT(polls >= qs[k].polls, "%s: %u polls, want %u at least", qs[k].q, polls, qs[k].polls);
+    }
+    aw_eval_ok("(set T 0)"); aw_eval_ok("(set W 0)"); aw_eval_ok("(set Q 0)");
+    PASS();
+}
+
 /* #1783: a group by one key column with no outputs finds each group's
  * first row on the calling thread as far as every group has one, the rest
  * on the pool, and gathers every column at those rows; each pass polls for
@@ -7595,6 +7667,7 @@ const test_entry_t aware_entries[] = {
     { "aware/sel_compact_cancel_at_dispatch", test_sel_compact_cancel_at_dispatch, aw_setup, aw_teardown },
     { "aware/distinct_str_cancel", test_distinct_str_cancel, aw_setup, aw_teardown },
     { "aware/parted_select_copy_cancel", test_parted_select_copy_cancel, aw_setup, aw_teardown },
+    { "aware/parted_take_str_cancel", test_parted_take_str_cancel, aw_setup, aw_teardown },
     { "aware/group_keys_only_cancel", test_group_keys_only_cancel, aw_setup, aw_teardown },
     { "aware/walk_cancel", test_walk_cancel, aw_setup, aw_teardown },
     { "aware/topk_inplace", test_topk_inplace, aw_setup, aw_teardown },

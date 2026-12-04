@@ -661,6 +661,37 @@ static inline ray_t* parted_gather_str_rows(ray_t** segs, int64_t n_segs,
     return parted_gather_str_rows_c(segs, n_segs, row_indices, count, NULL, 0);
 }
 
+/* Rows [from, to) of parted RAY_STR segment s appended to out; a NULL
+ * segment's rows are null strings.  Polls for a cancel once per
+ * RAY_CANCEL_ROWS rows (#1747): on a cancel out is released and the answer
+ * is `cancel`. */
+static inline ray_t* parted_str_append_rows(ray_t* out, ray_t** segs, int64_t s,
+                                            int64_t from, int64_t to) {
+    bool none = !segs[s] || RAY_IS_ERR(segs[s]);
+    const char* pool_base = !none && segs[s]->str_pool
+                          ? (const char*)ray_data(segs[s]->str_pool) : NULL;
+    for (int64_t b = from; b < to; b += RAY_CANCEL_ROWS) {
+        if (ray_cancel_poll()) {
+            ray_release(out);
+            return ray_error("cancel", "interrupted");
+        }
+        int64_t e = to - b > RAY_CANCEL_ROWS ? b + RAY_CANCEL_ROWS : to;
+        if (none) {
+            for (int64_t i = b; i < e; i++) {
+                out = ray_str_vec_append(out, "", 0);
+                if (RAY_IS_ERR(out)) return out;
+                ray_vec_set_null(out, out->len - 1, true);
+            }
+        } else {
+            for (int64_t i = b; i < e; i++) {
+                out = parted_str_append_elem(out, segs[s], i, pool_base);
+                if (RAY_IS_ERR(out)) return out;
+            }
+        }
+    }
+    return out;
+}
+
 /* First n rows from parted RAY_STR segments; a NULL segment's rows (its
  * partition count) are null strings. */
 static inline ray_t* parted_head_str_c(ray_t** segs, int64_t n_segs, int64_t n,
@@ -671,20 +702,8 @@ static inline ray_t* parted_head_str_c(ray_t** segs, int64_t n_segs, int64_t n,
     for (int64_t s = 0; s < n_segs && remaining > 0; s++) {
         int64_t seg_len = parted_seg_rows(segs, s, cnt, ncnt);
         int64_t take = seg_len < remaining ? seg_len : remaining;
-        if (!segs[s] || RAY_IS_ERR(segs[s])) {
-            for (int64_t i = 0; i < take; i++) {
-                out = ray_str_vec_append(out, "", 0);
-                if (RAY_IS_ERR(out)) return out;
-                ray_vec_set_null(out, out->len - 1, true);
-            }
-        } else {
-            const char* pool_base = segs[s]->str_pool
-                                  ? (const char*)ray_data(segs[s]->str_pool) : NULL;
-            for (int64_t i = 0; i < take; i++) {
-                out = parted_str_append_elem(out, segs[s], i, pool_base);
-                if (RAY_IS_ERR(out)) return out;
-            }
-        }
+        out = parted_str_append_rows(out, segs, s, 0, take);
+        if (RAY_IS_ERR(out)) return out;
         remaining -= take;
     }
     return out;
@@ -709,20 +728,8 @@ static inline ray_t* parted_tail_str_c(ray_t** segs, int64_t n_segs, int64_t n,
         int64_t seg_start = 0;
         if (skipped + seg_len <= skip) { skipped += seg_len; continue; }
         if (skipped < skip) { seg_start = skip - skipped; skipped = skip; }
-        if (!segs[s] || RAY_IS_ERR(segs[s])) {
-            for (int64_t i = seg_start; i < seg_len; i++) {
-                out = ray_str_vec_append(out, "", 0);
-                if (RAY_IS_ERR(out)) return out;
-                ray_vec_set_null(out, out->len - 1, true);
-            }
-        } else {
-            const char* pool_base = segs[s]->str_pool
-                                  ? (const char*)ray_data(segs[s]->str_pool) : NULL;
-            for (int64_t i = seg_start; i < seg_len; i++) {
-                out = parted_str_append_elem(out, segs[s], i, pool_base);
-                if (RAY_IS_ERR(out)) return out;
-            }
-        }
+        out = parted_str_append_rows(out, segs, s, seg_start, seg_len);
+        if (RAY_IS_ERR(out)) return out;
         skipped += seg_len;
     }
     return out;
