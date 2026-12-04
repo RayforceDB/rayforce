@@ -586,7 +586,11 @@ of a LIST column, is one cell: `(first l)` over `(list (list 1) …)` is
 `(list (list 1))`. `fold` and `at` of a column read the kept rows, as
 [Running functions under `where:`](#running-functions-under-where) says:
 `(sum (at c [3 2 1 0]))` is the sum of the kept rows at those indexes. A scalar the argument gives stands for every row on
-every keyless route, as `1` does in `(sum 1)`: `(sum (count v))` over four rows
+every keyless route, as `1` does in `(sum 1)`; `count` is the one exception,
+for an atom that reads no column: `(count 7)`, or `count` of a name bound to
+an atom, is `1` on every route, alone, under `by:`, in `update`, over no
+row, inside arithmetic or an `if`, since `7` is no column (for the row count
+write `(count col)` of a column, or `(sum 1)`): `(sum (count v))` over four rows
 is `16` whether or not another output is declined, and over a `where:` that
 keeps no row `(max (count v))` is `0Nl`, the empty column's. So does a
 scalar that a helper the planner does not inline returns, here and under
@@ -595,8 +599,9 @@ count of its argument in two statements, `(sum (hq v))` over the same four
 rows is `16`, `9` over a `where:` keeping three, and under `by:` each
 group's count times its rows ([#1576](https://github.com/RayforceDB/rayforce/issues/1576)).
 `update` spreads a scalar the same way, on every route
-([#1682](https://github.com/RayforceDB/rayforce/issues/1682)): with `C`
-bound to `4` over five rows, `(update {n: (sum C) from: t})` writes `20` to
+([#1682](https://github.com/RayforceDB/rayforce/issues/1682)), and a
+one-element vector written as a value as `select` does: with `C`
+bound to `4`, or to `[4]`, over five rows, `(update {n: (sum C) from: t})` writes `20` to
 every row; under a `where:` keeping four rows, `16` to those rows; under
 `by:`, each group's `4` times its rows (`8` and `12` for groups of 2 and 3).
 Whether an argument is one value is decided by what it gives when it runs,

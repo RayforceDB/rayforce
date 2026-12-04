@@ -5,7 +5,8 @@
 ;; from before it (an error by its code), save that a keyless select over
 ;; an empty table answers one row of identities (#1614), and a keyless top,
 ;; bot or two-column aggregate the builtin's value, also over no rows
-;; (#1620).  One case per line.
+;; (#1620), and that update spreads a one-element vector as select does
+;; (#1973).  One case per line.
 (set err (fn [e] (at e (quote code))))
 (set t (table [g v] (list (take 'a 0) (til 0))))
 (set W [7])
@@ -960,9 +961,9 @@
 (try (at (select {s: (sum W) from: t }) 's) err) -- [70]
 (try (at (select {s: (sum W) from: t where: (> v 5)}) 's) err) -- [28]
 (try (at (select {s: (sum W) from: t by: g}) 's) err) -- [70]
-(try (at (update {s: (sum W) from: t }) 's) err) -- [7 7 7 7 7 7 7 7 7 7]
-(try (at (update {s: (sum W) from: t where: (> v 5)}) 's) err) -- [0Nl 0Nl 0Nl 0Nl 0Nl 0Nl 7 7 7 7]
-(try (at (update {s: (sum W) from: t by: g}) 's) err) -- [7 7 7 7 7 7 7 7 7 7]
+(try (at (update {s: (sum W) from: t }) 's) err) -- [70 70 70 70 70 70 70 70 70 70]
+(try (at (update {s: (sum W) from: t where: (> v 5)}) 's) err) -- [0Nl 0Nl 0Nl 0Nl 0Nl 0Nl 28 28 28 28]
+(try (at (update {s: (sum W) from: t by: g}) 's) err) -- [70 70 70 70 70 70 70 70 70 70]
 (try (at (select {s: (count W) from: t }) 's) err) -- [1]
 (try (at (select {s: (count W) from: t where: (> v 5)}) 's) err) -- [1]
 (try (at (select {s: (count W) from: t by: g}) 's) err) -- [1]
@@ -1014,15 +1015,15 @@
 (try (at (select {s: (var W) from: t }) 's) err) -- [0.0]
 (try (at (select {s: (var W) from: t where: (> v 5)}) 's) err) -- [0.0]
 (try (at (select {s: (var W) from: t by: g}) 's) err) -- [0.0]
-(try (at (update {s: (var W) from: t }) 's) err) -- [0Nf 0Nf 0Nf 0Nf 0Nf 0Nf 0Nf 0Nf 0Nf 0Nf]
-(try (at (update {s: (var W) from: t where: (> v 5)}) 's) err) -- [0Nf 0Nf 0Nf 0Nf 0Nf 0Nf 0Nf 0Nf 0Nf 0Nf]
-(try (at (update {s: (var W) from: t by: g}) 's) err) -- [0Nf 0Nf 0Nf 0Nf 0Nf 0Nf 0Nf 0Nf 0Nf 0Nf]
+(try (at (update {s: (var W) from: t }) 's) err) -- [0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0]
+(try (at (update {s: (var W) from: t where: (> v 5)}) 's) err) -- [0Nf 0Nf 0Nf 0Nf 0Nf 0Nf 0.0 0.0 0.0 0.0]
+(try (at (update {s: (var W) from: t by: g}) 's) err) -- [0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0]
 (try (at (select {s: (stddev W) from: t }) 's) err) -- [0.0]
 (try (at (select {s: (stddev W) from: t where: (> v 5)}) 's) err) -- [0.0]
 (try (at (select {s: (stddev W) from: t by: g}) 's) err) -- [0.0]
-(try (at (update {s: (stddev W) from: t }) 's) err) -- [0Nf 0Nf 0Nf 0Nf 0Nf 0Nf 0Nf 0Nf 0Nf 0Nf]
-(try (at (update {s: (stddev W) from: t where: (> v 5)}) 's) err) -- [0Nf 0Nf 0Nf 0Nf 0Nf 0Nf 0Nf 0Nf 0Nf 0Nf]
-(try (at (update {s: (stddev W) from: t by: g}) 's) err) -- [0Nf 0Nf 0Nf 0Nf 0Nf 0Nf 0Nf 0Nf 0Nf 0Nf]
+(try (at (update {s: (stddev W) from: t }) 's) err) -- [0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0]
+(try (at (update {s: (stddev W) from: t where: (> v 5)}) 's) err) -- [0Nf 0Nf 0Nf 0Nf 0Nf 0Nf 0.0 0.0 0.0 0.0]
+(try (at (update {s: (stddev W) from: t by: g}) 's) err) -- [0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0]
 (try (at (select {s: (dev_pop W) from: t }) 's) err) -- [0.0]
 (try (at (select {s: (dev_pop W) from: t where: (> v 5)}) 's) err) -- [0.0]
 (try (at (select {s: (dev_pop W) from: t by: g}) 's) err) -- [0.0]
@@ -1038,9 +1039,9 @@
 (try (at (select {s: (prod W) from: t }) 's) err) -- [282475249]
 (try (at (select {s: (prod W) from: t where: (> v 5)}) 's) err) -- [2401]
 (try (at (select {s: (prod W) from: t by: g}) 's) err) -- [282475249]
-(try (at (update {s: (prod W) from: t }) 's) err) -- [7 7 7 7 7 7 7 7 7 7]
-(try (at (update {s: (prod W) from: t where: (> v 5)}) 's) err) -- [0Nl 0Nl 0Nl 0Nl 0Nl 0Nl 7 7 7 7]
-(try (at (update {s: (prod W) from: t by: g}) 's) err) -- [7 7 7 7 7 7 7 7 7 7]
+(try (at (update {s: (prod W) from: t }) 's) err) -- [282475249 282475249 282475249 282475249 282475249 282475249 282475249 282475249 282475249 282475249]
+(try (at (update {s: (prod W) from: t where: (> v 5)}) 's) err) -- [0Nl 0Nl 0Nl 0Nl 0Nl 0Nl 2401 2401 2401 2401]
+(try (at (update {s: (prod W) from: t by: g}) 's) err) -- [282475249 282475249 282475249 282475249 282475249 282475249 282475249 282475249 282475249 282475249]
 (try (at (select {s: (all W) from: t }) 's) err) -- [true]
 (try (at (select {s: (all W) from: t where: (> v 5)}) 's) err) -- [true]
 (try (at (select {s: (all W) from: t by: g}) 's) err) -- [true]
@@ -1198,7 +1199,7 @@
 (try (at (select {s: (prod W) from: t by: g}) 's) err) -- [0Nl]
 (try (at (update {s: (prod W) from: t }) 's) err) -- [1 1 1 1 1 1 1 1 1 1]
 (try (at (update {s: (prod W) from: t where: (> v 5)}) 's) err) -- [0Nl 0Nl 0Nl 0Nl 0Nl 0Nl 1 1 1 1]
-(try (at (update {s: (prod W) from: t by: g}) 's) err) -- [1 1 1 1 1 1 1 1 1 1]
+(try (at (update {s: (prod W) from: t by: g}) 's) err) -- [0Nl 0Nl 0Nl 0Nl 0Nl 0Nl 0Nl 0Nl 0Nl 0Nl]
 (try (at (select {s: (all W) from: t }) 's) err) -- [true]
 (try (at (select {s: (all W) from: t where: (> v 5)}) 's) err) -- [true]
 (try (at (select {s: (all W) from: t by: g}) 's) err) -- [true]
