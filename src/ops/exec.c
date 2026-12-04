@@ -101,6 +101,27 @@ ray_t* materialize_mapcommon(ray_t* mc) {
 }
 
 /* Materialize first N rows of a MAPCOMMON column into a flat typed vector. */
+/* Rows [off, off+take) of a MAPCOMMON column's flat output `out` set to
+ * partition p's key (esz bytes in kdata): a store per row of the key's
+ * width, which the compiler turns into a fill, not a call per row. */
+static void mapcommon_fill_rows(char* out, int64_t off, int64_t take,
+                                const char* kdata, int64_t p, size_t esz) {
+    if (esz == 8) {
+        uint64_t v;
+        memcpy(&v, kdata + (size_t)p * 8, 8);
+        uint64_t* dst = (uint64_t*)(out + off * 8);
+        for (int64_t r = 0; r < take; r++) dst[r] = v;
+    } else if (esz == 4) {
+        uint32_t v;
+        memcpy(&v, kdata + (size_t)p * 4, 4);
+        uint32_t* dst = (uint32_t*)(out + off * 4);
+        for (int64_t r = 0; r < take; r++) dst[r] = v;
+    } else {
+        for (int64_t r = 0; r < take; r++)
+            memcpy(out + (off + r) * esz, kdata + (size_t)p * esz, esz);
+    }
+}
+
 ray_t* materialize_mapcommon_head(ray_t* mc, int64_t n) {
     ray_t** mc_ptrs = (ray_t**)ray_data(mc);
     ray_t* kv = mc_ptrs[0];
@@ -122,20 +143,7 @@ ray_t* materialize_mapcommon_head(ray_t* mc, int64_t n) {
     for (int64_t p = 0; p < n_parts && off < n; p++) {
         int64_t take = counts[p];
         if (take > n - off) take = n - off;
-        if (esz == 8) {
-            uint64_t v;
-            memcpy(&v, kdata + (size_t)p * 8, 8);
-            uint64_t* dst = (uint64_t*)(out + off * 8);
-            for (int64_t r = 0; r < take; r++) dst[r] = v;
-        } else if (esz == 4) {
-            uint32_t v;
-            memcpy(&v, kdata + (size_t)p * 4, 4);
-            uint32_t* dst = (uint32_t*)(out + off * 4);
-            for (int64_t r = 0; r < take; r++) dst[r] = v;
-        } else {
-            for (int64_t r = 0; r < take; r++)
-                memcpy(out + (off + r) * esz, kdata + (size_t)p * esz, esz);
-        }
+        mapcommon_fill_rows(out, off, take, kdata, p, esz);
         off += take;
     }
     return flat;
@@ -6559,8 +6567,7 @@ static ray_t* exec_node_inner(ray_graph_t* g, ray_op_t* op) {
                                 int64_t take = counts[p];
                                 if (take > remaining) take = remaining;
                                 dst -= take;
-                                for (int64_t r = 0; r < take; r++)
-                                    memcpy(out + (dst + r) * esz, kdata + (size_t)p * esz, esz);
+                                mapcommon_fill_rows(out, dst, take, kdata, p, esz);
                                 remaining -= take;
                             }
                         }
