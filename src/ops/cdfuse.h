@@ -107,7 +107,7 @@ ray_t* ray_cd_bounded_all(ray_t* val_col, int64_t nrows);
 
 /* Whether ray_cd_bounded serves `col` as a key (is_val false) or a value:
  * a flat, parted or MAPCOMMON column, or a single-file encoded one (a
- * RAY_ENCCOL slot, read by range, never decoded whole) from its metadata. */
+ * Stored vector slot, read by range, never decoded whole) from its metadata. */
 bool ray_cd_bounded_col_ok(ray_t* col, bool is_val);
 
 /* Whether the scatter of a count-distinct of `val` over nrows rows of `tbl`

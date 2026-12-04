@@ -58,7 +58,7 @@
 
 ;; ─── 6. exec_group_maxmin_rowform — empty table with SYM key ──────────
 ;; nrows=0 with SYM key type fires the empty-table branch at line 10671.
-;; Line 10673: `ray_sym_vec_new(k_vec->attrs & RAY_SYM_W_MASK, 0)`.
+;; Line 10673: `ray_sym_vec_new(ray_sym_w(k_vec), 0)`.
 (set Tmm_e_sym (table [k x y] (list (as 'SYM []) (as 'I64 []) (as 'I64 []))))
 (set Rmm_e_sym (select {mx: (max x) mn: (min y) by: k from: Tmm_e_sym}))
 (count Rmm_e_sym) -- 0

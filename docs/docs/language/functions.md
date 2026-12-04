@@ -16,7 +16,7 @@ Arithmetic operators auto-map over vectors and broadcast scalars. Numeric typed-
 | `*` | binary | Multiplication | `(* 3 4)` → `12` |
 | `/` | binary | Float division (always returns f64) | `(/ 7 2)` → `3.5` |
 | `%` | binary | Modulo (remainder) | `(% 7 3)` → `1` |
-| `div` | binary | Floor division, promoted type | `(div 7 2)` → `3` |
+| `div` | binary | Floor division, promoted type; `I64` vectors and atoms run as one vector op, a zero divisor or a null giving a null | `(div 7 2)` → `3` |
 | `neg` | unary | Negate value | `(neg 5)` → `-5` |
 | `round` | unary | Round to nearest integer | `(round 3.7)` → `4.0` |
 | `floor` | unary | Floor (round down) | `(floor 3.7)` → `3.0` |
@@ -51,7 +51,7 @@ Vector examples:
 
 ## Comparison
 
-All comparison operators are **atomic** and return boolean results.
+All comparison operators are **atomic** and return boolean results. A vector result is stored one bit per row (the Bits encoding, see [Physical Encodings](../data-types/index.md#physical-encodings)); it behaves as any `B8` vector. The same holds for `not`, `and`, `or`, `in`, `not-in`, `within`, `like` and `nil?`.
 
 | Function | Type | Description | Example |
 |---|---|---|---|
@@ -232,10 +232,10 @@ Query `concat` joins text row by row when every vector operand comes from a sour
 | `cut` | binary | Split a collection at sorted 0-based indices | `(cut [1 2 3 4] [2])` → `([1 2] [3 4])` |
 | `cross` | binary | Cartesian product as pairs | `(cross [1 2] ['a 'b])` → `((1 'a) (1 'b) (2 'a) (2 'b))` |
 | `at` | binary | Index a collection; vector keys batch dictionary lookups. A typed vector indexed by an integer vector keeps its type: a null or out-of-range index gives the type's null (`false`/`0x00` for BOOL/U8). A string takes the same keys: an integer atom gives a one-character string, a collection of them a string, `(at "boom" [1 3])` is `"om"`, and an empty key of any type the empty string; any other key, a boolean or a date included, is the same `type` error as for a vector (`at: index must be an integer, got sym`), and an out-of-range, negative or null position on a string is a `domain` error | `(at [10 20 30] 1)` → `20`, `(at [10 20 30] [2 9])` → `[30 0Nl]` |
-| `find` | binary | Find index of first occurrence | `(find [10 20 30] 20)` → `1` |
+| `find` | binary | Find index of first occurrence (a vector of values: Packed positions, a miss null) | `(find [10 20 30] 20)` → `1` |
 | `fill` | binary, atomic | Replace null values; the replacement is the first argument; f32 input stays f32. A replacement of another numeric or temporal type is cast to the vector's type first, as `(as 'T r)` casts it, so the result is the vector's type whichever cell comes first: `(fill 3 [0Nf 1.5])` is `[3.0 1.5]`, `(fill 2.5 [0N 1])` is `[2 1]` (a float casts to an integer, DATE, TIME or TIMESTAMP toward zero, and to a TIMESPAN to the nearest nanosecond, half away from zero), and `(fill true [0N 1 2])` is `[1 1 2]`. A null atom follows the same rule: `(fill 2.5 0N)` is `2`, so a select projection that fills row by row answers as the vector does. A replacement `as` cannot cast to the vector's type (a DATE into a TIMESPAN vector or a TIMESPAN into a DATE, TIME or TIMESTAMP one; `as` casts a TIME or TIMESTAMP into a TIMESPAN), or one of another kind (a number with a GUID, symbol or string), gives the `LIST` of each cell, whichever comes first: `(fill 3 ["" "ab"])` is `(list 3 "ab")` | `(fill 0 [1 0Nl 3])` → `[1 0 3]` |
 | `reverse` | unary | Reverse element order; a table reverses its rows (columns and types kept), a dictionary its entries (keys and values together) | `(reverse [1 2 3])` → `[3 2 1]` |
-| `til` | unary | Generate range [0..n) | `(til 5)` → `[0 1 2 3 4]` |
+| `til` | unary | Generate range [0..n), held as start and step (Range encoding) | `(til 5)` → `[0 1 2 3 4]` |
 | `lag` | unary | Shift values one row back; first row is null/sentinel | `(lag [10 20 30])` → `[0Nl 10 20]` |
 | `lead` | unary | Shift values one row forward; last row is null/sentinel | `(lead [10 20 30])` → `[20 30 0Nl]` |
 | `deltas` | unary | Adjacent differences, of the type `-` gives: TIMESTAMP → TIMESPAN, TIME → TIMESPAN, DATE → I32 (days), TIMESPAN → TIMESPAN, other integers → I64, floats → F64; first row is null | `(deltas [10 15 13])` → `[0Nl 5 -2]` |
@@ -257,12 +257,12 @@ Query `concat` joins text row by row when every vector operand comes from a sour
 | `enlist` | variadic | Wrap value(s) in a vector (list of atoms) | `(enlist 1 2 3)` → `[1 2 3]` |
 | `concat` | binary | Join two atoms, vectors or lists, mixed types giving a list; an atom joins a vector only of its own type, and a string joins each cell of a `STR` vector (`(concat "ab" ["c"])` → `["abc"]`, so `(concat "ab" [1 2])` is a `type` error); merge two dicts; append the rows of a table to a table that has each of its columns, of the same types (a parted table is refused: use `union-all`). The STR null `""` is empty text, in a direct call and on every query route: `(concat "" "a")` is `"a"`, and `(concat s "")` in a select keeps each cell of `s` | `(concat [1 2] [3 4])` → `[1 2 3 4]` |
 | `raze` | unary | Flatten a list of vectors into one vector; a list of string atoms that repeats shared strings beyond 1 GiB of extra data ([values that repeat their parts](../data-types/collections.md#values-that-repeat-their-parts)) fails with `limit` | `(raze (list [1 2] [3 4]))` → `[1 2 3 4]` |
-| `where` | unary | Indices where boolean vector is true | `(where [true false true])` → `[0 2]` |
-| `group` | unary | Group indices by value (returns dict) | `(group [A B A])` → dict of groups |
+| `where` | unary | Indices where boolean vector is true (one run of true rows: a Range, held as start and step; otherwise Packed positions) | `(where [true false true])` → `[0 2]` |
+| `group` | unary | Group indices by value (returns dict); each group's rows as Packed positions where the grouping lays them out | `(group [A B A])` → dict of groups |
 | `diverse` | unary | Check if all elements are unique (no duplicates) | `(diverse [1 2 3])` → `true` |
-| `rand` | binary | N random integers, uniform from 0 up to, not including, `max` (any positive I64); **deterministic**: the same sequence in every process, on every platform | `(rand 3 100)` → 3 random ints 0..99 |
-| `bin` | binary | Binary search — left boundary (sorted input) | `(bin [10 20 30] 25)` → `1` |
-| `binr` | binary | Binary search — right boundary (sorted input) | `(binr [10 20 30] 25)` → `2` |
+| `rand` | binary | N random integers, uniform from 0 up to, not including, `max` (any positive I64); **deterministic**: the same sequence in every process, on every platform; the result is a Packed `I64` vector at the narrowest lanes (1, 2 or 4 bytes) that hold `0..max-1` | `(rand 3 100)` → 3 random ints 0..99 |
+| `bin` | binary | Binary search — left boundary (sorted input); a vector of values gives Packed positions | `(bin [10 20 30] 25)` → `1` |
+| `binr` | binary | Binary search — right boundary (sorted input); a vector of values gives Packed positions | `(binr [10 20 30] 25)` → `2` |
 | `unify` | binary | A two-element list of both values, as given (no merge, no type coercion) | `(unify d1 d2)` |
 
 The time-series vector functions above are lazy-aware DAG operations for vector inputs. Moving-window helpers take a positive integer window first, then the vector. Constant windows inside `select` lower into DAG nodes; dynamic windows evaluate through the normal function path. These functions materialize through morsel-based kernels, can run in parallel, and poll the query cancellation flag during execution.
@@ -273,9 +273,9 @@ The time-series vector functions above are lazy-aware DAG operations for vector 
 |---|---|---|---|
 | `asc` | unary | Sort ascending | `(asc [3 1 2])` → `[1 2 3]` |
 | `desc` | unary | Sort descending | `(desc [3 1 2])` → `[3 2 1]` |
-| `iasc` | unary | Indices that would sort ascending (grade up) | `(iasc [30 10 20])` → `[1 2 0]` |
-| `idesc` | unary | Indices that would sort descending (grade down) | `(idesc [30 10 20])` → `[0 2 1]` |
-| `rank` | unary | Rank of each element (0-based) | `(rank [30 10 20])` → `[2 0 1]` |
+| `iasc` | unary | Indices that would sort ascending (grade up); Packed positions | `(iasc [30 10 20])` → `[1 2 0]` |
+| `idesc` | unary | Indices that would sort descending (grade down); Packed positions | `(idesc [30 10 20])` → `[0 2 1]` |
+| `rank` | unary | Rank of each element (0-based); Packed positions | `(rank [30 10 20])` → `[2 0 1]` |
 | `xasc` | binary | Sort table ascending by column(s) | `(xasc trades 'price)` |
 | `xdesc` | binary | Sort table descending by column(s) | `(xdesc trades 'price)` |
 | `xrank` | binary | Assign N rank buckets (quantile ranking) | `(xrank 4 [10 20 30 40])` → `[0 1 2 3]` |
@@ -461,7 +461,7 @@ Rayforce supports equi-joins, outer joins, anti-joins, and time-series-aware joi
 | `split` | binary | Split string by delimiter into a list of strings; a string or symbol vector, or a list of string or symbol atoms, splits each element into its own list | `(split "a,b,c" ",")` → `("a" "b" "c")` |
 | `str-find` | binary | First byte index of a literal substring (no wildcards; see `like`); `0Nl` when absent | `(str-find "banana" "na")` → `2` |
 | `str-join` | binary | Join string/symbol atoms, vectors, or lists with a delimiter | `(str-join ["a" "b"] ",")` → `"a,b"` |
-| `strlen` | unary | Length of each string. `""` is the STR/SYM null: `strlen` maps it to a null length, `sum` and `avg` skip it, and the `avg` of an all-empty group is null | `(strlen "hello")` → `5` |
+| `strlen` | unary | Length of each string. `""` is the STR/SYM null: `strlen` maps it to a null length, `sum` and `avg` skip it, and the `avg` of an all-empty group is null. A `STR` vector's lengths come out Packed, bounded by its pool | `(strlen "hello")` → `5` |
 | `upper` | unary | Uppercase string or symbol atoms/vectors | `(upper ["ab" "Cd"])` → `["AB" "CD"]` |
 | `lower` | unary | Lowercase string or symbol atoms/vectors | `(lower 'AbC)` → `'abc` |
 | `trim` | unary | Strip leading/trailing whitespace | `(trim "  abc  ")` → `"abc"` |
@@ -561,6 +561,13 @@ An `as` to I16, I32, DATE or TIME whose result is the target's minimum gives tha
 If you need a reproducible stream, use `rand`. If you need identifiers that do
 not collide between two processes writing into the same table, use `guid`.
 
+`rand` writes its result in the Packed encoding (see
+[Physical Encodings](../data-types/index.md#physical-encodings)): the values
+`0 .. max-1` go straight into 1-byte lanes when `max` is at most 255, 2-byte
+lanes up to 65,535 and 4-byte lanes beyond, so `(rand 100000000 10)` takes
+100 MB instead of 800 MB. The result is an `I64` vector in every other respect:
+type, display, equality and serialization are those of the plain vector.
+
 ## I/O & File Operations
 
 | Function | Type | Description | Example |
@@ -640,6 +647,10 @@ spills exactly as it did before.
 | `.sys.build` | nullary | Build metadata dict with `version` + `build-date` | `(.sys.build)` |
 | `.sys.mem` | nullary | Memory allocator statistics (alloc / peak / slab hits) | `(.sys.mem)` |
 | `.sys.info` | nullary | Host and process info (cores, page size, total memory, workers, pid, hostname) | `(.sys.info)` |
+| `.sys.enc` | unary | A value's physical encoding as a symbol (`'plain`, `'codes8`, `'codes16`, `'codes32`, `'view`, `'stored`, `'bits`, `'range`, `'const`, `'packed`, `'dict`, `'gather`, `'delta`, `'runs`) | `(.sys.enc x)` |
+| `.sys.encode` | binary | A copy of a vector in the encoding named: `'bits` (a `B8` vector), `'range` (an integer sequence), `'const` (one value), `'packed` (narrow integer lanes), `'dict` (codes into a dictionary of the distinct values), `'dictb` (1, 2 or 4-bit codes for at most 16 values), `'delta` (a base per 128-row block and narrow lanes), `'runs` (one value per run of equal rows) or `'plain` | `(.sys.encode [true false] 'bits)` |
+| `.sys.gather` | binary | The rows of a vector at a vector of positions, as a Gather over it (the vector and the positions shared, whatever the producers' policy would choose) | `(.sys.gather v [3 0 2])` |
+| `.sys.decodes` | nullary | Decodes made so far per decoding encoding (`stored`, `bits`, `range`, `const`, `packed`, `dict`, `gather`, `delta`, `runs`): reads that did not take the encoding in place | `(.sys.decodes)` |
 
 ## Serialization & Storage
 
@@ -653,7 +664,7 @@ spills exactly as it did before.
 | `.json.parse` | variadic | JSON text to a value (object to dict with string keys, array to a vector or list); element-wise over a string vector; strict, the limits of `read-value`. See [`.json.*`](../namespaces/json.md) | `(.json.parse "[1,2]")` |
 | `.json.get` | variadic | One field of each JSON document by a dotted path (or one path per row), without building the rest; an optional type (`'STR`, `'I64`, `'F64`) makes it always that type, null where the field is absent or another kind; optional limits | `(.json.get line "kind")` |
 | `.json.format` | unary | A value as JSON text (a table as an array of objects); in a query element-wise: one string per row of a column, on every route | `(.json.format (dict ["a"] (list 1)))` |
-| `.db.splayed.set` | variadic | Save table as splayed columns to a directory; optional `{compress: bool, symfile: 'shared/'column, index: bool, durable: bool}`; `{durable: false}` skips the fsyncs; a parted table is written a segment at a time | `(.db.splayed.set "db/trades" trades)` |
+| `.db.splayed.set` | variadic | Save table as splayed columns to a directory, each column file in the encoding its rows admit; optional `{compress: bool, symfile: 'auto/'shared/'column, index: bool, durable: bool, encode: bool}`; `{durable: false}` skips the fsyncs; a parted table is written a segment at a time | `(.db.splayed.set "db/trades" trades)` |
 | `.db.splayed.append` | variadic | Append a table's rows to a splayed table on disk without loading it; the table has the target's column names and types; optional symbol-file path and `{index: bool, durable: bool}`; no table there: written as by `.db.splayed.set` | `(.db.splayed.append "db/trades" new_trades)` |
 | `.db.splayed.get` | variadic | Load splayed table from a directory | `(.db.splayed.get "db/trades")` |
 | `.db.parted.get` | variadic | Load partitioned table from root directory | `(.db.parted.get "db" 'trades)` |

@@ -1,0 +1,37 @@
+;; group_shape.rfl — per-group shape verbs over Range / Const / Packed
+;; columns.  A by: projection that reorders, accumulates or reshapes rows
+;; runs on each group's rows; the whole column's answer cut by group rows is
+;; wrong whatever the column's encoding (a Range reversed in place is
+;; row-aligned and once took that path).  Every verb is checked against the
+;; same verb applied to each group's rows directly, on the plain column and
+;; on its encoded twins.
+(set P (fn [v] (.sys.encode v 'plain)))
+(set t2 (table [k v] (list [a a b b c] (til 5))))
+(at (select {rv: (reverse v) from: t2 by: k}) 'rv) -- (list [1 0] [3 2] [4])
+(set t3 (table [k v] (list [a b a b c] (til 5))))
+(at (select {rv: (reverse v) from: t3 by: k}) 'rv) -- (list [2 0] [3 1] [4])
+(at (select {rv: ((fn [x] (reverse x)) v) from: t2 by: k}) 'rv) -- (list [1 0] [3 2] [4])
+(set rev2 (fn [x] (reverse x)))
+(at (select {rv: (rev2 v) from: t2 by: k}) 'rv) -- (list [1 0] [3 2] [4])
+(at (select {r: (iasc v) from: t3 by: k}) 'r) -- (list [0 1] [0 1] [0])
+(at (select {r: (+ v 1) from: t3 by: k}) 'r) -- (list [1 3] [2 4] [5])
+
+;; the oracle: f over each group's rows, groups in first-occurrence order
+(set oracle (fn [f K V] (map (fn [ix] (f (at V ix))) (value (group K)))))
+(set K (P (as 'SYM (at [a b c d] (% (* (P (til 300)) 7) 4)))))
+(set N (count K))
+(set sel (fn [f V] (at (select {r: (f v) from: (table [k v] (list K V)) by: k}) 'r)))
+(set check (fn [f V] (== (format "%" (sel f V)) (format "%" (oracle f K V)))))
+(set fs (list reverse asc desc iasc idesc rank sums deltas maxs mins differ fills distinct (fn [x] (take x 2)) (fn [x] (drop x 1)) (fn [x] (take x -3)) (fn [x] (msum 2 x)) (fn [x] (where (> x 100)))))
+(set encs (fn [V] (list V (.sys.encode V 'range) (.sys.encode V 'packed))))
+;; Range up and down, Const, Packed and their plain twins
+(all (map (fn [f] (all (map (fn [V] (check f V)) (encs (P (til N)))))) fs)) -- true
+(all (map (fn [f] (all (map (fn [V] (check f V)) (encs (P (- 1000 (* 3 (til N)))))))) fs)) -- true
+(all (map (fn [f] (and (check f (P (take 5 N))) (check f (.sys.encode (P (take 5 N)) 'const)))) fs)) -- true
+(all (map (fn [f] (and (check f (P (% (til N) 13))) (check f (.sys.encode (P (% (til N) 13)) 'packed)))) fs)) -- true
+(.sys.enc (.sys.encode (P (til N)) 'range)) -- 'range
+(.sys.enc (.sys.encode (P (take 5 N)) 'const)) -- 'const
+(.sys.enc (.sys.encode (P (% (til N) 13)) 'packed)) -- 'packed
+;; first / last / count per group stay aggregates
+(set chk1 (fn [V] (== (format "%" (at (select {a: (first v) b: (last v) c: (count v) from: (table [k v] (list K V)) by: k}) 'a)) (format "%" (map first (oracle (fn [x] x) K V))))))
+(all (map chk1 (list (P (til N)) (.sys.encode (P (til N)) 'range) (.sys.encode (P (take 5 N)) 'const) (.sys.encode (P (% (til N) 13)) 'packed)))) -- true

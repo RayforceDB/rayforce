@@ -540,9 +540,9 @@ static test_result_t test_group_keys_multi(void) {
 
 /* Read column cell `i` widened to int64 (key/int columns); F64 read separately. */
 static int64_t col_read_i64(ray_t* c, int64_t i) {
-    uint8_t esz = ray_sym_elem_size(c->type, c->attrs);
+    uint8_t esz = ray_sym_elem_size(c->type, ray_sym_w(c));
     if (c->type == RAY_SYM)
-        return ray_read_sym(ray_data(c), i, c->type, c->attrs);
+        return ray_read_sym(ray_data(c), i, c->type, ray_sym_w(c));
     int64_t v = 0;
     memcpy(&v, (char*)ray_data(c) + i * esz, esz);
     if      (esz == 4) v = (int32_t)v;
@@ -785,7 +785,7 @@ static ray_t* diff_make_sym_i64(int64_t n, int64_t nk) {
     }
     for (int64_t i = 0; i < n; i++) {
         int64_t j = (i * 3 + 1) % nk;
-        ray_write_sym(ray_data(kvec), i, (uint64_t)gid[j], RAY_SYM, kvec->attrs);
+        ray_write_sym(ray_data(kvec), i, (uint64_t)gid[j], RAY_SYM, ray_sym_w(kvec));
         vd[i] = (i * 7) % 101 - 50;
     }
     ray_t* tbl = ray_table_new(2);
@@ -987,7 +987,7 @@ static ray_t* diff_make_6keys_radix(int64_t n, int64_t nk) {
         d1[i] = (i * 7 + 1) % 13;
         d2[i] = (int32_t)((i * 5 + 2) % 11);
         d3[i] = (int16_t)((i * 3 + 1) % 7);
-        ray_write_sym(ray_data(k4), i, (uint64_t)gid[(i * 2 + 1) % 12], RAY_SYM, k4->attrs);
+        ray_write_sym(ray_data(k4), i, (uint64_t)gid[(i * 2 + 1) % 12], RAY_SYM, ray_sym_w(k4));
         d5[i] = (i / 4) % 17;
         d6[i] = (int32_t)((i / 8) % 5);
         vd[i] = i - n / 2;
@@ -1064,7 +1064,7 @@ static ray_t* diff_make_3keys(int64_t n, int64_t nk) {
         d1[i] = (i * 3 + 1) % nk;
         d2[i] = (int32_t)((i * 5 + 2) % (nk + 1));
         int64_t j = (i * 2 + 1) % nk;
-        ray_write_sym(ray_data(k3), i, (uint64_t)gid[j], RAY_SYM, k3->attrs);
+        ray_write_sym(ray_data(k3), i, (uint64_t)gid[j], RAY_SYM, ray_sym_w(k3));
         vd[i] = (i * 7) % 101 - 50;
     }
     ray_t* tbl = ray_table_new(4);
@@ -1089,7 +1089,7 @@ static ray_t* diff_make_sym_i64_keys(int64_t n, int64_t nk) {
     }
     for (int64_t i = 0; i < n; i++) {
         int64_t j = (i * 3 + 1) % nk;
-        ray_write_sym(ray_data(k1), i, (uint64_t)gid[j], RAY_SYM, k1->attrs);
+        ray_write_sym(ray_data(k1), i, (uint64_t)gid[j], RAY_SYM, ray_sym_w(k1));
         d2[i] = (i * 5 + 2) % (nk + 1);
         vd[i] = (i * 7) % 101 - 50;
     }
@@ -2017,7 +2017,7 @@ static ray_t* rx_make_table(int64_t n) {
         ((int64_t*)ray_data(a))[i] = g * 1000003 - 500000000;
         ((int32_t*)ray_data(b))[i] = (int32_t)(((i * 31) % 40000) * 40009 - 800000000);
         ((int16_t*)ray_data(c))[i] = (int16_t)(i % 7 - 3);
-        ray_write_sym(ray_data(s), i, (uint64_t)syms[(i * 13) % 97], RAY_SYM, s->attrs);
+        ray_write_sym(ray_data(s), i, (uint64_t)syms[(i * 13) % 97], RAY_SYM, ray_sym_w(s));
         ((int64_t*)ray_data(v))[i] = (i * 7) % 1001 - 500;
         ((double*)ray_data(f))[i] = (double)((i * 13) % 997) * 0.1 + 0.001;
     }
@@ -2432,7 +2432,7 @@ static uint64_t ae_col_dec(ray_t* t, const char* name, uint64_t* full) {
     }
     for (int64_t i = 0; e->wrapper && i < e->wrapper->len; i++) {
         ray_t* sg = ray_enccol_seg(ec, i);
-        if (!sg || sg->type != RAY_ENCCOL) continue;
+        if (!sg || !ray_is_stored(sg)) continue;
         ray_enccol_t* se = ray_enccol_of(sg);
         r += atomic_load(&se->decoded_bytes);
         *full += (uint64_t)se->len * ray_enccol_esz(se);
@@ -2587,7 +2587,7 @@ static test_result_t test_parted_flatten_parallel(void) {
         double x = (double)(ae_col_dec(t2, cols[c], &full) - d0) / (double)(full ? full : 1);
         bool ok = a && !RAY_IS_ERR(a) && b && !RAY_IS_ERR(b) && a->type == b->type && a->len == 600000 &&
                   b->len == 600000 && a->attrs == b->attrs &&
-                  memcmp(ray_data(a), ray_data(b), (size_t)600000 * ray_sym_elem_size(a->type, a->attrs)) == 0;
+                  memcmp(ray_data(a), ray_data(b), (size_t)600000 * ray_sym_elem_size(a->type, ray_sym_w(a))) == 0;
         ae_drop(a); ae_drop(b);
         if (!ok || !(x >= 1.0 && x <= 1.05)) { ae_drop(t0); ae_drop(t2); }
         TEST_ASSERT_FMT(ok, "%s: the flat copies differ", cols[c]);
@@ -2760,7 +2760,7 @@ static test_result_t test_parted_flatten_in_place(void) {
         ray_col_test_into(&c1, &r1);
         bool ok = a && !RAY_IS_ERR(a) && b && !RAY_IS_ERR(b) && a->type == b->type && a->len == 600000 &&
                   b->len == 600000 && a->attrs == b->attrs &&
-                  memcmp(ray_data(a), ray_data(b), (size_t)600000 * ray_sym_elem_size(a->type, a->attrs)) == 0;
+                  memcmp(ray_data(a), ray_data(b), (size_t)600000 * ray_sym_elem_size(a->type, ray_sym_w(a))) == 0;
         ae_drop(a); ae_drop(b);
         /* 16 slices of 40960 rows: at most two cut vectors each, read by the cursor */
         bool straight = r1 - r0 >= 600000 - 16 * 2 * 1024;
@@ -2807,9 +2807,9 @@ static test_result_t test_parted_flatten_into_bounds(void) {
     ray_t* sc2 = ray_table_slot(t2, ray_sym_intern("s", 1));
     ray_col_meta_t m0, m1;
     bool widths = ray_col_meta_of(ray_enccol_seg(sc2, 0), &m0) && ray_col_meta_of(ray_enccol_seg(sc2, 1), &m1) &&
-                  (m0.attrs & RAY_SYM_W_MASK) == RAY_SYM_W8 && (m1.attrs & RAY_SYM_W_MASK) == RAY_SYM_W16;
+                  m0.sym_w == RAY_SYM_W8 && m1.sym_w == RAY_SYM_W16;
     if (!widths) { ae_drop(t0); ae_drop(t2); }
-    TEST_ASSERT_FMT(widths, "s: segment widths %u / %u, want W8 / W16", m0.attrs & RAY_SYM_W_MASK, m1.attrs & RAY_SYM_W_MASK);
+    TEST_ASSERT_FMT(widths, "s: segment widths %u / %u, want W8 / W16", m0.sym_w, m1.sym_w);
 
     /* the direct calls, each into a buffer of exactly n elements */
     struct { const char* col; int64_t start, n; uint8_t attrs; int64_t want; } calls[] = {
@@ -2851,8 +2851,8 @@ static test_result_t test_parted_flatten_into_bounds(void) {
         ray_t* b = ae_flatten(t2, fl[i].col, fl[i].total);
         bool ok = a && !RAY_IS_ERR(a) && b && !RAY_IS_ERR(b) && a->type == b->type && a->len == fl[i].total &&
                   b->len == fl[i].total && a->attrs == b->attrs &&
-                  (fl[i].col[0] != 's' || (b->attrs & RAY_SYM_W_MASK) == RAY_SYM_W16) &&
-                  memcmp(ray_data(a), ray_data(b), (size_t)fl[i].total * ray_sym_elem_size(a->type, a->attrs)) == 0;
+                  (fl[i].col[0] != 's' || ray_sym_w(b) == RAY_SYM_W16) &&
+                  memcmp(ray_data(a), ray_data(b), (size_t)fl[i].total * ray_sym_elem_size(a->type, ray_sym_w(a))) == 0;
         ae_drop(a); ae_drop(b);
         if (!ok) { ae_drop(t0); ae_drop(t2); }
         TEST_ASSERT_FMT(ok, "%s to %lld rows: the flat copies differ", fl[i].col, (long long)fl[i].total);

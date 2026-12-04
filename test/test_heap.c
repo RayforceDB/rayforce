@@ -1131,7 +1131,7 @@ static test_result_t test_sentinel_null_release(void) {
 
 /* ---- Owned-ref: SLICE retains parent ----------------------------------- *
  *
- * A RAY_ATTR_SLICE block carries slice_parent + slice_offset.  ray_alloc_copy
+ * A a View encoding (enc = RAY_VENC_VIEW) block carries slice_parent + slice_offset.  ray_alloc_copy
  * of a slice must retain the parent (so the parent's rc bumps), and
  * release-on-free must drop it back. */
 
@@ -1149,7 +1149,7 @@ static test_result_t test_slice_owned_ref(void) {
     TEST_ASSERT_NOT_NULL(slice);
     slice->type = RAY_I64;
     slice->len  = 8;
-    slice->attrs |= RAY_ATTR_SLICE;
+    slice->enc = RAY_VENC_VIEW;
     slice->slice_parent = parent;
     slice->slice_offset = 4;
     ray_retain(parent);  /* slice owns one ref */
@@ -1166,7 +1166,7 @@ static test_result_t test_slice_owned_ref(void) {
     /* Copy the slice — ray_retain_owned_refs bumps parent->rc. */
     ray_t* copy = ray_alloc_copy(slice);
     TEST_ASSERT_NOT_NULL(copy);
-    TEST_ASSERT_TRUE(copy->attrs & RAY_ATTR_SLICE);
+    TEST_ASSERT_TRUE(ray_is_view(copy));
     TEST_ASSERT_EQ_PTR(copy->slice_parent, parent);
     TEST_ASSERT_EQ_U(parent->rc, parent_rc + 1);
     /* Same slice deref via the copy. */
@@ -1884,29 +1884,29 @@ static test_result_t test_free_mmod1_atom(void) {
  * whose data_size is exactly a power of two to exercise it. */
 
 static test_result_t test_order_for_size_pow2(void) {
-    /* data_size = 32 = 2^5; total = 64 = 2^6 → order 6 (exact power of two) */
-    ray_t* v = ray_alloc(32);
+    /* data_size = 64 = 2^6; total = 128 = 2^7 → order 7 (exact power of two) */
+    ray_t* v = ray_alloc(64);
     TEST_ASSERT_NOT_NULL(v);
-    TEST_ASSERT_EQ_U(v->order, 6);
+    TEST_ASSERT_EQ_U(v->order, 7);
     ray_free(v);
 
-    /* data_size = 0 → total = 32 = 2^5 < 2^6 → order 6 */
+    /* data_size = 0 → total = 64 = 2^6 → order 6 (the header alone) */
     ray_t* w = ray_alloc(0);
     TEST_ASSERT_NOT_NULL(w);
     TEST_ASSERT_EQ_U(w->order, 6);
     ray_free(w);
 
-    /* data_size = 96 → total = 128 = 2^7 → order 7 (exact power) */
-    ray_t* x = ray_alloc(96);
+    /* data_size = 192 → total = 256 = 2^8 → order 8 (exact power) */
+    ray_t* x = ray_alloc(192);
     TEST_ASSERT_NOT_NULL(x);
-    TEST_ASSERT_EQ_U(x->order, 7);
+    TEST_ASSERT_EQ_U(x->order, 8);
     ray_free(x);
     PASS();
 }
 
 /* ---- ray_scratch_realloc on a SLICE block ---------------------------------
  *
- * When ray_scratch_realloc is called on a block with RAY_ATTR_SLICE,
+ * When ray_scratch_realloc is called on a block with a View encoding (enc = RAY_VENC_VIEW),
  * ray_detach_owned_refs takes the SLICE branch (nulls slice_parent/offset).
  * This is the simplest way to reach lines 756-760 in ray_detach_owned_refs. */
 
@@ -1922,7 +1922,7 @@ static test_result_t test_scratch_realloc_slice(void) {
     TEST_ASSERT_NOT_NULL(slice);
     slice->type  = RAY_I64;
     slice->len   = 4;
-    slice->attrs |= RAY_ATTR_SLICE;
+    slice->enc = RAY_VENC_VIEW;
     slice->slice_parent = parent;
     slice->slice_offset = 2;
     /* NOTE: slice holds a ref on parent (via retain above).
@@ -1937,7 +1937,7 @@ static test_result_t test_scratch_realloc_slice(void) {
     /* Ownership transferred to slice2; parent rc unchanged. */
     TEST_ASSERT_EQ_U(parent->rc, parent_rc);
     /* slice2 is a SLICE pointing at parent. */
-    TEST_ASSERT_TRUE(slice2->attrs & RAY_ATTR_SLICE);
+    TEST_ASSERT_TRUE(ray_is_view(slice2));
     TEST_ASSERT_EQ_PTR(slice2->slice_parent, parent);
 
     /* Release slice2 — ray_release_owned_refs drops parent ref. */
@@ -2604,7 +2604,7 @@ static test_result_t test_free_mmod1_vector(void) {
                       MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     TEST_ASSERT(page != MAP_FAILED, "mmap for fake mmod==1 vector");
     ray_t* v = (ray_t*)page;
-    memset(v, 0, 32);
+    memset(v, 0, RAY_HDR_SIZE);
     v->rc = 1; v->mmod = 1; v->order = 6;
     v->type = RAY_I64;    /* positive vector type → L923 True */
     v->len  = 100;        /* 100 * 8 = 800 bytes → one 4 KB page */
@@ -2622,7 +2622,7 @@ static test_result_t test_free_mmod1_table(void) {
                       MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     TEST_ASSERT(page != MAP_FAILED, "mmap for fake mmod==1 table");
     ray_t* v = (ray_t*)page;
-    memset(v, 0, 32);
+    memset(v, 0, RAY_HDR_SIZE);
     v->rc = 1; v->mmod = 1; v->order = 6;
     v->type = RAY_TABLE;   /* L922 True: TABLE/DICT/LIST early return */
     ray_free(v);           /* returns without unmapping */
@@ -2652,7 +2652,7 @@ static test_result_t test_free_mmod1_str_with_pool(void) {
     ray_retain(pool);      /* rc = 2 */
 
     ray_t* v = (ray_t*)page;
-    memset(v, 0, 32);
+    memset(v, 0, RAY_HDR_SIZE);
     v->rc = 1; v->mmod = 1; v->order = 6;
     v->type = RAY_STR;
     v->len  = 4;
@@ -2931,7 +2931,7 @@ static bool hb_text_write(const char* path, const char* text) {
 typedef struct { bool huge, anon, aligned; size_t tr, data; } hb_probe_t;
 static ray_t* hb_alloc(size_t map, hb_probe_t* o) {
     int64_t n0 = ray_heap_direct_huge_count();
-    ray_t* b = ray_alloc(map - RAY_DIRECT_HDR - 32);
+    ray_t* b = ray_alloc(map - RAY_DIRECT_HDR - RAY_HDR_SIZE);
     o->huge = ray_heap_direct_huge_count() == n0 + 1;
     o->anon = b && !ray_direct_file_backed(b);
     o->aligned = b && (((uintptr_t)b - RAY_DIRECT_HDR) & (ray_vm_pmd_size() - 1)) == 0;
@@ -3502,7 +3502,7 @@ static test_result_t test_raw_discard(void) {
         memset(g, 0x77, big);
         uint8_t* p = (uint8_t*)ray_alloc_raw(big);
         TEST_ASSERT_NOT_NULL(p);
-        ray_t* v = (ray_t*)(p - 32);
+        ray_t* v = (ray_t*)(p - RAY_HDR_SIZE);
         if (!ray_is_direct(v) || ray_direct_file_backed(v) != spill) bad++;
         memset(p, 0xa5, big);
         size_t head = (size_t)((((uintptr_t)p + pg - 1) & ~(uintptr_t)(pg - 1)) - (uintptr_t)p);
@@ -7095,7 +7095,7 @@ static test_result_t test_slab_gc_drains_wide(void) {
     ray_heap_t* h = ray_tl_heap;
     /* Fill the order-14 (16KB) slab, then GC; flush_slabs must empty it. */
     ray_t* keep[8];
-    for (int i = 0; i < 8; i++) keep[i] = ray_alloc(16384 - 32);
+    for (int i = 0; i < 8; i++) keep[i] = ray_alloc(16384 - RAY_HDR_SIZE);
     for (int i = 0; i < 8; i++) ray_free(keep[i]);   /* into slab */
     int top14 = SLAB_INDEX(14);
     TEST_ASSERT(h->slabs[top14].count > 0, "order-14 slab populated");
@@ -7178,13 +7178,13 @@ static test_result_t test_scratch_realloc_lazy_handle(void) {
     PASS();
 }
 
-/* ---- ray_detach_owned_refs: HAS_INDEX arm (L790-794) ----------------------
+/* ---- ray_detach_owned_refs: sidecar arm ----------------------------------
  *
- * A vector carrying RAY_ATTR_HAS_INDEX stores an owning ray_t* index in
- * aux[0..7] (v->index).  ray_scratch_realloc transfers the vector data to
- * a new block (index pointer copied), then detaches the old block — nulling
- * v->index and clearing the HAS_INDEX bit (L790-794).  We use a real RAY_INDEX
- * block as v->index and let the surviving block own it, releasing once. */
+ * A vector carrying an index holds one reference to its sidecar in `side`.
+ * ray_scratch_realloc transfers the vector data to a new block (sidecar
+ * pointer copied), then detaches the old block — nulling its `side`.  We use
+ * a real RAY_INDEX block in the sidecar and let the surviving block own it,
+ * releasing once. */
 
 static test_result_t test_scratch_realloc_has_index_detach(void) {
     /* A minimal RAY_INDEX block: kind RAY_IDX_SORT with perm NULL, so
@@ -7201,18 +7201,19 @@ static test_result_t test_scratch_realloc_has_index_detach(void) {
     TEST_ASSERT_NOT_NULL(v);
     v->type   = RAY_I64;
     v->len    = 4;
-    v->attrs |= RAY_ATTR_HAS_INDEX;
-    v->index  = idx;             /* v owns the only ref to idx */
+    TEST_ASSERT_TRUE(ray_vec_index_set(v, idx));   /* v's sidecar owns the only ref */
+    ray_t* side = v->side;
 
-    /* realloc copies header (incl index ptr + HAS_INDEX bit) to v2, then
-     * detaches v: v->index=NULL, HAS_INDEX cleared (L790-794).  v's free
-     * then takes the no-index path (won't release idx). */
+    /* realloc copies the header (sidecar pointer included) to v2, then
+     * detaches v: its side is NULLed, so v's free does not release the
+     * sidecar. */
     ray_t* v2 = ray_scratch_realloc(v, 8 * sizeof(int64_t));
     TEST_ASSERT_NOT_NULL(v2);
-    TEST_ASSERT_TRUE(v2->attrs & RAY_ATTR_HAS_INDEX);
-    TEST_ASSERT_EQ_PTR(v2->index, idx);
+    TEST_ASSERT_EQ_PTR(v2->side, side);
+    TEST_ASSERT_EQ_PTR(ray_vec_index(v2), idx);
+    TEST_ASSERT_EQ_U(side->rc, 1);
 
-    /* Freeing v2 takes the HAS_INDEX release arm → ray_release(idx) → freed. */
+    /* Freeing v2 releases the sidecar → ray_release(idx) → freed. */
     ray_free(v2);
 
     ray_t* probe = ray_alloc(0);
@@ -7250,20 +7251,20 @@ static test_result_t test_footprint_atoms_and_vectors(void) {
     ray_t* s2 = ray_str("a string well past the inline limit", 35);
     size_t ss2 = ray_shallow_bytes(s2);
     TEST_ASSERT_TRUE(ss2 > BSIZEOF(s2->order));
-    TEST_ASSERT_TRUE(ss2 >= BSIZEOF(s2->order) + 32 + 35);
+    TEST_ASSERT_TRUE(ss2 >= BSIZEOF(s2->order) + RAY_HDR_SIZE + 35);
     TEST_ASSERT_EQ_U(ray_retained_bytes(s2), ss2);
     ray_release(s1); ray_release(s2);
 
     ray_t* v = ray_vec_new(RAY_I64, 1000);
     v->len = 1000;
     size_t sv = ray_shallow_bytes(v);
-    TEST_ASSERT_TRUE(sv >= 32 + 1000 * 8);
+    TEST_ASSERT_TRUE(sv >= RAY_HDR_SIZE + 1000 * 8);
     TEST_ASSERT_EQ_U(sv, BSIZEOF(v->order));
     TEST_ASSERT_EQ_U(ray_retained_bytes(v), sv);
 
     /* A slice charges only its header; retained reaches the parent. */
     ray_t* sl = ray_vec_slice(v, 10, 100);
-    TEST_ASSERT_TRUE(sl->attrs & RAY_ATTR_SLICE);
+    TEST_ASSERT_TRUE(ray_is_view(sl));
     size_t ssl = ray_shallow_bytes(sl);
     TEST_ASSERT_EQ_U(ssl, BSIZEOF(sl->order));
     TEST_ASSERT_TRUE(ssl < sv);
@@ -7278,7 +7279,7 @@ static test_result_t test_footprint_atoms_and_vectors(void) {
     TEST_ASSERT_TRUE(sv1->str_pool != NULL);
     size_t ssv = ray_shallow_bytes(sv1);
     TEST_ASSERT_EQ_U(ssv, BSIZEOF(sv1->order) + BSIZEOF(sv1->str_pool->order));
-    TEST_ASSERT_TRUE(ssv >= 32 + 64 * 16 + 64 * 24);
+    TEST_ASSERT_TRUE(ssv >= RAY_HDR_SIZE + 64 * 16 + 64 * 24);
     TEST_ASSERT_EQ_U(ray_retained_bytes(sv1), ssv);
     ray_release(sv1);
     PASS();
@@ -7328,25 +7329,26 @@ static test_result_t test_footprint_containers(void) {
 }
 
 static test_result_t test_footprint_index_and_direct(void) {
-    /* An attached hash index is private storage: shallow grows by the index
-     * block and its tables, and retained agrees. */
+    /* An attached hash index is private storage: shallow grows by the
+     * sidecar block, the index block and its tables, and retained agrees. */
     ray_t* v = ray_vec_new(RAY_I64, 2000);
     v->len = 2000;
     for (int64_t i = 0; i < 2000; i++) ((int64_t*)ray_data(v))[i] = i % 97;
     size_t plain = ray_shallow_bytes(v);
     ray_t* r = ray_index_attach_hash(&v);
     TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r));
-    TEST_ASSERT_TRUE(v->attrs & RAY_ATTR_HAS_INDEX);
+    TEST_ASSERT_TRUE(ray_vec_index(v) != NULL);
     size_t indexed = ray_shallow_bytes(v);
     TEST_ASSERT_TRUE(indexed > plain);
-    TEST_ASSERT_EQ_U(indexed, plain + ray_shallow_bytes(v->index));
+    TEST_ASSERT_EQ_U(indexed, plain + BSIZEOF(v->side->order) + ray_shallow_bytes(ray_vec_index(v)));
+    TEST_ASSERT_EQ_U(ray_shallow_bytes(v->side), BSIZEOF(v->side->order) + ray_shallow_bytes(ray_vec_index(v)));
     TEST_ASSERT_EQ_U(ray_retained_bytes(v), indexed);
     ray_t* kids[4];
-    int k = ray_index_child_blocks(ray_index_payload(v->index), kids, 4);
+    int k = ray_index_child_blocks(ray_index_payload(ray_vec_index(v)), kids, 4);
     TEST_ASSERT_EQ_I(k, 4);
-    size_t sum = BSIZEOF(v->index->order);
+    size_t sum = BSIZEOF(ray_vec_index(v)->order);
     for (int i = 0; i < k; i++) sum += BSIZEOF(kids[i]->order);
-    TEST_ASSERT_EQ_U(ray_shallow_bytes(v->index), sum);
+    TEST_ASSERT_EQ_U(ray_shallow_bytes(ray_vec_index(v)), sum);
     ray_release(v);
 
     /* A direct block (larger than the standard pool order) reports its exact
@@ -7356,7 +7358,7 @@ static test_result_t test_footprint_index_and_direct(void) {
     TEST_ASSERT_TRUE(d && !RAY_IS_ERR(d));
     TEST_ASSERT_TRUE(ray_is_direct(d));
     size_t sd = ray_shallow_bytes(d);
-    TEST_ASSERT_TRUE(sd >= big + 32);
+    TEST_ASSERT_TRUE(sd >= big + RAY_HDR_SIZE);
     TEST_ASSERT_EQ_U(sd, ray_direct_map_size(d));
     TEST_ASSERT_EQ_U(sd & 4095, 0);
     TEST_ASSERT_EQ_U(ray_retained_bytes(d), sd);

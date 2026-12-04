@@ -48,20 +48,20 @@ uint64_t ray_agg_test_firstn_where_rows(void);
 #define AGG_COMPACT_BITMAP_BUDGET ((size_t)32 << 20)
 
 /* Read element `i` of integer/temporal/SYM data of `type` widened to int64;
- * a SYM element's width comes from `attrs` (a column's, or a range piece's). */
-static inline int64_t agg_read_key_i64_raw(int8_t type, uint8_t attrs, const void* data, int64_t i) {
+ * a SYM element's width code is `sym_w` (a column's, or a range piece's). */
+static inline int64_t agg_read_key_i64_raw(int8_t type, uint8_t sym_w, const void* data, int64_t i) {
     switch (type) {
         case RAY_I64: case RAY_TIMESPAN: case RAY_TIMESTAMP: return ((const int64_t*)data)[i];
         case RAY_I32: case RAY_DATE: case RAY_TIME: return ((const int32_t*)data)[i];
         case RAY_I16: return ((const int16_t*)data)[i];
         case RAY_U8:  case RAY_BOOL: return ((const uint8_t*)data)[i];
-        case RAY_SYM: return (int64_t)ray_read_sym(data, i, RAY_SYM, attrs);
+        case RAY_SYM: return (int64_t)ray_read_sym(data, i, RAY_SYM, sym_w);
         default: return 0;  /* gate guarantees only the above reach here */
     }
 }
 /* Read element `row` of an integer/temporal/SYM column widened to int64. */
 static inline int64_t agg_read_key_i64(ray_t* col, const void* data, int64_t row) {
-    return agg_read_key_i64_raw(col->type, col->attrs, data, row);
+    return agg_read_key_i64_raw(col->type, ray_sym_w(col), data, row);
 }
 /* The key types agg_read_key_i64 reads. */
 static inline bool agg_key_i64_type(int8_t t) {
@@ -250,7 +250,14 @@ ray_t* agg_count_distinct_indexed(ray_t* src, const int64_t* rows,
     const int64_t* offsets, const int64_t* counts, int64_t groups);
 /* Large flat grouping: return first-occurrence keys and stable index vectors,
  * or NULL when the existing serial implementation should handle the input. */
-ray_t* agg_group_indices(ray_t* source);
+ray_t* agg_group_indices(ray_t* source, bool enc);
+/* The group being run: whether it hands its columns to the user, and the
+ * bounds of each aggregate's input (from its encoding's stats) — an output
+ * column whose answers are bounded comes out Packed.  Set around a group's
+ * routes by exec_group; returns the previous context. */
+typedef struct { int64_t lo, hi; int8_t type; bool ok; } agg_in_bound_t;
+typedef struct { bool visible; const agg_in_bound_t* in; uint32_t n; } agg_out_ctx_t;
+agg_out_ctx_t agg_out_ctx_set(agg_out_ctx_t ctx);
 
 /* Release the buffers an agg_groups_t holds (buddy-backed, NOT libc malloc — so
  * callers must use this, not free()).  Idempotent; NULLs the pointers. */

@@ -1,9 +1,9 @@
 # `.sys.*` — system info and control
 
-Process-level introspection (build, memory, host info) and command-style operations (shell-out, profiler toggle, IPC listener bind, env dump, GC trigger). The dotted `.sys.<name>` builtins are the typed entry points; `.sys.cmd` parses a colon-style command string and dispatches to the same handlers — used by the REPL's `:listen 5000` style commands.
+Process-level introspection (build, memory, host info, the physical encoding of values) and command-style operations (shell-out, profiler toggle, IPC listener bind, env dump, GC trigger). The dotted `.sys.<name>` builtins are the typed entry points; `.sys.cmd` parses a colon-style command string and dispatches to the same handlers — used by the REPL's `:listen 5000` style commands.
 
 !!! note "Restricted under `-U`"
-    `.sys.exec`, `.sys.cmd`, `.sys.listen`, `.sys.querylog.enable`, `.sys.join.par.min`, `.sys.profile.enable`, `.sys.profile.reset` and `.sys.trust` are `RAY_FN_RESTRICTED` — they can run arbitrary shell commands, change the process's network surface, change server-wide logging, profiling or execution behaviour, or hand restricted callers more rights. The introspection entries (`.sys.args`, `.sys.build`, `.sys.info`, `.sys.mem`, `.sys.prof`, `.sys.profile`, `.sys.querylog`, `.sys.querylog.stats`, `.sys.gc`, `.sys.env`, `.sys.timeit`) are unrestricted.
+    `.sys.exec`, `.sys.cmd`, `.sys.listen`, `.sys.querylog.enable`, `.sys.join.par.min`, `.sys.profile.enable`, `.sys.profile.reset` and `.sys.trust` are `RAY_FN_RESTRICTED` — they can run arbitrary shell commands, change the process's network surface, change server-wide logging, profiling or execution behaviour, or hand restricted callers more rights. The introspection entries (`.sys.args`, `.sys.build`, `.sys.info`, `.sys.mem`, `.sys.prof`, `.sys.profile`, `.sys.querylog`, `.sys.querylog.stats`, `.sys.gc`, `.sys.env`, `.sys.timeit`, `.sys.enc`, `.sys.encode`, `.sys.gather`, `.sys.decodes`) are unrestricted.
 
 ## Reference
 
@@ -28,6 +28,10 @@ Process-level introspection (build, memory, host info) and command-style operati
 | [`.sys.listen`](#sys-listen) | unary | restricted | Bind an IPC listener on a TCP port |
 | [`.sys.trust`](#sys-trust) | unary | restricted | Mark lambdas a restricted (`-U`) caller may run with the restriction lifted, isolated from the caller; returns its argument |
 | [`.sys.timeit`](#sys-timeit) | variadic (0–1) | — | Toggle / set the per-expression profiler |
+| [`.sys.enc`](#sys-enc) | unary | — | A value's physical encoding as a symbol |
+| [`.sys.encode`](#sys-encode) | binary | — | A copy of a vector in the encoding named |
+| [`.sys.gather`](#sys-gather) | binary | — | The rows of a vector at a vector of positions, as a Gather over it |
+| [`.sys.decodes`](#sys-decodes) | nullary | — | Decodes made so far per decoding encoding |
 
 ## `.sys.args` { #sys-args }
 
@@ -592,6 +596,65 @@ Signature: `(.sys.timeit [flag])`. Toggles the per-expression profiler. Calling 
 (sum (til 1000))
 ;; (timings printed for each subexpression)
 (.sys.timeit 0)   ;; disable
+```
+
+## `.sys.enc` { #sys-enc }
+
+Signature: `(.sys.enc x)`. Returns the physical encoding of `x` as a symbol: `'plain`, `'codes8`, `'codes16` or `'codes32` (a symbol vector's 1, 2 or 4-byte codes), `'view` (a slice of another vector), `'stored` (a compressed column read in place), `'bits` (a boolean vector stored one bit per row), `'range` (an integer sequence held as its start and step), `'const` (one value repeated, held once), `'packed` (an integer vector held as 1, 2 or 4-byte lanes over a base), `'dict` (a vector of few distinct values held as 1, 2 or 4-byte codes, or 1, 2 or 4-bit codes for at most 16 values, into a dictionary of them), `'runs` (a sorted or clustered vector held as one value per run of equal rows) `'gather` (the rows of another vector at a vector of positions, both shared) or `'delta` (an integer vector held as a base per 128-row block and narrow lanes over it, or a window over another one's blocks). Atoms, lists, tables and dictionaries are `'plain`. Encodings are invisible to the language otherwise: type, display, equality and serialization are those of the plain vector. See [Physical Encodings](../data-types/index.md#physical-encodings).
+
+```lisp
+(.sys.enc [true false true])                       ;; => 'plain (a literal)
+(.sys.enc (> (til 10) 5))                          ;; => 'bits (every boolean result)
+(.sys.enc (.sys.encode [true false true] 'bits))   ;; => 'bits
+(.sys.enc (til 10))                                ;; => 'range
+(.sys.enc (rand 10 100))                           ;; => 'packed
+(.sys.enc (take 5 10))                             ;; => 'const
+(.sys.enc (.sys.encode [1.5 2.5 1.5] 'dict))       ;; => 'dict
+(.sys.enc (.sys.gather (til 10) [3 1 2]))         ;; => 'gather
+(.sys.enc (asc (rand 10000 1000000000)))           ;; => 'delta (a sort's sorted rows)
+(.sys.enc (.sys.encode [1 1 1 2 2] 'runs))         ;; => 'runs
+(.sys.enc (.sys.encode ['B 'S 'S] 'dictb))         ;; => 'dict (1-bit codes)
+(.sys.enc (.sys.encode ["buy" "sell" "buy"] 'dict)) ;; => 'dict (a string vector's codes)
+```
+
+## `.sys.encode` { #sys-encode }
+
+Signature: `(.sys.encode x enc)`. Returns a copy of the vector `x` in the encoding named by the symbol `enc`: `'bits` (a `B8` vector of any encoding, stored one bit per row), `'range` (a `U8`, `I16`, `I32`, `I64`, `DATE`, `TIME` or `TIMESTAMP` vector without nulls whose rows step by one nonzero amount, held as start and step), `'const` (a vector of any fixed-width type but `B8` whose rows all hold one value, nulls included, held once), `'packed` (an `I16`, `I32`, `I64`, `DATE`, `TIME` or `TIMESTAMP` vector whose non-null values span less than a lane narrower than its elements holds, at the narrowest such lanes, nulls included), `'dict` (an `F32`, `F64`, `I16`, `I32`, `I64`, `DATE`, `TIME`, `TIMESTAMP` or `SYM` vector whose distinct non-null values fit codes narrower than its elements, nulls included, or a `STR` vector of at most 4,294,967,294 distinct non-empty strings (the empty string its null), held as codes into a sorted dictionary of them; not a float vector holding both zeros or a NaN other than the null), `'delta` (an `I32`, `I64`, `DATE`, `TIME` or `TIMESTAMP` vector, nulls included, held as a base per 128-row block and lanes of the least width over it, divided by a block's common step), `'dictb` (a `'dict` vector of at most 16 values, 15 with a null, held as 1, 2 or 4-bit codes; `.sys.enc` reports it as `'dict`), `'runs` (a non-empty `U8`, `I16`, `I32`, `I64`, temporal, `F32`, `F64` or `SYM` vector held as one value per run of equal rows) or `'plain` (any vector, its elements in the payload; a symbol vector at 8-byte width). The copy equals `x` in every respect the language can see; an empty vector can take any of them but `'runs`. An encoding that cannot hold `x` (`'bits` of a non-boolean vector, `'range` of rows that are not one arithmetic sequence, `'const` of rows that differ, `'packed` of values no narrower lane holds, `'dict` of more distinct values than narrower codes hold, `'delta` of another type, `'dictb` of more than 16 values, `'runs` of an empty vector or another type, or an atom) is a `type` error; any other name is a `domain` error. Every operation that returns a boolean vector already returns Bits, `til` returns a Range, `take` of an atom a Const, `rand` a Packed vector, `asc` of a long integer vector a Delta, `xasc` a Runs leading key, and a splayed load a Dict, Runs or Delta column for a saved column of few values, few runs or close neighbours; `.sys.encode` turns a literal or loaded vector into one, and `'plain` gives the plain form, so tests can compare both paths.
+
+```lisp
+(set m (.sys.encode (== 0 (% (til 10) 3)) 'bits))
+(sum m)        ;; => 4, from the true-row count, no decode
+(where m)      ;; => [0 3 6 9]
+(.sys.encode [1 2] 'bits)   ;; error: type
+(.sys.encode [1 3 5] 'range) ;; => [1 3 5], start 1 step 2
+(.sys.encode [1 2 4] 'range) ;; error: type
+```
+
+## `.sys.gather` { #sys-gather }
+
+Signature: `(.sys.gather x positions)`. Returns the rows of the vector `x` at the integer vector `positions` (`I16`, `I32` or `I64`, any encoding, each in `[0, count x)`) as a Gather over `x`: no rows copied, `x` and the positions (as `I64`, in the narrowest encoding they admit) held by reference. `x` is an `F32`, `F64`, `I16`, `I32`, `I64`, `DATE`, `TIME`, `TIMESTAMP`, `SYM` or `STR` vector in any encoding (a `STR` Gather's rows are `x`'s descriptors over `x`'s pool: no string copied); a Gather `x` composes the positions, so the result is one level deep over the first source. The narrowest form is taken when one is free: positions that are one ascending run give a view of `x` (a Range, Packed or Dict window for those encodings), a Const `x` a Const. The result equals `(at x positions)` in every respect the language can see; unlike the producers (a filtered `select`, joins, `at`), it is a Gather whatever their policy would choose, so tests and diagnostics can reach the Gather paths with short vectors. Another type of `x` or of the positions is a `type` error, a position out of range (or null) an `index` error. See [Physical Encodings](../data-types/index.md#physical-encodings).
+
+```lisp
+(set g (.sys.gather [10 20 30 40] [3 0 3]))
+g                  ;; => [40 10 40]
+(.sys.enc g)       ;; => 'gather
+(sum g)            ;; => 90, read through the positions
+(.sys.enc (.sys.gather [10 20 30 40] [1 2 3]))   ;; => 'view (one run)
+(.sys.gather [10 20] [2])                          ;; error: index
+```
+
+## `.sys.decodes` { #sys-decodes }
+
+Signature: `(.sys.decodes)`. Returns a dict from each decoding encoding (`stored`, `bits`, `range`, `const`, `packed`, `dict` (either code kind), `gather`, `delta`, `runs`) to the number of times, since the process started, a reader asked such a vector for its elements one per row (`ray_data`) and the vector was decoded and the decode pinned on it. A reader that knows the encoding reads it in place and decodes nothing, and a vector is decoded at most once however many readers ask, so the count shows which paths still decode. Process-wide; the count only grows.
+
+```lisp
+(set m (.sys.encode [true false true] 'bits))
+(set c0 (at (.sys.decodes) 'bits))
+(sum m)                                ;; read in place
+(reverse m)                            ;; read in place: a Bits result
+(med m)                                ;; decodes m once (med reads bytes)
+(med m)                                ;; the pinned decode again
+(- (at (.sys.decodes) 'bits) c0)       ;; => 1
 ```
 
 ## See also

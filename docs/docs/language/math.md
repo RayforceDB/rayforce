@@ -251,7 +251,7 @@ The direct numeric unary functions accept `BOOL`, `U8`, `I16`, `I32`, `I64`, and
 
 ## Comparison
 
-All comparison operations are atomic and return boolean values (or boolean vectors).
+All comparison operations are atomic and return boolean values (or boolean vectors). A vector result is stored one bit per row (the Bits encoding, see [Physical Encodings](../data-types/index.md#physical-encodings)); it behaves as any `B8` vector.
 
 The operand types must be comparable; any other pair is a `type` error:
 
@@ -943,13 +943,16 @@ Return indices that would sort the vector descending (grade down).
 
 ### `(xasc table col)`
 
-Sort a table ascending by the named column. A parted table is sorted across
+Sort a table ascending by the named column (or columns, a symbol vector: the first decides, ties go to the next). The sort is stable: rows that tie keep their order. Encoded columns stay encoded: Bits, Packed and Dict columns are gathered in their encoding (a Dict's codes over its shared dictionary), a Const stays a Const. A parted table is sorted across
 all of its partitions into an in-memory table, the partition-key column
 included; see [Loading Partitioned Data](../storage/index.md#loading-partitioned-data).
+
+When the keys are already proven in the requested order the table comes back as it is, its columns untouched, without reading a row: leading keys that hold one value (Const) tie every row, then a key that is a Range stepping the requested way, or a last key carrying the verified `sorted` attribute (ascending only), orders them. Otherwise a key that is found in order by a scan (null-free integer, temporal and symbol keys) also returns the input.
 
 ```lisp
 (set trades (table [sym price] (list [AAPL GOOG AAPL] [150.0 280.0 151.0])))
 (xasc trades 'price)
+(xasc (table [id v] (list (til 5) [3 1 2 5 4])) 'id)   ; the input itself: id is a Range
 ```
 
 ### `(xdesc table col)`
@@ -975,7 +978,7 @@ Functions for creating, reshaping, and searching vectors.
 
 ### `(til n)`
 
-Generate integers from 0 to n-1.
+Generate integers from 0 to n-1. The result is held as its start and step (the Range encoding, see [Physical Encodings](../data-types/index.md#physical-encodings)): it takes 64 bytes whatever `n`, and `sum`, `min`, `max`, `avg`, comparisons with an atom and `+`, `-`, `*` with an integer answer from those two numbers. It behaves as any `I64` vector.
 
 ```lisp
 (til 5)  ; [0 1 2 3 4]
@@ -983,7 +986,7 @@ Generate integers from 0 to n-1.
 
 ### `(take x n)`
 
-Take the first `n` elements from a vector, or repeat/cycle `x` to length `n`.
+Take the first `n` elements from a vector, or repeat/cycle `x` to length `n`. `n` copies of an atom (or of a one-element vector) are held once (the Const encoding, see [Physical Encodings](../data-types/index.md#physical-encodings); a boolean is Bits); a window of a Range or Const stays one.
 
 ```lisp
 (take [10 20 30 40] 3)  ; [10 20 30]

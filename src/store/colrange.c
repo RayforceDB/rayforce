@@ -33,6 +33,9 @@
 #include "ops/ops.h"
 #include "ops/idxop.h"
 #include "vec/vec.h"
+#include "vec/bits.h"
+#include "vec/fill.h"
+#include "mem/heap.h"   /* ray_side_decoded */
 #include <string.h>
 
 /* Fixed scratch: one vector of the widest element (GUID, 16 bytes). */
@@ -82,12 +85,12 @@ void ray_col_scratch_free(ray_col_scratch_t* s) {
     memset(s, 0, sizeof *s);
 }
 
-static ray_t* plain_owner(ray_t* v) { return (v->attrs & RAY_ATTR_SLICE) ? v->slice_parent : v; }
+static ray_t* plain_owner(ray_t* v) { return ray_is_view(v) ? v->slice_parent : v; }
 
 /* The domain a SYM source's ids resolve over: the first present segment's
  * for a parted source (segments share one domain). */
 static struct ray_sym_domain_s* sym_domain_of(ray_t* obj) {
-    if (obj->type == RAY_ENCCOL) {
+    if (ray_is_stored(obj)) {
         ray_enccol_t* e = ray_enccol_of(obj);
         if (e->kind == RAY_ENCCOL_SINGLE) return e->dom;
         obj = e->wrapper;
@@ -106,7 +109,7 @@ static bool may_null_of(ray_t* obj) {
     ray_col_meta_of(obj, &m);
     if (m.null_count >= 0) return m.null_count > 0;
     if (RAY_IS_PARTED(m.type)) {
-        ray_t* w = obj->type == RAY_ENCCOL ? ray_enccol_of(obj)->wrapper : obj;
+        ray_t* w = ray_is_stored(obj) ? ray_enccol_of(obj)->wrapper : obj;
         ray_t** segs = (ray_t**)ray_data(w);
         for (int64_t i = 0; i < w->len; i++)
             if (segs[i] && may_null_of(segs[i])) return true;
@@ -121,12 +124,13 @@ ray_t* ray_col_src_bind(ray_t* col, ray_col_src_t* out) {
     memset(out, 0, sizeof *out);
     if (!col || RAY_IS_ERR(col)) return ray_error("type", "source bind: no column");
     if (col->type == RAY_MAPCOMMON) return ray_error("nyi", "source bind: partition key column");
-    if ((col->attrs & RAY_ATTR_SLICE) && (col->type == RAY_ENCCOL || RAY_IS_PARTED(col->type)))
+    if (ray_is_view(col) && RAY_IS_PARTED(col->type))
         return ray_error("nyi", "source bind: slice of an encoded or parted column");
     ray_col_meta_t m;
     ray_col_meta_of(col, &m);
     out->type = RAY_IS_PARTED(m.type) ? (int8_t)RAY_PARTED_BASETYPE(m.type) : m.type;
     out->attrs = m.attrs & COL_DISK_ATTRS_MASK;
+    out->sym_w = m.sym_w;
     out->len = m.len;
     out->may_null = may_null_of(col);
     out->parted = RAY_IS_PARTED(m.type);
@@ -142,6 +146,8 @@ ray_t* ray_col_src_bind(ray_t* col, ray_col_src_t* out) {
 
 void ray_col_src_release(ray_col_src_t* s) {
     ray_free_raw(atomic_load_explicit(&s->seg_off, memory_order_acquire));
+    ray_free_raw(atomic_load_explicit(&s->dict_lane[0], memory_order_acquire));
+    ray_free_raw(atomic_load_explicit(&s->dict_lane[1], memory_order_acquire));
     if (s->obj) ray_release(s->obj);
     if (s->dom && s->dom_owned) ray_sym_domain_release(s->dom);
     memset(s, 0, sizeof *s);
@@ -157,12 +163,13 @@ ray_t* ray_table_col_src(ray_t* tbl, int64_t name_id, ray_col_src_t* out) {
 }
 
 static void range_plain(ray_t* v, int64_t start, int64_t n, ray_col_range_t* out) {
-    uint8_t esz = ray_sym_elem_size(v->type, v->attrs);
+    uint8_t esz = ray_sym_elem_size(v->type, ray_sym_w(v));
     if (n > v->len - start) n = v->len - start;
     out->data = (const char*)ray_data(v) + (size_t)start * esz;
     out->n = n;
     out->type = v->type;
     out->attrs = v->attrs & COL_DISK_ATTRS_MASK;
+    out->sym_w = ray_sym_w(v);
     out->may_null = ray_vec_may_have_nulls(v);
     ray_t* own = plain_owner(v);
     out->str_pool = (v->type == RAY_STR && own->str_pool && !RAY_IS_ERR(own->str_pool))
@@ -197,6 +204,7 @@ static ray_t* range_enc(ray_enccol_t* e, int64_t start, int64_t n,
             out->n = n;
             out->type = e->type;
             out->attrs = e->attrs;
+            out->sym_w = e->sym_w;
             out->may_null = false;
             out->str_pool = NULL;
             out->dom = e->type == RAY_SYM ? e->dom : NULL;
@@ -224,15 +232,69 @@ static ray_t* range_enc(ray_enccol_t* e, int64_t start, int64_t n,
     out->n = n;
     out->type = e->type;
     out->attrs = e->attrs;
+    out->sym_w = e->sym_w;
     out->may_null = descs[j].n_nulls > 0;
     out->str_pool = e->type == RAY_STR ? sc->pool : NULL;
     out->dom = e->type == RAY_SYM ? e->dom : NULL;
     return NULL;
 }
 
+/* A Bits vector (vec/bits.h): rows unpacked from the words into the
+ * scratch's fixed vector, at most one fixed vector of bytes per read (the
+ * morsel a scan asks for), never the whole-vector decode.  Its pinned
+ * decode, when one exists, is read in place. */
+static ray_t* range_bits(ray_t* v, int64_t start, int64_t n, ray_col_scratch_t* sc, ray_col_range_t* out) {
+    if (n > v->len - start) n = v->len - start;
+    ray_t* d = ray_side_decoded(v);
+    if (d) { range_plain(d, start, n, out); return NULL; }
+    if (n > (int64_t)SCRATCH_FIXED_BYTES) n = (int64_t)SCRATCH_FIXED_BYTES;
+    if (!sc->fixed) {
+        sc->fixed = ray_alloc_raw(SCRATCH_FIXED_BYTES);
+        if (!sc->fixed) return ray_error("oom", "range read scratch");
+        atomic_fetch_add_explicit(&g_fixed_allocs, 1, memory_order_relaxed);
+    }
+    ray_bits_decode_range(v, start, n, sc->fixed);
+    out->data = sc->fixed;
+    out->n = n;
+    out->type = RAY_BOOL;
+    out->attrs = 0;
+    out->sym_w = 0;
+    out->may_null = false;
+    out->str_pool = NULL;
+    out->dom = NULL;
+    return NULL;
+}
+
+/* A Range / Const / Packed vector (vec/fill.h): the rows a read asks for generated
+ * into the scratch's fixed vector (at most one fixed vector's worth), never
+ * the whole-vector decode.  Its pinned decode, when one exists, is read in
+ * place. */
+static ray_t* range_gen(ray_t* v, int64_t start, int64_t n, ray_col_scratch_t* sc, ray_col_range_t* out) {
+    if (n > v->len - start) n = v->len - start;
+    ray_t* d = ray_side_decoded(v);
+    if (d) { range_plain(d, start, n, out); return NULL; }
+    uint8_t esz = ray_elem_size(v->type);
+    if (n > (int64_t)(SCRATCH_FIXED_BYTES / esz)) n = (int64_t)(SCRATCH_FIXED_BYTES / esz);
+    if (!sc->fixed) {
+        sc->fixed = ray_alloc_raw(SCRATCH_FIXED_BYTES);
+        if (!sc->fixed) return ray_error("oom", "range read scratch");
+        atomic_fetch_add_explicit(&g_fixed_allocs, 1, memory_order_relaxed);
+    }
+    ray_fill_rows(v, start, n, sc->fixed);
+    out->data = sc->fixed;
+    out->n = n;
+    out->type = v->type;
+    out->attrs = v->attrs & COL_DISK_ATTRS_MASK;
+    out->sym_w = ray_sym_w(v);                       /* W64: a SYM Const holds 8-byte ids */
+    out->may_null = (v->attrs & RAY_ATTR_HAS_NULLS) != 0;
+    out->str_pool = NULL;
+    out->dom = v->type == RAY_SYM ? ray_sym_vec_domain(v) : NULL;
+    return NULL;
+}
+
 /* The plain or encoded parted wrapper behind obj, or NULL. */
 static ray_t* parted_wrapper(ray_t* obj) {
-    if (obj->type == RAY_ENCCOL) {
+    if (ray_is_stored(obj)) {
         ray_enccol_t* e = ray_enccol_of(obj);
         return e->kind == RAY_ENCCOL_SINGLE ? NULL : e->wrapper;
     }
@@ -266,7 +328,7 @@ static ray_t* src_seg_off(ray_col_src_t* s, ray_t* w, const int64_t** out) {
 /* off: the parted wrapper's segment offsets (src_seg_off), NULL otherwise. */
 static ray_t* range_obj(ray_t* obj, int64_t start, int64_t n, const int64_t* off,
                         ray_col_scratch_t* sc, ray_col_range_t* out) {
-    if (obj->type == RAY_ENCCOL) {
+    if (ray_is_stored(obj)) {
         ray_enccol_t* e = ray_enccol_of(obj);
         if (e->kind == RAY_ENCCOL_SINGLE) {
             /* A segment's published decode is read in place, as the whole
@@ -301,6 +363,8 @@ static ray_t* range_obj(ray_t* obj, int64_t start, int64_t n, const int64_t* off
         if (n > sl - local) n = sl - local;              /* never cross a segment */
         return range_obj(segs[lo], local, n, NULL, sc, out);
     }
+    if (RAY_UNLIKELY(ray_is_bits(obj))) return range_bits(obj, start, n, sc, out);
+    if (RAY_UNLIKELY(ray_is_fill(obj))) return range_gen(obj, start, n, sc, out);
     range_plain(obj, start, n, out);
     return NULL;
 }
@@ -327,6 +391,7 @@ ray_t* ray_col_range(ray_col_src_t* src, int64_t start, int64_t n,
     out->start = start;
     out->type = src->type;
     out->attrs = src->attrs;
+    out->sym_w = src->sym_w;
     out->dom = src->dom;
     if (n == 0 || start == src->len) return NULL;
     ray_t* err = range_src(src, src->obj, start, n, scratch, out);
@@ -337,7 +402,7 @@ ray_t* ray_col_range(ray_col_src_t* src, int64_t start, int64_t n,
 ray_t* ray_col_range_wide(ray_col_src_t* src, int64_t start, int64_t n, ray_col_scratch_t* sc,
                           int8_t wide, void* dst, int64_t* got) {
     *got = 0;
-    if (!src || !src->obj || src->obj->type != RAY_ENCCOL || start < 0 || n <= 0 || start % RAY_ENC_VEC) return NULL;
+    if (!src || !src->obj || !ray_is_stored(src->obj) || start < 0 || n <= 0 || start % RAY_ENC_VEC) return NULL;
     ray_enccol_t* e = ray_enccol_of(src->obj);
     if (e->kind != RAY_ENCCOL_SINGLE || start >= e->len) return NULL;
     int64_t vec = start / RAY_ENC_VEC;
@@ -360,7 +425,7 @@ ray_t* ray_col_range_wide(ray_col_src_t* src, int64_t start, int64_t n, ray_col_
 static bool into_vec(ray_col_src_t* s, int64_t start, ray_enccol_t** ep, int64_t* local, ray_t** err) {
     ray_t* obj = s->obj;
     *err = NULL;
-    if (!obj || obj->type != RAY_ENCCOL || ray_enccol_decoded_peek(obj)) return false;   /* published: read in place */
+    if (!obj || !ray_is_stored(obj) || ray_enccol_decoded_peek(obj)) return false;   /* published: read in place */
     ray_enccol_t* e = ray_enccol_of(obj);
     if (e->kind != RAY_ENCCOL_SINGLE) {
         const int64_t* off = NULL;
@@ -374,7 +439,7 @@ static bool into_vec(ray_col_src_t* s, int64_t start, ray_enccol_t** ep, int64_t
             if (off[mid] <= start) lo = mid; else hi = mid - 1;
         }
         ray_t* sg = ((ray_t**)ray_data(w))[lo];
-        if (!sg || sg->type != RAY_ENCCOL) return false;
+        if (!sg || !ray_is_stored(sg)) return false;
         e = ray_enccol_of(sg);
         if (e->kind != RAY_ENCCOL_SINGLE) return false;
         start -= off[lo];
@@ -392,7 +457,7 @@ void ray_col_test_into(uint64_t* calls, uint64_t* rows) {
 }
 
 ray_t* ray_col_range_into(ray_col_src_t* src, int64_t start, int64_t n, ray_col_scratch_t* sc,
-                          uint8_t attrs, void* dst, int64_t* got) {
+                          uint8_t sym_w, void* dst, int64_t* got) {
     *got = 0;
     if (!src || start < 0 || n <= 0 || start >= src->len) return NULL;
     ray_enccol_t* e;
@@ -400,7 +465,7 @@ ray_t* ray_col_range_into(ray_col_src_t* src, int64_t start, int64_t n, ray_col_
     ray_t* err;
     if (!into_vec(src, start, &e, &local, &err)) return err;
     if (e->type == RAY_STR || e->type == RAY_GUID) return NULL;
-    if (e->type == RAY_SYM && ((e->attrs ^ attrs) & RAY_SYM_W_MASK)) return NULL;   /* another width: widen by range */
+    if (e->type == RAY_SYM && e->sym_w != sym_w) return NULL;   /* another width: widen by range */
     int64_t vec = local / RAY_ENC_VEC;
     int64_t vlen = ray_enc_vec_len(e->len, vec);
     if (vlen > n) return NULL;
@@ -443,7 +508,7 @@ ray_t* ray_col_range_into(ray_col_src_t* src, int64_t start, int64_t n, ray_col_
 ray_t* ray_col_src_plain(ray_col_src_t* s, ray_t** out) {
     *out = NULL;
     if (!s || !s->obj) return ray_error("type", "source not bound");
-    if (s->obj->type != RAY_ENCCOL) { *out = s->obj; return NULL; }
+    if (!ray_is_stored(s->obj)) { *out = s->obj; return NULL; }
     ray_t* p = ray_enccol_materialize(s->obj);     /* the object's once-state, cached */
     if (RAY_IS_ERR(p)) return p;
     *out = p;
@@ -458,10 +523,10 @@ int64_t ray_col_src_sym_find(const ray_col_src_t* s, const char* str, size_t len
 /* Codes are assigned by first occurrence (not sorted), so there is no
  * persisted string->code map: scan the n_distinct first-occurrence rows. */
 int64_t ray_col_src_dict_code(const ray_col_src_t* s, const char* str, size_t len) {
-    if (!s || s->type != RAY_STR || !s->obj || s->obj->type == RAY_ENCCOL || s->parted) return -2;
+    if (!s || s->type != RAY_STR || !s->obj || ray_is_stored(s->obj) || s->parted) return -2;
     ray_t* col = s->obj;
     if (ray_index_kind(col) != RAY_IDX_DICT) return -2;
-    const ray_index_t* dix = ray_index_payload(col->index);
+    const ray_index_t* dix = ray_index_payload(ray_vec_index(col));
     int64_t nd = dix->u.dict.n_distinct;
     if (nd <= 0 || !dix->u.dict.first_occ || RAY_IS_ERR(dix->u.dict.first_occ)) return -1;
     const int32_t* focc = (const int32_t*)ray_data(dix->u.dict.first_occ);
@@ -476,11 +541,13 @@ int64_t ray_col_src_dict_code(const ray_col_src_t* s, const char* str, size_t le
 
 /* ---- Scan side: cursors, the piece walk, the failure envelope ---- */
 
-uint8_t ray_col_src_esz(const ray_col_src_t* s) { return ray_sym_elem_size(s->type, s->attrs); }
+uint8_t ray_col_src_esz(const ray_col_src_t* s) { return ray_sym_elem_size(s->type, s->sym_w); }
 
 ray_t* ray_col_src_ready(const ray_col_src_t* s) {
     if (!s || !s->obj) return NULL;
-    if (s->obj->type != RAY_ENCCOL) return s->obj;
+    if (RAY_UNLIKELY(ray_is_bits(s->obj) || ray_is_fill(s->obj)))
+        return ray_side_decoded(s->obj);           /* else read by range */
+    if (!ray_is_stored(s->obj)) return s->obj;
     return ray_enccol_decoded_peek(s->obj);        /* published materialization, or NULL */
 }
 
@@ -514,7 +581,7 @@ ray_t* ray_col_cursor_at(ray_col_cursor_t* c, int64_t r, const ray_col_range_t**
     /* A published materialization is read in place (single: a plain vector;
      * parted: the plain parted wrapper, read segment by segment). */
     ray_t* obj = s->obj;
-    if (obj->type == RAY_ENCCOL) {
+    if (ray_is_stored(obj)) {
         ray_t* pk = ray_enccol_decoded_peek(obj);
         if (pk) obj = pk;
     }
@@ -522,6 +589,7 @@ ray_t* ray_col_cursor_at(ray_col_cursor_t* c, int64_t r, const ray_col_range_t**
     c->v.start = r;
     c->v.type = s->type;
     c->v.attrs = s->attrs;
+    c->v.sym_w = s->sym_w;
     c->v.dom = s->dom;
     ray_t* err = range_src(s, obj, r, s->len - r, &c->sc, &c->v);   /* ray_col_range's body, same clipping */
     c->v.start = r;
@@ -535,7 +603,7 @@ ray_t* ray_col_cursor_at(ray_col_cursor_t* c, int64_t r, const ray_col_range_t**
 /* A plain source's piece fields other than data, fixed for the call. */
 static ray_col_piece_t plain_piece(const ray_col_src_t* s) {
     ray_col_piece_t p = { 0 };
-    p.attrs = s->attrs;
+    p.sym_w = s->sym_w;
     p.may_null = s->may_null;
     p.dom = s->dom;
     if (s->type == RAY_STR) {
@@ -562,9 +630,9 @@ static ray_t* walk_pieces(ray_col_src_t* const* srcs, const void* const* plain, 
             if (plain[i]) { pc[i].data = (const char*)plain[i] + (size_t)b * ray_col_src_esz(s); continue; }
             const ray_col_range_t* v;
             if ((err = ray_col_cursor_at(&cur[i], b, &v)) != NULL) break;
-            uint8_t vesz = ray_sym_elem_size(v->type, v->attrs);
+            uint8_t vesz = ray_sym_elem_size(v->type, v->sym_w);
             pc[i].data = (const char*)v->data + (size_t)(b - v->start) * vesz;
-            pc[i].attrs = v->attrs; pc[i].may_null = v->may_null;
+            pc[i].sym_w = v->sym_w; pc[i].may_null = v->may_null;
             pc[i].str_pool = v->str_pool; pc[i].dom = v->dom;
             if (v->start + v->n < e) e = v->start + v->n;
         }
@@ -739,7 +807,7 @@ bool ray_col_src_parted_chunks(ray_col_src_t* s, void* ctx, ray_col_chunk_fn fn,
     ray_t** segs = (ray_t**)ray_data(w);
     for (int64_t i = 0; i < w->len; i++) {
         int64_t sl = off[i + 1] - off[i];
-        ray_enccol_t* e = segs[i] && segs[i]->type == RAY_ENCCOL ? ray_enccol_of(segs[i]) : NULL;
+        ray_enccol_t* e = segs[i] && ray_is_stored(segs[i]) ? ray_enccol_of(segs[i]) : NULL;
         if (e && (e->kind != RAY_ENCCOL_SINGLE || e->len != sl)) e = NULL;
         for (int64_t c = 0; c * RAY_ENC_CHUNK < sl; c++) {
             int64_t lo = off[i] + c * RAY_ENC_CHUNK;
@@ -783,7 +851,7 @@ static ray_enccol_t* src_point_col(ray_col_src_t* s, int64_t row, int64_t* seg0,
         if (off[mid] <= row) lo = mid; else hi = mid - 1;
     }
     ray_t* sg = ((ray_t**)ray_data(w))[lo];
-    if (!sg || sg->type != RAY_ENCCOL || ray_enccol_decoded_peek(sg)) return NULL;
+    if (!sg || !ray_is_stored(sg) || ray_enccol_decoded_peek(sg)) return NULL;
     ray_enccol_t* se = ray_enccol_of(sg);
     if (se->kind != RAY_ENCCOL_SINGLE) return NULL;
     *seg0 = off[lo]; *seg1 = off[lo + 1];
@@ -863,7 +931,7 @@ int ray_col_src_runview(ray_col_src_t* s, int64_t row, ray_enc_vview_t* out, int
             }
             s0 = off[a]; s1 = off[a + 1];
             ray_t* sg = ((ray_t**)ray_data(w))[a];
-            if (sg && sg->type == RAY_ENCCOL && !ray_enccol_decoded_peek(sg) &&
+            if (sg && ray_is_stored(sg) && !ray_enccol_decoded_peek(sg) &&
                 ray_enccol_of(sg)->kind == RAY_ENCCOL_SINGLE)
                 e = ray_enccol_of(sg);
         }
@@ -898,8 +966,8 @@ static uintptr_t page_down(uintptr_t p) {
  * heap vector has none.  A synthetic segment lives in an anonymous mapping:
  * its span is as harmless a hint as a file's. */
 static void advise_spans(ray_t* obj, int64_t lo, int64_t hi, advise_emit_fn emit, void* ctx) {
-    if (!obj || lo >= hi) return;
-    if (obj->type == RAY_ENCCOL) {
+    if (!obj || lo >= hi || ray_is_bits(obj) || ray_is_fill(obj)) return;   /* Bits / Packed: a heap payload; Range / Const: none */
+    if (ray_is_stored(obj)) {
         ray_enccol_t* e = ray_enccol_of(obj);
         if (e->kind == RAY_ENCCOL_PARTED) { advise_spans(e->wrapper, lo, hi, emit, ctx); return; }
         uint64_t off, len;
@@ -920,10 +988,13 @@ static void advise_spans(ray_t* obj, int64_t lo, int64_t hi, advise_emit_fn emit
         return;
     }
     ray_t* own = plain_owner(obj);
-    if (own->mmod != 1) return;                          /* heap vector: nothing to hint */
-    int64_t base_row = (obj->attrs & RAY_ATTR_SLICE) ? obj->slice_offset : 0;
-    uint8_t esz = ray_sym_elem_size(own->type, own->attrs);
-    uintptr_t p = (uintptr_t)ray_data(own) + (uintptr_t)(base_row + lo) * esz;
+    /* the mapped rows' own memory (a Packed column's lanes); a heap vector,
+     * Bits and Range / Const have nothing to hint (never ray_data: a decode) */
+    const uint8_t* rows;
+    size_t esz;
+    if (!ray_col_rows_mem(own, &rows, &esz)) return;
+    int64_t base_row = ray_is_view(obj) ? obj->slice_offset : 0;
+    uintptr_t p = (uintptr_t)rows + (uintptr_t)(base_row + lo) * esz;
     uintptr_t a = page_down(p);
     emit(ctx, a, (size_t)(p + (uintptr_t)(hi - lo) * esz - a));
 }

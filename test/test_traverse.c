@@ -4168,7 +4168,7 @@ static test_result_t test_traverse_oom_paths(void) {
         for (int k = 24; k >= 6 && n_exhaust < OOM_EXHAUST_MAX; k--) {
             for (;;) {
                 if (n_exhaust >= OOM_EXHAUST_MAX) break;
-                size_t bsz = ((size_t)1 << k) - 32;
+                size_t bsz = ((size_t)1 << k) - RAY_HDR_SIZE;
                 ray_t* blk = ray_alloc(bsz);
                 if (!blk) break;
                 exhaust[n_exhaust++] = blk;

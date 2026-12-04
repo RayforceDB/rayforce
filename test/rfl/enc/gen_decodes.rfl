@@ -1,0 +1,87 @@
+;; gen_decodes.rfl — which consumers read a Range or Const in place.
+;;
+;; `.sys.decodes` counts the decodes ray_data makes per decoding encoding.
+;; `decr` / `decc` run f on a fresh Range (3000 rows, step -3) / Const
+;; (3000 copies of 7) and answer how many decodes of that encoding the call
+;; made: the closed forms and the readers that generate rows make none.
+(set R (fn [] (at (.sys.decodes) 'range)))
+(set C (fn [] (at (.sys.decodes) 'const)))
+(set mkr (fn [] (- 5000 (* 3 (til 3000)))))
+(set decr (fn [f] (let r (mkr)) (let c0 (R)) (let x (f r)) (- (R) c0)))
+(set decc (fn [f] (let r (take 7 3000)) (let c0 (C)) (let x (f r)) (- (C) c0)))
+(key (.sys.decodes)) -- ['stored 'bits 'range 'const 'packed 'dict 'gather 'delta 'runs]
+(.sys.enc (mkr)) -- 'range
+
+;; closed forms and header reads
+(decr sum) -- 0
+(decr avg) -- 0
+(decr min) -- 0
+(decr max) -- 0
+(decr first) -- 0
+(decr last) -- 0
+(decr count) -- 0
+(decr distinct) -- 0
+(decr reverse) -- 0
+(decr asc) -- 0
+(decr desc) -- 0
+(decr iasc) -- 0
+(decr idesc) -- 0
+(decr neg) -- 0
+(decr ser) -- 0
+(decr (fn [r] (format "%" r))) -- 0
+(decr (fn [r] (at r 1500))) -- 0
+(decr (fn [r] (at r [3 1 2999]))) -- 0
+(decr (fn [r] (find r 2000))) -- 0
+(decr (fn [r] (> r 1000))) -- 0
+(decr (fn [r] (== r 1001))) -- 0
+(decr (fn [r] (<= 1000 r))) -- 0
+(decr (fn [r] (where (> r 1000)))) -- 0
+(decr (fn [r] (+ r 7))) -- 0
+(decr (fn [r] (- 7 r))) -- 0
+(decr (fn [r] (* r 2))) -- 0
+(decr (fn [r] (+ r r))) -- 0
+(decr (fn [r] (take r 10))) -- 0
+(decr (fn [r] (take r -10))) -- 0
+(decr (fn [r] (take r 5000))) -- 0
+(decr (fn [r] (drop r 10))) -- 0
+(decr (fn [r] (concat r r))) -- 0
+(decr (fn [r] (as 'I32 r))) -- 0
+(decr (fn [r] (at (til 6000) r))) -- 0
+(decr (fn [r] (.mem.objsize r))) -- 0
+(decr (fn [r] (.sys.enc r))) -- 0
+(decr (fn [r] (count (select {from: (table [a] (list r)) where: (> a 1000)})))) -- 0
+(decr (fn [r] (select {s: (sum a) from: (table [a] (list r)) by: (% a 7)}))) -- 0
+(decr (fn [r] (select {x: (+ a 1) from: (table [a] (list r))}))) -- 0
+(decr (fn [r] (as 'F64 r))) -- 0
+(decr (fn [r] (xasc (table [a b] (list r (til 3000))) 'a))) -- 0
+(decr (fn [r] (select {c: (count (distinct a)) from: (table [a b] (list r (% (til 3000) 5))) by: b}))) -- 0
+(decr (fn [r] (select {from: (table [a b] (list r (til 3000))) desc: a take: 5}))) -- 0
+(decr (fn [r] (select {s: (sum b) from: (table [a b] (list r (til 3000))) by: a}))) -- 0
+(decc sum) -- 0
+(decc avg) -- 0
+(decc min) -- 0
+(decc max) -- 0
+(decc first) -- 0
+(decc distinct) -- 0
+(decc reverse) -- 0
+(decc iasc) -- 0
+(decc neg) -- 0
+(decc ser) -- 0
+(decc (fn [r] (format "%" r))) -- 0
+(decc (fn [r] (+ r 1))) -- 0
+(decc (fn [r] (== r 7))) -- 0
+(decc (fn [r] (at r [1 2]))) -- 0
+(decc (fn [r] (find r 7))) -- 0
+(decc (fn [r] (take r 9000))) -- 0
+(decc (fn [r] (as 'F64 r))) -- 0
+(decc (fn [r] (select {s: (sum a) from: (table [a b] (list r (til 3000))) by: (% b 7)}))) -- 0
+
+;; an unaware consumer decodes once, then reads the pin
+(set r0 (mkr))
+(set c0 (R))
+(set x (.sys.encode r0 'plain))
+(- (R) c0) -- 0
+(set y (sum (* 1.5 r0)))
+(set c1 (R))
+(set y (sum (* 2.5 r0)))
+(- (R) c1) -- 0

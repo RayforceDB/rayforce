@@ -41,6 +41,9 @@
 #include "ops/linkop.h"
 #include "table/sym.h"
 #include "vec/vec.h"
+#include "vec/bits.h"     /* == / != over Bits operands */
+#include "vec/vdict.h"    /* comparisons of a Dict operand */
+#include "vec/runs.h"     /* ops of a Runs operand */
 #include "core/profile.h"
 #include "core/qstats.h"   /* per-worker parallelism counters for eval-path spans */
 #include "core/qmeasure.h" /* shared per-query worker lifecycle */
@@ -53,6 +56,7 @@
 #include "core/pool.h"
 #include "mem/sys.h"
 #include "lang/env.h"      /* ray_fn_name — stable builtin label for spans */
+#include "vec/gather.h"
 /* store/serde.h, store/splay.h, store/part.h moved to system.c */
 /* ray_lang_print, ray_cast_fn, etc. moved to ops/builtins.c */
 /* ray_error() is declared in <rayforce.h> (included via eval.h) */
@@ -117,6 +121,7 @@ typedef struct {
     int64_t len;
     int8_t type;
     uint8_t attrs;
+    uint8_t enc;
     int64_t sum_i;
     int64_t lo, hi;  /* integer vector bounds; lo > hi for empty */
 } affine_sum_cache_entry_t;
@@ -747,7 +752,7 @@ static int affine_sum_cache_lookup(ray_t* vec, affine_sum_cache_entry_t* out) {
     for (uint8_t i = 0; i < affine_sum_cache_n; i++) {
         affine_sum_cache_entry_t* e = &affine_sum_cache[i];
         if (e->vec == vec && e->data == data && e->len == vec->len &&
-            e->type == vec->type && e->attrs == vec->attrs) {
+            e->type == vec->type && e->attrs == vec->attrs && e->enc == vec->enc) {
             *out = *e;
             return 1;
         }
@@ -908,6 +913,7 @@ static ray_t* try_sum_affine(ray_t* vec, ray_t* literal) {
         ce.len = vec->len;
         ce.type = vec->type;
         ce.attrs = vec->attrs;
+        ce.enc = vec->enc;
         if (!ray_idx_int_bounds(vec, &ce.lo, &ce.hi)) {
             if (!affine_i64_scan(&ce)) {
                 return ray_error("cancel", "interrupted");
@@ -1030,7 +1036,7 @@ ray_t* ray_sys_trust_fn(ray_t* x) {
     for (int pass = 0; pass < 2 && !err; pass++) {
         for (int64_t i = 0; i < n; i++) {
             int64_t id = x->type == -RAY_SYM ? x->i64
-                                             : ray_read_sym(ray_data(x), i, RAY_SYM, x->attrs);
+                                             : ray_read_sym(ray_data(x), i, RAY_SYM, ray_sym_w(x));
             ray_t* fn = ray_env_get(id);   /* borrowed */
             if (pass == 1) { LAMBDA_TRUSTED(fn) = idents[i]; continue; }
             if (!fn) { err = undefined_name_error(id); break; }
@@ -1062,7 +1068,7 @@ ray_t* ray_sys_trust_fn(ray_t* x) {
             }
             bool second = (LAMBDA_TRUSTED(fn) & 1) && LAMBDA_TRUSTED(fn) != idents[i];
             for (int64_t k = 0; k < i && !second; k++) {
-                int64_t prev = ray_read_sym(ray_data(x), k, RAY_SYM, x->attrs);
+                int64_t prev = ray_read_sym(ray_data(x), k, RAY_SYM, ray_sym_w(x));
                 second = prev != id && ray_env_get(prev) == fn;
             }
             if (second) {
@@ -1846,7 +1852,7 @@ static ray_t* atomic_map_binary_parted(ray_binary_fn fn, uint16_t dag_opcode,
     out->type = RAY_LIST;
     out->len = 0;
     out->attrs = 0;
-    memset(out->aux, 0, sizeof(out->aux));
+    ray_hdr_clear_ext(out);
     ray_t** dst = (ray_t**)ray_data(out);
     ray_t** lsegs = left_parted ? (ray_t**)ray_data(left) : NULL;
     ray_t** rsegs = right_parted ? (ray_t**)ray_data(right) : NULL;
@@ -1974,12 +1980,13 @@ static int sym_union_ranks(struct ray_sym_domain_s* ldom, int64_t dl,
  * the atom, orientation already folded in).  Pure integer reads — no
  * domain access from workers. */
 typedef struct {
-    const void* ld; uint8_t lattrs;
-    const void* rd; uint8_t rattrs;      /* NULL for vec-vs-atom */
+    const void* ld; uint8_t lsym_w;
+    const void* rd; uint8_t rsym_w;      /* NULL for vec-vs-atom */
     const int64_t* rankL;
     const int64_t* rankR;
     const int8_t*  verdict;              /* vec-vs-atom path */
     bool*    obuf;
+    int64_t  obase;                      /* row i writes obuf[i - obase] */
     uint16_t opc;
 } symord_ctx_t;
 
@@ -1988,15 +1995,15 @@ static void symord_cmp_fn(void* raw, uint32_t wid, int64_t start, int64_t end) {
     symord_ctx_t* c = (symord_ctx_t*)raw;
     if (!c->rd) {
         for (int64_t i = start; i < end; i++) {
-            int64_t lid = ray_read_sym(c->ld, i, RAY_SYM, c->lattrs);
-            c->obuf[i] = cmp_apply(c->opc, (int)c->verdict[lid]);
+            int64_t lid = ray_read_sym(c->ld, i, RAY_SYM, c->lsym_w);
+            c->obuf[i - c->obase] = cmp_apply(c->opc, (int)c->verdict[lid]);
         }
         return;
     }
     for (int64_t i = start; i < end; i++) {
-        int64_t la = c->rankL[ray_read_sym(c->ld, i, RAY_SYM, c->lattrs)];
-        int64_t rb = c->rankR[ray_read_sym(c->rd, i, RAY_SYM, c->rattrs)];
-        c->obuf[i] = cmp_apply(c->opc, (la > rb) - (la < rb));
+        int64_t la = c->rankL[ray_read_sym(c->ld, i, RAY_SYM, c->lsym_w)];
+        int64_t rb = c->rankR[ray_read_sym(c->rd, i, RAY_SYM, c->rsym_w)];
+        c->obuf[i - c->obase] = cmp_apply(c->opc, (la > rb) - (la < rb));
     }
 }
 
@@ -2007,6 +2014,7 @@ typedef struct {
     ray_t*      rv;                       /* NULL when right is the atom */
     const char* ap; size_t al;            /* the atom side, when present */
     bool*       obuf;
+    int64_t     obase;                    /* row i writes obuf[i - obase] */
     uint16_t    opc;
 } strcmp_ctx_t;
 
@@ -2022,7 +2030,7 @@ static void strvec_cmp_fn(void* raw, uint32_t wid, int64_t start, int64_t end) {
         size_t ml = ll < rl ? ll : rl;
         int cv = ml ? memcmp(lp, rp, ml) : 0;
         if (cv == 0) cv = (ll > rl) - (ll < rl);
-        c->obuf[i] = cmp_apply(c->opc, cv);
+        c->obuf[i - c->obase] = cmp_apply(c->opc, cv);
     }
 }
 
@@ -2034,6 +2042,7 @@ typedef struct {
     const uint8_t* lp; int64_t lstride;
     const uint8_t* rp; int64_t rstride;
     bool*    obuf;
+    int64_t  obase;                       /* row i writes obuf[i - obase] */
     uint16_t opc;
 } guidcmp_ctx_t;
 
@@ -2049,12 +2058,12 @@ static void guidvec_cmp_fn(void* raw, uint32_t wid, int64_t start, int64_t end) 
             uint64_t l0, l1, r0, r1;
             memcpy(&l0, lp + i * ls, 8); memcpy(&l1, lp + i * ls + 8, 8);
             memcpy(&r0, rp + i * rs, 8); memcpy(&r1, rp + i * rs + 8, 8);
-            c->obuf[i] = ((l0 == r0) & (l1 == r1)) ^ inv;
+            c->obuf[i - c->obase] = ((l0 == r0) & (l1 == r1)) ^ inv;
         }
         return;
     }
     for (int64_t i = start; i < end; i++)
-        c->obuf[i] = cmp_apply(c->opc, memcmp(lp + i * ls, rp + i * rs, 16));
+        c->obuf[i - c->obase] = cmp_apply(c->opc, memcmp(lp + i * ls, rp + i * rs, 16));
 }
 
 /* Pool worker for the R7/R8 SYM compare fast paths.  rd == NULL means the
@@ -2065,12 +2074,13 @@ static void guidvec_cmp_fn(void* raw, uint32_t wid, int64_t start, int64_t end) 
 typedef struct {
     const void* ld;
     const void* rd;         /* NULL for the vec-vs-atom shape */
-    uint8_t     lattrs;
-    uint8_t     rattrs;
+    uint8_t     lsym_w;
+    uint8_t     rsym_w;
     int64_t     target;     /* vec-vs-atom: right id in the LEFT domain */
     const int64_t* lut;     /* vec-vec cross-domain: left pos -> right pos */
     int64_t     lcount;
     bool*       obuf;
+    int64_t     obase;      /* row i writes obuf[i - obase] */
     bool        invert;
 } symcmp_ctx_t;
 
@@ -2078,36 +2088,37 @@ static void symcmp_eq_fn(void* raw, uint32_t wid, int64_t start, int64_t end) {
     (void)wid;
     symcmp_ctx_t* c = (symcmp_ctx_t*)raw;
     const void* ld = c->ld;
-    uint8_t la = c->lattrs;
+    uint8_t la = c->lsym_w;
     bool inv = c->invert;
     bool* obuf = c->obuf;
+    const int64_t ob0 = c->obase;
     if (!c->rd) {
         /* vec vs scalar: width-specialized loops (R7). */
-        uint8_t w = (uint8_t)(la & RAY_SYM_W_MASK);
+        uint8_t w = la;
         int64_t target = c->target;
         if (w == RAY_SYM_W8) {
             const uint8_t* d = (const uint8_t*)ld;
             uint8_t t8 = (uint8_t)target;
-            for (int64_t i = start; i < end; i++) obuf[i] = (d[i] == t8) ^ inv;
+            for (int64_t i = start; i < end; i++) obuf[i - ob0] = (d[i] == t8) ^ inv;
         } else if (w == RAY_SYM_W16) {
             const uint16_t* d = (const uint16_t*)ld;
             uint16_t t16 = (uint16_t)target;
-            for (int64_t i = start; i < end; i++) obuf[i] = (d[i] == t16) ^ inv;
+            for (int64_t i = start; i < end; i++) obuf[i - ob0] = (d[i] == t16) ^ inv;
         } else if (w == RAY_SYM_W32) {
             const uint32_t* d = (const uint32_t*)ld;
             uint32_t t32 = (uint32_t)target;
-            for (int64_t i = start; i < end; i++) obuf[i] = (d[i] == t32) ^ inv;
+            for (int64_t i = start; i < end; i++) obuf[i - ob0] = (d[i] == t32) ^ inv;
         } else {
             const int64_t* d = (const int64_t*)ld;
-            for (int64_t i = start; i < end; i++) obuf[i] = (d[i] == c->target) ^ inv;
+            for (int64_t i = start; i < end; i++) obuf[i - ob0] = (d[i] == c->target) ^ inv;
         }
         return;
     }
     const void* rd = c->rd;
-    uint8_t ra = c->rattrs;
+    uint8_t ra = c->rsym_w;
     if (!c->lut) {
         for (int64_t i = start; i < end; i++)
-            obuf[i] = (ray_read_sym(ld, i, RAY_SYM, la) ==
+            obuf[i - ob0] = (ray_read_sym(ld, i, RAY_SYM, la) ==
                        ray_read_sym(rd, i, RAY_SYM, ra)) ^ inv;
     } else {
         const int64_t* lut = c->lut;
@@ -2116,19 +2127,46 @@ static void symcmp_eq_fn(void* raw, uint32_t wid, int64_t start, int64_t end) {
             int64_t lid = ray_read_sym(ld, i, RAY_SYM, la);
             int64_t tl = (lid >= 0 && lid < lcount) ? lut[lid] : -1;
             int64_t rid = ray_read_sym(rd, i, RAY_SYM, ra);
-            obuf[i] = (tl >= 0 && tl == rid) ^ inv;
+            obuf[i - ob0] = (tl >= 0 && tl == rid) ^ inv;
         }
     }
 }
 
-/* Run the SYM compare worker over [0,n): pool-parallel above the shared
- * morsel threshold, serial otherwise. */
-static void symcmp_eq_run(symcmp_ctx_t* ctx, int64_t n) {
-    ray_pool_t* pool = ray_pool_get();
-    if (pool && n >= RAY_PARALLEL_THRESHOLD)
-        ray_pool_dispatch(pool, symcmp_eq_fn, ctx, n);
-    else
-        symcmp_eq_fn(ctx, 0, 0, n);
+/* The compare workers above as Bits producers (ray_bits_build fills): the
+ * worker's context with its output pointed at the block's buffer. */
+#define CMP_BITS_FILL(NAME, CTX_T, FN)                                         \
+    static bool NAME(void* vc, int64_t start, int64_t rows, uint8_t* out) {   \
+        CTX_T x = *(const CTX_T*)vc;                                         \
+        x.obuf = (bool*)out;                                                 \
+        x.obase = start;                                                     \
+        FN(&x, 0, start, start + rows);                                      \
+        return true;                                                         \
+    }
+CMP_BITS_FILL(symcmp_bits_fill, symcmp_ctx_t,  symcmp_eq_fn)
+CMP_BITS_FILL(symord_bits_fill, symord_ctx_t,  symord_cmp_fn)
+CMP_BITS_FILL(strcmp_bits_fill, strcmp_ctx_t,  strvec_cmp_fn)
+CMP_BITS_FILL(guidcmp_bits_fill, guidcmp_ctx_t, guidvec_cmp_fn)
+#undef CMP_BITS_FILL
+
+/* The element-wise op on plain samples of Range / Const operands
+ * (ray_gen_binop / ray_gen_unop): the samples are plain, so this never
+ * recurses into the closed forms. */
+typedef struct { ray_binary_fn fn; uint16_t opcode; } gen_apply2_ctx_t;
+static ray_t* gen_apply2(void* ctx, ray_t* l, ray_t* r) {
+    gen_apply2_ctx_t* c = (gen_apply2_ctx_t*)ctx;
+    ray_t* out = atomic_map_binary_op(c->fn, c->opcode, l, r);
+    return (out && !RAY_IS_ERR(out) && ray_is_lazy(out)) ? ray_lazy_materialize(out) : out;
+}
+/* ray_vdict_map_bool's op: a comparison of the dictionary (plus a null row)
+ * with the atom, on the side the Dict operand stood. */
+typedef struct { gen_apply2_ctx_t gc; ray_t* atom; bool dict_left; } vdict_cmp_ctx_t;
+static ray_t* vdict_cmp_apply(void* ctx, ray_t* plain) {
+    vdict_cmp_ctx_t* c = (vdict_cmp_ctx_t*)ctx;
+    return c->dict_left ? gen_apply2(&c->gc, plain, c->atom) : gen_apply2(&c->gc, c->atom, plain);
+}
+static ray_t* gen_apply1(void* ctx, ray_t* x) {
+    ray_t* out = atomic_map_unary(*(ray_unary_fn*)ctx, x);
+    return (out && !RAY_IS_ERR(out) && ray_is_lazy(out)) ? ray_lazy_materialize(out) : out;
 }
 
 /* B8 comparison (== <> < <= > >=) of two B8 vectors, or a B8 vector and a B8
@@ -2570,6 +2608,21 @@ static inline __attribute__((always_inline)) ray_t* atomic_map_binary_op_c(ray_b
         }
     }
 
+    /* == / != between booleans with a Bits operand: XNOR / XOR of the
+     * words, Bits out, no decode (vec/bits.h). */
+    if (RAY_UNLIKELY((dag_opcode == OP_EQ || dag_opcode == OP_NE) && ray_bits_pair(left, right))) {
+        ray_bits_op_t bop = dag_opcode == OP_EQ ? RAY_BITS_XNOR : RAY_BITS_XOR;
+        if (left->type == RAY_BOOL && right->type == RAY_BOOL) {
+            if (left->len != right->len)
+                return ray_error("length", "%s: operand lengths must match, got %lld and %lld",
+                                 ray_opcode_name(dag_opcode), (long long)left->len, (long long)right->len);
+            return ray_is_bits(left) ? ray_bits_binop(bop, left, right) : ray_bits_binop(bop, right, left);
+        }
+        ray_t* v = left->type == RAY_BOOL ? left : right;
+        ray_t* s = v == left ? right : left;
+        return ray_bits_binop_scalar(bop, v, s->b8 != 0);
+    }
+
     bool duration_binary = fn == ray_add_fn || fn == ray_sub_fn || fn == ray_mul_fn ||
         fn == ray_div_fn || fn == ray_idiv_fn || fn == ray_mod_fn || fn == ray_xbar_fn ||
         fn == ray_eq_fn || fn == ray_neq_fn || fn == ray_lt_fn || fn == ray_lte_fn ||
@@ -2598,6 +2651,74 @@ static inline __attribute__((always_inline)) ray_t* atomic_map_binary_op_c(ray_b
     /* A list's cells are mapped through here again (atomic_map_unary). */
     if ((left->type == RAY_LIST || right->type == RAY_LIST) && RAY_UNLIKELY(ray_stack_short()))
         return ray_error("limit", "value nested too deep for this thread's stack");
+
+    /* A SYM Gather: the symbol kernels read cells whole, from a plain copy
+     * made for this call (a numeric Gather reads its rows by morsel) */
+    if (RAY_UNLIKELY(left_coll && left->type == RAY_SYM))
+        RAY_GATHER_CALL_PLAIN(left, atomic_map_binary_op(fn, dag_opcode, left, right));
+    if (RAY_UNLIKELY(right_coll && right->type == RAY_SYM))
+        RAY_GATHER_CALL_PLAIN(right, atomic_map_binary_op(fn, dag_opcode, left, right));
+
+    /* Range / Const operands: comparisons as Bits runs, + - * as a Range by
+     * the kernels' type table, anything else on large Consts as a Const of
+     * the one answer (vec/gen.h; this function answers a one-row sample). */
+    if (RAY_UNLIKELY((ray_is_vec(left) && ray_is_gen(left)) || (ray_is_vec(right) && ray_is_gen(right)))) {
+        gen_apply2_ctx_t gc = { fn, dag_opcode };
+        ray_t* g = ray_gen_binop(dag_opcode, gen_apply2, &gc, left, right);
+        if (g) return g;
+    }
+    /* A Packed operand and an atom: comparisons as lane-range tests (Bits),
+     * + - by a constant as a moved base, div / % / xbar by a positive
+     * constant as new lanes (vec/packed.h; this function answers a sample). */
+    if (RAY_UNLIKELY((ray_is_vec(left) && ray_is_packed(left)) || (ray_is_vec(right) && ray_is_packed(right)))) {
+        gen_apply2_ctx_t gc = { fn, dag_opcode };
+        int kind = fn == ray_idiv_fn ? RAY_PACKED_OP_DIV : fn == ray_mod_fn ? RAY_PACKED_OP_MOD :
+                   fn == ray_xbar_fn ? RAY_PACKED_OP_XBAR : RAY_PACKED_OP_NONE;
+        ray_t* g = ray_packed_binop(dag_opcode, kind, gen_apply2, &gc, left, right);
+        if (g) return g;
+    }
+    /* A Delta operand and an atom: comparisons as range tests over the
+     * blocks (two searches when it ascends), + - by a constant as moved
+     * bases, div / xbar by a positive constant as a Delta of the answers
+     * (vec/delta.h; this function answers a sample). */
+    if (RAY_UNLIKELY((ray_is_vec(left) && ray_is_delta(left)) || (ray_is_vec(right) && ray_is_delta(right)))) {
+        gen_apply2_ctx_t gc = { fn, dag_opcode };
+        int kind = fn == ray_idiv_fn ? RAY_DELTA_OP_DIV : fn == ray_xbar_fn ? RAY_DELTA_OP_XBAR : RAY_DELTA_OP_NONE;
+        ray_t* g = ray_delta_binop(dag_opcode, kind, gen_apply2, &gc, left, right);
+        if (g) return g;
+    }
+    /* A Runs operand and an atom: the op once per run value; a comparison
+     * gives Bits as whole runs, any other op Runs of the answers
+     * (vec/runs.h). */
+    if (RAY_UNLIKELY((ray_is_vec(left) && ray_is_runs(left) && ray_is_atom(right)) ||
+                     (ray_is_vec(right) && ray_is_runs(right) && ray_is_atom(left)))) {
+        bool dl = ray_is_vec(left) && ray_is_runs(left);
+        vdict_cmp_ctx_t vc = { { fn, dag_opcode }, dl ? right : left, dl };
+        ray_t* g = dag_opcode >= OP_EQ && dag_opcode <= OP_GE
+                 ? ray_runs_map_bool(dl ? left : right, vdict_cmp_apply, &vc, true)
+                 : ray_runs_map(dl ? left : right, vdict_cmp_apply, &vc);
+        if (g) return g;
+    }
+    /* A Dict operand and an atom, an op of another kind: the op over the
+     * dictionary once, a Dict of the answers (vec/vdict.h) */
+    if (RAY_UNLIKELY(!(dag_opcode >= OP_EQ && dag_opcode <= OP_GE) &&
+                     ((ray_is_vec(left) && ray_is_dict_any(left) && ray_is_atom(right)) ||
+                      (ray_is_vec(right) && ray_is_dict_any(right) && ray_is_atom(left))))) {
+        bool dl = ray_is_vec(left) && ray_is_dict_any(left);
+        vdict_cmp_ctx_t vc = { { fn, dag_opcode }, dl ? right : left, dl };
+        ray_t* g = ray_vdict_map(dl ? left : right, vdict_cmp_apply, &vc);
+        if (g) return g;
+    }
+    /* A Dict operand compared with an atom: each dictionary entry once, the
+     * rows by code (vec/vdict.h), Bits out. */
+    if (RAY_UNLIKELY(dag_opcode >= OP_EQ && dag_opcode <= OP_GE &&
+                     ((ray_is_vec(left) && ray_is_dict_any(left) && ray_is_atom(right)) ||
+                      (ray_is_vec(right) && ray_is_dict_any(right) && ray_is_atom(left))))) {
+        bool dl = ray_is_vec(left) && ray_is_dict_any(left);
+        vdict_cmp_ctx_t vc = { { fn, dag_opcode }, dl ? right : left, dl };
+        ray_t* g = ray_vdict_map_bool(dl ? left : right, vdict_cmp_apply, &vc, true);
+        if (g) return g;
+    }
 
     int64_t len;
     if (left_coll && right_coll) {
@@ -2698,9 +2819,10 @@ static inline __attribute__((always_inline)) ray_t* atomic_map_binary_op_c(ray_b
         if (r) { ray_release(e0); return r; }
     }
 
+
     /* DAG executor — for F64 and comparisons */
     if (!force_boxed && dag_opcode > 0) {
-        int is_idiv = (dag_opcode == OP_MOD);
+        int is_idiv = (dag_opcode == OP_MOD || dag_opcode == OP_IDIV);
         int is_cmp  = (dag_opcode >= OP_EQ && dag_opcode <= OP_GE);
         int is_pow  = (dag_opcode == OP_POW);
 
@@ -2807,6 +2929,7 @@ static inline __attribute__((always_inline)) ray_t* atomic_map_binary_op_c(ray_b
                         ray_op_t* root = ray_binop(g, dop, lop, rop);
                         if (root) {
                             if (is_idiv) root->out_type = RAY_I64;
+                            root->flags |= OP_FLAG_VISIBLE;   /* the caller's value: BOOL is Bits */
                             ray_t* result = ray_execute(g, root);
                             ray_graph_free(g);
                             /* a cancelled query stays cancelled: the
@@ -2855,12 +2978,10 @@ static inline __attribute__((always_inline)) ray_t* atomic_map_binary_op_c(ray_b
             ray_t* atom = l_is_sym_vec ? right : left;
             int64_t n = vv->len;
 
-            ray_t* out = ray_vec_new(RAY_BOOL, n);
+            ray_t* out = ray_bits_new(n);   /* Bits out (vec/bits.h) */
             if (out && !RAY_IS_ERR(out)) {
-                out->len = n;
-                bool*    obuf = (bool*)ray_data(out);
                 const void* src = ray_data(vv);
-                uint8_t va = vv->attrs;
+                uint8_t va = ray_sym_w(vv);
                 int64_t target = atom->i64;
                 bool    invert = (dag_opcode == OP_NE);
 
@@ -2884,18 +3005,19 @@ static inline __attribute__((always_inline)) ray_t* atomic_map_binary_op_c(ray_b
                 }
 
                 if (target_absent) {
-                    bool fill = invert; /* != absent → true; == absent → false */
-                    for (int64_t i = 0; i < n; i++) obuf[i] = fill;
+                    /* != absent → all true; == absent → all false */
+                    ray_release(out);
+                    out = ray_bits_const(n, invert);
                 } else {
                     /* Canonical null is raw id 0, so the compare remains a
                      * tight per-width raw-id loop, pool-parallel above the
                      * shared morsel threshold (symcmp_eq_fn). */
                     symcmp_ctx_t sctx = {
-                        .ld = src, .rd = NULL, .lattrs = va, .rattrs = 0,
+                        .ld = src, .rd = NULL, .lsym_w = va, .rsym_w = 0,
                         .target = target, .lut = NULL, .lcount = 0,
-                        .obuf = obuf, .invert = invert,
+                        .obuf = NULL, .invert = invert,
                     };
-                    symcmp_eq_run(&sctx, n);
+                    ray_bits_build_into(out, symcmp_bits_fill, &sctx, true);
                 }
                 ray_release(e0);
                 return out;
@@ -2924,7 +3046,7 @@ static inline __attribute__((always_inline)) ray_t* atomic_map_binary_op_c(ray_b
         struct ray_sym_domain_s* rdom = ray_sym_vec_domain(right);
         int64_t lcount = (ldom == rdom) ? 0 : ray_sym_domain_count(ldom);
         if (ldom == rdom || (lcount >= 0 && lcount <= (int64_t)1 << 22)) {
-            ray_t* out = ray_vec_new(RAY_BOOL, n);
+            ray_t* out = ray_bits_new(n);   /* Bits out */
             ray_t* lut_hdr = NULL;
             int64_t* lut = NULL;
             if (ldom != rdom && lcount > 0 && out && !RAY_IS_ERR(out)) {
@@ -2941,20 +3063,18 @@ static inline __attribute__((always_inline)) ray_t* atomic_map_binary_op_c(ray_b
                 }
             }
             if (out && !RAY_IS_ERR(out) && (ldom == rdom || lcount == 0 || lut)) {
-                out->len = n;
-                bool* obuf = (bool*)ray_data(out);
                 const void* ld = ray_data(left);
                 const void* rd = ray_data(right);
-                uint8_t lattrs = left->attrs, rattrs = right->attrs;
+                uint8_t lsym_w = ray_sym_w(left), rsym_w = ray_sym_w(right);
                 bool invert = (dag_opcode == OP_NE);
                 symcmp_ctx_t sctx = {
-                    .ld = ld, .rd = rd, .lattrs = lattrs, .rattrs = rattrs,
+                    .ld = ld, .rd = rd, .lsym_w = lsym_w, .rsym_w = rsym_w,
                     .target = 0,
                     .lut = (ldom == rdom) ? NULL : lut,
                     .lcount = lcount,
-                    .obuf = obuf, .invert = invert,
+                    .obuf = NULL, .invert = invert,
                 };
-                symcmp_eq_run(&sctx, n);
+                ray_bits_build_into(out, symcmp_bits_fill, &sctx, true);
                 if (lut_hdr) ray_release(lut_hdr);
                 ray_release(e0);
                 return out;
@@ -2986,7 +3106,7 @@ static inline __attribute__((always_inline)) ray_t* atomic_map_binary_op_c(ray_b
             int64_t dr = (rdom == ldom) ? 0 : ray_sym_domain_count(rdom);
             if (dl >= 0 && dl + dr <= (int64_t)1 << 22) {
                 int64_t n = left->len;
-                ray_t* out = ray_vec_new(RAY_BOOL, n);
+                ray_t* out = ray_bits_new(n);   /* Bits out */
                 ray_t* rl_hdr = (dl > 0)
                     ? ray_alloc(dl * (int64_t)sizeof(int64_t)) : NULL;
                 ray_t* rr_hdr = (rdom != ldom && dr > 0)
@@ -2999,20 +3119,15 @@ static inline __attribute__((always_inline)) ray_t* atomic_map_binary_op_c(ray_b
                                     (rdom == ldom) ? NULL : rdom, dr,
                                     rankL, rankR) == 0;
                 if (built) {
-                    out->len = n;
                     symord_ctx_t sctx = {
-                        .ld = ray_data(left),  .lattrs = left->attrs,
-                        .rd = ray_data(right), .rattrs = right->attrs,
+                        .ld = ray_data(left),  .lsym_w = ray_sym_w(left),
+                        .rd = ray_data(right), .rsym_w = ray_sym_w(right),
                         .rankL = rankL,
                         .rankR = (rdom == ldom) ? rankL : rankR,
                         .verdict = NULL,
-                        .obuf = (bool*)ray_data(out), .opc = dag_opcode,
+                        .obuf = NULL, .opc = dag_opcode,
                     };
-                    ray_pool_t* pool = ray_pool_get();
-                    if (pool && n >= RAY_PARALLEL_THRESHOLD)
-                        ray_pool_dispatch(pool, symord_cmp_fn, &sctx, n);
-                    else
-                        symord_cmp_fn(&sctx, 0, 0, n);
+                    ray_bits_build_into(out, symord_bits_fill, &sctx, true);
                     if (rl_hdr) ray_release(rl_hdr);
                     if (rr_hdr) ray_release(rr_hdr);
                     ray_release(e0);
@@ -3033,7 +3148,7 @@ static inline __attribute__((always_inline)) ray_t* atomic_map_binary_op_c(ray_b
                 const char* ap = ray_str_ptr(as);
                 uint32_t    al = (uint32_t)ray_str_len(as);
                 int64_t n = vv->len;
-                ray_t* out = ray_vec_new(RAY_BOOL, n);
+                ray_t* out = ray_bits_new(n);   /* Bits out */
                 ray_t* vd_hdr = ray_alloc(d);
                 if (out && !RAY_IS_ERR(out) && vd_hdr) {
                     int8_t* verdict = (int8_t*)ray_data(vd_hdr);
@@ -3048,19 +3163,14 @@ static inline __attribute__((always_inline)) ray_t* atomic_map_binary_op_c(ray_b
                         if (!l_sym_vec) cv = -cv;
                         verdict[idp] = (int8_t)((cv > 0) - (cv < 0));
                     }
-                    out->len = n;
                     symord_ctx_t sctx = {
-                        .ld = ray_data(vv), .lattrs = vv->attrs,
-                        .rd = NULL, .rattrs = 0,
+                        .ld = ray_data(vv), .lsym_w = ray_sym_w(vv),
+                        .rd = NULL, .rsym_w = 0,
                         .rankL = NULL, .rankR = NULL,
                         .verdict = verdict,
-                        .obuf = (bool*)ray_data(out), .opc = dag_opcode,
+                        .obuf = NULL, .opc = dag_opcode,
                     };
-                    ray_pool_t* pool = ray_pool_get();
-                    if (pool && n >= RAY_PARALLEL_THRESHOLD)
-                        ray_pool_dispatch(pool, symord_cmp_fn, &sctx, n);
-                    else
-                        symord_cmp_fn(&sctx, 0, 0, n);
+                    ray_bits_build_into(out, symord_bits_fill, &sctx, true);
                     ray_release(vd_hdr);
                     ray_release(e0);
                     return out;
@@ -3091,24 +3201,19 @@ static inline __attribute__((always_inline)) ray_t* atomic_map_binary_op_c(ray_b
         int va_shape = (l_str_vec && r_str_atom) || (r_str_vec && l_str_atom);
         if (vv_shape || va_shape) {
             int64_t n = l_str_vec ? left->len : right->len;
-            ray_t* out = ray_vec_new(RAY_BOOL, n);
+            ray_t* out = ray_bits_new(n);   /* Bits out */
             if (out && !RAY_IS_ERR(out)) {
-                out->len = n;
                 ray_t* atom = vv_shape ? NULL : (l_str_vec ? right : left);
                 strcmp_ctx_t sctx = {
                     .lv = (vv_shape || l_str_vec) ? left  : NULL,
                     .rv = (vv_shape || r_str_vec) ? right : NULL,
                     .ap = atom ? ray_str_ptr(atom) : NULL,
                     .al = atom ? ray_str_len(atom) : 0,
-                    .obuf = (bool*)ray_data(out), .opc = dag_opcode,
+                    .obuf = NULL, .opc = dag_opcode,
                 };
                 if (sctx.lv && !ray_is_vec(sctx.lv)) sctx.lv = NULL;
                 if (sctx.rv && !ray_is_vec(sctx.rv)) sctx.rv = NULL;
-                ray_pool_t* pool = ray_pool_get();
-                if (pool && n >= RAY_PARALLEL_THRESHOLD)
-                    ray_pool_dispatch(pool, strvec_cmp_fn, &sctx, n);
-                else
-                    strvec_cmp_fn(&sctx, 0, 0, n);
+                ray_bits_build_into(out, strcmp_bits_fill, &sctx, true);
                 ray_release(e0);
                 return out;
             }
@@ -3130,14 +3235,13 @@ static inline __attribute__((always_inline)) ray_t* atomic_map_binary_op_c(ray_b
         int r_guid_atom = !right_coll && right->type == -RAY_GUID;
         if ((l_guid_vec || l_guid_atom) && (r_guid_vec || r_guid_atom)) {
             static const uint8_t null_guid[16] = {0};
-            ray_t* out = ray_vec_new(RAY_BOOL, len);
+            ray_t* out = ray_bits_new(len);   /* Bits out */
             /* The slow path would ask for the same vector: hand back this
              * failure rather than retry it there. */
             if (!out || RAY_IS_ERR(out)) {
                 ray_release(e0);
                 return out ? out : ray_error("oom", NULL);
             }
-            out->len = len;
             guidcmp_ctx_t gctx = {
                 .lp = l_guid_vec ? (const uint8_t*)ray_data(left)
                     : left->obj  ? (const uint8_t*)ray_data(left->obj) : null_guid,
@@ -3145,20 +3249,17 @@ static inline __attribute__((always_inline)) ray_t* atomic_map_binary_op_c(ray_b
                 .rp = r_guid_vec ? (const uint8_t*)ray_data(right)
                     : right->obj ? (const uint8_t*)ray_data(right->obj) : null_guid,
                 .rstride = r_guid_vec ? 16 : 0,
-                .obuf = (bool*)ray_data(out), .opc = dag_opcode,
+                .obuf = NULL, .opc = dag_opcode,
             };
             ray_pool_t* pool = ray_pool_get();
-            if (pool && len >= RAY_PARALLEL_THRESHOLD) {
-                ray_pool_dispatch(pool, guidvec_cmp_fn, &gctx, len);
-                /* A cancel skips the tasks not yet started: no answer. */
-                if (ray_interrupted() ||
-                    atomic_load_explicit(&pool->cancelled, memory_order_relaxed)) {
-                    ray_release(out);
-                    ray_release(e0);
-                    return ray_error("cancel", "interrupted");
-                }
-            } else {
-                guidvec_cmp_fn(&gctx, 0, 0, len);
+            ray_bits_build_into(out, guidcmp_bits_fill, &gctx, true);
+            /* A cancel skips the tasks not yet started: no answer. */
+            if (pool && len >= RAY_PARALLEL_THRESHOLD &&
+                (ray_interrupted() ||
+                 atomic_load_explicit(&pool->cancelled, memory_order_relaxed))) {
+                ray_release(out);
+                ray_release(e0);
+                return ray_error("cancel", "interrupted");
             }
             ray_release(e0);
             return out;
@@ -3170,10 +3271,13 @@ static inline __attribute__((always_inline)) ray_t* atomic_map_binary_op_c(ray_b
         (out_type == RAY_I64 || out_type == RAY_F64 || out_type == RAY_F32 || out_type == RAY_I32 ||
          out_type == RAY_I16 || out_type == RAY_BOOL || out_type == RAY_U8 ||
          out_type == RAY_DATE || out_type == RAY_TIME || out_type == RAY_TIMESTAMP || out_type == RAY_TIMESPAN)) {
-        ray_t* vec = ray_vec_new(out_type, len);
+        /* a BOOL result is Bits: each verdict sets its bit in the words */
+        bool bits = out_type == RAY_BOOL;
+        ray_t* vec = bits ? ray_bits_new(len) : ray_vec_new(out_type, len);
         if (RAY_IS_ERR(vec)) { ray_release(e0); return vec; }
         vec->len = len;
-        store_typed_elem(vec, 0, e0);
+        if (bits) ray_bits_put(vec, 0, !RAY_ATOM_IS_NULL(e0) && e0->b8);
+        else      store_typed_elem(vec, 0, e0);
 
         for (int64_t i = 1; i < len; i++) {
             if ((i & 0xFFFF) == 0 && EVAL_INTERRUPTED()) { ray_release(vec); ray_release(e0); return ray_error("cancel", "interrupted"); }
@@ -3200,9 +3304,11 @@ static inline __attribute__((always_inline)) ray_t* atomic_map_binary_op_c(ray_b
                 ray_release(vec);
                 goto boxed_cells;
             }
-            store_typed_elem(vec, i, elem);
+            if (bits) ray_bits_put(vec, i, !RAY_ATOM_IS_NULL(elem) && elem->b8);
+            else      store_typed_elem(vec, i, elem);
             ray_release(elem);
         }
+        if (bits) ray_bits_finish(vec);
         ray_release(e0);
         return vec;
     }
@@ -3287,13 +3393,12 @@ ray_t* ray_list_collapse_bool(ray_t* list) {
     ray_t** e = (ray_t**)ray_data(list);
     for (int64_t i = 0; i < n; i++)
         if (!e[i] || e[i]->type != -RAY_BOOL) return list;
-    ray_t* vec = ray_vec_new(RAY_BOOL, n);
-    /* a B8 vector it could not allocate is the call's oom: the list of
+    ray_t* vec = ray_bits_new(n);   /* Bits: each atom's bit set in the words */
+    /* a vector it could not allocate is the call's oom: the list of
      * cells is not the answer (and the failure is an owned error) */
-    if (RAY_IS_ERR(vec)) { ray_release(list); return vec; }
-    uint8_t* d = (uint8_t*)ray_data(vec);
-    for (int64_t i = 0; i < n; i++) d[i] = e[i]->b8 ? 1 : 0;
-    vec->len = n;
+    if (!vec || RAY_IS_ERR(vec)) { ray_release(list); return vec ? vec : ray_error("oom", NULL); }
+    for (int64_t i = 0; i < n; i++) ray_bits_put(vec, i, e[i]->b8 != 0);
+    ray_bits_finish(vec);
     ray_release(list);
     return vec;
 }
@@ -3471,6 +3576,28 @@ static inline __attribute__((always_inline)) ray_t* atomic_map_unary_c(ray_unary
     ray_t* e0;
     int8_t out_type;
 
+    /* Range / Const: neg of a Range is a Range, any op on a Const a Const
+     * of fn's one answer (vec/gen.h). */
+    if (RAY_UNLIKELY(ray_is_vec(arg) && ray_is_gen(arg))) {
+        ray_t* g = ray_gen_unop(gen_apply1, &fn, fn == ray_neg_fn, arg);
+        if (g) return g;
+    }
+    /* Packed: neg / abs keep the lanes' encoding, the bounds moved */
+    if (RAY_UNLIKELY(ray_is_vec(arg) && ray_is_packed(arg)) && (fn == ray_neg_fn || fn == ray_abs_fn)) {
+        ray_t* p = ray_packed_negabs(arg, fn == ray_neg_fn);
+        if (p) return p;
+    }
+    /* Dict: fn over the dictionary once, a Dict of the answers (vec/vdict.h) */
+    if (RAY_UNLIKELY(ray_is_vec(arg) && ray_is_dict_any(arg))) {
+        ray_t* d = ray_vdict_map(arg, gen_apply1, &fn);
+        if (d) return d;
+    }
+    /* Runs: fn once per run value, Runs of the answers (vec/runs.h) */
+    if (RAY_UNLIKELY(ray_is_vec(arg) && ray_is_runs(arg))) {
+        ray_t* d = ray_runs_map(arg, gen_apply1, &fn);
+        if (d) return d;
+    }
+
     /* One test sends both the empty collection and a vector long enough
      * for its builtin's vector kernel (MAP_KERNEL_MIN_LEN) off the path of
      * a short one, so a short call pays nothing for the kernel */
@@ -3513,10 +3640,12 @@ static inline __attribute__((always_inline)) ray_t* atomic_map_unary_c(ray_unary
     if (out_type == RAY_I64 || out_type == RAY_F64 || out_type == RAY_F32 || out_type == RAY_I32 ||
         out_type == RAY_I16 || out_type == RAY_BOOL || out_type == RAY_U8 ||
         out_type == RAY_DATE || out_type == RAY_TIME || out_type == RAY_TIMESTAMP || out_type == RAY_TIMESPAN) {
-        ray_t* vec = ray_vec_new(out_type, len);
+        bool bits = out_type == RAY_BOOL;   /* a BOOL result is Bits */
+        ray_t* vec = bits ? ray_bits_new(len) : ray_vec_new(out_type, len);
         if (RAY_IS_ERR(vec)) { ray_release(e0); return vec; }
         vec->len = len;
-        store_typed_elem(vec, 0, e0);
+        if (bits) ray_bits_put(vec, 0, !RAY_ATOM_IS_NULL(e0) && e0->b8);
+        else      store_typed_elem(vec, 0, e0);
         ray_release(e0);
         /* A boxed list's cells may answer different types ((neg (list 1
          * 2.5)) is an I64 and an F64): stored into the first one's vector
@@ -3544,12 +3673,14 @@ static inline __attribute__((always_inline)) ray_t* atomic_map_unary_c(ray_unary
                 if (RAY_IS_ERR(e0)) return e0;                                  \
                 goto boxed;                                                     \
             }                                                                   \
-            store_typed_elem(vec, i, elem);                                     \
+            if (bits) ray_bits_put(vec, i, !RAY_ATOM_IS_NULL(elem) && elem->b8); \
+            else      store_typed_elem(vec, i, elem);                           \
             ray_release(elem);                                                  \
         }
         if (arg->type == RAY_LIST) { MAP_UNARY_TYPED_LOOP(1) }
         else                       { MAP_UNARY_TYPED_LOOP(0) }
 #undef MAP_UNARY_TYPED_LOOP
+        if (bits) ray_bits_finish(vec);
         return vec;
     }
 
@@ -3862,12 +3993,13 @@ static void gbi_str_fill_fn(void* ctxp, uint32_t wid, int64_t start, int64_t end
 }
 
 static ray_t* gbi_str(ray_t* vec, const int64_t* idx, int64_t n) {
-    ray_t* owner = (vec->attrs & RAY_ATTR_SLICE) ? vec->slice_parent : vec;
-    int64_t base = (vec->attrs & RAY_ATTR_SLICE) ? vec->slice_offset : 0;
+    /* a View's cells through its parent, a Stored vector's through its
+     * pinned decode; the pool goes with them (ray_str_pool_of) */
+    ray_t* spool = ray_str_pool_of(vec);
     gbi_str_ctx_t c;
     memset(&c, 0, sizeof c);
-    c.src = (const ray_str_t*)ray_data(owner) + base;
-    c.spool = owner->str_pool ? (const char*)ray_data(owner->str_pool) : NULL;
+    c.src = (const ray_str_t*)ray_data(vec);
+    c.spool = spool ? (const char*)ray_data(spool) : NULL;
     c.idx = idx;
     c.n = n;
     atomic_store_explicit(&c.empty, false, memory_order_relaxed);
@@ -3917,6 +4049,12 @@ static ray_t* gbi_str(ray_t* vec, const int64_t* idx, int64_t n) {
 ray_t* gather_by_idx(ray_t* vec, int64_t* idx, int64_t n) {
     int8_t type = vec->type;
 
+    /* Bits: the rows' bits gathered as Bits, in place (vec/bits.h) */
+    if (RAY_UNLIKELY(ray_is_bits(vec))) return ray_bits_gather(vec, idx, n);
+    /* Range / Const: a Const of n rows, a Range's rows computed; Packed:
+     * the lanes gathered, Packed out */
+    if (RAY_UNLIKELY(ray_is_fill(vec))) return ray_fill_gather(vec, idx, n);
+
     /* Check nulls once — resolve through slices */
     bool has_nulls = ray_vec_may_have_nulls(vec);
 
@@ -3942,7 +4080,7 @@ ray_t* gather_by_idx(ray_t* vec, int64_t* idx, int64_t n) {
 
     /* RAY_SYM: use adaptive width, create with matching width */
     if (type == RAY_SYM) {
-        uint8_t w = vec->attrs & RAY_SYM_W_MASK;
+        uint8_t w = ray_sym_w(vec);
         ray_t* result = ray_sym_vec_new(w, n);
         if (RAY_IS_ERR(result)) return result;
         result->len = n;
@@ -4869,12 +5007,12 @@ static bool closure_entry_names_match(const closure_tmpl_t* e, ray_t* closure) {
     int64_t nment = e->mentioned ? e->mentioned->len : 0;
     int64_t at = 0;
     for (int64_t i = 0; i < keys->len; i++) {
-        int64_t id = ray_read_sym(ray_data(keys), i, RAY_SYM, keys->attrs);
+        int64_t id = ray_read_sym(ray_data(keys), i, RAY_SYM, ray_sym_w(keys));
         if (id == g_call_self_sym) continue;
         bool counts = e->dynamic;
         for (int64_t k = 0; !counts && k < nment; k++) counts = ment[k] == id;
         if (!counts) continue;
-        if (at >= want || ray_read_sym(ray_data(e->names), at, RAY_SYM, e->names->attrs) != id) return false;
+        if (at >= want || ray_read_sym(ray_data(e->names), at, RAY_SYM, ray_sym_w(e->names)) != id) return false;
         at++;
     }
     return at == want;
@@ -6688,9 +6826,9 @@ op_bindcaps: {
     for (int64_t i = 0, guess = 0; i + 1 < pairs->len; i += 2, guess++) {
         int64_t name = pv[i], slot = pv[i + 1];
         int64_t at = -1;
-        if (guess < ncap && ray_read_sym(ray_data(ckeys), guess, RAY_SYM, ckeys->attrs) == name) at = guess;
+        if (guess < ncap && ray_read_sym(ray_data(ckeys), guess, RAY_SYM, ray_sym_w(ckeys)) == name) at = guess;
         for (int64_t k = 0; at < 0 && k < ncap; k++)
-            if (ray_read_sym(ray_data(ckeys), k, RAY_SYM, ckeys->attrs) == name) at = k;
+            if (ray_read_sym(ray_data(ckeys), k, RAY_SYM, ray_sym_w(ckeys)) == name) at = k;
         if (LOCAL(slot)) { ray_release(LOCAL(slot)); LOCAL(slot) = NULL; }
         LROWS(slot) = 0;
         if (at < 0) continue;
@@ -6755,7 +6893,7 @@ op_mkclosure: {
                 goto vm_error;
             }
         }
-        ((int64_t*)ray_data(keys))[keys->len++] = ray_read_sym(ray_data(names), i, RAY_SYM, names->attrs);
+        ((int64_t*)ray_data(keys))[keys->len++] = ray_read_sym(ray_data(names), i, RAY_SYM, ray_sym_w(names));
         vals = ray_list_append_take(vals, v);
         uint8_t r = LROWS(slot) == 1 ? 1 : 0;
         ((uint8_t*)ray_data(flags))[flags->len++] = r;
@@ -7445,12 +7583,12 @@ static void ray_register_builtins(void) {
     register_binary("dict",     RAY_FN_NONE, ray_dict_fn);
     register_unary("nil?",      RAY_FN_NONE, ray_nil_fn);
     register_unary("where",     RAY_FN_NONE, ray_where_fn);
-    register_unary("group",     RAY_FN_NONE, ray_group_indices_fn);
+    register_unary("group",     RAY_FN_NONE, ray_group_fn);
     register_binary("concat",   RAY_FN_NONE, ray_concat_fn);
     register_unary("raze",      RAY_FN_NONE, ray_raze_fn);
     register_unary("ungroup",   RAY_FN_NONE, ray_ungroup_fn);
     register_binary("within",   RAY_FN_NONE, ray_within_fn);
-    register_binary("div",      RAY_FN_ATOMIC, ray_idiv_fn);
+    register_binary_op("div",   RAY_FN_ATOMIC, ray_idiv_fn, OP_IDIV);
     register_binary("rand",     RAY_FN_NONE, ray_rand_fn);
     register_binary("bin",      RAY_FN_NONE, ray_bin_fn);
     register_binary("binr",     RAY_FN_NONE, ray_binr_fn);
@@ -7654,6 +7792,11 @@ static void ray_register_builtins(void) {
     register_vary("del",          RAY_FN_SPECIAL_FORM | RAY_FN_RESTRICTED, ray_del_fn);
     register_vary(".sys.build", RAY_FN_NONE, ray_internals_fn);
     register_vary(".sys.mem",   RAY_FN_NONE, ray_memstat_fn);
+    /* Physical encodings: name, force, and the decode counts per encoding. */
+    register_unary (".sys.enc",     RAY_FN_NONE, ray_sys_enc_fn);
+    register_binary(".sys.encode",  RAY_FN_NONE, ray_sys_encode_fn);
+    register_binary(".sys.gather",  RAY_FN_NONE, ray_sys_gather_fn);
+    register_vary  (".sys.decodes", RAY_FN_NONE, ray_sys_decodes_fn);
     register_unary(".idx.uses", RAY_FN_NONE, ray_idx_uses_fn);
     register_vary(".sys.prof",  RAY_FN_NONE, ray_prof_fn);
     register_vary(".sys.querylog",        RAY_FN_NONE,       ray_qlog_fn);

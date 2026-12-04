@@ -633,14 +633,14 @@ static ray_err_t csr_save(ray_csr_t* csr, const char* dir, const char* prefix) {
 static ray_err_t csr_col(const char* path, bool use_mmap, ray_t** out) {
     *out = NULL;
     ray_t* c = use_mmap ? ray_col_mmap(path) : ray_col_load(path);
-    if (c && !RAY_IS_ERR(c) && c->type == RAY_ENCCOL) { ray_release(c); return RAY_ERR_NYI; }
+    if (c && !RAY_IS_ERR(c) && ray_is_stored(c)) { ray_release(c); return RAY_ERR_NYI; }
     if (c && RAY_IS_ERR(c)) {
         /* a nyi on a generation-2 file (e.g. a big-endian host) */
         bool enc = false;
         if (strcmp(ray_err_code(c), "nyi") == 0) {
             FILE* f = fopen(path, "rb");
-            uint8_t h[32];
-            if (f) { enc = fread(h, 1, 32, f) == 32 && ray_col_gen_of(h) == 2; fclose(f); }
+            uint8_t h[RAY_HDR_SIZE];
+            if (f) { enc = fread(h, 1, RAY_HDR_SIZE, f) == RAY_HDR_SIZE && ray_col_gen_of(h) == 2; fclose(f); }
         }
         ray_error_free(c);
         return enc ? RAY_ERR_NYI : RAY_ERR_IO;

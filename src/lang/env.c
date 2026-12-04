@@ -36,13 +36,13 @@
 
 /* ---- Function constructors ---- */
 
-/* Builtin name stored inline in aux[2..15] (max 13 chars + null).
+/* Builtin name stored inline in b16[2..15] (max 13 chars + null).
  * Bytes 0-1 reserved for DAG opcode (any type, not just binary). */
 static void fn_set_name(ray_t* obj, const char* name) {
-    memset(obj->aux, 0, 16);
+    ray_hdr_clear_ext(obj);
     size_t len = strlen(name);
     if (len > RAY_FN_NAME_INLINE) len = RAY_FN_NAME_INLINE;
-    memcpy(obj->aux + 2, name, len);
+    memcpy(obj->b16 + 2, name, len);
 }
 
 ray_t* ray_fn_unary(const char* name, uint8_t fn_attrs, ray_unary_fn fn) {
@@ -462,7 +462,7 @@ ray_err_t ray_env_push_capture(ray_t* capture, ray_t* flags, uint32_t serial) {
                         serial && serial == ray_env_query_serial()
                       ? (const uint8_t*)ray_data(flags) : NULL;
     for (int64_t i = 0; i < keys->len; i++) {
-        int64_t sym = ray_read_sym(ray_data(keys), i, RAY_SYM, keys->attrs);
+        int64_t sym = ray_read_sym(ray_data(keys), i, RAY_SYM, ray_sym_w(keys));
         ray_err_t err = ray_env_set_local_rows(sym, value_items[i], fl ? fl[i] : 0);
         if (err != RAY_OK) {
             ray_env_pop_scope();
@@ -1253,11 +1253,11 @@ bool ray_env_dotted_sole(int64_t sym_id, ray_t* leaf) {
     ray_t* v = env_global_lookup(segs[0]);
     for (int i = 1; i < n; i++) {
         if (!v || v->type != RAY_DICT || v->rc != 1 || v->mmod != 0 ||
-            (v->attrs & (RAY_ATTR_SLICE | RAY_ATTR_ARENA)))
+            (ray_is_view(v) || (v->attrs & RAY_ATTR_ARENA)))
             return false;
         ray_t* vals = ray_dict_slots(v)[1];
         if (!vals || vals->type != RAY_LIST || vals->rc != 1 || vals->mmod != 0 ||
-            (vals->attrs & (RAY_ATTR_SLICE | RAY_ATTR_ARENA)))
+            (ray_is_view(vals) || (vals->attrs & RAY_ATTR_ARENA)))
             return false;
         v = ray_dict_probe_sym_borrowed(v, segs[i]);
     }
@@ -1435,7 +1435,8 @@ ray_err_t ray_env_target_set(const ray_env_target_t* target, ray_t* value) {
 
 static bool target_writable(ray_t* v, uint32_t refs) {
     return v && !RAY_IS_ERR(v) && ray_atomic_load(&v->rc) == refs &&
-           v->mmod == 0 && !(v->attrs & (RAY_ATTR_SLICE | RAY_ATTR_ARENA));
+           v->mmod == 0 && !(v->enc & RAY_VENC_NONRESIDENT) &&   /* a View or a Stored vector */
+           !(v->attrs & RAY_ATTR_ARENA);
 }
 
 bool ray_env_target_sole(const ray_env_target_t* target, ray_t* value,

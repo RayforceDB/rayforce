@@ -2015,7 +2015,7 @@ static test_result_t test_dense_symbol_output(void) {
         ray_t* val = ray_vec_new(RAY_TIME, n);
         key->len = val->len = n;
         for (int64_t row = 0; row < n; row++) {
-            ray_write_sym(ray_data(key), row, ids[row % 8192], RAY_SYM, key->attrs);
+            ray_write_sym(ray_data(key), row, ids[row % 8192], RAY_SYM, ray_sym_w(key));
             ((int32_t*)ray_data(val))[row] = row % 8192;
         }
         ray_t* tbl = ray_table_new(2);
@@ -2039,12 +2039,12 @@ static test_result_t test_dense_symbol_output(void) {
             TEST_ASSERT_EQ_I(ray_table_nrows(out), 8192);
             ray_t* ko = ray_table_get_col_idx(out, 0);
             ray_t* vo = ray_table_get_col_idx(out, 1);
-            TEST_ASSERT_EQ_I(ko->attrs & RAY_SYM_W_MASK, widths[w]);
+            TEST_ASSERT_EQ_I(ray_sym_w(ko), widths[w]);
             TEST_ASSERT_EQ_I(vo->type, RAY_TIME);
             for (int64_t row = 0; row < ko->len; row++) {
                 int32_t index = ((int32_t*)ray_data(vo))[row];
                 TEST_ASSERT_TRUE(index >= 0 && index < 8192);
-                TEST_ASSERT_EQ_I(ray_read_sym(ray_data(ko), row, RAY_SYM, ko->attrs), ids[index]);
+                TEST_ASSERT_EQ_I(ray_read_sym(ray_data(ko), row, RAY_SYM, ray_sym_w(ko)), ids[index]);
                 if (mixed) TEST_ASSERT_EQ_I(((int64_t*)ray_data(ray_table_get_col_idx(out, 2)))[row], n / 8192);
             }
             ray_release(out); ray_graph_free(graph);
@@ -2522,7 +2522,7 @@ static test_result_t test_timespan_rank_slice(void) {
     int64_t original[10];
     memcpy(original, ray_data(parent), sizeof(original));
     ray_t* slice = ray_vec_slice(parent, 1, 8);
-    TEST_ASSERT_FMT(slice && !RAY_IS_ERR(slice) && (slice->attrs & RAY_ATTR_SLICE), "real offset slice");
+    TEST_ASSERT_FMT(slice && !RAY_IS_ERR(slice) && ray_is_view(slice), "real offset slice");
     const int64_t identity[] = { 0, 1, 2, 3, 4, 5, 6, 7 };
     const int64_t reversed[] = { 3, 2, 1, 0, 5, 4, 7, 6 };
     const int64_t offsets[] = { 0, 4, 6, 8 }, counts[] = { 4, 2, 2, 0 };
@@ -3071,7 +3071,7 @@ static test_result_t test_indexed_parallel_layout(void) {
                     if (k) {
                         item = ray_sym_vec_new(r % 2 ? RAY_SYM_W32 : RAY_SYM_W64, 1);
                         TEST_ASSERT_NOT_NULL(item); item->len = 1;
-                        ray_write_sym(ray_data(item), 0, symbols[k], RAY_SYM, item->attrs);
+                        ray_write_sym(ray_data(item), 0, symbols[k], RAY_SYM, ray_sym_w(item));
                     }
                     ((ray_t**)ray_data(key))[r] = item;
                 }
@@ -3117,7 +3117,7 @@ static test_result_t test_indexed_parallel_layout(void) {
                         ray_t* item = ray_list_get(ko, r);
                         k = 0;
                         if (item) {
-                            int64_t id = ray_read_sym(ray_data(item), 0, RAY_SYM, item->attrs);
+                            int64_t id = ray_read_sym(ray_data(item), 0, RAY_SYM, ray_sym_w(item));
                             while (k < ng && symbols[k] != id) k++;
                         }
                     }
@@ -3156,7 +3156,7 @@ static int wide_test_code(ray_t* vector, int64_t row, const int64_t* symbols) {
     if (vector->type == RAY_F32) return (int)((float*)ray_data(vector))[row];
     if (vector->type == RAY_GUID) return ((uint8_t*)ray_data(vector))[row * 16];
     if (vector->type == RAY_SYM) {
-        int64_t code = ray_read_sym(ray_data(vector), row, vector->type, vector->attrs);
+        int64_t code = ray_read_sym(ray_data(vector), row, vector->type, ray_sym_w(vector));
         for (int i = 1; i <= 3; i++) if (code == symbols[i]) return i;
         return -1;
     }
@@ -3183,7 +3183,7 @@ static test_result_t test_parallel_wide_consumers(void) {
             int code = i / 32 == 17 || i % 5 == 0 ? 0 : (int)(i % 3) + 1;
             if (type == RAY_F32) ((float*)ray_data(src))[i] = code ? (float)code : NAN;
             else if (type == RAY_GUID) { memset((char*)ray_data(src) + i * 16, 0, 16); ((uint8_t*)ray_data(src))[i * 16] = code; }
-            else if (type == RAY_SYM) ray_write_sym(ray_data(src), i, symbols[code], type, src->attrs);
+            else if (type == RAY_SYM) ray_write_sym(ray_data(src), i, symbols[code], type, ray_sym_w(src));
             else {
                 char text[] = "long pooled wide value a"; text[sizeof(text) - 2] += code ? code - 1 : 0;
                 src = ray_str_vec_set(src, i, text, code ? sizeof(text) - 1 : 0);
@@ -3411,7 +3411,7 @@ static test_result_t test_parallel_native_gather(void) {
             TEST_ASSERT_NOT_NULL(source); TEST_ASSERT_FALSE(RAY_IS_ERR(source));
             if (type == RAY_SYM) {
                 source->len = 4;
-                for (int64_t i = 0; i < 4; i++) ray_write_sym(ray_data(source), i, i + 1, type, source->attrs);
+                for (int64_t i = 0; i < 4; i++) ray_write_sym(ray_data(source), i, i + 1, type, ray_sym_w(source));
             }
             if (nullable) ray_vec_set_null(source, 2, true);
             ray_t* view = ray_vec_slice(source, 1, 3);
@@ -3424,7 +3424,7 @@ static test_result_t test_parallel_native_gather(void) {
             TEST_ASSERT_EQ_I(out->type, type); TEST_ASSERT_EQ_I(out->len, n);
             size_t width = col_esz(view);
             if (type == RAY_SYM) {
-                TEST_ASSERT_EQ_I(out->attrs & RAY_SYM_W_MASK, widths[w]);
+                TEST_ASSERT_EQ_I(ray_sym_w(out), widths[w]);
                 TEST_ASSERT_TRUE(ray_sym_vec_domain(out) == ray_sym_vec_domain(source));
             }
             for (int64_t i = 0; i < n; i++) {
@@ -5176,7 +5176,7 @@ static bool pfs_col_resident(const char* name) {
     if (!m || RAY_IS_ERR(m)) { if (m) ray_error_free(m); return true; }
     ray_t* col = ray_table_get_col(m, ray_sym_intern(name, strlen(name)));
     bool res = !col || col->mmod != 1 ||
-               ray_vm_resident(ray_data(col), (size_t)col->len * ray_sym_elem_size(col->type, col->attrs));
+               ray_vm_resident(ray_data(col), (size_t)col->len * ray_sym_elem_size(col->type, ray_sym_w(col)));
     ray_release(m);
     return res;
 }
@@ -5374,7 +5374,7 @@ static test_result_t test_agg_topk_ask_ahead(void) {
     ray_t* m = ray_eval_str("pfs_m");
     TEST_ASSERT_TRUE(m && !RAY_IS_ERR(m));
     ray_t* xc = ray_table_get_col_enc(m, ray_sym_intern("x", 1));
-    TEST_ASSERT_TRUE(xc && xc->type == RAY_ENCCOL);
+    TEST_ASSERT_TRUE(xc && ray_is_stored(xc));
     ray_enccol_t* xe = ray_enccol_of(xc);
     TEST_ASSERT_NOT_NULL(xe);
     bool cold = pfs_evict() && !ray_vm_resident(xe->base, xe->size);
@@ -6656,10 +6656,10 @@ static test_result_t test_cd_route(void) {
         TEST_ASSERT_NOT_NULL(k32); TEST_ASSERT_FALSE(RAY_IS_ERR(k32));
         k32->len = N;
         for (int64_t i = 0; i < N; i++)
-            ray_write_sym(ray_data(k32), i, (uint64_t)ray_read_sym(ray_data(k64), i, RAY_SYM, k64->attrs),
-                          RAY_SYM, k32->attrs);
+            ray_write_sym(ray_data(k32), i, (uint64_t)ray_read_sym(ray_data(k64), i, RAY_SYM, ray_sym_w(k64)),
+                          RAY_SYM, ray_sym_w(k32));
         ray_sym_vec_adopt_domain(k32, k64);
-        TEST_ASSERT_EQ_I(k32->attrs & RAY_SYM_W_MASK, RAY_SYM_W32);
+        TEST_ASSERT_EQ_I(ray_sym_w(k32), RAY_SYM_W32);
         ray_t* ts = ray_table_new(0);
         TEST_ASSERT_NOT_NULL(ts); TEST_ASSERT_FALSE(RAY_IS_ERR(ts));
         ts = ray_table_add_col(ts, ray_sym_intern("k", 1), k32);
@@ -7713,7 +7713,7 @@ static test_result_t comom_check(ray_t* out, const char* q, bool keyed, const co
     ray_t* kc = keyed ? ray_table_get_col_idx(out, 0) : NULL;
     for (int64_t r = 0; r < ng; r++) {
         int64_t g = 0;
-        if (kc) g = kc->type == RAY_SYM ? ray_read_sym(ray_data(kc), r, kc->type, kc->attrs)
+        if (kc) g = kc->type == RAY_SYM ? ray_read_sym(ray_data(kc), r, kc->type, ray_sym_w(kc))
                                         : ((int64_t*)ray_data(kc))[r];
         if (kc && kc->type == RAY_SYM) {
             ray_t* sn = ray_sym_str(g);
@@ -8126,7 +8126,7 @@ static test_result_t comom_check_outside(ray_t* out, const char* q, bool keyed, 
     ray_t* kc = keyed ? ray_table_get_col_idx(out, 0) : NULL;
     for (int64_t r = 0; r < ng; r++) {
         int64_t g = 0;
-        if (kc) g = kc->type == RAY_SYM ? ray_read_sym(ray_data(kc), r, kc->type, kc->attrs)
+        if (kc) g = kc->type == RAY_SYM ? ray_read_sym(ray_data(kc), r, kc->type, ray_sym_w(kc))
                                         : ((int64_t*)ray_data(kc))[r];
         if (kc && kc->type == RAY_SYM) {
             ray_t* sn = ray_sym_str(g);

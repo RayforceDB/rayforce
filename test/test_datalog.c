@@ -1172,7 +1172,7 @@ static test_result_t test_rule_head_const_single_rule(void) {
     ray_t* oc = ray_table_get_col_idx(out, 0);
     TEST_ASSERT_NOT_NULL(oc);
     TEST_ASSERT_EQ_I(oc->type, RAY_SYM);
-    int64_t got = ray_read_sym(ray_data(oc), 0, oc->type, oc->attrs);
+    int64_t got = ray_read_sym(ray_data(oc), 0, oc->type, ray_sym_w(oc));
     TEST_ASSERT_EQ_I((int)got, (int)sym_small);
 
     dl_program_free(prog);
@@ -1268,7 +1268,7 @@ static test_result_t test_rule_head_const_cross_idb(void) {
     ray_t* bc = ray_table_get_col_idx(bar, 0);
     TEST_ASSERT_NOT_NULL(bc);
     TEST_ASSERT_EQ_I(bc->type, RAY_SYM);
-    int64_t got = ray_read_sym(ray_data(bc), 0, bc->type, bc->attrs);
+    int64_t got = ray_read_sym(ray_data(bc), 0, bc->type, ray_sym_w(bc));
     TEST_ASSERT_EQ_I((int)got, (int)sym_small);
 
     dl_program_free(prog);
@@ -1335,7 +1335,7 @@ static test_result_t test_rule_head_const_with_agg(void) {
     TEST_ASSERT_EQ_I((int)ray_table_nrows(out), 1);
     ray_t* label = ray_table_get_col_idx(out, 0);
     TEST_ASSERT_EQ_I(label->type, RAY_SYM);
-    int64_t lsym = ray_read_sym(ray_data(label), 0, label->type, label->attrs);
+    int64_t lsym = ray_read_sym(ray_data(label), 0, label->type, ray_sym_w(label));
     TEST_ASSERT_EQ_I((int)lsym, (int)sym_total);
 
     ray_t* nc = ray_table_get_col_idx(out, 1);
@@ -1373,7 +1373,7 @@ static test_result_t test_rule_head_const_with_negation(void) {
     k_col->len = 3;
     for (int i = 0; i < 3; i++) {
         ray_write_sym(ray_data(k_col), i, (uint64_t)k_vals[i],
-                      k_col->type, k_col->attrs);
+                      k_col->type, ray_sym_w(k_col));
     }
     ray_t* kind = ray_table_new(2);
     kind = ray_table_add_col(kind, ray_sym_intern("kind__c0", 8), id_col);
@@ -1837,7 +1837,7 @@ static test_result_t test_project_narrow_sym(void) {
     TEST_ASSERT_NOT_NULL(tcol);
     tcol->len = 3;
     for (int i = 0; i < 3; i++)
-        ray_write_sym(ray_data(tcol), i, tag_syms[i], tcol->type, tcol->attrs);
+        ray_write_sym(ray_data(tcol), i, tag_syms[i], tcol->type, ray_sym_w(tcol));
     ray_t* kcol = ray_vec_from_raw(RAY_I64, ks, 3);
     ray_t* tbl = ray_table_new(2);
     tbl = ray_table_add_col(tbl, ray_sym_intern("e__c0", 5), kcol);
@@ -1866,7 +1866,7 @@ static test_result_t test_project_narrow_sym(void) {
     TEST_ASSERT_EQ_I(ot->type, RAY_SYM);
     for (int i = 0; i < 3; i++) {
         TEST_ASSERT_EQ_I(((int64_t*)ray_data(ok))[i], ks[i]);
-        int64_t got = ray_read_sym(ray_data(ot), i, ot->type, ot->attrs);
+        int64_t got = ray_read_sym(ray_data(ot), i, ot->type, ray_sym_w(ot));
         TEST_ASSERT_EQ_I((int)got, (int)tag_syms[i]);
     }
 

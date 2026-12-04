@@ -67,11 +67,11 @@ typedef struct {
 
 void      ray_encw_vec_init(ray_encw_vec_t* v);
 void      ray_encw_vec_free(ray_encw_vec_t* v);
-ray_err_t ray_encw_vec_side(int8_t type, uint8_t attrs, const void* data, const char* str_pool,
+ray_err_t ray_encw_vec_side(int8_t type, uint8_t sym_w, const void* data, const char* str_pool,
                             int64_t start, int n, const ray_encw_side_t* side, ray_encw_vec_t* out);
 /* ray_encw_vec_side with { .dict = dict }: no ALP candidates; STR vectors
  * select RAW or CONST only (no FSST table, no dictionary). */
-ray_err_t ray_encw_vec(int8_t type, uint8_t attrs, const void* data, const char* str_pool,
+ray_err_t ray_encw_vec(int8_t type, uint8_t sym_w, const void* data, const char* str_pool,
                        int64_t start, int n, const ray_enc_dict_t* dict, ray_encw_vec_t* out);
 bool      ray_encw_type_has_dict(int8_t type);
 bool      ray_encw_type_summable(int8_t type);
@@ -102,6 +102,7 @@ typedef struct {
     FILE*    f;
     int8_t   type;
     uint8_t  attrs;            /* source attrs; masked + HAS_NULLS derived at finish */
+    uint8_t  sym_w;            /* SYM: width code, persisted as the header enc */
     int64_t  len;
     uint32_t sym_count;        /* outer header rc (SYM) */
     uint8_t  index_kind;       /* the recorded kind; a region kind needs a region (set_index*) */
@@ -136,7 +137,7 @@ typedef struct {
  * builds the DICT region itself from the chunks it encodes and writes it at
  * finish; RAY_ERR_NYI on a type other than STR or len outside 1..INT32_MAX.
  * An OOM building it fails the column (ray_encw_chunk / finish). */
-ray_err_t ray_encw_begin(ray_encw_t* w, FILE* f, int8_t type, uint8_t attrs, int64_t len,
+ray_err_t ray_encw_begin(ray_encw_t* w, FILE* f, int8_t type, uint8_t attrs, uint8_t sym_w, int64_t len,
                          uint32_t sym_count, uint8_t index_kind, uint8_t col_flags);
 /* finish leaves that DICT out when the file with it would be larger than
  * the generation-0 file of the same column (#1094), unless w->keep_dict. */
@@ -174,8 +175,8 @@ ray_err_t ray_encw_finish(ray_encw_t* w);
 void      ray_encw_free(ray_encw_t* w);
 /* Write s's index as the region (index_kind = the root's kind).  A writer
  * begun with RAY_IDX_DICT takes neither this nor ray_encw_set_index_copy.  The root
- * must stay alive until ray_encw_finish; s->attrs is replaced by the
- * column's final persisted attrs at finish.  A region writer failure leaves
+ * must stay alive until ray_encw_finish; s->sym_w is replaced by the
+ * column's persisted width at finish.  A region writer failure leaves
  * its "index region: ..." message in ray_error_msg(). */
 void      ray_encw_set_index(ray_encw_t* w, const ray_enc_idx_src_t* s);
 /* A SYM column's domain (its codes are positions in it): the writer records
@@ -193,8 +194,8 @@ void      ray_encw_set_index_copy(ray_encw_t* w, uint8_t kind, const uint8_t* re
 
 /* An all-null generation-2 column image of `len` rows in an anonymous
  * mapping (*out, *out_size; ray_vm_unmap_file releases it).  `fill`: min(len,
- * 65536) null cells of `type` (generation-0 width; SYM at `attrs` width). */
-ray_err_t ray_encw_null_image(int8_t type, uint8_t attrs, int64_t len, uint32_t sym_count,
+ * 65536) null cells of `type` (generation-0 width; SYM at width code `sym_w`). */
+ray_err_t ray_encw_null_image(int8_t type, uint8_t attrs, uint8_t sym_w, int64_t len, uint32_t sym_count,
                               const void* fill, void** out, size_t* out_size);
 
 #endif /* RAY_ENCW_H */

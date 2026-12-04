@@ -80,12 +80,12 @@ static ray_err_t pad8(ray_encw_vec_t* o) {
 }
 
 /* ---- integer kinds: BOOL, U8, I16, I32, I64, DATE, TIME, TIMESTAMP, SYM ---- */
-static ray_err_t encw_int(int8_t type, uint8_t attrs, const void* data, int64_t start,
+static ray_err_t encw_int(int8_t type, uint8_t sym_w, const void* data, int64_t start,
                           int n, const ray_enc_dict_t* dict, ray_encw_vec_t* o) {
     ray_enc_input_t* in = ray_alloc_raw(sizeof *in);
     if (!in) return RAY_ERR_OOM;
     ray_err_t err = RAY_OK;
-    if (!ray_enc_load(data, type, attrs, start, n, in)) { err = RAY_ERR_NYI; goto out; }
+    if (!ray_enc_load(data, type, sym_w, start, n, in)) { err = RAY_ERR_NYI; goto out; }
     o->n_nulls = in->n_nulls;
     bool nullable = type != RAY_BOOL && type != RAY_U8;
     bool all_null = nullable && in->n_nulls == n;
@@ -529,7 +529,7 @@ static ray_err_t encw_str(const void* data, const char* pool, int64_t start, int
     return pad8(o);
 }
 
-ray_err_t ray_encw_vec_side(int8_t type, uint8_t attrs, const void* data, const char* str_pool,
+ray_err_t ray_encw_vec_side(int8_t type, uint8_t sym_w, const void* data, const char* str_pool,
                             int64_t start, int n, const ray_encw_side_t* side, ray_encw_vec_t* o) {
     if (!ray_enc_gen2_supported()) {
         return RAY_ERR_NYI;
@@ -543,7 +543,7 @@ ray_err_t ray_encw_vec_side(int8_t type, uint8_t attrs, const void* data, const 
     case RAY_STR:               err = encw_str(data, str_pool, start, n, side, o); break;
     case RAY_BOOL: case RAY_U8: case RAY_I16: case RAY_I32: case RAY_I64:
     case RAY_DATE: case RAY_TIME: case RAY_TIMESPAN: case RAY_TIMESTAMP: case RAY_SYM:
-        err = encw_int(type, attrs, data, start, n,
+        err = encw_int(type, sym_w, data, start, n,
                        ray_encw_type_has_dict(type) && side ? side->dict : NULL, o);
         break;
     default: return RAY_ERR_NYI;
@@ -555,10 +555,10 @@ ray_err_t ray_encw_vec_side(int8_t type, uint8_t attrs, const void* data, const 
     return RAY_OK;
 }
 
-ray_err_t ray_encw_vec(int8_t type, uint8_t attrs, const void* data, const char* str_pool,
+ray_err_t ray_encw_vec(int8_t type, uint8_t sym_w, const void* data, const char* str_pool,
                        int64_t start, int n, const ray_enc_dict_t* dict, ray_encw_vec_t* out) {
     ray_encw_side_t side = { .dict = dict };
-    return ray_encw_vec_side(type, attrs, data, str_pool, start, n, &side, out);
+    return ray_encw_vec_side(type, sym_w, data, str_pool, start, n, &side, out);
 }
 
 static ray_err_t fput(ray_encw_t* w, const void* p, size_t n) {
@@ -585,14 +585,14 @@ void ray_encw_free(ray_encw_t* w) {
     if (w->idict) { ray_dict_acc_free(w->idict); ray_free_raw(w->idict); w->idict = NULL; }
 }
 
-ray_err_t ray_encw_begin(ray_encw_t* w, FILE* f, int8_t type, uint8_t attrs, int64_t len,
+ray_err_t ray_encw_begin(ray_encw_t* w, FILE* f, int8_t type, uint8_t attrs, uint8_t sym_w, int64_t len,
                          uint32_t sym_count, uint8_t index_kind, uint8_t col_flags) {
     memset(w, 0, sizeof *w);
     if (!ray_enc_gen2_supported()) {
         return RAY_ERR_NYI;
     }
     if (!ray_encw_type_supported(type) || len < 0) return RAY_ERR_NYI;
-    w->f = f; w->type = type; w->attrs = attrs; w->len = len;
+    w->f = f; w->type = type; w->attrs = attrs; w->sym_w = type == RAY_SYM ? sym_w : 0; w->len = len;
     w->sym_count = type == RAY_SYM ? sym_count : 0;
     w->index_kind = index_kind; w->col_flags = col_flags;
     if (index_kind == RAY_IDX_DICT) {
@@ -682,7 +682,7 @@ static void encw_pfx_mark_task(void* raw, uint32_t wid, int64_t start, int64_t e
     int64_t lo = start * ENCW_PFX_TASK, hi = end * ENCW_PFX_TASK;
     if (hi > x->w->len) hi = x->w->len;
     for (int64_t i = lo; i < hi; i++) {
-        int64_t c = ray_read_sym(x->data, i, RAY_SYM, x->w->attrs);
+        int64_t c = ray_read_sym(x->data, i, RAY_SYM, x->w->sym_w);
         if (c <= 0 || c >= x->n) continue;          /* the null symbol, or looked up per row */
         if (!atomic_load_explicit(&x->held[c], memory_order_relaxed))
             atomic_store_explicit(&x->held[c], 1, memory_order_relaxed);
@@ -752,7 +752,7 @@ static bool encw_sym_vec_pfx(const ray_encw_t* w, const void* data, int64_t star
     bool have = false;
     uint32_t lo = 0, hi = 0;
     for (int i = 0; i < n; i++) {
-        int64_t code = ray_read_sym(data, start + i, RAY_SYM, w->attrs);
+        int64_t code = ray_read_sym(data, start + i, RAY_SYM, w->sym_w);
         if (code == 0) continue;                    /* the null symbol */
         if (code < w->sym_pfx_n) {
             uint32_t p = w->sym_pfx[code];
@@ -796,7 +796,7 @@ void ray_encw_set_index_copy(ray_encw_t* w, uint8_t kind, const uint8_t* region,
  * train their ALP candidates from the same values. */
 static ray_err_t train_dict(ray_encw_t* w, const void* data, int64_t n) {
     ray_enc_kind_t k;
-    if (!ray_enc_value_kind(w->type, w->attrs, &k)) return RAY_OK;
+    if (!ray_enc_value_kind(w->type, w->sym_w, &k)) return RAY_OK;
     uint64_t* all = ray_alloc_raw((size_t)n * sizeof(uint64_t));
     ray_enc_input_t* in = k.is_float ? NULL : ray_alloc_raw(sizeof *in);
     if (!all || (!k.is_float && !in)) { ray_free_raw(all); ray_free_raw(in); return RAY_ERR_OOM; }
@@ -806,7 +806,7 @@ static ray_err_t train_dict(ray_encw_t* w, const void* data, int64_t n) {
             uint8_t nm[RAY_ENC_VEC / 8];
             (void)float_fill(w->type, data, s, vn, all + s, nm, NULL, NULL, NULL);
         } else {
-            if (!ray_enc_load(data, w->type, w->attrs, s, vn, in)) {
+            if (!ray_enc_load(data, w->type, w->sym_w, s, vn, in)) {
                 ray_free_raw(all); ray_free_raw(in);
                 return RAY_ERR_RANGE;
             }
@@ -871,7 +871,7 @@ static ray_err_t encw_chunk_body(ray_encw_t* w, const void* data, const char* st
         ray_encw_side_t side = { .dict = w->dict_n ? &dict : NULL, .alp = w->alp.n ? &w->alp : NULL,
                                  .fsst = w->fsst, .fsst_ix = w->fsst_ix,
                                  .sdict = dict_chunk ? &w->sdict : NULL };
-        err = ray_encw_vec_side(w->type, w->attrs, data, str_pool, j * RAY_ENC_VEC, vn, &side, &w->vec);
+        err = ray_encw_vec_side(w->type, w->sym_w, data, str_pool, j * RAY_ENC_VEC, vn, &side, &w->vec);
         if (err != RAY_OK) return err;
         ray_enc_desc_t desc = w->vec.desc;
         desc.payload_off = w->chunk.len;
@@ -1093,7 +1093,7 @@ static uint8_t encw_final_attrs(const ray_encw_t* w, bool has_nulls) {
     return (uint8_t)((w->attrs & COL_DISK_ATTRS_MASK) | (has_nulls ? RAY_ATTR_HAS_NULLS : 0));
 }
 
-/* The 32-byte outer header and the enc header of a column of w->pos bytes. */
+/* The outer ray_t header and the enc header of a column of w->pos bytes. */
 static void encw_headers(const ray_encw_t* w, uint64_t side_off, uint64_t side_len, bool has_nulls,
                          uint64_t index_off, ray_t* hdr, ray_enc_hdr_t* eh) {
     memset(eh, 0, sizeof *eh);
@@ -1107,10 +1107,11 @@ static void encw_headers(const ray_encw_t* w, uint64_t side_off, uint64_t side_l
     eh->end_off = w->pos;
     memset(hdr, 0, sizeof *hdr);
     uint32_t xenc = RAY_ENC_XENC;
-    memcpy(hdr->aux, &xenc, 4);
+    memcpy(hdr->b16, &xenc, 4);
     hdr->order = RAY_ENC_GEN;
     hdr->type  = w->type;
     hdr->attrs = encw_final_attrs(w, has_nulls);
+    if (w->type == RAY_SYM) ray_sym_set_w(hdr, w->sym_w);   /* the width is the Codes enc */
     hdr->rc    = w->sym_count;
     hdr->len   = w->len;
 }
@@ -1124,7 +1125,7 @@ static ray_err_t encw_side(ray_encw_t* w, uint64_t* side_off, uint64_t* side_len
     size_t esz = 0;
     if (w->dict_used) {
         ray_enc_kind_t k;
-        if (!ray_enc_value_kind(w->type, w->attrs, &k)) return RAY_ERR_RANGE;
+        if (!ray_enc_value_kind(w->type, w->sym_w, &k)) return RAY_ERR_RANGE;
         esz = (size_t)k.T / 8;                          /* F32 4 bytes, F64 8 */
         kind[ne] = RAY_ENC_SIDE_VALUE_DICT; eb[ne++] = 8 + ray_enc_pad8((uint64_t)w->dict_n * esz);
     }
@@ -1237,7 +1238,7 @@ ray_err_t ray_encw_finish(ray_encw_t* w) {
             if ((err = fput(w, w->idx_copy, (size_t)w->idx_copy_len)) != RAY_OK) return err;
         } else {
             ray_enc_idx_src_t s = w->idx;
-            s.attrs = encw_final_attrs(w, w->any_bitmap_null);   /* SYM PART keys at the saved width */
+            s.sym_w = w->sym_w;   /* SYM PART keys at the saved width */
             uint64_t nb = 0;
             ray_t* ie = ray_enc_index_write(w->f, &s, &nb);
             if (ie) { ray_err_t c = ray_err_from_obj(ie); ray_error_free(ie); return c; }
@@ -1248,7 +1249,7 @@ ray_err_t ray_encw_finish(ray_encw_t* w) {
     ray_t hdr;
     encw_headers(w, side_off, side_len, w->any_bitmap_null, index_off, &hdr, &eh);
     if (fflush(w->f) != 0 || fseek(w->f, 0, SEEK_SET) != 0) return RAY_ERR_IO;
-    if (fwrite(&hdr, 1, 32, w->f) != 32 || fwrite(&eh, 1, 64, w->f) != 64) return RAY_ERR_IO;
+    if (fwrite(&hdr, 1, RAY_HDR_SIZE, w->f) != RAY_HDR_SIZE || fwrite(&eh, 1, 64, w->f) != 64) return RAY_ERR_IO;
     if (w->n_chunks > 0 &&
         fwrite(w->dir, sizeof(ray_enc_dirent_t), (size_t)w->n_chunks, w->f) != (size_t)w->n_chunks)
         return RAY_ERR_IO;
@@ -1263,7 +1264,7 @@ ray_err_t ray_encw_finish(ray_encw_t* w) {
  * (64 B entry + one chunk body), 11.5 KiB per 65536 rows of I64 (descriptors
  * plus a 128 B bitmap and a CONST per vector; ~18 MB per 100M rows) and
  * 3.5 KiB for STR.  `fill` holds min(len, 65536) null cells of `type` in its
- * generation-0 width (SYM: `attrs` width) with `attrs` as the heap fill
+ * generation-0 width (SYM: width code `sym_w`) with `attrs` as the heap fill
  * carries them.  Headers follow ray_encw_finish exactly (persisted attrs of
  * the source, HAS_NULLS added for bitmap nulls), so the image is byte for
  * byte the file the generation-2 writer writes for the `len`-row heap fill:
@@ -1271,14 +1272,14 @@ ray_err_t ray_encw_finish(ray_encw_t* w) {
  * when that vector is saved.  The image lives in a ray_vm_map_anon mapping
  * returned in *out (released by ray_vm_unmap_file, e.g. by ray_enccol_open
  * on failure or its release). */
-ray_err_t ray_encw_null_image(int8_t type, uint8_t attrs, int64_t len, uint32_t sym_count,
+ray_err_t ray_encw_null_image(int8_t type, uint8_t attrs, uint8_t sym_w, int64_t len, uint32_t sym_count,
                               const void* fill, void** out, size_t* out_size) {
     *out = NULL; *out_size = 0;
     if (!ray_enc_gen2_supported()) return RAY_ERR_NYI;
     if (!ray_encw_type_supported(type) || len < 0) return RAY_ERR_NYI;
     ray_encw_t w;
     memset(&w, 0, sizeof w);
-    w.type = type; w.attrs = attrs; w.len = len;
+    w.type = type; w.attrs = attrs; w.sym_w = type == RAY_SYM ? sym_w : 0; w.len = len;
     w.sym_count = type == RAY_SYM ? sym_count : 0;
     w.n_chunks = ray_enc_nchunks(len);
     int64_t last_rows = len - (w.n_chunks - 1) * RAY_ENC_CHUNK;
@@ -1315,7 +1316,7 @@ ray_err_t ray_encw_null_image(int8_t type, uint8_t attrs, int64_t len, uint32_t 
     ray_enc_hdr_t eh;
     ray_t hdr;
     encw_headers(&w, 0, 0, w.any_bitmap_null, 0, &hdr, &eh);   /* ray_encw_finish's rule */
-    memcpy(img, &hdr, 32);
+    memcpy(img, &hdr, RAY_HDR_SIZE);
     memcpy(img + RAY_ENC_HDR_OFF, &eh, sizeof eh);
     *out = img; *out_size = (size_t)size;
 out:

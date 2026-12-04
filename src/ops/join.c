@@ -22,6 +22,8 @@
  */
 
 #include "ops/internal.h"
+#include "vec/runs.h"
+#include "vec/gather.h"
 #include "ops/hash.h"
 #include "ops/idxop.h"
 #include "lang/internal.h"  /* collection_elem, store_typed_elem */
@@ -158,7 +160,7 @@ static int join_store_key_cell(ray_t* dst, int64_t dst_row,
     if (dst->type == RAY_SYM && src->type == RAY_SYM) {
         struct ray_sym_domain_s* sd = ray_sym_vec_domain(src);
         struct ray_sym_domain_s* dd = ray_sym_vec_domain(dst);
-        int64_t pos = ray_read_sym(ray_data(src), src_row, RAY_SYM, src->attrs);
+        int64_t pos = ray_read_sym(ray_data(src), src_row, RAY_SYM, ray_sym_w(src));
         if (sd != dd) {
             ray_t* s = ray_sym_domain_str(sd, pos);
             if (!s) return -1;
@@ -167,10 +169,10 @@ static int join_store_key_cell(ray_t* dst, int64_t dst_row,
                 : ray_sym_domain_find(dd, ray_str_ptr(s), ray_str_len(s));
             if (pos < 0) return -1;   /* not in the output's file vocabulary */
         }
-        uint8_t w = dst->attrs & RAY_SYM_W_MASK;
+        uint8_t w = ray_sym_w(dst);
         if (w != RAY_SYM_W64 && (uint64_t)pos > ((1ull << (8u << w)) - 1ull))
             return -1;                /* position does not fit the column width */
-        ray_write_sym(ray_data(dst), dst_row, (uint64_t)pos, RAY_SYM, dst->attrs);
+        ray_write_sym(ray_data(dst), dst_row, (uint64_t)pos, RAY_SYM, ray_sym_w(dst));
         return 0;
     }
 
@@ -195,7 +197,7 @@ static int join_store_key_cell(ray_t* dst, int64_t dst_row,
 static inline const ray_str_t* join_str_cell(ray_t* col, int64_t row,
                                               const char** pool_out) {
     ray_t* owner = col;
-    if (col->attrs & RAY_ATTR_SLICE) {
+    if (ray_is_view(col)) {
         owner = col->slice_parent;
         row += col->slice_offset;
     }
@@ -277,7 +279,7 @@ static uint64_t hash_row_keys(ray_t** key_vecs, uint32_t n_keys, int64_t row,
             /* A SYM cell id is a position in the COLUMN's domain; the two
              * sides of a SYM key pair share one domain by the time any row
              * is hashed (join_align_sym_keys), so the raw id is the key. */
-            int64_t kv = read_col_i64(ray_data(col), row, col->type, col->attrs);
+            int64_t kv = read_col_i64(ray_data(col), row, col->type, ray_sym_w(col));
             kh = ray_hash_i64(kv);
         }
         h = (k == 0) ? kh : ray_hash_combine(h, kh);
@@ -336,7 +338,7 @@ static ray_t* join_sym_xlat(ray_t* src, ray_t* dst) {
     out->len = n;
     int64_t* o = (int64_t*)ray_data(out);
     const void* sdata = ray_data(src);
-    for (int64_t r = 0; r < n; r++) o[r] = ray_read_sym(sdata, r, RAY_SYM, src->attrs);
+    for (int64_t r = 0; r < n; r++) o[r] = ray_read_sym(sdata, r, RAY_SYM, ray_sym_w(src));
     /* in place: the pair's cache answers every repeat of an id */
     int64_t finds = ray_sym_domain_xlat(ray_sym_vec_domain(src), ray_sym_vec_domain(dst), o, n, o);
     if (finds < 0) { ray_release(out); return ray_error("oom", NULL); }
@@ -473,7 +475,7 @@ static join_radix_hash_ctx_t join_radix_hash_ctx(ray_t** keys, uint32_t n_keys,
         ray_t* col = keys[0];
         ray_t* owner = col;
         int64_t off = 0;
-        if (col->attrs & RAY_ATTR_SLICE) {
+        if (ray_is_view(col)) {
             owner = col->slice_parent;
             off = col->slice_offset;
         }
@@ -776,6 +778,36 @@ static ray_t* join_gather_list_col(const ray_t* src, const int64_t* idx,
     return out;
 }
 
+/* One side's output column of a join at idx (a negative row: null), when
+ * this side takes it without the byte gathers: a Gather over the side's
+ * positions (built once into *pos, shared by the side's columns) when the
+ * policy in vec/gather.h holds, else for an encoded source (Packed, Dict,
+ * Range, Const, Bits, Gather) its rows in its own encoding read from the
+ * positions, never a pinned decode.  NULL: the plain gather paths. */
+static ray_t* join_side_col(ray_t* col, const int64_t* idx, int64_t n, ray_t** pos) {
+    if (!col || RAY_IS_ERR(col) || n <= 0 || !(ray_is_vec(col) || col->type == RAY_LIST)) return NULL;
+    if (!*pos) {
+        *pos = ray_gather_positions(idx, n, col->len);
+        if (!*pos || RAY_IS_ERR(*pos)) { ray_t* e = *pos ? *pos : ray_error("oom", NULL); *pos = NULL; return e; }
+    }
+    if (ray_is_view(col) || col->type == RAY_LIST) return NULL;   /* a View keeps its own gather (its COW shares the parent) */
+    if (ray_is_range(*pos) && ray_range_step(*pos) == 1 && ray_range_start(*pos) == 0 && n == col->len) {
+        ray_retain(col);                             /* every row in order: the column itself */
+        return col;
+    }
+    bool gat = ray_gather_want(col, n);
+    bool enc = ray_is_fill(col) || ray_is_bits(col);
+    if (!gat && !(enc && (ray_gather_compact_ok(col) || ray_is_gather(col)))) return NULL;
+    ray_t* r = NULL;
+    if (gat) r = ray_gather_new(col, *pos);
+    else if (ray_is_gather(col)) {                   /* compacted: the composed rows */
+        ray_t* t = ray_gather_new(col, *pos);
+        if (t && !RAY_IS_ERR(t) && ray_is_gather(t)) { r = ray_gather_decode(t); ray_release(t); }
+        else r = t;
+    } else r = ray_gather_compact(col, *pos);
+    return r;
+}
+
 /* Serial one-column gather used by the asof output builder.  Fixed-width
  * columns preserve SYM width/domain, STR pools, and null sentinels; LIST
  * columns take the ownership-aware path above. */
@@ -783,6 +815,18 @@ static ray_t* join_gather_col_rows(ray_t* src, const int64_t* idx,
                                      int64_t n) {
     if (src->type == RAY_LIST)
         return join_gather_list_col(src, idx, n);
+    if (RAY_UNLIKELY(ray_is_bits(src))) {
+        /* Bits: the rows' bits gathered as Bits, an unmatched (-1) row false */
+        ray_t* o = ray_bits_new(n);
+        if (!o || RAY_IS_ERR(o)) return o ? o : ray_error("oom", NULL);
+        for (int64_t i = 0; i < n; i++)
+            if (idx[i] >= 0) ray_bits_put(o, i, ray_bits_get(src, idx[i]));
+        ray_bits_finish(o);
+        return o;
+    }
+    /* Packed / Dict: the lanes / codes gathered (a Dict's dictionary
+     * shared), an unmatched (-1) row the null lane */
+    if (RAY_UNLIKELY(ray_is_lanes(src))) return ray_packed_gather(src, idx, n, true);
 
     ray_t* out = col_vec_new(src, n);
     if (!out || RAY_IS_ERR(out)) return out ? out : ray_error("oom", NULL);
@@ -861,8 +905,8 @@ static inline bool join_keys_eq(ray_t* const* l_vecs, ray_t* const* r_vecs, uint
         } else {
             /* Raw ids: a SYM pair shares one domain (join_align_sym_keys),
              * where ids are injective, so raw equality is string equality. */
-            int64_t lv = read_col_i64(ray_data(lc), l, lc->type, lc->attrs);
-            int64_t rv = read_col_i64(ray_data(rc), r, rc->type, rc->attrs);
+            int64_t lv = read_col_i64(ray_data(lc), l, lc->type, ray_sym_w(lc));
+            int64_t rv = read_col_i64(ray_data(rc), r, rc->type, ray_sym_w(rc));
             if (lv != rv) return false;
         }
     }
@@ -1272,12 +1316,12 @@ static int64_t join_idx_right_keys(ray_t* lc, ray_t* rc, int64_t limit,
     for (int64_t r = 0; r < n; r++) {
         int64_t v;
         if (rc->type == RAY_SYM) {
-            v = ray_read_sym(rd, r, RAY_SYM, rc->attrs);
+            v = ray_read_sym(rd, r, RAY_SYM, ray_sym_w(rc));
             if (v == 0) { scratch_free(*hdr); *hdr = NULL; return -1; }
         } else {
             /* a null matches only a null, which the null-free left lacks */
-            if (ray_raw_is_null(rc->type, rc->attrs, rd, r)) continue;
-            v = read_col_i64(rd, r, rc->type, rc->attrs);
+            if (ray_raw_is_null(rc->type, ray_sym_w(rc), rd, r)) continue;
+            v = read_col_i64(rd, r, rc->type, ray_sym_w(rc));
         }
         uint64_t s = ray_hash_i64(v) & (cap - 1);
         bool dup = false;
@@ -1465,7 +1509,7 @@ enum { JOIN_PF_K_U8, JOIN_PF_K_U16, JOIN_PF_K_U32, JOIN_PF_K_I16,
  * instead of through its type-then-width switch on every row. */
 static uint8_t join_pf_kind(const ray_t* v) {
     if (v->type == RAY_SYM) {
-        switch (v->attrs & RAY_SYM_W_MASK) {
+        switch (ray_sym_w(v)) {
         case RAY_SYM_W8:  return JOIN_PF_K_U8;
         case RAY_SYM_W16: return JOIN_PF_K_U16;
         case RAY_SYM_W32: return JOIN_PF_K_U32;
@@ -1546,7 +1590,7 @@ static bool join_pf_build_col(join_pf_col_t* p, ray_t* lc, ray_t* rc,
     if ((lc->type == RAY_SYM) != (rc->type == RAY_SYM)) return false;
 
     const void* rdata = ray_data(rc);
-    int8_t rt = rc->type; uint8_t ra = rc->attrs;
+    int8_t rt = rc->type; uint8_t ra = ray_sym_w(rc);
     int64_t lo = INT64_MAX, hi = -1;
     for (int64_t i = 0; i < right_rows; i++) {
         int64_t v = read_col_i64(rdata, i, rt, ra);
@@ -1870,7 +1914,55 @@ static ray_t* join_flatten_parted(ray_t* tbl) {
     return flat;
 }
 
+/* tbl with its equi-join key columns that are Gathers as plain copies made
+ * for this join (the key passes hash and compare the rows whole); NULL
+ * when none is.  The other columns are shared: a Gather among them comes
+ * out at the composed positions. */
+static ray_t* join_gather_keys_plain(ray_graph_t* g, ray_op_t* op, ray_t* tbl, bool left) {
+    ray_op_ext_t* ext = find_ext(g, op->id);
+    if (!ext || !tbl || tbl->type != RAY_TABLE) return NULL;
+    uint32_t nk = ext->join.n_join_keys;
+    bool any = false;
+    for (uint32_t k = 0; k < nk && !any; k++) {
+        ray_op_ext_t* ke = find_ext(g, left ? ext->join.left_keys[k] : ext->join.right_keys[k]);
+        if (!ke || ke->base.opcode != OP_SCAN) continue;
+        ray_t* c = ray_table_slot(tbl, ke->sym);
+        any = c && !RAY_IS_ERR(c) && ray_is_vec(c) && (ray_is_gather(c) || ray_is_delta(c));
+    }
+    if (!any) return NULL;
+    int64_t nc = ray_table_ncols(tbl);
+    ray_t* t = ray_table_new(nc);
+    for (int64_t j = 0; j < nc && t && !RAY_IS_ERR(t); j++) {
+        int64_t name = ray_table_col_name(tbl, j);
+        ray_t* col = ray_table_slot_idx(tbl, j);
+        bool key = false;
+        for (uint32_t k = 0; k < nk && !key; k++) {
+            ray_op_ext_t* ke = find_ext(g, left ? ext->join.left_keys[k] : ext->join.right_keys[k]);
+            key = ke && ke->base.opcode == OP_SCAN && ke->sym == name;
+        }
+        ray_t* d = key && col && ray_is_vec(col) && ray_is_gather(col) ? ray_gather_decode(col) :
+                   key && col && ray_is_vec(col) && ray_is_delta(col) ? ray_fill_decode_par(col) : NULL;
+        if (d && RAY_IS_ERR(d)) { ray_release(t); return d; }
+        t = ray_table_add_col(t, name, d ? d : col);
+        if (d) ray_release(d);
+    }
+    return t ? t : ray_error("oom", NULL);
+}
+
+static ray_t* exec_join_flat_impl(ray_graph_t* g, ray_op_t* op, ray_t* left_table, ray_t* right_table);
+
 static ray_t* exec_join_flat(ray_graph_t* g, ray_op_t* op, ray_t* left_table, ray_t* right_table) {
+    ray_t* lt = join_gather_keys_plain(g, op, left_table, true);
+    if (lt && RAY_IS_ERR(lt)) return lt;
+    ray_t* rt = join_gather_keys_plain(g, op, right_table, false);
+    if (rt && RAY_IS_ERR(rt)) { if (lt) ray_release(lt); return rt; }
+    ray_t* r = exec_join_flat_impl(g, op, lt ? lt : left_table, rt ? rt : right_table);
+    if (lt) ray_release(lt);
+    if (rt) ray_release(rt);
+    return r;
+}
+
+static ray_t* exec_join_flat_impl(ray_graph_t* g, ray_op_t* op, ray_t* left_table, ray_t* right_table) {
     ray_op_ext_t* ext = find_ext(g, op->id);
     if (!ext) return ray_error("nyi", "join: the plan node has no extension");
 
@@ -1951,6 +2043,7 @@ static ray_t* exec_join_flat(ray_graph_t* g, ray_op_t* op, ray_t* left_table, ra
     ray_t* out_cols_hdr = NULL;
     int64_t* l_idx = NULL;
     int64_t* r_idx = NULL;
+    ray_t* l_pos = NULL, *r_pos = NULL;   /* each side's shared positions (join_side_col) */
     int64_t pair_count = 0;
     int64_t full_right_only_start = -1;
     _Atomic(uint8_t)* matched_right = NULL;
@@ -2495,7 +2588,7 @@ join_gather:;
      * MGATHER_MAX_COLS and falls back to per-column gather otherwise, so
      * no column may be dropped here (a fixed [16] cap used to silently
      * truncate wide-table join results). */
-    size_t out_slots = (size_t)(left_ncols * 3 + right_ncols * 3);
+    size_t out_slots = (size_t)(left_ncols * 4 + right_ncols * 4);
     {
         void* out_mem = scratch_alloc(&out_cols_hdr,
                                       (out_slots ? out_slots : 1) * sizeof(void*));
@@ -2513,6 +2606,10 @@ join_gather:;
     ray_t** r_src_cols  = r_out_cols + right_ncols;
     int64_t* r_out_names = (int64_t*)(r_src_cols + right_ncols);
     ray_t** l_src_cols  = (ray_t**)(r_out_names + right_ncols);
+    /* columns join_side_col made whole (a Gather, an encoding read from
+     * the positions, the column itself): no gather or fix-up below */
+    uint8_t* l_done = (uint8_t*)(l_src_cols + left_ncols);
+    uint8_t* r_done = l_done + left_ncols;
 
     /* Allocate all output columns upfront for batched gather.  Each source
      * column is fetched once (borrowed plain object) and kept in
@@ -2529,11 +2626,16 @@ join_gather:;
             goto join_cleanup;
         }
         ray_t* new_col;
+        ray_t* side = NULL;
         /* Slice COW copies only its header, leaving the parent shared.
          * Preserve the old independent gather for this representation. */
-        if (left_identity && !(col->attrs & RAY_ATTR_SLICE)) {
+        if (left_identity && !ray_is_view(col)) {
             ray_retain(col);
             new_col = col;
+        } else if (join_type != 2 && pair_count > 0 &&
+                   (side = join_side_col(col, l_idx, pair_count, &l_pos)) != NULL) {
+            new_col = side;                          /* a FULL join writes right-only keys into the left side */
+            if (!RAY_IS_ERR(side)) l_done[l_out_count] = 1;
         } else {
             new_col = col->type == RAY_LIST
                 ? join_gather_list_col(col, l_idx, pair_count)
@@ -2546,7 +2648,8 @@ join_gather:;
             result = err;
             goto join_cleanup;
         }
-        if (col->type == RAY_LIST) l_has_list = true;
+        if (l_done[l_out_count]) { /* whole already */ }
+        else if (col->type == RAY_LIST) l_has_list = true;
         else if (new_col != col) new_col->len = pair_count;
         l_out_cols[l_out_count] = new_col;
         l_src_cols[l_out_count] = col;
@@ -2575,7 +2678,10 @@ join_gather:;
             }
         }
         if (is_key) continue;
-        ray_t* new_col = col->type == RAY_LIST
+        ray_t* new_col = pair_count > 0 ? join_side_col(col, r_idx, pair_count, &r_pos) : NULL;
+        if (new_col && !RAY_IS_ERR(new_col)) r_done[r_out_count] = 1;
+        else if (!new_col)
+            new_col = col->type == RAY_LIST
             ? join_gather_list_col(col, r_idx, pair_count)
             : col_vec_new(col, pair_count);
         if (!new_col || RAY_IS_ERR(new_col)) {
@@ -2586,7 +2692,8 @@ join_gather:;
             result = err;
             goto join_cleanup;
         }
-        if (col->type == RAY_LIST) r_has_list = true;
+        if (r_done[r_out_count]) { /* whole already */ }
+        else if (col->type == RAY_LIST) r_has_list = true;
         else new_col->len = pair_count;
         r_out_cols[r_out_count] = new_col;
         r_src_cols[r_out_count] = col;
@@ -2599,12 +2706,14 @@ join_gather:;
         bool l_nullable = (join_type == 2);  /* only FULL OUTER */
         if (!left_identity && !l_nullable && !l_has_list &&
             l_out_count > 1 && l_out_count <= MGATHER_MAX_COLS) {
-            multi_gather_ctx_t mgctx = { .idx = l_idx, .ncols = l_out_count };
+            multi_gather_ctx_t mgctx = { .idx = l_idx, .ncols = 0 };
             for (int64_t si = 0; si < l_out_count; si++) {
+                if (l_done[si]) continue;
                 ray_t* col = l_src_cols[si];
-                mgctx.srcs[si] = (char*)ray_data(col);
-                mgctx.dsts[si] = (char*)ray_data(l_out_cols[si]);
-                mgctx.esz[si] = col_esz(col);
+                mgctx.srcs[mgctx.ncols] = (char*)ray_data(col);
+                mgctx.dsts[mgctx.ncols] = (char*)ray_data(l_out_cols[si]);
+                mgctx.esz[mgctx.ncols] = col_esz(col);
+                mgctx.ncols++;
             }
             if (pool && pair_count > RAY_PARALLEL_THRESHOLD)
                 ray_pool_dispatch(pool, multi_gather_fn, &mgctx, pair_count);
@@ -2615,7 +2724,7 @@ join_gather:;
              * Retained identity outputs already have their source values. */
             for (int64_t si = 0; si < l_out_count; si++) {
                 ray_t* col = l_src_cols[si];
-                if (l_out_cols[si] != col && col->type != RAY_LIST) {
+                if (l_out_cols[si] != col && col->type != RAY_LIST && !l_done[si]) {
                     gather_ctx_t gctx = {
                         .idx = l_idx, .src_col = col, .dst_col = l_out_cols[si],
                         .esz = col_esz(col), .nullable = l_nullable,
@@ -2632,11 +2741,13 @@ join_gather:;
         bool r_nullable = (join_type >= 1);
         if (!r_nullable && !r_has_list &&
             r_out_count > 1 && r_out_count <= MGATHER_MAX_COLS) {
-            multi_gather_ctx_t mgctx = { .idx = r_idx, .ncols = r_out_count };
+            multi_gather_ctx_t mgctx = { .idx = r_idx, .ncols = 0 };
             for (int64_t i = 0; i < r_out_count; i++) {
-                mgctx.srcs[i] = (char*)ray_data(r_src_cols[i]);
-                mgctx.dsts[i] = (char*)ray_data(r_out_cols[i]);
-                mgctx.esz[i] = col_esz(r_out_cols[i]);
+                if (r_done[i]) continue;
+                mgctx.srcs[mgctx.ncols] = (char*)ray_data(r_src_cols[i]);
+                mgctx.dsts[mgctx.ncols] = (char*)ray_data(r_out_cols[i]);
+                mgctx.esz[mgctx.ncols] = col_esz(r_out_cols[i]);
+                mgctx.ncols++;
             }
             if (pool && pair_count > RAY_PARALLEL_THRESHOLD)
                 ray_pool_dispatch(pool, multi_gather_fn, &mgctx, pair_count);
@@ -2644,7 +2755,7 @@ join_gather:;
                 multi_gather_fn(&mgctx, 0, 0, pair_count);
         } else {
             for (int64_t i = 0; i < r_out_count; i++) {
-                if (r_src_cols[i]->type != RAY_LIST) {
+                if (r_src_cols[i]->type != RAY_LIST && !r_done[i]) {
                     gather_ctx_t gctx = {
                         .idx = r_idx, .src_col = r_src_cols[i], .dst_col = r_out_cols[i],
                         .esz = col_esz(r_src_cols[i]), .nullable = r_nullable,
@@ -2665,7 +2776,7 @@ join_gather:;
     {
         for (int64_t si = 0; si < l_out_count; si++) {
             ray_t* col = l_src_cols[si];
-            if (l_out_cols[si] == col) continue;  /* retained, metadata intact */
+            if (l_out_cols[si] == col || l_done[si]) continue;  /* retained / whole, metadata intact */
             col_propagate_str_pool(l_out_cols[si], col);
             /* a left row index is -1 only in a full join's right-only rows */
             if (col->type != RAY_LIST && (join_type == 2 || ray_vec_may_have_nulls(col)))
@@ -2703,6 +2814,7 @@ join_gather:;
         }
     }
     for (int64_t i = 0; i < r_out_count; i++) {
+        if (r_done[i]) continue;                      /* whole, metadata intact */
         col_propagate_str_pool(r_out_cols[i], r_src_cols[i]);
         /* a right row index is -1 only in a left or full join */
         if (r_src_cols[i]->type != RAY_LIST &&
@@ -2723,6 +2835,8 @@ join_gather:;
     }
 
 join_cleanup:
+    if (l_pos) ray_release(l_pos);
+    if (r_pos) ray_release(r_pos);
     if (out_cols_hdr) scratch_free(out_cols_hdr);
     if (ht_next_hdr) scratch_free(ht_next_hdr);
     if (ht_heads_hdr) scratch_free(ht_heads_hdr);
@@ -3418,7 +3532,7 @@ ray_t* ray_join_mask(ray_t* left_table, ray_t* right_table,
  * absent-key rewind into O(L·R) hash probes. */
 static inline int64_t asof_eq_lread(ray_t* lc, const int64_t* xlut, int64_t xn,
                                     int64_t row) {
-    int64_t v = read_col_i64(ray_data(lc), row, lc->type, lc->attrs);
+    int64_t v = read_col_i64(ray_data(lc), row, lc->type, ray_sym_w(lc));
     if (xlut) v = (v >= 0 && v < xn) ? xlut[v] : -1;
     return v;
 }
@@ -3428,14 +3542,131 @@ static inline int64_t asof_eq_lread(ray_t* lc, const int64_t* xlut, int64_t xn,
  * ids never leak into the right id space. */
 static const int64_t g_asof_empty_xlut[1] = { -1 };
 
-static bool asof_time_sorted_within_parts(const ray_t* keycol, const int64_t* tvals) {
-    ray_index_t* ix = ray_index_payload(((ray_t*)keycol)->index);
+/* A side's time key as int64: the column's payload, a widened scratch, or
+ * an 8-byte Delta read in place (vec/delta.h: a row is two loads, so a
+ * probe touches only the rows it searches, never a whole decode). */
+typedef struct {
+    const int64_t* p;
+    const ray_t* dl;                 /* the Delta (p NULL); its blocks hoisted: */
+    const ray_delta_blk_t* dir;
+    const uint8_t* lanes;
+    int64_t sk;                      /* a window's skip */
+} asof_tv_t;
+static const uint64_t g_asof_dl_mask[9] = {
+    0, 0xffull, 0xffffull, 0xffffffull, 0xffffffffull, 0xffffffffffull,
+    0xffffffffffffull, 0xffffffffffffffull, ~0ull };
+/* Row r of a Delta's blocks (r counted from its first block's row 0), a
+ * null as INT64_MIN: a one-value block (width 0) masks its lane load to
+ * nothing (the tail pad keeps the load inside the payload). */
+static inline int64_t asof_dl_get(const ray_delta_blk_t* dir, const uint8_t* lanes, int64_t r) {
+    const ray_delta_blk_t* b = &dir[r >> RAY_DELTA_SHIFT];
+    uint64_t m = b->meta, w = m & 15u, mk = g_asof_dl_mask[w], x;
+    memcpy(&x, lanes + ray_delta_boff(m) + (size_t)(r & (RAY_DELTA_BLOCK - 1)) * w, 8);
+    x &= mk;
+    if (RAY_UNLIKELY(m >> RAY_DELTA_STEP_SHIFT)) return RAY_UNLIKELY(x == mk && w) ? INT64_MIN : (int64_t)((uint64_t)b->base + x * (m >> RAY_DELTA_STEP_SHIFT));
+    return RAY_UNLIKELY(x == mk && w) ? INT64_MIN : (int64_t)((uint64_t)b->base + x);
+}
+static inline asof_tv_t asof_tv_delta(const ray_t* v) {
+    return (asof_tv_t){ NULL, v, ray_delta_dir(v), ray_delta_lanes(v), ray_delta_skip(v) };
+}
+static inline int64_t asof_tv(asof_tv_t t, int64_t i) {
+    return RAY_LIKELY(t.p != NULL) ? t.p[i] : asof_dl_get(t.dir, t.lanes, i + t.sk);
+}
+
+/* Whether rows [s0, s0 + n) of a Delta time key ascend (a null as the
+ * least value), from the block flags where a block lies wholly inside
+ * the range (its rows ascend; its first row >= the previous block's
+ * last), the edge blocks' rows read. */
+static bool asof_dl_rows_asc(asof_tv_t t, int64_t a, int64_t z) {   /* block coordinates */
+    int64_t prev = asof_dl_get(t.dir, t.lanes, a);
+    for (int64_t r = a + 1; r < z; r++) {
+        int64_t x = asof_dl_get(t.dir, t.lanes, r);
+        if (x < prev) return false;
+        prev = x;
+    }
+    return true;
+}
+static bool asof_dl_asc_range(asof_tv_t t, int64_t s0, int64_t n) {
+    if (n < 2) return true;
+    int64_t r0 = s0 + t.sk, e = r0 + n;
+    int64_t bs = r0 >> RAY_DELTA_SHIFT, be = (e - 1) >> RAY_DELTA_SHIFT;
+    if (bs == be) return asof_dl_rows_asc(t, r0, e);
+    if ((r0 & (RAY_DELTA_BLOCK - 1)) ? !asof_dl_rows_asc(t, r0, (bs + 1) << RAY_DELTA_SHIFT)
+                                     : !(t.dir[bs].meta & RAY_DELTA_BASC)) return false;
+    for (int64_t b = bs + 1; b < be; b++)
+        if ((t.dir[b].meta & (RAY_DELTA_BASC | RAY_DELTA_BLINK)) != (RAY_DELTA_BASC | RAY_DELTA_BLINK)) return false;
+    if (!(t.dir[be].meta & RAY_DELTA_BLINK)) return false;
+    return (e & (RAY_DELTA_BLOCK - 1)) ? asof_dl_rows_asc(t, be << RAY_DELTA_SHIFT, e)
+                                       : (t.dir[be].meta & RAY_DELTA_BASC) != 0;
+}
+
+/* A time column proven non-descending without nulls: the verified marker,
+ * or a Delta's exact order flag. */
+static inline bool asof_time_sorted(const ray_t* v) {
+    return ray_attr_is_sorted(v) ||
+           (v && ray_is_vec(v) && ray_is_delta(v) && ray_delta_asc(v) && !(v->attrs & RAY_ATTR_HAS_NULLS));
+}
+
+/* Row rr of a Delta time without nulls (its own blocks: dir, lanes),
+ * read without a branch, so a binary search over these rows stays
+ * branch-free like one over a plain column. */
+static inline int64_t asof_dl_row(const ray_delta_blk_t* dir, const uint8_t* lanes, int64_t rr) {
+    const ray_delta_blk_t* b = &dir[rr >> RAY_DELTA_SHIFT];
+    uint64_t m = b->meta, w = m & 15u, x;
+    memcpy(&x, lanes + ray_delta_boff(m) + (size_t)(rr & (RAY_DELTA_BLOCK - 1)) * w, 8);
+    x &= g_asof_dl_mask[w];
+    if (RAY_UNLIKELY(m >> RAY_DELTA_STEP_SHIFT)) x *= m >> RAY_DELTA_STEP_SHIFT;   /* a stepped block */
+    return (int64_t)((uint64_t)b->base + x);
+}
+
+/* The last row of [s0, s0 + n) whose time is <= t, as an offset from s0
+ * (-1 when none), for a Delta time without nulls whose rows ascend over
+ * that range (a contiguous index slice): the blocks that start inside
+ * the range are searched on their first rows (the base, for a block that
+ * ascends), then one block's lanes. */
+static int64_t asof_dl_contig(const ray_delta_blk_t* dir, const uint8_t* lanes,
+                              int64_t s0, int64_t n, int64_t t) {
+    int64_t e = s0 + n, bs = s0 >> RAY_DELTA_SHIFT, be = (e - 1) >> RAY_DELTA_SHIFT;
+    int64_t lo = bs + 1, hi = be + 1, B = bs;
+    while (lo < hi) {                                /* the last block in (bs, be] whose first row <= t */
+        int64_t mid = lo + (hi - lo) / 2;
+        uint64_t m = dir[mid].meta;
+        int64_t f = (m & RAY_DELTA_BASC) ? dir[mid].base : asof_dl_row(dir, lanes, mid << RAY_DELTA_SHIFT);
+        if (f <= t) { B = mid; lo = mid + 1; }
+        else hi = mid;
+    }
+    int64_t a = B << RAY_DELTA_SHIFT, z = (B + 1) << RAY_DELTA_SHIFT;
+    if (a < s0) a = s0;
+    if (z > e) z = e;
+    const ray_delta_blk_t* b = &dir[B];
+    uint64_t m = b->meta, w = m & 15u, mask = g_asof_dl_mask[w], bst = ray_delta_bstep(m);
+    const uint8_t* p = lanes + ray_delta_boff(m);
+    int64_t best = a - 1;                            /* rows [a, z) ascend: the last one <= t */
+    lo = a; hi = z;
+    while (lo < hi) {
+        int64_t mid = lo + (hi - lo) / 2;
+        uint64_t x;
+        memcpy(&x, p + (size_t)(mid & (RAY_DELTA_BLOCK - 1)) * w, 8);
+        uint64_t l = x & mask;
+        if (RAY_UNLIKELY(bst != 1)) l *= bst;       /* a stepped block (no multiply in the common one) */
+        if ((int64_t)((uint64_t)b->base + l) <= t) { best = mid; lo = mid + 1; }
+        else hi = mid;
+    }
+    return best >= s0 ? best - s0 : -1;
+}
+
+static bool asof_time_sorted_within_parts(const ray_t* keycol, asof_tv_t tvals) {
+    ray_index_t* ix = ray_index_payload(ray_vec_index(keycol));
     const int64_t* st = (const int64_t*)ray_data(ix->u.part.starts);
     const int64_t* ln = (const int64_t*)ray_data(ix->u.part.lens);
     for (int64_t p = 0; p < ix->u.part.n_parts; p++) {
         int64_t s = st[p], e = st[p] + ln[p];
+        if (!tvals.p) {                              /* a Delta time: block flags */
+            if (!asof_dl_asc_range(tvals, s, e - s)) return false;
+            continue;
+        }
         for (int64_t i = s + 1; i < e; i++)
-            if (tvals[i] < tvals[i - 1]) return false;
+            if (asof_tv(tvals, i) < asof_tv(tvals, i - 1)) return false;
     }
     return true;
 }
@@ -3487,7 +3718,7 @@ static int asof_part_group(ray_t* col, int64_t key, asof_idx_slice_t* out) {
     out->contig = 1;
     if (!col || RAY_IS_ERR(col) || ray_index_kind(col) != RAY_IDX_PART)
         return -1;
-    ray_index_t* ix = ray_index_payload(col->index);
+    ray_index_t* ix = ray_index_payload(ray_vec_index(col));
     if (!ix || ix->built_for_len != col->len ||
         !ix->u.part.keys || !ix->u.part.starts || !ix->u.part.lens)
         return -1;
@@ -3507,7 +3738,7 @@ static int asof_part_group(ray_t* col, int64_t key, asof_idx_slice_t* out) {
         if (key < 0) return 0;
         for (int64_t p = 0; p < n; p++) {
             int64_t kv = read_col_i64(kd, p, ix->u.part.keys->type,
-                                      ix->u.part.keys->attrs);
+                                      ray_sym_w(ix->u.part.keys));
             if (kv == key) {
                 out->start = st[p];
                 out->n = ln[p];
@@ -3521,13 +3752,13 @@ static int asof_part_group(ray_t* col, int64_t key, asof_idx_slice_t* out) {
     while (lo < hi) {
         int64_t m = lo + (hi - lo) / 2;
         int64_t kv = read_col_i64(kd, m, ix->u.part.keys->type,
-                                  ix->u.part.keys->attrs);
+                                  ray_sym_w(ix->u.part.keys));
         if (kv < key) lo = m + 1;
         else hi = m;
     }
     if (lo >= n) return 0;
     int64_t kv = read_col_i64(kd, lo, ix->u.part.keys->type,
-                              ix->u.part.keys->attrs);
+                              ray_sym_w(ix->u.part.keys));
     if (kv != key) return 0;
     out->start = st[lo];
     out->n = ln[lo];
@@ -3554,7 +3785,7 @@ static int asof_index_group(ray_t* col, int64_t key, asof_idx_slice_t* out, ray_
 static bool asof_index_ordered_by(ray_t* col, int64_t sym) {
     if (!col || RAY_IS_ERR(col) || sym < 0 || !ray_index_has(col))
         return false;
-    ray_index_t* ix = ray_index_payload(col->index);
+    ray_index_t* ix = ray_index_payload(ray_vec_index(col));
     if (!ix || ix->built_for_len != col->len)
         return false;
     if (ix->kind == RAY_IDX_HASH)
@@ -3565,12 +3796,16 @@ static bool asof_index_ordered_by(ray_t* col, int64_t sym) {
 }
 
 static bool asof_verify_idx_slices(const asof_idx_slice_t* sl, int32_t n_groups,
-                                   const int64_t* rt_time) {
+                                   asof_tv_t rt_time) {
     for (int32_t g = 0; g < n_groups; g++) {
+        if (!rt_time.p && sl[g].contig) {            /* a Delta time: block flags */
+            if (!asof_dl_asc_range(rt_time, sl[g].start, sl[g].n)) return false;
+            continue;
+        }
         for (int64_t p = 1; p < sl[g].n; p++) {
             int64_t cur = asof_slice_row(&sl[g], p);
             int64_t prv = asof_slice_row(&sl[g], p - 1);
-            if (rt_time[cur] < rt_time[prv]) return false;
+            if (asof_tv(rt_time, cur) < asof_tv(rt_time, prv)) return false;
         }
     }
     return true;
@@ -3587,7 +3822,7 @@ static bool asof_verify_idx_slices(const asof_idx_slice_t* sl, int32_t n_groups,
 typedef struct { ray_idx_rows_t grows; int64_t lo, hi; } asof_vchunk_t;
 typedef struct {
     const asof_vchunk_t* chunks;
-    const int64_t* rt_time;
+    asof_tv_t rt_time;
     volatile int* ok;
 } asof_vctx_t;
 
@@ -3595,13 +3830,23 @@ static void asof_verify_fn(void* raw, uint32_t wid, int64_t cstart,
                            int64_t cend) {
     (void)wid;
     asof_vctx_t* c = (asof_vctx_t*)raw;
-    const int64_t* restrict t = c->rt_time;
+    const int64_t* restrict t = c->rt_time.p;
     for (int64_t ci = cstart; ci < cend; ci++) {
         if (!*c->ok) return;
         const asof_vchunk_t* ch = &c->chunks[ci];
         ray_idx_rows_t rows = ch->grows;
         int64_t lo = ch->lo, hi = ch->hi;
         if (lo < 1) lo = 1;
+        if (RAY_UNLIKELY(!t)) {                      /* a Delta time: its rows in place */
+            if (hi > lo && ray_idx_rows_at(rows, hi - 1) - ray_idx_rows_at(rows, lo - 1) == hi - lo) {
+                if (!asof_dl_asc_range(c->rt_time, ray_idx_rows_at(rows, lo - 1), hi - lo + 1)) { *c->ok = 0; return; }
+                continue;
+            }
+            for (int64_t i = lo; i < hi; i++)
+                if (asof_tv(c->rt_time, ray_idx_rows_at(rows, i)) <
+                    asof_tv(c->rt_time, ray_idx_rows_at(rows, i - 1))) { *c->ok = 0; return; }
+            continue;
+        }
         bool contig = (hi > lo) &&
                       (ray_idx_rows_at(rows, hi - 1) -
                        ray_idx_rows_at(rows, lo - 1) == hi - lo);
@@ -3632,7 +3877,7 @@ static void asof_verify_fn(void* raw, uint32_t wid, int64_t cstart,
 
 #define ASOF_VERIFY_CHUNK 65536
 static bool asof_verify_slices(const asof_idx_slice_t* gsl, int32_t n_groups,
-                               const int64_t* rt_time, int64_t total_rows) {
+                               asof_tv_t rt_time, int64_t total_rows) {
     int64_t n_chunks = 0;
     for (int32_t g = 0; g < n_groups; g++)
         n_chunks += (gsl[g].n + ASOF_VERIFY_CHUNK - 1)
@@ -3677,8 +3922,8 @@ static bool asof_verify_slices(const asof_idx_slice_t* gsl, int32_t n_groups,
 typedef struct {
     const asof_idx_slice_t* slices;
     const int32_t* left_gid;
-    const int64_t* lt_time;
-    const int64_t* rt_time;
+    asof_tv_t lt_time;
+    asof_tv_t rt_time;
     int64_t* match_orig;
 } asof_idx_match_ctx_t;
 
@@ -3687,11 +3932,19 @@ static void asof_idx_match_fn(void* raw, uint32_t wid,
     (void)wid;
     asof_idx_match_ctx_t* c = (asof_idx_match_ctx_t*)raw;
     const int32_t* restrict lg = c->left_gid;
-    const int64_t* restrict lt = c->lt_time;
-    const int64_t* restrict rt = c->rt_time;
+    asof_tv_t lt = c->lt_time;
+    asof_tv_t rt = c->rt_time;
     int64_t* restrict mo = c->match_orig;
     const asof_idx_slice_t* slices = c->slices;
 
+    /* A Delta right time (no nulls, owning its blocks): its rows read in
+     * place, branch-free (asof_dl_row). */
+    const ray_t* rdl = rt.dl && !ray_delta_is_win(rt.dl) && !(rt.dl->attrs & RAY_ATTR_HAS_NULLS)
+                       ? rt.dl : NULL;
+    const ray_delta_blk_t* rdir = rdl ? ray_delta_dir(rdl) : NULL;
+    const uint8_t* rlanes = rdl ? ray_delta_lanes(rdl) : NULL;
+    bool rasc = rdl && ray_delta_asc(rdl);
+    int64_t rnb = rdl ? ray_delta_nblocks(rdl->len) : 0;
     for (int64_t li = start; li < end; li++) {
         int32_t g = lg[li];
         if (g < 0) {
@@ -3700,11 +3953,40 @@ static void asof_idx_match_fn(void* raw, uint32_t wid,
         }
         const asof_idx_slice_t* s = &slices[g];
         int64_t lo = 0, hi = s->n, best = -1;
-        int64_t t = lt[li];
+        int64_t t = asof_tv(lt, li);
+        if (rdir && s->contig) {
+            best = s->n > 0 ? asof_dl_contig(rdir, rlanes, s->start, s->n, t) : -1;
+            mo[li] = (best >= 0) ? s->start + best : -1;
+            continue;
+        }
+        if (rdir && rasc) {
+            /* ascending: a row lies between its block's base and the next
+             * block's, so only probes into the block holding the crossing
+             * read their lane; the others answer from the directory */
+            while (lo < hi) {
+                int64_t mid = lo + (hi - lo) / 2;
+                int64_t rr = asof_slice_row(s, mid), b = rr >> RAY_DELTA_SHIFT;
+                bool le = rdir[b].base <= t &&
+                          ((b + 1 < rnb && rdir[b + 1].base <= t) || asof_dl_row(rdir, rlanes, rr) <= t);
+                if (le) { best = mid; lo = mid + 1; }
+                else hi = mid;
+            }
+            mo[li] = (best >= 0) ? asof_slice_row(s, best) : -1;
+            continue;
+        }
+        if (rdir) {
+            while (lo < hi) {
+                int64_t mid = lo + (hi - lo) / 2;
+                if (asof_dl_row(rdir, rlanes, asof_slice_row(s, mid)) <= t) { best = mid; lo = mid + 1; }
+                else hi = mid;
+            }
+            mo[li] = (best >= 0) ? asof_slice_row(s, best) : -1;
+            continue;
+        }
         while (lo < hi) {
             int64_t mid = lo + (hi - lo) / 2;
             int64_t rr = asof_slice_row(s, mid);
-            if (rt[rr] <= t) { best = mid; lo = mid + 1; }
+            if (asof_tv(rt, rr) <= t) { best = mid; lo = mid + 1; }
             else             { hi = mid; }
         }
         mo[li] = (best >= 0) ? asof_slice_row(s, best) : -1;
@@ -3725,8 +4007,8 @@ static bool asof_hash_group_match(uint32_t n_eq,
                                   ray_t* const* lt_eq, ray_t* const* rt_eq,
                                   const int64_t* const* eq_xlut,
                                   const int64_t* eq_xn,
-                                  const int64_t* lt_time,
-                                  const int64_t* rt_time,
+                                  asof_tv_t lt_time,
+                                  asof_tv_t rt_time,
                                   const uint8_t* lt_null,
                                   const uint8_t* rt_null,
                                   int64_t left_n, int64_t right_n,
@@ -3836,10 +4118,14 @@ static bool asof_hash_group_match(uint32_t n_eq,
      * attr (xasc does not) — check directly, bailing at the first
      * violation, so the sequential scan is only paid when it's true and
      * the cursor merge it enables repays it many times over. */
-    if (ok && !rt_time_sorted && right_n > 1) {
+    if (ok && !rt_time_sorted && right_n > 1 && !rt_time.p) {
+        /* a Delta time: its exact order flag, or a window's block flags */
+        rt_time_sorted = ray_delta_is_win(rt_time.dl) ? asof_dl_asc_range(rt_time, 0, right_n)
+                                                      : ray_delta_asc(rt_time.dl);
+    } else if (ok && !rt_time_sorted && right_n > 1) {
         rt_time_sorted = true;
         for (int64_t i = 1; i < right_n; i++)
-            if (rt_time[i] < rt_time[i - 1]) { rt_time_sorted = false; break; }
+            if (asof_tv(rt_time, i) < asof_tv(rt_time, i - 1)) { rt_time_sorted = false; break; }
     }
 
     /* Index variant — single eq key carrying a fresh grouped index,
@@ -3997,11 +4283,13 @@ static bool asof_hash_group_match(uint32_t n_eq,
                 /* The cursor merge needs ascending time along the walk;
                  * globally sorted right time implies it, otherwise verify
                  * this slice (sequential reads on a parted layout). */
-                if (!rt_time_sorted && !idx_ordered)
+                if (!rt_time_sorted && !idx_ordered && !rt_time.p && fsl[f].contig)
+                    served = asof_dl_asc_range(rt_time, fsl[f].start, fsl[f].n);   /* block flags */
+                else if (!rt_time_sorted && !idx_ordered)
                     for (int64_t p = 1; p < fsl[f].n; p++) {
                         int64_t cur = asof_slice_row(&fsl[f], p);
                         int64_t prv = asof_slice_row(&fsl[f], p - 1);
-                        if (rt_time[cur] < rt_time[prv]) {
+                        if (asof_tv(rt_time, cur) < asof_tv(rt_time, prv)) {
                             served = false;
                             break;
                         }
@@ -4017,12 +4305,12 @@ static bool asof_hash_group_match(uint32_t n_eq,
                     int32_t gid = left_gid[li];
                     if (gid < 0) { match_orig[li] = -1; continue; }
                     const asof_idx_slice_t* s = &fsl[gid_fid[gid]];
-                    int64_t t = lt_time[li];
+                    int64_t t = asof_tv(lt_time, li);
                     int64_t lo = 0, hi = s->n, best = -1;
                     while (lo < hi) {
                         int64_t mid = lo + (hi - lo) / 2;
                         int64_t rr = asof_slice_row(s, mid);
-                        if (rt_time[rr] <= t) { best = mid; lo = mid + 1; }
+                        if (asof_tv(rt_time, rr) <= t) { best = mid; lo = mid + 1; }
                         else                  { hi = mid; }
                     }
                     int64_t found = -1;
@@ -4034,7 +4322,7 @@ static bool asof_hash_group_match(uint32_t n_eq,
                         for (uint32_t k = 1; k < n_eq; k++) {
                             int64_t rv = read_col_i64(ray_data(rt_eq[k]), i,
                                                       rt_eq[k]->type,
-                                                      rt_eq[k]->attrs);
+                                                      ray_sym_w(rt_eq[k]));
                             if (gk[k] != rv) { eq = 0; break; }
                         }
                         if (eq) { found = i; break; }
@@ -4079,7 +4367,7 @@ static bool asof_hash_group_match(uint32_t n_eq,
                 for (int64_t li = 0; li < left_n; li++) {
                     int32_t g = left_gid[li];
                     if (g < 0) continue;
-                    ls[cur[g]].t  = lt_time[li];
+                    ls[cur[g]].t  = asof_tv(lt_time, li);
                     ls[cur[g]].li = (int32_t)li;
                     cur[g]++;
                 }
@@ -4108,14 +4396,14 @@ static bool asof_hash_group_match(uint32_t n_eq,
                             for (uint32_t k = 1; k < n_eq; k++) {
                                 int64_t rv = read_col_i64(
                                     ray_data(rt_eq[k]), i,
-                                    rt_eq[k]->type, rt_eq[k]->attrs);
+                                    rt_eq[k]->type, ray_sym_w(rt_eq[k]));
                                 if (gk[k] != rv) { eq = 0; break; }
                             }
                             if (eq) break;
                             gid = fkg_next[gid];
                         }
                         if (gid < 0) continue;
-                        int64_t rt = rt_time[i];
+                        int64_t rt = asof_tv(rt_time, i);
                         while (cur[gid] < lcnt[gid + 1] &&
                                ls[cur[gid]].t < rt) {
                             match_orig[ls[cur[gid]].li] = prev[gid];
@@ -4188,7 +4476,7 @@ static bool asof_hash_group_match(uint32_t n_eq,
         if (n_eq == 0) {                                                       \
             _g = 0;                                                            \
         } else if (sym_lut) {                                                  \
-            int64_t _c0 = ray_read_sym(r0_base, (i), RAY_SYM, r0_attrs);       \
+            int64_t _c0 = ray_read_sym(r0_base, (i), RAY_SYM, r0_sym_w);       \
             _g = (_c0 >= 0 && _c0 < lut_d) ? sym_lut[_c0] : -1;                \
             while (_g >= 0) {                                                  \
                 const int64_t* _gk = gkeys + (int64_t)_g * n_eq;               \
@@ -4196,7 +4484,7 @@ static bool asof_hash_group_match(uint32_t n_eq,
                 for (uint32_t _k = 1; _k < n_eq; _k++) {                        \
                     int64_t _rv = read_col_i64(ray_data(rt_eq[_k]), (i),       \
                                                rt_eq[_k]->type,                \
-                                               rt_eq[_k]->attrs);              \
+                                               ray_sym_w(rt_eq[_k]));          \
                     if (_gk[_k] != _rv) { _eq = 0; break; }                    \
                 }                                                              \
                 if (_eq) break;                                                \
@@ -4209,7 +4497,7 @@ static bool asof_hash_group_match(uint32_t n_eq,
             uint64_t _h = 0;                                                   \
             for (uint32_t _k = 0; _k < n_eq; _k++) {                            \
                 rowkey[_k] = read_col_i64(ray_data(rt_eq[_k]), (i),            \
-                                       rt_eq[_k]->type, rt_eq[_k]->attrs);     \
+                                       rt_eq[_k]->type, ray_sym_w(rt_eq[_k]));     \
                 uint64_t _kh = ray_hash_i64(rowkey[_k]);                       \
                 _h = (_k == 0) ? _kh : ray_hash_combine(_h, _kh);              \
             }                                                                  \
@@ -4230,8 +4518,8 @@ static bool asof_hash_group_match(uint32_t n_eq,
 
     /* Hoisted first-key access for ASOF_RESOLVE_GID (loop-invariant). */
     const uint8_t* r0_base  = (n_eq > 0) ? (const uint8_t*)ray_data(rt_eq[0]) : NULL;
-    uint8_t        r0_attrs = (n_eq > 0) ? rt_eq[0]->attrs : 0;
-    (void)r0_base; (void)r0_attrs;
+    uint8_t        r0_sym_w = (n_eq > 0) ? ray_sym_w(rt_eq[0]) : 0;
+    (void)r0_base; (void)r0_sym_w;
 
     /* Cursor-merge variant — right time GLOBALLY sorted (verified attr):
      * sort the left rows of each group by time, then a single right pass
@@ -4268,7 +4556,7 @@ static bool asof_hash_group_match(uint32_t n_eq,
             for (int64_t li = 0; li < left_n; li++) {
                 int32_t g = left_gid[li];
                 if (g < 0) continue;
-                ls[cur[g]].t  = lt_time[li];
+                ls[cur[g]].t  = asof_tv(lt_time, li);
                 ls[cur[g]].li = (int32_t)li;
                 cur[g]++;
             }
@@ -4282,11 +4570,11 @@ static bool asof_hash_group_match(uint32_t n_eq,
             }
 
             for (int64_t i = 0; i < right_n; i++) {
-                if (rt_null[i]) continue;
+                if (rt_null && rt_null[i]) continue;
                 int32_t gid;
                 ASOF_RESOLVE_GID(i, gid);
                 if (gid < 0) continue;
-                int64_t rt = rt_time[i];
+                int64_t rt = asof_tv(rt_time, i);
                 while (cur[gid] < lcnt[gid + 1] && ls[cur[gid]].t < rt) {
                     match_orig[ls[cur[gid]].li] = prev[gid];
                     cur[gid]++;
@@ -4316,16 +4604,16 @@ static bool asof_hash_group_match(uint32_t n_eq,
     int64_t n_matched = 0;
     if (ok && n_eq == 0) {
         for (int64_t i = 0; i < right_n; i++) {
-            if (rt_null[i]) { row_gid[i] = -1; continue; }
+            if (rt_null && rt_null[i]) { row_gid[i] = -1; continue; }
             row_gid[i] = 0;
             cnt[0]++; n_matched++;
         }
     } else if (ok && sym_lut) {
         const uint8_t* base0  = (const uint8_t*)ray_data(rt_eq[0]);
-        uint8_t        attrs0 = rt_eq[0]->attrs;
+        uint8_t        sym_w0 = ray_sym_w(rt_eq[0]);
         for (int64_t i = 0; i < right_n; i++) {
-            if (rt_null[i]) { row_gid[i] = -1; continue; }
-            int64_t c0 = ray_read_sym(base0, i, RAY_SYM, attrs0);
+            if (rt_null && rt_null[i]) { row_gid[i] = -1; continue; }
+            int64_t c0 = ray_read_sym(base0, i, RAY_SYM, sym_w0);
             int32_t gid = (c0 >= 0 && c0 < lut_d) ? sym_lut[c0] : -1;
             /* Chain across groups sharing the first key; compare the rest. */
             while (gid >= 0) {
@@ -4333,7 +4621,7 @@ static bool asof_hash_group_match(uint32_t n_eq,
                 int eq = 1;
                 for (uint32_t k = 1; k < n_eq; k++) {
                     int64_t rv = read_col_i64(ray_data(rt_eq[k]), i,
-                                              rt_eq[k]->type, rt_eq[k]->attrs);
+                                              rt_eq[k]->type, ray_sym_w(rt_eq[k]));
                     if (gk[k] != rv) { eq = 0; break; }
                 }
                 if (eq) break;
@@ -4347,12 +4635,12 @@ static bool asof_hash_group_match(uint32_t n_eq,
          * over left rows has already finished by the time this right-row
          * pass runs, so reusing it here adds no aliasing. */
         for (int64_t i = 0; i < right_n; i++) {
-            if (rt_null[i]) { row_gid[i] = -1; continue; }
+            if (rt_null && rt_null[i]) { row_gid[i] = -1; continue; }
             int32_t gid = -1;
             uint64_t h = 0;
             for (uint32_t k = 0; k < n_eq; k++) {
                 rowkey[k] = read_col_i64(ray_data(rt_eq[k]), i,
-                                     rt_eq[k]->type, rt_eq[k]->attrs);
+                                     rt_eq[k]->type, ray_sym_w(rt_eq[k]));
                 uint64_t kh = ray_hash_i64(rowkey[k]);
                 h = (k == 0) ? kh : ray_hash_combine(h, kh);
             }
@@ -4397,7 +4685,7 @@ static bool asof_hash_group_match(uint32_t n_eq,
          * the binary search below is only valid then. */
         for (int32_t gid = 0; ok && gid < n_groups; gid++) {
             for (int32_t p = off[gid] + 1; p < off[gid + 1]; p++)
-                if (rt_time[rows[p]] < rt_time[rows[p - 1]]) { ok = false; break; }
+                if (asof_tv(rt_time, rows[p]) < asof_tv(rt_time, rows[p - 1])) { ok = false; break; }
         }
     }
 
@@ -4406,11 +4694,11 @@ static bool asof_hash_group_match(uint32_t n_eq,
         for (int64_t li = 0; li < left_n; li++) {
             int32_t gid = left_gid[li];
             if (gid < 0) { match_orig[li] = -1; continue; }
-            int64_t t = lt_time[li];
+            int64_t t = asof_tv(lt_time, li);
             int32_t lo = off[gid], hi = off[gid + 1], best = -1;
             while (lo < hi) {
                 int32_t mid = lo + (hi - lo) / 2;
-                if (rt_time[rows[mid]] <= t) { best = mid; lo = mid + 1; }
+                if (asof_tv(rt_time, rows[mid]) <= t) { best = mid; lo = mid + 1; }
                 else                         { hi = mid; }
             }
             match_orig[li] = (best >= 0) ? (int64_t)rows[best] : -1;
@@ -4442,6 +4730,53 @@ static ray_t* exec_window_join_flat(ray_graph_t* g, ray_op_t* op,
  * any parted side first.  The parted-asof STREAMING path (query.c) feeds this
  * kernel FLAT per-day tables via OP_WINDOW_JOIN, so the guard is inert there
  * and only fires for a bare parted table handed directly to (asof-join …). */
+/* tbl with its asof key columns (the equality keys and the time key) that
+ * are generated encodings (vec/fill.h) or Bits as plain copies made for
+ * this join (the key passes read them raw, whole); NULL when none is.  The
+ * other columns are shared, so the output keeps their encodings. */
+static ray_t* join_plain_keys(ray_graph_t* g, ray_op_t* op, ray_t* tbl, bool right) {
+    ray_op_ext_t* ext = find_ext(g, op->id);
+    if (!ext || !tbl || tbl->type != RAY_TABLE) return NULL;
+    uint32_t nk = ext->asof.n_eq_keys;
+    ray_t* out = NULL;
+    int64_t nc = ray_table_ncols(tbl);
+    for (uint32_t k = 0; k <= nk; k++) {
+        ray_op_ext_t* ke = find_ext(g, k < nk ? ext->asof.eq_keys[k] : ext->asof.time_key);
+        if (!ke || ke->base.opcode != OP_SCAN) continue;
+        ray_t* c = ray_table_slot(out ? out : tbl, ke->sym);   /* borrowed, never decodes */
+        if (!c || RAY_IS_ERR(c) || !ray_is_vec(c) || !(ray_is_fill(c) || ray_is_bits(c))) continue;
+        /* an 8-byte Delta time key: the asof reads its rows in place */
+        if (k == nk && ray_is_delta(c) && ray_elem_size(c->type) == 8) continue;
+        /* a large indexed Dict key: the indexed routes read the index's
+         * slices, not the rows, so it is left as it is */
+        if ((ray_is_vdict(c) || (right && ray_is_runs(c))) && ray_vec_index(c) && c->len >= RAY_PARALLEL_THRESHOLD) continue;
+        /* a Runs key: its rows as Dict codes over the run values (the
+         * Dict routes read them like a stored Dict key) */
+        ray_t* p = ray_is_runs(c) ? ray_runs_dict(c) : NULL;
+        if (p && RAY_IS_ERR(p)) { ray_error_free(p); p = NULL; }
+        if (!p) p = ray_is_bits(c) ? ray_bits_decode(c) : ray_fill_decode_par(c);
+        if (!p || RAY_IS_ERR(p)) { if (out) ray_release(out); return p ? p : ray_error("oom", NULL); }
+        /* the column's index (a Dict's / Runs' grouped / parted one is keyed
+         * on the cells this copy holds) rides along, so the indexed routes stay */
+        ray_t* cix = ray_vec_index(c);
+        if (cix && !RAY_IS_ERR(cix) && (ray_is_dict_any(c) || ray_is_runs(c))) {
+            ray_retain(cix);
+            if (!ray_vec_index_set(p, cix)) ray_release(cix);
+        }
+        ray_t* t = ray_table_new(nc);
+        for (int64_t j = 0; j < nc && t && !RAY_IS_ERR(t); j++) {
+            int64_t name = ray_table_col_name(out ? out : tbl, j);
+            ray_t* col = ray_table_slot_idx(out ? out : tbl, j);
+            t = ray_table_add_col(t, name, name == ke->sym ? p : col);
+        }
+        ray_release(p);
+        if (out) ray_release(out);
+        if (!t || RAY_IS_ERR(t)) return t ? t : ray_error("oom", NULL);
+        out = t;
+    }
+    return out;
+}
+
 ray_t* exec_window_join(ray_graph_t* g, ray_op_t* op,
                         ray_t* left_table, ray_t* right_table) {
     ray_t *lf = NULL, *rf = NULL;
@@ -4453,7 +4788,15 @@ ray_t* exec_window_join(ray_graph_t* g, ray_op_t* op,
         rf = join_flatten_parted(right_table);
         if (!rf || RAY_IS_ERR(rf)) { if (lf) ray_release(lf); return rf ? rf : ray_error("oom", NULL); }
     }
-    ray_t* r = exec_window_join_flat(g, op, lf ? lf : left_table, rf ? rf : right_table);
+    /* encoded key columns: plain copies for this join */
+    ray_t* lk = join_plain_keys(g, op, lf ? lf : left_table, false);   /* a left Runs key: its rows are read, as Dict codes */
+    ray_t* rk = lk && RAY_IS_ERR(lk) ? NULL : join_plain_keys(g, op, rf ? rf : right_table, true);
+    ray_t* r;
+    if (lk && RAY_IS_ERR(lk)) r = lk;
+    else if (rk && RAY_IS_ERR(rk)) r = rk;
+    else r = exec_window_join_flat(g, op, lk ? lk : lf ? lf : left_table, rk ? rk : rf ? rf : right_table);
+    if (lk && !RAY_IS_ERR(lk)) ray_release(lk);
+    if (rk && !RAY_IS_ERR(rk)) ray_release(rk);
     if (lf) ray_release(lf);
     if (rf) ray_release(rf);
     return r;
@@ -4531,22 +4874,26 @@ static ray_t* exec_window_join_flat(ray_graph_t* g, ray_op_t* op,
      * (TIME / DATE) widens into a scratch copy. */
     bool time_is_i64 = !(time_type == RAY_TIME || time_type == RAY_DATE);
     ray_t* lt_time_hdr = NULL, *rt_time_hdr = NULL;
-    int64_t* lt_time;
-    int64_t* rt_time;
+    asof_tv_t lt_time = { 0 }, rt_time = { 0 };
     if (time_is_i64) {
-        lt_time = (int64_t*)ray_data(lt_time_vec);
-        rt_time = (int64_t*)ray_data(rt_time_vec);
+        /* an 8-byte Delta key is read in place (join_plain_keys leaves it) */
+        if (ray_is_delta(lt_time_vec)) lt_time = asof_tv_delta(lt_time_vec);
+        else lt_time.p = (const int64_t*)ray_data(lt_time_vec);
+        if (ray_is_delta(rt_time_vec)) rt_time = asof_tv_delta(rt_time_vec);
+        else rt_time.p = (const int64_t*)ray_data(rt_time_vec);
     } else {
-        lt_time = (int64_t*)scratch_alloc(&lt_time_hdr, (size_t)left_n * sizeof(int64_t));
-        rt_time = (int64_t*)scratch_alloc(&rt_time_hdr, (size_t)right_n * sizeof(int64_t));
-        if ((!lt_time && left_n > 0) || (!rt_time && right_n > 0)) {
+        int64_t* lw = (int64_t*)scratch_alloc(&lt_time_hdr, (size_t)left_n * sizeof(int64_t));
+        int64_t* rw = (int64_t*)scratch_alloc(&rt_time_hdr, (size_t)right_n * sizeof(int64_t));
+        if ((!lw && left_n > 0) || (!rw && right_n > 0)) {
             if (lt_time_hdr) scratch_free(lt_time_hdr);
             if (rt_time_hdr) scratch_free(rt_time_hdr);
             scratch_free(eqbuf_hdr);
             return ray_error("oom", NULL);
         }
-        for (int64_t i = 0; i < left_n; i++) lt_time[i] = READ_TIME(lt_time_vec, i);
-        for (int64_t i = 0; i < right_n; i++) rt_time[i] = READ_TIME(rt_time_vec, i);
+        for (int64_t i = 0; i < left_n; i++) lw[i] = READ_TIME(lt_time_vec, i);
+        for (int64_t i = 0; i < right_n; i++) rw[i] = READ_TIME(rt_time_vec, i);
+        lt_time.p = lw;
+        rt_time.p = rw;
     }
     #undef READ_TIME
 
@@ -4636,10 +4983,17 @@ static ray_t* exec_window_join_flat(ray_graph_t* g, ray_op_t* op,
     uint8_t* lt_null = left_n > 0
         ? (uint8_t*)scratch_alloc(&lt_null_hdr, (size_t)left_n)
         : NULL;
-    uint8_t* rt_null = right_n > 0
+    /* The right side is the big one: its mask is made only when one of
+     * its keys may hold a null (NULL: no right row is null-keyed). */
+    bool rt_nullable = right_n > 0 && ray_vec_may_have_nulls(rt_time_vec);
+    for (uint32_t k = 0; k < n_eq && !rt_nullable && right_n > 0; k++)
+        rt_nullable = (rt_eq[k]->type == RAY_SYM || rt_eq[k]->type == RAY_STR)
+                    ? ray_vec_text_has_nulls(rt_eq[k])   /* text: the payload says (the mask's own scan) */
+                    : ray_vec_may_have_nulls(rt_eq[k]);
+    uint8_t* rt_null = rt_nullable
         ? (uint8_t*)scratch_alloc(&rt_null_hdr, (size_t)right_n)
         : NULL;
-    if ((!lt_null && left_n > 0) || (!rt_null && right_n > 0)) {
+    if ((!lt_null && left_n > 0) || (!rt_null && rt_nullable)) {
         if (lt_null_hdr) scratch_free(lt_null_hdr);
         if (rt_null_hdr) scratch_free(rt_null_hdr);
         if (lt_time_hdr) scratch_free(lt_time_hdr);
@@ -4649,20 +5003,12 @@ static ray_t* exec_window_join_flat(ray_graph_t* g, ray_op_t* op,
         return ray_error("oom", NULL);
     }
     if (left_n > 0) memset(lt_null, 0, (size_t)left_n);
-    if (right_n > 0) memset(rt_null, 0, (size_t)right_n);
-    if (ray_vec_may_have_nulls(lt_time_vec))
-        for (int64_t i = 0; i < left_n; i++)
-            if (ray_vec_is_null(lt_time_vec, i)) lt_null[i] = 1;
-    if (ray_vec_may_have_nulls(rt_time_vec))
-        for (int64_t i = 0; i < right_n; i++)
-            if (ray_vec_is_null(rt_time_vec, i)) rt_null[i] = 1;
+    if (rt_null) memset(rt_null, 0, (size_t)right_n);
+    if (left_n > 0)  ray_vec_null_mask_or(lt_time_vec, lt_null);
+    if (rt_null) ray_vec_null_mask_or(rt_time_vec, rt_null);
     for (uint32_t k = 0; k < n_eq; k++) {
-        if (ray_vec_may_have_nulls(lt_eq[k]))
-            for (int64_t i = 0; i < left_n; i++)
-                if (ray_vec_is_null(lt_eq[k], i)) lt_null[i] = 1;
-        if (ray_vec_may_have_nulls(rt_eq[k]))
-            for (int64_t i = 0; i < right_n; i++)
-                if (ray_vec_is_null(rt_eq[k], i)) rt_null[i] = 1;
+        if (left_n > 0)  ray_vec_null_mask_or(lt_eq[k], lt_null);
+        if (rt_null) ray_vec_null_mask_or(rt_eq[k], rt_null);
     }
 
     /* match_orig[li] = best right row for ORIGINAL left row li.  Allocated
@@ -4717,7 +5063,7 @@ static ray_t* exec_window_join_flat(ray_graph_t* g, ray_op_t* op,
     if (asof_hash_group_match(n_eq, lt_eq, rt_eq, eq_xlut, eq_xn,
                               lt_time, rt_time, lt_null, rt_null,
                               left_n, right_n,
-                              ray_attr_is_sorted(rt_time_vec), rt_no_nulls,
+                              asof_time_sorted(rt_time_vec), rt_no_nulls,
                               /* the key's order note names time_sym; it
                                * holds only for a table vouching for it */
                               ray_table_order_notes_hold(right_table) ? time_sym : -1,
@@ -4764,19 +5110,19 @@ static ray_t* exec_window_join_flat(ray_graph_t* g, ray_op_t* op,
         if (eq_xlut[k]) eq_xdomain = true;
 
     bool l_presorted = !eq_xdomain
-        && ((n_eq == 0 && ray_attr_is_sorted(lt_time_vec))
+        && ((n_eq == 0 && asof_time_sorted(lt_time_vec))
         || (n_eq == 1
             && !ray_vec_may_have_nulls(lt_time_vec)
             && ray_index_kind(lt_eq[0]) == RAY_IDX_PART
             /* reject a stale part index (parent length changed since build) */
-            && ray_index_payload(lt_eq[0]->index)->built_for_len == lt_eq[0]->len
+            && ray_index_payload(ray_vec_index(lt_eq[0]))->built_for_len == lt_eq[0]->len
             && asof_time_sorted_within_parts(lt_eq[0], lt_time)));
-    bool r_presorted = (n_eq == 0 && ray_attr_is_sorted(rt_time_vec))
+    bool r_presorted = (n_eq == 0 && asof_time_sorted(rt_time_vec))
         || (n_eq == 1
             && !ray_vec_may_have_nulls(rt_time_vec)
             && ray_index_kind(rt_eq[0]) == RAY_IDX_PART
             /* reject a stale part index (parent length changed since build) */
-            && ray_index_payload(rt_eq[0]->index)->built_for_len == rt_eq[0]->len
+            && ray_index_payload(ray_vec_index(rt_eq[0]))->built_for_len == rt_eq[0]->len
             && asof_time_sorted_within_parts(rt_eq[0], rt_time));
 
     /* Bottom-up mergesort on index arrays — O(N log N) */
@@ -4822,8 +5168,8 @@ static ray_t* exec_window_join_flat(ray_graph_t* g, ray_op_t* op,
                         else if (va > vb) cmp = 1;
                     }
                     if (cmp == 0) {
-                        if (lt_time[ai] < lt_time[bi]) cmp = -1;
-                        else if (lt_time[ai] > lt_time[bi]) cmp = 1;
+                        if (asof_tv(lt_time, ai) < asof_tv(lt_time, bi)) cmp = -1;
+                        else if (asof_tv(lt_time, ai) > asof_tv(lt_time, bi)) cmp = 1;
                     }
                     tmp[t++] = (cmp <= 0) ? li_idx[a++] : li_idx[b++];
                 }
@@ -4846,17 +5192,17 @@ static ray_t* exec_window_join_flat(ray_graph_t* g, ray_op_t* op,
                 while (a < mid && b < hi) {
                     int64_t ai = ri_idx[a], bi = ri_idx[b];
                     int cmp = 0;
-                    if (rt_null[ai] != rt_null[bi])
+                    if (rt_null && rt_null[ai] != rt_null[bi])
                         cmp = rt_null[ai] - rt_null[bi];
                     for (uint32_t k2 = 0; k2 < n_eq && cmp == 0; k2++) {
-                        int64_t va = read_col_i64(ray_data(rt_eq[k2]), ai, rt_eq[k2]->type, rt_eq[k2]->attrs);
-                        int64_t vb = read_col_i64(ray_data(rt_eq[k2]), bi, rt_eq[k2]->type, rt_eq[k2]->attrs);
+                        int64_t va = read_col_i64(ray_data(rt_eq[k2]), ai, rt_eq[k2]->type, ray_sym_w(rt_eq[k2]));
+                        int64_t vb = read_col_i64(ray_data(rt_eq[k2]), bi, rt_eq[k2]->type, ray_sym_w(rt_eq[k2]));
                         if (va < vb) cmp = -1;
                         else if (va > vb) cmp = 1;
                     }
                     if (cmp == 0) {
-                        if (rt_time[ai] < rt_time[bi]) cmp = -1;
-                        else if (rt_time[ai] > rt_time[bi]) cmp = 1;
+                        if (asof_tv(rt_time, ai) < asof_tv(rt_time, bi)) cmp = -1;
+                        else if (asof_tv(rt_time, ai) > asof_tv(rt_time, bi)) cmp = 1;
                     }
                     tmp[t++] = (cmp <= 0) ? ri_idx[a++] : ri_idx[b++];
                 }
@@ -4909,8 +5255,8 @@ static ray_t* exec_window_join_flat(ray_graph_t* g, ray_op_t* op,
         if (prev_non_null_li >= 0) {
             int changed = 0;
             for (uint32_t k = 0; k < n_eq; k++) {
-                int64_t cv = read_col_i64(ray_data(lt_eq[k]), li, lt_eq[k]->type, lt_eq[k]->attrs);
-                int64_t pv = read_col_i64(ray_data(lt_eq[k]), prev_non_null_li, lt_eq[k]->type, lt_eq[k]->attrs);
+                int64_t cv = read_col_i64(ray_data(lt_eq[k]), li, lt_eq[k]->type, ray_sym_w(lt_eq[k]));
+                int64_t pv = read_col_i64(ray_data(lt_eq[k]), prev_non_null_li, lt_eq[k]->type, ray_sym_w(lt_eq[k]));
                 if (cv != pv) { changed = 1; break; }
             }
             if (changed) {
@@ -4918,10 +5264,10 @@ static ray_t* exec_window_join_flat(ray_graph_t* g, ray_op_t* op,
                 /* Rewind rp to find start of new partition in right table */
                 while (rp > 0) {
                     int64_t ri_prev = ri_idx[rp - 1];
-                    if (rt_null[ri_prev]) break;
+                    if (rt_null && rt_null[ri_prev]) break;
                     int eq_match = 1;
                     for (uint32_t k = 0; k < n_eq; k++) {
-                        int64_t rv = read_col_i64(ray_data(rt_eq[k]), ri_prev, rt_eq[k]->type, rt_eq[k]->attrs);
+                        int64_t rv = read_col_i64(ray_data(rt_eq[k]), ri_prev, rt_eq[k]->type, ray_sym_w(rt_eq[k]));
                         int64_t lv = asof_eq_lread(lt_eq[k], eq_xlut[k], eq_xn[k], li);
                         if (rv < lv) { eq_match = 0; break; }
                     }
@@ -4934,17 +5280,17 @@ static ray_t* exec_window_join_flat(ray_graph_t* g, ray_op_t* op,
         /* Advance right pointer, accumulating best match */
         while (rp < right_n) {
             int64_t ri = ri_idx[rp];
-            if (rt_null[ri]) { rp++; continue; }  /* null keys never match */
+            if (rt_null && rt_null[ri]) { rp++; continue; }  /* null keys never match */
             int eq_cmp = 0;
             for (uint32_t k = 0; k < n_eq && eq_cmp == 0; k++) {
-                int64_t rv = read_col_i64(ray_data(rt_eq[k]), ri, rt_eq[k]->type, rt_eq[k]->attrs);
+                int64_t rv = read_col_i64(ray_data(rt_eq[k]), ri, rt_eq[k]->type, ray_sym_w(rt_eq[k]));
                 int64_t lv = asof_eq_lread(lt_eq[k], eq_xlut[k], eq_xn[k], li);
                 if (rv < lv) eq_cmp = -1;
                 else if (rv > lv) eq_cmp = 1;
             }
             if (eq_cmp > 0) break;  /* right partition past left */
             if (eq_cmp == 0) {
-                if (rt_time[ri] <= lt_time[li])
+                if (asof_tv(rt_time, ri) <= asof_tv(lt_time, li))
                     best_ri = ri;  /* valid candidate */
                 else
                     break;  /* right time past left time */
@@ -5023,6 +5369,7 @@ build_output:;
      * copy the null bitmap correctly (null bit in source → null bit in
      * output, plus explicit null for match_orig == -1 on the right side). */
     ray_t* lidx_hdr = NULL, *ridx_hdr = NULL;
+    ray_t* lpos = NULL, *rpos = NULL;   /* each side's shared positions (join_side_col) */
     int64_t* lidx = out_n > 0
         ? (int64_t*)scratch_alloc(&lidx_hdr, (size_t)out_n * sizeof(int64_t))
         : NULL;
@@ -5065,7 +5412,8 @@ build_output:;
             out = src_col;
             goto window_output_cleanup;
         }
-        ray_t* dst_col = join_gather_col_rows(src_col, lidx, out_n);
+        ray_t* dst_col = join_side_col(src_col, lidx, out_n, &lpos);   /* the column itself, a Gather, its encoding */
+        if (!dst_col) dst_col = join_gather_col_rows(src_col, lidx, out_n);
         if (!dst_col || RAY_IS_ERR(dst_col)) {
             ray_release(out);
             out = dst_col ? dst_col : ray_error("oom", NULL);
@@ -5090,7 +5438,8 @@ build_output:;
             out = src_col;
             goto window_output_cleanup;
         }
-        ray_t* dst_col = join_gather_col_rows(src_col, ridx, out_n);
+        ray_t* dst_col = join_side_col(src_col, ridx, out_n, &rpos);
+        if (!dst_col) dst_col = join_gather_col_rows(src_col, ridx, out_n);
         if (!dst_col || RAY_IS_ERR(dst_col)) {
             ray_release(out);
             out = dst_col ? dst_col : ray_error("oom", NULL);
@@ -5102,6 +5451,8 @@ build_output:;
     }
 
 window_output_cleanup:
+    if (lpos) ray_release(lpos);
+    if (rpos) ray_release(rpos);
     if (lidx_hdr) scratch_free(lidx_hdr);
     if (ridx_hdr) scratch_free(ridx_hdr);
     if (right_out_idx_hdr) scratch_free(right_out_idx_hdr);

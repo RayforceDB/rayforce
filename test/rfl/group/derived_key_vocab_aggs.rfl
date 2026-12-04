@@ -16,7 +16,8 @@
 (set F (.db.splayed.get "/tmp/rfl_dkv/"))
 (set key (fn [t] (select {from: t by: (let p (str-find ref "://") (let s (substr ref (+ p 4) -1) (let r (if (== (str-find s "www.") 0) (substr s 5 -1) s) (let sl (str-find r "/") (if (and (within p [4 5]) (== (substr ref 1 4) "http") (not (nil? sl))) (substr r 1 sl) ref))))) l: (avg (strlen ref)) c: (count ref) mn: (min ref) mx: (max ref) sl: (sum (strlen ref)) where: (!= ref "")})))
 (set oracle (fn [t] (select {from: t by: (let p (str-find ref "://") (let s (substr ref (+ p 4) -1) (let r (if (== (str-find s "www.") 0) (substr s 5 -1) s) (let sl (str-find r "/") (if (and (within p [4 5]) (== (substr ref 1 4) "http") (not (nil? sl))) (substr r 1 sl) ref))))) l: (avg (strlen ref)) c: (count ref) mn: (min ref) mx: (max ref) sl: (sum (strlen ref)) sv: (sum v) where: (!= ref "")})))
-(set same (fn [R O col] (all (== (at (select {from: R asc: c}) col) (at (select {from: O asc: c}) col)))))
+(set ord (fn [R col] (at (at R col) (iasc (as 'STR (at R (first (cols R))))))))
+(set same (fn [R O col] (all (== (ord R col) (ord O col)))))
 (set R (key F))
 (set O (oracle F))
 (count R) -- 80
@@ -27,9 +28,9 @@
 (same R O 'c) -- true
 (same R O 'l) -- true
 (same R O 'sl) -- true
-(all (== (as 'STR (at (select {from: R asc: c}) 'mn)) (as 'STR (at (select {from: O asc: c}) 'mn)))) -- true
-(all (== (as 'STR (at (select {from: R asc: c}) 'mx)) (as 'STR (at (select {from: O asc: c}) 'mx)))) -- true
-(all (== (as 'STR (at (select {from: R asc: c}) 'p)) (as 'STR (at (select {from: O asc: c}) 'p)))) -- true
+(all (== (as 'STR (ord R 'mn)) (as 'STR (ord O 'mn)))) -- true
+(all (== (as 'STR (ord R 'mx)) (as 'STR (ord O 'mx)))) -- true
+(all (== (as 'STR (ord R 'p)) (as 'STR (ord O 'p)))) -- true
 ;; the same table in memory (the column's ids are runtime ids, read from
 ;; the table's own atoms) takes the same route and agrees
 (set RM (key T))
@@ -63,7 +64,7 @@
 (set O2 (select {from: F by: (substr ref 1 4) c: (count ref) l: (avg (strlen ref)) mn: (min ref) sv: (sum v)}))
 (count R2) -- 12
 (same R2 O2 'c) -- true
-(all (== (nil? (at (select {from: R2 asc: c}) 'l)) (nil? (at (select {from: O2 asc: c}) 'l)))) -- true
+(all (== (nil? (ord R2 'l)) (nil? (ord O2 'l)))) -- true
 (sum (at R2 'c)) -- 200000
 ;; sort and take on an output alias
 (set R3 (select {from: F by: (substr ref 1 4) c: (count ref) where: (!= ref "") desc: c take: 3}))
@@ -73,12 +74,12 @@
 ;; an alias that spells the source column's name renames the key to `key`
 (cols (select {from: F by: (substr ref 1 4) ref: (count ref) where: (!= ref "")})) -- [key ref]
 ;; unsorted output: groups in the order their first value appears in the
-;; column's vocabulary, the same at every core count (the per-value counts
+;; column's vocabulary (a saved vocabulary is in string order), the same at every core count (the per-value counts
 ;; come out of a grouping whose order depends on the core count, and are
 ;; put back in vocabulary order first)
 (set RU (select {from: F by: (substr ref 1 4) c: (count ref)}))
-(as 'STR (at RU 'ref)) -- ["" "http" "ab5" "ab0" "ab9" "ab4" "ab3" "ab8" "ab2" "ab1" "ab6" "ab7"]
-(at RU 'c) -- [18203 164471 1733 1736 1733 1733 1734 1731 1731 1731 1732 1732]
+(as 'STR (at RU 'ref)) -- ["" "ab0" "ab1" "ab2" "ab3" "ab4" "ab5" "ab6" "ab7" "ab8" "ab9" "http"]
+(at RU 'c) -- [18203 1736 1731 1731 1734 1733 1733 1732 1732 1731 1733 164471]
 ;; ── the same column under a name no global holds ───────────────────────
 ;; (`ref` is a global above as well; the having match below reads an
 ;; aggregate over a global's name as one over a constant, not a column)
@@ -86,15 +87,18 @@
 (.db.splayed.set "/tmp/rfl_dkv_u/" (table [url v] (list (at T 'ref) (at T 'v))))
 (set FU (.db.splayed.get "/tmp/rfl_dkv_u/"))
 ;; the key "" comes first, wherever its first value lies (the place a key
-;; domain gives the empty string, and the row path's order)
+;; domain gives the empty string); then the keys in the order of their first
+;; values in the vocabulary, which a save writes in string order — the row
+;; path, which follows the rows, orders them by their first rows instead
 (set E (select {from: FU by: (substr url 40 3) c: (count url) where: (!= url "")}))
-(as 'STR (at E 'url)) -- ["" "/pa" "pag" "age" "e?i" "ge?"]
-(at E 'c) -- [121196 34795 21138 4268 200 200]
+(as 'STR (at E 'url)) -- ["" "pag" "age" "/pa" "ge?" "e?i"]
+(at E 'c) -- [121196 21138 4268 34795 200 200]
 (as 'STR (at (select {from: FU by: (substr url 40 3) c: (count url) sv: (sum v) where: (!= url "")}) 'url)) -- ["" "/pa" "pag" "age" "e?i" "ge?"]
-;; the first value with a key, "https://host29.example.org/p/1919", keys "19"
+;; the first value in the vocabulary with a key, "ab0", keys "" (too short);
+;; the next, "http://www.host0.example.org/path/0/page?id=0", keys "pa"
 (set E2 (select {from: FU by: (substr url 30 2) c: (count url) where: (!= url "")}))
-(take (as 'STR (at E2 'url)) 6) -- ["" "19" "83" "/p" "16" "14"]
-(take (at E2 'c) 6) -- [17660 4134 536 51927 3266 2998]
+(take (as 'STR (at E2 'url)) 6) -- ["" "pa" "/p" "05" "12" "26"]
+(take (at E2 'c) 6) -- [17660 8674 51927 333 3868 4001]
 ;; no where: the null value and the short values share the key "": the
 ;; group's min and max skip the null, its avg divides by the others' rows
 (set N3 (select {from: FU by: (substr url 40 3) c: (count url) mn: (min url) mx: (max url) l: (avg (strlen url))}))
@@ -115,8 +119,8 @@
 (count HV) -- 19
 (same HV HO 'c) -- true
 (same HV HO 'l) -- true
-(all (== (as 'STR (at HV 'mn)) (as 'STR (at HO 'mn)))) -- true
-(all (== (as 'STR (at HV 'p)) (as 'STR (at HO 'p)))) -- true
+(all (== (as 'STR (ord HV 'mn)) (as 'STR (ord HO 'mn)))) -- true
+(all (== (as 'STR (ord HV 'p)) (as 'STR (ord HO 'p)))) -- true
 ;; a grouping that sorts and takes picks among all its groups first: the
 ;; five longest have about 866 rows each, so none passes the where
 (set TK (fn [t] (select {from: t by: (let p (str-find url "://") (let s (substr url (+ p 4) -1) (let r (if (== (str-find s "www.") 0) (substr s 5 -1) s) (let sl (str-find r "/") (if (and (within p [4 5]) (== (substr url 1 4) "http") (not (nil? sl))) (substr r 1 sl) url))))) l: (avg (strlen url)) c: (count url) mn: (min url) where: (!= url "") desc: l take: 5})))
@@ -136,5 +140,5 @@
 (all (== (as 'STR (at (HQ FZ) 'mn)) (as 'STR (at HV 'mn)))) -- true
 (all (== (at (HQ FZ) 'l) (at HV 'l))) -- true
 (as 'STR (at (HQ2 FZ) 'mn)) -- ["ab0" "http://www.host10.example.org/path/1200/page?id=15600"]
-(take (as 'STR (at (select {from: FZ by: (substr url 30 2) c: (count url) where: (!= url "")}) 'url)) 6) -- ["" "19" "83" "/p" "16" "14"]
+(take (as 'STR (at (select {from: FZ by: (substr url 30 2) c: (count url) where: (!= url "")}) 'url)) 6) -- ["" "pa" "/p" "05" "12" "26"]
 (.sys.exec "rm -rf /tmp/rfl_dkv/ /tmp/rfl_dkv_u/ /tmp/rfl_dkv_z/") -- 0

@@ -90,7 +90,7 @@ Rayforce uses its own buddy allocator with slab cache. Never use `malloc`/`free`
 
 ### ray_alloc
 
-Allocates a `ray_t` block with at least `data_size` bytes of data space (beyond the 32-byte header). Uses the slab cache for common sizes, buddy allocator for larger blocks. The returned block has `rc = 1`. Returns `NULL` on OOM.
+Allocates a `ray_t` block with at least `data_size` bytes of data space (beyond the 64-byte header). Uses the slab cache for common sizes, buddy allocator for larger blocks. The returned block has `rc = 1`. Returns `NULL` on OOM.
 
 ```c
 ray_t* ray_alloc(size_t data_size);
@@ -169,6 +169,8 @@ ray_heap_set_anon_watermark(INT64_C(6) << 30);   /* as -m 6G */
 For a valid non-arena heap value, reuses a sole-owner header (`rc == 1`); otherwise copies its allocation and returns a header with `rc = 1`. A successful copy consumes one input reference; other owners retain the original. If allocation fails, the input reference remains owned by the caller. Arena headers retain their existing special lifetime policy.
 
 This is not a recursive deep copy. In particular, copying a slice header retains its backing parent rather than materializing independent writable data. Header uniqueness alone does not authorize mutation through a backing pointer.
+
+A Stored vector (a compressed column read in place, `ray_is_stored(v)`) or a Bits vector (`ray_is_bits(v)`) is never reused, whatever its `rc`: `ray_cow` returns a fresh plain vector holding its contents (a `RAY_SYM` one in its Codes width, a Bits one as one byte per row) and consumes the input reference; the original, its decode cache and its pinned decode are unchanged. On a failed decode it returns the error and the caller keeps the input reference.
 
 ```c
 ray_t* ray_cow(ray_t* v);
@@ -298,7 +300,7 @@ ray_t* ray_guid(const uint8_t* bytes);
 
 ## Vector API
 
-Vectors are the fundamental columnar container. Each vector has a typed element array following the 32-byte header. All vector operations process data in 1024-element morsels.
+Vectors are the fundamental columnar container. Each vector has a typed element array following the 64-byte header. All vector operations process data in 1024-element morsels.
 
 ### ray_vec_new
 
@@ -309,6 +311,18 @@ ray_t* ray_vec_new(int8_t type, int64_t capacity);
 
 /* Create a 64-bit integer vector with room for 1000 elements */
 ray_t* v = ray_vec_new(RAY_I64, 1000);
+```
+
+### ray_sym_vec_new / ray_sym_w / ray_sym_set_w
+
+`ray_sym_vec_new` creates an empty `RAY_SYM` vector whose cells are `RAY_SYM_W8`, `RAY_SYM_W16`, `RAY_SYM_W32` or `RAY_SYM_W64` (1, 2, 4 or 8-byte) indices; `ray_vec_new(RAY_SYM, n)` is the 64-bit form. The width is the vector's encoding (`enc` is `RAY_VENC_CODES8/16/32`, plain for 64-bit), not an attribute bit. `ray_sym_w(v)` returns the width code of any SYM vector (a view carries its parent's width in its own `enc`); `ray_sym_set_w(v, w)` sets it on a vector that is not a view.
+
+```c
+ray_t* ray_sym_vec_new(uint8_t sym_width, int64_t capacity);
+static inline uint8_t ray_sym_w(const ray_t* v);
+static inline void    ray_sym_set_w(ray_t* v, uint8_t w);
+
+ray_t* s = ray_sym_vec_new(RAY_SYM_W16, 1000);   /* ray_sym_w(s) == RAY_SYM_W16 */
 ```
 
 ### ray_vec_append
@@ -356,7 +370,7 @@ if (p) printf("%lld\n", *p);
 
 ### ray_vec_slice
 
-Creates a zero-copy slice referencing the original vector's data from `offset` to `offset + len`. The slice retains the parent (incrementing its `rc`); the caller may release its own parent reference while the slice exists. Mutations require COW. A direct `ray_cow` copies a slice header, not its backing payload; use the supported slice-aware `ray_vec_set`, `ray_vec_append`, `ray_vec_append_raw` or `ray_vec_insert_at` operations rather than treating that header copy as independent writable data.
+Creates a zero-copy slice (a view: `enc = RAY_VENC_VIEW`, `ray_is_view(s)` is true) referencing the original vector's data from `offset` to `offset + len`. A Bits vector is the exception: its slice is a fresh Bits vector holding the window's bits (one word shift per 64 rows), not a view. The slice retains the parent (incrementing its `rc`); the caller may release its own parent reference while the slice exists. Mutations require COW. A direct `ray_cow` copies a slice header, not its backing payload; use the supported slice-aware `ray_vec_set`, `ray_vec_append`, `ray_vec_append_raw` or `ray_vec_insert_at` operations rather than treating that header copy as independent writable data.
 
 ```c
 ray_t* ray_vec_slice(ray_t* vec, int64_t offset, int64_t len);
@@ -398,6 +412,32 @@ ray_err_t err = ray_vec_set_null_checked(vec, idx, true);
 ```
 
 The setters write the vector in place, without a copy: the caller holds its only reference. A slice is refused. `ray_vec_set_null_checked` answers `RAY_ERR_TYPE` for one, and `ray_vec_set_null` does nothing.
+
+### ray_data / ray_is_view / ray_is_stored / ray_is_bits
+
+`ray_data(v)` returns a pointer to a vector's elements. A plain or Codes vector's elements are its payload; the encodings at and above `RAY_VENC_NONRESIDENT` keep none there and resolve them out of line: a view (`ray_is_view`) points into its parent's payload, and a Stored vector (`ray_is_stored`: a compressed column read in place) decodes the whole column on first use and pins that decode in its sidecar, so the pointer stays valid while the vector lives and every later call returns it. A Bits vector (`ray_is_bits`: a `RAY_BOOL` vector one bit per row) decodes to one byte per row the same way, once, pinned in its sidecar, and so does a Range (`ray_is_range`: an integer sequence held as start and step) or a Const (`ray_is_const`: one value repeated), whose rows are generated (`RAY_VENC_GEN(v->enc)` covers both; their accessors are in `src/vec/gen.h`), and a Packed vector (`ray_is_packed`: an integer vector as 1, 2 or 4-byte lanes over a base, the all-ones lane null; `src/vec/packed.h`), whose rows are widened from the lanes. A Dict vector (`ray_is_vdict`: codes into a dictionary; `src/vec/vdict.h`), a Gather (`ray_is_gather`: the rows of a source vector at a positions vector, both referenced; `src/vec/gather.h`) and a Delta (`ray_is_delta`: a base per 128-row block and narrow lanes, or a window over another Delta's blocks; `src/vec/delta.h`) decode the same way. `RAY_VENC_FILL(v->enc)` (`ray_is_fill`) covers Range, Const, Packed, Dict, Gather and Delta, the encodings whose rows a reader can generate one range at a time (`src/vec/fill.h`: `ray_fill_rows`, `ray_fill_atom`, `ray_fill_gather`). `RAY_VENC_DECODES(v->enc)` is true for every decoding encoding. A zero-length decoding vector decodes nothing. The decode can fail (out of memory, an interrupt, unsupported floating-point controls): `ray_data` then returns `NULL` with the message in `ray_error_msg()`. Code that can report an error and wants to avoid a whole-column decode reads a Stored column through the table accessors (`ray_table_col`) or by range instead. See [Physical Encodings](../data-types/index.md#physical-encodings).
+
+```c
+#define ray_data(v)       /* void*: the elements */
+#define ray_is_view(v)    /* enc kind is RAY_VENC_VIEW */
+#define ray_is_stored(v)  /* enc kind is RAY_VENC_STORED */
+#define ray_is_bits(v)    /* enc is RAY_VENC_BITS */
+#define RAY_VENC_DECODES(e) /* Stored or Bits: ray_data is a pinned decode */
+```
+
+### ray_vec_index / ray_vec_index_set / ray_vec_side_drop
+
+`ray_vec_index(v)` returns the accelerator index attached to a vector or table (a `RAY_INDEX` object, borrowed), or `NULL` when there is none. It reads the header's `side` slot — the sidecar, a small reference-counted block shared between header copies — with one NULL test and one load, so it is cheap enough for hot paths. There is no attribute bit for "has an index": a NULL result is the answer.
+
+```c
+static inline ray_t* ray_vec_index(const ray_t* v);    /* rayforce.h */
+
+/* Internal (src/mem/heap.h) */
+bool ray_vec_index_set(ray_t* v, ray_t* idx);
+static inline void ray_vec_side_drop(ray_t* v);
+```
+
+`ray_vec_index_set` attaches `idx`, taking the caller's reference; `v` must be held once (COW it first) and must not be a view. When `v`'s sidecar is shared with another header copy, `v` gets a fresh sidecar and the other copy keeps the old one; otherwise the index is replaced in place. It returns `false` on allocation failure, leaving the reference with the caller. `ray_vec_side_drop` drops `v`'s sidecar reference — what every in-place mutation does, since the index describes the old contents. The `.idx.*` builtins and `ray_index_drop` (src/ops/idxop.h) are the usual way in; see [Memory: Sidecar](../architecture/memory.md#sidecar).
 
 ## String Vector API
 
@@ -521,7 +561,7 @@ tbl = ray_table_add_col(tbl, name, price_vec);
 
 ### ray_table_get_col
 
-Looks up a column by symbol ID. Returns the column vector, borrowed: not released by the caller, valid while the table lives and that column is not replaced. Returns `NULL` if not found, for a value that is not a table, and also for an encoded column that fails to decode (use `ray_table_col` to get that error).
+Looks up a column by symbol ID. Returns the column vector, borrowed: not released by the caller, valid while the table lives and that column is not replaced. A compressed column comes back as its plain decode (cached for the column, dropped at a statement boundary unless something retains it), never as the Stored vector the table holds. Returns `NULL` if not found, for a value that is not a table, and also for a compressed column that fails to decode (use `ray_table_col` to get that error).
 
 ```c
 ray_t* ray_table_get_col(ray_t* tbl, int64_t name_id);

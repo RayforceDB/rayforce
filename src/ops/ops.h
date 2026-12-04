@@ -34,10 +34,8 @@ extern "C" {
 /* ===== Internal Type Constants ===== */
 
 #define RAY_SEL       14   /* selection bitmap (lazy filter) */
-/* Encoded (generation-2) column held by a table slot: payload is one
- * pointer to a refcounted ray_enccol_t (src/store/enccol.h).  Never seen
- * outside the store layer, the table accessors and the aware paths. */
-#define RAY_ENCCOL    15
+/* 15 is unused: a compressed (generation-2) column is a vector of its
+ * logical type in the Stored encoding (RAY_VENC_STORED, include/rayforce.h). */
 
 /* Lazy DAG handle (atom-only; stored inline in aux region) */
 #define RAY_LAZY      104
@@ -661,6 +659,10 @@ static inline bool agg_is_truth_agg(uint16_t op) {
 #define OP_FLAG_XBAR         0x10  /* OP_MOD of an xbar: a zero or null divisor raises domain (#1355) */
 #define OP_FLAG_NARROW_AS    0x20  /* explicit as to I16/I32 can produce a null sentinel */
 #define OP_FLAG_WHERE_DEFER  0x40  /* a select's where: wired under its group for the first-N route (#1695) */
+#define OP_FLAG_VISIBLE      0x80  /* the node's value is handed to the user (a
+                                    * result, a projected column): a BOOL vector
+                                    * is emitted as Bits (vec/bits.h); interior
+                                    * nodes keep bytes for their DAG consumers */
 
 /* ray_xbar_fn's error for a zero or null bucket */
 #define RAY_XBAR_BUCKET_ERR "xbar: bucket size must be non-zero and non-null"
@@ -931,6 +933,11 @@ typedef struct {
                             * morsel) or into the source's bitmap for
                             * BOOL/U8 legacy path. */
     uint8_t  null_bits_buf[RAY_MORSEL_ELEMS / 8]; /* synthesis scratch */
+    /* A Bits source (RAY_VENC_BITS) is read one morsel at a time: the
+     * morsel's rows unpacked here as bytes (decode on entry), never the
+     * whole-vector decode; a Range / Const source (RAY_VENC_GEN, elements
+     * up to 8 bytes) has the morsel's rows generated here. */
+    _Alignas(8) uint8_t bits_buf[RAY_MORSEL_ELEMS * 8];
 } ray_morsel_t;
 
 /* ===== Selection Bitmap (RAY_SEL) ===== */
@@ -1276,8 +1283,10 @@ ray_t* ray_execute(ray_graph_t* g, ray_op_t* root);
 
 /* ===== Lazy DAG Handle (Internal) ===== */
 
-#define RAY_LAZY_GRAPH(p) (*(ray_graph_t**)((p)->aux))
-#define RAY_LAZY_OP(p)    (*(ray_op_t**)(((p)->aux) + 8))
+/* opA / opB of the lazy block, addressed through the header bytes (opB is a
+ * uint64_t in the header union, so a direct pointer cast would pun it). */
+#define RAY_LAZY_GRAPH(p) (*(ray_graph_t**)(void*)((char*)(p) + offsetof(ray_t, op_a)))
+#define RAY_LAZY_OP(p)    (*(ray_op_t**)(void*)((char*)(p) + offsetof(ray_t, op_b)))
 
 ray_op_t* ray_graph_input_vec(ray_graph_t* g, ray_t* vec);
 ray_t*    ray_lazy_wrap(ray_graph_t* g, ray_op_t* op);

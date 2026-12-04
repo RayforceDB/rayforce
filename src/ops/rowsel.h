@@ -161,6 +161,12 @@ void ray_rowsel_release(ray_t* block);
  * same logic single-threaded. */
 ray_t* ray_rowsel_from_pred(ray_t* pred);
 
+/* ray_rowsel_from_pred's arm for a Bits predicate (RAY_VENC_BITS,
+ * vec/bits.h): the flags and popcounts are the Bits segment summaries, so
+ * NONE / ALL segments take no per-row work and MIX ones emit their set bits
+ * from the words.  Same result contract as ray_rowsel_from_pred. */
+ray_t* ray_rowsel_from_bits(ray_t* pred);
+
 /* Flatten a rowsel into a dense int64 array of global row indices,
  * sorted ascending.  Length of the array is `meta->total_pass`.
  *

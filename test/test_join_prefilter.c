@@ -79,7 +79,7 @@ static ray_t* jp_sym_vec(uint8_t w, const int64_t* ids, int64_t n) {
     if (!v || RAY_IS_ERR(v)) return v;
     v->len = n;
     for (int64_t i = 0; i < n; i++)
-        ray_write_sym(ray_data(v), i, (uint64_t)ids[i], RAY_SYM, v->attrs);
+        ray_write_sym(ray_data(v), i, (uint64_t)ids[i], RAY_SYM, ray_sym_w(v));
     return v;
 }
 
@@ -151,8 +151,8 @@ static bool jp_cell_eq(ray_t* a, ray_t* b, int64_t i) {
     if (na || nb) return na == nb;
     if (a->type == RAY_SYM) return sym_cell_runtime_id(a, i) == sym_cell_runtime_id(b, i);
     if (a->type == RAY_F64) return ((double*)ray_data(a))[i] == ((double*)ray_data(b))[i];
-    return read_col_i64(ray_data(a), i, a->type, a->attrs) ==
-           read_col_i64(ray_data(b), i, b->type, b->attrs);
+    return read_col_i64(ray_data(a), i, a->type, ray_sym_w(a)) ==
+           read_col_i64(ray_data(b), i, b->type, ray_sym_w(b));
 }
 
 static test_result_t jp_tables_equal(ray_t* a, ray_t* b) {
@@ -389,7 +389,7 @@ static test_result_t test_jp_file_domain(void) {
     TEST_ASSERT(lv && lv->type == RAY_SYM, "splayed SYM key");
     TEST_ASSERT(ray_sym_vec_domain(lv) != ray_sym_runtime_domain(),
                 "splayed SYM key is in a file domain");
-    TEST_ASSERT_EQ_I(lv->attrs & RAY_SYM_W_MASK, RAY_SYM_W8);   /* the W8 reader */
+    TEST_ASSERT_EQ_I(ray_sym_w(lv), RAY_SYM_W8);   /* the W8 reader */
     ray_t* rv = ray_table_col(rf, ray_sym_intern("instrument", 10));
     TEST_ASSERT(rv && ray_sym_vec_domain(rv) == ray_sym_vec_domain(lv),
                 "both splayed tables share one domain");
@@ -402,8 +402,8 @@ static test_result_t test_jp_file_domain(void) {
     w64->len = nl;
     for (int64_t i = 0; i < nl; i++)
         ray_write_sym(ray_data(w64), i,
-                      (uint64_t)ray_read_sym(ray_data(lv), i, RAY_SYM, lv->attrs),
-                      RAY_SYM, w64->attrs);
+                      (uint64_t)ray_read_sym(ray_data(lv), i, RAY_SYM, ray_sym_w(lv)),
+                      RAY_SYM, ray_sym_w(w64));
     ray_sym_vec_adopt_domain(w64, lv);
     TEST_ASSERT(ray_sym_vec_domain(w64) == ray_sym_vec_domain(lv), "W64 keeps the file domain");
     ray_t* lw = jp_add(ray_table_new(1), "instrument", w64);
@@ -745,7 +745,7 @@ static test_result_t test_jp_sym_domains(void) {
     TEST_ASSERT_EQ_I(rows, 11);
     xk = ray_table_col(t, ray_sym_intern("k", 1));
     TEST_ASSERT(xk && ray_sym_vec_domain(xk) == d1, "full-join keys keep the left domain");
-    TEST_ASSERT_EQ_I(ray_read_sym(ray_data(xk), 10, RAY_SYM, xk->attrs), p1[5]);
+    TEST_ASSERT_EQ_I(ray_read_sym(ray_data(xk), 10, RAY_SYM, ray_sym_w(xk)), p1[5]);
     ray_release(t);
     TEST_ASSERT_EQ_I(ray_sym_count(), c0);
     /* full join, runtime left: the 8 right-only strings are interned, one
@@ -755,7 +755,7 @@ static test_result_t test_jp_sym_domains(void) {
     xk = ray_table_col(t, ray_sym_intern("k", 1));
     TEST_ASSERT(xk && ray_sym_vec_domain(xk) == ray_sym_runtime_domain(), "runtime keys stay runtime");
     for (int64_t r = 4; r < 12; r++) {
-        ray_t* s = ray_sym_str(ray_read_sym(ray_data(xk), r, RAY_SYM, xk->attrs));
+        ray_t* s = ray_sym_str(ray_read_sym(ray_data(xk), r, RAY_SYM, ray_sym_w(xk)));
         TEST_ASSERT(s && ray_str_len(s) >= 4 && memcmp(ray_str_ptr(s), "jsd", 3) == 0,
                     "right-only key resolves to its string");
         TEST_ASSERT(!(ray_str_len(s) == 4 && ray_str_ptr(s)[3] == '7'), "jsd7 matched, not right-only");

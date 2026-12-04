@@ -68,7 +68,7 @@ typedef struct {
 
 static aux_snap_t snap_take(const ray_t* v) {
     aux_snap_t s;
-    memcpy(s.bytes, v->aux, 16);
+    memcpy(s.bytes, v->b16, 16);
     s.attrs = v->attrs & RAY_ATTR_HAS_NULLS;
     return s;
 }
@@ -84,18 +84,18 @@ static test_result_t test_index_attach_drop_no_nulls(void) {
     int64_t xs[] = { 5, 1, 9, 3, 7 };
     ray_t* v = make_i64_vec(xs, 5);
     TEST_ASSERT_FALSE(RAY_IS_ERR(v));
-    TEST_ASSERT_FALSE(v->attrs & RAY_ATTR_HAS_INDEX);
+    TEST_ASSERT_FALSE(ray_vec_index(v) != NULL);
 
     aux_snap_t before = snap_take(v);
 
     ray_t* w = v;
     ray_t* r = ray_index_attach_zone(&w);
     TEST_ASSERT_FALSE(RAY_IS_ERR(r));
-    TEST_ASSERT_TRUE(w->attrs & RAY_ATTR_HAS_INDEX);
-    TEST_ASSERT_NOT_NULL(w->index);
-    TEST_ASSERT_TRUE(w->index->type == RAY_INDEX);
+    TEST_ASSERT_TRUE(ray_vec_index(w) != NULL);
+    TEST_ASSERT_NOT_NULL(ray_vec_index(w));
+    TEST_ASSERT_TRUE(ray_vec_index(w)->type == RAY_INDEX);
 
-    ray_index_t* ix = ray_index_payload(w->index);
+    ray_index_t* ix = ray_index_payload(ray_vec_index(w));
     TEST_ASSERT_EQ_I((int)ix->kind, RAY_IDX_ZONE);
     TEST_ASSERT_EQ_I(ix->u.zone.min_i, 1);
     TEST_ASSERT_EQ_I(ix->u.zone.max_i, 9);
@@ -104,7 +104,7 @@ static test_result_t test_index_attach_drop_no_nulls(void) {
     /* Drop and verify the aux union round-trips byte-for-byte. */
     ray_t* d = ray_index_drop(&w);
     TEST_ASSERT_FALSE(RAY_IS_ERR(d));
-    TEST_ASSERT_FALSE(w->attrs & RAY_ATTR_HAS_INDEX);
+    TEST_ASSERT_FALSE(ray_vec_index(w) != NULL);
 
     aux_snap_t after = snap_take(w);
     TEST_ASSERT_TRUE(snap_eq(&before, &after));
@@ -129,7 +129,7 @@ static test_result_t test_index_attach_drop_with_inline_nulls(void) {
     ray_t* r = ray_index_attach_zone(&w);
     TEST_ASSERT_FALSE(RAY_IS_ERR(r));
 
-    ray_index_t* ix = ray_index_payload(w->index);
+    ray_index_t* ix = ray_index_payload(ray_vec_index(w));
     TEST_ASSERT_EQ_I(ix->u.zone.min_i, 10);
     TEST_ASSERT_EQ_I(ix->u.zone.max_i, 50);
     TEST_ASSERT_EQ_I(ix->u.zone.n_nulls, 2);
@@ -169,9 +169,9 @@ static test_result_t test_index_attach_drop_large_sentinel_nulls(void) {
     ray_t* w = v;
     ray_t* r = ray_index_attach_zone(&w);
     TEST_ASSERT_FALSE(RAY_IS_ERR(r));
-    TEST_ASSERT_TRUE(w->attrs & RAY_ATTR_HAS_INDEX);
+    TEST_ASSERT_TRUE(ray_vec_index(w) != NULL);
 
-    /* is_null still returns true for the marked rows under HAS_INDEX. */
+    /* is_null still returns true for the marked rows with an index attached. */
     TEST_ASSERT_TRUE (ray_vec_is_null(w, 130));
     TEST_ASSERT_TRUE (ray_vec_is_null(w, 199));
     TEST_ASSERT_FALSE(ray_vec_is_null(w, 0));
@@ -195,13 +195,13 @@ static test_result_t test_index_replace_existing(void) {
     ray_t* w = v;
     ray_t* r1 = ray_index_attach_zone(&w);
     TEST_ASSERT_FALSE(RAY_IS_ERR(r1));
-    ray_t* idx1 = w->index;
+    ray_t* idx1 = ray_vec_index(w);
     (void)idx1;
 
     ray_t* r2 = ray_index_attach_zone(&w);
     TEST_ASSERT_FALSE(RAY_IS_ERR(r2));
     /* Should still have an index; the old one is gone. */
-    TEST_ASSERT_TRUE(w->attrs & RAY_ATTR_HAS_INDEX);
+    TEST_ASSERT_TRUE(ray_vec_index(w) != NULL);
 
     ray_release(w);
     ray_heap_destroy();
@@ -216,11 +216,11 @@ static test_result_t test_index_mutation_drops(void) {
     ray_t* w = v;
     ray_t* r = ray_index_attach_zone(&w);
     TEST_ASSERT_FALSE(RAY_IS_ERR(r));
-    TEST_ASSERT_TRUE(w->attrs & RAY_ATTR_HAS_INDEX);
+    TEST_ASSERT_TRUE(ray_vec_index(w) != NULL);
 
     /* set_null mutates -> must drop the index. */
     TEST_ASSERT_EQ_I(ray_vec_set_null_checked(w, 0, true), RAY_OK);
-    TEST_ASSERT_FALSE(w->attrs & RAY_ATTR_HAS_INDEX);
+    TEST_ASSERT_FALSE(ray_vec_index(w) != NULL);
 
     ray_release(w);
     ray_heap_destroy();
@@ -236,7 +236,7 @@ static test_result_t test_index_float_zone(void) {
     ray_t* r = ray_index_attach_zone(&w);
     TEST_ASSERT_FALSE(RAY_IS_ERR(r));
 
-    ray_index_t* ix = ray_index_payload(w->index);
+    ray_index_t* ix = ray_index_payload(ray_vec_index(w));
     TEST_ASSERT_EQ_I((int)ix->kind, RAY_IDX_ZONE);
     TEST_ASSERT_TRUE(ix->u.zone.min_f == -3.25);
     TEST_ASSERT_TRUE(ix->u.zone.max_f == 4.0);
@@ -257,7 +257,7 @@ static test_result_t test_index_unsupported_type(void) {
     ray_t* w = v;
     ray_t* r = ray_index_attach_zone(&w);
     TEST_ASSERT_TRUE(RAY_IS_ERR(r));
-    TEST_ASSERT_FALSE(w->attrs & RAY_ATTR_HAS_INDEX);
+    TEST_ASSERT_FALSE(ray_vec_index(w) != NULL);
 
     ray_release(w);
     if (RAY_IS_ERR(r)) ray_error_free(r);
@@ -276,9 +276,9 @@ static test_result_t test_index_hash_attach_drop(void) {
     ray_t* w = v;
     ray_t* r = ray_index_attach_hash(&w);
     TEST_ASSERT_FALSE(RAY_IS_ERR(r));
-    TEST_ASSERT_TRUE(w->attrs & RAY_ATTR_HAS_INDEX);
+    TEST_ASSERT_TRUE(ray_vec_index(w) != NULL);
 
-    ray_index_t* ix = ray_index_payload(w->index);
+    ray_index_t* ix = ray_index_payload(ray_vec_index(w));
     TEST_ASSERT_EQ_I((int)ix->kind, RAY_IDX_HASH);
     TEST_ASSERT_EQ_I(ix->u.hash.n_keys, 6);
     TEST_ASSERT_EQ_I(ix->u.hash.n_groups, 4);  /* {7,3,9,1} */
@@ -320,7 +320,7 @@ static test_result_t test_index_hash_with_nulls_preserved(void) {
     ray_t* r = ray_index_attach_hash(&w);
     TEST_ASSERT_FALSE(RAY_IS_ERR(r));
 
-    ray_index_t* ix = ray_index_payload(w->index);
+    ray_index_t* ix = ray_index_payload(ray_vec_index(w));
     TEST_ASSERT_EQ_I(ix->u.hash.n_keys, 3);  /* null row excluded */
 
     /* Null still readable through ray_vec_is_null. */
@@ -425,7 +425,7 @@ static test_result_t test_index_hash_large_parallel(void) {
     ray_t* w = v;
     ray_t* r = ray_index_attach_hash(&w);
     TEST_ASSERT_FALSE(RAY_IS_ERR(r));
-    ray_index_t* ix = ray_index_payload(w->index);
+    ray_index_t* ix = ray_index_payload(ray_vec_index(w));
     TEST_ASSERT_EQ_I((int)ix->kind, RAY_IDX_HASH);
     TEST_ASSERT_EQ_I(ix->u.hash.n_keys, ref_keys);
     TEST_ASSERT_EQ_I(ix->u.hash.n_groups, ref_groups);
@@ -482,7 +482,7 @@ static test_result_t test_index_sort_attach_drop(void) {
     ray_t* r = ray_index_attach_sort(&w);
     TEST_ASSERT_FALSE(RAY_IS_ERR(r));
 
-    ray_index_t* ix = ray_index_payload(w->index);
+    ray_index_t* ix = ray_index_payload(ray_vec_index(w));
     TEST_ASSERT_EQ_I((int)ix->kind, RAY_IDX_SORT);
     TEST_ASSERT_NOT_NULL(ix->u.sort.perm);
     TEST_ASSERT_EQ_I(ix->u.sort.perm->len, 5);
@@ -516,7 +516,7 @@ static test_result_t test_index_bloom_attach_drop(void) {
     ray_t* r = ray_index_attach_bloom(&w);
     TEST_ASSERT_FALSE(RAY_IS_ERR(r));
 
-    ray_index_t* ix = ray_index_payload(w->index);
+    ray_index_t* ix = ray_index_payload(ray_vec_index(w));
     TEST_ASSERT_EQ_I((int)ix->kind, RAY_IDX_BLOOM);
     TEST_ASSERT_EQ_I(ix->u.bloom.n_keys, 5);
     TEST_ASSERT_EQ_I((int)ix->u.bloom.k, 3);
@@ -551,7 +551,7 @@ static test_result_t test_index_drop_under_shared_cow(void) {
     /* Attach a zone index. */
     ray_t* x = a;
     TEST_ASSERT_FALSE(RAY_IS_ERR(ray_index_attach_zone(&x)));
-    TEST_ASSERT_TRUE(x->attrs & RAY_ATTR_HAS_INDEX);
+    TEST_ASSERT_TRUE(ray_vec_index(x) != NULL);
 
     /* Force a COW share: retain x and ray_alloc_copy via ray_cow.
      * After this, both a' and b point at the same RAY_INDEX block (rc=2). */
@@ -559,16 +559,17 @@ static test_result_t test_index_drop_under_shared_cow(void) {
     ray_retain(x);   /* simulate two outstanding references */
     ray_t* b = ray_cow(x);
     TEST_ASSERT_TRUE(b != x);
-    TEST_ASSERT_TRUE(b->attrs & RAY_ATTR_HAS_INDEX);
-    TEST_ASSERT_TRUE(b->index == x->index);
-    /* Index ray_t now has rc>=2 (held by both x and b). */
-    TEST_ASSERT_TRUE(ray_atomic_load(&x->index->rc) >= 2);
+    TEST_ASSERT_TRUE(ray_vec_index(b) != NULL);
+    TEST_ASSERT_TRUE(ray_vec_index(b) == ray_vec_index(x));
+    /* The sidecar now has rc>=2 (held by both x and b). */
+    TEST_ASSERT_TRUE(x->side == b->side);
+    TEST_ASSERT_TRUE(ray_atomic_load(&x->side->rc) >= 2);
 
     /* Drop the index from x.  This must not corrupt b's view. */
     ray_t* x2 = x;
     ray_index_drop(&x2);
-    TEST_ASSERT_FALSE(x2->attrs & RAY_ATTR_HAS_INDEX);
-    TEST_ASSERT_TRUE(b->attrs & RAY_ATTR_HAS_INDEX);
+    TEST_ASSERT_FALSE(ray_vec_index(x2) != NULL);
+    TEST_ASSERT_TRUE(ray_vec_index(b) != NULL);
 
     /* b must still report the original null state correctly. */
     TEST_ASSERT_FALSE(ray_vec_is_null(b, 0));
@@ -606,7 +607,7 @@ static test_result_t test_index_persistence_roundtrip(void) {
 
     ray_t* w = v;
     TEST_ASSERT_FALSE(RAY_IS_ERR(ray_index_attach_zone(&w)));
-    TEST_ASSERT_TRUE(w->attrs & RAY_ATTR_HAS_INDEX);
+    TEST_ASSERT_TRUE(ray_vec_index(w) != NULL);
 
     /* Save through col.c — must NOT write the index pointer to disk. */
     char path[] = "/tmp/idx_persist_test_XXXXXX";
@@ -622,8 +623,8 @@ static test_result_t test_index_persistence_roundtrip(void) {
     TEST_ASSERT_FALSE(RAY_IS_ERR(loaded));
     TEST_ASSERT_EQ_I(loaded->type, RAY_I64);
     TEST_ASSERT_EQ_I(loaded->len, n);
-    /* HAS_INDEX must NOT survive serialization. */
-    TEST_ASSERT_FALSE(loaded->attrs & RAY_ATTR_HAS_INDEX);
+    /* The index (sidecar) must NOT survive serialization. */
+    TEST_ASSERT_FALSE(ray_vec_index(loaded) != NULL);
     TEST_ASSERT_TRUE(loaded->attrs & RAY_ATTR_HAS_NULLS);
 
     /* Null bits must round-trip. */
@@ -672,7 +673,7 @@ static ray_t* hx_test_narrow(ray_t* v) {
     return w;
 }
 static test_result_t idx_narrow_check(ray_t* col, int64_t n, int64_t keys) {
-    TEST_ASSERT_TRUE(col->attrs & RAY_ATTR_HAS_INDEX);
+    TEST_ASSERT_TRUE(ray_vec_index(col) != NULL);
     TEST_ASSERT_EQ_I(ray_index_kind(col), RAY_IDX_HASH);
     for (int64_t k = 0; k < keys + 3; k++) {
         int64_t want = k < keys ? k : -1;
@@ -755,7 +756,7 @@ static test_result_t test_index_hash_narrow_roundtrip(void) {
     for (int64_t i = 0; i < n; i++) ((int64_t*)ray_data(v))[i] = i % keys;
     ray_t* w = v;
     TEST_ASSERT_FALSE(RAY_IS_ERR(ray_index_attach_hash(&w)));
-    ray_index_t* ix = ray_index_payload(w->index);
+    ray_index_t* ix = ray_index_payload(ray_vec_index(w));
     TEST_ASSERT_EQ_I(ix->u.hash.table->type, RAY_I32);
     TEST_ASSERT_EQ_I(ix->u.hash.offs->type, RAY_I32);
     TEST_ASSERT_EQ_I(ix->u.hash.rows->type, RAY_I32);
@@ -771,26 +772,26 @@ static test_result_t test_index_hash_narrow_roundtrip(void) {
     TEST_ASSERT_EQ_I(ray_col_save(w, path), RAY_OK);
     ray_t* m = ray_col_mmap(path);
     TEST_ASSERT_FALSE(RAY_IS_ERR(m));
-    TEST_ASSERT_EQ_I(m->index->order, 3);
-    TEST_ASSERT_TRUE(ray_index_payload(m->index)->markers & RAY_MARK_HASH_HIGH);
-    TEST_ASSERT_EQ_I(ray_index_payload(m->index)->u.hash.offs->type, RAY_I32);
-    TEST_ASSERT_EQ_I(ray_index_payload(m->index)->u.hash.rows->type, RAY_I32);
+    TEST_ASSERT_EQ_I(ray_vec_index(m)->order, 3);
+    TEST_ASSERT_TRUE(ray_index_payload(ray_vec_index(m))->markers & RAY_MARK_HASH_HIGH);
+    TEST_ASSERT_EQ_I(ray_index_payload(ray_vec_index(m))->u.hash.offs->type, RAY_I32);
+    TEST_ASSERT_EQ_I(ray_index_payload(ray_vec_index(m))->u.hash.rows->type, RAY_I32);
     r = idx_narrow_check(m, n, keys);
     ray_release(m);
     if (r.status != TEST_PASS) { unlink(path); return r; }
 
     /* the generation and the home rule must agree, either way round */
-    const int64_t mk_off = 32 + (int64_t)offsetof(ray_index_t, markers);
+    const int64_t mk_off = RAY_HDR_SIZE + (int64_t)offsetof(ray_index_t, markers);
     TEST_ASSERT_TRUE(idx_patch_byte(path, ix, mk_off, (uint8_t)(ix->markers & ~RAY_MARK_HASH_HIGH)));
     m = ray_col_mmap(path);
     TEST_ASSERT_FALSE(RAY_IS_ERR(m));
-    TEST_ASSERT_FALSE(m->attrs & RAY_ATTR_HAS_INDEX);
+    TEST_ASSERT_FALSE(ray_vec_index(m) != NULL);
     ray_release(m);
     TEST_ASSERT_TRUE(idx_patch_byte(path, ix, mk_off, ix->markers));
-    TEST_ASSERT_TRUE(idx_patch_byte(path, ix, (int64_t)offsetof(ray_t, order), 2));
+    TEST_ASSERT_TRUE(idx_patch_byte(path, ix, (int64_t)RAY_HDR_ORDER_BYTE, 2));
     m = ray_col_mmap(path);
     TEST_ASSERT_FALSE(RAY_IS_ERR(m));
-    TEST_ASSERT_FALSE(m->attrs & RAY_ATTR_HAS_INDEX);
+    TEST_ASSERT_FALSE(ray_vec_index(m) != NULL);
     ray_release(m);
 
     /* generation 2: a low-bit table with narrow arrays still maps */
@@ -798,8 +799,8 @@ static test_result_t test_index_hash_narrow_roundtrip(void) {
     TEST_ASSERT_EQ_I(ray_col_save(w, path), RAY_OK);
     m = ray_col_mmap(path);
     TEST_ASSERT_FALSE(RAY_IS_ERR(m));
-    TEST_ASSERT_EQ_I(m->index->order, 2);
-    TEST_ASSERT_FALSE(ray_index_payload(m->index)->markers & RAY_MARK_HASH_HIGH);
+    TEST_ASSERT_EQ_I(ray_vec_index(m)->order, 2);
+    TEST_ASSERT_FALSE(ray_index_payload(ray_vec_index(m))->markers & RAY_MARK_HASH_HIGH);
     r = idx_narrow_check(m, n, keys);
     ray_release(m);
     if (r.status != TEST_PASS) { unlink(path); return r; }
@@ -811,9 +812,9 @@ static test_result_t test_index_hash_narrow_roundtrip(void) {
     TEST_ASSERT_EQ_I(ray_col_save(w, path), RAY_OK);
     m = ray_col_mmap(path);
     TEST_ASSERT_FALSE(RAY_IS_ERR(m));
-    TEST_ASSERT_EQ_I(m->index->order, 1);
-    TEST_ASSERT_EQ_I(ray_index_payload(m->index)->u.hash.offs->type, RAY_I64);
-    TEST_ASSERT_EQ_I(ray_index_payload(m->index)->u.hash.rows->type, RAY_I64);
+    TEST_ASSERT_EQ_I(ray_vec_index(m)->order, 1);
+    TEST_ASSERT_EQ_I(ray_index_payload(ray_vec_index(m))->u.hash.offs->type, RAY_I64);
+    TEST_ASSERT_EQ_I(ray_index_payload(ray_vec_index(m))->u.hash.rows->type, RAY_I64);
     r = idx_narrow_check(m, n, keys);
     ray_release(m);
     if (r.status != TEST_PASS) { unlink(path); return r; }
@@ -821,11 +822,11 @@ static test_result_t test_index_hash_narrow_roundtrip(void) {
     /* a generation-1 region holding a narrow array is not trusted */
     ix->u.hash.offs = hx_test_narrow(ix->u.hash.offs);
     TEST_ASSERT_EQ_I(ray_col_save(w, path), RAY_OK);   /* written as generation 2 */
-    TEST_ASSERT_TRUE(idx_patch_byte(path, ix, (int64_t)offsetof(ray_t, order), 1));
+    TEST_ASSERT_TRUE(idx_patch_byte(path, ix, (int64_t)RAY_HDR_ORDER_BYTE, 1));
     m = ray_col_mmap(path);
     unlink(path);
     TEST_ASSERT_FALSE(RAY_IS_ERR(m));
-    TEST_ASSERT_FALSE(m->attrs & RAY_ATTR_HAS_INDEX);
+    TEST_ASSERT_FALSE(ray_vec_index(m) != NULL);
     TEST_ASSERT_EQ_I(((int64_t*)ray_data(m))[978], 1);   /* the data itself still reads */
     ray_release(m);
 
@@ -888,9 +889,9 @@ static test_result_t test_index_hash_part_invariant(void) {
         TEST_ASSERT_FALSE(RAY_IS_ERR(r));
         TEST_ASSERT_EQ_I(ray_index_kind(cols[c]), RAY_IDX_HASH);
     }
-    const ray_index_t* ix = ray_index_payload(cols[0]->index);
-    TEST_ASSERT_TRUE(idx_same(ix, ray_index_payload(cols[1]->index)));
-    TEST_ASSERT_TRUE(idx_same(ix, ray_index_payload(cols[2]->index)));
+    const ray_index_t* ix = ray_index_payload(ray_vec_index(cols[0]));
+    TEST_ASSERT_TRUE(idx_same(ix, ray_index_payload(ray_vec_index(cols[1]))));
+    TEST_ASSERT_TRUE(idx_same(ix, ray_index_payload(ray_vec_index(cols[2]))));
     test_result_t tr = idx_table_check(ix);
     if (tr.status != TEST_PASS) return tr;
 
@@ -944,7 +945,7 @@ static test_result_t test_index_hash_part_wraps(void) {
         for (int64_t i = 0; i < n; i++) ((int64_t*)ray_data(v))[i] = keys[(i * 7) % m];
         ray_t* w = v;
         TEST_ASSERT_FALSE(RAY_IS_ERR(ray_index_attach_hash(&w)));
-        const ray_index_t* ix = ray_index_payload(w->index);
+        const ray_index_t* ix = ray_index_payload(ray_vec_index(w));
         test_result_t tr = idx_table_check(ix);
         if (tr.status != TEST_PASS) return tr;
         int sh = __builtin_clzll(ix->u.hash.mask);
@@ -985,12 +986,12 @@ static test_result_t test_index_hash_part_interrupted(void) {
     atomic_store(&pool->cancelled, 0);
     TEST_ASSERT_TRUE(RAY_IS_ERR(r));
     ray_error_free(r);
-    TEST_ASSERT_FALSE(w->attrs & RAY_ATTR_HAS_INDEX);
+    TEST_ASSERT_FALSE(ray_vec_index(w) != NULL);
     r = ray_index_attach_hash(&w);
     TEST_ASSERT_FALSE(RAY_IS_ERR(r));
     test_result_t tr = idx_narrow_check(w, n, 5000);
     if (tr.status != TEST_PASS) return tr;
-    tr = idx_table_check(ray_index_payload(w->index));
+    tr = idx_table_check(ray_index_payload(ray_vec_index(w)));
     if (tr.status != TEST_PASS) return tr;
     ray_release(w);
     ray_heap_destroy();
@@ -1025,7 +1026,7 @@ static test_result_t test_index_hash_part_interrupt_sweep(void) {
     int64_t t0 = idx_now_ns();
     TEST_ASSERT_FALSE(RAY_IS_ERR(ray_index_attach_hash(&ref)));
     int64_t took = idx_now_ns() - t0;
-    const ray_index_t* rix = ray_index_payload(ref->index);
+    const ray_index_t* rix = ray_index_payload(ray_vec_index(ref));
     int64_t cancelled = 0, bad = 0;
     for (int k = 0; k < 6; k++) {
         ray_t* v = idx_part_col_n(500000);
@@ -1039,11 +1040,11 @@ static test_result_t test_index_hash_part_interrupt_sweep(void) {
         if (RAY_IS_ERR(r)) {
             cancelled++;
             ray_error_free(r);
-            if (v->attrs & RAY_ATTR_HAS_INDEX) bad++;
+            if (ray_vec_index(v) != NULL) bad++;
             if (memcmp(ray_data(v), ray_data(ref), (size_t)v->len * 8) != 0) bad++;
             TEST_ASSERT_FALSE(RAY_IS_ERR(ray_index_attach_hash(&v)));
         }
-        if (!idx_same(rix, ray_index_payload(v->index))) bad++;
+        if (!idx_same(rix, ray_index_payload(ray_vec_index(v)))) bad++;
         ray_release(v);
     }
     ray_heap_set_anon_watermark(0);
@@ -1107,7 +1108,7 @@ static bool idx_region_same(ray_t* v, idx_region_ctx_t* ref) {
     ray_t* r = ray_index_attach_hash(&w);
     bool ok = e == RAY_OK && c.calls == 1 && !RAY_IS_ERR(r);
     if (!RAY_IS_ERR(r)) {
-        const ray_index_t* ix = ray_index_payload(w->index);
+        const ray_index_t* ix = ray_index_payload(ray_vec_index(w));
         int64_t size = ray_index_inline_size(ix);
         uint8_t* want = (uint8_t*)ray_calloc_raw((size_t)size);
         ray_index_inline_write(want, ix);
@@ -1207,8 +1208,8 @@ static test_result_t test_index_hash_region_capacity(void) {
     TEST_ASSERT_FALSE(RAY_IS_ERR(few)); TEST_ASSERT_FALSE(RAY_IS_ERR(many));
     TEST_ASSERT_FALSE(RAY_IS_ERR(ray_index_attach_hash(&few)));
     TEST_ASSERT_FALSE(RAY_IS_ERR(ray_index_attach_hash(&many)));
-    const ray_index_t* a = ray_index_payload(few->index);
-    const ray_index_t* b = ray_index_payload(many->index);
+    const ray_index_t* a = ray_index_payload(ray_vec_index(few));
+    const ray_index_t* b = ray_index_payload(ray_vec_index(many));
     TEST_ASSERT_EQ_I(a->u.hash.n_groups, 10);
     TEST_ASSERT_EQ_I(a->u.hash.gkeys->order, ray_order_for_size(1000 * 8));
     TEST_ASSERT_EQ_I(a->u.hash.offs->order, ray_order_for_size(1001 * 4));
@@ -1300,7 +1301,7 @@ static test_result_t test_index_hash_region_guards(void) {
     ray_t* z = v;
     ray_retain(z);
     TEST_ASSERT_FALSE(RAY_IS_ERR(ray_index_attach_zone(&z)));   /* z: a copy with a zone */
-    TEST_ASSERT_TRUE(z->attrs & RAY_ATTR_HAS_INDEX);
+    TEST_ASSERT_TRUE(ray_vec_index(z) != NULL);
     TEST_ASSERT_TRUE(idx_region_same(z, NULL));
     ray_release(z);
     ray_release(v);
@@ -1406,8 +1407,8 @@ static test_result_t test_index_mapped_drop_unmaps_tail(void) {
     ray_t* m = ray_col_mmap(path);
     TEST_ASSERT_FALSE(RAY_IS_ERR(m));
     TEST_ASSERT_EQ_U(m->mmod, 1);
-    TEST_ASSERT_TRUE(m->attrs & RAY_ATTR_HAS_INDEX);
-    TEST_ASSERT_EQ_I((int)ray_index_payload(m->index)->kind, RAY_IDX_CHUNK_ZONE);
+    TEST_ASSERT_TRUE(ray_vec_index(m) != NULL);
+    TEST_ASSERT_EQ_I((int)ray_index_payload(ray_vec_index(m))->kind, RAY_IDX_CHUNK_ZONE);
     char* last_page = (char*)m + mapped - (size_t)pg;
     TEST_ASSERT_EQ_I(msync(last_page, (size_t)pg, MS_ASYNC), 0);   /* mapped while loaded */
 
@@ -1416,7 +1417,7 @@ static test_result_t test_index_mapped_drop_unmaps_tail(void) {
     ray_t* r = ray_index_drop(&d);
     TEST_ASSERT_FALSE(RAY_IS_ERR(r));
     TEST_ASSERT_TRUE(d == m);
-    TEST_ASSERT_FALSE(d->attrs & RAY_ATTR_HAS_INDEX);
+    TEST_ASSERT_FALSE(ray_vec_index(d) != NULL);
     int64_t* data = (int64_t*)ray_data(d);
     TEST_ASSERT_EQ_I(data[n - 1], (n - 1) * 3);
 
@@ -1443,7 +1444,7 @@ static test_result_t test_index_aux_helper_slice(void) {
 
     ray_t* s = ray_vec_slice(v, 2, 4);
     TEST_ASSERT_FALSE(RAY_IS_ERR(s));
-    TEST_ASSERT_TRUE(s->attrs & RAY_ATTR_SLICE);
+    TEST_ASSERT_TRUE(ray_is_view(s));
     /* A slice inherits the parent's HAS_NULLS hint (#495): the gates
      * that read the bit would otherwise treat the window as null-free. */
     TEST_ASSERT_TRUE(s->attrs & RAY_ATTR_HAS_NULLS);
@@ -1468,13 +1469,13 @@ static test_result_t test_index_insert_at_drops_index(void) {
     ray_t* v = make_i64_vec(xs, 5);
     ray_t* w = v;
     TEST_ASSERT_FALSE(RAY_IS_ERR(ray_index_attach_zone(&w)));
-    TEST_ASSERT_TRUE(w->attrs & RAY_ATTR_HAS_INDEX);
+    TEST_ASSERT_TRUE(ray_vec_index(w) != NULL);
 
     /* In-place insert at idx 2 — must drop the index before mutating. */
     int64_t v99 = 99;
     w = ray_vec_insert_at(w, 2, &v99);
     TEST_ASSERT_FALSE(RAY_IS_ERR(w));
-    TEST_ASSERT_FALSE(w->attrs & RAY_ATTR_HAS_INDEX);
+    TEST_ASSERT_FALSE(ray_vec_index(w) != NULL);
     TEST_ASSERT_EQ_I(w->len, 6);
 
     /* The data must be intact after the index drop + insert. */
@@ -1492,7 +1493,7 @@ static test_result_t test_index_insert_at_drops_index(void) {
 static test_result_t test_index_null_readers_through_helper(void) {
     /* Verify the sentinel-based null reader invariant: ray_vec_is_null
      * returns the same answer before and after an index attach, even
-     * though w->aux[0..7] holds the index pointer after attach. */
+     * though w->b16[0..7] holds the index pointer after attach. */
     ray_heap_init();
     int64_t xs[] = { 100, 200, 300, 400, 500 };
     ray_t* v = make_i64_vec(xs, 5);
@@ -1553,7 +1554,7 @@ static test_result_t test_index_bool_zone_and_hash(void) {
     ray_t* w = v;
     ray_t* r = ray_index_attach_zone(&w);
     TEST_ASSERT_FALSE(RAY_IS_ERR(r));
-    ray_index_t* iz = ray_index_payload(w->index);
+    ray_index_t* iz = ray_index_payload(ray_vec_index(w));
     TEST_ASSERT_EQ_I((int)iz->kind, RAY_IDX_ZONE);
     TEST_ASSERT_EQ_I(iz->u.zone.min_i, 0);
     TEST_ASSERT_EQ_I(iz->u.zone.max_i, 1);
@@ -1563,7 +1564,7 @@ static test_result_t test_index_bool_zone_and_hash(void) {
     /* BOOL hash */
     r = ray_index_attach_hash(&w);
     TEST_ASSERT_FALSE(RAY_IS_ERR(r));
-    ray_index_t* ih = ray_index_payload(w->index);
+    ray_index_t* ih = ray_index_payload(ray_vec_index(w));
     TEST_ASSERT_EQ_I((int)ih->kind, RAY_IDX_HASH);
     TEST_ASSERT_EQ_I(ih->u.hash.n_keys, 5);
     ray_index_drop(&w);
@@ -1575,14 +1576,14 @@ static test_result_t test_index_bool_zone_and_hash(void) {
     ray_t* uw = uv;
     r = ray_index_attach_zone(&uw);
     TEST_ASSERT_FALSE(RAY_IS_ERR(r));
-    ray_index_t* iuz = ray_index_payload(uw->index);
+    ray_index_t* iuz = ray_index_payload(ray_vec_index(uw));
     TEST_ASSERT_EQ_I(iuz->u.zone.min_i, 10);
     TEST_ASSERT_EQ_I(iuz->u.zone.max_i, 200);
     ray_index_drop(&uw);
 
     r = ray_index_attach_hash(&uw);
     TEST_ASSERT_FALSE(RAY_IS_ERR(r));
-    ray_index_t* iuh = ray_index_payload(uw->index);
+    ray_index_t* iuh = ray_index_payload(ray_vec_index(uw));
     TEST_ASSERT_EQ_I(iuh->u.hash.n_keys, 4);
 
     ray_release(uw);
@@ -1604,7 +1605,7 @@ static test_result_t test_index_i16_zone_and_hash(void) {
     ray_t* w = v;
     ray_t* r = ray_index_attach_zone(&w);
     TEST_ASSERT_FALSE(RAY_IS_ERR(r));
-    ray_index_t* iz = ray_index_payload(w->index);
+    ray_index_t* iz = ray_index_payload(ray_vec_index(w));
     TEST_ASSERT_EQ_I(iz->u.zone.min_i, -32768);
     TEST_ASSERT_EQ_I(iz->u.zone.max_i, 32767);
     TEST_ASSERT_EQ_I(iz->u.zone.n_nulls, 0);
@@ -1612,7 +1613,7 @@ static test_result_t test_index_i16_zone_and_hash(void) {
 
     r = ray_index_attach_hash(&w);
     TEST_ASSERT_FALSE(RAY_IS_ERR(r));
-    ray_index_t* ih = ray_index_payload(w->index);
+    ray_index_t* ih = ray_index_payload(ray_vec_index(w));
     TEST_ASSERT_EQ_I(ih->u.hash.n_keys, 5);
 
     ray_release(w);
@@ -1632,7 +1633,7 @@ static test_result_t test_index_i32_hash(void) {
     ray_t* w = v;
     ray_t* r = ray_index_attach_hash(&w);
     TEST_ASSERT_FALSE(RAY_IS_ERR(r));
-    ray_index_t* ih = ray_index_payload(w->index);
+    ray_index_t* ih = ray_index_payload(ray_vec_index(w));
     TEST_ASSERT_EQ_I(ih->u.hash.n_keys, 5);
 
     ray_release(w);
@@ -1653,7 +1654,7 @@ static test_result_t test_index_f32_zone_and_hash(void) {
     ray_t* w = v;
     ray_t* r = ray_index_attach_zone(&w);
     TEST_ASSERT_FALSE(RAY_IS_ERR(r));
-    ray_index_t* iz = ray_index_payload(w->index);
+    ray_index_t* iz = ray_index_payload(ray_vec_index(w));
     TEST_ASSERT_EQ_I((int)iz->kind, RAY_IDX_ZONE);
     TEST_ASSERT_TRUE(iz->u.zone.min_f == -2.5);
     TEST_ASSERT_TRUE(iz->u.zone.max_f == 100.0);
@@ -1669,7 +1670,7 @@ static test_result_t test_index_f32_zone_and_hash(void) {
 
     r = ray_index_attach_hash(&w);
     TEST_ASSERT_FALSE(RAY_IS_ERR(r));
-    ray_index_t* ih = ray_index_payload(w->index);
+    ray_index_t* ih = ray_index_payload(ray_vec_index(w));
     TEST_ASSERT_EQ_I(ih->u.hash.n_keys, 4);
 
     ray_release(w);
@@ -1692,7 +1693,7 @@ static test_result_t test_index_time_timestamp_zone(void) {
     ray_t* tw = tv;
     ray_t* r = ray_index_attach_zone(&tw);
     TEST_ASSERT_FALSE(RAY_IS_ERR(r));
-    ray_index_t* itz = ray_index_payload(tw->index);
+    ray_index_t* itz = ray_index_payload(ray_vec_index(tw));
     TEST_ASSERT_EQ_I((int)itz->kind, RAY_IDX_ZONE);
     TEST_ASSERT_EQ_I(itz->u.zone.min_i, 0);
     TEST_ASSERT_EQ_I(itz->u.zone.max_i, 86399);
@@ -1707,7 +1708,7 @@ static test_result_t test_index_time_timestamp_zone(void) {
     ray_t* sw = sv;
     r = ray_index_attach_zone(&sw);
     TEST_ASSERT_FALSE(RAY_IS_ERR(r));
-    ray_index_t* isz = ray_index_payload(sw->index);
+    ray_index_t* isz = ray_index_payload(ray_vec_index(sw));
     TEST_ASSERT_EQ_I(isz->u.zone.min_i, 0LL);
     TEST_ASSERT_EQ_I(isz->u.zone.max_i, 1700000000000000000LL);
     ray_release(sw);
@@ -1728,7 +1729,7 @@ static test_result_t test_index_date_zone(void) {
     ray_t* w = v;
     ray_t* r = ray_index_attach_zone(&w);
     TEST_ASSERT_FALSE(RAY_IS_ERR(r));
-    ray_index_t* iz = ray_index_payload(w->index);
+    ray_index_t* iz = ray_index_payload(ray_vec_index(w));
     TEST_ASSERT_EQ_I((int)iz->kind, RAY_IDX_ZONE);
     TEST_ASSERT_EQ_I(iz->u.zone.min_i, -365);
     TEST_ASSERT_EQ_I(iz->u.zone.max_i, 36500);
@@ -1753,7 +1754,7 @@ static test_result_t test_index_zone_all_null(void) {
     ray_t* w = v;
     ray_t* r = ray_index_attach_zone(&w);
     TEST_ASSERT_FALSE(RAY_IS_ERR(r));
-    ray_index_t* iz = ray_index_payload(w->index);
+    ray_index_t* iz = ray_index_payload(ray_vec_index(w));
     /* All null: min and max collapse to 0. */
     TEST_ASSERT_EQ_I(iz->u.zone.min_i, 0);
     TEST_ASSERT_EQ_I(iz->u.zone.max_i, 0);
@@ -1776,7 +1777,7 @@ static test_result_t test_index_zone_float_all_null(void) {
     ray_t* w = v;
     ray_t* r = ray_index_attach_zone(&w);
     TEST_ASSERT_FALSE(RAY_IS_ERR(r));
-    ray_index_t* iz = ray_index_payload(w->index);
+    ray_index_t* iz = ray_index_payload(ray_vec_index(w));
     TEST_ASSERT_TRUE(iz->u.zone.min_f == 0.0);
     TEST_ASSERT_TRUE(iz->u.zone.max_f == 0.0);
     TEST_ASSERT_EQ_I(iz->u.zone.n_nulls, 2);
@@ -1796,7 +1797,7 @@ static test_result_t test_index_zone_float_nan(void) {
     ray_t* w = v;
     ray_t* r = ray_index_attach_zone(&w);
     TEST_ASSERT_FALSE(RAY_IS_ERR(r));
-    ray_index_t* iz = ray_index_payload(w->index);
+    ray_index_t* iz = ray_index_payload(ray_vec_index(w));
     /* NaN rows are skipped, so min=1.0, max=3.0, n_nulls=0 */
     TEST_ASSERT_TRUE(iz->u.zone.min_f == 1.0);
     TEST_ASSERT_TRUE(iz->u.zone.max_f == 3.0);
@@ -1817,7 +1818,7 @@ static test_result_t test_index_hash_f64_nan(void) {
     ray_t* w = v;
     ray_t* r = ray_index_attach_hash(&w);
     TEST_ASSERT_FALSE(RAY_IS_ERR(r));
-    ray_index_t* ih = ray_index_payload(w->index);
+    ray_index_t* ih = ray_index_payload(ray_vec_index(w));
     /* All 4 rows are non-null so all 4 get indexed (NaN gets a per-row bucket). */
     TEST_ASSERT_EQ_I(ih->u.hash.n_keys, 4);
 
@@ -1835,12 +1836,12 @@ static test_result_t test_index_attach_slice_error(void) {
 
     ray_t* s = ray_vec_slice(v, 1, 3);
     TEST_ASSERT_FALSE(RAY_IS_ERR(s));
-    TEST_ASSERT_TRUE(s->attrs & RAY_ATTR_SLICE);
+    TEST_ASSERT_TRUE(ray_is_view(s));
 
     ray_t* sw = s;
     ray_t* r = ray_index_attach_zone(&sw);
     TEST_ASSERT_TRUE(RAY_IS_ERR(r));
-    TEST_ASSERT_FALSE(sw->attrs & RAY_ATTR_HAS_INDEX);
+    TEST_ASSERT_FALSE(ray_vec_index(sw) != NULL);
 
     ray_release(sw);
     if (RAY_IS_ERR(r)) ray_error_free(r);
@@ -1869,10 +1870,10 @@ static test_result_t test_index_drop_null_guard(void) {
     /* Also test that dropping a no-index vec returns it unchanged (line 552). */
     int64_t xs[] = { 1, 2, 3 };
     ray_t* v = make_i64_vec(xs, 3);
-    TEST_ASSERT_FALSE(v->attrs & RAY_ATTR_HAS_INDEX);
+    TEST_ASSERT_FALSE(ray_vec_index(v) != NULL);
     r = ray_index_drop(&v);
     TEST_ASSERT_FALSE(RAY_IS_ERR(r));
-    TEST_ASSERT_FALSE(v->attrs & RAY_ATTR_HAS_INDEX);
+    TEST_ASSERT_FALSE(ray_vec_index(v) != NULL);
 
     ray_release(v);
     ray_heap_destroy();
@@ -1940,10 +1941,10 @@ static test_result_t test_index_attach_on_linked_vec(void) {
     ray_t* w = v;
     ray_t* r = ray_index_attach_zone(&w);
     TEST_ASSERT_FALSE(RAY_IS_ERR(r));
-    TEST_ASSERT_TRUE(w->attrs & RAY_ATTR_HAS_INDEX);
+    TEST_ASSERT_TRUE(ray_vec_index(w) != NULL);
     TEST_ASSERT_TRUE(w->attrs & RAY_ATTR_HAS_LINK);
 
-    ray_index_t* ix = ray_index_payload(w->index);
+    ray_index_t* ix = ray_index_payload(ray_vec_index(w));
     TEST_ASSERT_EQ_I((int)ix->kind, RAY_IDX_ZONE);
     /* min/max should reflect actual data. */
     TEST_ASSERT_EQ_I(ix->u.zone.min_i, 0);
@@ -1964,7 +1965,7 @@ static test_result_t test_index_retain_payload_direct(void) {
     ray_t* v = make_i64_vec(xs, 4);
     ray_t* w = v;
     TEST_ASSERT_FALSE(RAY_IS_ERR(ray_index_attach_hash(&w)));
-    ray_index_t* ix_hash = ray_index_payload(w->index);
+    ray_index_t* ix_hash = ray_index_payload(ray_vec_index(w));
 
     /* Directly call ray_index_retain_payload with a HASH kind index
      * (retains all four CSR children). */
@@ -1981,21 +1982,21 @@ static test_result_t test_index_retain_payload_direct(void) {
 
     /* Sort index. */
     TEST_ASSERT_FALSE(RAY_IS_ERR(ray_index_attach_sort(&w)));
-    ray_index_t* ix_sort = ray_index_payload(w->index);
+    ray_index_t* ix_sort = ray_index_payload(ray_vec_index(w));
     ray_index_retain_payload(ix_sort);
     ray_release(ix_sort->u.sort.perm);
     ray_index_drop(&w);
 
     /* Bloom index. */
     TEST_ASSERT_FALSE(RAY_IS_ERR(ray_index_attach_bloom(&w)));
-    ray_index_t* ix_bloom = ray_index_payload(w->index);
+    ray_index_t* ix_bloom = ray_index_payload(ray_vec_index(w));
     ray_index_retain_payload(ix_bloom);
     ray_release(ix_bloom->u.bloom.bits);
     ray_index_drop(&w);
 
     /* Zone index (ZONE case in retain_payload = fall-through to NONE). */
     TEST_ASSERT_FALSE(RAY_IS_ERR(ray_index_attach_zone(&w)));
-    ray_index_t* ix_zone = ray_index_payload(w->index);
+    ray_index_t* ix_zone = ray_index_payload(ray_vec_index(w));
     ray_index_retain_payload(ix_zone);  /* no-op for ZONE/NONE */
 
     ray_release(w);
@@ -2060,7 +2061,7 @@ static test_result_t test_index_retain_saved_noop(void) {
 
 /* ─── Shared-index drop preserves sentinel nulls across COW ─────────────── *
  *
- * When a vec with HAS_INDEX is shared (rc > 1) and then dropped, the
+ * When an indexed vec is shared (rc > 1) and then dropped, the
  * drop path takes the shared branch (ray_index_retain_saved + memcpy of
  * saved bytes).  This test verifies the round-trip on a >128-element
  * vec with sentinel-encoded nulls — both copies must still see the nulls
@@ -2080,20 +2081,20 @@ static test_result_t test_index_drop_shared_with_large_nulls(void) {
     ray_t* w = v;
     ray_t* r = ray_index_attach_zone(&w);
     TEST_ASSERT_FALSE(RAY_IS_ERR(r));
-    TEST_ASSERT_TRUE(w->attrs & RAY_ATTR_HAS_INDEX);
+    TEST_ASSERT_TRUE(ray_vec_index(w) != NULL);
 
     /* Share the index (rc >= 2) so ray_index_drop hits the shared branch. */
     ray_retain(w);
     ray_retain(w);
     ray_t* b = ray_cow(w);
     TEST_ASSERT_TRUE(b != w);
-    TEST_ASSERT_TRUE(b->index == w->index);
+    TEST_ASSERT_TRUE(ray_vec_index(b) == ray_vec_index(w));
 
     /* Drop from w — shared path. */
     ray_t* w2 = w;
     ray_index_drop(&w2);
-    TEST_ASSERT_FALSE(w2->attrs & RAY_ATTR_HAS_INDEX);
-    TEST_ASSERT_TRUE(b->attrs & RAY_ATTR_HAS_INDEX);
+    TEST_ASSERT_FALSE(ray_vec_index(w2) != NULL);
+    TEST_ASSERT_TRUE(ray_vec_index(b) != NULL);
 
     /* Both copies still see the null via the payload sentinel. */
     TEST_ASSERT_TRUE(ray_vec_is_null(w2, 140));
@@ -2112,7 +2113,7 @@ static test_result_t test_index_info_no_index(void) {
     int64_t xs[] = { 1, 2, 3 };
     ray_t* v = make_i64_vec(xs, 3);
     /* No index attached — should return RAY_NULL_OBJ. */
-    TEST_ASSERT_FALSE(v->attrs & RAY_ATTR_HAS_INDEX);
+    TEST_ASSERT_FALSE(ray_vec_index(v) != NULL);
     ray_t* info = ray_index_info(v);
     TEST_ASSERT_TRUE(info == RAY_NULL_OBJ);
 
@@ -2134,7 +2135,7 @@ static test_result_t test_index_bloom_with_nulls(void) {
     ray_t* r = ray_index_attach_bloom(&w);
     TEST_ASSERT_FALSE(RAY_IS_ERR(r));
 
-    ray_index_t* ix = ray_index_payload(w->index);
+    ray_index_t* ix = ray_index_payload(ray_vec_index(w));
     TEST_ASSERT_EQ_I(ix->u.bloom.n_keys, 3);  /* 5 - 2 nulls = 3 */
     TEST_ASSERT_NOT_NULL(ix->u.bloom.bits);
 
@@ -2175,7 +2176,7 @@ static test_result_t test_index_sort_all_same(void) {
     ray_t* r = ray_index_attach_sort(&w);
     TEST_ASSERT_FALSE(RAY_IS_ERR(r));
 
-    ray_index_t* ix = ray_index_payload(w->index);
+    ray_index_t* ix = ray_index_payload(ray_vec_index(w));
     TEST_ASSERT_EQ_I((int)ix->kind, RAY_IDX_SORT);
     TEST_ASSERT_EQ_I(ix->u.sort.perm->len, 5);
 
@@ -2218,7 +2219,7 @@ static test_result_t test_index_builtin_fns(void) {
     ray_retain(r2);
     ray_t* r3 = ray_idx_drop_fn(r2);
     TEST_ASSERT_FALSE(RAY_IS_ERR(r3));
-    TEST_ASSERT_FALSE(r3->attrs & RAY_ATTR_HAS_INDEX);
+    TEST_ASSERT_FALSE(ray_vec_index(r3) != NULL);
     ray_release(r3);
     ray_release(r2);
 
@@ -2253,7 +2254,7 @@ static test_result_t test_index_hash_f32_nan(void) {
     ray_t* w = v;
     ray_t* r = ray_index_attach_hash(&w);
     TEST_ASSERT_FALSE(RAY_IS_ERR(r));
-    ray_index_t* ih = ray_index_payload(w->index);
+    ray_index_t* ih = ray_index_payload(ray_vec_index(w));
     /* All 4 rows are non-null; NaN rows get per-row bucket via numeric_key_word. */
     TEST_ASSERT_EQ_I(ih->u.hash.n_keys, 4);
 
@@ -2273,7 +2274,7 @@ static test_result_t test_index_zone_f32_nan(void) {
     ray_t* w = v;
     ray_t* r = ray_index_attach_zone(&w);
     TEST_ASSERT_FALSE(RAY_IS_ERR(r));
-    ray_index_t* iz = ray_index_payload(w->index);
+    ray_index_t* iz = ray_index_payload(ray_vec_index(w));
     /* NaN rows are skipped: min=1.0, max=3.0 */
     TEST_ASSERT_TRUE(iz->u.zone.min_f == 1.0);
     TEST_ASSERT_TRUE(iz->u.zone.max_f == 3.0);
@@ -2297,7 +2298,7 @@ static test_result_t test_index_zone_f32_nulls(void) {
     ray_t* w = v;
     ray_t* r = ray_index_attach_zone(&w);
     TEST_ASSERT_FALSE(RAY_IS_ERR(r));
-    ray_index_t* iz = ray_index_payload(w->index);
+    ray_index_t* iz = ray_index_payload(ray_vec_index(w));
     TEST_ASSERT_TRUE(iz->u.zone.min_f == 10.0);
     TEST_ASSERT_TRUE(iz->u.zone.max_f == 30.0);
     TEST_ASSERT_EQ_I(iz->u.zone.n_nulls, 2);
@@ -2320,7 +2321,7 @@ static test_result_t test_index_zone_f32_all_null(void) {
     ray_t* w = v;
     ray_t* r = ray_index_attach_zone(&w);
     TEST_ASSERT_FALSE(RAY_IS_ERR(r));
-    ray_index_t* iz = ray_index_payload(w->index);
+    ray_index_t* iz = ray_index_payload(ray_vec_index(w));
     TEST_ASSERT_TRUE(iz->u.zone.min_f == 0.0);
     TEST_ASSERT_TRUE(iz->u.zone.max_f == 0.0);
     TEST_ASSERT_EQ_I(iz->u.zone.n_nulls, 2);
@@ -2340,7 +2341,7 @@ static test_result_t test_index_hash_f64_neg_zero(void) {
     ray_t* w = v;
     ray_t* r = ray_index_attach_hash(&w);
     TEST_ASSERT_FALSE(RAY_IS_ERR(r));
-    ray_index_t* ih = ray_index_payload(w->index);
+    ray_index_t* ih = ray_index_payload(ray_vec_index(w));
     TEST_ASSERT_EQ_I(ih->u.hash.n_keys, 4);
 
     ray_release(w);
@@ -2359,7 +2360,7 @@ static test_result_t test_index_hash_f32_neg_zero(void) {
     ray_t* w = v;
     ray_t* r = ray_index_attach_hash(&w);
     TEST_ASSERT_FALSE(RAY_IS_ERR(r));
-    ray_index_t* ih = ray_index_payload(w->index);
+    ray_index_t* ih = ray_index_payload(ray_vec_index(w));
     TEST_ASSERT_EQ_I(ih->u.hash.n_keys, 3);
 
     ray_release(w);
@@ -2383,21 +2384,21 @@ static test_result_t test_index_time_all_kinds(void) {
     ray_t* w = v;
     ray_t* r = ray_index_attach_hash(&w);
     TEST_ASSERT_FALSE(RAY_IS_ERR(r));
-    ray_index_t* ih = ray_index_payload(w->index);
+    ray_index_t* ih = ray_index_payload(ray_vec_index(w));
     TEST_ASSERT_EQ_I(ih->u.hash.n_keys, 5);
     ray_index_drop(&w);
 
     /* sort */
     r = ray_index_attach_sort(&w);
     TEST_ASSERT_FALSE(RAY_IS_ERR(r));
-    ray_index_t* is = ray_index_payload(w->index);
+    ray_index_t* is = ray_index_payload(ray_vec_index(w));
     TEST_ASSERT_EQ_I(is->u.sort.perm->len, 5);
     ray_index_drop(&w);
 
     /* bloom */
     r = ray_index_attach_bloom(&w);
     TEST_ASSERT_FALSE(RAY_IS_ERR(r));
-    ray_index_t* ib = ray_index_payload(w->index);
+    ray_index_t* ib = ray_index_payload(ray_vec_index(w));
     TEST_ASSERT_EQ_I(ib->u.bloom.n_keys, 5);
 
     ray_release(w);
@@ -2417,21 +2418,21 @@ static test_result_t test_index_date_all_kinds(void) {
     ray_t* w = v;
     ray_t* r = ray_index_attach_hash(&w);
     TEST_ASSERT_FALSE(RAY_IS_ERR(r));
-    ray_index_t* ih = ray_index_payload(w->index);
+    ray_index_t* ih = ray_index_payload(ray_vec_index(w));
     TEST_ASSERT_EQ_I(ih->u.hash.n_keys, 4);
     ray_index_drop(&w);
 
     /* sort */
     r = ray_index_attach_sort(&w);
     TEST_ASSERT_FALSE(RAY_IS_ERR(r));
-    ray_index_t* is = ray_index_payload(w->index);
+    ray_index_t* is = ray_index_payload(ray_vec_index(w));
     TEST_ASSERT_EQ_I(is->u.sort.perm->len, 4);
     ray_index_drop(&w);
 
     /* bloom */
     r = ray_index_attach_bloom(&w);
     TEST_ASSERT_FALSE(RAY_IS_ERR(r));
-    ray_index_t* ib = ray_index_payload(w->index);
+    ray_index_t* ib = ray_index_payload(ray_vec_index(w));
     TEST_ASSERT_EQ_I(ib->u.bloom.n_keys, 4);
 
     ray_release(w);
@@ -2451,21 +2452,21 @@ static test_result_t test_index_timestamp_all_kinds(void) {
     ray_t* w = v;
     ray_t* r = ray_index_attach_hash(&w);
     TEST_ASSERT_FALSE(RAY_IS_ERR(r));
-    ray_index_t* ih = ray_index_payload(w->index);
+    ray_index_t* ih = ray_index_payload(ray_vec_index(w));
     TEST_ASSERT_EQ_I(ih->u.hash.n_keys, 4);
     ray_index_drop(&w);
 
     /* sort */
     r = ray_index_attach_sort(&w);
     TEST_ASSERT_FALSE(RAY_IS_ERR(r));
-    ray_index_t* is = ray_index_payload(w->index);
+    ray_index_t* is = ray_index_payload(ray_vec_index(w));
     TEST_ASSERT_EQ_I(is->u.sort.perm->len, 4);
     ray_index_drop(&w);
 
     /* bloom */
     r = ray_index_attach_bloom(&w);
     TEST_ASSERT_FALSE(RAY_IS_ERR(r));
-    ray_index_t* ib = ray_index_payload(w->index);
+    ray_index_t* ib = ray_index_payload(ray_vec_index(w));
     TEST_ASSERT_EQ_I(ib->u.bloom.n_keys, 4);
 
     ray_release(w);
@@ -2485,14 +2486,14 @@ static test_result_t test_index_i16_sort_and_bloom(void) {
     ray_t* w = v;
     ray_t* r = ray_index_attach_sort(&w);
     TEST_ASSERT_FALSE(RAY_IS_ERR(r));
-    ray_index_t* is = ray_index_payload(w->index);
+    ray_index_t* is = ray_index_payload(ray_vec_index(w));
     TEST_ASSERT_EQ_I(is->u.sort.perm->len, 5);
     ray_index_drop(&w);
 
     /* bloom */
     r = ray_index_attach_bloom(&w);
     TEST_ASSERT_FALSE(RAY_IS_ERR(r));
-    ray_index_t* ib = ray_index_payload(w->index);
+    ray_index_t* ib = ray_index_payload(ray_vec_index(w));
     TEST_ASSERT_EQ_I(ib->u.bloom.n_keys, 5);
 
     ray_release(w);
@@ -2512,14 +2513,14 @@ static test_result_t test_index_u8_sort_and_bloom(void) {
     ray_t* w = v;
     ray_t* r = ray_index_attach_sort(&w);
     TEST_ASSERT_FALSE(RAY_IS_ERR(r));
-    ray_index_t* is = ray_index_payload(w->index);
+    ray_index_t* is = ray_index_payload(ray_vec_index(w));
     TEST_ASSERT_EQ_I(is->u.sort.perm->len, 5);
     ray_index_drop(&w);
 
     /* bloom */
     r = ray_index_attach_bloom(&w);
     TEST_ASSERT_FALSE(RAY_IS_ERR(r));
-    ray_index_t* ib = ray_index_payload(w->index);
+    ray_index_t* ib = ray_index_payload(ray_vec_index(w));
     TEST_ASSERT_EQ_I(ib->u.bloom.n_keys, 5);
 
     ray_release(w);
@@ -2539,14 +2540,14 @@ static test_result_t test_index_bool_sort_and_bloom(void) {
     ray_t* w = v;
     ray_t* r = ray_index_attach_sort(&w);
     TEST_ASSERT_FALSE(RAY_IS_ERR(r));
-    ray_index_t* is = ray_index_payload(w->index);
+    ray_index_t* is = ray_index_payload(ray_vec_index(w));
     TEST_ASSERT_EQ_I(is->u.sort.perm->len, 5);
     ray_index_drop(&w);
 
     /* bloom */
     r = ray_index_attach_bloom(&w);
     TEST_ASSERT_FALSE(RAY_IS_ERR(r));
-    ray_index_t* ib = ray_index_payload(w->index);
+    ray_index_t* ib = ray_index_payload(ray_vec_index(w));
     TEST_ASSERT_EQ_I(ib->u.bloom.n_keys, 5);
 
     ray_release(w);
@@ -2567,7 +2568,7 @@ static test_result_t test_index_i32_zone_sort_bloom(void) {
     ray_t* w = v;
     ray_t* r = ray_index_attach_zone(&w);
     TEST_ASSERT_FALSE(RAY_IS_ERR(r));
-    ray_index_t* iz = ray_index_payload(w->index);
+    ray_index_t* iz = ray_index_payload(ray_vec_index(w));
     TEST_ASSERT_EQ_I(iz->u.zone.min_i, -999);
     TEST_ASSERT_EQ_I(iz->u.zone.max_i, 999);
     TEST_ASSERT_EQ_I(iz->u.zone.n_nulls, 1);
@@ -2576,14 +2577,14 @@ static test_result_t test_index_i32_zone_sort_bloom(void) {
     /* sort */
     r = ray_index_attach_sort(&w);
     TEST_ASSERT_FALSE(RAY_IS_ERR(r));
-    ray_index_t* is = ray_index_payload(w->index);
+    ray_index_t* is = ray_index_payload(ray_vec_index(w));
     TEST_ASSERT_EQ_I(is->u.sort.perm->len, 5);
     ray_index_drop(&w);
 
     /* bloom */
     r = ray_index_attach_bloom(&w);
     TEST_ASSERT_FALSE(RAY_IS_ERR(r));
-    ray_index_t* ib = ray_index_payload(w->index);
+    ray_index_t* ib = ray_index_payload(ray_vec_index(w));
     /* row 2 is null, so n_keys = 4 */
     TEST_ASSERT_EQ_I(ib->u.bloom.n_keys, 4);
 
@@ -2603,14 +2604,14 @@ static test_result_t test_index_f64_sort_and_bloom(void) {
     ray_t* w = v;
     ray_t* r = ray_index_attach_sort(&w);
     TEST_ASSERT_FALSE(RAY_IS_ERR(r));
-    ray_index_t* is = ray_index_payload(w->index);
+    ray_index_t* is = ray_index_payload(ray_vec_index(w));
     TEST_ASSERT_EQ_I(is->u.sort.perm->len, 5);
     ray_index_drop(&w);
 
     /* bloom */
     r = ray_index_attach_bloom(&w);
     TEST_ASSERT_FALSE(RAY_IS_ERR(r));
-    ray_index_t* ib = ray_index_payload(w->index);
+    ray_index_t* ib = ray_index_payload(ray_vec_index(w));
     TEST_ASSERT_EQ_I(ib->u.bloom.n_keys, 5);
 
     ray_release(w);
@@ -2630,14 +2631,14 @@ static test_result_t test_index_f32_sort_and_bloom(void) {
     ray_t* w = v;
     ray_t* r = ray_index_attach_sort(&w);
     TEST_ASSERT_FALSE(RAY_IS_ERR(r));
-    ray_index_t* is = ray_index_payload(w->index);
+    ray_index_t* is = ray_index_payload(ray_vec_index(w));
     TEST_ASSERT_EQ_I(is->u.sort.perm->len, 5);
     ray_index_drop(&w);
 
     /* bloom */
     r = ray_index_attach_bloom(&w);
     TEST_ASSERT_FALSE(RAY_IS_ERR(r));
-    ray_index_t* ib = ray_index_payload(w->index);
+    ray_index_t* ib = ray_index_payload(ray_vec_index(w));
     TEST_ASSERT_EQ_I(ib->u.bloom.n_keys, 5);
 
     ray_release(w);
@@ -2831,7 +2832,7 @@ static test_result_t test_index_empty_vec_all_kinds(void) {
     ray_t* w = v;
     ray_t* r = ray_index_attach_zone(&w);
     TEST_ASSERT_FALSE(RAY_IS_ERR(r));
-    ray_index_t* iz = ray_index_payload(w->index);
+    ray_index_t* iz = ray_index_payload(ray_vec_index(w));
     TEST_ASSERT_EQ_I(iz->u.zone.min_i, 0);
     TEST_ASSERT_EQ_I(iz->u.zone.max_i, 0);
     TEST_ASSERT_EQ_I(iz->u.zone.n_nulls, 0);
@@ -2840,21 +2841,21 @@ static test_result_t test_index_empty_vec_all_kinds(void) {
     /* hash on empty (chain->len = 0) */
     r = ray_index_attach_hash(&w);
     TEST_ASSERT_FALSE(RAY_IS_ERR(r));
-    ray_index_t* ih = ray_index_payload(w->index);
+    ray_index_t* ih = ray_index_payload(ray_vec_index(w));
     TEST_ASSERT_EQ_I(ih->u.hash.n_keys, 0);
     ray_index_drop(&w);
 
     /* sort on empty */
     r = ray_index_attach_sort(&w);
     TEST_ASSERT_FALSE(RAY_IS_ERR(r));
-    ray_index_t* is = ray_index_payload(w->index);
+    ray_index_t* is = ray_index_payload(ray_vec_index(w));
     TEST_ASSERT_NOT_NULL(is->u.sort.perm);
     ray_index_drop(&w);
 
     /* bloom on empty (n_set=0, target_bits < 8 branch, floor 64) */
     r = ray_index_attach_bloom(&w);
     TEST_ASSERT_FALSE(RAY_IS_ERR(r));
-    ray_index_t* ib = ray_index_payload(w->index);
+    ray_index_t* ib = ray_index_payload(ray_vec_index(w));
     TEST_ASSERT_EQ_I(ib->u.bloom.n_keys, 0);
     TEST_ASSERT_TRUE((ib->u.bloom.m_mask + 1) == 64);
 
@@ -2879,7 +2880,7 @@ static test_result_t test_index_hash_nulls_multi_type(void) {
     ray_t* w16 = v16;
     ray_t* r = ray_index_attach_hash(&w16);
     TEST_ASSERT_FALSE(RAY_IS_ERR(r));
-    TEST_ASSERT_EQ_I(ray_index_payload(w16->index)->u.hash.n_keys, 2);
+    TEST_ASSERT_EQ_I(ray_index_payload(ray_vec_index(w16))->u.hash.n_keys, 2);
     ray_release(w16);
 
     /* I32 with null */
@@ -2890,7 +2891,7 @@ static test_result_t test_index_hash_nulls_multi_type(void) {
     ray_t* w32 = v32;
     r = ray_index_attach_hash(&w32);
     TEST_ASSERT_FALSE(RAY_IS_ERR(r));
-    TEST_ASSERT_EQ_I(ray_index_payload(w32->index)->u.hash.n_keys, 2);
+    TEST_ASSERT_EQ_I(ray_index_payload(ray_vec_index(w32))->u.hash.n_keys, 2);
     ray_release(w32);
 
     /* F32 with null */
@@ -2901,7 +2902,7 @@ static test_result_t test_index_hash_nulls_multi_type(void) {
     ray_t* wf32 = vf32;
     r = ray_index_attach_hash(&wf32);
     TEST_ASSERT_FALSE(RAY_IS_ERR(r));
-    TEST_ASSERT_EQ_I(ray_index_payload(wf32->index)->u.hash.n_keys, 2);
+    TEST_ASSERT_EQ_I(ray_index_payload(ray_vec_index(wf32))->u.hash.n_keys, 2);
     ray_release(wf32);
 
     /* DATE with null */
@@ -2912,7 +2913,7 @@ static test_result_t test_index_hash_nulls_multi_type(void) {
     ray_t* wd = vd;
     r = ray_index_attach_hash(&wd);
     TEST_ASSERT_FALSE(RAY_IS_ERR(r));
-    TEST_ASSERT_EQ_I(ray_index_payload(wd->index)->u.hash.n_keys, 2);
+    TEST_ASSERT_EQ_I(ray_index_payload(ray_vec_index(wd))->u.hash.n_keys, 2);
     ray_release(wd);
 
     ray_heap_destroy();
@@ -2932,7 +2933,7 @@ static test_result_t test_index_bloom_nulls_multi_type(void) {
     ray_t* w16 = v16;
     ray_t* r = ray_index_attach_bloom(&w16);
     TEST_ASSERT_FALSE(RAY_IS_ERR(r));
-    TEST_ASSERT_EQ_I(ray_index_payload(w16->index)->u.bloom.n_keys, 3);
+    TEST_ASSERT_EQ_I(ray_index_payload(ray_vec_index(w16))->u.bloom.n_keys, 3);
     ray_release(w16);
 
     /* F32 with null */
@@ -2943,7 +2944,7 @@ static test_result_t test_index_bloom_nulls_multi_type(void) {
     ray_t* wf32 = vf32;
     r = ray_index_attach_bloom(&wf32);
     TEST_ASSERT_FALSE(RAY_IS_ERR(r));
-    TEST_ASSERT_EQ_I(ray_index_payload(wf32->index)->u.bloom.n_keys, 3);
+    TEST_ASSERT_EQ_I(ray_index_payload(ray_vec_index(wf32))->u.bloom.n_keys, 3);
     ray_release(wf32);
 
     ray_heap_destroy();
@@ -2961,7 +2962,7 @@ static test_result_t test_index_sort_with_nulls(void) {
     ray_t* w = v;
     ray_t* r = ray_index_attach_sort(&w);
     TEST_ASSERT_FALSE(RAY_IS_ERR(r));
-    ray_index_t* is = ray_index_payload(w->index);
+    ray_index_t* is = ray_index_payload(ray_vec_index(w));
     TEST_ASSERT_EQ_I(is->u.sort.perm->len, 5);
 
     ray_release(w);
@@ -2979,7 +2980,7 @@ static test_result_t test_index_zone_single_value(void) {
     ray_t* w = v;
     ray_t* r = ray_index_attach_zone(&w);
     TEST_ASSERT_FALSE(RAY_IS_ERR(r));
-    ray_index_t* iz = ray_index_payload(w->index);
+    ray_index_t* iz = ray_index_payload(ray_vec_index(w));
     TEST_ASSERT_EQ_I(iz->u.zone.min_i, 42);
     TEST_ASSERT_EQ_I(iz->u.zone.max_i, 42);
     TEST_ASSERT_EQ_I(iz->u.zone.n_nulls, 0);
@@ -2999,7 +3000,7 @@ static test_result_t test_index_bloom_f64_nan(void) {
     ray_t* w = v;
     ray_t* r = ray_index_attach_bloom(&w);
     TEST_ASSERT_FALSE(RAY_IS_ERR(r));
-    ray_index_t* ib = ray_index_payload(w->index);
+    ray_index_t* ib = ray_index_payload(ray_vec_index(w));
     /* All 5 rows are non-null (NaN is not null), all 5 get hashed. */
     TEST_ASSERT_EQ_I(ib->u.bloom.n_keys, 5);
 
@@ -3019,7 +3020,7 @@ static test_result_t test_index_bloom_f32_nan(void) {
     ray_t* w = v;
     ray_t* r = ray_index_attach_bloom(&w);
     TEST_ASSERT_FALSE(RAY_IS_ERR(r));
-    ray_index_t* ib = ray_index_payload(w->index);
+    ray_index_t* ib = ray_index_payload(ray_vec_index(w));
     TEST_ASSERT_EQ_I(ib->u.bloom.n_keys, 4);
 
     ray_release(w);
@@ -3037,7 +3038,7 @@ static test_result_t test_index_bloom_f64_neg_zero(void) {
     ray_t* w = v;
     ray_t* r = ray_index_attach_bloom(&w);
     TEST_ASSERT_FALSE(RAY_IS_ERR(r));
-    ray_index_t* ib = ray_index_payload(w->index);
+    ray_index_t* ib = ray_index_payload(ray_vec_index(w));
     TEST_ASSERT_EQ_I(ib->u.bloom.n_keys, 3);
 
     ray_release(w);
@@ -3055,7 +3056,7 @@ static test_result_t test_index_zone_f64_neg_zero(void) {
     ray_t* w = v;
     ray_t* r = ray_index_attach_zone(&w);
     TEST_ASSERT_FALSE(RAY_IS_ERR(r));
-    ray_index_t* iz = ray_index_payload(w->index);
+    ray_index_t* iz = ray_index_payload(ray_vec_index(w));
     TEST_ASSERT_TRUE(iz->u.zone.min_f == -1.0);
     TEST_ASSERT_TRUE(iz->u.zone.max_f == 1.0);
 
@@ -3175,7 +3176,7 @@ static test_result_t test_index_hash_single_elem(void) {
     ray_t* w = v;
     ray_t* r = ray_index_attach_hash(&w);
     TEST_ASSERT_FALSE(RAY_IS_ERR(r));
-    ray_index_t* ih = ray_index_payload(w->index);
+    ray_index_t* ih = ray_index_payload(ray_vec_index(w));
     TEST_ASSERT_EQ_I(ih->u.hash.n_keys, 1);
     /* n=1 < 4, so cap = next_pow2(8) = 8 */
     TEST_ASSERT_TRUE((ih->u.hash.mask + 1) == 8);
@@ -3197,7 +3198,7 @@ static test_result_t test_index_zone_i64_mixed_nulls(void) {
     ray_t* w = v;
     ray_t* r = ray_index_attach_zone(&w);
     TEST_ASSERT_FALSE(RAY_IS_ERR(r));
-    ray_index_t* iz = ray_index_payload(w->index);
+    ray_index_t* iz = ray_index_payload(ray_vec_index(w));
     /* Non-null: 200, 50, 75 -> min=50, max=200 */
     TEST_ASSERT_EQ_I(iz->u.zone.min_i, 50);
     TEST_ASSERT_EQ_I(iz->u.zone.max_i, 200);
@@ -3223,7 +3224,7 @@ static test_result_t test_index_zone_f64_nan_and_null(void) {
     ray_t* w = v;
     ray_t* r = ray_index_attach_zone(&w);
     TEST_ASSERT_FALSE(RAY_IS_ERR(r));
-    ray_index_t* iz = ray_index_payload(w->index);
+    ray_index_t* iz = ray_index_payload(ray_vec_index(w));
     /* Row 2 is null (sentinel NaN), non-null rows: 1.0, 5.0, 7.0 */
     TEST_ASSERT_TRUE(iz->u.zone.min_f == 1.0);
     TEST_ASSERT_TRUE(iz->u.zone.max_f == 7.0);
@@ -3284,7 +3285,7 @@ static test_result_t test_index_hash_large_n(void) {
     ray_t* w = v;
     ray_t* r = ray_index_attach_hash(&w);
     TEST_ASSERT_FALSE(RAY_IS_ERR(r));
-    ray_index_t* ih = ray_index_payload(w->index);
+    ray_index_t* ih = ray_index_payload(ray_vec_index(w));
     TEST_ASSERT_EQ_I(ih->u.hash.n_keys, 100);
     /* n=100 >= 4, cap = next_pow2(200) = 256 */
     TEST_ASSERT_TRUE((ih->u.hash.mask + 1) == 256);
@@ -3305,7 +3306,7 @@ static test_result_t test_index_bloom_large_n(void) {
     ray_t* w = v;
     ray_t* r = ray_index_attach_bloom(&w);
     TEST_ASSERT_FALSE(RAY_IS_ERR(r));
-    ray_index_t* ib = ray_index_payload(w->index);
+    ray_index_t* ib = ray_index_payload(ray_vec_index(w));
     TEST_ASSERT_EQ_I(ib->u.bloom.n_keys, 50);
     /* n_set=50, 8*50=400, next_pow2(400)=512 */
     TEST_ASSERT_TRUE((ib->u.bloom.m_mask + 1) == 512);
@@ -3398,7 +3399,7 @@ static test_result_t test_index_hash_collisions(void) {
     ray_t* w = v;
     ray_t* r = ray_index_attach_hash(&w);
     TEST_ASSERT_FALSE(RAY_IS_ERR(r));
-    ray_index_t* ih = ray_index_payload(w->index);
+    ray_index_t* ih = ray_index_payload(ray_vec_index(w));
     TEST_ASSERT_EQ_I(ih->u.hash.n_keys, 5);
     TEST_ASSERT_EQ_I(ih->u.hash.n_groups, 1);
 
@@ -3425,7 +3426,7 @@ static test_result_t test_index_bloom_small_n_set(void) {
     ray_t* w = v;
     ray_t* r = ray_index_attach_bloom(&w);
     TEST_ASSERT_FALSE(RAY_IS_ERR(r));
-    ray_index_t* ib = ray_index_payload(w->index);
+    ray_index_t* ib = ray_index_payload(ray_vec_index(w));
     TEST_ASSERT_EQ_I(ib->u.bloom.n_keys, 1);
     /* n_set=1 < 8 -> target_bits=64 -> m=64 */
     TEST_ASSERT_TRUE((ib->u.bloom.m_mask + 1) == 64);
@@ -3447,12 +3448,12 @@ static test_result_t test_index_double_drop(void) {
     TEST_ASSERT_FALSE(RAY_IS_ERR(r));
 
     ray_index_drop(&w);
-    TEST_ASSERT_FALSE(w->attrs & RAY_ATTR_HAS_INDEX);
+    TEST_ASSERT_FALSE(ray_vec_index(w) != NULL);
 
-    /* Second drop is a no-op (covers !(v->attrs & RAY_ATTR_HAS_INDEX) branch). */
+    /* Second drop is a no-op (covers the no-sidecar branch). */
     ray_t* r2 = ray_index_drop(&w);
     TEST_ASSERT_FALSE(RAY_IS_ERR(r2));
-    TEST_ASSERT_FALSE(w->attrs & RAY_ATTR_HAS_INDEX);
+    TEST_ASSERT_FALSE(ray_vec_index(w) != NULL);
 
     ray_release(w);
     ray_heap_destroy();
@@ -3469,7 +3470,7 @@ static test_result_t test_index_zone_f64_only_nan(void) {
     ray_t* w = v;
     ray_t* r = ray_index_attach_zone(&w);
     TEST_ASSERT_FALSE(RAY_IS_ERR(r));
-    ray_index_t* iz = ray_index_payload(w->index);
+    ray_index_t* iz = ray_index_payload(ray_vec_index(w));
     /* All NaN, none null: NaN skipped in min/max, !any_value -> 0.0/0.0 */
     TEST_ASSERT_TRUE(iz->u.zone.min_f == 0.0);
     TEST_ASSERT_TRUE(iz->u.zone.max_f == 0.0);
@@ -3491,7 +3492,7 @@ static test_result_t test_index_zone_f32_only_nan(void) {
     ray_t* w = v;
     ray_t* r = ray_index_attach_zone(&w);
     TEST_ASSERT_FALSE(RAY_IS_ERR(r));
-    ray_index_t* iz = ray_index_payload(w->index);
+    ray_index_t* iz = ray_index_payload(ray_vec_index(w));
     TEST_ASSERT_TRUE(iz->u.zone.min_f == 0.0);
     TEST_ASSERT_TRUE(iz->u.zone.max_f == 0.0);
     TEST_ASSERT_EQ_I(iz->u.zone.n_nulls, 0);
@@ -3514,7 +3515,7 @@ static test_result_t test_index_zone_i16_nulls(void) {
     ray_t* w = v;
     ray_t* r = ray_index_attach_zone(&w);
     TEST_ASSERT_FALSE(RAY_IS_ERR(r));
-    ray_index_t* iz = ray_index_payload(w->index);
+    ray_index_t* iz = ray_index_payload(ray_vec_index(w));
     TEST_ASSERT_EQ_I(iz->u.zone.min_i, 50);
     TEST_ASSERT_EQ_I(iz->u.zone.max_i, 300);
     TEST_ASSERT_EQ_I(iz->u.zone.n_nulls, 2);
@@ -3565,7 +3566,7 @@ static test_result_t test_index_zone_date_nulls(void) {
     ray_t* w = v;
     ray_t* r = ray_index_attach_zone(&w);
     TEST_ASSERT_FALSE(RAY_IS_ERR(r));
-    ray_index_t* iz = ray_index_payload(w->index);
+    ray_index_t* iz = ray_index_payload(ray_vec_index(w));
     TEST_ASSERT_EQ_I(iz->u.zone.n_nulls, 1);
 
     ray_release(w);
@@ -3585,7 +3586,7 @@ static test_result_t test_index_zone_time_nulls(void) {
     ray_t* w = v;
     ray_t* r = ray_index_attach_zone(&w);
     TEST_ASSERT_FALSE(RAY_IS_ERR(r));
-    ray_index_t* iz = ray_index_payload(w->index);
+    ray_index_t* iz = ray_index_payload(ray_vec_index(w));
     TEST_ASSERT_EQ_I(iz->u.zone.n_nulls, 1);
 
     ray_release(w);
@@ -3605,7 +3606,7 @@ static test_result_t test_index_zone_timestamp_nulls(void) {
     ray_t* w = v;
     ray_t* r = ray_index_attach_zone(&w);
     TEST_ASSERT_FALSE(RAY_IS_ERR(r));
-    ray_index_t* iz = ray_index_payload(w->index);
+    ray_index_t* iz = ray_index_payload(ray_vec_index(w));
     TEST_ASSERT_EQ_I(iz->u.zone.n_nulls, 1);
 
     ray_release(w);
@@ -3631,7 +3632,7 @@ static test_result_t test_index_zone_f64_null_and_nan(void) {
     ray_t* w = v;
     ray_t* r = ray_index_attach_zone(&w);
     TEST_ASSERT_FALSE(RAY_IS_ERR(r));
-    ray_index_t* iz = ray_index_payload(w->index);
+    ray_index_t* iz = ray_index_payload(ray_vec_index(w));
     /* All null: !any_value -> min=0.0, max=0.0 */
     TEST_ASSERT_TRUE(iz->u.zone.min_f == 0.0);
     TEST_ASSERT_TRUE(iz->u.zone.max_f == 0.0);
@@ -3652,7 +3653,7 @@ static test_result_t test_index_hash_n3(void) {
     ray_t* w = v;
     ray_t* r = ray_index_attach_hash(&w);
     TEST_ASSERT_FALSE(RAY_IS_ERR(r));
-    ray_index_t* ih = ray_index_payload(w->index);
+    ray_index_t* ih = ray_index_payload(ray_vec_index(w));
     /* n=3 < 4 -> cap = next_pow2(8) = 8 */
     TEST_ASSERT_TRUE((ih->u.hash.mask + 1) == 8);
 
@@ -3671,7 +3672,7 @@ static test_result_t test_index_hash_n4(void) {
     ray_t* w = v;
     ray_t* r = ray_index_attach_hash(&w);
     TEST_ASSERT_FALSE(RAY_IS_ERR(r));
-    ray_index_t* ih = ray_index_payload(w->index);
+    ray_index_t* ih = ray_index_payload(ray_vec_index(w));
     /* n=4 >= 4 -> 2*4=8, next_pow2(8)=8 */
     TEST_ASSERT_TRUE((ih->u.hash.mask + 1) == 8);
 
@@ -3690,7 +3691,7 @@ static test_result_t test_index_hash_n5(void) {
     ray_t* w = v;
     ray_t* r = ray_index_attach_hash(&w);
     TEST_ASSERT_FALSE(RAY_IS_ERR(r));
-    ray_index_t* ih = ray_index_payload(w->index);
+    ray_index_t* ih = ray_index_payload(ray_vec_index(w));
     /* n=5 >= 4 -> 2*5=10, next_pow2(10)=16 */
     TEST_ASSERT_TRUE((ih->u.hash.mask + 1) == 16);
 
@@ -3717,9 +3718,9 @@ static test_result_t test_index_chunk_zone_i64_basic(void) {
     ray_t* w = v;
     ray_t* r = ray_index_attach_chunk_zone(&w, 8);
     TEST_ASSERT_FALSE(RAY_IS_ERR(r));
-    TEST_ASSERT_TRUE(w->attrs & RAY_ATTR_HAS_INDEX);
+    TEST_ASSERT_TRUE(ray_vec_index(w) != NULL);
 
-    ray_index_t* ix = ray_index_payload(w->index);
+    ray_index_t* ix = ray_index_payload(ray_vec_index(w));
     TEST_ASSERT_EQ_I((int)ix->kind, RAY_IDX_CHUNK_ZONE);
     TEST_ASSERT_EQ_I((int64_t)ix->u.chunk_zone.chunk_log2, 8);
     TEST_ASSERT_EQ_I((int64_t)ix->u.chunk_zone.n_chunks, 4);
@@ -3762,7 +3763,7 @@ static test_result_t test_index_chunk_zone_i64_with_nulls(void) {
     ray_t* w = v;
     ray_t* r = ray_index_attach_chunk_zone(&w, 8);
     TEST_ASSERT_FALSE(RAY_IS_ERR(r));
-    ray_index_t* ix = ray_index_payload(w->index);
+    ray_index_t* ix = ray_index_payload(ray_vec_index(w));
     /* ceil(600/256) = 3 chunks */
     TEST_ASSERT_EQ_I((int64_t)ix->u.chunk_zone.n_chunks, 3);
 
@@ -3789,7 +3790,7 @@ static test_result_t test_index_chunk_zone_u8_bool(void) {
     }
     ray_t* wu = vu;
     TEST_ASSERT_FALSE(RAY_IS_ERR(ray_index_attach_chunk_zone(&wu, 8)));
-    ray_index_t* ix = ray_index_payload(wu->index);
+    ray_index_t* ix = ray_index_payload(ray_vec_index(wu));
     TEST_ASSERT_EQ_I((int64_t)ix->u.chunk_zone.n_chunks, 2);
     ray_release(wu);
 
@@ -3801,8 +3802,8 @@ static test_result_t test_index_chunk_zone_u8_bool(void) {
     }
     ray_t* wb = vb;
     TEST_ASSERT_FALSE(RAY_IS_ERR(ray_index_attach_chunk_zone(&wb, 8)));
-    int64_t* mins = (int64_t*)ray_data(ray_index_payload(wb->index)->u.chunk_zone.mins);
-    int64_t* maxs = (int64_t*)ray_data(ray_index_payload(wb->index)->u.chunk_zone.maxs);
+    int64_t* mins = (int64_t*)ray_data(ray_index_payload(ray_vec_index(wb))->u.chunk_zone.mins);
+    int64_t* maxs = (int64_t*)ray_data(ray_index_payload(ray_vec_index(wb))->u.chunk_zone.maxs);
     TEST_ASSERT_EQ_I(mins[0], 0);  TEST_ASSERT_EQ_I(maxs[0], 1);
     ray_release(wb);
 
@@ -3820,7 +3821,7 @@ static test_result_t test_index_chunk_zone_i16(void) {
     }
     ray_t* w = v;
     TEST_ASSERT_FALSE(RAY_IS_ERR(ray_index_attach_chunk_zone(&w, 8)));
-    ray_index_t* ix = ray_index_payload(w->index);
+    ray_index_t* ix = ray_index_payload(ray_vec_index(w));
     int64_t* mins = (int64_t*)ray_data(ix->u.chunk_zone.mins);
     int64_t* maxs = (int64_t*)ray_data(ix->u.chunk_zone.maxs);
     /* Chunk 0 covers rows 0..255, values -100..155 */
@@ -3852,7 +3853,7 @@ static test_result_t test_index_chunk_zone_i32_date(void) {
     }
     ray_t* wd = vd;
     TEST_ASSERT_FALSE(RAY_IS_ERR(ray_index_attach_chunk_zone(&wd, 8)));
-    int64_t* mins = (int64_t*)ray_data(ray_index_payload(wd->index)->u.chunk_zone.mins);
+    int64_t* mins = (int64_t*)ray_data(ray_index_payload(ray_vec_index(wd))->u.chunk_zone.mins);
     TEST_ASSERT_EQ_I(mins[0], 18000);
     ray_release(wd);
 
@@ -3900,7 +3901,7 @@ static test_result_t test_index_chunk_zone_f64_basic(void) {
     ray_t* w = v;
     ray_t* r = ray_index_attach_chunk_zone(&w, 8);
     TEST_ASSERT_FALSE(RAY_IS_ERR(r));
-    ray_index_t* ix = ray_index_payload(w->index);
+    ray_index_t* ix = ray_index_payload(ray_vec_index(w));
     TEST_ASSERT_EQ_I((int64_t)ix->u.chunk_zone.is_f64, 1);
     TEST_ASSERT_EQ_I((int64_t)ix->u.chunk_zone.n_chunks, 3);
 
@@ -3926,7 +3927,7 @@ static test_result_t test_index_chunk_zone_f32_basic(void) {
     ray_t* w = v;
     ray_t* r = ray_index_attach_chunk_zone(&w, 8);
     TEST_ASSERT_FALSE(RAY_IS_ERR(r));
-    ray_index_t* ix = ray_index_payload(w->index);
+    ray_index_t* ix = ray_index_payload(ray_vec_index(w));
     TEST_ASSERT_EQ_I((int64_t)ix->u.chunk_zone.is_f64, 1);
     double* mins = (double*)ray_data(ix->u.chunk_zone.mins);
     TEST_ASSERT_TRUE(mins[0] == 0.0);
@@ -3952,7 +3953,7 @@ static test_result_t test_index_chunk_zone_f64_bare_nan(void) {
     ray_t* w = v;
     ray_t* r = ray_index_attach_chunk_zone(&w, 8);
     TEST_ASSERT_FALSE(RAY_IS_ERR(r));
-    ray_index_t* ix = ray_index_payload(w->index);
+    ray_index_t* ix = ray_index_payload(ray_vec_index(w));
     uint8_t* nb = (uint8_t*)ray_data(ix->u.chunk_zone.null_bits);
     /* Chunk 0 (rows 0..255) contains NaN at row 0, 50, 100, 150, 200, 250 →
      * any_null is set, even though HAS_NULLS isn't. */
@@ -3980,7 +3981,7 @@ static test_result_t test_index_chunk_zone_f64_with_nulls(void) {
     ray_t* w = v;
     ray_t* r = ray_index_attach_chunk_zone(&w, 8);
     TEST_ASSERT_FALSE(RAY_IS_ERR(r));
-    ray_index_t* ix = ray_index_payload(w->index);
+    ray_index_t* ix = ray_index_payload(ray_vec_index(w));
     uint8_t* nb = (uint8_t*)ray_data(ix->u.chunk_zone.null_bits);
     TEST_ASSERT_TRUE((nb[0] & 0x01) != 0);   /* chunk 0 (rows 0..255) */
     TEST_ASSERT_TRUE((nb[0] & 0x02) != 0);   /* chunk 1 (rows 256..400) */
@@ -4101,7 +4102,7 @@ static test_result_t test_index_chunk_zone_atom_error(void) {
 }
 
 /* Replace existing index with chunk_zone: prepare_attach drops the prior
- * index first.  Also exercises the `attrs & RAY_ATTR_HAS_INDEX` branch
+ * index first.  Also exercises the indexed-column branch
  * in prepare_attach for the new kind. */
 static test_result_t test_index_chunk_zone_replace_existing(void) {
     ray_heap_init();
@@ -4135,7 +4136,7 @@ static test_result_t test_index_chunk_zone_info_and_drop(void) {
 
     /* Drop covers the RAY_IDX_CHUNK_ZONE branch of ray_index_release_payload. */
     ray_index_drop(&w);
-    TEST_ASSERT_FALSE(w->attrs & RAY_ATTR_HAS_INDEX);
+    TEST_ASSERT_FALSE(ray_vec_index(w) != NULL);
     ray_release(w);
     ray_heap_destroy();
     PASS();
@@ -4155,7 +4156,7 @@ static test_result_t test_index_chunk_zone_retain_payload(void) {
     ray_t* w = v;
     TEST_ASSERT_FALSE(RAY_IS_ERR(ray_index_attach_chunk_zone(&w, 8)));
 
-    ray_index_t* ix = ray_index_payload(w->index);
+    ray_index_t* ix = ray_index_payload(ray_vec_index(w));
     /* Bump rc on each child via retain_payload — direct exercise of the
      * RAY_IDX_CHUNK_ZONE arm. */
     ray_index_retain_payload(ix);
@@ -4601,7 +4602,7 @@ static test_result_t test_index_hash_eq_rowsel_stale(void) {
     TEST_ASSERT_FALSE(RAY_IS_ERR(ray_index_attach_hash(&w)));
 
     /* Tamper: shrink the recorded length so built_for_len != col->len. */
-    ray_index_t* ix = ray_index_payload(w->index);
+    ray_index_t* ix = ray_index_payload(ray_vec_index(w));
     ix->built_for_len = 99;
 
     ray_t* sel = ray_index_hash_eq_rowsel(w, 1);
@@ -4670,7 +4671,7 @@ static test_result_t test_index_hash_append_narrow_scratch(void) {
         TEST_ASSERT_TRUE(w && !RAY_IS_ERR(w));
         TEST_ASSERT_EQ_I(w->len, add + 2);
         TEST_ASSERT_EQ_I(ray_index_kind(w), RAY_IDX_HASH);
-        TEST_ASSERT_EQ_I(ray_index_payload(w->index)->u.hash.n_groups, groups);
+        TEST_ASSERT_EQ_I(ray_index_payload(ray_vec_index(w))->u.hash.n_groups, groups);
         TEST_ASSERT_FMT(mt.peak_live_bytes <= (uint64_t)add * ((uint64_t)esz * 6 + 32),
                         "type %d: peak %llu bytes appending %lld rows of %d bytes", t,
                         (unsigned long long)mt.peak_live_bytes, (long long)add, esz);
@@ -4733,7 +4734,7 @@ static test_result_t test_index_hash_delta_rows(void) {
         v = ray_vec_append_raw(v, buf, 700);
         TEST_ASSERT_TRUE(v && !RAY_IS_ERR(v));
         TEST_ASSERT_EQ_I(ray_index_kind(v), RAY_IDX_HASH);
-        ray_index_t* ix = ray_index_payload(v->index);
+        ray_index_t* ix = ray_index_payload(ray_vec_index(v));
         TEST_ASSERT_EQ_I(ix->u.hash.n_keys + ray_index_hash_delta_rows(ix), v->len);
         if (ray_index_hash_delta_rows(ix) < 700) folded = true;
         TEST_ASSERT_TRUE(ray_index_hash_delta_rows(ix) <= 4096 + 700 ||
@@ -4744,7 +4745,7 @@ static test_result_t test_index_hash_delta_rows(void) {
     TEST_ASSERT_TRUE(delta_rows_ok(v, nk + 1));
     /* the holder shared at batch 5 kept its own index */
     TEST_ASSERT_EQ_I(other->len, 1000 + 5 * 700);
-    TEST_ASSERT_EQ_I(ray_index_payload(other->index)->built_for_len, other->len);
+    TEST_ASSERT_EQ_I(ray_index_payload(ray_vec_index(other))->built_for_len, other->len);
     TEST_ASSERT_TRUE(delta_rows_ok(other, nk + 1));
     /* the folded copy a writer takes: no delta, the same rows */
     ray_t* full = ray_index_hash_rebuild(v);
@@ -4757,6 +4758,109 @@ static test_result_t test_index_hash_delta_rows(void) {
     ray_mem_trace_end(&mt);
     TEST_ASSERT_EQ_I(mt.net_bytes, 0);
     ray_heap_destroy();
+    PASS();
+}
+
+/* ─── Sidecar sharing rules (mem/heap.h) ─────────────────────────────────── */
+
+/* A COW copy shares the sidecar; mutating one copy drops only that copy's
+ * reference, so the other keeps its index. */
+static test_result_t test_index_sidecar_shared_cow_mutation(void) {
+    ray_heap_init();
+    int64_t xs[] = { 5, 3, 9, 1, 7 };
+    ray_t* a = make_i64_vec(xs, 5);
+    TEST_ASSERT_FALSE(RAY_IS_ERR(ray_index_attach_hash(&a)));
+    ray_t* side = a->side;
+    ray_t* ix = ray_vec_index(a);
+    TEST_ASSERT_NOT_NULL(side);
+    TEST_ASSERT_EQ_I(side->type, RAY_SIDECAR);
+    TEST_ASSERT_TRUE(side->sc_index == ix);
+    TEST_ASSERT_TRUE(side->sc_decoded == NULL);
+
+    ray_retain(a);
+    ray_t* b = ray_cow(a);                    /* header copy */
+    TEST_ASSERT_TRUE(b != a);
+    TEST_ASSERT_TRUE(b->side == side);
+    TEST_ASSERT_EQ_U(side->rc, 2);
+    TEST_ASSERT_EQ_U(ix->rc, 1);               /* the index is held once, by the sidecar */
+
+    int64_t extra = 11;
+    b = ray_vec_append(b, &extra);            /* mutation of the copy */
+    TEST_ASSERT_FALSE(RAY_IS_ERR(b));
+    TEST_ASSERT_TRUE(b->side == NULL);
+    TEST_ASSERT_TRUE(ray_vec_index(b) == NULL);
+    TEST_ASSERT_TRUE(a->side == side);
+    TEST_ASSERT_TRUE(ray_vec_index(a) == ix);
+    TEST_ASSERT_EQ_U(side->rc, 1);
+    TEST_ASSERT_EQ_I(ray_index_kind(a), RAY_IDX_HASH);
+
+    ray_release(b);
+    ray_release(a);
+    PASS();
+}
+
+/* Attaching on a vector whose sidecar is shared builds a fresh sidecar; the
+ * other holder's sidecar and index are untouched. */
+static test_result_t test_index_sidecar_attach_on_shared(void) {
+    ray_heap_init();
+    int64_t xs[] = { 4, 4, 2, 8, 6 };
+    ray_t* a = make_i64_vec(xs, 5);
+    TEST_ASSERT_FALSE(RAY_IS_ERR(ray_index_attach_zone(&a)));
+    ray_t* side = a->side;
+    ray_t* ix = ray_vec_index(a);
+
+    ray_retain(a);
+    ray_t* b = ray_cow(a);
+    TEST_ASSERT_TRUE(b->side == side);
+
+    /* Direct setter on the copy (rc 1 itself, sidecar shared). */
+    ray_t* nix = ray_index_new_root(RAY_IDX_NONE, RAY_I64, 5);
+    TEST_ASSERT_TRUE(nix && !RAY_IS_ERR(nix));
+    TEST_ASSERT_TRUE(ray_vec_index_set(b, nix));
+    TEST_ASSERT_TRUE(b->side != side);
+    TEST_ASSERT_TRUE(ray_vec_index(b) == nix);
+    TEST_ASSERT_EQ_U(b->side->rc, 1);
+    TEST_ASSERT_TRUE(a->side == side);
+    TEST_ASSERT_TRUE(ray_vec_index(a) == ix);
+    TEST_ASSERT_EQ_U(side->rc, 1);
+
+    /* Sole owner of its sidecar now: a second set replaces in place. */
+    ray_t* own = b->side;
+    TEST_ASSERT_FALSE(RAY_IS_ERR(ray_index_attach_hash(&b)));
+    TEST_ASSERT_TRUE(b->side == own);
+    TEST_ASSERT_EQ_I(ray_index_kind(b), RAY_IDX_HASH);
+    TEST_ASSERT_EQ_I(ray_index_kind(a), RAY_IDX_ZONE);
+
+    ray_release(b);
+    ray_release(a);
+    PASS();
+}
+
+/* The sidecar and its index are freed with the last vector holding them. */
+static test_result_t test_index_sidecar_freed_with_last(void) {
+    ray_heap_init();
+    ray_mem_trace_t trace;
+    TEST_ASSERT_TRUE(ray_mem_trace_begin());
+    ray_t* a = ray_vec_new(RAY_I64, 1000);
+    for (int64_t i = 0; i < 1000; i++) {
+        int64_t x = i % 37;
+        a = ray_vec_append(a, &x);
+    }
+    ray_t* r = ray_index_attach_hash(&a);
+    bool attached = r && !RAY_IS_ERR(r) && a->side;
+    ray_retain(a);
+    ray_t* b = ray_cow(a);                    /* two holders of one sidecar */
+    bool shared = b != a && b->side == a->side;
+    ray_t* c = ray_index_drop(&b);            /* b's reference only */
+    bool dropped = c == b && !b->side && a->side;
+    ray_release(b);
+    ray_release(a);                           /* last holder: sidecar + index go */
+    ray_mem_trace_end(&trace);
+    TEST_ASSERT_TRUE(attached);
+    TEST_ASSERT_TRUE(shared);
+    TEST_ASSERT_TRUE(dropped);
+    TEST_ASSERT_FMT(trace.net_bytes == 0, "sidecar path retained %lld bytes",
+                    (long long)trace.net_bytes);
     PASS();
 }
 
@@ -4909,5 +5013,8 @@ const test_entry_t index_entries[] = {
     { "index/hash_eq_rowsel_dense_aborts",   test_index_hash_eq_rowsel_dense_aborts,  NULL, NULL },
     { "index/hash_eq_rowsel_with_nulls",     test_index_hash_eq_rowsel_with_nulls,    NULL, NULL },
     { "index/hash_eq_rowsel_stale",          test_index_hash_eq_rowsel_stale,         NULL, NULL },
+    { "index/sidecar_shared_cow_mutation",  test_index_sidecar_shared_cow_mutation,  NULL, NULL },
+    { "index/sidecar_attach_on_shared",     test_index_sidecar_attach_on_shared,     NULL, NULL },
+    { "index/sidecar_freed_with_last",      test_index_sidecar_freed_with_last,      NULL, NULL },
     { NULL, NULL, NULL, NULL },
 };

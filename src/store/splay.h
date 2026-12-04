@@ -52,6 +52,8 @@ typedef struct {
     uint8_t* gens;          /* resolved generation per column file (ray_alloc_raw), freed by finish */
     int64_t ngens;
     bool sym_col;           /* per-column symfiles (RAY_SYMFILE_COLUMN); set after begin */
+    bool sym_auto;          /* RAY_SYMFILE_AUTO: a symfile of its own for each SYM column
+                             * whose vocabulary is its own and large; set after begin */
     bool no_auto_index;     /* the index option false: build no size-gated dictionary
                              * or chunk zone; an index the column already carries is
                              * written as usual; set after begin */
@@ -60,6 +62,8 @@ typedef struct {
     bool keep_dict;         /* the index option true: a generation-2 STR dictionary is
                              * written even where it makes the file larger than
                              * generation 0's (absent leaves it out); set after begin */
+    bool rows_only;         /* the encode option false: every fixed-width column file
+                             * holds plain rows (RAY_COL_LAYOUT_ROWS); set after begin */
 } ray_splay_write_t;
 
 ray_err_t ray_splay_write_begin(const char* dir, ray_splay_write_t* write);
@@ -117,7 +121,14 @@ ray_err_t ray_splay_save_staged_bulk_mode(ray_t* tbl, const char* dir, const cha
  * own symfile by that name and resolve the column over it, whatever symfile
  * they were given; a column without one resolves over the shared domain as
  * before. */
-typedef enum { RAY_SYMFILE_SHARED = 0, RAY_SYMFILE_COLUMN = 1 } ray_symfile_t;
+/* AUTO (the default of a splayed save that names no symfile and is not a
+ * partition): COLUMN for each SYM column of more than 65535 distinct
+ * symbols, at most one per two rows (a vocabulary of its own: its strings
+ * in a file of their own, written in string order, so its codes sort and
+ * compare as integers and a per-symbol answer is a table of its own
+ * vocabulary), and for a column that already has a symfile of its own in
+ * the destination; SHARED for the others. */
+typedef enum { RAY_SYMFILE_SHARED = 0, RAY_SYMFILE_COLUMN = 1, RAY_SYMFILE_AUTO = 2 } ray_symfile_t;
 /* The tri-state `index` option of a save: absent builds the automatic
  * indexes, leaving out a generation-2 STR dictionary that would make its
  * file larger than generation 0's (#1094); true builds them and keeps that
@@ -132,7 +143,7 @@ typedef enum { RAY_INDEX_ABSENT = 0, RAY_INDEX_ON = 1, RAY_INDEX_OFF = 2 } ray_i
  * loaded STR column is written without one. */
 ray_err_t ray_splay_save_layout(ray_t* tbl, const char* dir, const char* sym_path,
                                 ray_compress_t mode, ray_symfile_t layout,
-                                ray_index_opt_t index, bool durable);
+                                ray_index_opt_t index, bool durable, bool encode);
 /* Append tbl's rows to the splayed table published in dir, without loading
  * it (#1182): tbl has the target's column names (any order) and types; the
  * target's columns are mapped and streamed with the new rows into a new
@@ -143,9 +154,9 @@ ray_err_t ray_splay_save_layout(ray_t* tbl, const char* dir, const char* sym_pat
  * success, else an owned error. */
 ray_t*    ray_splay_append(ray_t* tbl, const char* dir, const char* sym_path, bool sym_given,
                            ray_index_opt_t index, bool durable);
-/* The `symfile` option of an options dict (NULL or no key: SHARED): the
- * symbol 'shared or 'column, anything else a domain error.  Returns NULL or
- * an owned error. */
+/* The `symfile` option of an options dict (NULL or no key: AUTO): the
+ * symbol 'shared, 'column or 'auto, anything else a domain error.  Returns
+ * NULL or an owned error. */
 ray_t*    ray_symfile_opt_parse(ray_t* opts, ray_symfile_t* layout);
 /* The `index` option of an options dict (NULL or no key: ABSENT): true
  * (ON) or false (OFF), anything else a domain error.  Returns NULL or an
@@ -156,6 +167,9 @@ ray_t*    ray_splay_index_opt_parse(ray_t* opts, ray_index_opt_t* index);
  * a column file, the symfile or a directory, so a crash may lose or tear the
  * write; the renames stay atomic, a reader still sees whole files. */
 ray_t*    ray_splay_durable_opt_parse(ray_t* opts, bool* durable);
+/* The `encode` option of a splayed save (true when absent): false writes
+ * every fixed-width column file as plain rows.  NULL or an owned error. */
+ray_t*    ray_splay_encode_opt_parse(ray_t* opts, bool* encode);
 /* `<dir>/.<name>.sym` into out; false when it does not fit. */
 bool      ray_splay_col_sym_path(char* out, size_t cap, const char* dir,
                                  const char* name, size_t name_len);

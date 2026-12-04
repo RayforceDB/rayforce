@@ -1503,96 +1503,6 @@ static test_result_t test_nested_sym_list_symfile(void) {
 }
 
 /* =========================================================================
- * 33. Untrusted disk attrs are masked: a crafted column file with runtime-
- *     only attr bits (HAS_INDEX / HAS_LINK / SLICE) set and garbage in the
- *     16 aux bytes must never make the loaders route aux as owned pointers
- *     (ray_release_owned_refs would release attacker-controlled memory).
- *     Both the buddy-copy loader (ray_splay_load) and the mmap loader
- *     (ray_read_splayed) must either load cleanly with attrs masked, or
- *     error — but never crash under ASan.
- * ========================================================================= */
-static test_result_t test_untrusted_attrs_masked(void) {
-    const char* dir = ray_test_tmp(TMP_SPLAY_BASE_LIT "/untrusted_attrs");
-    rm_rf(dir);
-
-    int64_t id_a = ray_sym_intern("a", 1);
-    int64_t raw[] = {7, 8, 9};
-    ray_t* col = ray_vec_from_raw(RAY_I64, raw, 3);
-    TEST_ASSERT_NOT_NULL(col);
-    ray_t* tbl = ray_table_new(2);
-    tbl = ray_table_add_col(tbl, id_a, col);
-    TEST_ASSERT_FALSE(RAY_IS_ERR(tbl));
-    TEST_ASSERT_EQ_I(ray_splay_save(tbl, dir, NULL), RAY_OK);
-
-    /* Patch the on-disk header of column "a": garbage "pointer" bytes in
-     * the whole 16-byte aux slot + runtime-only attr bits.  Header layout
-     * (col.c): bytes 0-15 aux, 16 mmod, 17 order, 18 type, 19 attrs. */
-    {
-        char apath[512];
-        snprintf(apath, sizeof(apath), "%s/a", dir);
-        FILE* f = fopen(apath, "rb+");
-        TEST_ASSERT_NOT_NULL(f);
-        /* aux (bytes 0-15) is now fully attacker-controlled garbage — no
-         * magic lives there.  Plant invalid "pointer" bytes across the whole
-         * slot; the loaders must mask runtime attr bits and never route those
-         * bytes as owned pointers.  The version gate is satisfied separately
-         * via the `order` byte (offset 17), set below. */
-        uint8_t garbage[16];
-        memset(garbage, 0xA5, sizeof(garbage)); /* invalid non-NULL ptr bytes */
-        TEST_ASSERT_EQ_I(fseek(f, 0, SEEK_SET), 0);
-        TEST_ASSERT_EQ_I(fwrite(garbage, 1, 16, f), 16);
-        /* `order` byte = the major version so the file passes the gate. */
-        uint8_t ver = RAY_COL_FORMAT_MAJOR;
-        TEST_ASSERT_EQ_I(fseek(f, (long)offsetof(ray_t, order), SEEK_SET), 0);
-        TEST_ASSERT_EQ_I(fwrite(&ver, 1, 1, f), 1);
-        long attrs_off = (long)offsetof(ray_t, attrs);
-        TEST_ASSERT_EQ_I(fseek(f, attrs_off, SEEK_SET), 0);
-        uint8_t attrs = 0;
-        TEST_ASSERT_EQ_I(fread(&attrs, 1, 1, f), 1);
-        attrs |= RAY_ATTR_HAS_INDEX | RAY_ATTR_HAS_LINK | RAY_ATTR_SLICE;
-        TEST_ASSERT_EQ_I(fseek(f, attrs_off, SEEK_SET), 0);
-        TEST_ASSERT_EQ_I(fwrite(&attrs, 1, 1, f), 1);
-        fclose(f);
-    }
-
-    const uint8_t runtime_bits =
-        RAY_ATTR_HAS_INDEX | RAY_ATTR_HAS_LINK | RAY_ATTR_SLICE;
-
-    /* Buddy-copy loader path */
-    ray_t* loaded = ray_splay_load(dir, NULL);
-    TEST_ASSERT_NOT_NULL(loaded);
-    if (!RAY_IS_ERR(loaded)) {
-        ray_t* la = ray_table_get_col(loaded, id_a); /* borrowed */
-        TEST_ASSERT_NOT_NULL(la);
-        TEST_ASSERT_EQ_I(la->attrs & runtime_bits, 0);
-        int64_t* d = (int64_t*)ray_data(la);
-        TEST_ASSERT_EQ_I(d[0], 7);
-        TEST_ASSERT_EQ_I(d[1], 8);
-        TEST_ASSERT_EQ_I(d[2], 9);
-        ray_release(loaded); /* must not release garbage aux pointers */
-    }
-
-    /* mmap loader path */
-    ray_t* mloaded = ray_read_splayed(dir, NULL);
-    TEST_ASSERT_NOT_NULL(mloaded);
-    if (!RAY_IS_ERR(mloaded)) {
-        ray_t* la = ray_table_get_col(mloaded, id_a); /* borrowed */
-        TEST_ASSERT_NOT_NULL(la);
-        TEST_ASSERT_EQ_I(la->attrs & runtime_bits, 0);
-        int64_t* d = (int64_t*)ray_data(la);
-        TEST_ASSERT_EQ_I(d[0], 7);
-        TEST_ASSERT_EQ_I(d[1], 8);
-        TEST_ASSERT_EQ_I(d[2], 9);
-        ray_release(mloaded);
-    }
-
-    ray_release(col);
-    ray_release(tbl);
-    rm_rf(dir);
-    PASS();
-}
-
-/* =========================================================================
  * 33b. A column named "sym" is NOT reserved.  The on-disk symfile is the
  *      dotfile ".sym" (lock ".sym.lk"), so it can never collide with a
  *      user column — a column named "sym" round-trips like any other,
@@ -1819,6 +1729,7 @@ static test_result_t test_per_table_symfile_vocabulary(void) {
         int64_t cnt = -1;
         TEST_ASSERT_EQ_I(fread(&magic, 4, 1, f), 1);
         TEST_ASSERT_EQ_I(fread(&cnt, 8, 1, f), 1);
+        cnt &= (int64_t)0xFFFFFFFF;   /* the count (the high 32 bits: the ordered prefix) */
         fclose(f);
         TEST_ASSERT_EQ_U(magic, 0x4C525453u);
         TEST_ASSERT_EQ_I(cnt, 3);
@@ -1833,7 +1744,7 @@ static test_result_t test_per_table_symfile_vocabulary(void) {
     ray_t* lc = ray_table_get_col_idx(loaded, 0);
     TEST_ASSERT_NOT_NULL(lc);
     TEST_ASSERT_EQ_I(lc->type, RAY_SYM);
-    TEST_ASSERT_EQ_U(lc->attrs & RAY_SYM_W_MASK, RAY_SYM_W8);
+    TEST_ASSERT_EQ_U(ray_sym_w(lc), RAY_SYM_W8);
     struct ray_sym_domain_s* dom = ray_sym_vec_domain(lc);
     TEST_ASSERT(dom != ray_sym_runtime_domain(), "FILE domain attached");
     TEST_ASSERT_EQ_I(ray_sym_domain_count(dom), 3);
@@ -1964,6 +1875,7 @@ static test_result_t test_shared_symfile_domain_identity(void) {
         int64_t cnt = -1;
         TEST_ASSERT_EQ_I(fseek(f, 4, SEEK_SET), 0);
         TEST_ASSERT_EQ_I(fread(&cnt, 8, 1, f), 1);
+        cnt &= (int64_t)0xFFFFFFFF;   /* the count (the high 32 bits: the ordered prefix) */
         fclose(f);
         TEST_ASSERT_EQ_I(cnt, 4);
     }
@@ -1981,8 +1893,8 @@ static test_result_t test_shared_symfile_domain_identity(void) {
     TEST_ASSERT(ray_sym_vec_domain(k1) != ray_sym_runtime_domain(),
                 "FILE domain, not the singleton");
     /* the shared symbol resolves to the SAME position in both tables */
-    int64_t p1 = ray_read_sym(ray_data(k1), 1, RAY_SYM, k1->attrs); /* shr_bb */
-    int64_t p2 = ray_read_sym(ray_data(k2), 0, RAY_SYM, k2->attrs); /* shr_bb */
+    int64_t p1 = ray_read_sym(ray_data(k1), 1, RAY_SYM, ray_sym_w(k1)); /* shr_bb */
+    int64_t p2 = ray_read_sym(ray_data(k2), 0, RAY_SYM, ray_sym_w(k2)); /* shr_bb */
     TEST_ASSERT_EQ_I(p1, p2);
     ray_t* sb = ray_sym_vec_cell(k2, 0);
     TEST_ASSERT_NOT_NULL(sb);
@@ -2036,6 +1948,7 @@ static test_result_t test_empty_sym_table_roundtrip(void) {
         int64_t cnt = -1;
         TEST_ASSERT_EQ_I(fread(&magic, 4, 1, f), 1);
         TEST_ASSERT_EQ_I(fread(&cnt, 8, 1, f), 1);
+        cnt &= (int64_t)0xFFFFFFFF;   /* the count (the high 32 bits: the ordered prefix) */
         fclose(f);
         TEST_ASSERT_EQ_U(magic, 0x4C525453u); /* "STRL" */
         TEST_ASSERT_EQ_I(cnt, 1);
@@ -2340,7 +2253,10 @@ static test_result_t test_splayed_has_nulls_roundtrip(void) {
 
         char sym_path[512];
         snprintf(sym_path, sizeof(sym_path), "%s/.sym", dir);
-        ray_err_t err = ray_splay_save(tbl, dir, sym_path);
+        /* plain rows: the bit as written (an encoding sets it exactly,
+         * and four zeros would be a non-null Const) */
+        ray_err_t err = ray_splay_save_layout(tbl, dir, sym_path, RAY_COMPRESS_ABSENT,
+                                              RAY_SYMFILE_SHARED, RAY_INDEX_ABSENT, true, false);
         TEST_ASSERT_EQ_I(err, RAY_OK);
 
         ray_t* loaded = ray_read_splayed(dir, sym_path);
@@ -2353,7 +2269,7 @@ static test_result_t test_splayed_has_nulls_roundtrip(void) {
         TEST_ASSERT_EQ_I(rcol->attrs & RAY_ATTR_HAS_NULLS, RAY_ATTR_HAS_NULLS);
         if (t == RAY_SYM)
             TEST_ASSERT_EQ_I(ray_read_sym(ray_data(rcol), 0, RAY_SYM,
-                                          rcol->attrs), 0);
+                                          ray_sym_w(rcol)), 0);
 
         ray_release(loaded);
         ray_release(col);
@@ -3257,7 +3173,7 @@ static bool splay_legacy_hash_file(ray_t* col, const char* path) {
     ray_t* r = ray_index_attach_hash(&m);
     ray_heap_set_anon_watermark(wm);
     bool ok = !RAY_IS_ERR(r) &&
-              ray_col_append_index(path, ray_index_payload(m->index), m->len, m->type) == RAY_OK;
+              ray_col_append_index(path, ray_index_payload(ray_vec_index(m)), m->len, m->type) == RAY_OK;
     if (RAY_IS_ERR(r)) ray_error_free(r);
     ray_release(m);
     return ok;
@@ -3309,7 +3225,9 @@ static test_result_t test_save_hash_in_place(void) {
         t1 = ray_table_add_col(t1, nt, th);
         t1 = ray_table_add_col(t1, ns, sh);
         rm_rf(d_auto); unlink(y_auto);
-        TEST_ASSERT_EQ_I(ray_splay_save_mode(t1, d_auto, y_auto, RAY_COMPRESS_OFF), RAY_OK);
+        /* plain rows, as the reference files hold them */
+        TEST_ASSERT_EQ_I(ray_splay_save_layout(t1, d_auto, y_auto, RAY_COMPRESS_OFF,
+                                               RAY_SYMFILE_SHARED, RAY_INDEX_ABSENT, true, false), RAY_OK);
         if (plan == 1) atomic_store(&ray_parallel_flag, 0);
         static const char* cols[2] = { "a", "t" };
         ray_t* vecs[2] = { a, t };
@@ -3317,7 +3235,7 @@ static test_result_t test_save_hash_in_place(void) {
             size_t la = 0, lm = 0;
             uint8_t* fa = splay_read_col_file(d_auto, cols[c], &la);
             uint8_t* fm = splay_legacy_hash_file(vecs[c], refs[c]) ? splay_read_file(refs[c], &lm) : NULL;
-            if (!fa || !fm || la != lm || la <= 32 + (size_t)n * 8 || memcmp(fa, fm, la) != 0) bad++;
+            if (!fa || !fm || la != lm || la <= RAY_HDR_SIZE + (size_t)n * 8 || memcmp(fa, fm, la) != 0) bad++;
             ray_free_raw(fa); ray_free_raw(fm);
             unlink(refs[c]);
         }
@@ -3353,7 +3271,7 @@ static int64_t symfile_count(const char* path) {
     int64_t cnt = -1;
     if (f && fseek(f, 4, SEEK_SET) == 0 && fread(&cnt, 8, 1, f) != 1) cnt = -1;
     if (f) fclose(f);
-    return cnt;
+    return cnt < 0 ? cnt : (cnt & (int64_t)0xFFFFFFFF);   /* the high 32 bits: the ordered prefix */
 }
 static bool path_ends_with(const char* p, const char* tail) {
     size_t n = p ? strlen(p) : 0, k = strlen(tail);
@@ -3401,7 +3319,7 @@ static test_result_t test_per_column_symfiles(void) {
         snprintf(pb, sizeof pb, "%s/.b.sym", dir);
         snprintf(pn, sizeof pn, "%s/.n.sym", dir);
         TEST_ASSERT_EQ_I(ray_splay_save_layout(t, dir, shared, gen ? RAY_COMPRESS_ON : RAY_COMPRESS_OFF,
-                                               RAY_SYMFILE_COLUMN, RAY_INDEX_ABSENT, true), RAY_OK);
+                                               RAY_SYMFILE_COLUMN, RAY_INDEX_ABSENT, true, true), RAY_OK);
         struct stat st;
         TEST_ASSERT_TRUE(stat(shared, &st) != 0);            /* no shared symfile */
         TEST_ASSERT_TRUE(stat(pn, &st) != 0);                /* none for a non-SYM column */
@@ -3615,7 +3533,7 @@ static test_result_t test_save_symfile_appends(void) {
     const char* last[3] = { "appset_1", "appset_new", "appset_newer" };
     for (int k = 0; k < 3; k++) {
         TEST_ASSERT_EQ_I(ray_splay_save_layout(ts[k], dir, sym, RAY_COMPRESS_OFF,
-                                               RAY_SYMFILE_COLUMN, RAY_INDEX_ABSENT, true), RAY_OK);
+                                               RAY_SYMFILE_COLUMN, RAY_INDEX_ABSENT, true, true), RAY_OK);
         if (k) TEST_ASSERT_TRUE(sym_set_reads_back(dir, NULL, N, last[k]));
     }
     ray_release(t0); ray_release(t1); ray_release(t2);
@@ -3674,7 +3592,6 @@ const test_entry_t splay_entries[] = {
     { "splay/save_sweeps_stale",          test_save_sweeps_stale_and_skips_sym, splay_setup, splay_teardown },
     { "splay/torn_write_heals",           test_torn_write_heals,                splay_setup, splay_teardown },
     { "splay/nested_sym_list_symfile",    test_nested_sym_list_symfile,         splay_setup, splay_teardown },
-    { "splay/untrusted_attrs_masked",     test_untrusted_attrs_masked,          splay_setup, splay_teardown },
     { "splay/sym_col_name_allowed",       test_sym_col_name_allowed,            splay_setup, splay_teardown },
     { "splay/per_table_symfile_vocab",    test_per_table_symfile_vocabulary,    splay_setup, splay_teardown },
     { "splay/restart_reload_divergent",   test_restart_reload_divergent_global, splay_setup, splay_teardown },

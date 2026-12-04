@@ -347,7 +347,7 @@ void fp_eval_cmp(const fp_cmp_t* p, int64_t start, int64_t end,
     if (p->typed_compare) {
         for (int64_t r = start; r < end; r++) {
             bool an = p->col_obj ? ray_vec_is_null(p->col_obj, r)
-                                 : ray_raw_is_null(ct, p->col_attrs, p->col_base, r);
+                                 : ray_raw_is_null(ct, p->col_sym_w, p->col_base, r);
             bool bn = p->constant_null;
             int cmp;
             if (an || bn) cmp = an == bn ? 0 : an ? -1 : 1;
@@ -368,10 +368,10 @@ void fp_eval_cmp(const fp_cmp_t* p, int64_t start, int64_t end,
             } else if (p->float_compare) {
                 double v = ct == RAY_F32 ? ((const float*)p->col_base)[r]
                     : ct == RAY_F64 ? ((const double*)p->col_base)[r]
-                    : (double)read_col_i64(p->col_base, r, ct, p->col_attrs);
+                    : (double)read_col_i64(p->col_base, r, ct, p->col_sym_w);
                 cmp = (v > p->fval) - (v < p->fval);
             } else {
-                int64_t v = read_col_i64(p->col_base, r, ct, p->col_attrs);
+                int64_t v = read_col_i64(p->col_base, r, ct, p->col_sym_w);
                 cmp = (v > cval) - (v < cval);
             }
             switch (op) {
@@ -402,10 +402,9 @@ void fp_eval_cmp(const fp_cmp_t* p, int64_t start, int64_t end,
      * kernels rank a null below every value (null != c, null < c,
      * null <= c are TRUE), so a chunk holding a null is never decided
      * all-pass for EQ/GT/GE nor all-fail for NE/LT/LE from extrema. */
-    if (p->col_obj && (p->col_obj->attrs & RAY_ATTR_HAS_INDEX) &&
-        p->col_obj->index)
+    if (p->col_obj && ray_vec_index(p->col_obj))
     {
-        ray_index_t* ix = ray_index_payload(p->col_obj->index);
+        ray_index_t* ix = ray_index_payload(ray_vec_index(p->col_obj));
         if (ix->kind == RAY_IDX_CHUNK_ZONE &&
             ix->built_for_len == p->col_obj->len &&
             !ix->u.chunk_zone.is_f64 &&
@@ -805,9 +804,9 @@ static ray_t* fp_bind_view(const fp_cmp_t* c, int64_t start, int64_t n,
     }
     ray_t* rd = ray_col_src_ready(c->src);
     if (rd && !RAY_IS_PARTED(rd->type)) {
-        ray_t* own = (rd->attrs & RAY_ATTR_SLICE) ? rd->slice_parent : rd;
-        out->col_attrs = rd->attrs;
-        out->col_esz = ray_sym_elem_size(rd->type, rd->attrs);
+        ray_t* own = ray_is_view(rd) ? rd->slice_parent : rd;
+        out->col_sym_w = ray_sym_w(rd);
+        out->col_esz = ray_sym_elem_size(rd->type, ray_sym_w(rd));
         out->col_base = (const char*)ray_data(rd) + (size_t)start * out->col_esz;
         out->col_pool = (rd->type == RAY_STR && own->str_pool && !RAY_IS_ERR(own->str_pool))
                       ? (const char*)ray_data(own->str_pool) : NULL;
@@ -838,8 +837,8 @@ static ray_t* fp_bind_view(const fp_cmp_t* c, int64_t start, int64_t n,
     out->col_base = v.data;
     out->col_pool = v.str_pool;
     out->col_obj = NULL;
-    out->col_attrs = v.attrs;
-    out->col_esz = ray_sym_elem_size(v.type, v.attrs);
+    out->col_sym_w = v.sym_w;
+    out->col_esz = ray_sym_elem_size(v.type, v.sym_w);
     return NULL;
 }
 
@@ -892,7 +891,7 @@ ray_t* fp_eval_pred_rs(const fp_pred_t* p, int64_t start, int64_t end,
  * test; an encoded source answers from its directory null counts (exact),
  * never a decode. */
 static int fp_src_has_nulls(const ray_col_src_t* s) {
-    if (s->obj->type != RAY_ENCCOL && ray_is_vec(s->obj)) return ray_vec_has_nulls(s->obj);
+    if (!ray_is_stored(s->obj) && ray_is_vec(s->obj)) return ray_vec_has_nulls(s->obj);
     return s->may_null;
 }
 
@@ -926,8 +925,8 @@ static int fp_src_plain(ray_col_src_t* s, ray_t** col, ray_t** err) {
 static int fp_bind_fields(ray_col_src_t* src, fp_cmp_t* out, ray_t** err) {
     if (out->enc) {
         out->col_type  = src->type;
-        out->col_attrs = src->attrs;
-        out->col_esz   = ray_sym_elem_size(src->type, src->attrs);
+        out->col_sym_w = src->sym_w;
+        out->col_esz   = ray_sym_elem_size(src->type, src->sym_w);
         out->col_base  = NULL;
         out->col_obj   = NULL;
         out->col_len   = src->len;
@@ -936,12 +935,12 @@ static int fp_bind_fields(ray_col_src_t* src, fp_cmp_t* out, ray_t** err) {
     ray_t* col = NULL;
     if (fp_src_plain(src, &col, err) != 0) return -1;     /* ready-only */
     out->col_type  = col->type;
-    out->col_attrs = col->attrs;
-    out->col_esz   = ray_sym_elem_size(col->type, col->attrs);
+    out->col_sym_w = ray_sym_w(col);
+    out->col_esz   = ray_sym_elem_size(col->type, ray_sym_w(col));
     out->col_base  = ray_data(col);
     out->col_obj   = col;
     out->col_len   = col->len;
-    ray_t* own = (col->attrs & RAY_ATTR_SLICE) ? col->slice_parent : col;
+    ray_t* own = ray_is_view(col) ? col->slice_parent : col;
     out->col_pool  = (col->type == RAY_STR && own->str_pool && !RAY_IS_ERR(own->str_pool))
                    ? (const char*)ray_data(own->str_pool) : NULL;
     return 0;
@@ -1074,11 +1073,11 @@ static int fp_compile_cmp(ray_graph_t* g, ray_op_t* pred_op, ray_t* tbl,
         if (code != -2) {              /* never for an encoded source (no dictionary) */
             ray_t* col = NULL;
             if (fp_src_plain(src, &col, err) != 0) return -1;
-            ray_index_t* dix = ray_index_payload(col->index);
+            ray_index_t* dix = ray_index_payload(ray_vec_index(col));
             ray_t* codes = dix->u.dict.codes;
             if (!codes || RAY_IS_ERR(codes) || codes->len != col->len) return -1;
             out->col_type     = RAY_I32;        /* compare codes as int32 */
-            out->col_attrs    = 0;
+            out->col_sym_w    = 0;
             out->col_esz      = 4;
             out->col_base     = ray_data(codes);
             out->col_obj      = codes;
@@ -1092,14 +1091,14 @@ static int fp_compile_cmp(ray_graph_t* g, ray_op_t* pred_op, ray_t* tbl,
         /* a generation-2 single-file column with a persisted DICT (P6b),
          * materialized or not: its codes, read from the mapping by range
          * (fp_bind_view); "" is an entry, so the null rows compare exactly */
-        ray_enccol_t* de = (src->obj && src->obj->type == RAY_ENCCOL) ? ray_enccol_of(src->obj) : NULL;
+        ray_enccol_t* de = (src->obj && ray_is_stored(src->obj)) ? ray_enccol_of(src->obj) : NULL;
         int64_t dc = -2;
         if (ray_enccol_has_idict(de)) {
             ray_t* ce = ray_enccol_idict_code(de, ray_str_ptr(cv_str), ray_str_len(cv_str), &dc);
             if (ce) { *err = ce; return -1; }
         }
         if (dc >= -1) {                    /* -2: no DICT after all, the typed leg below */
-            out->col_type = RAY_I32; out->col_attrs = 0; out->col_esz = 4;
+            out->col_type = RAY_I32; out->col_sym_w = 0; out->col_esz = 4;
             out->col_base = NULL; out->col_obj = NULL; out->col_len = src->len;
             out->typed_compare = 0;
             out->enc = true; out->idict = de;

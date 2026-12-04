@@ -126,6 +126,19 @@
 /* Same on-disk format constant as src/table/sym.c (private there). */
 #define DOMAIN_STRL_MAGIC 0x4C525453U /* "STRL" */
 
+/* The header's 8-byte count word: the entry count in its low 32 bits (a
+ * file holds at most UINT32_MAX entries), the ordered prefix (domain.h,
+ * ray_sym_domain_ordered) in the high 32: positions below it hold their
+ * strings in ascending byte order.  A file written before any order was
+ * known, or by a writer that knows none, has 0 there. */
+static inline int64_t dom_hdr_count(int64_t w) { return w < 0 ? -1 : (int64_t)((uint64_t)w & 0xFFFFFFFFu); }
+static inline int64_t dom_hdr_ord(int64_t w)   { return w < 0 ? 0 : (int64_t)((uint64_t)w >> 32); }
+static inline int64_t dom_hdr_word(int64_t count, int64_t ord) {
+    if (ord > count) ord = count;
+    if (ord < 0) ord = 0;
+    return (int64_t)((uint64_t)count | ((uint64_t)ord << 32));
+}
+
 /* A compressed symfile, "STRZ": the STRL header, then the FSST symbol table
  * the records are coded with (fixed size: the symbol count, 255 lengths,
  * 255 symbols of 8 bytes), then one record per entry, [u32 coded length |
@@ -393,6 +406,12 @@ struct ray_sym_domain_s {
 
     /* FILE: the bytes of the file read whole at open (ray_sym_domain_preload); 0: lazy */
     size_t    preloaded;
+
+    /* FILE: positions [0, ordered) hold their strings in ascending byte
+     * order (ray_sym_domain_ordered); raised by the writer that interned
+     * them so and by the loads of columns that vouch for it.  Positions
+     * are permanent, so the prefix stays ordered whatever is appended. */
+    _Atomic(int64_t) ordered;
 
     struct ray_sym_domain_s* next; /* cache chain */
 };
@@ -1820,7 +1839,7 @@ static bool dom_extend_from_file_locked(ray_sym_domain_t* d, size_t st_size) {
     if (count != d->disk_count) return false;       /* our tail is dirty */
 
     uint64_t hino;
-    int64_t fresh_count = dom_header_count(d->path, &hino);   /* before the map: see there */
+    int64_t fresh_count = dom_header_count(d->path, &hino);   /* the word, before the map: see there */
     dom_event(RAY_SYM_DOMAIN_EV_HEADER, d->path);
     size_t map_size = 0;
     ray_file_id_t nid;
@@ -1830,8 +1849,13 @@ static bool dom_extend_from_file_locked(ray_sym_domain_t* d, size_t st_size) {
     const uint8_t* nbase = (const uint8_t*)map;     /* new image bytes */
 
     bool ok = map_size >= 12 && dom_rd32(nbase) == DOMAIN_STRL_MAGIC;
-    if (ok) fresh_count = dom_map_count(nbase, &nid, fresh_count, hino);
-    if (ok) ok = fresh_count >= count && fresh_count <= (int64_t)UINT32_MAX;
+    int64_t fresh_ord = 0;
+    if (ok) {
+        int64_t hw = dom_map_count(nbase, &nid, fresh_count, hino);
+        fresh_count = dom_hdr_count(hw);
+        fresh_ord = dom_hdr_ord(hw);
+        ok = fresh_count >= count && fresh_count <= (int64_t)UINT32_MAX;
+    }
 
     /* Position-0 reservation also holds for externally grown files: the
      * first record of a non-empty file must be the empty string. */
@@ -2051,6 +2075,7 @@ static bool dom_extend_from_file_locked(ray_sym_domain_t* d, size_t st_size) {
     /* Failure, or nothing actually new (size-only change): drop the fresh
      * table and the new mapping; keep the existing image. */
     if (ok && fresh_count == count) { d->disk_size = st_size; d->disk_end = nb->end; d->disk_id = nid; }
+    if (ok) ray_sym_domain_note_ordered(d, fresh_ord);   /* the writer's ordered prefix */
     ray_sys_free(nb);
     if (nixm) ray_vm_unmap_file(nixm, nixs);
     if (nixh) ray_vm_unmap_file(nixh, nixhs);
@@ -2225,7 +2250,7 @@ static ray_sym_domain_t* dom_open_impl(const char* path, bool create) {
              * has grown by them, though its size has not. */
             uint64_t hino;
             bool counted_tail = cur_size == d->disk_size && d->disk_size > d->disk_end &&
-                                dom_header_count(rpath, &hino) != d->disk_count;
+                                dom_hdr_count(dom_header_count(rpath, &hino)) != d->disk_count;
             bool replaced_same_size = !counted_tail && cur_size == d->disk_size &&
                                       dom_file_id_changed(&d->disk_id, &current_id);
             if (replaced_same_size ||
@@ -2276,15 +2301,15 @@ static ray_sym_domain_t* dom_open_impl(const char* path, bool create) {
          * (the sparse record index above), from the index file when it is
          * valid, so opening reads only the index and the records after it. */
         uint64_t hino;
-        int64_t hcount = dom_header_count(rpath, &hino);   /* before the map: see there */
+        int64_t hcount = dom_header_count(rpath, &hino);   /* the word, before the map: see there */
         dom_event(RAY_SYM_DOMAIN_EV_HEADER, rpath);
         d->map = ray_vm_map_file_id(rpath, &d->map_size, &d->map_id);
         d->disk_id = d->map_id;
         if (d->map) dom_event(RAY_SYM_DOMAIN_EV_MAPPED, rpath);
-        int64_t count = -1;
+        int64_t count = -1, hw = -1;
         const uint8_t* m = (const uint8_t*)d->map;
         if (m && d->map_size >= 12 && dom_rd32(m) == DOMAIN_STRL_MAGIC)
-            count = dom_map_count(m, &d->map_id, hcount, hino);
+            hw = dom_map_count(m, &d->map_id, hcount, hino);
         if (m && d->map_size >= DOM_Z_REC0 && dom_rd32(m) == DOMAIN_STRZ_MAGIC) {
             /* a compressed file: its symbol table (and the encoder's index,
              * for appends) is copied out of the header */
@@ -2294,9 +2319,12 @@ static ray_sym_domain_t* dom_open_impl(const char* path, bool create) {
                 memcpy(d->z, m + 12, DOM_Z_TAB);
                 ray_fsst_index_build(d->z, d->zix);
                 d->rec0 = DOM_Z_REC0;
-                count = dom_map_count(m, &d->map_id, hcount, hino);
+                hw = dom_map_count(m, &d->map_id, hcount, hino);
             }
         }
+        count = dom_hdr_count(hw);
+        atomic_store_explicit(&d->ordered, dom_hdr_ord(hw) < count ? dom_hdr_ord(hw) : count,
+                              memory_order_relaxed);
         if (count < 0 || count > (int64_t)UINT32_MAX || !dom_index_image(d, count)) {
             dom_destroy(d);
             return NULL;
@@ -3498,6 +3526,20 @@ int64_t ray_sym_domain_count(ray_sym_domain_t* dom) {
     return atomic_load_explicit(&dom->count, memory_order_acquire);
 }
 
+int64_t ray_sym_domain_ordered(const ray_sym_domain_t* dom) {
+    if (!dom || dom->kind != DOM_FILE) return 0;
+    return atomic_load_explicit(&((ray_sym_domain_t*)dom)->ordered, memory_order_relaxed);
+}
+
+void ray_sym_domain_note_ordered(ray_sym_domain_t* dom, int64_t n) {
+    if (!dom || dom->kind != DOM_FILE || n <= 0) return;
+    int64_t c = atomic_load_explicit(&dom->count, memory_order_acquire);
+    if (n > c) n = c;
+    int64_t o = atomic_load_explicit(&dom->ordered, memory_order_relaxed);
+    while (o < n && !atomic_compare_exchange_weak_explicit(&dom->ordered, &o, n,
+                                                           memory_order_relaxed, memory_order_relaxed)) {}
+}
+
 const char* ray_sym_domain_path(ray_sym_domain_t* dom) {
     if (!dom || dom->kind == DOM_RUNTIME) return NULL;
     return dom->path;
@@ -3627,7 +3669,7 @@ ray_err_t ray_sym_domain_flush(ray_sym_domain_t* dom, bool durable) {
                 if (!vf || fread(&magic, 4, 1, vf) != 1 ||
                     fread(&fcount, 8, 1, vf) != 1 ||
                     magic != (dom->z ? DOMAIN_STRZ_MAGIC : DOMAIN_STRL_MAGIC) ||
-                    fcount != disk_count)
+                    dom_hdr_count(fcount) != disk_count)
                     ok = false;
                 if (vf) fclose(vf);
             }
@@ -3652,8 +3694,9 @@ ray_err_t ray_sym_domain_flush(ray_sym_domain_t* dom, bool durable) {
         /* a compressed file keeps its header (the symbol table) and codes
          * the new records with it */
         uint32_t magic = dom->z && base_count > 0 ? DOMAIN_STRZ_MAGIC : DOMAIN_STRL_MAGIC;
+        int64_t hw = dom_hdr_word(count, ray_sym_domain_ordered(dom));
         err = RAY_OK;
-        if (fwrite(&magic, 4, 1, f) != 1 || fwrite(&count, 8, 1, f) != 1)
+        if (fwrite(&magic, 4, 1, f) != 1 || fwrite(&hw, 8, 1, f) != 1)
             err = RAY_ERR_IO;
         written_size = 12;
         if (err == RAY_OK && base_count > 0) {
@@ -3855,7 +3898,8 @@ ray_err_t ray_sym_domain_flush_append(ray_sym_domain_t* dom, bool durable) {
     uint32_t fmagic = 0;
     int64_t fcount = -1;
     if (fread(&fmagic, 4, 1, f) != 1 || fread(&fcount, 8, 1, f) != 1 ||
-        fmagic != (dom->z ? DOMAIN_STRZ_MAGIC : DOMAIN_STRL_MAGIC) || fcount != disk_count) {
+        fmagic != (dom->z ? DOMAIN_STRZ_MAGIC : DOMAIN_STRL_MAGIC) ||
+        dom_hdr_count(fcount) != disk_count) {
         fclose(f);
         ray_file_unlock(lock_fd);
         ray_file_close(lock_fd);
@@ -3905,20 +3949,25 @@ ray_err_t ray_sym_domain_flush_append(ray_sym_domain_t* dom, bool durable) {
     /* The count is the commit point: a durable flush has the records on
      * media before it is written, so a power loss leaves either the old
      * count (the records past it are ignored by the next open) or a count
-     * whose records are all there. */
+     * whose records are all there.  The word carries the ordered prefix
+     * with it (dom_hdr_word). */
     if (err == RAY_OK && fflush(f) != 0) err = RAY_ERR_IO;
     if (err == RAY_OK && durable) err = dom_sync_path(dom->path);
     bool counted = false, cut = false;
+    int64_t ord = ray_sym_domain_ordered(dom);
     if (err == RAY_OK) {
-        if (!dom_fseek(f, 4) || fwrite(&count, 8, 1, f) != 1 || fflush(f) != 0) err = RAY_ERR_IO;
+        int64_t hw = dom_hdr_word(count, ord);
+        if (!dom_fseek(f, 4) || fwrite(&hw, 8, 1, f) != 1 || fflush(f) != 0) err = RAY_ERR_IO;
         else counted = true;
     }
     if (counted) dom_event(RAY_SYM_DOMAIN_EV_COUNT, dom->path);
     /* Failed before the count: the file goes back to what it was, the old
      * count over the old records and the new bytes cut (best effort), so a
      * retry finds it at its persisted size. */
-    if (err != RAY_OK && !counted)
-        cut = dom_fseek(f, 4) && fwrite(&disk_count, 8, 1, f) == 1 && dom_ftruncate(f, (int64_t)disk_end);
+    if (err != RAY_OK && !counted) {
+        int64_t ohw = dom_hdr_word(disk_count, ord);
+        cut = dom_fseek(f, 4) && fwrite(&ohw, 8, 1, f) == 1 && dom_ftruncate(f, (int64_t)disk_end);
+    }
     /* start writing the new records back now, so a later durable flush
      * waits for little */
     if (err == RAY_OK && !durable)
@@ -4027,8 +4076,9 @@ ray_err_t ray_sym_domain_compress(const char* path) {
     size_t size = 0;
     ray_file_id_t id;
     const uint8_t* map = (const uint8_t*)ray_vm_map_file_id(rpath, &size, &id);
-    int64_t count = -1;
-    if (map && size >= 12 && dom_rd32(map) == DOMAIN_STRL_MAGIC) memcpy(&count, map + 4, 8);
+    int64_t count = -1, hword = -1;
+    if (map && size >= 12 && dom_rd32(map) == DOMAIN_STRL_MAGIC) memcpy(&hword, map + 4, 8);
+    count = dom_hdr_count(hword);
     if (count <= 0 || count > (int64_t)UINT32_MAX) {
         /* not a plain symfile with entries (a compressed one stays as it is) */
         if (map) ray_vm_unmap_file((void*)map, size);
@@ -4094,7 +4144,7 @@ ray_err_t ray_sym_domain_compress(const char* path) {
     if (f) {
         ray_fsst_index_build(t, tix);
         uint32_t magic = DOMAIN_STRZ_MAGIC;
-        if (fwrite(&magic, 4, 1, f) != 1 || fwrite(&count, 8, 1, f) != 1 ||
+        if (fwrite(&magic, 4, 1, f) != 1 || fwrite(&hword, 8, 1, f) != 1 ||
             fwrite(t, 1, DOM_Z_TAB, f) != DOM_Z_TAB)
             err = RAY_ERR_IO;
         /* windows of chunks of some 2 MiB of records, coded in parallel and
@@ -4171,9 +4221,9 @@ void ray_sym_audit_cell(ray_t* vec, int64_t row, int64_t pos, ray_t* resolved) {
     if (resolved != NULL && pos >= 0 && pos < count) return;
 
     fprintf(stderr,
-            "rayforce: RAY_SYM_AUDIT violation: vec=%p type=%d attrs=0x%02x "
+            "rayforce: RAY_SYM_AUDIT violation: vec=%p type=%d attrs=0x%02x enc=0x%02x "
             "len=%lld row=%lld pos=%lld domain=%p (%s) count=%lld resolved=%p\n",
-            (void*)vec, (int)vec->type, (unsigned)vec->attrs,
+            (void*)vec, (int)vec->type, (unsigned)vec->attrs, (unsigned)vec->enc,
             (long long)vec->len, (long long)row, (long long)pos,
             (void*)dom,
             dom == ray_sym_runtime_domain() ? "runtime"

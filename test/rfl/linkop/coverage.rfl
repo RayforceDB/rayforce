@@ -3,8 +3,8 @@
 ;; Targets the regions NOT exercised by test/test_link.c:
 ;;   - ray_col_link_fn error paths (lines 291, 293)
 ;;   - ray_link_attach: null/error-vec guard (line 42)
-;;   - ray_link_attach: HAS_INDEX branch (lines 90-92)
-;;   - ray_link_detach: HAS_INDEX branch (lines 113-115)
+;;   - ray_link_attach on an indexed column
+;;   - ray_link_detach on an indexed column
 ;;   - ray_link_deref: I32 link column path (lines 216-218)
 ;;   - ray_link_deref: negative rid -> null (lines 227-229)
 ;;   - ray_link_deref: RAY_F64 null sentinel (lines 240-244)
@@ -15,7 +15,7 @@
 ;; NOTE: target_sym_id < 0 guard (line 51) is unreachable from RFL because
 ;; sym IDs produced by interning are always >= 0.  Covered via C API
 ;; in test_link.c.  The slice-attach guard (line 49) is also unreachable
-;; from RFL since no public RFL surface produces a RAY_ATTR_SLICE vector.
+;; from RFL since no public RFL surface produces a a View encoding (enc = RAY_VENC_VIEW) vector.
 
 (.sys.exec "rm -f /tmp/rfl_linkop_*.csv")
 
@@ -37,15 +37,15 @@
 (.col.link 'no_such_table 3.14)     !- type
 
 ;; ════════════════════════════════════════════════════════════════════════════
-;; ray_link_attach: HAS_INDEX branch (lines 90-92)
+;; ray_link_attach on an indexed column
 ;; Attach a link to a column that ALREADY has an accelerator index.
-;; The HAS_INDEX branch memcpy's target_sym_id into ix->saved_aux[8]
-;; so that a future index-drop restores the link metadata correctly.
+;; The link (ctx) and the index (sidecar) have separate header slots, so
+;; both survive.
 ;; ════════════════════════════════════════════════════════════════════════════
 
 (set dim_ai (table [id age] (list [100 200 300] [18 25 42])))
 
-;; Build index first, then attach link — exercises the HAS_INDEX branch.
+;; Build index first, then attach link.
 (set rids_ai [2 0 1 2])
 (set indexed_ai (.idx.zone rids_ai))
 (.idx.has? indexed_ai)          -- true
@@ -55,9 +55,8 @@
 both_ai.age                     -- [42 18 25 42]
 
 ;; ════════════════════════════════════════════════════════════════════════════
-;; ray_link_detach: HAS_INDEX branch (lines 113-115)
+;; ray_link_detach on an indexed column
 ;; Detach the link while an index is still attached.
-;; The HAS_INDEX branch memset-clears saved_aux[8..15].
 ;; Index must survive; link must be gone.
 ;; ════════════════════════════════════════════════════════════════════════════
 

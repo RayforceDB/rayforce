@@ -246,7 +246,7 @@ int64_t ray_hll_estimate(const ray_hll_t* h) {
 typedef struct {
     const ray_t*  vec;
     int8_t        type;
-    uint8_t       attrs;
+    uint8_t       sym_w;
     bool          has_nulls;
     ray_hll_t*    shards;          /* [n_workers] — one HLL per worker */
     uint8_t       p;
@@ -312,7 +312,7 @@ static void cda_scalar_fn(void* raw, uint32_t worker_id, int64_t start, int64_t 
         /* SYM is width-encoded — sym id 0 is the canonical empty-string
          * sentinel (treat as null), every other id is a real distinct
          * value, so hash the id directly. */
-        uint8_t w = c->attrs & RAY_SYM_W_MASK;
+        uint8_t w = c->sym_w;
         if (w == RAY_SYM_W64) {
             const int64_t* d = (const int64_t*)base;
             for (int64_t r = start; r < end; r++) {
@@ -390,7 +390,7 @@ ray_t* ray_count_distinct_approx(ray_t* x) {
     cda_scalar_ctx_t ctx = {
         .vec = x,
         .type = t,
-        .attrs = x->attrs,
+        .sym_w = ray_sym_w(x),
         .has_nulls = ray_vec_may_have_nulls(x),
         .shards = shards,
         .p = RAY_HLL_DEFAULT_P,
@@ -433,7 +433,7 @@ ray_t* ray_count_distinct_approx(ray_t* x) {
 typedef struct {
     const ray_t*   vec;
     int8_t         type;
-    uint8_t        attrs;
+    uint8_t        sym_w;
     bool           has_nulls;
     const int64_t* idx_buf;
     const int64_t* offsets;
@@ -510,7 +510,7 @@ static void cda_pg_buf_task(void* raw, uint32_t worker_id, int64_t start, int64_
                 ray_hll_add(&sk, ray_hash_f64(v));
             }
         } else if (RAY_IS_SYM(t)) {
-            uint8_t w = c->attrs & RAY_SYM_W_MASK;
+            uint8_t w = c->sym_w;
             if (w == RAY_SYM_W64) {
                 const int64_t* d = (const int64_t*)base;
                 for (int64_t k = s; k < e; k++) {
@@ -568,7 +568,7 @@ int ray_count_distinct_approx_pg_buf(ray_t* src,
     cda_pg_buf_ctx_t ctx = {
         .vec = src,
         .type = t,
-        .attrs = src->attrs,
+        .sym_w = ray_sym_w(src),
         .has_nulls = ray_vec_may_have_nulls(src),
         .idx_buf = idx_buf,
         .offsets = offsets,
@@ -621,7 +621,7 @@ typedef struct {
     int64_t          n_rows;
     int64_t          n_groups;
     int8_t           type;
-    uint8_t          attrs;
+    uint8_t          sym_w;
     bool             has_nulls;
     uint8_t          p;
     uint32_t         m;
@@ -691,7 +691,7 @@ static void cda_pg_stream_task(void* raw, uint32_t worker_id,
             ray_hll_add(&bank[gid], ray_hash_f64(v));
         }
     } else if (RAY_IS_SYM(t)) {
-        uint8_t w = c->attrs & RAY_SYM_W_MASK;
+        uint8_t w = c->sym_w;
         if (w == RAY_SYM_W64) {
             const int64_t* d = (const int64_t*)base;
             for (int64_t r = start; r < end; r++) {
@@ -815,7 +815,7 @@ int ray_count_distinct_approx_pg_stream(ray_t* src,
         .n_rows   = n_rows,
         .n_groups = n_groups,
         .type     = t,
-        .attrs    = src->attrs,
+        .sym_w    = ray_sym_w(src),
         .has_nulls = ray_vec_may_have_nulls(src),
         .p        = p,
         .m        = m,

@@ -470,7 +470,7 @@ static test_result_t test_has_nulls_parted(void) {
     s1->attrs |= RAY_ATTR_HAS_NULLS;
     ray_t* w = ray_alloc(2 * sizeof(ray_t*));
     w->type = RAY_PARTED_BASE + RAY_I64; w->len = 2; w->attrs = 0;
-    memset(w->aux, 0, 16);
+    ray_hdr_clear_ext(w);
     ((ray_t**)ray_data(w))[0] = s0; ((ray_t**)ray_data(w))[1] = s1;
     ray_t* t = ray_table_new(1);
     t = ray_table_add_col(t, ray_sym_intern("p", 1), w);
@@ -523,11 +523,11 @@ static test_result_t test_parted_gen2_loads(void) {
 }
 
 static uint8_t file_gen(const char* path) {
-    uint8_t h[32] = {0};
+    uint8_t h[RAY_HDR_SIZE] = {0};
     FILE* f = fopen(path, "rb");
     if (!f) return 255;
-    size_t n = fread(h, 1, 32, f); fclose(f);
-    if (n != 32) return 255;
+    size_t n = fread(h, 1, RAY_HDR_SIZE, f); fclose(f);
+    if (n != RAY_HDR_SIZE) return 255;
     int g = ray_col_gen_of(h);
     return g < 0 ? 254 : (uint8_t)g;
 }
@@ -605,7 +605,7 @@ static test_result_t test_matrix_sym_remap(void) {
     for (int o = 0; o < 2; o++) {
         ray_t* r = ray_col_load_dom(outs[o], B);
         TEST_ASSERT_FMT(r && !RAY_IS_ERR(r), "reload %s", outs[o]);
-        TEST_ASSERT_EQ_I(r->attrs & RAY_SYM_W_MASK, RAY_SYM_W16);
+        TEST_ASSERT_EQ_I(ray_sym_w(r), RAY_SYM_W16);
         for (int64_t i = 0; i < 5000; i++) {
             ray_t* s0 = ray_sym_vec_cell(v, i); ray_t* s1 = ray_sym_vec_cell(r, i);
             TEST_ASSERT_TRUE(ray_str_len(s0) == ray_str_len(s1) &&
@@ -637,7 +637,7 @@ static test_result_t test_str_const_distinct_offsets(void) {
     TEST_ASSERT_EQ_I(ray_col_save_gen(v, ray_test_tmp(CS_TMP "/sc"), 2), RAY_OK);
     ray_t* c = ray_col_mmap(ray_test_tmp(CS_TMP "/sc"));
     TEST_ASSERT_TRUE(c && !RAY_IS_ERR(c));
-    ray_enc_desc_t d0; memcpy(&d0, ray_enccol_of(c)->base + 160, 48);
+    ray_enc_desc_t d0; memcpy(&d0, ray_enccol_of(c)->base + RAY_ENC_DIR_OFF + 64, 48);
     TEST_ASSERT_EQ_I(d0.encoding, RAY_ENC_CONST);
     ray_t* m = ray_enccol_materialize(c);
     TEST_ASSERT_TRUE(m && !RAY_IS_ERR(m));
@@ -795,7 +795,7 @@ static test_result_t test_write_sym_domains(void) {
     TEST_ASSERT_EQ_I(save_ctx(enc, ray_test_tmp(CS_TMP "/same"), 2, A), RAY_OK);
     size_t na, nb; uint8_t* a = slurp(ray_test_tmp(CS_TMP "/pa"), &na); uint8_t* b = slurp(ray_test_tmp(CS_TMP "/same"), &nb);
     TEST_ASSERT_TRUE(a && b && na == nb && memcmp(a, b, na) == 0);
-    uint32_t rc; memcpy(&rc, b + 20, 4);
+    uint32_t rc; memcpy(&rc, b + offsetof(ray_t, rc), 4);
     TEST_ASSERT_EQ_I(rc, 4); free(a); free(b);
     ray_t* r = ray_col_load_dom(ray_test_tmp(CS_TMP "/same"), A);
     TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r) && (r->attrs & RAY_ATTR_SORTED));
@@ -1007,7 +1007,7 @@ static test_result_t test_matrix_parted_indexed(void) {
         ray_t* z0 = ray_table_col(t0, ray_sym_intern("z", 1));
         TEST_ASSERT_EQ_I(ray_index_kind(z0), RAY_IDX_ZONE);
         ray_t* u0 = ray_table_col(t0, ray_sym_intern("u", 1));
-        TEST_ASSERT_TRUE(ray_index_has(u0) && (ray_index_payload(u0->index)->markers & RAY_MARK_UNIQUE));
+        TEST_ASSERT_TRUE(ray_index_has(u0) && (ray_index_payload(ray_vec_index(u0))->markers & RAY_MARK_UNIQUE));
         ray_release(t0);
     }
     ray_t* pt = ray_read_parted(ray_test_tmp(CS_TMP "/mp2"), "t");
@@ -1069,7 +1069,7 @@ static test_result_t test_staged_and_sym(void) {
 }
 
 /* Preflight admits a single encoded column but keeps refusing parted kinds
- * (a parted RAY_ENCCOL and a plain parted wrapper) and the partition key
+ * (a parted Stored vector and a plain parted wrapper) and the partition key
  * column: they have no single-file form.  A splayed save of a table
  * carrying one streams it a segment at a time (#1182): the column comes to
  * every partition's rows, in the generation the mode asks for, and nothing
@@ -1123,7 +1123,7 @@ static test_result_t test_save_streams_parted_kinds(void) {
     TEST_ASSERT_EQ_I(ray_col_save_gen(v, ray_test_tmp(CS_TMP "/one"), 2), RAY_OK);
     ray_release(v);
     ray_t* e = ray_col_mmap(ray_test_tmp(CS_TMP "/one"));
-    TEST_ASSERT_TRUE(e && !RAY_IS_ERR(e) && e->type == RAY_ENCCOL);
+    TEST_ASSERT_TRUE(e && !RAY_IS_ERR(e) && ray_is_stored(e));
     TEST_ASSERT_EQ_I(ray_col_save_preflight(e), RAY_OK);
     ray_release(e);
     PASS();
@@ -1207,8 +1207,8 @@ static test_result_t test_merge_mixed_widths(void) {
     TEST_ASSERT_TRUE(e1 && e2);
     ray_col_meta_t m1, m2;
     TEST_ASSERT_TRUE(ray_col_meta_of(e1, &m1) && ray_col_meta_of(e2, &m2));
-    TEST_ASSERT_EQ_I(m1.attrs & RAY_SYM_W_MASK, RAY_SYM_W8);
-    TEST_ASSERT_EQ_I(m2.attrs & RAY_SYM_W_MASK, RAY_SYM_W16);
+    TEST_ASSERT_EQ_I(m1.sym_w, RAY_SYM_W8);
+    TEST_ASSERT_EQ_I(m2.sym_w, RAY_SYM_W16);
     ray_t* c3 = ray_table_col_idx(t2, 0);                  /* plain W64 runtime ids */
     ray_t* t = ray_table_new(3);
     t = ray_table_add_col(t, ray_sym_intern("a", 1), e1);
@@ -1264,10 +1264,14 @@ static test_result_t test_absent_byte_identity(void) {
     (void)ray_test_mkdir_p(ray_test_tmp(CS_TMP "/ref"));
     struct ray_sym_domain_s* dom = ray_sym_domain_open_or_create(ray_test_tmp(CS_TMP "/bi.sym"));
     TEST_ASSERT_NOT_NULL(dom);
-    TEST_ASSERT_EQ_I(ray_col_save_sym_encoded(ray_table_col_idx(t, 0), ray_test_tmp(CS_TMP "/ref/s"), dom, true), RAY_OK);
+    TEST_ASSERT_EQ_I(ray_col_save_sym_layout(ray_table_col_idx(t, 0), ray_test_tmp(CS_TMP "/ref/s"), dom, true,
+                                             RAY_COL_LAYOUT_ENCODE), RAY_OK);
     ray_sym_domain_release(dom);
-    TEST_ASSERT_EQ_I(ray_col_save(ray_table_col_idx(t, 1), ray_test_tmp(CS_TMP "/ref/a")), RAY_OK);
-    TEST_ASSERT_EQ_I(ray_col_save(ray_table_col_idx(t, 2), ray_test_tmp(CS_TMP "/ref/t")), RAY_OK);
+    /* splayed column files are written in the encoding their rows admit */
+    TEST_ASSERT_EQ_I(ray_col_save_layout(ray_table_col_idx(t, 1), ray_test_tmp(CS_TMP "/ref/a"), true,
+                                         RAY_COL_LAYOUT_ENCODE), RAY_OK);
+    TEST_ASSERT_EQ_I(ray_col_save_layout(ray_table_col_idx(t, 2), ray_test_tmp(CS_TMP "/ref/t"), true,
+                                         RAY_COL_LAYOUT_ENCODE), RAY_OK);
     ray_t* names = ray_vec_new(RAY_STR, 3);
     names = ray_str_vec_append(names, "s", 1);
     names = ray_str_vec_append(names, "a", 1);
@@ -1480,7 +1484,7 @@ static test_result_t test_stream_matches_resident(void) {
     ray_col_stream_abort(&w);
     b = slurp(ray_test_tmp(CS_TMP "/str2"), &nb);
     TEST_ASSERT_TRUE(b && nb >= 96);
-    ray_enc_hdr_t hb; memcpy(&hb, b + 32, 64);
+    ray_enc_hdr_t hb; memcpy(&hb, b + RAY_ENC_HDR_OFF, 64);
     TEST_ASSERT_EQ_I(hb.index_kind, RAY_IDX_CHUNK_ZONE);
     free(b);
     ray_release(p1); ray_release(p2); ray_release(v);
@@ -1597,10 +1601,10 @@ static test_result_t test_stream_sym_gen2(void) {
     TEST_ASSERT_EQ_I(file_gen(ray_test_tmp(CS_TMP "/sy2")), 2);
     size_t nb; uint8_t* b = slurp(ray_test_tmp(CS_TMP "/sy2"), &nb);
     TEST_ASSERT_TRUE(b && nb >= 32);
-    ray_t hdr; memcpy(&hdr, b, 32); free(b);
+    ray_t hdr; memcpy(&hdr, b, RAY_HDR_SIZE); free(b);
     TEST_ASSERT_EQ_I(hdr.type, RAY_SYM);
     TEST_ASSERT_EQ_I((int64_t)hdr.rc, ray_sym_domain_count(d));
-    TEST_ASSERT_EQ_I(hdr.attrs & RAY_SYM_W_MASK, RAY_SYM_W32);
+    TEST_ASSERT_EQ_I(ray_sym_w(&hdr), RAY_SYM_W32);
     TEST_ASSERT_TRUE(hdr.attrs & RAY_ATTR_HAS_NULLS);
     TEST_ASSERT_EQ_I(hdr.len, n);
     ray_t* a = ray_col_load_dom(ray_test_tmp(CS_TMP "/sy0"), d);
@@ -1648,7 +1652,7 @@ int cs_child_stream_gen2_transcode_failure(int argc, char** argv) {
     ray_col_stream_t w;
     struct rlimit limit;
     if (getrlimit(RLIMIT_FSIZE, &limit)) return 2;
-    limit.rlim_cur = (rlim_t)(32 + n * 8);              /* the raw staging file fits exactly */
+    limit.rlim_cur = (rlim_t)(RAY_HDR_SIZE + n * 8);    /* the raw staging file fits exactly */
     if (signal(SIGXFSZ, SIG_IGN) == SIG_ERR || setrlimit(RLIMIT_FSIZE, &limit)) return 2;
     if (ray_col_stream_open(&w, argv[0], ray_sym_intern("tf", 2), RAY_I64, NULL, 2) != RAY_OK) return 2;
     if (ray_col_stream_append(&w, v) != RAY_OK) return 2;
@@ -1779,7 +1783,7 @@ static test_result_t test_str_header_no_pointer(void) {
     TEST_ASSERT_EQ_I(ray_col_save(b, ray_test_tmp(CS_TMP "/h2")), RAY_OK);
     TEST_ASSERT_TRUE(same_file_from(ray_test_tmp(CS_TMP "/h1"), ray_test_tmp(CS_TMP "/h2"), 0));
     size_t n; uint8_t* p = slurp(ray_test_tmp(CS_TMP "/h1"), &n);
-    TEST_ASSERT_TRUE(p && n >= 32);
+    TEST_ASSERT_TRUE(p && n >= RAY_HDR_SIZE);
     static const uint8_t zero[8];
     TEST_ASSERT_TRUE(memcmp(p + 8, zero, 8) == 0);
     free(p);
@@ -1951,7 +1955,7 @@ static test_result_t test_first_asc_parted_nulls_gen0(void) {
     ray_vec_set_null(s1, 2, true);
     ray_t* w = ray_alloc(2 * sizeof(ray_t*));
     w->type = RAY_PARTED_BASE + RAY_I64; w->len = 2; w->attrs = 0;
-    memset(w->aux, 0, 16);
+    ray_hdr_clear_ext(w);
     ((ray_t**)ray_data(w))[0] = s0; ((ray_t**)ray_data(w))[1] = s1;
     ray_t* t = ray_table_new(1);
     t = ray_table_add_col(t, ray_sym_intern("p", 1), w);
@@ -1995,7 +1999,7 @@ static test_result_t test_first_asc_parted_text_nulls(void) {
             ray_t* s1 = text_seg(tys[ti], 5, with_null ? 2 : -1);
             ray_t* w = ray_alloc(2 * sizeof(ray_t*));
             w->type = RAY_PARTED_BASE + tys[ti]; w->len = 2; w->attrs = 0;
-            memset(w->aux, 0, 16);
+            ray_hdr_clear_ext(w);
             ((ray_t**)ray_data(w))[0] = s0; ((ray_t**)ray_data(w))[1] = s1;
             ray_t* t = ray_table_new(1);
             t = ray_table_add_col(t, ray_sym_intern("p", 1), w);
@@ -2006,7 +2010,7 @@ static test_result_t test_first_asc_parted_text_nulls(void) {
             ray_release(fl);
             bool has = ray_table_col_has_nulls(t, ray_sym_intern("p", 1));
             /* the answer is cached on the wrapper: later calls scan nothing */
-            bool cached = (ray_table_slot(t, ray_sym_intern("p", 1))->aux[0] & 0x01) != 0;
+            bool cached = (ray_table_slot(t, ray_sym_intern("p", 1))->b16[0] & 0x01) != 0;
             bool again = ray_table_col_has_nulls(t, ray_sym_intern("p", 1));
             int parted = first_asc_stays(t, "p"), flat = first_asc_stays(tf, "p");
             ray_release(t); ray_release(tf);
@@ -2103,7 +2107,7 @@ static test_result_t test_bind_stage(void) {
     uint64_t mat_before = k.materialized;
     ray_t* plain = NULL;
     ray_t* perr = a ? ray_col_src_plain(a, &plain) : NULL;
-    int64_t cell1 = (plain && plain->type == RAY_SYM) ? ray_read_sym(ray_data(plain), 1, RAY_SYM, plain->attrs) : -9;
+    int64_t cell1 = (plain && plain->type == RAY_SYM) ? ray_read_sym(ray_data(plain), 1, RAY_SYM, ray_sym_w(plain)) : -9;
     ray_enc_counters_get(&k);
     uint32_t nb = ray_graph_binds_count(g);
     ray_graph_free(g);                                  /* releases the bind (ASan) */
@@ -2357,7 +2361,7 @@ static test_result_t test_fused_pred_bind_failure(void) {
  * Query-level checks go through select, which still decodes at its entry
  * (transitional: Tasks 30-32 remove it), so select sees plain columns.  The
  * direct-compile checks below bind a table read from generation-2 files (its
- * slots are RAY_ENCCOL), which is where the converted sites read encoded
+ * slots are Stored), which is where the converted sites read encoded
  * sources. */
 
 /* Same formatted output. */
@@ -2583,7 +2587,9 @@ static ray_t* cp_table(void) {
 
 static bool cp_save(void) {
     ray_t* t = cp_table();
-    bool ok = ray_splay_save_mode(t, ray_test_tmp(CS_TMP "/cp0g"), ray_test_tmp(CS_TMP "/cp0g.sym"), RAY_COMPRESS_OFF) == RAY_OK &&
+    /* generation 0 as plain rows: the planners are checked against its payload pointers */
+    bool ok = ray_splay_save_layout(t, ray_test_tmp(CS_TMP "/cp0g"), ray_test_tmp(CS_TMP "/cp0g.sym"), RAY_COMPRESS_OFF,
+                                    RAY_SYMFILE_SHARED, RAY_INDEX_ABSENT, true, false) == RAY_OK &&
               ray_splay_save_mode(t, ray_test_tmp(CS_TMP "/cp2g"), ray_test_tmp(CS_TMP "/cp2g.sym"), RAY_COMPRESS_ON) == RAY_OK;
     ray_release(t);
     return ok;
@@ -2647,11 +2653,11 @@ static test_result_t test_try_plans_bound(void) {
             memset(&aff, 0, sizeof aff);
             TEST_ASSERT_TRUE(d_af && try_affine_sumavg_input(gr, t, d_af, false, false, &vec, &aff, &err));
             TEST_ASSERT_NULL(err);
-            TEST_ASSERT_TRUE(aff.enabled && aff.bias_f64 == -1.5 && vec && vec->type == RAY_ENCCOL);
+            TEST_ASSERT_TRUE(aff.enabled && aff.bias_f64 == -1.5 && vec && ray_is_stored(vec));
             TEST_ASSERT_TRUE(vec == ray_table_get_col_enc(t, ray_sym_intern("f", 1)));
             memset(&aff, 0, sizeof aff);
             TEST_ASSERT_TRUE(d_ai && try_affine_sumavg_input(gr, t, d_ai, false, false, &vec, &aff, &err));
-            TEST_ASSERT_TRUE(aff.enabled && aff.bias_i64 == 5 && vec->type == RAY_ENCCOL);
+            TEST_ASSERT_TRUE(aff.enabled && aff.bias_i64 == 5 && ray_is_stored(vec));
             ray_enc_counters_get(&k); TEST_ASSERT_EQ_U(k.materialized, 0);
             /* a published materialization is a ready column: the plans take it */
             ray_t* fa = ray_table_col(t, ray_sym_intern("a", 1));
@@ -2836,11 +2842,11 @@ static test_result_t test_expr_compile_bound(void) {
                     TEST_ASSERT_NULL(err);
                     if (!bs || !bs->obj || ex.regs[r].src != bs) continue;
                     if (gen == 2) {
-                        src_set = bs->obj->type == RAY_ENCCOL && ex.regs[r].enc && !ex.regs[r].data;
+                        src_set = ray_is_stored(bs->obj) && ex.regs[r].enc && !ex.regs[r].data;
                     } else {
                         ray_t* plain = NULL;
                         if (ray_col_src_plain(bs, &plain) || !plain) continue;
-                        src_set = bs->obj->type != RAY_ENCCOL && !ex.regs[r].enc &&
+                        src_set = !ray_is_stored(bs->obj) && !ex.regs[r].enc &&
                                   ex.regs[r].data == ray_data(plain);
                     }
                 }
@@ -5979,7 +5985,7 @@ static test_result_t test_query_first_asc_parted_nulls_gen0(void) {
     ray_vec_set_null(s1, 2, true);
     ray_t* w = ray_alloc(2 * sizeof(ray_t*));
     w->type = RAY_PARTED_BASE + RAY_I64; w->len = 2; w->attrs = 0;
-    memset(w->aux, 0, 16);
+    ray_hdr_clear_ext(w);
     ((ray_t**)ray_data(w))[0] = s0; ((ray_t**)ray_data(w))[1] = s1;
     ray_t* t = ray_table_new(1);
     t = ray_table_add_col(t, ray_sym_intern("p", 1), w);

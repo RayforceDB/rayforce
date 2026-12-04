@@ -45,18 +45,20 @@
 int64_t ray_parted_nrows(ray_t* parted_col);
 
 /* Logical rows of any column object (plain, parted wrapper, MAPCOMMON,
- * RAY_ENCCOL) without decoding. */
+ * Stored) without decoding. */
 int64_t ray_table_col_nrows(ray_t* col);
 
 typedef struct {
     int8_t   type;        /* logical type; parted: RAY_PARTED_BASE + base */
-    uint8_t  attrs;       /* generation 0: the vector's attrs; generation 2: persisted attrs */
+    uint8_t  attrs;      /* generation 0: the vector's attrs; generation 2: persisted attrs */
+    uint8_t  sym_w;       /* RAY_SYM: width code of the data (ray_sym_w; persisted enc) */
+    bool     view;        /* the slot object is a View (enc = RAY_VENC_VIEW) */
     int64_t  len;         /* rows (parted: sum over segments) */
     int64_t  n_segs;      /* parted: segment count; else 0 */
     uint8_t  index_kind;  /* attached (gen 0) or recorded (gen 2) ray_idx_kind_t */
     bool     unique;
     int64_t  null_count;  /* generation 2: exact, from the directory; -1 when unknown */
-    ray_t*   enc;         /* borrowed RAY_ENCCOL, or NULL */
+    ray_t*   enc;         /* the borrowed slot object when it is Stored, or NULL */
 } ray_col_meta_t;
 
 bool    ray_col_meta_of(ray_t* col, ray_col_meta_t* m);          /* any slot object */
@@ -71,7 +73,8 @@ bool    ray_table_col_meta_idx(ray_t* tbl, int64_t idx, ray_col_meta_t* m);
 ray_t*  ray_table_col_index(ray_t* tbl, int64_t name_id, ray_t** index);
 ray_t*  ray_table_col_index_idx(ray_t* tbl, int64_t idx, ray_t** index);
 
-/* The borrowed RAY_ENCCOL object of a slot, or NULL (absent, plain). */
+/* The borrowed slot object when it is Stored (RAY_VENC_STORED), or NULL
+ * (absent, plain). */
 ray_t*  ray_table_get_col_enc(ray_t* tbl, int64_t name_id);
 ray_t*  ray_table_get_col_enc_idx(ray_t* tbl, int64_t idx);
 
@@ -94,8 +97,9 @@ bool    ray_table_col_has_nulls(ray_t* tbl, int64_t name_id);
 void    ray_parted_text_nulls_forget(ray_t* wrapper);
 
 /* The table's column list for an in-place value write, or NULL when the
- * table is not a table or any slot holds a RAY_ENCCOL (callers then take
- * their copy route).  Ownership checks (rc) stay with the caller. */
+ * table is not a table or any slot holds a Stored vector (callers then take
+ * their copy route); a Bits, Range or Const slot is replaced by its plain
+ * copy first.  Ownership checks (rc) stay with the caller. */
 ray_t*  ray_table_cols_inplace(ray_t* tbl);
 
 /* The column-list container is canonical: a RAY_LIST with zero attrs whose

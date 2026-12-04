@@ -24,6 +24,8 @@
 #include <rayforce.h>
 #include "ops/ops.h"
 #include "lang/format.h"  /* ray_type_name */
+#include "vec/bits.h"
+#include "core/platform.h"
 #include <string.h>
 
 /* --------------------------------------------------------------------------
@@ -134,6 +136,18 @@ ray_t* ray_sel_from_pred(ray_t* pred) {
     int64_t nrows = pred->len;
     ray_t* sel = ray_sel_new(nrows);
     if (!sel || RAY_IS_ERR(sel)) return sel;
+
+    /* Bits: the same words and segment summaries, copied whole. */
+    if (RAY_UNLIKELY(ray_is_bits(pred))) {
+        uint32_t ns = ray_sel_meta(sel)->n_segs;
+        if (nrows) {
+            memcpy(ray_sel_bits(sel), ray_bits_words(pred), (size_t)ray_bits_nwords(nrows) * 8);
+            memcpy(ray_sel_flags(sel), ray_bits_flags(pred), ns);
+            memcpy(ray_sel_popcnt(sel), ray_bits_popcnt(pred), (size_t)ns * 2);
+        }
+        ray_sel_meta(sel)->total_pass = ray_bits_count(pred);
+        return sel;
+    }
 
     /* Pack byte-per-row into bitpacked uint64_t words */
     uint64_t* bits = ray_sel_bits(sel);

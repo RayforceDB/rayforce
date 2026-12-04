@@ -15,8 +15,8 @@ static void teardown(void) { ray_sym_destroy(); ray_heap_direct_cache_drain(); r
 
 static test_result_t budget_edges(void) {
     size_t charge;
-    TEST_ASSERT_TRUE(ray_alloc_charge(80, &charge));
-    TEST_ASSERT_EQ_U(charge, 128); /* Includes the header once. */
+    TEST_ASSERT_TRUE(ray_alloc_charge(64, &charge));
+    TEST_ASSERT_EQ_U(charge, 128); /* 64 bytes plus the 64-byte header once (twice would be 256). */
     for (int delta = -1; delta <= 1; delta++) {
         ray_read_budget_t b;
         TEST_ASSERT_TRUE(ray_read_budget_init(&b, 65536));
@@ -25,7 +25,7 @@ static test_result_t budget_edges(void) {
         ray_read_release(&b, warm);
         size_t base = b.live;
         b.limit = base + charge + delta;
-        ray_t* v = ray_read_alloc(&b, 80);
+        ray_t* v = ray_read_alloc(&b, 64);
         if (delta < 0) {
             TEST_ASSERT_NULL(v);
             TEST_ASSERT_EQ_U(b.live, base);

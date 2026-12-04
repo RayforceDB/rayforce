@@ -1269,7 +1269,7 @@ static ray_t* make_parted_i64_col(void) {
     col->type = (int8_t)(RAY_PARTED_BASE + RAY_I64);
     col->len  = 3;
     col->attrs = 0;
-    memset(col->aux, 0, sizeof(col->aux));
+    ray_hdr_clear_ext(col);
     ray_t** ptrs = (ray_t**)ray_data(col);
     ptrs[0] = s0;
     ptrs[1] = s1;
@@ -1518,7 +1518,7 @@ static test_result_t test_diff_sym_nulls_parted(void) {
     col->type = (int8_t)(RAY_PARTED_BASE + RAY_SYM);
     col->len  = 3;
     col->attrs = 0;
-    memset(col->aux, 0, sizeof(col->aux));
+    ray_hdr_clear_ext(col);
     ray_t** ptrs = (ray_t**)ray_data(col);
     ptrs[0] = s0; ptrs[1] = s1; ptrs[2] = s2;
     ray_t* tbl = ray_table_new(1);
@@ -1743,7 +1743,7 @@ static test_result_t test_sym_ordered_partitions(void) {
         uint8_t width = (uint8_t)(i % 4);
         ray_t* seg = ray_sym_vec_new(width, 2);
         seg->len = 2;
-        int64_t id = ray_read_sym(ray_data(keys), i, RAY_SYM, keys->attrs);
+        int64_t id = ray_read_sym(ray_data(keys), i, RAY_SYM, ray_sym_w(keys));
         ray_write_sym(ray_data(seg), 0, id, RAY_SYM, width);
         ray_write_sym(ray_data(seg), 1, id, RAY_SYM, width);
         if (id == 0) { ray_vec_set_null(seg, 0, true); ray_vec_set_null(seg, 1, true); }
@@ -1801,7 +1801,7 @@ static test_result_t test_sym_ordered_sparse_no_intern(void) {
             int value = j % 31 == 0 ? -1 : (j * (side ? 521 : 271)) % VOCAB;
             values[side][i] = value;
             int64_t id = value < 0 ? 0 : side ? VOCAB - value : value + 1;
-            ray_write_sym(ray_data(col[side]), i, id, RAY_SYM, col[side]->attrs);
+            ray_write_sym(ray_data(col[side]), i, id, RAY_SYM, ray_sym_w(col[side]));
         }
     }
     uint32_t before = ray_sym_count();

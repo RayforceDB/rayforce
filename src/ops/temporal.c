@@ -137,6 +137,68 @@ static inline bool rte_extract_elem(int8_t t, int64_t raw, int field, int64_t* o
     return true;
 }
 
+/* The bounds of `field` extracted from a vector of temporal type `t` whose
+ * raw values lie in [rlo, rhi] (the type's whole range when the input
+ * carries no stats): fixed by definition for the clock and calendar parts,
+ * the years of the ends for YEAR (monotonic in the raw value).  False for
+ * EPOCH (unbounded).  The answers are I64; Packed holds them in narrow
+ * lanes (vec/packed.h). */
+static bool rte_field_bounds(int8_t t, int field, int64_t rlo, int64_t rhi, int64_t* lo, int64_t* hi) {
+    switch (field) {
+    case RAY_EXTRACT_MONTH:  *lo = 1; *hi = 12;  return true;
+    case RAY_EXTRACT_DAY:    *lo = 1; *hi = 31;  return true;
+    case RAY_EXTRACT_HOUR:   *lo = 0; *hi = 23;  return true;
+    case RAY_EXTRACT_MINUTE:
+    case RAY_EXTRACT_SECOND: *lo = 0; *hi = 59;  return true;
+    case RAY_EXTRACT_DOW:    *lo = 1; *hi = 7;   return true;
+    case RAY_EXTRACT_DOY:    *lo = 0; *hi = 366; return true;
+    case RAY_EXTRACT_YEAR: {
+        /* a DATE past the µs domain extracts as null: clamp to it */
+        int64_t dmin = INT64_MIN / RTE_USEC_PER_DAY, dmax = INT64_MAX / RTE_USEC_PER_DAY;
+        if (t == RAY_DATE) { if (rlo < dmin) rlo = dmin; if (rhi > dmax) rhi = dmax; }
+        if (rlo > rhi) { *lo = *hi = 2000; return true; }
+        return rte_extract_elem(t, rlo, field, lo) && rte_extract_elem(t, rhi, field, hi);
+    }
+    default: return false;
+    }
+}
+
+/* The Packed result for `field` of a len-row temporal vector `in`: I64
+ * lanes over the field's lower bound (rte_field_bounds, from in's stats
+ * when it has them), lanes not written; NULL when nothing bounds the field
+ * (the caller writes plain I64). */
+static ray_t* rte_packed_result(ray_t* in, int field, int64_t len) {
+    int64_t rlo, rhi, lo, hi;
+    int8_t t = in->type;
+    if (ray_is_packed(in) || (ray_is_gen(in) && !ray_is_const(in))) { rlo = in->stat_lo; rhi = in->stat_hi; }
+    else if (t == RAY_TIMESTAMP) { rlo = INT64_MIN + 1; rhi = INT64_MAX; }
+    else { rlo = INT32_MIN + 1; rhi = INT32_MAX; }
+    if (!rte_field_bounds(t, field, rlo, rhi, &lo, &hi)) return NULL;
+    uint8_t lw = ray_packed_width(RAY_I64, lo, hi);
+    if (!lw || len <= 0) return NULL;
+    ray_t* r = ray_packed_new(RAY_I64, lw, lo, len);
+    if (r && !RAY_IS_ERR(r)) ray_packed_set_stats(r, lo, hi, false);
+    return r;
+}
+
+/* n answers (NULL_I64 for a null) into Packed r's lanes from row `at`. */
+static void rte_put_lanes(ray_t* r, int64_t at, const int64_t* v, int64_t n) {
+    uint8_t lw = ray_packed_lw(r);
+    uint64_t b = (uint64_t)ray_packed_base(r);
+    uint32_t nl = ray_packed_null_lane(lw);
+    switch (lw) {
+    case 1: { uint8_t* d = (uint8_t*)r->data + at;
+              for (int64_t i = 0; i < n; i++) d[i] = v[i] == NULL_I64 ? (uint8_t)nl : (uint8_t)((uint64_t)v[i] - b);
+              break; }
+    case 2: { uint16_t* d = (uint16_t*)(void*)r->data + at;
+              for (int64_t i = 0; i < n; i++) d[i] = v[i] == NULL_I64 ? (uint16_t)nl : (uint16_t)((uint64_t)v[i] - b);
+              break; }
+    default: { uint32_t* d = (uint32_t*)(void*)r->data + at;
+              for (int64_t i = 0; i < n; i++) d[i] = v[i] == NULL_I64 ? nl : (uint32_t)((uint64_t)v[i] - b);
+              break; }
+    }
+}
+
 /* ----------------------------------------------------------------------------
  * Calendar truncation kernel.
  *
@@ -281,6 +343,8 @@ typedef struct {
     ray_t*             input;
     const char*        base;
     int64_t*           out;
+    ray_t*             packed;        /* extract: the Packed result (out unused), or NULL */
+    int64_t            obase;         /* row of out[0] (a block buffer's first row) */
     int                field;
     int8_t             t;
     bool               src_has_nulls;
@@ -296,12 +360,12 @@ typedef struct {
                 for (int64_t i = start; i < end; i++)                         \
                     if (ray_vec_is_null(c->input, i) ||                       \
                         !CALL((int64_t)d32[i])) {                             \
-                        c->out[i] = NULL_I64; nulled = true;                  \
+                        c->out[i - c->obase] = NULL_I64; nulled = true;      \
                     }                                                         \
             } else {                                                          \
                 for (int64_t i = start; i < end; i++)                         \
                     if (!CALL((int64_t)d32[i])) {                             \
-                        c->out[i] = NULL_I64; nulled = true;                  \
+                        c->out[i - c->obase] = NULL_I64; nulled = true;      \
                     }                                                         \
             }                                                                 \
         } else {                                                              \
@@ -309,12 +373,12 @@ typedef struct {
             if (c->src_has_nulls) {                                           \
                 for (int64_t i = start; i < end; i++)                         \
                     if (ray_vec_is_null(c->input, i) || !CALL(d64[i])) {      \
-                        c->out[i] = NULL_I64; nulled = true;                  \
+                        c->out[i - c->obase] = NULL_I64; nulled = true;      \
                     }                                                         \
             } else {                                                          \
                 for (int64_t i = start; i < end; i++)                         \
                     if (!CALL(d64[i])) {                                      \
-                        c->out[i] = NULL_I64; nulled = true;                  \
+                        c->out[i - c->obase] = NULL_I64; nulled = true;      \
                     }                                                         \
             }                                                                 \
         }                                                                     \
@@ -322,9 +386,32 @@ typedef struct {
             atomic_store_explicit(&c->any_null, 1, memory_order_relaxed);     \
     } while (0)
 
-#define RTE_EXTRACT_CALL(RAW) rte_extract_elem(c->t, (RAW), c->field, &c->out[i])
+#define RTE_EXTRACT_CALL(RAW) rte_extract_elem(c->t, (RAW), c->field, &c->out[i - c->obase])
 
 static void rte_extract_range(rte_par_ctx_t* c, int64_t start, int64_t end) {
+    if (c->packed) {
+        /* Packed: each block's answers made in a cache-resident buffer and
+         * written as lanes there, in the producing loop */
+        int64_t buf[RAY_MORSEL_ELEMS];
+        rte_par_ctx_t lc;                            /* this task's own view: out is its buffer */
+        memcpy(&lc, c, sizeof lc);
+        atomic_store_explicit(&lc.any_null, 0, memory_order_relaxed);
+        lc.out = buf;
+        for (int64_t s0 = start; s0 < end; s0 += RAY_MORSEL_ELEMS) {
+            int64_t e0 = end - s0 < RAY_MORSEL_ELEMS ? end : s0 + RAY_MORSEL_ELEMS;
+            lc.obase = s0;
+            {
+                rte_par_ctx_t* c = &lc;
+                int64_t start = s0, end = e0;
+                bool nulled = false;
+                RTE_RANGE_BODY(RTE_EXTRACT_CALL);
+            }
+            rte_put_lanes(lc.packed, s0, buf, e0 - s0);
+        }
+        if (atomic_load_explicit(&lc.any_null, memory_order_relaxed))
+            atomic_store_explicit(&c->any_null, 1, memory_order_relaxed);
+        return;
+    }
     bool nulled = false;
     RTE_RANGE_BODY(RTE_EXTRACT_CALL);
 }
@@ -377,10 +464,16 @@ ray_t* ray_temporal_extract(ray_t* input, int field) {
     }
 
     int64_t len = input->len;
-    ray_t* result = ray_vec_new(RAY_I64, len);
-    if (!result || RAY_IS_ERR(result)) return result;
-    result->len = len;
-    int64_t* out = (int64_t*)ray_data(result);
+    /* the parts are bounded by definition: Packed lanes (vec/packed.h) */
+    ray_t* result = rte_packed_result(input, field, len);
+    if (result && RAY_IS_ERR(result)) return result;
+    ray_t* packed = result;
+    if (!result) {
+        result = ray_vec_new(RAY_I64, len);
+        if (!result || RAY_IS_ERR(result)) return result;
+        result->len = len;
+    }
+    int64_t* out = packed ? NULL : (int64_t*)ray_data(result);
 
     /* Null-aware decomposition: any row flagged null in the source
      * becomes 0 in the data buffer and carries the null bit on the
@@ -398,6 +491,7 @@ ray_t* ray_temporal_extract(ray_t* input, int field) {
         .input = input,
         .base = (const char*)ray_data(input),
         .out = out,
+        .packed = packed,
         .field = field,
         .t = t,
         .src_has_nulls = src_has_nulls,
@@ -599,6 +693,7 @@ ray_t* ray_trunc_fn(ray_t* unit, ray_t* x) {
 typedef struct {
     ray_t*             input;
     int64_t*           out;
+    ray_t*             packed;       /* a user-visible result's Packed lanes, or NULL */
     int64_t            field;
     int8_t             in_type;
     bool               src_has_nulls;
@@ -614,7 +709,12 @@ typedef struct {
 
 static void xtr_extract_range(xtr_par_ctx_t* c, int64_t start, int64_t end) {
     ray_t* input   = c->input;
-    int64_t* out   = c->out;
+    /* Packed result (pk): each morsel's answers in a cache-resident buffer,
+     * written as lanes before the next morsel (rte_put_lanes) */
+    ray_t* pk      = c->packed;
+    int64_t buf[RAY_MORSEL_ELEMS];
+    int64_t* out   = pk ? buf : c->out;
+    int64_t obase  = pk ? start : 0;              /* the row out[0] holds */
     int64_t field  = c->field;
     int8_t in_type = c->in_type;
     bool nulled    = false;
@@ -629,7 +729,7 @@ static void xtr_extract_range(xtr_par_ctx_t* c, int64_t start, int64_t end) {
             int64_t n = m.morsel_len;                                       \
             for (int64_t i = 0; i < n; i++) {                              \
                 if (HAS_NULLS && ray_vec_is_null(input, off + i)) {        \
-                    out[off + i] = NULL_I64;                                \
+                    out[off + i - obase] = NULL_I64;                        \
                     nulled = true;                                          \
                     continue;                                               \
                 }                                                           \
@@ -643,7 +743,7 @@ static void xtr_extract_range(xtr_par_ctx_t* c, int64_t start, int64_t end) {
                     if (in_type == RAY_DATE &&                              \
                         ((int64_t)raw32 > INT64_MAX / USEC_PER_DAY ||       \
                          (int64_t)raw32 < INT64_MIN / USEC_PER_DAY)) {      \
-                        out[off + i] = NULL_I64;                            \
+                        out[off + i - obase] = NULL_I64;                    \
                         nulled = true;                                      \
                         continue;                                           \
                     }                                                       \
@@ -659,19 +759,19 @@ static void xtr_extract_range(xtr_par_ctx_t* c, int64_t start, int64_t end) {
                     if (ns % 1000LL != 0 && ns < 0) us--;                  \
                 }                                                           \
                 if (field == RAY_EXTRACT_EPOCH) {                          \
-                    out[off + i] = us;                                      \
+                    out[off + i - obase] = us;                              \
                 } else if (field == RAY_EXTRACT_HOUR) {                    \
                     int64_t day_us = us % USEC_PER_DAY;                    \
                     if (day_us < 0) day_us += USEC_PER_DAY;               \
-                    out[off + i] = day_us / USEC_PER_HOUR;                 \
+                    out[off + i - obase] = day_us / USEC_PER_HOUR;         \
                 } else if (field == RAY_EXTRACT_MINUTE) {                  \
                     int64_t day_us = us % USEC_PER_DAY;                    \
                     if (day_us < 0) day_us += USEC_PER_DAY;               \
-                    out[off + i] = (day_us % USEC_PER_HOUR) / USEC_PER_MIN; \
+                    out[off + i - obase] = (day_us % USEC_PER_HOUR) / USEC_PER_MIN; \
                 } else if (field == RAY_EXTRACT_SECOND) {                  \
                     int64_t day_us = us % USEC_PER_DAY;                    \
                     if (day_us < 0) day_us += USEC_PER_DAY;               \
-                    out[off + i] = (day_us % USEC_PER_MIN) / USEC_PER_SEC; \
+                    out[off + i - obase] = (day_us % USEC_PER_MIN) / USEC_PER_SEC; \
                 } else {                                                    \
                     /* Calendar fields: YEAR, MONTH, DAY, DOW, DOY */      \
                     int64_t days_since_2000 = us / USEC_PER_DAY;           \
@@ -687,27 +787,28 @@ static void xtr_extract_range(xtr_par_ctx_t* c, int64_t start, int64_t end) {
                     uint64_t mo = mp < 10 ? mp + 3 : mp - 9;              \
                     y += (mo <= 2);                                         \
                     if (field == RAY_EXTRACT_YEAR) {                       \
-                        out[off + i] = y;                                  \
+                        out[off + i - obase] = y;                          \
                     } else if (field == RAY_EXTRACT_MONTH) {               \
-                        out[off + i] = (int64_t)mo;                        \
+                        out[off + i - obase] = (int64_t)mo;                \
                     } else if (field == RAY_EXTRACT_DAY) {                 \
-                        out[off + i] = (int64_t)d_cal;                     \
+                        out[off + i - obase] = (int64_t)d_cal;             \
                     } else if (field == RAY_EXTRACT_DOW) {                 \
-                        out[off + i] = ((days_since_2000 % 7) + 7 + 5) % 7 + 1; \
+                        out[off + i - obase] = ((days_since_2000 % 7) + 7 + 5) % 7 + 1; \
                     } else if (field == RAY_EXTRACT_DOY) {                 \
                         static const int dbm[13] = {                       \
                             0, 0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334 \
                         };                                                  \
-                        if (mo < 1 || mo > 12) { out[off + i] = 0; continue; } \
+                        if (mo < 1 || mo > 12) { out[off + i - obase] = 0; continue; } \
                         int leap = (y % 4 == 0 && (y % 100 != 0 || y % 400 == 0)); \
                         int64_t doy_jan = dbm[mo] + (int64_t)d_cal;       \
                         if (mo > 2 && leap) doy_jan++;                     \
-                        out[off + i] = doy_jan;                             \
+                        out[off + i - obase] = doy_jan;                     \
                     } else {                                                \
-                        out[off + i] = 0;                                  \
+                        out[off + i - obase] = 0;                          \
                     }                                                       \
                 }                                                           \
             }                                                               \
+            if (pk) { rte_put_lanes(pk, off, buf, n); obase = off + n; }    \
             off += n;                                                       \
         }                                                                   \
     } while (0)
@@ -772,9 +873,18 @@ ray_t* exec_extract(ray_graph_t* g, ray_op_t* op) {
     int64_t len = input->len;
     int8_t in_type = input->type;
 
-    ray_t* result = ray_vec_new(RAY_I64, len);
-    if (!result || RAY_IS_ERR(result)) { ray_release(input); return result; }
-    result->len = len;
+    /* a user-visible part is Packed (bounded by definition); an interior one
+     * stays plain for its consumer */
+    ray_t* packed = (op->flags & OP_FLAG_VISIBLE) && field != RAY_EXTRACT_EPOCH &&
+                    (in_type == RAY_DATE || in_type == RAY_TIME || in_type == RAY_TIMESTAMP)
+                  ? rte_packed_result(input, (int)field, len) : NULL;
+    if (packed && RAY_IS_ERR(packed)) { ray_release(input); return packed; }
+    ray_t* result = packed;
+    if (!result) {
+        result = ray_vec_new(RAY_I64, len);
+        if (!result || RAY_IS_ERR(result)) { ray_release(input); return result; }
+        result->len = len;
+    }
 
     /* Slice-aware HAS_NULLS check: slices don't carry HAS_NULLS on
      * themselves, so inspect the parent when input is a slice. */
@@ -790,7 +900,8 @@ ray_t* exec_extract(ray_graph_t* g, ray_op_t* op) {
 
     xtr_par_ctx_t c = {
         .input = input,
-        .out = (int64_t*)ray_data(result),
+        .out = packed ? NULL : (int64_t*)ray_data(result),
+        .packed = packed,
         .field = field,
         .in_type = in_type,
         .src_has_nulls = src_has_nulls,

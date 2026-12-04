@@ -1281,9 +1281,9 @@ static test_result_t test_top_sym_k_lt_n(void) {
 
     /* Read all three sym ids — the result is desc-sorted so r0 ≥ r1 ≥ r2
      * in lex order.  Expected (with stable tie-break): fig, fig, elder. */
-    const int64_t r0 = ray_read_sym(ray_data(res), 0, res->type, res->attrs);
-    const int64_t r1 = ray_read_sym(ray_data(res), 1, res->type, res->attrs);
-    const int64_t r2 = ray_read_sym(ray_data(res), 2, res->type, res->attrs);
+    const int64_t r0 = ray_read_sym(ray_data(res), 0, res->type, ray_sym_w(res));
+    const int64_t r1 = ray_read_sym(ray_data(res), 1, res->type, ray_sym_w(res));
+    const int64_t r2 = ray_read_sym(ray_data(res), 2, res->type, ray_sym_w(res));
     TEST_ASSERT_EQ_I(r0, s_fig);
     TEST_ASSERT_EQ_I(r1, s_fig);
     TEST_ASSERT_EQ_I(r2, s_elder);
@@ -1320,8 +1320,8 @@ static test_result_t test_bot_sym_k_lt_n(void) {
     TEST_ASSERT_EQ_I(ray_len(res), 2);
 
     /* Bot 2 asc = {apple, apple}: 'apple' appears at rows 0 and 5. */
-    const int64_t r0 = ray_read_sym(ray_data(res), 0, res->type, res->attrs);
-    const int64_t r1 = ray_read_sym(ray_data(res), 1, res->type, res->attrs);
+    const int64_t r0 = ray_read_sym(ray_data(res), 0, res->type, ray_sym_w(res));
+    const int64_t r1 = ray_read_sym(ray_data(res), 1, res->type, ray_sym_w(res));
     TEST_ASSERT_EQ_I(r0, s_apple);
     TEST_ASSERT_EQ_I(r1, s_apple);
 
@@ -1354,9 +1354,9 @@ static test_result_t test_top_sym_k_eq_n(void) {
     TEST_ASSERT_FALSE(RAY_IS_ERR(res));
     TEST_ASSERT_EQ_I(ray_len(res), 3);
     /* desc lex: cc, bb, aa */
-    TEST_ASSERT_EQ_I(ray_read_sym(ray_data(res), 0, res->type, res->attrs), s_c);
-    TEST_ASSERT_EQ_I(ray_read_sym(ray_data(res), 1, res->type, res->attrs), s_b);
-    TEST_ASSERT_EQ_I(ray_read_sym(ray_data(res), 2, res->type, res->attrs), s_a);
+    TEST_ASSERT_EQ_I(ray_read_sym(ray_data(res), 0, res->type, ray_sym_w(res)), s_c);
+    TEST_ASSERT_EQ_I(ray_read_sym(ray_data(res), 1, res->type, ray_sym_w(res)), s_b);
+    TEST_ASSERT_EQ_I(ray_read_sym(ray_data(res), 2, res->type, ray_sym_w(res)), s_a);
 
     ray_release(res); ray_release(k); ray_release(sv);
     ray_sym_destroy();
@@ -1558,7 +1558,7 @@ static test_result_t test_sorted_sym_i64_probe(void) {
                 for (int64_t i = 0; i < n; i++) {
                     int64_t r = inversion && i >= n - 2 ? (i == n - 2 ? n - 1 : n - 2) : i;
                     TEST_ASSERT_EQ_I(((int64_t*)ray_data(orow))[i], r);
-                    TEST_ASSERT_EQ_I(ray_read_sym(ray_data(os), i, os->type, os->attrs), ids[r / run_rows]);
+                    TEST_ASSERT_EQ_I(ray_read_sym(ray_data(os), i, os->type, ray_sym_w(os)), ids[r / run_rows]);
                     TEST_ASSERT_EQ_I(((int64_t*)ray_data(ot))[i], ((int64_t*)ray_data(time))[r]);
                 }
                 ray_release(result); ray_release(table);
@@ -1614,7 +1614,7 @@ static test_result_t test_sorted_large_constant_symbols(void) {
             ray_t* result_syms = ray_table_get_col(result, sn);
             for (int64_t i = 0; i < n; i++) {
                 TEST_ASSERT_EQ_I(((int64_t*)ray_data(result_rows))[i], i);
-                TEST_ASSERT_EQ_I(ray_read_sym(ray_data(result_syms), i, result_syms->type, result_syms->attrs), ((int64_t*)ray_data(sym))[i]);
+                TEST_ASSERT_EQ_I(ray_read_sym(ray_data(result_syms), i, result_syms->type, ray_sym_w(result_syms)), ((int64_t*)ray_data(sym))[i]);
             }
             ray_release(result); ray_release(table);
             ray_release(sym); ray_release(time); ray_release(row);
@@ -1687,7 +1687,7 @@ static test_result_t test_unsorted_symbol_rank_reuse(void) {
                 bool first = i % block < block / 2;
                 int64_t expected_sym = first ? (desc ? z : a) : (desc ? a : z);
                 int64_t expected_row = i == inversion ? i + 1 : (i == inversion + 1 ? i - 1 : i);
-                TEST_ASSERT_EQ_I(ray_read_sym(ray_data(out_sym), i, out_sym->type, out_sym->attrs), expected_sym);
+                TEST_ASSERT_EQ_I(ray_read_sym(ray_data(out_sym), i, out_sym->type, ray_sym_w(out_sym)), expected_sym);
                 TEST_ASSERT_EQ_I(((int64_t*)ray_data(out_row))[i], expected_row);
             }
             ray_release(result); ray_release(table);
@@ -1820,7 +1820,7 @@ static test_result_t test_time_key_width(void) {
             TEST_ASSERT_TRUE(parent && !RAY_IS_ERR(parent));
             ray_t* times = ray_vec_slice(parent, offset, 2);
             TEST_ASSERT_TRUE(times && !RAY_IS_ERR(times));
-            TEST_ASSERT_TRUE((times->attrs & RAY_ATTR_SLICE) != 0);
+            TEST_ASSERT_TRUE(ray_is_view(times) != 0);
             ray_t* syms = ray_eval_str("[a a]");
             TEST_ASSERT_TRUE(syms && !RAY_IS_ERR(syms) && syms->type == RAY_SYM && syms->len == 2);
             ray_t* cols[] = {syms, times};
@@ -1870,7 +1870,7 @@ static test_result_t test_time_key_width_parallel(void) {
     free(raw);
     TEST_ASSERT_TRUE(parent && !RAY_IS_ERR(parent));
     ray_t* times = ray_vec_slice(parent, 0, n);
-    TEST_ASSERT_TRUE(times && !RAY_IS_ERR(times) && (times->attrs & RAY_ATTR_SLICE));
+    TEST_ASSERT_TRUE(times && !RAY_IS_ERR(times) && ray_is_view(times));
     char expr[64];
     snprintf(expr, sizeof(expr), "(take [a] %lld)", (long long)n);
     ray_t* syms = ray_eval_str(expr);
@@ -1958,7 +1958,7 @@ static test_result_t test_time_key_width_rank_budget(void) {
         int64_t id = i == n - 3 ? n - 2 : i == n - 2 ? n - 3 : i;
         TEST_ASSERT_EQ_I(((int32_t*)ray_data(ot))[i], (i % 32 - 16) * 1000);
         TEST_ASSERT_EQ_I(((int64_t*)ray_data(rr))[i], id);
-        TEST_ASSERT_EQ_I(ray_read_sym(ray_data(os), i, RAY_SYM, os->attrs), sd[i]);
+        TEST_ASSERT_EQ_I(ray_read_sym(ray_data(os), i, RAY_SYM, ray_sym_w(os)), sd[i]);
         TEST_ASSERT_EQ_I(td[i], (id % 32 - 16) * 1000);
         TEST_ASSERT_EQ_I(rd[i], i);
     }

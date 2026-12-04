@@ -1,0 +1,141 @@
+;; delta_producers.rfl — which results come out as Delta (vec/delta.h) and
+;; the policy that decides it.
+;;
+;; A sort's key column is written as Delta straight from its sorted keys,
+;; a Delta column of a sorted table is gathered into a new Delta (a
+;; filtered one is a Gather, a window or plain rows), the column writer picks Delta when its blocks beat the rows, the
+;; Packed lanes and the Dict codes, and arithmetic that keeps the order
+;; (+ c, xbar, div) maps a Delta block by block.  Policy: at least 4096
+;; rows, and a Delta at most three quarters of the plain rows; everything
+;; else comes out as before.  The rows are always the plain ones.
+(.sys.exec "rm -rf /tmp/rfl_delta_*")
+(set P (fn [v] (.sys.encode v 'plain)))
+(set I (fn [n] (P (til n))))
+(set eqv (fn [a b] (and (== (count a) (count b)) (and (all (== (nil? a) (nil? b))) (all (or (nil? a) (== a b)))))))
+(set eqt (fn [a b] (and (all (== (key a) (key b))) (all (map (fn [c] (eqv (at a c) (at b c))) (key a))))))
+(set encs (fn [t] (map (fn [c] (.sys.enc (at t c))) (key t))))
+(set N 20000)
+;; a time column in ns, scattered: sorting it makes neighbours close
+(set tm (P (+ 34200000000000 (+ (* 1170000 (% (* (I N) 7919) N)) (% (* (I N) 31) 1000)))))
+(set T (table [time sym px] (list tm (P (take ['a 'b 'c 'd 'e] N)) (P (* 0.5 (as 'F64 (% (I N) 97)))))))
+
+;; sorts: the key column straight from its sorted keys
+(set S (xasc T 'time))
+(encs S) -- ['delta 'plain 'plain]
+(eqt S (xasc (table [time sym px] (list (at T 'time) (at T 'sym) (at T 'px))) 'time)) -- true
+(.attr.get (at S 'time)) -- [sorted]
+(set A (asc tm))
+(.sys.enc A) -- 'delta
+(eqv A (P (at S 'time))) -- true
+(set B (desc tm))
+(.sys.enc B) -- 'delta
+(set RA (reverse (P A)))
+(eqv B RA) -- true
+(.sys.enc (asc (as 'I32 (% tm 1000000007)))) -- 'plain
+;; a proven ascending key: the table back as it is, no sort
+(xasc S 'time) -- S
+(.sys.enc (at (xasc S 'time) 'time)) -- 'delta
+(.sys.enc (iasc (at S 'time))) -- 'range
+;; a Delta column of a table sorted by other keys: gathered into a new
+;; Delta while its rows still compress (time within each symbol)
+(set S2 (xasc S ['sym 'time]))
+(encs S2) -- ['delta 'runs 'plain]
+;; scattered rows that no longer compress come out plain (the gather's
+;; rows kept, not read again)
+(set G9 (.sys.encode (P (+ (* (I N) 1000000000) (% (* (I N) 7) 1000))) 'delta))
+(.sys.enc G9) -- 'delta
+(.sys.enc (at (xasc (table [k t] (list (P (% (* (I N) 7919) N)) G9)) 'k) 't)) -- 'plain
+(eqv (at (xasc (table [k t] (list (P (% (* (I N) 7919) N)) G9)) 'k) 't) (at (xasc (table [k t] (list (P (% (* (I N) 7919) N)) (P G9))) 'k) 't)) -- true
+;; I32 / DATE rows with nulls gathered into a Delta
+(set D32 (asc (P (as 'DATE (concat (% (I (- N 50)) 3000) (take 0Nl 50))))))
+(.sys.enc D32) -- 'delta
+(set DS (xasc (table [k d] (list (P (% (I N) 3)) D32)) 'k))
+(.sys.enc (at DS 'd)) -- 'delta
+(eqv (at DS 'd) (at (xasc (table [k d] (list (P (% (I N) 3)) (P D32))) 'k) 'd)) -- true
+(eqt S2 (xasc T ['sym 'time])) -- true
+(.attr.get (at S2 'time)) -- (as 'SYM (list))
+;; a filtered table keeps a Delta column as the other columns: a long
+;; result reads the source through positions (a Gather; a run of rows is
+;; a window over the blocks), a short one is compacted into plain rows (a
+;; select result is read once or twice: rebuilding blocks never pays)
+(.sys.enc (at (select {from: S where: (< time 40000000000000)}) 'time)) -- 'delta
+(eqt (select {from: S where: (< time 40000000000000)}) (select {from: (xasc T 'time) where: (< time 40000000000000)})) -- true
+(.sys.enc (at (select {from: S where: (< time 34210000000000)}) 'time)) -- 'delta
+(eqt (select {from: S where: (< time 34210000000000)}) (select {from: (xasc T 'time) where: (< time 34210000000000)})) -- true
+(.sys.enc (at (select {from: S where: (< time 34201000000000)}) 'time)) -- 'plain
+(eqt (select {from: S where: (< time 34201000000000)}) (select {from: (xasc T 'time) where: (< time 34201000000000)})) -- true
+(.sys.enc (at (select {from: S where: (!= sym 'c)}) 'time)) -- 'gather
+(eqt (select {from: S where: (!= sym 'c)}) (select {from: (xasc T 'time) where: (!= sym 'c)})) -- true
+(.sys.enc (at (select {from: S2 where: (in sym ['c 'd])}) 'time)) -- 'delta
+(eqt (select {from: S2 where: (in sym ['c 'd])}) (select {from: (xasc T ['sym 'time]) where: (in sym ['c 'd])})) -- true
+;; short results stay plain
+(.sys.enc (at (select {from: S where: (== sym 'c)}) 'time)) -- 'plain
+(eqt (select {from: S where: (== sym 'c)}) (select {from: (xasc T 'time) where: (== sym 'c)})) -- true
+(.sys.enc (at (select {from: S where: (and (== sym 'c) (< time 36000000000000))}) 'time)) -- 'plain
+(.sys.enc (asc (take tm 1000))) -- 'plain
+;; order-keeping arithmetic
+(.sys.enc (+ (at S 'time) 1000)) -- 'delta
+(.sys.enc (xbar (at S 'time) 60000000000)) -- 'delta
+(eqv (xbar (at S 'time) 60000000000) (xbar (P (at S 'time)) 60000000000)) -- true
+(.sys.enc (* (at S 'time) 2)) -- 'plain
+
+;; the column writer: Delta when it beats rows, lanes and codes
+(.db.splayed.set "/tmp/rfl_delta_t" (table [time seq k px] (list (P (at S 'time)) (P (I N)) (P (% (I N) 7)) (at S 'px))) {compress: false})
+(set L (.db.splayed.get "/tmp/rfl_delta_t"))
+(encs L) -- ['delta 'range 'packed 'dict]
+(eqv (at L 'time) (at S 'time)) -- true
+(.attr.get (at L 'time)) -- [sorted]
+;; a scattered column: Delta only when its blocks beat the rows (5-byte
+;; lanes for spans under 2^40 here), else rows
+(.db.splayed.set "/tmp/rfl_delta_u" (table [time wide] (list tm (P (* (% (* (I N) 7919) N) 400000000000000)))) {compress: false})
+(encs (.db.splayed.get "/tmp/rfl_delta_u")) -- ['delta 'plain]
+;; a Delta saves as it is (blocks and stats), a window compacted first
+(.db.splayed.set "/tmp/rfl_delta_v" (table [a w] (list (take (at S 'time) (- N 77)) (take (drop (at S 'time) 77) (- N 77)))) {compress: false})
+(set V (.db.splayed.get "/tmp/rfl_delta_v"))
+(encs V) -- ['delta 'delta]
+(eqv (at V 'w) (take (drop (P (at S 'time)) 77) (- N 77))) -- true
+(.sys.enc (at (.db.splayed.get "/tmp/rfl_delta_v") 'a)) -- 'delta
+;; {encode: false}: rows
+(.db.splayed.set "/tmp/rfl_delta_p" (table [a] (list (at S 'time))) {encode: false compress: false})
+(encs (.db.splayed.get "/tmp/rfl_delta_p")) -- ['plain]
+;; a loaded Delta column: queries over it
+(eqt (select {c: (count px) by: {m: (xbar time 600000000000)} from: L}) (select {c: (count px) by: {m: (xbar time 600000000000)} from: (table [time px] (list (P (at S 'time)) (at S 'px)))})) -- true
+(eqt (select {from: L where: (within time [40000000000000 45000000000000])}) (select {from: (table [time seq k px] (list (P (at S 'time)) (P (I N)) (P (% (I N) 7)) (at S 'px))) where: (within time [40000000000000 45000000000000])})) -- true
+
+;; asof joins read a Delta time key in place
+(set Q (table [sym time bid] (list (at S 'sym) (at S 'time) (I N))))
+(set QP (table [sym time bid] (list (at S 'sym) (P (at S 'time)) (I N))))
+(set TR (table [sym time px] (list (P (take ['b 'c 'z] 3000)) (P (asc (+ 34200000000000 (* 7777777 (% (* (I 3000) 101) 3000))))) (I 3000))))
+(eqt (asof-join ['sym 'time] TR Q) (asof-join ['sym 'time] TR QP)) -- true
+(eqt (asof-join ['time] TR Q) (asof-join ['time] TR QP)) -- true
+;; the indexed routes: an ascending Delta under a grouped symbol (the
+;; directory answers most probes), a (sym, time)-sorted Delta under a
+;; parted one (contiguous slices: block then lanes; order verified from the
+;; block flags), more keys, a window of the column, probes before, at and
+;; past every row
+(set QG (table [sym time bid] (list (.attr.set 'grouped (P (at S 'sym))) (at S 'time) (I N))))
+(.sys.enc (at QG 'time)) -- 'delta
+(set TR2 (table [sym time px] (list (P (take ['a 'b 'c 'd 'e 'z] 4000)) (P (asc (+ 34199990000000 (* 6000000 (% (* (I 4000) 97) 4000))))) (I 4000))))
+(eqt (asof-join ['sym 'time] TR2 QG) (asof-join ['sym 'time] TR2 QP)) -- true
+(set QS (xasc QP ['sym 'time]))
+(set QPT (table [sym time bid] (list (.attr.set 'parted (at QS 'sym)) (.sys.encode (at QS 'time) 'delta) (at QS 'bid))))
+(.sys.enc (at QPT 'time)) -- 'delta
+(eqt (asof-join ['sym 'time] TR2 QPT) (asof-join ['sym 'time] TR2 QS)) -- true
+(set EX (fn [t] (P (% (I (count t)) 2))))
+(eqt (asof-join ['sym 'ex 'time] (table [sym ex time] (list (at TR2 'sym) (EX TR2) (at TR2 'time))) (table [sym ex time bid] (list (at QPT 'sym) (EX QPT) (at QPT 'time) (at QPT 'bid)))) (asof-join ['sym 'ex 'time] (table [sym ex time] (list (at TR2 'sym) (EX TR2) (at TR2 'time))) (table [sym ex time bid] (list (at QS 'sym) (EX QS) (at QS 'time) (at QS 'bid))))) -- true
+(set W (drop (at S 'time) 333))
+(.sys.enc W) -- 'delta
+(eqt (asof-join ['sym 'time] TR2 (table [sym time] (list (drop (at S 'sym) 333) W))) (asof-join ['sym 'time] TR2 (table [sym time] (list (drop (at S 'sym) 333) (P W))))) -- true
+;; prior over a Delta reads its rows a chunk at a time, no pinned decode
+(set d0 (at (.sys.decodes) 'delta))
+(eqv (prior < (at S 'time)) (prior < (P (at S 'time)))) -- true
+(eqv (prior == (at S2 'time)) (prior == (P (at S2 'time)))) -- true
+(- (at (.sys.decodes) 'delta) d0) -- 0
+;; div of an integer column runs as one vector op, floor semantics as the atoms'
+(set dv (P (concat [-7 -6 -1 0 1 6 7] (take 0Nl 2))))
+(div dv 3) -- [-3 -2 -1 0 0 2 2 0Nl 0Nl]
+(div dv -3) -- [2 2 0 0 -1 -2 -3 0Nl 0Nl]
+(div dv 0) -- (take 0Nl 9)
+(eqv (div (at S 'time) 7) (P (map (fn [x] (div x 7)) (P (at S 'time))))) -- true
+(eqv (div (P (at S 'time)) 60000000000) (div (at S 'time) 60000000000)) -- true
+(.sys.exec "rm -rf /tmp/rfl_delta_*")

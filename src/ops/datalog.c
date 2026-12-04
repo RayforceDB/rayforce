@@ -69,7 +69,7 @@ static void dl_keep_err(dl_program_t* prog, ray_t* e) {
 
 /* Recover the ray_t header from a dl_program_t pointer for ray_free. */
 static inline ray_t* dl_prog_block(dl_program_t* prog) {
-    return (ray_t*)((char*)prog - 32);  /* ray_data is at offset 32 */
+    return (ray_t*)((char*)prog - RAY_HDR_SIZE);  /* ray_data is at RAY_HDR_SIZE */
 }
 
 void dl_program_free(dl_program_t* prog) {
@@ -465,7 +465,7 @@ dl_expr_t* dl_expr_binop(int op, dl_expr_t* left, dl_expr_t* right) {
 
 /* dl_expr_alloc allocates a ray_alloc block whose ray_data() is the
  * dl_expr_t node; recover the block header to free it. */
-static inline ray_t* dl_expr_block(dl_expr_t* e) { return (ray_t*)((char*)e - 32); }
+static inline ray_t* dl_expr_block(dl_expr_t* e) { return (ray_t*)((char*)e - RAY_HDR_SIZE); }
 
 void dl_expr_free(dl_expr_t* e) {
     if (!e) return;
@@ -1180,7 +1180,7 @@ static bool dl_col_eq_row(ray_t* col, int64_t row, int64_t value,
         return false;
     }
     if (col->type == RAY_SYM)
-        return ray_read_sym(ray_data(col), row, col->type, col->attrs) == value;
+        return ray_read_sym(ray_data(col), row, col->type, ray_sym_w(col)) == value;
     return false;
 }
 
@@ -1199,13 +1199,13 @@ static ray_t* dl_table_take_mask(ray_t* tbl, const uint8_t* keep, int64_t count)
         if (src && RAY_IS_ERR(src)) { ray_release(out); return src; }
         if (!src) { ray_release(out); return ray_error("domain", "dl_table_take_mask: missing source column"); }
         ray_t* dst = (src->type == RAY_SYM)
-            ? ray_sym_vec_new(src->attrs & RAY_SYM_W_MASK, count)
+            ? ray_sym_vec_new(ray_sym_w(src), count)
             : ray_vec_new(src->type, count);
         if (!dst) { ray_release(out); return ray_error("memory", "dl_table_take_mask: vec_new"); }
         if (RAY_IS_ERR(dst)) { ray_error_free(dst); ray_release(out); return ray_error("memory", "dl_table_take_mask: vec_new"); }
         dst->len = count;
         if (src->type == RAY_SYM) ray_sym_vec_adopt_domain(dst, src);
-        uint8_t esz = ray_sym_elem_size(src->type, src->attrs);
+        uint8_t esz = ray_sym_elem_size(src->type, ray_sym_w(src));
         const uint8_t* src_b = (const uint8_t*)ray_data(src);
         uint8_t* dst_b = (uint8_t*)ray_data(dst);
         int64_t j = 0;
@@ -1309,7 +1309,7 @@ static ray_t* dl_filter_eq(ray_t* tbl, int col_idx, int64_t value,
 
 static int64_t dl_cell_i64(ray_t* col, int64_t row) {
     if (col->type == RAY_SYM)
-        return ray_read_sym(ray_data(col), row, col->type, col->attrs);
+        return ray_read_sym(ray_data(col), row, col->type, ray_sym_w(col));
     return ((int64_t*)ray_data(col))[row];
 }
 
@@ -1372,7 +1372,7 @@ static ray_t* dl_filter_repeated_vars(ray_t* tbl, const dl_body_t* body) {
  * per-iteration scratch that built it.  Cross-IDB reads at subsequent
  * strata borrow from this column via the table accessors. */
 /* width_template: when type == RAY_SYM, this column's metadata is consulted for its
- * SYM attrs/width so the broadcast matches the IDB relation's existing
+ * SYM width so the broadcast matches the IDB relation's existing
  * adaptive width (otherwise ray_vec_new would default to W64 and a
  * later table_union would hit a ray_vec_concat width mismatch).  Pass
  * NULL (no existing column) to get the W64 default.  Using a pointer
@@ -1385,7 +1385,7 @@ static ray_t* dl_broadcast_const_col(int64_t nrows, int8_t type, int64_t val,
     }
     uint8_t sym_w = RAY_SYM_W64;
     if (type == RAY_SYM && width_template && width_template->type == RAY_SYM)
-        sym_w = width_template->attrs & RAY_SYM_W_MASK;
+        sym_w = width_template->sym_w;
     ray_t* v = (type == RAY_SYM)
         ? ray_sym_vec_new(sym_w, nrows)
         : ray_vec_new(type, nrows);
@@ -1396,7 +1396,7 @@ static ray_t* dl_broadcast_const_col(int64_t nrows, int8_t type, int64_t val,
         /* Use the generic writer so it handles any adaptive width. */
         void* data = ray_data(v);
         for (int64_t i = 0; i < nrows; i++) {
-            ray_write_sym(data, i, (uint64_t)val, v->type, v->attrs);
+            ray_write_sym(data, i, (uint64_t)val, v->type, ray_sym_w(v));
         }
     } else if (type == RAY_F64) {
         double d;
@@ -1439,12 +1439,12 @@ static ray_t* dl_project(ray_t* tbl, const int* col_indices, int n_out,
                     bool hcol = ray_table_col_meta_idx(head_rel->table, c, &hm);
                     int8_t htype = hcol ? hm.type : RAY_I64;
                     /* For SYM columns, preserve the head-relation's
-                     * adaptive-width attrs — ray_vec_new(RAY_SYM, …) would
+                     * adaptive width — ray_vec_new(RAY_SYM, …) would
                      * force W64 and a later table_union onto a narrower
                      * head-rel column would hit the column-count check,
                      * or worse, produce a width-mismatched merge. */
                     ray_t* ecol = (htype == RAY_SYM && hcol)
-                        ? ray_sym_vec_new(hm.attrs & RAY_SYM_W_MASK, 0)
+                        ? ray_sym_vec_new(hm.sym_w, 0)
                         : ray_vec_new(htype, 0);
                     if (!ecol) {
                         ray_release(out);
@@ -1472,9 +1472,9 @@ static ray_t* dl_project(ray_t* tbl, const int* col_indices, int n_out,
             /* Preserve SYM index width: ray_vec_new(RAY_SYM, …) would always
              * produce a W64 vec, so memcpy'ing with the source's narrower
              * element size would leave the upper bytes of each W64 slot
-             * uninitialized.  ray_sym_vec_new mirrors src's attrs width. */
+             * uninitialized.  ray_sym_vec_new mirrors src's width. */
             ray_t* dst = (src->type == RAY_SYM)
-                ? ray_sym_vec_new(src->attrs & RAY_SYM_W_MASK, nrows)
+                ? ray_sym_vec_new(ray_sym_w(src), nrows)
                 : ray_vec_new(src->type, nrows);
             if (!dst) {
                 ray_release(out);
@@ -1486,7 +1486,7 @@ static ray_t* dl_project(ray_t* tbl, const int* col_indices, int n_out,
                 return ray_error("memory", "dl_project: vec_new");
             }
             dst->len = nrows;
-            uint8_t esz = ray_sym_elem_size(src->type, src->attrs);
+            uint8_t esz = ray_sym_elem_size(src->type, ray_sym_w(src));
             if (esz == 0) {
                 ray_release(dst);
                 ray_release(out);
@@ -2413,7 +2413,7 @@ ray_op_t* dl_compile_rule(dl_program_t* prog, dl_rule_t* rule,
                     return NULL;
                 }
                 ray_t* dst = (src->type == RAY_SYM)
-                    ? ray_sym_vec_new(src->attrs & RAY_SYM_W_MASK, count)
+                    ? ray_sym_vec_new(ray_sym_w(src), count)
                     : ray_vec_new(src->type, count);
                 if (!dst) {
                     ray_release(out); ray_free(mask_block);
@@ -2429,7 +2429,7 @@ ray_op_t* dl_compile_rule(dl_program_t* prog, dl_rule_t* rule,
                     return NULL;
                 }
                 dst->len = count;
-                uint8_t esz = ray_sym_elem_size(src->type, src->attrs);
+                uint8_t esz = ray_sym_elem_size(src->type, ray_sym_w(src));
                 const uint8_t* sb = (const uint8_t*)ray_data(src);
                 uint8_t* db = (uint8_t*)ray_data(dst);
                 int64_t j = 0;
@@ -3666,7 +3666,7 @@ ray_t* ray_scan_eav_fn(ray_t** args, int64_t n) {
         const int64_t* v_data = (const int64_t*)ray_data(v_col);
 
         for (int64_t r = 0; r < nrows; r++) {
-            int64_t a_val = ray_read_sym(ray_data(a_col), r, a_col->type, a_col->attrs);
+            int64_t a_val = ray_read_sym(ray_data(a_col), r, a_col->type, ray_sym_w(a_col));
             if (a_val == attr_id) {
                 re = ray_vec_append_take(re, &e_data[r]);
                 if (RAY_IS_ERR(re)) { ray_release(rv); return re; }
@@ -3712,7 +3712,7 @@ ray_t* ray_scan_eav_fn(ray_t** args, int64_t n) {
 
         for (int64_t r = 0; r < nrows; r++) {
             if (e_data[r] != entity_id) continue;
-            int64_t a_val = ray_read_sym(ray_data(a_col), r, a_col->type, a_col->attrs);
+            int64_t a_val = ray_read_sym(ray_data(a_col), r, a_col->type, ray_sym_w(a_col));
             if (a_val == attr_id) {
                 return ray_i64(dl_datom_untag(v_data[r]));
             }
@@ -3771,7 +3771,7 @@ ray_t* ray_pull_fn(ray_t** args, int64_t n) {
          * read fast path for runtime-domain columns: no-op pre-flip). */
         int64_t a_val = (a_col->type == RAY_SYM)
             ? sym_cell_runtime_id(a_col, r)
-            : ray_read_sym(ray_data(a_col), r, a_col->type, a_col->attrs);
+            : ray_read_sym(ray_data(a_col), r, a_col->type, ray_sym_w(a_col));
 
         /* Check filter if present */
         if (attr_filter) {

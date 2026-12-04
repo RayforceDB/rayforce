@@ -430,7 +430,7 @@ static void cp_names_walk(cp_names_t* ns, int64_t prefix, int64_t key, ray_t* va
     ray_t* vals = ray_dict_vals(val);
     if (!keys || !vals || keys->type != RAY_SYM || vals->type != RAY_LIST || keys->len != vals->len) return;
     for (int64_t i = 0; i < keys->len; i++)
-        cp_names_walk(ns, name, ray_read_sym(ray_data(keys), i, RAY_SYM, keys->attrs),
+        cp_names_walk(ns, name, ray_read_sym(ray_data(keys), i, RAY_SYM, ray_sym_w(keys)),
                       ((ray_t**)ray_data(vals))[i], depth + 1);
 }
 

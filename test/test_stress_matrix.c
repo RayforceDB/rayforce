@@ -359,14 +359,16 @@ static int disk_sym_width(const char* col_path) {
     if (n < 0 || (size_t)n >= sizeof(path)) return -1;
     FILE* f = fopen(path, "rb");
     if (!f) return -1;
-    if (fseek(f, (long)offsetof(ray_t, attrs), SEEK_SET) != 0) {
+    if (fseek(f, (long)offsetof(ray_t, enc), SEEK_SET) != 0) {
         fclose(f);
         return -1;
     }
     int b = fgetc(f);
     fclose(f);
     if (b == EOF) return -1;
-    return b & RAY_SYM_W_MASK;
+    ray_t h = {0};                     /* the width is the header enc */
+    h.enc = (uint8_t)b;
+    return ray_sym_w(&h);
 }
 
 /* Symfile entry count from the raw header ([4B "STRL"][8B count]).
@@ -380,7 +382,7 @@ static int64_t disk_symfile_count(const char* sym_path) {
     ok += fread(&cnt, sizeof(cnt), 1, f);
     fclose(f);
     if (ok != 2 || magic != 0x4C525453u) return -1;
-    return cnt;
+    return cnt & (int64_t)0xFFFFFFFF;   /* the count; the high 32 bits: the ordered prefix */
 }
 
 /* Vocabulary-width stress (sym-domain spec: "width-from-vocabulary"):

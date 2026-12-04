@@ -79,7 +79,7 @@ included, and joins them left to right: `(concat s "-" u)`.
 
 ### like
 
-**`(like str pattern)`** — binary · element-wise
+**`(like str pattern)`** — binary · element-wise. Over a string or symbol vector the result is a `B8` vector stored one bit per row (Bits, see [Physical Encodings](../data-types/index.md#physical-encodings)).
 
 Case-sensitive glob pattern matching. Returns a boolean (or boolean vector for vector input). Supports `*` (match any sequence of characters) and `?` (match any single character). Works on both RAY_SYM and RAY_STR columns. The pattern is a string atom, written or computed (`(like name (first p))`), matched against every row; or a string column or vector, matched row by row, each row's text against that row's pattern (`(like name pat)` with `pat` a STR column), with a `length` error when the two have different lengths. Any other pattern, a symbol, a SYM column or a number, is a `type` error, in a query as in a direct call. A query's `ilike` takes its pattern the same way.
 
@@ -91,6 +91,8 @@ Case-sensitive glob pattern matching. Returns a boolean (or boolean vector for v
 (select {from: t where: (like name "A*")})
 ; Returns all rows where name starts with "A"
 ```
+
+The pattern is matched once per distinct string where the column has a dictionary: a symbol column against each symbol its rows name (a column with a symbol file of its own, written in string order by a save, reads that file once front to back, a `*lit*` pattern searching the records' bytes and a `lit*` pattern taking the range of positions between two binary searches), and a string vector held as a Dict against each entry of its dictionary. `strlen`, `upper`, `lower` and `as` of a string Dict also run once per dictionary entry (see [Physical Encodings](../data-types/index.md#dict)).
 
 ### upper / lower / trim
 
@@ -290,4 +292,6 @@ String hashing uses `ray_str_t_hash()` which operates directly on the element by
 | ≤ 4,294,967,295 | 32-bit | 4 |
 | Larger | 64-bit | 8 |
 
-Width is set at column creation via `ray_sym_vec_new(sym_width, capacity)` where `sym_width` is 1, 2, 4, or 8. The CSV reader picks the narrowest width that fits the observed cardinality.
+Width is set at column creation via `ray_sym_vec_new(sym_width, capacity)` where `sym_width` is `RAY_SYM_W8`, `RAY_SYM_W16`, `RAY_SYM_W32` or `RAY_SYM_W64`; it is recorded as the vector's encoding (`RAY_VENC_CODES8/16/32`, plain for 64-bit) and read back with `ray_sym_w(v)`. The CSV reader picks the narrowest width that fits the observed cardinality.
+
+A loaded symbol column's codes are positions in its symbol file; a symbol file a save creates is written in string order, so the codes of a saved column sort, compare and give `min` / `max` as integers (see [Ordered Symbol Files](../data-types/index.md#ordered-symbol-files)).

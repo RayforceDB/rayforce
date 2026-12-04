@@ -192,3 +192,20 @@
 (set Tk (table [g h x] (list [0 0 1] (as 'F32 [0.5 1.5 0.5]) [1 2 3])))
 (key (pivot Tk 'g 'h 'x sum)) -- (as 'SYM (list "g" "0.5e" "1.5e"))
 (key (pivot (table [g h x] (list [0 0 1] [0.5 1.5 0.5] [1 2 3])) 'g 'h 'x sum)) -- (as 'SYM (list "g" "0.5" "1.5"))
+
+;; ── cell types follow the group engine, as `select ... by:` gives them ──
+;; (pivot aggregates through it): each aggregate's cells have the type the
+;; grouped select gives it, and an F32 sum is not truncated to an integer
+(set Tg (table [r c v] (list ['A 'A 'B 'B] ['x 'y 'x 'y] (as 'F32 [1.5 2.5 3.5 4.25]))))
+(set Gg (select {s: (sum v) m: (min v) by: {r: r c: c} from: Tg}))
+(type (at (pivot Tg 'r 'c 'v sum) 'x)) -- (type (at Gg 's))
+(at (pivot Tg 'r 'c 'v sum) 'y) -- [2.5 4.25]
+(type (at (pivot Tg 'r 'c 'v min) 'x)) -- (type (at Gg 'm))
+(as 'F64 (at (pivot Tg 'r 'c 'v max) 'x)) -- [1.5 3.5]
+;; a large input takes the parallel group routes: the same cells
+(set NL 300000)
+(set TL (table [r c v] (list (% (til NL) 37) (at ['x 'y 'z] (% (til NL) 3)) (% (til NL) 1000))))
+(set PL (pivot TL 'r 'c 'v sum))
+(set GL (select {s: (sum v) by: {r: r} from: TL where: (== c 'y)}))
+(at (at PL 'y) (at GL 'r)) -- (at GL 's)
+(count PL) -- 37

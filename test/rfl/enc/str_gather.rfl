@@ -1,0 +1,28 @@
+;; str_gather.rfl — a STR vector as a Gather: the rows of a source STR
+;; vector (plain, a View, a Dict) at a vector of positions, the source and
+;; its pool shared by reference (vec/gather.h).  Every string operator
+;; answers what it answers on the plain rows; `.sys.gather` makes the
+;; Gather whatever the producers' policy would choose.
+(set P (fn [v] (.sys.encode v 'plain)))
+(set same (fn [a0 b0] (let a (first (list a0))) (let b (first (list b0))) (if (and (== (type a) (type b)) (== (format "%" a) (format "%" b))) true (do (println "plain" a "gather" b) false))))
+(set ev (fn [f x] (try (first (list (f x))) (fn [e] (format "error %" (at e 'code))))))
+(set I (fn [n] (P (til n))))
+(set mk (fn [n k] (P (map (fn [x] (if (== 3 (% x 7)) "" (if (== 0 (% x 2)) (format "s%" (% x k)) (format "a much longer string value number %" (% x k))))) (% (* (I n) 7919) (* 2 k))))))
+(set POS (fn [n] (P (% (* (I (div (* n 5) 6)) 104729) n))))
+;; f on the plain rows of p at the positions, and on Gathers over p as it
+;; is, over its Dict and over a View of it
+(set encs (fn [p] (list p (.sys.encode p 'dict) (drop (concat ["x"] p) 1))))
+(set chk (fn [f p] (let pos (POS (count p))) (let ref (ev f (P (at p pos)))) (all (map (fn [s] (same ref (ev f (.sys.gather s pos)))) (encs p)))))
+
+(.sys.enc (.sys.gather (mk 3000 13) (POS 3000))) -- 'gather
+(type (.sys.gather (mk 3000 13) (POS 3000))) -- 'STR
+(.sys.enc (.sys.gather (.sys.encode (mk 3000 13) 'dict) (POS 3000))) -- 'gather
+(set ops (list (fn [x] x) count first last (fn [x] (at x 0)) (fn [x] (at x [0 2 1 5000])) min max asc desc iasc idesc reverse distinct group (fn [x] (count (distinct x))) (fn [x] (take x 5)) (fn [x] (take x -5)) (fn [x] (take x 4000)) (fn [x] (drop x 3)) (fn [x] (== x (at x 1))) (fn [x] (!= x (at x 1))) (fn [x] (< x (at x 1))) (fn [x] (<= x (at x 1))) (fn [x] (> (at x 1) x)) (fn [x] (>= x (at x 0))) (fn [x] (== x "")) (fn [x] (in x (take (distinct x) 3))) (fn [x] (like x "*long*")) (fn [x] (like x "s1*")) (fn [x] (like x "*1")) (fn [x] (where (like x "*9*"))) strlen upper lower (fn [x] (concat x x)) (fn [x] (select {c: (count v) s: (sum v) from: (table [k v] (list x (I (count x)))) by: k})) (fn [x] (select {k: k from: (table [k v] (list x (I (count x)))) where: (> v 7)})) (fn [x] (select {v: v from: (table [k v] (list x (I (count x)))) where: (like k "s*")})) (fn [x] (select {m: (min k) n: (max k) f: (first k) l: (last k) from: (table [k] (list x))})) (fn [x] (xasc (table [k v] (list x (I (count x)))) 'k)) (fn [x] (xdesc (table [k v] (list x (I (count x)))) 'k)) (fn [x] (select {k: k v: v from: (table [k v] (list x (I (count x)))) asc: k take: 7})) (fn [x] (de (ser x))) (fn [x] (format "%" x)) (fn [x] (as 'SYM x)) (fn [x] (left-join ['k] (table [k a] (list x (I (count x)))) (table [k b] (list (distinct x) (I (count (distinct x))))))) (fn [x] (inner-join ['k] (table [k a] (list x (I (count x)))) (table [k b] (list (take (distinct x) 3) (I 3))))) (fn [x] (upsert (table [k v] (list x (I (count x)))) (table [k v] (list ["new" "s1"] [1 2])))) (fn [x] (insert (table [k v] (list x (I (count x)))) (list "z" 7))) (fn [x] (if (== x "") (at x 0) x))))
+(set run (fn [n k] (all (map (fn [f] (chk f (mk n k))) ops))))
+(run 3000 13) -- true
+(run 1025 13) -- true
+(run 3000 1500) -- true
+(run 2 13) -- true
+;; the rows are the source's descriptors over its pool: no copy of the bytes
+(set G (.sys.gather (mk 30000 1500) (POS 30000)))
+(< (.mem.objsize G) (+ (.mem.objsize (mk 30000 1500)) 200000)) -- true

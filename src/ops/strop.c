@@ -68,6 +68,35 @@ static ray_t* strlen_vec(ray_t* x) {
         return ray_error("type", "strlen: expected string or symbol");
 
     int64_t n = x->len;
+    /* A STR's lengths are bounded by its pool (a pooled string lies in it,
+     * an inline one holds at most RAY_STR_INLINE_MAX bytes): Packed lanes,
+     * written in this loop.  A SYM's are not known without a pass. */
+    if (x->type == RAY_STR && n > 0) {
+        ray_t* owner = ray_is_view(x) ? x->slice_parent : x;
+        ray_t* pool = owner ? owner->str_pool : NULL;
+        int64_t hi = pool && !RAY_IS_ERR(pool) ? ray_len(pool) : 0;
+        if (hi < RAY_STR_INLINE_MAX) hi = RAY_STR_INLINE_MAX;
+        uint8_t lw = ray_packed_width(RAY_I64, 0, hi);
+        ray_t* out = lw ? ray_packed_new(RAY_I64, lw, 0, n) : NULL;
+        if (out && RAY_IS_ERR(out)) return out;
+        if (out) {
+            bool nulls = false;
+            uint32_t nl = ray_packed_null_lane(lw);
+            for (int64_t i = 0; i < n; i++) {
+                int64_t v = 0;
+                uint32_t lane;
+                if (ray_vec_is_null(x, i)) { lane = nl; nulls = true; }
+                else { strlen_vec_value(x, i, &v); lane = (uint32_t)v; }
+                switch (lw) {
+                case 1:  ((uint8_t*)out->data)[i] = (uint8_t)lane; break;
+                case 2:  ((uint16_t*)(void*)out->data)[i] = (uint16_t)lane; break;
+                default: ((uint32_t*)(void*)out->data)[i] = lane; break;
+                }
+            }
+            ray_packed_set_stats(out, 0, hi, nulls);
+            return out;
+        }
+    }
     ray_t* out = ray_vec_new(RAY_I64, n);
     if (!out || RAY_IS_ERR(out)) return out ? out : ray_error("oom", NULL);
     out->len = n;
@@ -140,9 +169,26 @@ static ray_t* strlen_parted(ray_t* x) {
     return out;
 }
 
+/* A STR Dict (vec/vdict.h): the op once over its dictionary, the rows
+ * through their codes (ray_vdict_map); NULL when that does not apply. */
+static ray_t* strlen_dict_apply(void* c, ray_t* p) {
+    (void)c;
+    ray_t* r = strlen_vec(p);
+    if (r && !RAY_IS_ERR(r) && ray_is_fill(r)) {     /* the lanes as rows, for the remap */
+        ray_t* d = ray_fill_decode(r);
+        ray_release(r);
+        r = d;
+    }
+    return r;
+}
+
 ray_t* ray_strlen_fn(ray_t* x) {
     if (ray_is_atom(x) && RAY_ATOM_IS_NULL(x))
         return ray_typed_null(-RAY_I64);
+    if (ray_is_vec(x) && x->type == RAY_STR && ray_is_dict_any(x)) {
+        ray_t* r = ray_vdict_map(x, strlen_dict_apply, NULL);
+        if (r) return r;
+    }
     int64_t len = 0;
     if (strlen_atom_value(x, &len)) return ray_i64(len);
     if (ray_is_vec(x)) return strlen_vec(x);
@@ -255,9 +301,24 @@ static ray_t* string_unary_atom(ray_t* x, uint16_t opcode) {
     return out;
 }
 
+typedef struct { uint16_t opcode; ray_op_t* (*ctor)(ray_graph_t*, ray_op_t*); } su_dict_ctx_t;
+static ray_t* string_unary_fn(ray_t* x, uint16_t opcode,
+                              ray_op_t* (*ctor)(ray_graph_t*, ray_op_t*));
+static ray_t* su_dict_apply(void* vc, ray_t* p) {
+    su_dict_ctx_t* c = (su_dict_ctx_t*)vc;
+    ray_t* r = string_unary_fn(p, c->opcode, c->ctor);
+    if (r && !RAY_IS_ERR(r) && ray_is_lazy(r)) r = ray_lazy_materialize(r);
+    return r;
+}
+
 static ray_t* string_unary_fn(ray_t* x, uint16_t opcode,
                               ray_op_t* (*ctor)(ray_graph_t*, ray_op_t*)) {
     if (!x || RAY_IS_ERR(x)) return x;
+    if (ray_is_vec(x) && x->type == RAY_STR && ray_is_dict_any(x)) {   /* once per dictionary entry */
+        su_dict_ctx_t c = { opcode, ctor };
+        ray_t* r = ray_vdict_map(x, su_dict_apply, &c);
+        if (r) return r;
+    }
     if (ray_is_lazy(x)) {
         /* a handle to extend: x, or a fresh one when x is shared (#1860) */
         ray_t* own = ray_lazy_own(x);
@@ -558,7 +619,7 @@ static void str_find_vec_task(void* vctx, uint32_t worker_id,
         int n = (int)(hi - b < STR_FIND_BLOCK ? hi - b : STR_FIND_BLOCK);
         if (c->sym_runtime) {
             for (int j = 0; j < n; j++)
-                ids[j] = ray_read_sym(ray_data(c->hay), b + j, RAY_SYM, c->hay->attrs);
+                ids[j] = ray_read_sym(ray_data(c->hay), b + j, RAY_SYM, ray_sym_w(c->hay));
             ray_sym_str_batch(ids, n, atoms);
         }
         for (int j = 0; j < n; j++) {

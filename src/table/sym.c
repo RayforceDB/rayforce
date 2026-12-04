@@ -461,7 +461,7 @@ static bool sym_cache_segments(uint32_t new_id, const char* str, size_t len) {
     /* Reserve capacity for new segments + segs array. */
     size_t segs_payload = (size_t)nsegs * sizeof(int64_t);
     size_t arena_bytes  = new_seg_bytes +
-                          (((size_t)32 + segs_payload + 31) & ~(size_t)31);
+                          (((size_t)RAY_HDR_SIZE + segs_payload + 31) & ~(size_t)31);
     if (!sym_reserve_capacity(new_seg_count, arena_bytes)) return false;
 
     /* Commit.  Allocations covered by reservation above. */
@@ -756,7 +756,7 @@ static int64_t sym_intern_nolock(uint32_t hash, const char* str, size_t len,
         arena_bytes += new_seg_bytes;
         /* segs array is arena-allocated via ray_arena_alloc(_, nsegs*8). */
         size_t segs_payload = (size_t)nsegs * sizeof(int64_t);
-        arena_bytes += ((size_t)32 + segs_payload + 31) & ~(size_t)31;
+        arena_bytes += ((size_t)RAY_HDR_SIZE + segs_payload + 31) & ~(size_t)31;
     }
     if (!sym_reserve_capacity(1 + new_seg_count, arena_bytes)) return -1;
 
@@ -1343,6 +1343,9 @@ ray_err_t ray_sym_load(const char* path) {
 
     int64_t disk_count;
     memcpy(&disk_count, mapped + 4, 8);
+    /* a table's symfile keeps its ordered prefix in the high 32 bits
+     * (table/domain.c): the count is the low 32 */
+    if (disk_count >= 0) disk_count &= (int64_t)0xFFFFFFFF;
     if (disk_count < 0 || disk_count > UINT32_MAX || disk_count >= RAY_SYM_PRIVATE_LO) {
         ray_vm_unmap_file(mapped, mapped_size);
         ray_file_unlock(lock_fd);

@@ -22,12 +22,17 @@
  */
 
 #include "ops/internal.h"
+#include "vec/bits.h"         /* Bits keys: counting sort */
+#include "vec/packed.h"       /* iasc / idesc / rank: Packed positions */
+#include "vec/gather.h"       /* asc / desc of a Gather: permuted positions */
+#include "vec/runs.h"         /* a sorted leading key as Runs */
 #include "lang/internal.h"
 #include "ops/ops.h"
 #include "ops/idxop.h"
 #include "mem/sys.h"
 #include "ops/colgather.h"   /* generation-2 top-K gathers */
 #include "ops/rowsel.h"      /* exec_sort_head_sel: the winners' rowsel */
+#include "table/domain.h"     /* an ordered symfile: SYM keys as positions */
 #include <stdatomic.h>
 
 /* --------------------------------------------------------------------------
@@ -80,11 +85,14 @@ int sort_cmp(const sort_cmp_ctx_t* ctx, int64_t a, int64_t b) {
              * (sym-domain Phase 2; runtime singleton delegates to
              * ray_sym_str — exact no-op pre-flip). */
             struct ray_sym_domain_s* dom = ray_sym_vec_domain(col);
-            int64_t va = ray_read_sym(ray_data(col), a, col->type, col->attrs);
-            int64_t vb = ray_read_sym(ray_data(col), b, col->type, col->attrs);
-            ray_t* sa = ray_sym_domain_str(dom, va);
-            ray_t* sb = ray_sym_domain_str(dom, vb);
-            if (sa && sb) cmp = ray_str_cmp(sa, sb);
+            int64_t va = ray_read_sym(ray_data(col), a, col->type, ray_sym_w(col));
+            int64_t vb = ray_read_sym(ray_data(col), b, col->type, ray_sym_w(col));
+            if (ray_sym_domain_cells_ordered(dom, va, vb)) cmp = (va > vb) - (va < vb);
+            else {
+                ray_t* sa = ray_sym_domain_str(dom, va);
+                ray_t* sb = ray_sym_domain_str(dom, vb);
+                if (sa && sb) cmp = ray_str_cmp(sa, sb);
+            }
         } else if (col->type == RAY_I16) {
             int16_t va = ((int16_t*)ray_data(col))[a];
             int16_t vb = ((int16_t*)ray_data(col))[b];
@@ -1064,12 +1072,12 @@ void radix_encode_fn(void* arg, uint32_t wid, int64_t start, int64_t end) {
             const uint32_t* rank = c->enum_rank;
             if (c->desc) {
                 for (int64_t i = start; i < end; i++) {
-                    uint32_t raw = (uint32_t)ray_read_sym(c->data, i, c->type, c->col_attrs);
+                    uint32_t raw = (uint32_t)ray_read_sym(c->data, i, c->type, c->col_sym_w);
                     c->keys[i] = ~(uint64_t)rank[raw];
                 }
             } else {
                 for (int64_t i = start; i < end; i++) {
-                    uint32_t raw = (uint32_t)ray_read_sym(c->data, i, c->type, c->col_attrs);
+                    uint32_t raw = (uint32_t)ray_read_sym(c->data, i, c->type, c->col_sym_w);
                     c->keys[i] = (uint64_t)rank[raw];
                 }
             }
@@ -1146,7 +1154,7 @@ void radix_encode_fn(void* arg, uint32_t wid, int64_t start, int64_t end) {
                 ray_t* col = c->vecs[k];
                 int64_t val;
                 if (c->enum_ranks[k]) {
-                    uint32_t raw = (uint32_t)ray_read_sym(ray_data(col), i, col->type, col->attrs);
+                    uint32_t raw = (uint32_t)ray_read_sym(ray_data(col), i, col->type, ray_sym_w(col));
                     val = (int64_t)c->enum_ranks[k][raw];
                 } else if (col->type == RAY_I64 || col->type == RAY_TIMESPAN || col->type == RAY_TIMESTAMP) {
                     val = ((const int64_t*)ray_data(col))[i];
@@ -1969,7 +1977,7 @@ static bool sort_str_msd_inplace(int64_t* sorted_idx, int64_t nrows,
 typedef struct {
     const void* data;
     int8_t      type;
-    uint8_t     attrs;
+    uint8_t     sym_w;
     uint32_t*   pw_max;  /* per-worker max */
 } enum_max_ctx_t;
 
@@ -1978,7 +1986,7 @@ static void enum_max_fn(void* arg, uint32_t wid,
     enum_max_ctx_t* c = (enum_max_ctx_t*)arg;
     uint32_t local_max = c->pw_max[wid];
     for (int64_t i = start; i < end; i++) {
-        uint32_t v = (uint32_t)ray_read_sym(c->data, i, c->type, c->attrs);
+        uint32_t v = (uint32_t)ray_read_sym(c->data, i, c->type, c->sym_w);
         if (v > local_max) local_max = v;
     }
     c->pw_max[wid] = local_max;
@@ -1988,7 +1996,7 @@ uint32_t* build_enum_rank(ray_t* col, int64_t nrows, ray_t** hdr_out) {
     *hdr_out = NULL;
     const void* data = ray_data(col);
     int8_t type = col->type;
-    uint8_t attrs = col->attrs;
+    uint8_t sym_w = ray_sym_w(col);
 
     /* Find max intern ID (parallel for large columns) */
     uint32_t max_id = 0;
@@ -1997,13 +2005,13 @@ uint32_t* build_enum_rank(ray_t* col, int64_t nrows, ray_t** hdr_out) {
         uint32_t nw = ray_pool_total_workers(pool);
         uint32_t pw_max[nw];
         memset(pw_max, 0, nw * sizeof(uint32_t));
-        enum_max_ctx_t ectx = { .data = data, .type = type, .attrs = attrs, .pw_max = pw_max };
+        enum_max_ctx_t ectx = { .data = data, .type = type, .sym_w = sym_w, .pw_max = pw_max };
         ray_pool_dispatch(pool, enum_max_fn, &ectx, nrows);
         for (uint32_t w = 0; w < nw; w++)
             if (pw_max[w] > max_id) max_id = pw_max[w];
     } else {
         for (int64_t i = 0; i < nrows; i++) {
-            uint32_t v = (uint32_t)ray_read_sym(data, i, type, attrs);
+            uint32_t v = (uint32_t)ray_read_sym(data, i, type, sym_w);
             if (v > max_id) max_id = v;
         }
     }
@@ -2016,6 +2024,16 @@ uint32_t* build_enum_rank(ray_t* col, int64_t nrows, ray_t** hdr_out) {
                           : row_count * 8u;
     if ((uint64_t)n_ids > 65536u && (uint64_t)n_ids > dense_budget)
         return NULL;
+
+    /* An ordered symfile (domain.h): its positions are the ranks. */
+    if (ray_sym_domain_ordered(ray_sym_vec_domain(col)) >= (int64_t)n_ids) {
+        ray_t* rank_hdr;
+        uint32_t* rank = (uint32_t*)scratch_alloc(&rank_hdr, (size_t)n_ids * sizeof(uint32_t));
+        if (!rank) { *hdr_out = NULL; return NULL; }
+        for (uint32_t i = 0; i < n_ids; i++) rank[i] = i;
+        *hdr_out = rank_hdr;
+        return rank;
+    }
 
     /* Arena for temporaries (ids, ptrs, lens, tmp) — single reset at end */
     ray_scratch_arena_t arena;
@@ -2213,10 +2231,10 @@ void mk_prescan_fn(void* arg, uint32_t wid,
         if (c->enum_ranks[k]) {
             const void* cdata = ray_data(col);
             int8_t ctype = col->type;
-            uint8_t cattrs = col->attrs;
+            uint8_t csym_w = ray_sym_w(col);
             const uint32_t* ranks = c->enum_ranks[k];
             for (int64_t i = start; i < end; i++) {
-                uint32_t raw = (uint32_t)ray_read_sym(cdata, i, ctype, cattrs);
+                uint32_t raw = (uint32_t)ray_read_sym(cdata, i, ctype, csym_w);
                 int64_t v = (int64_t)ranks[raw];
                 if (v < kmin) kmin = v;
                 if (v > kmax) kmax = v;
@@ -2319,6 +2337,52 @@ static void radix_decode_into(void* dst, int8_t type, const uint64_t* sorted_key
     }
 }
 
+/* A sorted table's leading key column as Runs (vec/runs.h) when its rows
+ * fall in at most one run per RAY_RUNS_SORT_RATIO rows (a table sorted by
+ * symbol): the runs are the groups, a part index for free; col itself
+ * otherwise (and for a Dict key, already narrow).  Consumes col when it
+ * converts. */
+#define RAY_RUNS_SORT_RATIO 64
+#define RAY_RUNS_SORT_MIN   4096
+static ray_t* sort_key_runs(ray_t* col) {
+    /* a Dict key stays a Dict: its codes are already a byte or two a row,
+     * and the part index the sort stamps reads them directly */
+    if (!col || RAY_IS_ERR(col) || col->len < RAY_RUNS_SORT_MIN || ray_vec_index(col) || ray_is_dict_any(col)) return col;
+    ray_t* r = ray_runs_of(col, col->len / RAY_RUNS_SORT_RATIO, 1);   /* an ascending sort's key */
+    if (!r) return col;
+    if (RAY_IS_ERR(r)) { ray_error_free(r); return col; }
+    ray_release(col);
+    return r;
+}
+
+/* A sort's key column as Delta (vec/delta.h) straight from the sorted radix
+ * keys: each block decoded into the builder's buffer, read twice (the
+ * widths, then the lanes), never a plain column.  NULL when the type holds
+ * no Delta, the column is short, or the Delta would not save a quarter of
+ * the plain rows (the caller decodes plain). */
+typedef struct { const uint64_t* keys; int8_t type; bool desc; } sk_delta_ctx_t;
+static void sk_delta_rows(void* vc, int64_t start, int64_t m, int64_t* out) {
+    sk_delta_ctx_t* c = (sk_delta_ctx_t*)vc;
+    if (ray_elem_size(c->type) == 8) { radix_decode_into(out, c->type, c->keys + start, m, c->desc); return; }
+    int32_t tmp[RAY_DELTA_BLOCK];
+    radix_decode_into(tmp, c->type, c->keys + start, m, c->desc);
+    for (int64_t j = 0; j < m; j++) out[j] = tmp[j] == NULL_I32 ? INT64_MIN : (int64_t)tmp[j];
+}
+/* A Delta column of a sorted table: its rows in the new order as Delta when
+ * they still compress (a time column sorted by symbol, then time), built
+ * straight from the gather; the rows plain otherwise. */
+static ray_t* sort_delta_gather(ray_t* col, const int64_t* idx, int64_t n) {
+    ray_t* r = ray_delta_gather_enc(col, idx, n);
+    return r ? r : ray_delta_gather(col, idx, n);
+}
+static ray_t* sort_key_delta(int8_t type, const uint64_t* keys, int64_t n, bool desc) {
+    if (!ray_delta_type_ok(type) || n < RAY_DELTA_MIN_ROWS) return NULL;
+    sk_delta_ctx_t c = { keys, type, desc };
+    ray_t* r = ray_delta_build(type, n, sk_delta_rows, &c, ray_delta_want_bytes(type, n));
+    if (r && RAY_IS_ERR(r)) { ray_error_free(r); r = NULL; }
+    return r;
+}
+
 /* Sort columns and return index array (extended: optionally returns sorted keys).
  * cols:        array of n_cols vectors (sort keys, most significant first)
  * descs:       array of n_cols flags (0=asc, 1=desc), or NULL for all-asc
@@ -2335,9 +2399,43 @@ static void radix_decode_into(void* dst, int8_t type, const uint64_t* sorted_key
 static ray_t* sort_indices_ex(ray_t** cols, uint8_t* descs, uint8_t* nulls_first,
                                uint32_t n_cols, int64_t nrows,
                                uint64_t** sorted_keys_out, ray_t** keys_hdr_out,
-                               uint32_t* const* prepared_ranks) {
+                               uint32_t* const* prepared_ranks,
+                               bool enc);
+
+/* sort_indices_ex over keys among which some are Bits or Delta: those keys
+ * read through plain copies held for the sort only (the comparators index
+ * rows at random), never the vectors' pinned decodes. */
+static ray_t* sort_indices_bits_keys(ray_t** cols, uint8_t* descs, uint8_t* nulls_first,
+                                     uint32_t n_cols, int64_t nrows,
+                                     uint64_t** sorted_keys_out, ray_t** keys_hdr_out,
+                                     uint32_t* const* prepared_ranks) {
+    ray_t** tc = (ray_t**)ray_alloc_raw((size_t)n_cols * sizeof(ray_t*));
+    if (!tc) return ray_error("oom", NULL);
+    ray_t* err = NULL;
+    for (uint32_t k = 0; k < n_cols; k++) {
+        tc[k] = cols[k];
+        if (!ray_is_bits(cols[k]) && !ray_is_delta(cols[k])) continue;
+        tc[k] = ray_is_bits(cols[k]) ? ray_bits_decode(cols[k]) : ray_fill_decode_par(cols[k]);
+        if (!tc[k] || RAY_IS_ERR(tc[k])) { err = tc[k] ? tc[k] : ray_error("oom", NULL); tc[k] = cols[k]; break; }
+    }
+    ray_t* r = err ? err : sort_indices_ex(tc, descs, nulls_first, n_cols, nrows,
+                                           sorted_keys_out, keys_hdr_out, prepared_ranks, false);
+    for (uint32_t k = 0; k < n_cols; k++) if (tc[k] != cols[k]) ray_release(tc[k]);
+    ray_free_raw(tc);
+    return r;
+}
+
+static ray_t* sort_indices_ex(ray_t** cols, uint8_t* descs, uint8_t* nulls_first,
+                               uint32_t n_cols, int64_t nrows,
+                               uint64_t** sorted_keys_out, ray_t** keys_hdr_out,
+                               uint32_t* const* prepared_ranks,
+                               bool enc) {
     if (n_cols == 0 || nrows <= 0)
         return ray_vec_new(RAY_I64, 0);
+    for (uint32_t k = 0; k < n_cols; k++)
+        if (RAY_UNLIKELY(cols[k] && !RAY_IS_ERR(cols[k]) && (ray_is_bits(cols[k]) || ray_is_delta(cols[k]))))
+            return sort_indices_bits_keys(cols, descs, nulls_first, n_cols, nrows,
+                                          sorted_keys_out, keys_hdr_out, prepared_ranks);
     /* No n_cols cap here: the composite-radix fast path below (`fits`)
      * uses a fixed-16-key encode context and gates itself on n_cols <= 16;
      * anything wider (or any key type it declines) falls through to the
@@ -2455,7 +2553,7 @@ static ray_t* sort_indices_ex(ray_t** cols, uint8_t* descs, uint8_t* nulls_first
                         .data = ray_data(cols[0]),
                         .col = cols[0],
                         .type = cols[0]->type,
-                        .col_attrs = cols[0]->attrs,
+                        .col_sym_w = ray_sym_w(cols[0]),
                         .desc = desc,
                         .nulls_first = nf,
                         .enum_rank = enum_ranks[0], .n_keys = 1,
@@ -2714,9 +2812,9 @@ static ray_t* sort_indices_ex(ray_t** cols, uint8_t* descs, uint8_t* nulls_first
                         if (enum_ranks[k]) {
                             const void* cdata = ray_data(col);
                             int8_t ctype = col->type;
-                            uint8_t cattrs = col->attrs;
+                            uint8_t csym_w = ray_sym_w(col);
                             for (int64_t i = 0; i < nrows; i++) {
-                                uint32_t raw = (uint32_t)ray_read_sym(cdata, i, ctype, cattrs);
+                                uint32_t raw = (uint32_t)ray_read_sym(cdata, i, ctype, csym_w);
                                 int64_t v = (int64_t)enum_ranks[k][raw];
                                 if (v < kmin) kmin = v;
                                 if (v > kmax) kmax = v;
@@ -2802,7 +2900,7 @@ static ray_t* sort_indices_ex(ray_t** cols, uint8_t* descs, uint8_t* nulls_first
                         ray_t* sk_idx = sort_indices_ex(col_arg, desc_arg,
                                                          nf_arg, 1, nrows,
                                                          NULL, NULL,
-                                                         enum_ranks + k);
+                                                         enum_ranks + k, false);
                         if (!sk_idx || RAY_IS_ERR(sk_idx)) { rank_ok = false; break; }
                         int64_t* sk_idx_data = (int64_t*)ray_data(sk_idx);
                         uint32_t* r = (uint32_t*)scratch_alloc(&rank_hdrs[k],
@@ -3071,8 +3169,10 @@ str_msd_done:;
         if (keys_hdr_out) *keys_hdr_out = NULL;
     }
 
-    /* Build result I64 vector containing sorted indices */
-    ray_t* result = ray_vec_new(RAY_I64, nrows);
+    /* Build result I64 vector containing sorted indices (Packed positions
+     * when `enc` asks and a lane holds nrows - 1) */
+    ray_t* result = enc ? ray_packed_positions(nrows, nrows) : NULL;
+    if (!result) result = ray_vec_new(RAY_I64, nrows);
     if (!result || RAY_IS_ERR(result)) {
         if (sorted_keys_out && *sorted_keys_out && keys_hdr_out)
             scratch_free(*keys_hdr_out);
@@ -3086,8 +3186,9 @@ str_msd_done:;
     result->len = nrows;
 
     /* Copy final sorted indices into the result vector.
-     * sorted_idx may point to indices or itmp - either way, copy out. */
-    memcpy(ray_data(result), sorted_idx, (size_t)nrows * sizeof(int64_t));
+     * sorted_idx may point to indices or itmp - either way, copy out
+     * (narrowed to the lanes of Packed positions when `enc` asks). */
+    ray_packed_narrow(result->data, ray_is_packed(result) ? ray_packed_lw(result) : 8, sorted_idx, nrows, 0);
 
     /* Free all scratch allocations */
     for (uint32_t k = 0; k < n_cols; k++)
@@ -3270,6 +3371,25 @@ static void key_select(uint64_t* keys, int64_t* idx, int64_t n, int64_t k) {
  * row in all.  Its memory does not grow with the ranges, so there is one
  * per worker.  The pairs are distinct (key, row), so either way the answer
  * is the full sort's first K. */
+/* The order-preserving keys of rows [b, e) into enc->keys.  A Packed / Dict
+ * column gives them from its lanes in place (lanes order as their rows do,
+ * over one base; a Dict's codes as its sorted dictionary), nulls where
+ * radix_encode_fn places them, never through a whole-column decode. */
+static inline void topk_encode(radix_encode_ctx_t* enc, uint32_t wid, int64_t b, int64_t e) {
+    ray_t* col = enc->col;
+    if (RAY_UNLIKELY(ray_is_lanes(col))) {
+        uint64_t null_e = (enc->nulls_first ^ enc->desc) ? 0 : UINT64_MAX;
+        uint32_t nl = ray_packed_null_lane(ray_packed_lw(col));
+        for (int64_t i = b; i < e; i++) {
+            uint32_t l = ray_packed_lane(col, i);
+            uint64_t k = l == nl ? null_e : (uint64_t)l + 1;
+            enc->keys[i] = enc->desc ? ~k : k;
+        }
+        return;
+    }
+    radix_encode_fn(enc, wid, b, e);
+}
+
 typedef struct {
     radix_encode_ctx_t enc;
     int64_t   nrows, k, cap, nb;
@@ -3290,7 +3410,7 @@ static void topk_sel_fn(void* arg, uint32_t wid, int64_t start, int64_t end) {
         for (int64_t b = lo; b < hi; b += RAY_PARALLEL_THRESHOLD) {
             if (ray_interrupted()) { c->cnt[t] = 0; return; }   /* the caller sees the cancel */
             int64_t e = b + RAY_PARALLEL_THRESHOLD < hi ? b + RAY_PARALLEL_THRESHOLD : hi;
-            radix_encode_fn(&c->enc, wid, b, e);
+            topk_encode(&c->enc, wid, b, e);
             for (int64_t i = b; i < e; i++) {
                 uint64_t key = keys[i];
                 if (RAY_LIKELY(key > tk || (key == tk && i > ti))) continue;
@@ -3317,7 +3437,7 @@ static void topk_place_fn(void* arg, uint32_t wid, int64_t start, int64_t end) {
         for (int64_t b = lo; b < hi; b += RAY_PARALLEL_THRESHOLD) {
             if (ray_interrupted()) { c->cnt[t] = 0; return; }   /* the caller sees the cancel */
             int64_t e = b + RAY_PARALLEL_THRESHOLD < hi ? b + RAY_PARALLEL_THRESHOLD : hi;
-            radix_encode_fn(&c->enc, wid, b, e);
+            topk_encode(&c->enc, wid, b, e);
             for (int64_t i = b; i < e; i++) c->bi[i] = i;
         }
         int64_t n = hi - lo, k = c->k < n ? c->k : n;
@@ -3376,10 +3496,10 @@ static int topk_sel_run(ray_t* col, uint8_t desc, uint8_t nf, int64_t nrows,
         .enc = {
             .keys        = keys,
             .indices     = NULL,
-            .data        = ray_data(col),
+            .data        = ray_is_lanes(col) ? NULL : ray_data(col),   /* lanes: read in place */
             .col         = col,
             .type        = col->type,
-            .col_attrs   = col->attrs,
+            .col_sym_w   = ray_sym_w(col),
             .desc        = desc != 0,
             .nulls_first = nf != 0,
             .enum_rank   = NULL,
@@ -3684,16 +3804,58 @@ ray_t* ray_bot_fn(ray_t* v, ray_t* n_obj) {
 
 ray_t* ray_sort_indices(ray_t** cols, uint8_t* descs, uint8_t* nulls_first,
                         uint8_t n_cols, int64_t nrows) {
-    return sort_indices_ex(cols, descs, nulls_first, n_cols, nrows, NULL, NULL, NULL);
+    /* one Bits key: a counting sort from its words (BOOL has no nulls) */
+    if (RAY_UNLIKELY(n_cols == 1 && ray_is_bits(cols[0]) && nrows == cols[0]->len))
+        return ray_bits_sort_idx(cols[0], descs && descs[0]);
+    /* one Range / Const key: the identity or its reverse, without a sort
+     * (plain: internal callers read the positions in place) */
+    if (RAY_UNLIKELY(n_cols == 1 && ray_is_gen(cols[0]) && nrows == cols[0]->len)) {
+        ray_t* p = ray_gen_sort_idx(cols[0], descs && descs[0]);
+        if (!p || RAY_IS_ERR(p) || !ray_is_gen(p)) return p;
+        ray_t* d = ray_gen_decode(p);
+        ray_release(p);
+        return d;
+    }
+    /* one Packed key, nulls where the default puts them: a stable counting
+     * / radix sort over the lanes */
+    if (RAY_UNLIKELY(n_cols == 1 && ray_is_lanes(cols[0]) && nrows == cols[0]->len &&
+                     (!nulls_first || nulls_first[0] == !(descs && descs[0]))))
+        return ray_packed_sort_idx(cols[0], descs && descs[0]);   /* Dict: codes in value order */
+    return sort_indices_ex(cols, descs, nulls_first, n_cols, nrows, NULL, NULL, NULL, false);
+}
+
+/* (iasc v) / (idesc v): ray_sort_indices for one key, the permutation as
+ * Packed positions (the width from the row count) — narrowed in the sort's
+ * own copy-out, or written as lanes by the Packed key's counting sort. */
+static ray_t* sort_indices_enc(ray_t* x, uint8_t desc) {
+    int64_t n = ray_len(x);
+    if (RAY_UNLIKELY(ray_is_lanes(x))) return ray_packed_sort_idx_enc(x, desc);
+    if (RAY_UNLIKELY(ray_is_bits(x) || ray_is_gen(x))) return ray_sort_indices(&x, &desc, NULL, 1, n);
+    return sort_indices_ex(&x, &desc, NULL, 1, n, NULL, NULL, NULL, true);
 }
 
 ray_t* ray_sort(ray_t** cols, uint8_t* descs, uint8_t* nulls_first,
                 uint8_t n_cols, int64_t nrows) {
+    /* one Bits key: the sorted rows from its true count, as Bits */
+    if (RAY_UNLIKELY(n_cols == 1 && ray_is_bits(cols[0]) && nrows == cols[0]->len))
+        return ray_bits_sorted(nrows, ray_bits_count(cols[0]), descs && descs[0]);
+    /* one Range / Const key: itself or its reverse */
+    if (RAY_UNLIKELY(n_cols == 1 && ray_is_gen(cols[0]) && nrows == cols[0]->len))
+        return ray_gen_sort(cols[0], descs && descs[0]);
+    if (RAY_UNLIKELY(n_cols == 1 && ray_is_lanes(cols[0]) && nrows == cols[0]->len &&
+                     (!nulls_first || nulls_first[0] == !(descs && descs[0]))))
+        return ray_packed_sort(cols[0], descs && descs[0]);   /* Dict: codes sorted, Dict out */
+    /* one ascending Delta key sorted ascending, nulls first: itself */
+    if (RAY_UNLIKELY(n_cols == 1 && ray_is_delta(cols[0]) && ray_delta_asc(cols[0]) &&
+                     nrows == cols[0]->len && !(descs && descs[0]) && (!nulls_first || nulls_first[0]))) {
+        ray_retain(cols[0]);
+        return cols[0];
+    }
     if (n_cols == 1) {
         uint64_t* sorted_keys = NULL;
         ray_t* keys_hdr = NULL;
         ray_t* idx = sort_indices_ex(cols, descs, nulls_first, 1, nrows,
-                                      &sorted_keys, &keys_hdr, NULL);
+                                      &sorted_keys, &keys_hdr, NULL, false);
         if (!idx || RAY_IS_ERR(idx)) return idx;
 
         bool c0_shifted = ray_vec_may_have_nulls(cols[0]) &&
@@ -3701,6 +3863,13 @@ ray_t* ray_sort(ray_t** cols, uint8_t* descs, uint8_t* nulls_first,
                            cols[0]->type == RAY_U8 ||
                            cols[0]->type == RAY_I16);
         if (sorted_keys && !RAY_IS_SYM(cols[0]->type) && !c0_shifted) {
+            /* the sorted rows as Delta when they compress (vec/delta.h) */
+            ray_t* dl = sort_key_delta(cols[0]->type, sorted_keys, nrows, descs ? descs[0] : 0);
+            if (dl) {
+                ray_release(idx);
+                scratch_free(keys_hdr);
+                return dl;
+            }
             /* Decode path: sequential writes, no random access */
             ray_t* result = ray_vec_new(cols[0]->type, nrows);
             if (!result || RAY_IS_ERR(result)) {
@@ -3973,7 +4142,7 @@ ray_t* exec_sort(ray_graph_t* g, ray_op_t* op, ray_t* tbl, int64_t limit) {
     }
     idx_vec = sort_indices_ex(sort_vecs, ext->sort.desc,
                               ext->sort.nulls_first, n_sort, nrows,
-                              &sorted_keys, &sorted_keys_hdr, NULL);
+                              &sorted_keys, &sorted_keys_hdr, NULL, false);
 sort_idx_ready:;
     if (!idx_vec || RAY_IS_ERR(idx_vec)) {
         if (sorted_keys_hdr) scratch_free(sorted_keys_hdr);
@@ -4018,6 +4187,29 @@ sort_idx_ready:;
         return result;
     }
 
+    /* Decode-gather optimisation: decode the sort key column directly from
+     * sorted radix keys (sequential writes) instead of random-access gather.
+     * Only for single-key, non-SYM sorts where radix keys are available (a
+     * Delta key sorts a plain copy and gets them too).
+     * Narrow-int + has_nulls uses a +1-shifted encoding that radix_decode_into
+     * doesn't invert, so fall back to gather there.  When the sorted rows
+     * compress, the key column is a Delta built from those keys
+     * (vec/delta.h), never decoded plain. */
+    int8_t sk0_type = sort_vecs[0] ? sort_vecs[0]->type : 0;
+    bool sk0_shifted = sort_vecs[0] &&
+                       ray_vec_may_have_nulls(sort_vecs[0]) &&
+                       (sk0_type == RAY_BOOL || sk0_type == RAY_U8 ||
+                        sk0_type == RAY_I16);
+    int64_t sort_key_sym = -1;
+    if (sorted_keys && n_sort == 1 && !RAY_IS_SYM(sk0_type) && !sk0_shifted &&
+        !ray_is_bits(sort_vecs[0]) && (!ray_is_fill(sort_vecs[0]) || ray_is_delta(sort_vecs[0]))) {
+        ray_op_ext_t* key_ext = find_ext(g, ext->sort.columns[0]);
+        if (key_ext && key_ext->base.opcode == OP_SCAN)
+            sort_key_sym = key_ext->sym;
+    }
+    int64_t decode_col_idx = -1;
+    bool decoded_delta = false;
+
     /* Pre-allocate all output columns, then do a single fused gather pass */
     ray_pool_t* gather_pool = (gather_rows > RAY_PARALLEL_THRESHOLD) ? ray_pool_get() : NULL;
     ray_t* new_cols[ncols];
@@ -4041,9 +4233,20 @@ sort_idx_ready:;
         }
         if (!col) { new_cols[c] = NULL; continue; }
         ray_t* nc;
-        if (col->type == RAY_LIST) {
+        if (sort_key_sym >= 0 && decode_col_idx < 0 && col_names[c] == sort_key_sym) {
+            decode_col_idx = c;                        /* the sorted keys: Delta, or decoded below */
+            nc = sort_key_delta(sk0_type, sorted_keys, gather_rows, ext->sort.desc ? ext->sort.desc[0] : 0);
+            decoded_delta = nc != NULL;
+            if (!nc) nc = col_vec_new(col, gather_rows);
+        } else if (col->type == RAY_LIST) {
             /* LIST: element-wise gather with retain (not memcpy-safe) */
             nc = ray_list_new(gather_rows);
+        } else if (ray_is_bits(col)) {
+            nc = ray_bits_gather(col, sorted_idx, gather_rows);   /* Bits, gathered in place */
+        } else if (ray_is_fill(col)) {
+            nc = ray_is_gather(col) ? ray_gather_rows(col, sorted_idx, gather_rows)   /* rows read again in order: copied */
+               : ray_is_delta(col) ? sort_delta_gather(col, sorted_idx, gather_rows)     /* a Delta of the new order, or rows */
+                                    : ray_fill_gather(col, sorted_idx, gather_rows);   /* Range / Const: rows computed; Packed: lanes */
         } else {
             nc = col_vec_new(col, gather_rows);
             /* the gather below raw-copies SYM cell ids — the output
@@ -4075,33 +4278,7 @@ sort_idx_ready:;
         new_cols[c] = nc;
     }
 
-    /* Decode-gather optimisation: decode the sort key column directly from
-     * sorted radix keys (sequential writes) instead of random-access gather.
-     * Only for single-key, non-SYM sorts where radix keys are available.
-     * Narrow-int + has_nulls uses a +1-shifted encoding that radix_decode_into
-     * doesn't invert, so fall back to gather there. */
-    int8_t sk0_type = sort_vecs[0] ? sort_vecs[0]->type : 0;
-    bool sk0_shifted = sort_vecs[0] &&
-                       ray_vec_may_have_nulls(sort_vecs[0]) &&
-                       (sk0_type == RAY_BOOL || sk0_type == RAY_U8 ||
-                        sk0_type == RAY_I16);
-    int64_t sort_key_sym = -1;
-    if (sorted_keys && n_sort == 1 && !RAY_IS_SYM(sk0_type) && !sk0_shifted) {
-        ray_op_ext_t* key_ext = find_ext(g, ext->sort.columns[0]);
-        if (key_ext && key_ext->base.opcode == OP_SCAN)
-            sort_key_sym = key_ext->sym;
-    }
-    int64_t decode_col_idx = -1;
-    if (sort_key_sym >= 0) {
-        for (int64_t c = 0; c < ncols; c++) {
-            if (col_names[c] == sort_key_sym && new_cols[c]) {
-                decode_col_idx = c;
-                break;
-            }
-        }
-    }
-
-    if (decode_col_idx >= 0) {
+    if (decode_col_idx >= 0 && !decoded_delta) {
         radix_decode_into(ray_data(new_cols[decode_col_idx]),
                           sort_vecs[0]->type, sorted_keys,
                           gather_rows, ext->sort.desc ? ext->sort.desc[0] : 0);
@@ -4117,7 +4294,7 @@ sort_idx_ready:;
         for (; base < ncols && g_nc < MGATHER_MAX_COLS; base++) {
             if (!new_cols[base] || base == decode_col_idx) continue;
             ray_t* col = src_cols[base];
-            if (col->type == RAY_LIST) continue;
+            if (col->type == RAY_LIST || ray_is_bits(col) || ray_is_fill(col)) continue;   /* filled above */
             g_srcs[g_nc] = (char*)ray_data(col);
             g_dsts[g_nc] = (char*)ray_data(new_cols[base]);
             g_esz[g_nc]  = col_esz(col);
@@ -4148,14 +4325,18 @@ sort_idx_ready:;
         ray_t* col = src_cols[c];
         if (!col) continue;
         col_propagate_str_pool(new_cols[c], col);
-        /* Gather null bits in sorted order */
-        bool src_has_nulls = ray_vec_may_have_nulls(col);
+        /* Gather null bits in sorted order (an encoded gather carried them) */
+        bool src_has_nulls = ray_vec_may_have_nulls(col) && !(new_cols[c]->enc & RAY_VENC_NONRESIDENT);
         if (src_has_nulls) {
             for (int64_t r = 0; r < gather_rows; r++)
                 if (ray_vec_is_null(col, sorted_idx[r]))
                     ray_vec_set_null(new_cols[c], r, true);
         }
     }
+    /* the leading key's sorted rows as Runs when they fall in few runs */
+    if (sort_key_sym >= 0 && !(ext->sort.desc && ext->sort.desc[0]))
+        for (int64_t c = 0; c < ncols; c++)
+            if (col_names[c] == sort_key_sym && new_cols[c]) { new_cols[c] = sort_key_runs(new_cols[c]); break; }
 
     for (int64_t c = 0; c < ncols; c++) {
         if (!new_cols[c]) continue;
@@ -4340,7 +4521,28 @@ ray_t* exec_sort_head_sel(ray_graph_t* g, ray_op_t* op, ray_t* tbl, ray_t* sel, 
 /* ── Builtins ── */
 
 /* Shared eager kernel — called by the OP_ASC executor. */
+/* (asc v) / (desc v) of a Gather: the permutation of a plain copy made for
+ * this call, then the source at the composed positions (a Gather when the
+ * policy holds, the sorted rows otherwise). */
+static ray_t* gather_sort(ray_t* x, bool desc) {
+    ray_t* d = ray_gather_decode(x);
+    if (!d || RAY_IS_ERR(d)) return d ? d : ray_error("oom", NULL);
+    if (!ray_gather_want(x, x->len)) {
+        uint8_t dd = desc;
+        ray_t* r = ray_sort(&d, &dd, NULL, 1, d->len);
+        ray_release(d);
+        return r;
+    }
+    ray_t* idx = sort_indices_enc(d, desc);
+    ray_release(d);
+    if (!idx || RAY_IS_ERR(idx)) return idx ? idx : ray_error("oom", NULL);
+    ray_t* r = ray_gather_new(x, idx);
+    ray_release(idx);
+    return r ? r : ray_error("type", "sort");
+}
+
 ray_t* asc_vec_eager(ray_t* x) {
+    if (RAY_UNLIKELY(ray_is_gather(x))) return gather_sort(x, false);
     int64_t n = ray_len(x);
     uint8_t desc = 0;
     return ray_sort(&x, &desc, NULL, 1, n);
@@ -4360,6 +4562,10 @@ ray_t* ray_asc_fn(ray_t* x) {
     }
     int64_t n = ray_len(x);
     if (n <= 1) { ray_retain(x); return x; }
+    if (RAY_UNLIKELY(ray_is_gen(x))) return ray_gen_sort(x, false);   /* from the header */
+    if (RAY_UNLIKELY(ray_is_lanes(x))) return ray_packed_sort(x, false);   /* counting / radix over the lanes / codes */
+    if (RAY_UNLIKELY(ray_is_gather(x))) return gather_sort(x, false);     /* permuted positions over the source */
+    if (RAY_UNLIKELY(ray_is_delta(x) && ray_delta_asc(x))) { ray_retain(x); return x; }   /* proven ascending */
 
     /* Concrete vector: start a fresh chain. */
     ray_graph_t* g = ray_graph_new(NULL);
@@ -4371,6 +4577,7 @@ ray_t* ray_asc_fn(ray_t* x) {
 
 /* Shared eager kernel — called by the OP_DESC executor. */
 ray_t* desc_vec_eager(ray_t* x) {
+    if (RAY_UNLIKELY(ray_is_gather(x))) return gather_sort(x, true);
     int64_t n = ray_len(x);
     uint8_t desc = 1;
     return ray_sort(&x, &desc, NULL, 1, n);
@@ -4390,6 +4597,9 @@ ray_t* ray_desc_fn(ray_t* x) {
     }
     int64_t n = ray_len(x);
     if (n <= 1) { ray_retain(x); return x; }
+    if (RAY_UNLIKELY(ray_is_gen(x))) return ray_gen_sort(x, true);    /* from the header */
+    if (RAY_UNLIKELY(ray_is_lanes(x))) return ray_packed_sort(x, true);    /* counting / radix over the lanes / codes */
+    if (RAY_UNLIKELY(ray_is_gather(x))) return gather_sort(x, true);      /* permuted positions over the source */
 
     /* Concrete vector: start a fresh chain. */
     ray_graph_t* g = ray_graph_new(NULL);
@@ -4408,9 +4618,11 @@ ray_t* ray_iasc_fn(ray_t* x) {
         return ray_error("type", "iasc expects a vector");
     }
 
-    int64_t n = ray_len(x);
-    uint8_t desc = 0;
-    return ray_sort_indices(&x, &desc, NULL, 1, n);
+    if (RAY_UNLIKELY(ray_is_gen(x))) return ray_gen_sort_idx(x, false);   /* a Range of positions */
+    if (RAY_UNLIKELY(ray_is_delta(x) && ray_delta_asc(x) && x->len > 1))    /* proven ascending: in place */
+        return ray_range_try(RAY_I64, 0, 1, x->len);
+    RAY_GATHER_CALL_PLAIN(x, ray_iasc_fn(x));
+    return sort_indices_enc(x, 0);   /* Packed positions; a Packed key: a stable counting / radix sort */
 }
 
 /* (idesc v) — descending sort indices */
@@ -4422,9 +4634,9 @@ ray_t* ray_idesc_fn(ray_t* x) {
         return ray_error("type", "idesc expects a vector");
     }
 
-    int64_t n = ray_len(x);
-    uint8_t desc = 1;
-    return ray_sort_indices(&x, &desc, NULL, 1, n);
+    if (RAY_UNLIKELY(ray_is_gen(x))) return ray_gen_sort_idx(x, true);    /* a Range of positions */
+    RAY_GATHER_CALL_PLAIN(x, ray_idesc_fn(x));
+    return sort_indices_enc(x, 1);   /* Packed positions; a Packed key: a stable counting / radix sort */
 }
 
 /* (rank v) — rank positions (inverse permutation of iasc) */
@@ -4435,20 +4647,30 @@ ray_t* ray_rank_fn(ray_t* x) {
         if (el_) { ray_t* r_ = ray_rank_fn(el_); ray_release(el_); return r_; }
         return ray_error("type", "rank expects a vector");
     }
+    if (RAY_UNLIKELY(ray_is_delta(x) && ray_delta_asc(x) && x->len > 1))    /* proven ascending: each row its own rank */
+        return ray_range_try(RAY_I64, 0, 1, x->len);
+    RAY_GATHER_CALL_PLAIN(x, ray_rank_fn(x));
 
     int64_t n = ray_len(x);
     uint8_t desc = 0;
     ray_t* idx = ray_sort_indices(&x, &desc, NULL, 1, n);
     if (RAY_IS_ERR(idx)) return idx;
 
-    ray_t* result = ray_vec_new(RAY_I64, n);
-    if (RAY_IS_ERR(result)) { ray_release(idx); return result; }
-    result->len = n;
+    /* the ranks written as lanes of Packed positions (width from n) */
+    ray_t* result = ray_packed_positions(n, n);
+    if (!result) {
+        result = ray_vec_new(RAY_I64, n);
+        if (result && !RAY_IS_ERR(result)) result->len = n;
+    }
+    if (!result || RAY_IS_ERR(result)) { ray_release(idx); return result ? result : ray_error("oom", NULL); }
 
-    int64_t* idx_data = (int64_t*)ray_data(idx);
-    int64_t* rank_data = (int64_t*)ray_data(result);
-    for (int64_t i = 0; i < n; i++)
-        rank_data[idx_data[i]] = i;
+    const int64_t* idx_data = (const int64_t*)ray_data(idx);
+    switch (ray_is_packed(result) ? ray_packed_lw(result) : 8) {
+    case 1:  for (int64_t i = 0; i < n; i++) ((uint8_t*)result->data)[idx_data[i]] = (uint8_t)i; break;
+    case 2:  for (int64_t i = 0; i < n; i++) ((uint16_t*)(void*)result->data)[idx_data[i]] = (uint16_t)i; break;
+    case 4:  for (int64_t i = 0; i < n; i++) ((uint32_t*)(void*)result->data)[idx_data[i]] = (uint32_t)i; break;
+    default: for (int64_t i = 0; i < n; i++) ((int64_t*)(void*)result->data)[idx_data[i]] = i; break;
+    }
 
     ray_release(idx);
     return result;
@@ -4492,14 +4714,14 @@ static int sorted_check_sym_cmp(const sorted_check_ctx_t* c, int64_t k,
     int64_t comparisons = 0; \
     ray_t* sc = c->key_cols[0]; \
     const void* sd = ray_data(sc); \
-    uint8_t sattrs = sc->attrs; \
+    uint8_t ssym_w = ray_sym_w(sc); \
     const lane_t* restrict tv = (const lane_t*)ray_data(c->key_cols[1]); \
     for (int64_t b = start; b < end; b += 4096) { \
         if (!atomic_load_explicit(c->ordered, memory_order_relaxed)) return false; \
         int64_t e = b + 4096 < end ? b + 4096 : end; \
         for (int64_t i = b; i < e; i++) { \
-            int64_t ia = ray_read_sym(sd, i - 1, RAY_SYM, sattrs); \
-            int64_t ib = ray_read_sym(sd, i,     RAY_SYM, sattrs); \
+            int64_t ia = ray_read_sym(sd, i - 1, RAY_SYM, ssym_w); \
+            int64_t ib = ray_read_sym(sd, i,     RAY_SYM, ssym_w); \
             if (RAY_LIKELY(ia == ib)) { \
                 if (tv[i] < tv[i - 1]) { atomic_store_explicit(c->ordered, 0, memory_order_relaxed); return false; } \
             } else { \
@@ -4559,14 +4781,14 @@ static void sorted_check_fn(void* raw, uint32_t wid, int64_t start, int64_t end)
         for (int64_t k = 0; k < c->n_keys && cmp == 0; k++) {
             ray_t* col = c->key_cols[k];
             if (col->type == RAY_SYM) {
-                int64_t ia = ray_read_sym(ray_data(col), i - 1, RAY_SYM, col->attrs);
-                int64_t ib = ray_read_sym(ray_data(col), i,     RAY_SYM, col->attrs);
+                int64_t ia = ray_read_sym(ray_data(col), i - 1, RAY_SYM, ray_sym_w(col));
+                int64_t ib = ray_read_sym(ray_data(col), i,     RAY_SYM, ray_sym_w(col));
                 if (ia != ib) {
                     cmp = sorted_check_sym_cmp(c, k, ia, ib);
                 }
             } else {
-                int64_t va = read_col_i64(ray_data(col), i - 1, col->type, col->attrs);
-                int64_t vb = read_col_i64(ray_data(col), i,     col->type, col->attrs);
+                int64_t va = read_col_i64(ray_data(col), i - 1, col->type, ray_sym_w(col));
+                int64_t vb = read_col_i64(ray_data(col), i,     col->type, ray_sym_w(col));
                 cmp = (va > vb) - (va < vb);
             }
         }
@@ -4594,15 +4816,15 @@ static bool sorted_check_probe(sorted_check_ctx_t* c, int64_t nrows,
         for (int64_t k = 0; k < c->n_keys && cmp == 0; k++) {
             ray_t* col = c->key_cols[k];
             if (col->type == RAY_SYM) {
-                int64_t ia = ray_read_sym(ray_data(col), i - 1, RAY_SYM, col->attrs);
-                int64_t ib = ray_read_sym(ray_data(col), i, RAY_SYM, col->attrs);
+                int64_t ia = ray_read_sym(ray_data(col), i - 1, RAY_SYM, ray_sym_w(col));
+                int64_t ib = ray_read_sym(ray_data(col), i, RAY_SYM, ray_sym_w(col));
                 if (ia != ib) {
                     comparisons++;
                     cmp = sorted_check_sym_cmp(c, k, ia, ib);
                 }
             } else {
-                int64_t va = read_col_i64(ray_data(col), i - 1, col->type, col->attrs);
-                int64_t vb = read_col_i64(ray_data(col), i, col->type, col->attrs);
+                int64_t va = read_col_i64(ray_data(col), i - 1, col->type, ray_sym_w(col));
+                int64_t vb = read_col_i64(ray_data(col), i, col->type, ray_sym_w(col));
                 cmp = (va > vb) - (va < vb);
             }
         }
@@ -4624,10 +4846,97 @@ static bool sorted_check_probe(sorted_check_ctx_t* c, int64_t nrows,
  * inversion. A density/OOM refusal retains serial lexical comparison.
  * Optional rank/header arrays are caller-owned, zeroed heap storage; the
  * partition caller supplies neither and needs no per-key rank buffers. */
+static bool sorted_check_run_rows(ray_t** key_cols, int64_t n_keys,
+                                  uint8_t descending, int64_t nrows,
+                                  uint32_t** ranks, ray_t** rank_hdrs);
+
+/* A key column whose rows are proven non-descending over the whole vector:
+ * a Range stepping up, an ascending Delta or Runs, the verified marker. */
+static bool sort_key_proven_asc(ray_t* c) {
+    return (c->attrs & RAY_ATTR_SORTED) || (ray_is_range(c) && ray_range_step(c) > 0) ||
+           (ray_is_delta(c) && ray_delta_asc(c)) || (ray_is_runs(c) && ray_runs_asc(c));
+}
+
+/* Range / Const keys decide from the header (vec/gen.h): a Const key never
+ * orders two rows, so it drops out; a leading Range orders every row by its
+ * step's sign alone; a Range behind another key, and a Packed key, is
+ * read through a plain copy made for this check. */
 static bool sorted_check_run(ray_t** key_cols, int64_t n_keys,
                              uint8_t descending, int64_t nrows,
                              uint32_t** ranks, ray_t** rank_hdrs) {
     if (nrows < 2) return true;
+    bool any_gen = false;
+    for (int64_t k = 0; k < n_keys; k++) any_gen |= ray_is_fill(key_cols[k]);
+    if (RAY_LIKELY(!any_gen)) return sorted_check_run_rows(key_cols, n_keys, descending, nrows, ranks, rank_hdrs);
+    /* key lists can be long (a name repeated): the slots on the heap */
+    size_t nk = (size_t)(n_keys > 0 ? n_keys : 1);
+    void** mem = (void**)ray_alloc_raw(nk * 4 * sizeof(void*));
+    if (!mem) return false;
+    ray_t** keys = (ray_t**)mem;
+    uint32_t** kr = (uint32_t**)(mem + nk);
+    ray_t** kh = (ray_t**)(mem + 2 * nk);
+    ray_t** tmp = (ray_t**)(mem + 3 * nk);
+    int64_t m = 0, nt = 0;
+    bool ok = true, done = false;
+    ray_t* last_src = NULL;                            /* a repeated key reuses its copy */
+    for (int64_t k = 0; k < n_keys && ok && !done; k++) {
+        ray_t* c = key_cols[k];
+        if (ray_is_const(c)) continue;
+        if (ray_is_range(c) && m == 0) {               /* leads: every row ordered by it */
+            ok = (ray_range_step(c) > 0) == !descending;
+            done = true;
+            break;
+        }
+        if (ray_is_delta(c) && m == 0 && !descending) {
+            /* a leading Delta's order flag is exact: not ascending is not
+             * sorted; ascending decides alone as the last key */
+            bool last = true;
+            for (int64_t j = k + 1; j < n_keys; j++) last &= ray_is_const(key_cols[j]);
+            if (!ray_delta_asc(c) || last) { ok = ray_delta_asc(c); done = true; break; }
+        }
+        if (ray_is_runs(c) && ray_runs_asc(c) && m == 0 && !descending) {
+            /* a leading Runs whose values ascend: every row ordered by it
+             * but within a run, where a following key decides */
+            bool last = true;
+            for (int64_t j = k + 1; j < n_keys; j++) last &= ray_is_const(key_cols[j]);
+            if (last) { done = true; break; }
+        }
+        if (ray_is_range(c) || ray_is_lanes(c) || ray_is_gather(c) || ray_is_delta(c) ||
+            ray_is_vdictb(c) || ray_is_runs(c)) {     /* its rows, for this check only */
+            if (nt > 0 && c == last_src) c = tmp[nt - 1];
+            else {
+                ray_t* src = c;
+                c = ray_fill_decode(c);
+                if (!c || RAY_IS_ERR(c)) { ok = false; break; }
+                tmp[nt++] = c;
+                last_src = src;
+            }
+        }
+        keys[m] = c;
+        kr[m] = ranks ? ranks[k] : NULL;
+        kh[m] = rank_hdrs ? rank_hdrs[k] : NULL;
+        m++;
+    }
+    if (ok && !done) {
+        ok = m == 0 || sorted_check_run_rows(keys, m, descending, nrows, ranks ? kr : NULL,
+                                             rank_hdrs ? kh : NULL);
+        /* hand the ranks built for the kept keys back to the caller's slots */
+        if (ranks && rank_hdrs) {
+            int64_t j = 0;
+            for (int64_t k = 0; k < n_keys && j < m; k++) {
+                if (ray_is_const(key_cols[k])) continue;
+                ranks[k] = kr[j]; rank_hdrs[k] = kh[j]; j++;
+            }
+        }
+    }
+    for (int64_t j = 0; j < nt; j++) ray_release(tmp[j]);
+    ray_free_raw(mem);
+    return ok;
+}
+
+static bool sorted_check_run_rows(ray_t** key_cols, int64_t n_keys,
+                                  uint8_t descending, int64_t nrows,
+                                  uint32_t** ranks, ray_t** rank_hdrs) {
     _Atomic int ordered = 1;
     sorted_check_ctx_t sctx = {
         .key_cols = key_cols, .sym_ranks = ranks, .n_keys = n_keys,
@@ -4711,11 +5020,14 @@ static bool sort_part_key_type(int8_t t) {
 static void sort_note_part_order(ray_t* col, int64_t order_sym) {
     if (!col || RAY_IS_ERR(col) || ray_index_kind(col) != RAY_IDX_PART)
         return;
-    ray_index_payload(col->index)->u.part.order_sym = order_sym;
+    ray_index_payload(ray_vec_index(col))->u.part.order_sym = order_sym;
 }
 
 static ray_t* sort_stamp_part_col_owned(ray_t* col, int64_t order_sym) {
-    if (!col || RAY_IS_ERR(col) ||
+    /* an encoded key but a Dict keeps its encoding: attaching would make a
+     * plain copy (ray_cow), and a refused attach would leave col released;
+     * a Dict takes the index over its codes (ray_index_attach_part) */
+    if (!col || RAY_IS_ERR(col) || ((col->enc & RAY_VENC_NONRESIDENT) && !ray_is_dict_any(col) && !ray_is_runs(col)) ||
         (col->type != RAY_SYM && ray_vec_may_have_nulls(col)) ||
         !sort_part_key_type(col->type))
         return NULL;
@@ -4731,7 +5043,7 @@ static ray_t* sort_stamp_part_col_owned(ray_t* col, int64_t order_sym) {
 
 static ray_t* sort_stamp_ordered_table(ray_t* tbl, int64_t key_id,
                                        ray_t* key_col, int64_t order_sym) {
-    if (!key_col ||
+    if (!key_col || ((key_col->enc & RAY_VENC_NONRESIDENT) && !ray_is_dict_any(key_col) && !ray_is_runs(key_col)) ||   /* an encoded key stays as it is */
         (key_col->type != RAY_SYM && ray_vec_may_have_nulls(key_col)) ||
         !sort_part_key_type(key_col->type)) {
         ray_retain(tbl);
@@ -4859,8 +5171,97 @@ ray_t* sort_table_by_keys(ray_t* tbl, ray_t* keys, uint8_t descending) {
         }
     }
 
+#define SORT_KEY_COPIED(c, nk) (ray_is_vec(c) && (ray_is_gather(c) || ((nk) > 1 && ray_is_lanes(c)) || \
+                                                 ray_is_runs(c) || ray_is_vdictb(c)))
+    /* A Gather key, or a Packed / Dict key among several: the sort reads
+     * every key's rows whole (the composite radix, the order check), which
+     * would pin a decode on the column for its lifetime.  It reads a plain
+     * copy made for it instead (a SYM Dict's at its domain's width), freed
+     * with the sort: a Packed / Dict key's once the order is known (its
+     * output rows come from its lanes), a Gather key's after it gave the
+     * key's output rows (a plain gather, not the source read again). */
+    ray_t** skeys = key_cols;
+    ray_t* skeys_hdr = NULL;
+    {
+        bool copy = false;
+        for (int64_t k = 0; k < n_keys; k++) copy |= SORT_KEY_COPIED(key_cols[k], n_keys);
+        if (copy) {
+            skeys = (ray_t**)scratch_calloc(&skeys_hdr, (size_t)n_keys * 2 * sizeof(ray_t*));
+            if (!skeys) { scratch_free(k_hdr); return ray_error("oom", NULL); }
+            ray_t** owned = skeys + n_keys;
+            for (int64_t k = 0; k < n_keys; k++) {
+                skeys[k] = key_cols[k];
+                if (!SORT_KEY_COPIED(key_cols[k], n_keys)) continue;
+                for (int64_t j = 0; j < k; j++)          /* a repeated key shares its copy */
+                    if (key_cols[j] == key_cols[k]) { skeys[k] = skeys[j]; break; }
+                if (skeys[k] != key_cols[k]) continue;
+                ray_t* d;
+                if (ray_is_runs(key_cols[k]) || ray_is_vdictb(key_cols[k])) {
+                    /* Runs / sub-byte codes: Dict codes over the values (a
+                     * lone key sorts on them), rows at the domain's width
+                     * among several */
+                    ray_t* t = ray_is_runs(key_cols[k]) ? ray_runs_dict(key_cols[k]) : ray_vdictb_widen(key_cols[k]);
+                    if (t && !RAY_IS_ERR(t) && n_keys > 1) { d = ray_fill_decode_par(t); ray_release(t); }
+                    else d = t ? t : ray_fill_decode_par(key_cols[k]);
+                } else
+                    d = ray_is_gather(key_cols[k]) ? ray_gather_decode(key_cols[k])
+                                                   : ray_fill_decode_par(key_cols[k]);
+                if (!d || RAY_IS_ERR(d)) {
+                    for (int64_t j = 0; j < k; j++) if (owned[j]) ray_release(owned[j]);
+                    scratch_free(skeys_hdr);
+                    scratch_free(k_hdr);
+                    return d ? d : ray_error("oom", NULL);
+                }
+                skeys[k] = owned[k] = d;
+            }
+        }
+    }
+#define SORT_KEYS_DONE() do { if (skeys_hdr) {                                  \
+        ray_t** owned_ = skeys + n_keys;                                        \
+        for (int64_t k_ = 0; k_ < n_keys; k_++) if (owned_[k_]) ray_release(owned_[k_]); \
+        scratch_free(skeys_hdr); skeys_hdr = NULL; skeys = key_cols; } } while (0)
+
     /* Build descs array */
     for (int64_t i = 0; i < n_keys; i++) descs[i] = descending;
+
+    /* Proven order, closed form (no scan): leading Const keys decide
+     * nothing (every row ties), then a Range whose step runs the requested
+     * way orders every row, as does a last key carrying the verified
+     * ascending marker (a stable sort keeps its ties in row order).  The
+     * input comes back as it is, its columns untouched. */
+    {
+        bool proven = true;
+        for (int64_t k = 0; k < n_keys; k++) {
+            ray_t* c = key_cols[k];
+            if (!ray_is_vec(c) || c->len != nrows) { proven = false; break; }
+            if (ray_is_const(c)) continue;
+            if (ray_is_range(c)) proven = (ray_range_step(c) > 0) == !descending;
+            else if (ray_is_runs(c) && ray_runs_asc(c) && !descending) {
+                /* a Runs key whose values ascend orders every row but within
+                 * its runs: proven when the one key after it (if any)
+                 * ascends over the whole table, so within every run too */
+                int64_t more = 0;
+                for (int64_t j = k + 1; j < n_keys && proven; j++) {
+                    ray_t* d = key_cols[j];
+                    if (!ray_is_vec(d) || d->len != nrows) { proven = false; break; }
+                    if (ray_is_const(d)) continue;
+                    proven = ++more == 1 && sort_key_proven_asc(d);
+                }
+            } else proven = !descending && k == n_keys - 1 && sort_key_proven_asc(c);
+            break;
+        }
+        if (proven) {
+            SORT_KEYS_DONE();
+            scratch_free(k_hdr);
+            /* a leading key over several (a Runs) stamps its part index and
+             * the order within the parts, as the detected order does */
+            ray_t* out = (descending || n_keys <= 1) ? NULL
+                : sort_stamp_ordered_table(tbl, key_ids[0], key_cols[0], key_ids[1]);
+            if (out) return out;
+            ray_retain(tbl);
+            return tbl;
+        }
+    }
 
     /* Already-in-order detection: one bail-early pass comparing consecutive
      * rows with EXACTLY the sort's ordering — integer family raw, SYM
@@ -4877,16 +5278,18 @@ ray_t* sort_table_by_keys(ray_t* tbl, ray_t* keys, uint8_t descending) {
     {
         bool detectable = true;
         for (int64_t k = 0; k < n_keys && detectable; k++) {
-            int8_t t = key_cols[k]->type;
-            if (ray_vec_has_nulls(key_cols[k])) detectable = false;
+            int8_t t = skeys[k]->type;
+            if (ray_vec_has_nulls(skeys[k]) || ray_is_bits(skeys[k]))
+                detectable = false;   /* a Bits key: the sort itself (a counting sort) */
             else if (t != RAY_BOOL && t != RAY_U8 && t != RAY_I16 &&
                      t != RAY_I32 && t != RAY_I64 && t != RAY_DATE &&
                      t != RAY_TIME && t != RAY_TIMESTAMP && t != RAY_SYM)
                 detectable = false;
         }
         if (detectable) {
-            if (sorted_check_run(key_cols, n_keys, descending, nrows,
+            if (sorted_check_run(skeys, n_keys, descending, nrows,
                                  prepared_ranks, prepared_hdrs)) {
+                SORT_KEYS_DONE();
                 ray_t* out = (descending || n_keys <= 1) ? NULL
                     : sort_stamp_ordered_table(tbl, key_ids[0], key_cols[0],
                                                n_keys > 1 ? key_ids[1] : -1);
@@ -4901,12 +5304,35 @@ ray_t* sort_table_by_keys(ray_t* tbl, ray_t* keys, uint8_t descending) {
 
     uint64_t* sorted_keys = NULL;
     ray_t* sorted_keys_hdr = NULL;
-    ray_t* idx = sort_indices_ex(key_cols, descs, NULL, n_keys, nrows,
-                                 &sorted_keys, &sorted_keys_hdr, prepared_ranks);
+    /* one Range / Const key: the permutation from its header; one Packed
+     * key: a counting / radix sort over its lanes */
+    ray_t* idx = (n_keys == 1 && ray_is_fill(skeys[0]) && !ray_is_delta(skeys[0]) &&
+                  skeys[0]->len == nrows)
+        ? ray_sort_indices(skeys, descs, NULL, 1, nrows)
+        : sort_indices_ex(skeys, descs, NULL, n_keys, nrows,
+                          &sorted_keys, &sorted_keys_hdr, prepared_ranks, false);
+    /* the single key's output comes from its sorted radix keys when it was
+     * read plain (its own rows or the copy) */
+    bool k0_plain_read = !ray_is_bits(skeys[0]) && (!ray_is_fill(skeys[0]) || ray_is_delta(skeys[0]));
+    /* The order is known: a Packed / Dict key's copy goes (its rows come
+     * out of its own lanes); a Gather key's copy stays for its output rows,
+     * a plain gather instead of reading the Gather's source again. */
+    if (skeys_hdr) {
+        ray_t** owned = skeys + n_keys;
+        for (int64_t k = 0; k < n_keys; k++) {
+            if (!owned[k] || ray_is_gather(key_cols[k])) continue;
+            for (int64_t j = k + 1; j < n_keys; j++) if (skeys[j] == owned[k]) skeys[j] = key_cols[j];
+            ray_release(owned[k]);
+            owned[k] = NULL;
+            skeys[k] = key_cols[k];
+        }
+    }
+#undef SORT_KEY_COPIED
     for (int64_t k = 0; k < n_keys; k++) scratch_free(prepared_hdrs[k]);
     if (RAY_IS_ERR(idx)) {
         if (sorted_keys_hdr) scratch_free(sorted_keys_hdr);
         scratch_free(k_hdr);
+        SORT_KEYS_DONE();
         return idx;
     }
 
@@ -4939,13 +5365,34 @@ ray_t* sort_table_by_keys(ray_t* tbl, ray_t* keys, uint8_t descending) {
         if (sorted_keys_hdr) scratch_free(sorted_keys_hdr);
         scratch_free(k_hdr);
         ray_release(idx);
+        SORT_KEYS_DONE();
         return ray_error("oom", NULL);
     }
     for (int64_t c = 0; c < ncols; c++) { new_cols[c] = NULL; src_cols[c] = NULL; }
 
+    /* Decode sort key column directly from sorted radix keys when
+     * available — sequential write, much faster than random-access
+     * gather.  Only for single-key sorts where sort_indices_ex
+     * produced sorted_keys (non-packed path; a Delta key sorts a plain
+     * copy and gets them too).  Narrow-int + has_nulls uses a +1-shifted
+     * encoding that radix_decode_into doesn't invert, so fall back to
+     * gather in that case.  When the sorted rows compress, the key column
+     * is a Delta built from those keys (vec/delta.h), never decoded plain. */
+    int64_t decode_col_idx = -1;
+    bool decoded_delta = false;
+    int8_t k0_type = key_cols[0]->type;
+    bool k0_shifted = ray_vec_may_have_nulls(key_cols[0]) &&
+                      (k0_type == RAY_BOOL || k0_type == RAY_U8 ||
+                       k0_type == RAY_I16);
+    bool k0_decode = sorted_keys && n_keys == 1 && !RAY_IS_SYM(k0_type) && !k0_shifted &&
+                     k0_plain_read;
+
     for (int64_t c = 0; c < ncols; c++) {
         ray_t* col = ray_table_col_idx(tbl, c);
         col_names[c] = ray_table_col_name(tbl, c);
+        /* a Gather key's rows from its plain copy */
+        for (int64_t k = 0; k < n_keys && skeys != key_cols && col && !RAY_IS_ERR(col); k++)
+            if (key_cols[k] == col && skeys[k] != col) { col = skeys[k]; break; }
         src_cols[c] = col;
         if (col && RAY_IS_ERR(col)) {
             for (int64_t j = 0; j < c; j++)
@@ -4955,12 +5402,25 @@ ray_t* sort_table_by_keys(ray_t* tbl, ray_t* keys, uint8_t descending) {
             if (sorted_keys_hdr) scratch_free(sorted_keys_hdr);
             scratch_free(k_hdr);
             ray_release(idx);
+            SORT_KEYS_DONE();
             return col;
         }
         if (!col) continue;
         ray_t* nc;
-        if (col->type == RAY_LIST)
+        bool is_k0 = k0_decode && decode_col_idx < 0 && col_names[c] == key_ids[0];
+        if (is_k0) {                                   /* the sorted keys: Delta, or decoded below */
+            decode_col_idx = c;
+            nc = sort_key_delta(k0_type, sorted_keys, nrows, descs[0]);
+            decoded_delta = nc != NULL;
+            if (!nc) nc = col_vec_new(col, nrows);
+        } else if (col->type == RAY_LIST)
             nc = ray_list_new(nrows);
+        else if (ray_is_bits(col))
+            nc = ray_bits_gather(col, idx_data, nrows);   /* Bits, gathered in place */
+        else if (ray_is_fill(col))
+            nc = ray_is_gather(col) ? ray_gather_rows(col, idx_data, nrows)   /* rows read again in order: copied */
+               : ray_is_delta(col) ? sort_delta_gather(col, idx_data, nrows)     /* a Delta of the new order, or rows */
+                                    : ray_fill_gather(col, idx_data, nrows);   /* Range / Const: rows computed; Packed: lanes */
         else {
             nc = col_vec_new(col, nrows);
             /* raw SYM cell-id gather — adopt the source's dictionary */
@@ -4975,6 +5435,7 @@ ray_t* sort_table_by_keys(ray_t* tbl, ray_t* keys, uint8_t descending) {
             if (sorted_keys_hdr) scratch_free(sorted_keys_hdr);
             scratch_free(k_hdr);
             ray_release(idx);
+            SORT_KEYS_DONE();
             return nc ? nc : ray_error("oom", NULL);
         }
         if (col->type == RAY_LIST) {
@@ -4989,26 +5450,7 @@ ray_t* sort_table_by_keys(ray_t* tbl, ray_t* keys, uint8_t descending) {
         new_cols[c] = nc;
     }
 
-    /* Decode sort key column directly from sorted radix keys when
-     * available — sequential write, much faster than random-access
-     * gather.  Only for single-key sorts where sort_indices_ex
-     * produced sorted_keys (non-packed path).  Narrow-int + has_nulls
-     * uses a +1-shifted encoding that radix_decode_into doesn't invert,
-     * so fall back to gather in that case. */
-    int64_t decode_col_idx = -1;
-    int8_t k0_type = key_cols[0]->type;
-    bool k0_shifted = ray_vec_may_have_nulls(key_cols[0]) &&
-                      (k0_type == RAY_BOOL || k0_type == RAY_U8 ||
-                       k0_type == RAY_I16);
-    if (sorted_keys && n_keys == 1 && !RAY_IS_SYM(k0_type) && !k0_shifted) {
-        for (int64_t c = 0; c < ncols; c++) {
-            if (col_names[c] == key_ids[0] && new_cols[c]) {
-                decode_col_idx = c;
-                break;
-            }
-        }
-    }
-    if (decode_col_idx >= 0) {
+    if (decode_col_idx >= 0 && !decoded_delta) {
         radix_decode_into(ray_data(new_cols[decode_col_idx]),
                           k0_type, sorted_keys,
                           nrows, descs[0]);
@@ -5025,7 +5467,7 @@ ray_t* sort_table_by_keys(ray_t* tbl, ray_t* keys, uint8_t descending) {
         for (; base < ncols && g_nc < MGATHER_MAX_COLS; base++) {
             if (!new_cols[base] || base == decode_col_idx) continue;
             ray_t* col = src_cols[base];
-            if (col->type == RAY_LIST) continue;
+            if (col->type == RAY_LIST || ray_is_bits(col) || ray_is_fill(col)) continue;   /* filled above */
             g_srcs[g_nc] = (char*)ray_data(col);
             g_dsts[g_nc] = (char*)ray_data(new_cols[base]);
             g_esz[g_nc]  = col_esz(col);
@@ -5058,13 +5500,18 @@ ray_t* sort_table_by_keys(ray_t* tbl, ray_t* keys, uint8_t descending) {
         ray_t* col = src_cols[c];
         if (!col) continue;
         col_propagate_str_pool(new_cols[c], col);
-        bool src_has_nulls = ray_vec_may_have_nulls(col);
+        /* an encoded gather (Bits, Range / Const, Packed, Dict) carried its nulls */
+        bool src_has_nulls = ray_vec_may_have_nulls(col) && !(new_cols[c]->enc & RAY_VENC_NONRESIDENT);
         if (src_has_nulls) {
             for (int64_t r = 0; r < nrows; r++)
                 if (ray_vec_is_null(col, idx_data[r]))
                     ray_vec_set_null(new_cols[c], r, true);
         }
     }
+    /* the leading key's sorted rows as Runs when they fall in few runs */
+    if (!descending)
+        for (int64_t c = 0; c < ncols; c++)
+            if (col_names[c] == key_ids[0] && new_cols[c]) { new_cols[c] = sort_key_runs(new_cols[c]); break; }
 
     /* Stamp the verified `sorted` marker on the PRIMARY key output column:
      * an ascending sort makes it non-descending by construction — exactly
@@ -5108,6 +5555,7 @@ ray_t* sort_table_by_keys(ray_t* tbl, ray_t* keys, uint8_t descending) {
         if (sorted_keys_hdr) scratch_free(sorted_keys_hdr);
         scratch_free(k_hdr);
         ray_release(idx);
+        SORT_KEYS_DONE();
         return result ? result : ray_error("oom", NULL);
     }
     int64_t stamped_at = -1;
@@ -5127,7 +5575,9 @@ ray_t* sort_table_by_keys(ray_t* tbl, ray_t* keys, uint8_t descending) {
     if (sorted_keys_hdr) scratch_free(sorted_keys_hdr);
     scratch_free(k_hdr);
     ray_release(idx);
+    SORT_KEYS_DONE();
     return result;
+#undef SORT_KEYS_DONE
 }
 
 /* (xasc tbl keys) — sort table ascending by key columns */

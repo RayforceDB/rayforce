@@ -56,7 +56,7 @@ ray_t* ray_list_new(int64_t capacity) {
     list->type = RAY_LIST;
     list->len = 0;
     list->attrs = 0;
-    memset(list->aux, 0, 16);
+    ray_hdr_clear_ext(list);
 
     /* Zero the slot array so callers that pre-size the list (set len = N then
      * ray_list_set each slot) have NULL old slots — ray_list_set releases the
@@ -259,7 +259,7 @@ ray_t* ray_list_insert_many(ray_t* list, ray_t* idxs, ray_t* vals) {
     result->type = RAY_LIST;
     result->len = new_len;
     result->attrs = 0;
-    memset(result->aux, 0, 16);
+    ray_hdr_clear_ext(result);
 
     ray_t** src_slots = (ray_t**)ray_data(list);
     ray_t** val_slots = (ray_t**)ray_data(vals);

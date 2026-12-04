@@ -45,7 +45,7 @@
 static inline bool ray_vec_may_have_nulls(const ray_t* v) {
     if (!v) return false;
     if (v->type == RAY_SYM || v->type == RAY_STR) return true;
-    while ((v->attrs & RAY_ATTR_SLICE) && v->slice_parent)
+    while (ray_is_view(v) && v->slice_parent)
         v = v->slice_parent;
     return (v->attrs & RAY_ATTR_HAS_NULLS) != 0;
 }
@@ -65,10 +65,22 @@ static inline ray_t* ray_empty_list_as(const ray_t* x, int8_t t) {
     return ray_is_empty_list(x) ? ray_vec_new(t, 0) : NULL;
 }
 
+/* The string pool a RAY_STR vector's elements point into: a view's parent's,
+ * a Stored vector's pinned decode's (pinning it: the pool is published with
+ * the decode, so the elements must be resolved first), else its own.  NULL
+ * for none (or a Stored vector whose decode failed). */
+static inline ray_t* ray_str_pool_of(ray_t* v) {
+    if (ray_is_view(v)) v = v->slice_parent;
+    else if (RAY_UNLIKELY(ray_is_stored(v)) && !v->str_pool) (void)ray_data(v);
+    return v->str_pool;
+}
+
 /* Exact admission check for optimizations which require null-free input.
  * Text columns cannot prove that from attrs; inspect their payload instead.
  * Keep this out of per-row loops (use may_have_nulls + is_null there). */
 bool ray_vec_text_has_nulls(const ray_t* v);
+/* mask[i] |= 1 for each null row of v (v->len rows), in one typed pass. */
+void ray_vec_null_mask_or(const ray_t* v, uint8_t* mask);
 static inline bool ray_vec_has_nulls(const ray_t* v) {
     if (!ray_vec_may_have_nulls(v)) return false;
     if (v->type == RAY_SYM || v->type == RAY_STR)
@@ -79,8 +91,8 @@ static inline bool ray_vec_has_nulls(const ray_t* v) {
 }
 
 /* Sentinel null test on a raw generation-0 element array (range views,
- * scan pieces); SYM at the width class in `attrs`. */
-bool ray_raw_is_null(int8_t type, uint8_t attrs, const void* base, int64_t idx);
+ * scan pieces); SYM at width code `sym_w`. */
+bool ray_raw_is_null(int8_t type, uint8_t sym_w, const void* base, int64_t idx);
 
 /* Room for len more bytes in the STR pool *pool, created on first use and
  * grown as ray_str_vec_append grows it: RAY_OK with the bytes' offset in

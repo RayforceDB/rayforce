@@ -1,0 +1,134 @@
+;; bits.rfl — the Bits encoding (a B8 vector stored one bit per row).
+;;
+;; Encodings are invisible to the language: every consumer gives a Bits
+;; input the answer it gives the byte vector it was made from.  Inputs are
+;; forced with `.sys.encode`; `.sys.enc` names the encoding.  Lengths cross
+;; the word (64) and segment (1024) boundaries; masks are all-true,
+;; all-false, alternating and segmented (a true segment, a false segment,
+;; then a mixed one), so every NONE / ALL / MIX segment shape is read.
+;; equal values: one serialization each (it carries type, length and every
+;; row; a lazy argument is forced once)
+(set same (fn [a b] (let x (ser a)) (let y (ser b)) (and (== (count x) (count y)) (all (== x y)))))
+(set seg3 (concat (concat (take [true] 1024) (take [false] 1024)) (== 0 (% (til 1000) 3))))
+(set gens (list (fn [n] (take [true] n)) (fn [n] (take [false] n)) (fn [n] (== 0 (% (til n) 2))) (fn [n] (take seg3 n))))
+(set lens [1 63 64 65 1023 1024 1025 3000])
+;; every (length, mask) pair, checked by f: f takes the byte mask m and its Bits copy b
+(set every (fn [f] (all (map (fn [n] (all (map (fn [g] (f (g n) (.sys.encode (g n) 'bits))) gens))) lens))))
+
+;; the encoding and its introspection
+(.sys.enc (.sys.encode [true false true] 'bits)) -- 'bits
+(.sys.enc [true false true]) -- 'plain
+(.sys.enc (.sys.encode (.sys.encode [true false] 'bits) 'plain)) -- 'plain
+(.sys.enc (.sys.encode [true false] 'plain)) -- 'plain
+(.sys.enc 1) -- 'plain
+(.sys.enc (til 10)) -- 'range
+(type (.sys.encode [true false] 'bits)) -- 'B8
+(.sys.encode [1 2 3] 'bits) !- type
+(.sys.encode 1 'bits) !- type
+(.sys.encode [true] 'nope) !- domain
+(.sys.encode [true] 1) !- type
+(count (.sys.encode (take [true] 0) 'bits)) -- 0
+(.sys.enc (.sys.encode (take [true] 0) 'bits)) -- 'bits
+(.sys.encode [true false true] 'bits) -- [true false true]
+(every (fn [m b] (same m b))) -- true
+(every (fn [m b] (same b (.sys.encode b 'plain)))) -- true
+(every (fn [m b] (== (.sys.enc (.sys.encode b 'bits)) 'bits))) -- true
+
+;; serde round trip and display
+(every (fn [m b] (same (de (ser b)) m))) -- true
+(every (fn [m b] (== (format "%" b) (format "%" m)))) -- true
+
+;; aggregates and summaries
+(every (fn [m b] (== (sum b) (sum m)))) -- true
+(every (fn [m b] (== (type (sum b)) (type (sum m))))) -- true
+(every (fn [m b] (== (all b) (all m)))) -- true
+(every (fn [m b] (== (any b) (any m)))) -- true
+(every (fn [m b] (== (count b) (count m)))) -- true
+(sum (.sys.encode (take [true] 0) 'bits)) -- (sum (take [true] 0))
+(all (.sys.encode (take [true] 0) 'bits)) -- (all (take [true] 0))
+(any (.sys.encode (take [true] 0) 'bits)) -- (any (take [true] 0))
+
+;; element access
+(every (fn [m b] (and (== (first b) (first m)) (== (last b) (last m))))) -- true
+(set probes [0 1 62 63 64 1022 1023 1024 2999 3000])
+(every (fn [m b] (all (map (fn [i] (== (at b i) (at m i))) probes)))) -- true
+(first (.sys.encode (take [true] 0) 'bits)) -- (first (take [true] 0))
+(at (.sys.encode [true false] 'bits) 5) -- (at [true false] 5)
+(every (fn [m b] (same (map (fn [x] x) b) (map (fn [x] x) m)))) -- true
+
+;; not, and, or, ==, !=
+(every (fn [m b] (same (not b) (not m)))) -- true
+(every (fn [m b] (== (.sys.enc (not b)) 'bits))) -- true
+(every (fn [m b] (same (not (not b)) m))) -- true
+(set other (fn [m] (== 0 (% (til (count m)) 5))))
+(every (fn [m b] (same (and b (other m)) (and m (other m))))) -- true
+(every (fn [m b] (same (and (other m) b) (and (other m) m)))) -- true
+(every (fn [m b] (same (or b (other m)) (or m (other m))))) -- true
+(every (fn [m b] (same (and b (.sys.encode (other m) 'bits)) (and m (other m))))) -- true
+(every (fn [m b] (same (or (.sys.encode (other m) 'bits) b) (or (other m) m)))) -- true
+(every (fn [m b] (same (and b b) m))) -- true
+(every (fn [m b] (and (same (and b true) (and m true)) (same (and b false) (and m false))))) -- true
+(every (fn [m b] (and (same (or b true) (or m true)) (same (or false b) (or false m))))) -- true
+(every (fn [m b] (same (== b (other m)) (== m (other m))))) -- true
+(every (fn [m b] (same (!= (other m) b) (!= (other m) m)))) -- true
+(every (fn [m b] (same (== b (.sys.encode (other m) 'bits)) (== m (other m))))) -- true
+(every (fn [m b] (and (same (== b true) (== m true)) (same (!= b true) (!= m true))))) -- true
+(every (fn [m b] (and (same (== false b) (== false m)) (same (!= false b) (!= false m))))) -- true
+(every (fn [m b] (== (.sys.enc (and b (other m))) 'bits))) -- true
+(and (.sys.encode [true false] 'bits) [true]) !- length
+(== (.sys.encode [true false] 'bits) [true]) !- length
+(.sys.enc (and (.sys.encode [true false] 'bits) 1)) -- 'bits
+(and (.sys.encode [true false] 'bits) 0) -- [false false]
+
+;; where, filter, select
+(every (fn [m b] (same (where b) (where m)))) -- true
+(every (fn [m b] (same (filter (til (count m)) b) (filter (til (count m)) m)))) -- true
+(every (fn [m b] (same (filter (as 'STR (til (count m))) b) (filter (as 'STR (til (count m))) m)))) -- true
+(filter [1 2] (.sys.encode [true false true] 'bits)) !- length
+(set tb (fn [m] (table [a k] (list (til (count m)) (% (til (count m)) 7)))))
+(set sel (fn [t w] (select {from: t where: w})))
+(every (fn [m b] (== (format "%" (sel (tb m) b)) (format "%" (sel (tb m) m))))) -- true
+(every (fn [m b] (== (format "%" (filter (tb m) b)) (format "%" (filter (tb m) m))))) -- true
+(set tf (fn [m] (table [a f] (list (til (count m)) m))))
+(every (fn [m b] (== (format "%" (select {s: (sum a) from: (tf b) where: f})) (format "%" (select {s: (sum a) from: (tf m) where: f}))))) -- true
+(every (fn [m b] (== (format "%" (select {s: (sum a) from: (tf b) where: f by: (% a 3)})) (format "%" (select {s: (sum a) from: (tf m) where: f by: (% a 3)}))))) -- true
+(every (fn [m b] (== (format "%" (select {from: (tf b) where: f take: 3})) (format "%" (select {from: (tf m) where: f take: 3}))))) -- true
+(every (fn [m b] (== (format "%" (select {s: (sum a) from: (tf b) where: (> a 70) where: f})) (format "%" (select {s: (sum a) from: (tf m) where: (> a 70) where: f}))))) -- true
+
+;; slices are Bits windows
+(every (fn [m b] (same (take b 3) (take m 3)))) -- true
+(every (fn [m b] (same (drop b 5) (drop m 5)))) -- true
+
+;; shape, order and summary consumers: Bits in, the plain answer out
+(every (fn [m b] (and (same (reverse b) (reverse m)) (== (.sys.enc (reverse b)) 'bits)))) -- true
+(every (fn [m b] (same (take b -5) (take m -5)))) -- true
+(every (fn [m b] (same (take b 4000) (take m 4000)))) -- true
+(every (fn [m b] (same (take b -4000) (take m -4000)))) -- true
+(every (fn [m b] (same (concat m b) (concat m m)))) -- true
+(every (fn [m b] (same (at b (reverse (til (count m)))) (at m (reverse (til (count m))))))) -- true
+(every (fn [m b] (same (at b [0 -1 99999]) (at m [0 -1 99999])))) -- true
+(every (fn [m b] (and (== (min b) (min m)) (== (max b) (max m))))) -- true
+(every (fn [m b] (and (same (asc b) (asc m)) (same (desc b) (desc m))))) -- true
+(every (fn [m b] (and (same (iasc b) (iasc m)) (same (idesc b) (idesc m))))) -- true
+(every (fn [m b] (== (format "%" (group b)) (format "%" (group m))))) -- true
+(every (fn [m b] (and (same (as 'F64 b) (as 'F64 m)) (same (as 'I32 b) (as 'I32 m)) (same (as 'B8 b) m)))) -- true
+(every (fn [m b] (== (format "%" (xasc (tf b) 'f)) (format "%" (xasc (tf m) 'f))))) -- true
+(every (fn [m b] (== (format "%" (select {c: (count a) s: (sum a) from: (tf b) by: f})) (format "%" (select {c: (count a) s: (sum a) from: (tf m) by: f}))))) -- true
+(every (fn [m b] (== (format "%" (select {x: (not f) y: (== f true) z: (as 'I64 f) from: (tf b)})) (format "%" (select {x: (not f) y: (== f true) z: (as 'I64 f) from: (tf m)}))))) -- true
+(every (fn [m b] (== (format "%" (select {s: (sum f) v: (avg f) l: (max f) from: (tf b) where: (> a 40)})) (format "%" (select {s: (sum f) v: (avg f) l: (max f) from: (tf m) where: (> a 40)}))))) -- true
+(every (fn [m b] (== (format "%" (select {from: (tf b) where: (> a 40)})) (format "%" (select {from: (tf m) where: (> a 40)}))))) -- true
+(every (fn [m b] (same (med b) (med m)))) -- true
+(every (fn [m b] (same (reverse b) (reverse m)))) -- true
+(every (fn [m b] (same (concat b m) (concat m m)))) -- true
+(every (fn [m b] (same (distinct b) (distinct m)))) -- true
+(every (fn [m b] (same (as 'I64 b) (as 'I64 m)))) -- true
+(every (fn [m b] (== (avg b) (avg m)))) -- true
+(every (fn [m b] (same (+ b 1) (+ m 1)))) -- true
+
+;; a write makes a plain copy; the Bits value is unchanged
+(set w (.sys.encode [true false true] 'bits))
+(set w2 w)
+(set w2 (concat w2 [true]))
+(.sys.enc w) -- 'bits
+w -- [true false true]
+w2 -- [true false true true]

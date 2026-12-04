@@ -560,7 +560,7 @@ static void vm_block_range(void* blk, size_t bsize,
      * NULL link (issue #240).  Rounding inward to page-aligned bounds
      * makes the kernel's own rounding a no-op on every platform. */
     size_t pg = vm_page_size();
-    *s_out = ((uintptr_t)blk + 32 + (pg - 1)) & ~(uintptr_t)(pg - 1);
+    *s_out = ((uintptr_t)blk + RAY_HDR_SIZE + (pg - 1)) & ~(uintptr_t)(pg - 1);
     *e_out = ((uintptr_t)blk + bsize) & ~(uintptr_t)(pg - 1);
 }
 

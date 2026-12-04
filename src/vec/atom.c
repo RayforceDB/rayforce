@@ -206,7 +206,7 @@ ray_t* ray_typed_null(int8_t type) {
         static const uint8_t NULL_GUID_BYTES[16] = {0};
         ray_t* v = ray_guid(NULL_GUID_BYTES);
         if (RAY_IS_ERR(v)) return v;
-        v->aux[0] |= 1;
+        v->b16[0] |= 1;
         return v;
     }
     ray_t* v = ray_alloc(0);
@@ -224,7 +224,7 @@ ray_t* ray_typed_null(int8_t type) {
             return v;
         default:                                       v->i64 = 0; break;
     }
-    v->aux[0] |= 1;
+    v->b16[0] |= 1;
     return v;
 }
 

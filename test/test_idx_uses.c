@@ -53,7 +53,7 @@ static test_result_t test_idx_uses_counts_hash_lookup(void) {
 }
 
 /* A sorted column that also carries a HASH index, filtered by a range, is
- * answered by the sorted-range rowsel, which never reads col->index. */
+ * answered by the sorted-range rowsel, which never reads ray_vec_index(col). */
 static test_result_t test_idx_uses_ignores_sorted_range(void) {
     ray_t* s = ray_eval_str("(set t (table [k v] (list (til 300000) (til 300000))))");
     TEST_ASSERT_TRUE(s && !RAY_IS_ERR(s)); ray_release(s);
@@ -62,8 +62,8 @@ static test_result_t test_idx_uses_ignores_sorted_range(void) {
     ray_t* tt = ray_eval_str("t");
     TEST_ASSERT_TRUE(tt && !RAY_IS_ERR(tt));
     ray_t* k = ray_table_get_col(tt, ray_sym_intern("k", 1));
-    if (k && (k->attrs & RAY_ATTR_HAS_INDEX)) k->attrs |= RAY_ATTR_SORTED;   /* til is ascending: verified by construction */
-    bool ok = k && (k->attrs & RAY_ATTR_HAS_INDEX) && ray_attr_is_sorted(k);
+    if (k && (ray_vec_index(k) != NULL)) k->attrs |= RAY_ATTR_SORTED;   /* til is ascending: verified by construction */
+    bool ok = k && (ray_vec_index(k) != NULL) && ray_attr_is_sorted(k);
     ray_release(tt);
     TEST_ASSERT_TRUE(ok);
     s = ray_eval_str("(.idx.uses t)");                      /* reset, arms counting */
@@ -121,7 +121,7 @@ static test_result_t test_idx_uses_parted_stale_segment(void) {
     }
     ray_t* ks[3] = { ray_eval_str("s0"), ray_eval_str("s1"), ray_eval_str("s2") };
     ray_t* vs[3] = { ray_eval_str("v0"), ray_eval_str("v1"), ray_eval_str("v2") };
-    TEST_ASSERT_TRUE(ks[0]->index && ks[1]->index && !ks[2]->index);
+    TEST_ASSERT_TRUE(ray_vec_index(ks[0]) && ray_vec_index(ks[1]) && !ray_vec_index(ks[2]));
     ray_t* pk = iu_parted(RAY_I64, ks, 3);
     ray_t* pv = iu_parted(RAY_I64, vs, 3);
     ray_t* tbl = ray_table_new(2);
@@ -138,7 +138,7 @@ static test_result_t test_idx_uses_parted_stale_segment(void) {
     TEST_ASSERT_EQ_I(iu_eval_i64(same), 90);
     TEST_ASSERT_EQ_I(iu_eval_i64("(at (.idx.uses P) 'k)"), 2);
     /* the middle segment's hash goes stale: the same rows, one use */
-    ray_index_t* ix = ray_index_payload(ks[1]->index);
+    ray_index_t* ix = ray_index_payload(ray_vec_index(ks[1]));
     int64_t built = ix->built_for_len;
     ix->built_for_len = built - 1;
     TEST_ASSERT_EQ_I(iu_eval_i64(same), 90);

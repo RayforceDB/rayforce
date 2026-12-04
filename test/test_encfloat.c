@@ -463,10 +463,10 @@ static void fl_drop(void) { if (fl_vec) { ray_release(fl_vec); fl_vec = NULL; } 
 static int desc_enc(const char* path, int64_t vec) {
     FILE* f = fopen(path, "rb");
     if (!f) return -1;
-    uint8_t h[96]; if (fread(h, 1, 96, f) != 96) { fclose(f); return -1; }
+    uint8_t h[RAY_ENC_DIR_OFF]; if (fread(h, 1, RAY_ENC_DIR_OFF, f) != RAY_ENC_DIR_OFF) { fclose(f); return -1; }
     int64_t c = vec / 64, j = vec % 64;
     uint64_t off;
-    if (fseek(f, 96 + c * 64, SEEK_SET) != 0 || fread(&off, 8, 1, f) != 1) { fclose(f); return -1; }
+    if (fseek(f, RAY_ENC_DIR_OFF + c * 64, SEEK_SET) != 0 || fread(&off, 8, 1, f) != 1) { fclose(f); return -1; }
     uint8_t d[48];
     if (fseek(f, (long)(off + (uint64_t)j * 48), SEEK_SET) != 0) { fclose(f); return -1; }
     int r = fread(d, 1, 48, f) == 48 ? d[0] : -1;
@@ -487,7 +487,7 @@ static bool fl_read(const char* path, long off, void* b, size_t n) {
  * e * 256 + f, -1 on a short file. */
 static int fl_alp_ef(const char* path, int64_t c, int j) {
     uint64_t off, poff;
-    if (!fl_read(path, 96 + (long)c * 64, &off, 8) || !fl_read(path, (long)(off + (uint64_t)j * 48 + 8), &poff, 8)) return -1;
+    if (!fl_read(path, RAY_ENC_DIR_OFF + (long)c * 64, &off, 8) || !fl_read(path, (long)(off + (uint64_t)j * 48 + 8), &poff, 8)) return -1;
     uint8_t ef[2];
     return fl_read(path, (long)(off + poff), ef, 2) ? ef[0] * 256 + ef[1] : -1;
 }
@@ -659,7 +659,7 @@ static test_result_t test_first_chunk_training(void) {
     TEST_ASSERT_EQ_I(fl_roundtrip(fl_vec, RAY_ENC_DICT, p), 0);
     TEST_ASSERT_EQ_I(desc_enc(p, 0), RAY_ENC_DICT);
     ray_enc_hdr_t eh;
-    TEST_ASSERT_TRUE(fl_read(p, 32, &eh, sizeof eh));
+    TEST_ASSERT_TRUE(fl_read(p, RAY_ENC_HDR_OFF, &eh, sizeof eh));
     uint8_t side[8 + 24 + 8 + 16];
     TEST_ASSERT_EQ_U(eh.side_len, sizeof side);                        /* one entry, 24 bytes at 32 */
     TEST_ASSERT_TRUE(fl_read(p, (long)eh.side_off, side, sizeof side));
@@ -912,7 +912,7 @@ static test_result_t test_const_decision_f64(void) {
 /* The float RLE / DICT views make dec_floats' checks, and decline what
  * decode rejects (D7); a trailer, RAW, ALP and ALP_RD decline (D6). */
 static test_result_t test_view_shapes(void) {
-    const long desc = 96 + 64, payload = desc + RAY_ENC_DESC_AREA;    /* chunk 0, vector 0 */
+    const long desc = RAY_ENC_DIR_OFF + 64, payload = desc + RAY_ENC_DESC_AREA;    /* chunk 0, vector 0 */
     const char* p = ray_test_tmp(FL_TMP "/vc");
     static double d[1024];
     /* RLE: 16 runs of 64 rows, 1.5 .. 16.5, no nulls: [nr, rsv][values
@@ -1644,7 +1644,7 @@ static test_result_t test_part_zero_sign(void) {
         ray_t* r = ray_index_attach_part(&z);
         TEST_ASSERT_FMT(r && !RAY_IS_ERR(r), "attach: %s", r && RAY_IS_ERR(r) ? ray_error_msg() : "null");
         z = r;
-        TEST_ASSERT_EQ_I(ray_index_payload(z->index)->u.part.n_parts, 3);
+        TEST_ASSERT_EQ_I(ray_index_payload(ray_vec_index(z))->u.part.n_parts, 3);
         char name[16]; snprintf(name, sizeof name, "pz%zu", k);
         TEST_ASSERT_TRUE(flr_save(name, flr_table(2, (const char* const[]){ "z", "v" }, (ray_t* const[]){ z, flr_til(n) }), encs[k]));
         for (int64_t v = 0; v < 6; v++) TEST_ASSERT_FMT(flr_enc(name, "z", v) == encs[k], "%s vector %lld", name, (long long)v);
@@ -1659,7 +1659,7 @@ static test_result_t test_part_zero_sign(void) {
         bool mok = m && !RAY_IS_ERR(m);
         if (!mok) fprintf(stderr, "%s: %s\n", name, ray_error_msg());
         bool kind = mok && ray_index_kind(m) == RAY_IDX_PART;
-        ray_index_t* ix = kind ? ray_index_payload(m->index) : NULL;
+        ray_index_t* ix = kind ? ray_index_payload(ray_vec_index(m)) : NULL;
         bool parts = ix && ix->u.part.n_parts == 3 && ix->u.part.keys && ix->u.part.keys->type == RAY_F64;
         uint64_t kb[3] = { 0 };
         if (parts) memcpy(kb, ray_data(ix->u.part.keys), sizeof kb);
@@ -1923,7 +1923,7 @@ static test_result_t test_fp_environment(void) {
         if (!e || ray_enccol_decoded_peek(fl_map)) { why = "expected undecoded column"; goto done; }
         f = fopen(stream, "wb+");
         if (!f) { why = "open stream"; goto done; }
-        if (ray_encw_begin(&w, f, type, 0, n, 0, 0, 0) != RAY_OK) { why = "begin stream"; goto done; }
+        if (ray_encw_begin(&w, f, type, 0, 0, n, 0, 0, 0) != RAY_OK) { why = "begin stream"; goto done; }
         if (fesetround(FE_UPWARD) != 0) { why = "select upward"; goto done; }
         if (ray_enc_fp_env_ok()) { why = "upward admitted"; goto done; }
         if (ray_encw_vec(type, 0, ray_data(fl_vec), NULL, 0, 1024, NULL, &vout) != RAY_ERR_FPENV) {

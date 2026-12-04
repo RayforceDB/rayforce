@@ -523,7 +523,7 @@ static test_result_t test_sym_bytes_upper_covers_arena(void) {
         if (len < 7) {
             v = ray_arena_alloc(a, 0);
         } else {
-            size_t chars_block = ((size_t)32 + len + 1 + 31) & ~(size_t)31;
+            size_t chars_block = ((size_t)RAY_HDR_SIZE + len + 1 + 31) & ~(size_t)31;
             v = ray_arena_alloc(a, chars_block);
         }
         TEST_ASSERT_NOT_NULL(v);
@@ -2220,8 +2220,8 @@ static test_result_t test_like_fn_empty_pattern(void) {
  * directly via ray_sym_vec_new(width, capacity) and drive ray_like_fn
  * across each width.
  *
- * `attrs & RAY_SYM_W_MASK` is asserted post-construction to confirm the
- * width bits actually took, otherwise the switch case under test wouldn't
+ * `ray_sym_w` is asserted post-construction to confirm the
+ * width actually took, otherwise the switch case under test wouldn't
  * fire.
  * ══════════════════════════════════════════ */
 
@@ -2247,7 +2247,7 @@ static test_result_t test_like_fn_sym_vec_w8(void) {
     TEST_ASSERT_NOT_NULL(x);
     TEST_ASSERT_FALSE(RAY_IS_ERR(x));
     /* Verify width actually took (chunk-1/2 contract). */
-    TEST_ASSERT_EQ_U(x->attrs & RAY_SYM_W_MASK, RAY_SYM_W8);
+    TEST_ASSERT_EQ_U(ray_sym_w(x), RAY_SYM_W8);
 
     ray_t* pat = ray_str("a*", 2);
     ray_t* out = ray_like_fn(x, pat);
@@ -2276,7 +2276,7 @@ static test_result_t test_like_fn_sym_vec_w16(void) {
     ray_t* x   = build_sym_vec(RAY_SYM_W16, ids, 5);
     TEST_ASSERT_NOT_NULL(x);
     TEST_ASSERT_FALSE(RAY_IS_ERR(x));
-    TEST_ASSERT_EQ_U(x->attrs & RAY_SYM_W_MASK, RAY_SYM_W16);
+    TEST_ASSERT_EQ_U(ray_sym_w(x), RAY_SYM_W16);
 
     ray_t* pat = ray_str("*a", 2);
     ray_t* out = ray_like_fn(x, pat);
@@ -2303,7 +2303,7 @@ static test_result_t test_like_fn_sym_vec_w32(void) {
     ray_t* x   = build_sym_vec(RAY_SYM_W32, ids, 4);
     TEST_ASSERT_NOT_NULL(x);
     TEST_ASSERT_FALSE(RAY_IS_ERR(x));
-    TEST_ASSERT_EQ_U(x->attrs & RAY_SYM_W_MASK, RAY_SYM_W32);
+    TEST_ASSERT_EQ_U(ray_sym_w(x), RAY_SYM_W32);
 
     ray_t* pat = ray_str("*am*", 4);
     ray_t* out = ray_like_fn(x, pat);
@@ -2330,7 +2330,7 @@ static test_result_t test_like_fn_sym_vec_w8_empty_sym(void) {
     ray_t* x = build_sym_vec(RAY_SYM_W8, ids, 4);
     TEST_ASSERT_NOT_NULL(x);
     TEST_ASSERT_FALSE(RAY_IS_ERR(x));
-    TEST_ASSERT_EQ_U(x->attrs & RAY_SYM_W_MASK, RAY_SYM_W8);
+    TEST_ASSERT_EQ_U(ray_sym_w(x), RAY_SYM_W8);
 
     /* "*" matches anything including empty → all rows true */
     ray_t* pat_any = ray_str("*", 1);
@@ -2401,7 +2401,7 @@ static test_result_t test_like_fn_sym_vec_w64_zero(void) {
     ray_t* x = ray_vec_from_raw(RAY_SYM, ids, 5); /* default W64 */
     TEST_ASSERT_NOT_NULL(x);
     TEST_ASSERT_FALSE(RAY_IS_ERR(x));
-    TEST_ASSERT_EQ_U(x->attrs & RAY_SYM_W_MASK, RAY_SYM_W64);
+    TEST_ASSERT_EQ_U(ray_sym_w(x), RAY_SYM_W64);
 
     /* "a*" matches alpha, not "" or beta */
     ray_t* pat = ray_str("a*", 2);
@@ -2438,7 +2438,7 @@ static test_result_t test_like_fn_sym_vec_w8_out_of_range(void) {
     d[0] = (uint8_t)a;
     d[1] = 254;          /* sid >= dict_n */
     d[2] = (uint8_t)a;
-    TEST_ASSERT_EQ_U(x->attrs & RAY_SYM_W_MASK, RAY_SYM_W8);
+    TEST_ASSERT_EQ_U(ray_sym_w(x), RAY_SYM_W8);
     /* Sanity: 254 must be out of dict range to drive the branch. */
     TEST_ASSERT((uint64_t)ray_sym_count() < 254ULL,
                 "dict_n must be < 254 to drive the OOR branch");
@@ -2482,7 +2482,7 @@ static test_result_t test_like_fn_sym_vec_general_matcher(void) {
     ray_t* x = build_sym_vec(RAY_SYM_W8, ids, 4);
     TEST_ASSERT_NOT_NULL(x);
     TEST_ASSERT_FALSE(RAY_IS_ERR(x));
-    TEST_ASSERT_EQ_U(x->attrs & RAY_SYM_W_MASK, RAY_SYM_W8);
+    TEST_ASSERT_EQ_U(ray_sym_w(x), RAY_SYM_W8);
 
     /* Interior `*` between literal a/b/c → SHAPE_NONE, exercises
      * ray_glob_match (general matcher) inside DICT_PASS. */

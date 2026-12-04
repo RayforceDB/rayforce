@@ -2,7 +2,7 @@
 ;;
 ;; test/test_link.c, test/rfl/linkop/coverage.rfl, and
 ;; test/rfl/table/link.rfl already cover attach / detach / deref over
-;; I64/I32/SYM/STR/F64/I16 targets, the HAS_INDEX coexistence branches,
+;; I64/I32/SYM/STR/F64/I16 targets, coexistence with an attached index,
 ;; slice inheritance, and the parted-target guards.  This file pins the
 ;; remaining RFL-reachable edges on the thin `.col.*` builtin wrappers:
 ;;
@@ -27,7 +27,7 @@
 ;;   - ray_link_attach invalid-sym-ID guard (line 50-51): interned sym
 ;;     IDs are always >= 0, so target_sym_id < 0 is unreachable from RFL.
 ;;   - ray_link_attach slice-attach guard (line 48-49): no RFL surface
-;;     produces a RAY_ATTR_SLICE vector to hand to .col.link.
+;;     produces a a View encoding (enc = RAY_VENC_VIEW) vector to hand to .col.link.
 
 ;; ════════════════════════════════════════════════════════════════════════
 ;; (d) .col.link? on a plain (never-linked) int vec → false (line 303).

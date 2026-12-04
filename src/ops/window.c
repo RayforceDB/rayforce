@@ -64,8 +64,8 @@ static inline bool win_keys_differ(ray_t* const* vecs, uint32_t n_keys,
              * reads are different: their ids LEAVE the column into
              * I64/F64 outputs, so they re-express through the cell's
              * domain into runtime ids (see win_read_i64/f64). */
-            if (ray_read_sym(ray_data(col), ra, col->type, col->attrs) !=
-                ray_read_sym(ray_data(col), rb, col->type, col->attrs)) return true;
+            if (ray_read_sym(ray_data(col), ra, col->type, ray_sym_w(col)) !=
+                ray_read_sym(ray_data(col), rb, col->type, ray_sym_w(col))) return true;
             break;
         case RAY_I16:
             if (((const int16_t*)ray_data(col))[ra] !=
@@ -131,8 +131,8 @@ static inline int64_t win_read_i64(ray_t* col, int64_t row) {
 
 /* Resolve a graph op node to a column vector from tbl.  A scan key that
  * fails to materialize comes back as an owned error (never `owned`). */
-static ray_t* win_resolve_vec(ray_graph_t* g, ray_op_t* key_op, ray_t* tbl,
-                              uint8_t* owned) {
+static ray_t* win_resolve_vec_raw(ray_graph_t* g, ray_op_t* key_op, ray_t* tbl,
+                                  uint8_t* owned) {
     ray_op_ext_t* key_ext = find_ext(g, key_op->id);
     if (key_ext && key_ext->base.opcode == OP_SCAN) {
         *owned = 0;
@@ -144,6 +144,19 @@ static ray_t* win_resolve_vec(ray_graph_t* g, ray_op_t* key_op, ray_t* tbl,
     ray_t* v = exec_node(g, key_op);
     g->table = saved;
     return v;
+}
+
+/* The window reads its keys and inputs row by row in any order: a Range /
+ * Const / Packed one is read through a plain copy owned by this window
+ * (vec/fill.h), never through the vector's pinned decode. */
+static ray_t* win_resolve_vec(ray_graph_t* g, ray_op_t* key_op, ray_t* tbl,
+                              uint8_t* owned) {
+    ray_t* v = win_resolve_vec_raw(g, key_op, tbl, owned);
+    if (!v || RAY_IS_ERR(v) || !ray_is_vec(v) || !ray_is_fill(v)) return v;
+    ray_t* p = ray_fill_decode_par(v);
+    if (*owned) ray_release(v);
+    *owned = 1;
+    return p;
 }
 
 /* Compute window functions for one partition [ps, pe) in sorted_idx */
@@ -620,7 +633,7 @@ static void pkey_gather_fn(void* arg, uint32_t wid,
         const void* pkd = ray_data(pk);
         if (RAY_IS_SYM(pk->type)) {
             for (int64_t i = start; i < end; i++)
-                out[i] = (uint64_t)ray_read_sym(pkd, sidx[i], pk->type, pk->attrs);
+                out[i] = (uint64_t)ray_read_sym(pkd, sidx[i], pk->type, ray_sym_w(pk));
         } else if (pk->type == RAY_I32 || pk->type == RAY_DATE || pk->type == RAY_TIME) {
             const int32_t* src = (const int32_t*)pkd;
             /* Map signed [INT32_MIN..INT32_MAX] to unsigned [0..UINT32_MAX]
@@ -641,7 +654,7 @@ static void pkey_gather_fn(void* arg, uint32_t wid,
                 ray_t* col = ctx->sort_vecs[k];
                 const void* d = ray_data(col);
                 if (RAY_IS_SYM(col->type))
-                    key = (key << 32) | (uint32_t)ray_read_sym(d, r, col->type, col->attrs);
+                    key = (key << 32) | (uint32_t)ray_read_sym(d, r, col->type, ray_sym_w(col));
                 else if (col->type == RAY_I32 || col->type == RAY_DATE || col->type == RAY_TIME)
                     /* Sign-bit flip: avoids signed-integer-overflow UB. */
                     key = (key << 32) | ((uint32_t)((const int32_t*)d)[r] ^ 0x80000000u);
@@ -763,7 +776,7 @@ static ray_t* win_narrow_ids(ray_t* r, int8_t t, const int64_t* ids) {
             if (ids) {   /* SYM min / max: s holds ranks (win_sym_ranks) */
 #define WIN_NARROW_IDS(T) do { T* o = (T*)d; \
                 for (int64_t i = 0; i < n; i++) o[i] = s[i] == NULL_I64 ? 0 : (T)ids[s[i]]; } while (0)
-                switch (out->attrs & RAY_SYM_W_MASK) {
+                switch (ray_sym_w(out)) {
                 case RAY_SYM_W8:  WIN_NARROW_IDS(uint8_t); break;
                 case RAY_SYM_W16: WIN_NARROW_IDS(uint16_t); break;
                 case RAY_SYM_W32: WIN_NARROW_IDS(uint32_t); break;
@@ -772,7 +785,7 @@ static ray_t* win_narrow_ids(ray_t* r, int8_t t, const int64_t* ids) {
 #undef WIN_NARROW_IDS
                 break;
             }
-            switch (out->attrs & RAY_SYM_W_MASK) {
+            switch (ray_sym_w(out)) {
             case RAY_SYM_W8:  WIN_NARROW(uint8_t, 0); break;
             case RAY_SYM_W16: WIN_NARROW(uint16_t, 0); break;
             case RAY_SYM_W32: WIN_NARROW(uint32_t, 0); break;
@@ -782,7 +795,7 @@ static ray_t* win_narrow_ids(ray_t* r, int8_t t, const int64_t* ids) {
         default:
             for (int64_t i = 0; i < n; i++) {
                 if (s[i] == NULL_I64) ray_vec_set_null(out, i, true);
-                else write_col_i64(d, i, s[i], t, out->attrs);
+                else write_col_i64(d, i, s[i], t, ray_sym_w(out));
             }
             break;
         }
@@ -828,7 +841,7 @@ typedef struct { int64_t id; const char* p; size_t l; } win_sym_ent_t;
 /* Run BODY with `c` each row's cell id of SYM vector V, the width read once. */
 #define WIN_SYM_CELLS(V, N, BODY) do { \
     const void* d_ = ray_data(V); \
-    switch ((V)->attrs & RAY_SYM_W_MASK) { \
+    switch (ray_sym_w(V)) { \
     case RAY_SYM_W8:  { const uint8_t*  p_ = d_; for (int64_t i = 0; i < (N); i++) { int64_t c = p_[i]; BODY; } break; } \
     case RAY_SYM_W16: { const uint16_t* p_ = d_; for (int64_t i = 0; i < (N); i++) { int64_t c = p_[i]; BODY; } break; } \
     case RAY_SYM_W32: { const uint32_t* p_ = d_; for (int64_t i = 0; i < (N); i++) { int64_t c = p_[i]; BODY; } break; } \
@@ -885,7 +898,7 @@ static bool win_idmap_add(win_idmap_t* m, int64_t c, int64_t* added) {
 }
 
 static ray_t* win_sym_ranks(ray_t* v, int64_t n, ray_t** ids) {
-    uint8_t w = v->attrs & RAY_SYM_W_MASK;
+    uint8_t w = ray_sym_w(v);
     int64_t maxc = 0;
     if (w == RAY_SYM_W8) maxc = 255;
     else if (w == RAY_SYM_W16) maxc = 65535;
@@ -1155,140 +1168,14 @@ ray_t* exec_window(ray_graph_t* g, ray_op_t* op, ray_t* tbl) {
         }
     }
 
-    for (uint32_t f = 0; f < n_funcs; f++) {
-        ray_op_t* fi = op_node(g, ext->window.func_inputs[f]);
-        if (fi) {
-            func_vecs[f] = win_resolve_vec(g, fi, tbl, &func_owned[f]);
-            if (!func_vecs[f] || RAY_IS_ERR(func_vecs[f])) {
-                ray_t* err = func_vecs[f] ? func_vecs[f] : ray_error("nyi", "window: a function's input has no value");
-                for (uint32_t j = 0; j < f; j++)
-                    if (func_owned[j] && func_vecs[j] && !RAY_IS_ERR(func_vecs[j]))
-                        ray_release(func_vecs[j]);
-                for (uint32_t j = 0; j < n_sort; j++)
-                    if (sort_owned[j] && sort_vecs[j] && !RAY_IS_ERR(sort_vecs[j]))
-                        ray_release(sort_vecs[j]);
-                scratch_free(frame_hdr);
-                return err;
-            }
-        } else {
-            func_vecs[f] = NULL;
-        }
-    }
-
-    /* first / last keep the value's type (#1443).  The kernels below write
-     * I64 or F64.  A fixed-width type (and SYM, read as runtime ids) is
-     * narrowed back from that result (win_narrow).  STR, GUID and LIST, which
-     * the kernels cannot carry, run over the rows' numbers, null where the
-     * value is, and the cells are gathered from the value column once every
-     * partition is done (win_gather_rows).  by_row[f] keeps that column and
-     * whether this call owns it. */
-    ray_t** by_row = (ray_t**)calloc(n_funcs ? n_funcs : 1, 2 * sizeof(ray_t*) + 2);
-    if (!by_row) {
-        for (uint32_t j = 0; j < n_funcs; j++)
-            if (func_owned[j] && func_vecs[j] && !RAY_IS_ERR(func_vecs[j]))
-                ray_release(func_vecs[j]);
-        for (uint32_t j = 0; j < n_sort; j++)
-            if (sort_owned[j] && sort_vecs[j] && !RAY_IS_ERR(sort_vecs[j]))
-                ray_release(sort_vecs[j]);
-        scratch_free(frame_hdr);
-        return ray_error("oom", NULL);
-    }
-    /* by_perm[f]: for min / max of SYM, STR or GUID, the column's ascending
-     * order (iasc): the kernels compare the cells' ranks in it, and the
-     * winning rank names its row (#1447). */
-    ray_t** by_perm = by_row + (n_funcs ? n_funcs : 1);
-    uint8_t* by_row_owned = (uint8_t*)(by_perm + (n_funcs ? n_funcs : 1));
-    uint8_t* sym_ranked = by_row_owned + (n_funcs ? n_funcs : 1);   /* SYM min / max: by_perm holds rank -> runtime id */
-    for (uint32_t f = 0; f < n_funcs; f++) {
-        uint8_t kind = ext->window.func_kinds[f];
-        ray_t* fv = func_vecs[f];
-        bool edge = kind == RAY_WIN_FIRST_VALUE || kind == RAY_WIN_LAST_VALUE;
-        bool ext_m = kind == RAY_WIN_MIN || kind == RAY_WIN_MAX;
-        if (ext_m && fv && fv->type == RAY_LIST) {
-            win_drop_by_row(by_row, by_row_owned, n_funcs);
-            for (uint32_t j = 0; j < n_funcs; j++)
-                if (func_owned[j] && func_vecs[j] && !RAY_IS_ERR(func_vecs[j]))
-                    ray_release(func_vecs[j]);
-            for (uint32_t j = 0; j < n_sort; j++)
-                if (sort_owned[j] && sort_vecs[j] && !RAY_IS_ERR(sort_vecs[j]))
-                    ray_release(sort_vecs[j]);
-            scratch_free(frame_hdr);
-            return ray_error("type", "window: min and max need a typed column, got LIST");
-        }
-        if (ext_m && fv && (fv->type == RAY_SYM || fv->type == RAY_STR || fv->type == RAY_GUID)) {
-            ray_t* perm = NULL;
-            bool sym = fv->type == RAY_SYM;
-            ray_t* ranks = sym ? win_sym_ranks(fv, nrows, &perm) : win_ranks(fv, nrows, &perm);
-            if (!ranks || RAY_IS_ERR(ranks)) {
-                win_drop_by_row(by_row, by_row_owned, n_funcs);
-                for (uint32_t j = 0; j < n_funcs; j++)
-                    if (func_owned[j] && func_vecs[j] && !RAY_IS_ERR(func_vecs[j]))
-                        ray_release(func_vecs[j]);
-                for (uint32_t j = 0; j < n_sort; j++)
-                    if (sort_owned[j] && sort_vecs[j] && !RAY_IS_ERR(sort_vecs[j]))
-                        ray_release(sort_vecs[j]);
-                scratch_free(frame_hdr);
-                return ranks ? ranks : ray_error("oom", NULL);
-            }
-            /* SYM maps ranks to runtime ids and narrows; the original column
-             * is not needed after, but is kept in by_row only for the gather
-             * types (STR, GUID). */
-            if (sym) {
-                if (func_owned[f]) ray_release(fv);
-            } else {
-                by_row[f] = fv;
-                by_row_owned[f] = func_owned[f];
-            }
-            by_perm[f] = perm;
-            func_vecs[f] = ranks;
-            func_owned[f] = 1;
-            sym_ranked[f] = sym;
-            continue;
-        }
-        if (!edge || !fv || fv->type == RAY_I64 || fv->type == RAY_F64 || win_narrow_type(fv->type)) continue;
-        ray_t* rows = win_row_numbers(fv, nrows);
-        if (!rows || RAY_IS_ERR(rows)) {
-            win_drop_by_row(by_row, by_row_owned, n_funcs);
-            for (uint32_t j = 0; j < n_funcs; j++)
-                if (func_owned[j] && func_vecs[j] && !RAY_IS_ERR(func_vecs[j]))
-                    ray_release(func_vecs[j]);
-            for (uint32_t j = 0; j < n_sort; j++)
-                if (sort_owned[j] && sort_vecs[j] && !RAY_IS_ERR(sort_vecs[j]))
-                    ray_release(sort_vecs[j]);
-            scratch_free(frame_hdr);
-            return rows ? rows : ray_error("oom", NULL);
-        }
-        by_row[f] = fv;
-        by_row_owned[f] = func_owned[f];
-        func_vecs[f] = rows;
-        func_owned[f] = 1;
-    }
-
-    /* Sequential runtime-id LUT warm-up: win_read_i64/f64 re-express
-     * FILE-domain SYM cells via sym_cell_runtime_id inside the win_par_fn
-     * workers — the FIRST LUT request interns the domain's vocabulary,
-     * which must happen HERE, before any dispatch, never in a worker
-     * (sym.c's frozen-table rule).  No-op for runtime-domain columns.
-     * LUT-build OOM is a loud error (7a-review hardening): silent -1
-     * translations would corrupt window outputs downstream. */
-    for (uint32_t f = 0; f < n_funcs; f++) {
-        if (!func_vecs[f] || func_vecs[f]->type != RAY_SYM) continue;
-        struct ray_sym_domain_s* fdom = ray_sym_vec_domain(func_vecs[f]);
-        if (fdom == ray_sym_runtime_domain()) continue;
-        if (!ray_sym_domain_runtime_lut(fdom)) {
-            ray_t* err = ray_error("oom",
-                "window: sym domain runtime-id LUT build failed");
-            win_drop_by_row(by_row, by_row_owned, n_funcs);
-            for (uint32_t j = 0; j < n_funcs; j++)
-                if (func_owned[j] && func_vecs[j] && !RAY_IS_ERR(func_vecs[j]))
-                    ray_release(func_vecs[j]);
-            for (uint32_t j = 0; j < n_sort; j++)
-                if (sort_owned[j] && sort_vecs[j] && !RAY_IS_ERR(sort_vecs[j]))
-                    ray_release(sort_vecs[j]);
-            scratch_free(frame_hdr);
-            return err;
-        }
-    }
+    /* first / last and min / max keep the value's type (#1443, #1447):
+     * by_row / by_perm / by_row_owned / sym_ranked are set up once the
+     * function inputs are resolved (after the sort, below); NULL until then
+     * so every earlier exit's win_drop_by_row is a no-op. */
+    ray_t** by_row = NULL;
+    ray_t** by_perm = NULL;
+    uint8_t* by_row_owned = NULL;
+    uint8_t* sym_ranked = NULL;
 
     /* --- Pass 1: Sort by (partition_keys ++ order_keys) --- */
     ray_t* radix_itmp_hdr = NULL;
@@ -1376,7 +1263,7 @@ ray_t* exec_window(ray_graph_t* g, ray_op_t* op, ray_t* tbl) {
                         .keys = keys, .data = ray_data(sort_vecs[0]),
                         .col = sort_vecs[0],
                         .type = sort_vecs[0]->type,
-                        .col_attrs = sort_vecs[0]->attrs,
+                        .col_sym_w = ray_sym_w(sort_vecs[0]),
                         .desc = sort_descs[0],
                         /* The other two window sort paths take the default
                          * from sort_nulls_first via a NULL nulls_first, and
@@ -1479,9 +1366,9 @@ ray_t* exec_window(ray_graph_t* g, ray_op_t* op, ray_t* tbl) {
                         if (enum_ranks[k]) {
                             const void* cdata = ray_data(col);
                             int8_t ctype = col->type;
-                            uint8_t cattrs = col->attrs;
+                            uint8_t csym_w = ray_sym_w(col);
                             for (int64_t i = 0; i < nrows; i++) {
-                                uint32_t raw = (uint32_t)ray_read_sym(cdata, i, ctype, cattrs);
+                                uint32_t raw = (uint32_t)ray_read_sym(cdata, i, ctype, csym_w);
                                 int64_t v = (int64_t)enum_ranks[k][raw];
                                 if (v < kmin) kmin = v;
                                 if (v > kmax) kmax = v;
@@ -1649,12 +1536,30 @@ ray_t* exec_window(ray_graph_t* g, ray_op_t* op, ray_t* tbl) {
         }
     }
 
+    /* The radix sort left the order in its second buffer: the first is
+     * done with. */
+    if (radix_itmp_hdr) { scratch_free(indices_hdr); indices_hdr = NULL; indices = NULL; }
+
     /* --- Pass 2: Find partition boundaries --- */
-    /* Overallocate part_offsets to worst case (single-pass, no counting pass) */
+    /* Grown as boundaries are found: a window has far fewer partitions
+     * than rows as a rule, and a full-length offsets array was a whole
+     * extra column of scratch alive through the compute. */
     ray_t* poff_hdr = NULL;
+    int64_t poff_cap = nrows + 1 < 4096 ? nrows + 1 : 4096;
     int64_t* part_offsets = (int64_t*)scratch_alloc(&poff_hdr,
-                                (size_t)(nrows + 1) * sizeof(int64_t));
+                                (size_t)poff_cap * sizeof(int64_t));
     if (!part_offsets) { scratch_free(indices_hdr); goto oom; }
+#define WIN_POFF_PUSH(v) do {                                                      \
+        if (n_parts + 1 >= poff_cap) {                                             \
+            int64_t nc_ = poff_cap * 2 < nrows + 1 ? poff_cap * 2 : nrows + 1;     \
+            int64_t* np_ = (int64_t*)scratch_realloc(&poff_hdr,                    \
+                (size_t)poff_cap * sizeof(int64_t), (size_t)nc_ * sizeof(int64_t)); \
+            if (!np_) { poff_oom = true; break; }                                  \
+            part_offsets = np_; poff_cap = nc_;                                    \
+        }                                                                          \
+        part_offsets[++n_parts] = (v);                                             \
+    } while (0)
+    bool poff_oom = false;
 
     part_offsets[0] = 0;
     int64_t n_parts = 0;
@@ -1697,25 +1602,45 @@ ray_t* exec_window(ray_graph_t* g, ray_op_t* op, ray_t* tbl) {
                 pkey_gather_fn(&gctx, 0, 0, nrows);
 
             /* Sequential scan on contiguous data (no random access) */
-            for (int64_t i = 1; i < nrows; i++)
+            for (int64_t i = 1; i < nrows && !poff_oom; i++)
                 if (pkey_sorted[i] != pkey_sorted[i - 1])
-                    part_offsets[++n_parts] = i;
+                    WIN_POFF_PUSH(i);
 
             scratch_free(pkey_hdr);
         } else {
             /* Fallback: single-pass random-access comparison */
-            for (int64_t i = 1; i < nrows; i++)
+            for (int64_t i = 1; i < nrows && !poff_oom; i++)
                 if (win_keys_differ(sort_vecs, n_part,
                                     sorted_idx[i - 1], sorted_idx[i]))
-                    part_offsets[++n_parts] = i;
+                    WIN_POFF_PUSH(i);
         }
-        part_offsets[++n_parts] = nrows;
+        if (!poff_oom) WIN_POFF_PUSH(nrows);
     } else {
         /* No partition keys: entire table is one partition.
          * Minor memory waste (part_offsets sized for nrows+1) but no
          * correctness issue — only indices 0 and 1 are used. */
         part_offsets[1] = nrows;
         n_parts = 1;
+    }
+#undef WIN_POFF_PUSH
+    if (poff_oom) { scratch_free(poff_hdr); scratch_free(indices_hdr); goto oom; }
+
+    /* The keys have done their work once the rows are sorted and split:
+     * a partition key is not read again, an order key only by RANK /
+     * DENSE_RANK.  Their copies (an encoded key's decode) go now, before
+     * the inputs and the results are made. */
+    {
+        bool need_order = false;
+        for (uint32_t f = 0; f < n_funcs; f++)
+            need_order |= ext->window.func_kinds[f] == RAY_WIN_RANK ||
+                          ext->window.func_kinds[f] == RAY_WIN_DENSE_RANK;
+        for (uint32_t k = 0; k < n_sort; k++) {
+            if (win_enum_rank_hdrs[k]) { scratch_free(win_enum_rank_hdrs[k]); win_enum_rank_hdrs[k] = NULL; }
+            if (k >= n_part && need_order) continue;
+            if (sort_owned[k] && sort_vecs[k] && !RAY_IS_ERR(sort_vecs[k])) ray_release(sort_vecs[k]);
+            sort_vecs[k] = NULL;
+            sort_owned[k] = 0;
+        }
     }
 
     /* Check cancellation before expensive per-partition compute */
@@ -1736,6 +1661,161 @@ ray_t* exec_window(ray_graph_t* g, ray_op_t* op, ray_t* tbl) {
             win_drop_by_row(by_row, by_row_owned, n_funcs);
             scratch_free(frame_hdr);
             return ray_error("cancel", NULL);
+        }
+    }
+
+    /* The function inputs, resolved only now: their copies (an encoded
+     * input's decode) are not alive beside the sort's scratch. */
+    for (uint32_t f = 0; f < n_funcs; f++) {
+        ray_op_t* fi = op_node(g, ext->window.func_inputs[f]);
+        if (fi) {
+            func_vecs[f] = win_resolve_vec(g, fi, tbl, &func_owned[f]);
+            if (!func_vecs[f] || RAY_IS_ERR(func_vecs[f])) {
+                ray_t* err = func_vecs[f] ? func_vecs[f] : ray_error("nyi", "window: a function's input has no value");
+                for (uint32_t j = 0; j < f; j++)
+                    if (func_owned[j] && func_vecs[j] && !RAY_IS_ERR(func_vecs[j]))
+                        ray_release(func_vecs[j]);
+                for (uint32_t j = 0; j < n_sort; j++)
+                    if (sort_owned[j] && sort_vecs[j] && !RAY_IS_ERR(sort_vecs[j]))
+                        ray_release(sort_vecs[j]);
+                scratch_free(poff_hdr);
+                scratch_free(indices_hdr);
+                if (radix_itmp_hdr) scratch_free(radix_itmp_hdr);
+                scratch_free(frame_hdr);
+                return err;
+            }
+        } else {
+            func_vecs[f] = NULL;
+        }
+    }
+
+    /* first / last keep the value's type (#1443).  The kernels below write
+     * I64 or F64.  A fixed-width type (and SYM, read as runtime ids) is
+     * narrowed back from that result (win_narrow).  STR, GUID and LIST, which
+     * the kernels cannot carry, run over the rows' numbers, null where the
+     * value is, and the cells are gathered from the value column once every
+     * partition is done (win_gather_rows).  by_row[f] keeps that column and
+     * whether this call owns it. */
+    by_row = (ray_t**)calloc(n_funcs ? n_funcs : 1, 2 * sizeof(ray_t*) + 2);
+    if (!by_row) {
+        for (uint32_t j = 0; j < n_funcs; j++)
+            if (func_owned[j] && func_vecs[j] && !RAY_IS_ERR(func_vecs[j]))
+                ray_release(func_vecs[j]);
+        for (uint32_t j = 0; j < n_sort; j++)
+            if (sort_owned[j] && sort_vecs[j] && !RAY_IS_ERR(sort_vecs[j]))
+                ray_release(sort_vecs[j]);
+        scratch_free(poff_hdr);
+        scratch_free(indices_hdr);
+        if (radix_itmp_hdr) scratch_free(radix_itmp_hdr);
+        scratch_free(frame_hdr);
+        return ray_error("oom", NULL);
+    }
+    /* by_perm[f]: for min / max of SYM, STR or GUID, the column's ascending
+     * order (iasc): the kernels compare the cells' ranks in it, and the
+     * winning rank names its row (#1447). */
+    by_perm = by_row + (n_funcs ? n_funcs : 1);
+    by_row_owned = (uint8_t*)(by_perm + (n_funcs ? n_funcs : 1));
+    sym_ranked = by_row_owned + (n_funcs ? n_funcs : 1);   /* SYM min / max: by_perm holds rank -> runtime id */
+    for (uint32_t f = 0; f < n_funcs; f++) {
+        uint8_t kind = ext->window.func_kinds[f];
+        ray_t* fv = func_vecs[f];
+        bool edge = kind == RAY_WIN_FIRST_VALUE || kind == RAY_WIN_LAST_VALUE;
+        bool ext_m = kind == RAY_WIN_MIN || kind == RAY_WIN_MAX;
+        if (ext_m && fv && fv->type == RAY_LIST) {
+            win_drop_by_row(by_row, by_row_owned, n_funcs);
+            for (uint32_t j = 0; j < n_funcs; j++)
+                if (func_owned[j] && func_vecs[j] && !RAY_IS_ERR(func_vecs[j]))
+                    ray_release(func_vecs[j]);
+            for (uint32_t j = 0; j < n_sort; j++)
+                if (sort_owned[j] && sort_vecs[j] && !RAY_IS_ERR(sort_vecs[j]))
+                    ray_release(sort_vecs[j]);
+            scratch_free(poff_hdr);
+            scratch_free(indices_hdr);
+            if (radix_itmp_hdr) scratch_free(radix_itmp_hdr);
+            scratch_free(frame_hdr);
+            return ray_error("type", "window: min and max need a typed column, got LIST");
+        }
+        if (ext_m && fv && (fv->type == RAY_SYM || fv->type == RAY_STR || fv->type == RAY_GUID)) {
+            ray_t* perm = NULL;
+            bool sym = fv->type == RAY_SYM;
+            ray_t* ranks = sym ? win_sym_ranks(fv, nrows, &perm) : win_ranks(fv, nrows, &perm);
+            if (!ranks || RAY_IS_ERR(ranks)) {
+                win_drop_by_row(by_row, by_row_owned, n_funcs);
+                for (uint32_t j = 0; j < n_funcs; j++)
+                    if (func_owned[j] && func_vecs[j] && !RAY_IS_ERR(func_vecs[j]))
+                        ray_release(func_vecs[j]);
+                for (uint32_t j = 0; j < n_sort; j++)
+                    if (sort_owned[j] && sort_vecs[j] && !RAY_IS_ERR(sort_vecs[j]))
+                        ray_release(sort_vecs[j]);
+                scratch_free(poff_hdr);
+                scratch_free(indices_hdr);
+                if (radix_itmp_hdr) scratch_free(radix_itmp_hdr);
+                scratch_free(frame_hdr);
+                return ranks ? ranks : ray_error("oom", NULL);
+            }
+            /* SYM maps ranks to runtime ids and narrows; the original column
+             * is not needed after, but is kept in by_row only for the gather
+             * types (STR, GUID). */
+            if (sym) {
+                if (func_owned[f]) ray_release(fv);
+            } else {
+                by_row[f] = fv;
+                by_row_owned[f] = func_owned[f];
+            }
+            by_perm[f] = perm;
+            func_vecs[f] = ranks;
+            func_owned[f] = 1;
+            sym_ranked[f] = sym;
+            continue;
+        }
+        if (!edge || !fv || fv->type == RAY_I64 || fv->type == RAY_F64 || win_narrow_type(fv->type)) continue;
+        ray_t* rows = win_row_numbers(fv, nrows);
+        if (!rows || RAY_IS_ERR(rows)) {
+            win_drop_by_row(by_row, by_row_owned, n_funcs);
+            for (uint32_t j = 0; j < n_funcs; j++)
+                if (func_owned[j] && func_vecs[j] && !RAY_IS_ERR(func_vecs[j]))
+                    ray_release(func_vecs[j]);
+            for (uint32_t j = 0; j < n_sort; j++)
+                if (sort_owned[j] && sort_vecs[j] && !RAY_IS_ERR(sort_vecs[j]))
+                    ray_release(sort_vecs[j]);
+            scratch_free(poff_hdr);
+            scratch_free(indices_hdr);
+            if (radix_itmp_hdr) scratch_free(radix_itmp_hdr);
+            scratch_free(frame_hdr);
+            return rows ? rows : ray_error("oom", NULL);
+        }
+        by_row[f] = fv;
+        by_row_owned[f] = func_owned[f];
+        func_vecs[f] = rows;
+        func_owned[f] = 1;
+    }
+
+    /* Sequential runtime-id LUT warm-up: win_read_i64/f64 re-express
+     * FILE-domain SYM cells via sym_cell_runtime_id inside the win_par_fn
+     * workers — the FIRST LUT request interns the domain's vocabulary,
+     * which must happen HERE, before any dispatch, never in a worker
+     * (sym.c's frozen-table rule).  No-op for runtime-domain columns.
+     * LUT-build OOM is a loud error (7a-review hardening): silent -1
+     * translations would corrupt window outputs downstream. */
+    for (uint32_t f = 0; f < n_funcs; f++) {
+        if (!func_vecs[f] || func_vecs[f]->type != RAY_SYM) continue;
+        struct ray_sym_domain_s* fdom = ray_sym_vec_domain(func_vecs[f]);
+        if (fdom == ray_sym_runtime_domain()) continue;
+        if (!ray_sym_domain_runtime_lut(fdom)) {
+            ray_t* err = ray_error("oom",
+                "window: sym domain runtime-id LUT build failed");
+            win_drop_by_row(by_row, by_row_owned, n_funcs);
+            for (uint32_t j = 0; j < n_funcs; j++)
+                if (func_owned[j] && func_vecs[j] && !RAY_IS_ERR(func_vecs[j]))
+                    ray_release(func_vecs[j]);
+            for (uint32_t j = 0; j < n_sort; j++)
+                if (sort_owned[j] && sort_vecs[j] && !RAY_IS_ERR(sort_vecs[j]))
+                    ray_release(sort_vecs[j]);
+            scratch_free(poff_hdr);
+            scratch_free(indices_hdr);
+            if (radix_itmp_hdr) scratch_free(radix_itmp_hdr);
+            scratch_free(frame_hdr);
+            return err;
         }
     }
 

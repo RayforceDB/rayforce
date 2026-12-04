@@ -155,7 +155,7 @@
 ;;
 ;;            Both the honest cut-3 boundary (7 index columns, tblop.c's
 ;;            caller-side check) and exec_pivot's own n_keys > 8 gate are
-;;            gone: index_vecs/idx_wide/key_data/key_types/key_attrs/
+;;            gone: index_vecs/idx_wide/key_data/key_types/key_sym_w/
 ;;            key_vecs (pivot.c) and idx_syms/icols/idx_ops/key_ops/g_icols
 ;;            (tblop.c) are all exact-size carves now, and
 ;;            ght_compute_layout spills to an owned heap block whenever
@@ -557,7 +557,7 @@ Lset -- (list 'a 'b 'Z 'd)
 ;;             nothing requires it to be short, or even to name distinct
 ;;             columns).  Before this fix, tblop.c's idx_syms/icols/
 ;;             idx_ops/key_ops/g_icols and pivot.c's idx_vecs/idx_wide/
-;;             key_data/key_types/key_attrs/key_vecs were STACK VLAs sized
+;;             key_data/key_types/key_sym_w/key_vecs were STACK VLAs sized
 ;;             by n_idx.  Confirmed (pre-fix, via git stash, default 8 MiB
 ;;             ulimit -s): 8200 copies of the valid column sym 'k SIGSEGV'd
 ;;             with the fault inside ray_pivot_op's `index_cols[i]->id`
@@ -581,23 +581,21 @@ Lset -- (list 'a 'b 'Z 'd)
 ;;
 ;;             Oracle: 8200 index columns (all the same 'k, repeated —
 ;;             pivot does not require distinct index-column names) plus
-;;             the pivot column gives n_keys = 8201, past
-;;             ght_compute_layout's uint16 byte-offset stride budget
-;;             (~8192 plain 8-byte keys before the offset accumulator
-;;             would overflow UINT16_MAX) — so this must fail with the
-;;             SAME clean "limit" domain error ght_compute_layout already
-;;             returns for any over-budget key set, not crash and not
-;;             silently truncate.  (A much larger n_idx, e.g. 200000, also
-;;             fails cleanly but is excluded here on runtime grounds: a
-;;             separate, pre-existing O(n^2) exec_pivot cost — repeated
-;;             find_ext() linear scans over the DAG's ext-node list, one
-;;             per index column — makes it minutes slow rather than a
-;;             fast, deterministic test cell; that algorithmic-complexity
-;;             issue is out of scope for this memory-safety fix.) ──
+;;             the pivot column gives n_keys = 8201.  Pivot aggregates
+;;             through the group engine, whose wide-key layout serves it:
+;;             the answer is the full table (8200 index columns + one
+;;             column per pivot value), not a stride-budget error.
+;;             (A much larger n_idx, e.g. 200000, is excluded on runtime
+;;             grounds: find_ext() scans the DAG's ext-node list once per
+;;             index column.) ──
 ;; ══════════════════════════════════════════════════════════════════
 
 (set Tbig29 (table [k p v] (list [1 2] ['x 'y] [10 20])))
-(pivot Tbig29 (take ['k] 8200) 'p 'v sum) !- limit
+(set Rbig29 (pivot Tbig29 (take ['k] 8200) 'p 'v sum))
+(count (key Rbig29)) -- 8202
+(take (key Rbig29) -3) -- [k x y]
+(at Rbig29 'x) -- [10 0Nl]
+(at Rbig29 'y) -- [0Nl 20]
 
 ;; ══════════════════════════════════════════════════════════════════
 ;; Unreachable branches documentation (OOM guards, internal-only):

@@ -50,15 +50,15 @@
  * The `attrs` byte in ray_t is type-namespaced: the same bit positions carry
  * different meanings depending on the object's type tag.
  *
- *   Bits 0x01-0x03  RAY_SYM vectors:  sym index width (RAY_SYM_W8/W16/W32/W64)
+ *   Bits 0x01-0x02  vectors:         free (a RAY_SYM's index width is enc = RAY_VENC_CODES*)
  *   Bits 0x01-0x10  function objects (RAY_UNARY/BINARY/VARY): RAY_FN_* flags
  *   Bit  0x01       -RAY_STR atoms:  RAY_ATTR_STR_CELL (a string column's cell bound for a row)
  *   Bit  0x02       -RAY_STR atoms:  RAY_ATTR_STR_COLCELL (that cell's column is a STR vector)
  *   Bit  0x02       -RAY_I64 atoms:  RAY_ATTR_GRAPH (ray_rel_t* CSR handle in .i64)
  *   Bit  0x04       -RAY_I64 atoms:  RAY_ATTR_HNSW (HNSW handle in .i64)
- *   Bit  0x08       vectors:         RAY_ATTR_HAS_INDEX (index ray_t* in aux[0..7])
+ *   Bit  0x08       vectors:         free (an attached index lives in the sidecar, `side`)
  *   Bit  0x08       -RAY_I64 atoms:  RAY_ATTR_EMBMODEL (embedding model handle in .i64)
- *   Bit  0x10       vectors:         RAY_ATTR_SLICE
+ *   Bit  0x10       vectors:         free (slices are enc = RAY_VENC_VIEW)
  *   Bit  0x20       -RAY_SYM:        ATTR_QUOTED (quoted/literal symbol; default = name reference)
  *   Bit  0x20       -RAY_I64 atoms:  RAY_ATTR_DLPROG (Datalog program handle in .i64)
  *   Bit  0x20       vectors:         RAY_ATTR_SORTED (non-descending order marker)
@@ -79,9 +79,6 @@
  * the same bit is ATTR_QUOTED).  Order-aware operators (asof-join) may trust it. */
 #define RAY_ATTR_SORTED  0x20
 
-#ifndef RAY_ATTR_SLICE
-#define RAY_ATTR_SLICE        0x10
-#endif
 #define RAY_ATTR_HAS_NULLS    0x40
 #define RAY_ATTR_ARENA        0x80
 
@@ -132,8 +129,8 @@
  * model: its tokenizer and weights) in its .i64 slot.  A model never changes
  * once opened, so every handle shares the one object: a copy of the atom
  * takes a reference of its own and the last release frees the model.
- * Reuses 0x08 (RAY_ATTR_HAS_INDEX on vectors); the -RAY_I64 type tag
- * disambiguates. */
+ * 0x08 is free on vectors (an index lives in the sidecar); the -RAY_I64
+ * type tag disambiguates. */
 #define RAY_ATTR_EMBMODEL     0x08
 
 /* I64 atom carries an owning dl_program_t* (a Datalog program) in its .i64
@@ -169,24 +166,78 @@ static inline bool ray_is_handle_atom(const ray_t* x) {
  * already use bytes 8-15 for their own pointers/data so HAS_LINK on
  * those types would alias.
  *
- * Coexists with HAS_INDEX: bytes 0-7 carry the index pointer (or saved
- * aux), bytes 8-15 carry the link sym; both bits can be set on the
- * same column.
+ * Coexists with an attached index: the index lives in the sidecar
+ * (`side`, bytes 40-47), the link sym in ctx; a column can carry both.
  *
  * Same numeric value as RAY_ATTR_HNSW (HNSW handles are -RAY_I64 atoms,
  * the type tag disambiguates). */
 #define RAY_ATTR_HAS_LINK     0x04
 
-/* Vector carries an attached accelerator index in aux[0..7] (a ray_t*
- * of type RAY_INDEX).  The original 16-byte aux union content
- * (slice_offset, str_pool, link_target) is preserved inside the
- * index ray_t and restored on detach.
+/* ===== Sidecar (RAY_SIDECAR, include/rayforce.h) =====
  *
- * HAS_NULLS is preserved on the parent across attach/detach; many call
- * sites use it as a cheap "do I need null-aware logic?" gate.  Null state
- * itself is sentinel-encoded in the payload (see src/vec/vec.c) so the
- * index pointer overlay at bytes 0-7 does not affect ray_vec_is_null. */
-#define RAY_ATTR_HAS_INDEX    0x08
+ * A vector's or table's `side` holds one reference to its sidecar, or NULL.
+ * The sidecar owns its index (sc_index) unless that index is a passenger in
+ * a column file's mapping (mmod 1: the mapping ends it, the sidecar only
+ * points at it), and holds one reference to a decoding vector's
+ * pinned decode (sc_decoded).
+ *
+ * Sharing: a header copy (ray_alloc_copy / ray_cow) retains the sidecar, so
+ * both copies see one index.  A sidecar is never changed while shared:
+ * ray_vec_index_set on a vector whose sidecar has rc > 1 builds a fresh one.
+ * A mutation of the vector drops its sidecar reference whole (the index and
+ * any decode describe the old contents) through ray_vec_side_drop.
+ *
+ * HAS_NULLS stays on the vector across attach / detach: null state is
+ * sentinel-encoded in the payload (src/vec/vec.c), never in the sidecar. */
+
+/* Attach `idx` (RAY_INDEX), taking the caller's reference, replacing any
+ * index the sidecar held.  `v` must be its sole owner (rc 1, not a view).
+ * False on OOM, with the caller's reference to `idx` kept. */
+bool ray_vec_index_set(ray_t* v, ray_t* idx);
+
+/* Drop `v`'s sidecar reference (index and decode go with it).  Caller owns
+ * `v` alone.  No-op when there is none. */
+static inline void ray_vec_side_drop(ray_t* v) {
+    ray_t* s = v->side;
+    if (!s) return;
+    v->side = NULL;
+    ray_release(s);
+}
+
+/* ===== Pinned decodes (RAY_VENC_DECODES: Stored, Bits, Range, Const, Packed) =====
+ *
+ * ray_data on a decoding encoding hands out a whole decode held by the
+ * vector's sidecar (sc_decoded) for the vector's lifetime; header copies
+ * share it.  ray_side_decoded: the pinned decode, or NULL (never decodes).
+ * ray_side_pin: pin `m` (the caller's reference, consumed) as v's decode,
+ * published by CAS into v's sidecar (built when v has none).  Returns the
+ * pinned decode, borrowed: m, or the one a racing call published first (m
+ * is then released); an owned oom error with m released.
+ *
+ * Every pin counts one decode for v's encoding: ray_enc_decodes(enc) reads
+ * the count (relaxed; process-wide) so a test or a later stage finds the
+ * paths that still decode instead of reading the encoding in place.  The
+ * slots are View (unused), Stored, Bits, Range, Const, Packed, Dict, Gather
+ * and Delta. */
+#define RAY_ENC_DECODE_KINDS 16
+ray_t*  ray_side_decoded(ray_t* v);
+ray_t*  ray_side_pin(ray_t* v, ray_t* m);
+void    ray_enc_decode_note(uint8_t enc);
+int64_t ray_enc_decodes(uint8_t enc);
+
+/* ===== Stored vectors (RAY_VENC_STORED; store/enccol.c) =====
+ *
+ * ray_stored_pinned: the decode pinned in v's sidecar, or NULL (never
+ * decodes).  ray_stored_pin: that decode, decoding and pinning it on first
+ * use: borrowed (valid while v lives) or an owned error.  ray_stored_data:
+ * ray_data's arm (NULL on a failed decode, the message in ray_error_msg; a
+ * zero-length vector's empty payload without decoding).  ray_stored_cow:
+ * ray_cow's arm: consumes v, returns a fresh plain copy of its contents (or
+ * an owned error, v kept); v's decode cache and pin are untouched. */
+ray_t* ray_stored_pinned(ray_t* v);
+ray_t* ray_stored_pin(ray_t* v);
+void*  ray_stored_data(ray_t* v);
+ray_t* ray_stored_cow(ray_t* v);
 
 /* ===== Internal Allocator Variants ===== */
 
@@ -460,7 +511,7 @@ ray_t* ray_alloc_zeroed_query(size_t data_size);
  * process-wide); its bytes live in a single global atomic.
  * -------------------------------------------------------------------------- */
 #define RAY_ORDER_DIRECT   (RAY_HEAP_MAX_ORDER + 1)   /* sentinel order */
-#define RAY_DIRECT_HDR     32                          /* prefix before ray_t */
+#define RAY_DIRECT_HDR     64                          /* prefix before ray_t (keeps the payload on a cache line) */
 
 typedef struct {
     size_t map_size;      /* total mmap'd bytes */
@@ -474,7 +525,7 @@ typedef struct {
                              outstanding until freed */
     char   _pad1[RAY_DIRECT_HDR - sizeof(size_t) - 2 * sizeof(int) - sizeof(char*) - 2];
 } ray_direct_hdr_t;
-_Static_assert(sizeof(ray_direct_hdr_t) == RAY_DIRECT_HDR, "direct hdr must be 32B");
+_Static_assert(sizeof(ray_direct_hdr_t) == RAY_DIRECT_HDR, "direct hdr must be RAY_DIRECT_HDR bytes");
 
 static inline bool ray_is_direct(const ray_t* v) {
     return v->order > RAY_HEAP_MAX_ORDER;
@@ -482,12 +533,12 @@ static inline bool ray_is_direct(const ray_t* v) {
 static inline size_t ray_direct_map_size(const ray_t* v) {
     return ((const ray_direct_hdr_t*)((const char*)v - RAY_DIRECT_HDR))->map_size;
 }
-/* Usable data bytes (block minus the 32-byte ray_t header).  Handles both
+/* Usable data bytes (block minus the ray_t header).  Handles both
  * buddy blocks and direct blocks, so capacity math is uniform. */
 static inline size_t ray_block_data_bytes(const ray_t* v) {
     return ray_is_direct(v)
-        ? ray_direct_map_size(v) - RAY_DIRECT_HDR - 32
-        : ((size_t)1 << v->order) - 32;
+        ? ray_direct_map_size(v) - RAY_DIRECT_HDR - RAY_HDR_SIZE
+        : ((size_t)1 << v->order) - RAY_HDR_SIZE;
 }
 /* True if a direct block is backed by a disk spill file (vs anonymous RAM). */
 static inline bool ray_direct_file_backed(const ray_t* v) {

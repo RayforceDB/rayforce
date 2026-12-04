@@ -1296,7 +1296,7 @@ static test_result_t test_dict_find_idx_guid_null_obj(void) {
 }
 
 /* find_idx — null key against a SLICE keys vec whose window contains no
- * null slot.  The slice carries RAY_ATTR_SLICE, so keys_have_nulls is true
+ * null slot.  The slice carries a View encoding (enc = RAY_VENC_VIEW), so keys_have_nulls is true
  * (dict.c line 187) even though no slot in the window is actually null.
  * A null key atom therefore enters the null-key probe loop (line 190) but
  * never matches, exercising the loop fall-through `return -1` (line 192)
@@ -1315,7 +1315,7 @@ static test_result_t test_dict_find_idx_null_key_slice_no_nulls(void) {
     /* Slice [1..3] = {20, 30, 40}: no null inside, but SLICE attr set. */
     ray_t* keys = ray_vec_slice(parent, 1, 3);
     TEST_ASSERT_FALSE(RAY_IS_ERR(keys));
-    TEST_ASSERT_TRUE(keys->attrs & RAY_ATTR_SLICE);
+    TEST_ASSERT_TRUE(ray_is_view(keys));
     TEST_ASSERT_FALSE(ray_vec_is_null(keys, 0));
     TEST_ASSERT_FALSE(ray_vec_is_null(keys, 1));
     TEST_ASSERT_FALSE(ray_vec_is_null(keys, 2));

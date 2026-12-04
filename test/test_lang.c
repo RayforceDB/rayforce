@@ -2288,10 +2288,10 @@ static test_result_t test_map_typed_domains_and_nulls(void) {
     TEST_ASSERT_EQ_I(result->type, RAY_SYM);
     TEST_ASSERT_EQ_PTR(ray_sym_vec_domain(result), ray_sym_runtime_domain());
     TEST_ASSERT_EQ_I(result->len, 3);
-    TEST_ASSERT_EQ_I(ray_read_sym(ray_data(result), 0, RAY_SYM, result->attrs),
+    TEST_ASSERT_EQ_I(ray_read_sym(ray_data(result), 0, RAY_SYM, ray_sym_w(result)),
                      ray_sym_intern("map_alpha", 9));
     TEST_ASSERT_TRUE(ray_vec_is_null(result, 1));
-    TEST_ASSERT_EQ_I(ray_read_sym(ray_data(result), 2, RAY_SYM, result->attrs),
+    TEST_ASSERT_EQ_I(ray_read_sym(ray_data(result), 2, RAY_SYM, ray_sym_w(result)),
                      ray_sym_intern("map_beta", 8));
     TEST_ASSERT_EQ_I(ray_env_set(ray_sym_intern("map_source", 10), NULL), RAY_OK);
     ray_release(result);
@@ -3108,7 +3108,7 @@ static test_result_t test_eval_temporal_int_slice(void) {
     ray_t* ds = ray_vec_slice(d, off, len);
     ray_t* ts = ray_vec_slice(t, off, len);
     ray_t* xs = ray_vec_slice(x, off, len);
-    TEST_ASSERT_TRUE(ds && !RAY_IS_ERR(ds) && (ds->attrs & RAY_ATTR_SLICE));
+    TEST_ASSERT_TRUE(ds && !RAY_IS_ERR(ds) && ray_is_view(ds));
     TEST_ASSERT_TRUE(ts && !RAY_IS_ERR(ts) && xs && !RAY_IS_ERR(xs));
     ray_t* dc = ray_vec_new(RAY_DATE, len);
     ray_t* tc = ray_vec_new(RAY_TIME, len);
@@ -4290,7 +4290,7 @@ static test_result_t test_eval_select_lambda_arity_err(void) {
  * Regression: compile_expr_dag routed typed null literals
  * (`-RAY_I64` with RAY_ATOM_IS_NULL set) through the fast ctors
  * `ray_const_i64` etc., which carry only the raw value — the
- * null flag stored in atom->aux[0] was dropped.  Downstream
+ * null flag stored in atom->b16[0] was dropped.  Downstream
  * fix_null_comparisons saw a non-null scalar rhs and didn't
  * apply null semantics, so `(== k 0N)` missed null rows and
  * `(!= k 0N)` leaked them through.  Now typed null atoms fall
@@ -4472,7 +4472,7 @@ static test_result_t test_eval_pivot_multi_index(void) {
     int64_t* yd = (int64_t*)ray_data(y_col);
     int seen_A10 = 0, seen_A20 = 0, seen_B10 = 0, seen_B20 = 0;
     for (int64_t i = 0; i < 4; i++) {
-        int64_t a = (int64_t)ray_read_sym(ray_data(a_col), i, a_col->type, a_col->attrs);
+        int64_t a = (int64_t)ray_read_sym(ray_data(a_col), i, a_col->type, ray_sym_w(a_col));
         int64_t b = bd[i];
         if (a == sym_A && b == 10) { seen_A10 = 1; TEST_ASSERT_EQ_I(xd[i], 100); TEST_ASSERT_TRUE(ray_vec_is_null(y_col, i)); }
         else if (a == sym_A && b == 20) { seen_A20 = 1; TEST_ASSERT_EQ_I(xd[i], 500); TEST_ASSERT_EQ_I(yd[i], 200); }
@@ -5700,7 +5700,8 @@ static bool lang_parted_insert_sym_fixture(const char* root) {
         day2, sym_path);
 }
 
-/* STRL stores its little-endian entry count immediately after the magic. */
+/* STRL stores its little-endian entry count immediately after the magic
+ * (the low 32 bits of the word; the high 32 hold the ordered prefix). */
 static bool lang_parted_insert_symfile_count(const char* path, int64_t* out) {
     if (!path || !out) return false;
     int fd = open(path, O_RDONLY);
@@ -5718,9 +5719,8 @@ static bool lang_parted_insert_symfile_count(const char* path, int64_t* out) {
     (void)close(fd);
 
     uint64_t count = 0;
-    for (int i = 0; i < 8; i++)
+    for (int i = 0; i < 4; i++)   /* the low 32 bits; the high 32: the ordered prefix */
         count |= (uint64_t)hdr[4 + i] << (unsigned)(8 * i);
-    if (count > INT64_MAX) return false;
     *out = (int64_t)count;
     return true;
 }
@@ -7168,13 +7168,13 @@ static test_result_t test_eval_insert_parted_rollover_impl(const char* root) {
     int64_t omni_pos = ray_sym_domain_find(live_dom, "omni", 4);
     TEST_ASSERT(omni_pos >= 0, "omni missing from live FILE domain");
     TEST_ASSERT_EQ_I(ray_read_sym(ray_data(live_ticker[1]), 3,
-                                  RAY_SYM, live_ticker[1]->attrs), omni_pos);
+                                  RAY_SYM, ray_sym_w(live_ticker[1])), omni_pos);
     TEST_ASSERT_EQ_I(ray_read_sym(ray_data(live_venue[1]), 3,
-                                  RAY_SYM, live_venue[1]->attrs), omni_pos);
+                                  RAY_SYM, ray_sym_w(live_venue[1])), omni_pos);
     TEST_ASSERT_EQ_I(ray_read_sym(ray_data(live_ticker[2]), 0,
-                                  RAY_SYM, live_ticker[2]->attrs), omni_pos);
+                                  RAY_SYM, ray_sym_w(live_ticker[2])), omni_pos);
     TEST_ASSERT_EQ_I(ray_read_sym(ray_data(live_venue[2]), 0,
-                                  RAY_SYM, live_venue[2]->attrs), omni_pos);
+                                  RAY_SYM, ray_sym_w(live_venue[2])), omni_pos);
     ray_t* omni = ray_sym_domain_str(live_dom, omni_pos);
     TEST_ASSERT_NOT_NULL(omni);
     TEST_ASSERT_EQ_U(ray_str_len(omni), 4);
@@ -8034,7 +8034,7 @@ static test_result_t test_eval_insert_parted_inplace_impl(const char* root) {
                         "%s: type/length differ", lang_parted_wide_names[i]);
         TEST_ASSERT_FMT((a->attrs & RAY_ATTR_HAS_NULLS) == (b->attrs & RAY_ATTR_HAS_NULLS),
                         "%s: null hint differs", lang_parted_wide_names[i]);
-        size_t esz = ray_sym_elem_size(a->type, a->attrs);
+        size_t esz = ray_sym_elem_size(a->type, ray_sym_w(a));
         TEST_ASSERT_FMT(memcmp(ray_data(a), ray_data(b), (size_t)a->len * esz) == 0,
                         "%s: cells differ", lang_parted_wide_names[i]);
     }
@@ -9629,7 +9629,7 @@ static test_result_t test_temporal_extract_slice_nulls(void) {
     ray_t* s = ray_vec_slice(v, 1, 3);
     TEST_ASSERT_NOT_NULL(s);
     TEST_ASSERT_FALSE(RAY_IS_ERR(s));
-    TEST_ASSERT_TRUE((s->attrs & RAY_ATTR_SLICE) != 0);
+    TEST_ASSERT_TRUE(ray_is_view(s) != 0);
     TEST_ASSERT_TRUE((s->attrs & RAY_ATTR_HAS_NULLS) != 0);
     TEST_ASSERT_TRUE(ray_vec_is_null(s, 1));
 
@@ -11495,7 +11495,7 @@ static test_result_t test_env_isolate_hides_frames(void) {
     if (cap && !RAY_IS_ERR(cap)) {
         ray_t* keys = ray_dict_keys(cap);
         for (int64_t i = 0; keys && i < keys->len; i++)
-            if (ray_read_sym(ray_data(keys), i, RAY_SYM, keys->attrs) == x) captures_x = true;
+            if (ray_read_sym(ray_data(keys), i, RAY_SYM, ray_sym_w(keys)) == x) captures_x = true;
         ray_release(cap);
     }
     bool frames_unbound = ray_env_get_local(y) == NULL && ray_env_get_local(y2) == NULL;
@@ -15523,7 +15523,7 @@ static test_result_t test_local_mutation_fast_paths(void) {
 
     /* These assertions test physical engagement, not just equal results. An
      * unused alias must force a copy, whereas a VM mirror must not. */
-    ASSERT_EQ("((fn [] (let v (til 10000)) "
+    ASSERT_EQ("((fn [] (let v (.sys.encode (til 10000) (quote plain))) "
               "(let p (eval (quote (mutation-local-address 'v)))) "
               "(alter 'v set 0 99) "
               "(== p (eval (quote (mutation-local-address 'v))))))", "true");
@@ -16370,7 +16370,7 @@ static test_result_t test_capture_skips_private(void) {
     ray_t* keys = ray_dict_keys(cap);
     bool has_x = false, has_p = false;
     for (int64_t i = 0; i < keys->len; i++) {
-        int64_t k = ray_read_sym(ray_data(keys), i, RAY_SYM, keys->attrs);
+        int64_t k = ray_read_sym(ray_data(keys), i, RAY_SYM, ray_sym_w(keys));
         has_x |= k == xid;
         has_p |= ray_sym_is_private(k);
     }
@@ -16681,8 +16681,8 @@ static void rq_snap(rq_snap_t* s, const char* name) {
     for (int64_t c = 0; c < s->ncols && c < 8; c++) {
         ray_t* col = ray_table_col_idx(s->tbl, c);
         s->cols[c] = col;
-        s->index[c] = col->index;
-        size_t esz = col->type == RAY_LIST ? sizeof(ray_t*) : col->type == RAY_STR ? 16 : (size_t)ray_sym_elem_size(col->type, col->attrs);
+        s->index[c] = ray_vec_index(col);
+        size_t esz = col->type == RAY_LIST ? sizeof(ray_t*) : col->type == RAY_STR ? 16 : (size_t)ray_sym_elem_size(col->type, ray_sym_w(col));
         s->len[c] = (size_t)col->len * esz;
         s->bytes[c] = malloc(s->len[c] ? s->len[c] : 1);
         memcpy(s->bytes[c], ray_data(col), s->len[c]);
@@ -16694,7 +16694,7 @@ static bool rq_same(rq_snap_t* s, const char* name) {
     bool ok = ray_env_get(ray_sym_intern(name, strlen(name))) == s->tbl && ray_table_ncols(s->tbl) == s->ncols;
     for (int64_t c = 0; ok && c < s->ncols && c < 8; c++) {
         ray_t* col = ray_table_col_idx(s->tbl, c);
-        ok = col == s->cols[c] && col->index == s->index[c] && (size_t)col->len * (s->len[c] / (size_t)(s->cols[c]->len ? s->cols[c]->len : 1)) == s->len[c] &&
+        ok = col == s->cols[c] && ray_vec_index(col) == s->index[c] && (size_t)col->len * (s->len[c] / (size_t)(s->cols[c]->len ? s->cols[c]->len : 1)) == s->len[c] &&
              memcmp(ray_data(col), s->bytes[c], s->len[c]) == 0;
     }
     for (int64_t c = 0; c < 8; c++) free(s->bytes[c]);
@@ -16982,11 +16982,13 @@ static test_result_t test_csv_import_cause_kept(void) {
 static test_result_t test_col_file_messages(void) {
 #if !defined(RAY_OS_WINDOWS)   /* the fixture is cut with POSIX truncate */
     const char* path = ray_test_tmp("/tmp/rf_col_msg_v");
-    ray_t* v = ray_eval_str("(til 1000)");
+    /* random floats: a column the writer keeps as plain rows (a sequence
+     * would be saved as a header-only Range, with no data to cut) */
+    ray_t* v = ray_eval_str("(as 'F64 (rand 1000 1000000000000))");
     TEST_ASSERT(v && !RAY_IS_ERR(v), "fixture");
     TEST_ASSERT_EQ_I(ray_col_save(v, path), RAY_OK);
     ray_release(v);
-    TEST_ASSERT_EQ_I(truncate(path, 40), 0);
+    TEST_ASSERT_EQ_I(truncate(path, RAY_HDR_SIZE + 8), 0);
     ray_t* r = ray_col_load(path);
     bool corrupt = r && RAY_IS_ERR(r) && strcmp(ray_err_code(r), "corrupt") == 0;
     char m1[256];

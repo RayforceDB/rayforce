@@ -87,7 +87,7 @@ static ray_t* gen_col(int8_t type, int64_t n, bool nulls, uint8_t symw) {
         case RAY_F32:  { float y = null ? NULL_F32 : (float)(int64_t)(x % 100000) / 8.0f; memcpy(d + i * 4, &y, 4); break; }
         case RAY_F64:  { double y = null ? NULL_F64 : (double)(int64_t)(x % 1000000) / 16.0; memcpy(d + i * 8, &y, 8); break; }
         case RAY_GUID: { memset(d + i * 16, 0, 16); if (!null) { memcpy(d + i * 16, &x, 8); d[i * 16 + 15] = 1; } break; }
-        case RAY_SYM:  ray_write_sym(d, i, null ? 0 : 1 + x % 200, RAY_SYM, v->attrs); break;
+        case RAY_SYM:  ray_write_sym(d, i, null ? 0 : 1 + x % 200, RAY_SYM, ray_sym_w(v)); break;
         }
     }
     if (nulls && type != RAY_BOOL && type != RAY_U8 && type != RAY_SYM) v->attrs |= RAY_ATTR_HAS_NULLS;
@@ -97,7 +97,7 @@ static ray_t* gen_col(int8_t type, int64_t n, bool nulls, uint8_t symw) {
 /* Row `row` of the plain vector `ref` against row i of the view. */
 static const char* cmp_row(const ray_col_range_t* r, int64_t i, ray_t* ref, int64_t row) {
     if (r->type != ref->type) return "type";
-    if (ref->type == RAY_SYM && (r->attrs & RAY_SYM_W_MASK) != (ref->attrs & RAY_SYM_W_MASK)) return "sym width";
+    if (ref->type == RAY_SYM && r->sym_w != ray_sym_w(ref)) return "sym width";
     if (ref->type == RAY_SYM && r->dom != ray_sym_vec_domain(ref)) return "sym domain";
     bool is_null = ray_vec_is_null(ref, row);
     if (is_null && !r->may_null) return "null in a range that says may_null false";
@@ -111,7 +111,7 @@ static const char* cmp_row(const ray_col_range_t* r, int64_t i, ray_t* ref, int6
         if ((a->len > 12 && !rp) || (b->len > 12 && !fp)) return "str pool missing";
         return memcmp(ray_str_t_ptr(a, rp), ray_str_t_ptr(b, fp), a->len) == 0 ? NULL : "str bytes";
     }
-    uint8_t esz = ray_sym_elem_size(ref->type, ref->attrs);
+    uint8_t esz = ray_sym_elem_size(ref->type, ray_sym_w(ref));
     return memcmp((const char*)r->data + (size_t)i * esz, (const char*)ray_data(ref) + (size_t)row * esz, esz) == 0
            ? NULL : "element";
 }
@@ -132,7 +132,7 @@ static test_result_t walk_src(ray_col_src_t* s, ray_t* ref, int64_t ref_off, int
         else {                                               /* zero copy: clipped only at the source end */
             int64_t want = s->len - start < req ? s->len - start : req;
             TEST_ASSERT_FMT(r.n == want, "gen0 n=%lld want %lld @%lld", (long long)r.n, (long long)want, (long long)start);
-            uint8_t esz = ray_sym_elem_size(ref->type, ref->attrs);
+            uint8_t esz = ray_sym_elem_size(ref->type, ray_sym_w(ref));
             TEST_ASSERT_TRUE(r.data == (const char*)ray_data(ref) + (size_t)(ref_off + start) * esz);
         }
         for (int64_t i = 0; i < r.n; i++) {
@@ -214,7 +214,7 @@ static test_result_t test_range_matches_materialized(void) {
                     TEST_ASSERT_EQ_I(ray_col_save_gen(v, ray_test_tmp(CR_TMP "/c"), 2), RAY_OK);
                     ray_t* c = ray_col_mmap(ray_test_tmp(CR_TMP "/c"));
                     TEST_ASSERT_FMT(c && !RAY_IS_ERR(c), "mmap");
-                    TEST_ASSERT_EQ_I(c->type, RAY_ENCCOL);
+                    TEST_ASSERT_TRUE(ray_is_stored(c));
                     TEST_ASSERT_NULL(ray_col_src_bind(c, &s));
                     TEST_ASSERT_EQ_I(s.len, n);
                     TEST_ASSERT_EQ_I(s.type, types[t]);
@@ -488,7 +488,7 @@ static test_result_t parted_case(const char* root, int mask, bool ragged) {
         }
         if (c == 3 && (mask & 5) == 5) {                       /* generation 2 keeps each segment's width */
             ray_t** sg = (ray_t**)ray_data(w);
-            TEST_ASSERT_TRUE((sg[0]->attrs & RAY_SYM_W_MASK) != (sg[2]->attrs & RAY_SYM_W_MASK));
+            TEST_ASSERT_TRUE(ray_sym_w(sg[0]) != ray_sym_w(sg[2]));
         }
         static const int64_t reqs[] = { 1000, 1024, 5000, 1 << 20 };
         for (int q = 0; q < 4; q++) RUN(walk_parted(&s, w, reqs[q]));
@@ -529,7 +529,7 @@ static test_result_t test_range_parted_ragged(void) {
     TEST_ASSERT_TRUE(b && !RAY_IS_ERR(b) && RAY_IS_PARTED(b->type) && b->len == 3);
     ray_t* w = ray_alloc(3 * sizeof(ray_t*));
     TEST_ASSERT_TRUE(w && !RAY_IS_ERR(w));
-    w->type = b->type; w->len = 3; w->attrs = 0; memset(w->aux, 0, 16);
+    w->type = b->type; w->len = 3; w->attrs = 0; ray_hdr_clear_ext(w);
     ray_t** ws = (ray_t**)ray_data(w);
     for (int i = 0; i < 3; i++) { ws[i] = i == 1 ? NULL : ((ray_t**)ray_data(b))[i]; if (ws[i]) ray_retain(ws[i]); }
     TEST_ASSERT_EQ_I(ray_parted_nrows(w), 3000 + 70000);
@@ -552,7 +552,7 @@ static test_result_t test_bind_refuses_shapes(void) {
     ray_t* e = ray_col_src_bind(&fake, &s);
     TEST_ASSERT_TRUE(e && RAY_IS_ERR(e)); TEST_ASSERT_STR_EQ(ray_err_code(e), "nyi"); ray_error_free(e);
     TEST_ASSERT_TRUE(s.obj == NULL);
-    fake.type = RAY_ENCCOL; fake.attrs = RAY_ATTR_SLICE;
+    fake.type = RAY_PARTED_BASE + RAY_I32; fake.enc = RAY_VENC_VIEW;   /* a slice of a parted column */
     e = ray_col_src_bind(&fake, &s);
     TEST_ASSERT_TRUE(e && RAY_IS_ERR(e)); TEST_ASSERT_STR_EQ(ray_err_code(e), "nyi"); ray_error_free(e);
     fake.type = RAY_PARTED_BASE + RAY_I64;
@@ -578,7 +578,7 @@ static test_result_t test_table_col_src(void) {
     TEST_ASSERT_TRUE(s.obj != NULL && s.len == 2000);
     ray_col_src_release(&s);
     TEST_ASSERT_NULL(ray_table_col_src(t, ray_sym_intern("y", 1), &s));
-    TEST_ASSERT_TRUE(s.obj != NULL && s.obj->type == RAY_ENCCOL && s.len == 2000);
+    TEST_ASSERT_TRUE(s.obj != NULL && ray_is_stored(s.obj) && s.len == 2000);
     ray_enc_counters_t k; ray_enc_counters_get(&k);
     TEST_ASSERT_EQ_U(k.materialized, 0);                      /* binding never decodes */
     ray_col_src_release(&s);
@@ -596,7 +596,10 @@ static test_result_t test_range_parted_boundary(void) {
         for (int i = 0; i < 3000; i++) ((int64_t*)ray_data(a))[i] = p * 3000 + i;
         t = ray_table_add_col(t, ray_sym_intern("a", 1), a);
         ray_release(a);
-        TEST_ASSERT_EQ_I(ray_splay_save_mode(t, dir, NULL, p == 0 ? RAY_COMPRESS_ON : RAY_COMPRESS_OFF), RAY_OK);
+        /* partition 1 as plain rows (encode false): its rows are a sequence,
+         * which a save would otherwise write as a Range */
+        TEST_ASSERT_EQ_I(ray_splay_save_layout(t, dir, NULL, p == 0 ? RAY_COMPRESS_ON : RAY_COMPRESS_OFF,
+                                               RAY_SYMFILE_SHARED, RAY_INDEX_ABSENT, true, false), RAY_OK);
         ray_release(t);
     }
     ray_t* t = ray_read_parted(ray_test_tmp(CR_TMP "/pdb"), "t");

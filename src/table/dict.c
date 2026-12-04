@@ -52,7 +52,7 @@ static ray_t* dict_alloc_block(ray_t* keys, ray_t* vals) {
     d->type  = RAY_DICT;
     d->attrs = 0;
     d->len   = 2;
-    memset(d->aux, 0, 16);
+    ray_hdr_clear_ext(d);
     ray_t** slots = ray_dict_slots(d);
     slots[0] = keys;
     slots[1] = vals;   /* not-a-table */
@@ -136,7 +136,7 @@ int64_t ray_dict_find_sym(ray_t* d, int64_t sym_id) {
     if (!keys || RAY_IS_ERR(keys) || keys->type != RAY_SYM) return -1;
     void* base = ray_data(keys);
     int64_t n = keys->len;
-    uint8_t aw = keys->attrs & RAY_SYM_W_MASK;
+    uint8_t aw = ray_sym_w(keys);
     switch (aw) {
         case RAY_SYM_W8: {
             const uint8_t* a = (const uint8_t*)base;
@@ -233,7 +233,7 @@ int64_t ray_dict_find_idx(ray_t* d, ray_t* key_atom) {
      * fixed in grouping. */
     bool key_is_null = RAY_ATOM_IS_NULL(key_atom);
     bool keys_have_nulls = ray_vec_may_have_nulls(keys)
-                            || (keys->attrs & RAY_ATTR_SLICE);
+                            || ray_is_view(keys);
     if (key_is_null) {
         if (!keys_have_nulls) return -1;
         for (int64_t i = 0; i < n; i++)
@@ -258,8 +258,8 @@ int64_t ray_dict_find_idx(ray_t* d, ray_t* key_atom) {
     switch (kt) {
         case RAY_SYM: {
             int64_t key_id = key_atom->i64;
-            uint8_t aw = keys->attrs;
-            switch (aw & RAY_SYM_W_MASK) {
+            uint8_t aw = ray_sym_w(keys);
+            switch (aw) {
                 case RAY_SYM_W8: {
                     const uint8_t* a = (const uint8_t*)base;
                     DICT_FIND_LOOP((int64_t)a[i] == key_id);
@@ -368,7 +368,7 @@ static ray_t* dict_vals_at(ray_t* vals, int64_t idx, bool* owned_out) {
         case RAY_TIMESPAN: atom = ray_timespan(((int64_t*)base)[idx]);              break;
         case RAY_TIMESTAMP: atom = ray_timestamp(((int64_t*)base)[idx]);              break;
         case RAY_SYM: {
-            int64_t id = ray_read_sym(base, idx, vals->type, vals->attrs);
+            int64_t id = ray_read_sym(base, idx, vals->type, ray_sym_w(vals));
             atom = ray_sym(id);
             break;
         }
@@ -472,7 +472,7 @@ static ray_t* dict_sym_keys_to_runtime(ray_t* keys) {
     nk->len = keys->len;
     int64_t* out = (int64_t*)ray_data(nk);
     for (int64_t i = 0; i < keys->len; i++) {
-        int64_t p = ray_read_sym(ray_data(keys), i, RAY_SYM, keys->attrs);
+        int64_t p = ray_read_sym(ray_data(keys), i, RAY_SYM, ray_sym_w(keys));
         /* Out-of-range position = corrupt input; map to 0 (SYM null)
          * rather than leaking a bogus id into the runtime table. */
         out[i] = (p >= 0 && p < cnt) ? lut[p] : 0;
@@ -688,7 +688,7 @@ ray_t* ray_dict_remove(ray_t* d, ray_t* key_atom) {
     if (keys->type == RAY_LIST) {
         new_keys = ray_list_new(n - 1);
     } else if (keys->type == RAY_SYM) {
-        new_keys = ray_sym_vec_new(keys->attrs & RAY_SYM_W_MASK, n - 1);
+        new_keys = ray_sym_vec_new(ray_sym_w(keys), n - 1);
     } else if (keys->type == RAY_STR) {
         new_keys = ray_vec_new(RAY_STR, n - 1);
     } else {
@@ -715,7 +715,7 @@ ray_t* ray_dict_remove(ray_t* d, ray_t* key_atom) {
             new_keys = nk;
         }
     } else if (keys->type == RAY_SYM) {
-        uint8_t aw = keys->attrs & RAY_SYM_W_MASK;
+        uint8_t aw = ray_sym_w(keys);
         void* sb = ray_data(keys);
         for (int64_t i = 0; i < n; i++) {
             if (i == idx) continue;
@@ -727,7 +727,7 @@ ray_t* ray_dict_remove(ray_t* d, ray_t* key_atom) {
         /* Key ids copied verbatim — resolve over the source keys' domain. */
         ray_sym_vec_adopt_domain(new_keys, keys);
     } else {
-        uint8_t esz = ray_sym_elem_size(keys->type, keys->attrs);
+        uint8_t esz = ray_sym_elem_size(keys->type, ray_sym_w(keys));
         const uint8_t* base = (const uint8_t*)ray_data(keys);
         for (int64_t i = 0; i < n; i++) {
             if (i == idx) continue;

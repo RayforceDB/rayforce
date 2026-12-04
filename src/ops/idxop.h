@@ -27,13 +27,14 @@
 /*
  * idxop.h -- Per-vector accelerator indices.
  *
- * A vector with RAY_ATTR_HAS_INDEX set carries a child ray_t of type
- * RAY_INDEX in its aux[0..7] slot.  The index ray_t holds:
+ * An indexed vector carries a child ray_t of type RAY_INDEX in its sidecar
+ * (`side`, header byte 40; read through ray_vec_index, include/rayforce.h).
+ * The index ray_t holds:
  *   - the kind (hash / sort / zone / bloom)
  *   - kind-specific payload (keys vec, perm vec, min/max, bloom bits)
- *   - a snapshot of the parent's original 16-byte aux union plus
- *     the relevant attrs bits, so detach can restore the vector to its
- *     pre-attach state byte-for-byte.
+ *   - the parent's HAS_NULLS bit at attach.
+ * Header copies share the sidecar, and with it the index.  Detach drops the
+ * vector's sidecar reference; nothing is restored (mem/heap.h).
  *
  * Attach precondition: parent must not be a slice, must not already
  * carry an index, must be COW'd to rc==1 by the caller's path.
@@ -51,7 +52,7 @@
 #include <stddef.h>  /* offsetof: ray_index_delta_slot */
 #include <stdio.h>   /* FILE: ray_index_inline_write_file */
 #include <rayforce.h>
-#include "mem/heap.h"  /* RAY_ATTR_HAS_INDEX */
+#include "mem/heap.h"  /* ray_vec_index_set, ray_vec_side_drop */
 #include "vec/str.h"   /* ray_str_t: ray_dict_acc_add_raw */
 
 /* Maximum key columns a RAY_IDX_UKEY map covers.  Chosen so the arm fits
@@ -86,8 +87,8 @@ typedef enum {
     RAY_IDX_DICT       = 7,
     /* Key-tuple -> row map for keyed upsert.  RUNTIME-ONLY and attached to
      * the RAY_TABLE object rather than to a column, because the key spans
-     * several columns.  Never persisted: serde masks attrs down to
-     * HAS_NULLS and col_save strips HAS_INDEX, so it cannot reach a file.
+     * several columns.  Never persisted: serde and col_save never write a
+     * sidecar pointer, so it cannot reach a file.
      * See the ukey arm of ray_index_t.u below. */
     RAY_IDX_UKEY       = 8,
 } ray_idx_kind_t;
@@ -125,11 +126,10 @@ typedef struct {
     uint8_t  markers;         /* RAY_MARK_* bits (block-resident attr flags) */
     int64_t  built_for_len;   /* parent->len at attach (mismatch -> stale) */
 
-    /* Raw 16-byte snapshot of parent->aux union at attach time,
-     * restored verbatim on detach.  For the numeric vector types that
-     * may attach an index (see prepare_attach) this snapshot holds no
-     * owned ray_t* refs: bytes 0-7 are unused and bytes 8-15 carry the
-     * link_target int64 when HAS_LINK is set. */
+    /* Reserved, always zero.  Formerly a snapshot of the parent's 16
+     * inline header bytes; the index now has its own header slot, so
+     * nothing is displaced.  Kept so the persisted layout is unchanged
+     * until the index moves to the sidecar. */
     uint8_t  saved_aux[16];
 
     /* Kind-specific payload.  All ray_t* fields are owning refs. */
@@ -268,11 +268,11 @@ static inline ray_index_t* ray_index_payload(ray_t* idx) {
 }
 
 /* The header slot of the RAY_INDEX block holding `ix` that carries a hash
- * index's delta (bytes 0-7 of the block's own aux, unused otherwise; a
- * persisted region writes a zeroed header).  Read it only under
+ * index's delta (opA, header bytes 16-23: a RAY_INDEX block is plain, so
+ * no encoding reads it; a persisted region writes a zeroed header).  Read it only under
  * RAY_MARK_HASH_DELTA: a ray_index_t copied out of its block has no slot. */
 static inline ray_t** ray_index_delta_slot(ray_index_t* ix) {
-    return &((ray_t*)((uint8_t*)ix - offsetof(ray_t, data)))->index;
+    return (ray_t**)&((ray_t*)((uint8_t*)ix - offsetof(ray_t, data)))->op_a;
 }
 static inline ray_t* ray_index_hash_delta(const ray_index_t* ix) {
     return (ix->kind == RAY_IDX_HASH && (ix->markers & RAY_MARK_HASH_DELTA))
@@ -303,11 +303,11 @@ extern uint64_t ray_idx_hits[IDX_SITE__N];
 void ray_idx_stats_init(void);   /* atexit dump when RAY_IDX_STATS set */
 
 /* Per-index use attribution (diagnostic, for the index policy
- * measurement).  Counts one use of col->index; read and reset through the
+ * measurement).  Counts one use of col's index; read and reset through the
  * `.idx.uses` builtin.  No-op for vectors without an index. */
 void   ray_idx_note_use(const ray_t* col);
 /* A consult answered from encv's directory (zone class or exclusion): counts
- * under the RAY_ENCCOL object itself. */
+ * under the Stored object itself. */
 void   ray_idx_note_use_enc(const ray_t* encv);
 ray_t* ray_idx_uses_fn(ray_t* tbl);
 
@@ -356,7 +356,7 @@ bool   ray_idx_zone_excludes_set(const ray_t* col, const ray_t* set);
  * no non-null value). */
 bool   ray_idx_int_bounds(ray_t* col, int64_t* lo, int64_t* hi);
 /* Directory twins for a single-file generation-2 column (encv a
- * RAY_ENCCOL): the answer the zone its materialization would synthesize
+ * Stored vector): the answer the zone its materialization would synthesize
  * (enc_synth_zone / enc_synth_chunk_zone, src/store/enccol.c) gives,
  * from the same directory entries, never decoding.  UNKNOWN / false for a
  * parted column, another recorded kind, or a type the zone does not cover. */
@@ -370,7 +370,7 @@ bool   ray_enc_lazy_hash_wanted(ray_t* encv);
  * owned error on failure to build (the caller falls back to its scan). */
 ray_t* ray_idx_lazy_hash(ray_t* col, ray_t** out);
 /* ray_idx_lazy_hash for a single-file generation-2 column (encv its
- * RAY_ENCCOL): the probes are counted on the encoded payload (any header
+ * Stored vector): the probes are counted on the encoded payload (any header
  * copy), and the column is materialized only when the build fires; the
  * built entry is keyed by that materialization, and *out is its indexed
  * copy.  ray_idx_lazy_hash / _lookup / _work on the published
@@ -402,7 +402,7 @@ int64_t ray_idx_lazy_bytes(void);
 
 /* Build an accelerator and attach.  Numeric types are supported by every
  * index kind below; hash and part also support SYM domain ids.
- * On success, *vp is the (possibly new) parent vector with HAS_INDEX set.
+ * On success, *vp is the (possibly new) parent vector carrying the index.
  * On failure, *vp is unchanged and a RAY_ERROR is returned. */
 ray_t* ray_index_attach_zone (ray_t** vp);
 ray_t* ray_index_attach_hash (ray_t** vp);
@@ -669,8 +669,8 @@ bool ray_index_hash_legacy(const ray_index_t* ix, ray_t** table, ray_t** gkeys,
 ray_err_t ray_index_hash_build_region(ray_t* v, ray_index_region_fn map, void* ctx,
                                       ray_hash_trace_t* tr);
 
-/* Drop any attached index from *vp.  No-op if none.  Restores the
- * pre-attach aux state byte-for-byte.  Returns *vp. */
+/* Drop any attached index from *vp: COWs a shared *vp, then drops its
+ * sidecar reference whole (ray_vec_side_drop).  No-op if none.  Returns *vp. */
 ray_t* ray_index_drop(ray_t** vp);
 
 /* ===== Order notes (RAY_ATTR_ORDER_NOTES, mem/heap.h) =====
@@ -691,9 +691,9 @@ ray_t* ray_table_without_order_notes(ray_t* tbl);
 
 /* ===== Table-resident key index (RAY_IDX_UKEY) =====
  * Attached to a RAY_TABLE, not to a vector, so the generic attach path does
- * not apply: a table's aux is zero-init, there is nothing to snapshot and
- * restore.  Retain/release ride the type-agnostic RAY_ATTR_HAS_INDEX arms in
- * heap.c, so the index dies with the table. */
+ * not apply.  It rides the table's sidecar like a vector's index: the
+ * sidecar arms in heap.c release it with the table, and a table copy starts
+ * without one (ray_alloc_copy). */
 
 /* Build a standalone RAY_IDX_UKEY sized for `entries` rows (caller attaches
  * or releases).  The slot vector is allocated zeroed. */
@@ -714,15 +714,13 @@ void ray_table_ukey_drop(ray_t* tbl);
 /* ===== Introspection ===== */
 
 static inline bool ray_index_has(const ray_t* v) {
-    return v && !RAY_IS_ERR((ray_t*)v) &&
-           (v->attrs & RAY_ATTR_HAS_INDEX) &&
-           v->index != NULL;
+    return v && !RAY_IS_ERR((ray_t*)v) && ray_vec_index(v) != NULL;
 }
 
 /* Returns RAY_IDX_NONE if no index is attached. */
 static inline ray_idx_kind_t ray_index_kind(const ray_t* v) {
     if (!ray_index_has(v)) return RAY_IDX_NONE;
-    return (ray_idx_kind_t)ray_index_payload(v->index)->kind;
+    return (ray_idx_kind_t)ray_index_payload(ray_vec_index(v))->kind;
 }
 
 /* --- Semantic attribute markers (see mem/heap.h: RAY_ATTR_SORTED) --- */
@@ -751,7 +749,7 @@ typedef enum { RAY_ZONE_UNKNOWN = 0, RAY_ZONE_ALL = 1, RAY_ZONE_NONE = 2 } ray_z
 ray_zone_class_t ray_index_zone_class(ray_t* col, uint16_t cmp_op,
                                       int64_t key_i, double key_f);
 /* Its directory twin for a generation-2 column recording ZONE (see
- * ray_enc_zone_excludes): UNKNOWN unless encv is a single-file RAY_ENCCOL
+ * ray_enc_zone_excludes): UNKNOWN unless encv is a single-file Stored vector
  * without nulls. */
 ray_zone_class_t ray_enc_zone_class(ray_t* encv, uint16_t cmp_op, int64_t key_i, double key_f);
 
@@ -985,9 +983,10 @@ int64_t ray_index_hash_count(ray_t* col, int64_t key);
  * keys), read from the payload: a few loads, no call (a join asks before
  * deciding whether to pay for anything).  False when `col` has none. */
 static inline bool ray_index_hash_stats(const ray_t* col, int64_t* rows, int64_t* groups) {
-    if (!(col->attrs & RAY_ATTR_HAS_INDEX) || !col->index || RAY_IS_ERR(col->index) ||
-        RAY_IS_PARTED(col->type) || col->type == RAY_MAPCOMMON) return false;
-    const ray_index_t* ix = ray_index_payload(col->index);
+    if (RAY_IS_PARTED(col->type) || col->type == RAY_MAPCOMMON) return false;
+    ray_t* idx = ray_vec_index(col);
+    if (!idx || RAY_IS_ERR(idx)) return false;
+    const ray_index_t* ix = ray_index_payload(idx);
     if (ix->kind != RAY_IDX_HASH || ix->built_for_len != col->len || ix->u.hash.n_groups <= 0) return false;
     ray_t* d = ray_index_hash_delta(ix);
     *rows = ix->u.hash.n_keys + (d ? ((const int64_t*)ray_data(d))[0] : 0);

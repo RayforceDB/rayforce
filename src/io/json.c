@@ -832,7 +832,7 @@ static bool jp_dedup(jp_t* jp, ray_t** keysp, ray_t** valsp, size_t* prep) {
      * are released.  Position i keeps value tmp[i] >= i, and a move only
      * writes below i, so no value is read after it was overwritten. */
     if (ray_atomic_load(&keys->rc) == 1 && ray_atomic_load(&vals->rc) == 1 &&
-        !(keys->attrs & RAY_ATTR_SLICE) && !(vals->attrs & RAY_ATTR_SLICE) &&
+        keys->enc == RAY_VENC_PLAIN && vals->enc == RAY_VENC_PLAIN &&
         keys->type == RAY_STR && vals->type == RAY_LIST) {
         ray_t** items = (ray_t**)ray_data(vals);
         ray_str_t* cells = (ray_str_t*)ray_data(keys);
@@ -1664,7 +1664,6 @@ static const char* jw_type_name(int8_t t) {
         return b;
     }
     if (t == RAY_MAPCOMMON) return "partition key";
-    if (t == RAY_ENCCOL) return "compressed";
     return ray_type_name(t);
 }
 

@@ -1,0 +1,90 @@
+;; gather_producers.rfl — which results come out as Gathers (vec/gather.h)
+;; and the policy that decides it.
+;;
+;; A filtered table (select ... where), each side of a join and a
+;; positional `at` hand out the rows of a column they did not compute as a
+;; Gather over it — one positions vector shared by every column — when it
+;; is worth it: at least 4096 rows, a row of 2 bytes or more (a 1-byte one
+;; copies cheaper), at least an eighth of the source's rows (a Gather keeps its
+;; whole source alive), and a source that outlives the producer (shared or
+;; mapped).  Everything else comes out as before.  The rows are always the
+;; plain ones.
+(.sys.exec "rm -rf /tmp/rfl_gather_*")
+(set P (fn [v] (.sys.encode v 'plain)))
+(set I (fn [n] (P (til n))))
+(set eqv (fn [a b] (and (== (count a) (count b)) (all (== (nil? a) (nil? b))) (all (or (nil? a) (== a b))))))
+(set eqt (fn [a b] (and (all (== (key a) (key b))) (all (map (fn [c] (eqv (at a c) (at b c))) (key a))))))
+(set encs (fn [t] (map (fn [c] (.sys.enc (at t c))) (key t))))
+(set N 20000)
+(set T (table [id f i s d k b] (list (I N) (P (* 0.5 (as 'F64 (% (* (I N) 7919) 1000)))) (P (as 'I32 (% (I N) 977))) (P (take ['aa 'bb 'cc 'dd 'ee] N)) (.sys.encode (P (as 'I16 (% (I N) 7))) 'dict) (P (% (I N) 53)) (P (== 0 (% (I N) 3))))))
+;; the plain rows of T at positions p, column by column
+(set ref (fn [p] (table (key T) (map (fn [c] (P (at (P (at T c)) p))) (key T)))))
+
+;; select ... where: wide columns Gathers over one positions vector, a
+;; narrow Dict and a BOOL (Bits) copied
+(set R (select {from: T where: (> k 5)}))
+(encs R) -- ['gather 'gather 'gather 'gather 'dict 'gather 'bits]
+(eqt R (ref (where (> (at T 'k) 5)))) -- true
+;; one positions vector for every Gather (4-byte lanes): the result holds
+;; the positions, the Dict codes and the bits on top of the shared columns
+(< (- (.mem.objsize R) (.mem.objsize (table [id f i s k] (list (at T 'id) (at T 'f) (at T 'i) (at T 's) (at T 'k))))) (* 4 N)) -- true
+;; a run of rows is a window of each column
+(.sys.enc (at (select {from: T where: (< id 15000)}) 'f)) -- 'view
+;; a short result, or one keeping under an eighth of the rows, is copied
+(encs (select {from: T where: (< k 2)})) -- ['plain 'plain 'plain 'plain 'dict 'plain 'bits]
+(eqt (select {from: T where: (< k 2)}) (ref (where (< (at T 'k) 2)))) -- true
+(.sys.enc (at (select {from: T where: (== 0 (% id 9))}) 'f)) -- 'plain
+;; a projection computed for the select is copied, not kept whole ...
+(set R2 (select {x: (* f 2) f: f from: T where: (> k 15)}))
+(encs R2) -- ['plain 'gather]
+(eqv (at R2 'x) (* 2 (at (select {from: T where: (> k 15)}) 'f))) -- true
+;; ... unless the selection keeps all but an eighth of its rows: then the
+;; copy would be the projection again, alive beside it while it is made
+(set R2 (select {x: (* f 2) f: f from: T where: (> k 5)}))
+(encs R2) -- ['gather 'gather]
+(eqv (at R2 'x) (* 2 (at R 'f))) -- true
+;; a filter of a filtered table: the positions composed, one level deep
+(set R3 (select {from: R where: (> i 100)}))
+(.sys.enc (at R3 'f)) -- 'gather
+(eqt R3 (ref (where (and (> (at T 'k) 5) (> (at T 'i) 100))))) -- true
+;; aggregates, groups, sorts and comparisons over the Gathers
+(eqt (select {s: (sum f) m: (max i) c: (count id) from: R}) (select {s: (sum f) m: (max i) c: (count id) from: (ref (where (> (at T 'k) 5)))})) -- true
+(eqt (select {s: (sum f) c: (count id) by: s from: R}) (select {s: (sum f) c: (count id) by: s from: (ref (where (> (at T 'k) 5)))})) -- true
+(eqt (xasc R 'f) (xasc (ref (where (> (at T 'k) 5))) 'f)) -- true
+(eqv (> (at R 'f) 250.0) (> (at (ref (where (> (at T 'k) 5))) 'f) 250.0)) -- true
+
+;; joins: each side's columns over that side's positions (a row with no
+;; match a null position)
+(set Q (table [k v] (list (P (% (I 40) 40)) (P (* 1.5 (as 'F64 (I 40)))))))
+(set J (inner-join ['k] T Q))
+(.sys.enc (at J 'f)) -- 'gather
+(set LJ (left-join ['k] T Q))
+;; every left row in order: the left column itself
+(.sys.enc (at LJ 'id)) -- 'plain
+(count (where (nil? (at LJ 'v)))) -- (count (where (>= (at T 'k) 40)))
+(set Rt (table [k id w r] (list (P (% (* 2 (I 12000)) 53)) (P (* 2 (I 12000))) (P (* 2.0 (as 'F64 (I 12000)))) (I 12000))))
+(set A (asof-join ['k 'id] T Rt))
+(.sys.enc (at A 'f)) -- (.sys.enc (at T 'f))
+(.sys.enc (at A 'w)) -- 'gather
+(eqv (at A 'w) (at (at Rt 'w) (at A 'r))) -- true
+
+;; at with a vector of positions: a Gather over a vector the caller keeps
+(set F (at T 'f))
+(.sys.enc (at F (iasc F))) -- 'gather
+(eqv (at F (iasc F)) (first (list (asc F)))) -- true
+(.sys.enc (at (P (* 0.5 (as 'F64 (I N)))) (iasc F))) -- 'plain
+(.sys.enc (at F (take (iasc F) 100))) -- 'plain
+
+;; a mapped column: the Gather reads its pages, the mapping kept
+(.db.splayed.set "/tmp/rfl_gather_m/t/" T {compress: false encode: false})
+(set M (.db.splayed.get "/tmp/rfl_gather_m/t/"))
+(set RM (select {from: M where: (> k 5)}))
+(.sys.enc (at RM 'f)) -- 'gather
+(eqt RM R) -- true
+;; saving a Gather writes its rows, in the encoding the writer picks
+(.db.splayed.set "/tmp/rfl_gather_s/t/" R {compress: false})
+(set RS (.db.splayed.get "/tmp/rfl_gather_s/t/"))
+(eqt RS R) -- true
+(.sys.exec "cd /tmp/rfl_gather_s/t && for c in id f i k; do [ \"$(xxd -s 50 -l 1 -p $c)\" != 5c ] || exit 1; done") -- 0
+(eqt (de (ser R)) R) -- true
+(.sys.exec "rm -rf /tmp/rfl_gather_*")

@@ -76,7 +76,7 @@ static void collect(fn_set_t* s, const char* prefix, ray_t* v, int depth) {
     ray_t* vals = ray_dict_vals(v);
     if (!keys || !vals || keys->type != RAY_SYM || vals->type != RAY_LIST) return;
     for (int64_t i = 0; i < ray_len(keys); i++) {
-        ray_t* k = ray_sym_str(ray_read_sym(ray_data(keys), i, RAY_SYM, keys->attrs));
+        ray_t* k = ray_sym_str(ray_read_sym(ray_data(keys), i, RAY_SYM, ray_sym_w(keys)));
         if (!k) continue;
         char sub[96];
         snprintf(sub, sizeof sub, "%s.%.*s", prefix, (int)ray_str_len(k), ray_str_ptr(k));

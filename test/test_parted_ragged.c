@@ -301,12 +301,12 @@ static test_result_t test_missing_segment_nulls(void) {
     ray_t* b = ray_table_col(src, ray_sym_intern("b", 1));
     TEST_ASSERT_TRUE(b && RAY_IS_PARTED(b->type) && b->len == 3);
     ray_t* seg2 = ((ray_t**)ray_data(b))[2];
-    TEST_ASSERT_TRUE(seg2 && !RAY_IS_ERR(seg2) && seg2->type != RAY_ENCCOL);
+    TEST_ASSERT_TRUE(seg2 && !RAY_IS_ERR(seg2) && !ray_is_stored(seg2));
     ray_t* w[2];
     for (int k = 0; k < 2; k++) {                       /* 0: the missing segment; 1: its nulls */
         w[k] = ray_alloc(3 * sizeof(ray_t*));
         TEST_ASSERT_NOT_NULL(w[k]);
-        w[k]->type = b->type; w[k]->len = 3; w[k]->attrs = 0; memset(w[k]->aux, 0, 16);
+        w[k]->type = b->type; w[k]->len = 3; w[k]->attrs = 0; ray_hdr_clear_ext(w[k]);
         ray_t** ws = (ray_t**)ray_data(w[k]);
         for (int i = 0; i < 3; i++) {
             ws[i] = i == 2 ? NULL : ((ray_t**)ray_data(b))[i];
@@ -387,7 +387,7 @@ static bool fill_cell_ok(ray_t* seg, int64_t i) {
         case RAY_I32: case RAY_DATE: case RAY_TIME: return ((const int32_t*)d)[i] == NULL_I32;
         case RAY_I16:  return ((const int16_t*)d)[i] == NULL_I16;
         case RAY_BOOL: case RAY_U8: return ((const uint8_t*)d)[i] == 0;
-        case RAY_SYM:  return ray_read_sym(d, i, RAY_SYM, seg->attrs) == 0;
+        case RAY_SYM:  return ray_read_sym(d, i, RAY_SYM, ray_sym_w(seg)) == 0;
         case RAY_STR: case RAY_GUID: {
             static const uint8_t zero[16] = {0};
             return memcmp((const uint8_t*)d + i * 16, zero, 16) == 0;
@@ -402,7 +402,7 @@ static bool fill_cell_ok(ray_t* seg, int64_t i) {
  * nullable vector types, the table's row count, ray_vec_is_null on every
  * nullable cell.  Generation 0 and generation 2 (where the type saves).
  * Every type generation 2 stores reads as a lazy all-null segment (a
- * RAY_ENCCOL) whose materialization is that fill; LIST stays a heap fill. */
+ * Stored vector) whose materialization is that fill; LIST stays a heap fill. */
 static test_result_t test_fill_every_type(void) {
     static const int8_t types[] = {
         RAY_BOOL, RAY_U8, RAY_I16, RAY_I32, RAY_I64, RAY_F32, RAY_F64, RAY_DATE, RAY_TIME,
@@ -439,7 +439,7 @@ static test_result_t test_fill_every_type(void) {
             TEST_ASSERT_EQ_I(ray_table_col_nrows(slot ? slot : w), 8);
             ray_t* seg = slot ? ray_enccol_seg(slot, 1) : ((ray_t**)ray_data(w))[1];
             bool lazy = ty != RAY_LIST;
-            TEST_ASSERT_FMT(seg && seg->type == (lazy ? RAY_ENCCOL : ty) && ray_table_col_nrows(seg) == 5,
+            TEST_ASSERT_FMT(seg && seg->type == ty && ray_is_stored(seg) == lazy && ray_table_col_nrows(seg) == 5,
                             "gen %d type %d: filled segment", gen, (int)ty);
             bool nullable = ty != RAY_BOOL && ty != RAY_U8 && ty != RAY_LIST;
             /* null presence answers without a decode (directory null counts) */
@@ -486,7 +486,7 @@ static test_result_t test_null_image_shapes(void) {
             ray_t* fill = ty == RAY_SYM ? ray_sym_vec_new(RAY_SYM_W8, fn) : ray_vec_new(ty, fn);
             TEST_ASSERT_TRUE(fill && !RAY_IS_ERR(fill));
             fill->len = fn;
-            size_t esz = ray_sym_elem_size(ty, fill->attrs);
+            size_t esz = ray_sym_elem_size(ty, ray_sym_w(fill));
             memset(ray_data(fill), 0, (size_t)fn * esz);
             if (ty == RAY_I64) for (int64_t i = 0; i < fn; i++) ((int64_t*)ray_data(fill))[i] = NULL_I64;
             if (ty == RAY_F64) for (int64_t i = 0; i < fn; i++) ((double*)ray_data(fill))[i] = NULL_F64;
@@ -494,7 +494,7 @@ static test_result_t test_null_image_shapes(void) {
             ray_mem_stats_t m0, m1;
             ray_mem_stats(&m0);
             void* img = NULL; size_t size = 0;
-            TEST_ASSERT_EQ_I(ray_encw_null_image(ty, fill->attrs, n, 0, ray_data(fill), &img, &size), RAY_OK);
+            TEST_ASSERT_EQ_I(ray_encw_null_image(ty, fill->attrs, ray_sym_w(fill), n, 0, ray_data(fill), &img, &size), RAY_OK);
             ray_release(fill);
             ray_t* v = ray_enccol_open(img, size, "null image", NULL, false);
             TEST_ASSERT_FMT(v && !RAY_IS_ERR(v), "type %d len %lld: opens", (int)ty, (long long)n);
@@ -507,7 +507,7 @@ static test_result_t test_null_image_shapes(void) {
                             "type %d len %lld: materializes", (int)ty, (long long)n);
             for (int64_t i = 0; i < n; i++) {
                 bool ok = ty == RAY_BOOL ? ((uint8_t*)ray_data(pv))[i] == 0
-                        : ty == RAY_SYM  ? ray_read_sym(ray_data(pv), i, RAY_SYM, pv->attrs) == 0
+                        : ty == RAY_SYM  ? ray_read_sym(ray_data(pv), i, RAY_SYM, ray_sym_w(pv)) == 0
                         : ty == RAY_STR  ? ((ray_str_t*)ray_data(pv))[i].len == 0
                         : ray_vec_is_null(pv, i);
                 if (!ok) TEST_ASSERT_FMT(ok, "type %d len %lld: row %lld null", (int)ty, (long long)n, (long long)i);
@@ -604,7 +604,7 @@ static test_result_t test_lazy_inherits_gen0(void) {
     for (size_t i = 0; i < sizeof cols / sizeof cols[0]; i++) {
         int64_t id = ray_sym_intern(cols[i], strlen(cols[i]));
         ray_t* seg = ray_enccol_seg(ray_table_get_col_enc(src, id), 2);
-        TEST_ASSERT_TRUE(seg && seg->type == RAY_ENCCOL);
+        TEST_ASSERT_TRUE(seg && ray_is_stored(seg));
         TEST_ASSERT_EQ_I(ray_col_resolve_gen(RAY_COMPRESS_ABSENT, seg, NULL, cols[i], strlen(cols[i])), 0);
         TEST_ASSERT_TRUE(ray_col_resolve_needs_dest(RAY_COMPRESS_ABSENT, seg));
         TEST_ASSERT_EQ_I(ray_col_resolve_gen(RAY_COMPRESS_ON, seg, NULL, cols[i], strlen(cols[i])), 2);
@@ -676,7 +676,7 @@ static test_result_t test_lazy_open(void) {
         ray_t* slot = ray_table_get_col_enc(t, ray_sym_intern(missing[i], strlen(missing[i])));
         TEST_ASSERT_NOT_NULL(slot);
         ray_t* seg = ray_enccol_seg(slot, 1);
-        TEST_ASSERT_TRUE(seg && seg->type == RAY_ENCCOL && seg->len == N);
+        TEST_ASSERT_TRUE(seg && ray_is_stored(seg) && seg->len == N);
         TEST_ASSERT_FMT(ray_enccol_own_bytes(seg) < (8u << 20), "%s image %zu bytes",
                         missing[i], ray_enccol_own_bytes(seg));
     }
@@ -752,7 +752,7 @@ static test_result_t test_lazy_save(void) {
         ray_t* slot = ray_table_get_col_enc(tr, ray_sym_intern("b", 1));
         TEST_ASSERT_NOT_NULL(slot);
         ray_t* seg = ray_enccol_seg(slot, 2);
-        TEST_ASSERT_TRUE(seg && seg->type == RAY_ENCCOL);
+        TEST_ASSERT_TRUE(seg && ray_is_stored(seg));
         for (int out_gen = 0; out_gen < 2; out_gen++) {
             char path[200];
             snprintf(path, sizeof path, "%s/seg_b_%d", rr, out_gen);
@@ -760,7 +760,7 @@ static test_result_t test_lazy_save(void) {
             TEST_ASSERT_EQ_I(ray_col_file_gen(path), out_gen ? 2 : 0);
             ray_t* v = ray_col_load(path);
             TEST_ASSERT_TRUE(v && !RAY_IS_ERR(v));
-            ray_t* pv = v->type == RAY_ENCCOL ? ray_enccol_materialize(v) : v;
+            ray_t* pv = ray_is_stored(v) ? ray_enccol_materialize(v) : v;
             TEST_ASSERT_TRUE(pv && !RAY_IS_ERR(pv) && pv->type == RAY_I64 && pv->len == 4);
             for (int64_t r = 0; r < 4; r++) TEST_ASSERT_EQ_I(((int64_t*)ray_data(pv))[r], NULL_I64);
             ray_release(v);
@@ -890,7 +890,7 @@ static test_result_t test_splay_set_missing_segment(void) {
     TEST_ASSERT_TRUE(b && RAY_IS_PARTED(b->type) && b->len == 3);
     ray_t* w = ray_alloc(3 * sizeof(ray_t*));
     TEST_ASSERT_NOT_NULL(w);
-    w->type = b->type; w->len = 3; w->attrs = 0; memset(w->aux, 0, 16);
+    w->type = b->type; w->len = 3; w->attrs = 0; ray_hdr_clear_ext(w);
     for (int i = 0; i < 3; i++) {
         ray_t* s = i == 1 ? NULL : ((ray_t**)ray_data(b))[i];
         if (s) ray_retain(s);
@@ -947,7 +947,7 @@ static test_result_t test_splay_set_mixed_domains(void) {
     TEST_ASSERT_TRUE(ray_sym_vec_domain(s0) != ray_sym_vec_domain(s1));
     ray_t* w = ray_alloc(2 * sizeof(ray_t*));
     TEST_ASSERT_NOT_NULL(w);
-    w->type = sa->type; w->len = 2; w->attrs = 0; memset(w->aux, 0, 16);
+    w->type = sa->type; w->len = 2; w->attrs = 0; ray_hdr_clear_ext(w);
     ray_retain(s0); ray_retain(s1);
     ((ray_t**)ray_data(w))[0] = s0;
     ((ray_t**)ray_data(w))[1] = s1;
@@ -1030,10 +1030,10 @@ static test_result_t test_splay_set_segment_type(void) {
     TEST_ASSERT_EQ_I(ray_col_save_gen(f, fp, 2), RAY_OK);
     ray_release(f);
     ray_t* enc = ray_col_mmap(fp);
-    TEST_ASSERT_TRUE(enc && !RAY_IS_ERR(enc) && enc->type == RAY_ENCCOL);
+    TEST_ASSERT_TRUE(enc && !RAY_IS_ERR(enc) && ray_is_stored(enc));
     ray_t* w = ray_alloc(3 * sizeof(ray_t*));
     TEST_ASSERT_NOT_NULL(w);
-    w->type = b->type; w->len = 3; w->attrs = 0; memset(w->aux, 0, 16);
+    w->type = b->type; w->len = 3; w->attrs = 0; ray_hdr_clear_ext(w);
     for (int i = 0; i < 3; i++) {
         ray_t* s = i == 1 ? enc : ((ray_t**)ray_data(b))[i];
         ray_retain(s);

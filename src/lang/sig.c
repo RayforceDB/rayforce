@@ -61,6 +61,7 @@ static const ray_sig_entry_t sigs[] = {
      "Modulo (remainder)"},
     {"div", "(div <left: num> <right: num>)",
      "Floor division, promoted type"},
+    /* docs: ; `I64` vectors and atoms run as one vector op, a zero divisor or a null giving a null */
     {"pow", "(pow <base: num> <exponent: num>)",
      "Power (x^y, returns f64; lowers in query expressions)"},
     {">", "(> <left: any> <right: a comparable value of the same kind>)",
@@ -221,10 +222,13 @@ static const ray_sig_entry_t sigs[] = {
      "Sort descending"},
     {"iasc", "(iasc <x: vector>)",
      "Indices that would sort ascending (grade up)"},
+    /* docs: ; Packed positions */
     {"idesc", "(idesc <x: vector>)",
      "Indices that would sort descending (grade down)"},
+    /* docs: ; Packed positions */
     {"rank", "(rank <x: vector>)",
      "Rank of each element (0-based)"},
+    /* docs: ; Packed positions */
     {"distinct", "(distinct <x: vector or list>)",
      "Remove duplicates, keeping each value at its first occurrence"},
     /* docs: , in the order the values first appear, for every type, list cells included; a null is kept once; `-0.0` equals `0.0` in float vector cells, as between atoms */
@@ -232,6 +236,7 @@ static const ray_sig_entry_t sigs[] = {
      "Check if all elements are unique (no duplicates)"},
     {"group", "(group <x: vector or list>)",
      "Group indices by value (returns dict)"},
+    /* docs: ; each group's rows as Packed positions where the grouping lays them out */
     {"reverse", "(reverse <x: vector or list>)",
      "Reverse element order; a table reverses its rows (columns and types kept), a dictionary its entries (keys and values together)"},
     {"raze", "(raze <x: list of vectors>)",
@@ -239,14 +244,18 @@ static const ray_sig_entry_t sigs[] = {
     /* docs: ; a list of string atoms that repeats shared strings beyond 1 GiB of extra data ([values that repeat their parts](../data-types/collections.md#values-that-repeat-their-parts)) fails with `limit` */
     {"where", "(where <mask: B8 vector>)",
      "Indices where boolean vector is true"},
+    /* docs:  (one run of true rows: a Range, held as start and step; otherwise Packed positions) */
     {"til", "(til <n: i64 atom>)",
      "Generate range [0..n)"},
+    /* docs: , held as start and step (Range encoding) */
     {"guid", "(guid <n: int>)",
      "Generate a vector of N v4 GUIDs, seeded from the OS (`(guid 0)` → `[]`)"},
     {"bin", "(bin <sorted: I64 vector> <value: i64 atom or I64 vector>)",
      "Binary search — left boundary (sorted input)"},
+    /* docs: ; a vector of values gives Packed positions */
     {"binr", "(binr <sorted: I64 vector> <value: i64 atom or I64 vector>)",
      "Binary search — right boundary (sorted input)"},
+    /* docs: ; a vector of values gives Packed positions */
     {"top", "(top <x: vector> <n: int>)",
      "Largest N elements (descending)"},
     {"bot", "(bot <x: vector> <n: int>)",
@@ -266,6 +275,7 @@ static const ray_sig_entry_t sigs[] = {
      "Check which elements fall within an inclusive `[lo hi]` range: `(and (>= x lo) (<= x hi))`, for every pair of types the comparisons accept, nulls ranked as they rank them"},
     {"find", "(find <x: vector or list> <value>)",
      "Find index of first occurrence"},
+    /* docs:  (a vector of values: Packed positions, a miss null) */
     {"in", "(in <value: atom or vector> <set: vector or list>)",
      "Membership test; a string in a list is one whole value"},
     {"not-in", "(not-in <value: atom or vector> <set: vector or list>)",
@@ -288,6 +298,7 @@ static const ray_sig_entry_t sigs[] = {
      "Round down to nearest multiple (bucketing)"},
     {"rand", "(rand <count: i64 or i32 atom> <max: i64 or i32 atom, above 0>)",
      "N random integers, uniform from 0 up to, not including, `max` (any positive I64); **deterministic**: the same sequence in every process, on every platform"},
+    /* docs: ; the result is a Packed `I64` vector at the narrowest lanes (1, 2 or 4 bytes) that hold `0..max-1` */
     {"at", "(at <collection: vector, list, str, dict or table> <index: int, an integer vector, or a dict key>)",
      "Index a collection; vector keys batch dictionary lookups. A typed vector indexed by an integer vector keeps its type: a null or out-of-range index gives the type's null (`false`/`0x00` for BOOL/U8)"},
     /* docs: . A string takes the same keys: an integer atom gives a one-character string, a collection of them a string, `(at "boom" [1 3])` is `"om"`, and an empty key of any type the empty string; any other key, a boolean or a date included, is the same `type` error as for a vector (`at: index must be an integer, got sym`), and an out-of-range, negative or null position on a string is a `domain` error */
@@ -351,6 +362,7 @@ static const ray_sig_entry_t sigs[] = {
      "Join string/symbol atoms, vectors, or lists with a delimiter"},
     {"strlen", "(strlen <x: str or sym>)",
      "Length of each string. `\"\"` is the STR/SYM null: `strlen` maps it to a null length, `sum` and `avg` skip it, and the `avg` of an all-empty group is null"},
+    /* docs: . A `STR` vector's lengths come out Packed, bounded by its pool */
     {"sym-name", "(sym-name <ids: i64 atom or I64 vector>)",
      "Resolve integer sym IDs to symbols (passthrough for sym atoms)"},
     {"trunc", "(trunc <unit: sym, one of year quarter month week day hour minute second> <x: date, time or timestamp>)",
@@ -624,7 +636,7 @@ static const ray_sig_entry_t own_sigs[] = {
      "Load splayed table from a directory"},
     {".db.splayed.set", "(.db.splayed.set <dir: str> <table: table> [<options>...])",
      "Save table as splayed columns to a directory"},
-    /* docs: ; optional `{compress: bool, symfile: 'shared/'column, index: bool, durable: bool}`; `{durable: false}` skips the fsyncs; a parted table is written a segment at a time */
+    /* docs: , each column file in the encoding its rows admit; optional `{compress: bool, symfile: 'auto/'shared/'column, index: bool, durable: bool, encode: bool}`; `{durable: false}` skips the fsyncs; a parted table is written a segment at a time */
     {".db.splayed.append", "(.db.splayed.append <dir: str> <table: table> [<sym: str>] [<options>])",
      "Append a table's rows to a splayed table on disk without loading it"},
     /* docs: ; the table has the target's column names and types; optional symbol-file path and `{index: bool, durable: bool}`; no table there: written as by `.db.splayed.set` */
@@ -796,6 +808,18 @@ static const ray_sig_entry_t own_sigs[] = {
      "Build metadata dict with `version` + `build-date`"},
     {".sys.info", "(.sys.info)",
      "Host and process info (cores, page size, total memory, workers, pid, hostname)"},
+    {".sys.decodes", "(.sys.decodes)",
+     "Decodes made so far per decoding encoding"},
+    /* docs:  (`stored`, `bits`, `range`, `const`, `packed`, `dict`, `gather`, `delta`, `runs`): reads that did not take the encoding in place */
+    {".sys.gather", "(.sys.gather <x: vector> <positions: I16, I32 or I64 vector>)",
+     "The rows of a vector at a vector of positions, as a Gather over it"},
+    /* docs:  (the vector and the positions shared, whatever the producers' policy would choose) */
+    {".sys.encode", "(.sys.encode <x: vector> <enc: sym>)",
+     "A copy of a vector in the encoding named"},
+    /* docs: : `'bits` (a `B8` vector), `'range` (an integer sequence), `'const` (one value), `'packed` (narrow integer lanes), `'dict` (codes into a dictionary of the distinct values), `'dictb` (1, 2 or 4-bit codes for at most 16 values), `'delta` (a base per 128-row block and narrow lanes), `'runs` (one value per run of equal rows) or `'plain` */
+    {".sys.enc", "(.sys.enc <x: any>)",
+     "A value's physical encoding as a symbol"},
+    /* docs:  (`'plain`, `'codes8`, `'codes16`, `'codes32`, `'view`, `'stored`, `'bits`, `'range`, `'const`, `'packed`, `'dict`, `'gather`, `'delta`, `'runs`) */
     {".sys.mem", "(.sys.mem)",
      "Memory allocator statistics (alloc / peak / slab hits)"},
     {".sys.env", "(.sys.env [<name: str>])",

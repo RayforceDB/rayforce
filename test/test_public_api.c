@@ -153,13 +153,15 @@ static test_result_t test_public_obj_type_vec_f64(void) {
 }
 
 static test_result_t test_public_obj_type_vec_sym(void) {
-    /* ray_sym_vec_new stores the width in the low 2 bits of attrs;
-     * ray_obj_attrs should expose them verbatim. */
+    /* ray_sym_vec_new stores the width in the header enc (Codes), not
+     * in attrs: ray_obj_attrs shows none of it, ray_sym_w reads it. */
     ray_t* v = ray_sym_vec_new(RAY_SYM_W32, 4);
     TEST_ASSERT_NOT_NULL(v);
     TEST_ASSERT_FALSE(RAY_IS_ERR(v));
     TEST_ASSERT_EQ_I(ray_obj_type(v), RAY_SYM);
-    TEST_ASSERT_EQ_I(ray_obj_attrs(v) & 0x3, RAY_SYM_W32);
+    TEST_ASSERT_EQ_I(ray_obj_attrs(v), 0);
+    TEST_ASSERT_EQ_I(ray_sym_w(v), RAY_SYM_W32);
+    TEST_ASSERT_EQ_I(v->enc, RAY_VENC_CODES32);
     ray_release(v);
     PASS();
 }

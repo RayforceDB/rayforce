@@ -139,7 +139,7 @@ static ray_t* blk(rd_t* rd, size_t data_bytes, int8_t type) {
     if (!v) return fail_budget(rd);
     v->type = type;
     v->attrs = 0;
-    memset(v->aux, 0, 16);
+    ray_hdr_clear_ext(v);
     v->i64 = 0;
     return v;
 }
@@ -263,13 +263,13 @@ static ray_t* guid_atom(rd_t* rd, const uint8_t g[16], bool null) {
     bytes->type = RAY_U8;
     bytes->len = 16;
     bytes->attrs = 0;
-    memset(bytes->aux, 0, 16);
+    ray_hdr_clear_ext(bytes); bytes->enc = RAY_VENC_PLAIN;
     memcpy(ray_data(bytes), g, 16);
     ray_t* v = new_atom(rd, -RAY_GUID);
     if (!v) return NULL;
     ray_retain(bytes);
     v->obj = bytes;
-    if (null) v->aux[0] |= 1;
+    if (null) v->b16[0] |= 1;
     return v;
 }
 
@@ -301,7 +301,7 @@ static void set_lit(ray_t* v, const ray_scalar_lit_t* l) {
         case -RAY_I32: case -RAY_DATE: case -RAY_TIME: v->i32 = NULL_I32; break;
         default: v->i64 = NULL_I64; break;
         }
-        v->aux[0] |= 1;
+        v->b16[0] |= 1;
         return;
     }
     switch (l->type) {

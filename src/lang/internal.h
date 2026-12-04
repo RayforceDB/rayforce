@@ -34,9 +34,11 @@
 #include "core/types.h"
 #include "mem/heap.h"
 #include "table/sym.h"
+#include "vec/fill.h"   /* Range / Const / Packed rows: vec/gen.h, vec/packed.h */
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
+#include <assert.h>
 
 /* ══════════════════════════════════════════
  * Atom constructors
@@ -275,7 +277,7 @@ static inline int64_t sym_id_runtime(ray_t* col, int64_t id) {
 }
 
 static inline int64_t sym_cell_runtime_id(ray_t* v, int64_t i) {
-    return sym_id_runtime(v, ray_read_sym(ray_data(v), i, v->type, v->attrs));
+    return sym_id_runtime(v, ray_read_sym(ray_data(v), i, v->type, ray_sym_w(v)));
 }
 
 /* The vec whose domain represents `col`'s SYM cell-id space: the col
@@ -310,6 +312,14 @@ static inline ray_t* collection_elem(ray_t* coll, int64_t i, int *allocated) {
         return ((ray_t**)ray_data(coll))[i];
     }
     *allocated = 1;
+    /* A Bits row is a bit test (BOOL has no nulls), never a decode. */
+    if (RAY_UNLIKELY(coll->enc & RAY_VENC_NONRESIDENT)) {
+        if (coll->enc == RAY_VENC_BITS)
+            return ray_bool((((const uint64_t*)(const void*)coll->data)[i >> 6] >> (i & 63)) & 1u);
+        /* A Range / Const row is computed from the header, a Packed row
+         * from its lane, never a decode. */
+        if (ray_is_fill(coll)) return ray_fill_atom(coll, i);
+    }
     if (ray_vec_is_null(coll, i))
         return ray_typed_null(-coll->type);
     void* d = ray_data(coll);
@@ -360,6 +370,10 @@ static inline int64_t elem_as_i64(ray_t* elem) {
 /* Store a scalar result into a typed vector at position i.
  * Returns 0 on success, -1 if the element type doesn't match. */
 static inline int store_typed_elem(ray_t* vec, int64_t i, ray_t* elem) {
+    /* a write lands in ray_data: never a Bits, Range, Const or Packed
+     * vector's (its pinned decode); writers ray_cow first (each copies to
+     * plain) */
+    assert(!(vec->enc == RAY_VENC_BITS) && !ray_is_fill(vec));
     if (RAY_ATOM_IS_NULL(elem)) {
         /* Payload carries the width-correct sentinel. */
         switch (vec->type) {
@@ -377,7 +391,7 @@ static inline int store_typed_elem(ray_t* vec, int64_t i, ray_t* elem) {
                 /* A SYM cell is 1, 2, 4 or 8 bytes by the vector's width;
                  * ray_elem_size(SYM) is the 8 of the widest, which cleared
                  * the next cells of a narrow column and wrote past its end. */
-                int esz = vec->type == RAY_SYM ? ray_sym_elem_size(vec->type, vec->attrs)
+                int esz = vec->type == RAY_SYM ? ray_sym_elem_size(vec->type, ray_sym_w(vec))
                                                : ray_elem_size(vec->type);
                 memset((char*)ray_data(vec) + i * esz, 0, esz);
                 break;
@@ -420,13 +434,13 @@ static inline int store_typed_elem(ray_t* vec, int64_t i, ray_t* elem) {
                 int64_t pos = ray_sym_domain_find(dom, ray_str_ptr(s),
                                                   ray_str_len(s));
                 if (pos < 0) return -1;
-                uint8_t w = vec->attrs & RAY_SYM_W_MASK;
+                uint8_t w = ray_sym_w(vec);
                 if (w != RAY_SYM_W64 &&
                     (uint64_t)pos > ((1ull << (8u << w)) - 1ull))
                     return -1; /* position doesn't fit the column width */
                 v = (uint64_t)pos;
             }
-            ray_write_sym(ray_data(vec), i, v, vec->type, vec->attrs);
+            ray_write_sym(ray_data(vec), i, v, vec->type, ray_sym_w(vec));
             return 0;
         }
         case RAY_GUID:      if (elem->obj) memcpy(((uint8_t*)ray_data(vec)) + i * 16, ray_data(elem->obj), 16); return 0;
@@ -702,6 +716,10 @@ ray_t* ray_time_sleep_fn     (ray_t*  x);
 ray_t* ray_env_fn(ray_t* x);
 ray_t* ray_internals_fn(ray_t** args, int64_t n);
 ray_t* ray_memstat_fn(ray_t** args, int64_t n);
+ray_t* ray_sys_enc_fn(ray_t* x);
+ray_t* ray_sys_encode_fn(ray_t* x, ray_t* e);
+ray_t* ray_sys_gather_fn(ray_t* x, ray_t* idx);
+ray_t* ray_sys_decodes_fn(ray_t** args, int64_t n);
 ray_t* ray_prof_fn(ray_t** args, int64_t n);
 ray_t* ray_qlog_fn(ray_t** args, int64_t n);
 ray_t* ray_qlog_stats_fn(ray_t** args, int64_t n);
@@ -753,7 +771,10 @@ ray_t* ray_log_purge_fn(ray_t** args, int64_t n);
 
 /* Group (formerly static in eval.c, now extern for query.c) */
 ray_t* ray_group_indices_fn(ray_t* x);
-ray_t* agg_group_indices(ray_t* source);
+/* The `group` builtin: ray_group_indices_fn with each group's rows as Packed
+ * positions where the producing loop bounds them. */
+ray_t* ray_group_fn(ray_t* x);
+ray_t* agg_group_indices(ray_t* source, bool enc);
 
 /* I/O and formatting builtins (formerly in eval.c, now in ops/builtins.c) */
 ray_t* ray_println_fn(ray_t** args, int64_t n);
@@ -787,6 +808,8 @@ ray_t* ray_write_bytes_fn(ray_t* path_obj, ray_t* content);
 ray_t* ray_dict_fn(ray_t* keys, ray_t* vals);
 ray_t* ray_nil_fn(ray_t* x);
 ray_t* ray_where_fn(ray_t* x);
+/* where's positions as a plain I64 vector (internal callers that read them). */
+ray_t* ray_where_plain(ray_t* x);
 ray_t* ray_raze_fn(ray_t* x);
 ray_t* ray_ungroup_fn(ray_t* x);
 ray_t* ray_within_fn(ray_t* vals, ray_t* range);

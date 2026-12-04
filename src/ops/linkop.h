@@ -42,7 +42,7 @@
  * link follows automatically.
  *
  * HAS_LINK is a property of the column, not a transient accelerator —
- * unlike HAS_INDEX it is preserved across in-place mutation and
+ * unlike an attached index it is preserved across in-place mutation and
  * persisted to disk via a `.link` sidecar file.
  */
 
@@ -65,7 +65,7 @@ ray_t* ray_link_detach(ray_t** vp);
 
 /* True iff `v` is a linked column or a slice of one.  Slices over a
  * linked parent inherit the link transparently — the slice's own attrs
- * carry RAY_ATTR_SLICE without HAS_LINK, but `link_target` lives on the
+ * be views (enc = RAY_VENC_VIEW) without HAS_LINK, but `link_target` lives on the
  * parent and reading it through the slice is safe via slice_parent. */
 static inline bool ray_link_has(const ray_t* v) {
     if (!v || RAY_IS_ERR((ray_t*)v)) return false;
@@ -76,7 +76,7 @@ static inline bool ray_link_has(const ray_t* v) {
      * `set.s`, where the head resolves to a builtin, reaches here. */
     if (!ray_is_vec(v)) return false;
     if (v->attrs & RAY_ATTR_HAS_LINK) return true;
-    if (v->attrs & RAY_ATTR_SLICE) {
+    if (ray_is_view(v)) {
         const ray_t* p = v->slice_parent;
         return p && (p->attrs & RAY_ATTR_HAS_LINK);
     }
@@ -87,7 +87,7 @@ static inline bool ray_link_has(const ray_t* v) {
  * Slice-aware: looks through to slice_parent->link_target. */
 static inline int64_t ray_link_target_id(const ray_t* v) {
     if (!ray_link_has(v)) return (int64_t)-1;
-    if (v->attrs & RAY_ATTR_SLICE) return v->slice_parent->link_target;
+    if (ray_is_view(v)) return v->slice_parent->link_target;
     return v->link_target;
 }
 

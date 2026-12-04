@@ -100,7 +100,7 @@ The group-by-via-`select` form (`(select {from: orders qty: (sum qty) by: cust.c
 
 ## Storage and Persistence
 
-A linked column is internally a regular `RAY_I32` or `RAY_I64` vector with the `RAY_ATTR_HAS_LINK = 0x04` attribute bit set.  The target table sym ID is stored at bytes 8–15 of the column's nullmap union.  The link is preserved across in-place mutation, and the bit is orthogonal to `RAY_ATTR_HAS_INDEX` — a column can simultaneously carry a link and a hash / sort / zone / bloom [accelerator index](https://github.com/RayforceDB/rayforce/blob/master/src/ops/idxop.h).
+A linked column is internally a regular `RAY_I32` or `RAY_I64` vector with the `RAY_ATTR_HAS_LINK = 0x04` attribute bit set.  The target table sym ID is stored in the column header's `ctx` slot (`link_target`, bytes 32–39).  The link is preserved across in-place mutation, and it is independent of the column's sidecar (`side`, bytes 40–47), which holds any attached index — a column can simultaneously carry a link and a hash / sort / zone / bloom [accelerator index](https://github.com/RayforceDB/rayforce/blob/master/src/ops/idxop.h).
 
 Slices of a linked column inherit the link transparently.  The slice's own attribute byte does not carry `HAS_LINK` — that bit lives only on the parent — but `(.col.link? slice)`, `(.col.target slice)`, and dotted-field access on the slice all read through to the parent's link.  Both the row-id values and the link target are sourced from the parent at deref time.
 
@@ -124,7 +124,7 @@ Two design forks would need to be settled before parted-target links could ship:
 
 ## Caveats and Limits
 
-- **Integer types only.**  `RAY_I32` and `RAY_I64` are the only valid carriers.  Attaching to `RAY_BOOL`, `RAY_STR`, or any float/temporal type returns a type error — those types either don't have enough range to address realistic tables or alias the bytes 8–15 nullmap slot for their own metadata (`str_pool`, `sym_dict`).
+- **Integer types only.**  `RAY_I32` and `RAY_I64` are the only valid carriers.  Attaching to `RAY_BOOL`, `RAY_STR`, or any float/temporal type returns a type error — those types either don't have enough range to address realistic tables or use the header's `ctx` slot for their own metadata (`str_pool`, `sym_domain`).
 - **Lazy resolution.**  The target sym is looked up against the global environment at deref time.  If you rebind the target table (e.g. `(set customers ...)`) the link automatically follows.  If the target sym is rebound to something that's not a table, the dotted-walk surfaces `error: name: 'orders.cust.field' undefined` — the link does not silently no-op.
 - **No bounds check at attach time.**  `(.col.link)` trusts that every row id fits in the target's row count.  Out-of-range values surface as null in the deref result, not at construction.
 - **One-hop deref only (v1).**  Single-step deref works through any number of dotted segments AS LONG AS only one of them crosses a link — `orders.cust.name` works because `cust` is the only linked segment.  Chains of multiple linked columns — `orders.cust.addr_id.street` when both `cust` and `addr_id` are linked — do not work today: `ray_link_deref` returns a plain int column without propagating `HAS_LINK`, so subsequent dotted segments error out as *undefined*.  Fused chain-deref is planned.

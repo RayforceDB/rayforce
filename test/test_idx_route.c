@@ -1332,7 +1332,7 @@ static ray_t* make_part_sym_table(void) {
     for (int64_t i = 0; i < n; i++) {
         while (i >= ends[p]) p++;
         ray_write_sym(ray_data(syms), i, (uint64_t)block_ids[p],
-                      RAY_SYM, syms->attrs);
+                      RAY_SYM, ray_sym_w(syms));
         ((int64_t*)ray_data(vals))[i] = i;
     }
     ray_t* tbl = ray_table_new(2);
@@ -2830,8 +2830,8 @@ static test_result_t test_find_sorted_i64_views(void) {
     ray_release(h);
     h = marked;
     TEST_ASSERT(h && !RAY_IS_ERR(h), "mark view");
-    TEST_ASSERT(h->attrs & RAY_ATTR_SLICE, "retain haystack view");
-    TEST_ASSERT(q->attrs & RAY_ATTR_SLICE, "retain probe view");
+    TEST_ASSERT(ray_is_view(h), "retain haystack view");
+    TEST_ASSERT(ray_is_view(q), "retain probe view");
     TEST_ASSERT_EQ_I(h->slice_offset, 13);
     TEST_ASSERT_EQ_I(q->slice_offset, 5);
     uint8_t ha = h->attrs, qa = q->attrs;
@@ -3271,7 +3271,7 @@ static test_result_t test_find_sorted_atom(void) {
         /* A marked view answers view-relative positions; an unmarked view
          * (slicing does not inherit SORTED) scans. */
         view = ray_vec_slice(h, 100, 4000);
-        SORTED_FIND_CHECK(view && !RAY_IS_ERR(view) && (view->attrs & RAY_ATTR_SLICE), "atom view");
+        SORTED_FIND_CHECK(view && !RAY_IS_ERR(view) && ray_is_view(view), "atom view");
         a = sorted_find_test_atom(type, keys[2]);
         int64_t vwant = sorted_find_test_first(payload.raw, type, 100, 4000, keys[2]);
         SORTED_FIND_CHECK(vwant != NULL_I64, "view key present");
@@ -3282,7 +3282,7 @@ static test_result_t test_find_sorted_atom(void) {
         sorted_find_test_dispose(&view);
         view = marked;
         SORTED_FIND_CHECK(view && !RAY_IS_ERR(view) && ray_attr_is_sorted(view) &&
-                          (view->attrs & RAY_ATTR_SLICE), "mark atom view");
+                          ray_is_view(view), "mark atom view");
         SORTED_FIND_CHECK(sorted_find_atom_check(view, a, vwant, 1, false), "sorted view atom find");
         sorted_find_test_dispose(&a);
         a = sorted_find_test_atom(type, first);   /* below the view's window */

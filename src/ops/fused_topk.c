@@ -107,7 +107,7 @@ static inline bool fpk_prunable_type(int8_t t) {
 
 typedef struct {
     int8_t      type;
-    uint8_t     attrs;
+    uint8_t     sym_w;
     uint8_t     esz;
     uint8_t     desc;        /* 0 = asc, 1 = desc */
     /* When the column carries nulls, fpk_cmp consults them before
@@ -128,6 +128,9 @@ typedef struct {
      * dispatch — compares read raw bytes, no atom per symbol. */
     uint8_t     raw_ok;
     ray_sym_domain_raw_t raw;
+    /* SYM keys: the ordered prefix of the domain (domain.h): two ids
+     * below it compare as integers. */
+    uint32_t    ord;
     int64_t     sym;
     const void* base;
     ray_t*      col;         /* for ray_vec_is_null when has_nulls */
@@ -468,7 +471,9 @@ static inline int fpk_cmp(const fpk_par_ctx_t* c, int64_t row_a, int64_t row_b) 
             uint32_t ia = (uint32_t)read_by_esz(ks->base, row_a, ks->esz);
             uint32_t ib = (uint32_t)read_by_esz(ks->base, row_b, ks->esz);
             if (ia == ib) continue;
-            if (ks->raw_ok && (int64_t)ia < ks->raw.count && (int64_t)ib < ks->raw.count) {
+            if (ia < ks->ord && ib < ks->ord) {
+                cmp = ia < ib ? -1 : 1;
+            } else if (ks->raw_ok && (int64_t)ia < ks->raw.count && (int64_t)ib < ks->raw.count) {
                 /* ray_str_cmp order: bytes of the common prefix, then length. */
                 size_t la, lb;
                 const char* pa = ray_sym_domain_raw_str(&ks->raw, (int64_t)ia, &la);
@@ -576,6 +581,7 @@ static inline void fpk_heapify(const fpk_par_ctx_t* c, int64_t* heap, int32_t n)
 static int fpk_rk_sym_cmp(const fpk_par_ctx_t* c, uint32_t j, uint32_t ia, uint32_t ib) {
     if (ia == ib) return 0;
     const fpk_keyspec_t* ks = &c->keys[j];
+    if (ia < ks->ord && ib < ks->ord) return ia < ib ? -1 : 1;
     if (ks->raw_ok && (int64_t)ia < ks->raw.count && (int64_t)ib < ks->raw.count) {
         /* off the mapped vocabulary, as fpk_cmp: no atom is made per compare */
         size_t la, lb;
@@ -646,7 +652,7 @@ static ray_t* fpk_rk_load(const fpk_par_ctx_t* c, fpk_rk_task_t* t, uint32_t j) 
     const fpk_keyspec_t* ks = &c->keys[j];
     int64_t x;
     switch (ks->type) {
-    case RAY_SYM:  x = ray_read_sym(v->data, i, RAY_SYM, v->attrs); break;
+    case RAY_SYM:  x = ray_read_sym(v->data, i, RAY_SYM, v->sym_w); break;
     case RAY_BOOL: case RAY_U8: x = ((const uint8_t*)v->data)[i]; break;
     case RAY_I16:  x = ((const int16_t*)v->data)[i]; break;
     case RAY_I32: case RAY_DATE: case RAY_TIME: x = ((const int32_t*)v->data)[i]; break;
@@ -655,7 +661,7 @@ static ray_t* fpk_rk_load(const fpk_par_ctx_t* c, fpk_rk_task_t* t, uint32_t j) 
     default:       x = ((const int64_t*)v->data)[i]; break;    /* I64, TIMESTAMP */
     }
     t->cv[j] = x;
-    t->cn[j] = ks->has_nulls && ray_raw_is_null(ks->type, v->attrs, v->data, i);
+    t->cn[j] = ks->has_nulls && ray_raw_is_null(ks->type, v->sym_w, v->data, i);
     t->have |= 1u << j;
     return NULL;
 }
@@ -1013,6 +1019,10 @@ ray_t* ray_fused_topk_select(ray_t* tbl,
         if (!ray_table_col_meta(tbl, sort_key_syms[i], &km)) { rk_ok = false; break; }
         if (km.type == RAY_STR || km.type == RAY_GUID) rk_ok = false;
         if (km.enc && !RAY_IS_PARTED(km.type) && !ray_enccol_decoded_peek(km.enc)) use_rk = true;
+        if (!km.enc) {                                 /* a Range / Const / Packed key: read by range too */
+            ray_t* sl = ray_table_col(tbl, sort_key_syms[i]);
+            if (sl && !RAY_IS_ERR(sl) && ray_is_vec(sl) && ray_is_fill(sl)) use_rk = true;
+        }
     }
     use_rk = use_rk && rk_ok;
     for (uint32_t i = 0; i < n_sort_keys; i++) {
@@ -1041,8 +1051,8 @@ ray_t* ray_fused_topk_select(ray_t* tbl,
         rk.srcs[i] = ksrc;
         rk.dom[i]  = ksrc->dom;
         ctx.keys[i].type      = kt;
-        ctx.keys[i].attrs     = col ? col->attrs : ksrc->attrs;
-        ctx.keys[i].esz       = ray_sym_elem_size(kt, ctx.keys[i].attrs);
+        ctx.keys[i].sym_w     = col ? ray_sym_w(col) : ksrc->sym_w;
+        ctx.keys[i].esz       = ray_sym_elem_size(kt, ctx.keys[i].sym_w);
         ctx.keys[i].desc      = sort_descs[i];
         ctx.keys[i].has_nulls = ksrc->may_null ? 1 : 0;
         ctx.keys[i].nulls_first = sort_nulls_first(sort_descs[i]);
@@ -1053,6 +1063,10 @@ ray_t* ray_fused_topk_select(ray_t* tbl,
         ctx.keys[i].base      = col ? ray_data(col) : NULL;
         ctx.keys[i].col       = col;
         ctx.keys[i].raw_ok    = 0;
+        {
+            int64_t ord = kt == RAY_SYM ? ray_sym_domain_ordered(ksrc->dom) : 0;
+            ctx.keys[i].ord = ord > (int64_t)UINT32_MAX ? UINT32_MAX : (uint32_t)ord;
+        }
         if (ctx.keys[i].dom_runtime) sym_needed = 1;
         else if (kt == RAY_SYM)
             ctx.keys[i].raw_ok = ray_sym_domain_raw_pin(ksrc->dom, &ctx.keys[i].raw) ? 1 : 0;
@@ -1076,7 +1090,7 @@ ray_t* ray_fused_topk_select(ray_t* tbl,
         ray_t* kc = ctx.keys[0].col;
         int8_t kt = ctx.keys[0].type;
         if (fpk_prunable_type(kt) && ray_index_kind(kc) == RAY_IDX_CHUNK_ZONE) {
-            ray_index_t* zx = ray_index_payload(kc->index);
+            ray_index_t* zx = ray_index_payload(ray_vec_index(kc));
             if (zx->built_for_len == kc->len && !zx->u.chunk_zone.is_f64 &&
                 zx->u.chunk_zone.mins && zx->u.chunk_zone.maxs && zx->u.chunk_zone.null_bits) {
                 ctx.zmin  = (const int64_t*)ray_data(zx->u.chunk_zone.mins);

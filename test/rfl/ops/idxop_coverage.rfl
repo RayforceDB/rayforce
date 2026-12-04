@@ -12,7 +12,7 @@
 ;;   .idx.sort v   -> v with sort   index attached
 ;;   .idx.bloom v  -> v with bloom  index attached
 ;;   .idx.drop v   -> v with index removed (no-op if none)
-;;   .idx.has? v   -> b8 (true iff HAS_INDEX is set and index != NULL)
+;;   .idx.has? v   -> b8 (true iff v's sidecar holds an index)
 ;;   .idx.info v   -> dict of kind/length/... or null when no index
 
 ;; ────────────── cleanup (no on-disk state, but spec mandates) ──────────────
@@ -200,7 +200,7 @@
 ;; LIFECYCLE -- drop / rebuild / overwrite
 ;; ════════════════════════════════════════════════════════════════════════════
 
-;; drop returns vector without HAS_INDEX (idxop.c:549-592)
+;; drop returns vector without an index
 (set lv [1 2 3 4 5])
 (set lvi (.idx.zone lv))
 (.idx.has? lvi) -- true
@@ -306,7 +306,7 @@
 (at bii 'k) -- 3
 (>= (at bii 'm_bits) 64) -- true
 
-;; .idx.has? on non-indexed atom returns false (no HAS_INDEX bit)
+;; .idx.has? on non-indexed atom returns false (no sidecar)
 (.idx.has? 42) -- false
 (.idx.has? "abc") -- false
 

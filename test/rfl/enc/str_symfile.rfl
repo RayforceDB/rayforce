@@ -1,0 +1,35 @@
+;; str_symfile.rfl — a splayed save writes its symbol files in string order
+;; (a symfile it creates holds its vocabulary sorted by bytes, the header
+;; word's high 32 bits saying how many leading positions are ordered), and
+;; by default gives a SYM column of a large vocabulary of its own a
+;; symfile of its own (symfile 'auto).  Every answer over the loaded
+;; columns is the answer over the runtime columns they were saved from:
+;; codes that follow string order sort, compare, reduce and match as
+;; integers and ranges of positions.
+(.sys.exec "rm -rf /tmp/rfl_strsym/") -- 0
+(set n 300000)
+(set big (as 'SYM (map (fn [i] (format "k%" i)) (% (* (til n) 7919) 100000))))
+(set small (as 'SYM (map (fn [i] (format "s%" i)) (% (til n) 50))))
+(set t (table [a b c] (list big small (til n))))
+(.db.splayed.set "/tmp/rfl_strsym/auto/" t)
+(.db.splayed.set "/tmp/rfl_strsym/shared/" t {symfile: 'shared})
+;; the layout: 'a (100000 symbols, 3 rows each) has its own symfile, 'b
+;; (50 symbols) the shared one; 'shared keeps both in .sym
+(.sys.exec "test -f /tmp/rfl_strsym/auto/.a.sym") -- 0
+(.sys.exec "test -f /tmp/rfl_strsym/auto/.b.sym") -- 1
+(.sys.exec "test -f /tmp/rfl_strsym/shared/.a.sym") -- 1
+;; the header word: count in the low 32 bits, the ordered prefix in the high
+(.sys.exec "[ \"$(od -An -tu4 -j4 -N8 /tmp/rfl_strsym/auto/.a.sym | tr -s ' ' | cut -d' ' -f2,3)\" = '100001 100001' ]") -- 0
+(set U (.db.splayed.get "/tmp/rfl_strsym/auto/"))
+(set S (.db.splayed.get "/tmp/rfl_strsym/shared/"))
+(set chk (fn [f] (and (== (format "%" (f big)) (format "%" (f (at U 'a)))) (== (format "%" (f big)) (format "%" (f (at S 'a)))))))
+(set ops (list (fn [x] (take (asc x) 5)) (fn [x] (take (desc x) 5)) (fn [x] (take (iasc x) 5)) min max (fn [x] (sum (< x 'k5))) (fn [x] (sum (>= x 'k99))) (fn [x] (sum (> 'k2 x))) (fn [x] (sum (like x "k99*"))) (fn [x] (sum (like x "*99*"))) (fn [x] (sum (like x "*9"))) (fn [x] (count (distinct x))) (fn [x] (take (xasc (table [k v] (list x (til (count x)))) 'k) 3)) (fn [x] (select {m: (min k) n: (max k) from: (table [k g] (list x (% (til (count x)) 7))) by: g})) (fn [x] (select {k: k from: (table [k] (list x)) asc: k take: 4})) (fn [x] (select {k: k from: (table [k] (list x)) where: (like k "k1*") desc: k take: 4}))))
+(all (map chk ops)) -- true
+(all (== (at U 'b) small)) -- true
+;; an append keeps the ordered prefix: a new symbol past it compares by its bytes
+(.db.splayed.set "/tmp/rfl_strsym/auto/" (table [a b c] (list (concat big (as 'SYM ["a0" "zz"])) (concat small (as 'SYM ["s1" "s2"])) (til (+ n 2)))))
+(set U2 (.db.splayed.get "/tmp/rfl_strsym/auto/"))
+(first (asc (at U2 'a))) -- 'a0
+(last (asc (at U2 'a))) -- 'zz
+(sum (< (at U2 'a) 'k1)) -- 4
+(.sys.exec "rm -rf /tmp/rfl_strsym/") -- 0

@@ -535,7 +535,7 @@ static ray_t* timespan_seg(const int64_t* xs, int64_t n) {
 static ray_t* parted_of(ray_t** segs, int64_t k) {
     ray_t* p = ray_alloc((size_t)k * sizeof(ray_t*));
     if (!p) return NULL;
-    p->type = RAY_PARTED_BASE + RAY_TIMESPAN; p->len = k; p->attrs = 0; memset(p->aux, 0, 16);
+    p->type = RAY_PARTED_BASE + RAY_TIMESPAN; p->len = k; p->attrs = 0; ray_hdr_clear_ext(p);
     memcpy(ray_data(p), segs, (size_t)k * sizeof(ray_t*));
     return p;
 }

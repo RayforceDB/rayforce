@@ -130,7 +130,7 @@ static test_result_t sr_cold_snapshot(sr_cold_source_t* src, int gen) {
         int base = c < 2 ? RAY_I64 : RAY_I32;
         TEST_ASSERT_FMT(slot, "gen%d missing slot %s", gen, name);
         if (gen == 2) {
-            TEST_ASSERT_EQ_I(slot->type, RAY_ENCCOL);
+            TEST_ASSERT_TRUE(ray_is_stored(slot));
             TEST_ASSERT_TRUE(ray_enccol_is_parted(slot));
             TEST_ASSERT_EQ_I(ray_enccol_of(slot)->type, base);
             TEST_ASSERT_EQ_I(ray_enccol_of(slot)->len, 40000);
@@ -144,7 +144,7 @@ static test_result_t sr_cold_snapshot(sr_cold_source_t* src, int gen) {
             ray_t* seg = src->segs[c][p] = ray_table_parted_seg(sr_cold_table, src->names[c], p);
             TEST_ASSERT_FMT(seg, "gen%d %s missing partition %d", gen, name, p);
             if (gen == 2) {
-                TEST_ASSERT_EQ_I(seg->type, RAY_ENCCOL);
+                TEST_ASSERT_TRUE(ray_is_stored(seg));
                 TEST_ASSERT_FALSE(ray_enccol_is_parted(seg));
                 TEST_ASSERT_FALSE(ray_enccol_is_synthetic(seg));
                 TEST_ASSERT_EQ_I(ray_col_gen_of(ray_enccol_of(seg)->base), 2);
@@ -316,9 +316,9 @@ static ray_t* sr_gen2(ray_t* v, const char* name) {
 
 /* A piece function that copies every piece of source 0 (4-byte or 8-byte
  * elements) into out[b - lo .. e - lo) and records the piece count and the
- * attrs / pool of the last piece. */
+ * width / pool of the last piece. */
 typedef struct { char* out; int64_t lo; uint8_t esz; int pieces; int64_t max_piece;
-                 uint8_t attrs; const char* pool; const void* first_data; } sr_walk_t;
+                 uint8_t sym_w; const char* pool; const void* first_data; } sr_walk_t;
 static void sr_piece(void* ctx, uint32_t wid, int64_t b, int64_t e, const ray_col_piece_t* p) {
     (void)wid;
     sr_walk_t* w = ctx;
@@ -326,7 +326,7 @@ static void sr_piece(void* ctx, uint32_t wid, int64_t b, int64_t e, const ray_co
     if (!w->pieces) w->first_data = p[0].data;
     w->pieces++;
     if (e - b > w->max_piece) w->max_piece = e - b;
-    w->attrs = p[0].attrs; w->pool = p[0].str_pool;
+    w->sym_w = p[0].sym_w; w->pool = p[0].str_pool;
 }
 
 static test_result_t test_walk_gen0_zero_copy(void) {
@@ -352,7 +352,7 @@ static test_result_t test_walk_gen0_zero_copy(void) {
 static test_result_t test_walk_gen2_vectors(void) {
     ray_t* v = sr_i32(20000, 5);
     ray_t* c = sr_gen2(v, "a");
-    TEST_ASSERT_TRUE(c && c->type == RAY_ENCCOL);
+    TEST_ASSERT_TRUE(c && ray_is_stored(c));
     ray_col_src_t s; TEST_ASSERT_NULL(ray_col_src_bind(c, &s));
     TEST_ASSERT_TRUE(ray_col_src_encoded(&s));
     TEST_ASSERT_NULL(ray_col_src_ready(&s));                        /* not materialized */
@@ -480,10 +480,10 @@ static void sr_sym(void* ctx, uint32_t wid, int64_t b, int64_t e, const ray_col_
     ray_t** segs = (ray_t**)ray_data(t->plain);                     /* not-a-table: a parted wrapper */
     for (int64_t r = b; r < e; r++) {
         ray_t* seg = r < 1500 ? segs[0] : segs[1];
-        int64_t want = ray_read_sym(ray_data(seg), r < 1500 ? r : r - 1500, RAY_SYM, seg->attrs);
-        if (ray_read_sym(p[0].data, r - b, RAY_SYM, p[0].attrs) != want) t->bad++;
+        int64_t want = ray_read_sym(ray_data(seg), r < 1500 ? r : r - 1500, RAY_SYM, ray_sym_w(seg));
+        if (ray_read_sym(p[0].data, r - b, RAY_SYM, p[0].sym_w) != want) t->bad++;
     }
-    t->widths[b < 1500 ? 0 : 1] = p[0].attrs & RAY_SYM_W_MASK;
+    t->widths[b < 1500 ? 0 : 1] = p[0].sym_w;
 }
 static test_result_t test_walk_sym_widths(void) {
     char dir[512], sym[512];
@@ -1209,7 +1209,7 @@ static test_result_t test_advise_spans(void) {
     TEST_ASSERT_EQ_I(ray_col_save_gen(s0v, q0, 0), RAY_OK);
     TEST_ASSERT_EQ_I(ray_col_save_gen(s1v, q1, 2), RAY_OK);
     ray_t* g0 = ray_col_mmap(q0); ray_t* g1 = ray_col_mmap(q1); ray_t* g3 = ray_col_mmap(q0);
-    TEST_ASSERT_TRUE(g0 && !RAY_IS_ERR(g0) && g1 && !RAY_IS_ERR(g1) && g1->type == RAY_ENCCOL);
+    TEST_ASSERT_TRUE(g0 && !RAY_IS_ERR(g0) && g1 && !RAY_IS_ERR(g1) && ray_is_stored(g1));
     TEST_ASSERT_TRUE(g3 && !RAY_IS_ERR(g3));
     ray_t* w = ray_alloc(4 * sizeof(ray_t*));
     w->type = RAY_PARTED_BASE + RAY_I32; w->len = 4;
@@ -1336,7 +1336,9 @@ static void srr_setup(void) {
                "(take ['a 'b 'c 'd 'e] 200000) (== 0 (% i 3)) (as 'U8 (% i 200)) (% (* i 7919) 1000003) "
                "ef)))");
     sr_eval_ok("(.db.splayed.set \"" SR_G2 "\" S {compress: true})");
-    sr_eval_ok("(.db.splayed.set \"" SR_G0 "\" S {compress: false})");
+    /* generation 0 as plain rows: the generation-2 machinery is measured
+     * against the plain readers (fp_eval_pred, lent scratch) */
+    sr_eval_ok("(.db.splayed.set \"" SR_G0 "\" S {compress: false encode: false})");
     uint32_t to = ray_sym_count();
     if (mark) return;                         /* a fallback: keep the cache as it is */
     char** names = (char**)calloc(to - from + 1, sizeof *names);
@@ -1884,7 +1886,7 @@ static ray_t* sr_parted_add(const char* root, uint64_t* mat) {
 static bool sr_vec_eq(ray_t* a, ray_t* b) {
     return a && b && !RAY_IS_ERR(a) && !RAY_IS_ERR(b) && a->type == b->type && a->len == b->len &&
            (a->attrs & RAY_ATTR_HAS_NULLS) == (b->attrs & RAY_ATTR_HAS_NULLS) &&
-           memcmp(ray_data(a), ray_data(b), (size_t)a->len * ray_sym_elem_size(a->type, a->attrs)) == 0;
+           memcmp(ray_data(a), ray_data(b), (size_t)a->len * ray_sym_elem_size(a->type, ray_sym_w(a))) == 0;
 }
 /* Segments generation 2, 0, 2 against an all-generation-0 copy; and a
  * ragged generation-0 table against its explicit-null reference.  Equal
@@ -1918,7 +1920,7 @@ static test_result_t test_expr_parted_segments(void) {
     ray_t* t = sr_eval("T");
     TEST_ASSERT_TRUE(t && !RAY_IS_ERR(t));
     ray_t* ey = ray_table_get_col_enc(t, ray_sym_intern("y", 1));
-    TEST_ASSERT_TRUE(ey && ey->type == RAY_ENCCOL && ray_enccol_is_parted(ey));
+    TEST_ASSERT_TRUE(ey && ray_is_stored(ey) && ray_enccol_is_parted(ey));
     ray_t* s0 = ray_enccol_seg_col(ey, 0);
     TEST_ASSERT_TRUE(s0 && !RAY_IS_ERR(s0));
     TEST_ASSERT_NOT_NULL(ray_enccol_decoded_peek(ray_enccol_seg(ey, 0)));
@@ -3390,7 +3392,7 @@ static test_result_t test_scalar_route_wide_sym(void) {
     ray_t* T = sr_eval("T");
     ray_col_meta_t m;
     TEST_ASSERT_TRUE(T && ray_table_col_meta(T, ray_sym_intern("s", 1), &m) && m.enc &&
-                     (m.attrs & RAY_SYM_W_MASK) == RAY_SYM_W16);
+                     m.sym_w == RAY_SYM_W16);
     sr_drop(T);
     static const struct { const char* q; uint64_t mat; } qs[] = {
         { "(select {mn: (min s) mx: (max s) l: (sum (strlen s)) from: T})", 0 },
@@ -4742,9 +4744,11 @@ static test_result_t test_v2_route_shapes(void) {
  * far below the used codes [90000, 139000]: the bounds must still span it
  * (139001 slots, within the row count, so the plan stays dense). */
 static test_result_t test_v2_sym_shared_dom(void) {
-    sr_eval_ok("(set A (table [s v] (list (as 'SYMBOL (map (fn [j] (format \"y%\" j)) (til 400000))) (til 400000))))");
+    /* seven-digit names: the saved vocabulary's string order is their
+     * numeric order, so B's symbols keep a narrow band of positions */
+    sr_eval_ok("(set A (table [s v] (list (as 'SYMBOL (map (fn [j] (format \"y%\" (+ 1000000 j))) (til 400000))) (til 400000))))");
     sr_eval_ok("(set B (table [s v] (list (as 'SYMBOL (map (fn [j] (if (== 0 (% j 11)) \"\" "
-               "(format \"y%\" (+ 90000 (* 1000 (% j 50)))))) (til 150000))) (til 150000))))");
+               "(format \"y%\" (+ 1090000 (* 1000 (% j 50)))))) (til 150000))) (til 150000))))");
     sr_eval_ok("(.db.splayed.set \"" SR_TMP "/sda/\" A \"" SR_TMP "/sd.sym\" {compress: true})");
     sr_eval_ok("(.db.splayed.set \"" SR_TMP "/sd0/\" B \"" SR_TMP "/sd.sym\" {compress: false})");
     sr_eval_ok("(.db.splayed.set \"" SR_TMP "/sd2/\" B \"" SR_TMP "/sd.sym\" {compress: true})");
@@ -4840,7 +4844,7 @@ static uint64_t sr_col_dec_any(const char* name, uint64_t* full) {
             *full = (uint64_t)e->len * ray_enccol_esz(e);
         } else for (int64_t i = 0; e->wrapper && i < e->wrapper->len; i++) {
             ray_t* sg = ray_enccol_seg(ec, i);
-            if (!sg || sg->type != RAY_ENCCOL) continue;
+            if (!sg || !ray_is_stored(sg)) continue;
             ray_enccol_t* se = ray_enccol_of(sg);
             r += atomic_load(&se->decoded_bytes);
             *full += (uint64_t)se->len * ray_enccol_esz(se);
@@ -5961,7 +5965,7 @@ static test_result_t strlen_runtime_sym_gen2_case(int64_t n, bool byte_key) {
     FILE* f = fopen(path, "wb+");
     if (!f) goto done;
     ray_encw_t w;
-    ray_err_t rc = ray_encw_begin(&w, f, RAY_SYM, RAY_SYM_W64,
+    ray_err_t rc = ray_encw_begin(&w, f, RAY_SYM, 0, RAY_SYM_W64,
                                  n, bound, 0, 0);
     for (int64_t off = 0; rc == RAY_OK && off < n; off += 65536) {
         int64_t rows = n - off < 65536 ? n - off : 65536;
@@ -5978,10 +5982,10 @@ static test_result_t strlen_runtime_sym_gen2_case(int64_t n, bool byte_key) {
      * loader, .sym file, domain rebind, or forged header. */
     why = "map runtime W64 SYM";
     enc = ray_col_mmap(path);
-    if (!enc || RAY_IS_ERR(enc) || enc->type != RAY_ENCCOL) goto done;
+    if (!enc || RAY_IS_ERR(enc) || !ray_is_stored(enc)) goto done;
     ray_enccol_t* e = ray_enccol_of(enc);
     if (!e || e->type != RAY_SYM || e->len != n ||
-        (e->attrs & RAY_SYM_W_MASK) != RAY_SYM_W64 ||
+        e->sym_w != RAY_SYM_W64 ||
         e->dom != ray_sym_runtime_domain() ||
         ray_enccol_decoded_peek(enc) != NULL) goto done;
 
@@ -6341,7 +6345,7 @@ static void sr_vd_tables(void) {
     ray_env_set(ray_sym_intern("vdc", 3), c); ray_release(c);
     sr_eval_ok("(set VD (table [a b c] (list vda vdb vdc)))");
     sr_eval_ok("(.db.splayed.set \"" SR_TMP "/vd2/\" VD {compress: true})");
-    sr_eval_ok("(.db.splayed.set \"" SR_TMP "/vd0/\" VD {compress: false})");
+    sr_eval_ok("(.db.splayed.set \"" SR_TMP "/vd0/\" VD {compress: false encode: false})");
 }
 static ray_op_t* vd_a_ne0(ray_graph_t* g) { return ray_ne(g, ray_scan(g, "a"), ray_const_i64(g, 0)); }
 static ray_op_t* vd_a_gt3(ray_graph_t* g) { return ray_gt(g, ray_scan(g, "a"), ray_const_i64(g, 3)); }

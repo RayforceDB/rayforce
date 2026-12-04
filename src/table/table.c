@@ -79,12 +79,12 @@ static bool table_col_is_valid(ray_t* col) {
            ray_is_vec(col) ||
            RAY_IS_PARTED(col->type) ||
            col->type == RAY_MAPCOMMON ||
-           col->type == RAY_ENCCOL;          /* single or parted; len is logical */
+           ray_is_stored(col);               /* any Stored vector, single or parted */
 }
 
 static int64_t table_col_nrows(ray_t* col) {
     if (!col || ray_is_atom(col)) return 0;      /* an atom has no rows (its len field is payload) */
-    if (col->type == RAY_ENCCOL) return col->len;   /* no decode */
+    if (ray_is_stored(col)) return ray_enccol_of(col)->len;   /* rows (a parted one's len is its segments); no decode */
     if (RAY_IS_PARTED(col->type) || col->type == RAY_MAPCOMMON)
         return ray_parted_nrows(col);
     return col->len;
@@ -108,7 +108,7 @@ ray_t* ray_table_new(int64_t ncols) {
     tbl->type  = RAY_TABLE;
     tbl->attrs = 0;
     tbl->len   = 2;
-    memset(tbl->aux, 0, 16);
+    ray_hdr_clear_ext(tbl);
     memset(ray_data(tbl), 0, TBL_DATA_SIZE);
 
     ray_t* schema = ray_vec_new(RAY_I64, ncols);
@@ -239,7 +239,7 @@ ray_t* ray_table_validate_rectangular(ray_t* tbl, const char* context) {
 }
 
 /* --------------------------------------------------------------------------
- * Slot lookups (borrowed slot object, plain or RAY_ENCCOL), then the
+ * Slot lookups (borrowed slot object, plain or Stored), then the
  * accessors built on them: metadata (never decodes), plain column
  * (materializes an encoded slot), index, encoded object, and the legacy
  * getters.
@@ -269,14 +269,16 @@ static ray_t* tbl_slot_by_idx(ray_t* tbl, int64_t idx) {
 bool ray_col_meta_of(ray_t* c, ray_col_meta_t* m) {
     memset(m, 0, sizeof *m);
     if (!c || RAY_IS_ERR(c)) return false;
-    if (c->type == RAY_ENCCOL) { ray_enccol_meta(c, m); return true; }
+    if (ray_is_stored(c)) { ray_enccol_meta(c, m); return true; }
     m->type = c->type;
     m->attrs = c->attrs;
+    m->sym_w = c->type == RAY_SYM ? ray_sym_w(c) : 0;
+    m->view = ray_is_view(c);
     m->len = table_col_nrows(c);
     m->null_count = -1;
     if (RAY_IS_PARTED(c->type)) { m->n_segs = c->len; return true; }
     if (ray_is_vec(c) && ray_index_has(c)) {
-        ray_index_t* ix = ray_index_payload(c->index);
+        ray_index_t* ix = ray_index_payload(ray_vec_index(c));
         m->index_kind = ix->kind;
         m->unique = (ix->markers & RAY_MARK_UNIQUE) != 0;
     }
@@ -292,7 +294,7 @@ bool ray_table_col_meta_idx(ray_t* tbl, int64_t idx, ray_col_meta_t* m) {
 
 static ray_t* slot_plain(ray_t* c) {
     if (!c) return NULL;
-    return c->type == RAY_ENCCOL ? ray_enccol_materialize(c) : c;
+    return ray_is_stored(c) ? ray_enccol_materialize(c) : c;
 }
 /* The result is borrowed and read-only: encoded objects are shared between
  * table copies and share one decoded cache, so never write through it. */
@@ -302,14 +304,14 @@ ray_t* ray_table_col_idx(ray_t* tbl, int64_t idx)  { return slot_plain(tbl_slot_
 static ray_t* slot_index(ray_t* c, ray_t** index) {
     *index = NULL;
     if (!c) return NULL;
-    if (c->type != RAY_ENCCOL) {
-        if (ray_is_vec(c) && ray_index_has(c)) *index = c->index;
+    if (!ray_is_stored(c)) {
+        if (ray_is_vec(c) && ray_index_has(c)) *index = ray_vec_index(c);
         return NULL;
     }
     if (!ray_enccol_may_have_index(c)) return NULL;    /* parted answers false too */
     ray_t* d = ray_enccol_materialize(c);
     if (RAY_IS_ERR(d)) return d;
-    if (ray_index_has(d)) *index = d->index;
+    if (ray_index_has(d)) *index = ray_vec_index(d);
     return NULL;
 }
 ray_t* ray_table_col_index(ray_t* tbl, int64_t name_id, ray_t** index) {
@@ -321,11 +323,11 @@ ray_t* ray_table_col_index_idx(ray_t* tbl, int64_t idx, ray_t** index) {
 
 ray_t* ray_table_get_col_enc(ray_t* tbl, int64_t name_id) {
     ray_t* c = tbl_slot_by_name(tbl, name_id);
-    return (c && c->type == RAY_ENCCOL) ? c : NULL;
+    return (c && ray_is_stored(c)) ? c : NULL;
 }
 ray_t* ray_table_get_col_enc_idx(ray_t* tbl, int64_t idx) {
     ray_t* c = tbl_slot_by_idx(tbl, idx);
-    return (c && c->type == RAY_ENCCOL) ? c : NULL;
+    return (c && ray_is_stored(c)) ? c : NULL;
 }
 
 ray_t* ray_table_slot(ray_t* tbl, int64_t name_id) { return tbl_slot_by_name(tbl, name_id); }
@@ -333,7 +335,7 @@ ray_t* ray_table_slot_idx(ray_t* tbl, int64_t idx) { return tbl_slot_by_idx(tbl,
 
 static ray_t* slot_parted_seg(ray_t* c, int64_t s) {
     if (!c) return NULL;
-    if (c->type == RAY_ENCCOL) return ray_enccol_is_parted(c) ? ray_enccol_seg(c, s) : NULL;
+    if (ray_is_stored(c)) return ray_enccol_is_parted(c) ? ray_enccol_seg(c, s) : NULL;
     if (!RAY_IS_PARTED(c->type) || s < 0 || s >= c->len) return NULL;
     return ((ray_t**)ray_data(c))[s];                   /* parted wrapper, not a table */
 }
@@ -344,14 +346,14 @@ ray_t* ray_table_parted_seg_idx(ray_t* tbl, int64_t idx, int64_t s) {
     return slot_parted_seg(tbl_slot_by_idx(tbl, idx), s);
 }
 
-/* aux[0] of a parted SYM/STR wrapper: its null presence once computed. */
+/* b16[0] of a parted SYM/STR wrapper: its null presence once computed. */
 #define PARTED_TEXT_NULLS_KNOWN 0x01
 #define PARTED_TEXT_NULLS_HAS   0x02
 
 void ray_parted_text_nulls_forget(ray_t* wrapper) {
     int8_t base = (int8_t)RAY_PARTED_BASETYPE(wrapper->type);
     if (base == RAY_SYM || base == RAY_STR)
-        __atomic_store_n(&wrapper->aux[0], 0, __ATOMIC_RELAXED);
+        __atomic_store_n(&wrapper->b16[0], 0, __ATOMIC_RELAXED);
 }
 
 bool ray_table_col_has_nulls(ray_t* tbl, int64_t name_id) {
@@ -362,9 +364,9 @@ bool ray_table_col_has_nulls(ray_t* tbl, int64_t name_id) {
     if (m.null_count >= 0) return m.null_count > 0;          /* generation 2: directory */
     if (m.enc) return (m.attrs & RAY_ATTR_HAS_NULLS) != 0;
     if (RAY_IS_PARTED(c->type)) {             /* the wrapper carries no flag: ask each segment */
-        /* A text wrapper caches its answer in aux[0] (PARTED_TEXT_NULLS_*):
+        /* A text wrapper caches its answer in b16[0] (PARTED_TEXT_NULLS_*):
          * the segment scans run once per wrapper, not on every planning
-         * call.  A rebuilding insert makes a new wrapper, aux zeroed; an
+         * call.  A rebuilding insert makes a new wrapper, b16 zeroed; an
          * in-place one, the wrapper's only holder, drops the answer with
          * ray_parted_text_nulls_forget before it appends.  Loaded segments
          * are read-only.  The byte is written with the same value by any
@@ -372,7 +374,7 @@ bool ray_table_col_has_nulls(ray_t* tbl, int64_t name_id) {
         int8_t base = (int8_t)RAY_PARTED_BASETYPE(c->type);
         bool text_base = base == RAY_SYM || base == RAY_STR;
         if (text_base) {
-            uint8_t k = __atomic_load_n(&c->aux[0], __ATOMIC_RELAXED);
+            uint8_t k = __atomic_load_n(&c->b16[0], __ATOMIC_RELAXED);
             if (k & PARTED_TEXT_NULLS_KNOWN) return (k & PARTED_TEXT_NULLS_HAS) != 0;
         }
         bool any = false;
@@ -389,7 +391,7 @@ bool ray_table_col_has_nulls(ray_t* tbl, int64_t name_id) {
             if (nulls) { any = true; break; }
         }
         if (text_base)
-            __atomic_store_n(&c->aux[0], (uint8_t)(PARTED_TEXT_NULLS_KNOWN |
+            __atomic_store_n(&c->b16[0], (uint8_t)(PARTED_TEXT_NULLS_KNOWN |
                              (any ? PARTED_TEXT_NULLS_HAS : 0)), __ATOMIC_RELAXED);
         return any;
     }
@@ -402,7 +404,7 @@ bool ray_table_col_has_nulls(ray_t* tbl, int64_t name_id) {
  * restores the pending message; a failure disposes of the error with
  * ray_error_free and returns NULL with its message left in the slot. */
 static ray_t* legacy_slot(ray_t* slot) {
-    if (!slot || slot->type != RAY_ENCCOL) return slot;
+    if (!slot || !ray_is_stored(slot)) return slot;
     char pending[256];
     snprintf(pending, sizeof pending, "%s", ray_error_msg() ? ray_error_msg() : "");
     ray_error_clear();
@@ -499,6 +501,7 @@ int64_t ray_table_nrows(ray_t* tbl) {
 
 int64_t ray_parted_nrows(ray_t* v) {
     if (!v || RAY_IS_ERR(v)) return 0;
+    if (RAY_UNLIKELY(ray_is_stored(v))) return ray_enccol_of(v)->len;   /* no decode */
     if (!RAY_IS_PARTED(v->type) && v->type != RAY_MAPCOMMON) return v->len;
 
     if (v->type == RAY_MAPCOMMON) {
@@ -541,7 +544,16 @@ ray_t* ray_table_cols_inplace(ray_t* tbl) {
     if (!cols || RAY_IS_ERR(cols)) return NULL;
     ray_t** cv = (ray_t**)ray_data(cols);
     for (int64_t i = 0; i < cols->len; i++)
-        if (cv[i] && cv[i]->type == RAY_ENCCOL) return NULL;
+        if (cv[i] && ray_is_stored(cv[i])) return NULL;
+    /* A Bits, Range, Const or Packed slot is written through ray_data, which is its
+     * shared pinned decode: the slot becomes its plain copy first (the same
+     * value, so any other holder of the list sees no change). */
+    for (int64_t i = 0; i < cols->len; i++) {
+        if (!cv[i] || !RAY_VENC_DECODES(cv[i]->enc)) continue;
+        ray_t* p = ray_cow(cv[i]);
+        if (!p || RAY_IS_ERR(p)) { if (p) ray_error_free(p); return NULL; }
+        cv[i] = p;
+    }
     /* the caller may replace column objects in place */
     tbl->attrs &= (uint8_t)~RAY_ATTR_ORDER_NOTES;
     return cols;

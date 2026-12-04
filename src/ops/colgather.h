@@ -54,7 +54,7 @@ ray_t* ray_col_gather_sel(ray_col_src_t* src, ray_t* sel, ray_t** out);
  * at a time.  NULL with *out set, or an owned error. */
 ray_t* ray_col_gather_span(ray_col_src_t* src, int64_t lo, int64_t hi, ray_t** out);
 /* The operators' entry for one table slot.  ray_col_gather_slot: the
- * RAY_ENCCOL a row gather reads by range (slot from ray_table_get_col_enc /
+ * Stored vector a row gather reads by range (slot from ray_table_get_col_enc /
  * _idx), or NULL for none or a slice of an encoded column, which a source
  * does not bind: the caller keeps its plain gather.  ray_col_gather_enc:
  * that slot bound, gathered under `sel` (by_rows false) or at ids[0..n)

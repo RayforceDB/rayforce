@@ -24,6 +24,7 @@
 #include "ops/internal.h"
 #include "table/domain.h"   /* sym-domain resolution (Phase 2) */
 #include "ops/glob.h"
+#include "ops/symscan.h"
 #include "ops/rowsel.h"
 #include "core/pool.h"
 #include "ops/hash.h"      /* ray_hash_bytes: the batch intern of substr results */
@@ -66,6 +67,8 @@
 typedef struct {
     const void* base;
     uint8_t*    dst;
+    int64_t     dst_base;                   /* row r writes dst[r - dst_base] (0: the whole
+                                             * result; a block's first row: a Bits block) */
     uint8_t*    lut;                        /* [dict_n], zeroed: 0 unresolved, 1 no, 2 yes */
     uint64_t    dict_n;
     int         sym_w;
@@ -126,7 +129,7 @@ static inline uint8_t like_rows_resolve(const like_rows_ctx_t* x, uint64_t sid) 
 
 #define LIKE_ROW(LOAD) do {                                            \
         uint64_t sid = (uint64_t)(LOAD);                                \
-        dst[r] = (sid < dict_n) ? like_rows_resolve(x, sid) : x->empty_match; \
+        dst[r - db] = (sid < dict_n) ? like_rows_resolve(x, sid) : x->empty_match; \
     } while (0)
 #define LIKE_ROW_W(W) do {                                               \
         if ((W) == RAY_SYM_W8)       LIKE_ROW(((const uint8_t*)x->base)[r]);  \
@@ -140,6 +143,7 @@ static void like_rows_fn(void* vctx, uint32_t worker_id,
     (void)worker_id;
     like_rows_ctx_t* x = (like_rows_ctx_t*)vctx;
     uint8_t* dst = x->dst;
+    const int64_t db = x->dst_base;
     const uint64_t dict_n = x->dict_n;
     const int sym_w = x->sym_w;
 
@@ -251,6 +255,7 @@ typedef struct {
     const ray_str_t*           elems;
     const char*                pool_data;
     uint8_t*                   dst;
+    int64_t                    dst_base;   /* row i writes dst[i - dst_base] */
     const ray_glob_compiled_t* pc;
     bool                       use_simple;
     const char*                pat_str;
@@ -264,10 +269,27 @@ static void str_like_par_fn(void* vctx, uint32_t worker_id,
     for (int64_t i = start; i < end; i++) {
         const char* sp = ray_str_t_ptr(&x->elems[i], x->pool_data);
         size_t sl = x->elems[i].len;
-        x->dst[i] = (x->use_simple
-                     ? ray_glob_match_compiled(x->pc, sp, sl)
-                     : ray_glob_match(sp, sl, x->pat_str, x->pat_len)) ? 1 : 0;
+        x->dst[i - x->dst_base] = (x->use_simple
+                                   ? ray_glob_match_compiled(x->pc, sp, sl)
+                                   : ray_glob_match(sp, sl, x->pat_str, x->pat_len)) ? 1 : 0;
     }
+}
+
+/* One block of the like kernels' verdicts as bytes (the ray_bits_build
+ * fill): the kernel's context with its output pointed at the block. */
+static bool str_like_bits_fill(void* vc, int64_t start, int64_t rows, uint8_t* out) {
+    str_like_par_ctx_t x = *(const str_like_par_ctx_t*)vc;
+    x.dst = out;
+    x.dst_base = start;
+    str_like_par_fn(&x, 0, start, start + rows);
+    return true;
+}
+static bool like_rows_bits_fill(void* vc, int64_t start, int64_t rows, uint8_t* out) {
+    like_rows_ctx_t x = *(const like_rows_ctx_t*)vc;
+    x.dst = out;
+    x.dst_base = start;
+    like_rows_fn(&x, 0, start, start + rows);
+    return true;
 }
 
 static int64_t parted_row_count(ray_t* input) {
@@ -357,7 +379,7 @@ static void exec_like_parted_sym(ray_t* input, uint8_t* dst,
             like_rows_ctx_t rctx = {
                 .base = ray_data(seg), .dst = dst + out_off, .lut = lut,
                 .dict_n = (uint64_t)dict_n,
-                .sym_w = (int)(seg->attrs & RAY_SYM_W_MASK),
+                .sym_w = (int)(ray_sym_w(seg)),
                 .sym_strings = sym_strings, .dom = dom, .raw = raw, .raw_ok = raw_ok,
                 .pc = pc, .use_simple = use_simple,
                 .pat_str = pat_str, .pat_len = pat_len,
@@ -383,7 +405,7 @@ static void exec_like_parted_sym(ray_t* input, uint8_t* dst,
         if (!seg) continue;
         const void* base = ray_data(seg);
         for (int64_t i = 0; i < seg->len; i++) {
-            int64_t sym_id = ray_read_sym(base, i, seg->type, seg->attrs);
+            int64_t sym_id = ray_read_sym(base, i, seg->type, ray_sym_w(seg));
             ray_t* str = dom ? ray_sym_domain_str(dom, sym_id)
                        : (sym_strings && (uint64_t)sym_id < (uint64_t)dict_n)
                        ? sym_strings[sym_id] : NULL;
@@ -549,8 +571,17 @@ bool ray_like_pat_rows(ray_t* pat) {
  * `pat_v` is a string atom (both callers check it; a string column takes
  * ray_like_rows, #1615).
  * Borrows `input` and `pat_v`; returns an owned BOOL vector. */
+static ray_t* like_dict_apply(void* c, ray_t* p) { return ray_like_vec(p, (ray_t*)c, NULL); }
+
 ray_t* ray_like_vec(ray_t* input, ray_t* pat_v, ray_t* selection) {
     int8_t in_type = input->type;
+    if (in_type == RAY_STR && ray_is_dict_any(input)) {
+        /* a STR Dict: the pattern once per dictionary entry, the rows by
+         * their codes (every row: under a selection the executor reads
+         * the bytes of the rows it keeps) */
+        ray_t* r = ray_vdict_map_bool(input, like_dict_apply, pat_v, !selection);
+        if (r) return r;
+    }
     bool in_parted = RAY_IS_PARTED(in_type);
     int8_t base_type = in_parted ? (int8_t)RAY_PARTED_BASETYPE(in_type) : in_type;
 
@@ -568,10 +599,14 @@ ray_t* ray_like_vec(ray_t* input, ray_t* pat_v, ray_t* selection) {
                                       : ray_glob_match("", 0, pat_str, pat_len)) ? 1 : 0;
 
     int64_t len = in_parted ? parted_row_count(input) : input->len;
-    ray_t* result = ray_vec_new(RAY_BOOL, len);
-    if (!result || RAY_IS_ERR(result)) return result;   /* input/pat_v are borrowed */
-    result->len = len;
-    uint8_t* dst = (uint8_t*)ray_data(result);
+    /* A whole flat column with no selection is the user's answer: Bits,
+     * each block of verdicts packed while in cache.  Under a selection the
+     * executor reads the bytes of the surviving rows only. */
+    bool bits = !selection && !in_parted && (in_type == RAY_STR || RAY_IS_SYM(in_type));
+    ray_t* result = bits ? NULL : ray_vec_new(RAY_BOOL, len);
+    if (result && RAY_IS_ERR(result)) return result;   /* input/pat_v are borrowed */
+    uint8_t* dst = NULL;
+    if (result) { result->len = len; dst = (uint8_t*)ray_data(result); }
 
     if (in_parted && base_type == RAY_STR) {
         exec_like_parted_str(input, dst, &pc, use_simple, pat_str, pat_len);
@@ -595,7 +630,10 @@ ray_t* ray_like_vec(ray_t* input, ray_t* pat_v, ray_t* selection) {
             .pat_len    = pat_len,
         };
         ray_pool_t* str_pool = ray_pool_get();
-        if (ray_pool_par_dispatch_ok(str_pool, len, LIKE_PAR_MIN_ROWS_STR)) {
+        if (bits) {
+            result = ray_bits_build(len, str_like_bits_fill, &lctx,
+                                    ray_pool_par_dispatch_ok(str_pool, len, LIKE_PAR_MIN_ROWS_STR));
+        } else if (ray_pool_par_dispatch_ok(str_pool, len, LIKE_PAR_MIN_ROWS_STR)) {
             ray_pool_dispatch(str_pool, str_like_par_fn, &lctx, len);
         } else {
             str_like_par_fn(&lctx, 0, 0, len);
@@ -623,7 +661,7 @@ ray_t* ray_like_vec(ray_t* input, ray_t* pat_v, ray_t* selection) {
         if (lut) {
             like_rows_ctx_t rctx = {
                 .base = base, .dst = dst, .lut = lut, .dict_n = (uint64_t)dict_n,
-                .sym_w = (int)(input->attrs & RAY_SYM_W_MASK),
+                .sym_w = (int)(ray_sym_w(input)),
                 .sym_strings = sym_strings, .dom = dom,
                 .pc = &pc, .use_simple = use_simple,
                 .pat_str = pat_str, .pat_len = pat_len,
@@ -643,10 +681,21 @@ ray_t* ray_like_vec(ray_t* input, ray_t* pat_v, ray_t* selection) {
             bool par = ray_pool_par_dispatch_ok(pool, len, LIKE_PAR_MIN_ROWS_SYM);
             /* A big FILE dictionary: mark the codes the rows name, resolve
              * them in dictionary order, then fill the rows from the table. */
-            if (rctx.raw_ok && dict_n >= 65536 && work >= LIKE_SWEEP_MIN_ROWS &&
-                ray_sym_domain_raw_cold(&rctx.raw)) {
+            if (rctx.raw_ok && ray_symscan_like_wanted(&rctx.raw, dict_n, work)) {
+                /* the column's own vocabulary, read by most rows: every
+                 * entry once, in order */
+                ray_symscan_like(&rctx.raw, lut, dict_n, &pc, pat_str, pat_len, empty_match);
+            } else if (rctx.raw_ok && dict_n >= 65536 && work >= LIKE_SWEEP_MIN_ROWS &&
+                       (ray_sym_domain_raw_cold(&rctx.raw) || ray_sym_domain_ordered(dom) > 0)) {
+                /* (an ordered dictionary's positions follow its strings,
+                 * not the rows: resolved as the rows come, it is read at
+                 * random) */
                 rctx.mark = true;
-                if (par) ray_pool_dispatch(pool, like_rows_fn, &rctx, len);
+                if (bits) {   /* the marking pass's row writes go to a discarded build */
+                    ray_t* m = ray_bits_build(len, like_rows_bits_fill, &rctx, par);
+                    if (m && !RAY_IS_ERR(m)) ray_release(m);
+                    else if (m) ray_error_free(m);
+                } else if (par) ray_pool_dispatch(pool, like_rows_fn, &rctx, len);
                 else like_rows_fn(&rctx, 0, 0, len);
                 rctx.mark = false;
                 /* Successive sweeps of one dictionary alternate direction: when
@@ -664,7 +713,9 @@ ray_t* ray_like_vec(ray_t* input, ray_t* pat_v, ray_t* selection) {
                 if (par) ray_pool_dispatch_grain(pool, like_sweep_fn, &rctx, dict_n, 8 * RAY_MORSEL_ELEMS);
                 else like_sweep_fn(&rctx, 0, 0, dict_n);
             }
-            if (par) {
+            if (bits) {
+                result = ray_bits_build(len, like_rows_bits_fill, &rctx, par);
+            } else if (par) {
                 ray_pool_dispatch(pool, like_rows_fn, &rctx, len);
             } else {
                 like_rows_fn(&rctx, 0, 0, len);
@@ -674,8 +725,14 @@ ray_t* ray_like_vec(ray_t* input, ray_t* pat_v, ray_t* selection) {
         } else {
             /* OOM building the LUT: fall back to per-row scan. */
             if (lut_hdr) scratch_free(lut_hdr);
+            if (!result) {
+                result = ray_vec_new(RAY_BOOL, len);
+                if (!result || RAY_IS_ERR(result)) return result ? result : ray_error("oom", NULL);
+                result->len = len;
+                dst = (uint8_t*)ray_data(result);
+            }
             for (int64_t i = 0; i < len; i++) {
-                int64_t sym_id = ray_read_sym(base, i, in_type, input->attrs);
+                int64_t sym_id = ray_read_sym(base, i, in_type, ray_sym_w(input));
                 ray_t* s = dom ? ray_sym_domain_str(dom, sym_id)
                          : (sym_strings && (uint64_t)sym_id < (uint64_t)dict_n)
                            ? sym_strings[sym_id] : NULL;
@@ -860,7 +917,7 @@ static int like_encoded_str(ray_t* tbl, int64_t sym, ray_t* pat_v, ray_t** out) 
         int64_t sl = off[i + 1] - off[i];
         ray_t* sg = segv[i];
         if (!sg) { if (sl) goto done; continue; }
-        if (sg->type == RAY_ENCCOL) {
+        if (ray_is_stored(sg)) {
             ray_enccol_t* e = ray_enccol_of(sg);
             if (!e || e->kind != RAY_ENCCOL_SINGLE || e->type != RAY_STR || e->len != sl) goto done;
             if (!ray_enccol_decoded_peek(sg)) n_enc++;
@@ -889,7 +946,7 @@ static int like_encoded_str(ray_t* tbl, int64_t sym, ray_t* pat_v, ray_t** out) 
     int64_t need = 0;
     for (int64_t i = 0; i < ns; i++) {
         ray_t* sg = segv[i];
-        if (!sg || off[i + 1] == off[i] || sg->type != RAY_ENCCOL || ray_enccol_decoded_peek(sg)) continue;
+        if (!sg || off[i + 1] == off[i] || !ray_is_stored(sg) || ray_enccol_decoded_peek(sg)) continue;
         if (!like_enc_dict_only(ray_enccol_of(sg))) need += like_enc_decode_bytes(ray_enccol_of(sg));
     }
     int64_t wm = ray_heap_anon_watermark();
@@ -898,7 +955,7 @@ static int like_encoded_str(ray_t* tbl, int64_t sym, ray_t* pat_v, ray_t** out) 
     for (int64_t i = 0; i < ns && !err; i++) {
         ray_t* sg = segv[i];
         if (!sg || off[i + 1] == off[i]) continue;
-        ray_t* plain = sg->type == RAY_ENCCOL ? ray_enccol_decoded_peek(sg) : sg;
+        ray_t* plain = ray_is_stored(sg) ? ray_enccol_decoded_peek(sg) : sg;
         if (!plain && whole && !like_enc_dict_only(ray_enccol_of(sg))) {
             plain = ray_enccol_materialize(sg);          /* borrowed, cached */
             if (plain && RAY_IS_ERR(plain)) { err = plain; break; }
@@ -1149,7 +1206,7 @@ ray_t* exec_ilike(ray_graph_t* g, ray_op_t* op) {
             ray_sym_domain_raw_t raw;
             bool raw_ok = ray_sym_domain_raw_pin(dom, &raw);
             for (int64_t i = 0; i < len; i++) {
-                int64_t sid = ray_read_sym(base, i, in_type, input->attrs);
+                int64_t sid = ray_read_sym(base, i, in_type, ray_sym_w(input));
                 if ((uint64_t)sid >= (uint64_t)dict_n) { dst[i] = 0; continue; }
                 if (!seen[sid]) {
                     const char* sp = NULL;
@@ -1172,7 +1229,7 @@ ray_t* exec_ilike(ray_graph_t* g, ray_op_t* op) {
             if (lut_hdr) scratch_free(lut_hdr);
             if (seen_hdr) scratch_free(seen_hdr);
             for (int64_t i = 0; i < len; i++) {
-                int64_t sym_id = ray_read_sym(base, i, in_type, input->attrs);
+                int64_t sym_id = ray_read_sym(base, i, in_type, ray_sym_w(input));
                 ray_t* s = ray_sym_domain_str(dom, sym_id);
                 if (!s) { dst[i] = 0; continue; }
                 dst[i] = ray_glob_match_ci(ray_str_ptr(s), ray_str_len(s), pat_str, pat_len) ? 1 : 0;
@@ -1212,7 +1269,7 @@ static void strlen_sym_task(void* vctx, uint32_t worker_id, int64_t lo, int64_t 
     bool any_null = false;
     for (int64_t i = lo; i < hi; i++) {
         if (ray_vec_is_null(input, i)) { c->dst[i] = NULL_I64; any_null = true; continue; }
-        int64_t sid = ray_read_sym(base, i, input->type, input->attrs);
+        int64_t sid = ray_read_sym(base, i, input->type, ray_sym_w(input));
         if (c->raw_ok && sid >= 0 && sid < c->raw.count) {
             int64_t sl = ray_sym_domain_raw_len(&c->raw, sid);
             c->dst[i] = sl < 0 ? 0 : sl;
@@ -1511,7 +1568,7 @@ typedef struct {
     const int32_t* ids;       /* result position by rank */
     const int32_t* gmap;      /* NULL, or the global id of each result position */
     void*          dst;
-    uint8_t        dst_attrs;
+    uint8_t        dst_sym_w;
 } sym_map_ctx_t;
 
 /* What one task remembers: a result by its hash slot, a code by its own. */
@@ -1522,11 +1579,11 @@ static void sym_map_mark(void* vctx, uint32_t wid, int64_t lo, int64_t hi) {
     (void)wid;
     sym_map_ctx_t* c = (sym_map_ctx_t*)vctx;
     const void* base = ray_data(c->rd.v);
-    uint8_t attrs = c->rd.v->attrs;
+    uint8_t sym_w = ray_sym_w(c->rd.v);
     uint64_t* bm = c->bm;
     for (int64_t i = lo; i < hi; i++) {
         if (((i - lo) & (RAY_MORSEL_ELEMS - 1)) == 0 && pool_cancelled(c->pool)) return;
-        int64_t pos = ray_read_sym(base, i, RAY_SYM, attrs);
+        int64_t pos = ray_read_sym(base, i, RAY_SYM, sym_w);
         if (pos < 0 || pos >= c->dn) { atomic_store_explicit(&c->bad, 1, memory_order_relaxed); return; }
         uint64_t bit = (uint64_t)1 << (pos & 63);
         if (c->serial) bm[pos >> 6] |= bit;
@@ -1598,7 +1655,7 @@ static void sym_map_len_rows(void* vctx, uint32_t wid, int64_t lo, int64_t hi) {
     (void)wid;
     sym_map_ctx_t* c = (sym_map_ctx_t*)vctx;
     const void* base = ray_data(c->rd.v);
-    uint8_t attrs = c->rd.v->attrs;
+    uint8_t sym_w = ray_sym_w(c->rd.v);
     for (int64_t b0 = lo; b0 < hi; b0 += 64) {
         if (((b0 - lo) & (RAY_MORSEL_ELEMS - 1)) == 0 && pool_cancelled(c->pool)) return;
         int n = (int)(hi - b0 < 64 ? hi - b0 : 64);
@@ -1607,7 +1664,7 @@ static void sym_map_len_rows(void* vctx, uint32_t wid, int64_t lo, int64_t hi) {
          * the read below takes ids[0, n) all filled) */
         int j = 0;
         do {
-            ids[j] = ray_read_sym(base, b0 + j, RAY_SYM, attrs);
+            ids[j] = ray_read_sym(base, b0 + j, RAY_SYM, sym_w);
             if (ids[j] < 0 || ids[j] >= c->dn) { atomic_store_explicit(&c->bad, 1, memory_order_relaxed); return; }
         } while (++j < n);
         sym_map_read(c, ids, n, sp, sl);
@@ -1719,7 +1776,7 @@ static void sym_map_cut_rows(void* vctx, uint32_t wid, int64_t lo, int64_t hi) {
     (void)wid;
     sym_map_ctx_t* c = (sym_map_ctx_t*)vctx;
     const void* base = ray_data(c->rd.v);
-    uint8_t attrs = c->rd.v->attrs;
+    uint8_t sym_w = ray_sym_w(c->rd.v);
     bool one_at_a_time = c->rd.raw_ok && c->rd.raw.z;
     sym_map_seen_t seen[SYM_MAP_SEEN];
     sym_map_seen_code_t codes[SYM_MAP_SEEN];
@@ -1732,7 +1789,7 @@ static void sym_map_cut_rows(void* vctx, uint32_t wid, int64_t lo, int64_t hi) {
         int64_t ids[64], ks[64]; const char* sp[64]; size_t sl[64];
         int n = 0;
         for (int64_t k = b0; k < b1; k++) {
-            int64_t pos = ray_read_sym(base, c->r0 + k, RAY_SYM, attrs);
+            int64_t pos = ray_read_sym(base, c->r0 + k, RAY_SYM, sym_w);
             if (pos < 0 || pos >= c->dn) { atomic_store_explicit(&c->bad, 1, memory_order_relaxed); return; }
             sym_map_seen_code_t* s = &codes[(uint64_t)pos & (SYM_MAP_SEEN - 1)];
             if (s->k >= 0 && s->code == pos) {
@@ -1764,11 +1821,11 @@ static void sym_map_fill(void* vctx, uint32_t wid, int64_t lo, int64_t hi) {
     (void)wid;
     sym_map_ctx_t* c = (sym_map_ctx_t*)vctx;
     const void* base = ray_data(c->rd.v);
-    uint8_t attrs = c->rd.v->attrs;
+    uint8_t sym_w = ray_sym_w(c->rd.v);
     const uint64_t* bm = c->bm;
     const int32_t* rank0 = c->base;
     const int32_t* ids = c->ids;
-    uint8_t w = (uint8_t)(c->dst_attrs & RAY_SYM_W_MASK);
+    uint8_t w = c->dst_sym_w;
 #define SYM_MAP_FILL_LOOP(T)                                                          \
     do {                                                                              \
         T* d = (T*)c->dst;                                                            \
@@ -1779,7 +1836,7 @@ static void sym_map_fill(void* vctx, uint32_t wid, int64_t lo, int64_t hi) {
         }                                                                             \
         for (int64_t i = lo; i < hi; i++) {                                           \
             if (((i - lo) & (RAY_MORSEL_ELEMS - 1)) == 0 && pool_cancelled(c->pool)) return; \
-            int64_t pos = ray_read_sym(base, i, RAY_SYM, attrs);                      \
+            int64_t pos = ray_read_sym(base, i, RAY_SYM, sym_w);                      \
             int64_t wd = pos >> 6;                                                    \
             uint64_t below = bm[wd] & (((uint64_t)1 << (pos & 63)) - 1);              \
             int32_t v = ids[rank0[wd] + __builtin_popcountll(below)];                 \
@@ -2016,7 +2073,7 @@ static int sym_map_by_code(ray_t* input, const sym_map_op_t* m, ray_t** out) {
             kdom = NULL;
         }
         c.dst = ray_data(res);
-        c.dst_attrs = res->attrs;
+        c.dst_sym_w = ray_sym_w(res);
         sym_map_run(pool, sym_map_fill, &c, nrows);
         ray_profile_tick("sym map: rows filled");
         if (pool_cancelled(pool)) { ray_release(res); rc = -1; goto out; }
@@ -2152,7 +2209,7 @@ static void str_find_sym_task(void* vctx, uint32_t worker_id, int64_t lo, int64_
     (void)worker_id;
     str_find_sym_ctx_t* c = (str_find_sym_ctx_t*)vctx;
     const void* base = ray_data(c->rd.v);
-    uint8_t attrs = c->rd.v->attrs;
+    uint8_t sym_w = ray_sym_w(c->rd.v);
     bool any_null = false;
     if (!c->rd.runtime) {
         /* A file's strings one at a time: a compressed entry is decoded
@@ -2160,7 +2217,7 @@ static void str_find_sym_task(void* vctx, uint32_t worker_id, int64_t lo, int64_
         for (int64_t i = lo; i < hi; i++) {
             if (((i - lo) & (RAY_MORSEL_ELEMS - 1)) == 0 && pool_cancelled(c->pool)) return;
             const char* sp; size_t sl;
-            sym_reader_at(&c->rd, ray_read_sym(base, i, RAY_SYM, attrs), &sp, &sl);
+            sym_reader_at(&c->rd, ray_read_sym(base, i, RAY_SYM, sym_w), &sp, &sl);
             size_t pos = 0;
             bool found = ray_str_find_literal(sp, sl, c->needle, c->needle_len, &pos);
             c->dst[i] = found ? (int64_t)pos : NULL_I64;
@@ -2175,7 +2232,7 @@ static void str_find_sym_task(void* vctx, uint32_t worker_id, int64_t lo, int64_
     for (int64_t b = lo; b < hi; b += SYM_READ_BLOCK) {
         if (pool_cancelled(c->pool)) return;
         int n = (int)(hi - b < SYM_READ_BLOCK ? hi - b : SYM_READ_BLOCK);
-        for (int j = 0; j < n; j++) ids[j] = ray_read_sym(base, b + j, RAY_SYM, attrs);
+        for (int j = 0; j < n; j++) ids[j] = ray_read_sym(base, b + j, RAY_SYM, sym_w);
         sym_reader_block(&c->rd, ids, n, sp, sl);
         for (int j = 0; j < n; j++) {
             size_t pos = 0;
@@ -2452,7 +2509,7 @@ static ray_t* substr_str_view(ray_t* input, ray_t* start_v, ray_t* len_v) {
     if (!result || RAY_IS_ERR(result)) return result ? result : ray_error("oom", NULL);
     result->len = nrows;
     str_resolve(input, &ctx.src, &ctx.pool);
-    ray_t* owner = (input->attrs & RAY_ATTR_SLICE) ? input->slice_parent : input;
+    ray_t* owner = ray_is_view(input) ? input->slice_parent : input;
     ray_t* pool_obj = owner ? owner->str_pool : NULL;
     if (pool_obj && !RAY_IS_ERR(pool_obj)) {
         ray_retain(pool_obj);

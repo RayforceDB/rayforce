@@ -91,7 +91,7 @@ static bool sym_order_map_init(sym_order_map_t* m, ray_t* v,
         if (id > hi) hi = id; \
     } \
 } while (0)
-    switch (v->attrs & RAY_SYM_W_MASK) {
+    switch (ray_sym_w(v)) {
     case RAY_SYM_W8:  SYM_BOUNDS(uint8_t); break;
     case RAY_SYM_W16: SYM_BOUNDS(uint16_t); break;
     case RAY_SYM_W32: SYM_BOUNDS(uint32_t); break;
@@ -146,7 +146,25 @@ typedef struct {
     uint32_t ntasks;
     bool* out;
     int failed;
+    /* column vs literal over an ordered prefix [0, ord) of the column's
+     * domain (domain.h): positions below lt are the strings < literal,
+     * below le those <= it, so a row there answers by its position */
+    int64_t ord, lt, le;
 } sym_order_ctx_t;
+
+/* The first position of [0, ord) whose string is not below the literal
+ * (strictly above it when `above`), by binary search over the ordered
+ * prefix. */
+static int64_t sym_order_bound(ray_sym_domain_t* dom, int64_t ord, const char* lit, size_t ll, bool above) {
+    int64_t a = 0, b = ord;
+    while (a < b) {
+        int64_t m = a + (b - a) / 2;
+        ray_t* s = ray_sym_domain_str(dom, m);
+        int c = s ? sym_order_bytes(ray_str_ptr(s), ray_str_len(s), lit, ll) : 0;
+        if (above ? c <= 0 : c < 0) a = m + 1; else b = m;
+    }
+    return a;
+}
 
 static void sym_order_task(void* raw, uint32_t wid, int64_t task, int64_t task_end) {
     (void)wid; (void)task_end;
@@ -165,7 +183,19 @@ static void sym_order_task(void* raw, uint32_t wid, int64_t task, int64_t task_e
         ray_sym_domain_t* dom = ray_sym_vec_domain(c->left);
         const void* data = ray_data(c->left);
         for (int64_t i = start; i < end; i++) {
-            int64_t id = ray_read_sym(data, i, RAY_SYM, c->left->attrs);
+            int64_t id = ray_read_sym(data, i, RAY_SYM, ray_sym_w(c->left));
+            if ((uint64_t)id < (uint64_t)c->ord) {          /* by position */
+                bool lt = id < c->lt, le = id < c->le;     /* string < / <= literal */
+                bool r;
+                switch (c->opcode) {
+                case OP_LT: r = c->reverse ? !le : lt; break;
+                case OP_LE: r = c->reverse ? !lt : le; break;
+                case OP_GT: r = c->reverse ? lt : !le; break;
+                default:    r = c->reverse ? le : !lt; break;
+                }
+                c->out[i] = r;
+                continue;
+            }
             int64_t* verdict = sym_order_slot(&maps[0], id);
             if (!verdict) goto oom;
             if (!*verdict) {
@@ -188,7 +218,7 @@ static void sym_order_task(void* raw, uint32_t wid, int64_t task, int64_t task_e
             const void* data = ray_data(v);
             ray_sym_domain_t* dom = ray_sym_vec_domain(v);
             for (int64_t i = start; i < end; i++) {
-                int64_t id = ray_read_sym(data, i, RAY_SYM, v->attrs);
+                int64_t id = ray_read_sym(data, i, RAY_SYM, ray_sym_w(v));
                 int64_t* seen = sym_order_slot(&maps[side], id);
                 if (!seen) goto oom;
                 if (*seen) continue;
@@ -214,8 +244,8 @@ static void sym_order_task(void* raw, uint32_t wid, int64_t task, int64_t task_e
         const void* ld = ray_data(c->left);
         const void* rd = ray_data(c->right);
         for (int64_t i = start; i < end; i++) {
-            int64_t l = *sym_order_slot(&maps[0], ray_read_sym(ld, i, RAY_SYM, c->left->attrs));
-            int64_t r = *sym_order_slot(&maps[1], ray_read_sym(rd, i, RAY_SYM, c->right->attrs));
+            int64_t l = *sym_order_slot(&maps[0], ray_read_sym(ld, i, RAY_SYM, ray_sym_w(c->left)));
+            int64_t r = *sym_order_slot(&maps[1], ray_read_sym(rd, i, RAY_SYM, ray_sym_w(c->right)));
             c->out[i] = sym_order_apply(c->opcode, (l > r) - (l < r));
         }
     }
@@ -270,6 +300,14 @@ ray_t* exec_sym_order(uint16_t opcode, ray_t* lhs, ray_t* rhs,
             return ray_error("oom", "symbol ordering scalar");
         }
     } else c.right = rhs;
+    if (!c.right) {
+        ray_sym_domain_t* dom = ray_sym_vec_domain(c.left);
+        c.ord = ray_sym_domain_ordered(dom);
+        if (c.ord > 0) {
+            c.lt = sym_order_bound(dom, c.ord, c.literal, c.literal_len, false);
+            c.le = sym_order_bound(dom, c.ord, c.literal, c.literal_len, true);
+        }
+    }
     ray_pool_t* pool = ray_pool_get();
     if (pool && n >= RAY_PARALLEL_THRESHOLD) {
         c.ntasks = ray_pool_total_workers(pool);

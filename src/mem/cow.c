@@ -23,6 +23,13 @@
 
 #include "cow.h"
 #include "heap.h"
+#include "vec/bits.h"
+#include "vec/packed.h"
+#include "vec/vdict.h"
+#include "vec/gather.h"
+#include "vec/delta.h"
+#include "vec/runs.h"
+#include "vec/gen.h"
 
 /* Thread-local flag: when false (default), refcount uses plain inc/dec.
  * The thread pool sets this to true before dispatching parallel work.
@@ -59,6 +66,11 @@ void ray_release(ray_t* v) {
 
 ray_t* ray_cow(ray_t* v) {
     if (!v || RAY_IS_ERR(v)) return v;
+    if (RAY_UNLIKELY(RAY_VENC_DECODES(v->enc)))                       /* a plain copy */
+        return ray_is_bits(v) ? ray_bits_cow(v) : ray_is_gen(v) ? ray_gen_cow(v) :
+               ray_is_packed(v) ? ray_packed_cow(v) : ray_is_vdict(v) ? ray_vdict_cow(v) :
+               ray_is_gather(v) ? ray_gather_cow(v) : ray_is_delta(v) ? ray_delta_cow(v) :
+               ray_is_vdictb(v) ? ray_vdict_cow(v) : ray_is_runs(v) ? ray_runs_cow(v) : ray_stored_cow(v);
     if (ray_cow_can_reuse_header(v)) return v;
     ray_t* copy = ray_alloc_copy(v);
     if (!copy || RAY_IS_ERR(copy)) return copy;

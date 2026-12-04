@@ -1,0 +1,94 @@
+;; runs.rfl — Runs (vec/runs.h): a vector of runs of equal rows, values per
+;; run and the runs' exclusive end rows; any row is a search over the ends.
+;; Encodings never change an answer: every check compares with the plain
+;; rows.
+(set P (fn [v] (.sys.encode v 'plain)))
+(set R (fn [v] (.sys.encode v 'runs)))
+(set I (fn [n] (P (til n))))
+(set same (fn [a0 b0] (let a (first (list a0))) (let b (first (list b0))) (and (== (type a) (type b)) (== (count a) (count b)) (all (== (nil? a) (nil? b))) (all (or (nil? a) (== a b))))))
+(set N 6000)
+;; sorted symbols (a table sorted by symbol), clustered integers with nulls, floats, temporals
+(set s (P (as 'SYM (at (map (fn [i] (format "s%" (+ 100 i))) (I 40)) (div (I N) 150)))))
+(set k (P (at [5 0N 7 7 -3 12] (div (I N) 1000))))
+(set f (P (at [1.5 2.25 -4.0 -4.0] (div (I N) 1500))))
+(set d (P (as 'DATE (+ 19000 (div (I N) 600)))))
+(set rs (R s))
+(set rk (R k))
+(set rf (R f))
+(set rd (R d))
+(map .sys.enc (list rs rk rf rd)) -- ['runs 'runs 'runs 'runs]
+;; a few hundred bytes for thousands of rows (measured before a whole-vector
+;; comparison pins a decode on them)
+(< (* 5 (.mem.objsize rs)) (.mem.objsize s)) -- true
+(< (* 50 (.mem.objsize rk)) (.mem.objsize k)) -- true
+(same rs s) -- true
+(same rk k) -- true
+(same rf f) -- true
+(same rd d) -- true
+;; element access, shape ops
+(at rs 4321) -- (at s 4321)
+(at rk 1000) -- 0N
+(same (at rk [5 999 1000 5999 3]) (at k [5 999 1000 5999 3])) -- true
+(same (take rs 777) (take s 777)) -- true
+(same (take rk -1500) (take k -1500)) -- true
+(same (drop rs 100) (drop s 100)) -- true
+(same (reverse rk) (reverse k)) -- true
+(.sys.enc (take rs 777)) -- 'runs
+;; reductions: per run
+(sum rk) -- (sum k)
+(avg rk) -- (avg k)
+(min rk) -- (min k)
+(max rk) -- (max k)
+(min rd) -- (min d)
+(max rf) -- (max f)
+(first rs) -- (first s)
+(last rs) -- (last s)
+(count rk) -- N
+;; comparisons and membership: once per run value, whole runs out
+(same (== rs 's107) (== s 's107)) -- true
+(same (> rk 6) (> k 6)) -- true
+(same (in rs ['s101 's139 'zz]) (in s ['s101 's139 'zz])) -- true
+(same (within rk [0 7]) (within k [0 7])) -- true
+(same (nil? rk) (nil? k)) -- true
+(.sys.enc (== rs 's107)) -- 'bits
+;; element-wise ops keep the runs
+(same (+ rk 1) (+ k 1)) -- true
+(same (* rf 2.0) (* f 2.0)) -- true
+(.sys.enc (+ rk 1)) -- 'runs
+;; distinct, group, differ, sorts
+(same (distinct rs) (distinct s)) -- true
+(same (distinct rk) (distinct k)) -- true
+(same (asc rs) (asc s)) -- true
+(same (iasc rs) (iasc s)) -- true
+(same (idesc rs) (idesc s)) -- true
+(same (differ rs) (differ s)) -- true
+(same (differ rk) (differ k)) -- true
+(do (let g1 (group rs)) (let g2 (group s)) (and (same (key g1) (key g2)) (same (raze (value g1)) (raze (value g2))))) -- true
+;; scattered gathers: Dict codes over the run values; ascending: Runs
+(set ix (P (% (* (I 3000) 7919) N)))
+(same (at rs ix) (at s ix)) -- true
+(same (at rk ix) (at k ix)) -- true
+(.sys.enc (at rs (P (* 2 (I 3000))))) -- 'runs
+;; in tables: where, by, sorts
+(set T (table [s k v] (list rs rk (I N))))
+(set TP (table [s k v] (list s k (I N))))
+(same (at (select {from: T where: (== s 's103)}) 'v) (at (select {from: TP where: (== s 's103)}) 'v)) -- true
+(.sys.enc (at (select {from: T where: (in s ['s103 's104])}) 's)) -- 'runs
+(same (at (select {n: (count v) t: (sum v) from: T by: s}) 't) (at (select {n: (count v) t: (sum v) from: TP by: s}) 't)) -- true
+(same (at (select {m: (max v) from: T by: k}) 'm) (at (select {m: (max v) from: TP by: k}) 'm)) -- true
+;; a table sorted by an ascending Runs key (and a key ascending over the
+;; whole table) is already in order: the input back
+(set TS (table [s v] (list rs (I N))))
+(xasc TS 's) -- TS
+(xasc TS ['s 'v]) -- TS
+;; a table sort's leading key comes out as Runs when it falls in few runs
+(set U (table [s v] (list (P (at s (% (* (I N) 7919) N))) (I N))))
+(set US (xasc U ['s 'v]))
+(.sys.enc (at US 's)) -- 'runs
+(same (at US 's) (asc s)) -- true
+(.sys.enc (at (xasc U 'v) 's)) -- 'plain
+;; writes make a plain copy
+(set w (R k))
+(set w (concat w [9]))
+(.sys.enc w) -- 'plain
+(last w) -- 9

@@ -7537,7 +7537,7 @@ static test_result_t test_exec_filter_vec_nullable_i64(void) {
 }
 
 /* ---- atom_to_str_t SLICE path (internal.h lines 471-473) ---- */
-/* A len-1 STR slice has type=RAY_STR, len=1, RAY_ATTR_SLICE set.
+/* A len-1 STR slice has type=RAY_STR, len=1, a View encoding (enc = RAY_VENC_VIEW) set.
  * When used as the scalar side of a string comparison, atom_to_str_t
  * resolves it via the SLICE branch (src = slice_parent, idx = slice_offset). */
 static test_result_t test_exec_str_eq_slice_scalar(void) {
@@ -7556,7 +7556,7 @@ static test_result_t test_exec_str_eq_slice_scalar(void) {
     pool = ray_str_vec_append(pool, "bob", 3);
     pool = ray_str_vec_append(pool, "charlie", 7);
 
-    /* Slice pool[0..0] — a len-1 view at offset 0; RAY_ATTR_SLICE is set */
+    /* Slice pool[0..0] — a len-1 view at offset 0; a View encoding (enc = RAY_VENC_VIEW) is set */
     ray_t* slc = ray_vec_slice(pool, 0, 1);
     TEST_ASSERT_FALSE(RAY_IS_ERR(slc));
     TEST_ASSERT_EQ_I(slc->len, 1);
@@ -7637,7 +7637,7 @@ static test_result_t test_exec_read_col_i64_sym_w8(void) {
     ray_release(v_vec);
 
     /* GROUP BY the W8 SYM column: sum(v) by k.
-     * group.c calls read_col_i64(data, row, RAY_SYM, W8_attrs) → W8 branch.
+     * group.c calls read_col_i64(data, row, RAY_SYM, RAY_SYM_W8) → W8 branch.
      * Groups: a→10+30+60=100, b→20+50=70, c→40 */
     {
         ray_graph_t* g1 = ray_graph_new(tbl);
@@ -10034,7 +10034,7 @@ static test_result_t test_exec_scan_parted_sym_wrong_esz(void) {
 
 /* ---- build_segment_table: MAPCOMMON esz==0 — exec.c L1877-1879.
  *
- * ray_sym_elem_size(kv_type, kv->attrs) returns 0 when kv_type==RAY_SEL
+ * ray_sym_elem_size(kv_type, ray_sym_w(kv)) returns 0 when kv_type==RAY_SEL
  * (elem_size=0 per ray_type_sizes[14]).  The esz==0 guard at L1876
  * releases seg_tbl and returns type error.                             */
 static test_result_t test_exec_streaming_mapcommon_sel_key(void) {
@@ -12476,7 +12476,7 @@ static test_result_t test_expr_sym_w32_fast_eq_ne(void) {
     int64_t id1 = ray_sym_intern("foo", 3);
     int64_t id2 = ray_sym_intern("bar", 3);
     int64_t id3 = ray_sym_intern("baz", 3);
-    /* W32 SYM vector — use ray_vec_slice to set RAY_ATTR_SLICE, which
+    /* W32 SYM vector — use ray_vec_slice to set a View encoding (enc = RAY_VENC_VIEW), which
      * forces expr_compile to bail out → exec_elementwise_binary is used.
      * SYM columns reject ray_vec_set_null (SYM ID 0 is the null sentinel),
      * so the ATTR_SLICE trick is the only public way to force non-fused. */
@@ -12488,7 +12488,7 @@ static test_result_t test_expr_sym_w32_fast_eq_ne(void) {
     sd[2] = (uint32_t)id3;
     sd[3] = (uint32_t)id1;
     sd[4] = (uint32_t)id2;
-    /* Slice the whole vector: offset=0, len=5 → RAY_ATTR_SLICE set */
+    /* Slice the whole vector: offset=0, len=5 → a View encoding (enc = RAY_VENC_VIEW) set */
     ray_t* vs_slice = ray_vec_slice(vs, 0, 5);
     ray_release(vs);  /* slice holds a retain on parent */
     int64_t na = ray_sym_intern("s", 1);
@@ -12544,7 +12544,7 @@ static test_result_t test_expr_sym_w32_fast_eq_ne(void) {
 
 /* ---- binary_range: SYM vec-vs-vec (lines 1779-1799) ----
  * Both sides are SYM columns (not scalar) → generic path after fast-paths.
- * Uses ray_vec_slice to set RAY_ATTR_SLICE, forcing non-fused path.
+ * Uses ray_vec_slice to set a View encoding (enc = RAY_VENC_VIEW), forcing non-fused path.
  * SYM vectors cannot be set null (SYM ID 0 is the null sentinel), so
  * ATTR_SLICE is the only public mechanism to bypass expr_compile. */
 static test_result_t test_expr_sym_vec_vs_vec_nonfused(void) {
@@ -12682,7 +12682,7 @@ static test_result_t test_expr_sym_vec_vs_vec_nonfused(void) {
 
 /* ---- exec_elementwise_binary: STR scalar as left operand (lines 2043-2053) ----
  * STR atom as lhs with SYM col as rhs → str_resolved for l_scalar=STR path.
- * Uses ray_vec_slice to set RAY_ATTR_SLICE on the SYM col, forcing non-fused. */
+ * Uses ray_vec_slice to set a View encoding (enc = RAY_VENC_VIEW) on the SYM col, forcing non-fused. */
 static test_result_t test_expr_sym_str_scalar_left(void) {
     ray_heap_init();
     (void)ray_sym_init();
@@ -12695,7 +12695,7 @@ static test_result_t test_expr_sym_str_scalar_left(void) {
     vs_base->len = 4;
     int64_t* sd = (int64_t*)ray_data(vs_base);
     sd[0] = id1; sd[1] = id2; sd[2] = id3; sd[3] = id1;
-    ray_t* vs = ray_vec_slice(vs_base, 0, 4);  /* sets RAY_ATTR_SLICE */
+    ray_t* vs = ray_vec_slice(vs_base, 0, 4);  /* sets a View encoding (enc = RAY_VENC_VIEW) */
     ray_release(vs_base);
     int64_t na = ray_sym_intern("s", 1);
     ray_t* tbl = ray_table_new(1);
@@ -12733,7 +12733,7 @@ static test_result_t test_expr_sym_w64_fast_scalar(void) {
     int64_t id1 = ray_sym_intern("dog",  3);
     int64_t id2 = ray_sym_intern("cat",  3);
     int64_t id3 = ray_sym_intern("bird", 4);
-    /* W64 SYM vector — sliced to set RAY_ATTR_SLICE → non-fused path */
+    /* W64 SYM vector — sliced to set a View encoding (enc = RAY_VENC_VIEW) → non-fused path */
     ray_t* vs_base = ray_sym_vec_new(RAY_SYM_W64, 4);
     vs_base->len = 4;
     int64_t* sd = (int64_t*)ray_data(vs_base);
@@ -12928,7 +12928,7 @@ static test_result_t test_expr_const_int_div_idiv(void) {
  * possible lhs-type and rhs-type combination so all 8 TRUE-arms of the
  * LV_READ/RV_READ ternary chains are covered.
  *
- * Strategy: use ray_vec_slice() to set RAY_ATTR_SLICE, which forces
+ * Strategy: use ray_vec_slice() to set a View encoding (enc = RAY_VENC_VIEW), which forces
  * expr_compile to bail out → exec_elementwise_binary → binary_range.
  * This works for any column type including non-nullable ones.
  * ====================================================================== */
@@ -14527,7 +14527,7 @@ static test_result_t test_expr_binary_sym_w32_arith(void) {
     (void)ray_sym_init();
 
     /* Build a SYM W32 column with numeric IDs 1,2,3,4 and slice it to force
-     * non-fused path (RAY_ATTR_SLICE → expr_compile bails at line 470). */
+     * non-fused path (a View encoding (enc = RAY_VENC_VIEW) → expr_compile bails at line 470). */
     ray_t* vs_raw = ray_sym_vec_new(RAY_SYM_W32, 4);
     vs_raw->len = 4;
     uint32_t* sd = (uint32_t*)ray_data(vs_raw);

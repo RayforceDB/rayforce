@@ -1,0 +1,32 @@
+;; runs_decodes.rfl — consumers that read a Runs in place: no pinned
+;; decode (`.sys.decodes` counts the decodes ray_data makes).
+(set K (fn [] (at (.sys.decodes) 'runs)))
+(set P (fn [v] (.sys.encode v 'plain)))
+(set I (fn [n] (P (til n))))
+(set s (P (as 'SYM (at (map (fn [i] (format "s%" i)) (I 40)) (div (I 6000) 150)))))
+(set k (P (at [5 0N 7 7 -3 12] (div (I 6000) 1000))))
+(set dec (fn [p f] (let r (.sys.encode p 'runs)) (let c0 (K)) (let x (ser (f r))) (- (K) c0)))
+(set both (fn [f] (+ (dec s f) (dec k f))))
+(both count) -- 0
+(both first) -- 0
+(both last) -- 0
+(dec k sum) -- 0
+(dec k avg) -- 0
+(dec k min) -- 0
+(dec k max) -- 0
+(both (fn [r] (at r 1500))) -- 0
+(both (fn [r] (at r [3 1 2499 2400]))) -- 0
+(both (fn [r] (take r 100))) -- 0
+(both (fn [r] (drop r 100))) -- 0
+(both distinct) -- 0
+(both differ) -- 0
+(both nil?) -- 0
+(dec s (fn [r] (== r 's3))) -- 0
+(dec s (fn [r] (in r ['s3 's9]))) -- 0
+(dec k (fn [r] (> r 6))) -- 0
+(dec k (fn [r] (+ r 1))) -- 0
+(dec s group) -- 0
+(dec s (fn [r] (select {from: (table [s v] (list r (I 6000))) where: (== s 's3)}))) -- 0
+(dec s (fn [r] (select {n: (count v) from: (table [s v] (list r (I 6000))) by: s}))) -- 0
+(dec s (fn [r] (xasc (table [s v] (list r (I 6000))) 's))) -- 0
+(dec s (fn [r] (at r (P (% (* (I 3000) 7919) 6000))))) -- 0

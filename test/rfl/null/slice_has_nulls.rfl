@@ -57,5 +57,5 @@
 (format "%s" (at (.db.splayed.get "/tmp/rfl_slice_nulls/razed/") 'x)) -- "[1 0Nl 3]s"
 (sum (at (.db.splayed.get "/tmp/rfl_slice_nulls/f64/") 'x)) -- 4.0
 ;; the header byte itself: 0x40 (HAS_NULLS) on every one of them
-(.sys.exec "for d in good slice razed f64; do [ \"$(xxd -s 19 -l 1 -p /tmp/rfl_slice_nulls/$d/x)\" = 40 ] || exit 1; done") -- 0
+(.sys.exec "for d in good slice razed f64; do [ \"$(xxd -s 49 -l 1 -p /tmp/rfl_slice_nulls/$d/x)\" = 40 ] || exit 1; done") -- 0
 (.sys.exec "rm -rf /tmp/rfl_slice_nulls")

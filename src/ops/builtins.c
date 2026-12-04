@@ -33,6 +33,9 @@
 #include <stdint.h>
 #include "lang/eval.h"
 #include "lang/internal.h"
+#include "vec/bits.h"         /* where over a Bits vector */
+#include "vec/packed.h"       /* where / group positions as lanes */
+#include "vec/fill.h"         /* raze of Range / Const / Packed pieces */
 #include "table/table.h"
 #include "ops/idxop.h"       /* ray_index_carry_append: keep a hash index across concat */
 #include "lang/env.h"
@@ -71,6 +74,7 @@ static inline double clear_neg_zero(double v) {
 #include <time.h>
 #include <sys/stat.h>
 #include "mem/heap.h"   /* ray_heap_anon_watermark/committed — read budget */
+#include "vec/gather.h"
 #if !defined(RAY_OS_WINDOWS)
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -958,7 +962,7 @@ ray_t* ray_read_csv_fn(ray_t** args, int64_t n) {
         if (ncols > 256) return ray_error("limit", ".csv.read: at most 256 columns, got %lld types", (long long)ncols);
         void* sym_data = ray_data(schema);
         for (int64_t i = 0; i < ncols; i++) {
-            int64_t sid = ray_read_sym(sym_data, i, schema->type, schema->attrs);
+            int64_t sid = ray_read_sym(sym_data, i, schema->type, ray_sym_w(schema));
             col_types[i] = resolve_type_name(sid);
             if (col_types[i] < 0) return ray_error("type", ".csv.read: unknown column type name in schema");
         }
@@ -967,7 +971,7 @@ ray_t* ray_read_csv_fn(ray_t** args, int64_t n) {
             if (names->len != ncols) return ray_error("length", ".csv.read: names and types must match, got %lld names and %lld types", (long long)names->len, (long long)ncols);
             void* name_data = ray_data(names);
             for (int64_t i = 0; i < ncols; i++)
-                col_names[i] = ray_read_sym(name_data, i, names->type, names->attrs);
+                col_names[i] = ray_read_sym(name_data, i, names->type, ray_sym_w(names));
         }
         ray_t* tbl = names
             // cppcheck-suppress uninitvar // col_types is filled for all ncols (<= 256, checked above); col_names only when names is set, the only case it is passed
@@ -1104,7 +1108,7 @@ ray_t* ray_read_csv_splayed_fn(ray_t** args, int64_t n) {
         ncols = (int32_t)schema->len;
         void* sym_data = ray_data(schema);
         for (int64_t i = 0; i < schema->len; i++) {
-            int64_t sid = ray_read_sym(sym_data, i, schema->type, schema->attrs);
+            int64_t sid = ray_read_sym(sym_data, i, schema->type, ray_sym_w(schema));
             col_types[i] = resolve_type_name(sid);
             if (col_types[i] < 0) return ray_error("type", "csv.splayed: unknown column type name in schema");
         }
@@ -1113,7 +1117,7 @@ ray_t* ray_read_csv_splayed_fn(ray_t** args, int64_t n) {
             if (names->len != schema->len) return ray_error("length", "csv.splayed: names and types must match, got %lld names and %lld types", (long long)names->len, (long long)schema->len);
             void* name_data = ray_data(names);
             for (int64_t i = 0; i < names->len; i++)
-                col_names[i] = ray_read_sym(name_data, i, names->type, names->attrs);
+                col_names[i] = ray_read_sym(name_data, i, names->type, ray_sym_w(names));
             names_arg = col_names;
             header = false;
         }
@@ -1209,7 +1213,7 @@ ray_t* ray_read_csv_parted_fn(ray_t** args, int64_t n) {
         ncols = (int32_t)schema->len;
         void* sym_data = ray_data(schema);
         for (int64_t i = 0; i < schema->len; i++) {
-            int64_t sid = ray_read_sym(sym_data, i, schema->type, schema->attrs);
+            int64_t sid = ray_read_sym(sym_data, i, schema->type, ray_sym_w(schema));
             col_types[i] = resolve_type_name(sid);
             if (col_types[i] < 0) return ray_error("type", "csv.parted: unknown column type name in schema");
         }
@@ -1218,7 +1222,7 @@ ray_t* ray_read_csv_parted_fn(ray_t** args, int64_t n) {
             if (names->len != schema->len) return ray_error("length", "csv.parted: names and types must match, got %lld names and %lld types", (long long)names->len, (long long)schema->len);
             void* name_data = ray_data(names);
             for (int64_t i = 0; i < names->len; i++)
-                col_names[i] = ray_read_sym(name_data, i, names->type, names->attrs);
+                col_names[i] = ray_read_sym(name_data, i, names->type, ray_sym_w(names));
             names_arg = col_names;
             header = false;
         }
@@ -1780,7 +1784,7 @@ static void cast_mark_output_sentinels(ray_t* vec, int8_t out_type, int64_t n) {
             return;
         case RAY_SYM:
             for (int64_t i = 0; i < n; i++) {
-                if (ray_read_sym(out, i, RAY_SYM, vec->attrs) == 0) {
+                if (ray_read_sym(out, i, RAY_SYM, ray_sym_w(vec)) == 0) {
                     vec->attrs |= RAY_ATTR_HAS_NULLS;
                     return;
                 }
@@ -1831,7 +1835,76 @@ static ray_t* cast_cell_atom(ray_t* cast, int8_t out_type, int8_t cell_type, boo
 }
 
 static ray_t* cast_vec_numeric(ray_t* type_sym, ray_t* val, int8_t out_type) {
+    RAY_GATHER_CALL_PLAIN(val, cast_vec_numeric(type_sym, val, out_type));
     int64_t n2 = val->len;
+    /* A Bits source: unpacked straight into the target (0 / 1), or a Bits
+     * copy for B8 — no byte decode in between */
+    if (RAY_UNLIKELY(ray_is_vec(val) && ray_is_bits(val))) {
+        if (out_type == RAY_BOOL) return ray_bits_slice(val, 0, n2);
+        if (out_type == RAY_U8 || out_type == RAY_I16 || out_type == RAY_I32 ||
+            out_type == RAY_I64 || out_type == RAY_F32 || out_type == RAY_F64) {
+            ray_t* w = ray_vec_new(out_type, n2);
+            if (!w || RAY_IS_ERR(w)) return w ? w : ray_error("oom", NULL);
+            w->len = n2;
+            ray_bits_widen(val, 0, n2, out_type, ray_data(w));
+            return w;
+        }
+    }
+    /* A Range between integer widths stays a Range (every row converts
+     * exactly); a Const casts its one value (the plain cast of one row) and
+     * stays a Const. */
+    if (RAY_UNLIKELY(ray_is_vec(val) && ray_is_gen(val)) && n2 > 0) {
+        ray_t* r = ray_gen_cast(val, out_type);
+        if (r) return r;
+        if (ray_is_const(val)) {
+            ray_t* w1 = ray_gen_slice(val, 0, 1);
+            ray_t* one = (w1 && !RAY_IS_ERR(w1)) ? ray_gen_decode(w1) : w1;
+            if (w1 && !RAY_IS_ERR(w1)) ray_release(w1);
+            if (!one || RAY_IS_ERR(one)) return one ? one : ray_error("oom", NULL);
+            ray_t* c1 = cast_vec_numeric(type_sym, one, out_type);
+            ray_release(one);
+            if (!c1 || RAY_IS_ERR(c1)) return c1 ? c1 : ray_error("oom", NULL);
+            int alloc = 0;
+            ray_t* e = c1->len == 1 && ray_is_vec(c1) ? collection_elem(c1, 0, &alloc) : NULL;
+            ray_t* c = (e && !RAY_IS_ERR(e)) ? ray_const_of_atom(e, n2) : NULL;
+            if (alloc && e && !RAY_IS_ERR(e)) ray_release(e);
+            ray_release(c1);
+            if (c) return c;
+        }
+        /* any other target (a float, a width the rows do not fit): the
+         * cast over a plain copy made for it, never the pinned decode */
+        ray_t* pv = ray_gen_decode(val);
+        if (!pv || RAY_IS_ERR(pv)) return pv ? pv : ray_error("oom", NULL);
+        ray_t* out = cast_vec_numeric(type_sym, pv, out_type);
+        ray_release(pv);
+        return out;
+    }
+    /* Packed between integer widths stays Packed (the lanes copied, every
+     * row fits); to a float the rows are computed from the lanes; any other
+     * target casts a plain copy made for it, never the pinned decode */
+    if (RAY_UNLIKELY(ray_is_vec(val) && ray_is_packed(val))) {
+        ray_t* r = ray_packed_cast(val, out_type);
+        if (r) return r;
+        if (out_type == RAY_F64 || out_type == RAY_F32) {
+            ray_t* w = ray_vec_new(out_type, n2);
+            if (!w || RAY_IS_ERR(w)) return w ? w : ray_error("oom", NULL);
+            w->len = n2;
+            uint32_t nl = ray_packed_null_lane(ray_packed_lw(val));
+            for (int64_t i = 0; i < n2; i++) {
+                uint32_t l = ray_packed_lane(val, i);
+                double x = l == nl ? NULL_F64 : (double)(ray_packed_base(val) + (int64_t)l);
+                if (out_type == RAY_F64) ((double*)(void*)w->data)[i] = x;
+                else ((float*)(void*)w->data)[i] = (float)x;
+            }
+            w->attrs |= val->attrs & RAY_ATTR_HAS_NULLS;
+            return w;
+        }
+        ray_t* pv = ray_packed_decode(val);
+        if (!pv || RAY_IS_ERR(pv)) return pv ? pv : ray_error("oom", NULL);
+        ray_t* out = cast_vec_numeric(type_sym, pv, out_type);
+        ray_release(pv);
+        return out;
+    }
     ray_t* vec = ray_vec_new(out_type, n2);
     if (RAY_IS_ERR(vec)) return vec;
     vec->len = n2;
@@ -2055,12 +2128,23 @@ ray_t* cast_str_list(ray_t* type_sym, ray_t* val) {
     return cast_str_cells(type_sym, val, true);
 }
 
+static ray_t* cast_dict_apply(void* c, ray_t* p) {
+    ray_t* r = ray_cast_fn((ray_t*)c, p);
+    if (r && !RAY_IS_ERR(r) && ray_is_fill(r)) { ray_t* d = ray_fill_decode(r); ray_release(r); r = d; }
+    return r;
+}
+
 ray_t* ray_cast_fn(ray_t* type_sym, ray_t* val) {
     /* A list is cast cell by cell through here: one frame per level of
      * nesting, and a value can be nested arbitrarily deep (#1591). */
     if (val && !RAY_IS_ERR(val) && val->type == RAY_LIST && RAY_UNLIKELY(ray_stack_short()))
         return ray_error("limit", "as: value nested too deep for this thread's stack");
     if (type_sym->type != -RAY_SYM) return ray_error("type", "as: target type must be sym, got %s", ray_type_name(type_sym->type));
+    if (ray_is_vec(val) && val->type == RAY_STR && ray_is_dict_any(val)) {
+        /* a STR Dict: the cast once per dictionary entry, the rows by code */
+        ray_t* r = ray_vdict_map(val, cast_dict_apply, type_sym);
+        if (r) return r;
+    }
     /* Nullable targets preserve nulls; BOOL/U8 produce ordinary values. */
     if (ray_is_atom(val) && RAY_ATOM_IS_NULL(val)) {
         ray_t* s2 = ray_sym_str(type_sym->i64);
@@ -2836,7 +2920,7 @@ ray_t* ray_cast_fn(ray_t* type_sym, ray_t* val) {
             ray_t* tbl = ray_table_new(ncols);
             if (RAY_IS_ERR(tbl)) return tbl;
             for (int64_t c = 0; c < ncols; c++) {
-                int64_t col_name = ray_read_sym(ray_data(dkeys), c, RAY_SYM, dkeys->attrs);
+                int64_t col_name = ray_read_sym(ray_data(dkeys), c, RAY_SYM, ray_sym_w(dkeys));
                 ray_t* col_val = col_ptrs[c];
                 ray_retain(col_val);
                 tbl = ray_table_add_col(tbl, col_name, col_val);
@@ -3358,73 +3442,72 @@ ray_t* ray_dict_fn(ray_t* keys, ray_t* vals) {
     return ray_dict_new(keys, vlist);
 }
 
-/* One pass of `nil?` over rows [lo, hi) of a typed vector's payload: a tight,
- * single-type loop per element width (the compiler vectorises the numeric
- * ones), the same sentinels ray_raw_is_null reads.  BOOL and U8 hold no null. */
+/* One pass of `nil?` over rows [lo, hi) of a typed vector's payload into
+ * o[0 .. hi-lo): a tight, single-type loop per element width (the compiler
+ * vectorises the numeric ones), the same sentinels ray_raw_is_null reads.
+ * BOOL and U8 hold no null. */
 typedef struct {
-    const void* base;     /* payload of the vector (slice-resolved) */
-    uint8_t*    out;      /* one BOOL per element */
+    ray_t*      x;        /* the vector (or LIST) */
+    const void* base;     /* its resident payload (a view's through its
+                           * parent); NULL: a decoding encoding, read per row */
     int8_t      type;
-    uint8_t     attrs;    /* SYM width class, from the owning vector */
+    uint8_t     sym_w;    /* SYM width code (ray_sym_w) */
 } nil_ctx_t;
 
-static void nil_range_fn(void* vctx, uint32_t wid, int64_t lo, int64_t hi) {
-    (void)wid;
-    const nil_ctx_t* c = (const nil_ctx_t*)vctx;
-    uint8_t* o = c->out;
+static void nil_rows(const nil_ctx_t* c, int64_t lo, int64_t hi, uint8_t* o) {
     switch (c->type) {
     case RAY_F64: {
         const double* p = (const double*)c->base;
-        for (int64_t i = lo; i < hi; i++) o[i] = (uint8_t)(p[i] != p[i]);
+        for (int64_t i = lo; i < hi; i++) o[i - lo] = (uint8_t)(p[i] != p[i]);
         break;
     }
     case RAY_F32: {
         const float* p = (const float*)c->base;
-        for (int64_t i = lo; i < hi; i++) o[i] = (uint8_t)(p[i] != p[i]);
+        for (int64_t i = lo; i < hi; i++) o[i - lo] = (uint8_t)(p[i] != p[i]);
         break;
     }
     case RAY_I64: case RAY_TIMESPAN: case RAY_TIMESTAMP: {
         const int64_t* p = (const int64_t*)c->base;
-        for (int64_t i = lo; i < hi; i++) o[i] = (uint8_t)(p[i] == NULL_I64);
+        for (int64_t i = lo; i < hi; i++) o[i - lo] = (uint8_t)(p[i] == NULL_I64);
         break;
     }
     case RAY_I32: case RAY_DATE: case RAY_TIME: {
         const int32_t* p = (const int32_t*)c->base;
-        for (int64_t i = lo; i < hi; i++) o[i] = (uint8_t)(p[i] == NULL_I32);
+        for (int64_t i = lo; i < hi; i++) o[i - lo] = (uint8_t)(p[i] == NULL_I32);
         break;
     }
     case RAY_I16: {
         const int16_t* p = (const int16_t*)c->base;
-        for (int64_t i = lo; i < hi; i++) o[i] = (uint8_t)(p[i] == NULL_I16);
+        for (int64_t i = lo; i < hi; i++) o[i - lo] = (uint8_t)(p[i] == NULL_I16);
         break;
     }
     case RAY_SYM:
-        switch (c->attrs & RAY_SYM_W_MASK) {
+        switch (c->sym_w) {
         case RAY_SYM_W8: {
             const uint8_t* p = (const uint8_t*)c->base;
-            for (int64_t i = lo; i < hi; i++) o[i] = (uint8_t)(p[i] == 0);
+            for (int64_t i = lo; i < hi; i++) o[i - lo] = (uint8_t)(p[i] == 0);
             break;
         }
         case RAY_SYM_W16: {
             const uint16_t* p = (const uint16_t*)c->base;
-            for (int64_t i = lo; i < hi; i++) o[i] = (uint8_t)(p[i] == 0);
+            for (int64_t i = lo; i < hi; i++) o[i - lo] = (uint8_t)(p[i] == 0);
             break;
         }
         case RAY_SYM_W32: {
             const uint32_t* p = (const uint32_t*)c->base;
-            for (int64_t i = lo; i < hi; i++) o[i] = (uint8_t)(p[i] == 0);
+            for (int64_t i = lo; i < hi; i++) o[i - lo] = (uint8_t)(p[i] == 0);
             break;
         }
         default: {
             const int64_t* p = (const int64_t*)c->base;
-            for (int64_t i = lo; i < hi; i++) o[i] = (uint8_t)(p[i] == 0);
+            for (int64_t i = lo; i < hi; i++) o[i - lo] = (uint8_t)(p[i] == 0);
             break;
         }
         }
         break;
     case RAY_STR: {
         const ray_str_t* p = (const ray_str_t*)c->base;
-        for (int64_t i = lo; i < hi; i++) o[i] = (uint8_t)(p[i].len == 0);
+        for (int64_t i = lo; i < hi; i++) o[i - lo] = (uint8_t)(p[i].len == 0);
         break;
     }
     case RAY_GUID: {
@@ -3433,12 +3516,12 @@ static void nil_range_fn(void* vctx, uint32_t wid, int64_t lo, int64_t hi) {
         for (int64_t i = lo; i < hi; i++) {
             uint64_t w[2];
             memcpy(w, p + i * 16, 16);
-            o[i] = (uint8_t)((w[0] | w[1]) == 0);
+            o[i - lo] = (uint8_t)((w[0] | w[1]) == 0);
         }
         break;
     }
     default:
-        memset(o + lo, 0, (size_t)(hi - lo));
+        memset(o, 0, (size_t)(hi - lo));
         break;
     }
 }
@@ -3450,41 +3533,44 @@ static void nil_range_fn(void* vctx, uint32_t wid, int64_t lo, int64_t hi) {
  * the same thing inside and outside a query (#485).  Nulls are in-band
  * (sentinels, the empty symbol, the empty string).  A numeric vector whose
  * HAS_NULLS hint is clear holds no null (the gate ray_vec_is_null applies
- * per element), so it is answered with one memset; SYM and STR carry their
- * null as an empty payload whatever the hint says, so they are always
- * read.  Larger vectors are read in parallel.  A list element that is not
- * an atom is not null.  Atoms, the null object, and any other container
- * (a table, a dict) answer for the object itself. */
+ * per element), so it is answered at once; SYM and STR carry their null as
+ * an empty payload whatever the hint says, so they are always read.  The
+ * answer is Bits, built a block at a time (in parallel for a vector).  A
+ * list element that is not an atom is not null.  Atoms, the null object,
+ * and any other container (a table, a dict) answer for the object itself. */
+/* nil? of one block of rows as bytes (the ray_bits_build fill). */
+static bool nil_fill(void* vc, int64_t start, int64_t rows, uint8_t* o) {
+    const nil_ctx_t* c = (const nil_ctx_t*)vc;
+    if (c->type == RAY_LIST) {
+        ray_t** e = (ray_t**)ray_data(c->x) + start;
+        for (int64_t i = 0; i < rows; i++)
+            o[i] = (uint8_t)(!e[i] || RAY_IS_NULL(e[i]) ||
+                             (ray_is_atom(e[i]) && RAY_ATOM_IS_NULL(e[i])));
+    } else if (c->base) {
+        nil_rows(c, start, start + rows, o);
+    } else {
+        for (int64_t i = 0; i < rows; i++)
+            o[i] = (uint8_t)ray_vec_is_null(c->x, start + i);
+    }
+    return true;
+}
+
 ray_t* ray_nil_fn(ray_t* x) {
     RAY_ASSERT_VALUE(x);
     if (RAY_IS_NULL(x)) return ray_bool(true);
     if (ray_is_atom(x)) return ray_bool(RAY_ATOM_IS_NULL(x));
     if (ray_is_vec(x) || x->type == RAY_LIST) {
-        int64_t n = ray_len(x);
-        ray_t* out = ray_vec_new(RAY_BOOL, n);
-        if (!out || RAY_IS_ERR(out)) return out ? out : ray_error("oom", NULL);
-        uint8_t* o = (uint8_t*)ray_data(out);
-        if (x->type == RAY_LIST) {
-            ray_t** e = (ray_t**)ray_data(x);
-            for (int64_t i = 0; i < n; i++)
-                o[i] = (uint8_t)(!e[i] || RAY_IS_NULL(e[i]) ||
-                                 (ray_is_atom(e[i]) && RAY_ATOM_IS_NULL(e[i])));
-        } else if (!ray_vec_may_have_nulls(x)) {
-            memset(o, 0, (size_t)n);
-        } else {
-            const ray_t* root = x;                 /* the owner of the width class */
-            while ((root->attrs & RAY_ATTR_SLICE) && root->slice_parent)
-                root = root->slice_parent;
-            nil_ctx_t c = { .base = ray_data(x), .out = o, .type = x->type,
-                            .attrs = root->attrs };
-            ray_pool_t* pool = ray_pool_get();
-            if (ray_pool_par_dispatch_ok(pool, n, RAY_PARALLEL_THRESHOLD))
-                ray_pool_dispatch(pool, nil_range_fn, &c, n);
-            else
-                nil_range_fn(&c, 0, 0, n);
+        /* Bits out; a vector that holds no null is all false at once */
+        if (x->type != RAY_LIST && !ray_vec_may_have_nulls(x))
+            return ray_bits_const(ray_len(x), false);
+        /* a resident payload (plain, Codes, View) takes the typed loops;
+         * a decoding encoding is read per row, never decoded whole */
+        nil_ctx_t c = { .x = x, .base = NULL, .type = x->type, .sym_w = ray_sym_w(x) };
+        if (x->type != RAY_LIST && !RAY_VENC_DECODES(x->enc)) {
+            c.base = ray_data(x);
+            if (!c.base && ray_len(x)) return ray_error("oom", NULL);
         }
-        out->len = n;
-        return out;
+        return ray_bits_build(ray_len(x), nil_fill, &c, x->type != RAY_LIST);
     }
     return ray_bool(false);
 }
@@ -3500,7 +3586,9 @@ typedef struct {
     int64_t  n;
     int64_t  chunk_rows;
     int64_t* chunk_counts;   /* popcount, then exclusive-prefix offsets */
-    int64_t* out;            /* emit-phase output (NULL during count) */
+    void*    out;            /* emit-phase output (NULL during count) */
+    uint8_t  lw;             /* out's element bytes: 8 (I64) or a Packed lane width */
+    int64_t  base;           /* subtracted from each position (Packed: the first) */
 } where_ctx_t;
 
 /* Dispatched via ray_pool_dispatch_n — each task is ONE chunk ([i,i+1)). */
@@ -3517,8 +3605,35 @@ static void where_count_fn(void* ctxp, uint32_t wid, int64_t start, int64_t end)
     }
 }
 
-/* Word-at-a-time zero skip: sparse masks — the common WHERE shape —
- * run at memory speed, falling to per-byte only inside a live word. */
+/* Rows [lo, hi) of the mask's true positions (less base) into out from j as
+ * elements of type T.  Word-at-a-time zero skip: sparse masks — the common
+ * WHERE shape — run at memory speed, falling to per-byte only inside a live
+ * word. */
+#define WHERE_EMIT(T) do {                                                      \
+        T* o = (T*)out;                                                         \
+        int64_t i = lo, h8 = lo + ((hi - lo) & ~7LL);                           \
+        for (; i < h8; i += 8) {                                                \
+            uint64_t w;                                                         \
+            memcpy(&w, data + i, 8);                                            \
+            if (!w) continue;                                                   \
+            for (int64_t k = 0; k < 8; k++)                                     \
+                if (data[i + k]) o[j++] = (T)(i + k - base);                    \
+        }                                                                       \
+        for (; i < hi; i++)                                                     \
+            if (data[i]) o[j++] = (T)(i - base);                                \
+    } while (0)
+
+static void where_emit_range(const uint8_t* data, int64_t lo, int64_t hi, void* out,
+                             uint8_t lw, int64_t base, int64_t j) {
+    switch (lw) {
+    case 1:  WHERE_EMIT(uint8_t);  break;
+    case 2:  WHERE_EMIT(uint16_t); break;
+    case 4:  WHERE_EMIT(uint32_t); break;
+    default: WHERE_EMIT(int64_t);  break;
+    }
+}
+#undef WHERE_EMIT
+
 static void where_emit_fn(void* ctxp, uint32_t wid, int64_t start, int64_t end) {
     (void)wid;
     where_ctx_t* c = (where_ctx_t*)ctxp;
@@ -3526,18 +3641,7 @@ static void where_emit_fn(void* ctxp, uint32_t wid, int64_t start, int64_t end) 
         int64_t lo = ch * c->chunk_rows;
         int64_t hi = lo + c->chunk_rows;
         if (hi > c->n) hi = c->n;
-        int64_t j = c->chunk_counts[ch];
-        int64_t i = lo;
-        int64_t h8 = lo + ((hi - lo) & ~7LL);
-        for (; i < h8; i += 8) {
-            uint64_t w;
-            memcpy(&w, c->data + i, 8);
-            if (!w) continue;
-            for (int64_t k = 0; k < 8; k++)
-                if (c->data[i + k]) c->out[j++] = i + k;
-        }
-        for (; i < hi; i++)
-            if (c->data[i]) c->out[j++] = i;
+        where_emit_range(c->data, lo, hi, c->out, c->lw, c->base, c->chunk_counts[ch]);
     }
 }
 
@@ -3547,15 +3651,54 @@ static inline bool where_cancelled(ray_pool_t* pool) {
            RAY_UNLIKELY(atomic_load_explicit(&pool->cancelled, memory_order_relaxed));
 }
 
-ray_t* ray_where_fn(ray_t* x) {
+/* The result of `where` over n mask bytes with cnt true rows: with `enc`, a
+ * Range for one run of rows and Packed lanes over the first true row (the
+ * width from the last one, both found from the ends) otherwise; plain I64
+ * positions without it or when no lane fits.  *lw / *base: how to write it. */
+static ray_t* where_result(const uint8_t* data, int64_t n, int64_t cnt, bool enc,
+                           uint8_t* lw, int64_t* base) {
+    *lw = 8; *base = 0;
+    if (enc && cnt > 0) {
+        int64_t first = 0, last = n - 1;
+        while (!data[first]) first++;
+        while (!data[last]) last--;
+        if (cnt > 1 && last - first + 1 == cnt) {
+            ray_t* r = ray_range_try(RAY_I64, first, 1, cnt);
+            if (r) { *lw = 0; return r; }
+        }
+        uint8_t w = ray_packed_width(RAY_I64, first, last);
+        if (w) {
+            ray_t* r = ray_packed_new(RAY_I64, w, first, cnt);
+            if (r && !RAY_IS_ERR(r)) ray_packed_set_stats(r, first, last, false);
+            *lw = w; *base = first;
+            return r;
+        }
+    }
+    ray_t* r = ray_vec_new(RAY_I64, cnt);
+    if (r && !RAY_IS_ERR(r)) r->len = cnt;
+    return r;
+}
+
+/* (where mask): positions of the true rows.  `enc` (the builtin): the
+ * result in the narrowest encoding it can prove (where_result); internal
+ * callers read plain I64 positions. */
+static ray_t* where_impl(ray_t* x, bool enc) {
     if (!ray_is_vec(x) || x->type != RAY_BOOL) {
         ray_t* el_ = ray_empty_list_as(x, RAY_BOOL);   /* (list): as the empty B8 vector (#1790) */
-        if (el_) { ray_t* r_ = ray_where_fn(el_); ray_release(el_); return r_; }
+        if (el_) { ray_t* r_ = where_impl(el_, enc); ray_release(el_); return r_; }
         return ray_error("type", "where: argument must be a B8 vector, got %s%s",
                          ray_type_name(x->type), ray_is_atom(x) ? " atom" : "");
     }
+    /* Bits: positions from the words, ALL segments as runs (vec/bits.h) */
+    if (RAY_UNLIKELY(ray_is_bits(x))) {
+        if (enc) return ray_bits_where_enc(x);
+        return ray_bits_where(x);
+    }
     const uint8_t* data = (const uint8_t*)ray_data(x);
     int64_t n = x->len;
+    if (!data && n) return ray_error("oom", NULL);   /* a decode that failed */
+    uint8_t lw;
+    int64_t base;
 
     ray_pool_t* pool = ray_pool_get();
     if (ray_pool_par_dispatch_ok(pool, n, RAY_PARALLEL_THRESHOLD)) {
@@ -3583,9 +3726,11 @@ ray_t* ray_where_fn(ray_t* x) {
                 chunk_counts[ch] = cum;
                 cum += v;
             }
-            ray_t* result = ray_vec_new(RAY_I64, cum);
-            if (RAY_IS_ERR(result)) { ray_release(cc_hdr); return result; }
-            wc.out = (int64_t*)ray_data(result);
+            ray_t* result = where_result(data, n, cum, enc, &lw, &base);
+            if (!result || RAY_IS_ERR(result) || lw == 0) { ray_release(cc_hdr); return result ? result : ray_error("oom", NULL); }
+            wc.out = (void*)result->data;
+            wc.lw = lw;
+            wc.base = base;
             ray_pool_dispatch_n(pool, where_emit_fn, &wc, (uint32_t)n_chunks);
             ray_release(cc_hdr);
             if (where_cancelled(pool)) { ray_release(result); return ray_error("cancel", NULL); }
@@ -3599,27 +3744,14 @@ ray_t* ray_where_fn(ray_t* x) {
      * a mispredict-prone compare per element. */
     int64_t cnt = 0;
     for (int64_t i = 0; i < n; i++) cnt += (data[i] != 0);
-    ray_t* result = ray_vec_new(RAY_I64, cnt);
-    if (RAY_IS_ERR(result)) return result;
-    int64_t* out = (int64_t*)ray_data(result);
-    int64_t j = 0;
-    /* Emit pass: skip zero 8-byte lanes word-at-a-time (sparse masks —
-     * the common WHERE shape — run at memory speed), fall to per-byte
-     * only inside a live word. */
-    int64_t i = 0;
-    int64_t n8 = n & ~7LL;
-    for (; i < n8; i += 8) {
-        uint64_t w;
-        memcpy(&w, data + i, 8);
-        if (!w) continue;
-        for (int64_t k = 0; k < 8; k++)
-            if (data[i + k]) out[j++] = i + k;
-    }
-    for (; i < n; i++)
-        if (data[i]) out[j++] = i;
-    result->len = cnt;
+    ray_t* result = where_result(data, n, cnt, enc, &lw, &base);
+    if (!result || RAY_IS_ERR(result) || lw == 0) return result ? result : ray_error("oom", NULL);
+    where_emit_range(data, 0, n, (void*)result->data, lw, base, 0);
     return result;
 }
+
+ray_t* ray_where_fn(ray_t* x)    { return where_impl(x, true); }
+ray_t* ray_where_plain(ray_t* x) { return where_impl(x, false); }
 
 /* (group vec) -> dict mapping each unique value to its indices */
 /* ---------------------------------------------------------------------------
@@ -4019,11 +4151,78 @@ static ray_t* group_idx_fail(ray_t** idx_vecs, int64_t ngroups, group_ht_t* ht,
     return ray_error("oom", NULL);
 }
 
-ray_t* ray_group_indices_fn(ray_t* x) {
+/* group of a Bits vector: at most two groups, first-occurrence order, the
+ * rows of each from the words (no decode). */
+static ray_t* bits_group_indices(ray_t* x, bool enc) {
+    int64_t n = x->len, c = ray_bits_count(x);
+    bool first = ray_bits_get(x, 0);
+    int64_t ng = (c == 0 || c == n) ? 1 : 2;
+    ray_t* keys = ray_bits_new(ng);
+    if (!keys || RAY_IS_ERR(keys)) return keys ? keys : ray_error("oom", NULL);
+    ray_bits_words(keys)[0] = ng == 1 ? (uint64_t)first : first ? 1u : 2u;   /* [first] / [first !first] */
+    ray_bits_finish(keys);
+    ray_t* rows[2] = { NULL, NULL };                 /* [0] the false rows, [1] the true rows */
+    if (c > 0) rows[1] = enc ? ray_bits_where_enc(x) : ray_bits_where(x);
+    if (c < n) {
+        ray_t* nx = ray_bits_not(x);
+        rows[0] = (nx && !RAY_IS_ERR(nx)) ? (enc ? ray_bits_where_enc(nx) : ray_bits_where(nx)) : nx;
+        if (nx && !RAY_IS_ERR(nx)) ray_release(nx);
+    }
+    ray_t* vals = ray_list_new(ng);
+    bool ok = vals && !RAY_IS_ERR(vals);
+    for (int g = 0; ok && g < ng; g++) {
+        ray_t* r = rows[g == 0 ? first : !first];
+        ok = r && !RAY_IS_ERR(r);
+        if (ok) { vals = ray_list_append_take(vals, r); ok = !RAY_IS_ERR(vals); }
+    }
+    for (int k = 0; k < 2; k++) {
+        if (rows[k] && RAY_IS_ERR(rows[k])) ray_error_free(rows[k]);
+        else if (rows[k]) ray_release(rows[k]);
+    }
+    if (!ok) {
+        ray_release(keys);
+        if (vals && !RAY_IS_ERR(vals)) ray_release(vals);
+        else ray_error_free(vals);
+        return ray_error("oom", NULL);
+    }
+    return ray_dict_new(keys, vals);
+}
+
+/* (group x): each distinct value's rows.  `enc` (the builtin): each
+ * group's rows as Packed positions where the producing loop bounds them
+ * (the parallel layout, Bits and Packed keys); internal callers read plain
+ * I64 rows.  The serial paths below append rows one at a time and keep
+ * them plain (narrowing them would be a second pass). */
+static ray_t* group_impl(ray_t* x, bool enc) {
+    RAY_GATHER_CALL_PLAIN(x, group_impl(x, enc));
     if (!ray_is_vec(x) && x->type != RAY_LIST)
         return ray_error("type", "group: argument must be a vector or list, got %s", ray_type_name(x->type));
     int64_t n = x->len;
-    ray_t* parallel = agg_group_indices(x);
+    if (RAY_UNLIKELY(ray_is_bits(x)) && n > 0) return bits_group_indices(x, enc);
+    /* Packed over 1 / 2-byte lanes: each lane its own slot, no hash */
+    /* 4-byte lanes on a pool the parallel grouping serves: it runs over a
+     * plain copy made for this call (never the pinned decode), each group's
+     * rows still Packed positions; the lane map below is single-threaded */
+    if (RAY_UNLIKELY(ray_is_packed(x)) && ray_packed_lw(x) == 4 && n <= INT32_MAX) {
+        ray_pool_t* pool = ray_pool_get();
+        if (ray_pool_par_dispatch_ok(pool, n, RAY_PARALLEL_THRESHOLD) && ray_pool_total_workers(pool) >= 4) {
+            ray_t* xd = ray_packed_decode_par(x);
+            if (!xd || RAY_IS_ERR(xd)) return xd ? xd : ray_error("oom", NULL);
+            ray_t* r = agg_group_indices(xd, enc);
+            ray_release(xd);
+            if (r) return r;
+        }
+    }
+    if (RAY_UNLIKELY(ray_is_lanes(x))) { ray_t* r = ray_packed_group(x, enc); if (r) return r; }   /* Dict: keys over its dictionary */
+    if (RAY_UNLIKELY(ray_is_runs(x))) { ray_t* r = ray_runs_group(x); if (r) return r; }   /* ascending runs: a group per run */
+    if (RAY_UNLIKELY(ray_is_vdictb(x))) {           /* sub-byte codes: through byte codes */
+        ray_t* w = ray_vdictb_widen(x);
+        if (!w || RAY_IS_ERR(w)) return w ? w : ray_error("oom", NULL);
+        ray_t* r = ray_packed_group(w, enc);
+        ray_release(w);
+        if (r) return r;
+    }
+    ray_t* parallel = agg_group_indices(x, enc);
     if (parallel) return parallel;
     if (n == 0) {
         ray_t* keys = ray_list_new(0);
@@ -4254,7 +4453,7 @@ ray_t* ray_group_indices_fn(ray_t* x) {
     if (x->type == RAY_STR) {
         ray_t* owner = x;
         int64_t off = 0;
-        if (x->attrs & RAY_ATTR_SLICE) {
+        if (ray_is_view(x)) {
             owner = x->slice_parent;
             off = x->slice_offset;
         }
@@ -4387,11 +4586,11 @@ ray_t* ray_group_indices_fn(ray_t* x) {
         }
         int64_t v;
         /* SYM columns have an adaptive dictionary-index width (W8/W16/W32/W64
-         * in attrs); read through ray_read_sym rather than assuming W64, or a
+         * in its enc); read through ray_read_sym rather than assuming W64, or a
          * narrow-width column (e.g. a few distinct exchanges => W8) is read at
          * an 8-byte stride and walks off the end of the buffer. */
         if (x->type == RAY_SYM)
-            v = ray_read_sym(ray_data(x), i, x->type, x->attrs);
+            v = ray_read_sym(ray_data(x), i, x->type, ray_sym_w(x));
         else if (x->type == RAY_I64 || x->type == RAY_TIMESTAMP ||
                  x->type == RAY_TIMESPAN)
             v = ((int64_t*)ray_data(x))[i];
@@ -4573,6 +4772,10 @@ ray_t* ray_group_indices_fn(ray_t* x) {
     ray_free(ivblock);
     return ray_dict_new(keys_vec, vals_lst);
 }
+
+ray_t* ray_group_indices_fn(ray_t* x) { return group_impl(x, false); }
+ray_t* ray_group_fn(ray_t* x)         { return group_impl(x, true); }
+
 
 static ray_t* str_vec_concat_atom(ray_t* vec, ray_t* atom, bool atom_first) {
     const char* ap = ray_str_ptr(atom);
@@ -4897,7 +5100,7 @@ ray_t* ray_concat_fn(ray_t* a, ray_t* b) {
                 k = ((ray_t**)ray_data(bk))[i];
             } else if (bk->type == RAY_SYM) {
                 k_storage.type = -RAY_SYM;
-                k_storage.i64  = ray_read_sym(ray_data(bk), i, RAY_SYM, bk->attrs);
+                k_storage.i64  = ray_read_sym(ray_data(bk), i, RAY_SYM, ray_sym_w(bk));
                 k = &k_storage;
             } else if (bk->type == RAY_I64 || bk->type == RAY_TIMESTAMP) {
                 k_storage.type = -bk->type;
@@ -5022,13 +5225,14 @@ ray_t* ray_concat_fn(ray_t* a, ray_t* b) {
  * stretches, each built once, to the same answer:
  *   - a run of vectors and atoms of one type T, while the result is a T
  *     vector (or the first item, a T atom): the T vector of all their
- *     cells, with the null flag, the float null bits, the width bits and
+ *     cells, with the null flag, the float null bits, the symbol width and
  *     the symbol domain concat leaves (raze_typed_run);
  *   - once the result is a list: every later list, vector or atom only adds
  *     to it, its cells retained, its elements boxed, itself retained, as
  *     concat does (raze_list_tail);
- *   - anything else (strings, slices, symbols of two domains, dicts,
- *     tables, a change of type, an error) is one concat, as before. */
+ *   - anything else (strings, views and the other encoded vectors, symbols
+ *     of two domains, dicts, tables, a change of type, an error) is one
+ *     concat, as before: concat keeps an encoding where it can. */
 
 /* raze copies a vector's cells, or a list's cell pointers, again for each
  * item that holds it: a part held by several items is charged its bytes
@@ -5044,7 +5248,7 @@ __attribute__((noinline)) static bool raze_parts_repeat_over(ray_t* r, ray_t** i
         ray_t* x = i < 0 ? r : items[i];
         if (!x || RAY_IS_ERR(x) || x->rc == 1 || x->type < 0) continue;
         uint64_t esz = x->type == RAY_LIST ? sizeof(ray_t*)
-                     : ray_is_vec(x) ? ray_sym_elem_size(x->type, x->attrs) : 0;
+                     : ray_is_vec(x) ? ray_sym_elem_size(x->type, ray_sym_w(x)) : 0;
         if (esz) over = ray_dup_copy(&dup, x, (uint64_t)x->len * esz);
     }
     ray_dup_copy_end(&dup);
@@ -5097,7 +5301,8 @@ static bool raze_run_member(const ray_t* x, int8_t t, struct ray_sym_domain_s** 
         *atom = true;
         return true;
     }
-    if (x->type != t || (x->attrs & RAY_ATTR_SLICE)) return false;
+    /* a view or an encoded vector (resident cells only) is concat's */
+    if (x->type != t || (x->enc & RAY_VENC_NONRESIDENT)) return false;
     if (t == RAY_SYM) {
         struct ray_sym_domain_s* d = ray_sym_vec_domain((ray_t*)x);
         if (*dom && d != *dom) return false;
@@ -5113,13 +5318,13 @@ __attribute__((noinline)) static ray_t* raze_typed_run(ray_t* r, ray_t** items, 
                              struct ray_sym_domain_s* dom, bool any_atom) {
     bool r_atom = r->type < 0;
     int64_t total = r_atom ? 1 : r->len;
-    uint8_t wbits = r_atom ? 0 : (r->attrs & RAY_SYM_W_MASK);   /* SYM: widest wins */
+    uint8_t wbits = r_atom ? 0 : ray_sym_w(r);   /* SYM: widest wins */
     for (int64_t i = k; i < j; i++) {
         ray_t* x = items[i];
         if (x->type < 0) { total += 1; continue; }
         total += x->len;
-        if (t == RAY_SYM && ray_sym_elem_size(RAY_SYM, x->attrs) > ray_sym_elem_size(RAY_SYM, wbits))
-            wbits = x->attrs & RAY_SYM_W_MASK;
+        if (t == RAY_SYM && ray_sym_elem_size(RAY_SYM, ray_sym_w(x)) > ray_sym_elem_size(RAY_SYM, wbits))
+            wbits = ray_sym_w(x);
     }
     /* a vector held by several items is copied again for each (#1657) */
     if (RAY_UNLIKELY((uint64_t)total * 16 > RAY_DUP_BUDGET) &&   /* 16: the widest cell */
@@ -5148,28 +5353,28 @@ __attribute__((noinline)) static ray_t* raze_typed_run(ray_t* r, ray_t** items, 
         bool zero = false, flag = false;
         bool prev_atom = r_atom;
         if (r_atom) {
-            ray_write_sym(dst, pos++, (uint64_t)r->i64, RAY_SYM, out->attrs);
+            ray_write_sym(dst, pos++, (uint64_t)r->i64, RAY_SYM, ray_sym_w(out));
             zero = r->i64 == 0;
         } else {
             for (int64_t c = 0; c < r->len; c++) {
-                int64_t v = ray_read_sym(ray_data(r), c, RAY_SYM, r->attrs);
+                int64_t v = ray_read_sym(ray_data(r), c, RAY_SYM, ray_sym_w(r));
                 zero |= v == 0;
-                ray_write_sym(dst, pos++, (uint64_t)v, RAY_SYM, out->attrs);
+                ray_write_sym(dst, pos++, (uint64_t)v, RAY_SYM, ray_sym_w(out));
             }
         }
         for (int64_t i = k; i < j; i++) {
             ray_t* x = items[i];
             if (x->type < 0) {
-                ray_write_sym(dst, pos++, (uint64_t)x->i64, RAY_SYM, out->attrs);
+                ray_write_sym(dst, pos++, (uint64_t)x->i64, RAY_SYM, ray_sym_w(out));
                 flag = prev_atom ? (RAY_ATOM_IS_NULL(r) || RAY_ATOM_IS_NULL(x)) : true;
                 zero |= x->i64 == 0;
                 prev_atom = false;
                 continue;
             }
             for (int64_t c = 0; c < x->len; c++) {
-                int64_t v = ray_read_sym(ray_data(x), c, RAY_SYM, x->attrs);
+                int64_t v = ray_read_sym(ray_data(x), c, RAY_SYM, ray_sym_w(x));
                 zero |= v == 0;
-                ray_write_sym(dst, pos++, (uint64_t)v, RAY_SYM, out->attrs);
+                ray_write_sym(dst, pos++, (uint64_t)v, RAY_SYM, ray_sym_w(out));
             }
             flag = prev_atom ? true : zero;
             prev_atom = false;
@@ -5184,7 +5389,8 @@ __attribute__((noinline)) static ray_t* raze_typed_run(ray_t* r, ray_t** items, 
      * nulls, and rewrites nothing.  A step of two vectors, when either may
      * hold nulls, rewrites every null cell of both as the canonical null
      * (it changes bits only for a float NaN with another payload) and sets
-     * the flag when it found one; it carries the first vector's width bits.
+     * the flag when it found one.  A fixed-width vector's width is its type
+     * (a symbol width rides the encoding), so the flag is all it carries.
      * The result so far is checked once per step from where the last such
      * rewrite of it ended, so each cell is read a bounded number of times. */
     uint8_t esz = ray_elem_size(t);
@@ -5193,7 +5399,6 @@ __attribute__((noinline)) static ray_t* raze_typed_run(ray_t* r, ray_t** items, 
     bool flag, sent;           /* the result's null flag; a cell of it reads as null under the flag */
     bool orig = !r_atom;       /* the result so far is still the first item itself */
     int64_t canon = 0;         /* cells below this were rewritten under the flag */
-    uint8_t w = 0;
     if (r_atom) {
         raze_atom_cell(r, t, dst);
         pos = 1;
@@ -5203,7 +5408,6 @@ __attribute__((noinline)) static ray_t* raze_typed_run(ray_t* r, ray_t** items, 
         memcpy(dst, ray_data(r), (size_t)r->len * esz);
         pos = r->len;
         flag = ray_vec_may_have_nulls(r);
-        w = r->attrs & RAY_SYM_W_MASK;
         sent = false;
         for (int64_t c = 0; c < r->len && !sent; c++) sent = ray_raw_is_null(t, 0, dst, c);
     }
@@ -5216,13 +5420,11 @@ __attribute__((noinline)) static ray_t* raze_typed_run(ray_t* r, ray_t** items, 
             pos += 1;
             flag = prev_atom ? (RAY_ATOM_IS_NULL(r) || RAY_ATOM_IS_NULL(x))
                              : (RAY_ATOM_IS_NULL(x) || flag);
-            w = 0;
         } else {
             memcpy(dst + at * esz, ray_data(x), (size_t)x->len * esz);
             pos += x->len;
             if (prev_atom) {   /* the first atom and a vector */
                 flag = RAY_ATOM_IS_NULL(r) || ray_vec_may_have_nulls(x);
-                w = 0;
             } else {
                 bool cond = flag || ray_vec_may_have_nulls(x);
                 bool found = false;
@@ -5240,14 +5442,13 @@ __attribute__((noinline)) static ray_t* raze_typed_run(ray_t* r, ray_t** items, 
                         if (ray_vec_is_null(x, c)) { found = true; ray_vec_set_null_checked(out, at + c, true); }
                 }
                 flag = found;
-                /* w: the first vector's width bits, kept */
             }
         }
         for (int64_t c = at; c < pos && !sent; c++) sent = ray_raw_is_null(t, 0, dst, c);
         orig = false;
         prev_atom = false;
     }
-    out->attrs = (uint8_t)(w | (flag ? RAY_ATTR_HAS_NULLS : 0));
+    out->attrs = (uint8_t)(flag ? RAY_ATTR_HAS_NULLS : 0);
     return out;
 }
 
@@ -5310,7 +5511,7 @@ __attribute__((noinline)) static ray_t* raze_fold(ray_t** items, int64_t n) {
             else { next = raze_list_tail(r, items, k, j); k = j; }
         } else {
             int8_t t = (r->type < 0 && k == 1) ? raze_run_type((int8_t)-r->type)
-                     : (r->type > 0 && !(r->attrs & RAY_ATTR_SLICE)) ? raze_run_type(r->type) : 0;
+                     : (r->type > 0 && !(r->enc & RAY_VENC_NONRESIDENT)) ? raze_run_type(r->type) : 0;
             struct ray_sym_domain_s* dom = NULL;
             bool any_atom = r->type < 0;
             if (t == RAY_SYM && r->type > 0) dom = ray_sym_vec_domain(r);
@@ -5435,7 +5636,9 @@ ray_t* ray_raze_fn(ray_t* x) {
             int64_t pos = 0;
             for (int64_t i = 0; i < n; i++) {
                 int64_t k = items[i]->len;
-                if (k > 0) memcpy(dst + pos * esz, ray_data(items[i]), (size_t)k * esz);
+                /* a Range / Const / Packed piece: its rows generated into place */
+                if (k > 0 && ray_is_fill(items[i])) ray_fill_rows(items[i], 0, k, dst + pos * esz);
+                else if (k > 0) memcpy(dst + pos * esz, ray_data(items[i]), (size_t)k * esz);
                 pos += k;
             }
             return out;
@@ -5615,6 +5818,27 @@ static ray_t* within_cmp(ray_binary_fn fn, uint16_t op, ray_t* a, ray_t* b) {
     return ray_is_atom(a) ? fn(a, b) : atomic_map_binary_op(fn, op, a, b);
 }
 
+/* within over one block of rows as bytes (the ray_bits_build fill). */
+typedef struct { int8_t t; const void* d; const void* r; } within_ctx_t;
+static bool within_fill(void* vc, int64_t start, int64_t rows, uint8_t* out) {
+    const within_ctx_t* c = (const within_ctx_t*)vc;
+#define WITHIN_LOOP(T) do { const T* d = (const T*)c->d + start;                   \
+        T lo = ((const T*)c->r)[0], hi = ((const T*)c->r)[1];                      \
+        for (int64_t i = 0; i < rows; i++) out[i] = (d[i] >= lo && d[i] <= hi); } while (0)
+    if (c->t == RAY_I64)      WITHIN_LOOP(int64_t);
+    else if (c->t == RAY_F64) WITHIN_LOOP(double);
+    else                      WITHIN_LOOP(int32_t);
+#undef WITHIN_LOOP
+    return true;
+}
+
+/* ray_vdict_map_bool's op for (within v range): the dictionary's answers. */
+static ray_t* vdict_within_apply(void* ctx, ray_t* plain) {
+    ray_t* r = ray_within_fn(plain, (ray_t*)ctx);
+    if (r && !RAY_IS_ERR(r) && ray_is_lazy(r)) r = ray_lazy_materialize(r);
+    return r;
+}
+
 ray_t* ray_within_fn(ray_t* vals, ray_t* range) {
     bool rvec = ray_is_vec(range) || range->type == RAY_LIST;
     if (vals->type == RAY_LIST && vals->len == 0 && ray_is_vec(range)) {
@@ -5627,32 +5851,47 @@ ray_t* ray_within_fn(ray_t* vals, ray_t* range) {
     if (range->len != 2)
         return ray_error("length", "within: range must have 2 elements, got %lld", (long long)range->len);
 
+    if (RAY_UNLIKELY(ray_is_vec(range) && (ray_is_fill(range) || ray_is_bits(range)))) {   /* the two bounds as a plain pair */
+        ray_t* p = ray_is_bits(range) ? ray_bits_decode(range) : ray_fill_decode(range);
+        if (!p || RAY_IS_ERR(p)) return p ? p : ray_error("oom", NULL);
+        ray_t* r = ray_within_fn(vals, p);
+        ray_release(p);
+        return r;
+    }
+    /* Packed vals, bounds of its type: a lane-range test, Bits out; Delta
+     * vals: whole blocks from their bounds, two searches when ascending */
+    if (RAY_UNLIKELY(ray_is_vec(vals) && (ray_is_packed(vals) || ray_is_delta(vals))) && range->type == vals->type) {
+        int al = 0, ah = 0;
+        ray_t* lo = collection_elem(range, 0, &al);
+        ray_t* hi = collection_elem(range, 1, &ah);
+        ray_t* r = (lo && !RAY_IS_ERR(lo) && hi && !RAY_IS_ERR(hi))
+                 ? (ray_is_delta(vals) ? ray_delta_within(vals, lo, hi) : ray_packed_within(vals, lo, hi)) : NULL;
+        if (al && lo && !RAY_IS_ERR(lo)) ray_release(lo);
+        if (ah && hi && !RAY_IS_ERR(hi)) ray_release(hi);
+        if (r) return r;
+    }
+    if (RAY_UNLIKELY(ray_is_vec(vals) && ray_is_dict_any(vals))) {       /* each dictionary entry once, Bits out */
+        ray_t* r = ray_vdict_map_bool(vals, vdict_within_apply, range, true);
+        if (r) return r;
+    }
+    if (RAY_UNLIKELY(ray_is_vec(vals) && ray_is_runs(vals))) {           /* each run value once, whole runs */
+        ray_t* r = ray_runs_map_bool(vals, vdict_within_apply, range, true);
+        if (r) return r;
+    }
+    if (RAY_UNLIKELY(ray_is_vec(vals) && ray_is_fill(vals))) {           /* rows in a plain copy for this call */
+        ray_t* p = ray_fill_decode(vals);
+        if (!p || RAY_IS_ERR(p)) return p ? p : ray_error("oom", NULL);
+        ray_t* r = ray_within_fn(p, range);
+        ray_release(p);
+        return r;
+    }
     int8_t vt = vals->type;
     if (ray_is_vec(vals) && vt == range->type &&
         (vt == RAY_I64 || vt == RAY_I32 || vt == RAY_DATE || vt == RAY_TIME ||
          (vt == RAY_F64 && !ray_vec_is_null(range, 0) && !ray_vec_is_null(range, 1)))) {
-        int64_t n = vals->len;
-        ray_t* result = ray_vec_new(RAY_BOOL, n);
-        if (RAY_IS_ERR(result)) return result;
-        bool* out = (bool*)ray_data(result);
-        if (vt == RAY_I64) {
-            int64_t* d = (int64_t*)ray_data(vals);
-            int64_t* r = (int64_t*)ray_data(range);
-            int64_t lo = r[0], hi = r[1];
-            for (int64_t i = 0; i < n; i++) out[i] = (d[i] >= lo && d[i] <= hi);
-        } else if (vt == RAY_F64) {
-            double* d = (double*)ray_data(vals);
-            double* r = (double*)ray_data(range);
-            double lo = r[0], hi = r[1];
-            for (int64_t i = 0; i < n; i++) out[i] = (d[i] >= lo && d[i] <= hi);
-        } else {
-            int32_t* d = (int32_t*)ray_data(vals);
-            int32_t* r = (int32_t*)ray_data(range);
-            int32_t lo = r[0], hi = r[1];
-            for (int64_t i = 0; i < n; i++) out[i] = (d[i] >= lo && d[i] <= hi);
-        }
-        result->len = n;
-        return result;
+        within_ctx_t c = { .t = vt, .d = ray_data(vals), .r = ray_data(range) };
+        if (vals->len && (!c.d || !c.r)) return ray_error("oom", NULL);
+        return ray_bits_build(vals->len, within_fill, &c, true);   /* Bits out */
     }
 
     ray_t* i0 = ray_i64(0);

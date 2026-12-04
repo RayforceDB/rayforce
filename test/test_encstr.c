@@ -176,7 +176,7 @@ static const char* gen_hc(int64_t i, char* b) { snprintf(b, 64, "category number
 static int st_desc_enc(const char* path, int64_t vec, ray_enc_desc_t* out) {
     FILE* f = fopen(path, "rb"); if (!f) return -1;
     int64_t c = vec / 64, j = vec % 64;
-    uint64_t off; fseek(f, 96 + c * 64, SEEK_SET); if (fread(&off, 8, 1, f) != 1) { fclose(f); return -1; }
+    uint64_t off; fseek(f, RAY_ENC_DIR_OFF + c * 64, SEEK_SET); if (fread(&off, 8, 1, f) != 1) { fclose(f); return -1; }
     ray_enc_desc_t d; fseek(f, (long)(off + (uint64_t)j * 48), SEEK_SET);
     int ok = fread(&d, 1, 48, f) == 48;
     fclose(f);
@@ -187,14 +187,14 @@ static int st_desc_enc(const char* path, int64_t vec, ray_enc_desc_t* out) {
 static ray_enc_hdr_t st_hdr(const char* path) {
     ray_enc_hdr_t eh; memset(&eh, 0, sizeof eh);
     FILE* f = fopen(path, "rb"); if (!f) return eh;
-    fseek(f, 32, SEEK_SET); if (fread(&eh, 1, 64, f) != 64) memset(&eh, 0, sizeof eh);
+    fseek(f, RAY_ENC_HDR_OFF, SEEK_SET); if (fread(&eh, 1, 64, f) != 64) memset(&eh, 0, sizeof eh);
     fclose(f);
     return eh;
 }
 static ray_enc_dirent_t st_dirent(const char* path, int64_t c) {
     ray_enc_dirent_t de; memset(&de, 0, sizeof de);
     FILE* f = fopen(path, "rb"); if (!f) return de;
-    fseek(f, 96 + c * 64, SEEK_SET); if (fread(&de, 1, 64, f) != 64) memset(&de, 0, sizeof de);
+    fseek(f, RAY_ENC_DIR_OFF + c * 64, SEEK_SET); if (fread(&de, 1, 64, f) != 64) memset(&de, 0, sizeof de);
     fclose(f);
     return de;
 }
@@ -741,7 +741,7 @@ static test_result_t test_dict_equals_gen0(void) {
     ray_t* a = ray_table_col(t0, sym);
     TEST_ASSERT_TRUE(a && !RAY_IS_ERR(a));
     TEST_ASSERT_EQ_I(ray_index_kind(a), RAY_IDX_DICT);
-    ray_index_t* x = ray_index_payload(a->index);
+    ray_index_t* x = ray_index_payload(ray_vec_index(a));
     ray_col_meta_t mt;
     TEST_ASSERT_TRUE(ray_table_col_meta(t2, sym, &mt));
     TEST_ASSERT_EQ_I(mt.index_kind, RAY_IDX_DICT);                 /* recorded: metadata, no decode */
@@ -776,7 +776,7 @@ static test_result_t test_dict_equals_gen0(void) {
     ray_t* m = ray_table_col(t2, sym);
     TEST_ASSERT_TRUE(m && !RAY_IS_ERR(m));
     TEST_ASSERT_EQ_I(ray_index_kind(m), RAY_IDX_DICT);
-    ray_index_t* y = ray_index_payload(m->index);
+    ray_index_t* y = ray_index_payload(ray_vec_index(m));
     TEST_ASSERT_TRUE(y->u.dict.codes == cv);
     TEST_ASSERT_EQ_I(y->u.dict.n_distinct, x->u.dict.n_distinct);
     TEST_ASSERT_TRUE(memcmp(ray_data(y->u.dict.first_occ), ray_data(x->u.dict.first_occ), 300 * 4) == 0);
@@ -836,8 +836,8 @@ static test_result_t test_dict_variants(void) {
         col = ray_table_col(t, ray_sym_intern("s", 1));
         TEST_ASSERT_TRUE(col && !RAY_IS_ERR(col));
         TEST_ASSERT_EQ_I(ray_index_kind(col), RAY_IDX_DICT);
-        TEST_ASSERT_EQ_I(!!(ray_index_payload(col->index)->markers & RAY_MARK_UNIQUE), vs[d].unique);
-        TEST_ASSERT_EQ_I(ray_index_payload(col->index)->u.dict.n_distinct, 70000);
+        TEST_ASSERT_EQ_I(!!(ray_index_payload(ray_vec_index(col))->markers & RAY_MARK_UNIQUE), vs[d].unique);
+        TEST_ASSERT_EQ_I(ray_index_payload(ray_vec_index(col))->u.dict.n_distinct, 70000);
         st_unhold(t, NULL); ray_release(t);
         char qa[700];                                     /* .attr.get equal to the source's */
         snprintf(qa, sizeof qa, "(== (count (.attr.get %s)) (count (.attr.get (at (.db.splayed.get \"%s%s/\") 's))))",
@@ -901,7 +901,7 @@ static test_result_t test_dict_inband_nulls(void) {
     TEST_ASSERT_TRUE(d && d->ent->null_code == 0);
     ray_t* a = ray_table_col(t0, sym);
     TEST_ASSERT_TRUE(a && !RAY_IS_ERR(a));
-    ray_index_t* x = ray_index_payload(a->index);
+    ray_index_t* x = ray_index_payload(ray_vec_index(a));
     TEST_ASSERT_EQ_I(d->n_distinct, x->u.dict.n_distinct);
     ray_t* cv = NULL;
     TEST_ASSERT_NULL(ray_enccol_idict_codes_vec(e, &cv));
@@ -945,7 +945,7 @@ static test_result_t test_dict_oom_retry(void) {
     /* the warm answer: rows, codes, first occurrences */
     ray_t* warm = ray_enccol_materialize(c);
     TEST_ASSERT_TRUE(warm && !RAY_IS_ERR(warm) && ray_index_kind(warm) == RAY_IDX_DICT);
-    TEST_ASSERT_TRUE(ray_index_payload(warm->index)->u.dict.codes == cv);
+    TEST_ASSERT_TRUE(ray_index_payload(ray_vec_index(warm))->u.dict.codes == cv);
     /* every injection point of a materialization on a fresh column: oom,
      * nothing leaked once the column goes, and the retry equals the warm
      * answer; the DICT's own points are among them (P6's sweep) */
@@ -974,8 +974,8 @@ static test_result_t test_dict_oom_retry(void) {
         }
         bool same = r && !RAY_IS_ERR(r) && st_same(r, warm) && ray_index_kind(r) == RAY_IDX_DICT;
         if (same) {
-            const ray_index_t* a = ray_index_payload(r->index);
-            const ray_index_t* b = ray_index_payload(warm->index);
+            const ray_index_t* a = ray_index_payload(ray_vec_index(r));
+            const ray_index_t* b = ray_index_payload(ray_vec_index(warm));
             same = a->u.dict.n_distinct == b->u.dict.n_distinct &&
                    memcmp(ray_data(a->u.dict.codes), ray_data(b->u.dict.codes), 70000 * 4) == 0 &&
                    memcmp(ray_data(a->u.dict.first_occ), ray_data(b->u.dict.first_occ), 300 * 4) == 0;
@@ -1338,7 +1338,7 @@ static test_result_t st_rewrite(const char* rel, const char* col, int64_t n_chun
     FILE* f = fopen(tmp, "wb+");
     TEST_ASSERT_TRUE(f != NULL);
     ray_encw_t ew;
-    ray_err_t rc = ray_encw_begin(&ew, f, RAY_STR, 0, n, 0, 0, 0);
+    ray_err_t rc = ray_encw_begin(&ew, f, RAY_STR, 0, 0, n, 0, 0, 0);
     const char* pool = w->str_pool ? (const char*)ray_data(w->str_pool) : NULL;
     for (int64_t c = 0; rc == RAY_OK && c < n_chunks; c++) {
         const int64_t m = n - c * RAY_ENC_CHUNK < RAY_ENC_CHUNK ? n - c * RAY_ENC_CHUNK : RAY_ENC_CHUNK;
@@ -1705,7 +1705,7 @@ static test_result_t test_stream_equals_resident(void) {
         const bool rsame = pr2 && nr == na && memcmp(pa, pr2, na) == 0;
         free(pr2);
         TEST_ASSERT_FMT(rsame, "order %d: resave differs from the stream", o);
-        ray_enc_hdr_t eh; memcpy(&eh, pa + 32, sizeof eh);
+        ray_enc_hdr_t eh; memcpy(&eh, pa + RAY_ENC_HDR_OFF, sizeof eh);
         /* the DICT is kept while the file with it is no larger than
          * generation 0's (#1094): order 1's FSST-coded URLs leave room for
          * it, order 0's RAW URL vectors (70000 distinct strings) do not, and
@@ -1721,14 +1721,14 @@ static test_result_t test_stream_equals_resident(void) {
         const char* const bare[2] = { STP("/pl"), STP("/pb") };
         for (int k = 0; k < 2; k++) {
             size_t nb; uint8_t* pb = slurp_file(bare[k], &nb);
-            bool same = pb && nb >= 96 && nb <= cut && (o ? ray_enc_pad32(nb) == cut : nb == cut);
+            bool same = pb && nb >= RAY_ENC_DIR_OFF && nb <= cut && (o ? ray_enc_pad32(nb) == cut : nb == cut);
             if (same) {
                 uint8_t* norm = malloc(nb);
                 same = norm != NULL;
                 if (same) {
                     memcpy(norm, pa, nb);
                     ray_enc_hdr_t nh = eh; nh.index_kind = 0; nh.index_off = 0; nh.end_off = nb;
-                    memcpy(norm + 32, &nh, sizeof nh);
+                    memcpy(norm + RAY_ENC_HDR_OFF, &nh, sizeof nh);
                     same = memcmp(pb, norm, nb) == 0;
                     for (uint64_t i = nb; same && i < cut; i++) same = pa[i] == 0;
                 }
@@ -1786,7 +1786,7 @@ static test_result_t test_idict_build_condition(void) {
     ray_t* a = ray_table_col(t0, ray_sym_intern("s", 1));
     TEST_ASSERT_TRUE(a && !RAY_IS_ERR(a));
     TEST_ASSERT_EQ_I(ray_index_kind(a), RAY_IDX_DICT);
-    ray_index_t* x = ray_index_payload(a->index);
+    ray_index_t* x = ray_index_payload(ray_vec_index(a));
     TEST_ASSERT_EQ_I(x->u.dict.n_distinct, v.n_distinct);
     TEST_ASSERT_TRUE(memcmp(ray_data(x->u.dict.codes), v.codes, 65536 * 4) == 0);
     TEST_ASSERT_TRUE(memcmp(ray_data(x->u.dict.first_occ), v.first_occ, 300 * 4) == 0);
@@ -1881,7 +1881,7 @@ static test_result_t test_idict_mixed_encodings(void) {
     int64_t sym = ray_sym_intern("s", 1);
     ray_t* a = ray_table_col(t0, sym);
     TEST_ASSERT_TRUE(a && !RAY_IS_ERR(a) && ray_index_kind(a) == RAY_IDX_DICT);
-    ray_index_t* x = ray_index_payload(a->index);
+    ray_index_t* x = ray_index_payload(ray_vec_index(a));
     ray_enccol_t* e = ray_enccol_of(ray_table_get_col_enc(t2, sym));
     TEST_ASSERT_NOT_NULL(e);
     const ray_enc_idict_t* d = NULL;
@@ -2505,7 +2505,7 @@ static uint64_t st_kif_write(ray_t* v, bool keep, uint8_t* kind) {
     if (!f) return 0;
     ray_encw_t w; memset(&w, 0, sizeof w);
     const char* pool = v->str_pool ? (const char*)ray_data(v->str_pool) : NULL;
-    ray_err_t e = ray_encw_begin(&w, f, RAY_STR, 0, v->len, 0, RAY_IDX_DICT, 0);
+    ray_err_t e = ray_encw_begin(&w, f, RAY_STR, 0, 0, v->len, 0, RAY_IDX_DICT, 0);
     w.keep_dict = keep;                                    /* the save's index: true */
     if (e == RAY_OK) e = ray_encw_chunk(&w, ray_data(v), pool, v->len);
     if (e == RAY_OK) e = ray_encw_finish(&w);
