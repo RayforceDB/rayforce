@@ -6291,6 +6291,58 @@ op_call2r:
 
 op_call2:
     if (RAY_UNLIKELY(ray_callprof_on())) goto op_call2_prof;
+    {
+        /* A baked + - * < > == on two plain, non-null I64 atoms is computed
+         * here, without the builtin's dispatch.  The exact function pointer
+         * is tested, so a rebound name takes the general call.  An operand
+         * carrying a query's rows (a column's first in a helper the query
+         * calls) takes the general call too: the result keeps the rows
+         * there, and a row-wise builtin after it (format) renders row by
+         * row.  + - * write the result into the left operand when this
+         * stack slot holds its only reference: nothing else can see the
+         * atom, and its block is reused instead of a new one.  Not while
+         * counts are atomic (pool workers and the thread dispatching to
+         * them): workers count a shared atom, a global say, at the same
+         * time, and a plain read of its count would race their updates. */
+        ray_t *r_ = vm.ps[vm.sp - 1], *l_ = vm.ps[vm.sp - 2], *f_ = vm.ps[vm.sp - 3];
+        if ((uintptr_t)l_ > 31 && (uintptr_t)r_ > 31 && !RAY_IS_NULL(l_) && !RAY_IS_NULL(r_) &&
+            l_->type == -RAY_I64 && r_->type == -RAY_I64 && !(l_->attrs | r_->attrs) &&
+            l_->i64 != NULL_I64 && r_->i64 != NULL_I64 &&
+            !(vm.rows[vm.sp - 1] | vm.rows[vm.sp - 2]) && !(f_->attrs & RAY_FN_RESTRICTED)) {
+            ray_binary_fn bf_ = (ray_binary_fn)(uintptr_t)f_->i64;
+            /* uint64 wrap, as ray_add_fn / ray_sub_fn / ray_mul_fn compute it */
+            uint64_t a_ = (uint64_t)l_->i64, b_ = (uint64_t)r_->i64;
+            int kind_ = 0;   /* 1: an I64 result, 2: a BOOL result */
+            int64_t v_ = 0;
+            if      (bf_ == ray_add_fn) { kind_ = 1; v_ = (int64_t)(a_ + b_); }
+            else if (bf_ == ray_sub_fn) { kind_ = 1; v_ = (int64_t)(a_ - b_); }
+            else if (bf_ == ray_mul_fn) { kind_ = 1; v_ = (int64_t)(a_ * b_); }
+            else if (bf_ == ray_lt_fn)  { kind_ = 2; v_ = l_->i64 < r_->i64; }
+            else if (bf_ == ray_gt_fn)  { kind_ = 2; v_ = l_->i64 > r_->i64; }
+            else if (bf_ == (ray_binary_fn)ray_eq_fn) { kind_ = 2; v_ = l_->i64 == r_->i64; }
+            if (kind_) {
+                ray_t *res_;
+                if (kind_ == 1 && !ray_rc_sync && l_->rc == 1) {
+                    l_->i64 = v_;
+                    res_ = l_;
+                    ray_release(r_);
+                } else {
+                    res_ = kind_ == 1 ? make_i64(v_) : make_bool((uint8_t)v_);
+                    if (!res_ || RAY_IS_ERR(res_)) {
+                        if (res_) ray_error_free(res_);
+                        goto op_call2_slow;
+                    }
+                    ray_release(l_);
+                    ray_release(r_);
+                }
+                ray_release(f_);
+                vm.sp -= 3;
+                PUSH(res_);
+                DISPATCH();
+            }
+        }
+    }
+op_call2_slow:
     VM_CALL2(vm_call_binary(fn_obj, left, right, left_rows, right_rows, &result_rows))
 
 op_callnr: {
