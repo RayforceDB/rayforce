@@ -53,6 +53,7 @@
  *   Bits 0x01-0x03  RAY_SYM vectors:  sym index width (RAY_SYM_W8/W16/W32/W64)
  *   Bits 0x01-0x10  function objects (RAY_UNARY/BINARY/VARY): RAY_FN_* flags
  *   Bit  0x01       -RAY_STR atoms:  RAY_ATTR_STR_CELL (a string column's cell bound for a row)
+ *   Bit  0x02       -RAY_STR atoms:  RAY_ATTR_STR_COLCELL (that cell's column is a STR vector)
  *   Bit  0x02       -RAY_I64 atoms:  RAY_ATTR_GRAPH (ray_rel_t* CSR handle in .i64)
  *   Bit  0x04       -RAY_I64 atoms:  RAY_ATTR_HNSW (HNSW handle in .i64)
  *   Bit  0x08       vectors:         RAY_ATTR_HAS_INDEX (index ray_t* in aux[0..7])
@@ -94,6 +95,18 @@
  * answers it as one value, as it answers a string element of a collection,
  * not character by character as it answers a lone string literal. */
 #define RAY_ATTR_STR_CELL     0x01
+
+/* RAY_ATTR_STR_COLCELL (-RAY_STR atoms, beside RAY_ATTR_STR_CELL): the
+ * cell's column is a STR vector, not a LIST of strings.  A comparison
+ * reads it as the column it stands for: against a symbol it is the type
+ * error a STR column gives, where a written or computed string atom, or a
+ * LIST cell, is read as the symbol it spells (ray_cmp_sym_text, #1973).
+ * The mark is on the object, not on the text: the cell handed on as it is,
+ * as a lambda's argument, still stands for its column and raises against
+ * a symbol, while a new string made from it, (concat s ""), is a string
+ * the query computed and reads as the symbol it spells.  That is
+ * intended. */
+#define RAY_ATTR_STR_COLCELL  0x02
 
 /* RAY_ATTR_ORDER_NOTES (RAY_TABLE): the order notes this table's columns
  * carry hold for this table.  A HASH or PART index may note that the rows

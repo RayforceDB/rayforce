@@ -1,0 +1,52 @@
+;; @also-unfused
+;; A value held by a name is planned as a constant; the planner must answer
+;; with it what the builtin answers, as the evaluator does for the same
+;; value computed by a call (#1973).
+(set t (table [s k n dd f] (list (list "x" "" "y") ['a 'b 'a] [1 2 3] [2024.01.01 2024.01.02 2024.01.03] [1.5 2.5 3.5])))
+(set S (at t 's)) (set N (at t 'n))
+(set sa "a") (set gg (first (guid 1))) (set sy 'a)
+
+;; arithmetic on a string or a guid is the builtin's type error, with the
+;; builtin's message, never an abort (a string name beside a SYM column was
+;; planned as a symbol id) nor a kernel's own message
+(at (try (select {r: (+ n sa) from: t}) (fn [e] e)) 'msg) -- "cannot add i64 and str"
+(at (try (select {r: (- sa n) from: t}) (fn [e] e)) 'msg) -- "cannot subtract str and i64"
+(at (try (select {r: (- n sa) from: t}) (fn [e] e)) 'msg) -- "cannot subtract i64 and str"
+(at (try (select {r: (- gg n) from: t}) (fn [e] e)) 'msg) -- "cannot subtract guid and i64"
+(at (try (select {r: (* n gg) from: t}) (fn [e] e)) 'msg) -- "cannot multiply i64 and guid"
+(at (try (select {r: (* gg n) from: t}) (fn [e] e)) 'msg) -- "cannot multiply guid and i64"
+(at (try (select {r: (/ n sa) from: t}) (fn [e] e)) 'msg) -- "cannot divide i64 by str"
+(at (try (select {r: (/ sa n) from: t}) (fn [e] e)) 'msg) -- "cannot divide str by i64"
+(at (try (select {r: (% n sa) from: t}) (fn [e] e)) 'msg) -- "cannot mod i64 by str"
+(at (try (select {r: (% sa n) from: t}) (fn [e] e)) 'msg) -- "cannot mod str by i64"
+(at (try (select {r: (div n sa) from: t}) (fn [e] e)) 'msg) -- "cannot div i64 by str"
+(at (try (select {r: (div sa n) from: t}) (fn [e] e)) 'msg) -- "cannot div str by i64"
+(at (try (select {r: (+ f sa) from: t}) (fn [e] e)) 'msg) -- "cannot add f64 and str"
+(at (try (select {r: (+ n s) from: t}) (fn [e] e)) 'msg) -- "cannot add i64 and str"
+(at (try (select {r: (+ s n) from: t}) (fn [e] e)) 'msg) -- "cannot add str and i64"
+(at (try (select {from: t where: (> (+ n sa) 1)}) (fn [e] e)) 'msg) -- "cannot add i64 and str"
+(at (try (update {r: (+ n sa) from: t}) (fn [e] e)) 'msg) -- "cannot add i64 and str"
+(at (try (select {r: (sum (+ n sa)) from: t by: k}) (fn [e] e)) 'msg) -- "cannot add i64 and str"
+(at (try (select {r: (sum (+ n sa)) from: t}) (fn [e] e)) 'msg) -- "cannot add i64 and str"
+(at (try (select {c: (count n) by: (+ n sa) from: t}) (fn [e] e)) 'msg) -- "cannot add i64 and str"
+;; controls, the same before the fix: the builtin, pow's own message, and
+;; a date
+(+ N sa) !- type
+(at (try (select {r: (pow n sa) from: t}) (fn [e] e)) 'msg) -- "pow: expects numeric base and exponent, got i64 and str"
+(at (try (select {r: (pow sa n) from: t}) (fn [e] e)) 'msg) -- "pow: expects numeric base and exponent, got str and i64"
+(at (try (select {r: (+ dd sa) from: t}) (fn [e] e)) 'msg) -- "cannot add date and str"
+
+;; in an arm of if the pair is not raised at plan time: if is row by row,
+;; and an arm no row takes is never evaluated, as for a symbol operand.
+;; Before, the arm was planned as a string and the whole if raised.
+(at (select {r: (if (> n 5) (+ n sa) n) from: t}) 'r) -- [1 2 3]
+(at (select {r: (if (> n 5) (if (> n 6) (+ n sa) n) n) from: t}) 'r) -- [1 2 3]
+(value (select {c: (count n) by: (if (> n 5) (+ n sa) n) from: t})) -- (list [1 2 3] [1 1 1])
+(value (select {c: (sum (if (> n 5) (+ n sa) n)) from: t})) -- (list [6])
+(value (select {c: (sum (if (> n 5) (+ n sa) n)) by: k from: t})) -- (list ['a 'b] [4 2])
+(at (update {r: (if (> n 5) (+ n sa) n) from: t}) 'r) -- [1 2 3]
+;; an arm a row takes raises the builtin's error
+(at (try (select {r: (if (> n 1) (+ n sa) n) from: t}) (fn [e] e)) 'msg) -- "cannot add i64 and str"
+(at (try (select {c: (sum (if (> n 1) (+ n sa) n)) from: t}) (fn [e] e)) 'msg) -- "cannot add i64 and str"
+;; a control: a symbol operand answered so before the fix
+(at (select {r: (if (> n 5) (+ n sy) n) from: t}) 'r) -- [1 2 3]

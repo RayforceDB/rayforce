@@ -40,6 +40,8 @@ The empty list is the exception to `(map f x)`: `(neg (list))` is an empty I64 v
 
 Two operands of one type keep it, and an integer result wraps in that width, as i64 does: `(+ 0xff 0x01)` is `0x00`, `(* 300h 300h)` is `24464`. A result that wraps exactly onto the i16, i32 or i64 minimum is that type's null (`(+ 32767h 1h)` is `0Nh`), and both vector and indexed reads report it as null even if neither input contains a null (see the [types guide](../guides/types.md#implicit-coercion)).
 
+Arithmetic on a string, a symbol or a GUID is a `type` error, in a query as outside one: `(+ 1 "a")` is `cannot add i64 and str`, `(/ "a" 1)` is `cannot divide str by i64`, `(pow 2 "a")` is `pow: expects numeric base and exponent, got i64 and str`. In a query a string column, or a string held by a name, gives the same messages; a string written in the query's text is read as a symbol there (see [Comparison](#comparison)), so `(+ n "a")` in a select is `cannot add i64 and sym`.
+
 Because `update` keeps a column's type, the f64 that f32 with an integer gives does not go back into an f32 column: `(update {f: (+ f 1) from: t})` over an `F32` column `f` is a `type` error. Add an f32 literal, `(+ f 1e)`, or cast the result with `as 'F32` (see [Column types](../queries/select.md#column-types)).
 
 `/`, `pow` and the math functions below always return f64.
@@ -1021,9 +1023,13 @@ Find the index of the first occurrence of `val` in vector `x`.
 
 Round each element down to the nearest multiple of `n` (bucketing).
 A temporal `x` keeps its type. A null `x`, atom or element, gives the null of
-the result type. A float bucket (F32 or F64) on a DATE, TIME or TIMESTAMP `x`
-is a `type` error, in a query as outside one; an empty `x` still gives an
-empty result, with no error.
+the result type. `xbar` takes a number (B8, U8, I16, I32, I64, F32, F64)
+bucketed by a number, and a DATE, TIME or TIMESTAMP `x` bucketed by an
+integer or by a temporal value; any other pair, such as a symbol or a date
+bucket on a number, is a `type` error (`xbar: unsupported operand types, got
+i64 and date`), in a query as outside one. A float bucket (F32 or F64) on a
+DATE, TIME or TIMESTAMP `x` is a `type` error too; an empty `x` still gives
+an empty result, with no error.
 
 ```lisp
 (xbar [3 7 12 18] 5)       ; [0 5 10 15]
