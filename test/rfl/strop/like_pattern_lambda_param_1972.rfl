@@ -19,11 +19,11 @@
 (at (select {from: t where: (ilike s (at q 0))}) 'n) -- [3]
 (at (select {from: t where: (ilike s (at ["*HELLO*"] 0))}) 'n) -- [1 2]
 
-;; ilike, which only the planner knows: a pattern over a lambda parameter
-;; is no longer read from the global; the evaluator, which does not know
-;; ilike, raises (it matched the global's pattern)
-(select {from: t where: ((fn [q] (ilike s (at q 0))) ["*hello*"])}) !- name
-(select {r: ((fn [q] (ilike s (at q 0))) ["*hello*"]) from: t}) !- name
+;; ilike over a lambda parameter: the parameter's pattern, not the global's
+;; (it matched the global's pattern); the evaluator, which takes the lambda,
+;; calls the query's ilike (it raised a name error, #1970)
+(at (select {from: t where: ((fn [q] (ilike s (at q 0))) ["*hello*"])}) 'n) -- [1 2]
+(at (select {r: ((fn [q] (ilike s (at q 0))) ["*hello*"]) from: t}) 'r) -- [true true false]
 ;; an earlier output named by a quoted symbol is the output: (first 'a) is
 ;; its first cell, "Hello World" (it was the symbol a, a type error)
 (at (select {a: s r: (like s (first 'a)) from: t}) 'r) -- [true false false]

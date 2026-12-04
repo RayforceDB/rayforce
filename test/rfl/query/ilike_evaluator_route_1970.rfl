@@ -1,0 +1,85 @@
+;; @also-unfused
+;; ilike is query-only (#1826): no global name holds it.  A clause the
+;; planner declines is evaluated with its columns bound, and that route did
+;; not know ilike: a where: with ilike beside a condition the planner does
+;; not compile, an if arm or a by: key evaluated row by row, a helper's
+;; body, failed with "'ilike' undefined" (#1970).  The evaluator now calls
+;; the function the planned route runs, and answers as like does over the
+;; lowered text.
+(set t (table [s k n] (list (list "Hello World" "hello there" "other") ['a 'b 'a] [1 2 3])))
+(set w ['a])
+(set p "*hello*")
+
+;; the planned route, for reference
+(at (select {from: t where: (and (== k 'a) (ilike s p))}) 'n) -- [1]
+
+;; where: beside a condition the planner declines
+(at (select {from: t where: (and (== k (at w 0)) (ilike s p))}) 'n) -- [1]
+(at (select {from: t where: (and (== k (at w 0)) (ilike s "*HELLO*"))}) 'n) -- [1]
+(at (select {from: t where: (and (== n (at [1 2] 0)) (ilike s p))}) 'n) -- [1]
+(at (select {from: t where: (or (== k (at w 0)) (ilike s "*THERE"))}) 'n) -- [1 2 3]
+(at (select {from: t where: (and (== k (at w 0)) (not (ilike s "*HELLO*")))}) 'n) -- [3]
+(at (select {from: t where: (and (== k (at w 0)) (like (lower s) p))}) 'n) -- [1]
+(at (update {r: 1 from: t where: (and (== k (at w 0)) (ilike s "*HELLO*"))}) 'r) -- [1 0Nl 0Nl]
+(at (delete {from: t where: (and (== k (at w 0)) (ilike s "*HELLO*"))}) 'n) -- [2 3]
+
+;; a pattern per row, and a symbol column, as on the planned route
+(set u (table [s k p] (list (list "Hello" "World" "other") ['Alpha 'beta 'Gamma] (list "h*" "*X" "*THER"))))
+(at (select {from: u where: (and (> (count s) (at [0] 0)) (ilike s p))}) 's) -- (list "Hello" "other")
+(at (select {from: u where: (and (> (count s) (at [0] 0)) (ilike k "a*"))}) 's) -- (list "Hello")
+
+;; row by row: an if arm in an output, a by: key, an update value
+(at (select {r: (if (== k (at w 0)) (ilike s "*HELLO*") false) from: t}) 'r) -- [true false false]
+(at (select {c: (count n) by: {m: (if (== k (at w 0)) (ilike s "*HELLO*") false)} from: t}) 'm) -- [true false]
+(at (select {c: (count n) by: {m: (if (== k (at w 0)) (ilike s "*HELLO*") false)} from: t}) 'c) -- [1 2]
+(at (update {r: (if (== k (at w 0)) (ilike s "*HELLO*") false) from: t}) 'r) -- [true false false]
+
+;; a helper's body, planned and beside a declined condition
+(set h (fn [x] (ilike x "*HELLO*")))
+(at (select {from: t where: (h s)}) 'n) -- [1 2]
+(at (select {from: t where: (and (== k (at w 0)) (h s))}) 'n) -- [1]
+
+;; the planner's errors, in the planner's words, on the evaluator's route
+(select {from: t where: (and (== k (at w 0)) (ilike s 7))}) !- type
+(select {from: t where: (and (== k (at w 0)) (ilike n "*"))}) !- type
+(at (try (select {from: t where: (and (== k (at w 0)) (ilike s ["a*" "b*"]))}) (fn [e] e)) 'msg) -- "ilike: 3 values against 2 patterns"
+
+;; a helper the query calls is query text, as it sees the columns
+(set g (fn [] (ilike "a" "A")))
+(at (select {r: (g) from: t where: (== k (at w 0))}) 'r) -- [true true]
+(set h2 (fn [] (ilike s "*HELLO*")))
+(at (select {from: t where: (h2)}) 'n) -- [1 2]
+
+;; still query-only: outside a query the name is undefined
+(ilike "a" "A") !- name
+(h "a") !- name
+(g) !- name
+
+;; a binding of the name is what the name means, on both routes
+((fn [ilike] (at (select {r: (ilike s "*HELLO*") from: t}) 'r)) (fn [a b] 42)) -- [42 42 42]
+((fn [ilike] (at (select {r: (ilike s "*HELLO*") from: t where: (== k (at w 0))}) 'r)) (fn [a b] 42)) -- [42 42]
+((fn [ilike] (at (select {from: t where: (and (== k 'a) (ilike s "*HELLO*"))}) 'n)) like) -- []
+((fn [ilike] (at (select {from: t where: (and (== k (at w 0)) (ilike s "*HELLO*"))}) 'n)) like) -- []
+
+;; ilike is reached only as the head of a call: read as a value (assigned,
+;; passed, returned, listed, resolved) the name is undefined in a query as
+;; outside one, so the function never reaches a binding (a global holding
+;; it ran ilike outside any query and broke a journal snapshot)
+(select {r: (do (set gg ilike) 1) from: t}) !- name
+gg !- name
+(in 'gg (key (env 0))) -- false
+(select {r: (map ilike (list "a") (list "A")) from: t}) !- name
+(select {r: (apply ilike (list "a" "A")) from: t}) !- name
+(select {from: t where: (and (== k (at w 0)) (map ilike s (list "*" "*" "*")))}) !- name
+(select {r: (count (list ilike)) from: t}) !- name
+(set hv (fn [] ilike))
+(select {r: (hv) from: t}) !- name
+(at (select {r: (resolve 'ilike) from: t}) 'r) -- [null null null]
+(select {r: (eval (parse "ilike")) from: t}) !- name
+(at (select {r: (do (set cl (fn [] ilike)) 1) from: t}) 'r) -- [1 1 1]
+(select {r: (cl) from: t}) !- name
+(cl) !- name
+;; a call built at run time names it as a head
+(at (select {r: (eval (list 'ilike "a" "A")) from: t}) 'r) -- [true true true]
+(at (select {r: (eval (parse "(ilike \"a\" \"A\")")) from: t}) 'r) -- [true true true]
+(eval (list 'ilike "a" "A")) !- name

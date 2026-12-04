@@ -150,6 +150,10 @@ enum {
                        * and the rest of the chain with the locals bound as
                        * an OP_SCOPE_EVAL window does, push the result and
                        * jump past the chain */
+    OP_RESOLVEH,      /* OP_RESOLVE_W for the head of a call: a name bound
+                       * nowhere may name a query-only builtin
+                       * (ray_env_query_only_head), which only a call
+                       * head reaches */
     OP__COUNT
 };
 

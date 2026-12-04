@@ -189,6 +189,14 @@ void      ray_env_mark_call_scope(ray_t* table, bool named);
 /* True inside a helper called from a query (a call frame above the
  * query's frames); `named` reports whether it was called by name. */
 bool      ray_env_in_query_helper(bool* named);
+/* Bind a query-only builtin (ilike, #1826): no global holds it.  The head
+ * of a call in query text (a query's clause, or a helper it calls) whose
+ * name is bound nowhere, neither a local, a column nor a global, calls
+ * this function; anywhere else, and read as a value, the name stays
+ * undefined.  Retains `fn`. */
+void      ray_env_bind_query_only(int64_t sym_id, ray_t* fn);
+/* The query-only builtin a call head names (owned), or NULL. */
+ray_t*    ray_env_query_only_head(int64_t sym_id);
 /* Bind a local with a row-provenance flag (0 no, 1 rows, 2 unknown). */
 ray_err_t ray_env_set_local_rows(int64_t sym_id, ray_t* val, uint8_t rows);
 /* Provenance flag of the binding `sym_id` resolves to, or -1 if unbound. */
