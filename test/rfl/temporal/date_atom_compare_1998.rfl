@@ -1,0 +1,54 @@
+;; Two DATE atoms compare their days, as two DATE vectors do (#1998): a
+;; date past the TIMESTAMP range (2292.04.11 on, 1707.09.22 and before)
+;; used to compare through its saturated nanoseconds, so any two such dates
+;; were equal as atoms, and dyadic min and max picked the first operand.
+
+(set a 2292.04.12)
+(set b 2292.04.13)
+(set A (take a 1))
+(set B (take b 1))
+(list (< a b) (> b a) (<= b a) (>= a b) (== a b) (!= a b)) -- (list true true false false false true)
+(list (< A B) (> B A) (<= B A) (>= A B) (== A B) (!= A B)) -- (list [true] [true] [false] [false] [false] [true])
+(< a B) -- [true]
+(< A b) -- [true]
+(< 2292.04.10 2292.04.11) -- true
+(< 2292.04.11 2292.04.12) -- true
+(< 1707.09.22 1707.09.23) -- true
+(< 1707.09.21 1707.09.22) -- true
+(== 1707.09.21 1707.09.22) -- false
+(< (as 'DATE -2147483647) (as 'DATE -300000)) -- true
+(> (as 'DATE 2147483647) (as 'DATE 300000)) -- true
+(== (as 'DATE 300000) (as 'DATE 300000)) -- true
+(>= (as 'DATE 300000) (as 'DATE 300000)) -- true
+
+;; dyadic min and max follow, on every route
+(list (max a b) (min b a)) -- (list 2292.04.13 2292.04.12)
+(list (max A B) (min B A)) -- (list [2292.04.13] [2292.04.12])
+(max (as 'DATE [300000 106752]) (as 'DATE [106753 300001])) -- (as 'DATE [300000 300001])
+(min (as 'DATE -300000) (as 'DATE [-200000 -300001])) -- (as 'DATE [-300000 -300001])
+(set D (table [d0 d1] (list A B)))
+(at (select {c: (max d0 d1) from: D}) 'c) -- [2292.04.13]
+(at (select {c: (min d0 d1) from: D}) 'c) -- [2292.04.12]
+(at (select {c: (< d0 d1) from: D}) 'c) -- [true]
+(map (fn [x] (< x 2292.04.13)) (as 'DATE (+ (til 3) 106750))) -- [true true true]
+(map (fn [x] (< x 2292.04.13)) (as 'DATE (+ (til 12) 106750))) -- [true true true true false false false false false false false false]
+(map (fn [x] (max x 2292.04.13)) (as 'DATE [106752 106755])) -- (as 'DATE [106754 106755])
+
+;; nulls order lowest, as before
+(< 0Nd 2292.04.12) -- true
+(> 2292.04.12 0Nd) -- true
+(== 0Nd 0Nd) -- true
+(!= 0Nd 2292.04.12) -- true
+(min 0Nd 2292.04.12) -- 0Nd
+(max 0Nd 2292.04.12) -- 2292.04.12
+
+;; unchanged: a DATE against a TIMESTAMP or a TIME compares on one
+;; nanosecond scale, where a date past the TIMESTAMP range orders past
+;; every timestamp
+(== (as 'TIMESTAMP 9223372036854775807) 2292.04.12) -- true
+(< (as 'TIMESTAMP 9223372036854775806) 2292.04.12) -- true
+(> 2292.04.11 (as 'TIMESTAMP 9223372036854775806)) -- true
+(< 2024.01.15 2024.01.15D00:00:00.000000001) -- true
+(== 2024.01.15 2024.01.15D00:00:00.000000000) -- true
+(< 2024.01.15 2024.01.16) -- true
+(< 00:00:01.000 00:00:02.000) -- true

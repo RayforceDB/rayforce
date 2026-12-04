@@ -136,6 +136,23 @@ ray_t* ray_cmp_sym_text(uint16_t op, ray_t* a, ray_t* b) {
     return r;
 }
 
+/* Two temporal atoms in order: <0, 0 or >0.  Two of one type compare their
+ * stored values, as the vector kernels do: a DATE is a count of days, and
+ * every two dates have an exact order (#1998).  A DATE, TIME and TIMESTAMP
+ * of different types compare on one nanosecond scale (temporal_as_ns),
+ * where a date past the TIMESTAMP range orders past every timestamp. */
+static inline int temporal_cmp(ray_t* a, ray_t* b) {
+    int64_t x, y;
+    if (a->type == b->type) {
+        x = a->type == -RAY_TIMESTAMP ? a->i64 : a->i32;
+        y = b->type == -RAY_TIMESTAMP ? b->i64 : b->i32;
+    } else {
+        x = temporal_as_ns(a);
+        y = temporal_as_ns(b);
+    }
+    return (x > y) - (x < y);
+}
+
 /* Comparison */
 ray_t* ray_gt_fn(ray_t* a, ray_t* b) {
     if (ray_has_timespan(a) || ray_has_timespan(b)) return ray_timespan_binary(OP_GT, a, b);
@@ -144,11 +161,11 @@ ray_t* ray_gt_fn(ray_t* a, ray_t* b) {
         return make_bool(sym_atom_cmp(a, b) > 0 ? 1 : 0);
     if (a->type == -RAY_GUID && b->type == -RAY_GUID)
         return make_bool(memcmp(ray_data(a->obj), ray_data(b->obj), 16) > 0 ? 1 : 0);
-    /* Temporal comparison (same or cross-temporal via nanosecond conversion) */
+    /* Temporal comparison (temporal_cmp) */
     if (is_temporal(a) && is_temporal(b)) {
         if (RAY_ATOM_IS_NULL(a) || RAY_ATOM_IS_NULL(b))
             return make_bool(RAY_ATOM_IS_NULL(b) && !RAY_ATOM_IS_NULL(a) ? 1 : 0);
-        return make_bool(temporal_as_ns(a) > temporal_as_ns(b) ? 1 : 0);
+        return make_bool(temporal_cmp(a, b) > 0 ? 1 : 0);
     }
     if (!is_numeric(a) || !is_numeric(b)) {
         ray_t* st_ = ray_cmp_sym_text(OP_GT, a, b);
@@ -174,7 +191,7 @@ ray_t* ray_lt_fn(ray_t* a, ray_t* b) {
     if (is_temporal(a) && is_temporal(b)) {
         if (RAY_ATOM_IS_NULL(a) || RAY_ATOM_IS_NULL(b))
             return make_bool(RAY_ATOM_IS_NULL(a) && !RAY_ATOM_IS_NULL(b) ? 1 : 0);
-        return make_bool(temporal_as_ns(a) < temporal_as_ns(b) ? 1 : 0);
+        return make_bool(temporal_cmp(a, b) < 0 ? 1 : 0);
     }
     if (!is_numeric(a) || !is_numeric(b)) {
         ray_t* st_ = ray_cmp_sym_text(OP_LT, a, b);
@@ -201,7 +218,7 @@ ray_t* ray_gte_fn(ray_t* a, ray_t* b) {
         if (RAY_ATOM_IS_NULL(a) && RAY_ATOM_IS_NULL(b)) return make_bool(1);
         if (RAY_ATOM_IS_NULL(a)) return make_bool(0);
         if (RAY_ATOM_IS_NULL(b)) return make_bool(1);
-        return make_bool(temporal_as_ns(a) >= temporal_as_ns(b) ? 1 : 0);
+        return make_bool(temporal_cmp(a, b) >= 0 ? 1 : 0);
     }
     if (!is_numeric(a) || !is_numeric(b)) {
         ray_t* st_ = ray_cmp_sym_text(OP_GE, a, b);
@@ -228,7 +245,7 @@ ray_t* ray_lte_fn(ray_t* a, ray_t* b) {
         if (RAY_ATOM_IS_NULL(a) && RAY_ATOM_IS_NULL(b)) return make_bool(1);
         if (RAY_ATOM_IS_NULL(a)) return make_bool(1);
         if (RAY_ATOM_IS_NULL(b)) return make_bool(0);
-        return make_bool(temporal_as_ns(a) <= temporal_as_ns(b) ? 1 : 0);
+        return make_bool(temporal_cmp(a, b) <= 0 ? 1 : 0);
     }
     if (!is_numeric(a) || !is_numeric(b)) {
         ray_t* st_ = ray_cmp_sym_text(OP_LE, a, b);
@@ -519,9 +536,9 @@ ray_t* ray_eq_fn(ray_t* a, ray_t* b) {
         return make_bool(a->i64 == b->i64 ? 1 : 0);
     if (a->type == -RAY_GUID && b->type == -RAY_GUID)
         return make_bool(memcmp(ray_data(a->obj), ray_data(b->obj), 16) == 0 ? 1 : 0);
-    /* Temporal comparison (same or cross-temporal via nanosecond conversion) */
+    /* Temporal comparison (temporal_cmp) */
     if (is_temporal(a) && is_temporal(b))
-        return make_bool(temporal_as_ns(a) == temporal_as_ns(b) ? 1 : 0);
+        return make_bool(temporal_cmp(a, b) == 0 ? 1 : 0);
     if (!is_numeric(a) || !is_numeric(b)) {
         ray_t* st_ = ray_cmp_sym_text(OP_EQ, a, b);
         if (st_) return st_;
@@ -546,9 +563,9 @@ ray_t* ray_neq_fn(ray_t* a, ray_t* b) {
         return make_bool(a->i64 != b->i64 ? 1 : 0);
     if (a->type == -RAY_GUID && b->type == -RAY_GUID)
         return make_bool(memcmp(ray_data(a->obj), ray_data(b->obj), 16) != 0 ? 1 : 0);
-    /* Temporal comparison (same or cross-temporal via nanosecond conversion) */
+    /* Temporal comparison (temporal_cmp) */
     if (is_temporal(a) && is_temporal(b))
-        return make_bool(temporal_as_ns(a) != temporal_as_ns(b) ? 1 : 0);
+        return make_bool(temporal_cmp(a, b) != 0 ? 1 : 0);
     if (!is_numeric(a) || !is_numeric(b)) {
         ray_t* st_ = ray_cmp_sym_text(OP_NE, a, b);
         if (st_) return st_;
