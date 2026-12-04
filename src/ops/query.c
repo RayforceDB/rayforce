@@ -460,14 +460,59 @@ static const char* dag_arith_verb(const char* fname, size_t fname_len) {
     return fname_len == 3 && memcmp(fname, "pow", 3) == 0 ? "pow" : "div";
 }
 
+/* Is `fname` one of the arithmetic verbs: + - * / % div pow? */
+static bool dag_is_arith(const char* fname, size_t fname_len) {
+    return (fname_len == 1 && (fname[0] == '+' || fname[0] == '-' ||
+                               fname[0] == '*' || fname[0] == '/' ||
+                               fname[0] == '%')) ||
+           (fname_len == 3 && (memcmp(fname, "div", 3) == 0 ||
+                               memcmp(fname, "pow", 3) == 0));
+}
+
 static bool dag_arith_rejects_sym(const char* fname, size_t fname_len,
                                   int8_t lt, int8_t rt) {
-    bool arith = (fname_len == 1 && (fname[0] == '+' || fname[0] == '-' ||
-                                     fname[0] == '*' || fname[0] == '/' ||
-                                     fname[0] == '%')) ||
-                 (fname_len == 3 && (memcmp(fname, "div", 3) == 0 ||
-                                     memcmp(fname, "pow", 3) == 0));
-    return arith && (lt == RAY_SYM || rt == RAY_SYM);
+    return dag_is_arith(fname, fname_len) && (lt == RAY_SYM || rt == RAY_SYM);
+}
+
+/* Arithmetic on a string or a GUID has no meaning either: the builtins
+ * raise (`cannot add i64 and str`), and the fused kernels have no lane for
+ * them.  A string atom held by a name met a SYM column's domain and was
+ * planned as a symbol id, so `(+ n s)` with s bound to "a" aborted a debug
+ * build where the fused result type differed from the plan (#1973). */
+static bool dag_arith_rejects_text(const char* fname, size_t fname_len,
+                                   int8_t lt, int8_t rt) {
+    if (RAY_IS_PARTED(lt)) lt = (int8_t)RAY_PARTED_BASETYPE(lt);
+    if (RAY_IS_PARTED(rt)) rt = (int8_t)RAY_PARTED_BASETYPE(rt);
+    bool text = lt == RAY_STR || lt == RAY_GUID || rt == RAY_STR || rt == RAY_GUID;
+    return text && dag_is_arith(fname, fname_len);
+}
+
+/* The type error the arithmetic builtin raises for operand types lt and
+ * rt (arith.c), word for word: `cannot add i64 and str`, `cannot divide
+ * str by i64`, `cannot mod i64 by str`, `cannot div i64 by str`, `pow:
+ * expects numeric base and exponent, got i64 and str`. */
+static ray_t* dag_arith_type_error(const char* fname, size_t fname_len, int8_t lt, int8_t rt) {
+    const char* ln = ray_type_name((int8_t)-lt);
+    const char* rn = ray_type_name((int8_t)-rt);
+    if (fname_len == 3 && memcmp(fname, "pow", 3) == 0)
+        return ray_error("type", "pow: expects numeric base and exponent, got %s and %s", ln, rn);
+    bool by = (fname_len == 1 && (fname[0] == '/' || fname[0] == '%')) ||
+              (fname_len == 3 && memcmp(fname, "div", 3) == 0);
+    const char* verb = dag_arith_verb(fname, fname_len);
+    return ray_error("type", by ? "cannot %s %s by %s" : "cannot %s %s and %s", verb, ln, rn);
+}
+
+static bool xbar_dag_num(int8_t t) {
+    return t == RAY_BOOL || t == RAY_U8 || t == RAY_I16 || t == RAY_I32 || t == RAY_I64 ||
+           t == RAY_F32 || t == RAY_F64;
+}
+
+/* The (value, bucket) type pairs ray_xbar_fn accepts. */
+static bool xbar_dag_pair_ok(int8_t col_t, int8_t bucket_t) {
+    if (xbar_dag_num(col_t)) return xbar_dag_num(bucket_t);
+    if (!dag_type_is_temporal(col_t)) return false;
+    return dag_type_is_temporal(bucket_t) ||
+           (xbar_dag_num(bucket_t) && bucket_t != RAY_F32 && bucket_t != RAY_F64);
 }
 
 /* The value type of a DAG operand.  A partitioned table's key scans as
@@ -754,7 +799,7 @@ static bool dag_const_is_null(ray_graph_t* g, ray_op_t* x) {
  * place a query is looser: it reads the literal as a symbol).  `==`
  * and `!=` against a null literal answer without looking at its type, as
  * the builtins do.  Returns false on a bad pair, setting compile_err unless
- * `quiet`. */
+ * `quiet`, and false with no error for a pair the evaluator answers. */
 static bool dag_cmp_operands_ok(ray_graph_t* g, const char* fname, size_t fname_len,
                                 ray_op_t* l, ray_op_t* r, int8_t lt, int8_t rt,
                                 bool quiet) {
@@ -765,8 +810,13 @@ static bool dag_cmp_operands_ok(ray_graph_t* g, const char* fname, size_t fname_
     int lk = dag_cmp_kind(g, l, lt), rk = dag_cmp_kind(g, r, rt);
     if (!lk || !rk || dag_cmp_kinds_ok(lk, rk)) return true;
     bool span = lk == CK_SPAN || rk == CK_SPAN;
-    if (eq && !span && (dag_const_is_null(g, l) || dag_const_is_null(g, r)))
+    if (eq && !span && (dag_const_is_null(g, l) || dag_const_is_null(g, r))) {
+        /* The string kernel reads only a text scalar against a STR operand:
+         * another kind's null raised there, where the builtin answers no
+         * row equal (#1973).  No node: the evaluator answers it. */
+        if (lk == CK_STR || rk == CK_STR) return false;
         return true;
+    }
     if (quiet || g->compile_err) return false;
     if (RAY_IS_PARTED(lt)) lt = (int8_t)RAY_PARTED_BASETYPE(lt);
     if (RAY_IS_PARTED(rt)) rt = (int8_t)RAY_PARTED_BASETYPE(rt);
@@ -2993,15 +3043,35 @@ static ray_op_t* compile_expr_dag_node(ray_graph_t* g, ray_t* expr) {
              * sends the projection to it for the same error.  A TIME bucket
              * on a TIMESTAMP column is in milliseconds (ray_xbar_fn scales
              * it to nanoseconds). */
-            int8_t col_t = col->out_type;
+            /* The value types, a partition key's included: its wrapper
+             * (RAY_MAPCOMMON) holds the key's values, DATE for a date key
+             * (dag_operand_type).  The kernels below read it as those
+             * values, so the temporal arm casts the bucketed days back to
+             * DATE as for a DATE column; read as the wrapper it took
+             * neither arm, and gave day counts. */
+            int8_t col_t = dag_operand_type(g, col);
             if (RAY_IS_PARTED(col_t)) col_t = (int8_t)RAY_PARTED_BASETYPE(col_t);
-            int8_t bucket_type = bucket->out_type;
+            int8_t bucket_type = dag_operand_type(g, bucket);
             if (RAY_IS_PARTED(bucket_type)) bucket_type = (int8_t)RAY_PARTED_BASETYPE(bucket_type);
             if (col_t == RAY_TIMESPAN || bucket_type == RAY_TIMESPAN) return NULL;
+            /* The pairs ray_xbar_fn buckets: a number by a number, a
+             * temporal value by an integer or a temporal.  Any other (a
+             * symbol, a string, a date bucket on a number) is its type
+             * error, which the evaluator raises; lowered, the kernels
+             * bucketed the stored ids or day counts (#1973). */
+            if (!xbar_dag_pair_ok(col_t, bucket_type)) return NULL;
+            /* Over a partition key the kernels bucket the wrapper's values
+             * right by an I32, I64 or float bucket only: a narrower one
+             * (I16, U8, BOOL) gave garbage dates on a date key and U8 or
+             * BOOL cells on an integer key.  Those go to the evaluator,
+             * which buckets the key's values as a column's. */
+            if (dag_operand_type(g, col) != col->out_type &&
+                bucket_type != RAY_I64 && bucket_type != RAY_I32 &&
+                bucket_type != RAY_F64 && bucket_type != RAY_F32)
+                return NULL;
             int8_t temporal = dag_type_is_temporal(col_t) ? col_t : 0;
             if (temporal) {
-                int8_t bt = bucket->out_type;
-                if (RAY_IS_PARTED(bt)) bt = (int8_t)RAY_PARTED_BASETYPE(bt);
+                int8_t bt = bucket_type;
                 if (bt == RAY_F64 || bt == RAY_F32) return NULL;
                 if (temporal == RAY_TIMESTAMP && bt == RAY_TIME) {
                     ray_op_t* scale = ray_const_i64(g, 1000000LL);
@@ -3562,6 +3632,16 @@ static ray_op_t* compile_expr_dag_node(ray_graph_t* g, ray_t* expr) {
                 }
                 int8_t lvt = dag_operand_type(g, left);
                 int8_t rvt = dag_operand_type(g, right);
+                /* Inside an if arm the pair is not raised here (the arm may
+                 * never be selected): the evaluator takes the expression. */
+                if (dag_arith_rejects_text(fname, fname_len, lvt, rvt)) {
+                    if (g->if_arm_depth == 0 && !g->compile_err) {
+                        int8_t lt = RAY_IS_PARTED(lvt) ? (int8_t)RAY_PARTED_BASETYPE(lvt) : lvt;
+                        int8_t rt = RAY_IS_PARTED(rvt) ? (int8_t)RAY_PARTED_BASETYPE(rvt) : rvt;
+                        g->compile_err = dag_arith_type_error(fname, fname_len, lt, rt);
+                    }
+                    return NULL;
+                }
                 if (dag_temporal_arith_needs_eval(fname, fname_len, lvt, rvt)) {
                     uint32_t lid = left->id, rid = right->id;
                     ray_op_t* ti = dag_temporal_int_arith(g, fname, fname_len,
@@ -14857,6 +14937,7 @@ static ray_t* eval_expr_per_row_impl(ray_t* expr, ray_t* tbl, int64_t nrows) {
                     allocated = 1;
                 }
                 arg->attrs |= RAY_ATTR_STR_CELL;
+                if (cols[i]->type == RAY_STR) arg->attrs |= RAY_ATTR_STR_COLCELL;
                 marked[n_marked++] = arg;
             }
             ray_env_set_query_local(col_syms[i], arg);
@@ -14871,7 +14952,8 @@ static ray_t* eval_expr_per_row_impl(ray_t* expr, ray_t* tbl, int64_t nrows) {
         if (cell && !RAY_IS_ERR(cell) && ray_is_lazy(cell)) cell = ray_lazy_materialize(cell);
         /* The query scope still holds each marked cell, so the pointers
          * are live here. */
-        for (int k = 0; k < n_marked; k++) marked[k]->attrs &= (uint8_t)~RAY_ATTR_STR_CELL;
+        for (int k = 0; k < n_marked; k++)
+            marked[k]->attrs &= (uint8_t)~(RAY_ATTR_STR_CELL | RAY_ATTR_STR_COLCELL);
         n_marked = 0;
         if (!cell || RAY_IS_ERR(cell)) {
             g_active_query_table = _aqt; g_active_query_row = _aqr; g_active_query_row_tbl = _aqrt; g_active_query_row_depth = _aqrd;

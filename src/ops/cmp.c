@@ -94,8 +94,10 @@ static inline int both_int_atoms(const ray_t* a, const ray_t* b) {
  * null symbol), and `<` `<=` `>` `>=` order by the symbols' text against
  * the string's bytes (exec_sym_order, the planned kernel).  Nothing is
  * interned.  A string VECTOR (or a STR column) against a SYM is the
- * planned route's type error, which a query keeps.  NULL when the pair is
- * not a SYM and a string, or outside a query: the caller's own error. */
+ * planned route's type error, which a query keeps, and so is one cell of a
+ * STR column a query binds for a row (RAY_ATTR_STR_COLCELL, #1973): it
+ * stands for its column.  NULL when the pair is not a SYM and a string, or
+ * outside a query: the caller's own error. */
 static inline bool cmp_sym_val(const ray_t* x) { return x->type == RAY_SYM || x->type == -RAY_SYM; }
 
 ray_t* ray_cmp_sym_text(uint16_t op, ray_t* a, ray_t* b) {
@@ -104,7 +106,9 @@ ray_t* ray_cmp_sym_text(uint16_t op, ray_t* a, ray_t* b) {
         !(bs && (a->type == -RAY_STR || a->type == RAY_STR)))
         return NULL;
     if (!ray_env_query_scope_above(0)) return NULL;
-    if (a->type == RAY_STR || b->type == RAY_STR) {
+    bool acol = a->type == RAY_STR || (a->type == -RAY_STR && (a->attrs & RAY_ATTR_STR_COLCELL));
+    bool bcol = b->type == RAY_STR || (b->type == -RAY_STR && (b->attrs & RAY_ATTR_STR_COLCELL));
+    if (acol || bcol) {
         const char* an = ray_type_name((int8_t)(a->type < 0 ? a->type : -a->type));
         const char* bn = ray_type_name((int8_t)(b->type < 0 ? b->type : -b->type));
         if (op == OP_EQ || op == OP_NE)
