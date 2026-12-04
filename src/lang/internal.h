@@ -465,6 +465,7 @@ ray_t* atomic_map_binary_op(ray_binary_fn fn, uint16_t dag_opcode, ray_t* left, 
 /* Vectors the typed temporal +/- integer pass answered (eval.c, #1302):
  * a test counter, as ray_narrow_sum_routes. */
 extern _Atomic(uint64_t) ray_tempint_routes;
+extern _Atomic(uint64_t) ray_tempms_routes;
 ray_t* atomic_map_unary(ray_unary_fn fn, ray_t* arg);
 /* Whether x nests lists and dicts more than `limit` levels deep, measured
  * without recursion (a table, a vector or an atom is one level).  For a
