@@ -569,6 +569,52 @@ ray_err_t ray_env_init(void) {
     return RAY_OK;
 }
 
+/* Query-only builtins (ray_env_bind_query_only): set while the builtins are
+ * registered, read-only afterwards. */
+#define ENV_QUERY_ONLY_CAP 4
+static struct { int64_t sym; ray_t* fn; } g_query_only[ENV_QUERY_ONLY_CAP];
+static int32_t g_query_only_n;
+
+void ray_env_bind_query_only(int64_t sym_id, ray_t* fn) {
+    assert(g_query_only_n < ENV_QUERY_ONLY_CAP && "ray_env_bind_query_only: table full");
+    if (g_query_only_n >= ENV_QUERY_ONLY_CAP || !fn) return;
+    ray_retain(fn);
+    g_query_only[g_query_only_n].sym = sym_id;
+    g_query_only[g_query_only_n].fn = fn;
+    g_query_only_n++;
+}
+
+/* Query text is being evaluated: a query's frame is met before any call
+ * frame, or the call frame met first is a helper's a query called (its
+ * source columns visible through its table, ray_env_in_query_helper).  A
+ * lambda called outside a query, or isolated from it, is not query text. */
+static bool env_in_query_text(void) {
+    if (!__VM) return false;
+    for (int32_t d = __VM->scope_depth - 1; d >= __VM->scope_base; d--) {
+        ray_scope_frame_t* f = &__VM->scope_stack[d];
+        if (f->kind == RAY_SCOPE_QUERY) return true;
+        if (f->kind == RAY_SCOPE_CALL) return f->table != NULL;
+    }
+    return false;
+}
+
+/* The query-only builtin `sym_id` names, owned, when the name is the head
+ * of a call in query text and nothing binds it; NULL otherwise.  A local,
+ * a column or a global of that name is what the name means.  The function
+ * is handed only to the call that applies it: read as a value (assigned,
+ * passed, returned, listed, captured, resolved) the name stays undefined,
+ * so the object never reaches a binding, a closure or the serializer. */
+static ray_t* env_lookup_flat_impl(int64_t sym_id, uint8_t* rows, bool in_callee);
+ray_t* ray_env_query_only_head(int64_t sym_id) {
+    for (int32_t i = 0; i < g_query_only_n; i++) {
+        if (g_query_only[i].sym != sym_id) continue;
+        if (!env_in_query_text() || env_lookup_flat_impl(sym_id, NULL, false)) return NULL;
+        ray_retain(g_query_only[i].fn);
+        return g_query_only[i].fn;
+    }
+    return NULL;
+}
+
 void ray_env_destroy(void) {
     env_globals_moved();
     /* Pop any remaining scopes */
@@ -589,6 +635,9 @@ void ray_env_destroy(void) {
     if (g_env.dir != ENV_DIR_INLINE) ray_sys_free(g_env.dir);
     memset(&g_env, 0, sizeof(g_env));
     env_use_inline();
+    for (int32_t i = 0; i < g_query_only_n; i++) ray_release(g_query_only[i].fn);
+    memset(g_query_only, 0, sizeof(g_query_only));
+    g_query_only_n = 0;
     /* Invalidate the IPC hook sym cache: the runtime destroy path tears
      * down the sym table too, so the cached sym IDs in `g_ipc_hook_syms`
      * are stale by the time the next runtime spins up.  Reset the flag

@@ -5825,6 +5825,7 @@ static ray_t* vm_exec_rows(ray_t* lambda, ray_t** call_args, int64_t argc,
         [OP_PATHGET]       = &&op_pathget,
         [OP_JMPFV]         = &&op_jmpfv,
         [OP_IFTREE]        = &&op_iftree,
+        [OP_RESOLVEH]      = &&op_resolveh,
     };
 
     /* Arity check before allocating VM state */
@@ -5994,6 +5995,19 @@ op_resolve_w: {
     ray_t *name_obj = cpool[idx];
     uint8_t val_rows = 0;
     ray_t *val = ray_env_resolve_compiled(name_obj->i64, &val_rows);
+    if (!val) { vm_err_obj = undefined_name_error(name_obj->i64); goto vm_error; }
+    if (RAY_IS_ERR(val)) { vm_err_obj = val; goto vm_error; }
+    PUSHR(val, val_rows);
+    DISPATCH();
+}
+
+op_resolveh: {
+    uint16_t idx = (uint16_t)((code[ip] << 8) | code[ip + 1]);
+    ip += 2;
+    ray_t *name_obj = cpool[idx];
+    uint8_t val_rows = 0;
+    ray_t *val = ray_env_resolve_compiled(name_obj->i64, &val_rows);
+    if (!val) val = ray_env_query_only_head(name_obj->i64);
     if (!val) { vm_err_obj = undefined_name_error(name_obj->i64); goto vm_error; }
     if (RAY_IS_ERR(val)) { vm_err_obj = val; goto vm_error; }
     PUSHR(val, val_rows);
@@ -7491,6 +7505,15 @@ static void ray_register_builtins(void) {
 
     /* Pattern matching */
     register_binary("like",      RAY_FN_NONE, ray_like_fn);
+    /* ilike is query-only (#1826): bound by no global name, it is the
+     * function a query's evaluator calls for a clause the planner
+     * declines, the kernel the planned OP_ILIKE runs (#1970). */
+    {
+        ray_t* obj = ray_fn_binary("ilike", RAY_FN_NONE, ray_ilike_fn);
+        reg_check(obj && !RAY_IS_ERR(obj), "ilike", "out of memory");
+        ray_env_bind_query_only(ray_sym_intern("ilike", 5), obj);
+        ray_release(obj);
+    }
 
     /* Temporal clocks */
     register_unary("date",       RAY_FN_NONE, ray_date_clock_fn);
@@ -7933,6 +7956,11 @@ static ray_t* eval_impl(ray_t* obj, bool* summed) {
     ray_t** elems = (ray_t**)ray_data(obj);
     int literal_fallback = (obj->attrs & RAY_EVAL_LITERAL_FALLBACK) != 0;
     ray_t* head = ray_eval(elems[0]);
+    if (RAY_IS_ERR(head) && elems[0]->type == -RAY_SYM && !(elems[0]->attrs & ATTR_QUOTED)) {
+        /* a query-only builtin is reached as a call head only (#1970) */
+        ray_t* q = ray_env_query_only_head(elems[0]->i64);
+        if (q) { ray_error_free(head); head = q; }
+    }
     if (RAY_IS_ERR(head)) {
         const char* code = ray_err_code(head);
         if (literal_fallback && code && strcmp(code, "name") == 0) {
@@ -7949,6 +7977,7 @@ static ray_t* eval_impl(ray_t* obj, bool* summed) {
      * would otherwise fall through to the `type` error below. */
     if (head->type == -RAY_SYM) {
         ray_t* fn = ray_env_resolve(head->i64);
+        if (!fn) fn = ray_env_query_only_head(head->i64);   /* a call head (#1970) */
         if (!fn) {
             if (literal_fallback) {
                 ray_release(head);

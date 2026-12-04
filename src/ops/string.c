@@ -1080,22 +1080,16 @@ static ray_t* ilike_non_vec(ray_t* input, const char* pat_str, size_t pat_len) {
     return ray_error("type", "ilike: expects string or symbol");
 }
 
-ray_t* exec_ilike(ray_graph_t* g, ray_op_t* op) {
-    ray_t* input = exec_node(g, op_child(g, op, 0));
-    ray_t* pat_v = exec_node(g, op_child(g, op, 1));
-    if (!input || RAY_IS_ERR(input)) { if (pat_v && !RAY_IS_ERR(pat_v)) ray_release(pat_v); return input; }
-    if (!pat_v || RAY_IS_ERR(pat_v)) { ray_release(input); return pat_v; }
+/* ILIKE over values: the kernel of the planned OP_ILIKE and the function a
+ * query's evaluator calls for a clause the planner declines (#1970), so the
+ * two routes answer alike.  Borrows both arguments. */
+ray_t* ray_ilike_fn(ray_t* input, ray_t* pat_v) {
     /* As for like (#1615): a string column row by row, else a string atom. */
-    if (ray_like_pat_rows(pat_v)) {
-        ray_t* r = ray_like_rows(input, pat_v, true);
-        ray_release(input); ray_release(pat_v);
-        return r;
-    }
-    if (pat_v->type != -RAY_STR) {
-        int8_t pt = pat_v->type;
-        ray_release(input); ray_release(pat_v);
-        return ray_error("type", "ilike: pattern must be a STR atom or a STR vector, got %s", ray_type_name(pt));
-    }
+    if (ray_like_pat_rows(pat_v))
+        return ray_like_rows(input, pat_v, true);
+    if (pat_v->type != -RAY_STR)
+        return ray_error("type", "ilike: pattern must be a STR atom or a STR vector, got %s",
+                         ray_type_name(pat_v->type));
 
     const char* pat_str = ray_str_ptr(pat_v);
     size_t pat_len = ray_str_len(pat_v);
@@ -1104,18 +1098,12 @@ ray_t* exec_ilike(ray_graph_t* g, ray_op_t* op) {
     /* Dispatch before reading input->len or allocating — an atom's SSO
      * bytes alias ->len, and the old fallthrough memset made ilike over
      * an unsupported column type silently match nothing. */
-    if (in_type != RAY_STR && !RAY_IS_SYM(in_type)) {
-        ray_t* r = ilike_non_vec(input, pat_str, pat_len);
-        ray_release(input); ray_release(pat_v);
-        return r;
-    }
+    if (in_type != RAY_STR && !RAY_IS_SYM(in_type))
+        return ilike_non_vec(input, pat_str, pat_len);
 
     int64_t len = input->len;
     ray_t* result = ray_vec_new(RAY_BOOL, len);
-    if (!result || RAY_IS_ERR(result)) {
-        ray_release(input); ray_release(pat_v);
-        return result;
-    }
+    if (!result || RAY_IS_ERR(result)) return result;
     result->len = len;
     uint8_t* dst = (uint8_t*)ray_data(result);
 
@@ -1179,9 +1167,17 @@ ray_t* exec_ilike(ray_graph_t* g, ray_op_t* op) {
             }
         }
     }
-
-    ray_release(input); ray_release(pat_v);
     return result;
+}
+
+ray_t* exec_ilike(ray_graph_t* g, ray_op_t* op) {
+    ray_t* input = exec_node(g, op_child(g, op, 0));
+    ray_t* pat_v = exec_node(g, op_child(g, op, 1));
+    if (!input || RAY_IS_ERR(input)) { if (pat_v && !RAY_IS_ERR(pat_v)) ray_release(pat_v); return input; }
+    if (!pat_v || RAY_IS_ERR(pat_v)) { ray_release(input); return pat_v; }
+    ray_t* r = ray_ilike_fn(input, pat_v);
+    ray_release(input); ray_release(pat_v);
+    return r;
 }
 
 /* ============================================================================

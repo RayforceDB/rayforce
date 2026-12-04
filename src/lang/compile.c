@@ -951,6 +951,16 @@ static void compile_call(compiler_t *c, ray_t *ast, ray_t **elems, int64_t n,
     if (baked) {
         int32_t idx = add_constant(c, fn);
         emit_const(c, idx);
+    } else if (!fn && head->type == -RAY_SYM && !(head->attrs & ATTR_QUOTED) &&
+               !head_local && find_local(c, head->i64) < 0 &&
+               !ray_sym_is_dotted(head->i64) && head->i64 != sf_self) {
+        /* A name bound nowhere now: resolved when the call runs, where it
+         * may name a query-only builtin, which only a call head reaches. */
+        int32_t idx = add_constant(c, head);
+        if (c->error) return;
+        emit(c, OP_RESOLVEH);
+        emit(c, (uint8_t)(idx >> 8));
+        emit(c, (uint8_t)(idx & 0xFF));
     } else {
         compile_expr(c, head);
     }

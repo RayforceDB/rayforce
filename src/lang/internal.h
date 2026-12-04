@@ -585,6 +585,9 @@ uint64_t ray_atom_hash(ray_t* x);
 ray_t* ray_split_fn(ray_t* str, ray_t* delim);
 ray_t* ray_strlen_fn(ray_t* x);
 ray_t* ray_like_fn(ray_t* x, ray_t* pattern);
+/* ilike over values (ops/string.c): query-only, bound by no global name;
+ * a query's evaluator reaches it through ray_env_bind_query_only. */
+ray_t* ray_ilike_fn(ray_t* input, ray_t* pattern);
 ray_t* ray_str_find_fn(ray_t* hay, ray_t* needle);
 ray_t* ray_str_join_fn(ray_t* items, ray_t* delim);
 ray_t* ray_upper_fn(ray_t* x);

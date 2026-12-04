@@ -37890,12 +37890,7 @@ static ray_t* update_eval_on_impl(ray_t* sub, ray_t* expr, bool expand, bool* da
         if_refused = g->if_refused;
         ray_graph_free(g);
     }
-    /* ilike is known to the planner alone: the interpreter's retry could
-     * only fail with a name error, which also took over the message of the
-     * planner's error (#1615).  The planner's error stands. */
-    bool dag_failed = (out && RAY_IS_ERR(out)) || (!out && cerr);
-    if (update_dag_err_final(out, cerr, if_refused) ||
-        (dag_failed && expr_contains_call_named(expr, "ilike", 5))) {
+    if (update_dag_err_final(out, cerr, if_refused)) {
         if (!out) return cerr;
         if (cerr) ray_error_free(cerr);
         return out;

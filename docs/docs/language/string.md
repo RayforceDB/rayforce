@@ -57,7 +57,7 @@ In the C API DAG, null propagation is handled automatically per morsel. String t
 
 ## String Functions
 
-Rayfall exposes the common string transforms as direct builtins. On vector inputs, `upper`, `lower`, `trim`, `substr`, and `replace` are lazy-aware and use the same morsel-based DAG opcodes that query expressions use. `str-find` uses the thread pool for large direct vector searches. `ilike` remains a C API DAG opcode.
+Rayfall exposes the common string transforms as direct builtins. On vector inputs, `upper`, `lower`, `trim`, `substr`, and `replace` are lazy-aware and use the same morsel-based DAG opcodes that query expressions use. `str-find` uses the thread pool for large direct vector searches. `ilike` is a query form (see `like`) and a C API DAG opcode.
 
 ### concat
 
@@ -82,6 +82,8 @@ included, and joins them left to right: `(concat s "-" u)`.
 **`(like str pattern)`** — binary · element-wise
 
 Case-sensitive glob pattern matching. Returns a boolean (or boolean vector for vector input). Supports `*` (match any sequence of characters) and `?` (match any single character). Works on both RAY_SYM and RAY_STR columns. The pattern is a string atom, written or computed (`(like name (first p))`), matched against every row; or a string column or vector, matched row by row, each row's text against that row's pattern (`(like name pat)` with `pat` a STR column), with a `length` error when the two have different lengths. Any other pattern, a symbol, a SYM column or a number, is a `type` error, in a query as in a direct call. A query's `ilike` takes its pattern the same way.
+
+`(ilike str pattern)` is the case-insensitive match (ASCII case folded on both sides). It exists only in a query: in an output, `where:`, `by:` or `update`, whether the planner compiles the clause or evaluates it (beside a condition it does not compile, or row by row in an `if`), and in a helper the query calls. It is reached only as the head of a call: read as a value (assigned, passed to `map`, returned, put in a list) the name is undefined, in a query as outside one. Outside a query the name is undefined, and a local or global of that name is what the name means in a query too.
 
 ```lisp
 (like "hello world" "*world")
