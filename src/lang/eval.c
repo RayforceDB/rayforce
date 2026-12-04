@@ -5770,6 +5770,13 @@ ray_t* vm_prof_eval(ray_t* ast, ray_t* self, int32_t ip) {
     return result;
 }
 
+/* The executor's retain and release, inlined into its dispatch loop: the
+ * out-of-line pair in cow.c cost a call on every load, pop and call of a
+ * compiled body.  They are the steps ray_retain / ray_release take
+ * (mem/cow.h), in every build, the DEBUG stale-block checks included. */
+#define ray_retain(v)  ray_retain_inline(v)
+#define ray_release(v) ray_release_inline(v)
+
 /* The exec state of a compiled call returns to where it came from: the
  * VM's own area (vm_block NULL) is marked free again, a heap block is
  * freed. */
@@ -7137,6 +7144,8 @@ vm_error_cleanup: {
 #undef LROWS
 #undef vm
 }
+#undef ray_retain
+#undef ray_release
 
 
 /* ray_enlist_fn, ray_dict_fn, ray_nil_fn, ray_where_fn, ray_group_indices_fn,
