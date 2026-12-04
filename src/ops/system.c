@@ -1431,13 +1431,7 @@ ray_t* ray_time_sleep_fn(ray_t* x) {
     return RAY_NULL_OBJ;
 }
 
-/* (env) -- return dict of all global environment bindings */
-ray_t* ray_env_fn(ray_t* x) {
-    (void)x;
-    int64_t sym_ids[1024];
-    ray_t* vals_buf[1024];
-    int32_t count = ray_env_list(sym_ids, vals_buf, 1024);
-
+static ray_t* env_dict(int64_t* sym_ids, ray_t** vals_buf, int32_t count) {
     ray_t* keys = ray_sym_vec_new(RAY_SYM_W64, count);
     if (RAY_IS_ERR(keys)) return keys;
     ray_t* vals = ray_list_new(count);
@@ -1450,6 +1444,20 @@ ray_t* ray_env_fn(ray_t* x) {
         if (RAY_IS_ERR(vals)) { ray_release(keys); return vals; }
     }
     return ray_dict_new(keys, vals);
+}
+
+/* (env) -- return dict of all global environment bindings */
+ray_t* ray_env_fn(ray_t* x) {
+    (void)x;
+    int32_t cap = ray_env_global_count();
+    int64_t* sym_ids = cap > 0 ? (int64_t*)ray_sys_alloc((size_t)cap * sizeof(int64_t)) : NULL;
+    ray_t** vals_buf = cap > 0 ? (ray_t**)ray_sys_alloc((size_t)cap * sizeof(ray_t*)) : NULL;
+    ray_t* out;
+    if (cap > 0 && (!sym_ids || !vals_buf)) out = ray_error("oom", NULL);
+    else out = env_dict(sym_ids, vals_buf, cap > 0 ? ray_env_list(sym_ids, vals_buf, cap) : 0);
+    if (sym_ids) ray_sys_free(sym_ids);
+    if (vals_buf) ray_sys_free(vals_buf);
+    return out;
 }
 
 /* (.sys.build) -- return dict with internal build information */
