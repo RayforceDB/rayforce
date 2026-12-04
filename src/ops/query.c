@@ -14442,6 +14442,7 @@ static ray_t* nonagg_eval_per_group_impl(ray_t* expr, ray_t* tbl,
 }
 
 static ray_t* query_eval_rowwise_if(ray_t* e, ray_t* tbl);
+static void rw_swallow(ray_t* err);
 static bool rw_has_if(ray_t* e, ray_t* tbl, int depth);
 /* The calls the walk for a query's `if` enters (rw_call_kind). */
 enum { RW_CALL_NONE, RW_CALL_BUILTIN, RW_CALL_LOGIC, RW_CALL_DO, RW_CALL_TRY, RW_CALL_LET };
@@ -14479,9 +14480,17 @@ static ray_t* nonagg_rowwise_if_split(ray_t* expr, ray_t* tbl,
     if (ray_env_push_query_scope() != RAY_OK) return ray_error("oom", NULL);
     ray_t* bind_err = NULL;
     ray_t* aqt = bind_referenced_query(tbl, &expr, 1, &bind_err);
+    uint32_t len_seen = ray_if_len_seen;
     ray_t* full = bind_err ? bind_err : query_eval_rowwise_if(expr, tbl);
     g_active_query_table = aqt;
     ray_env_pop_scope();
+    /* an arm of the wrong length for the table: each group reads it
+     * against its own rows (#1991) */
+    if (ray_if_len_seen != len_seen) {
+        if (full && RAY_IS_ERR(full)) rw_swallow(full);
+        else if (full) ray_release(full);
+        return NULL;
+    }
     if (!full || RAY_IS_ERR(full)) return full;
     if (!ray_is_vec(full) || full->len != ray_table_nrows(tbl)) { ray_release(full); return NULL; }
     /* no rows, no group: the column keeps the blend's type */
@@ -14602,9 +14611,16 @@ static ray_t* nonagg_hoist_if(ray_t* e, if_hoist_t* h, int depth) {
         if (ray_env_push_query_scope() != RAY_OK) return ray_error("oom", NULL);
         ray_t* bind_err = NULL;
         ray_t* aqt = bind_referenced_query(h->tbl, &e, 1, &bind_err);
+        uint32_t len_seen = ray_if_len_seen;
         ray_t* v = bind_err ? bind_err : query_eval_rowwise_if(e, h->tbl);
         g_active_query_table = aqt;
         ray_env_pop_scope();
+        /* an arm of the wrong length for the table: per group (#1991) */
+        if (ray_if_len_seen != len_seen) {
+            if (v && RAY_IS_ERR(v)) rw_swallow(v);
+            else if (v) ray_release(v);
+            ray_retain(e); return e;
+        }
         if (v && RAY_IS_ERR(v)) return v;
         if (!v || !(ray_is_vec(v) || v->type == RAY_LIST) || v->len != ray_table_nrows(h->tbl)) {
             if (v) ray_release(v);
@@ -15009,7 +15025,7 @@ static int rw_if_chain_kind(ray_t* e, ray_t* tbl) {
         tbl_has_col(tbl, h->i64) || ray_env_has_lexical_local(h->i64)) return 0;
     ray_t* fn = ray_env_get(h->i64);
     return fn && fn->type == RAY_VARY && (fn->attrs & RAY_FN_SPECIAL_FORM) &&
-           (ray_vary_fn)(uintptr_t)fn->i64 == ray_cond_fn ? 2 : 0;
+           ray_is_cond_fn((const void*)(uintptr_t)fn->i64) ? 2 : 0;
 }
 static void rw_if_null_arms(ray_t* e, ray_t* tbl, uint64_t* nt, int depth) {
     if (depth > 32 || !rw_if_chain_kind(e, tbl)) return;
@@ -15109,12 +15125,15 @@ static ray_t* rw_if_cells_check(ray_t* expr, ray_t* tbl, ray_t* res) {
  * builtin calls as rw_has_if reaches it, is run per row by itself.  An
  * error, a mix among them, is the query's; NULL when none is found. */
 static ray_t* eval_expr_per_row_impl(ray_t* expr, ray_t* tbl, int64_t nrows);
+static ray_t* eval_expr_per_row_core(ray_t* expr, ray_t* tbl, int64_t nrows);
 static ray_t* rw_inner_ifs_check(ray_t* e, ray_t* tbl, int64_t nrows, int depth) {
     if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len < 2 || depth > 32)
         return NULL;
     if (depth > 0 && rw_if_kind(e, tbl)) {
         if (!rw_pure(e, tbl, 0)) return NULL;
-        ray_t* v = eval_expr_per_row_impl(e, tbl, nrows);
+        /* the cells only: an arm of the wrong length is the pass's to
+         * raise, after an error of the call around it (#1991) */
+        ray_t* v = eval_expr_per_row_core(e, tbl, nrows);
         if (v && RAY_IS_ERR(v)) return v;
         if (v) ray_release(v);
         return NULL;
@@ -15130,7 +15149,7 @@ static ray_t* rw_inner_ifs_check(ray_t* e, ray_t* tbl, int64_t nrows, int depth)
     return NULL;
 }
 
-static ray_t* eval_expr_per_row_impl(ray_t* expr, ray_t* tbl, int64_t nrows) {
+static ray_t* eval_expr_per_row_core(ray_t* expr, ray_t* tbl, int64_t nrows) {
     /* Exact-size carve, mirrors nonagg_eval_per_group_core: ncols(tbl) is
      * a hard upper bound for collect_col_refs's deduplicated table-column
      * output — no silent truncation past the former [16] cap. */
@@ -15351,6 +15370,238 @@ static ray_t* eval_expr_per_row_impl(ray_t* expr, ray_t* tbl, int64_t nrows) {
     return rw_if_cells_check(expr, tbl, result);
 }
 
+/* An `if` with a condition per row and a written vector arm (a typed vector
+ * literal, or a name that is no column and holds a typed vector) as long as
+ * neither one row nor the rows has no value for the rows that take it
+ * (#1991).  The per-row pass runs such an `if` once a row, as control flow,
+ * and handed each row that took the arm the whole arm.  The pass runs once
+ * with the `if`s registered, as before, noting the ones a row takes
+ * (the `if` builtin asks ray_query_rowif_check meanwhile,
+ * ray_cond_rowif_hook): an error it raises is its own,
+ * as it was.  If it answered and a row took such an arm, that is the `if`'s
+ * error, from the values the pass computed: nothing runs twice.  Only when
+ * a `try` in the expression is around that `if` does the pass run again,
+ * with the `if` raising for every row, as OP_IF raises for the whole
+ * column, so the try gives its handler's value on every row; the
+ * expression around the `if` then runs a second time.  The error is length, or the
+ * planner's `type` when the arms have no common type (it raises that before
+ * reading a row).  An arm no row takes changes nothing. */
+typedef struct {
+    ray_t**  args;     /* the `if`'s arguments */
+    uint64_t bad;      /* argument slots holding such an arm */
+    int64_t  len;      /* the length of the arm a row took */
+    bool     is_else;
+    bool     needed;   /* a row took one */
+    int8_t   mix_a, mix_b;  /* arm types the planner cannot join, or 0 */
+    bool     under_try;     /* in the expression of a `try` around it */
+} rowif_bad_t;
+#define ROWIF_MAX 16
+static _Thread_local rowif_bad_t g_rowif_bad[ROWIF_MAX];
+static _Thread_local int g_rowif_n;
+static _Thread_local int64_t g_rowif_rows;
+static _Thread_local ray_t* g_rowif_tbl;
+/* 1 in the first pass (a taken arm is noted), 2 once the pass runs again
+ * (a needed `if` raises on entry) */
+static _Thread_local int g_rowif_mode;
+_Thread_local int ray_rowif_active;
+/* The rows of the source table before a `where:` of the select fallback
+ * running the per-row pass, or -1. */
+static _Thread_local int64_t g_rowif_pre_rows = -1;
+
+static ray_t* rowif_written_vec(ray_t* arm, ray_t* tbl) {
+    if (!arm || (arm->attrs & ATTR_QUOTED)) return NULL;
+    ray_t* v = arm;
+    if (arm->type == -RAY_SYM) {
+        if (tbl_has_col(tbl, arm->i64)) return NULL;
+        v = ray_env_get(arm->i64);
+        if (!v || RAY_IS_ERR(v)) return NULL;
+    }
+    return ray_is_vec(v) && v->type != RAY_LIST ? v : NULL;
+}
+
+/* An arm length the rows accept: one value, the rows, or, under a
+ * `where:`, the source table's rows (the planned route reads such an arm
+ * against the table). */
+static bool rowif_len_ok(int64_t len, int64_t nrows) {
+    if (len == 1 || len == nrows) return true;
+    return g_rowif_pre_rows >= 0 && len == g_rowif_pre_rows;
+}
+
+/* An arm's type as the planner reads it before any row, or 0 when only a
+ * row tells: a literal, a column, a name holding a value.  *null: a null
+ * atom, which beside a temporal arm takes its type (ray_if). */
+static int8_t rowif_arm_type(ray_t* arm, ray_t* tbl, bool* null) {
+    *null = false;
+    if (!arm) return 0;
+    ray_t* v = arm;
+    if (arm->type == -RAY_SYM && !(arm->attrs & ATTR_QUOTED)) {
+        ray_col_meta_t m;
+        if (ray_table_col_meta(tbl, arm->i64, &m))
+            return m.type >= RAY_BOOL && m.type <= RAY_TIMESPAN ? m.type : 0;
+        v = ray_env_get(arm->i64);
+        if (!v || RAY_IS_ERR(v)) return 0;
+    } else if (arm->type == RAY_LIST) return 0;
+    if (ray_is_atom(v)) {
+        *null = RAY_ATOM_IS_NULL(v);
+        int8_t t = (int8_t)-v->type;
+        return t >= RAY_BOOL && t <= RAY_TIMESPAN ? t : 0;
+    }
+    return ray_is_vec(v) && v->type >= RAY_BOOL && v->type <= RAY_TIMESPAN ? v->type : 0;
+}
+
+static bool rowif_temporal(int8_t t) {
+    return t == RAY_DATE || t == RAY_TIME || t == RAY_TIMESTAMP || t == RAY_TIMESPAN;
+}
+
+/* The arms of the `if` `es` (len elements) folded from the last, as the
+ * planner nests a chain: the two types it cannot join into *a and *b, or
+ * neither when it can or a row has to tell.  Such an `if` is the planner's
+ * `type` error before a row is read, so the per-row pass raises that error,
+ * not length, for a row that takes its arm of the wrong length (#1991). */
+static void rowif_arm_mix(ray_t** es, int64_t len, ray_t* tbl, int8_t* a, int8_t* b) {
+    *a = *b = 0;
+    if (len & 1) return;   /* no fallback: the evaluator's 0 */
+    bool rn, an;
+    int8_t rt = rowif_arm_type(es[len - 1], tbl, &rn);
+    for (int64_t j = len - 2; j >= 2 && rt; j -= 2) {
+        int8_t at = rowif_arm_type(es[j], tbl, &an);
+        if (!at) return;
+        int8_t o;
+        if (rowif_temporal(at) && rt != at && rt != RAY_STR && rt != RAY_SYM &&
+            rt != RAY_GUID && rn) o = at;
+        else if (rowif_temporal(rt) && at != rt && at != RAY_STR && at != RAY_SYM &&
+                 at != RAY_GUID && an) o = rt;
+        else o = ray_if_arm_promote(at, rt);
+        /* a SYM arm keeps the column SYM unless the other is STR (ray_if) */
+        if (o > 0 && o != RAY_STR && (at == RAY_SYM || rt == RAY_SYM)) o = RAY_SYM;
+        /* a text column beside an arm that is no text and no null (exec_if) */
+        bool txt = o == RAY_SYM || o == RAY_STR;
+        if (o == -2 || (txt && ((at != RAY_SYM && at != RAY_STR && !an) ||
+                                (rt != RAY_SYM && rt != RAY_STR && !rn)))) {
+            *a = at; *b = rt; return;
+        }
+        if (o <= 0) return;
+        rt = o; rn = false;
+    }
+}
+
+static void rowif_collect(ray_t* e, ray_t* tbl, int64_t nrows, rowif_bad_t* out, int* n, int depth) {
+    if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || depth > 32 || *n >= ROWIF_MAX) return;
+    ray_t** es = (ray_t**)ray_data(e);
+    if (rw_if_chain_kind(e, tbl) && e->len <= 64) {
+        bool row_cond = false;
+        for (int64_t i = 1; i + 1 < e->len; i += 2)
+            if (expr_refs_row_column(es[i], tbl)) { row_cond = true; break; }
+        if (row_cond) {
+            /* the arms: the results at the even slots and a fallback, the
+             * last element at an odd slot (slot i - 1 of the arguments) */
+            uint64_t bad = 0;
+            for (int64_t i = 2; i < e->len; i++) {
+                if ((i & 1) && i != e->len - 1) continue;
+                ray_t* v = rowif_written_vec(es[i], tbl);
+                if (v && !rowif_len_ok(v->len, nrows)) bad |= (uint64_t)1 << (i - 1);
+            }
+            if (bad) {
+                int8_t ma, mb;
+                rowif_arm_mix(es, e->len, tbl, &ma, &mb);
+                out[(*n)++] = (rowif_bad_t){ es + 1, bad, 0, false, false, ma, mb, false };
+            }
+        }
+    }
+    for (int64_t i = 0; i < e->len; i++) rowif_collect(es[i], tbl, nrows, out, n, depth + 1);
+}
+
+/* (try expr handler): the `if`s rowif_collect found in expr are the try's
+ * to answer.  Walked only once an `if` was found, as rowif_collect walks. */
+static void rowif_mark_try(ray_t* e, ray_t* tbl, rowif_bad_t* out, int n, int depth, bool in_try) {
+    if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || depth > 32) return;
+    ray_t** es = (ray_t**)ray_data(e);
+    if (e->len >= 2 && rw_call_kind(e, tbl) == RW_CALL_TRY) {
+        rowif_mark_try(es[1], tbl, out, n, depth + 1, true);
+        for (int64_t i = 2; i < e->len; i++) rowif_mark_try(es[i], tbl, out, n, depth + 1, in_try);
+        return;
+    }
+    if (in_try)
+        for (int k = 0; k < n; k++)
+            if (out[k].args == es + 1) out[k].under_try = true;
+    for (int64_t i = 0; i < e->len; i++) rowif_mark_try(es[i], tbl, out, n, depth + 1, in_try);
+}
+
+/* The error of a needed `if` (ray_query_rowif_check) */
+static ray_t* rowif_error(const rowif_bad_t* b) {
+    if (b->mix_a)
+        return ray_error("type", "if: branches mix %s and %s",
+                         ray_type_name(b->mix_a), ray_type_name(b->mix_b));
+    return ray_error("length", "if: condition has %lld rows, %s arm has %lld",
+                     (long long)g_rowif_rows, b->is_else ? "else" : "then",
+                     (long long)b->len);
+}
+
+ray_t* ray_query_rowif_check(ray_t** args, int64_t slot) {
+    for (int k = 0; k < g_rowif_n; k++) {
+        rowif_bad_t* b = &g_rowif_bad[k];
+        if (b->args != args) continue;
+        if (slot < 0 ? !(g_rowif_mode == 2 && b->needed)
+                     : !(slot < 64 && (b->bad >> slot) & 1))
+            return NULL;
+        if (slot >= 0 && !b->needed) {
+            ray_t* v = rowif_written_vec(args[slot], g_rowif_tbl);
+            b->needed = true;
+            b->len = v ? v->len : 0;
+            b->is_else = slot != 1;
+        }
+        /* the first pass only notes it: the row reads the arm as before */
+        if (g_rowif_mode == 1) return NULL;
+        return rowif_error(b);
+    }
+    return NULL;
+}
+
+static ray_t* eval_expr_per_row_impl(ray_t* expr, ray_t* tbl, int64_t nrows) {
+    rowif_bad_t found[ROWIF_MAX];
+    int nf = 0;
+    if (tbl && tbl->type == RAY_TABLE) rowif_collect(expr, tbl, nrows, found, &nf, 0);
+    /* over no row nothing runs the `if`, so nothing reads the arm */
+    if (nf == 0 || nrows == 0) return eval_expr_per_row_core(expr, tbl, nrows);
+    rowif_mark_try(expr, tbl, found, nf, 0, false);
+    rowif_bad_t saved[ROWIF_MAX];
+    int saved_n = g_rowif_n, saved_mode = g_rowif_mode, saved_active = ray_rowif_active;
+    int64_t saved_rows = g_rowif_rows;
+    ray_t* saved_tbl = g_rowif_tbl;
+    memcpy(saved, g_rowif_bad, sizeof saved);
+    memcpy(g_rowif_bad, found, sizeof found);
+    g_rowif_n = nf; g_rowif_mode = 1; g_rowif_rows = nrows; g_rowif_tbl = tbl;
+    ray_rowif_active = 1;
+    ray_cond_rowif_hook(true);
+    ray_t* r = eval_expr_per_row_core(expr, tbl, nrows);
+    if (r && !RAY_IS_ERR(r)) {
+        /* a needed `if` no try is around: its error, from the values the
+         * pass computed; one a try is around: the pass runs again with it
+         * raising for every row, so the try answers every row */
+        const rowif_bad_t* plain = NULL;
+        bool rerun = false;
+        for (int k = 0; k < nf; k++) {
+            const rowif_bad_t* b = &g_rowif_bad[k];
+            if (!b->needed) continue;
+            if (b->under_try) rerun = true;
+            else if (!plain) plain = b;
+        }
+        if (plain) {
+            ray_release(r);
+            r = ray_sig_note_err("if", rowif_error(plain));
+        } else if (rerun) {
+            ray_release(r);
+            g_rowif_mode = 2;
+            r = eval_expr_per_row_core(expr, tbl, nrows);
+        }
+    }
+    ray_cond_rowif_hook(false);
+    memcpy(g_rowif_bad, saved, sizeof saved);
+    g_rowif_n = saved_n; g_rowif_mode = saved_mode; g_rowif_rows = saved_rows;
+    g_rowif_tbl = saved_tbl; ray_rowif_active = saved_active;
+    return r;
+}
+
 static ray_t* eval_expr_per_row(ray_t* expr, ray_t* tbl, int64_t nrows) {
     ray_t* expanded = query_inline_helpers(expr, tbl);
     ray_t* result = eval_expr_per_row_impl(expanded, tbl, nrows);
@@ -15483,7 +15734,7 @@ static int rw_if_kind(ray_t* e, ray_t* tbl) {
         tbl_has_col(tbl, h->i64) || ray_env_has_lexical_local(h->i64)) return 0;
     ray_t* fn = ray_env_get(h->i64);
     return fn && fn->type == RAY_VARY && (fn->attrs & RAY_FN_SPECIAL_FORM) &&
-           (ray_vary_fn)(uintptr_t)fn->i64 == ray_cond_fn ? 1 : 0;
+           ray_is_cond_fn((const void*)(uintptr_t)fn->i64) ? 1 : 0;
 }
 
 /* The calls the walk enters (rw_has_if): a builtin call, and the special
@@ -16162,9 +16413,18 @@ static ray_t* aggr_unary_per_group_buf(ray_t* expr, ray_t* tbl,
         if (ray_env_push_query_scope() != RAY_OK) return ray_error("oom", NULL);
         ray_t* bind_err_ = NULL;
         ray_t* _aqt = bind_referenced_query(tbl, &col_expr, 1, &bind_err_);   /* decodes what col_expr reads */
+        uint32_t len_errs = ray_if_len_seen;
         src = bind_err_ ? bind_err_ : query_eval_bound(col_expr, tbl);
         g_active_query_table = _aqt;
         ray_env_pop_scope();
+        /* An `if` in the source has an arm of the wrong length (#1991):
+         * read whole, its error taken by a `try` leaves the handler's one
+         * value for the column.  The source is read row by row instead,
+         * as it is beside a column of no plan. */
+        if (src && !RAY_IS_ERR(src) && ray_if_len_seen != len_errs) {
+            ray_release(src);
+            src = eval_expr_per_row(col_expr, tbl, ray_table_nrows(tbl));
+        }
         if (!src || RAY_IS_ERR(src)) return src ? src : ray_error("domain", "select by: failed to evaluate aggregation source");
         /* col_expr can evaluate to a LAZY handle (e.g. (asc col)).  We own
          * it, and the per-group ray_at_fn below materializes lazy args at
@@ -27960,7 +28220,7 @@ static bool prune_where_elementwise_impl(ray_t* e, ray_t* tbl, int mode) {
      * condition chooses per row (#1605), on the pruned source as on the
      * full one. */
     if (mode == 2 && n == 4 && fn && fn->type == RAY_VARY && (fn->attrs & RAY_FN_SPECIAL_FORM) &&
-        (ray_vary_fn)(uintptr_t)fn->i64 == ray_cond_fn && prune_head_named(el[0], "if")) {
+        ray_is_cond_fn((const void*)(uintptr_t)fn->i64) && prune_head_named(el[0], "if")) {
         int budget = PRUNE_IF_MAX_VISITS;
         return prune_if_projection(e, tbl, &budget, 0) != 0;
     }
@@ -28062,7 +28322,7 @@ static int8_t prune_if_projection(ray_t* e, ray_t* tbl, int* budget, int depth) 
     ray_t** el = (ray_t**)ray_data(e);
     ray_t* fn = prune_head_fn(el[0], tbl);
     if (!fn || fn->type != RAY_VARY || !(fn->attrs & RAY_FN_SPECIAL_FORM) ||
-        (ray_vary_fn)(uintptr_t)fn->i64 != ray_cond_fn || !prune_head_named(el[0], "if")) return 0;
+        !ray_is_cond_fn((const void*)(uintptr_t)fn->i64) || !prune_head_named(el[0], "if")) return 0;
     if (!prune_if_cond(el[1], tbl, budget, depth + 1)) return 0;
     int8_t a = prune_if_projection(el[2], tbl, budget, depth + 1);
     return (a && a == prune_if_projection(el[3], tbl, budget, depth + 1)) ? a : 0;
@@ -28246,7 +28506,7 @@ static bool prune_group_sum_if(ray_t* e, ray_t* tbl, prune_group_proof_t* p) {
     if (!prune_group_ref(p, a[0])) return false;
     fn = prune_head_fn(a[0], tbl);
     if (!fn || fn->type != RAY_VARY || !(fn->attrs & RAY_FN_SPECIAL_FORM) ||
-        RAY_FN_OPCODE(fn) || (ray_vary_fn)(uintptr_t)fn->i64 != ray_cond_fn ||
+        RAY_FN_OPCODE(fn) || !ray_is_cond_fn((const void*)(uintptr_t)fn->i64) ||
         !prune_head_named(a[0], "if")) return false;
     if (!prune_group_cond(a[1], tbl, p, 0, false)) return false;
     int8_t t = prune_group_leaf(a[2], tbl, p, false);
@@ -35318,6 +35578,7 @@ by_dict_done:
                  * into `root` as ray_filter) would be silently ignored.
                  * Materialize the filtered table first and project over it,
                  * mirroring the group-by path's materialize branch. */
+                int64_t rowif_pre_rows = where_expr && tbl && tbl->type == RAY_TABLE ? ray_table_nrows(tbl) : -1;
                 if (where_expr) {
                     root = ray_optimize(g, root);
                     ray_t* fres = ray_execute(g, root);
@@ -35489,6 +35750,8 @@ by_dict_done:
                      * not the aliases bound into the evaluation table. */
                     ray_t* prev_source = g_query_source_table;
                     g_query_source_table = g->table;
+                    int64_t prev_pre_rows = g_rowif_pre_rows;
+                    g_rowif_pre_rows = rowif_pre_rows;
                     if (reduced && RAY_IS_ERR(reduced)) {
                         col = reduced;
                     } else {
@@ -35576,6 +35839,7 @@ by_dict_done:
                     if (scope.owned && scope.table) ray_release(scope.table);
                     if (expanded) ray_release(expanded);
                     g_query_source_table = prev_source;
+                    g_rowif_pre_rows = prev_pre_rows;
                     if (!col || RAY_IS_ERR(col)) {
                         ray_t* err = col ? col : ray_error("domain", "select: failed to evaluate output column expression");
                         ray_release(result);
@@ -37138,9 +37402,17 @@ by_dict_done:
                     }
                     ray_t* bind_err_ = NULL;
                     ray_t* _aqt = bind_referenced_query(tbl, &nonagg_exprs[ni], 1, &bind_err_);
+                    uint32_t len_seen = ray_if_len_seen;
                     ray_t* full_val = bind_err_ ? bind_err_ : query_eval_bound(nonagg_exprs[ni], tbl);
                     g_active_query_table = _aqt;
                     ray_env_pop_scope();
+                    /* an arm of the wrong length for the table: each group
+                     * reads it against its own rows (#1991) */
+                    bool len_per_group = ray_if_len_seen != len_seen;
+                    if (len_per_group && full_val && RAY_IS_ERR(full_val)) {
+                        rw_swallow(full_val);
+                        full_val = ray_i64(0);
+                    }
                     if (!full_val || RAY_IS_ERR(full_val)) {
                         scatter_err = full_val ? full_val : ray_error("domain", "select by: failed to evaluate non-aggregate column expression");
                         break;
@@ -37185,7 +37457,7 @@ by_dict_done:
                         refs_column = 1;
                     }
 
-                    if (refs_column && !full_is_row_aligned) {
+                    if (len_per_group || (refs_column && !full_is_row_aligned)) {
                         /* Non-streaming fallback: the expression didn't
                          * produce a row-aligned full-table result (e.g. a
                          * user lambda collapsed a vector to a scalar), so
@@ -38879,6 +39151,22 @@ static ray_t* ray_update_lowered(ray_t** args, int64_t n) {
 
 /* ray_update over the table `tbl` (owned) from: names, `inplace_sym` the
  * global it names or -1. */
+/* update by:: one group's value (update_eval_on_impl).  An `if` arm not as
+ * long as the group, which no row of it takes: the group's value still has
+ * the arm's length, as `select ... by:` reads it (#1991). */
+__attribute__((noinline))
+static ray_t* update_eval_group(ray_t* sub, ray_t* expr, bool expand, bool* dag_declined,
+                                int64_t gsize) {
+    uint32_t len_seen = ray_if_len_seen;
+    ray_t* r = update_eval_on_impl(sub, expr, expand, dag_declined, NULL);
+    if (RAY_UNLIKELY(ray_if_len_seen != len_seen) && r && !RAY_IS_ERR(r)) {
+        ray_release(r);
+        r = ray_error("length", "update by: expression result length %lld does not match group size %lld",
+                      (long long)ray_if_len_arm, (long long)gsize);
+    }
+    return r;
+}
+
 static ray_t* ray_update_on(ray_t* dict, ray_t* tbl, int64_t inplace_sym) {
     ray_t* where_expr = dict_get(dict, "where");
     ray_t* by_expr = dict_get(dict, "by");
@@ -39092,7 +39380,7 @@ static ray_t* ray_update_on(ray_t* dict, ray_t* tbl, int64_t inplace_sym) {
                     dependencies.table = sub_tbl;
                     g_query_dependencies = &dependencies;
                 }
-                ray_t* agg_result = update_eval_on_impl(sub_tbl, agg_expr, expand, &dag_declined, NULL);
+                ray_t* agg_result = update_eval_group(sub_tbl, agg_expr, expand, &dag_declined, gsize);
                 g_query_dependencies = prev_dependencies;
                 ray_release(sub_tbl);
                 /* An `if` under a call, `(first (if c a b))`, evaluated a

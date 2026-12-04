@@ -899,6 +899,12 @@ typedef struct ray_graph {
      * retry, since the interpreter's `if` tests one truth value and would
      * write the then-branch to every row. */
     bool            if_refused;
+    /* The rows that reach the `if` being executed: the conditions and
+     * sides of the enclosing `if`s whose arm it runs in, up to the first
+     * arm that is not row-wise (if_reach_end), or NULL for every row.
+     * exec_if_eager asks it
+     * whether a row needs an arm of the wrong length (#1991). */
+    const struct ray_if_reach_s* if_reach;
 
     /* Set by exec_group_parted around an in-place concat group: the
      * table's parted columns are grouped from their segments (no flatten);
@@ -1361,6 +1367,25 @@ void ray_query_resume(const ray_query_state_t* saved);
 /* A builtin the planner lowers row by row: its result over a column-derived
  * operand is itself column-derived. */
 bool ray_query_rowwise_builtin(int64_t sym_id);
+/* The per-row pass's `if`s with a written vector arm not as long as the
+ * rows (#1991).  While ray_rowif_active (and ray_cond_rowif_hook is on),
+ * the interpreter's `if` asks
+ * ray_query_rowif_check(args, -1) on entry and (args, slot) before it
+ * evaluates the argument at `slot`; a non-NULL answer is the `if`'s
+ * error. */
+extern _Thread_local int ray_rowif_active;
+/* The column type the planner's `if` gives arms of types a and b, or -2
+ * when they have none and it raises `type` (graph.c). */
+int8_t ray_if_arm_promote(int8_t a, int8_t b);
+ray_t* ray_query_rowif_check(ray_t** args, int64_t slot);
+/* Counts the `if`s OP_IF found under a condition per row with an arm of
+ * the wrong length that used to set the result's length (#1991), raised
+ * or not: a grouped select that reads a whole-table value per group
+ * compares it across that evaluation and reads such an output per group,
+ * as it did when the value came out misaligned. */
+extern _Thread_local uint32_t ray_if_len_seen;
+/* The length of the last such arm. */
+extern _Thread_local int64_t ray_if_len_arm;
 /* pmap (#1248): can `fn` be called on pool workers?  A builtin that is
  * deterministic, has no effect and never calls back into user code, or a
  * lambda built only from such calls, its locals and data (see query.c). */

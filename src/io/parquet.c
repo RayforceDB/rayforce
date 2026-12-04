@@ -6335,7 +6335,7 @@ static int pq_head_role(ray_t* x) {
         { (const void*)ray_exp_fn, RAY_UNARY, PQ_ROWWISE }, { (const void*)ray_in_eval_fn, RAY_BINARY, PQ_ROWWISE },
         { (const void*)ray_strlen_fn, RAY_UNARY, PQ_ROWWISE }, { (const void*)ray_lower_fn, RAY_UNARY, PQ_ROWWISE },
         { (const void*)ray_upper_fn, RAY_UNARY, PQ_ROWWISE }, { (const void*)ray_xbar_fn, RAY_BINARY, PQ_ROWWISE },
-        { (const void*)ray_cond_fn, RAY_VARY, PQ_ROWWISE }, { (const void*)ray_nil_fn, RAY_UNARY, PQ_ROWWISE },
+        { (const void*)ray_nil_fn, RAY_UNARY, PQ_ROWWISE },
         { (const void*)ray_substr_fn, RAY_VARY, PQ_ROWWISE }, { (const void*)ray_str_find_fn, RAY_BINARY, PQ_ROWWISE },
         { (const void*)ray_let_fn, RAY_BINARY, PQ_LET }, { (const void*)ray_and_vary_fn, RAY_VARY, PQ_AND },
         { (const void*)ray_within_fn, RAY_BINARY, PQ_WITHIN }, { (const void*)ray_like_fn, RAY_BINARY, PQ_LIKE },
@@ -6344,6 +6344,8 @@ static int pq_head_role(ray_t* x) {
         { (const void*)ray_gte_fn, RAY_BINARY, PQ_GE },
     };
     const void* f = (const void*)(uintptr_t)fn->i64;
+    /* `if`, by either of its entries (ray_cond_rowif_hook) */
+    if (fn->type == RAY_VARY && ray_is_cond_fn(f)) return PQ_ROWWISE;
     for (size_t i = 0; i < sizeof known / sizeof *known; i++)
         if (known[i].fn == f && known[i].type == fn->type) return known[i].role;
     return PQ_UNKNOWN;

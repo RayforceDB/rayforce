@@ -577,6 +577,12 @@ ray_t* ray_type_fn(ray_t* val);
 ray_t* ray_set_fn(ray_t* name_obj, ray_t* val_expr);
 ray_t* ray_let_fn(ray_t* name_obj, ray_t* val_expr);
 ray_t* ray_cond_fn(ray_t** args, int64_t n);
+/* fn is the `if` builtin's function, ray_cond_fn or its entry while a
+ * per-row pass checks arms (ray_cond_rowif_hook). */
+bool ray_is_cond_fn(const void* fn);
+/* on: the `if` builtin asks ray_query_rowif_check on the thread whose
+ * per-row pass set ray_rowif_active, until the matching off (#1991). */
+void ray_cond_rowif_hook(bool on);
 /* The elementwise `if`: the boolean vector `mask` picks per row between two
  * evaluated, materialized arms; none is consumed. */
 ray_t* ray_cond_rows(ray_t* mask, ray_t* then_v, ray_t* else_v);

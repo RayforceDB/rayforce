@@ -639,7 +639,7 @@ int64_t ray_fn_row_arity(ray_t* fn) {
     if (fn->type == RAY_BINARY) return 2;
     if (fn->type != RAY_VARY) return 0;
     void* f = (void*)(uintptr_t)fn->i64;
-    if (f == (void*)ray_and_vary_fn || f == (void*)ray_or_vary_fn || f == (void*)ray_cond_fn)
+    if (f == (void*)ray_and_vary_fn || f == (void*)ray_or_vary_fn || ray_is_cond_fn(f))
         return 2;
     for (size_t i = 0; i < sizeof g_row_args / sizeof g_row_args[0]; i++)
         if (g_row_args[i].fn == f) return g_row_args[i].nargs;
@@ -667,7 +667,7 @@ bool ray_fn_row_arg(ray_t* fn, int64_t nargs, int64_t pos) {
          * however many: an if as a query evaluates one whose test reads
          * rows (outside a query a vector test is one truth value) */
         if (f == (void*)ray_and_vary_fn || f == (void*)ray_or_vary_fn ||
-            f == (void*)ray_cond_fn) return nargs >= 2;
+            ray_is_cond_fn(f)) return nargs >= 2;
         if (fn->attrs & RAY_FN_ATOMIC) return true;
         break;
     default:
@@ -803,7 +803,7 @@ static bool expr_rebinds_nothing(ray_t* e, int depth) {
     if (!pure && fn->type == RAY_VARY) {
         ray_vary_fn vf = (ray_vary_fn)(uintptr_t)fn->i64;
         pure = vf == ray_and_vary_fn || vf == ray_or_vary_fn ||
-               vf == ray_cond_fn || vf == ray_select;
+               ray_is_cond_fn((const void*)vf) || vf == ray_select;
     }
     if (!pure) return false;
     for (int64_t i = 1; i < n; i++)
@@ -4580,8 +4580,12 @@ ray_t* ray_cond_rows(ray_t* mask, ray_t* then_v, ray_t* else_v) {
     return r ? r : ray_error("oom", NULL);
 }
 
-ray_t* ray_cond_fn(ray_t** args, int64_t n) {
-    if (n < 2) return ray_error("domain", "if: expected at least 2 args (cond then), got %lld", (long long)n);
+/* The `if` after its argument count is checked.  rowif: the per-row pass
+ * has `if`s with an arm of the wrong length registered (#1991), asked
+ * before the arm a row takes is evaluated; the plain instance has no
+ * check at all. */
+static inline __attribute__((always_inline))
+ray_t* cond_body(ray_t** args, int64_t n, bool rowif) {
     int64_t i = 0;
     for (; i + 1 < n; i += 2) {
         ray_t* cond = ray_eval(args[i]);
@@ -4619,11 +4623,62 @@ ray_t* ray_cond_fn(ray_t** args, int64_t n) {
         if (!ray_is_atom(cond)) __VM->rows_cond++;
         int truthy = is_truthy(cond);
         ray_release(cond);
-        if (truthy) return ray_eval(args[i + 1]);
+        if (truthy) {
+            if (rowif) {
+                ray_t* e = ray_query_rowif_check(args, i + 1);
+                if (e) return e;
+            }
+            return ray_eval(args[i + 1]);
+        }
     }
-    if (i < n) return ray_eval(args[i]);
+    if (i < n) {
+        if (rowif) {
+            ray_t* e = ray_query_rowif_check(args, i);
+            if (e) return e;
+        }
+        return ray_eval(args[i]);
+    }
     /* No else branch: return 0 */
     return make_i64(0);
+}
+
+ray_t* ray_cond_fn(ray_t** args, int64_t n) {
+    if (n < 2) return ray_error("domain", "if: expected at least 2 args (cond then), got %lld", (long long)n);
+    return cond_body(args, n, false);
+}
+
+/* The `if` builtin's entry while a per-row pass has `if`s with an arm of
+ * the wrong length registered (#1991, ray_cond_rowif_hook): on the thread
+ * running that pass it asks ray_query_rowif_check; elsewhere it is the
+ * plain `if`.  Outside such a pass the builtin is ray_cond_fn itself, so
+ * an ordinary `if` runs no check at all. */
+static ray_t* cond_rowif_fn(ray_t** args, int64_t n) {
+    if (n < 2 || !ray_rowif_active) return ray_cond_fn(args, n);
+    ray_t* e = ray_query_rowif_check(args, -1);
+    if (e) return e;
+    return cond_body(args, n, true);
+}
+
+bool ray_is_cond_fn(const void* f) {
+    return f == (const void*)ray_cond_fn || f == (const void*)cond_rowif_fn;
+}
+
+static ray_t* g_if_builtin;        /* the `if` builtin's object */
+static int    g_cond_hooks;        /* passes that asked for the hook */
+static volatile int g_cond_hook_lock;
+
+/* A per-row pass runs on the main thread only (pmap refuses a lambda that
+ * runs a query, IPC dispatch is single-threaded): the store below races
+ * with no evaluation of an `if` on another thread.  Keep it so. */
+void ray_cond_rowif_hook(bool on) {
+    if (!g_if_builtin) return;
+    while (__atomic_exchange_n(&g_cond_hook_lock, 1, __ATOMIC_ACQUIRE)) {}
+    int n = on ? ++g_cond_hooks : --g_cond_hooks;
+    if (on ? n == 1 : n == 0)
+        __atomic_store_n(&g_if_builtin->i64,
+                         (int64_t)(uintptr_t)(on ? cond_rowif_fn : ray_cond_fn),
+                         __ATOMIC_RELEASE);
+    __atomic_store_n(&g_cond_hook_lock, 0, __ATOMIC_RELEASE);
 }
 
 /* (do expr1 expr2 ...) — evaluate in sequence, return last. Pushes local scope. */
@@ -7482,6 +7537,7 @@ static void ray_register_builtins(void) {
     register_binary("set", RAY_FN_SPECIAL_FORM | RAY_FN_RESTRICTED, ray_set_fn);
     register_binary("let", RAY_FN_SPECIAL_FORM, ray_let_fn);
     register_vary("if",    RAY_FN_SPECIAL_FORM, ray_cond_fn);
+    g_if_builtin = ray_env_get(ray_sym_intern("if", 2));
     register_vary("do",    RAY_FN_SPECIAL_FORM, ray_do_fn);
     register_vary("while", RAY_FN_SPECIAL_FORM, ray_while_fn);
     register_vary("times", RAY_FN_SPECIAL_FORM, ray_times_fn);

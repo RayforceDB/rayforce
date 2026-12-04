@@ -1710,6 +1710,172 @@ static ray_t* exec_if_untaken(ray_graph_t* g, ray_op_t* arm) {
     return v;
 }
 
+/* ---- an arm of the wrong length (#1991) ----------------------------------
+ * Under a condition per row each row takes one arm, so an arm that is
+ * neither one value nor as long as the condition has no value for some
+ * rows.  It is an error only when a row needs it: a row of the result
+ * (one the select's `where:` keeps) whose condition takes that arm, and
+ * which reaches this `if` through the enclosing `if`s' arms.  Without
+ * this the arm's length set the result's, and a select returned a table
+ * of the arm's length. */
+
+_Thread_local uint32_t ray_if_len_seen;
+_Thread_local int64_t ray_if_len_arm;
+
+typedef struct ray_if_reach_s {
+    const struct ray_if_reach_s* up;
+    ray_t*    cond;  /* the enclosing `if`'s condition */
+    ray_op_t* arm;   /* its arm the `if`s below are in */
+    uint8_t   side;  /* 1: its then arm, 0: its else arm */
+    int8_t    ok;    /* if_arm_reach_ok(arm), -1 until asked */
+} if_reach_t;
+
+/* Does row i of a len-row value reach the `if` under `r` (up to `end`)?
+ * A condition of another length (an arm through an op that changes the
+ * rows) says nothing about row i: the row counts as reached. */
+static bool if_row_reached(const if_reach_t* r, const if_reach_t* end,
+                           int64_t i, int64_t len) {
+    for (; r != end; r = r->up) {
+        ray_t* c = r->cond;
+        uint8_t v;
+        if (ray_is_atom(c))       v = if_cond_atom(c);
+        else if (c->len == len)   v = if_cond_cell(c, i);
+        else if (c->len == 1)     v = if_cond_cell(c, 0);
+        else continue;
+        if (v != r->side) return false;
+    }
+    return true;
+}
+
+/* Are the `if`s in this arm reached row for row: is every op on the way
+ * to each of them row-wise (row i of its value from row i of its
+ * inputs)?  Anything else, or a large arm, and the `if`s in it count
+ * every row as reached. */
+static bool if_arm_reach_ok(ray_graph_t* g, ray_op_t* n, int* budget) {
+    if (!n) return true;
+    if (--*budget < 0) return false;
+    uint16_t opc = n->opcode;
+    if (opc == OP_CONST || opc == OP_SCAN) return true;
+    if (!if_op_rowwise(opc)) return false;
+    for (uint8_t i = 0; i < n->arity && i < 2; i++)
+        if (n->in_id[i] != RAY_OP_NONE &&
+            !if_arm_reach_ok(g, op_child(g, n, i), budget))
+            return false;
+    ray_op_ext_t* ext = find_ext(g, n->id);
+    if ((opc == OP_IF || opc == OP_SUBSTR || opc == OP_REPLACE) && ext) {
+        if (ext->third_in != RAY_OP_NONE &&
+            !if_arm_reach_ok(g, op_node(g, ext->third_in), budget))
+            return false;
+    } else if (opc == OP_CONCAT && ext) {
+        int n_args = (int)ext->sym;
+        uint32_t* trail = (uint32_t*)((char*)(ext + 1));
+        for (int i = 2; i < n_args; i++)
+            if (!if_arm_reach_ok(g, op_node(g, trail[i - 2]), budget))
+                return false;
+    }
+    return true;
+}
+
+/* The reach of the `if`s in an arm ends at the innermost enclosing arm
+ * that is not row-wise: from there up every row counts as reached. */
+static const if_reach_t* if_reach_end(ray_graph_t* g, const if_reach_t* r) {
+    for (; r; r = r->up) {
+        if_reach_t* m = (if_reach_t*)r;
+        if (m->ok < 0) {
+            int budget = 256;
+            m->ok = if_arm_reach_ok(g, m->arm, &budget) ? 1 : 0;
+        }
+        if (!m->ok) return r;
+    }
+    return NULL;
+}
+
+/* The arm `arm` of an `if` with condition `cond` runs with `r` (its side
+ * of cond) as the reach of the `if`s in it, or with none.  Whether the
+ * arm is row-wise is asked only by an `if` with an arm of another length
+ * (if_reach_end), so a valid one walks nothing. */
+static inline __attribute__((always_inline))
+ray_t* if_exec_arm(ray_graph_t* g, ray_op_t* arm, bool untaken,
+                          ray_t* cond, uint8_t side) {
+    const if_reach_t* saved = g->if_reach;
+    if_reach_t r = { saved, cond, arm, side, -1 };
+    g->if_reach = (cond && !RAY_IS_ERR(cond)) ? &r : NULL;
+    ray_t* v = untaken ? exec_if_untaken(g, arm) : exec_node(g, arm);
+    g->if_reach = saved;
+    return v;
+}
+
+/* The arms of a per-row `if` whose length is not the condition's
+ * (bad_t, bad_e) against the rows that need them.  A needed one is the
+ * `if`'s length error; one no row needs is replaced by the other arm, or
+ * both by a null, so the fill's length is the condition's. */
+__attribute__((noinline, cold))
+static ray_t* if_arm_lengths(ray_graph_t* g, ray_op_t* op, ray_t* cond,
+                             bool bad_t, bool bad_e,
+                             ray_t** then_v, bool* then_scalar,
+                             ray_t** else_v, bool* else_scalar) {
+    int64_t len = cond->len;
+    const uint8_t* c = (const uint8_t*)ray_data(cond);
+    /* Before #1991 the arm that set the length (the then arm, unless it
+     * is one value) made the result misaligned: a grouped select read
+     * such an output per group, and still does. */
+    if (!*then_scalar ? bad_t : (!*else_scalar && bad_e)) {
+        ray_if_len_seen++;
+        ray_if_len_arm = (!*then_scalar ? *then_v : *else_v)->len;
+    }
+    /* A value the memo hands to another consumer is read under that
+     * consumer's reach: it is checked against every row. */
+    bool shared = g->memo_uses && op->id < g->memo_n && g->memo_uses[op->id] > 1;
+    const if_reach_t* reach = shared ? NULL : g->if_reach;
+    const if_reach_t* reach_end = reach ? if_reach_end(g, reach) : NULL;
+    if (reach == reach_end) reach = NULL;
+    ray_t* sel = g->selection;
+    ray_t* idx_blk = NULL;
+    const int64_t* idx = NULL;
+    int64_t n = len;
+    if (sel) {
+        ray_rowsel_t* sm = ray_rowsel_meta(sel);
+        if (sm && sm->nrows == len) {
+            idx_blk = ray_rowsel_to_indices(sel);
+            if (!idx_blk) return ray_error("oom", NULL);
+            idx = (const int64_t*)ray_data(idx_blk);
+            n = sm->total_pass;
+        }
+    }
+    bool need_t = false, need_e = false;
+    for (int64_t k = 0; k < n && !(need_t && bad_t) && !(need_e && bad_e); k++) {
+        int64_t i = idx ? idx[k] : k;
+        if (reach && !if_row_reached(reach, reach_end, i, len)) continue;
+        if (c[i]) need_t = true; else need_e = true;
+    }
+    if (idx_blk) ray_release(idx_blk);
+    if ((bad_t && need_t) || (bad_e && need_e)) {
+        bool is_else = !(bad_t && need_t);
+        return ray_error("length", "if: condition has %lld rows, %s arm has %lld",
+                         (long long)len, is_else ? "else" : "then",
+                         (long long)(is_else ? *else_v : *then_v)->len);
+    }
+    if (bad_t && bad_e) {
+        int8_t t = op->out_type;
+        ray_t* nul = t == RAY_STR ? ray_str("", 0)
+                   : (t > 0 && t != RAY_LIST) ? ray_typed_null((int8_t)-t) : NULL;
+        if (!nul || RAY_IS_ERR(nul)) return nul ? nul : ray_error("type", "if: no arm for the rows");
+        ray_release(*then_v); ray_release(*else_v);
+        ray_retain(nul);
+        *then_v = nul; *else_v = nul;
+        *then_scalar = *else_scalar = true;
+    } else if (bad_t) {
+        ray_release(*then_v);
+        ray_retain(*else_v);
+        *then_v = *else_v; *then_scalar = *else_scalar;
+    } else {
+        ray_release(*else_v);
+        ray_retain(*then_v);
+        *else_v = *then_v; *else_scalar = *then_scalar;
+    }
+    return NULL;
+}
+
 static ray_t* exec_if_eager(ray_graph_t* g, ray_op_t* op, ray_t* cond_in) {
     /* cond = inputs[0], then = inputs[1], else_id stored in ext->third_in */
     ray_t* cond_v = cond_in ? cond_in : exec_node(g, op_child(g, op, 0));
@@ -1725,10 +1891,8 @@ static ray_t* exec_if_eager(ray_graph_t* g, ray_op_t* op, ray_t* cond_in) {
         else if (cond_v->len == 1 && if_cond_type_ok(cond_v->type))
             untaken = if_cond_cell(cond_v, 0) ? 2 : 1;
     }
-    ray_t* then_v = untaken == 1 ? exec_if_untaken(g, op_child(g, op, 1))
-                                 : exec_node(g, op_child(g, op, 1));
-    ray_t* else_v = untaken == 2 ? exec_if_untaken(g, op_node(g, else_id))
-                                 : exec_node(g, op_node(g, else_id));
+    ray_t* then_v = if_exec_arm(g, op_child(g, op, 1), untaken == 1, cond_v, 1);
+    ray_t* else_v = if_exec_arm(g, op_node(g, else_id), untaken == 2, cond_v, 0);
 
     if (!cond_v || RAY_IS_ERR(cond_v)) {
         if (then_v && !RAY_IS_ERR(then_v)) ray_release(then_v);
@@ -1787,6 +1951,28 @@ static ray_t* exec_if_eager(ray_graph_t* g, ray_op_t* op, ray_t* cond_in) {
     int64_t len = cond_v->len;
     bool then_scalar = ray_is_atom(then_v) || (then_v->type > 0 && then_v->len == 1);
     bool else_scalar = ray_is_atom(else_v) || (else_v->type > 0 && else_v->len == 1);
+    /* A condition per row takes an arm per row (#1991): an arm of another
+     * length that some row needs raises; one that no row needs takes no
+     * part, so it does not set the result's length. */
+    if (!cond_bcast) {
+        bool bad_t = !then_scalar && then_v->len != len;
+        bool bad_e = !else_scalar && else_v->len != len;
+        /* over no row no arm is taken: the empty column (the fill would
+         * read the arm's length of cells past the condition) */
+        if ((bad_t || bad_e) && len == 0) {
+            ray_release(cond_v); ray_release(then_v); ray_release(else_v);
+            ray_t* empty = ray_vec_new(op->out_type, 0);
+            return empty ? empty : ray_error("oom", NULL);
+        }
+        if (bad_t || bad_e) {
+            ray_t* err = if_arm_lengths(g, op, cond_v, bad_t, bad_e,
+                                        &then_v, &then_scalar, &else_v, &else_scalar);
+            if (err) {
+                ray_release(cond_v); ray_release(then_v); ray_release(else_v);
+                return err;
+            }
+        }
+    }
     if (then_scalar && !else_scalar) len = else_v->len;
     if (!then_scalar) len = then_v->len;
 
