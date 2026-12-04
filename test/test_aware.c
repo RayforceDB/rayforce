@@ -4470,6 +4470,101 @@ static test_result_t test_distinct_str_cancel(void) {
     PASS();
 }
 
+/* #1963: a select that filters a parted table copies its kept rows out of
+ * every column on the calling thread (parted_gather_col,
+ * parted_gather_str_rows_c, the partition key's cells, the gather by runs
+ * when the pool does not take it) and polls for a cancel once per 65,536
+ * rows of each copy (ray_cancel_poll), so a cancel landing in any of them
+ * stops the select within a block.  The seam raises the cancel at the nth
+ * poll: each n the select reaches answers `cancel` and leaves no block
+ * behind; past its polls it answers in full, the uncancelled answer.  Two
+ * partitions of 70,000 rows (a SYM, an I64 with nulls and a STR column,
+ * and the partition key); the shapes: three rows in four kept, one in 64
+ * (scattered: the copy by row index), a take: (the head's gather,
+ * ray_table_gather_rows) and the issue's take over an inner select; on a
+ * pool of 4 and on the calling thread alone.  Each copy polls once per
+ * started block of the rows kept: three in four keeps 105,000 rows, so the
+ * partition key, the SYM and the I64 (by row index: a parted column that
+ * may hold nulls, as a SYM always may, does not go by runs) and the STR
+ * poll twice each (8), as do the take's (8) and the inner select's (8);
+ * one in 64 keeps 2,188, a poll each (4).  On the calling thread alone the
+ * index of the kept rows is filled there too, a poll per 64 morsels of
+ * 140,000 rows (3 more).  Those counts are the floor the test asserts: a
+ * route may poll more, never less.  On a copy that never polls the seam
+ * never fires and the first n answers in full. */
+static test_result_t parted_select_copy_cancel_run(void) {
+    for (int p = 0; p < 2; p++) {
+        char q[600];
+        snprintf(q, sizeof q, "(.db.splayed.set \"" AW_TMP "/psc/2024.01.0%d/t/\" "
+                 "(table [s i t] (list (at ['x 'y 'z 'w] (%% (til 70000) 4)) "
+                 "(if (== 0 (%% (til 70000) 7)) 0Nl (+ %d (til 70000))) "
+                 "(map (fn [i] (format \"row %% of a column of unique strings\" i)) (+ %d (til 70000))))) "
+                 "\"" AW_TMP "/psc/.sym\")", p + 1, p * 70000, p * 70000);
+        aw_eval_ok(q);
+    }
+    aw_eval_ok("(set T (.db.parted.get \"" AW_TMP "/psc\" 't))");
+    static const struct { const char* q; uint32_t polls[2]; } qs[] = {
+        { "(select {from: T where: (!= s 'w)})",                      { 8, 11 } },
+        { "(select {from: T where: (== 0 (% (til (count T)) 64))})",  { 4, 7 } },
+        { "(select {from: T where: (!= s 'w) take: 100000})",         { 8, 8 } },
+        { "(select {from: (select {from: T where: (!= s 'w)}) take: 1})", { 8, 11 } },
+    };
+    for (int pl = 0; pl < 2; pl++) {
+        ray_pool_destroy();
+        TEST_ASSERT_EQ_I(ray_pool_init_total(pl == 0 ? 4 : 1), RAY_OK);
+        for (size_t k = 0; k < sizeof qs / sizeof *qs; k++) {
+            ray_t* want = ray_eval_str(qs[k].q);
+            TEST_ASSERT_FMT(want && !RAY_IS_ERR(want) && want->type == RAY_TABLE, "%s: no answer", qs[k].q);
+            ray_env_set(ray_sym_intern("W", 1), want);
+            ray_release(want);
+            uint32_t polls = 0;
+            for (uint32_t n = 1; n <= 64; n++) {
+                ray_heap_gc();
+                int64_t live0 = aw_live_blocks();
+                ray_test_cancel_at_poll(n);
+                ray_t* got = ray_eval_str(qs[k].q);
+                ray_test_cancel_at_poll(0);
+                ray_clear_interrupt();
+                TEST_ASSERT_NOT_NULL(got);
+                if (RAY_IS_ERR(got)) {
+                    TEST_ASSERT_FMT(strcmp(ray_err_code(got), "cancel") == 0, "%s, pool %d, cancel at poll %u: %s",
+                                    qs[k].q, pl, n, ray_err_code(got));
+                    ray_error_free(got);
+                    ray_heap_gc();
+                    TEST_ASSERT_FMT(aw_live_blocks() <= live0, "%s, pool %d, cancel at poll %u: %lld blocks left",
+                                    qs[k].q, pl, n, (long long)(aw_live_blocks() - live0));
+                    polls = n;
+                    continue;
+                }
+                ray_env_set(ray_sym_intern("Q", 1), got);
+                ray_release(got);
+                ray_t* v = ray_eval_str("(== (repr Q) (repr W))");
+                bool ok = v && !RAY_IS_ERR(v) && v->type == -RAY_BOOL && v->b8;
+                if (v && RAY_IS_ERR(v)) ray_error_free(v); else if (v) ray_release(v);
+                TEST_ASSERT_FMT(ok, "%s, pool %d, cancel at poll %u: not the answer", qs[k].q, pl, n);
+                break;
+            }
+            TEST_ASSERT_FMT(polls >= qs[k].polls[pl], "%s, pool %d: %u polls, want %u at least",
+                            qs[k].q, pl, polls, qs[k].polls[pl]);
+        }
+    }
+    aw_eval_ok("(set T 0)"); aw_eval_ok("(set W 0)"); aw_eval_ok("(set Q 0)");
+    PASS();
+}
+
+/* The pool is the process's: the run above resizes it, and the pool it
+ * found is restored on every way out, a failed assertion included, so the
+ * tests after it keep their workers. */
+static test_result_t test_parted_select_copy_cancel(void) {
+    uint32_t cores = ray_pool_total_workers(ray_pool_get());
+    test_result_t r = parted_select_copy_cancel_run();
+    ray_test_cancel_at_poll(0);
+    ray_clear_interrupt();
+    ray_pool_destroy();
+    if (ray_pool_init_total(cores) != RAY_OK) FAIL("the pool could not be restored");
+    return r;
+}
+
 /* #1783: a group by one key column with no outputs finds each group's
  * first row on the calling thread as far as every group has one, the rest
  * on the pool, and gathers every column at those rows; each pass polls for
@@ -7499,6 +7594,7 @@ const test_entry_t aware_entries[] = {
     { "aware/radix_cancel_keeps_nothing", test_radix_cancel_keeps_nothing, aw_setup, aw_teardown },
     { "aware/sel_compact_cancel_at_dispatch", test_sel_compact_cancel_at_dispatch, aw_setup, aw_teardown },
     { "aware/distinct_str_cancel", test_distinct_str_cancel, aw_setup, aw_teardown },
+    { "aware/parted_select_copy_cancel", test_parted_select_copy_cancel, aw_setup, aw_teardown },
     { "aware/group_keys_only_cancel", test_group_keys_only_cancel, aw_setup, aw_teardown },
     { "aware/walk_cancel", test_walk_cancel, aw_setup, aw_teardown },
     { "aware/topk_inplace", test_topk_inplace, aw_setup, aw_teardown },

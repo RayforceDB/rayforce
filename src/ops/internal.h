@@ -537,12 +537,15 @@ static inline void parted_fill_nulls(ray_t* flat, int64_t off, int64_t n) {
 }
 
 /* Gather from a parted column using global row indices (sorted ascending).
- * Walks match_idx with an advancing segment cursor — O(count + n_segs). */
-static inline void parted_gather_col(ray_t* parted_col, const int64_t* match_idx,
+ * Walks match_idx with an advancing segment cursor — O(count + n_segs).
+ * Polls for a cancel once per RAY_CANCEL_ROWS rows: false when one
+ * stopped it, dst_col's cells then not all written (the caller releases
+ * it and answers the cancel). */
+static inline bool parted_gather_col(ray_t* parted_col, const int64_t* match_idx,
                                      int64_t count, ray_t* dst_col,
                                      const int64_t* cnt, int64_t ncnt) {
     int64_t n_segs = parted_col->len;
-    if (n_segs == 0) return;  /* zero-length VLA is UB in C17 */
+    if (n_segs == 0) return true;  /* zero-length VLA is UB in C17 */
     ray_t** segs = (ray_t**)ray_data(parted_col);
     int8_t base = (int8_t)RAY_PARTED_BASETYPE(parted_col->type);
     /* Output width is fixed by dst_col (callers allocate it at the max
@@ -563,20 +566,25 @@ static inline void parted_gather_col(ray_t* parted_col, const int64_t* match_idx
 
     /* Walk match_idx (sorted ascending) with advancing segment cursor */
     int64_t seg = 0;
-    for (int64_t i = 0; i < count; i++) {
-        int64_t row = match_idx[i];
-        while (seg < n_segs - 1 && row >= seg_ends[seg]) seg++;
-        if (!segs[seg]) {
-            parted_fill_nulls(dst_col, i, 1);   /* a missing segment's row */
-            continue;
+    for (int64_t b = 0; b < count; b += RAY_CANCEL_ROWS) {
+        if (ray_cancel_poll()) return false;
+        int64_t e = count - b > RAY_CANCEL_ROWS ? b + RAY_CANCEL_ROWS : count;
+        for (int64_t i = b; i < e; i++) {
+            int64_t row = match_idx[i];
+            while (seg < n_segs - 1 && row >= seg_ends[seg]) seg++;
+            if (!segs[seg]) {
+                parted_fill_nulls(dst_col, i, 1);   /* a missing segment's row */
+                continue;
+            }
+            int64_t seg_start = (seg > 0) ? seg_ends[seg - 1] : 0;
+            int64_t local_row = row - seg_start;
+            parted_copy_cells(dst, base, out_attrs, i, segs[seg], local_row, 1);
+            if (ray_vec_may_have_nulls(segs[seg]) &&
+                ray_vec_is_null(segs[seg], local_row))
+                ray_vec_set_null(dst_col, i, true);
         }
-        int64_t seg_start = (seg > 0) ? seg_ends[seg - 1] : 0;
-        int64_t local_row = row - seg_start;
-        parted_copy_cells(dst, base, out_attrs, i, segs[seg], local_row, 1);
-        if (ray_vec_may_have_nulls(segs[seg]) &&
-            ray_vec_is_null(segs[seg], local_row))
-            ray_vec_set_null(dst_col, i, true);
     }
+    return true;
 }
 
 /* Append one string element from a parted segment, preserving nulls. */
@@ -597,7 +605,8 @@ static inline ray_t* parted_str_append_elem(ray_t* out, ray_t* seg,
 
 /* Deep-copy gather from parted RAY_STR segments by row index.
  * Resolves each string from its source segment's pool and appends
- * into the output vector's own pool. Safe for multi-pool segments. */
+ * into the output vector's own pool. Safe for multi-pool segments.
+ * Polls for a cancel once per RAY_CANCEL_ROWS rows and answers it. */
 static inline ray_t* parted_gather_str_rows_c(ray_t** segs, int64_t n_segs,
                                               const int64_t* row_indices,
                                               int64_t count,
@@ -622,6 +631,11 @@ static inline ray_t* parted_gather_str_rows_c(ray_t** segs, int64_t n_segs,
 
     int64_t seg = 0;
     for (int64_t i = 0; i < count; i++) {
+        if (i % RAY_CANCEL_ROWS == 0 && ray_cancel_poll()) {
+            ray_release(out);
+            if (ends_hdr) scratch_free(ends_hdr);
+            return ray_error("cancel", "interrupted");
+        }
         int64_t row = row_indices[i];
         while (seg < n_segs - 1 && row >= seg_ends[seg]) seg++;
         if (!segs[seg]) {
@@ -951,7 +965,8 @@ static inline ray_t* parted_tail_list(ray_t** segs, int64_t n_segs, int64_t n) {
 }
 
 /* Gather rows (global row indices, sorted ascending) from parted RAY_LIST
- * segments — LIST counterpart of parted_gather_str_rows. */
+ * segments — LIST counterpart of parted_gather_str_rows.  Polls for a
+ * cancel once per RAY_CANCEL_ROWS rows and answers it. */
 static inline ray_t* parted_gather_list_rows_c(ray_t** segs, int64_t n_segs,
                                                const int64_t* idx, int64_t count,
                                                const int64_t* cnt, int64_t ncnt) {
@@ -962,6 +977,11 @@ static inline ray_t* parted_gather_list_rows_c(ray_t** segs, int64_t n_segs,
     int64_t seg_start = 0;
     int64_t seg_end = n_segs > 0 ? parted_seg_rows(segs, 0, cnt, ncnt) : 0;
     for (int64_t j = 0; j < count; j++) {
+        if (j % RAY_CANCEL_ROWS == 0 && ray_cancel_poll()) {
+            out->len = j;   /* the cells retained so far */
+            ray_release(out);
+            return ray_error("cancel", "interrupted");
+        }
         int64_t r = idx[j];
         while (seg < n_segs - 1 && r >= seg_end) {
             seg_start = seg_end;
@@ -988,7 +1008,8 @@ static inline ray_t* parted_gather_list_rows(ray_t** segs, int64_t n_segs,
 
 /* Filter parted RAY_LIST segments by a boolean predicate over the column's
  * global rows; a NULL segment spans its partition's rows, which pass as
- * the null object. */
+ * the null object.  Polls for a cancel once per RAY_CANCEL_ROWS rows of a
+ * segment and answers it. */
 static inline ray_t* parted_filter_list_c(ray_t** segs, int64_t n_segs,
                                           const uint8_t* pred, int64_t pass_count,
                                           const int64_t* cnt, int64_t ncnt) {
@@ -1000,6 +1021,7 @@ static inline ray_t* parted_filter_list_c(ray_t** segs, int64_t n_segs,
         int64_t seg_len = parted_seg_rows(segs, s, cnt, ncnt);
         if (!segs[s] || RAY_IS_ERR(segs[s])) {
             for (int64_t i = 0; i < seg_len && pos < pass_count; i++) {
+                if (i % RAY_CANCEL_ROWS == 0 && ray_cancel_poll()) goto cancelled;
                 if (!pred[off + i]) continue;
                 ray_retain(RAY_NULL_OBJ);
                 dst[pos++] = RAY_NULL_OBJ;
@@ -1009,6 +1031,7 @@ static inline ray_t* parted_filter_list_c(ray_t** segs, int64_t n_segs,
         }
         ray_t** src = (ray_t**)ray_data(segs[s]);
         for (int64_t i = 0; i < seg_len; i++) {
+            if (i % RAY_CANCEL_ROWS == 0 && ray_cancel_poll()) goto cancelled;
             if (!pred[off + i]) continue;
             if (pos >= pass_count) break;
             ray_t* e = src[i];
@@ -1019,6 +1042,10 @@ static inline ray_t* parted_filter_list_c(ray_t** segs, int64_t n_segs,
     }
     out->len = pos;
     return out;
+cancelled:
+    out->len = pos;   /* the cells retained so far */
+    ray_release(out);
+    return ray_error("cancel", "interrupted");
 }
 static inline ray_t* parted_filter_list(ray_t** segs, int64_t n_segs,
                                         const uint8_t* pred, int64_t pass_count) {

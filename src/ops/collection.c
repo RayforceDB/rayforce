@@ -5395,7 +5395,10 @@ static ray_t* parted_rows_asc(ray_t* col, const int64_t* cnt, int64_t ncnt,
     ray_t* out = typed_vec_new(base, attrs, n);
     if (!out || RAY_IS_ERR(out)) return out ? out : ray_error("oom", NULL);
     out->len = n;
-    parted_gather_col(col, ids, n, out, cnt, ncnt);
+    if (!parted_gather_col(col, ids, n, out, cnt, ncnt)) {
+        ray_release(out);
+        return ray_error("cancel", "interrupted");
+    }
     col_propagate_str_pool_parted(out, segs, col->len);
     if (base == RAY_SYM) ray_sym_vec_adopt_domain(out, sym_domain_rep(col));
     return out;

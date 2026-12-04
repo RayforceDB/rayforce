@@ -98,10 +98,24 @@ static ray_t* exec_filter_vec(ray_t* input, ray_t* pred, int64_t pass_count) {
     return result;
 }
 
+/* Cells idx[0, n) of src to dst[0, n), esz bytes each: a serial gather by
+ * row index that polls for a cancel once per RAY_CANCEL_ROWS rows.  False
+ * when one stopped it, dst's cells then not all written. */
+static bool gather_idx_cells(char* dst, const char* src, const int64_t* idx, int64_t n, uint8_t esz) {
+    for (int64_t b = 0; b < n; b += RAY_CANCEL_ROWS) {
+        if (ray_cancel_poll()) return false;
+        int64_t e = n - b > RAY_CANCEL_ROWS ? b + RAY_CANCEL_ROWS : n;
+        for (int64_t i = b; i < e; i++)
+            memcpy(dst + i * esz, src + idx[i] * esz, esz);
+    }
+    return true;
+}
+
 /* Filter a parted column by boolean predicate (sequential).  `cnt`/`ncnt`
  * are the table's partition counts: a NULL segment (a partition without
  * the column) spans that many predicate rows, and those it passes come out
- * as the type's null. */
+ * as the type's null.  Polls for a cancel once per RAY_CANCEL_ROWS rows of
+ * a segment and answers it. */
 static ray_t* exec_filter_parted_vec(ray_t* parted_col, ray_t* pred,
                                      int64_t pass_count,
                                      const int64_t* cnt, int64_t ncnt) {
@@ -121,27 +135,25 @@ static ray_t* exec_filter_parted_vec(ray_t* parted_col, ray_t* pred,
         if (!result || RAY_IS_ERR(result)) return result;
         int64_t pred_off = 0;
         for (int64_t s = 0; s < n_segs; s++) {
-            if (!segs[s]) {
-                int64_t n = parted_seg_rows(segs, s, cnt, ncnt);
-                for (int64_t i = 0; i < n; i++) {
-                    if (!pred_data[pred_off + i]) continue;
+            int64_t n = segs[s] ? segs[s]->len : parted_seg_rows(segs, s, cnt, ncnt);
+            const char* pool_base = segs[s] && segs[s]->str_pool
+                                  ? (const char*)ray_data(segs[s]->str_pool) : NULL;
+            for (int64_t i = 0; i < n; i++) {
+                if (i % RAY_CANCEL_ROWS == 0 && ray_cancel_poll()) {
+                    ray_release(result);
+                    return ray_error("cancel", "interrupted");
+                }
+                if (!pred_data[pred_off + i]) continue;
+                if (!segs[s]) {
                     result = ray_str_vec_append_take(result, "", 0);
                     if (RAY_IS_ERR(result)) return result;
                     ray_vec_set_null(result, result->len - 1, true);
-                }
-                pred_off += n;
-                continue;
-            }
-            int64_t seg_len = segs[s]->len;
-            const char* pool_base = segs[s]->str_pool
-                                  ? (const char*)ray_data(segs[s]->str_pool) : NULL;
-            for (int64_t i = 0; i < seg_len; i++) {
-                if (pred_data[pred_off + i]) {
+                } else {
                     result = parted_str_append_elem(result, segs[s], i, pool_base);
                     if (RAY_IS_ERR(result)) return result;
                 }
             }
-            pred_off += seg_len;
+            pred_off += n;
         }
         return result;
     }
@@ -156,35 +168,38 @@ static ray_t* exec_filter_parted_vec(ray_t* parted_col, ray_t* pred,
     int64_t pred_off = 0;
 
     for (int64_t s = 0; s < n_segs; s++) {
-        if (!segs[s]) {
-            int64_t n = parted_seg_rows(segs, s, cnt, ncnt);
-            for (int64_t i = 0; i < n; i++) {
-                if (!pred_data[pred_off + i]) continue;
-                parted_fill_nulls(result, out_idx, 1);
-                out_idx++;
-            }
-            pred_off += n;
-            continue;
-        }
-        int64_t seg_len = segs[s]->len;
+        int64_t seg_len = segs[s] ? segs[s]->len : parted_seg_rows(segs, s, cnt, ncnt);
+        bool seg_has_nulls = segs[s] && ray_vec_may_have_nulls(segs[s]);
         char* dst = (char*)ray_data(result);
-        bool seg_has_nulls = ray_vec_may_have_nulls(segs[s]);
-        if (seg_has_nulls) {
-            for (int64_t i = 0; i < seg_len; i++) {
-                if (pred_data[pred_off + i]) {
-                    parted_copy_cells(dst, base, base_attrs, out_idx,
-                                      segs[s], i, 1);
-                    if (ray_vec_is_null(segs[s], i))
-                        ray_vec_set_null(result, out_idx, true);
+        for (int64_t b = 0; b < seg_len; b += RAY_CANCEL_ROWS) {
+            if (ray_cancel_poll()) {
+                ray_release(result);
+                return ray_error("cancel", "interrupted");
+            }
+            int64_t e = seg_len - b > RAY_CANCEL_ROWS ? b + RAY_CANCEL_ROWS : seg_len;
+            if (!segs[s]) {
+                for (int64_t i = b; i < e; i++) {
+                    if (!pred_data[pred_off + i]) continue;
+                    parted_fill_nulls(result, out_idx, 1);
                     out_idx++;
                 }
-            }
-        } else {
-            for (int64_t i = 0; i < seg_len; i++) {
-                if (pred_data[pred_off + i]) {
-                    parted_copy_cells(dst, base, base_attrs, out_idx,
-                                      segs[s], i, 1);
-                    out_idx++;
+            } else if (seg_has_nulls) {
+                for (int64_t i = b; i < e; i++) {
+                    if (pred_data[pred_off + i]) {
+                        parted_copy_cells(dst, base, base_attrs, out_idx,
+                                          segs[s], i, 1);
+                        if (ray_vec_is_null(segs[s], i))
+                            ray_vec_set_null(result, out_idx, true);
+                        out_idx++;
+                    }
+                }
+            } else {
+                for (int64_t i = b; i < e; i++) {
+                    if (pred_data[pred_off + i]) {
+                        parted_copy_cells(dst, base, base_attrs, out_idx,
+                                          segs[s], i, 1);
+                        out_idx++;
+                    }
                 }
             }
         }
@@ -414,6 +429,11 @@ ray_t* exec_filter(ray_graph_t* g, ray_op_t* op, ray_t* input, ray_t* pred) {
         else
             fidx_par = false;
     }
+    /* a cancelled dispatch skips its tasks: the counts are unwritten */
+    if (fidx_par && pool_cancelled(fidx_pool)) {
+        scratch_free(fidx_hdr);
+        return ray_error("cancel", NULL);
+    }
     if (fidx_par) {
         /* Exclusive prefix: chunk_counts becomes per-chunk write offsets. */
         int64_t cum = 0;
@@ -473,6 +493,11 @@ ray_t* exec_filter(ray_graph_t* g, ray_op_t* op, ray_t* input, ray_t* pred) {
         fidx.match_idx = match_idx;
         ray_pool_dispatch_n(fidx_pool, fidx_fill_fn, &fidx,
                             (uint32_t)fidx_n_chunks);
+        if (pool_cancelled(fidx_pool)) {   /* match_idx unfilled */
+            scratch_free(fidx_hdr);
+            scratch_free(idx_hdr);
+            return ray_error("cancel", NULL);
+        }
     } else {
         int64_t j = 0;
         ray_morsel_t mp;
@@ -497,6 +522,7 @@ ray_t* exec_filter(ray_graph_t* g, ray_op_t* op, ray_t* input, ray_t* pred) {
     int64_t col_names[ncols];
 
     ray_t* src_cols[ncols];   /* borrowed: the plain columns read below */
+    ray_t* ef_err = NULL;     /* the answer from ef_fail: a cancel or a failed gather */
 
     bool has_parted_cols = false;
     for (int64_t c = 0; c < ncols; c++) {
@@ -529,8 +555,15 @@ ray_t* exec_filter(ray_graph_t* g, ray_op_t* op, ray_t* input, ray_t* pred) {
         if (!col) { new_cols[c] = NULL; continue; }
         if (col->type == RAY_MAPCOMMON) {
             /* Materialize MAPCOMMON through filter predicate */
-            new_cols[c] = materialize_mapcommon_filter(col, pred, pass_count);
-            if (!new_cols[c] || RAY_IS_ERR(new_cols[c])) new_cols[c] = NULL;
+            ray_t* mc = materialize_mapcommon_filter(col, pred, pass_count);
+            if (!mc || RAY_IS_ERR(mc)) {   /* a cancel or oom: the answer, never a table short of it */
+                for (int64_t k = 0; k < c; k++)
+                    if (new_cols[k]) ray_release(new_cols[k]);
+                scratch_free(idx_hdr);
+                ray_release(tbl);
+                return mc ? mc : ray_error("oom", NULL);
+            }
+            new_cols[c] = mc;
             continue;
         }
         int8_t out_type = RAY_IS_PARTED(col->type)
@@ -554,7 +587,9 @@ ray_t* exec_filter(ray_graph_t* g, ray_op_t* op, ray_t* input, ray_t* pred) {
                   ? ray_list_new(pass_count)
                   : typed_vec_new(out_type, out_attrs, pass_count);
         if (!nc || RAY_IS_ERR(nc)) { new_cols[c] = NULL; continue; }
-        nc->len = pass_count;
+        /* a list holds its rows once the LIST pass has retained them: a
+         * release before then frees no cell it does not own */
+        nc->len = out_type == RAY_LIST ? 0 : pass_count;
         new_cols[c] = nc;
     }
 
@@ -571,16 +606,27 @@ ray_t* exec_filter(ray_graph_t* g, ray_op_t* op, ray_t* input, ray_t* pred) {
             ray_t** d = (ray_t**)ray_data(new_cols[c]);
             ray_t** s = (ray_t**)ray_data(col);
             for (int64_t i = 0; i < pass_count; i++) {
+                if (i % RAY_CANCEL_ROWS == 0 && ray_cancel_poll()) {
+                    new_cols[c]->len = i;   /* the cells retained so far */
+                    ef_err = ray_error("cancel", "interrupted");
+                    goto ef_fail;
+                }
                 ray_t* e = s[match_idx[i]];
                 if (e) ray_retain(e);
                 d[i] = e;
             }
+            new_cols[c]->len = pass_count;
         } else if (parted_base_is_list(col)) {
             ray_release(new_cols[c]);
             new_cols[c] = parted_gather_list_rows_c((ray_t**)ray_data(col),
                                                     col->len, match_idx,
                                                     pass_count, cnt, ncnt);
             if (new_cols[c] && RAY_IS_ERR(new_cols[c])) {
+                if (strcmp(ray_err_code(new_cols[c]), "cancel") == 0) {
+                    ef_err = new_cols[c];
+                    new_cols[c] = NULL;
+                    goto ef_fail;
+                }
                 ray_error_free(new_cols[c]);
                 new_cols[c] = NULL;
             }
@@ -604,16 +650,20 @@ ray_t* exec_filter(ray_graph_t* g, ray_op_t* op, ray_t* input, ray_t* pred) {
                     new_cols[c] = parted_gather_str_rows_c(psegs, col->len,
                                                            match_idx, pass_count,
                                                            cnt, ncnt);
-                } else {
-                    parted_gather_col(col, match_idx, pass_count, new_cols[c],
-                                      cnt, ncnt);
+                    if (!new_cols[c] || RAY_IS_ERR(new_cols[c])) {
+                        ef_err = new_cols[c] ? new_cols[c] : ray_error("oom", NULL);
+                        new_cols[c] = NULL;
+                        goto ef_fail;
+                    }
+                } else if (!parted_gather_col(col, match_idx, pass_count, new_cols[c],
+                                              cnt, ncnt)) {
+                    ef_err = ray_error("cancel", "interrupted");
+                    goto ef_fail;
                 }
-            } else {
-                uint8_t esz = col_esz(col);
-                char* src = (char*)ray_data(col);
-                char* dst = (char*)ray_data(new_cols[c]);
-                for (int64_t i = 0; i < pass_count; i++)
-                    memcpy(dst + i * esz, src + match_idx[i] * esz, esz);
+            } else if (!gather_idx_cells((char*)ray_data(new_cols[c]), (const char*)ray_data(col),
+                                         match_idx, pass_count, col_esz(col))) {
+                ef_err = ray_error("cancel", "interrupted");
+                goto ef_fail;
             }
         }
     } else if (ray_pool_par_dispatch_ok(pool, pass_count, RAY_PARALLEL_THRESHOLD)) {
@@ -643,12 +693,17 @@ ray_t* exec_filter(ray_graph_t* g, ray_op_t* op, ray_t* input, ray_t* pred) {
             ray_t* col = src_cols[c];
             if (!col || !new_cols[c]) continue;
             if (col->type == RAY_LIST) continue; /* gathered above with retain */
-            uint8_t esz = col_esz(col);
-            char* src = (char*)ray_data(col);
-            char* dst = (char*)ray_data(new_cols[c]);
-            for (int64_t i = 0; i < pass_count; i++)
-                memcpy(dst + i * esz, src + match_idx[i] * esz, esz);
+            if (!gather_idx_cells((char*)ray_data(new_cols[c]), (const char*)ray_data(col),
+                                  match_idx, pass_count, col_esz(col))) {
+                ef_err = ray_error("cancel", "interrupted");
+                goto ef_fail;
+            }
         }
+    }
+    /* a cancelled dispatch skips its tasks: cells unwritten */
+    if (pool_cancelled(pool)) {
+        ef_err = ray_error("cancel", NULL);
+        goto ef_fail;
     }
 
     /* Propagate str_pool for any RAY_STR columns gathered by index */
@@ -690,6 +745,13 @@ ray_t* exec_filter(ray_graph_t* g, ray_op_t* op, ray_t* input, ray_t* pred) {
 
     scratch_free(idx_hdr);
     return tbl;
+
+ef_fail:
+    for (int64_t c = 0; c < ncols; c++)
+        if (new_cols[c]) ray_release(new_cols[c]);
+    ray_release(tbl);
+    scratch_free(idx_hdr);
+    return ef_err;
 }
 
 /* ============================================================================
@@ -759,17 +821,27 @@ ray_t* ray_table_gather_rows(ray_t* input, const int64_t* match_idx, int64_t fou
             } else {
                 lcol = ray_list_new(found);
                 if (lcol && !RAY_IS_ERR(lcol)) {
-                    lcol->len = found;
                     ray_t** d = (ray_t**)ray_data(lcol);
                     ray_t** s = (ray_t**)ray_data(col);
                     for (int64_t j = 0; j < found; j++) {
+                        if (j % RAY_CANCEL_ROWS == 0 && ray_cancel_poll()) {
+                            lcol->len = j;   /* the cells retained so far */
+                            ray_release(lcol);
+                            lcol = ray_error("cancel", "interrupted");
+                            break;
+                        }
                         ray_t* e = s[match_idx[j]];
                         if (e) ray_retain(e);
                         d[j] = e;
                     }
+                    if (!RAY_IS_ERR(lcol)) lcol->len = found;
                 }
             }
             if (!lcol) continue;
+            if (RAY_IS_ERR(lcol) && strcmp(ray_err_code(lcol), "cancel") == 0) {
+                ray_release(tbl);
+                return lcol;
+            }
             if (RAY_IS_ERR(lcol)) { ray_error_free(lcol); continue; }
             tbl = ray_table_add_col(tbl, name_id, lcol);
             ray_release(lcol);
@@ -782,6 +854,7 @@ ray_t* ray_table_gather_rows(ray_t* input, const int64_t* match_idx, int64_t fou
         char* dst = (char*)ray_data(new_col);
         memset(dst, 0, (size_t)found * esz);
 
+        bool cancelled = false;
         if (RAY_IS_PARTED(col->type)) {
             ray_t** segs = (ray_t**)ray_data(col);
             int64_t n_segs = col->len;
@@ -790,21 +863,30 @@ ray_t* ray_table_gather_rows(ray_t* input, const int64_t* match_idx, int64_t fou
                 ray_release(new_col);
                 new_col = parted_gather_str_rows_c(segs, n_segs, match_idx, found,
                                                    cnt, ncnt);
+                if (!new_col || RAY_IS_ERR(new_col)) {
+                    ray_release(tbl);
+                    return new_col ? new_col : ray_error("oom", NULL);
+                }
             } else {
                 /* Non-STR parted gather: the shared helper spans a NULL
                  * segment over its partition's rows and carries each
                  * present segment's null cells over. */
-                parted_gather_col(col, match_idx, found, new_col, cnt, ncnt);
+                cancelled = !parted_gather_col(col, match_idx, found, new_col, cnt, ncnt);
             }
         } else {
-            char* src = (char*)ray_data(col);
-            for (int64_t j = 0; j < found; j++)
-                memcpy(dst + j * esz, src + match_idx[j] * esz, esz);
-            col_propagate_str_pool(new_col, col);
-            /* a null bitmap only where HAS_NULLS says so; SYM and STR
-             * nulls travel in the copied cell (#784) */
-            if (col->type != RAY_SYM && col->type != RAY_STR && ray_vec_may_have_nulls(col))
-                col_propagate_nulls_gather(new_col, col, match_idx, found);
+            cancelled = !gather_idx_cells(dst, (const char*)ray_data(col), match_idx, found, esz);
+            if (!cancelled) {
+                col_propagate_str_pool(new_col, col);
+                /* a null bitmap only where HAS_NULLS says so; SYM and STR
+                 * nulls travel in the copied cell (#784) */
+                if (col->type != RAY_SYM && col->type != RAY_STR && ray_vec_may_have_nulls(col))
+                    col_propagate_nulls_gather(new_col, col, match_idx, found);
+            }
+        }
+        if (cancelled) {
+            ray_release(new_col);
+            ray_release(tbl);
+            return ray_error("cancel", "interrupted");
         }
         /* SYM gather copied cell ids verbatim — resolve over the source
          * column's domain (flat → col itself; parted → first SYM seg). */
@@ -1203,7 +1285,8 @@ static bool sel_runs_flat_ok(const ray_t* col) {
 
 /* Gather a column's kept rows into dst by runs (sel_runs_fn): segs[0,
  * n_segs) with sel_runs_ok, ends their cumulative rows.  False when the
- * pool's dispatch was cancelled: dst's cells are then not all written. */
+ * pool's dispatch, or the copy on this thread, was cancelled: dst's cells
+ * are then not all written. */
 static bool sel_runs_gather(ray_pool_t* pool, const sel_runs_plan_t* p, ray_t* const* segs,
                             const int64_t* ends, int64_t n_segs, int8_t base, bool parted, ray_t* dst) {
     uint8_t out_attrs = base == RAY_SYM ? dst->attrs : 0;
@@ -1228,7 +1311,12 @@ static bool sel_runs_gather(ray_pool_t* pool, const sel_runs_plan_t* p, ray_t* c
 #endif
         if (pool_cancelled(pool)) return false;          /* skipped tasks */
     } else {
-        sel_runs_fn(&c, 0, 0, 1);
+        /* on this thread, RAY_CANCEL_ROWS rows of morsels a poll */
+        c.per_task = RAY_CANCEL_ROWS / RAY_MORSEL_ELEMS;
+        for (int64_t t = 0; t * c.per_task < p->n_morsels; t++) {
+            if (ray_cancel_poll()) return false;
+            sel_runs_fn(&c, 0, t, t + 1);
+        }
     }
     (void)parted;
     return true;
@@ -1236,10 +1324,10 @@ static bool sel_runs_gather(ray_pool_t* pool, const sel_runs_plan_t* p, ray_t* c
 
 /* A parted fixed-width column (not STR or LIST) by runs when by_runs
  * (sel_runs_ok, and the plan's buffers allocated); parted_gather_col from
- * the rows idx otherwise.  False on a cancelled dispatch. */
+ * the rows idx otherwise.  False on a cancelled dispatch or copy. */
 static bool sel_parted_gather(ray_pool_t* pool, const sel_runs_plan_t* p, ray_t* col, bool by_runs,
                               const int64_t* idx, ray_t* dst, const int64_t* cnt, int64_t ncnt) {
-    if (!by_runs) { parted_gather_col(col, idx, p->count, dst, cnt, ncnt); return true; }
+    if (!by_runs) return parted_gather_col(col, idx, p->count, dst, cnt, ncnt);
     int64_t n_segs = col->len;
     ray_t** segs = (ray_t**)ray_data(col);
     int64_t cum = 0;
@@ -1296,6 +1384,12 @@ static inline ray_t* sel_compact_idx(ray_t* sel, int64_t nrows, int64_t pass_cou
     }
     int64_t j = 0;
     for (uint32_t seg = 0; seg < n_segs; seg++) {
+        /* a poll once per RAY_CANCEL_ROWS rows of morsels */
+        if (seg % (uint32_t)(RAY_CANCEL_ROWS / RAY_MORSEL_ELEMS) == 0 && ray_cancel_poll()) {
+            scratch_free(*hdr);
+            *hdr = NULL;
+            return ray_error("cancel", "interrupted");
+        }
         uint8_t f = flags[seg];
         if (f == RAY_SEL_NONE) continue;
         int64_t seg_start = (int64_t)seg * RAY_MORSEL_ELEMS;
@@ -1519,7 +1613,9 @@ ray_t* sel_compact(ray_graph_t* g, ray_t* tbl, ray_t* sel,
                   ? ray_list_new(pass_count)
                   : typed_vec_new(ct, ca, pass_count);
         if (!nc || RAY_IS_ERR(nc)) { sc_err = nc ? nc : ray_error("oom", NULL); goto sc_fail; }
-        nc->len = pass_count;
+        /* a list holds its rows once the LIST pass has retained them: a
+         * release before then frees no cell it does not own */
+        nc->len = ct == RAY_LIST ? 0 : pass_count;
         new_cols[c] = nc;
     }
 
@@ -1590,7 +1686,12 @@ ray_t* sel_compact(ray_graph_t* g, ray_t* tbl, ray_t* sel,
         if (!flat || RAY_IS_ERR(flat)) { sc_err = flat ? flat : ray_error("oom", NULL); goto sc_fail; }
         flat->len = pass_count;
         char* out_mc = (char*)ray_data(flat);
+        new_cols[c] = flat;
         for (int64_t i = 0; i < pass_count; i++) {
+            if (i % RAY_CANCEL_ROWS == 0 && ray_cancel_poll()) {
+                sc_err = ray_error("cancel", "interrupted");
+                goto sc_fail;
+            }
             int64_t row_i = match_idx[i];
             int64_t cum = 0;
             int64_t pi = 0;
@@ -1600,7 +1701,6 @@ ray_t* sel_compact(ray_graph_t* g, ray_t* tbl, ray_t* sel,
             }
             memcpy(out_mc + (size_t)i * esz, kdata + (size_t)pi * esz, esz);
         }
-        new_cols[c] = flat;
     }
 
     /* LIST columns (flat or parted-LIST): gather element pointers with a
@@ -1630,10 +1730,16 @@ ray_t* sel_compact(ray_graph_t* g, ray_t* tbl, ray_t* sel,
         ray_t** d = (ray_t**)ray_data(new_cols[c]);
         ray_t** s = (ray_t**)ray_data(col);
         for (int64_t i = 0; i < pass_count; i++) {
+            if (i % RAY_CANCEL_ROWS == 0 && ray_cancel_poll()) {
+                new_cols[c]->len = i;   /* the cells retained so far */
+                sc_err = ray_error("cancel", "interrupted");
+                goto sc_fail;
+            }
             ray_t* e = s[match_idx[i]];
             d[i] = e;
             if (e) ray_retain(e);
         }
+        new_cols[c]->len = pass_count;
     }
 
     /* Fixed-width columns by runs from the selection's morsels; a flat
@@ -1674,11 +1780,8 @@ ray_t* sel_compact(ray_graph_t* g, ray_t* tbl, ray_t* sel,
                                                    new_cols[c], cnt, ncnt);
                 }
             } else if (!(any_runs && by_runs[c])) {
-                uint8_t esz = col_esz(col);
-                char* src = (char*)ray_data(col);
-                char* dst = (char*)ray_data(new_cols[c]);
-                for (int64_t i = 0; i < pass_count; i++)
-                    memcpy(dst + i * esz, src + match_idx[i] * esz, esz);
+                cancelled = !gather_idx_cells((char*)ray_data(new_cols[c]), (const char*)ray_data(col),
+                                              match_idx, pass_count, col_esz(col));
             }
         }
     } else if (match_idx && ray_pool_par_dispatch_ok(pool, pass_count, RAY_PARALLEL_THRESHOLD)) {
@@ -1703,16 +1806,14 @@ ray_t* sel_compact(ray_graph_t* g, ray_t* tbl, ray_t* sel,
         }
         if (mgctx.ncols > 0)
             ray_pool_dispatch(pool, multi_gather_fn, &mgctx, pass_count);
+        cancelled = pool_cancelled(pool);   /* skipped tasks: cells unwritten */
     } else if (match_idx) {
-        for (int64_t c = 0; c < ncols; c++) {
+        for (int64_t c = 0; c < ncols && !cancelled; c++) {
             ray_t* col = src_cols[c];
             if (!col || !new_cols[c] || (any_runs && by_runs[c])) continue;
             if (col->type == RAY_LIST || col->type == RAY_MAPCOMMON) continue;  /* gathered above */
-            uint8_t esz = col_esz(col);
-            char* src = (char*)ray_data(col);
-            char* dst = (char*)ray_data(new_cols[c]);
-            for (int64_t i = 0; i < pass_count; i++)
-                memcpy(dst + i * esz, src + match_idx[i] * esz, esz);
+            cancelled = !gather_idx_cells((char*)ray_data(new_cols[c]), (const char*)ray_data(col),
+                                          match_idx, pass_count, col_esz(col));
         }
     }
 
