@@ -132,6 +132,29 @@ static inline int64_t temporal_as_ns(ray_t* x) {
     return ns;
 }
 
+/* A DATE moved by a duration, as a TIMESTAMP (#1995): days * a day of
+ * nanoseconds, plus or minus ns (or ns minus the date when date_neg), counted
+ * exactly.  A result outside the TIMESTAMP range is the null: both ends of
+ * the range are values, and the null's own bit pattern is never one.  The
+ * day product fits an int64 for every date within the range; past it (a
+ * duration may still bring the sum back) the sum is counted in 128 bits.
+ * A product that fits and a sum that overflows is outside the range. */
+__attribute__((noinline, cold))
+static int64_t date_shift_ns_wide(int64_t days, bool date_neg, int64_t ns, bool ns_neg) {
+    __int128 d = (__int128)days * 86400000000000LL, v;
+    v = (date_neg ? -d : d) + (ns_neg ? -(__int128)ns : (__int128)ns);
+    return v > INT64_MAX || v <= INT64_MIN ? NULL_I64 : (int64_t)v;
+}
+static inline int64_t date_shift_ns(int64_t days, bool date_neg, int64_t ns, bool ns_neg) {
+    int64_t d, v;
+    if (RAY_UNLIKELY(__builtin_mul_overflow(days, INT64_C(86400000000000), &d)))
+        return date_shift_ns_wide(days, date_neg, ns, ns_neg);
+    bool over = date_neg ? __builtin_sub_overflow(ns, d, &v)
+              : ns_neg  ? __builtin_sub_overflow(d, ns, &v)
+                        : __builtin_add_overflow(d, ns, &v);
+    return over || v == NULL_I64 ? NULL_I64 : v;
+}
+
 /* Extract integer value from any integer atom as int64_t */
 static inline int64_t as_i64(ray_t* x) {
     if (x->type == -RAY_I64)  return x->i64;
