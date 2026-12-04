@@ -2401,6 +2401,27 @@ static ray_op_t* compile_agg_arg_dag(ray_graph_t* g, ray_t* expr) {
 static bool query_inline_pure(ray_t* expr, int depth);
 static bool expr_reads_no_column(ray_t* expr, ray_t* tbl);
 
+/* Do the names in `e` mean to the evaluator what they mean to the
+ * compiler here?  A formal of a lambda the compile inlined, and an earlier
+ * output of the select (a literal symbol naming one too, B3 Part 2), are
+ * the compiler's alone: the evaluator read the global of that name, or
+ * none (#1972).  Inside a named helper's body a free name is the helper's
+ * (ray_env_get_compiled): only where the evaluator finds the same value. */
+static bool const_call_names_ok(ray_graph_t* g, ray_t* e, int depth) {
+    if (!e || depth > 24) return false;
+    if (e->type == -RAY_SYM) {
+        if (sel_alias_lookup(g, e->i64)) return false;
+        if (e->attrs & ATTR_QUOTED) return true;
+        if (cexpr_env_lookup(g, e->i64)) return false;
+        return g->cexpr_helper_depth == 0 || ray_env_get_compiled(e->i64) == ray_env_get(e->i64);
+    }
+    if (e->type != RAY_LIST || (e->attrs & ATTR_QUOTED)) return true;
+    ray_t** es = (ray_t**)ray_data(e);
+    for (int64_t i = 0; i < e->len; i++)
+        if (!const_call_names_ok(g, es[i], depth + 1)) return false;
+    return true;
+}
+
 /* The pattern of like / ilike written as a call that reads no column and
  * has no effect ((as 'STR (list "a*" "c?")), (take P 3)) is one value
  * whatever the rows: evaluated once here and given to the kernel as a
@@ -2410,11 +2431,14 @@ static bool expr_reads_no_column(ray_t* expr, ray_t* tbl);
  * the pattern is not such a call (it compiles as before), or when its
  * evaluation raises: the error is dropped here and the expression keeps
  * its deferred route, which raises it only when a row needs the pattern,
- * so a select that keeps no row still answers with no rows. */
+ * so a select that keeps no row still answers with no rows.  Nor when a
+ * name in it is the compile's own (const_call_names_ok): evaluated here it
+ * read a global of that name. */
 static ray_op_t* like_pattern_const(ray_graph_t* g, ray_t* pat) {
     if (!g->table || !pat || pat->type != RAY_LIST || (pat->attrs & ATTR_QUOTED) || ray_len(pat) < 2)
         return NULL;
-    if (!query_inline_pure(pat, 0) || !expr_reads_no_column(pat, g->table)) return NULL;
+    if (!query_inline_pure(pat, 0) || !expr_reads_no_column(pat, g->table) ||
+        !const_call_names_ok(g, pat, 0)) return NULL;
     /* The evaluation is speculative: when it fails, its error is dropped
      * and must leave no trace.  Keep the thread's last-error state and the
      * VM's trace and pending raise to put back (the old trace is held, so a
