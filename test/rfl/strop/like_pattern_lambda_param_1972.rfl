@@ -1,0 +1,45 @@
+;; @also-unfused
+;; The pattern of like / ilike computed from no column is evaluated once
+;; when the query is planned (#1615).  A name in it that the query binds
+;; itself, a parameter of a lambda written in the query or an earlier
+;; output, is not a global: the pattern was read from a global of the same
+;; name, and the select answered with that global's pattern (#1972).
+(set t (table [s n] (list (list "Hello World" "hello there" "other") [1 2 3])))
+(set q ["*other*"])
+(set a ["*other*"])
+
+;; a lambda parameter: its value, not the global q
+(at (select {from: t where: ((fn [q] (like s (at q 0))) ["*hello*"])}) 'n) -- [2]
+(at (select {r: ((fn [q] (like s (at q 0))) ["*hello*"]) from: t}) 'r) -- [false true false]
+(at (select {from: t where: ((fn [q] (like s (first q))) ["*hello*"])}) 'n) -- [2]
+;; an earlier output: the output, not the global a
+(at (select {a: s r: (like s (at a 0)) from: t}) 'r) -- [true false false]
+;; a global the query does not bind is still read once, as before
+(at (select {from: t where: (like s (at q 0))}) 'n) -- [3]
+(at (select {from: t where: (ilike s (at q 0))}) 'n) -- [3]
+(at (select {from: t where: (ilike s (at ["*HELLO*"] 0))}) 'n) -- [1 2]
+
+;; ilike, which only the planner knows: a pattern over a lambda parameter
+;; is no longer read from the global; the evaluator, which does not know
+;; ilike, raises (it matched the global's pattern)
+(select {from: t where: ((fn [q] (ilike s (at q 0))) ["*hello*"])}) !- name
+(select {r: ((fn [q] (ilike s (at q 0))) ["*hello*"]) from: t}) !- name
+;; an earlier output named by a quoted symbol is the output: (first 'a) is
+;; its first cell, "Hello World" (it was the symbol a, a type error)
+(at (select {a: s r: (like s (first 'a)) from: t}) 'r) -- [true false false]
+(at (select {a: s r: (ilike s (first 'a)) from: t}) 'r) -- [true false false]
+;; a named helper's free name is the helper's global, even when the query
+;; is evaluated where a local of that name is in scope (an eval window)
+(set qh ["*hello*"])
+(set hp (fn [x] (like s (at qh 0))))
+((fn [qh] (eval (quote (at (select {from: t where: (hp 1)}) 'n)))) ["*other*"]) -- [2]
+;; a let the planner binds inside an inlined lambda, (let q v body), is
+;; the compile's own: not read from the global q (it matched "*other*");
+;; the evaluator, where let takes two arguments, raises.  This pins a
+;; limitation, not the answer meant: the let's own pattern would keep the
+;; row n = 2, and the line changes when the evaluator knows this let
+(select {from: t where: ((fn [x] (let q ["*hello*"] (like s (at q 0)))) 1)}) !- arity
+;; controls, so before: a helper called with no such local, and a let in a
+;; do, which the evaluator runs
+(at (select {from: t where: (hp 1)}) 'n) -- [2]
+(at (select {from: t where: ((fn [x] (do (let q ["*hello*"]) (like s (at q 0)))) 1)}) 'n) -- [2]
