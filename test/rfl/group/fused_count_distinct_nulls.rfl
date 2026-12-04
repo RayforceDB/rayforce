@@ -13,6 +13,13 @@
 ;; does not accept.  So the fused kernel was never entered by any test.
 ;; Everything below is >= CDF_MIN_ROWS and typed so the kernel admits it.
 ;;
+;; The kernel runs only when the pool has workers; without them the general
+;; route answers, and the two list the groups in different orders.  The
+;; order of the groups of an unordered by: is unspecified (#1984), so each
+;; result is sorted by key outside the select (an asc: clause on the key
+;; would take the select off the count-distinct rewrite) and the test
+;; passes at any worker count.
+;;
 ;; Four groups over an eight-value cycle, so each group sees exactly two
 ;; of the vocabulary:
 ;;   g0 -> 0Nf, 0Nf   one distinct  (all-null group holds one value)
@@ -27,19 +34,20 @@
 
 ;; I64 key, nullable F64 value
 (set t (table [k x] (list g v)))
-(set a (select {from:t by:k n:(count (distinct x))}))
+(set a (xasc (select {from:t by:k n:(count (distinct x))}) 'k))
 (at a 'k) -- [0 1 2 3]
 (at a 'n) -- [1 1 1 2]
 
 ;; SYM key, same values — the other key family the kernel packs
 (set t2 (table [k x] (list (at ['g0 'g1 'g2 'g3] g) v)))
-(set b (select {from:t2 by:k n:(count (distinct x))}))
+(set b (xasc (select {from:t2 by:k n:(count (distinct x))}) 'k))
 (at b 'k) -- ['g0 'g1 'g2 'g3]
 (at b 'n) -- [1 1 1 2]
 
 ;; nullable KEY column: the null key is a group of its own
 (set t3 (table [k x] (list (at [0N 1 2 3] g) v)))
-(set c (select {from:t3 by:k n:(count (distinct x))}))
+(set c (xasc (select {from:t3 by:k n:(count (distinct x))}) 'k))
+(at c 'k) -- [0N 1 2 3]
 (at c 'n) -- [1 1 1 2]
 (count c) -- 4
 
@@ -49,7 +57,7 @@
 (set nan (% 0.0 0.0))
 (set v2 (at (list nan 1.5 nan 2.5 0Nf 1.5 7.5 3.5) (% r 8)))
 (set t4 (table [k x] (list g v2)))
-(set d (select {from:t4 by:k n:(count (distinct x))}))
+(set d (xasc (select {from:t4 by:k n:(count (distinct x))}) 'k))
 (at d 'n) -- [1 1 2 2]
 
 ;; NOTE: the F32 arm of the widened cdf_type_ok is NOT covered here.

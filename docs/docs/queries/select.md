@@ -468,6 +468,14 @@ The `by:` clause groups rows by one or more key columns. Aggregation functions a
 ; GOOG     281.0       125  2
 ```
 
+Without `asc:` or `desc:`, the order of the groups in a full grouped
+result is unspecified: it may depend on the route the engine takes,
+the row count, the data, and the number of workers, so the same query can
+list its groups in another order on another machine. Sort with `asc:` or
+`desc:` when the order matters. An unordered
+[`take: N`](#limiting-rows-with-take) with a positive N is the exception: it
+returns the first N groups seen, in the order they were first seen.
+
 Group by multiple keys:
 
 ```lisp

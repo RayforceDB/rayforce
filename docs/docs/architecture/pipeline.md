@@ -233,8 +233,15 @@ Grouped aggregates run on the parallel aggregation engine, which picks a strateg
 - **Radix** — unbounded integer or symbol keys (many-million-group inputs) are hash-partitioned and reduced per partition.
 - **Shared directory** — float, string, GUID, and list keys use a shared parallel key directory.
 
-Without an explicit ordering clause, full grouped results can follow the selected
-strategy's group order. Use `asc:` or `desc:` when result positions matter.
+Without an explicit ordering clause the order of the groups in a full grouped
+result is unspecified: it follows the selected strategy, so it may depend on
+the route, the row count, the data, and the worker count. Grouped
+count-distinct over 262,144 rows or more with an integer, temporal, float
+or symbol key and value, for example, runs a fused kernel when the pool has
+workers and the general route when it has none, and the two emit the same
+groups in different orders (a string or GUID column takes the general route
+at any size). Use `asc:` or `desc:` when
+result positions matter; they give a defined order.
 A strategy that cannot allocate its tables falls back to another one (the
 dense routes to the hash route, a per-partition group to the flattened
 table), so a failed allocation can change the order of the groups and, by
@@ -250,10 +257,12 @@ evaluated into a column first and grouped as its by-dict spelling
 `by: {k: (% v 3)}` is, and an unordered `take:` keeps the first groups seen
 whatever the spelling. An xbar key with a literal bucket is grouped on its
 quotient `(div x b)`, whose range is the bucket count, and comes back as its
-buckets; its full result is in that dense strategy's order. A key that reads
-other rows (a running function such as `(deltas k)`) is evaluated over the
-whole table and grouped the same way when the select has no `where:`; under a
-`where:` it keeps the legacy grouping, in key order.
+buckets; today its full result comes back in that dense strategy's order,
+which, like any full grouped result, is not part of the contract. A key that
+reads other rows (a running function such as `(deltas k)`) is evaluated over
+the whole table and grouped the same way when the select has no `where:`;
+under a `where:` it keeps the legacy grouping, which today emits its groups in
+key order.
 
 Arithmetic over aggregates (`(- (max v1) (min v2))`, `(pow (pearson_corr a b) 2)`) is decomposed at compile time: the aggregates run as hidden slots inside the same group pass, and the outer expression is evaluated once over the grouped result. This applies to any number of keys and to binary aggregates. The exception is an aggregate whose argument has no DAG node, such as a global vector indexed by a column (`(first (at V i))`) or a DATE plus an integer: then the whole output, wrapper included, is evaluated per group, as the lone aggregate is, so a helper in the wrapper runs once per group.
 
