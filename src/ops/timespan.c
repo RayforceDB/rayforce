@@ -124,7 +124,8 @@ static span_result_t span_eval(uint16_t op, ray_t* a, ray_t* b, int8_t out) {
         if (na || nb) return (span_result_t){.missing = true};
         int64_t v = a->type == -RAY_DATE ? date_shift_ns(a->i32, false, b->i64, op == OP_SUB)
                                          : date_shift_ns(b->i32, op == OP_SUB, a->i64, false);
-        return v == NULL_I64 ? (span_result_t){.missing = true} : (span_result_t){.i = v};
+        if (v == NULL_I64) return (span_result_t){.missing = true};
+        return (span_result_t){.i = v};
     }
     int64_t av = span_value(a, op), bv = span_value(b, op), value = 0;
     /* a TIME bucketed by a duration is bucketed in nanoseconds */
