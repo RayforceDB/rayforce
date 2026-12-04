@@ -1,0 +1,82 @@
+;; @requires: posix
+;; A parted group by one I64 key under a where: that compares the key with
+;; a literal (#1960).  Deferred to the grouped result, the comparison let
+;; the group read every row of the partitions read, so its peak followed
+;; their rows and the keys they hold; when the key's partition statistics
+;; say the comparison keeps at most half as many rows as there may be keys,
+;; the rows are filtered first, and the peak follows the rows kept.  Either
+;; way the answer is the one the same group gives over the flat rows: every
+;; comparison, either way round, nulls in the key, an empty partition, a
+;; partition without the key column, a literal past either end.
+(.sys.exec "rm -rf rf_kwff_a rf_kwff_m rf_kwff_o rf_kwff_c") -- 0
+(set n 3000)
+(set kv (fn [base] (if (== 0 (% (til n) 97)) 0Nl (+ base (til n)))))
+(set cv (fn [base] (as 'F64 (* 3 (+ base (til n))))))
+(.db.splayed.set "rf_kwff_a/2024.01.01/t/" (table [c k] (list (cv 0) (kv 0))) "rf_kwff_a/.sym")
+(.db.splayed.set "rf_kwff_a/2024.01.02/t/" (table [c k] (list (cv n) (kv n))) "rf_kwff_a/.sym")
+(.db.splayed.set "rf_kwff_a/2024.01.03/t/" (table [c k] (list (take (cv 0) 0) (take (kv 0) 0))) "rf_kwff_a/.sym")
+(.db.splayed.set "rf_kwff_a/2024.01.04/t/" (table [c] (list (cv 0))) "rf_kwff_a/.sym")
+(.db.splayed.set "rf_kwff_a/2024.01.05/t/" (table [c k] (list (cv 7) (kv 1000))) "rf_kwff_a/.sym")
+(set A (.db.parted.get "rf_kwff_a/" 't))
+(count A) -- 12000
+(set F (table [k c] (list (concat (concat (concat (kv 0) (kv n)) (take 0Nl n)) (kv 1000)) (concat (concat (concat (cv 0) (cv n)) (cv 0)) (cv 7)))))
+(set same (fn [a b] (== (repr (xasc a 'k)) (repr (xasc b 'k)))))
+(set grp (fn [tb w] (eval (parse (format "(select {from: % where: % by: k s: (sum c) m: (max c) n: (count c)})" tb w)))))
+(set chk (fn [w] (same (grp "A" w) (grp "F" w))))
+(set ws (fn [x] (map (fn [f] (format f x x)) ["(< k %)" "(<= k %)" "(> k %)" "(>= k %)" "(== k %)" "(!= k %)" "(< % k)" "(<= % k)" "(> % k)" "(>= % k)" "(== % k)" "(!= % k)"])))
+;; a few rows kept, about half, every row, none (past each end), a null row's neighbour
+(all (map chk (ws 50))) -- true
+(all (map chk (ws 2999))) -- true
+(all (map chk (ws 4500))) -- true
+(all (map chk (ws 6100))) -- true
+(all (map chk (ws -5))) -- true
+(all (map chk (ws 9000))) -- true
+(all (map chk (ws 97))) -- true
+;; the groups a few-row comparison keeps: a null key ranks below every
+;; value, so the null group is among them (rows 0 and 97 of a partition
+;; are null)
+(count (select {from: A where: (< k 50) by: k s: (sum c)})) -- 50
+(count (select {from: A where: (<= k 97) by: k s: (sum c)})) -- 97
+(at (select {from: A where: (== k 2000) by: k n: (count c)}) 'n) -- [2]
+(count (select {from: A where: (> k 9000) by: k s: (sum c)})) -- 0
+;; peak memory: a comparison that keeps one row in ten of the partition it
+;; reads costs about what gathering those rows and grouping them does, as
+;; the same bound written as an and does
+(set m 262144)
+(map (fn [p] (.db.splayed.set (format "rf_kwff_m/%/t/" (+ 2024.01.01 p)) (table [k c] (list (+ (* p m) (til m)) (as 'F64 (* 3 (til m))))) "rf_kwff_m/.sym")) (til 4))
+(set M (.db.parted.get "rf_kwff_m/" 't))
+(set pk (fn [x] (at x 'peak-live-bytes)))
+(set one (pk (.mem.ts (select {from: M where: (< k 26214) by: k s: (sum c)}))))
+(set both (pk (.mem.ts (select {from: M where: (and (>= k 0) (< k 26214)) by: k s: (sum c)}))))
+(set gather (pk (.mem.ts (select {from: (select {from: M where: (< k 26214) k: k c: c}) by: k s: (sum c)}))))
+(<= both (* 2 gather)) -- true
+(<= one (* 2 gather)) -- true
+;; one row kept: as the and spelling, which filters the rows first
+(set eq1 (pk (.mem.ts (select {from: M where: (== k 2620) by: k s: (sum c)}))))
+(<= eq1 (* 2 (pk (.mem.ts (select {from: M where: (and (>= k 2620) (<= k 2620)) by: k s: (sum c)}))))) -- true
+;; most rows kept, the literal on the left: the deferred group's answer
+(set big (select {from: M where: (< 26214 k) by: k s: (sum c)}))
+(set ref (select {from: (select {from: M where: (> k 26214) k: k c: c}) by: k s: (sum c)}))
+(list (count big) (sum (at big 'k)) (sum (at big 's))) -- (list (count ref) (sum (at ref 'k)) (sum (at ref 's)))
+;; one far value a partition (a sentinel, a bad tick) stretches its
+;; chunk's extrema: the estimate does not trust that chunk and the
+;; comparison stays deferred, as a comparison that keeps every row does.
+;; Filtering a thousand-key column's rows first would cost several times
+;; more (#1960 review).
+(map (fn [p] (.db.splayed.set (format "rf_kwff_o/%/t/" (+ 2024.01.01 p)) (table [c k] (list (as 'F64 (til m)) (concat (take (% (til m) 1000) (- m 1)) [1000000000000]))) "rf_kwff_o/.sym")) (til 4))
+(set O (.db.parted.get "rf_kwff_o/" 't))
+(set all (pk (.mem.ts (select {from: O where: (!= k 1) by: k s: (sum c)}))))
+(<= (pk (.mem.ts (select {from: O where: (< k 500) by: k s: (sum c)}))) (* 2 all)) -- true
+(<= (pk (.mem.ts (select {from: O where: (< k 100) by: k s: (sum c)}))) (* 2 all)) -- true
+(set ro (select {from: O where: (< k 500) by: k s: (sum c)}))
+(set rg (select {from: (select {from: O where: (< k 500) k: k c: c}) by: k s: (sum c)}))
+(list (count ro) (sum (at ro 's))) -- (list (count rg) (sum (at rg 's)))
+;; two clusters of keys far apart, each chunk within one: the chunks'
+;; spans are trusted, and a comparison keeping a few rows of a key with as
+;; many values as rows filters them first
+(map (fn [p] (.db.splayed.set (format "rf_kwff_c/%/t/" (+ 2024.01.01 p)) (table [c k] (list (as 'F64 (til m)) (+ (* p m) (+ (til m) (* 1000000000000 (>= (til m) 131072)))))) "rf_kwff_c/.sym")) (til 4))
+(set C (.db.parted.get "rf_kwff_c/" 't))
+(set cl (pk (.mem.ts (select {from: C where: (< k 26214) by: k s: (sum c)}))))
+(<= cl (* 2 (pk (.mem.ts (select {from: (select {from: C where: (< k 26214) k: k c: c}) by: k s: (sum c)}))))) -- true
+(count (select {from: C where: (< k 26214) by: k s: (sum c)})) -- 26214
+(.sys.exec "rm -rf rf_kwff_a rf_kwff_m rf_kwff_o rf_kwff_c") -- 0

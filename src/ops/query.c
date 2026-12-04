@@ -6831,6 +6831,156 @@ static bool parse_gt_name_i64(ray_t* expr, int64_t* out_name, int64_t* out_thres
     return true;
 }
 
+static bool part_stats_lit_ok(int8_t ct, int8_t lt);
+
+/* Values of [mn, mx] that `x op c` keeps (op one of < <= > >= == !=). */
+static double key_where_kept_values(int op, double mn, double mx, double c) {
+    double w = mx - mn + 1, k;
+    switch (op) {
+    case OP_LT: k = c - mn;     break;
+    case OP_LE: k = c - mn + 1; break;
+    case OP_GT: k = mx - c;     break;
+    case OP_GE: k = mx - c + 1; break;
+    case OP_EQ: k = c >= mn && c <= mx ? 1 : 0; break;
+    default:    k = c >= mn && c <= mx ? w - 1 : w; break;   /* OP_NE */
+    }
+    return k < 0 ? 0 : k > w ? w : k;
+}
+
+/* One chunk of a parted key's rows: its extrema and rows. */
+typedef struct { int64_t mn, mx; double rows; } kw_chunk_t;
+
+static int kw_chunk_cmp(const void* a, const void* b) {
+    int64_t x = ((const kw_chunk_t*)a)->mn, y = ((const kw_chunk_t*)b)->mn;
+    return x < y ? -1 : x > y;
+}
+
+/* A chunk whose extrema span more than KW_SPAN_ROWS values a row: one far
+ * value (a sentinel, a bad tick) stretches its extrema, so its rows say
+ * nothing of how the values spread. */
+#define KW_SPAN_ROWS 4
+/* Filtered first, the rows cost a pass over every row read (the mask, the
+ * selection); grouped, the table costs about this many times that a key. */
+#define KW_KEYS_PER_ROW_MIN 0.125
+
+/* Does a where: that compares the parted key `key_id` with the literal
+ * `lit` (`key op lit`, op one of < <= > >= == !=) keep few enough rows to
+ * filter them before the group?  Deferred to the grouped result, the
+ * comparison lets the group read every row of the partitions read, and the
+ * group's table grows with the keys those rows hold; filtered first, the
+ * cost is a pass over every row read plus the rows kept.  Both are
+ * estimated from the key's chunk statistics (the chunk zone index, or a
+ * generation-2 segment's chunk directory, 64K rows a chunk): a chunk's rows
+ * spread evenly over its extrema, so `key op lit` keeps its rows in the
+ * share of its values the comparison keeps, and the rows hold at most as
+ * many keys as the union of the chunks' extrema spans, a run of
+ * overlapping chunks at most its rows (an all-null chunk: its rows kept,
+ * one key).  The rows go first when they keep at most half as many rows
+ * as there may be keys, and those keys are at least one an eighth of the
+ * rows read (#1960): a key of few values, or a comparison that keeps most
+ * rows, stays deferred.  The estimate is not trusted, and the comparison
+ * stays deferred as before, when a segment has no chunk statistics, a
+ * partition lacks the column, a chunk's extrema span more than
+ * KW_SPAN_ROWS values a row, the key is not an integer or temporal column
+ * the statistics order, or the literal is not one they compare. */
+static bool key_where_filters_first(ray_t* tbl, int64_t key_id, int op, ray_t* lit) {
+    int64_t ncols = ray_table_ncols(tbl), c = 0;
+    while (c < ncols && ray_table_col_name(tbl, c) != key_id) c++;
+    ray_col_meta_t m;
+    if (c == ncols || !ray_table_col_meta_idx(tbl, c, &m) || !RAY_IS_PARTED(m.type)) return false;
+    int8_t kt = (int8_t)RAY_PARTED_BASETYPE(m.type);
+    if (!zone_dir_type(kt) || lit->type >= 0 || !part_stats_lit_ok(kt, (int8_t)-lit->type)) return false;
+    double cv = (double)read_col_i64(&lit->i64, 0, (int8_t)-lit->type, 0);
+    ray_t* enc = ray_table_get_col_enc_idx(tbl, c);
+    ray_t* col = enc ? NULL : ray_table_col_idx(tbl, c);
+    if (!enc && (!col || RAY_IS_ERR(col) || !RAY_IS_PARTED(col->type))) return false;
+
+    /* the chunks, counted first */
+    int64_t n = 0;
+    for (int64_t p = 0; p < m.n_segs; p++) {
+        ray_t* seg = enc ? ray_enccol_seg(enc, p) : ((ray_t**)ray_data(col))[p];
+        if (!seg || RAY_IS_ERR(seg)) return false;
+        if (seg->type == RAY_ENCCOL) {
+            ray_enccol_t* e = ray_enccol_of(seg);
+            if (!e || e->kind != RAY_ENCCOL_SINGLE || e->synthetic || !zone_dir_type(e->type)) return false;
+            n += e->n_chunks;
+        } else {
+            if (seg->len == 0) continue;
+            if (!ray_is_vec(seg) || ray_index_kind(seg) != RAY_IDX_CHUNK_ZONE) {
+                if (seg->len <= 1) continue;          /* a pruned select's stand-in row */
+                return false;
+            }
+            ray_index_t* ix = ray_index_payload(seg->index);
+            if (ix->built_for_len != seg->len || ix->u.chunk_zone.is_f64) return false;
+            n += ix->u.chunk_zone.n_chunks;
+        }
+    }
+    if (n == 0) return false;
+    ray_t* hdr = NULL;
+    kw_chunk_t* ch = (kw_chunk_t*)scratch_alloc(&hdr, (size_t)n * sizeof(kw_chunk_t));
+    if (!ch) return false;
+    double kept = 0, keys = 0, rows = 0;
+    int64_t k = 0;
+    bool ok = true;
+    for (int64_t p = 0; ok && p < m.n_segs; p++) {
+        ray_t* seg = enc ? ray_enccol_seg(enc, p) : ((ray_t**)ray_data(col))[p];
+        if (seg->type == RAY_ENCCOL) {
+            ray_enccol_t* e = ray_enccol_of(seg);
+            for (int64_t i = 0; i < e->n_chunks; i++) {
+                ray_enc_chunk_stat_t st;
+                ray_enccol_chunk_stat(e, i, &st);
+                rows += (double)st.rows;
+                if (!st.has_minmax) {
+                    if ((int64_t)st.null_count < st.rows) { ok = false; break; }
+                    kept += (double)st.rows; keys += 1;        /* nulls only */
+                    continue;
+                }
+                ch[k++] = (kw_chunk_t){ st.min, st.max, (double)st.rows };
+            }
+        } else {
+            if (seg->len == 0) continue;
+            if (ray_index_kind(seg) != RAY_IDX_CHUNK_ZONE) {   /* the stand-in row */
+                rows += (double)seg->len; kept += (double)seg->len; keys += (double)seg->len;
+                continue;
+            }
+            ray_index_t* ix = ray_index_payload(seg->index);
+            const int64_t* mins = (const int64_t*)ray_data(ix->u.chunk_zone.mins);
+            const int64_t* maxs = (const int64_t*)ray_data(ix->u.chunk_zone.maxs);
+            int64_t csz = (int64_t)1 << ix->u.chunk_zone.chunk_log2;
+            for (uint32_t i = 0; i < ix->u.chunk_zone.n_chunks; i++) {
+                int64_t r0 = (int64_t)i * csz;
+                double r = (double)(seg->len - r0 < csz ? seg->len - r0 : csz);
+                rows += r;
+                if (mins[i] > maxs[i]) { kept += r; keys += 1; continue; }   /* nulls only */
+                ch[k++] = (kw_chunk_t){ mins[i], maxs[i], r };
+            }
+        }
+    }
+    for (int64_t i = 0; ok && i < k; i++) {
+        double span = (double)ch[i].mx - (double)ch[i].mn + 1;
+        if (span > KW_SPAN_ROWS * ch[i].rows) ok = false;   /* an outlier: not trusted */
+        else kept += ch[i].rows * key_where_kept_values(op, (double)ch[i].mn, (double)ch[i].mx, cv) / span;
+    }
+    if (ok && k > 0) {
+        /* the union of the chunks' spans, a run of overlapping chunks at most its rows */
+        qsort(ch, (size_t)k, sizeof *ch, kw_chunk_cmp);
+        int64_t lo = ch[0].mn, hi = ch[0].mx;
+        double run_rows = ch[0].rows;
+        for (int64_t i = 1; i <= k; i++) {
+            if (i < k && ch[i].mn <= hi) {
+                if (ch[i].mx > hi) hi = ch[i].mx;
+                run_rows += ch[i].rows;
+                continue;
+            }
+            double span = (double)hi - (double)lo + 1;
+            keys += span < run_rows ? span : run_rows;
+            if (i < k) { lo = ch[i].mn; hi = ch[i].mx; run_rows = ch[i].rows; }
+        }
+    }
+    scratch_free(hdr);
+    return ok && 2 * kept <= keys && keys >= KW_KEYS_PER_ROW_MIN * rows;
+}
+
 static bool can_defer_single_key_where(ray_t* by_expr, ray_t* where_expr,
                                        ray_t* tbl) {
     if (!by_expr || !where_expr || !tbl ||
@@ -6873,10 +7023,18 @@ static bool can_defer_single_key_where(ray_t* by_expr, ray_t* where_expr,
     int8_t kt = km.type;
     if (!RAY_IS_PARTED(kt)) return false;
     if (RAY_IS_PARTED(kt)) kt = (int8_t)RAY_PARTED_BASETYPE(kt);
-    return kt == RAY_SYM || kt == RAY_BOOL || kt == RAY_U8 ||
-           kt == RAY_I16 || kt == RAY_I32 || kt == RAY_I64 ||
-           kt == RAY_DATE || kt == RAY_TIME || kt == RAY_TIMESTAMP ||
-           kt == RAY_F32 || kt == RAY_F64;
+    if (!(kt == RAY_SYM || kt == RAY_BOOL || kt == RAY_U8 ||
+          kt == RAY_I16 || kt == RAY_I32 || kt == RAY_I64 ||
+          kt == RAY_DATE || kt == RAY_TIME || kt == RAY_TIMESTAMP ||
+          kt == RAY_F32 || kt == RAY_F64))
+        return false;
+    /* key op lit, the comparison turned when the literal is on the left */
+    int cop = op_s[0] == '=' ? OP_EQ : op_s[0] == '!' ? OP_NE
+            : op_s[0] == '<' ? (op_len == 2 ? OP_LE : OP_LT)
+            : (op_len == 2 ? OP_GE : OP_GT);
+    if (!lhs_key)
+        cop = cop == OP_LT ? OP_GT : cop == OP_GT ? OP_LT : cop == OP_LE ? OP_GE : cop == OP_GE ? OP_LE : cop;
+    return !key_where_filters_first(tbl, by_expr->i64, cop, atom);
 }
 
 static ray_t* filter_group_result(ray_t* result, ray_t* where_expr) {
