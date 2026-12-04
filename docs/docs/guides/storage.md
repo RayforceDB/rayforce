@@ -129,6 +129,8 @@ Pass a `sym_path` to automatically save/load the symbol table alongside the data
 
 From Rayfall, use `(.db.splayed.set "/tmp/weather" t)` to save (add `{compress: true}` for compressed column files) and `(.db.splayed.get "/tmp/weather")` to load — no C code required.
 
+Saving over an existing table writes a new generation under `.generations/` and then switches the `.current` manifest to it; a published generation is never written again. Do not edit, replace or add files inside a published generation from outside the engine (with `cp`, `rsync` or a tool that opens a column file for update): a process that already mounted the table does not notice until `.current` moves. Change a table by saving or appending to it (see [Atomic table replacement](../storage/index.md#atomic-table-replacement)).
+
 ## 5. Partitioned Tables { #partitioned-tables }
 
 For very large datasets, Rayforce supports **date-partitioned** storage. Each partition is a splayed table inside a date-named subdirectory.
@@ -139,7 +141,7 @@ ray_t* ray_read_parted(const char* db_root,
                        const char* table_name);
 ```
 
-From Rayfall, load a partitioned table with `(.db.parted.get "db" 'trades)`; list a root's tables with `(.db.parted.tables "db")`. On the same thread, retaining the earlier view lets the next mount reuse unchanged partitions. The cache holds at most 1024 partition tables per thread and evicts the least recently mounted first; `RAY_PART_CACHE_MAX` in the environment (read once) sets another count (`0` means unlimited) for a process that keeps more tables × partitions open than that. GC, symbol-domain opens and the next mount release entries with no remaining column users; after dropping a view, `(.sys.gc)` releases its cached mappings and LIST payloads.
+From Rayfall, load a partitioned table with `(.db.parted.get "db" 'trades)`; list a root's tables with `(.db.parted.tables "db")`. On the same thread, retaining the earlier view lets the next mount reuse unchanged partitions; a partition behind `.current` is unchanged while `.current` names the same generation directory, which costs two `stat` calls whatever the number of columns. The cache holds at most 1024 partition tables per thread and evicts the least recently mounted first; `RAY_PART_CACHE_MAX` in the environment (read once) sets another count (`0` means unlimited) for a process that keeps more tables × partitions open than that. GC, symbol-domain opens and the next mount release entries with no remaining column users; after dropping a view, `(.sys.gc)` releases its cached mappings and LIST payloads.
 
 Expected directory layout:
 

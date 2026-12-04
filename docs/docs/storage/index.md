@@ -89,6 +89,16 @@ table directory is touched. Tables written by older Rayforce versions remain
 readable; the first replacement upgrades the directory to the generation
 layout.
 
+Once `.current` names a generation, its files are never written again: a
+save or an append writes a new generation and switches `.current`. Do not
+edit, replace or add files inside a published generation (under
+`.generations/`) from outside the engine, with `cp`, `rsync` or a tool that
+opens a column file for update. A process that already mounted the table
+does not notice such an edit until `.current` moves, and keeps reading what
+it mapped (see [Loading Partitioned Data](#loading-partitioned-data) below). To change a
+table, write it with `.db.splayed.set` or `.db.splayed.append`, or build a
+copy and switch to it as a whole.
+
 The table, partition and CSV entry points follow the same publication protocol.
 Indexes are built in the new generation before it is published. The CSV and
 Parquet converters build each column's chunk zone or string dictionary from
@@ -248,7 +258,7 @@ ray_t* trades = ray_read_parted("db", "trades");
 
 `xasc` and `xdesc` sort a parted table across all of its partitions, as `select` with `asc:`/`desc:` does: `(xasc trades 'price)` answers an in-memory table holding every row of every partition, the partition-key column included, in the order `(select {from: trades asc: price})` gives. The rows are copied into memory first, so the table must fit there; the stored partitions are not changed.
 
-Mounting the same root again on the same thread reuses unchanged partitions while the earlier view is held. Cache entries record the resolved generation directory and the device, inode, size, modification time and change time of the schema and every column file. A changed partition is loaded afresh; a disappeared partition is dropped. Symbol columns must match the root's current domain, so a missing `.sym` is still an error. A `.sym` replaced at the same path is read afresh, and the partitions are loaded over it (see [Append-Only .sym Files](#append-only-sym-files)).
+Mounting the same root again on the same thread reuses unchanged partitions while the earlier view is held. For a partition table behind `.current`, a cache entry records the resolved generation path and the device, inode, size, modification time and change time of the generation directory and of its `.d`: two `stat` calls a partition, whatever the number of columns. A published generation is never written again, so its column files are not looked at; one edited in place from outside the engine is not noticed until `.current` moves (see [Atomic table replacement](#atomic-table-replacement)). A root whose link to a partition is pointed at a copy is noticed, since the copy's generation directory is another one even under the same name. A table written in place by its first write, with no `.current`, still records the schema and every column file, since its next write may rewrite any of them. A partition whose `.current` moved, by a save, an append or a new column, is loaded afresh; a generation written but not yet published is not seen; a disappeared partition is dropped. Symbol columns must match the root's current domain, so a missing `.sym` is still an error. A `.sym` replaced at the same path is read afresh, and the partitions are loaded over it (see [Append-Only .sym Files](#append-only-sym-files)).
 
 The cache holds at most 1024 partition tables per thread. GC, symbol-domain opens and the next mount discard entries whose columns have no external references; heap abandonment, heap teardown and runtime shutdown clear the thread's entries. To release a dropped view's mappings and copied LIST values immediately, call `(.sys.gc)`. C callers can also use `ray_parted_cache_clear()` from `store/part.h` to clear their thread's cache.
 

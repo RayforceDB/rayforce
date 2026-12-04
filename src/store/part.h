@@ -42,6 +42,14 @@ void      ray_parted_cache_prune(void);
  * Returns the cap it replaced. */
 int64_t   ray_parted_cache_set_max(int64_t max);
 
+#ifdef DEBUG
+/* Test hook, debug and test builds only: fn(path, ctx) runs on this thread
+ * after a partition's table is loaded and before the cache decides whether
+ * to keep it, so a test can change the partition on disk meanwhile.  NULL
+ * removes it. */
+void      ray_parted_test_after_load(void (*fn)(const char* path, void* ctx), void* ctx);
+#endif
+
 /* Enumerate the table names under a parted db root — the splayed-table
  * subdirectories (those with a `.d` schema) of the first partition.
  * Returns a sorted RAY_SYM vector of names suitable for ray_read_parted,
