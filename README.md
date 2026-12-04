@@ -47,6 +47,13 @@ sudo dpkg -i rayforce_X.Y.Z_amd64.deb
 release. Or build [from source](#quick-start) below — zero dependencies, just
 `make`.
 
+The published Linux x86-64 packages (the tarball and the `.deb`) need
+**glibc 2.38 or newer** (Ubuntu 24.04, Debian 13 and later): as of 3.5.0, and
+in every release back to at least 2.11.5. On an older system, such as
+Ubuntu 22.04 (glibc 2.35) or Debian 12 (glibc 2.36), they fail to load with
+``version `GLIBC_2.38' not found``; build from source there instead, which
+works with older glibc.
+
 ## Quick Start
 
 ```bash

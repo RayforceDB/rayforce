@@ -11,6 +11,18 @@ Rayforce is a pure C library with zero external dependencies. You need:
 - **GNU Make**
 - **POSIX environment** (Linux, macOS, WSL)
 
+## Prebuilt Packages
+
+Each [release](https://github.com/RayforceDB/rayforce/releases) carries a Linux
+x86-64 tarball, a `.deb` for x86-64 and a macOS arm64 tarball.
+
+The published Linux x86-64 packages (the tarball and the `.deb`) need
+**glibc 2.38 or newer** (Ubuntu 24.04, Debian 13 and later): as of 3.5.0, and
+in every release back to at least 2.11.5. On an older system, such as
+Ubuntu 22.04 (glibc 2.35) or Debian 12 (glibc 2.36), they fail to load with
+``version `GLIBC_2.38' not found``; build from source there instead, which
+works with older glibc.
+
 ## Build from Source
 
 Clone the repository and build:
