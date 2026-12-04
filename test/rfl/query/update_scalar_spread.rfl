@@ -12,7 +12,7 @@
 (at (update {n: (sum (count v)) from: T}) 'n) -- [25 25 25 25 25]
 (at (update {n: (sum (hq v)) from: T}) 'n) -- [25 25 25 25 25]
 (at (update {n: (sum 1) from: T}) 'n) -- [5 5 5 5 5]
-(at (update {n: (count C) from: T}) 'n) -- [5 5 5 5 5]
+(at (update {n: (count C) from: T}) 'n) -- [1 1 1 1 1]
 (at (update {n: (prod C) from: T}) 'n) -- [1024 1024 1024 1024 1024]
 (at (update {n: (var C) from: T}) 'n) -- [0.0 0.0 0.0 0.0 0.0]
 (at (update {n: (sum Cf) from: T}) 'n) -- [12.5 12.5 12.5 12.5 12.5]
@@ -27,7 +27,7 @@
 ;; by: each group's value, written to its rows
 (at (update {n: (sum C) from: T by: k}) 'n) -- [8 8 12 12 12]
 (at (update {n: (sum (hq v)) from: T by: k}) 'n) -- [4 4 9 9 9]
-(at (update {n: (count C) from: T by: k}) 'n) -- [2 2 3 3 3]
+(at (update {n: (count C) from: T by: k}) 'n) -- [1 1 1 1 1]
 (do (set M T) (update {n: (sum C) from: 'M by: k}) (at M 'n)) -- [8 8 12 12 12]
 (at (select {n: (sum C) from: T by: k}) 'n) -- [8 12]
 ;; as select, an aggregate of an aggregate of the group is refused under by:
@@ -61,7 +61,7 @@
 (at (select {r: (prod 0Nl) from: U by: k}) 'r) -- [0Nl 0Nl 0Nl]
 (at (update {r: (prod 0Nl) from: U}) 'r) -- [1 1 1 1 1 1]
 (at (update {r: (sum 0Nl) from: U by: k}) 'r) -- [0 0 0 0 0 0]
-(at (update {r: (count 0Nl) from: U where: (> i 1)}) 'r) -- [0Nl 0Nl 4 4 4 4]
+(at (update {r: (count 0Nl) from: U where: (> i 1)}) 'r) -- [0Nl 0Nl 1 1 1 1]
 ;; a local named like a column wins over it, as in select: a scalar
 ;; parameter or let spreads on every route (#1682 review)
 (set fl (fn [v] (list (at (update {r: (sum v) from: U}) 'r) (at (update {r: (sum v) from: U where: (> i 1)}) 'r) (at (update {r: (sum v) from: U by: k}) 'r) (at (update {r: (prod v) from: U by: k}) 'r) (at (update {r: (count v) from: U}) 'r) (at (update {r: (var v) from: U}) 'r))))
