@@ -1433,7 +1433,7 @@ static test_result_t test_point_raw(void) {
             }
         }
         TEST_ASSERT_TRUE(served > 0);
-        ray_release(m); ray_release(c); ray_release(v);
+        ray_release(c); ray_release(v);                       /* m is borrowed: the column frees it */
     }
     PASS();
 }
@@ -1491,7 +1491,7 @@ static test_result_t test_want_points(void) {
     b0 = ray_vm_willneed_bytes();
     ray_enccol_want_points(e, rows, NR, 0);
     TEST_ASSERT_TRUE(ray_vm_willneed_bytes() == b0);
-    ray_release(m); ray_release(c); ray_release(v);
+    ray_release(c); ray_release(v);                           /* m is borrowed: the column frees it */
     PASS();
 }
 
