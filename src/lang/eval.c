@@ -1765,9 +1765,75 @@ static inline double fastmap_side_f64(const fastmap_side_t* s, int64_t i, bool* 
     return (double)v;
 }
 
+
+/* min / max of two temporal types whose winners can have either type: a
+ * TIME against a DATE, a TIMESTAMP or a TIMESPAN, and a TIMESTAMP against a
+ * TIMESPAN (a DATE against a TIMESTAMP is a TIMESTAMP, against a TIMESPAN a
+ * type error: NULL, the map's).  Each cell is its winner in its own type,
+ * as for two atoms (#2003): a vector when every winner has one type, the
+ * LIST of the cells, as select gives, when they have two. */
+__attribute__((noinline, cold))
+static ray_t* minmax_temporal_mix(bool is_min, ray_t* a, ray_t* b) {
+    if (!a || !b || RAY_IS_ERR(a) || RAY_IS_ERR(b)) return NULL;
+    bool av = a->type > 0, bv = b->type > 0;
+    if ((av && !ray_is_vec(a)) || (bv && !ray_is_vec(b)) || (!av && !bv)) return NULL;
+    if (av && bv && a->len != b->len) return NULL;
+    int64_t n = av ? a->len : b->len;
+    if (n == 0) return NULL;
+    int8_t ta = av ? a->type : (int8_t)-a->type, tb = bv ? b->type : (int8_t)-b->type;
+    if (ta == tb) return NULL;
+    bool time = ta == RAY_TIME || tb == RAY_TIME;
+    bool stamp_span = (ta == RAY_TIMESTAMP && tb == RAY_TIMESPAN) ||
+                      (ta == RAY_TIMESPAN && tb == RAY_TIMESTAMP);
+    if (!(time ? (ta == RAY_DATE || ta == RAY_TIMESTAMP || ta == RAY_TIMESPAN ||
+                  tb == RAY_DATE || tb == RAY_TIMESTAMP || tb == RAY_TIMESPAN)
+               : stamp_span))
+        return NULL;
+    ray_binary_fn fn = is_min ? ray_min2_fn : ray_max2_fn;
+    ray_t* list = ray_alloc(n * sizeof(ray_t*));
+    if (!list) return ray_error("oom", NULL);
+    list->type = RAY_LIST;
+    list->len = 0;
+    ray_t** cells = (ray_t**)ray_data(list);
+    int8_t t = 0;
+    bool one = true;
+    for (int64_t i = 0; i < n; i++) {
+        if ((i & 0xFFFF) == 0xFFFF && EVAL_INTERRUPTED()) {
+            ray_release(list);
+            return ray_error("cancel", "interrupted");
+        }
+        int la = 0, lb = 0;
+        ray_t* x = av ? collection_elem(a, i, &la) : a;
+        ray_t* y = bv ? collection_elem(b, i, &lb) : b;
+        if (RAY_IS_ERR(x) || RAY_IS_ERR(y)) {   /* a cell it could not read */
+            if (RAY_IS_ERR(x) && RAY_IS_ERR(y)) ray_error_free(y);
+            else if (lb && !RAY_IS_ERR(y)) ray_release(y);
+            else if (la && !RAY_IS_ERR(x)) ray_release(x);
+            ray_release(list);
+            return RAY_IS_ERR(x) ? x : y;
+        }
+        ray_t* c = fn(x, y);
+        if (la) ray_release(x);
+        if (lb) ray_release(y);
+        if (!c || RAY_IS_ERR(c)) { ray_release(list); return c ? c : ray_error("oom", NULL); }
+        cells[i] = c;
+        list->len = i + 1;
+        if (!t) t = c->type;
+        else if (c->type != t) one = false;
+    }
+    if (!one) return list;
+    ray_t* vec = ray_vec_new((int8_t)-t, n);
+    if (!vec || RAY_IS_ERR(vec)) { ray_release(list); return vec ? vec : ray_error("oom", NULL); }
+    vec->len = n;
+    for (int64_t i = 0; i < n; i++) store_typed_elem(vec, i, cells[i]);
+    ray_release(list);
+    return vec;
+}
+
 static ray_t* fastmap_minmax(bool is_min, ray_t* a, ray_t* b) {
     fastmap_side_t sa, sb;
-    if (!fastmap_side(a, &sa) || !fastmap_side(b, &sb)) return NULL;
+    /* a TIMESPAN is no fastmap side: its pairs with a TIME or a TIMESTAMP */
+    if (!fastmap_side(a, &sa) || !fastmap_side(b, &sb)) return minmax_temporal_mix(is_min, a, b);
     if (!sa.data && !sb.data) return NULL;
     if (sa.data && sb.data && a->len != b->len) return NULL;
     int64_t n = sa.data ? a->len : b->len;
@@ -1777,7 +1843,7 @@ static ray_t* fastmap_minmax(bool is_min, ray_t* a, ray_t* b) {
         int8_t ot = sa.type;
         if (sa.type != sb.type) {
             ot = ray_num_type(sa.type, sb.type);   /* 0 for a temporal against another type */
-            if (!ot) return NULL;
+            if (!ot) return minmax_temporal_mix(is_min, a, b);
         }
         ray_t* out = ray_vec_new(ot, n);
         if (!out || RAY_IS_ERR(out)) return out ? out : ray_error("oom", NULL);
