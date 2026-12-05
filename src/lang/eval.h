@@ -298,6 +298,8 @@ void ray_compile_reset(void);
 /* Look up the source span for a bytecode IP from a lambda's debug vector.
  * Returns a span with id==0 if not found. */
 ray_span_t ray_bc_dbg_get(ray_t* dbg, int32_t ip);
+/* The name a call's head was, for the call opcode at ip, or 0 (#2012). */
+int64_t ray_bc_head_name(ray_t* bc, int32_t ip);
 
 /* Print a ray_t value to a FILE stream. */
 void ray_lang_print(FILE* fp, ray_t* val);
