@@ -863,6 +863,36 @@ static int32_t eval_window_syms(compiler_t *c) {
     return c->error ? -1 : idx;
 }
 
+/* A call head whose name holds a builtin now: OP_LOADB, which pushes that
+ * builtin while the name still holds it and checks the name again once a
+ * global that held a builtin is rebound (g_builtin_epoch).  The site's
+ * stamp starts at 0, which no epoch is, so its first run checks.  The
+ * builtin and the name are constants as well: the pool keeps the builtin
+ * alive, and pmap's purity check sees what the name is bound to. */
+static void emit_baked_head(compiler_t *c, ray_t *fn, ray_t *head) {
+    add_constant(c, head);
+    add_constant(c, fn);
+    if (c->error) return;
+    ray_t *site = ray_vec_new(RAY_I64, 3);
+    if (!site || RAY_IS_ERR(site)) { ray_error_free(site); c->error = true; return; }
+    site->len = 3;
+    int64_t *sd = (int64_t *)ray_data(site);
+    sd[0] = 0;
+    sd[1] = (int64_t)(uintptr_t)fn;
+    sd[2] = head->i64;
+    int32_t idx = add_constant(c, site);
+    ray_release(site);
+    if (c->error) return;
+    if (idx < 256) {
+        emit(c, OP_LOADB);
+        emit(c, (uint8_t)idx);
+    } else {
+        emit(c, OP_LOADB_W);
+        emit(c, (uint8_t)(idx >> 8));
+        emit(c, (uint8_t)(idx & 0xFF));
+    }
+}
+
 /* compile_call's call opcode, once the callee and the arguments are on
  * the stack. */
 static void emit_call_op(compiler_t *c, ray_t *fn, bool baked, int64_t argc) {
@@ -876,6 +906,8 @@ static void emit_call_op(compiler_t *c, ray_t *fn, bool baked, int64_t argc) {
         else if (fn->type == RAY_VARY)                { emit(c, OP_CALLNR); emit(c, (uint8_t)argc); emitted = true; }
     }
     if (!emitted && fn && (baked || fn->type == RAY_LAMBDA)) {
+        /* A baked head was loaded by OP_LOADB, which pushes whatever the
+         * name holds once it is rebound: the call checks the kind. */
         switch (fn->type) {
         case RAY_UNARY:
             if (argc == 1) { emit(c, OP_CALL1); emitted = true; }
@@ -982,8 +1014,8 @@ static void compile_call(compiler_t *c, ray_t *ast, ray_t **elems, int64_t n,
     bool baked = fn && !c->dynamic_globals &&
                  (fn->type == RAY_UNARY || fn->type == RAY_BINARY || fn->type == RAY_VARY);
     if (baked) {
-        int32_t idx = add_constant(c, fn);
-        emit_const(c, idx);
+        emit_baked_head(c, fn, head);
+        if (c->error) return;
     } else if (!fn && head->type == -RAY_SYM && !(head->attrs & ATTR_QUOTED) &&
                !head_local && find_local(c, head->i64) < 0 &&
                !ray_sym_is_dotted(head->i64) && head->i64 != sf_self) {
@@ -1014,9 +1046,9 @@ static void compile_call(compiler_t *c, ray_t *ast, ray_t **elems, int64_t n,
     }
 
     /* A name head, against the call opcode: compiled code that finds the
-     * name holding a symbol names it in the error (#2012).  A dotted path
-     * keeps the plain error. */
-    if (!baked && head->type == -RAY_SYM && !(head->attrs & ATTR_QUOTED) &&
+     * name holding a symbol names it in the error (#2012), a baked head's
+     * name too once it is rebound.  A dotted path keeps the plain error. */
+    if (head->type == -RAY_SYM && !(head->attrs & ATTR_QUOTED) &&
         !ray_sym_is_dotted(head->i64))
         head_append(c, c->code_len, head->i64);
     emit_call_op(c, fn, baked, argc);

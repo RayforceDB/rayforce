@@ -221,6 +221,13 @@ ray_t*    ray_env_resolve_compiled(int64_t sym_id, uint8_t* rows);
 typedef struct { int64_t sym; uint64_t fe, ge; ray_t* val; uint8_t rows; } ray_resolve_cache_t;
 extern _Thread_local uint64_t g_frame_epoch;
 extern _Atomic uint64_t g_global_epoch;
+/* Moves when a global that held a builtin (or a dictionary that may hold
+ * one) is rebound or deleted: a compiled call site that loads the builtin
+ * its name held when the body compiled (OP_LOADB) checks the name again. */
+extern _Atomic uint64_t g_builtin_epoch;
+/* The global `sym_id` names, dotted names walked through the global's
+ * dictionaries, scope frames passed by; borrowed, NULL when none. */
+ray_t*    ray_env_global_path(int64_t sym_id);
 extern _Thread_local ray_resolve_cache_t g_resolve_cache[1 << RAY_RESOLVE_CACHE_BITS];
 static inline uint32_t ray_resolve_cache_slot(int64_t sym_id) {
     return (uint32_t)(((uint64_t)sym_id * UINT64_C(0x9E3779B97F4A7C15)) >> (64 - RAY_RESOLVE_CACHE_BITS));

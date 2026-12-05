@@ -1184,9 +1184,10 @@ order the calls run in cannot be seen. The proof judges the functions a call
 will reach, not the names written in the body. A builtin is recognized by its
 own registered name, whatever names it is bound to now: with `reverse` bound
 to `rand`, a call of `reverse` is a call of `rand`. A lambda that was already
-compiled is judged by what its compiled code holds: a builtin the compiler
-baked in stays the function it was then, and a name resolved at call time is
-judged by its binding when `pmap` is called. The proof is taken at every call,
+compiled is judged by what its compiled code holds and by what its names are
+bound to when `pmap` is called: a builtin the compiler kept for a name counts
+even after the name is rebound (the code calls the new value then, but the
+proof does not tell the two apart), and every name is judged by its binding. The proof is taken at every call,
 so a rebinding between two calls is seen. A function is proven pure when it
 is:
 

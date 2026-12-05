@@ -2306,12 +2306,14 @@ static test_result_t test_pmap_proof_identity(void) {
     TEST_ASSERT_TRUE(pm_ran_here("(do (set concat rand) "
                                  "(pmap (fn [x] (do (count (distinct (% (til 3000) (+ 2 x)))) (concat 1 10))) N))"));
     TEST_ASSERT_FALSE(ray_pmap_fn_pure(ray_env_get_global(ray_sym_intern("concat", 6))));
-    /* compiled while reverse meant rand; reverse restored: the bytecode
-     * still holds rand */
-    r = pm_eval("(do (set f (fn [x] (do (count (distinct (% (til 3000) (+ 2 x)))) (reverse 1 10)))) (set reverse rand) "
+    /* compiled while concat meant rand; concat restored: the code calls
+     * concat again (#2028), and the pool still holds rand, so pmap keeps
+     * it here */
+    r = pm_eval("(do (set f (fn [x] (do (count (distinct (% (til 3000) (+ 2 x)))) (concat 1 10)))) "
                 "(f -1) (set reverse orig_reverse) (set concat orig_concat) 0)");
     TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r)); ray_release(r);
     TEST_ASSERT_TRUE(pm_ran_here("(pmap f N)"));
+    ASSERT_EQ("(f -1)", "[1 10]");
     /* a name rebound between compile and call, and between two pmaps */
     r = pm_eval("(do (set myop orig_plus) (set g (fn [x] (do (count (distinct (% (til 3000) (+ 2 x)))) (myop x 1)))) (g 0) 0)");
     TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r)); ray_release(r);
@@ -16396,10 +16398,14 @@ static test_result_t test_dotted_local_read_slot(void) {
     TEST_ASSERT(LAMBDA_IS_COMPILED(lam), "the lambda compiled on its call");
     ray_t* consts = LAMBDA_CONSTS(lam);
     TEST_ASSERT_NOT_NULL(consts);
+    /* a window's constant: an I64 vector holding the local's name */
+    int64_t dsym = ray_sym_intern("d", 1);
     bool window = false;
     for (int64_t i = 0; i < consts->len && !window; i++) {
         ray_t* k = ((ray_t**)ray_data(consts))[i];
-        window = k && k->type == RAY_I64;
+        if (!k || k->type != RAY_I64) continue;
+        for (int64_t j = 0; j < k->len && !window; j++)
+            window = ((int64_t*)ray_data(k))[j] == dsym;
     }
     TEST_ASSERT(!window, "the read walks below the head's slot, without a window");
     PASS();

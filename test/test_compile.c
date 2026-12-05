@@ -37,10 +37,14 @@
 #include "core/runtime.h"   /* __VM, ray_vm_init: a VM for the small-stack thread */
 #include "ops/ops.h"
 #include "core/pool.h"      /* ray_pool_init / ray_pool_destroy: the worker count */
+#include "core/platform.h"  /* ray_sleep_ms, ray_parallel_flag */
+#include "mem/cow.h"         /* ray_rc_sync: the two-thread rebind test */
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
 #if !defined(RAY_OS_WINDOWS) && !defined(RAY_OS_WASM)
 #include <pthread.h>
+#include <sched.h>
 #endif
 
 /* __RUNTIME is internal test plumbing; runtime API declarations come from
@@ -1195,6 +1199,78 @@ static test_result_t test_compile_depth_guard_small_stack(void) {
 }
 
 /* ════════════════════════════════════════════════════════════════════
+ * 30. a global rebound on one thread while another calls (#2028)
+ *     rbwait, run on a second thread, calls rbg until rbg stops answering
+ *     3; rbg called rbk = count once already, so its code holds count.
+ *     The main thread rebinds rbk to a builtin that answers 3 too, to a
+ *     lambda, and to count again before first: the caller's next call must
+ *     answer first's 1.  When the code kept count, the loop ran to its
+ *     bound and answered 3.  Everything either thread runs is compiled and
+ *     every value the main thread binds is made before the second thread
+ *     starts: during the race the main thread only writes the global.
+ * ════════════════════════════════════════════════════════════════════ */
+#if !defined(RAY_OS_WINDOWS) && !defined(RAY_OS_WASM)
+typedef struct { _Atomic int started; int64_t got; } rebind_thr_t;
+static void* rebind_caller(void* raw) {
+    rebind_thr_t* t = raw;
+    ray_vm_t vm;
+    ray_vm_init(&vm, -1);
+    __VM = &vm;
+    ray_rc_sync = true;
+    atomic_store(&t->started, 1);
+    ray_t *r = ray_eval_str("(rbwait 20000000)");
+    t->got = (r && !RAY_IS_ERR(r) && r->type == -RAY_I64) ? r->i64 : -1;
+    if (r) { if (RAY_IS_ERR(r)) ray_error_free(r); else ray_release(r); }
+    if (vm.raise_val) ray_release(vm.raise_val);
+    if (vm.return_val) ray_release(vm.return_val);
+    if (vm.trace) ray_release(vm.trace);
+    __VM = NULL;
+    return NULL;
+}
+#endif
+
+static test_result_t test_compile_rebind_other_thread(void) {
+#if !defined(RAY_OS_WINDOWS) && !defined(RAY_OS_WASM)
+    EVAL_OK("(set rbk count)");
+    EVAL_OK("(set rbg (fn [] (rbk [1 2 3])))");
+    EVAL_I64("(rbg)", 3);
+    EVAL_OK("(set rbl (fn [x] 3))");
+    EVAL_I64("(rbl 0)", 3);
+    EVAL_OK("(set rbwait (fn [n] (let c 0) (let v 3) "
+            "(while (and (== v 3) (< c n)) (let v (rbg)) (let c (+ c 1))) v))");
+    EVAL_I64("(rbwait 1)", 3);
+    int64_t rbk = ray_sym_intern("rbk", 3);
+    static const char* const names[] = { "last", "rbl", "count", "first" };
+    ray_t* vals[4];
+    for (int i = 0; i < 4; i++) {
+        vals[i] = ray_env_get_global(ray_sym_intern(names[i], strlen(names[i])));
+        TEST_ASSERT_NOT_NULL(vals[i]);
+        ray_retain(vals[i]);
+    }
+    rebind_thr_t t = { 0, -2 };
+    atomic_store(&ray_parallel_flag, 1);
+    ray_rc_sync = true;
+    pthread_t caller;
+    int rc = pthread_create(&caller, NULL, rebind_caller, &t);
+    if (!rc) {
+        while (!atomic_load(&t.started)) sched_yield();
+        ray_sleep_ms(20);   /* the caller is in its loop when the rebinds land */
+        for (int i = 0; i < 4; i++) ray_env_set(rbk, vals[i]);
+        pthread_join(caller, NULL);
+    }
+    atomic_store(&ray_parallel_flag, 0);
+    ray_rc_sync = false;
+    for (int i = 0; i < 4; i++) ray_release(vals[i]);
+    TEST_ASSERT_EQ_I(rc, 0);
+    TEST_ASSERT_EQ_I(t.got, 1);
+    EVAL_I64("(rbg)", 1);
+    PASS();
+#else
+    SKIP("requires POSIX threads");
+#endif
+}
+
+/* ════════════════════════════════════════════════════════════════════
  * Entry table
  * ════════════════════════════════════════════════════════════════════ */
 /* One lazy handle shared by many owners on many workers (#1860), with 2 and
@@ -1408,6 +1484,7 @@ const test_entry_t compile_entries[] = {
     { "compile/self_zero_args",      test_compile_self_zero_args,      compile_setup, compile_teardown },
     { "compile/default_switch_case", test_compile_default_switch_case, compile_setup, compile_teardown },
     { "compile/depth_guard_small_stack", test_compile_depth_guard_small_stack, compile_setup, compile_teardown },
+    { "compile/rebind_other_thread", test_compile_rebind_other_thread, compile_setup, compile_teardown },
     { "compile/shared_lazy_pmap_settles_once", test_compile_shared_lazy_pmap_settles_once, compile_setup, compile_teardown },
     { "compile/shared_lazy_failure_for_each", test_compile_shared_lazy_failure_for_each, compile_setup, compile_teardown },
     { NULL, NULL, NULL, NULL },

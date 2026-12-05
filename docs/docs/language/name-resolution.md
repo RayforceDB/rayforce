@@ -42,6 +42,24 @@ the top level, in a function and in every query clause (`select` outputs,
 (k [1 2])     ; 2
 ```
 
+A function reads a global head's value each time it calls it, as a call at
+the top level does. Rebinding the global, a builtin's own name included, is
+seen on the function's next call, and inside the same call once the rebinding
+has run, whatever the global held when the function first ran and whichever
+thread rebinds it. The head is read before the arguments are evaluated:
+
+```lisp
+(set k count)
+(set g (fn [] (k [1 2 3])))
+(g)              ; 3
+(set k first)
+(g)              ; 1
+(set k 'count)
+(g)              ; type: head k holds the symbol 'count, which is not callable
+(set k count)
+(k (do (set k first) [5 6 7]))   ; 3: the head was read first
+```
+
 A symbol written or computed in call position, such as `('f 1)`,
 `((quote f) 1)` or `((as 'sym "f") 1)`, and a dotted name whose path holds a
 symbol still call the function that symbol names at the top level and in a
