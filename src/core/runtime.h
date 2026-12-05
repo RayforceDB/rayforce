@@ -69,6 +69,9 @@ typedef struct {
     /* RAY_SCOPE_CALL only: the call was made by name, so the body's text
      * was written outside the query and its literal symbols are literals. */
     uint8_t  named;
+    /* RAY_SCOPE_CALL only: a column's cell bound here carries the marks
+     * of a per-row cell, which go when the frame does (#2043). */
+    uint8_t  cells_marked;
     /* RAY_SCOPE_CALL only: the query's source table (borrowed, may be
      * NULL).  Lookups that reach this frame still see its columns before
      * falling to the globals, as a helper body compiled in a query does;

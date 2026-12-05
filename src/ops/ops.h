@@ -1345,7 +1345,8 @@ extern _Thread_local ray_t* g_query_source_table;
  * tested whole (eval.c cond_rows_test). */
 int64_t ray_query_rows_len(void);
 /* Owned: the source column `sym` names, or its cell during a per-row
- * evaluation; NULL when it names none. */
+ * evaluation, a string or symbol marked as the per-row pass marks its
+ * cells (#2043); NULL when it names none. */
 ray_t* ray_query_helper_value(int64_t sym);
 /* The evaluation state of the query in progress on this thread.  Suspend
  * saves and clears it, so code run until the matching resume evaluates as

@@ -31,6 +31,7 @@
 #include "ops/ops.h"       /* ray_is_lazy, ray_lazy_materialize — lazy captures */
 #include "lang/eval.h"     /* ray_in_eval_fn, ray_not_in_fn: the member names */
 #include "mem/sys.h"
+#include "mem/heap.h"   /* the cell marks: RAY_ATTR_STR_CELL and its kin */
 #include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
@@ -792,6 +793,11 @@ static ray_t* env_call_frame_value(ray_scope_frame_t* f, int64_t sym_id) {
     if (!v) return NULL;
     if (RAY_IS_ERR(v)) { ray_error_free(v); return NULL; }
     ray_err_t err = env_frame_bind_rows(f, sym_id, v, 1);
+    /* a marked string or symbol cell; a number's attrs are clear, so it
+     * is one test */
+    if (__builtin_expect(v->attrs & (RAY_ATTR_STR_CELL | RAY_ATTR_STR_COLCELL | RAY_ATTR_SYM_COLCELL), 0) &&
+        (unsigned)(v->type + RAY_STR) <= 1u)
+        f->cells_marked = 1;
     ray_release(v);
     return err == RAY_OK ? f->vals[f->count - 1] : NULL;
 }
@@ -1821,6 +1827,7 @@ static ray_err_t env_push_scope(uint8_t kind) {
     f->slot_count = 0;
     f->rows = f->rows_inline;
     f->named = 0;
+    f->cells_marked = 0;
     f->table = NULL;
     f->table_from = 0;
     f->serial = 0;
@@ -1870,11 +1877,36 @@ ray_err_t ray_env_push_query_scope(void) {
     return env_push_scope(RAY_SCOPE_QUERY);
 }
 
+/* A query helper's frame ends (cells_marked): the cells of the row it
+ * bound for the columns it read (env_call_frame_value) lose the marks
+ * ray_query_helper_value gave them, so one the call kept or returned is a
+ * plain string or symbol (#2043). */
+static __attribute__((noinline, cold)) void env_frame_unmark_cells(ray_scope_frame_t* f) {
+    /* only the columns bound on demand: a parameter may be the caller's
+     * own cell, whose mark is its pass's */
+    for (int32_t i = f->table_from; i < f->count; i++) {
+        ray_t* v = f->vals[i];
+        if (f->rows[i] && v && (v->type == -RAY_STR || v->type == -RAY_SYM))
+            v->attrs &= (uint8_t)~(RAY_ATTR_STR_CELL | RAY_ATTR_STR_COLCELL | RAY_ATTR_SYM_COLCELL);
+    }
+}
+
+/* The value bound to sym_id in the frame at depth d itself, borrowed; NULL
+ * when there is none. */
+ray_t* ray_env_frame_value(int32_t d, int64_t sym_id) {
+    if (!__VM || d < __VM->scope_base || d >= __VM->scope_depth) return NULL;
+    ray_scope_frame_t* f = &__VM->scope_stack[d];
+    for (int32_t i = 0; i < f->count; i++)
+        if (f->keys[i] == sym_id) return f->vals[i];
+    return NULL;
+}
+
 void ray_env_pop_scope(void) {
     if (__VM->scope_depth <= 0) return;
     env_frames_moved();
     __VM->scope_depth--;
     ray_scope_frame_t* f = &__VM->scope_stack[__VM->scope_depth];
+    if (__builtin_expect(f->cells_marked, 0)) env_frame_unmark_cells(f);
     for (int32_t i = 0; i < f->count; i++) {
         if (f->vals[i]) ray_release(f->vals[i]);
     }
@@ -1890,6 +1922,7 @@ void ray_env_pop_scope(void) {
     f->count = 0;
     f->kind = RAY_SCOPE_LEXICAL;
     f->named = 0;
+    f->cells_marked = 0;
     f->table = NULL;
     f->table_from = 0;
 }
