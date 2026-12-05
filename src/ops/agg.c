@@ -1378,16 +1378,19 @@ ray_t* ray_min_fn(ray_t* x) {
     ray_t** elems = (ray_t**)ray_data(x);
     if (!is_numeric(elems[0])) return agg_list_not_numeric(elems, len, elems[0], ray_min_fn, "min");
     int has_float = 0, found = 0;
-    double fmin = 0; int64_t imin = 0;
+    double fmin = 0;
+    /* the winning cell: its integer value is read once, whatever its width
+     * (a B8, U8, I16 or I32 winner answered 0, #2015) */
+    ray_t* wmin = NULL;
     for (int64_t i = 0; i < len; i++) {
         if (!is_numeric(elems[i])) return ray_error("type", "min: list elements must be numeric, got %s", ray_type_name(elems[i]->type));
         if (elems[i]->type == -RAY_F64 || elems[i]->type == -RAY_F32) has_float = 1;
         if (RAY_ATOM_IS_NULL(elems[i])) continue;
         double v = as_f64(elems[i]);
-        if (!found || v < fmin) { fmin = v; imin = elems[i]->type == -RAY_I64 ? elems[i]->i64 : 0; found = 1; }
+        if (!found || v < fmin) { fmin = v; wmin = elems[i]; found = 1; }
     }
     if (!found) return ray_typed_null(has_float ? -RAY_F64 : -RAY_I64);
-    return has_float ? make_f64(fmin) : make_i64(imin);
+    return has_float ? make_f64(fmin) : make_i64(elem_as_i64(wmin));
 }
 
 ray_t* ray_max_fn(ray_t* x) {
@@ -1451,16 +1454,19 @@ ray_t* ray_max_fn(ray_t* x) {
     ray_t** elems = (ray_t**)ray_data(x);
     if (!is_numeric(elems[0])) return agg_list_not_numeric(elems, len, elems[0], ray_max_fn, "max");
     int has_float = 0, found = 0;
-    double fmax = 0; int64_t imax = 0;
+    double fmax = 0;
+    /* the winning cell: its integer value is read once, whatever its width
+     * (a B8, U8, I16 or I32 winner answered 0, #2015) */
+    ray_t* wmax = NULL;
     for (int64_t i = 0; i < len; i++) {
         if (!is_numeric(elems[i])) return ray_error("type", "max: list elements must be numeric, got %s", ray_type_name(elems[i]->type));
         if (elems[i]->type == -RAY_F64 || elems[i]->type == -RAY_F32) has_float = 1;
         if (RAY_ATOM_IS_NULL(elems[i])) continue;
         double v = as_f64(elems[i]);
-        if (!found || v > fmax) { fmax = v; imax = elems[i]->type == -RAY_I64 ? elems[i]->i64 : 0; found = 1; }
+        if (!found || v > fmax) { fmax = v; wmax = elems[i]; found = 1; }
     }
     if (!found) return ray_typed_null(has_float ? -RAY_F64 : -RAY_I64);
-    return has_float ? make_f64(fmax) : make_i64(imax);
+    return has_float ? make_f64(fmax) : make_i64(elem_as_i64(wmax));
 }
 
 /* Whether a lazy value is known to hold no null: a chain of ops that only
