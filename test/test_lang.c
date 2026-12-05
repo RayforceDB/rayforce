@@ -1760,6 +1760,58 @@ static test_result_t test_eval_literal_fallback_preserves_boxed_data(void) {
     PASS();
 }
 
+/* #2012: a name holding a symbol is refused as a call head, but an argument
+ * list of a request (literal fallback) whose head is such a name keeps the
+ * rule for requests: it resolves the symbol, and an unbound one leaves the
+ * list as data, so a journal written before replays the same. */
+static test_result_t test_eval_literal_fallback_name_holding_symbol(void) {
+    ray_t* setup = ray_eval_str("(do (set echo (fn [x] x)) (set side 'buy) (set kf 'echo))");
+    TEST_ASSERT_NOT_NULL(setup);
+    TEST_ASSERT_FALSE(RAY_IS_ERR(setup));
+    ray_release(setup);
+
+    /* (echo (side 100)): side holds 'buy, which names nothing → data */
+    ray_t* msg = ray_eval_str("(list 'echo (list 'side 100))");
+    TEST_ASSERT_NOT_NULL(msg);
+    TEST_ASSERT_FALSE(RAY_IS_ERR(msg));
+    ray_t** me = (ray_t**)ray_data(msg);
+    ((ray_t**)ray_data(me[1]))[0]->attrs &= (uint8_t)~ATTR_QUOTED;   /* a bare name */
+    me[1]->attrs |= RAY_EVAL_LITERAL_FALLBACK;
+    ray_t* r = ray_eval(msg);
+    TEST_ASSERT_NOT_NULL(r);
+    TEST_ASSERT_FALSE(RAY_IS_ERR(r));
+    TEST_ASSERT_EQ_I(r->type, RAY_LIST);
+    TEST_ASSERT_EQ_I(r->len, 2);
+    TEST_ASSERT_EQ_I(((ray_t**)ray_data(r))[0]->type, -RAY_SYM);
+    TEST_ASSERT_EQ_I(((ray_t**)ray_data(r))[1]->i64, 100);
+    ray_release(r);
+
+    /* the same list without the fallback is refused, naming the head */
+    me[1]->attrs &= (uint8_t)~RAY_EVAL_LITERAL_FALLBACK;
+    ray_t* e = ray_eval(me[1]);
+    TEST_ASSERT_NOT_NULL(e);
+    TEST_ASSERT_TRUE(RAY_IS_ERR(e));
+    TEST_ASSERT_STR_EQ(ray_err_code(e), "type");
+    ray_error_free(e);
+    ray_release(msg);
+
+    /* (echo (kf 7)): kf holds 'echo, a function → called, as before */
+    ray_t* m2 = ray_eval_str("(list 'echo (list 'kf 7))");
+    TEST_ASSERT_NOT_NULL(m2);
+    TEST_ASSERT_FALSE(RAY_IS_ERR(m2));
+    ray_t** m2e = (ray_t**)ray_data(m2);
+    ((ray_t**)ray_data(m2e[1]))[0]->attrs &= (uint8_t)~ATTR_QUOTED;
+    m2e[1]->attrs |= RAY_EVAL_LITERAL_FALLBACK;
+    ray_t* r2 = ray_eval(m2);
+    ray_release(m2);
+    TEST_ASSERT_NOT_NULL(r2);
+    TEST_ASSERT_FALSE(RAY_IS_ERR(r2));
+    TEST_ASSERT_EQ_I(r2->type, -RAY_I64);
+    TEST_ASSERT_EQ_I(r2->i64, 7);
+    ray_release(r2);
+    PASS();
+}
+
 /* ---- Test: eval if true ---- */
 static test_result_t test_eval_if_true(void) {
     ray_t* result = ray_eval_str("(if true 1 2)");
@@ -18009,6 +18061,7 @@ const test_entry_t lang_entries[] = {
     { "lang/eval/set", test_eval_set, lang_setup, lang_teardown },
     { "lang/eval/symbol_head_applies", test_eval_symbol_head_applies, lang_setup, lang_teardown },
     { "lang/eval/literal_fallback_preserves_boxed_data", test_eval_literal_fallback_preserves_boxed_data, lang_setup, lang_teardown },
+    { "lang/eval/literal_fallback_name_holding_symbol", test_eval_literal_fallback_name_holding_symbol, lang_setup, lang_teardown },
     { "lang/eval/if_true", test_eval_if_true, lang_setup, lang_teardown },
     { "lang/eval/if_false", test_eval_if_false, lang_setup, lang_teardown },
     { "lang/eval/let", test_eval_let, lang_setup, lang_teardown },

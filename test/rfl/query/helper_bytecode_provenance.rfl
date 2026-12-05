@@ -61,11 +61,12 @@
 (at (select {n: (count (concat (id s) "!")) by: x from: T asc: x}) 'n) -- [1 1 1]
 (at (select {v: (concat s (id L)) from: T}) 'v) -- ['a 'b 'c 'u 'v]
 ;; A source column shadows a global helper of the same name inside a helper
-;; body, on the planned path and in fallbacks alike.
+;; body, on the planned path and in fallbacks alike: the column holds a
+;; symbol, which is not callable (#2012).
 (set s (fn [v] v))
 (set hs (fn [v] 1 (s v)))
 (select {v: (hs x) from: T}) !- type
-(select {v: ((fn [v] (s v)) x) from: T}) !- name
+(select {v: ((fn [v] (s v)) x) from: T}) !- type
 (set TN (table [x q] (list [1 2 3] [4 5 6])))
 (at (select {v: (hs x) from: TN}) 'v) -- [1 2 3]
 ;; A lambda written inline in the query that reaches the runtime (several
