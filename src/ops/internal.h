@@ -2771,6 +2771,7 @@ ray_t* ray_table_gather_rows(ray_t* tbl, const int64_t* idx, int64_t n);
 /* ── temporal_exec.c ── */
 ray_t* exec_extract(ray_graph_t* g, ray_op_t* op);
 ray_t* exec_date_trunc(ray_graph_t* g, ray_op_t* op);
+ray_t* exec_tz_shift(ray_graph_t* g, ray_op_t* op);
 
 /* ── string_exec.c ── */
 ray_t* exec_like(ray_graph_t* g, ray_op_t* op);
