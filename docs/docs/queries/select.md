@@ -864,6 +864,29 @@ table and under such a `where:` alike, and `by:` gives no groups.
 (select {v: (quantile s 1.25) from: q})   ; error: domain
 ```
 
+Under `by:`, the count of `top` and `bot` and the atom side of `wsum`,
+`wavg`, `cov`, `scov` and `pearson_corr` answer the same whether written,
+held by a name (a global, a parameter, a `let`) or computed by builtins
+that read no column: `(top price n)`, `(top price (+ 1 1))` and
+`(top price 2)` give each group's two largest prices, and
+`(wsum (at [2] 0) size)` is `(wsum 2 size)`. Such an atom is evaluated once
+for the query, so an effect in it runs once. A name holding the count is
+checked as the written count is: a float is `type`, `0` is `range`. A
+computed count outside `1..1024` keeps its own route: one taken with
+`first` or `last`, `(top price (first [0]))`, gives empty groups for `0`, a
+null or a negative count and whole groups above 1024, as `top` does outside
+a query. A count taken over a column, `(top price (count price))`, is each
+group's. The atom side of the binary aggregates computed from a column,
+`(wsum (first size) size)`, is a `type` error, and an aggregate of a
+literal vector, `(top price (count [1 2]))`, is the `length` error it is
+without `by:`.
+
+```lisp
+(set n 2)
+(select {hi: (top price n) by: sym from: trades})          ; two per group
+(select {w: (wavg size (+ 1 1)) by: sym from: trades})     ; as (wavg size 2)
+```
+
 A keyless aggregate of two arguments, `cov`, `scov`, `wsum`, `wavg`,
 `pearson_corr`, `top`, `bot`, `quantile` or `percentile`, answers the
 builtin's value over the rows, whatever else the select asks for. `top`

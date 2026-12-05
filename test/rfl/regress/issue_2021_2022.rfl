@@ -1,0 +1,76 @@
+;; @requires: posix  (the parted fixture is cleared through a POSIX shell)
+;; #2021, #2022: under by:, top and bot took their count, and wsum, wavg,
+;; cov, scov and pearson_corr an atom on one side, only as a literal written
+;; there.  The same count held by a name or computed raised type for top and
+;; bot; the same atom computed raised type (on the left) or domain (on the
+;; right) for the others.  A name or a computation that reads no row is now
+;; the atom it gives, evaluated once for the query: each answers as the
+;; written atom does, with one key or several, under a where:, over a
+;; parted table.
+(.sys.exec "rm -rf /tmp/rfl_issue_2021 && mkdir -p /tmp/rfl_issue_2021") -- 0
+(set t (table [k j n] (list ['a 'b 'a 'b 'a 'c] [1 1 2 2 1 1] [1 2 3 4 5 6])))
+(.db.splayed.set "/tmp/rfl_issue_2021/par/2024.01.01/t/" (at t [0 1 2]) "/tmp/rfl_issue_2021/par/.sym")
+(.db.splayed.set "/tmp/rfl_issue_2021/par/2024.01.02/t/" (at t [3 4 5]) "/tmp/rfl_issue_2021/par/.sym")
+(set P (.db.parted.get "/tmp/rfl_issue_2021/par/" 't))
+(set x 2)
+(set y 2i)
+(set x0 0)
+
+;; top and bot: the count held by a name or computed
+(at (select {r: (top n 2) from: t by: k}) 'r) -- (list [5 3] [4 2] [6])
+(at (select {r: (top n x) from: t by: k}) 'r) -- (list [5 3] [4 2] [6])
+(at (select {r: (top n y) from: t by: k}) 'r) -- (list [5 3] [4 2] [6])
+(at (select {r: (top n (at [2] 0)) from: t by: k}) 'r) -- (list [5 3] [4 2] [6])
+(at (select {r: (bot n (+ 1 1)) from: t by: k}) 'r) -- (list [1 3] [2 4] [6])
+(at (select {r: (bot n x) from: t by: [k j]}) 'r) -- (at (select {r: (bot n 2) from: t by: [k j]}) 'r)
+(at (select {r: (top n x) from: t by: k where: (> n 1)}) 'r) -- (list [4 2] [5 3] [6])
+(at (select {r: (top n x) from: P by: k}) 'r) -- (list [5 3] [4 2] [6])
+(at (select {r: (bot n (at [2] 0)) from: P by: [k j] where: (> n 1)}) 'r) -- (at (select {r: (bot n 2) from: P by: [k j] where: (> n 1)}) 'r)
+((fn [z] (at (select {r: (top n z) from: t by: k}) 'r)) 2) -- (list [5 3] [4 2] [6])
+((fn [] (let z 2) (at (select {r: (bot n (+ z 0)) from: P by: k}) 'r))) -- (list [1 3] [2 4] [6])
+;; a count the written spelling refuses is refused computed as well
+(select {r: (top n 2.0) from: t by: k}) !- type
+(select {r: (top n (+ 1.0 1.0)) from: t by: k}) !- type
+(select {r: (top n x0) from: t by: k}) !- range
+;; a computed count outside 1..1024 is not folded: (- 1 1) keeps dev's error
+(select {r: (top n (- 1 1)) from: t by: k}) !- type
+;; a count taken over a column is each group's, as before
+(at (select {r: (top n (count n)) from: t by: k}) 'r) -- (list [5 3 1] [4 2] [6])
+;; a count headed by first or last outside 1..1024 keeps its own route and
+;; answer: empty groups for 0, a null or a negative, whole groups above 1024
+(at (select {r: (top n (first [0Nl])) from: t by: k}) 'r) -- (list (as 'I64 []) (as 'I64 []) (as 'I64 []))
+(at (select {r: (top n (first [0])) from: t by: k}) 'r) -- (list (as 'I64 []) (as 'I64 []) (as 'I64 []))
+(at (select {r: (bot n (last [0Nl])) from: t by: k}) 'r) -- (list (as 'I64 []) (as 'I64 []) (as 'I64 []))
+(at (select {r: (top n (first [-2])) from: t by: k}) 'r) -- (list (as 'I64 []) (as 'I64 []) (as 'I64 []))
+(at (select {r: (bot n (first [2000])) from: t by: k}) 'r) -- (list [1 3 5] [2 4] [6])
+(at (select {r: (top n (first [2000])) from: P by: [k j]}) 'r) -- (at (select {r: (top n (first [2000])) from: t by: [k j]}) 'r)
+;; a computed atom with an effect is evaluated once for the query: the
+;; effect runs exactly once, per output, as on dev
+(set cnt 0)
+(at (select {r: (top n (do (set cnt (+ cnt 1)) x)) from: t by: k}) 'r) -- (list [5 3] [4 2] [6])
+cnt -- 1
+(at (select {r: (bot n (do (set cnt (+ cnt 1)) x)) s: (wsum n (do (set cnt (+ cnt 1)) x)) from: t by: [k j]}) 's) -- (at (select {r: (bot n 2) s: (wsum n 2) from: t by: [k j]}) 's)
+cnt -- 3
+(select {r: (top n (do (set cnt (+ cnt 1)) [1 2])) from: t by: k}) !- type
+cnt -- 4
+
+;; wsum, wavg, cov, scov, pearson_corr: a computed atom on either side
+(at (select {r: (wsum 2 n) from: t by: k}) 'r) -- [18.0 12.0 12.0]
+(at (select {r: (wsum (at [2] 0) n) from: t by: k}) 'r) -- [18.0 12.0 12.0]
+(at (select {r: (wsum n (at [2] 0)) from: t by: k}) 'r) -- (at (select {r: (wsum n 2) from: t by: k}) 'r)
+(at (select {r: (wavg (+ 1 1) n) from: t by: k}) 'r) -- (at (select {r: (wavg 2 n) from: t by: k}) 'r)
+(at (select {r: (wavg n (+ 1 1)) from: t by: k}) 'r) -- (at (select {r: (wavg n 2) from: t by: k}) 'r)
+(at (select {r: (cov (at [2] 0) n) from: t by: k}) 'r) -- [0.0 0.0 0.0]
+(at (select {r: (scov n (at [2] 0)) from: t by: k}) 'r) -- (at (select {r: (scov n 2) from: t by: k}) 'r)
+(at (select {r: (pearson_corr (at [2] 0) n) from: t by: k}) 'r) -- (at (select {r: (pearson_corr 2 n) from: t by: k}) 'r)
+(at (select {r: (wsum (at [2] 0) n) from: t by: [k j] where: (> n 1)}) 'r) -- (at (select {r: (wsum 2 n) from: t by: [k j] where: (> n 1)}) 'r)
+(at (select {r: (wsum (at [2] 0) n) from: P by: k}) 'r) -- [18.0 12.0 12.0]
+(at (select {r: (wavg n (at [2] 0)) from: P by: [k j] where: (> n 1)}) 'r) -- (at (select {r: (wavg n 2) from: P by: [k j] where: (> n 1)}) 'r)
+(at (select {r: (top n x) s: (wsum (at [2] 0) n) from: t by: k}) 's) -- [18.0 12.0 12.0]
+
+;; without by: and outside a query, every spelling answers as before
+(at (select {r: (wsum (at [2] 0) n) from: t}) 'r) -- [42.0]
+(at (select {r: (top n x) from: t}) 'r) -- (list [6 5])
+(top [1 2 3] (at [2] 0)) -- [3 2]
+(wsum (at [2] 0) [1 2 3]) !- type
+(.sys.exec "rm -rf /tmp/rfl_issue_2021") -- 0
