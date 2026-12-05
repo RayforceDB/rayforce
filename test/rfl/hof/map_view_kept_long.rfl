@@ -1,0 +1,21 @@
+;; A view of a long string that a mapped function keeps holds the string's
+;; characters itself once the call returns: kept through set, a returned
+;; list and a global list, it reads as written after the rows, the table
+;; and the cells are gone and other strings have taken their memory.
+(set t (table [d n] (list (list "the quick brown fox jumps ax" "over the lazy dog, then some" "and then some more text, xa") [1 2 3])))
+(set G 0)
+(set L (list))
+(set f (fn [a x] (do (set G x) (set L (concat L (enlist x))) (list x a))))
+(set r (at (select {r: (map f 0 d) m: (enlist n) from: t}) 'r))
+(set q (at (select {r: (map-left (fn [x a] x) d 0) m: (enlist n) from: t}) 'r))
+(set t 0)
+(set junk (map (fn [i] (concat "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz" (format "%" i))) (til 256)))
+G -- "and then some more text, xa"
+L -- (list "the quick brown fox jumps ax" "over the lazy dog, then some" "and then some more text, xa")
+r -- (list (list "the quick brown fox jumps ax" 0) (list "over the lazy dog, then some" 0) (list "and then some more text, xa" 0))
+q -- (list "the quick brown fox jumps ax" "over the lazy dog, then some" "and then some more text, xa")
+(set junk 0)
+(set r 0)
+(set L 0)
+(set G 0)
+q -- (list "the quick brown fox jumps ax" "over the lazy dog, then some" "and then some more text, xa")

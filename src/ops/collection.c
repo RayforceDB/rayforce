@@ -1364,28 +1364,39 @@ static ray_t* map_whole(ray_t* fn, ray_t* coll, int64_t len) {
  * stays the column.  fold and scan refuse an atom as their collection
  * before any call.
  *
- * Views are kept per thread, one per depth of nested calls, and reused
- * while nothing else holds them, so a call allocates nothing once its
- * slot exists; a view the function kept (rc > 1) is left to its holder,
- * plain (its mark goes once the call returns), and the slot takes a new
- * one.  The per-row pass drops the free slots when it ends
- * (ray_iter_views_drop). */
+ * Views are kept per thread, one per depth of nested calls, and reused,
+ * so a call allocates nothing once its slot exists.  A view borrows its
+ * cell's value for the call, the characters of a long string included,
+ * which the cell's holder keeps alive across it; what it borrowed is
+ * overwritten by the next call or forgotten when the slot is dropped.  One
+ * the function kept (rc > 1) is left plain, and owns a long string's
+ * characters from then on, which the slot notes in its pointer's low bit
+ * (ITER_VIEW_OWNS); the slot's next call takes a new view while it is held
+ * and reuses it, its characters released, once it is not, both in one cold
+ * function (call_fn2_view_cold).  Every entry to
+ * the per-row pass drops the slots no call is using when it ends
+ * (ray_iter_views_drop), and a heap drops them all before it goes
+ * (ray_iter_views_clear). */
 #define ITER_CELL_MARKS (RAY_ATTR_STR_CELL | RAY_ATTR_STR_COLCELL | RAY_ATTR_SYM_COLCELL)
 #define ITER_VIEW_SLOTS 8
+#define ITER_VIEW_OWNS ((uintptr_t)1)
 static _Thread_local ray_t* g_iter_view[ITER_VIEW_SLOTS];
 static _Thread_local int g_iter_view_depth;
 static _Thread_local bool g_iter_view_any;
 
-static inline bool iter_str_sso(const ray_t* s) {
-    return (s->slen >= 1 && s->slen <= 7) || (s->slen == 0 && s->obj == NULL);
+static inline bool iter_view_long_str(const ray_t* v) {
+    /* not inline (slen 1..7) and not empty (slen 0 with no characters):
+     * slen outside 1..7 with the field nonzero */
+    return v->type == -RAY_STR && (uint8_t)(v->slen - 1) >= 7 && v->i64 != 0;
 }
 
-/* the view's value given up: a long string's characters */
-static inline void iter_view_clear(ray_t* v) {
-    if (v->type == -RAY_STR && !iter_str_sso(v)) ray_release(v->obj);
-    v->type = -RAY_SYM;
-    v->i64 = 0;
-    v->attrs = 0;
+/* A slot given up: what its view borrowed is forgotten first, unless the
+ * view is held, and then it owns what it holds. */
+static void iter_view_release(ray_t* slot) {
+    bool owns = (uintptr_t)slot & ITER_VIEW_OWNS;
+    ray_t* v = (ray_t*)((uintptr_t)slot & ~ITER_VIEW_OWNS);
+    if (v->rc == 1 && !owns) v->type = -RAY_SYM;
+    ray_release(v);
 }
 
 void ray_iter_views_drop(void) {
@@ -1394,7 +1405,7 @@ void ray_iter_views_drop(void) {
     for (int d = 0; d < ITER_VIEW_SLOTS; d++) {
         if (!g_iter_view[d]) continue;
         if (d < g_iter_view_depth) { any = true; continue; }   /* a call above is using it */
-        ray_release(g_iter_view[d]);
+        iter_view_release(g_iter_view[d]);
         g_iter_view[d] = NULL;
     }
     g_iter_view_any = any;
@@ -1404,53 +1415,142 @@ void ray_iter_views_drop(void) {
  * ray_heap_destroy). */
 void ray_iter_views_clear(void) {
     for (int d = 0; d < ITER_VIEW_SLOTS; d++) {
-        if (g_iter_view[d]) ray_release(g_iter_view[d]);
+        if (g_iter_view[d]) iter_view_release(g_iter_view[d]);
         g_iter_view[d] = NULL;
     }
     g_iter_view_depth = 0;
     g_iter_view_any = false;
 }
 
-static __attribute__((noinline)) ray_t* call_fn2_view(ray_t* fn, ray_t* left, ray_t* right,
-                                                      int elem_is_left) {
-    ray_t* elem = elem_is_left ? left : right;
-    int d = g_iter_view_depth;
-    ray_t* v = d < ITER_VIEW_SLOTS ? g_iter_view[d] : NULL;
-    if (v && v->rc != 1) {                    /* kept by an earlier call */
-        ray_release(v);
-        v = g_iter_view[d] = NULL;
+/* After the call: a view the function kept is plain, and owns a long
+ * string's characters, which the slot notes. */
+static inline __attribute__((always_inline)) void iter_view_kept_at(ray_t* v, ray_t** slot) {
+    v->attrs = 0;
+    if (iter_view_long_str(v)) {
+        ray_retain(v->obj);
+        *slot = (ray_t*)((uintptr_t)v | ITER_VIEW_OWNS);
     }
-    if (!v) {
-        v = ray_alloc(0);
-        if (!v || RAY_IS_ERR(v)) return v ? v : ray_error("oom", NULL);
-        v->type = -RAY_SYM;
-        v->i64 = 0;
-        v->attrs = 0;
-        if (d < ITER_VIEW_SLOTS) { g_iter_view[d] = v; g_iter_view_any = true; }
+}
+
+static __attribute__((noinline, cold)) void iter_view_kept(ray_t* v, int d) {
+    iter_view_kept_at(v, &g_iter_view[d]);
+}
+
+static inline __attribute__((always_inline)) void iter_view_after(ray_t* v, int d) {
+    if (__builtin_expect(v->rc != 1, 0)) iter_view_kept(v, d);
+}
+
+/* The call when the slot sp has no view ready: none yet, one the function
+ * kept at an earlier call, which its holder has now, characters included
+ * (a fresh view then), or one that owns a long string's characters from a
+ * call that kept it and is free again (it gives them up).  dp is the
+ * depth.  Both are the caller's addresses: the compiler treats a
+ * thread-local read in a position-independent build as a call, and would
+ * keep every argument in a saved register around it. */
+static inline __attribute__((always_inline)) ray_t* call_fn2_view_cold(ray_t* fn, ray_t* left, ray_t* right,
+                                                                        int elem_is_left, ray_t** sp, int* dp) {
+    ray_t* elem = elem_is_left ? left : right;
+    ray_t* slot = *sp;
+    ray_t* v = (ray_t*)((uintptr_t)slot & ~ITER_VIEW_OWNS);
+    if (v && v->rc == 1) {
+        ray_release(v->obj);
+        *sp = v;
     } else {
-        iter_view_clear(v);
+        if (v) ray_release(v);
+        else g_iter_view_any = true;          /* a slot in use keeps it set */
+        v = ray_alloc(0);                     /* a block or NULL */
+        if (!v) {
+            *sp = NULL;
+            return ray_error("oom", NULL);
+        }
+        *sp = v;
     }
     v->type = elem->type;
-    v->i64 = elem->i64;                       /* the symbol, the inline string or its characters */
-    if (elem->type == -RAY_STR) {
-        if (!iter_str_sso(elem)) ray_retain(v->obj);
-        v->attrs = elem->attrs & RAY_ATTR_STR_COLCELL;
-    }
-    g_iter_view_depth = d + 1;
+    v->attrs = elem->attrs & RAY_ATTR_STR_COLCELL;
+    v->i64 = elem->i64;
+    int d = *dp;
+    *dp = d + 1;
     ray_t* r = elem_is_left ? call_fn2(fn, v, right) : call_fn2(fn, left, v);
-    g_iter_view_depth = d;
-    v->attrs = 0;
-    if (d >= ITER_VIEW_SLOTS) ray_release(v);
+    *dp = d;
+    if (v->rc != 1) iter_view_kept_at(v, sp);
     return r;
 }
 
+static __attribute__((noinline, cold)) ray_t* call_fn2_view_cold_l(ray_t* fn, ray_t* left, ray_t* right,
+                                                                   ray_t** sp, int* dp) {
+    return call_fn2_view_cold(fn, left, right, 1, sp, dp);
+}
+
+static __attribute__((noinline, cold)) ray_t* call_fn2_view_cold_r(ray_t* fn, ray_t* left, ray_t* right,
+                                                                   ray_t** sp, int* dp) {
+    return call_fn2_view_cold(fn, left, right, 0, sp, dp);
+}
+
+/* The call nested past the slots: a view of its own, which owns a long
+ * string's characters if the function kept it. */
+static __attribute__((noinline, cold)) ray_t* call_fn2_view_deep(ray_t* fn, ray_t* left, ray_t* right,
+                                                                 int elem_is_left, int d) {
+    ray_t* elem = elem_is_left ? left : right;
+    ray_t* v = ray_alloc(0);                     /* a block or NULL */
+    if (!v) return ray_error("oom", NULL);
+    v->type = elem->type;
+    v->attrs = elem->attrs & RAY_ATTR_STR_COLCELL;
+    v->i64 = elem->i64;
+    g_iter_view_depth = d + 1;
+    ray_t* r = elem_is_left ? call_fn2(fn, v, right) : call_fn2(fn, left, v);
+    g_iter_view_depth = d;
+    if (v->rc != 1) {
+        v->attrs = 0;
+        if (iter_view_long_str(v)) ray_retain(v->obj);
+    } else {
+        v->type = -RAY_SYM;
+    }
+    ray_release(v);
+    return r;
+}
+
+/* The call with the slot's view v, free and owning nothing, dp the depth
+ * (the caller's address, as for call_fn2_view_cold): it
+ * takes the symbol, the inline string or the borrowed characters; a SYM
+ * cell's mark is not RAY_ATTR_STR_COLCELL, so a symbol's view is plain. */
+static inline __attribute__((always_inline)) ray_t* call_fn2_view_at(ray_t* fn, ray_t* left, ray_t* right,
+                                                                      int elem_is_left, ray_t* v, int* dp) {
+    ray_t* elem = elem_is_left ? left : right;
+    v->type = elem->type;
+    v->attrs = elem->attrs & RAY_ATTR_STR_COLCELL;
+    v->i64 = elem->i64;
+    int d = *dp;
+    *dp = d + 1;
+    ray_t* r = elem_is_left ? call_fn2(fn, v, right) : call_fn2(fn, left, v);
+    *dp = d;
+    iter_view_after(v, d);
+    return r;
+}
+
+static __attribute__((noinline)) ray_t* call_fn2_view_l(ray_t* fn, ray_t* left, ray_t* right, ray_t* v, int* dp) {
+    return call_fn2_view_at(fn, left, right, 1, v, dp);
+}
+
+static __attribute__((noinline)) ray_t* call_fn2_view_r(ray_t* fn, ray_t* left, ray_t* right, ray_t* v, int* dp) {
+    return call_fn2_view_at(fn, left, right, 0, v, dp);
+}
+
 /* fn(left, right), the iterated one of them a column's cell: given as a
- * view of it (call_fn2_view). */
+ * view of it, the slot's for its depth when that is ready
+ * (call_fn2_view_at), otherwise through call_fn2_view_cold or, nested past
+ * the slots, call_fn2_view_deep. */
 static inline ray_t* call_fn2_elem(ray_t* fn, ray_t* left, ray_t* right, int elem_is_left) {
     ray_t* e = elem_is_left ? left : right;
     if (__builtin_expect(!((e->type == -RAY_STR || e->type == -RAY_SYM) && (e->attrs & ITER_CELL_MARKS)), 1))
         return call_fn2(fn, left, right);
-    return call_fn2_view(fn, left, right, elem_is_left);
+    int* dp = &g_iter_view_depth;
+    int d = *dp;
+    if (__builtin_expect(d >= ITER_VIEW_SLOTS, 0)) return call_fn2_view_deep(fn, left, right, elem_is_left, d);
+    ray_t** sp = &g_iter_view[d];
+    ray_t* slot = *sp;
+    if (__builtin_expect(!slot || ((uintptr_t)slot & ITER_VIEW_OWNS) || slot->rc != 1, 0))
+        return elem_is_left ? call_fn2_view_cold_l(fn, left, right, sp, dp) : call_fn2_view_cold_r(fn, left, right, sp, dp);
+    return elem_is_left ? call_fn2_view_l(fn, left, right, slot, dp) : call_fn2_view_r(fn, left, right, slot, dp);
 }
 
 ray_t* ray_map_fn(ray_t** args, int64_t n) {
