@@ -215,6 +215,16 @@
 (at (select {from: Ppsi where: (< k 200)}) 'v) -- [1 2]
 (at (select {from: Ppsi where: (in k [100 300])}) 'v) -- [1 5]
 (at (select {from: Ppsi where: (> k 250)}) 'k) -- [300]
+;; a date beyond the TIMESTAMP range against the timestamp key lies past
+;; every key, with the literal on either side
+(at (select {from: Ptsc where: (!= part 2300.01.01)}) 'v) -- [1 2 3 4 5]
+(at (select {from: Ptsc where: (< part 2300.01.01)}) 'v) -- [1 2 3 4 5]
+(at (select {from: Ptsc where: (> 2300.01.01 part)}) 'v) -- [1 2 3 4 5]
+(at (select {from: Ptsc where: (>= part 2300.01.01)}) 'v) -- []
+(at (select {from: Ptsc where: (<= 2300.01.01 part)}) 'v) -- []
+(at (select {from: Ptsc where: (> part 1600.01.01)}) 'v) -- [1 2 3 4 5]
+(at (select {from: Ptsc where: (< 1600.01.01 part)}) 'v) -- [1 2 3 4 5]
+(at (select {from: Ptsc where: (<= part 1600.01.01)}) 'v) -- []
 
 ;; ────────────── cleanup ──────────────
 (.sys.exec "rm -rf /tmp/rfl_part_ts /tmp/rfl_part_ts_mixed /tmp/rfl_part_ts_bad /tmp/rfl_part_ts_ovf /tmp/rfl_part_ps /tmp/rfl_part_ps0 /tmp/rfl_part_psn /tmp/rfl_part_psx /tmp/rfl_part_psi /tmp/rfl_part_psin /tmp/rfl_part_psa")

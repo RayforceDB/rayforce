@@ -2330,6 +2330,250 @@ static test_result_t test_map_typed_domains_and_nulls(void) {
     PASS();
 }
 
+/* (map f v) with a one-parameter body built from element-wise builtins runs
+ * f once over the whole vector (collection.c, map_whole).  Its answer is the
+ * walk's for every operator and every element type, nulls, overflow, zero
+ * divisors, NaN and -0.0 included, over vectors of 10 elements (the
+ * shortest that take the chunked run), over one chunk of 65,536 elements and
+ * over several: each body below is compared with the same
+ * body behind a leading `x` statement, which keeps it out of the whole-vector
+ * route, by value, type and serialized bytes; an error is compared by code
+ * and message.  SYM, STR and GUID vectors, closures, longer bodies and
+ * bodies calling anything else take the walk. */
+static ray_t* mw_eval(const char* body, const char* vec, bool walk) {
+    char q[512];
+    snprintf(q, sizeof q, "(map (fn [x] %s%s) %s)", walk ? "x " : "", body, vec);
+    return ray_eval_str(q);
+}
+static bool mw_same(const char* body, const char* vec, char* why, size_t cap) {
+    ray_t* a = mw_eval(body, vec, false);
+    ray_t* b = mw_eval(body, vec, true);
+    bool ok;
+    if (!a || !b) ok = false;
+    else if (RAY_IS_ERR(a) || RAY_IS_ERR(b)) {
+        ok = RAY_IS_ERR(a) && RAY_IS_ERR(b) && strcmp(ray_err_code(a), ray_err_code(b)) == 0 &&
+             strcmp(ray_err_msg(a) ? ray_err_msg(a) : "", ray_err_msg(b) ? ray_err_msg(b) : "") == 0;
+        snprintf(why, cap, "errors %s / %s", RAY_IS_ERR(a) ? ray_err_code(a) : "-",
+                 RAY_IS_ERR(b) ? ray_err_code(b) : "-");
+    } else {
+        ray_env_set(ray_sym_intern("mwA", 3), a);
+        ray_env_set(ray_sym_intern("mwB", 3), b);
+        ray_t* v = ray_eval_str("(and (identical mwA mwB) (== (type mwA) (type mwB)) "
+                                "(identical (ser mwA) (ser mwB)))");
+        ok = v && !RAY_IS_ERR(v) && v->type == -RAY_BOOL && v->b8;
+        if (v && RAY_IS_ERR(v)) ray_error_free(v); else if (v) ray_release(v);
+        ray_t* fa = ray_fmt(a, 0);
+        ray_t* fb = ray_fmt(b, 0);
+        snprintf(why, cap, "%.*s / %.*s", fa ? (int)ray_str_len(fa) : 0, fa ? ray_str_ptr(fa) : "",
+                 fb ? (int)ray_str_len(fb) : 0, fb ? ray_str_ptr(fb) : "");
+        if (fa) ray_release(fa);
+        if (fb) ray_release(fb);
+    }
+    if (a) { if (RAY_IS_ERR(a)) ray_error_free(a); else ray_release(a); }
+    if (b) { if (RAY_IS_ERR(b)) ray_error_free(b); else ray_release(b); }
+    return ok;
+}
+static test_result_t test_map_whole_vector(void) {
+    ray_t* r = ray_eval_str(
+        "(do (set Vb [true false true false true true false false true false]) (set Vu8 (as 'U8 [1 0 255 7 2 3 128 127 9 10])) "
+        "(set Vi16 (as 'I16 [1 0 -1 32767 -32767 0Nl 2 -2 7 -7])) "
+        "(set Vi32 (as 'I32 [1 0 -1 2147483647 -2147483647 0Nl 2 -2 7 -7])) "
+        "(set Vi64 [1 0 -1 9223372036854775807 -9223372036854775807 0Nl 2 -2 7 -7]) "
+        "(set Vi64n [0Nl 1 0 -1 2 0Nl 3 -3 4 5]) "
+        "(set Vf32 (as 'F32 [1.5 0.0 -2.5 0Nf 1e30 -0.0 2.0 -1e30 0.5 3.0])) "
+        "(set Vf64 [1.5 0.0 -2.0 0Nf 1e300 -0.0 2.0 -1e300 0.5 3.0]) "
+        "(set Vf64n [0Nf 1.0 0.0 -1.0 0Nf 2.5 -2.5 3.0 4.0 5.0]) "
+        "(set Vdate (as 'DATE [1 0 -1 0Nl 10000 -10000 2 3 4 5])) (set Vtime (as 'TIME [1 0 -1 0Nl 86399999 -86399999 2 3 4 5])) "
+        "(set Vts (as 'TIMESTAMP [1 0 -1 0Nl 4611686018427387904 -4611686018427387904 2 3 4 5])) "
+        "(set Vtsp (as 'TIMESPAN [1 0 -1 0Nl 86400000000000 -86400000000000 2 3 4 5])) "
+        "(set Vsym ['a 'b 'a 'c 'a 'b 'd 'a 'e 'f]) (set Vstr [\"a\" \"\" \"bc\" \"d\" \"e\" \"f\" \"g\" \"h\" \"i\" \"j\"]) (set Vguid (guid 10)) 0)");
+    TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r));
+    ray_release(r);
+    static const char* vecs[] = {
+        "Vb", "Vu8", "Vi16", "Vi32", "Vi64", "Vi64n", "Vf32", "Vf64", "Vf64n",
+        "Vdate", "Vtime", "Vts", "Vtsp", "Vsym", "Vstr", "Vguid",
+    };
+    static const char* bodies[] = {
+        "x", "(neg x)", "(abs x)", "(round x)", "(floor x)", "(ceil x)", "(sqrt x)",
+        "(log x)", "(exp x)", "(+ x 1)", "(+ 1 x)", "(- x 1)", "(- 1 x)", "(* x 2)",
+        "(* x 3037000500)", "(* x 1e300)", "(/ x 2)", "(/ 7 x)", "(% x 3)", "(% 7 x)",
+        "(% x -3)", "(div x 2)", "(div 7 x)", "(div x -2)", "(pow x 2)", "(pow 2 x)",
+        "(fill 5 x)", "(fill x 5)", "(> x 0)", "(< x 0)", "(>= x 1)", "(<= x 1)", "(== x 0)",
+        "(!= x 0)", "(== x 0Nl)", "(< x 0Nf)", "(+ x 0Nl)", "(+ x 0Nf)", "(+ x 2.5)",
+        "(- 2.5 x)", "(+ x true)", "(+ x 1i)", "(+ x 1h)", "(* x 0.0)", "(+ x x)",
+        "(- x x)", "(* (+ x 1) (- x 1))", "(neg (abs x))", "(> (+ x 1) x)", "(+ x 'a)",
+        "(+ x \"a\")", "(== x 'a)", "(+ x 2000.01.01)", "(+ x 00:00:01.000)",
+        "(- x 2000.01.01)", "(== x x)",
+    };
+    char why[512];
+    for (size_t v = 0; v < sizeof vecs / sizeof *vecs; v++)
+        for (size_t b = 0; b < sizeof bodies / sizeof *bodies; b++)
+            TEST_ASSERT_FMT(mw_same(bodies[b], vecs[v], why, sizeof why),
+                            "(map (fn [x] %s) %s): whole %s", bodies[b], vecs[v], why);
+
+    /* over more than one chunk (65,536 elements), a null in a later chunk,
+     * nulls the body removes, a slice whose window holds no null */
+    r = ray_eval_str("(do (set Vbig (+ (til 140000) 9223372036854675806)) "
+                     "(set Vbig2 (+ (til 140000) 0.5)) 0)");
+    TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r));
+    ray_release(r);
+    static const char* big_bodies[] = {
+        "x", "(+ x 1)", "(fill 0 x)", "(> x 5)", "(neg x)", "(* x 2.5)", "(== x 0Nl)", "(- x x)",
+    };
+    static const char* big_vecs[] = {
+        "Vbig", "Vbig2", "(take Vbig 10)", "(take Vbig 70000)", "(drop Vbig 65000)",
+    };
+    for (size_t b = 0; b < sizeof big_bodies / sizeof *big_bodies; b++)
+        for (size_t k = 0; k < sizeof big_vecs / sizeof *big_vecs; k++)
+            TEST_ASSERT_FMT(mw_same(big_bodies[b], big_vecs[k], why, sizeof why),
+                            "(map (fn [x] %s) %s): whole %.80s", big_bodies[b], big_vecs[k], why);
+
+    /* Bodies whose vector op answers otherwise than its calls, all through
+     * fill: the chunk goes to the walk.  The first cell's check turns away
+     * (fill x 1i) over temporal vectors (I64 cells, each call an I32) and a
+     * long string filled over nulls (cells in the answer's own pool); the
+     * later chunks' type check turns away (fill 'a x) and (fill "s" x) over
+     * a chunk with no null (answered unchanged) next to an all-null one
+     * (answered as symbols or strings). */
+    r = ray_eval_str("(do (set Vlate (concat (til 65536) (take 0Nl 74464))) "
+                     "(set Vearly (concat (take 0Nl 65536) (til 74464))) "
+                     "(set Vnulls (take 0Nl 140000)) (set Vdlate (as 'DATE Vlate)) 0)");
+    TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r));
+    ray_release(r);
+    static const struct { const char* body; const char* vec; } turned[] = {
+        { "(fill x 1i)", "Vdate" }, { "(fill x 1i)", "Vtime" }, { "(fill x 1i)", "Vts" },
+        { "(fill x 1i)", "Vtsp" }, { "(fill x 1i)", "Vdlate" },
+        { "(fill \"a string longer than sixteen chars\" x)", "Vnulls" },
+        { "(fill 'a x)", "Vlate" }, { "(fill 'a x)", "Vearly" }, { "(fill \"s\" x)", "Vlate" },
+    };
+    for (size_t k = 0; k < sizeof turned / sizeof *turned; k++)
+        TEST_ASSERT_FMT(mw_same(turned[k].body, turned[k].vec, why, sizeof why),
+                        "(map (fn [x] %s) %s): whole %.80s", turned[k].body, turned[k].vec, why);
+
+    /* while a query runs, too: a global body over a column runs once per
+     * chunk and answers as the walk.  Over a table whose columns are named
+     * like the body's builtins, a helper's body sees those columns (here
+     * an error), and the run sees what the walk sees. */
+    r = ray_eval_str("(do (set Tmw (table [g x k] (list (% (til 140000) 3) (til 140000) (til 140000)))) "
+                     "(set Tsh (table [neg log abs k] (list (til 12) (til 12) (til 12) (til 12)))) "
+                     "(set negmw (fn [x] (neg x))) (set negmw_w (fn [x] x (neg x))) "
+                     "(set polymw (fn [x] (+ (abs (- x 5)) (log (+ x 1))))) "
+                     "(set polymw_w (fn [x] x (+ (abs (- x 5)) (log (+ x 1))))) "
+                     "(set negsh (fn [x] (neg x))) (set negsh_w (fn [x] x (neg x))) "
+                     "(set polysh (fn [x] (+ (abs (- x 5)) (log (+ x 1))))) "
+                     "(set polysh_w (fn [x] x (+ (abs (- x 5)) (log (+ x 1))))) 0)");
+    TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r));
+    ray_release(r);
+    static const char* inq[][2] = {
+        { "(at (update {c: (map negmw k) from: Tmw}) 'c)", "(at (update {c: (map negmw_w k) from: Tmw}) 'c)" },
+        { "(at (update {c: (map polymw x) from: Tmw}) 'c)", "(at (update {c: (map polymw_w x) from: Tmw}) 'c)" },
+        { "(at (select {c: (sum (map negmw k)) from: Tmw by: g}) 'c)",
+          "(at (select {c: (sum (map negmw_w k)) from: Tmw by: g}) 'c)" },
+        { "(count (select {from: Tmw where: (> (map negmw k) -70000)}))",
+          "(count (select {from: Tmw where: (> (map negmw_w k) -70000)}))" },
+        { "(at (update {c: (map negsh k) from: Tsh}) 'c)", "(at (update {c: (map negsh_w k) from: Tsh}) 'c)" },
+        { "(at (update {c: (map polysh k) from: Tsh}) 'c)", "(at (update {c: (map polysh_w k) from: Tsh}) 'c)" },
+    };
+    for (size_t k = 0; k < sizeof inq / sizeof *inq; k++) {
+        ray_t* a = ray_eval_str(inq[k][0]);
+        ray_t* b = ray_eval_str(inq[k][1]);
+        TEST_ASSERT_FMT(a && b, "%s", inq[k][0]);
+        bool same;
+        if (RAY_IS_ERR(a) || RAY_IS_ERR(b)) {
+            same = RAY_IS_ERR(a) && RAY_IS_ERR(b) && strcmp(ray_err_code(a), ray_err_code(b)) == 0 &&
+                   strcmp(ray_err_msg(a) ? ray_err_msg(a) : "", ray_err_msg(b) ? ray_err_msg(b) : "") == 0;
+            if (RAY_IS_ERR(a)) ray_error_free(a); else ray_release(a);
+            if (RAY_IS_ERR(b)) ray_error_free(b); else ray_release(b);
+        } else {
+            ray_env_set(ray_sym_intern("mwA", 3), a);
+            ray_env_set(ray_sym_intern("mwB", 3), b);
+            ray_t* v = ray_eval_str("(and (identical mwA mwB) (identical (ser mwA) (ser mwB)))");
+            same = v && !RAY_IS_ERR(v) && v->type == -RAY_BOOL && v->b8;
+            if (v && RAY_IS_ERR(v)) ray_error_free(v); else if (v) ray_release(v);
+            ray_release(a); ray_release(b);
+        }
+        TEST_ASSERT_FMT(same, "%s", inq[k][0]);
+    }
+    ray_mem_stats_t qst;
+    ray_mem_stats(&qst);
+    size_t q0 = qst.alloc_count;
+    r = ray_eval_str("(at (update {c: (map negmw k) from: Tmw}) 'c)");
+    TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r) && r->len == 140000);
+    ray_release(r);
+    ray_mem_stats(&qst);
+    TEST_ASSERT_FMT(qst.alloc_count - q0 < 10000, "%zu allocations for 140,000 rows in a query",
+                    (size_t)(qst.alloc_count - q0));
+    r = ray_eval_str("(do (set Tmw 0) (set Tsh 0) 0)");
+    ray_release(r);
+
+    /* the body runs per chunk, not per element: no element is boxed */
+    ray_mem_stats_t st;
+    ray_mem_stats(&st);
+    size_t a0 = st.alloc_count;
+    r = ray_eval_str("(map (fn [x] (+ x 1)) Vbig)");
+    TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r) && r->len == 140000);
+    ray_release(r);
+    ray_mem_stats(&st);
+    TEST_ASSERT_FMT(st.alloc_count - a0 < 1000, "%zu allocations for 140,000 elements",
+                    (size_t)(st.alloc_count - a0));
+    /* the body's temporaries are a chunk's, not the vector's: five
+     * intermediate results over 2M elements stay under 1.5x the answer */
+    r = ray_eval_str("(do (set Vmem (til 2000000)) 0)");
+    ray_release(r);
+    TEST_ASSERT_TRUE(ray_mem_trace_begin());
+    r = ray_eval_str("(map (fn [x] (+ (* (+ x 1) 2) (- (* x x) (* 3 x)))) Vmem)");
+    ray_mem_trace_t tr;
+    ray_mem_trace_end(&tr);
+    TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r) && r->len == 2000000);
+    TEST_ASSERT_EQ_I(((int64_t*)ray_data(r))[1999999], 1999999LL * 1999999 - 1999999 + 2);
+    ray_release(r);
+    TEST_ASSERT_FMT(tr.peak_live_bytes < 24000000ULL, "peak %llu bytes",
+                    (unsigned long long)tr.peak_live_bytes);
+    r = ray_eval_str("(do (set Vmem 0) 0)");
+    ray_release(r);
+
+    /* the identity body answers a vector of its own, as the walk does */
+    ray_t* src = ray_env_get(ray_sym_intern("Vi64", 4));
+    r = ray_eval_str("(map (fn [x] x) Vi64)");
+    TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r));
+    TEST_ASSERT_TRUE(r != src);
+    ray_release(r);
+    /* a SYM column keeps the walk: its cells come back in the runtime domain */
+    r = ray_eval_str("(map (fn [x] x) Vsym)");
+    TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r) && r->type == RAY_SYM);
+    TEST_ASSERT_TRUE(r != ray_env_get(ray_sym_intern("Vsym", 4)));
+    ray_release(r);
+
+    /* closures, two parameters, a body calling a lambda, a global or `if`: the walk */
+    static const struct { const char* q; const char* want; } walk[] = {
+        { "((fn [k] (map (fn [x] (+ x k)) [1 2 3])) 10)", "[11 12 13]" },
+        { "(map (fn [x] (+ x Kmw)) [1 2 3])", "[101 102 103]" },
+        { "(map (fn [x] (incmw x)) [1 2 3])", "[2 3 4]" },
+        { "(map (fn [x] (if (> x 1) x 0)) [1 2 3])", "[0 2 3]" },
+        { "(map (fn [x] (+ x [10 20])) [1 2])", "(list [11 21] [12 22])" },
+        { "(map (fn [x] (count x)) [1 2])", "[1 1]" },
+        { "(map (fn [x] 7) [1 2])", "[7 7]" },
+        { "(map (fn [x] (+ x 1)) (til 0))", "(list)" },
+        { "(map (fn [x] (+ x 1)) (list 1 2.5))", "(list 2 3.5)" },
+        { "(map (fn [x] (+ x 1)) (take (til 10) -3))", "[8 9 10]" },
+    };
+    r = ray_eval_str("(do (set Kmw 100) (set incmw (fn [y] (+ y 1))) 0)");
+    TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r));
+    ray_release(r);
+    for (size_t k = 0; k < sizeof walk / sizeof *walk; k++) {
+        r = ray_eval_str(walk[k].q);
+        ray_t* w = ray_eval_str(walk[k].want);
+        TEST_ASSERT_TRUE(r && w && !RAY_IS_ERR(r) && !RAY_IS_ERR(w));
+        ray_t* fr = ray_fmt(r, 0);
+        ray_t* fw = ray_fmt(w, 0);
+        bool same = ray_str_len(fr) == ray_str_len(fw) &&
+                    memcmp(ray_str_ptr(fr), ray_str_ptr(fw), ray_str_len(fr)) == 0;
+        TEST_ASSERT_FMT(same, "%s: %.*s", walk[k].q, (int)ray_str_len(fr), ray_str_ptr(fr));
+        ray_release(fr); ray_release(fw); ray_release(r); ray_release(w);
+    }
+    PASS();
+}
+
 /* ---- Test: fold (reduce) ---- */
 static test_result_t test_eval_fold(void) {
     ray_t* result = ray_eval_str("(fold + [1 2 3 4 5])");
@@ -17786,6 +18030,7 @@ const test_entry_t lang_entries[] = {
     { "lang/eval/first_last", test_eval_first_last, lang_setup, lang_teardown },
     { "lang/eval/map_typed_domains_nulls", test_map_typed_domains_and_nulls, lang_setup, lang_teardown },
     { "lang/eval/map", test_eval_map, lang_setup, lang_teardown },
+    { "lang/eval/map_whole_vector", test_map_whole_vector, lang_setup, lang_teardown },
     { "lang/eval/pmap", test_eval_pmap, lang_setup, lang_teardown },
     { "lang/eval/pmap_parallel", test_pmap_parallel, lang_setup, lang_teardown },
     { "lang/eval/pmap_proof_identity", test_pmap_proof_identity, lang_setup, lang_teardown },

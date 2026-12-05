@@ -1176,6 +1176,180 @@ static ray_t* map_walk(ray_t* fn, ray_t* val, ray_t* coll, int64_t i, int64_t en
     return NULL;
 }
 
+/* ── whole-vector map ─────────────────────────────────────────────────────
+ * (map f v) where f is a one-parameter lambda whose one body expression is
+ * built from its parameter, atom literals and calls of the element-wise
+ * builtins (RAY_FN_ATOMIC: + - * / % div comparisons neg abs ... fill):
+ * applied to a run of v's elements, f gives each element's answer, so it
+ * runs once per chunk of RAY_CANCEL_ROWS elements instead of once per
+ * element.  These builtins have no effect.  Their answer's type follows from
+ * their arguments' types, except fill's over a vector: it depends on
+ * whether the vector holds a null, and can differ from its calls' types.  A
+ * chunk bounds the body's temporaries as the walk's elements do, and map
+ * polls for a cancel before each chunk, at the elements the walk polls at.
+ *
+ * The first chunk's answer is kept only when it is a vector as long as the
+ * chunk whose first cell is the cell the walk makes of f's call on v's
+ * first element: the same type, the same bits; each later chunk's when it
+ * is a vector of that type as long as its chunk.  Otherwise, an error
+ * included, the chunk is dropped and the walk goes on from its first
+ * element, so a type, a value or an error that differs from the walk's is
+ * the walk's.  A dropped run is not observable: nothing it did is left
+ * behind.  The cells are copied into a vector of their own, as the walk
+ * builds one: never the input itself, its attributes or its link.
+ *
+ * Only numeric, temporal and boolean vectors: a SYM, STR or GUID answer
+ * carries a domain, a pool or an identity the walk's cells do not.  The
+ * body's names must be the globals they are checked as: not bound by a
+ * `let` in a frame on the scope stack, not in a closure (a captured local
+ * may shadow a builtin's name) and not in a lambda made by a query (query
+ * text, where a name may be a column).  While a query runs, the run calls
+ * f as the walk calls it, so a name in the body stands for the same value
+ * in both, and the checks above take any disagreement to the walk.  Not
+ * under the call profiler, which counts the calls.  Below MAP_WHOLE_MIN
+ * elements the walk is cheaper: a run costs about as much as 8 to 9 element
+ * calls (the first element's call and each vector op's fixed cost). */
+#define MAP_WHOLE_MIN 10
+
+static bool map_whole_expr(ray_t* e, int64_t param, int depth) {
+    if (!e || depth > 32) return false;
+    if (e->type == -RAY_SYM) {
+        if (e->attrs & ATTR_QUOTED) return true;   /* a symbol literal */
+        return e->i64 == param;
+    }
+    if (e->type < 0) return true;                  /* an atom literal */
+    if (e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len < 2) return false;
+    ray_t** es = (ray_t**)ray_data(e);
+    ray_t* h = es[0];
+    if (!h || h->type != -RAY_SYM || (h->attrs & ATTR_QUOTED) || h->i64 == param) return false;
+    ray_t* g = ray_env_get_global(h->i64);
+    if (!g || !(g->attrs & RAY_FN_ATOMIC) || (g->attrs & (RAY_FN_SPECIAL_FORM | RAY_FN_RESTRICTED)))
+        return false;
+    /* The body's call finds the name through the scope stack: a `let` in
+     * a frame there (the top level's included) shadows the builtin. */
+    if (ray_env_get(h->i64) != g || ray_env_get_compiled(h->i64) != g) return false;
+    if (!((g->type == RAY_UNARY && e->len == 2) || (g->type == RAY_BINARY && e->len == 3))) return false;
+    for (int64_t i = 1; i < e->len; i++)
+        if (!map_whole_expr(es[i], param, depth + 1)) return false;
+    return true;
+}
+
+/* The cells of a plain vector or of a slice of one. */
+static const uint8_t* map_whole_cells(ray_t* v) {
+    if (v->attrs & RAY_ATTR_SLICE)
+        return (const uint8_t*)ray_data(v->slice_parent) + v->slice_offset * ray_elem_size(v->type);
+    return (const uint8_t*)ray_data(v);
+}
+
+/* The answer's first cell is the cell the walk would store for r0. */
+static bool map_whole_cell0(ray_t* w, ray_t* r0) {
+    if (!map_vector_atom(r0) || w->type != -r0->type) return false;
+    ray_t* one = ray_vec_new(w->type, 1);
+    if (!one || RAY_IS_ERR(one)) { if (one) ray_error_free(one); return false; }
+    one->len = 1;
+    bool same = store_typed_elem(one, 0, r0) == 0 &&
+                ray_vec_is_null(one, 0) == ray_vec_is_null(w, 0) &&
+                memcmp(ray_data(one), map_whole_cells(w), ray_elem_size(w->type)) == 0;
+    ray_release(one);
+    return same;
+}
+
+/* f applied to elements [lo, hi) of coll: a vector of hi - lo cells of
+ * type `type` (any type when r0 is given: then its first cell must be
+ * r0's), else NULL with nothing left behind. */
+static ray_t* map_whole_chunk(ray_t* fn, ray_t* coll, int64_t lo, int64_t hi,
+                              int8_t type, ray_t* r0) {
+    ray_t* part;
+    if (lo == 0 && hi == coll->len) { ray_retain(coll); part = coll; }
+    else part = ray_vec_slice(coll, lo, hi - lo);
+    if (!part || RAY_IS_ERR(part)) { if (part) ray_error_free(part); return NULL; }
+    ray_t* w = call_fn1(fn, part);
+    ray_release(part);
+    if (w && ray_is_lazy(w)) w = ray_lazy_materialize(w);
+    /* Both checks turn chunks away today, through fill.  The first cell's:
+     * (fill x 1i) over a DATE, TIME, TIMESTAMP or TIMESPAN vector answers
+     * I64 cells where each call answers an I32, and (fill "...long..." x)
+     * over nulls answers strings held in the answer's own pool, which a
+     * copy of the cells would lose.  The later chunks' type: (fill 'a x)
+     * answers a chunk with no null unchanged and an all-null one as
+     * symbols. */
+    bool ok = w && !RAY_IS_ERR(w) && w->type > 0 && w->len == hi - lo &&
+              (r0 ? map_whole_cell0(w, r0) : w->type == type);
+    if (ok) return w;
+    if (w && RAY_IS_ERR(w)) { ray_error_free(w); ray_clear_error_trace(); }
+    else if (w) ray_release(w);
+    return NULL;
+}
+
+/* NULL: not run whole, the walk answers.  Otherwise map's answer: the
+ * cells of every chunk, or the walk's from the first chunk dropped on;
+ * or the error either met, a cancel included. */
+static ray_t* map_whole(ray_t* fn, ray_t* coll, int64_t len) {
+    if (fn->type != RAY_LAMBDA || len < MAP_WHOLE_MIN) return NULL;
+    switch (coll->type) {
+    case RAY_BOOL: case RAY_U8: case RAY_I16: case RAY_I32: case RAY_I64:
+    case RAY_F32: case RAY_F64:
+    case RAY_DATE: case RAY_TIME: case RAY_TIMESTAMP: case RAY_TIMESPAN: break;
+    default: return NULL;
+    }
+    if (LAMBDA_CLOSURE(fn) || LAMBDA_CAPQ(fn)) return NULL;
+    if (ray_callprof_on()) return NULL;
+    ray_t* params = LAMBDA_PARAMS(fn);
+    ray_t* body = LAMBDA_BODY(fn);
+    if (!params || params->type != RAY_SYM || params->len != 1) return NULL;
+    if (!body || body->type != RAY_LIST || body->len != 1) return NULL;
+    int64_t param = ray_read_sym(ray_data(params), 0, RAY_SYM, params->attrs);
+    if (!map_whole_expr(((ray_t**)ray_data(body))[0], param, 0)) return NULL;
+
+    if (WALK_CANCELLED(0)) return WALK_CANCEL_ERR();   /* the walk's first poll */
+    int owned = 0;
+    ray_t* e0 = iter_elem(coll, 0, &owned);
+    if (RAY_IS_ERR(e0)) { ray_error_free(e0); return NULL; }
+    ray_t* r0 = call_fn1(fn, e0);
+    if (owned) ray_release(e0);
+    if (r0 && ray_is_lazy(r0)) r0 = ray_lazy_materialize(r0);
+    if (!r0 || RAY_IS_ERR(r0)) {
+        if (r0) ray_error_free(r0);
+        ray_clear_error_trace();
+        return NULL;
+    }
+    int64_t hi = len < RAY_CANCEL_ROWS ? len : RAY_CANCEL_ROWS;
+    ray_t* w = map_whole_chunk(fn, coll, 0, hi, 0, r0);
+    ray_release(r0);
+    if (!w) return NULL;
+    /* one chunk answered in a plain vector of its own: that is the answer
+     * (not the input, nor a vector carrying a link, an index or a slice) */
+    if (hi == len && w != coll && !(w->attrs & ~RAY_ATTR_HAS_NULLS)) return w;
+
+    int8_t type = w->type;
+    size_t esz = ray_elem_size(type);
+    ray_t* out = ray_vec_new(type, len);
+    if (!out || RAY_IS_ERR(out)) { ray_release(w); return out ? out : ray_error("oom", NULL); }
+    bool nulls = false;
+    for (int64_t lo = 0;;) {
+        memcpy((uint8_t*)ray_data(out) + lo * esz, map_whole_cells(w), (size_t)(hi - lo) * esz);
+        nulls |= (w->attrs & RAY_ATTR_HAS_NULLS) != 0;
+        ray_release(w);
+        out->len = hi;
+        lo = hi;
+        if (lo == len) break;
+        if (WALK_CANCELLED(lo)) { ray_release(out); return WALK_CANCEL_ERR(); }
+        hi = len - lo < RAY_CANCEL_ROWS ? len : lo + RAY_CANCEL_ROWS;
+        w = map_whole_chunk(fn, coll, lo, hi, type, NULL);
+        if (!w) {
+            /* the walk takes over at this chunk, after the cells made */
+            if (nulls) out->attrs |= RAY_ATTR_HAS_NULLS;
+            ray_dup_copy_t dup;
+            ray_dup_copy_begin(&dup);
+            ray_t* err = map_walk(fn, NULL, coll, lo, len, len, &out, &dup);
+            ray_dup_copy_end(&dup);
+            return err ? err : out;
+        }
+    }
+    if (nulls) out->attrs |= RAY_ATTR_HAS_NULLS;
+    return out;
+}
+
 ray_t* ray_map_fn(ray_t** args, int64_t n) {
     if (n < 2 || n > 3) return ray_error("domain", "map: requires 2 or 3 args (fn and vec, or fn, val and vec), got %lld", (long long)n);
     for (int64_t i = 0; i < n; i++)
@@ -1201,6 +1375,10 @@ ray_t* ray_map_fn(ray_t** args, int64_t n) {
 
     int64_t len = ray_len(coll);
     if (len == 0) return ray_list_new(0);  /* no callback result to infer */
+    if (n == 2) {
+        ray_t* w = map_whole(fn, coll, len);
+        if (w) return w;
+    }
     ray_t* result = NULL;
     ray_dup_copy_t dup;
     ray_dup_copy_begin(&dup);

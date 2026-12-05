@@ -1059,6 +1059,14 @@ same type form a typed vector; anything else forms a list.
 (map (fn [x] (* x x)) [1 2 3])  ; [1 4 9]
 ```
 
+When `f` is a one-parameter function whose body is one expression built from
+its parameter, atom literals and the element-wise operators (`+ - * / % div`,
+the comparisons, `neg abs round floor ceil sqrt log exp pow fill`), and `x` is
+a numeric, temporal or boolean vector of at least 10 elements, `f` runs once
+per chunk of 65,536 elements instead of once per element. The result is the
+one the per-element calls give, nulls and errors included, and a cancel is
+checked before each chunk, at the elements the per-element calls check it.
+
 ### `(map f val x)`
 
 The three-argument form holds one operand fixed: it calls `f(val, elem)` for
