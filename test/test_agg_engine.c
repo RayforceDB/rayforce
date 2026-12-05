@@ -2889,6 +2889,26 @@ static bool ae_kernel_advises(void) {
 }
 #endif
 
+#if defined(RAY_OS_LINUX) && defined(DEBUG)
+/* The anonymous bytes committed outside the heaps' pools: the direct and
+ * sys blocks.  A heap keeps the pools it has mapped, empty or not, for its
+ * next statement (heap_park_empty_pools; the relief and a large block's
+ * make_room unmap them near the watermark), and whether a worker's heap maps
+ * one more for a run depends on how the morsels fell: the pools are not what
+ * a released block leaves behind.  Read between statements, the workers
+ * parked. */
+static int64_t ae_committed_outside_pools(void) {
+    int64_t pools = 0;
+    for (int i = 0; i < RAY_HEAP_REGISTRY_SIZE; i++) {
+        const ray_heap_t* h = ray_heap_registry[i];
+        if (!h) continue;
+        for (uint32_t p = 0; p < h->pool_count; p++)
+            if (!h->pools[p].backed) pools += (int64_t)BSIZEOF(h->pools[p].pool_order);
+    }
+    return ray_heap_anon_committed() - pools;
+}
+#endif
+
 /* A radix grouping whose input-sized blocks (the payload, the order map)
  * are over the direct cache's budget has its workers drop their pages ahead
  * of the free (agg_free_input_sized) when the blocks are in small pages:
@@ -2937,12 +2957,12 @@ static test_result_t test_group_radix_transient_release(void) {
     w &= ae_buddy_write(path, 0);
     /* once more, its result dropped: it leaves nothing committed */
     ray_heap_direct_cache_drain();
-    int64_t committed_rb = ray_heap_anon_committed();
+    int64_t committed_rb = ae_committed_outside_pools();
     ae_eval_ok("(set rc (select {from: T by: k e: (max v)}))");
     int64_t t3 = ray_heap_direct_transient_count();
     ae_eval_ok("(set rc 0)");
     ray_heap_direct_cache_drain();
-    int64_t committed_end = ray_heap_anon_committed();
+    int64_t committed_end = ae_committed_outside_pools();
     ray_vm_test_buddyinfo_path_set(NULL);
     ray_heap_test_direct_huge_min_budget(0);
     ray_heap_test_direct_thp(-1);
@@ -2964,9 +2984,11 @@ static test_result_t test_group_radix_transient_release(void) {
     TEST_ASSERT(t2 - t1s >= 1 && t3 - t2h >= 1, "an input-sized block was released ahead of its free");
     TEST_ASSERT(ok, "each row is its own group, in order");
     /* The released blocks were unmapped.  Each is over the 128 MB cache
-     * budget; a heap pool (32 MB) the grouping added may stay. */
+     * budget.  The pools a heap mapped for the run are left out: with four
+     * workers, four of them made 128 MB (#2035). */
     TEST_ASSERT_FMT(committed_end - committed_rb < (INT64_C(128) << 20),
-                    "committed grew by %lld", (long long)(committed_end - committed_rb));
+                    "committed outside the pools grew by %lld",
+                    (long long)(committed_end - committed_rb));
     PASS();
 #endif
 }
