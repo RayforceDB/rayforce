@@ -1,0 +1,69 @@
+;; str-find with an atom first and a column second (#2031), for the pairs
+;; #2023 left: a string atom with a symbol column, a string atom with a
+;; string column and a symbol atom with a string column.  The column is the
+;; pattern, which must be one atom, so it is a type error on every spelling
+;; of the atom, as outside a query.  A computed atom, or a written one
+;; beside an output the evaluator answers, sent the call to the per-row
+;; pass, which met one cell a row and answered row by row.  Column-first
+;; forms and two columns answer as before.
+(set t (table [s c n] (list ['x 'y 'x] (list "ax" "b" "xa") [1 2 3])))
+(set xc "x")
+(set xs 'x)
+(set fc (fn [] "x"))
+(set msg (fn [q] (at (try (eval q) (fn [e] e)) 'msg)))
+(str-find "x" (list "ax" "b" "xa")) !- type
+(str-find "x" ['x 'y 'x]) !- type
+(str-find 'x (list "ax" "b" "xa")) !- type
+;; a string atom, a symbol column
+(select {r: (str-find "x" s) from: t}) !- type
+(select {r: (str-find xc s) from: t}) !- type
+(select {r: (str-find (at ["x"] 0) s) from: t}) !- type
+(select {r: (str-find (fc) s) from: t}) !- type
+(select {r: (str-find "x" s) m: (enlist n) from: t}) !- type
+;; a string atom, a string column
+(select {r: (str-find "x" c) from: t}) !- type
+(select {r: (str-find xc c) from: t}) !- type
+(select {r: (str-find (at ["x"] 0) c) from: t}) !- type
+(select {r: (str-find (fc) c) from: t}) !- type
+(select {r: (str-find "x" c) m: (enlist n) from: t}) !- type
+(select {r: (str-find xc c) m: (enlist n) from: t}) !- type
+;; a symbol atom, a string column
+(select {r: (str-find 'x c) from: t}) !- type
+(select {r: (str-find xs c) from: t}) !- type
+(select {r: (str-find (at ['x] 0) c) from: t}) !- type
+(select {r: (str-find 'x c) m: (enlist n) from: t}) !- type
+;; every route
+(select {r: (str-find (at ["x"] 0) c) from: t where: (> n 1)}) !- type
+(select {r: (str-find (at ["x"] 0) c) from: t where: (> n 9)}) !- type
+(select {r: (str-find (at ["x"] 0) s) from: (take t 0)}) !- type
+(select {r: (str-find (at ['x] 0) c) from: t where: (> n 9)}) !- type
+(select {r: (str-find (at ["x"] 0) c) m: (sum n) from: t}) !- type
+(select {r: (count (str-find (at ["x"] 0) c)) from: t}) !- type
+(select {r: ((fn [a] (str-find (at ["x"] 0) a)) c) from: t}) !- type
+(select {r: (if true (str-find (at ['x] 0) c) 0) from: t}) !- type
+(select {r: (str-find (at ["x"] 0) c) from: t by: n}) !- type
+(update {r: (str-find (at ["x"] 0) s) from: t}) !- type
+;; one text on every spelling and route
+(msg (quote (str-find "x" (list "ax" "b" "xa")))) -- "str-find: pattern must be string or symbol atom"
+(msg (quote (select {r: (str-find "x" c) from: t}))) -- "str-find: pattern must be string or symbol atom"
+(msg (quote (select {r: (str-find (at ["x"] 0) c) from: t}))) -- "str-find: pattern must be string or symbol atom"
+(msg (quote (select {r: (str-find (at ['x] 0) c) from: t}))) -- "str-find: pattern must be string or symbol atom"
+(msg (quote (select {r: (str-find "x" s) m: (enlist n) from: t}))) -- "str-find: pattern must be string or symbol atom"
+(msg (quote (select {r: (str-find (at ["x"] 0) s) from: t where: (> n 9)}))) -- "str-find: pattern must be string or symbol atom"
+;; an atom a lambda gives is evaluated until the error, once; over no row,
+;; not at all, and the query answers no row as before
+(set cnt 0)
+(set fe (fn [] (set cnt (+ cnt 1)) "x"))
+(select {r: (str-find (fe) c) from: t}) !- type
+cnt -- 1
+(value (select {r: (str-find (fe) c) from: t where: (> n 9)})) -- (list ())
+cnt -- 1
+;; unchanged: the column first, two columns, a cell as the text
+(value (select {r: (str-find c (at ["x"] 0)) from: t})) -- (list [1 0Nl 0])
+(at (select {r: (str-find c 'x) m: (enlist n) from: t}) 'r) -- [1 0Nl 0]
+(value (select {r: (str-find s (at ["x"] 0)) from: t where: (> n 1)})) -- (list [0Nl 0])
+(at (select {r: (str-find c s) m: (enlist n) from: t}) 'r) -- [1 0Nl 0]
+(at (select {r: (str-find s c) m: (enlist n) from: t}) 'r) -- [0Nl 0Nl 0Nl]
+(at (select {r: ((fn [a b] (do 0 (str-find a b))) c s) m: (enlist n) from: t}) 'r) -- [1 0Nl 0]
+(str-find (list "ax" "b" "xa") "x") -- [1 0Nl 0]
+(str-find "xyz" "y") -- 1

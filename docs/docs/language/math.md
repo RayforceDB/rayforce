@@ -1089,6 +1089,17 @@ one row per element, as `map-right` does. Results are collected as in
 `map` takes exactly 2 or 3 arguments and raises `domain` otherwise; the
 extra arguments are not ignored.
 
+In a query evaluated row by row, `f` gets the element a column's cell
+as `x` stands for, so the answer is the one outside the query with the
+columns as values: `(select {r: (map str-find "x" c) from: t})` answers
+as `(map str-find "x" C)` does, and `(map-left str-find s c)` raises as
+`(map-left str-find S C)` does, the held column being a vector pattern.
+`val` held fixed stays the column, and so does the column's own name in
+`f`'s body. An element of a string column is still that column's value:
+compared with a symbol it is the `type` error, as `(== s c)` is in the
+query. `pmap`, `map-left` and `map-right` do the same
+([#2031](https://github.com/RayforceDB/rayforce/issues/2031)).
+
 ### `(fold f init x)`
 
 Left fold. Accumulate over `x` starting from `init` using binary function `f`.

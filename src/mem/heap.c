@@ -3401,6 +3401,8 @@ extern void ray_clear_error_trace(void);
 extern void ray_nfo_line_cache_clear(void);
 /* And the keys a caught error's frames share (src/lang/eval.c). */
 extern void ray_try_trace_keys_clear(void);
+/* And the views of cells map gives its function (src/ops/collection.c). */
+extern void ray_iter_views_clear(void);
 
 void ray_heap_abandon(void) {
     ray_heap_t* h = ray_tl_heap;
@@ -3412,6 +3414,7 @@ void ray_heap_abandon(void) {
     ray_clear_error_trace();
     ray_nfo_line_cache_clear();
     ray_try_trace_keys_clear();
+    ray_iter_views_clear();
     ray_parted_cache_clear();
 
     /* Take back whatever was freed to us while we ran, so the heap is
@@ -3445,6 +3448,7 @@ void ray_heap_destroy(void) {
     ray_clear_error_trace();
     ray_nfo_line_cache_clear();
     ray_try_trace_keys_clear();
+    ray_iter_views_clear();
     ray_parted_cache_clear();
 
     /* FILE sym-domain string atoms used to live on the per-thread buddy
