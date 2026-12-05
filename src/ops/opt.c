@@ -637,6 +637,12 @@ static bool atom_to_bool(ray_t* v, bool* out) {
     return true;
 }
 
+_Thread_local bool ray_opt_and_or_rows = false;
+
+__attribute__((noinline, cold)) static bool and_or_keeps_rows(void) {
+    return ray_opt_and_or_rows;
+}
+
 /* Try to read an atom-bool value from a CONST node.  Returns false if the
    node is not a const, has no atom literal, or isn't bool-coercible. */
 static bool const_node_bool(ray_graph_t* g, ray_op_t* n, bool* out) {
@@ -684,7 +690,13 @@ static bool simplify_and_or_const(ray_graph_t* g, ray_op_t* node) {
         return true;
     }
 
-    /* Dominant arm: AND-with-false → false; OR-with-true → true. */
+    /* Dominant arm: AND-with-false → false; OR-with-true → true.  While a
+     * by: key is planned (ray_opt_and_or_rows) the arm with the constant
+     * second is left to the kernels, which give one value per row of X, as
+     * the builtin does ((or [1 2 3] 5) is [true true true]): the folded
+     * constant was one value, which a by: key refused (#2006).  With the
+     * constant first the builtin stops at it and answers that one value. */
+    if (rhs_const && and_or_keeps_rows()) return false;
     ray_t* lit = ray_bool(is_and ? false : true);
     if (!lit || RAY_IS_ERR(lit)) {
         if (lit) ray_release(lit);

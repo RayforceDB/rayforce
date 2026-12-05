@@ -32,6 +32,10 @@ void           redirect_consumers(ray_graph_t* g, uint32_t old_id,
                                   ray_op_t* new_target,
                                   uint32_t skip_a, uint32_t skip_b);
 ray_op_ext_t*  find_ext(ray_graph_t* g, uint32_t node_id);
+
+/* Set while a by: key is planned: (and X false) and (or X true) keep one
+ * value per row of X rather than folding to the constant (opt.c). */
+extern _Thread_local bool ray_opt_and_or_rows;
 /* Partition-key pruning bitmap for one comparison against a literal (see
  * opt.c); false when the comparison cannot prune. */
 bool           ray_part_prune_mask(ray_t* key_values, uint16_t cmp_op,

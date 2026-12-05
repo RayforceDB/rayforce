@@ -1,0 +1,37 @@
+;; and / or of a column and a constant that decides it, (or n 5) or
+;; (and n 0), as a by: key: one value per row, as the builtin answers
+;; (or [1 2 3] 5), which groups the rows; it was folded to the bare
+;; constant, which a by: key refused (#2006).  With the constant first the
+;; builtin stops at it, (or 5 [1 2 3]) is true, and the key stays refused.
+(set t (table [k n b] (list ['a 'b 'a] [1 2 3] [true false true])))
+(set x 5) (set z 0Nl)
+
+(value (select {c: (count n) from: t by: {g: (or n 5)}})) -- (list [true] [3])
+(value (select {c: (count n) from: t by: {g: (or n x)}})) -- (list [true] [3])
+(value (select {c: (count n) from: t by: {g: (or n (at [5] 0))}})) -- (list [true] [3])
+(value (select {c: (count n) from: t by: {g: (or b true)}})) -- (list [true] [3])
+(value (select {c: (count n) from: t by: {g: (and n 0)}})) -- (list [false] [3])
+(value (select {c: (count n) from: t by: {g: (and n z)}})) -- (list [false] [3])
+(value (select {c: (count n) from: t by: {g: (and n (at [0] 0))}})) -- (list [false] [3])
+(value (select {c: (count n) from: t by: {g: (or (> n 1) true)}})) -- (list [true] [3])
+(value (select {c: (sum n) from: t by: {g: (or n 5)}})) -- (list [true] [6])
+(or [1 2 3] 5) -- [true true true]
+
+;; the constant first: the builtin's one value, refused as a key on every route
+(or 5 [1 2 3]) -- true
+(select {c: (count n) from: t by: {g: (or 5 n)}}) !- length
+(select {c: (count n) from: t by: {g: (or (at [5] 0) n)}}) !- length
+(select {c: (count n) from: t by: {g: (and 0 n)}}) !- length
+
+;; unchanged: outputs, where:, update, and the identity arm
+(at (select {r: (or n 5) from: t}) 'r) -- [true true true]
+(at (select {r: (and n 0) from: t}) 'r) -- [false false false]
+(at (select {r: (or 5 n) q: n from: t}) 'r) -- [true true true]
+(at (select {r: (and b true) from: t}) 'r) -- [true false true]
+(at (select {r: (or b false) from: t}) 'r) -- [true false true]
+(at (select {from: t where: (or (> n 1) true)}) 'n) -- [1 2 3]
+(at (select {from: t where: (and (> n 1) false)}) 'n) -- (as 'I64 [])
+(at (select {from: t where: (or true (> n 1))}) 'n) -- [1 2 3]
+(at (select {c: (count n) from: t where: (and (> n 1) false)}) 'c) -- [0]
+(at (update {r: (or n 5) from: t}) 'r) -- [true true true]
+(value (select {c: (count n) from: t by: {g: (and b true)}})) -- (list [true false] [2 1])

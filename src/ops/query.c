@@ -487,6 +487,25 @@ static bool dag_arith_rejects_text(const char* fname, size_t fname_len,
     return text && dag_is_arith(fname, fname_len);
 }
 
+/* Is `x` a constant null atom (an empty string included)?  pow answers a
+ * null for such an operand before it looks at the other one's type
+ * (ray_pow_fn), so `(pow k 0Nl)` over a SYM column and `(pow n "")` give
+ * 0Nf per row there; the plan-time type errors below would raise (#2007). */
+static bool dag_const_null_atom(ray_graph_t* g, ray_op_t* x) {
+    if (!x || x->opcode != OP_CONST) return false;
+    ray_op_ext_t* e = find_ext(g, x->id);
+    ray_t* lit = e ? e->literal : NULL;
+    return lit && !RAY_IS_ERR(lit) && ray_is_atom(lit) && RAY_ATOM_IS_NULL(lit);
+}
+
+/* Is `ctor` pow with a null operand?  Read only where the plan would
+ * raise a string's or a symbol's type error. */
+static bool dag_pow_of_null(ray_graph_t* g, dag_binary_ctor ctor,
+                            ray_op_t* left, ray_op_t* right) {
+    return ctor == ray_pow_op &&
+           (dag_const_null_atom(g, left) || dag_const_null_atom(g, right));
+}
+
 /* The type error the arithmetic builtin raises for operand types lt and
  * rt (arith.c), word for word: `cannot add i64 and str`, `cannot divide
  * str by i64`, `cannot mod i64 by str`, `cannot div i64 by str`, `pow:
@@ -3822,6 +3841,9 @@ static ray_op_t* compile_expr_dag_node(ray_graph_t* g, ray_t* expr) {
                 /* Inside an if arm the pair is not raised here (the arm may
                  * never be selected): the evaluator takes the expression. */
                 if (dag_arith_rejects_text(fname, fname_len, lvt, rvt)) {
+                    /* pow of a null is the builtin's null per row, whatever
+                     * the other operand: the evaluator gives it (#2007) */
+                    if (dag_pow_of_null(g, ctor, left, right)) return NULL;
                     if (g->if_arm_depth == 0 && !g->compile_err) {
                         int8_t lt = RAY_IS_PARTED(lvt) ? (int8_t)RAY_PARTED_BASETYPE(lvt) : lvt;
                         int8_t rt = RAY_IS_PARTED(rvt) ? (int8_t)RAY_PARTED_BASETYPE(rvt) : rvt;
@@ -3849,6 +3871,7 @@ static ray_op_t* compile_expr_dag_node(ray_graph_t* g, ray_t* expr) {
                 }
                 if (g->if_arm_depth == 0 &&
                     dag_arith_rejects_sym(fname, fname_len, lvt, rvt)) {
+                    if (dag_pow_of_null(g, ctor, left, right)) return NULL;
                     if (!g->compile_err)
                         g->compile_err = ray_error("type", "cannot %s %s and %s",
                             dag_arith_verb(fname, fname_len),
@@ -31574,8 +31597,12 @@ static ray_t* ray_select_body(ray_t** args, int64_t n, unsigned plan,
              * builtins (format, repr, .json.format) apply (#1594). */
             ray_t* aqt = g_active_query_table;
             if (!per_row) g_active_query_table = tbl;
+            /* one key per row: (or n 5) is not folded to one value (#2006) */
+            bool and_or_rows = ray_opt_and_or_rows;
+            ray_opt_and_or_rows = true;
             ray_t* col_vec = per_row ? eval_expr_per_row(v, tbl, ray_table_nrows(tbl))
                                      : group_key_eval_bound_x(v, tbl, n_out > 0);
+            ray_opt_and_or_rows = and_or_rows;
             g_active_query_table = aqt;
             if (col_vec && !RAY_IS_ERR(col_vec) && ray_is_lazy(col_vec)) col_vec = ray_lazy_materialize(col_vec);
             if (!col_vec || RAY_IS_ERR(col_vec)) {
