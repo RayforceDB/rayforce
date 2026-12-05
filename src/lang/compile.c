@@ -69,11 +69,20 @@ typedef struct {
                            * appended to the pool last (OP_IFTREE) */
     ray_t   *if_syms;     /* the locals vector the last site used: shared by the sites
                            * that see the same locals */
+    /* The calls whose head is a name: the call opcode's offset and the name,
+     * kept after the code in the bytecode block (ray_bc_head_name).  The
+     * first ones inline; more in heads_obj (I64 pairs). */
+    struct { int32_t ip; int64_t sym; } heads[16];
+    int32_t  n_heads;
+    ray_t   *heads_obj;
     ray_t   *deps;        /* when set (an I64 vector): every call head looked
                            * up at compile time and the builtin it named (0
                            * for anything else), the bindings the bytecode
                            * depends on (ray_compile_definition) */
 } compiler_t;
+
+/* One entry of the call-head table after the code: offset, then name. */
+#define BC_HEAD_SZ (sizeof(int32_t) + sizeof(int64_t))
 
 static void compile_expr(compiler_t *c, ray_t *ast);
 static bool compile_fn_template(compiler_t *c, ray_t *ast);
@@ -107,6 +116,30 @@ static void compiler_destroy(compiler_t *c) {
     if (c->cindex_obj) ray_release(c->cindex_obj);
     ray_release(c->code_obj);
     if (c->deps) { ray_release(c->deps); c->deps = NULL; }
+    if (c->heads_obj) ray_release(c->heads_obj);
+}
+
+/* A call whose head is a name: the name against the call opcode at ip, for
+ * the error when the name holds a symbol (#2012).  Optional, as the spans
+ * are: one that cannot be kept is dropped. */
+static void head_append(compiler_t *c, int32_t ip, int64_t sym) {
+    int32_t inl = (int32_t)(sizeof(c->heads) / sizeof(c->heads[0]));
+    if (c->n_heads < inl) {
+        c->heads[c->n_heads].ip = ip;
+        c->heads[c->n_heads].sym = sym;
+        c->n_heads++;
+        return;
+    }
+    if (!c->heads_obj) {
+        ray_t *v = ray_vec_new(RAY_I64, 0);
+        if (!v || RAY_IS_ERR(v)) { ray_error_free(v); return; }
+        c->heads_obj = v;
+    }
+    int64_t pair[2] = { (int64_t)ip, sym };
+    ray_t *nv = ray_vec_append_raw(c->heads_obj, pair, 2);
+    if (!nv || RAY_IS_ERR(nv)) { ray_error_free(nv); return; }
+    c->heads_obj = nv;
+    c->n_heads++;
 }
 
 /* ── Debug info helpers ── */
@@ -980,6 +1013,12 @@ static void compile_call(compiler_t *c, ray_t *ast, ray_t **elems, int64_t n,
         emit(c, OP_SCOPE_EVAL);
     }
 
+    /* A name head, against the call opcode: compiled code that finds the
+     * name holding a symbol names it in the error (#2012).  A dotted path
+     * keeps the plain error. */
+    if (!baked && head->type == -RAY_SYM && !(head->attrs & ATTR_QUOTED) &&
+        !ray_sym_is_dotted(head->i64))
+        head_append(c, c->code_len, head->i64);
     emit_call_op(c, fn, baked, argc);
     if (dyn_syms_idx >= 0) {
         emit_const(c, dyn_syms_idx);
@@ -1630,7 +1669,10 @@ static bool compile_lambda_deps(ray_t *lambda, ray_t *capnames, bool dynamic_glo
     }
 
     /* Build bytecode vector */
-    ray_t *bc = ray_alloc(c.code_len);
+    /* After the code, outside len: the count of call heads that are names,
+     * then each one's call opcode offset and name (ray_bc_head_name). */
+    int32_t n_heads = c.n_heads;   /* the inline ones, then heads_obj's */
+    ray_t *bc = ray_alloc((size_t)c.code_len + sizeof(int32_t) + (size_t)n_heads * BC_HEAD_SZ);
     if (!bc || RAY_IS_ERR(bc)) {   /* the spans are the compiler's until the lambda takes them (#1865) */
         ray_error_free(bc);
         if (c.dbg_obj) ray_release(c.dbg_obj);
@@ -1639,6 +1681,23 @@ static bool compile_lambda_deps(ray_t *lambda, ray_t *capnames, bool dynamic_glo
     bc->type = RAY_U8;
     bc->len = c.code_len;
     memcpy(ray_data(bc), c.code, c.code_len);
+    {
+        uint8_t *t = (uint8_t *)ray_data(bc) + c.code_len;
+        memcpy(t, &n_heads, sizeof(int32_t));
+        t += sizeof(int32_t);
+        for (int32_t i = 0; i < n_heads; i++, t += BC_HEAD_SZ) {
+            int32_t inl = (int32_t)(sizeof(c.heads) / sizeof(c.heads[0]));
+            int32_t ip;
+            int64_t sym;
+            if (i < inl) { ip = c.heads[i].ip; sym = c.heads[i].sym; }
+            else {
+                const int64_t *e = (const int64_t *)ray_data(c.heads_obj) + 2 * (i - inl);
+                ip = (int32_t)e[0]; sym = e[1];
+            }
+            memcpy(t, &ip, sizeof(int32_t));
+            memcpy(t + sizeof(int32_t), &sym, sizeof(int64_t));
+        }
+    }
 
     /* Build constants list */
     ray_t *consts = ray_alloc(c.n_consts * sizeof(ray_t *));
@@ -1669,6 +1728,27 @@ static bool compile_lambda_deps(ray_t *lambda, ray_t *capnames, bool dynamic_glo
     if (deps) { *deps = c.deps; c.deps = NULL; }
     compiler_destroy(&c);
     return true;
+}
+
+/* The name a call's head was, for the call opcode at ip, from the table
+ * compile_lambda_deps keeps after the code; 0 when the head was not a name.
+ * Read only when the call fails. */
+int64_t ray_bc_head_name(ray_t* bc, int32_t ip) {
+    if (!bc) return 0;
+    const uint8_t* t = (const uint8_t*)ray_data(bc) + bc->len;
+    int32_t n;
+    memcpy(&n, t, sizeof(int32_t));
+    t += sizeof(int32_t);
+    for (int32_t i = 0; i < n; i++, t += BC_HEAD_SZ) {
+        int32_t at;
+        memcpy(&at, t, sizeof(int32_t));
+        if (at == ip) {
+            int64_t sym;
+            memcpy(&sym, t + sizeof(int32_t), sizeof(int64_t));
+            return sym;
+        }
+    }
+    return 0;
 }
 
 ray_span_t ray_bc_dbg_get(ray_t* dbg, int32_t ip) {

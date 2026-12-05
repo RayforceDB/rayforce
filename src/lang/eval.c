@@ -1018,6 +1018,72 @@ static ray_t* head_not_callable_error(int8_t type) {
     return ray_error("type", "head is not callable, got %s", ray_type_name(type));
 }
 
+/* A call whose head is a name holding a symbol (#2012): the symbol is not
+ * looked up again as a name on either route. */
+static ray_t* head_holds_symbol_error(int64_t name, int64_t sym) {
+    ray_t* n = ray_sym_str(name);   /* borrowed */
+    ray_t* s = ray_sym_str(sym);    /* borrowed */
+    return ray_error("type", "head %.*s holds the symbol '%.*s, which is not callable",
+                     n ? (int)ray_str_len(n) : 1, n ? ray_str_ptr(n) : "?",
+                     s ? (int)ray_str_len(s) : 1, s ? ray_str_ptr(s) : "?");
+}
+
+/* An interpreted call of obj whose head, h as written, evaluated to the
+ * symbol sym (owned, consumed): the function the symbol names, owned, or
+ * NULL with *ret set to the answer.  A name holding a symbol is refused, as
+ * compiled code refuses it (#2012); a symbol the head computes otherwise
+ * (`(list 'f 1)`, `('f 1)`), or a dotted path reaches, names the function.
+ * Under the literal fallback (a request's argument list, live or replayed
+ * from a journal) the name's symbol is resolved as before, so a request
+ * rebuilds the state it built when it ran, and an unknown name answers obj
+ * itself. */
+static ray_t* symbol_head_fn(ray_t* obj, ray_t* sym, ray_t** ret) {
+    int literal_fallback = (obj->attrs & RAY_EVAL_LITERAL_FALLBACK) != 0;
+    ray_t* h = ((ray_t**)ray_data(obj))[0];
+    if (!literal_fallback && !(h->attrs & ATTR_QUOTED) && h->type == -RAY_SYM &&
+        !ray_sym_is_dotted(h->i64)) {
+        *ret = head_holds_symbol_error(h->i64, sym->i64);
+        ray_release(sym);
+        return NULL;
+    }
+    ray_t* fn = ray_env_resolve(sym->i64);
+    if (!fn) fn = ray_env_query_only_head(sym->i64);   /* a call head (#1970) */
+    if (!fn) {
+        if (literal_fallback) {
+            ray_release(sym);
+            ray_retain(obj);
+            *ret = obj; return NULL;
+        }
+        *ret = undefined_name_error(sym->i64);
+        ray_release(sym);
+        return NULL;
+    }
+    /* env_resolve may also surface a real error (e.g. nyi from a
+     * dotted-target deref) — propagate it directly. */
+    if (RAY_IS_ERR(fn)) {
+        const char* code = ray_err_code(fn);
+        if (literal_fallback && code && strcmp(code, "name") == 0) {
+            ray_release(sym);
+            ray_error_free(fn);
+            ray_retain(obj);
+            *ret = obj; return NULL;
+        }
+        ray_release(sym); *ret = fn; return NULL;
+    }
+    ray_release(sym);
+    return fn;   /* env_resolve hands back an owned ref; no extra retain. */
+}
+
+/* A compiled call's head is not callable.  The compiler kept the name the
+ * head was against the call opcode at ip: a name holding a symbol says so
+ * (#2012). */
+static ray_t* vm_head_not_callable(ray_t* head, ray_t* fn, int32_t ip) {
+    int64_t name = head->type == -RAY_SYM && fn && fn->type == RAY_LAMBDA
+        ? ray_bc_head_name(LAMBDA_BC(fn), ip) : 0;
+    return name ? head_holds_symbol_error(name, head->i64)
+                : head_not_callable_error(head->type);
+}
+
 /* (.sys.trust f), (.sys.trust 'name), (.sys.trust ['a 'b]): mark lambdas
  * trusted.  A call to one from restricted code (-U) runs its body, and
  * whatever the body calls, with the restriction lifted and isolated from
@@ -6853,7 +6919,7 @@ unary_done:
         }
         default:
             for (int32_t i = 0; i < n; i++) ray_release(fn_args[i]);
-            result = head_not_callable_error(fn_obj->type);
+            result = vm_head_not_callable(fn_obj, vm.fn, ip - 2);
             break;
         }
         if (RAY_UNLIKELY(prof_frame >= 0)) ray_callprof_exit(prof_frame);
@@ -8316,37 +8382,12 @@ static ray_t* eval_impl(ray_t* obj, bool* summed) {
         ret = head; goto out;
     }
 
-    /* A symbol in functional position names the function to apply.  A name
-     * head (e.g. from `(quote f)`) already resolved during head-eval above;
-     * this handles a literal-symbol head (e.g. from `(list 'f 1)`), which
-     * would otherwise fall through to the `type` error below. */
+    /* A head that evaluated to a symbol: the function it names, or the
+     * refusal of a name holding one (symbol_head_fn). */
     if (head->type == -RAY_SYM) {
-        ray_t* fn = ray_env_resolve(head->i64);
-        if (!fn) fn = ray_env_query_only_head(head->i64);   /* a call head (#1970) */
-        if (!fn) {
-            if (literal_fallback) {
-                ray_release(head);
-                ray_retain(obj);
-                ret = obj; goto out;
-            }
-            ret = undefined_name_error(head->i64);
-            ray_release(head);
-            goto out;
-        }
-        /* env_resolve may also surface a real error (e.g. nyi from a
-         * dotted-target deref) — propagate it directly. */
-        if (RAY_IS_ERR(fn)) {
-            const char* code = ray_err_code(fn);
-            if (literal_fallback && code && strcmp(code, "name") == 0) {
-                ray_release(head);
-                ray_error_free(fn);
-                ray_retain(obj);
-                ret = obj; goto out;
-            }
-            ray_release(head); ret = fn; goto out;
-        }
-        ray_release(head);
-        head = fn;   /* env_resolve hands back an owned ref; no extra retain. */
+        ray_t* r = NULL;
+        head = symbol_head_fn(obj, head, &r);
+        if (!head) { ret = r; goto out; }
     }
 
     int64_t n = ray_len(obj);
