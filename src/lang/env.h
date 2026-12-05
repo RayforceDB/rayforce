@@ -197,6 +197,14 @@ bool      ray_env_in_query_helper(bool* named);
 void      ray_env_bind_query_only(int64_t sym_id, ray_t* fn);
 /* The query-only builtin a call head names (owned), or NULL. */
 ray_t*    ray_env_query_only_head(int64_t sym_id);
+
+/* The names a global binding gives the in or not-in builtin (#2008), for
+ * the query gates that look for a membership call without resolving every
+ * head.  A bit per name (its id modulo 64) is set in the mask; it is all
+ * ones when the set overflows or a global dict may hold one of the two
+ * below a dotted name, so no head is passed over.  Kept where a global is
+ * bound, as the globals themselves are. */
+extern uint64_t g_env_member_mask;
 /* Bind a local with a row-provenance flag (0 no, 1 rows, 2 unknown). */
 ray_err_t ray_env_set_local_rows(int64_t sym_id, ray_t* val, uint8_t rows);
 /* Provenance flag of the binding `sym_id` resolves to, or -1 if unbound. */

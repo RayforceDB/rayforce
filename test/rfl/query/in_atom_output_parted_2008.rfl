@@ -1,0 +1,52 @@
+;; @requires: posix  (parted fixture under /tmp, cleaned through a POSIX shell via .sys.exec)
+;; An atom's membership in a column as an output over a parted and a
+;; splayed table (#2008): one value over the rows the where: keeps, a
+;; partition the where: on date prunes included, spread over them, on every
+;; spelling of the atom: an aggregate over those rows, an effect run once.
+(set x 1)
+(set c 2)
+(set cnt 0)
+(set fe (fn [] (set cnt (+ cnt 1)) 1))
+(set wf (fn [v] (set cnt (+ cnt 0)) (> v 1)))
+(set R (format "/tmp/rfl_in_atom_output_parted_2008_%" (get (.sys.info) 'pid)))
+(.sys.exec (format "rm -rf %" R)) -- 0
+(.db.splayed.set (format "%/2024.01.01/t/" R) (table [k n] (list ['a 'b] [1 2])) (format "%/.sym" R))
+(.db.splayed.set (format "%/2024.01.02/t/" R) (table [k n] (list ['a] [3])) (format "%/.sym" R))
+(set P (.db.parted.get (format "%/" R) 't))
+(value (select {r: (in 1 n) from: P})) -- (list [true true true])
+(value (select {r: (in x n) from: P})) -- (list [true true true])
+(value (select {r: (in (at [1] 0) n) from: P})) -- (list [true true true])
+(value (select {r: (in (at ['b] 0) k) from: P})) -- (list [true true true])
+(value (select {r: (not-in 1 n) from: P})) -- (list [false false false])
+(value (select {r: (in 1 n) from: P where: (> n 1)})) -- (list [false false])
+(value (select {r: (in (at [1] 0) n) from: P where: (> n 1)})) -- (list [false false])
+(value (select {r: (in 3 n) from: P where: (> n 1)})) -- (list [true true])
+(value (select {r: (in 1 n) from: P where: (== date 2024.01.02)})) -- (list [false])
+(value (select {r: (in 3 n) from: P where: (== date 2024.01.02)})) -- (list [true])
+(value (select {r: (in (sum c) n) from: P})) -- (list [false false false])
+(value (select {r: (in (sum c) (+ n 3)) from: P})) -- (list [true true true])
+(value (select {r: (in (max n) n) from: P where: (< n 3)})) -- (list [true true])
+(value (select {r: (in (min n) n) from: P where: (== date 2024.01.02)})) -- (list [true])
+(value (select {r: (in (fe) n) from: P})) -- (list [true true true])
+cnt -- 1
+(value (select {r: (in (fe) n) from: P where: (> n 1)})) -- (list [false false])
+cnt -- 2
+;; an aggregate atom answers as the output (first [1 9]) does, over a
+;; where: keeping no partition too
+(value (select {r: (in (first [1 9]) n) from: P where: (== date 2024.02.01)})) !- length
+(value (select {r: (in 3 n) from: P where: (wf n)})) -- (list [true true])
+(value (select {r: (in 1 n) from: P where: (wf n)})) -- (list [false false])
+(value (select {r: (in 1 n) from: P by: k})) -- (list [a b] [true false])
+(at (update {r: (in 1 n) from: P}) 'r) -- [true true true]
+(at (update {r: (in 1 n) from: P where: (> n 1)}) 'r) -- [false false false]
+(at (update {r: (in (at [3] 0) n) from: P where: (> n 1)}) 'r) -- [false true true]
+(value (select {r: (in n [1 3]) from: P})) -- (list [true false true])
+(value (select {m: n from: P where: (in n [1 3])})) -- (list [1 3])
+(.db.splayed.set (format "%/sp/t/" R) (table [k n] (list ['a 'b 'a] [1 2 3])) (format "%/sp/.sym" R))
+(set S (.db.splayed.get (format "%/sp/t/" R) (format "%/sp/.sym" R)))
+(value (select {r: (in 1 n) from: S})) -- (list [true true true])
+(value (select {r: (in (at [1] 0) n) from: S where: (> n 1)})) -- (list [false false])
+(value (select {r: (in (min n) n) from: S where: (> n 1)})) -- (list [true true])
+(value (select {r: (in (fe) n) from: S where: (> n 1)})) -- (list [false false])
+cnt -- 3
+(.sys.exec (format "rm -rf %" R)) -- 0
