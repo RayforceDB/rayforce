@@ -29,6 +29,7 @@
 #include "ops/temporal.h"
 #include "ops/linkop.h"
 #include "ops/ops.h"       /* ray_is_lazy, ray_lazy_materialize — lazy captures */
+#include "lang/eval.h"     /* ray_in_eval_fn, ray_not_in_fn: the member names */
 #include "mem/sys.h"
 #include <stdatomic.h>
 #include <stdlib.h>
@@ -554,8 +555,10 @@ int64_t ray_sym_ipc_hook(int idx) {
     return g_ipc_hook_syms[idx];
 }
 
+static void env_member_reset(void);
 ray_err_t ray_env_init(void) {
     env_globals_moved();
+    env_member_reset();
     memset(&g_env, 0, sizeof(g_env));
     env_use_inline();
     __VM->scope_depth = 0;
@@ -636,6 +639,7 @@ void ray_env_destroy(void) {
         if (p && p != &g_env_inline.page) ray_sys_free(p);
     }
     if (g_env.dir != ENV_DIR_INLINE) ray_sys_free(g_env.dir);
+    env_member_reset();
     memset(&g_env, 0, sizeof(g_env));
     env_use_inline();
     for (int32_t i = 0; i < g_query_only_n; i++) ray_release(g_query_only[i].fn);
@@ -1043,6 +1047,36 @@ static ray_err_t env_grow(void) {
     return RAY_OK;
 }
 
+/* The globals bound directly to the in or not-in builtin, counted by the
+ * low six bits of their ids: g_env_member_mask has a bit set while its
+ * count is above zero.  Kept by env_member_move where a global changes,
+ * from the value it held and the value it holds now, under the env lock. */
+static uint32_t g_env_member_cnt[64];
+uint64_t g_env_member_mask;
+
+static inline bool env_is_member_fn(ray_t* v) {
+    if (!v || v->type != RAY_BINARY) return false;
+    const void* f = (const void*)(uintptr_t)v->i64;
+    return f == (const void*)ray_in_eval_fn || f == (const void*)ray_not_in_fn;
+}
+
+/* The global `sym_id` held `old` and now holds `val` (either NULL:
+ * unbound).  Two type tests unless one of them is a builtin. */
+static inline void env_member_move(int64_t sym_id, ray_t* old, ray_t* val) {
+    int d = (int)env_is_member_fn(val) - (int)env_is_member_fn(old);
+    if (d == 0) return;
+    uint32_t b = (uint32_t)((uint64_t)sym_id & 63);
+    g_env_member_cnt[b] = (uint32_t)((int64_t)g_env_member_cnt[b] + d);
+    uint64_t m = __atomic_load_n(&g_env_member_mask, __ATOMIC_RELAXED);
+    m = g_env_member_cnt[b] ? (m | UINT64_C(1) << b) : (m & ~(UINT64_C(1) << b));
+    __atomic_store_n(&g_env_member_mask, m, __ATOMIC_RELEASE);
+}
+
+static void env_member_reset(void) {
+    memset(g_env_member_cnt, 0, sizeof g_env_member_cnt);
+    __atomic_store_n(&g_env_member_mask, 0, __ATOMIC_RELEASE);
+}
+
 static ray_err_t env_bind_global_impl(int64_t sym_id, ray_t* val, int is_user) {
     enum { LO = ENV_PAGE_CELLS - 1 };
     env_globals_moved();
@@ -1059,6 +1093,7 @@ static ray_err_t env_bind_global_impl(int64_t sym_id, ray_t* val, int is_user) {
              * one, and their cells are told. */
             atomic_store_explicit(&page->val[sym_id & LO], NULL, memory_order_release);
             page->slot[sym_id & LO] = 0;
+            env_member_move(sym_id, g_env.vals[i], NULL);
             if (g_env.vals[i]) ray_release(g_env.vals[i]);
             for (int32_t j = i; j + 1 < g_env.count; j++) {
                 g_env.keys[j] = g_env.keys[j + 1];
@@ -1076,6 +1111,7 @@ static ray_err_t env_bind_global_impl(int64_t sym_id, ray_t* val, int is_user) {
          * that holds it.  The same value is a no-op. */
         ray_t* old = g_env.vals[i];
         if (old != val) {
+            env_member_move(sym_id, old, val);
             ray_retain(val);
             g_env.vals[i] = val;
             atomic_store_explicit(&page->val[sym_id & LO], val, memory_order_release);
@@ -1104,6 +1140,7 @@ static ray_err_t env_bind_global_impl(int64_t sym_id, ray_t* val, int is_user) {
     g_env.user[g_env.count] = is_user ? 1 : 0;
     atomic_store_explicit(&page->val[sym_id & LO], val, memory_order_release);
     page->slot[sym_id & LO] = (uint32_t)(g_env.count + 1);
+    env_member_move(sym_id, NULL, val);
     /* The slot, and the arrays it is in, before the count that reaches it. */
     __atomic_store_n(&g_env.count, g_env.count + 1, __ATOMIC_RELEASE);
     env_unlock();
