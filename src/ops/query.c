@@ -15541,6 +15541,44 @@ static ray_t* rw_inner_ifs_check(ray_t* e, ray_t* tbl, int64_t nrows, int depth)
     return NULL;
 }
 
+/* Does the text `e` name anything, a column or a variable, outside a
+ * quote and outside a call's head?  Text only: no lookup. */
+static bool text_names_any(ray_t* e, int depth) {
+    if (!e || (e->attrs & ATTR_QUOTED)) return false;
+    if (e->type == -RAY_SYM) return true;
+    if (e->type != RAY_LIST || e->len < 1) return false;
+    if (depth > 64) return true;
+    ray_t** es = (ray_t**)ray_data(e);
+    if (!es[0] || es[0]->type != -RAY_SYM) return true;
+    for (int64_t i = 1; i < e->len; i++)
+        if (text_names_any(es[i], depth + 1)) return true;
+    return false;
+}
+
+/* Can str-find in `e` meet a SYM column's cell as its pattern, so the
+ * per-row pass must mark those cells (RAY_ATTR_SYM_COLCELL, #2023)?  A
+ * str-find whose pattern names anything, or a call whose head is no
+ * global builtin (a lambda, a computed head, a name bound otherwise),
+ * which may pass a cell on to one.  Asked once per pass; a head costs
+ * one global lookup. */
+static bool sym_cell_mark_needed(ray_t* e, int depth) {
+    if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len < 1) return false;
+    if (depth > 64) return true;
+    ray_t** es = (ray_t**)ray_data(e);
+    ray_t* h = es[0];
+    if (!h || h->type != -RAY_SYM) return true;
+    if (!(h->attrs & ATTR_QUOTED)) {
+        ray_t* f = ray_env_get_global(h->i64);
+        if (!f || f->type == RAY_LAMBDA) return true;
+        if (e->len == 3 && f->type == RAY_BINARY &&
+            (const void*)(uintptr_t)f->i64 == (const void*)ray_str_find_fn && text_names_any(es[2], 0))
+            return true;
+    }
+    for (int64_t i = 1; i < e->len; i++)
+        if (sym_cell_mark_needed(es[i], depth + 1)) return true;
+    return false;
+}
+
 static ray_t* eval_expr_per_row_core(ray_t* expr, ray_t* tbl, int64_t nrows) {
     /* Exact-size carve, mirrors nonagg_eval_per_group_core: ncols(tbl) is
      * a hard upper bound for collect_col_refs's deduplicated table-column
@@ -15553,11 +15591,13 @@ static ray_t* eval_expr_per_row_core(ray_t* expr, ray_t* tbl, int64_t nrows) {
     if (!col_syms) return ray_error("oom", NULL);
     int n_cols = collect_col_refs(expr, tbl, col_syms, (int)ncols_max, 0);
     ray_t** cols = (ray_t**)(col_syms + ncols_max);
-    /* The string cells marked for this row (RAY_ATTR_STR_CELL): the mark is
-     * cleared once the row is evaluated, so a cell the expression hands
-     * back inside a list or a dict leaves as a plain string. */
+    /* The string and symbol cells marked for this row (RAY_ATTR_STR_CELL,
+     * RAY_ATTR_SYM_COLCELL): the mark is cleared once the row is evaluated,
+     * so a cell the expression hands back inside a list or a dict leaves as
+     * a plain string or symbol. */
     ray_t** marked = cols + ncols_max;
     int n_marked = 0;
+    bool mark_sym = nrows > 0 && sym_cell_mark_needed(expr, 0);
     for (int i = 0; i < n_cols; i++) {
         cols[i] = ray_table_col(tbl, col_syms[i]);
         if (cols[i] && RAY_IS_ERR(cols[i])) {
@@ -15617,6 +15657,10 @@ static ray_t* eval_expr_per_row_core(ray_t* expr, ray_t* tbl, int64_t nrows) {
                 arg->attrs |= RAY_ATTR_STR_CELL;
                 if (cols[i]->type == RAY_STR) arg->attrs |= RAY_ATTR_STR_COLCELL;
                 marked[n_marked++] = arg;
+            } else if (__builtin_expect(mark_sym, 0) && arg->type == -RAY_SYM && cols[i]->type == RAY_SYM) {
+                /* a fresh atom (collection_elem): a SYM column's cell */
+                arg->attrs |= RAY_ATTR_SYM_COLCELL;
+                marked[n_marked++] = arg;
             }
             ray_env_set_query_local(col_syms[i], arg);
             if (allocated) ray_release(arg);
@@ -15631,7 +15675,7 @@ static ray_t* eval_expr_per_row_core(ray_t* expr, ray_t* tbl, int64_t nrows) {
         /* The query scope still holds each marked cell, so the pointers
          * are live here. */
         for (int k = 0; k < n_marked; k++)
-            marked[k]->attrs &= (uint8_t)~(RAY_ATTR_STR_CELL | RAY_ATTR_STR_COLCELL);
+            marked[k]->attrs &= (uint8_t)~(RAY_ATTR_STR_CELL | RAY_ATTR_STR_COLCELL | RAY_ATTR_SYM_COLCELL);
         n_marked = 0;
         if (!cell || RAY_IS_ERR(cell)) {
             g_active_query_table = _aqt; g_active_query_row = _aqr; g_active_query_row_tbl = _aqrt; g_active_query_row_depth = _aqrd;
@@ -16683,7 +16727,48 @@ static bool update_expr_elementwise(ray_t* e, ray_t* tbl, bool meta_cols);
  * swallowed whole, keeps the empty LIST.  The check is select's
  * (meta_cols): a name bound as a lexical local shadows the column of that
  * name, so it is not a column and the probe never reads the column for it. */
+/* Over no rows, the str-find call in `e` whose pattern is a SYM column of
+ * `tbl` and whose text is a symbol atom: the type error the call gives
+ * over the column and row by row (RAY_ATTR_SYM_COLCELL, #2023), which the
+ * per-row pass, reading no row, would not raise.  The text is evaluated
+ * only when it reads no column and is pure, as the probe below is; NULL
+ * when no such call stands in `e`. */
+static ray_t* sf_sym_atom_err(ray_t* e, ray_t* tbl, int depth) {
+    if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len < 1 || depth > 64) return NULL;
+    ray_t** es = (ray_t**)ray_data(e);
+    if (e->len == 3 && es[0] && es[0]->type == -RAY_SYM && !(es[0]->attrs & ATTR_QUOTED) &&
+        es[2] && es[2]->type == -RAY_SYM && !(es[2]->attrs & ATTR_QUOTED)) {
+        ray_t* f = ray_env_get(es[0]->i64);
+        ray_col_meta_t m;
+        if (f && f->type == RAY_BINARY && (const void*)(uintptr_t)f->i64 == (const void*)ray_str_find_fn &&
+            ray_table_col_meta(tbl, es[2]->i64, &m) && (m.type == RAY_SYM || m.type == RAY_PARTED_BASE + RAY_SYM) &&
+            !ray_env_has_lexical_local(es[2]->i64) &&
+            expr_reads_no_column(es[1], tbl) && query_inline_pure(es[1], 0)) {
+            ray_t* a = ray_eval(es[1]);
+            if (a && !RAY_IS_ERR(a) && ray_is_lazy(a)) a = ray_lazy_materialize(a);
+            bool sym = a && !RAY_IS_ERR(a) && a->type == -RAY_SYM;
+            if (a && RAY_IS_ERR(a)) {
+                ray_error_free(a);
+                if (__VM->raise_val) { ray_release(__VM->raise_val); __VM->raise_val = NULL; }
+                if (__VM->return_val) { ray_release(__VM->return_val); __VM->return_val = NULL; }
+                ray_clear_error_trace();
+                ray_error_clear();
+            } else if (a) {
+                ray_release(a);
+            }
+            if (sym) return ray_error("type", "str-find: pattern must be string or symbol atom");
+        }
+    }
+    for (int64_t i = 0; i < e->len; i++) {
+        ray_t* r = sf_sym_atom_err(es[i], tbl, depth + 1);
+        if (r) return r;
+    }
+    return NULL;
+}
+
 static ray_t* select_fallback_empty_col(ray_t* expr, ray_t* tbl) {
+    ray_t* sf = sf_sym_atom_err(expr, tbl, 0);
+    if (sf) return sf;
     if (update_expr_elementwise(expr, tbl, true)) {
         ray_t* col = eval_expr_whole_column_impl(expr, tbl);
         if (col && !RAY_IS_ERR(col) && ray_is_vec(col) && ray_len(col) == 0)

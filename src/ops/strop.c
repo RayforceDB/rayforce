@@ -635,7 +635,11 @@ static ray_t* str_find_impl(ray_t* hay, ray_t* pattern) {
 
     const char* np = NULL;
     size_t nl = 0;
-    if (!str_atom_arg(pattern, &np, &nl))
+    /* a SYM column's cell, read row by row, after a symbol atom: the
+     * column is the pattern, as over the whole column (#2023) */
+    if (!str_atom_arg(pattern, &np, &nl) ||
+        __builtin_expect((pattern->attrs & RAY_ATTR_SYM_COLCELL) && pattern->type == -RAY_SYM &&
+                         hay->type == -RAY_SYM && !(hay->attrs & RAY_ATTR_SYM_COLCELL), 0))
         return ray_error("type", "str-find: pattern must be string or symbol atom");
     str_needle_t search = { np, nl };
 

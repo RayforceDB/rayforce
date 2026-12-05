@@ -160,6 +160,8 @@ Splits a string or symbol at each occurrence of the delimiter, a string atom, an
 
 Returns the first 0-based byte index of `needle` in each string or symbol value. The search is a literal substring match: `?`, `*`, `[`, `]` and `.` are ordinary bytes with no special meaning; use [`like`](#like) for glob patterns. A missing substring returns `0Nl`, matching the collection `find` convention for "not found". Empty `needle` returns `0`. Large string/symbol vectors run through the thread pool and poll cancellation between morsels.
 
+The needle is one string or symbol atom. A vector needle is a `type` error, and so is a symbol column as the needle after a symbol atom in a query, `(select {r: (str-find 'x s) from: t})`, however the atom is written: a literal, a name or a computed `(at ['x] 0)`, in a `select` output, under `where:` and over splayed and parted tables ([#2023](https://github.com/RayforceDB/rayforce/issues/2023)). Over no kept row or an empty table an atom no lambda gives raises it too, while one a lambda gives, `(f)`, is not evaluated there and the answer has no row, as before. The refusal follows the column's cell itself, so a fresh copy of it made inside a lambda, `(fn [c] (str-find 'x (de (ser c))))`, is one symbol and is searched as one.
+
 ```lisp
 (str-find "banana" "na")
 ; 2

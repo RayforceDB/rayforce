@@ -1,0 +1,25 @@
+;; @requires: posix  (parted and splayed fixtures under /tmp, cleaned through a POSIX shell via .sys.exec)
+;; str-find with a symbol atom first and a symbol column second over parted
+;; and splayed tables (#2023): the type error on every spelling of the atom,
+;; under where:, over a partition the where: on date keeps and over none.
+(set R (format "/tmp/rfl_str_find_sym_atom_parted_2023_%" (get (.sys.info) 'pid)))
+(.sys.exec (format "rm -rf %" R)) -- 0
+(.db.splayed.set (format "%/2024.01.01/t/" R) (table [s n] (list ['x 'y] [1 2])) (format "%/.sym" R))
+(.db.splayed.set (format "%/2024.01.02/t/" R) (table [s n] (list ['x] [3])) (format "%/.sym" R))
+(set P (.db.parted.get (format "%/" R) 't))
+(.db.splayed.set (format "%/sp/t/" R) (table [s n] (list ['x 'y 'x] [1 2 3])) (format "%/sp/.sym" R))
+(set S (.db.splayed.get (format "%/sp/t/" R) (format "%/sp/.sym" R)))
+(set xs 'x)
+(select {r: (str-find 'x s) from: P}) !- type
+(select {r: (str-find xs s) from: P}) !- type
+(select {r: (str-find (at ['x] 0) s) from: P}) !- type
+(select {r: (str-find (at ['x] 0) s) from: P where: (> n 1)}) !- type
+(select {r: (str-find (at ['x] 0) s) from: P where: (== date 2024.01.02)}) !- type
+(select {r: (str-find (at ['x] 0) s) from: P where: (== date 2025.01.01)}) !- type
+(select {r: (str-find (at ['x] 0) s) from: S}) !- type
+(select {r: (str-find (at ['x] 0) s) from: S where: (> n 9)}) !- type
+(at (try (select {r: (str-find (at ['x] 0) s) from: P}) (fn [e] e)) 'msg) -- "str-find: pattern must be string or symbol atom"
+;; unchanged: the column first
+(value (select {r: (str-find s (at ['x] 0)) from: P})) -- (list [0 0Nl 0])
+(value (select {r: (str-find s 'x) from: S where: (> n 1)})) -- (list [0Nl 0])
+(.sys.exec (format "rm -rf %" R)) -- 0
