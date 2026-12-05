@@ -28,6 +28,28 @@ parameter and remain visible after the `do`:
 ((fn [x] (do (let x 20)) x) 10) ; 20
 ```
 
+## A name in call position
+
+A call's head is the value its name holds. A name holding a symbol is not
+looked up again: the call raises `type`, naming the head and the symbol, at
+the top level, in a function and in every query clause (`select` outputs,
+`where:`, `by:`, `update`). Bind the function itself instead:
+
+```lisp
+(set k 'count)
+(k [1 2])     ; type: head k holds the symbol 'count, which is not callable
+(set k count)
+(k [1 2])     ; 2
+```
+
+A symbol written or computed in call position, such as `('f 1)`,
+`((quote f) 1)` or `((as 'sym "f") 1)`, and a dotted name whose path holds a
+symbol still call the function that symbol names at the top level and in a
+query; inside a function such a head raises `type` (`head is not callable,
+got sym`). An argument list of an IPC request, live or replayed from the
+journal, keeps the request rule: a name there holding a symbol calls what
+the symbol names, and the list stays data when the symbol names nothing.
+
 `while` does not push a frame on either route: a `let` in its body belongs to
 the enclosing frame. A later `let` of the same name in that frame changes the
 value subsequent reads see.

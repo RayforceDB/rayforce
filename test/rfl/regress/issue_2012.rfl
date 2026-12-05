@@ -1,0 +1,63 @@
+;; #2012: a call whose head is a name holding a symbol was answered by looking
+;; the symbol up as a name when interpreted, and refused as "head is not
+;; callable, got sym" when compiled; neither error named the head.  Both
+;; routes now refuse it with a type error that names the head and the symbol.
+(set msg (fn [e] (at e 'msg)))
+(set k 'count)
+(k [1 2]) !- type
+(try (k [1 2]) msg) -- "head k holds the symbol 'count, which is not callable"
+(set f (fn [] (k [1 2])))
+(f) !- type
+(try (f) msg) -- "head k holds the symbol 'count, which is not callable"
+;; a parameter and a let holding a symbol
+(try ((fn [h] (h [1 2])) 'count) msg) -- "head h holds the symbol 'count, which is not callable"
+(try ((fn [] (let z 'count) (z [1 2]))) msg) -- "head z holds the symbol 'count, which is not callable"
+;; the issue's second case: a builtin's name rebound to a symbol
+(set key0 key)
+(set g (fn [] (do (set key 'trades) null)))
+(g)
+(try (key {a: 1}) msg) -- "head key holds the symbol 'trades, which is not callable"
+(try ((fn [] (key {a: 1}))) msg) -- "head key holds the symbol 'trades, which is not callable"
+(set key key0)
+(key {a: 1}) -- ['a]
+;; from text
+(try (eval (parse "(k [1 2])")) msg) -- "head k holds the symbol 'count, which is not callable"
+
+;; query routes: an output, where:, by:, update, keyed update, in a function
+(set t (table [g a] (list [1 1 2] [1 2 3])))
+(set s 'sum)
+(try (select {r: (k a) from: t}) msg) -- "head k holds the symbol 'count, which is not callable"
+(try (select {r: (sum a) from: t where: (k a)}) msg) -- "head k holds the symbol 'count, which is not callable"
+(try (select {r: (s a) by: g from: t}) msg) -- "head s holds the symbol 'sum, which is not callable"
+(try (select {r: (sum a) by: {x: (k a)} from: t}) msg) -- "head k holds the symbol 'count, which is not callable"
+(try (update {r: (k a) from: t}) msg) -- "head k holds the symbol 'count, which is not callable"
+(try (update {r: (s a) by: g from: t}) msg) -- "head s holds the symbol 'sum, which is not callable"
+(try ((fn [h] (select {r: (h a) by: g from: t})) 'sum) msg) -- "head h holds the symbol 'sum, which is not callable"
+(try ((fn [h] (select {r: (sum a) where: (h a) from: t})) 'count) msg) -- "head h holds the symbol 'count, which is not callable"
+(try ((fn [h] (update {r: (h a) from: t})) 'count) msg) -- "head h holds the symbol 'count, which is not callable"
+
+;; every other head answers as before: a name bound to a builtin or a
+;; lambda, a symbol the head computes, a dotted path to a name
+(set cnt count)
+(cnt [1 2 3]) -- 3
+((fn [] (cnt [1 2 3]))) -- 3
+(set inc (fn [v] (+ v 1)))
+(inc 1) -- 2
+((fn [] (inc 1))) -- 2
+('inc 1) -- 2
+((quote inc) 1) -- 2
+((first ['inc]) 1) -- 2
+((as 'sym "inc") 1) -- 2
+(eval (list 'count [1 2])) -- 2
+(set D {f: inc})
+(D.f 1) -- 2
+(at (select {r: (cnt a) from: t}) 'r) -- [3]
+(at (select {r: ('inc a) from: t}) 'r) -- [2 3 4]
+(at (select {r: ((quote as) 'F64 a) from: t}) 'r) -- [1.0 2.0 3.0]
+;; a computed symbol head inside a function keeps its plain error
+((fn [] ('inc 1))) !- type
+(try ((fn [] ('inc 1))) msg) -- "head is not callable, got sym"
+;; heads that are not callable keep theirs
+(set n 5)
+(try (n 1) msg) -- "head is not callable, got i64"
+(try ((fn [] (n 1))) msg) -- "head is not callable, got i64"

@@ -667,9 +667,9 @@
 (set Dz {g: hz})
 (select {by: {k: (Dz.g)} from: Mrn}) !- name
 (select {by: {k: (Dz.g)} from: Prn}) !- name
-;; or by a name bound to the helper's name
+;; a name holding the helper's name is refused, not looked up again (#2012)
 (set gy 'hy)
-(select {by: {k: (gy 0)} from: Prn}) -- (select {by: {k: (gy 0)} from: Mrn})
+(select {by: {k: (gy 0)} from: Prn}) !- type
 (set __row [1 1 2 2 3 3 3])
 (select {by: {k: __row} from: Prn}) -- (select {by: {k: __row} from: Mrn})
 (count (select {by: {k: __row} from: Prn})) -- 3
@@ -684,7 +684,7 @@
 (select {by: {k: (getv rname)} from: Prn}) -- (select {by: {k: (getv rname)} from: Mrn})
 (count (select {by: {k: (getv rname)} from: Prn})) -- 3
 (set getq 'resolve)
-(select {by: {k: (getq rname)} from: Prn}) -- (select {by: {k: (getq rname)} from: Mrn})
+(select {by: {k: (getq rname)} from: Prn}) !- type
 (set evq eval)
 (set paq parse)
 (select {by: {k: (evq (paq "__row"))} from: Prn}) -- (select {by: {k: (evq (paq "__row"))} from: Mrn})
