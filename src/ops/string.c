@@ -1240,11 +1240,19 @@ void ray_sym_strlen_into(ray_t* input, ray_t* result) {
     if (atomic_load_explicit(&c.any_null, memory_order_relaxed))
         result->attrs |= RAY_ATTR_HAS_NULLS;
 }
+/* Rows that are neither STR nor SYM: the row loops of the unary string
+ * ops would read them as symbol ids, so the builtin answers instead.  An
+ * empty column has no rows to misread and keeps its empty answer. */
+static inline bool not_text_rows(const ray_t* v) {
+    return v->type != RAY_STR && v->type != RAY_SYM && v->len > 0;
+}
+
 ray_t* exec_strlen(ray_graph_t* g, ray_op_t* op) {
     ray_t* input = exec_node(g, op_child(g, op, 0));
     if (!input || RAY_IS_ERR(input)) return input;
-    /* An atom's len aliases its payload; see exec_string_unary. */
-    if (input->type < 0) {
+    /* An atom's len aliases its payload, and a vector that is neither STR
+     * nor SYM is no text; see exec_string_unary. */
+    if (input->type < 0 || not_text_rows(input)) {
         ray_t* r = ray_strlen_fn(input);
         ray_release(input);
         return r;
@@ -2047,8 +2055,11 @@ ray_t* exec_string_unary(ray_graph_t* g, ray_op_t* op) {
     if (!input || RAY_IS_ERR(input)) return input;
     /* A literal (`(trim " ab")`) arrives as an atom, whose len field
      * aliases its payload: the loop below read that many rows past it.
-     * The builtin answers an atom as one value. */
-    if (input->type < 0) {
+     * The builtin answers an atom as one value.  A vector that is neither
+     * STR nor SYM (a LIST or numeric column) goes to the builtin too: the
+     * loop below would read its cells as symbol ids, where the builtin
+     * gives the type error. */
+    if (RAY_UNLIKELY(input->type < 0 || not_text_rows(input))) {
         ray_t* r = op->opcode == OP_UPPER ? ray_upper_fn(input)
                  : op->opcode == OP_LOWER ? ray_lower_fn(input)
                  :                          ray_trim_fn(input);
@@ -2494,8 +2505,9 @@ ray_t* exec_substr(ray_graph_t* g, ray_op_t* op) {
     ray_t* len_v = exec_node(g, op_node(g, ext->third_in));
     if (!len_v || RAY_IS_ERR(len_v)) { ray_release(input); ray_release(start_v); return len_v; }
 
-    /* An atom's len aliases its payload; see exec_string_unary. */
-    if (input->type < 0) {
+    /* An atom's len aliases its payload, and a vector that is neither STR
+     * nor SYM is no text; see exec_string_unary. */
+    if (RAY_UNLIKELY(input->type < 0 || not_text_rows(input))) {
         ray_t* args[3] = { input, start_v, len_v };
         ray_t* r = ray_substr_fn(args, 3);
         ray_release(input); ray_release(start_v); ray_release(len_v);
