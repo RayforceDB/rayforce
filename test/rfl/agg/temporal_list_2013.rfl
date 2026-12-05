@@ -1,0 +1,73 @@
+;; An aggregate of a LIST whose cells are atoms of one temporal type answers
+;; as the vector of those cells does: same value, same type, nulls as the
+;; vector treats them (#2013).  Each line compares the list form with the
+;; vector form (concat) and pins the value.
+(set a 2026.01.01) (set b 2026.01.02)
+(set ta 2026.01.03D10:00:00.000000000) (set tb 2026.01.01D00:00:00.000000000)
+(set ma 10:00:00.000) (set mb 09:00:00.000)
+(set sa 1D00:00:00.000000000) (set sb 0D00:00:01.000000000)
+
+;; max and min, every temporal type
+(max (list a b)) -- (max (concat a b))
+(max (list a b)) -- 2026.01.02
+(min (list a b)) -- 2026.01.01
+(max (list ta tb)) -- 2026.01.03D10:00:00.000000000
+(min (list ta tb)) -- (min (concat ta tb))
+(max (list ma mb)) -- 10:00:00.000
+(min (list ma mb)) -- (min (concat ma mb))
+(max (list sa sb)) -- 1D00:00:00.000000000
+(min (list sa sb)) -- (min (concat sa sb))
+(type (min (list sa sb))) -- 'timespan
+
+;; one cell, longer lists, nulls skipped, all null is the type's null
+(max (list a)) -- 2026.01.01
+(min (list ta)) -- (min (enlist ta))
+(max (list a 0Nd b 2025.12.31)) -- 2026.01.02
+(min (list 0Nt ma mb)) -- 09:00:00.000
+(max (list 0Nn -1D00:00:00.000000000)) -- -1D00:00:00.000000000
+(max (list 0Nd 0Nd)) -- 0Nd
+(min (list 0Np)) -- (min (enlist 0Np))
+(type (max (list 0Nn 0Nn))) -- 'timespan
+(min (as 'LIST (+ 2026.01.01 (til 1000)))) -- 2026.01.01
+(max (as 'LIST (+ 2026.01.01 (til 1000)))) -- 2028.09.26
+
+;; the other aggregates whose vector form answers
+(avg (list a b)) -- (avg (concat a b))
+(avg (list 0Nd)) -- 0Nf
+(avg (list sa sb)) -- 0D12:00:00.500000000
+(med (list a b 2026.01.05)) -- (med (concat a (concat b 2026.01.05)))
+(med (list 0Nd a b)) -- (med (concat 0Nd (concat a b)))
+(med (list sa sb)) -- (med (concat sa sb))
+(sum (list sa sb)) -- 1D00:00:01.000000000
+(sum (list sa 0Nn)) -- (sum (concat sa 0Nn))
+(dev (list sa sb)) -- (dev (concat sa sb))
+(stddev (list ta tb)) -- (stddev (concat ta tb))
+(dev_pop (list ma mb)) -- (dev_pop (concat ma mb))
+(var (list ma mb)) -- (var (concat ma mb))
+(var_pop (list a b)) -- (var_pop (concat a b))
+
+;; in a select, by: and update, as a list of numbers is
+(at (select {m: (max (list a b)) from: (table [k] (list ['x 'y 'x]))}) 'm) -- [2026.01.02]
+(at (select {m: (min (list ta tb)) from: (table [k] (list ['x 'y 'x])) by: k}) 'm) -- [2026.01.01D00:00:00.000000000 2026.01.01D00:00:00.000000000]
+(at (update {m: (max (list ma mb)) from: (table [k] (list ['x 'y 'x]))}) 'm) -- [10:00:00.000 10:00:00.000 10:00:00.000]
+(at (update {m: (min (list sa sb)) from: (table [k n] (list ['x 'y 'x] [1 2 3])) where: (> n 1)}) 'm) -- [0Nn 0D00:00:01.000000000 0D00:00:01.000000000]
+(count (select {from: (table [n] (list [1 2 3])) where: (== (max (list a b)) b)})) -- 3
+
+;; where the vector form raises, or the cells are of more than one type, the
+;; list keeps its own error
+(sum (list a b)) !- type
+(prod (list sa sb)) !- type
+(all (list a b)) !- type
+(any (list ma mb)) !- type
+(max (list a ta)) !- type
+(min (list ma sa)) !- type
+(max (list a 0Nl)) !- type
+(max (list 1 a)) !- type
+(med (list 0Nl a)) !- type
+(at (try (max (list a 1)) (fn [e] e)) 'msg) -- "max: list elements must be numeric, got date"
+(at (try (med (list 0Nl a)) (fn [e] e)) 'msg) -- "med: list elements must be numeric, got date"
+
+;; a list of numbers answers as before
+(max (list 1 5 3)) -- 5
+(min (list 2.5 1 0N)) -- 1.0
+(med (list 0Nn 0Nn)) -- 0Nf
