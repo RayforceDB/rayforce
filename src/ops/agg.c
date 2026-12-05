@@ -940,6 +940,32 @@ bool ray_zone_dir_int_sum128(ray_t* encv, int64_t* hi, uint64_t* lo, int64_t* nn
     return true;
 }
 
+/* A LIST (cells e, n of them) holding `el`, a cell that is not a number,
+ * answers as the vector of its cells does, `fn` of that vector, when every
+ * cell is an atom of one temporal type (DATE, TIME, TIMESTAMP, TIMESPAN)
+ * and the vector has an answer (#2013).  Else it raises the list's own type
+ * error, which names `el`.  Most callers check the first cell before their
+ * loop, so the loop over a list of numbers stays as it was. */
+__attribute__((noinline, cold))
+static ray_t* agg_list_not_numeric(ray_t** e, int64_t n, ray_t* el,
+                                   ray_t* (*fn)(ray_t*), const char* name) {
+    int8_t t = (int8_t)-e[0]->type;
+    bool temporal = t == RAY_DATE || t == RAY_TIME || t == RAY_TIMESTAMP || t == RAY_TIMESPAN;
+    for (int64_t i = 1; temporal && i < n; i++)
+        temporal = e[i] && e[i]->type == -t;
+    if (temporal) {
+        ray_t* v = ray_vec_new(t, n);
+        if (!v || RAY_IS_ERR(v)) return v ? v : ray_error("oom", NULL);
+        v->len = n;
+        for (int64_t i = 0; i < n; i++) store_typed_elem(v, i, e[i]);
+        ray_t* r = fn(v);
+        ray_release(v);
+        if (!r || !RAY_IS_ERR(r)) return r;
+        ray_error_free(r);
+    }
+    return ray_error("type", "%s: list elements must be numeric, got %s", name, ray_type_name(el->type));
+}
+
 ray_t* ray_sum_fn(ray_t* x) {
     if (x->type == RAY_TIMESPAN) {
         ray_t* counts = ray_vec_from_raw(RAY_I64, ray_data(x), x->len);
@@ -1009,6 +1035,7 @@ ray_t* ray_sum_fn(ray_t* x) {
     int64_t len = ray_len(x);
     if (len == 0) return make_i64(0);
     ray_t** elems = (ray_t**)ray_data(x);
+    if (!is_numeric(elems[0])) return agg_list_not_numeric(elems, len, elems[0], ray_sum_fn, "sum");
     int has_float = 0;
     double fsum = 0.0;
     int64_t isum = 0;
@@ -1268,6 +1295,7 @@ ray_t* ray_avg_fn(ray_t* x) {
     /* the answer for every empty vector but a TIMESPAN one (#1790) */
     if (len == 0) return ray_typed_null(-RAY_F64);
     ray_t** elems = (ray_t**)ray_data(x);
+    if (!is_numeric(elems[0])) return agg_list_not_numeric(elems, len, elems[0], ray_avg_fn, "avg");
     double sum = 0.0;
     int64_t cnt = 0;
     for (int64_t i = 0; i < len; i++) {
@@ -1348,6 +1376,7 @@ ray_t* ray_min_fn(ray_t* x) {
     int64_t len = ray_len(x);
     if (len == 0) return ray_error("domain", "min: empty list has no minimum");
     ray_t** elems = (ray_t**)ray_data(x);
+    if (!is_numeric(elems[0])) return agg_list_not_numeric(elems, len, elems[0], ray_min_fn, "min");
     int has_float = 0, found = 0;
     double fmin = 0; int64_t imin = 0;
     for (int64_t i = 0; i < len; i++) {
@@ -1420,6 +1449,7 @@ ray_t* ray_max_fn(ray_t* x) {
     int64_t len = ray_len(x);
     if (len == 0) return ray_error("domain", "max: empty list has no maximum");
     ray_t** elems = (ray_t**)ray_data(x);
+    if (!is_numeric(elems[0])) return agg_list_not_numeric(elems, len, elems[0], ray_max_fn, "max");
     int has_float = 0, found = 0;
     double fmax = 0; int64_t imax = 0;
     for (int64_t i = 0; i < len; i++) {
@@ -1639,7 +1669,12 @@ static ray_t* med_f64(ray_t* x) {
         int64_t cnt_l = 0;
         for (int64_t i = 0; i < len; i++) {
             if (ray_is_atom(elems[i]) && RAY_ATOM_IS_NULL(elems[i])) continue;
-            if (!is_numeric(elems[i])) { ray_release(scratch); return ray_error("type", "med: list elements must be numeric, got %s", ray_type_name(elems[i]->type)); }
+            /* nulls are skipped first, so a list of null cells is
+             * answered here, and the error names this cell */
+            if (!is_numeric(elems[i])) {
+                ray_release(scratch);
+                return agg_list_not_numeric(elems, len, elems[i], ray_med_fn, "med");
+            }
             vals[cnt_l++] = as_f64(elems[i]);
         }
         scratch->len = cnt_l;
@@ -1981,6 +2016,11 @@ static ray_t* var_stddev_core(ray_t* x, int sample, int take_sqrt) {
         int64_t len = ray_len(x);
         if (len == 0) return ray_typed_null(-RAY_F64);
         ray_t** elems = (ray_t**)ray_data(x);
+        if (!is_numeric(elems[0]))
+            return agg_list_not_numeric(elems, len, elems[0],
+                                        take_sqrt ? (sample ? ray_stddev_fn : ray_stddev_pop_fn)
+                                                  : (sample ? ray_var_fn : ray_var_pop_fn),
+                                        "var/stddev");
         /* Use a fresh f64 vec as a scratch buffer so we reuse the vec path's cleanup. */
         scratch = ray_vec_new(RAY_F64, len);
         if (RAY_IS_ERR(scratch)) return scratch;

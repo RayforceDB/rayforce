@@ -544,6 +544,15 @@ Aggregation functions reduce vectors to scalar values. Functions marked **aggr**
 | `quantile` | binary | aggr | Exact linear-interpolated quantile; probability is `0.0..1.0`; a vector of another type than numbers and temporals is a type error, empty or not | `(quantile [1 2 3 4] 0.5)` → `2.5` |
 | `percentile` | binary | aggr | Exact linear-interpolated percentile; probability is `0..100` | `(percentile [1 2 3 4] 50)` → `2.5` |
 
+A `LIST` whose cells are all atoms of one temporal type (DATE, TIME,
+TIMESTAMP or TIMESPAN) is reduced by `min`, `max`, `avg`, `med`, `dev`,
+`stddev`, `dev_pop`, `var`, `var_pop` and `sum` as the vector of those cells
+is, with the same value, type and nulls: `(max (list 2026.01.01 2026.01.02))`
+is `2026.01.02`, as `(max (concat 2026.01.01 2026.01.02))` is. Where the
+vector form is a `type` error (`sum` of DATEs, `prod`, `all`, `any`), or the
+cells have more than one type (`(max (list 2026.01.01 2026.01.02D00:00:00.000000000))`,
+`(max (list 2026.01.01 1))`), the list is the `type` error it was.
+
 Numeric reducers skip nulls where applicable. Pairwise binary reducers skip a row when either vector input is null. Inside `select`/`by:`, these reducers lower to morsel-based DAG aggregation paths that can run in parallel and poll for cancellation.
 
 ```lisp

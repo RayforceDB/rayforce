@@ -456,6 +456,15 @@ boolean vector, element by element, as on a typed vector.
 
 Aggregation functions reduce a vector to a single scalar. They carry the `FN_AGGR` flag and are recognized by the `select`/`update` query planner for group-by operations.
 
+A `LIST` whose cells are all atoms of one temporal type (DATE, TIME,
+TIMESTAMP or TIMESPAN) is reduced by `min`, `max`, `avg`, `med`, `dev`,
+`stddev`, `dev_pop`, `var`, `var_pop` and `sum` as the vector of those cells
+is, with the same value, type and nulls: `(max (list 2026.01.01 2026.01.02))`
+is `2026.01.02`, as `(max (concat 2026.01.01 2026.01.02))` is. Where the
+vector form is a `type` error (`sum` of DATEs, `prod`, `all`, `any`), or the
+cells have more than one type (`(max (list 2026.01.01 2026.01.02D00:00:00.000000000))`,
+`(max (list 2026.01.01 1))`), the list is the `type` error it was.
+
 ### `(sum x)` — aggregate
 
 Sum of all elements.
