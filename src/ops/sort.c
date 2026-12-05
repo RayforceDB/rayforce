@@ -3613,6 +3613,14 @@ ray_t* topk_take_vec(ray_t* v, int64_t k, uint8_t desc) {
     if (ray_is_lazy(v)) v = ray_lazy_materialize(v);
     if (!ray_is_vec(v)) {
         if (ray_is_empty_list(v)) { ray_retain(v); return v; }   /* (list) in, (list) out (#1790) */
+        /* a LIST of atoms of one numeric or temporal type as its vector (#2018) */
+        ray_t* u = v->type == RAY_LIST ? ray_atoms_uniform_vec((ray_t**)ray_data(v), ray_len(v)) : NULL;
+        if (u && RAY_IS_ERR(u)) return u;
+        if (u) {
+            ray_t* r = topk_take_vec(u, k, desc);
+            ray_release(u);
+            return r;
+        }
         return ray_error("type", "top/bot expects a vector");
     }
     int64_t len = ray_len(v);

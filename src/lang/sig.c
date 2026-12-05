@@ -248,9 +248,9 @@ static const ray_sig_entry_t sigs[] = {
     {"binr", "(binr <sorted: I64 vector> <value: i64 atom or I64 vector>)",
      "Binary search — right boundary (sorted input)"},
     {"top", "(top <x: vector> <n: int>)",
-     "Largest N elements (descending)"},
+     "Largest N elements (descending); a `LIST` of atoms of one numeric or temporal type as its vector"},
     {"bot", "(bot <x: vector> <n: int>)",
-     "Smallest N elements (ascending)"},
+     "Smallest N elements (ascending); a `LIST` of atoms of one numeric or temporal type as its vector"},
     {"take", "(take <collection: vector, list, str, dict or table> <count: int, or a [start amount] range>)",
      "Take first N elements (negative N takes from end); past the length it cycles"},
     /* docs:  (`select … take:` stops at the table's length). A float or boolean count is a `type` error, as for `drop`. A parted table handle (`.db.parted.get`) is taken as its flat table: the same rows `(at table (til n))` returns, cycling past the row count */

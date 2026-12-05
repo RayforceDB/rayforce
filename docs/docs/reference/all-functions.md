@@ -212,7 +212,7 @@ Every builtin registered in `src/` in this checkout, by arity, with its one-line
 | `at` | Index a collection; vector keys batch dictionary lookups. A typed vector indexed by an integer vector keeps its type: a null or out-of-range index gives the type's null (`false`/`0x00` for BOOL/U8) |
 | `bin` | Binary search — left boundary (sorted input) |
 | `binr` | Binary search — right boundary (sorted input) |
-| `bot` | Smallest N elements (ascending) |
+| `bot` | Smallest N elements (ascending); a `LIST` of atoms of one numeric or temporal type as its vector |
 | `concat` | Join two atoms, vectors or lists, mixed types giving a list |
 | `cov` | Population covariance over paired non-null numeric inputs |
 | `cross` | Cartesian product as pairs |
@@ -259,7 +259,7 @@ Every builtin registered in `src/` in this checkout, by arity, with its one-line
 | `str-join` | Join string/symbol atoms, vectors, or lists with a delimiter |
 | `table` | Create table from column names and list of vectors |
 | `take` | Take first N elements (negative N takes from end); past the length it cycles |
-| `top` | Largest N elements (descending) |
+| `top` | Largest N elements (descending); a `LIST` of atoms of one numeric or temporal type as its vector |
 | `trunc` | Floor a DATE, TIME or TIMESTAMP (atom or vector) to the start of the calendar or clock unit that holds it |
 | `try` | Error handling: (try expr handler-fn-or-fallback-value); the handler gets the raised value, or `{code msg}` for an engine error (`usage` when it is about a builtin's call, `trace`, its frames, when it was raised inside a function, `remote`, the frames of a server it came back from) |
 | `unify` | A two-element list of both values, as given (no merge, no type coercion) |
@@ -546,9 +546,15 @@ Aggregation functions reduce vectors to scalar values. Functions marked **aggr**
 
 A `LIST` whose cells are all atoms of one temporal type (DATE, TIME,
 TIMESTAMP or TIMESPAN) is reduced by `min`, `max`, `avg`, `med`, `dev`,
-`stddev`, `dev_pop`, `var`, `var_pop` and `sum` as the vector of those cells
-is, with the same value, type and nulls: `(max (list 2026.01.01 2026.01.02))`
-is `2026.01.02`, as `(max (concat 2026.01.01 2026.01.02))` is. Where the
+`stddev`, `dev_pop`, `var`, `var_pop`, `sum`, `quantile`, `percentile`, `top`
+and `bot` as the vector of those cells is, with the same value, type and
+nulls: `(max (list 2026.01.01 2026.01.02))` is `2026.01.02`, as
+`(max (concat 2026.01.01 2026.01.02))` is. `top` and `bot` take a `LIST` of
+atoms of one numeric type the same way: `(top (list 1i 3i) 1)` is the I32
+vector `[3]`, as `(top (concat 1i 3i) 1)` is; on a `LIST` of mixed cells
+they stay a `type` error. One exception keeps another type: `med`,
+`quantile` and `percentile` of a `LIST` of TIMESPAN nulls only answer `0Nf`,
+where the vector answers `0Nn` ([#2016](https://github.com/RayforceDB/rayforce/issues/2016)). Where the
 vector form is a `type` error (`sum` of DATEs, `prod`, `all`, `any`), or the
 cells have more than one type (`(max (list 2026.01.01 2026.01.02D00:00:00.000000000))`,
 `(max (list 2026.01.01 1))`), the list is the `type` error it was.
@@ -767,8 +773,8 @@ Sort vectors, compute sort indices, and rank elements.
 | `iasc` | unary | — | Indices that would sort ascending (grade up) | `(iasc [30 10 20])` → `[1 2 0]` |
 | `idesc` | unary | — | Indices that would sort descending (grade down) | `(idesc [30 10 20])` → `[0 2 1]` |
 | `rank` | unary | — | Rank of each element (0-based) | `(rank [30 10 20])` → `[2 0 1]` |
-| `top` | binary | aggr | Largest N elements (descending) | `(top [5 1 9 3] 2)` → `[9 5]` |
-| `bot` | binary | aggr | Smallest N elements (ascending) | `(bot [5 1 9 3] 2)` → `[1 3]` |
+| `top` | binary | aggr | Largest N elements (descending); a `LIST` of atoms of one numeric or temporal type as its vector | `(top [5 1 9 3] 2)` → `[9 5]` |
+| `bot` | binary | aggr | Smallest N elements (ascending); a `LIST` of atoms of one numeric or temporal type as its vector | `(bot [5 1 9 3] 2)` → `[1 3]` |
 | `xasc` | binary | — | Sort table ascending by column(s) | `(xasc trades 'price)` |
 | `xdesc` | binary | — | Sort table descending by column(s) | `(xdesc trades 'price)` |
 | `xrank` | binary | — | Assign N rank buckets (quantile ranking) | `(xrank 4 [10 20 30 40])` → `[0 1 2 3]` |

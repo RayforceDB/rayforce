@@ -1,0 +1,50 @@
+;; quantile, percentile, top and bot of a LIST whose cells are atoms of one
+;; numeric or temporal type answer as the vector of those cells does (#2018).
+(set a 2026.01.01) (set b 2026.01.03) (set c 2026.01.02)
+(set ta 2026.01.03D10:00:00.000000000) (set tb 2026.01.01D00:00:00.000000000)
+(set ma 10:00:00.000) (set mb 09:00:00.000)
+(set sa 1D00:00:00.000000000) (set sb 0D00:00:01.000000000)
+
+;; quantile and percentile of temporal cells
+(quantile (list a b) 0.5) -- (quantile (concat a b) 0.5)
+(quantile (list a b) 0.5) -- 9498.0
+(percentile (list a b) 50) -- 9498.0
+(quantile (list ta tb) 0.25) -- (quantile (concat ta tb) 0.25)
+(percentile (list ma 0Nt mb) 90) -- (percentile (concat ma (concat 0Nt mb)) 90)
+(quantile (list sa sb) 0.5) -- 0D12:00:00.500000000
+(type (percentile (list sa sb) 50)) -- 'timespan
+(quantile (list 0Nd a) 0.5) -- (quantile (concat 0Nd a) 0.5)
+
+;; top and bot of temporal cells
+(top (list a b c) 1) -- [2026.01.03]
+(bot (list a b c) 1) -- [2026.01.01]
+(top (list a b c) 2) -- (top (concat a (concat b c)) 2)
+(bot (list ta tb) 5) -- (bot (concat ta tb) 5)
+(top (list ma 0Nt mb) 2) -- (top (concat ma (concat 0Nt mb)) 2)
+(bot (list sa sb) 1) -- [0D00:00:01.000000000]
+(top (list a) 0) -- (top (enlist a) 0)
+
+;; top and bot of numeric cells, as the vector of them
+(top (list 1 3 2) 1) -- [3]
+(bot (list 1 3 2) 2) -- [1 2]
+(top (list 1.5 -2.0 0Nf) 2) -- (top [1.5 -2.0 0Nf] 2)
+(top (list 1i 3i) 1) -- (top (concat 1i 3i) 1)
+(bot (list 4h -3h 0Nh) 1) -- (bot (concat 4h (concat -3h 0Nh)) 1)
+(top (list true false) 1) -- (top (concat true false) 1)
+(top (list 3.5e 2e) 5) -- (top (concat 3.5e 2e) 5)
+
+;; in a select and an update
+(at (select {q: (quantile (list a b) 0.5) from: (table [k] (list ['x 'y]))}) 'q) -- [9498.0]
+(at (update {q: (percentile (list ta tb) 50) from: (table [k] (list ['x 'y]))}) 'q) -- (take (percentile (concat ta tb) 50) 2)
+
+;; mixed cells keep the list's answer or error
+(quantile (list 1 2.5) 0.5) -- 1.75
+(quantile (list a 1) 0.5) !- type
+(quantile (list a ta) 0.5) !- type
+(top (list 1 2.5) 1) !- type
+(top (list a ta) 1) !- type
+(bot (list 'a 'b) 1) !- type
+(at (try (quantile (list 0Nl a) 0.5) (fn [e] e)) 'msg) -- "quantile: list elements must be numeric, got date"
+;; a list of null durations is answered as before
+(quantile (list 0Nn 0Nn) 0.5) -- 0Nf
+(top (list) 1) -- (list)

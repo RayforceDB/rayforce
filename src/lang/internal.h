@@ -919,6 +919,10 @@ ray_t* ray_graph_var_expand_fn(ray_t** args, int64_t n);
  * released); any other list is returned as it is: an atomic op over a
  * LIST yields a vector when its results are uniform booleans. */
 ray_t* ray_list_collapse_bool(ray_t* list);
+/* The cells e[0..n) as a new vector of their type when they are all atoms
+ * of one numeric or temporal type; NULL when they are not, an error on oom
+ * (eval.c). */
+ray_t* ray_atoms_uniform_vec(ray_t** e, int64_t n);
 
 /* Convenience wrapper: atomic_map_binary with no DAG opcode */
 static inline ray_t* atomic_map_binary(ray_binary_fn fn, ray_t* left, ray_t* right) {

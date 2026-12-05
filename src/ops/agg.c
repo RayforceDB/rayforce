@@ -942,22 +942,16 @@ bool ray_zone_dir_int_sum128(ray_t* encv, int64_t* hi, uint64_t* lo, int64_t* nn
 
 /* A LIST (cells e, n of them) holding `el`, a cell that is not a number,
  * answers as the vector of its cells does, `fn` of that vector, when every
- * cell is an atom of one temporal type (DATE, TIME, TIMESTAMP, TIMESPAN)
- * and the vector has an answer (#2013).  Else it raises the list's own type
- * error, which names `el`.  Most callers check the first cell before their
- * loop, so the loop over a list of numbers stays as it was. */
+ * cell is an atom of one type (so a temporal one: DATE, TIME, TIMESTAMP,
+ * TIMESPAN) and the vector has an answer (#2013).  Else it raises the list's
+ * own type error, which names `el`.  Most callers check the first cell
+ * before their loop, so the loop over a list of numbers stays as it was. */
 __attribute__((noinline, cold))
 static ray_t* agg_list_not_numeric(ray_t** e, int64_t n, ray_t* el,
                                    ray_t* (*fn)(ray_t*), const char* name) {
-    int8_t t = (int8_t)-e[0]->type;
-    bool temporal = t == RAY_DATE || t == RAY_TIME || t == RAY_TIMESTAMP || t == RAY_TIMESPAN;
-    for (int64_t i = 1; temporal && i < n; i++)
-        temporal = e[i] && e[i]->type == -t;
-    if (temporal) {
-        ray_t* v = ray_vec_new(t, n);
-        if (!v || RAY_IS_ERR(v)) return v ? v : ray_error("oom", NULL);
-        v->len = n;
-        for (int64_t i = 0; i < n; i++) store_typed_elem(v, i, e[i]);
+    ray_t* v = ray_atoms_uniform_vec(e, n);
+    if (v && RAY_IS_ERR(v)) return v;
+    if (v) {
         ray_t* r = fn(v);
         ray_release(v);
         if (!r || !RAY_IS_ERR(r)) return r;
@@ -1830,6 +1824,23 @@ double ray_quantile_dbl_inplace(double* a, int64_t n, double q) {
     return lower + frac * (upper - lower);
 }
 
+static ray_t* quantile_core(ray_t* x, double q, const char* name);
+
+/* agg_list_not_numeric for quantile and percentile, whose answer also
+ * takes the probability q (#2018). */
+__attribute__((noinline, cold))
+static ray_t* quantile_list_not_numeric(ray_t* x, ray_t* el, double q, const char* name) {
+    ray_t* v = ray_atoms_uniform_vec((ray_t**)ray_data(x), ray_len(x));
+    if (v && RAY_IS_ERR(v)) return v;
+    if (v) {
+        ray_t* r = quantile_core(v, q, name);
+        ray_release(v);
+        if (!r || !RAY_IS_ERR(r)) return r;
+        ray_error_free(r);
+    }
+    return ray_error("type", "%s: list elements must be numeric, got %s", name, ray_type_name(el->type));
+}
+
 static ray_t* quantile_f64(ray_t* x, double q, const char* name) {
     if (RAY_IS_ERR(x)) return x;
     if (ray_is_atom(x)) {
@@ -1860,9 +1871,11 @@ static ray_t* quantile_f64(ray_t* x, double q, const char* name) {
         int64_t cnt_l = 0;
         for (int64_t i = 0; i < len; i++) {
             if (ray_is_atom(elems[i]) && RAY_ATOM_IS_NULL(elems[i])) continue;
+            /* nulls are skipped first, so a list of null cells is
+             * answered here, and the error names this cell */
             if (!is_numeric(elems[i])) {
                 ray_release(scratch);
-                return ray_error("type", "%s: list elements must be numeric, got %s", name, ray_type_name(elems[i]->type));
+                return quantile_list_not_numeric(x, elems[i], q, name);
             }
             vals[cnt_l++] = as_f64(elems[i]);
         }
