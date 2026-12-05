@@ -1,0 +1,112 @@
+;; @also-unfused
+;; The keyless split and bind of aggregates of one value (#2005): their
+;; hidden names are no name a user can write, where: runs once, an earlier
+;; aggregate output is read as its one value, and count of a non-string
+;; atom an aggregate gives is 1.
+(set t (table [k n] (list ['a 'b 'a] [1 2 3])))
+(set c 2) (set d 5) (set v3 [1 2 3]) (set sa "abc") (set sy 'q)
+
+;; a user's name like a hidden one: an output, a global, a column
+(value (select {__hb0: n r: (+ (sum c) n) from: t})) -- (list [1 2 3] [7 8 9])
+(value (select {__ha0: (sum n) r: (* (sum d) 2) from: t})) -- (list [6] [30])
+(do (set __ha0 100) (value (select {r: (* (sum c) __ha0) from: t}))) -- (list [600])
+(set th (table [__ha0 __hb0 n] (list [9 9 9] [8 8 8] [1 2 3])))
+(value (select {r: (* (sum c) 2) from: th})) -- (list [12])
+(value (select {r: (+ (sum c) n) from: th})) -- (list [7 8 9])
+
+;; where: is evaluated once, on both routes; running functions still read
+;; the whole table
+;; (each line runs the select and reads the counter, so it stands alone)
+(set wk (fn [x] (set cnt (+ cnt 1)) (> x 1)))
+(do (set cnt 0) (list (value (select {r: (+ (sum c) n) from: t where: (wk n)})) cnt)) -- (list (list [6 7]) 1)
+(do (set cnt 0) (list (value (select {r: (if (> n 1) (sum c) 0) from: t where: (wk n)})) cnt)) -- (list (list [4 4]) 1)
+;; controls, so before: the split route evaluated it once already; the
+;; outputs read running functions over the whole table; an aggregate of
+;; the rows
+(do (set cnt 0) (list (value (select {r: (* (sum c) 2) from: t where: (wk n)})) cnt)) -- (list (list [8]) 1)
+(value (select {r: (+ (sum c) (sums n)) from: t where: (> n 1)})) -- (list [7 10])
+(value (select {r: (+ (sum n) (sums n)) from: t where: (> n 1)})) -- (list [8 11])
+(do (set cnt 0) (list (value (select {r: (+ (sum n) n) from: t where: (wk n)})) cnt)) -- (list (list [7 8]) 1)
+
+;; an output naming an earlier aggregate output, or a constant beside it
+(value (select {a: (sum c) r: (* a 2) from: t})) -- (list [6] [12])
+(value (select {a: (sum c) r: (* a 2) from: t where: (> n 1)})) -- (list [4] [8])
+(value (select {a: (sum c) r: (+ a n) from: t})) -- (list [6 6 6] [7 8 9])
+(value (select {a: (sum c) r: 5 from: t})) -- (list [6] [5])
+;; controls, so before
+(value (select {a: (sum n) r: (* a 2) from: t})) -- (list [6] [12])
+(value (select {a: (sum n) r: 5 from: t})) -- (list [6] [5])
+
+;; count of an atom an aggregate or a call gives, not a string
+(value (select {r: (count (first v3)) from: t})) -- (list [1])
+(value (select {r: (count (sum c)) from: t})) -- (list [1])
+(value (select {r: (count (sum c)) by: k from: t})) -- (list ['a 'b] [1 1])
+(value (select {r: (count sy) from: t})) -- (list [1])
+(value (select {r: (count 2024.01.01) from: t})) -- (list [1])
+;; controls, so before: a string atom is the row count (each group's
+;; under by:), written, bound, or computed; an effectful call is not run
+;; to see its value; an atom by at
+(value (select {r: (count "abc") from: t})) -- (list [3])
+(value (select {r: (count sa) from: t})) -- (list [3])
+(value (select {r: (count (upper sa)) from: t})) -- (list [3])
+(value (select {r: (count (concat sa "xy")) from: t})) -- (list [3])
+(value (select {r: (count sa) by: k from: t})) -- (list ['a 'b] [2 1])
+(value (select {r: (count (first (guid 1))) from: t})) -- (list [3])
+(value (select {r: (count (at v3 1)) from: t})) -- (list [1])
+
+;; a column a cast names like a hidden name, beside a where: whose mask
+;; needs one too: no name is given twice (the mask took the aggregate's,
+;; and every row was kept)
+(set tc (table (as 'SYM ["__hb 0" "n"]) (list [9 9 9] [1 2 3])))
+(value (select {r: (+ (sum c) n) from: tc where: (> n 1)})) -- (list [6 7])
+;; 64 aggregates beside a where:, every hidden name taken
+(value (select {r: (+ n (+ (sum c) (+ (sum c) (+ (sum c) (+ (sum c) (+ (sum c) (+ (sum c) (+ (sum c) (+ (sum c) (+ (sum c) (+ (sum c) (+ (sum c) (+ (sum c) (+ (sum c) (+ (sum c) (+ (sum c) (+ (sum c) (+ (sum c) (+ (sum c) (+ (sum c) (+ (sum c) (+ (sum c) (+ (sum c) (+ (sum c) (+ (sum c) (+ (sum c) (+ (sum c) (+ (sum c) (+ (sum c) (+ (sum c) (+ (sum c) (+ (sum c) (+ (sum c) (+ (sum c) (+ (sum c) (+ (sum c) (+ (sum c) (+ (sum c) (+ (sum c) (+ (sum c) (+ (sum c) (+ (sum c) (+ (sum c) (+ (sum c) (+ (sum c) (+ (sum c) (+ (sum c) (+ (sum c) (+ (sum c) (+ (sum c) (+ (sum c) (+ (sum c) (+ (sum c) (+ (sum c) (+ (sum c) (+ (sum c) (+ (sum c) (+ (sum c) (+ (sum c) (+ (sum c) (+ (sum c) (+ (sum c) (+ (sum c) (+ (sum c) (sum c))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))) from: tc where: (> n 1)})) -- (list [258 259])
+
+;; where: errors are the select's own, on both routes
+(at (try (select {r: (+ (sum c) n) from: t where: (> zz 1)}) (fn [e] e)) 'code) -- 'schema
+(at (try (select {r: (+ (sum c) n) from: t where: (> zz 1)}) (fn [e] e)) 'msg) -- "column 'zz' not found"
+(at (try (select {r: (* (sum c) 2) from: t where: (> zz 1)}) (fn [e] e)) 'msg) -- "column 'zz' not found"
+(at (try (select {r: (+ (sum c) n) from: t where: n}) (fn [e] e)) 'msg) -- "where: WHERE must produce a bool mask or truthy scalar, got I64"
+;; controls, so before
+(at (try (select {r: (* (sum c) 2) from: t where: n}) (fn [e] e)) 'msg) -- "where: WHERE must produce a bool mask or truthy scalar, got I64"
+(at (try (select {r: n from: t where: (> zz 1)}) (fn [e] e)) 'msg) -- "column 'zz' not found"
+
+;; count arguments the rewrite does not read (controls, the row count as
+;; before): a GUID a random call gives, a lambda's or helper's atom
+(value (select {r: (count (first (guid 2))) from: t})) -- (list [3])
+(value (select {r: (count ((fn [] 7))) from: t})) -- (list [3])
+;; a do form runs once before the query plans (its effect once, as before):
+;; its atom is counted as 1
+(set ticks 0)
+(list (value (select {r: (count (do (set ticks (+ ticks 1)) 7)) from: t})) ticks) -- (list (list [1]) 1)
+;; a string atom: the row count in select; update keeps text one value and
+;; counts its characters (both as before)
+(value (select {r: (count sa) from: t})) -- (list [3])
+(set t5 (table [n] (list [1 2 3 4 5])))
+(at (update {r: (count sa) from: t5}) 'r) -- [3 3 3 3 3]
+
+;; a select nested in the planning one (its where:, from:, an output)
+;; plans with names of its own and leaves the outer's: the outer gave a
+;; name twice and kept every row
+(set tc4 (table (as 'SYM ["__hb 0" "n"]) (list [9 9 9 9] [1 2 3 4])))
+(set t4 (table [n] (list [1 2 3 4])))
+(value (select {r: (+ (sum c) n) from: tc4 where: (> n (- (first (at (select {m: (+ (sum d) n) from: t4}) 'm)) 20))})) -- (list [8 9 10])
+(value (select {r: (+ (sum c) n) from: tc4 where: (> n (- (first (at (select {m: (* (sum d) 2) from: t4}) 'm)) 38))})) -- (list [7 8])
+;; controls: nested in from: and in an output (the shared names did not
+;; reach these), and the same over a table with no such column
+(value (select {r: (+ (sum c) n) from: (select {n: n x: (+ (sum d) n) from: tc4}) where: (> n 1)})) -- (list [8 9 10])
+(value (select {r: (+ (sum c) n) q: (first (at (select {m: (+ (sum d) n) from: t4}) 'm)) from: tc4 where: (> n 1)})) -- (list [8 9 10] [21 21 21])
+(value (select {r: (+ (sum c) n) from: t4 where: (> n (- (first (at (select {m: (+ (sum d) n) from: t4}) 'm)) 20))})) -- (list [8 9 10])
+(value (select {r: (+ (sum c) n) from: t4 where: (> n (- (first (at (select {m: (* (sum d) 2) from: t4}) 'm)) 38))})) -- (list [7 8])
+
+;; a where: of the wrong shape: the plain select's words on every route
+(at (try (select {r: (+ (sum c) n) from: t where: (list 1 2)}) (fn [e] e)) 'msg) -- "select: WHERE must produce a bool mask or truthy scalar, got LIST"
+;; controls, so before
+(at (try (select {r: n from: t where: (list 1 2)}) (fn [e] e)) 'msg) -- "select: WHERE must produce a bool mask or truthy scalar, got LIST"
+(at (try (select {r: (* (sum c) 2) from: t where: (list 1 2)}) (fn [e] e)) 'msg) -- "select: WHERE must produce a bool mask or truthy scalar, got LIST"
+
+;; a quoted symbol, however written, is the row count, as before
+;; (controls; (quote x) gave 1 while the rewrite read it)
+(value (select {r: (count 'x) from: t})) -- (list [3])
+(value (select {r: (count (quote x)) from: t})) -- (list [3])
+(value (select {r: (count (quote x)) by: k from: t})) -- (list ['a 'b] [2 1])
