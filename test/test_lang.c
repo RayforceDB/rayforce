@@ -3312,6 +3312,41 @@ static test_result_t test_eval_date_time_route(void) {
     PASS();
 }
 
+/* A select of DATE or TIMESTAMP +/- TIME plans the pair (#1995): its node
+ * runs the typed pass once over the column, where the per-row evaluator ran
+ * the builtin once per cell (atoms, which the pass never sees).  What still
+ * declines keeps the evaluator: the pass does not move. */
+static test_result_t test_eval_select_date_time_route(void) {
+    ray_t* setup = ray_eval_str(
+        "(set T (table [d t p m b] (list (as 'DATE (til 100)) (as 'TIMESTAMP (til 100)) "
+        "(as 'TIMESTAMP (til 100)) (as 'TIME (til 100)) (== 0 (% (til 100) 2)))))");
+    TEST_ASSERT_FMT(setup && !RAY_IS_ERR(setup), "setup failed");
+    ray_release(setup);
+    static const struct { const char* src; uint64_t moves; } cases[] = {
+        { "(select {x: (+ d m) from: T})", 1 },
+        { "(select {x: (+ m d) from: T})", 1 },
+        { "(select {x: (- p m) from: T})", 1 },
+        { "(select {x: (+ d 12:00:00.000) from: T})", 1 },
+        { "(update {x: (+ 2024.01.01 m) from: T})", 1 },
+        { "(select {x: (+ d m) y: (- t m) from: T})", 2 },
+        { "(select {x: (+ d m) from: T where: b})", 1 },
+        { "(select {x: (nil? (+ d m)) from: T})", 0 },
+        { "(select {x: (if b (+ d m) t) from: T})", 0 },
+        { "(select {x: (+ (+ d m) 1) from: T})", 0 },
+        { "(select {x: (+ d 0Nt) from: T})", 0 },
+    };
+    for (size_t k = 0; k < sizeof cases / sizeof *cases; k++) {
+        uint64_t before = atomic_load_explicit(&ray_tempms_routes, memory_order_relaxed);
+        ray_t* r = ray_eval_str(cases[k].src);
+        TEST_ASSERT_FMT(r && !RAY_IS_ERR(r), "%s: failed", cases[k].src);
+        ray_release(r);
+        uint64_t moved = atomic_load_explicit(&ray_tempms_routes, memory_order_relaxed) - before;
+        TEST_ASSERT_FMT(moved == cases[k].moves, "%s: the pass ran %llu times, want %llu",
+                        cases[k].src, (unsigned long long)moved, (unsigned long long)cases[k].moves);
+    }
+    PASS();
+}
+
 /* ---- Test: except ---- */
 static test_result_t test_eval_except(void) {
     ray_t* result = ray_eval_str("(except [1 2 3] [2])");
@@ -4226,7 +4261,7 @@ static test_result_t test_eval_select_temporal_diff_admission(void) {
         { "(- (+ ts 1) tz)", RAY_TIMESPAN, RAY_I64 },
     };
     static const char* const declines[] = {
-        "(- t u)", "(- t 10:00:00.000)", "(- d ts)", "(- ts d)", "(- d t)", "(- d 0Nd)", "(- 0Np ts)",
+        "(- t u)", "(- t 10:00:00.000)", "(- d ts)", "(- ts d)", "(- d 0Nd)", "(- 0Np ts)",
         "(- 2024.01.02 2024.01.01)", "(+ d e)", "(- (- d e) 1)", "(+ (- ts tz) 1)", "(nil? (- d e))",
         "(== (- d e) 0)", "(abs (- d e))", "(as 'I64 (- ts tz))", "(if b (- d e) 0)",
         "(if b (- ts tz) (- tz ts))", "(xbar (- d e) 2)",
@@ -17777,6 +17812,7 @@ const test_entry_t lang_entries[] = {
     { "lang/eval/temporal_int_slice", test_eval_temporal_int_slice, lang_setup, lang_teardown },
     { "lang/eval/temporal_int_route", test_eval_temporal_int_route, lang_setup, lang_teardown },
     { "lang/eval/date_time_route", test_eval_date_time_route, lang_setup, lang_teardown },
+    { "lang/eval/select_date_time_route", test_eval_select_date_time_route, lang_setup, lang_teardown },
     { "lang/eval/except", test_eval_except, lang_setup, lang_teardown },
     { "lang/eval/union", test_eval_union, lang_setup, lang_teardown },
     { "lang/eval/sect", test_eval_sect, lang_setup, lang_teardown },
