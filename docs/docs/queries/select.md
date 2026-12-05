@@ -306,6 +306,56 @@ full-length column in the same query — pairing `(distinct price)` with a plain
 own, then compose further clauses (`asc:`, `take:`) or an outer `xasc`/`xdesc`
 around it.
 
+### Membership of an atom in a column
+
+`(in a c)` with `a` one atom and `c` a column is one value: whether the atom
+is among the column's values. As an output of a keyless `select` or of an
+`update` it is spread over the rows, as a constant is, however the atom is
+written. With a `where:` the membership is taken over the rows the `where:`
+keeps, as `(sum n)` reads them, and spread over those rows; `update` writes
+it to those rows. `not-in` follows the same rule, and a null atom is a
+member of no column for both. Over a table whose `n` is `[1 2 3]` and `w`
+is `[2 9 9]`:
+
+```lisp
+(select {r: (in 1 n) from: t})                    ; r: [true true true]
+(select {r: (in (at [1] 0) n) from: t})           ; r: [true true true]
+(select {r: (in 1 n) from: t where: (> n 1)})     ; r: [false false]
+(update {r: (in 1 n) from: t where: (> n 1)})     ; r: [false false false]
+(select {r: (not-in 5 n) from: t})                ; r: [true true true]
+(select {r: (in (min n) w) from: t where: (> n 1)})  ; r: [false false]
+```
+
+The atom is the value the query gives it as an output of its own. One that
+holds an aggregate is taken over the kept rows: `(min n)` under
+`where: (> n 1)` is `2`, which is not among the kept rows' `w`, `[9 9]`,
+just as `(in 2 w)` there is false; `(sum c)` with `c` bound to `2` is `6`
+over three rows, as [Aggregate sources](#aggregate-sources) says.
+Any other atom (a literal, a name, `(at [1] 0)`, a lambda's value) is
+evaluated once per keyless query, so a lambda with an effect runs once, not
+once per row, even when no row is kept; under `by:` it runs as before. An
+expression that reads a row's cell outside
+an aggregate, `(in (+ n 0) w)`, is no one atom: it is compared row by row as
+before.
+
+Beside an aggregate it is one value as a constant is, so the select is one
+row: `{r: (in 1 n) s: (sum n)}` gives `[true]` and `[6]`, as
+`{r: 5 s: (sum n)}` gives `[5]` and `[6]`. Inside another call it is that
+one value: `(count (in 1 n))` is `1`, as the count of any atom is, and
+`(sum (in 1 n))` is `3`, `true` spread over three rows. Under `by:` each
+group answers with its own rows (`[true false]` over groups `a` = `[1 3]`
+and `b` = `[2]`). The same holds over parted and splayed tables. The column
+on the left, `(in n [1 5])`, is one answer per row as before, and so is `in`
+used as a `where:` filter
+([#2008](https://github.com/RayforceDB/rayforce/issues/2008)).
+
+The rule is taken by `in`, `not-in` and any global name bound directly to
+either, `(set myin in)`, inside a function too. A name a function's
+parameter or a `let` binds to `in`, and a dict path that holds it
+(`ns.f` with `ns` a dict), keep the answer as before: a written atom gives
+one row and a computed one is compared with each row in a select, and an
+update writes the whole column's answer.
+
 ### Filtering with `where:`
 
 The `where:` clause accepts any predicate expression. Predicates are pushed down through the DAG for early elimination of rows:

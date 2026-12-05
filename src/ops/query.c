@@ -6140,11 +6140,13 @@ static bool expr_has_list_head(ray_t* e, int depth) {
 
 /* What one walk of a select's clause text saw (query_text_scan): a call
  * through a computed head (expr_has_list_head's shape, #1815), and an
- * aggregate whose arguments read no column (#2005).  `want` holds the bits
- * still looked for, `seen` the ones found; the walk ends when none is
- * left. */
-enum { QT_LIST_HEAD = 1, QT_FREE_AGG = 2 };
-typedef struct { const int64_t* ids; int64_t nc; ray_t* tbl; unsigned want, seen; } qt_ctx_t;
+ * aggregate whose arguments read no column (#2005), and a call of three
+ * whose first argument names no column or is a call and whose second is a
+ * name or a call, which may be the membership of an atom in a column
+ * (#2008).  `want` holds the bits still looked for, `seen`
+ * the ones found; the walk ends when none is left. */
+enum { QT_LIST_HEAD = 1, QT_FREE_AGG = 2, QT_IN_ATOM = 4 };
+typedef struct { const int64_t* ids; int64_t nc; ray_t* tbl; unsigned want, seen; int64_t no_in; uint64_t in_mask; } qt_ctx_t;
 
 static inline void qt_saw(qt_ctx_t* c, unsigned bit) { c->seen |= bit; c->want &= ~bit; }
 
@@ -6171,17 +6173,40 @@ static void qt_free_agg(ray_t* e, qt_ctx_t* c) {
     qt_saw(c, QT_FREE_AGG);
 }
 
+/* The call `e` of three, its first argument naming no column: a call of
+ * in or not-in, judged by the function object its head holds? */
+static ray_t* (*in_atom_head_fn(ray_t* h))(ray_t*, ray_t*);
+
+/* The heads a gate may look up: only a global name bound directly to in
+ * or not-in takes the rule (in_atom_head_fn), and such a name has its bit
+ * in g_env_member_mask.  Read once per walk, so a call pays a bit test. */
+static inline uint64_t in_atom_gate_mask(void) {
+    return __atomic_load_n(&g_env_member_mask, __ATOMIC_ACQUIRE);
+}
+
+__attribute__((noinline))
+static void qt_in_atom(ray_t* h, qt_ctx_t* c) {
+    if (in_atom_head_fn(h)) { qt_saw(c, QT_IN_ATOM); c->in_mask = 0; }
+    else c->no_in = h->i64;   /* the next call it heads asks no more */
+}
+
 /* Walks the call `e` (a list, not quoted, not empty) for the bits of
  * c->want; true when a column's name stands in its text.  A symbol
  * argument is compared with the schema's names (quoted or not:
  * expr_reads_no_column counts both as a read), and only a call with no
- * column's name below asks what its head is, so a query whose calls all
- * read a column looks up no head. */
+ * column's name below asks what its head is, and only of a head whose
+ * bit c->in_mask sets (in_atom_gate_mask): a query that names neither in
+ * nor not-in looks up no head. */
+static bool query_text_scan_in3(ray_t* e, qt_ctx_t* c, int depth);
 static bool query_text_scan(ray_t* e, qt_ctx_t* c, int depth) {
     ray_t** es = (ray_t**)ray_data(e);
     int64_t n = e->len;
     ray_t* h = es[0];
-    if (h && h->type == RAY_LIST && (c->want & QT_LIST_HEAD) && depth <= 32) qt_list_head(h, c);
+    /* a call of three whose head's bit is set may be in or not-in: its
+     * own walk, so every other call pays one bit test */
+    if (h && h->type == -RAY_SYM) {
+        if (n == 3 && ((c->in_mask >> ((uint64_t)h->i64 & 63)) & 1)) return query_text_scan_in3(e, c, depth);
+    } else if (h && h->type == RAY_LIST && (c->want & QT_LIST_HEAD) && depth <= 32) qt_list_head(h, c);
     bool cols = false;
     for (int64_t i = 1; i < n && c->want; i++) {
         ray_t* x = es[i];
@@ -6196,6 +6221,30 @@ static bool query_text_scan(ray_t* e, qt_ctx_t* c, int depth) {
     return cols;
 }
 
+/* query_text_scan of the call `e` of three, its head a name whose bit
+ * c->in_mask sets: with a first argument naming no column or a call, and
+ * a second that is a name or a call, its head is looked up. */
+__attribute__((noinline))
+static bool query_text_scan_in3(ray_t* e, qt_ctx_t* c, int depth) {
+    ray_t** es = (ray_t**)ray_data(e);
+    ray_t* h = es[0];
+    bool cols = false;
+    for (int64_t i = 1; i < 3 && c->want; i++) {
+        ray_t* x = es[i];
+        if (!x) continue;
+        if (x->type == -RAY_SYM) {
+            for (int64_t k = 0; k < c->nc && !cols; k++) cols = c->ids[k] == x->i64;
+        } else if (x->type == RAY_LIST && !(x->attrs & ATTR_QUOTED) && x->len > 0 && depth < 64) {
+            cols |= query_text_scan(x, c, depth + 1);
+        }
+        if (i == 1 && h->i64 != c->no_in && (c->want & QT_IN_ATOM) &&
+            (!cols || x->type == RAY_LIST) && es[2] && (es[2]->type == -RAY_SYM || es[2]->type == RAY_LIST))
+            qt_in_atom(h, c);
+    }
+    if (!cols && (c->want & QT_FREE_AGG)) qt_free_agg(e, c);
+    return cols;
+}
+
 /* query_text_scan over every value of the query `dict`, its clauses too:
  * the bits of `want` it saw.  Out of ray_select_body's frame, as the
  * passes it gates are. */
@@ -6204,7 +6253,8 @@ static unsigned query_text_scan_dict(ray_t* dict, ray_t* tbl, unsigned want) {
     ray_t* vals = ray_dict_vals(dict);
     if (!vals || vals->type != RAY_LIST) return 0;
     ray_t* sch = ray_table_schema(tbl);
-    qt_ctx_t c = { .ids = NULL, .nc = 0, .tbl = tbl, .want = want, .seen = 0 };
+    qt_ctx_t c = { .ids = NULL, .nc = 0, .tbl = tbl, .want = want, .seen = 0, .no_in = -1,
+                    .in_mask = (want & QT_IN_ATOM) ? in_atom_gate_mask() : 0 };
     if (sch && !RAY_IS_ERR(sch)) { c.ids = (const int64_t*)ray_data(sch); c.nc = sch->len; }
     ray_t** v = (ray_t**)ray_data(vals);
     for (int64_t i = 0; i < vals->len && c.want; i++)
@@ -19920,6 +19970,7 @@ enum {
     SELECT_CAST_BOUNDS_FOLDED  = 64,  /* cast bounds of where: folded (#1745) */
     SELECT_SCALAR_AGGS_SPLIT   = 128, /* keyless arithmetic over aggregates of one value split (#2005) */
     SELECT_COUNT_ATOMS         = 256, /* (count x) of an atom written as the count of (til 1) (#2005) */
+    SELECT_IN_ATOMS            = 512, /* an atom's membership in a column written as its answer (#2008) */
 };
 static ray_t* ray_select_impl(ray_t** args, int64_t n, unsigned plan);
 ray_t* ray_update(ray_t** args, int64_t n);
@@ -22973,6 +23024,7 @@ static ray_t* select_where_shield_alias_literals(ray_t* e, void* vctx) {
  * Returns an owned expression, or an error. */
 typedef struct { ray_t* tbl; } select_fallback_prereduce_ctx_t;
 
+static ray_t* query_value_literal(ray_t* v);
 static ray_t* select_fallback_prereduce(ray_t* expr, void* vctx) {
     select_fallback_prereduce_ctx_t* c = (select_fallback_prereduce_ctx_t*)vctx;
     if (!expr || expr->type != RAY_LIST || expr->len < 1) { ray_retain(expr); return expr; }
@@ -22993,25 +23045,7 @@ static ray_t* select_fallback_prereduce(ray_t* expr, void* vctx) {
         if (!a || RAY_IS_ERR(a)) return a ? a : ray_error("oom", NULL);
         v = a;
     }
-    if (v->type == -RAY_SYM) {
-        /* a literal copy (ray_quote_fn's shape): no name resolution, and
-         * collect_col_refs does not take it for a column of the same name */
-        ray_t* q = ray_sym(v->i64);
-        ray_release(v);
-        if (!q || RAY_IS_ERR(q)) return q ? q : ray_error("oom", NULL);
-        q->attrs |= ATTR_QUOTED;
-        v = q;
-    } else if (v->type != RAY_LIST) {
-        return v;
-    }
-    ray_t* head = ray_sym(ray_sym_intern("quote", 5));
-    ray_t* wrap = head && !RAY_IS_ERR(head) ? ray_list_new(2) : NULL;
-    if (wrap && !RAY_IS_ERR(wrap)) wrap = ray_list_append_take(wrap, head);
-    if (wrap && !RAY_IS_ERR(wrap)) wrap = ray_list_append_take(wrap, v);
-    if (head && !RAY_IS_ERR(head)) ray_release(head);
-    ray_release(v);
-    if (!wrap || RAY_IS_ERR(wrap)) return wrap ? wrap : ray_error("oom", NULL);
-    return wrap;
+    return query_value_literal(v);
 }
 
 typedef struct {
@@ -25807,31 +25841,101 @@ static bool update_spread_arg(ray_t* a, ray_t* tbl) {
 }
 
 
+/* A call of in or not-in in an update output whose first argument is no
+ * column's name and whose second is a name or a call: maybe an atom's
+ * membership in a column (#2008).  Only a call of that shape whose head
+ * has its bit in `g->mask` (in_atom_gate_mask, read once per update) looks
+ * its head up, and `g->no_in` holds the last head found to be neither,
+ * which the calls it heads after do not look up again.  Once one is found,
+ * `g->found` is set and the mask cleared, so no head passes the test. */
+typedef struct { uint64_t mask; int64_t no_in; bool found; } upd_in_gate_t;
+__attribute__((noinline))
+static bool update_in_call(ray_t** el, ray_t* tbl, upd_in_gate_t* g) {
+    if (el[1]->type == -RAY_SYM) {
+        ray_t* sch = ray_table_schema(tbl);
+        const int64_t* ids = sch && !RAY_IS_ERR(sch) ? (const int64_t*)ray_data(sch) : NULL;
+        for (int64_t k = 0; ids && k < sch->len; k++)
+            if (ids[k] == el[1]->i64) return false;
+    }
+    if (in_atom_head_fn(el[0])) { g->found = true; g->mask = 0; return true; }
+    g->no_in = el[0]->i64;
+    return false;
+}
+
+/* The rest of the test of a call of three whose head's bit is set. */
+__attribute__((noinline))
+static void update_in_try(ray_t** el, ray_t* tbl, upd_in_gate_t* g) {
+    if (!g->found && el[0]->i64 != g->no_in && el[1] && el[2] && (el[2]->type == -RAY_SYM || el[2]->type == RAY_LIST))
+        (void)update_in_call(el, tbl, g);
+}
+
+/* The bit test of one call `e` (a list, not quoted, not empty). */
+static void update_in_node(ray_t* e, ray_t* tbl, upd_in_gate_t* g) {
+    ray_t** el = (ray_t**)ray_data(e);
+    if (e->len == 3 && el[0] && el[0]->type == -RAY_SYM && ((g->mask >> ((uint64_t)el[0]->i64 & 63)) & 1))
+        update_in_try(el, tbl, g);
+}
+
+/* The bit test over the calls below `e`, for an output update_scan does not
+ * enter: a lambda called inline, a fn, quote, select, update or exec form. */
+__attribute__((noinline))
+static void update_in_below(ray_t* e, ray_t* tbl, upd_in_gate_t* g, int depth) {
+    ray_t** el = (ray_t**)ray_data(e);
+    for (int64_t k = 1; k < e->len && !g->found; k++) {
+        ray_t* x = el[k];
+        if (!x || x->type != RAY_LIST || x->len == 0 || (x->attrs & ATTR_QUOTED) || depth >= 64) continue;
+        update_in_node(x, tbl, g);
+        if (!g->found) update_in_below(x, tbl, g, depth + 1);
+    }
+}
+
 /* One walk of an update output, allocating nothing: bit 1 when it holds an
  * aggregate update_spread_walk wraps, bit 2 when an aggregate holds an
  * aggregate or a helper call (a grouped output select may refuse as a
  * refold, which refold_error then decides).  `in_agg`: under an aggregate.
  * The common shapes leave before any name is read: a call of several
- * arguments none of which is a call, and an aggregate of a column. */
-static unsigned update_scan(ray_t* e, ray_t* tbl, bool in_agg, int depth) {
+ * arguments none of which is a call, and an aggregate of a column.  The
+ * gated walk (update_scan_in, `with_in`) also gives each call the bit test
+ * of `mask`, whose hits update_in_try finishes, setting g->found; a form
+ * the walk does not enter is tested by update_in_below. */
+static unsigned update_scan(ray_t* e, ray_t* tbl, bool in_agg, int depth);
+static unsigned update_scan_in(ray_t* e, ray_t* tbl, bool in_agg, int depth, uint64_t mask, upd_in_gate_t* g);
+static inline __attribute__((always_inline))
+unsigned update_scan_body(ray_t* e, ray_t* tbl, bool in_agg, int depth, bool with_in, uint64_t mask, upd_in_gate_t* g) {
     if (!e || e->type != RAY_LIST || e->len == 0 || (e->attrs & ATTR_QUOTED) || depth > 64) return 0;
     ray_t** el = (ray_t**)ray_data(e);
+    if (with_in && e->len == 3 && el[0] && el[0]->type == -RAY_SYM &&
+        __builtin_expect((mask >> ((uint64_t)el[0]->i64 & 63)) & 1, 0))
+        update_in_try(el, tbl, g);
     bool any_list = false;
     for (int64_t k = 1; k < e->len && !any_list; k++) any_list = el[k] && el[k]->type == RAY_LIST;
     if (!in_agg && !any_list && e->len != 2) return 0;
     if (!in_agg && e->len == 2 && el[1] && el[1]->type == -RAY_SYM && !(el[1]->attrs & ATTR_QUOTED) &&
         update_names_col(tbl, el[1]->i64) && !ray_env_get_lexical_local(el[1]->i64)) return 0;
     ray_t* h = el[0];
-    if (h && h->type == RAY_LIST) return in_agg ? 2 : 0;      /* a lambda called inline */
+    if (h && h->type == RAY_LIST) {                             /* a lambda called inline */
+        if (with_in && !g->found) update_in_below(e, tbl, g, depth);
+        return in_agg ? 2 : 0;
+    }
     int kind = update_spread_kind(e, NULL);
-    if (kind == 0) return 0;
+    if (kind == 0) {
+        if (with_in && !g->found) update_in_below(e, tbl, g, depth);
+        return 0;
+    }
     bool agg = h && h->type == -RAY_SYM && !(h->attrs & ATTR_QUOTED) && is_agg_expr(e);
     unsigned r = 0;
     if (in_agg && (agg || query_expr_has_helper(e))) r |= 2;
     if (kind == 1 && update_spread_arg(el[1], tbl) && !ray_env_has_lexical_local(h->i64)) r |= 1;
-    for (int64_t k = 1; k < e->len && r != 3; k++)
-        r |= update_scan(el[k], tbl, in_agg || agg, depth + 1);
+    for (int64_t k = 1; k < e->len && (r != 3 || (with_in && !g->found)); k++)
+        r |= with_in ? update_scan_in(el[k], tbl, in_agg || agg, depth + 1, mask, g)
+                     : update_scan(el[k], tbl, in_agg || agg, depth + 1);
     return r;
+}
+static unsigned update_scan(ray_t* e, ray_t* tbl, bool in_agg, int depth) {
+    return update_scan_body(e, tbl, in_agg, depth, false, 0, NULL);
+}
+static unsigned update_scan_in(ray_t* e, ray_t* tbl, bool in_agg, int depth, uint64_t mask, upd_in_gate_t* g) {
+    return update_scan_body(e, tbl, in_agg, depth, true, mask, g);
 }
 
 static bool update_spread_needed(ray_t* e, ray_t* tbl, const int64_t* ids, int depth) {
@@ -25952,7 +26056,7 @@ static ray_t* update_spread_dict(ray_t* dict, ray_t* tbl, bool grouped) {
 
 /* What fv_bind's walk of an update's outputs saw, so the passes after it
  * run only when an output needs them (#1682). */
-enum { UPD_BY = 1, UPD_SPREAD = 2, UPD_REFOLD = 4 };
+enum { UPD_BY = 1, UPD_SPREAD = 2, UPD_REFOLD = 4, UPD_IN_ATOM = 8 };
 static ray_t* fv_bind_ex(ray_t* dict, ray_t* tbl, bool aliases, ray_t** work, unsigned* uflags);
 static ray_t* fv_bind(ray_t* dict, ray_t* tbl, bool aliases, ray_t** work) {
     return fv_bind_ex(dict, tbl, aliases, work, NULL);
@@ -25970,16 +26074,19 @@ static ray_t* fv_bind_ex(ray_t* dict, ray_t* tbl, bool aliases, ray_t** work, un
     fv_cols_t fc = { .aliases = al };
     ray_t* engine = NULL;
     ray_t* err = NULL;
+    upd_in_gate_t in_gate = { .mask = uflags ? in_atom_gate_mask() : 0, .no_in = -1, .found = false };
     for (int64_t i = 0; i < nd && !err; i++) {
         int64_t kid = sym_cell_runtime_id(keys, i);
         if (uflags && kid == rid[2]) *uflags |= UPD_BY;
         if (select_clause_key(rid, kid)) continue;
         ray_t* ov = ((ray_t**)ray_data(vals))[i];
         if (uflags && ov && ov->type == RAY_LIST &&
-            (*uflags & (UPD_SPREAD | UPD_REFOLD)) != (UPD_SPREAD | UPD_REFOLD)) {
-            unsigned sc = update_scan(ov, tbl, false, 0);
+            ((*uflags & (UPD_SPREAD | UPD_REFOLD)) != (UPD_SPREAD | UPD_REFOLD) || !in_gate.found)) {
+            unsigned sc = in_gate.found ? update_scan(ov, tbl, false, 0)
+                                        : update_scan_in(ov, tbl, false, 0, in_gate.mask, &in_gate);
             if (sc & 1) *uflags |= UPD_SPREAD;
             if (sc & 2) *uflags |= UPD_REFOLD;
+            if (in_gate.found) *uflags |= UPD_IN_ATOM;
         }
         /* update (no aliases): a name holding a list is the whole list in
          * every row (#1570) */
@@ -26566,6 +26673,494 @@ static ray_t* query_count_atoms(ray_t* dict, ray_t* tbl) {
         ray_release(w);
         if (!engine || RAY_IS_ERR(engine)) return engine ? engine : ray_error("oom", NULL);
     }
+    return engine;
+}
+
+/* ── An atom's membership in a column, as an output (#2008) ─────────────────
+ *
+ * `(in a c)` with `a` one atom and `c` a column is one value: whether the
+ * atom is among the rows' values.  As an output of a keyless select or an
+ * update it is spread over the rows, as any one value is, and with a where:
+ * it is taken over the rows the where: keeps, as (sum n) reads them.  The
+ * atom is the value the query gives `a` as an output of its own: one that
+ * holds an aggregate is taken over the kept rows (#1975), one that does
+ * not is evaluated once, an effect included.  The spellings answered three
+ * ways: written or named, a member of the whole column in one row, where:
+ * or not; computed, a comparison with each row; in update, the whole
+ * column's answer on each row.  Each such call is written here as its
+ * answer, a boolean atom, which every route spreads over the kept rows as
+ * it spreads `true`. */
+
+/* The membership builtin `h` heads, judged by its function object: a
+ * global name bound directly to in or not-in, as the evaluator resolves
+ * it; NULL for any other head, a dotted path or a name only a frame binds
+ * to the builtin included (those keep the per-row answer).  The gates ask
+ * it only of a head whose bit g_env_member_mask sets. */
+__attribute__((noinline))
+static ray_t* (*in_atom_head_fn(ray_t* h))(ray_t*, ray_t*) {
+    if (!h || h->type != -RAY_SYM || (h->attrs & ATTR_QUOTED)) return NULL;
+    int64_t id = h->i64;
+    /* a global name bound directly to the builtin, which no frame's
+     * binding of the name hides; a dotted path and a local name are not */
+    ray_t* fn = ray_env_get_global(id);
+    if (!fn || fn->type != RAY_BINARY) return NULL;
+    if (__VM && __VM->scope_depth > __VM->scope_base && ray_env_get(id) != fn) return NULL;
+    const void* f = (const void*)(uintptr_t)fn->i64;
+    return f == (const void*)ray_in_eval_fn ? ray_in_eval_fn : f == (const void*)ray_not_in_fn ? ray_not_in_fn : NULL;
+}
+
+/* Does `e` read a row's value outside an aggregate: a column's name,
+ * quoted or not, a lambda or helper whose body reads one (a helper sees
+ * the columns before the globals), a computed callee, or a builtin that
+ * evaluates text or a name at run time?  Below an aggregate the rows are
+ * read as a whole, and a quoted form and a lambda literal's parameters
+ * read none. */
+static ray_t* sym_binding(int64_t s);
+static bool in_atom_lambda_reads(ray_t* fn, ray_t* tbl, int depth);
+static bool in_atom_reads_row(ray_t* e, ray_t* tbl, int depth) {
+    if (!e || RAY_IS_ERR(e) || depth > 16) return true;
+    if (e->type == RAY_LAMBDA) return in_atom_lambda_reads(e, tbl, depth + 1);
+    if (builtin_runs_code(e)) return true;
+    if (e->type == -RAY_SYM) {
+        if (e->attrs & ATTR_QUOTED) return tbl_has_col(tbl, e->i64);
+        if (sym_names_col(tbl, e->i64)) return true;
+        ray_t* b = sym_binding(e->i64);
+        if (!b) return false;
+        if (b->type == RAY_LAMBDA) return in_atom_lambda_reads(b, tbl, depth + 1);
+        return builtin_runs_code(b);
+    }
+    if (e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len == 0) return false;
+    ray_t** el = (ray_t**)ray_data(e);
+    const void* form = walk_head_form(el[0]);
+    if (form == (const void*)ray_quote_fn) return false;
+    if (el[0] && el[0]->type == RAY_LIST) return true;   /* a computed callee */
+    if (is_agg_expr(e)) return false;
+    /* a lambda literal, (fn [x] body...): its body */
+    int64_t from = form == (const void*)ray_fn ? 2 : 0;
+    for (int64_t i = from; i < e->len; i++)
+        if (in_atom_reads_row(el[i], tbl, depth + 1)) return true;
+    return false;
+}
+static bool in_atom_lambda_reads(ray_t* fn, ray_t* tbl, int depth) {
+    ray_t* body = LAMBDA_BODY(fn);
+    if (!body || body->type != RAY_LIST) return true;
+    for (int64_t i = 0; i < body->len; i++)
+        if (in_atom_reads_row(((ray_t**)ray_data(body))[i], tbl, depth)) return true;
+    return false;
+}
+
+/* Does the name `id` hold the builtin `f`, as the evaluator resolves it? */
+static bool in_atom_holds(const char* name, const void* f) {
+    ray_t* fn = ray_env_get(ray_sym_intern(name, strlen(name)));
+    return fn && fn->type >= RAY_UNARY && fn->type <= RAY_VARY && (const void*)(uintptr_t)fn->i64 == f;
+}
+
+/* `v` (consumed) as text that evaluates to it: a symbol quoted, a list
+ * under quote, any other value itself. */
+static ray_t* query_value_literal(ray_t* v) {
+    if (v->type == -RAY_SYM) {
+        /* a literal copy (ray_quote_fn's shape): no name resolution, and
+         * collect_col_refs does not take it for a column of the same name */
+        ray_t* q = ray_sym(v->i64);
+        ray_release(v);
+        if (!q || RAY_IS_ERR(q)) return q ? q : ray_error("oom", NULL);
+        q->attrs |= ATTR_QUOTED;
+        return q;
+    }
+    if (v->type != RAY_LIST) return v;
+    ray_t* head = ray_sym(ray_sym_intern("quote", 5));
+    ray_t* wrap = head && !RAY_IS_ERR(head) ? ray_list_new(2) : NULL;
+    if (wrap && !RAY_IS_ERR(wrap)) wrap = ray_list_append_take(wrap, head);
+    if (wrap && !RAY_IS_ERR(wrap)) wrap = ray_list_append_take(wrap, v);
+    if (head && !RAY_IS_ERR(head)) ray_release(head);
+    ray_release(v);
+    if (!wrap || RAY_IS_ERR(wrap)) return wrap ? wrap : ray_error("oom", NULL);
+    return wrap;
+}
+
+/* The rows a keyless query reads, for the memberships and the atoms taken
+ * over them.  Its where: is evaluated once: over a table in memory its
+ * mask becomes a hidden column of the working table, which the selects
+ * below and the query itself filter on, as the bind of #1975 does; over a
+ * parted table a where: without an effect is the selects' own (it keeps
+ * whole partitions out before a row is read), and one with an effect is
+ * applied, as in memory, to the rows taken without it (parted_kept_rows). */
+typedef struct {
+    ray_t*  dict;      /* the query, as rewritten so far (borrowed) */
+    ray_t*  keys;      /* its keys (borrowed) */
+    ray_t*  tbl;       /* its source (borrowed) */
+    ray_t*  where;     /* its where: (borrowed), NULL when none */
+    bool    update;
+    bool    ready;     /* the source below is prepared */
+    ray_t*  src;       /* the table the selects read (owned once ready) */
+    ray_t*  wsym;      /* the hidden mask's name (owned), or NULL */
+} in_atom_ctx_t;
+
+/* Prepares the rows read: false when the where: cannot be evaluated here,
+ * and the query then runs as it stands and raises it in its own words. */
+static bool in_atom_prepare(in_atom_ctx_t* x) {
+    if (x->ready) return x->src != NULL;
+    x->ready = true;
+    ray_t* src = x->tbl;
+    ray_retain(src);
+    if (x->where && table_has_parted_columns(src)) {
+        if (query_inline_pure(x->where, 0)) { x->src = src; return true; }
+        ray_release(src);
+        src = parted_kept_rows(x->dict, x->tbl, NULL, false);
+        if (!src) return false;
+    }
+    if (x->where) {
+        ray_graph_t* pg = ray_graph_new(src);
+        bool rejected = false;
+        if (pg) { (void)compile_expr_dag(pg, x->where); rejected = pg->compile_err != NULL; ray_graph_free(pg); }
+        ray_t* mask = rejected || where_names_missing_col(x->where, src) ? NULL
+                    : eval_where_mask(x->where, src, "where");
+        if (!mask || RAY_IS_ERR(mask)) {
+            if (mask) ray_error_free(mask);
+            ray_release(src);
+            return false;
+        }
+        int64_t wid = split_hidden_id(src, SPLIT_HIDDEN_HB, 0);
+        src = ray_table_add_col(src, wid, mask);   /* consumes src */
+        ray_release(mask);
+        if (!src || RAY_IS_ERR(src)) { if (src) ray_error_free(src); return false; }
+        x->wsym = ray_sym(wid);
+        if (!x->wsym || RAY_IS_ERR(x->wsym)) { x->wsym = NULL; ray_release(src); return false; }
+    }
+    x->src = src;
+    return true;
+}
+
+/* The where: of the selects below: the query's (as a hidden mask or as
+ * written), and with `extra` too when given; NULL for none.  Owned. */
+static ray_t* in_atom_where(in_atom_ctx_t* x, ray_t* extra) {
+    ray_t* w = x->wsym ? x->wsym : x->where;
+    if (!w || !extra) {
+        ray_t* r = w ? w : extra;
+        if (r) ray_retain(r);
+        return r;
+    }
+    ray_t* l = ray_list_new(3);
+    ray_t* h = l && !RAY_IS_ERR(l) ? ray_sym(ray_sym_intern("and", 3)) : NULL;
+    if (h && !RAY_IS_ERR(h)) l = ray_list_append_take(l, h);
+    if (l && !RAY_IS_ERR(l)) l = ray_list_append(l, w);
+    if (l && !RAY_IS_ERR(l)) l = ray_list_append(l, extra);
+    return l;
+}
+
+/* A select of the rows read with `where` (owned, NULL for none) and the
+ * outputs of the query before `upto` (the aliases `e` may name; none for
+ * an update), and `e` as the hidden output `hid`: the result table, or an
+ * error. */
+static ray_t* in_atom_select(in_atom_ctx_t* x, ray_t* where, int64_t upto, int64_t hid, ray_t* e) {
+    const int64_t* rid = select_clause_ids();
+    ray_t* vals = ray_dict_vals(x->dict);
+    int64_t nd = ray_dict_len(x->dict);
+    ray_t* kv = ray_sym_vec_new(RAY_SYM_W64, nd + 3);
+    ray_t* vl = ray_list_new((int32_t)(nd + 3));
+    int64_t nk = 0;
+    bool good = kv && !RAY_IS_ERR(kv) && vl && !RAY_IS_ERR(vl) && split_push(kv, &vl, &nk, rid[0], x->src) &&
+                (!where || split_push(kv, &vl, &nk, rid[1], where));
+    for (int64_t i = 0; good && !x->update && i < upto; i++) {
+        int64_t kid = sym_cell_runtime_id(x->keys, i);
+        if (!select_clause_key(rid, kid)) good = split_push(kv, &vl, &nk, kid, ((ray_t**)ray_data(vals))[i]);
+    }
+    if (good) good = split_push(kv, &vl, &nk, hid, e);
+    if (where) ray_release(where);
+    if (!good) {
+        if (kv && !RAY_IS_ERR(kv)) ray_release(kv);
+        if (vl && !RAY_IS_ERR(vl)) ray_release(vl);
+        return ray_error("oom", NULL);
+    }
+    ray_t* d = ray_dict_new(kv, vl);
+    if (!d || RAY_IS_ERR(d)) return d ? d : ray_error("oom", NULL);
+    ray_t* r = ray_select(&d, 1);
+    ray_release(d);
+    if (r && !RAY_IS_ERR(r) && ray_is_lazy(r)) r = ray_lazy_materialize(r);
+    if (r && !RAY_IS_ERR(r) && r->type != RAY_TABLE) { ray_release(r); r = ray_error("domain", "select: membership rows"); }
+    return r ? r : ray_error("oom", NULL);
+}
+
+/* The atom `a` as an output of its own over the rows read: an aggregate's
+ * one value (#1975), taken over the kept rows.  NULL when it is not one
+ * value; else the atom, or an error. */
+static ray_t* in_atom_agg_value(in_atom_ctx_t* x, ray_t* a, int64_t upto) {
+    int64_t hid = split_hidden_id(x->src, SPLIT_HIDDEN_HB, 1);
+    ray_t* r = in_atom_select(x, in_atom_where(x, NULL), upto, hid, a);
+    if (!r || RAY_IS_ERR(r)) return r;
+    ray_t* col = ray_table_nrows(r) == 1 ? ray_table_col(r, hid) : NULL;
+    ray_t* v = NULL;
+    if (col && !RAY_IS_ERR(col)) {
+        if (col->type == RAY_LIST) {
+            v = ((ray_t**)ray_data(col))[0];
+            if (v) ray_retain(v);
+        } else if (col->type > 0) {
+            int allocated = 0;
+            v = collection_elem(col, 0, &allocated);
+            if (v && !RAY_IS_ERR(v) && !allocated) ray_retain(v);
+        }
+    }
+    ray_release(r);
+    if (v && !RAY_IS_ERR(v) && !(v->type < 0 && !(v->type <= -RAY_LAMBDA && v->type >= -RAY_VARY))) {
+        ray_release(v);
+        v = NULL;
+    }
+    return v;
+}
+
+/* Is the column `c` of `tbl` one the equality scan reads for the atom `v`
+ * as the membership reads it: the same fixed-width type, or integers of
+ * two widths when `v` is no null of the column's? */
+static bool in_atom_scan_type(ray_t* tbl, int64_t c, ray_t* v) {
+    ray_col_meta_t m;
+    if (!ray_table_col_meta(tbl, c, &m)) return false;
+    int8_t t = RAY_IS_PARTED(m.type) ? (int8_t)RAY_PARTED_BASETYPE(m.type) : m.type;
+    int8_t a = (int8_t)-v->type;
+    switch (t) {
+    case RAY_BOOL: case RAY_U8: case RAY_DATE: case RAY_TIME: case RAY_TIMESTAMP: case RAY_SYM:
+        return a == t;
+    case RAY_I16: case RAY_I32: case RAY_I64: {
+        if (a != RAY_I16 && a != RAY_I32 && a != RAY_I64) return false;
+        int64_t x = a == RAY_I16 ? v->i16 : a == RAY_I32 ? v->i32 : v->i64;
+        return t == RAY_I64 || (t == RAY_I32 ? x > INT32_MIN && x <= INT32_MAX : x > INT16_MIN && x <= INT16_MAX);
+    }
+    default:
+        return false;
+    }
+}
+
+/* Whether the atom `v` (no null) equals a cell of the column `id` in a
+ * row read, by one pass over a column in memory of `v`'s own fixed-width
+ * type and at most IN_ATOM_SCAN_ROWS rows, where a select of its count
+ * would cost more than the pass: 1 or 0, or -1 when not taken here. */
+enum { IN_ATOM_SCAN_ROWS = 1 << 16 };
+static int in_atom_scan_small(in_atom_ctx_t* x, ray_t* v, int64_t id) {
+    if ((x->where && !x->wsym) || table_has_parted_columns(x->src)) return -1;
+    ray_t* col = ray_table_col(x->src, id);
+    if (!col || RAY_IS_ERR(col) || col->type != -v->type || col->len > IN_ATOM_SCAN_ROWS) return -1;
+    ray_t* mcol = x->wsym ? ray_table_col(x->src, x->wsym->i64) : NULL;
+    if (x->wsym && (!mcol || RAY_IS_ERR(mcol) || mcol->type != RAY_BOOL || mcol->len != col->len)) return -1;
+    const uint8_t* m = mcol ? (const uint8_t*)ray_data(mcol) : NULL;
+    const void* d = ray_data(col);
+    int64_t n = col->len;
+    switch (col->type) {
+    case RAY_BOOL: case RAY_U8: {
+        const uint8_t* a = (const uint8_t*)d;
+        for (int64_t i = 0; i < n; i++) if (a[i] == v->u8 && (!m || m[i])) return 1;
+        return 0;
+    }
+    case RAY_I16: {
+        const int16_t* a = (const int16_t*)d;
+        for (int64_t i = 0; i < n; i++) if (a[i] == v->i16 && (!m || m[i])) return 1;
+        return 0;
+    }
+    case RAY_I32: case RAY_DATE: case RAY_TIME: {
+        const int32_t* a = (const int32_t*)d;
+        int64_t k = col->type == RAY_I32 ? v->i32 : v->i64;
+        for (int64_t i = 0; i < n; i++) if (a[i] == k && (!m || m[i])) return 1;
+        return 0;
+    }
+    case RAY_I64: case RAY_TIMESTAMP: {
+        const int64_t* a = (const int64_t*)d;
+        for (int64_t i = 0; i < n; i++) if (a[i] == v->i64 && (!m || m[i])) return 1;
+        return 0;
+    }
+    default:
+        return -1;
+    }
+}
+
+/* The membership of the atom `v` in `c` over the rows read, for `mf`: the
+ * equality scan of the planner, (count c) of the rows where (== c v) holds
+ * too, for a column of a type it reads as the membership does; else the
+ * membership itself over a select of `c`.  NULL when `c` names an output
+ * of an update; else the boolean atom, or an error. */
+static ray_t* in_atom_member(in_atom_ctx_t* x, ray_t* (*mf)(ray_t*, ray_t*), ray_t* v, ray_t* c, int64_t upto) {
+    bool alias = expr_names_output(c, x->keys, 0);
+    if (alias && x->update) return NULL;
+    /* in a query, a null atom is a member of no column, nor its negation */
+    if (RAY_ATOM_IS_NULL(v)) return make_bool(0);
+    bool named = !alias && c->type == -RAY_SYM && !(c->attrs & ATTR_QUOTED) && sym_names_col(x->src, c->i64);
+    int small = named ? in_atom_scan_small(x, v, c->i64) : -1;
+    if (small >= 0) return make_bool((mf == ray_not_in_fn) != (small == 1) ? 1 : 0);
+    int64_t hid = split_hidden_id(x->src, SPLIT_HIDDEN_HA, 0);
+    if (named && in_atom_scan_type(x->src, c->i64, v) && in_atom_holds("==", (const void*)ray_eq_fn) &&
+        in_atom_holds("count", (const void*)ray_count_fn) &&
+        (!x->wsym && !x->where ? true : in_atom_holds("and", (const void*)ray_and_vary_fn))) {
+        ray_retain(v);
+        ray_t* lit = query_value_literal(v);
+        ray_t* eq = lit && !RAY_IS_ERR(lit) ? ray_list_new(3) : NULL;
+        ray_t* h = eq && !RAY_IS_ERR(eq) ? ray_sym(ray_sym_intern("==", 2)) : NULL;
+        if (h && !RAY_IS_ERR(h)) eq = ray_list_append_take(eq, h);
+        if (eq && !RAY_IS_ERR(eq)) eq = ray_list_append(eq, c);
+        if (eq && !RAY_IS_ERR(eq)) eq = ray_list_append(eq, lit);
+        if (lit && !RAY_IS_ERR(lit)) ray_release(lit);
+        ray_t* cnt = eq && !RAY_IS_ERR(eq) ? ray_list_new(2) : NULL;
+        ray_t* ch = cnt && !RAY_IS_ERR(cnt) ? ray_sym(ray_sym_intern("count", 5)) : NULL;
+        if (ch && !RAY_IS_ERR(ch)) cnt = ray_list_append_take(cnt, ch);
+        if (cnt && !RAY_IS_ERR(cnt)) cnt = ray_list_append(cnt, c);
+        ray_t* w = cnt && !RAY_IS_ERR(cnt) ? in_atom_where(x, eq) : NULL;
+        if (eq && !RAY_IS_ERR(eq)) ray_release(eq);
+        if (!w || RAY_IS_ERR(w)) {
+            if (cnt && !RAY_IS_ERR(cnt)) ray_release(cnt);
+            return w && RAY_IS_ERR(w) ? w : ray_error("oom", NULL);
+        }
+        ray_t* r = in_atom_select(x, w, 0, hid, cnt);
+        ray_release(cnt);
+        if (!r || RAY_IS_ERR(r)) return r ? r : ray_error("oom", NULL);
+        ray_t* col = ray_table_col(r, hid);
+        bool found = col && !RAY_IS_ERR(col) && col->type == RAY_I64 && col->len == 1 &&
+                     ((int64_t*)ray_data(col))[0] > 0;
+        bool ok = col && !RAY_IS_ERR(col) && col->type == RAY_I64 && col->len == 1;
+        ray_release(r);
+        if (ok) return make_bool((mf == ray_not_in_fn) != found ? 1 : 0);
+    }
+    ray_t* r = in_atom_select(x, in_atom_where(x, NULL), upto, hid, c);
+    if (!r || RAY_IS_ERR(r)) return r ? r : ray_error("oom", NULL);
+    ray_t* rows = ray_table_col(r, hid);
+    ray_t* b = NULL;
+    if (rows && !RAY_IS_ERR(rows)) {
+        if (ray_env_push_query_scope() == RAY_OK) {
+            b = mf(v, rows);
+            ray_env_pop_scope();
+        } else {
+            b = ray_error("oom", NULL);
+        }
+    }
+    ray_release(r);
+    if (b && !RAY_IS_ERR(b) && b->type != -RAY_BOOL) { ray_release(b); b = NULL; }
+    return b;
+}
+
+/* `e`, an output of the query read through `x` (the one at `at`), with
+ * each membership of an atom in a column written as its answer over the
+ * rows read; `e` itself (retained) when none is.  A lambda or helper call,
+ * a quoted form, a nested query and the forms that bind names keep their
+ * text, as count_atom_walk keeps it.  An atom with an effect is evaluated
+ * once: its value stands in the call's text when the membership is not
+ * taken here. */
+static ray_t* in_atom_walk(in_atom_ctx_t* x, ray_t* e, int64_t at, int* n, int depth) {
+    if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len == 0 || depth > 32) {
+        if (e) ray_retain(e);
+        return e;
+    }
+    ray_t** el = (ray_t**)ray_data(e);
+    ray_t* h = el[0];
+    if (head_calls_user_fn(h) || walk_keeps_form(h)) { ray_retain(e); return e; }
+    ray_t* (*mf)(ray_t*, ray_t*) = e->len == 3 ? in_atom_head_fn(h) : NULL;
+    int64_t ref;
+    ray_t* a = mf ? el[1] : NULL;
+    if (a && !ray_env_has_lexical_local(h->i64) &&
+        (collect_col_refs_walk(el[2], x->tbl, &ref, 1, 0, true) > 0 || (!x->update && expr_names_output(el[2], x->keys, 0))) &&
+        !expr_names_output(a, x->keys, 0) && !in_atom_reads_row(a, x->tbl, 0)) {
+        if (!in_atom_prepare(x)) { ray_retain(e); return e; }
+        ray_t* v = NULL;
+        bool ran = false;
+        if (a->type < 0 && (a->type != -RAY_SYM || (a->attrs & ATTR_QUOTED))) {
+            ray_retain(a);
+            v = a;
+        } else if (expr_contains_agg(a) &&
+                   ((v = in_atom_agg_value(x, a, at)) || collect_col_refs_walk(a, x->tbl, &ref, 1, 0, true) > 0)) {
+            /* the aggregate's one value over the kept rows; one that reads
+             * no column and is no atom as an output is evaluated below */
+        } else if (query_expr_effect_free(a)) {
+            v = query_spec_eval(a);
+        } else {
+            v = ray_eval(a);   /* once: its effect runs here, not per row */
+            if (v && !RAY_IS_ERR(v) && ray_is_lazy(v)) v = ray_lazy_materialize(v);
+            ran = true;
+        }
+        if (v && RAY_IS_ERR(v)) return v;
+        bool atom = v && v->type < 0 && !(v->type <= -RAY_LAMBDA && v->type >= -RAY_VARY);
+        ray_t* b = atom ? in_atom_member(x, mf, v, el[2], at) : NULL;
+        if (b && RAY_IS_ERR(b)) { ray_release(v); return b; }
+        if (b) { ray_release(v); (*n)++; return b; }
+        if (!ran) { if (v) ray_release(v); ray_retain(e); return e; }
+        /* the call as written, its atom the value the effect gave */
+        ray_t* lit = v ? query_value_literal(v) : NULL;
+        if (!lit || RAY_IS_ERR(lit)) return lit ? lit : ray_error("oom", NULL);
+        ray_t* out = ray_list_new(3);
+        if (out && !RAY_IS_ERR(out)) out = ray_list_append(out, h);
+        if (out && !RAY_IS_ERR(out)) out = ray_list_append(out, lit);
+        if (out && !RAY_IS_ERR(out)) out = ray_list_append(out, el[2]);
+        ray_release(lit);
+        if (!out || RAY_IS_ERR(out)) return out ? out : ray_error("oom", NULL);
+        out->attrs = e->attrs;
+        (*n)++;
+        return out;
+    }
+    ray_t* out = NULL;
+    for (int64_t i = 0; i < e->len; i++) {
+        ray_t* c = in_atom_walk(x, el[i], at, n, depth + 1);
+        if (!c || RAY_IS_ERR(c)) { if (out) ray_release(out); return c ? c : ray_error("oom", NULL); }
+        if (!out && c != el[i]) {
+            out = ray_list_new((int32_t)e->len);
+            for (int64_t j = 0; j < i && out && !RAY_IS_ERR(out); j++) out = ray_list_append(out, el[j]);
+        }
+        if (out && !RAY_IS_ERR(out)) out = ray_list_append(out, c);
+        ray_release(c);
+        if (out && RAY_IS_ERR(out)) return out;
+    }
+    if (!out) { ray_retain(e); return e; }
+    out->attrs = e->attrs;
+    return out;
+}
+
+/* The keyless query `dict` (a select's, or an update's under `update`)
+ * over `tbl` with in_atom_walk over each output, in order, so an output
+ * naming an earlier one reads its rewritten text; NULL when no membership
+ * is written.  When the where: was evaluated here, the query reads its
+ * mask: a select the working table with the mask as a hidden column, an
+ * update the mask as its where:.  Out of the callers' frames: a query
+ * without such a call pays nothing past the walk of its text. */
+__attribute__((noinline))
+static ray_t* query_in_atoms(ray_t* dict, ray_t* tbl, bool update) {
+    ray_t* keys = ray_dict_keys(dict);
+    ray_t* vals = ray_dict_vals(dict);
+    if (!keys || keys->type != RAY_SYM || !vals || vals->type != RAY_LIST) return NULL;
+    const int64_t* rid = select_clause_ids();
+    int64_t nd = ray_dict_len(dict);
+    ray_t* where = NULL;
+    /* under by: each group answers with its own rows, as before */
+    for (int64_t i = 0; i < nd; i++) {
+        int64_t kid = sym_cell_runtime_id(keys, i);
+        if (kid == rid[2] || kid == rid[6]) return NULL;
+        if (kid == rid[1]) where = ((ray_t**)ray_data(vals))[i];
+    }
+    in_atom_ctx_t x = { .dict = dict, .keys = keys, .tbl = tbl, .where = where, .update = update };
+    ray_t* engine = NULL;
+    ray_t* err = NULL;
+    for (int64_t i = 0; i < nd && !err; i++) {
+        int64_t kid = sym_cell_runtime_id(keys, i);
+        if (select_clause_key(rid, kid)) continue;
+        x.dict = engine ? engine : dict;
+        ray_t* v = ((ray_t**)ray_data(ray_dict_vals(x.dict)))[i];
+        int n = 0;
+        ray_t* w = in_atom_walk(&x, v, i, &n, 0);
+        if (!w || RAY_IS_ERR(w)) { err = w ? w : ray_error("oom", NULL); break; }
+        if (n == 0) { ray_release(w); continue; }
+        if (!engine) { engine = dict; ray_retain(engine); }
+        ray_t* k = ray_sym(kid);
+        engine = k && !RAY_IS_ERR(k) ? ray_dict_upsert(engine, k, w) : engine;
+        if (k) ray_release(k);
+        ray_release(w);
+        if (!engine || RAY_IS_ERR(engine)) { err = engine ? engine : ray_error("oom", NULL); engine = NULL; }
+    }
+    /* the query reads the rows the where: was evaluated for */
+    if (!err && engine && x.src && (x.wsym || x.src != tbl)) {
+        ray_t* kf = ray_sym(rid[0]);
+        ray_t* kw = x.wsym ? ray_sym(rid[1]) : NULL;
+        ray_t* mask = x.wsym && update ? ray_table_col(x.src, x.wsym->i64) : NULL;
+        if (kf && !RAY_IS_ERR(kf) && !update) engine = ray_dict_upsert(engine, kf, x.src);
+        if (kw && !RAY_IS_ERR(kw) && engine && !RAY_IS_ERR(engine))
+            engine = ray_dict_upsert(engine, kw, update ? mask : x.wsym);
+        if (kf) ray_release(kf);
+        if (kw) ray_release(kw);
+        if (!engine || RAY_IS_ERR(engine)) { err = engine ? engine : ray_error("oom", NULL); engine = NULL; }
+    }
+    if (x.src) ray_release(x.src);
+    if (x.wsym) ray_release(x.wsym);
+    if (err) { if (engine) ray_release(engine); return err; }
     return engine;
 }
 
@@ -31545,7 +32140,8 @@ static ray_t* ray_select_body(ray_t** args, int64_t n, unsigned plan,
     /* One walk of the clauses' text says which of the two passes below
      * the select needs. */
     unsigned qt_want = (!(plan & SELECT_HEADS_NAMED) ? QT_LIST_HEAD : 0) |
-                       (!((plan & SELECT_COUNT_ATOMS) && (plan & SELECT_SCALAR_AGGS_SPLIT)) ? QT_FREE_AGG : 0);
+                       (!((plan & SELECT_COUNT_ATOMS) && (plan & SELECT_SCALAR_AGGS_SPLIT)) ? QT_FREE_AGG : 0) |
+                       (!(plan & SELECT_IN_ATOMS) ? QT_IN_ATOM : 0);
     unsigned qt_seen = qt_want ? query_text_scan_dict(dict, tbl, qt_want) : 0;
 
     /* A computed head giving a function is its named call (#1815). */
@@ -31555,6 +32151,18 @@ static ray_t* ray_select_body(ray_t** args, int64_t n, unsigned plan,
             ray_release(tbl);
             if (RAY_IS_ERR(engine)) return engine;
             ray_t* r = ray_select_impl(&engine, 1, plan | SELECT_HEADS_NAMED);
+            ray_release(engine);
+            return r;
+        }
+    }
+
+    /* An atom's membership in a column: one value over the kept rows (#2008). */
+    if (qt_seen & QT_IN_ATOM) {
+        ray_t* engine = query_in_atoms(dict, tbl, false);
+        if (engine) {
+            ray_release(tbl);
+            if (RAY_IS_ERR(engine)) return engine;
+            ray_t* r = ray_select_impl(&engine, 1, plan | SELECT_IN_ATOMS);
             ray_release(engine);
             return r;
         }
@@ -40394,6 +41002,28 @@ static ray_t* update_count_atoms(ray_t* dict, ray_t** tblp, int64_t inplace_sym)
     return r ? r : ray_error("oom", NULL);
 }
 
+/* The update run again with each membership of an atom in a column
+ * written as its answer over the kept rows (query_in_atoms), from: the
+ * table read here (a named target keeps its name).  NULL when none is
+ * written; else the update's result, and *tblp is released. */
+__attribute__((noinline))
+static ray_t* update_in_atoms(ray_t* dict, ray_t** tblp, int64_t inplace_sym) {
+    ray_t* tbl = *tblp;
+    ray_t* engine = query_in_atoms(dict, tbl, true);
+    if (!engine) return NULL;
+    if (!RAY_IS_ERR(engine) && inplace_sym < 0) {
+        ray_t* kf = ray_sym(select_clause_ids()[0]);
+        engine = kf && !RAY_IS_ERR(kf) ? ray_dict_upsert(engine, kf, tbl) : engine;
+        if (kf) ray_release(kf);
+    }
+    ray_release(tbl);
+    *tblp = NULL;
+    if (!engine || RAY_IS_ERR(engine)) return engine ? engine : ray_error("oom", NULL);
+    ray_t* r = ray_update_lowered(&engine, 1);
+    ray_release(engine);
+    return r ? r : ray_error("oom", NULL);
+}
+
 static ray_t* ray_update_lowered(ray_t** args, int64_t n) {
     if (n < 1) return ray_error("arity", "update: expects a query dict, got %lld args", (long long)n);
     ray_t* dict = args[0];
@@ -40446,6 +41076,17 @@ static ray_t* ray_update_lowered(ray_t** args, int64_t n) {
      * (#1682), which select declines to fold again. */
     unsigned uflags = 0;
     ray_t* fv_dict = fv_bind_ex(dict, tbl, false, &work, &uflags);
+    /* An atom's membership in a column: one value over the rows the where:
+     * keeps, spread over them as select spreads it (#2008); the walk above
+     * marks a call that may be one. */
+    if (uflags & UPD_IN_ATOM) {
+        ray_t* r = update_in_atoms(dict, &tbl, inplace_sym);
+        if (r) {
+            if (fv_dict && RAY_IS_ERR(fv_dict)) ray_error_free(fv_dict);
+            else if (fv_dict) { ray_release(fv_dict); ray_release(work); }
+            return r;
+        }
+    }
     /* (count x) of an atom that reads no column is 1, as in select (#2005):
      * the walk above marks such a count as an aggregate it spreads. */
     if (uflags & UPD_SPREAD) {

@@ -1,0 +1,152 @@
+;; An atom's membership in a column as an output (#2008): (in a c) with `a`
+;; one atom is one value, whether the atom is among the column's values,
+;; spread over the rows as any one value is, on every spelling of the atom.
+;; With a where: it is taken over the rows the where: keeps.  The atom is
+;; the value the query gives it as an output of its own: an aggregate over
+;; the kept rows, any other atom evaluated once, an effect included.
+;; not-in follows the same rule.  The written and named atoms gave one row
+;; and read the whole column whatever the where: kept; a computed one
+;; compared it with each row.
+(set t (table [k n w s] (list ['a 'b 'a] [1 2 3] [2 9 9] (list "x" "y" "x"))))
+(set x 1)
+(set xs 'a)
+(set c 2)
+(set f1 (fn [] 1))
+;; every spelling of the atom, one value over the rows
+(value (select {r: (in 1 n) from: t})) -- (list [true true true])
+(value (select {r: (in x n) from: t})) -- (list [true true true])
+(value (select {r: (in (at [1] 0) n) from: t})) -- (list [true true true])
+(value (select {r: (in (f1) n) from: t})) -- (list [true true true])
+(value (select {r: (in (+ 0 1) n) from: t})) -- (list [true true true])
+(value (select {r: (in (if true 1 1) n) from: t})) -- (list [true true true])
+(value (select {r: (in (do 1) n) from: t})) -- (list [true true true])
+(value (select {r: (in (first (map (fn [y] y) [1])) n) from: t})) -- (list [true true true])
+(value (select {r: (in 5 n) from: t})) -- (list [false false false])
+(value (select {r: (in (at [5] 0) n) from: t})) -- (list [false false false])
+(value (select {r: (in 'a k) from: t})) -- (list [true true true])
+(value (select {r: (in xs k) from: t})) -- (list [true true true])
+(value (select {r: (in (at ['a] 0) k) from: t})) -- (list [true true true])
+(value (select {r: (in "x" s) from: t})) -- (list [true true true])
+(value (select {r: (in (at ["x"] 0) s) from: t})) -- (list [true true true])
+(value (select {r: (in 0Nl n) from: t})) -- (list [false false false])
+(value (select {r: (not-in 1 n) from: t})) -- (list [false false false])
+(value (select {r: (not-in (at [1] 0) n) from: t})) -- (list [false false false])
+(value (select {r: (not-in 5 n) from: t})) -- (list [true true true])
+;; an aggregate as the atom: its value over the rows the query reads, as
+;; the output (sum c) gives it (6 over three rows), then its membership
+(value (select {r: (in (sum c) n) from: t})) -- (list [false false false])
+(value (select {r: (in (sum c) (+ n 3)) from: t})) -- (list [true true true])
+(value (select {r: (in (sum c) n) from: t where: (> n 1)})) -- (list [false false])
+(value (select {r: (in (sum c) (+ n 1)) from: t where: (> n 1)})) -- (list [true true])
+(value (select {r: (in (first n) n) from: t})) -- (list [true true true])
+(value (select {r: (in (min n) w) from: t})) -- (list [false false false])
+(value (select {r: (in (min n) w) from: t where: (> n 1)})) -- (list [false false])
+(value (select {r: (in 2 w) from: t where: (> n 1)})) -- (list [false false])
+(value (select {r: (in (max n) w) from: t where: (< n 3)})) -- (list [true true])
+(value (select {r: (in (first [1 9]) n) from: t})) !- length
+;; a column computed from the rows, and an output naming an earlier one
+(value (select {r: (in 3 (+ n 1)) from: t})) -- (list [true true true])
+(value (select {a: (+ n 1) r: (in (at [2] 0) a) from: t})) -- (list [2 3 4] [true true true])
+;; with a where:, over the kept rows only (1 is in no kept row)
+(value (select {r: (in 1 n) from: t where: (> n 1)})) -- (list [false false])
+(value (select {r: (in x n) from: t where: (> n 1)})) -- (list [false false])
+(value (select {r: (in (at [1] 0) n) from: t where: (> n 1)})) -- (list [false false])
+(value (select {r: (in 3 n) from: t where: (> n 1)})) -- (list [true true])
+(value (select {r: (in 'a k) from: t where: (== k 'b)})) -- (list [false])
+(value (select {r: (not-in 1 n) s: (in 2 n) from: t where: (< n 3)})) -- (list [false false] [true true])
+(value (select {r: (in 1 n) from: t where: (> n 9)})) -- (list [])
+(value (select {r: (in 1 n) from: (take t 0)})) -- (list [])
+;; nested in other calls, beside other outputs, sorted and taken
+(value (select {r: (not (in 1 n)) from: t})) -- (list [false false false])
+(value (select {r: (+ 0 (in (at [1] 0) n)) from: t})) -- (list [1 1 1])
+(value (select {r: (and (in 1 n) (> n 1)) from: t})) -- (list [false true true])
+(value (select {r: (in 1 n) m: n from: t desc: n})) -- (list [true true true] [3 2 1])
+(value (select {r: (in 1 n) from: t take: 2})) -- (list [true true])
+(value (select {r: (in (at [1] 0) n) z: (enlist n) from: t})) -- (list [true true true] (list [1] [2] [3]))
+(value (select {r: (count (in 1 n)) from: t})) -- (list [1])
+(value (select {r: (sum (in 1 n)) from: t})) -- (list [3])
+;; beside an aggregate, as a one-value output is: one row
+(value (select {r: (in (at [1] 0) n) s: (sum n) from: t})) -- (list [true] [6])
+(value (select {r: 5 s: (sum n) from: t})) -- (list [5] [6])
+;; update: the same values, over the rows the where: keeps
+(at (update {r: (in 1 n) from: t}) 'r) -- [true true true]
+(at (update {r: (in (at [1] 0) n) from: t}) 'r) -- [true true true]
+(at (update {r: (in 1 n) from: t where: (> n 1)}) 'r) -- [false false false]
+(at (update {r: (in 3 n) from: t where: (> n 1)}) 'r) -- [false true true]
+(at (update {r: (in (at [3] 0) n) from: t where: (> n 1)}) 'r) -- [false true true]
+(at (update {r: (in (sum c) n) from: t}) 'r) -- [false false false]
+(at (update {r: (in (sum c) (+ n 1)) from: t where: (> n 1)}) 'r) -- [false true true]
+(at (update {r: (in (first n) n) from: t}) 'r) -- [true true true]
+(at (update {r: (in (min n) w) from: t where: (> n 1)}) 'r) -- [false false false]
+(at (update {r: (in (max n) w) from: t where: (< n 3)}) 'r) -- [true true false]
+(at (update {r: (in (first (map (fn [y] y) [1])) n) from: t}) 'r) -- [true true true]
+(at (update {r: (sum (in 1 n)) from: t}) 'r) -- [3 3 3]
+(update {a: n r: (in 2 a) from: t}) !- schema
+(set u t)
+(update {r: (in 1 n) from: 'u where: (> n 1)})
+(at u 'r) -- [false false false]
+;; by: keeps the membership in each group's rows, on every spelling
+(value (select {r: (in 1 n) from: t by: k})) -- (list [a b] [true false])
+(value (select {r: (in (at [1] 0) n) from: t by: k})) -- (list [a b] [true false])
+(at (update {r: (in (at [1] 0) n) from: t by: k}) 'r) -- [true false true]
+;; an atom from a call with an effect: evaluated once per keyless query,
+;; and its membership spread, in select and in update, where: or not
+(set cnt 0)
+(set fe (fn [] (set cnt (+ cnt 1)) 1))
+(value (select {r: (in (fe) n) from: t})) -- (list [true true true])
+cnt -- 1
+(at (update {r: (in (fe) n) from: t}) 'r) -- [true true true]
+cnt -- 2
+(value (select {r: (in (fe) n) from: t where: (> n 1)})) -- (list [false false])
+cnt -- 3
+(at (update {r: (in (fe) n) from: t where: (> n 1)}) 'r) -- [false false false]
+cnt -- 4
+(value (select {r: (not-in (fe) n) from: t where: (> n 1)})) -- (list [true true])
+cnt -- 5
+;; under by: the call runs once per group, as before: three groups' calls
+;; in select, two in update
+(set cnt 0)
+(value (select {r: (in (fe) n) from: t by: k})) -- (list [a b] [true false])
+cnt -- 3
+(set cnt 0)
+(at (update {r: (in (fe) n) from: t by: k}) 'r) -- [true false true]
+cnt -- 2
+;; unchanged: an atom that differs by row, a column on the left, a vector on
+;; the left, in outside a query, and in as a where: filter
+(value (select {r: (in (+ n 0) w) from: t})) -- (list [false true false])
+(value (select {r: (in n [1 5]) from: t})) -- (list [true false false])
+(value (select {r: (in n (at [1] 0)) from: t})) -- (list [true false false])
+(value (select {r: (in [1 5] n) from: t})) -- (list [true false])
+(in 1 [1 2 3]) -- true
+(in [1 5] [1 2 3]) -- [true false]
+(not-in 1 [1 2 3]) -- false
+(value (select {m: n from: t where: (in n [1 3])})) -- (list [1 3])
+(value (select {m: n from: t where: (in 2 n)})) -- (list [1 2 3])
+(value (select {m: n from: t where: (in (at [2] 0) n)})) -- (list [1 2 3])
+;; a call is judged by the function object a global name holds: another
+;; global bound to in or not-in, also inside a function, one rebound away
+;; from in, the builtin under another name, and many such names; a dict
+;; path and a name a function binds to in keep the answer as before
+(set myin in)
+(value (select {r: (myin 1 n) from: t})) -- (list [true true true])
+(at (update {r: (myin 1 n) from: t}) 'r) -- [true true true]
+(set gq (fn [y] (value (select {r: (myin 1 n) s: (in 2 n) from: t}))))
+(gq 0) -- (list [true true true] [true true true])
+(set gu (fn [y] (at (update {r: (in 1 n) from: t where: (> n 1)}) 'r)))
+(gu 0) -- [false false false]
+(set zq (dict ['mem] (list in)))
+(value (select {r: (zq.mem 1 n) from: t})) -- (list [true false false])
+(set zq 0)
+(set gl (fn [f] (value (select {r: (f 1 n) from: t}))))
+(gl in) -- (list [true false false])
+(set myin +)
+(value (select {r: (myin 1 n) from: t})) -- (list [2 3 4])
+(set m01 in) (set m02 in) (set m03 in) (set m04 in) (set m05 in) (set m06 in)
+(set m07 in) (set m08 in) (set m09 in) (set m10 in) (set m11 in) (set m12 in)
+(set m13 in) (set m14 in) (set m15 in) (set m16 in) (set m17 in) (set m18 not-in)
+(value (select {r: (m17 1 n) s: (m18 1 n) from: t})) -- (list [true true true] [false false false])
+(set plus +)
+(set + in)
+(value (select {r: (+ 1 n) from: t})) -- (list [true true true])
+(set + plus)
+(value (select {r: (+ 1 n) from: t})) -- (list [2 3 4])
