@@ -8156,7 +8156,7 @@ static test_result_t test_eval_part_skip_count_select(void) {
 /* A date literal against a timestamp column or key skips what the
  * timestamp of the start of its day skips (#1501): either side, bound to a
  * name, on a partition edge; a null date narrows nothing, a date past the
- * timestamp range saturates as the filter's does. */
+ * timestamp range lies past every timestamp, as the filter's does. */
 static test_result_t test_eval_part_skip_date_literal(void) {
     ray_t* w = ray_eval_str("(set D 2026.01.07)");
     TEST_ASSERT_NOT_NULL(w);

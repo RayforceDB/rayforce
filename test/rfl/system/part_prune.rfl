@@ -13,7 +13,7 @@
 ;; cause "error: corrupt" on the second open.
 
 ;; ────────────── pre-flight cleanup ──────────────
-(.sys.exec "rm -rf /tmp/rfl_part_ts /tmp/rfl_part_ts_mixed /tmp/rfl_part_ts_bad /tmp/rfl_part_ts_ovf /tmp/rfl_part_ps /tmp/rfl_part_ps0 /tmp/rfl_part_psn /tmp/rfl_part_psx /tmp/rfl_part_psi /tmp/rfl_part_psin /tmp/rfl_part_psa")
+(.sys.exec "rm -rf /tmp/rfl_part_ts /tmp/rfl_part_ts_mixed /tmp/rfl_part_ts_bad /tmp/rfl_part_ts_ovf /tmp/rfl_part_ps /tmp/rfl_part_ps0 /tmp/rfl_part_psn /tmp/rfl_part_psx /tmp/rfl_part_psi /tmp/rfl_part_psin /tmp/rfl_part_psa /tmp/rfl_part_pse")
 
 (set O {compress: true})
 ;; Three partitions of a Time/v table whose Time values rise with the key.
@@ -226,5 +226,22 @@
 (at (select {from: Ptsc where: (< 1600.01.01 part)}) 'v) -- [1 2 3 4 5]
 (at (select {from: Ptsc where: (<= part 1600.01.01)}) 'v) -- []
 
+;; a date beyond the TIMESTAMP range against a TIMESTAMP data column lies
+;; past every value, the range's ends included: partitions holding those
+;; ends, or a null, answer as their rows do
+(.db.splayed.set "/tmp/rfl_part_pse/2024.01.15/t/" PA O)
+(.db.splayed.set "/tmp/rfl_part_pse/2024.01.16/t/" (table [Time v] (list (enlist 2292.04.10D23:47:16.854775807 2292.04.10D23:47:16.854775807) [3 4])) O)
+(.db.splayed.set "/tmp/rfl_part_pse/2024.01.17/t/" (table [Time v] (list (enlist (as 'TIMESTAMP 1707.09.22)) [5])) O)
+(.db.splayed.set "/tmp/rfl_part_pse/2024.01.18/t/" (table [Time v] (list (enlist 0Np) [6])) O)
+(set Ppse (.db.parted.get "/tmp/rfl_part_pse/" 't))
+(at (select {from: Ppse where: (< Time 2300.01.01)}) 'v) -- [1 2 3 4 5 6]
+(at (select {from: Ppse where: (> 2292.04.11 Time)}) 'v) -- [1 2 3 4 5 6]
+(at (select {from: Ppse where: (>= Time 2300.01.01)}) 'v) -- []
+(at (select {from: Ppse where: (== Time 2300.01.01)}) 'v) -- []
+(at (select {from: Ppse where: (!= Time 2300.01.01)}) 'v) -- [1 2 3 4 5 6]
+(at (select {from: Ppse where: (> Time 1600.01.01)}) 'v) -- [1 2 3 4 5]
+(at (select {from: Ppse where: (<= Time 1600.01.01)}) 'v) -- [6]
+(at (select {from: Ppse where: (== 1600.01.01 Time)}) 'v) -- []
+
 ;; ────────────── cleanup ──────────────
-(.sys.exec "rm -rf /tmp/rfl_part_ts /tmp/rfl_part_ts_mixed /tmp/rfl_part_ts_bad /tmp/rfl_part_ts_ovf /tmp/rfl_part_ps /tmp/rfl_part_ps0 /tmp/rfl_part_psn /tmp/rfl_part_psx /tmp/rfl_part_psi /tmp/rfl_part_psin /tmp/rfl_part_psa")
+(.sys.exec "rm -rf /tmp/rfl_part_ts /tmp/rfl_part_ts_mixed /tmp/rfl_part_ts_bad /tmp/rfl_part_ts_ovf /tmp/rfl_part_ps /tmp/rfl_part_ps0 /tmp/rfl_part_psn /tmp/rfl_part_psx /tmp/rfl_part_psi /tmp/rfl_part_psin /tmp/rfl_part_psa /tmp/rfl_part_pse")

@@ -139,17 +139,22 @@ ray_t* ray_cmp_sym_text(uint16_t op, ray_t* a, ray_t* b) {
 /* Two temporal atoms in order: <0, 0 or >0.  Two of one type compare their
  * stored values, as the vector kernels do: a DATE is a count of days, and
  * every two dates have an exact order (#1998).  A DATE, TIME and TIMESTAMP
- * of different types compare on one nanosecond scale (temporal_as_ns),
- * where a date past the TIMESTAMP range orders past every timestamp. */
+ * of different types compare their instants in nanoseconds, counted in 128
+ * bits (a DATE's days times a day of nanoseconds is below 2^78): a date past
+ * the TIMESTAMP range orders past every timestamp, the range's end included,
+ * not on it as its saturating conversion (temporal_as_ns) puts it. */
+static inline __int128 temporal_ns_wide(ray_t* x) {
+    if (x->type == -RAY_TIMESTAMP) return x->i64;
+    return (__int128)x->i32 * (x->type == -RAY_DATE ? 86400000000000LL : 1000000LL);
+}
+
 static inline int temporal_cmp(ray_t* a, ray_t* b) {
-    int64_t x, y;
     if (a->type == b->type) {
-        x = a->type == -RAY_TIMESTAMP ? a->i64 : a->i32;
-        y = b->type == -RAY_TIMESTAMP ? b->i64 : b->i32;
-    } else {
-        x = temporal_as_ns(a);
-        y = temporal_as_ns(b);
+        int64_t x = a->type == -RAY_TIMESTAMP ? a->i64 : a->i32;
+        int64_t y = b->type == -RAY_TIMESTAMP ? b->i64 : b->i32;
+        return (x > y) - (x < y);
     }
+    __int128 x = temporal_ns_wide(a), y = temporal_ns_wide(b);
     return (x > y) - (x < y);
 }
 

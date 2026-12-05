@@ -545,7 +545,7 @@ It works as a `by:` key and in projections, which is how calendar bucketing is w
 
 Inside queries the same truncations are available as dotted segments: `ts.year`, `ts.quarter`, `ts.month`, `ts.week`, `ts.day`, `ts.hour`, `ts.second` (`ts.minute` is the extract, `(trunc 'minute ts)` the truncation). Outside a query, use `trunc`.
 
-Cross-temporal comparisons are supported: a date, time or timestamp against one of another type is converted to nanoseconds for the comparison. Two of one type compare their stored values, so two dates past the timestamp range keep their order.
+Cross-temporal comparisons are supported: a date, time or timestamp against one of another type compares the two instants exactly, so a date past the timestamp range orders past every timestamp. Two of one type compare their stored values, so two dates past the timestamp range keep their order.
 
 ## Type Operations
 

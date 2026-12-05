@@ -263,7 +263,8 @@ The operand types must be comparable; any other pair is a `type` error:
   and with `TIMESPAN`;
 - `DATE`, `TIME` and `TIMESTAMP` with each other: two of one type by their
   stored values (every two dates have an exact order, also past the
-  timestamp range), two of different types on one nanosecond scale;
+  timestamp range), two of different types by the instants they hold,
+  exactly (a date past the timestamp range orders past every timestamp);
   `TIME` and `TIMESTAMP` also with `TIMESPAN`;
 - `GUID`, `SYM` and `STR` each with its own type.
 
