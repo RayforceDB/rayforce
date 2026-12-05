@@ -7570,6 +7570,63 @@ static test_result_t test_abandon_drops_last_spill_pool(void) {
 #endif
 }
 
+/* The freed-block detector (RAY_DFD=1, debug builds) on a heap that has
+ * freed millions of blocks (#2029): the child allocates and frees them in
+ * rounds, then frees one block twice, which the detector reports and
+ * aborts on.  Its table had a fixed size and left a tombstone per removal,
+ * so after such churn every lookup walked the whole table and the child
+ * ran for hours.  The child exits 0 when nothing caught the double free. */
+#if !defined(_WIN32)
+int heap_child_dfd_churn(int argc, char** argv) {
+    (void)argc; (void)argv;
+    if (!getenv("RAY_DFD")) return 20;
+    ray_heap_init();
+    enum { N = 3 << 20, ROUNDS = 2 };
+    ray_t** v = (ray_t**)malloc(N * sizeof(ray_t*));
+    if (!v) return 21;
+    for (int r = 0; r < ROUNDS; r++) {
+        for (int i = 0; i < N; i++) {
+            v[i] = ray_alloc(16 + 16 * (size_t)((i + r) % 4));
+            if (!v[i] || RAY_IS_ERR(v[i])) return 22;
+        }
+        for (int i = 0; i < N; i++) ray_free(v[i]);
+    }
+    free(v);
+    ray_t* x = ray_alloc(16);
+    if (!x || RAY_IS_ERR(x)) return 23;
+    ray_free(x);
+    /* the report's backtrace stays out of the suite's output: the abort
+     * is what the parent checks */
+    if (!freopen("/dev/null", "w", stderr)) return 24;
+    ray_free(x);   /* the seeded double free */
+    return 0;
+}
+#endif
+
+static test_result_t test_dfd_catches_after_churn(void) {
+#if defined(_WIN32) || !defined(DEBUG)
+    SKIP("the detector is in POSIX debug builds");
+#else
+    setenv("RAY_DFD", "1", 1);
+    int pid = test_child_spawn("heap/dfd_churn", NULL);
+    unsetenv("RAY_DFD");
+    TEST_ASSERT_TRUE(pid > 0);
+    int st = 0;
+    int64_t deadline = ray_time_now_ms() + 120 * 1000;
+    while (waitpid(pid, &st, WNOHANG) == 0) {
+        if (ray_time_now_ms() > deadline) {
+            kill(pid, SIGKILL);
+            waitpid(pid, &st, 0);
+            FAILF("the detector took over 120 s on millions of freed blocks");
+        }
+        ray_sleep_ms(10);
+    }
+    TEST_ASSERT_FMT(WIFSIGNALED(st) && WTERMSIG(st) == SIGABRT,
+                    "the double free was not reported: status %d", st);
+    PASS();
+#endif
+}
+
 const test_entry_t heap_entries[] = {
     { "heap/slab_overflow",            test_slab_overflow_falls_through, heap_setup, heap_teardown },
     { "heap/multi_pool_growth",        test_multi_pool_growth,           heap_setup, heap_teardown },
@@ -7731,5 +7788,6 @@ const test_entry_t heap_entries[] = {
     { "heap/alloc_zeroed_sizes",       test_alloc_zeroed_sizes,          heap_setup, heap_teardown },
     { "heap/alloc_zeroed_under_cancel",test_alloc_zeroed_under_cancel,   heap_setup, heap_teardown },
     { "heap/calloc_raw_never_dispatches", test_calloc_raw_never_dispatches, heap_setup, heap_teardown },
+    { "heap/dfd_catches_after_churn",  test_dfd_catches_after_churn,     heap_setup, heap_teardown },
     { NULL, NULL, NULL, NULL },
 };

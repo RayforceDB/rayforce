@@ -87,11 +87,19 @@
 #include <execinfo.h>
 #endif
 
-#define DFD_CAP_BITS 20
-#define DFD_CAP      (1u << DFD_CAP_BITS)
-#define DFD_TOMB     ((const void*)(uintptr_t)1)
+/* The set is an open-addressing table with linear probing.  A removal
+ * shifts the entries after it back into the hole (no tombstones), and the
+ * table doubles before it is half full, so every probe stops at an empty
+ * slot after a few steps however many blocks come and go.  (A fixed table
+ * that left a tombstone per removal filled with them: once no slot was
+ * empty, each lookup walked the whole table, #2029.)  The table comes from
+ * the system allocator, never from the heap it watches; when it cannot
+ * grow it keeps filling up to one free slot, then stops adding. */
+#define DFD_INIT_BITS 16
 
-static const void*  dfd_slots[DFD_CAP];
+static const void** dfd_slots;      /* NULL until the first add */
+static uint32_t     dfd_bits;
+static uint32_t     dfd_count;
 static atomic_flag  dfd_lock_flag = ATOMIC_FLAG_INIT;
 
 static bool dfd_enabled(void) {
@@ -105,36 +113,71 @@ static bool dfd_enabled(void) {
 static void dfd_lock(void)   { while (atomic_flag_test_and_set_explicit(&dfd_lock_flag, memory_order_acquire)) {} }
 static void dfd_unlock(void) { atomic_flag_clear_explicit(&dfd_lock_flag, memory_order_release); }
 
-static inline uint32_t dfd_hash(const void* p) {
+static inline uint32_t dfd_hash(const void* p, uint32_t bits) {
     uint64_t x = (uint64_t)(uintptr_t)p >> 5;
     x *= 0x9E3779B97F4A7C15ull;
-    return (uint32_t)(x >> (64 - DFD_CAP_BITS));
+    return (uint32_t)(x >> (64 - bits));
+}
+
+/* The slot holding p, or the empty slot that ends its probe. */
+static uint32_t dfd_find(const void** slots, uint32_t bits, const void* p) {
+    uint32_t mask = (1u << bits) - 1;
+    uint32_t i = dfd_hash(p, bits);
+    while (slots[i] && slots[i] != p) i = (i + 1) & mask;
+    return i;
+}
+
+/* Twice the slots, the entries moved over; false when there is no room. */
+static bool dfd_grow(void) {
+    uint32_t bits = dfd_slots ? dfd_bits + 1 : DFD_INIT_BITS;
+    if (bits > 31) return false;
+    const void** slots = (const void**)calloc((size_t)1 << bits, sizeof(void*));
+    if (!slots) return false;
+    if (dfd_slots) {
+        for (uint32_t i = 0; i < (1u << dfd_bits); i++)
+            if (dfd_slots[i]) slots[dfd_find(slots, bits, dfd_slots[i])] = dfd_slots[i];
+        free((void*)dfd_slots);
+    }
+    dfd_slots = slots;
+    dfd_bits = bits;
+    return true;
+}
+
+/* Empty slot i, moving back every entry after it in its run that the
+ * hole would cut off from its home slot. */
+static void dfd_delete_at(uint32_t i) {
+    uint32_t mask = (1u << dfd_bits) - 1;
+    uint32_t hole = i;
+    for (uint32_t j = (i + 1) & mask; dfd_slots[j]; j = (j + 1) & mask) {
+        uint32_t home = dfd_hash(dfd_slots[j], dfd_bits);
+        /* j's entry stays when its home lies cyclically in (hole, j] */
+        if (((j - home) & mask) < ((j - hole) & mask)) continue;
+        dfd_slots[hole] = dfd_slots[j];
+        hole = j;
+    }
+    dfd_slots[hole] = NULL;
+    dfd_count--;
 }
 
 static void dfd_add(const void* p) {
     if (!dfd_enabled()) return;
     dfd_lock();
-    uint32_t i = dfd_hash(p);
-    uint32_t first_tomb = UINT32_MAX;
-    for (uint32_t n = 0; n < DFD_CAP; n++, i = (i + 1) & (DFD_CAP - 1)) {
-        if (dfd_slots[i] == p) { dfd_unlock(); return; }       /* already present */
-        if (dfd_slots[i] == DFD_TOMB && first_tomb == UINT32_MAX) first_tomb = i;
-        if (dfd_slots[i] == NULL) {
-            dfd_slots[first_tomb != UINT32_MAX ? first_tomb : i] = p;
-            dfd_unlock();
-            return;
-        }
+    uint64_t cap = dfd_slots ? (uint64_t)1 << dfd_bits : 0;
+    if ((uint64_t)(dfd_count + 1) * 2 > cap && !dfd_grow() && (uint64_t)dfd_count + 2 > cap) {
+        dfd_unlock();   /* no room: the detector degrades, never blocks */
+        return;
     }
-    dfd_unlock();  /* table full — detector degrades, never blocks */
+    uint32_t i = dfd_find(dfd_slots, dfd_bits, p);
+    if (!dfd_slots[i]) { dfd_slots[i] = p; dfd_count++; }
+    dfd_unlock();
 }
 
 static void dfd_remove(const void* p) {
     if (!dfd_enabled()) return;
     dfd_lock();
-    uint32_t i = dfd_hash(p);
-    for (uint32_t n = 0; n < DFD_CAP; n++, i = (i + 1) & (DFD_CAP - 1)) {
-        if (dfd_slots[i] == p) { dfd_slots[i] = DFD_TOMB; break; }
-        if (dfd_slots[i] == NULL) break;
+    if (dfd_slots) {
+        uint32_t i = dfd_find(dfd_slots, dfd_bits, p);
+        if (dfd_slots[i]) dfd_delete_at(i);
     }
     dfd_unlock();
 }
@@ -142,12 +185,7 @@ static void dfd_remove(const void* p) {
 static bool dfd_contains(const void* p) {
     if (!dfd_enabled()) return false;
     dfd_lock();
-    uint32_t i = dfd_hash(p);
-    bool found = false;
-    for (uint32_t n = 0; n < DFD_CAP; n++, i = (i + 1) & (DFD_CAP - 1)) {
-        if (dfd_slots[i] == p) { found = true; break; }
-        if (dfd_slots[i] == NULL) break;
-    }
+    bool found = dfd_slots && dfd_slots[dfd_find(dfd_slots, dfd_bits, p)] != NULL;
     dfd_unlock();
     return found;
 }
@@ -156,14 +194,18 @@ static bool dfd_contains(const void* p) {
  * pool is munmapped (heap destroy, oversized-pool reclaim): tests
  * destroy and recreate heaps, and a new pool mapped at a recycled
  * address would otherwise alias stale "free" entries and report
- * phantom stale-retains on legitimately live blocks. */
+ * phantom stale-retains on legitimately live blocks.  A deletion fills
+ * its slot from later in the run, so the slot is looked at again.  An
+ * entry moved into a slot already passed (a run wrapping past the end)
+ * comes from a slot already passed, so it was kept there. */
 static void dfd_purge_range(uintptr_t lo, uintptr_t hi) {
     if (!dfd_enabled()) return;
     dfd_lock();
-    for (uint32_t i = 0; i < DFD_CAP; i++) {
-        uintptr_t p = (uintptr_t)dfd_slots[i];
-        if (p > (uintptr_t)DFD_TOMB && p >= lo && p < hi)
-            dfd_slots[i] = DFD_TOMB;
+    if (dfd_slots) {
+        for (uint32_t i = 0; i < (1u << dfd_bits); i++) {
+            while (dfd_slots[i] && (uintptr_t)dfd_slots[i] >= lo && (uintptr_t)dfd_slots[i] < hi)
+                dfd_delete_at(i);
+        }
     }
     dfd_unlock();
 }
