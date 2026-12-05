@@ -191,6 +191,41 @@ _Thread_local ray_resolve_cache_t g_resolve_cache[1 << RAY_RESOLVE_CACHE_BITS];
 static inline void env_frames_moved(void) { g_frame_epoch++; }
 static inline void env_globals_moved(void) { atomic_fetch_add_explicit(&g_global_epoch, 1, memory_order_relaxed); }
 
+/* What a compiled call site that loads a builtin (OP_LOADB) checks: it
+ * moves only when a global whose value could be such a builtin is written
+ * or deleted, so the rest of the program's writes leave the sites alone.
+ * Its own cache line: g_global_epoch moves on every global write. */
+_Alignas(64) _Atomic uint64_t g_builtin_epoch = 1;
+
+/* The value a global held before a write or a delete: a builtin, or a
+ * dictionary whose boxed values may hold one at any depth (a dotted call
+ * head reads through it).  A large one is not searched. */
+static bool env_dict_may_hold_builtin(ray_t* v) {
+    ray_t* vals = ray_dict_slots(v)[1];
+    if (!vals || vals->type != RAY_LIST) return false;
+    if (vals->len > 64) return true;
+    ray_t** es = (ray_t**)ray_data(vals);
+    for (int64_t i = 0; i < vals->len; i++) {
+        ray_t* e = es[i];
+        if (e && !RAY_IS_ERR(e) && (e->type == RAY_UNARY || e->type == RAY_BINARY ||
+                                    e->type == RAY_VARY || e->type == RAY_DICT))
+            return true;
+    }
+    return false;
+}
+static inline bool env_value_may_hold_builtin(ray_t* v) {
+    if ((uintptr_t)v <= 31) return false;   /* none, or a sentinel */
+    int8_t t = v->type;
+    if ((uint8_t)(t - RAY_UNARY) <= RAY_VARY - RAY_UNARY) return true;   /* RAY_UNARY .. RAY_VARY */
+    return t == RAY_DICT && env_dict_may_hold_builtin(v);
+}
+
+/* Called after the new value is in place: a site that reads the new epoch
+ * then finds the new value. */
+static inline void env_builtin_moved(void) {
+    atomic_fetch_add_explicit(&g_builtin_epoch, 1, memory_order_release);
+}
+
 /* A frame's value at `i` holding a lazy handle, forced on this, its first
  * read (#1860).  A compiled frame's window (OP_SCOPE_EVAL, OP_IFTREE) binds
  * the frame's slots as they are, and a lazy handle is single-use: read in
@@ -1094,6 +1129,7 @@ static ray_err_t env_bind_global_impl(int64_t sym_id, ray_t* val, int is_user) {
             atomic_store_explicit(&page->val[sym_id & LO], NULL, memory_order_release);
             page->slot[sym_id & LO] = 0;
             env_member_move(sym_id, g_env.vals[i], NULL);
+            if (RAY_UNLIKELY(env_value_may_hold_builtin(g_env.vals[i]))) env_builtin_moved();
             if (g_env.vals[i]) ray_release(g_env.vals[i]);
             for (int32_t j = i; j + 1 < g_env.count; j++) {
                 g_env.keys[j] = g_env.keys[j + 1];
@@ -1115,7 +1151,11 @@ static ray_err_t env_bind_global_impl(int64_t sym_id, ray_t* val, int is_user) {
             ray_retain(val);
             g_env.vals[i] = val;
             atomic_store_explicit(&page->val[sym_id & LO], val, memory_order_release);
+            if (RAY_UNLIKELY(env_value_may_hold_builtin(old))) env_builtin_moved();
             if (old) ray_release(old);
+        } else if (RAY_UNLIKELY(env_value_may_hold_builtin(old))) {
+            /* the same dictionary bound again may have changed in place */
+            env_builtin_moved();
         }
         /* User write upgrades a builtin slot to user-defined, so a
          * (set + 42) override survives snapshot/restore.  A builtin
@@ -1414,6 +1454,20 @@ static ray_err_t env_set_dotted(int64_t sym_id, ray_t* val,
 /* Scope-specific base lookups used by env_set_dotted. */
 ray_t* ray_env_get_global(int64_t sym_id) {
     return env_global_lookup(sym_id);
+}
+
+ray_t* ray_env_global_path(int64_t sym_id) {
+    ray_t* v = env_global_lookup(sym_id);
+    if (v || !ray_sym_is_dotted(sym_id)) return v;
+    const int64_t* segs;
+    int n = ray_sym_segs(sym_id, &segs);
+    if (n < 2) return NULL;
+    v = env_global_lookup(segs[0]);
+    for (int i = 1; v && i < n; i++) {
+        v = ray_container_probe_sym(v, segs[i]);
+        if (v && RAY_IS_ERR(v)) { ray_error_free(v); return NULL; }
+    }
+    return v;
 }
 
 /* True when `leaf` (what ray_env_get returned for the dotted `sym_id`) is

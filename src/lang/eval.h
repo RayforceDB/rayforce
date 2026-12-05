@@ -154,6 +154,16 @@ enum {
                        * nowhere may name a query-only builtin
                        * (ray_env_query_only_head), which only a call
                        * head reaches */
+    OP_LOADB,         /* push the builtin a call head's name held when the
+                       * body compiled: cpool[1-byte index] is an I64 vector
+                       * {stamp, builtin, name}.  While the stamp is
+                       * g_builtin_epoch the builtin is pushed; otherwise the
+                       * name's global is read again: the same builtin
+                       * restamps the site, anything else is pushed in its
+                       * place, resolved as OP_RESOLVEH resolves.  OP_CALL1,
+                       * OP_CALL2 and OP_CALLN check the head's kind and
+                       * take OP_CALLF's general call for any other value */
+    OP_LOADB_W,       /* OP_LOADB with a 2-byte constant pool index */
     OP__COUNT
 };
 

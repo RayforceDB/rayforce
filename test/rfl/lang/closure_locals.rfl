@@ -309,11 +309,12 @@ r6 -- [6 3]
 (set gD count)
 (set cD ((fn [y] (eval litD)) 0))
 (cD [1 2 3]) -- 3
-;; and keeps them from then on, as a named function always has
+;; and sees a later rebinding on its next call, as the interpreted call
+;; does (#2028)
 (set D6.f count)
-(h6 [1 2 3]) -- 6
+(h6 [1 2 3]) -- 3
 (set g6 sum)
-(f6 [1 2 3]) -- 3
+(f6 [1 2 3]) -- 6
 ;; a closure body names a builtin it resolves when it runs: rebound to a
 ;; lambda, or to a builtin of another arity, the call follows the new value
 (set g7 count)

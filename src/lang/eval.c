@@ -1074,6 +1074,28 @@ static ray_t* symbol_head_fn(ray_t* obj, ray_t* sym, ray_t** ret) {
     return fn;   /* env_resolve hands back an owned ref; no extra retain. */
 }
 
+/* OP_LOADB's check once g_builtin_epoch has moved past the site's stamp:
+ * site is {stamp, builtin, name}.  While the name's global still holds the
+ * builtin the site is restamped with the epoch read before the global (a
+ * write moves the epoch after its value is in place) and the builtin is
+ * the head.  Otherwise the name was rebound or deleted, and the head is
+ * what it resolves to now, as a name bound to anything else resolves
+ * (OP_RESOLVEH); the site stays unstamped, so every run reads it again.
+ * Owned; an error when the name is bound nowhere. */
+static ray_t* vm_baked_head(int64_t* site, uint8_t* rows) {
+    int64_t epoch = (int64_t)atomic_load_explicit(&g_builtin_epoch, memory_order_acquire);
+    ray_t* baked = (ray_t*)(uintptr_t)site[1];
+    if (ray_env_global_path(site[2]) == baked) {
+        __atomic_store_n(&site[0], epoch, __ATOMIC_RELAXED);
+        ray_retain(baked);
+        return baked;
+    }
+    ray_t* val = ray_env_resolve_compiled(site[2], rows);
+    if (!val) val = ray_env_query_only_head(site[2]);
+    if (!val) return undefined_name_error(site[2]);
+    return val;
+}
+
 /* A compiled call's head is not callable.  The compiler kept the name the
  * head was against the call opcode at ip: a name holding a symbol says so
  * (#2012). */
@@ -6167,6 +6189,8 @@ static ray_t* vm_exec_rows(ray_t* lambda, ray_t** call_args, int64_t argc,
         [OP_JMPFV]         = &&op_jmpfv,
         [OP_IFTREE]        = &&op_iftree,
         [OP_RESOLVEH]      = &&op_resolveh,
+        [OP_LOADB]         = &&op_loadb,
+        [OP_LOADB_W]       = &&op_loadb_w,
     };
 
     /* Arity check before allocating VM state */
@@ -6242,6 +6266,8 @@ static ray_t* vm_exec_rows(ray_t* lambda, ray_t** call_args, int64_t argc,
     ray_t **cpool = (ray_t **)ray_data(LAMBDA_CONSTS(lambda));
     int32_t ip = 0;
     ray_t *vm_err_obj = NULL;
+    uint8_t cf_n = 0;     /* the general call's argument count (op_callf_n) */
+    int32_t cf_at = 0;    /* and the offset of the call opcode it serves */
 
 #define DISPATCH() goto *dispatch[code[ip++]]
 #define PUSH(v)    do { if (vm.sp >= VM_STACK_SIZE) goto vm_error_limit; vm.rows[vm.sp] = 0; vm.ps[vm.sp++] = (v); } while(0)
@@ -6370,6 +6396,37 @@ op_resolveh: {
     PUSHR(val, val_rows);
     DISPATCH();
 }
+
+/* OP_LOADB / OP_LOADB_W: the site's stamp against g_builtin_epoch, then
+ * the builtin baked into the site; vm_baked_head when the epoch moved. */
+#define VM_LOADB(SITE_OBJ) {                                                \
+    int64_t *site = (int64_t *)(SITE_OBJ)->data;   /* never a slice */      \
+    if (RAY_UNLIKELY(__atomic_load_n(&site[0], __ATOMIC_RELAXED) !=         \
+                     (int64_t)atomic_load_explicit(&g_builtin_epoch,        \
+                                                   memory_order_relaxed))) {\
+        uint8_t val_rows = 0;                                               \
+        ray_t *val = vm_baked_head(site, &val_rows);                        \
+        if (RAY_IS_ERR(val)) { vm_err_obj = val; goto vm_error; }           \
+        PUSHR(val, val_rows);                                               \
+        DISPATCH();                                                         \
+    }                                                                       \
+    ray_t *val = (ray_t *)(uintptr_t)site[1];                               \
+    ray_retain(val);                                                        \
+    PUSH(val);                                                              \
+    DISPATCH();                                                             \
+}
+
+op_loadb: {
+    uint8_t idx = code[ip++];
+    VM_LOADB(cpool[idx])
+}
+
+op_loadb_w: {
+    uint16_t idx = (uint16_t)((code[ip] << 8) | code[ip + 1]);
+    ip += 2;
+    VM_LOADB(cpool[idx])
+}
+#undef VM_LOADB
 
 op_storeglobal: {
     uint8_t idx = code[ip++];
@@ -6504,7 +6561,9 @@ op_jmpf: {
  * the handler's first test, so the hot handler keeps its own registers. */
 #define VM_CALL1(APPLY) {                                                   \
     ray_t *arg = POP();                                                     \
-    uint8_t arg_rows = POPPED_ROWS();                                       \
+    /* an array of one: rowwise_apply reads one flag per argument */        \
+    uint8_t arg_rows_v[1] = { POPPED_ROWS() };                              \
+    uint8_t arg_rows = arg_rows_v[0];                                       \
     ray_t *fn_obj = POP();                                                  \
     if (RAY_UNLIKELY(fn_is_restricted(fn_obj))) {                           \
         ray_release(arg);                                                   \
@@ -6526,7 +6585,7 @@ op_jmpf: {
     ray_t *result = RAY_UNLIKELY(fn_obj->type == RAY_UNARY &&               \
                                  (fn_obj->attrs & RAY_FN_ROWWISE))          \
         ? rowwise_apply(RAY_UNARY, (void*)(uintptr_t)fn_obj->i64, &arg,     \
-                        &arg_rows, 1) : NULL;   /* per row in a query */    \
+                        arg_rows_v, 1) : NULL;   /* per row in a query */    \
     bool rowwise_done = result != NULL;                                     \
     if (!result && arg_rows == 1 && fn_obj->type == RAY_UNARY &&            \
         vm_fn_is_edge(fn_obj->i64))   /* first / last (#1673) */            \
@@ -6610,6 +6669,10 @@ op_call1r:
         goto op_callf;
     ip++;
 op_call1:
+    /* The head was a unary builtin when the body compiled (OP_LOADB, or a
+     * closure's OP_CALL1R); a name rebound since then to anything else
+     * takes the general call. */
+    if (RAY_UNLIKELY(vm.ps[vm.sp - 2]->type != RAY_UNARY)) { cf_n = 1; cf_at = ip - 1; goto op_callf_n; }
     if (RAY_UNLIKELY(ray_callprof_on())) goto op_call1_prof;
     VM_CALL1(vm_apply_unary(fn_obj, arg))
 
@@ -6623,6 +6686,7 @@ op_call2r:
     VM_CALL2(vm_call_binary(fn_obj, left, right, left_rows, right_rows, &result_rows))
 
 op_call2:
+    if (RAY_UNLIKELY(vm.ps[vm.sp - 3]->type != RAY_BINARY)) { cf_n = 2; cf_at = ip - 1; goto op_callf_n; }
     if (RAY_UNLIKELY(ray_callprof_on())) goto op_call2_prof;
     {
         /* A baked + - * < > == on two plain, non-null I64 atoms is computed
@@ -6687,6 +6751,7 @@ op_callnr: {
 }
 
 op_calln:
+    if (RAY_UNLIKELY(code[ip] > 64 || vm.ps[vm.sp - 1 - code[ip]]->type != RAY_VARY)) goto op_callf;
     if (RAY_UNLIKELY(ray_callprof_on())) goto op_calln_prof;
     VM_CALLN(fn(fn_args, n))
 
@@ -6708,8 +6773,11 @@ op_pathget: {
     DISPATCH();
 }
 
-op_callf: {
-    uint8_t n = code[ip++];
+op_callf:
+    cf_n = code[ip++];
+    cf_at = ip - 2;
+op_callf_n: {
+    uint8_t n = cf_n;
     if (n > 64) goto vm_error;
     ray_t *fn_args[64];
     uint8_t arg_rows[64];
@@ -6919,7 +6987,7 @@ unary_done:
         }
         default:
             for (int32_t i = 0; i < n; i++) ray_release(fn_args[i]);
-            result = vm_head_not_callable(fn_obj, vm.fn, ip - 2);
+            result = vm_head_not_callable(fn_obj, vm.fn, cf_at);
             break;
         }
         if (RAY_UNLIKELY(prof_frame >= 0)) ray_callprof_exit(prof_frame);
