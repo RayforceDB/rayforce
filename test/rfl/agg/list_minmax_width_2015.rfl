@@ -1,0 +1,37 @@
+;; min and max of a LIST answer the winning cell's value whatever its integer
+;; width (#2015): a B8, U8, I16 or I32 winner answered 0.  The answer keeps
+;; the list's type, i64 for integers and f64 once a float is there.
+
+;; one width
+(max (list 1i 3i)) -- 3
+(min (list 1i 3i)) -- 1
+(max (list 4h -3h 0Nh)) -- 4
+(min (list 4h -3h 0Nh)) -- -3
+(max (list (as 'U8 3) (as 'U8 200))) -- 200
+(min (list (as 'U8 3) (as 'U8 200))) -- 3
+(max (list true false)) -- 1
+(min (list true true)) -- 1
+(max (list 7i)) -- 7
+(type (max (list 1i 3i))) -- 'i64
+(max (list 1i 3i)) -- (as 'I64 (max (concat 1i 3i)))
+(min (list 4h -3h)) -- (as 'I64 (min (concat 4h -3h)))
+
+;; mixed widths: the winner's value, as two arguments answer it
+(max (list 5i 3)) -- 5
+(max (list 5i 3)) -- (max 5i 3)
+(max (list 3 5i)) -- 5
+(min (list -5h 3)) -- -5
+(max (list 5i 3h)) -- 5
+(max (list true 0)) -- 1
+
+;; in a select, by: and update
+(at (select {m: (max (list 1i 3i)) from: (table [k] (list ['x 'y]))}) 'm) -- [3]
+(at (select {m: (min (list 4h 3h)) from: (table [k] (list ['x 'y])) by: k}) 'm) -- [3 3]
+(at (update {m: (max (list 1i 3i)) from: (table [k] (list ['x 'y]))}) 'm) -- [3 3]
+
+;; unchanged: I64 and float winners, nulls only, a float beside integers
+(max (list 3 -4 0N 2)) -- 3
+(max (list 2.5e 1)) -- 2.5
+(max (list 1i 2.5)) -- 2.5
+(max (list 0Ni 0Ni)) -- 0Nl
+(min (list 0Nh)) -- 0Nl
