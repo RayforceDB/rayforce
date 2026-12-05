@@ -1,0 +1,160 @@
+;; @also-unfused
+;; A query's `if` whose condition is per row takes one arm a row (#1991).
+;; A written vector arm (a typed literal, or a name holding a typed vector)
+;; of another length than the rows has no value for some rows: when a row
+;; takes it the `if` raises `length`, on every route.  An arm no row takes
+;; takes no part, as the per-row route always answered.  The planned route
+;; took such an arm's length as the result's, so
+;; `(select {n: (if (> v 1) [1 2] 0) from: T})` over 5 rows was a 2-row
+;; table, whichever arm the rows took.
+
+(set T (table [v w k] (list [0 1 2 3 4] [1 1 1 1 1] [1 1 2 2 2])))
+(set T0 (take T 0))
+(set V2 [1 2])
+;; a helper the planner does not inline (two statements): the per-row route
+(set gt2 (fn [x] (let y 1) (> x y)))
+
+;; ── an arm a row takes, of another length: length on every route ──
+(select {n: (if (> v 1) [1 2] 0) from: T}) !- length
+(select {n: (if (> v 1) 0 [1 2]) from: T}) !- length
+(select {n: (if (> v 1) V2 0) from: T}) !- length
+(select {n: (if (> v 1) ['a 'b] 'c) from: T}) !- length
+(select {n: (if (> v 100) [1 2] [3 4]) from: T}) !- length
+(select {n: (+ 1 (if (> v 1) [1 2] 0)) from: T}) !- length
+(select {n: (if (> v 1) [1 2] 0) from: T take: 2}) !- length
+(select {n: (if (gt2 v) [1 2] 0) v: v from: T}) !- length
+(select {n: (if (> v 1) [1 2] 0) e: (- (as 'TIME v) (as 'TIME v)) from: T}) !- length
+(select {n: (if (> v 1000) v [1 2]) from: T where: (> v 2)}) !- length
+(update {n: (if (gt2 v) [1 2] 0) from: T}) !- length
+;; arms with no common column type: the planner's type error, on every route
+(select {n: (if (> v 1) ['x 'y] 0) from: T}) !- type
+(select {n: (if (> v 1) ['x 'y] 0) e: (- (as 'TIME v) (as 'TIME v)) from: T}) !- type
+(select {n: (if (gt2 v) ['x 'y] 0) from: T}) !- type
+(select {n: (if (> v 1) [1 2] 'z) e: (- (as 'TIME v) (as 'TIME v)) from: T}) !- type
+(update {n: (if (gt2 v) ['x 'y] 0) from: T}) !- type
+(select {n: (if (> v 1) ['x 'y] 'z) e: (- (as 'TIME v) (as 'TIME v)) from: T}) !- length
+;; an error of the call around the `if` stays that call's, with its usage
+(set U (fn [q] (try (eval (parse q)) (fn [e] (list (at e 'code) (at e 'msg) (at e 'usage))))))
+(at (U "(update {n: (+ 1 (if (> v 1) ['x 'y] 0)) from: T})") 2) -- (at (U "(+ 1 'a)") 2)
+(at (U "(update {n: (+ 1 (if (> v 1) ['x 'y] 0)) from: T by: k})") 1) -- "cannot add i64 and sym"
+(at (U "(update {n: (+ 1 (if (> v 1) ['x 'y] 0)) from: T by: k})") 2) -- (at (U "(+ 1 'a)") 2)
+(at (U "(update {n: (+ 1 (if (> v 1) ['x 'y] 0)) from: T where: (> v 2)})") 2) -- (at (U "(+ 1 'a)") 2)
+;; take: keeps no row from counting: every row is read before the take
+(select {n: (if (> v 3) [1 2] 0) from: T take: 3}) !- length
+(select {n: (if (gt2 (- v 2)) [1 2] 0) from: T take: 3}) !- length
+;; a chain, and an `if` in an arm: the rows that reach it decide
+(select {n: (if (> v 100) 1 (> v 0) 2 [3 4]) from: T}) !- length
+(select {n: (if (< v 2) 5 (if (> v 1) [1 2] 0)) from: T}) !- length
+
+;; ── an arm no row takes changes nothing: the rows' own arms ──
+(at (select {n: (if (> v 100) [1 2] 0) from: T}) 'n) -- [0 0 0 0 0]
+(at (select {n: (if (gt2 (* v 100)) 0 [1 2]) from: T where: (> v 0)}) 'n) -- [0 0 0 0]
+(at (select {n: (+ 1 (if (> v 100) [1 2] 0)) from: T}) 'n) -- [1 1 1 1 1]
+(at (select {n: (if (> v 100) [1 2] 0.5) from: T}) 'n) -- [0.5 0.5 0.5 0.5 0.5]
+(at (select {n: (if (> v 100) ['a 'b] 'c) from: T}) 'n) -- (as 'SYM (list "c" "c" "c" "c" "c"))
+(at (select {n: (if (> v 1000) [1 2] v) from: T}) 'n) -- [0 1 2 3 4]
+(at (select {n: (if (> v 100) [1 2] 0) v: v from: T}) 'n) -- [0 0 0 0 0]
+(at (select {n: (if (> v 100) [1 2] 0) from: T take: 3}) 'n) -- [0 0 0]
+(at (select {n: (if (> v 3) [1 2] 0) from: T where: (< v 3)}) 'n) -- [0 0 0]
+(at (update {n: (if (> v 100) [1 2] 0) from: T}) 'n) -- [0 0 0 0 0]
+(at (select {n: (if (> v 100) [1 2] (< v 0) [3 4] 0) from: T}) 'n) -- [0 0 0 0 0]
+(at (select {n: (if (< v 2) (if (> v 1) [1 2] 0) 5) from: T}) 'n) -- [0 0 5 5 5]
+(at (select {n: (if (< v 2) (+ 1 (if (> v 1) [1 2] 0)) 5) from: T}) 'n) -- [1 1 5 5 5]
+(at (select {n: (if (< v 3) (if (> v 100) [1 2] (< v -5) [3 4] 0) 9) from: T}) 'n) -- [0 0 0 9 9]
+(at (select {n: (if (> v 100) (if (> v 1) [1 2] [3 4]) 5) from: T}) 'n) -- [5 5 5 5 5]
+(at (select {n: (if (< v 2) (if (> v 1) [1 2] 0) (if (> v 100) (if (> v 1) [1 2] 0) 5)) from: T}) 'n) -- [0 0 5 5 5]
+(at (select {n: (if (gt2 v) [1 2] 0) from: T where: (< v 2)}) 'n) -- [0 0]
+(at (select {c: (count v) from: T by: {g: (if (> v 100) [5 6] 0)}}) 'c) -- [5]
+(count (select {from: T where: (== 0 (if (> v 100) [5 6] 0))})) -- 5
+;; over no rows no row takes it: the empty column, as `(if (> v 1) 7 0)` gives
+(at (select {n: (if (> v 1) [1 2] 0) from: T0}) 'n) -- (as 'I64 [])
+(at (select {n: (if (> v 1) [1.5 2.5] 0) from: T0}) 'n) -- (as 'F64 [])
+(at (select {n: (if (> v 1) ['a 'b] 'c) from: T0}) 'n) -- (as 'SYM (list))
+(at (select {n: (+ 1 (if (> v 1) [1 2] 0)) from: T0 take: 3}) 'n) -- (as 'I64 [])
+(at (select {n: (if (> v 1) [1 2] 0) v: v from: T0}) 'n) -- (as 'I64 [])
+(at (select {n: (if (> v 1) [1 2] 0) from: T0 by: k}) 'n) -- (at (select {n: (if (> v 1) 7 0) from: T0 by: k}) 'n)
+(at (select {n: (if (> v 1) [1 2] 0) from: T where: (> v 100)}) 'n) -- (as 'I64 [])
+(at (select {n: (if (> v 1) [1 2] 0) from: T by: k where: (> v 100)}) 'n) -- (as 'I64 [])
+(at (update {n: (if (> v 1) [1 2] 0) from: T0}) 'n) -- (as 'I64 [])
+(at (update {n: (if (> v 1) [1 2] 0) from: T0 by: k}) 'n) -- (as 'I64 [])
+;; over more rows than a morsel, under a where: that keeps a few
+(set B (table [v] (list (til 3000))))
+(at (select {n: (if (> v 5000) [1 2] v) from: B where: (> v 2997)}) 'n) -- [2998 2999]
+(at (select {n: (if (< v 2) (if (> v 1) [1 2] 0) 5) from: B where: (in v [1 2 2999])}) 'n) -- [0 5 5]
+(select {n: (if (< v 1000) v [1 2]) from: B where: (> v 2997)}) !- length
+
+;; ── a try around the `if` gives its handler's value, on every route ──
+(at (select {n: (try (if (> v 1) [1 2] 0) 9) from: T}) 'n) -- [9 9 9 9 9]
+(at (select {n: (try (if (gt2 v) [1 2] 0) 9) from: T}) 'n) -- [9 9 9 9 9]
+(at (select {n: (try (if (> v 1) 0 [1 2]) 9) v: v from: T}) 'n) -- [9 9 9 9 9]
+(at (update {n: (try (if (> v 1) [1 2] 0) 9) from: T}) 'n) -- [9 9 9 9 9]
+(at (select {n: (sum (try (if (> v 1) [1 2] 0) 9)) from: T}) 'n) -- [45]
+
+;; ── side effects: a helper that counts its calls ──
+;; nothing runs twice: as many calls as before #1991; an output after the
+;; raising `if` is not evaluated, as after any error
+(set C 0)
+(set h (fn [x] (set C (+ C 1)) x))
+(set hc (fn [x] (set C (+ C 1)) (> x 1)))
+(set C 0)
+(select {n: (+ (h v) (if (> v 1) [1 2] 0)) e: (- (as 'TIME v) (as 'TIME v)) from: T}) !- length
+C -- 5
+(set C 0)
+(select {n: (+ (h v) (if (> v 1) [1 2] 0)) from: T}) !- length
+C -- 5
+(set C 0)
+(select {n: (if (hc v) [1 2] 0) from: T}) !- length
+C -- 5
+(set C 0)
+(select {n: (+ (h v) (if (> v 1) [1 2] 0)) from: T by: k}) !- length
+C -- 1
+(set C 0)
+(update {n: (+ (h v) (if (> v 1) [1 2] 0)) from: T}) !- length
+C -- 5
+(set C 0)
+(update {n: (+ (h v) (if (> v 1) [1 2] 0)) from: T by: k}) !- length
+C -- 5
+(set C 0)
+(update {n: (if (hc v) [1 2] 0) from: T where: (> v 0)}) !- length
+C -- 5
+(set C 0)
+(select {n: (if (> v 1) [1 2] 0) m: (h v) from: T}) !- length
+C -- 0
+(set C 0)
+(select {n: (if (hc v) [1 2] 0) m: (h v) from: T}) !- length
+C -- 5
+;; a valid `if` calls as before
+(set C 0)
+(count (select {n: (+ (h v) (if (> v 1) 7 0)) e: (- (as 'TIME v) (as 'TIME v)) from: T})) -- 5
+C -- 5
+(set C 0)
+(count (update {n: (if (hc v) [10 20 30 40 50] 0) from: T})) -- 5
+C -- 5
+;; a `try` around such an `if`: the expression around it runs a second time
+(set C 0)
+(at (select {n: (+ (h v) (try (if (> v 1) [1 2] 0) 9)) e: (- (as 'TIME v) (as 'TIME v)) from: T}) 'n) -- [9 10 11 12 13]
+C -- 10
+(set C 0)
+(at (update {n: (+ (h v) (try (if (> v 1) [1 2] 0) 9)) from: T}) 'n) -- [9 10 11 12 13]
+C -- 10
+(set C 0)
+(at (select {n: (+ (h v) (try (if (hc v) [1 2] 0) 9)) e: (- (as 'TIME v) (as 'TIME v)) from: T}) 'n) -- [9 10 11 12 13]
+C -- 15
+(set C 0)
+(at (select {n: (try (if (hc v) [1 2] 0) 9) from: T}) 'n) -- [9 9 9 9 9]
+C -- 5
+
+;; ── unchanged ──
+;; a single-value condition takes one arm for every row: the arm as written
+(at (select {n: (if true [1 2] 0) from: T}) 'n) -- [1 2]
+;; under by:, each group reads an arm against its own rows
+(at (select {n: (if (> v 1) 0 [1 2]) from: T by: k}) 'n) !- length
+(at (select {n: (if (< v 1000) v [1 2]) from: T by: k}) 'n) -- (list [0 1] [2 3 4])
+(at (select {n: (try (if (> v 100) [1 2] 0) 9) from: T by: k}) 'n) -- (list [0 0] 9)
+(at (select {n: (count (try (if (> v 1) [1 2] 0) 9)) from: T by: k}) 'n) -- [2 3]
+(at (select {n: (try (if (gt2 v) [1 2] 0) 9) from: T by: k}) 'n) -- (list (list 0 0) (list [1 2] [1 2] [1 2]))
+(update {n: (if (> v 100) [10 20 30 40 50] 0) from: T by: k}) !- length
+(at (update {n: (if (< v 1000) v [1 2]) from: T by: k}) 'n) -- [0 1 2 3 4]
+;; under where:, an arm as long as the table is read against its rows
+(at (select {n: (if (> v 3) [10 20 30 40 50] 0) from: T where: (> v 2)}) 'n) -- [0 50]
+(at (select {n: (if (gt2 v) [10 20] 0) from: T where: (> v 2)}) 'n) -- (list [10 20] [10 20])

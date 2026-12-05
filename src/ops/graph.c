@@ -542,6 +542,10 @@ static int8_t promote_if_type(int8_t a, int8_t b) {
     return promote(a, b);
 }
 
+/* The column type ray_if gives two arms of types a and b, or -2 when they
+ * have none and it raises `type` (the per-row pass asks, #1991). */
+int8_t ray_if_arm_promote(int8_t a, int8_t b) { return promote_if_type(a, b); }
+
 /* --------------------------------------------------------------------------
  * Unary element-wise ops
  * -------------------------------------------------------------------------- */

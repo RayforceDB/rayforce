@@ -130,7 +130,13 @@ column, sliced per group and filtered by `where:`
 ([Aggregate sources](#aggregate-sources)). A vector is one value per row of
 one type, so it lines up with the rows; a list holds arbitrary values (a
 cell may itself be a vector), so it is never taken to be rows. To read a
-list's elements as a column, make it a vector first, e.g. `(as 'I64 L)`. Inside a nested select, a column of its own table, and
+list's elements as a column, make it a vector first, e.g. `(as 'I64 L)`. An
+arm of an `if` with a condition per row is read the same way: a written vector
+arm (a literal or a name holding a vector) as long as neither one row nor the
+rows raises `length` when a row takes it, so
+`(select {n: (if (> v 1) [1 2] 0) from: T})` over a five-row `T` raises
+rather than returning two rows, while an arm no row takes plays no part
+([conditionals](../language/control-flow.md#conditionals-if)). Inside a nested select, a column of its own table, and
 within its outputs its own outputs, are its own, even when the outer table
 has a column of that name (its table given by name, as a parameter or a
 `let`, or as an expression of builtins): in `(count (at (select {from: u by: k x: (sum v)}) 'x))` over a table
