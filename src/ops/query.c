@@ -4036,8 +4036,11 @@ static bool query_inline_pure_builtin(int64_t id) {
  * callee: the builtins the compiler baked in when it compiled the body (a
  * name may have meant another function then) and every name it resolves
  * at call time, judged by what that name is bound to now.  The proof is
- * taken at each call, so a rebinding between two calls is seen.  Anything
- * it cannot identify is not proven, and pmap runs it as map does. */
+ * taken at each call, so a rebinding between two calls is seen.  A name
+ * a `let` in a frame still on a stack may hide (ray_env_shadowed) is not
+ * proven: the calling thread reads that frame and a worker does not
+ * (#2038).  Anything it cannot identify is not proven, and pmap runs it as
+ * map does. */
 enum { PMAP_MAX_LOCALS = 64, PMAP_MAX_DEPTH = 64 };
 typedef struct { int64_t ids[PMAP_MAX_LOCALS]; int n; ray_t* closure; } pmap_scope_t;
 
@@ -4121,6 +4124,7 @@ static bool pmap_expr_ok(ray_t* e, int depth, pmap_scope_t* sc) {
     if (e->type == -RAY_SYM) {
         if (e->attrs & ATTR_QUOTED) return true;
         if (pmap_local(sc, e->i64)) return true;
+        if (ray_env_shadowed(e->i64)) return false;
         ray_t* g = ray_env_get_global(e->i64);
         /* a user function named as a value may be called by whatever
          * receives it; a builtin value only by a call of a local, which
@@ -4133,6 +4137,8 @@ static bool pmap_expr_ok(ray_t* e, int depth, pmap_scope_t* sc) {
     ray_t* h = es[0];
     if (!h || h->type != -RAY_SYM || (h->attrs & ATTR_QUOTED)) return false;
     int form = pmap_form(h->i64, sc);
+    if (form != PF_IF && form != PF_DO && form != PF_LET &&
+        !pmap_local(sc, h->i64) && ray_env_shadowed(h->i64)) return false;
     if (form == PF_QUOTE) return true;
     if (form == PF_LET) {
         if (e->len != 3 || !es[1] || es[1]->type != -RAY_SYM) return false;
@@ -4155,11 +4161,13 @@ static bool pmap_expr_ok(ray_t* e, int depth, pmap_scope_t* sc) {
 static bool pmap_consts_ok(ray_t* v, int depth) {
     if (!v || RAY_IS_ERR(v)) return true;
     if (depth > PMAP_MAX_DEPTH) return false;
-    if (v->type == -RAY_SYM) return pmap_callee_ok(ray_env_get_global(v->i64));
+    if (v->type == -RAY_SYM)
+        return !ray_env_shadowed(v->i64) && pmap_callee_ok(ray_env_get_global(v->i64));
     if (v->type == RAY_SYM) {   /* a vector of names (a site's locals): their globals */
-        for (int64_t i = 0; i < v->len; i++)
-            if (!pmap_callee_ok(ray_env_get_global(ray_read_sym(ray_data(v), i, RAY_SYM, v->attrs))))
-                return false;
+        for (int64_t i = 0; i < v->len; i++) {
+            int64_t id = ray_read_sym(ray_data(v), i, RAY_SYM, v->attrs);
+            if (ray_env_shadowed(id) || !pmap_callee_ok(ray_env_get_global(id))) return false;
+        }
         return true;
     }
     if (v->type == RAY_LIST) {

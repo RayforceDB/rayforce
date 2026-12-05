@@ -1204,7 +1204,10 @@ is:
 Anything else runs as `map` does, on the calling thread, in order. That includes
 a body that uses `set`, prints, does I/O, calls `rand`, `eval` or a dotted
 (`.sys`, `.ipc`, `.db`, ...) builtin, calls a user function, a local or a lambda
-literal, or is a trusted (`.sys.trust`) lambda. It also includes any call
+literal, or is a trusted (`.sys.trust`) lambda, and a body naming a function
+or a value that a `let` in a live frame hides, such as `(do (let k first)
+(pmap g xs))` for a `g` that calls `k`: a worker does not see that frame, so
+the calls stay where the `let` is seen. It also includes any call
 inside a `select`, inside another `pmap`'s calls, under `.sys.profile` or the
 query profiler, and on a pool with no workers (`-c 1`).
 
