@@ -228,6 +228,13 @@ extern _Atomic uint64_t g_builtin_epoch;
 /* The global `sym_id` names, dotted names walked through the global's
  * dictionaries, scope frames passed by; borrowed, NULL when none. */
 ray_t*    ray_env_global_path(int64_t sym_id);
+/* ray_env_set_local_rows for a `let` (a times index, a query local): in a
+ * scope frame the name is also one the frame hides, so until the frame is
+ * popped compiled call sites naming it resolve it on every run (#2038). */
+ray_err_t ray_env_let_local_rows(int64_t sym_id, ray_t* val, uint8_t rows);
+/* Whether a `let` in a frame still on a stack may bind `sym` (a dotted
+ * name by its first segment): false only when none does. */
+bool      ray_env_shadowed(int64_t sym);
 extern _Thread_local ray_resolve_cache_t g_resolve_cache[1 << RAY_RESOLVE_CACHE_BITS];
 static inline uint32_t ray_resolve_cache_slot(int64_t sym_id) {
     return (uint32_t)(((uint64_t)sym_id * UINT64_C(0x9E3779B97F4A7C15)) >> (64 - RAY_RESOLVE_CACHE_BITS));

@@ -226,6 +226,85 @@ static inline void env_builtin_moved(void) {
     atomic_fetch_add_explicit(&g_builtin_epoch, 1, memory_order_release);
 }
 
+/* The names a `let` has bound in a scope frame that is still on some
+ * thread's stack (#2038).  Such a binding hides the global from compiled
+ * code called under the frame, yet writes no global, and the frame is the
+ * thread's own while the bytecode is shared: so a site whose name may be
+ * here is never restamped (ray_env_shadowed), and every run of it resolves
+ * the name, on whichever thread.  A count per hash of the name: two names
+ * sharing one only keep each other's sites resolving, and a `let` takes no
+ * lock and allocates nothing.  Sequentially consistent, as the lock it
+ * replaces: a site that stamps after a `let` was counted sees the count. */
+enum { SHADOW_BITS = 12 };
+static _Atomic uint32_t g_shadow_n[1u << SHADOW_BITS];
+static _Atomic bool     g_shadow_all;   /* a frame could not keep a name:
+                                         * every name counts as shadowed */
+
+static inline uint32_t shadow_slot(int64_t sym) {
+    return (uint32_t)(((uint64_t)sym * UINT64_C(0x9E3779B97F4A7C15)) >> (64 - SHADOW_BITS));
+}
+
+static void shadow_reset(void) {
+    for (uint32_t i = 0; i < (1u << SHADOW_BITS); i++)
+        atomic_store_explicit(&g_shadow_n[i], 0, memory_order_relaxed);
+    atomic_store_explicit(&g_shadow_all, false, memory_order_relaxed);
+}
+
+static inline int64_t shadow_head(int64_t sym) {
+    if (!ray_sym_is_dotted(sym)) return sym;
+    const int64_t* segs;
+    return ray_sym_segs(sym, &segs) >= 1 ? segs[0] : sym;
+}
+
+bool ray_env_shadowed(int64_t sym) {
+    if (atomic_load_explicit(&g_shadow_all, memory_order_relaxed)) return true;
+    return atomic_load(&g_shadow_n[shadow_slot(shadow_head(sym))]) != 0;
+}
+
+/* The frame's names leave the count as it is popped. */
+static void env_frame_unshadow(ray_scope_frame_t* f) {
+    for (int32_t i = 0; i < f->n_shadows; i++)
+        atomic_fetch_sub(&g_shadow_n[shadow_slot(f->shadows[i])], 1);
+    if (f->shadows != f->shadows_inline) ray_sys_free(f->shadows);
+    f->shadows = f->shadows_inline;
+    f->n_shadows = 0;
+    f->shadows_cap = RAY_FRAME_SHADOWS;
+}
+
+static inline ray_t* env_global_lookup(int64_t sym_id);
+
+/* `head` is one of the names frame `f`'s `let`s hide, until it is popped. */
+static void env_frame_note(ray_scope_frame_t* f, int64_t head) {
+    if (RAY_UNLIKELY(f->n_shadows == f->shadows_cap)) {
+        int32_t cap = f->shadows_cap * 2;
+        int64_t* t = ray_sys_alloc((size_t)cap * sizeof(int64_t));
+        if (!t) {
+            atomic_store_explicit(&g_shadow_all, true, memory_order_relaxed);
+            env_builtin_moved();
+            return;
+        }
+        memcpy(t, f->shadows, (size_t)f->n_shadows * sizeof(int64_t));
+        if (f->shadows != f->shadows_inline) ray_sys_free(f->shadows);
+        f->shadows = t;
+        f->shadows_cap = cap;
+    }
+    f->shadows[f->n_shadows++] = head;
+    atomic_fetch_add(&g_shadow_n[shadow_slot(head)], 1);
+    /* A site stamped while the global held the builtin it baked checks
+     * again; one stamped after this reads the count above first. */
+    if (RAY_UNLIKELY(env_value_may_hold_builtin(env_global_lookup(head))))
+        env_builtin_moved();
+}
+
+static void env_note_let(int64_t sym) {
+    if (!__VM || __VM->scope_depth <= __VM->scope_base) return;   /* a global write */
+    ray_scope_frame_t* f = &__VM->scope_stack[__VM->scope_depth - 1];
+    int64_t head = shadow_head(sym);
+    for (int32_t i = 0; i < f->n_shadows; i++)   /* already recorded */
+        if (f->shadows[i] == sym || f->shadows[i] == head) return;
+    env_frame_note(f, head);
+}
+
 /* A frame's value at `i` holding a lazy handle, forced on this, its first
  * read (#1860).  A compiled frame's window (OP_SCOPE_EVAL, OP_IFTREE) binds
  * the frame's slots as they are, and a lazy handle is single-use: read in
@@ -408,8 +487,8 @@ bool ray_env_has_lexical_local(int64_t sym_id) {
 }
 
 ray_err_t ray_env_set_query_local(int64_t sym_id, ray_t* val) {
-    return ray_env_has_lexical_local(sym_id) ? RAY_OK
-                                              : ray_env_set_local_rows(sym_id, val, 1);
+    if (ray_env_has_lexical_local(sym_id)) return RAY_OK;
+    return ray_env_let_local_rows(sym_id, val, 1);
 }
 
 static _Thread_local uint32_t g_query_serial;
@@ -687,6 +766,7 @@ void ray_env_destroy(void) {
      * table. */
     g_ipc_hook_syms_ready = false;
     g_self_sym = -1;
+    shadow_reset();
 }
 
 /* Flat (non-dotted) lookup — scope stack top-down, then global env.
@@ -1199,11 +1279,15 @@ static ray_err_t env_bind_global_user(int64_t sym_id, ray_t* val) {
     return env_bind_global_impl(sym_id, val, 1);
 }
 
-static ray_err_t env_frame_bind_rows(ray_scope_frame_t* f, int64_t sym_id, ray_t* val, uint8_t rows) {
+/* `*at`, when given, is set to the key's index (-1 when it was removed). */
+static inline __attribute__((always_inline))
+ray_err_t env_frame_bind_at(ray_scope_frame_t* f, int64_t sym_id, ray_t* val, uint8_t rows, int32_t* at) {
     env_frames_moved();
     for (int32_t i = 0; i < f->count; i++) {
         if (f->keys[i] == sym_id) {
+            if (at) *at = val ? i : -1;
             if (val == NULL) {
+                f->noted = 0;   /* the keys after it shift */
                 if (f->vals[i]) ray_release(f->vals[i]);
                 for (int32_t j = i; j + 1 < f->count; j++) {
                     f->keys[j] = f->keys[j + 1];
@@ -1247,12 +1331,17 @@ static ray_err_t env_frame_bind_rows(ray_scope_frame_t* f, int64_t sym_id, ray_t
         f->rows = nr;
         f->cap = new_cap;
     }
+    if (at) *at = f->count;
     f->keys[f->count] = sym_id;
     ray_retain(val);
     f->vals[f->count] = val;
     f->rows[f->count] = rows;
     f->count++;
     return RAY_OK;
+}
+
+static ray_err_t env_frame_bind_rows(ray_scope_frame_t* f, int64_t sym_id, ray_t* val, uint8_t rows) {
+    return env_frame_bind_at(f, sym_id, val, rows, NULL);
 }
 
 static ray_err_t env_frame_bind(ray_scope_frame_t* f, int64_t sym_id, ray_t* val) {
@@ -1269,6 +1358,32 @@ ray_err_t ray_env_set_local_rows(int64_t sym_id, ray_t* val, uint8_t rows) {
     /* Not a frame the restricted request opened (see ray_env_set_local). */
     if (__VM->restricted && __VM->scope_depth <= __VM->restricted_base) return RAY_ERR_ACCESS;
     return env_frame_bind_rows(&__VM->scope_stack[__VM->scope_depth - 1], sym_id, val, rows);
+}
+
+/* ray_env_set_local_rows for a `let` (a times index, a query local): the
+ * name is also recorded as one the frame hides (#2038).  A key the frame
+ * records by its index (`noted`) costs a bit test when bound again. */
+ray_err_t ray_env_let_local_rows(int64_t sym_id, ray_t* val, uint8_t rows) {
+    if (!__VM || ray_sym_is_dotted(sym_id) || __VM->scope_depth <= __VM->scope_base) {
+        ray_err_t err = ray_env_set_local(sym_id, val);
+        if (err == RAY_OK) env_note_let(sym_id);
+        return err;
+    }
+    if (ray_sym_is_reserved(sym_id) && !ray_sym_is_ipc_hook(sym_id)) return RAY_ERR_RESERVED;
+    if (__VM->restricted && __VM->scope_depth <= __VM->restricted_base) return RAY_ERR_ACCESS;
+    ray_scope_frame_t* f = &__VM->scope_stack[__VM->scope_depth - 1];
+    int32_t at = -1;
+    ray_err_t err = env_frame_bind_at(f, sym_id, val, rows, &at);
+    if (err != RAY_OK || at < 0) return err;
+    if (at < 64) {
+        uint64_t bit = UINT64_C(1) << at;
+        if (f->noted & bit) return RAY_OK;
+        f->noted |= bit;
+        env_frame_note(f, sym_id);   /* recorded twice at worst: harmless */
+    } else {
+        env_note_let(sym_id);
+    }
+    return RAY_OK;
 }
 
 /* The provenance flag of the binding a plain name resolves to (query and
@@ -1709,6 +1824,10 @@ static ray_err_t env_push_scope(uint8_t kind) {
     f->table = NULL;
     f->table_from = 0;
     f->serial = 0;
+    f->shadows = f->shadows_inline;
+    f->n_shadows = 0;
+    f->shadows_cap = RAY_FRAME_SHADOWS;
+    f->noted = 0;
     if (kind == RAY_SCOPE_QUERY) {
         if (++g_query_serial == 0) ++g_query_serial;   /* never 0 */
         f->serial = g_query_serial;
@@ -1762,6 +1881,7 @@ void ray_env_pop_scope(void) {
     if (f->keys != f->keys_inline) ray_sys_free(f->keys);
     if (f->vals != f->vals_inline) ray_sys_free(f->vals);
     if (f->rows != f->rows_inline) ray_sys_free(f->rows);
+    if (f->n_shadows) env_frame_unshadow(f);
     f->serial = 0;
     f->keys = f->keys_inline;
     f->vals = f->vals_inline;

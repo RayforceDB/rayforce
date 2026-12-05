@@ -1271,6 +1271,168 @@ static test_result_t test_compile_rebind_other_thread(void) {
 }
 
 /* ════════════════════════════════════════════════════════════════════
+ * 31. a `let` in one thread's frame while another thread calls (#2038)
+ *     shg called shk = count once, so its code holds count.  A second
+ *     thread calls shg in a loop: no frame of its own binds shk, so every
+ *     call answers 3.  Meanwhile the main thread, inside a `do` whose
+ *     `let` binds shk to first, calls shg in a loop: every call answers 1.
+ *     The code is shared and the frame is the main thread's: the second
+ *     thread's calls must not mark the site as answering count for both.
+ *     Everything is compiled and the `do` parsed before the second thread
+ *     starts, and the main thread evaluates it nested.
+ * ════════════════════════════════════════════════════════════════════ */
+#if !defined(RAY_OS_WINDOWS) && !defined(RAY_OS_WASM)
+typedef struct { _Atomic int started; int64_t got; } shadow_thr_t;
+static void* shadow_caller(void* raw) {
+    shadow_thr_t* t = raw;
+    ray_vm_t vm;
+    ray_vm_init(&vm, -1);
+    __VM = &vm;
+    ray_rc_sync = true;
+    atomic_store(&t->started, 1);
+    ray_t *r = ray_eval_str("(shloop 300000 3)");
+    t->got = (r && !RAY_IS_ERR(r) && r->type == -RAY_I64) ? r->i64 : -1;
+    if (r) { if (RAY_IS_ERR(r)) ray_error_free(r); else ray_release(r); }
+    if (vm.raise_val) ray_release(vm.raise_val);
+    if (vm.return_val) ray_release(vm.return_val);
+    if (vm.trace) ray_release(vm.trace);
+    __VM = NULL;
+    return NULL;
+}
+#endif
+
+static test_result_t test_compile_let_shadow_other_thread(void) {
+#if !defined(RAY_OS_WINDOWS) && !defined(RAY_OS_WASM)
+    EVAL_OK("(set shk count)");
+    EVAL_OK("(set shg (fn [] (shk [1 2 3])))");
+    EVAL_I64("(shg)", 3);
+    /* how many of n calls of shg answered `want` */
+    EVAL_OK("(set shloop (fn [n want] (let c 0) (let ok 0) "
+            "(while (< c n) (if (== (shg) want) (let ok (+ ok 1))) (let c (+ c 1))) ok))");
+    EVAL_I64("(shloop 1 3)", 1);
+    EVAL_I64("(do (let shk first) (shloop 1 1))", 1);
+    ray_t* ast = ray_parse("(do (let shk first) (shloop 300000 1))");
+    TEST_ASSERT_TRUE(ast && !RAY_IS_ERR(ast));
+    shadow_thr_t t = { 0, -2 };
+    atomic_store(&ray_parallel_flag, 1);
+    ray_rc_sync = true;
+    pthread_t caller;
+    int64_t mine = -2;
+    int rc = pthread_create(&caller, NULL, shadow_caller, &t);
+    if (!rc) {
+        while (!atomic_load(&t.started)) sched_yield();
+        ray_sleep_ms(5);   /* the caller is in its loop while the `let` holds */
+        /* one level down, as a nested evaluation: only a top-level one
+         * clears the process's progress span, which the other thread's
+         * top-level evaluation clears */
+        __VM->eval_depth++;
+        ray_t* r = ray_eval(ast);
+        __VM->eval_depth--;
+        mine = (r && !RAY_IS_ERR(r) && r->type == -RAY_I64) ? r->i64 : -1;
+        if (r) { if (RAY_IS_ERR(r)) ray_error_free(r); else ray_release(r); }
+        pthread_join(caller, NULL);
+    }
+    atomic_store(&ray_parallel_flag, 0);
+    ray_rc_sync = false;
+    ray_release(ast);
+    TEST_ASSERT_EQ_I(rc, 0);
+    TEST_ASSERT_EQ_I(mine, 300000);
+    TEST_ASSERT_EQ_I(t.got, 300000);
+    EVAL_I64("(shg)", 3);
+    PASS();
+#else
+    SKIP("requires POSIX threads");
+#endif
+}
+
+/* ════════════════════════════════════════════════════════════════════
+ * 32. a `let` under restriction (-U) (#2038)
+ *     A restricted request binds only in frames it opened: a `let` at its
+ *     top is refused and hides nothing; one inside its own `do` hides the
+ *     global from a compiled call as from the interpreted one, and is gone
+ *     with the `do`.
+ * ════════════════════════════════════════════════════════════════════ */
+static test_result_t test_compile_let_shadow_restricted(void) {
+    EVAL_OK("(set rsk count)");
+    EVAL_OK("(set rsg (fn [] (rsk [5 6 7])))");
+    EVAL_I64("(rsg)", 3);
+    ray_restrict_save_t saved;
+    ray_eval_restrict_enter(true, &saved);
+    ray_t* refused = ray_eval_str("(let rsk first)");
+    ray_t* after = ray_eval_str("(list (rsk [5 6 7]) (rsg))");
+    ray_t* inner = ray_eval_str("(do (let rsk first) (list (rsk [5 6 7]) (rsg)))");
+    ray_t* gone = ray_eval_str("(list (rsk [5 6 7]) (rsg))");
+    ray_eval_restrict_leave(&saved);
+    bool access = refused && RAY_IS_ERR(refused) &&
+                  strcmp(ray_err_code(refused), "access") == 0;
+    ray_t* fmt[3] = { after, inner, gone };
+    char got[3][32] = { "", "", "" };
+    for (int i = 0; i < 3; i++) {
+        if (fmt[i] && !RAY_IS_ERR(fmt[i])) {
+            ray_t* f = ray_fmt(fmt[i], 0);
+            if (f && !RAY_IS_ERR(f))
+                snprintf(got[i], sizeof got[i], "%.*s", (int)ray_str_len(f), ray_str_ptr(f));
+            if (f) { if (RAY_IS_ERR(f)) ray_error_free(f); else ray_release(f); }
+        }
+        if (fmt[i]) { if (RAY_IS_ERR(fmt[i])) ray_error_free(fmt[i]); else ray_release(fmt[i]); }
+    }
+    if (refused) { if (RAY_IS_ERR(refused)) ray_error_free(refused); else ray_release(refused); }
+    TEST_ASSERT_TRUE(access);
+    TEST_ASSERT_STR_EQ(got[0], "[3 3]");
+    TEST_ASSERT_STR_EQ(got[1], "[5 5]");
+    TEST_ASSERT_STR_EQ(got[2], "[3 3]");
+    EVAL_I64("(rsg)", 3);
+    PASS();
+}
+
+/* ════════════════════════════════════════════════════════════════════
+ * 33. pmap under a frame `let` (#2038)
+ *     The calling thread reads the frame and a pool worker does not, so a
+ *     function calling a name the `let` hides is not proven for the workers:
+ *     pmap answers as map does, on every run, for a function that already
+ *     ran while the name held count and for one first compiled inside the
+ *     pmap.  A clock that moves 1 ms a reading, read by the probe and by
+ *     the workers, makes every call look heavy, so the rest goes to the
+ *     workers whenever the proof allows;
+ *     the workers' element count shows which route ran.  Named for the TSan
+ *     job's `parallel` filter.
+ * ════════════════════════════════════════════════════════════════════ */
+static _Atomic int64_t g_sp_clock;
+static int64_t sp_clock(void) { return atomic_fetch_add(&g_sp_clock, 1000000) + 1000000; }
+
+static test_result_t test_compile_let_shadow_parallel_pmap(void) {
+    ray_pool_destroy();
+    TEST_ASSERT_EQ_I(ray_pool_init(3), RAY_OK);   /* 4 with the caller */
+    ray_pmap_test_clock(sp_clock);
+    ray_pmap_test_task_clock(sp_clock);
+    EVAL_OK("(set spL (map (fn [i] (+ (* 10 i) (til 3))) (til 1024)))");
+    EVAL_OK("(set spk count)");
+    EVAL_OK("(set spg (fn [x] (spk x)))");
+    EVAL_I64("(spg [1])", 1);
+    /* nothing hidden: the workers make most of the elements */
+    int64_t c0 = ray_pmap_test_parallel_elems();
+    EVAL_I64("(sum (pmap spg spL))", 3072);
+    TEST_ASSERT_TRUE(ray_pmap_test_parallel_elems() > c0);
+    /* the firsts: 10 times the sum of til 1024 */
+    EVAL_I64("(do (let spk first) (sum (map spg spL)))", 5237760);
+    int64_t c1 = ray_pmap_test_parallel_elems();
+    for (int i = 0; i < 12; i++) {
+        EVAL_I64("(do (let spk first) (sum (pmap spg spL)))", 5237760);
+        EVAL_OK("(set sph (fn [x] (spk x)))");
+        EVAL_I64("(do (let spk first) (sum (pmap sph spL)))", 5237760);
+    }
+    TEST_ASSERT_EQ_I(ray_pmap_test_parallel_elems(), c1);   /* all on this thread */
+    /* the frame gone: the global, on the workers again */
+    EVAL_I64("(sum (pmap spg spL))", 3072);
+    TEST_ASSERT_TRUE(ray_pmap_test_parallel_elems() > c1);
+    ray_pmap_test_clock(NULL);
+    ray_pmap_test_task_clock(NULL);
+    ray_pool_destroy();
+    TEST_ASSERT_EQ_I(ray_pool_init(0), RAY_OK);
+    PASS();
+}
+
+/* ════════════════════════════════════════════════════════════════════
  * Entry table
  * ════════════════════════════════════════════════════════════════════ */
 /* One lazy handle shared by many owners on many workers (#1860), with 2 and
@@ -1482,6 +1644,9 @@ const test_entry_t compile_entries[] = {
     { "compile/already_compiled",    test_compile_already_compiled,    compile_setup, compile_teardown },
     { "compile/head_is_lambda",      test_compile_head_is_lambda_literal, compile_setup, compile_teardown },
     { "compile/self_zero_args",      test_compile_self_zero_args,      compile_setup, compile_teardown },
+    { "compile/let_shadow_other_thread", test_compile_let_shadow_other_thread, compile_setup, compile_teardown },
+    { "compile/let_shadow_restricted",   test_compile_let_shadow_restricted,   compile_setup, compile_teardown },
+    { "compile/let_shadow_parallel_pmap", test_compile_let_shadow_parallel_pmap, compile_setup, compile_teardown },
     { "compile/default_switch_case", test_compile_default_switch_case, compile_setup, compile_teardown },
     { "compile/depth_guard_small_stack", test_compile_depth_guard_small_stack, compile_setup, compile_teardown },
     { "compile/rebind_other_thread", test_compile_rebind_other_thread, compile_setup, compile_teardown },

@@ -60,6 +60,22 @@ thread rebinds it. The head is read before the arguments are evaluated:
 (k (do (set k first) [5 6 7]))   ; 3: the head was read first
 ```
 
+A `let` that hides the global in a frame, in an interpreted `do` or at the
+top level of a script file, which runs as one `do`, is seen the same way by
+the calls made under that frame, and only by them. `pmap` called under the
+frame answers as `map` does: a function naming a hidden name runs its calls
+on the calling thread. Any other thread keeps calling what the global holds.
+A helper a query calls does not see the frame either: its free names are
+source columns and globals ([Names in queries](#names-in-queries)):
+
+```lisp
+(set k count)
+(set g (fn [] (k [1 2 3])))
+(g)                     ; 3
+(do (let k first) (g))  ; 1
+(g)                     ; 3: the frame is gone
+```
+
 A symbol written or computed in call position, such as `('f 1)`,
 `((quote f) 1)` or `((as 'sym "f") 1)`, and a dotted name whose path holds a
 symbol still call the function that symbol names at the top level and in a

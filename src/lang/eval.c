@@ -1076,16 +1076,18 @@ static ray_t* symbol_head_fn(ray_t* obj, ray_t* sym, ray_t** ret) {
 
 /* OP_LOADB's check once g_builtin_epoch has moved past the site's stamp:
  * site is {stamp, builtin, name}.  While the name's global still holds the
- * builtin the site is restamped with the epoch read before the global (a
- * write moves the epoch after its value is in place) and the builtin is
- * the head.  Otherwise the name was rebound or deleted, and the head is
- * what it resolves to now, as a name bound to anything else resolves
- * (OP_RESOLVEH); the site stays unstamped, so every run reads it again.
+ * builtin, and no `let` in a frame still on a stack binds the name, the
+ * site is restamped with the epoch read before the global (a write, or such
+ * a `let`, moves the epoch after its value is in place) and the builtin is
+ * the head.  Otherwise the name was rebound, deleted or shadowed, and the
+ * head is what it resolves to now, as a name bound to anything else
+ * resolves (OP_RESOLVEH); the site stays unstamped, so every run reads it
+ * again (#2038).
  * Owned; an error when the name is bound nowhere. */
 static ray_t* vm_baked_head(int64_t* site, uint8_t* rows) {
     int64_t epoch = (int64_t)atomic_load_explicit(&g_builtin_epoch, memory_order_acquire);
     ray_t* baked = (ray_t*)(uintptr_t)site[1];
-    if (ray_env_global_path(site[2]) == baked) {
+    if (ray_env_global_path(site[2]) == baked && !ray_env_shadowed(site[2])) {
         __atomic_store_n(&site[0], epoch, __ATOMIC_RELAXED);
         ray_retain(baked);
         return baked;
@@ -4651,7 +4653,7 @@ ray_t* ray_let_fn(ray_t* name_obj, ray_t* val_expr) {
     if (ray_is_lazy(val))
         val = ray_lazy_materialize(val);
     if (RAY_IS_ERR(val)) return val;
-    ray_err_t err = ray_env_set_local_rows(name_obj->i64, val, rows);
+    ray_err_t err = ray_env_let_local_rows(name_obj->i64, val, rows);
     if (err != RAY_OK) {
         ray_release(val);
         return err == RAY_ERR_ACCESS ? ray_error("access", "restricted")
@@ -5038,7 +5040,7 @@ ray_t* ray_times_fn(ray_t** args, int64_t n) {
         if (name >= 0) {
             ray_t* idx = make_i64(r);
             if (RAY_IS_ERR(idx)) return idx;
-            ray_err_t e = ray_env_set_local_rows(name, idx, 0);
+            ray_err_t e = ray_env_let_local_rows(name, idx, 0);
             ray_release(idx);
             if (e == RAY_ERR_ACCESS) return ray_error("access", "restricted");
             if (e != RAY_OK) return ray_error(ray_err_code_str(e), "times: cannot bind '%.*s' (%s)", (int)(ray_sym_str(name) ? ray_str_len(ray_sym_str(name)) : 1), ray_sym_str(name) ? ray_str_ptr(ray_sym_str(name)) : "?", ray_err_code_str(e));

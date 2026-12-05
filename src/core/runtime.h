@@ -29,6 +29,7 @@
 
 #define RAY_SCOPE_CAP  64
 #define RAY_FRAME_CAP  64
+#define RAY_FRAME_SHADOWS 4   /* names a frame's `let`s hide, kept inline (#2038) */
 #define RAY_SCOPE_LEXICAL 0
 #define RAY_SCOPE_QUERY   1
 #define RAY_SCOPE_CALL    2  /* interpreted named call: stop at globals */
@@ -82,6 +83,18 @@ typedef struct {
      * captures' row flags; those flags apply only while a frame with this
      * serial is the innermost query again. */
     uint32_t serial;
+    /* The names a `let` bound in this frame, dotted ones by their first
+     * segment, each counted once in the process-wide count compiled call
+     * sites consult (ray_env_shadowed) until the frame is popped. */
+    int64_t  shadows_inline[RAY_FRAME_SHADOWS];
+    int64_t* shadows;  /* -> shadows_inline, or heap once grown */
+    int32_t  n_shadows;
+    int32_t  shadows_cap;
+    /* Bit i: keys[i] is among the names above, so a `let` run again on it
+     * has nothing to record.  Cleared when a key is removed (the keys
+     * shift); a name recorded twice is harmless, as each count is undone
+     * at the pop. */
+    uint64_t noted;
 } ray_scope_frame_t;
 
 /* ===== Per-thread VM =====
