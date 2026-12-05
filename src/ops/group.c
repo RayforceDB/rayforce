@@ -5205,7 +5205,7 @@ ray_t* exec_reduction(ray_graph_t* g, ray_op_t* op, ray_t* input) {
             case OP_VAR:        return ray_var_fn(input);
             case OP_VAR_POP:    return ray_var_pop_fn(input);
             case OP_STDDEV:     return ray_stddev_fn(input);
-            case OP_STDDEV_POP: return ray_stddev_pop_fn(input);
+            case OP_STDDEV_POP: return ray_dev_fn(input);
             /* OP_PROD has no scalar builtin; prod of a single element is
              * that element. */
             case OP_PROD:       ray_retain(input); return input;
@@ -25495,7 +25495,7 @@ batch_fail:
                 /* STDDEV/VAR from the merged state (pp_var_fold): the
                  * population variance and the non-null count
                  *   var_samp = var_pop * N/(N-1)
-                 *   dev_pop = sqrt(var_pop), stddev_samp = sqrt(var_samp) */
+                 *   dev = sqrt(var_pop), stddev_samp = sqrt(var_samp) */
                 int64_t vp_ci  = (int64_t)n_keys + std_vp_slot[std_i];
                 int64_t cnt_ci = (int64_t)n_keys + std_cnt_slot[std_i];
                 ray_t* vp_col  = (vp_ci < rncols) ? ray_table_col_idx(result, vp_ci) : NULL;

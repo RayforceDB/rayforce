@@ -7663,7 +7663,6 @@ static void ray_register_builtins(void) {
     register_unary("mode",  RAY_FN_AGGR, ray_mode_fn);
     register_unary("dev",        RAY_FN_AGGR, ray_dev_fn);
     register_unary("stddev",     RAY_FN_AGGR, ray_stddev_fn);
-    register_unary("dev_pop",    RAY_FN_AGGR, ray_stddev_pop_fn);
     register_unary("var",        RAY_FN_AGGR, ray_var_fn);
     register_unary("var_pop",    RAY_FN_AGGR, ray_var_pop_fn);
 

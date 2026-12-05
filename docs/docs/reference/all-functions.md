@@ -12,7 +12,7 @@
 | | | |
 |---|---|---|
 | [Arithmetic](#arithmetic) (24) | [Comparison](#comparison) (8) | [Logic](#logic) (3) |
-| [Aggregation](#aggregation) (25) | [Higher-Order](#higher-order) (13) | [Collection](#collection) (41) |
+| [Aggregation](#aggregation) (24) | [Higher-Order](#higher-order) (13) | [Collection](#collection) (41) |
 | [Sorting & Ordering](#sorting) (10) | [Control Flow & Special Forms](#control) (13) | [Table Operations](#table-ops) (21) |
 | [Query](#query) (4) | [Joins](#joins) (7) | [Pivot](#pivot) (1) |
 | [Linear Algebra](#linalg) (5) | [String](#string-ops) (11) | [Temporal](#temporal) (4) |
@@ -102,7 +102,6 @@ Every builtin registered in `src/` in this checkout, by arity, with its one-line
 | `deltas` | Adjacent differences, of the type `-` gives: TIMESTAMP → TIMESPAN, TIME → TIMESPAN, DATE → I32 (days), TIMESPAN → TIMESPAN, other integers → I64, floats → F64; first row is null |
 | `desc` | Sort descending |
 | `dev` | Population standard deviation; a vector of another type than numbers and temporals is a type error, empty or not |
-| `dev_pop` | Population standard deviation |
 | `differ` | Boolean change flag versus previous row; first row is true |
 | `distinct` | Remove duplicates, keeping each value at its first occurrence |
 | `diverse` | Check if all elements are unique (no duplicates) |
@@ -533,7 +532,6 @@ Aggregation functions reduce vectors to scalar values. Functions marked **aggr**
 | `mode` | unary | aggr | Most frequent non-null value; ties keep the first encountered value | `(mode [1 2 2 3])` → `2` |
 | `dev` | unary | aggr | Population standard deviation; a vector of another type than numbers and temporals is a type error, empty or not | `(dev [2 4 4 4 5 5 7 9])` → `2.0` |
 | `stddev` | unary | aggr | Sample standard deviation (Bessel-corrected; not an alias of `dev`); a vector of another type than numbers and temporals is a type error, empty or not | `(stddev [1 2 3])` → `1.0` |
-| `dev_pop` | unary | aggr | Population standard deviation | `(dev_pop [1 2 3])` |
 | `var` | unary | aggr | Sample variance; a vector of another type than numbers and temporals is a type error, empty or not | `(var [1 2 3])` → `1.0` |
 | `var_pop` | unary | aggr | Population variance ([accuracy](../language/math.md#variance-and-standard-deviation-accuracy)) | `(var_pop [1 2 3])` |
 | `pearson_corr` | binary | aggr | Pearson correlation over paired non-null numeric inputs | `(pearson_corr [1 2 3] [2 4 6])` → `1.0` |
@@ -546,7 +544,7 @@ Aggregation functions reduce vectors to scalar values. Functions marked **aggr**
 
 A `LIST` whose cells are all atoms of one temporal type (DATE, TIME,
 TIMESTAMP or TIMESPAN) is reduced by `min`, `max`, `avg`, `med`, `dev`,
-`stddev`, `dev_pop`, `var`, `var_pop`, `sum`, `quantile`, `percentile`, `top`
+`stddev`, `var`, `var_pop`, `sum`, `quantile`, `percentile`, `top`
 and `bot` as the vector of those cells is, with the same value, type and
 nulls: `(max (list 2026.01.01 2026.01.02))` is `2026.01.02`, as
 `(max (concat 2026.01.01 2026.01.02))` is. `top` and `bot` take a `LIST` of

@@ -96,7 +96,7 @@ trailer goes in the commit message's last paragraph, after a blank line (the
 description mirrors it):
 
 ```
-BREAKING CHANGE: stddev_pop is removed; use dev_pop.
+BREAKING CHANGE: dev_pop is removed; use dev.
 ```
 
 Because notes are scoped to `previousTag..thisRelease`, they only read well once

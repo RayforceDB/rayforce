@@ -2037,7 +2037,7 @@ static ray_t* var_stddev_core(ray_t* x, int sample, int take_sqrt) {
         ray_t** elems = (ray_t**)ray_data(x);
         if (!is_numeric(elems[0]))
             return agg_list_not_numeric(elems, len, elems[0],
-                                        take_sqrt ? (sample ? ray_stddev_fn : ray_stddev_pop_fn)
+                                        take_sqrt ? (sample ? ray_stddev_fn : ray_dev_fn)
                                                   : (sample ? ray_var_fn : ray_var_pop_fn),
                                         "var/stddev");
         /* Use a fresh f64 vec as a scratch buffer so we reuse the vec path's cleanup. */
@@ -2074,7 +2074,6 @@ static ray_t* var_stddev_core(ray_t* x, int sample, int take_sqrt) {
 }
 
 ray_t* ray_stddev_fn(ray_t* x)     { return stddev_core(x, 1); }
-ray_t* ray_stddev_pop_fn(ray_t* x) { return stddev_core(x, 0); }
 ray_t* ray_var_fn(ray_t* x)        { return var_stddev_core(x, 1, 0); }
 ray_t* ray_var_pop_fn(ray_t* x)    { return var_stddev_core(x, 0, 0); }
 
