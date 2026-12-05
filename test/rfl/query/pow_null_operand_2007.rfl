@@ -1,0 +1,28 @@
+;; pow answers a null for a null operand, an empty string included, before
+;; it looks at the other operand's type: (pow [1 2 3] "") and
+;; (pow ['a 'b] 0Nl) are 0Nf per element.  In a select the plan raised the
+;; type error of a string or a symbol operand first (#2007).
+(set t (table [k n s f] (list ['a 'b 'a] [1 2 3] (as 'STR ["x" "y" "z"]) [1.5 2.5 0Nf])))
+(set e "") (set z 0Nl) (set ns (at ['a] 5)) (set sa "a")
+
+(pow [1 2 3] "") -- [0Nf 0Nf 0Nf]
+(pow ['a 'b 'a] 0Nl) -- [0Nf 0Nf 0Nf]
+(at (select {r: (pow n "") from: t}) 'r) -- [0Nf 0Nf 0Nf]
+(at (select {r: (pow n e) from: t}) 'r) -- [0Nf 0Nf 0Nf]
+(at (select {r: (pow e n) from: t}) 'r) -- [0Nf 0Nf 0Nf]
+(at (select {r: (pow n (at [""] 0)) from: t}) 'r) -- [0Nf 0Nf 0Nf]
+(at (select {r: (pow k 0Nl) from: t}) 'r) -- [0Nf 0Nf 0Nf]
+(at (select {r: (pow k z) from: t}) 'r) -- [0Nf 0Nf 0Nf]
+(at (select {r: (pow z k) from: t}) 'r) -- [0Nf 0Nf 0Nf]
+(at (select {r: (pow k (at [0Nl] 0)) from: t}) 'r) -- [0Nf 0Nf 0Nf]
+(at (select {r: (pow s z) from: t}) 'r) -- [0Nf 0Nf 0Nf]
+(at (select {r: (pow n ns) from: t}) 'r) -- [0Nf 0Nf 0Nf]
+(at (select {from: t where: (> (pow k z) 0)}) 'n) -- (as 'I64 [])
+(at (update {r: (pow k z) from: t}) 'r) -- [0Nf 0Nf 0Nf]
+
+;; unchanged: a null beside a number, and a string or symbol beside a number
+(at (select {r: (pow n z) from: t}) 'r) -- [0Nf 0Nf 0Nf]
+(at (select {r: (pow f 2) from: t}) 'r) -- [2.25 6.25 0Nf]
+(at (try (select {r: (pow k 2) from: t}) (fn [x] x)) 'code) -- 'type
+(at (try (select {r: (pow n sa) from: t}) (fn [x] x)) 'msg) -- "pow: expects numeric base and exponent, got i64 and str"
+(at (try (select {r: (pow s 2) from: t}) (fn [x] x)) 'msg) -- "pow: expects numeric base and exponent, got str and i64"
