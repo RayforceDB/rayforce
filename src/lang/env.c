@@ -29,6 +29,7 @@
 #include "ops/temporal.h"
 #include "ops/linkop.h"
 #include "ops/ops.h"       /* ray_is_lazy, ray_lazy_materialize — lazy captures */
+#include "lang/eval.h"     /* ray_in_eval_fn, ray_not_in_fn: the member names */
 #include "mem/sys.h"
 #include <stdatomic.h>
 #include <stdlib.h>
@@ -554,8 +555,10 @@ int64_t ray_sym_ipc_hook(int idx) {
     return g_ipc_hook_syms[idx];
 }
 
+static void env_member_reset(void);
 ray_err_t ray_env_init(void) {
     env_globals_moved();
+    env_member_reset();
     memset(&g_env, 0, sizeof(g_env));
     env_use_inline();
     __VM->scope_depth = 0;
@@ -636,6 +639,7 @@ void ray_env_destroy(void) {
         if (p && p != &g_env_inline.page) ray_sys_free(p);
     }
     if (g_env.dir != ENV_DIR_INLINE) ray_sys_free(g_env.dir);
+    env_member_reset();
     memset(&g_env, 0, sizeof(g_env));
     env_use_inline();
     for (int32_t i = 0; i < g_query_only_n; i++) ray_release(g_query_only[i].fn);
@@ -1043,6 +1047,77 @@ static ray_err_t env_grow(void) {
     return RAY_OK;
 }
 
+/* The globals holding the in or not-in builtin, and those holding a dict
+ * that may hold one (a dotted name reaches it): g_env_member_mask's
+ * sources, changed under the env lock by env_member_note. */
+#define ENV_MEMBER_CAP 16
+static int64_t g_env_member_syms[ENV_MEMBER_CAP];
+static int32_t g_env_member_n;
+static int64_t g_env_member_dicts[ENV_MEMBER_CAP];
+static int32_t g_env_member_ndicts;
+static bool    g_env_member_over;
+static uint64_t g_env_member_held;   /* a bit per name in either set */
+uint64_t g_env_member_mask;
+
+static bool env_is_member_fn(ray_t* v) {
+    if (!v || v->type != RAY_BINARY) return false;
+    const void* f = (const void*)(uintptr_t)v->i64;
+    return f == (const void*)ray_in_eval_fn || f == (const void*)ray_not_in_fn;
+}
+
+/* May the dict `v` hold the in or not-in builtin under a key path?  A
+ * large one is taken to. */
+static bool env_dict_holds_member(ray_t* v, int depth) {
+    if (!v || v->type != RAY_DICT) return false;
+    ray_t* vals = ray_dict_vals(v);
+    if (!vals || vals->type != RAY_LIST) return false;
+    if (depth > 4 || vals->len > 4096) return true;
+    ray_t** el = (ray_t**)ray_data(vals);
+    for (int64_t i = 0; i < vals->len; i++)
+        if (env_is_member_fn(el[i]) || env_dict_holds_member(el[i], depth + 1)) return true;
+    return false;
+}
+
+static void env_member_set(int64_t* set, int32_t* n, int64_t sym_id, bool in) {
+    for (int32_t i = 0; i < *n; i++) {
+        if (set[i] != sym_id) continue;
+        if (!in) set[i] = set[--*n];
+        return;
+    }
+    if (!in) return;
+    if (*n < ENV_MEMBER_CAP) set[(*n)++] = sym_id;
+    else g_env_member_over = true;   /* sticky: every head is then looked up */
+}
+
+/* The global `sym_id` now holds `val` (NULL: unbound).  A value that is
+ * neither a builtin nor a dict, bound to a name whose bit no set holds,
+ * changes nothing: a type test and a bit test. */
+static void env_member_note_slow(int64_t sym_id, ray_t* val);
+static inline void env_member_note(int64_t sym_id, ray_t* val) {
+    if ((!val || (val->type != RAY_BINARY && val->type != RAY_DICT)) &&
+        !((g_env_member_held >> ((uint64_t)sym_id & 63)) & 1))
+        return;
+    env_member_note_slow(sym_id, val);
+}
+__attribute__((noinline))
+static void env_member_note_slow(int64_t sym_id, ray_t* val) {
+    env_member_set(g_env_member_syms, &g_env_member_n, sym_id, env_is_member_fn(val));
+    env_member_set(g_env_member_dicts, &g_env_member_ndicts, sym_id, env_dict_holds_member(val, 0));
+    uint64_t m = 0, held = 0;
+    for (int32_t i = 0; i < g_env_member_n; i++) m |= UINT64_C(1) << ((uint64_t)g_env_member_syms[i] & 63);
+    for (int32_t i = 0; i < g_env_member_ndicts; i++) held |= UINT64_C(1) << ((uint64_t)g_env_member_dicts[i] & 63);
+    g_env_member_held = m | held;
+    if (g_env_member_over || g_env_member_ndicts > 0) m = ~UINT64_C(0);
+    __atomic_store_n(&g_env_member_mask, m, __ATOMIC_RELEASE);
+}
+
+static void env_member_reset(void) {
+    g_env_member_n = g_env_member_ndicts = 0;
+    g_env_member_over = false;
+    g_env_member_held = 0;
+    __atomic_store_n(&g_env_member_mask, 0, __ATOMIC_RELEASE);
+}
+
 static ray_err_t env_bind_global_impl(int64_t sym_id, ray_t* val, int is_user) {
     enum { LO = ENV_PAGE_CELLS - 1 };
     env_globals_moved();
@@ -1052,6 +1127,7 @@ static ray_err_t env_bind_global_impl(int64_t sym_id, ray_t* val, int is_user) {
         env_unlock();
         return val ? RAY_ERR_OOM : RAY_OK;
     }
+    env_member_note(sym_id, val);
     int32_t i = (int32_t)page->slot[sym_id & LO] - 1;
     if (i >= 0) {
         if (val == NULL) {
