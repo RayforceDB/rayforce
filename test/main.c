@@ -1620,6 +1620,7 @@ int jrn_child_lost_roll(int argc, char** argv);
 int jrn_child_open_stage(int argc, char** argv);
 int pq_child_sk_huge_raw(int argc, char** argv);
 int pool_child_spawn_fails(int argc, char** argv);
+int heap_child_dfd_churn(int argc, char** argv);
 static const struct { const char* name; test_child_fn fn; } g_children[] = {
     { "store/col_close_failure",         store_child_col_close_failure },
     { "store/col_append_index_rollback", store_child_col_append_index_rollback },
@@ -1632,6 +1633,7 @@ static const struct { const char* name; test_child_fn fn; } g_children[] = {
     { "journal/open_stage",              jrn_child_open_stage },
     { "parquet/sk_huge_raw",             pq_child_sk_huge_raw },
     { "pool/spawn_fails",                pool_child_spawn_fails },
+    { "heap/dfd_churn",                  heap_child_dfd_churn },
 };
 
 int test_child_spawn(const char* name, const char* const* args) {
