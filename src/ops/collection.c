@@ -1350,6 +1350,109 @@ static ray_t* map_whole(ray_t* fn, ray_t* coll, int64_t len) {
     return out;
 }
 
+/* A column's cell the per-row pass bound for this row carries a mark
+ * (RAY_ATTR_STR_CELL, RAY_ATTR_SYM_COLCELL): it stands for its column.
+ * map, pmap, map-left and map-right take their iterated argument element
+ * by element, and a cell is an atom, which they hand to the function
+ * whole, in one call.  Over the column that argument would be one
+ * element, so the function gets a view of the cell (#2031): a distinct
+ * atom with its value, which str-find and `in` take as a plain string or
+ * symbol, while a STR column's element keeps RAY_ATTR_STR_COLCELL, so a
+ * comparison with a symbol is still the type error, as for any value of a
+ * STR column.  The cell itself, which the column's name is bound to, keeps
+ * its marks; an argument held fixed stays the cell, as over the column it
+ * stays the column.  fold and scan refuse an atom as their collection
+ * before any call.
+ *
+ * Views are kept per thread, one per depth of nested calls, and reused
+ * while nothing else holds them, so a call allocates nothing once its
+ * slot exists; a view the function kept (rc > 1) is left to its holder,
+ * plain (its mark goes once the call returns), and the slot takes a new
+ * one.  The per-row pass drops the free slots when it ends
+ * (ray_iter_views_drop). */
+#define ITER_CELL_MARKS (RAY_ATTR_STR_CELL | RAY_ATTR_STR_COLCELL | RAY_ATTR_SYM_COLCELL)
+#define ITER_VIEW_SLOTS 8
+static _Thread_local ray_t* g_iter_view[ITER_VIEW_SLOTS];
+static _Thread_local int g_iter_view_depth;
+static _Thread_local bool g_iter_view_any;
+
+static inline bool iter_str_sso(const ray_t* s) {
+    return (s->slen >= 1 && s->slen <= 7) || (s->slen == 0 && s->obj == NULL);
+}
+
+/* the view's value given up: a long string's characters */
+static inline void iter_view_clear(ray_t* v) {
+    if (v->type == -RAY_STR && !iter_str_sso(v)) ray_release(v->obj);
+    v->type = -RAY_SYM;
+    v->i64 = 0;
+    v->attrs = 0;
+}
+
+void ray_iter_views_drop(void) {
+    if (__builtin_expect(!g_iter_view_any, 1)) return;
+    bool any = false;
+    for (int d = 0; d < ITER_VIEW_SLOTS; d++) {
+        if (!g_iter_view[d]) continue;
+        if (d < g_iter_view_depth) { any = true; continue; }   /* a call above is using it */
+        ray_release(g_iter_view[d]);
+        g_iter_view[d] = NULL;
+    }
+    g_iter_view_any = any;
+}
+
+/* Every slot, before the heap they live on goes (ray_heap_abandon,
+ * ray_heap_destroy). */
+void ray_iter_views_clear(void) {
+    for (int d = 0; d < ITER_VIEW_SLOTS; d++) {
+        if (g_iter_view[d]) ray_release(g_iter_view[d]);
+        g_iter_view[d] = NULL;
+    }
+    g_iter_view_depth = 0;
+    g_iter_view_any = false;
+}
+
+static __attribute__((noinline)) ray_t* call_fn2_view(ray_t* fn, ray_t* left, ray_t* right,
+                                                      int elem_is_left) {
+    ray_t* elem = elem_is_left ? left : right;
+    int d = g_iter_view_depth;
+    ray_t* v = d < ITER_VIEW_SLOTS ? g_iter_view[d] : NULL;
+    if (v && v->rc != 1) {                    /* kept by an earlier call */
+        ray_release(v);
+        v = g_iter_view[d] = NULL;
+    }
+    if (!v) {
+        v = ray_alloc(0);
+        if (!v || RAY_IS_ERR(v)) return v ? v : ray_error("oom", NULL);
+        v->type = -RAY_SYM;
+        v->i64 = 0;
+        v->attrs = 0;
+        if (d < ITER_VIEW_SLOTS) { g_iter_view[d] = v; g_iter_view_any = true; }
+    } else {
+        iter_view_clear(v);
+    }
+    v->type = elem->type;
+    v->i64 = elem->i64;                       /* the symbol, the inline string or its characters */
+    if (elem->type == -RAY_STR) {
+        if (!iter_str_sso(elem)) ray_retain(v->obj);
+        v->attrs = elem->attrs & RAY_ATTR_STR_COLCELL;
+    }
+    g_iter_view_depth = d + 1;
+    ray_t* r = elem_is_left ? call_fn2(fn, v, right) : call_fn2(fn, left, v);
+    g_iter_view_depth = d;
+    v->attrs = 0;
+    if (d >= ITER_VIEW_SLOTS) ray_release(v);
+    return r;
+}
+
+/* fn(left, right), the iterated one of them a column's cell: given as a
+ * view of it (call_fn2_view). */
+static inline ray_t* call_fn2_elem(ray_t* fn, ray_t* left, ray_t* right, int elem_is_left) {
+    ray_t* e = elem_is_left ? left : right;
+    if (__builtin_expect(!((e->type == -RAY_STR || e->type == -RAY_SYM) && (e->attrs & ITER_CELL_MARKS)), 1))
+        return call_fn2(fn, left, right);
+    return call_fn2_view(fn, left, right, elem_is_left);
+}
+
 ray_t* ray_map_fn(ray_t** args, int64_t n) {
     if (n < 2 || n > 3) return ray_error("domain", "map: requires 2 or 3 args (fn and vec, or fn, val and vec), got %lld", (long long)n);
     for (int64_t i = 0; i < n; i++)
@@ -1370,7 +1473,7 @@ ray_t* ray_map_fn(ray_t** args, int64_t n) {
         coll = args[2];
         if (RAY_IS_ERR(coll)) return coll;
         /* If vec is scalar, just call fn(val, vec) once */
-        if (!is_collection(coll)) return call_fn2(fn, val, coll);
+        if (!is_collection(coll)) return call_fn2_elem(fn, val, coll, 0);
     }
 
     int64_t len = ray_len(coll);
@@ -3871,8 +3974,14 @@ static ray_t* in_fn_c(ray_t* val, ray_t* vec) {
         return r;
     }
     /* A string column's cell, bound for one row of a query, is one value:
-     * the string-in-string arm below is for a lone string literal. */
-    if (val->type == -RAY_STR && (val->attrs & RAY_ATTR_STR_CELL) &&
+     * the string-in-string arm below is for a lone string literal.  So is
+     * the view of a STR column's element that map hands its function
+     * (RAY_ATTR_STR_COLCELL alone, #2031) against a string cell, which
+     * stands for its column: outside a query that element is one string
+     * of the column searched in the whole column. */
+    if (val->type == -RAY_STR &&
+        ((val->attrs & RAY_ATTR_STR_CELL) ||
+         ((val->attrs & RAY_ATTR_STR_COLCELL) && vec->type == -RAY_STR && (vec->attrs & RAY_ATTR_STR_CELL))) &&
         (ray_is_atom(vec) || vec->type == RAY_LIST))
         return in_row(val, vec);
     /* STR in STR: for each char of val, check membership in vec string */
@@ -8709,9 +8818,9 @@ static ray_t* map_iterate(ray_t* fn, ray_t* fixed, ray_t* vec, int fixed_is_left
     /* If both are scalars, just call once */
     if (!ray_is_vec(vec) && vec->type != RAY_LIST) {
         if (fixed_is_left)
-            return call_fn2(fn, fixed, vec);
+            return call_fn2_elem(fn, fixed, vec, 0);
         else
-            return call_fn2(fn, vec, fixed);
+            return call_fn2_elem(fn, vec, fixed, 1);
     }
 
     int64_t vn = vec->len;

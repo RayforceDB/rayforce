@@ -406,6 +406,10 @@ static inline ray_t* col_vec_new(const ray_t* src, int64_t cap) {
 
 /* Propagate str_pool from source to gathered result.
  * Source may be a slice — resolve to owner's pool. */
+/* The views of column cells map and its kin hand to their function
+ * (collection.c, #2031): the per-row pass drops the free ones as it ends. */
+void ray_iter_views_drop(void);
+
 static inline void col_propagate_str_pool(ray_t* dst, const ray_t* src) {
     if (src->type != RAY_STR || dst->type != RAY_STR) return;
     const ray_t* owner = (src->attrs & RAY_ATTR_SLICE) ? src->slice_parent : src;

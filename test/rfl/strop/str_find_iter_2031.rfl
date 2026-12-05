@@ -1,0 +1,116 @@
+;; str-find passed as a value and through map, pmap, map-left, map-right,
+;; fold and scan over a query's columns (#2031).  The per-row pass marks
+;; every string and symbol column's cell, so the refusal of an atom first
+;; and a column second does not depend on how str-find is spelled:
+;; apply, an alias and a helper that receives str-find raise it, and two
+;; columns answer.  map and its kin hand their function a view of the
+;; column's cell they iterate, the element it stands for, so their answer
+;; is the one outside a query with the columns as values; the column's
+;; name keeps its cell, and a string element is still a column's value
+;; for a comparison with a symbol.
+(set t (table [s c n] (list ['x 'y 'xa] (list "ax" "b" "xa") [1 2 3])))
+(set S ['x 'y 'xa])
+(set C (list "ax" "b" "xa"))
+(set sf str-find)
+(set g2 (fn [f a b] (f a b)))
+(set r (fn [q] (at q 'r)))
+;; two columns, spelled any way: per row, as before
+(r (select {r: (apply str-find s c) from: t})) -- [0Nl 0Nl 0]
+(r (select {r: (apply str-find s c) from: t where: (> n 1)})) -- [0Nl 0]
+(r (select {r: (apply str-find s c) m: (enlist n) from: t})) -- [0Nl 0Nl 0]
+(r (select {r: (sf s c) m: (enlist n) from: t})) -- [0Nl 0Nl 0]
+(r (select {r: (g2 str-find s c) m: (enlist n) from: t})) -- [0Nl 0Nl 0]
+(r (select {r: (g2 sf c s) m: (enlist n) from: t})) -- [1 0Nl 0]
+(r (select {r: (apply str-find c c) m: (enlist n) from: t})) -- [0 0 0]
+;; an atom first and a column second, spelled any way: the type error
+(select {r: (apply str-find 'x s) from: t}) !- type
+(select {r: (apply str-find "x" s) from: t}) !- type
+(select {r: (apply str-find "x" c) m: (enlist n) from: t}) !- type
+(select {r: (apply str-find (at ['x] 0) c) from: t where: (> n 1)}) !- type
+(select {r: (sf "x" c) m: (enlist n) from: t}) !- type
+(select {r: (sf (at ['x] 0) s) from: t}) !- type
+(select {r: (g2 str-find "x" s) m: (enlist n) from: t}) !- type
+(select {r: (g2 sf (at ["x"] 0) c) from: t}) !- type
+(apply str-find "x" C) !- type
+;; map and its kin: the answer outside a query
+(r (select {r: (map str-find "x" c) from: t})) -- (map str-find "x" C)
+(r (select {r: (map str-find "x" c) m: (enlist n) from: t})) -- (map str-find "x" C)
+(r (select {r: (map str-find (at ["x"] 0) c) from: t where: (> n 1)})) -- (map str-find "x" (drop C 1))
+(r (select {r: (map str-find 'x c) m: (enlist n) from: t})) -- (map str-find 'x C)
+(r (select {r: (map str-find "x" s) m: (enlist n) from: t})) -- (map str-find "x" S)
+(r (select {r: (map str-find 'x s) m: (enlist n) from: t})) -- (map str-find 'x S)
+(r (select {r: (map str-find (at ['x] 0) s) from: t})) -- (map str-find 'x S)
+(r (select {r: ((fn [a] (map str-find 'x a)) s) m: (enlist n) from: t})) -- (map str-find 'x S)
+(r (select {r: ((fn [a] (map str-find "x" a)) c) m: (enlist n) from: t})) -- (map str-find "x" C)
+(r (select {r: (map sf "x" c) m: (enlist n) from: t})) -- (map str-find "x" C)
+(r (select {r: (pmap str-find "x" c) m: (enlist n) from: t})) -- (pmap str-find "x" C)
+(r (select {r: (pmap str-find 'x s) m: (enlist n) from: t})) -- (pmap str-find 'x S)
+(r (select {r: (map-right str-find "x" c) m: (enlist n) from: t})) -- (map-right str-find "x" C)
+(r (select {r: (map-right str-find 'x s) m: (enlist n) from: t})) -- (map-right str-find 'x S)
+(r (select {r: (map-left (fn [p h] (str-find h p)) c "x") m: (enlist n) from: t})) -- (map-left (fn [p h] (str-find h p)) C "x")
+(r (select {r: (map-left (fn [p h] (str-find h p)) s 'x) m: (enlist n) from: t})) -- (map-left (fn [p h] (str-find h p)) S 'x)
+;; fold and scan refuse an atom as their collection, before any call
+(select {r: (fold str-find "x" c) m: (enlist n) from: t}) !- type
+(select {r: (scan str-find s) m: (enlist n) from: t}) !- type
+;; a column held fixed stays the column: map with two columns
+(r (select {r: (map str-find c s) m: (enlist n) from: t})) -- [1 0Nl 0]
+(r (select {r: (map str-find s c) m: (enlist n) from: t})) -- [0Nl 0Nl 0]
+(r (select {r: (map str-find c c) m: (enlist n) from: t})) -- [0 0 0]
+;; the function's body naming the column sees its cell, as without map
+(select {r: (map (fn [a x] (str-find 'x s)) 0 s) m: (enlist n) from: t}) !- type
+(select {r: (map (fn [a x] (str-find "x" c)) 0 c) m: (enlist n) from: t}) !- type
+(select {r: (map (fn [a x] (== c 'xa)) 0 c) m: (enlist n) from: t}) !- type
+(select {r: (pmap (fn [a x] (str-find 'x s)) 0 s) m: (enlist n) from: t}) !- type
+(select {r: (map-right (fn [a x] (str-find "x" c)) 0 c) m: (enlist n) from: t}) !- type
+(select {r: (map-left (fn [x a] (str-find 'x s)) s 0) m: (enlist n) from: t}) !- type
+(r (select {r: (map (fn [a x] (str-find "x" x)) 0 c) m: (enlist n) from: t})) -- (map (fn [a x] (str-find "x" x)) 0 C)
+;; a symbol against a string column's element is the type error through
+;; map and its kin, in every order, as (== s c) and (map == S C) are
+(map == S C) !- type
+(select {r: (== s c) m: (enlist n) from: t}) !- type
+(select {r: (map == s c) m: (enlist n) from: t}) !- type
+(select {r: (map == c s) m: (enlist n) from: t}) !- type
+(select {r: (map == 'x c) m: (enlist n) from: t}) !- type
+(select {r: (map-left == c s) m: (enlist n) from: t}) !- type
+(select {r: (map-left == s c) m: (enlist n) from: t}) !- type
+(select {r: (map-right == s c) m: (enlist n) from: t}) !- type
+(select {r: (map-right == c s) m: (enlist n) from: t}) !- type
+(select {r: (pmap == s c) m: (enlist n) from: t}) !- type
+(select {r: (map != s c) m: (enlist n) from: t}) !- type
+(select {r: (map != c s) m: (enlist n) from: t}) !- type
+(select {r: (map != 'x c) m: (enlist n) from: t}) !- type
+(select {r: (map < s c) m: (enlist n) from: t}) !- type
+(select {r: (map < c s) m: (enlist n) from: t}) !- type
+(select {r: (map < 'x c) m: (enlist n) from: t}) !- type
+(select {r: (map-left < c s) m: (enlist n) from: t}) !- type
+(select {r: (map-left < s c) m: (enlist n) from: t}) !- type
+(select {r: (map-right < s c) m: (enlist n) from: t}) !- type
+(select {r: (map-right < c s) m: (enlist n) from: t}) !- type
+(select {r: (pmap < s c) m: (enlist n) from: t}) !- type
+(select {r: (map <= s c) m: (enlist n) from: t}) !- type
+(select {r: (map <= c s) m: (enlist n) from: t}) !- type
+(select {r: (map <= 'x c) m: (enlist n) from: t}) !- type
+(select {r: (map > s c) m: (enlist n) from: t}) !- type
+(select {r: (map > c s) m: (enlist n) from: t}) !- type
+(select {r: (map > 'x c) m: (enlist n) from: t}) !- type
+(select {r: (map >= s c) m: (enlist n) from: t}) !- type
+(select {r: (map >= c s) m: (enlist n) from: t}) !- type
+(select {r: (map >= 'x c) m: (enlist n) from: t}) !- type
+;; in, not-in and str-find through map-left: the answer outside a query
+(r (select {r: (map-left in c "x") m: (enlist n) from: t})) -- (map-left in C "x")
+(r (select {r: (map-left not-in c "x") from: t})) -- (map-left not-in C "x")
+(r (select {r: (map-left in c c) m: (enlist n) from: t})) -- (map-left in C C)
+(r (select {r: (map-left not-in c c) m: (enlist n) from: t})) -- (map-left not-in C C)
+(map-left str-find S C) !- type
+(select {r: (map-left str-find s c) m: (enlist n) from: t}) !- type
+(map-left str-find C S) !- type
+(select {r: (map-left str-find c s) from: t}) !- type
+(map-left str-find 'x S) !- type
+(select {r: (map-left str-find 'x s) m: (enlist n) from: t}) !- type
+(map-left str-find "x" C) !- type
+(select {r: (map-left str-find "x" c) from: t where: (> n 1)}) !- type
+;; the view leaves with no mark: kept by the function, it is a plain string
+(set G 0)
+(r (select {r: (map (fn [a x] (do (set G x) 0)) 0 c) m: (enlist n) from: t})) -- [0 0 0]
+(str-find G "x") -- 0
+(r (select {r: (== s G) m: (enlist n) from: t})) -- [false false true]

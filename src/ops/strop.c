@@ -615,6 +615,23 @@ static ray_t* str_find_vec(ray_t* hay, const str_needle_t* pattern) {
 
 static ray_t* str_find_impl(ray_t* hay, ray_t* pattern);
 
+/* The marks the per-row pass sets on a column's cell bound for a row:
+ * RAY_ATTR_SYM_COLCELL on a SYM column's symbol, RAY_ATTR_STR_CELL on any
+ * string cell and RAY_ATTR_STR_COLCELL as well on a STR column's.  Both
+ * cells carry bit 0x01; a view of a STR column's element that map hands
+ * its function carries RAY_ATTR_STR_COLCELL alone, and is a plain string
+ * here (collection.c).  On string and symbol atoms these bits carry
+ * nothing else. */
+_Static_assert(RAY_ATTR_STR_CELL == RAY_ATTR_SYM_COLCELL, "one bit marks a column's cell");
+#define STR_FIND_CELL RAY_ATTR_STR_CELL
+
+/* Is `x`, which carries bit 0x01, a cell of a SYM or STR column? */
+static inline bool str_find_col_cell(ray_t* x) {
+    if (x->type == -RAY_SYM) return true;
+    if (x->type == -RAY_STR) return x->attrs & RAY_ATTR_STR_COLCELL;
+    return false;
+}
+
 /* str-find is lazy-aware for its haystack only (a lazy one extends its
  * chain).  A lazy pattern is borrowed, and ray_lazy_materialize consumes
  * its argument: materialise an owned reference, never the caller's (#1423;
@@ -635,11 +652,13 @@ static ray_t* str_find_impl(ray_t* hay, ray_t* pattern) {
 
     const char* np = NULL;
     size_t nl = 0;
-    /* a SYM column's cell, read row by row, after a symbol atom: the
-     * column is the pattern, as over the whole column (#2023) */
+    /* a SYM or STR column's cell, read row by row, after a symbol or
+     * string atom that is no column's cell: the column is the pattern, as
+     * over the whole column (#2023, #2031).  A marked text, the common
+     * per-row case, is one test. */
     if (!str_atom_arg(pattern, &np, &nl) ||
-        __builtin_expect((pattern->attrs & RAY_ATTR_SYM_COLCELL) && pattern->type == -RAY_SYM &&
-                         hay->type == -RAY_SYM && !(hay->attrs & RAY_ATTR_SYM_COLCELL), 0))
+        __builtin_expect(!(hay->attrs & STR_FIND_CELL) && (pattern->attrs & STR_FIND_CELL) &&
+                         (hay->type == -RAY_SYM || hay->type == -RAY_STR) && str_find_col_cell(pattern), 0))
         return ray_error("type", "str-find: pattern must be string or symbol atom");
     str_needle_t search = { np, nl };
 
