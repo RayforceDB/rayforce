@@ -1274,7 +1274,7 @@ static uint16_t agg_kernel_of_fn(const ray_t* fn) {
             { ray_max_fn, OP_MAX }, { ray_dev_fn, OP_STDDEV_POP }, { ray_var_fn, OP_VAR },
             { ray_all_fn, OP_ALL }, { ray_any_fn, OP_ANY }, { ray_prod_fn, OP_PROD },
             { ray_first_fn, OP_FIRST }, { ray_last_fn, OP_LAST }, { ray_count_fn, OP_COUNT },
-            { ray_stddev_fn, OP_STDDEV }, { ray_stddev_pop_fn, OP_STDDEV_POP },
+            { ray_stddev_fn, OP_STDDEV },
             { ray_var_pop_fn, OP_VAR_POP }, { ray_med_fn, OP_MEDIAN }, { ray_mode_fn, OP_MODE },
         };
         for (size_t i = 0; i < sizeof unary / sizeof *unary; i++)

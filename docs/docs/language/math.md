@@ -458,7 +458,7 @@ Aggregation functions reduce a vector to a single scalar. They carry the `FN_AGG
 
 A `LIST` whose cells are all atoms of one temporal type (DATE, TIME,
 TIMESTAMP or TIMESPAN) is reduced by `min`, `max`, `avg`, `med`, `dev`,
-`stddev`, `dev_pop`, `var`, `var_pop`, `sum`, `quantile`, `percentile`, `top`
+`stddev`, `var`, `var_pop`, `sum`, `quantile`, `percentile`, `top`
 and `bot` as the vector of those cells is, with the same value, type and
 nulls: `(max (list 2026.01.01 2026.01.02))` is `2026.01.02`, as
 `(max (concat 2026.01.01 2026.01.02))` is. `top` and `bot` take a `LIST` of
@@ -647,7 +647,7 @@ or quantile of a vector is exact at any magnitude.
 ### `(dev x)` — aggregate
 
 Population standard deviation. The standard deviation of a TIMESPAN vector
-(`dev`, `stddev`, `dev_pop`, `mdev`) is a TIMESPAN, rounded to the
+(`dev`, `stddev`, `mdev`) is a TIMESPAN, rounded to the
 nanosecond; a variance of durations is a squared duration and stays F64.
 
 ```lisp
@@ -662,14 +662,6 @@ Sample standard deviation.
 (stddev [1 2 3])  ; 1.0
 ```
 
-### `(dev_pop x)` — aggregate
-
-Population standard deviation.
-
-```lisp
-(dev_pop [1 2 3])  ; 0.816...
-```
-
 ### `(var x)` / `(var_pop x)` — aggregate
 
 Sample and population variance.
@@ -681,7 +673,7 @@ Sample and population variance.
 
 #### Variance and standard deviation accuracy
 
-`var`, `var_pop`, `stddev`, `dev` and `dev_pop` give the same
+`var`, `var_pop`, `stddev` and `dev` give the same
 value, to the bound below, on every route a query takes: keyless or
 grouped, `select` or `update`, in-memory, splayed or partitioned, any key
 type, any number of workers. Each sums the differences of the values from a

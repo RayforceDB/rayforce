@@ -68,12 +68,6 @@
 (update {s: (stddev W) from: t }) !- length
 (update {s: (stddev W) from: t where: (> v 5)}) !- length
 (update {s: (stddev W) from: t by: g}) !- length
-(select {s: (dev_pop W) from: t }) !- length
-(select {s: (dev_pop W) from: t where: (> v 5)}) !- length
-(select {s: (dev_pop W) from: t by: g}) !- length
-(update {s: (dev_pop W) from: t }) !- length
-(update {s: (dev_pop W) from: t where: (> v 5)}) !- length
-(update {s: (dev_pop W) from: t by: g}) !- length
 (select {s: (var_pop W) from: t }) !- length
 (select {s: (var_pop W) from: t where: (> v 5)}) !- length
 (select {s: (var_pop W) from: t by: g}) !- length

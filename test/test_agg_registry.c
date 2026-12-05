@@ -329,7 +329,7 @@ static test_result_t test_variance_matches_oracle(void) {
     TEST_ASSERT_NOT_NULL(col);
     struct { uint16_t op; ray_t* (*ref)(ray_t*); } cases[] = {
         { OP_VAR, ray_var_fn }, { OP_VAR_POP, ray_var_pop_fn },
-        { OP_STDDEV, ray_stddev_fn }, { OP_STDDEV_POP, ray_stddev_pop_fn },
+        { OP_STDDEV, ray_stddev_fn }, { OP_STDDEV_POP, ray_dev_fn },
     };
     for (size_t c = 0; c < 4; c++) {
         const agg_vtable_t* vt = agg_resolve(cases[c].op, RAY_I64);

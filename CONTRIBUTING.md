@@ -47,8 +47,8 @@ merge queue batches landings, so there are no roll-up pull requests.
    release notes are generated from these prefixes, so they matter. A change
    that removes or renames something users call, or changes an answer they
    rely on, ends its **commit message** with a `BREAKING CHANGE:` trailer
-   naming what changed and what to use instead (`BREAKING CHANGE: stddev_pop
-   is removed; use dev_pop.`). It goes in the message's last paragraph, after a
+   naming what changed and what to use instead (`BREAKING CHANGE: dev_pop
+   is removed; use dev.`). It goes in the message's last paragraph, after a
    blank line, on one line or continued on indented lines, with the other
    trailers (`Fixes #n`). The release notes list it under **Breaking changes**
    ([RELEASE.md](RELEASE.md#release-notes)).

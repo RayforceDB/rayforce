@@ -129,8 +129,6 @@ static const ray_sig_entry_t sigs[] = {
     /* docs:  ([accuracy](../language/math.md#variance-and-standard-deviation-accuracy)) */
     {"dev", "(dev <x: num, atom, vector or list>)",
      "Population standard deviation; a vector of another type than numbers and temporals is a type error, empty or not"},
-    {"dev_pop", "(dev_pop <x: num, atom, vector or list>)",
-     "Population standard deviation"},
     {"stddev", "(stddev <x: num, atom, vector or list>)",
      "Sample standard deviation (Bessel-corrected; not an alias of `dev`); a vector of another type than numbers and temporals is a type error, empty or not"},
     {"mode", "(mode <x: atom, vector or list>)",

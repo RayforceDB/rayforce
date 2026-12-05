@@ -42,7 +42,7 @@
 (sum (list sa 0Nn)) -- (sum (concat sa 0Nn))
 (dev (list sa sb)) -- (dev (concat sa sb))
 (stddev (list ta tb)) -- (stddev (concat ta tb))
-(dev_pop (list ma mb)) -- (dev_pop (concat ma mb))
+(dev (list ma mb)) -- (dev (concat ma mb))
 (var (list ma mb)) -- (var (concat ma mb))
 (var_pop (list a b)) -- (var_pop (concat a b))
 

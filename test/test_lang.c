@@ -16622,7 +16622,7 @@ static const char* const k_rs_pure[] = {
     "acos", "tan", "atan", "reciprocal", "signum", "pow", "top", "bot", "pearson_corr",
     "cov", "scov", "wsum", "wavg", "quantile", "percentile", "sum", "prod", "all",
     "any", "count", "avg", "min", "max", "first", "last", "med", "mode", "dev",
-    "stddev", "dev_pop", "var", "var_pop", "prior", "identical",
+    "stddev", "var", "var_pop", "prior", "identical",
     "distinct", "in", "not-in", "except", "union", "sect", "take", "drop", "rotate",
     "cut", "cross", "at", "find", "fill", "reverse", "til", "lag", "lead", "deltas",
     "ratios", "fills", "sums", "avgs", "mins", "maxs", "prds", "differ", "msum", "mavg",
