@@ -680,6 +680,30 @@ bool ray_fn_row_arg(ray_t* fn, int64_t nargs, int64_t pos) {
     return false;
 }
 
+/* The cells e[0..n) as a new vector of their type when they are all atoms of
+ * one numeric or temporal type; NULL when they are not, an error on oom.
+ * The aggregates of a LIST use it (agg.c, sort.c); list_collapse_uniform
+ * below keeps its own copy of the checks, since two-argument min and max run
+ * it on every LIST result and a call here cost them (#2018). */
+ray_t* ray_atoms_uniform_vec(ray_t** e, int64_t n) {
+    if (n <= 0 || !e[0]) return NULL;
+    int8_t t = e[0]->type;
+    switch (t) {
+    case -RAY_BOOL: case -RAY_U8: case -RAY_I16: case -RAY_I32: case -RAY_I64:
+    case -RAY_TIMESPAN: case -RAY_F32: case -RAY_F64: case -RAY_DATE: case -RAY_TIME: case -RAY_TIMESTAMP:
+        break;
+    default:
+        return NULL;
+    }
+    for (int64_t i = 1; i < n; i++)
+        if (!e[i] || e[i]->type != t) return NULL;
+    ray_t* vec = ray_vec_new((int8_t)-t, n);
+    if (!vec || RAY_IS_ERR(vec)) return vec ? vec : ray_error("oom", NULL);
+    vec->len = n;
+    for (int64_t i = 0; i < n; i++) store_typed_elem(vec, i, e[i]);
+    return vec;
+}
+
 /* A LIST whose elements are all atoms of one numeric or temporal type, as
  * a vector of that type (the list is released); any other list as it is. */
 static ray_t* list_collapse_uniform(ray_t* list) {

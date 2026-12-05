@@ -458,9 +458,15 @@ Aggregation functions reduce a vector to a single scalar. They carry the `FN_AGG
 
 A `LIST` whose cells are all atoms of one temporal type (DATE, TIME,
 TIMESTAMP or TIMESPAN) is reduced by `min`, `max`, `avg`, `med`, `dev`,
-`stddev`, `dev_pop`, `var`, `var_pop` and `sum` as the vector of those cells
-is, with the same value, type and nulls: `(max (list 2026.01.01 2026.01.02))`
-is `2026.01.02`, as `(max (concat 2026.01.01 2026.01.02))` is. Where the
+`stddev`, `dev_pop`, `var`, `var_pop`, `sum`, `quantile`, `percentile`, `top`
+and `bot` as the vector of those cells is, with the same value, type and
+nulls: `(max (list 2026.01.01 2026.01.02))` is `2026.01.02`, as
+`(max (concat 2026.01.01 2026.01.02))` is. `top` and `bot` take a `LIST` of
+atoms of one numeric type the same way: `(top (list 1i 3i) 1)` is the I32
+vector `[3]`, as `(top (concat 1i 3i) 1)` is; on a `LIST` of mixed cells
+they stay a `type` error. One exception keeps another type: `med`,
+`quantile` and `percentile` of a `LIST` of TIMESPAN nulls only answer `0Nf`,
+where the vector answers `0Nn` ([#2016](https://github.com/RayforceDB/rayforce/issues/2016)). Where the
 vector form is a `type` error (`sum` of DATEs, `prod`, `all`, `any`), or the
 cells have more than one type (`(max (list 2026.01.01 2026.01.02D00:00:00.000000000))`,
 `(max (list 2026.01.01 1))`), the list is the `type` error it was.
