@@ -1312,6 +1312,31 @@ static uint16_t resolve_agg_opcode(int64_t sym_id) {
 ray_t* ray_query_head_fn(int64_t sym_id) { return agg_head_fn(sym_id); }
 uint16_t ray_query_agg_opcode(int64_t sym_id) { return resolve_agg_opcode(sym_id); }
 
+/* Is the LIST `v` of the shape min or max of two temporal types answers
+ * (#2003)?  Every cell a temporal atom (a null of its type included), and
+ * two types among them that mix: a TIME with a DATE, a TIMESTAMP or a
+ * TIMESPAN, or a TIMESTAMP with a TIMESPAN.  It stops at the first cell
+ * that is no temporal atom, so a LIST of strings or symbols costs one
+ * check. */
+__attribute__((noinline, cold))
+static bool list_minmax_mix(ray_t* v) {
+    if (!v || v->type != RAY_LIST) return false;
+    ray_t** cs = (ray_t**)ray_data(v);
+    unsigned seen = 0;
+    for (int64_t i = 0; i < v->len; i++) {
+        ray_t* c = cs[i];
+        if (!c) return false;
+        switch (c->type) {
+        case -RAY_DATE:      seen |= 1; break;
+        case -RAY_TIME:      seen |= 2; break;
+        case -RAY_TIMESTAMP: seen |= 4; break;
+        case -RAY_TIMESPAN:  seen |= 8; break;
+        default: return false;
+        }
+    }
+    return ((seen & 2) && (seen & 13)) || ((seen & 4) && (seen & 8));
+}
+
 /* Column presence by name, from metadata: an encoded column stays encoded. */
 static bool tbl_has_col(ray_t* tbl, int64_t sym) {
     ray_col_meta_t m;
@@ -14907,6 +14932,43 @@ static ray_t* nonagg_eval_per_group_buf(ray_t* expr, ray_t* tbl,
     ray_t* res = nonagg_eval_per_group_core(expr, tbl, buf_idx_feed, &st, n_groups);
     ray_release(scratch);
     return res;
+}
+
+static size_t update_fixed_esz(int8_t t);
+
+/* The cells of a by: output gathered from a LIST over the table (`cells`,
+ * one per group) of temporal atoms of two types that mix (list_minmax_mix;
+ * #2003: min or max of two temporal types answers each row's winner in
+ * its own type, and each group's winners can have one type).  The
+ * output evaluated per group (`pg`) judges each group: when that is a
+ * typed vector and the gathered cell holds atoms of its type only, the
+ * cell becomes that typed vector.  Any other cell is left as gathered.
+ * NULL, or the error that stopped it. */
+__attribute__((noinline, cold))
+static ray_t* by_minmax_retype(ray_t* cells, ray_t* pg) {
+    if (!pg || RAY_IS_ERR(pg)) return pg;
+    if (pg->type != RAY_LIST || pg->len != cells->len) { ray_release(pg); return NULL; }
+    ray_t** cs = (ray_t**)ray_data(cells);
+    ray_t** ps = (ray_t**)ray_data(pg);
+    for (int64_t gi = 0; gi < cells->len; gi++) {
+        ray_t* c = cs[gi];
+        ray_t* p = ps[gi];
+        if (!c || c->type != RAY_LIST || !p || !ray_is_vec(p)) continue;
+        int8_t t = p->type;
+        if (t <= 0 || t == RAY_LIST || !update_fixed_esz(t)) continue;
+        ray_t** es = (ray_t**)ray_data(c);
+        int64_t i = 0;
+        while (i < c->len && es[i] && es[i]->type == -t) i++;
+        if (i < c->len) continue;
+        ray_t* tv = ray_vec_new(t, c->len > 0 ? c->len : 1);
+        if (!tv || RAY_IS_ERR(tv)) { ray_release(pg); return tv ? tv : ray_error("oom", NULL); }
+        tv->len = c->len;
+        for (i = 0; i < c->len; i++) store_typed_elem(tv, i, es[i]);
+        ray_release(c);
+        cs[gi] = tv;
+    }
+    ray_release(pg);
+    return NULL;
 }
 
 /* The evaluator has argument syntax here, unlike a builtin called from a
@@ -33882,6 +33944,11 @@ by_dict_done:
                         continue;
                     }
 
+                    /* a LIST of two temporal types that mix, as min or
+                     * max answers them: each group typed by its own
+                     * cells (#2003) */
+                    bool by_mm = full_is_row_aligned && RAY_UNLIKELY(full_val->type == RAY_LIST) &&
+                                 list_minmax_mix(full_val);
                     ray_t** gi_items = (ray_t**)ray_data(groups);
                     for (int64_t gi = 0; gi < n_groups; gi++) {
                         ray_t* idx_list = gi_items[gi * 2 + 1];
@@ -33905,6 +33972,17 @@ by_dict_done:
                         scratch_free(aggnames_hdr); scratch_free(aggres_hdr);
                         ray_release(groups); if (eval_tbl != tbl) ray_release(eval_tbl); ray_release(tbl);
                         scratch_free(sel_slots_hdr); DICT_VIEW_CLOSE(dv); return ray_error("cancel", NULL);
+                    }
+                    if (by_mm) {
+                        ray_t* rerr = by_minmax_retype(list_col,
+                            nonagg_eval_per_group(val_expr_item, eval_tbl, groups, n_groups));
+                        if (rerr) {
+                            ray_release(list_col);
+                            for (int ai = 0; ai < n_agg_out; ai++) { if (agg_results[ai]) ray_release(agg_results[ai]); }
+                            scratch_free(aggnames_hdr); scratch_free(aggres_hdr);
+                            ray_release(groups); if (eval_tbl != tbl) ray_release(eval_tbl); ray_release(tbl);
+                            scratch_free(sel_slots_hdr); DICT_VIEW_CLOSE(dv); return rerr;
+                        }
                     }
                     agg_names[n_agg_out] = kid;
                     agg_results[n_agg_out] = list_col;
@@ -37554,6 +37632,11 @@ by_dict_done:
                      * at the top of the n_nonaggs block already handles
                      * the parser-literal case for Q35-shaped queries. */
 
+                    /* a LIST of two temporal types that mix, as min or
+                     * max answers them: each group typed by its own
+                     * cells (#2003) */
+                    bool by_mm = full_is_row_aligned && RAY_UNLIKELY(full_val->type == RAY_LIST) &&
+                                 list_minmax_mix(full_val);
                     int gather_ok = 1;
                     for (int64_t gi = 0; gi < n_groups; gi++) {
                         ray_t* cell;
@@ -37582,6 +37665,11 @@ by_dict_done:
                     if (full_is_row_aligned && pool_cancelled(ray_pool_get())) {
                         ray_release(list_col);
                         scatter_err = ray_error("cancel", NULL); break;
+                    }
+                    if (by_mm) {
+                        ray_t* rerr = by_minmax_retype(list_col, nonagg_eval_per_group_buf(
+                            nonagg_exprs[ni], tbl, idx_buf, offsets, grp_cnt, n_groups));
+                        if (rerr) { ray_release(list_col); scatter_err = rerr; break; }
                     }
 
                     result = ray_table_add_col(result, nonagg_names[ni], list_col);
@@ -38716,9 +38804,52 @@ __attribute__((noinline)) static bool update_where_whole(ray_t* expr, ray_t* tbl
            !update_expr_has_spread(expr, 0);
 }
 
-static ray_t* update_where_value_c(ray_t* tbl, ray_t* expr, ray_t* mask, bool cells) {
-    if (update_where_whole(expr, tbl))
-        return update_eval_where(tbl, expr, mask);
+/* A value under where: that came out a LIST over the whole table of
+ * temporal atoms of two types that mix (list_minmax_mix), for a typed
+ * column (#2003: min or max of two temporal types answers each row's
+ * winner in its own type, and the kept rows' winners can have one).  The
+ * expression is evaluated again over the kept rows only, as select where:
+ * reads them; when that is a typed vector, and the whole-table cells of
+ * the kept rows are all atoms of its type, those cells are the value.
+ * Anything else leaves the LIST, the type error update always gave for
+ * one.  Owned. */
+__attribute__((noinline, cold))
+static ray_t* update_where_list_kept(ray_t* tbl, ray_t* expr, ray_t* mask, ray_t* v) {
+    int64_t nrows = mask->len;
+    if (v->len != nrows) return v;
+    ray_t* kept = ray_where_fn(mask);
+    if (!kept || RAY_IS_ERR(kept)) { ray_release(v); return kept ? kept : ray_error("oom", NULL); }
+    int64_t k = kept->len;
+    ray_t* r = update_eval_kept(tbl, expr, kept);
+    int8_t t = r && !RAY_IS_ERR(r) && ray_is_vec(r) ? r->type : 0;
+    if (r) { if (RAY_IS_ERR(r)) ray_error_free(r); else ray_release(r); }
+    if (t <= 0 || t == RAY_LIST || !update_fixed_esz(t)) { ray_release(kept); return v; }
+    const int64_t* ki = (const int64_t*)ray_data(kept);
+    ray_t** cells = (ray_t**)ray_data(v);
+    for (int64_t i = 0; i < k; i++) {
+        ray_t* c = cells[ki[i]];
+        if (!c || c->type != -t) { ray_release(kept); return v; }
+    }
+    ray_t* tv = ray_vec_new(t, k > 0 ? k : 1);
+    if (!tv || RAY_IS_ERR(tv)) { ray_release(kept); ray_release(v); return tv ? tv : ray_error("oom", NULL); }
+    tv->len = k;
+    for (int64_t i = 0; i < k; i++) store_typed_elem(tv, i, cells[ki[i]]);
+    ray_release(kept);
+    ray_release(v);
+    ray_t* out = update_spread_kept(tv, (const uint8_t*)ray_data(mask), nrows);
+    ray_release(tv);
+    return out;
+}
+
+static ray_t* update_where_value_c(ray_t* tbl, ray_t* expr, ray_t* mask, bool cells,
+                                    bool list_col) {
+    if (update_where_whole(expr, tbl)) {
+        ray_t* v = update_eval_where(tbl, expr, mask);
+        if (RAY_UNLIKELY(v && !RAY_IS_ERR(v) && v->type == RAY_LIST) && !list_col &&
+            list_minmax_mix(v))
+            v = update_where_list_kept(tbl, expr, mask, v);
+        return v;
+    }
     ray_t* kept = ray_where_fn(mask);
     if (!kept || RAY_IS_ERR(kept)) return kept ? kept : ray_error("oom", NULL);
     int64_t k = kept->len;
@@ -38749,8 +38880,8 @@ static ray_t* update_where_value_c(ray_t* tbl, ray_t* expr, ray_t* mask, bool ce
     return out;
 }
 
-static ray_t* update_where_value(ray_t* tbl, ray_t* expr, ray_t* mask) {
-    return update_where_value_c(tbl, expr, mask, true);
+static ray_t* update_where_value(ray_t* tbl, ray_t* expr, ray_t* mask, bool list_col) {
+    return update_where_value_c(tbl, expr, mask, true, list_col);
 }
 
 static bool expr_reads_list_col(ray_t* e, ray_t* tbl, int depth);
@@ -39751,7 +39882,7 @@ static ray_t* ray_update_on(ray_t* dict, ray_t* tbl, int64_t inplace_sym) {
                 if (RAY_IS_ERR(new_col)) { ray_release(result); ray_release(mask_vec); ray_release(tbl); DICT_VIEW_CLOSE(updw); return new_col; }
 
                 /* DAG first, then the interpreter (update_eval_on). */
-                ray_t* expr_vec = update_where_value(tbl, update_expr, mask_vec);
+                ray_t* expr_vec = update_where_value(tbl, update_expr, mask_vec, ct == RAY_LIST);
                 if (!expr_vec || RAY_IS_ERR(expr_vec)) { ray_release(new_col); ray_release(result); ray_release(mask_vec); ray_release(tbl); DICT_VIEW_CLOSE(updw); return expr_vec ? expr_vec : ray_error("type", "update: failed to evaluate column update expression"); }
                 if (expr_vec->type >= 0 && ray_len(expr_vec) != nrows) {
                     int64_t got = ray_len(expr_vec);
@@ -39965,7 +40096,7 @@ static ray_t* ray_update_on(ray_t* dict, ray_t* tbl, int64_t inplace_sym) {
                 if (ray_table_col_name(tbl, c) == kid) { exists = true; break; }
             if (exists) continue;
             /* a new column: a LIST cell is refused (update_cell_collapse) */
-            ray_t* v = update_where_value_c(tbl, dict_elems[d + 1], mask_vec, false);
+            ray_t* v = update_where_value_c(tbl, dict_elems[d + 1], mask_vec, false, false);
             if (v && !RAY_IS_ERR(v) && ray_is_atom(v)) {
                 ray_t* wide;
                 if (v->type == -RAY_STR) {
