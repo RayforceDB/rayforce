@@ -1,0 +1,49 @@
+;; str-find with a symbol atom first and a symbol column second (#2023): the
+;; column is the pattern, which must be one atom, so it is a type error on
+;; every spelling of the atom, as outside a query.  A computed atom sent the
+;; output to the per-row pass, which met one cell of the column a row and
+;; answered [0 0Nl 0].  The column-first form and string arguments answer
+;; as before.
+(set t (table [s c n] (list ['x 'y 'x] (list "ax" "b" "xa") [1 2 3])))
+(set xs 'x)
+(set fx (fn [] 'x))
+(set msg (fn [q] (at (try (eval q) (fn [e] e)) 'msg)))
+(str-find 'x ['x 'y 'x]) !- type
+(select {r: (str-find 'x s) from: t}) !- type
+(select {r: (str-find xs s) from: t}) !- type
+(select {r: (str-find (at ['x] 0) s) from: t}) !- type
+(select {r: (str-find (fx) s) from: t}) !- type
+(select {r: (str-find (first ['x]) s) from: t}) !- type
+(select {r: (str-find (at ['x] 0) s) from: t where: (> n 1)}) !- type
+(select {r: (str-find (at ['x] 0) s) from: t where: (> n 9)}) !- type
+(select {r: (str-find (at ['x] 0) s) from: (take t 0)}) !- type
+(select {r: (str-find (at ['x] 0) s) m: n from: t}) !- type
+(select {r: (str-find 'x s) m: (enlist n) from: t}) !- type
+(select {r: (count (str-find (at ['x] 0) s)) from: t}) !- type
+(select {r: ((fn [a] (str-find (at ['x] 0) a)) s) from: t}) !- type
+(select {r: (if true (str-find (at ['x] 0) s) 0) from: t}) !- type
+(select {r: (str-find (at ['x] 0) s) from: t by: n}) !- type
+(update {r: (str-find (at ['x] 0) s) from: t}) !- type
+;; one text on every spelling and route
+(msg (quote (str-find 'x ['x 'y 'x]))) -- "str-find: pattern must be string or symbol atom"
+(msg (quote (select {r: (str-find 'x s) from: t}))) -- "str-find: pattern must be string or symbol atom"
+(msg (quote (select {r: (str-find xs s) from: t}))) -- "str-find: pattern must be string or symbol atom"
+(msg (quote (select {r: (str-find (at ['x] 0) s) from: t}))) -- "str-find: pattern must be string or symbol atom"
+(msg (quote (select {r: (str-find (at ['x] 0) s) from: t where: (> n 9)}))) -- "str-find: pattern must be string or symbol atom"
+;; an atom with an effect is evaluated until the error, once; over no row,
+;; not at all, and the query answers no row as before
+(set cnt 0)
+(set fe (fn [] (set cnt (+ cnt 1)) 'x))
+(select {r: (str-find (fe) s) from: t}) !- type
+cnt -- 1
+(value (select {r: (str-find (fe) s) from: t where: (> n 9)})) -- (list ())
+cnt -- 1
+;; unchanged: the column first, a string atom first, a string column second
+(value (select {r: (str-find s 'x) from: t})) -- (list [0 0Nl 0])
+(value (select {r: (str-find s (at ['x] 0)) from: t})) -- (list [0 0Nl 0])
+(value (select {r: (str-find s xs) from: t where: (> n 1)})) -- (list [0Nl 0])
+(value (select {r: (str-find c "x") from: t})) -- (list [1 0Nl 0])
+(value (select {r: (str-find (at ["x"] 0) s) from: t})) -- (list [0 0Nl 0])
+(value (select {r: (str-find (at ['x] 0) c) from: t})) -- (list [0Nl 0Nl 0Nl])
+(str-find ['x 'y 'x] 'x) -- [0 0Nl 0]
+(str-find 'xyz 'y) -- 1
