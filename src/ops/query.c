@@ -3017,6 +3017,47 @@ static bool concat_operand_sym(ray_graph_t* g, uint32_t id, int depth) {
     }
 }
 
+/* A lambda's parameter list as the inliners read it: no parameters, which
+ * `[]` writes as an empty vector of no symbol type (as the compiler reads
+ * it, compile.c), is the empty symbol vector, so the checks that take a
+ * symbol vector take it too; an atom is not one and stays as it is
+ * (#2126).  Read where a lambda's parts are taken, off the path of a call
+ * of a builtin.  The empty vector is static: retain and release skip it. */
+static ray_t query_no_params = { .type = RAY_SYM, .attrs = RAY_ATTR_ARENA, .rc = 0, .len = 0 };
+__attribute__((noinline, cold))
+static ray_t* query_lambda_params(ray_t* p) {
+    return p && p->type != RAY_SYM && ray_is_vec(p) && p->len == 0 ? &query_no_params : p;
+}
+
+static inline uint64_t in_atom_gate_mask(void);
+static bool in_lambda_body_in(ray_t* e, ray_t* tbl, uint64_t mask);
+/* A named helper with no parameters whose body calls in or not-in (judged
+ * by function object, in_lambda_body_in): the inliners leave its call as
+ * written, as before #2126.  An atom's membership written in place is one
+ * value over the kept rows (#2008), which a call of the helper written in
+ * place would not give; named helpers reaching in are #2142's. */
+__attribute__((noinline, cold))
+static bool query_zero_param_named_in(ray_t* fn, ray_t* tbl) {
+    ray_t* ps = LAMBDA_PARAMS(fn);
+    if (!ps || ps->type == RAY_SYM) return false;
+    ray_t* bodies = LAMBDA_BODY(fn);
+    if (!bodies || bodies->type != RAY_LIST) return false;
+    uint64_t mask = in_atom_gate_mask();
+    for (int64_t i = 0; i < bodies->len; i++)
+        if (in_lambda_body_in(((ray_t**)ray_data(bodies))[i], tbl, mask)) return true;
+    return false;
+}
+
+/* The parameters of the named helper `fn`, its list not a symbol vector:
+ * no parameters is the empty symbol vector, unless its body calls in or
+ * not-in, when it is NULL and the call stays as written; any other list
+ * is itself. */
+__attribute__((noinline, cold))
+static ray_t* query_named_params(ray_t* fn, ray_t* tbl) {
+    ray_t* p = query_lambda_params(LAMBDA_PARAMS(fn));
+    return p == &query_no_params && query_zero_param_named_in(fn, tbl) ? NULL : p;
+}
+
 static ray_op_t* compile_expr_dag_node(ray_graph_t* g, ray_t* expr) {
     if (!expr) return NULL;
 
@@ -3253,7 +3294,10 @@ static ray_op_t* compile_expr_dag_node(ray_graph_t* g, ray_t* expr) {
 
             ray_t* formals = hel[1];
             ray_t* body    = hel[2];
-            if (!ray_is_vec(formals) || formals->type != RAY_SYM) return NULL;
+            if (!ray_is_vec(formals) || formals->type != RAY_SYM) {
+                formals = query_lambda_params(formals);
+                if (formals != &query_no_params) return NULL;
+            }
             int64_t nf = formals->len;
             if (n - 1 != nf) return NULL;              /* arity mismatch */
             if (nf > 16) return NULL;                  /* too many formals */
@@ -3308,6 +3352,7 @@ static ray_op_t* compile_expr_dag_node(ray_graph_t* g, ray_t* expr) {
             if (gv && gv->type == RAY_LAMBDA && !LAMBDA_CLOSURE(gv) && !LAMBDA_TRUSTED(gv)) {
                 ray_t* formals  = LAMBDA_PARAMS(gv);
                 ray_t* body_lst = LAMBDA_BODY(gv);
+                if (formals && formals->type != RAY_SYM) formals = query_named_params(gv, g->table);
                 if (formals && body_lst && body_lst->type == RAY_LIST &&
                     ray_len(body_lst) == 1 &&
                     ray_is_vec(formals) && formals->type == RAY_SYM) {
@@ -5452,6 +5497,7 @@ ray_t* query_walk_impl(ray_t* expr, ray_t* tbl,
             if (bodies && bodies->type == RAY_LIST && bodies->len >= 1 &&
                 (bodies->len == 1 || (lead_walk && !LAMBDA_TRUSTED(fn) && !LAMBDA_CAPQ(fn)))) {
                 params = LAMBDA_PARAMS(fn);
+                if (params && params->type != RAY_SYM) params = query_named_params(fn, tbl);
                 body = ((ray_t**)ray_data(bodies))[bodies->len - 1];
                 if (lead_walk) {
                     leads = (ray_t**)ray_data(bodies);
@@ -5464,6 +5510,7 @@ ray_t* query_walk_impl(ray_t* expr, ray_t* tbl,
         ray_t** head = ray_data(es[0]);
         if (head[0]->type == -RAY_SYM && head[0]->i64 == fn_id) {
             params = head[1]; body = head[es[0]->len - 1];   /* not-a-table: a lambda literal's parts */
+            if (params && params->type != RAY_SYM) params = query_lambda_params(params);
             if (lead_walk) {
                 leads = head + 2;
                 nleads = es[0]->len - 3;

@@ -387,8 +387,11 @@ CNT9 -- 6
 ;; even with nothing to capture: `'p` is the column, so the join is row-wise.
 (set T9 (table [v p] (list ["1" "2" "3"] ['x 'y 'z])))
 (at (select {r: ((fn [a] (concat 'p a)) v) from: T9}) 'r) -- (list 'x 'y 'z "1" "2" "3")
-;; a lambda with nothing to capture at all is still query text
-(at (select {r: ((fn [] (concat 'p "!"))) from: T9}) 'r) -- (list (list 'x "!") (list 'y "!") (list 'z "!"))
+;; a lambda with nothing to capture at all is still query text: 'p is the
+;; column, and the call answers as (concat 'p "!") written in place, the type
+;; error, as the one-parameter lambda does (#2126; was a list per row)
+(select {r: ((fn [] (concat 'p "!"))) from: T9}) !- type
+(select {r: ((fn [a] (concat 'p "!")) 0) from: T9}) !- type
 ;; return ends a lambda written in query text, which stays interpreted
 (at (select {r: ((fn [a] (return (concat a "!")) a) v) from: T9}) 'r) -- ["1!" "2!" "3!"]
 

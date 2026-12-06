@@ -73,7 +73,11 @@ gg !- name
 (select {from: t where: (and (== k (at w 0)) (map ilike s (list "*" "*" "*")))}) !- name
 (select {r: (count (list ilike)) from: t}) !- name
 (set hv (fn [] ilike))
-(select {r: (hv) from: t}) !- name
+;; written in place, as its twin with one parameter is (#2126): the bare
+;; name is a column the table does not have, not the function
+(select {r: (hv) from: t}) !- schema
+(set hv1 (fn [w] ilike))
+(select {r: (hv1 0) from: t}) !- schema
 (at (select {r: (resolve 'ilike) from: t}) 'r) -- [null null null]
 (select {r: (eval (parse "ilike")) from: t}) !- name
 (at (select {r: (do (set cl (fn [] ilike)) 1) from: t}) 'r) -- [1 1 1]

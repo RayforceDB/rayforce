@@ -50,14 +50,15 @@
 (msg (quote (select {r: (str-find (at ['x] 0) c) from: t}))) -- "str-find: pattern must be string or symbol atom"
 (msg (quote (select {r: (str-find "x" s) m: (enlist n) from: t}))) -- "str-find: pattern must be string or symbol atom"
 (msg (quote (select {r: (str-find (at ["x"] 0) s) from: t where: (> n 9)}))) -- "str-find: pattern must be string or symbol atom"
-;; an atom a lambda gives is evaluated until the error, once; over no row,
-;; not at all, and the query answers no row as before
+;; an atom a lambda gives is evaluated until the error, once
 (set cnt 0)
 (set fe (fn [] (set cnt (+ cnt 1)) "x"))
 (select {r: (str-find (fe) c) from: t}) !- type
 cnt -- 1
-(value (select {r: (str-find (fe) c) from: t where: (> n 9)})) -- (list ())
-cnt -- 1
+;; over no kept row the helper's value is evaluated and refused, as
+;; written in place and as its one-parameter twin (#2126; was no row, not run)
+(select {r: (str-find (fe) c) from: t where: (> n 9)}) !- type
+cnt -- 2
 ;; unchanged: the column first, two columns, a cell as the text
 (value (select {r: (str-find c (at ["x"] 0)) from: t})) -- (list [1 0Nl 0])
 (at (select {r: (str-find c 'x) m: (enlist n) from: t}) 'r) -- [1 0Nl 0]

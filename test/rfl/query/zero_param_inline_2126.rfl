@@ -1,0 +1,105 @@
+;; A zero-parameter lambda written in place in a query runs once over the
+;; columns, as the same body written in place does and as one-parameter
+;; lambdas already did (#2126).  `[]` reads as an empty vector, which the
+;; query inliners took for a malformed parameter list and so ran the lambda
+;; per row.
+(set T (table [i y] (list [3 1 4 1] ['p 'q 'p 'q])))
+;; an update's one-value condition: takes the arm once, as in place
+(at (update {r: (if ((fn [] (== (first y) 'q))) (til 4) i) from: T}) 'r) -- [3 1 4 1]
+(at (update {r: (if ((fn [] (== (first y) 'p))) (til 4) i) from: T}) 'r) -- [0 1 2 3]
+(at (update {r: (if (== (first y) 'q) (til 4) i) from: T}) 'r) -- [3 1 4 1]
+(at (update {r: (if ((fn [z] (== (first y) 'q)) 0) (til 4) i) from: T}) 'r) -- [3 1 4 1]
+;; a named helper as the condition answers as its body in place
+(set g (fn [] (== (first y) 'q)))
+(set g1 (fn [z] (== (first y) 'q)))
+(at (update {r: (if (g) (til 4) i) from: T}) 'r) -- [3 1 4 1]
+(at (update {r: (if (g1 0) (til 4) i) from: T}) 'r) -- [3 1 4 1]
+;; select: one value over the column, as the body in place
+(at (select {r: ((fn [] (count i))) from: T}) 'r) -- [4]
+(at (select {r: ((fn [] (count i))) from: T}) 'r) -- (at (select {r: (count i) from: T}) 'r)
+(at (select {r: ((fn [] (first y))) from: T}) 'r) -- (at (select {r: (first y) from: T}) 'r)
+(at (select {r: ((fn [] (sum i))) from: T}) 'r) -- [9]
+(at (select {r: ((fn [] (+ i 1))) from: T}) 'r) -- [4 2 5 2]
+(at (select {r: ((fn [] (count i))) where: (> i 1) from: T}) 'r) -- [2]
+(at (select {a: i r: ((fn [] (count i))) from: T}) 'r) -- [4 4 4 4]
+(at (select {a: i r: ((fn [] (count i))) from: T}) 'r) -- (at (select {a: i r: (count i) from: T}) 'r)
+;; a named helper with a statement before its value: the statement runs once
+;; for the query, as written in place and as the one-parameter twin
+(set t (table [k n c] (list ['a 'b 'a] [1 2 3] (list "ax" "b" "xa"))))
+(set cnt 0)
+(set fe (fn [] (set cnt (+ cnt 1)) 1))
+(set fe1 (fn [z] (set cnt (+ cnt 1)) 1))
+(value (select {r: (in (fe) n) from: t by: k})) -- (list [a b] [true false])
+cnt -- 1
+(value (select {r: (in (fe1 0) n) from: t by: k})) -- (list [a b] [true false])
+cnt -- 2
+(at (update {r: (in (fe) n) from: t by: k}) 'r) -- [true false true]
+cnt -- 3
+;; over no kept row its value is evaluated and refused, as written in place
+(set fs (fn [] (set cnt (+ cnt 1)) "x"))
+(select {r: (str-find (fs) c) from: t where: (> n 9)}) !- type
+cnt -- 4
+(select {r: (str-find (do (set cnt (+ cnt 1)) "x") c) from: t where: (> n 9)}) !- type
+cnt -- 5
+;; a quoted column name in an in-place lambda's body is the column
+(set T9 (table [v p] (list ["1" "2" "3"] ['x 'y 'z])))
+(select {r: ((fn [] (concat 'p "!"))) from: T9}) !- type
+;; a helper with a let answers as its one-parameter twin and as its body
+;; written in place: a vector shorter than the table, under by:
+(set tg (table [g v] (list ['a 'a 'a 'b 'b] [30 10 20 5 7])))
+(set N1 [1 2 3])
+(set hl (fn [] (let q N1) q))
+(set hl1 (fn [z] (let q N1) q))
+(select {from: tg by: g r: (count (hl))}) !- length
+(select {from: tg by: g r: (count (hl1 0))}) !- length
+(select {from: tg by: g r: (count (do (let q N1) q))}) !- length
+;; only an empty vector is no parameters: an atom as the parameter list is
+;; not one, and the call is left as it stands
+(at (select {r: ((fn 0 (count i))) from: T}) 'r) -- [1 1 1 1]
+(set f0 (fn 0 (count i)))
+(at (select {r: (f0) from: T}) 'r) -- [1 1 1 1]
+;; a named helper with no parameters and one statement in a select: written
+;; in place as its one-parameter twin is, and answers as the twin and the
+;; body written in place
+(set Tk (table [i y k] (list [3 1 4 1] ['p 'q 'p 'q] [1 2 1 2])))
+(set s0 (fn [] (sum i)))
+(set s1 (fn [w] (sum i)))
+(at (select {r: (s0) from: Tk}) 'r) -- [9]
+(at (select {r: (s1 0) from: Tk}) 'r) -- [9]
+(at (select {r: (s0) from: Tk where: (> i 1)}) 'r) -- [7]
+(at (select {r: (s0) from: Tk where: (> i 1)}) 'r) -- (at (select {r: (sum i) from: Tk where: (> i 1)}) 'r)
+(set fy0 (fn [] (first y)))
+(at (select {r: (fy0) from: Tk}) 'r) -- (at (select {r: (first y) from: Tk}) 'r)
+(set c0 (fn [] (count i)))
+(at (select {a: i r: (c0) from: Tk}) 'r) -- [4 4 4 4]
+(set d0 (fn [] (if (> (sum i) 5) i 0)))
+(at (select {r: (d0) from: Tk}) 'r) -- [3 1 4 1]
+;; a named helper with no parameters whose body calls in is left as
+;; written, as before: in written in place is one value over the kept rows
+;; (#2008), its twin with one parameter is not, and named helpers reaching
+;; in are left to #2142.  Under by:, inside an aggregate, it answers as
+;; before, not the type error of one value indexed per group.
+(set g0 (fn [] (in 'q y)))
+(at (select {r: (g0) from: Tk}) 'r) -- [false true false true]
+(at (select {r: (g0) from: Tk where: (> i 1)}) 'r) -- [false false]
+(at (select {r: (g0) from: Tk where: (> i 9)}) 'r) -- (list)
+(at (select {r: (count (g0)) from: Tk by: k}) 'r) -- [2 2]
+(at (select {r: (sum (g0)) from: Tk by: k}) 'r) -- [0 2]
+;; a named helper with no parameters whose body is a running call, such as
+;; prior, still runs row by row and keeps dev's error, where its twin with
+;; one parameter and its body give the column's answer: left to #2142
+(set zp (fn [] (prior - i)))
+(set op (fn [w] (prior - i)))
+(select {r: (zp) from: Tk}) !- type
+(at (select {r: (op 0) from: Tk}) 'r) -- [0 -2 3 -3]
+(at (select {r: (prior - i) from: Tk}) 'r) -- [0 -2 3 -3]
+;; a statement before the value that reads a column runs once, as the do
+;; written in place
+(set cnt 0)
+(set ze (fn [] (set cnt (+ cnt (sum i))) (sum i)))
+(at (select {r: (ze) from: Tk}) 'r) -- [9]
+cnt -- 9
+(at (select {r: ((fn [] (set cnt (+ cnt (sum i))) (sum i))) from: Tk}) 'r) -- [9]
+cnt -- 18
+(at (select {r: (do (set cnt (+ cnt (sum i))) (sum i)) from: Tk}) 'r) -- [9]
+cnt -- 27
