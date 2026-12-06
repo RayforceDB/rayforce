@@ -2633,6 +2633,12 @@ RAY_INLINE void ray_free_block(ray_t* v) {
         return;
     }
 
+    /* A thread with no heap (it handed its heap on with ray_heap_abandon,
+     * or destroyed it) leaves the block: live, its pool kept by whichever
+     * heap holds it, never reused.  Handing it to its owner's foreign list
+     * would free it, but every placement of that branch measured so far
+     * costs the hot free path an instruction per block, so the leak stays
+     * until a level one is found (#2132). */
     if (!h) return;
 
     uint8_t order = v->order;
@@ -3299,6 +3305,12 @@ void ray_heap_sys_unmap(void* p, size_t size, bool spilled, bool locked) {
     ray_vm_free(p, size);
 }
 
+/* Defined with the pool reclaim below. */
+static void heap_adopt_record(ray_heap_t* h);
+static void heap_adopt_forget(ray_heap_t* h);
+static void heap_adopt_carry(ray_heap_t* dst, ray_heap_t* src);
+static bool heap_destroy_hand_on(ray_heap_t* h);
+
 void ray_heap_init(void) {
     if (ray_tl_heap) return;
 
@@ -3321,6 +3333,7 @@ void ray_heap_init(void) {
          * that memory on its freelists rather than queued (and with nothing
          * of the old owner's pending, for code that reads the list). */
         heap_drain_foreign(reuse);
+        heap_adopt_record(reuse);
         return;
     }
 
@@ -3422,6 +3435,7 @@ void ray_heap_abandon(void) {
      * adopter has to notice. */
     heap_drain_foreign(h);
     heap_abandon_pools(h);
+    heap_adopt_forget(h);   /* the next adopter records its own */
 
     ray_registry_lock();
     h->idle_next = g_heap_idle;
@@ -3456,6 +3470,11 @@ void ray_heap_destroy(void) {
      * out a domain backed by this heap's freed memory.  They now live in a
      * per-domain malloc arena (RAY_ATTR_ARENA, thread-independent), so the
      * cache safely outlives any heap teardown — no drop needed. */
+
+    /* A live block an ended thread left in this heap outlives this
+     * thread's own (#2114). */
+    if (heap_destroy_hand_on(h)) return;
+    heap_adopt_forget(h);
 
     uint16_t saved_id = h->id;
 
@@ -3826,6 +3845,359 @@ static void heap_abandon_pools(ray_heap_t* h) {
     heap_flush_slabs(h);
     (void)heap_reclaim_empty_pools(h, RAY_RECLAIM_ANON | RAY_RECLAIM_SPILL | RAY_RECLAIM_LAST);
     (void)heap_release_free_pages(h);
+}
+
+/* Unmap pools p of h with doomed[p] set — any pool, empty or not, parked or
+ * not — after taking their free blocks off h's freelists, which link through
+ * the pools kept as well.  doomed[] has h->pool_count entries. */
+static void heap_unmap_doomed_pools(ray_heap_t* h, const uint8_t* doomed) {
+    for (int ord = RAY_ORDER_MIN; ord < RAY_HEAP_FL_SIZE; ord++) {
+        if (!(h->avail & (1ULL << ord))) continue;
+        ray_fl_head_t* fh = &h->freelist[ord];
+        for (ray_t* blk = fh->fl_next; blk != (ray_t*)fh; ) {
+            ray_t* next = blk->fl_next;
+            uintptr_t a = (uintptr_t)blk;
+            for (uint32_t p = 0; p < h->pool_count; p++) {
+                uintptr_t pb = (uintptr_t)h->pools[p].base;
+                if (a >= pb && a < pb + BSIZEOF(h->pools[p].pool_order)) {
+                    if (doomed[p]) fl_remove(blk);
+                    break;
+                }
+            }
+            blk = next;
+        }
+        if (fl_empty(fh)) h->avail &= ~(1ULL << ord);
+    }
+    /* Highest index first: unmapping pool p moves the last entry into p, and
+     * every entry above p has been dealt with by then. */
+    for (uint32_t p = h->pool_count; p-- > 0; )
+        if (doomed[p]) (void)heap_pool_unmap(h, p);
+}
+
+/* --------------------------------------------------------------------------
+ * An adopted heap's ended-thread blocks (#2114)
+ *
+ * A thread with no heap adopts an idle one (ray_heap_init), with the pools
+ * that still hold a block its ended thread left live: a value handed to
+ * another thread or kept in a global.  Had the thread made a heap of its
+ * own, that block would have stayed valid for as long as it is used; the
+ * adopter's ray_heap_destroy must not unmap it either.  The adopter
+ * allocates into the same pools, though, and at its destroy leaves live
+ * blocks of its own there that nothing will free (a runtime's builtins,
+ * which a destroy reclaims by unmapping), and a pool cannot tell the two
+ * apart, nor can a block header, which has no bit to spare.
+ *
+ * So the adoption records the ended thread's live blocks by address, once,
+ * off the allocation and free paths; an adoption that finds none records
+ * nothing, and its destroy is the full teardown.  The destroy keeps the
+ * pools where a recorded block is still live, frees every other live block
+ * in them (the adopter's own: they die with the heap, as an unmapped pool's
+ * do), unmaps every other pool as a full teardown does, and hands the heap
+ * on idle again, as ray_heap_abandon does.
+ *
+ * The bound: a recorded block that the adopter frees and then allocates
+ * again at the same address reads as the ended thread's.  The destroy
+ * keeps it, and with it its pool, and as no one frees it the pool stays
+ * mapped for the life of the process: at most the pools the ended thread
+ * left a live block in, and never memory in use unmapped.  Every later
+ * adoption records the block again, so repeated adoptions and destroys
+ * keep those same pools and do not grow.
+ * -------------------------------------------------------------------------- */
+
+/* Walk the blocks of pool p of h, the header excepted, calling fn on each
+ * live one; false when a header does not read as a block (the walk stops
+ * there). */
+typedef void (*heap_live_fn)(ray_heap_t* h, uint32_t p, ray_t* blk, void* ctx);
+static bool heap_pool_walk_blocks(ray_heap_t* h, uint32_t p, heap_live_fn fn, void* ctx,
+                                  bool all) {
+    uintptr_t pb = (uintptr_t)h->pools[p].base;
+    uintptr_t pe = pb + BSIZEOF(h->pools[p].pool_order);
+    uintptr_t a  = pb + BSIZEOF(RAY_ORDER_MIN);   /* past the pool header */
+    while (a < pe) {
+        ray_t* blk = (ray_t*)a;
+        uint8_t o = blk->order;
+        if (o < RAY_ORDER_MIN || o >= h->pools[p].pool_order || (a - pb) % BSIZEOF(o) != 0 ||
+            a + BSIZEOF(o) > pe)
+            return false;
+        uintptr_t next = a + BSIZEOF(o);   /* before fn, which may free blk */
+        if (all || ray_atomic_load(&blk->rc) != 0) fn(h, p, blk, ctx);
+        a = next;
+    }
+    return true;
+}
+static bool heap_pool_walk_live(ray_heap_t* h, uint32_t p, heap_live_fn fn, void* ctx) {
+    return heap_pool_walk_blocks(h, p, fn, ctx, false);
+}
+
+typedef struct { uintptr_t* out; uint64_t n; } heap_adopt_ctx_t;
+static void heap_adopt_count(ray_heap_t* h, uint32_t p, ray_t* blk, void* ctx) {
+    (void)h; (void)p;
+    heap_adopt_ctx_t* c = (heap_adopt_ctx_t*)ctx;
+    if (c->out) c->out[c->n] = (uintptr_t)blk;
+    c->n++;
+}
+static int heap_addr_cmp(const void* x, const void* y) {
+    uintptr_t a = *(const uintptr_t*)x, b = *(const uintptr_t*)y;
+    return (a > b) - (a < b);
+}
+
+static void heap_adopt_forget(ray_heap_t* h) {
+    if (h->adopt_live) ray_sys_free(h->adopt_live);
+    h->adopt_live = NULL;
+    h->adopt_n = 0;
+    for (uint32_t p = 0; p < h->pool_count; p++) h->pools[p].adopted = 0;
+}
+
+/* Record the live blocks of the heap h this thread just adopted, its foreign
+ * list drained.  Its slab caches were flushed when its thread left it
+ * (heap_abandon_pools), so a block with a reference count is live.  A pool
+ * whose headers do not read as blocks is marked adopted with nothing
+ * recorded in it, and its destroy keeps it whole. */
+static void heap_adopt_record(ray_heap_t* h) {
+    heap_adopt_forget(h);
+    heap_adopt_ctx_t c = { NULL, 0 };
+    for (uint32_t p = 0; p < h->pool_count; p++) {
+        if (h->pools[p].parked) continue;
+        uint64_t before = c.n;
+        if (!heap_pool_walk_live(h, p, heap_adopt_count, &c) || c.n > before)
+            h->pools[p].adopted = 1;
+    }
+    if (c.n == 0) return;
+    c.out = (uintptr_t*)ray_sys_alloc(c.n * sizeof(uintptr_t));
+    /* No memory for the record: every pool with a live block is kept whole
+     * at the destroy, the adopter's blocks in it too — never unmapped. */
+    if (!c.out) return;
+    c.n = 0;
+    for (uint32_t p = 0; p < h->pool_count; p++)
+        if (h->pools[p].adopted) (void)heap_pool_walk_live(h, p, heap_adopt_count, &c);
+    qsort(c.out, c.n, sizeof(uintptr_t), heap_addr_cmp);
+    h->adopt_live = c.out;
+    h->adopt_n = c.n;
+}
+
+static bool heap_adopt_marked(const ray_heap_t* h) {
+    for (uint32_t p = 0; p < h->pool_count; p++)
+        if (h->pools[p].adopted) return true;
+    return false;
+}
+
+/* Join src's record of adopted blocks to dst's, for ray_heap_merge, which
+ * moves src's pool entries, adoption marks and all, into dst.  A heap with
+ * adopted pools and no record (no memory for one) keeps every adopted pool
+ * whole at its destroy; so does dst once either side is such a heap, or
+ * when there is no memory for the joined record: none is unmapped. */
+static void heap_adopt_carry(ray_heap_t* dst, ray_heap_t* src) {
+    bool dst_whole = !dst->adopt_live && heap_adopt_marked(dst);
+    bool src_whole = !src->adopt_live && heap_adopt_marked(src);
+    uintptr_t* out = NULL;
+    uint64_t n = 0;
+    if (src->adopt_live && dst->adopt_live) {
+        n = dst->adopt_n + src->adopt_n;
+        out = (uintptr_t*)ray_sys_alloc(n * sizeof(uintptr_t));
+        if (out) {
+            uint64_t i = 0, j = 0, k = 0;
+            while (i < dst->adopt_n || j < src->adopt_n)
+                out[k++] = (j >= src->adopt_n ||
+                            (i < dst->adopt_n && dst->adopt_live[i] < src->adopt_live[j]))
+                           ? dst->adopt_live[i++] : src->adopt_live[j++];
+        }
+    } else if (src->adopt_live && !dst_whole) {
+        out = src->adopt_live;   /* dst has none: src's is the record */
+        n = src->adopt_n;
+        src->adopt_live = NULL;
+    } else if (!src->adopt_live && !src_whole) {
+        return;                  /* nothing of src's to join */
+    }
+    if (src->adopt_live) ray_sys_free(src->adopt_live);
+    src->adopt_live = NULL;
+    src->adopt_n = 0;
+    if (out != dst->adopt_live && dst->adopt_live) ray_sys_free(dst->adopt_live);
+    dst->adopt_live = out;
+    dst->adopt_n = out ? n : 0;
+}
+
+static bool heap_adopt_recorded(const ray_heap_t* h, uintptr_t a) {
+    uint64_t lo = 0, hi = h->adopt_n;
+    while (lo < hi) {
+        uint64_t mid = lo + (hi - lo) / 2;
+        if (h->adopt_live[mid] < a) lo = mid + 1;
+        else hi = mid;
+    }
+    return lo < h->adopt_n && h->adopt_live[lo] == a;
+}
+
+/* The free blocks of h's adopted pools, as address ranges sorted by start,
+ * read off the freelists — the only proof a block is free.  A reference
+ * count of 0 is not: a block another thread is releasing reads 0 between
+ * ray_release_last taking its count to 0 and ray_free_node storing 1 while
+ * it drops the block's children, and that thread still writes the block.
+ * NULL with *n 0 when there are none; NULL with *n UINT64_MAX when there is
+ * no memory for them. */
+typedef struct { uintptr_t a, e; } heap_range_t;
+static int heap_range_cmp(const void* x, const void* y) {
+    uintptr_t a = ((const heap_range_t*)x)->a, b = ((const heap_range_t*)y)->a;
+    return (a > b) - (a < b);
+}
+static heap_range_t* heap_adopted_free_ranges(ray_heap_t* h, uint64_t* n) {
+    /* The adopted pools by base, so a free block finds its pool by binary
+     * search. */
+    uintptr_t pb[RAY_MAX_POOLS], pe[RAY_MAX_POOLS];
+    uint32_t np = 0;
+    for (uint32_t p = 0; p < h->pool_count; p++) {
+        if (!h->pools[p].adopted || h->pools[p].parked) continue;
+        uintptr_t b = (uintptr_t)h->pools[p].base;
+        uint32_t j = np++;
+        for (; j > 0 && pb[j - 1] > b; j--) { pb[j] = pb[j - 1]; pe[j] = pe[j - 1]; }
+        pb[j] = b;
+        pe[j] = b + BSIZEOF(h->pools[p].pool_order);
+    }
+    heap_range_t* out = NULL;
+    uint64_t cnt = 0;
+    for (int pass = 0; pass < 2; pass++) {
+        cnt = 0;
+        for (int ord = RAY_ORDER_MIN; ord < RAY_HEAP_FL_SIZE; ord++) {
+            if (!(h->avail & (1ULL << ord))) continue;
+            ray_fl_head_t* fh = &h->freelist[ord];
+            for (ray_t* blk = fh->fl_next; blk != (ray_t*)fh; blk = blk->fl_next) {
+                uintptr_t a = (uintptr_t)blk;
+                uint32_t lo = 0, hi = np;   /* first pool based above a */
+                while (lo < hi) {
+                    uint32_t mid = (lo + hi) / 2;
+                    if (pb[mid] <= a) lo = mid + 1;
+                    else hi = mid;
+                }
+                if (lo == 0 || a >= pe[lo - 1]) continue;
+                if (out) out[cnt] = (heap_range_t){ a, a + BSIZEOF(ord) };
+                cnt++;
+            }
+        }
+        if (pass == 0) {
+            if (cnt == 0) break;
+            out = (heap_range_t*)ray_sys_alloc(cnt * sizeof(heap_range_t));
+            if (!out) { *n = UINT64_MAX; return NULL; }
+        }
+    }
+    if (out) qsort(out, cnt, sizeof(heap_range_t), heap_range_cmp);
+    *n = cnt;
+    return out;
+}
+
+/* Is a inside one of the n free ranges fr? */
+static bool heap_in_free_range(const heap_range_t* fr, uint64_t n, uintptr_t a) {
+    uint64_t lo = 0, hi = n;   /* first range starting above a */
+    while (lo < hi) {
+        uint64_t mid = lo + (hi - lo) / 2;
+        if (fr[mid].a <= a) lo = mid + 1;
+        else hi = mid;
+    }
+    return lo > 0 && a < fr[lo - 1].e;
+}
+
+/* Does pool [pb, pe) hold a recorded block that is not free — still live,
+ * or on its way to being freed by another thread? */
+static bool heap_pool_holds_recorded(const ray_heap_t* h, uintptr_t pb, uintptr_t pe,
+                                     const heap_range_t* fr, uint64_t nfr) {
+    uint64_t lo = 0, hi = h->adopt_n;   /* first record at or above pb */
+    while (lo < hi) {
+        uint64_t mid = lo + (hi - lo) / 2;
+        if (h->adopt_live[mid] < pb) lo = mid + 1;
+        else hi = mid;
+    }
+    for (uint64_t i = lo; i < h->adopt_n && h->adopt_live[i] < pe; i++)
+        if (!heap_in_free_range(fr, nfr, h->adopt_live[i])) return true;
+    return false;
+}
+
+static void heap_walk_noop(ray_heap_t* h, uint32_t p, ray_t* blk, void* ctx) {
+    (void)h; (void)p; (void)blk; (void)ctx;
+}
+
+/* Free a live block of a kept pool that is not recorded — the adopter's —
+ * as the teardown would have by unmapping it: its block only, none of what
+ * it references (gone with the unmapped pools, or the ended thread's). */
+static void heap_free_unrecorded(ray_heap_t* h, uint32_t p, ray_t* blk, void* ctx) {
+    (void)ctx;
+    if (heap_adopt_recorded(h, (uintptr_t)blk)) return;
+    mem_trace_note_free(BSIZEOF(blk->order));
+    RAY_STAT(h->stats.free_count++);
+    heap_coalesce(h, blk, (uintptr_t)h->pools[p].base, h->pools[p].pool_order);
+}
+
+/* What the kept pools still hold, after heap_free_unrecorded: the bytes of
+ * the blocks no freelist holds.  A block another thread is
+ * releasing reads a count of 0 before it is on a list, and its free takes
+ * its size off these books when it lands: counting it by its count would
+ * take it off twice. */
+typedef struct { size_t live; const heap_range_t* fr; uint64_t nfr; } heap_sum_ctx_t;
+static void heap_sum_live(ray_heap_t* h, uint32_t p, ray_t* blk, void* ctx) {
+    (void)h; (void)p;
+    heap_sum_ctx_t* c = (heap_sum_ctx_t*)ctx;
+    if (c->nfr == UINT64_MAX ? ray_atomic_load(&blk->rc) != 0
+                             : !heap_in_free_range(c->fr, c->nfr, (uintptr_t)blk))
+        c->live += BSIZEOF(blk->order);
+}
+
+/* ray_heap_destroy of a heap its thread adopted with live blocks of an
+ * ended thread's: see above.  Returns false, having changed nothing the
+ * full teardown depends on, when every one of them is free. */
+static bool heap_destroy_hand_on(ray_heap_t* h) {
+    bool adopted = false;
+    for (uint32_t p = 0; p < h->pool_count && !adopted; p++)
+        adopted = h->pools[p].adopted && !h->pools[p].parked;
+    if (!adopted) return false;
+
+    /* Every free block on the freelists, so a block with a reference count
+     * is live. */
+    heap_drain_foreign(h);
+    heap_flush_slabs(h);
+    /* keep[p]: 0 unmapped, 1 kept for a recorded block that is not free, 2
+     * kept whole — its headers do not read as blocks, or there is no record
+     * or no memory to tell its free blocks.  A recorded block is gone only
+     * when a freelist holds it (heap_adopted_free_ranges): one another
+     * thread is releasing right now, its count 0 or 1 and on no list of
+     * h's yet, keeps its pool, and its free then lands on h's foreign list,
+     * h staying registered as it goes idle. */
+    uint64_t nfr = 0;
+    heap_range_t* fr = h->adopt_live ? heap_adopted_free_ranges(h, &nfr) : NULL;
+    bool whole = !h->adopt_live || nfr == UINT64_MAX;
+    uint8_t keep[RAY_MAX_POOLS];
+    bool any = false;
+    for (uint32_t p = 0; p < h->pool_count; p++) {
+        keep[p] = 0;
+        if (!h->pools[p].adopted || h->pools[p].parked) continue;
+        uintptr_t pb = (uintptr_t)h->pools[p].base;
+        if (whole || !heap_pool_walk_live(h, p, heap_walk_noop, NULL)) keep[p] = 2;
+        else if (heap_pool_holds_recorded(h, pb, pb + BSIZEOF(h->pools[p].pool_order), fr, nfr))
+            keep[p] = 1;
+        any |= keep[p] != 0;
+    }
+    if (fr) ray_sys_free(fr);
+    if (!any) return false;
+
+    /* The adopter's blocks in the kept pools die with it, but for a pool
+     * kept whole. */
+    for (uint32_t p = 0; p < h->pool_count; p++)
+        if (keep[p] == 1) (void)heap_pool_walk_live(h, p, heap_free_unrecorded, NULL);
+    for (uint32_t p = 0; p < h->pool_count; p++) keep[p] = !keep[p];
+    heap_unmap_doomed_pools(h, keep);
+
+    /* The heap holds what the kept pools do, now. */
+    heap_sum_ctx_t sum = { 0, NULL, 0 };
+    sum.fr = heap_adopted_free_ranges(h, &sum.nfr);
+    for (uint32_t p = 0; p < h->pool_count; p++)
+        (void)heap_pool_walk_blocks(h, p, heap_sum_live, &sum, true);
+    if (sum.fr) ray_sys_free((void*)sum.fr);
+    h->stats.bytes_allocated = sum.live;
+    if (h->last_pool_idx >= h->pool_count) h->last_pool_idx = 0;
+
+    heap_adopt_forget(h);
+    heap_abandon_pools(h);
+    ray_registry_lock();
+    h->idle_next = g_heap_idle;
+    g_heap_idle = h;
+    ray_registry_unlock();
+    ray_tl_heap = NULL;
+    return true;
 }
 
 /* The heaps a maintenance point may work on from this thread: its own, and
@@ -4624,6 +4996,11 @@ void ray_heap_merge(ray_heap_t* src) {
     }
 
     src->avail = 0;
+
+    /* src's pools come with their adoption marks, and its record joins
+     * dst's: dst's destroy keeps an ended thread's block src adopted, as
+     * src's would have (#2114). */
+    heap_adopt_carry(dst, src);
 
     /* Update pool headers: set heap_id to dst, transfer pool entries.
      * Do NOT rewrite heap_id for pools that can't be tracked — that would
