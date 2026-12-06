@@ -1,0 +1,231 @@
+;; A helper with statements before its value is written in place in a
+;; select or an update as (do <statements> <value>), so its statements run
+;; once for the query (#2074).  These calls are written too (#2092): a
+;; helper whose statements bind a let, a call handed (prior f v), a call in
+;; the by: key, and more than one call when each one's statements only set
+;; data.  Calls left as written keep dev's answer and dev's effect count.
+(set t (table [v s g] (list [1 2 3 4] ['a 'b 'c 'd] ['p 'q 'p 'q])))
+(set cnt 0)
+
+;; a let among the statements
+(set hl (fn [x] (set cnt (+ cnt 1)) (let y 2) (+ x y)))
+(do (set cnt 0) (list (at (select {r: (hl v) from: t}) 'r) cnt)) -- (list [3 4 5 6] 1)
+(do (set cnt 0) (list (at (select {a: v r: (hl v) from: t}) 'r) cnt)) -- (list [3 4 5 6] 1)
+(do (set cnt 0) (list (at (select {r: (hl v) from: t where: (> v 2)}) 'r) cnt)) -- (list [5 6] 1)
+(do (set cnt 0) (list (at (select {r: (sum (hl v)) by: g from: t}) 'r) cnt)) -- (list [8 10] 1)
+(do (set cnt 0) (list (at (update {r: (hl v) from: t}) 'r) cnt)) -- (list [3 4 5 6] 1)
+(do (set cnt 0) (list (at (update {r: (hl v) from: t by: s}) 'r) cnt)) -- (list [3 4 5 6] 1)
+(set hl2 (fn [x] (let y 2) (let z (+ y 1)) (set cnt (+ cnt z)) (+ x z)))
+(do (set cnt 0) (list (at (select {r: (hl2 v) from: t}) 'r) cnt)) -- (list [4 5 6 7] 3)
+;; written in place, the value is the body's: (concat v 2), not a list per row
+(set hlc (fn [x] (let y 2) (concat x y)))
+(at (select {r: (hlc v) from: t}) 'r) -- [1 2 3 4 2]
+(at (select {r: (do (let y 2) (concat v y)) from: t}) 'r) -- [1 2 3 4 2]
+;; the let binds only inside the call: a caller's local or a global of
+;; that name keeps its value
+(set hlw (fn [x] (set cnt (+ cnt 1)) (let w 3) (+ x w)))
+((fn [w] (at (select {a: w r: (hlw v) from: t}) 'r)) 9) -- [4 5 6 7]
+((fn [w] (select {a: w r: (hlw v) from: t}) w) 9) -- 9
+(do (set w 9) (select {r: (hlw v) from: t}) w) -- 9
+;; a let of a name the query reads stays the helper's: a column, an
+;; earlier output, a global a one-statement helper reads
+(set hly (fn [x] (let v 100) (+ x v)))
+(at (select {r: (hly v) from: t}) 'r) -- [101 102 103 104]
+;; a let named like a column is left as written: a do written in place
+;; reads the column there
+(set hls (fn [z] (set cnt (+ cnt 1)) (let v 5) (sum v)))
+(do (set cnt 0) (list (at (select {r: (hls 0) from: t}) 'r) cnt)) -- (list [5 5 5 5] 4)
+(set hlo (fn [x] (let y 2) (+ x y)))
+(at (select {y: (+ v 100) r: (hlo v) from: t}) 'r) -- [3 4 5 6]
+(set k 5)
+(set hk5 (fn [y] (+ y k)))
+(set hnk (fn [x] (let k 100) (hk5 x)))
+(at (select {r: (hnk v) from: t}) 'r) -- [6 7 8 9]
+(set hv5 (fn [y] (+ y v)))
+(set hnv (fn [x] (let v 100) (hv5 x)))
+(at (select {r: (hnv 0) from: t}) 'r) -- [1 2 3 4]
+;; an argument naming a global the let's name would hide: left as written
+(set y 10)
+(set hle2 (fn [x] (set cnt (+ cnt 1)) (let y 2) (+ x y)))
+(do (set cnt 0) (list (at (select {r: (hle2 (+ v y)) from: t}) 'r) cnt)) -- (list [13 14 15 16] 4)
+(at (select {r: (hlo (+ v y)) from: t}) 'r) -- [13 14 15 16]
+;; a caller's local the helper's names would read is not captured
+(set hlk (fn [x] (set cnt (+ cnt 1)) (let w 3) (+ (+ x k) w)))
+(do (set cnt 0) (list ((fn [k] (at (select {a: k r: (hlk v) from: t}) 'r)) 1000) cnt)) -- (list [9 10 11 12] 4)
+(do (set cnt 0) (list ((fn [cnt] (list cnt (at (select {a: cnt r: (hlw v) from: t}) 'r))) 50) cnt)) -- (list (list 50 [4 5 6 7]) 4)
+(set hlg (fn [x] (let w k) (+ x w)))
+((fn [k] (at (select {a: k r: (hlg v) from: t}) 'r)) 1000) -- [6 7 8 9]
+;; a let of a parameter's name, or of an expression naming a parameter:
+;; left as written
+(set hlpx (fn [x] (set cnt (+ cnt 1)) (let x 5) (+ x 1)))
+(do (set cnt 0) (list (at (select {r: (hlpx v) from: t}) 'r) cnt)) -- (list [6 6 6 6] 4)
+(set hlx (fn [x] (set cnt (+ cnt 1)) (let y x) (+ y 1)))
+(do (set cnt 0) (list (at (select {r: (hlx v) from: t}) 'r) cnt)) -- (list [2 3 4 5] 4)
+
+;; an argument (prior f v), f a pure builtin
+(set hfx (fn [x] (set cnt (+ cnt 1)) x))
+(do (set cnt 0) (list (at (select {z: (hfx (prior - v)) from: t}) 'z) cnt)) -- (list [0 1 1 1] 1)
+(do (set cnt 0) (list (at (select {z: (hfx (prior - v)) from: t where: (> v 1)}) 'z) cnt)) -- (list [1 1 1] 1)
+(do (set cnt 0) (list (at (update {z: (hfx (prior - v)) from: t}) 'z) cnt)) -- (list [0 1 1 1] 1)
+(set h2 (fn [x] 1 (concat x x)))
+(at (select {z: (h2 (prior - v)) from: t}) 'z) -- [0 1 1 1 0 1 1 1]
+;; a fold, whose one value the call spread, or prior of a lambda: left as
+;; written
+(do (set cnt 0) (list (at (select {z: (hfx (fold + v)) from: t}) 'z) cnt)) -- (list [10 10 10 10] 1)
+(set pl (fn [a b] (- a b)))
+(do (set cnt 0) (list (at (select {z: (hfx (prior pl v)) from: t}) 'z) cnt)) -- (list [0 1 1 1] 4)
+
+;; a call in the by: key
+(set hg (fn [x] (set cnt (+ cnt 1)) x))
+(set hp (fn [x] (set cnt (+ cnt 1)) (+ x 1)))
+(do (set cnt 0) (list (at (select {n: (sum v) from: t by: (hg g)}) 'n) cnt)) -- (list [4 6] 1)
+(do (set cnt 0) (list (count (select {n: (count v) from: t by: {k: (hp v)}})) cnt)) -- (list 4 1)
+(do (set cnt 0) (list (at (select {n: (sum v) from: t by: (hg g) where: (> v 1)}) 'n) cnt)) -- (list [6 3] 1)
+(do (set cnt 0) (list (count (select {n: (count v) from: t by: {k: (hp v) j: (hg g)}})) cnt)) -- (list 4 2)
+;; a by: dict key with an effect that calls no such helper, which could
+;; rebind a helper an output calls, leaves the query as written
+(set hf (fn [x] 1 (concat x 9)))
+(do (set cnt 0) (list (at (select {r: (hf v) from: t by: {k: (do (set hf (fn [x] 1 (+ x 100))) g) z: (hp v)}}) 'r) cnt)) -- (list (list [101] [102] [103] [104]) 4)
+(set hf (fn [x] 1 (concat x 9)))
+(do (set cnt 0) (list (at (select {r: (hf v) from: t by: {z: (hp v) k: (do (set hf (fn [x] 1 (+ x 100))) g)}}) 'r) cnt)) -- (list (list [101] [102] [103] [104]) 4)
+;; in a select, a bare key is named by its text: one whose written text
+;; would name it otherwise, (hp v) as key where it is v, is left as written
+(do (set cnt 0) (list (key (select {n: (count v) from: t by: (hp v)})) cnt)) -- (list ['v 'n] 4)
+(do (set cnt 0) (list (key (select {n: (count v) from: t by: (hg g)})) cnt)) -- (list ['g 'n] 1)
+;; in an update, the by: key written in place groups as the column does
+(do (set cnt 0) (list (at (update {n: (sum v) from: t by: (hg g)}) 'n) cnt)) -- (list [4 6 4 6] 1)
+(at (update {n: (sum v) from: t by: g}) 'n) -- [4 6 4 6]
+;; the by: key sees no output: a global its helper reads is the global
+(set k 5)
+(set hk2 (fn [x] (set cnt (+ cnt 1)) (+ x k)))
+(do (set cnt 0) (list (at (select {k: (sum v) from: t by: {j: (hk2 v)}}) 'k) cnt)) -- (list [1 2 3 4] 1)
+;; a caller's local the key's helper would set is not captured
+(do (set cnt 0) (list ((fn [cnt] (list cnt (count (select {a: (first cnt) n: (count v) from: t by: {k: (hp v)}})))) 50) cnt)) -- (list (list 50 4) 4)
+
+;; several calls, each one's statements setting data
+(do (set cnt 0) (list (at (select {r: (hp v) q: (hp v) from: t}) 'q) cnt)) -- (list [2 3 4 5] 2)
+(do (set cnt 0) (list (at (update {r: (hp v) q: (hp v) from: t}) 'q) cnt)) -- (list [2 3 4 5] 2)
+(do (set cnt 0) (list (at (select {r: (+ (hp v) (hp v)) from: t}) 'r) cnt)) -- (list [4 6 8 10] 2)
+(do (set cnt 0) (list (at (select {n: (sum (hp v)) from: t by: (hg g)}) 'n) cnt)) -- (list [6 8] 2)
+;; a statement that sets a name bound to a function, as a helper another
+;; call names, or a lambda: left as written, so the second call reads the
+;; name as rebound
+(set f (fn [x] 1 (+ x 100)))
+(set hrb (fn [x] (set cnt (+ cnt 1)) (set f 5) (+ x 1)))
+(do (set cnt 0) (list (try (select {r: (hrb v) q: (f v) from: t}) (fn [e] (at e 'code))) cnt)) -- (list 'type 4)
+(set f (fn [x] 1 (+ x 100)))
+(set hrb2 (fn [x] (set f (fn [y] 1 (+ y 1))) (+ x 1)))
+(at (select {r: (hrb2 v) q: (f v) from: t}) 'q) -- [2 3 4 5]
+;; a helper with an effect whose value calls a helper with statements:
+;; left as written, alone or beside another call
+(set hn1 (fn [x] 1 (+ x 1)))
+(set hze (fn [x] (set cnt (+ cnt 1)) (hn1 x)))
+(do (set cnt 0) (list (at (select {r: (hze v) from: t}) 'r) cnt)) -- (list [2 3 4 5] 4)
+(set hb (fn [x] (concat x 9)))
+(set hzb (fn [x] (set cnt (+ cnt 1)) (hb x)))
+(do (set cnt 0) (list (at (select {r: (hzb v) q: (hp v) from: t}) 'q) cnt)) -- (list [2 3 4 5] 8)
+;; a caller's local or an earlier output the second call's names would
+;; read is not captured
+(do (set cnt 0) (list ((fn [cnt] (list cnt (at (select {a: cnt r: (hp v) q: (hp v) from: t}) 'q))) 50) cnt)) -- (list (list 50 [2 3 4 5]) 8)
+(set hk (fn [x] (set cnt (+ cnt 1)) (+ x k)))
+(do (set cnt 0) (list (at (select {r: (hp v) k: (+ v 100) q: (hk v) from: t}) 'q) cnt)) -- (list [6 7 8 9] 8)
+;; a global a call with no effect reads is written as its value when the
+;; query starts, before another call's set: left as written, it reads the
+;; value set
+(set g0 0)
+(set hA (fn [x] (set g0 10) (+ x 1)))
+(set hB (fn [x] 1 (+ x g0)))
+(do (set g0 0) (at (select {a: (hA v) b: (hB v) from: t}) 'b)) -- [11 12 13 14]
+(do (set g0 0) (at (update {a: (hA v) b: (hB v) from: t}) 'b)) -- [11 12 13 14]
+;; and so it is when the global is read by a helper the call's body
+;; calls, at any depth, or by one it does not write in place: a call with
+;; a let is then left as written beside the others, its global read when
+;; it runs, and the call with an effect runs once
+(set hAc (fn [x] (set g0 (+ g0 10)) (set cnt (+ cnt 1)) (+ x 1)))
+(set hr1 (fn [z] (+ z g0)))
+(set hB2 (fn [x] (let y 1) (hr1 x)))
+(do (set g0 0) (set cnt 0) (list (at (select {a: (hAc v) b: (hB2 v) from: t}) 'b) cnt g0)) -- (list [11 12 13 14] 1 10)
+(do (set g0 0) (set cnt 0) (list (at (select {b: (hB2 v) a: (hAc v) from: t}) 'b) cnt g0)) -- (list [11 12 13 14] 1 10)
+(do (set g0 0) (set cnt 0) (list (at (update {a: (hAc v) b: (hB2 v) from: t}) 'b) cnt g0)) -- (list [11 12 13 14] 1 10)
+(do (set g0 0) (set cnt 0) (list (at (select {a: (hAc v) b: (hB2 v) from: t by: g}) 'b) cnt g0)) -- (list (list [11 13] [12 14]) 1 10)
+(set hr3 (fn [z] 1 (+ z g0)))
+(set hB3 (fn [x] (let y 1) (hr3 x)))
+(do (set g0 0) (set cnt 0) (list (at (select {a: (hAc v) b: (hB3 v) from: t}) 'b) cnt g0)) -- (list [11 12 13 14] 1 10)
+(set hm (fn [z] (hr1 z)))
+(set hB4 (fn [x] (let y 1) (hm x)))
+(do (set g0 0) (set cnt 0) (list (at (select {a: (hAc v) b: (hB4 v) from: t}) 'b) cnt g0)) -- (list [11 12 13 14] 1 10)
+(do (set g0 0) (set cnt 0) (list (at (select {b: (hB4 v) a: (hAc v) from: t}) 'b) cnt g0)) -- (list [11 12 13 14] 1 10)
+(set hr0 (fn [] g0))
+(set hB7 (fn [x] (let y 1) (+ x (hr0))))
+(do (set g0 0) (set cnt 0) (list (at (select {b: (hB7 v) a: (hAc v) from: t}) 'b) cnt g0)) -- (list [11 12 13 14] 1 10)
+;; a helper with an effect written inside another's body runs once where
+;; the helper called runs per row: the calls are left as written, alone or
+;; beside another, the effect run per row
+(set hfx (fn [z] (set cnt (+ cnt 1)) (+ z g0)))
+(set hB5 (fn [x] (let y 1) (hfx x)))
+(do (set g0 0) (set cnt 0) (list (at (select {b: (hB5 v) from: t}) 'b) cnt)) -- (list [1 2 3 4] 4)
+(do (set g0 0) (set cnt 0) (list (at (select {a: (hAc v) b: (hB5 v) from: t}) 'b) cnt g0)) -- (list [41 42 43 44] 8 40)
+(set hO5 (fn [x] 1 (hfx x)))
+(do (set g0 0) (set cnt 0) (list (at (select {b: (hO5 v) from: t}) 'b) cnt)) -- (list [1 2 3 4] 4)
+(do (set g0 0) (set cnt 0) (list (at (select {a: (hAc v) b: (hO5 v) from: t}) 'b) cnt g0)) -- (list [41 42 43 44] 8 40)
+;; a call whose written form the query gets wrong is left as written,
+;; with dev's answer and count: a prior handed to a body reading a global's
+;; value (written quoted, it spreads, #2119), a prior under an if, and or
+;; or (#2118), a reverse, asc or desc of a value not known to be a vector
+;; (#2117), each builtin known by its function, whatever its name
+(set T (table [v w g] (list [1 2 3 4] [10 20 30 40] [1 2 1 2])))
+(set Y 5)
+(set hq (fn [x] 1 (+ (at x 0) Y)))
+(at (select {r: (hq (prior - v)) from: T}) 'r) -- [5]
+(at (select {r: (hq (prior - v)) from: T where: (> v 1)}) 'r) -- [6]
+(set hpi (fn [x] (let y 2) (if (> (count x) 2) x y)))
+(at (select {r: (hpi (prior - v)) from: T}) 'r) -- [2 2 2 2]
+(at (update {r: (hpi (prior - v)) from: T}) 'r) -- [0 1 1 1]
+(set hrv (fn [x] (let y 2) (reverse (+ x y))))
+(at (select {r: (hrv 3) from: T}) 'r) -- [5 5 5 5]
+(set her (fn [x] (set cnt (+ cnt 1)) (reverse (+ x 2))))
+(do (set cnt 0) (list (at (select {r: (her 3) q: (hp v) from: T}) 'q) cnt)) -- (list [2 3 4 5] 5)
+(do (set cnt 0) (list (count (select {n: (count v) from: T by: {k: (her 3)}})) cnt)) -- (list 1 4)
+(do (set cnt 0) (list (count (select {n: (count v) from: T by: (her 3)})) cnt)) -- (list 1 4)
+(set ha (fn [x] (let y 2) (reverse (at [5 6] 0))))
+(at (select {r: (ha 3) from: T}) 'r) -- [5 5 5 5]
+(set hc (fn [x] (let y 2) (asc (as 'I64 (+ x y)))))
+(at (select {r: (hc 3) from: T}) 'r) -- [5 5 5 5]
+(set hf (fn [x] (let y 2) (desc (first x))))
+(at (select {r: (hf v) from: T}) 'r) -- [1 1 1 1]
+(set rv reverse)
+(set hrw (fn [x] (let y 2) (rv (+ x y))))
+(at (select {r: (hrw 3) from: T}) 'r) -- [5 5 5 5]
+(set hand (fn [x] (let y 2) (and (> (count x) 2) x)))
+(at (select {r: (hand (prior - v)) from: T}) 'r) -- [false false false false]
+(at (update {r: (hand (prior - v)) from: T}) 'r) -- [false true true true]
+(set hor (fn [x] (let y 2) (or (< (count x) 2) x)))
+(at (select {r: (hor (prior - v)) from: T}) 'r) -- [true true true true]
+;; a reverse of a column, of a prior of one, or of an atomic builtin over
+;; one, is written: in the by: key its set runs once
+(set hrc (fn [x] (set cnt (+ cnt 1)) (let y 2) (reverse (+ x y))))
+(do (set cnt 0) (list (count (select {n: (count v) from: T by: {k: (hrc v)}})) cnt)) -- (list 4 1)
+(do (set cnt 0) (list (count (select {n: (count v) from: T by: {k: (hrc (prior - v))}})) cnt)) -- (list 2 1)
+;; a call left as written for a kind written only since #2092 (a let,
+;; a prior, the by: key, several calls) leaves the query's other calls as
+;; dev writes them: hAc alone is written, its set run once before the
+;; outputs, and hBl, whose let dev leaves as written, reads the value set
+(set g0 0)
+(set hAc (fn [x] (set cnt (+ cnt 1)) (set g0 10) (+ x 1)))
+(set hBl (fn [x] (let y 1) (+ (+ x g0) y)))
+(do (set g0 0) (set cnt 0) (list (at (select {b: (hBl v) a: (hAc v) from: T}) 'b) cnt)) -- (list [12 13 14 15] 1)
+;; a prior reader left as written (#2119) leaves the by: key as written
+(set hPp (fn [x] 1 (+ (at x 0) g0)))
+(do (set g0 0) (set cnt 0) (list (at (select {b: (sum (hPp (prior - v))) from: T by: {k: (hAc g)}}) 'b) cnt)) -- (list [20 22] 4)
+;; more lets than the written-form check holds (16 of a do written in the
+;; query, then one named like a column): left as written
+(set hk (fn [x] (set cnt (+ cnt 1)) (reverse (+ x 2))))
+(do (set cnt 0) (list (count (select {n: (count v) from: T by: {k: (do (let a1 1) (let a2 1) (let a3 1) (let a4 1) (let a5 1) (let a6 1) (let a7 1) (let a8 1) (let a9 1) (let a10 1) (let a11 1) (let a12 1) (let a13 1) (let a14 1) (let a15 1) (let a16 1) (let v 5) (hk v))}})) cnt)) -- (list 1 4)
+(do (set cnt 0) (list (count (select {r: (do (let a1 1) (let a2 1) (let a3 1) (let a4 1) (let a5 1) (let a6 1) (let a7 1) (let a8 1) (let a9 1) (let a10 1) (let a11 1) (let a12 1) (let a13 1) (let a14 1) (let a15 1) (let a16 1) (let v 5) (hk v)) q: (hk w) from: T})) cnt)) -- (list 4 2)
+;; an update evaluates a value holding an if row by row, and a prior in
+;; it, beside the if or not, then raises (#2118): left as written
+(set hib (fn [x] (let y 2) (+ (if true 1 0) x)))
+(at (update {r: (hib (prior - v)) from: T}) 'r) -- [1 2 2 2]
+(at (update {r: (hib (prior - v)) from: T where: (> v 1)}) 'r) -- [0Nl 2 2 2]
+(at (update {r: (+ (hib v) (prior - v)) from: T}) 'r) -- [2 4 5 6]
+(at (select {r: (hib (prior - v)) from: T}) 'r) -- [1 2 2 2]

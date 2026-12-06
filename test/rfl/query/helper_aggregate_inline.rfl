@@ -61,13 +61,21 @@ cnt -- 1
 ;; a closure, whose captures the walk cannot see
 (set Hc ((fn [z] (fn [x] (let q z) (sum x))) 1))
 (at (select {v: (Hc h) from: T}) 'v) -- [0N 2 3 0N 5 6]
-;; an aggregate reached only through an if arm
-(set Hi (fn [x] (let q 1) (if (> (count x) 100) (sum x) 0)))
+;; an aggregate reached only through an if arm (the first statement names
+;; the parameter, so the call is not written in place as a do, #2092)
+(set Hi (fn [x] x (let q 1) (if (> (count x) 100) (sum x) 0)))
 (at (select {v: (Hi h) from: T}) 'v) -- [0 0 0 0 0 0]
 ;; an aggregate of a constant or a global, not of the argument
 (set G [1 2 3])
-(set Hg (fn [x] (let q 1) (+ x (sum G))))
+(set Hg (fn [x] x (let q 1) (+ x (sum G))))
 (at (select {v: (Hg h) from: T}) 'v) -- [0N 8 9 0N 11 12]
+;; without that statement, written in place, as the do written in place
+(set Hi2 (fn [x] (let q 1) (if (> (count x) 100) (sum x) 0)))
+(at (select {v: (Hi2 h) from: T}) 'v) -- [0]
+(at (select {v: (do (let q 1) (if (> (count h) 100) (sum h) 0)) from: T}) 'v) -- [0]
+(set Hg2 (fn [x] (let q 1) (+ x (sum G))))
+(at (select {v: (Hg2 h) from: T}) 'v) !- length
+(at (select {v: (do (let q 1) (+ h (sum G))) from: T}) 'v) !- length
 ;; a parameter rebound to a constant, in order; rebound inside a nested do
 ;; it is the parameter again after the do (#2060), as outside a query
 (set Hr (fn [x] (let x [3 1 2]) (sum x)))
