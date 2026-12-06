@@ -847,9 +847,9 @@ bound to such a vector in the literal's place is read the same way,
 through a dict, `(count D.v)` with `D.v` bound to `[7 8 9]`; a dotted
 name whose first segment is a column is a field of the row. An
 aggregate that reads no such vector, `(count t)` or `(sum k)` with `k` an
-atom, keeps the split's answer alone: there the literal keeps every row,
-`(+ [1 2 3] (count t))` is `[4 5 6]`, while beside a column it is `[5 6]`
-([#2101](https://github.com/RayforceDB/rayforce/issues/2101)).
+atom, reads the literal whole when the output stands alone and as the kept
+rows beside a column; see
+[A vector literal alone or beside a column](#a-vector-literal-alone-or-beside-a-column).
 Over a parted table with a `where:`, a select whose aggregate reads a
 vector, a name's or a literal's, as an operand of an elementwise call is
 not split this way: the vector follows the rule for vectors below, read
@@ -1104,6 +1104,28 @@ and `bot` give one cell, the list the builtin returns. Over no rows `cov`,
 (select {k: (top c 2) from: w})                    ; k (list [5 3])
 (select {r: (cov c f) from: w where: (> v 99)})    ; r [0Nf]
 ```
+
+#### A vector literal alone or beside a column
+
+Under a `where:`, a keyless output of arithmetic over a vector literal and
+an aggregate that reads no column reads the literal in one of two ways.
+Standing alone, the literal is read whole, as in v3.5.0. Beside a column,
+it is read as the kept rows, as the column is. The two readings stay as they are
+([#2101](https://github.com/RayforceDB/rayforce/issues/2101)):
+
+```lisp
+(set t (table [a b] (list [10 20 30] [1 2 3])))
+(at (select {r: (+ [1 2 3] (count t)) from: t where: (> a 10)}) 'r)       ; [4 5 6]
+(at (select {x: a r: (+ [1 2 3] (count t)) from: t where: (> a 10)}) 'r)  ; [5 6]
+(at (select {r: (+ [1 2] (count t)) from: t where: (> a 10)}) 'r)         ; [4 5]
+(at (select {x: a r: (+ [1 2] (count t)) from: t where: (> a 10)}) 'r)    ; ragged domain error
+```
+
+`(count t)` is `3`, the rows of the table `t` names. Alone, the literal
+keeps all its rows: `[1 2 3]` plus `3` is `[4 5 6]`, and `[1 2]` plus `3`
+is `[4 5]`. Beside `a`, `[1 2 3]`, as long as the table, is read as its
+kept rows `[2 3]`, plus `3`, and `[1 2]`, of another length, is the ragged
+`domain` error.
 
 ### Queries over no rows
 
