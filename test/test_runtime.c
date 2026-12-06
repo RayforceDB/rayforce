@@ -333,13 +333,31 @@ static int64_t exec_area_allocs(const char* src, int64_t want) {
     ray_mem_stats(&st);
     return ok ? (int64_t)(st.alloc_count - a0) : -1;
 }
-static test_result_t test_vm_exec_area_freed_with_runtime(void) {
+/* Anonymous pool bytes the calling thread's heap holds. */
+static int64_t own_heap_anon_pools(void) {
+    ray_heap_t* h = ray_tl_heap;
+    int64_t n = 0;
+    if (h)
+        for (uint32_t i = 0; i < h->pool_count; i++)
+            if (!h->pools[i].backed) n += (int64_t)BSIZEOF(h->pools[i].pool_order);
+    return n;
+}
+static test_result_t exec_area_cycles(bool adopts) {
     /* The worker pool is process-wide: the first kernel that may dispatch
      * creates it (task ring, worker slots, thread table: sys blocks) and
      * every runtime after it reuses it, so it stays when a runtime goes.
      * It is made before the first measurement. */
     (void)ray_pool_get();
     for (int pass = 0; pass < 3; pass++) {
+        /* A thread with no heap adopts an idle one (a heap an ended thread
+         * handed on) with the pools it still has, counted since before this
+         * pass, and destroying the runtime unmaps them.  Take the heap
+         * before the first read, so the pools it brings are known: the
+         * runtime must leave exactly them less. */
+        ray_heap_init();
+        int64_t held = own_heap_anon_pools();
+        /* the case set up for it: pass 0 takes the idle heap and its pool */
+        if (adopts && pass == 0) TEST_ASSERT_TRUE(held > 0);
         int64_t base = ray_heap_anon_committed();
         ray_runtime_t* rt = ray_runtime_create(0, NULL);
         TEST_ASSERT_NOT_NULL(rt);
@@ -370,11 +388,41 @@ static test_result_t test_vm_exec_area_freed_with_runtime(void) {
         TEST_ASSERT_EQ_I(exec_area_allocs("(try (outer [3]) (fn [e] -1))", -1) >= 0, 1);
         TEST_ASSERT_EQ_I(exec_area_allocs("(f 1)", 2), d0);
         ray_runtime_destroy(rt);
-        TEST_ASSERT_FMT(ray_heap_anon_committed() == base,
+        TEST_ASSERT_FMT(ray_heap_anon_committed() == base - held,
                         "pass %d: %lld bytes left committed",
-                        pass, (long long)(ray_heap_anon_committed() - base));
+                        pass, (long long)(ray_heap_anon_committed() - (base - held)));
     }
     PASS();
+}
+static test_result_t test_vm_exec_area_freed_with_runtime(void) {
+    return exec_area_cycles(false);
+}
+
+/* A heap an ended thread handed on keeps a pool while a block of it is
+ * live, and the pool stays counted.  The runtime the test creates next
+ * adopts that heap and its destroy unmaps the pool: memory counted before
+ * the pass, released inside it, which the check must not take for the
+ * runtime's own. */
+static ray_t* g_idle_heap_blk;
+static int64_t g_idle_heap_pools;
+static void idle_heap_alloc(void* arg) {
+    (void)arg;
+    g_idle_heap_blk = ray_vec_new(RAY_I64, 16);
+    g_idle_heap_pools = own_heap_anon_pools();
+}
+static test_result_t test_vm_exec_area_freed_with_adopted_heap(void) {
+    /* Workers starting after the thread ends would adopt its heap first. */
+    (void)ray_pool_get();
+    ray_heap_abandon();   /* no heap on this thread: the runtime adopts */
+    ray_thread_t t;
+    TEST_ASSERT_TRUE(ray_thread_create(&t, idle_heap_alloc, NULL) == RAY_OK);
+    TEST_ASSERT_TRUE(ray_thread_join(t) == RAY_OK);
+    TEST_ASSERT_NOT_NULL(g_idle_heap_blk);
+    /* the ended thread's heap is idle with a counted pool */
+    TEST_ASSERT_TRUE(g_idle_heap_pools > 0);
+    ray_release(g_idle_heap_blk);   /* freed to the idle heap: the pool stays */
+    g_idle_heap_blk = NULL;
+    return exec_area_cycles(true);
 }
 
 /* Sym file whose stat st_size exceeds half of physical RAM must trigger the
@@ -1938,6 +1986,7 @@ const test_entry_t runtime_entries[] = {
     { "runtime/lambda_self_sym_per_runtime", test_lambda_self_sym_per_runtime, NULL, NULL },
     { "runtime/member_own_name_per_runtime", test_member_own_name_per_runtime, NULL, NULL },
     { "runtime/vm_exec_area_freed_with_runtime", test_vm_exec_area_freed_with_runtime, NULL, NULL },
+    { "runtime/vm_exec_area_freed_with_adopted_heap", test_vm_exec_area_freed_with_adopted_heap, NULL, NULL },
     { "runtime/create_with_sym_oversized_file", test_create_with_sym_oversized_file, NULL, NULL },
     { "runtime/oom_sentinel_is_well_formed", test_oom_sentinel_is_well_formed, NULL, NULL },
     { "runtime/ram_limit_caps_total_ram", test_ram_limit_caps_total_ram, NULL, NULL },
