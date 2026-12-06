@@ -38,9 +38,11 @@
 (set h (fn [x] (+ 1 (try (sums x) 0))))
 (h S) -- 1
 
-;; a body that ends with something else keeps its own value
+;; a body that ends with something else keeps its own value; a refused
+;; input raises at the call since #2057, so try catches it there
 (set d (fn [x] (try (do (lag x) 5) 0)))
-(d S) -- 5
+(d S) -- 0
+(d [1 2 3]) -- 5
 
 ;; valid input answers as before
 (try (lag [1 2 3]) 0) -- [0Nl 1 2]

@@ -1,0 +1,48 @@
+;; #2057: a time-series builtin answers a lazy value, and the type check ran
+;; only when that value ran.  A call whose value was thrown away, such as
+;; (do (lag S) 5), raised nothing where (do (sum S) 5) raises.  The call
+;; that starts the lazy value on a vector now runs the same check the run
+;; does, so it raises where it is written, with the same error.
+(set S ["a" "b"])
+(set Y (as 'SYM ["a" "b"]))
+(set M (fn [e] (at e 'msg)))
+
+;; the issue's forms
+(do (lag S) 5) !- type
+((fn [x] (do (lag x) 5)) S) !- type
+(try (do (lag S) 5) 0) -- 0
+(try (do (lag S) 5) M) -- "time-series shift: string vectors are not supported yet"
+
+;; every time-series builtin, its value thrown away, gives the error its
+;; run gives
+(try (do (lead S) 5) M) -- "time-series shift: string vectors are not supported yet"
+(try (do (deltas S) 5) M) -- "deltas expects a numeric or temporal vector, got STR"
+(try (do (ratios S) 5) M) -- "ratios expects a numeric vector, got STR"
+(try (do (sums S) 5) M) -- "sums expects a numeric vector, got STR"
+(try (do (prds S) 5) M) -- "prds expects a numeric vector, got STR"
+(try (do (avgs S) 5) M) -- "avgs expects a numeric vector, got STR"
+(try (do (mins S) 5) M) -- "mins expects a numeric vector or temporal vector, got STR"
+(try (do (maxs S) 5) M) -- "maxs expects a numeric vector or temporal vector, got STR"
+(try (do (mavg 2 S) 5) M) -- "mavg expects a numeric vector, got STR"
+(try (do (msum 2 S) 5) M) -- "msum expects a numeric vector, got STR"
+(try (do (mdev 2 S) 5) M) -- "mdev expects a numeric vector, got STR"
+(try (do (mvar 2 S) 5) M) -- "mvar expects a numeric vector, got STR"
+(try (do (mmin 2 S) 5) M) -- "mmin expects a numeric or temporal vector, got STR"
+(try (do (mmax 2 S) 5) M) -- "mmax expects a numeric or temporal vector, got STR"
+(try (do (sums Y) 5) M) -- "sums expects a numeric vector, got SYM"
+(try (do (mvar 2 (as 'TIMESPAN [1 2])) 5) M) -- "mvar expects a numeric vector, got TIMESPAN"
+
+;; the same text as the value's run
+(try (count (sums Y)) M) -- "sums expects a numeric vector, got SYM"
+
+;; what each builtin takes still answers
+(do (lag Y) (lead Y) 5) -- 5
+(do (fills S) (fills Y) (mcount 2 S) (mcount 2 Y) 5) -- 5
+(do (differ S) 5) -- 5
+(mins [2024.01.01 2024.01.02]) -- [2024.01.01 2024.01.01]
+(mmax 2 [2024.01.02 2024.01.01]) -- [2024.01.02 2024.01.02]
+(sums (as 'TIMESPAN [1 2])) -- (as 'TIMESPAN [1 3])
+(lag Y) -- (as 'SYM ["" "a"])
+(sums [1 2 3]) -- [1 3 6]
+(mavg 2 [1 2 3]) -- [1.0 1.5 2.5]
+(sum (sums (lag [1 2 3]))) -- 4
