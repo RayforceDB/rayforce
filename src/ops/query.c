@@ -28577,21 +28577,32 @@ static bool where_names_missing_col(ray_t* where, ray_t* tbl);
 static bool free_vec_in(ray_t* e, ray_t* tbl, int depth, bool arms);
 static bool agg_reads_free_vec(ray_t* e, ray_t* tbl, int depth) { return free_vec_in(e, tbl, depth, false); }
 
+/* Is the name `s`, not a column, bound to a vector of other than one
+ * value?  A dotted name is decided by the value it reaches through dicts
+ * and tables (D.v), unless its first segment is a column, a field of the
+ * row (ts.ss).  A field the walk computes, as of a temporal, is not
+ * looked at: such a name is not counted. */
+static bool name_holds_free_vec(int64_t s, ray_t* tbl) {
+    ray_t* b = ray_env_get(s);   /* borrowed; most names are bound to no vector */
+    if (!b || RAY_IS_ERR(b) || !ray_is_vec(b) || ray_len(b) == 1 || tbl_has_col(tbl, s)) return false;
+    if (!ray_sym_is_dotted(s)) return true;
+    const int64_t* segs;
+    return ray_sym_segs(s, &segs) >= 1 && !tbl_has_col(tbl, segs[0]);
+}
+
 /* `arms`: an if's operands too, whose arms read the vector as rows */
 static bool free_vec_in(ray_t* e, ray_t* tbl, int depth, bool arms) {
     if (!e || depth > 64) return false;
     ray_t* b = NULL;
-    if (e->type == -RAY_SYM) {
-        int64_t s = e->i64;
-        if ((e->attrs & ATTR_QUOTED) || tbl_has_col(tbl, s) || ray_sym_is_dotted(s)) return false;
-        b = ray_env_get(s);
-    } else if (e->type > 0 && e->type != RAY_LIST) {
+    if (e->type == -RAY_SYM)
+        return !(e->attrs & ATTR_QUOTED) && name_holds_free_vec(e->i64, tbl);
+    else if (e->type > 0 && e->type != RAY_LIST) {
         b = e;
     } else if (e->type == RAY_LIST && !(e->attrs & ATTR_QUOTED) && e->len == 2) {
         ray_t** el = (ray_t**)ray_data(e);   /* (quote vec), as inlining writes a global */
-        if (el[0] && el[0]->type == -RAY_SYM && !(el[0]->attrs & ATTR_QUOTED) &&
-            el[0]->i64 == ray_sym_intern("quote", 5) && el[1] && el[1]->type > 0 &&
-            el[1]->type != RAY_LIST)
+        if (el[1] && el[1]->type > 0 && el[1]->type != RAY_LIST &&
+            el[0] && el[0]->type == -RAY_SYM && !(el[0]->attrs & ATTR_QUOTED) &&
+            el[0]->i64 == ray_sym_intern("quote", 5))
             b = el[1];
     }
     if (b) return ray_is_vec(b) && ray_len(b) != 1;
@@ -28601,6 +28612,47 @@ static bool free_vec_in(ray_t* e, ray_t* tbl, int depth, bool arms) {
         (!head_reads_rows_elementwise(e) && !(arms && ray_is_cond_fn(walk_head_form(el[0]))))) return false;
     for (int64_t i = 1; i < e->len; i++)
         if (free_vec_in(el[i], tbl, depth + 1, arms)) return true;
+    return false;
+}
+
+/* Does the text of `e` hold a vector literal or a name, not a column, bound
+ * to a vector of other than one value?  A call's head name is not read.
+ * free_vec_in is false wherever this is (#2088). */
+static bool text_has_free_vec(ray_t* e, ray_t* tbl, int depth) {
+    if (!e || depth > 64) return false;
+    if (e->type == -RAY_SYM) return !(e->attrs & ATTR_QUOTED) && name_holds_free_vec(e->i64, tbl);
+    if (e->type > 0 && e->type != RAY_LIST) return ray_len(e) != 1;
+    if (e->type != RAY_LIST || (e->attrs & ATTR_QUOTED)) return false;
+    ray_t** el = (ray_t**)ray_data(e);
+    for (int64_t i = 0; i < e->len; i++)
+        if (!(i == 0 && el[0] && el[0]->type == -RAY_SYM) && text_has_free_vec(el[i], tbl, depth + 1))
+            return true;
+    return false;
+}
+
+/* Does an aggregate of the split, a hidden one or an output, read a free
+ * vector?  Asked only under a where:, out of line so a select without one
+ * carries none of it.  `aggs` holds the first `cap` aggregate outputs;
+ * past that the dict's values are read. */
+static __attribute__((noinline)) bool
+split_aggs_read_free_vec(ray_t* dict, ray_t* tbl, ray_t** hexprs, int n_hidden,
+                         ray_t** aggs, int n_agg, int cap) {
+    for (int h = 0; h < n_hidden; h++)
+        if (text_has_free_vec(hexprs[h], tbl, 0) && agg_reads_free_vec(hexprs[h], tbl, 0)) return true;
+    if (n_agg <= cap) {
+        for (int a = 0; a < n_agg; a++)
+            if (text_has_free_vec(aggs[a], tbl, 0) && agg_reads_free_vec(aggs[a], tbl, 0)) return true;
+        return false;
+    }
+    ray_t* keys = ray_dict_keys(dict);
+    ray_t* vals = ray_dict_vals(dict);
+    const int64_t* rid = select_clause_ids();
+    int64_t nd = ray_dict_len(dict);
+    for (int64_t i = 0; i < nd; i++) {
+        ray_t* v = ((ray_t**)ray_data(vals))[i];
+        if (!select_clause_key(rid, sym_cell_runtime_id(keys, i)) && is_agg_expr(v) &&
+            agg_reads_free_vec(v, tbl, 0)) return true;
+    }
     return false;
 }
 
@@ -28619,6 +28671,8 @@ static ray_t* select_plan_scalar_agg_split(ray_t* dict, ray_t* tbl, unsigned pla
     int64_t rw_kid[CAP];
     int n_rw = 0;
     int n_out = 0;
+    ray_t* aggs[CAP];                            /* the aggregate outputs */
+    int n_agg = 0;
     bool any_free = false, fits = true, plain_free = false;
     for (int64_t i = 0; i < nd && fits; i++) {
         int64_t kid = sym_cell_runtime_id(keys, i);
@@ -28634,6 +28688,8 @@ static ray_t* select_plan_scalar_agg_split(ray_t* dict, ray_t* tbl, unsigned pla
                 free_arg = free_arg && !expr_contains_agg(ae[a]) &&
                            expr_reads_no_column(ae[a], tbl) && !expr_names_output(ae[a], keys, 0);
             if (free_arg) plain_free = true;
+            if (n_agg < CAP) aggs[n_agg] = v;
+            n_agg++;
             continue;
         }
         int h0 = n_hidden;
@@ -28663,7 +28719,8 @@ static ray_t* select_plan_scalar_agg_split(ray_t* dict, ray_t* tbl, unsigned pla
     ray_t* result = NULL;
     if (plain_free && n_rw > 0) any_free = true;
     if (!fits || !any_free || n_out == 0) goto done;
-    if (where_names_missing_col(dict_get(dict, "where"), tbl)) goto done;
+    ray_t* w = dict_get(dict, "where");
+    if (where_names_missing_col(w, tbl)) goto done;
     {
         /* Over a parted table the aggregates read the rows one select over
          * the partitions keeps, in memory, so the where: runs once.  When
@@ -28671,21 +28728,20 @@ static ray_t* select_plan_scalar_agg_split(ray_t* dict, ray_t* tbl, unsigned pla
          * the partitions' row counts give it, or, under a where:, the
          * narrowest column of the kept rows, and no other column is read. */
         ray_t* kept = NULL;
+        /* An aggregate that reads a free vector reads it against the
+         * table's rows, a vector as long as the table its rows; under a
+         * where: that is the kept rows, while the arithmetic over the one
+         * row the aggregates give would read every row of a vector beside
+         * it.  Such a select is left as written, where both read the kept
+         * rows (#2088); over a parted table the partitions are no frame
+         * for the vector either (#2045). */
+        if (w && split_aggs_read_free_vec(dict, tbl, hexprs, n_hidden, aggs, n_agg, CAP)) goto done;
         if (table_has_parted_columns(tbl)) {
-            ray_t* w = dict_get(dict, "where");
             bool counts = true;
             for (int64_t i = 0; i < nd && counts; i++) {
                 int64_t cref;
                 if (select_clause_key(rid, sym_cell_runtime_id(keys, i))) continue;
                 counts = collect_col_refs_walk(((ray_t**)ray_data(vals))[i], tbl, &cref, 1, 0, true) == 0;
-            }
-            /* an aggregate that reads a free vector: as written */
-            for (int h = 0; w && h < n_hidden; h++)
-                if (agg_reads_free_vec(hexprs[h], tbl, 0)) goto done;
-            for (int64_t i = 0; w && i < nd; i++) {
-                ray_t* v = ((ray_t**)ray_data(vals))[i];
-                if (!select_clause_key(rid, sym_cell_runtime_id(keys, i)) && is_agg_expr(v) &&
-                    agg_reads_free_vec(v, tbl, 0)) goto done;
             }
             kept = counts && !w ? parted_rows_table(tbl) : NULL;
             if (!kept) kept = parted_kept_rows(dict, tbl, w, counts);

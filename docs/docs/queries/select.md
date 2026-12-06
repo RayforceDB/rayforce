@@ -835,9 +835,21 @@ the kept rows', `2`, added to `[2 3]`. Before this rule these forms
 answered by how the aggregate was spelled: `(+ [1 2 3] (count t))` was the
 length error, `(+ [1 2] (count t))` under the `where:` was `[4 5]` and the
 `if` beside `a` was `[0 0 0]`, while `(+ [1 2 3] (count v3))` was `[4 5]`
-as now. The same literal plus `(count v3)` standing alone under a `where:`
-keeps every row of the literal but counts the kept rows
-([#2088](https://github.com/RayforceDB/rayforce/issues/2088)).
+as now. Standing alone under a `where:`, an output whose aggregate reads
+such a vector reads the literal over the kept rows too: `(+ [1 2 3] (count
+v3))` is `[4 5]`, as beside a column and as `(count a)` with `a` a column
+gives, `(+ [1 2 3] (sum v3))` is `[19 20]`, and `(+ [1 2] (count v3))` is
+the `length` error; before, the literal kept every row and was added to
+the kept rows' count
+([#2088](https://github.com/RayforceDB/rayforce/issues/2088)). A name
+bound to such a vector in the literal's place is read the same way,
+`(+ v3 (count v3))` is `[10 11]`, and so is a dotted name reaching one
+through a dict, `(count D.v)` with `D.v` bound to `[7 8 9]`; a dotted
+name whose first segment is a column is a field of the row. An
+aggregate that reads no such vector, `(count t)` or `(sum k)` with `k` an
+atom, keeps the split's answer alone: there the literal keeps every row,
+`(+ [1 2 3] (count t))` is `[4 5 6]`, while beside a column it is `[5 6]`
+([#2101](https://github.com/RayforceDB/rayforce/issues/2101)).
 Over a parted table with a `where:`, a select whose aggregate reads a
 vector, a name's or a literal's, as an operand of an elementwise call is
 not split this way: the vector follows the rule for vectors below, read
