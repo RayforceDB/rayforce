@@ -5163,10 +5163,9 @@ static ray_t* exec_node_inner(ray_graph_t* g, ray_op_t* op) {
             }
 #ifdef DEBUG
             /* ray_lazy_append refuses a step by this type before the run
-             * (#2064): it must be the type the run gives.  It is not used
-             * for an empty input (see lazy_value_type). */
-            if (result && !RAY_IS_ERR(result) && op->opcode != OP_MCOUNT &&
-                input->len > 0)
+             * (#2064): it must be the type the run gives, whatever the
+             * length (#2067). */
+            if (result && !RAY_IS_ERR(result) && op->opcode != OP_MCOUNT)
                 assert(result->type == ray_ts_result_type(op->opcode, input->type));
             /* and what was recorded on the step: its type when appended,
              * minus its input's type when a call started it */

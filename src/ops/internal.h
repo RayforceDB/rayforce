@@ -2072,9 +2072,9 @@ static inline __attribute__((always_inline)) int8_t ray_ts_result_type_memo(uint
  * Set with ray_op_note_run_type on: a time-series step ray_lazy_append adds
  * over a value of known type, and the OP_CONST vector a shared value
  * settles to (> 0: the type); and the step a time-series builtin's call
- * starts over a non-empty vector (< 0: minus the vector's type, the
- * step's input, from which ray_lazy_append works out the step's type
- * when it extends it). */
+ * starts over a vector (< 0: minus the vector's type, the step's input,
+ * from which ray_lazy_append works out the step's type when it extends
+ * it). */
 #define OP_RUN_TYPE(op) (*(int8_t*)&(op)->pad[0])
 static inline void ray_op_note_run_type(ray_op_t* op, int8_t t) {
     OP_RUN_TYPE(op) = t;

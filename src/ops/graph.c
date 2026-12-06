@@ -2308,7 +2308,7 @@ static ray_t* lazy_fresh(ray_t* lazy) {
     ray_graph_t* g = ray_graph_new(NULL);
     ray_op_t* c = !g ? NULL : r->type == RAY_TABLE ? ray_const_table(g, r)
                 : ray_is_atom(r) ? ray_const_atom(g, r) : ray_const_vec(g, r);
-    if (c && ray_is_vec(r) && r->len > 0) ray_op_note_run_type(c, r->type);   /* #2064 */
+    if (c && ray_is_vec(r)) ray_op_note_run_type(c, r->type);   /* #2064 */
     ray_release(r);
     if (!c) { if (g) ray_graph_free(g); return ray_error("oom", NULL); }
     return ray_lazy_wrap(g, c);                   /* frees g on failure */
@@ -2336,15 +2336,13 @@ static ray_t* lazy_append_shared(ray_t* lazy, uint16_t opcode, bool param, int64
  * else 0 (#2064), from what is recorded on it (OP_RUN_TYPE).  A step
  * appended here records its type, worked out from the type of the value
  * it extends; a shared value that settles records the type of the vector
- * it settles to; and a time-series builtin called on a non-empty vector
+ * it settles to; and a time-series builtin called on a vector
  * records that vector's type on the step it starts, whose own type is
  * worked out here.  A step's type is ray_ts_result_type of its opcode and
  * its input's type, made of what the runs themselves allocate with, so an
  * append reads one recorded byte and makes one or two lookups, however
- * long the chain.  Any other value is unknown, and so is an empty vector:
- * avgs on an empty TIMESPAN vector gives F64 where a non-empty one gives
- * TIMESPAN (#2067), and every step keeps the length, so only an empty
- * input meets that case. */
+ * long the chain.  Any other value is unknown.  An empty vector is
+ * known: no run's type depends on the length (#2067). */
 static inline __attribute__((always_inline)) int8_t lazy_value_type(ray_op_t* prev) {
     if (!(prev->flags & OP_FLAG_RUN_TYPE)) return 0;
     int8_t v = OP_RUN_TYPE(prev);

@@ -37,4 +37,4 @@
 (sums (differ Y)) -- [1 2]
 (deltas (lag D)) -- [0Ni 0Ni]
 (do (sums (deltas (lag D))) 5) -- 5
-(prds (avgs (as 'TIMESPAN []))) -- (as 'F64 [])
+(prds (avgs (as 'TIMESPAN [1 2]))) !- type
