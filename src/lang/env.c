@@ -1181,21 +1181,43 @@ static inline bool env_is_member_fn(ray_t* v) {
     return f == (const void*)ray_in_eval_fn || f == (const void*)ray_not_in_fn;
 }
 
-/* The global `sym_id` held `old` and now holds `val` (either NULL:
- * unbound).  Two type tests unless one of them is a builtin. */
-static inline void env_member_move(int64_t sym_id, ray_t* old, ray_t* val) {
-    int d = (int)env_is_member_fn(val) - (int)env_is_member_fn(old);
-    if (d == 0) return;
+/* The globals bound to a lambda or to the apply builtin, counted the same
+ * way in g_env_callee_cnt: g_env_callee_mask (#2062). */
+static uint32_t g_env_callee_cnt[64];
+uint64_t g_env_callee_mask;
+
+static inline bool env_is_callee(ray_t* v) {
+    return v && (v->type == RAY_LAMBDA ||
+                 (v->type == RAY_VARY && (const void*)(uintptr_t)v->i64 == (const void*)ray_apply_fn));
+}
+
+__attribute__((noinline)) static void env_mask_move(uint32_t* cnt, uint64_t* mask, int64_t sym_id, int d) {
     uint32_t b = (uint32_t)((uint64_t)sym_id & 63);
-    g_env_member_cnt[b] = (uint32_t)((int64_t)g_env_member_cnt[b] + d);
-    uint64_t m = __atomic_load_n(&g_env_member_mask, __ATOMIC_RELAXED);
-    m = g_env_member_cnt[b] ? (m | UINT64_C(1) << b) : (m & ~(UINT64_C(1) << b));
-    __atomic_store_n(&g_env_member_mask, m, __ATOMIC_RELEASE);
+    cnt[b] = (uint32_t)((int64_t)cnt[b] + d);
+    uint64_t m = __atomic_load_n(mask, __ATOMIC_RELAXED);
+    m = cnt[b] ? (m | UINT64_C(1) << b) : (m & ~(UINT64_C(1) << b));
+    __atomic_store_n(mask, m, __ATOMIC_RELEASE);
+}
+
+/* The global `sym_id` held `old` and now holds `val` (either NULL:
+ * unbound).  A few type tests unless one of them is a builtin or a
+ * lambda. */
+static inline __attribute__((always_inline)) void env_member_move(int64_t sym_id, ray_t* old, ray_t* val) {
+    /* neither a function: nothing to count (two compares) */
+    if ((!old || old->type < RAY_LAMBDA || old->type > RAY_VARY) &&
+        (!val || val->type < RAY_LAMBDA || val->type > RAY_VARY))
+        return;
+    int d = (int)env_is_member_fn(val) - (int)env_is_member_fn(old);
+    if (d != 0) env_mask_move(g_env_member_cnt, &g_env_member_mask, sym_id, d);
+    int c = (int)env_is_callee(val) - (int)env_is_callee(old);
+    if (c != 0) env_mask_move(g_env_callee_cnt, &g_env_callee_mask, sym_id, c);
 }
 
 static void env_member_reset(void) {
     memset(g_env_member_cnt, 0, sizeof g_env_member_cnt);
     __atomic_store_n(&g_env_member_mask, 0, __ATOMIC_RELEASE);
+    memset(g_env_callee_cnt, 0, sizeof g_env_callee_cnt);
+    __atomic_store_n(&g_env_callee_mask, 0, __ATOMIC_RELEASE);
 }
 
 static ray_err_t env_bind_global_impl(int64_t sym_id, ray_t* val, int is_user) {
