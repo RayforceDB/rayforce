@@ -1093,9 +1093,14 @@ static __attribute__((noinline, cold)) ray_t* vm_symbol_call(ray_t* sym, ray_t* 
 
 static ray_t* vm_prof_eval(ray_t* ast, ray_t* self, int32_t ip);
 
+
 /* OP_CLEARENV: the n slots from *slots are released and emptied, a scoped
  * `do`'s locals as it ends, or as it starts again in a loop (#2060). */
 static __attribute__((noinline, cold)) void vm_clear_slots(ray_t** slots, uint8_t n) {
+    if (RAY_UNLIKELY(n == 0)) {   /* a spill end (#2081) */
+        ray_env_spill_end(slots);
+        return;
+    }
     for (uint8_t i = 0; i < n; i++) {
         if (slots[i]) ray_release(slots[i]);
         slots[i] = NULL;
@@ -1103,16 +1108,28 @@ static __attribute__((noinline, cold)) void vm_clear_slots(ray_t** slots, uint8_
 }
 
 /* OP_LOADENVC: spec is the name then its visible slots, innermost first
- * (#2060).  The first bound one is the value, as the tree walker finds the
- * innermost frame binding the name; with none bound, the name resolves as
- * an empty `let` slot's does, or, for a closure's capture (the name given
- * as -1 - name), is NULL.  The value goes in *out, its row flag in
+ * (#2060), among them, as 256 + its slot, the spill slot of each open `do`
+ * whose window may bind the name (#2081).  The first bound one is the
+ * value, as the tree walker finds the innermost frame binding the name:
+ * a spill slot's binding is the name's in the spill frame it records
+ * (ray_env_spill_get).  With none bound, the name resolves as an empty
+ * `let` slot's does, or, for a closure's capture (the name given as
+ * -1 - name), is NULL.  The value goes in *out, its row flag in
  * *out_rows, and NULL is returned; or the error, owned. */
 static __attribute__((noinline, cold)) ray_t* vm_load_shadowed(ray_t* spec, ray_t** slots,
                                                                uint8_t* rows, ray_t** out,
                                                                uint8_t* out_rows) {
     const int64_t* ids = (const int64_t*)ray_data(spec);
     for (int64_t i = 1; i < spec->len; i++) {
+        if (ids[i] >= 256) {
+            ray_t* sv = NULL;
+            int got = ray_env_spill_get(slots[ids[i] - 256], ids[0] < 0 ? -1 - ids[0] : ids[0],
+                                        &sv, out_rows);
+            if (got < 0) return sv;
+            if (got == 0) continue;
+            *out = sv;
+            return NULL;
+        }
         ray_t* val = slots[ids[i]];
         if (!val) continue;
         if (ray_is_lazy(val)) {
