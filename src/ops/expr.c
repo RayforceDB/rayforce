@@ -2066,6 +2066,12 @@ bool expr_compile(ray_graph_t* g, ray_t* tbl, ray_op_t* root, ray_expr_t* out, r
                      * enables fused evaluation of SYM column comparisons
                      * (e.g. id2 = 'id080' compiles to integer EQ). */
                     if (ext->literal->type == -RAY_STR) {
+                        /* the id of the symbol of its text, which only a
+                         * comparison with a symbol may read (#1936); to an
+                         * arithmetic reader it is whatever the intern table
+                         * holds, if anything (#2085) */
+                        if (node->id >= nc || !sym_cmp_safe[node->id])
+                            EXPR_BAIL(EXPR_BAIL_CONST);
                         const char* s = ray_str_ptr(ext->literal);
                         size_t slen = ray_str_len(ext->literal);
                         int64_t sid = ray_sym_find(s, slen);

@@ -1,0 +1,79 @@
+;; An `if` whose condition is one value for every row (a reduction) runs
+;; the arm it takes, as the interpreter's `if` does: an arm no row takes
+;; raises no error, and a string is a string to it whatever symbols happen
+;; to be interned (#2085).  No symbol of the text "zq2085" exists until
+;; the cast below makes one.
+(set T (table [i g] (list [3 1 4 1] [1 2 1 2])))
+(at (select {r: (if (> (count i) 99) (+ i "zq2085") i) from: T}) 'r) -- [3 1 4 1]
+(at (select {r: (if (> (count i) 0) i (+ i "zq2085")) from: T}) 'r) -- [3 1 4 1]
+(set H3 (fn [x] (if (> (count x) 99) (+ x "zq2085") x)))
+(at (select {r: (H3 i) from: T}) 'r) -- [3 1 4 1]
+(at (select {r: ((fn [x] (if (> (count x) 99) (+ x "zq2085") x)) i) from: T}) 'r) -- [3 1 4 1]
+(at (select {r: (if (> (count i) 99) (+ i "zq2085") i) m: (+ i 1) from: T}) 'r) -- [3 1 4 1]
+(at (select {r: (if (> (count i) 99) (+ i "zq2085") i) from: T where: (> i 1)}) 'r) -- [3 4]
+(at (update {r: (if (> (count i) 99) (+ i "zq2085") i) from: T}) 'r) -- [3 1 4 1]
+(at (select {r: (if (> (count i) 99) (+ i [1 2]) i) from: T}) 'r) -- [3 1 4 1]
+;; the arm a row takes raises, as the direct call does
+(select {r: (if (> (count i) 0) (+ i "zq2085") i) from: T}) !- type
+(if (> (count (at T 'i)) 0) (+ (at T 'i) "zq2085") (at T 'i)) !- type
+
+;; with a symbol of the string's text interned, the same answers: the
+;; string is not read as that symbol's id
+(set Q (as 'SYM (list "zq2085")))
+(at (select {r: (if (> (count i) 99) (+ i "zq2085") i) from: T}) 'r) -- [3 1 4 1]
+(at (select {r: (H3 i) from: T}) 'r) -- [3 1 4 1]
+(select {r: (if (> (count i) 0) (+ i "zq2085") i) from: T}) !- type
+(select {r: (if (> i 2) (+ i "zq2085") i) from: T}) !- type
+(if (> (at T 'i) 2) (+ (at T 'i) "zq2085") (at T 'i)) !- type
+(select {r: (- "zq2085" i) from: T}) !- type
+
+;; a string compared with a symbol column is still the symbol it spells
+(set S (table [y] (list (as 'SYM (list "zq2085" "b" "zq2085")))))
+(count (select {from: S where: (== y "zq2085")})) -- 2
+(at (select {r: (!= y "zq2085") from: S}) 'r) -- [false true false]
+
+;; over no rows the select answers as over rows and as the direct `if` on
+;; the empty columns: the taken arm, the empty column, valid arms too
+(set T0 (take T 0))
+(at (select {r: (if (> (count i) 99) (+ i "zq2085") i) from: T0}) 'r) -- (if (> (count (at T0 'i)) 99) (+ (at T0 'i) "zq2085") (at T0 'i))
+(at (select {r: (if (< (count i) 99) i (+ i "zq2085")) m: (+ i 1) from: T0}) 'r) -- (as 'I64 [])
+(count (select {r: (if (> (count i) 99) (+ i "zq2085") i) from: T0})) -- 0
+(at (select {r: (if (> (count i) 99) (+ i "zq2085") i) from: T where: (> i 50)}) 'r) -- (as 'I64 [])
+(at (select {r: (if (> (count i) 99) (+ i 1) i) from: T0}) 'r) -- (as 'I64 [])
+(at (update {r: (if (> (count i) 99) (+ i 1) i) from: T0}) 'r) -- (as 'I64 [])
+
+;; a taken arm that is a column is the answer whatever the other arm's
+;; length: an empty one is the empty column, as the direct call gives it
+(set Z (as 'I64 []))
+(at (select {r: (if (> (count i) 99) (+ i 1) Z) from: T}) 'r) -- Z
+(at (select {r: (if (> (count i) 99) i [1 2]) from: T}) 'r) -- [1 2]
+(update {r: (if (> (count i) 99) i [1 2]) from: T}) !- length
+;; a taken column of another type than the `if`'s, over no rows too
+(set F (table [i f] (list [3 1 4 1] [1.5 2.5 0N 4.5])))
+(at (select {r: (if (> (count i) 99) 1.5 i) from: (take F 0)}) 'r) -- (as 'F64 [])
+(at (update {r: (if (> (count i) 99) 1.5 i) from: (take F 0)}) 'r) -- (as 'F64 [])
+;; beside an untaken arm that raises, as beside a valid arm in its place
+(at (select {r: (if (> (count i) 99) (+ f "zq2085") i) from: F}) 'r) -- (at (select {r: (if (> (count i) 99) f i) from: F}) 'r)
+(at (select {r: (if (> (count i) 0) i (+ f "zq2085")) from: F}) 'r) -- (at (select {r: (if (> (count i) 0) i f) from: F}) 'r)
+;; the untaken arm's length plays no part beside a taken column
+(at (select {r: (if (> (count i) 99) [1.5 2.5] i) from: F}) 'r) -- [3.0 1.0 4.0 1.0]
+(at (select {r: (if (> (count i) 0) i [1.5 2.5]) from: F}) 'r) -- [3.0 1.0 4.0 1.0]
+;; a taken arm of one value is the direct call's one value, as the if's type
+(at (select {r: (if (> (count i) 99) (+ f "zq2085") 1) from: F}) 'r) -- [1.0]
+
+;; update gives what the select and the direct call give: an untaken arm
+;; the planner has no node for takes no part, and a taken arm's error is
+;; the direct call's, never nyi
+(set U (table [i y] (list [3 1 4 1] ['p 'q 'p 'q])))
+(at (update {r: (if (> (count i) 99) (+ i (raise "boom")) i) from: U}) 'r) -- [3 1 4 1]
+(at (update {r: (if (> (count i) 99) (at i "zq2085") i) from: U}) 'r) -- [3 1 4 1]
+(update {r: (if (> (count i) 99) i (* i "p")) from: U}) !- type
+(if (> (count (at U 'i)) 99) (at U 'i) (* (at U 'i) "p")) !- type
+(update {r: (if (> (count i) 99) i (+ i [1 2])) from: U}) !- length
+(try (update {r: (if (> (count i) 99) i (+ i (raise "boom"))) from: U}) (fn [e] e)) -- "boom"
+(at (update {r: (if (> i 2) (* i 2) i) from: U}) 'r) -- [6 1 8 1]
+
+;; an untaken arm that refused its operands (a condition of text) leaves
+;; the query as a valid arm in its place does
+(set V (table [i s] (list [3 1 4 1] (list "a" "b" "c" "d"))))
+(try (update {r: (+ (if (> (count i) 99) (if s 1 2) 0) (if (> i 2) i [1 2])) from: V}) (fn [e] (at e 'code))) -- (try (update {r: (+ (if (> (count i) 99) 5 0) (if (> i 2) i [1 2])) from: V}) (fn [e] (at e 'code)))

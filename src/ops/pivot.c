@@ -1876,6 +1876,25 @@ static ray_t* if_arm_lengths(ray_graph_t* g, ray_op_t* op, ray_t* cond,
     return NULL;
 }
 
+/* An arm a scalar condition does not take that raises (#2085), beside a
+ * taken arm `tk` that is one value or of another type than the `if`'s:
+ * the interpreter's `if` never evaluates it, so its error is no answer.
+ * The taken arm stands for both, as for an arm no row needs
+ * (if_arm_lengths); the fill converts it to the `if`'s type as it would
+ * beside a valid arm.  The refusal flag goes back to `refused`, its value
+ * before the arm ran, so the `if` answers as with a valid arm in that
+ * place.  With no taken arm to stand for it, the error stands (false: *un
+ * is left as it is). */
+__attribute__((noinline, cold))
+static bool if_untaken_err(ray_graph_t* g, ray_t** un, ray_t* tk, bool refused) {
+    if (!*un || !tk || RAY_IS_ERR(tk)) return false;
+    ray_error_free(*un);
+    ray_retain(tk);
+    *un = tk;
+    g->if_refused = refused;
+    return true;
+}
+
 static ray_t* exec_if_eager(ray_graph_t* g, ray_op_t* op, ray_t* cond_in) {
     /* cond = inputs[0], then = inputs[1], else_id stored in ext->third_in */
     ray_t* cond_v = cond_in ? cond_in : exec_node(g, op_child(g, op, 0));
@@ -1891,20 +1910,40 @@ static ray_t* exec_if_eager(ray_graph_t* g, ray_op_t* op, ray_t* cond_in) {
         else if (cond_v->len == 1 && if_cond_type_ok(cond_v->type))
             untaken = if_cond_cell(cond_v, 0) ? 2 : 1;
     }
-    ray_t* then_v = if_exec_arm(g, op_child(g, op, 1), untaken == 1, cond_v, 1);
-    ray_t* else_v = if_exec_arm(g, op_node(g, else_id), untaken == 2, cond_v, 0);
+    /* A scalar condition's arm is the answer, as the interpreter's `if`
+     * gives it, when it is a column of the planned type: the other arm is
+     * never run (#2085), and its length plays no part, so an empty taken
+     * arm is the empty column (over no rows too) and a taken arm of
+     * another length than the other is not read past (#2085).  A taken
+     * arm that is one value needs the other arm's length for the fill. */
+    ray_op_t* then_op = op_child(g, op, 1);
+    ray_op_t* else_op = op_node(g, else_id);
+    ray_t* then_v = untaken == 1 ? NULL : if_exec_arm(g, then_op, false, cond_v, 1);
+    ray_t* else_v = untaken == 2 ? NULL : if_exec_arm(g, else_op, false, cond_v, 0);
+    bool refused = g->if_refused;
+    if (untaken) {
+        ray_t* tk = untaken == 1 ? else_v : then_v;
+        if (tk && !RAY_IS_ERR(tk) && !ray_is_atom(tk) && tk->len != 1 && tk->type == op->out_type) {
+            ray_release(cond_v);
+            return tk;
+        }
+        if (untaken == 1) then_v = if_exec_arm(g, then_op, true, cond_v, 1);
+        else else_v = if_exec_arm(g, else_op, true, cond_v, 0);
+    }
 
     if (!cond_v || RAY_IS_ERR(cond_v)) {
         if (then_v && !RAY_IS_ERR(then_v)) ray_release(then_v);
         if (else_v && !RAY_IS_ERR(else_v)) ray_release(else_v);
         return cond_v;
     }
-    if (!then_v || RAY_IS_ERR(then_v)) {
+    if ((!then_v || RAY_IS_ERR(then_v)) &&
+        !(untaken == 1 && if_untaken_err(g, &then_v, else_v, refused))) {
         ray_release(cond_v);
         if (else_v && !RAY_IS_ERR(else_v)) ray_release(else_v);
         return then_v;
     }
-    if (!else_v || RAY_IS_ERR(else_v)) {
+    if ((!else_v || RAY_IS_ERR(else_v)) &&
+        !(untaken == 2 && if_untaken_err(g, &else_v, then_v, refused))) {
         ray_release(cond_v); ray_release(then_v);
         return else_v;
     }
@@ -1919,9 +1958,27 @@ static ray_t* exec_if_eager(ray_graph_t* g, ray_op_t* op, ray_t* cond_in) {
      * full-length BOOL mask, with is_truthy's rule per cell; the
      * selected arm declines all of them, which is why only this arm
      * mattered. */
+    /* A scalar condition's taken arm that is a column (of another type than
+     * the `if`'s, or the other arm raised) sets the length, over no rows
+     * too, and the other arm is not read: a column of another length in
+     * its place is the taken one (#2085). */
+    int64_t taken_len = -1;
+    if (untaken) {
+        ray_t** tk = untaken == 1 ? &else_v : &then_v;
+        ray_t** un = untaken == 1 ? &then_v : &else_v;
+        if (!ray_is_atom(*tk) && (*tk)->len != 1) {
+            taken_len = (*tk)->len;
+            if (!ray_is_atom(*un) && (*un)->len != taken_len) {
+                ray_release(*un);
+                ray_retain(*tk);
+                *un = *tk;
+            }
+        }
+    }
     int64_t branch_len = 1;
     if (!ray_is_atom(then_v) && then_v->len > branch_len) branch_len = then_v->len;
     if (!ray_is_atom(else_v) && else_v->len > branch_len) branch_len = else_v->len;
+    if (taken_len >= 0) branch_len = taken_len;
     if (!ray_is_atom(cond_v) && !if_cond_type_ok(cond_v->type)) {
         int8_t ct = cond_v->type;
         g->if_refused = true;
@@ -1929,7 +1986,7 @@ static ray_t* exec_if_eager(ray_graph_t* g, ray_op_t* op, ray_t* cond_in) {
         return ray_error("type", "if: condition must be boolean, numeric or temporal, got %s",
                          ray_type_name(ct));
     }
-    bool cond_bcast = ray_is_atom(cond_v) || (cond_v->len == 1 && branch_len > 1);
+    bool cond_bcast = ray_is_atom(cond_v) || (cond_v->len == 1 && branch_len > 1) || taken_len >= 0;
     if (cond_bcast || cond_v->type != RAY_BOOL) {
         int64_t n = cond_bcast ? branch_len : cond_v->len;
         ray_t* mask = ray_vec_new(RAY_BOOL, n);
