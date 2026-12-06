@@ -1093,6 +1093,54 @@ static __attribute__((noinline, cold)) ray_t* vm_symbol_call(ray_t* sym, ray_t* 
 
 static ray_t* vm_prof_eval(ray_t* ast, ray_t* self, int32_t ip);
 
+/* OP_CLEARENV: the n slots from *slots are released and emptied, a scoped
+ * `do`'s locals as it ends, or as it starts again in a loop (#2060). */
+static __attribute__((noinline, cold)) void vm_clear_slots(ray_t** slots, uint8_t n) {
+    for (uint8_t i = 0; i < n; i++) {
+        if (slots[i]) ray_release(slots[i]);
+        slots[i] = NULL;
+    }
+}
+
+/* OP_LOADENVC: spec is the name then its visible slots, innermost first
+ * (#2060).  The first bound one is the value, as the tree walker finds the
+ * innermost frame binding the name; with none bound, the name resolves as
+ * an empty `let` slot's does, or, for a closure's capture (the name given
+ * as -1 - name), is NULL.  The value goes in *out, its row flag in
+ * *out_rows, and NULL is returned; or the error, owned. */
+static __attribute__((noinline, cold)) ray_t* vm_load_shadowed(ray_t* spec, ray_t** slots,
+                                                               uint8_t* rows, ray_t** out,
+                                                               uint8_t* out_rows) {
+    const int64_t* ids = (const int64_t*)ray_data(spec);
+    for (int64_t i = 1; i < spec->len; i++) {
+        ray_t* val = slots[ids[i]];
+        if (!val) continue;
+        if (ray_is_lazy(val)) {
+            val = ray_lazy_materialize(val);
+            slots[ids[i]] = NULL;
+            if (!val || RAY_IS_ERR(val))
+                return val ? val : ray_error("type", "lambda: a lazy local answered no value");
+            slots[ids[i]] = val;
+        }
+        ray_retain(val);
+        *out = val;
+        *out_rows = rows[ids[i]];
+        return NULL;
+    }
+    if (ids[0] < 0) {   /* a capture's: the slot stays empty */
+        *out = NULL;
+        *out_rows = 0;
+        return NULL;
+    }
+    uint8_t val_rows = 0;
+    ray_t* val = ray_env_resolve_compiled(ids[0], &val_rows);
+    if (!val) return undefined_name_error(ids[0]);
+    if (RAY_IS_ERR(val)) return val;
+    *out = val;
+    *out_rows = val_rows;
+    return NULL;
+}
+
 /* OP_SYMHEAD once the head, *top on the stack, gave a symbol (#2026): ops
  * are its operands, slots and rows the frame's locals, at the opcode's
  * offset.  The call runs on the tree walker in a window binding the locals,
@@ -6257,6 +6305,8 @@ static ray_t* vm_exec_rows(ray_t* lambda, ray_t** call_args, int64_t argc,
         [OP_LOADB]         = &&op_loadb,
         [OP_LOADB_W]       = &&op_loadb_w,
         [OP_SYMHEAD]       = &&op_symhead,
+        [OP_CLEARENV]      = &&op_clearenv,
+        [OP_LOADENVC]      = &&op_loadenvc,
     };
 
     /* Arity check before allocating VM state */
@@ -6609,6 +6659,23 @@ op_symhead: {
                                  ip - 1, &vm.ps[vm.sp - 1], &vm.rows[vm.sp - 1]);
     if (RAY_UNLIKELY(err != NULL)) { vm.sp--; vm_err_obj = err; goto vm_error; }
     ip += 6 + (int16_t)((code[ip + 4] << 8) | code[ip + 5]);
+    DISPATCH();
+}
+
+op_clearenv: {
+    vm_clear_slots(&vm.ps[vm.fp + code[ip]], code[ip + 1]);
+    ip += 2;
+    DISPATCH();
+}
+
+op_loadenvc: {
+    uint16_t idx = (uint16_t)((code[ip] << 8) | code[ip + 1]);
+    ip += 2;
+    if (vm.sp >= VM_STACK_SIZE) goto vm_error_limit;
+    ray_t *err = vm_load_shadowed(cpool[idx], &vm.ps[vm.fp], &vm.rows[vm.fp],
+                                  &vm.ps[vm.sp], &vm.rows[vm.sp]);
+    if (RAY_UNLIKELY(err != NULL)) { vm_err_obj = err; goto vm_error; }
+    vm.sp++;
     DISPATCH();
 }
 

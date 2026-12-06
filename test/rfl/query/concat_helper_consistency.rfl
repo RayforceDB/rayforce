@@ -78,7 +78,7 @@ G -- 700
 ;; let after a raise, or a function value a builtin calls
 (set pidG (fn [x] x))
 (set G 0)
-(set bumpL (fn [v] (let g pidG) (times 2 (do (g v) (let g (fn [y] (bump y))))) 0))
+(set bumpL (fn [v] (let g pidG) (times 2 (g v) (let g (fn [y] (bump y)))) 0))
 (at (update {r: (+ (bumpL x) (hg x)) by: k from: TG}) 'r) -- [121 224 327 430 533 636 719 121 224 327 430 533 636 719 121 224 327 430 533 636]
 (set G 0)
 (set bumpT (fn [v] (let g (fn [y] (bump y))) (try (do (raise "x") (let g pidG)) (fn [e] 0)) (g v) 0))

@@ -8,7 +8,7 @@ that column.
 ## Global and local bindings
 
 `set` binds a global name. `let` binds in the current frame: the top level, a
-function call, or an interpreted `do` block. Function parameters are local to
+function call, or a `do` block. Function parameters are local to
 that call. At the top level `let` binds a global, so a restricted IPC request
 (`-U`) is refused it with `access`, as it is `set`; a restricted request
 binds only in frames it opens itself.
@@ -20,12 +20,20 @@ x                                 ; 10
 ((fn [x] x) 30)                  ; 30
 ```
 
-At the top level, interpreted `do` pushes a frame, as the example shows. A
-compiled function body runs `do` inline: a `let` inside it can rebind a
-parameter and remain visible after the `do`:
+`do` pushes a frame, as the example shows, at the top level and inside a
+function alike. A `let` inside it hides a binding of the same name outside
+it, a parameter or an earlier `let` included, until the `do` ends; before
+that `let` runs, the `do` still sees the outer binding. After the `do` the
+name is what it was: the outer binding, else the global, else a name error.
+This holds for a `do` passed as an argument and for one run again by a loop,
+which starts with none of its earlier pass's `let`s
+([#2060](https://github.com/RayforceDB/rayforce/issues/2060)):
 
 ```lisp
-((fn [x] (do (let x 20)) x) 10) ; 20
+((fn [x] (do (let x 20)) x) 10)                 ; 10
+((fn [] (do (let b 3) (do (let b 99)) b)))     ; 3
+((fn [] (let b 3) (+ (do (let b 99) b) b)))    ; 102
+((fn [] (do (let z 5)) z))                      ; name error: 'z' undefined
 ```
 
 ## A name in call position

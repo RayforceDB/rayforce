@@ -6669,14 +6669,35 @@ static void wv_scope_begin(wv_scope_t* sc, ray_t* params, ray_t* tbl, const wv_s
  * its lets reach the forms after them in the `do`, and the names stay
  * dropped in `s` after it, as wv_drop_nested left them */
 static bool wv_head_is_let_in(ray_t* h, const wv_scope_t* sc);
-/* Does the `do` call `e` hold a `let` among its forms before the last? */
+static const void* wv_head_native(ray_t* h, const wv_scope_t* sc);
+/* Does `e` hold a `let`, outside a lambda literal or a quote? */
+static bool wv_has_let(ray_t* e, const wv_scope_t* sc, int depth) {
+    if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len < 1 || depth > WV_MAX_DEPTH)
+        return false;
+    ray_t** es = (ray_t**)ray_data(e);
+    ray_t* h = es[0];
+    if (h && h->type == -RAY_SYM && !(h->attrs & ATTR_QUOTED)) {
+        if (wv_head_is_let_in(h, sc)) return true;
+        const void* nat = wv_head_native(h, sc);
+        if (nat == (const void*)ray_fn || nat == (const void*)ray_quote_fn) return false;
+    }
+    for (int64_t i = 1; i < e->len; i++)
+        if (wv_has_let(es[i], sc, depth + 1)) return true;
+    return false;
+}
+
+/* Does the `do` call `e` hold a `let` among its forms before the last, or
+ * one nested in any of its forms?  Its forms are then walked as statements,
+ * each one's nested `let`s dropped before it is read: the `do`'s frame
+ * holds them (#2060), so the walk outside it does not drop them. */
 static bool wv_do_has_let(ray_t* e, const wv_scope_t* sc) {
     ray_t** es = (ray_t**)ray_data(e);
-    for (int64_t i = 1; i + 1 < e->len; i++) {
+    for (int64_t i = 1; i < e->len; i++) {
         ray_t* st = es[i];
         if (st && st->type == RAY_LIST && !(st->attrs & ATTR_QUOTED) && st->len == 3 &&
-            wv_head_is_let_in(((ray_t**)ray_data(st))[0], sc))
+            i + 1 < e->len && wv_head_is_let_in(((ray_t**)ray_data(st))[0], sc))
             return true;
+        if (wv_has_let(st, sc, 0)) return true;
     }
     return false;
 }
@@ -6775,28 +6796,32 @@ static bool wv_head_is_let(ray_t* h) {
  * does not derive from the arguments.  Not inside a lambda literal or a
  * quote, which keep their own; `skip_top`: `e` is a `let` statement whose own
  * name the caller tracks.  False when there are too many names to track. */
-static bool wv_drop_nested_as(ray_t* e, wv_scope_t* sc, bool skip_top, int depth, bool as);
+static bool wv_drop_nested_as(ray_t* e, wv_scope_t* sc, bool skip_top, int depth, bool as, bool in_do);
 static bool wv_drop_nested(ray_t* e, wv_scope_t* sc, bool skip_top, int depth) {
-    return wv_drop_nested_as(e, sc, skip_top, depth, false);
+    return wv_drop_nested_as(e, sc, skip_top, depth, false, false);
 }
 /* wv_drop_nested for helper_result_one_value: such a name is rows */
 static bool wv_drop_nested_rows(ray_t* e, wv_scope_t* sc, bool skip_top, int depth) {
-    return wv_drop_nested_as(e, sc, skip_top, depth, true);
+    return wv_drop_nested_as(e, sc, skip_top, depth, true, false);
 }
-static bool wv_drop_nested_as(ray_t* e, wv_scope_t* sc, bool skip_top, int depth, bool as) {
+/* `in_do`: inside a `do`, whose `let`s end with it (#2060) and so bind
+ * nothing past it; its forms are walked as statements where it is read
+ * (wv_do_has_let).  A `set` there still binds past it. */
+static bool wv_drop_nested_as(ray_t* e, wv_scope_t* sc, bool skip_top, int depth, bool as, bool in_do) {
     if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len < 1 || depth > WV_MAX_DEPTH) return true;
     ray_t** es = (ray_t**)ray_data(e);
     ray_t* h = es[0];
     if (h && h->type == -RAY_SYM && !(h->attrs & ATTR_QUOTED)) {
         const void* nat = wv_head_native(h, sc);
         if (nat == (const void*)ray_fn || nat == (const void*)ray_quote_fn) return true;
-        if ((nat == (const void*)ray_set_fn || wv_head_is_let_in(h, sc)) &&
+        if (nat == (const void*)ray_do_fn) in_do = true;
+        if ((nat == (const void*)ray_set_fn || (!in_do && wv_head_is_let_in(h, sc))) &&
             e->len == 3 && es[1]->type == -RAY_SYM && !skip_top &&
             !wv_name_set(sc, es[1]->i64, as))
             return false;
     }
     for (int64_t i = 1; i < e->len; i++)
-        if (!wv_drop_nested_as(es[i], sc, false, depth + 1, as)) return false;
+        if (!wv_drop_nested_as(es[i], sc, false, depth + 1, as, in_do)) return false;
     return true;
 }
 

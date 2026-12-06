@@ -85,13 +85,13 @@
 (return 5) -- 5
 
 ;; every call of a closure runs the same compiled body: a let inside do
-;; writes the function's slot on the first call as on the next
+;; leaves the function's slot on the first call as on the next (#2060)
 (set mkd (fn [k] (fn [] (let r 0) (do (let r k)) r)))
 (set d1 (mkd 5))
-(list (d1) (d1) (d1)) -- [5 5 5]
-(set mkq (fn [k] (fn [n] (let r 0) (do (let r k)) (if (== n 0) r (+ r (self (- n 1)))))))
+(list (d1) (d1) (d1)) -- [0 0 0]
+(set mkq (fn [k] (fn [n] (let r 0) (do (let r k)) (if (== n 0) r (+ r (+ k (self (- n 1))))))))
 (set rr (mkq 10))
-(list (rr 2) (rr 2) (rr 2)) -- [30 30 30]
+(list (rr 2) (rr 2) (rr 2)) -- [20 20 20]
 ;; a let of a builtin name that did not run leaves the builtin
 (set fc (fn [flag xs] (if flag (let count (fn [v] 42)) 0) (count xs)))
 (fc false [1 2 3]) -- 3
@@ -184,8 +184,12 @@
 (list (gw 1) pw (rdw)) -- [5 100 100]
 (set pw 200)
 (list pw (rdw)) -- [200 200]
-(set fw2 (fn [x] (eval (do (let x 10) 0)) x))
+(set fw2 (fn [x] (eval (+ (let x 10) 0)) x))
 (fw2 1) -- 10
+;; one in a `do` there ends with that `do` (#2060)
+(set fw2d (fn [x] (eval (do (let x 10) 0)) x))
+(fw2d 1) -- 1
+(do (let x 1) (eval (do (let x 10) 0)) x) -- 1
 (set xw 100)
 (set rxw (fn [] xw))
 (set fw3 (fn [x] (eval (rxw))))
