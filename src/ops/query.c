@@ -30732,6 +30732,28 @@ static bool call_reads_group_whole(ray_t* e, ray_t* tbl) {
         for (int64_t i = 1; i < e->len; i++)
             if (expr_refs_row_column(es[i], tbl)) return true;
     }
+    /* map or pmap of one collection, a column's values: the function is
+     * called on each value of the (kept) column, as outside a query, and
+     * the call gives one value per row.  A row's cell of a column of
+     * numbers, symbols, times or strings is an atom, which map refuses, so
+     * the column is read whole; a LIST column's cell is a collection, and
+     * is left to the row (#2103). */
+    if (fn->type == RAY_VARY && e->len == 3 &&
+        ((const void*)(uintptr_t)fn->i64 == (const void*)ray_map_fn ||
+         (const void*)(uintptr_t)fn->i64 == (const void*)ray_pmap_fn)) {
+        /* a plain name, the common form: one lookup of the column */
+        ray_t* a = es[2];
+        if (a && a->type == -RAY_SYM && !(a->attrs & ATTR_QUOTED) && !ray_sym_is_dotted(a->i64)) {
+            ray_col_meta_t m;
+            if (ray_env_has_lexical_local(a->i64) || !ray_table_col_meta(tbl, a->i64, &m))
+                return false;
+            int8_t t = m.enc ? (RAY_IS_PARTED(m.type) ? (int8_t)RAY_PARTED_BASETYPE(m.type) : m.type)
+                             : query_col_base_type(ray_table_col(tbl, a->i64));
+            return t != RAY_LIST;
+        }
+        return expr_refs_row_column(es[2], tbl) && src_is_column_shaped(es[2], tbl, 0) &&
+               !expr_reads_list_col(es[2], tbl, 0);
+    }
     return false;
 }
 
@@ -30748,7 +30770,9 @@ static bool call_is_fold_or_at(ray_t* e) {
 
 /* Is `e` itself such a call giving one value: fold, or at at an index that
  * is an atom written in place or reads no row column outside an aggregate,
- * ((at v (- (count v) 1)))? */
+ * ((at v (- (count v) 1)))?  A map of a column passes too; its one caller
+ * (update_agg_is_cell) asks only when the function is a LIST column, which
+ * map refuses with type either way (#2103). */
 static bool expr_group_scalar(ray_t* e, ray_t* tbl) {
     if (!call_reads_group_whole(e, tbl)) return false;
     ray_t** es = (ray_t**)ray_data(e);
