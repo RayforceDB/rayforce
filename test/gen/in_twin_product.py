@@ -14,7 +14,10 @@ body headed by a builtin no parameter, column or local hides, and no form
 that binds a name, runs statements or nests a query; no other name bound by
 a local of the query's frame; a keyless select or update output (no by:).
 
-Usage:
+Two spellings: a lambda whose body calls in (#2054), and a lambda called
+inside in's atom (#2063), whose twin is the atom it stands for.
+
+Usage (each takes --spell=body or --spell=atom to keep one spelling):
   in_twin_product.py run BASE_BIN OUT_DIR          answers of the base build
   in_twin_product.py check BASE_DIR FIX_BIN [BASE_BIN]
                                                    a build against them; with
@@ -231,9 +234,77 @@ def cells():
                                 for sess in SESSIONS:
                                     take = argok and bodyok and ctx_ok and raise_ok(stmts[-1], params, al, scope, sess)
                                     cid = '|'.join([C, scope, pa, pb, bname, '+'.join(a[0] for a in al), ctx, tb, sess])
-                                    yield dict(id=cid, scope=scope, sess=sess, take=take,
+                                    yield dict(id=cid, spell='body', scope=scope, sess=sess, take=take,
                                                form=tmpl.replace('TB', tb).replace('X', lam),
                                                twin=tmpl.replace('TB', tb).replace('X', twin) if twin else None)
+
+# ---- #2063: a call of a lambda written in place inside in's atom --------
+def atom_bodies(C, pa):
+    atom, other, vec = COLS[C]
+    yield 'id',      [pa], [pa], True
+    yield 'first',   [pa], ['(first %s)' % pa], True
+    yield 'const',   [],   [atom], True
+    yield 'if',      [pa], ['(if (> (count %s) 0) %s %s)' % (pa, pa, other)], True
+    yield 'colread', [pa], ['(first %s)' % C], True
+    yield 'two',     [pa, 'w'], [pa], True
+    yield 'let',     [pa], ['(let w2 %s)' % pa, 'w2'], False
+    yield 'effect',  [pa], ['(do (set cnt (+ cnt 10)) %s)' % pa], False
+    yield 'stmts',   [pa], ['(set zz 1)', pa], False
+    yield 'nested',  [pa], ['((fn [w3] w3) %s)' % pa], False
+    yield 'local',   [pa], ['(first z)'], True
+
+ATOM_PLACES = {  # where the call stands: (template over L and C, the atom of in?)
+    'direct':  ('(in L C)', True),
+    'notin':   ('(not-in L C)', True),
+    'deep':    ('(in (first (list L)) C)', True),
+    'colpos':  ('(in ATOM ((fn [w4] w4) C))', False),
+    'computed': ('(in CALLEE C)', False),   # a computed head naming the lambda: not taken
+}
+
+def atom_cells():
+    for C in COLS:
+        atom, other, vec = COLS[C]
+        for scope in SCOPES:
+            for pa in ('v', C):
+                for bname, params, stmts, builtin in atom_bodies(C, pa):
+                    if bname == 'local' and scope != 'fn':
+                        continue
+                    al_all = list(args(C, scope))
+                    if not params:
+                        arglists = [[]]
+                    elif len(params) == 1:
+                        arglists = [[a] for a in al_all]
+                    else:
+                        arglists = [[a, b] for a in al_all for b in al_all if b[0] in ('vec', 'eff', 'novalue')]
+                    for al in arglists:
+                        lam = '((fn [%s] %s)%s)' % (' '.join(params), ' '.join(stmts), ''.join(' ' + a[1] for a in al))
+                        body_twin = subst(stmts[-1], params, [a[1] for a in al]) if len(stmts) == 1 and '(fn ' not in stmts[-1] else None
+                        argok = all(a[2] for a in al)
+                        bodyok = builtin and len(stmts) == 1 and bname != 'local'
+                        for place, (ptmpl, is_atom) in ATOM_PLACES.items():
+                            if place == 'colpos':
+                                if bname != 'id' or len(al) != 1 or al[0][0] != 'atom':
+                                    continue
+                                x = ptmpl.replace('ATOM', atom).replace('C', C)
+                                xt = None
+                            elif place == 'computed':
+                                head = '(first (list (fn [%s] %s)))' % (' '.join(params), ' '.join(stmts))
+                                callee = '(%s%s)' % (head, ''.join(' ' + a[1] for a in al))
+                                x = ptmpl.replace('CALLEE', callee).replace(' C)', ' %s)' % C)
+                                xt = None
+                            else:
+                                x = ptmpl.replace('L', lam).replace(' C)', ' %s)' % C)
+                                xt = ptmpl.replace('L', body_twin).replace(' C)', ' %s)' % C) if body_twin else None
+                            for ctx, (tmpl, ctx_ok) in CONTEXTS.items():
+                                for tb in TABLES:
+                                    for sess in SESSIONS:
+                                        take = argok and bodyok and ctx_ok and is_atom and \
+                                            raise_ok(stmts[-1], params, al, scope, sess)
+                                        cid = '|'.join(['atom', C, scope, pa, bname, '+'.join(a[0] for a in al) or '-',
+                                                        place, ctx, tb, sess])
+                                        yield dict(id=cid, spell='atom', scope=scope, sess=sess, take=take,
+                                                   form=tmpl.replace('TB', tb).replace('X', x),
+                                                   twin=tmpl.replace('TB', tb).replace('X', xt) if xt else None)
 
 def probe(q, scope):
     body = '(do (set cnt 0) (set RR %s) (format "%%" (list RR cnt)))' % q
@@ -301,9 +372,17 @@ def histories(binary, cs, root):
 def expect(c, base):
     return base.get((c['id'], 'twin' if c['take'] else 'form'))
 
+def all_cells():
+    yield from cells()
+    yield from atom_cells()
+
 def main():
+    spell = None   # --spell=body (#2054) or --spell=atom (#2063); both when absent
+    for a in [a for a in sys.argv if a.startswith('--spell=')]:
+        spell = a.split('=', 1)[1]
+        sys.argv.remove(a)
     cmd = sys.argv[1]
-    cs = list(cells())
+    cs = [c for c in all_cells() if not spell or c['spell'] == spell]
     if cmd == 'run':
         root = os.path.join(sys.argv[3], 'parted')
         save(sys.argv[3], run(sys.argv[2], cs, root))
