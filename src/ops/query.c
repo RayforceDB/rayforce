@@ -42861,6 +42861,23 @@ static ray_t* update_strip_inert_do(ray_t* e, ray_t* tbl, int depth) {
     return out;
 }
 
+/* Does `e` hold an `if` (the builtin its head holds) with a condition
+ * that is not one value of the rows (expr_one_value), such as (> i 2)?
+ * Only such an `if` needs the interpreter's pass row by row: one whose
+ * conditions are all one value, such as (> (count i) 99), tests that one
+ * value over the whole columns, as the select and the direct call do
+ * (#2085).  A quoted form is no call. */
+static bool update_if_reads_row(ray_t* e, ray_t* tbl, int depth) {
+    if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len == 0 || depth > 256) return false;
+    ray_t** es = (ray_t**)ray_data(e);
+    if (e->len >= 3 && select_head_is_builtin(es[0], "if"))
+        for (int64_t i = 1; i < e->len - 1; i += 2)
+            if (!expr_one_value(es[i], tbl, 0)) return true;
+    for (int64_t i = 0; i < e->len; i++)
+        if (update_if_reads_row(es[i], tbl, depth + 1)) return true;
+    return false;
+}
+
 static ray_t* update_eval_on_impl(ray_t* sub, ray_t* expr, bool expand, bool* dag_declined,
                                   ray_t* mask) {
     ray_t* out = NULL;
@@ -42912,7 +42929,8 @@ static ray_t* update_eval_on_impl(ray_t* sub, ray_t* expr, bool expand, bool* da
          * columns, and whole-column verbs (.idx.hash, distinct, ...) and
          * aggregates need the whole column; only `if` is not — it tests one
          * truth value — so an `if` over a column goes per row. */
-        int per_row = expr_contains_call_named(expr, "if", 2) && expr_refs_row_column(expr, sub);
+        int per_row = expr_contains_call_named(expr, "if", 2) && expr_refs_row_column(expr, sub) &&
+                      update_if_reads_row(expr, sub, 0);
         /* a concat with a symbol operand is the direct call on the whole
          * column, however the operand is written, as in a select (#2051) */
         if (per_row && (expr_is_sym_concat_pair(expr, sub) || expr_helper_is_sym_concat_pair(expr, sub)))

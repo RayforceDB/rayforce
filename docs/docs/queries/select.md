@@ -144,7 +144,8 @@ that also has a `v`, the nested `v` is `u`'s, and the count is of the nested
 result, the same in every group. A name only the outer table has is the
 outer column there, and so is a name in its `where:` that only one of its
 outputs has.  Arithmetic on a symbol — a literal or a symbol column — is a `type`
-error inside a select, as it is outside.
+error inside a select, as it is outside, and so is arithmetic on a string,
+whatever symbols are interned ([#2085](https://github.com/RayforceDB/rayforce/issues/2085)).
 
 Equality (`==`) and inequality (`!=`) between a non-null symbol and a
 non-null numeric or boolean value also raise `type`, rather than comparing
