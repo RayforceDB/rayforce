@@ -197,6 +197,13 @@ bool      ray_env_in_query_helper(bool* named);
 void      ray_env_bind_query_only(int64_t sym_id, ray_t* fn);
 /* The query-only builtin a call head names (owned), or NULL. */
 ray_t*    ray_env_query_only_head(int64_t sym_id);
+ray_t*    ray_env_head_builtin(int64_t sym_id, bool in_callee);
+ray_t*    ray_env_get_head(int64_t sym_id);
+/* The name's global still holds the builtin registration put there (no
+ * user write to it). */
+bool      ray_env_global_builtin(int64_t sym_id);
+/* That builtin, owned, or NULL when the global no longer holds it. */
+ray_t*    ray_env_builtin_global(int64_t sym_id);
 
 /* The global names bound directly to the in or not-in builtin (#2008),
  * for the query gates that look for a membership call without resolving
@@ -276,6 +283,9 @@ ray_t*    ray_env_capture_locals(void);
 /* The same, also returning the captures' row flags (RAY_U8, owned, NULL
  * when none is set) and the serial of the innermost query frame (0 if
  * none): the flags are meaningful only under that frame. */
+/* A capture flag's bit for a query's column (its row flag is 1 besides):
+ * read as row provenance, the flag is taken without it. */
+#define RAY_CAP_COLUMN 0x80
 ray_t*    ray_env_capture_locals_rows(ray_t** flags, uint32_t* serial);
 ray_err_t ray_env_push_capture(ray_t* capture, ray_t* flags, uint32_t serial);
 /* Serial of the innermost query frame, 0 outside queries. */

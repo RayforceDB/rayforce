@@ -329,6 +329,12 @@ void ray_compile_reset(void);
 ray_span_t ray_bc_dbg_get(ray_t* dbg, int32_t ip);
 /* The name a call's head was, for the call opcode at ip, or 0 (#2012). */
 int64_t ray_bc_head_name(ray_t* bc, int32_t ip);
+/* What a call head's name was to the compiled body (ray_bc_head): bound
+ * nowhere in it, a parameter or a `let`, or a closure's capture. */
+#define RAY_BC_HEAD_NAME    0
+#define RAY_BC_HEAD_LOCAL   1
+#define RAY_BC_HEAD_CAPTURE 2
+int64_t ray_bc_head(ray_t* bc, int32_t ip, int* kind);
 
 /* Print a ray_t value to a FILE stream. */
 void ray_lang_print(FILE* fp, ray_t* val);

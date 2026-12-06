@@ -1423,6 +1423,16 @@ static bool tbl_has_col(ray_t* tbl, int64_t sym) {
     return ray_table_col_meta(tbl, sym, &m);
 }
 
+/* Does a column of `tbl` hide the name `sym` as a call's head?  Only
+ * when the name's global is not the builtin registration put there: a
+ * builtin wins over a column of its name in head position on every route
+ * (#2072), as the evaluator calls it (ray_env_head_builtin), while a user's
+ * global, an alias of a builtin included, stays hidden (#2070).  The
+ * global is read only for a name a column has. */
+static inline __attribute__((always_inline)) bool query_head_col_hides(ray_t* tbl, int64_t sym) {
+    return tbl_has_col(tbl, sym) && !ray_env_global_builtin(sym);
+}
+
 /* A name, no column of `tbl`, bound to a list: one whole value inside a
  * query, at any length, as a table or a dict is (#1570).  A name bound to
  * a vector is a free vector instead (#1492). */
@@ -2526,7 +2536,7 @@ static bool in_list_set_atoms(ray_graph_t* g, ray_t* set, ray_t*** e_out,
         if (cexpr_env_lookup(g, head->i64)) return false;
         ray_t* b = g->cexpr_helper_depth > 0 ? ray_env_get_lexical_local_callee(head->i64)
                                              : ray_env_get_lexical_local(head->i64);
-        if (!b) b = ray_env_get(head->i64);
+        if (!b) b = ray_env_get_head(head->i64);
         static const char* const list_fn[] = { "list" };
         if (!builtin_named(b, list_fn, 1)) return false;
         from = 1;
@@ -3199,7 +3209,7 @@ static ray_op_t* compile_expr_dag_node(ray_graph_t* g, ray_t* expr) {
             !(g->table && g->table->type == RAY_TABLE &&
               ray_table_col_meta(g->table, head->i64, &hcm))) {
             ray_t* gv = g->cexpr_helper_depth > 0 ? ray_env_get_compiled(head->i64)
-                                                  : ray_env_get(head->i64);
+                                                  : ray_env_get_head(head->i64);
             /* Not a closure: its captures are not in the planner's scope,
              * and a captured name would resolve to a column or a global.
              * Not trusted (.sys.trust): restricted code calls one isolated
@@ -3413,15 +3423,14 @@ static ray_op_t* compile_expr_dag_node(ray_graph_t* g, ray_t* expr) {
          * is left to the evaluator. */
         if (fname_len == 4 && memcmp(fname, "fill", 4) == 0) {
             if (n != 3) return NULL;
-            ray_t* b = ray_env_get(fn_sym);
+            ray_t* b = ray_env_get_head(fn_sym);
             if (!b || b->type != RAY_BINARY ||
                 (ray_binary_fn)(uintptr_t)b->i64 != ray_fill_fn) return NULL;
             /* A column or an earlier output named fill binds before the
              * global on the evaluator, so the head is that value there. */
-            ray_col_meta_t fm;
             if ((g->table && g->table->type == RAY_TABLE &&
-                 ray_table_col_meta(g->table, fn_sym, &fm)) ||
-                sel_alias_lookup(g, fn_sym)) return NULL;
+                 query_head_col_hides(g->table, fn_sym)) ||
+                (sel_alias_lookup(g, fn_sym) && !ray_env_global_builtin(fn_sym))) return NULL;
             ray_op_t* k = compile_expr_dag(g, elems[1]);
             if (!k) return NULL;
             uint32_t k_id = k->id;
@@ -3682,12 +3691,9 @@ static ray_op_t* compile_expr_dag_node(ray_graph_t* g, ray_t* expr) {
          * are removed (#1826). */
         if (n == 2) {
             int64_t field = -1;
-            {
-                ray_col_meta_t shadow;
-                if (!(g->table && g->table->type == RAY_TABLE &&
-                      ray_table_col_meta(g->table, fn_sym, &shadow)))
-                    field = temporal_extract_builtin_field(fn_sym);
-            }
+            if (!(g->table && g->table->type == RAY_TABLE &&
+                  query_head_col_hides(g->table, fn_sym)))
+                field = temporal_extract_builtin_field(fn_sym);
             if (field >= 0) {
                 ray_op_t* col = compile_expr_dag(g, elems[1]);
                 if (!col) return NULL;
@@ -4944,8 +4950,8 @@ static ray_t* query_inline_walk(ray_t* expr, ray_t* tbl,
     ray_t* params = NULL, *body = NULL;
     bool named = false;
     if (es[0]->type == -RAY_SYM && !(es[0]->attrs & ATTR_QUOTED) &&
-        !ray_table_has_col(tbl, es[0]->i64)) {
-        ray_t* fn = ray_env_get(es[0]->i64);
+        !query_head_col_hides(tbl, es[0]->i64)) {
+        ray_t* fn = ray_env_get_head(es[0]->i64);
         /* A closure's body reads its captures; inlined, those names would
          * resolve to columns or globals instead.  Never inline one, however
          * often it has been called (a closure compiles on its second call).
@@ -5332,7 +5338,7 @@ static int expr_helper_arg_reads_column(ray_t* expr, ray_t* tbl, int depth) {
     if (n == 0) return 0;
     if (elems[0] && elems[0]->type == RAY_LIST) return 0;
     if (elems[0] && elems[0]->type == -RAY_SYM && !(elems[0]->attrs & ATTR_QUOTED)) {
-        ray_t* h = ray_env_get(elems[0]->i64);   /* (quote x) is data */
+        ray_t* h = ray_env_get_head(elems[0]->i64);   /* (quote x) is data */
         if (h && h->type == RAY_VARY && (const void*)(uintptr_t)h->i64 == (const void*)ray_quote_fn) return 0;
         /* a helper called reads what its body reads: (fn [v] (f v)) reads
          * f's columns */
@@ -5410,7 +5416,7 @@ static int expr_reads_rows_whole(ray_t* e, ray_t* tbl, bool row, bool in_body, i
         return 0;
     }
     if (!h || h->type != -RAY_SYM || (h->attrs & ATTR_QUOTED)) return 0;   /* a computed head: as before */
-    ray_t* fn = ray_env_get(h->i64);
+    ray_t* fn = ray_env_get_head(h->i64);
     if (!fn) return 0;
     void* fp = (void*)(uintptr_t)fn->i64;
     if (fn->type == RAY_VARY && fp == (void*)ray_quote_fn) return 0;
@@ -5700,7 +5706,7 @@ static bool head_calls_user_fn(ray_t* h) {
     if (!h) return false;
     if (h->type == RAY_LIST) return !(h->attrs & ATTR_QUOTED);
     if (h->type != -RAY_SYM || (h->attrs & ATTR_QUOTED)) return false;
-    ray_t* f = ray_env_get(h->i64);
+    ray_t* f = ray_env_get_head(h->i64);
     return f && f->type == RAY_LAMBDA;
 }
 
@@ -5793,8 +5799,8 @@ static ray_t* agg_arith_rewrite(ray_t* expr, ray_t* tbl,
      * (til (count v)) is each group's til (#1429), not til of the column
      * of counts. */
     if (n > 0 && el[0] && el[0]->type == -RAY_SYM && !(el[0]->attrs & ATTR_QUOTED) &&
-        !tbl_has_col(tbl, el[0]->i64) && !ray_query_rowwise_builtin(el[0]->i64)) {
-        ray_t* hf = ray_env_get(el[0]->i64);
+        !query_head_col_hides(tbl, el[0]->i64) && !ray_query_rowwise_builtin(el[0]->i64)) {
+        ray_t* hf = ray_env_get_head(el[0]->i64);
         if (hf && hf->type >= RAY_UNARY && hf->type <= RAY_VARY && !(hf->attrs & RAY_FN_ATOMIC))
             { *ok = 0; return NULL; }
     }
@@ -5940,7 +5946,7 @@ static int select_fallback_bulk_minmax(ray_t* expr, ray_t* tbl, int64_t nrows) {
     /* min or max by the function the head holds (#1814, #1844): an alias
      * or a parameter holding min is min.  A column of the name is the
      * column, which the evaluator reads, so it takes no bulk path. */
-    if (ray_table_slot(tbl, head->i64)) return 0;
+    if (query_head_col_hides(tbl, head->i64)) return 0;
     ray_t* fn = agg_head_fn(head->i64);
     if (!fn || fn->type != RAY_UNARY) return 0;
     ray_unary_fn native = (ray_unary_fn)(uintptr_t)fn->i64;
@@ -6018,7 +6024,7 @@ static int json_rowwise(ray_t* e, ray_t* tbl) {
     ray_t* head = el[0];
     if (!head || head->type != -RAY_SYM || (head->attrs & ATTR_QUOTED)) return -1;
     /* the builtin the head holds, whatever it is spelled (#1810 review) */
-    ray_t* fn = ray_env_get(head->i64);
+    ray_t* fn = ray_env_get_head(head->i64);
     if (!fn || RAY_IS_ERR(fn) || (fn->type != RAY_UNARY && fn->type != RAY_BINARY && fn->type != RAY_VARY))
         return -1;
     bool json = fn->type == RAY_VARY &&
@@ -6111,14 +6117,16 @@ static bool head_binds_has(const head_binds_t* b, int64_t id) {
 static bool head_reads_no_column(ray_t* h, ray_t* tbl, const head_binds_t* binds, int depth) {
     if (!h) return true;
     if (depth > 16) return false;
-    if (h->type == -RAY_SYM) return !sym_names_col(tbl, h->i64) && !head_binds_has(binds, h->i64);
+    if (h->type == -RAY_SYM)
+        return !(sym_names_col(tbl, h->i64) && !ray_env_global_builtin(h->i64)) && !head_binds_has(binds, h->i64);
     if (h->type == RAY_LAMBDA || h->type == RAY_DICT || builtin_runs_code(h)) return false;
     if (h->type != RAY_LIST || (h->attrs & ATTR_QUOTED) || h->len < 1) return true;
     ray_t** hs = (ray_t**)ray_data(h);
     ray_t* h0 = hs[0];
-    if (!h0 || h0->type != -RAY_SYM || (h0->attrs & ATTR_QUOTED) || sym_names_col(tbl, h0->i64) ||
+    if (!h0 || h0->type != -RAY_SYM || (h0->attrs & ATTR_QUOTED) ||
+        (sym_names_col(tbl, h0->i64) && !ray_env_global_builtin(h0->i64)) ||
         head_binds_has(binds, h0->i64)) return false;
-    ray_t* fn = ray_env_get(h0->i64);
+    ray_t* fn = ray_env_get_head(h0->i64);
     if (!fn || RAY_IS_ERR(fn)) return false;
     if (fn->type == RAY_VARY && (const void*)(uintptr_t)fn->i64 == (const void*)ray_quote_fn) return true;
     if (fn->type == RAY_LAMBDA) {
@@ -6454,7 +6462,7 @@ static ray_t* query_name_computed_heads(ray_t* e, ray_t* tbl, const head_binds_t
     /* Under by: an aggregate's arguments are left as written: there the
      * aggregate reads each group's rows of its operand already (#1807). */
     if (binds && binds->builtins_only && es[0] && es[0]->type == -RAY_SYM && !(es[0]->attrs & ATTR_QUOTED) &&
-        fn_is_planner_agg(ray_env_get(es[0]->i64))) return NULL;
+        fn_is_planner_agg(ray_env_get_head(es[0]->i64))) return NULL;
     ray_t* out = NULL;
     for (int64_t i = 0; i < e->len; i++) {
         ray_t* sub = NULL;
@@ -6462,7 +6470,7 @@ static ray_t* query_name_computed_heads(ray_t* e, ray_t* tbl, const head_binds_t
             /* the head just written as an aggregate's name: its arguments
              * are an aggregate's */
             ray_t* h = ((ray_t**)ray_data(out))[0];
-            if (h && h->type == -RAY_SYM && fn_is_planner_agg(ray_env_get(h->i64))) break;
+            if (h && h->type == -RAY_SYM && fn_is_planner_agg(ray_env_get_head(h->i64))) break;
         }
         if (i == 0 && es[0] && es[0]->type == RAY_LIST) {
             ray_t* cf = query_computed_head_fn(es[0], tbl, binds);
@@ -6476,8 +6484,8 @@ static ray_t* query_name_computed_heads(ray_t* e, ray_t* tbl, const head_binds_t
                 const char* nm = ray_fn_name(cf);
                 size_t nl = strlen(nm);
                 int64_t id = nl ? ray_sym_intern(nm, nl) : -1;
-                ray_t* named = id >= 0 && !tbl_has_col(tbl, id) && !ray_env_has_lexical_local(id)
-                             ? ray_env_get(id) : NULL;
+                ray_t* named = id >= 0 && !query_head_col_hides(tbl, id) && !ray_env_has_lexical_local(id)
+                             ? ray_env_get_head(id) : NULL;
                 if (named && named->type == cf->type && named->i64 == cf->i64) sub = ray_sym(id);
                 ray_release(cf);
             }
@@ -6528,7 +6536,7 @@ static int is_whole_column_projection(ray_t* expr, ray_t* tbl) {
             head_sym = qs->i64;
     }
     if (head_sym < 0) return 0;
-    ray_t* fn = ray_env_get(head_sym);
+    ray_t* fn = ray_env_get_head(head_sym);
     if (fn && fn->type == RAY_LAMBDA) {
         ray_graph_t* g = ray_graph_new(tbl);
         if (!g) return 0;
@@ -6544,7 +6552,7 @@ static int is_whole_column_projection(ray_t* expr, ray_t* tbl) {
      * spelled like one of the rules' builtins but holding another function
      * is that function.  A column of the name shadows it. */
     bool named = head->type == -RAY_SYM && !(head->attrs & ATTR_QUOTED);
-    if (named && fn_is_whole_col_projection_verb(fn) && !tbl_has_col(tbl, head_sym)) return 1;
+    if (named && fn_is_whole_col_projection_verb(fn) && !query_head_col_hides(tbl, head_sym)) return 1;
     if (json_rowwise(expr, tbl) == 1) return 1;
     if (head_is_builtin_binary(fn, ray_concat_fn)) {
         /* Preserve row-wise text concatenation when another projection
@@ -6766,7 +6774,7 @@ static bool wv_name_set(wv_scope_t* sc, int64_t sym, bool d) {
 static const void* wv_head_native(ray_t* h, const wv_scope_t* sc) {
     if (!h || h->type != -RAY_SYM || (h->attrs & ATTR_QUOTED)) return NULL;
     if (sc && wv_bound(sc, h->i64)) return NULL;
-    ray_t* fn = sc ? ray_env_get_global(h->i64) : ray_env_get(h->i64);
+    ray_t* fn = sc ? ray_env_get_global(h->i64) : ray_env_get_head(h->i64);
     return fn && fn->type >= RAY_UNARY && fn->type <= RAY_VARY ? (const void*)(uintptr_t)fn->i64 : NULL;
 }
 
@@ -6876,7 +6884,7 @@ static bool wv_lambda_value(ray_t* v, bool in_body, ray_t** params, ray_t* const
     if (v->type != RAY_LIST || (v->attrs & ATTR_QUOTED) || v->len < 3) return false;
     ray_t** hs = (ray_t**)ray_data(v);
     ray_t* ff = !hs[0] || hs[0]->type != -RAY_SYM || (hs[0]->attrs & ATTR_QUOTED) ? NULL
-              : in_body ? ray_env_get_global(hs[0]->i64) : ray_env_get(hs[0]->i64);
+              : in_body ? ray_env_get_global(hs[0]->i64) : ray_env_get_head(hs[0]->i64);
     if (!ff || ff->type != RAY_VARY || (const void*)(uintptr_t)ff->i64 != (const void*)ray_fn) return false;
     *params = hs[1]; *body = hs + 2; *nbody = v->len - 2;
     return true;
@@ -7056,9 +7064,9 @@ static bool expr_nests_whole_verb_in(ray_t* e, ray_t* tbl, int depth, const wv_s
             if (k < 0 || !at->fnv[k]) return false;
             fnv = at->fnv[k]; lex = at->fnsc[k];
         } else {
-            bool col = tbl_has_col(tbl, h->i64);
+            bool col = query_head_col_hides(tbl, h->i64);
             if (col && (sc || !ray_env_has_lexical_local(h->i64))) return false;
-            ray_t* v = sc ? ray_env_get_global(h->i64) : ray_env_get(h->i64);
+            ray_t* v = sc ? ray_env_get_global(h->i64) : ray_env_get_head(h->i64);
             if (!v) return false;
             if (v->type == RAY_LAMBDA) {
                 ray_t* p_; ray_t* const* b_; int64_t nb_;
@@ -7289,9 +7297,9 @@ static int wv_operand_atom(ray_t* a, ray_t* tbl, const wv_scope_t* sc, int depth
     if ((a->attrs & ATTR_QUOTED) || a->len < 1) return -1;
     ray_t** as = (ray_t**)ray_data(a);
     ray_t* h = as[0];
-    if (!h || h->type != -RAY_SYM || (h->attrs & ATTR_QUOTED) || tbl_has_col(tbl, h->i64)) return -1;
+    if (!h || h->type != -RAY_SYM || (h->attrs & ATTR_QUOTED) || query_head_col_hides(tbl, h->i64)) return -1;
     if (sc && wv_bound(sc, h->i64)) return -1;
-    ray_t* fn = sc ? ray_env_get_global(h->i64) : ray_env_get(h->i64);
+    ray_t* fn = sc ? ray_env_get_global(h->i64) : ray_env_get_head(h->i64);
     if (!fn || fn->type < RAY_UNARY || fn->type > RAY_VARY || (fn->attrs & RAY_FN_SPECIAL_FORM)) return -1;
     const void* f = (const void*)(uintptr_t)fn->i64;
     if (f == (const void*)ray_enlist_fn || f == (const void*)ray_list_fn) return 0;
@@ -7328,9 +7336,9 @@ static int wv_elem_atom(ray_t* xs, ray_t* tbl, const wv_scope_t* sc, int depth) 
     if (xs->type != RAY_LIST || (xs->attrs & ATTR_QUOTED) || xs->len < 2) return -1;
     ray_t** xe = (ray_t**)ray_data(xs);
     ray_t* h = xe[0];
-    if (!h || h->type != -RAY_SYM || (h->attrs & ATTR_QUOTED) || tbl_has_col(tbl, h->i64)) return -1;
+    if (!h || h->type != -RAY_SYM || (h->attrs & ATTR_QUOTED) || query_head_col_hides(tbl, h->i64)) return -1;
     if (sc && wv_bound(sc, h->i64)) return -1;
-    ray_t* fn = sc ? ray_env_get_global(h->i64) : ray_env_get(h->i64);
+    ray_t* fn = sc ? ray_env_get_global(h->i64) : ray_env_get_head(h->i64);
     if (!fn || fn->type != RAY_VARY) return -1;
     const void* f = (const void*)(uintptr_t)fn->i64;
     if (f != (const void*)ray_enlist_fn && f != (const void*)ray_list_fn) return -1;
@@ -7416,7 +7424,7 @@ static int hr_hof_one_value(ray_t* e, ray_t* fn, ray_t* tbl, const wv_scope_t* s
     /* a builtin called on atoms: an atomic one gives an atom */
     ray_t* h = es[fi];
     ray_t* b = h && h->type == -RAY_SYM && !(h->attrs & ATTR_QUOTED) && !(sc && wv_bound(sc, h->i64))
-             ? (sc ? ray_env_get_global(h->i64) : ray_env_get(h->i64)) : NULL;
+             ? (sc ? ray_env_get_global(h->i64) : ray_env_get_head(h->i64)) : NULL;
     if (b && b->type >= RAY_UNARY && b->type <= RAY_VARY && (b->attrs & RAY_FN_ATOMIC) && shp[0] && shp[1])
         return 1;
     g_hr_unsure = true;
@@ -7460,11 +7468,11 @@ static bool helper_result_one_value(ray_t* e, ray_t* tbl, const wv_scope_t* sc, 
     if (wv_fn_of(h, tbl, sc, &fnv, &lex) &&
         wv_lambda_value(fnv, lex != NULL || fnv->type == RAY_LAMBDA, &lparams, &lbody, &nlbody))
         return hr_lambda_one_value(fnv, lex, lparams, lbody, nlbody, es + 1, e->len - 1, NULL, tbl, sc, depth);
-    if (!h || h->type != -RAY_SYM || (h->attrs & ATTR_QUOTED) || tbl_has_col(tbl, h->i64)) return false;
+    if (!h || h->type != -RAY_SYM || (h->attrs & ATTR_QUOTED) || query_head_col_hides(tbl, h->i64)) return false;
     if (sc && wv_bound(sc, h->i64)) return false;
     /* what the head holds: in the query's own expression a parameter or a
      * let of its caller is read first (ray_env_get) */
-    ray_t* fn = sc ? ray_env_get_global(h->i64) : ray_env_get(h->i64);
+    ray_t* fn = sc ? ray_env_get_global(h->i64) : ray_env_get_head(h->i64);
     if (!fn || fn->type < RAY_UNARY || fn->type > RAY_VARY) return false;
     if (fn->attrs & RAY_FN_SPECIAL_FORM) {
         if (wv_head_is_let_in(h, sc))
@@ -7571,7 +7579,7 @@ static bool expr_calls_set_verb(ray_t* e) {
     if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len == 0) return false;
     ray_t** es = (ray_t**)ray_data(e);
     if (es[0] && es[0]->type == -RAY_SYM && !(es[0]->attrs & ATTR_QUOTED)) {
-        ray_t* fn = ray_env_get(es[0]->i64);
+        ray_t* fn = ray_env_get_head(es[0]->i64);
         if (fn && fn->type == RAY_BINARY) {
             const void* fp = (const void*)(uintptr_t)fn->i64;
             if (fp == (const void*)ray_except_fn || fp == (const void*)ray_sect_fn ||
@@ -8379,7 +8387,7 @@ static int is_aggr_unary_call(ray_t* expr) {
     if (n != 2) return 0;
     ray_t** elems = (ray_t**)ray_data(expr);
     if (elems[0]->type != -RAY_SYM) return 0;
-    ray_t* fn_obj = ray_env_get(elems[0]->i64);
+    ray_t* fn_obj = ray_env_get_head(elems[0]->i64);
     if (!fn_obj || fn_obj->type != RAY_UNARY) return 0;
     /* a reducer only: first and last select an element and keep its type
      * (a list stays a list), which the streaming route cannot */
@@ -8476,8 +8484,8 @@ static bool idiom_sort_arg_ok(ray_t* a, ray_t* tbl, int depth) {
     ray_t** el = (ray_t**)ray_data(a);
     ray_t* h = el[0];
     if (!h || h->type != -RAY_SYM || (h->attrs & ATTR_QUOTED) ||
-        ray_env_has_lexical_local(h->i64) || tbl_has_col(tbl, h->i64)) return false;
-    ray_t* fn = ray_env_get(h->i64);
+        ray_env_has_lexical_local(h->i64) || query_head_col_hides(tbl, h->i64)) return false;
+    ray_t* fn = ray_env_get_head(h->i64);
     if (!fn || fn->type < RAY_UNARY || fn->type > RAY_VARY) return false;
     if (a->len == 2 ? !resolve_unary_dag(h->i64) : !resolve_binary_dag(h->i64, tbl)) return false;
     bool vec = false;   /* at least one operand a vector: atoms alone give an atom */
@@ -8511,8 +8519,8 @@ static bool simplify_agg_idiom(ray_t* val_expr, ray_t* tbl,
      * `reverse` is the user's function, whose count is its own; another
      * name for asc is asc.  The outer head is not so shadowed: it is an
      * aggregate, which the planner reads past a column of its name (#1814). */
-    if (tbl_has_col(tbl, inner_e[0]->i64)) return false;
-    ray_t* fn = ray_env_get(inner_e[0]->i64);
+    if (query_head_col_hides(tbl, inner_e[0]->i64)) return false;
+    ray_t* fn = ray_env_get_head(inner_e[0]->i64);
     bool wrap_is_asc     = fn && head_is_builtin_unary(fn, ray_asc_fn);
     bool wrap_is_desc    = fn && head_is_builtin_unary(fn, ray_desc_fn);
     bool wrap_is_reverse = fn && head_is_builtin_unary(fn, ray_reverse_fn);
@@ -8668,7 +8676,7 @@ static ray_t* match_count_distinct(ray_t* expr, ray_t* tbl) {
     if (!in_elems[0] || in_elems[0]->type != -RAY_SYM || (in_elems[0]->attrs & ATTR_QUOTED)) return NULL;
     /* distinct is no aggregate: a column of its name is the column, as
      * evaluation reads it in the select, so no distinct count */
-    if (tbl && tbl_has_col(tbl, in_elems[0]->i64)) return NULL;
+    if (tbl && query_head_col_hides(tbl, in_elems[0]->i64)) return NULL;
     ray_t* dfn = agg_head_fn(in_elems[0]->i64);
     if (!dfn || dfn->type != RAY_UNARY || (ray_unary_fn)(uintptr_t)dfn->i64 != ray_distinct_fn)
         return NULL;
@@ -8797,7 +8805,7 @@ static bool derived_key_expr_ok(ray_t* e, ray_t* tbl, int64_t col_sym, int64_t* 
      * name shadows it too. */
     for (int i = 0; i < nbound; i++) if (bound[i] == el[0]->i64) return false;
     {
-        ray_t* gv = ray_env_get(el[0]->i64);          /* borrowed */
+        ray_t* gv = ray_env_get_head(el[0]->i64);          /* borrowed */
         if (gv && gv->type == RAY_LAMBDA) return false;
     }
     ray_t* hs = ray_sym_str(el[0]->i64);
@@ -12116,7 +12124,7 @@ static int dkv_agg_kind(ray_t* v, int64_t col, ray_t* tbl) {
     ray_t** ae = (ray_t**)ray_data(a);
     if (!ae[0] || ae[0]->type != -RAY_SYM || (ae[0]->attrs & ATTR_QUOTED)) return 0;
     /* strlen is no aggregate: a column of its name is the column */
-    if (tbl_has_col(tbl, ae[0]->i64)) return 0;
+    if (query_head_col_hides(tbl, ae[0]->i64)) return 0;
     ray_t* sfn = agg_head_fn(ae[0]->i64);
     if (!sfn || sfn->type != RAY_UNARY || (ray_unary_fn)(uintptr_t)sfn->i64 != ray_strlen_fn) return 0;
     if (!dkv_is_col(ae[1], col)) return 0;
@@ -14682,7 +14690,7 @@ static bool ifc_expr_ok(ray_t* e, ray_t* tbl, const int64_t* names, ray_t* const
     for (int j = 0; j < n_al; j++) if (names[j] == el[0]->i64) return false;
     if (ray_env_get_lexical_local(el[0]->i64)) return false;
     {
-        ray_t* gv = ray_env_get(el[0]->i64);          /* borrowed */
+        ray_t* gv = ray_env_get_head(el[0]->i64);          /* borrowed */
         if (gv && gv->type == RAY_LAMBDA) return false;
     }
     /* let and within: the builtins the head holds, not their spellings */
@@ -15157,8 +15165,8 @@ static ray_t* edge_skip_walk(ray_t* e, ray_t* tbl, ray_t* fsk, ray_t* lsk) {
                      h->i64 == ray_sym_intern("select", 6) || h->i64 == ray_sym_intern("update", 6) ||
                      h->i64 == ray_sym_intern("exec", 4))) { ray_retain(e); return e; }
     ray_t* swap = NULL;
-    if (head_sym && e->len == 2 && !ray_env_has_lexical_local(h->i64) && !tbl_has_col(tbl, h->i64)) {
-        ray_t* fn = ray_env_get(h->i64);
+    if (head_sym && e->len == 2 && !ray_env_has_lexical_local(h->i64) && !query_head_col_hides(tbl, h->i64)) {
+        ray_t* fn = ray_env_get_head(h->i64);
         if (fn && fn->type == RAY_UNARY && !expr_reads_no_column(es[1], tbl)) {
             void* fp = (void*)(uintptr_t)fn->i64;
             if (fp == (void*)ray_first_fn) swap = fsk;
@@ -15749,9 +15757,9 @@ static ray_t* nonagg_first_last_hidden(ray_t* e, ray_t* tbl, idx_feeder_fn feede
     ray_t* h = es[0];
     ray_t* a = es[1];
     if (!h || h->type != -RAY_SYM || (h->attrs & ATTR_QUOTED) || ray_env_has_lexical_local(h->i64) ||
-        tbl_has_col(tbl, h->i64) || !a || a->type != -RAY_SYM || (a->attrs & ATTR_QUOTED) ||
+        query_head_col_hides(tbl, h->i64) || !a || a->type != -RAY_SYM || (a->attrs & ATTR_QUOTED) ||
         !tbl_has_col(tbl, a->i64)) return NULL;
-    ray_t* fn = ray_env_get(h->i64);
+    ray_t* fn = ray_env_get_head(h->i64);
     if (!fn || fn->type != RAY_UNARY) return NULL;
     void* fp = (void*)(uintptr_t)fn->i64;
     bool last = fp == (void*)ray_last_fn;
@@ -15993,7 +16001,7 @@ static bool query_expr_reads_rows_on(ray_t* expr, ray_t* tbl) {
     if (expr->type == RAY_LIST && expr->len >= 2) {
         ray_t** es = ray_data(expr);
         ray_t* fn = es[0]->type == -RAY_SYM && !(es[0]->attrs & ATTR_QUOTED) &&
-                    !ray_table_has_col(tbl, es[0]->i64) ? ray_env_get(es[0]->i64) : NULL;
+                    !query_head_col_hides(tbl, es[0]->i64) ? ray_env_get_head(es[0]->i64) : NULL;
         if (fn && fn->type == RAY_LAMBDA) {
             /* The planner inlines what it can; a helper it cannot lower
              * yields row data when it was given row data. */
@@ -16180,8 +16188,8 @@ static int rw_if_chain_kind(ray_t* e, ray_t* tbl) {
         !(e->len & 1)) return k;
     ray_t* h = ((ray_t**)ray_data(e))[0];
     if (!h || h->type != -RAY_SYM || (h->attrs & ATTR_QUOTED) || !rw_head_is(h, "if", 2) ||
-        tbl_has_col(tbl, h->i64) || ray_env_has_lexical_local(h->i64)) return 0;
-    ray_t* fn = ray_env_get(h->i64);
+        query_head_col_hides(tbl, h->i64) || ray_env_has_lexical_local(h->i64)) return 0;
+    ray_t* fn = ray_env_get_head(h->i64);
     return fn && fn->type == RAY_VARY && (fn->attrs & RAY_FN_SPECIAL_FORM) &&
            ray_is_cond_fn((const void*)(uintptr_t)fn->i64) ? 2 : 0;
 }
@@ -16946,8 +16954,8 @@ static int rw_if_kind(ray_t* e, ray_t* tbl) {
     if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len < 4 || (e->len & 1)) return 0;
     ray_t* h = ((ray_t**)ray_data(e))[0];
     if (!h || h->type != -RAY_SYM || (h->attrs & ATTR_QUOTED) || !rw_head_is(h, "if", 2) ||
-        tbl_has_col(tbl, h->i64) || ray_env_has_lexical_local(h->i64)) return 0;
-    ray_t* fn = ray_env_get(h->i64);
+        query_head_col_hides(tbl, h->i64) || ray_env_has_lexical_local(h->i64)) return 0;
+    ray_t* fn = ray_env_get_head(h->i64);
     return fn && fn->type == RAY_VARY && (fn->attrs & RAY_FN_SPECIAL_FORM) &&
            ray_is_cond_fn((const void*)(uintptr_t)fn->i64) ? 1 : 0;
 }
@@ -16966,8 +16974,8 @@ static int rw_call_kind(ray_t* e, ray_t* tbl) {
     ray_t** es = (ray_t**)ray_data(e);
     ray_t* h = es[0];
     if (!h || h->type != -RAY_SYM || (h->attrs & ATTR_QUOTED) ||
-        tbl_has_col(tbl, h->i64) || ray_env_has_lexical_local(h->i64)) return RW_CALL_NONE;
-    ray_t* fn = ray_env_get(h->i64);
+        query_head_col_hides(tbl, h->i64) || ray_env_has_lexical_local(h->i64)) return RW_CALL_NONE;
+    ray_t* fn = ray_env_get_head(h->i64);
     if (!fn || fn->type < RAY_UNARY || fn->type > RAY_VARY) return RW_CALL_NONE;
     if (!(fn->attrs & RAY_FN_SPECIAL_FORM)) return RW_CALL_BUILTIN;
     void* f = (void*)(uintptr_t)fn->i64;
@@ -17318,7 +17326,7 @@ static ray_t* rw_eval_arg(ray_t* a, rw_ctx_t* c, int depth) {
  * evaluated here either. */
 static ray_t* rw_eval_logic(ray_t* e, rw_ctx_t* c, int depth) {
     ray_t** es = (ray_t**)ray_data(e);
-    ray_t* fn = ray_env_get(es[0]->i64);
+    ray_t* fn = ray_env_get_head(es[0]->i64);
     bool is_and = (ray_vary_fn)(uintptr_t)fn->i64 == ray_and_vary_fn;
     ray_t* acc = NULL;
     for (int64_t i = 1; i < e->len; i++) {
@@ -17518,7 +17526,7 @@ static ray_t* sf_sym_atom_err(ray_t* e, ray_t* tbl, int depth) {
     ray_t** es = (ray_t**)ray_data(e);
     if (e->len == 3 && es[0] && es[0]->type == -RAY_SYM && !(es[0]->attrs & ATTR_QUOTED) &&
         es[2] && es[2]->type == -RAY_SYM && !(es[2]->attrs & ATTR_QUOTED)) {
-        ray_t* f = ray_env_get(es[0]->i64);
+        ray_t* f = ray_env_get_head(es[0]->i64);
         ray_col_meta_t m;
         if (f && f->type == RAY_BINARY && (const void*)(uintptr_t)f->i64 == (const void*)ray_str_find_fn &&
             ray_table_col_meta(tbl, es[2]->i64, &m) && (m.type == RAY_SYM || m.type == RAY_PARTED_BASE + RAY_SYM ||
@@ -19102,8 +19110,8 @@ static bool cd_operand_opaque(ray_t* e, ray_t* tbl, int depth) {
     if (!h || h->type != -RAY_SYM) return true;            /* a computed head, a lambda literal */
     if (h->attrs & ATTR_QUOTED) return true;
     if (h->i64 == ray_sym_intern("quote", 5)) return false; /* data */
-    if (!tbl_has_col(tbl, h->i64)) {                        /* a column head fails as a column does */
-        ray_t* fn = ray_env_get(h->i64);
+    if (!query_head_col_hides(tbl, h->i64)) {                        /* a column head fails as a column does */
+        ray_t* fn = ray_env_get_head(h->i64);
         if (!fn || fn->type < RAY_UNARY || fn->type > RAY_VARY) return true;
     }
     for (int64_t i = 1; i < e->len; i++)
@@ -20287,9 +20295,9 @@ static int const_output_expr(ray_t* e, ray_t* tbl, int depth) {
     ray_t** el = (ray_t**)ray_data(e);
     ray_t* h = el[0];
     if (!h || h->type != -RAY_SYM || (h->attrs & ATTR_QUOTED)) return 0;
-    if (tbl_has_col(tbl, h->i64) || ray_env_has_lexical_local(h->i64)) return 0;
+    if (query_head_col_hides(tbl, h->i64) || ray_env_has_lexical_local(h->i64)) return 0;
     if (resolve_agg_opcode(h->i64)) return 0;
-    ray_t* fn = ray_env_get(h->i64);
+    ray_t* fn = ray_env_get_head(h->i64);
     if (!fn || (fn->type != RAY_UNARY && fn->type != RAY_BINARY && fn->type != RAY_VARY))
         return 0;
     if (!(fn->attrs & (RAY_FN_ATOMIC | RAY_FN_LEFT_ATOMIC | RAY_FN_RIGHT_ATOMIC)) ||
@@ -20376,8 +20384,8 @@ static bool scalar_edge_src_vectorizes(ray_t* e, ray_t* tbl, int depth) {
         /* what the head holds, a parameter's or a let's too (ray_env_get
          * reads the scope first): a local holding an atomic builtin is it */
         if (!h || h->type != -RAY_SYM || (h->attrs & ATTR_QUOTED) ||
-            tbl_has_col(tbl, h->i64)) return false;
-        ray_t* fn = ray_env_get(h->i64);
+            query_head_col_hides(tbl, h->i64)) return false;
+        ray_t* fn = ray_env_get_head(h->i64);
         if (!fn || RAY_IS_ERR(fn) || fn->type < RAY_UNARY || fn->type > RAY_VARY ||
             !(fn->attrs & RAY_FN_ATOMIC)) return false;
     }
@@ -20436,8 +20444,8 @@ static bool scalar_edge_src_builtin(ray_t* e, ray_t* tbl, int depth) {
          * reads the scope first): a local holding filter is filter, as
          * by: calls it (#1803 review) */
         if (!h || h->type != -RAY_SYM || (h->attrs & ATTR_QUOTED) ||
-            tbl_has_col(tbl, h->i64)) return false;
-        ray_t* fn = ray_env_get(h->i64);
+            query_head_col_hides(tbl, h->i64)) return false;
+        ray_t* fn = ray_env_get_head(h->i64);
         if (fn && fn->type == RAY_LAMBDA) {
             for (int64_t i = 1; i < e->len; i++)
                 if (!scalar_edge_src_builtin(es[i], tbl, depth + 1)) return false;
@@ -20522,8 +20530,8 @@ static bool expr_vconst_on_rows(ray_t* e, ray_t* tbl, bool rows, int depth) {
     if (!ew) {
         ray_t* h = es[0];
         ray_t* fn = h && h->type == -RAY_SYM && !(h->attrs & ATTR_QUOTED) &&
-                    !tbl_has_col(tbl, h->i64) && !ray_env_has_lexical_local(h->i64)
-                  ? ray_env_get(h->i64) : NULL;
+                    !query_head_col_hides(tbl, h->i64) && !ray_env_has_lexical_local(h->i64)
+                  ? ray_env_get_head(h->i64) : NULL;
         ew = fn && !RAY_IS_ERR(fn) && fn->type >= RAY_UNARY && fn->type <= RAY_VARY &&
              (fn->attrs & RAY_FN_ATOMIC);
     }
@@ -20622,7 +20630,7 @@ static ray_t* scalar_binary_agg_arg(ray_t* e, ray_t* tbl, int64_t nrows) {
  * first (the second, k or the probability, is evaluated once as it is). */
 static ray_t* scalar_binary_agg_eval(ray_t* call, ray_t* tbl, int64_t nrows) {
     ray_t** es = (ray_t**)ray_data(call);
-    ray_t* fn = ray_len(call) == 3 ? ray_env_get(es[0]->i64) : NULL;
+    ray_t* fn = ray_len(call) == 3 ? ray_env_get_head(es[0]->i64) : NULL;
     if (!fn || fn->type != RAY_BINARY) return eval_expr_whole_column_impl(call, tbl);
     uint16_t op = resolve_agg_opcode(es[0]->i64);
     bool both = agg_is_binary_agg(op);
@@ -21666,7 +21674,7 @@ static ray_t* select_form_dict(ray_t* expr) {
     if (!name || ray_str_len(name) != 6 ||
         memcmp(ray_str_ptr(name), "select", 6) != 0)
         return NULL;
-    ray_t* sel_fn = ray_env_get(elems[0]->i64);
+    ray_t* sel_fn = ray_env_get_head(elems[0]->i64);
     if (!sel_fn || sel_fn->type != RAY_VARY ||
         (ray_vary_fn)(uintptr_t)sel_fn->i64 != ray_select)
         return NULL;
@@ -22122,9 +22130,9 @@ static int collect_col_refs_walk(ray_t* expr, ray_t* tbl, int64_t* out_syms,
          * scope, from: in the enclosing one */
         if (cnt == 2 && elems[0] && elems[0]->type == -RAY_SYM && !(elems[0]->attrs & ATTR_QUOTED) &&
             elems[1] && elems[1]->type == RAY_DICT && g_nested_scope_n < 8 &&
-            !tbl_has_col(tbl, elems[0]->i64) && !ray_env_has_lexical_local(elems[0]->i64)) {
+            !query_head_col_hides(tbl, elems[0]->i64) && !ray_env_has_lexical_local(elems[0]->i64)) {
             ray_t* hs = ray_sym_str(elems[0]->i64);
-            ray_t* fn = ray_env_get(elems[0]->i64);
+            ray_t* fn = ray_env_get_head(elems[0]->i64);
             ray_t* inner = hs && ray_str_len(hs) == 6 && memcmp(ray_str_ptr(hs), "select", 6) == 0 &&
                            fn && fn->type >= RAY_UNARY && fn->type <= RAY_VARY
                          ? nested_select_table(elems[1], tbl) : NULL;
@@ -22270,7 +22278,7 @@ static ray_t* lit_named_builtin(ray_t* h) {
     }
     if (!h || h->type != -RAY_SYM) return NULL;
     if (ray_env_get_lexical_local(h->i64) || ray_env_get_local(h->i64)) return NULL;
-    ray_t* fn = ray_env_get(h->i64);
+    ray_t* fn = ray_env_get_head(h->i64);
     if (!fn || (fn->type != RAY_UNARY && fn->type != RAY_BINARY && fn->type != RAY_VARY)) return NULL;
     return fn;
 }
@@ -22773,7 +22781,7 @@ static bool select_head_is_builtin(ray_t* head, const char* name) {
     if (!hn || RAY_IS_ERR(hn) || ray_str_len(hn) != strlen(name) ||
         memcmp(ray_str_ptr(hn), name, ray_str_len(hn)) != 0) return false;
     if (ray_env_get_lexical_local(head->i64)) return false;
-    ray_t* fn = ray_env_get(head->i64);
+    ray_t* fn = ray_env_get_head(head->i64);
     /* the function's own name, not the first global holding it: within
      * rebound to == holds a builtin named ==, no within */
     return fn && ray_env_builtin_own_sym(fn) == head->i64;
@@ -22859,7 +22867,7 @@ static bool proj_from_effect_free(ray_t* e, int depth) {
         ray_t** el = (ray_t**)ray_data(e);
         ray_t* fn = el[0] && el[0]->type == -RAY_SYM && !(el[0]->attrs & ATTR_QUOTED) &&
                     !ray_env_get_lexical_local(el[0]->i64) && !ray_env_get_local(el[0]->i64)
-                    ? ray_env_get(el[0]->i64) : NULL;
+                    ? ray_env_get_head(el[0]->i64) : NULL;
         if (fn && fn->type == RAY_VARY && (ray_vary_fn)(uintptr_t)fn->i64 == ray_select &&
             el[1] && el[1]->type == RAY_DICT) {
             ray_t* keys = ray_dict_keys(el[1]);
@@ -23626,7 +23634,7 @@ static bool src_head_is(ray_t* h, const char* nm, size_t nl) {
         return false;
     ray_t* s = ray_sym_str(h->i64);
     if (!s || ray_str_len(s) != nl || memcmp(ray_str_ptr(s), nm, nl) != 0) return false;
-    ray_t* fn = ray_env_get(h->i64);
+    ray_t* fn = ray_env_get_head(h->i64);
     return fn && fn->type >= RAY_UNARY && fn->type <= RAY_VARY;   /* the builtin, not a rebinding */
 }
 
@@ -24241,7 +24249,7 @@ static bool select_derived_needs_rows(ray_t* expr) {
     ray_t** el = (ray_t**)ray_data(expr);
     if (el[0]->type != -RAY_SYM || (el[0]->attrs & ATTR_QUOTED)) return true;   /* ((fn …) …) and friends */
     if (agg_arith_head_is_control(el[0]->i64)) return true;
-    ray_t* gv = ray_env_get(el[0]->i64);
+    ray_t* gv = ray_env_get_head(el[0]->i64);
     if (gv && gv->type == RAY_LAMBDA) return true;
     for (int64_t i = 1; i < expr->len; i++)
         if (select_derived_needs_rows(el[i])) return true;
@@ -25041,7 +25049,7 @@ static int hoist_head_kind(ray_t* e) {
     ray_t* h = ((ray_t**)ray_data(e))[0];
     if (!h || h->type != -RAY_SYM || (h->attrs & ATTR_QUOTED)) return HK_NONE;
     if (ray_env_has_lexical_local(h->i64)) return HK_NONE;
-    ray_t* fn = ray_env_get(h->i64);
+    ray_t* fn = ray_env_get_head(h->i64);
     if (!fn || fn->type < RAY_UNARY || fn->type > RAY_VARY) return HK_NONE;
     if (!(fn->attrs & RAY_FN_SPECIAL_FORM)) return HK_BUILTIN;
     for (int i = 0; i < 5; i++) if (h->i64 == ids[i]) return HK_DO + i;
@@ -25696,7 +25704,7 @@ static ray_t* sp_select_form_dict(ray_t* e) {
     ray_t** es = (ray_t**)ray_data(e);
     if (!es[0] || es[0]->type != -RAY_SYM || (es[0]->attrs & ATTR_QUOTED) ||
         es[0]->i64 != sp_id("select") || ray_env_has_lexical_local(es[0]->i64)) return NULL;
-    ray_t* fn = ray_env_get(es[0]->i64);
+    ray_t* fn = ray_env_get_head(es[0]->i64);
     if (!fn || fn->type < RAY_UNARY || fn->type > RAY_VARY || strcmp(ray_fn_name(fn), "select") != 0) return NULL;
     return es[1] && es[1]->type == RAY_DICT ? es[1] : NULL;
 }
@@ -25721,10 +25729,10 @@ static bool sp_row_local(ray_t* e, ray_t* tbl, int depth) {
     if (e->attrs & ATTR_QUOTED) return true;
     ray_t** es = (ray_t**)ray_data(e);
     ray_t* h = es[0];
-    if (!h || h->type != -RAY_SYM || (h->attrs & ATTR_QUOTED) || tbl_has_col(tbl, h->i64) ||
+    if (!h || h->type != -RAY_SYM || (h->attrs & ATTR_QUOTED) || query_head_col_hides(tbl, h->i64) ||
         ray_env_has_lexical_local(h->i64)) return false;
     if (h->i64 == sp_id("quote")) return e->len == 2;
-    ray_t* fn = ray_env_get(h->i64);
+    ray_t* fn = ray_env_get_head(h->i64);
     if (!fn || fn->type < RAY_UNARY || fn->type > RAY_VARY) return false;
     bool is_if = (fn->attrs & RAY_FN_SPECIAL_FORM) && h->i64 == sp_id("if") && strcmp(ray_fn_name(fn), "if") == 0;
     if (!is_if && ((fn->attrs & RAY_FN_SPECIAL_FORM) || !(fn->attrs & RAY_FN_ATOMIC))) return false;
@@ -26234,7 +26242,7 @@ static ray_t* fv_value(ray_t* e, ray_t* tbl, const fv_cols_t* fc) {
 static ray_t* fv_head_fn(ray_t* e) {
     ray_t* h = ((ray_t**)ray_data(e))[0];
     if (!h || h->type != -RAY_SYM || (h->attrs & ATTR_QUOTED)) return NULL;
-    ray_t* fn = ray_env_get(h->i64);
+    ray_t* fn = ray_env_get_head(h->i64);
     return fn && fn->type >= RAY_UNARY && fn->type <= RAY_VARY ? fn : NULL;
 }
 
@@ -26242,7 +26250,7 @@ static ray_t* fv_head_fn(ray_t* e) {
  * name: a column holds no builtin)? */
 static bool fv_head_shadowed(ray_t* e, ray_t* tbl) {
     ray_t* h = ((ray_t**)ray_data(e))[0];
-    return tbl && h && h->type == -RAY_SYM && tbl_has_col(tbl, h->i64);
+    return tbl && h && h->type == -RAY_SYM && query_head_col_hides(tbl, h->i64);
 }
 
 static ray_t* fv_head_builtin(ray_t* e, ray_t* tbl) {
@@ -26307,7 +26315,7 @@ static bool fv_body_reads_rows(ray_t* e, int64_t param, ray_t* tbl, bool rows, i
     ray_t** el = (ray_t**)ray_data(e);
     ray_t* h = el[0];
     if (!h || h->type != -RAY_SYM || (h->attrs & ATTR_QUOTED) || h->i64 == param) return false;
-    ray_t* hv = ray_env_get(h->i64);
+    ray_t* hv = ray_env_get_head(h->i64);
     if (hv && hv->type == RAY_VARY && (const void*)(uintptr_t)hv->i64 == (const void*)ray_quote_fn) return true;
     if (!hv || hv->type < RAY_UNARY || hv->type > RAY_VARY || (hv->attrs & RAY_FN_SPECIAL_FORM)) return false;
     for (int64_t i = 1; i < e->len; i++)
@@ -26321,7 +26329,7 @@ static bool fv_body_reads_rows(ray_t* e, int64_t param, ray_t* tbl, bool rows, i
 static bool fv_helper_arg_rows(ray_t* e, int64_t i, ray_t* tbl) {
     ray_t* h = ((ray_t**)ray_data(e))[0];
     if (!h || h->type != -RAY_SYM || (h->attrs & ATTR_QUOTED) || (tbl && tbl_has_col(tbl, h->i64))) return false;
-    ray_t* fn = ray_env_get(h->i64);
+    ray_t* fn = ray_env_get_head(h->i64);
     if (!fn || fn->type != RAY_LAMBDA || LAMBDA_CLOSURE(fn)) return false;
     ray_t* ps = LAMBDA_PARAMS(fn);
     ray_t* body = LAMBDA_BODY(fn);
@@ -27045,7 +27053,7 @@ static bool head_reads_rows_elementwise(ray_t* e) {
     ray_t* h = ((ray_t**)ray_data(e))[0];
     if (!h || h->type != -RAY_SYM || (h->attrs & ATTR_QUOTED)) return false;
     if (is_agg_expr(e)) return true;
-    ray_t* fn = ray_env_get(h->i64);
+    ray_t* fn = ray_env_get_head(h->i64);
     return fn && (fn->type == RAY_UNARY || fn->type == RAY_BINARY || fn->type == RAY_VARY) &&
            (fn->attrs & RAY_FN_ATOMIC);
 }
@@ -27157,9 +27165,9 @@ static bool agg_atom_param_row_free(ray_t* e, ray_t* tbl, int depth) {
     if (e->len < 1) return false;
     ray_t** es = (ray_t**)ray_data(e);
     ray_t* h = es[0];
-    if (!h || h->type != -RAY_SYM || (h->attrs & ATTR_QUOTED) || tbl_has_col(tbl, h->i64) ||
+    if (!h || h->type != -RAY_SYM || (h->attrs & ATTR_QUOTED) || query_head_col_hides(tbl, h->i64) ||
         ray_env_has_lexical_local(h->i64)) return false;
-    ray_t* fn = ray_env_get(h->i64);
+    ray_t* fn = ray_env_get_head(h->i64);
     if (!fn || fn->type < RAY_UNARY || fn->type > RAY_VARY || (fn->attrs & RAY_FN_SPECIAL_FORM))
         return false;
     for (int64_t i = 1; i < e->len; i++)
@@ -27646,7 +27654,7 @@ static int64_t count_atom_value(ray_t* arg) {
  * never by the spelling; NULL when `h` holds anything else. */
 static const void* walk_head_form(ray_t* h) {
     if (!h || h->type != -RAY_SYM || (h->attrs & ATTR_QUOTED)) return NULL;
-    ray_t* fn = ray_env_get(h->i64);
+    ray_t* fn = ray_env_get_head(h->i64);
     if (!fn || fn->type < RAY_UNARY || fn->type > RAY_VARY || !(fn->attrs & RAY_FN_SPECIAL_FORM))
         return NULL;
     return (const void*)(uintptr_t)fn->i64;
@@ -29170,7 +29178,7 @@ static bool expr_calls_whole_col_verb(ray_t* e) {
     if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len == 0) return false;
     ray_t** es = (ray_t**)ray_data(e);
     if (es[0] && es[0]->type == -RAY_SYM && !(es[0]->attrs & ATTR_QUOTED)) {
-        ray_t* fn = ray_env_get(es[0]->i64);
+        ray_t* fn = ray_env_get_head(es[0]->i64);
         if (fn && (fn->type == RAY_UNARY || fn->type == RAY_BINARY || fn->type == RAY_VARY)) {
             const void* fp = (const void*)(uintptr_t)fn->i64;
             for (size_t i = 0; i < sizeof query_whole_col_verbs / sizeof *query_whole_col_verbs; i++)
@@ -29212,8 +29220,8 @@ static bool src_is_column_shaped(ray_t* e, ray_t* tbl, int depth) {
     if (e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len < 2) return false;
     ray_t** es = (ray_t**)ray_data(e);
     if (!es[0] || es[0]->type != -RAY_SYM || (es[0]->attrs & ATTR_QUOTED) ||
-        tbl_has_col(tbl, es[0]->i64) || ray_env_has_lexical_local(es[0]->i64)) return false;
-    ray_t* fn = ray_env_get(es[0]->i64);
+        query_head_col_hides(tbl, es[0]->i64) || ray_env_has_lexical_local(es[0]->i64)) return false;
+    ray_t* fn = ray_env_get_head(es[0]->i64);
     if (!fn || fn->type < RAY_UNARY || fn->type > RAY_VARY || !(fn->attrs & RAY_FN_ATOMIC)) return false;
     for (int64_t i = 1; i < e->len; i++)
         if (!src_is_column_shaped(es[i], tbl, depth + 1)) return false;
@@ -29247,9 +29255,9 @@ static bool call_reads_group_whole(ray_t* e, ray_t* tbl) {
     if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len < 3 || !tbl) return false;
     ray_t** es = (ray_t**)ray_data(e);
     ray_t* h = es[0];
-    if (!h || h->type != -RAY_SYM || (h->attrs & ATTR_QUOTED) || tbl_has_col(tbl, h->i64) ||
+    if (!h || h->type != -RAY_SYM || (h->attrs & ATTR_QUOTED) || query_head_col_hides(tbl, h->i64) ||
         ray_env_has_lexical_local(h->i64)) return false;
-    ray_t* fn = ray_env_get(h->i64);
+    ray_t* fn = ray_env_get_head(h->i64);
     if (!fn) return false;
     if (fn->type == RAY_BINARY && (ray_binary_fn)(uintptr_t)fn->i64 == ray_at_fn)
         return e->len == 3 && expr_refs_row_column(es[1], tbl) && src_is_column_shaped(es[1], tbl, 0) &&
@@ -29266,7 +29274,7 @@ static bool call_is_fold_or_at(ray_t* e) {
     if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len < 3) return false;
     ray_t* h = ((ray_t**)ray_data(e))[0];
     if (!h || h->type != -RAY_SYM || (h->attrs & ATTR_QUOTED)) return false;
-    ray_t* fn = ray_env_get(h->i64);
+    ray_t* fn = ray_env_get_head(h->i64);
     if (!fn) return false;
     return (fn->type == RAY_BINARY && (ray_binary_fn)(uintptr_t)fn->i64 == ray_at_fn) ||
            (fn->type == RAY_VARY && fn_is_fold((const void*)(uintptr_t)fn->i64));
@@ -29278,7 +29286,7 @@ static bool call_is_fold_or_at(ray_t* e) {
 static bool expr_group_scalar(ray_t* e, ray_t* tbl) {
     if (!call_reads_group_whole(e, tbl)) return false;
     ray_t** es = (ray_t**)ray_data(e);
-    ray_t* fn = ray_env_get(es[0]->i64);
+    ray_t* fn = ray_env_get_head(es[0]->i64);
     if (fn->type == RAY_VARY) return true;                         /* fold */
     ray_t* ix = es[2];
     if (ix->type < 0) return ix->type != -RAY_SYM || (ix->attrs & ATTR_QUOTED) ? true : false;
@@ -29306,9 +29314,9 @@ static bool expr_one_value(ray_t* e, ray_t* tbl, int depth) {
     if (is_agg_expr(e)) return true;
     ray_t** es = (ray_t**)ray_data(e);
     ray_t* h = es[0];
-    if (!h || h->type != -RAY_SYM || (h->attrs & ATTR_QUOTED) || tbl_has_col(tbl, h->i64) ||
+    if (!h || h->type != -RAY_SYM || (h->attrs & ATTR_QUOTED) || query_head_col_hides(tbl, h->i64) ||
         ray_env_has_lexical_local(h->i64)) return false;
-    ray_t* fn = ray_env_get(h->i64);
+    ray_t* fn = ray_env_get_head(h->i64);
     if (!fn) return false;
     if (fn->type == RAY_LAMBDA) {
         ray_t* x = query_inline_helpers(e, tbl);
@@ -29379,12 +29387,12 @@ static bool expr_names_group_code(ray_t* e, ray_t* tbl, bool head, int depth) {
         /* a name as the query reads it: a lexical local (a parameter, a
          * let) first, then a column, then a global */
         bool local = ray_env_has_lexical_local(e->i64);
-        if (!local && tbl && tbl_has_col(tbl, e->i64)) return false;
+        if (!local && tbl && (head ? query_head_col_hides(tbl, e->i64) : tbl_has_col(tbl, e->i64))) return false;
         if (!head && !local) {
             uint16_t op = resolve_agg_opcode(e->i64);
             if (op && op != OP_MIN && op != OP_MAX) return true;
         }
-        ray_t* v = ray_env_get(e->i64);
+        ray_t* v = head ? ray_env_get_head(e->i64) : ray_env_get(e->i64);
         /* code only: data a name holds is not walked */
         return query_value_is_code(v) && expr_names_group_code(v, tbl, head, depth + 1);
     }
@@ -29422,7 +29430,7 @@ static bool query_code_needs_group(ray_t* e, ray_t* tbl, bool head, int depth, i
     if (e->type == -RAY_SYM) {
         if (e->attrs & ATTR_QUOTED) return false;
         bool local = tbl && ray_env_has_lexical_local(e->i64);
-        if (!local && tbl && tbl_has_col(tbl, e->i64)) return false;
+        if (!local && tbl && (head ? query_head_col_hides(tbl, e->i64) : tbl_has_col(tbl, e->i64))) return false;
         /* an aggregate passed as a value: `max`/`min` also name the
          * pairwise verbs, so only their unary calls count */
         if (!head && !local) {
@@ -29536,8 +29544,8 @@ static int query_running_call_kind(ray_t* e, ray_t* tbl, bool grouped) {
         return grouped && key_literal_is_fn(h) && query_helper_call_hoists(e, tbl, h)
                ? 1 : 0;
     if (!h || h->type != -RAY_SYM || (h->attrs & ATTR_QUOTED)) return -1;
-    if (tbl_has_col(tbl, h->i64)) return -1;
-    ray_t* fn = ray_env_get(h->i64);
+    if (query_head_col_hides(tbl, h->i64)) return -1;
+    ray_t* fn = ray_env_get_head(h->i64);
     if (!fn) return -1;
     if (query_running_builtin(fn)) return 1;
     if (fn->type == RAY_LAMBDA) {
@@ -29592,7 +29600,7 @@ static bool query_may_run(ray_t* e, ray_t* tbl, int depth) {
     if (k < 0) return false;
     ray_t** es = (ray_t**)ray_data(e);
     if (es[0]->type == RAY_LIST) return true;
-    ray_t* fn = ray_env_get(es[0]->i64);
+    ray_t* fn = ray_env_get_head(es[0]->i64);
     if (fn && fn->type == RAY_LAMBDA) return true;
     for (int64_t i = 1; i < e->len; i++)
         if (query_may_run(es[i], tbl, depth + 1)) return true;
@@ -30092,7 +30100,7 @@ static ray_t* select_plan_column_free_aggs(ray_t* dict, ray_t* tbl) {
         ray_t* v = ((ray_t**)ray_data(vals))[i];
         if (!is_agg_expr(v) || ray_len(v) != 2) continue;
         ray_t** el = (ray_t**)ray_data(v);
-        ray_t* fn_obj = ray_env_get(el[0]->i64);
+        ray_t* fn_obj = ray_env_get_head(el[0]->i64);
         if (!fn_obj || fn_obj->type != RAY_UNARY) continue;
         ray_t* src = query_inline_helpers(el[1], tbl);
         if (!src || RAY_IS_ERR(src)) { if (engine) ray_release(engine); return src ? src : ray_error("oom", NULL); }
@@ -30213,7 +30221,7 @@ static bool update_expr_elementwise(ray_t* e, ray_t* tbl, bool meta_cols) {
     ray_t** el = (ray_t**)ray_data(e);
     ray_t* head = el[0];
     if (!head || head->type != -RAY_SYM || (head->attrs & ATTR_QUOTED)) return false;
-    ray_t* fn = ray_env_get(head->i64);
+    ray_t* fn = ray_env_get_head(head->i64);
     if (!fn || RAY_IS_ERR(fn)) return false;
     if (fn->type != RAY_UNARY && fn->type != RAY_BINARY && fn->type != RAY_VARY) return false;
     if (!(fn->attrs & RAY_FN_ATOMIC)) return false;
@@ -30263,8 +30271,8 @@ uint64_t ray_query_test_parted_pruned_sources(bool reset) {
  * shadowed by a local or a column is not evidence about a native builtin. */
 static ray_t* prune_head_fn(ray_t* head, ray_t* tbl) {
     if (!head || head->type != -RAY_SYM || (head->attrs & ATTR_QUOTED) ||
-        ray_env_has_lexical_local(head->i64) || ray_table_slot(tbl, head->i64)) return NULL;
-    ray_t* fn = ray_env_get(head->i64);
+        ray_env_has_lexical_local(head->i64) || query_head_col_hides(tbl, head->i64)) return NULL;
+    ray_t* fn = ray_env_get_head(head->i64);
     return fn && !RAY_IS_ERR(fn) ? fn : NULL;
 }
 
@@ -32839,7 +32847,7 @@ static bool select_from_is_join(ray_t* from_expr) {
     ray_t* head = ((ray_t**)ray_data(from_expr))[0];
     if (!head || head->type != -RAY_SYM || (head->attrs & ATTR_QUOTED)) return false;
     if (ray_env_has_lexical_local(head->i64)) return false;
-    ray_t* fn = ray_env_get(head->i64);
+    ray_t* fn = ray_env_get_head(head->i64);
     if (!fn || fn->type != RAY_VARY) return false;
     ray_vary_fn f = (ray_vary_fn)(uintptr_t)fn->i64;
     return f == ray_left_join_fn || f == ray_inner_join_fn || f == ray_full_join_fn;
@@ -38345,8 +38353,8 @@ by_dict_done:
                          * named quantile must not acquire builtin q semantics. */
                         ray_t* head = agg_elems[0];
                         ray_t* fn = (head->attrs & ATTR_QUOTED) ||
-                                    ray_table_slot(tbl, head->i64)
-                            ? NULL : ray_env_get(head->i64);
+                                    query_head_col_hides(tbl, head->i64)
+                            ? NULL : ray_env_get_head(head->i64);
                         ray_binary_fn native = percentile ? ray_percentile_fn : ray_quantile_fn;
                         bool native_fn = fn && fn->type == RAY_BINARY &&
                                          (ray_binary_fn)(uintptr_t)fn->i64 == native;
@@ -41458,7 +41466,7 @@ static bool update_do_prefix_inert(ray_t* f, ray_t* tbl) {
     ray_t** fs = (ray_t**)ray_data(f);
     ray_t* h = fs[0];
     if (!h || h->type != -RAY_SYM || (h->attrs & ATTR_QUOTED)) return false;
-    if (tbl_has_col(tbl, h->i64) || ray_env_has_lexical_local(h->i64)) return false;
+    if (query_head_col_hides(tbl, h->i64) || ray_env_has_lexical_local(h->i64)) return false;
     /* count, first or last by the function the name holds (#1814) */
     uint16_t op = resolve_agg_opcode(h->i64);
     if (op != OP_COUNT && op != OP_FIRST && op != OP_LAST) return false;

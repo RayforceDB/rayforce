@@ -64,6 +64,8 @@ typedef struct {
     ray_t   *tail_dos[16];
     int32_t  n_tail_dos;
     int32_t  n_shadows;   /* `let`s that took a slot hiding an outer one */
+    int32_t  n_caps_end; /* a closure's captures: slots n_fixed to this */
+    uint64_t let_slots[4];   /* the slots a `let` wrote so far */
     bool     dynamic_globals;  /* a closure body: free names resolve at call
                                 * time (OP_RESOLVE), never a builtin baked at
                                 * compile time, since the template outlives
@@ -605,6 +607,7 @@ static void compile_sf_let(compiler_t *c, ray_t *ast, ray_t **elems, int64_t n) 
     emit(c, OP_DUP);
     int32_t slot = let_slot(c, name_obj->i64);
     if (slot < 0) { c->error = true; return; }
+    c->let_slots[slot >> 6] |= UINT64_C(1) << (slot & 63);
     emit(c, OP_STOREENV);
     emit(c, (uint8_t)slot);
 }
@@ -1207,8 +1210,17 @@ static void compile_call(compiler_t *c, ray_t *ast, ray_t **elems, int64_t n,
      * name holding a symbol names it in the error (#2012), a baked head's
      * name too once it is rebound.  A dotted path keeps the plain error. */
     if (head->type == -RAY_SYM && !(head->attrs & ATTR_QUOTED) &&
-        !ray_sym_is_dotted(head->i64))
-        head_append(c, c->code_len, head->i64);
+        !ray_sym_is_dotted(head->i64)) {
+        /* what the name is to this body (RAY_BC_HEAD_*): a builtin wins
+         * over a query's column of its name, never over a parameter or a
+         * `let`, and over a capture only of a column (#2072) */
+        int32_t hs = find_local(c, head->i64);
+        int64_t kind = hs < 0 ? RAY_BC_HEAD_NAME
+                     : hs >= c->n_fixed && hs < c->n_caps_end &&
+                       !((c->let_slots[hs >> 6] >> (hs & 63)) & 1) ? RAY_BC_HEAD_CAPTURE
+                     : RAY_BC_HEAD_LOCAL;
+        head_append(c, c->code_len, head->i64 | (kind << 32));
+    }
     emit_call_op(c, fn, baked, argc);
     if (dyn_syms_idx >= 0) {
         emit_const(c, dyn_syms_idx);
@@ -1847,6 +1859,7 @@ static bool compile_lambda_deps(ray_t *lambda, ray_t *capnames, bool dynamic_glo
      * (its `let` had not run when the closure was made), so it reads like
      * a `let` slot: the global of that name, or a name error. */
     c.n_fixed = c.n_locals;
+    c.n_caps_end = c.n_locals;
 
     /* A closure's captures are locals of its body, bound before it runs:
      * a `let` of a captured name writes the same slot, a capture named
@@ -1878,6 +1891,7 @@ static bool compile_lambda_deps(ray_t *lambda, ray_t *capnames, bool dynamic_glo
             }
             ray_release(pairs);
         }
+        c.n_caps_end = c.n_locals;
     }
 
     /* Compile body expressions */
@@ -1970,6 +1984,13 @@ static bool compile_lambda_deps(ray_t *lambda, ray_t *capnames, bool dynamic_glo
  * compile_lambda_deps keeps after the code; 0 when the head was not a name.
  * Read only when the call fails. */
 int64_t ray_bc_head_name(ray_t* bc, int32_t ip) {
+    int kind;
+    return ray_bc_head(bc, ip, &kind);
+}
+
+/* ray_bc_head_name, and what the name was to the body (RAY_BC_HEAD_*). */
+int64_t ray_bc_head(ray_t* bc, int32_t ip, int* kind) {
+    *kind = RAY_BC_HEAD_NAME;
     if (!bc) return 0;
     const uint8_t* t = (const uint8_t*)ray_data(bc) + bc->len;
     int32_t n;
@@ -1981,7 +2002,8 @@ int64_t ray_bc_head_name(ray_t* bc, int32_t ip) {
         if (at == ip) {
             int64_t sym;
             memcpy(&sym, t + sizeof(int32_t), sizeof(int64_t));
-            return sym;
+            *kind = (int)(sym >> 32);
+            return sym & INT64_C(0xFFFFFFFF);
         }
     }
     return 0;

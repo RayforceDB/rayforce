@@ -5593,9 +5593,10 @@ static test_result_t test_select_parted_prunes_mixed(void) {
     PASS();
 }
 
-/* Head names present as real parted columns are not canonical call heads
- * for pruning. LAST, absent from the schema, is a positive control so an
- * unrelated source-shape rejection cannot satisfy all the assertions. */
+/* Head names present as real parted columns: a builtin wins over a column
+ * of its name as a call's head (#2072), so each query prunes as it does
+ * over a table without such columns, and answers as its unprunable twin.
+ * LAST, absent from the schema, is the control. */
 static ray_t* pdb_make_head_columns(const char* root, unsigned gen2) {
     static const char* const names[] = { "not", "if", "first", "distinct" };
     for (int p = 0; p < 3; p++) {
@@ -5622,10 +5623,10 @@ static ray_t* pdb_make_head_columns(const char* root, unsigned gen2) {
 }
 static test_result_t test_select_parted_prunes_table_heads(void) {
     static const struct { const char* pred; const char* output; uint64_t expected; } qs[] = {
-        { "(and (== date 2024.01.02) (not (< a 8)))", "a: a", 0 },
-        { "(== date 2024.01.02)", "q: (if (< a 8) a b)", 0 },
-        { "(== date 2024.01.02)", "by: b q: (first a)", 0 },
-        { "(== date 2024.01.02)", "q: (count (distinct a))", 0 },
+        { "(and (== date 2024.01.02) (not (< a 8)))", "a: a", 1 },
+        { "(== date 2024.01.02)", "q: (if (< a 8) a b)", 1 },
+        { "(== date 2024.01.02)", "by: b q: (first a)", 1 },
+        { "(== date 2024.01.02)", "q: (count (distinct a))", 1 },
         { "(== date 2024.01.02)", "by: b q: (last a)", 1 },
     };
     for (int gen = 0; gen < 2; gen++) {
@@ -5647,9 +5648,8 @@ static test_result_t test_select_parted_prunes_table_heads(void) {
             created = ray_query_test_parted_pruned_sources(true);
 #endif
             ray_t* u = ray_eval_str(ref);
-            /* Shadowed call heads may be rejected by ordinary evaluation. Preserve
-             * its error category, rather than inventing scalar-namespace semantics.
-             * LAST must still succeed, proving that this source can be pruned. */
+            /* An error would keep its category on both; LAST must succeed,
+             * proving that this source can be pruned. */
             bool values = r && u && RAY_IS_ERR(r) && RAY_IS_ERR(u)
                 ? strcmp(ray_err_code(r), ray_err_code(u)) == 0
                 : r && u && !RAY_IS_ERR(r) && !RAY_IS_ERR(u) &&
