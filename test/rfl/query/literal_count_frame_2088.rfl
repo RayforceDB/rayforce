@@ -1,0 +1,42 @@
+;; An output alone under a where:, an aggregate of a free vector as long as
+;; the table beside a vector literal: the free vector is read as the
+;; table's rows, so the aggregate takes the kept rows, and the literal as
+;; long as the table is read as its rows too, as when the aggregate reads a
+;; column or the output stands beside one (#2088).  The aggregate taken
+;; first gave the arithmetic every row of the literal.
+(set t (table [a b] (list [10 20 30] [1 2 3])))
+(set v3 [7 8 9])
+
+;; the issue's form, as the column spelling and as beside a column
+(at (select {r: (+ [100 200 300] (count v3)) from: t where: (> a 10)}) 'r) -- [202 302]
+(at (select {r: (+ [100 200 300] (count a)) from: t where: (> a 10)}) 'r) -- [202 302]
+(at (select {a: a r: (+ [100 200 300] (count v3)) from: t where: (> a 10)}) 'r) -- [202 302]
+(at (select {r: (+ [100 200 300] 2) from: t where: (> a 10)}) 'r) -- [202 302]
+(at (select {r: (+ [100 200 300] (count v3)) from: t where: (> a 20)}) 'r) -- [301]
+;; other aggregates, the vector itself, an if and a literal of another length
+(at (select {r: (+ [100 200 300] (sum v3)) from: t where: (> a 10)}) 'r) -- [217 317]
+(at (select {r: (+ [100 200 300] (sum b)) from: t where: (> a 10)}) 'r) -- [205 305]
+(at (select {r: (+ v3 (count v3)) from: t where: (> a 10)}) 'r) -- [10 11]
+(at (select {r: (+ b (count b)) from: t where: (> a 10)}) 'r) -- [4 5]
+(at (select {r: (if (> (count v3) 2) [100 200 300] [1 2 3]) from: t where: (> a 10)}) 'r) -- [2 3]
+(select {r: (+ [1 2] (count v3)) from: t where: (> a 10)}) !- length
+(select {r: (+ [1 2] (count a)) from: t where: (> a 10)}) !- length
+;; beside the same aggregate as an output of its own
+(at (select {s: (count v3) r: (+ [100 200 300] (count v3)) from: t where: (> a 10)}) 'r) -- [202 302]
+;; a dotted name is decided by the value it reaches: a vector in a dict,
+;; read as v3 is; a dotted name whose first segment is a column is a field
+;; of the row
+(set D (dict ['v 'k] (list [7 8 9] 5)))
+(at (select {r: (+ [100 200 300] (count D.v)) from: t where: (> a 10)}) 'r) -- [202 302]
+(at (select {r: (+ [100 200 300] (sum D.v)) from: t where: (> a 10)}) 'r) -- [217 317]
+(at (select {r: (+ [100 200 300] (sum D.k)) from: t where: (> a 10)}) 'r) -- [110 210 310]
+;; the aggregate alone, and the forms with no where:, as before
+(at (select {r: (count v3) from: t where: (> a 10)}) 'r) -- [2]
+(at (select {r: (+ [100 200 300] (count v3)) from: t}) 'r) -- [103 203 303]
+;; an aggregate that reads no vector keeps the route of #1975
+(at (select {r: (+ [100 200 300] (count t)) from: t where: (> a 10)}) 'r) -- [103 203 303]
+(set c 2)
+(at (select {r: (* (sum c) 2) from: t where: (> a 10)}) 'r) -- [8]
+;; and alone beside a literal it keeps the split's answer, the literal whole
+;; (#2101 records that beside a column it reads the kept rows)
+(at (select {r: (+ [100 200 300] (sum c)) from: t where: (> a 10)}) 'r) -- [104 204 304]
