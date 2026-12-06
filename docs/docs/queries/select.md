@@ -1472,6 +1472,46 @@ kept rows take their values. Rows the `where:` drops keep their old value
 The named (`from: 'r`, in place) and value (`from: r`) spellings give the
 same values.
 
+A vector as long as the table beside such an aggregate, written in place or
+bound to a name (a global, or a `let` or a parameter of the function the
+update runs in), read elementwise or as an arm of an `if` whose two arms'
+values have one type, is read as the kept rows, as in a `select` with the
+same `where:` and as the update reads it without the aggregate: over `t`
+with `a` `[10 20 30]` and `where: (> a 10)`,
+`(update {r: (+ [100 200 300] (count a)) from: t where: (> a 10)})` gives
+`r` `[0Nl 202 302]`. Before, it was the `length` error
+([#2100](https://github.com/RayforceDB/rayforce/issues/2100)). A pure
+helper whose body is that expression answers the same, since the planner
+writes it in place; a helper the planner does not write in place keeps the
+`length` error, such as a closure (`(mk 0)` with `mk` bound to
+`(fn [k] (fn [x] (+ x k)))`) or a helper that calls itself.
+
+An arm has a type when it is written (a vector, a name, a literal atom, a
+column), or when it is a call the `select`'s `if` reads row by row: a call
+of a builtin whose function carries the elementwise flag (`RAY_FN_ATOMIC`:
+`+`, `-`, `*`, `/`, `%`, `div`, `pow`, the comparisons `>`, `<`, `>=`,
+`<=`, `==`, `!=`, and `neg`, `abs`, `round`, `floor`, `ceil`, `sqrt`,
+`log`, `exp`, `fill`) over such operands, which the plan holds and which
+runs without an error, as `(if c v (* v 2))`. A call of any other builtin
+has no type: `not` carries no such flag, so `(if c b (not b))` keeps the
+error. An arm that calls a helper is the body the planner writes in its
+place: with `h` bound to `(fn [x] (* x 2))`, a pure one-statement helper,
+`(if c v (h v))` answers as `(if c v (* v 2))`, while a helper with
+statements before its value, written as a `do`, and a closure, which the
+planner does not write in place, keep the error.
+
+These still raise `length`: an expression with an effect left once its
+helpers are written in place, such as a call of a helper whose value sets a
+name, so no effect runs twice (a helper's statements before its value run
+once and do not count); one that reads more than fifteen such vectors, or
+whose calls nest more than sixteen deep; an `if` whose arms' values have
+two types, which the `select`'s `if` refuses or widens, or whose arm the
+`select` reads whole (a `reverse`, a cast, a helper
+other than a pure one-statement one, a `raise`, an arm the
+plan declines such as a `DATE` vector plus a number), inside whose arms no
+vector is read as the kept rows; and a vector a closure captures, which the
+update does not see.
+
 ### Column types
 
 An updated column keeps its type, with or without `where:` and `by:`. A value of the column's type is stored as it is. A value of a type that widens into it without loss is stored at the column's type:
