@@ -1366,9 +1366,15 @@ typedef struct {
 } ray_query_state_t;
 void ray_query_suspend(ray_query_state_t* saved);
 void ray_query_resume(const ray_query_state_t* saved);
-/* A builtin the planner lowers row by row: its result over a column-derived
- * operand is itself column-derived. */
+/* Does the name hold a builtin the planner lowers row by row: one whose
+ * result over a column-derived operand is itself column-derived?  Judged
+ * by the function the name holds (its RAY_FNQ_ROWWISE flag), as an
+ * aggregate is: an alias of such a builtin is one, and a lambda or other
+ * value of its name is not (#2115). */
 bool ray_query_rowwise_builtin(int64_t sym_id);
+/* Registration's question: is the builtin just bound to `sym_id` lowered
+ * row by row?  Its answer sets RAY_FNQ_ROWWISE on the builtin. */
+bool ray_query_rowwise_at_registration(int64_t sym_id);
 /* The per-row pass's `if`s with a written vector arm not as long as the
  * rows (#1991).  While ray_rowif_active (and ray_cond_rowif_hook is on),
  * the interpreter's `if` asks

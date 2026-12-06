@@ -6229,22 +6229,9 @@ static ray_t* rowwise_apply(int8_t fn_type, void* fnp, ray_t** args, const uint8
 
 /* Whether a builtin keeps row provenance: the planner lowers it row by
  * row, so its result over a column-derived operand is column-derived.
- * Cached by object for one symbol-table epoch: the builtin objects live
- * as long as the runtime, and a re-init frees and reallocates them. */
-static bool vm_fn_rowwise(const ray_t* fn_obj) {
-    static _Thread_local struct { const ray_t* fn; bool rowwise; } cache[64];
-    static _Thread_local uint64_t epoch;
-    if (epoch != ray_sym_epoch() || !epoch) {
-        memset(cache, 0, sizeof cache);
-        epoch = ray_sym_epoch();
-    }
-    size_t h = ((uintptr_t)fn_obj >> 4) & 63;
-    if (cache[h].fn == fn_obj) return cache[h].rowwise;
-    const char* name = ray_fn_name(fn_obj);
-    bool rowwise = ray_query_rowwise_builtin(ray_sym_intern(name, strlen(name)));
-    cache[h].fn = fn_obj;
-    cache[h].rowwise = rowwise;
-    return rowwise;
+ * The builtin's own flag, set where it is registered (#2115). */
+static inline bool vm_fn_rowwise(const ray_t* fn_obj) {
+    return ray_fn_query_rowwise(fn_obj);
 }
 
 /* Control forms return one of their operands, so the operand's provenance
@@ -8007,6 +7994,18 @@ static ray_t* dict_get_or_create_subdict(ray_t* parent, ray_t* key,
     return parent;
 }
 
+/* A registration bit beside the RAY_FN_* attrs byte: the builtin is one the
+ * planner lowers row by row, its RAY_FNQ_ROWWISE flag (#2115).  The flag
+ * shares aux[15] with the end of a name of RAY_FN_NAME_INLINE bytes, so
+ * such a builtin's name is shorter. */
+#define RAY_REG_ROWWISE 0x100u
+static void reg_set_flags(const char* name, ray_t* obj, uint32_t attrs) {
+    if (!(attrs & RAY_REG_ROWWISE)) return;
+    reg_check(strlen(name) < RAY_FN_NAME_INLINE, name,
+              "a builtin lowered row by row needs a name shorter than the inline name");
+    obj->aux[15] |= RAY_FNQ_ROWWISE;
+}
+
 static void reg_bind(const char* name, ray_t* obj) {
     int64_t sym = ray_sym_intern(name, strlen(name));
     if (name[0] == '.' && ray_sym_is_dotted(sym)) {
@@ -8079,83 +8078,94 @@ static void reg_bind(const char* name, ray_t* obj) {
         return;
     }
     reg_check(ray_env_bind(sym, obj) == RAY_OK, name, "binding failed");
+#ifdef DEBUG
+    /* the flag is the planner's rule for the name that now holds it */
+    assert(ray_fn_query_rowwise(obj) == (obj->type >= RAY_UNARY && obj->type <= RAY_VARY &&
+                                         ray_query_rowwise_at_registration(sym)) &&
+           "RAY_REG_ROWWISE differs from the planner's rule");
+#endif
 }
 
-static void register_binary(const char* name, uint8_t attrs, ray_binary_fn fn) {
-    ray_t* obj = ray_fn_binary(name, attrs, fn);
+static void register_binary(const char* name, uint32_t attrs, ray_binary_fn fn) {
+    ray_t* obj = ray_fn_binary(name, (uint8_t)attrs, fn);
+    reg_set_flags(name, obj, attrs);
     reg_bind(name, obj);
     ray_release(obj);
 }
 
 /* Register binary with a DAG opcode for vectorized execution */
-static void register_binary_op(const char* name, uint8_t attrs, ray_binary_fn fn, uint16_t opcode) {
-    ray_t* obj = ray_fn_binary(name, attrs, fn);
+static void register_binary_op(const char* name, uint32_t attrs, ray_binary_fn fn, uint16_t opcode) {
+    ray_t* obj = ray_fn_binary(name, (uint8_t)attrs, fn);
     RAY_FN_SET_OPCODE(obj, opcode);
+    reg_set_flags(name, obj, attrs);
     reg_bind(name, obj);
     ray_release(obj);
 }
 
-static void register_unary(const char* name, uint8_t attrs, ray_unary_fn fn) {
-    ray_t* obj = ray_fn_unary(name, attrs, fn);
+static void register_unary(const char* name, uint32_t attrs, ray_unary_fn fn) {
+    ray_t* obj = ray_fn_unary(name, (uint8_t)attrs, fn);
+    reg_set_flags(name, obj, attrs);
     reg_bind(name, obj);
     ray_release(obj);
 }
 
-static void register_unary_op(const char* name, uint8_t attrs, ray_unary_fn fn, uint16_t opcode) {
-    ray_t* obj = ray_fn_unary(name, attrs, fn);
+static void register_unary_op(const char* name, uint32_t attrs, ray_unary_fn fn, uint16_t opcode) {
+    ray_t* obj = ray_fn_unary(name, (uint8_t)attrs, fn);
     RAY_FN_SET_OPCODE(obj, opcode);
+    reg_set_flags(name, obj, attrs);
     reg_bind(name, obj);
     ray_release(obj);
 }
 
-static void register_vary(const char* name, uint8_t attrs, ray_vary_fn fn) {
-    ray_t* obj = ray_fn_vary(name, attrs, fn);
+static void register_vary(const char* name, uint32_t attrs, ray_vary_fn fn) {
+    ray_t* obj = ray_fn_vary(name, (uint8_t)attrs, fn);
+    reg_set_flags(name, obj, attrs);
     reg_bind(name, obj);
     ray_release(obj);
 }
 
 static void ray_register_builtins(void) {
-    register_binary_op("+",   RAY_FN_ATOMIC, ray_add_fn, OP_ADD);
-    register_binary_op("-",   RAY_FN_ATOMIC, ray_sub_fn, OP_SUB);
-    register_binary_op("*",   RAY_FN_ATOMIC, ray_mul_fn, OP_MUL);
-    register_binary_op("/",   RAY_FN_ATOMIC, ray_div_fn, OP_DIV);
-    register_binary_op("%",   RAY_FN_ATOMIC, ray_mod_fn, OP_MOD);
-    register_binary_op(">",   RAY_FN_ATOMIC, ray_gt_fn,  OP_GT);
-    register_binary_op("<",   RAY_FN_ATOMIC, ray_lt_fn,  OP_LT);
-    register_binary_op(">=",  RAY_FN_ATOMIC, ray_gte_fn,    OP_GE);
-    register_binary_op("<=",  RAY_FN_ATOMIC, ray_lte_fn,    OP_LE);
-    register_binary_op("==",  RAY_FN_ATOMIC, ray_eq_fn,  OP_EQ);
-    register_binary_op("!=",  RAY_FN_ATOMIC, ray_neq_fn,    OP_NE);
+    register_binary_op("+",   RAY_FN_ATOMIC | RAY_REG_ROWWISE, ray_add_fn, OP_ADD);
+    register_binary_op("-",   RAY_FN_ATOMIC | RAY_REG_ROWWISE, ray_sub_fn, OP_SUB);
+    register_binary_op("*",   RAY_FN_ATOMIC | RAY_REG_ROWWISE, ray_mul_fn, OP_MUL);
+    register_binary_op("/",   RAY_FN_ATOMIC | RAY_REG_ROWWISE, ray_div_fn, OP_DIV);
+    register_binary_op("%",   RAY_FN_ATOMIC | RAY_REG_ROWWISE, ray_mod_fn, OP_MOD);
+    register_binary_op(">",   RAY_FN_ATOMIC | RAY_REG_ROWWISE, ray_gt_fn,  OP_GT);
+    register_binary_op("<",   RAY_FN_ATOMIC | RAY_REG_ROWWISE, ray_lt_fn,  OP_LT);
+    register_binary_op(">=",  RAY_FN_ATOMIC | RAY_REG_ROWWISE, ray_gte_fn,    OP_GE);
+    register_binary_op("<=",  RAY_FN_ATOMIC | RAY_REG_ROWWISE, ray_lte_fn,    OP_LE);
+    register_binary_op("==",  RAY_FN_ATOMIC | RAY_REG_ROWWISE, ray_eq_fn,  OP_EQ);
+    register_binary_op("!=",  RAY_FN_ATOMIC | RAY_REG_ROWWISE, ray_neq_fn,    OP_NE);
     /* Special-form so args are passed unevaluated and the kernel can
      * short-circuit on the first determining scalar (matches v1 and the
      * Lisp/Clojure convention). */
-    register_vary("and", RAY_FN_SPECIAL_FORM, ray_and_vary_fn);
-    register_vary("or",  RAY_FN_SPECIAL_FORM, ray_or_vary_fn);
-    register_unary_op("not",  RAY_FN_NONE,   ray_not_fn, OP_NOT);
-    register_unary_op("neg",  RAY_FN_ATOMIC, ray_neg_fn, OP_NEG);
-    register_unary("round",   RAY_FN_ATOMIC, ray_round_fn);
-    register_unary_op("floor", RAY_FN_ATOMIC, ray_floor_fn, OP_FLOOR);
-    register_unary_op("ceil",  RAY_FN_ATOMIC, ray_ceil_fn,  OP_CEIL);
-    register_unary_op("abs",   RAY_FN_ATOMIC, ray_abs_fn,  OP_ABS);
-    register_unary_op("sqrt",  RAY_FN_ATOMIC, ray_sqrt_fn, OP_SQRT);
-    register_unary_op("log",   RAY_FN_ATOMIC, ray_log_fn,  OP_LOG);
-    register_unary_op("exp",   RAY_FN_ATOMIC, ray_exp_fn,  OP_EXP);
-    register_unary_op("sin",        RAY_FN_NONE, ray_sin_fn,        OP_SIN);
-    register_unary_op("asin",       RAY_FN_NONE, ray_asin_fn,       OP_ASIN);
-    register_unary_op("cos",        RAY_FN_NONE, ray_cos_fn,        OP_COS);
-    register_unary_op("acos",       RAY_FN_NONE, ray_acos_fn,       OP_ACOS);
-    register_unary_op("tan",        RAY_FN_NONE, ray_tan_fn,        OP_TAN);
-    register_unary_op("atan",       RAY_FN_NONE, ray_atan_fn,       OP_ATAN);
-    register_unary_op("reciprocal", RAY_FN_NONE, ray_reciprocal_fn, OP_RECIPROCAL);
-    register_unary_op("signum",     RAY_FN_NONE, ray_signum_fn,     OP_SIGNUM);
-    register_binary_op("pow", RAY_FN_ATOMIC, ray_pow_fn, OP_POW);
+    register_vary("and", RAY_FN_SPECIAL_FORM | RAY_REG_ROWWISE, ray_and_vary_fn);
+    register_vary("or",  RAY_FN_SPECIAL_FORM | RAY_REG_ROWWISE, ray_or_vary_fn);
+    register_unary_op("not",  RAY_REG_ROWWISE,   ray_not_fn, OP_NOT);
+    register_unary_op("neg",  RAY_FN_ATOMIC | RAY_REG_ROWWISE, ray_neg_fn, OP_NEG);
+    register_unary("round",   RAY_FN_ATOMIC | RAY_REG_ROWWISE, ray_round_fn);
+    register_unary_op("floor", RAY_FN_ATOMIC | RAY_REG_ROWWISE, ray_floor_fn, OP_FLOOR);
+    register_unary_op("ceil",  RAY_FN_ATOMIC | RAY_REG_ROWWISE, ray_ceil_fn,  OP_CEIL);
+    register_unary_op("abs",   RAY_FN_ATOMIC | RAY_REG_ROWWISE, ray_abs_fn,  OP_ABS);
+    register_unary_op("sqrt",  RAY_FN_ATOMIC | RAY_REG_ROWWISE, ray_sqrt_fn, OP_SQRT);
+    register_unary_op("log",   RAY_FN_ATOMIC | RAY_REG_ROWWISE, ray_log_fn,  OP_LOG);
+    register_unary_op("exp",   RAY_FN_ATOMIC | RAY_REG_ROWWISE, ray_exp_fn,  OP_EXP);
+    register_unary_op("sin",        RAY_REG_ROWWISE, ray_sin_fn,        OP_SIN);
+    register_unary_op("asin",       RAY_REG_ROWWISE, ray_asin_fn,       OP_ASIN);
+    register_unary_op("cos",        RAY_REG_ROWWISE, ray_cos_fn,        OP_COS);
+    register_unary_op("acos",       RAY_REG_ROWWISE, ray_acos_fn,       OP_ACOS);
+    register_unary_op("tan",        RAY_REG_ROWWISE, ray_tan_fn,        OP_TAN);
+    register_unary_op("atan",       RAY_REG_ROWWISE, ray_atan_fn,       OP_ATAN);
+    register_unary_op("reciprocal", RAY_REG_ROWWISE, ray_reciprocal_fn, OP_RECIPROCAL);
+    register_unary_op("signum",     RAY_REG_ROWWISE, ray_signum_fn,     OP_SIGNUM);
+    register_binary_op("pow", RAY_FN_ATOMIC | RAY_REG_ROWWISE, ray_pow_fn, OP_POW);
     /* Partial-sort top/bottom-N (topk_take_vec): O(N + K log K) via the
      * selection topk_indices_single runs, on the pool for long vectors (a
      * comparator heap for SYM/STR/GUID); falls back to full sort + take
      * when it declines (K >= N, unsupported types).  Per-group usage
      * works through the eval-level scatter. */
-    register_binary("top", RAY_FN_AGGR, ray_top_fn);
-    register_binary("bot", RAY_FN_AGGR, ray_bot_fn);
+    register_binary("top", RAY_FN_AGGR | RAY_REG_ROWWISE, ray_top_fn);
+    register_binary("bot", RAY_FN_AGGR | RAY_REG_ROWWISE, ray_bot_fn);
     /* pearson_corr: 2-input scalar reducer.  Marked AGGR + LAZY_AWARE so
      * the planner picks it up via is_streaming_aggr_binary_call and lowers
      * a `(pearson_corr x y)` reference inside `(select ... by ...)` to an
@@ -8166,18 +8176,18 @@ static void ray_register_builtins(void) {
      * lazy_append shell), so the flag made eval hand it raw lazy handles
      * that it rejected with a bogus "expects two vectors" type error.
      * Without the flag eval materializes lazy args before the call. */
-    register_binary("pearson_corr", RAY_FN_AGGR, ray_pearson_corr_fn);
-    register_binary("cov",  RAY_FN_AGGR, ray_cov_fn);
-    register_binary("scov", RAY_FN_AGGR, ray_scov_fn);
-    register_binary("wsum", RAY_FN_AGGR, ray_wsum_fn);
-    register_binary("wavg", RAY_FN_AGGR, ray_wavg_fn);
-    register_binary("quantile",   RAY_FN_AGGR, ray_quantile_fn);
-    register_binary("percentile", RAY_FN_AGGR, ray_percentile_fn);
+    register_binary("pearson_corr", RAY_FN_AGGR | RAY_REG_ROWWISE, ray_pearson_corr_fn);
+    register_binary("cov",  RAY_FN_AGGR | RAY_REG_ROWWISE, ray_cov_fn);
+    register_binary("scov", RAY_FN_AGGR | RAY_REG_ROWWISE, ray_scov_fn);
+    register_binary("wsum", RAY_FN_AGGR | RAY_REG_ROWWISE, ray_wsum_fn);
+    register_binary("wavg", RAY_FN_AGGR | RAY_REG_ROWWISE, ray_wavg_fn);
+    register_binary("quantile",   RAY_FN_AGGR | RAY_REG_ROWWISE, ray_quantile_fn);
+    register_binary("percentile", RAY_FN_AGGR | RAY_REG_ROWWISE, ray_percentile_fn);
 
     /* Special forms */
     register_binary("set", RAY_FN_SPECIAL_FORM | RAY_FN_RESTRICTED, ray_set_fn);
     register_binary("let", RAY_FN_SPECIAL_FORM, ray_let_fn);
-    register_vary("if",    RAY_FN_SPECIAL_FORM, ray_cond_fn);
+    register_vary("if",    RAY_FN_SPECIAL_FORM | RAY_REG_ROWWISE, ray_cond_fn);
     g_if_builtin = ray_env_get(ray_sym_intern("if", 2));
     register_vary("do",    RAY_FN_SPECIAL_FORM, ray_do_fn);
     register_vary("while", RAY_FN_SPECIAL_FORM, ray_while_fn);
@@ -8187,23 +8197,23 @@ static void ray_register_builtins(void) {
     /* Aggregation builtins */
     /* RAY_FN_LAZY_AWARE: these fns have 'if (ray_is_lazy(x)) return ray_lazy_append(...)' shells
      * and must NOT have their args materialised by the dispatcher. */
-    register_unary("sum",   RAY_FN_AGGR | RAY_FN_LAZY_AWARE, ray_sum_fn);
-    register_unary("prod",  RAY_FN_AGGR | RAY_FN_LAZY_AWARE, ray_prod_fn);
-    register_unary("all",   RAY_FN_AGGR | RAY_FN_LAZY_AWARE, ray_all_fn);
-    register_unary("any",   RAY_FN_AGGR | RAY_FN_LAZY_AWARE, ray_any_fn);
-    register_unary("count", RAY_FN_AGGR | RAY_FN_LAZY_AWARE, ray_count_fn);
-    register_unary("avg",   RAY_FN_AGGR | RAY_FN_LAZY_AWARE, ray_avg_fn);
-    register_unary("min",   RAY_FN_AGGR | RAY_FN_LAZY_AWARE, ray_min_fn);
-    register_unary("max",   RAY_FN_AGGR | RAY_FN_LAZY_AWARE, ray_max_fn);
-    register_unary("first", RAY_FN_AGGR | RAY_FN_LAZY_AWARE, ray_first_fn);
-    register_unary("last",  RAY_FN_AGGR | RAY_FN_LAZY_AWARE, ray_last_fn);
+    register_unary("sum",   RAY_FN_AGGR | RAY_FN_LAZY_AWARE | RAY_REG_ROWWISE, ray_sum_fn);
+    register_unary("prod",  RAY_FN_AGGR | RAY_FN_LAZY_AWARE | RAY_REG_ROWWISE, ray_prod_fn);
+    register_unary("all",   RAY_FN_AGGR | RAY_FN_LAZY_AWARE | RAY_REG_ROWWISE, ray_all_fn);
+    register_unary("any",   RAY_FN_AGGR | RAY_FN_LAZY_AWARE | RAY_REG_ROWWISE, ray_any_fn);
+    register_unary("count", RAY_FN_AGGR | RAY_FN_LAZY_AWARE | RAY_REG_ROWWISE, ray_count_fn);
+    register_unary("avg",   RAY_FN_AGGR | RAY_FN_LAZY_AWARE | RAY_REG_ROWWISE, ray_avg_fn);
+    register_unary("min",   RAY_FN_AGGR | RAY_FN_LAZY_AWARE | RAY_REG_ROWWISE, ray_min_fn);
+    register_unary("max",   RAY_FN_AGGR | RAY_FN_LAZY_AWARE | RAY_REG_ROWWISE, ray_max_fn);
+    register_unary("first", RAY_FN_AGGR | RAY_FN_LAZY_AWARE | RAY_REG_ROWWISE, ray_first_fn);
+    register_unary("last",  RAY_FN_AGGR | RAY_FN_LAZY_AWARE | RAY_REG_ROWWISE, ray_last_fn);
     /* med/dev/stddev/var materialise inline (no ray_lazy_append shell) — not LAZY_AWARE */
-    register_unary("med",   RAY_FN_AGGR, ray_med_fn);
-    register_unary("mode",  RAY_FN_AGGR, ray_mode_fn);
-    register_unary("dev",        RAY_FN_AGGR, ray_dev_fn);
-    register_unary("stddev",     RAY_FN_AGGR, ray_stddev_fn);
-    register_unary("var",        RAY_FN_AGGR, ray_var_fn);
-    register_unary("var_pop",    RAY_FN_AGGR, ray_var_pop_fn);
+    register_unary("med",   RAY_FN_AGGR | RAY_REG_ROWWISE, ray_med_fn);
+    register_unary("mode",  RAY_FN_AGGR | RAY_REG_ROWWISE, ray_mode_fn);
+    register_unary("dev",        RAY_FN_AGGR | RAY_REG_ROWWISE, ray_dev_fn);
+    register_unary("stddev",     RAY_FN_AGGR | RAY_REG_ROWWISE, ray_stddev_fn);
+    register_unary("var",        RAY_FN_AGGR | RAY_REG_ROWWISE, ray_var_fn);
+    register_unary("var_pop",    RAY_FN_AGGR | RAY_REG_ROWWISE, ray_var_pop_fn);
 
     /* Error handling */
     register_unary("raise", RAY_FN_NONE, ray_raise_fn);
@@ -8221,8 +8231,8 @@ static void ray_register_builtins(void) {
     /* Collection operations */
     register_binary("identical", RAY_FN_NONE, ray_identical_fn);
     register_unary("distinct", RAY_FN_NONE | RAY_FN_LAZY_AWARE, ray_distinct_fn);
-    register_binary("in",      RAY_FN_NONE, ray_in_eval_fn);
-    register_binary("not-in",  RAY_FN_NONE, ray_not_in_fn);
+    register_binary("in",      RAY_REG_ROWWISE, ray_in_eval_fn);
+    register_binary("not-in",  RAY_REG_ROWWISE, ray_not_in_fn);
     register_binary("except",  RAY_FN_NONE, ray_except_fn);
     register_binary("union",   RAY_FN_NONE, ray_union_fn);
     register_binary("sect",    RAY_FN_NONE, ray_sect_fn);
@@ -8231,22 +8241,22 @@ static void ray_register_builtins(void) {
     register_binary("rotate",  RAY_FN_NONE, ray_rotate_fn);
     register_binary("cut",     RAY_FN_NONE, ray_cut_fn);
     register_binary("cross",   RAY_FN_NONE, ray_cross_fn);
-    register_binary("at",      RAY_FN_NONE, ray_at_fn);
+    register_binary("at",      RAY_REG_ROWWISE, ray_at_fn);
     register_binary("find",    RAY_FN_NONE, ray_find_fn);
     register_binary("fill",    RAY_FN_ATOMIC, ray_fill_fn);
-    register_unary("reverse",  RAY_FN_NONE | RAY_FN_LAZY_AWARE, ray_reverse_fn);
+    register_unary("reverse",  RAY_FN_NONE | RAY_FN_LAZY_AWARE | RAY_REG_ROWWISE, ray_reverse_fn);
     register_unary("til",      RAY_FN_NONE, ray_til_fn);
-    register_unary_op("lag",    RAY_FN_NONE | RAY_FN_LAZY_AWARE, ray_lag_fn,    OP_LAG);
-    register_unary_op("lead",   RAY_FN_NONE | RAY_FN_LAZY_AWARE, ray_lead_fn,   OP_LEAD);
-    register_unary_op("deltas", RAY_FN_NONE | RAY_FN_LAZY_AWARE, ray_deltas_fn, OP_DELTAS);
-    register_unary_op("ratios", RAY_FN_NONE | RAY_FN_LAZY_AWARE, ray_ratios_fn, OP_RATIOS);
-    register_unary_op("fills",  RAY_FN_NONE | RAY_FN_LAZY_AWARE, ray_fills_fn,  OP_FILLS);
-    register_unary_op("sums",   RAY_FN_NONE | RAY_FN_LAZY_AWARE, ray_sums_fn,   OP_SUMS);
-    register_unary_op("avgs",   RAY_FN_NONE | RAY_FN_LAZY_AWARE, ray_avgs_fn,   OP_AVGS);
-    register_unary_op("mins",   RAY_FN_NONE | RAY_FN_LAZY_AWARE, ray_mins_fn,   OP_MINS);
-    register_unary_op("maxs",   RAY_FN_NONE | RAY_FN_LAZY_AWARE, ray_maxs_fn,   OP_MAXS);
-    register_unary_op("prds",   RAY_FN_NONE | RAY_FN_LAZY_AWARE, ray_prds_fn,   OP_PRDS);
-    register_unary_op("differ", RAY_FN_NONE | RAY_FN_LAZY_AWARE, ray_differ_fn, OP_DIFFER);
+    register_unary_op("lag",    RAY_FN_NONE | RAY_FN_LAZY_AWARE | RAY_REG_ROWWISE, ray_lag_fn,    OP_LAG);
+    register_unary_op("lead",   RAY_FN_NONE | RAY_FN_LAZY_AWARE | RAY_REG_ROWWISE, ray_lead_fn,   OP_LEAD);
+    register_unary_op("deltas", RAY_FN_NONE | RAY_FN_LAZY_AWARE | RAY_REG_ROWWISE, ray_deltas_fn, OP_DELTAS);
+    register_unary_op("ratios", RAY_FN_NONE | RAY_FN_LAZY_AWARE | RAY_REG_ROWWISE, ray_ratios_fn, OP_RATIOS);
+    register_unary_op("fills",  RAY_FN_NONE | RAY_FN_LAZY_AWARE | RAY_REG_ROWWISE, ray_fills_fn,  OP_FILLS);
+    register_unary_op("sums",   RAY_FN_NONE | RAY_FN_LAZY_AWARE | RAY_REG_ROWWISE, ray_sums_fn,   OP_SUMS);
+    register_unary_op("avgs",   RAY_FN_NONE | RAY_FN_LAZY_AWARE | RAY_REG_ROWWISE, ray_avgs_fn,   OP_AVGS);
+    register_unary_op("mins",   RAY_FN_NONE | RAY_FN_LAZY_AWARE | RAY_REG_ROWWISE, ray_mins_fn,   OP_MINS);
+    register_unary_op("maxs",   RAY_FN_NONE | RAY_FN_LAZY_AWARE | RAY_REG_ROWWISE, ray_maxs_fn,   OP_MAXS);
+    register_unary_op("prds",   RAY_FN_NONE | RAY_FN_LAZY_AWARE | RAY_REG_ROWWISE, ray_prds_fn,   OP_PRDS);
+    register_unary_op("differ", RAY_FN_NONE | RAY_FN_LAZY_AWARE | RAY_REG_ROWWISE, ray_differ_fn, OP_DIFFER);
     register_binary("msum",   RAY_FN_NONE | RAY_FN_LAZY_AWARE, ray_msum_fn);
     register_binary("mavg",   RAY_FN_NONE | RAY_FN_LAZY_AWARE, ray_mavg_fn);
     register_binary("mmin",   RAY_FN_NONE | RAY_FN_LAZY_AWARE, ray_mmin_fn);
@@ -8256,8 +8266,8 @@ static void ray_register_builtins(void) {
     register_binary("mdev",   RAY_FN_NONE | RAY_FN_LAZY_AWARE, ray_mdev_fn);
 
     /* Sorting operations */
-    register_unary("asc",      RAY_FN_NONE | RAY_FN_LAZY_AWARE, ray_asc_fn);
-    register_unary("desc",     RAY_FN_NONE | RAY_FN_LAZY_AWARE, ray_desc_fn);
+    register_unary("asc",      RAY_FN_NONE | RAY_FN_LAZY_AWARE | RAY_REG_ROWWISE, ray_asc_fn);
+    register_unary("desc",     RAY_FN_NONE | RAY_FN_LAZY_AWARE | RAY_REG_ROWWISE, ray_desc_fn);
     register_unary("iasc",     RAY_FN_NONE, ray_iasc_fn);
     register_unary("idesc",    RAY_FN_NONE, ray_idesc_fn);
     register_unary("rank",     RAY_FN_NONE, ray_rank_fn);
@@ -8290,7 +8300,7 @@ static void ray_register_builtins(void) {
      * vector fast path itself (tight per-element loop, no per-atom
      * allocation) and recurses through atomic_map_binary for the rare
      * (collection, collection) zip case. */
-    register_binary("xbar",    RAY_FN_NONE,   ray_xbar_fn);
+    register_binary("xbar",    RAY_REG_ROWWISE,   ray_xbar_fn);
     register_binary("trunc",   RAY_FN_NONE,   ray_trunc_fn);
 
     /* Join operations */
@@ -8327,7 +8337,7 @@ static void ray_register_builtins(void) {
     register_vary(".parquet.each",     RAY_FN_RESTRICTED, ray_parquet_each_fn);
     register_vary(".parquet.splayed",  RAY_FN_RESTRICTED, ray_parquet_splayed_fn);
     register_vary(".parquet.parted",   RAY_FN_RESTRICTED, ray_parquet_parted_fn);
-    register_binary("as",       RAY_FN_NONE, ray_cast_fn);
+    register_binary("as",       RAY_REG_ROWWISE, ray_cast_fn);
     register_unary("type",      RAY_FN_NONE, ray_type_fn);
     register_unary("read",      RAY_FN_RESTRICTED, ray_read_file_fn);
     register_unary("read-bytes", RAY_FN_RESTRICTED, ray_read_bytes_fn);
@@ -8341,14 +8351,14 @@ static void ray_register_builtins(void) {
     /* Additional builtins (ported from rayforce) */
     register_vary("enlist",     RAY_FN_NONE, ray_enlist_fn);
     register_binary("dict",     RAY_FN_NONE, ray_dict_fn);
-    register_unary("nil?",      RAY_FN_NONE, ray_nil_fn);
+    register_unary("nil?",      RAY_REG_ROWWISE, ray_nil_fn);
     register_unary("where",     RAY_FN_NONE, ray_where_fn);
     register_unary("group",     RAY_FN_NONE, ray_group_indices_fn);
     register_binary("concat",   RAY_FN_NONE, ray_concat_fn);
     register_unary("raze",      RAY_FN_NONE, ray_raze_fn);
     register_unary("ungroup",   RAY_FN_NONE, ray_ungroup_fn);
-    register_binary("within",   RAY_FN_NONE, ray_within_fn);
-    register_binary("div",      RAY_FN_ATOMIC, ray_idiv_fn);
+    register_binary("within",   RAY_REG_ROWWISE, ray_within_fn);
+    register_binary("div",      RAY_FN_ATOMIC | RAY_REG_ROWWISE, ray_idiv_fn);
     register_binary("rand",     RAY_FN_NONE, ray_rand_fn);
     register_binary("bin",      RAY_FN_NONE, ray_bin_fn);
     register_binary("binr",     RAY_FN_NONE, ray_binr_fn);
@@ -8357,13 +8367,13 @@ static void ray_register_builtins(void) {
 
     /* String operations */
     register_binary("split",     RAY_FN_NONE, ray_split_fn);
-    register_binary("str-find",  RAY_FN_NONE | RAY_FN_LAZY_AWARE, ray_str_find_fn);
+    register_binary("str-find",  RAY_FN_NONE | RAY_FN_LAZY_AWARE | RAY_REG_ROWWISE, ray_str_find_fn);
     register_binary("str-join",  RAY_FN_NONE, ray_str_join_fn);
-    register_unary ("upper",     RAY_FN_NONE | RAY_FN_LAZY_AWARE, ray_upper_fn);
-    register_unary ("lower",     RAY_FN_NONE | RAY_FN_LAZY_AWARE, ray_lower_fn);
-    register_unary ("trim",      RAY_FN_NONE | RAY_FN_LAZY_AWARE, ray_trim_fn);
-    register_vary  ("substr",    RAY_FN_NONE | RAY_FN_LAZY_AWARE, ray_substr_fn);
-    register_vary  ("replace",   RAY_FN_NONE | RAY_FN_LAZY_AWARE, ray_replace_fn);
+    register_unary ("upper",     RAY_FN_NONE | RAY_FN_LAZY_AWARE | RAY_REG_ROWWISE, ray_upper_fn);
+    register_unary ("lower",     RAY_FN_NONE | RAY_FN_LAZY_AWARE | RAY_REG_ROWWISE, ray_lower_fn);
+    register_unary ("trim",      RAY_FN_NONE | RAY_FN_LAZY_AWARE | RAY_REG_ROWWISE, ray_trim_fn);
+    register_vary  ("substr",    RAY_FN_NONE | RAY_FN_LAZY_AWARE | RAY_REG_ROWWISE, ray_substr_fn);
+    register_vary  ("replace",   RAY_FN_NONE | RAY_FN_LAZY_AWARE | RAY_REG_ROWWISE, ray_replace_fn);
 
     /* Serialization */
     register_unary("ser",        RAY_FN_NONE, ray_ser_fn);
@@ -8388,14 +8398,19 @@ static void ray_register_builtins(void) {
     register_vary("alter",       RAY_FN_SPECIAL_FORM | RAY_FN_RESTRICTED, ray_alter_fn);
 
     /* Pattern matching */
-    register_binary("like",      RAY_FN_NONE, ray_like_fn);
+    register_binary("like",      RAY_REG_ROWWISE, ray_like_fn);
     /* ilike is query-only (#1826): bound by no global name, it is the
      * function a query's evaluator calls for a clause the planner
      * declines, the kernel the planned OP_ILIKE runs (#1970). */
     {
         ray_t* obj = ray_fn_binary("ilike", RAY_FN_NONE, ray_ilike_fn);
         reg_check(obj && !RAY_IS_ERR(obj), "ilike", "out of memory");
+        reg_set_flags("ilike", obj, RAY_REG_ROWWISE);
         ray_env_bind_query_only(ray_sym_intern("ilike", 5), obj);
+#ifdef DEBUG
+        assert(ray_query_rowwise_at_registration(ray_sym_intern("ilike", 5)) &&
+               "RAY_REG_ROWWISE differs from the planner's rule");
+#endif
         ray_release(obj);
     }
 
@@ -8408,14 +8423,14 @@ static void ray_register_builtins(void) {
      * participate in the normal call machinery and `ts.ss` / `d.dd`
      * resolve through env_resolve's "is segment a callable" lookup
      * instead of a bespoke sym→field table. */
-    register_unary("ss",         RAY_FN_NONE, ray_extract_ss_fn);
-    register_unary("hh",         RAY_FN_NONE, ray_extract_hh_fn);
-    register_unary("minute",     RAY_FN_NONE, ray_extract_minute_fn);
-    register_unary("yyyy",       RAY_FN_NONE, ray_extract_yyyy_fn);
-    register_unary("mm",         RAY_FN_NONE, ray_extract_mm_fn);
-    register_unary("dd",         RAY_FN_NONE, ray_extract_dd_fn);
-    register_unary("dow",        RAY_FN_NONE, ray_extract_dow_fn);
-    register_unary("doy",        RAY_FN_NONE, ray_extract_doy_fn);
+    register_unary("ss",         RAY_REG_ROWWISE, ray_extract_ss_fn);
+    register_unary("hh",         RAY_REG_ROWWISE, ray_extract_hh_fn);
+    register_unary("minute",     RAY_REG_ROWWISE, ray_extract_minute_fn);
+    register_unary("yyyy",       RAY_REG_ROWWISE, ray_extract_yyyy_fn);
+    register_unary("mm",         RAY_REG_ROWWISE, ray_extract_mm_fn);
+    register_unary("dd",         RAY_REG_ROWWISE, ray_extract_dd_fn);
+    register_unary("dow",        RAY_REG_ROWWISE, ray_extract_dow_fn);
+    register_unary("doy",        RAY_REG_ROWWISE, ray_extract_doy_fn);
 
     /* Eval, parse, print, meta */
     register_unary("eval",       RAY_FN_NONE, ray_eval_builtin_fn);
@@ -8668,7 +8683,7 @@ static void ray_register_builtins(void) {
      * OP_STRLEN chain opcode — the flag made eval pass raw lazy handles
      * that fell through to the eager paths and errored.  Without the
      * flag eval materializes lazy args before the call. */
-    register_unary("strlen",               RAY_FN_NONE, ray_strlen_fn);
+    register_unary("strlen",               RAY_REG_ROWWISE, ray_strlen_fn);
 }
 
 /* ══════════════════════════════════════════
