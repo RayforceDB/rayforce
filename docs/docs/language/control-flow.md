@@ -201,6 +201,11 @@ each time the code around it runs, and its earlier forms run with it:
 - in a `try`, with the `try`: once per row in a projection;
 - in a helper's body, each time the helper is called: once per row in a
   projection when the planner does not inline it, once per group under `by:`.
+  A helper whose earlier forms bind nothing its last form reads and name no
+  parameter is written in place in a `select` or an `update` as a `do` of
+  its forms, so they run once for the query, unless a name it would copy
+  there is a parameter or `let` of the caller that the query sees
+  ([#2074](https://github.com/RayforceDB/rayforce/issues/2074)).
 
 Its earlier forms run there, so their effects happen and their errors are
 raised. The one exception is an `if` arm in `update` that would otherwise

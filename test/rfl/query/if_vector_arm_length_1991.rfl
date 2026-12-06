@@ -91,11 +91,12 @@
 (at (select {n: (sum (try (if (> v 1) [1 2] 0) 9)) from: T}) 'n) -- [45]
 
 ;; ── side effects: a helper that counts its calls ──
+;; (a `let` among its statements keeps it called, not written in place, #2074)
 ;; nothing runs twice: as many calls as before #1991; an output after the
 ;; raising `if` is not evaluated, as after any error
 (set C 0)
-(set h (fn [x] (set C (+ C 1)) x))
-(set hc (fn [x] (set C (+ C 1)) (> x 1)))
+(set h (fn [x] (let y x) (set C (+ C 1)) y))
+(set hc (fn [x] (let y x) (set C (+ C 1)) (> y 1)))
 (set C 0)
 (select {n: (+ (h v) (if (> v 1) [1 2] 0)) e: (- (as 'TIME v) (as 'TIME v)) from: T}) !- length
 C -- 5
@@ -143,6 +144,22 @@ C -- 15
 (set C 0)
 (at (select {n: (try (if (hc v) [1 2] 0) 9) from: T}) 'n) -- [9 9 9 9 9]
 C -- 5
+;; without the `let` the helpers are written in place as a `do`, which
+;; runs their statement once for the query (#2074)
+(set h1 (fn [x] (set C (+ C 1)) x))
+(set hc1 (fn [x] (set C (+ C 1)) (> x 1)))
+(set C 0)
+(select {n: (+ (h1 v) (if (> v 1) [1 2] 0)) from: T}) !- length
+C -- 1
+(set C 0)
+(select {n: (if (hc1 v) [1 2] 0) from: T}) !- length
+C -- 1
+(set C 0)
+(update {n: (+ (h1 v) (if (> v 1) [1 2] 0)) from: T by: k}) !- length
+C -- 1
+(set C 0)
+(at (select {n: (+ (h1 v) (try (if (> v 1) [1 2] 0) 9)) e: (- (as 'TIME v) (as 'TIME v)) from: T}) 'n) -- [9 10 11 12 13]
+C -- 1
 
 ;; ── unchanged ──
 ;; a single-value condition takes one arm for every row: the arm as written

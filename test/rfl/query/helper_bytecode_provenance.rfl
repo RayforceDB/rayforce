@@ -2,9 +2,12 @@
 ;; Over the symbol column s a concat is the direct call on the values
 ;; (#2051): a string beside it is a type error, a symbol is appended.  Each
 ;; such case is followed by its twin over TT, the column as strings, which
-;; keeps the row-by-row join the case was written for.  A helper that is not
-;; inlined is re-run row by row when its whole-column answer is longer than
-;; the rows or fails, and keeps the per-row lists (#2074).
+;; keeps the row-by-row join the case was written for.  A helper with a
+;; statement before its value is written in place as a do and answers as
+;; its body written in place (#2074); one left as written (its body reads a
+;; column an earlier output names, its value holds a lambda, a let among
+;; its statements) is re-run row by row when its whole-column answer is
+;; longer than the rows or fails, and keeps the per-row lists.
 (set TT (table [x s] (list (at T 'x) (as 'STR (at T 's)))))
 (set TS (table [x s suffix] (list [1 2 3] ['a 'b 'c] ['p 'q 'r])))
 (set TSS (table [x s suffix] (list (at TS 'x) (as 'STR (at TS 's)) (as 'STR (at TS 'suffix)))))
@@ -48,7 +51,7 @@
 ;; exactly as the single-statement form the planner inlines; an output
 ;; alias never captures it, and a missing global stays an error.
 (set hcol (fn [v] 1 (concat v s)))
-(at (select {v: (hcol s) from: T}) 'v) -- (list ['a 'a] ['b 'b] ['c 'c])
+(at (select {v: (hcol s) from: T}) 'v) -- ['a 'b 'c 'a 'b 'c]
 (as 'SYM (at (select {v: (hcol s) from: TT}) 'v)) -- ['aa 'bb 'cc]
 (at (select {v: ((fn [v] (concat v s)) s) from: T}) 'v) -- ['a 'b 'c 'a 'b 'c]
 (as 'SYM (at (select {v: ((fn [v] (concat v s)) s) from: TT}) 'v)) -- ['aa 'bb 'cc]
@@ -58,11 +61,11 @@
 (as 'SYM (at (select {v: (hclo s) from: TT}) 'v)) -- ['aa 'bb 'cc]
 (set suffix "!")
 (set mbg (fn [v] 1 (concat v suffix)))
-(at (select {v: (mbg s) from: TS}) 'v) -- (list ['a 'p] ['b 'q] ['c 'r])
+(at (select {v: (mbg s) from: TS}) 'v) -- ['a 'b 'c 'p 'q 'r]
 (as 'SYM (at (select {v: (mbg s) from: TSS}) 'v)) -- ['ap 'bq 'cr]
 (at (select {suffix: (upper s) e: (reverse x) v: (mbg s) from: TS}) 'v) -- (list ['a 'p] ['b 'q] ['c 'r])
 (as 'SYM (at (select {suffix: (upper s) e: (reverse x) v: (mbg s) from: TSS}) 'v)) -- ['ap 'bq 'cr]
-(at (select {suffix: (upper s) e: (reverse x) v: (mbg s) from: T}) 'v) -- (list (list 'a "!") (list 'b "!") (list 'c "!"))
+(at (select {suffix: (upper s) e: (reverse x) v: (mbg s) from: T}) 'v) !- type
 (as 'SYM (at (select {suffix: (upper s) e: (reverse x) v: (mbg s) from: TT}) 'v)) -- ['a! 'b! 'c!]
 (set ha (fn [v] 1 (concat v aa)))
 (select {aa: (upper s) e: (reverse x) v: (ha s) from: T}) !- name

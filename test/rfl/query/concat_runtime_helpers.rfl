@@ -24,13 +24,13 @@
 (set mbq (fn [v] 1 (concat v 'x)))
 (at (update {v: (mbq s) from: T}) 'v) !- length
 ;; Named calls retain their global scope when a query alias has that name.
-;; mbg is not inlined: over symbols its whole-column answer, longer than the
-;; rows, is re-run row by row and kept as per-row lists in select (#2074);
-;; update refuses a string beside symbols, as the direct call does (#2051).
+;; mbg is written in place as (do 1 (concat v suffix)) (#2074): over symbols
+;; a string beside them is refused, as the direct call (concat s "!") does
+;; (#2051), in select and in update.
 (set suffix "!")
 (set mbg (fn [v] 1 (concat v suffix)))
-(at (select {suffix: (upper s) e: (reverse x) v: (mbg s) from: T}) 'v) -- (list (list 'a "!") (list 'b "!") (list 'c "!") (list 'd "!") (list 'e "!"))
-(at (select {suffix: (upper s) e: (reverse x) v: (mbg suffix) from: T}) 'v) -- (list (list 'A "!") (list 'B "!") (list 'C "!") (list 'D "!") (list 'E "!"))
+(at (select {suffix: (upper s) e: (reverse x) v: (mbg s) from: T}) 'v) !- type
+(at (select {suffix: (upper s) e: (reverse x) v: (mbg suffix) from: T}) 'v) !- type
 (at ((fn [suffix] (update {v: (mbg s) from: T})) "?") 'v) !- type
 (at (select {suffix: (upper t) e: (reverse x) v: (mbg t) from: TT}) 'v) -- ["a!" "b!" "c!" "d!" "e!"]
 (at ((fn [suffix] (update {v: (mbg t) from: TT})) "?") 'v) -- ["a!" "b!" "c!" "d!" "e!"]

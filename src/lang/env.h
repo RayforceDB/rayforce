@@ -212,6 +212,14 @@ ray_t*    ray_env_builtin_global(int64_t sym_id);
 extern uint64_t g_env_member_mask;
 /* The bits of the names among them other than in and not-in themselves. */
 extern uint64_t g_env_member_alias_mask;
+/* The same for the global names bound to a lambda whose body has
+ * statements before its value or whose one statement is a call (#2074),
+ * and by the next six bits of their ids: a name is one of them only when
+ * both its bits are set. */
+extern uint64_t g_env_leads_mask, g_env_leads_mask2;
+/* Moved each time a global is bound to a lambda or stops being bound to one:
+ * what is known of the global lambdas holds while it stays. */
+extern uint64_t g_env_lambda_gen;
 /* Bind a local with a row-provenance flag (0 no, 1 rows, 2 unknown). */
 ray_err_t ray_env_set_local_rows(int64_t sym_id, ray_t* val, uint8_t rows);
 /* Provenance flag of the binding `sym_id` resolves to, or -1 if unbound. */
@@ -277,6 +285,7 @@ ray_t*    ray_env_read_bound(int64_t sym_id, ray_t* lazy);
  * passed by (see ray_scope_frame_t.eval_window). */
 ray_t*    ray_env_get_lexical_local_callee(int64_t sym_id);
 bool      ray_env_has_lexical_local(int64_t sym_id);
+bool      ray_env_any_lexical_local(void);
 int32_t   ray_env_lexical_scope_depth(int64_t sym_id);
 ray_err_t ray_env_set_query_local(int64_t sym_id, ray_t* val);
 ray_t*    ray_env_capture_locals(void);
