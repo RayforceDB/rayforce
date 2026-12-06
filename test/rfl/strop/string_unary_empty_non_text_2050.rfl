@@ -1,0 +1,58 @@
+;; @also-unfused
+;; upper, lower, trim, strlen and substr in a query over a column with no
+;; rows answer as the builtin does on that column (#2050).  Before the fix
+;; an empty column that is neither STR nor SYM answered [] where the
+;; builtin gives a type error, and so did substr over an empty LIST.  An empty LIST under
+;; upper, lower and trim answers (), the builtin's answer, where the query
+;; answered [] (an empty SYM vector).  A by: with no groups is #2052; a
+;; select's where: over no rows, which does not evaluate its predicate, is
+;; #2075.
+
+(set z (table [n f l s y b d] (list (as 'I64 []) (as 'F64 []) (list) (as 'STR []) (as 'SYM []) (as 'B8 []) (as 'DATE []))))
+(set t (table [n f s y k] (list [1 2] [1.5 2.5] ["a" "b"] ['a 'b] [1 2])))
+
+;; The builtin on the empty columns.
+(upper (at z 'n)) !- type
+(strlen (at z 'f)) !- type
+(substr (at z 'l) 1 1) !- type
+(upper (at z 'l)) -- (list)
+(strlen (at z 'l)) -- (as 'I64 [])
+
+;; An empty column that is neither STR nor SYM.
+(select {r: (upper n) from: z}) !- type
+(select {r: (lower f) from: z}) !- type
+(select {r: (trim n) from: z}) !- type
+(select {r: (strlen f) from: z}) !- type
+(select {r: (substr n 1 1) from: z}) !- type
+(update {r: (lower n) from: z}) !- type
+(update {r: (strlen n) from: z}) !- type
+(select {r: (trim b) from: z}) !- type
+(select {r: (strlen d) from: z}) !- type
+
+;; The five in the where: of an update or a delete over no rows.
+(update {r: 1 from: z where: (== (upper n) 'a)}) !- type
+(delete {from: z where: (> (strlen d) 0)}) !- type
+(update {r: 1 from: z where: (== (substr l 1 1) 'a)}) !- type
+(count (update {r: 1 from: z where: (== (upper s) "A")})) -- 0
+
+;; A where: that keeps no rows.
+(select {r: (upper n) from: t where: (> k 9)}) !- type
+(select {r: (strlen f) from: t where: (> k 9)}) !- type
+(select {r: (substr n 1 1) from: t where: (> k 9)}) !- type
+
+;; An empty LIST column.
+(select {r: (substr l 1 1) from: z}) !- type
+(at (select {r: (upper l) from: z}) 'r) -- (list)
+(at (select {r: (lower l) from: z}) 'r) -- (list)
+(at (select {r: (trim l) from: z}) 'r) -- (list)
+(at (select {r: (strlen l) from: z}) 'r) -- (strlen (list))
+
+;; Empty STR and SYM columns answer as before.
+(at (select {r: (upper s) from: z}) 'r) -- (as 'STR [])
+(at (select {r: (strlen s) from: z}) 'r) -- (as 'I64 [])
+(at (select {r: (substr s 1 1) from: z}) 'r) -- (as 'STR [])
+(at (select {r: (upper y) from: z}) 'r) -- (as 'SYM [])
+(at (select {r: (strlen y) from: z}) 'r) -- (as 'I64 [])
+(at (select {r: (substr y 1 1) from: z}) 'r) -- (as 'SYM [])
+(at (select {r: (trim s) from: t where: (> k 9)}) 'r) -- (as 'STR [])
+(at (select {r: (lower y) from: t where: (> k 9)}) 'r) -- (as 'SYM [])
