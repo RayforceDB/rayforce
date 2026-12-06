@@ -557,6 +557,57 @@ with a column named `in`, `(in 1 n)` is the membership in a keyless select,
 an update, a `where:` and under `by:`
 ([#2072](https://github.com/RayforceDB/rayforce/issues/2072)).
 
+A call of a lambda written in place whose body calls `in` or `not-in`
+answers as the body written with each parameter replaced by its argument,
+its twin, errors included, when the call is one the query can write as
+that twin without changing what any name means or how often anything with
+an effect runs
+([#2054](https://github.com/RayforceDB/rayforce/issues/2054)):
+`((fn [v] (in v s)) 'x)` answers as `(in 'x s)`, `[true true true]`, alone,
+beside other outputs, as an output of a query with a `where:` (over the
+rows it keeps) and in an update, over in-memory,
+parted and empty tables, at top level and inside a function. A parameter
+named like a column is the parameter, `((fn [s] (in s s)) 'q)` answers as
+`(in 'q 'q)`, and any other name in the body is read as the query reads it
+in place: a column before a global. A computed head that gives such a
+lambda with nothing captured is that lambda written in place (see the
+computed heads above), so with `L` holding `(fn [v] (in v s))`,
+`((at L 0) 'x)` answers as `(in 'x s)` too. The call is taken when:
+
+- the lambda has one body, distinct parameters and as many arguments as
+  parameters, and no argument has an effect (it may read a column, a row, an aggregate or a
+  global);
+- at most one argument may raise (any but a constant, a quoted form or a
+  name the query binds), and the body reads it on every path before
+  anything else that may raise: the call evaluates its arguments first, the
+  twin each where it is read, so `((fn [v w] (in v s)) 'x (raise "boom"))`
+  raises as before, its `w` unread;
+- every call in the body is headed by a builtin that no parameter, column
+  or local of the same name hides, and none of them binds a name, runs
+  statements or nests a query (`let`, `do`, `fn`, `select`);
+- no other name in the body is bound by a local of the enclosing function,
+  and the body names no `self` and no dotted path;
+- it is an output of a keyless `select` or of an `update`; the query is
+  run again with the twins over the table its `from:` gave, so the `from:`,
+  a nested query or one with an effect, is evaluated once.
+
+The call's errors are its twin's: where the twin raises nothing, as over
+no rows in an update or under a `where:` that keeps none,
+`((fn [v] (if (in v s) 1 0)) (+ 'a 1))` raises nothing either, though the
+argument alone would raise.
+
+Every other call keeps its answer as before: an argument with an effect
+(once per row in a select, `[true false false]` for
+`((fn [v] (in v s)) (do (set cnt (+ cnt 1)) 'x))`), a body with a `let`,
+an effect or several statements, a twin with an effect of its own
+(`rand` in the body), two parameters of one name, a nested lambda, a name
+the enclosing function binds, an argument that may raise and that the body
+does not read on every path first (or two such), a lambda inside a
+`where:`, any call under `by:`, a call of a helper bound to a name,
+`(g 'x)` ([#2062](https://github.com/RayforceDB/rayforce/issues/2062)), and
+a computed head that holds a lambda literal,
+`((first (list (fn [v] (in v s)))) 'x)`.
+
 ### Filtering with `where:`
 
 The `where:` clause accepts any predicate expression. Predicates are pushed down through the DAG for early elimination of rows:

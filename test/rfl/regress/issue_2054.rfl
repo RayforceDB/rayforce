@@ -1,0 +1,104 @@
+;; #2054: a call of a lambda written in place whose body calls in or not-in
+;; answers as its written twin, the body with each parameter replaced by
+;; the text of its argument, when the call is in the one class the query
+;; takes: one body built from builtins no parameter, column or local hides,
+;; arguments without an effect, at most one of them able to raise and that
+;; one read by the body on every path before anything else that may raise,
+;; a keyless select or update output.  Every
+;; other call keeps its answer.  test/gen/in_twin_product.py generates the
+;; product of these forms; issue_2054_product.rfl holds 2,000 of its taken
+;; cells, each against its twin in the same run.
+(set t (table [s c n k] (list ['x 'b 'ax] (list "ax" "b" "xa") [1 2 3] [1 1 2])))
+(set E (take t 0))
+(set S ['x 'b 'ax])
+(set cnt 0)
+
+;; the issue's forms: as written in place
+(at (select {r: ((fn [v] (in v s)) 'x) from: t}) 'r) -- (at (select {r: (in 'x s) from: t}) 'r)
+(at (select {r: ((fn [v] (in v s)) 'x) from: t}) 'r) -- [true true true]
+(at (select {r: ((fn [v] (in v s)) 'x) m: (enlist n) from: t}) 'r) -- [true true true]
+(at (select {r: ((fn [v] (in v c)) "b") from: t}) 'r) -- [true true true]
+(at (select {r: ((fn [v] (in v n)) 1) from: t}) 'r) -- [true true true]
+(at (select {r: ((fn [v] (not-in v n)) 1) from: t}) 'r) -- [false false false]
+(at (select {r: ((fn [v] (in v 's)) 'x) from: t}) 'r) -- (at (select {r: (in 'x 's) from: t}) 'r)
+(at (update {r: ((fn [v] (in v s)) 'x) from: t where: (> n 1)}) 'r) -- (at (update {r: (in 'x s) from: t where: (> n 1)}) 'r)
+(at (select {r: ((fn [v] (in v s)) 'x) from: t where: (> n 1)}) 'r) -- [false false]
+(at (select {r: (not ((fn [v] (in v s)) 'x)) m: n from: t}) 'r) -- [false false false]
+(at (select {r: ((fn [v w] (in v w)) 2 n) from: t}) 'r) -- (at (select {r: (in 2 n) from: t}) 'r)
+(at (select {r: ((fn [v] (in v s)) (first s)) n: n from: t}) 'r) -- (at (select {r: (in (first s) s) n: n from: t}) 'r)
+(at (select {r: ((fn [v] (in v s)) S) from: t}) 'r) -- (at (select {r: (in S s) from: t}) 'r)
+((fn [z] (at (select {r: ((fn [v] (in v s)) z) from: t}) 'r)) 'x) -- [true true true]
+(at (select {a: (in 'b s) r: ((fn [v] (in v s)) 'x) from: t}) 'r) -- [true true true]
+;; a computed head giving such a lambda with nothing captured is that
+;; lambda written in place (#1815), so it answers as the twin too; a
+;; named helper and a head holding a lambda literal keep their answers
+(set L (list (fn [v] (in v s))))
+(set g (fn [v] (in v s)))
+(at (select {r: ((at L 0) 'x) from: t}) 'r) -- (at (select {r: (in 'x s) from: t}) 'r)
+(at (select {r: ((first L) 'x) from: t}) 'r) -- [true true true]
+(at (select {r: ((at L 0) 'x) from: t where: (> n 1)}) 'r) -- [false false]
+(at (update {r: ((at L 0) 'x) from: t}) 'r) -- [true true true]
+(at (select {r: (g 'x) from: t}) 'r) -- [true]
+(at (select {r: ((first (list (fn [v] (in v s)))) 'x) from: t}) 'r) -- [true]
+(at (select {r: ((fn [] (in 'x s))) from: t}) 'r) -- [true true true]
+
+;; a parameter named like a column is the parameter, as in its twin
+(at (select {r: ((fn [s] (in s s)) 'q) m: (sum n) from: E}) 'r) -- (at (select {r: (in 'q 'q) m: (sum n) from: E}) 'r)
+(at (select {r: ((fn [k] (if (> (count k) 0) (in k s) false)) 'x) from: t}) 'r) -- (at (select {r: (if (> (count 'x) 0) (in 'x s) false) from: t}) 'r)
+(at (select {r: ((fn [n] (in n s)) 'x) from: t where: (> n 1)}) 'r) -- [false false]
+;; a free name is read in place as the body reads it: the column k, not a
+;; global k
+(set u (table [s n k] (list ['x 'b 'ax] [1 2 3] [0 0 0])))
+(set k [5])
+(at (select {r: ((fn [v] (if (> (first k) 0) (in v s) false)) 'x) from: u}) 'r) -- (at (select {r: (if (> (first k) 0) (in 'x s) false) from: u}) 'r)
+(at (select {r: ((fn [v] (and (in v s) (> (first k) 0))) 'x) from: u}) 'r) -- (at (select {r: (and (in 'x s) (> (first k) 0)) from: u}) 'r)
+
+;; the select's from: is evaluated once, a nested query or an effect too
+(at (select {r: ((fn [v] (in v s)) 'x) from: (select {s: s from: t})}) 'r) -- [true true true]
+(set cnt 0)
+(at (select {r: ((fn [v] (in v s)) 'x) from: (do (set cnt (+ cnt 1)) t)}) 'r) -- [true true true]
+cnt -- 1
+
+;; an argument that may raise raises as the call does: one the body does
+;; not read, or reads only in a branch, keeps the call's answer, as do two
+;; that may raise
+(at (select {r: ((fn [v w] (in v s)) 'x (raise "boom")) from: t}) 'r) !- domain
+(at (select {r: ((fn [v w] (if (in v s) true w)) 'x (raise "boom")) from: t}) 'r) !- domain
+(at (select {r: ((fn [v w] (in v s)) 'x nosuchname) from: t}) 'r) !- schema
+(at (select {r: ((fn [v w] (in w v)) (raise "first") (raise "second")) from: t}) 'r) !- domain
+(try (at (select {r: ((fn [v w] (in w v)) (raise "first") (raise "second")) from: t}) 'r) (fn [e] e)) -- "first"
+(try (at (select {r: ((fn [v w] (in v s)) 'x (raise "boom")) from: t}) 'r) (fn [e] e)) -- "boom"
+(at (select {r: ((fn [v w] (in v s)) (first s) (count s)) from: t}) 'r) -- [true]
+;; one read first on every path is taken, its error the call's
+(at (select {r: ((fn [v w] (in v s)) (raise "boom") 1) from: t}) 'r) !- domain
+(at (select {r: ((fn [v w] (in v s)) (first s) 1) from: t}) 'r) -- [true true true]
+
+;; two parameters of one name: the body reads the last, which the twin
+;; cannot write, so not taken
+(at (select {r: ((fn [v v] (in v s)) 'x 'q) from: t}) 'r) -- [false]
+(at (update {r: ((fn [v v] (in v s)) 'x 'q) from: t}) 'r) -- [false false false]
+;; a twin with an effect of its own (rand in the body): not taken
+(at (select {r: ((fn [v] (in (count (rand 3 10)) v)) n) from: t}) 'r) -- [false false true]
+(at (select {r: ((fn [v] (in v (til (count (rand 3 10))))) 1) from: t}) 'r) -- [true true true]
+
+;; outside the class every form keeps its answer: an argument with an
+;; effect, in an aggregate too, a body with a let, an effect, statements or
+;; a nested lambda, a name a local binds, and by:
+(set cnt 0)
+(at (select {r: ((fn [v] (in v s)) (do (set cnt (+ cnt 1)) 'x)) from: t}) 'r) -- [true false false]
+cnt -- 3
+(set cnt 0)
+(at (select {m: n r: ((fn [v] (let w v) (in w s)) (first (do (set cnt (+ cnt 1)) s))) from: t}) 'r) -- [true true true]
+(at (select {r: ((fn [v] (let w v) (in w s)) 'x) from: t}) 'r) -- [true false false]
+(at (select {r: ((fn [v] (let s 1) (in v s)) (first s)) from: t}) 'r) -- [false]
+(set cnt 0)
+(at (select {r: ((fn [v] (do (set cnt (+ cnt 10)) (in v s))) 'x) from: t}) 'r) -- [true false false]
+cnt -- 30
+(at (select {r: ((fn [v] ((fn [w] (in w s)) v)) 'x) from: t}) 'r) -- [true]
+((fn [z] (at (select {r: ((fn [v] (in v z)) 'x) from: t}) 'r)) ['x]) -- [true true true]
+(at (select {r: (count ((fn [v] (in v s)) 'x)) by: k from: t}) 'r) -- [2 1]
+;; a written in keeps its answer, an aggregate with an effect after another
+;; output included
+(set cnt 0)
+(at (select {m: n r: (in (first (do (set cnt (+ cnt 1)) s)) s) from: t}) 'r) -- [true true true]
+cnt -- 1
