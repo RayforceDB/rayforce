@@ -199,6 +199,16 @@ Joins string or symbol atoms, vectors, or lists using a string/symbol delimiter.
 ; "a/b/c"
 ```
 
+In a query, `str-join` of a column joins the whole column, or each group's
+rows under `by:`, into one text, as the direct call on the column does (see
+[Joining a column with `str-join`](../queries/select.md#joining-a-column-with-str-join)).
+To join each cell on its own, map over the column:
+`(map (fn [x] (str-join x "-")) l)`. A call around the joined text gives
+what the same call around an aggregate gives, and a helper whose body
+joins a column answers as that body written in place. In an update's `if`
+that chooses per row it still joins each row's cell, and under `by:` with
+such an `if` it takes the whole table's join (see the same section).
+
 ### format
 
 **`(format fmt ...args)`** — variadic

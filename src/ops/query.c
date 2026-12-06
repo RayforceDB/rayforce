@@ -4282,6 +4282,11 @@ static _Thread_local query_dependency_cache_t* g_query_dependencies;
 
 typedef struct { int64_t name; ray_t* expr; } query_inline_binding_t;
 
+/* Set while a keyless select's output is written in place to find a
+ * helper's str-join (select_out_inline_sj): str-join's function object
+ * is then pure too (#2120). */
+static _Thread_local bool g_inline_str_join;
+
 /* A builtin whose call can move from a helper body into the query
  * expression without changing what the program does: deterministic, no
  * effects, no input but its arguments, and never calling back into user
@@ -4306,6 +4311,11 @@ static bool query_inline_pure_builtin(int64_t id) {
     }
     bool known = ray_query_rowwise_builtin(id);
     for (size_t i = 0; i < NPURE && !known; i++) known = pure_ids[i] == id;
+    if (RAY_UNLIKELY(!known && g_inline_str_join)) {
+        ray_t* sj = ray_env_get(id);
+        return sj && sj->type == RAY_BINARY && (const void*)(uintptr_t)sj->i64 == (const void*)ray_str_join_fn &&
+               !(sj->attrs & RAY_FN_RESTRICTED);
+    }
     if (!known) return false;
     ray_t* fn = ray_env_get(id);
     if (!fn) return id == pure_ids[0];                 /* quote is a form */
@@ -7747,6 +7757,15 @@ static inline bool substr_call_whole(ray_t* expr, ray_t* fn, ray_t* tbl) {
            substr_call_whole_of(expr, tbl);
 }
 
+/* Is `expr` a call of two whose head holds str-join?  Its text over the
+ * whole column is one value for every row, as update spreads it (#2120). */
+static __attribute__((noinline, cold)) bool expr_is_str_join_call(ray_t* expr, ray_t* tbl) {
+    if (!expr || expr->type != RAY_LIST || (expr->attrs & ATTR_QUOTED) || ray_len(expr) != 3) return false;
+    ray_t* h = ((ray_t**)ray_data(expr))[0];   /* not-a-table */
+    if (!h || h->type != -RAY_SYM || (h->attrs & ATTR_QUOTED) || query_head_col_hides(tbl, h->i64)) return false;
+    return head_is_builtin_binary(ray_env_get_head(h->i64), ray_str_join_fn);
+}
+
 static int is_whole_column_projection(ray_t* expr, ray_t* tbl) {
     if (!expr || expr->type != RAY_LIST) return 0;
     if (ray_len(expr) < 2) return 0;
@@ -8103,7 +8122,10 @@ static uint16_t resolve_agg_call_opcode(int64_t sym_id, int64_t nargs);
 static bool wv_head_is_own_agg(ray_t* e, ray_t* fn) {
     uint16_t op = agg_kernel_of_fn(fn);
     if ((op == OP_MIN || op == OP_MAX) && e->len - 1 != 1) return false;   /* (min a b) maps */
-    return op != 0;
+    if (op) return true;
+    /* str-join joins its whole argument into one text, as an aggregate
+     * reduces it (#2120) */
+    return RAY_UNLIKELY(head_is_builtin_binary(fn, ray_str_join_fn)) && e->len == 3;
 }
 
 /* The lambda the value `v` is, to walk: a global lambda that is no closure,
@@ -8276,6 +8298,12 @@ static bool wv_walk_stmts(ray_t* const* sts, int64_t nst, ray_t* tbl, int depth,
     return false;
 }
 
+/* What the aggregate walk of the query's own expression saw on its way
+ * (expr_nests_helper_agg_sj): a head holding str-join, or a call whose
+ * arguments it did not walk.  Either sends the output to the full test
+ * for a str-join of a column (#2120). */
+static _Thread_local bool g_wv_sj_maybe;
+#define WV_SJ_SKIP() do { if (agg && !sc) g_wv_sj_maybe = true; } while (0)
 /* `agg`: find, instead of a whole-column verb, an aggregate applied in a
  * helper's body to its argument (#1673); the query's own aggregates do not
  * count, they are classified as written. */
@@ -8292,9 +8320,9 @@ static bool expr_nests_whole_verb_in(ray_t* e, ray_t* tbl, int depth, const wv_s
      * body a free name is a global (#1810) */
     if (!h) return false;
     if (h->type == RAY_LIST) {
-        if (!wv_fn_of(h, tbl, sc, &fnv, &lex)) return false;
+        if (!wv_fn_of(h, tbl, sc, &fnv, &lex)) { WV_SJ_SKIP(); return false; }
     } else {
-        if (h->type != -RAY_SYM || (h->attrs & ATTR_QUOTED)) return false;
+        if (h->type != -RAY_SYM || (h->attrs & ATTR_QUOTED)) { WV_SJ_SKIP(); return false; }
         int k;
         const wv_scope_t* at = sc ? wv_find(sc, h->i64, &k) : NULL;
         if (at) {
@@ -8302,16 +8330,17 @@ static bool expr_nests_whole_verb_in(ray_t* e, ray_t* tbl, int depth, const wv_s
             fnv = at->fnv[k]; lex = at->fnsc[k];
         } else {
             bool col = query_head_col_hides(tbl, h->i64);
-            if (col && (sc || !ray_env_has_lexical_local(h->i64))) return false;
+            if (col && (sc || !ray_env_has_lexical_local(h->i64))) { WV_SJ_SKIP(); return false; }
             ray_t* v = sc ? ray_env_get_global(h->i64) : ray_env_get_head(h->i64);
-            if (!v) return false;
+            if (!v) { WV_SJ_SKIP(); return false; }
             if (v->type == RAY_LAMBDA) {
                 ray_t* p_; ray_t* const* b_; int64_t nb_;
-                if (!wv_lambda_value(v, true, &p_, &b_, &nb_)) return false;
+                if (!wv_lambda_value(v, true, &p_, &b_, &nb_)) { WV_SJ_SKIP(); return false; }
                 fnv = v;
             } else if (v->type >= RAY_UNARY && v->type <= RAY_VARY && !col) {
                 fn = v;
             } else {
+                WV_SJ_SKIP();
                 return false;
             }
         }
@@ -8339,6 +8368,7 @@ static bool expr_nests_whole_verb_in(ray_t* e, ray_t* tbl, int depth, const wv_s
         return false;
     }
     if (fn->attrs & RAY_FN_SPECIAL_FORM) {
+        WV_SJ_SKIP();
         /* a `let`'s value is evaluated wherever the `let` is */
         if (wv_head_is_let_in(h, sc))
             return e->len == 3 && expr_nests_whole_verb_in(es[2], tbl, depth + 1, sc, agg);
@@ -8382,10 +8412,15 @@ static bool expr_nests_whole_verb_in(ray_t* e, ray_t* tbl, int depth, const wv_s
         break;
     }
     if (agg) {
-        /* in a helper's body, an aggregate over its argument */
-        if (sc && wv_head_is_own_agg(e, fn))
-            for (int64_t i = 1; i < e->len; i++)
-                if (wv_derives(es[i], sc, 0)) return true;
+        /* in a helper's body, an aggregate over its argument; in the
+         * query's own expression, a head holding str-join */
+        if (sc) {
+            if (wv_head_is_own_agg(e, fn))
+                for (int64_t i = 1; i < e->len; i++)
+                    if (wv_derives(es[i], sc, 0)) return true;
+        } else if (RAY_UNLIKELY((const void*)(uintptr_t)fn->i64 == (const void*)ray_str_join_fn)) {
+            g_wv_sj_maybe = true;
+        }
     } else if (depth > 0) {
         /* a name holding one of the verbs is that verb, whatever it is
          * spelled (#1810): in a helper's body, only over its argument */
@@ -8407,18 +8442,31 @@ static bool expr_nests_whole_verb(ray_t* e, ray_t* tbl, int depth) {
     return expr_nests_whole_verb_in(e, tbl, depth, NULL, false);
 }
 
-/* Does `e` call a helper the planner does not inline whose body reaches an
- * aggregate applied to its argument, on the paths the body always
- * evaluates (#1673)?  Such a call means what its body written inline
- * means: over the whole (kept) column, not once per row. */
-static bool expr_nests_helper_agg(ray_t* e, ray_t* tbl) {
-    return expr_nests_whole_verb_in(e, tbl, 0, NULL, true);
+static bool select_out_has_str_join(ray_t* e, ray_t* tbl);
+/* 1: does `e` call a helper the planner does not inline whose body
+ * reaches an aggregate applied to its argument, on the paths the body
+ * always evaluates (#1673)?  Such a call means what its body written
+ * inline means: over the whole (kept) column, not once per row.  2:
+ * does `e` call str-join of a column (select_fallback_has_str_join),
+ * tested in full only where the walk saw a head holding str-join or left
+ * arguments unwalked, or found such a helper first (#2120). */
+static bool select_out_helper_str_join(ray_t* e, ray_t* tbl, int helper);
+/* `helper`: query_expr_has_helper of `e` when the caller has it, else -1 */
+static inline __attribute__((always_inline)) int expr_nests_helper_agg_sj(ray_t* e, ray_t* tbl, int helper) {
+    /* false on entry: only this walk sets it, and it is reset here */
+    int r = expr_nests_whole_verb_in(e, tbl, 0, NULL, true);
+    if (RAY_UNLIKELY(r | g_wv_sj_maybe)) {
+        g_wv_sj_maybe = false;
+        if (select_out_has_str_join(e, tbl)) r |= 2;
+        else if (helper && select_out_helper_str_join(e, tbl, helper)) r |= 4;
+    }
+    return r;
 }
 
 static int is_agg_expr(ray_t* expr);
 /* Is `e` one value of the rows, as written inline it would be: a constant,
  * an aggregate, an atomic builtin over such values, a `let`'s value or a
- * `do`'s last form, or a helper (expr_nests_helper_agg's kind) whose last
+ * `do`'s last form, or a helper (expr_nests_helper_agg_sj's kind) whose last
  * statement is one value, its parameters given values of the rows when
  * their arguments are.  `sc` names what is rows inside a helper's body
  * (wv_scope_t's `derived`), NULL in the query's own expression.  Anything
@@ -8546,7 +8594,8 @@ static int wv_operand_atom(ray_t* a, ray_t* tbl, const wv_scope_t* sc, int depth
     if (wv_head_is_own_agg(a, fn)) {
         uint16_t op = agg_kernel_of_fn(fn);
         /* top and bot give a vector, first and last a cell (a list
-         * column's is one) */
+         * column's is one); str-join (no kernel) one text of the rows,
+         * which a builtin calling a function it is given passes whole */
         return op == OP_TOP_N || op == OP_BOT_N ? 0 : op == OP_FIRST || op == OP_LAST ? -1 : 1;
     }
     if (!(fn->attrs & RAY_FN_ATOMIC)) return -1;
@@ -9634,12 +9683,16 @@ static int is_aggr_unary_call(ray_t* expr) {
     return (fn_obj->attrs & RAY_FN_AGGR) != 0 && !agg_kernel_selects(agg_kernel_of_fn(fn_obj));
 }
 
+static bool expr_has_str_join_call(ray_t* e, ray_t* tbl, int depth);
 static int is_streaming_aggr_unary_call(ray_t* expr, ray_t* tbl) {
     /* Collection concat changes the source length. Evaluate it within
      * each group rather than slicing a concatenated full-table result. */
     if (!is_aggr_unary_call(expr)) return 0;
     ray_t** elems = (ray_t**)ray_data(expr);
     if (expr_contains_call_named(elems[1], "distinct", 8)) return 0;
+    /* str-join of a column is one text of the group's rows, not a value
+     * per row to slice by group (#2120) */
+    if (RAY_UNLIKELY(expr_has_str_join_call(elems[1], tbl, 0))) return 0;
     return !agg_input_needs_group_eval(elems[1], tbl, true);
 }
 
@@ -25332,6 +25385,80 @@ static int select_fallback_has_agg_bound(ray_t* expr) {
     return select_fallback_has_agg(expr) || (g_n_bound_aggs > 0 && expr_reads_bound_agg(expr, 0));
 }
 
+static bool expr_is_str_join_call(ray_t* expr, ray_t* tbl);
+static int expr_refs_any_column(ray_t* expr, ray_t* tbl);
+/* Does `expr` call str-join of a column anywhere, as select_fallback_has_agg
+ * finds an aggregate?  The joined text is one value of the (kept) rows, as
+ * an aggregate's is, and a call around it is taken as one around an
+ * aggregate (#2120). */
+static __attribute__((noinline, cold)) bool select_fallback_has_str_join(ray_t* expr, ray_t* tbl, int depth) {
+    if (expr->attrs & ATTR_QUOTED || depth > 64) return false;
+    ray_t** el = (ray_t**)ray_data(expr);
+    /* a call of atoms other than of three holds no str-join call */
+    bool sub = false;
+    for (int64_t i = 0; i < expr->len && !sub; i++) sub = el[i] && el[i]->type == RAY_LIST;
+    if (!sub && expr->len != 3) return false;
+    /* select_alias_skip_form's fn, let and quote, by their interned ids */
+    if (el[0] && el[0]->type == -RAY_SYM && !(el[0]->attrs & ATTR_QUOTED)) {
+        const int64_t* lf = lead_form_ids();
+        int64_t id = el[0]->i64;
+        if (id == lf[LF_FN] || id == lf[LF_LET] || id == lf[LF_QUOTE]) return false;
+    }
+    if (expr_is_str_join_call(expr, tbl) && expr_refs_any_column(expr, tbl)) return true;
+    for (int64_t i = 0; i < expr->len && sub; i++)
+        if (el[i] && el[i]->type == RAY_LIST && el[i]->len > 0 &&
+            select_fallback_has_str_join(el[i], tbl, depth + 1)) return true;
+    return false;
+}
+/* select_fallback_has_str_join of an output, the expression a call */
+static bool select_out_has_str_join(ray_t* e, ray_t* tbl) {
+    return e && e->type == RAY_LIST && e->len > 0 && select_fallback_has_str_join(e, tbl, 0);
+}
+
+/* 4 of expr_nests_helper_agg_sj: does `e`, its helpers written in place
+ * (a lambda it calls by name or writes in place, in a call or an arm),
+ * call str-join of a column where `e` as written does not?  Such an
+ * output means what that form means, and is read as it is (#2120). */
+static ray_t* select_out_inline_sj(ray_t* e, ray_t* src) {
+    bool was = g_inline_str_join;
+    g_inline_str_join = true;
+    ray_t* x = query_inline_helpers(e, src);
+    g_inline_str_join = was;
+    return x;
+}
+static __attribute__((noinline, cold)) bool select_out_helper_str_join(ray_t* e, ray_t* tbl, int helper) {
+    if (!e || e->type != RAY_LIST || (helper < 0 && !query_expr_has_helper(e))) return false;
+    ray_t* x = select_out_inline_sj(e, tbl);
+    if (!x || RAY_IS_ERR(x)) { if (x) ray_error_free(x); return false; }
+    bool r = x != e && !query_expr_has_helper(x) && select_out_has_str_join(x, tbl);
+    ray_release(x);
+    return r;
+}
+
+/* The output `e` with its helpers written in place over the columns of
+ * `src`, when expr_nests_helper_agg_sj gave it 4, and its classes over
+ * `tbl` then in *nests; NULL (and *nests kept) when it cannot be written
+ * so */
+static __attribute__((noinline, cold)) ray_t* select_out_sj_inlined(ray_t* e, ray_t* src, ray_t* tbl, int* nests) {
+    ray_t* x = select_out_inline_sj(e, src);
+    if (!x || RAY_IS_ERR(x)) { if (x) ray_error_free(x); return NULL; }
+    if (x == e) { ray_release(x); return NULL; }
+    *nests = expr_nests_helper_agg_sj(x, tbl, -1);
+    return x;
+}
+
+/* expr_refs_row_column, a call of str-join of a column read as an
+ * aggregate is: its column refs collapse to the one text (#2120). */
+static __attribute__((noinline, cold)) int select_refs_row_past_str_join(ray_t* expr, ray_t* tbl, int depth) {
+    if (!expr || expr->type != RAY_LIST || depth > 64) return expr_refs_row_column(expr, tbl);
+    if (is_agg_expr(expr) || (expr_is_str_join_call(expr, tbl) && expr_refs_any_column(expr, tbl))) return 0;
+    ray_t** elems = (ray_t**)ray_data(expr);
+    if (expr->len == 0 || elems[0]->type == RAY_LIST) return 0;
+    for (int64_t i = 1; i < expr->len; i++)
+        if (select_refs_row_past_str_join(elems[i], tbl, depth + 1)) return 1;
+    return 0;
+}
+
 /* 1 when the leaves of `expr` are atom literals and the names in `scalars`,
  * the earlier outputs already known to be one value; `*via` is set when a
  * name was among them.  A column, a global, a vector literal or a lambda,
@@ -25816,7 +25943,7 @@ static ray_t* select_fallback_prereduce(ray_t* expr, void* vctx) {
     if (!expr || expr->type != RAY_LIST || expr->len < 1) { ray_retain(expr); return expr; }
     ray_t** el = (ray_t**)ray_data(expr);
     if (select_alias_skip_form(el[0])) { ray_retain(expr); return expr; }
-    if (!is_agg_expr(expr))
+    if (!is_agg_expr(expr) && !(expr_is_str_join_call(expr, c->tbl) && expr_refs_any_column(expr, c->tbl)))
         return select_alias_map_list(expr, el[0]->type == RAY_LIST ? 0 : 1,
                                      select_fallback_prereduce, c);
     ray_t* expanded = query_inline_helpers(expr, c->tbl);
@@ -32455,8 +32582,8 @@ static bool expr_names_group_code(ray_t* e, ray_t* tbl, bool head, int depth) {
  * globals.  `head` is set for a call's
  * head, whose arity is_agg_expr has judged.  `*budget` bounds the walk,
  * and a walk that exhausts it says yes, which only keeps the helper per
- * group.  Without `verbs` only an aggregate counts (update under where:,
- * #1435). */
+ * group.  Without `verbs` only an aggregate, or str-join (#2120), counts
+ * (update under where:, #1435). */
 static bool query_code_needs_group(ray_t* e, ray_t* tbl, bool head, int depth, int* budget, bool verbs) {
     if (!e) return false;
     if (--*budget < 0 || depth > 16) return true;
@@ -32505,8 +32632,10 @@ static bool query_code_needs_group(ray_t* e, ray_t* tbl, bool head, int depth, i
  * it, a lambda, by its body and the code it captures. */
 static bool query_code_needs_group_v(ray_t* e, ray_t* tbl, int depth, int* budget, bool verbs) {
     if (e->type == RAY_UNARY || e->type == RAY_BINARY || e->type == RAY_VARY) {
-        if (!verbs) return false;
         const void* fp = (const void*)(uintptr_t)e->i64;
+        /* aggregates only (an update's helper): str-join joins the rows it
+         * is given into one text, as an aggregate reduces them (#2120) */
+        if (!verbs) return fp == (const void*)ray_str_join_fn && e->type == RAY_BINARY;
         for (size_t i = 0; i < sizeof query_whole_col_verbs / sizeof *query_whole_col_verbs; i++)
             if (query_whole_col_verbs[i] == fp) return true;
         return false;
@@ -41828,14 +41957,19 @@ by_dict_done:
                         kid == take_id || kid == asc_id || kid == desc_id ||
                         kid == nearest_id) continue;
                     ray_t* e = dict_elems[i + 1];
-                    int has_agg = select_fallback_has_agg_bound(e);
+                    int nests = expr_nests_helper_agg_sj(e, tbl, -1);
+                    /* a helper's str-join: the output written in place */
+                    ray_t* e_in = RAY_UNLIKELY(nests & 4) ? select_out_sj_inlined(e, tbl, tbl, &nests) : NULL;
+                    if (e_in) e = e_in;
+                    bool nests_agg = nests & 1, has_sj = nests & 2;
+                    int has_agg = select_fallback_has_agg_bound(e) || has_sj;
                     /* fold over a column, at of one at a one-value index:
                      * one value of the (kept) column, as an aggregate is
                      * (#1429) */
                     /* a helper whose body aggregates its argument and
                      * ends in one value: an aggregate, as written
                      * inline (#1673) */
-                    bool helper_one = expr_nests_helper_agg(e, tbl) && helper_one_decided(e, tbl);
+                    bool helper_one = nests_agg && helper_one_decided(e, tbl);
                     bool group_scalar = helper_one || (ray_table_nrows(tbl) > 0 &&
                         (expr_reads_group_whole(e, tbl) || helper_reads_group_whole(e, tbl) ||
                          /* at a one-value index of a whole-column verb's
@@ -41846,9 +41980,11 @@ by_dict_done:
                     if (helper_one && i / 2 < 64) helper_one_mask |= 1ull << (i / 2);
                     any_agg |= has_agg || group_scalar;
                     any_row_proj = group_scalar ? 0
-                                 : has_agg ? expr_refs_row_column(e, tbl)
+                                 : has_agg ? (has_sj ? select_refs_row_past_str_join(e, tbl, 0)
+                                                     : expr_refs_row_column(e, tbl))
                                            : !select_fallback_scalar_proj(e, scalars, n_scalars);
                     if (!any_row_proj) scalars[n_scalars++] = kid;
+                    if (e_in) ray_release(e_in);
                 }
                 scratch_free(scal_hdr);
                 if (!any_agg) any_row_proj = 1;
@@ -41875,14 +42011,23 @@ by_dict_done:
                     ray_t* expr = dict_elems[i + 1];
                     /* a verb below the top (#1654): its value may be one
                      * value, `(at (reverse c) 0)`, taken as such below */
-                    int expr_agg = select_fallback_has_agg_bound(expr);
-                    int nested_whole = !expr_agg &&
-                                       !is_whole_column_projection(expr, tbl) &&
-                                       expr_nests_whole_verb(expr, tbl, 0);
                     /* a helper whose body aggregates its argument: over the
                      * whole (kept) column, once, as its body written inline
                      * reads it; one value or a column, as that gives (#1673) */
-                    bool helper_agg = expr_nests_helper_agg(expr, tbl);
+                    /* does it call a helper: read once, for the walk and
+                     * for the evaluation below */
+                    bool has_helper = query_expr_has_helper(expr);
+                    int nests = expr_nests_helper_agg_sj(expr, tbl, has_helper);
+                    /* a helper's str-join: the output written in place,
+                     * read from the source columns as the evaluation below
+                     * writes it */
+                    ray_t* expr_in = RAY_UNLIKELY(nests & 4) ? select_out_sj_inlined(expr, g->table, tbl, &nests) : NULL;
+                    if (expr_in) { expr = expr_in; has_helper = query_expr_has_helper(expr); }
+                    bool helper_agg = nests & 1, expr_sj = nests & 2;
+                    int expr_agg = select_fallback_has_agg_bound(expr) || expr_sj;
+                    int nested_whole = !expr_agg &&
+                                       !is_whole_column_projection(expr, tbl) &&
+                                       expr_nests_whole_verb(expr, tbl, 0);
                     /* its value one value of the rows (as the first pass
                      * found, or found here); one whose shape planning
                      * cannot tell keeps the per-row call */
@@ -41896,13 +42041,18 @@ by_dict_done:
                             if (g_hr_unsure) helper_agg = helper_one = false;
                         }
                     }
-                    int whole_verb = helper_agg || select_fallback_bulk_minmax(expr, tbl, nrows) ||
-                                     (!(nrows == 0 && (expr_reads_group_whole(expr, tbl) ||
-                                                       helper_reads_group_whole(expr, tbl))) &&
-                                      (is_whole_column_projection(expr, tbl) || nested_whole));
+                    /* a call around a str-join of a column: around one
+                     * value, as around an aggregate, never a whole-column
+                     * verb of its rows (#2120) */
+                    int whole_verb = helper_agg ||
+                                     (!expr_sj && (select_fallback_bulk_minmax(expr, tbl, nrows) ||
+                                                   (!(nrows == 0 && (expr_reads_group_whole(expr, tbl) ||
+                                                                     helper_reads_group_whole(expr, tbl))) &&
+                                                    (is_whole_column_projection(expr, tbl) || nested_whole))));
                     int one_value = !whole_verb &&
                                     (!any_row_proj ||
-                                     (expr_agg && !expr_refs_row_column(expr, tbl)) ||
+                                     (expr_agg && !(expr_sj ? select_refs_row_past_str_join(expr, tbl, 0)
+                                                            : expr_refs_row_column(expr, tbl))) ||
                                      (ray_is_atom(expr) && expr->type != -RAY_SYM));
                     bool scalar_col = false;
                     /* A row column mixed with an aggregate in one
@@ -41911,7 +42061,7 @@ by_dict_done:
                      * otherwise fold a single cell (`(+ i (max i))` came
                      * back as `(* 2 i)`; select_fallback_prereduce). */
                     ray_t* reduced = NULL;
-                    if (!whole_verb && !one_value && select_fallback_has_agg(expr)) {
+                    if (!whole_verb && !one_value && (expr_sj || select_fallback_has_agg(expr))) {
                         select_fallback_prereduce_ctx_t pc = { tbl };
                         reduced = select_fallback_prereduce(expr, &pc);
                         if (reduced && !RAY_IS_ERR(reduced)) expr = reduced;
@@ -41933,7 +42083,7 @@ by_dict_done:
                          * source schema so prior aliases cannot capture free
                          * names; actual arguments still evaluate in tbl. */
                         int inline_budget = 1024;
-                        expanded = !query_expr_has_helper(expr) || query_expr_effect_free(expr)
+                        expanded = !(reduced ? query_expr_has_helper(expr) : has_helper) || query_expr_effect_free(expr)
                                  ? query_inline_walk(expr, g->table, NULL, 0, 0, &inline_budget, false, &scope)
                                  : NULL;
                         if (!expanded) { ray_retain(expr); expanded = expr; }
@@ -42027,6 +42177,7 @@ by_dict_done:
                     }
                     if (scope.owned && scope.table) ray_release(scope.table);
                     if (expanded) ray_release(expanded);
+                    if (expr_in) ray_release(expr_in);
                     g_query_source_table = prev_source;
                     g_rowif_pre_rows = prev_pre_rows;
                     if (!col || RAY_IS_ERR(col)) {
@@ -44725,6 +44876,68 @@ static ray_t* update_eval_where(ray_t* tbl, ray_t* expr, ray_t* mask) {
  * select with the same where:; a running call keeps its whole-table value
  * (#1280) and an elementwise expression its row's. */
 
+/* query_expr_has_helper's walk for update_expr_aggregates, which also
+ * stops at a head that holds str-join (#2120): the one lookup of each
+ * head serves both, and the expression with its helpers inlined is then
+ * judged (expr_has_str_join_call), which reads heads as a call of the
+ * query does: this walk's lookup only admits the expression to it. */
+static bool update_helper_or_str_join(ray_t* expr) {
+    if (!expr || expr->type != RAY_LIST || (expr->attrs & ATTR_QUOTED) || !expr->len)
+        return false;
+    ray_t** es = ray_data(expr);
+    if (es[0]->type == RAY_LIST) return true;
+    if (es[0]->type == -RAY_SYM) {
+        /* the names quote, fn and let, interned once per symbol epoch */
+        static _Thread_local int64_t q_id = -1, fn_id = -1, let_id = -1;
+        static _Thread_local uint64_t ids_epoch;
+        if (RAY_UNLIKELY(q_id < 0 || ids_epoch != ray_sym_epoch())) {
+            q_id = ray_sym_intern("quote", 5);
+            fn_id = ray_sym_intern("fn", 2);
+            let_id = ray_sym_intern("let", 3);
+            ids_epoch = ray_sym_epoch();
+        }
+        int64_t id = es[0]->i64;
+        if (id == q_id || id == fn_id || id == let_id) return false;
+        ray_t* fn = ray_env_get(id);
+        if (fn && fn->type == RAY_LAMBDA) return true;
+        if (RAY_UNLIKELY(fn && (const void*)(uintptr_t)fn->i64 == (const void*)ray_str_join_fn) &&
+            fn->type == RAY_BINARY) return true;
+    }
+    for (int64_t i = 1; i < expr->len; i++) {
+        if (update_helper_or_str_join(es[i])) return true;
+    }
+    return false;
+}
+
+/* Does `e` call str-join of a column, itself or in an argument of a
+ * builtin it calls (a special form's arms are its own to run)?  A head is
+ * read only for a call of three or one with a call among its arguments,
+ * as a global, and only str-join's is checked further, where a local or a
+ * column of its name hides it (expr_is_str_join_call). */
+static __attribute__((noinline, cold)) bool expr_has_str_join_call(ray_t* e, ray_t* tbl, int depth) {
+    if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len < 2 || depth > 32) return false;
+    ray_t** es = (ray_t**)ray_data(e);
+    bool sub = false;
+    for (int64_t i = 1; i < e->len && !sub; i++) sub = es[i] && es[i]->type == RAY_LIST;
+    if (e->len != 3 && !sub) return false;
+    ray_t* h = es[0];
+    if (!h || h->type != -RAY_SYM || (h->attrs & ATTR_QUOTED)) return false;
+    ray_t* fn = ray_env_get_global(h->i64);
+    if (!fn || fn->type < RAY_UNARY || fn->type > RAY_VARY) return false;
+    if (fn->type == RAY_BINARY && (const void*)(uintptr_t)fn->i64 == (const void*)ray_str_join_fn &&
+        expr_is_str_join_call(e, tbl) && expr_refs_any_column(e, tbl)) return true;
+    if (!sub || (fn->attrs & RAY_FN_SPECIAL_FORM)) return false;
+    for (int64_t i = 1; i < e->len; i++)
+        if (expr_has_str_join_call(es[i], tbl, depth + 1)) return true;
+    return false;
+}
+
+/* The update expression `x`, its helpers inlined: does it aggregate a
+ * column, or call str-join of one (#2120)? */
+static __attribute__((noinline)) bool update_inlined_aggregates(ray_t* x, ray_t* tbl) {
+    return expr_contains_agg_over_column(x, tbl) || expr_has_str_join_call(x, tbl, 0);
+}
+
 /* Does the update expression `e` aggregate the rows of `tbl`: an aggregate
  * over a column, inline or in a helper the planner inlines, or an aggregate
  * anywhere in the code of a helper it cannot open (query_code_needs_group,
@@ -44733,10 +44946,12 @@ static bool update_expr_aggregates(ray_t* e, ray_t* tbl) {
     if (!e || e->type != RAY_LIST) return false;
     /* fold over a column, at of one: the kept rows, as in a select (#1429) */
     if (expr_contains_agg_over_column(e, tbl) || expr_reads_group_whole(e, tbl)) return true;
-    if (!query_expr_has_helper(e)) return false;
+    /* a helper, or a call of str-join, which joins the rows of a column
+     * into one text as an aggregate reduces them: the kept rows (#2120) */
+    if (!update_helper_or_str_join(e)) return false;
     ray_t* x = query_inline_helpers(e, tbl);
     if (!x || RAY_IS_ERR(x)) { if (x) ray_error_free(x); return false; }
-    bool agg = expr_contains_agg_over_column(x, tbl);
+    bool agg = update_inlined_aggregates(x, tbl);
     if (!agg && query_expr_has_helper(x)) {
         int budget = 4096;
         agg = query_code_needs_group(x, tbl, false, 0, &budget, false);
