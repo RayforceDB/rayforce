@@ -1,0 +1,393 @@
+#!/usr/bin/env python3
+"""The product of forms for the membership rule through a call (#2054).
+
+Every cell is a query whose output calls a lambda literal whose body calls
+in or not-in.  Its written twin is the body with each parameter replaced by
+the text of its argument.  The rule each cell is held to: the query answers
+exactly as the same query on the base build when the class does not take
+the call, and exactly as the query written with the twin when it does --
+value, effect count and error class alike.  Never a third answer.
+
+The class (in_class below) mirrors the gate in src/ops/query.c
+(in_lambda_twin): one body; arguments without an effect; every call in the
+body headed by a builtin no parameter, column or local hides, and no form
+that binds a name, runs statements or nests a query; no other name bound by
+a local of the query's frame; a keyless select or update output (no by:).
+
+Usage:
+  in_twin_product.py run BASE_BIN OUT_DIR          answers of the base build
+  in_twin_product.py check BASE_DIR FIX_BIN [BASE_BIN]
+                                                   a build against them; with
+                                                   BASE_BIN a cell that differs
+                                                   is run on both builds under
+                                                   the same histories (GAP)
+  in_twin_product.py emit BASE_DIR OUT.rfl [N] [BASE_BIN]
+                                                   a bounded sample as a test;
+                                                   with BASE_BIN no cell whose
+                                                   base answer moves (GAP)
+The sample is chosen by a fixed hash, so the file is reproducible.
+"""
+import hashlib, itertools, os, re, subprocess, sys
+
+COLS = {  # column: (atom of its type, another atom, a vector of its type)
+    's': ("'x", "'q", "['x 'b]"),
+    'c': ('"b"', '"zz"', '(list "b" "zz")'),
+    'n': ('1', '7', '[1 7]'),
+    'f': ('1.5', '9.5', '[1.5 9.5]'),
+    'd': ('2024.01.02', '2024.02.02', '[2024.01.02 2024.02.02]'),
+    'i': ('1i', '7i', '[1i 7i]'),
+    'g': ('1.5e', '9.5e', '[1.5e 9.5e]'),
+    'b': ('true', 'false', '[true false]'),
+    'p': ('2024.01.01D10:00:00.000000000', '2024.02.01D00:00:00.000000000',
+          '[2024.01.01D10:00:00.000000000 2024.02.01D00:00:00.000000000]'),
+    'm': ('10:00:00.000', '11:00:00.000', '[10:00:00.000 11:00:00.000]'),
+}
+SETUP = r'''(set t (table [s c n k f d i g b p m] (list ['x 'b 'ax] (list "ax" "b" "xa") [1 2 3] [1 1 2] [1.5 0Nf 3.0] [2024.01.01 2024.01.02 0Nd] [1i 0Ni 3i] [1.5e 0Ne 3.0e] [true true true] [2024.01.01D10:00:00.000000000 0Np 2024.01.03D10:00:00.000000000] [10:00:00.000 0Nt 12:00:00.000])))
+(set E (take t 0))
+(set S ['x 'b 'ax])
+(set cnt 0)
+(set zz 0)
+(.sys.exec "rm -rf ROOT")
+(.db.splayed.set "ROOT/2024.01.01/t/" (at t [0 1]) "ROOT/.sym")
+(.db.splayed.set "ROOT/2024.01.02/t/" (at t [2]) "ROOT/.sym")
+(set P (.db.parted.get "ROOT/" 't))
+'''
+GLOBALS = "(set s ['q]) (set n [9]) (set k [5]) (set v 'x) (set w 1)\n"
+
+# ---- bodies: (name, params, statements, builtin-only) ---------------------
+# `a`/`b` are the parameter names, `C` the column.
+def bodies(C, pa, pb):
+    yield 'in',      [pa],     ['(in %s %s)' % (pa, C)], True
+    yield 'notin',   [pa],     ['(not-in %s %s)' % (pa, C)], True
+    yield 'colleft', [pa],     ['(in %s %s)' % (C, pa)], True
+    yield 'not',     [pa],     ['(not (in %s %s))' % (pa, C)], True
+    yield 'if',      [pa],     ['(if (> (count %s) 0) (in %s %s) false)' % (pa, pa, C)], True
+    yield 'and-k',   [pa],     ['(and (in %s %s) (> (first k) 0))' % (pa, C)], True
+    yield 'count',   [pa],     ['(count (in %s %s))' % (pa, C)], True
+    yield 'two',     [pa, pb], ['(in %s %s)' % (pa, pb)], True
+    yield 'unused',  [pa, pb], ['(in %s %s)' % (pa, C)], True
+    yield 'let',     [pa],     ['(let w2 %s)' % pa, '(in w2 %s)' % C], False
+    yield 'effect',  [pa],     ['(do (set cnt (+ cnt 10)) (in %s %s))' % (pa, C)], False
+    yield 'stmts',   [pa],     ['(set zz 1)', '(in %s %s)' % (pa, C)], False
+    yield 'nested',  [pa],     ['((fn [w3] (in w3 %s)) %s)' % (C, pa)], False
+    yield 'local',   [pa],     ['(in %s z)' % pa], True     # z: a local inside a function
+    yield 'zero',    [],       ['(in %s %s)' % (COLS[C][0], C)], True
+    yield 'letcol',  [pa],     ['(let %s 1)' % C, '(in %s %s)' % (pa, C)], False
+    yield 'effin',   [pa],     ['(in (do (set cnt (+ cnt 10)) %s) %s)' % (pa, C)], False
+    yield 'branch',  [pa, pb], ['(if (in %s %s) true %s)' % (pa, C, pb)], True   # pb read only in a branch
+    for i in range(3):   # three parameters, the atom's in each position
+        ps = ['p0', 'p1', 'p2']
+        ps[i] = pa
+        yield 'three%d' % i, ps, ['(in %s %s)' % (pa, C)], True
+
+def args(C, scope):
+    atom, other, vec = COLS[C]
+    yield 'atom', atom, True
+    yield 'miss', other, True
+    yield 'vec', vec, True
+    yield 'col', C, True
+    yield 'agg', '(first %s)' % C, True
+    yield 'aggn', '(max n)', True
+    yield 'row', '(+ n 1)', True
+    yield 'glob', 'S', True
+    yield 'novalue', '(til (count n))', True
+    yield 'err', '(sum s)', True
+    yield 'raise', '(raise "boom")', True
+    yield 'eff', '(do (set cnt (+ cnt 1)) %s)' % atom, False
+    yield 'aggeff', '(first (do (set cnt (+ cnt 1)) %s))' % C, False
+    if scope == 'fn':
+        yield 'local', 'z', True
+
+CONTEXTS = {  # name: (template over X and TB, takes the twin rule)
+    'alone':    ("(at (select {r: X from: TB}) 'r)", True),
+    'after':    ("(at (select {n: n r: X from: TB}) 'r)", True),
+    'before':   ("(at (select {r: X n: n from: TB}) 'r)", True),
+    'agg':      ("(at (select {r: X m: (sum n) from: TB}) 'r)", True),
+    'after-s':  ("(at (select {s: s r: X from: TB}) 'r)", True),
+    'where':    ("(at (select {r: X from: TB where: (> n 1)}) 'r)", True),
+    'where0':   ("(at (select {r: X from: TB where: (> n 9)}) 'r)", True),
+    'where-s':  ("(at (select {r: X from: TB where: (== s 'x)}) 'r)", True),
+    'where-k':  ("(at (select {r: X from: TB where: (== k 1)}) 'r)", True),
+    'take':     ("(at (select {r: X from: TB take: 2}) 'r)", True),
+    'under':    ("(at (select {r: (not X) m: n from: TB}) 'r)", True),
+    'with-in':  ("(at (select {a: (in 'b s) r: X from: TB}) 'r)", True),
+    'upd-in':   ("(at (update {a: (in 'b s) r: X from: TB}) 'r)", True),
+    'fn-agg':   ("(at (select {r: (count X) m: (first s) from: TB}) 'r)", True),
+    'update':   ("(at (update {r: X from: TB}) 'r)", True),
+    'update-w': ("(at (update {r: X from: TB where: (> n 1)}) 'r)", True),
+    'by':       ("(at (select {r: (count X) by: k from: TB}) 'r)", False),
+    'where-in': ("(at (select {r: X from: TB where: (in 'x s)}) 'r)", True),
+    'where-and': ("(at (select {r: X from: TB where: (and (> n 1) (not-in 'q s))}) 'r)", True),
+    'where-lam': ("(at (select {r: n from: TB where: X}) 'r)", False),   # a lambda in where: keeps its answer
+    'upd-wlam': ("(at (update {r: n from: TB where: X}) 'r)", False),
+}
+TABLES = ['t', 'P', 'E']
+SESSIONS = ['plain', 'globals']
+SCOPES = ['top', 'fn']
+
+# ---- arguments that may raise: the twin evaluates an argument only where
+# its parameter is read, the call every argument first.  Taken: at most one
+# argument that may raise, read on every path before anything else that
+# may (in_lambda_read_first in src/ops/query.c).
+TOK = re.compile(r'"(?:[^"\\]|\\.)*"|[()\[\]]|[^\s()\[\]"]+')
+CONST = re.compile(r"^('|[-0-9]|true$|false$)")
+
+def parse(text):
+    toks = TOK.findall(text)
+    def one(i):
+        if toks[i] == '(':
+            out, i = [], i + 1
+            while toks[i] != ')':
+                x, i = one(i)
+                out.append(x)
+            return out, i + 1
+        if toks[i] == '[':
+            while toks[i] != ']':
+                i += 1
+            return ('const',), i + 1
+        return toks[i], i + 1
+    return one(0)[0]
+
+def arg_safe(a):
+    """An argument that cannot raise by its form: a constant, a bound name."""
+    return a[0] in ('atom', 'miss', 'col', 'glob', 'local') or (a[0] == 'vec' and not a[1].startswith('('))
+
+def read_first(e, p, params, bound):
+    if isinstance(e, tuple):
+        return 'clean'
+    if isinstance(e, str):
+        if e == p:
+            return 'read'
+        if CONST.match(e) or e.startswith('"') or e in params or e in bound:
+            return 'clean'
+        return 'stop'
+    n = 2 if e[0] in ('if', 'and', 'or') else len(e)
+    for x in e[1:n]:
+        r = read_first(x, p, params, bound)
+        if r != 'clean':
+            return r
+    return 'stop'
+
+def raise_ok(stmt, params, al, scope, sess):
+    risky = [i for i, a in enumerate(al) if not arg_safe(a)]
+    if len(risky) > 1:
+        return False
+    if not risky:
+        return True
+    bound = set(COLS) | {'k', 'S'} | ({'z'} if scope == 'fn' else set()) | \
+            ({'s', 'n', 'k', 'v', 'w'} if sess == 'globals' else set())
+    return read_first(parse(stmt), params[risky[0]], set(params), bound) == 'read'
+
+def subst(text, names, vals):
+    """Each bare name of `names` in `text` replaced by its value, at once."""
+    m = dict(zip(names, vals))
+    out, i = [], 0
+    tok = re.compile(r'"(?:[^"\\]|\\.)*"|\'[^\s()\[\]{}]+|[^\s()\[\]{}"]+|.', re.S)
+    for t in tok.findall(text):
+        out.append(m.get(t, t))
+    return ''.join(out)
+
+def cells():
+    for C in COLS:
+        for scope in SCOPES:
+            # parameter names: an unused name, the column's own, another column's
+            for pa, pb in (('v', 'w'), (C, 'w'), ('k', 'v') if C != 'k' else ('n', 'v')):
+                for bname, params, stmts, builtin in bodies(C, pa, pb):
+                    if bname == 'local' and scope != 'fn':
+                        continue
+                    arglists = []
+                    if len(params) == 0:
+                        arglists = [[]]
+                    elif len(params) == 1:
+                        arglists = [[a] for a in args(C, scope)]
+                    elif len(params) == 3:
+                        al = list(args(C, scope))
+                        pos = int(bname[-1])
+                        rest = [x for x in al if x[0] in ('novalue', 'eff', 'vec')]
+                        arglists = []
+                        for a in al:
+                            for b in rest:
+                                l = [b, b, b]
+                                l[pos] = a
+                                arglists.append(l)
+                    else:
+                        al = list(args(C, scope))
+                        # the second argument: a vector or the column, the first any
+                        second = [x for x in al if x[0] in ('vec', 'col', 'eff', 'novalue', 'raise', 'err')]
+                        arglists = [[a, b] for a in al for b in second]
+                    for al in arglists:
+                        lam = '((fn [%s] %s)%s)' % (' '.join(params), ' '.join(stmts),
+                                                    ''.join(' ' + a[1] for a in al))
+                        twin = subst(stmts[-1], params, [a[1] for a in al]) if len(stmts) == 1 else None
+                        if twin and '(fn ' in twin:
+                            twin = None   # still a call of a lambda: no written form
+                        argok = all(a[2] for a in al)
+                        bodyok = builtin and len(stmts) == 1
+                        # a body name a local binds (z inside the function) is not read in place
+                        if bname == 'local':
+                            bodyok = False
+                        for ctx, (tmpl, ctx_ok) in CONTEXTS.items():
+                            for tb in TABLES:
+                                for sess in SESSIONS:
+                                    take = argok and bodyok and ctx_ok and raise_ok(stmts[-1], params, al, scope, sess)
+                                    cid = '|'.join([C, scope, pa, pb, bname, '+'.join(a[0] for a in al), ctx, tb, sess])
+                                    yield dict(id=cid, scope=scope, sess=sess, take=take,
+                                               form=tmpl.replace('TB', tb).replace('X', lam),
+                                               twin=tmpl.replace('TB', tb).replace('X', twin) if twin else None)
+
+def probe(q, scope):
+    body = '(do (set cnt 0) (set RR %s) (format "%%" (list RR cnt)))' % q
+    return "((fn [z] %s) ['x 'b])" % body if scope == 'fn' else body
+
+def run(binary, cs, root, gap=''):
+    """Answers of `binary` for the forms and twins of the cells `cs`, by
+    session, in their order; `gap` is run before each cell."""
+    res = {}
+    for sess in SESSIONS:
+        lines = [SETUP.replace('ROOT', root)]
+        if sess == 'globals':
+            lines.append(GLOBALS)
+        keys = []
+        for c in cs:
+            if c['sess'] != sess:
+                continue
+            for kind in ('form', 'twin'):
+                if not c[kind]:
+                    continue
+                keys.append((c['id'], kind))
+                lines.append('%s"@@%d"\n%s\ncnt\n"@@e"\n' % (gap, len(keys) - 1, probe(c[kind], c['scope'])))
+        out = subprocess.run([binary], input=''.join(lines), capture_output=True, text=True).stdout
+        chunks = re.split(r'^"@@(\d+)"$', out, flags=re.M)
+        for i in range(1, len(chunks), 2):
+            body = [l for l in chunks[i + 1].split('"@@e"')[0].strip().split('\n') if l]
+            idx = int(chunks[i])
+            val, count = body[0] if body else '?', body[-1] if body else '?'
+            res[keys[idx]] = answer(val, count)
+    return res
+
+ERR = re.compile(r'(?:error|\u00d7 Error): ([a-z_]+)')
+
+def answer(val, count):
+    """An answer as kept: an error by its class (the REPL prints two styles)."""
+    m = ERR.match(val)
+    return ('err', m.group(1), count) if m else ('val', val, count)
+
+def load(d):
+    import json
+    with open(os.path.join(d, 'answers.json')) as f:
+        return {tuple(k.split('\t')): answer(v[1], v[2]) if v[0] == 'val' else tuple(v)
+                for k, v in json.load(f).items()}
+
+def save(d, res):
+    import json
+    os.makedirs(d, exist_ok=True)
+    with open(os.path.join(d, 'answers.json'), 'w') as f:
+        json.dump({'\t'.join(k): list(v) for k, v in res.items()}, f)
+
+# Three histories for the same cells: in order, reversed, and with a query
+# that leaves state behind run before each.  The base build's answer to a
+# call the rule does not take, over a where: that keeps no row, reads state
+# an earlier query left (a base bug, not this rule's): it changes with what
+# ran before.  A cell that differs from the base answer in the long run is
+# held to answer as the base build does under each of these histories, and
+# that shape is left out of the emitted sample (STALE).
+GAP = "(set GG (count (at (select {r: s from: P where: (> n 1)}) 'r)))\n(try (raise \"boom\") (fn [e] e))\n"
+
+STALE = lambda c: not c['take'] and '|where0|' in c['id']
+
+def histories(binary, cs, root):
+    return [run(binary, cs, root), run(binary, cs[::-1], root), run(binary, cs, root, GAP)]
+
+def expect(c, base):
+    return base.get((c['id'], 'twin' if c['take'] else 'form'))
+
+def main():
+    cmd = sys.argv[1]
+    cs = list(cells())
+    if cmd == 'run':
+        root = os.path.join(sys.argv[3], 'parted')
+        save(sys.argv[3], run(sys.argv[2], cs, root))
+        print(len(cs), 'cells')
+    elif cmd == 'check':
+        base = load(sys.argv[2])
+        fix = run(sys.argv[3], cs, os.path.join(sys.argv[2], 'parted-fix'))
+        bad = written = unstable = 0
+        taken = 0
+        odd = [c for c in cs if expect(c, base) != fix.get((c['id'], 'form'))]
+        hist = set()
+        if odd and len(sys.argv) > 4:
+            # the cells that differ, under the same three histories on both builds
+            hb = histories(sys.argv[4], odd, os.path.join(sys.argv[2], 'parted-hist'))
+            hf = histories(sys.argv[3], odd, os.path.join(sys.argv[2], 'parted-hist'))
+            for c in odd:
+                k = (c['id'], 'twin' if c['take'] else 'form')
+                seen = {base.get(k)} | {h.get(k) for h in hb}
+                if all(b.get(k) == f.get((c['id'], 'form')) for b, f in zip(hb, hf)):
+                    hist.add(c['id'])
+                    print('HISTORY', c['id'], '\n  form:', c['form'], '\n  base answers:', sorted(map(str, seen)))
+        for c in cs:
+            want, got = expect(c, base), fix.get((c['id'], 'form'))
+            taken += c['take']
+            if c['id'] in hist:
+                unstable += 1
+                continue
+            if want != got:
+                bad += 1
+                print('THIRD' if got not in (base.get((c['id'], 'form')), base.get((c['id'], 'twin'))) else 'OTHER',
+                      c['id'], '\n  form:', c['form'], '\n  want:', want, '\n  got: ', got,
+                      '\n  base:', base.get((c['id'], 'form')))
+            if c['twin'] and fix.get((c['id'], 'twin')) != base.get((c['id'], 'twin')):
+                written += 1
+                print('WRITTEN', c['id'], c['twin'], base.get((c['id'], 'twin')), fix.get((c['id'], 'twin')))
+        print('%d cells, %d taken, %d not as expected, %d written forms changed, '
+              '%d whose base answer depends on what ran before, as the build\'s does' % (len(cs), taken, bad, written, unstable))
+        sys.exit(1 if bad or written else 0)
+    elif cmd == 'emit':
+        base = load(sys.argv[2])
+        n = int(sys.argv[4]) if len(sys.argv) > 4 else 1500
+        order = sorted(cs, key=lambda c: hashlib.sha1(c['id'].encode()).hexdigest())
+        order = [c for c in order if not STALE(c)]
+        pick, rest, drop = order[:n], order[n:], set()
+        while len(sys.argv) > 5:
+            # no cell whose base answer moves with what ran before it: the
+            # suite runs the file after other tests
+            hs = histories(sys.argv[5], pick, os.path.join(sys.argv[2], 'parted-hist'))
+            moved = {c['id'] for c in pick
+                     for k in [(c['id'], 'twin' if c['take'] else 'form')]
+                     if len({base.get(k)} | {h.get(k) for h in hs}) > 1}
+            if not moved:
+                break
+            drop |= moved
+            pick = [c for c in pick if c['id'] not in moved]
+            need = n - len(pick)
+            pick, rest = pick + rest[:need], rest[need:]
+        if drop:
+            print(len(drop), 'cells left out: their base answer depends on what ran before')
+        pick.sort(key=lambda c: (SESSIONS.index(c['sess']), c['id']))
+        root = '/tmp/rfl_' + os.path.splitext(os.path.basename(sys.argv[3]))[0]
+        out = [';; generated by test/gen/in_twin_product.py: do not edit\n',
+               ';; @requires: posix  (a parted fixture under /tmp, removed by a shell)\n']
+        sess = None
+        for c in pick:
+            if c['sess'] != sess:
+                sess = c['sess']
+                out.append(SETUP.replace('ROOT', root))
+                if sess == 'globals':
+                    out.append(GLOBALS)
+            kind, v, count = expect(c, base)
+            out.append(';; %s%s\n' % (c['id'], ' (twin)' if c['take'] else ''))
+            p = probe(c['form'], c['scope'])
+            if kind == 'val':
+                if len(v) > 1 and v[0] == v[-1] == '"':
+                    # the REPL prints the formatted string bare: escape it
+                    v = '"%s"' % v[1:-1].replace('\\', '\\\\').replace('"', '\\"')
+                out.append('%s -- %s\n' % (p, v))
+            else:
+                out.append('%s !- %s\ncnt -- %s\n' % (p, v, count))
+        out.append('(.sys.exec "rm -rf %s") -- 0\n' % root)
+        with open(sys.argv[3], 'w') as f:
+            f.write(''.join(out))
+        print(len(pick), 'cells written')
+
+if __name__ == '__main__':
+    main()
