@@ -1,0 +1,47 @@
+;; @requires: posix  (parted fixture under /tmp, cleaned through a POSIX shell via .sys.exec)
+;; Over a parted table with a where:, a select whose aggregate of no column
+;; (#2005) reads a free vector, a name's or a literal's, elementwise is left
+;; as written, and one whose output beside it reads one takes the kept
+;; rows' count and runs over the partitions: the vector is read against
+;; the table's rows, as over a table in memory (#2045).  Taken first, the
+;; aggregate read it against the rows the where: keeps: a vector of the
+;; table's length was the length error there.
+(set R (format "/tmp/rfl_hoisted_agg_shape_parted_2045_%" (get (.sys.info) 'pid)))
+(.sys.exec (format "rm -rf %" R)) -- 0
+(.db.splayed.set (format "%/2024.01.01/t/" R) (table [n] (list [1 2])) (format "%/.sym" R))
+(.db.splayed.set (format "%/2024.01.02/t/" R) (table [n] (list [3])) (format "%/.sym" R))
+(set P (.db.parted.get (format "%/" R) 't))
+(set v3 [7 8 9])
+(set v2 [7 8])
+(set k 3)
+(set cnt 0)
+(set wk (fn [x] (set cnt (+ cnt 1)) (> x 1)))
+(at (select {from: P a: n r: (take [1] (count v3)) where: (> n 1)}) 'r) -- [1 1]
+(at (select {from: P a: n r: (+ n (count v3)) where: (> n 1)}) 'r) -- [4 5]
+(at (select {from: P a: n r: (+ n (sum v3)) where: (> n 1)}) 'r) -- [19 20]
+(at (select {from: P a: n r: (+ n (count [7 8 9])) where: (> n 1)}) 'r) -- [4 5]
+(at (select {from: P a: (sums n) r: (+ n (count v3)) where: (> n 1)}) 'r) -- [4 5]
+(at (select {from: P a: n r: (+ (sum k) (count v3)) where: (> n 1)}) 'r) -- [8 8]
+(at (select {from: P r: (* 2 (count v3)) where: (> n 1)}) 'r) -- [4]
+(select {from: P a: n r: (+ n (count v2)) where: (> n 1)}) !- length
+;; an output beside the aggregate that reads a free vector: the kept rows'
+;; count, then the select over the partitions, as over a table in memory:
+;; the aggregate keeps its spread value (#1975)
+(at (select {from: P a: n r: (+ [1 2 3] (sum k)) where: (> n 1)}) 'r) -- [8 9]
+(at (select {from: P m: (+ v3 n) r: (* (sum k) 2) where: (> n 1)}) 'r) -- [12 12]
+(at (select {from: P a: (sums n) r: (+ [1 2 3] (sum k)) where: (> n 1)}) 'r) -- [8 9]
+(at (select {from: P r: (* (sum k) 2) m: (+ [1 2 3] n) where: (> n 1)}) 'r) -- [12 12]
+(at (select {from: P s: (sum n) r: (* (sum k) 2) m: (sum (+ v3 n)) where: (> n 1)}) 'r) -- [12]
+;; and an if choosing between literals
+(at (select {from: P a: n r: (if (> (sum k) 1) [1 2 3] [4 5 6]) where: (> n 1)}) 'r) -- [2 3]
+;; a where: with an effect still runs once
+(do (set cnt 0) (list (at (select {from: P a: n r: (+ n (count v3)) where: (wk n)}) 'r) cnt)) -- (list [4 5] 1)
+;; an output beside the aggregate that reads a free vector, under a where:
+;; with an effect: the rows in memory, the where: once, the spread value
+(do (set cnt 0) (list (at (select {from: P a: (sums n) r: (+ [1 2 3] (sum k)) where: (wk n)}) 'r) cnt)) -- (list [8 9] 1)
+(do (set cnt 0) (list (at (select {from: P a: n r: (+ [1 2 3] (sum k)) where: (wk n)}) 'r) cnt)) -- (list [8 9] 1)
+(do (set cnt 0) (list (at (select {from: P m: (+ v3 n) r: (* (sum k) 2) where: (wk n)}) 'r) cnt)) -- (list [12 12] 1)
+(do (set cnt 0) (list (at (select {from: P a: n r: (if (> (sum k) 1) [1 2 3] [4 5 6]) where: (wk n)}) 'r) cnt)) -- (list [2 3] 1)
+;; with no where:, every row, as before
+(at (select {from: P a: n r: (take [1] (count v3))}) 'r) -- [1 1 1]
+(.sys.exec (format "rm -rf %" R)) -- 0
