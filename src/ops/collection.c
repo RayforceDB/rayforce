@@ -6700,9 +6700,9 @@ static void ts_shift_copy_fn(void* vctx, uint32_t worker_id, int64_t start, int6
     }
 }
 
+static inline __attribute__((always_inline)) ray_t* ts_input_error(uint16_t opcode, int8_t t);
+
 static ray_t* ts_alloc_like(ray_t* x) {
-    if (x->type == RAY_STR)
-        return ray_error("type", "time-series shift: string vectors are not supported yet");
     ray_t* out = (x->type == RAY_SYM)
                ? ray_sym_vec_new(x->attrs & RAY_SYM_W_MASK, x->len)
                : ray_vec_new(x->type, x->len);
@@ -6739,6 +6739,8 @@ static ray_t* shift_vec_eager(ray_t* x, bool lead) {
         return out;
     }
 
+    ray_t* bad = ts_input_error(lead ? OP_LEAD : OP_LAG, x->type);
+    if (bad) return bad;
     int64_t n = x->len;
     ray_t* out = ts_alloc_like(x);
     if (!out || RAY_IS_ERR(out)) return out;
@@ -6863,8 +6865,8 @@ ray_t* deltas_vec_eager(ray_t* x) {
         ray_release(flat);
         return out;
     }
-    if (!ts_delta_type(x->type))
-        return ray_error("type", "deltas expects a numeric or temporal vector, got %s", ray_type_name(x->type));
+    ray_t* bad = ts_input_error(OP_DELTAS, x->type);
+    if (bad) return bad;
 
     int64_t n = x->len;
     int8_t out_type = deltas_out_type(x->type);
@@ -6931,8 +6933,8 @@ ray_t* ratios_vec_eager(ray_t* x) {
         ray_release(flat);
         return out;
     }
-    if (!ts_ratio_type(x->type))
-        return ray_error("type", "ratios expects a numeric vector, got %s", ray_type_name(x->type));
+    ray_t* bad = ts_input_error(OP_RATIOS, x->type);
+    if (bad) return bad;
 
     int64_t n = x->len;
     ray_t* out = ray_vec_new(RAY_F64, n);
@@ -7474,11 +7476,8 @@ ray_t* running_vec_eager(ray_t* x, uint16_t opcode) {
         ray_release(flat);
         return out;
     }
-    if (!ts_running_type(opcode, x->type))
-        return ray_error("type", "%s expects a numeric vector%s, got %s",
-                         ts_running_name(opcode),
-                         (opcode == OP_MINS || opcode == OP_MAXS) ? " or temporal vector" : "",
-                         ray_type_name(x->type));
+    ray_t* bad = ts_input_error(opcode, x->type);
+    if (bad) return bad;
 
     int64_t n = x->len;
     int8_t out_type = ts_running_out_type(opcode, x->type);
@@ -8508,6 +8507,53 @@ static ray_t* moving_minmax_vec_eager(ray_t* x, uint16_t opcode, int64_t window,
     return out;
 }
 
+/* The element types each time-series builtin takes, and the error it gives
+ * for any other (#2057).  One check for both places that need it: the run
+ * of the op (the *_vec_eager functions, on the flat vector) and the call
+ * that starts the lazy chain on a vector (ts_start_lazy_*), which raises
+ * the same error where the call is written.  ts_input_ok is the test,
+ * ts_input_error the error it gives for an input the test refuses. */
+static inline __attribute__((always_inline)) bool ts_input_ok(uint16_t opcode, int8_t t) {
+    switch (opcode) {
+        case OP_LAG: case OP_LEAD:   return t != RAY_STR;
+        case OP_DELTAS:              return ts_delta_type(t);
+        case OP_RATIOS:              return ts_ratio_type(t);
+        case OP_SUMS: case OP_AVGS: case OP_MINS: case OP_MAXS: case OP_PRDS:
+                                     return ts_running_type(opcode, t);
+        case OP_MSUM: case OP_MAVG: case OP_MMIN: case OP_MMAX:
+        case OP_MCOUNT: case OP_MVAR: case OP_MDEV:
+                                     return ts_moving_type(opcode, t);
+        default:                     return true;   /* fills, differ */
+    }
+}
+
+static __attribute__((noinline, cold)) ray_t* ts_input_refused(uint16_t opcode, int8_t t) {
+    switch (opcode) {
+        case OP_LAG: case OP_LEAD:
+            return ray_error("type", "time-series shift: string vectors are not supported yet");
+        case OP_DELTAS:
+            return ray_error("type", "deltas expects a numeric or temporal vector, got %s", ray_type_name(t));
+        case OP_RATIOS:
+            return ray_error("type", "ratios expects a numeric vector, got %s", ray_type_name(t));
+        case OP_SUMS: case OP_AVGS: case OP_MINS: case OP_MAXS: case OP_PRDS:
+            return ray_error("type", "%s expects a numeric vector%s, got %s",
+                             ts_running_name(opcode),
+                             (opcode == OP_MINS || opcode == OP_MAXS) ? " or temporal vector" : "",
+                             ray_type_name(t));
+        default:
+            return ray_error("type", "%s expects %s, got %s",
+                             ts_moving_name(opcode),
+                             (opcode == OP_MMIN || opcode == OP_MMAX) ? "a numeric or temporal vector" :
+                             (opcode == OP_MCOUNT) ? "a vector" : "a numeric vector",
+                             ray_type_name(t));
+    }
+}
+
+/* NULL when `t` is taken, else the error the builtin gives for it. */
+static inline __attribute__((always_inline)) ray_t* ts_input_error(uint16_t opcode, int8_t t) {
+    return RAY_LIKELY(ts_input_ok(opcode, t)) ? NULL : ts_input_refused(opcode, t);
+}
+
 ray_t* moving_vec_eager(ray_t* x, uint16_t opcode, int64_t window) {
     if (!x || RAY_IS_ERR(x)) return x;
     if (!ray_is_vec(x)) return ray_error("type", "%s expects a vector input", ts_moving_name(opcode));
@@ -8519,13 +8565,8 @@ ray_t* moving_vec_eager(ray_t* x, uint16_t opcode, int64_t window) {
         ray_release(flat);
         return out;
     }
-    if (!ts_moving_type(opcode, x->type)) {
-        return ray_error("type", "%s expects %s, got %s",
-                         ts_moving_name(opcode),
-                         (opcode == OP_MMIN || opcode == OP_MMAX) ? "a numeric or temporal vector" :
-                         (opcode == OP_MCOUNT) ? "a vector" : "a numeric vector",
-                         ray_type_name(x->type));
-    }
+    ray_t* bad = ts_input_error(opcode, x->type);
+    if (bad) return bad;
 
     int8_t out_type = ts_moving_out_type(opcode, x->type);
     if (opcode == OP_MMIN || opcode == OP_MMAX)
@@ -8541,7 +8582,7 @@ ray_t* moving_vec_eager(ray_t* x, uint16_t opcode, int64_t window) {
     return out;
 }
 
-static ray_t* ts_start_lazy_unary(ray_t* x, ray_op_t* (*ctor)(ray_graph_t*, ray_op_t*)) {
+static inline __attribute__((always_inline)) ray_t* ts_lazy_unary_build(ray_t* x, ray_op_t* (*ctor)(ray_graph_t*, ray_op_t*)) {
     ray_graph_t* g = ray_graph_new(NULL);
     if (!g) return ray_error("oom", NULL);
     ray_op_t* in = ray_graph_input_vec(g, x);
@@ -8549,7 +8590,7 @@ static ray_t* ts_start_lazy_unary(ray_t* x, ray_op_t* (*ctor)(ray_graph_t*, ray_
     return ray_lazy_wrap(g, op);
 }
 
-static ray_t* ts_start_lazy_moving(ray_t* x, uint16_t opcode, int64_t window) {
+static inline __attribute__((always_inline)) ray_t* ts_lazy_moving_build(ray_t* x, uint16_t opcode, int64_t window) {
     ray_graph_t* g = ray_graph_new(NULL);
     if (!g) return ray_error("oom", NULL);
     ray_op_t* in = ray_graph_input_vec(g, x);
@@ -8567,6 +8608,25 @@ static ray_t* ts_start_lazy_moving(ray_t* x, uint16_t opcode, int64_t window) {
     return ray_lazy_wrap(g, op);
 }
 
+/* The call that starts a lazy time-series value on a vector: the input is
+ * checked here, as its run checks it (ts_input_ok), so a refused input
+ * raises where the call is written even when the value is never used
+ * (#2057).  Inlined into each builtin, whose opcode is a constant, so the
+ * check is the element type's test alone. */
+static inline __attribute__((always_inline))
+ray_t* ts_start_lazy_unary(ray_t* x, uint16_t opcode, ray_op_t* (*ctor)(ray_graph_t*, ray_op_t*)) {
+    int8_t t = x->type;   /* a vector: never parted (ray_is_vec) */
+    if (RAY_UNLIKELY(!ts_input_ok(opcode, t))) return ts_input_refused(opcode, t);
+    return ts_lazy_unary_build(x, ctor);
+}
+
+static inline __attribute__((always_inline))
+ray_t* ts_start_lazy_moving(ray_t* x, uint16_t opcode, int64_t window) {
+    int8_t t = x->type;   /* a vector: never parted (ray_is_vec) */
+    if (RAY_UNLIKELY(!ts_input_ok(opcode, t))) return ts_input_refused(opcode, t);
+    return ts_lazy_moving_build(x, opcode, window);
+}
+
 static bool ts_window_arg(ray_t* n, int64_t* out) {
     if (!n || !ray_is_atom(n) || RAY_ATOM_IS_NULL(n)) return false;
     switch (n->type) {
@@ -8578,7 +8638,8 @@ static bool ts_window_arg(ray_t* n, int64_t* out) {
     }
 }
 
-static ray_t* ts_moving_fn(ray_t* n, ray_t* x, uint16_t opcode) {
+static inline __attribute__((always_inline))
+ray_t* ts_moving_fn(ray_t* n, ray_t* x, uint16_t opcode) {
     int64_t window = 0;
     if (!ts_window_arg(n, &window))
         return ray_error("type", "%s window must be an integer atom", ts_moving_name(opcode));
@@ -8591,35 +8652,35 @@ static ray_t* ts_moving_fn(ray_t* n, ray_t* x, uint16_t opcode) {
      * empty list itself (#1790) */
     if (opcode == OP_MCOUNT || opcode == OP_MVAR) {
         ray_t* el_ = ray_empty_list_as(x, RAY_I64);
-        if (el_) { ray_t* r_ = ts_moving_fn(n, el_, opcode); ray_release(el_); return r_; }
+        if (el_) { ray_t* r_ = ts_start_lazy_moving(el_, opcode, window); ray_release(el_); return r_; }
     } else if (ray_is_empty_list(x)) { ray_retain(x); return x; }
     return ray_error("type", "%s expects a vector input, got %s", ts_moving_name(opcode), ray_type_name(x ? x->type : 0));
 }
 
 ray_t* ray_lag_fn(ray_t* x) {
     if (ray_is_lazy(x)) return ray_lazy_append(x, OP_LAG);
-    if (ray_is_vec(x)) return ts_start_lazy_unary(x, ray_lag_op);
+    if (ray_is_vec(x)) return ts_start_lazy_unary(x, OP_LAG, ray_lag_op);
     if (ray_is_empty_list(x)) { ray_retain(x); return x; }   /* (list) in, (list) out (#1790) */
     return ray_error("type", "lag expects a vector input, got %s", ray_type_name(x ? x->type : 0));
 }
 
 ray_t* ray_lead_fn(ray_t* x) {
     if (ray_is_lazy(x)) return ray_lazy_append(x, OP_LEAD);
-    if (ray_is_vec(x)) return ts_start_lazy_unary(x, ray_lead_op);
+    if (ray_is_vec(x)) return ts_start_lazy_unary(x, OP_LEAD, ray_lead_op);
     if (ray_is_empty_list(x)) { ray_retain(x); return x; }   /* (list) in, (list) out (#1790) */
     return ray_error("type", "lead expects a vector input, got %s", ray_type_name(x ? x->type : 0));
 }
 
 ray_t* ray_deltas_fn(ray_t* x) {
     if (ray_is_lazy(x)) return ray_lazy_append(x, OP_DELTAS);
-    if (ray_is_vec(x)) return ts_start_lazy_unary(x, ray_deltas_op);
+    if (ray_is_vec(x)) return ts_start_lazy_unary(x, OP_DELTAS, ray_deltas_op);
     if (ray_is_empty_list(x)) { ray_retain(x); return x; }   /* (list) in, (list) out (#1790) */
     return ray_error("type", "deltas expects a vector input, got %s", ray_type_name(x ? x->type : 0));
 }
 
 ray_t* ray_ratios_fn(ray_t* x) {
     if (ray_is_lazy(x)) return ray_lazy_append(x, OP_RATIOS);
-    if (ray_is_vec(x)) return ts_start_lazy_unary(x, ray_ratios_op);
+    if (ray_is_vec(x)) return ts_start_lazy_unary(x, OP_RATIOS, ray_ratios_op);
     ray_t* el_ = ray_empty_list_as(x, RAY_I64);   /* (list): as the empty I64 vector (#1790) */
     if (el_) { ray_t* r_ = ray_ratios_fn(el_); ray_release(el_); return r_; }
     return ray_error("type", "ratios expects a vector input, got %s", ray_type_name(x ? x->type : 0));
@@ -8627,7 +8688,7 @@ ray_t* ray_ratios_fn(ray_t* x) {
 
 ray_t* ray_fills_fn(ray_t* x) {
     if (ray_is_lazy(x)) return ray_lazy_append(x, OP_FILLS);
-    if (ray_is_vec(x)) return ts_start_lazy_unary(x, ray_fills_op);
+    if (ray_is_vec(x)) return ts_start_lazy_unary(x, OP_FILLS, ray_fills_op);
     if (x && x->type == RAY_TABLE) {
         int64_t ncols = ray_table_ncols(x);
         ray_t* out = ray_table_new(ncols);
@@ -8654,14 +8715,14 @@ ray_t* ray_fills_fn(ray_t* x) {
 
 ray_t* ray_sums_fn(ray_t* x) {
     if (ray_is_lazy(x)) return ray_lazy_append(x, OP_SUMS);
-    if (ray_is_vec(x)) return ts_start_lazy_unary(x, ray_sums_op);
+    if (ray_is_vec(x)) return ts_start_lazy_unary(x, OP_SUMS, ray_sums_op);
     if (ray_is_empty_list(x)) { ray_retain(x); return x; }   /* (list) in, (list) out (#1790) */
     return ray_error("type", "sums expects a vector input, got %s", ray_type_name(x ? x->type : 0));
 }
 
 ray_t* ray_avgs_fn(ray_t* x) {
     if (ray_is_lazy(x)) return ray_lazy_append(x, OP_AVGS);
-    if (ray_is_vec(x)) return ts_start_lazy_unary(x, ray_avgs_op);
+    if (ray_is_vec(x)) return ts_start_lazy_unary(x, OP_AVGS, ray_avgs_op);
     ray_t* el_ = ray_empty_list_as(x, RAY_I64);   /* (list): as the empty I64 vector (#1790) */
     if (el_) { ray_t* r_ = ray_avgs_fn(el_); ray_release(el_); return r_; }
     return ray_error("type", "avgs expects a vector input, got %s", ray_type_name(x ? x->type : 0));
@@ -8669,28 +8730,28 @@ ray_t* ray_avgs_fn(ray_t* x) {
 
 ray_t* ray_mins_fn(ray_t* x) {
     if (ray_is_lazy(x)) return ray_lazy_append(x, OP_MINS);
-    if (ray_is_vec(x)) return ts_start_lazy_unary(x, ray_mins_op);
+    if (ray_is_vec(x)) return ts_start_lazy_unary(x, OP_MINS, ray_mins_op);
     if (ray_is_empty_list(x)) { ray_retain(x); return x; }   /* (list) in, (list) out (#1790) */
     return ray_error("type", "mins expects a vector input, got %s", ray_type_name(x ? x->type : 0));
 }
 
 ray_t* ray_maxs_fn(ray_t* x) {
     if (ray_is_lazy(x)) return ray_lazy_append(x, OP_MAXS);
-    if (ray_is_vec(x)) return ts_start_lazy_unary(x, ray_maxs_op);
+    if (ray_is_vec(x)) return ts_start_lazy_unary(x, OP_MAXS, ray_maxs_op);
     if (ray_is_empty_list(x)) { ray_retain(x); return x; }   /* (list) in, (list) out (#1790) */
     return ray_error("type", "maxs expects a vector input, got %s", ray_type_name(x ? x->type : 0));
 }
 
 ray_t* ray_prds_fn(ray_t* x) {
     if (ray_is_lazy(x)) return ray_lazy_append(x, OP_PRDS);
-    if (ray_is_vec(x)) return ts_start_lazy_unary(x, ray_prds_op);
+    if (ray_is_vec(x)) return ts_start_lazy_unary(x, OP_PRDS, ray_prds_op);
     if (ray_is_empty_list(x)) { ray_retain(x); return x; }   /* (list) in, (list) out (#1790) */
     return ray_error("type", "prds expects a vector input, got %s", ray_type_name(x ? x->type : 0));
 }
 
 ray_t* ray_differ_fn(ray_t* x) {
     if (ray_is_lazy(x)) return ray_lazy_append(x, OP_DIFFER);
-    if (ray_is_vec(x)) return ts_start_lazy_unary(x, ray_differ_op);
+    if (ray_is_vec(x)) return ts_start_lazy_unary(x, OP_DIFFER, ray_differ_op);
     ray_t* el_ = ray_empty_list_as(x, RAY_I64);   /* (list): as the empty I64 vector (#1790) */
     if (el_) { ray_t* r_ = ray_differ_fn(el_); ray_release(el_); return r_; }
     return ray_error("type", "differ expects a vector input, got %s", ray_type_name(x ? x->type : 0));
