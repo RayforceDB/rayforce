@@ -1,0 +1,30 @@
+;; @requires: posix
+;; upper, strlen and substr over a parted table whose parts are all empty,
+;; and over one with an empty part after a where: that keeps no rows: an
+;; I64 column gives the builtin's type error, STR and SYM columns answer
+;; as before (#2050).
+
+(.sys.exec "rm -rf rf_test_su2050 rf_test_su2050e")
+(set T1 (table [n s y k] (list [1 2] ["a" "b"] ['a 'b] [1 2])))
+(.db.splayed.set "rf_test_su2050e/2024.01.01/t/" (take T1 0))
+(.db.splayed.set "rf_test_su2050e/2024.01.02/t/" (take T1 0))
+(set E (.db.parted.get "rf_test_su2050e/" 't))
+(.db.splayed.set "rf_test_su2050/2024.01.01/t/" T1)
+(.db.splayed.set "rf_test_su2050/2024.01.02/t/" (take T1 0))
+(.db.splayed.set "rf_test_su2050/2024.01.03/t/" T1)
+(set P (.db.parted.get "rf_test_su2050/" 't))
+
+(select {r: (upper n) from: E}) !- type
+(select {r: (strlen n) from: E}) !- type
+(select {r: (substr n 1 1) from: E}) !- type
+(select {r: (upper n) from: P where: (> k 9)}) !- type
+(select {r: (strlen n) from: P where: (> k 9)}) !- type
+
+(at (select {r: (upper s) from: E}) 'r) -- (as 'STR [])
+(at (select {r: (strlen y) from: E}) 'r) -- (as 'I64 [])
+(at (select {r: (upper s) from: P}) 'r) -- ["A" "B" "A" "B"]
+(at (select {r: (strlen y) from: P}) 'r) -- [1 1 1 1]
+(at (select {r: (substr s 1 1) from: P}) 'r) -- ["a" "b" "a" "b"]
+(at (select {r: (upper s) from: P where: (> k 9)}) 'r) -- (as 'STR [])
+
+(.sys.exec "rm -rf rf_test_su2050 rf_test_su2050e")
