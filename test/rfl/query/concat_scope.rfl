@@ -20,13 +20,23 @@
 ;; Lexical bindings win over a same-named source column.
 ((fn [s] (at (select {v: (concat s 'c) from: T}) 'v)) ['a 'b]) -- ['a 'b 'c]
 ;; Force per-group fallback: both argument orders must join column text.
-(at (select {n: (+ (count (concat s "!")) (count (distinct x))) by: k from: T asc: k}) 'n) -- [4 4 2]
-(at (select {n: (+ (count (concat "!" s)) (count (distinct x))) by: k from: T asc: k}) 'n) -- [4 4 2]
-(at (select {n: (+ (sum (strlen (concat "!" s))) (count (distinct x))) by: k from: T asc: k}) 'n) -- [6 6 3]
-(at (select {n: (+ (sum (strlen (concat "!" (upper s)))) (count (distinct x))) by: k from: T asc: k}) 'n) -- [6 6 3]
-(at (select {n: (+ (sum (strlen (concat (upper s) "!"))) (count (distinct x))) by: k from: T asc: k}) 'n) -- [6 6 3]
-;; Two text columns also keep their row-wise meaning in fallback.
+;; A symbol column beside a string is the direct call's type error (#2051);
+;; a string column joins.
+(at (select {n: (+ (count (concat s "!")) (count (distinct x))) by: k from: T asc: k}) 'n) !- type
+(at (select {n: (+ (count (concat (as 'STR s) "!")) (count (distinct x))) by: k from: T asc: k}) 'n) -- [4 4 2]
+(at (select {n: (+ (count (concat "!" s)) (count (distinct x))) by: k from: T asc: k}) 'n) !- type
+(at (select {n: (+ (count (concat "!" (as 'STR s))) (count (distinct x))) by: k from: T asc: k}) 'n) -- [4 4 2]
+(at (select {n: (+ (sum (strlen (concat "!" s))) (count (distinct x))) by: k from: T asc: k}) 'n) !- type
+(at (select {n: (+ (sum (strlen (concat "!" (as 'STR s)))) (count (distinct x))) by: k from: T asc: k}) 'n) -- [6 6 3]
+(at (select {n: (+ (sum (strlen (concat "!" (upper s)))) (count (distinct x))) by: k from: T asc: k}) 'n) !- type
+(at (select {n: (+ (sum (strlen (concat "!" (upper (as 'STR s))))) (count (distinct x))) by: k from: T asc: k}) 'n) -- [6 6 3]
+(at (select {n: (+ (sum (strlen (concat (upper s) "!"))) (count (distinct x))) by: k from: T asc: k}) 'n) !- type
+(at (select {n: (+ (sum (strlen (concat (upper (as 'STR s)) "!"))) (count (distinct x))) by: k from: T asc: k}) 'n) -- [6 6 3]
+;; Two symbol columns append, as the direct call does (#2051): each group's
+;; one-letter symbols twice over.  Two string columns join row by row.
 (at (select {n: (+ (sum (strlen (concat s s))) (count (distinct x))) by: k from: T asc: k}) 'n) -- [6 6 3]
+(at (select {n: (+ (count (concat s s)) (count (distinct x))) by: k from: T asc: k}) 'n) -- [6 6 3]
+(at (select {n: (+ (count (concat (as 'STR s) (as 'STR s))) (count (distinct x))) by: k from: T asc: k}) 'n) -- [4 4 2]
 ;; STR collection semantics match ordinary concat too.
 (set V ["a" "b"])
 (set strings (fn [] (concat V "c")))
@@ -36,6 +46,11 @@
 ;; Inlining preserves column text operations through helper parameters.
 (at (select {from: T where: (> (count (append-c s)) 4)}) 's) -- ['a 'b 'c 'd 'e]
 (at (select {from: T where: (> (count ((fn [v] (concat v 'c)) s)) 4)}) 's) -- ['a 'b 'c 'd 'e]
-(at (select {n: (+ (count (append-c s)) (count (distinct x))) by: k from: T asc: k}) 'n) -- [4 4 2]
-;; Variadic text concat may carry the column in its third argument.
-(at (select {v: (concat (concat "!" "?" s) "!") from: T}) 'v) -- (as 'SYM ["!?a!" "!?b!" "!?c!" "!?d!" "!?e!"])
+;; Its concat of symbols appends 'c to each group's column (#2051).
+(at (select {n: (+ (count (append-c s)) (count (distinct x))) by: k from: T asc: k}) 'n) -- [5 5 3]
+;; Variadic text concat may carry the column in its third argument.  Three
+;; operands join row by row; the outer two-operand concat then has a symbol
+;; operand, the direct call's type error beside a string (#2051).
+(at (select {v: (concat "!" "?" s) from: T}) 'v) -- (as 'SYM ["!?a" "!?b" "!?c" "!?d" "!?e"])
+(at (select {v: (concat (concat "!" "?" s) "!") from: T}) 'v) !- type
+(at (select {v: (concat (concat "!" "?" (as 'STR s)) "!") from: T}) 'v) -- ["!?a!" "!?b!" "!?c!" "!?d!" "!?e!"]
