@@ -1,0 +1,134 @@
+;; An `if` whose condition is one value for the whole column takes one arm
+;; for every row, as outside a query, so its arms need no common type: a
+;; symbol beside a number, a date beside a number.  The planner has no
+;; column type for it and leaves it to the evaluator, which answers as the
+;; same `if` with arms of one type: the arm taken, a single value spread
+;; over the rows beside a column arm (#2104).
+(set t (table [v s d g] (list [1 2 3 4] ['a 'b 'c 'd] [2024.01.01 2024.01.02 2024.01.03 2024.01.04] [1 2 1 2])))
+
+;; the issue's forms, and the direct call
+(count (select {from: t where: (in s (if (> (count s) 2) s 0))})) -- 4
+(at (select {r: (in s (if (> (count s) 2) s 0)) from: t}) 'r) -- [true true true true]
+(count (where (in (at t 's) (if (> (count (at t 's)) 2) (at t 's) 0)))) -- 4
+
+;; select and update, either arm taken, text and temporal arms
+(at (select {r: (if (> (count v) 2) s 0) from: t}) 'r) -- [a b c d]
+(at (update {r: (if (> (count v) 2) s 0) from: t}) 'r) -- [a b c d]
+(at (select {r: (if (> (count v) 9) s 0) from: t}) 'r) -- [0 0 0 0]
+(at (update {r: (if (> (count v) 9) s 0) from: t}) 'r) -- [0 0 0 0]
+(at (select {r: (if (== (first s) 'a) d 1.5) from: t}) 'r) -- [2024.01.01 2024.01.02 2024.01.03 2024.01.04]
+(at (update {r: (if (== (first s) 'a) 1.5 d) from: t}) 'r) -- [1.5 1.5 1.5 1.5]
+(at (select {r: (if (> (count v) 2) 'x 0) from: t}) 'r) -- [x]
+(at (select {r: (if (> (count v) 2) s 0) q: v from: t}) 'r) -- [a b c d]
+;; under where: the condition reads the kept rows: (first s) is 'b there
+(at (select {r: (if (== (first s) 'a) s 0) from: t where: (> v 1)}) 'r) -- [0 0 0]
+(at (update {r: (if (== (first s) 'a) s 0) from: t where: (> v 1)}) 'r) -- [0N 0 0 0]
+(at (select {r: (if (> (count v) 1) s 0) from: t by: g}) 'r) -- (list ['a 'c] ['b 'd])
+(at (select {r: (if (> (count v) 2) s 0) from: t by: g}) 'r) -- [0 0]
+
+;; an aggregate of it reads one value per row, in select and update, as
+;; beside an arm of the taken arm's type
+(at (select {r: (count (if (> (count v) 9) s 0)) from: t}) 'r) -- [4]
+(at (update {r: (count (if (> (count v) 9) s 0)) from: t}) 'r) -- [4 4 4 4]
+(at (update {r: (count (if (> (count v) 9) v 0)) from: t}) 'r) -- [4 4 4 4]
+(at (select {r: (sum (if (> (count v) 9) s 1)) from: t}) 'r) -- [4]
+(at (update {r: (sum (if (> (count v) 9) s 1)) from: t}) 'r) -- [4 4 4 4]
+;; and with the column arm taken, the whole column, under where: the kept rows
+(at (select {r: (first (if (> (count v) 2) s 0)) from: t}) 'r) -- [a]
+(at (update {r: (first (if (> (count v) 2) s 0)) from: t}) 'r) -- [a a a a]
+(at (select {r: (count (if (> (count v) 2) s 0)) from: t}) 'r) -- [4]
+(at (update {r: (count (if (> (count v) 2) s 0)) from: t}) 'r) -- [4 4 4 4]
+(at (select {r: (first (if (> (count v) 2) s 0)) from: t where: (> v 1)}) 'r) -- [b]
+
+;; a condition per row still raises, as the direct call does, and so does
+;; an if per row in the arm such an if takes, or around it
+(select {r: (if (> v 2) s 0) from: t}) !- type
+(update {r: (if (> v 2) s 0) from: t}) !- type
+(if (> (at t 'v) 2) (at t 's) 0) !- type
+(select {r: (if (> (count v) 2) (if (> v 2) s 0) v) from: t}) !- type
+(update {r: (if (> (count v) 2) (if (> v 2) s 0) v) from: t}) !- type
+(select {r: (if (> (count v) 2) (if (> v 2) s 0) v) from: t where: (> v 1)}) !- type
+(select {r: (if (> v 2) (if (> (count v) 2) s 0) v) from: t}) !- type
+(update {r: (if (> v 2) (if (> (count v) 2) s 0) v) from: t}) !- type
+;; around it with the arm taken of the other's type, as the direct call
+(at (select {r: (if (> v 2) (if (> (count v) 9) s 0) v) from: t}) 'r) -- [1 2 0 0]
+(at (update {r: (if (> v 2) (if (> (count v) 9) s 0) v) from: t}) 'r) -- [1 2 0 0]
+;; in the arm not taken it is not run, as in the direct call
+(at (select {r: (if (> (count v) 9) (if (> v 2) s 0) v) from: t}) 'r) -- [1 2 3 4]
+(at (update {r: (if (> (count v) 9) (if (> v 2) s 0) v) from: t}) 'r) -- [1 2 3 4]
+(at (select {r: (if (> (count v) 9) (if (> v 2) s 0) v) from: t where: (> v 1)}) 'r) -- [2 3 4]
+(if (> (count (at t 'v)) 9) (if (> (at t 'v) 2) (at t 's) 0) (at t 'v)) -- [1 2 3 4]
+
+;; under where: an arm written as a vector, a literal or a name holding one,
+;; keeps the refusal: the planner reads such an arm against the rows before
+;; the where:, which the evaluator, given the kept rows, cannot
+(set W3 [7 8 9])
+(select {r: (if (> (count v) 9) s [1 2 3]) from: t where: (> v 1)}) !- type
+(select {r: (if (> (count v) 9) s W3) from: t where: (> v 1)}) !- type
+(select {r: (if (> (count v) 2) s [1 2]) from: t where: (> v 1)}) !- type
+(at (select {r: (if (> (count v) 9) v [1 2 3 4]) from: t where: (> v 1)}) 'r) -- [2 3 4]
+(at (select {r: (if (> (count v) 9) s [1 2]) from: t}) 'r) -- [1 2]
+;; a chain of several pairs reads as the ifs it nests, as the direct call
+(at (select {r: (if (> (count v) 9) 0 (> (count v) 2) s 0) from: t}) 'r) -- [a b c d]
+(at (update {r: (if (> (count v) 9) 0 (> (count v) 2) s 0) from: t}) 'r) -- [a b c d]
+(at (select {r: (if (> (count v) 2) 0 (> v 2) s 0) from: t}) 'r) -- [0 0 0 0]
+(at (update {r: (if (> (count v) 2) 0 (> v 2) s 0) from: t}) 'r) -- [0 0 0 0]
+(at (select {r: (if (> (count v) 9) s (> (count v) 2) v 'z) from: t}) 'r) -- [1 2 3 4]
+(if (> (count (at t 'v)) 9) (at t 's) (> (count (at t 'v)) 2) (at t 'v) 'z) -- [1 2 3 4]
+(select {r: (if (> (count v) 9) 0 (> v 2) s 0) from: t}) !- type
+(update {r: (if (> (count v) 9) 0 (> v 2) s 0) from: t}) !- type
+(select {r: (if (> v 2) 0 (> (count v) 2) s 0) from: t}) !- type
+(update {r: (if (> v 2) 0 (> (count v) 2) s 0) from: t}) !- type
+(at (select {r: (if (> v 2) 0 (> (count v) 9) s 0) from: t}) 'r) -- [0 0 0 0]
+
+;; an if of constant arms in another's arm keeps the planner's answer: the
+;; arm taken spread over the rows
+(at (select {r: (if (> (count v) 2) 'x (if (> (count v) 9) 0 'x)) from: t}) 'r) -- [x x x x]
+(at (select {r: (if (> (count v) 2) 'x (> (count v) 9) 0 'x) from: t}) 'r) -- [x x x x]
+
+;; a literal condition with constant arms: the arm taken on every row, as
+;; (if true 0 7) is, beside an output and under where: too
+(at (select {r: (if true 0 2024.05.05) from: t}) 'r) -- [0 0 0 0]
+(at (select {r: (if false 0 2024.05.05) from: t}) 'r) -- [2024.05.05 2024.05.05 2024.05.05 2024.05.05]
+(at (select {r: (if true 1.5 'x) from: t}) 'r) -- [1.5 1.5 1.5 1.5]
+(at (select {r: (if true 0 2024.05.05) q: v from: t}) 'r) -- [0 0 0 0]
+(at (select {r: (if true 0 2024.05.05) from: t where: (> v 1)}) 'r) -- [0 0 0]
+(at (update {r: (if true 0 2024.05.05) from: t}) 'r) -- [0 0 0 0]
+;; and a computed one, one value: as (if (> (count v) 2) 0 7)
+(at (select {r: (if (> (count v) 2) 0 2024.05.05) from: t}) 'r) -- [0]
+
+;; a count beside a row output reads the taken value on every row, however
+;; the one-value condition is written: (first s) as (count v)
+(at (select {r: (count (if (== (first s) 'a) 0 s)) q: v from: t}) 'r) -- [4 4 4 4]
+(at (select {r: (count (if (== (first s) 'a) 1.5 d)) q: v from: t}) 'r) -- [4 4 4 4]
+(at (select {r: (count (if (== (last s) 'z) s 0)) q: v from: t}) 'r) -- [4 4 4 4]
+(at (select {r: (count (if (> (count v) 2) 0 s)) q: v from: t}) 'r) -- [4 4 4 4]
+;; an aggregate arm stays one value: one row, as beside an arm of its type
+(at (select {r: (if (> (count v) 2) 0 (first s)) from: t}) 'r) -- [0]
+
+;; a quoted name reads its column in a query: 'x is the column x here
+(set tx (table [v x g] (list [1 2 3 4] (list "a" "b" "c" "d") [1 2 1 2])))
+(at (select {r: (count (if true 0 'x)) from: tx by: g}) 'r) -- [2 2]
+(at (select {r: (count (if true 0 x)) from: tx by: g}) 'r) -- [2 2]
+
+;; under by: a condition that reads a column is read over each group and
+;; may differ by group, so the arms still need a common type, as on dev;
+;; one that reads no column takes its arm
+(set tg (table [v w s d g] (list [1 2 3 4] [5 6 7 8] ['a 'b 'c 'd] [2024.01.01 2024.01.02 2024.01.03 2024.01.04] [1 2 1 2])))
+(select {r: (first (if (== (first s) 'a) v d)) from: tg by: g}) !- type
+(update {r: (first (if (== (first s) 'a) v d)) from: tg by: g}) !- type
+(update {r: (if (== (first s) 'a) v d) from: tg by: g}) !- type
+;; the refusal's text, dev's: not the update's group type error
+(set Mg (fn [q] (try (eval q) (fn [e] (at e 'msg)))))
+(Mg (quote (update {r: (first (if (== (first s) 'a) v d)) from: tg by: g}))) -- "if: branches mix I64 and DATE"
+(Mg (quote (update {r: (if (== (first s) 'a) v d) from: tg by: g}))) -- "if: branches mix I64 and DATE"
+(Mg (quote (update {r: (first (if (== (first s) 'a) s v)) from: tg by: g}))) -- "if: branches mix SYM and I64"
+(at (select {r: (if (== (first s) 'a) v d) from: tg by: g}) 'r) -- (list [1 3] [2024.01.02 2024.01.04])
+(at (select {r: (first (if true v d)) from: tg by: g}) 'r) -- [1 2]
+(at (update {r: (first (if true v d)) from: tg by: g}) 'r) -- [1 2 1 2]
+;; the ifs left to the evaluator are counted for each select and update
+;; alone: a where: select after one that left an if reads its own as dev
+(set tx (table [v s d x] (list [1 2 3 4] ['a 'b 'c 'd] [2024.01.01 2024.01.02 2024.01.03 2024.01.04] (list "a" "b" "c" "d"))))
+(at (select {r: (type (if (== (first s) 'a) 'x 0)) from: tx where: (> v 1)}) 'r) -- ['i64]
+(do (select {r: (if true 0 d) from: tx}) (at (select {r: (type (if (== (first s) 'a) 'x 0)) from: tx where: (> v 1)}) 'r)) -- ['i64]
+(do (update {r: (if true 0 d) from: tx}) (at (select {r: (type (if (== (first s) 'a) 'x 0)) from: tx where: (> v 1)}) 'r)) -- ['i64]

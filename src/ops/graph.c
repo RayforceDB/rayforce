@@ -800,9 +800,12 @@ ray_op_t* ray_if(ray_graph_t* g, ray_op_t* cond, ray_op_t* then_val, ray_op_t* e
              tt != RAY_GUID && if_const_null_atom(g, then_id))
         out_type = et;
     if (out_type == IF_TYPE_MIX) {
+        g->if_mix = true;
         g->if_refused = true;
-        graph_compile_failure(g, ray_error("type", "if: branches mix %s and %s",
-                                           ray_type_name(tt), ray_type_name(et)));
+        ray_t* err = ray_error("type", "if: branches mix %s and %s",
+                               ray_type_name(tt), ray_type_name(et));
+        g->if_mix_err = g->compile_err ? NULL : err;
+        graph_compile_failure(g, err);
         return NULL;
     }
     if (out_type < 0) return NULL;

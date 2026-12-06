@@ -5,7 +5,8 @@
 ;; temporal arm's raw count (days, ms, ns) beside the numbers, and a computed
 ;; arm boxed the cells into a LIST.  A temporal arm beside a null literal keeps
 ;; its type; `as` gives the raw count when it is wanted.  Outside a query `if`
-;; is control flow and is unchanged.
+;; is control flow and is unchanged, and so is a condition that is one value
+;; for the whole column: it takes one arm for every row (#2104).
 
 (set T (table [g k d t p s b u h i e f x] (list [0 1 1] [a a b] (+ 2024.01.01 (til 3)) (as 'TIME [3600000 7200000 10800000]) (+ 2024.01.01D01:00:00.000000000 (* 3600000000000 (til 3))) (as 'TIMESPAN [3600000000000 7200000000000 10800000000000]) [true false true] (as 'U8 [1 2 3]) (as 'I16 [1 2 3]) (as 'I32 [10 20 30]) [10 20 30] (as 'F32 [1.5 2.5 3.5]) [1.5 2.5 3.5])))
 (set R (fn [x] (at x 'r)))
@@ -240,7 +241,7 @@
 ;; ── computed arms, atom condition, nesting, a call around the if ──
 (select {from: T r: (if (> g 0) (+ d 1) i)}) !- type
 (select {from: T r: (if (> g 0) e (+ p 1))}) !- type
-(select {from: T r: (if true d e)}) !- type
+(R (select {from: T r: (if true d e)})) -- [2024.01.01 2024.01.02 2024.01.03]
 (select {from: T r: (if (> g 0) (if (> e 15) d d) e)}) !- type
 (select {from: T r: (if (> g 0) d e)}) !- type
 (select {from: T r: (+ 1 (if (> g 0) s e))}) !- type
@@ -307,7 +308,9 @@
 (.db.splayed.set "/tmp/rfl_if_temporal_numeric/2024.01.02/t/" (table [g d e] (list [1 0] (+ 2024.01.05 (til 2)) [30 40])) "/tmp/rfl_if_temporal_numeric/.sym")
 (set P (.db.parted.get "/tmp/rfl_if_temporal_numeric" 't))
 (select {from: P r: (if (> g 0) d e)}) !- type
-(select {from: P r: (if true d e)}) !- type
+(R (select {from: P r: (if true d e)})) -- [2024.01.01 2024.01.02 2024.01.05 2024.01.06]
+(R (select {from: P r: (if true d e) where: (> e 15)})) -- [2024.01.02 2024.01.05 2024.01.06]
+(R (select {from: P r: (if true d e) by: g})) -- (list [2024.01.01 2024.01.06] [2024.01.02 2024.01.05])
 (select {from: P r: (if (> g 0) d (at [7] 0))}) !- type
 (select {from: P by: g r: (if (> (max e) 35) (max d) 5)}) !- type
 (R (select {from: P r: (if (> g 0) d 0N)})) -- [0Nd 2024.01.02 2024.01.05 0Nd]

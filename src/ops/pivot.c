@@ -2293,6 +2293,15 @@ static bool if_branch_text_ok(ray_graph_t* g, ray_op_t* b) {
     return false;
 }
 
+/* Is `op`, an OP_IF, a text result with an arm that is not text, which
+ * exec_if refuses (branches mix)? */
+bool ray_if_text_mix(ray_graph_t* g, ray_op_t* op) {
+    if (!if_type_is_text(op->out_type)) return false;
+    ray_op_ext_t* ext = find_ext(g, op->id);
+    return !if_branch_text_ok(g, op_child(g, op, 1)) ||
+           !if_branch_text_ok(g, ext ? op_node(g, ext->third_in) : NULL);
+}
+
 ray_t* exec_if(ray_graph_t* g, ray_op_t* op) {
     /* A text result with a non-text branch has no column type: the fills
      * read the numbers as string descriptors or symbol ids and returned

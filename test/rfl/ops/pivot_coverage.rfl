@@ -502,7 +502,8 @@ RTTime -- [09:30:00.000 10:00:00.000 11:00:00.000]
 (set T2I64Sym (table [x s] (list (til 6) (as 'SYM ["a" "b" "c" "d" "e" "f"]))))
 (select {k: (if (< x 3) s x) from: T2I64Sym}) !- type
 (select {k: (if (< x 3) s 5) from: T2I64Sym}) !- type
-(select {k: (if (< (count x) 3) s x) from: T2I64Sym}) !- type
+;; a condition of one value takes one arm for every row (#2104)
+(at (select {k: (if (< (count x) 3) s x) from: T2I64Sym}) 'k) -- [0 1 2 3 4 5]
 ;; A null literal is not a number here: it stands for the text null and
 ;; must keep working beside a text branch, in every place an `if` compiles.
 (as 'STR (at (select {k: (if (< x 2) s 0N) from: T2I64Sym}) 'k)) -- ["a" "b" "" "" "" ""]
