@@ -293,6 +293,56 @@ one nested more than 64 forms deep in the body keep the per-row call
 (at (update {v: (H h) from: t}) 'v)         ; [2 2 2 2 2 2]
 ```
 
+A call of a helper whose body has statements before its value, named or a
+lambda written in place, is written in place in a `select` or an `update`
+before the query runs, as `(do <the statements> <the value>)` with the
+call's arguments in place, and the query answers as that body written in
+place. A helper whose one statement calls such a helper is written in place
+with it, and a one-statement helper the value calls is written in place
+inside it, as the planner writes one: with `hb` bound to `(fn [x] (concat x
+9))`, `((fn [x] 1 (hb x)) v)` is `(concat v 9)`. Over three rows, `(h v)` with `h` bound to `(fn [x] 1 (concat x
+9))` is `(concat v 9)`: `[1 2 3 9]`, and beside a row output the `length`
+error; `((fn [x] 1 (at x 0)) v)` is `[1]`, as `(at v 0)`. A statement with
+an effect runs once for the query, as in a `do` written in the query: in a
+`select`, beside the rows, under `where:` and `by:`, and in an `update`. A
+global the value reads is read after the statements, as written in place
+([#2074](https://github.com/RayforceDB/rayforce/issues/2074)).
+
+```lisp
+(set t (table [v] (list [1 2 3])))
+(set h (fn [x] 1 (concat x 9)))
+(at (select {r: (h v) from: t}) 'r)                  ; [1 2 3 9], as (concat v 9)
+(at (select {r: (h v) from: t where: (> v 1)}) 'r)   ; [2 3 9]
+(select {a: v r: (h v) from: t})                     ; length error
+(set n 0)
+(set e (fn [x] (set n (+ n 1)) (+ x 1)))
+(at (select {r: (e v) from: t}) 'r)                  ; [2 3 4]; n is 1
+```
+
+Only a helper bound to a global name is written so; one a parameter or a
+`let` holds is called as before. The call is left as written, and a
+`select` calls the helper once per row while an `update` calls it once,
+when a statement binds a name the value could read (a `let`, a lambda) or
+names a parameter (`(alter 'x set 0 7)`), when the value holds a lambda,
+when a statement with an effect names a column of the table, when the body
+reads a column, or the value after such a statement a global, that an
+earlier output of the `select` names (written in place, the name would read
+that output; the names the call's arguments bring do not count, whatever
+the earlier outputs are called), when a name the call would copy into the
+query (a global the statements or the value read or set, a helper or
+builtin the body calls, a column the body reads) is a parameter or a `let`
+of the calling function or `do` that the query can see, which written in
+place would read or set that local instead (a compiled function's query
+sees the locals its text names), when the expression has an effect outside the helper's statements,
+for a closure, in `where:` and in the `by:` key (where it runs once per
+row). Every call of a query is left as written when another clause or
+output has an effect, which could rebind the helper before the call runs
+(`(select {a: (set f g) r: (f v) from: t})` calls the new `f`), and when a
+call with an effect in its statements is not the only call written, as
+when its value calls another helper: `(fn [x] (set n (+ n 1)) (hb x))`
+gives a list in each row and runs the `set` once per row
+([#2092](https://github.com/RayforceDB/rayforce/issues/2092)).
+
 A call whose head is computed rather than written as a name, such as a
 dictionary lookup `((at D 'f) i c)`, a helper's result `((rf) i)` or `first`
 of a list `((first (list reverse)) i)`, means the call of the function the head
@@ -568,7 +618,10 @@ once over the whole columns. A helper runs once per group instead when
 
 - an argument holds an aggregate (`(f i (avg i))`): that aggregate is the
   group's, as it is written inline;
-- it has an effect (it prints, sets a global), so it runs as often as before;
+- it has an effect (it prints, sets a global) and is left as written (a
+  helper whose statements are written in place as a `do` runs them once,
+  [#2074](https://github.com/RayforceDB/rayforce/issues/2074)), so it runs
+  as often as before;
 - its code uses an aggregate anywhere, in any statement
   (`(fn [x] (let y x) (- y (avg y)))`, `(fn [x] (let n (count x)) (% x n))`),
   or a helper it calls does, or one is passed to it (`(f avg i)`): the
@@ -959,8 +1012,13 @@ table of `n` rows:
 A computed argument that reads no column — `(til 5)`, `(at [1 2 3] 0)`, an
 expression of constants, a call of a single-expression helper included — is
 evaluated once for the whole query, not once per row or per group, so a side
-effect in it runs once. A helper with several statements is not inlined.
-Given no argument that reads the rows, it runs once per group; given one, it
+effect in it runs once. A helper with several statements is not inlined;
+one whose statements before its value bind nothing it reads and name no
+parameter is written in place as a `do` of its statements and answers as
+its body written in place, so under `by:` `((fn [x] 1 (count x)) [1 2
+3])` raises `length` as `(count [1 2 3])` does
+([#2074](https://github.com/RayforceDB/rayforce/issues/2074)). Any other,
+given no argument that reads the rows, runs once per group; given one, it
 is called once over the whole table unless one of the exceptions in
 [Running functions under `where:`](#running-functions-under-where) sends it
 per group. A collection it

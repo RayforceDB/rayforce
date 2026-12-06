@@ -538,11 +538,18 @@
 (set h3 (fn [x] (let n (count x)) (take x 2)))
 (Z (select {from: T by: k z: (h3 (sums i))})) -- (list [1 7] [3 15])
 (Z (select {from: P by: k where: (> i 2) z: (h3 (sums i))})) -- (list [7 31] [15 63])
-;; So does a helper with an effect, which runs per group, once each.
+;; So does a helper with an effect left as written (a `let` among its
+;; statements, #2074), which runs per group, once each.
 (set NC 0)
-(set hfx (fn [x] (set NC (+ NC 1)) x))
+(set hfx (fn [x] (let y x) (set NC (+ NC 1)) y))
 (Z (select {from: T by: k z: (sum (hfx (sums i)))})) -- [39 81]
 NC -- 2
+;; without the `let` it is written in place as a `do`: once (#2074)
+(set hfx1 (fn [x] (set NC (+ NC 1)) x))
+(set NC 0)
+(Z (select {from: T by: k z: (sum (hfx1 (sums i)))})) -- [39 81]
+NC -- 1
+(set NC 0)
 (Z (select {from: T by: k where: (> i 2) z: (last (hfx (prior - i)))})) -- [8 16]
 ;; A lambda written in place is a helper like any other.
 (Z (select {from: T by: k z: (sum ((fn [x] (let y x) (sums y)) i))})) -- [39 81]

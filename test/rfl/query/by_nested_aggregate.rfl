@@ -286,7 +286,8 @@
 ;; with an effect runs as often as on dev (not at all, for a refused
 ;; output), and a source that raises keeps dev's refusal
 (set C1469 0)
-(set Tk1469 (fn [x] (set C1469 (+ C1469 1)) x))
+;; (a `let` among the statements keeps the helper called, #2074)
+(set Tk1469 (fn [x] (let y x) (set C1469 (+ C1469 1)) y))
 (set Bm1469 (fn [x] (raise "boom")))
 (try (select {from: T1469 by: g r: (+ v (first (first (at (select {from: U1469 by: k x: (sum (Tk1469 v))}) 'x))))}) Re) -- "select by: output `r` aggregates an aggregate of the group"
 C1469 -- 0
@@ -298,3 +299,9 @@ C1469 -- 0
 ;; per-group evaluation runs any output: 2 groups of 3 inner groups
 (at (select {from: T1469 by: g r: (+ v (first (first (at (select {from: U1469 by: k x: (reverse (Tk1469 v))}) 'x))))}) 'r) -- (list [730 710 720] [705 707])
 C1469 -- 6
+;; without the `let` the helper is written in place as a `do`: once per
+;; nested select (#2074)
+(set Tk1469b (fn [x] (set C1469 (+ C1469 1)) x))
+(set C1469 0)
+(at (select {from: T1469 by: g r: (+ v (first (first (at (select {from: U1469 by: k x: (reverse (Tk1469b v))}) 'x))))}) 'r) -- (list [730 710 720] [705 707])
+C1469 -- 2

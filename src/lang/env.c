@@ -490,6 +490,23 @@ bool ray_env_has_lexical_local(int64_t sym_id) {
     return env_lexical_local_impl(sym_id, false, false) != NULL;   /* a test, no read */
 }
 
+/* Is any name bound where ray_env_has_lexical_local looks?  The same frames,
+ * so false means it is false for every name. */
+bool ray_env_any_lexical_local(void) {
+    if (!__VM) return false;
+    bool in_callee = false;
+    for (int32_t d = __VM->scope_depth - 1; d >= __VM->scope_base; d--) {
+        ray_scope_frame_t* f = &__VM->scope_stack[d];
+        if (f->kind == RAY_SCOPE_QUERY) continue;
+        if (f->lexical) in_callee = true;
+        if (f->eval_window && in_callee) continue;
+        if (env_frame_lexical_count(f) > 0) return true;
+        if (f->eval_window) in_callee = true;
+        if (f->kind == RAY_SCOPE_CALL) break;
+    }
+    return false;
+}
+
 ray_err_t ray_env_set_query_local(int64_t sym_id, ray_t* val) {
     if (ray_env_has_lexical_local(sym_id)) return RAY_OK;
     return ray_env_let_local_rows(sym_id, val, 1);
@@ -1270,6 +1287,23 @@ static ray_err_t env_grow(void) {
     return RAY_OK;
 }
 
+/* The globals bound to a lambda whose body has statements before its
+ * value, or whose one statement is a call, counted the same way (#2074):
+ * g_env_leads_mask by the low six bits of their ids, g_env_leads_mask2 by
+ * the next six. */
+static uint32_t g_env_leads_cnt[64], g_env_leads_cnt2[64];
+uint64_t g_env_leads_mask, g_env_leads_mask2;
+/* Moved each time a global is bound to a lambda or stops being bound to one */
+uint64_t g_env_lambda_gen;
+
+static inline bool env_is_leads_fn(ray_t* v) {
+    if (!v || v->type != RAY_LAMBDA) return false;
+    ray_t* b = LAMBDA_BODY(v);
+    /* or a value that is a call: it may call such a lambda */
+    return b && b->type == RAY_LIST &&
+           (b->len > 1 || (b->len == 1 && ((ray_t**)ray_data(b))[0] && ((ray_t**)ray_data(b))[0]->type == RAY_LIST));
+}
+
 /* The globals bound directly to the in or not-in builtin, counted by the
  * low six bits of their ids: g_env_member_mask has a bit set while its
  * count is above zero.  Kept by env_member_move where a global changes,
@@ -1318,10 +1352,23 @@ static void env_member_count(int64_t sym_id, ray_t* old, ray_t* val, bool nv, bo
 static inline __attribute__((always_inline)) void env_member_move(int64_t sym_id, ray_t* old, ray_t* val) {
     bool nv = env_is_member_fn(val), no = env_is_member_fn(old);
     if (__builtin_expect(nv || no, 0)) env_member_count(sym_id, old, val, nv, no);
+    if (__builtin_expect((val && val->type == RAY_LAMBDA) || (old && old->type == RAY_LAMBDA), 0)) {
+        __atomic_add_fetch(&g_env_lambda_gen, 1, __ATOMIC_RELEASE);
+        int d = (int)env_is_leads_fn(val) - (int)env_is_leads_fn(old);
+        if (d) {
+            env_mask_count(g_env_leads_cnt, &g_env_leads_mask, (uint32_t)((uint64_t)sym_id & 63), d);
+            env_mask_count(g_env_leads_cnt2, &g_env_leads_mask2, (uint32_t)(((uint64_t)sym_id >> 6) & 63), d);
+        }
+    }
 }
 
 static void env_member_reset(void) {
     memset(g_env_member_cnt, 0, sizeof g_env_member_cnt);
+    memset(g_env_leads_cnt, 0, sizeof g_env_leads_cnt);
+    memset(g_env_leads_cnt2, 0, sizeof g_env_leads_cnt2);
+    __atomic_store_n(&g_env_leads_mask, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_env_leads_mask2, 0, __ATOMIC_RELEASE);
+    __atomic_add_fetch(&g_env_lambda_gen, 1, __ATOMIC_RELEASE);
     memset(g_env_alias_cnt, 0, sizeof g_env_alias_cnt);
     __atomic_store_n(&g_env_member_mask, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&g_env_member_alias_mask, 0, __ATOMIC_RELEASE);

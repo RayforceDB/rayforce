@@ -311,9 +311,15 @@ ticks -- 1
 (at (select {c: (first (enlist [7 8])) from: M5}) 'c) -- (list [7 8])
 (at (select {c: (first (enlist [7 8])) by: k from: M5}) 'c) -- (list [7 8] [7 8])
 (at (select {c: (first (enlist ['v 'k])) from: M5}) 'c) -- (list ['v 'k])
-;; A helper of several statements is not inlined: it runs once per group.
+;; A helper with a `let` among its statements is not inlined nor written in
+;; place (#2074): it runs once per group.
 (set cntcf 0)
-(set hcf (fn [x] (set cntcf (+ cntcf 1)) (til x)))
+(set hcf (fn [x] (let y x) (set cntcf (+ cntcf 1)) (til y)))
 (at (select {c: (sum (hcf 3)) by: k from: M5}) 'c) -- [3 3]
 cntcf -- 2
+;; without the `let` it is written in place as a `do`: once (#2074)
+(set hcf1 (fn [x] (set cntcf (+ cntcf 1)) (til x)))
+(set cntcf 0)
+(at (select {c: (sum (hcf1 3)) by: k from: M5}) 'c) -- [3 3]
+cntcf -- 1
 (.sys.exec "rm -rf /tmp/rfl_scalar_asc_parted") -- 0

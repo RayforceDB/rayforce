@@ -4966,11 +4966,133 @@ static ray_t* query_inline_source_col(query_inline_scope_t* scope, ray_t* col) {
     return ray_sym(id);
 }
 
+/* A helper whose body has statements before its value is written in place
+ * as (do <those statements> <its value>) when the statements bind nothing
+ * the value could read (#2074).  g_inline_lead_fx says what may happen to
+ * a statement with an effect: 0 the helper is not written in place, 1 the
+ * statement is left out (query_inline_helpers' check that every effect of
+ * an expression is in such statements), 2 it is kept as written.  With
+ * such a statement the value may read no global: written in place, a
+ * named helper's global is read before the statement runs.
+ * g_inline_no_globals is set while that value is written. */
+static _Thread_local int g_inline_lead_fx;
+static _Thread_local bool g_inline_no_globals;
+/* Set when query_lead_walk wrote such a helper in place */
+static _Thread_local bool g_inline_wrote_leads;
+/* The calls written so, and those among them that keep a statement with an
+ * effect (query_write_lead_helpers) */
+static _Thread_local int g_inline_lead_calls, g_inline_lead_fx_calls;
+/* Set while the value of such a helper is written: a one-statement helper
+ * it calls is written in place too, as the inliner writes one */
+static _Thread_local bool g_inline_in_lead_body;
+/* The keys of the outputs before the one query_lead_walk writes, and how
+ * often the expansion names each where a name enters it: written in the
+ * query, read by a helper as a column or a global, or in a statement kept
+ * as written.  An argument is counted once, where the query wrote it,
+ * however often the parameter it binds is used. */
+static _Thread_local const int64_t* g_watch_ids;
+static _Thread_local int64_t* g_watch_hits;
+static _Thread_local int g_watch_n;
+
+/* Set by query_write_lead_helpers: whether any parameter or `let` of the
+ * calling scope is in the query's scope, so a query with none looks up no
+ * name (#2074). */
+static _Thread_local bool g_lead_locals;
+
+/* Is `sym` a parameter or `let` of the calling scope?  Written into the
+ * query, the name would read that binding where the helper reads the
+ * global, or a column (#2074). */
+static inline bool query_local_hides(int64_t sym) {
+    return g_lead_locals && ray_env_has_lexical_local(sym);
+}
+
+/* Does `e` name, unquoted, such a local? */
+static bool query_names_local(ray_t* e, int depth) {
+    if (!g_lead_locals || !e || depth > 64) return false;
+    if (e->type == -RAY_SYM) return !(e->attrs & ATTR_QUOTED) && query_local_hides(e->i64);
+    if (e->type != RAY_LIST || (e->attrs & ATTR_QUOTED)) return false;
+    for (int64_t i = 0; i < e->len; i++)
+        if (query_names_local(((ray_t**)ray_data(e))[i], depth + 1)) return true;
+    return false;
+}
+
+/* The call `out` kept as written: the names its body added are dropped */
+static ray_t* query_watch_keep(ray_t* out, const int64_t* snap, int nw) {
+    if (nw) memcpy(g_watch_hits, snap, (size_t)nw * sizeof(int64_t));
+    return out;
+}
+
+static void query_watch(ray_t* e, int64_t sign, int depth) {
+    if (!g_watch_n || !e || depth > 64) return;
+    if (e->type == -RAY_SYM) {
+        for (int j = 0; j < g_watch_n; j++) if (g_watch_ids[j] == e->i64) g_watch_hits[j] += sign;
+        return;
+    }
+    if (e->type != RAY_LIST) return;
+    for (int64_t i = 0; i < e->len; i++) query_watch(((ray_t**)ray_data(e))[i], sign, depth + 1);
+}
+
+/* Does `e` name one of the parameters `params` (a SYM vector), quoted or
+ * not, anywhere? */
+static bool query_lead_names_param(ray_t* e, ray_t* params, int depth) {
+    if (!e || depth > 64) return true;
+    if (e->type == -RAY_SYM) {
+        for (int64_t j = 0; j < params->len; j++)
+            if (sym_cell_runtime_id(params, j) == e->i64) return true;
+        return false;
+    }
+    if (e->type == RAY_SYM) {
+        for (int64_t i = 0; i < e->len; i++)
+            for (int64_t j = 0; j < params->len; j++)
+                if (ray_read_sym(ray_data(e), i, e->type, e->attrs) == sym_cell_runtime_id(params, j))
+                    return true;
+        return false;
+    }
+    if (e->type == RAY_DICT)
+        return query_lead_names_param(ray_dict_keys(e), params, depth + 1) ||
+               query_lead_names_param(ray_dict_vals(e), params, depth + 1);
+    if (e->type != RAY_LIST) return false;
+    for (int64_t i = 0; i < e->len; i++)
+        if (query_lead_names_param(((ray_t**)ray_data(e))[i], params, depth + 1)) return true;
+    return false;
+}
+
+/* Does `e` name a column of `tbl` anywhere, quoted or not?  A statement
+ * kept as written reads names in the query's scope. */
+static bool query_lead_names_col(ray_t* e, ray_t* tbl, int depth) {
+    if (!e || depth > 64) return true;
+    if (e->type == -RAY_SYM) return ray_table_has_col(tbl, e->i64);
+    if (e->type == RAY_SYM) {
+        for (int64_t i = 0; i < e->len; i++)
+            if (ray_table_has_col(tbl, ray_read_sym(ray_data(e), i, e->type, e->attrs))) return true;
+        return false;
+    }
+    if (e->type == RAY_DICT)
+        return query_lead_names_col(ray_dict_keys(e), tbl, depth + 1) ||
+               query_lead_names_col(ray_dict_vals(e), tbl, depth + 1);
+    if (e->type != RAY_LIST) return false;
+    for (int64_t i = 0; i < e->len; i++)
+        if (query_lead_names_col(((ray_t**)ray_data(e))[i], tbl, depth + 1)) return true;
+    return false;
+}
+
 /* Source schema and evaluation schema differ after aliases/group outputs.
  * Free names use the former; actual arguments keep their calling scope. */
 static ray_t* query_inline_walk(ray_t* expr, ray_t* tbl,
                                query_inline_binding_t* bindings, int nb,
-                               int depth, int* budget, bool named_body, query_inline_scope_t* scope) {
+                               int depth, int* budget, bool named_body, query_inline_scope_t* scope);
+static ray_t* query_lead_walk(ray_t* expr, ray_t* tbl,
+                             query_inline_binding_t* bindings, int nb,
+                             int depth, int* budget, bool named_body, query_inline_scope_t* scope);
+/* `lead_walk`, a constant in each of the two above: query_inline_walk writes
+ * the one-statement helpers the planner inlines in place, query_lead_walk
+ * only the helpers with statements before their value (#2074) and those
+ * whose value calls one; its checks are not compiled into the first. */
+static inline __attribute__((always_inline))
+ray_t* query_walk_impl(ray_t* expr, ray_t* tbl,
+                       query_inline_binding_t* bindings, int nb,
+                       int depth, int* budget, bool named_body, query_inline_scope_t* scope,
+                       const bool lead_walk) {
     if (!expr || depth > 24 || --*budget < 0) return NULL;
     /* A literal symbol in a named helper's body is the symbol, as in
      * bytecode; text written in the query, inline lambdas included, keeps
@@ -4988,16 +5110,28 @@ static ray_t* query_inline_walk(ray_t* expr, ray_t* tbl,
         else if (source_col && scope && scope->table && !RAY_IS_ERR(scope->table) &&
             source_col != ray_table_slot(scope->table, expr->i64))
             return query_inline_source_col(scope, source_col);
+        /* a column a helper reads, which a local of the caller would hide */
+        if (lead_walk && source_col && query_local_hides(expr->i64)) return NULL;
         if (named_body && !source_col) {
             /* A named helper's free name belongs to its global scope, not
              * to an earlier select alias. Quote the value so a SYM or LIST
              * constant cannot be reinterpreted as a column or a call. */
             ray_t* value = ray_env_get_global(expr->i64);
+            /* after a statement with an effect: the name, read when the
+             * value is, unless the query's scope would read another */
+            if (lead_walk && g_inline_no_globals) {
+                if (!value || ray_env_has_lexical_local(expr->i64) || ray_table_has_col(tbl, expr->i64))
+                    return NULL;
+                query_watch(expr, 1, 0);
+                ray_retain(expr);
+                return expr;
+            }
             if (!value || !(ray_is_atom(value) || ray_is_vec(value))) return NULL;
             return query_quote_value(value);
         }
     }
     if (expr->type != RAY_LIST || expr->len == 0 || (expr->attrs & ATTR_QUOTED)) {
+        if (lead_walk) query_watch(expr, 1, 0);
         ray_retain(expr); return expr;
     }
     ray_t** es = ray_data(expr);
@@ -5010,13 +5144,25 @@ static ray_t* query_inline_walk(ray_t* expr, ray_t* tbl,
     if (es[0]->type == -RAY_SYM &&
         (es[0]->i64 == fn_id || es[0]->i64 == ray_sym_intern("let", 3) ||
          es[0]->i64 == ray_sym_intern("quote", 5))) {
+        if (lead_walk) query_watch(expr, 1, 0);
         ray_retain(expr); return expr;
     }
+    /* a helper's call of a builtin or a global, whose name a local of the
+     * caller would hide: written as the call it is */
+    if (lead_walk && named_body && es[0]->type == -RAY_SYM && !(es[0]->attrs & ATTR_QUOTED) &&
+        query_local_hides(es[0]->i64))
+        return NULL;
     ray_t* params = NULL, *body = NULL;
+    ray_t* const* leads = NULL;    /* the statements before the value */
+    int64_t nleads = 0;
     bool named = false;
     if (es[0]->type == -RAY_SYM && !(es[0]->attrs & ATTR_QUOTED) &&
         !query_head_col_hides(tbl, es[0]->i64)) {
-        ray_t* fn = ray_env_get_head(es[0]->i64);
+        /* written as (do ...) only through a global: a parameter or `let`
+         * of the query's scope is left to the call (#2074) */
+        ray_t* fn = !lead_walk ? ray_env_get_head(es[0]->i64)
+                  : !named_body && ray_env_has_lexical_local(es[0]->i64) ? NULL
+                  : ray_env_get_global(es[0]->i64);
         /* A closure's body reads its captures; inlined, those names would
          * resolve to columns or globals instead.  Never inline one, however
          * often it has been called (a closure compiles on its second call).
@@ -5024,16 +5170,25 @@ static ray_t* query_inline_walk(ray_t* expr, ray_t* tbl,
          * call an effect, and no expression with an effect is expanded. */
         if (fn && fn->type == RAY_LAMBDA && !LAMBDA_CLOSURE(fn)) {
             ray_t* bodies = LAMBDA_BODY(fn);
-            if (bodies && bodies->type == RAY_LIST && bodies->len == 1) {
+            if (bodies && bodies->type == RAY_LIST && bodies->len >= 1 &&
+                (bodies->len == 1 || (lead_walk && !LAMBDA_TRUSTED(fn) && !LAMBDA_CAPQ(fn)))) {
                 params = LAMBDA_PARAMS(fn);
-                body = ((ray_t**)ray_data(bodies))[0];
+                body = ((ray_t**)ray_data(bodies))[bodies->len - 1];
+                if (lead_walk) {
+                    leads = (ray_t**)ray_data(bodies);
+                    nleads = bodies->len - 1;
+                }
                 named = true;
             }
         }
-    } else if (es[0]->type == RAY_LIST && es[0]->len == 3) {
+    } else if (es[0]->type == RAY_LIST && (lead_walk ? es[0]->len >= 3 : es[0]->len == 3)) {
         ray_t** head = ray_data(es[0]);
         if (head[0]->type == -RAY_SYM && head[0]->i64 == fn_id) {
-            params = head[1]; body = head[2];
+            params = head[1]; body = head[es[0]->len - 1];   /* not-a-table: a lambda literal's parts */
+            if (lead_walk) {
+                leads = head + 2;
+                nleads = es[0]->len - 3;
+            }
         }
     }
     ray_t* out = ray_list_new(expr->len);
@@ -5044,8 +5199,11 @@ static ray_t* query_inline_walk(ray_t* expr, ray_t* tbl,
     ray_t** dst = ray_data(out);
     out->len = 0;
     for (int64_t i = 0; i < expr->len; i++) {
-        if (i == 0) { dst[i] = es[i]; ray_retain(dst[i]); }
-        else dst[i] = query_inline_walk(es[i], tbl, bindings, nb, depth + 1, budget, named_body, scope);
+        if (i == 0) {
+            dst[i] = es[i]; ray_retain(dst[i]);
+            if (lead_walk) query_watch(es[0], 1, 0);   /* dropped if the call is written in place */
+        }
+        else dst[i] = (lead_walk ? query_lead_walk : query_inline_walk)(es[i], tbl, bindings, nb, depth + 1, budget, named_body, scope);
         if (!dst[i]) { ray_release(out); return NULL; }
         out->len++;
     }
@@ -5054,18 +5212,119 @@ static ray_t* query_inline_walk(ray_t* expr, ray_t* tbl,
         params->len > 64 ||
         expr_contains_call_named(body, "let", 3) ||
         expr_contains_call_named(body, "fn", 2)) return out;
+    /* Statements before the value: each binds nothing (no let, no
+     * lambda) and names no parameter, so the value reads what the call
+     * gave it.  A pure one is written as the body's free names are; one
+     * with an effect only as g_inline_lead_fx allows, naming no column. */
+    bool lead_fx = false;
+    for (int64_t i = 0; lead_walk && i < nleads; i++) {
+        if (expr_contains_call_named(leads[i], "let", 3) || expr_contains_call_named(leads[i], "fn", 2) ||
+            query_lead_names_param(leads[i], params, 0))
+            return out;
+        if (!query_inline_pure(leads[i], 0)) {
+            /* copied as written: no name of it may read a column or a
+             * local of the caller in place of the helper's global */
+            if (!g_inline_lead_fx || query_lead_names_col(leads[i], tbl, 0) ||
+                query_names_local(leads[i], 0))
+                return out;
+            lead_fx = true;
+        }
+    }
     query_inline_binding_t formals[64];
     for (int64_t i = 0; i < params->len; i++)
         formals[i] = (query_inline_binding_t){sym_cell_runtime_id(params, i), dst[i + 1]};
-    /* An inline lambda inside a named helper's body is still that body. */
-    ray_t* expanded = query_inline_walk(body, tbl, formals, (int)params->len,
+    if (!lead_walk) {
+        /* An inline lambda inside a named helper's body is still that body. */
+        ray_t* expanded = (lead_walk ? query_lead_walk : query_inline_walk)(body, tbl, formals, (int)params->len,
+                                           depth + 1, budget, named || named_body, scope);
+        if (!expanded) return out;
+        if (!query_inline_pure(expanded, 0)) { ray_release(expanded); return out; }
+        for (int64_t i = 1; i < out->len; i++)
+            if (!query_inline_pure(dst[i], 0)) { ray_release(expanded); return out; }
+        ray_release(out);
+        return expanded;
+    }
+    /* the names the body adds count only if the call is written */
+    int nw = g_watch_n;
+    int64_t snap[64];
+    if (nw) memcpy(snap, g_watch_hits, (size_t)nw * sizeof(int64_t));
+    bool saved_ng = g_inline_no_globals, saved_w = g_inline_wrote_leads, saved_lb = g_inline_in_lead_body;
+    if (lead_fx) g_inline_no_globals = true;
+    if (nleads > 0) g_inline_in_lead_body = true;
+    g_inline_wrote_leads = false;
+    ray_t* expanded = (lead_walk ? query_lead_walk : query_inline_walk)(body, tbl, formals, (int)params->len,
                                        depth + 1, budget, named || named_body, scope);
-    if (!expanded) return out;
-    if (!query_inline_pure(expanded, 0)) { ray_release(expanded); return out; }
+    g_inline_no_globals = saved_ng;
+    g_inline_in_lead_body = saved_lb;
+    /* Only such helpers written: a body without statements, only when
+     * one is written inside it */
+    bool inner = g_inline_wrote_leads;
+    g_inline_wrote_leads = saved_w || inner;
+    if (expanded && nleads == 0 && !inner && !g_inline_in_lead_body) {
+        ray_release(expanded);
+        expanded = NULL;
+    }
+    if (expanded && nleads == 0) g_inline_lead_calls++;
+    if (!expanded) return query_watch_keep(out, snap, nw);
+    /* a (do ...) written for a helper inside: its statements were checked
+     * there, its value is checked here */
+    ray_t* value = expanded;
+    if (inner && expanded->type == RAY_LIST && expanded->len > 1 && !(expanded->attrs & ATTR_QUOTED)) {
+        ray_t* h0 = ((ray_t**)ray_data(expanded))[0];
+        if (h0 && h0->type == -RAY_SYM && h0->i64 == ray_sym_intern("do", 2))
+            value = ((ray_t**)ray_data(expanded))[expanded->len - 1];
+    }
+    if (!query_inline_pure(value, 0)) { ray_release(expanded); return query_watch_keep(out, snap, nw); }
     for (int64_t i = 1; i < out->len; i++)
-        if (!query_inline_pure(dst[i], 0)) { ray_release(expanded); return out; }
+        if (!query_inline_pure(dst[i], 0)) { ray_release(expanded); return query_watch_keep(out, snap, nw); }
+    if (nleads > 0) {
+        /* (do <statements> <value>) */
+        ray_t* seq = ray_list_new((int32_t)(nleads + 2));
+        if (!seq || RAY_IS_ERR(seq)) {
+            if (seq) ray_error_free(seq);
+            ray_release(expanded);
+            return query_watch_keep(out, snap, nw);
+        }
+        ray_t** sd = ray_data(seq);
+        seq->len = 0;
+        sd[seq->len++] = ray_sym(ray_sym_intern("do", 2));
+        for (int64_t i = 0; i < nleads; i++) {
+            ray_t* l;
+            if (query_inline_pure(leads[i], 0)) {
+                l = (lead_walk ? query_lead_walk : query_inline_walk)(leads[i], tbl, NULL, 0, depth + 1, budget, named || named_body, scope);
+            } else if (g_inline_lead_fx == 1) {
+                continue;                          /* left out: the check */
+            } else {
+                l = leads[i];
+                ray_retain(l);
+                query_watch(l, 1, 0);
+            }
+            if (!l) { ray_release(seq); ray_release(expanded); return query_watch_keep(out, snap, nw); }
+            sd[seq->len++] = l;
+        }
+        sd[seq->len++] = expanded;
+        ray_release(out);
+        query_watch(es[0], -1, 0);
+        g_inline_wrote_leads = true;
+        g_inline_lead_calls++;
+        if (lead_fx && g_inline_lead_fx == 2) g_inline_lead_fx_calls++;
+        return seq;
+    }
     ray_release(out);
+    query_watch(es[0], -1, 0);
     return expanded;
+}
+
+static ray_t* query_inline_walk(ray_t* expr, ray_t* tbl,
+                               query_inline_binding_t* bindings, int nb,
+                               int depth, int* budget, bool named_body, query_inline_scope_t* scope) {
+    return query_walk_impl(expr, tbl, bindings, nb, depth, budget, named_body, scope, false);
+}
+
+static ray_t* query_lead_walk(ray_t* expr, ray_t* tbl,
+                             query_inline_binding_t* bindings, int nb,
+                             int depth, int* budget, bool named_body, query_inline_scope_t* scope) {
+    return query_walk_impl(expr, tbl, bindings, nb, depth, budget, named_body, scope, true);
 }
 
 static bool query_expr_has_helper(ray_t* expr) {
@@ -5105,6 +5364,29 @@ static bool empty_probe_effect_free(ray_t* expr) {
     bool pure = query_expr_effect_free(expr);
     g_key_unbound_call_pure = false;
     return pure;
+}
+
+/* An expression with an effect is written in place only when every effect
+ * is in the statements before a helper's value (#2074): written with
+ * those statements left out, it has no effect and calls no helper.  The
+ * statements then run once where the value is read, as written in place. */
+static ray_t* query_inline_lead_effects(ray_t* expr, ray_t* tbl) {
+    int saved = g_inline_lead_fx;
+    int budget = 1024;
+    g_inline_lead_fx = 1;
+    ray_t* y = query_lead_walk(expr, tbl, NULL, 0, 0, &budget, false, NULL);
+    bool ok = y && !query_expr_has_helper(y) && query_expr_effect_free(y);
+    if (y) ray_release(y);
+    y = NULL;
+    if (ok) {
+        budget = 1024;
+        g_inline_lead_fx = 2;
+        g_inline_lead_calls = g_inline_lead_fx_calls = 0;
+        for (int j = 0; j < g_watch_n; j++) g_watch_hits[j] = 0;
+        y = query_lead_walk(expr, tbl, NULL, 0, 0, &budget, false, NULL);
+    }
+    g_inline_lead_fx = saved;
+    return y;
 }
 
 static ray_t* query_inline_helpers(ray_t* expr, ray_t* tbl) {
@@ -6505,6 +6787,7 @@ enum { QT_LIST_HEAD = 1, QT_FREE_AGG = 2, QT_IN_ATOM = 4, QT_AGG_ATOM = 8,
 typedef struct { const int64_t* ids; int64_t nc; ray_t* tbl; unsigned want, seen; int64_t no_in; uint64_t in_mask; } qt_ctx_t;
 
 static inline void qt_saw(qt_ctx_t* c, unsigned bit) { c->seen |= bit; c->want &= ~bit; }
+
 
 /* The head `h` of a call, itself a list: a computed head unless a lambda
  * literal or a quoted form (expr_has_list_head). */
@@ -26252,12 +26535,70 @@ static ray_t* hoist_strip_cols(ray_t* r) {
     ray_release(r);
     return out ? out : ray_error("oom", NULL);
 }
+static ray_t* query_write_lead_helpers(ray_t* dict);   /* defined below */
+static bool query_head_is_lead(ray_t* h, uint64_t mask, int depth, bool in_body);
+static inline bool select_clause_key(const int64_t* rid, int64_t kid);
+
+/* One walk of a query value for query_scan_dict: `hpos` while hoist_has_do
+ * would reach `e` (*has_do: a `do` of more than one form there), `want`
+ * while a call of a helper with statements before its value is looked for
+ * (*lead, query_head_is_lead). */
+static void query_scan_value(ray_t* e, int depth, bool hpos, bool want, uint64_t mask,
+                             bool* has_do, bool* lead) {
+    if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len < 1 || depth > 256) return;
+    hpos = hpos && !*has_do;
+    want = want && !*lead;
+    if (!hpos && !want) return;
+    ray_t** es = (ray_t**)ray_data(e);
+    int kind = hpos && e->len >= 2 ? hoist_head_kind(e) : HK_NONE;
+    if (want && query_head_is_lead(es[0], mask, depth, false)) { *lead = true; want = false; }
+    int64_t from = 1, to = 0;     /* the arguments hoist_has_do reaches */
+    switch (kind) {
+    case HK_DO:  if (e->len > 2) *has_do = true; else to = 1; break;
+    case HK_LET: if (e->len == 3) from = to = 2; break;
+    case HK_IF: case HK_AND: case HK_OR: to = 1; break;
+    case HK_BUILTIN: to = e->len - 1; break;
+    default: break;
+    }
+    for (int64_t i = 0; i < e->len; i++)
+        if (es[i] && es[i]->type == RAY_LIST)
+            query_scan_value(es[i], depth + 1, hpos && i >= from && i <= to, want, mask, has_do, lead);
+}
+
+/* The query dict `dict` read once before it runs: *has_do as
+ * query_hoist_do_dict's own test finds a `do` to hoist, *lead when an output
+ * calls a helper with statements before its value (query_write_lead_helpers) */
+static void query_scan_dict(ray_t* dict, bool* has_do, bool* lead) {
+    if (!dict || dict->type != RAY_DICT) return;
+    ray_t* keys = ray_dict_keys(dict);
+    ray_t* vals = ray_dict_vals(dict);
+    if (!keys || keys->type != RAY_SYM || !vals || vals->type != RAY_LIST) return;
+    const int64_t* rid = select_clause_ids();
+    uint64_t mask = __atomic_load_n(&g_env_leads_mask, __ATOMIC_ACQUIRE);
+    ray_t** vs = (ray_t**)ray_data(vals);
+    for (int64_t i = 0; i < vals->len; i++) {
+        int64_t k = sym_cell_runtime_id(keys, i);
+        if (hoist_clause_skipped(k)) continue;
+        if (vs[i] && vs[i]->type == RAY_DICT) {
+            if (!*has_do) *has_do = hoist_value_has_do(vs[i]);
+            continue;
+        }
+        query_scan_value(vs[i], 0, true, !select_clause_key(rid, k), mask, has_do, lead);
+    }
+}
+
 ray_t* ray_select(ray_t** args, int64_t n) {
     ray_t* deep = query_too_deep(args, n, "select");
     if (deep) return deep;
     bool pushed = false;
     int64_t key_names[2] = { -1, -1 };
-    ray_t* hoisted = n == 1 ? query_hoist_do_dict(args[0], &pushed, key_names, true) : NULL;
+    /* helpers with statements before their value written in place (#2074) */
+    bool has_do = false, lead = false;
+    if (n == 1) query_scan_dict(args[0], &has_do, &lead);
+    ray_t* leads = lead ? query_write_lead_helpers(args[0]) : NULL;
+    if (leads && RAY_IS_ERR(leads)) return leads;
+    if (leads) args = &leads;
+    ray_t* hoisted = has_do || leads ? query_hoist_do_dict(args[0], &pushed, key_names, true) : NULL;
     ray_t* r;
     if (hoisted && RAY_IS_ERR(hoisted)) r = hoisted;
     else r = ray_select_lowered(hoisted ? &hoisted : args, n);
@@ -26270,6 +26611,7 @@ ray_t* ray_select(ray_t** args, int64_t n) {
     if (hoisted && !RAY_IS_ERR(hoisted)) r = hoist_strip_cols(r);
     if (hoisted && !RAY_IS_ERR(hoisted)) ray_release(hoisted);
     if (pushed) ray_env_pop_scope();
+    if (leads) ray_release(leads);
     return r;
 }
 
@@ -29629,6 +29971,185 @@ static ray_t* select_plan_named_heads(ray_t* dict, ray_t* tbl) {
 /* Test seam (lang/query/name_computed_heads_oom): select_plan_named_heads. */
 ray_t* ray_select_plan_named_heads_for_test(ray_t* dict, ray_t* tbl) { return select_plan_named_heads(dict, tbl); }
 #endif
+
+/* How many times `e` names `id`, quoted or not. */
+static int64_t expr_name_count(ray_t* e, int64_t id, int depth) {
+    if (!e || depth > 64) return 0;
+    if (e->type == -RAY_SYM) return e->i64 == id;
+    if (e->type != RAY_LIST) return 0;
+    int64_t c = 0;
+    for (int64_t i = 0; i < e->len; i++) c += expr_name_count(((ray_t**)ray_data(e))[i], id, depth + 1);
+    return c;
+}
+
+/* Is `h`, the head of a call, a helper whose body has statements before
+ * its value: a global (not a parameter or `let` of the query's scope, unless
+ * `in_body`: a helper's body reads globals) whose bits in g_env_leads_mask
+ * and _mask2 are set, holding such a lambda (no closure) or one whose single
+ * statement calls one (four such names deep at most), or a lambda written
+ * in place with more than one statement?  Only the names whose bits are set
+ * are looked up. */
+static bool query_calls_lead_helper(ray_t* e, uint64_t mask, int depth, bool in_body);
+static bool query_head_is_lead(ray_t* h, uint64_t mask, int depth, bool in_body) {
+    if (!h || (h->attrs & ATTR_QUOTED)) return false;
+    if (h->type == -RAY_SYM) {
+        if (!((mask >> ((uint64_t)h->i64 & 63)) & 1) ||
+            !((__atomic_load_n(&g_env_leads_mask2, __ATOMIC_ACQUIRE) >> (((uint64_t)h->i64 >> 6) & 63)) & 1))
+            return false;
+        /* the global's verdict, kept while no global lambda changes */
+        typedef struct { int64_t id; uint64_t gen; bool lead; } lead_memo_t;
+        static _Thread_local lead_memo_t memo[64];
+        uint64_t gen = __atomic_load_n(&g_env_lambda_gen, __ATOMIC_ACQUIRE);
+        lead_memo_t* m = &memo[(uint64_t)h->i64 & 63];
+        if (m->id != h->i64 || m->gen != gen || gen == 0) {
+            ray_t* fn = ray_env_get_global(h->i64);
+            ray_t* b = fn && fn->type == RAY_LAMBDA && !LAMBDA_CLOSURE(fn) ? LAMBDA_BODY(fn) : NULL;
+            bool lead = b && b->type == RAY_LIST &&
+                        (b->len > 1 ||
+                         /* a helper whose value calls one */
+                         (b->len == 1 && query_calls_lead_helper(((ray_t**)ray_data(b))[0], mask, depth + 16, true)));
+            *m = (lead_memo_t){ h->i64, gen, lead };
+        }
+        return m->lead && (in_body || !ray_env_has_lexical_local(h->i64));
+    }
+    if (h->type == RAY_LIST && h->len > 3) {
+        ray_t* h0 = ((ray_t**)ray_data(h))[0];
+        return h0 && h0->type == -RAY_SYM && !(h0->attrs & ATTR_QUOTED) && h0->i64 == ray_sym_intern("fn", 2);
+    }
+    return false;
+}
+
+/* Does `e` call such a helper anywhere (query_head_is_lead)? */
+static bool query_calls_lead_helper(ray_t* e, uint64_t mask, int depth, bool in_body) {
+    if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len < 1 || depth > 64) return false;
+    ray_t** es = (ray_t**)ray_data(e);
+    if (query_head_is_lead(es[0], mask, depth, in_body)) return true;
+    for (int64_t i = 0; i < e->len; i++)
+        if (es[i] && es[i]->type == RAY_LIST && query_calls_lead_helper(es[i], mask, depth + 1, in_body)) return true;
+    return false;
+}
+
+/* Is `v`, a value of a query dict, free of effects (query_expr_effect_free),
+ * the values of a by-dict included? */
+static bool query_value_effect_free(ray_t* v) {
+    if (v && v->type == RAY_DICT) {
+        ray_t* sv = ray_dict_vals(v);
+        if (sv && sv->type == RAY_LIST)
+            for (int64_t j = 0; j < sv->len; j++)
+                if (!query_expr_effect_free(((ray_t**)ray_data(sv))[j])) return false;
+        return true;
+    }
+    return query_expr_effect_free(v);
+}
+
+/* A select or update whose outputs call a helper whose body has
+ * statements before its value (a named helper or a lambda written in
+ * place): the query with those calls written in place, as (do <the
+ * statements> <the value>), before its `do`s are hoisted
+ * (query_hoist_do_dict), so it answers as the body written in place does,
+ * the statements running once (#2074).  query_inline_walk writes a call
+ * only when the statements bind nothing (no let, no lambda) and name no
+ * parameter, and one with an effect only when every effect of the output
+ * is in such statements.  An output whose written body reads a source
+ * column named like an earlier output is left as written: that output's
+ * value would stand for it.  `from:` is evaluated here, once, and the
+ * query reads its value (a name an update writes in place stays).  NULL
+ * when the query calls no such helper. */
+static ray_t* query_write_lead_helpers(ray_t* dict) {
+    uint64_t mask = __atomic_load_n(&g_env_leads_mask, __ATOMIC_ACQUIRE);
+    ray_t* keys = ray_dict_keys(dict);
+    ray_t* vals = ray_dict_vals(dict);
+    if (!keys || keys->type != RAY_SYM || !vals || vals->type != RAY_LIST) return NULL;
+    int64_t nd = ray_dict_len(dict);
+    if (nd > 64) return NULL;
+    const int64_t* rid = select_clause_ids();
+    ray_t** vs = (ray_t**)ray_data(vals);
+    /* Calls are written from the helpers bound now, before any clause runs:
+     * a clause or another output with an effect could rebind one first.
+     * Such a query is left as written. */
+    bool calls[64];
+    for (int64_t i = 0; i < nd; i++) {
+        int64_t kid = sym_cell_runtime_id(keys, i);
+        calls[i] = !select_clause_key(rid, kid) && query_calls_lead_helper(vs[i], mask, 0, false);
+        if (kid != rid[0] && !calls[i] && !query_value_effect_free(vs[i])) return NULL;
+    }
+    ray_t* from = dict_get(dict, "from");
+    if (!from) return NULL;                     /* the verb reports it */
+    ray_t* fv = ray_eval(from);
+    if (!fv || RAY_IS_ERR(fv)) return fv ? fv : ray_error("oom", NULL);
+    ray_t* tbl = fv;
+    if (fv->type == -RAY_SYM) {                 /* an update in place: the name stays */
+        tbl = ray_env_get(fv->i64);
+        if (!tbl) { ray_release(fv); return NULL; }
+    }
+    if (ray_is_lazy(tbl)) {
+        if (tbl != fv) { ray_release(fv); return NULL; }
+        tbl = fv = ray_lazy_materialize(fv);
+        if (!fv || RAY_IS_ERR(fv)) return fv ? fv : ray_error("oom", NULL);
+    }
+    ray_t* nvs[64] = { 0 };
+    int ncalls = 0, nfx = 0;
+    bool ok = tbl->type == RAY_TABLE;
+    /* after from:, which can run a query of its own */
+    g_lead_locals = ray_env_any_lexical_local();
+    for (int64_t i = 0; ok && i < nd; i++) {
+        if (!calls[i]) continue;
+        ray_t* v = vs[i];
+        bool saved_w = g_inline_wrote_leads;
+        int saved_c = g_inline_lead_calls, saved_f = g_inline_lead_fx_calls;
+        g_inline_wrote_leads = false;
+        g_inline_lead_calls = g_inline_lead_fx_calls = 0;
+        /* the keys of the earlier outputs, watched in the expansion */
+        int64_t wids[64], whits[64];
+        int nwatch = 0;
+        for (int64_t j = 0; j < i; j++) {
+            int64_t kj = sym_cell_runtime_id(keys, j);
+            if (!select_clause_key(rid, kj)) { wids[nwatch] = kj; whits[nwatch++] = 0; }
+        }
+        g_watch_ids = wids; g_watch_hits = whits; g_watch_n = nwatch;
+        bool pure = query_expr_effect_free(v);
+        ray_t* nv;
+        if (pure) {
+            int budget = 1024;
+            nv = query_lead_walk(v, tbl, NULL, 0, 0, &budget, false, NULL);
+        } else {
+            nv = query_inline_lead_effects(v, tbl);
+        }
+        g_watch_n = 0;
+        bool wrote = g_inline_wrote_leads && nv;
+        ncalls += g_inline_lead_calls;
+        nfx += g_inline_lead_fx_calls;
+        g_inline_wrote_leads = saved_w;
+        g_inline_lead_calls = saved_c;
+        g_inline_lead_fx_calls = saved_f;
+        /* written, an earlier output could stand for a name only the
+         * helper's body reads (a global after a statement with an effect,
+         * a column): left as written then */
+        for (int j = 0; wrote && j < nwatch; j++)
+            wrote = whits[j] <= expr_name_count(v, wids[j], 0);
+        if (!wrote) {
+            if (nv) ray_release(nv);
+            ok = pure;                          /* an effect left as written */
+            continue;
+        }
+        nvs[i] = nv;
+    }
+    /* A statement with an effect may rebind another helper written here */
+    if (nfx > 0 && ncalls > 1) ok = false;
+    ray_t* engine = dict;
+    ray_retain(engine);
+    for (int64_t i = 0; i < nd; i++) {
+        if (!nvs[i]) continue;
+        if (ok && engine && !RAY_IS_ERR(engine))
+            engine = named_heads_upsert(engine, sym_cell_runtime_id(keys, i), nvs[i]);   /* consumes engine */
+        ray_release(nvs[i]);
+    }
+    if (!engine || RAY_IS_ERR(engine)) { ray_release(fv); return engine ? engine : ray_error("oom", NULL); }
+    /* from: once: its value, or the name an update writes */
+    engine = named_heads_upsert(engine, rid[0], fv);
+    ray_release(fv);
+    return engine ? engine : ray_error("oom", NULL);
+}
 
 /* A grouped output with an aggregate in an aggregate's argument is evaluated
  * per group (#1452).  A global vector as long as the table that it reads
@@ -43082,13 +43603,20 @@ ray_t* ray_update(ray_t** args, int64_t n) {
     ray_t* deep = query_too_deep(args, n, "update");
     if (deep) return deep;
     bool pushed = false;
-    ray_t* hoisted = n == 1 ? query_hoist_do_dict(args[0], &pushed, NULL, false) : NULL;
+    /* helpers with statements before their value written in place (#2074) */
+    bool has_do = false, lead = false;
+    if (n == 1) query_scan_dict(args[0], &has_do, &lead);
+    ray_t* leads = lead ? query_write_lead_helpers(args[0]) : NULL;
+    if (leads && RAY_IS_ERR(leads)) return leads;
+    if (leads) args = &leads;
+    ray_t* hoisted = has_do || leads ? query_hoist_do_dict(args[0], &pushed, NULL, false) : NULL;
     ray_t* r;
     if (hoisted && RAY_IS_ERR(hoisted)) r = hoisted;
     else r = ray_update_lowered(hoisted ? &hoisted : args, n);
     if (hoisted && !RAY_IS_ERR(hoisted)) r = hoist_strip_cols(r);
     if (hoisted && !RAY_IS_ERR(hoisted)) ray_release(hoisted);
     if (pushed) ray_env_pop_scope();
+    if (leads) ray_release(leads);
     return r;
 }
 

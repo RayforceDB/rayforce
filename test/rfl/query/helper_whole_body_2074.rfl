@@ -1,0 +1,219 @@
+;; A helper whose body has statements before its value, named or written in
+;; place, answers in a select or an update as its body written in place,
+;; and its statements run once for the query (#2074): the call is written
+;; as (do <the statements> <the value>), which the query runs as typed.
+(set t (table [v l g] (list [1 2 3] (list [1 2] [3] [4 5 6]) ['p 'q 'p])))
+(set h (fn [x] 1 (concat x 9)))
+(set hi (fn [x] (concat x 9)))
+
+;; a longer vector: the whole column, as the body written in place gives it
+(at (select {r: (concat v 9) from: t}) 'r) -- [1 2 3 9]
+(at (select {r: (hi v) from: t}) 'r) -- [1 2 3 9]
+(at (select {r: (h v) from: t}) 'r) -- [1 2 3 9]
+(at (select {r: ((fn [x] 1 (concat x 9)) v) from: t}) 'r) -- [1 2 3 9]
+(at (select {r: (h v) from: t where: (> v 1)}) 'r) -- [2 3 9]
+(at (select {r: (h l) from: t}) 'r) -- (list [1 2] [3] [4 5 6] 9)
+(at (select {r: (count (h v)) from: t}) 'r) -- [4]
+(at (select {r: (count (concat (h v) (h v))) from: t}) 'r) -- [8]
+;; beside the rows: the length error, as the body written in place
+(select {a: v r: (concat v 9) from: t}) !- length
+(select {a: v r: (h v) from: t}) !- length
+(select {a: v r: (h v) from: t where: (> v 1)}) !- length
+;; a helper calling one, named or written in place
+(set g1 (fn [y] 1 (concat y 9)))
+(set w1 (fn [y] (g1 y)))
+(at (select {r: ((fn [x] (g1 x)) v) from: t}) 'r) -- [1 2 3 9]
+(at (select {r: (w1 v) from: t}) 'r) -- [1 2 3 9]
+(select {a: v r: ((fn [x] (g1 x)) v) from: t}) !- length
+;; a helper whose value calls a one-statement helper, named or written in place
+(set hi1 (fn [y] (concat y 9)))
+(set w2 (fn [x] 1 (hi1 x)))
+(at (select {r: ((fn [x] 1 (hi1 x)) v) from: t}) 'r) -- [1 2 3 9]
+(at (select {r: (w2 v) from: t}) 'r) -- [1 2 3 9]
+(select {a: v r: (w2 v) from: t}) !- length
+
+;; at: one cell at an atom index, a vector at a vector index
+(set h0 (fn [x] 1 (at x 0)))
+(at (select {r: (at v 0) from: t}) 'r) -- [1]
+(at (select {r: (h0 v) from: t}) 'r) -- [1]
+(at (select {r: ((fn [x] 1 (at x 0)) v) from: t}) 'r) -- [1]
+(at (select {a: v r: (h0 v) from: t}) 'r) -- [1 1 1]
+(set ha (fn [x] 1 (at x [0 0])))
+(at (select {r: (at v [0 0]) from: t}) 'r) -- [1 1]
+(at (select {r: (ha v) from: t}) 'r) -- [1 1]
+(at (select {r: (ha v) from: t where: (> v 1)}) 'r) -- [2 2]
+(at (select {a: v r: (ha v) from: t where: (> v 1)}) 'r) -- [2 2]
+(select {a: v r: (ha v) from: t}) !- length
+;; a body that tests the count of its argument reads the column
+(set hc (fn [x] 1 (if (> (count x) 2) x 0)))
+(at (select {r: (if (> (count v) 2) v 0) from: t}) 'r) -- [1 2 3]
+(at (select {r: (hc v) from: t}) 'r) -- [1 2 3]
+(at (select {r: (hc v) from: t where: (> v 1)}) 'r) -- [0 0]
+
+;; a body read row by row written in place: row by row
+(at (select {r: ((fn [x] 1 (enlist x)) v) from: t}) 'r) -- (list [1] [2] [3])
+(at (select {r: ((fn [x] 1 (if (== x 2) 1 0)) v) from: t}) 'r) -- [0 1 0]
+;; a constant and arithmetic over a list column, as written in place
+(at (select {r: [7 8] from: t}) 'r) -- [7 8]
+(at (select {r: ((fn [x] 1 [7 8]) v) from: t}) 'r) -- [7 8]
+(select {r: (+ l 1) from: t}) !- type
+(select {r: ((fn [x] 1 (+ x 1)) l) from: t}) !- type
+
+;; a statement with an effect runs once for the query, in select, beside
+;; the rows, under where: and by: and in update
+(set cnt 0)
+(set he (fn [x] (set cnt (+ cnt 1)) (concat x 9)))
+(at (select {r: (he v) from: t}) 'r) -- [1 2 3 9]
+cnt -- 1
+(set cnt 0)
+(select {a: v r: (he v) from: t}) !- length
+cnt -- 1
+(set cnt 0)
+(set hp (fn [x] (set cnt (+ cnt 1)) (+ x 1)))
+(at (select {r: (hp v) from: t}) 'r) -- [2 3 4]
+cnt -- 1
+(set cnt 0)
+(at (select {r: (hp v) from: t where: (> v 1)}) 'r) -- [3 4]
+cnt -- 1
+(set cnt 0)
+(at (select {r: (hp v) from: t by: g}) 'r) -- (list [2 4] [3])
+cnt -- 1
+(set cnt 0)
+(at (update {r: (hp v) from: t}) 'r) -- [2 3 4]
+cnt -- 1
+(set cnt 0)
+(set hre (fn [x] (set cnt (+ cnt 1)) (enlist x)))
+(at (select {r: (hre v) from: t}) 'r) -- (list [1] [2] [3])
+cnt -- 1
+(set cnt 0)
+(at (select {r: ((fn [x] (set cnt (+ cnt 1)) (+ x 1)) v) from: t}) 'r) -- [2 3 4]
+cnt -- 1
+;; a global the value reads is read after the statement, as written in place
+(set k 10)
+(set cnt 0)
+(set hk (fn [x] (set cnt (+ cnt 1)) (+ x k)))
+(at (select {r: (hk v) from: t}) 'r) -- [11 12 13]
+cnt -- 1
+(set hs (fn [x] (set k 20) (+ x k)))
+(at (select {r: (hs v) from: t}) 'r) -- [21 22 23]
+k -- 20
+
+;; kept as before: a statement that changes the parameter, a recursion the
+;; planner cannot write in place, and a value read where an earlier output
+;; of the same name would stand for the helper's global
+(at (select {r: ((fn [x] (alter 'x set 0 7) (+ x 1)) l) from: t}) 'r) -- (list [8 3] [8] [8 6 7])
+(set rec (fn [x n] (if (> n 0) (rec x (- n 1)) (concat x 9))))
+(at (select {r: (rec v 2) from: t}) 'r) -- (list [1 9] [2 9] [3 9])
+(set k 10)
+(at (select {k: (+ v 100) r: (hk v) from: t}) 'r) -- [11 12 13]
+;; a query whose other clauses or outputs could rebind a helper first: as
+;; written, the helper called as it is bound when the call runs
+(set f (fn [x] 1 (concat x 9)))
+(at (select {a: (set f (fn [x] 1 (+ x 100))) r: (f v) from: t}) 'r) -- [101 102 103]
+(set f (fn [x] 1 (concat x 9)))
+(at (select {r: (f v) from: t where: (do (set f (fn [x] 1 (+ x 100))) (> v 0))}) 'r) -- [101 102 103]
+(set f (fn [x] 1 (concat x 9)))
+(at (select {r: (f v) from: t by: (do (set f (fn [x] 1 (+ x 100))) g)}) 'r) -- (list [101 103] [102])
+;; two calls with an effect: as written
+(set cnt 0)
+(at (select {r: (hp v) s: (hp v) from: t}) 's) -- [2 3 4]
+cnt -- 6
+;; a helper calling one that is rebound after a query: read as bound now
+(set hb (fn [x] (concat x 9)))
+(set w3 (fn [x] (hb x)))
+(at (select {r: (w3 v) from: t}) 'r) -- [1 2 3 9]
+(set hb (fn [x] 1 (concat x 9)))
+(at (select {r: (w3 v) from: t}) 'r) -- [1 2 3 9]
+(set hb (fn [x] (let y 9) (concat x y)))
+(at (select {r: (w3 v) from: t}) 'r) -- (list [1 9] [2 9] [3 9])
+
+;; beside an earlier output, whatever its name: the call is written; a body
+;; reading a column an earlier output names is left as written
+(at (select {v: v r: (hc v) from: t}) 'r) -- [1 2 3]
+(at (select {w: v r: (hc v) from: t}) 'r) -- [1 2 3]
+(set cnt 0)
+(set hce (fn [x] (set cnt (+ cnt 1)) (if (> (count x) 2) x 0)))
+(at (select {v: v r: (hce v) from: t}) 'r) -- [1 2 3]
+cnt -- 1
+(set hcol (fn [x] 1 (+ x v)))
+(at (select {v: (+ v 100) r: (hcol 0) from: t}) 'r) -- [1 2 3]
+
+;; a helper with an effect whose value calls another helper: as written
+(set cnt 0)
+(set he2 (fn [x] (set cnt (+ cnt 1)) (hi1 x)))
+(at (select {r: (he2 v) from: t}) 'r) -- (list [1 9] [2 9] [3 9])
+cnt -- 3
+;; a helper held by a parameter or a `let`: called as before, whatever
+;; globals are bound
+(set wp (fn [hh] (at (select {r: (hh v) from: t}) 'r)))
+(wp (fn [x] 1 (concat x 9))) -- (list [1 9] [2 9] [3 9])
+(set hh (fn [x] 2 (+ x 1)))
+(wp (fn [x] 1 (concat x 9))) -- (list [1 9] [2 9] [3 9])
+(set hh 0)
+(wp (fn [x] 1 (concat x 9))) -- (list [1 9] [2 9] [3 9])
+(set kk (fn [x] 5 (+ x 1)))
+((fn [] (let kk (fn [x] 1 (concat x 9))) (at (select {r: (kk v) from: t}) 'r))) -- (list [1 9] [2 9] [3 9])
+;; a by: key is not written in place: its helper runs once per row
+(set cnt 0)
+(count (select {n: (count v) from: t by: {k: (hp v)}})) -- 3
+cnt -- 3
+;; under by: and in update, as the body written in place
+(at (select {r: (h v) from: t by: g}) 'r) -- (list [1 3 9] [2 9])
+(update {r: (h v) from: t}) !- length
+
+;; a name the call would copy into the query, which a parameter or a `let`
+;; of the caller hides there: the call is left as written, as on dev.  A
+;; compiled lambda binds for its query only the locals the query names.
+(set cnt 0)
+(set hw (fn [x] (set cnt (+ cnt 1)) (+ x 1)))
+(set hrk (fn [x] (set cnt (+ cnt k)) (+ x 1)))
+(set hvk (fn [x] (set cnt (+ cnt 1)) (+ x k)))
+(set k 10)
+((fn [cnt] (list cnt (at (select {a: cnt r: (hw v) from: t}) 'r))) 100) -- (list 100 [2 3 4])
+cnt -- 3
+(set cnt 0)
+((fn [cnt] (list cnt (at (select {a: (first cnt) r: (sum (hw v)) by: g from: t}) 'r))) 100) -- (list 100 [6 3])
+cnt -- 2
+(set cnt 0)
+((fn [cnt] (list cnt (at (update {a: cnt r: (hw v) from: t}) 'r))) 100) -- (list 100 [2 3 4])
+cnt -- 1
+(set cnt 0)
+((fn [k] (at (select {a: k r: (hrk v) from: t}) 'r)) 1000) -- [2 3 4]
+cnt -- 30
+(set cnt 0)
+((fn [k] (at (select {a: k r: (hvk v) from: t}) 'r)) 1000) -- [11 12 13]
+cnt -- 3
+(set cnt 0)
+((fn [k] (at (select {a: (first k) r: (sum (hvk v)) by: g from: t}) 'r)) 1000) -- [24 12]
+cnt -- 2
+(set cnt 0)
+((fn [] (let cnt 100) (list cnt (at (select {a: cnt r: (hw v) from: t}) 'r)))) -- (list 100 [2 3 4])
+cnt -- 3
+(set cnt 0)
+((fn [] (let k 1000) (at (update {a: k r: (hvk v) from: t}) 'r))) -- [11 12 13]
+cnt -- 1
+(set cnt 0)
+((fn [] (do (let cnt 100) (list cnt (at (select {a: cnt r: (hw v) from: t}) 'r))))) -- (list 100 [2 3 4])
+cnt -- 3
+(set cnt 0)
+((fn [] (do (let k 1000) (at (select {a: (first k) r: (sum (hrk v)) by: g from: t}) 'r)))) -- [6 3]
+cnt -- 20
+(set cnt 0)
+(do (let cnt 100) (list cnt (at (select {r: (hw v) from: t}) 'r))) -- (list 100 [2 3 4])
+cnt -- 3
+;; a helper the value calls, and a column the body reads, hidden the same way
+(set hn9 (fn [y] (concat y 9)))
+(set hwn (fn [x] 1 (hn9 x)))
+((fn [] (let hn9 (fn [y] (concat y 7))) (at (select {a: (count (hn9 v)) r: (hwn v) from: t}) 'r))) -- (list [1 9] [2 9] [3 9])
+((fn [hn9] (at (select {a: (count (hn9 v)) r: (hwn v) from: t}) 'r)) (fn [y] (concat y 7))) -- (list [1 9] [2 9] [3 9])
+((fn [v] (at (select {a: v r: (hcol 0) from: t}) 'r)) 1000) -- [1 2 3]
+(do (let v 1000) (at (select {r: (hcol 0) from: t}) 'r)) -- [1 2 3]
+;; a local the query does not name is not in its scope: the call is written,
+;; and reads and sets the global as the helper does, once
+(set cnt 0)
+((fn [cnt] (list cnt (at (select {r: (hw v) from: t}) 'r))) 100) -- (list 100 [2 3 4])
+cnt -- 1
+(set cnt 0)
+((fn [] (let k 1000) (at (select {r: (hvk v) from: t}) 'r))) -- [11 12 13]
+cnt -- 1
+((fn [] (let hn9 (fn [y] (concat y 7))) (at (select {r: (hwn v) from: t}) 'r))) -- [1 2 3 9]
