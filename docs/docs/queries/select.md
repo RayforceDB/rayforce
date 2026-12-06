@@ -982,7 +982,9 @@ when that error follows from the expressions and the types of the columns:
 a `type`, `arity`, `name`, `rank` or `nyi` error, with the text a table of
 one row gives. No rows means an empty table (a parted table whose
 partitions are empty included), or a `where:` that keeps none, keyless or
-under `by:`. A valid select answers as before.
+under `by:`. So does an `update`, with `by:` or without, a `delete`, and
+the `count` of a select, over an empty table. A valid query answers as
+before.
 
 ```lisp
 (set t (table [n s g] (list [1 2] ["a" "b"] ['p 'q])))
@@ -993,6 +995,9 @@ under `by:`. A valid select answers as before.
 (select {r: (foo n) from: z})              ; name: 'foo' undefined
 (select {r: (+ n 1) from: z by: g})        ; r is an empty LIST, as before
 (select {r: (prior - n) from: z})          ; r is empty, as before
+(update {r: (+ s 1) from: z by: g})        ; type: cannot add str and i64
+(delete {from: z where: (== (+ n "a") 1)}) ; type, as over t
+(count (select {from: z where: (== (upper n) 'a)}))   ; type, as over t
 ```
 
 The select is run once more, as it is, over a table of one row: each
@@ -1031,9 +1036,15 @@ first: with a `BOOL` column `b`, `(select {from: z where: (xbar 1 b)})`
 raises the `type` error a row of `true` gives, while over rows holding a
 `false` the same select raises the `domain` error of its zero bucket.
 
-Some routes still answer over no rows where the same query over rows
-raises: `count` of a select, `update`, `update` with `by:`, and `delete`
-([#2075](https://github.com/RayforceDB/rayforce/issues/2075)).
+An `update`, a `delete` and the `count` of a select over an empty table
+are run once more the same way, over a table of their own: the run writes
+no named table, and when it raises, the query raises before it writes. The
+rules above hold for each: a query whose clauses are all names or
+constants is not run again, and one with an effect, a branch a value
+chooses, a value read as a key, a name, a type or a pattern, or a `LIST`
+column (but `name` and `arity`) answers as before. Under a `where:` that
+keeps none of a table's rows, an `update`, a `delete` and the `count` of a
+select evaluate their clauses over the rows already, and raise as they do.
 
 ### Filter + Group-by
 
@@ -1139,7 +1150,7 @@ All clauses can be combined. They apply in this order: `where:` → `by:` / proj
 
 ## Update
 
-The `update` form modifies columns in-place on a quoted table variable. It supports the same `where:` and `by:` clauses as `select`.
+The `update` form modifies columns in-place on a quoted table variable. It supports the same `where:` and `by:` clauses as `select`. Over an empty table it raises the error it raises over rows, as a select does (see [Queries over no rows](#queries-over-no-rows)).
 
 ### Column Mutation
 
@@ -1339,7 +1350,10 @@ See [Query Operations](../language/functions.md#query-operations) for the full l
 
 ## Delete Rows
 
-To remove rows matching a predicate, use `select` with the inverse condition:
+`(delete {from: 't where: p})` removes the rows `p` matches; over an empty
+table it raises the error its `where:` raises over rows (see [Queries over
+no rows](#queries-over-no-rows)). To keep a table's rows by the inverse
+condition instead, use `select`:
 
 ```lisp
 (set t (table [x y] (list [1 2 3 4] [A B C D])))

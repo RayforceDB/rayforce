@@ -1,0 +1,32 @@
+;; @requires: posix
+;; A parted table whose parts hold no rows: an update, with by: or
+;; without, a delete and the count of a select give the error the same
+;; query gives over rows (#2075), as a select does (#2052).
+
+(.sys.exec "rm -rf rf_test_eq2075 rf_test_eq2075e")
+(set T (table [n s k] (list [1 2] ["a" "b"] [1 2])))
+(.db.splayed.set "rf_test_eq2075/2024.01.01/t/" T)
+(.db.splayed.set "rf_test_eq2075/2024.01.02/t/" T)
+(.db.splayed.set "rf_test_eq2075e/2024.01.01/t/" (take T 0))
+(.db.splayed.set "rf_test_eq2075e/2024.01.02/t/" (take T 0))
+(set P (.db.parted.get "rf_test_eq2075/" 't))
+(set E (.db.parted.get "rf_test_eq2075e/" 't))
+(set M (fn [q] (try (eval q) (fn [e] (at e 'msg)))))
+
+(update {r: (+ s 1) from: P}) !- type
+(update {r: (+ s 1) from: E}) !- type
+(update {r: (+ s 1) from: P by: k}) !- type
+(update {r: (+ s 1) from: E by: k}) !- type
+(update {r: (upper date) from: E}) !- type
+(M (quote (update {r: (upper date) from: E}))) -- (M (quote (update {r: (upper date) from: P})))
+(count (select {from: P where: (== (upper n) 'a)})) !- type
+(count (select {from: E where: (== (upper n) 'a)})) !- type
+(delete {from: P where: (== (+ date "a") 1)}) !- type
+(delete {from: E where: (== (+ date "a") 1)}) !- type
+
+;; Valid: the answers over no rows are as before.
+(count (update {r: (+ n 1) from: E})) -- 0
+(count (update {r: (+ date 1) from: E by: k})) -- 0
+(count (select {from: E where: (> n 1)})) -- 0
+
+(.sys.exec "rm -rf rf_test_eq2075 rf_test_eq2075e")
