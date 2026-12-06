@@ -130,10 +130,13 @@ does, they still do: with `s` a symbol column, `(str-find 'x s)` there is the
 ([#2043](https://github.com/RayforceDB/rayforce/issues/2043)). They still
 answer one row at a time: where the inlined body applies the verb to the
 whole column, the per-row helper can give another value or no error, as
-`(str-find s c)` and `(in 'x s)` do, and other verbs see the cell alone,
-`(count s)` giving 1 for each row
-([#2047](https://github.com/RayforceDB/rayforce/issues/2047)). A cell the
-helper keeps or returns is an ordinary value once the call returns.
+`(str-find s c)` and `(in 'x s)` do. A helper whose body applies a
+whole-column verb or an aggregate to a column it reads by name, `(count s)`,
+`(reverse n)`, `(sum n)`, is not called per row: it runs once over the whole
+column, as the inlined body does
+([#2047](https://github.com/RayforceDB/rayforce/issues/2047), see
+[whole-column projections](../queries/select.md#whole-column-projections)). A
+cell the helper keeps or returns is an ordinary value once the call returns.
 
 ```lisp
 (set price 100)
