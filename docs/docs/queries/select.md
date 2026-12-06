@@ -699,19 +699,51 @@ inside arithmetic or an `if` too, and beside outputs that read the rows
 bound to `2` over three rows, `(* (sum c) 2)` is one row, `12` (`0` over no
 row), as an aggregate of the rows inside arithmetic is; `{a: (sum c) r: (* a
 2)}` is `6` and `12`; `(+ (sum c) n)` adds `6` to each row's `n`, and under
-a `where:` keeping two rows adds `4`. A null spreads as the aggregate takes
-it: `(sum 0Nl)` is `0` and `(min 0Nl)` is `0Nl`. Two forms keep the answer
-they gave before this rule: an aggregate passed to a lambda or a helper,
-`(f (sum c))`, whose use of it shows only when it runs, and an aggregate of
-a string, which beside outputs that read the rows is read as its
-characters. An output that runs a helper `hx` but names no column,
-`(+ (hx 1) (sum c))`, keeps its one row alone, `3`; beside an output the
-evaluator answers it reads the spread value like the rest, `7` on each
-row. A select whose outputs read no row but whose `asc:` or `desc:` names
-a column that is no output keeps its answer: `(* (sum c) 2)` with `desc: n`
-is `4` on each row, sorted by `n`, and `(count 7)` with `desc: n` is the
-schema error a one-row answer sorted by a column it does not hold gives,
-as `(sum n)` with `desc: n` is.
+a `where:` keeping two rows adds `4`. Beside outputs that read the rows, an
+output holding such an aggregate keeps the shape any output holding an
+aggregate has ([#2045](https://github.com/RayforceDB/rayforce/issues/2045)):
+when the evaluator assembles it, a vector as long as the kept rows is its
+column, and a vector of any other length is the length error. Over three
+rows `(take [1] (count t))` beside `a` is `[1 1 1]`, one `1` a row, and
+`(take [1] (sum k))` with `k` bound to `3` is the length error;
+`(take [1] 3)`, with no aggregate, is `[1 1 1]` in every row. Arithmetic or
+an `if` over a vector literal beside such an aggregate is computed from the
+aggregate's value: a vector as long as the table is read as its rows and
+one of another length is the ragged `domain` error. Under a `where:`
+keeping two of three rows, `(+ [1 2 3] (count t))` is `[5 6]`, the kept
+rows `[2 3]` plus `3`, and `(if (> (count t) 1) [1 2 3] [4 5 6])` is `[2
+3]`; `(+ [1 2] (count t))` is the ragged error. Over three rows `(if (>
+(count t) 5) [1 2] 0)` beside `a` is the ragged error too, though its
+vector arm is not taken. `(+ [1 2 3] (count v3))`, with `v3` a global of
+three values, is `[4 5]`: `v3` is read as the table's rows, so its count is
+the kept rows', `2`, added to `[2 3]`. Before this rule these forms
+answered by how the aggregate was spelled: `(+ [1 2 3] (count t))` was the
+length error, `(+ [1 2] (count t))` under the `where:` was `[4 5]` and the
+`if` beside `a` was `[0 0 0]`, while `(+ [1 2 3] (count v3))` was `[4 5]`
+as now. The same literal plus `(count v3)` standing alone under a `where:`
+keeps every row of the literal but counts the kept rows
+([#2088](https://github.com/RayforceDB/rayforce/issues/2088)).
+Over a parted table with a `where:`, a select whose aggregate reads a
+vector, a name's or a literal's, as an operand of an elementwise call is
+not split this way: the vector follows the rule for vectors below, read
+against the table's rows, so `(take [1] (count v3))` with `v3` as long as
+the table counts the kept rows. When only an output beside the aggregate
+reads such a vector, the aggregate takes the count of the kept rows and the
+select runs over the partitions (under a `where:` with an effect, over the
+rows in memory, the `where:` run once), giving the answer a table in memory
+gives.
+A null spreads as the aggregate takes it: `(sum 0Nl)` is `0` and `(min
+0Nl)` is `0Nl`. Two forms keep the answer they gave before this rule: an
+aggregate passed to a lambda or a helper, `(f (sum c))`, whose use of it
+shows only when it runs, and an aggregate of a string, which beside outputs
+that read the rows is read as its characters. An output that runs a helper
+`hx` but names no column, `(+ (hx 1) (sum c))`, keeps its one row alone,
+`3`; beside an output the evaluator answers it reads the spread value like
+the rest, `7` on each row. A select whose outputs read no row but whose
+`asc:` or `desc:` names a column that is no output keeps its answer: `(*
+(sum c) 2)` with `desc: n` is `4` on each row, sorted by `n`, and `(count
+7)` with `desc: n` is the schema error a one-row answer sorted by a column
+it does not hold gives, as `(sum n)` with `desc: n` is.
 
 `count` of an atom that reads no column is the exception: it counts the
 atom, not the rows, since the atom is no column. The atom is a number, a

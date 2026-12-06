@@ -23413,6 +23413,33 @@ static int select_fallback_has_agg(ray_t* expr) {
     return 0;
 }
 
+/* The hidden names the keyless bind (select_plan_scalar_agg_bind, #2005)
+ * gave the aggregates it took first, while the select it then runs plans:
+ * an output that reads one of them held that aggregate, and keeps the
+ * shape an output holding an aggregate has (#2045): a vector of the kept
+ * rows' length is its column, another length the length error, as
+ * (take [1] (count t)) gave [1 1 1] over three rows, not [1 1 1] in each. */
+static _Thread_local const int64_t* g_bound_aggs;
+static _Thread_local int g_n_bound_aggs;
+static bool expr_reads_bound_agg(ray_t* e, int depth) {
+    if (!e || depth > 64) return false;
+    if (e->type == -RAY_SYM) {
+        if (e->attrs & ATTR_QUOTED) return false;
+        for (int i = 0; i < g_n_bound_aggs; i++) if (g_bound_aggs[i] == e->i64) return true;
+        return false;
+    }
+    if (e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len == 0) return false;
+    ray_t** el = (ray_t**)ray_data(e);
+    if (select_alias_skip_form(el[0])) return false;
+    for (int64_t i = 0; i < e->len; i++)
+        if (expr_reads_bound_agg(el[i], depth + 1)) return true;
+    return false;
+}
+/* select_fallback_has_agg, an aggregate the bind took first counted */
+static int select_fallback_has_agg_bound(ray_t* expr) {
+    return select_fallback_has_agg(expr) || (g_n_bound_aggs > 0 && expr_reads_bound_agg(expr, 0));
+}
+
 /* 1 when the leaves of `expr` are atom literals and the names in `scalars`,
  * the earlier outputs already known to be one value; `*via` is set when a
  * name was among them.  A column, a global, a vector literal or a lambda,
@@ -27359,6 +27386,47 @@ static ray_t* parted_rows_table(ray_t* tbl) {
  * NULL when the query is not such a select; else its result, or an error. */
 static bool expr_names_output(ray_t* e, ray_t* outs, int depth);
 static bool where_names_missing_col(ray_t* where, ray_t* tbl);
+
+/* Does `e`, an aggregate of an argument that reads no column or an
+ * output, read a vector of other than one value (a name's, a literal)
+ * where a column would be, an operand of an elementwise call?  The
+ * free-vector rule reads it against the table's rows, a vector as long as
+ * the table its rows.  Over a parted table with a where:, the split and
+ * the bind (#2005) give the aggregates the rows the where: keeps, which
+ * are no frame for it (a vector of the table's length is not one of the
+ * kept rows'), so they leave such a select as it is written (#2045); for
+ * an output beside the aggregates, the bind takes only the kept rows'
+ * count and runs the select over the partitions with its where:. */
+static bool free_vec_in(ray_t* e, ray_t* tbl, int depth, bool arms);
+static bool agg_reads_free_vec(ray_t* e, ray_t* tbl, int depth) { return free_vec_in(e, tbl, depth, false); }
+
+/* `arms`: an if's operands too, whose arms read the vector as rows */
+static bool free_vec_in(ray_t* e, ray_t* tbl, int depth, bool arms) {
+    if (!e || depth > 64) return false;
+    ray_t* b = NULL;
+    if (e->type == -RAY_SYM) {
+        int64_t s = e->i64;
+        if ((e->attrs & ATTR_QUOTED) || tbl_has_col(tbl, s) || ray_sym_is_dotted(s)) return false;
+        b = ray_env_get(s);
+    } else if (e->type > 0 && e->type != RAY_LIST) {
+        b = e;
+    } else if (e->type == RAY_LIST && !(e->attrs & ATTR_QUOTED) && e->len == 2) {
+        ray_t** el = (ray_t**)ray_data(e);   /* (quote vec), as inlining writes a global */
+        if (el[0] && el[0]->type == -RAY_SYM && !(el[0]->attrs & ATTR_QUOTED) &&
+            el[0]->i64 == ray_sym_intern("quote", 5) && el[1] && el[1]->type > 0 &&
+            el[1]->type != RAY_LIST)
+            b = el[1];
+    }
+    if (b) return ray_is_vec(b) && ray_len(b) != 1;
+    if (e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len < 2) return false;
+    ray_t** el = (ray_t**)ray_data(e);
+    if (select_alias_skip_form(el[0]) ||
+        (!head_reads_rows_elementwise(e) && !(arms && ray_is_cond_fn(walk_head_form(el[0]))))) return false;
+    for (int64_t i = 1; i < e->len; i++)
+        if (free_vec_in(el[i], tbl, depth + 1, arms)) return true;
+    return false;
+}
+
 static ray_t* select_plan_scalar_agg_split(ray_t* dict, ray_t* tbl, unsigned plan) {
     if (dict_get(dict, "by") || dict_get(dict, "nearest")) return NULL;
     ray_t* keys = ray_dict_keys(dict);
@@ -27433,6 +27501,14 @@ static ray_t* select_plan_scalar_agg_split(ray_t* dict, ray_t* tbl, unsigned pla
                 int64_t cref;
                 if (select_clause_key(rid, sym_cell_runtime_id(keys, i))) continue;
                 counts = collect_col_refs_walk(((ray_t**)ray_data(vals))[i], tbl, &cref, 1, 0, true) == 0;
+            }
+            /* an aggregate that reads a free vector: as written */
+            for (int h = 0; w && h < n_hidden; h++)
+                if (agg_reads_free_vec(hexprs[h], tbl, 0)) goto done;
+            for (int64_t i = 0; w && i < nd; i++) {
+                ray_t* v = ((ray_t**)ray_data(vals))[i];
+                if (!select_clause_key(rid, sym_cell_runtime_id(keys, i)) && is_agg_expr(v) &&
+                    agg_reads_free_vec(v, tbl, 0)) goto done;
             }
             kept = counts && !w ? parted_rows_table(tbl) : NULL;
             if (!kept) kept = parted_kept_rows(dict, tbl, w, counts);
@@ -28326,8 +28402,19 @@ static ray_t* select_plan_scalar_agg_bind(ray_t* dict, ray_t* tbl, unsigned plan
             ray_t* v = ((ray_t**)ray_data(vals))[i];
             whole = !select_clause_key(rid, sym_cell_runtime_id(keys, i)) && query_may_run(v, tbl, 0);
         }
+        /* an aggregate that reads a free vector: as written */
+        for (int h = 0; where && h < n; h++)
+            if (agg_reads_free_vec(hx[h], tbl, 0)) { ray_release(nv); return NULL; }
+        /* an output that reads one reads it against the table's rows: the
+         * route of a running function, the kept rows' count and then the
+         * select over the partitions with its where:, or under a where:
+         * with an effect the rows in memory, the where: run once */
+        for (int64_t i = 0; where && i < nd && !whole; i++)
+            whole = !select_clause_key(rid, sym_cell_runtime_id(keys, i)) &&
+                    free_vec_in(((ray_t**)ray_data(vals))[i], tbl, 0, true);
+        bool pure_where = where && whole && query_inline_pure(where, 0);
         if (!where) ksrc = parted_rows_table(tbl);
-        else if (whole && query_inline_pure(where, 0)) ksrc = parted_kept_rows(dict, tbl, where, true);
+        else if (pure_where) ksrc = parted_kept_rows(dict, tbl, where, true);
         if (ksrc) {
             where = NULL;   /* the outer select keeps its where: */
         } else if (where || !whole) {
@@ -28454,8 +28541,15 @@ static ray_t* select_plan_scalar_agg_bind(ray_t* dict, ray_t* tbl, unsigned plan
         }
         ray_t* outer = ok ? ray_dict_new(ok, nv) : NULL;
         nv = NULL;
+        /* an output reading one of the names held that aggregate */
+        const int64_t* pb = g_bound_aggs;
+        int pn = g_n_bound_aggs;
+        g_bound_aggs = hn;
+        g_n_bound_aggs = n;
         if (ok) result = outer && !RAY_IS_ERR(outer)
                ? ray_select_impl(&outer, 1, plan | SELECT_SCALAR_AGGS_SPLIT) : outer;
+        g_bound_aggs = pb;
+        g_n_bound_aggs = pn;
         if (outer && !RAY_IS_ERR(outer)) ray_release(outer);
     }
     ray_env_pop_scope();
@@ -38672,7 +38766,7 @@ by_dict_done:
                         kid == take_id || kid == asc_id || kid == desc_id ||
                         kid == nearest_id) continue;
                     ray_t* e = dict_elems[i + 1];
-                    int has_agg = select_fallback_has_agg(e);
+                    int has_agg = select_fallback_has_agg_bound(e);
                     /* fold over a column, at of one at a one-value index:
                      * one value of the (kept) column, as an aggregate is
                      * (#1429) */
@@ -38719,7 +38813,8 @@ by_dict_done:
                     ray_t* expr = dict_elems[i + 1];
                     /* a verb below the top (#1654): its value may be one
                      * value, `(at (reverse c) 0)`, taken as such below */
-                    int nested_whole = !select_fallback_has_agg(expr) &&
+                    int expr_agg = select_fallback_has_agg_bound(expr);
+                    int nested_whole = !expr_agg &&
                                        !is_whole_column_projection(expr, tbl) &&
                                        expr_nests_whole_verb(expr, tbl, 0);
                     /* a helper whose body aggregates its argument: over the
@@ -38745,7 +38840,7 @@ by_dict_done:
                                       (is_whole_column_projection(expr, tbl) || nested_whole));
                     int one_value = !whole_verb &&
                                     (!any_row_proj ||
-                                     (select_fallback_has_agg(expr) && !expr_refs_row_column(expr, tbl)) ||
+                                     (expr_agg && !expr_refs_row_column(expr, tbl)) ||
                                      (ray_is_atom(expr) && expr->type != -RAY_SYM));
                     bool scalar_col = false;
                     /* A row column mixed with an aggregate in one
@@ -38802,10 +38897,9 @@ by_dict_done:
                                  * bound as one-row columns, and over the whole
                                  * column `(til m)` saw `[6]`, not 6 (#698). */
                                 int at_row0 = one_value && !whole_verb &&
-                                              !ray_is_atom(expr) &&
-                                              !select_fallback_has_agg(expr);
+                                              !ray_is_atom(expr) && !expr_agg;
                                 col = at_row0 ? eval_expr_per_row_impl(expr, eval_tbl, 1)
-                                    : (one_value && !whole_verb && select_fallback_has_agg(expr)) || helper_agg
+                                    : (one_value && !whole_verb && expr_agg) || helper_agg
                                     ? eval_whole_edge_skip(expr, eval_tbl)   /* #1674, #1673 */
                                     : (whole_verb || one_value)
                                     ? eval_expr_whole_column_impl(expr, eval_tbl)
