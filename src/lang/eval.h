@@ -164,6 +164,16 @@ enum {
                        * OP_CALL2 and OP_CALLN check the head's kind and
                        * take OP_CALLF's general call for any other value */
     OP_LOADB_W,       /* OP_LOADB with a 2-byte constant pool index */
+    OP_SYMHEAD,       /* after a call head that is not a name (#2026):
+                       * operands 2-byte constant index of the call's AST,
+                       * 2-byte constant index of the I64 vector of locals
+                       * to bind, 2-byte signed jump.  Any head but a symbol
+                       * stays and the call goes on.  A symbol is popped and
+                       * the call, with the symbol as a literal head and its
+                       * arguments as written, runs on the tree walker with
+                       * the locals bound as an OP_SCOPE_EVAL window does;
+                       * the result is pushed and the code jumps past the
+                       * compiled arguments and call */
     OP__COUNT
 };
 
