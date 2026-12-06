@@ -77,6 +77,33 @@ so `m: (max vals)` is `(max price)`.
 (select {from: t by: sym notional: (sum (* price volume)) nn: (+ notional 1)})
 ```
 
+A builtin over such a value is that group's direct call: `r: (substr
+"abcdefgh" (max n) 3)` is, for each group, `substr` of the atom text with
+that group's maximum as the start, one text per group, as `update` gives
+for each of the group's rows. The same holds for every builtin given a
+group's value in an argument it takes whole rather than row by row:
+`substr`'s start or length, `replace`'s pattern or replacement, the needle
+of `str-find` beside a text that holds no aggregate, the set of `in` and
+`not-in`, the index of `at` into a text atom, and the source of `at` when
+it is the group's value. Called directly, through an alias or in a lambda
+written in place, each group answers as the direct call on its own values,
+so `r: (in 2 (max n))` is `true` in a group whose maximum is `2`, and
+`r: (at "abcdefgh" (max n))` is that group's character, and so is an `and`
+or an `or` holding such a call: `r: (and (> (count n) 1) (in 2 (max n)))`
+is each group's direct call, a `B8` column with no value when there is no
+group, while a row-wise `and` or `or`, `(and (> n 1) (< n 5))`, gives a `B8`
+vector per group and an empty list when there is none. An `and` or an `or`
+that stops at an operand holding no aggregate,
+`r: (and false (> (max n) 2))`, gives that boolean for every group, also a
+`B8` column over no group, when each operand before it calls only builtins
+that read each group's value as its own, with each helper read as its body
+written in place: `(or (f true) (> (max n) 2))` with `f` the identity is
+`(or true ...)`, and statements before a helper's value run once where it is
+read. One value from anything else keeps the `domain` error: a recursive
+helper, or an operand it reaches that reads every group's value at once, as
+`(and true (g (max n)))` does with `g` bound to `(fn [v] (in 4 v))`
+([#2106](https://github.com/RayforceDB/rayforce/issues/2106)).
+
 Three rules follow from an alias being one value per group. Inside an
 aggregate's argument a name that is a source column is always the source
 column, so `s: (sum s) mx: (max s)` takes the maximum of the rows, not of a

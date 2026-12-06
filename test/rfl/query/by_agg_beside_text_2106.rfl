@@ -1,0 +1,138 @@
+;; Under by:, a builtin given the groups' aggregates in an argument it does
+;; not read row by row answers per group as the direct call on that group
+;; does (#2106): substr's start or length, replace's pattern or replacement,
+;; str-find's needle beside a text holding no aggregate, the set of in and
+;; not-in, and at's index into a text or its source; and an and or an or
+;; that stops at an operand holding no aggregate gives that boolean for
+;; every group.  They raised type or domain, where an alias of the builtin,
+;; a lambda written in place, update and each group's direct call answer.
+(set T (table [y x f i k j s] (list ['abcdefgh 'ijklmnop 'qrstuvwx 'yz] [1 2 3 4] [1.0 2.0 3.0 4.0] (as 'I32 [1 2 3 4]) [1 1 2 2] ['a 'b 'a 'b] ["ab" "x" "cd" "b"])))
+(at (select {r: (substr "abcdefgh" (max x) 3) from: T by: k}) 'r) -- (list (substr "abcdefgh" 2 3) (substr "abcdefgh" 4 3))
+(at (select {r: (substr "abcdefgh" (max x) 3) from: T by: k}) 'r) -- ["bcd" "def"]
+(at (select {r: (substr "abcdefgh" (sum x) 2) from: T by: j}) 'r) -- ["de" "fg"]
+(at (select {r: (substr "abcdefgh" (first x) (max x)) from: T by: [k j]}) 'r) -- ["a" "bc" "cde" "defg"]
+(at (select {r: (substr "abcdefgh" 1 (max x)) from: T by: k}) 'r) -- ["ab" "abcd"]
+(at (select {r: (substr "abcdefgh" (max f) 2) from: T by: k}) 'r) -- ["bc" "de"]
+(at (select {r: (substr "abcdefgh" (max i) 2) from: T by: k}) 'r) -- ["bc" "de"]
+(at (select {r: (substr "abcdefgh" (max x) 3.0) from: T by: k}) 'r) -- ["bcd" "def"]
+(at (select {r: (substr "abcdefgh" (- (max x) 1) 3) from: T by: k}) 'r) -- ["abc" "cde"]
+(at (select {r: (substr "abcdefgh" (count x) 3) n: (count x) from: T where: (> x 1) by: k}) 'r) -- ["abc" "bcd"]
+;; a null start or length, written or in a vector of one value: empty per group
+(substr "abcdefgh" 2 [0Nl]) -- ""
+(at (select {r: (substr "abcdefgh" (max x) 0Nl) from: T by: k}) 'r) -- ["" ""]
+(at (select {r: (substr "abcdefgh" (sum x) [0Nl]) from: T by: k}) 'r) -- ["" ""]
+(at (select {r: (substr "abcdefgh" 0Nl (max x)) from: T by: k}) 'r) -- ["" ""]
+(at (update {r: (substr "abcdefgh" (sum x) [0Nl]) from: T by: k}) 'r) -- ["" "" "" ""]
+;; a symbol text: one symbol per group, as update gives per row
+(at (select {r: (substr 'abcdefgh 2 (max x)) from: T by: k}) 'r) -- ['bc 'bcde]
+(at (update {r: (substr 'abcdefgh 2 (max x)) from: T by: k}) 'r) -- ['bc 'bc 'bcde 'bcde]
+;; the routes agree: an alias of substr, a lambda in place, an outer call,
+;; beside another output
+(set ss substr)
+(at (select {r: (ss "abcdefgh" (max x) 3) from: T by: k}) 'r) -- ["bcd" "def"]
+(at (select {r: ((fn [a] (substr "abcdefgh" a 3)) (max x)) from: T by: k}) 'r) -- ["bcd" "def"]
+(at (select {r: (upper (substr "abcdefgh" (max x) 3)) from: T by: k}) 'r) -- ["BCD" "DEF"]
+(at (select {m: (max x) r: (substr "abcdefgh" (max x) 3) from: T by: k}) 'r) -- ["bcd" "def"]
+(at (update {r: (substr "abcdefgh" (max x) 3) from: T by: k}) 'r) -- ["bcd" "bcd" "def" "def"]
+;; the other builtins that read one argument row by row
+(at (select {r: (replace "abcabc" (first s) "z") from: T by: k}) 'r) -- ["zczc" "abcabc"]
+(at (select {r: (replace "abcabc" "a" (first s)) from: T by: k}) 'r) -- ["abbcabbc" "cdbccdbc"]
+(at (select {r: (str-find "abcdefgh" (first s)) from: T by: k}) 'r) -- [0 2]
+(at (select {r: (str-find "abcdefgh" (first s)) n: (count x) from: T where: (> x 1) by: k}) 'r) -- [0Nl 2]
+(at (select {r: (at "abcdefgh" (max x)) from: T by: k}) 'r) -- ["c" "e"]
+(at (select {r: (at (first s) 0) from: T by: k}) 'r) -- ["a" "c"]
+(set TX "abcdefgh")
+(at (select {r: (at TX (max x)) from: T by: k}) 'r) -- ["c" "e"]
+(at (select {r: (in 2 (max x)) from: T by: k}) 'r) -- [true false]
+(at (select {r: (not-in 2 (max x)) from: T by: k}) 'r) -- [false true]
+(at (select {r: (in 2 (max x)) from: T by: [k j]}) 'r) -- [false true false false]
+(set ai in)
+(at (select {r: (ai 2 (max x)) from: T by: k}) 'r) -- [true false]
+(at (update {r: (at "abcdefgh" (max x)) from: T by: k}) 'r) -- ["c" "c" "e" "e"]
+;; read row by row, the post-pass answers as before
+(at (select {r: (at [10 20 30 40 50] (max x)) from: T by: k}) 'r) -- [30 50]
+(at (select {r: (in (max x) [2 3]) from: T by: k}) 'r) -- [true false]
+(at (select {r: (str-find (first s) "b") from: T by: k}) 'r) -- [1 0Nl]
+(at (select {r: (and true (> (max x) 2)) from: T by: k}) 'r) -- [false true]
+;; and/or stopping at an operand that holds no aggregate: that boolean for
+;; every group, typed B8 over no group; going on, the post-pass answers as
+;; before
+(at (select {r: (or true (> (max x) 2)) from: T by: k}) 'r) -- [true true]
+(at (select {r: (and false (> (max x) 2)) from: T by: k}) 'r) -- [false false]
+;; a helper is read as its body written in place: the identity's true
+;; stops the or as true does, and (and false (f3 ..)) stops at false
+(set fy (fn [a] a))
+(at (select {r: (or (fy true) (> (max x) 2)) from: T by: k}) 'r) -- [true true]
+(set f3 (fn [v] (in 4 v)))
+(at (select {r: (and false (f3 (max x))) from: T by: k}) 'r) -- [false false]
+;; statements before a helper's value run once where it is read (#2074),
+;; and its value stops the or as the identity's does
+(set N 0)
+(set fx (fn [a] (set N (+ N 1)) a))
+(at (select {r: (or (fx true) (> (max x) 2)) from: T by: k}) 'r) -- [true true]
+N -- 1
+;; one boolean from anything else, a helper not written in place (here a
+;; recursive one) or a helper's call alone, keeps the error
+(set fr (fn [a] (if a a (fr true))))
+(select {r: (or (fr true) (> (max x) 2)) from: T by: k}) !- domain
+(select {r: (f3 (max x)) from: T by: k}) !- domain
+;; an operand it reaches whose builtins read every group's value at once
+;; (here in's set, a helper's argument) would give one boolean over every
+;; group: it keeps the error, before or after the stop is decided
+(select {r: (and true (f3 (max x))) from: T by: k}) !- domain
+(select {r: (or false (f3 (max x))) from: T by: k}) !- domain
+(set f4 (fn [v] (not-in 2 v)))
+(select {r: (and true (f4 (max x))) from: T by: k}) !- domain
+(select {r: (or (f3 (max x)) true) from: T by: k}) !- domain
+(at (select {r: (and false (> (max x) 2)) n: (count x) from: T where: (> x 1) by: k}) 'r) -- [false false]
+(set TE (select {from: T where: (> x 100)}))
+(at (select {r: (and true (> (max x) 2)) from: TE by: k}) 'r) -- (as 'B8 [])
+(at (select {r: (and true (> (max x) 2)) n: (count x) from: TE by: k}) 'r) -- (as 'B8 [])
+(at (select {r: (and false (> (max x) 2)) from: TE by: k}) 'r) -- (as 'B8 [])
+(at (select {r: (or true (> (max x) 2)) from: T where: (> x 100) by: k}) 'r) -- (as 'B8 [])
+;; an and or an or holding such a builtin over the groups' aggregates reads
+;; it per group, as each group's direct call does, B8 over no group
+(set U (table [k x] (list [1 1 2 2 3] [1 2 3 4 0])))
+(at (select {r: (and (> (count x) 1) (in 2 (max x))) from: U by: k}) 'r) -- [true false false]
+(at (select {r: (or (> (count x) 1) (in 2 (max x))) from: U by: k}) 'r) -- [true true false]
+(at (select {r: (and (> (count x) 1) (not-in 2 (max x))) from: U by: k}) 'r) -- [false true false]
+(at (select {r: (and (> (count x) 1) (== "c" (at "abcdefgh" (max x)))) from: U by: k}) 'r) -- [true false false]
+(at (select {r: (and (> (count x) 1) (in 2 (max x))) from: U where: (> x 100) by: k}) 'r) -- (as 'B8 [])
+(at (select {r: (and (> (count x) 1) (in 2 (max x))) n: (count x) from: U where: (> x 100) by: k}) 'r) -- (as 'B8 [])
+;; a row-wise and or or gives a B8 vector per group, a LIST column, and
+;; keeps the empty LIST over no group
+(set UE (select {from: U where: (> x 100)}))
+(at (select {r: (and (> x 1) (< x 5)) from: U by: k}) 'r) -- (list [false true] [true true] [false])
+(type (at (select {r: (and (> x 1) (< x 5)) from: UE by: k}) 'r)) -- 'LIST
+(type (at (select {r: (or (> x 1) (< x 5)) from: UE by: k}) 'r)) -- 'LIST
+(type (at (select {r: (and (> x 1) (< x 5)) from: U where: (> x 100) by: k}) 'r)) -- 'LIST
+(type (at (select {r: (and (> x 1) (< x 5)) c: (count x) from: UE by: k}) 'r)) -- 'LIST
+(type (at (select {r: (and true (> x 1)) from: UE by: k}) 'r)) -- 'LIST
+(type (at (select {r: (and (> (count x) 1) (in 2 (max x))) from: UE by: k}) 'r)) -- 'B8
+;; a column of the alias's name is what the head calls, on every route (one
+;; group: substr would answer it, one text, which is no column of groups)
+(set V (table [k x ss] (list [1 1] [1 2] [10 20])))
+(select {r: (ss "abcdefgh" (max x) 2) from: V by: k}) !- type
+(update {r: (ss "abcdefgh" (max x) 2) from: V by: k}) !- type
+(select {r: (ss "abcdefgh" x 2) from: V}) !- type
+;; a symbol is no source at reads, on every route
+(select {r: (at 'abcdefgh (max x)) from: T by: k}) !- type
+(update {r: (at 'abcdefgh (max x)) from: T by: k}) !- type
+;; a whole-column verb over an aggregate still runs over the groups' values
+(at (select {r: (deltas (max x)) from: T by: k}) 'r) -- [0Nl 2]
+;; a text of the rows answers as before, now on the per-group route: each
+;; group's slice beside its value
+(at (select {r: (substr y 1 (max x)) from: T by: k}) 'r) -- (list ['ab 'ij] ['qrst 'yz])
+(at (select {r: (substr (first y) (max x) 3) from: T by: k}) 'r) -- ['bcd 'tuv]
+;; a column beside the group's value answers as before: one value per row
+;; of each group
+(at (select {r: (and (> x 1) (> (max x) 2)) from: T by: k}) 'r) -- (list [false false] [true true])
+(at (select {r: (or (> x 1) (> (max x) 2)) from: T by: k}) 'r) -- (list [false true] [true true])
+(at (select {r: (in x (max x)) from: T by: k}) 'r) -- (list [false true] [false true])
+;; a name rebound between queries is read as it is bound now
+(set rb substr)
+(at (select {r: (rb "abcdefgh" (max x) 3) from: T by: k}) 'r) -- ["bcd" "def"]
+(set rb (fn [t a b] (+ a b)))
+(at (select {r: (rb "abcdefgh" (max x) 3) from: T by: k}) 'r) -- [5 7]
+(set rb substr)
+(at (select {r: (rb "abcdefgh" (max x) 3) from: T by: k}) 'r) -- ["bcd" "def"]
