@@ -1,0 +1,74 @@
+;; #2065: a global name bound to in or not-in takes the membership rule of
+;; #2025, judged by the function object it holds.  The expression lowering
+;; of a query recognised in and not-in only by their names, so an alias went
+;; to the evaluator instead: with a number aggregate as the atom and an
+;; output named after the column beside it, it answered row by row, under
+;; by: (count (myin 1 n)) was a type error, and under a where: keeping no row
+;; a column on the left gave an empty list.  An alias now lowers as the
+;; builtin it holds and answers as in or not-in written by name.
+(set t (table [s n k] (list ['x 'b 'ax] [1 2 3] [1 1 2])))
+(set myin in)
+(set mynot not-in)
+(at (select {r: (myin (max n) n) n: n from: t}) 'r) -- [true true true]
+(at (select {r: (myin (max n) n) n: n from: t}) 'r) -- (at (select {r: (in (max n) n) n: n from: t}) 'r)
+(at (select {r: (mynot (max n) n) n: n from: t}) 'r) -- [false false false]
+(at (select {n: n r: (myin (min n) n) from: t}) 'r) -- (at (select {n: n r: (in (min n) n) from: t}) 'r)
+(at (select {r: (myin (min n) n) n: (+ n 1) from: t}) 'r) -- (at (select {r: (in (min n) n) n: (+ n 1) from: t}) 'r)
+(at (select {r: (not (myin (max n) n)) n: n from: t}) 'r) -- (at (select {r: (not (in (max n) n)) n: n from: t}) 'r)
+(at (select {r: (myin (max n) n) n: n from: t where: (> n 1)}) 'r) -- (at (select {r: (in (max n) n) n: n from: t where: (> n 1)}) 'r)
+(at (select {n: n r: (myin (first s) s) from: t}) 'r) -- (at (select {n: n r: (in (first s) s) from: t}) 'r)
+(at (select {r: (count (myin 1 n)) by: k from: t}) 'r) -- (at (select {r: (count (in 1 n)) by: k from: t}) 'r)
+(at (select {r: (mynot n [1 2]) from: t where: (> n 9)}) 'r) -- (at (select {r: (not-in n [1 2]) from: t where: (> n 9)}) 'r)
+;; over no rows: an empty table, as the written call
+(set E (take t 0))
+(at (select {n: n r: (myin (max n) n) from: E}) 'r) -- (at (select {n: n r: (in (max n) n) from: E}) 'r)
+(at (select {n: n r: (myin (max n) n) from: E}) 'r) -- []
+(at (select {r: (myin n [1 2]) from: E}) 'r) -- (at (select {r: (in n [1 2]) from: E}) 'r)
+(at (select {r: (count (myin 2 n)) by: k from: E}) 'r) -- (at (select {r: (count (in 2 n)) by: k from: E}) 'r)
+
+;; as before: the alias alone, as a where: filter, and a name a function's
+;; parameter or a let binds to in
+(at (select {r: (myin (max n) n) from: t}) 'r) -- [true true true]
+(at (select {from: t where: (myin n [1 2])}) 'n) -- [1 2]
+((fn [f] (at (select {r: (f (max n) n) m: n from: t}) 'r)) in) -- [false false true]
+((fn [] (let f in) (at (select {r: (f (max n) n) n: n from: t}) 'r))) -- [false false true]
+
+;; a column hides a global of the same name inside a query, so a global
+;; alias named like a column of the table is not taken: the head is the
+;; column, as in (s 0), in the lowering and in the membership rule alike
+(set u (table [s n g] (list ['x 'b 'ax] [1 2 3] ['p 'q 'p])))
+(set s in)
+(set g not-in)
+(at (select {r: (s 0) from: u}) 'r) !- type
+(at (select {r: (s n [1 2]) from: u}) 'r) !- type
+(at (select {r: (s (max n) n) n: n from: u}) 'r) !- type
+(at (select {r: (g n [1 2]) from: u}) 'r) !- type
+(at (select {r: (count (s n [1 2])) from: u by: g}) 'r) !- type
+(at (update {r: (s n [1 2]) from: u}) 'r) !- type
+(at (select {r: (s (max n) n) from: u}) 'r) !- type
+(at (select {r: (s 'x n) from: u}) 'r) !- type
+(at (update {r: (s 'x n) from: u where: (> n 1)}) 'r) !- type
+(at (select {r: (g 7 n) from: u}) 'r) !- type
+;; over a table without that column the alias is taken; a parameter of the
+;; name hides the column
+(at (select {r: (s 1 n) from: (table [n] (list [1 2 3]))}) 'r) -- [true true true]
+((fn [s] (at (select {r: (s 1 n) from: u}) 'r)) in) -- [true false false]
+;; in and not-in themselves are taken by name, as + is: a column named in
+;; or not-in leaves them as on dev, and only a one-argument call is the
+;; column's
+(set ui (table [in n] (list [1 2 3] [1 2 3])))
+(set un (table [not-in n] (list [1 2 3] [1 2 3])))
+(at (select {r: (in 1 n) from: ui}) 'r) -- [true true true]
+(at (select {r: (in n [1]) from: ui}) 'r) -- [true false false]
+(at (select {r: (in 1 n) m: (sum n) from: ui}) 'r) -- [true]
+(at (select {r: (in (max n) n) n: n from: ui}) 'r) -- [true true true]
+(at (update {r: (in (max n) n) from: ui}) 'r) -- [true true true]
+(at (update {r: (in 1 n) from: ui}) 'r) -- [true true true]
+(at (select {from: ui where: (in n [1 2])}) 'n) -- [1 2]
+(at (select {r: (count (in 1 n)) by: n from: ui}) 'r) -- [1 1 1]
+(at (select {r: (not-in 1 n) from: un}) 'r) -- [false false false]
+(at (select {r: (not-in (max n) n) n: n from: un}) 'r) -- [false false false]
+;; under by: the head in is the column, a type error, as on dev
+(at (select {r: (in 1 n) by: n from: ui}) 'r) !- type
+(at (select {r: (in 0) from: ui}) 'r) !- type
+((fn [in] (at (select {r: (in 1 n) from: ui}) 'r)) in) -- [true false false]

@@ -203,6 +203,8 @@ ray_t*    ray_env_query_only_head(int64_t sym_id);
  * every head: a bit per name, its id modulo 64, set while some such name
  * has it.  Kept where a global is bound, as the globals themselves are. */
 extern uint64_t g_env_member_mask;
+/* The bits of the names among them other than in and not-in themselves. */
+extern uint64_t g_env_member_alias_mask;
 /* Bind a local with a row-provenance flag (0 no, 1 rows, 2 unknown). */
 ray_err_t ray_env_set_local_rows(int64_t sym_id, ray_t* val, uint8_t rows);
 /* Provenance flag of the binding `sym_id` resolves to, or -1 if unbound. */

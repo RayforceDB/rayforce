@@ -1174,6 +1174,10 @@ static ray_err_t env_grow(void) {
  * from the value it held and the value it holds now, under the env lock. */
 static uint32_t g_env_member_cnt[64];
 uint64_t g_env_member_mask;
+/* The same for the aliases among them, the names other than the builtin's
+ * own (in, not-in), which a column of the same name hides in a query. */
+static uint32_t g_env_alias_cnt[64];
+uint64_t g_env_member_alias_mask;
 
 static inline bool env_is_member_fn(ray_t* v) {
     if (!v || v->type != RAY_BINARY) return false;
@@ -1181,21 +1185,44 @@ static inline bool env_is_member_fn(ray_t* v) {
     return f == (const void*)ray_in_eval_fn || f == (const void*)ray_not_in_fn;
 }
 
-/* The global `sym_id` held `old` and now holds `val` (either NULL:
- * unbound).  Two type tests unless one of them is a builtin. */
-static inline void env_member_move(int64_t sym_id, ray_t* old, ray_t* val) {
-    int d = (int)env_is_member_fn(val) - (int)env_is_member_fn(old);
-    if (d == 0) return;
+static void env_mask_count(uint32_t* cnt, uint64_t* mask, uint32_t b, int d) {
+    cnt[b] = (uint32_t)((int64_t)cnt[b] + d);
+    uint64_t m = __atomic_load_n(mask, __ATOMIC_RELAXED);
+    m = cnt[b] ? (m | UINT64_C(1) << b) : (m & ~(UINT64_C(1) << b));
+    __atomic_store_n(mask, m, __ATOMIC_RELEASE);
+}
+
+/* Is `v`, a member builtin, bound under a name other than its own?  The
+ * names are compared as text: nothing is interned under the env lock. */
+static bool env_member_alias(int64_t sym_id, ray_t* v) {
+    const char* own = ray_fn_name(v);
+    ray_t* nm = ray_sym_str(sym_id);
+    if (!own || !nm) return true;
+    size_t n = strlen(own);
+    return ray_str_len(nm) != n || memcmp(ray_str_ptr(nm), own, n) != 0;
+}
+
+__attribute__((noinline))
+static void env_member_count(int64_t sym_id, ray_t* old, ray_t* val, bool nv, bool no) {
     uint32_t b = (uint32_t)((uint64_t)sym_id & 63);
-    g_env_member_cnt[b] = (uint32_t)((int64_t)g_env_member_cnt[b] + d);
-    uint64_t m = __atomic_load_n(&g_env_member_mask, __ATOMIC_RELAXED);
-    m = g_env_member_cnt[b] ? (m | UINT64_C(1) << b) : (m & ~(UINT64_C(1) << b));
-    __atomic_store_n(&g_env_member_mask, m, __ATOMIC_RELEASE);
+    int d = (int)nv - (int)no;
+    if (d) env_mask_count(g_env_member_cnt, &g_env_member_mask, b, d);
+    int a = (int)(nv && env_member_alias(sym_id, val)) - (int)(no && env_member_alias(sym_id, old));
+    if (a) env_mask_count(g_env_alias_cnt, &g_env_member_alias_mask, b, a);
+}
+
+/* The global `sym_id` held `old` and now holds `val` (either NULL:
+ * unbound).  Two type tests unless one of them is a member builtin. */
+static inline __attribute__((always_inline)) void env_member_move(int64_t sym_id, ray_t* old, ray_t* val) {
+    bool nv = env_is_member_fn(val), no = env_is_member_fn(old);
+    if (__builtin_expect(nv || no, 0)) env_member_count(sym_id, old, val, nv, no);
 }
 
 static void env_member_reset(void) {
     memset(g_env_member_cnt, 0, sizeof g_env_member_cnt);
+    memset(g_env_alias_cnt, 0, sizeof g_env_alias_cnt);
     __atomic_store_n(&g_env_member_mask, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_env_member_alias_mask, 0, __ATOMIC_RELEASE);
 }
 
 static ray_err_t env_bind_global_impl(int64_t sym_id, ray_t* val, int is_user) {
