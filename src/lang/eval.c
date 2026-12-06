@@ -1857,6 +1857,72 @@ static ray_t* zero_atom_for_elem_type(ray_t* coll) {
     }
 }
 
+/* An empty collection whose zero atom (zero_atom_for_elem_type) is of its
+ * cells' type, so a probe's type error is the one a cell raises: not a
+ * LIST or a string vector.  An operand that is not a collection is the
+ * caller's own. */
+static inline bool empty_probe_typed(ray_t* x, int coll) {
+    return !coll || (x->type != RAY_LIST && x->type != RAY_STR);
+}
+
+/* The zero atom of a SYM or GUID vector is that type's null, which most
+ * builtins pass through whatever its type; a cell that is not null is
+ * what the type check sees.  NULL for every other operand. */
+static ray_t* nonnull_atom_for_elem_type(ray_t* x, int coll) {
+    if (!coll) return NULL;
+    /* id 1: a name the runtime interns when it registers its builtins, so
+     * it always exists.  Interning one here would add a symbol (#2085),
+     * and fails while the table is frozen for a run over no rows. */
+    if (x->type == RAY_SYM) return ray_sym(1);
+    if (x->type == RAY_GUID) {
+        static const uint8_t one_guid[16] = {1};
+        return ray_guid(one_guid);
+    }
+    return NULL;
+}
+
+static void probe_free(ray_t* x) {
+    if (!x) return;
+    if (RAY_IS_ERR(x)) ray_error_free(x); else ray_release(x);
+}
+
+/* A probe's type error, which an empty vector raises as one element does
+ * (#2096), or NULL: (+ empty_I64 "a") raises as (+ [1] "a").  When the
+ * zero atoms answer, a SYM or GUID operand is probed again with a cell
+ * that is not null: (neg empty_SYM) raises as (neg ['x]). */
+static __attribute__((noinline, cold)) ray_t*
+empty_probe_type_error(ray_binary_fn bfn, ray_unary_fn ufn, ray_t* probe,
+                       ray_t* l, int lc, ray_t* r, int rc) {
+    if (!empty_probe_typed(l, lc) || (bfn && !empty_probe_typed(r, rc)))
+        return NULL;
+    if (probe && RAY_IS_ERR(probe))
+        return ray_err_from_obj(probe) == RAY_ERR_TYPE ? probe : NULL;
+    if (!probe) return NULL;
+    ray_t* nl = nonnull_atom_for_elem_type(l, lc);
+    ray_t* nr = bfn ? nonnull_atom_for_elem_type(r, rc) : NULL;
+    if (!nl && !nr) return NULL;
+    ray_t* e = NULL;
+    /* an atom that could not be made (oom) runs no probe; its message is
+     * cleared below with the rest */
+    bool err = (nl && RAY_IS_ERR(nl)) || (nr && RAY_IS_ERR(nr));
+    if (bfn) {
+        ray_t* pl = nl ? nl : lc ? zero_atom_for_elem_type(l) : l;
+        ray_t* pr = nr ? nr : rc ? zero_atom_for_elem_type(r) : r;
+        err = err || (pl && RAY_IS_ERR(pl)) || (pr && RAY_IS_ERR(pr));
+        if (!err && pl && pr) e = bfn(pl, pr);
+        if (lc && pl != nl) probe_free(pl);
+        if (rc && pr != nr) probe_free(pr);
+    } else if (nl && !err) {
+        e = ufn(nl);
+    }
+    probe_free(nl); probe_free(nr);
+    if (e && RAY_IS_ERR(e) && ray_err_from_obj(e) == RAY_ERR_TYPE) return e;
+    err = err || (e && RAY_IS_ERR(e));
+    probe_free(e);
+    if (err) ray_error_clear();
+    return NULL;
+}
+
 static bool str_cells_repeat(ray_t* const* cells, int64_t n);
 
 /* The scalar fill/min/max results for wide cells have a common type, but the
@@ -2841,6 +2907,73 @@ static inline bool map_memo_wanted(const ray_t* x) {
 }
 typedef struct { ray_binary_fn fn2; ray_unary_fn fn1; uint16_t op; ray_t* l; ray_t* r; } map_ctx_t;
 
+/* atomic_map_binary_op_c over an empty operand: out of line, so the
+ * mapper's own code is the same whatever the empty case does. */
+static __attribute__((noinline)) ray_t*
+atomic_map_binary_empty(ray_binary_fn fn, ray_t* left, int left_coll, ray_t* right, int right_coll) {
+    /* Empty collection — no first element to probe, so fabricate a
+     * zero-valued atom of each operand's element type and run `fn`
+     * on it to learn the output type.  Without this the result was
+     * hardcoded to I64 and lost the semantics of type-preserving
+     * ops (e.g. `(xbar empty_TIME_col 10000)` returned an I64 empty
+     * vector instead of a TIME one). */
+    ray_t* la = left_coll  ? zero_atom_for_elem_type(left)  : left;
+    ray_t* ra = right_coll ? zero_atom_for_elem_type(right) : right;
+    ray_t* probe = (la && ra && !RAY_IS_ERR(la) && !RAY_IS_ERR(ra))
+                   ? fn(la, ra) : NULL;
+    /* The probe and the fabricated operands are ours.  A failed
+     * probe — `(/ empty_DATE 2)`: ray_div_fn rejects the fabricated
+     * DATE — that is not a type error, or a failed fabrication, is
+     * freed and its message cleared; the empty result keeps its I64
+     * fallback type.  A caller's own operand (not fabricated) is not
+     * touched. */
+    bool fab_failed = (left_coll  && la && RAY_IS_ERR(la)) ||
+                      (right_coll && ra && RAY_IS_ERR(ra));
+    bool failed = fab_failed || (probe && RAY_IS_ERR(probe));
+    if (left_coll  && la) { if (RAY_IS_ERR(la)) ray_error_free(la); else ray_release(la); }
+    if (right_coll && ra) { if (RAY_IS_ERR(ra)) ray_error_free(ra); else ray_release(ra); }
+    /* the type error one element raises (#2096): the probe's, or a
+     * second probe's (empty_probe_type_error) */
+    ray_t* te = fab_failed ? NULL
+              : empty_probe_type_error(fn, NULL, probe, left, left_coll, right, right_coll);
+    if (te) { if (te != probe) probe_free(probe); return te; }
+    if (probe && !RAY_IS_ERR(probe) && probe->type < 0) {
+        int8_t t = (int8_t)(-probe->type);
+        ray_release(probe);
+        return ray_vec_new(t, 0);
+    }
+    if (probe) { if (RAY_IS_ERR(probe)) ray_error_free(probe); else ray_release(probe); }
+    if (failed) ray_error_clear();
+    return ray_vec_new(RAY_I64, 0);
+}
+
+/* atomic_map_unary_c over an empty collection: out of line, as
+ * atomic_map_binary_empty. */
+static __attribute__((noinline)) ray_t* atomic_map_unary_empty(ray_unary_fn fn, ray_t* arg) {
+    /* Empty — fabricate a zero atom of the element type and run
+     * `fn` to learn the output type; fall back to I64 if the
+     * probe can't resolve a typed atom.  The probe is ours: a
+     * failed one (or a failed fabricated operand) is freed and its
+     * message cleared, since only the type is wanted from it. */
+    ray_t* z = zero_atom_for_elem_type(arg);
+    ray_t* probe = (z && !RAY_IS_ERR(z)) ? fn(z) : NULL;
+    bool fab_failed = z && RAY_IS_ERR(z);
+    bool failed = fab_failed || (probe && RAY_IS_ERR(probe));
+    if (z) { if (RAY_IS_ERR(z)) ray_error_free(z); else ray_release(z); }
+    /* the type error one element raises (#2096) */
+    ray_t* te = fab_failed ? NULL
+              : empty_probe_type_error(NULL, fn, probe, arg, 1, NULL, 0);
+    if (te) { if (te != probe) probe_free(probe); return te; }
+    if (probe && !RAY_IS_ERR(probe) && probe->type < 0) {
+        int8_t t = (int8_t)(-probe->type);
+        ray_release(probe);
+        return ray_vec_new(t, 0);
+    }
+    if (probe) { if (RAY_IS_ERR(probe)) ray_error_free(probe); else ray_release(probe); }
+    if (failed) ray_error_clear();
+    return ray_vec_new(RAY_I64, 0);
+}
+
 static inline __attribute__((always_inline)) ray_t* atomic_map_binary_op_c(ray_binary_fn fn, uint16_t dag_opcode, ray_t* left, ray_t* right);
 static inline __attribute__((always_inline)) ray_t* atomic_map_unary_c(ray_unary_fn fn, ray_t* arg);
 static ray_t* map_binary_run(void* p) {
@@ -3071,36 +3204,7 @@ static inline __attribute__((always_inline)) ray_t* atomic_map_binary_op_c(ray_b
         len = left_coll ? ray_len(left) : ray_len(right);
     }
 
-    if (len == 0) {
-        /* Empty collection — no first element to probe, so fabricate a
-         * zero-valued atom of each operand's element type and run `fn`
-         * on it to learn the output type.  Without this the result was
-         * hardcoded to I64 and lost the semantics of type-preserving
-         * ops (e.g. `(xbar empty_TIME_col 10000)` returned an I64 empty
-         * vector instead of a TIME one). */
-        ray_t* la = left_coll  ? zero_atom_for_elem_type(left)  : left;
-        ray_t* ra = right_coll ? zero_atom_for_elem_type(right) : right;
-        ray_t* probe = (la && ra && !RAY_IS_ERR(la) && !RAY_IS_ERR(ra))
-                       ? fn(la, ra) : NULL;
-        /* The probe and the fabricated operands are ours.  A failed
-         * probe — `(/ empty_DATE 2)`: ray_div_fn rejects the fabricated
-         * DATE — or a failed fabrication is freed and its message
-         * cleared; the empty result keeps its I64 fallback type.  A
-         * caller's own operand (not fabricated) is not touched. */
-        bool failed = (probe && RAY_IS_ERR(probe)) ||
-                      (left_coll  && la && RAY_IS_ERR(la)) ||
-                      (right_coll && ra && RAY_IS_ERR(ra));
-        if (left_coll  && la) { if (RAY_IS_ERR(la)) ray_error_free(la); else ray_release(la); }
-        if (right_coll && ra) { if (RAY_IS_ERR(ra)) ray_error_free(ra); else ray_release(ra); }
-        if (probe && !RAY_IS_ERR(probe) && probe->type < 0) {
-            int8_t t = (int8_t)(-probe->type);
-            ray_release(probe);
-            return ray_vec_new(t, 0);
-        }
-        if (probe) { if (RAY_IS_ERR(probe)) ray_error_free(probe); else ray_release(probe); }
-        if (failed) ray_error_clear();
-        return ray_vec_new(RAY_I64, 0);
-    }
+    if (len == 0) return atomic_map_binary_empty(fn, left, left_coll, right, right_coll);
 
     /* Probe first element to determine output type */
     int la0 = 0, ra0 = 0;
@@ -3932,25 +4036,7 @@ static inline __attribute__((always_inline)) ray_t* atomic_map_unary_c(ray_unary
      * for its builtin's vector kernel (MAP_KERNEL_MIN_LEN) off the path of
      * a short one, so a short call pays nothing for the kernel */
     if (RAY_UNLIKELY((uint64_t)len - 1 >= (uint64_t)MAP_KERNEL_MIN_LEN - 1)) {
-        if (len == 0) {
-            /* Empty — fabricate a zero atom of the element type and run
-             * `fn` to learn the output type; fall back to I64 if the
-             * probe can't resolve a typed atom.  The probe is ours: a
-             * failed one (or a failed fabricated operand) is freed and its
-             * message cleared, since only the type is wanted from it. */
-            ray_t* z = zero_atom_for_elem_type(arg);
-            ray_t* probe = (z && !RAY_IS_ERR(z)) ? fn(z) : NULL;
-            bool failed = (z && RAY_IS_ERR(z)) || (probe && RAY_IS_ERR(probe));
-            if (z) { if (RAY_IS_ERR(z)) ray_error_free(z); else ray_release(z); }
-            if (probe && !RAY_IS_ERR(probe) && probe->type < 0) {
-                int8_t t = (int8_t)(-probe->type);
-                ray_release(probe);
-                return ray_vec_new(t, 0);
-            }
-            if (probe) { if (RAY_IS_ERR(probe)) ray_error_free(probe); else ray_release(probe); }
-            if (failed) ray_error_clear();
-            return ray_vec_new(RAY_I64, 0);
-        }
+        if (len == 0) return atomic_map_unary_empty(fn, arg);
         e0 = atomic_unary_first(fn, arg);
         if (RAY_IS_ERR(e0)) return e0;
         out_type = -(e0->type);

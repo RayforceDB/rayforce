@@ -49,6 +49,27 @@ Vector examples:
 (xbar [3 15 27] 10)      ; [0 10 20]
 ```
 
+Over an empty vector these builtins raise the `type` error one element of
+its type raises, with the same text
+([#2096](https://github.com/RayforceDB/rayforce/issues/2096)):
+
+- the arithmetic builtins `+ - * / % div pow min max xbar`;
+- the comparisons `> < >= <= == !=`, and `within`, which is the pair of
+  `>=` and `<=`;
+- `neg`, `abs`, `round`, `floor`, `ceil`, `sqrt`, `log` and `exp`.
+
+So `(+ (as 'I64 []) "a")` raises as `(+ [1] "a")` does,
+`(within (as 'DATE []) [1 2])` as `(within [2024.01.01] [1 2])`, and
+`(neg (as 'SYM []))` as `(neg ['x])`. Where one element answers, an empty
+vector answers an empty vector of the type one element would give.
+
+Two exceptions still answer where one element raises:
+
+- an empty `LIST` or `STR` vector (`(+ (list) "a")` is `[]`): its cells have
+  no type to check;
+- `at`, `cut`, `filter`, `find` and `prior` given an empty vector:
+  `(at 1 (as 'B8 []))` answers while `(at 1 [true])` raises.
+
 ## Comparison
 
 All comparison operators are **atomic** and return boolean results.

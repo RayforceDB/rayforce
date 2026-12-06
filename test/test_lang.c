@@ -4393,7 +4393,9 @@ static test_result_t test_substr_float_bounds_out_of_range(void) {
  * An empty operand makes the atomic mappers probe `fn` on a fabricated
  * zero atom to learn the result type.  A probe the builtin rejects —
  * `(/ empty_DATE 2)`, `(neg empty_DATE)` — used to leak its error object
- * and leave its message behind.  select's empty-result probe evaluates an
+ * and leave its message behind; its type error is now the call's, as one
+ * element's is (#2096), while a list's probe, whose zero atom is not of
+ * its cells' type, is still swallowed.  select's empty-result probe evaluates an
  * elementwise projection over the empty columns; its type or arity error
  * (`(/ d 2)`, `(+ d)`, `(neg d 1)`, `(pow d 2 3)`) is the select's, as over
  * rows (#2052); a domain error the probe meets (`(prior i)`, keyless and
@@ -4408,9 +4410,15 @@ static test_result_t test_eval_empty_probe_error_ownership(void) {
     ray_release(setup);
     static const struct { const char* expr; bool raises; } cases[] = {
         { "(+ (at _EP 'd) 2)", false },                          /* valid: control */
-        { "(/ (at _EP 'd) 2)", false },                          /* binary, rejected */
-        { "(div (at _EP 'd) 2)", false },
-        { "(neg (at _EP 'd))", false },                          /* unary, rejected */
+        /* the type error one element raises is the empty vector's (#2096) */
+        { "(/ (at _EP 'd) 2)", true },                           /* binary, rejected */
+        { "(div (at _EP 'd) 2)", true },
+        { "(neg (at _EP 'd))", true },                           /* unary, rejected */
+        { "(neg (at _EP 'g))", true },                           /* a cell not null */
+        { "(== (at _EP 'g) 'x)", false },                        /* valid: control */
+        /* a list's zero atom is not its cells' type: swallowed */
+        { "(+ (list) \"a\")", false },
+        { "(neg (list))", false },
         { "(at (select {x: (/ d 2) from: _EP}) 'x)", true },     /* select's probe */
         { "(at (select {x: (neg d) from: _EP}) 'x)", true },
         { "(at (select {x: (+ d) from: _EP}) 'x)", true },       /* whole-column failure */
@@ -4609,6 +4617,184 @@ static test_result_t test_eval_empty_count_delete_builtin_sweep(void) {
     static const char* const routes[] = { "(count (select {where: %s from: %s}))",
                                           "(delete {where: %s from: %s})" };
     return empty_query_builtin_sweep(routes, 2, "counts and deletes");
+}
+
+/* ---- Test: a builtin over an empty vector raises the type error of one
+ * element (#2096) ----
+ * The arithmetic, comparison and unary numeric builtins, applied to an
+ * empty vector of each type alone, beside each constant and beside an
+ * empty vector of each type: where the same call over one element raises
+ * type, the empty call raises it with the same text, called directly,
+ * through a lambda and quoted through eval, and a select over no rows
+ * raises what the select over one row does.  An empty LIST or string
+ * vector is not checked: its cells have no type to check. */
+static test_result_t test_eval_empty_vector_builtin_type_sweep(void) {
+    static const char* const names[] = {
+        "+", "-", "*", "/", "%", "div", "pow", "min", "max", "xbar",
+        ">", "<", ">=", "<=", "==", "!=",
+        "neg", "abs", "round", "floor", "ceil", "sqrt", "log", "exp",
+    };
+    /* column name, empty vector, one-element vector */
+    static const char* const ty[][3] = {
+        { "b", "(as 'B8 [])", "[true]" }, { "u", "(as 'U8 [])", "(as 'U8 [1])" },
+        { "h", "(as 'I16 [])", "(as 'I16 [1])" }, { "i", "(as 'I32 [])", "(as 'I32 [1])" },
+        { "j", "(as 'I64 [])", "[1]" }, { "e", "(as 'F32 [])", "(as 'F32 [1.0])" },
+        { "f", "(as 'F64 [])", "[1.0]" }, { "d", "(as 'DATE [])", "[2024.01.01]" },
+        { "t", "(as 'TIME [])", "(as 'TIME [1])" },
+        { "ts", "(as 'TIMESTAMP [])", "(as 'TIMESTAMP [1])" },
+        { "sp", "(as 'TIMESPAN [])", "(as 'TIMESPAN [1])" },
+        { "y", "(as 'SYM [])", "['x]" }, { "g", "(take (guid 1) 0)", "(guid 1)" },
+        { "s", "(as 'STR [])", "(as 'STR (list \"a\"))" }, { "l", "(list)", "(list [1 2])" },
+    };
+    enum { NTY = sizeof ty / sizeof ty[0], NTYPED = NTY - 2 };   /* s and l last */
+    static const char* const cs[] = { "1", "1.5", "\"a\"", "'x", "2024.01.01", "true" };
+    enum { NC = sizeof cs / sizeof cs[0] };
+    char setup[2048] = "(do (set _EV1 (table [k";
+    for (int c = 0; c < NTY; c++) { strcat(setup, " "); strcat(setup, ty[c][0]); }
+    strcat(setup, "] (list ['k]");
+    for (int c = 0; c < NTY; c++) { strcat(setup, " "); strcat(setup, ty[c][2]); }
+    strcat(setup, "))) (set _EV0 (take _EV1 0)) 0)");
+    ray_t* r = ray_eval_str(setup);
+    TEST_ASSERT_NOT_NULL(r);
+    TEST_ASSERT_FMT(!RAY_IS_ERR(r), "setup: %s", ray_error_msg());
+    ray_release(r);
+    int64_t checked = 0, untyped = 0, answered = 0, bad = 0;
+    char call0[256], call1[256], q[512], m0[512], m1[512], mx[512];
+    /* the second probe's SYM cell: id 1, which the runtime interns as it
+     * registers its builtins (nonnull_atom_for_elem_type) */
+    TEST_ASSERT_NOT_NULL(ray_sym_str(1));
+    for (size_t n = 0; n < sizeof names / sizeof names[0]; n++) {
+        ray_t* fnv = ray_env_get(ray_sym_intern(names[n], strlen(names[n])));
+        TEST_ASSERT_FMT(fnv && fnv->type >= RAY_UNARY && fnv->type <= RAY_VARY,
+                        "%s: not a builtin", names[n]);
+        bool unary = n >= 16;   /* the first sixteen take two arguments */
+        /* a: operand index (type) or -1 - constant index; b the same */
+        for (int a = -NC; a < NTY; a++)
+        for (int b = unary ? 0 : -NC; b < (unary ? 1 : NTY); b++) {
+            if (unary && a < 0) continue;
+            if (!unary && a < 0 && b < 0) continue;
+            const char* ea = a >= 0 ? ty[a][1] : cs[-1 - a];
+            const char* oa = a >= 0 ? ty[a][2] : cs[-1 - a];
+            const char* eb = b >= 0 ? ty[b][1] : cs[-1 - b];
+            const char* ob = b >= 0 ? ty[b][2] : cs[-1 - b];
+            if (unary) {
+                snprintf(call0, sizeof call0, "(%s %s)", names[n], ea);
+                snprintf(call1, sizeof call1, "(%s %s)", names[n], oa);
+            } else {
+                snprintf(call0, sizeof call0, "(%s %s %s)", names[n], ea, eb);
+                snprintf(call1, sizeof call1, "(%s %s %s)", names[n], oa, ob);
+            }
+            int r1 = sweep_eval_err(call1, m1, sizeof m1);
+            if (!r1) {
+                /* one element answers: so does the empty call, the second
+                 * probe of a SYM or GUID operand included */
+                if (sweep_eval_err(call0, m0, sizeof m0)) {
+                    bad++;
+                    fprintf(stderr, "  %s: \"%s\"; one element answers\n", call0, m0);
+                }
+                answered++;
+                continue;
+            }
+            if (strncmp(m1, "type:", 5) != 0) continue;
+            int r0 = sweep_eval_err(call0, m0, sizeof m0);
+            bool typed = a < NTYPED && (unary || b < NTYPED);
+            if (!typed) {
+                /* answers, but where a route before the mapper raises for
+                 * the type alone (a TIMESPAN beside a string vector) */
+                untyped += !r0;
+                continue;
+            }
+            checked++;
+            if (!r0 || strcmp(m0, m1) != 0) {
+                bad++;
+                fprintf(stderr, "  %s: \"%s\"; one element: \"%s\"\n", call0,
+                        r0 ? m0 : "answers", m1);
+                continue;
+            }
+            /* through a lambda, and quoted through eval */
+            if (unary) snprintf(q, sizeof q, "((fn [x] (%s x)) %s)", names[n], ea);
+            else snprintf(q, sizeof q, "((fn [x y] (%s x y)) %s %s)", names[n], ea, eb);
+            if (!sweep_eval_err(q, mx, sizeof mx) || strcmp(mx, m1) != 0) {
+                bad++;
+                fprintf(stderr, "  %s: \"%s\"; direct: \"%s\"\n", q, mx, m1);
+            }
+            snprintf(q, sizeof q, "(eval (quote %s))", call0);
+            if (!sweep_eval_err(q, mx, sizeof mx) || strcmp(mx, m1) != 0) {
+                bad++;
+                fprintf(stderr, "  %s: \"%s\"; direct: \"%s\"\n", q, mx, m1);
+            }
+            /* a select over no rows raises what it raises over a row */
+            char ex[128];
+            const char* qa = a >= 0 ? ty[a][0] : cs[-1 - a];
+            const char* qb = b >= 0 ? ty[b][0] : cs[-1 - b];
+            if (unary) snprintf(ex, sizeof ex, "(%s %s)", names[n], qa);
+            else snprintf(ex, sizeof ex, "(%s %s %s)", names[n], qa, qb);
+            snprintf(q, sizeof q, "(select {r: %s from: _EV1})", ex);
+            int q1 = sweep_eval_err(q, m1, sizeof m1);
+            snprintf(q, sizeof q, "(select {r: %s from: _EV0})", ex);
+            int q0 = sweep_eval_err(q, m0, sizeof m0);
+            if (q1 != q0 || strcmp(m0, m1) != 0) {
+                bad++;
+                fprintf(stderr, "  %s: \"%s\"; over a row: \"%s\"\n", q,
+                        q0 ? m0 : "answers", q1 ? m1 : "answers");
+            }
+        }
+    }
+    /* within, the pair of >= and <=: an empty vector against a range of
+     * each kind raises as one element against it */
+    static const char* const pairs[] = { "[1 2]", "[1.5 2.5]", "['a 'b]", "[2024.01.01 2024.01.02]",
+                                         "[true false]", "(list \"a\" \"b\")" };
+    int64_t within_checked = 0;
+    for (size_t p = 0; p < sizeof pairs / sizeof pairs[0]; p++)
+    for (int a = 0; a < NTYPED; a++) {
+        snprintf(call0, sizeof call0, "(within %s %s)", ty[a][1], pairs[p]);
+        snprintf(call1, sizeof call1, "(within %s %s)", ty[a][2], pairs[p]);
+        if (!sweep_eval_err(call1, m1, sizeof m1)) {
+            if (sweep_eval_err(call0, m0, sizeof m0)) {
+                bad++;
+                fprintf(stderr, "  %s: \"%s\"; one element answers\n", call0, m0);
+            }
+            answered++;
+            continue;
+        }
+        if (strncmp(m1, "type:", 5) != 0) continue;
+        within_checked++;
+        const char* forms[3] = { call0, NULL, NULL };
+        char lam[320], ev[320];
+        snprintf(lam, sizeof lam, "((fn [x] (within x %s)) %s)", pairs[p], ty[a][1]);
+        snprintf(ev, sizeof ev, "(eval (quote %s))", call0);
+        forms[1] = lam; forms[2] = ev;
+        for (int k = 0; k < 3; k++) {
+            int r0 = sweep_eval_err(forms[k], m0, sizeof m0);
+            if (!r0 || strcmp(m0, m1) != 0) {
+                bad++;
+                fprintf(stderr, "  %s: \"%s\"; one element: \"%s\"\n", forms[k],
+                        r0 ? m0 : "answers", m1);
+            }
+        }
+        snprintf(q, sizeof q, "(select {r: (within %s %s) from: _EV1})", ty[a][0], pairs[p]);
+        int q1 = sweep_eval_err(q, m1, sizeof m1);
+        snprintf(q, sizeof q, "(select {r: (within %s %s) from: _EV0})", ty[a][0], pairs[p]);
+        int q0 = sweep_eval_err(q, m0, sizeof m0);
+        if (q1 != q0 || strcmp(m0, m1) != 0) {
+            bad++;
+            fprintf(stderr, "  %s: \"%s\"; over a row: \"%s\"\n", q,
+                    q0 ? m0 : "answers", q1 ? m1 : "answers");
+        }
+    }
+    ray_t* drop = ray_eval_str("(do (set _EV1 0) (set _EV0 0))");
+    if (drop && !RAY_IS_ERR(drop)) ray_release(drop);
+    fprintf(stderr, "  %lld calls over an empty vector raise the type error of one "
+            "element (%lld of within), %lld over a list or string vector answer, "
+            "%lld answer as one element does\n",
+            (long long)(checked + within_checked), (long long)within_checked, (long long)untyped,
+            (long long)answered);
+    /* 2,920 of them answered [] before #2096; the others already raised */
+    TEST_ASSERT_FMT(checked >= 2920, "only %lld calls checked", (long long)checked);
+    TEST_ASSERT_FMT(within_checked >= 1, "no within call checked");
+    TEST_ASSERT_FMT(bad == 0, "%lld of %lld calls differ", (long long)bad,
+                    (long long)(checked + within_checked + untyped + answered));
+    PASS();
 }
 
 /* ---- Test: temporal modulo by an integer literal lowers to the DAG ----
@@ -18367,6 +18553,7 @@ const test_entry_t lang_entries[] = {
     { "lang/eval/empty_probe_error_ownership", test_eval_empty_probe_error_ownership, lang_setup, lang_teardown },
     { "lang/substr/float_bounds_out_of_range", test_substr_float_bounds_out_of_range, lang_setup, lang_teardown },
     { "lang/eval/empty_select_builtin_sweep", test_eval_empty_select_builtin_sweep, lang_setup, lang_teardown },
+    { "lang/eval/empty_vector_builtin_type_sweep", test_eval_empty_vector_builtin_type_sweep, lang_setup, lang_teardown },
     { "lang/eval/empty_update_builtin_sweep", test_eval_empty_update_builtin_sweep, lang_setup, lang_teardown },
     { "lang/eval/empty_count_delete_builtin_sweep", test_eval_empty_count_delete_builtin_sweep, lang_setup, lang_teardown },
     { "lang/eval/select_where_in_i64", test_eval_select_where_in_i64, lang_setup, lang_teardown },

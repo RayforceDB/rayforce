@@ -75,7 +75,7 @@
 ;; An effect is not run by the run over one row: an update whose clause
 ;; has one answers as before and runs it as often as before.
 (set C2075 0)
-(set E2075 (fn [x] (do (set C2075 (+ C2075 1)) (+ x "a"))))
+(set E2075 (fn [x] (do (set C2075 (+ C2075 1)) (find 1 x))))
 (set C0 (do (count (update {r: (E2075 b) from: Z})) C2075))
 (count (update {r: (E2075 b) from: Z})) -- 0
 C2075 -- (* 2 C0)
