@@ -83,17 +83,21 @@
 (at (try (update {k: (ilike t ["a*" "c?" "*"]) from: T6}) (fn [e] e)) 'msg) -- "ilike: 4 values against 3 patterns"
 (at (try (select {k: (ilike t (as 'STR (list "a*" "c?" "*"))) from: T6}) (fn [e] e)) 'msg) -- "ilike: 4 values against 3 patterns"
 
-;; a pattern whose evaluation raises keeps the deferred route: a select that
-;; keeps no row answers no rows, as before; one that needs the pattern
-;; raises the evaluation's own error
+;; a pattern whose evaluation raises keeps the deferred route, which
+;; raises the evaluation's own error; over a where: that keeps no row the
+;; error is the query's as well, as it is over rows (#2052), and under a
+;; branch no row takes the select answers no rows
 (set T7 (table [t v] (list (as 'STR (list "ab" "cd")) [0 1])))
-(count (select {k: (like t (take "a*" "bad")) from: T7 where: (< v 0)})) -- 0
-(key (select {k: (like t (take "a*" "bad")) from: T7 where: (< v 0)})) -- ['k]
-(count (select {k: (ilike t (take "a*" "bad")) from: T7 where: (< v 0)})) -- 0
-(count (select {k: (sum (like t (take "a*" "bad"))) by: v from: T7 where: (< v 0)})) -- 0
-(count (select {k: (like t (take "a*" "bad")) from: U where: (< v 0)})) -- 0
-(count (select {k: (like t (take "a*" "bad")) from: C where: (< v 0)})) -- 0
+(select {k: (like t (take "a*" "bad")) from: T7 where: (< v 0)}) !- type
+(select {k: (ilike t (take "a*" "bad")) from: T7 where: (< v 0)}) !- type
+(select {k: (sum (like t (take "a*" "bad"))) by: v from: T7 where: (< v 0)}) !- type
+(select {k: (like t (take "a*" "bad")) from: U where: (< v 0)}) !- type
+(select {k: (like t (take "a*" "bad")) from: C where: (< v 0)}) !- type
+(count (select {k: (if (> v 5) (like t (take "a*" "bad")) false) from: T7 where: (< v 0)})) -- 0
+(key (select {k: (if (> v 5) (like t (take "a*" "bad")) false) from: T7 where: (< v 0)})) -- ['k]
 (select {k: (like t (take "a*" "bad")) from: T7}) !- type
+(select {k: (like t (take "a*" "bad")) from: U}) !- type
+(select {k: (like t (take "a*" "bad")) from: C}) !- type
 (select {k: (sum (like t (take "a*" "bad"))) by: v from: T7}) !- type
 
 ;; any other pattern is an error, never a crash

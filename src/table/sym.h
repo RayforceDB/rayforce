@@ -155,6 +155,12 @@ void ray_sym_str_batch(const int64_t* ids, int64_t n, ray_t** out);
  * for the table's lifetime, but a teardown frees the atoms they point at. */
 uint64_t ray_sym_epoch(void);
 
+/* While on, on the calling thread, an intern of a name the table does not
+ * hold fails (-1, as when out of memory) and adds no symbol; a name it holds
+ * interns as ever.  For a trial run whose result is dropped: a new symbol
+ * may change what a later query answers.  Returns the previous setting. */
+bool ray_sym_freeze(bool on);
+
 
 /* ---- Dotted name resolution (namespace paths) ---------------------------
  * A symbol whose name contains one or more '.' is a *dotted* sym.  At intern

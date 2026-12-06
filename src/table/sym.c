@@ -128,6 +128,10 @@ void      ray_sym_test_set_lazy_min_bytes(size_t bytes) { g_lazy_load_min_bytes 
 /* String atoms for the global sym table live in its arena (off the per-thread
  * buddy heap) — see ray_arena_str in mem/arena.c. */
 
+/* Set on this thread by ray_sym_freeze: an intern of a name not in the
+ * table fails (-1) and adds nothing. */
+static _Thread_local bool g_sym_frozen;
+
 /* Forward decl — used from ray_sym_init below to reserve sym ID 0 as
  * the canonical empty string.  Definition is further down with the
  * other intern helpers. */
@@ -462,6 +466,9 @@ static bool sym_cache_segments(uint32_t new_id, const char* str, size_t len) {
     size_t segs_payload = (size_t)nsegs * sizeof(int64_t);
     size_t arena_bytes  = new_seg_bytes +
                           (((size_t)32 + segs_payload + 31) & ~(size_t)31);
+    /* frozen (ray_sym_freeze): a new segment would add a symbol; the cache
+     * stays unbuilt (scanned bit clear), so a later intern builds it */
+    if (new_seg_count && g_sym_frozen) return false;
     if (!sym_reserve_capacity(new_seg_count, arena_bytes)) return false;
 
     /* Commit.  Allocations covered by reservation above. */
@@ -570,6 +577,7 @@ static int64_t sym_intern_nolock_noseg(uint32_t hash, const char* str, size_t le
         existing = sym_probe(hash, str, len);
         if (existing >= 0) return existing;
     }
+    if (g_sym_frozen) return -1;
     return sym_commit_new(hash, str, len);
 }
 
@@ -690,6 +698,7 @@ static int64_t sym_intern_nolock(uint32_t hash, const char* str, size_t len,
         (void)sym_cache_segments((uint32_t)existing, str, len);
         return existing;
     }
+    if (g_sym_frozen) return -1;
 
     /* Phase A.2: structural validation + per-segment probe. */
     struct { const char* p; size_t len; uint32_t hash; int64_t id; } descs[256];
@@ -1036,6 +1045,12 @@ void ray_sym_str_batch(const int64_t* ids, int64_t n, ray_t** out) {
 /* --------------------------------------------------------------------------
  * ray_sym_count
  * -------------------------------------------------------------------------- */
+
+bool ray_sym_freeze(bool on) {
+    bool was = g_sym_frozen;
+    g_sym_frozen = on;
+    return was;
+}
 
 uint32_t ray_sym_count(void) {
     if (!atomic_load_explicit(&g_sym_inited, memory_order_acquire)) return 0;

@@ -1,0 +1,216 @@
+;; A select over no rows gives the error the same select gives over rows
+;; when that error follows from the expression and the column types (#2052):
+;; an empty table, and a where: that keeps none.  The select is run once
+;; more over a row of each column's type, on the route it takes over rows,
+;; and that run's error is the select's.  Before the fix the zero-group
+;; projection and the keyless select's fallback over no rows answered an
+;; empty column.  Domain, length and limit errors come from values and are
+;; not raised; nor is an error over a column of lists (but name and arity),
+;; from a branch a value chooses, or from an expression with an effect,
+;; which no row runs.
+
+(set z (table [n s g] (list (as 'I64 []) (as 'STR []) (as 'SYM []))))
+(set t (table [n s g k] (list [1 2] ["a" "b"] ['p 'q] [1 2])))
+
+;; The issue's repro: rows, without by:, and no rows agree.
+(select {r: (replace n "a" "b") from: t by: g}) !- type
+(select {r: (replace n "a" "b") from: z}) !- type
+(select {r: (replace n "a" "b") from: z by: g}) !- type
+(select {r: (replace n "a" "b") from: t where: (> k 9) by: g}) !- type
+(select {r: (+ s 1) from: t by: g}) !- type
+(select {r: (+ s 1) from: z by: g}) !- type
+(select {r: (+ s 1) from: t where: (> k 9) by: g}) !- type
+
+;; The same text as over rows.
+(try (select {r: (+ s 1) from: z by: g}) (fn [e] (at e 'msg))) -- (try (select {r: (+ s 1) from: t by: g}) (fn [e] (at e 'msg)))
+
+;; Name and arity errors, with and without by:.
+(select {r: (foo n) from: z by: g}) !- name
+(select {r: (foo n) from: z}) !- name
+(select {r: (foo n) from: t where: (> k 9)}) !- name
+(select {r: (!= n) from: z by: g}) !- arity
+(select {r: (!= n) from: z}) !- arity
+(select {r: ((fn [x] (upper x)) n) from: z by: g}) !- type
+(set H2052 (fn [x] (upper x)))
+(select {r: (H2052 n) from: z by: g}) !- type
+
+;; The time-series builtins with no groups (39 cases from the issue).
+
+(set T2052 (table [k c] (list [1 1 2] (as 'DATE [1 2 3]))))
+(select {r: (ratios c) from: (take T2052 0) by: k}) !- type
+(select {r: (ratios c) from: T2052 where: (> k 9) by: k}) !- type
+(select {r: (sums c) from: (take T2052 0) by: k}) !- type
+(select {r: (sums c) from: T2052 where: (> k 9) by: k}) !- type
+(select {r: (avgs c) from: (take T2052 0) by: k}) !- type
+(select {r: (avgs c) from: T2052 where: (> k 9) by: k}) !- type
+(select {r: (prds c) from: (take T2052 0) by: k}) !- type
+(select {r: (prds c) from: T2052 where: (> k 9) by: k}) !- type
+(select {r: (msum 2 c) from: (take T2052 0) by: k}) !- type
+(select {r: (msum 2 c) from: T2052 where: (> k 9) by: k}) !- type
+(select {r: (mavg 2 c) from: (take T2052 0) by: k}) !- type
+(select {r: (mavg 2 c) from: T2052 where: (> k 9) by: k}) !- type
+(select {r: (mvar 2 c) from: (take T2052 0) by: k}) !- type
+(select {r: (mvar 2 c) from: T2052 where: (> k 9) by: k}) !- type
+(select {r: (mdev 2 c) from: (take T2052 0) by: k}) !- type
+(select {r: (mdev 2 c) from: T2052 where: (> k 9) by: k}) !- type
+(set T2052 (table [k c] (list [1 1 2] (as 'TIME [1 2 3]))))
+(select {r: (ratios c) from: (take T2052 0) by: k}) !- type
+(select {r: (ratios c) from: T2052 where: (> k 9) by: k}) !- type
+(select {r: (sums c) from: (take T2052 0) by: k}) !- type
+(select {r: (sums c) from: T2052 where: (> k 9) by: k}) !- type
+(select {r: (avgs c) from: (take T2052 0) by: k}) !- type
+(select {r: (avgs c) from: T2052 where: (> k 9) by: k}) !- type
+(select {r: (prds c) from: (take T2052 0) by: k}) !- type
+(select {r: (prds c) from: T2052 where: (> k 9) by: k}) !- type
+(select {r: (msum 2 c) from: (take T2052 0) by: k}) !- type
+(select {r: (msum 2 c) from: T2052 where: (> k 9) by: k}) !- type
+(select {r: (mavg 2 c) from: (take T2052 0) by: k}) !- type
+(select {r: (mavg 2 c) from: T2052 where: (> k 9) by: k}) !- type
+(select {r: (mvar 2 c) from: (take T2052 0) by: k}) !- type
+(select {r: (mvar 2 c) from: T2052 where: (> k 9) by: k}) !- type
+(select {r: (mdev 2 c) from: (take T2052 0) by: k}) !- type
+(select {r: (mdev 2 c) from: T2052 where: (> k 9) by: k}) !- type
+(set T2052 (table [k c] (list [1 1 2] (as 'TIMESTAMP [1 2 3]))))
+(select {r: (ratios c) from: (take T2052 0) by: k}) !- type
+(select {r: (ratios c) from: T2052 where: (> k 9) by: k}) !- type
+(select {r: (sums c) from: (take T2052 0) by: k}) !- type
+(select {r: (sums c) from: T2052 where: (> k 9) by: k}) !- type
+(select {r: (avgs c) from: (take T2052 0) by: k}) !- type
+(select {r: (avgs c) from: T2052 where: (> k 9) by: k}) !- type
+(select {r: (prds c) from: (take T2052 0) by: k}) !- type
+(select {r: (prds c) from: T2052 where: (> k 9) by: k}) !- type
+(select {r: (msum 2 c) from: (take T2052 0) by: k}) !- type
+(select {r: (msum 2 c) from: T2052 where: (> k 9) by: k}) !- type
+(select {r: (mavg 2 c) from: (take T2052 0) by: k}) !- type
+(select {r: (mavg 2 c) from: T2052 where: (> k 9) by: k}) !- type
+(select {r: (mvar 2 c) from: (take T2052 0) by: k}) !- type
+(select {r: (mvar 2 c) from: T2052 where: (> k 9) by: k}) !- type
+(select {r: (mdev 2 c) from: (take T2052 0) by: k}) !- type
+(select {r: (mdev 2 c) from: T2052 where: (> k 9) by: k}) !- type
+(set T2052 (table [k c] (list [1 1 2] (as 'TIMESPAN [1 2 3]))))
+(select {r: (prds c) from: (take T2052 0) by: k}) !- type
+(select {r: (prds c) from: T2052 where: (> k 9) by: k}) !- type
+(select {r: (mvar 2 c) from: (take T2052 0) by: k}) !- type
+(select {r: (mvar 2 c) from: T2052 where: (> k 9) by: k}) !- type
+(set T2052 (table [k c] (list [1 1 2] (as 'SYM ["a" "b" "c"]))))
+(select {r: (deltas c) from: (take T2052 0) by: k}) !- type
+(select {r: (deltas c) from: T2052 where: (> k 9) by: k}) !- type
+(select {r: (ratios c) from: (take T2052 0) by: k}) !- type
+(select {r: (ratios c) from: T2052 where: (> k 9) by: k}) !- type
+(select {r: (sums c) from: (take T2052 0) by: k}) !- type
+(select {r: (sums c) from: T2052 where: (> k 9) by: k}) !- type
+(select {r: (avgs c) from: (take T2052 0) by: k}) !- type
+(select {r: (avgs c) from: T2052 where: (> k 9) by: k}) !- type
+(select {r: (mins c) from: (take T2052 0) by: k}) !- type
+(select {r: (mins c) from: T2052 where: (> k 9) by: k}) !- type
+(select {r: (maxs c) from: (take T2052 0) by: k}) !- type
+(select {r: (maxs c) from: T2052 where: (> k 9) by: k}) !- type
+(select {r: (prds c) from: (take T2052 0) by: k}) !- type
+(select {r: (prds c) from: T2052 where: (> k 9) by: k}) !- type
+(select {r: (msum 2 c) from: (take T2052 0) by: k}) !- type
+(select {r: (msum 2 c) from: T2052 where: (> k 9) by: k}) !- type
+(select {r: (mavg 2 c) from: (take T2052 0) by: k}) !- type
+(select {r: (mavg 2 c) from: T2052 where: (> k 9) by: k}) !- type
+(select {r: (mmin 2 c) from: (take T2052 0) by: k}) !- type
+(select {r: (mmin 2 c) from: T2052 where: (> k 9) by: k}) !- type
+(select {r: (mmax 2 c) from: (take T2052 0) by: k}) !- type
+(select {r: (mmax 2 c) from: T2052 where: (> k 9) by: k}) !- type
+(select {r: (mvar 2 c) from: (take T2052 0) by: k}) !- type
+(select {r: (mvar 2 c) from: T2052 where: (> k 9) by: k}) !- type
+(select {r: (mdev 2 c) from: (take T2052 0) by: k}) !- type
+(select {r: (mdev 2 c) from: T2052 where: (> k 9) by: k}) !- type
+;; The row tried holds the column's name, as text or as a symbol, not the
+;; text nulls, which pass through builtins that refuse text: these raise
+;; over no rows as over rows.
+(set zy (table [y s g] (list (as 'SYM []) (as 'STR []) (as 'SYM []))))
+(select {r: (neg s) from: zy by: g}) !- type
+(select {r: (neg s) from: zy}) !- type
+(select {r: (sqrt y) from: zy by: g}) !- type
+(select {r: (sqrt y) from: zy}) !- type
+(select {r: (as 'I64 y) from: zy by: g}) !- type
+(select {r: (== s 1) from: zy by: g}) !- type
+(select {r: (== s 1) from: zy}) !- type
+
+;; Keyless and by: agree.
+(select {r: (upper n) from: z}) !- type
+(select {r: (upper n) from: z by: g}) !- type
+(select {r: (strlen n) from: z}) !- type
+(select {r: (strlen n) from: z by: g}) !- type
+
+;; The row tried is one-row vectors on the route the rows take, not atoms:
+;; a builtin that takes a vector answers over no rows as over every table
+;; with rows, keyless and under by:.
+(set ti (table [i f g] (list [1 2 3] [1.0 2.0 3.0] ['p 'q 'p])))
+(set zi (take ti 0))
+(count (select {r: (prior - i) from: zi})) -- 0
+(count (select {r: (prior + f) from: zi})) -- 0
+(count (select {r: (+ i (prior - i)) from: zi})) -- 0
+(count (select {r: (prior - i) from: zi by: g})) -- 0
+(count (select {r: (+ i (prior - i)) from: zi by: g})) -- 0
+(at (select {r: (prior - i) from: (take ti 1)}) 'r) -- [0]
+(at (select {r: (+ i (prior - i)) from: (take ti 1)}) 'r) -- [1]
+;; An error one row gives and more rows do not is not raised: (take i i)
+;; under by: raises over a group of one row only.
+(set tt (table [i g] (list [3 1 4 1] ['p 'q 'p 'q])))
+(select {r: (take i i) from: (take tt 1) by: g}) !- type
+(count (select {r: (take i i) from: tt by: g})) -- 2
+(count (select {r: (take i i) from: (take tt 0) by: g})) -- 0
+;; A window read from a column: the rows' error, each route its own text.
+(select {r: (msum i i) from: zi}) !- type
+(select {r: (msum i i) from: zi by: g}) !- type
+(try (select {r: (msum i i) from: zi}) (fn [e] (at e 'msg))) -- (try (select {r: (msum i i) from: ti}) (fn [e] (at e 'msg)))
+(try (select {r: (mavg i i) from: zi by: g}) (fn [e] (at e 'msg))) -- (try (select {r: (mavg i i) from: ti by: g}) (fn [e] (at e 'msg)))
+;; A text column cast to symbols: the run adds no symbol (the C sweep
+;; lang/eval/empty_select_builtin_sweep counts them).  One it would add
+;; fails the run, which raises nothing: the select answers as before.
+(count (select {r: (as 'SYM s) from: z})) -- 0
+(count (select {r: (as 'SYM (concat s "zq2052")) from: z})) -- 0
+(count (select {r: (as 'SYM (concat s "zq2052")) from: z by: g})) -- 0
+
+;; A value read as a key or a type is not tried: the row's "a" or `y is
+;; not the rows' key or type, so no error is made up where the rows answer.
+(set DA2052 (dict ['a 'b] (list "s" "t")))
+(set tk (table [y ty n] (list ['a 'b] ['I64 'F64] [1 2])))
+(at (select {r: (at DA2052 y) from: tk}) 'r) -- (list "s" "t")
+(count (select {r: (at DA2052 y) from: (take tk 0)})) -- 0
+(at (select {r: (as ty n) from: tk}) 'r) -- (list 1 2.0)
+(count (select {r: (as ty n) from: (take tk 0)})) -- 0
+
+;; A helper's body is probed as the output is.
+(select {r: (H2052 n) from: z}) !- type
+
+;; Valid queries over no rows keep their answers and types.
+(at (select {r: (+ n 1) from: z by: g}) 'r) -- (list)
+(at (select {r: (upper s) from: z by: g}) 'r) -- (list)
+(at (select {r: (sum n) from: z by: g}) 'r) -- (as 'I64 [])
+(at (select {r: (+ n 1) from: z}) 'r) -- (as 'I64 [])
+(at (select {r: (count s) from: z}) 'r) -- [0]
+(at (select {r: (+ n 1) from: t where: (> k 9)}) 'r) -- (as 'I64 [])
+
+;; A domain error comes from a value: no row, no error.
+(select {r: (prior n) from: t by: g}) !- domain
+(at (select {r: (prior n) from: z by: g}) 'r) -- (list)
+
+;; A column of lists has no cell to type the rows by.
+(set zl (table [l g] (list (list) (as 'SYM []))))
+(at (select {r: (flip l) from: zl by: g}) 'r) -- (list)
+
+;; A branch a value chooses: over rows only a row taking the arm raises.
+(at (select {r: (if (> n 1) (+ s 1) s) from: z by: g}) 'r) -- (list)
+
+;; An expression with an effect is not tried: no row runs it, and its
+;; error is not raised, keyless or under by:.
+(set C2052 0)
+(set E2052 (fn [x] (do (set C2052 (+ C2052 1)) (+ x 1))))
+(at (select {r: (E2052 s) from: z by: g}) 'r) -- (list)
+(count (select {r: (E2052 s) from: z})) -- 0
+C2052 -- 0
+;; A leading effect of a do runs once before the output, with rows or
+;; without, keyless or under by:, and the output after it raises as over
+;; rows.
+(select {r: (do (set C2052 (+ C2052 1)) (+ s 1)) from: z by: g}) !- type
+C2052 -- 1
+(select {r: (do (set C2052 (+ C2052 1)) (+ s 1)) from: z}) !- type
+C2052 -- 2
+(select {r: (do (set C2052 (+ C2052 1)) (+ s 1)) from: t by: g}) !- type
+C2052 -- 3

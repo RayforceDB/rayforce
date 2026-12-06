@@ -41,6 +41,7 @@
 #include "ops/rowsel.h"
 #include "ops/opt.h"          /* ray_part_prune_mask — select prunes partitions before fetch */
 #include "store/col.h"      /* ray_col_want_rows — group-gather read-ahead */
+#include "store/part.h"     /* ray_null_fill — the row an empty select is probed with */
 #include "core/pool.h"      /* ray_pool_dispatch — the route gate's sampled gather */
 #include "ops/fused_group.h"
 #include "ops/fused_topk.h"
@@ -4341,8 +4342,13 @@ static bool key_pure_form(int64_t id) {
     static _Thread_local int64_t ids[NFORMS];
     static _Thread_local uint64_t epoch;
     if (epoch != ray_sym_epoch() || !epoch) {
-        for (size_t i = 0; i < NFORMS; i++) ids[i] = ray_sym_intern(forms[i], strlen(forms[i]));
-        epoch = ray_sym_epoch();
+        bool all = true;
+        for (size_t i = 0; i < NFORMS; i++) {
+            ids[i] = ray_sym_intern(forms[i], strlen(forms[i]));
+            all = all && ids[i] >= 0;
+        }
+        /* a name not interned under ray_sym_freeze is looked for again */
+        epoch = all ? ray_sym_epoch() : 0;
     }
     for (size_t i = 0; i < NFORMS; i++) if (ids[i] == id) return true;
     return false;
@@ -4412,8 +4418,12 @@ static bool key_is_form_here(int64_t id, const key_pure_ctx_t* ctx) {
     static _Thread_local int64_t ids[NWIRED];
     static _Thread_local uint64_t epoch;
     if (epoch != ray_sym_epoch() || !epoch) {
-        for (size_t i = 0; i < NWIRED; i++) ids[i] = ray_sym_intern(wired[i], strlen(wired[i]));
-        epoch = ray_sym_epoch();
+        bool all = true;
+        for (size_t i = 0; i < NWIRED; i++) {
+            ids[i] = ray_sym_intern(wired[i], strlen(wired[i]));
+            all = all && ids[i] >= 0;
+        }
+        epoch = all ? ray_sym_epoch() : 0;   /* as in key_pure_form */
     }
     for (size_t i = 0; i < NWIRED; i++) if (ids[i] == id) return true;
     ray_t* g = ray_env_get_global(id);
@@ -4487,6 +4497,10 @@ static bool key_literal_call_pure(ray_t* lit, ray_t** args, int64_t nargs, int d
  * value: a binding the walk made (parameter or `let`), a capture, a binding
  * of a frame in scope, a global.  True when pure: a pure lambda, a pure
  * builtin, or plain data. */
+/* Set by empty_probe_effect_free: a call of a name bound nowhere is the
+ * name error it raises, not an effect. */
+static _Thread_local bool g_key_unbound_call_pure;
+
 static bool key_name_pure(int64_t id, ray_t** args, int64_t nargs, int depth, const key_pure_ctx_t* ctx) {
     bool called = args != NULL;
     if (depth > 16) return false;
@@ -4525,7 +4539,7 @@ static bool key_name_pure(int64_t id, ray_t** args, int64_t nargs, int depth, co
     if (!v) v = ray_env_get_local(id);       /* a parameter or let of a frame in scope */
     if (!v) v = ray_env_get_global(id);
     if (!v && ray_sym_is_dotted(id)) v = ray_env_get(id);   /* D.f: through the dict */
-    if (!v) return !called;                  /* an unknown callee is an effect */
+    if (!v) return !called || g_key_unbound_call_pure;   /* an unknown callee is an effect */
     if (v->type == RAY_LAMBDA) return key_lambda_call_pure(v, args, nargs, depth, ctx);
     if (v->type == RAY_UNARY || v->type == RAY_BINARY || v->type == RAY_VARY)
         return !key_impure_builtin(v, id);
@@ -5030,6 +5044,16 @@ static bool query_expr_effect_free(ray_t* expr) {
     key_bind_t binds[KEY_PURE_MAX_BIND];
     key_pure_ctx_t ctx = { NULL, binds, 0, 0 };
     return key_expr_pure(expr, 0, &ctx);
+}
+
+/* query_expr_effect_free for a probe of a query over no rows (#2052): a
+ * call of a name bound nowhere raises its name error and does nothing else,
+ * so it does not keep the expression from being probed. */
+static bool empty_probe_effect_free(ray_t* expr) {
+    g_key_unbound_call_pure = true;
+    bool pure = query_expr_effect_free(expr);
+    g_key_unbound_call_pure = false;
+    return pure;
 }
 
 static ray_t* query_inline_helpers(ray_t* expr, ray_t* tbl) {
@@ -15278,6 +15302,164 @@ static inline void query_group_eval_note(void) {
 #endif
 }
 
+/* An error a query over no rows raises as the same query over rows does
+ * (#2052): one found from the expression and the types of its columns.  A
+ * domain, length or limit error comes from the values, so no rows do not
+ * raise it; nor an oom, which the run over a row meets when it would add a
+ * symbol (ray_sym_freeze) or memory runs out: the select answers as it
+ * did. */
+static bool empty_input_err_raises(ray_t* err) {
+    const char* c = ray_err_code(err);
+    return !strcmp(c, "type") || !strcmp(c, "arity") || !strcmp(c, "name") ||
+           !strcmp(c, "rank") || !strcmp(c, "nyi");
+}
+
+
+/* Does `expr` read a column of lists?  Its row holds no cell of the rows'
+ * type, so an error raised over it is not one the rows would raise: (flip l)
+ * refuses an empty list, while over rows it reads their lengths. */
+static bool expr_reads_untyped_col(ray_t* expr, ray_t* tbl) {
+    int64_t ncols_max = ray_table_ncols(tbl);
+    if (ncols_max < 1) return false;
+    ray_t* refs_hdr = NULL;
+    int64_t* col_syms = (int64_t*)scratch_alloc(&refs_hdr, (size_t)ncols_max * sizeof(int64_t));
+    if (!col_syms) return true;
+    int n_cols = collect_col_refs(expr, tbl, col_syms, (int)ncols_max, 0);
+    bool untyped = false;
+    /* by the column's metadata: no column is read (a mapped or encoded
+     * one is not materialized for it) */
+    for (int i = 0; i < n_cols && !untyped; i++) {
+        ray_col_meta_t m;
+        if (!ray_table_col_meta(tbl, col_syms[i], &m)) continue;
+        int8_t t = m.type;
+        if (RAY_IS_PARTED(t)) t = (int8_t)RAY_PARTED_BASETYPE(t);
+        untyped = t == RAY_LIST;
+    }
+    scratch_free(refs_hdr);
+    return untyped;
+}
+
+/* Does `e` read a column of `tbl` holding text (STR or SYM)? */
+static bool empty_probe_reads_text_col(ray_t* e, ray_t* tbl) {
+    int64_t nc = ray_table_ncols(tbl);
+    if (nc < 1) return false;
+    ray_t* hdr = NULL;
+    int64_t* syms = (int64_t*)scratch_alloc(&hdr, (size_t)nc * sizeof(int64_t));
+    if (!syms) return true;
+    int n = collect_col_refs(e, tbl, syms, (int)nc, 0);
+    bool text = false;
+    for (int i = 0; i < n && !text; i++) {
+        ray_col_meta_t m;   /* by metadata: no column is read */
+        int8_t ct = ray_table_col_meta(tbl, syms[i], &m) ? m.type : 0;
+        if (RAY_IS_PARTED(ct)) ct = (int8_t)RAY_PARTED_BASETYPE(ct);
+        text = ct == RAY_SYM || ct == RAY_STR;
+    }
+    scratch_free(hdr);
+    return text;
+}
+
+/* Does the call of the builtin `f` with the arguments es[1..n) read its
+ * arguments as data only (empty_probe_row_safe)?  Not a lookup by key
+ * or name, and not `as` to a type, or `format` of a pattern, read from a
+ * column of text. */
+static bool empty_probe_call_reads_plain(ray_t* f, ray_t** es, int64_t n, ray_t* tbl) {
+    static const char* const lookup[] = { "at", "get", "value", "eval", "resolve", "parse", "load" };
+    const char* own = ray_fn_name(f);
+    if (!own) return true;
+    for (size_t i = 0; i < sizeof lookup / sizeof lookup[0]; i++)
+        if (strcmp(own, lookup[i]) == 0) return false;
+    if (strcmp(own, "as") == 0 || strcmp(own, "format") == 0)
+        return n < 2 || !empty_probe_reads_text_col(es[1], tbl);
+    return true;
+}
+
+/* Does evaluating `e` choose nothing by a value: no `if`, `and`, `or`,
+ * `try` or other form that runs one part or another, in `e` or in a lambda
+ * it calls or passes, by the function each name holds, and no call of a
+ * column's cell.  A query over no
+ * rows does not know which part its rows would run, so an error from a part
+ * is not the query's (#2052): (if (> i 1) (+ s 1) s) raises over rows only
+ * where a row takes the first arm.  The calls entered are builtins and the
+ * forms that run every part: `do`, `let`, `fn` (its body) and `quote`.
+ * With `row` (empty_probe_row_safe), nor does it read a value as a key, a
+ * name, a type or a pattern: a lookup
+ * (`at`, a dict or list applied, `get`, `value`, `eval`, `resolve`, `parse`,
+ * `load`), or `as` to a type, or `format` of a pattern, read from a column
+ * of text.  What those give depends on the value, and the row
+ * of ones a probe runs is not the rows' (a key the rows hold that it does
+ * not). */
+static bool empty_probe_walk(ray_t* e, ray_t* tbl, int depth, bool row);
+
+/* The body of the lambda `lam`: its forms, each walked as empty_probe_walk
+ * walks an expression (the body is the list of them, not a call). */
+static bool empty_probe_walk_body(ray_t* lam, ray_t* tbl, int depth, bool row) {
+    ray_t* body = LAMBDA_BODY(lam);
+    if (!body) return false;
+    if (body->type != RAY_LIST) return empty_probe_walk(body, tbl, depth, row);
+    ray_t** forms = (ray_t**)ray_data(body);
+    for (int64_t i = 0; i < body->len; i++)
+        if (!empty_probe_walk(forms[i], tbl, depth, row)) return false;
+    return true;
+}
+
+static bool empty_probe_walk(ray_t* e, ray_t* tbl, int depth, bool row) {
+    if (!e || depth > 16) return false;
+    if (e->type == -RAY_SYM) {
+        if ((e->attrs & ATTR_QUOTED) || tbl_has_col(tbl, e->i64) || ray_env_has_lexical_local(e->i64))
+            return true;
+        ray_t* v = ray_env_get(e->i64);
+        if (!v || RAY_IS_ERR(v)) return true;
+        if (v->type == RAY_LAMBDA) return empty_probe_walk_body(v, tbl, depth + 1, row);
+        if (v->type < RAY_UNARY || v->type > RAY_VARY || !(v->attrs & RAY_FN_SPECIAL_FORM)) return true;
+        void* f = (void*)(uintptr_t)v->i64;
+        return f == (void*)ray_do_fn || f == (void*)ray_let_fn || f == (void*)ray_fn ||
+               f == (void*)ray_quote_fn;
+    }
+    if (e->type == RAY_LAMBDA) return empty_probe_walk_body(e, tbl, depth + 1, row);
+    if (e->type != RAY_LIST || (e->attrs & ATTR_QUOTED)) return true;
+    ray_t** es = (ray_t**)ray_data(e);
+    if (e->len > 0 && es[0] && es[0]->type == -RAY_SYM && !(es[0]->attrs & ATTR_QUOTED)) {
+        /* a column's cell called: what runs, and the error, is the value */
+        if (tbl_has_col(tbl, es[0]->i64)) return false;
+        bool local = ray_env_has_lexical_local(es[0]->i64);
+        ray_t* v = local ? NULL : ray_env_get(es[0]->i64);
+        if (v && v->type == RAY_VARY && (void*)(uintptr_t)v->i64 == (void*)ray_quote_fn) return true;
+        /* a local's value is not known here: it may be a dict looked up */
+        if (row && local) return false;
+        if (row && v && !RAY_IS_ERR(v)) {
+            /* a dict, a list or another value applied is a lookup */
+            if (v->type != RAY_LAMBDA && (v->type < RAY_UNARY || v->type > RAY_VARY)) return false;
+            if (v->type != RAY_LAMBDA && !empty_probe_call_reads_plain(v, es, e->len, tbl)) return false;
+        }
+    } else if (row && e->len > 0 && es[0] && es[0]->type == RAY_LIST && !(es[0]->attrs & ATTR_QUOTED)) {
+        /* a computed head: only a lambda written in place */
+        ray_t* h = es[0]->len > 0 ? ((ray_t**)ray_data(es[0]))[0] : NULL;
+        ray_t* hv = h && h->type == -RAY_SYM && !(h->attrs & ATTR_QUOTED) &&
+                    !ray_env_has_lexical_local(h->i64) ? ray_env_get(h->i64) : NULL;
+        if (!hv || hv->type < RAY_UNARY || hv->type > RAY_VARY ||
+            (void*)(uintptr_t)hv->i64 != (void*)ray_fn) return false;
+    } else if (row && e->len > 0 && es[0] && es[0]->type != RAY_LAMBDA && es[0]->type != -RAY_SYM) {
+        return false;   /* a dict, list or vector written in place, applied */
+    }
+    for (int64_t i = 0; i < e->len; i++)
+        if (!empty_probe_walk(es[i], tbl, depth + 1, row)) return false;
+    return true;
+}
+
+/* No branch a value chooses, and no value read as a key, a name, a type or
+ * a pattern: an expression a row of ones (zero_rows_table) may be run for. */
+static bool empty_probe_row_safe(ray_t* e, ray_t* tbl) {
+    return empty_probe_walk(e, tbl, 0, true);
+}
+
+/* Is `e` a call?  A name or a constant reads a value and raises nothing
+ * over a row, so no row is run for it. */
+static bool empty_probe_is_call(ray_t* e) {
+    return e && e->type == RAY_LIST && !(e->attrs & ATTR_QUOTED) && e->len > 0;
+}
+
+static void empty_probe_err_drop(ray_t* err);
+
 static ray_t* nonagg_eval_per_group_impl(ray_t* expr, ray_t* tbl,
                                          idx_feeder_fn feeder, void* fstate,
                                          int64_t n_groups) {
@@ -17554,6 +17736,174 @@ static ray_t* sf_sym_atom_err(ray_t* e, ray_t* tbl, int depth) {
     }
     return NULL;
 }
+
+/* Drop the error of a probe that does not raise, with the VM's state. */
+static void empty_probe_err_drop(ray_t* err) {
+    ray_error_free(err);
+    if (__VM->raise_val) { ray_release(__VM->raise_val); __VM->raise_val = NULL; }
+    if (__VM->return_val) { ray_release(__VM->return_val); __VM->return_val = NULL; }
+    ray_clear_error_trace();
+    ray_error_clear();   /* both the VM's and ray_error_msg()'s copy */
+}
+
+/* `n` cells of a column of type `t` in zero_rows_table (owned), or NULL. */
+static ray_t* zero_rows_cells(int8_t t, int64_t name, int64_t n) {
+    ray_t* cell;
+    if (t == RAY_SYM) {
+        cell = ray_vec_new(RAY_SYM, n);
+        if (!cell || RAY_IS_ERR(cell)) { if (cell) ray_error_free(cell); return NULL; }
+        for (int64_t i = 0; i < n; i++)
+            ((int64_t*)ray_data(cell))[i] = name;   /* interned already: no new symbol */
+        cell->len = n;
+        return cell;
+    }
+    if (t == RAY_STR) {
+        cell = ray_vec_new(RAY_STR, n);
+        if (!cell || RAY_IS_ERR(cell)) { if (cell) ray_error_free(cell); return NULL; }
+        ray_t* nm = ray_sym_str(name);   /* interned: (as 'SYM s) adds none */
+        for (int64_t i = 0; i < n && nm && !RAY_IS_ERR(cell); i++)
+            cell = ray_str_vec_append_take(cell, ray_str_ptr(nm), ray_str_len(nm));
+        if (RAY_IS_ERR(cell)) { ray_error_free(cell); return NULL; }
+        return cell;
+    }
+    cell = ray_null_fill(t, n, NULL);
+    if (!cell || RAY_IS_ERR(cell)) { if (cell) ray_error_free(cell); return NULL; }
+    if (t != RAY_LIST) {
+        size_t w = ray_sym_elem_size(t, cell->attrs);
+        memset(ray_data(cell), 0, (size_t)n * w);
+        for (int64_t i = 0; i < n; i++) {
+            uint8_t* d = (uint8_t*)ray_data(cell) + (size_t)i * w;
+            switch (t) {
+            case RAY_F64: { double one = 1.0; memcpy(d, &one, sizeof one); break; }
+            case RAY_F32: { float one = 1.0f; memcpy(d, &one, sizeof one); break; }
+            case RAY_GUID: d[w - 1] = 1; break;   /* all zero bytes: its null */
+            case RAY_I16: { int16_t one = 1; memcpy(d, &one, sizeof one); break; }
+            case RAY_I32: case RAY_DATE: case RAY_TIME: { int32_t one = 1; memcpy(d, &one, sizeof one); break; }
+            case RAY_I64: case RAY_TIMESTAMP: case RAY_TIMESPAN: { int64_t one = 1; memcpy(d, &one, sizeof one); break; }
+            case RAY_BOOL: case RAY_U8: d[0] = 1; break;
+            default: break;   /* the zero bytes */
+            }
+        }
+        cell->attrs &= (uint8_t)~RAY_ATTR_HAS_NULLS;
+    }
+    return cell;
+}
+
+/* A table of `nr` rows, each the same: the columns `names` of `tbl`, each
+ * holding 1 of its type (true, 1, 1.0, the epoch plus one; a GUID whose
+ * last byte is 1, as all zero bytes are its null), a STR column its own
+ * name as text and a SYM column its own name as a symbol, both interned
+ * already (a run over these rows adds no symbol: a new one may change what
+ * a later query answers); NULL when a column's type has no such cell.  Not
+ * zero: a zero window or count is refused by its value before its type
+ * ((msum 0 0) raises range, (msum 3 3) type).  Not its null: a null count
+ * or window is refused with a type error ((take 1 0N)) that the row's own
+ * value does not raise, and a null passes through builtins that refuse the
+ * type ((abs y) of the empty symbol, the SYM null, is null). */
+static ray_t* zero_rows_table(ray_t* tbl, const int64_t* names, int64_t nc, int64_t nr) {
+    bool parted = table_has_parted_columns(tbl);
+    int64_t tc = ray_table_ncols(tbl);
+    ray_t* out = ray_table_new(nc + tc + 1);
+    if (!out || RAY_IS_ERR(out)) { if (out) ray_error_free(out); return NULL; }
+    /* a parted table: its partition key first, named or not, as the route
+     * over its rows reads it (row by row), and a column of its own beside
+     * it, named or not (a partition holds one) */
+    int64_t kname = -1, dname = -1;
+    for (int64_t c = 0; parted && c < tc; c++) {
+        ray_col_meta_t m;
+        if (!ray_table_col_meta_idx(tbl, c, &m)) continue;
+        if (m.type == RAY_MAPCOMMON) { if (kname < 0) kname = ray_table_col_name(tbl, c); }
+        else if (dname < 0) dname = ray_table_col_name(tbl, c);
+    }
+    for (int64_t c = 0; c < nc && dname >= 0; c++) if (names[c] != kname) dname = -1;
+    for (int64_t c = kname >= 0 ? -2 : 0; c < nc; c++) {
+        int64_t name = c == -2 ? kname : c == -1 ? dname : names[c];
+        if (c == -1 && dname < 0) continue;
+        if (c >= 0 && name == kname) continue;
+        ray_col_meta_t m;
+        bool key = ray_table_col_meta(tbl, name, &m) && m.type == RAY_MAPCOMMON;
+        ray_t* cell;
+        if (key) {
+            /* the partition key: its wrapper, one partition of `nr` rows,
+             * keyed as the first of `tbl` (as .db.parted.get builds it) */
+            ray_t* col = ray_table_col(tbl, name);
+            ray_t* kv = col && !RAY_IS_ERR(col) && col->type == RAY_MAPCOMMON && col->len == 2
+                      ? ((ray_t**)ray_data(col))[0] : NULL;
+            if (!kv || kv->type < 0 || kv->len < 1) { ray_release(out); return NULL; }
+            ray_t* k1 = ray_vec_new(kv->type, 1);
+            ray_t* n1 = ray_vec_new(RAY_I64, 1);
+            cell = ray_alloc(2 * sizeof(ray_t*));
+            if (!k1 || RAY_IS_ERR(k1) || !n1 || RAY_IS_ERR(n1) || !cell || RAY_IS_ERR(cell)) {
+                if (k1 && !RAY_IS_ERR(k1)) ray_release(k1);
+                if (n1 && !RAY_IS_ERR(n1)) ray_release(n1);
+                if (cell && !RAY_IS_ERR(cell)) ray_free(cell);
+                ray_release(out);
+                return NULL;
+            }
+            memcpy(ray_data(k1), ray_data(kv), (size_t)ray_sym_elem_size(kv->type, kv->attrs));
+            k1->len = 1;
+            ((int64_t*)ray_data(n1))[0] = nr;
+            n1->len = 1;
+            cell->type = RAY_MAPCOMMON;
+            cell->len = 2;
+            cell->attrs = col->attrs;
+            memset(cell->aux, 0, 16);
+            ((ray_t**)ray_data(cell))[0] = k1;
+            ((ray_t**)ray_data(cell))[1] = n1;   /* not-a-table */
+        } else {
+            ray_t* ev = ray_tbl_col_empty(tbl, name);
+            if (!ev || RAY_IS_ERR(ev)) { if (ev) ray_error_free(ev); ray_release(out); return NULL; }
+            int8_t t = ev->type;
+            ray_release(ev);
+            cell = zero_rows_cells(t, name, nr);
+            if (cell && parted) {
+                /* one partition: a parted column of the one segment */
+                ray_t* pc = ray_alloc(sizeof(ray_t*));
+                if (!pc || RAY_IS_ERR(pc)) { ray_release(cell); ray_release(out); return NULL; }
+                pc->type = (int8_t)(RAY_PARTED_BASE + t);
+                pc->len = 1;
+                pc->attrs = 0;
+                memset(pc->aux, 0, 16);
+                ((ray_t**)ray_data(pc))[0] = cell;
+                cell = pc;
+            }
+        }
+        if (!cell) { ray_release(out); return NULL; }
+        out = ray_table_add_col(out, name, cell);
+        ray_release(cell);
+        if (!out || RAY_IS_ERR(out)) { if (out) ray_error_free(out); return NULL; }
+    }
+    return out;
+}
+
+
+/* The columns of `tbl` that `e` names, in it or in the body of a lambda
+ * it calls or holds (a helper reads a column by its name, as the output
+ * does), each once, into syms[0..*n). */
+static void zero_row_col_names(ray_t* e, ray_t* tbl, int64_t* syms, int* n, int cap, int depth) {
+    if (!e || depth > 16 || *n >= cap) return;
+    if (e->type == -RAY_SYM) {
+        if (e->attrs & ATTR_QUOTED) return;
+        if (tbl_has_col(tbl, e->i64)) {
+            for (int i = 0; i < *n; i++) if (syms[i] == e->i64) return;
+            syms[(*n)++] = e->i64;
+            return;
+        }
+        if (ray_env_has_lexical_local(e->i64)) return;
+        ray_t* v = ray_env_get(e->i64);
+        if (v && !RAY_IS_ERR(v) && v->type == RAY_LAMBDA)
+            zero_row_col_names(LAMBDA_BODY(v), tbl, syms, n, cap, depth + 1);
+        return;
+    }
+    if (e->type == RAY_LAMBDA) {
+        zero_row_col_names(LAMBDA_BODY(e), tbl, syms, n, cap, depth + 1);
+        return;
+    }
+    if (e->type != RAY_LIST || (e->attrs & ATTR_QUOTED)) return;
+    ray_t** es = (ray_t**)ray_data(e);
+    for (int64_t i = 0; i < e->len; i++) zero_row_col_names(es[i], tbl, syms, n, cap, depth + 1);
+}
+
 
 static ray_t* select_fallback_empty_col(ray_t* expr, ray_t* tbl) {
     ray_t* sf = sf_sym_atom_err(expr, tbl, 0);
@@ -25898,10 +26248,28 @@ static ray_t* select_sort_take_pushdown(ray_t* dict, int depth, bool* plain) {
     return r;
 }
 
+static ray_t* select_norows_probe(ray_t* dict, ray_t* tbl, int64_t skip);
+
+/* The select `query` whose answer `r` (owned) has `rows` rows, at most one,
+ * over the table `from` its from: gave: over no rows, the error it raises
+ * over rows (#2052), from: none, or a where: that kept none of them, which
+ * is then left out of the run, having run over the rows.  Out of line: a
+ * select whose answer has more rows reads only that count. */
+static __attribute__((noinline, cold)) ray_t* select_norows_after(ray_t* query, ray_t* from, ray_t* r,
+                                                                  int64_t rows) {
+    ray_t* e = ray_table_nrows(from) == 0 ? select_norows_probe(query, from, -1)
+             : rows == 0 && dict_get(query, "where")
+             ? select_norows_probe(query, from, ray_sym_intern("where", 5)) : NULL;
+    if (!e) return r;
+    ray_release(r);
+    return e;
+}
+
 static ray_t* ray_select_lowered(ray_t** args, int64_t n) {
     ray_t* clash = n == 1 && args[0] && args[0]->type == RAY_DICT
         ? select_check_key_named_outputs(args[0]) : NULL;
     if (clash) return clash;
+    ray_t* query = n == 1 ? args[0] : NULL;
     ray_t* pushed = n == 1 ? select_sort_take_pushdown(args[0], 0, NULL) : NULL;
     if (pushed) return pushed;
     ray_t* merged = n > 0 ? ray_select_merge_plan(args[0]) : NULL;
@@ -25925,6 +26293,12 @@ static ray_t* ray_select_lowered(ray_t** args, int64_t n) {
     /* the columns a select passes through keep the order notes they had in
      * the table it reads (ray_table_carry_order_notes proves each) */
     if (ss.from_tbl) {
+        /* over no rows, the error the select raises over rows (#2052):
+         * an answer over no rows has none, or one of aggregates */
+        if (r && !RAY_IS_ERR(r) && query) {
+            int64_t rows = r->type == RAY_TABLE ? ray_table_nrows(r) : -1;
+            if (rows <= 1) r = select_norows_after(query, ss.from_tbl, r, rows);
+        }
         if (r && !RAY_IS_ERR(r) && r->type == RAY_TABLE)
             ray_table_carry_order_notes(r, ss.from_tbl);
         ray_release(ss.from_tbl);
@@ -25959,6 +26333,198 @@ static ray_t* select_dict_with_from(ray_t* dict, ray_t* tbl) {
     }
     if (!cv || RAY_IS_ERR(cv)) { ray_release(ck); return cv ? cv : ray_error("oom", NULL); }
     return ray_dict_new(ck, cv);
+}
+
+/* ── A select over no rows raises as over rows (#2052) ───────────────────
+ *
+ * A select whose `from:` gives a table with no rows answers from its plan,
+ * which over no rows may evaluate nothing.  The same select over rows
+ * raises when its expressions do not fit the column types.  So the select
+ * is run once more, as it is, over one row of ones (zero_rows_table):
+ * the route it takes over rows, with each column a one-row vector of its
+ * type.  The error that run raises is the select's when it follows from the
+ * expressions and the types (empty_input_err_raises), with the same text.
+ * Not run when every clause is a name or a constant (nothing to raise),
+ * when a clause has an effect (no row runs it), or takes a branch a value
+ * chooses or reads a value as a key, a name, a type or a pattern (the row
+ * of ones is not the rows); over a column of lists only a name or arity
+ * error is raised: its row holds no cell of the rows' type.  The run adds
+ * no symbol (ray_sym_freeze): one that would fails it, and the select
+ * answers as it did. */
+
+static bool norows_clause_probeable(ray_t* v, ray_t* tbl, bool* reads_list) {
+    if (!v) return true;
+    if (v->type == RAY_DICT) {
+        ray_t* dv = ray_dict_vals(v);
+        if (!dv || dv->type != RAY_LIST) return true;   /* typed values: no expression */
+        for (int64_t i = 0; i < dv->len; i++)
+            if (!norows_clause_probeable(((ray_t**)ray_data(dv))[i], tbl, reads_list)) return false;
+        return true;
+    }
+    if (!empty_probe_effect_free(v) || !empty_probe_row_safe(v, tbl)) return false;
+    if (expr_reads_untyped_col(v, tbl)) *reads_list = true;
+    return true;
+}
+
+/* The columns of `tbl` a clause value names (zero_row_col_names), also
+ * through a dict of expressions (by: {k: ...}) and a vector of symbols
+ * (asc: [k]). */
+static void norows_clause_names(ray_t* v, ray_t* tbl, int64_t* syms, int* n, int cap) {
+    if (!v) return;
+    if (v->type == RAY_DICT) {
+        ray_t* dv = ray_dict_vals(v);
+        if (dv && dv->type == RAY_LIST)
+            for (int64_t i = 0; i < dv->len; i++)
+                norows_clause_names(((ray_t**)ray_data(dv))[i], tbl, syms, n, cap);
+        else if (dv) norows_clause_names(dv, tbl, syms, n, cap);
+        return;
+    }
+    if (v->type == RAY_SYM) {
+        for (int64_t i = 0; i < v->len && *n < cap; i++) {
+            int64_t id = sym_cell_runtime_id(v, i);
+            if (!tbl_has_col(tbl, id)) continue;
+            bool seen = false;
+            for (int j = 0; j < *n && !seen; j++) seen = syms[j] == id;
+            if (!seen) syms[(*n)++] = id;
+        }
+        return;
+    }
+    zero_row_col_names(v, tbl, syms, n, cap, 0);
+}
+
+/* Does a clause value hold a call (empty_probe_is_call), itself or as a
+ * value of its dict?  A name or a constant raises nothing over a row. */
+static bool norows_clause_calls(ray_t* v) {
+    if (!v) return false;
+    if (v->type == RAY_DICT) {
+        ray_t* dv = ray_dict_vals(v);
+        if (!dv || dv->type != RAY_LIST) return false;
+        for (int64_t i = 0; i < dv->len; i++)
+            if (norows_clause_calls(((ray_t**)ray_data(dv))[i])) return true;
+        return false;
+    }
+    return empty_probe_is_call(v);
+}
+
+#ifdef DEBUG
+/* Test seam (lang/eval/empty_select_builtin_sweep): the selects over no rows
+ * that raise the error of select_norows_probe. */
+int64_t ray_select_norows_raised_for_test;
+/* and the symbols those runs, with the walk that admits them, added */
+int64_t ray_select_norows_syms_for_test;
+#endif
+
+/* The select `dict`, but for its clause `skip` (-1: none), run over `nr`
+ * rows of the columns `syms` of `tbl` (zero_rows_table): its result, NULL
+ * when it cannot run. */
+static ray_t* select_zero_rows_run(ray_t* dict, ray_t* tbl, const int64_t* syms, int ns, int64_t nr,
+                                   int64_t skip) {
+    ray_t* rows = zero_rows_table(tbl, syms, ns, nr);
+    if (!rows) return NULL;
+    ray_t* pd = select_dict_with_from(dict, rows);
+    ray_release(rows);
+    if (pd && !RAY_IS_ERR(pd) && skip >= 0) {   /* the clause `skip` left out */
+        ray_t* key = ray_sym(skip);
+        pd = key && !RAY_IS_ERR(key) ? ray_dict_remove(pd, key) : pd;
+        if (key && !RAY_IS_ERR(key)) ray_release(key);
+    }
+    if (!pd || RAY_IS_ERR(pd)) { if (pd) empty_probe_err_drop(pd); return NULL; }
+    ray_t* r = ray_select(&pd, 1);   /* frozen by select_norows_probe */
+    ray_release(pd);
+    return r;
+}
+
+/* The `from:` key's symbol, which the parser interned. */
+static int64_t norows_from_id(void) {
+    static _Thread_local int64_t id_from = -1;
+    static _Thread_local uint64_t from_epoch;
+    if (from_epoch != ray_sym_epoch() || id_from < 0) {
+        id_from = ray_sym_intern("from", 4);
+        from_epoch = ray_sym_epoch();
+    }
+    return id_from;
+}
+
+/* Does a clause of the select `dict` but from: and `skip` hold a call?  A
+ * name or a constant raises nothing over a row. */
+static bool norows_any_call(ray_t* dict, int64_t skip) {
+    ray_t* keys = ray_dict_keys(dict);
+    ray_t* vals = ray_dict_vals(dict);
+    if (!keys || keys->type != RAY_SYM || !vals || vals->type != RAY_LIST) return false;
+    int64_t id_from = norows_from_id();
+    for (int64_t i = 0; i < ray_dict_len(dict); i++) {
+        int64_t kid = sym_cell_runtime_id(keys, i);
+        if (kid != id_from && kid != skip && norows_clause_calls(((ray_t**)ray_data(vals))[i])) return true;
+    }
+    return false;
+}
+
+static ray_t* select_norows_probe_impl(ray_t* dict, ray_t* tbl, int64_t skip) {
+    if (!tbl || tbl->type != RAY_TABLE || ray_table_ncols(tbl) < 1) return NULL;
+    ray_t* keys = ray_dict_keys(dict);
+    ray_t* vals = ray_dict_vals(dict);
+    int64_t id_from = norows_from_id();
+    bool reads_list = false;
+    for (int64_t i = 0; i < ray_dict_len(dict); i++) {
+        int64_t kid = sym_cell_runtime_id(keys, i);
+        if (kid == id_from || kid == skip) continue;
+        if (!norows_clause_probeable(((ray_t**)ray_data(vals))[i], tbl, &reads_list)) return NULL;
+    }
+    /* only the columns a clause names, in it or in a helper it calls */
+    ray_t* src = tbl;
+    int64_t nc = ray_table_ncols(src);
+    ray_t* hdr = NULL;
+    int64_t* syms = (int64_t*)scratch_alloc(&hdr, (size_t)nc * sizeof(int64_t));
+    if (!syms) return NULL;
+    int ns = 0;
+    for (int64_t i = 0; i < ray_dict_len(dict); i++) {
+        int64_t kid = sym_cell_runtime_id(keys, i);
+        if (kid == id_from || kid == skip) continue;
+        norows_clause_names(((ray_t**)ray_data(vals))[i], src, syms, &ns, (int)nc);
+    }
+    if (ns < 1) { syms[0] = ray_table_col_name(src, 0); ns = 1; }
+    /* one row, then, when that raises, two: an error that one row gives
+     * and more rows do not ((take i i) under by:) is not the select's.  The
+     * one row's error is returned, with its text (the rows' may differ by
+     * their count). */
+    ray_t* raised = NULL;
+    ray_error_state_t said;
+    for (int64_t nr = 1; nr <= 2; nr++) {
+        ray_t* r = select_zero_rows_run(dict, src, syms, ns, nr, skip);
+        bool keep = r && RAY_IS_ERR(r) &&
+            (reads_list ? !strcmp(ray_err_code(r), "name") || !strcmp(ray_err_code(r), "arity")
+                        : empty_input_err_raises(r)) &&
+            (!raised || !strcmp(ray_err_code(r), ray_err_code(raised)));
+        if (r && RAY_IS_ERR(r)) {
+            if (keep && !raised) { raised = r; ray_error_state_save(&said); continue; }
+            empty_probe_err_drop(r);
+        } else if (r) ray_release(r);
+        if (raised) {
+            if (keep) { ray_error_state_restore(&said); break; }
+            empty_probe_err_drop(raised);
+            raised = NULL;
+        }
+        break;
+    }
+    scratch_free(hdr);
+    return raised;
+}
+
+/* The walk that admits the run, and the run, add no symbol: a name not in
+ * the table is none the select's clauses hold (ray_sym_freeze). */
+static ray_t* select_norows_probe(ray_t* dict, ray_t* tbl, int64_t skip) {
+    if (!dict || dict->type != RAY_DICT || !norows_any_call(dict, skip)) return NULL;
+#ifdef DEBUG
+    uint32_t syms0 = ray_sym_count();
+#endif
+    bool was = ray_sym_freeze(true);
+    ray_t* raised = select_norows_probe_impl(dict, tbl, skip);
+    ray_sym_freeze(was);
+#ifdef DEBUG
+    ray_select_norows_syms_for_test += (int64_t)ray_sym_count() - (int64_t)syms0;
+    if (raised) ray_select_norows_raised_for_test++;
+#endif
+    return raised;
 }
 
 static ray_t* sym_binding(int64_t s);
