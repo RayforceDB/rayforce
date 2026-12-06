@@ -335,6 +335,56 @@ full-length column in the same query — pairing `(distinct price)` with a plain
 own, then compose further clauses (`asc:`, `take:`) or an outer `xasc`/`xdesc`
 around it.
 
+### Joining text with `concat`
+
+In a query `concat` joins strings row by row: over a STR column `c`,
+`(concat c "!")` gives each row's text with `!` after it, and two string
+columns join cell by cell. Three or more operands join row by row too,
+symbols included: `(concat y "-" z)` over symbol columns gives a symbol per
+row.
+
+A `concat` of two operands with a symbol operand, a column or an atom,
+answers as the direct call on the same values ([#2051](https://github.com/RayforceDB/rayforce/issues/2051)). A string beside symbols
+is a `type` error; a symbol or a symbol column is appended, and the longer
+vector is treated as any other vector of its length: it is the output of a
+select alone, a `length` error beside the rows or in `update`, and under
+`by:` each group gets the direct call over its own rows. An operand is
+judged by the value it gives, however it is written: an `if` whose arms give
+the symbol column, or a `do` or a `let` giving it, is that column, and a cast
+`(as 'SYM s)` gives symbols, in select and update alike. A helper, or a
+lambda written in place, whose body is such a `concat` answers as the
+`concat` written in its place, under `by:` too, whether its arguments are
+columns or computed (a cast among them).
+
+In a query (`where:`, an output, `update` or `by:`) the direct call's
+value is then read by the query's own rules: a list mixing strings and
+symbols is a set of symbols to `in`, each string the symbol it spells
+([string comparisons](../language/math.md),
+[#1936](https://github.com/RayforceDB/rayforce/issues/1936)). So
+`(in y (concat (as 'STR y) (as 'SYM s)))` is true for every row whose
+symbol is spelled by a string of the list, as a filter and as an output,
+where the direct call outside a query compares a symbol with a string as
+unequal.
+
+```lisp
+(set t (table [y k] (list ['ab 'c 'de] [1 1 2])))
+(select {r: (concat y "x") from: t})                   ; type
+(at (select {r: (concat y 'x) from: t}) 'r)            ; ['ab 'c 'de 'x]
+(select {r: (concat y 'x) k: k from: t})               ; length
+(update {r: (concat y (if (> k 0) y y)) from: t})      ; length
+(at (select {r: ((fn [p q] (concat p q)) y 'x) from: t by: k}) 'r)
+                                                       ; (list ['ab 'c 'x] ['de 'x])
+```
+
+Names join row by row through strings, in every part of a query:
+
+```lisp
+(at (select {r: (as 'SYM (concat (as 'STR y) "x")) from: t}) 'r)   ; ['abx 'cx 'dex]
+(update {r: (as 'SYM (concat (as 'STR y) "x")) from: t})
+(select {from: t where: (in (as 'SYM (concat (as 'STR y) "x")) ['cx])})
+(select {n: (count k) by: {g: (as 'SYM (concat (as 'STR y) "x"))} from: t})
+```
+
 ### Membership of an atom in a column
 
 `(in a c)` with `a` one atom and `c` a column is one value: whether the atom

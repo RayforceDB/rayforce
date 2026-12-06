@@ -331,8 +331,10 @@
 (at (select {from: t by: g v: (concat (last s) "")}) 'v) -- ["x" "y"]
 (at (select {from: t by: g v: (concat "" (first u))}) 'v) -- ["a" ""]
 
-;; the SYM null literal ' is empty text as a SYM null cell already was
+;; the SYM null literal ' is empty text as a SYM null cell already was, in
+;; three operands; two with a symbol operand are the direct call, an append
+;; (#2051)
 (set ty (table [y] (list ['p ' 'q])))
-(at (select {from: ty v: (concat y ')}) 'v) -- ['p ' 'q]
-(at (select {from: ty v: (concat y 'a)}) 'v) -- ['pa 'a 'qa]
+(at (select {from: ty v: (concat y ')}) 'v) -- ['p ' 'q ']
+(at (select {from: ty v: (concat y 'a)}) 'v) -- ['p ' 'q 'a]
 (at (select {from: ty v: (concat ' y 'a)}) 'v) -- ['pa 'a 'qa]

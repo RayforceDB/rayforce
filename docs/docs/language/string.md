@@ -47,7 +47,7 @@ String operations in Rayforce follow these null semantics:
 
 - **Null input produces null output** — if any required input row is null, the output row is null
 - **`replace`'s `from` and `to` are text, not null inputs.** A `""` input row gives `""`, but an empty `to` deletes each match, `(replace "ab" "a" "")` is `"b"`, and an empty `from` matches nothing, `(replace "ab" "" "Q")` is `"ab"`. The same holds in a query, keyless, under `where:` and `by:`, and in `update`
-- **`concat` is the exception: the null is empty text.** `""` (and the SYM null `'`) joins as no characters, wherever it comes from: a literal, a column's cell or an expression. `(concat "" "a")` is `"a"`, and in a query `(concat s "!")` over `["x" ""]` is `["x!" "!"]` and `(concat s "")` is `["x" ""]`. A row is `""` only when every operand is empty
+- **`concat` is the exception: the null is empty text.** `""` (and the SYM null `'`) joins as no characters, wherever it comes from: a literal, a column's cell or an expression. `(concat "" "a")` is `"a"`, and in a query `(concat s "!")` over `["x" ""]` is `["x!" "!"]` and `(concat s "")` is `["x" ""]`; the SYM null joins as no characters in a query `concat` of three or more operands. A row is `""` only when every operand is empty
 - Null propagation applies uniformly to both RAY_SYM and RAY_STR columns
 - Null state is carried through the execution pipeline per morsel (1024 elements)
 
@@ -69,6 +69,21 @@ same in a direct call and on every query route (projection, `where:`, `by:`,
 `update`). A direct call takes two arguments; inside a query, `concat`
 takes 2 to 255 operands on every route, a `by:` projection and a helper
 included, and joins them left to right: `(concat s "-" u)`.
+
+In a query, strings join row by row, as do three or more operands, symbols
+included. A `concat` of two operands with a symbol operand, a column or an
+atom, answers as the direct call on the same values ([#2051](https://github.com/RayforceDB/rayforce/issues/2051)): a string beside
+symbols is a `type` error and a symbol is appended, so over a symbol column
+`y` of three rows `(concat y 'x)` is a four-item output alone and a `length`
+error beside the rows. An operand is judged by the value it gives, an `if`
+giving the symbol column or a cast `(as 'SYM s)` included, and a helper whose
+body is such a `concat` answers as that `concat`, whatever its arguments. To join names row by row, join them as
+strings and cast back:
+
+```lisp
+(select {r: (as 'SYM (concat (as 'STR y) "x")) from: t})
+(select {r: (as 'SYM (concat (as 'STR y) "-" (as 'STR z))) from: t})
+```
 
 ```lisp
 (concat "hello" " world")   ; "hello world"

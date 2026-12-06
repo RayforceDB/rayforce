@@ -10,10 +10,12 @@
 (set hb (fn [v] (+ v bb)))
 (select {bb: (* x 10) e: (reverse x) v: (hb x) from: T}) !- name
 ;; A nested helper resolves its own free name, not its caller's formal.
+;; Its concat of symbols appends them, as the direct call does (#2051).
 (set label 'G)
 (set inner (fn [v] (concat v label)))
 (set outer (fn [v label] (inner v)))
-(at (select {v: (outer s 'L) e: (reverse x) from: T}) 'v) -- ['aG 'bG 'cG 'dG 'eG]
+(at (select {v: (outer s 'L) from: T}) 'v) -- ['a 'b 'c 'd 'e 'G]
+(at (select {v: (outer s 'L) e: (reverse x) from: T}) 'v) !- length
 ;; Collection helpers keep the same whole-column semantics as inline concat.
 (set sv ['p 'q 'r 's 't])
 (set hsv (fn [v] (concat v sv)))
@@ -24,25 +26,41 @@
 (at (select {v: (two s L3) from: T}) 'v) -- ['a 'b 'c 'd 'e 'u 'v 'w]
 (at (select {n: (count (two s L3)) by: k from: T asc: k}) 'n) -- [5 5 4]
 (update {v: (two s L3) from: T}) !- length
-;; A quoted suffix in a helper is not a reference to the source column x.
+;; A quoted suffix in a helper is not a reference to the source column x:
+;; one symbol appended, as the direct call does (#2051).
 (set hq (fn [v] (concat v 'x)))
-(at (update {v: (hq s) from: T}) 'v) -- ['ax 'bx 'cx 'dx 'ex]
-(at (select {from: T where: (in (hq s) ['ax 'cx])}) 'x) -- [1 3]
-(at (select {n: (+ (count (hq s)) (count (distinct x))) by: k from: T asc: k}) 'n) -- [4 4 2]
+(at (select {v: (hq s) from: T}) 'v) -- ['a 'b 'c 'd 'e 'x]
+(at (update {v: (hq s) from: T}) 'v) !- length
+(at (select {from: T where: (in (hq s) ['ax 'cx])}) 'x) !- length
+(at (select {n: (+ (count (hq s)) (count (distinct x))) by: k from: T asc: k}) 'n) -- [5 5 3]
 (set hqs (fn [v] (concat v 's)))
-(at (select {v: (hqs s) from: T}) 'v) -- ['as 'bs 'cs 'ds 'es]
-(at (update {v: (hqs s) from: T}) 'v) -- ['as 'bs 'cs 'ds 'es]
-;; Text casts inherit the row dependency of their input even without DAG lowering.
-(at (select {v: (concat (as 'SYM x) "!") from: T}) 'v) -- ['1! '2! '3! '4! '5!]
-(at (update {v: (concat (as 'SYM x) "!") from: T}) 'v) -- ['1! '2! '3! '4! '5!]
-(at (select {n: (+ (count (concat (as 'SYM x) "!")) (count (distinct x))) by: k from: T asc: k}) 'n) -- [4 4 2]
+(at (select {v: (hqs s) from: T}) 'v) -- ['a 'b 'c 'd 'e 's]
+(at (update {v: (hqs s) from: T}) 'v) !- length
+;; Text casts inherit the row dependency of their input even without DAG
+;; lowering.  A symbol cast beside a string is the direct call's type error
+;; (#2051); the string cast joins row by row.
+(at (select {v: (concat (as 'STR x) "!") from: T}) 'v) -- ["1!" "2!" "3!" "4!" "5!"]
+(at (update {v: (concat (as 'STR x) "!") from: T}) 'v) -- ["1!" "2!" "3!" "4!" "5!"]
+(at (select {n: (+ (count (concat (as 'STR x) "!")) (count (distinct x))) by: k from: T asc: k}) 'n) -- [4 4 2]
+(at (select {v: (concat (as 'SYM x) "!") from: T}) 'v) !- type
+(at (update {v: (concat (as 'SYM x) "!") from: T}) 'v) !- type
+(at (select {n: (+ (count (concat (as 'SYM x) "!")) (count (distinct x))) by: k from: T asc: k}) 'n) !- type
 (at (select {n: (count (hsv s)) by: k from: T asc: k}) 'n) -- [7 7 6]
 (at (select {n: (+ (count (hsv s)) (count (distinct x))) by: k from: T asc: k}) 'n) -- [9 9 7]
 ;; A replaced source column remains visible to a helper's free reference;
-;; the helper's actual argument still sees the output alias.
+;; the helper's actual argument still sees the output alias.  Over symbol
+;; columns the helper's concat appends them, as the direct call does
+;; (#2051): the column suffix is read, and beside other outputs the longer
+;; vector is a length error.  Over string columns it joins row by row.
 (set TS (table [s suffix] (list ['a 'b] ['x 'y])))
-(at (select {suffix: (upper s) v: (sfxg s) from: TS}) 'v) -- ['ax 'by]
-(at (select {suffix: (upper s) v: (sfxg s) e: (reverse s) from: TS}) 'v) -- ['ax 'by]
-(at (select {suffix: (upper s) v: (sfxg suffix) e: (reverse s) from: TS}) 'v) -- ['Ax 'By]
-(at (select {suffix: (upper s) v: (sfxg s) e: (reverse s) from: TS where: (== s 'b)}) 'v) -- ['by]
-(at (select {__query_source_0: s suffix: (upper s) v: (sfxg s) e: (reverse s) from: TS}) 'v) -- ['ax 'by]
+(at (select {v: (sfxg s) from: TS}) 'v) -- ['a 'b 'x 'y]
+(at (select {suffix: (upper s) v: (sfxg s) from: TS}) 'v) !- length
+(at (select {suffix: (upper s) v: (sfxg s) e: (reverse s) from: TS}) 'v) !- length
+(at (select {suffix: (upper s) v: (sfxg suffix) e: (reverse s) from: TS}) 'v) !- length
+(at (select {suffix: (upper s) v: (sfxg s) e: (reverse s) from: TS where: (== s 'b)}) 'v) !- length
+(at (select {__query_source_0: s suffix: (upper s) v: (sfxg s) e: (reverse s) from: TS}) 'v) !- length
+(set TSS (table [s suffix] (list (list "a" "b") (list "x" "y"))))
+(at (select {suffix: (upper s) v: (sfxg s) e: (reverse s) from: TSS}) 'v) -- ["ax" "by"]
+(at (select {suffix: (upper s) v: (sfxg suffix) e: (reverse s) from: TSS}) 'v) -- ["Ax" "By"]
+(at (select {suffix: (upper s) v: (sfxg s) e: (reverse s) from: TSS where: (== s "b")}) 'v) -- ["by"]
+(at (select {__query_source_0: s suffix: (upper s) v: (sfxg s) e: (reverse s) from: TSS}) 'v) -- ["ax" "by"]

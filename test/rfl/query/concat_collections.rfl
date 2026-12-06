@@ -20,8 +20,10 @@
 (at (select {from: T where: (in x (concat x [4]))}) 'x) -- [1 2 3]
 
 ;; Existing row-wise string concatenation, including forced query fallback.
+;; Two operands, one a symbol column, are the direct call: a string beside
+;; symbols is its type error (#2051).  Three or more join row by row.
 (set S (table [s ts] (list ['a 'b] [2024.01.01D00:00:00.000000000 2024.01.01D00:00:00.000000001])))
-(at (select {v: (concat s "!") from: S}) 'v) -- ['a! 'b!]
+(at (select {v: (concat s "!") from: S}) 'v) !- type
 (at (select {v: (concat "[" s "]") from: S}) 'v) -- (as 'SYM (list "[a]" "[b]"))
 (at (select {v: (concat [2] [1]) other: (- ts ts) from: S}) 'v) -- [2 1]
 (set SS (table [s ts] (list (as 'STR (list "a" "b")) (at S 'ts))))

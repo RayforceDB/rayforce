@@ -6144,8 +6144,17 @@ static bool form_inherits_rows(const ray_t* head) {
     return false;
 }
 
-static bool vm_text_value(const ray_t* v) {
-    return v->type == RAY_SYM || v->type == RAY_STR || v->type == -RAY_SYM || v->type == -RAY_STR;
+/* Set by compiled code around a step of a query's concat of three or more
+ * operands, folded left to right. */
+static _Thread_local bool g_concat_fold_step;
+
+/* The text a query's concat joins row by row: strings, and symbols too in a
+ * step of a fold of three or more operands.  A symbol operand of a
+ * two-operand concat makes it the direct call on the values, which appends
+ * symbols and refuses a string beside them (#2051). */
+static bool vm_text_value(const ray_t* v, bool sym_ok) {
+    return v->type == RAY_STR || v->type == -RAY_STR ||
+           (sym_ok && (v->type == RAY_SYM || v->type == -RAY_SYM));
 }
 
 /* A unary builtin applied by compiled code to `arg` (borrowed). */
@@ -6188,7 +6197,7 @@ static ray_t* vm_call_binary_raw(ray_t* fn_obj, ray_t* left, ray_t* right,
         result = (fn == ray_identical_fn || fn == (ray_binary_fn)ray_eq_fn || fn == (ray_binary_fn)ray_neq_fn)
                  ? fn(left, right) : ray_error("type", "%s: the generic null is not an argument; only identical, == and != take it", ray_fn_name(fn_obj));
     } else if (fn == ray_concat_fn && (left_rows == 1 || right_rows == 1) &&
-               vm_text_value(left) && vm_text_value(right) &&
+               vm_text_value(left, g_concat_fold_step) && vm_text_value(right, g_concat_fold_step) &&
                (left_rows == 1 || ray_is_atom(left)) && (right_rows == 1 || ray_is_atom(right))) {
         /* Query text concat: a column's cells joined row by row, as the
          * planner does for the query's own expressions.  Without row data
@@ -6217,6 +6226,29 @@ static ray_t* vm_call_binary(ray_t* fn_obj, ray_t* left, ray_t* right,
                              uint8_t left_rows, uint8_t right_rows, uint8_t* out_rows) {
     return ray_sig_note(ray_fn_name(fn_obj),
                         vm_call_binary_raw(fn_obj, left, right, left_rows, right_rows, out_rows));
+}
+
+/* A query's concat of three or more operands in compiled code, joined left
+ * to right with the binary step (#1592); takes fn_args[0..n-1].  Out of line,
+ * so the dispatch loop does not carry it. */
+static __attribute__((noinline)) ray_t* vm_concat_fold(ray_t* fn_obj, ray_t** fn_args, int32_t n,
+                                                     uint64_t args_bits, uint8_t* rows_out) {
+    ray_t* acc = fn_args[0];
+    uint8_t acc_rows = (uint8_t)(args_bits & 1);
+    fn_args[0] = NULL;
+    for (int32_t i = 1; i < n; i++) {
+        uint8_t step_rows = 0;
+        ray_t* next = fn_args[i];
+        fn_args[i] = NULL;
+        if (!acc || RAY_IS_ERR(acc)) { ray_release(next); continue; }
+        g_concat_fold_step = true;
+        acc = vm_call_binary(fn_obj, acc, next, acc_rows,
+                             (uint8_t)((args_bits >> i) & 1), &step_rows);
+        g_concat_fold_step = false;
+        acc_rows = step_rows ? 1 : 0;
+    }
+    *rows_out = acc_rows;
+    return acc;
 }
 
 /* The calls above, timed by the call profiler under the running lambda
@@ -7180,19 +7212,8 @@ unary_done:
                 /* A query's concat takes several operands: compiled code
                  * joins them left to right with the binary step, as the
                  * interpreter does (#1592). */
-                ray_t* acc = fn_args[0];
-                uint8_t acc_rows = (uint8_t)(args_bits & 1);
-                fn_args[0] = NULL;
-                for (int32_t i = 1; i < n; i++) {
-                    uint8_t step_rows = 0;
-                    ray_t* next = fn_args[i];
-                    fn_args[i] = NULL;
-                    if (!acc || RAY_IS_ERR(acc)) { ray_release(next); continue; }
-                    acc = vm_call_binary(fn_obj, acc, next, acc_rows,
-                                         (uint8_t)((args_bits >> i) & 1), &step_rows);
-                    acc_rows = step_rows ? 1 : 0;
-                }
-                result = acc;
+                uint8_t acc_rows = 0;
+                result = vm_concat_fold(fn_obj, fn_args, n, args_bits, &acc_rows);
                 lambda_rows = acc_rows;
                 break;
             }
@@ -8594,6 +8615,84 @@ ray_t* ray_eval(ray_t* obj) {
     return eval_impl(obj, NULL);
 }
 
+/* The interpreter's query concat of three or more operands, elems[1..n-1],
+ * joined left to right as the binary concat below joins two (#1592): each
+ * step joins text row by row, symbols as well as strings (#2051), and is
+ * otherwise the call.  The result's provenance is left in g_eval_rows, as
+ * ray_eval leaves it. */
+static ray_t* eval_concat_fold_steps(ray_t* head, ray_t** elems, int64_t n, int8_t* rows_out) {
+    if (fn_is_restricted(head)) return ray_error("access", "restricted");
+    char nm[16];
+    memcpy(nm, ray_fn_name(head), 14); nm[14] = '\0';   /* inline name: 13 characters and a NUL */
+    bool rowwise = vm_fn_rowwise(head);
+    ray_t* acc = ray_eval(elems[1]);
+    int8_t acc_rows = g_eval_rows;
+    if (acc && RAY_IS_ERR(acc)) return acc;
+    for (int64_t i = 2; i < n; i++) {
+        ray_t* right = ray_eval(elems[i]);
+        int8_t right_rows = g_eval_rows;
+        if (right && RAY_IS_ERR(right)) { if (acc) ray_release(acc); return right; }
+        if (acc && ray_is_lazy(acc)) {
+            acc = ray_lazy_materialize(acc);
+            if (!acc || RAY_IS_ERR(acc)) {
+                if (right) ray_release(right);
+                return acc ? acc : ray_error("type", "call: an argument answered no value");
+            }
+        }
+        if (right && ray_is_lazy(right)) {
+            right = ray_lazy_materialize(right);
+            if (!right || RAY_IS_ERR(right)) {
+                ray_release(acc);
+                return right ? right : ray_error("type", "call: an argument answered no value");
+            }
+        }
+        RAY_ASSERT_VALUE(acc); RAY_ASSERT_VALUE(right);
+        if (RAY_IS_NULL(acc) || RAY_IS_NULL(right)) {
+            int8_t lt = acc->type, rt = right->type;
+            ray_release(acc);
+            ray_release(right);
+            return ray_error("type", "binary op: null operand not supported, got %s and %s", ray_type_name(lt), ray_type_name(rt));
+        }
+        int8_t rows = rowwise ? rows_join(acc_rows, right_rows) : 0;
+        ray_t* result;
+        if (vm_text_value(acc, true) && vm_text_value(right, true)) {
+            bool lr = acc_rows >= 0 ? acc_rows > 0 : ray_query_expr_reads_rows(elems[1]);
+            bool rr = right_rows >= 0 ? right_rows > 0 : ray_query_expr_reads_rows(elems[i]);
+            bool scalar_ok = !ray_eval_query_helper_active() || lr || rr;
+            if (scalar_ok && (ray_is_atom(acc) || lr) && (ray_is_atom(right) || rr)) {
+                result = ray_concat_text_fn(acc, right,
+                                            (acc->type == -RAY_STR && lr) ||
+                                            (right->type == -RAY_STR && rr));
+                rows = lr || rr;
+            } else {
+                result = ray_concat_fn(acc, right);
+                rows = 0;
+            }
+        } else {
+            result = ray_concat_fn(acc, right);
+        }
+        result = ray_sig_note(nm, result);
+        ray_release(acc);
+        ray_release(right);
+        acc = result;
+        acc_rows = rows;
+        if (!acc || RAY_IS_ERR(acc)) break;
+    }
+    *rows_out = acc_rows;
+    return acc;
+}
+
+/* Takes `head`. */
+static __attribute__((noinline)) ray_t* eval_concat_fold(ray_t* head, ray_t** elems, int64_t n) {
+    int8_t rows = 0;
+    ray_t* ret = n - 1 > 255
+        ? ray_error("arity", "concat: expected 2 to 255 arguments, got %lld", (long long)(n - 1))
+        : eval_concat_fold_steps(head, elems, n, &rows);
+    ray_release(head);
+    g_eval_rows = rows;
+    return ret;
+}
+
 static ray_t* eval_impl(ray_t* obj, bool* summed) {
 
     if (!obj || RAY_IS_ERR(obj)) return obj;
@@ -8872,30 +8971,10 @@ static ray_t* eval_impl(ray_t* obj, bool* summed) {
                 !(head->attrs & RAY_FN_SPECIAL_FORM) && ray_active_query_table()) {
                 /* A query's concat takes up to 255 operands (OP_CONCAT).  Where
                  * the interpreter evaluates it, a by: projection or a fallback,
-                 * join them left to right, each step the binary text concat
-                 * below: (concat a b c) is (concat (concat a b) c) (#1592). */
-                if (n - 1 > 255) {
-                    ray_release(head);
-                    ret = ray_error("arity", "concat: expected 2 to 255 arguments, got %lld", (long long)(n - 1));
-                    goto out;
-                }
-                ray_t* nested = ray_list_new(3);
-                nested = ray_list_append_take(nested, elems[0]);
-                nested = ray_list_append_take(nested, elems[1]);
-                nested = ray_list_append_take(nested, elems[2]);
-                for (int64_t i = 3; i < n && nested && !RAY_IS_ERR(nested); i++) {
-                    ray_t* outer = ray_list_new(3);
-                    outer = ray_list_append_take(outer, elems[0]);
-                    outer = ray_list_append_take(outer, nested);
-                    outer = ray_list_append_take(outer, elems[i]);
-                    ray_release(nested);
-                    nested = outer;
-                }
-                ray_release(head);
-                if (!nested || RAY_IS_ERR(nested)) { ret = nested ? nested : ray_error("oom", NULL); goto out; }
-                ret = ray_eval(nested);
+                 * join them left to right: (concat a b c) is
+                 * (concat (concat a b) c) (#1592). */
+                ret = eval_concat_fold(head, elems, n);
                 rows = g_eval_rows;
-                ray_release(nested);
                 goto out;
             }
             if (n != 3) {
@@ -9001,10 +9080,8 @@ static ray_t* eval_impl(ray_t* obj, bool* summed) {
             if ((fn_attrs & RAY_FN_ATOMIC) && (is_collection(left) || is_collection(right)))
                 result = atomic_map_binary_op(fn, fn_opcode, left, right);
             else if (fn == ray_concat_fn && ray_active_query_table() &&
-                     (left->type == RAY_SYM || left->type == RAY_STR ||
-                      left->type == -RAY_SYM || left->type == -RAY_STR) &&
-                     (right->type == RAY_SYM || right->type == RAY_STR ||
-                      right->type == -RAY_SYM || right->type == -RAY_STR)) {
+                     (left->type == RAY_STR || left->type == -RAY_STR) &&
+                     (right->type == RAY_STR || right->type == -RAY_STR)) {
                 /* Row by row, a column's cell is an atom: it still carries
                  * the column's row provenance, and a STR cell its type.  An
                  * interpreted helper's result has unknown provenance; its

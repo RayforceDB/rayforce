@@ -2927,6 +2927,48 @@ static ray_op_t* compile_lazy_name(ray_graph_t* g, int64_t sym, ray_t* lazy) {
     return c;
 }
 
+/* Does the text node `id` give symbols rather than strings?  A string
+ * literal's node is typed SYM (it may be read as a symbol where one is
+ * compared), so a SYM type alone does not tell: a literal is judged by its
+ * value, an op that keeps its input's kind of text (a case or trim op, a
+ * substring, a replace, a concat, a branch, a reduced cell) by its text
+ * inputs, and any other SYM node (a SYM column, a cast) gives symbols.  For
+ * concat, which joins strings row by row in a query and appends symbols as
+ * the direct call does (#2051). */
+static bool concat_operand_sym(ray_graph_t* g, uint32_t id, int depth) {
+    if (id >= g->node_count || depth > 64) return true;
+    ray_op_t* n = &g->nodes[id];
+    if (n->opcode == OP_CONST) {
+        ray_op_ext_t* x = find_ext(g, id);
+        return !x || !x->literal || x->literal->type == RAY_SYM || x->literal->type == -RAY_SYM;
+    }
+    int8_t t = n->out_type;
+    if (RAY_IS_PARTED(t)) t = (int8_t)RAY_PARTED_BASETYPE(t);
+    if (t != RAY_SYM) return false;
+    switch (n->opcode) {
+    case OP_UPPER: case OP_LOWER: case OP_TRIM: case OP_SUBSTR: case OP_REPLACE:
+    case OP_FIRST: case OP_LAST: case OP_MIN: case OP_MAX:
+        return n->arity == 0 || concat_operand_sym(g, n->in_id[0], depth + 1);
+    case OP_IF: {
+        ray_op_ext_t* x = find_ext(g, id);
+        return n->arity < 2 || !x || concat_operand_sym(g, n->in_id[1], depth + 1) ||
+               concat_operand_sym(g, x->third_in, depth + 1);
+    }
+    case OP_CONCAT: {
+        ray_op_ext_t* x = find_ext(g, id);
+        if (!x || n->arity < 2) return true;
+        if (concat_operand_sym(g, n->in_id[0], depth + 1) || concat_operand_sym(g, n->in_id[1], depth + 1))
+            return true;
+        uint32_t* extra = (uint32_t*)(x + 1);
+        for (int64_t i = 2; i < x->sym; i++)
+            if (concat_operand_sym(g, extra[i - 2], depth + 1)) return true;
+        return false;
+    }
+    default:
+        return true;
+    }
+}
+
 static ray_op_t* compile_expr_dag_node(ray_graph_t* g, ray_t* expr) {
     if (!expr) return NULL;
 
@@ -3524,12 +3566,21 @@ static ray_op_t* compile_expr_dag_node(ray_graph_t* g, ray_t* expr) {
                     return out;
                 }
             }
-            /* OP_CONCAT is a string kernel. Numeric collection concatenation
-             * belongs to the whole-column evaluation fallback. */
+            /* OP_CONCAT is a string kernel, for strings only.  Numeric
+             * collection concatenation belongs to the whole-column evaluation
+             * fallback, and so does a symbol operand, column or atom, of a
+             * two-operand concat: it appends symbols and refuses a string
+             * there, as the direct call does on the same values.  Three or
+             * more operands still join row by row (#2051). */
             for (int64_t i = 0; i < n - 1; i++) {
                 int8_t t = args[i]->out_type;
                 if (RAY_IS_PARTED(t)) t = (int8_t)RAY_PARTED_BASETYPE(t);
-                if (t != RAY_SYM && t != RAY_STR) return NULL;
+                if (t == RAY_STR) continue;
+                if (t != RAY_SYM) return NULL;
+                /* a SYM node gives symbols unless it is text: a string
+                 * written in place is, read from the text itself */
+                if (n == 3 && elems[i + 1]->type != -RAY_STR &&
+                    concat_operand_sym(g, arg_ids[i], 0)) return NULL;
             }
             /* Every vector operand must carry source rows. A bound/literal
              * vector beside a column is a collection append, not row text. */
@@ -5759,6 +5810,8 @@ static bool agg_arg_is_text(ray_t* a) {
 /* `any_agg`: every aggregate whose arguments hold none is a hidden slot,
  * whatever route it takes alone (a keyless select's split, #2005); else
  * only those the grouping DAG serves. */
+static bool expr_helper_is_sym_concat_pair(ray_t* e, ray_t* tbl);
+static bool helper_call_is_sym_concat_pair(ray_t* e, ray_t** el, int64_t n, ray_t* tbl);
 static ray_t* agg_arith_rewrite(ray_t* expr, ray_t* tbl,
                                 ray_t** hexprs, int64_t* hnames,
                                 int* n_hidden, int cap, int* ok, bool any_agg) {
@@ -5826,6 +5879,13 @@ static ray_t* agg_arith_rewrite(ray_t* expr, ray_t* tbl,
         !query_head_col_hides(tbl, el[0]->i64) && !ray_query_rowwise_builtin(el[0]->i64)) {
         ray_t* hf = ray_env_get_head(el[0]->i64);
         if (hf && hf->type >= RAY_UNARY && hf->type <= RAY_VARY && !(hf->attrs & RAY_FN_ATOMIC))
+            { *ok = 0; return NULL; }
+        /* a helper whose body is a concat with a symbol operand answers as
+         * that concat written in its place (#2051): not over the groups'
+         * result.  A lambda written in place never gets here: its (fn ..)
+         * head is refused above when the walk enters it, as a keyless
+         * split (any_agg) refuses a helper. */
+        if (hf && hf->type == RAY_LAMBDA && helper_call_is_sym_concat_pair(NULL, el, n, tbl))
             { *ok = 0; return NULL; }
     }
     ray_t* out = ray_list_new(0);
@@ -6006,6 +6066,140 @@ static int head_is_builtin_unary(ray_t* fn, ray_unary_fn native) {
  * must be the native and never missing. */
 static int head_is_builtin_binary(ray_t* fn, ray_binary_fn native) {
     return fn && fn->type == RAY_BINARY && (ray_binary_fn)(uintptr_t)fn->i64 == native;
+}
+
+/* The calls the walk for a query's `if` enters (rw_call_kind). */
+enum { RW_CALL_NONE, RW_CALL_BUILTIN, RW_CALL_LOGIC, RW_CALL_DO, RW_CALL_TRY, RW_CALL_LET };
+static int rw_call_kind(ray_t* e, ray_t* tbl);
+
+/* Does the operand `e` give symbols?  A `do` gives its last value and a
+ * `let` the value it binds, so those are judged by that value; anything
+ * else as the planner reads it (concat_operand_sym). */
+static bool concat_text_operand_sym(ray_graph_t* g, ray_t* e, ray_t* tbl, int depth) {
+    if (depth < 16) {
+        int kind = rw_call_kind(e, tbl);
+        ray_t** es = kind ? (ray_t**)ray_data(e) : NULL;
+        if (kind == RW_CALL_DO) return concat_text_operand_sym(g, es[e->len - 1], tbl, depth + 1);
+        if (kind == RW_CALL_LET) return concat_text_operand_sym(g, es[2], tbl, depth + 1);
+    }
+    ray_op_t* op = compile_expr_dag(g, e);
+    if (op) return concat_operand_sym(g, op->id, 0);
+    /* no node: a cast gives what it names, (as 'SYM c) symbols, the cast
+     * builtin by its object */
+    if (e && e->type == RAY_LIST && !(e->attrs & ATTR_QUOTED) && e->len == 3) {
+        ray_t** es = (ray_t**)ray_data(e);
+        ray_t* h = es[0];
+        if (h && h->type == -RAY_SYM && !(h->attrs & ATTR_QUOTED) && !tbl_has_col(tbl, h->i64) &&
+            !ray_env_has_lexical_local(h->i64) &&
+            head_is_builtin_binary(ray_env_get(h->i64), (ray_binary_fn)ray_cast_fn)) {
+            int64_t ts = es[1]->type == -RAY_SYM ? es[1]->i64 : quote_call_sym(es[1]);
+            return ts >= 0 && ts == ray_sym_intern("SYM", 3);
+        }
+    }
+    return false;
+}
+
+/* Is `e` a concat of two operands, the builtin by its object, one of them
+ * giving symbols (concat_operand_sym, as the planner reads it): the call
+ * the planner leaves to the whole-column route, where it answers as the
+ * direct call on the same values, per group under by: (#2051).  Its
+ * operands are judged by the value they give, whatever their spelling: a
+ * column, a cell reduced per group, a branch giving the column. */
+static bool expr_is_sym_concat_pair(ray_t* e, ray_t* tbl) {
+    if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len != 3 || !tbl) return false;
+    ray_t** es = (ray_t**)ray_data(e);
+    ray_t* h = es[0];
+    if (!h || h->type != -RAY_SYM || (h->attrs & ATTR_QUOTED) || tbl_has_col(tbl, h->i64) ||
+        ray_env_has_lexical_local(h->i64)) return false;
+    if (!head_is_builtin_binary(ray_env_get(h->i64), (ray_binary_fn)ray_concat_fn)) return false;
+    ray_graph_t* g = ray_graph_new(tbl);
+    if (!g) return false;
+    bool sym = false;
+    for (int64_t i = 1; i < 3 && !sym; i++) sym = concat_text_operand_sym(g, es[i], tbl, 0);
+    ray_graph_free(g);
+    return sym;
+}
+
+/* Is the call el[0..n-1], `e` when the caller holds it, the call of a
+ * helper, or of a lambda written in place, whose body written in its place
+ * is such a concat (expr_is_sym_concat_pair)?  It answers as that concat:
+ * per group under by: (#2051).  Without `e` the call is rebuilt from its
+ * elements, and only once the body can be such a concat. */
+static __attribute__((noinline)) bool helper_call_is_sym_concat_pair(ray_t* e, ray_t** el, int64_t n, ray_t* tbl) {
+    if (n < 2 || !tbl) return false;
+    ray_t* h = el[0];
+    if (!h || (h->attrs & ATTR_QUOTED)) return false;
+    ray_t* params = NULL, *body = NULL;
+    if (h->type == -RAY_SYM) {
+        if (tbl_has_col(tbl, h->i64) || ray_env_has_lexical_local(h->i64)) return false;
+        ray_t* fn = ray_env_get(h->i64);
+        if (!fn || fn->type != RAY_LAMBDA || LAMBDA_CLOSURE(fn)) return false;
+        ray_t* bodies = LAMBDA_BODY(fn);
+        if (!bodies || bodies->type != RAY_LIST || bodies->len != 1) return false;
+        params = LAMBDA_PARAMS(fn); body = ((ray_t**)ray_data(bodies))[0];
+    } else if (h->type == RAY_LIST && h->len == 3) {
+        /* a lambda written in place, (fn params body): its head is
+         * checked below, where the walk does not */
+        ray_t** hs = (ray_t**)ray_data(h);
+        if (hs[0]->type != -RAY_SYM || hs[1]->type != RAY_SYM) return false;
+        params = hs[1]; body = hs[2];
+    } else return false;
+    /* only a body that is a call of the concat builtin, or of another
+     * helper, can be such a concat written in place */
+    if (!body || body->type != RAY_LIST || (body->attrs & ATTR_QUOTED) || body->len < 2) return false;
+    ray_t* bh = ((ray_t**)ray_data(body))[0];
+    if (!bh || (bh->attrs & ATTR_QUOTED)) return false;
+    ray_t* bf = bh->type == -RAY_SYM ? ray_env_get(bh->i64) : NULL;
+    bool body_concat = body->len == 3 && head_is_builtin_binary(bf, (ray_binary_fn)ray_concat_fn);
+    if (!body_concat && bh->type != RAY_LIST && !(bf && bf->type == RAY_LAMBDA)) return false;
+    ray_t* call = e;
+    if (!call) {
+        call = ray_list_new(n);
+        for (int64_t i = 0; i < n && call && !RAY_IS_ERR(call); i++) {
+            ray_t* nx = ray_list_append(call, el[i]);
+            if (!nx || RAY_IS_ERR(nx)) { ray_release(call); call = nx; break; }
+            call = nx;
+        }
+        if (!call || RAY_IS_ERR(call)) { if (call) ray_error_free(call); return false; }
+    }
+    ray_t* x = query_inline_helpers(call, tbl);
+    if (call != e) ray_release(call);
+    if (!x || RAY_IS_ERR(x)) { if (x) ray_error_free(x); return false; }
+    bool kept = query_expr_has_helper(x);
+    bool w = !kept && expr_is_sym_concat_pair(x, tbl);
+    ray_release(x);
+    if (!kept) return w;
+    /* Not inlined (an argument with an effect or a binding): a body that
+     * is that concat of two of its parameters is judged with the
+     * arguments in their place, for this test only. */
+    if (!body_concat || !params || params->type != RAY_SYM || params->len != n - 1) return false;
+    if (h->type == RAY_LIST && ((ray_t**)ray_data(h))[0]->i64 != ray_sym_intern("fn", 2)) return false;
+    ray_t** bs = (ray_t**)ray_data(body);
+    ray_t* args[2];
+    for (int k = 0; k < 2; k++) {
+        ray_t* b = bs[k + 1];
+        args[k] = NULL;
+        if (b->type != -RAY_SYM || (b->attrs & ATTR_QUOTED)) return false;
+        for (int64_t i = 0; i < params->len; i++)
+            if (sym_cell_runtime_id(params, i) == b->i64) args[k] = el[i + 1];
+        if (!args[k]) return false;
+    }
+    ray_t* pair = ray_list_new(3);
+    if (!pair || RAY_IS_ERR(pair)) { if (pair) ray_error_free(pair); return false; }
+    ray_t* items[3] = { bs[0], args[0], args[1] };
+    for (int k = 0; k < 3 && pair && !RAY_IS_ERR(pair); k++) {
+        ray_t* nx = ray_list_append(pair, items[k]);
+        if (!nx || RAY_IS_ERR(nx)) { ray_release(pair); if (nx) ray_error_free(nx); return false; }
+        pair = nx;
+    }
+    w = expr_is_sym_concat_pair(pair, tbl);
+    ray_release(pair);
+    return w;
+}
+
+static bool expr_helper_is_sym_concat_pair(ray_t* e, ray_t* tbl) {
+    if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len < 2 || !tbl) return false;
+    return helper_call_is_sym_concat_pair(e, (ray_t**)ray_data(e), e->len, tbl);
 }
 
 /* A JSON read's argument that is the same for every row: a dict, a string
@@ -6559,8 +6753,12 @@ static int is_whole_column_projection(ray_t* expr, ray_t* tbl) {
         if (wv_head_is_form(hq[0], NULL, (const void*)ray_quote_fn) && qs && qs->type == -RAY_SYM)
             head_sym = qs->i64;
     }
+    ray_t* fn = head_sym >= 0 ? ray_env_get_head(head_sym) : NULL;
+    /* a helper or a lambda written in place whose body, written in its
+     * place, is a concat with a symbol operand: as that concat (#2051) */
+    if (((head->type == RAY_LIST && head_sym < 0) || (fn && fn->type == RAY_LAMBDA)) &&
+        expr_helper_is_sym_concat_pair(expr, tbl)) return 1;
     if (head_sym < 0) return 0;
-    ray_t* fn = ray_env_get_head(head_sym);
     if (fn && fn->type == RAY_LAMBDA) {
         ray_graph_t* g = ray_graph_new(tbl);
         if (!g) return 0;
@@ -15701,9 +15899,6 @@ static ray_t* nonagg_eval_per_group_impl(ray_t* expr, ray_t* tbl,
 static ray_t* query_eval_rowwise_if(ray_t* e, ray_t* tbl);
 static void rw_swallow(ray_t* err);
 static bool rw_has_if(ray_t* e, ray_t* tbl, int depth);
-/* The calls the walk for a query's `if` enters (rw_call_kind). */
-enum { RW_CALL_NONE, RW_CALL_BUILTIN, RW_CALL_LOGIC, RW_CALL_DO, RW_CALL_TRY, RW_CALL_LET };
-static int rw_call_kind(ray_t* e, ray_t* tbl);
 static bool query_code_needs_group(ray_t* e, ray_t* tbl, bool head, int depth, int* budget, bool verbs);
 
 /* Does `e` read only its own row: no aggregate and no whole-column verb
@@ -41184,6 +41379,10 @@ by_dict_done:
                      * body written there would (#1772) */
                     if (!refs_column && !full_is_row_aligned)
                         refs_column = expr_helper_arg_reads_column(nonagg_exprs[ni], tbl, 0);
+                    /* a lambda whose body is a concat with a symbol
+                     * operand: per group, as that concat (#2051) */
+                    if (!refs_column && !full_is_row_aligned)
+                        refs_column = expr_helper_is_sym_concat_pair(nonagg_exprs[ni], tbl);
                     /* a value as long as the table that is no column of the
                      * rows: per group (#1832) */
                     if (full_is_row_aligned && expr_may_read_rows_whole(nonagg_exprs[ni], tbl) && expr_reads_rows_whole(nonagg_exprs[ni], tbl, true, false, 0)) {
@@ -42165,6 +42364,10 @@ static ray_t* update_eval_on_impl(ray_t* sub, ray_t* expr, bool expand, bool* da
          * aggregates need the whole column; only `if` is not — it tests one
          * truth value — so an `if` over a column goes per row. */
         int per_row = expr_contains_call_named(expr, "if", 2) && expr_refs_row_column(expr, sub);
+        /* a concat with a symbol operand is the direct call on the whole
+         * column, however the operand is written, as in a select (#2051) */
+        if (per_row && (expr_is_sym_concat_pair(expr, sub) || expr_helper_is_sym_concat_pair(expr, sub)))
+            per_row = 0;
         if (per_row && expr_contains_agg_over_column(expr, sub)) {
             /* Per row, an aggregate over a column sees one cell:
              * `(if (> i (avg i)) ..)` would compare each row with itself.
