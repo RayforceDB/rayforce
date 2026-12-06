@@ -7474,6 +7474,14 @@ static bool ts_avgs_rescue(ts_run_ctx_t* c) {
     return !pool_cancelled(c->pool);
 }
 
+/* A running op's result over `x`, from the buffer it computed: the
+ * running mean of durations is computed in F64 and answered as durations.
+ * Every return of running_vec_eager goes through it, the empty input's
+ * too, so the type never depends on the length (#2067). */
+static inline ray_t* running_result(ray_t* out, uint16_t opcode, ray_t* x) {
+    return ts_mean_as_timespan(opcode, x->type) ? ray_timespan_of_f64_vec(out) : out;
+}
+
 ray_t* running_vec_eager(ray_t* x, uint16_t opcode) {
     if (!x || RAY_IS_ERR(x)) return x;
     if (!ray_is_vec(x)) return ray_error("type", "%s expects a vector input", ts_running_name(opcode));
@@ -7492,7 +7500,7 @@ ray_t* running_vec_eager(ray_t* x, uint16_t opcode) {
     ray_t* out = ray_vec_new(out_type, n);
     if (!out || RAY_IS_ERR(out)) return out ? out : ray_error("oom", NULL);
     out->len = n;
-    if (n == 0) return out;
+    if (n == 0) return running_result(out, opcode, x);
 
     int64_t nblocks = (n + RAY_MORSEL_ELEMS - 1) / RAY_MORSEL_ELEMS;
     ray_t* summary_hdr = NULL;
@@ -7557,9 +7565,7 @@ ray_t* running_vec_eager(ray_t* x, uint16_t opcode) {
     }
     scratch_free(summary_hdr);
     scratch_free(carry_hdr);
-    /* the running mean of durations is a duration */
-    if (ts_mean_as_timespan(opcode, x->type)) return ray_timespan_of_f64_vec(out);
-    return out;
+    return running_result(out, opcode, x);
 }
 
 static bool ts_cell_equal(ray_t* x, int64_t a, int64_t b) {
@@ -8622,11 +8628,12 @@ ray_t* moving_vec_eager(ray_t* x, uint16_t opcode, int64_t window) {
     return out;
 }
 
-/* The step a call starts over a non-empty vector records the vector's
- * type, negated (OP_RUN_TYPE), from which a step appended to it works out
- * the step's own type (#2064).  An empty vector records nothing: #2067. */
+/* The step a call starts over a vector records the vector's type, negated
+ * (OP_RUN_TYPE), from which a step appended to it works out the step's
+ * own type (#2064).  An empty vector too: no run's type depends on the
+ * length (#2067). */
 static inline __attribute__((always_inline)) void ts_note_start(ray_op_t* op, ray_t* x) {
-    if (op && x->len > 0) ray_op_note_run_type(op, (int8_t)-x->type);
+    if (op) ray_op_note_run_type(op, (int8_t)-x->type);
 }
 
 static inline __attribute__((always_inline)) ray_t* ts_lazy_unary_build(ray_t* x, ray_op_t* (*ctor)(ray_graph_t*, ray_op_t*)) {
