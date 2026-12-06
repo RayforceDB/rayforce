@@ -77,10 +77,25 @@ source columns and globals ([Names in queries](#names-in-queries)):
 ```
 
 A symbol written or computed in call position, such as `('f 1)`,
-`((quote f) 1)` or `((as 'sym "f") 1)`, and a dotted name whose path holds a
-symbol still call the function that symbol names at the top level and in a
-query; inside a function such a head raises `type` (`head is not callable,
-got sym`). An argument list of an IPC request, live or replayed from the
+`((quote f) 1)`, `((first ['f]) 1)` or `((as 'sym "f") 1)`, and a dotted name
+whose path holds a symbol call the function that symbol names, at the top
+level, in a query and inside a function alike. The symbol is resolved as
+`resolve` resolves it there, so inside a function it can name a parameter, a
+`let` or a capture. The head is evaluated first and once; the call then takes
+its arguments as the named function does, so a special form named this way
+gets them as written, and a restricted request (`-U`) is refused a restricted
+function named this way as it is the function written by name. A symbol that
+names a name holding another symbol is not looked up again (`head is not
+callable, got sym`):
+
+```lisp
+(set inc (fn [v] (+ v 1)))
+((fn [] ((first ['inc]) 1)))       ; 2
+((fn [inc] ('inc 5)) (fn [v] 0))   ; 0: the parameter
+((fn [] ('if false (count) 2)))    ; 2
+```
+
+An argument list of an IPC request, live or replayed from the
 journal, keeps the request rule: a name there holding a symbol calls what
 the symbol names, and the list stays data when the symbol names nothing.
 

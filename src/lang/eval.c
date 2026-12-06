@@ -1074,6 +1074,63 @@ static ray_t* symbol_head_fn(ray_t* obj, ray_t* sym, ray_t** ret) {
     return fn;   /* env_resolve hands back an owned ref; no extra retain. */
 }
 
+/* OP_SYMHEAD's call: the AST of a compiled call whose head gave the symbol
+ * sym, with sym as its literal head, so the tree walker calls what the
+ * symbol names (symbol_head_fn) with the arguments as written (#2026).
+ * Owned. */
+static __attribute__((noinline, cold)) ray_t* vm_symbol_call(ray_t* sym, ray_t* ast) {
+    ray_t* q = ray_sym(sym->i64);
+    if (!q || RAY_IS_ERR(q)) return q;
+    q->attrs |= ATTR_QUOTED;
+    ray_t** es = (ray_t**)ray_data(ast);
+    ray_t* call = ray_list_new(ast->len);
+    if (call && !RAY_IS_ERR(call)) call = ray_list_append(call, q);
+    for (int64_t i = 1; i < ast->len && call && !RAY_IS_ERR(call); i++)
+        call = ray_list_append(call, es[i]);
+    ray_release(q);
+    return call;
+}
+
+static ray_t* vm_prof_eval(ray_t* ast, ray_t* self, int32_t ip);
+
+/* OP_SYMHEAD once the head, *top on the stack, gave a symbol (#2026): ops
+ * are its operands, slots and rows the frame's locals, at the opcode's
+ * offset.  The call runs on the tree walker in a window binding the locals,
+ * as an OP_SCOPE_EVAL window does, and the locals take back what it left in
+ * them.  The result replaces the head in *top, its row flag in *top_rows,
+ * and NULL is returned; or the error, owned, with *top cleared. */
+static __attribute__((noinline, cold)) ray_t* vm_symhead_call(const uint8_t* ops, ray_t** cpool,
+                                                              ray_t** slots, uint8_t* rows, ray_t* self,
+                                                              int32_t at, ray_t** top, uint8_t* top_rows) {
+    ray_t* ast = cpool[(ops[0] << 8) | ops[1]];
+    ray_t* syms = cpool[(ops[2] << 8) | ops[3]];
+    ray_t* h = *top;
+    ray_t* call = vm_symbol_call(h, ast);   /* the literal head and the arguments */
+    *top = NULL;
+    ray_release(h);
+    if (!call || RAY_IS_ERR(call)) return call ? call : ray_error("oom", NULL);
+    const int64_t* ids = (const int64_t*)ray_data(syms);
+    int32_t n = (int32_t)syms->len;
+    if (ray_env_scope_bind(ids, n, slots, rows, self) != RAY_OK) {
+        ray_release(call);
+        return ray_error("limit", "stack overflow");
+    }
+    ray_env_mark_eval_window();
+    ray_t* res = RAY_UNLIKELY(ray_callprof_on()) ? vm_prof_eval(call, self, at) : ray_eval(call);
+    uint8_t res_rows = vrows_from(g_eval_rows);
+    ray_release(call);
+    ray_t* before[256];
+    int32_t nsync = n < 256 ? n : 256;
+    for (int32_t i = 0; i < nsync; i++) before[i] = slots[i];
+    ray_env_scope_sync(ids, n, slots);
+    /* a local rebound in the window has unknown provenance */
+    for (int32_t i = 0; i < nsync; i++) if (slots[i] != before[i]) rows[i] = 2;
+    if (!res || RAY_IS_ERR(res)) return res ? res : ray_error("oom", NULL);
+    *top = res;
+    *top_rows = res_rows;
+    return NULL;
+}
+
 /* OP_LOADB's check once g_builtin_epoch has moved past the site's stamp:
  * site is {stamp, builtin, name}.  While the name's global still holds the
  * builtin, and no `let` in a frame still on a stack binds the name, the
@@ -6193,6 +6250,7 @@ static ray_t* vm_exec_rows(ray_t* lambda, ray_t** call_args, int64_t argc,
         [OP_RESOLVEH]      = &&op_resolveh,
         [OP_LOADB]         = &&op_loadb,
         [OP_LOADB_W]       = &&op_loadb_w,
+        [OP_SYMHEAD]       = &&op_symhead,
     };
 
     /* Arity check before allocating VM state */
@@ -6535,6 +6593,16 @@ op_iftree: {
     for (int64_t i = 0; i < nsync; i++) if (LOCAL(i) != before[i]) LROWS(i) = 2;
     PUSHR(res, 0);
     ip += offset;
+    DISPATCH();
+}
+
+op_symhead: {
+    if (RAY_LIKELY(!PEEK() || PEEK()->type != -RAY_SYM)) { ip += 6; DISPATCH(); }
+    /* out of line: the call replaces the head on the stack */
+    ray_t *err = vm_symhead_call(code + ip, cpool, &vm.ps[vm.fp], &vm.rows[vm.fp], vm.fn,
+                                 ip - 1, &vm.ps[vm.sp - 1], &vm.rows[vm.sp - 1]);
+    if (RAY_UNLIKELY(err != NULL)) { vm.sp--; vm_err_obj = err; goto vm_error; }
+    ip += 6 + (int16_t)((code[ip + 4] << 8) | code[ip + 5]);
     DISPATCH();
 }
 

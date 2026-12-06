@@ -54,9 +54,8 @@
 (at (select {r: (cnt a) from: t}) 'r) -- [3]
 (at (select {r: ('inc a) from: t}) 'r) -- [2 3 4]
 (at (select {r: ((quote as) 'F64 a) from: t}) 'r) -- [1.0 2.0 3.0]
-;; a computed symbol head inside a function keeps its plain error
-((fn [] ('inc 1))) !- type
-(try ((fn [] ('inc 1))) msg) -- "head is not callable, got sym"
+;; a computed symbol head inside a function calls it too (#2026)
+((fn [] ('inc 1))) -- 2
 ;; heads that are not callable keep theirs
 (set n 5)
 (try (n 1) msg) -- "head is not callable, got i64"

@@ -1433,6 +1433,57 @@ static test_result_t test_compile_let_shadow_parallel_pmap(void) {
 }
 
 /* ════════════════════════════════════════════════════════════════════
+ * 34. A head that gives a symbol under -U (#2026)
+ *     The symbol names a function, which takes the restriction as the same
+ *     call at the top level does: a restricted builtin, unary or variadic,
+ *     is refused with access in a compiled function as on the tree walker,
+ *     an unrestricted one runs, and a trusted lambda runs lifted.
+ * ════════════════════════════════════════════════════════════════════ */
+static const char* u26_code(ray_t* r, char* buf, size_t n) {
+    if (!r) snprintf(buf, n, "null");
+    else if (RAY_IS_ERR(r)) snprintf(buf, n, "err:%s", ray_err_code(r));
+    else {
+        ray_t* f = ray_fmt(r, 0);
+        if (f && !RAY_IS_ERR(f)) snprintf(buf, n, "%.*s", (int)ray_str_len(f), ray_str_ptr(f));
+        else snprintf(buf, n, "fmt?");
+        if (f) { if (RAY_IS_ERR(f)) ray_error_free(f); else ray_release(f); }
+    }
+    if (r) { if (RAY_IS_ERR(r)) ray_error_free(r); else ray_release(r); }
+    return buf;
+}
+
+static test_result_t test_compile_symbol_head_restricted(void) {
+    EVAL_OK("(set u26rd (fn [] ('read \"/nonexistent-2026\")))");
+    EVAL_OK("(set u26cv (fn [] ((first ['.csv.read]) \"/nonexistent-2026.csv\")))");
+    EVAL_OK("(set u26ct (fn [] ((first ['count]) [1 2 3])))");
+    EVAL_OK("(set u26tr (fn [p] (read p)))");
+    EVAL_OK("(.sys.trust 'u26tr)");
+    EVAL_OK("(set u26tc (fn [] ('u26tr \"/nonexistent-2026\")))");
+    static const char* pairs[][2] = {
+        { "('read \"/nonexistent-2026\")",                       "(u26rd)" },
+        { "((first ['.csv.read]) \"/nonexistent-2026.csv\")",   "(u26cv)" },
+        { "((first ['count]) [1 2 3])",                          "(u26ct)" },
+        { "('u26tr \"/nonexistent-2026\")",                     "(u26tc)" },
+    };
+    static const char* want[] = { "err:access", "err:access", "3", NULL };
+    char top[4][64], fun[4][64];
+    ray_restrict_save_t saved;
+    ray_eval_restrict_enter(true, &saved);
+    for (int i = 0; i < 4; i++) {
+        u26_code(ray_eval_str(pairs[i][0]), top[i], sizeof top[i]);
+        u26_code(ray_eval_str(pairs[i][1]), fun[i], sizeof fun[i]);
+    }
+    ray_eval_restrict_leave(&saved);
+    for (int i = 0; i < 4; i++) {
+        TEST_ASSERT_STR_EQ(fun[i], top[i]);
+        if (want[i]) TEST_ASSERT_STR_EQ(fun[i], want[i]);
+    }
+    /* the trusted lambda ran lifted: its read failed, not the restriction */
+    TEST_ASSERT_TRUE(strncmp(fun[3], "err:", 4) == 0 && strcmp(fun[3], "err:access") != 0);
+    PASS();
+}
+
+/* ════════════════════════════════════════════════════════════════════
  * Entry table
  * ════════════════════════════════════════════════════════════════════ */
 /* One lazy handle shared by many owners on many workers (#1860), with 2 and
@@ -1647,6 +1698,7 @@ const test_entry_t compile_entries[] = {
     { "compile/let_shadow_other_thread", test_compile_let_shadow_other_thread, compile_setup, compile_teardown },
     { "compile/let_shadow_restricted",   test_compile_let_shadow_restricted,   compile_setup, compile_teardown },
     { "compile/let_shadow_parallel_pmap", test_compile_let_shadow_parallel_pmap, compile_setup, compile_teardown },
+    { "compile/symbol_head_restricted", test_compile_symbol_head_restricted, compile_setup, compile_teardown },
     { "compile/default_switch_case", test_compile_default_switch_case, compile_setup, compile_teardown },
     { "compile/depth_guard_small_stack", test_compile_depth_guard_small_stack, compile_setup, compile_teardown },
     { "compile/rebind_other_thread", test_compile_rebind_other_thread, compile_setup, compile_teardown },

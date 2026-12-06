@@ -847,6 +847,17 @@ static ray_t *call_head_fn(compiler_t *c, ray_t *head) {
     return fn;
 }
 
+/* Whether a call head may give a symbol when it runs: a quoted symbol, a
+ * dotted path or an expression other than a lambda literal.  A plain name
+ * may hold one, which the call refuses (#2012). */
+static bool symbol_head_possible(ray_t *head) {
+    if (head->type == -RAY_SYM)
+        return (head->attrs & ATTR_QUOTED) || ray_sym_is_dotted(head->i64);
+    if (head->type != RAY_LIST || head->len == 0) return false;
+    ray_t *h0 = ((ray_t **)ray_data(head))[0];
+    return !(h0 && h0->type == -RAY_SYM && !(h0->attrs & ATTR_QUOTED) && h0->i64 == sf_fn);
+}
+
 /* The window an `eval` or `resolve` call runs in: every local of this
  * frame.  -1 with c->error set when it cannot be built. */
 static int32_t eval_window_syms(compiler_t *c) {
@@ -1029,10 +1040,37 @@ static void compile_call(compiler_t *c, ray_t *ast, ray_t **elems, int64_t n,
     } else {
         compile_expr(c, head);
     }
+    /* A head that is not a plain name (a quoted symbol, a dotted path, a
+     * computed expression) may give a symbol, which names the function
+     * the call makes, as on the tree walker (#2026).  OP_SYMHEAD checks
+     * the head before any argument runs, since a symbol may name a special
+     * form, which takes its arguments as written.  A name holding a symbol
+     * is refused instead (#2012), and a name or a lambda literal head pays
+     * nothing. */
+    int32_t sh_pos = -1, sh_win = -1;
+    if (symbol_head_possible(head)) {
+        int32_t ast_idx = add_constant(c, ast);
+        if (c->error) return;
+        emit(c, OP_SYMHEAD);
+        emit(c, (uint8_t)(ast_idx >> 8));
+        emit(c, (uint8_t)(ast_idx & 0xFF));
+        sh_win = c->code_len;   /* the window: every local the arguments leave */
+        emit(c, 0);
+        emit(c, 0);
+        sh_pos = c->code_len;
+        emit(c, 0);
+        emit(c, 0);
+    }
     int64_t argc = n - 1;
     if (argc > 64) { c->error = true; return; }
     for (int64_t i = 1; i < n; i++)
         compile_expr(c, elems[i]);
+    if (sh_win >= 0) {
+        int32_t win = eval_window_syms(c);
+        if (c->error) return;
+        c->code[sh_win] = (uint8_t)(win >> 8);
+        c->code[sh_win + 1] = (uint8_t)(win & 0xFF);
+    }
 
     /* Record call-site span so errors point to the call expression, not the last arg */
     EMIT_DBG(c, ast);
@@ -1056,6 +1094,7 @@ static void compile_call(compiler_t *c, ray_t *ast, ray_t **elems, int64_t n,
         emit_const(c, dyn_syms_idx);
         emit(c, OP_SCOPE_END);
     }
+    if (sh_pos >= 0) patch_jump(c, sh_pos);
 }
 
 /* A dotted name whose head is a local: load the head as the name alone
