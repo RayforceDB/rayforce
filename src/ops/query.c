@@ -5411,7 +5411,35 @@ static int expr_helper_arg_reads_column(ray_t* expr, ray_t* tbl, int depth) {
     ray_t** elems = (ray_t**)ray_data(expr);
     int64_t n = ray_len(expr);
     if (n == 0) return 0;
-    if (elems[0] && elems[0]->type == RAY_LIST) return 0;
+    if (elems[0] && elems[0]->type == RAY_LIST) {
+        /* a lambda written in place reads what a helper bound to a name
+         * and called the same way reads: its arguments, as
+         * expr_refs_row_column reads a call's, and its body (#2078).  An
+         * argument with an effect, which the helper's call runs as often
+         * as its route does, and any other computed head: as before. */
+        ray_t* h = elems[0];
+        if ((h->attrs & ATTR_QUOTED) || h->len < 3) return 0;
+        /* only a name or a call can read a column: both walks answer 0
+         * for any other element, so a literal is not walked */
+        bool reads = false;
+        for (int64_t i = 1; i < n && !reads; i++) {
+            ray_t* a = elems[i];
+            reads = a && (a->type == -RAY_SYM || a->type == RAY_LIST) &&
+                    (expr_refs_row_column(a, tbl) || expr_helper_arg_reads_column(a, tbl, depth + 1));
+        }
+        for (int64_t i = 2; i < h->len && !reads; i++) {
+            ray_t* st = ((ray_t**)ray_data(h))[i];
+            reads = st && (st->type == -RAY_SYM || st->type == RAY_LIST) &&
+                    (expr_refs_row_column(st, tbl) || expr_helper_arg_reads_column(st, tbl, depth + 1));
+        }
+        if (!reads) return 0;
+        ray_t* h0 = ((ray_t**)ray_data(h))[0];
+        ray_t* f0 = h0 && h0->type == -RAY_SYM && !(h0->attrs & ATTR_QUOTED) ? ray_env_get(h0->i64) : NULL;
+        if (!(f0 && f0->type == RAY_VARY && (const void*)(uintptr_t)f0->i64 == (const void*)ray_fn)) return 0;
+        for (int64_t i = 1; i < n; i++)
+            if (!query_expr_effect_free(elems[i])) return 0;
+        return 1;
+    }
     if (elems[0] && elems[0]->type == -RAY_SYM && !(elems[0]->attrs & ATTR_QUOTED)) {
         ray_t* h = ray_env_get_head(elems[0]->i64);   /* (quote x) is data */
         if (h && h->type == RAY_VARY && (const void*)(uintptr_t)h->i64 == (const void*)ray_quote_fn) return 0;
