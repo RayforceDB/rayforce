@@ -15830,7 +15830,8 @@ static test_result_t test_env_scope_private_slots(void) {
         private_hidden = ray_env_get_local(-1) == NULL;
         named_mapped = ray_env_get_local(named) == slots[1];
         changed = ray_env_set_local(named, update);
-        ray_env_scope_sync(syms, 3, slots);
+        ray_t* serr = ray_env_scope_sync(syms, 3, slots);
+        if (serr) ray_error_free(serr);
     }
     bool private_unchanged = slots[0] == first && slots[2] == last;
     bool named_updated = slots[1] == update;

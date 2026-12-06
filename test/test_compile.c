@@ -39,6 +39,7 @@
 #include "core/pool.h"      /* ray_pool_init / ray_pool_destroy: the worker count */
 #include "core/platform.h"  /* ray_sleep_ms, ray_parallel_flag */
 #include "mem/cow.h"         /* ray_rc_sync: the two-thread rebind test */
+#include "mem/heap.h"        /* the allocation test seam: the spill record test */
 #include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1199,6 +1200,95 @@ static test_result_t test_compile_depth_guard_small_stack(void) {
 }
 
 /* ════════════════════════════════════════════════════════════════════
+ * 29b. the scan for a window that may bind a name (#2081) holds the guard
+ *     too: it walks the body before any of it compiles, through the forms
+ *     in tail position and then into each, so on a 128 KB thread the
+ *     2000-level body of 29 overflowed it in a sanitizer build.  It gives
+ *     the body up to the tree walker as the compile does.
+ * ════════════════════════════════════════════════════════════════════ */
+#if !defined(RAY_OS_WINDOWS) && !defined(RAY_OS_WASM)
+static void* scan_small_stack_worker(void* out) {
+    ray_vm_t* vm = malloc(sizeof *vm);   /* too large for this stack */
+    if (!vm) return NULL;
+    ray_vm_init(vm, -1);
+    __VM = vm;
+    ray_t *r = ray_eval_str("(deeps 7)");
+    *(int64_t*)out = (r && !RAY_IS_ERR(r) && r->type == -RAY_I64) ? r->i64 : -1;
+    if (r) { if (RAY_IS_ERR(r)) ray_error_free(r); else ray_release(r); }
+    if (vm->raise_val) ray_release(vm->raise_val);
+    if (vm->return_val) ray_release(vm->return_val);
+    if (vm->trace) ray_release(vm->trace);
+    __VM = NULL;
+    free(vm);
+    return NULL;
+}
+#endif
+
+static test_result_t test_compile_window_scan_small_stack(void) {
+#if !defined(RAY_OS_WINDOWS) && !defined(RAY_OS_WASM)
+    EVAL_OK("(set wrapS (fn [inner] (concat (take (parse \"(if true 0)\") 2) (enlist inner))))");
+    EVAL_OK("(set buildS (fn [n] (let a (parse \"x\")) (times n (let a (wrapS a))) a))");
+    EVAL_OK("(set deepS (buildS 2000))");
+    /* (fn [x] (if false deepS x)): the `if`'s results are in tail position */
+    EVAL_OK("(set deeps (eval (concat (take (parse \"(fn [x] 0)\") 2) "
+              "(enlist (concat (take (parse \"(if false 0)\") 2) (list deepS (parse \"x\")))))))");
+    pthread_attr_t attr; pthread_t worker; int64_t got = -2;
+    TEST_ASSERT_EQ_I(pthread_attr_init(&attr), 0);
+    int rc = pthread_attr_setstacksize(&attr, 128 * 1024);
+    if (!rc) rc = pthread_create(&worker, &attr, scan_small_stack_worker, &got);
+    pthread_attr_destroy(&attr);
+    TEST_ASSERT_EQ_I(rc, 0);
+    TEST_ASSERT_EQ_I(pthread_join(worker, NULL), 0);
+    TEST_ASSERT_EQ_I(got, 7);
+    EVAL_I64("(deeps 9)", 9);
+    PASS();
+#else
+    SKIP("requires POSIX thread stack attributes");
+#endif
+}
+
+/* ════════════════════════════════════════════════════════════════════
+ * 29c. a window's names kept past it (#2081) need the spill frame's
+ *     record: each allocation of the call failed in turn, the call
+ *     answers the name's value or raises, never reading the name as
+ *     unbound, which it did when the failed record dropped the name.
+ * ════════════════════════════════════════════════════════════════════ */
+static test_result_t test_compile_window_spill_alloc_fail(void) {
+#ifdef DEBUG
+    const char* src = "((fn [] (eval (parse \"(let w 3)\")) w))";
+    ray_mem_trace_t tr;
+    TEST_ASSERT_TRUE(ray_mem_trace_begin());
+    ray_t* r = ray_eval_str(src);
+    ray_mem_trace_end(&tr);
+    TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r) && r->type == -RAY_I64 && r->i64 == 3);
+    ray_release(r);
+    int64_t failed = 0;
+    for (int64_t nth = 1; nth <= (int64_t)tr.alloc_count + 4; nth++) {
+        ray_alloc_fail_set_for_test(nth, 1);
+        r = ray_eval_str(src);
+        ray_alloc_fail_set_for_test(0, 0);
+        if (r && RAY_IS_ERR(r)) {
+            const char* code = ray_err_code(r);
+            TEST_ASSERT_FMT(strcmp(code, "name") != 0,
+                            "allocation %lld: the name read as unbound", (long long)nth);
+            failed++;
+            ray_error_free(r);
+        } else {
+            TEST_ASSERT_FMT(r && r->type == -RAY_I64 && r->i64 == 3,
+                            "allocation %lld: a wrong value", (long long)nth);
+            ray_release(r);
+        }
+        ray_error_clear();
+    }
+    TEST_ASSERT_TRUE(failed > 0);
+    EVAL_I64("((fn [] (eval (parse \"(let w 3)\")) w))", 3);
+    PASS();
+#else
+    SKIP("requires the allocation test seam (DEBUG)");
+#endif
+}
+
+/* ════════════════════════════════════════════════════════════════════
  * 30. a global rebound on one thread while another calls (#2028)
  *     rbwait, run on a second thread, calls rbg until rbg stops answering
  *     3; rbg called rbk = count once already, so its code holds count.
@@ -1701,6 +1791,8 @@ const test_entry_t compile_entries[] = {
     { "compile/symbol_head_restricted", test_compile_symbol_head_restricted, compile_setup, compile_teardown },
     { "compile/default_switch_case", test_compile_default_switch_case, compile_setup, compile_teardown },
     { "compile/depth_guard_small_stack", test_compile_depth_guard_small_stack, compile_setup, compile_teardown },
+    { "compile/window_scan_small_stack", test_compile_window_scan_small_stack, compile_setup, compile_teardown },
+    { "compile/window_spill_alloc_fail", test_compile_window_spill_alloc_fail, compile_setup, compile_teardown },
     { "compile/rebind_other_thread", test_compile_rebind_other_thread, compile_setup, compile_teardown },
     { "compile/shared_lazy_pmap_settles_once", test_compile_shared_lazy_pmap_settles_once, compile_setup, compile_teardown },
     { "compile/shared_lazy_failure_for_each", test_compile_shared_lazy_failure_for_each, compile_setup, compile_teardown },

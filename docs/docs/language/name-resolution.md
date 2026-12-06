@@ -210,7 +210,24 @@ For an uncaptured function name, the caller's interpreted local can win:
 
 `eval` and `resolve` inside a function body can see that body's locals and
 captures. `(resolve 'x)` reads the currently visible binding of `x`; `eval`
-evaluates a parsed expression in the current context.
+evaluates a parsed expression in the current context. A `let` in the
+evaluated text binds where a `let` written there would: in the innermost
+`do` around the `eval`, else in the function's frame. The code after it, a
+later `eval` and the functions it calls see the name, a name the function
+never binds included, until that `do` or the call ends, and a closure made
+after it captures the value it has then. Every name the text binds is kept,
+however many, and a function called after it that ends early through
+`return` or `try` leaves them in place. When there is no memory or scope
+depth left to keep them, the `eval` raises `oom` or `limit` instead of
+dropping a name. The same holds for
+a `let` called through a quoted head, `('let 'x 3)`
+([#2081](https://github.com/RayforceDB/rayforce/issues/2081)):
+
+```lisp
+((fn [x] (list (do (eval (parse "(let x 5)")) x) x)) 10)   ; [5 10]
+((fn [] (eval (parse "(let w 3)")) w))                     ; 3
+(((fn [] (eval (parse "(let w 3)")) (fn [] w))))           ; 3
+```
 
 ## Mutating a named table
 

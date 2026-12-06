@@ -102,6 +102,12 @@ typedef struct {
      * or its group's rows (a capture flag's RAY_CAP_COLUMN), which a
      * builtin of its name wins over in head position (#2072). */
     uint64_t colcap;
+    /* A compiled scope's spill frame only (#2081), the one lexical frame
+     * with a serial (its spill id), and unset on any other: the slots of
+     * the bytecode frame whose windows spill into it.  A `return` the tree
+     * walker runs in a compiled callee pops the callee's frames, not those
+     * of a caller (ray_env_unwind_return). */
+    ray_t**  spill_owner;
 } ray_scope_frame_t;
 
 /* ===== Per-thread VM =====

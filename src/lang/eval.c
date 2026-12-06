@@ -1093,9 +1093,14 @@ static __attribute__((noinline, cold)) ray_t* vm_symbol_call(ray_t* sym, ray_t* 
 
 static ray_t* vm_prof_eval(ray_t* ast, ray_t* self, int32_t ip);
 
+
 /* OP_CLEARENV: the n slots from *slots are released and emptied, a scoped
  * `do`'s locals as it ends, or as it starts again in a loop (#2060). */
 static __attribute__((noinline, cold)) void vm_clear_slots(ray_t** slots, uint8_t n) {
+    if (RAY_UNLIKELY(n == 0)) {   /* a spill end (#2081) */
+        ray_env_spill_end(slots);
+        return;
+    }
     for (uint8_t i = 0; i < n; i++) {
         if (slots[i]) ray_release(slots[i]);
         slots[i] = NULL;
@@ -1103,16 +1108,28 @@ static __attribute__((noinline, cold)) void vm_clear_slots(ray_t** slots, uint8_
 }
 
 /* OP_LOADENVC: spec is the name then its visible slots, innermost first
- * (#2060).  The first bound one is the value, as the tree walker finds the
- * innermost frame binding the name; with none bound, the name resolves as
- * an empty `let` slot's does, or, for a closure's capture (the name given
- * as -1 - name), is NULL.  The value goes in *out, its row flag in
+ * (#2060), among them, as 256 + its slot, the spill slot of each open `do`
+ * whose window may bind the name (#2081).  The first bound one is the
+ * value, as the tree walker finds the innermost frame binding the name:
+ * a spill slot's binding is the name's in the spill frame it records
+ * (ray_env_spill_get).  With none bound, the name resolves as an empty
+ * `let` slot's does, or, for a closure's capture (the name given as
+ * -1 - name), is NULL.  The value goes in *out, its row flag in
  * *out_rows, and NULL is returned; or the error, owned. */
 static __attribute__((noinline, cold)) ray_t* vm_load_shadowed(ray_t* spec, ray_t** slots,
                                                                uint8_t* rows, ray_t** out,
                                                                uint8_t* out_rows) {
     const int64_t* ids = (const int64_t*)ray_data(spec);
     for (int64_t i = 1; i < spec->len; i++) {
+        if (ids[i] >= 256) {
+            ray_t* sv = NULL;
+            int got = ray_env_spill_get(slots[ids[i] - 256], ids[0] < 0 ? -1 - ids[0] : ids[0],
+                                        &sv, out_rows);
+            if (got < 0) return sv;
+            if (got == 0) continue;
+            *out = sv;
+            return NULL;
+        }
         ray_t* val = slots[ids[i]];
         if (!val) continue;
         if (ray_is_lazy(val)) {
@@ -1139,6 +1156,14 @@ static __attribute__((noinline, cold)) ray_t* vm_load_shadowed(ray_t* spec, ray_
     *out = val;
     *out_rows = val_rows;
     return NULL;
+}
+
+/* A window's sync failed (#2081): the call's result, a value or an error,
+ * is let go, and the sync's error (owned) is the window's. */
+static __attribute__((noinline, cold)) ray_t* vm_window_sync_failed(ray_t* err, ray_t* res) {
+    if (res && RAY_IS_ERR(res)) ray_error_free(res);
+    else if (res) ray_release(res);
+    return err;
 }
 
 /* OP_SYMHEAD once the head, *top on the stack, gave a symbol (#2026): ops
@@ -1170,7 +1195,9 @@ static __attribute__((noinline, cold)) ray_t* vm_symhead_call(const uint8_t* ops
     ray_t* before[256];
     int32_t nsync = n < 256 ? n : 256;
     for (int32_t i = 0; i < nsync; i++) before[i] = slots[i];
-    ray_env_scope_sync(ids, n, slots);
+    ray_t* serr = ray_env_scope_sync(ids, n, slots);
+    /* the window's names could not be kept: its error stands */
+    if (RAY_UNLIKELY(serr != NULL)) return vm_window_sync_failed(serr, res);
     /* a local rebound in the window has unknown provenance */
     for (int32_t i = 0; i < nsync; i++) if (slots[i] != before[i]) rows[i] = 2;
     if (!res || RAY_IS_ERR(res)) return res ? res : ray_error("oom", NULL);
@@ -6791,7 +6818,8 @@ op_iftree: {
     ray_t *before[256];
     int64_t nsync = syms->len < 256 ? syms->len : 256;
     for (int64_t i = 0; i < nsync; i++) before[i] = LOCAL(i);
-    ray_env_scope_sync((const int64_t*)ray_data(syms), (int32_t)syms->len, &vm.ps[vm.fp]);
+    ray_t *serr = ray_env_scope_sync((const int64_t*)ray_data(syms), (int32_t)syms->len, &vm.ps[vm.fp]);
+    if (RAY_UNLIKELY(serr != NULL)) { vm_err_obj = vm_window_sync_failed(serr, res); goto vm_error; }
     for (int64_t i = 0; i < nsync; i++) if (LOCAL(i) != before[i]) LROWS(i) = 2;
     PUSHR(res, 0);
     ip += offset;
@@ -7649,8 +7677,9 @@ op_scope_end: {
     ray_t *before[256];   /* a frame has at most 256 slots (compile.c add_local) */
     int64_t nsync = syms->len < 256 ? syms->len : 256;
     for (int64_t i = 0; i < nsync; i++) before[i] = LOCAL(i);
-    ray_env_scope_sync((const int64_t*)ray_data(syms),
-                       (int32_t)syms->len, &vm.ps[vm.fp]);
+    ray_t *serr = ray_env_scope_sync((const int64_t*)ray_data(syms),
+                                     (int32_t)syms->len, &vm.ps[vm.fp]);
+    if (RAY_UNLIKELY(serr != NULL)) { ray_release(syms); vm_err_obj = serr; goto vm_error; }
     for (int64_t i = 0; i < nsync; i++) if (LOCAL(i) != before[i]) LROWS(i) = 2;
     ray_release(syms);
     DISPATCH();
@@ -7703,8 +7732,7 @@ vm_error_cleanup: {
             vm.tp--;
             ray_release(vm.ts[vm.tp].fn);
         }
-        while (ray_env_scope_depth() > scope_base)
-            ray_env_pop_scope();
+        ray_env_unwind_return(&vm.ps[vm.fp], scope_base);
         PUSHR(rv, 0);
         goto op_ret;
     }
