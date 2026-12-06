@@ -304,4 +304,28 @@ ray_err_t ray_env_scope_bind(const int64_t* syms, int32_t n, ray_t** slots,
                              uint8_t* rows, ray_t* self_obj);
 void      ray_env_scope_sync(const int64_t* syms, int32_t n, ray_t** slots);
 
+/* In a window's syms: the private slot of each open scope that holds the
+ * frame a `let` in a window binds into when no slot of the scope can hold
+ * the binding (#2081), RAY_WINDOW_SPILL for a `do`'s, RAY_WINDOW_SPILL_FN
+ * for the compiled function's.  The sync moves into the innermost one's,
+ * the last so marked, a name with no slot, and, when that is a `do`'s, a
+ * name whose slots are all outside the `do`: the binding is the `do`'s
+ * and the outer slot keeps its value.  Code after the window reads the
+ * name there (OP_LOADENVC, ray_env_spill_get), a later window's bind
+ * leaves it to that frame, and a closure made in a window captures it;
+ * ray_env_spill_end pops the frame when the scope ends. */
+#define RAY_WINDOW_SPILL    INT64_MIN
+#define RAY_WINDOW_SPILL_FN (INT64_MIN + 1)
+#define RAY_WINDOW_IS_SPILL(s) ((s) <= RAY_WINDOW_SPILL_FN)
+/* The last of a window's syms when it holds a `do`'s spill slot, past
+ * the slots, naming the outermost such slot p: its bind then looks for
+ * those `do`s' spill frames, out of line, from p on, and a window with
+ * none pays nothing for it. */
+#define RAY_WINDOW_DO_TAG(p) (INT64_MIN + 3 + (int64_t)(p))
+void      ray_env_spill_end(ray_t** slot);
+/* The binding of `name` in the spill frame a spill slot records (`rec`):
+ * 1 with *out (retained, a lazy one forced) and *rows; 0 when the frame
+ * is gone or binds no such name; -1 with *out an owned error. */
+int       ray_env_spill_get(ray_t* rec, int64_t name, ray_t** out, uint8_t* rows);
+
 #endif /* RAY_ENV_H */

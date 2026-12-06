@@ -175,16 +175,23 @@ enum {
                        * the result is pushed and the code jumps past the
                        * compiled arguments and call */
     OP_CLEARENV,      /* a scoped `do`'s slots (#2060): operands first slot,
-                       * count (1 byte each); each is released and emptied */
+                       * count (1 byte each, 1 to 255); each is released and
+                       * emptied.  With count 0 the slot is a scope's spill
+                       * slot: its frame is popped and the slot emptied
+                       * (#2081) */
     OP_LOADENVC,      /* a name with more than one visible slot, a nested
-                       * `do`'s `let` hiding an outer one (#2060): operand
-                       * 2-byte constant index of an I64 vector, the name
-                       * then its slots, innermost first.  Pushes the first
+                       * `do`'s `let` hiding an outer one (#2060), or with
+                       * a slot outside a `do` whose window may bind it
+                       * (#2081): operand 2-byte constant index of an I64
+                       * vector, the name then its slots, innermost first,
+                       * and as 256 + its slot each such `do`'s spill
+                       * slot, whose frame may bind the name.  Pushes the first
                        * bound slot, else resolves as OP_LOADENVG does; with
                        * the name given as -1 - name (a closure's capture),
                        * else pushes NULL for an OP_STOREENV */
     OP__COUNT
 };
+
 
 /* ===== Compiled Lambda Layout =====
  *
