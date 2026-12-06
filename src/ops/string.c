@@ -2543,6 +2543,62 @@ static ray_t* substr_str_view(ray_t* input, const substr_arg_t* start, const sub
     return result;
 }
 
+/* `v`, the value of the op tree `id`, as an atom when the tree is one value
+ * (an atom constant, an expression over atoms, a reduction), which the
+ * query may hand over as a vector of it ((as 'I32 2) is an I32 vector of
+ * the column's length), as substr_arg_check reads it beside a vector text.
+ * Owned; `v` itself (retained) when it is not such a vector. */
+static ray_t* substr_tree_atom(ray_graph_t* g, uint32_t id, ray_t* v) {
+    if (!ray_is_vec(v) || v->len < 1 || !op_tree_is_atom(g, id)) { ray_retain(v); return v; }
+    if (ray_vec_may_have_nulls(v) && ray_vec_is_null(v, 0)) return ray_typed_null((int8_t)-v->type);
+    const void* d = ray_data(v);
+    switch (v->type) {
+    case RAY_I64:  return ray_i64(((const int64_t*)d)[0]);
+    case RAY_I32:  return ray_i32(((const int32_t*)d)[0]);
+    case RAY_I16:  return ray_i16(((const int16_t*)d)[0]);
+    case RAY_U8:   return ray_u8(((const uint8_t*)d)[0]);
+    case RAY_BOOL: return ray_bool(((const uint8_t*)d)[0] != 0);
+    case RAY_F64:  return ray_f64(((const double*)d)[0]);
+    default: ray_retain(v); return v;
+    }
+}
+
+/* An atom text (or a value that is no text) is the builtin's call, its
+ * start and length read as substr_arg_check reads them: a tree of one value
+ * is that atom, so (as 'I32 2) in a select is 2, as in update and the
+ * direct call (#2084).  An atom result beside a start or length vector of
+ * the table's rows (a null length beside (+ x 0)) is that value in every
+ * row, as update spreads it, not one row.  Consumes the three values. */
+static __attribute__((noinline, cold))
+ray_t* exec_substr_atom(ray_graph_t* g, ray_op_t* op, ray_op_ext_t* ext,
+                        ray_t* input, ray_t* start_v, ray_t* len_v) {
+    ray_t* st = substr_tree_atom(g, op_child(g, op, 1)->id, start_v);
+    ray_t* ln = st && !RAY_IS_ERR(st) ? substr_tree_atom(g, ext->third_in, len_v) : NULL;
+    ray_release(start_v); ray_release(len_v);
+    if (!st || RAY_IS_ERR(st) || !ln || RAY_IS_ERR(ln)) {
+        ray_t* err = (!st || RAY_IS_ERR(st)) ? st : ln;
+        if (st && !RAY_IS_ERR(st)) ray_release(st);
+        ray_release(input);
+        return err ? err : ray_error("oom", NULL);
+    }
+    ray_t* args[3] = { input, st, ln };
+    ray_t* r = ray_substr_fn(args, 3);
+    int64_t rows = g->table ? ray_table_nrows(g->table) : -1;
+    if (r && !RAY_IS_ERR(r) && ray_is_atom(r) && ray_is_atom(input) && rows >= 0 &&
+        ((ray_is_vec(st) && st->len == rows) || (ray_is_vec(ln) && ln->len == rows))) {
+        ray_t* spread = ray_vec_new(-r->type, rows);
+        if (spread && !RAY_IS_ERR(spread)) {
+            for (int64_t i = 0; i < rows && spread && !RAY_IS_ERR(spread); i++)
+                spread = r->type == -RAY_STR ? ray_str_vec_append(spread, ray_str_ptr(r), ray_str_len(r))
+                                             : ray_vec_append(spread, &r->i64);
+        }
+        ray_release(r);
+        r = spread ? spread : ray_error("oom", NULL);
+    }
+    ray_release(input); ray_release(st); ray_release(ln);
+    return r;
+}
+
 ray_t* exec_substr(ray_graph_t* g, ray_op_t* op) {
     ray_t* input = exec_node(g, op_child(g, op, 0));
     ray_t* start_v = exec_node(g, op_child(g, op, 1));
@@ -2556,12 +2612,8 @@ ray_t* exec_substr(ray_graph_t* g, ray_op_t* op) {
 
     /* An atom's len aliases its payload, and a vector that is neither STR
      * nor SYM is no text; see exec_string_unary. */
-    if (RAY_UNLIKELY(input->type < 0 || not_text_vec(input))) {
-        ray_t* args[3] = { input, start_v, len_v };
-        ray_t* r = ray_substr_fn(args, 3);
-        ray_release(input); ray_release(start_v); ray_release(len_v);
-        return r;
-    }
+    if (RAY_UNLIKELY(input->type < 0 || not_text_vec(input)))
+        return exec_substr_atom(g, op, ext, input, start_v, len_v);
 
     int64_t nrows = input->len;
     bool is_str = (input->type == RAY_STR);

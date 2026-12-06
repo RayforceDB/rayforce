@@ -6761,6 +6761,64 @@ static ray_t* query_name_computed_heads(ray_t* e, ray_t* tbl, const head_binds_t
 ray_t* ray_query_name_heads_for_test(ray_t* e, ray_t* tbl) { return query_name_computed_heads(e, tbl, NULL, 0); }
 #endif
 
+static bool expr_one_value(ray_t* e, ray_t* tbl, int depth);
+
+/* substr takes a start or length vector of one value or one per row of
+ * its text, as the direct call does (#2084).  A start or length that
+ * reads no row and is not a number written in place (a vector such as
+ * [1 2 3 4] or (til 4), a call, a name) has the same value in every row,
+ * whatever it is, and a text that reads no row beside a start or length
+ * with a value per row is that one text beside the whole column: the call
+ * `expr`, whose head holds `fn`, runs once over the whole column, as in
+ * update and as the direct call over the column, not once per row with a
+ * cell beside a whole value (which refused every vector) or a cell of the
+ * start or length beside the one text (which answered what the direct
+ * call refuses).  That holds whether or not the planner has a node for
+ * a value that reads no row.  A text, start or length that reads a row
+ * needs a node (its value over the column is its value per row), and none
+ * may have an effect; anything else keeps the per-row call. */
+static __attribute__((noinline)) bool substr_call_whole_of(ray_t* expr, ray_t* tbl) {
+    if (ray_len(expr) != 4) return false;
+    ray_t** ae = (ray_t**)ray_data(expr);   /* not-a-table */
+    bool rows[2], same = false, per_row = false;
+    for (int k = 0; k < 2; k++) {
+        ray_t* a = ae[k + 2];
+        if (!a) return false;
+        rows[k] = a->type == RAY_LIST || a->type == -RAY_SYM ? expr_refs_row_column(a, tbl) : false;
+        if (!rows[k] && !(a->type < 0 && a->type != -RAY_SYM)) same = true;
+    }
+    if (!ae[1]) return false;
+    bool text_rows = expr_refs_row_column(ae[1], tbl);
+    for (int k = 0; k < 2 && !text_rows && !per_row; k++)
+        per_row = rows[k] && !expr_one_value(ae[k + 2], tbl, 0);
+    if (!(text_rows ? same : per_row) || !query_expr_effect_free(ae[1]) ||
+        !query_expr_effect_free(ae[2]) || !query_expr_effect_free(ae[3])) return false;
+    ray_graph_t* g = ray_graph_new(tbl);
+    if (!g) return false;
+    bool whole = !text_rows || compile_expr_dag(g, ae[1]) != NULL;
+    for (int k = 0; k < 2 && whole; k++)
+        if (rows[k] && !compile_expr_dag(g, ae[k + 2])) whole = false;
+    ray_graph_free(g);
+    return whole;
+}
+
+static inline bool substr_call_whole(ray_t* expr, ray_t* fn, ray_t* tbl) {
+    return fn && fn->type == RAY_VARY && (const void*)(uintptr_t)fn->i64 == (const void*)ray_substr_fn &&
+           substr_call_whole_of(expr, tbl);
+}
+
+/* Is `expr` a call of three whose head holds substr?  The atom such a
+ * call gives over the whole column (a null start or length beside a start
+ * or length per row: the direct call's one empty text) is one value for
+ * every row, as the plain select and update spread it (#2084). */
+static __attribute__((noinline, cold)) bool expr_is_substr_call(ray_t* expr, ray_t* tbl) {
+    if (!expr || expr->type != RAY_LIST || (expr->attrs & ATTR_QUOTED) || ray_len(expr) != 4) return false;
+    ray_t* h = ((ray_t**)ray_data(expr))[0];   /* not-a-table */
+    if (!h || h->type != -RAY_SYM || (h->attrs & ATTR_QUOTED) || query_head_col_hides(tbl, h->i64)) return false;
+    ray_t* fn = ray_env_get_head(h->i64);
+    return fn && fn->type == RAY_VARY && (const void*)(uintptr_t)fn->i64 == (const void*)ray_substr_fn;
+}
+
 static int is_whole_column_projection(ray_t* expr, ray_t* tbl) {
     if (!expr || expr->type != RAY_LIST) return 0;
     if (ray_len(expr) < 2) return 0;
@@ -6826,6 +6884,7 @@ static int is_whole_column_projection(ray_t* expr, ray_t* tbl) {
         ray_graph_free(g);
         return whole;
     }
+    if (substr_call_whole(expr, fn, tbl)) return 1;
     if (ray_len(expr) == 3 && head_is_builtin_binary(fn, ray_cast_fn)) {
         /* A cast of a LIST column casts the list as a whole, as eager as
          * does (#1400): a typed vector of its cells, not one cast per cell
@@ -7407,6 +7466,9 @@ static bool expr_nests_whole_verb_in(ray_t* e, ray_t* tbl, int depth, const wv_s
             for (int64_t i = 1; i < e->len; i++)
                 if (wv_derives(es[i], sc, 0)) return true;
         }
+        /* a substr given a vector the planner has no node for, read once
+         * over the whole column (#2084) */
+        if (!sc && substr_call_whole(e, fn, tbl)) return true;
     }
     for (int64_t i = 1; i < e->len; i++)
         if (expr_nests_whole_verb_in(es[i], tbl, depth + 1, sc, agg)) return true;
@@ -39774,6 +39836,8 @@ by_dict_done:
                                     whole_atom = col && !RAY_IS_ERR(col);
                                 }
                                 if (whole_atom) one_value = 1;
+                                if (whole_verb && !whole_atom && col && !RAY_IS_ERR(col) && ray_is_atom(col) &&
+                                    expr_is_substr_call(expr, eval_tbl)) whole_atom = true;
                                 /* an aggregate whose one value is a collection
                                  * (top, bot): one cell, as the planned route
                                  * holds it, never a column of its length (#1676) */
