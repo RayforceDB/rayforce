@@ -22095,6 +22095,19 @@ ray_t* ray_try_select_head_expr(ray_t* expr, int64_t n, int* handled) {
     return r ? r : ray_error("oom", NULL);
 }
 
+/* Does the table `tbl` (a RAY_TABLE) hold no rows?  A plain or encoded
+ * first column's length is its row count; a segmented one asks the table. */
+static inline bool norows_tbl_empty(ray_t* tbl) {
+    ray_t* c0 = ray_table_slot0(tbl);
+    if (!c0) return false;   /* no column: nothing to run */
+    if (ray_is_atom(c0) || RAY_IS_PARTED(c0->type) || c0->type == RAY_MAPCOMMON)
+        return ray_table_nrows(tbl) == 0;
+    return c0->len == 0;
+}
+
+/* the statement a run over no rows repeats (select_norows_probe) */
+enum { NOROWS_SELECT, NOROWS_COUNT, NOROWS_UPDATE, NOROWS_DELETE };
+static ray_t* select_norows_probe(ray_t* dict, ray_t* tbl, int64_t skip, int kind);
 static ray_t* count_select_on(ray_t* tbl, ray_t* where_expr, int* handled);
 static ray_t* count_select_over(ray_t* dict, ray_t* src);
 static ray_t* select_prune_partitions(ray_t* dict, ray_t* tbl, ray_t* where);
@@ -22161,14 +22174,19 @@ ray_t* ray_try_count_select_expr(ray_t* expr, int* handled) {
     int on_handled = 0;
     ray_retain(tbl);
     ray_t* r = count_select_on(tbl, where_expr, &on_handled);
-    if (on_handled) {
-        ray_release(tbl);
-        if (handled) *handled = 1;
-        return r;
-    }
-    if (r) { if (RAY_IS_ERR(r)) ray_error_free(r); else ray_release(r); }
     if (handled) *handled = 1;
-    return count_select_over(dict, tbl);
+    if (!on_handled) {
+        if (r) { if (RAY_IS_ERR(r)) ray_error_free(r); else ray_release(r); }
+        return count_select_over(dict, tbl);   /* the select's own (#2052) */
+    }
+    /* over no rows, the error the count raises over rows (#2075): its
+     * where: judged as over one row.  A count of rows read none. */
+    if (r && !RAY_IS_ERR(r) && r->type == -RAY_I64 && r->i64 == 0 && norows_tbl_empty(tbl)) {
+        ray_t* e = select_norows_probe(dict, tbl, -1, NOROWS_COUNT);
+        if (e) { ray_release(r); r = e; }
+    }
+    ray_release(tbl);
+    return r;
 }
 
 /* The rows of the select whose query dict is `dict` with from: replaced by
@@ -26248,8 +26266,6 @@ static ray_t* select_sort_take_pushdown(ray_t* dict, int depth, bool* plain) {
     return r;
 }
 
-static ray_t* select_norows_probe(ray_t* dict, ray_t* tbl, int64_t skip);
-
 /* The select `query` whose answer `r` (owned) has `rows` rows, at most one,
  * over the table `from` its from: gave: over no rows, the error it raises
  * over rows (#2052), from: none, or a where: that kept none of them, which
@@ -26257,9 +26273,9 @@ static ray_t* select_norows_probe(ray_t* dict, ray_t* tbl, int64_t skip);
  * select whose answer has more rows reads only that count. */
 static __attribute__((noinline, cold)) ray_t* select_norows_after(ray_t* query, ray_t* from, ray_t* r,
                                                                   int64_t rows) {
-    ray_t* e = ray_table_nrows(from) == 0 ? select_norows_probe(query, from, -1)
+    ray_t* e = ray_table_nrows(from) == 0 ? select_norows_probe(query, from, -1, NOROWS_SELECT)
              : rows == 0 && dict_get(query, "where")
-             ? select_norows_probe(query, from, ray_sym_intern("where", 5)) : NULL;
+             ? select_norows_probe(query, from, ray_sym_intern("where", 5), NOROWS_SELECT) : NULL;
     if (!e) return r;
     ray_release(r);
     return e;
@@ -26335,12 +26351,14 @@ static ray_t* select_dict_with_from(ray_t* dict, ray_t* tbl) {
     return ray_dict_new(ck, cv);
 }
 
-/* ── A select over no rows raises as over rows (#2052) ───────────────────
+/* ── A query over no rows raises as over rows (#2052, #2075) ────────────
  *
- * A select whose `from:` gives a table with no rows answers from its plan,
- * which over no rows may evaluate nothing.  The same select over rows
- * raises when its expressions do not fit the column types.  So the select
- * is run once more, as it is, over one row of ones (zero_rows_table):
+ * A select, an update, a delete or the count of a select whose `from:`
+ * gives a table with no rows answers from its plan, which over no rows may
+ * evaluate nothing, or evaluates a where: over empty columns, which answer
+ * where a row raises.  The same query over rows raises when its
+ * expressions do not fit the column types.  So the statement is run once
+ * more, as it is, over one row of ones (zero_rows_table):
  * the route it takes over rows, with each column a one-row vector of its
  * type.  The error that run raises is the select's when it follows from the
  * expressions and the types (empty_input_err_raises), with the same text.
@@ -26349,8 +26367,9 @@ static ray_t* select_dict_with_from(ray_t* dict, ray_t* tbl) {
  * chooses or reads a value as a key, a name, a type or a pattern (the row
  * of ones is not the rows); over a column of lists only a name or arity
  * error is raised: its row holds no cell of the rows' type.  The run adds
- * no symbol (ray_sym_freeze): one that would fails it, and the select
- * answers as it did. */
+ * no symbol (ray_sym_freeze): one that would fails it, and the query
+ * answers as it did.  An update or a delete is run before it writes a
+ * named table, over a table of its own. */
 
 static bool norows_clause_probeable(ray_t* v, ray_t* tbl, bool* reads_list) {
     if (!v) return true;
@@ -26414,13 +26433,23 @@ int64_t ray_select_norows_raised_for_test;
 int64_t ray_select_norows_syms_for_test;
 #endif
 
-/* The select `dict`, but for its clause `skip` (-1: none), run over `nr`
- * rows of the columns `syms` of `tbl` (zero_rows_table): its result, NULL
- * when it cannot run. */
+/* The statement `kind` of the query `dict`, but for its clause `skip` (-1:
+ * none), run over `nr` rows of the columns `syms` of `tbl`
+ * (zero_rows_table): its result, NULL when it cannot run.  A count runs as
+ * its shortcut counts over rows; the table of the run is the query's own,
+ * so an update or a delete writes no named table. */
 static ray_t* select_zero_rows_run(ray_t* dict, ray_t* tbl, const int64_t* syms, int ns, int64_t nr,
-                                   int64_t skip) {
+                                   int64_t skip, int kind) {
     ray_t* rows = zero_rows_table(tbl, syms, ns, nr);
     if (!rows) return NULL;
+    if (kind == NOROWS_COUNT) {   /* each call consumes its table */
+        int handled = 0;
+        ray_retain(rows);
+        ray_t* r = count_select_on(rows, dict_get(dict, "where"), &handled);
+        if (handled) { ray_release(rows); return r; }
+        if (r) { if (RAY_IS_ERR(r)) empty_probe_err_drop(r); else ray_release(r); }
+        return count_select_over(dict, rows);
+    }
     ray_t* pd = select_dict_with_from(dict, rows);
     ray_release(rows);
     if (pd && !RAY_IS_ERR(pd) && skip >= 0) {   /* the clause `skip` left out */
@@ -26429,7 +26458,9 @@ static ray_t* select_zero_rows_run(ray_t* dict, ray_t* tbl, const int64_t* syms,
         if (key && !RAY_IS_ERR(key)) ray_release(key);
     }
     if (!pd || RAY_IS_ERR(pd)) { if (pd) empty_probe_err_drop(pd); return NULL; }
-    ray_t* r = ray_select(&pd, 1);   /* frozen by select_norows_probe */
+    ray_t* r = kind == NOROWS_UPDATE ? ray_update(&pd, 1)
+             : kind == NOROWS_DELETE ? ray_delete(&pd, 1)
+             : ray_select(&pd, 1);   /* frozen by select_norows_probe */
     ray_release(pd);
     return r;
 }
@@ -26459,7 +26490,7 @@ static bool norows_any_call(ray_t* dict, int64_t skip) {
     return false;
 }
 
-static ray_t* select_norows_probe_impl(ray_t* dict, ray_t* tbl, int64_t skip) {
+static ray_t* select_norows_probe_impl(ray_t* dict, ray_t* tbl, int64_t skip, int kind) {
     if (!tbl || tbl->type != RAY_TABLE || ray_table_ncols(tbl) < 1) return NULL;
     ray_t* keys = ray_dict_keys(dict);
     ray_t* vals = ray_dict_vals(dict);
@@ -26470,7 +26501,8 @@ static ray_t* select_norows_probe_impl(ray_t* dict, ray_t* tbl, int64_t skip) {
         if (kid == id_from || kid == skip) continue;
         if (!norows_clause_probeable(((ray_t**)ray_data(vals))[i], tbl, &reads_list)) return NULL;
     }
-    /* only the columns a clause names, in it or in a helper it calls */
+    /* only the columns a clause names, in it or in a helper it calls, and
+     * those an update writes: a value of another type raises */
     ray_t* src = tbl;
     int64_t nc = ray_table_ncols(src);
     ray_t* hdr = NULL;
@@ -26481,6 +26513,11 @@ static ray_t* select_norows_probe_impl(ray_t* dict, ray_t* tbl, int64_t skip) {
         int64_t kid = sym_cell_runtime_id(keys, i);
         if (kid == id_from || kid == skip) continue;
         norows_clause_names(((ray_t**)ray_data(vals))[i], src, syms, &ns, (int)nc);
+        if (kind == NOROWS_UPDATE && tbl_has_col(src, kid)) {
+            bool seen = false;
+            for (int j = 0; j < ns && !seen; j++) seen = syms[j] == kid;
+            if (!seen && ns < nc) syms[ns++] = kid;
+        }
     }
     if (ns < 1) { syms[0] = ray_table_col_name(src, 0); ns = 1; }
     /* one row, then, when that raises, two: an error that one row gives
@@ -26490,7 +26527,7 @@ static ray_t* select_norows_probe_impl(ray_t* dict, ray_t* tbl, int64_t skip) {
     ray_t* raised = NULL;
     ray_error_state_t said;
     for (int64_t nr = 1; nr <= 2; nr++) {
-        ray_t* r = select_zero_rows_run(dict, src, syms, ns, nr, skip);
+        ray_t* r = select_zero_rows_run(dict, src, syms, ns, nr, skip, kind);
         bool keep = r && RAY_IS_ERR(r) &&
             (reads_list ? !strcmp(ray_err_code(r), "name") || !strcmp(ray_err_code(r), "arity")
                         : empty_input_err_raises(r)) &&
@@ -26512,13 +26549,14 @@ static ray_t* select_norows_probe_impl(ray_t* dict, ray_t* tbl, int64_t skip) {
 
 /* The walk that admits the run, and the run, add no symbol: a name not in
  * the table is none the select's clauses hold (ray_sym_freeze). */
-static ray_t* select_norows_probe(ray_t* dict, ray_t* tbl, int64_t skip) {
+static __attribute__((noinline, cold)) ray_t* select_norows_probe(ray_t* dict, ray_t* tbl, int64_t skip,
+                                                                  int kind) {
     if (!dict || dict->type != RAY_DICT || !norows_any_call(dict, skip)) return NULL;
 #ifdef DEBUG
     uint32_t syms0 = ray_sym_count();
 #endif
     bool was = ray_sym_freeze(true);
-    ray_t* raised = select_norows_probe_impl(dict, tbl, skip);
+    ray_t* raised = select_norows_probe_impl(dict, tbl, skip, kind);
     ray_sym_freeze(was);
 #ifdef DEBUG
     ray_select_norows_syms_for_test += (int64_t)ray_sym_count() - (int64_t)syms0;
@@ -42912,6 +42950,16 @@ static ray_t* ray_update_lowered(ray_t** args, int64_t n) {
         tbl = flat_tbl;
     }
 
+    /* Over no rows, the error the update raises over rows (#2075), before
+     * a named table is written: over no rows its plan evaluates nothing.
+     * Flattened above, its first column's length is its row count (an
+     * atom's is not: the table says). */
+    ray_t* c0 = ray_table_slot0(tbl);
+    if (__builtin_expect(c0 && c0->len == 0, 0) && ray_table_nrows(tbl) == 0) {
+        ray_t* e = select_norows_probe(dict, tbl, -1, NOROWS_UPDATE);
+        if (e) { ray_release(tbl); return e; }
+    }
+
     /* A free vector an update expression's aggregate reads is a private
      * column of the working table, planned as select plans it (fv_bind);
      * every path below carries it with the rows, and no result keeps it.
@@ -50652,6 +50700,14 @@ static ray_t* ray_delete_hoisted(ray_t** args, int64_t n) {
     int64_t ncols = ray_table_ncols(tbl);
     int64_t nrows0 = ray_table_nrows(tbl);
     if (ncols <= 0) { ray_release(tbl); return ray_error("domain", "delete: table has no columns"); }
+
+    /* Over no rows, the error the delete raises over rows (#2075), before
+     * a named table is written: its where: over empty columns may answer
+     * where a row of them raises ((+ d "a") over an empty DATE column). */
+    if (nrows0 == 0) {
+        ray_t* e = select_norows_probe(dict, tbl, -1, NOROWS_DELETE);
+        if (e) { ray_release(tbl); return e; }
+    }
 
     /* A slice column is a header-only view: ray_cow copies the header and
      * leaves ray_data resolving into the parent's storage, so compacting the

@@ -4481,7 +4481,10 @@ static int sweep_eval_err(const char* src, char* msg, size_t cap) {
     return raised;
 }
 
-static test_result_t test_eval_empty_select_builtin_sweep(void) {
+/* The sweep over the statements `routes` (each takes the expression and
+ * then the table), named `what` in its counts. */
+static test_result_t empty_query_builtin_sweep(const char* const* routes, size_t nroutes,
+                                               const char* what) {
     ray_t* setup = ray_eval_str(
         "(do (set _SW4 (table [k b u h j i e f d t ts sp y s g l] (list "
         "['p 'q 'p 'q] [true false true false] (as 'U8 [1 2 3 4]) (as 'I16 [1 2 3 4]) "
@@ -4489,7 +4492,10 @@ static test_result_t test_eval_empty_select_builtin_sweep(void) {
         "[2024.01.01 2024.01.02 2024.01.03 2024.01.04] (as 'TIME [1 2 3 4]) "
         "(as 'TIMESTAMP [1 2 3 4]) (as 'TIMESPAN [1 2 3 4]) ['x 'b 'ax 'b] "
         "(list \"ax\" \"b\" \"xa\" \"b\") (guid 4) (list [1 2] [3] [4 5] [6]))))"
-        " (set _SW1 (take _SW4 1)) (set _SW0 (take _SW4 0)) 0)");
+        " (set _SW1 (take _SW4 1)) (set _SW0 (take _SW4 0))"
+        " (set _SWV (table [k b u h j i e f d t ts sp y s g l] (list ['k] [true] (as 'U8 [1])"
+        " (as 'I16 [1]) (as 'I32 [1]) [1] (as 'F32 [1.0]) [1.0] (as 'DATE [1]) (as 'TIME [1])"
+        " (as 'TIMESTAMP [1]) (as 'TIMESPAN [1]) ['y] (list \"s\") (at _SW1 'g) (at _SW1 'l)))) 0)");
     TEST_ASSERT_NOT_NULL(setup);
     TEST_ASSERT_FMT(!RAY_IS_ERR(setup), "setup: %s", ray_error_msg());
     ray_release(setup);
@@ -4505,12 +4511,10 @@ static test_result_t test_eval_empty_select_builtin_sweep(void) {
     static const char* const shapes[] = { "(%s %s)", "(%s %s %s)", "(%s %s 1)", "(%s 1 %s)",
                                           "(%s %s 0 1)", "(%s - %s)", "(%s + %s)", "(%s %s -)",
                                           "(%s 'SYM %s)", "(%s %s \"a\")", "(+ i (%s - %s))" };
-    static const char* const routes[] = { "(select {r: %s from: %s})",
-                                          "(select {r: %s from: %s by: k})" };
     ray_t* quiet[3] = { ray_env_get(ray_sym_intern("print", 5)), ray_env_get(ray_sym_intern("println", 7)),
                         ray_env_get(ray_sym_intern("show", 4)) };
-    int64_t nb = 0, nq = 0, probed = 0, bad = 0, grew = 0, own = 0, route_syms = 0;
-    char expr[256], q[384], m0[512], m1[512];
+    int64_t nb = 0, nq = 0, probed = 0, bad = 0, grew = 0, own = 0, route_syms = 0, valued = 0;
+    char expr[256], q[384], m0[512], m1[512], mv[512];
     for (int64_t ki = 0; ki < ray_len(keys); ki++) {
         ray_t* v = ((ray_t**)ray_data(vals))[ki];
         if (!v || v->type < RAY_UNARY || v->type > RAY_VARY) continue;
@@ -4525,7 +4529,7 @@ static test_result_t test_eval_empty_select_builtin_sweep(void) {
         for (size_t sh = 0; sh < sizeof shapes / sizeof shapes[0]; sh++) {
             if (sh == 1) snprintf(expr, sizeof expr, shapes[sh], name, cols[c], cols[c]);
             else snprintf(expr, sizeof expr, shapes[sh], name, cols[c]);
-            for (size_t rt = 0; rt < 2; rt++) {
+            for (size_t rt = 0; rt < nroutes; rt++) {
                 nq++;
                 snprintf(q, sizeof q, routes[rt], expr, "_SW1");
                 int r1 = sweep_eval_err(q, m1, sizeof m1);
@@ -4546,8 +4550,14 @@ static test_result_t test_eval_empty_select_builtin_sweep(void) {
                 snprintf(q4, sizeof q4, routes[rt], expr, "_SW4");
                 int r4 = sweep_eval_err(q4, NULL, 0);
                 if (!mine) {
-                    if (!r1 || !r4) own++;
+                    if (!r1 || !r4) own++;   /* as on dev */
                     continue;
+                }
+                if (r1 && r4 && strcmp(m0, m1) != 0) {
+                    /* the error a row of the run's own values gives, where
+                     * the rows' values raise another first */
+                    snprintf(q4, sizeof q4, routes[rt], expr, "_SWV");
+                    if (sweep_eval_err(q4, mv, sizeof mv) && !strcmp(m0, mv)) { valued++; continue; }
                 }
                 if (!r1 || !r4 || strcmp(m0, m1) != 0) {
                     bad++;
@@ -4558,17 +4568,45 @@ static test_result_t test_eval_empty_select_builtin_sweep(void) {
         }
     }
     ray_release(env);
-    ray_t* drop = ray_eval_str("(do (set _SW4 0) (set _SW1 0) (set _SW0 0))");
+    ray_t* drop = ray_eval_str("(do (set _SW4 0) (set _SW1 0) (set _SW0 0) (set _SWV 0))");
     if (drop && !RAY_IS_ERR(drop)) ray_release(drop);
-    fprintf(stderr, "  %lld builtins, %lld selects, %lld raised by the run over rows, "
-            "%lld by the route over no rows while rows answer, %lld add a symbol on their "
-            "route (a name the route makes: b_count, B8)\n",
-            (long long)nb, (long long)nq, (long long)probed, (long long)own, (long long)route_syms);
+    fprintf(stderr, "  %lld builtins, %lld %s, %lld raised by the run over rows (%lld with "
+            "the text of a row of its values, the rows' raising another first), %lld by the "
+            "route over no rows while rows answer, %lld add a symbol on their route (a name "
+            "the route makes: b_count, B8)\n",
+            (long long)nb, (long long)nq, what, (long long)probed, (long long)valued,
+            (long long)own, (long long)route_syms);
     TEST_ASSERT_FMT(nb > 100, "only %lld builtins", (long long)nb);
-    TEST_ASSERT_FMT(probed > 100, "only %lld selects raised by the run", (long long)probed);
-    TEST_ASSERT_FMT(bad == 0, "%lld of %lld selects raise over no rows only", (long long)bad, (long long)nq);
+    TEST_ASSERT_FMT(probed > 100, "only %lld %s raised by the run", (long long)probed, what);
+    TEST_ASSERT_FMT(bad == 0, "%lld of %lld %s raise over no rows only", (long long)bad,
+                    (long long)nq, what);
     TEST_ASSERT_FMT(grew == 0, "%lld of %lld runs over rows add a symbol", (long long)grew, (long long)nq);
     PASS();
+}
+
+static test_result_t test_eval_empty_select_builtin_sweep(void) {
+    static const char* const routes[] = { "(select {r: %s from: %s})",
+                                          "(select {r: %s from: %s by: k})" };
+    return empty_query_builtin_sweep(routes, 2, "selects");
+}
+
+/* The same over update, with by: and without, writing a new column and,
+ * under by:, the existing I64 column i, and over the count of a
+ * select and a delete whose where: is the expression (#2075): their plans
+ * over no rows evaluate nothing, or evaluate it over empty columns, which
+ * answer where a row raises.  The table is a value, so no named table is
+ * written. */
+static test_result_t test_eval_empty_update_builtin_sweep(void) {
+    static const char* const routes[] = { "(update {r: %s from: %s})",
+                                          "(update {r: %s from: %s by: k})",
+                                          "(update {i: %s from: %s by: k})" };
+    return empty_query_builtin_sweep(routes, 3, "updates");
+}
+
+static test_result_t test_eval_empty_count_delete_builtin_sweep(void) {
+    static const char* const routes[] = { "(count (select {where: %s from: %s}))",
+                                          "(delete {where: %s from: %s})" };
+    return empty_query_builtin_sweep(routes, 2, "counts and deletes");
 }
 
 /* ---- Test: temporal modulo by an integer literal lowers to the DAG ----
@@ -18326,6 +18364,8 @@ const test_entry_t lang_entries[] = {
     { "lang/eval/empty_probe_error_ownership", test_eval_empty_probe_error_ownership, lang_setup, lang_teardown },
     { "lang/substr/float_bounds_out_of_range", test_substr_float_bounds_out_of_range, lang_setup, lang_teardown },
     { "lang/eval/empty_select_builtin_sweep", test_eval_empty_select_builtin_sweep, lang_setup, lang_teardown },
+    { "lang/eval/empty_update_builtin_sweep", test_eval_empty_update_builtin_sweep, lang_setup, lang_teardown },
+    { "lang/eval/empty_count_delete_builtin_sweep", test_eval_empty_count_delete_builtin_sweep, lang_setup, lang_teardown },
     { "lang/eval/select_where_in_i64", test_eval_select_where_in_i64, lang_setup, lang_teardown },
     { "lang/eval/select_where_in_mixed_numeric", test_eval_select_where_in_mixed_numeric, lang_setup, lang_teardown },
     { "lang/eval/select_where_in_nulls", test_eval_select_where_in_nulls, lang_setup, lang_teardown },

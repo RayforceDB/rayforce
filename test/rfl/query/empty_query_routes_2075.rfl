@@ -1,0 +1,81 @@
+;; An update, with by: or without, a delete and the count of a select
+;; over no rows give the error the same query gives over rows when it
+;; follows from the expressions and the column types (#2075).  Their plans
+;; over no rows evaluate nothing, or evaluate a where: over empty columns,
+;; which answer where a row raises, so before the fix each answered.  The
+;; statement is run once more over a table of one row of each column's
+;; type, as a select's is (#2052): the error is the route's own, with the
+;; rows' text; a domain error, which needs the rows' values, is not raised,
+;; and valid queries keep their answers.
+
+(set T (table [b i f d y s g k] (list [true false true false] [3 1 4 1] [1.5 0.5 2.5 4.0] [2024.01.01 2024.01.02 2024.01.03 2024.01.04] ['x 'b 'ax 'b] (list "ax" "b" "xa" "b") ['p 'q 'p 'q] [1 2 3 4])))
+(set Z (take T 0))
+(set M (fn [q] (try (eval q) (fn [e] (at e 'msg)))))
+
+;; update by: over an empty table.
+(update {r: (+ s 1) from: T by: g}) !- type
+(update {r: (+ s 1) from: Z by: g}) !- type
+(update {r: (foo b) from: Z by: g}) !- name
+(M (quote (update {r: (+ s 1) from: Z by: g}))) -- (M (quote (update {r: (+ s 1) from: T by: g})))
+(M (quote (update {r: (foo b) from: Z by: g}))) -- (M (quote (update {r: (foo b) from: T by: g})))
+
+;; update by: writing an existing column with a value of another type:
+;; the run's table holds the columns the update writes.
+(set TA (table [a f k b] (list [5 7 9] [2.5 3.5 4.5] [1 1 2] [true false true])))
+(set ZA (take TA 0))
+(update {a: (+ f 0) from: TA by: k}) !- type
+(update {a: (+ f 0) from: ZA by: k}) !- type
+(update {a: (first f) from: ZA by: k}) !- type
+(update {b: (+ a 0) from: ZA by: k}) !- type
+(M (quote (update {a: (+ f 0) from: ZA by: k}))) -- (M (quote (update {a: (+ f 0) from: TA by: k})))
+(count (update {a: (+ a 1) from: ZA by: k})) -- 0
+(count (update {f: (+ f 1) from: ZA by: k})) -- 0
+
+;; update over an empty table.
+(update {r: (!= b "a") from: T}) !- type
+(update {r: (!= b "a") from: Z}) !- type
+(M (quote (update {r: (!= b "a") from: Z}))) -- (M (quote (update {r: (!= b "a") from: T})))
+(update {r: (+ s 1) from: Z where: (> k 1)}) !- type
+
+;; A named empty table: the error, and the table is not written.
+(set ZN (take T 0))
+(update {r: (+ s 1) from: 'ZN}) !- type
+(key ZN) -- (key T)
+(update {r: (+ i 1) from: 'ZN})
+(key ZN) -- [b i f d y s g k r]
+
+;; The count of a select whose where: is judged over no rows.
+(count (select {from: T where: (== (upper i) 'a)})) !- type
+(count (select {from: Z where: (== (upper i) 'a)})) !- type
+(M (quote (count (select {from: Z where: (== (upper i) 'a)})))) -- (M (quote (count (select {from: T where: (== (upper i) 'a)}))))
+
+;; A delete whose where: over empty columns answers, where a row raises.
+(delete {from: T where: (== (+ d "a") 1)}) !- type
+(delete {from: Z where: (== (+ d "a") 1)}) !- type
+(M (quote (delete {from: Z where: (== (+ d "a") 1)}))) -- (M (quote (delete {from: T where: (== (+ d "a") 1)})))
+(set ZD (take T 0))
+(delete {from: 'ZD where: (== (+ d "a") 1)}) !- type
+(count ZD) -- 0
+
+;; Valid queries over no rows keep their answers and types.
+(count (update {r: (+ i 1) from: Z by: g})) -- 0
+(at (update {r: (+ i 1) from: Z}) 'r) -- (as 'I64 [])
+(update {r: (prior - i) from: T})
+(count (update {r: (prior - i) from: Z})) -- 0
+(count (update {r: (prior - i) from: Z by: g})) -- 0
+(at (update {r: (as 'SYM (concat s "zq2075")) from: Z}) 'r) -- (as 'SYM [])
+(count (select {from: Z where: (> i 1)})) -- 0
+(count (select {from: Z where: (> i 1)})) -- (count (select {from: T where: (> i 99)}))
+(count (delete {from: Z where: (> i 1)})) -- 0
+
+;; A domain error needs the rows' values: no row, no error.
+(update {r: (prior i) from: T by: g}) !- domain
+(count (update {r: (prior i) from: Z by: g})) -- 0
+
+;; An effect is not run by the run over one row: an update whose clause
+;; has one answers as before and runs it as often as before.
+(set C2075 0)
+(set E2075 (fn [x] (do (set C2075 (+ C2075 1)) (+ x "a"))))
+(set C0 (do (count (update {r: (E2075 b) from: Z})) C2075))
+(count (update {r: (E2075 b) from: Z})) -- 0
+C2075 -- (* 2 C0)
