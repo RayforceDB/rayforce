@@ -2050,6 +2050,41 @@ ray_t* ray_count_distinct_per_group(ray_t* src, const int64_t* row_gid,
  * null, errors pass through).  See agg.c. */
 ray_t* ray_timespan_of_f64_atom(ray_t* r);
 ray_t* ray_timespan_of_f64_vec(ray_t* col);
+/* The type a time-series op's run gives on a flat vector of type `t`, or 0
+ * when the run refuses `t` or `opcode` is not one of them (collection.c). */
+int8_t ray_ts_result_type(uint16_t opcode, int8_t t);
+/* ray_ts_result_type for opcode OP_LAG .. OP_MDEV and t > 0, remembered:
+ * entry [opcode - OP_LAG][t] is filled from ray_ts_result_type the first
+ * time it is asked and read with one load after that.  0 is "not asked
+ * yet" or a refusal, which ask ray_ts_result_type again (collection.c). */
+extern uint8_t g_ts_result_memo[OP_MDEV - OP_LAG + 1][128];
+static inline __attribute__((always_inline)) int8_t ray_ts_result_type_memo(uint16_t opcode, int8_t t) {
+    uint8_t* e = &g_ts_result_memo[opcode - OP_LAG][(uint8_t)t & 127];
+    int8_t r = (int8_t)__atomic_load_n(e, __ATOMIC_RELAXED);
+    if (__builtin_expect(r != 0, 1)) return r;
+    r = ray_ts_result_type(opcode, t);
+    if (r > 0) __atomic_store_n(e, (uint8_t)r, __ATOMIC_RELAXED);
+    return r;
+}
+/* The element type a node's value has when it runs, known without running
+ * it (#2064).  Meaningful only while the node has OP_FLAG_RUN_TYPE: pad[0]
+ * means other things on other nodes (an OP_SCAN keeps its table there).
+ * Set with ray_op_note_run_type on: a time-series step ray_lazy_append adds
+ * over a value of known type, and the OP_CONST vector a shared value
+ * settles to (> 0: the type); and the step a time-series builtin's call
+ * starts over a non-empty vector (< 0: minus the vector's type, the
+ * step's input, from which ray_lazy_append works out the step's type
+ * when it extends it). */
+#define OP_RUN_TYPE(op) (*(int8_t*)&(op)->pad[0])
+static inline void ray_op_note_run_type(ray_op_t* op, int8_t t) {
+    OP_RUN_TYPE(op) = t;
+    op->flags |= OP_FLAG_RUN_TYPE;
+}
+/* The error a time-series op's run raises on a flat vector of type `t`,
+ * or NULL when it accepts `t` (collection.c). */
+ray_t* ray_ts_input_error(uint16_t opcode, int8_t t);
+/* The error sum, avg and prod raise on element type `t`, or NULL (agg.c). */
+ray_t* agg_input_error(uint16_t op, int8_t t);
 
 /* Parallel exact median per group via ray_pool_dispatch_n.  idx_buf is
  * the group-contiguous row-index layout produced by the upstream

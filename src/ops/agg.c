@@ -760,6 +760,27 @@ bool ray_zone_int_sum128(ray_t* x, int64_t* hi_out, uint64_t* lo_out, int64_t* n
     return true;
 }
 
+/* The error sum, avg and prod give for an element type their admission
+ * (agg_type_admitted, which their runs apply too) refuses, or NULL when
+ * `t` is admitted or `op` is not one of them.  The call on a vector, a
+ * column reference (colref_answer) and a reduction appended to a lazy
+ * time-series value (ray_lazy_append, #2064) raise it. */
+ray_t* agg_input_error(uint16_t op, int8_t t) {
+    switch (op) {
+    case OP_SUM:
+        if (agg_type_admitted(OP_SUM, t)) return NULL;
+        return ray_error("type", "sum expects a numeric or time-duration vector, got %s", ray_type_name(t));
+    case OP_AVG:
+        if (agg_type_admitted(OP_AVG, t)) return NULL;
+        return ray_error("type", "avg expects a numeric or temporal vector, got %s", ray_type_name(t));
+    case OP_PROD:
+        if (agg_type_admitted(OP_PROD, t)) return NULL;
+        return ray_error("type", "prod expects a numeric vector, got %s", ray_type_name(t));
+    default:
+        return NULL;
+    }
+}
+
 /* (at tbl 'col) of an encoded slot is a column-reference lazy
  * (collection.c).  The builtins below answer it as they answer the column:
  * on its bound source (ray_reduce_src: the directory, or range reads), with
@@ -780,14 +801,8 @@ static ray_t* colref_answer(ray_t* x, uint16_t op, bool* done) {
     int8_t t = src.type;
     bool edge = op == OP_FIRST || op == OP_LAST;
     switch (op) {
-    case OP_SUM:
-        if (!agg_type_admitted(OP_SUM, t)) r = ray_error("type", "sum expects a numeric or time-duration vector, got %s", ray_type_name(t));
-        break;
-    case OP_AVG:
-        if (!agg_type_admitted(OP_AVG, t)) r = ray_error("type", "avg expects a numeric or temporal vector, got %s", ray_type_name(t));
-        break;
-    case OP_PROD:
-        if (!agg_type_admitted(OP_PROD, t)) r = ray_error("type", "prod expects a numeric vector, got %s", ray_type_name(t));
+    case OP_SUM: case OP_AVG: case OP_PROD:
+        r = agg_input_error(op, t);
         break;
     case OP_ALL: case OP_ANY:
         if (!agg_numeric_flat_type(t)) r = ray_error("type", op == OP_ALL ? "all expects a numeric vector, got %s"
@@ -983,7 +998,8 @@ ray_t* ray_sum_fn(ray_t* x) {
     if (ray_is_vec(x)) {
         /* Canonical admission: numeric + TIME (duration); DATE/TIMESTAMP are
          * absolute points and SYM/STR/GUID are non-numeric → type error. */
-        if (!agg_type_admitted(OP_SUM, x->type)) return ray_error("type", "sum expects a numeric or time-duration vector, got %s", ray_type_name(x->type));
+        ray_t* bad = agg_input_error(OP_SUM, x->type);
+        if (bad) return bad;
         /* Integer columns with per-chunk sums in their zone index. */
         if (x->type == RAY_I64 || x->type == RAY_I32 || x->type == RAY_I16 || x->type == RAY_U8) {
             int64_t zs, zn;
@@ -1057,8 +1073,8 @@ ray_t* ray_prod_fn(ray_t* x) {
     if (RAY_IS_PARTED(x->type)) return agg_parted_prod(x);
     if (ray_is_atom(x)) { ray_retain(x); return x; }
     if (ray_is_vec(x)) {
-        if (!agg_type_admitted(OP_PROD, x->type))
-            return ray_error("type", "prod expects a numeric vector, got %s", ray_type_name(x->type));
+        ray_t* bad = agg_input_error(OP_PROD, x->type);
+        if (bad) return bad;
         AGG_VEC_VIA_DAG(x, ray_prod);
     }
     if (!is_list(x)) return ray_error("type", "prod expects a numeric vector, atom, or list, got %s", ray_type_name(x->type));
@@ -1271,7 +1287,8 @@ ray_t* ray_avg_fn(ray_t* x) {
     if (ray_is_vec(x)) {
         /* Canonical admission: numeric + temporal (→ F64); SYM/STR/GUID are
          * non-numeric → type error (the DAG path otherwise averaged raw ids). */
-        if (!agg_type_admitted(OP_AVG, x->type)) return ray_error("type", "avg expects a numeric or temporal vector, got %s", ray_type_name(x->type));
+        ray_t* bad = agg_input_error(OP_AVG, x->type);
+        if (bad) return bad;
         /* Integer columns with per-chunk sums: the exact 128-bit total is
          * what the row-wise reduction computes too, so the answers agree
          * bit for bit. */

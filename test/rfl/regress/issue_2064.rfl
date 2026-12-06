@@ -1,0 +1,40 @@
+;; #2064: a builtin appended to a lazy time-series value raised its type
+;; error only when the value ran, so a thrown-away chain such as
+;; (do (sums (lag Y)) 5) answered 5 where (do (sums Y) 5) raises.  The
+;; append now works out the earlier steps' output type from the run's own
+;; type rule and raises where the step is written, with the error the step
+;; gives on a vector of that type.
+(set Y (as 'SYM ["a" "b"]))
+(set D [2024.01.01 2024.01.02])
+(set P (as 'TIMESPAN [1 2]))
+(set M (fn [e] (at e 'msg)))
+
+;; the issue's forms
+(do (sums (lag Y)) 5) !- type
+(do (sum (lag Y)) 5) !- type
+(do (deltas (lag Y)) 5) !- type
+(do (mavg 2 (fills D)) 5) !- type
+((fn [x] (do (sums (lag x)) 5)) Y) !- type
+(try (do (sums (lag Y)) 5) M) -- "sums expects a numeric vector, got SYM"
+(try (do (mavg 2 (fills D)) 5) M) -- "mavg expects a numeric vector, got DATE"
+
+;; a reduction gives the error the call on a vector gives
+(try (do (sum (lag Y)) 5) M) -- "sum expects a numeric or time-duration vector, got SYM"
+(try (do (avg (fills Y)) 5) M) -- "avg expects a numeric or temporal vector, got SYM"
+(try (do (prod (avgs P)) 5) M) -- "prod expects a numeric vector, got TIMESPAN"
+(try (sum (lag D)) M) -- "sum expects a numeric or time-duration vector, got DATE"
+
+;; the step later in a longer chain, and a value the chain shares
+(try (do (sums (lead (lag Y))) 5) M) -- "sums expects a numeric vector, got SYM"
+(try (do (prds (mavg 2 P)) 5) M) -- "prds expects a numeric vector, got TIMESPAN"
+(set A (lag Y))
+(try (do (sums A) 5) M) -- "sums expects a numeric vector, got SYM"
+
+;; chains the run takes still answer, with the type each step gives
+(sums (lag [1 2 3])) -- [0 1 3]
+(sum (avgs P)) -- (as 'TIMESPAN 3)
+(avg (mavg 2 P)) -- (as 'TIMESPAN 2)
+(sums (differ Y)) -- [1 2]
+(deltas (lag D)) -- [0Ni 0Ni]
+(do (sums (deltas (lag D))) 5) -- 5
+(prds (avgs (as 'TIMESPAN []))) -- (as 'F64 [])
