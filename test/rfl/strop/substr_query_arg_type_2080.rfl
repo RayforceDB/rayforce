@@ -1,0 +1,108 @@
+;; substr in a query takes its start and length as the direct call does:
+;; an integer or F64 atom, or an I64, I32 or F64 vector of one value or one
+;; per row, a float read as its integer.  Anything else is the direct
+;; call's type error on every route, a vector of another length its length
+;; error, and a value is never read as a type it is not (#2080).
+(set T (table [s y n f h k] (list (list "ax" "b" "xa" "b") ['ax 'b 'xa 'b] [1 2 3 4] [1.0 2.0 1.0 2.0] (as 'I16 [1 2 1 2]) [1 2 1 2])))
+
+;; A string, a symbol or a date: the type error.
+(substr (list "ax" "b") "a" "b") !- type
+(update {r: (substr s "a" "b") from: T}) !- type
+(select {r: (substr s "a" "b") from: T}) !- type
+(select {r: (substr y "a" "b") from: T}) !- type
+(update {r: (substr y "a" "b") from: T}) !- type
+(update {r: (substr s 1 "b") from: T by: n}) !- type
+(select {r: (substr s 1 'b) from: T}) !- type
+(select {from: T where: (== (substr y "a" 1) 'a)}) !- type
+
+;; A vector of a type the direct call refuses, written or a column: its
+;; type error, in the direct call and on every query route.
+(substr ['ax 'b 'xa 'b] (as 'I16 [1 2 1 2]) 1) !- type
+(select {r: (substr y h 1) from: T}) !- type
+(update {r: (substr y h 1) from: T}) !- type
+(select {r: (substr y h 1) from: T by: k}) !- type
+(select {from: T where: (== (substr y h 1) 'a)}) !- type
+(select {r: (substr s [true false true false] 1) from: T}) !- type
+(select {r: (substr s (as 'I16 [2]) 1) from: T}) !- type
+
+;; A vector of another length than the column.
+(substr ['ax 'b 'xa 'b] [1 2] 1) !- length
+(select {r: (substr s [1 2] 1) from: T}) !- length
+(select {r: (substr y [1 2 3 4 5] 1) from: T by: k}) !- length
+
+;; An integer atom of any width: the substring of its value, also where
+;; the query hands it over as a vector of it.
+(at (select {r: (substr y 1 (as 'I16 1)) from: T}) 'r) -- ['a 'b 'x 'b]
+(at (select {r: (substr s 1 (as 'I16 1)) from: T}) 'r) -- (list "a" "b" "x" "b")
+(at (update {r: (substr y 1 (as 'U8 1)) from: T}) 'r) -- ['a 'b 'x 'b]
+(at (select {r: (substr y 1 true) from: T}) 'r) -- ['a 'b 'x 'b]
+(at (select {r: (substr y 1 (as 'I32 1)) from: T by: n}) 'r) -- (list ['a] ['b] ['x] ['b])
+(at (select {r: (substr y (as 'I16 (+ 1 1)) 1) from: T}) 'r) -- ['x ' 'a ']
+(count (select {from: T where: (== (substr y 1 (as 'I16 1)) 'x)})) -- 1
+(substr ['ax 'b 'xa 'b] [1 2 3 4] (as 'I16 1)) -- ['a ' ' ']
+(substr ['ax 'b 'xa 'b] (as 'I32 2) 1) -- ['x ' 'a ']
+(substr ['ax 'b 'xa 'b] 1 (as 'I32 0Nl)) -- [' ' ' ']
+(set B (table [s] (list (take (list "abcdefgh") 3000))))
+(distinct (at (select {r: (substr s 1 (as 'I16 2)) from: B}) 'r)) -- (list "ab")
+
+;; An F64 vector: its integers, in the direct call, under by: and over a
+;; SYM column as over a STR column; a null float gives an empty result.
+(at (select {r: (substr y f 1) from: T}) 'r) -- ['a ' 'x ']
+(at (select {r: (substr s f 1) from: T}) 'r) -- (list "a" "" "x" "")
+(at (select {r: (substr y [2.0 1.0 2.0 1.0] 1) from: T}) 'r) -- ['x 'b 'a 'b]
+(substr ['ax 'b 'xa 'b] [2.0 1.0 2.0 1.0] 1) -- ['x 'b 'a 'b]
+(substr (at T (quote s)) [2.7 1.0 2.0 1.0] 1) -- (list "x" "b" "a" "b")
+(substr ['ax 'b 'xa 'b] [1.0] [0Nf]) -- [' ' ' ']
+(substr (at T (quote s)) [2.0 0Nf 1.0 0Nf] 1) -- (list "x" "" "x" "")
+(at (select {r: (substr y f 1) from: T by: k}) 'r) -- (list ['a 'x] [' '])
+
+;; I64 and I32 starts and lengths, and F64 atoms, answer as before.
+(at (select {r: (substr s n 1) from: T}) 'r) -- (list "a" "" "" "")
+(at (select {r: (substr y n 1) from: T}) 'r) -- ['a ' ' ']
+(at (select {r: (substr y 2 5) from: T}) 'r) -- ['x ' 'a ']
+(at (select {r: (substr s 2.0 1) from: T}) 'r) -- (list "x" "" "a" "")
+(at (update {r: (substr s 1 1) from: T}) 'r) -- (list "a" "b" "x" "b")
+
+;; A float beyond the int64 range is the largest or most negative integer,
+;; as that integer answers: 1e300 starts past the end, -1e300 at the first
+;; byte, and a length either way takes the rest, as a negative length does.
+;; Atoms and vectors, on every route.
+(set Q (table [s y f g] (list (list "abcd" "efgh") ['abcd 'efgh] [1e300 -1e300] ['p 'q])))
+(substr "abcd" 1e300 2) -- ""
+(substr "abcd" -1e300 2) -- "ab"
+(substr "abcd" 2 1e300) -- "bcd"
+(substr "abcd" 2 -1e300) -- "bcd"
+(substr 'abcd -1e300 2) -- 'ab
+(substr (at Q 's) [1e300 -1e300] 2) -- (list "" "ef")
+(substr (at Q 'y) [1e300 -1e300] 2) -- [' 'ef]
+(substr (at Q 's) 2 [1e300 -1e300]) -- (list "bcd" "fgh")
+(at (select {r: (substr s f 2) from: Q}) 'r) -- (list "" "ef")
+(at (select {r: (substr y f 2) from: Q}) 'r) -- [' 'ef]
+(at (update {r: (substr s f 2) from: Q}) 'r) -- (list "" "ef")
+(at (select {r: (substr s f 2) from: Q by: g}) 'r) -- (list (list "") (list "ef"))
+(at (select {r: (substr s -1e300 2) from: Q}) 'r) -- (list "ab" "ef")
+(at (select {r: (substr y 1e300 2) from: Q}) 'r) -- [' ']
+(at (select {r: (substr s (neg 1e300) 2) from: Q by: g}) 'r) -- (list (list "ab") (list "ef"))
+
+;; A NaN start or length is a null: an atom, a one-value vector, a vector
+;; per row, and a constant the query computes, on every route.
+(substr "abcd" 0Nf 2) -- ""
+(substr "abcd" 2 0Nf) -- ""
+(substr (at Q 's) [0Nf] 2) -- (list "" "")
+(substr (at Q 'y) 1 [0Nf]) -- [' ']
+(substr (at Q 's) [0Nf 2.0] 2) -- (list "" "fg")
+(at (select {r: (substr s 0Nf 2) from: Q}) 'r) -- (list "" "")
+(at (select {r: (substr y 1 0Nf) from: Q}) 'r) -- [' ']
+(at (select {r: (substr s (+ 0Nf 1.0) 2) from: Q}) 'r) -- (list "" "")
+(at (select {r: (substr y (+ 0Nf 1.0) 2) from: Q by: g}) 'r) -- (list [' ] [' ])
+(at (update {r: (substr s 1 (* 0Nf 2.0)) from: Q}) 'r) -- (list "" "")
+
+;; A reduction written in place is forced and read by its value: the direct
+;; call and by: answer as select and update do.
+(substr "abcd" (sum [1 1]) 2) -- "bc"
+(substr (at Q 's) (sum [1 1]) (max [1 2])) -- (list "bc" "fg")
+(at (select {r: (substr s (sum [1 1]) 2) from: Q by: g}) 'r) -- (list (list "ab") (list "ef"))
+(at (select {r: (substr s (count s) 1) from: Q by: g}) 'r) -- (list (list "a") (list "e"))
+
+;; One text for a start or length of the wrong kind, with an atom text too.
+(try (substr "ab" [1] 1) (fn [e] (at e 'msg))) -- (try (substr "ab" "x" 1) (fn [e] (at e 'msg)))

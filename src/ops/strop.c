@@ -188,7 +188,8 @@ static bool intish_atom_value(ray_t* x, int64_t* out) {
         *out = as_i64(x);
         return true;
     case -RAY_F64:
-        *out = (int64_t)x->f64;
+        /* NaN (a null) passes as 0: substr_atom tests nulls first */
+        if (!substr_f64_count(x->f64, out)) *out = 0;
         return true;
     default:
         return false;
@@ -204,6 +205,7 @@ static bool substr_count_arg_ok(ray_t* x) {
     if (!ray_is_vec(x)) return false;
     switch (x->type) {
     case RAY_I64: case RAY_I32:
+    case RAY_F64:                /* each float as its integer, as the atom */
         return true;
     default:
         return false;
@@ -314,7 +316,7 @@ static ray_t* substr_atom(ray_t* str, ray_t* start_obj, ray_t* len_obj) {
      * 1-based->0-based `start - 1` below: a null integer atom is INT64_MIN,
      * so the subtraction would be signed-overflow undefined behaviour
      * (reported by UBSan at this line). */
-    if (RAY_ATOM_IS_NULL(start_obj) || RAY_ATOM_IS_NULL(len_obj)) {
+    if (RAY_ATOM_IS_NULL(start_obj) || RAY_ATOM_IS_NULL(len_obj)) {   /* NaN included */
         if (is_sym) {
             int64_t sid = ray_sym_intern("", 0);
             return sid >= 0 ? ray_sym(sid) : ray_error("oom", NULL);
@@ -323,9 +325,9 @@ static ray_t* substr_atom(ray_t* str, ray_t* start_obj, ray_t* len_obj) {
     }
 
     if (!intish_atom_value(start_obj, &start))
-        return ray_error("type", "substr: start must be an integer atom");
+        return ray_error("type", "substr: start must be a number atom or an I64, I32 or F64 vector");
     if (!intish_atom_value(len_obj, &amount))
-        return ray_error("type", "substr: length must be an integer atom");
+        return ray_error("type", "substr: length must be a number atom or an I64, I32 or F64 vector");
 
     int64_t st = start - 1;
     if (st < 0) st = 0;
@@ -345,16 +347,39 @@ static ray_t* substr_atom(ray_t* str, ray_t* start_obj, ray_t* len_obj) {
     return ray_str(sp + st, (size_t)amount);
 }
 
+static ray_t* substr_impl(ray_t* str, ray_t* start, ray_t* len);
+
+/* A lazy start or length (a reduction written in place, (sum n)) is
+ * forced first, as a query forces it, and then read by its value.  The
+ * arguments are borrowed and ray_lazy_materialize consumes its argument:
+ * force an owned reference (as ray_str_find_fn). */
 ray_t* ray_substr_fn(ray_t** args, int64_t n) {
     if (n != 3)
         return ray_error("arity", "substr: expected 3 args, got %lld", (long long)n);
-    ray_t* str = args[0];
-    ray_t* start = args[1];
-    ray_t* len = args[2];
+    ray_t* bound[2] = { args[1], args[2] };
+    bool owned[2] = { false, false };
+    for (int i = 0; i < 2; i++) {
+        if (!bound[i] || !ray_is_lazy(bound[i])) continue;
+        ray_retain(bound[i]);
+        ray_t* v = ray_lazy_materialize(bound[i]);
+        if (!v || RAY_IS_ERR(v)) {
+            if (i == 1 && owned[0]) ray_release(bound[0]);
+            return v ? v : ray_error("oom", NULL);
+        }
+        bound[i] = v;
+        owned[i] = true;
+    }
+    ray_t* out = substr_impl(args[0], bound[0], bound[1]);
+    for (int i = 0; i < 2; i++)
+        if (owned[i]) ray_release(bound[i]);
+    return out;
+}
+
+static ray_t* substr_impl(ray_t* str, ray_t* start, ray_t* len) {
     if (!substr_count_arg_ok(start))
-        return ray_error("type", "substr: start must be an integer atom or I64/I32 vector");
+        return ray_error("type", "substr: start must be a number atom or an I64, I32 or F64 vector");
     if (!substr_count_arg_ok(len))
-        return ray_error("type", "substr: length must be an integer atom or I64/I32 vector");
+        return ray_error("type", "substr: length must be a number atom or an I64, I32 or F64 vector");
 
     if (ray_is_lazy(str)) {
         /* a handle to extend in place: str, or a fresh one when str is
