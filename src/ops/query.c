@@ -1083,7 +1083,62 @@ static bool dag_unary_numeric_name(const char* name, size_t len) {
     return false;
 }
 
-static dag_binary_ctor resolve_binary_dag(int64_t sym_id) {
+/* Inside a query a column hides a user's global of the same name: does a
+ * column of `tbl` (NULL: no table) hide the global name `id`, which no
+ * lexical local hides in turn?  in and not-in themselves are not asked:
+ * like + and within, the builtin wins over a column of its name on the
+ * planned route, as on dev. */
+static bool member_col_hides(ray_t* tbl, int64_t id) {
+    return tbl && tbl->type == RAY_TABLE && ray_table_slot(tbl, id) && !ray_env_get_lexical_local(id);
+}
+
+/* Is `id` the name in or not-in itself? */
+static inline __attribute__((always_inline)) bool member_own_name(int64_t id) {
+    /* Interned once per symbol-table epoch (sym.h): ids do not survive a
+     * re-init of the runtime. */
+    static _Thread_local int64_t in_id, not_in_id;
+    static _Thread_local uint64_t epoch;
+    if (__builtin_expect(epoch != ray_sym_epoch() || !epoch, 0)) {
+        in_id = ray_sym_intern("in", 2);
+        not_in_id = ray_sym_intern("not-in", 6);
+        epoch = ray_sym_epoch();
+    }
+    return id == in_id || id == not_in_id;
+}
+
+/* The membership builtin the name `id` calls, judged by its function
+ * object: in or not-in when a global binds the name directly to it and
+ * neither a frame's binding of the name nor a column of `tbl` (which a
+ * query binds before the globals) hides it, the names in and not-in
+ * themselves excepted; NULL otherwise, a dotted path included.
+ * in_atom_head_fn and the lowering of an alias ask it alike. */
+static inline __attribute__((always_inline))
+ray_t* (*member_global_fn(int64_t id, ray_t* tbl))(ray_t*, ray_t*) {
+    ray_t* fn = ray_env_get_global(id);
+    if (!fn || fn->type != RAY_BINARY) return NULL;
+    if (__VM && __VM->scope_depth > __VM->scope_base && ray_env_get(id) != fn) return NULL;
+    const void* f = (const void*)(uintptr_t)fn->i64;
+    if (f != (const void*)ray_in_eval_fn && f != (const void*)ray_not_in_fn) return NULL;
+    /* an alias a column hides is the column; the builtins' own names are
+     * taken by name: one bit test unless an alias shares the name's bit */
+    if (__builtin_expect((__atomic_load_n(&g_env_member_alias_mask, __ATOMIC_ACQUIRE) >> ((uint64_t)id & 63)) & 1, 0) &&
+        !member_own_name(id) && member_col_hides(tbl, id))
+        return NULL;
+    return f == (const void*)ray_in_eval_fn ? ray_in_eval_fn : ray_not_in_fn;
+}
+
+/* The DAG constructor of in or not-in for an alias of it over `tbl` (the
+ * names member_global_fn takes); NULL otherwise. */
+__attribute__((noinline))
+static dag_binary_ctor resolve_member_alias_dag(int64_t sym_id, ray_t* tbl) {
+    ray_t* (*f)(ray_t*, ray_t*) = member_global_fn(sym_id, tbl);
+    return f == ray_in_eval_fn ? ray_in : f == ray_not_in_fn ? ray_not_in : NULL;
+}
+
+/* The DAG constructor a binary head names; `tbl`, the table the query
+ * reads (NULL when there is none), decides whether a column hides an
+ * alias of in. */
+static dag_binary_ctor resolve_binary_dag(int64_t sym_id, ray_t* tbl) {
     ray_t* s = ray_sym_str(sym_id);
     if (!s) return NULL;
     const char* name = ray_str_ptr(s);
@@ -1118,6 +1173,12 @@ static dag_binary_ctor resolve_binary_dag(int64_t sym_id) {
     } else if (len == 8) {
         if (memcmp(name, "str-find", 8) == 0) return ray_str_find_op;
     }
+    /* another name bound to in or not-in, judged by the function object it
+     * holds, as the evaluator resolves it: lowered as the builtin is, so an
+     * alias answers as `in` written by its name (#2065).  One bit test
+     * unless g_env_member_mask sets the name's bit. */
+    if (__builtin_expect((__atomic_load_n(&g_env_member_mask, __ATOMIC_ACQUIRE) >> ((uint64_t)sym_id & 63)) & 1, 0))
+        return resolve_member_alias_dag(sym_id, tbl);
     return NULL;
 }
 
@@ -2399,7 +2460,7 @@ static int temporal_extract_builtin_field(int64_t id) {
 }
 
 bool ray_query_rowwise_builtin(int64_t id) {
-    if (resolve_unary_dag(id) || resolve_binary_dag(id) || resolve_agg_opcode(id)) return true;
+    if (resolve_unary_dag(id) || resolve_binary_dag(id, NULL) || resolve_agg_opcode(id)) return true;
     if (temporal_extract_builtin_field(id) >= 0) return true;
     /* Forms compile_expr_dag lowers by name rather than through a table. */
     /* reverse/asc/desc reorder a column but keep every row of it. */
@@ -3757,7 +3818,7 @@ static ray_op_t* compile_expr_dag_node(ray_graph_t* g, ray_t* expr) {
                     default: return NULL;
                 }
             }
-            dag_binary_ctor ctor = resolve_binary_dag(fn_sym);
+            dag_binary_ctor ctor = resolve_binary_dag(fn_sym, g->table);
             if (ctor) {
                 ray_op_t* left = compile_expr_dag(g, elems[1]);
                 if (!left) return NULL;
@@ -6216,7 +6277,8 @@ static void qt_free_agg(ray_t* e, qt_ctx_t* c) {
 
 /* The call `e` of three, its first argument naming no column: a call of
  * in or not-in, judged by the function object its head holds? */
-static ray_t* (*in_atom_head_fn(ray_t* h))(ray_t*, ray_t*);
+static ray_t* (*in_atom_head_fn_any(ray_t* h))(ray_t*, ray_t*);
+static inline ray_t* (*in_atom_head_fn(ray_t* h, ray_t* tbl))(ray_t*, ray_t*);
 
 /* The heads a gate may look up: only a global name bound directly to in
  * or not-in takes the rule (in_atom_head_fn), and such a name has its bit
@@ -6227,7 +6289,7 @@ static inline uint64_t in_atom_gate_mask(void) {
 
 __attribute__((noinline))
 static void qt_in_atom(ray_t* h, qt_ctx_t* c) {
-    if (in_atom_head_fn(h)) { qt_saw(c, QT_IN_ATOM); c->in_mask = 0; }
+    if (in_atom_head_fn(h, c->tbl)) { qt_saw(c, QT_IN_ATOM); c->in_mask = 0; }
     else c->no_in = h->i64;   /* the next call it heads asks no more */
 }
 
@@ -8392,7 +8454,7 @@ static bool idiom_sort_arg_ok(ray_t* a, ray_t* tbl, int depth) {
         ray_env_has_lexical_local(h->i64) || tbl_has_col(tbl, h->i64)) return false;
     ray_t* fn = ray_env_get(h->i64);
     if (!fn || fn->type < RAY_UNARY || fn->type > RAY_VARY) return false;
-    if (a->len == 2 ? !resolve_unary_dag(h->i64) : !resolve_binary_dag(h->i64)) return false;
+    if (a->len == 2 ? !resolve_unary_dag(h->i64) : !resolve_binary_dag(h->i64, tbl)) return false;
     bool vec = false;   /* at least one operand a vector: atoms alone give an atom */
     for (int64_t i = 1; i < a->len; i++) {
         if (ray_is_atom(el[i]) && el[i]->type != -RAY_SYM) continue;
@@ -26637,7 +26699,7 @@ static bool update_in_call(ray_t** el, ray_t* tbl, upd_in_gate_t* g) {
         for (int64_t k = 0; ids && k < sch->len; k++)
             if (ids[k] == el[1]->i64) return false;
     }
-    if (in_atom_head_fn(el[0])) { g->found = true; g->mask = 0; return true; }
+    if (in_atom_head_fn(el[0], tbl)) { g->found = true; g->mask = 0; return true; }
     g->no_in = el[0]->i64;
     return false;
 }
@@ -27614,11 +27676,12 @@ static ray_t* query_count_atoms(ray_t* dict, ray_t* tbl) {
 
 /* The membership builtin `h` heads, judged by its function object: a
  * global name bound directly to in or not-in, as the evaluator resolves
- * it; NULL for any other head, a dotted path or a name only a frame binds
- * to the builtin included (those keep the per-row answer).  The gates ask
- * it only of a head whose bit g_env_member_mask sets. */
+ * it; NULL for any other head, a dotted path, a name only a frame binds to
+ * the builtin and an alias a column of `tbl` hides included (those keep
+ * the per-row answer).  The gates ask it only of a head whose bit
+ * g_env_member_mask sets. */
 __attribute__((noinline))
-static ray_t* (*in_atom_head_fn(ray_t* h))(ray_t*, ray_t*) {
+static ray_t* (*in_atom_head_fn_any(ray_t* h))(ray_t*, ray_t*) {
     if (!h || h->type != -RAY_SYM || (h->attrs & ATTR_QUOTED)) return NULL;
     int64_t id = h->i64;
     /* a global name bound directly to the builtin, which no frame's
@@ -27628,6 +27691,16 @@ static ray_t* (*in_atom_head_fn(ray_t* h))(ray_t*, ray_t*) {
     if (__VM && __VM->scope_depth > __VM->scope_base && ray_env_get(id) != fn) return NULL;
     const void* f = (const void*)(uintptr_t)fn->i64;
     return f == (const void*)ray_in_eval_fn ? ray_in_eval_fn : f == (const void*)ray_not_in_fn ? ray_not_in_fn : NULL;
+}
+/* The same over `tbl`: an alias a column of `tbl` hides is the column
+ * (member_col_hides), asked only when an alias has the name's bit. */
+static inline ray_t* (*in_atom_head_fn(ray_t* h, ray_t* tbl))(ray_t*, ray_t*) {
+    ray_t* (*f)(ray_t*, ray_t*) = in_atom_head_fn_any(h);
+    if (__builtin_expect(f != NULL &&
+                         ((__atomic_load_n(&g_env_member_alias_mask, __ATOMIC_ACQUIRE) >> ((uint64_t)h->i64 & 63)) & 1), 0) &&
+        !member_own_name(h->i64) && member_col_hides(tbl, h->i64))
+        return NULL;
+    return f;
 }
 
 /* Does `e` read a row's value outside an aggregate: a column's name,
@@ -27968,7 +28041,7 @@ static ray_t* in_atom_walk(in_atom_ctx_t* x, ray_t* e, int64_t at, int* n, int d
     ray_t** el = (ray_t**)ray_data(e);
     ray_t* h = el[0];
     if (head_calls_user_fn(h) || walk_keeps_form(h)) { ray_retain(e); return e; }
-    ray_t* (*mf)(ray_t*, ray_t*) = e->len == 3 ? in_atom_head_fn(h) : NULL;
+    ray_t* (*mf)(ray_t*, ray_t*) = e->len == 3 ? in_atom_head_fn(h, x->tbl) : NULL;
     int64_t ref;
     ray_t* a = mf ? el[1] : NULL;
     if (a && !ray_env_has_lexical_local(h->i64) &&

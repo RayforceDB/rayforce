@@ -378,11 +378,23 @@ used as a `where:` filter
 ([#2008](https://github.com/RayforceDB/rayforce/issues/2008)).
 
 The rule is taken by `in`, `not-in` and any global name bound directly to
-either, `(set myin in)`, inside a function too. A name a function's
+either, `(set myin in)`, inside a function too. Such a name is judged by the
+function it holds, so it answers as `in` or `not-in` written by name,
+beside any other output and under `by:` and `where:`, over a table with no
+column named `in` or `not-in`
+([#2065](https://github.com/RayforceDB/rayforce/issues/2065)). A name a function's
 parameter or a `let` binds to `in`, and a dict path that holds it
 (`ns.f` with `ns` a dict), keep the answer as before: a written atom gives
 one row and a computed one is compared with each row in a select, and an
-update writes the whole column's answer.
+update writes the whole column's answer. Inside a query a column hides a
+global of the same name, so a global alias named like a column of the
+queried table is that column, not `in`: with a column `s` and
+`(set s in)`, `(s n [1 2])` and `(s 'x n)` call the column, a `type` error
+as `(s 0)` is, alone, beside other outputs, under `by:` and in an update
+alike. `in` and `not-in` themselves are taken by their names, as `+` is:
+over a table with a column named `in`, `(in 1 n)` is still the membership
+in a keyless select, an update and a `where:`; under `by:` the head is
+that column, a `type` error, as before.
 
 ### Filtering with `where:`
 

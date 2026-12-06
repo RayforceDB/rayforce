@@ -251,6 +251,72 @@ static test_result_t test_lambda_self_sym_per_runtime(void) {
     PASS();
 }
 
+/* The membership rule asks whether a head is the name in or not-in itself
+ * by symbol id, and those ids belong to the runtime: a sym file loaded
+ * before the builtins register moves them.  Over a table with a column
+ * named in, an alias of in whose id shares in's mask bit makes the head in
+ * ask that question; with an id kept from an earlier runtime it would read
+ * the column as hiding in, and (in 1 n) would give one row instead of the
+ * membership spread over the rows (#2065). */
+static bool member_reinit_round(int64_t* in_id) {
+    *in_id = ray_sym_intern("in", 2);
+    char alias[32];
+    for (int i = 0; i < 4096; i++) {
+        int n = snprintf(alias, sizeof(alias), "member_alias_%d", i);
+        if (ray_sym_intern(alias, (size_t)n) % 64 == *in_id % 64) break;
+    }
+    char src[512];
+    snprintf(src, sizeof(src),
+             "(do (set %s in) (set ui (table [in n] (list [1 2 3] [1 2 3])))"
+             " (at (select {r: (in 1 n) from: ui}) 'r))", alias);
+    ray_t* r = ray_eval_str(src);
+    bool ok = r && !RAY_IS_ERR(r) && r->type == RAY_BOOL && ray_len(r) == 3;
+    for (int64_t i = 0; ok && i < 3; i++) ok = ((const uint8_t*)ray_data(r))[i] == 1;
+    if (r) { if (RAY_IS_ERR(r)) ray_error_free(r); else ray_release(r); }
+    return ok;
+}
+static test_result_t test_member_own_name_per_runtime(void) {
+    char* dir = make_tmpdir();
+    TEST_ASSERT_NOT_NULL(dir);
+    char path[256];
+    snprintf(path, sizeof(path), "%s/pad.sym", dir);
+    FILE* f = fopen(path, "wb");
+    TEST_ASSERT_NOT_NULL(f);
+    uint32_t magic = 0x4C525453U;  /* STR_LIST_MAGIC */
+    int64_t count = 37;
+    fwrite(&magic, sizeof(magic), 1, f);
+    fwrite(&count, sizeof(count), 1, f);
+    for (int64_t i = 0; i < count; i++) {
+        char name[32];   /* id 0 is the empty symbol in every runtime */
+        uint32_t len = i ? (uint32_t)snprintf(name, sizeof(name), "member_pad_%d", (int)i) : 0;
+        fwrite(&len, sizeof(len), 1, f);
+        fwrite(name, 1, len, f);
+    }
+    fclose(f);
+
+    int64_t ids[2];
+    bool ok[2];
+    for (int pass = 0; pass < 2; pass++) {
+        ray_err_t err = RAY_OK;
+        ray_runtime_t* rt = pass ? ray_runtime_create_with_sym_err(path, &err)
+                                 : ray_runtime_create(0, NULL);
+        TEST_ASSERT_NOT_NULL(rt);
+        TEST_ASSERT_EQ_I((int)err, (int)RAY_OK);
+        ok[pass] = member_reinit_round(&ids[pass]);
+        ray_runtime_destroy(rt);
+    }
+    unlink(path);
+    char lock_path[320];
+    snprintf(lock_path, sizeof(lock_path), "%s.lk", path);
+    unlink(lock_path);
+    rmdir(dir);
+    free(dir);
+    TEST_ASSERT_TRUE(ids[0] != ids[1]);
+    TEST_ASSERT_TRUE(ok[0]);
+    TEST_ASSERT_TRUE(ok[1]);
+    PASS();
+}
+
 /* A compiled call runs in an exec area its thread's VM owns: the first call
  * allocates it, every outermost call after it reuses it, and the VM frees it
  * when the runtime goes.  A call nested through a builtin (a lambda mapping
@@ -1870,6 +1936,7 @@ const test_entry_t runtime_entries[] = {
     { "runtime/create_with_sym_corrupt_file", test_create_with_sym_corrupt_file, NULL, NULL },
     { "runtime/create_with_sym_load_preserves_user_ids", test_create_with_sym_load_preserves_user_ids, NULL, NULL },
     { "runtime/lambda_self_sym_per_runtime", test_lambda_self_sym_per_runtime, NULL, NULL },
+    { "runtime/member_own_name_per_runtime", test_member_own_name_per_runtime, NULL, NULL },
     { "runtime/vm_exec_area_freed_with_runtime", test_vm_exec_area_freed_with_runtime, NULL, NULL },
     { "runtime/create_with_sym_oversized_file", test_create_with_sym_oversized_file, NULL, NULL },
     { "runtime/oom_sentinel_is_well_formed", test_oom_sentinel_is_well_formed, NULL, NULL },
