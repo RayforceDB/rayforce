@@ -784,7 +784,7 @@ static const ray_sig_entry_t own_sigs[] = {
      "Approximate k nearest neighbours through an HNSW index"},
     {"replace", "(replace <text: str or sym> <from: str or sym> <to: str or sym>)",
      "Replace all occurrences of a string/symbol atom. An empty `to` deletes each match; an empty `from` matches nothing and returns the input"},
-    {"substr", "(substr <text: str or sym> <start: int, or I64/I32 vector> <length: int, or I64/I32 vector>)",
+    {"substr", "(substr <text: str or sym> <start: number, or I64/I32/F64 vector> <length: number, or I64/I32/F64 vector>)",
      "Substring by 1-based start and length; 0 clamps to start"},
     {".mem.ts", "(.mem.ts <expr>)",
      "Evaluate once and return result, time, allocation, peak-memory, result-size, and worker statistics as a dict"},

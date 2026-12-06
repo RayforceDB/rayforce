@@ -28,6 +28,7 @@
 #include <rayforce.h>
 #include <rayforce.h>
 #include "mem/heap.h"
+#include <math.h>
 #include "store/part.h"
 #include "store/splay.h"
 #include "store/serde.h"
@@ -4333,6 +4334,51 @@ static test_result_t test_eval_select_fill_dag_admission(void) {
     TEST_ASSERT_NOT_NULL(c);
     TEST_ASSERT_TRUE(c->type == -RAY_BOOL && c->b8);
     ray_release(c);
+    PASS();
+}
+
+/* ---- #2080: a float start or length beyond the int64 range ----
+ * A float start or length of substr is read as its integer; one beyond the
+ * int64 range, an infinity included, is the largest or the most negative
+ * integer, as that integer answers: +inf starts past the end, -inf at the
+ * first byte, and an infinite length takes the rest.  The language turns an
+ * infinity into the float null, so the values are bound from C.  Atoms and
+ * F64 vectors, in the direct call and in a select, over STR and SYM. */
+static test_result_t test_substr_float_bounds_out_of_range(void) {
+    ray_t* v = ray_vec_new(RAY_F64, 4);
+    TEST_ASSERT_TRUE(v && !RAY_IS_ERR(v));
+    v->len = 4;
+    double* d = (double*)ray_data(v);
+    d[0] = INFINITY; d[1] = -INFINITY; d[2] = 1e300; d[3] = -1e300;
+    ray_t* pi = ray_f64(INFINITY);
+    ray_t* ni = ray_f64(-INFINITY);
+    TEST_ASSERT_EQ_I(ray_env_set(ray_sym_intern("_SBV", 4), v), RAY_OK);
+    TEST_ASSERT_EQ_I(ray_env_set(ray_sym_intern("_SBP", 4), pi), RAY_OK);
+    TEST_ASSERT_EQ_I(ray_env_set(ray_sym_intern("_SBN", 4), ni), RAY_OK);
+    ray_release(v);
+    ray_release(pi);
+    ray_release(ni);
+    static const char* const checks[] = {
+        "(== (substr \"abcd\" _SBP 2) \"\")",
+        "(== (substr \"abcd\" _SBN 2) \"ab\")",
+        "(== (substr \"abcd\" 2 _SBP) \"bcd\")",
+        "(== (substr \"abcd\" 2 _SBN) \"bcd\")",
+        "(== (substr 'abcd _SBN 2) 'ab)",
+        "(all (== (substr [\"abcd\" \"efgh\" \"ijkl\" \"mnop\"] _SBV 2) [\"\" \"ef\" \"\" \"mn\"]))",
+        "(all (== (substr ['abcd 'efgh 'ijkl 'mnop] _SBV 2) ['  'ef '  'mn]))",
+        "(all (== (substr ['abcd 'efgh 'ijkl 'mnop] 2 _SBV) ['bcd 'fgh 'jkl 'nop]))",
+        "(all (== (at (select {r: (substr s _SBV 2) from: (table [s] (list (list \"abcd\" \"efgh\" \"ijkl\" \"mnop\")))}) 'r) (list \"\" \"ef\" \"\" \"mn\")))",
+        "(all (== (at (select {r: (substr s _SBN 2) from: (table [s] (list ['abcd 'efgh]))}) 'r) ['ab 'ef]))",
+    };
+    for (size_t i = 0; i < sizeof checks / sizeof checks[0]; i++) {
+        ray_t* r = ray_eval_str(checks[i]);
+        TEST_ASSERT_FMT(r && !RAY_IS_ERR(r), "%s: %s", checks[i], ray_error_msg());
+        TEST_ASSERT_FMT(r->type == -RAY_BOOL && r->u8, "%s: not true", checks[i]);
+        ray_release(r);
+    }
+    TEST_ASSERT_EQ_I(ray_env_set(ray_sym_intern("_SBV", 4), NULL), RAY_OK);
+    TEST_ASSERT_EQ_I(ray_env_set(ray_sym_intern("_SBP", 4), NULL), RAY_OK);
+    TEST_ASSERT_EQ_I(ray_env_set(ray_sym_intern("_SBN", 4), NULL), RAY_OK);
     PASS();
 }
 
@@ -18144,6 +18190,7 @@ const test_entry_t lang_entries[] = {
     { "lang/eval/select_temporal_diff_admission", test_eval_select_temporal_diff_admission, lang_setup, lang_teardown },
     { "lang/eval/select_partition_key_temporal_int", test_eval_select_partition_key_temporal_int, lang_setup, lang_teardown },
     { "lang/eval/empty_probe_error_ownership", test_eval_empty_probe_error_ownership, lang_setup, lang_teardown },
+    { "lang/substr/float_bounds_out_of_range", test_substr_float_bounds_out_of_range, lang_setup, lang_teardown },
     { "lang/eval/select_where_in_i64", test_eval_select_where_in_i64, lang_setup, lang_teardown },
     { "lang/eval/select_where_in_mixed_numeric", test_eval_select_where_in_mixed_numeric, lang_setup, lang_teardown },
     { "lang/eval/select_where_in_nulls", test_eval_select_where_in_nulls, lang_setup, lang_teardown },

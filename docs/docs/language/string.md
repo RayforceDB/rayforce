@@ -110,7 +110,7 @@ Transforms string or symbol atoms and vectors. `trim` removes leading and traili
 
 **`(substr str start len)`** — variadic · atom/vector · lazy-aware
 
-Extracts a substring using a 1-based start position and a length. Start values below 1 clamp to the first byte. Negative lengths consume through the end. `start` and `len` may be integer atoms or `I64`/`I32` vectors for vector inputs.
+Extracts a substring using a 1-based start position and a length. Start values below 1 clamp to the first byte. Negative lengths consume through the end. `start` and `len` may be integer or `F64` atoms, or `I64`, `I32` or `F64` vectors for vector inputs, with one value or one per element. A float is read as its integer, as `2.7` is `2`, and a null float as a null, which gives an empty result; a float beyond the `I64` range is read as the largest or most negative integer, so `1e300` starts past the end and `-1e300` at the first byte. A start or length computed in place, such as `(sum n)`, is read by its value. Anything else, such as a string, a date or an `I16` vector, is a `type` error, and a vector of another length is a `length` error. A query takes them the same way: a column of `I16`, `U8` or `BOOL` is a `type` error there too, while an atom such as `(as 'I16 2)` is its value.
 
 ```lisp
 (substr "abcdef" 2 3)

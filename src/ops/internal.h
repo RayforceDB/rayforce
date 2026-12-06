@@ -111,6 +111,18 @@ void ray_test_cancel_at_poll(uint32_t nth);
 static inline bool ray_cancel_poll(void) { return ray_interrupted(); }
 #endif
 
+/* A float start or length of substr as the integer it is read as: false
+ * for NaN, which is a null.  A float beyond the int64 range is the largest
+ * or the most negative non-null integer, as that integer start or length
+ * answers, so the conversion is defined and `start - 1` cannot overflow. */
+static inline bool substr_f64_count(double d, int64_t* out) {
+    if (d != d) return false;
+    if (d >= 9223372036854775807.0) *out = INT64_MAX;          /* 2^63 and up */
+    else if (d <= -9223372036854775807.0) *out = -INT64_MAX;   /* -2^63 and down */
+    else *out = (int64_t)d;
+    return true;
+}
+
 /* Shared strict parser for launcher flags and .sys.args.  When core_count is
  * true, values are limited to the heap registry's total worker capacity. */
 int parse_sys_int_arg(const char* s, bool nonnegative, bool core_count,

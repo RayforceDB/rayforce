@@ -2310,7 +2310,7 @@ static bool substr_scalar_arg(ray_t* v, int64_t* out) {
         case -RAY_I16:  *out = (int64_t)v->i16; return true;
         case -RAY_U8:
         case -RAY_BOOL: *out = (int64_t)v->u8; return true;
-        case -RAY_F64:  *out = (int64_t)v->f64; return true;
+        case -RAY_F64:  return substr_f64_count(v->f64, out);   /* NaN: null */
         default: return false;
         }
     }
@@ -2322,7 +2322,7 @@ static bool substr_scalar_arg(ray_t* v, int64_t* out) {
     case RAY_I16:  *out = (int64_t)((int16_t*)ray_data(v))[0]; return true;
     case RAY_U8:
     case RAY_BOOL: *out = (int64_t)((uint8_t*)ray_data(v))[0]; return true;
-    case RAY_F64:  *out = (int64_t)((double*)ray_data(v))[0]; return true;
+    case RAY_F64:  return substr_f64_count(((double*)ray_data(v))[0], out);   /* NaN: null */
     default: return false;
     }
 }
@@ -2334,7 +2334,12 @@ static bool substr_scalar_arg(ray_t* v, int64_t* out) {
  * here; the per-row vector case is handled inline via ray_vec_is_null. */
 static bool substr_scalar_is_null(ray_t* v) {
     if (!v) return false;
-    if (ray_is_atom(v)) return RAY_ATOM_IS_NULL(v);
+    if (ray_is_atom(v))
+        return RAY_ATOM_IS_NULL(v) || (v->type == -RAY_F64 && v->f64 != v->f64);
+    if (ray_is_vec(v) && v->len == 1 && v->type == RAY_F64) {
+        double d = ((double*)ray_data(v))[0];
+        if (d != d) return true;
+    }
     if (ray_is_vec(v) && v->len == 1 && ray_vec_may_have_nulls(v))
         return ray_vec_is_null(v, 0);
     return false;
@@ -2372,10 +2377,49 @@ static inline bool substr_arg_at(const substr_arg_t* a, int64_t r, int64_t* out)
     if (!a->v) { *out = a->scalar; return true; }
     if (a->i64) { int64_t x = a->i64[r]; if (x == NULL_I64) return false; *out = x; return true; }
     if (a->i32) { int32_t x = a->i32[r]; if (x == NULL_I32) return false; *out = (int64_t)x; return true; }
-    double d = a->f64[r];
-    if (d != d) return false;
-    *out = (int64_t)d;
-    return true;
+    return substr_f64_count(a->f64[r], out);
+}
+
+/* substr's start or length `v`, the value of the op tree `id`, as the
+ * builtin takes it, into *a: an integer or F64 atom, or an I64, I32 or
+ * F64 vector of one value or one per row (a float read as its integer,
+ * NaN as null).  An op tree of one value (an atom
+ * constant, an expression over atoms, a reduction) is that atom, though
+ * the query may hand it over as a vector of it ((as 'I16 1) is an I16
+ * vector of the column's length).  Anything else is the builtin's type
+ * error, and a vector of another length a length error, so no value is
+ * read as a type it is not.  NULL when *a is set. */
+static ray_t* substr_arg_check(ray_graph_t* g, uint32_t id, ray_t* v, int64_t nrows,
+                               const char* which, substr_arg_t* a) {
+    memset(a, 0, sizeof(*a));
+    if (ray_is_vec(v) && v->len >= 1 && op_tree_is_atom(g, id)) {
+        if (ray_vec_may_have_nulls(v) && ray_vec_is_null(v, 0)) { a->all_null = true; return NULL; }
+        const void* d = ray_data(v);
+        switch (v->type) {
+        case RAY_I64:  a->scalar = ((const int64_t*)d)[0]; return NULL;
+        case RAY_I32:  a->scalar = ((const int32_t*)d)[0]; return NULL;
+        case RAY_I16:  a->scalar = ((const int16_t*)d)[0]; return NULL;
+        case RAY_U8:
+        case RAY_BOOL: a->scalar = ((const uint8_t*)d)[0]; return NULL;
+        case RAY_F64:
+            if (!substr_f64_count(((const double*)d)[0], &a->scalar)) a->all_null = true;
+            return NULL;
+        default: break;
+        }
+    } else if (ray_is_atom(v)) {
+        switch (v->type) {
+        case -RAY_I64: case -RAY_I32: case -RAY_I16: case -RAY_U8: case -RAY_BOOL: case -RAY_F64:
+            if (substr_arg_init(v, nrows, a)) return NULL;
+            break;
+        default: break;
+        }
+    } else if (ray_is_vec(v) && (v->type == RAY_I64 || v->type == RAY_I32 || v->type == RAY_F64)) {
+        if (v->len != 1 && v->len != nrows)
+            return ray_error("length", "substr: %s has %lld values for %lld rows",
+                             which, (long long)v->len, (long long)nrows);
+        if (substr_arg_init(v, nrows, a)) return NULL;
+    }
+    return ray_error("type", "substr: %s must be a number atom or an I64, I32 or F64 vector", which);
 }
 
 /* Substring of a STR column as descriptors over the column's own pool:
@@ -2401,11 +2445,16 @@ static void substr_view_fn(void* vctx, uint32_t worker_id, int64_t lo, int64_t h
     substr_view_ctx_t* c = (substr_view_ctx_t*)vctx;
     bool null_seen = false, range_seen = false;
     uint64_t pooled = 0;
+    /* scalar bounds are read once, not per row */
+    bool scalar = !c->start.v && !c->len.v && !c->start.all_null && !c->len.all_null;
     for (int64_t i = lo; i < hi; i++) {
         ray_str_t* d = &c->dst[i];
         memset(d, 0, sizeof(*d));
         int64_t st, ln;
-        if (!substr_arg_at(&c->start, i, &st) || !substr_arg_at(&c->len, i, &ln)) {
+        if (scalar) {
+            st = c->start.scalar;
+            ln = c->len.scalar;
+        } else if (!substr_arg_at(&c->start, i, &st) || !substr_arg_at(&c->len, i, &ln)) {
             null_seen = true;
             continue;
         }
@@ -2447,13 +2496,13 @@ bool ray_str_view_should_compact(uint64_t pooled_bytes, int64_t pool_len) {
     return pool_len > 0 && pooled_bytes * 8 < (uint64_t)pool_len;
 }
 
-static ray_t* substr_str_view(ray_t* input, ray_t* start_v, ray_t* len_v) {
+static ray_t* substr_str_view(ray_t* input, const substr_arg_t* start, const substr_arg_t* len) {
     if (!input || input->type != RAY_STR) return NULL;
     int64_t nrows = input->len;
     substr_view_ctx_t ctx;
     memset(&ctx, 0, sizeof(ctx));
-    if (!substr_arg_init(start_v, nrows, &ctx.start)) return NULL;
-    if (!substr_arg_init(len_v, nrows, &ctx.len)) return NULL;
+    ctx.start = *start;
+    ctx.len = *len;
 
     ray_t* result = ray_vec_new(RAY_STR, nrows);
     if (!result || RAY_IS_ERR(result)) return result ? result : ray_error("oom", NULL);
@@ -2517,10 +2566,19 @@ ray_t* exec_substr(ray_graph_t* g, ray_op_t* op) {
     int64_t nrows = input->len;
     bool is_str = (input->type == RAY_STR);
 
+    /* start and length as the builtin takes them (substr_arg_check) */
+    substr_arg_t sa, la;
+    ray_t* bad = substr_arg_check(g, op_child(g, op, 1)->id, start_v, nrows, "start", &sa);
+    if (!bad) bad = substr_arg_check(g, ext->third_in, len_v, nrows, "length", &la);
+    if (RAY_UNLIKELY(bad)) {
+        ray_release(input); ray_release(start_v); ray_release(len_v);
+        return bad;
+    }
+
     if (is_str) {
         /* Descriptors over the column's own pool, for every scalar / per-row
          * combination of start and length that reads as an integer. */
-        ray_t* view = substr_str_view(input, start_v, len_v);
+        ray_t* view = substr_str_view(input, &sa, &la);
         if (view) {
             ray_release(input);
             ray_release(start_v);
@@ -2543,48 +2601,9 @@ ray_t* exec_substr(ray_graph_t* g, ray_op_t* op) {
     const char* str_pool = NULL;
     if (is_str) str_resolve(input, &str_elems, &str_pool);
 
-    /* start_v and len_v may be atom scalars or vectors.
-     * Handle RAY_I32 vectors correctly (read as int32_t, not int64_t). */
-    int64_t s_scalar = 0, l_scalar = 0;
-    const int64_t* s_data = NULL;
-    const int64_t* l_data = NULL;
-    const int32_t* s_data_i32 = NULL;
-    const int32_t* l_data_i32 = NULL;
-    if (start_v->type == -RAY_I64) s_scalar = start_v->i64;
-    else if (start_v->type == -RAY_F64) s_scalar = (int64_t)start_v->f64;
-    else if (start_v->len == 1) {
-        if (start_v->type == RAY_F64)
-            s_scalar = (int64_t)((double*)ray_data(start_v))[0];
-        else if (start_v->type == RAY_I32)
-            s_scalar = (int64_t)((int32_t*)ray_data(start_v))[0];
-        else
-            s_scalar = ((int64_t*)ray_data(start_v))[0];
-    }
-    else if (start_v->type == RAY_I32) s_data_i32 = (const int32_t*)ray_data(start_v);
-    else s_data = (const int64_t*)ray_data(start_v);
-    if (len_v->type == -RAY_I64) l_scalar = len_v->i64;
-    else if (len_v->type == -RAY_F64) l_scalar = (int64_t)len_v->f64;
-    else if (len_v->len == 1) {
-        if (len_v->type == RAY_F64)
-            l_scalar = (int64_t)((double*)ray_data(len_v))[0];
-        else if (len_v->type == RAY_I32)
-            l_scalar = (int64_t)((int32_t*)ray_data(len_v))[0];
-        else
-            l_scalar = ((int64_t*)ray_data(len_v))[0];
-    }
-    else if (len_v->type == RAY_I32) l_data_i32 = (const int32_t*)ray_data(len_v);
-    else l_data = (const int64_t*)ray_data(len_v);
-
-    /* A scalar (whole-column) null start or length makes every result row
-     * null.  The per-row check below only inspects the vector (s_data /
-     * l_data) case, so a scalar NULL_I64 start would otherwise reach the
-     * `s_scalar - 1` subtraction and overflow (signed-overflow UB). */
-    bool s_all_null = !s_data && !s_data_i32 && substr_scalar_is_null(start_v);
-    bool l_all_null = !l_data && !l_data_i32 && substr_scalar_is_null(len_v);
-
     /* A SYM column cut at scalar bounds: once per code (sym_map_by_code). */
-    if (!is_str && !s_all_null && !l_all_null && !s_data && !s_data_i32 && !l_data && !l_data_i32) {
-        sym_map_op_t m = { .opc = OP_SUBSTR, .st = s_scalar - 1 < 0 ? 0 : s_scalar - 1, .ln = l_scalar };
+    if (!is_str && !sa.all_null && !la.all_null && !sa.v && !la.v) {
+        sym_map_op_t m = { .opc = OP_SUBSTR, .st = sa.scalar - 1 < 0 ? 0 : sa.scalar - 1, .ln = la.scalar };
         ray_t* res = NULL;
         int rc = sym_map_column(input, &m, &res);
         if (rc != 0) {
@@ -2597,9 +2616,8 @@ ray_t* exec_substr(ray_graph_t* g, ray_op_t* op) {
     for (int64_t i = 0; i < nrows; i++) {
         /* Propagate null — from input, start, or length */
         /* STR input has no null; start/len are I64 and can be null. */
-        if (s_all_null || l_all_null ||
-            ((s_data || s_data_i32) && ray_vec_is_null((ray_t*)start_v, i)) ||
-            ((l_data || l_data_i32) && ray_vec_is_null((ray_t*)len_v, i))) {
+        int64_t st, ln;
+        if (!substr_arg_at(&sa, i, &st) || !substr_arg_at(&la, i, &ln)) {
             if (is_str) {
                 result = ray_str_vec_append_take(result, "", 0);
                 if (RAY_IS_ERR(result)) break;
@@ -2617,8 +2635,7 @@ ray_t* exec_substr(ray_graph_t* g, ray_op_t* op) {
         } else {
             sym_elem(input, i, &sp, &sl);
         }
-        int64_t st = (s_data ? s_data[i] : s_data_i32 ? (int64_t)s_data_i32[i] : s_scalar) - 1; /* 1-based → 0-based */
-        int64_t ln = l_data ? l_data[i] : l_data_i32 ? (int64_t)l_data_i32[i] : l_scalar;
+        st -= 1; /* 1-based → 0-based */
         if (st < 0) st = 0;
         if ((size_t)st >= sl) {
             if (is_str) {
