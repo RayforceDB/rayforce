@@ -107,8 +107,10 @@
 (cols (select {from: g by: sym f: (if (> (count price) 1) 1 0)})) -- [sym f]
 ;; `try` evaluates its body in its own scope: decided per group as well
 (at (select {from: g by: sym n: (count price) f: (try (+ n 1) 0)}) 'f) -- [3 2 2]
-;; an output that is not one value per group is reported, not dropped
-(select {from: g by: sym f: (at (sum price) 0)}) !- domain
+;; an output that is not one value per group is reported, not dropped: at
+;; of each group's sum is the direct call's type error, as an alias of at
+;; and update give it (#2106)
+(select {from: g by: sym f: (at (sum price) 0)}) !- type
 ;; grouped shadowing: outside an aggregate the alias wins ...
 (at (select {from: g by: sym price: (sum price) p2: (+ price 1)}) 'p2) -- [161 281 421]
 ;; ... but inside an aggregate's argument a name that is a source column

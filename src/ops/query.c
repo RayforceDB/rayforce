@@ -1369,23 +1369,58 @@ static ray_t* agg_head_fn(int64_t sym_id) {
     return v ? v : ray_env_get_global(sym_id);
 }
 
+/* Which of the builtins that read only one argument row by row a head
+ * holds (agg_head_reads_group_args, #2106): HEAD_READS_FIRST for substr,
+ * replace and str-find, HEAD_READS_TESTED for in and not-in,
+ * HEAD_READS_INDEX for at, HEAD_READS_ALL for every other function.
+ * These are builtins that ray_query_rowwise_builtin counts as reading
+ * rows elementwise but that read one argument whole: a builtin added to
+ * one list is checked against the other. */
+enum { HEAD_READS_ALL = 0, HEAD_READS_FIRST, HEAD_READS_TESTED, HEAD_READS_INDEX,
+       HEAD_READS_UNREAD = 0xFF /* not asked yet: read on the first question */ };
+static uint8_t head_reads_of_fn(const ray_t* fn) {
+    if (!fn || RAY_IS_ERR(fn) || fn->type < RAY_UNARY || fn->type > RAY_VARY) return HEAD_READS_ALL;
+    const void* f = (const void*)(uintptr_t)fn->i64;
+    if (f == (const void*)ray_substr_fn || f == (const void*)ray_replace_fn ||
+        f == (const void*)ray_str_find_fn)
+        return HEAD_READS_FIRST;
+    if (f == (const void*)ray_in_eval_fn || f == (const void*)ray_not_in_fn) return HEAD_READS_TESTED;
+    if (f == (const void*)ray_at_fn) return HEAD_READS_INDEX;
+    return HEAD_READS_ALL;
+}
+
+/* Planning asks about one head many times (is_agg_expr and its ~40
+ * callers): what the function a name holds is, as an aggregate kernel and
+ * as a reader of its arguments, is cached per name for as long as the
+ * frames and the globals it was read from have not moved, as
+ * ray_env_resolve_compiled caches a resolution, so a repeated question is
+ * a few compares. */
+typedef struct { int64_t sym; uint64_t fe, ge; uint16_t op; uint8_t reads; } head_cache_t;
+enum { AGG_CACHE_BITS = 6 };
+static _Thread_local head_cache_t g_head_cache[1 << AGG_CACHE_BITS];
+static __attribute__((noinline)) head_cache_t* head_cache_fill(head_cache_t* e, int64_t sym_id,
+                                                               uint64_t ge) {
+    e->sym = sym_id; e->fe = g_frame_epoch; e->ge = ge;
+    e->op = agg_kernel_of_fn(agg_head_fn(sym_id)); e->reads = HEAD_READS_UNREAD;
+    return e;
+}
+static inline __attribute__((always_inline)) head_cache_t* head_cache_entry(int64_t sym_id) {
+    uint32_t h = (uint32_t)(((uint64_t)sym_id * UINT64_C(0x9E3779B97F4A7C15)) >> (64 - AGG_CACHE_BITS));
+    uint64_t ge = atomic_load_explicit(&g_global_epoch, memory_order_relaxed);
+    head_cache_t* e = &g_head_cache[h];
+    if (e->sym == sym_id && e->fe == g_frame_epoch && e->ge == ge) return e;
+    return head_cache_fill(e, sym_id, ge);
+}
+
 /* The aggregate kernel of the function the name `sym_id` holds (#1814): an
  * aggregate is recognised by the RAY_FN_AGGR builtin a name holds, not by
  * its spelling.  An alias, a parameter or a let holding sum is sum; a name
  * rebound to another function is that function; a lambda is none. */
-static uint16_t resolve_agg_opcode(int64_t sym_id) {
-    /* Planning asks about one head many times (is_agg_expr and its ~40
-     * callers): the answer is cached per name for as long as the frames and
-     * the globals it was read from have not moved, as ray_env_resolve_compiled
-     * caches a resolution, so a repeated question is a few compares. */
-    enum { AGG_CACHE_BITS = 6 };
-    static _Thread_local struct { int64_t sym; uint64_t fe, ge; uint16_t op; } cache[1 << AGG_CACHE_BITS];
-    uint32_t h = (uint32_t)(((uint64_t)sym_id * UINT64_C(0x9E3779B97F4A7C15)) >> (64 - AGG_CACHE_BITS));
-    uint64_t ge = atomic_load_explicit(&g_global_epoch, memory_order_relaxed);
-    if (cache[h].sym == sym_id && cache[h].fe == g_frame_epoch && cache[h].ge == ge) return cache[h].op;
-    uint16_t op = agg_kernel_of_fn(agg_head_fn(sym_id));
-    cache[h].sym = sym_id; cache[h].fe = g_frame_epoch; cache[h].ge = ge; cache[h].op = op;
-    return op;
+static uint16_t resolve_agg_opcode(int64_t sym_id) { return head_cache_entry(sym_id)->op; }
+static uint8_t resolve_head_reads(int64_t sym_id) {
+    head_cache_t* e = head_cache_entry(sym_id);
+    if (e->reads == HEAD_READS_UNREAD) e->reads = head_reads_of_fn(agg_head_fn(sym_id));
+    return e->reads;
 }
 
 /* The two above, for the readers that plan a query over their source
@@ -6122,6 +6157,50 @@ static bool agg_arg_is_text(ray_t* a) {
  * only those the grouping DAG serves. */
 static bool expr_helper_is_sym_concat_pair(ray_t* e, ray_t* tbl);
 static bool helper_call_is_sym_concat_pair(ray_t* e, ray_t** el, int64_t n, ray_t* tbl);
+/* Is `a`, holding no aggregate, a text atom: one written in place, or a
+ * name bound to one that is no column?  (A symbol is no source at reads:
+ * at raises on it on every route.) */
+static bool agg_arg_text_atom(ray_t* a, ray_t* tbl) {
+    if (!a) return false;
+    if (a->type == -RAY_STR) return true;
+    if (a->type != -RAY_SYM || (a->attrs & ATTR_QUOTED) || ray_sym_is_dotted(a->i64) ||
+        tbl_has_col(tbl, a->i64)) return false;
+    ray_t* v = ray_env_get(a->i64);
+    return v && !RAY_IS_ERR(v) && v->type == -RAY_STR;
+}
+
+/* Is `expr` a call whose head holds a builtin that the by: post-pass would
+ * give the groups' aggregates in an argument it does not read row by row?
+ * Over the n groups' result each aggregate is the column of every group's
+ * value, which only an argument read row by row takes as each group's own.
+ * The builtins below read one argument so; with an aggregate elsewhere the
+ * output keeps the per-group evaluation, which gives each the direct call
+ * on its group, as an alias of the builtin or a lambda written in place
+ * already does (#2106):
+ *  - substr, replace, str-find: the first argument (the text, the
+ *    haystack): an aggregate beside a first argument holding none;
+ *  - in, not-in: the tested side: an aggregate in the set;
+ *  - at: the index of a vector: an aggregate in the source, or beside a
+ *    source that is a text atom, whose characters it picks. */
+static __attribute__((noinline, cold)) bool agg_head_reads_group_args(ray_t** el, int64_t n,
+                                                                       ray_t* tbl, uint8_t reads) {
+    bool reads_group = false;
+    switch (reads) {
+    case HEAD_READS_FIRST:
+        if (expr_contains_agg(el[1])) return false;
+        for (int64_t i = 2; i < n && !reads_group; i++) reads_group = expr_contains_agg(el[i]) != 0;
+        break;
+    case HEAD_READS_TESTED:
+        reads_group = n == 3 && expr_contains_agg(el[2]);
+        break;
+    case HEAD_READS_INDEX:
+        reads_group = n == 3 && ((agg_arg_text_atom(el[1], tbl) && expr_contains_agg(el[2])) ||
+                                 expr_contains_agg(el[1]));
+        break;
+    default: break;
+    }
+    return reads_group;
+}
 static ray_t* agg_arith_rewrite(ray_t* expr, ray_t* tbl,
                                 ray_t** hexprs, int64_t* hnames,
                                 int* n_hidden, int cap, int* ok, bool any_agg) {
@@ -6181,6 +6260,13 @@ static ray_t* agg_arith_rewrite(ray_t* expr, ray_t* tbl,
         !(el[0]->attrs & ATTR_QUOTED) && agg_arith_head_is_control(el[0]->i64) &&
         !(any_agg && ray_is_cond_fn(walk_head_form(el[0]))))
         { *ok = 0; return NULL; }
+    /* such a builtin keeps the per-group evaluation (#2106) */
+    if (RAY_UNLIKELY(n >= 3) && !any_agg && el[0] && el[0]->type == -RAY_SYM &&
+        !(el[0]->attrs & ATTR_QUOTED)) {
+        uint8_t reads = resolve_head_reads(el[0]->i64);
+        if (RAY_UNLIKELY(reads != HEAD_READS_ALL) && agg_head_reads_group_args(el, n, tbl, reads))
+            { *ok = 0; return NULL; }
+    }
     /* Over the group result each hidden aggregate is a column of per-group
      * values, so only an elementwise head reads it as each group's own:
      * (til (count v)) is each group's til (#1429), not til of the column
@@ -16539,6 +16625,18 @@ static ray_t* nonagg_first_last_hidden(ray_t* e, ray_t* tbl, idx_feeder_fn feede
 static ray_t* rw_if_cells_check(ray_t* expr, ray_t* tbl, ray_t* res);
 static ray_t* rw_cells_as_temporal(ray_t* res, int8_t tt);
 
+/* Is `expr` a call of and or or, with two operands or more, by the
+ * function its head holds?  Its answer is a boolean (B8) per group. */
+static bool expr_is_and_or_call(ray_t* expr) {
+    if (!expr || expr->type != RAY_LIST || (expr->attrs & ATTR_QUOTED) || expr->len < 3) return false;
+    ray_t* h = ((ray_t**)ray_data(expr))[0];
+    if (!h || h->type != -RAY_SYM || (h->attrs & ATTR_QUOTED)) return false;
+    ray_t* fn = ray_env_get_head(h->i64);
+    if (!fn || RAY_IS_ERR(fn) || fn->type != RAY_VARY) return false;
+    ray_vary_fn f = (ray_vary_fn)(uintptr_t)fn->i64;
+    return f == ray_and_vary_fn || f == ray_or_vary_fn;
+}
+
 static ray_t* nonagg_eval_per_group_core(ray_t* expr, ray_t* tbl,
                                          idx_feeder_fn feeder, void* fstate,
                                          int64_t n_groups) {
@@ -21197,6 +21295,74 @@ static ray_t* atom_broadcast_vec(ray_t* a, int64_t n) {
     return v;
 }
 
+/* Does `e`, an output written over the groups' aggregates, call only
+ * builtins that read them per group, so that each call over every group's
+ * value gives each group's own: an aggregate over the group's rows (no
+ * aggregate in its arguments), and otherwise an elementwise builtin or one
+ * the post-pass reads row by row, with no aggregate in an argument it reads
+ * whole.  A builtin that reduces what it is given, such as a sum of a
+ * helper's argument, would give one value over every group's value, and a
+ * lambda or a helper reads them however its body does. */
+static bool post_pass_calls_builtins_only(ray_t* e, ray_t* tbl, int depth) {
+    if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len == 0) return true;
+    if (depth > 64) return false;
+    ray_t** el = (ray_t**)ray_data(e);
+    if (!el[0] || el[0]->type != -RAY_SYM || (el[0]->attrs & ATTR_QUOTED)) return false;
+    int64_t h = el[0]->i64;
+    ray_t* fn = ray_env_get_head(h);
+    if (!fn || RAY_IS_ERR(fn) || fn->type < RAY_UNARY || fn->type > RAY_VARY) return false;
+    if (resolve_agg_opcode(h)) {
+        for (int64_t i = 1; i < e->len; i++)
+            if (expr_contains_agg(el[i])) return false;
+        return true;
+    }
+    if (!((fn->attrs & RAY_FN_ATOMIC) || ray_query_rowwise_builtin(h))) return false;
+    uint8_t reads = resolve_head_reads(h);
+    if (reads != HEAD_READS_ALL && (e->len < 3 || agg_head_reads_group_args(el, e->len, tbl, reads)))
+        return false;
+    for (int64_t i = 1; i < e->len; i++)
+        if (!post_pass_calls_builtins_only(el[i], tbl, depth + 1)) return false;
+    return true;
+}
+
+/* A by: output the post-pass gives one boolean (#2106): an and or an or
+ * that, its helpers written in place (#2086), calls only builtins stops at
+ * an operand holding no aggregate, as (and false (> (max x) 2)) does,
+ * since every other operand it reaches gives one value per group; every
+ * group's direct call stops there too, giving that boolean.  A helper is
+ * read as its body: (or (f true) (> (max x) 2)) with f the identity is
+ * (or true ..).  Any other output that gives one value, a call of a helper
+ * not written in place included, keeps the domain error.  `expr` the
+ * output as written, its aggregates over the group's rows. */
+static __attribute__((noinline, cold)) bool post_pass_bool_spreads(ray_t* expr, ray_t* tbl) {
+    ray_t* x = query_inline_helpers(expr, tbl);
+    if (!x || RAY_IS_ERR(x)) { if (x) ray_error_free(x); return false; }
+    bool spreads = expr_is_and_or_call(x);
+    if (spreads) {
+        /* the operands up to a literal boolean that stops it each give one
+         * value per group; the ones after it are not reached */
+        ray_t** el = (ray_t**)ray_data(x);
+        ray_t* fn = ray_env_get_head(el[0]->i64);
+        bool stop = (ray_vary_fn)(uintptr_t)fn->i64 == ray_or_vary_fn;
+        for (int64_t i = 1; i < x->len && spreads; i++) {
+            if (el[i] && el[i]->type == -RAY_BOOL) {
+                if ((bool)el[i]->b8 == stop) break;
+                continue;
+            }
+            spreads = post_pass_calls_builtins_only(el[i], tbl, 0);
+        }
+    }
+    ray_release(x);
+    return spreads;
+}
+
+/* `b` (consumed) spread over the n groups, an empty B8 for none. */
+static __attribute__((noinline, cold)) ray_t* compound_spread_bool(ray_t* b, int64_t n) {
+    ray_t* v = atom_broadcast_vec(b, n);
+    ray_release(b);
+    return v;
+}
+
 /* A grouped output that is the same value for every group, decided from
  * the AST alone: 1 for a self-evaluating literal (can_atom_broadcast), 2
  * for a call of an atomic builtin over such literals and such calls
@@ -25196,12 +25362,70 @@ static bool select_derived_needs_rows(ray_t* expr) {
  * one visible to the next), drops the hidden aggregate columns, restores
  * the dict's output order and applies the sort keys and take: that were
  * held back.  Consumes `result`. */
+/* Whether the and/or output `e` gives one boolean per group: its value
+ * over `src`'s columns, as a group's evaluation binds them, is a boolean
+ * atom.  One that reads rows outside an aggregate gives a vector, and one
+ * with an effect or an error is not asked: those keep the empty LIST. */
+static bool and_or_one_bool_per_group(ray_t* e, ray_t* src) {
+    if (!src || src->type != RAY_TABLE || !query_expr_effect_free(e)) return false;
+    /* no rows of it, as no group has: the type is the same, the cost none */
+    ray_t* zero = ray_i64(0);
+    if (!zero || RAY_IS_ERR(zero)) { if (zero) ray_error_free(zero); return false; }
+    ray_t* none = ray_take_fn(src, zero);
+    ray_release(zero);
+    if (!none || RAY_IS_ERR(none) || none->type != RAY_TABLE) {
+        if (none) { if (RAY_IS_ERR(none)) ray_error_free(none); else ray_release(none); }
+        return false;
+    }
+    if (ray_env_push_query_scope() != RAY_OK) { ray_release(none); return false; }
+    ray_t* bind_err = NULL;
+    ray_t* aqt = bind_referenced_query(none, &e, 1, &bind_err);
+    ray_t* v = bind_err ? bind_err : ray_eval(e);
+    g_active_query_table = aqt;
+    ray_env_pop_scope();
+    ray_release(none);
+    if (v && !RAY_IS_ERR(v) && ray_is_lazy(v)) v = ray_lazy_materialize(v);
+    bool one = v && !RAY_IS_ERR(v) && v->type == -RAY_BOOL;
+    if (v) { if (RAY_IS_ERR(v)) ray_error_free(v); else ray_release(v); }
+    return one;
+}
+
+/* A grouped select over no group: an and or an or output that gives one
+ * boolean per group, a B8 column over groups as the post-pass and the
+ * per-group evaluation give it, has an empty B8 over none, not the empty
+ * LIST of no cells (#2106); a row-wise one, a vector per group, keeps the
+ * empty LIST.  Consumes `result`. */
+static __attribute__((noinline, cold)) ray_t* select_empty_and_or_b8(ray_t* result, ray_t* dict,
+                                                                    ray_t* src) {
+    ray_t* keys = dict ? ray_dict_keys(dict) : NULL;
+    ray_t* vals = dict ? ray_dict_vals(dict) : NULL;
+    if (!keys || !vals || vals->type != RAY_LIST) return result;
+    for (int64_t i = 0; i < ray_len(vals) && result && !RAY_IS_ERR(result); i++) {
+        ray_t* e = ((ray_t**)ray_data(vals))[i];
+        if (!expr_is_and_or_call(e)) continue;
+        int64_t name = sym_cell_runtime_id(keys, i);
+        ray_t* col = ray_table_col(result, name);
+        if (col && RAY_IS_ERR(col)) { ray_release(result); return col; }
+        if (!col || col->type != RAY_LIST || ray_len(col) != 0) continue;
+        if (!and_or_one_bool_per_group(e, src)) continue;
+        ray_t* b = ray_vec_new(RAY_BOOL, 0);
+        if (!b || RAY_IS_ERR(b)) { ray_release(result); return b ? b : ray_error("oom", NULL); }
+        result = select_fallback_bind_alias(result, name, b);
+        ray_release(b);
+    }
+    return result;
+}
+
 static ray_t* select_apply_derived(ray_t* result, ray_t* dict, select_alias_plan_t* plan, ray_t* source) {
     if (!result || RAY_IS_ERR(result)) return result;
     if (ray_is_lazy(result)) result = ray_lazy_materialize(result);
     if (!result || RAY_IS_ERR(result)) return result;
     if (result->type != RAY_TABLE) return result;
     int64_t n_groups = ray_table_nrows(result);
+    if (RAY_UNLIKELY(n_groups == 0)) {
+        result = select_empty_and_or_b8(result, dict, source);
+        if (!result || RAY_IS_ERR(result)) return result ? result : ray_error("oom", NULL);
+    }
     for (int64_t d = 0; d < plan->n_derived; d++) {
         ray_t* expr = plan->derived_exprs[d];
         /* The group result carries no source rows: a helper's free name
@@ -41056,6 +41280,9 @@ by_dict_done:
                                    (!(v = ray_lazy_materialize(v)) || RAY_IS_ERR(v))) {
                             cerr = v ? v : ray_error("domain",
                                 "select by: failed to evaluate aggregate expression");
+                        } else if (RAY_UNLIKELY(v->type == -RAY_BOOL) && post_pass_bool_spreads(dict_elems[compound_pos[ci] + 1], tbl) &&
+                                   (v = compound_spread_bool(v, n_groups), !v || RAY_IS_ERR(v))) {
+                            cerr = v ? v : ray_error("oom", NULL);
                         } else if (!(ray_is_vec(v) || v->type == RAY_LIST) ||
                                    ray_len(v) != n_groups) {
                             ray_t* nm = ray_sym_str(compound_names[ci]);
