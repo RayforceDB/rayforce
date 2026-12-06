@@ -6562,47 +6562,149 @@ static bool whole_verb_is_param(ray_t* params, int64_t sym) {
 /* Inside a helper's body: its parameters, and each name a `let` statement of
  * the body has bound so far, in order, with whether that value derives from
  * the parameters (the latest binding of a name decides, so a parameter
- * rebound to a constant no longer is the argument). */
+ * rebound to a constant no longer is the argument).  A free name that is a
+ * source column of `tbl` derives too: the helper's frame binds it to the
+ * column, as outside the query with the column as its value (#2047).  A
+ * name may also hold a lambda the walk can follow: a parameter given one by
+ * name or written in place, or a `let` of one (`fnv`). */
 enum { WV_MAX_NAMES = 32 };
+/* How deep the whole-verb walk and the one-value test read a helper's
+ * forms: one limit, so a call the walk sends whole is never one whose
+ * shape the test gave up on (a value spread over every row) */
+enum { WV_MAX_DEPTH = 64 };
 struct wv_scope_s {
     ray_t*  params;
+    ray_t*  tbl;                /* the source columns a free name reads */
+    const wv_scope_t* up;       /* where a lambda literal was written */
+    const wv_scope_t* caller;   /* the walk whose call reached this body */
+    const void* body_id;        /* the lambda walked, against re-entry */
+    bool    passed;             /* its parameters were given the rows */
+    bool    query_lex;          /* a literal written in the query itself */
+    int64_t let_sym1;           /* the symbol let, plus one; 0: not looked up */
     int64_t names[WV_MAX_NAMES];
     bool    derived[WV_MAX_NAMES];
+    bool    rows[WV_MAX_NAMES];   /* may hold the rows: a parameter given a
+                                   * constant derives (#1654) but holds none */
+    bool    unk[WV_MAX_NAMES];    /* helper_result_one_value: its value's shape
+                                   * is not known while planning */
+    ray_t*  fnv[WV_MAX_NAMES];               /* a lambda it holds, or NULL */
+    const wv_scope_t* fnsc[WV_MAX_NAMES];    /* where that literal was written */
     int     n;
 };
 
-static bool wv_name_derived(const wv_scope_t* sc, int64_t sym) {
-    for (int k = sc->n - 1; k >= 0; k--) if (sc->names[k] == sym) return sc->derived[k];
-    return whole_verb_is_param(sc->params, sym);
+static int64_t wv_let_sym(const wv_scope_t* sc);
+/* Start the scope of a walk into the lambda `id` (written in `lex`) from
+ * `caller`, with no name bound yet. */
+static void wv_scope_begin(wv_scope_t* sc, ray_t* params, ray_t* tbl, const wv_scope_t* lex,
+                           const wv_scope_t* caller, const void* id) {
+    sc->params = params; sc->tbl = tbl; sc->up = lex; sc->caller = caller; sc->body_id = id;
+    sc->passed = false; sc->query_lex = false;
+    sc->let_sym1 = wv_let_sym(caller) + 1;
+    sc->n = 0;
+}
+
+/* A copy of `s` to bind more names in, for the forms of a `do` in a body:
+ * its lets reach the forms after them in the `do`, and the names stay
+ * dropped in `s` after it, as wv_drop_nested left them */
+static bool wv_head_is_let_in(ray_t* h, const wv_scope_t* sc);
+/* Does the `do` call `e` hold a `let` among its forms before the last? */
+static bool wv_do_has_let(ray_t* e, const wv_scope_t* sc) {
+    ray_t** es = (ray_t**)ray_data(e);
+    for (int64_t i = 1; i + 1 < e->len; i++) {
+        ray_t* st = es[i];
+        if (st && st->type == RAY_LIST && !(st->attrs & ATTR_QUOTED) && st->len == 3 &&
+            wv_head_is_let_in(((ray_t**)ray_data(st))[0], sc))
+            return true;
+    }
+    return false;
+}
+
+static void wv_scope_copy(wv_scope_t* d, const wv_scope_t* s) {
+    d->params = s->params; d->tbl = s->tbl; d->up = s->up; d->caller = s->caller;
+    d->body_id = s->body_id; d->passed = s->passed; d->query_lex = s->query_lex;
+    d->let_sym1 = s->let_sym1; d->n = s->n;
+    for (int k = 0; k < s->n; k++) {
+        d->names[k] = s->names[k]; d->derived[k] = s->derived[k]; d->rows[k] = s->rows[k]; d->unk[k] = s->unk[k];
+        d->fnv[k] = s->fnv[k]; d->fnsc[k] = s->fnsc[k];
+    }
+}
+
+/* The scope that binds `sym` in `sc` or a scope it was written in, with its
+ * slot (-1: a parameter list too long to track, derived); NULL when free. */
+static const wv_scope_t* wv_find(const wv_scope_t* sc, int64_t sym, int* slot) {
+    for (; sc; sc = sc->up) {
+        for (int k = sc->n - 1; k >= 0; k--) if (sc->names[k] == sym) { *slot = k; return sc; }
+        if (sc->params && whole_verb_is_param(sc->params, sym)) { *slot = -1; return sc; }
+    }
+    return NULL;
+}
+
+static bool wv_bound(const wv_scope_t* sc, int64_t sym) {
+    int k;
+    return wv_find(sc, sym, &k) != NULL;
+}
+
+static bool wv_name_derived_as(const wv_scope_t* sc, int64_t sym, bool rows) {
+    int k;
+    const wv_scope_t* at = wv_find(sc, sym, &k);
+    if (at) return k < 0 || (rows ? at->rows[k] : at->derived[k]);
+    /* free: the query's source column of that name, unless a literal
+     * written in the query sees a local of its caller first */
+    bool ql = false;
+    ray_t* tbl = NULL;
+    for (const wv_scope_t* s = sc; s; s = s->up) { ql |= s->query_lex; if (s->tbl) tbl = s->tbl; }
+    if (!tbl || (ql && ray_env_has_lexical_local(sym))) return false;
+    return tbl_has_col(tbl, sym);
 }
 
 /* Record that `sym` is now bound to a value derived from the arguments, or
- * not.  False when there are too many names to track. */
+ * not, holding no lambda the walk follows.  False when there are too many
+ * names to track. */
 static bool wv_name_set(wv_scope_t* sc, int64_t sym, bool d) {
-    for (int k = 0; k < sc->n; k++) if (sc->names[k] == sym) { sc->derived[k] = d; return true; }
+    for (int k = 0; k < sc->n; k++)
+        if (sc->names[k] == sym) {
+            sc->derived[k] = sc->rows[k] = d; sc->unk[k] = false; sc->fnv[k] = NULL; sc->fnsc[k] = NULL;
+            return true;
+        }
     if (sc->n >= WV_MAX_NAMES) return false;
-    sc->names[sc->n] = sym; sc->derived[sc->n] = d; sc->n++;
+    sc->names[sc->n] = sym; sc->derived[sc->n] = sc->rows[sc->n] = d; sc->unk[sc->n] = false;
+    sc->fnv[sc->n] = NULL; sc->fnsc[sc->n] = NULL; sc->n++;
     return true;
 }
 
-/* Does the head `h` hold the special form or builtin `native`: judged by
+/* wv_head_native: the special form or builtin the head `h` holds, NULL for
+ * anything else; wv_head_is_form: is it `native`.  Judged by
  * the object the name holds, as the evaluator calls it ((set myfn fn) makes
  * (myfn [x] ...) a lambda literal), not by its spelling (#1810 review).  In
  * a helper's body (`sc`) a free name is a global and a parameter holds an
  * argument; in the query's own expression the scope is read first.  `let`
  * is not asked here: the compiler binds it by its spelling, and an alias of
  * it binds nothing, so the walkers read `let` as spelled (wv_head_is_let). */
-static bool wv_head_is_form(ray_t* h, const wv_scope_t* sc, const void* native) {
-    if (!h || h->type != -RAY_SYM || (h->attrs & ATTR_QUOTED)) return false;
-    if (sc && whole_verb_is_param(sc->params, h->i64)) return false;
+static const void* wv_head_native(ray_t* h, const wv_scope_t* sc) {
+    if (!h || h->type != -RAY_SYM || (h->attrs & ATTR_QUOTED)) return NULL;
+    if (sc && wv_bound(sc, h->i64)) return NULL;
     ray_t* fn = sc ? ray_env_get_global(h->i64) : ray_env_get(h->i64);
-    return fn && fn->type >= RAY_UNARY && fn->type <= RAY_VARY &&
-           (const void*)(uintptr_t)fn->i64 == native;
+    return fn && fn->type >= RAY_UNARY && fn->type <= RAY_VARY ? (const void*)(uintptr_t)fn->i64 : NULL;
+}
+
+static bool wv_head_is_form(ray_t* h, const wv_scope_t* sc, const void* native) {
+    return wv_head_native(h, sc) == native;
+}
+
+/* The symbol let: looked up once for a walk, kept in its scopes. */
+static int64_t wv_let_sym(const wv_scope_t* sc) {
+    for (; sc; sc = sc->caller ? sc->caller : sc->up)
+        if (sc->let_sym1) return sc->let_sym1 - 1;
+    return ray_sym_intern("let", 3);
 }
 
 /* Is the head `h` the `let` form, as the compiler reads it: spelled let. */
+static bool wv_head_is_let_in(ray_t* h, const wv_scope_t* sc) {
+    return h && h->type == -RAY_SYM && !(h->attrs & ATTR_QUOTED) && h->i64 == wv_let_sym(sc);
+}
+
 static bool wv_head_is_let(ray_t* h) {
-    return h && h->type == -RAY_SYM && !(h->attrs & ATTR_QUOTED) && h->i64 == ray_sym_intern("let", 3);
+    return wv_head_is_let_in(h, NULL);
 }
 
 /* A name a `let` or `set` binds inside `e` (a nested `do`, an `if` arm, an
@@ -6620,13 +6722,13 @@ static bool wv_drop_nested_rows(ray_t* e, wv_scope_t* sc, bool skip_top, int dep
     return wv_drop_nested_as(e, sc, skip_top, depth, true);
 }
 static bool wv_drop_nested_as(ray_t* e, wv_scope_t* sc, bool skip_top, int depth, bool as) {
-    if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len < 1 || depth > 64) return true;
+    if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len < 1 || depth > WV_MAX_DEPTH) return true;
     ray_t** es = (ray_t**)ray_data(e);
     ray_t* h = es[0];
     if (h && h->type == -RAY_SYM && !(h->attrs & ATTR_QUOTED)) {
-        if (wv_head_is_form(h, sc, (const void*)ray_fn) ||
-            wv_head_is_form(h, sc, (const void*)ray_quote_fn)) return true;
-        if ((wv_head_is_let(h) || wv_head_is_form(h, sc, (const void*)ray_set_fn)) &&
+        const void* nat = wv_head_native(h, sc);
+        if (nat == (const void*)ray_fn || nat == (const void*)ray_quote_fn) return true;
+        if ((nat == (const void*)ray_set_fn || wv_head_is_let_in(h, sc)) &&
             e->len == 3 && es[1]->type == -RAY_SYM && !skip_top &&
             !wv_name_set(sc, es[1]->i64, as))
             return false;
@@ -6639,42 +6741,20 @@ static bool wv_drop_nested_as(ray_t* e, wv_scope_t* sc, bool skip_top, int depth
 /* Does `e` derive from the helper's arguments: a parameter, a name bound
  * from one, or a call over one?  A literal, a global, a quote or a lambda
  * literal does not. */
-static bool wv_derives(ray_t* e, const wv_scope_t* sc, int depth) {
-    if (!e || depth > 64) return false;
-    if (e->type == -RAY_SYM && !(e->attrs & ATTR_QUOTED)) return wv_name_derived(sc, e->i64);
+static bool wv_derives_as(ray_t* e, const wv_scope_t* sc, int depth, bool rows) {
+    if (!e || depth > WV_MAX_DEPTH) return false;
+    if (e->type == -RAY_SYM && !(e->attrs & ATTR_QUOTED)) return wv_name_derived_as(sc, e->i64, rows);
     if (e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len < 1) return false;
     ray_t** es = (ray_t**)ray_data(e);
-    ray_t* h = es[0];
-    if (wv_head_is_form(h, sc, (const void*)ray_quote_fn) || wv_head_is_form(h, sc, (const void*)ray_fn))
-        return false;
+    const void* nat = wv_head_native(es[0], sc);
+    if (nat == (const void*)ray_quote_fn || nat == (const void*)ray_fn) return false;
     for (int64_t i = 1; i < e->len; i++)
-        if (wv_derives(es[i], sc, depth + 1)) return true;
+        if (wv_derives_as(es[i], sc, depth + 1, rows)) return true;
     return false;
 }
 
-/* The lambda `e`'s head calls: a symbol bound to one that is no closure, or
- * a `(fn [params] body...)` literal.  Its parameters and body forms. */
-static bool wv_lambda_head(ray_t* h, ray_t* tbl, bool in_body, ray_t** params,
-                           ray_t* const** body, int64_t* nbody) {
-    if (h && h->type == RAY_LIST && !(h->attrs & ATTR_QUOTED) && h->len >= 3) {
-        ray_t** hs = (ray_t**)ray_data(h);
-        /* a lambda literal: a head holding the fn form */
-        ray_t* ff = !hs[0] || hs[0]->type != -RAY_SYM || (hs[0]->attrs & ATTR_QUOTED) ? NULL
-                  : in_body ? ray_env_get_global(hs[0]->i64) : ray_env_get(hs[0]->i64);
-        if (!ff || ff->type != RAY_VARY || (const void*)(uintptr_t)ff->i64 != (const void*)ray_fn)
-            return false;
-        *params = hs[1]; *body = hs + 2; *nbody = h->len - 2;
-        return true;
-    }
-    if (!h || h->type != -RAY_SYM || (h->attrs & ATTR_QUOTED) || tbl_has_col(tbl, h->i64)) return false;
-    /* what the name holds: a parameter or a let holding a lambda is that
-     * lambda, as a global helper is (#1810 review) */
-    ray_t* fn = in_body ? ray_env_get_global(h->i64) : ray_env_get(h->i64);
-    if (!fn || fn->type != RAY_LAMBDA || LAMBDA_CLOSURE(fn)) return false;
-    ray_t* bodies = LAMBDA_BODY(fn);
-    if (!bodies || bodies->type != RAY_LIST) return false;
-    *params = LAMBDA_PARAMS(fn); *body = (ray_t* const*)ray_data(bodies); *nbody = bodies->len;
-    return true;
+static bool wv_derives(ray_t* e, const wv_scope_t* sc, int depth) {
+    return wv_derives_as(e, sc, depth, false);
 }
 
 /* `sc`: inside a helper's body, its parameters and derived names (a head
@@ -6694,23 +6774,224 @@ static bool wv_head_is_own_agg(ray_t* e, ray_t* fn) {
     return op != 0;
 }
 
+/* The lambda the value `v` is, to walk: a global lambda that is no closure,
+ * or a `(fn [params] body...)` literal (its head holding the fn form, read
+ * as globals inside a body and as the query reads it in the query). */
+static bool wv_lambda_value(ray_t* v, bool in_body, ray_t** params, ray_t* const** body, int64_t* nbody) {
+    if (!v) return false;
+    if (v->type == RAY_LAMBDA) {
+        if (LAMBDA_CLOSURE(v)) return false;
+        ray_t* bodies = LAMBDA_BODY(v);
+        if (!bodies || bodies->type != RAY_LIST) return false;
+        *params = LAMBDA_PARAMS(v); *body = (ray_t* const*)ray_data(bodies); *nbody = bodies->len;
+        return true;
+    }
+    if (v->type != RAY_LIST || (v->attrs & ATTR_QUOTED) || v->len < 3) return false;
+    ray_t** hs = (ray_t**)ray_data(v);
+    ray_t* ff = !hs[0] || hs[0]->type != -RAY_SYM || (hs[0]->attrs & ATTR_QUOTED) ? NULL
+              : in_body ? ray_env_get_global(hs[0]->i64) : ray_env_get(hs[0]->i64);
+    if (!ff || ff->type != RAY_VARY || (const void*)(uintptr_t)ff->i64 != (const void*)ray_fn) return false;
+    *params = hs[1]; *body = hs + 2; *nbody = v->len - 2;
+    return true;
+}
+
+/* The lambda the expression `a` names or writes, in the scope `sc` (NULL:
+ * the query's own expression): a literal (written in `sc`), a name the walk
+ * knows holds one (a parameter given one, a `let` of a literal), or a free
+ * name holding a global lambda (`*fnv`, the lambda or the literal; `*lex`,
+ * the scope a literal was written in).  A name bound to anything else, a
+ * closure or a computed value is not followed. */
+static bool wv_fn_of(ray_t* a, ray_t* tbl, const wv_scope_t* sc, ray_t** fnv, const wv_scope_t** lex) {
+    ray_t* p; ray_t* const* b; int64_t nb;
+    if (!a) return false;
+    if (a->type == RAY_LIST) {
+        if (!wv_lambda_value(a, sc != NULL, &p, &b, &nb)) return false;
+        *fnv = a; *lex = sc;
+        return true;
+    }
+    if (a->type != -RAY_SYM || (a->attrs & ATTR_QUOTED)) return false;
+    int k;
+    const wv_scope_t* at = sc ? wv_find(sc, a->i64, &k) : NULL;
+    if (at) {
+        if (k < 0 || !at->fnv[k]) return false;
+        *fnv = at->fnv[k]; *lex = at->fnsc[k];
+        return true;
+    }
+    if (tbl_has_col(tbl, a->i64) && !(!sc && ray_env_has_lexical_local(a->i64))) return false;
+    ray_t* v = sc ? ray_env_get_global(a->i64) : ray_env_get(a->i64);
+    if (!v || v->type != RAY_LAMBDA || !wv_lambda_value(v, true, &p, &b, &nb)) return false;
+    *fnv = v; *lex = NULL;
+    return true;
+}
+
+/* Is `e`, in a helper's body, the same for every row: a literal, a name
+ * that is no column and does not derive from the arguments, or builtin
+ * calls of such values that call nothing they are given?  An `if` on such
+ * a condition takes the same arm per row and over the whole column. */
+static bool wv_rowfree(ray_t* e, const wv_scope_t* sc, int depth) {
+    if (!e || depth > 32) return false;
+    if (e->type == -RAY_SYM) {
+        /* a quoted name of a column reads it too */
+        if (e->attrs & ATTR_QUOTED) {
+            ray_t* tbl = NULL;
+            for (const wv_scope_t* s = sc; s; s = s->up) if (s->tbl) tbl = s->tbl;
+            return !(tbl && tbl_has_col(tbl, e->i64));
+        }
+        return !wv_name_derived_as(sc, e->i64, true);
+    }
+    if (e->type != RAY_LIST) return true;
+    if (e->attrs & ATTR_QUOTED) return true;
+    if (e->len < 1) return true;
+    ray_t** es = (ray_t**)ray_data(e);
+    ray_t* h = es[0];
+    if (!h || h->type != -RAY_SYM || (h->attrs & ATTR_QUOTED) || wv_bound(sc, h->i64)) return false;
+    ray_t* fn = ray_env_get_global(h->i64);
+    if (!fn || fn->type < RAY_UNARY || fn->type > RAY_VARY || (fn->attrs & RAY_FN_SPECIAL_FORM) ||
+        key_hof_builtin(fn))
+        return false;
+    for (int64_t i = 1; i < e->len; i++)
+        if (!wv_rowfree(es[i], sc, depth + 1)) return false;
+    return true;
+}
+
+static bool expr_nests_whole_verb_in(ray_t* e, ray_t* tbl, int depth, const wv_scope_t* sc, bool agg);
+
+/* Walk the body of the lambda `fnv` (written in `lex`) as called from `sc`
+ * with the arguments `args` (none for a builtin that calls it): does it
+ * reach a whole-column verb (an aggregate, `agg`) over its arguments, given
+ * the rows when `passed`, or over a source column it reads by name?  A
+ * lambda already being walked with the same `passed` on this path
+ * (recursion) is not walked again. */
+static bool wv_walk_stmts(ray_t* const* sts, int64_t nst, ray_t* tbl, int depth, wv_scope_t* inner, bool agg,
+                          bool do_forms);
+static bool wv_walk_lambda(ray_t* fnv, const wv_scope_t* lex, ray_t* const* args, int64_t nargs,
+                           bool passed, ray_t* tbl, int depth, const wv_scope_t* sc, bool agg) {
+    ray_t* lparams = NULL;
+    ray_t* const* lbody = NULL;
+    int64_t nlbody = 0;
+    if (!wv_lambda_value(fnv, lex != NULL || fnv->type == RAY_LAMBDA, &lparams, &lbody, &nlbody)) return false;
+    for (const wv_scope_t* s = sc; s; s = s->caller)
+        if (s->body_id == fnv && (s->passed || !passed)) return false;
+    /* the name slots are read only below `n`: not cleared */
+    wv_scope_t inner;
+    wv_scope_begin(&inner, lparams, tbl, lex, sc, fnv);
+    inner.passed = passed;
+    inner.query_lex = fnv->type == RAY_LIST && !lex && !sc;
+    /* its parameters: the rows when given them, each holding the lambda
+     * its argument names or writes; past what can be tracked, only a call
+     * given the rows is walked, its parameters all derived */
+    int64_t np = lparams && (lparams->type == RAY_SYM || lparams->type == RAY_LIST) ? lparams->len : 0;
+    if (np <= WV_MAX_NAMES) {
+        inner.params = NULL;   /* each is a name slot */
+        for (int64_t j = 0; j < np; j++) {
+            int64_t ps = lparams->type == RAY_SYM
+                ? ray_read_sym(ray_data(lparams), j, lparams->type, lparams->attrs)
+                : (((ray_t**)ray_data(lparams))[j] && ((ray_t**)ray_data(lparams))[j]->type == -RAY_SYM
+                   ? ((ray_t**)ray_data(lparams))[j]->i64 : -1);
+            if (ps < 0) continue;
+            (void)wv_name_set(&inner, ps, passed);
+            int k = inner.n - 1;
+            for (int kk = 0; kk < inner.n; kk++) if (inner.names[kk] == ps) k = kk;
+            /* whether it holds the rows: what its argument reads */
+            inner.rows[k] = passed && (!args || (j < nargs &&
+                            (sc ? wv_derives_as(args[j], sc, 0, true) : expr_refs_row_column(args[j], tbl))));
+            if (j < nargs) {
+                ray_t* fv; const wv_scope_t* fl;
+                if (wv_fn_of(args[j], tbl, sc, &fv, &fl)) { inner.fnv[k] = fv; inner.fnsc[k] = fl; }
+            }
+        }
+    } else if (!passed) {
+        return false;
+    }
+    return wv_walk_stmts(lbody, nlbody, tbl, depth, &inner, agg, false);
+}
+
+/* The statements `sts` of a body, in order, in the scope `inner`: does one
+ * reach the verb?  A `let` among them binds its name for the ones after
+ * it.  `do_forms`: the forms of a `do` in a body, where only a `let`'s
+ * value and the last form count, as for a `do` with no `let`. */
+static bool wv_walk_stmts(ray_t* const* sts, int64_t nst, ray_t* tbl, int depth, wv_scope_t* inner, bool agg,
+                          bool do_forms) {
+    for (int64_t b = 0; b < nst; b++) {
+        ray_t* st = sts[b];
+        bool top_let = st && st->type == RAY_LIST && !(st->attrs & ATTR_QUOTED) && st->len == 3 &&
+                       wv_head_is_let_in(((ray_t**)ray_data(st))[0], inner);
+        /* a name rebound inside the statement is not followed:
+         * not derived from here on, before the statement is read */
+        if (!wv_drop_nested(st, inner, top_let, 0)) break;
+        if ((!do_forms || top_let || b == nst - 1) &&
+            expr_nests_whole_verb_in(st, tbl, depth + 1, inner, agg)) return true;
+        /* a `let` statement rebinds its name for the statements
+         * after it: derived from the arguments when its value is, and
+         * holding the lambda a literal value writes */
+        if (top_let) {
+            ray_t** ss = (ray_t**)ray_data(st);
+            if (ss[1]->type == -RAY_SYM) {
+                bool d = wv_derives(ss[2], inner, 0);
+                bool r = wv_derives_as(ss[2], inner, 0, true);
+                ray_t* fv = NULL; const wv_scope_t* fl = NULL;
+                bool isfn = wv_fn_of(ss[2], tbl, inner, &fv, &fl);
+                if (!wv_name_set(inner, ss[1]->i64, d))
+                    break;   /* too many names to track: no further statement counts */
+                for (int kk = 0; kk < inner->n; kk++)
+                    if (inner->names[kk] == ss[1]->i64) {
+                        inner->rows[kk] = r;
+                        if (isfn) { inner->fnv[kk] = fv; inner->fnsc[kk] = fl; }
+                    }
+            }
+        }
+    }
+    return false;
+}
+
 /* `agg`: find, instead of a whole-column verb, an aggregate applied in a
  * helper's body to its argument (#1673); the query's own aggregates do not
  * count, they are classified as written. */
 static bool expr_nests_whole_verb_in(ray_t* e, ray_t* tbl, int depth, const wv_scope_t* sc, bool agg) {
-    if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len < 2 || depth > 64) return false;
+    if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len < 2 || depth > WV_MAX_DEPTH) return false;
     ray_t** es = (ray_t**)ray_data(e);
     ray_t* h = es[0];
-    ray_t* lparams = NULL;
-    ray_t* const* lbody = NULL;
-    int64_t nlbody = 0;
-    if (!(sc && h && h->type == -RAY_SYM && whole_verb_is_param(sc->params, h->i64)) &&
-        wv_lambda_head(h, tbl, sc != NULL, &lparams, &lbody, &nlbody)) {
+    ray_t* fnv = NULL;
+    const wv_scope_t* lex = NULL;
+    ray_t* fn = NULL;
+    /* what the head holds, looked up once: a lambda the walk follows
+     * (wv_fn_of's), or a builtin.  In the query's own expression a
+     * parameter or a let of its caller is read first (ray_env_get), in a
+     * body a free name is a global (#1810) */
+    if (!h) return false;
+    if (h->type == RAY_LIST) {
+        if (!wv_fn_of(h, tbl, sc, &fnv, &lex)) return false;
+    } else {
+        if (h->type != -RAY_SYM || (h->attrs & ATTR_QUOTED)) return false;
+        int k;
+        const wv_scope_t* at = sc ? wv_find(sc, h->i64, &k) : NULL;
+        if (at) {
+            if (k < 0 || !at->fnv[k]) return false;
+            fnv = at->fnv[k]; lex = at->fnsc[k];
+        } else {
+            bool col = tbl_has_col(tbl, h->i64);
+            if (col && (sc || !ray_env_has_lexical_local(h->i64))) return false;
+            ray_t* v = sc ? ray_env_get_global(h->i64) : ray_env_get(h->i64);
+            if (!v) return false;
+            if (v->type == RAY_LAMBDA) {
+                ray_t* p_; ray_t* const* b_; int64_t nb_;
+                if (!wv_lambda_value(v, true, &p_, &b_, &nb_)) return false;
+                fnv = v;
+            } else if (v->type >= RAY_UNARY && v->type <= RAY_VARY && !col) {
+                fn = v;
+            } else {
+                return false;
+            }
+        }
+    }
+    if (fnv) {
         /* A helper the planner does not inline, whose body reaches a
          * whole-column verb on the same paths over its argument: called with
          * the column, as update and by: call it, not once per row (#1654).
          * Inside a body, only through an argument derived from the caller's
-         * own; a closure reads captures this walk cannot see: per row. */
+         * own; a closure reads captures this walk cannot see: per row.  A
+         * source column the body reads by its own name is the column
+         * whatever it is given (#2047). */
         bool passed = !sc;
         /* an aggregate's: only over an argument that reads the query's
          * rows, as an inline aggregate of a column (#1673); a quoted
@@ -6720,47 +7001,53 @@ static bool expr_nests_whole_verb_in(ray_t* e, ray_t* tbl, int depth, const wv_s
             for (int64_t i = 1; i < e->len && !passed; i++) passed = expr_refs_row_column(es[i], tbl);
         }
         for (int64_t i = 1; i < e->len && !passed; i++) passed = sc && wv_derives(es[i], sc, 0);
-        if (passed) {
-            wv_scope_t inner = { .params = lparams, .n = 0 };
-            for (int64_t b = 0; b < nlbody; b++) {
-                ray_t* st = lbody[b];
-                bool top_let = st && st->type == RAY_LIST && !(st->attrs & ATTR_QUOTED) && st->len == 3 &&
-                               wv_head_is_let(((ray_t**)ray_data(st))[0]);
-                /* a name rebound inside the statement is not followed:
-                 * not derived from here on, before the statement is read */
-                if (!wv_drop_nested(st, &inner, top_let, 0)) break;
-                if (expr_nests_whole_verb_in(st, tbl, depth + 1, &inner, agg)) return true;
-                /* a `let` statement rebinds its name for the statements
-                 * after it: derived from the arguments when its value is */
-                if (st && st->type == RAY_LIST && !(st->attrs & ATTR_QUOTED) && st->len == 3) {
-                    ray_t** ss = (ray_t**)ray_data(st);
-                    if (wv_head_is_let(ss[0]) && ss[1]->type == -RAY_SYM) {
-                        if (!wv_name_set(&inner, ss[1]->i64, wv_derives(ss[2], &inner, 0)))
-                            break;   /* too many names to track: no further statement counts */
-                    }
-                }
-            }
-        }
+        if (wv_walk_lambda(fnv, lex, es + 1, e->len - 1, passed, tbl, depth, sc, agg)) return true;
         for (int64_t i = 1; i < e->len; i++)
             if (expr_nests_whole_verb_in(es[i], tbl, depth + 1, sc, agg)) return true;
         return false;
     }
-    if (!h || h->type != -RAY_SYM || (h->attrs & ATTR_QUOTED)) return false;
-    if (tbl_has_col(tbl, h->i64)) return false;
-    if (sc && whole_verb_is_param(sc->params, h->i64)) return false;
-    /* what the head holds: in the query's own expression a parameter or a
-     * let of its caller is read first (ray_env_get), in a body a free name
-     * is a global (#1810) */
-    ray_t* fn = sc ? ray_env_get_global(h->i64) : ray_env_get(h->i64);
-    if (!fn || fn->type < RAY_UNARY || fn->type > RAY_VARY) return false;
     if (fn->attrs & RAY_FN_SPECIAL_FORM) {
         /* a `let`'s value is evaluated wherever the `let` is */
-        if (wv_head_is_let(h))
+        if (wv_head_is_let_in(h, sc))
             return e->len == 3 && expr_nests_whole_verb_in(es[2], tbl, depth + 1, sc, agg);
+        /* in a body, an `if` whose conditions are the same for every row
+         * takes the same arm per row as over the whole column: its arms
+         * count (a recursion's base case, #2047) */
+        if (sc && ray_is_cond_fn((const void*)(uintptr_t)fn->i64) && e->len >= 3) {
+            for (int64_t i = 1; i + 1 < e->len; i += 2)
+                if (!wv_rowfree(es[i], sc, 0)) return false;
+            for (int64_t i = 2; i < e->len; i++)
+                if ((i == e->len - 1 || !(i & 1)) &&
+                    expr_nests_whole_verb_in(es[i], tbl, depth + 1, sc, agg)) return true;
+            return false;
+        }
         if ((const void*)(uintptr_t)fn->i64 != (const void*)ray_do_fn) return false;
+        /* in a body, a `do`'s forms as statements: a `let` in it reaches
+         * the forms after it (#2047) */
+        if (sc && wv_do_has_let(e, sc)) {
+            wv_scope_t dsc;
+            wv_scope_copy(&dsc, sc);
+            return wv_walk_stmts(es + 1, e->len - 1, tbl, depth, &dsc, agg, true);
+        }
         ray_t* last = es[e->len - 1];
         return (!sc && !agg && is_whole_column_projection(last, tbl)) ||
                expr_nests_whole_verb_in(last, tbl, depth + 1, sc, agg);
+    }
+    /* a builtin that calls a lambda it is given (map and its kin, apply,
+     * the folds): that lambda's body, its parameters the rows when another
+     * argument is (#2047) */
+    for (int k = 0; k < KEY_HOF_N; k++) {
+        if (key_hof_table[k].fn != (void*)(uintptr_t)fn->i64) continue;
+        for (int64_t j = 0; j + 1 < e->len && j < 8; j++) {
+            if (!(key_hof_table[k].calls & (1u << j))) continue;
+            ray_t* fv; const wv_scope_t* fl;
+            if (!wv_fn_of(es[j + 1], tbl, sc, &fv, &fl)) continue;
+            bool given = false;
+            for (int64_t i = 1; i < e->len && !given; i++)
+                if (i != j + 1) given = sc ? wv_derives(es[i], sc, 0) : expr_refs_row_column(es[i], tbl);
+            if (wv_walk_lambda(fv, fl, NULL, 0, given, tbl, depth, sc, agg)) return true;
+        }
+        break;
     }
     if (agg) {
         /* in a helper's body, an aggregate over its argument */
@@ -6802,12 +7089,266 @@ static int is_agg_expr(ray_t* expr);
  * (wv_scope_t's `derived`), NULL in the query's own expression.  Anything
  * else, an `if` included, is taken to be rows: then the call is evaluated
  * over the whole column and its value is a column (#1673). */
+static bool helper_result_one_value(ray_t* e, ray_t* tbl, const wv_scope_t* sc, int depth);
+/* helper_result_one_value of a call of the lambda `fnv` (its params and
+ * body) with `args`: what its last statement gives, its parameters rows
+ * when their arguments are */
+static bool hr_stmts_one_value(ray_t* const* sts, int64_t nst, ray_t* tbl, wv_scope_t* inner, int depth);
+/* Set when the value helper_result_one_value decides depends on a call
+ * whose shape planning cannot see (hr_hof_one_value), read where it
+ * decides the result: the helper is then called per row, as before,
+ * rather than run whole and its value read the wrong way.  A name bound
+ * to such a value is marked (`unk`) and sets it only when read so. */
+static _Thread_local bool g_hr_unsure;
+
+/* helper_result_one_value of `e` as a name's value: 1 one value, 0 rows,
+ * -1 not known while planning; the flag the caller had is kept */
+static int hr_shape(ray_t* e, ray_t* tbl, const wv_scope_t* sc, int depth) {
+    bool saved = g_hr_unsure;
+    g_hr_unsure = false;
+    bool one = helper_result_one_value(e, tbl, sc, depth);
+    int r = g_hr_unsure ? -1 : one;
+    g_hr_unsure = saved;
+    return r;
+}
+
+/* Bind `ps` in `inner` to a value of shape `s` (hr_shape's) */
+static bool hr_bind(wv_scope_t* inner, int64_t ps, int s) {
+    if (!wv_name_set(inner, ps, s != 1)) return false;
+    if (s < 0)
+        for (int kk = 0; kk < inner->n; kk++) if (inner->names[kk] == ps) inner->unk[kk] = true;
+    return true;
+}
+
+static bool hr_lambda_one_value(ray_t* fnv, const wv_scope_t* lex, ray_t* lparams, ray_t* const* lbody,
+                                int64_t nlbody, ray_t* const* args, int64_t nargs, const signed char* shp,
+                                ray_t* tbl, const wv_scope_t* sc, int depth) {
+    if (nlbody < 1) return false;
+    /* a recursive call: what the rest of its body gives decides */
+    for (const wv_scope_t* s = sc; s; s = s->caller) if (s->body_id == fnv) return true;
+    int64_t np = lparams && (lparams->type == RAY_SYM || lparams->type == RAY_LIST) ? lparams->len : 0;
+    if (np != nargs || np > WV_MAX_NAMES) return false;
+    /* `derived` here: rows; a free source column is rows too */
+    wv_scope_t inner;
+    wv_scope_begin(&inner, NULL, tbl, lex, sc, fnv);
+    for (int64_t j = 0; j < np; j++) {
+        int64_t ps = lparams->type == RAY_SYM
+            ? ray_read_sym(ray_data(lparams), j, lparams->type, lparams->attrs)
+            : (((ray_t**)ray_data(lparams))[j] && ((ray_t**)ray_data(lparams))[j]->type == -RAY_SYM
+               ? ((ray_t**)ray_data(lparams))[j]->i64 : -1);
+        /* `shp`: what a builtin calling the lambda gives it (hr_shape's) */
+        int s = shp ? shp[j] : hr_shape(args[j], tbl, sc, depth + 1);
+        if (ps < 0 || !hr_bind(&inner, ps, s))
+            return false;
+        ray_t* fv; const wv_scope_t* fl;
+        if (wv_fn_of(args[j], tbl, sc, &fv, &fl))
+            for (int kk = 0; kk < inner.n; kk++)
+                if (inner.names[kk] == ps) { inner.fnv[kk] = fv; inner.fnsc[kk] = fl; }
+    }
+    return hr_stmts_one_value(lbody, nlbody, tbl, &inner, depth);
+}
+
+/* The statements `sts` of a body (or the forms of a `do` in one): one value
+ * when the last is, the lets before it bound in `inner` */
+static bool hr_stmts_one_value(ray_t* const* sts, int64_t nst, ray_t* tbl, wv_scope_t* inner, int depth) {
+    for (int64_t b = 0; b + 1 < nst; b++) {
+        ray_t* st = sts[b];
+        bool top_let = st && st->type == RAY_LIST && !(st->attrs & ATTR_QUOTED) && st->len == 3 &&
+                       wv_head_is_let_in(((ray_t**)ray_data(st))[0], inner);
+        /* a name rebound where this walk cannot follow it: rows */
+        if (!wv_drop_nested_rows(st, inner, top_let, 0)) return false;
+        if (top_let) {
+            ray_t** ss = (ray_t**)ray_data(st);
+            if (ss[1]->type != -RAY_SYM ||
+                !hr_bind(inner, ss[1]->i64, hr_shape(ss[2], tbl, inner, depth + 1)))
+                return false;
+            /* a `let` of a lambda (a literal, a name holding one): a
+             * later call of the name calls it */
+            ray_t* fv; const wv_scope_t* fl;
+            if (wv_fn_of(ss[2], tbl, inner, &fv, &fl))
+                for (int kk = 0; kk < inner->n; kk++)
+                    if (inner->names[kk] == ss[1]->i64) { inner->fnv[kk] = fv; inner->fnsc[kk] = fl; }
+        }
+    }
+    ray_t* last = sts[nst - 1];
+    if (!wv_drop_nested_rows(last, inner, false, 0)) return false;
+    return helper_result_one_value(last, tbl, inner, depth + 1);
+}
+
+
+/* What the operand `a` is when the call runs (over the whole column in a
+ * body): 1 an atom, 0 a collection, -1 not known while planning (a
+ * parameter or `let` holding a constant, a lambda's value, ...). */
+static int wv_operand_atom(ray_t* a, ray_t* tbl, const wv_scope_t* sc, int depth) {
+    if (!a || depth > WV_MAX_DEPTH) return -1;
+    if (a->type < 0) {
+        if (a->type != -RAY_SYM || (a->attrs & ATTR_QUOTED)) return 1;
+        ray_t* v;
+        if (sc) {
+            int k;
+            const wv_scope_t* at = wv_find(sc, a->i64, &k);
+            /* `derived` in helper_result_one_value's scopes: the rows */
+            if (at) return k >= 0 && at->derived[k] ? 0 : -1;
+            if (tbl_has_col(tbl, a->i64)) return 0;
+            v = ray_env_get_global(a->i64);
+        } else {
+            if (ray_env_has_lexical_local(a->i64)) return -1;
+            if (tbl_has_col(tbl, a->i64)) return 0;
+            v = query_bound_value(a->i64);
+        }
+        return !v || v->type == RAY_LAMBDA ? -1 : ray_is_atom(v) ? 1 : 0;
+    }
+    if (a->type != RAY_LIST) return 0;   /* a vector literal */
+    if ((a->attrs & ATTR_QUOTED) || a->len < 1) return -1;
+    ray_t** as = (ray_t**)ray_data(a);
+    ray_t* h = as[0];
+    if (!h || h->type != -RAY_SYM || (h->attrs & ATTR_QUOTED) || tbl_has_col(tbl, h->i64)) return -1;
+    if (sc && wv_bound(sc, h->i64)) return -1;
+    ray_t* fn = sc ? ray_env_get_global(h->i64) : ray_env_get(h->i64);
+    if (!fn || fn->type < RAY_UNARY || fn->type > RAY_VARY || (fn->attrs & RAY_FN_SPECIAL_FORM)) return -1;
+    const void* f = (const void*)(uintptr_t)fn->i64;
+    if (f == (const void*)ray_enlist_fn || f == (const void*)ray_list_fn) return 0;
+    if (wv_head_is_own_agg(a, fn)) {
+        uint16_t op = agg_kernel_of_fn(fn);
+        /* top and bot give a vector, first and last a cell (a list
+         * column's is one) */
+        return op == OP_TOP_N || op == OP_BOT_N ? 0 : op == OP_FIRST || op == OP_LAST ? -1 : 1;
+    }
+    if (!(fn->attrs & RAY_FN_ATOMIC)) return -1;
+    int r = 1;
+    for (int64_t i = 1; i < a->len; i++) {
+        int k = wv_operand_atom(as[i], tbl, sc, depth + 1);
+        if (k < 0) return -1;
+        if (k == 0) r = 0;
+    }
+    return r;
+}
+
+/* An element of the collection `xs` a fold walks: 1 an atom, 0 a
+ * collection, -1 not known. */
+static int wv_elem_atom(ray_t* xs, ray_t* tbl, const wv_scope_t* sc, int depth) {
+    if (!xs) return -1;
+    if (xs->type > 0 && xs->type != RAY_LIST) return 1;   /* a typed vector literal */
+    if (xs->type == -RAY_SYM && !(xs->attrs & ATTR_QUOTED)) {
+        /* a source column read by its name: its cells */
+        if (sc ? !wv_bound(sc, xs->i64) : !ray_env_has_lexical_local(xs->i64)) {
+            ray_col_meta_t m;
+            if (ray_table_col_meta(tbl, xs->i64, &m))
+                return (RAY_IS_PARTED(m.type) ? RAY_PARTED_BASETYPE(m.type) : m.type) == RAY_LIST ? -1 : 1;
+        }
+        return -1;
+    }
+    if (xs->type != RAY_LIST || (xs->attrs & ATTR_QUOTED) || xs->len < 2) return -1;
+    ray_t** xe = (ray_t**)ray_data(xs);
+    ray_t* h = xe[0];
+    if (!h || h->type != -RAY_SYM || (h->attrs & ATTR_QUOTED) || tbl_has_col(tbl, h->i64)) return -1;
+    if (sc && wv_bound(sc, h->i64)) return -1;
+    ray_t* fn = sc ? ray_env_get_global(h->i64) : ray_env_get(h->i64);
+    if (!fn || fn->type != RAY_VARY) return -1;
+    const void* f = (const void*)(uintptr_t)fn->i64;
+    if (f != (const void*)ray_enlist_fn && f != (const void*)ray_list_fn) return -1;
+    int r = -2;
+    for (int64_t i = 1; i < xs->len; i++) {
+        int k = wv_operand_atom(xe[i], tbl, sc, depth + 1);
+        if (k < 0 || (r != -2 && k != r)) return -1;
+        r = k;
+    }
+    return r;
+}
+
+/* helper_result_one_value of a call of a builtin that calls a function
+ * it is given: 1 or 0, or -1 when `fn` is none of them.  apply over two
+ * atoms, map and pmap over a value and an atom, map-left over an atom on
+ * the left and map-right over one on the right are one call, their value
+ * the call's; over collections they give one value per element.  A fold
+ * gives its last call's value.  The scans and prior give one value per
+ * element.  An operand planning cannot tell sets g_hr_unsure. */
+static int hr_hof_one_value(ray_t* e, ray_t* fn, ray_t* tbl, const wv_scope_t* sc, int depth) {
+    ray_t** es = (ray_t**)ray_data(e);
+    const void* f = (const void*)(uintptr_t)fn->i64;
+    int fi = 1, first = 0, last = -1;
+    ray_t* init = NULL;
+    ray_t* xs = NULL;
+    if (f == (const void*)ray_apply_fn) {
+        if (e->len != 4) return 0;
+        first = 2; last = 3;
+    } else if (f == (const void*)ray_map_fn || f == (const void*)ray_pmap_fn ||
+               f == (const void*)ray_map_right_fn) {
+        if (e->len != 4) return 0;
+        first = last = 3;
+    } else if (f == (const void*)ray_map_left_fn) {
+        if (e->len != 4) return 0;
+        first = last = 2;
+    } else if (f == (const void*)ray_fold_fn || f == (const void*)ray_fold_left_fn ||
+               f == (const void*)ray_fold_right_fn) {
+        if (e->len != 3 && e->len != 4) return 0;
+        init = e->len == 4 ? es[2] : NULL;
+        xs = es[e->len - 1];
+    } else if (f == (const void*)ray_fold_while_fn) {
+        if (e->len != 5) return 0;
+        fi = 2; init = es[3]; xs = es[4];
+    } else if (f == (const void*)ray_scan_fn || f == (const void*)ray_scan_left_fn ||
+               f == (const void*)ray_scan_right_fn || f == (const void*)ray_prior_fn) {
+        return 0;
+    } else {
+        return -1;
+    }
+    signed char shp[2];
+    ray_t* args[2];
+    if (last >= 0) {
+        int s = 1;
+        for (int i = first; i <= last; i++) {
+            int k = wv_operand_atom(es[i], tbl, sc, depth + 1);
+            if (k == 0) return 0;
+            if (k < 0) s = -1;
+        }
+        if (s < 0) { g_hr_unsure = true; return 0; }
+        args[0] = es[2]; args[1] = es[3];
+        shp[0] = (signed char)hr_shape(es[2], tbl, sc, depth + 1);
+        shp[1] = (signed char)hr_shape(es[3], tbl, sc, depth + 1);
+    } else {
+        int el = wv_elem_atom(xs, tbl, sc, depth + 1);
+        int in = init ? wv_operand_atom(init, tbl, sc, depth + 1) : el;
+        if (el < 0 || in < 0) { g_hr_unsure = true; return 0; }
+        args[0] = init ? init : xs; args[1] = xs;
+        shp[0] = (signed char)in; shp[1] = (signed char)el;
+        /* fold-right calls it with the element first */
+        if (f == (const void*)ray_fold_right_fn) {
+            ray_t* ta = args[0]; args[0] = args[1]; args[1] = ta;
+            signed char ts = shp[0]; shp[0] = shp[1]; shp[1] = ts;
+        }
+    }
+    ray_t* fnv;
+    const wv_scope_t* lex;
+    ray_t* lparams;
+    ray_t* const* lbody;
+    int64_t nlbody;
+    if (wv_fn_of(es[fi], tbl, sc, &fnv, &lex) &&
+        wv_lambda_value(fnv, lex != NULL || fnv->type == RAY_LAMBDA, &lparams, &lbody, &nlbody))
+        return hr_lambda_one_value(fnv, lex, lparams, lbody, nlbody, args, 2, shp, tbl, sc, depth + 1);
+    /* a builtin called on atoms: an atomic one gives an atom */
+    ray_t* h = es[fi];
+    ray_t* b = h && h->type == -RAY_SYM && !(h->attrs & ATTR_QUOTED) && !(sc && wv_bound(sc, h->i64))
+             ? (sc ? ray_env_get_global(h->i64) : ray_env_get(h->i64)) : NULL;
+    if (b && b->type >= RAY_UNARY && b->type <= RAY_VARY && (b->attrs & RAY_FN_ATOMIC) && shp[0] && shp[1])
+        return 1;
+    g_hr_unsure = true;
+    return 0;
+}
+
 static bool helper_result_one_value(ray_t* e, ray_t* tbl, const wv_scope_t* sc, int depth) {
-    if (!e || depth > 32) return false;
+    if (!e || depth > WV_MAX_DEPTH) return false;
     if (e->type == -RAY_SYM) {
         if (e->attrs & ATTR_QUOTED) return true;
         if (sc) {
-            for (int k = sc->n - 1; k >= 0; k--) if (sc->names[k] == e->i64) return !sc->derived[k];
+            int k;
+            const wv_scope_t* at = wv_find(sc, e->i64, &k);
+            if (at) {
+                /* read where it decides the result: a value of a shape
+                 * planning cannot see (hr_bind) leaves it undecided */
+                if (k >= 0 && at->unk[k]) g_hr_unsure = true;
+                return k >= 0 && !at->derived[k];
+            }
             /* a free name in a body: a source column is rows, a global
              * holding an atom one value */
             if (tbl_has_col(tbl, e->i64)) return false;
@@ -6825,55 +7366,61 @@ static bool helper_result_one_value(ray_t* e, ray_t* tbl, const wv_scope_t* sc, 
     ray_t* lparams = NULL;
     ray_t* const* lbody = NULL;
     int64_t nlbody = 0;
-    if (!(sc && h && h->type == -RAY_SYM && wv_name_derived(sc, h->i64)) &&
-        wv_lambda_head(h, tbl, sc != NULL, &lparams, &lbody, &nlbody)) {
-        if (nlbody < 1) return false;
-        int64_t np = lparams && (lparams->type == RAY_SYM || lparams->type == RAY_LIST) ? lparams->len : 0;
-        if (np != e->len - 1 || np > WV_MAX_NAMES) return false;
-        wv_scope_t inner = { .params = NULL, .n = 0 };
-        for (int64_t j = 0; j < np; j++) {
-            int64_t ps = lparams->type == RAY_SYM
-                ? ray_read_sym(ray_data(lparams), j, lparams->type, lparams->attrs)
-                : (((ray_t**)ray_data(lparams))[j] && ((ray_t**)ray_data(lparams))[j]->type == -RAY_SYM
-                   ? ((ray_t**)ray_data(lparams))[j]->i64 : -1);
-            if (ps < 0 || !wv_name_set(&inner, ps, !helper_result_one_value(es[j + 1], tbl, sc, depth + 1)))
-                return false;
-        }
-        for (int64_t b = 0; b + 1 < nlbody; b++) {
-            ray_t* st = lbody[b];
-            bool top_let = st && st->type == RAY_LIST && !(st->attrs & ATTR_QUOTED) && st->len == 3 &&
-                           wv_head_is_let(((ray_t**)ray_data(st))[0]);
-            /* a name rebound where this walk cannot follow it: rows */
-            if (!wv_drop_nested_rows(st, &inner, top_let, 0)) return false;
-            if (top_let) {
-                ray_t** ss = (ray_t**)ray_data(st);
-                if (ss[1]->type != -RAY_SYM ||
-                    !wv_name_set(&inner, ss[1]->i64, !helper_result_one_value(ss[2], tbl, &inner, depth + 1)))
-                    return false;
-            }
-        }
-        ray_t* last = lbody[nlbody - 1];
-        if (!wv_drop_nested_rows(last, &inner, false, 0)) return false;
-        return helper_result_one_value(last, tbl, &inner, depth + 1);
-    }
+    ray_t* fnv = NULL;
+    const wv_scope_t* lex = NULL;
+    /* the lambda the head names or writes, as the whole-verb walk follows
+     * it: by alias, through a parameter given one, a `let` of a literal */
+    if (wv_fn_of(h, tbl, sc, &fnv, &lex) &&
+        wv_lambda_value(fnv, lex != NULL || fnv->type == RAY_LAMBDA, &lparams, &lbody, &nlbody))
+        return hr_lambda_one_value(fnv, lex, lparams, lbody, nlbody, es + 1, e->len - 1, NULL, tbl, sc, depth);
     if (!h || h->type != -RAY_SYM || (h->attrs & ATTR_QUOTED) || tbl_has_col(tbl, h->i64)) return false;
-    if (sc && wv_name_derived(sc, h->i64)) return false;
+    if (sc && wv_bound(sc, h->i64)) return false;
     /* what the head holds: in the query's own expression a parameter or a
      * let of its caller is read first (ray_env_get) */
     ray_t* fn = sc ? ray_env_get_global(h->i64) : ray_env_get(h->i64);
     if (!fn || fn->type < RAY_UNARY || fn->type > RAY_VARY) return false;
     if (fn->attrs & RAY_FN_SPECIAL_FORM) {
-        if (wv_head_is_let(h))
+        if (wv_head_is_let_in(h, sc))
             return e->len == 3 && helper_result_one_value(es[2], tbl, sc, depth + 1);
-        if ((const void*)(uintptr_t)fn->i64 == (const void*)ray_do_fn)
+        if ((const void*)(uintptr_t)fn->i64 == (const void*)ray_do_fn) {
+            /* in a body, its forms as statements (wv_walk_stmts) */
+            if (sc && wv_do_has_let(e, sc)) {
+                wv_scope_t dsc;
+                wv_scope_copy(&dsc, sc);
+                return hr_stmts_one_value(es + 1, e->len - 1, tbl, &dsc, depth);
+            }
             return helper_result_one_value(es[e->len - 1], tbl, sc, depth + 1);
+        }
+        /* in a body, an `if` on conditions the same for every row: one
+         * value when every arm is (#2047) */
+        if (sc && ray_is_cond_fn((const void*)(uintptr_t)fn->i64) && e->len >= 3) {
+            for (int64_t i = 1; i + 1 < e->len; i += 2)
+                if (!wv_rowfree(es[i], sc, 0)) return false;
+            for (int64_t i = 2; i < e->len; i++)
+                if ((i == e->len - 1 || !(i & 1)) && !helper_result_one_value(es[i], tbl, sc, depth + 1))
+                    return false;
+            return true;
+        }
         return false;
     }
     if (wv_head_is_own_agg(e, fn)) return true;
+    /* a builtin that calls a function it is given (key_hof_table) */
+    if (fn->type == RAY_VARY) {
+        int hk = hr_hof_one_value(e, fn, tbl, sc, depth);
+        if (hk >= 0) return hk;
+    }
     if (!(fn->attrs & RAY_FN_ATOMIC)) return false;
     for (int64_t i = 1; i < e->len; i++)
         if (!helper_result_one_value(es[i], tbl, sc, depth + 1)) return false;
     return true;
+}
+
+/* helper_result_one_value of the query's output `e`, and false when its
+ * shape depends on what planning cannot see (g_hr_unsure) */
+static bool helper_one_decided(ray_t* e, ray_t* tbl) {
+    g_hr_unsure = false;
+    bool one = helper_result_one_value(e, tbl, NULL, 0);
+    return one && !g_hr_unsure;
 }
 
 static int collect_col_refs_walk(ray_t* expr, ray_t* tbl, int64_t* out_syms,
@@ -38020,6 +38567,7 @@ by_dict_done:
                     scratch_free(sel_slots_hdr); DICT_VIEW_CLOSE(dv); return ray_error("oom", NULL);
                 }
                 int64_t n_scalars = 0;
+                uint64_t helper_one_mask = 0;   /* outputs found one value */
                 for (int64_t i = 0; i + 1 < dict_n && !any_row_proj; i += 2) {
                     int64_t kid = dict_elems[i]->i64;
                     if (kid == from_id || kid == where_id || kid == by_id ||
@@ -38030,17 +38578,18 @@ by_dict_done:
                     /* fold over a column, at of one at a one-value index:
                      * one value of the (kept) column, as an aggregate is
                      * (#1429) */
-                    bool group_scalar = (ray_table_nrows(tbl) > 0 &&
+                    /* a helper whose body aggregates its argument and
+                     * ends in one value: an aggregate, as written
+                     * inline (#1673) */
+                    bool helper_one = expr_nests_helper_agg(e, tbl) && helper_one_decided(e, tbl);
+                    bool group_scalar = helper_one || (ray_table_nrows(tbl) > 0 &&
                         (expr_reads_group_whole(e, tbl) || helper_reads_group_whole(e, tbl) ||
                          /* at a one-value index of a whole-column verb's
                           * value, `(at (reverse c) 0)`: one value too (#1654) */
                          (!has_agg && !is_whole_column_projection(e, tbl) &&
                           expr_nests_whole_verb(e, tbl, 0))) &&
-                        expr_one_value(e, tbl, 0)) ||
-                        /* a helper whose body aggregates its argument and
-                         * ends in one value: an aggregate, as written
-                         * inline (#1673) */
-                        (expr_nests_helper_agg(e, tbl) && helper_result_one_value(e, tbl, NULL, 0));
+                        expr_one_value(e, tbl, 0));
+                    if (helper_one && i / 2 < 64) helper_one_mask |= 1ull << (i / 2);
                     any_agg |= has_agg || group_scalar;
                     any_row_proj = group_scalar ? 0
                                  : has_agg ? expr_refs_row_column(e, tbl)
@@ -38079,6 +38628,19 @@ by_dict_done:
                      * whole (kept) column, once, as its body written inline
                      * reads it; one value or a column, as that gives (#1673) */
                     bool helper_agg = expr_nests_helper_agg(expr, tbl);
+                    /* its value one value of the rows (as the first pass
+                     * found, or found here); one whose shape planning
+                     * cannot tell keeps the per-row call */
+                    bool helper_one = false;
+                    if (helper_agg) {
+                        if (i / 2 < 64 && (helper_one_mask >> (i / 2) & 1)) {
+                            helper_one = true;
+                        } else {
+                            g_hr_unsure = false;
+                            helper_one = helper_result_one_value(expr, tbl, NULL, 0);
+                            if (g_hr_unsure) helper_agg = helper_one = false;
+                        }
+                    }
                     int whole_verb = helper_agg || select_fallback_bulk_minmax(expr, tbl, nrows) ||
                                      (!(nrows == 0 && (expr_reads_group_whole(expr, tbl) ||
                                                        helper_reads_group_whole(expr, tbl))) &&
@@ -38161,8 +38723,10 @@ by_dict_done:
                                  * boxed as a cell, never read as rows */
                                 bool gwhole = expr_reads_group_whole(expr, eval_tbl) ||
                                               helper_reads_group_whole(expr, eval_tbl);
+                                bool boxed = false;
                                 if (whole_verb && gwhole && col && !RAY_IS_ERR(col) && !ray_is_atom(col) &&
                                     expr_one_value(expr, eval_tbl, 0)) {
+                                    boxed = true;
                                     ray_t* cell = ray_list_new(1);
                                     if (cell && !RAY_IS_ERR(cell)) cell = ray_list_append_take(cell, col);
                                     ray_release(col);
@@ -38172,6 +38736,16 @@ by_dict_done:
                                     ((gwhole && (ray_is_atom(col) || (col->type == RAY_LIST && col->len == 1 &&
                                                                       expr_one_value(expr, eval_tbl, 0)))) ||
                                      ((nested_whole || helper_agg) && ray_is_atom(col)));
+                                /* a helper whose value is one value of the
+                                 * rows, as its body written inline: a
+                                 * collection (top, bot) is one cell */
+                                if (helper_one && !boxed && col && !RAY_IS_ERR(col) && !ray_is_atom(col)) {
+                                    ray_t* cell = ray_list_new(1);
+                                    if (cell && !RAY_IS_ERR(cell)) cell = ray_list_append_take(cell, col);
+                                    ray_release(col);
+                                    col = cell ? cell : ray_error("oom", NULL);
+                                    whole_atom = col && !RAY_IS_ERR(col);
+                                }
                                 if (whole_atom) one_value = 1;
                                 /* an aggregate whose one value is a collection
                                  * (top, bot): one cell, as the planned route

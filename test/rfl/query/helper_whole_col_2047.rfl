@@ -1,0 +1,142 @@
+;; A helper the planner does not inline whose body applies a whole-column
+;; verb or an aggregate to a source column it reads by its own name runs
+;; once over the whole column, as the inlined body, the helper given the
+;; column and the call outside a query with the column as a value do
+;; (#2047).  It is followed through an alias, a parameter given it, a let
+;; of a lambda, apply and the map family, and recursion whose test reads
+;; no row.
+(set t (table [g s c n] (list ['a 'a 'b 'b] ['x 'y 'xa 'y] (list "ax" "b" "xa" "b") [1 2 3 4])))
+(set id (fn [x] x))
+(set r (fn [q] (at q 'r)))
+(set hn (fn [z] (do (id 1) (count s))))
+(set rn (fn [z] (do (id 1) (reverse n))))
+(set sn (fn [z] (do (id 1) (sum n))))
+(set pn (fn [z] (do (id 1) (+ n (sum n)))))
+(set ln (fn [z] (let y 1) (avg n)))
+;; the issue's table: as written in the query and as the helper given it
+(r (select {r: (hn 0) from: t})) -- [4]
+(r (select {r: (count s) from: t})) -- [4]
+(r (select {r: (rn 0) from: t})) -- [4 3 2 1]
+(r (select {r: (sn 0) from: t})) -- [10]
+(r (select {r: (ln 0) from: t})) -- [2.5]
+(r (select {r: (pn 0) from: t})) -- [11 12 13 14]
+;; beside a row output, under where:, by: and in update
+(r (select {r: (sn 0) m: n from: t})) -- [10 10 10 10]
+(r (select {r: (sn 0) from: t where: (> n 1)})) -- [9]
+(r (select {r: (rn 0) from: t where: (> n 1)})) -- [4 3 2]
+(r (select {r: (sn 0) by: g from: t})) -- [3 7]
+(r (update {r: (rn 0) from: t})) -- [4 3 2 1]
+;; reached through an alias, a parameter, a let, apply, map and recursion
+(set al sn)
+(r (select {r: (al 0) from: t})) -- [10]
+(set callf (fn [f] (do (id 1) (f 0))))
+(r (select {r: (callf sn) from: t})) -- [10]
+(set lf (fn [z] (let g (fn [y] (do (id 1) (sum n)))) (g 0)))
+(r (select {r: (lf 0) from: t})) -- [10]
+(set sb (fn [a b] (do (id 1) (sum n))))
+(r (select {r: (apply sb [0] [0]) from: t})) -- [10]
+(r (select {r: (map sn (list 0)) from: t})) -- [10]
+;; map-left over an atom on the left is one call: one value, alone as beside
+(r (select {r: (map-left sb 0 (list 0)) from: t})) -- [10]
+(r (select {r: (map-left sb 0 (list 0)) from: t where: (> n 1)})) -- [9]
+(r (select {r: (map-left sb 0 (list 0)) m: n from: t})) -- [10 10 10 10]
+(set rec (fn [k] (if (> k 0) (rec (- k 1)) (sum n))))
+(r (select {r: (rec 2) from: t})) -- [10]
+(set inner (fn [z] (do (id 1) (sn z))))
+(r (select {r: (inner 0) from: t})) -- [10]
+;; a parameter or let named like the column hides it: per row, as before
+(set sh (fn [n] (do (id 1) (sum n))))
+(r (select {r: (sh 7) from: t})) -- [7 7 7 7]
+(set shl (fn [z] (let n 5) (sum n)))
+(r (select {r: (shl 0) from: t})) -- [5 5 5 5]
+;; an effect in such a helper runs once, as for a helper given the column
+(set G 0)
+(set ef (fn [z] (do (set G (+ G 1)) (sum n))))
+(r (select {r: (ef 0) from: t})) -- [10]
+G -- 1
+;; what the walk cannot see keeps the per-row call: an if testing a row,
+;; a closure, a callee computed inside the body
+(set rowif (fn [z] (do (id 1) (if (> n 2) (sum n) 0))))
+(r (select {r: (rowif 0) from: t})) -- [0 0 3 4]
+(set mk (fn [k] (fn [z] (+ k (sum n)))))
+(set clo (mk 0))
+(r (select {r: (clo 0) from: t})) -- [1 2 3 4]
+(set L (list sn))
+(set fromlist (fn [z] (do (id 1) ((at L 0) 0))))
+(r (select {r: (fromlist 0) from: t})) -- [1 2 3 4]
+;; elementwise verbs keep their per-row answers
+(set cn (fn [z] (do (id 1) (concat c "x"))))
+(r (select {r: (cn 0) from: t})) -- (list "axx" "bx" "xax" "bx")
+;; top and bot answer one value, a collection boxed as one cell, as the
+;; body written in the query does: by name and given the column
+(set tn (fn [z] (do (id 1) (top n 2))))
+(set tz (fn [z] (do (id 1) (top z 2))))
+(set bn (fn [z] (do (id 1) (bot n 2))))
+(r (select {r: (top n 2) from: t})) -- (list [4 3])
+(r (select {r: (tn 0) from: t})) -- (list [4 3])
+(r (select {r: (tz n) from: t})) -- (list [4 3])
+(r (select {r: (bn 0) from: t})) -- (list [1 2])
+(r (select {r: (tn 0) m: n from: t})) -- (list [4 3] [4 3] [4 3] [4 3])
+(r (select {r: (tz n) m: n from: t})) -- (list [4 3] [4 3] [4 3] [4 3])
+(r (select {r: (tn 0) from: t where: (> n 1)})) -- (list [4 3])
+(r (select {r: (tn 0) by: g from: t})) -- (list [2 1] [4 3])
+;; the walk and the one-value test read a body equally deep: an aggregate
+;; 63 forms down is one value, by name and given the column; from 64 down
+;; the call stays per row
+(set d63 (fn [z] (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (sum n))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))
+(set z63 (fn [z] (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (sum z))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))
+(set d64 (fn [z] (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (sum n)))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))
+(set z64 (fn [z] (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (do (id 1) (sum z)))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))
+(r (select {r: (d63 0) from: t})) -- [10]
+(r (select {r: (d63 0) from: t where: (> n 2)})) -- [7]
+(r (select {r: (z63 n) from: t})) -- [10]
+(r (select {r: (d64 0) from: t})) -- [1 2 3 4]
+(r (select {r: (z64 n) from: t})) -- [1 2 3 4]
+;; a builtin calling a lambda once over atoms gives that call's one value:
+;; apply over two atoms, map and pmap over a value and an atom, map-left
+;; and map-right; a fold gives its last call's; written in the query too
+(set apn (fn [z] (do (id 1) (apply (fn [a b] (+ a (count n))) 5 1))))
+(r (select {r: (apn 0) from: t})) -- [9]
+(r (select {r: (apn 0) from: t where: (> n 1)})) -- [8]
+(r (select {r: (apn 0) m: n from: t})) -- [9 9 9 9]
+(r (select {r: (apply (fn [a b] (+ a (count n))) 5 1) from: t})) -- [9]
+(set mpn (fn [z] (do (id 1) (map (fn [a b] (+ a (count n))) 5 1))))
+(r (select {r: (mpn 0) from: t})) -- [9]
+(set pmn (fn [z] (do (id 1) (pmap (fn [a b] (+ a (count n))) 5 1))))
+(r (select {r: (pmn 0) from: t where: (> n 1)})) -- [8]
+(set fon (fn [z] (do (id 1) (fold (fn [a b] (+ a (count n))) 0 [1 2]))))
+(r (select {r: (fon 0) from: t})) -- [8]
+(set frn (fn [z] (do (id 1) (fold-right (fn [a b] (+ a (count n))) 0 [1 2]))))
+(r (select {r: (frn 0) from: t where: (> n 1)})) -- [4]
+(set fsn (fn [z] (do (id 1) (fold (fn [a b] (+ a (sum b))) 0 (enlist n)))))
+(r (select {r: (fsn 0) from: t})) -- [10]
+;; an operand that is a parameter given a constant: planning cannot tell
+;; an atom from a vector, so the helper stays per row
+(set apx (fn [x] (do (id 1) (apply (fn [a b] (+ a (count n))) x 1))))
+(r (select {r: (apx 5) from: t})) -- [6 6 6 6]
+;; a let inside a do reaches the forms after it in that do
+(set dl (fn [z] (do (let g2 (fn [q] (do (id 1) (sum n)))) (g2 z))))
+(r (select {r: (dl 0) from: t})) -- [10]
+(r (select {r: (dl 0) from: t where: (> n 1)})) -- [9]
+(set dw (fn [z] (do (id 1) (let w n) (sum w))))
+(r (select {r: (dw 0) from: t})) -- [10]
+(set dg (fn [x] (do (id 1) (let w (sum x)) w)))
+(r (select {r: (dg n) from: t})) -- [10]
+;; one bound in a nested do is not followed past it: per row
+(set dd (fn [z] (do (do (let w n)) (sum w))))
+(r (select {r: (dd 0) from: t})) -- [1 2 3 4]
+;; a lambda written in the query and run by a helper, a fold or as the
+;; head runs over the whole column too
+(set callw (fn [f w] (do (id 1) (f w))))
+(r (select {r: (callw (fn [q] (sum q)) n) from: t})) -- [10]
+(r (select {r: (fold (fn [a b] (+ a (sum b))) 0 (enlist n)) from: t})) -- [10]
+(r (select {r: ((fn [z] (do (id 1) (sum n))) 0) from: t})) -- [10]
+(r (select {r: (map (fn [q] (sum q)) (enlist n)) from: t})) -- [10]
+;; a let whose value planning cannot read the shape of does not matter
+;; unless the result reads it
+(set GV [10 20])
+(set unr (fn [z] (id 1) (let k (fold (fn [a b] (+ a b)) 0 GV)) (sum n)))
+(r (select {r: (unr 0) from: t})) -- [10]
+(r (select {r: (unr 0) from: t where: (> n 1)})) -- [9]
+(set usd (fn [z] (id 1) (let k (fold (fn [a b] (+ a b)) 0 GV)) (+ k (sum n))))
+(r (select {r: (usd 0) from: t})) -- [31 32 33 34]

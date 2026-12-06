@@ -228,18 +228,30 @@ lambda literal) is called with the column, not a row, when its body applies a
 whole-column verb to its argument: to a parameter, or to a value the body
 derives from one through `let`s and calls (the latest `let` of a name decides,
 so a parameter rebound to a constant no longer counts, nor does a name rebound
-inside a nested `do`, an `if` arm or another argument). The verb may stand at the top of a
-statement, under a call, in a `let`'s value, in a `do`'s last form, or in a
-helper the body calls with such a value. In a `select` projection such a helper
-receives the whole column (the rows `where:` keeps), as it does in `update` and
-under `by:`, so it gives what the verb written in place gives; an effect in it
-happens once, not once per row. Otherwise the helper keeps its per-row call,
-and a verb in it sees one cell: a closure, a verb only reached through an `if`
-arm, a verb applied to a constant or a global
-(`(fn [x] (let k (reverse [1 2])) (+ x (count k)))` adds 2 to each row's
-cell), a verb
-passed in as an argument, and a lambda bound by a `let` in the projection and
-then called, `(do (let h (fn [x] (let y 1) (reverse x))) (h b))`
+inside an `if` arm or another argument; a `let` among the forms of a `do`
+reaches the forms after it in that `do`, but not past a `do` nested in it). So it is when the body
+applies the verb to a source column it reads by its own name, a free name that
+no parameter or `let` of the body hides: `(fn [z] (let y 1) (reverse b))` is
+called once, as `(reverse b)` written in place, whatever it is given
+([#2047](https://github.com/RayforceDB/rayforce/issues/2047)). The verb may
+stand at the top of a statement, under a call, in a `let`'s value, in a `do`'s
+last form, in an arm of an `if` whose tests read no row (a parameter given a
+constant, as a recursion's count is), or in a lambda the body calls: a helper
+by name or alias, a lambda passed in as an argument, one bound by a `let` of
+the body, or one `map` and its kin, `apply` or the folds call. That holds as
+well for a lambda written in the query and run by a helper, by `map`, a fold
+or a scan, or as the head of the call: `(callf (fn [q] (sum q)) h)` and
+`((fn [z] (let q 1) (sum h)) 0)` run once, as outside a query. In a `select`
+projection such a helper receives the whole column (the rows `where:` keeps),
+as it does in `update` and under `by:`, so it gives what the verb written in
+place gives; an effect in it happens once, not once per row. Otherwise the
+helper keeps its per-row call, and a verb in it sees one cell: a closure, a
+verb only reached through an `if` arm whose test reads a row, a verb applied
+to a constant or a global (`(fn [x] (let k (reverse [1 2])) (+ x (count k)))`
+adds 2 to each row's cell), a verb passed in as an argument, a lambda taken
+out of a container or otherwise computed inside the body, a column read
+through `eval`, and a lambda bound by a `let` in the
+projection and then called, `(do (let h (fn [x] (let y 1) (reverse x))) (h b))`
 ([#1654](https://github.com/RayforceDB/rayforce/issues/1654)).
 
 The same holds for an aggregate: a helper the planner does not inline whose
@@ -252,9 +264,25 @@ the column `(- h (avg h))` gives; under `by:` it gives each group's value, and
 in `update` the value written to every row. Inside such a body called from a
 query, `first` and `last` of a value of the query's rows skip nulls, as the
 query's own do, so `(fn [x] (let q 1) (first x))` gives the first non-null
-cell on every route. A closure, an aggregate reached only through an `if` arm,
-one applied to a constant or a global, or passed in as an argument, keep the
-per-row call ([#1673](https://github.com/RayforceDB/rayforce/issues/1673)).
+cell on every route. An aggregate over a source column the body reads by its
+own name counts the same way, `(fn [z] (let q 1) (sum h))` giving one value
+as `(sum h)` does, reached on the same paths as a whole-column verb
+([#2047](https://github.com/RayforceDB/rayforce/issues/2047)). An aggregate
+whose one value is a collection, `top` or `bot`, is one cell holding it, as
+written inline: over the `h` of the example below,
+`(fn [x] (let q 1) (top x 2))` gives `(list [6 5])`, spread beside a row
+output, whether the helper is given the column or reads it by name;
+a builtin that calls a lambda once, `apply` over two atoms, `map` or `pmap`
+over a value and an atom, `map-left` over an atom on the left or `map-right`
+over one on the right, gives what that call gives, and a fold its last
+call's value, one value when that is; over collections `map` and its kin,
+the scans and `prior` give one value per element, a list read as rows.
+Where planning cannot tell an atom from a collection, an operand that is a
+parameter or a `let` given a constant, the helper keeps the per-row call. A
+closure, an aggregate reached only through an `if` arm whose test reads a
+row, one applied to a constant or a global, or passed in as an argument, and
+one nested more than 64 forms deep in the body keep the per-row call
+([#1673](https://github.com/RayforceDB/rayforce/issues/1673)).
 
 ```lisp
 (set t (table [g h] (list [0 1 0 1 0 1] [0N 2 3 0N 5 6])))
