@@ -476,10 +476,10 @@ static bool fold_binary_const(ray_graph_t* g, ray_op_t* node) {
         (lhs->out_type == RAY_TIMESPAN && rhs->out_type == RAY_TIME))
         return false;
 
-    /* Symbol ids cannot be constant-folded as ordered integers (#738). */
-    if ((node->opcode == OP_LT || node->opcode == OP_LE ||
-         node->opcode == OP_GT || node->opcode == OP_GE) &&
-        (le->literal->type == -RAY_SYM || re->literal->type == -RAY_SYM))
+    /* Symbol ids cannot be constant-folded as ordered integers (#738), nor
+     * as numbers: arithmetic on a symbol raises when it runs (#2110). */
+    if ((le->literal->type == -RAY_SYM || re->literal->type == -RAY_SYM) &&
+        node->opcode != OP_EQ && node->opcode != OP_NE)
         return false;
 
     double lf = 0.0, rf = 0.0;

@@ -127,6 +127,12 @@ retain their text identity even when execution metadata uses SYM. Symbol/text
 pairs are not rejected by this gate; their existing operand-shape checks still
 apply at execution.
 
+Arithmetic (`ray_add`, `ray_sub`, `ray_mul`, `ray_div`, `ray_idiv`, `ray_mod`,
+`ray_pow_op`) over a SYM operand, a column or a symbol constant, executes to
+the builtin's `type` error, as `(+ 'a 1)` does, never a number made from the
+symbols' ids ([#2110](https://github.com/RayforceDB/rayforce/issues/2110)).
+The comparisons, `ray_min2` and `ray_max2` still read a SYM column's ids.
+
 ### ray_if
 
 Ternary conditional: for each element, returns `then_val` where `cond` is true, `else_val` otherwise.

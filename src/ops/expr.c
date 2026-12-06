@@ -104,7 +104,6 @@ static bool atom_to_numeric(ray_t* atom, double* out_f, int64_t* out_i, bool* ou
             *out_is_f64 = true;
             return true;
         case -RAY_I64:
-        case -RAY_SYM:
         case -RAY_DATE:
         case -RAY_TIME:
         case -RAY_TIMESTAMP:
@@ -1757,6 +1756,27 @@ static ray_t* ew_temporal_atom(ray_t* x, int8_t t, ray_t* buf) {
     return buf;
 }
 
+/* Is node `id` an operand of + - * / % div pow, the verbs that read a value
+ * as a number?  Asked only of a symbol register read as a value (a column
+ * not consumed solely by comparisons, or a symbol constant): arithmetic on
+ * it raises the builtin's type error in the executor
+ * (exec_binary_odd_operands), where a fused lane would add the symbols'
+ * ids (#2110). */
+__attribute__((noinline, cold))
+static bool expr_sym_arith_reader(ray_graph_t* g, uint32_t id, uint32_t nc) {
+    for (uint32_t k = 0; k < nc; k++) {
+        const ray_op_t* n = &g->nodes[k];
+        if (n->arity < 2 || (n->in_id[0] != id && n->in_id[1] != id)) continue;
+        switch (n->opcode) {
+            case OP_ADD: case OP_SUB: case OP_MUL: case OP_DIV:
+            case OP_MOD: case OP_IDIV: case OP_POW:
+                return true;
+            default: break;
+        }
+    }
+    return false;
+}
+
 /* Compile expression DAG into flat instruction array.
  * Returns true on success. Only compiles element-wise subtrees. */
 bool expr_compile(ray_graph_t* g, ray_t* tbl, ray_op_t* root, ray_expr_t* out, ray_t** err) {
@@ -1984,9 +2004,14 @@ bool expr_compile(ray_graph_t* g, ray_t* tbl, ray_op_t* root, ray_expr_t* out, r
                 }
                 /* Nullable SYM read as a value is out of scope: sym ids are
                  * indistinguishable from the null sentinel (id 0) in raw
-                 * integer lanes. */
+                 * integer lanes.  Arithmetic on a SYM column is the
+                 * executor's type error, never a lane of ids (#2110). */
                 if (col_nulls && elem == RAY_SYM)
                     EXPR_BAIL(EXPR_BAIL_NULLS);
+                /* need_proof: not read only by comparisons */
+                if (RAY_UNLIKELY(elem == RAY_SYM) && need_proof &&
+                    expr_sym_arith_reader(g, node->id, nc))
+                    EXPR_BAIL(EXPR_BAIL_ROOT);
                 /* Past every gate.  A source whose plain vector is ready
                  * (generation 0, or a published materialization) keeps
                  * today's capture; a generation-2 single-file source is
@@ -2066,6 +2091,12 @@ bool expr_compile(ray_graph_t* g, ray_t* tbl, ray_op_t* root, ray_expr_t* out, r
                      * enables fused evaluation of SYM column comparisons
                      * (e.g. id2 = 'id080' compiles to integer EQ). */
                     if (ext->literal->type == -RAY_STR) {
+                        /* the id of the symbol of its text, which only a
+                         * comparison with a symbol may read (#1936); to an
+                         * arithmetic reader it is whatever the intern table
+                         * holds, if anything (#2085) */
+                        if (node->id >= nc || !sym_cmp_safe[node->id])
+                            EXPR_BAIL(EXPR_BAIL_CONST);
                         const char* s = ray_str_ptr(ext->literal);
                         size_t slen = ray_str_len(ext->literal);
                         int64_t sid = ray_sym_find(s, slen);
@@ -2075,6 +2106,15 @@ bool expr_compile(ray_graph_t* g, ray_t* tbl, ray_op_t* root, ray_expr_t* out, r
                         if (sid < 0) { const_unres[r] = true; sid = -1; }
                         ci = sid;
                         cf = (double)sid;
+                        is_f64 = false;
+                    } else if (ext->literal->type == -RAY_SYM) {
+                        /* its id, which a comparison reads; arithmetic on
+                         * a symbol is the executor's type error (#2110) */
+                        if (!(node->id < nc && sym_cmp_safe[node->id]) &&
+                            expr_sym_arith_reader(g, node->id, nc))
+                            EXPR_BAIL(EXPR_BAIL_CONST);
+                        ci = ext->literal->i64;
+                        cf = (double)ci;
                         is_f64 = false;
                     } else {
                         EXPR_BAIL(EXPR_BAIL_CONST);
@@ -6461,6 +6501,39 @@ static void par_binary_fn(void* ctx, uint32_t worker_id, int64_t start, int64_t 
     }
 }
 
+/* A vector operand of no numeric type: a symbol column is read for
+ * comparisons (its ids against a resolved symbol), but arithmetic on it has
+ * no meaning, so it raises the builtin's error word for word (arith.c).  The
+ * planner declines it outside an if arm; inside one it plans the arm, which
+ * may never be taken, and the arm raises here when it runs (#2110).  Any
+ * other type is unsupported.  NULL when the operands are fine. */
+__attribute__((noinline, cold))
+static ray_t* exec_binary_odd_operands(ray_op_t* op, ray_t* lhs, ray_t* rhs,
+                                       bool l_ok, bool r_ok) {
+    bool l_sym = !l_ok && (RAY_IS_SYM(lhs->type) || lhs->type == -RAY_SYM);
+    bool r_sym = !r_ok && (RAY_IS_SYM(rhs->type) || rhs->type == -RAY_SYM);
+    if (!(l_ok || l_sym) || !(r_ok || r_sym))
+        return ray_error("type", "expr eval: unsupported column type in binary op, got %s and %s",
+                         ray_type_name(lhs->type), ray_type_name(rhs->type));
+    const char* verb = NULL;
+    bool by = false;
+    switch (op->opcode) {
+        case OP_ADD:  verb = "add"; break;
+        case OP_SUB:  verb = "subtract"; break;
+        case OP_MUL:  verb = "multiply"; break;
+        case OP_DIV:  verb = "divide"; by = true; break;
+        case OP_MOD:  verb = "mod"; by = true; break;
+        case OP_IDIV: verb = "div"; by = true; break;
+        case OP_POW:  verb = "pow"; break;
+        default: return NULL;
+    }
+    const char* ln = ray_type_name((int8_t)(lhs->type < 0 ? lhs->type : -lhs->type));
+    const char* rn = ray_type_name((int8_t)(rhs->type < 0 ? rhs->type : -rhs->type));
+    if (op->opcode == OP_POW)
+        return ray_error("type", "pow: expects numeric base and exponent, got %s and %s", ln, rn);
+    return ray_error("type", by ? "cannot %s %s by %s" : "cannot %s %s and %s", verb, ln, rn);
+}
+
 ray_t* exec_elementwise_binary(ray_graph_t* g, ray_op_t* op, ray_t* lhs, ray_t* rhs) {
     if (!lhs || RAY_IS_ERR(lhs)) return lhs;
     if (!rhs || RAY_IS_ERR(rhs)) return rhs;
@@ -6661,14 +6734,16 @@ ray_t* exec_elementwise_binary(ray_graph_t* g, ray_op_t* op, ray_t* lhs, ray_t* 
      * arms, which read the cells at the wrong width and silently
      * mismatched every row. */
     {
-        bool l_ok = l_scalar || (lhs->type >= RAY_BOOL && lhs->type <= RAY_TIMESTAMP)
-                             || RAY_IS_SYM(lhs->type);
-        bool r_ok = r_scalar || (rhs->type >= RAY_BOOL && rhs->type <= RAY_TIMESTAMP)
-                             || RAY_IS_SYM(rhs->type);
-        if (!l_ok || !r_ok) {
-            ray_release(result);
-            return ray_error("type", "expr eval: unsupported column type in binary op, got %s and %s",
-                             ray_type_name(lhs->type), ray_type_name(rhs->type));
+        bool l_ok = l_scalar ? lhs->type != -RAY_SYM
+                             : (lhs->type >= RAY_BOOL && lhs->type <= RAY_TIMESTAMP);
+        bool r_ok = r_scalar ? rhs->type != -RAY_SYM
+                             : (rhs->type >= RAY_BOOL && rhs->type <= RAY_TIMESTAMP);
+        if (RAY_UNLIKELY(!l_ok || !r_ok)) {
+            ray_t* err = exec_binary_odd_operands(op, lhs, rhs, l_ok, r_ok);
+            if (err) {
+                ray_release(result);
+                return err;
+            }
         }
     }
 

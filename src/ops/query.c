@@ -30804,6 +30804,14 @@ static bool expr_one_value(ray_t* e, ray_t* tbl, int depth) {
     if (is_agg_expr(e)) return true;
     ray_t** es = (ray_t**)ray_data(e);
     ray_t* h = es[0];
+    if (h && h->type == RAY_LIST && !(h->attrs & ATTR_QUOTED)) {
+        /* a lambda called in place, ((fn [] ..)): its body, inlined */
+        ray_t* x = query_inline_helpers(e, tbl);
+        if (!x || RAY_IS_ERR(x)) { if (x && RAY_IS_ERR(x)) ray_error_free(x); return false; }
+        bool r = x != e && expr_one_value(x, tbl, depth + 1);
+        ray_release(x);
+        return r;
+    }
     if (!h || h->type != -RAY_SYM || (h->attrs & ATTR_QUOTED) || query_head_col_hides(tbl, h->i64) ||
         ray_env_has_lexical_local(h->i64)) return false;
     ray_t* fn = ray_env_get_head(h->i64);
@@ -30819,9 +30827,16 @@ static bool expr_one_value(ray_t* e, ray_t* tbl, int depth) {
         return r;
     }
     if (fn->type == RAY_VARY && fn_is_fold((const void*)(uintptr_t)fn->i64)) return true;
+    /* (quote q) is the atom 'q */
+    if (fn->type == RAY_VARY && (const void*)(uintptr_t)fn->i64 == (const void*)ray_quote_fn)
+        return e->len == 2 && es[1] && es[1]->type < 0;
     if (fn->type == RAY_BINARY && (ray_binary_fn)(uintptr_t)fn->i64 == ray_at_fn && e->len == 3)
         return expr_one_value(es[2], tbl, depth + 1);
-    if (fn->type < RAY_UNARY || fn->type > RAY_VARY || !(fn->attrs & RAY_FN_ATOMIC)) return false;
+    /* not, and a cast, of one value is one value: (not (== (first y) 'q)),
+     * (as 'SYM "q") */
+    bool one_of_one = (fn->type == RAY_UNARY && (ray_unary_fn)(uintptr_t)fn->i64 == ray_not_fn) ||
+                      (fn->type == RAY_BINARY && (ray_binary_fn)(uintptr_t)fn->i64 == ray_cast_fn);
+    if (fn->type < RAY_UNARY || fn->type > RAY_VARY || !(one_of_one || (fn->attrs & RAY_FN_ATOMIC))) return false;
     for (int64_t i = 1; i < e->len; i++)
         if (!expr_one_value(es[i], tbl, depth + 1)) return false;
     return true;
@@ -43005,6 +43020,23 @@ static ray_t* update_strip_inert_do(ray_t* e, ray_t* tbl, int depth) {
     return out;
 }
 
+/* Does `e` hold an `if` (the builtin its head holds) with a condition
+ * that is not one value of the rows (expr_one_value), such as (> i 2)?
+ * Only such an `if` needs the interpreter's pass row by row: one whose
+ * conditions are all one value, such as (> (count i) 99), tests that one
+ * value over the whole columns, as the select and the direct call do
+ * (#2085).  A quoted form is no call. */
+static bool update_if_reads_row(ray_t* e, ray_t* tbl, int depth) {
+    if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len == 0 || depth > 256) return false;
+    ray_t** es = (ray_t**)ray_data(e);
+    if (e->len >= 3 && select_head_is_builtin(es[0], "if"))
+        for (int64_t i = 1; i < e->len - 1; i += 2)
+            if (!expr_one_value(es[i], tbl, 0)) return true;
+    for (int64_t i = 0; i < e->len; i++)
+        if (update_if_reads_row(es[i], tbl, depth + 1)) return true;
+    return false;
+}
+
 static ray_t* update_eval_on_impl(ray_t* sub, ray_t* expr, bool expand, bool* dag_declined,
                                   ray_t* mask) {
     ray_t* out = NULL;
@@ -43056,7 +43088,8 @@ static ray_t* update_eval_on_impl(ray_t* sub, ray_t* expr, bool expand, bool* da
          * columns, and whole-column verbs (.idx.hash, distinct, ...) and
          * aggregates need the whole column; only `if` is not — it tests one
          * truth value — so an `if` over a column goes per row. */
-        int per_row = expr_contains_call_named(expr, "if", 2) && expr_refs_row_column(expr, sub);
+        int per_row = expr_contains_call_named(expr, "if", 2) && expr_refs_row_column(expr, sub) &&
+                      update_if_reads_row(expr, sub, 0);
         /* a concat with a symbol operand is the direct call on the whole
          * column, however the operand is written, as in a select (#2051) */
         if (per_row && (expr_is_sym_concat_pair(expr, sub) || expr_helper_is_sym_concat_pair(expr, sub)))
