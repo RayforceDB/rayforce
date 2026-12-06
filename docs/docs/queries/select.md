@@ -396,9 +396,16 @@ function, `((first (list (fn [v] (in w n)))) 0)` reads the function's `w`
 as the call would
 ([#2054](https://github.com/RayforceDB/rayforce/issues/2054)). Each
 argument is the value the query gives it as an output of its own, so an
-argument with an effect runs once. A column given as an argument,
-`((fn [v w] (in v w)) 1 n)`, a function called by its name, and a lambda
-under `by:` keep the answer as before.
+argument with an effect runs once. A function called by its name answers
+the same way, `(g 1)` with `(set g (fn [v] (in v n)))`, and so does a call
+through `apply`: `(apply in 1 n)`, `(apply (fn [v w] (in v n)) 1 0)` and
+`(apply g2 1 0)` with `g2` a global lambda
+([#2062](https://github.com/RayforceDB/rayforce/issues/2062)). The name is
+looked up when the query runs, so a name rebound to a function that calls
+neither, or one a parameter or a `let` hides, answers as that function does.
+A column given as an argument, `((fn [v w] (in v w)) 1 n)`, `apply` over
+two vectors, which pairs them, and any of these under `by:` keep the answer
+as before.
 
 ### Filtering with `where:`
 

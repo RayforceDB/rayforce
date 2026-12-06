@@ -1,0 +1,58 @@
+;; #2062: in and not-in of an atom in a column as a keyless output are one
+;; membership value over the kept rows, spread over the rows (#2025), and
+;; #2058 made a lambda written in place answer so.  The same call made
+;; through a function called by its name, or through apply, answered one
+;; value, per row, or over every row under a where:.  Such a call now
+;; answers as the written call does.
+(set t (table [s n k] (list ['x 'b 'ax] [1 2 3] [1 1 2])))
+(set g (fn [v] (in v s)))
+(set h (fn [v] (not-in v n)))
+(set g2 (fn [v] (g v)))
+(set f2 (fn [v w] (in v s)))
+
+;; a function called by its name: the issue's table
+(at (select {r: (g 'x) from: t}) 'r) -- [true true true]
+(at (select {r: (g 'x) m: (enlist n) from: t}) 'r) -- [true true true]
+(at (select {r: (g 'x) n: n from: t}) 'r) -- [true true true]
+(at (select {r: (g 'x) from: t where: (> n 1)}) 'r) -- [false false]
+(at (select {r: (g 'x) from: t where: (> n 9)}) 'r) -- (at (select {r: (in 'x s) from: t where: (> n 9)}) 'r)
+(at (update {r: (g 'x) from: t}) 'r) -- (at (update {r: (in 'x s) from: t}) 'r)
+(at (update {r: (g 'x) from: t where: (> n 1)}) 'r) -- (at (update {r: (in 'x s) from: t where: (> n 1)}) 'r)
+(at (select {r: (h 7) from: t}) 'r) -- [true true true]
+(at (select {r: (h 2) from: t}) 'r) -- (at (select {r: (not-in 2 n) from: t}) 'r)
+(at (select {r: (g 'x) m: (sum n) from: t}) 'r) -- (at (select {r: (in 'x s) m: (sum n) from: t}) 'r)
+;; a function calling a function, two parameters, a let in the body
+(at (select {r: (g2 'x) from: t}) 'r) -- [true true true]
+(at (select {r: (f2 'x 1) from: t where: (> n 1)}) 'r) -- [false false]
+(set g3 (fn [v] (let u v) (in u s)))
+(at (select {r: (g3 'x) n: n from: t}) 'r) -- [true true true]
+
+;; through apply: a lambda written in place, in and not-in, a named lambda
+(at (select {r: (apply (fn [v w] (in v s)) 'x 1) from: t}) 'r) -- [true true true]
+(at (select {r: (apply (fn [v w] (in v s)) 'x 1) n: n from: t}) 'r) -- [true true true]
+(at (select {r: (apply in 'x s) from: t}) 'r) -- [true true true]
+(at (select {r: (apply not-in 'x s) from: t where: (> n 1)}) 'r) -- (at (select {r: (not-in 'x s) from: t where: (> n 1)}) 'r)
+(at (select {r: (apply f2 'x 1) from: t}) 'r) -- [true true true]
+(at (update {r: (apply f2 'x 1) from: t where: (> n 1)}) 'r) -- (at (update {r: (in 'x s) from: t where: (> n 1)}) 'r)
+
+;; an argument with an effect is evaluated once for the query
+(set cnt 0)
+(at (select {r: (g (do (set cnt (+ cnt 1)) 'x)) from: t}) 'r) -- [true true true]
+cnt -- 1
+
+;; the name is looked up when the query runs: a rebound name, a local
+;; that hides it
+(set g4 (fn [v] (in v s)))
+(at (select {r: (g4 'x) from: t}) 'r) -- [true true true]
+(set g4 (fn [v] (+ v n)))
+(at (select {r: (g4 1) from: t}) 'r) -- [2 3 4]
+((fn [g] (at (select {r: (g 1) from: t}) 'r)) (fn [v] (+ v n))) -- [2 3 4]
+
+;; as before: under by:, apply over two vectors, a column given as an
+;; argument, a function that calls neither
+(at (select {r: (g 'x) from: t by: k}) 'r) -- [true false]
+(at (select {r: (apply (fn [v w] (in v s)) ['x 'b] [1 2]) from: t}) 'r) -- (list [true false] [false true] [false false])
+(set f3 (fn [v w] (in v w)))
+(at (select {r: (f3 'x s) from: t}) 'r) -- [true]
+(set gg (fn [v] (+ v n)))
+(at (select {r: (gg 1) from: t}) 'r) -- [2 3 4]
