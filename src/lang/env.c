@@ -333,7 +333,8 @@ static __attribute__((noinline, cold)) ray_t* env_frame_force(ray_scope_frame_t*
     f->vals[i] = ok ? concrete : NULL;
     if (f->slot_values)
         for (int32_t j = 0; j < f->slot_count; j++) {
-            if (f->slot_names[j] != key || f->slot_values[j] != lazy) continue;
+            int64_t sk = f->slot_names[j] < -1 ? -2 - f->slot_names[j] : f->slot_names[j];
+            if (sk != key || f->slot_values[j] != lazy) continue;
             ray_release(lazy);                       /* the slot's ref */
             if (ok) ray_retain(concrete);
             f->slot_values[j] = ok ? concrete : NULL;
@@ -1782,13 +1783,68 @@ ray_err_t ray_env_target_resolve_via(int64_t name, bool via_callee,
     return RAY_OK;
 }
 
+/* Whether a `let` in frame `f` bound `name`, its key at k (-1: look it
+ * up): the frame's `noted` bit below 64 keys, else the names its `let`s
+ * are recorded to hide (env_note_let). */
+static bool env_frame_let(const ray_scope_frame_t* f, int32_t k, int64_t name) {
+    if (k < 0)
+        for (int32_t j = 0; j < f->count && k < 0; j++)
+            if (f->keys[j] == name) k = j;
+    if (k < 0) return false;
+    if (k < 64) return (f->noted >> k) & 1;
+    for (int32_t j = 0; j < f->n_shadows; j++)
+        if (f->shadows[j] == name) return true;
+    return false;
+}
+
+/* env_window_slot past an unbound innermost slot: that slot when a `let`
+ * in the window bound the name, else the innermost bound slot a nested
+ * `do` hides (-2 - name, #2060), as the window's bind took the value
+ * from it, else the innermost (-1: none). */
+static __attribute__((noinline, cold)) int32_t env_window_slot_hidden(const ray_scope_frame_t* f,
+                                                                      int64_t name) {
+    int32_t last = -1;
+    for (int32_t i = f->slot_count - 1; i >= 0; i--) {
+        int64_t s = f->slot_names[i];
+        if (s < -1) s = -2 - s;
+        if (s != name) continue;
+        if (f->slot_values[i]) return i;
+        if (last < 0) {
+            last = i;
+            if (env_frame_let(f, -1, name)) return i;
+        }
+    }
+    return last;
+}
+
+/* The slot of a window's frame `f` that the binding of `name` in it
+ * stands for, where a write by name goes as a read finds it: the
+ * innermost slot of the name, the only one outside a nested `do` that
+ * hides it, when it is bound; else env_window_slot_hidden. */
+static inline int32_t env_window_slot(const ray_scope_frame_t* f, int64_t name) {
+    int32_t n = f->slot_count;
+    while (n > 0 && f->slot_names[n - 1] != name) n--;
+    if (n == 0) return -1;
+    return RAY_LIKELY(f->slot_values[n - 1] != NULL) ? n - 1 : env_window_slot_hidden(f, name);
+}
+
+/* A write by name whose innermost slot i in frame f is unbound, published
+ * to the slot env_window_slot_hidden picks. */
+static __attribute__((noinline, cold)) void env_publish_hidden(ray_scope_frame_t* f, int32_t i, ray_t* root) {
+    i = env_window_slot_hidden(f, f->slot_names[i]);
+    if (f->slot_values[i] != root) {
+        ray_retain(root);
+        if (f->slot_values[i]) ray_release(f->slot_values[i]);
+        f->slot_values[i] = root;
+    }
+    if (f->slot_rows) f->slot_rows[i] = 2;
+}
+
 static int target_mirror(const ray_env_target_t* target, ray_t* root) {
     if (target->scope < 0) return -1;
     ray_scope_frame_t* f = &__VM->scope_stack[target->scope];
-    for (int32_t i = f->slot_count - 1; i >= 0; i--)
-        if (f->slot_names[i] == target->root)
-            return f->slot_values[i] == root ? i : -1;
-    return -1;
+    int32_t i = env_window_slot(f, target->root);
+    return i >= 0 && f->slot_values[i] == root ? i : -1;
 }
 
 ray_err_t ray_env_target_set(const ray_env_target_t* target, ray_t* value) {
@@ -1801,9 +1857,13 @@ ray_err_t ray_env_target_set(const ray_env_target_t* target, ray_t* value) {
     /* Publish to the VM slot now too: a later exception may skip SCOPE_END. */
     ray_scope_frame_t* f = &__VM->scope_stack[target->scope];
     ray_t* root = target_root(target);
-    for (int32_t i = f->slot_count - 1; i >= 0; i--) {
+    for (int32_t i = f->slot_count - 1; i >= 0; i--) {   /* env_window_slot */
         if (f->slot_names[i] != target->root) continue;
         if (f->slot_values[i] != root) {
+            if (RAY_UNLIKELY(!f->slot_values[i])) {   /* root is bound: never NULL */
+                env_publish_hidden(f, i, root);
+                break;
+            }
             ray_retain(root);
             ray_release(f->slot_values[i]);
             f->slot_values[i] = root;
@@ -1995,9 +2055,13 @@ ray_err_t ray_env_scope_bind(const int64_t* syms, int32_t n, ray_t** slots,
         (void)ray_env_set_local(g_self_sym, self_obj);
     }
     for (int32_t i = 0; i < n; i++) {
-        /* Keep slot positions, but never name private compiler spills. */
-        if (syms[i] < 0 || !slots[i]) continue;
-        ray_err_t e = ray_env_set_local_rows(syms[i], slots[i], rows ? rows[i] : 0);
+        /* Keep slot positions, but never name private compiler spills.  A
+         * slot a nested `do` hides comes as -2 - name (#2060): bound, then
+         * replaced by the hiding slot's value when that one is bound. */
+        int64_t sym = syms[i];
+        if (sym < 0) sym = sym == -1 ? -1 : -2 - sym;
+        if (sym < 0 || !slots[i]) continue;
+        ray_err_t e = ray_env_set_local_rows(sym, slots[i], rows ? rows[i] : 0);
         if (e != RAY_OK && e != RAY_ERR_RESERVED) {
             ray_env_pop_scope();
             return e;
@@ -2017,6 +2081,28 @@ ray_err_t ray_env_scope_bind(const int64_t* syms, int32_t n, ray_t** slots,
  * land in (the tree walker would keep it in the lambda frame; compiled
  * code drops it with this frame — names must be introduced lexically
  * for the compiler to allocate a slot, same as before). */
+/* Whether a slot before i that a nested `do` hides, of slot i's name, is
+ * bound (#2060). */
+static bool env_hidden_bound(const int64_t* syms, int32_t i, ray_t** slots) {
+    for (int32_t j = i - 1; j >= 0; j--)
+        if (syms[j] == -2 - syms[i] && slots[j]) return true;
+    return false;
+}
+
+/* The window's binding at k of slot i's name differs from the slot: the
+ * slot takes it.  Unless slot i is unbound, a slot the `do` hides is bound
+ * and no `let` in the window bound the name (env_frame_let): then the
+ * binding is the one the window's bind took from the hidden slot (#2060),
+ * and a write to it by name went to that slot (ray_env_target_set), so
+ * slot i stays unbound and a later read or write still reaches it. */
+static __attribute__((noinline)) void env_sync_slot(ray_scope_frame_t* f, int32_t k, const int64_t* syms,
+                                                    int32_t i, ray_t** slots) {
+    if (!slots[i] && env_hidden_bound(syms, i, slots) && !env_frame_let(f, k, syms[i])) return;
+    ray_retain(f->vals[k]);
+    if (slots[i]) ray_release(slots[i]);
+    slots[i] = f->vals[k];
+}
+
 void ray_env_scope_sync(const int64_t* syms, int32_t n, ray_t** slots) {
     if (__VM->scope_depth > 0) {
         ray_scope_frame_t* f = &__VM->scope_stack[__VM->scope_depth - 1];
@@ -2024,11 +2110,7 @@ void ray_env_scope_sync(const int64_t* syms, int32_t n, ray_t** slots) {
             if (syms[i] < 0) continue;
             for (int32_t k = 0; k < f->count; k++) {
                 if (f->keys[k] != syms[i]) continue;
-                if (f->vals[k] != slots[i]) {
-                    ray_retain(f->vals[k]);
-                    if (slots[i]) ray_release(slots[i]);
-                    slots[i] = f->vals[k];
-                }
+                if (f->vals[k] != slots[i]) env_sync_slot(f, k, syms, i, slots);
                 break;
             }
         }

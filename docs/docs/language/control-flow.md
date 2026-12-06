@@ -124,9 +124,10 @@ against each other.
 
 ## Sequential Evaluation: do
 
-`do` evaluates expressions in order and returns the last result. At the top
-level, interpreted `do` gives `let` bindings a block scope. In a compiled
-function body, `do` runs inline and a `let` can remain visible afterward:
+`do` evaluates expressions in order and returns the last result. It gives
+`let` bindings a block scope, at the top level and inside a function alike: a
+`let` in a `do` hides an outer binding of the name until the `do` ends, and is
+gone after it.
 
 For the full name lookup rules, see [Names and scope](name-resolution.md).
 

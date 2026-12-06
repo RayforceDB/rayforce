@@ -446,15 +446,15 @@ CNT11 -- 6
 ;; before; a let in a try body may be skipped by a raise
 (set pid11 (fn [x] x))
 (set CNT11 0)
-(set klp11 (fn [v] (let g pid11) (times 2 (do (let t (g v)) (let g (fn [x] (set CNT11 (+ CNT11 1)) x)))) (kg10 v)))
+(set klp11 (fn [v] (let g pid11) (times 2 (let t (g v)) (let g (fn [x] (set CNT11 (+ CNT11 1)) x))) (kg10 v)))
 (at (select {n: (count v) by: (klp11 v) from: T10}) 'n) -- [6]
 CNT11 -- 6
 (set CNT11 0)
-(set kwh11 (fn [v] (let g pid11) (let i 0) (while (< i 2) (do (let t (g v)) (let g (fn [x] (eff11 x))) (let i (+ i 1)))) (kg10 v)))
+(set kwh11 (fn [v] (let g pid11) (let i 0) (while (< i 2) (let t (g v)) (let g (fn [x] (eff11 x))) (let i (+ i 1))) (kg10 v)))
 (at (select {n: (count v) by: (kwh11 v) from: T10}) 'n) -- [6]
 CNT11 -- 6
 (set CNT11 0)
-(set klt11 (fn [v] (let g (fn [x] x)) (times 2 (do (let t (g v)) (let g (fn [x] (eff11 x))))) (kg10 v)))
+(set klt11 (fn [v] (let g (fn [x] x)) (times 2 (let t (g v)) (let g (fn [x] (eff11 x)))) (kg10 v)))
 (at (select {n: (count v) by: (klt11 v) from: T10}) 'n) -- [6]
 CNT11 -- 6
 (set CNT11 0)

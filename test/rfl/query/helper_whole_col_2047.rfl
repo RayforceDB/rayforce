@@ -122,9 +122,10 @@ G -- 1
 (r (select {r: (dw 0) from: t})) -- [10]
 (set dg (fn [x] (do (id 1) (let w (sum x)) w)))
 (r (select {r: (dg n) from: t})) -- [10]
-;; one bound in a nested do is not followed past it: per row
+;; one bound in a nested do is gone past it (#2060): a name error, as
+;; outside a query
 (set dd (fn [z] (do (do (let w n)) (sum w))))
-(r (select {r: (dd 0) from: t})) -- [1 2 3 4]
+(r (select {r: (dd 0) from: t})) !- name
 ;; a lambda written in the query and run by a helper, a fold or as the
 ;; head runs over the whole column too
 (set callw (fn [f w] (do (id 1) (f w))))

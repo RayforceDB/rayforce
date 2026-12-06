@@ -229,7 +229,8 @@ whole-column verb to its argument: to a parameter, or to a value the body
 derives from one through `let`s and calls (the latest `let` of a name decides,
 so a parameter rebound to a constant no longer counts, nor does a name rebound
 inside an `if` arm or another argument; a `let` among the forms of a `do`
-reaches the forms after it in that `do`, but not past a `do` nested in it). So it is when the body
+reaches the forms after it in that `do`, but not past a `do` nested in it, where
+that `let` ends). So it is when the body
 applies the verb to a source column it reads by its own name, a free name that
 no parameter or `let` of the body hides: `(fn [z] (let y 1) (reverse b))` is
 called once, as `(reverse b)` written in place, whatever it is given

@@ -1,0 +1,161 @@
+;; #2060: a `do` scopes its `let`s inside a compiled function as on the tree
+;; walker: a `let` in a nested `do` hides an outer binding of the name until
+;; the `do` ends and is gone after it.  Each case compares the function with
+;; the same forms written at the top level.
+(set inc (fn [v] (+ v 1)))
+(set msg (fn [e] (at e 'msg)))
+
+;; the issue's forms, and a `do` passed as an argument
+(do (let b 3) (do (let b 99)) b) -- 3
+((fn [] (do (let b 3) (do (let b 99)) b))) -- 3
+(do (let b 3) (inc (do (let b 99) 1)) b) -- 3
+((fn [] (let b 3) (inc (do (let b 99) 1)) b)) -- 3
+;; with a head that gives a symbol (#2026), which the tree walker runs
+((fn [] (let b 3) ('inc (do (let b 99) 1)) b)) -- 3
+
+;; a parameter is hidden, not rebound
+(do (let x 10) (do (let x 20)) x) -- 10
+((fn [x] (do (let x 20)) x) 10) -- 10
+((fn [x] (list (do (let x 20) x) x)) 10) -- [20 10]
+
+;; inside the `do` its own binding; before its `let` runs, the outer one
+(do (let b 3) (let r (do (let b 99) (+ b 1))) (list r b)) -- [100 3]
+((fn [] (let b 3) (let r (do (let b 99) (+ b 1))) (list r b))) -- [100 3]
+(do (let b 3) (let r (do (let s b) (let b 99) (list s b))) (list r b)) -- (list [3 99] 3)
+((fn [] (let b 3) (let r (do (let s b) (let b 99) (list s b))) (list r b))) -- (list [3 99] 3)
+;; three levels
+(do (let b 1) (let r (do (let b 2) (do (let b 3)) b)) (list r b)) -- [2 1]
+((fn [] (let b 1) (let r (do (let b 2) (do (let b 3)) b)) (list r b))) -- [2 1]
+;; a `do` in the function's tail sees its own binding
+((fn [] (let b 3) (do (let b 99) b))) -- 99
+
+;; after the `do`: the global, else a name error
+(set gq 7)
+(do (do (let gq 5) 0) gq) -- 7
+((fn [] (do (let gq 5) 0) gq)) -- 7
+(try (do (do (let zz 5) 0) zz) msg) -- "'zz' undefined"
+(try ((fn [] (do (let zz 5) 0) zz)) msg) -- "'zz' undefined"
+
+;; a `let` that does not run leaves the outer binding
+(do (let c false) (let b 3) (let r (do (if c (let b 99) 0) b)) (list r b)) -- [3 3]
+((fn [c] (let b 3) (let r (do (if c (let b 99) 0) b)) (list r b)) false) -- [3 3]
+(do (let c true) (let b 3) (let r (do (if c (let b 99) 0) b)) (list r b)) -- [99 3]
+((fn [c] (let b 3) (let r (do (if c (let b 99) 0) b)) (list r b)) true) -- [99 3]
+
+;; a loop runs the `do` afresh: no binding of an earlier pass is seen
+(do (let out (list)) (times [i 3] (let out (concat out (list (do (let seen (try q (fn [e] -1))) (let q i) seen))))) out) -- [-1 -1 -1]
+((fn [] (let out (list)) (times [i 3] (let out (concat out (list (do (let seen (try q (fn [e] -1))) (let q i) seen))))) out)) -- [-1 -1 -1]
+((fn [] (let out (list)) (let j 0) (while (< j 3) (let out (concat out (list (do (let seen (try q (fn [e] -1))) (let q j) seen)))) (let j (+ j 1))) out)) -- [-1 -1 -1]
+;; nor one of an outer binding the earlier pass hid
+((fn [] (let q 5) (let out (list)) (times [i 2] (let out (concat out (list (do (let seen q) (let q i) seen))))) (list out q))) -- (list [5 5] 5)
+;; nor one a pass left behind when a caught error took it out of the `do`
+(set G (list))
+(do (times [i 2] (try (do (if (== i 0) (let q i) 0) (set G (concat G (list (try q (fn [e] -1))))) (raise "x")) (fn [e] 0))) 0)
+G -- [0 -1]
+(set G (list))
+((fn [] (times [i 2] (try (do (if (== i 0) (let q i) 0) (set G (concat G (list (try q (fn [e] -1))))) (raise "x")) (fn [e] 0))) 0))
+G -- [0 -1]
+;; a `times` index is the `do`'s
+(do (let i 7) (do (times [i 3] 0)) i) -- 7
+((fn [] (let i 7) (do (times [i 3] 0)) i)) -- 7
+
+;; a closure made in the `do` captures its binding
+(do (let b 3) (let f (do (let b 99) (fn [] b))) (list (f) b)) -- [99 3]
+((fn [] (let b 3) (let f (do (let b 99) (fn [] b))) (list (f) b))) -- [99 3]
+;; one made before the `do`'s `let` runs captures the outer binding
+(do (let c false) (let b 3) (let f (do (if c (let b 99) 0) (fn [] b))) (list (f) b)) -- [3 3]
+((fn [c] (let b 3) (let f (do (if c (let b 99) 0) (fn [] b))) (list (f) b)) false) -- [3 3]
+((fn [c] (let b 3) (let f (do (if c (let b 99) 0) (fn [] b))) (list (f) b)) true) -- [99 3]
+((fn [x] (let f (do (if false (let x 99) 0) (fn [] x))) (f)) 4) -- 4
+
+;; recursion, and pmap
+(set rec (fn [n] (let b n) (if (> n 0) (do (do (let b 0) (rec (- n 1))) b) b)))
+(rec 3) -- 3
+(pmap (fn [x] (let b x) (do (let b 0)) b) [1 2 3]) -- [1 2 3]
+(map (fn [x] (let b x) (do (let b 0)) b) [1 2 3]) -- [1 2 3]
+
+;; a `let` hiding a builtin's name: called inside the `do`, not after it
+;; (#2038), by name and by its symbol (#2026)
+(set k count)
+(do (let r (do (let k first) (k [5 6 7]))) (list r (k [5 6 7]))) -- [5 3]
+((fn [] (let r (do (let k first) (k [5 6 7]))) (list r (k [5 6 7])))) -- [5 3]
+(do (do (let k first)) (k [5 6 7])) -- 3
+((fn [] (do (let k first)) (k [5 6 7]))) -- 3
+(do (let k last) (let r (do (let k first) (k [5 6 7]))) (list r (k [5 6 7]))) -- [5 7]
+((fn [] (let k last) (let r (do (let k first) (k [5 6 7]))) (list r (k [5 6 7])))) -- [5 7]
+(do (let r (do ('k [5 6 7]) (let k first) ('k [5 6 7]))) (list r ('k [5 6 7]))) -- [5 3]
+((fn [] (let r (do ('k [5 6 7]) (let k first) ('k [5 6 7]))) (list r ('k [5 6 7])))) -- [5 3]
+
+;; eval and resolve inside and after the `do`
+(do (let b 3) (let r (do (let b 99) (eval (parse "(+ b 1)")))) (list r (eval (parse "(+ b 1)")) (resolve 'b))) -- [100 4 3]
+((fn [] (let b 3) (let r (do (let b 99) (eval (parse "(+ b 1)")))) (list r (eval (parse "(+ b 1)")) (resolve 'b)))) -- [100 4 3]
+(do (let b 3) (let r (do (let s (resolve 'b)) (let b 99) (list s (resolve 'b)))) (list r b)) -- (list [3 99] 3)
+((fn [] (let b 3) (let r (do (let s (resolve 'b)) (let b 99) (list s (resolve 'b)))) (list r b))) -- (list [3 99] 3)
+(do (let b 3) (let r (do (let b 99) (eval (parse "(let b 5)")) b)) (list r b)) -- [5 3]
+((fn [] (let b 3) (let r (do (let b 99) (eval (parse "(let b 5)")) b)) (list r b))) -- [5 3]
+
+;; a write by name reaches the binding a read sees: the outer one while the
+;; `do`'s own `let` has not run, the `do`'s once it has
+(do (let x [1 2]) (let r (do (if 0 (let x [9]) 0) (insert 'x 3) x)) (list r x)) -- (list [1 2 3] [1 2 3])
+((fn [x] (let r (do (if 0 (let x [9]) 0) (insert 'x 3) x)) (list r x)) [1 2]) -- (list [1 2 3] [1 2 3])
+((fn [] (let x [1 2]) (let r (do (if 0 (let x [9]) 0) (insert 'x 3) x)) (list r x))) -- (list [1 2 3] [1 2 3])
+(do (let x [1 2]) (let r (do (if 1 (let x [9]) 0) (insert 'x 3) x)) (list r x)) -- (list [9 3] [1 2])
+((fn [x] (let r (do (if 1 (let x [9]) 0) (insert 'x 3) x)) (list r x)) [1 2]) -- (list [9 3] [1 2])
+;; each writer: alter set and concat, a table insert, eval text, a symbol head
+(do (let x [1 2]) (let r (do (if 0 (let x [9]) 0) (alter 'x set 0 7) x)) (list r x)) -- (list [7 2] [7 2])
+((fn [x] (let r (do (if 0 (let x [9]) 0) (alter 'x set 0 7) x)) (list r x)) [1 2]) -- (list [7 2] [7 2])
+(do (let x [1 2]) (let r (do (if 0 (let x [9]) 0) (alter 'x concat [5]) x)) (list r x)) -- (list [1 2 5] [1 2 5])
+((fn [x] (let r (do (if 0 (let x [9]) 0) (alter 'x concat [5]) x)) (list r x)) [1 2]) -- (list [1 2 5] [1 2 5])
+(do (let t (table [a] (list [1 2]))) (do (if 0 (let t 0) 0) (insert 't (list 3))) (at t 'a)) -- [1 2 3]
+((fn [] (let t (table [a] (list [1 2]))) (do (if 0 (let t 0) 0) (insert 't (list 3))) (at t 'a))) -- [1 2 3]
+(do (let x [1 2]) (let r (do (if 0 (let x [9]) 0) (eval (parse "(insert 'x 3)")) x)) (list r x)) -- (list [1 2 3] [1 2 3])
+((fn [x] (let r (do (if 0 (let x [9]) 0) (eval (parse "(insert 'x 3)")) x)) (list r x)) [1 2]) -- (list [1 2 3] [1 2 3])
+;; a symbol head makes insert an ordinary callee, whose target is a global
+;; (#954): the same error on both routes
+(try (do (let x [1 2]) (let r (do (if 0 (let x [9]) 0) ('insert 'x 3) x)) (list r x)) msg) -- "insert: cannot resolve target binding"
+(try ((fn [x] (let r (do (if 0 (let x [9]) 0) ('insert 'x 3) x)) (list r x)) [1 2]) msg) -- "insert: cannot resolve target binding"
+;; a `let` in eval text of the same value is the `do`'s own binding
+(do (let x [1 2]) (let r (do (if 0 (let x [9]) 0) (eval (parse "(let x x)")) (insert 'x 3) x)) (list r x)) -- (list [1 2 3] [1 2])
+((fn [x] (let r (do (if 0 (let x [9]) 0) (eval (parse "(let x x)")) (insert 'x 3) x)) (list r x)) [1 2]) -- (list [1 2 3] [1 2])
+;; written twice before the `let`, then after it
+((fn [x] (let r (do (if 0 (let x [9]) 0) (insert 'x 3) (insert 'x 4) x)) (list r x)) [1 2]) -- (list [1 2 3 4] [1 2 3 4])
+((fn [x] (let r (do (insert 'x 3) (let x [9]) (insert 'x 4) x)) (list r x)) [1 2]) -- (list [9 4] [1 2 3])
+(do (let x [1 2]) (let r (do (insert 'x 3) (let x [9]) (insert 'x 4) x)) (list r x)) -- (list [9 4] [1 2 3])
+;; in a loop, each pass's untaken `let` leaves the write to the outer one
+(do (let x [1]) (times [i 2] (do (if (== i 5) (let x [9]) 0) (insert 'x i))) x) -- [1 0 1]
+((fn [] (let x [1]) (times [i 2] (do (if (== i 5) (let x [9]) 0) (insert 'x i))) x)) -- [1 0 1]
+((fn [] (let x [1]) (times [i 2] (do (if (== i 0) (let x [9]) 0) (insert 'x i))) x)) -- [1 1]
+(do (let x [1]) (times [i 2] (do (if (== i 0) (let x [9]) 0) (insert 'x i))) x) -- [1 1]
+;; a `let` in eval text, and a write after it in the same text, bind the
+;; `do`'s slot: the write reaches it, not the outer one
+(do (let x [1 2]) (let r (do (if 0 (let x [9]) 0) (eval (parse "(if (let x x) (insert 'x 3) 0)")) x)) (list r x)) -- (list [1 2 3] [1 2])
+((fn [] (let x [1 2]) (let r (do (if 0 (let x [9]) 0) (eval (parse "(if (let x x) (insert 'x 3) 0)")) x)) (list r x))) -- (list [1 2 3] [1 2])
+(do (let x [1 2]) (let r (do (if 0 (let x [9]) 0) (eval (parse "(if (insert 'x 3) (let x x) 0)")) (insert 'x 4) x)) (list r x)) -- (list [1 2 3 4] [1 2 3])
+((fn [] (let x [1 2]) (let r (do (if 0 (let x [9]) 0) (eval (parse "(if (insert 'x 3) (let x x) 0)")) (insert 'x 4) x)) (list r x))) -- (list [1 2 3 4] [1 2 3])
+;; the `let` is known however many names the window binds before it:
+;; 62, 63, 64 and 70 `let`s ahead of x
+(do (let a1 1) (let a2 2) (let a3 3) (let a4 4) (let a5 5) (let a6 6) (let a7 7) (let a8 8) (let a9 9) (let a10 10) (let a11 11) (let a12 12) (let a13 13) (let a14 14) (let a15 15) (let a16 16) (let a17 17) (let a18 18) (let a19 19) (let a20 20) (let a21 21) (let a22 22) (let a23 23) (let a24 24) (let a25 25) (let a26 26) (let a27 27) (let a28 28) (let a29 29) (let a30 30) (let a31 31) (let a32 32) (let a33 33) (let a34 34) (let a35 35) (let a36 36) (let a37 37) (let a38 38) (let a39 39) (let a40 40) (let a41 41) (let a42 42) (let a43 43) (let a44 44) (let a45 45) (let a46 46) (let a47 47) (let a48 48) (let a49 49) (let a50 50) (let a51 51) (let a52 52) (let a53 53) (let a54 54) (let a55 55) (let a56 56) (let a57 57) (let a58 58) (let a59 59) (let a60 60) (let a61 61) (let a62 62) (let x [1 2]) (let r (do (if 0 (let x [9]) 0) (eval (parse "(let x x)")) (insert 'x 3) x)) (list r x)) -- (list [1 2 3] [1 2])
+((fn [] (let a1 1) (let a2 2) (let a3 3) (let a4 4) (let a5 5) (let a6 6) (let a7 7) (let a8 8) (let a9 9) (let a10 10) (let a11 11) (let a12 12) (let a13 13) (let a14 14) (let a15 15) (let a16 16) (let a17 17) (let a18 18) (let a19 19) (let a20 20) (let a21 21) (let a22 22) (let a23 23) (let a24 24) (let a25 25) (let a26 26) (let a27 27) (let a28 28) (let a29 29) (let a30 30) (let a31 31) (let a32 32) (let a33 33) (let a34 34) (let a35 35) (let a36 36) (let a37 37) (let a38 38) (let a39 39) (let a40 40) (let a41 41) (let a42 42) (let a43 43) (let a44 44) (let a45 45) (let a46 46) (let a47 47) (let a48 48) (let a49 49) (let a50 50) (let a51 51) (let a52 52) (let a53 53) (let a54 54) (let a55 55) (let a56 56) (let a57 57) (let a58 58) (let a59 59) (let a60 60) (let a61 61) (let a62 62) (let x [1 2]) (let r (do (if 0 (let x [9]) 0) (eval (parse "(let x x)")) (insert 'x 3) x)) (list r x))) -- (list [1 2 3] [1 2])
+(do (let a1 1) (let a2 2) (let a3 3) (let a4 4) (let a5 5) (let a6 6) (let a7 7) (let a8 8) (let a9 9) (let a10 10) (let a11 11) (let a12 12) (let a13 13) (let a14 14) (let a15 15) (let a16 16) (let a17 17) (let a18 18) (let a19 19) (let a20 20) (let a21 21) (let a22 22) (let a23 23) (let a24 24) (let a25 25) (let a26 26) (let a27 27) (let a28 28) (let a29 29) (let a30 30) (let a31 31) (let a32 32) (let a33 33) (let a34 34) (let a35 35) (let a36 36) (let a37 37) (let a38 38) (let a39 39) (let a40 40) (let a41 41) (let a42 42) (let a43 43) (let a44 44) (let a45 45) (let a46 46) (let a47 47) (let a48 48) (let a49 49) (let a50 50) (let a51 51) (let a52 52) (let a53 53) (let a54 54) (let a55 55) (let a56 56) (let a57 57) (let a58 58) (let a59 59) (let a60 60) (let a61 61) (let a62 62) (let a63 63) (let x [1 2]) (let r (do (if 0 (let x [9]) 0) (eval (parse "(let x x)")) (insert 'x 3) x)) (list r x)) -- (list [1 2 3] [1 2])
+((fn [] (let a1 1) (let a2 2) (let a3 3) (let a4 4) (let a5 5) (let a6 6) (let a7 7) (let a8 8) (let a9 9) (let a10 10) (let a11 11) (let a12 12) (let a13 13) (let a14 14) (let a15 15) (let a16 16) (let a17 17) (let a18 18) (let a19 19) (let a20 20) (let a21 21) (let a22 22) (let a23 23) (let a24 24) (let a25 25) (let a26 26) (let a27 27) (let a28 28) (let a29 29) (let a30 30) (let a31 31) (let a32 32) (let a33 33) (let a34 34) (let a35 35) (let a36 36) (let a37 37) (let a38 38) (let a39 39) (let a40 40) (let a41 41) (let a42 42) (let a43 43) (let a44 44) (let a45 45) (let a46 46) (let a47 47) (let a48 48) (let a49 49) (let a50 50) (let a51 51) (let a52 52) (let a53 53) (let a54 54) (let a55 55) (let a56 56) (let a57 57) (let a58 58) (let a59 59) (let a60 60) (let a61 61) (let a62 62) (let a63 63) (let x [1 2]) (let r (do (if 0 (let x [9]) 0) (eval (parse "(let x x)")) (insert 'x 3) x)) (list r x))) -- (list [1 2 3] [1 2])
+(do (let a1 1) (let a2 2) (let a3 3) (let a4 4) (let a5 5) (let a6 6) (let a7 7) (let a8 8) (let a9 9) (let a10 10) (let a11 11) (let a12 12) (let a13 13) (let a14 14) (let a15 15) (let a16 16) (let a17 17) (let a18 18) (let a19 19) (let a20 20) (let a21 21) (let a22 22) (let a23 23) (let a24 24) (let a25 25) (let a26 26) (let a27 27) (let a28 28) (let a29 29) (let a30 30) (let a31 31) (let a32 32) (let a33 33) (let a34 34) (let a35 35) (let a36 36) (let a37 37) (let a38 38) (let a39 39) (let a40 40) (let a41 41) (let a42 42) (let a43 43) (let a44 44) (let a45 45) (let a46 46) (let a47 47) (let a48 48) (let a49 49) (let a50 50) (let a51 51) (let a52 52) (let a53 53) (let a54 54) (let a55 55) (let a56 56) (let a57 57) (let a58 58) (let a59 59) (let a60 60) (let a61 61) (let a62 62) (let a63 63) (let a64 64) (let x [1 2]) (let r (do (if 0 (let x [9]) 0) (eval (parse "(let x x)")) (insert 'x 3) x)) (list r x)) -- (list [1 2 3] [1 2])
+((fn [] (let a1 1) (let a2 2) (let a3 3) (let a4 4) (let a5 5) (let a6 6) (let a7 7) (let a8 8) (let a9 9) (let a10 10) (let a11 11) (let a12 12) (let a13 13) (let a14 14) (let a15 15) (let a16 16) (let a17 17) (let a18 18) (let a19 19) (let a20 20) (let a21 21) (let a22 22) (let a23 23) (let a24 24) (let a25 25) (let a26 26) (let a27 27) (let a28 28) (let a29 29) (let a30 30) (let a31 31) (let a32 32) (let a33 33) (let a34 34) (let a35 35) (let a36 36) (let a37 37) (let a38 38) (let a39 39) (let a40 40) (let a41 41) (let a42 42) (let a43 43) (let a44 44) (let a45 45) (let a46 46) (let a47 47) (let a48 48) (let a49 49) (let a50 50) (let a51 51) (let a52 52) (let a53 53) (let a54 54) (let a55 55) (let a56 56) (let a57 57) (let a58 58) (let a59 59) (let a60 60) (let a61 61) (let a62 62) (let a63 63) (let a64 64) (let x [1 2]) (let r (do (if 0 (let x [9]) 0) (eval (parse "(let x x)")) (insert 'x 3) x)) (list r x))) -- (list [1 2 3] [1 2])
+(do (let a1 1) (let a2 2) (let a3 3) (let a4 4) (let a5 5) (let a6 6) (let a7 7) (let a8 8) (let a9 9) (let a10 10) (let a11 11) (let a12 12) (let a13 13) (let a14 14) (let a15 15) (let a16 16) (let a17 17) (let a18 18) (let a19 19) (let a20 20) (let a21 21) (let a22 22) (let a23 23) (let a24 24) (let a25 25) (let a26 26) (let a27 27) (let a28 28) (let a29 29) (let a30 30) (let a31 31) (let a32 32) (let a33 33) (let a34 34) (let a35 35) (let a36 36) (let a37 37) (let a38 38) (let a39 39) (let a40 40) (let a41 41) (let a42 42) (let a43 43) (let a44 44) (let a45 45) (let a46 46) (let a47 47) (let a48 48) (let a49 49) (let a50 50) (let a51 51) (let a52 52) (let a53 53) (let a54 54) (let a55 55) (let a56 56) (let a57 57) (let a58 58) (let a59 59) (let a60 60) (let a61 61) (let a62 62) (let a63 63) (let a64 64) (let a65 65) (let a66 66) (let a67 67) (let a68 68) (let a69 69) (let a70 70) (let x [1 2]) (let r (do (if 0 (let x [9]) 0) (eval (parse "(let x x)")) (insert 'x 3) x)) (list r x)) -- (list [1 2 3] [1 2])
+((fn [] (let a1 1) (let a2 2) (let a3 3) (let a4 4) (let a5 5) (let a6 6) (let a7 7) (let a8 8) (let a9 9) (let a10 10) (let a11 11) (let a12 12) (let a13 13) (let a14 14) (let a15 15) (let a16 16) (let a17 17) (let a18 18) (let a19 19) (let a20 20) (let a21 21) (let a22 22) (let a23 23) (let a24 24) (let a25 25) (let a26 26) (let a27 27) (let a28 28) (let a29 29) (let a30 30) (let a31 31) (let a32 32) (let a33 33) (let a34 34) (let a35 35) (let a36 36) (let a37 37) (let a38 38) (let a39 39) (let a40 40) (let a41 41) (let a42 42) (let a43 43) (let a44 44) (let a45 45) (let a46 46) (let a47 47) (let a48 48) (let a49 49) (let a50 50) (let a51 51) (let a52 52) (let a53 53) (let a54 54) (let a55 55) (let a56 56) (let a57 57) (let a58 58) (let a59 59) (let a60 60) (let a61 61) (let a62 62) (let a63 63) (let a64 64) (let a65 65) (let a66 66) (let a67 67) (let a68 68) (let a69 69) (let a70 70) (let x [1 2]) (let r (do (if 0 (let x [9]) 0) (eval (parse "(let x x)")) (insert 'x 3) x)) (list r x))) -- (list [1 2 3] [1 2])
+;; at 70: a symbol head, a `let` of another name holding the same
+;; object, the write in the same text, a loop and a closure
+(do (let a1 1) (let a2 2) (let a3 3) (let a4 4) (let a5 5) (let a6 6) (let a7 7) (let a8 8) (let a9 9) (let a10 10) (let a11 11) (let a12 12) (let a13 13) (let a14 14) (let a15 15) (let a16 16) (let a17 17) (let a18 18) (let a19 19) (let a20 20) (let a21 21) (let a22 22) (let a23 23) (let a24 24) (let a25 25) (let a26 26) (let a27 27) (let a28 28) (let a29 29) (let a30 30) (let a31 31) (let a32 32) (let a33 33) (let a34 34) (let a35 35) (let a36 36) (let a37 37) (let a38 38) (let a39 39) (let a40 40) (let a41 41) (let a42 42) (let a43 43) (let a44 44) (let a45 45) (let a46 46) (let a47 47) (let a48 48) (let a49 49) (let a50 50) (let a51 51) (let a52 52) (let a53 53) (let a54 54) (let a55 55) (let a56 56) (let a57 57) (let a58 58) (let a59 59) (let a60 60) (let a61 61) (let a62 62) (let a63 63) (let a64 64) (let a65 65) (let a66 66) (let a67 67) (let a68 68) (let a69 69) (let a70 70) (let x [1 2]) (let r (do (if 0 (let x [9]) 0) ('let 'x x) (insert 'x 3) x)) (list r x)) -- (list [1 2 3] [1 2])
+((fn [] (let a1 1) (let a2 2) (let a3 3) (let a4 4) (let a5 5) (let a6 6) (let a7 7) (let a8 8) (let a9 9) (let a10 10) (let a11 11) (let a12 12) (let a13 13) (let a14 14) (let a15 15) (let a16 16) (let a17 17) (let a18 18) (let a19 19) (let a20 20) (let a21 21) (let a22 22) (let a23 23) (let a24 24) (let a25 25) (let a26 26) (let a27 27) (let a28 28) (let a29 29) (let a30 30) (let a31 31) (let a32 32) (let a33 33) (let a34 34) (let a35 35) (let a36 36) (let a37 37) (let a38 38) (let a39 39) (let a40 40) (let a41 41) (let a42 42) (let a43 43) (let a44 44) (let a45 45) (let a46 46) (let a47 47) (let a48 48) (let a49 49) (let a50 50) (let a51 51) (let a52 52) (let a53 53) (let a54 54) (let a55 55) (let a56 56) (let a57 57) (let a58 58) (let a59 59) (let a60 60) (let a61 61) (let a62 62) (let a63 63) (let a64 64) (let a65 65) (let a66 66) (let a67 67) (let a68 68) (let a69 69) (let a70 70) (let x [1 2]) (let r (do (if 0 (let x [9]) 0) ('let 'x x) (insert 'x 3) x)) (list r x))) -- (list [1 2 3] [1 2])
+(do (let a1 1) (let a2 2) (let a3 3) (let a4 4) (let a5 5) (let a6 6) (let a7 7) (let a8 8) (let a9 9) (let a10 10) (let a11 11) (let a12 12) (let a13 13) (let a14 14) (let a15 15) (let a16 16) (let a17 17) (let a18 18) (let a19 19) (let a20 20) (let a21 21) (let a22 22) (let a23 23) (let a24 24) (let a25 25) (let a26 26) (let a27 27) (let a28 28) (let a29 29) (let a30 30) (let a31 31) (let a32 32) (let a33 33) (let a34 34) (let a35 35) (let a36 36) (let a37 37) (let a38 38) (let a39 39) (let a40 40) (let a41 41) (let a42 42) (let a43 43) (let a44 44) (let a45 45) (let a46 46) (let a47 47) (let a48 48) (let a49 49) (let a50 50) (let a51 51) (let a52 52) (let a53 53) (let a54 54) (let a55 55) (let a56 56) (let a57 57) (let a58 58) (let a59 59) (let a60 60) (let a61 61) (let a62 62) (let a63 63) (let a64 64) (let a65 65) (let a66 66) (let a67 67) (let a68 68) (let a69 69) (let a70 70) (let x [1 2]) (let y x) (let r (do (if 0 (let x [9]) 0) (eval (parse "(let x y)")) (insert 'x 3) x)) (list r x)) -- (list [1 2 3] [1 2])
+((fn [] (let a1 1) (let a2 2) (let a3 3) (let a4 4) (let a5 5) (let a6 6) (let a7 7) (let a8 8) (let a9 9) (let a10 10) (let a11 11) (let a12 12) (let a13 13) (let a14 14) (let a15 15) (let a16 16) (let a17 17) (let a18 18) (let a19 19) (let a20 20) (let a21 21) (let a22 22) (let a23 23) (let a24 24) (let a25 25) (let a26 26) (let a27 27) (let a28 28) (let a29 29) (let a30 30) (let a31 31) (let a32 32) (let a33 33) (let a34 34) (let a35 35) (let a36 36) (let a37 37) (let a38 38) (let a39 39) (let a40 40) (let a41 41) (let a42 42) (let a43 43) (let a44 44) (let a45 45) (let a46 46) (let a47 47) (let a48 48) (let a49 49) (let a50 50) (let a51 51) (let a52 52) (let a53 53) (let a54 54) (let a55 55) (let a56 56) (let a57 57) (let a58 58) (let a59 59) (let a60 60) (let a61 61) (let a62 62) (let a63 63) (let a64 64) (let a65 65) (let a66 66) (let a67 67) (let a68 68) (let a69 69) (let a70 70) (let x [1 2]) (let y x) (let r (do (if 0 (let x [9]) 0) (eval (parse "(let x y)")) (insert 'x 3) x)) (list r x))) -- (list [1 2 3] [1 2])
+(do (let a1 1) (let a2 2) (let a3 3) (let a4 4) (let a5 5) (let a6 6) (let a7 7) (let a8 8) (let a9 9) (let a10 10) (let a11 11) (let a12 12) (let a13 13) (let a14 14) (let a15 15) (let a16 16) (let a17 17) (let a18 18) (let a19 19) (let a20 20) (let a21 21) (let a22 22) (let a23 23) (let a24 24) (let a25 25) (let a26 26) (let a27 27) (let a28 28) (let a29 29) (let a30 30) (let a31 31) (let a32 32) (let a33 33) (let a34 34) (let a35 35) (let a36 36) (let a37 37) (let a38 38) (let a39 39) (let a40 40) (let a41 41) (let a42 42) (let a43 43) (let a44 44) (let a45 45) (let a46 46) (let a47 47) (let a48 48) (let a49 49) (let a50 50) (let a51 51) (let a52 52) (let a53 53) (let a54 54) (let a55 55) (let a56 56) (let a57 57) (let a58 58) (let a59 59) (let a60 60) (let a61 61) (let a62 62) (let a63 63) (let a64 64) (let a65 65) (let a66 66) (let a67 67) (let a68 68) (let a69 69) (let a70 70) (let x [1 2]) (let r (do (if 0 (let x [9]) 0) (eval (parse "(if (let x x) (insert 'x 3) 0)")) x)) (list r x)) -- (list [1 2 3] [1 2])
+((fn [] (let a1 1) (let a2 2) (let a3 3) (let a4 4) (let a5 5) (let a6 6) (let a7 7) (let a8 8) (let a9 9) (let a10 10) (let a11 11) (let a12 12) (let a13 13) (let a14 14) (let a15 15) (let a16 16) (let a17 17) (let a18 18) (let a19 19) (let a20 20) (let a21 21) (let a22 22) (let a23 23) (let a24 24) (let a25 25) (let a26 26) (let a27 27) (let a28 28) (let a29 29) (let a30 30) (let a31 31) (let a32 32) (let a33 33) (let a34 34) (let a35 35) (let a36 36) (let a37 37) (let a38 38) (let a39 39) (let a40 40) (let a41 41) (let a42 42) (let a43 43) (let a44 44) (let a45 45) (let a46 46) (let a47 47) (let a48 48) (let a49 49) (let a50 50) (let a51 51) (let a52 52) (let a53 53) (let a54 54) (let a55 55) (let a56 56) (let a57 57) (let a58 58) (let a59 59) (let a60 60) (let a61 61) (let a62 62) (let a63 63) (let a64 64) (let a65 65) (let a66 66) (let a67 67) (let a68 68) (let a69 69) (let a70 70) (let x [1 2]) (let r (do (if 0 (let x [9]) 0) (eval (parse "(if (let x x) (insert 'x 3) 0)")) x)) (list r x))) -- (list [1 2 3] [1 2])
+(do (let a1 1) (let a2 2) (let a3 3) (let a4 4) (let a5 5) (let a6 6) (let a7 7) (let a8 8) (let a9 9) (let a10 10) (let a11 11) (let a12 12) (let a13 13) (let a14 14) (let a15 15) (let a16 16) (let a17 17) (let a18 18) (let a19 19) (let a20 20) (let a21 21) (let a22 22) (let a23 23) (let a24 24) (let a25 25) (let a26 26) (let a27 27) (let a28 28) (let a29 29) (let a30 30) (let a31 31) (let a32 32) (let a33 33) (let a34 34) (let a35 35) (let a36 36) (let a37 37) (let a38 38) (let a39 39) (let a40 40) (let a41 41) (let a42 42) (let a43 43) (let a44 44) (let a45 45) (let a46 46) (let a47 47) (let a48 48) (let a49 49) (let a50 50) (let a51 51) (let a52 52) (let a53 53) (let a54 54) (let a55 55) (let a56 56) (let a57 57) (let a58 58) (let a59 59) (let a60 60) (let a61 61) (let a62 62) (let a63 63) (let a64 64) (let a65 65) (let a66 66) (let a67 67) (let a68 68) (let a69 69) (let a70 70) (let x [1 2]) (let r (do (if 0 (let x [9]) 0) (eval (parse "(if (insert 'x 3) (let x x) 0)")) (insert 'x 4) x)) (list r x)) -- (list [1 2 3 4] [1 2 3])
+((fn [] (let a1 1) (let a2 2) (let a3 3) (let a4 4) (let a5 5) (let a6 6) (let a7 7) (let a8 8) (let a9 9) (let a10 10) (let a11 11) (let a12 12) (let a13 13) (let a14 14) (let a15 15) (let a16 16) (let a17 17) (let a18 18) (let a19 19) (let a20 20) (let a21 21) (let a22 22) (let a23 23) (let a24 24) (let a25 25) (let a26 26) (let a27 27) (let a28 28) (let a29 29) (let a30 30) (let a31 31) (let a32 32) (let a33 33) (let a34 34) (let a35 35) (let a36 36) (let a37 37) (let a38 38) (let a39 39) (let a40 40) (let a41 41) (let a42 42) (let a43 43) (let a44 44) (let a45 45) (let a46 46) (let a47 47) (let a48 48) (let a49 49) (let a50 50) (let a51 51) (let a52 52) (let a53 53) (let a54 54) (let a55 55) (let a56 56) (let a57 57) (let a58 58) (let a59 59) (let a60 60) (let a61 61) (let a62 62) (let a63 63) (let a64 64) (let a65 65) (let a66 66) (let a67 67) (let a68 68) (let a69 69) (let a70 70) (let x [1 2]) (let r (do (if 0 (let x [9]) 0) (eval (parse "(if (insert 'x 3) (let x x) 0)")) (insert 'x 4) x)) (list r x))) -- (list [1 2 3 4] [1 2 3])
+(do (let a1 1) (let a2 2) (let a3 3) (let a4 4) (let a5 5) (let a6 6) (let a7 7) (let a8 8) (let a9 9) (let a10 10) (let a11 11) (let a12 12) (let a13 13) (let a14 14) (let a15 15) (let a16 16) (let a17 17) (let a18 18) (let a19 19) (let a20 20) (let a21 21) (let a22 22) (let a23 23) (let a24 24) (let a25 25) (let a26 26) (let a27 27) (let a28 28) (let a29 29) (let a30 30) (let a31 31) (let a32 32) (let a33 33) (let a34 34) (let a35 35) (let a36 36) (let a37 37) (let a38 38) (let a39 39) (let a40 40) (let a41 41) (let a42 42) (let a43 43) (let a44 44) (let a45 45) (let a46 46) (let a47 47) (let a48 48) (let a49 49) (let a50 50) (let a51 51) (let a52 52) (let a53 53) (let a54 54) (let a55 55) (let a56 56) (let a57 57) (let a58 58) (let a59 59) (let a60 60) (let a61 61) (let a62 62) (let a63 63) (let a64 64) (let a65 65) (let a66 66) (let a67 67) (let a68 68) (let a69 69) (let a70 70) (let x [1 2]) (times [i 2] (do (if 0 (let x [9]) 0) (eval (parse "(let x x)")) (insert 'x i))) x) -- [1 2]
+((fn [] (let a1 1) (let a2 2) (let a3 3) (let a4 4) (let a5 5) (let a6 6) (let a7 7) (let a8 8) (let a9 9) (let a10 10) (let a11 11) (let a12 12) (let a13 13) (let a14 14) (let a15 15) (let a16 16) (let a17 17) (let a18 18) (let a19 19) (let a20 20) (let a21 21) (let a22 22) (let a23 23) (let a24 24) (let a25 25) (let a26 26) (let a27 27) (let a28 28) (let a29 29) (let a30 30) (let a31 31) (let a32 32) (let a33 33) (let a34 34) (let a35 35) (let a36 36) (let a37 37) (let a38 38) (let a39 39) (let a40 40) (let a41 41) (let a42 42) (let a43 43) (let a44 44) (let a45 45) (let a46 46) (let a47 47) (let a48 48) (let a49 49) (let a50 50) (let a51 51) (let a52 52) (let a53 53) (let a54 54) (let a55 55) (let a56 56) (let a57 57) (let a58 58) (let a59 59) (let a60 60) (let a61 61) (let a62 62) (let a63 63) (let a64 64) (let a65 65) (let a66 66) (let a67 67) (let a68 68) (let a69 69) (let a70 70) (let x [1 2]) (times [i 2] (do (if 0 (let x [9]) 0) (eval (parse "(let x x)")) (insert 'x i))) x)) -- [1 2]
+(do (let a1 1) (let a2 2) (let a3 3) (let a4 4) (let a5 5) (let a6 6) (let a7 7) (let a8 8) (let a9 9) (let a10 10) (let a11 11) (let a12 12) (let a13 13) (let a14 14) (let a15 15) (let a16 16) (let a17 17) (let a18 18) (let a19 19) (let a20 20) (let a21 21) (let a22 22) (let a23 23) (let a24 24) (let a25 25) (let a26 26) (let a27 27) (let a28 28) (let a29 29) (let a30 30) (let a31 31) (let a32 32) (let a33 33) (let a34 34) (let a35 35) (let a36 36) (let a37 37) (let a38 38) (let a39 39) (let a40 40) (let a41 41) (let a42 42) (let a43 43) (let a44 44) (let a45 45) (let a46 46) (let a47 47) (let a48 48) (let a49 49) (let a50 50) (let a51 51) (let a52 52) (let a53 53) (let a54 54) (let a55 55) (let a56 56) (let a57 57) (let a58 58) (let a59 59) (let a60 60) (let a61 61) (let a62 62) (let a63 63) (let a64 64) (let a65 65) (let a66 66) (let a67 67) (let a68 68) (let a69 69) (let a70 70) (let x [1 2]) (let f (do (if 0 (let x [9]) 0) (eval (parse "(let x x)")) (insert 'x 3) (fn [] x))) (list (f) x)) -- (list [1 2 3] [1 2])
+((fn [] (let a1 1) (let a2 2) (let a3 3) (let a4 4) (let a5 5) (let a6 6) (let a7 7) (let a8 8) (let a9 9) (let a10 10) (let a11 11) (let a12 12) (let a13 13) (let a14 14) (let a15 15) (let a16 16) (let a17 17) (let a18 18) (let a19 19) (let a20 20) (let a21 21) (let a22 22) (let a23 23) (let a24 24) (let a25 25) (let a26 26) (let a27 27) (let a28 28) (let a29 29) (let a30 30) (let a31 31) (let a32 32) (let a33 33) (let a34 34) (let a35 35) (let a36 36) (let a37 37) (let a38 38) (let a39 39) (let a40 40) (let a41 41) (let a42 42) (let a43 43) (let a44 44) (let a45 45) (let a46 46) (let a47 47) (let a48 48) (let a49 49) (let a50 50) (let a51 51) (let a52 52) (let a53 53) (let a54 54) (let a55 55) (let a56 56) (let a57 57) (let a58 58) (let a59 59) (let a60 60) (let a61 61) (let a62 62) (let a63 63) (let a64 64) (let a65 65) (let a66 66) (let a67 67) (let a68 68) (let a69 69) (let a70 70) (let x [1 2]) (let f (do (if 0 (let x [9]) 0) (eval (parse "(let x x)")) (insert 'x 3) (fn [] x))) (list (f) x))) -- (list [1 2 3] [1 2])
+;; and with no `let`, the write still reaches the outer one
+(do (let a1 1) (let a2 2) (let a3 3) (let a4 4) (let a5 5) (let a6 6) (let a7 7) (let a8 8) (let a9 9) (let a10 10) (let a11 11) (let a12 12) (let a13 13) (let a14 14) (let a15 15) (let a16 16) (let a17 17) (let a18 18) (let a19 19) (let a20 20) (let a21 21) (let a22 22) (let a23 23) (let a24 24) (let a25 25) (let a26 26) (let a27 27) (let a28 28) (let a29 29) (let a30 30) (let a31 31) (let a32 32) (let a33 33) (let a34 34) (let a35 35) (let a36 36) (let a37 37) (let a38 38) (let a39 39) (let a40 40) (let a41 41) (let a42 42) (let a43 43) (let a44 44) (let a45 45) (let a46 46) (let a47 47) (let a48 48) (let a49 49) (let a50 50) (let a51 51) (let a52 52) (let a53 53) (let a54 54) (let a55 55) (let a56 56) (let a57 57) (let a58 58) (let a59 59) (let a60 60) (let a61 61) (let a62 62) (let a63 63) (let a64 64) (let a65 65) (let a66 66) (let a67 67) (let a68 68) (let a69 69) (let a70 70) (let x [1 2]) (let r (do (if 0 (let x [9]) 0) (eval (parse "(insert 'x 3)")) x)) (list r x)) -- (list [1 2 3] [1 2 3])
+((fn [] (let a1 1) (let a2 2) (let a3 3) (let a4 4) (let a5 5) (let a6 6) (let a7 7) (let a8 8) (let a9 9) (let a10 10) (let a11 11) (let a12 12) (let a13 13) (let a14 14) (let a15 15) (let a16 16) (let a17 17) (let a18 18) (let a19 19) (let a20 20) (let a21 21) (let a22 22) (let a23 23) (let a24 24) (let a25 25) (let a26 26) (let a27 27) (let a28 28) (let a29 29) (let a30 30) (let a31 31) (let a32 32) (let a33 33) (let a34 34) (let a35 35) (let a36 36) (let a37 37) (let a38 38) (let a39 39) (let a40 40) (let a41 41) (let a42 42) (let a43 43) (let a44 44) (let a45 45) (let a46 46) (let a47 47) (let a48 48) (let a49 49) (let a50 50) (let a51 51) (let a52 52) (let a53 53) (let a54 54) (let a55 55) (let a56 56) (let a57 57) (let a58 58) (let a59 59) (let a60 60) (let a61 61) (let a62 62) (let a63 63) (let a64 64) (let a65 65) (let a66 66) (let a67 67) (let a68 68) (let a69 69) (let a70 70) (let x [1 2]) (let r (do (if 0 (let x [9]) 0) (eval (parse "(insert 'x 3)")) x)) (list r x))) -- (list [1 2 3] [1 2 3])

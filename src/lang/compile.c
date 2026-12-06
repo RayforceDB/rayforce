@@ -53,6 +53,17 @@ typedef struct {
     struct { int64_t sym_id; int32_t slot; } locals[256];
     int32_t  n_locals;
     int32_t  n_fixed;    /* params: the slots that are always bound */
+    /* A nested `do` scopes its `let`s, as the tree walker's frame does
+     * (#2060): the locals from scope_base on are the innermost scoped
+     * `do`'s own, hidden (sym_id -1) when it ends.  loop_depth counts the
+     * loops around the code being compiled; tail_dos are the `do` forms in
+     * the lambda's tail position, compiled inline since nothing in the
+     * frame runs after them. */
+    int32_t  scope_base;
+    int32_t  loop_depth;
+    ray_t   *tail_dos[16];
+    int32_t  n_tail_dos;
+    int32_t  n_shadows;   /* `let`s that took a slot hiding an outer one */
     bool     dynamic_globals;  /* a closure body: free names resolve at call
                                 * time (OP_RESOLVE), never a builtin baked at
                                 * compile time, since the template outlives
@@ -307,6 +318,30 @@ static int32_t find_local(compiler_t *c, int64_t sym_id) {
     return -1;
 }
 
+/* The slot a `let` of sym_id binds: the innermost scope's own local of
+ * that name, else a new one, which in a nested `do` hides an outer local
+ * of the name until the `do` ends (#2060). */
+static int32_t add_local(compiler_t *c, int64_t sym_id);
+static int32_t let_slot(compiler_t *c, int64_t sym_id) {
+    for (int32_t i = c->n_locals - 1; i >= c->scope_base; i--)
+        if (c->locals[i].sym_id == sym_id) return c->locals[i].slot;
+    if (c->scope_base > 0 && find_local(c, sym_id) >= 0) c->n_shadows++;
+    return add_local(c, sym_id);
+}
+
+/* The name a window binds slot i under: its local's, or, for a slot that
+ * a later visible slot of the name hides (#2060), -2 - name, which the
+ * window binds only when the hiding slot is empty and never writes back
+ * (ray_env_scope_bind, ray_env_scope_sync).  Decided here, so a function
+ * that hides no name pays nothing at run time. */
+static int64_t window_sym(compiler_t *c, int32_t i) {
+    int64_t id = c->locals[i].sym_id;
+    if (id < 0 || c->n_shadows == 0) return id;
+    for (int32_t j = i + 1; j < c->n_locals; j++)
+        if (c->locals[j].sym_id == id) return -2 - id;
+    return id;
+}
+
 static int32_t add_local(compiler_t *c, int64_t sym_id) {
     if (c->n_locals >= 256) return -1;
     int32_t slot = c->n_locals;
@@ -370,7 +405,7 @@ static void emit_jump_back(compiler_t *c, int32_t target) {
 /* Cached sym IDs for special forms */
 static _Thread_local int64_t sf_set = -1, sf_let = -1, sf_if = -1, sf_do = -1, sf_while = -1, sf_times = -1, sf_fn = -1, sf_self = -1, sf_try = -1, sf_return = -1, sf_null = -1;
 static _Thread_local int64_t sf_eval = -1, sf_resolve = -1, sf_select = -1;
-static _Thread_local int64_t sf_alter = -1, sf_insert = -1;
+static _Thread_local int64_t sf_alter = -1, sf_insert = -1, sf_quote = -1;
 
 static void init_sf_syms(void) {
     if (sf_set >= 0) return;
@@ -381,6 +416,7 @@ static void init_sf_syms(void) {
     sf_while= ray_sym_intern("while", 5);
     sf_times= ray_sym_intern("times", 5);
     sf_fn   = ray_sym_intern("fn",  2);
+    sf_quote= ray_sym_intern("quote", 5);
     sf_self = ray_sym_intern("self", 4);
     sf_try  = ray_sym_intern("try",  3);
     sf_return = ray_sym_intern("return", 6);
@@ -467,14 +503,14 @@ static void compile_if_chain(compiler_t *c, ray_t *ast, ray_t **args, int64_t na
     ray_t *syms = c->if_syms;
     bool same = syms && syms->len == nsyms;
     for (int32_t i = 0; same && i < nsyms; i++)
-        same = ((int64_t *)ray_data(syms))[i] == c->locals[i].sym_id;
+        same = ((int64_t *)ray_data(syms))[i] == window_sym(c, i);
     if (!same) {
         syms = ray_alloc((size_t)(nsyms > 0 ? nsyms : 1) * sizeof(int64_t));
         if (!syms || RAY_IS_ERR(syms)) { c->error = true; return; }
         syms->type = RAY_I64;
         syms->len = nsyms;
         for (int32_t i = 0; i < nsyms; i++)
-            ((int64_t *)ray_data(syms))[i] = c->locals[i].sym_id;
+            ((int64_t *)ray_data(syms))[i] = window_sym(c, i);
         if (c->if_syms) ray_release(c->if_syms);
         c->if_syms = syms;   /* the compiler's reference; the table retains its own */
     }
@@ -567,19 +603,100 @@ static void compile_sf_let(compiler_t *c, ray_t *ast, ray_t **elems, int64_t n) 
      * the lazy, the branch then reloads a dead handle). */
     emit(c, OP_FORCE);
     emit(c, OP_DUP);
-    int32_t slot = find_local(c, name_obj->i64);
-    if (slot < 0) slot = add_local(c, name_obj->i64);
+    int32_t slot = let_slot(c, name_obj->i64);
     if (slot < 0) { c->error = true; return; }
     emit(c, OP_STOREENV);
     emit(c, (uint8_t)slot);
 }
 
-/* (do expr1 expr2 ...) */
+/* Whether evaluating e binds a name in the frame it runs in: a `let`, or
+ * a `times` index, outside any `fn` literal, nested `do` or quoted form,
+ * each of which has a frame (or no evaluation) of its own. */
+static bool binds_in_frame(ray_t *e, int depth) {
+    if (!e || e->type != RAY_LIST || e->len == 0 || depth > 256) return false;
+    ray_t **es = (ray_t **)ray_data(e);
+    ray_t *h = es[0];
+    if (h && h->type == -RAY_SYM && !(h->attrs & ATTR_QUOTED)) {
+        if (h->i64 == sf_let) return true;
+        if (h->i64 == sf_fn || h->i64 == sf_do || h->i64 == sf_quote) return false;
+        int64_t iname;
+        ray_t *cexpr;
+        if (h->i64 == sf_times && e->len >= 2 && ray_times_binding(es[1], &iname, &cexpr))
+            return true;
+    }
+    for (int64_t i = 0; i < e->len; i++)
+        if (binds_in_frame(es[i], depth + 1)) return true;
+    return false;
+}
+
+/* The `do` forms in the lambda's tail position, from a body form that
+ * is its last: a `do`'s last form and an `if`'s results are in tail
+ * position too. */
+static void collect_tail_dos(compiler_t *c, ray_t *e, int depth) {
+    while (e && e->type == RAY_LIST && e->len > 0 && depth < 64) {
+        ray_t **es = (ray_t **)ray_data(e);
+        ray_t *h = es[0];
+        if (!h || h->type != -RAY_SYM || (h->attrs & ATTR_QUOTED)) return;
+        if (h->i64 == sf_do && e->len >= 2) {
+            if (c->n_tail_dos < (int32_t)(sizeof(c->tail_dos) / sizeof(c->tail_dos[0])))
+                c->tail_dos[c->n_tail_dos++] = e;
+            e = es[e->len - 1];
+            depth++;
+            continue;
+        }
+        if (h->i64 == sf_if && e->len >= 3) {
+            int64_t items = e->len - 1;   /* (if c1 r1 c2 r2 ... else?) */
+            for (int64_t i = 2; i < e->len; i += 2) collect_tail_dos(c, es[i], depth + 1);
+            if (items % 2 == 1) collect_tail_dos(c, es[e->len - 1], depth + 1);
+        }
+        return;
+    }
+}
+
+static bool is_tail_do(compiler_t *c, ray_t *ast) {
+    for (int32_t i = 0; i < c->n_tail_dos; i++) if (c->tail_dos[i] == ast) return true;
+    return false;
+}
+
+/* OP_CLEARENV over the slots [first, first + count). */
+static void emit_clearenv(compiler_t *c, int32_t first, int32_t count) {
+    emit(c, OP_CLEARENV);
+    emit(c, (uint8_t)first);
+    emit(c, (uint8_t)count);
+}
+
+/* (do expr1 expr2 ...).  A `do` that binds a name in its frame scopes it,
+ * as the tree walker's `do` pushes a frame (#2060): a `let` there of a
+ * name bound outside it takes a slot of its own, which hides the outer
+ * one until the `do` ends; then its names are hidden in turn and their
+ * slots released (cleared on entry too inside a loop, where the `do` runs
+ * again).  A `do` that binds nothing, or that is in the lambda's tail
+ * position, where no code of the frame runs after it, is inline. */
 static void compile_sf_do(compiler_t *c, ray_t *ast, ray_t **elems, int64_t n) {
+    bool scoped = false;
+    if (!is_tail_do(c, ast))
+        for (int64_t i = 1; i < n && !scoped; i++) scoped = binds_in_frame(elems[i], 0);
+    if (!scoped) {
+        for (int64_t i = 1; i < n; i++) {
+            if (i > 1) emit(c, OP_POP);
+            compile_expr(c, elems[i]);
+        }
+        return;
+    }
+    int32_t base = c->n_locals, saved_base = c->scope_base;
+    if (base >= 256) { c->error = true; return; }
+    c->scope_base = base;
+    int32_t entry = -1;
+    if (c->loop_depth > 0) { entry = c->code_len; emit_clearenv(c, base, 0); }
     for (int64_t i = 1; i < n; i++) {
         if (i > 1) emit(c, OP_POP);
         compile_expr(c, elems[i]);
     }
+    int32_t count = c->n_locals - base;
+    for (int32_t i = base; i < c->n_locals; i++) c->locals[i].sym_id = -1;   /* out of scope */
+    if (count > 0) emit_clearenv(c, base, count);
+    if (entry >= 0) c->code[entry + 2] = (uint8_t)count;
+    c->scope_base = saved_base;
 }
 
 /* (while cond body...) — the only backward branch the compiler
@@ -601,10 +718,12 @@ static void compile_sf_while(compiler_t *c, ray_t *ast, ray_t **elems, int64_t n
      * non-NULL lazy handle containing it — same rule as sf_if. */
     emit(c, OP_FORCE);
     int32_t jmpf_pos = emit_jump(c, OP_JMPF);
+    c->loop_depth++;
     for (int64_t i = 2; i < n; i++) {
         compile_expr(c, elems[i]);
         emit(c, OP_POP);
     }
+    c->loop_depth--;
     emit_jump_back(c, top);
     patch_jump(c, jmpf_pos);
     int32_t idx = add_constant(c, RAY_NULL_OBJ);
@@ -649,8 +768,7 @@ static void compile_sf_times(compiler_t *c, ray_t *ast, ray_t **elems, int64_t n
         if (!idx_fn || RAY_IS_ERR(idx_fn)) { c->error = true; return; }
         idx_idx = add_constant(c, idx_fn);
         ray_release(idx_fn);
-        islot = find_local(c, iname);
-        if (islot < 0) islot = add_local(c, iname);
+        islot = let_slot(c, iname);
         lslot = add_local(c, -1);
         if (islot < 0 || lslot < 0 || c->error) { c->error = true; return; }
     }
@@ -696,10 +814,12 @@ static void compile_sf_times(compiler_t *c, ray_t *ast, ray_t **elems, int64_t n
         emit(c, OP_STOREENV);
         emit(c, (uint8_t)islot);
     }
+    c->loop_depth++;
     for (int64_t i = 2; i < n; i++) {
         compile_expr(c, elems[i]);
         emit(c, OP_POP);
     }
+    c->loop_depth--;
     /* counter = counter - 1 */
     emit_const(c, dec_idx);
     emit(c, OP_LOADENV);
@@ -729,7 +849,7 @@ static void compile_sf_fn(compiler_t *c, ray_t *ast, ray_t **elems, int64_t n) {
     syms->len = nsyms;
     int64_t *ids = (int64_t*)ray_data(syms);
     for (int32_t i = 0; i < nsyms; i++)
-        ids[i] = c->locals[i].sym_id;
+        ids[i] = window_sym(c, i);
     int32_t syms_idx = add_constant(c, syms);
     ray_release(syms);
     if (c->error) return;
@@ -812,7 +932,7 @@ static void compile_dyn_form(compiler_t *c, ray_t *ast, bool all_locals) {
     syms->len  = nsyms;
     int64_t *ids = (int64_t*)ray_data(syms);
     for (int32_t i = 0; i < nsyms; i++)
-        ids[i] = c->locals[i].sym_id;   /* slot i <-> ids[i] */
+        ids[i] = window_sym(c, i);   /* slot i <-> ids[i] */
     int32_t syms_idx = add_constant(c, syms);
     ray_release(syms);
     if (c->error) return;
@@ -868,7 +988,7 @@ static int32_t eval_window_syms(compiler_t *c) {
     syms->type = RAY_I64;
     syms->len  = c->n_locals;
     int64_t *ids = (int64_t*)ray_data(syms);
-    for (int32_t i = 0; i < c->n_locals; i++) ids[i] = c->locals[i].sym_id;
+    for (int32_t i = 0; i < c->n_locals; i++) ids[i] = window_sym(c, i);
     int32_t idx = add_constant(c, syms);
     ray_release(syms);
     return c->error ? -1 : idx;
@@ -1120,6 +1240,27 @@ static bool compile_dotted_local(compiler_t *c, ray_t *ast) {
     return true;
 }
 
+/* OP_LOADENVC of a name with nvis visible slots: the first bound of them,
+ * innermost first, else the global; with sym_id given as -1 - name, else
+ * nothing (an empty slot, as a closure captures one). */
+static void compile_shadowed_load(compiler_t *c, int64_t sym_id, int32_t nvis) {
+    ray_t *spec = ray_vec_new(RAY_I64, nvis + 1);
+    if (!spec || RAY_IS_ERR(spec)) { c->error = true; return; }
+    spec->len = nvis + 1;
+    int64_t *ids = (int64_t *)ray_data(spec);
+    ids[0] = sym_id;
+    if (sym_id < 0) sym_id = -1 - sym_id;   /* a capture's: nothing when none is bound */
+    int32_t k = 1;
+    for (int32_t i = c->n_locals - 1; i >= 0; i--)
+        if (c->locals[i].sym_id == sym_id) ids[k++] = c->locals[i].slot;
+    int32_t idx = add_constant(c, spec);
+    ray_release(spec);
+    if (c->error) return;
+    emit(c, OP_LOADENVC);
+    emit(c, (uint8_t)(idx >> 8));
+    emit(c, (uint8_t)(idx & 0xFF));
+}
+
 /* ── Compile a list (special form or function call) ── */
 /* compile_list dispatches each special form to a function of its own
  * rather than compiling them all in one body.  The arms recurse into
@@ -1198,7 +1339,14 @@ static void compile_expr_at(compiler_t *c, ray_t *ast) {
                 return;
             }
             int32_t slot = find_local(c, ast->i64);
-            if (slot >= 0 && slot < c->n_fixed) {
+            int32_t nvis = 0;
+            if (slot >= c->n_fixed)
+                for (int32_t i = 0; i < c->n_locals; i++) nvis += c->locals[i].sym_id == ast->i64;
+            if (nvis > 1) {
+                /* A nested `do`'s `let` hides an outer slot of the name
+                 * (#2060); before it runs, the outer one is seen. */
+                compile_shadowed_load(c, ast->i64, nvis);
+            } else if (slot >= 0 && slot < c->n_fixed) {
                 emit(c, OP_LOADENV);
                 emit(c, (uint8_t)slot);
             } else if (slot >= 0) {
@@ -1539,6 +1687,21 @@ static bool compile_fn_template_at(compiler_t *c, ray_t *ast) {
         ((int64_t*)ray_data(slots))[slots->len++] = c->locals[i].slot;
     }
     ray_release(mentioned);
+    /* A name a nested `do`'s `let` hides (#2060) is captured from the
+     * first of its slots that is bound, innermost first, read into a
+     * private slot: the outer one while the inner `let` has not run. */
+    for (int64_t k = 0; k < names->len && !c->error; k++) {
+        int64_t id = ((int64_t*)ray_data(names))[k];
+        int32_t nvis = 0;
+        for (int32_t i = 0; i < c->n_locals; i++) nvis += c->locals[i].sym_id == id;
+        if (nvis < 2) continue;
+        int32_t tmp = add_local(c, -1);
+        if (tmp < 0) { c->error = true; break; }
+        compile_shadowed_load(c, -1 - id, nvis);
+        emit(c, OP_STOREENV);
+        emit(c, (uint8_t)tmp);
+        ((int64_t*)ray_data(slots))[k] = tmp;
+    }
 
     ray_t *body = ray_alloc((size_t)(n - 2) * sizeof(ray_t*));
     ray_t *tmpl = ray_alloc(LAMBDA_SLOTS * sizeof(ray_t*));
@@ -1721,6 +1884,8 @@ static bool compile_lambda_deps(ray_t *lambda, ray_t *capnames, bool dynamic_glo
     ray_t *body = LAMBDA_BODY(lambda);
     int64_t body_count = ray_len(body);
     ray_t **body_exprs = (ray_t **)ray_data(body);
+    init_sf_syms();
+    if (body_count > 0) collect_tail_dos(&c, body_exprs[body_count - 1], 0);
     for (int64_t i = 0; i < body_count; i++) {
         if (i > 0) emit(&c, OP_POP);
         compile_expr(&c, body_exprs[i]);

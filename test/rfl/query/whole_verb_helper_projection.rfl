@@ -298,8 +298,9 @@ cnt -- 1
 ;; to a constant is no longer the argument, so the helper keeps its per-row
 ;; call (one value per row, not the constant reversed once), and one bound
 ;; back to a value derived from it is again.  A name rebound where the walk
-;; cannot follow which binding a later statement reads (in a nested do, an
-;; if arm, a call's argument) is not derived from there on: per row, as dev
+;; cannot follow which binding a later statement reads (an if arm, a call's
+;; argument) is not derived from there on: per row, as dev.  One a nested do
+;; rebinds is the parameter again after it (#2060)
 (set T3 (table [i b] (list (til 8) [5 2 7 2 9 1 4 6])))
 (count (at (select {v: ((fn [x] (let x [3 1 2]) (reverse x)) b) from: T3}) 'v)) -- 8
 (count (at (select {v: ((fn [x] (let y x) (let y [3 1 2]) (reverse y)) b) from: T3}) 'v)) -- 8
@@ -308,7 +309,7 @@ cnt -- 1
 (at (select {v: ((fn [x] (let y x) (let y [3 1 2]) (let y (* x 2)) (reverse y)) b) from: T3}) 'v) -- [12 8 2 18 4 14 4 10]
 (at (update {v: ((fn [x] (let y x) (let y [3 1 2]) (let y (* x 2)) (reverse y)) b) from: T3}) 'v) -- [12 8 2 18 4 14 4 10]
 (at (select {v: ((fn [x] (let z x) (let x [3 1 2]) (reverse z)) b) from: T3}) 'v) -- [6 4 1 9 2 7 2 5]
-(at (select {v: ((fn [x] (do (let x [3 1 2]) 0) (reverse x)) b) from: T3}) 'v) -- [5 2 7 2 9 1 4 6]
+(at (select {v: ((fn [x] (do (let x [3 1 2]) 0) (reverse x)) b) from: T3}) 'v) -- [6 4 1 9 2 7 2 5]
 (count (at (select {v: ((fn [x] (if true (let x [3 1 2]) 0) (reverse x)) b) from: T3}) 'v)) -- 8
 (count (at (select {v: ((fn [x] (let q 1) (do (let x [3 1 2]) (reverse x))) b) from: T3}) 'v)) -- 8
 (at (select {v: ((fn [x] (let y (do (let x 1) x)) (reverse y)) b) from: T3}) 'v) -- [1 1 1 1 1 1 1 1]
