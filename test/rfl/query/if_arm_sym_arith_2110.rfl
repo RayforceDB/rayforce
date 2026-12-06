@@ -1,0 +1,51 @@
+;; Arithmetic on a symbol in an `if` arm is the builtin's type error when
+;; the arm is taken, as outside a query, never a number made from the
+;; symbols' ids, which depend on the symbol table (#2110).  An arm no row
+;; takes raises nothing.
+(set T (table [i y g] (list [3 1 4 1] ['p 'q 'p 'q] [1 2 1 2])))
+(select {r: (+ y 1) from: T}) !- type
+(if (> (count (at T 'i)) 99) (at T 'i) (+ (at T 'y) 1)) !- type
+
+;; a one-value condition: the taken arm raises, the untaken one does not
+(select {r: (if (> (count i) 99) i (+ y 1)) from: T}) !- type
+(try (select {r: (if (> (count i) 99) i (+ y 1)) from: T}) (fn [e] (at e 'msg))) -- "cannot add sym and i64"
+(at (select {r: (if (> (count i) 99) (+ y 1) i) from: T}) 'r) -- [3 1 4 1]
+(select {r: (if (> (count i) 99) i (* 2 (+ y 1))) from: T}) !- type
+(select {r: (if (> (count i) 99) i (- y y)) from: T}) !- type
+(select {r: (if (> (count i) 99) i (div y 2)) from: T}) !- type
+(select {r: (if (> (count i) 99) i (pow y 2)) from: T}) !- type
+(select {r: (if (> (count i) 99) i (+ y 1)) s: i from: T}) !- type
+(select {r: (if (> (count i) 99) i (+ y 1)) from: T where: (> i 2)}) !- type
+(select {r: (if (> (count i) 99) i (+ y 1)) from: T by: g}) !- type
+(at (select {r: (if true i (+ y 1)) from: T by: g}) 'r) -- (list [3 4] [1 1])
+(update {r: (if (> (count i) 99) i (+ y 1)) from: T}) !- type
+(at (update {r: (if (> (count i) 99) (+ y 1) i) from: T}) 'r) -- [3 1 4 1]
+
+;; a condition per row: an arm some row takes raises, one none takes does not
+(select {r: (if (> i 2) (+ y 1) i) from: T}) !- type
+(at (select {r: (if (> i 99) (+ y 1) i) from: T}) 'r) -- [3 1 4 1]
+
+;; a symbol literal, folded or beside a column
+(select {r: (if (> (count i) 0) (+ i 'a) i) from: T}) !- type
+(at (select {r: (if (> (count i) 99) (+ i 'a) i) from: T}) 'r) -- [3 1 4 1]
+(select {r: (if (> (count i) 99) i (+ 'a 1)) from: T}) !- type
+(at (select {r: (if (> (count i) 0) i (+ 'a 1)) from: T}) 'r) -- [3 1 4 1]
+
+;; comparisons and membership still read symbols as symbols
+(at (select {r: (if (> i 2) (== y 'p) false) from: T}) 'r) -- [true false true false]
+(at (select {from: T where: (== y 'p)}) 'i) -- [3 4]
+(at (select {r: (if (> (count i) 99) false (in y ['q])) from: T}) 'r) -- [false true false true]
+
+;; a symbol constant the planner folds, an arm in a nested if, a taken arm
+;; beside an untaken vector or empty arm, and an arm nested deep
+(select {r: (+ 'q 1) from: T}) !- type
+(select {r: (if (> (count i) 0) (+ 'q 1) i) from: T}) !- type
+(select {r: (if (> (count i) 0) (+ (quote q) 1) i) from: T}) !- type
+(update {r: (if (> (count i) 0) (+ (quote q) 1) i) from: T}) !- type
+(update {r: (if (> (count i) 0) (if (> (count i) 0) (+ y 1) i) i) from: T}) !- type
+(select {r: (if (> (count i) 0) (+ y 1) [1 2]) from: T}) !- type
+(select {r: (if (> (count i) 0) (+ y 1) []) from: T}) !- type
+(update {r: (if (> (count i) 0) (+ y 1) [1 2]) from: T}) !- type
+(select {r: (if (> (count i) 0) (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ y 1))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))) i) from: T}) !- type
+(update {r: (if (> (count i) 0) (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ y 1))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))) i) from: T}) !- type
+(at (select {r: (if (> (count i) 99) (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ y 1))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))) i) from: T}) 'r) -- [3 1 4 1]

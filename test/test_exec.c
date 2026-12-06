@@ -14514,6 +14514,15 @@ static test_result_t test_expr_binary_scalar_f64_lhs(void) {
     PASS();
 }
 
+/* Arithmetic on a symbol column raises the builtin's type error (#2110):
+ * the 32-bit unsigned lanes below are read by min and max, which still
+ * take them, and every arithmetic op over them asserts the error. */
+#define EXPECT_SYM_ARITH_TYPE(r) do { \
+        TEST_ASSERT_TRUE(RAY_IS_ERR(r)); \
+        TEST_ASSERT_STR_EQ(ray_err_code(r), "type"); \
+        ray_error_free(r); \
+    } while (0)
+
 /* ---- binary_range: SYM W32 lhs (lp_u32 arm) in arithmetic loops ----
  *
  * SYM W32 col as LHS in arithmetic ops → lp_u32 set → covers the 4th arm
@@ -14540,69 +14549,54 @@ static test_result_t test_expr_binary_sym_w32_arith(void) {
     tbl = ray_table_add_col(tbl, na, vs);
     ray_release(vs);
 
-    /* ADD: sw + 10 → I64 out, lp_u32 in I64 ADD loop
-     * Values: 1+10=11, 2+10=12, 3+10=13, 4+10=14 → sum=50 */
+    /* ADD over a symbol column: type (#2110) */
     ray_graph_t* g = ray_graph_new(tbl);
     ray_op_t* col = ray_scan(g, "sw");
     ray_op_t* c = ray_const_i64(g, 10);
     ray_op_t* op = ray_add(g, col, c);
     ray_op_t* s = ray_sum(g, op);
     ray_t* result = ray_execute(g, s);
-    TEST_ASSERT_FALSE(RAY_IS_ERR(result));
-    TEST_ASSERT_EQ_I(result->i64, 50);  /* 11+12+13+14=50 */
-    ray_release(result);
+    EXPECT_SYM_ARITH_TYPE(result);
     ray_graph_free(g);
 
-    /* SUB: sw - 1 → I64 out, lp_u32 in I64 SUB loop
-     * Values: 0, 1, 2, 3 → sum=6 */
+    /* SUB over a symbol column: type (#2110) */
     g = ray_graph_new(tbl);
     col = ray_scan(g, "sw");
     c = ray_const_i64(g, 1);
     op = ray_sub(g, col, c);
     s = ray_sum(g, op);
     result = ray_execute(g, s);
-    TEST_ASSERT_FALSE(RAY_IS_ERR(result));
-    TEST_ASSERT_EQ_I(result->i64, 6);  /* 0+1+2+3=6 */
-    ray_release(result);
+    EXPECT_SYM_ARITH_TYPE(result);
     ray_graph_free(g);
 
-    /* MUL: sw * 2 → I64 out, lp_u32 in I64 MUL loop
-     * Values: 2, 4, 6, 8 → sum=20 */
+    /* MUL over a symbol column: type (#2110) */
     g = ray_graph_new(tbl);
     col = ray_scan(g, "sw");
     c = ray_const_i64(g, 2);
     op = ray_mul(g, col, c);
     s = ray_sum(g, op);
     result = ray_execute(g, s);
-    TEST_ASSERT_FALSE(RAY_IS_ERR(result));
-    TEST_ASSERT_EQ_I(result->i64, 20);  /* 2+4+6+8=20 */
-    ray_release(result);
+    EXPECT_SYM_ARITH_TYPE(result);
     ray_graph_free(g);
 
-    /* IDIV: floor(sw / 2) → I64 out, lp_u32 in I64 IDIV loop
-     * floor(1/2)=0, floor(2/2)=1, floor(3/2)=1, floor(4/2)=2 → sum=4 */
+    /* IDIV over a symbol column: type (#2110) */
     g = ray_graph_new(tbl);
     col = ray_scan(g, "sw");
     c = ray_const_i64(g, 2);
     op = ray_idiv(g, col, c);
     s = ray_sum(g, op);
     result = ray_execute(g, s);
-    TEST_ASSERT_FALSE(RAY_IS_ERR(result));
-    TEST_ASSERT_EQ_I(result->i64, 4);  /* 0+1+1+2=4 */
-    ray_release(result);
+    EXPECT_SYM_ARITH_TYPE(result);
     ray_graph_free(g);
 
-    /* MOD: sw % 3 → I64 out, lp_u32 in I64 MOD loop
-     * 1%3=1, 2%3=2, 3%3=0, 4%3=1 → sum=4 */
+    /* MOD over a symbol column: type (#2110) */
     g = ray_graph_new(tbl);
     col = ray_scan(g, "sw");
     c = ray_const_i64(g, 3);
     op = ray_mod(g, col, c);
     s = ray_sum(g, op);
     result = ray_execute(g, s);
-    TEST_ASSERT_FALSE(RAY_IS_ERR(result));
-    TEST_ASSERT_EQ_I(result->i64, 4);  /* 1+2+0+1=4 */
-    ray_release(result);
+    EXPECT_SYM_ARITH_TYPE(result);
     ray_graph_free(g);
 
     /* MIN2: min(sw, 3) → I64 out, lp_u32 in I64 MIN2 loop
@@ -14668,42 +14662,44 @@ static test_result_t test_expr_binary_sym_w32_rhs(void) {
     tbl = ray_table_add_col(tbl, na, vs);
     ray_release(vs);
 
-    /* ADD: 10 + sw2 → I64 out, rp_u32 in I64 ADD loop (l_scalar I64)
-     * Values: 11, 12, 13 → sum=36 */
+    /* ADD over a symbol column: type (#2110) */
     ray_graph_t* g = ray_graph_new(tbl);
     ray_op_t* a = ray_const_i64(g, 10);
     ray_op_t* col = ray_scan(g, "sw2");
     ray_op_t* op = ray_add(g, a, col);
     ray_op_t* s = ray_sum(g, op);
     ray_t* result = ray_execute(g, s);
-    TEST_ASSERT_FALSE(RAY_IS_ERR(result));
-    TEST_ASSERT_EQ_I(result->i64, 36);  /* 11+12+13=36 */
-    ray_release(result);
+    EXPECT_SYM_ARITH_TYPE(result);
     ray_graph_free(g);
 
-    /* SUB: 10 - sw2 → rp_u32 in I64 SUB loop
-     * 10-1=9, 10-2=8, 10-3=7 → sum=24 */
+    /* SUB over a symbol column: type (#2110) */
     g = ray_graph_new(tbl);
     a = ray_const_i64(g, 10);
     col = ray_scan(g, "sw2");
     op = ray_sub(g, a, col);
     s = ray_sum(g, op);
     result = ray_execute(g, s);
-    TEST_ASSERT_FALSE(RAY_IS_ERR(result));
-    TEST_ASSERT_EQ_I(result->i64, 24);  /* 9+8+7=24 */
-    ray_release(result);
+    EXPECT_SYM_ARITH_TYPE(result);
     ray_graph_free(g);
 
-    /* MUL: 3 * sw2 → rp_u32 in I64 MUL loop
-     * 3,6,9 → sum=18 */
+    /* MUL over a symbol column: type (#2110) */
     g = ray_graph_new(tbl);
     a = ray_const_i64(g, 3);
     col = ray_scan(g, "sw2");
     op = ray_mul(g, a, col);
     s = ray_sum(g, op);
     result = ray_execute(g, s);
+    EXPECT_SYM_ARITH_TYPE(result);
+    ray_graph_free(g);
+    /* the same lanes through max2, which still reads them */
+    g = ray_graph_new(tbl);
+    a = ray_const_i64(g, 3);
+    col = ray_scan(g, "sw2");
+    op = ray_max2(g, a, col);
+    s = ray_sum(g, op);
+    result = ray_execute(g, s);
     TEST_ASSERT_FALSE(RAY_IS_ERR(result));
-    TEST_ASSERT_EQ_I(result->i64, 18);  /* 3+6+9=18 */
+    TEST_ASSERT_EQ_I(result->i64, 9);
     ray_release(result);
     ray_graph_free(g);
 
@@ -14738,17 +14734,14 @@ static test_result_t test_expr_binary_sym_w32_rhs(void) {
     tbl2 = ray_table_add_col(tbl2, nc, vs3);
     ray_release(vs2); ray_release(vs3);
 
-    /* sw3 + sw4 → lp_u32 + rp_u32 in I64 ADD loop
-     * 5+3=8, 2+7=9, null+null=null → sum=17 */
+    /* sw3 + sw4 → lp_u32 + rp_u32 in I64 ADD loop over a symbol column: type (#2110) */
     g = ray_graph_new(tbl2);
     ray_op_t* c1 = ray_scan(g, "sw3");
     ray_op_t* c2 = ray_scan(g, "sw4");
     op = ray_add(g, c1, c2);
     s = ray_sum(g, op);
     result = ray_execute(g, s);
-    TEST_ASSERT_FALSE(RAY_IS_ERR(result));
-    TEST_ASSERT_EQ_I(result->i64, 17);  /* 8+9=17 */
-    ray_release(result);
+    EXPECT_SYM_ARITH_TYPE(result);
     ray_graph_free(g);
 
     /* MIN2: min(sw3, sw4) → lp_u32 + rp_u32 in I64 MIN2 loop
@@ -15119,47 +15112,35 @@ static test_result_t test_expr_binary_rp_u32_f64(void) {
     tbl = ray_table_add_col(tbl, nb, vf);
     ray_release(vs); ray_release(vf);
 
-    /* DIV: rf64 / rw32 → F64 out, lp_f64 + rp_u32
-     * 6/2=3.0, 9/3=3.0 → sum=6.0 */
+    /* DIV over a symbol column: type (#2110) */
     ray_graph_t* g = ray_graph_new(tbl);
     ray_op_t* cf = ray_scan(g, "rf64");
     ray_op_t* cw = ray_scan(g, "rw32");
     ray_op_t* op = ray_div(g, cf, cw);  /* F64/SYM → F64 out, lp_f64, rp_u32 */
     ray_op_t* s = ray_sum(g, op);
     ray_t* result = ray_execute(g, s);
-    TEST_ASSERT_FALSE(RAY_IS_ERR(result));
-    TEST_ASSERT_EQ_F(result->f64, 6.0, 1e-9);  /* 3+3=6 */
-    ray_release(result); ray_graph_free(g);
+    EXPECT_SYM_ARITH_TYPE(result); ray_graph_free(g);
 
-    /* ADD: rf64 + rw32 → F64 out, lp_f64, rp_u32
-     * 6+2=8, 9+3=12 → sum=20 */
+    /* ADD over a symbol column: type (#2110) */
     g = ray_graph_new(tbl);
     cf = ray_scan(g, "rf64"); cw = ray_scan(g, "rw32");
     op = ray_add(g, cf, cw); s = ray_sum(g, op);
     result = ray_execute(g, s);
-    TEST_ASSERT_FALSE(RAY_IS_ERR(result));
-    TEST_ASSERT_EQ_F(result->f64, 20.0, 1e-9);
-    ray_release(result); ray_graph_free(g);
+    EXPECT_SYM_ARITH_TYPE(result); ray_graph_free(g);
 
-    /* IDIV: rf64 idiv rw32 → I64 out, lp_f64, rp_u32 in I64 IDIV loop
-     * floor(6/2)=3, floor(9/3)=3 → sum=6 */
+    /* IDIV over a symbol column: type (#2110) */
     g = ray_graph_new(tbl);
     cf = ray_scan(g, "rf64"); cw = ray_scan(g, "rw32");
     op = ray_idiv(g, cf, cw); s = ray_sum(g, op);
     result = ray_execute(g, s);
-    TEST_ASSERT_FALSE(RAY_IS_ERR(result));
-    TEST_ASSERT_EQ_I(result->i64, 6);
-    ray_release(result); ray_graph_free(g);
+    EXPECT_SYM_ARITH_TYPE(result); ray_graph_free(g);
 
-    /* MOD: rf64 mod rw32 → F64 out, lp_f64, rp_u32 in F64 MOD loop
-     * fmod(6,2)=0, fmod(9,3)=0 → sum=0 */
+    /* MOD over a symbol column: type (#2110) */
     g = ray_graph_new(tbl);
     cf = ray_scan(g, "rf64"); cw = ray_scan(g, "rw32");
     op = ray_mod(g, cf, cw); s = ray_sum(g, op);
     result = ray_execute(g, s);
-    TEST_ASSERT_FALSE(RAY_IS_ERR(result));
-    TEST_ASSERT_EQ_F(result->f64, 0.0, 1e-9);
-    ray_release(result); ray_graph_free(g);
+    EXPECT_SYM_ARITH_TYPE(result); ray_graph_free(g);
 
     /* MIN2: min(rf64, rw32) → F64 out, lp_f64, rp_u32 in F64 MIN2 loop
      * min(6,2)=2, min(9,3)=3 → sum=5 */
@@ -16252,26 +16233,32 @@ static test_result_t test_expr_binary_f64_more_coverage(void) {
         ray_t* tbl = make_col_table(na, vs);
         ray_release(vs);
 
-        /* SUB: 2-1=1, 3-1=2, 4-1=3 → sum=6.0 */
+        /* SUB over a symbol column: type (#2110) */
         ray_graph_t* g = ray_graph_new(tbl);
         ray_op_t* col = ray_scan(g, "f64sw32");
         ray_op_t* c = ray_const_f64(g, 1.0);
         ray_op_t* op = ray_sub(g, col, c);  /* F64 out, lp_u32 in F64 SUB loop */
         ray_op_t* s = ray_sum(g, op);
         ray_t* result = ray_execute(g, s);
-        TEST_ASSERT_FALSE(RAY_IS_ERR(result));
-        TEST_ASSERT_EQ_F(result->f64, 6.0, 1e-9);
-        ray_release(result); ray_graph_free(g);
+        EXPECT_SYM_ARITH_TYPE(result); ray_graph_free(g);
 
-        /* MUL: 2*2=4, 3*2=6, 4*2=8 → sum=18.0 */
+        /* MUL over a symbol column: type (#2110) */
         g = ray_graph_new(tbl);
         col = ray_scan(g, "f64sw32");
         c = ray_const_f64(g, 2.0);
         op = ray_mul(g, col, c);  /* F64 out, lp_u32 in F64 MUL loop */
         s = ray_sum(g, op);
         result = ray_execute(g, s);
+        EXPECT_SYM_ARITH_TYPE(result); ray_graph_free(g);
+        /* the same lanes through min2, which still reads them */
+        g = ray_graph_new(tbl);
+        col = ray_scan(g, "f64sw32");
+        c = ray_const_f64(g, 2.0);
+        op = ray_min2(g, col, c);
+        s = ray_sum(g, op);
+        result = ray_execute(g, s);
         TEST_ASSERT_FALSE(RAY_IS_ERR(result));
-        TEST_ASSERT_EQ_F(result->f64, 18.0, 1e-9);
+        TEST_ASSERT_EQ_F(result->f64, 6.0, 1e-9);
         ray_release(result); ray_graph_free(g);
 
         ray_release(tbl);
@@ -16296,34 +16283,28 @@ static test_result_t test_expr_binary_f64_more_coverage(void) {
         ray_t* tbl = make_two_col_table(na, vl, nb, vs);
         ray_release(vl); ray_release(vs);
 
-        /* ADD: 10+2=12, 20+3=23, 30+4=34 → sum=69 */
+        /* ADD over a symbol column: type (#2110) */
         ray_graph_t* g = ray_graph_new(tbl);
         ray_op_t* a = ray_scan(g, "i64rw_l");
         ray_op_t* b = ray_scan(g, "i64rw_r");
         ray_op_t* op = ray_add(g, a, b);  /* I64 out, lp_i64+rp_u32 in I64 ADD */
         ray_op_t* s = ray_sum(g, op);
         ray_t* result = ray_execute(g, s);
-        TEST_ASSERT_FALSE(RAY_IS_ERR(result));
-        TEST_ASSERT_EQ_I(result->i64, 69);
-        ray_release(result); ray_graph_free(g);
+        EXPECT_SYM_ARITH_TYPE(result); ray_graph_free(g);
 
-        /* SUB: 10-2=8, 20-3=17, 30-4=26 → sum=51 */
+        /* SUB over a symbol column: type (#2110) */
         g = ray_graph_new(tbl);
         a = ray_scan(g, "i64rw_l"); b = ray_scan(g, "i64rw_r");
         op = ray_sub(g, a, b); s = ray_sum(g, op);
         result = ray_execute(g, s);
-        TEST_ASSERT_FALSE(RAY_IS_ERR(result));
-        TEST_ASSERT_EQ_I(result->i64, 51);
-        ray_release(result); ray_graph_free(g);
+        EXPECT_SYM_ARITH_TYPE(result); ray_graph_free(g);
 
-        /* MUL: 10*2=20, 20*3=60, 30*4=120 → sum=200 */
+        /* MUL over a symbol column: type (#2110) */
         g = ray_graph_new(tbl);
         a = ray_scan(g, "i64rw_l"); b = ray_scan(g, "i64rw_r");
         op = ray_mul(g, a, b); s = ray_sum(g, op);
         result = ray_execute(g, s);
-        TEST_ASSERT_FALSE(RAY_IS_ERR(result));
-        TEST_ASSERT_EQ_I(result->i64, 200);
-        ray_release(result); ray_graph_free(g);
+        EXPECT_SYM_ARITH_TYPE(result); ray_graph_free(g);
 
         /* MIN2: min(10,2)=2, min(20,3)=3, min(30,4)=4 → sum=9 */
         g = ray_graph_new(tbl);
@@ -16363,25 +16344,30 @@ static test_result_t test_expr_binary_f64_more_coverage(void) {
         ray_t* tbl = make_two_col_table(na, vl, nb, vs);
         ray_release(vl); ray_release(vs);
 
-        /* SUB: lp_f64 + rp_u32 in F64 SUB loop: 10-2=8, 20-3=17, 30-4=26 → sum=51 */
+        /* SUB over a symbol column: type (#2110) */
         ray_graph_t* g = ray_graph_new(tbl);
         ray_op_t* a = ray_scan(g, "f64lw_l");
         ray_op_t* b = ray_scan(g, "f64lw_r");
         ray_op_t* op = ray_sub(g, a, b);  /* F64 out, lp_f64+rp_u32 in F64 SUB */
         ray_op_t* s = ray_sum(g, op);
         ray_t* result = ray_execute(g, s);
-        TEST_ASSERT_FALSE(RAY_IS_ERR(result));
-        TEST_ASSERT_EQ_F(result->f64, 51.0, 1e-9);
-        ray_release(result); ray_graph_free(g);
+        EXPECT_SYM_ARITH_TYPE(result); ray_graph_free(g);
 
-        /* MUL: lp_f64 + rp_u32 in F64 MUL: 10*2=20, 20*3=60, 30*4=120 → sum=200 */
+        /* MUL over a symbol column: type (#2110) */
         g = ray_graph_new(tbl);
         a = ray_scan(g, "f64lw_l"); b = ray_scan(g, "f64lw_r");
         op = ray_mul(g, a, b);  /* F64 out, lp_f64+rp_u32 in F64 MUL */
         s = ray_sum(g, op);
         result = ray_execute(g, s);
+        EXPECT_SYM_ARITH_TYPE(result); ray_graph_free(g);
+        /* the same lanes through min2, which still reads them */
+        g = ray_graph_new(tbl);
+        a = ray_scan(g, "f64lw_l"); b = ray_scan(g, "f64lw_r");
+        op = ray_min2(g, a, b);
+        s = ray_sum(g, op);
+        result = ray_execute(g, s);
         TEST_ASSERT_FALSE(RAY_IS_ERR(result));
-        TEST_ASSERT_EQ_F(result->f64, 200.0, 1e-9);
+        TEST_ASSERT_EQ_F(result->f64, 9.0, 1e-9);
         ray_release(result); ray_graph_free(g);
 
         ray_release(tbl);
@@ -16633,42 +16619,42 @@ static test_result_t test_expr_binary_i64_rp_u32_more(void) {
         ray_t* tbl = make_two_col_table(na, vl, nb, vs);
         ray_release(vl); ray_release(vs);
 
-        /* ADD: 10+2=12, 20+3=23, 30+4=34 → 69 */
+        /* ADD over a symbol column: type (#2110) */
         ray_graph_t* g = ray_graph_new(tbl);
         ray_op_t* a = ray_scan(g, "i64i32w_l");
         ray_op_t* b = ray_scan(g, "i64i32w_r");
         ray_op_t* op = ray_add(g, a, b);  /* I64 out, lp_i32+rp_u32 */
         ray_op_t* s = ray_sum(g, op);
         ray_t* result = ray_execute(g, s);
-        TEST_ASSERT_FALSE(RAY_IS_ERR(result));
-        TEST_ASSERT_EQ_I(result->i64, 69);
-        ray_release(result); ray_graph_free(g);
+        EXPECT_SYM_ARITH_TYPE(result); ray_graph_free(g);
 
-        /* SUB: 10-2=8, 20-3=17, 30-4=26 → 51 */
+        /* SUB over a symbol column: type (#2110) */
         g = ray_graph_new(tbl);
         a = ray_scan(g, "i64i32w_l"); b = ray_scan(g, "i64i32w_r");
         op = ray_sub(g, a, b); s = ray_sum(g, op);
         result = ray_execute(g, s);
-        TEST_ASSERT_FALSE(RAY_IS_ERR(result));
-        TEST_ASSERT_EQ_I(result->i64, 51);
-        ray_release(result); ray_graph_free(g);
+        EXPECT_SYM_ARITH_TYPE(result); ray_graph_free(g);
 
-        /* MUL: 10*2=20, 20*3=60, 30*4=120 → 200 */
+        /* MUL over a symbol column: type (#2110) */
         g = ray_graph_new(tbl);
         a = ray_scan(g, "i64i32w_l"); b = ray_scan(g, "i64i32w_r");
         op = ray_mul(g, a, b); s = ray_sum(g, op);
         result = ray_execute(g, s);
-        TEST_ASSERT_FALSE(RAY_IS_ERR(result));
-        TEST_ASSERT_EQ_I(result->i64, 200);
-        ray_release(result); ray_graph_free(g);
+        EXPECT_SYM_ARITH_TYPE(result); ray_graph_free(g);
 
-        /* MOD: 10%2=0, 20%3=2, 30%4=2 → 4 */
+        /* MOD over a symbol column: type (#2110) */
         g = ray_graph_new(tbl);
         a = ray_scan(g, "i64i32w_l"); b = ray_scan(g, "i64i32w_r");
         op = ray_mod(g, a, b); s = ray_sum(g, op);
         result = ray_execute(g, s);
+        EXPECT_SYM_ARITH_TYPE(result); ray_graph_free(g);
+        /* the same lanes through min2, which still reads them */
+        g = ray_graph_new(tbl);
+        a = ray_scan(g, "i64i32w_l"); b = ray_scan(g, "i64i32w_r");
+        op = ray_min2(g, a, b); s = ray_sum(g, op);
+        result = ray_execute(g, s);
         TEST_ASSERT_FALSE(RAY_IS_ERR(result));
-        TEST_ASSERT_EQ_I(result->i64, 4);
+        TEST_ASSERT_EQ_I(result->i64, 9);
         ray_release(result); ray_graph_free(g);
 
         ray_release(tbl);
@@ -16691,24 +16677,28 @@ static test_result_t test_expr_binary_i64_rp_u32_more(void) {
         ray_t* tbl = make_two_col_table(na, vl, nb, vs);
         ray_release(vl); ray_release(vs);
 
-        /* ADD: 10+2=12, 20+3=23, 30+4=34 → 69 */
+        /* ADD over a symbol column: type (#2110) */
         ray_graph_t* g = ray_graph_new(tbl);
         ray_op_t* a = ray_scan(g, "i64i16w_l");
         ray_op_t* b = ray_scan(g, "i64i16w_r");
         ray_op_t* op = ray_add(g, a, b);
         ray_op_t* s = ray_sum(g, op);
         ray_t* result = ray_execute(g, s);
-        TEST_ASSERT_FALSE(RAY_IS_ERR(result));
-        TEST_ASSERT_EQ_I(result->i64, 69);
-        ray_release(result); ray_graph_free(g);
+        EXPECT_SYM_ARITH_TYPE(result); ray_graph_free(g);
 
-        /* SUB: 10-2=8, 20-3=17, 30-4=26 → 51 */
+        /* SUB over a symbol column: type (#2110) */
         g = ray_graph_new(tbl);
         a = ray_scan(g, "i64i16w_l"); b = ray_scan(g, "i64i16w_r");
         op = ray_sub(g, a, b); s = ray_sum(g, op);
         result = ray_execute(g, s);
+        EXPECT_SYM_ARITH_TYPE(result); ray_graph_free(g);
+        /* the same lanes through min2, which still reads them */
+        g = ray_graph_new(tbl);
+        a = ray_scan(g, "i64i16w_l"); b = ray_scan(g, "i64i16w_r");
+        op = ray_min2(g, a, b); s = ray_sum(g, op);
+        result = ray_execute(g, s);
         TEST_ASSERT_FALSE(RAY_IS_ERR(result));
-        TEST_ASSERT_EQ_I(result->i64, 51);
+        TEST_ASSERT_EQ_I(result->i64, 9);
         ray_release(result); ray_graph_free(g);
 
         ray_release(tbl);
@@ -16731,24 +16721,28 @@ static test_result_t test_expr_binary_i64_rp_u32_more(void) {
         ray_t* tbl = make_two_col_table(na, vl, nb, vs);
         ray_release(vl); ray_release(vs);
 
-        /* ADD */
+        /* ADD over a symbol column: type (#2110) */
         ray_graph_t* g = ray_graph_new(tbl);
         ray_op_t* a = ray_scan(g, "i64u8w_l");
         ray_op_t* b = ray_scan(g, "i64u8w_r");
         ray_op_t* op = ray_add(g, a, b);
         ray_op_t* s = ray_sum(g, op);
         ray_t* result = ray_execute(g, s);
-        TEST_ASSERT_FALSE(RAY_IS_ERR(result));
-        TEST_ASSERT_EQ_I(result->i64, 69);
-        ray_release(result); ray_graph_free(g);
+        EXPECT_SYM_ARITH_TYPE(result); ray_graph_free(g);
 
-        /* MOD: 10%2=0, 20%3=2, 30%4=2 → 4 */
+        /* MOD over a symbol column: type (#2110) */
         g = ray_graph_new(tbl);
         a = ray_scan(g, "i64u8w_l"); b = ray_scan(g, "i64u8w_r");
         op = ray_mod(g, a, b); s = ray_sum(g, op);
         result = ray_execute(g, s);
+        EXPECT_SYM_ARITH_TYPE(result); ray_graph_free(g);
+        /* the same lanes through min2, which still reads them */
+        g = ray_graph_new(tbl);
+        a = ray_scan(g, "i64u8w_l"); b = ray_scan(g, "i64u8w_r");
+        op = ray_min2(g, a, b); s = ray_sum(g, op);
+        result = ray_execute(g, s);
         TEST_ASSERT_FALSE(RAY_IS_ERR(result));
-        TEST_ASSERT_EQ_I(result->i64, 4);
+        TEST_ASSERT_EQ_I(result->i64, 9);
         ray_release(result); ray_graph_free(g);
 
         ray_release(tbl);
