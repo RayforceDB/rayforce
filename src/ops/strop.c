@@ -181,7 +181,7 @@ static bool str_atom_arg(ray_t* x, const char** out, size_t* out_len) {
     return str_atom_bytes(x, out, out_len, &is_sym);
 }
 
-static bool intish_atom_value(ray_t* x, int64_t* out) {
+static inline __attribute__((always_inline)) bool intish_atom_value(ray_t* x, int64_t* out) {
     switch (x->type) {
     case -RAY_I64: case -RAY_I32: case -RAY_I16: case -RAY_U8:
     case -RAY_BOOL:
@@ -301,7 +301,10 @@ ray_t* ray_trim_fn(ray_t* x) {
     return string_unary_fn(x, OP_TRIM, ray_trim_op);
 }
 
-static ray_t* substr_atom(ray_t* str, ray_t* start_obj, ray_t* len_obj) {
+static ray_t* substr_atom_vec(ray_t* str, ray_t* start_obj, ray_t* len_obj);
+
+/* Inlined into both callers: the builtin's path stays as it was */
+static inline __attribute__((always_inline)) ray_t* substr_atom(ray_t* str, ray_t* start_obj, ray_t* len_obj) {
     const char* sp = NULL;
     size_t sl = 0;
     bool is_sym = false;
@@ -324,10 +327,8 @@ static ray_t* substr_atom(ray_t* str, ray_t* start_obj, ray_t* len_obj) {
         return ray_str("", 0);
     }
 
-    if (!intish_atom_value(start_obj, &start))
-        return ray_error("type", "substr: start must be a number atom or an I64, I32 or F64 vector");
-    if (!intish_atom_value(len_obj, &amount))
-        return ray_error("type", "substr: length must be a number atom or an I64, I32 or F64 vector");
+    if (!intish_atom_value(start_obj, &start) || !intish_atom_value(len_obj, &amount))
+        return substr_atom_vec(str, start_obj, len_obj);
 
     int64_t st = start - 1;
     if (st < 0) st = 0;
@@ -345,6 +346,50 @@ static ray_t* substr_atom(ray_t* str, ray_t* start_obj, ray_t* len_obj) {
         return sid >= 0 ? ray_sym(sid) : ray_error("oom", NULL);
     }
     return ray_str(sp + st, (size_t)amount);
+}
+
+/* A start or length that is not a number atom.  An atom is the type error
+ * it was.  Beside an atom text, which is one row, an I64, I32 or F64 vector
+ * of one value is that value, as it is beside a vector text
+ * (exec_substr), a null in it giving the empty result (#2084).  Any other
+ * vector is the type error it was, unless the other argument is null, which
+ * gives the empty result as a null atom there does. */
+static __attribute__((noinline, cold)) ray_t* substr_atom_vec(ray_t* str, ray_t* start_obj, ray_t* len_obj) {
+    int64_t v0;
+    if (ray_is_atom(start_obj) && !intish_atom_value(start_obj, &v0))
+        return ray_error("type", "substr: start must be a number atom or an I64, I32 or F64 vector");
+    if (ray_is_atom(start_obj) && ray_is_atom(len_obj))
+        return ray_error("type", "substr: length must be a number atom or an I64, I32 or F64 vector");
+    ray_t* a[2] = { start_obj, len_obj };
+    ray_t* own[2] = { NULL, NULL };
+    int bad = -1;
+    for (int i = 0; i < 2; i++) {
+        ray_t* v = a[i];
+        if (ray_is_atom(v)) continue;
+        if (!ray_is_vec(v) || v->len != 1 ||
+            (v->type != RAY_I64 && v->type != RAY_I32 && v->type != RAY_F64)) {
+            if (bad < 0) bad = i;
+            continue;
+        }
+        const void* d = ray_data(v);
+        own[i] = v->type == RAY_I64 ? ray_i64(((const int64_t*)d)[0])
+               : v->type == RAY_I32 ? ray_i32(((const int32_t*)d)[0])
+               : ray_f64(((const double*)d)[0]);
+        if (!own[i] || RAY_IS_ERR(own[i])) {
+            ray_t* err = own[i] ? own[i] : ray_error("oom", NULL);
+            if (i == 1 && own[0]) ray_release(own[0]);
+            return err;
+        }
+        a[i] = own[i];
+    }
+    ray_t* out;
+    if (bad >= 0 && !RAY_ATOM_IS_NULL(a[1 - bad]))
+        out = ray_error("type", bad ? "substr: length must be a number atom or an I64, I32 or F64 vector"
+                                    : "substr: start must be a number atom or an I64, I32 or F64 vector");
+    else
+        out = substr_atom(str, a[0], a[1]);   /* a null returns before the other is read */
+    for (int i = 0; i < 2; i++) if (own[i]) ray_release(own[i]);
+    return out;
 }
 
 static ray_t* substr_impl(ray_t* str, ray_t* start, ray_t* len);

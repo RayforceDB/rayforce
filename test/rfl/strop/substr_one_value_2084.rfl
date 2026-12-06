@@ -1,0 +1,83 @@
+;; substr takes an I64, I32 or F64 vector start or length of one value or of
+;; one per row of its text, and every route answers as the direct call
+;; (#2084).  An atom text is one row: a vector of one value is that value,
+;; a null in it the empty result, as it is beside a vector text.
+(substr "abcdef" [2] 2) -- "bc"
+(substr 'abcdef [2] 2) -- 'bc
+(substr "abcdef" (as 'I32 [3]) [2.0]) -- "cd"
+(substr "abcdef" 2 [3]) -- "bcd"
+(substr "abc" [0Nl] 1) -- ""
+(substr 'abc 1 [0Nf]) -- '
+(substr "abcdef" [0Nl] (til 4)) -- (substr "abcdef" 0Nl (til 4))
+(substr 'abcdef [1 2] [0Nl]) -- (substr 'abcdef [1 2] 0Nl)
+(substr "abc" (at [0Nl 2] [0]) 1) -- (substr "abc" 0Nl 1)
+((fn [t] (substr t [3] 2)) 'abcdef) -- 'cd
+(map (fn [t] (substr t [3] 2)) (list "abcdef" "ghi")) -- (list "cd" "i")
+;; any other length beside an atom text is refused, as before
+(substr "abcdef" [1 2] 2) !- type
+(substr "abcdef" (as 'I64 []) 2) !- type
+
+(set T (table [y s n z] (list ['abc 'b 'xyz 'q] (list "abcdef" "ghijkl" "mnopqr" "stuvwx") [1 2 3 4] ['abcdef 'ghijkl 'mnopqr 'stuvwx])))
+;; a one-value vector computed per row is the direct call's
+(at (select {r: (substr y (at [0Nl 2] [0]) 1) from: T}) 'r) -- (substr (at T 'y) [0Nl] 1)
+(at (select {r: (substr y (at [3 2] [0]) 1) from: T}) 'r) -- (substr (at T 'y) [3] 1)
+(at (select {r: (substr "abcdef" [2] 1) from: T}) 'r) -- (list "b" "b" "b" "b")
+(at (update {r: (substr 'abcdef [2] 1) n: n from: T}) 'r) -- ['b 'b 'b 'b]
+
+;; a vector of one value per row that the planner has no node for, such as
+;; (til 4): the select hands substr the whole vector with the whole column,
+;; as the direct call and update do, not each row's text beside it
+(substr (at T 's) (til 4) 2) -- (list "ab" "gh" "no" "uv")
+(at (update {r: (substr s (til 4) 2) from: T}) 'r) -- (list "ab" "gh" "no" "uv")
+(at (select {r: (substr s (til 4) 2) from: T}) 'r) -- (list "ab" "gh" "no" "uv")
+(at (select {r: (substr s (til 4) 2) m: n from: T}) 'r) -- (list "ab" "gh" "no" "uv")
+(at (select {r: (substr s 2 (til 4)) from: T}) 'r) -- (substr (at T 's) 2 (til 4))
+(at (select {r: (substr z (til 4) 2) from: T}) 'r) -- ['ab 'gh 'no 'uv]
+(at (select {r: (upper (substr s (til 4) 2)) from: T}) 'r) -- (list "AB" "GH" "NO" "UV")
+(set ss substr)
+(at (select {r: (ss s (* 1 (til 4)) 2) from: T}) 'r) -- (list "ab" "gh" "no" "uv")
+(at (select {r: ((fn [t a] (substr t a 2)) s (til 4)) from: T}) 'r) -- (list "ab" "gh" "no" "uv")
+;; over the rows a where: keeps, and a vector of another length: the
+;; direct call's length error
+(at (select {r: (substr s (til 3) 2) from: T where: (> n 1)}) 'r) -- (list "gh" "mn" "tu")
+(select {r: (substr s (til 3) 2) from: T}) !- length
+
+;; beside an output read per row ((count (reverse n)) forces the per-row
+;; select): a vector start or length is the direct call's whether or not
+;; the planner has a node for it, an error included
+(at (select {r: (substr s [1 2 3 4] 2) q: (count (reverse n)) from: T}) 'r) -- (substr (at T 's) [1 2 3 4] 2)
+(at (select {r: (substr s (as 'I32 [1 2 3 4]) 2) q: (count (reverse n)) from: T}) 'r) -- (substr (at T 's) [1 2 3 4] 2)
+(at (select {r: (substr s [1.0 2.0 3.0 4.0] 2) q: (count (reverse n)) from: T}) 'r) -- (substr (at T 's) [1 2 3 4] 2)
+(at (select {r: (substr s [1 0Nl 3 4] 2) q: (count (reverse n)) from: T}) 'r) -- (substr (at T 's) [1 0Nl 3 4] 2)
+(at (select {r: (substr s (+ [1 2 3 4] 0) 2) q: (count (reverse n)) from: T}) 'r) -- (substr (at T 's) [1 2 3 4] 2)
+(at (select {r: (substr z 2 [1 2 3 4]) q: (count (reverse n)) from: T}) 'r) -- (substr (at T 'z) 2 [1 2 3 4])
+(substr "abcdef" 2 [1 2 3 4]) !- type
+(select {r: (substr "abcdef" 2 [1 2 3 4]) q: (count (reverse n)) from: T}) !- type
+(substr (at T 's) 2 [3 3]) !- length
+(select {r: (substr s 2 [3 3]) q: (count (reverse n)) from: T}) !- length
+(select {r: (substr s 0Nl [3 3]) q: (count (reverse n)) from: T}) !- length
+(select {r: (substr s [3 3] 2) from: T}) !- length
+
+;; an I32 or I16 atom start or length beside an atom text is that number,
+;; as in update and the direct call
+(at (select {r: (substr "abcdef" (as 'I32 2) 3) from: T}) 'r) -- (list "bcd" "bcd" "bcd" "bcd")
+(at (select {r: (substr "abcdef" (as 'I32 2) 3) q: (count (reverse n)) from: T}) 'r) -- (list "bcd" "bcd" "bcd" "bcd")
+(at (select {r: ((fn [t] (substr t (as 'I16 2) (as 'I32 3))) 'abcdef) from: T}) 'r) -- ['bcd 'bcd 'bcd 'bcd]
+(at (update {r: (substr "abcdef" (as 'I32 2) 3) from: T}) 'r) -- (list "bcd" "bcd" "bcd" "bcd")
+
+;; an atom text beside a start or length read per row is that text beside
+;; the whole column: a null other argument gives the direct call's empty
+;; text in every row, and anything else its type error
+(substr "abcdef" (at T 'n) 0Nl) -- ""
+(at (select {r: (substr "abcdef" (+ n 0) 0Nl) from: T}) 'r) -- (list "" "" "" "")
+(at (select {r: (substr "abcdef" (+ n 0) [0Nl]) from: T}) 'r) -- (list "" "" "" "")
+(at (select {r: (substr 'abcdef n [0Nl]) q: (count (reverse n)) from: T}) 'r) -- (at (update {r: (substr 'abcdef n [0Nl]) from: T}) 'r)
+(count (at (update {r: (substr 'abcdef n [0Nl]) from: T}) 'r)) -- 4
+(at (update {r: (substr "abcdef" (+ n 0) [0Nl]) from: T}) 'r) -- (list "" "" "" "")
+(substr "abcdef" 2 (at T 'n)) !- type
+(select {r: (substr "abcdef" 2 (+ n 0)) q: (count (reverse n)) from: T}) !- type
+(select {r: (substr "abcdef" [2] (+ n 0)) q: (count (reverse n)) from: T}) !- type
+(select {r: (substr 'abcdef n [3]) q: (count (reverse n)) from: T}) !- type
+;; a start that is one value of the rows ((sum n)) keeps the select's one
+;; row, a one-value vector length beside it as the number
+(at (select {r: (substr "abcdef" (sum n) [3]) from: T}) 'r) -- (at (select {r: (substr "abcdef" (sum n) 3) from: T}) 'r)

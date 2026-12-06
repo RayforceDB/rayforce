@@ -105,4 +105,4 @@
 (at (select {r: (substr s (count s) 1) from: Q by: g}) 'r) -- (list (list "a") (list "e"))
 
 ;; One text for a start or length of the wrong kind, with an atom text too.
-(try (substr "ab" [1] 1) (fn [e] (at e 'msg))) -- (try (substr "ab" "x" 1) (fn [e] (at e 'msg)))
+(try (substr "ab" [1 2] 1) (fn [e] (at e 'msg))) -- (try (substr "ab" "x" 1) (fn [e] (at e 'msg)))
