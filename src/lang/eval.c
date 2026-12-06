@@ -1570,6 +1570,12 @@ ray_t* ray_try_fn(ray_t* expr, ray_t* handler_expr) {
  * query's per-row pass evaluates `expr` its own way and finishes here, so
  * the two agree on what is caught and how (query.c rw_eval_try). */
 ray_t* ray_try_finish(ray_t* result, ray_t* handler_expr) {
+    /* A lazy value (lag, sums, mavg ...) checks its input when it runs:
+     * it runs here, so its error is this try's to catch (#2053). */
+    if (RAY_UNLIKELY(ray_is_lazy(result))) {
+        result = ray_lazy_materialize(result);   /* consumes the handle */
+        if (!result) result = ray_error("oom", NULL);
+    }
     if (!RAY_IS_ERR(result)) return result;
     if (is_return_marker(result)) return result;   /* a `return` is not an error */
 
@@ -7135,6 +7141,16 @@ op_trap: {
 }
 
 op_trap_end: {
+    /* The body's value runs under the trap when it is lazy, as
+     * ray_try_finish runs it (#2053). */
+    if (RAY_UNLIKELY((uintptr_t)PEEK() > 31 && PEEK()->type == RAY_LAZY)) {
+        ray_t* lazy = POP();
+        uint8_t lazy_rows = POPPED_ROWS();
+        ray_t* v = ray_lazy_materialize(lazy);   /* consumes the handle */
+        if (!v) v = ray_error("oom", NULL);
+        if (RAY_IS_ERR(v)) { vm_err_obj = v; goto vm_error; }
+        PUSHR(v, lazy_rows);
+    }
     if (vm.tp > 0) {
         vm.tp--;
         ray_release(vm.ts[vm.tp].fn);
