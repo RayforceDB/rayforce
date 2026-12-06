@@ -306,7 +306,19 @@ error; `((fn [x] 1 (at x 0)) v)` is `[1]`, as `(at v 0)`. A statement with
 an effect runs once for the query, as in a `do` written in the query: in a
 `select`, beside the rows, under `where:` and `by:`, and in an `update`. A
 global the value reads is read after the statements, as written in place
-([#2074](https://github.com/RayforceDB/rayforce/issues/2074)).
+([#2074](https://github.com/RayforceDB/rayforce/issues/2074)). A statement
+may be a `let` of a name to a pure expression that names no parameter: the
+`do` written in place binds it for the statements after it and the value,
+and for nothing else, so a parameter or `let` of the caller, or a global, of
+that name keeps its value. `(fn [x] (set n (+ n 1)) (let y 2) (+ x y))` is
+written as `(do (set n (+ n 1)) (let y 2) (+ v y))`. An argument
+`(prior f v)`, with `f` a pure builtin, is written in place as any pure
+argument is. A call in the `by:` key whose statements have an effect is
+written too, so the effect runs once, and in an `update` the key then groups
+as the `do` written in place does. Several calls are written when each one's
+statements with an effect only `set` a name bound to no function to a pure
+value: two calls of `(fn [x] (set n (+ n 1)) (+ x 1))` run the `set` once
+each ([#2092](https://github.com/RayforceDB/rayforce/issues/2092)).
 
 ```lisp
 (set t (table [v] (list [1 2 3])))
@@ -322,8 +334,14 @@ global the value reads is read after the statements, as written in place
 Only a helper bound to a global name is written so; one a parameter or a
 `let` holds is called as before. The call is left as written, and a
 `select` calls the helper once per row while an `update` calls it once,
-when a statement binds a name the value could read (a `let`, a lambda) or
-names a parameter (`(alter 'x set 0 7)`), when the value holds a lambda,
+when a statement binds a lambda or names a parameter (`(alter 'x set 0 7)`,
+`(let y x)`), when a `let` binds a parameter's name or a column's (written
+in place, an aggregate of the name would read the column,
+[#2108](https://github.com/RayforceDB/rayforce/issues/2108)), binds a name
+to an expression with an effect, a `let` or a lambda, or binds a name the
+call's arguments or a helper written inside the value also name, when an
+argument is a scan, a fold, a map or `prior` of a lambda, when the value
+holds a lambda,
 when a statement with an effect names a column of the table, when the body
 reads a column, or the value after such a statement a global, that an
 earlier output of the `select` names (written in place, the name would read
@@ -334,14 +352,45 @@ builtin the body calls, a column the body reads) is a parameter or a `let`
 of the calling function or `do` that the query can see, which written in
 place would read or set that local instead (a compiled function's query
 sees the locals its text names), when the expression has an effect outside the helper's statements,
-for a closure, in `where:` and in the `by:` key (where it runs once per
-row). Every call of a query is left as written when another clause or
-output has an effect, which could rebind the helper before the call runs
-(`(select {a: (set f g) r: (f v) from: t})` calls the new `f`), and when a
-call with an effect in its statements is not the only call written, as
-when its value calls another helper: `(fn [x] (set n (+ n 1)) (hb x))`
-gives a list in each row and runs the `set` once per row
-([#2092](https://github.com/RayforceDB/rayforce/issues/2092)).
+for a closure, and in `where:`. In the `by:` key a pure helper keeps its
+route, and so does a call in a `select`'s bare key whose written text would
+name the key otherwise: a computed key is named by the last bare name among
+its arguments, so `(h v)` is named `v` where the `do` would be `key`, and
+it runs once per row. Every call of a query is left as written when another
+clause or output has an effect, which could rebind the helper before the
+call runs (`(select {a: (set f g) r: (f v) from: t})` calls the new `f`),
+and when more than one call is written and one of them keeps a statement
+with an effect other than a `set` of data, or calls another helper in its
+value: `(fn [x] (set n (+ n 1)) (hb x))` gives a list in each row and runs
+the `set` once per row
+([#2092](https://github.com/RayforceDB/rayforce/issues/2092)). Several
+calls beside one that keeps an effect are left as written, too, when one of
+them reads a global, in its body or in a helper it calls, which written in
+place would be read when the query starts, before the `set` changed it. A
+call whose body calls a helper with an effect is left as written, alone or
+beside others: written inside, that helper would run once where the call
+runs it per row. Until the
+query answers their written forms right, these calls are left as written
+too, with the answer and count they had: a call with a `let` or a `prior`
+argument, a call in the `by:` key, and calls beside another that keeps an
+effect, whose written form holds a `reverse`, `asc` or `desc` of a value not
+known to be a vector (only a column, a vector literal, a `let` of one, a
+`prior` over one and an atomic builtin such as `+` over one are known; one
+value is an internal error or spread to every row,
+[#2117](https://github.com/RayforceDB/rayforce/issues/2117)) or a `prior`
+under `if`, `and`, `or` or another form that evaluates its operands as it
+goes, or, in an `update`, anywhere beside an `if`, which makes the `update`
+evaluate the whole value row by row (a `type` error in a `select`, `nyi` or
+`type` in an `update`,
+[#2118](https://github.com/RayforceDB/rayforce/issues/2118)), and a call
+handed a `prior` whose body reads a global's value, which written as that
+value spreads it to every row
+([#2119](https://github.com/RayforceDB/rayforce/issues/2119)). When a call
+with a `let` or a `prior` argument, a call in the `by:` key, or several
+calls one of which keeps an effect, are left as written, the query's other
+calls are written only as they were before
+[#2092](https://github.com/RayforceDB/rayforce/issues/2092), so every call
+keeps the answer and count it had.
 
 A call whose head is computed rather than written as a name, such as a
 dictionary lookup `((at D 'f) i c)`, a helper's result `((rf) i)` or `first`
@@ -1025,11 +1074,12 @@ A computed argument that reads no column — `(til 5)`, `(at [1 2 3] 0)`, an
 expression of constants, a call of a single-expression helper included — is
 evaluated once for the whole query, not once per row or per group, so a side
 effect in it runs once. A helper with several statements is not inlined;
-one whose statements before its value bind nothing it reads and name no
-parameter is written in place as a `do` of its statements and answers as
-its body written in place, so under `by:` `((fn [x] 1 (count x)) [1 2
-3])` raises `length` as `(count [1 2 3])` does
-([#2074](https://github.com/RayforceDB/rayforce/issues/2074)). Any other,
+one whose statements before its value bind nothing but a `let` of a pure
+expression and name no parameter is written in place as a `do` of its
+statements and answers as its body written in place, so under `by:`
+`((fn [x] 1 (count x)) [1 2 3])` raises `length` as `(count [1 2 3])` does
+([#2074](https://github.com/RayforceDB/rayforce/issues/2074),
+[#2092](https://github.com/RayforceDB/rayforce/issues/2092)). Any other,
 given no argument that reads the rows, runs once per group; given one, it
 is called once over the whole table unless one of the exceptions in
 [Running functions under `where:`](#running-functions-under-where) sends it

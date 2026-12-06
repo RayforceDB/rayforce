@@ -114,9 +114,15 @@ k -- 20
 (at (select {r: (f v) from: t where: (do (set f (fn [x] 1 (+ x 100))) (> v 0))}) 'r) -- [101 102 103]
 (set f (fn [x] 1 (concat x 9)))
 (at (select {r: (f v) from: t by: (do (set f (fn [x] 1 (+ x 100))) g)}) 'r) -- (list [101 103] [102])
-;; two calls with an effect: as written
+;; two calls with an effect: each statement sets data, so both are written
+;; and each runs once (#2092); one whose statement names its parameter is
+;; left as written, and so is every other call then
 (set cnt 0)
 (at (select {r: (hp v) s: (hp v) from: t}) 's) -- [2 3 4]
+cnt -- 2
+(set hpx (fn [x] (set cnt (+ cnt (count (enlist x)))) (+ x 1)))
+(set cnt 0)
+(at (select {r: (hpx v) s: (hp v) from: t}) 's) -- [2 3 4]
 cnt -- 6
 ;; a helper calling one that is rebound after a query: read as bound now
 (set hb (fn [x] (concat x 9)))
@@ -125,6 +131,8 @@ cnt -- 6
 (set hb (fn [x] 1 (concat x 9)))
 (at (select {r: (w3 v) from: t}) 'r) -- [1 2 3 9]
 (set hb (fn [x] (let y 9) (concat x y)))
+(at (select {r: (w3 v) from: t}) 'r) -- [1 2 3 9]
+(set hb (fn [x] x (let y 9) (concat x y)))
 (at (select {r: (w3 v) from: t}) 'r) -- (list [1 9] [2 9] [3 9])
 
 ;; beside an earlier output, whatever its name: the call is written; a body
@@ -153,10 +161,10 @@ cnt -- 3
 (wp (fn [x] 1 (concat x 9))) -- (list [1 9] [2 9] [3 9])
 (set kk (fn [x] 5 (+ x 1)))
 ((fn [] (let kk (fn [x] 1 (concat x 9))) (at (select {r: (kk v) from: t}) 'r))) -- (list [1 9] [2 9] [3 9])
-;; a by: key is not written in place: its helper runs once per row
+;; a by: key is written in place too (#2092): its helper runs once
 (set cnt 0)
 (count (select {n: (count v) from: t by: {k: (hp v)}})) -- 3
-cnt -- 3
+cnt -- 1
 ;; under by: and in update, as the body written in place
 (at (select {r: (h v) from: t by: g}) 'r) -- (list [1 3 9] [2 9])
 (update {r: (h v) from: t}) !- length

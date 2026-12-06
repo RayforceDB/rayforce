@@ -11,8 +11,10 @@
 (set T (table [v w k] (list [0 1 2 3 4] [1 1 1 1 1] [1 1 2 2 2])))
 (set T0 (take T 0))
 (set V2 [1 2])
-;; a helper the planner does not inline (two statements): the per-row route
-(set gt2 (fn [x] (let y 1) (> x y)))
+;; a helper the planner does not inline (statements before its value), whose
+;; first statement names its parameter so that it is not written in place as
+;; a do either (#2092): the per-row route
+(set gt2 (fn [x] x (let y 1) (> x y)))
 
 ;; ── an arm a row takes, of another length: length on every route ──
 (select {n: (if (> v 1) [1 2] 0) from: T}) !- length
