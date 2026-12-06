@@ -35,7 +35,9 @@
  * Pool base is derived in O(1): ptr & ~(pool_size - 1).
  *
  * Free-list prev/next overlay aux bytes 0-15 of ray_t (unused when free).
- * rc == 0 indicates a free block (replaces the old ray_blk_t.used flag).
+ * A free block has rc == 0 and the free type RAY_FREE_TYPE beside its
+ * order; rc == 0 alone is also a block another thread is releasing
+ * (heap_block_free in heap.c, #2133).
  *
  * Cross-thread free uses a foreign_blocks list (checked via pool heap_id).
  */
