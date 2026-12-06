@@ -1,0 +1,57 @@
+;; The planner judges a builtin it lowers row by row by the function a name
+;; holds (its RAY_FNQ_ROWWISE flag, set where the builtin is registered),
+;; not by the name (#2115).  An alias answers as the builtin it holds; a
+;; user function or a column of the builtin's name is what it is.
+(set T (table [x k] (list [1 2 3 4] [1 1 2 2])))
+;; an alias of a whole-column verb over the groups' aggregates: the spelled
+;; call's answer, where it raised type
+(at (select {r: (deltas (max x)) from: T by: k}) 'r) -- [0Nl 2]
+(set dl deltas)
+(at (select {r: (dl (max x)) from: T by: k}) 'r) -- [0Nl 2]
+(set sm sums)
+(at (select {r: (sm (max x)) from: T by: k}) 'r) -- [2 6]
+(at (select {r: (sums (max x)) from: T by: k}) 'r) -- [2 6]
+(set rv reverse)
+(at (select {r: (rv (max x)) from: T by: k}) 'r) -- [4 2]
+(set ac asc)
+(at (select {r: (ac (max x)) from: T by: k}) 'r) -- [2 4]
+(set lg lag)
+(at (select {r: (lg (max x)) from: T by: k}) 'r) -- [0Nl 2]
+(set fl fills)
+(at (select {r: (fl (max x)) from: T by: k}) 'r) -- [2 4]
+;; over the rows the alias already answered as the spelled call
+(at (select {r: (dl x) from: T by: k}) 'r) -- (list [0Nl 1] [1 1])
+(at (select {r: (deltas x) from: T by: k}) 'r) -- (list [0Nl 1] [1 1])
+(at (select {r: (rv x) n: (sum x) from: T by: k}) 'r) -- (list [2 1] [4 3])
+;; a lambda in place and each group's direct call still raise: a whole-column
+;; verb over a group's one value
+(select {r: ((fn [a] (deltas a)) (max x)) from: T by: k}) !- type
+(deltas 2) !- type
+;; a user function of a builtin's name is the user's function, as under
+;; another name
+(set dz (fn [a] (type a)))
+(at (select {r: (dz x) from: T by: k}) 'r) -- ['I64 'I64]
+(set lead (fn [a] (type a)))
+(at (select {r: (lead x) from: T by: k}) 'r) -- ['I64 'I64]
+(at (select {r: (lead x) from: T}) 'r) -- ['i64 'i64 'i64 'i64]
+(at (select {r: (dz x) from: T}) 'r) -- ['i64 'i64 'i64 'i64]
+;; a column of a builtin's name: the builtin is the call's head (#2087)
+(set C (table [x k deltas] (list [1 2 3 4] [1 1 2 2] [10 20 30 40])))
+(at (select {r: (deltas (max x)) from: C by: k}) 'r) -- [0Nl 2]
+(at (select {r: (sum deltas) from: C by: k}) 'r) -- [30 70]
+;; an alias of reverse, at or as in query text keeps the rows' provenance,
+;; as the builtin does
+(set S (table [s i k] (list ["ab" "cd" "ef"] [0 1 2] [1 1 2])))
+(set at2 at)
+(at (select {r: (concat (rv s) "x") from: S by: k}) 'r) -- (at (select {r: (concat (reverse s) "x") from: S by: k}) 'r)
+(at (select {r: (concat (at2 s i) "x") from: S}) 'r) -- (at (select {r: (concat (at s i) "x") from: S}) 'r)
+;; the flag shares a byte with the end of a 13-byte inline name: a flagged
+;; builtin of 12 bytes and unflagged ones of 13 resolve and print as before
+(format "%s" pearson_corr) -- "<pearson_corr>s"
+(set pc pearson_corr)
+(pc [1.0 2.0 3.0] [2.0 4.0 6.0]) -- 1.0
+(at (select {r: (pearson_corr x x) from: T by: k}) 'r) -- [1.0 1.0]
+(at (select {r: (pc x x) from: T by: k}) 'r) -- [1.0 1.0]
+(format "%s" dl-provenance) -- "<dl-provenance>s"
+(format "%s" .log.snapshot) -- "<.log.snapshot>s"
+(de (ser .log.snapshot)) -- .log.snapshot

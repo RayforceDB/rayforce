@@ -104,6 +104,15 @@ helper, or an operand it reaches that reads every group's value at once, as
 `(and true (g (max n)))` does with `g` bound to `(fn [v] (in 4 v))`
 ([#2106](https://github.com/RayforceDB/rayforce/issues/2106)).
 
+A builtin read row by row over the column, such as `deltas`, `sums`,
+`fills`, `lag`, `reverse` or `asc`, given a group's value, reads the column
+of every group's value: `r: (deltas (max n))` by `k` is the `deltas` of the
+groups' maxima. The planner knows such a builtin by the function a name
+holds, not by the name, so an alias of it, `(set dl deltas)` then
+`r: (dl (max n))`, answers the same where it raised `type`, and a user
+function bound to one of these names is that function, as under any other
+name ([#2115](https://github.com/RayforceDB/rayforce/issues/2115)).
+
 Three rules follow from an alias being one value per group. Inside an
 aggregate's argument a name that is a source column is always the source
 column, so `s: (sum s) mx: (max s)` takes the maximum of the rows, not of a

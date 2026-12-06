@@ -781,6 +781,14 @@ void ray_env_bind_query_only(int64_t sym_id, ray_t* fn) {
     g_query_only_n++;
 }
 
+/* Is `sym_id` a query-only builtin the planner lowers row by row (its
+ * RAY_FNQ_ROWWISE flag)?  For a head nothing binds. */
+bool ray_env_query_only_rowwise(int64_t sym_id) {
+    for (int32_t i = 0; i < g_query_only_n; i++)
+        if (g_query_only[i].sym == sym_id) return ray_fn_query_rowwise(g_query_only[i].fn);
+    return false;
+}
+
 /* Query text is being evaluated: a query's frame is met before any call
  * frame, or the call frame met first is a helper's a query called (its
  * source columns visible through its table, ray_env_in_query_helper).  A

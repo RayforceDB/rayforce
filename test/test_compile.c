@@ -1523,6 +1523,41 @@ static test_result_t test_compile_let_shadow_parallel_pmap(void) {
 }
 
 /* ════════════════════════════════════════════════════════════════════
+ * 33b. pmap judges a builtin by its own object, not by what its name is
+ *      bound to now (#2115)
+ *     rand reached through another name, with its own name rebound to +,
+ *     is still rand: impure, so every element runs on this thread.  neg
+ *     reached through another name, with its own name rebound to a lambda,
+ *     is still neg: pure, so the workers make most of the elements.  The
+ *     same clock as test 33 makes every call look heavy.
+ * ════════════════════════════════════════════════════════════════════ */
+static test_result_t test_compile_rebound_builtin_parallel_pmap(void) {
+    ray_pool_destroy();
+    TEST_ASSERT_EQ_I(ray_pool_init(3), RAY_OK);   /* 4 with the caller */
+    ray_pmap_test_clock(sp_clock);
+    ray_pmap_test_task_clock(sp_clock);
+    EVAL_OK("(set rbL (til 1024))");
+    EVAL_OK("(set rbr rand)");
+    EVAL_OK("(set rand +)");
+    EVAL_OK("(set rbf (fn [x] (+ x (count (rbr 3 10)))))");
+    int64_t c0 = ray_pmap_test_parallel_elems();
+    EVAL_I64("(sum (pmap rbf rbL))", 526848);
+    TEST_ASSERT_EQ_I(ray_pmap_test_parallel_elems(), c0);   /* all on this thread */
+    EVAL_OK("(set rand rbr)");
+    EVAL_OK("(set rbn neg)");
+    EVAL_OK("(set neg (fn [x] x))");
+    EVAL_OK("(set rbg (fn [x] (rbn x)))");
+    EVAL_I64("(sum (pmap rbg rbL))", -523776);
+    TEST_ASSERT_TRUE(ray_pmap_test_parallel_elems() > c0);
+    EVAL_OK("(set neg rbn)");
+    ray_pmap_test_clock(NULL);
+    ray_pmap_test_task_clock(NULL);
+    ray_pool_destroy();
+    TEST_ASSERT_EQ_I(ray_pool_init(0), RAY_OK);
+    PASS();
+}
+
+/* ════════════════════════════════════════════════════════════════════
  * 34. A head that gives a symbol under -U (#2026)
  *     The symbol names a function, which takes the restriction as the same
  *     call at the top level does: a restricted builtin, unary or variadic,
@@ -1788,6 +1823,7 @@ const test_entry_t compile_entries[] = {
     { "compile/let_shadow_other_thread", test_compile_let_shadow_other_thread, compile_setup, compile_teardown },
     { "compile/let_shadow_restricted",   test_compile_let_shadow_restricted,   compile_setup, compile_teardown },
     { "compile/let_shadow_parallel_pmap", test_compile_let_shadow_parallel_pmap, compile_setup, compile_teardown },
+    { "compile/rebound_builtin_parallel_pmap", test_compile_rebound_builtin_parallel_pmap, compile_setup, compile_teardown },
     { "compile/symbol_head_restricted", test_compile_symbol_head_restricted, compile_setup, compile_teardown },
     { "compile/default_switch_case", test_compile_default_switch_case, compile_setup, compile_teardown },
     { "compile/depth_guard_small_stack", test_compile_depth_guard_small_stack, compile_setup, compile_teardown },

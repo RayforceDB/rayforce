@@ -39,12 +39,23 @@ static inline const char* ray_fn_name(const ray_t* fn) {
     return (const char*)fn->aux + 2;
 }
 
+/* aux[15] of a builtin: its query flags, set where the builtins are
+ * registered.  The byte also ends a name of RAY_FN_NAME_INLINE bytes, so
+ * only a builtin whose name is shorter carries one (registration checks).
+ * RAY_FNQ_ROWWISE: the planner lowers the builtin row by row, so its
+ * result over a column's rows is the rows' (ray_query_rowwise_builtin). */
+#define RAY_FNQ_ROWWISE 0x01
+static inline bool ray_fn_query_rowwise(const ray_t* fn) {
+    return fn && fn->type >= RAY_UNARY && fn->type <= RAY_VARY && (fn->aux[15] & RAY_FNQ_ROWWISE);
+}
+
 /* Global environment: symbol -> function object dict */
 ray_err_t ray_env_init(void);
 void     ray_env_destroy(void);
 ray_t*    ray_env_get(int64_t sym_id);
 /* Borrowed flat global binding, ignoring local/query frames. */
 ray_t*    ray_env_get_global(int64_t sym_id);
+bool      ray_env_query_only_rowwise(int64_t sym_id);
 ray_t*    ray_env_path_get(ray_t* head, int64_t sym_id);
 ray_t*    ray_env_get_local(int64_t sym_id);
 /* A dotted name's leaf sits under a global chain of dicts held only once. */

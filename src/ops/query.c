@@ -2505,7 +2505,20 @@ static int temporal_extract_builtin_field(int64_t id) {
     return -1;
 }
 
+/* The builtins head_reads_of_fn lists are among these: a builtin flagged
+ * here that reads one argument whole beside a group's value belongs on
+ * that list too (#2106). */
 bool ray_query_rowwise_builtin(int64_t id) {
+    ray_t* fn = ray_env_get_head(id);   /* the function a call of the name calls */
+    return fn ? ray_fn_query_rowwise(fn) : ray_env_query_only_rowwise(id);
+}
+
+/* The builtins the planner lowers row by row, by the names they are
+ * registered under: the tables compile_expr_dag lowers through, the
+ * aggregates and temporal extracts the name now holds, and the forms it
+ * lowers by name.  Asked once per builtin as it is registered, while the
+ * name holds it, to set its flag; a query asks the flag. */
+bool ray_query_rowwise_at_registration(int64_t id) {
     if (resolve_unary_dag(id) || resolve_binary_dag(id, NULL) || resolve_agg_opcode(id)) return true;
     if (temporal_extract_builtin_field(id) >= 0) return true;
     /* Forms compile_expr_dag lowers by name rather than through a table. */
@@ -4202,7 +4215,7 @@ static bool pmap_is_builtin(const ray_t* fn) {
     return fn && (fn->type == RAY_UNARY || fn->type == RAY_BINARY || fn->type == RAY_VARY);
 }
 
-/* A builtin object pmap may call on a worker: pure by its own name. */
+/* A builtin object pmap may call on a worker: pure by its own object. */
 static bool pmap_fnobj_ok(const ray_t* fn) {
     if (!pmap_is_builtin(fn) || (fn->attrs & (RAY_FN_RESTRICTED | RAY_FN_SPECIAL_FORM))) return false;
     static const char* const extra[] = {
@@ -4216,7 +4229,8 @@ static bool pmap_fnobj_ok(const ray_t* fn) {
     if (!own[0] || own[0] == '.') return false;   /* dotted builtins: system, I/O */
     for (size_t i = 0; i < sizeof extra / sizeof *extra; i++)
         if (strcmp(own, extra[i]) == 0) return true;
-    return ray_query_rowwise_builtin(ray_sym_intern(own, strlen(own)));
+    /* the object's own flag: its name may be bound to another function now */
+    return ray_fn_query_rowwise(fn);
 }
 
 static bool pmap_local(const pmap_scope_t* sc, int64_t id) {
@@ -16818,17 +16832,19 @@ static bool query_expr_reads_rows_on(ray_t* expr, ray_t* tbl) {
         if (ray_table_has_col(tbl, expr->i64)) return true;
         if (!ray_sym_is_dotted(expr->i64)) return false;
     } else if (expr->type != RAY_LIST) return false;
-    if (expr->type == RAY_LIST && expr->len == 3) {
-        ray_t** es = ray_data(expr);
-        if (es[0]->type == -RAY_SYM && es[0]->i64 == ray_sym_intern("as", 2))
-            return query_expr_reads_rows_on(es[2], tbl);
-    }
+    /* as reads its value's rows, and reverse, asc, desc and at their
+     * source's: judged by the function the head calls, so an alias of one
+     * is one and a lambda of its name is a lambda (#2115) */
     if (expr->type == RAY_LIST && expr->len >= 2) {
         ray_t** es = ray_data(expr);
-        if (es[0]->type == -RAY_SYM) {
-            int64_t id = es[0]->i64;
-            if (id == ray_sym_intern("reverse", 7) || id == ray_sym_intern("asc", 3) ||
-                id == ray_sym_intern("desc", 4) || id == ray_sym_intern("at", 2))
+        ray_t* h = es[0]->type == -RAY_SYM && !(es[0]->attrs & ATTR_QUOTED)
+                 ? ray_env_get_head(es[0]->i64) : NULL;
+        if (h && (h->type == RAY_UNARY || h->type == RAY_BINARY)) {
+            const void* f = (const void*)(uintptr_t)h->i64;
+            if (expr->len == 3 && f == (const void*)ray_cast_fn)
+                return query_expr_reads_rows_on(es[2], tbl);
+            if (f == (const void*)ray_reverse_fn || f == (const void*)ray_asc_fn ||
+                f == (const void*)ray_desc_fn || f == (const void*)ray_at_fn)
                 return query_expr_reads_rows_on(es[1], tbl);
         }
     }
