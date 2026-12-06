@@ -437,6 +437,16 @@ function binds, an argument that may raise and that the body does not read
 on every path first (or two such), a lambda inside a `where:`, and any call
 under `by:`.
 
+A call of a lambda written in place inside the atom of `in` or `not-in`,
+its first argument, is taken in the same class and written as its twin
+([#2063](https://github.com/RayforceDB/rayforce/issues/2063)):
+`(in ((fn [z] z) 1) n)` answers as `(in 1 n)`, `[true true true]`, and
+`(in ((fn [] 1)) n)` too, as a named helper's call `(in (id 1) n)` already
+did. A call whose body or argument has an effect, an argument that may
+raise and is not read first on every path, a body with a `let`, a lambda
+reached through a computed head, `((first (list (fn [z] z))) 1)`,
+and a lambda in the column's place keep their answers.
+
 ### Filtering with `where:`
 
 The `where:` clause accepts any predicate expression. Predicates are pushed down through the DAG for early elimination of rows:
