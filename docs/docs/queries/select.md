@@ -316,6 +316,16 @@ rows too. Inside an aggregate's arguments the head is left as written: the
 aggregate already reads each group's rows of its operand
 ([#1772](https://github.com/RayforceDB/rayforce/issues/1772)).
 
+A lambda written in place that reads a column under `by:`, through an
+argument or its body, reads each group's rows, as the same lambda bound
+to a name does: over `g` of `['a 'b 'a]` and `v` of `[1 2 3]`,
+`((fn [x] (concat x 9)) v)` and `((fn [] (concat v 9)))` are
+`[[1 3 9] [2 9]]`, as `(concat v 9)` is, not the whole column in every
+group. An effect in its body runs as often as the named lambda's, once
+over the table and once per group. A call whose argument has an effect
+is left as it was, and runs its effects once
+([#2078](https://github.com/RayforceDB/rayforce/issues/2078)).
+
 ```lisp
 (set T (table [i c] (list [10 20 30] [true false true])))
 (set D (dict ['f 'r] (list filter reverse)))
