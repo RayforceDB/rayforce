@@ -1,0 +1,62 @@
+;; #2103: map or pmap of one collection over a column, in a select, calls
+;; its function on each value of the column, as outside a query and as
+;; update does: the column read whole, or the rows a where: keeps.  A row's
+;; cell of a column of numbers, symbols, times or strings is an atom, which
+;; map refuses, so the select raised type before.
+(set t (table [v w s d l g] (list [1 2 3 4] [5 6 7 8] ['a 'b 'c 'd] [2024.01.01 2024.01.02 2024.01.03 2024.01.04] (list [1 2] [3] [4 5 6] []) [1 1 2 2])))
+(set E (select {from: t where: (> v 99)}))
+(set inc1 (fn [y] (+ y 1)))
+
+;; the issue's forms
+(at (select {r: (map (fn [y] (+ y 1)) v) from: t}) 'r) -- [2 3 4 5]
+(at (update {r: (map (fn [y] (+ y 1)) v) from: t}) 'r) -- [2 3 4 5]
+(map (fn [y] (+ y 1)) [1 2 3 4]) -- [2 3 4 5]
+
+;; a named function, a builtin, pmap, and a computed column
+(at (select {r: (map inc1 v) from: t}) 'r) -- [2 3 4 5]
+(at (select {r: (map neg v) from: t}) 'r) -- [-1 -2 -3 -4]
+(at (select {r: (map count s) from: t}) 'r) -- [1 1 1 1]
+(at (select {r: (pmap (fn [y] (+ y 1)) v) from: t}) 'r) -- [2 3 4 5]
+(at (select {r: (map inc1 (+ v 0)) from: t}) 'r) -- [2 3 4 5]
+(at (select {r: (map inc1 d) from: t}) 'r) -- [2024.01.02 2024.01.03 2024.01.04 2024.01.05]
+;; a value per element of another shape: one cell a row
+(at (select {r: (map (fn [y] (list y y)) v) from: t}) 'r) -- (map (fn [y] (list y y)) [1 2 3 4])
+;; the function reads another column whole, as outside a query
+(at (select {r: (map (fn [y] (* y w)) v) from: t}) 'r) -- (map (fn [y] (* y [5 6 7 8])) [1 2 3 4])
+
+;; beside another output, under a where:, nested, and over no rows
+(at (select {r: (map inc1 v) x: w from: t}) 'r) -- [2 3 4 5]
+(at (select {r: (map inc1 v) x: (sum w) from: t}) 'r) -- [2 3 4 5]
+(at (select {r: (map inc1 v) from: t where: (> v 2)}) 'r) -- [4 5]
+(at (select {r: (map (fn [y] (* y w)) v) from: t where: (> v 2)}) 'r) -- (map (fn [y] (* y [7 8])) [3 4])
+(at (update {r: (map inc1 v) from: t where: (> v 2)}) 'r) -- [0Nl 0Nl 4 5]
+(at (select {r: (+ 1 (map inc1 v)) from: t}) 'r) -- [3 4 5 6]
+(at (select {r: (sum (map inc1 v)) from: t}) 'r) -- [14]
+(at (select {r: (map inc1 v) from: t asc: w}) 'r) -- [2 3 4 5]
+(at (select {r: (map inc1 v) from: E}) 'r) -- (map inc1 (take [1] 0))
+(at (select {r: (map inc1 v) from: t where: (> v 9)}) 'r) -- (map inc1 (take [1] 0))
+;; the function's own error, as outside a query, over rows and none (#2094)
+(at (select {r: (map inc1 s) from: t}) 'r) !- type
+(map inc1 ['a 'b]) !- type
+(at (select {r: (map inc1 s) from: E}) 'r) !- type
+
+;; as before: each group's rows under by:, a LIST column's cell per row,
+;; and map of a value with a column
+(at (select {r: (map inc1 v) from: t by: g}) 'r) -- (list [2 3] [4 5])
+(at (select {r: (map inc1 l) from: t}) 'r) -- (list [2 3] [4] [5 6 7] (list))
+(at (select {r: (map + v w) from: t}) 'r) -- [6 8 10 12]
+;; a parameter or let named like the column is the value it holds, as
+;; outside a query: each row maps all of it
+((fn [v] (at (select {r: (map inc1 v) from: t}) 'r)) [7 8 9 10]) -- (list [8 9 10 11] [8 9 10 11] [8 9 10 11] [8 9 10 11])
+((fn [] (let v [7 8 9 10]) (at (select {r: (map inc1 v) from: t}) 'r))) -- (list [8 9 10 11] [8 9 10 11] [8 9 10 11] [8 9 10 11])
+;; builtin calls over a LIST column: a row's cell, as the column alone
+(at (select {r: (map count (+ l 1)) from: t}) 'r) -- (list [1 1] [1] [1 1 1] (list))
+
+;; a string column: each string a value; under a where:, and pmap
+(set u (table [s k] (list ["ab" "c" "def" ""] [1 2 1 2])))
+(type (at u 's)) -- 'STR
+(at (select {r: (map count s) from: u}) 'r) -- [2 1 3 0]
+(at (select {r: (map count s) from: u where: (== k 1)}) 'r) -- [2 3]
+(at (select {r: (pmap inc1 v) from: t where: (> v 2)}) 'r) -- [4 5]
+;; by: with a where: maps each group's kept rows
+(at (select {r: (map inc1 v) from: t where: (> v 1) by: g}) 'r) -- (list [3] [4 5])

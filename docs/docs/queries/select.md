@@ -215,6 +215,25 @@ for one inside an aggregate's argument (`(sum (rank v))`, `(sum (asc v))`):
 (at (select {r: (sum (rank v)) from: g by: k}) 'r)  ; [1 3]
 ```
 
+`map` or `pmap` of one collection that is a column, or element-wise calls
+over columns (`(map f price)`, `(map f (+ price 1))`), reads the column
+whole too. The function is called on each value, as outside a query and as
+`update` gives it, and the call gives one value per row: the rows `where:`
+keeps under a `where:`, and the table's rows beside another output, under a
+call or inside an aggregate. A row of a column of numbers, symbols, times
+or strings holds an atom, which `map` refuses, so before
+[#2103](https://github.com/RayforceDB/rayforce/issues/2103) the select
+raised `type`. Under `by:` each group's rows are mapped, as before. A LIST
+column, whose row holds a collection, `map` of a value with a column
+(`(map + v w)`), and a source that is no element-wise call, such as a cast
+(`(map f (as 'F64 v))`), are still read row by row:
+
+```lisp
+(set m (table [k v] (list [1 1 2] [10 20 30])))
+(at (select {r: (map (fn [y] (+ y 1)) v) from: m}) 'r)              ; [11 21 31]
+(at (select {r: (map (fn [y] (+ y 1)) v) from: m where: (> k 1)}) 'r)  ; [31]
+```
+
 A verb inside a running function's argument runs with that function, over
 the whole table (see [running functions](#running-functions-under-where)):
 `(sums (rank v))` by `k` takes each group's rows of the running sum of the
