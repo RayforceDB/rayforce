@@ -1435,6 +1435,8 @@ before.
 (update {r: (+ s 1) from: z by: g})        ; type: cannot add str and i64
 (delete {from: z where: (== (+ n "a") 1)}) ; type, as over t
 (count (select {from: z where: (== (upper n) 'a)}))   ; type, as over t
+(update {r: (if (> (+ s 1) 0) 1 0) from: z})   ; type, the if's condition
+(update {r: (if (> n 0) (+ s 1) 0) from: z})   ; no rows: no arm is run
 ```
 
 The select is run once more, as it is, over a table of one row: each
@@ -1447,8 +1449,23 @@ run over two such rows as well, and an error the two rows do not give is not
 raised (`(take i i)` under `by:` raises over a group of one row only). The
 run adds no symbol: one that would fails it, and the select answers as
 before. Under a `where:` that kept none the run leaves the `where:` out, as
-it ran over the rows. Nothing is run when every clause is a name or a
-constant.
+it ran over the rows. Nothing is run when every clause is a name, a
+constant or a value known to raise nothing over rows. The planner knows
+such a value by the builtin each head calls and the kinds of its operands
+(numbers, symbols, or dates or times of one type, from columns, literals
+and globals): a comparison of two values of one kind, `in` and `not-in` of
+a value and a vector of its kind, `not` of a number or a boolean, `+`, `-`,
+`*`, `/`, `%`, `div`, `neg` and `abs` of numbers, `count` of a column and
+`sum`, `avg`, `min`, `max`, `first`, `last`, `med`, `dev` and `var` of a
+numeric column, and an `if` whose first condition is such a boolean and
+whose arms and later conditions are each a name, a constant or such a
+value. A `where:` is known only when it is such a boolean. A name that an
+earlier output or a `by:` key of the query binds is that value, not the
+source column, so a value that reads it is run:
+`(select {n: (as 'STR n) r: (if (> n 1) 1 0) from: E})` raises `type`, as
+over rows. Such a value is left out of the run when other clauses are run;
+an `update` writing it into an existing column runs it, as its type may not
+fit the column.
 
 An error that needs the rows' values is not raised over no rows, and these
 selects are not run again, so they answer as before:
@@ -1456,7 +1473,18 @@ selects are not run again, so they answer as before:
 - over a `LIST` column, whose empty column says nothing of its cells'
   types, any error but `name` and `arity`;
 - a clause with a branch a value chooses (`if`, `and`, `or`, `try`, in the
-  clause or in a lambda it calls), or a call of a column's cell;
+  clause or in a lambda it calls), or a call of a column's cell; but an
+  output that is a call of `if` is run with its first condition, which
+  every row runs, and its arms left out, so an error of that condition is
+  the query's, as over rows
+  ([#2105](https://github.com/RayforceDB/rayforce/issues/2105)), when
+  its arms and later conditions, each run alone over the row, raise
+  nothing (one that raises sends the rows row by row, and the query
+  answers as before) and it is no `update` whose `if` aggregates a column
+  and reads one row by row where its first condition alone does not do
+  both (its rows may raise `nyi`); the arm a
+  condition of one value takes is the query's as
+  [control flow](../language/control-flow.md) describes;
 - a clause that reads a value as a key, a name, a type or a pattern: `at`,
   `get`, `value`, `eval`, `resolve`, `parse`, `load`, a dict or list
   applied, a call of a local's value, and `as` or `format` whose type or
@@ -1478,8 +1506,11 @@ are run once more the same way, over a table of their own: the run writes
 no named table, and when it raises, the query raises before it writes. The
 rules above hold for each: a query whose clauses are all names or
 constants is not run again, and one with an effect, a branch a value
-chooses, a value read as a key, a name, a type or a pattern, or a `LIST`
-column (but `name` and `arity`) answers as before. Under a `where:` that
+chooses (but the first condition of an output's `if`), a value read as a
+key, a name, a type or a pattern, or a `LIST` column (but `name` and
+`arity`) answers as before. An `update` evaluates an `if` whose condition
+reads the rows row by row, so over no rows it ran nothing: `(update {r: (if
+(in (+ 'a 1) s) 1 0) from: z})` now raises the `type` error its rows raise. Under a `where:` that
 keeps none of a table's rows, an `update`, a `delete` and the `count` of a
 select evaluate their clauses over the rows already, and raise as they do.
 
