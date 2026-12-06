@@ -1,0 +1,32 @@
+;; @requires: posix
+;; A parted table over no rows gives the error the same query gives over
+;; rows (#2052): its partition-key column, which the select reads row by
+;; row, and a by: with no groups, over parts with no rows or under a where:
+;; that keeps none.
+
+(.sys.exec "rm -rf rf_test_eq2052 rf_test_eq2052e")
+(set T (table [n s k] (list [1 2] ["a" "b"] [1 2])))
+(.db.splayed.set "rf_test_eq2052/2024.01.01/t/" T)
+(.db.splayed.set "rf_test_eq2052/2024.01.02/t/" T)
+(.db.splayed.set "rf_test_eq2052e/2024.01.01/t/" (take T 0))
+(.db.splayed.set "rf_test_eq2052e/2024.01.02/t/" (take T 0))
+(set P (.db.parted.get "rf_test_eq2052/" 't))
+(set E (.db.parted.get "rf_test_eq2052e/" 't))
+
+;; The partition key, row by row: rows and no rows give the same error.
+(select {r: (upper date) from: P}) !- type
+(select {r: (upper date) from: P where: (> k 9)}) !- type
+(select {r: (upper date) from: E}) !- type
+(select {r: (strlen date) from: P where: (> k 9)}) !- type
+(try (select {r: (upper date) from: E}) (fn [e] (at e 'msg))) -- (try (select {r: (upper date) from: P}) (fn [e] (at e 'msg)))
+
+;; A by: with no groups.
+(select {r: (+ s 1) from: E by: k}) !- type
+(select {r: (+ s 1) from: P where: (> k 9) by: k}) !- type
+(select {r: (foo n) from: E by: k}) !- name
+
+;; Valid: the answers over no rows are as before.
+(count (select {r: (+ date 1) from: E})) -- 0
+(at (select {r: (+ n 1) from: E by: k}) 'r) -- (list)
+
+(.sys.exec "rm -rf rf_test_eq2052 rf_test_eq2052e")

@@ -78,6 +78,10 @@ int64_t ray_group_test_radix_bufs_forced(void);   /* times it forced the fallbac
  * whether it was reached. */
 void ray_select_keys_alloc_fail_for_test(int64_t nth);
 bool ray_select_keys_alloc_fail_fired_for_test(void);
+/* Test seam (query.c): the selects over no rows that raised the error of
+ * their run over rows of zeros (#2052). */
+extern int64_t ray_select_norows_raised_for_test;
+extern int64_t ray_select_norows_syms_for_test;   /* symbols those runs added */
 #endif
 
 /* Test seam (DEBUG): a holistic aggregate's per-group buffers fail their

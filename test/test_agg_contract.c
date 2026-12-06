@@ -3578,7 +3578,9 @@ static test_result_t test_empty_inference_errors(void) {
         empty_probe_error = codes[i];
         ray_t* out = ray_eval_str("(select {from:(table [k v] (list [1 2] [3 4])) by:k where:(< k 0) a:(empty_probe v)})");
         TEST_ASSERT_NOT_NULL(out);
-        if (i < 2) {
+        /* type: the error this aggregate raises over rows, raised by the
+         * select's run over a row when its where: keeps none (#2052) */
+        if (i < 1) {
             TEST_ASSERT_FALSE(RAY_IS_ERR(out));
             TEST_ASSERT_EQ_I(ray_table_nrows(out), 0);
             ray_t* col = ray_table_get_col(out, ray_sym_intern("a", 1));

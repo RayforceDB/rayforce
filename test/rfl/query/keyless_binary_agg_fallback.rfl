@@ -77,10 +77,12 @@
 (set P 0)
 (.sys.exec "rm -rf /tmp/rf_keyless_binary")
 
-;; Over no rows the probability of quantile/percentile is not checked, on
-;; either route (#981): an out-of-range, null, column, vector or helper
+;; Over no rows the value of the probability of quantile/percentile is not
+;; checked, on either route (#981): an out-of-range, null or helper
 ;; probability answers as a valid one, [0Nf].  One whose evaluation fails
-;; is still the select's error.
+;; is still the select's error, and over an empty table a column or vector
+;; probability raises the type error it raises over rows (#2052); under a
+;; where: that keeps none the keyless aggregate answers its row of nulls.
 (set Q (table [s t d v] (list [0.0 8.0 16.0] [0.1 0.2 0.3] [2024.01.01 2024.01.02 2024.01.03] [1 2 3])))
 (set QE (take Q 0))
 (set PB 1.5)
@@ -115,12 +117,12 @@
 (at (select {from: QE r: (quantile s (first t)) z: (first (+ d 0))}) 'r) -- [0Nf]
 (at (select {from: Q r: (quantile s (first t)) where: (> v 9)}) 'r) -- [0Nf]
 (at (select {from: Q r: (quantile s (first t)) z: (first (+ d 0)) where: (> v 9)}) 'r) -- [0Nf]
-(at (select {from: QE r: (quantile s t)}) 'r) -- [0Nf]
-(at (select {from: QE r: (quantile s t) z: (first (+ d 0))}) 'r) -- [0Nf]
+(at (select {from: QE r: (quantile s t)}) 'r) !- type
+(at (select {from: QE r: (quantile s t) z: (first (+ d 0))}) 'r) !- type
 (at (select {from: Q r: (quantile s t) where: (> v 9)}) 'r) -- [0Nf]
 (at (select {from: Q r: (quantile s t) z: (first (+ d 0)) where: (> v 9)}) 'r) -- [0Nf]
-(at (select {from: QE r: (quantile s [0.1 0.2])}) 'r) -- [0Nf]
-(at (select {from: QE r: (quantile s [0.1 0.2]) z: (first (+ d 0))}) 'r) -- [0Nf]
+(at (select {from: QE r: (quantile s [0.1 0.2])}) 'r) !- type
+(at (select {from: QE r: (quantile s [0.1 0.2]) z: (first (+ d 0))}) 'r) !- type
 (at (select {from: Q r: (quantile s [0.1 0.2]) where: (> v 9)}) 'r) -- [0Nf]
 (at (select {from: Q r: (quantile s [0.1 0.2]) z: (first (+ d 0)) where: (> v 9)}) 'r) -- [0Nf]
 (at (select {from: QE r: (quantile s 0.5)}) 'r) -- [0Nf]

@@ -21,10 +21,10 @@
 (select {r: (hl 0) from: t}) !- type
 (at (try (select {r: (hc 0) from: t}) (fn [e] e)) 'msg) -- "str-find: pattern must be string or symbol atom"
 ;; beside another output, under where:; over a where: that keeps no row
-;; the helper is not called
+;; the helper's error is the query's, as over rows (#2052)
 (select {r: (hs 0) m: (enlist n) from: t}) !- type
 (select {r: (hc 0) from: t where: (> n 1)}) !- type
-(r (select {r: (hc 0) from: t where: (> n 9)})) -- (list)
+(select {r: (hc 0) from: t where: (> n 9)}) !- type
 ;; a recursive helper
 (set rec (fn [k x] (if (> k 0) (rec (- k 1) x) (str-find 'x s))))
 (select {r: (rec 2 0) from: t}) !- type

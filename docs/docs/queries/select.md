@@ -670,7 +670,8 @@ that keeps no row, each aggregate gives its answer over no values:
 null of its type for `min`, `max`, `avg`, `first`, `last`, `med` and the
 deviations, the same row on a plain or a parted table (a parted table
 whose partitions are all empty included). A select with `by:` over
-no rows has no groups and gives no row:
+no rows has no groups and gives no row, or the error the select gives over
+rows (see [Queries over no rows](#queries-over-no-rows)):
 
 ```lisp
 (set e (take (table [g v] (list [a b] [1 2])) 0))
@@ -972,6 +973,66 @@ and `bot` give one cell, the list the builtin returns. Over no rows `cov`,
 (select {k: (top c 2) from: w})                    ; k (list [5 3])
 (select {r: (cov c f) from: w where: (> v 99)})    ; r [0Nf]
 ```
+
+### Queries over no rows
+
+A select over no rows raises the error the same select raises over rows,
+when that error follows from the expressions and the types of the columns:
+a `type`, `arity`, `name`, `rank` or `nyi` error, with the text a table of
+one row gives. No rows means an empty table (a parted table whose
+partitions are empty included), or a `where:` that keeps none, keyless or
+under `by:`. A valid select answers as before.
+
+```lisp
+(set t (table [n s g] (list [1 2] ["a" "b"] ['p 'q])))
+(set z (take t 0))
+(select {r: (+ s 1) from: t by: g})        ; type: cannot add str and i64
+(select {r: (+ s 1) from: z by: g})        ; the same error
+(select {r: (+ s 1) from: t where: (> n 9)})   ; the same error
+(select {r: (foo n) from: z})              ; name: 'foo' undefined
+(select {r: (+ n 1) from: z by: g})        ; r is an empty LIST, as before
+(select {r: (prior - n) from: z})          ; r is empty, as before
+```
+
+The select is run once more, as it is, over a table of one row: each
+column a one-row vector of its type, holding `1`, `1.0`, `true`, the epoch
+plus one, a GUID that is not null, or for a text or symbol column the
+column's own name, which is a symbol already. A parted table gives one
+partition of that row. The run takes the route the select takes over rows,
+keyless or under `by:`, and its error is the select's; when it raises, it is
+run over two such rows as well, and an error the two rows do not give is not
+raised (`(take i i)` under `by:` raises over a group of one row only). The
+run adds no symbol: one that would fails it, and the select answers as
+before. Under a `where:` that kept none the run leaves the `where:` out, as
+it ran over the rows. Nothing is run when every clause is a name or a
+constant.
+
+An error that needs the rows' values is not raised over no rows, and these
+selects are not run again, so they answer as before:
+- a `domain`, `length` or `limit` error, such as `(div i 0)`;
+- over a `LIST` column, whose empty column says nothing of its cells'
+  types, any error but `name` and `arity`;
+- a clause with a branch a value chooses (`if`, `and`, `or`, `try`, in the
+  clause or in a lambda it calls), or a call of a column's cell;
+- a clause that reads a value as a key, a name, a type or a pattern: `at`,
+  `get`, `value`, `eval`, `resolve`, `parse`, `load`, a dict or list
+  applied, a call of a local's value, and `as` or `format` whose type or
+  pattern is read from a text column;
+- a clause with an effect, which no row runs; keyless or under `by:` alike,
+  the select answers an empty column and runs no effect but a leading one;
+- a keyless aggregate under a `where:` that keeps none, which answers one
+  row of nulls.
+
+A leading effect of a `do`, such as `(do (set n 0) …)`, runs once before the
+output, with rows or without, keyless or under `by:`. The error is the one
+a row of those values gives, which may not be the one other rows give
+first: with a `BOOL` column `b`, `(select {from: z where: (xbar 1 b)})`
+raises the `type` error a row of `true` gives, while over rows holding a
+`false` the same select raises the `domain` error of its zero bucket.
+
+Some routes still answer over no rows where the same query over rows
+raises: `count` of a select, `update`, `update` with `by:`, and `delete`
+([#2075](https://github.com/RayforceDB/rayforce/issues/2075)).
 
 ### Filter + Group-by
 

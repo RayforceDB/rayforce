@@ -86,7 +86,8 @@
 (R "(select {n: (if (> v 1) [1 2] 0) d: (+ d1 m1) from: Q take: 2})") -- "ERR length"
 (type (at (select {n: (if (> v 1) 'hi 0) d: (+ d1 m1) e: (- m1 m2) from: Q}) 'n)) -- 'LIST
 
-;; readers, grouped aggregates and zero rows, as the select answered before
+;; readers, grouped aggregates and zero rows, as the select answered before;
+;; a comparison the rows refuse is refused over zero rows too (#2052)
 (R "(select {r: (max (+ d1 m1)) from: Q by: s})") -- "(table (as 'SYM (list \"s\" \"r\")) (list (as 'SYM (list \"x\" \"y\" \"z\")) [2292.04.10D23:47:16.854000000 2000.01.01D00:00:00.000000000 2292.04.10D23:47:16.854000000]))"
 (R "(select {r: (max (+ d1 m1)) from: E by: s})") -- "(table (as 'SYM (list \"s\" \"r\")) (list (as 'SYM (list)) (as 'TIMESTAMP [])))"
 (R "(select {r: (first (+ d1 m1)) from: Q by: s})") -- "(table (as 'SYM (list \"s\" \"r\")) (list (as 'SYM (list \"x\" \"y\" \"z\")) [2292.04.10D23:47:16.854000000 2000.01.01D00:00:00.000000000 2292.04.10D23:47:16.854000000]))"
@@ -94,7 +95,7 @@
 (R "(select {r: (nil? (+ d1 m1)) from: Q})") -- "(table (as 'SYM (list \"r\")) (list [true true false true false false false true]))"
 (R "(select {r: (nil? (+ d1 m1)) from: E})") -- "(table (as 'SYM (list \"r\")) (list ()))"
 (R "(select {r: (== (+ d1 m1) 0) from: Q})") -- "ERR type"
-(R "(select {r: (== (+ d1 m1) 0) from: E})") -- "(table (as 'SYM (list \"r\")) (list (as 'I64 [])))"
+(R "(select {r: (== (+ d1 m1) 0) from: E})") -- "ERR type"
 (R "(select {r: (> (+ d1 m1) 2024.01.01D00:00:00.000000000) from: Q})") -- "(table (as 'SYM (list \"r\")) (list [false false true false false true true false]))"
 (R "(select {r: (> (+ d1 m1) 2024.01.01D00:00:00.000000000) from: E})") -- "(table (as 'SYM (list \"r\")) (list (as 'B8 [])))"
 (R "(select {r: (if b (+ d1 m1) 0) from: Q})") -- "ERR type"
@@ -120,7 +121,7 @@
 (R "(select {r: (nil? (- t1 m1)) from: Q})") -- "(table (as 'SYM (list \"r\")) (list [false false false false false false false true]))"
 (R "(select {r: (nil? (- t1 m1)) from: E})") -- "(table (as 'SYM (list \"r\")) (list ()))"
 (R "(select {r: (== (- t1 m1) 0) from: Q})") -- "ERR type"
-(R "(select {r: (== (- t1 m1) 0) from: E})") -- "(table (as 'SYM (list \"r\")) (list (as 'I64 [])))"
+(R "(select {r: (== (- t1 m1) 0) from: E})") -- "ERR type"
 (R "(select {r: (> (- t1 m1) 2024.01.01D00:00:00.000000000) from: Q})") -- "(table (as 'SYM (list \"r\")) (list [false true false false false false true false]))"
 (R "(select {r: (> (- t1 m1) 2024.01.01D00:00:00.000000000) from: E})") -- "(table (as 'SYM (list \"r\")) (list (as 'B8 [])))"
 (R "(select {r: (if b (- t1 m1) 0) from: Q})") -- "ERR type"
