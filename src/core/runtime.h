@@ -108,6 +108,13 @@ typedef struct {
      * walker runs in a compiled callee pops the callee's frames, not those
      * of a caller (ray_env_unwind_return). */
     ray_t**  spill_owner;
+    /* The names bound in this frame and in every frame under it, one bit
+     * each (the id's low six bits): a push starts from the frame under it,
+     * a binding adds its name.  Every bit from a helper's call frame with
+     * a table on, since it binds a source column on its first read.  Never
+     * cleared before the pop, so it may hold more: a clear bit says no
+     * frame binds the name (ray_env_get_query_head). */
+    uint64_t names;
 } ray_scope_frame_t;
 
 /* ===== Per-thread VM =====

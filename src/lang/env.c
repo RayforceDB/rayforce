@@ -789,6 +789,12 @@ bool ray_env_query_only_rowwise(int64_t sym_id) {
     return false;
 }
 
+ray_t* ray_env_query_only_fn(int64_t sym_id) {
+    for (int32_t i = 0; i < g_query_only_n; i++)
+        if (g_query_only[i].sym == sym_id) return g_query_only[i].fn;
+    return NULL;
+}
+
 /* Query text is being evaluated: a query's frame is met before any call
  * frame, or the call frame met first is a helper's a query called (its
  * source columns visible through its table, ray_env_in_query_helper).  A
@@ -893,6 +899,24 @@ ray_t* ray_env_get_head(int64_t sym_id) {
     }
     ray_t* g = env_global_lookup(sym_id);
     if (g || !ray_sym_is_dotted(sym_id)) return g;
+    return env_get_impl(sym_id, false);   /* a dotted path */
+}
+
+/* ray_env_get_head as the planner asks it for a call head.  A name whose
+ * bit the top frame's `names` lacks is bound in no frame, so it is its
+ * global's and `*framed` is false (no lexical local binds it either): one
+ * bit test where the walk compared every frame's keys.  Otherwise the full
+ * lookup answers and `*framed` is true. */
+ray_t* ray_env_get_query_head(int64_t sym_id, bool* framed) {
+    ray_vm_t* vm = __VM;
+    if (vm && vm->scope_depth > 0 &&
+        RAY_UNLIKELY((vm->scope_stack[vm->scope_depth - 1].names >> ((uint64_t)sym_id & 63)) & 1)) {
+        *framed = true;
+        return ray_env_get_head(sym_id);
+    }
+    *framed = false;
+    ray_t* g = env_global_lookup(sym_id);
+    if (RAY_LIKELY(g != NULL) || !ray_sym_is_dotted(sym_id)) return g;
     return env_get_impl(sym_id, false);   /* a dotted path */
 }
 
@@ -1567,6 +1591,7 @@ ray_err_t env_frame_bind_at(ray_scope_frame_t* f, int64_t sym_id, ray_t* val, ui
         f->cap = new_cap;
     }
     if (at) *at = f->count;
+    f->names |= UINT64_C(1) << ((uint64_t)sym_id & 63);
     f->keys[f->count] = sym_id;
     ray_retain(val);
     f->vals[f->count] = val;
@@ -1582,6 +1607,14 @@ static ray_err_t env_frame_bind_rows(ray_scope_frame_t* f, int64_t sym_id, ray_t
 static ray_err_t env_frame_bind(ray_scope_frame_t* f, int64_t sym_id, ray_t* val) {
     return env_frame_bind_rows(f, sym_id, val, 0);
 }
+
+/* A name bound in the frame at depth `d`, which may be under the top one:
+ * the frames above it hold the name's bit too (ray_scope_frame_t.names). */
+static void env_names_raise(int32_t d, int64_t sym_id) {
+    for (int32_t i = d + 1; i < __VM->scope_depth; i++)
+        __VM->scope_stack[i].names |= UINT64_C(1) << ((uint64_t)sym_id & 63);
+}
+
 
 static ray_err_t env_bind_local(int64_t sym_id, ray_t* val) {
     return env_frame_bind(&__VM->scope_stack[__VM->scope_depth - 1], sym_id, val);
@@ -1797,6 +1830,7 @@ static ray_err_t env_set_dotted(int64_t sym_id, ray_t* val,
     ray_err_t err = scope >= 0
         ? env_frame_bind(&__VM->scope_stack[scope], segs[0], to_bind)
         : bind_fn(segs[0], to_bind);
+    if (scope >= 0) env_names_raise(scope, segs[0]);
     if (cur) ray_release(cur);
     return err;
 }
@@ -2055,6 +2089,7 @@ ray_err_t ray_env_target_set(const ray_env_target_t* target, ray_t* value) {
         ? env_set_dotted(target->name, value, NULL, NULL, target->scope)
         : env_frame_bind(&__VM->scope_stack[target->scope], target->root, value);
     if (err != RAY_OK) return err;
+    if (!target->dotted) env_names_raise(target->scope, target->root);
     /* Publish to the VM slot now too: a later exception may skip SCOPE_END. */
     ray_scope_frame_t* f = &__VM->scope_stack[target->scope];
     ray_t* root = target_root(target);
@@ -2124,6 +2159,7 @@ static ray_err_t env_push_scope(uint8_t kind) {
     f->shadows_cap = RAY_FRAME_SHADOWS;
     f->noted = 0;
     f->colcap = 0;
+    f->names = __VM->scope_depth > 0 ? f[-1].names : 0;
     if (kind == RAY_SCOPE_QUERY) {
         if (++g_query_serial == 0) ++g_query_serial;   /* never 0 */
         f->serial = g_query_serial;
@@ -2146,6 +2182,7 @@ void ray_env_mark_call_scope(ray_t* table, bool named) {
     f->named = named;
     f->table = table;
     f->table_from = f->count;
+    if (table) f->names = ~UINT64_C(0);   /* binds columns as read */
 }
 
 

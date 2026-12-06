@@ -1094,140 +1094,198 @@ static bool member_col_hides(ray_t* tbl, int64_t id) {
 }
 
 /* Is `id` the name in or not-in itself? */
+/* The ids of in and not-in, interned once per symbol-table epoch (sym.h):
+ * ids do not survive a re-init of the runtime. */
+static _Thread_local int64_t g_member_in_id, g_member_not_in_id;
+static _Thread_local uint64_t g_member_ids_epoch;
+static inline __attribute__((always_inline)) void member_ids(void) {
+    if (__builtin_expect(g_member_ids_epoch != ray_sym_epoch() || !g_member_ids_epoch, 0)) {
+        g_member_in_id = ray_sym_intern("in", 2);
+        g_member_not_in_id = ray_sym_intern("not-in", 6);
+        g_member_ids_epoch = ray_sym_epoch();
+    }
+}
+
 static inline __attribute__((always_inline)) bool member_own_name(int64_t id) {
-    /* Interned once per symbol-table epoch (sym.h): ids do not survive a
-     * re-init of the runtime. */
-    static _Thread_local int64_t in_id, not_in_id;
-    static _Thread_local uint64_t epoch;
-    if (__builtin_expect(epoch != ray_sym_epoch() || !epoch, 0)) {
-        in_id = ray_sym_intern("in", 2);
-        not_in_id = ray_sym_intern("not-in", 6);
-        epoch = ray_sym_epoch();
-    }
-    return id == in_id || id == not_in_id;
+    member_ids();
+    return id == g_member_in_id || id == g_member_not_in_id;
 }
 
-/* The membership builtin the name `id` calls, judged by its function
- * object: in or not-in when a global binds the name directly to it and
- * neither a frame's binding of the name nor a column of `tbl` (which a
- * query binds before the globals) hides it, the names in and not-in
- * themselves excepted; NULL otherwise, a dotted path included.
- * in_atom_head_fn and the lowering of an alias ask it alike. */
+
+
+/* The builtins the planner lowers to a DAG node, with their constructors
+ * (#2140).  A builtin's place here is marked on its function object at
+ * registration (RAY_REG_LOWER: RAY_FNQ_LOWER in aux[15]), and a
+ * head is lowered by the object its name holds where the query reads it,
+ * so an alias lowers as the builtin and a function of the user's bound to
+ * a builtin's name is called as that function.  Entry 0 is unused: the
+ * mark 0 is "not lowered". */
+typedef struct { const char* name; uint8_t len; dag_binary_ctor ctor; } dag_binary_entry_t;
+typedef struct { const char* name; uint8_t len; dag_unary_ctor ctor; } dag_unary_entry_t;
+#define DAG_E(n, c) { n, (uint8_t)(sizeof n - 1), c }
+static const dag_binary_entry_t k_dag_binary[] = {
+    [RAY_DAGB_ADD] = DAG_E("+", ray_add),
+    [RAY_DAGB_SUB] = DAG_E("-", ray_sub),
+    [RAY_DAGB_MUL] = DAG_E("*", ray_mul),
+    [RAY_DAGB_DIV] = DAG_E("/", ray_div),
+    [RAY_DAGB_MOD] = DAG_E("%", ray_mod),
+    [RAY_DAGB_GT] = DAG_E(">", ray_gt),
+    [RAY_DAGB_LT] = DAG_E("<", ray_lt),
+    [RAY_DAGB_GE] = DAG_E(">=", ray_ge),
+    [RAY_DAGB_LE] = DAG_E("<=", ray_le),
+    [RAY_DAGB_EQ] = DAG_E("==", ray_eq),
+    [RAY_DAGB_NE] = DAG_E("!=", ray_ne),
+    [RAY_DAGB_OR] = DAG_E("or", ray_or),
+    [RAY_DAGB_IN] = DAG_E("in", ray_in),
+    [RAY_DAGB_AND] = DAG_E("and", ray_and),
+    [RAY_DAGB_IDIV] = DAG_E("div", ray_idiv),
+    [RAY_DAGB_POW] = DAG_E("pow", ray_pow_op),
+    [RAY_DAGB_LIKE] = DAG_E("like", ray_like),
+    [RAY_DAGB_ILIKE] = DAG_E("ilike", ray_ilike),
+    [RAY_DAGB_NOT_IN] = DAG_E("not-in", ray_not_in),
+    [RAY_DAGB_STR_FIND] = DAG_E("str-find", ray_str_find_op),
+};
+static const dag_unary_entry_t k_dag_unary[] = {
+    [RAY_DAGU_LAG] = DAG_E("lag", ray_lag_op),
+    [RAY_DAGU_NEG] = DAG_E("neg", ray_neg),
+    [RAY_DAGU_NOT] = DAG_E("not", ray_not),
+    [RAY_DAGU_ABS] = DAG_E("abs", ray_abs),
+    [RAY_DAGU_EXP] = DAG_E("exp", ray_exp_op),
+    [RAY_DAGU_LOG] = DAG_E("log", ray_log_op),
+    [RAY_DAGU_SIN] = DAG_E("sin", ray_sin_op),
+    [RAY_DAGU_COS] = DAG_E("cos", ray_cos_op),
+    [RAY_DAGU_TAN] = DAG_E("tan", ray_tan_op),
+    [RAY_DAGU_LEAD] = DAG_E("lead", ray_lead_op),
+    [RAY_DAGU_SUMS] = DAG_E("sums", ray_sums_op),
+    [RAY_DAGU_AVGS] = DAG_E("avgs", ray_avgs_op),
+    [RAY_DAGU_MINS] = DAG_E("mins", ray_mins_op),
+    [RAY_DAGU_MAXS] = DAG_E("maxs", ray_maxs_op),
+    [RAY_DAGU_PRDS] = DAG_E("prds", ray_prds_op),
+    [RAY_DAGU_ASIN] = DAG_E("asin", ray_asin_op),
+    [RAY_DAGU_ACOS] = DAG_E("acos", ray_acos_op),
+    [RAY_DAGU_ATAN] = DAG_E("atan", ray_atan_op),
+    [RAY_DAGU_CEIL] = DAG_E("ceil", ray_ceil_op),
+    [RAY_DAGU_SQRT] = DAG_E("sqrt", ray_sqrt_op),
+    [RAY_DAGU_TRIM] = DAG_E("trim", ray_trim_op),
+    [RAY_DAGU_ISNULL] = DAG_E("nil?", ray_isnull),
+    [RAY_DAGU_FILLS] = DAG_E("fills", ray_fills_op),
+    [RAY_DAGU_FLOOR] = DAG_E("floor", ray_floor_op),
+    [RAY_DAGU_ROUND] = DAG_E("round", ray_round_op),
+    [RAY_DAGU_UPPER] = DAG_E("upper", ray_upper),
+    [RAY_DAGU_LOWER] = DAG_E("lower", ray_lower),
+    [RAY_DAGU_DELTAS] = DAG_E("deltas", ray_deltas_op),
+    [RAY_DAGU_RATIOS] = DAG_E("ratios", ray_ratios_op),
+    [RAY_DAGU_DIFFER] = DAG_E("differ", ray_differ_op),
+    [RAY_DAGU_STRLEN] = DAG_E("strlen", ray_strlen),
+    [RAY_DAGU_SIGNUM] = DAG_E("signum", ray_signum_op),
+    [RAY_DAGU_RECIPROCAL] = DAG_E("reciprocal", ray_reciprocal_op),
+};
+#define DAG_N_BINARY ((int)RAY_DAGB_N)
+#define DAG_N_UNARY  ((int)RAY_DAGU_N)
+_Static_assert(sizeof k_dag_binary / sizeof k_dag_binary[0] == RAY_DAGB_N &&
+               sizeof k_dag_unary / sizeof k_dag_unary[0] == RAY_DAGU_N, "a lowering table has every place");
+_Static_assert(DAG_N_BINARY <= (RAY_FNQ_LOWER >> RAY_FNQ_LOWER_SHIFT) + 1 &&
+               DAG_N_UNARY <= (RAY_FNQ_LOWER >> RAY_FNQ_LOWER_SHIFT) + 1,
+               "a lowered builtin's mark must fit RAY_FNQ_LOWER");
+
+#ifdef DEBUG
+/* Each place's builtin, under its own name, carries that place: the
+ * registration's RAY_REG_LOWER agrees with the tables. */
+static void check_lowered(const char* name, int i, bool unary) {
+    int64_t sym = ray_sym_intern(name, strlen(name));
+    ray_t* fn = ray_env_get_global(sym);
+    if (!fn) fn = ray_env_query_only_fn(sym);
+    assert(fn && (unary ? fn->type == RAY_UNARY : (fn->type == RAY_BINARY || fn->type == RAY_VARY)) &&
+           ((fn->aux[15] & RAY_FNQ_LOWER) >> RAY_FNQ_LOWER_SHIFT) == i &&
+           "a lowered builtin's RAY_REG_LOWER differs from its place in the tables");
+    (void)fn;
+}
+
+void ray_query_check_lowered(void) {
+    for (int i = 1; i < DAG_N_BINARY; i++) check_lowered(k_dag_binary[i].name, i, false);
+    for (int i = 1; i < DAG_N_UNARY; i++) check_lowered(k_dag_unary[i].name, i, true);
+}
+#endif
+
+/* The own name of the builtin at each place of the lowering tables, as
+ * registration binds it (ray_query_lowered_own): written while the
+ * builtins are registered, read-only afterwards. */
+static int64_t g_dag_own_b[RAY_DAGB_N], g_dag_own_u[RAY_DAGU_N];
+
+void ray_query_lowered_own(ray_t* fn, int64_t sym) {
+    int i = (fn->aux[15] & RAY_FNQ_LOWER) >> RAY_FNQ_LOWER_SHIFT;
+    if (fn->type == RAY_UNARY) { if (i < DAG_N_UNARY) g_dag_own_u[i] = sym; }
+    else if (i < DAG_N_BINARY) g_dag_own_b[i] = sym;
+}
+
+/* A head `sym_id` that holds the builtin at place `i` of a lowering table
+ * (`unary`: k_dag_unary): lowered, unless it is a dotted path (the
+ * evaluator's) or a name other than the builtin's own that a column of
+ * `tbl` hides (a column is bound before the globals; the builtin's own
+ * name wins in head position). */
+static inline __attribute__((always_inline)) bool dag_head_lowers(int64_t sym_id, ray_t* tbl, int i, bool unary) {
+    if (RAY_LIKELY(sym_id == (unary ? g_dag_own_u : g_dag_own_b)[i])) return true;
+    return !ray_sym_is_dotted(sym_id) && !member_col_hides(tbl, sym_id);
+}
+
+/* The function the head `sym_id` holds: its global binding, or the
+ * query-only builtin of that name (ilike, ...); NULL for neither. */
+static inline __attribute__((always_inline)) ray_t* dag_head_fn_framed(int64_t sym_id, bool* framed) {
+    ray_t* fn = ray_env_get_query_head(sym_id, framed);
+    return fn ? fn : ray_env_query_only_fn(sym_id);
+}
+
+/* `*framed` false: no frame binds the name, so no lexical local does
+ * (ray_env_get_query_head). */
+static ray_t* dag_head_fn(int64_t sym_id) {
+    bool framed;
+    return dag_head_fn_framed(sym_id, &framed);
+}
+
+/* resolve_binary_entry for the function `fn` the head `sym_id` holds
+ * (dag_head_fn). */
 static inline __attribute__((always_inline))
-ray_t* (*member_global_fn(int64_t id, ray_t* tbl))(ray_t*, ray_t*) {
+const dag_binary_entry_t* binary_entry_of(ray_t* fn, int64_t sym_id, ray_t* tbl) {
+    if (!fn || (fn->type != RAY_BINARY && fn->type != RAY_VARY)) return NULL;
+    int i = (fn->aux[15] & RAY_FNQ_LOWER) >> RAY_FNQ_LOWER_SHIFT;
+    if (!i || i >= DAG_N_BINARY) return NULL;
+    const dag_binary_entry_t* e = &k_dag_binary[i];
+    return dag_head_lowers(sym_id, tbl, i, false) ? e : NULL;
+}
+
+static const dag_binary_entry_t* resolve_binary_entry(int64_t sym_id, ray_t* tbl) {
+    return binary_entry_of(dag_head_fn(sym_id), sym_id, tbl);
+}
+
+/* Does the builtin just registered under `id` carry a place in the
+ * lowering tables?  Registration's question. */
+static bool dag_lowered_name(int64_t id) {
     ray_t* fn = ray_env_get_global(id);
-    if (!fn || fn->type != RAY_BINARY) return NULL;
-    if (__VM && __VM->scope_depth > __VM->scope_base && ray_env_get(id) != fn) return NULL;
-    const void* f = (const void*)(uintptr_t)fn->i64;
-    if (f != (const void*)ray_in_eval_fn && f != (const void*)ray_not_in_fn) return NULL;
-    /* an alias a column hides is the column; the builtins' own names are
-     * taken by name: one bit test unless an alias shares the name's bit */
-    if (__builtin_expect((__atomic_load_n(&g_env_member_alias_mask, __ATOMIC_ACQUIRE) >> ((uint64_t)id & 63)) & 1, 0) &&
-        !member_own_name(id) && member_col_hides(tbl, id))
-        return NULL;
-    return f == (const void*)ray_in_eval_fn ? ray_in_eval_fn : ray_not_in_fn;
+    if (!fn) fn = ray_env_query_only_fn(id);
+    return fn && fn->type >= RAY_UNARY && fn->type <= RAY_VARY && (fn->aux[15] & RAY_FNQ_LOWER);
 }
 
-/* The DAG constructor of in or not-in for an alias of it over `tbl` (the
- * names member_global_fn takes); NULL otherwise. */
-__attribute__((noinline))
-static dag_binary_ctor resolve_member_alias_dag(int64_t sym_id, ray_t* tbl) {
-    ray_t* (*f)(ray_t*, ray_t*) = member_global_fn(sym_id, tbl);
-    return f == ray_in_eval_fn ? ray_in : f == ray_not_in_fn ? ray_not_in : NULL;
-}
-
-/* The DAG constructor a binary head names; `tbl`, the table the query
- * reads (NULL when there is none), decides whether a column hides an
- * alias of in. */
 static dag_binary_ctor resolve_binary_dag(int64_t sym_id, ray_t* tbl) {
-    ray_t* s = ray_sym_str(sym_id);
-    if (!s) return NULL;
-    const char* name = ray_str_ptr(s);
-    size_t len = ray_str_len(s);
-    if (len == 1) {
-        switch (name[0]) {
-            case '+': return ray_add;
-            case '-': return ray_sub;
-            case '*': return ray_mul;
-            case '/': return ray_div;
-            case '%': return ray_mod;
-            case '>': return ray_gt;
-            case '<': return ray_lt;
-        }
-    } else if (len == 2) {
-        if (name[0] == '>' && name[1] == '=') return ray_ge;
-        if (name[0] == '<' && name[1] == '=') return ray_le;
-        if (name[0] == '=' && name[1] == '=') return ray_eq;
-        if (name[0] == '!' && name[1] == '=') return ray_ne;
-        if (name[0] == 'o' && name[1] == 'r') return ray_or;
-        if (name[0] == 'i' && name[1] == 'n') return ray_in;
-    } else if (len == 3) {
-        if (memcmp(name, "and",  3) == 0) return ray_and;
-        if (memcmp(name, "div",  3) == 0) return ray_idiv;
-        if (memcmp(name, "pow",  3) == 0) return ray_pow_op;
-    } else if (len == 4) {
-        if (memcmp(name, "like", 4) == 0) return ray_like;
-    } else if (len == 5) {
-        if (memcmp(name, "ilike", 5) == 0) return ray_ilike;
-    } else if (len == 6) {
-        if (memcmp(name, "not-in", 6) == 0) return ray_not_in;
-    } else if (len == 8) {
-        if (memcmp(name, "str-find", 8) == 0) return ray_str_find_op;
-    }
-    /* another name bound to in or not-in, judged by the function object it
-     * holds, as the evaluator resolves it: lowered as the builtin is, so an
-     * alias answers as `in` written by its name (#2065).  One bit test
-     * unless g_env_member_mask sets the name's bit. */
-    if (__builtin_expect((__atomic_load_n(&g_env_member_mask, __ATOMIC_ACQUIRE) >> ((uint64_t)sym_id & 63)) & 1, 0))
-        return resolve_member_alias_dag(sym_id, tbl);
-    return NULL;
+    const dag_binary_entry_t* e = resolve_binary_entry(sym_id, tbl);
+    return e ? e->ctor : NULL;
 }
 
-static dag_unary_ctor resolve_unary_dag(int64_t sym_id) {
-    ray_t* s = ray_sym_str(sym_id);
-    if (!s) return NULL;
-    const char* name = ray_str_ptr(s);
-    size_t len = ray_str_len(s);
-    if (len == 3) {
-        if (memcmp(name, "lag", 3) == 0) return ray_lag_op;
-        if (memcmp(name, "neg", 3) == 0) return ray_neg;
-        if (memcmp(name, "not", 3) == 0) return ray_not;
-        if (memcmp(name, "abs", 3) == 0) return ray_abs;
-        if (memcmp(name, "exp", 3) == 0) return ray_exp_op;
-        if (memcmp(name, "log", 3) == 0) return ray_log_op;
-        if (memcmp(name, "sin", 3) == 0) return ray_sin_op;
-        if (memcmp(name, "cos", 3) == 0) return ray_cos_op;
-        if (memcmp(name, "tan", 3) == 0) return ray_tan_op;
-    } else if (len == 4) {
-        if (memcmp(name, "lead", 4) == 0) return ray_lead_op;
-        if (memcmp(name, "sums", 4) == 0) return ray_sums_op;
-        if (memcmp(name, "avgs", 4) == 0) return ray_avgs_op;
-        if (memcmp(name, "mins", 4) == 0) return ray_mins_op;
-        if (memcmp(name, "maxs", 4) == 0) return ray_maxs_op;
-        if (memcmp(name, "prds", 4) == 0) return ray_prds_op;
-        if (memcmp(name, "asin", 4) == 0) return ray_asin_op;
-        if (memcmp(name, "acos", 4) == 0) return ray_acos_op;
-        if (memcmp(name, "atan", 4) == 0) return ray_atan_op;
-        if (memcmp(name, "ceil",  4) == 0) return ray_ceil_op;
-        if (memcmp(name, "sqrt",  4) == 0) return ray_sqrt_op;
-        if (memcmp(name, "trim",  4) == 0) return ray_trim_op;
-        if (memcmp(name, "nil?",  4) == 0) return ray_isnull;
-    } else if (len == 5) {
-        if (memcmp(name, "fills", 5) == 0) return ray_fills_op;
-        if (memcmp(name, "floor", 5) == 0) return ray_floor_op;
-        if (memcmp(name, "round", 5) == 0) return ray_round_op;
-        if (memcmp(name, "upper", 5) == 0) return ray_upper;
-        if (memcmp(name, "lower", 5) == 0) return ray_lower;
-    } else if (len == 6) {
-        if (memcmp(name, "deltas", 6) == 0) return ray_deltas_op;
-        if (memcmp(name, "ratios", 6) == 0) return ray_ratios_op;
-        if (memcmp(name, "differ", 6) == 0) return ray_differ_op;
-        if (memcmp(name, "strlen", 6) == 0) return ray_strlen;
-        if (memcmp(name, "signum", 6) == 0) return ray_signum_op;
-    } else if (len == 10) {
-        if (memcmp(name, "reciprocal", 10) == 0) return ray_reciprocal_op;
-    }
-    return NULL;
+/* binary_entry_of for a unary head (k_dag_unary). */
+static const dag_unary_entry_t* resolve_unary_entry_fn(ray_t* fn, int64_t sym_id, ray_t* tbl) {
+    if (!fn || fn->type != RAY_UNARY) return NULL;
+    int i = (fn->aux[15] & RAY_FNQ_LOWER) >> RAY_FNQ_LOWER_SHIFT;
+    if (!i || i >= DAG_N_UNARY) return NULL;
+    const dag_unary_entry_t* e = &k_dag_unary[i];
+    return dag_head_lowers(sym_id, tbl, i, true) ? e : NULL;
+}
+
+static const dag_unary_entry_t* resolve_unary_entry(int64_t sym_id, ray_t* tbl) {
+    return resolve_unary_entry_fn(dag_head_fn(sym_id), sym_id, tbl);
+}
+
+static dag_unary_ctor resolve_unary_dag(int64_t sym_id, ray_t* tbl) {
+    const dag_unary_entry_t* e = resolve_unary_entry(sym_id, tbl);
+    return e ? e->ctor : NULL;
 }
 
 static uint16_t resolve_moving_opcode(int64_t sym_id) {
@@ -2519,7 +2577,7 @@ bool ray_query_rowwise_builtin(int64_t id) {
  * lowers by name.  Asked once per builtin as it is registered, while the
  * name holds it, to set its flag; a query asks the flag. */
 bool ray_query_rowwise_at_registration(int64_t id) {
-    if (resolve_unary_dag(id) || resolve_binary_dag(id, NULL) || resolve_agg_opcode(id)) return true;
+    if (dag_lowered_name(id) || resolve_agg_opcode(id)) return true;
     if (temporal_extract_builtin_field(id) >= 0) return true;
     /* Forms compile_expr_dag lowers by name rather than through a table. */
     /* reverse/asc/desc reorder a column but keep every row of it. */
@@ -2924,9 +2982,12 @@ static bool or_eq_term(ray_t* e, ray_graph_t* g, int64_t* col, int8_t* ctype, ra
     ray_t** el = (ray_t**)ray_data(e);
     ray_t* h = el[0];
     if (!h || h->type != -RAY_SYM || (h->attrs & ATTR_QUOTED)) return false;
-    ray_t* hs = ray_sym_str(h->i64);
-    if (!hs || ray_str_len(hs) != 2 || memcmp(ray_str_ptr(hs), "==", 2) != 0) return false;
-    if (ray_env_has_lexical_local(h->i64)) return false;
+    /* the head holds the builtin == (#2140), whatever its name */
+    bool framed;
+    ray_t* hf = dag_head_fn_framed(h->i64, &framed);
+    if (framed && ray_env_has_lexical_local(h->i64)) return false;
+    const dag_binary_entry_t* he = binary_entry_of(hf, h->i64, g->table);
+    if (!he || he->ctor != ray_eq) return false;
     ray_t* c = NULL; ray_t* l = NULL;
     for (int side = 1; side <= 2 && !c; side++) {
         ray_t* a = el[side];
@@ -2972,16 +3033,21 @@ static bool or_eq_term(ray_t* e, ray_graph_t* g, int64_t* col, int8_t* ctype, ra
 /* Collects the literals of an `or` tree of or_eq_term terms on one column
  * into lits (at most cap); false when any leaf is something else. */
 static bool or_eq_collect(ray_t* e, ray_graph_t* g, int64_t* col, int8_t* ctype,
-                          ray_t** lits, int* n, int cap, int depth) {
+                          ray_t** lits, int* n, int cap, int depth, bool top_framed) {
     if (!e || e->type != RAY_LIST || e->len < 2 || (e->attrs & ATTR_QUOTED) || depth > 64) return false;
     ray_t** el = (ray_t**)ray_data(e);
     ray_t* h = el[0];
     if (h && h->type == -RAY_SYM && !(h->attrs & ATTR_QUOTED)) {
-        ray_t* hs = ray_sym_str(h->i64);
-        if (hs && ray_str_len(hs) == 2 && memcmp(ray_str_ptr(hs), "or", 2) == 0 &&
-            !ray_env_has_lexical_local(h->i64)) {
+        /* the outermost head holds or, resolved by the caller (`top_framed`
+         * as it found the name, ray_env_get_query_head) */
+        bool framed = top_framed;
+        ray_t* hf = depth == 0 ? NULL : dag_head_fn_framed(h->i64, &framed);
+        const dag_binary_entry_t* he = framed && ray_env_has_lexical_local(h->i64) ? NULL
+                                     : depth == 0 ? &k_dag_binary[RAY_DAGB_OR]
+                                     : binary_entry_of(hf, h->i64, g->table);
+        if (he && he->ctor == ray_or) {
             for (int64_t i = 1; i < e->len; i++)
-                if (!or_eq_collect(el[i], g, col, ctype, lits, n, cap, depth + 1)) return false;
+                if (!or_eq_collect(el[i], g, col, ctype, lits, n, cap, depth + 1, false)) return false;
             return true;
         }
     }
@@ -2991,20 +3057,31 @@ static bool or_eq_collect(ray_t* e, ray_graph_t* g, int64_t* col, int8_t* ctype,
     return true;
 }
 
-/* `(in col [lits])` for an `or` of `==` on one column, or NULL. */
-static ray_t* or_eq_as_in(ray_t* e, ray_graph_t* g) {
+/* `(in col [lits])` for an `or` of `==` on one column, or NULL; `e` is a
+ * call whose head holds the builtin or (compile_expr_dag_node), `framed`
+ * as ray_env_get_query_head found its name. */
+static ray_t* or_eq_as_in(ray_t* e, ray_graph_t* g, bool framed) {
     ray_t* lits[256];
     int n = 0;
     int64_t col = -1;
     int8_t ctype = 0;
-    if (!or_eq_collect(e, g, &col, &ctype, lits, &n, 256, 0) || n < 2) return NULL;
+    if (!or_eq_collect(e, g, &col, &ctype, lits, &n, 256, 0, framed) || n < 2) return NULL;
+    /* the rewrite calls `in` by name: only while the name holds the
+     * builtin in, which the user may have rebound (#2140) */
+    member_ids();
+    int64_t in_id = g_member_in_id;
+    bool in_framed;
+    ray_t* inf = dag_head_fn_framed(in_id, &in_framed);
+    const dag_binary_entry_t* ie = in_framed && ray_env_has_lexical_local(in_id) ? NULL
+                                 : binary_entry_of(inf, in_id, g->table);
+    if (!ie || ie->ctor != ray_in) return NULL;
     ray_t* set = ray_enlist_fn(lits, n);
     if (!set || RAY_IS_ERR(set) || set->type != ctype) {
         if (set && !RAY_IS_ERR(set)) ray_release(set); else if (set) ray_error_free(set);
         return NULL;
     }
     ray_t* in = ray_list_new(3);
-    ray_t* h = ray_sym(ray_sym_intern("in", 2));
+    ray_t* h = ray_sym(in_id);
     ray_t* c = ray_sym(col);
     if (in && !RAY_IS_ERR(in) && h && c) {
         in = ray_list_append_take(in, h);
@@ -3975,16 +4052,21 @@ static ray_op_t* compile_expr_dag_node(ray_graph_t* g, ray_t* expr) {
          * eval-level monoid identity rule in ray_and_vary_fn /
          * ray_or_vary_fn; without it, `where: (and X)` would fall
          * through to compile_expr_dag returning NULL → domain error. */
+        /* The function the head holds, asked once for the lowering below:
+         * and/or and the tables go by it, not by the head's spelling
+         * (#2140). */
+        bool hframed;
+        ray_t* hfn = dag_head_fn_framed(fn_sym, &hframed);
+        const dag_binary_entry_t* be = binary_entry_of(hfn, fn_sym, g->table);
+        bool head_and = be && be->ctor == ray_and, head_or = be && be->ctor == ray_or;
         if (n == 2) {
-            bool is_and1 = (fname_len == 3 && memcmp(fname, "and", 3) == 0);
-            bool is_or1  = (fname_len == 2 && memcmp(fname, "or",  2) == 0);
-            if (is_and1 || is_or1) {
+            if (head_and || head_or) {
                 return compile_expr_dag(g, elems[1]);
             }
         }
         /* an `or` of `==` on one column is that column's `in` (#1694) */
-        if (n >= 3 && fname_len == 2 && memcmp(fname, "or", 2) == 0) {
-            ray_t* in = or_eq_as_in(expr, g);
+        if (n >= 3 && head_or) {
+            ray_t* in = or_eq_as_in(expr, g, hframed);
             if (in) {
                 ray_op_t* r = compile_expr_dag(g, in);
                 ray_release(in);
@@ -3992,9 +4074,8 @@ static ray_op_t* compile_expr_dag_node(ray_graph_t* g, ray_t* expr) {
             }
         }
         if (n >= 4) {
-            bool is_and = (fname_len == 3 && memcmp(fname, "and", 3) == 0);
-            bool is_or  = (fname_len == 2 && memcmp(fname, "or",  2) == 0);
-            if (is_and || is_or) {
+            bool is_and = head_and;
+            if (head_and || head_or) {
                 int64_t k = n - 1;
                 if (k > 64) return NULL;          /* depth/space guard */
                 uint32_t arg_ids[64];
@@ -4053,8 +4134,11 @@ static ray_op_t* compile_expr_dag_node(ray_graph_t* g, ray_t* expr) {
                     default: return NULL;
                 }
             }
-            dag_binary_ctor ctor = resolve_binary_dag(fn_sym, g->table);
+            dag_binary_ctor ctor = be ? be->ctor : NULL;
             if (ctor) {
+                /* the builtin's own name, whatever name called it */
+                fname = be->name;
+                fname_len = be->len;
                 ray_op_t* left = compile_expr_dag(g, elems[1]);
                 if (!left) return NULL;
                 uint32_t left_id = left->id;
@@ -4194,8 +4278,11 @@ static ray_op_t* compile_expr_dag_node(ray_graph_t* g, ray_t* expr) {
         /* Unary op or aggregation? */
         if (n == 2) {
             /* Check for unary DAG ops */
-            dag_unary_ctor uctor = resolve_unary_dag(fn_sym);
+            const dag_unary_entry_t* ue = resolve_unary_entry_fn(hfn, fn_sym, g->table);
+            dag_unary_ctor uctor = ue ? ue->ctor : NULL;
             if (uctor) {
+                fname = ue->name;
+                fname_len = ue->len;
                 ray_op_t* arg = compile_expr_dag(g, elems[1]);
                 if (!arg) return NULL;
                 /* The partition key's wrapper holds one value per
@@ -9791,7 +9878,7 @@ static bool idiom_sort_arg_ok(ray_t* a, ray_t* tbl, int depth) {
         ray_env_has_lexical_local(h->i64) || query_head_col_hides(tbl, h->i64)) return false;
     ray_t* fn = ray_env_get_head(h->i64);
     if (!fn || fn->type < RAY_UNARY || fn->type > RAY_VARY) return false;
-    if (a->len == 2 ? !resolve_unary_dag(h->i64) : !resolve_binary_dag(h->i64, tbl)) return false;
+    if (a->len == 2 ? !resolve_unary_dag(h->i64, tbl) : !resolve_binary_dag(h->i64, tbl)) return false;
     bool vec = false;   /* at least one operand a vector: atoms alone give an atom */
     for (int64_t i = 1; i < a->len; i++) {
         if (ray_is_atom(el[i]) && el[i]->type != -RAY_SYM) continue;
@@ -23377,30 +23464,16 @@ static bool count_cmp_parse(ray_t* tbl, ray_t* e, count_cmp_op_t* op_out,
         return false;
     ray_t** we = (ray_t**)ray_data(e);
     if (!we[0] || we[0]->type != -RAY_SYM) return false;
-    ray_t* op_name = ray_sym_str(we[0]->i64);
-    if (!op_name) return false;
-    const char* op_s = ray_str_ptr(op_name);
-    size_t op_len = ray_str_len(op_name);
-    count_cmp_op_t op = 0;
-    if (op_len == 1) {
-        if (op_s[0] == '<') op = COUNT_CMP_LT;
-        else if (op_s[0] == '>') op = COUNT_CMP_GT;
-    } else if (op_len == 2) {
-        if (op_s[0] == '=' && op_s[1] == '=') op = COUNT_CMP_EQ;
-        else if (op_s[0] == '!' && op_s[1] == '=') op = COUNT_CMP_NE;
-        else if (op_s[0] == '<' && op_s[1] == '=') op = COUNT_CMP_LE;
-        else if (op_s[0] == '>' && op_s[1] == '=') op = COUNT_CMP_GE;
-    }
-    if (!op) return false;
 
     ray_t* col_expr = we[1];
     ray_t* rhs_expr = we[2];
+    bool flip = false;
     if (col_expr && ray_is_atom(col_expr) &&
         !(col_expr->type == -RAY_SYM && !(col_expr->attrs & ATTR_QUOTED)) &&
         rhs_expr && rhs_expr->type == -RAY_SYM && !(rhs_expr->attrs & ATTR_QUOTED)) {
         col_expr = we[2];
         rhs_expr = we[1];
-        op = count_cmp_flip(op);
+        flip = true;
     }
     if (!col_expr || col_expr->type != -RAY_SYM || (col_expr->attrs & ATTR_QUOTED))
         return false;
@@ -23419,6 +23492,20 @@ static bool count_cmp_parse(ray_t* tbl, ray_t* e, count_cmp_op_t* op_out,
     if (rhs_expr->type == -RAY_SYM && (rhs_expr->attrs & ATTR_QUOTED) &&
         tbl_has_col(tbl, rhs_expr->i64))
         return false;
+
+    /* the comparison the function the head holds is, whatever its name
+     * (#2140); a local of the name is read where the head is resolved.
+     * Asked once the operands have the shape, so an `and` or a call of
+     * another shape is turned away before its head is looked up. */
+    bool framed;
+    const dag_binary_entry_t* be =
+        binary_entry_of(dag_head_fn_framed(we[0]->i64, &framed), we[0]->i64, tbl);
+    if (!be) return false;
+    count_cmp_op_t op = be->ctor == ray_lt ? COUNT_CMP_LT : be->ctor == ray_gt ? COUNT_CMP_GT
+                      : be->ctor == ray_eq ? COUNT_CMP_EQ : be->ctor == ray_ne ? COUNT_CMP_NE
+                      : be->ctor == ray_le ? COUNT_CMP_LE : be->ctor == ray_ge ? COUNT_CMP_GE : 0;
+    if (!op) return false;
+    if (flip) op = count_cmp_flip(op);
     *op_out = op; *col_out = col_expr; *rhs_out = rhs_expr;
     return true;
 }

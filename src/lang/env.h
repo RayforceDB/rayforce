@@ -45,6 +45,33 @@ static inline const char* ray_fn_name(const ray_t* fn) {
  * RAY_FNQ_ROWWISE: the planner lowers the builtin row by row, so its
  * result over a column's rows is the rows' (ray_query_rowwise_builtin). */
 #define RAY_FNQ_ROWWISE 0x01
+/* RAY_FNQ_LOWER: the builtin's place in the planner's lowering tables, 0
+ * when it is not lowered to a DAG node; registration gives it
+ * (RAY_REG_LOWER in eval.c, #2140). */
+#define RAY_FNQ_LOWER 0x7e
+#define RAY_FNQ_LOWER_SHIFT 1
+/* The places in the lowering tables: a binary (or variadic) builtin's in
+ * the binary table, a unary builtin's in the unary table.  Registration
+ * gives each lowered builtin its place (RAY_REG_LOWER). */
+enum {
+    RAY_DAGB_ADD = 1, RAY_DAGB_SUB, RAY_DAGB_MUL, RAY_DAGB_DIV, RAY_DAGB_MOD,
+    RAY_DAGB_GT, RAY_DAGB_LT, RAY_DAGB_GE, RAY_DAGB_LE, RAY_DAGB_EQ,
+    RAY_DAGB_NE, RAY_DAGB_OR, RAY_DAGB_IN, RAY_DAGB_AND, RAY_DAGB_IDIV,
+    RAY_DAGB_POW, RAY_DAGB_LIKE, RAY_DAGB_ILIKE, RAY_DAGB_NOT_IN,
+    RAY_DAGB_STR_FIND,
+    RAY_DAGB_N
+};
+enum {
+    RAY_DAGU_LAG = 1, RAY_DAGU_NEG, RAY_DAGU_NOT, RAY_DAGU_ABS, RAY_DAGU_EXP,
+    RAY_DAGU_LOG, RAY_DAGU_SIN, RAY_DAGU_COS, RAY_DAGU_TAN, RAY_DAGU_LEAD,
+    RAY_DAGU_SUMS, RAY_DAGU_AVGS, RAY_DAGU_MINS, RAY_DAGU_MAXS,
+    RAY_DAGU_PRDS, RAY_DAGU_ASIN, RAY_DAGU_ACOS, RAY_DAGU_ATAN,
+    RAY_DAGU_CEIL, RAY_DAGU_SQRT, RAY_DAGU_TRIM, RAY_DAGU_ISNULL,
+    RAY_DAGU_FILLS, RAY_DAGU_FLOOR, RAY_DAGU_ROUND, RAY_DAGU_UPPER,
+    RAY_DAGU_LOWER, RAY_DAGU_DELTAS, RAY_DAGU_RATIOS, RAY_DAGU_DIFFER,
+    RAY_DAGU_STRLEN, RAY_DAGU_SIGNUM, RAY_DAGU_RECIPROCAL,
+    RAY_DAGU_N
+};
 static inline bool ray_fn_query_rowwise(const ray_t* fn) {
     return fn && fn->type >= RAY_UNARY && fn->type <= RAY_VARY && (fn->aux[15] & RAY_FNQ_ROWWISE);
 }
@@ -56,6 +83,9 @@ ray_t*    ray_env_get(int64_t sym_id);
 /* Borrowed flat global binding, ignoring local/query frames. */
 ray_t*    ray_env_get_global(int64_t sym_id);
 bool      ray_env_query_only_rowwise(int64_t sym_id);
+/* The query-only builtin bound to `sym_id` (ray_env_bind_query_only), or
+ * NULL.  Borrowed. */
+ray_t*    ray_env_query_only_fn(int64_t sym_id);
 ray_t*    ray_env_path_get(ray_t* head, int64_t sym_id);
 ray_t*    ray_env_get_local(int64_t sym_id);
 /* A dotted name's leaf sits under a global chain of dicts held only once. */
@@ -210,6 +240,10 @@ void      ray_env_bind_query_only(int64_t sym_id, ray_t* fn);
 ray_t*    ray_env_query_only_head(int64_t sym_id);
 ray_t*    ray_env_head_builtin(int64_t sym_id, bool in_callee);
 ray_t*    ray_env_get_head(int64_t sym_id);
+/* ray_env_get_head for the planner's lowering of a call head, the same
+ * answer; `*framed` is false when no frame the lookup reads binds the name,
+ * so no lexical local does either (ray_env_has_lexical_local is false). */
+ray_t*    ray_env_get_query_head(int64_t sym_id, bool* framed);
 /* The name's global still holds the builtin registration put there (no
  * user write to it). */
 bool      ray_env_global_builtin(int64_t sym_id);
