@@ -335,7 +335,8 @@ static __attribute__((noinline, cold)) ray_t* env_frame_force(ray_scope_frame_t*
     f->vals[i] = ok ? concrete : NULL;
     if (f->slot_values)
         for (int32_t j = 0; j < f->slot_count; j++) {
-            int64_t sk = f->slot_names[j] < -1 ? -2 - f->slot_names[j] : f->slot_names[j];
+            int64_t sk = f->slot_names[j] < -1 && !RAY_WINDOW_IS_SPILL(f->slot_names[j])
+                ? -2 - f->slot_names[j] : f->slot_names[j];
             if (sk != key || f->slot_values[j] != lazy) continue;
             ray_release(lazy);                       /* the slot's ref */
             if (ok) ray_retain(concrete);
@@ -530,6 +531,45 @@ ray_t* ray_env_capture_locals(void) {
  * syms (env_reset_cached_syms). */
 static int64_t g_self_sym = -1;
 
+static ray_scope_frame_t* env_spill_frame(ray_t* rec);
+
+/* A compiled window's frame `f`: the names its scopes' spill frames hold
+ * (#2081), innermost first, are captured after the window's own, as the
+ * tree walker's closure captures the frames around it.  Appends to keys,
+ * *vals and the flags; NULL, or an error (owned), *vals then released or
+ * NULL. */
+static __attribute__((noinline, cold)) ray_t* env_capture_spills(ray_scope_frame_t* f, ray_t* keys, ray_t** vals,
+                                                                 uint8_t* fl, int64_t* nflags, bool outer,
+                                                                 bool* any_flag) {
+    int64_t* key_ids = (int64_t*)ray_data(keys);
+    for (int32_t s = f->slot_count - 1; s >= 0; s--) {
+        if (!RAY_WINDOW_IS_SPILL(f->slot_names[s])) continue;
+        ray_scope_frame_t* sf = env_spill_frame(f->slot_values[s]);
+        if (!sf) continue;
+        for (int32_t i = 0; i < sf->count; i++) {
+            if (!sf->vals[i] || sf->keys[i] == g_self_sym || ray_sym_is_private(sf->keys[i])) continue;
+            bool seen = false;
+            for (int64_t k = 0; k < keys->len && !seen; k++) seen = key_ids[k] == sf->keys[i];
+            if (seen) continue;
+            if (ray_is_lazy(sf->vals[i])) {
+                ray_t* concrete = env_frame_force(sf, i);
+                if (RAY_IS_ERR(concrete)) { ray_release(*vals); *vals = NULL; return concrete; }
+            }
+            key_ids[keys->len++] = sf->keys[i];
+            uint8_t r = outer ? 0 : sf->rows[i];
+            fl[(*nflags)++] = r;
+            if (r) *any_flag = true;
+            *vals = ray_list_append_take(*vals, sf->vals[i]);
+            if (!*vals || RAY_IS_ERR(*vals)) {
+                ray_t* e = *vals ? *vals : ray_error("oom", NULL);
+                *vals = NULL;
+                return e;
+            }
+        }
+    }
+    return NULL;
+}
+
 ray_t* ray_env_capture_locals_rows(ray_t** flags_out, uint32_t* serial_out) {
     if (flags_out) *flags_out = NULL;
     if (serial_out) *serial_out = 0;
@@ -602,6 +642,10 @@ ray_t* ray_env_capture_locals_rows(ray_t** flags_out, uint32_t* serial_out) {
                 ray_release(keys); if (flags) ray_release(flags);
                 return vals ? vals : ray_error("oom", NULL);
             }
+        }
+        if (RAY_UNLIKELY(f->slot_names != NULL)) {
+            ray_t* err = env_capture_spills(f, keys, &vals, fl, &nflags, outer, &any_flag);
+            if (err) { ray_release(keys); if (vals) ray_release(vals); if (flags) ray_release(flags); return err; }
         }
         if (f->kind == RAY_SCOPE_QUERY) outer = true;
         /* An eval window is the evaluated text's scope: what lies below it
@@ -2189,6 +2233,51 @@ void ray_env_mark_eval_window(void) {
         __VM->scope_stack[__VM->scope_depth - 1].eval_window = 1;
 }
 
+/* The binding of `name` in spill frame f, its key's index, or -1. */
+static int32_t env_spill_key(const ray_scope_frame_t* f, int64_t name) {
+    for (int32_t k = 0; k < f->count; k++)
+        if (f->keys[k] == name && f->vals[k]) return k;
+    return -1;
+}
+
+/* A window's frame `w` bound from its slots, where a `do`'s spill frame is
+ * pushed (#2081): a name that frame binds, with no bound slot of the name
+ * inside the `do`, is the `do`'s binding there, and the outer slot's value
+ * the window bound would hide it.  The window leaves the name to the spill
+ * frame, below it, where a read in the text and a write by name find it.
+ * Ends the bind as ray_env_scope_bind does, which met the window's
+ * RAY_WINDOW_DO_TAG(first), its last sym: the `do`s' spill slots are at
+ * first and after. */
+static __attribute__((noinline, cold)) ray_err_t env_bind_do_window(const int64_t* syms, int32_t n,
+                                                                    ray_t** slots, uint8_t* rows,
+                                                                    int32_t first) {
+    ray_scope_frame_t* w = &__VM->scope_stack[__VM->scope_depth - 1];
+    w->slot_values = slots;
+    w->slot_names = syms;
+    w->slot_rows = rows;
+    w->slot_count = n;
+    bool pushed = false;
+    for (int32_t j = first; j < n && !pushed; j++) pushed = syms[j] == RAY_WINDOW_SPILL && slots[j];
+    for (int32_t k = pushed ? w->count - 1 : -1; k >= 0; k--) {
+        int64_t key = w->keys[k];
+        for (int32_t j = n - 1; j >= 0; j--) {
+            int64_t s = syms[j];
+            if (s == RAY_WINDOW_SPILL) {
+                ray_scope_frame_t* sf = env_spill_frame(slots[j]);
+                if (sf && env_spill_key(sf, key) >= 0) {
+                    (void)env_frame_bind_rows(w, key, NULL, 0);
+                    break;
+                }
+                continue;
+            }
+            if (s < -1 && !RAY_WINDOW_IS_SPILL(s)) s = -2 - s;
+            if (s == key && slots[j]) break;   /* a slot inside the `do`, bound: the window's */
+        }
+    }
+    w->table_from = w->count;
+    return RAY_OK;
+}
+
 /* Materialize compiled-lambda locals into a fresh scope frame — the
  * compiled counterpart of call_lambda's tree-walk frame.  A runtime
  * special form re-evaluates its argument ASTs via ray_eval, which
@@ -2209,7 +2298,17 @@ ray_err_t ray_env_scope_bind(const int64_t* syms, int32_t n, ray_t** slots,
          * slot a nested `do` hides comes as -2 - name (#2060): bound, then
          * replaced by the hiding slot's value when that one is bound. */
         int64_t sym = syms[i];
-        if (sym < 0) sym = sym == -1 ? -1 : -2 - sym;
+        if (sym < 0) {
+            /* RAY_WINDOW_SPILL, _SPILL_FN or _DO_TAG(0 to 255): INT64_MIN
+             * + 0 to 258 */
+            uint64_t marker = (uint64_t)sym ^ ((uint64_t)1 << 63);
+            if (RAY_UNLIKELY(marker <= 258)) {
+                if (marker >= 3)   /* the last: a `do`'s window */
+                    return env_bind_do_window(syms, n, slots, rows, (int32_t)(marker - 3));
+                continue;
+            }
+            sym = sym == -1 ? -1 : -2 - sym;
+        }
         if (sym < 0 || !slots[i]) continue;
         ray_err_t e = ray_env_set_local_rows(sym, slots[i], rows ? rows[i] : 0);
         if (e != RAY_OK && e != RAY_ERR_RESERVED) {
@@ -2222,15 +2321,10 @@ ray_err_t ray_env_scope_bind(const int64_t* syms, int32_t n, ray_t** slots,
     f->slot_names = syms;
     f->slot_rows = rows;
     f->slot_count = n;
+    f->table_from = f->count;   /* a lexical frame's: the count bound (env_spill_window) */
     return RAY_OK;
 }
 
-/* Sync the materialized frame back into the slots and pop it.  Only
- * syms from the compiler's table sync — a `let` inside the dynamic
- * eval that introduced a name the compiler never saw has no slot to
- * land in (the tree walker would keep it in the lambda frame; compiled
- * code drops it with this frame — names must be introduced lexically
- * for the compiler to allocate a slot, same as before). */
 /* Whether a slot before i that a nested `do` hides, of slot i's name, is
  * bound (#2060). */
 static bool env_hidden_bound(const int64_t* syms, int32_t i, ray_t** slots) {
@@ -2239,21 +2333,43 @@ static bool env_hidden_bound(const int64_t* syms, int32_t i, ray_t** slots) {
     return false;
 }
 
+/* Whether a `do`'s spill slot follows slot i among the n (#2081). */
+static bool env_do_spill_after(const int64_t* syms, int32_t i, int32_t n) {
+    for (int32_t j = i + 1; j < n; j++)
+        if (syms[j] == RAY_WINDOW_SPILL) return true;
+    return false;
+}
+
 /* The window's binding at k of slot i's name differs from the slot: the
  * slot takes it.  Unless slot i is unbound, a slot the `do` hides is bound
  * and no `let` in the window bound the name (env_frame_let): then the
  * binding is the one the window's bind took from the hidden slot (#2060),
  * and a write to it by name went to that slot (ray_env_target_set), so
- * slot i stays unbound and a later read or write still reaches it. */
+ * slot i stays unbound and a later read or write still reaches it.  And
+ * unless a `let` in the window bound the name and slot i is outside an
+ * open `do` that may bind it (a RAY_WINDOW_SPILL slot follows): then the
+ * binding is the `do`'s, which the spill frame keeps: the frame's
+ * table_from is set to -1, so the sync calls env_spill_window. */
 static __attribute__((noinline)) void env_sync_slot(ray_scope_frame_t* f, int32_t k, const int64_t* syms,
                                                     int32_t i, ray_t** slots) {
     if (!slots[i] && env_hidden_bound(syms, i, slots) && !env_frame_let(f, k, syms[i])) return;
+    if (env_frame_let(f, k, syms[i]) && env_do_spill_after(syms, i, f->slot_count)) {
+        f->table_from = -1;
+        return;
+    }
     ray_retain(f->vals[k]);
     if (slots[i]) ray_release(slots[i]);
     slots[i] = f->vals[k];
 }
 
-void ray_env_scope_sync(const int64_t* syms, int32_t n, ray_t** slots) {
+/* Sync the materialized frame back into the slots and pop it.  Only
+ * syms from the compiler's table sync.  A `let` inside the window of a
+ * name the compiler gave no slot is kept, when the window's syms carry a
+ * RAY_WINDOW_SPILL slot, in that scope's spill frame (env_spill_window,
+ * #2081); in a scope with no window that can bind such a name the window
+ * has none and the name goes with this frame. */
+static ray_t* env_spill_window(const int64_t* syms, int32_t n, ray_t** slots);
+ray_t* ray_env_scope_sync(const int64_t* syms, int32_t n, ray_t** slots) {
     if (__VM->scope_depth > 0) {
         ray_scope_frame_t* f = &__VM->scope_stack[__VM->scope_depth - 1];
         for (int32_t i = 0; i < n; i++) {
@@ -2264,8 +2380,148 @@ void ray_env_scope_sync(const int64_t* syms, int32_t n, ray_t** slots) {
                 break;
             }
         }
+        /* a name bound in the window beyond those bound for it, or a `do`'s
+         * binding (env_sync_slot) */
+        if (f->count > f->table_from) return env_spill_window(syms, n, slots);
     }
     ray_env_pop_scope();
+    return NULL;
+}
+
+/* A `return` the tree walker ran in the compiled frame whose slots are
+ * `slots` ends it: pop the scope frames it and the windows in it pushed,
+ * down to `base` or to a spill frame of a calling frame (whose slots lie
+ * below), which its caller still reads. */
+void ray_env_unwind_return(ray_t** slots, int32_t base) {
+    while (__VM->scope_depth > base) {
+        const ray_scope_frame_t* f = &__VM->scope_stack[__VM->scope_depth - 1];
+        /* a spill frame is the one lexical frame with a serial, its id */
+        if (f->kind == RAY_SCOPE_LEXICAL && f->serial && f->spill_owner < slots) break;
+        ray_env_pop_scope();
+    }
+}
+
+/* The frame a compiled scope's windows spill into: slots[spill] holds its
+ * depth and spill id, the frame's serial (an I64 pair), NULL before the
+ * first spill. */
+static ray_scope_frame_t* env_spill_frame(ray_t* rec) {
+    if (!rec || rec->type != RAY_I64 || rec->len != 2) return NULL;
+    const int64_t* r = (const int64_t*)ray_data(rec);
+    if (r[0] < __VM->scope_base || r[0] >= __VM->scope_depth) return NULL;
+    ray_scope_frame_t* f = &__VM->scope_stack[r[0]];
+    return f->kind == RAY_SCOPE_LEXICAL && f->serial == (uint32_t)r[1] ? f : NULL;
+}
+
+/* A window of a scope with a spill slot ends (#2081): a name a `let` in it
+ * bound that no slot of the scope holds stays bound, as the tree walker's
+ * frame keeps it, in the scope's spill frame, pushed on the first such
+ * name.  Code compiled after the window resolves it there, through the
+ * frames, as later windows and the functions it calls do.  However many
+ * names the window bound, each is kept; NULL, or the error (owned) when
+ * memory or the scope depth runs out, the window's frame popped either
+ * way. */
+static __attribute__((noinline, cold)) ray_t* env_spill_window(const int64_t* syms, int32_t n, ray_t** slots) {
+    ray_scope_frame_t* w = &__VM->scope_stack[__VM->scope_depth - 1];
+    int32_t spill = -1;
+    for (int32_t i = 0; i < n; i++)
+        if (RAY_WINDOW_IS_SPILL(syms[i])) spill = i;
+    if (spill < 0) { ray_env_pop_scope(); return NULL; }   /* the name goes with the frame */
+    bool in_do = syms[spill] == RAY_WINDOW_SPILL;
+    if (g_self_sym < 0) g_self_sym = ray_sym_intern("self", 4);
+    /* the names kept, at most all the frame's: in place below 64 */
+    int64_t keys_in[64];
+    ray_t* vals_in[64];
+    uint8_t rows_in[64];
+    int64_t* keys = keys_in;
+    ray_t** vals = vals_in;
+    uint8_t* rows = rows_in;
+    void* heap = NULL;
+    if (w->count > 64) {
+        heap = ray_sys_alloc((size_t)w->count * (sizeof(int64_t) + sizeof(ray_t*) + 1));
+        if (!heap) { ray_env_pop_scope(); return ray_error("oom", NULL); }
+        keys = heap;
+        vals = (ray_t**)(keys + w->count);
+        rows = (uint8_t*)(vals + w->count);
+    }
+    int32_t nk = 0;
+    for (int32_t k = 0; k < w->count; k++) {
+        int64_t key = w->keys[k];
+        if (key == g_self_sym || !w->vals[k] || ray_sym_is_private(key)) continue;
+        /* a name with a slot keeps it, unless all its slots are outside
+         * the `do` and a `let` in the window bound it (env_sync_slot) */
+        int32_t slot = -1;
+        for (int32_t i = n - 1; i >= 0 && slot < 0; i--) {
+            int64_t s = syms[i];
+            if (s < -1 && !RAY_WINDOW_IS_SPILL(s)) s = -2 - s;
+            if (s == key) slot = i;
+        }
+        if (slot >= 0 && !(in_do && slot < spill && env_frame_let(w, k, key))) continue;
+        keys[nk] = key;
+        vals[nk] = w->vals[k];
+        rows[nk] = w->rows[k];
+        ray_retain(vals[nk]);
+        nk++;
+    }
+    ray_env_pop_scope();
+    ray_t* err = NULL;
+    int32_t k = 0;
+    if (nk > 0) {
+        ray_scope_frame_t* f = env_spill_frame(slots[spill]);
+        if (!f || f != &__VM->scope_stack[__VM->scope_depth - 1]) {
+            static _Atomic(uint32_t) g_spill_ids;   /* unique across threads */
+            ray_t* rec = ray_vec_new(RAY_I64, 2);
+            ray_err_t pe = rec && !RAY_IS_ERR(rec) ? ray_env_push_scope() : RAY_ERR_OOM;
+            if (pe != RAY_OK) {
+                if (rec && !RAY_IS_ERR(rec)) ray_release(rec); else if (rec) ray_error_free(rec);
+                err = pe == RAY_ERR_OOM ? ray_error("oom", NULL) : ray_error("limit", "stack overflow");
+                k = nk;   /* nothing bound */
+            } else {
+                uint32_t next_id = atomic_fetch_add_explicit(&g_spill_ids, 1, memory_order_relaxed) + 1;
+                if (next_id == 0) next_id = 1;
+                f = &__VM->scope_stack[__VM->scope_depth - 1];
+                f->serial = next_id;   /* a lexical frame's: its spill id */
+                f->spill_owner = slots;
+                rec->len = 2;
+                ((int64_t*)ray_data(rec))[0] = __VM->scope_depth - 1;
+                ((int64_t*)ray_data(rec))[1] = next_id;
+                if (slots[spill]) ray_release(slots[spill]);
+                slots[spill] = rec;
+            }
+        }
+        for (; k < nk && !err; k++) {
+            ray_err_t le = ray_env_let_local_rows(keys[k], vals[k], rows[k]);
+            if (le != RAY_OK) err = ray_error(ray_err_code_str(le), NULL);
+        }
+    }
+    for (int32_t j = 0; j < nk; j++) ray_release(vals[j]);
+    if (heap) ray_sys_free(heap);
+    return err;
+}
+
+/* OP_CLEARENV of count 0: the scope whose spill slot is *slot
+ * ends, or starts again in a loop; its spill frame, and any left above it,
+ * are popped. */
+__attribute__((noinline)) void ray_env_spill_end(ray_t** slot) {
+    if (!*slot) return;
+    ray_scope_frame_t* f = env_spill_frame(*slot);
+    if (f) {
+        int32_t d = (int32_t)(f - __VM->scope_stack);
+        while (__VM->scope_depth > d) ray_env_pop_scope();
+    }
+    ray_release(*slot);
+    *slot = NULL;
+}
+
+int ray_env_spill_get(ray_t* rec, int64_t name, ray_t** out, uint8_t* rows) {
+    ray_scope_frame_t* f = rec ? env_spill_frame(rec) : NULL;
+    int32_t k = f ? env_spill_key(f, name) : -1;
+    if (k < 0) return 0;
+    ray_t* v = env_frame_read(f, k);
+    if (RAY_IS_ERR(v)) { *out = v; return -1; }
+    ray_retain(v);
+    *out = v;
+    *rows = f->rows[k];
+    return 1;
 }
 
 /* ---- Iteration ---- */
