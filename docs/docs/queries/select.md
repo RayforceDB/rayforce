@@ -392,10 +392,11 @@ global of the same name, so a global alias named like a column of the
 queried table is that column, not `in`: with a column `s` and
 `(set s in)`, `(s n [1 2])` and `(s 'x n)` call the column, a `type` error
 as `(s 0)` is, alone, beside other outputs, under `by:` and in an update
-alike. `in` and `not-in` themselves are taken by their names, as `+` is:
-over a table with a column named `in`, `(in 1 n)` is still the membership
-in a keyless select, an update and a `where:`; under `by:` the head is
-that column, a `type` error, as before.
+alike. `in` and `not-in` themselves are builtins, which a column of their
+name does not hide as a call's head, as it does not hide `+`: over a table
+with a column named `in`, `(in 1 n)` is the membership in a keyless select,
+an update, a `where:` and under `by:`
+([#2072](https://github.com/RayforceDB/rayforce/issues/2072)).
 
 ### Filtering with `where:`
 

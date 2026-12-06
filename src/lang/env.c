@@ -31,6 +31,7 @@
 #include "ops/ops.h"       /* ray_is_lazy, ray_lazy_materialize — lazy captures */
 #include "lang/eval.h"     /* ray_in_eval_fn, ray_not_in_fn: the member names */
 #include "mem/sys.h"
+#include "table/table.h"   /* ray_table_slot: a helper frame's columns */
 #include "mem/heap.h"   /* the cell marks: RAY_ATTR_STR_CELL and its kin */
 #include <stdatomic.h>
 #include <stdlib.h>
@@ -273,6 +274,7 @@ static void env_frame_unshadow(ray_scope_frame_t* f) {
 }
 
 static inline ray_t* env_global_lookup(int64_t sym_id);
+static bool env_global_is_builtin_registration(int64_t sym_id);
 
 /* `head` is one of the names frame `f`'s `let`s hide, until it is popped. */
 static void env_frame_note(ray_scope_frame_t* f, int64_t head) {
@@ -559,6 +561,12 @@ ray_t* ray_env_capture_locals_rows(ray_t** flags_out, uint32_t* serial_out) {
             if (seen) continue;
             key_ids[keys->len++] = f->keys[i];
             uint8_t r = outer ? 0 : f->rows[i];
+            /* a column of the innermost query (#2072): marked on a flag
+             * already set, so a closure keeps its flags as before */
+            if (r == 1 && (f->kind == RAY_SCOPE_QUERY ||
+                           (f->kind == RAY_SCOPE_CALL && f->table && i >= f->table_from) ||
+                           (i < 64 && ((f->colcap >> i) & 1))))
+                r |= RAY_CAP_COLUMN;
             fl[nflags++] = r;
             if (r) any_flag = true;
             if (ray_is_lazy(f->vals[i])) {
@@ -627,10 +635,16 @@ ray_err_t ray_env_push_capture(ray_t* capture, ray_t* flags, uint32_t serial) {
                       ? (const uint8_t*)ray_data(flags) : NULL;
     for (int64_t i = 0; i < keys->len; i++) {
         int64_t sym = ray_read_sym(ray_data(keys), i, RAY_SYM, keys->attrs);
-        ray_err_t err = ray_env_set_local_rows(sym, value_items[i], fl ? fl[i] : 0);
+        uint8_t r = fl ? fl[i] : 0;
+        ray_err_t err = ray_env_set_local_rows(sym, value_items[i], r & (uint8_t)~RAY_CAP_COLUMN);
         if (err != RAY_OK) {
             ray_env_pop_scope();
             return err;
+        }
+        if (r & RAY_CAP_COLUMN) {
+            ray_scope_frame_t* f = &__VM->scope_stack[__VM->scope_depth - 1];
+            int32_t at = f->count - 1;
+            if (at >= 0 && at < 64 && f->keys[at] == sym) f->colcap |= UINT64_C(1) << at;
         }
     }
     return RAY_OK;
@@ -727,6 +741,8 @@ static bool env_in_query_text(void) {
  * passed, returned, listed, captured, resolved) the name stays undefined,
  * so the object never reaches a binding, a closure or the serializer. */
 static ray_t* env_lookup_flat_impl(int64_t sym_id, uint8_t* rows, bool in_callee);
+static ray_t* env_get_impl(int64_t sym_id, bool in_callee);
+static ray_t* env_call_frame_value(ray_scope_frame_t* f, int64_t sym_id);
 ray_t* ray_env_query_only_head(int64_t sym_id) {
     for (int32_t i = 0; i < g_query_only_n; i++) {
         if (g_query_only[i].sym != sym_id) continue;
@@ -735,6 +751,91 @@ ray_t* ray_env_query_only_head(int64_t sym_id) {
         return g_query_only[i].fn;
     }
     return NULL;
+}
+
+/* A call head whose name binds a value a query gave it, a column, its
+ * cell or its group's rows, an output or a local of the query's text,
+ * while the name's global still holds the builtin registration put there:
+ * the builtin, owned, which wins over the column in head position on every
+ * route, as an aggregate's name does on the planned one (#2072).  NULL
+ * when the name is a function's parameter, a `let` of a lambda's body or a
+ * value a closure captured outside a query's columns (a lexical local keeps
+ * what it means), a global, or a
+ * user's global (which a column hides, #2070).  `in_callee` as for the
+ * lookup the head made.  Asked only once the head was found not callable,
+ * so a call whose head is callable pays nothing. */
+ray_t* ray_env_head_builtin(int64_t sym_id, bool in_callee) {
+    if (!__VM || ray_sym_is_dotted(sym_id)) return NULL;
+    bool column = false;
+    for (int32_t d = __VM->scope_depth - 1; d >= __VM->scope_base; d--) {
+        ray_scope_frame_t* f = &__VM->scope_stack[d];
+        if (f->lexical) in_callee = true;
+        if (f->eval_window && in_callee) continue;
+        int32_t i = 0;
+        while (i < f->count && f->keys[i] != sym_id) i++;
+        if (i < f->count) {
+            column = f->kind == RAY_SCOPE_QUERY ||
+                     (f->kind == RAY_SCOPE_CALL && f->table && i >= f->table_from) ||
+                     (i < 64 && ((f->colcap >> i) & 1));
+            break;
+        }
+        if (f->eval_window) in_callee = true;
+        if (f->kind == RAY_SCOPE_CALL) {
+            column = f->table && f->table->type == RAY_TABLE && ray_table_slot(f->table, sym_id);
+            break;
+        }
+    }
+    if (!column || !env_global_is_builtin_registration(sym_id)) return NULL;
+    ray_t* fn = env_global_lookup(sym_id);
+    if (fn) ray_retain(fn);
+    return fn;
+}
+
+/* ray_env_get for a call's head: what the name is bound to, or, when
+ * that is a query's column (no function), the builtin of that name that
+ * wins over it in head position (ray_env_head_builtin).  Borrowed. */
+ray_t* ray_env_get_head(int64_t sym_id) {
+    /* The walk of env_lookup_flat_impl, which a head found outside the
+     * frames, or found callable, leaves at that: only a value no function
+     * that a frame holds asks whether it is a column (#2072). */
+    if (__VM) {
+        bool in_callee = false;
+        for (int32_t d = __VM->scope_depth - 1; d >= __VM->scope_base; d--) {
+            ray_scope_frame_t* f = &__VM->scope_stack[d];
+            if (f->lexical) in_callee = true;
+            if (f->eval_window && in_callee) continue;
+            ray_t* v = NULL;
+            for (int32_t i = 0; i < f->count; i++)
+                if (f->keys[i] == sym_id) { v = f->vals[i]; goto found; }
+            if (f->eval_window) in_callee = true;
+            if (f->kind == RAY_SCOPE_CALL) {
+                v = env_call_frame_value(f, sym_id);
+                if (v) goto found;
+                break;
+            }
+            continue;
+        found:
+            if (RAY_UNLIKELY(v && (uint8_t)(v->type - RAY_LAMBDA) > RAY_VARY - RAY_LAMBDA)) {
+                ray_t* fn = ray_env_head_builtin(sym_id, false);
+                if (fn) { ray_release(fn); return fn; }   /* the global keeps it alive */
+            }
+            return v;
+        }
+    }
+    ray_t* g = env_global_lookup(sym_id);
+    if (g || !ray_sym_is_dotted(sym_id)) return g;
+    return env_get_impl(sym_id, false);   /* a dotted path */
+}
+
+bool ray_env_global_builtin(int64_t sym_id) {
+    return env_global_is_builtin_registration(sym_id);
+}
+
+ray_t* ray_env_builtin_global(int64_t sym_id) {
+    if (!env_global_is_builtin_registration(sym_id)) return NULL;
+    ray_t* fn = env_global_lookup(sym_id);
+    if (fn) ray_retain(fn);
+    return fn;
 }
 
 void ray_env_destroy(void) {
@@ -1322,6 +1423,7 @@ ray_err_t env_frame_bind_at(ray_scope_frame_t* f, int64_t sym_id, ray_t* val, ui
             if (at) *at = val ? i : -1;
             if (val == NULL) {
                 f->noted = 0;   /* the keys after it shift */
+                f->colcap = 0;
                 if (f->vals[i]) ray_release(f->vals[i]);
                 for (int32_t j = i; j + 1 < f->count; j++) {
                     f->keys[j] = f->keys[j + 1];
@@ -1922,6 +2024,7 @@ static ray_err_t env_push_scope(uint8_t kind) {
     f->n_shadows = 0;
     f->shadows_cap = RAY_FRAME_SHADOWS;
     f->noted = 0;
+    f->colcap = 0;
     if (kind == RAY_SCOPE_QUERY) {
         if (++g_query_serial == 0) ++g_query_serial;   /* never 0 */
         f->serial = g_query_serial;

@@ -1,0 +1,28 @@
+;; @requires: posix
+;; #2072 over a splayed and a parted table: a builtin's name as a call's
+;; head is the builtin over a column of that name, as over an in-memory
+;; table (issue_2072.rfl); the column used as a value is the column.  A
+;; parted table's partition column, date, no longer hides the date builtin.
+(.sys.exec "rm -rf /tmp/rfl_issue_2072")
+(set T1 (table [n g reverse +] (list [1 2 3] ['p 'q 'p] [10 20 30] [4 5 6])))
+(set T2 (table [n g reverse +] (list [4 5] ['q 'p] [40 50] [7 8])))
+(.db.splayed.set "/tmp/rfl_issue_2072/s/" T1 "/tmp/rfl_issue_2072/s.sym")
+(set S (.db.splayed.get "/tmp/rfl_issue_2072/s/" "/tmp/rfl_issue_2072/s.sym"))
+(at (select {r: (reverse n) from: S}) 'r) -- [3 2 1]
+(at (select {r: (reverse n) from: S by: g}) 'r) -- (list [3 1] [2])
+(at (select {r: (+ n 1) from: S by: g}) 'r) -- (list [2 4] [3])
+(at (select {r: (+ reverse 1) from: S}) 'r) -- [11 21 31]
+(at (select {r: ((fn [v] (reverse v)) n) from: S}) 'r) -- [3 2 1]
+(.db.splayed.set "/tmp/rfl_issue_2072/p/2024.01.01/t/" T1 "/tmp/rfl_issue_2072/p/.sym")
+(.db.splayed.set "/tmp/rfl_issue_2072/p/2024.01.02/t/" T2 "/tmp/rfl_issue_2072/p/.sym")
+(set P (.db.parted.get "/tmp/rfl_issue_2072/p" 't))
+(at (select {r: (reverse n) from: P}) 'r) -- [5 4 3 2 1]
+(at (select {r: (reverse n) from: P where: (> n 3)}) 'r) -- [5 4]
+(at (select {r: (+ n 1) from: P by: g asc: g}) 'r) -- (list [2 4 6] [3 5])
+(at (select {r: (count (reverse n)) from: P by: g asc: g}) 'r) -- [3 2]
+(at (select {r: (+ reverse 1) from: P where: (> n 3)}) 'r) -- [41 51]
+;; the partition column is date; (date 0) is today's date on every route
+(at (select {r: (== (date 0) (date 0)) from: P where: (> n 3)}) 'r) -- [true true]
+(count (at (select {r: (date 0) from: P by: g}) 'r)) -- 2
+(at (select {r: (count date) from: P}) 'r) -- [5]
+(.sys.exec "rm -rf /tmp/rfl_issue_2072")

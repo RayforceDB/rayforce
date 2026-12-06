@@ -3,7 +3,8 @@
 Rayfall reads a name from the nearest binding visible at that expression. A
 parameter or `let` binding hides a global of the same name. Inside a query, a
 source column also hides a global; a parameter or `let` binding can in turn hide
-that column.
+that column. A builtin's name as a call's head is the exception: a column of
+that name does not hide the builtin there (see [Names in queries](#names-in-queries)).
 
 ## Global and local bindings
 
@@ -119,8 +120,27 @@ parameter to a helper. A local parameter or `let` named like a column hides
 that column. A call's head is the function its name holds, as outside a
 query: an aggregate is an aggregate under any name (an alias, a parameter, a
 `let`), and a name rebound to another function is that function. A column
-named like a builtin (`count`, `max`, `first`) does not hide the builtin a
-head names. A helper's body sees the source columns the same way, whether the
+named like a builtin (`count`, `max`, `first`, `+`, `in`, `reverse`,
+`distinct`, `if`) does not hide the builtin a head names, on every route: a
+keyless `select`, an `update`, a `where:`, the outputs and keys of `by:`,
+over in-memory, splayed and parted tables (whose partition column `date`
+does not hide `date`), inside a helper the query calls, inlined or not, and
+inside a lambda written in the query, which captures the column. An output
+named like a builtin does not hide it either. Everything else about the
+column stays: used as a value, `(+ reverse 1)` or `(count reverse)`, the name
+is the column; a user's global, an alias of a builtin included
+(`(set rv reverse)`), stays hidden by a column of its name
+([#2070](https://github.com/RayforceDB/rayforce/issues/2070)); and a
+parameter or `let` of the name is what it holds, called as the head
+([#2072](https://github.com/RayforceDB/rayforce/issues/2072)):
+
+```lisp
+(set t (table [n g reverse] (list [1 2 3] ['p 'q 'p] [10 20 30])))
+(select {r: (reverse n) from: t by: g})   ; r is (list [3 1] [2])
+(select {r: (+ reverse 1) from: t})       ; r is [11 21 31]
+```
+
+A helper's body sees the source columns the same way, whether the
 query calls it directly or a higher-order builtin such as `map`, `fold` or
 `scan` calls it, and whether it is named or fetched at run time:
 

@@ -85,8 +85,9 @@
 ;; arithmetic over vector columns is a vector: its sort still takes the shortcut
 (at (select {n: (count (asc (+ v 1))) from: TA by: k}) 'n) -- [2 3]
 (at (select {n: (count (desc (* v 2.0))) from: TA by: k}) 'n) -- [2 3]
-;; a column named like the verb is the column, as evaluation reads it in the
-;; select: no verb, so no shortcut, and the call raises as it does keyless
+;; a column named like a user's alias of the verb is the column, as
+;; evaluation reads it in the select: no verb, so no shortcut, and the call
+;; raises as it does keyless
 (set up1846 asc)
 (set TC (table [k v up1846] (list [0 0 1 1] [3 1 2 4] [10 20 30 40])))
 (set TC2 (table [k v asc] (list [0 0 1 1] [3 1 2 4] [10 20 30 40])))
@@ -94,9 +95,11 @@
 (select {from: TC by: k r: (first (up1846 v))}) !- type
 (select {from: TC by: k r: (count (up1846 v))}) !- type
 (select {from: TC by: k r: (last (up1846 v))}) !- type
-(select {from: TC2 r: (count (asc v))}) !- type
-(select {from: TC2 by: k r: (first (asc v))}) !- type
-(select {from: TC2 by: k r: (count (asc v))}) !- type
+;; a column named like the verb itself does not hide it as a call's head
+;; (#2072): the shortcut stands, as over TA
+(at (select {from: TC2 r: (count (asc v))}) 'r) -- [4]
+(at (select {from: TC2 by: k r: (first (asc v))}) 'r) -- [1 2]
+(at (select {from: TC2 by: k r: (count (asc v))}) 'r) -- [2 2]
 ;; a column named like the aggregate does not hide it (#1814): the shortcut stands
 (set TC3 (table [k v count] (list [0 0 1 1] [3 1 2 4] [10 20 30 40])))
 (at (select {from: TC3 by: k r: (count (asc v))}) 'r) -- [2 2]
@@ -127,12 +130,14 @@
 ((fn [med] (at (select {r: (med v) from: T44 by: k}) 'r)) avg) -- [3.0 4.0]
 (at (select {r: (mn1844 a b) from: T44}) 'r) -- [1 2 3 1 2]
 ((fn [min] (at (select {r: (min a b) from: T44}) 'r)) max) -- [4 5 6 8 9]
-;; distinct is no aggregate: a column named like it, or like an alias of it,
-;; is the column, so no distinct count, and the call raises as it does keyless
+;; distinct is no aggregate: a column named like an alias of it is the
+;; column, so no distinct count, and the call raises as it does keyless
 (set dst1844 distinct)
 (set TD44 (table [k v dst1844] (list [0 0 1 1 1] [3 3 2 5 5] [1 2 3 4 5])))
 (set TD45 (table [k v distinct] (list [0 0 1 1 1] [3 3 2 5 5] [1 2 3 4 5])))
 (select {r: (count (dst1844 v)) from: TD44}) !- type
 (select {r: (count (dst1844 v)) from: TD44 by: k}) !- type
-(select {r: (count (distinct v)) from: TD45}) !- type
-(select {r: (count (distinct v)) from: TD45 by: k}) !- type
+;; a column named distinct does not hide the builtin as a call's head
+;; (#2072): the distinct count, as over a table without that column
+(at (select {r: (count (distinct v)) from: TD45}) 'r) -- [3]
+(at (select {r: (count (distinct v)) from: TD45 by: k}) 'r) -- [1 2]

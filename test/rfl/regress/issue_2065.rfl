@@ -53,9 +53,8 @@
 ;; name hides the column
 (at (select {r: (s 1 n) from: (table [n] (list [1 2 3]))}) 'r) -- [true true true]
 ((fn [s] (at (select {r: (s 1 n) from: u}) 'r)) in) -- [true false false]
-;; in and not-in themselves are taken by name, as + is: a column named in
-;; or not-in leaves them as on dev, and only a one-argument call is the
-;; column's
+;; in and not-in themselves are builtins, which a column of their name
+;; does not hide as a call's head (#2072), as + is not hidden
 (set ui (table [in n] (list [1 2 3] [1 2 3])))
 (set un (table [not-in n] (list [1 2 3] [1 2 3])))
 (at (select {r: (in 1 n) from: ui}) 'r) -- [true true true]
@@ -68,7 +67,8 @@
 (at (select {r: (count (in 1 n)) by: n from: ui}) 'r) -- [1 1 1]
 (at (select {r: (not-in 1 n) from: un}) 'r) -- [false false false]
 (at (select {r: (not-in (max n) n) n: n from: un}) 'r) -- [false false false]
-;; under by: the head in is the column, a type error, as on dev
-(at (select {r: (in 1 n) by: n from: ui}) 'r) !- type
-(at (select {r: (in 0) from: ui}) 'r) !- type
+;; under by: too, the head in is the builtin, not the column of its name
+;; (#2072): each group's membership; one argument is in's arity error
+(at (select {r: (in 1 n) by: n from: ui}) 'r) -- [true false false]
+(at (select {r: (in 0) from: ui}) 'r) !- arity
 ((fn [in] (at (select {r: (in 1 n) from: ui}) 'r)) in) -- [true false false]

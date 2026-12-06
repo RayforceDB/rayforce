@@ -64,7 +64,10 @@ zc -- 10
 (at (select {from: T r: (first ((do (set zz 1) (at D 'r)) i))}) 'r) -- [10]
 (at (select {from: T r: (first ((at D (first g)) i))}) 'r) !- type
 (at (select {from: T r: (first ((at D 'nope) i))}) 'r) !- type
-(at (select {from: (table [reverse i] (list [1 2 3] [4 5 6])) r: (first ((at D 'r) i))}) 'r) -- [4]
+;; a column named reverse does not hide the builtin as a call's head (#2072):
+;; the head reverse D gives is written as that name, as over any table
+(at (select {from: (table [reverse i] (list [1 2 3] [4 5 6])) r: (first ((at D 'r) i))}) 'r) -- [6]
+(at (select {from: (table [reverse i] (list [1 2 3] [4 5 6])) r: (first (reverse i))}) 'r) -- [6]
 ;; a head that reads a name the select binds, an output before or after it
 ;; or a let, is left as written: early, that name would be its global
 (set DV (dict ['rv 'as] (list reverse asc)))

@@ -1203,6 +1203,30 @@ static ray_t* vm_baked_head(int64_t* site, uint8_t* rows) {
     return val;
 }
 
+/* A compiled call's head, at the call opcode at ip, gave a value no call
+ * takes: when the head is a name (the compiler kept it against the opcode)
+ * that found a query's column, the builtin of that name, owned, which wins
+ * over the column in head position (ray_env_head_builtin, #2072); NULL
+ * otherwise.  Reached only past every callable head. */
+static __attribute__((noinline, cold)) ray_t* vm_head_builtin(ray_t* fn, int32_t ip) {
+    int kind = RAY_BC_HEAD_NAME;
+    int64_t name = fn && fn->type == RAY_LAMBDA ? ray_bc_head(LAMBDA_BC(fn), ip, &kind) : 0;
+    if (!name || kind == RAY_BC_HEAD_LOCAL) return NULL;   /* a parameter or a `let` is what it holds */
+    if (kind == RAY_BC_HEAD_NAME) return ray_env_head_builtin(name, true);
+    /* a capture: only one of a query's column, while that query is the
+     * innermost one, as the tree walker's frame holds it (colcap) */
+    ray_t* cap = LAMBDA_CLOSURE(fn);
+    ray_t* flags = LAMBDA_CAPROWS(fn);
+    ray_t* keys = cap && cap->type == RAY_DICT ? ray_dict_keys(cap) : NULL;
+    if (!keys || keys->type != RAY_SYM || !flags || flags->type != RAY_U8 || flags->len != keys->len ||
+        !LAMBDA_CAPQ(fn) || LAMBDA_CAPQ(fn) != ray_env_query_serial())
+        return NULL;
+    for (int64_t k = 0; k < keys->len; k++)
+        if (ray_read_sym(ray_data(keys), k, RAY_SYM, keys->attrs) == name)
+            return (((const uint8_t*)ray_data(flags))[k] & RAY_CAP_COLUMN) ? ray_env_builtin_global(name) : NULL;
+    return NULL;
+}
+
 /* A compiled call's head is not callable.  The compiler kept the name the
  * head was against the call opcode at ip: a name holding a symbol says so
  * (#2012). */
@@ -6257,6 +6281,96 @@ static inline void vm_exec_put(ray_t* vm_block) {
  * code in an unrelated object grew or shrank.  How much depends on the
  * machine: on one box an 896-byte shift cost 5-10% on VM-bound loops; a
  * second measurement saw under 2% on the same loops and 4-6% on others. */
+/* What vm_call_not_callable answers: the value, and whether it carries the
+ * query's rows.  Two registers, no memory. */
+typedef struct { ray_t* val; uint8_t rows; } vm_head_call_t;
+
+static __attribute__((noinline, cold)) vm_head_call_t vm_call_not_callable(ray_t* head, ray_t* fn, int32_t ip,
+                                                                          ray_t** args, const uint8_t* rows,
+                                                                          int32_t n) {
+    bool out_rows = false;
+    ray_t* b = vm_head_builtin(fn, ip);
+    if (!b) {
+        for (int32_t i = 0; i < n; i++) ray_release(args[i]);
+        return (vm_head_call_t){ vm_head_not_callable(head, fn, ip), 0 };
+    }
+    ray_t* r = NULL;
+    uint8_t any = 0;
+    for (int32_t i = 0; i < n; i++) any = vrows_join(any, rows[i]);
+    /* the arms of the general call (op_callf_n), counts included */
+    if (fn_is_restricted(b)) {
+        for (int32_t i = 0; i < n; i++) ray_release(args[i]);
+        r = ray_error("access", "restricted");
+    } else if (b->type == RAY_UNARY && n == 2 &&
+               unary_binary_overload((ray_unary_fn)(uintptr_t)b->i64)) {
+        ray_binary_fn binary = unary_binary_overload((ray_unary_fn)(uintptr_t)b->i64);
+        for (int32_t i = 0; i < 2; i++) {
+            if (args[i] && ray_is_lazy(args[i])) {
+                args[i] = ray_lazy_materialize(args[i]);   /* consumes the argument */
+                if (!args[i] || RAY_IS_ERR(args[i])) {
+                    r = args[i] ? args[i] : ray_error("type", "call: an argument answered no value");
+                    ray_release(args[1 - i]);
+                    ray_release(b);
+                    return (vm_head_call_t){ r, 0 };
+                }
+            }
+        }
+        r = (is_collection(args[0]) || is_collection(args[1]))
+            ? minmax_map(binary, args[0], args[1]) : binary(args[0], args[1]);
+        ray_release(args[0]);
+        ray_release(args[1]);
+    } else if ((b->type == RAY_UNARY && n != 1) ||
+               (b->type == RAY_BINARY && n != 2 &&
+                !(n > 2 && (ray_binary_fn)(uintptr_t)b->i64 == (ray_binary_fn)ray_concat_fn &&
+                  ray_active_query_table()))) {
+        for (int32_t i = 0; i < n; i++) ray_release(args[i]);
+        r = ray_sig_arity(ray_fn_name(b), b->type == RAY_UNARY ? "1" : "2", n);
+    } else if (b->type == RAY_BINARY && n > 2) {
+        /* a query's concat of several operands, left to right (#1592) */
+        uint8_t acc_rows = rows[0] == 1;
+        r = args[0];
+        for (int32_t i = 1; i < n; i++) {
+            uint8_t step_rows = 0;
+            if (!r || RAY_IS_ERR(r)) { ray_release(args[i]); continue; }
+            r = vm_call_binary(b, r, args[i], acc_rows, rows[i] == 1, &step_rows);
+            acc_rows = step_rows ? 1 : 0;
+        }
+        out_rows = acc_rows == 1;
+    } else if (b->type == RAY_BINARY && n == 2) {
+        uint8_t out = 0;
+        r = vm_call_binary(b, args[0], args[1], rows[0], rows[1], &out);   /* consumes both */
+        out_rows = out == 1;
+    } else if (b->type == RAY_UNARY && n == 1) {
+        ray_t* a = args[0];
+        if (!(b->attrs & RAY_FN_LAZY_AWARE) && a && ray_is_lazy(a)) {
+            a = ray_lazy_materialize(a);   /* consumes the argument */
+            if (!a || RAY_IS_ERR(a)) { ray_release(b); return (vm_head_call_t){ a ? a : ray_error("type", "lambda: a lazy argument answered no value"), 0 }; }
+        }
+        uint8_t ar[1] = { rows[0] };
+        r = (b->attrs & RAY_FN_ROWWISE) ? rowwise_apply(RAY_UNARY, (void*)(uintptr_t)b->i64, &a, ar, 1) : NULL;
+        bool done = r != NULL;
+        if (!r && rows[0] == 1 && vm_fn_is_edge(b->i64))
+            r = ray_query_edge_value((void*)(uintptr_t)b->i64, a, rows[0]);
+        if (!r) r = vm_apply_unary(b, a);
+        ray_release(a);
+        out_rows = done || (rows[0] && vm_fn_rowwise(b));
+    } else if (b->type == RAY_VARY) {
+        ray_t* own[64];
+        for (int32_t i = 0; i < n; i++) own[i] = args[i];
+        if (!(b->attrs & RAY_FN_LAZY_AWARE)) {
+            r = materialize_owned_args(own, n);   /* releases them all on error */
+            if (r) { ray_release(b); return (vm_head_call_t){ r, 0 }; }
+        }
+        r = (b->attrs & RAY_FN_ROWWISE) ? rowwise_apply(RAY_VARY, (void*)(uintptr_t)b->i64, own, rows, n) : NULL;
+        bool done = r != NULL;
+        if (!r) r = ((ray_vary_fn)(uintptr_t)b->i64)(own, n);
+        for (int32_t i = 0; i < n; i++) ray_release(own[i]);
+        out_rows = done || (any && vm_fn_rowwise(b));
+    }
+    ray_release(b);
+    return (vm_head_call_t){ r, out_rows };
+}
+
 #if defined(__GNUC__) || defined(__clang__)
 __attribute__((aligned(4096)))
 #endif
@@ -7128,10 +7242,13 @@ unary_done:
             for (int32_t i = 0; i < n; i++) ray_release(fn_args[i]);
             break;
         }
-        default:
-            for (int32_t i = 0; i < n; i++) ray_release(fn_args[i]);
-            result = vm_head_not_callable(fn_obj, vm.fn, cf_at);
+        default: {
+            /* no function: the builtin a column's name hides, or the error */
+            vm_head_call_t hc = vm_call_not_callable(fn_obj, vm.fn, cf_at, fn_args, arg_rows, n);
+            result = hc.val;
+            rowwise_done = hc.rows;
             break;
+        }
         }
         if (RAY_UNLIKELY(prof_frame >= 0)) ray_callprof_exit(prof_frame);
         uint8_t result_rows = rowwise_done ? 1
@@ -7342,7 +7459,7 @@ op_bindcaps: {
         if (!val) continue;
         ray_retain(val);
         LOCAL(slot) = val;
-        LROWS(slot) = live ? ((uint8_t*)ray_data(flags))[at] : 0;
+        LROWS(slot) = live ? ((uint8_t*)ray_data(flags))[at] & (uint8_t)~RAY_CAP_COLUMN : 0;
     }
     DISPATCH();
 }
@@ -8603,12 +8720,20 @@ static ray_t* eval_impl(ray_t* obj, bool* summed) {
         ret = head; goto out;
     }
 
-    /* A head that evaluated to a symbol: the function it names, or the
-     * refusal of a name holding one (symbol_head_fn). */
-    if (head->type == -RAY_SYM) {
-        ray_t* r = NULL;
-        head = symbol_head_fn(obj, head, &r);
-        if (!head) { ret = r; goto out; }
+    if (RAY_UNLIKELY((uint8_t)(head->type - RAY_LAMBDA) > RAY_VARY - RAY_LAMBDA)) {
+        /* A name that found a query's column, which no call can take: the
+         * builtin of that name wins in head position (#2072). */
+        if (elems[0]->type == -RAY_SYM && !(elems[0]->attrs & ATTR_QUOTED)) {
+            ray_t* b = ray_env_head_builtin(elems[0]->i64, false);
+            if (b) { ray_release(head); head = b; }
+        }
+        /* A head that evaluated to a symbol: the function it names, or the
+         * refusal of a name holding one (symbol_head_fn). */
+        if (head->type == -RAY_SYM) {
+            ray_t* r = NULL;
+            head = symbol_head_fn(obj, head, &r);
+            if (!head) { ret = r; goto out; }
+        }
     }
 
     int64_t n = ray_len(obj);

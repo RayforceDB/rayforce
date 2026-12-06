@@ -4239,7 +4239,8 @@ static test_result_t test_eval_select_fill_dag_admission(void) {
     }
     ray_release(tbl);
 
-    /* A column named fill is the head on the evaluator: no lowering. */
+    /* A column named fill does not hide the builtin as a call's head
+     * (#2072): the call lowers as it does over any table. */
     tbl = ray_eval_str("(table [l fill] (list [1 0N] [9 9]))");
     TEST_ASSERT_NOT_NULL(tbl);
     TEST_ASSERT_FALSE(RAY_IS_ERR(tbl));
@@ -4249,26 +4250,28 @@ static test_result_t test_eval_select_fill_dag_admission(void) {
         ray_graph_t* g = ray_graph_new(tbl);
         TEST_ASSERT_NOT_NULL(g);
         ray_op_t* op = compile_expr_dag(g, expr);
-        TEST_ASSERT_FMT(!op || op->opcode != OP_IF, "(fill 7 l) beside a column fill lowered");
+        TEST_ASSERT_FMT(op && op->opcode == OP_IF, "(fill 7 l) beside a column fill not lowered");
         ray_graph_free(g);
         ray_release(expr);
     }
     ray_release(tbl);
 
-    /* So a select answers as the evaluator does, lowered fill or not: the
-     * head is the column, or an earlier output, named fill. */
-    static const char* const shadowed[] = {
-        "(select {r: (fill 7 l) from: (table [l fill] (list [1 0N 3 0N] [9 9 9 9]))})",
-        "(select {r: (fill 7.0 l) from: (table [l fill] (list [1 0N 3 0N] [9 9 9 9]))})",
-        "(select {fill: (* l 1) r: (fill 7 l) from: (table [l] (list [1 0N 3 0N]))})",
-        "(select {fill: (* l 1) r: (fill 7.0 l) from: (table [l] (list [1 0N 3 0N]))})",
+    /* So a select answers as fill over the column does, beside a column
+     * or an earlier output named fill: the head is the builtin, lowered
+     * or not (#2072). */
+    static const char* const named[] = {
+        "(at (select {r: (fill 7 l) from: (table [l fill] (list [1 0N 3 0N] [9 9 9 9]))}) 'r)",
+        "(at (select {r: (fill 7.0 l) from: (table [l fill] (list [1 0N 3 0N] [9 9 9 9]))}) 'r)",
+        "(at (select {fill: (* l 1) r: (fill 7 l) from: (table [l] (list [1 0N 3 0N]))}) 'r)",
+        "(at (select {fill: (* l 1) r: (fill 7.0 l) from: (table [l] (list [1 0N 3 0N]))}) 'r)",
     };
-    for (size_t k = 0; k < sizeof shadowed / sizeof *shadowed; k++) {
-        ray_t* sr = ray_eval_str(shadowed[k]);
-        TEST_ASSERT_FMT(sr && RAY_IS_ERR(sr), "%s: answered, want the head error", shadowed[k]);
-        ray_error_free(sr);
+    for (size_t k = 0; k < sizeof named / sizeof *named; k++) {
+        ray_t* sr = ray_eval_str(named[k]);
+        TEST_ASSERT_FMT(sr && !RAY_IS_ERR(sr) && sr->type == RAY_I64 && ray_len(sr) == 4 &&
+                        ((int64_t*)ray_data(sr))[1] == 7 && ((int64_t*)ray_data(sr))[3] == 7,
+                        "%s: want [1 7 3 7]", named[k]);
+        if (sr && RAY_IS_ERR(sr)) ray_error_free(sr); else if (sr) ray_release(sr);
     }
-    ray_error_clear();
 
     /* The answers, against fill over the column outside a select: rows a
      * left join left unmatched are null, every third row matched.  The
