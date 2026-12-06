@@ -5000,6 +5000,12 @@ static bool query_group_idx_applies(const ray_t* tbl) {
 static _Thread_local int64_t g_active_query_row       = -1;
 static _Thread_local ray_t*  g_active_query_row_tbl   = NULL;
 static _Thread_local int32_t g_active_query_row_depth = 0;
+/* The columns the per-row pass binds because the expression names them
+ * quoted, 's (collect_quoted_col_refs, #2043), so the literal reads the
+ * cell it bound; NULL when it binds none.  Saved and restored with the
+ * pass's other state. */
+typedef struct { const int64_t* syms; ray_t* const* cols; int n; } query_quoted_t;
+static _Thread_local const query_quoted_t* g_active_query_quoted = NULL;
 
 ray_t* ray_active_query_table(void) { return g_active_query_table; }
 bool ray_query_row_active(void) {
@@ -15396,9 +15402,42 @@ bool ray_query_expr_reads_rows(ray_t* expr) {
  * so `'price` reads what `price` reads wherever the expression is
  * evaluated.  Owned ref; NULL when no query is active or the name is not a
  * column of it. */
+/* A helper's cell of any column but a plain fixed-width one for row
+ * `row`, a string or symbol marked as the per-row pass marks the cells it
+ * binds (#2043): the
+ * call frame binding it clears the mark when the call returns
+ * (ray_env_pop_scope), so it leaves plain.  A LIST column's string is
+ * shared with it, so the mark goes on a copy. */
+static inline __attribute__((always_inline)) ray_t* helper_cell_marked(ray_t* col, int64_t row) {
+    int allocated = 0;
+    ray_t* cell = collection_elem(col, row, &allocated);
+    if (!cell || RAY_IS_ERR(cell)) return cell;
+    if (cell->type == -RAY_STR) {
+        if (!allocated) {
+            cell = ray_str(ray_str_ptr(cell), ray_str_len(cell));
+            if (!cell || RAY_IS_ERR(cell)) return cell ? cell : ray_error("oom", NULL);
+        }
+        cell->attrs |= RAY_ATTR_STR_CELL;
+        if (col->type == RAY_STR) cell->attrs |= RAY_ATTR_STR_COLCELL;
+        return cell;
+    }
+    if (!allocated) ray_retain(cell);
+    else if (cell->type == -RAY_SYM && col->type == RAY_SYM) cell->attrs |= RAY_ATTR_SYM_COLCELL;
+    return cell;
+}
+
+/* Is `col` a column of numbers, dates, times or GUIDs (RAY_BOOL through
+ * RAY_GUID), whose cells are never marked?  One compare. */
+static inline bool col_cells_plain(const ray_t* col) {
+    _Static_assert(RAY_BOOL == 1 && RAY_GUID == 11 && RAY_SYM == 12 && RAY_STR == 13,
+                   "the plain fixed-width types sit below RAY_SYM");
+    return (unsigned)(col->type - RAY_BOOL) < (unsigned)(RAY_SYM - RAY_BOOL);
+}
+
 /* What a helper's free name that is a source column stands for: the whole
  * column, or during a per-row evaluation the current row's cell, as the
- * query's own expressions see it.  Owned; NULL when `sym` is no column. */
+ * query's own expressions see it, a string or symbol marked
+ * (helper_cell_marked).  Owned; NULL when `sym` is no column. */
 ray_t* ray_query_helper_value(int64_t sym) {
     ray_t* src = ray_query_helper_table();
     if (!src || src->type != RAY_TABLE) return NULL;
@@ -15413,6 +15452,7 @@ ray_t* ray_query_helper_value(int64_t sym) {
         ray_env_query_scope_above(g_active_query_row_depth)) {
         ray_retain(col); return col;
     }
+    if (!col_cells_plain(col)) return helper_cell_marked(col, g_active_query_row);
     int allocated = 0;
     ray_t* cell = collection_elem(col, g_active_query_row, &allocated);
     if (!cell || RAY_IS_ERR(cell)) return cell;
@@ -15430,6 +15470,20 @@ int64_t ray_query_rows_len(void) {
     return ray_table_nrows(qt);
 }
 
+/* The cell the per-row pass bound this row for the quoted column name
+ * whose column is `col` (g_active_query_quoted), marked as it marks it
+ * (#2043), retained; NULL when it bound none for it. */
+static __attribute__((noinline, cold)) ray_t* literal_bound_cell(ray_t* col) {
+    const query_quoted_t* q = g_active_query_quoted;
+    for (int i = 0; i < q->n; i++) {
+        if (q->cols[i] != col) continue;
+        ray_t* bound = ray_env_frame_value(g_active_query_row_depth - 1, q->syms[i]);
+        if (bound) ray_retain(bound);
+        return bound;
+    }
+    return NULL;
+}
+
 ray_t* ray_active_query_literal(int64_t sym) {
     ray_t* qt = g_active_query_table;
     if (!qt || qt->type != RAY_TABLE) return NULL;
@@ -15442,6 +15496,12 @@ ray_t* ray_active_query_literal(int64_t sym) {
         g_active_query_row >= ray_len(col) ||
         ray_env_query_scope_above(g_active_query_row_depth)) {
         ray_retain(col); return col;
+    }
+    /* the cell the per-row pass bound for the name this row, marked as it
+     * marks it (#2043), when it bound one */
+    if (__builtin_expect(g_active_query_quoted != NULL, 0)) {
+        ray_t* bound = literal_bound_cell(col);
+        if (bound) return bound;
     }
     int allocated = 0;
     ray_t* cell = collection_elem(col, g_active_query_row, &allocated);
@@ -15614,6 +15674,42 @@ static ray_t* rw_inner_ifs_check(ray_t* e, ray_t* tbl, int64_t nrows, int depth)
     return NULL;
 }
 
+static bool quoted_col_reads_mark(ray_t* v, ray_t* tbl, int64_t sym, bool str_col, bool reads);
+
+/* The columns `expr` names by a quoted symbol, 's, which a query reads
+ * as the column (ray_active_query_literal), added to `out_syms` when the
+ * row's cell carries a mark something may read where the name stands: a
+ * STR, LIST or SYM column whose quoted name sits under an argument that
+ * reads the mark (quoted_col_reads_mark).  The per-row pass binds and
+ * marks those cells, and the literal reads the cell it bound (#2043); any
+ * other quoted name reads an unmarked cell, which answers the same, and
+ * costs the pass no binding.  A quoted list is data and is not walked. */
+static int collect_quoted_col_refs_in(ray_t* e, ray_t* expr, ray_t* tbl, int64_t* out_syms,
+                                      int max_out, int n) {
+    if (!e || n >= max_out) return n;
+    if (e->type == -RAY_SYM) {
+        if (!(e->attrs & ATTR_QUOTED)) return n;
+        ray_col_meta_t m;
+        if (!ray_table_col_meta(tbl, e->i64, &m)) return n;
+        for (int i = 0; i < n; i++) if (out_syms[i] == e->i64) return n;
+        ray_t* col = ray_table_col(tbl, e->i64);
+        if (!col || RAY_IS_ERR(col)) return n;
+        if (col->type != RAY_SYM && col->type != RAY_STR && col->type != RAY_LIST) return n;
+        if (quoted_col_reads_mark(expr, tbl, e->i64, col->type != RAY_SYM, false)) out_syms[n++] = e->i64;
+        return n;
+    }
+    if (e->type == RAY_LIST && !(e->attrs & ATTR_QUOTED)) {
+        ray_t** elems = (ray_t**)ray_data(e);
+        for (int64_t i = 0; i < ray_len(e) && n < max_out; i++)
+            n = collect_quoted_col_refs_in(elems[i], expr, tbl, out_syms, max_out, n);
+    }
+    return n;
+}
+
+static int collect_quoted_col_refs(ray_t* expr, ray_t* tbl, int64_t* out_syms, int max_out, int n) {
+    return collect_quoted_col_refs_in(expr, expr, tbl, out_syms, max_out, n);
+}
+
 static ray_t* eval_expr_per_row_core(ray_t* expr, ray_t* tbl, int64_t nrows) {
     /* Exact-size carve, mirrors nonagg_eval_per_group_core: ncols(tbl) is
      * a hard upper bound for collect_col_refs's deduplicated table-column
@@ -15625,6 +15721,8 @@ static ray_t* eval_expr_per_row_core(ray_t* expr, ray_t* tbl, int64_t nrows) {
             (size_t)ncols_max * (sizeof(int64_t) + 2 * sizeof(ray_t*)));
     if (!col_syms) return ray_error("oom", NULL);
     int n_cols = collect_col_refs(expr, tbl, col_syms, (int)ncols_max, 0);
+    int n_named = n_cols;
+    n_cols = collect_quoted_col_refs(expr, tbl, col_syms, (int)ncols_max, n_cols);
     ray_t** cols = (ray_t**)(col_syms + ncols_max);
     /* The string and symbol cells marked for this row (RAY_ATTR_STR_CELL,
      * RAY_ATTR_SYM_COLCELL): the mark is cleared once the row is evaluated,
@@ -15652,9 +15750,12 @@ static ray_t* eval_expr_per_row_core(ray_t* expr, ray_t* tbl, int64_t nrows) {
     int64_t _aqr = g_active_query_row;
     ray_t*  _aqrt = g_active_query_row_tbl;
     int32_t _aqrd = g_active_query_row_depth;
+    const query_quoted_t* _aqq = g_active_query_quoted;
+    query_quoted_t quoted = { col_syms + n_named, cols + n_named, n_cols - n_named };
     g_active_query_table     = tbl;
     g_active_query_row_tbl   = tbl;
     g_active_query_row_depth = ray_env_scope_depth();   /* just above our own frame */
+    g_active_query_quoted    = n_cols > n_named ? &quoted : NULL;
 
     ray_t* result = NULL;
     int direct_typed = 0;
@@ -15665,7 +15766,7 @@ static ray_t* eval_expr_per_row_core(ray_t* expr, ray_t* tbl, int64_t nrows) {
             int allocated = 0;
             ray_t* arg = collection_elem(cols[i], row, &allocated);
             if (!arg || RAY_IS_ERR(arg)) {
-                g_active_query_table = _aqt; g_active_query_row = _aqr; g_active_query_row_tbl = _aqrt; g_active_query_row_depth = _aqrd;
+                g_active_query_table = _aqt; g_active_query_row = _aqr; g_active_query_row_tbl = _aqrt; g_active_query_row_depth = _aqrd; g_active_query_quoted = _aqq;
                 ray_env_pop_scope();
                 if (result) ray_release(result);
                 scratch_free(refs_hdr);
@@ -15679,7 +15780,7 @@ static ray_t* eval_expr_per_row_core(ray_t* expr, ray_t* tbl, int64_t nrows) {
                 if (!allocated) {
                     ray_t* own = ray_str(ray_str_ptr(arg), ray_str_len(arg));
                     if (!own || RAY_IS_ERR(own)) {
-                        g_active_query_table = _aqt; g_active_query_row = _aqr; g_active_query_row_tbl = _aqrt; g_active_query_row_depth = _aqrd;
+                        g_active_query_table = _aqt; g_active_query_row = _aqr; g_active_query_row_tbl = _aqrt; g_active_query_row_depth = _aqrd; g_active_query_quoted = _aqq;
                         ray_env_pop_scope();
                         if (result) ray_release(result);
                         scratch_free(refs_hdr);
@@ -15715,7 +15816,7 @@ static ray_t* eval_expr_per_row_core(ray_t* expr, ray_t* tbl, int64_t nrows) {
             marked[k]->attrs &= (uint8_t)~(RAY_ATTR_STR_CELL | RAY_ATTR_STR_COLCELL | RAY_ATTR_SYM_COLCELL);
         n_marked = 0;
         if (!cell || RAY_IS_ERR(cell)) {
-            g_active_query_table = _aqt; g_active_query_row = _aqr; g_active_query_row_tbl = _aqrt; g_active_query_row_depth = _aqrd;
+            g_active_query_table = _aqt; g_active_query_row = _aqr; g_active_query_row_tbl = _aqrt; g_active_query_row_depth = _aqrd; g_active_query_quoted = _aqq;
             ray_env_pop_scope();
             if (result) ray_release(result);
             scratch_free(refs_hdr);
@@ -15730,7 +15831,7 @@ static ray_t* eval_expr_per_row_core(ray_t* expr, ray_t* tbl, int64_t nrows) {
                  * pool, appending one cell per row (len == rows so far). */
                 result = ray_vec_new(RAY_STR, nrows);
                 if (!result || RAY_IS_ERR(result)) {
-                    g_active_query_table = _aqt; g_active_query_row = _aqr; g_active_query_row_tbl = _aqrt; g_active_query_row_depth = _aqrd;
+                    g_active_query_table = _aqt; g_active_query_row = _aqr; g_active_query_row_tbl = _aqrt; g_active_query_row_depth = _aqrd; g_active_query_quoted = _aqq;
                     ray_env_pop_scope();
                     ray_release(cell);
                     scratch_free(refs_hdr);
@@ -15739,7 +15840,7 @@ static ray_t* eval_expr_per_row_core(ray_t* expr, ray_t* tbl, int64_t nrows) {
                 const char* sp = ray_str_ptr(cell);
                 result = ray_str_vec_append_take(result, sp ? sp : "", sp ? ray_str_len(cell) : 0);
                 if (!result || RAY_IS_ERR(result)) {
-                    g_active_query_table = _aqt; g_active_query_row = _aqr; g_active_query_row_tbl = _aqrt; g_active_query_row_depth = _aqrd;
+                    g_active_query_table = _aqt; g_active_query_row = _aqr; g_active_query_row_tbl = _aqrt; g_active_query_row_depth = _aqrd; g_active_query_quoted = _aqq;
                     ray_env_pop_scope();
                     ray_release(cell);
                     scratch_free(refs_hdr);
@@ -15750,7 +15851,7 @@ static ray_t* eval_expr_per_row_core(ray_t* expr, ray_t* tbl, int64_t nrows) {
             } else if (collapsable) {
                 result = ray_vec_new((int8_t)-t, nrows);
                 if (!result || RAY_IS_ERR(result)) {
-                    g_active_query_table = _aqt; g_active_query_row = _aqr; g_active_query_row_tbl = _aqrt; g_active_query_row_depth = _aqrd;
+                    g_active_query_table = _aqt; g_active_query_row = _aqr; g_active_query_row_tbl = _aqrt; g_active_query_row_depth = _aqrd; g_active_query_quoted = _aqq;
                     ray_env_pop_scope();
                     ray_release(cell);
                     scratch_free(refs_hdr);
@@ -15770,7 +15871,7 @@ static ray_t* eval_expr_per_row_core(ray_t* expr, ray_t* tbl, int64_t nrows) {
             if (!collapsable) {
                 result = ray_alloc(nrows * sizeof(ray_t*));
                 if (!result) {
-                    g_active_query_table = _aqt; g_active_query_row = _aqr; g_active_query_row_tbl = _aqrt; g_active_query_row_depth = _aqrd;
+                    g_active_query_table = _aqt; g_active_query_row = _aqr; g_active_query_row_tbl = _aqrt; g_active_query_row_depth = _aqrd; g_active_query_quoted = _aqq;
                     ray_env_pop_scope();
                     ray_release(cell);
                     scratch_free(refs_hdr);
@@ -15790,7 +15891,7 @@ static ray_t* eval_expr_per_row_core(ray_t* expr, ray_t* tbl, int64_t nrows) {
                     const char* sp = ray_str_ptr(cell);
                     ray_t* nv = ray_str_vec_append(result, sp ? sp : "", sp ? ray_str_len(cell) : 0);
                     if (!nv || RAY_IS_ERR(nv)) {
-                        g_active_query_table = _aqt; g_active_query_row = _aqr; g_active_query_row_tbl = _aqrt; g_active_query_row_depth = _aqrd;
+                        g_active_query_table = _aqt; g_active_query_row = _aqr; g_active_query_row_tbl = _aqrt; g_active_query_row_depth = _aqrd; g_active_query_quoted = _aqq;
                         ray_env_pop_scope();
                         ray_release(cell);
                         scratch_free(refs_hdr);
@@ -15807,7 +15908,7 @@ static ray_t* eval_expr_per_row_core(ray_t* expr, ray_t* tbl, int64_t nrows) {
                 ray_t* list_col = typed_vec_to_list(result, row, nrows);
                 ray_release(result);
                 if (RAY_IS_ERR(list_col)) {
-                    g_active_query_table = _aqt; g_active_query_row = _aqr; g_active_query_row_tbl = _aqrt; g_active_query_row_depth = _aqrd;
+                    g_active_query_table = _aqt; g_active_query_row = _aqr; g_active_query_row_tbl = _aqrt; g_active_query_row_depth = _aqrd; g_active_query_quoted = _aqq;
                     ray_env_pop_scope();
                     ray_release(cell);
                     scratch_free(refs_hdr);
@@ -15824,7 +15925,7 @@ static ray_t* eval_expr_per_row_core(ray_t* expr, ray_t* tbl, int64_t nrows) {
         }
     }
 
-    g_active_query_table = _aqt; g_active_query_row = _aqr; g_active_query_row_tbl = _aqrt; g_active_query_row_depth = _aqrd;
+    g_active_query_table = _aqt; g_active_query_row = _aqr; g_active_query_row_tbl = _aqrt; g_active_query_row_depth = _aqrd; g_active_query_quoted = _aqq;
     ray_env_pop_scope();
     scratch_free(refs_hdr);
     if (!result) {
@@ -30993,6 +31094,123 @@ static bool clause_runs_code_in(ray_t* v, ray_t* tbl, bool containers) {
     ray_t** el = (ray_t**)ray_data(v);
     if (v->len > 0 && el[0]->type == RAY_LIST) return true;
     for (int64_t i = 0; i < v->len; i++) if (clause_runs_code_in(el[i], tbl, containers)) return true;
+    return false;
+}
+
+/* How a call's arguments meet the marks of the cells they are given
+ * (#2043): str-find reads its pattern's (its second argument), and its
+ * text's as well unless the pattern is written as an atom
+ * (quoted_col_reads_mark), in and
+ * not-in both arguments', a comparison both arguments' for a STR column's
+ * cell (`str_col`); a builtin that calls a function it is given, binds a
+ * name (set, let) or runs code (builtin_runs_code) may hand any argument
+ * on to one of them.  Any builtin by the name it was registered under,
+ * whatever name calls it.  0: the arguments are read as the call's own
+ * context is; 1: every argument reads the mark; 2: only the second. */
+enum { MARK_NONE, MARK_ALL, MARK_PATTERN, MARK_CMP, MARK_IN };
+static int builtin_mark_args(const ray_t* b, bool str_col) {
+    static const char* const all[] = {
+        "map", "pmap", "map-left", "map-right", "apply",
+        "fold", "fold-left", "fold-right", "fold-while", "scan", "scan-left", "scan-right",
+        "prior", "alter", "modify", "pivot", "try", "set", "let" };
+    static const char* const cmp[] = { "==", "!=", "<", "<=", ">", ">=" };
+    static const char* const pat[] = { "str-find" };
+    static const char* const in[] = { "in", "not-in" };
+    if (!b) return MARK_NONE;
+    if (builtin_named(b, pat, 1)) return MARK_PATTERN;
+    if (builtin_named(b, in, 2)) return MARK_IN;
+    if (builtin_named(b, all, sizeof all / sizeof all[0]) || builtin_runs_code(b)) return MARK_ALL;
+    if (str_col && builtin_named(b, cmp, sizeof cmp / sizeof cmp[0])) return MARK_CMP;
+    return MARK_NONE;
+}
+
+/* Is `e` an atom written as one: a number, a string, or a quoted symbol
+ * that names no column of `tbl`? */
+static bool query_literal_atom(const ray_t* e, ray_t* tbl) {
+    if (!e || e->type >= 0) return false;
+    if (e->type == -RAY_SYM) return (e->attrs & ATTR_QUOTED) && !tbl_has_col(tbl, e->i64);
+    return true;
+}
+
+/* Is `e` a call of the `list` builtin (by what its head holds) on literal
+ * atoms: always a LIST, holding no cell of a column. */
+static bool query_literal_list(const ray_t* e, ray_t* tbl) {
+    static const char* const lst[] = { "list" };
+    if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len < 1) return false;
+    ray_t** el = (ray_t**)ray_data((ray_t*)e);
+    if (!el[0] || el[0]->type != -RAY_SYM || (el[0]->attrs & ATTR_QUOTED) || sym_names_col(tbl, el[0]->i64) ||
+        !builtin_named(sym_binding(el[0]->i64), lst, 1))
+        return false;
+    for (int64_t i = 1; i < e->len; i++)
+        if (!query_literal_atom(el[i], tbl)) return false;
+    return true;
+}
+
+/* In the comparison or in/not-in call `el` (of length 3), can the mark of
+ * the cell at argument `i` change nothing, its other operand written as a
+ * value that never meets it?  A comparison reads it only against a symbol,
+ * so a literal number or string leaves it unread.  `in` reads the mark of
+ * its first operand only against a string atom (a string cell against a
+ * list or another atom is one value either way), and of its second only
+ * when the first is itself a STR column's cell: a literal atom that is no
+ * string, or a literal list, leaves it unread.  A name, a let, a parameter
+ * or a computed operand may hold anything: the cell is bound for it. */
+static bool mark_unread_beside(ray_t* const* el, int64_t i, int mode, ray_t* tbl) {
+    const ray_t* other = el[3 - i];
+    if (mode == MARK_CMP) return query_literal_atom(other, tbl) && other->type != -RAY_SYM;
+    if (query_literal_list(other, tbl)) return true;
+    if (!query_literal_atom(other, tbl)) return false;
+    return i == 2 || other->type != -RAY_STR;
+}
+
+/* Does the quoted name of column `sym` stand in `v` where its cell's mark
+ * may be read (`reads`: the context `v` is in)?  Under an argument a call
+ * reads the mark of (builtin_mark_args), anywhere under a call whose
+ * callee is computed, a lambda or code whose reads the expression does not
+ * show (clause_runs_code_in), and anywhere a name bound to such code is
+ * passed.  Other calls pass their own context to their arguments, since a
+ * cell can reach their value. */
+static bool quoted_col_reads_mark(ray_t* v, ray_t* tbl, int64_t sym, bool str_col, bool reads) {
+    if (!v || RAY_IS_ERR(v)) return false;
+    if (v->type == -RAY_SYM) return (v->attrs & ATTR_QUOTED) && v->i64 == sym && reads;
+    if (v->type == RAY_DICT) {
+        ray_t* dv = ray_dict_vals(v);
+        if (!dv || dv->type != RAY_LIST) return quoted_col_reads_mark(dv, tbl, sym, str_col, reads);
+        for (int64_t i = 0; i < dv->len; i++)
+            if (quoted_col_reads_mark(((ray_t**)ray_data(dv))[i], tbl, sym, str_col, reads)) return true;
+        return false;
+    }
+    if (v->type != RAY_LIST || (v->attrs & ATTR_QUOTED) || v->len == 0) return false;
+    ray_t** el = (ray_t**)ray_data(v);
+    ray_t* h = el[0];
+    int mode = 0;
+    if (h->type == RAY_LIST) {                                         /* a computed callee */
+        if (quoted_col_reads_mark(h, tbl, sym, str_col, true)) return true;   /* a lambda literal's body */
+        mode = 1;
+    }
+    else if (h->type == -RAY_SYM && !(h->attrs & ATTR_QUOTED)) {
+        if (!sym_names_col(tbl, h->i64)) {
+            ray_t* b = sym_binding(h->i64);
+            mode = builtin_mark_args(b, str_col);
+            if (!mode && b && b->type == -RAY_SYM) mode = builtin_mark_args(sym_binding(b->i64), str_col);
+            if (!mode && clause_runs_code_in(h, tbl, true)) mode = 1;
+        }
+    } else {                                                             /* an object in the AST */
+        mode = builtin_mark_args(h, str_col);
+        if (!mode && clause_runs_code_in(h, tbl, true)) mode = 1;
+    }
+    /* str-find tells a column from an atom by both its arguments' marks:
+     * the text's too, unless the pattern is written as an atom */
+    if (mode == MARK_PATTERN && v->len > 2 && !query_literal_atom(el[2], tbl)) mode = MARK_ALL;
+    /* a comparison or in/not-in of two operands: not beside a literal that
+     * never meets the mark; of any other arity, as any reader */
+    bool pair = (mode == MARK_CMP || mode == MARK_IN) && v->len == 3;
+    if ((mode == MARK_CMP || mode == MARK_IN) && !pair) mode = MARK_ALL;
+    for (int64_t i = 1; i < v->len; i++) {
+        bool r = reads || mode == MARK_ALL || (mode == MARK_PATTERN && i == 2) ||
+                 (pair && !mark_unread_beside(el, i, mode, tbl));
+        if (quoted_col_reads_mark(el[i], tbl, sym, str_col, r)) return true;
+    }
     return false;
 }
 

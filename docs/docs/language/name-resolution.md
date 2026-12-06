@@ -106,6 +106,20 @@ query calls it directly or a higher-order builtin such as `map`, `fold` or
 (select {r: (map f [1 2]) from: trades})  ; r is (list [11 12] [21 22])
 ```
 
+A helper the planner does not inline (one that first calls another lambda,
+or calls itself) is called once per row and reads one cell of each column.
+`str-find`, `in`, `not-in` and the comparisons tell that cell from a plain
+atom, so where they take one operand to be a column, as the inlined body
+does, they still do: with `s` a symbol column, `(str-find 'x s)` there is the
+`type` error it is written in the query, and so is a quoted name, `'s`
+([#2043](https://github.com/RayforceDB/rayforce/issues/2043)). They still
+answer one row at a time: where the inlined body applies the verb to the
+whole column, the per-row helper can give another value or no error, as
+`(str-find s c)` and `(in 'x s)` do, and other verbs see the cell alone,
+`(count s)` giving 1 for each row
+([#2047](https://github.com/RayforceDB/rayforce/issues/2047)). A cell the
+helper keeps or returns is an ordinary value once the call returns.
+
 ```lisp
 (set price 100)
 (set trades (table [price] (list [10 20])))

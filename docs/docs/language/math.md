@@ -285,7 +285,8 @@ symbol spells matches nothing, and `""` is the null symbol. `<` `<=` `>`
 `asc` on symbols, so `(>= sym "c")` keeps `kiwi` and `zoo` but not `Kiwi`.
 Nothing is interned: a string that is not yet a symbol stays one. A string
 vector, or a string column, against a symbol is still a `type` error, as
-outside a query. A list of strings is compared cell by cell, each string as
+outside a query, however the column is read: by name, quoted (`'c`), or by a
+helper the query calls, inlined or called per row. A list of strings is compared cell by cell, each string as
 the symbol it spells, as a list of symbols would be, on both routes; a cell
 that is not a string compares as itself (a number is a `type` error), and
 outside a query a list of strings against a symbol stays a `type` error. `min` and `max` of a symbol and a string stay a `type`

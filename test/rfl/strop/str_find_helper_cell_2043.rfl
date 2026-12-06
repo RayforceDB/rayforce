@@ -1,0 +1,79 @@
+;; A column read by a helper the planner does not inline, by name, or by a
+;; quoted column name in the query (#2043).  The per-row pass marks the
+;; cells it binds; the cell a helper's free name or a literal reads for
+;; the row is marked the same way, so str-find, `in` and a comparison
+;; decide from the value wherever the column was read, and the answer is
+;; the one outside a query with the columns as values.
+(set t (table [s c l n] (list ['x 'y 'xa] (list "ax" "b" "xa") (list "ax" "b" "xa") [1 2 3])))
+(set C (list "ax" "b" "xa"))
+(set id (fn [x] x))
+(set r (fn [q] (at q 'r)))
+;; outside a query
+(str-find 'x ['x 'y 'xa]) !- type
+(str-find "x" C) !- type
+(== C 'xa) !- type
+;; a helper that calls another lambda first, the symbol and string pairs
+(set hs (fn [x] (do (id 1) (str-find 'x s))))
+(set hc (fn [x] (do (id 1) (str-find "x" c))))
+(set hl (fn [x] (do (id 1) (str-find "x" l))))
+(select {r: (hs 0) from: t}) !- type
+(select {r: (hc 0) from: t}) !- type
+(select {r: (hl 0) from: t}) !- type
+(at (try (select {r: (hc 0) from: t}) (fn [e] e)) 'msg) -- "str-find: pattern must be string or symbol atom"
+;; beside another output, under where:; over a where: that keeps no row
+;; the helper is not called
+(select {r: (hs 0) m: (enlist n) from: t}) !- type
+(select {r: (hc 0) from: t where: (> n 1)}) !- type
+(r (select {r: (hc 0) from: t where: (> n 9)})) -- (list)
+;; a recursive helper
+(set rec (fn [k x] (if (> k 0) (rec (- k 1) x) (str-find 'x s))))
+(select {r: (rec 2 0) from: t}) !- type
+;; a comparison of a string column with a symbol, as written in the query
+(set hq (fn [x] (do (id 1) (== c 'xa))))
+(select {r: (== c 'xa) m: (enlist n) from: t}) !- type
+(select {r: (hq 0) m: (enlist n) from: t}) !- type
+;; the map family through a helper: as in the query
+(set hm (fn [x] (do (id 1) (map-left str-find s c))))
+(select {r: (map-left str-find s c) m: (enlist n) from: t}) !- type
+(select {r: (hm 0) m: (enlist n) from: t}) !- type
+(set hml (fn [x] (do (id 1) (map-left in c "x"))))
+(r (select {r: (hml 0) m: (enlist n) from: t})) -- (map-left in C "x")
+;; a quoted column name reads the row's cell as the name does
+(select {r: (str-find 'x 's) m: (enlist n) from: t}) !- type
+(select {r: (str-find "x" 'c) m: (enlist n) from: t}) !- type
+(select {r: ((fn [x] (do (id 1) (str-find 'x 's))) 0) from: t}) !- type
+;; a quoted text before a quoted pattern is a column too: row by row, as
+;; (str-find s c) is
+(r (select {r: (str-find 's 'c) m: (enlist n) from: t})) -- [0Nl 0Nl 0]
+(r (select {r: (str-find s c) m: (enlist n) from: t})) -- [0Nl 0Nl 0]
+;; a quoted name no verb reads the mark of answers as it did
+(r (select {r: (== 's 'xa) m: (enlist n) from: t})) -- [false false true]
+(r (select {r: (+ 'n 1) m: (enlist n) from: t})) -- [2 3 4]
+(r (select {r: (str-find 'c "x") m: (enlist n) from: t})) -- [1 0Nl 0]
+;; beside a literal the mark never meets, a comparison and in answer as
+;; they did; against a string atom, written or named, in reads the quoted
+;; string cell as one value
+(r (select {r: (== 'c "b") m: (enlist n) from: t})) -- [false true false]
+(r (select {r: (in 'c (list "b")) m: (enlist n) from: t})) -- [false true false]
+(r (select {r: (in 'c "ax") m: (enlist n) from: t})) -- [true false false]
+(set Gs "ax")
+(r (select {r: (in 'c Gs) m: (enlist n) from: t})) -- [true false false]
+(r (select {r: ((fn [w] (in 'c w)) "ax") m: (enlist n) from: t})) -- [true false false]
+;; unchanged: the column first, and a helper over a numeric column
+(set hf (fn [x] (do (id 1) (str-find c "x"))))
+(r (select {r: (hf 0) from: t})) -- [1 0Nl 0]
+(set hn (fn [x] (do (id 1) (+ n 1))))
+(r (select {r: (hn 0) m: (enlist n) from: t})) -- [2 3 4]
+;; the mark is the call's: a cell the helper keeps or returns is plain
+(set G 0)
+(set hk (fn [x] (do (id 1) (set G s) 0)))
+(r (select {r: (hk 0) from: t})) -- [0 0 0]
+(str-find 'x G) -- 0Nl
+(set hr (fn [x] (do (id 1) s)))
+(r (select {r: (str-find 'x (hr 0)) m: (enlist n) from: t})) -- [0 0Nl 0Nl]
+;; a helper given the row's own cell, which reads a column itself, leaves
+;; that cell marked for the row
+(set hp (fn [y] (do (id 1) (str-find c "x") y)))
+(select {r: (do (hp s) (str-find 'x s)) m: (enlist n) from: t}) !- type
+(select {r: (do (hp c) (str-find "x" c)) m: (enlist n) from: t}) !- type
+(r (select {r: (do (hp c) (str-find c "x")) m: (enlist n) from: t})) -- [1 0Nl 0]
