@@ -6701,6 +6701,14 @@ static void ts_shift_copy_fn(void* vctx, uint32_t worker_id, int64_t start, int6
 }
 
 static inline __attribute__((always_inline)) ray_t* ts_input_error(uint16_t opcode, int8_t t);
+static inline int8_t ts_result_type(uint16_t opcode, int8_t t);
+
+/* A running or moving mean (or deviation) of durations is computed in F64
+ * and answered as durations: the run converts on this test. */
+static inline bool ts_mean_as_timespan(uint16_t opcode, int8_t t) {
+    return t == RAY_TIMESPAN &&
+           (opcode == OP_AVGS || opcode == OP_MAVG || opcode == OP_MDEV);
+}
 
 static ray_t* ts_alloc_like(ray_t* x) {
     ray_t* out = (x->type == RAY_SYM)
@@ -6937,7 +6945,7 @@ ray_t* ratios_vec_eager(ray_t* x) {
     if (bad) return bad;
 
     int64_t n = x->len;
-    ray_t* out = ray_vec_new(RAY_F64, n);
+    ray_t* out = ray_vec_new(ts_result_type(OP_RATIOS, x->type), n);
     if (!out || RAY_IS_ERR(out)) return out ? out : ray_error("oom", NULL);
     out->len = n;
     if (n == 0) return out;
@@ -7550,7 +7558,7 @@ ray_t* running_vec_eager(ray_t* x, uint16_t opcode) {
     scratch_free(summary_hdr);
     scratch_free(carry_hdr);
     /* the running mean of durations is a duration */
-    if (opcode == OP_AVGS && x->type == RAY_TIMESPAN) return ray_timespan_of_f64_vec(out);
+    if (ts_mean_as_timespan(opcode, x->type)) return ray_timespan_of_f64_vec(out);
     return out;
 }
 
@@ -7621,7 +7629,7 @@ ray_t* differ_vec_eager(ray_t* x) {
     }
 
     int64_t n = x->len;
-    ray_t* out = ray_vec_new(RAY_BOOL, n);
+    ray_t* out = ray_vec_new(ts_result_type(OP_DIFFER, x->type), n);
     if (!out || RAY_IS_ERR(out)) return out ? out : ray_error("oom", NULL);
     out->len = n;
     if (n == 0) return out;
@@ -8549,9 +8557,41 @@ static __attribute__((noinline, cold)) ray_t* ts_input_refused(uint16_t opcode, 
     }
 }
 
+/* The element type the run of a time-series op answers for an input of
+ * element type `t` that ts_input_ok takes (#2064), made of the same
+ * pieces the run uses: its buffer type and the conversion above.  0 for
+ * an input the op refuses or an opcode that is not a time-series op.
+ * exec checks every time-series result against it in debug builds. */
+static inline int8_t ts_result_type(uint16_t opcode, int8_t t) {
+    if (!ts_input_ok(opcode, t)) return 0;
+    if (ts_mean_as_timespan(opcode, t)) return RAY_TIMESPAN;
+    switch (opcode) {
+        case OP_LAG: case OP_LEAD: case OP_FILLS:   return t;
+        case OP_DELTAS:                             return deltas_out_type(t);
+        case OP_RATIOS:                             return RAY_F64;
+        case OP_DIFFER:                             return RAY_BOOL;
+        case OP_SUMS: case OP_AVGS: case OP_MINS: case OP_MAXS: case OP_PRDS:
+                                                    return ts_running_out_type(opcode, t);
+        case OP_MSUM: case OP_MAVG: case OP_MMIN: case OP_MMAX:
+        case OP_MCOUNT: case OP_MVAR: case OP_MDEV:
+                                                    return ts_moving_out_type(opcode, t);
+        default:                                    return 0;
+    }
+}
+
+int8_t ray_ts_result_type(uint16_t opcode, int8_t t) {
+    return ts_result_type(opcode, t);
+}
+
+uint8_t g_ts_result_memo[OP_MDEV - OP_LAG + 1][128];
+
 /* NULL when `t` is taken, else the error the builtin gives for it. */
 static inline __attribute__((always_inline)) ray_t* ts_input_error(uint16_t opcode, int8_t t) {
     return RAY_LIKELY(ts_input_ok(opcode, t)) ? NULL : ts_input_refused(opcode, t);
+}
+
+ray_t* ray_ts_input_error(uint16_t opcode, int8_t t) {
+    return ts_input_error(opcode, t);
 }
 
 ray_t* moving_vec_eager(ray_t* x, uint16_t opcode, int64_t window) {
@@ -8577,9 +8617,16 @@ ray_t* moving_vec_eager(ray_t* x, uint16_t opcode, int64_t window) {
         ? moving_fsum_vec_eager(x, opcode, window)
         : moving_prefix_vec_eager(x, opcode, window, out_type);
     /* the moving mean and deviation of durations are durations */
-    if ((opcode == OP_MAVG || opcode == OP_MDEV) && x->type == RAY_TIMESPAN)
+    if (ts_mean_as_timespan(opcode, x->type))
         return ray_timespan_of_f64_vec(out);
     return out;
+}
+
+/* The step a call starts over a non-empty vector records the vector's
+ * type, negated (OP_RUN_TYPE), from which a step appended to it works out
+ * the step's own type (#2064).  An empty vector records nothing: #2067. */
+static inline __attribute__((always_inline)) void ts_note_start(ray_op_t* op, ray_t* x) {
+    if (op && x->len > 0) ray_op_note_run_type(op, (int8_t)-x->type);
 }
 
 static inline __attribute__((always_inline)) ray_t* ts_lazy_unary_build(ray_t* x, ray_op_t* (*ctor)(ray_graph_t*, ray_op_t*)) {
@@ -8587,6 +8634,7 @@ static inline __attribute__((always_inline)) ray_t* ts_lazy_unary_build(ray_t* x
     if (!g) return ray_error("oom", NULL);
     ray_op_t* in = ray_graph_input_vec(g, x);
     ray_op_t* op = ctor(g, in);
+    ts_note_start(op, x);
     return ray_lazy_wrap(g, op);
 }
 
@@ -8605,6 +8653,7 @@ static inline __attribute__((always_inline)) ray_t* ts_lazy_moving_build(ray_t* 
         case OP_MDEV:   op = ray_mdev_op(g, in, window); break;
     }
     if (!op) { ray_graph_free(g); return ray_error("oom", NULL); }
+    if (opcode != OP_MCOUNT) ts_note_start(op, x);   /* mcount: not checked */
     return ray_lazy_wrap(g, op);
 }
 

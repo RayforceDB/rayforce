@@ -2308,6 +2308,7 @@ static ray_t* lazy_fresh(ray_t* lazy) {
     ray_graph_t* g = ray_graph_new(NULL);
     ray_op_t* c = !g ? NULL : r->type == RAY_TABLE ? ray_const_table(g, r)
                 : ray_is_atom(r) ? ray_const_atom(g, r) : ray_const_vec(g, r);
+    if (c && ray_is_vec(r) && r->len > 0) ray_op_note_run_type(c, r->type);   /* #2064 */
     ray_release(r);
     if (!c) { if (g) ray_graph_free(g); return ray_error("oom", NULL); }
     return ray_lazy_wrap(g, c);                   /* frees g on failure */
@@ -2331,6 +2332,54 @@ static ray_t* lazy_append_shared(ray_t* lazy, uint16_t opcode, bool param, int64
     return res;
 }
 
+/* The type `prev`'s value has when it runs, if known without running it,
+ * else 0 (#2064), from what is recorded on it (OP_RUN_TYPE).  A step
+ * appended here records its type, worked out from the type of the value
+ * it extends; a shared value that settles records the type of the vector
+ * it settles to; and a time-series builtin called on a non-empty vector
+ * records that vector's type on the step it starts, whose own type is
+ * worked out here.  A step's type is ray_ts_result_type of its opcode and
+ * its input's type, made of what the runs themselves allocate with, so an
+ * append reads one recorded byte and makes one or two lookups, however
+ * long the chain.  Any other value is unknown, and so is an empty vector:
+ * avgs on an empty TIMESPAN vector gives F64 where a non-empty one gives
+ * TIMESPAN (#2067), and every step keeps the length, so only an empty
+ * input meets that case. */
+static inline __attribute__((always_inline)) int8_t lazy_value_type(ray_op_t* prev) {
+    if (!(prev->flags & OP_FLAG_RUN_TYPE)) return 0;
+    int8_t v = OP_RUN_TYPE(prev);
+    return v > 0 ? v : ray_ts_result_type_memo(prev->opcode, (int8_t)-v);   /* a call's step */
+}
+
+/* Whether sum, avg or prod (`op`) admits element type `t`: their own
+ * admission, agg_type_admitted, with the opcode constant so it folds. */
+static inline __attribute__((always_inline)) bool lazy_agg_admits(uint16_t op, int8_t t) {
+    switch (op) {
+    case OP_SUM:  return agg_type_admitted(OP_SUM, t);
+    case OP_AVG:  return agg_type_admitted(OP_AVG, t);
+    default:      return agg_type_admitted(OP_PROD, t);
+    }
+}
+
+_Static_assert(OP_SUM < OP_LAG && OP_PROD < OP_LAG && OP_AVG < OP_LAG,
+               "lazy_append_refusal tells a reduction from a step by opcode order");
+
+/* The error appending `opcode` to `prev` raises at once, as the call on
+ * the value `prev` gives would (#2064), or NULL when the value's type is
+ * unknown (lazy_value_type) or accepted.  `opcode` is a time-series step
+ * other than mcount, or sum, prod or avg; the appends flag those in their
+ * opcode switch.  *rt is the type the appended step gives, 0 unknown. */
+static inline __attribute__((always_inline)) ray_t* lazy_append_refusal(ray_op_t* prev, uint16_t opcode, int8_t* rt) {
+    int8_t t = lazy_value_type(prev);
+    if (!t) return NULL;
+    if (opcode < OP_LAG)                          /* sum, avg or prod */
+        return __builtin_expect(lazy_agg_admits(opcode, t), 1) ? NULL : agg_input_error(opcode, t);
+    int8_t r = ray_ts_result_type_memo(opcode, t);
+    if (__builtin_expect(r == 0, 0)) return ray_ts_input_error(opcode, t);
+    *rt = r;
+    return NULL;
+}
+
 ray_t* ray_lazy_append(ray_t* lazy, uint16_t opcode) {
     if (__builtin_expect(lazy_needs_settle(lazy), 0)) return lazy_append_shared(lazy, opcode, false, 0);
     ray_t* perr = ray_lazy_promote(lazy);
@@ -2340,34 +2389,34 @@ ray_t* ray_lazy_append(ray_t* lazy, uint16_t opcode) {
     if (!g || !prev)
         return ray_error("domain", "lazy handle already materialized");
 
-    /* Determine output type based on opcode */
+    /* Determine output type based on opcode; `check` marks the opcodes
+     * lazy_append_refusal checks. */
     int8_t out_type;
+    bool check = true;
     switch (opcode) {
         case OP_COUNT:
         case OP_COUNT_DISTINCT:
-            out_type = RAY_I64; break;
+            out_type = RAY_I64; check = false; break;
         case OP_ALL:
         case OP_ANY:
-            out_type = RAY_BOOL; break;
+            out_type = RAY_BOOL; check = false; break;
         case OP_AVG:
+            out_type = RAY_F64; break;
         case OP_STDDEV:
         case OP_STDDEV_POP:
         case OP_VAR:
         case OP_VAR_POP:
         case OP_VAR_K:
         case OP_VAR_D:
-            out_type = RAY_F64; break;
+            out_type = RAY_F64; check = false; break;
         case OP_SUM:
         case OP_PROD:
             out_type = (prev->out_type == RAY_F64) ? RAY_F64 : RAY_I64; break;
-        case OP_DISTINCT:
-            out_type = prev->out_type; break;     /* distinct preserves type */
+        case OP_DISTINCT:                         /* these preserve type */
         case OP_ASC:
-            out_type = prev->out_type; break;     /* asc preserves type */
         case OP_DESC:
-            out_type = prev->out_type; break;     /* desc preserves type */
         case OP_REVERSE:
-            out_type = prev->out_type; break;     /* reverse preserves type */
+            out_type = prev->out_type; check = false; break;
         case OP_LAG:
         case OP_LEAD:
             out_type = prev->out_type; break;     /* shifts preserve type */
@@ -2390,11 +2439,17 @@ ray_t* ray_lazy_append(ray_t* lazy, uint16_t opcode) {
         case OP_DIFFER:
             out_type = RAY_BOOL; break;
         default:
-            out_type = prev->out_type; break;
+            out_type = prev->out_type; check = false; break;
+    }
+    int8_t rt = 0;
+    if (check) {
+        ray_t* refused = lazy_append_refusal(prev, opcode, &rt);
+        if (refused) return refused;
     }
 
     ray_op_t* op = make_unary(g, opcode, prev, out_type);
     if (!op) return ray_error("oom", NULL);
+    if (rt > 0) ray_op_note_run_type(op, rt);
     RAY_LAZY_OP(lazy) = op;
     /* The VM's op_call1 always releases arg after calling fn(arg).  Since
      * ray_lazy_append returns the SAME lazy object it received, the caller
@@ -2414,9 +2469,10 @@ ray_t* ray_lazy_append_param(ray_t* lazy, uint16_t opcode, int64_t param) {
         return ray_error("domain", "lazy handle already materialized");
 
     int8_t out_type;
+    bool check = true;                            /* as in ray_lazy_append */
     switch (opcode) {
         case OP_MCOUNT:
-            out_type = RAY_I64; break;
+            out_type = RAY_I64; check = false; break;
         case OP_MAVG:
         case OP_MVAR:
         case OP_MDEV:
@@ -2429,11 +2485,17 @@ ray_t* ray_lazy_append_param(ray_t* lazy, uint16_t opcode, int64_t param) {
             out_type = prev->out_type;
             break;
         default:
-            out_type = prev->out_type; break;
+            out_type = prev->out_type; check = false; break;
+    }
+    int8_t rt = 0;
+    if (check) {
+        ray_t* refused = lazy_append_refusal(prev, opcode, &rt);
+        if (refused) return refused;
     }
 
     ray_op_t* op = make_unary_param(g, opcode, prev, out_type, param);
     if (!op) return ray_error("oom", NULL);
+    if (rt > 0) ray_op_note_run_type(op, rt);
     RAY_LAZY_OP(lazy) = op;
     ray_retain(lazy);
     return lazy;
