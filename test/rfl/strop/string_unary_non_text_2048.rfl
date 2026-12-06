@@ -1,0 +1,40 @@
+;; @also-unfused
+;; upper, lower, trim, strlen and substr in a query over a column that is
+;; neither STR nor SYM give the builtin's type error (#2048).  Before the
+;; fix they read each cell as a symbol id: a LIST column with an integer
+;; vector cell, or an I64 column, answered made-up symbol names and
+;; lengths, and a where: on strlen kept rows.
+
+(set t (table [l n s y] (list (list [1 2] "b" "xa") [1 2 3] ["Ab " "c" " d"] ['ab 'c 'de])))
+
+;; The builtin outside a query.
+(upper (at t 'l)) !- type
+(strlen (at t 'l)) !- type
+(substr (at t 'l) 1 1) !- type
+
+;; A LIST column.
+(select {r: (upper l) from: t}) !- type
+(select {r: (lower l) from: t}) !- type
+(select {r: (trim l) from: t}) !- type
+(select {r: (strlen l) from: t}) !- type
+(select {r: (substr l 1 1) from: t}) !- type
+(select {r: (upper l) from: t where: (> n 1)}) !- type
+(select {from: t where: (> (strlen l) 3)}) !- type
+(update {r: (lower l) from: t}) !- type
+(update {r: (strlen l) from: t}) !- type
+(update {r: (substr l 1 1) from: t}) !- type
+
+;; An I64 column.
+(select {r: (upper n) from: t}) !- type
+(select {r: (trim n) from: t}) !- type
+(select {r: (strlen n) from: t}) !- type
+(select {r: (substr n 1 1) from: t}) !- type
+
+;; STR and SYM columns answer as before.
+(at (select {r: (upper s) from: t}) 'r) -- ["AB " "C" " D"]
+(at (select {r: (trim s) from: t}) 'r) -- ["Ab" "c" "d"]
+(at (select {r: (strlen s) from: t}) 'r) -- [3 1 2]
+(at (select {r: (substr s 1 1) from: t}) 'r) -- ["A" "c" " "]
+(at (select {r: (upper y) from: t}) 'r) -- [AB C DE]
+(at (select {r: (strlen y) from: t}) 'r) -- [2 1 2]
+(at (select {r: (substr y 1 1) from: t}) 'r) -- [a c d]
