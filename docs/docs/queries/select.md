@@ -384,6 +384,22 @@ parameter or a `let` binds to `in`, and a dict path that holds it
 one row and a computed one is compared with each row in a select, and an
 update writes the whole column's answer.
 
+The membership is decided from the value the atom has where `in` is
+called, not from how the call is written, so a lambda that takes the atom
+through its parameter answers as the written call does:
+`((fn [v] (in v n)) 1)` gives `[true true true]`, as `(in 1 n)` does, alone,
+beside another output, under a `where:` and in an `update`. The same holds
+with no parameter, `((fn [] (in 1 n)))`, with several, with a `let` in the
+body, `((fn [v] (let u v) (in u n)) 1)`, with any number of parameters,
+and with a head computed to such a lambda, a closure included: inside a
+function, `((first (list (fn [v] (in w n)))) 0)` reads the function's `w`
+as the call would
+([#2054](https://github.com/RayforceDB/rayforce/issues/2054)). Each
+argument is the value the query gives it as an output of its own, so an
+argument with an effect runs once. A column given as an argument,
+`((fn [v w] (in v w)) 1 n)`, a function called by its name, and a lambda
+under `by:` keep the answer as before.
+
 ### Filtering with `where:`
 
 The `where:` clause accepts any predicate expression. Predicates are pushed down through the DAG for early elimination of rows:

@@ -1,0 +1,84 @@
+;; #2054: in and not-in of an atom in a column as a keyless output are one
+;; membership value over the kept rows, spread over the rows (#2025).  The
+;; same call made through a lambda's parameter answered [true] alone and
+;; per row beside another output.  The membership is now decided from the
+;; value the atom has where in or not-in is called, so each lambda spelling
+;; answers as the written call does.
+(.sys.exec "rm -rf /tmp/rfl_issue_2054") -- 0
+(set t (table [s c n k] (list ['x 'b 'ax] (list "ax" "b" "xa") [1 2 3] [1 1 2])))
+(.db.splayed.set "/tmp/rfl_issue_2054/par/2024.01.01/t/" (at t [0 1]) "/tmp/rfl_issue_2054/par/.sym")
+(.db.splayed.set "/tmp/rfl_issue_2054/par/2024.01.02/t/" (at t [2]) "/tmp/rfl_issue_2054/par/.sym")
+(set P (.db.parted.get "/tmp/rfl_issue_2054/par/" 't))
+
+;; the issue's spellings: alone and beside another output
+(at (select {r: ((fn [v] (in v s)) 'x) from: t}) 'r) -- [true true true]
+(at (select {r: ((fn [v] (in v s)) 'x) n: n from: t}) 'r) -- [true true true]
+(at (select {r: ((fn [v] (not-in v s)) 'x) from: t}) 'r) -- [false false false]
+(at (select {r: ((fn [v] (not-in v s)) 'x) n: n from: t}) 'r) -- [false false false]
+(at (select {r: ((fn [v] (in v s)) 'x) from: t}) 'r) -- (at (select {r: (in 'x s) from: t}) 'r)
+;; a number column and a string column
+(at (select {r: ((fn [v] (in v n)) 2) from: t}) 'r) -- [true true true]
+(at (select {r: ((fn [v] (not-in v n)) 7) n: n from: t}) 'r) -- [true true true]
+(at (select {r: ((fn [v] (in v c)) "b") from: t}) 'r) -- (at (select {r: (in "b" c) from: t}) 'r)
+;; under a where:, the membership is over the kept rows
+(at (select {r: ((fn [v] (in v s)) 'x) from: t where: (> n 1)}) 'r) -- [false false]
+(at (select {r: ((fn [v] (in v s)) 'x) from: t where: (> n 1)}) 'r) -- (at (select {r: (in 'x s) from: t where: (> n 1)}) 'r)
+(at (select {r: ((fn [v] (in v s)) 'x) from: t where: (> n 9)}) 'r) -- (at (select {r: (in 'x s) from: t where: (> n 9)}) 'r)
+;; update, with and without a where:
+(at (update {r: ((fn [v] (in v s)) 'x) from: t}) 'r) -- (at (update {r: (in 'x s) from: t}) 'r)
+(at (update {r: ((fn [v] (in v s)) 'x) from: t where: (> n 1)}) 'r) -- (at (update {r: (in 'x s) from: t where: (> n 1)}) 'r)
+(at (update {r: ((fn [v w] (not-in v s)) 'x 1) from: t where: (> n 1)}) 'r) -- (at (update {r: (not-in 'x s) from: t where: (> n 1)}) 'r)
+;; a parted table
+(at (select {r: ((fn [v] (in v s)) 'x) from: P}) 'r) -- [true true true]
+(at (select {r: ((fn [v] (in v s)) 'x) from: P where: (> n 1)}) 'r) -- (at (select {r: (in 'x s) from: P where: (> n 1)}) 'r)
+;; other lambda shapes: no parameter, two, a let in the body, a computed head
+(at (select {r: ((fn [] (in 'x s))) from: t}) 'r) -- [true true true]
+(at (select {r: ((fn [v w] (in v s)) 'x 1) from: t}) 'r) -- [true true true]
+(at (select {r: ((fn [v] (let w v) (in w s)) 'x) from: t}) 'r) -- [true true true]
+(at (select {r: ((first (list (fn [v] (in v s)))) 'x) from: t}) 'r) -- [true true true]
+;; the call's value beside an aggregate, over an empty table and under a
+;; where: keeping no row
+(at (select {r: ((fn [] (in 'x s))) m: (sum n) from: t}) 'r) -- (at (select {r: (in 'x s) m: (sum n) from: t}) 'r)
+(at (select {r: ((fn [] (in 'x s))) m: (sum n) from: t}) 'r) -- [true]
+(at (select {r: ((fn [v] (let u v) (in u s)) 'x) from: t where: (> n 9)}) 'r) -- (at (select {r: (in 'x s) from: t where: (> n 9)}) 'r)
+(at (select {r: ((fn [v] (in v s)) 'x) from: (take t 0)}) 'r) -- (at (select {r: (in 'x s) from: (take t 0)}) 'r)
+;; inside a function: a lambda written in place, and a computed head, which
+;; there is a closure over the function's locals
+(set f4 (fn [w] (at (select {r: ((fn [v] (in v s)) w) from: t}) 'r)))
+(f4 'x) -- [true true true]
+(set f5 (fn [w] (at (select {r: ((first (list (fn [v] (in v s)))) w) from: t}) 'r)))
+(f5 'x) -- [true true true]
+(set f1 (fn [w] (at (select {r: ((first (list (fn [v] (in w s)))) 0) from: t}) 'r)))
+(f1 'x) -- [true true true]
+(set f6 (fn [w] (at (select {r: ((first (list (fn [v] (and (in w s) (> n v))))) 1) from: t}) 'r)))
+(f6 'x) -- ((fn [w] (at (select {r: (and (in w s) (> n 1)) from: t}) 'r)) 'x)
+(set ev (fn [q] (eval q)))
+(ev (quote (at (select {r: ((first (list (fn [v] (in v s)))) 'x) from: t}) 'r))) -- [true true true]
+;; any number of parameters
+(at (select {r: ((fn [a b c d e f g h i] (in a s)) 'x 1 2 3 4 5 6 7 8) from: t}) 'r) -- [true true true]
+(at (select {r: ((fn [a b c d e f g h i] (and (in a s) (> n i))) 'x 1 2 3 4 5 6 7 1) from: t}) 'r) -- (at (select {r: (and (in 'x s) (> n 1)) from: t}) 'r)
+;; an argument with an effect is evaluated once for the query
+(set cnt 0)
+(at (select {r: ((fn [v] (in v s)) (do (set cnt (+ cnt 1)) 'x)) from: t}) 'r) -- [true true true]
+cnt -- 1
+(at (select {r: ((fn [v] (in v s)) (do (set cnt (+ cnt 1)) 'x)) from: t where: (> n 9)}) 'r) -- (at (select {r: (in 'x s) from: t where: (> n 9)}) 'r)
+cnt -- 2
+;; a lambda with no parameter whose atom has an effect: once, spread
+(at (select {r: ((fn [] (in (do (set cnt (+ cnt 1)) 'x) s))) from: t}) 'r) -- [true true true]
+cnt -- 3
+;; a computed head nested in a lambda or in a computed head
+((fn [w] (at (select {r: ((fn [v] ((first (list (fn [u] (in w s)))) v)) 0) from: t}) 'r)) 'x) -- [true true true]
+(at (select {r: ((first (list (fn [v] ((first (list (fn [u] (in u s)))) v)))) 'x) from: t}) 'r) -- [true true true]
+((fn [w] (at (select {r: ((first (list (fn [v] ((first (list (fn [u] (in u s)))) v)))) w) from: t}) 'r)) 'x) -- [true true true]
+(at (select {r: ((first (list (fn [v] ((first (list (fn [u] (in u s)))) v)))) 'x) from: t where: (> n 1)}) 'r) -- (at (select {r: (in 'x s) from: t where: (> n 1)}) 'r)
+;; a computed head whose own text runs an effect keeps its answer
+(at (select {r: ((first (list (fn [v] (in v s)) (set cnt 9))) 'x) from: t}) 'r) -- [true]
+cnt -- 9
+
+;; as before: under by:, a column given as an argument, outside a query,
+;; and a lambda that calls neither
+(at (select {r: ((fn [v] (in v s)) 'x) from: t by: k}) 'r) -- [true true]
+(at (select {r: ((fn [v w] (in v w)) 'x s) from: t}) 'r) -- [true]
+((fn [v] (in v ['x 'y])) 'x) -- true
+(at (select {r: ((fn [v] (+ v n)) 1) from: t}) 'r) -- [2 3 4]
+(.sys.exec "rm -rf /tmp/rfl_issue_2054") -- 0

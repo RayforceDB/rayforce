@@ -6193,9 +6193,11 @@ static inline void qt_saw(qt_ctx_t* c, unsigned bit) { c->seen |= bit; c->want &
 
 /* The head `h` of a call, itself a list: a computed head unless a lambda
  * literal or a quoted form (expr_has_list_head). */
+static void qt_lambda_in(ray_t* h, qt_ctx_t* c);
 __attribute__((noinline))
 static void qt_list_head(ray_t* h, qt_ctx_t* c) {
-    if ((h->attrs & ATTR_QUOTED) || h->len < 1) return;
+    if (c->in_mask) qt_lambda_in(h, c);   /* #2054 */
+    if (!(c->want & QT_LIST_HEAD) || (h->attrs & ATTR_QUOTED) || h->len < 1) return;
     ray_t* h0 = ((ray_t**)ray_data(h))[0];
     ray_t* f0 = h0 && h0->type == -RAY_SYM && !(h0->attrs & ATTR_QUOTED) ? ray_env_get(h0->i64) : NULL;
     bool form = f0 && f0->type == RAY_VARY &&
@@ -6229,6 +6231,41 @@ __attribute__((noinline))
 static void qt_in_atom(ray_t* h, qt_ctx_t* c) {
     if (in_atom_head_fn(h)) { qt_saw(c, QT_IN_ATOM); c->in_mask = 0; }
     else c->no_in = h->i64;   /* the next call it heads asks no more */
+}
+
+/* Does the text `e` hold a call of in or not-in (in_atom_head_fn), a head
+ * whose bit `mask` sets?  For the body of a lambda written in place
+ * (#2054), which the clause walks do not enter. */
+static bool in_atom_text_list(ray_t* e, uint64_t mask, int depth) {
+    ray_t** el = (ray_t**)ray_data(e);
+    if (e->len == 3 && el[0] && el[0]->type == -RAY_SYM && ((mask >> ((uint64_t)el[0]->i64 & 63)) & 1) &&
+        in_atom_head_fn(el[0]))
+        return true;
+    if (depth >= 32) return false;
+    for (int64_t i = 0; i < e->len; i++) {                 /* only a list is entered */
+        ray_t* x = el[i];
+        if (x && x->type == RAY_LIST && x->len > 0 && !(x->attrs & ATTR_QUOTED) &&
+            in_atom_text_list(x, mask, depth + 1))
+            return true;
+    }
+    return false;
+}
+static bool in_atom_text_has(ray_t* e, uint64_t mask, int depth) {
+    return e && e->type == RAY_LIST && !(e->attrs & ATTR_QUOTED) && e->len > 0 && in_atom_text_list(e, mask, depth);
+}
+
+/* Is `h`, a call's head, a lambda written in place, (fn params body...)? */
+static bool head_is_fn_literal(ray_t* h) {
+    return h && h->type == RAY_LIST && !(h->attrs & ATTR_QUOTED) && h->len >= 3 &&
+           walk_head_form(((ray_t**)ray_data(h))[0]) == (const void*)ray_fn;
+}
+
+/* The head `h` of a call, itself a list: a lambda written in it (in place,
+ * or in a computed head) whose body calls in or not-in may take an atom's
+ * membership through its parameters (#2054). */
+__attribute__((noinline))
+static void qt_lambda_in(ray_t* h, qt_ctx_t* c) {
+    if (in_atom_text_has(h, c->in_mask, 0)) { qt_saw(c, QT_IN_ATOM); c->in_mask = 0; }
 }
 
 /* Is the call `a` (a list, not quoted) given a column of the walk's table
@@ -6275,7 +6312,7 @@ static bool query_text_scan(ray_t* e, qt_ctx_t* c, int depth) {
      * own walk, so every other call pays one bit test */
     if (h && h->type == -RAY_SYM) {
         if (n == 3 && ((c->in_mask >> ((uint64_t)h->i64 & 63)) & 1)) return query_text_scan_in3(e, c, depth);
-    } else if (h && h->type == RAY_LIST && (c->want & QT_LIST_HEAD) && depth <= 32) qt_list_head(h, c);
+    } else if (h && h->type == RAY_LIST && depth <= 32) qt_list_head(h, c);
     bool cols = false;
     for (int64_t i = 1; i < n && (c->want & QT_WALKED); i++) {
         ray_t* x = es[i];
@@ -26661,6 +26698,10 @@ static void update_in_node(ray_t* e, ray_t* tbl, upd_in_gate_t* g) {
 __attribute__((noinline))
 static void update_in_below(ray_t* e, ray_t* tbl, upd_in_gate_t* g, int depth) {
     ray_t** el = (ray_t**)ray_data(e);
+    /* a computed head or a lambda written in place: a lambda's body may
+     * take an atom's membership through its parameters, whatever its
+     * arguments are (#2054) */
+    if (el[0] && el[0]->type == RAY_LIST && in_atom_text_has(el[0], g->mask, 0)) { g->found = true; return; }
     for (int64_t k = 1; k < e->len && !g->found; k++) {
         ray_t* x = el[k];
         if (!x || x->type != RAY_LIST || x->len == 0 || (x->attrs & ATTR_QUOTED) || depth >= 64) continue;
@@ -26689,7 +26730,11 @@ unsigned update_scan_body(ray_t* e, ray_t* tbl, bool in_agg, int depth, bool wit
         update_in_try(el, tbl, g);
     bool any_list = false;
     for (int64_t k = 1; k < e->len && !any_list; k++) any_list = el[k] && el[k]->type == RAY_LIST;
-    if (!in_agg && !any_list && e->len != 2) return 0;
+    /* in the gated walk a lambda called inline with no call for an argument
+     * goes on to its own test below (#2054) */
+    if (!in_agg && !any_list && e->len != 2 &&
+        __builtin_expect(!with_in || !el[0] || el[0]->type != RAY_LIST, 1))
+        return 0;
     if (!in_agg && e->len == 2 && el[1] && el[1]->type == -RAY_SYM && !(el[1]->attrs & ATTR_QUOTED) &&
         update_names_col(tbl, el[1]->i64) && !ray_env_get_lexical_local(el[1]->i64)) return 0;
     ray_t* h = el[0];
@@ -27953,6 +27998,344 @@ static ray_t* in_atom_member(in_atom_ctx_t* x, ray_t* (*mf)(ray_t*, ray_t*), ray
     return b;
 }
 
+/* The value the query gives `a`, an atom's text that reads no row, as an
+ * output of its own over the rows read through `x` (prepared): itself when
+ * written; an aggregate's one value over the kept rows (#1975); else
+ * evaluated once, and *ran set when that ran an effect.  NULL when it is
+ * no one value here; else owned, or an error. */
+static inline __attribute__((always_inline))
+ray_t* in_atom_value(in_atom_ctx_t* x, ray_t* a, int64_t at, bool* ran) {
+    int64_t ref;
+    ray_t* v = NULL;
+    if (a->type < 0 && (a->type != -RAY_SYM || (a->attrs & ATTR_QUOTED))) {
+        ray_retain(a);
+        return a;
+    }
+    if (expr_contains_agg(a) &&
+        ((v = in_atom_agg_value(x, a, at)) || collect_col_refs_walk(a, x->tbl, &ref, 1, 0, true) > 0))
+        return v;   /* the aggregate's one value over the kept rows; one that
+                     * reads no column and is no atom as an output is
+                     * evaluated below */
+    if (query_expr_effect_free(a)) return query_spec_eval(a);
+    v = ray_eval(a);   /* once: its effect runs here, not per row */
+    if (v && !RAY_IS_ERR(v) && ray_is_lazy(v)) v = ray_lazy_materialize(v);
+    *ran = true;
+    return v;
+}
+
+static ray_t* in_atom_walk(in_atom_ctx_t* x, ray_t* e, int64_t at, int* n, int depth);
+
+/* `e`, a call of a lambda written in place, ((fn params body...) args...),
+ * with each membership of an atom in a column its body takes written as
+ * its answer (#2054).  The membership is decided from the value an atom
+ * has where in or not-in is called, as for a call written in the output:
+ * each argument, which reads no row, is the value the query gives it as
+ * an output of its own (in_atom_value), the parameters are bound to those
+ * values while the body is walked, and the arguments are then written as
+ * those values, so an effect in one runs once.  A call whose body is then
+ * pure and reads no row is evaluated here, and an atom it gives stands in
+ * its place, spread over the rows as the written membership is.  `e`
+ * itself (retained) when its body takes no membership. */
+/* A statement `e` of the body of a lambda in_atom_lambda_call walks, in
+ * the frame its parameters are bound in: its memberships written
+ * (in_atom_walk), a (let name x) whose x reads no row and runs no effect
+ * bound in that frame to x's value, so a membership after it reads the
+ * name's value, and a (do ...) taken statement by statement.  Once a
+ * statement binds a name to a value not known here, *stop is set and the
+ * statements after it keep their text.  *pure is cleared by a statement
+ * that runs an effect or reads a row.  Owned, or an error. */
+static ray_t* in_atom_stmt(in_atom_ctx_t* x, ray_t* e, int64_t at, int* m, int depth, bool* stop, bool* pure) {
+    if (*stop || depth > 32) {
+        *pure = false;
+        ray_retain(e);
+        return e;
+    }
+    const void* form = e && e->type == RAY_LIST && !(e->attrs & ATTR_QUOTED) && e->len > 0
+                     ? walk_head_form(((ray_t**)ray_data(e))[0]) : NULL;
+    ray_t** el = form ? (ray_t**)ray_data(e) : NULL;
+    if (form == (const void*)ray_do_fn) {
+        ray_t* out = ray_list_new((int32_t)e->len);
+        for (int64_t i = 0; i < e->len && out && !RAY_IS_ERR(out); i++) {
+            ray_t* c = i == 0 ? el[0] : in_atom_stmt(x, el[i], at, m, depth + 1, stop, pure);
+            if (!c || RAY_IS_ERR(c)) { ray_release(out); return c ? c : ray_error("oom", NULL); }
+            out = ray_list_append(out, c);
+            if (i > 0) ray_release(c);
+        }
+        if (out && !RAY_IS_ERR(out)) out->attrs = e->attrs;
+        return out ? out : ray_error("oom", NULL);
+    }
+    if (form == (const void*)ray_let_fn && e->len == 3 && el[1] && el[1]->type == -RAY_SYM &&
+        !(el[1]->attrs & ATTR_QUOTED)) {
+        ray_t* w = in_atom_walk(x, el[2], at, m, depth + 1);
+        if (!w || RAY_IS_ERR(w)) return w ? w : ray_error("oom", NULL);
+        ray_t* v = !in_atom_reads_row(w, x->tbl, 0) && query_expr_effect_free(w) ? query_spec_eval(w) : NULL;
+        if (v && RAY_IS_ERR(v)) { ray_error_free(v); v = NULL; }
+        if (!v || ray_env_set_local(el[1]->i64, v) != RAY_OK) { *stop = true; *pure = false; }
+        if (v) ray_release(v);
+        if (w == el[2]) { ray_release(w); ray_retain(e); return e; }
+        ray_t* out = ray_list_new(3);
+        if (out && !RAY_IS_ERR(out)) out = ray_list_append(out, el[0]);
+        if (out && !RAY_IS_ERR(out)) out = ray_list_append(out, el[1]);
+        if (out && !RAY_IS_ERR(out)) out = ray_list_append(out, w);
+        ray_release(w);
+        if (out && !RAY_IS_ERR(out)) out->attrs = e->attrs;
+        return out ? out : ray_error("oom", NULL);
+    }
+    ray_t* c = in_atom_walk(x, e, at, m, depth + 1);
+    if (c && !RAY_IS_ERR(c) && (!query_expr_effect_free(c) || in_atom_reads_row(c, x->tbl, 0))) *pure = false;
+    return c;
+}
+
+/* Does the text of `e`, a call's head, read a column of `tbl` outside the
+ * lambdas written in it? */
+static bool in_atom_head_reads_col(ray_t* e, ray_t* tbl, int depth) {
+    if (!e || depth > 32) return true;
+    if (e->type == -RAY_SYM) return sym_names_col(tbl, e->i64) || ((e->attrs & ATTR_QUOTED) && tbl_has_col(tbl, e->i64));
+    if (e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len == 0) return false;
+    const void* form = walk_head_form(((ray_t**)ray_data(e))[0]);
+    if (form == (const void*)ray_fn || form == (const void*)ray_quote_fn) return false;
+    for (int64_t i = 0; i < e->len; i++)
+        if (in_atom_head_reads_col(((ray_t**)ray_data(e))[i], tbl, depth + 1)) return true;
+    return false;
+}
+
+static ray_t* in_atom_lambda_call(in_atom_ctx_t* x, ray_t* e, int64_t at, int* n, int depth, ray_t* clo);
+
+/* `e`, a call's head, with each lambda written in it replaced by 0: making
+ * a lambda runs none of its body, so what the head's evaluation runs is
+ * what the rest of its text runs.  Retained `e` when it holds no lambda;
+ * NULL on oom. */
+static ray_t* in_atom_head_no_fns(ray_t* e, int depth) {
+    if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len == 0 || depth > 32) {
+        if (e) ray_retain(e);
+        return e;
+    }
+    ray_t** el = (ray_t**)ray_data(e);
+    if (walk_head_form(el[0]) == (const void*)ray_fn) return ray_i64(0);
+    ray_t* out = NULL;
+    for (int64_t i = 0; i < e->len; i++) {
+        ray_t* c = in_atom_head_no_fns(el[i], depth + 1);
+        if (!c || RAY_IS_ERR(c)) { if (out) ray_release(out); return c; }
+        if (!out && c != el[i]) {   /* the first change: copy what came before */
+            out = ray_list_new((int32_t)e->len);
+            for (int64_t j = 0; j < i && out && !RAY_IS_ERR(out); j++) out = ray_list_append(out, el[j]);
+        }
+        if (out && !RAY_IS_ERR(out)) out = ray_list_append(out, c);
+        ray_release(c);
+        if (out && RAY_IS_ERR(out)) return NULL;
+    }
+    if (!out) { ray_retain(e); return e; }
+    out->attrs = e->attrs;
+    return out;
+}
+
+/* `e`, a call whose head is computed and holds a lambda written in it:
+ * the head, which reads no column outside such a lambda and runs no
+ * effect, evaluated here, and a lambda it gives called as its text written
+ * in place (in_atom_lambda_call), with the locals a closure captured bound
+ * as they are when it is called.  `e` itself (retained) when not. */
+__attribute__((noinline))
+static ray_t* in_atom_computed_call(in_atom_ctx_t* x, ray_t* e, int64_t at, int* n, int depth) {
+    ray_t** el = (ray_t**)ray_data(e);
+    ray_t* h = el[0];
+    if (!in_atom_text_has(h, in_atom_gate_mask(), 0) || in_atom_head_reads_col(h, x->tbl, 0)) {
+        ray_retain(e); return e;
+    }
+    ray_t* hp = in_atom_head_no_fns(h, 0);   /* a lambda in it, a computed callee in its body included, runs nothing */
+    bool pure = hp && !RAY_IS_ERR(hp) && query_expr_effect_free(hp);
+    if (hp && !RAY_IS_ERR(hp)) ray_release(hp);
+    if (!pure) { ray_retain(e); return e; }
+    ray_t* f = query_spec_eval(h);
+    ray_t* clo = f && !RAY_IS_ERR(f) && f->type == RAY_LAMBDA ? LAMBDA_CLOSURE(f) : NULL;
+    ray_t* crows = clo ? LAMBDA_CAPROWS(f) : NULL;
+    bool rows = false;     /* a capture that holds a row's value */
+    if (crows && crows->type == RAY_U8)
+        for (int64_t i = 0; i < crows->len && !rows; i++) rows = ((uint8_t*)ray_data(crows))[i] != 0;
+    else if (crows) rows = true;
+    bool lambda = f && !RAY_IS_ERR(f) && f->type == RAY_LAMBDA && !rows && (!clo || clo->type == RAY_DICT) &&
+                  !LAMBDA_TRUSTED(f) && LAMBDA_PARAMS(f) && LAMBDA_BODY(f) &&
+                  LAMBDA_BODY(f)->type == RAY_LIST && LAMBDA_BODY(f)->len > 0;
+    ray_t* form = lambda ? query_lambda_form(f) : NULL;
+    if (form && clo) ray_retain(clo);
+    if (f && RAY_IS_ERR(f)) ray_error_free(f); else if (f) ray_release(f);
+    if (!form) { ray_retain(e); return e; }
+    ray_t* call = ray_list_new((int32_t)e->len);
+    if (call && !RAY_IS_ERR(call)) call = ray_list_append(call, form);
+    ray_release(form);
+    for (int64_t i = 1; i < e->len && call && !RAY_IS_ERR(call); i++) call = ray_list_append(call, el[i]);
+    if (!call || RAY_IS_ERR(call)) {
+        if (clo) ray_release(clo);
+        return call ? call : ray_error("oom", NULL);
+    }
+    call->attrs = e->attrs;
+    ray_t* r = in_atom_lambda_call(x, call, at, n, depth, clo);
+    if (clo) ray_release(clo);
+    if (r == call) { ray_release(r); ray_release(call); ray_retain(e); return e; }
+    ray_release(call);
+    return r;
+}
+
+/* The (let name value) statements that bind, in a lambda's body, the locals
+ * the closure `clo` captured, its parameters `ps` (np of them) excepted:
+ * appended to `body`.  Owned, or an error. */
+static ray_t* in_atom_capture_lets(ray_t* body, ray_t* clo, ray_t* ps, int64_t np) {
+    ray_t* keys = ray_dict_keys(clo);
+    ray_t* vals = ray_dict_vals(clo);
+    if (!keys || keys->type != RAY_SYM || !vals || vals->type != RAY_LIST || keys->len != vals->len)
+        { ray_release(body); return ray_error("type", NULL); }
+    const int64_t* pids = np ? (const int64_t*)ray_data(ps) : NULL;
+    int64_t let_id = ray_sym_intern("let", 3);
+    for (int64_t i = 0; i < keys->len && body && !RAY_IS_ERR(body); i++) {
+        int64_t sym = ray_read_sym(ray_data(keys), i, RAY_SYM, keys->attrs);
+        bool param = false;
+        for (int64_t j = 0; j < np && !param; j++) param = pids[j] == sym;
+        if (param) continue;
+        ray_t* st = ray_list_new(3);
+        ray_t* hd = ray_sym(let_id);
+        ray_t* nm = ray_sym(sym);
+        ray_t* cv = ((ray_t**)ray_data(vals))[i];
+        ray_retain(cv);
+        ray_t* lit = query_value_literal(cv);   /* consumes cv */
+        if (st && !RAY_IS_ERR(st)) st = ray_list_append(st, hd);
+        if (st && !RAY_IS_ERR(st)) st = ray_list_append(st, nm);
+        if (st && !RAY_IS_ERR(st) && lit && !RAY_IS_ERR(lit)) st = ray_list_append(st, lit);
+        else if (st && !RAY_IS_ERR(st)) { ray_release(st); st = lit ? lit : NULL; lit = NULL; }
+        if (hd) ray_release(hd);
+        if (nm) ray_release(nm);
+        if (lit && !RAY_IS_ERR(lit)) ray_release(lit);
+        if (!st || RAY_IS_ERR(st)) { ray_release(body); return st ? st : ray_error("oom", NULL); }
+        body = ray_list_append(body, st);
+        ray_release(st);
+    }
+    return body ? body : ray_error("oom", NULL);
+}
+
+/* The call `e` of the lambda written in place at its head, with `clo` the
+ * locals it captured as a closure (NULL: none): see above.  The parameters
+ * and the captures are bound in frames of their own while the body is
+ * walked; a body that is then pure and reads no row is evaluated in those
+ * frames, statement by statement, the last giving its value. */
+__attribute__((noinline))
+static ray_t* in_atom_lambda_call(in_atom_ctx_t* x, ray_t* e, int64_t at, int* n, int depth, ray_t* clo) {
+    ray_t** el = (ray_t**)ray_data(e);
+    ray_t* lam = el[0];
+    ray_t** ll = (ray_t**)ray_data(lam);
+    ray_t* ps = ll[1];
+    int64_t np = !ps || ps->type <= 0 ? -1 : ps->len == 0 ? 0 : ps->type == RAY_SYM ? ps->len : -1;
+    bool body_in = false;
+    uint64_t mask = in_atom_gate_mask();
+    for (int64_t j = 2; j < lam->len && !body_in; j++) body_in = in_atom_text_has(ll[j], mask, 0);
+    if (!body_in || np < 0 || np != e->len - 1 || depth > 32) { ray_retain(e); return e; }
+    for (int64_t i = 1; i < e->len; i++)
+        if (!el[i] || expr_names_output(el[i], x->keys, 0) || in_atom_reads_row(el[i], x->tbl, 0)) {
+            ray_retain(e); return e;
+        }
+    if (!in_atom_prepare(x)) { ray_retain(e); return e; }
+    ray_t* vs_stack[8] = {0};
+    ray_t** vs = vs_stack;     /* the arguments' values */
+    if (np > 8) {
+        vs = (ray_t**)ray_alloc_raw((size_t)np * sizeof(ray_t*));
+        if (!vs) return ray_error("oom", NULL);
+        memset(vs, 0, (size_t)np * sizeof(ray_t*));
+    }
+    ray_t* err = NULL;
+    bool ran = false, have = true;
+    for (int64_t i = 0; i < np && have; i++) {
+        vs[i] = in_atom_value(x, el[i + 1], at, &ran);
+        if (vs[i] && RAY_IS_ERR(vs[i])) { err = vs[i]; vs[i] = NULL; have = false; }
+        else if (!vs[i]) have = false;
+    }
+    ray_t* body = NULL;    /* the body with its memberships written */
+    ray_t* val = NULL;     /* the body's value, when folded */
+    int m = 0;
+    if (have) {
+        const int64_t* pids = np ? (const int64_t*)ray_data(ps) : NULL;
+        int frames = 0;
+        if (clo && ray_env_push_capture(clo, NULL, 0) != RAY_OK) err = ray_error("oom", NULL);
+        else if (clo) frames++;
+        if (!err && ray_env_push_scope() != RAY_OK) err = ray_error("oom", NULL);
+        else if (!err) frames++;
+        if (!err) {
+            bool bound = true;
+            for (int64_t i = 0; i < np && bound; i++) bound = ray_env_set_local(pids[i], vs[i]) == RAY_OK;
+            body = bound ? ray_list_new((int32_t)lam->len) : NULL;
+            bool stop = false, fold = true;
+            for (int64_t j = 0; j < lam->len && body && !RAY_IS_ERR(body); j++) {
+                ray_t* c = j < 2 ? ll[j] : in_atom_stmt(x, ll[j], at, &m, depth + 1, &stop, &fold);
+                if (!c || RAY_IS_ERR(c)) { ray_release(body); body = c ? c : ray_error("oom", NULL); break; }
+                body = ray_list_append(body, c);
+                if (j >= 2) ray_release(c);
+            }
+            if (!body || RAY_IS_ERR(body)) { err = body ? body : ray_error("oom", NULL); body = NULL; }
+            /* a pure body reading no row: its statements evaluated here, in
+             * the frames that bind the parameters, as the call would */
+            else if (fold && !stop && m > 0) {
+                ray_t** bl = (ray_t**)ray_data(body);
+                for (int64_t j = 2; j < body->len; j++) {
+                    if (val) ray_release(val);
+                    val = ray_eval(bl[j]);
+                    if (val && !RAY_IS_ERR(val) && ray_is_lazy(val)) val = ray_lazy_materialize(val);
+                    if (!val || RAY_IS_ERR(val)) break;
+                }
+                if (val && RAY_IS_ERR(val)) {
+                    const char* code = ray_err_code(val);
+                    if (code && (strcmp(code, "oom") == 0 || strcmp(code, "cancel") == 0)) err = val;
+                    else ray_error_free(val);   /* the call raises it as written */
+                    val = NULL;
+                } else if (val && !(val->type < 0 && !(val->type <= -RAY_LAMBDA && val->type >= -RAY_VARY))) {
+                    ray_release(val);   /* not one atom: the call stays */
+                    val = NULL;
+                }
+            }
+        }
+        while (frames-- > 0) ray_env_pop_scope();
+    }
+    if (err || !have || (m == 0 && !ran) || val) {
+        for (int64_t i = 0; i < np; i++) if (vs[i]) ray_release(vs[i]);
+        if (vs != vs_stack) ray_free_raw(vs);
+        if (body) ray_release(body);
+        if (err) { if (val) ray_release(val); return err; }
+        if (val) { (*n)++; return query_value_literal(val); }   /* consumes val */
+        ray_retain(e);
+        return e;
+    }
+    /* the call, its body as walked (the captures bound by lets first), its
+     * arguments the values they gave */
+    if (clo) {
+        ray_t* nb = ray_list_new((int32_t)(body->len + 4));
+        ray_t** bl = (ray_t**)ray_data(body);
+        if (nb && !RAY_IS_ERR(nb)) nb = ray_list_append(nb, bl[0]);
+        if (nb && !RAY_IS_ERR(nb)) nb = ray_list_append(nb, bl[1]);
+        if (nb && !RAY_IS_ERR(nb)) nb = in_atom_capture_lets(nb, clo, ps, np);
+        for (int64_t j = 2; j < body->len && nb && !RAY_IS_ERR(nb); j++) nb = ray_list_append(nb, bl[j]);
+        ray_release(body);
+        if (!nb || RAY_IS_ERR(nb)) {
+            for (int64_t i = 0; i < np; i++) if (vs[i]) ray_release(vs[i]);
+            if (vs != vs_stack) ray_free_raw(vs);
+            return nb ? nb : ray_error("oom", NULL);
+        }
+        body = nb;
+    }
+    body->attrs = lam->attrs;
+    ray_t* out = ray_list_new((int32_t)e->len);
+    if (out && !RAY_IS_ERR(out)) out = ray_list_append(out, m > 0 || clo ? body : lam);
+    ray_release(body);
+    for (int64_t i = 0; i < np; i++) {
+        ray_t* lit = query_value_literal(vs[i]);   /* consumes vs[i] */
+        vs[i] = NULL;
+        if (out && !RAY_IS_ERR(out) && lit && !RAY_IS_ERR(lit)) out = ray_list_append(out, lit);
+        else if (out && !RAY_IS_ERR(out)) { ray_release(out); out = lit ? lit : ray_error("oom", NULL); }
+        if (lit && !RAY_IS_ERR(lit)) ray_release(lit);
+        if (out && RAY_IS_ERR(out)) break;
+    }
+    for (int64_t i = 0; i < np; i++) if (vs[i]) ray_release(vs[i]);
+    if (vs != vs_stack) ray_free_raw(vs);
+    if (!out || RAY_IS_ERR(out)) return out ? out : ray_error("oom", NULL);
+    out->attrs = e->attrs;
+    (*n)++;
+    return out;
+}
+
 /* `e`, an output of the query read through `x` (the one at `at`), with
  * each membership of an atom in a column written as its answer over the
  * rows read; `e` itself (retained) when none is.  A lambda or helper call,
@@ -27967,6 +28350,8 @@ static ray_t* in_atom_walk(in_atom_ctx_t* x, ray_t* e, int64_t at, int* n, int d
     }
     ray_t** el = (ray_t**)ray_data(e);
     ray_t* h = el[0];
+    if (head_is_fn_literal(h)) return in_atom_lambda_call(x, e, at, n, depth, NULL);
+    if (h && h->type == RAY_LIST && !(h->attrs & ATTR_QUOTED)) return in_atom_computed_call(x, e, at, n, depth);
     if (head_calls_user_fn(h) || walk_keeps_form(h)) { ray_retain(e); return e; }
     ray_t* (*mf)(ray_t*, ray_t*) = e->len == 3 ? in_atom_head_fn(h) : NULL;
     int64_t ref;
@@ -27975,22 +28360,8 @@ static ray_t* in_atom_walk(in_atom_ctx_t* x, ray_t* e, int64_t at, int* n, int d
         (collect_col_refs_walk(el[2], x->tbl, &ref, 1, 0, true) > 0 || (!x->update && expr_names_output(el[2], x->keys, 0))) &&
         !expr_names_output(a, x->keys, 0) && !in_atom_reads_row(a, x->tbl, 0)) {
         if (!in_atom_prepare(x)) { ray_retain(e); return e; }
-        ray_t* v = NULL;
         bool ran = false;
-        if (a->type < 0 && (a->type != -RAY_SYM || (a->attrs & ATTR_QUOTED))) {
-            ray_retain(a);
-            v = a;
-        } else if (expr_contains_agg(a) &&
-                   ((v = in_atom_agg_value(x, a, at)) || collect_col_refs_walk(a, x->tbl, &ref, 1, 0, true) > 0)) {
-            /* the aggregate's one value over the kept rows; one that reads
-             * no column and is no atom as an output is evaluated below */
-        } else if (query_expr_effect_free(a)) {
-            v = query_spec_eval(a);
-        } else {
-            v = ray_eval(a);   /* once: its effect runs here, not per row */
-            if (v && !RAY_IS_ERR(v) && ray_is_lazy(v)) v = ray_lazy_materialize(v);
-            ran = true;
-        }
+        ray_t* v = in_atom_value(x, a, at, &ran);
         if (v && RAY_IS_ERR(v)) return v;
         bool atom = v && v->type < 0 && !(v->type <= -RAY_LAMBDA && v->type >= -RAY_VARY);
         ray_t* b = atom ? in_atom_member(x, mf, v, el[2], at) : NULL;
