@@ -6,13 +6,13 @@
 (set S ["a" "b"])
 (set Y (as 'SYM ["a" "b"]))
 
-;; the issue's case, and the error the handler sees
-(try (lag S) (fn [e] 'caught)) -- 'caught
-(try (lag S) (fn [e] (at e 'code))) -- 'type
-(try (lag S) (fn [e] (at e 'msg))) -- "time-series shift: string vectors are not supported yet"
+;; the issue's case, written with deltas: lag and lead take a string
+;; vector since #2175.  The error the handler sees
+(try (deltas S) (fn [e] 'caught)) -- 'caught
+(try (deltas S) (fn [e] (at e 'code))) -- 'type
+(try (deltas S) (fn [e] (at e 'msg))) -- "deltas expects a numeric or temporal vector, got STR"
 
 ;; every time-series builtin that escaped, on a string vector
-(try (lead S) 0) -- 0
 (try (deltas S) 0) -- 0
 (try (ratios S) 0) -- 0
 (try (sums S) 0) -- 0
@@ -33,23 +33,23 @@
 (try (sums (lag S)) 0) -- 0
 
 ;; in a compiled function
-(set f (fn [x] (try (lag x) (fn [e] 'caught))))
+(set f (fn [x] (try (deltas x) (fn [e] 'caught))))
 (f S) -- 'caught
 (set h (fn [x] (+ 1 (try (sums x) 0))))
 (h S) -- 1
 
 ;; a body that ends with something else keeps its own value; a refused
 ;; input raises at the call since #2057, so try catches it there
-(set d (fn [x] (try (do (lag x) 5) 0)))
+(set d (fn [x] (try (do (deltas x) 5) 0)))
 (d S) -- 0
 (d [1 2 3]) -- 5
 
 ;; valid input answers as before
 (try (lag [1 2 3]) 0) -- [0Nl 1 2]
-(f [1 2 3]) -- [0Nl 1 2]
+(f [1 2 3]) -- [0Nl 1 1]
 (h [1 2 3]) -- [2 4 7]
 (try (sum (sums [1 2 3])) 0) -- 10
 (sum (try (sums [1 2 3]) 0)) -- 10
 
 ;; in a query, try already caught it row by row
-(at (select {r: (try (lag s) 0) from: (table [s] (list S))}) 'r) -- [0 0]
+(at (select {r: (try (deltas s) 0) from: (table [s] (list S))}) 'r) -- [0 0]

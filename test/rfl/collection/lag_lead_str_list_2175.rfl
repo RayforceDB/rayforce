@@ -1,0 +1,53 @@
+;; #2175: lag and lead move a STR or a LIST column as they move any other
+;; column, where they raised type.  A row with no source row is the empty
+;; string, null, in a STR, and the null value in a LIST, which has no
+;; sentinel: what the window form answers for the same column.
+
+(set T (table [k o s l v] (list ['a 'a 'b] [1 2 1] (list "x" "yy" "a string past twelve bytes") (list [1 2] "two" 'three) [10 20 30])))
+(set S (at T 's))
+(set L (at T 'l))
+
+;; a STR column, called directly
+(lag S) -- ["" "x" "yy"]
+(lead S) -- ["yy" "a string past twelve bytes" ""]
+(type (lag S)) -- 'STR
+(nil? (at (lag S) 0)) -- true
+(nil? (at (lag S) 1)) -- false
+(lag (lag S)) -- ["" "" "x"]
+(lag ["q"]) -- [""]
+(count (lag (at (take T 0) 's))) -- 0
+(type (lag (at (take T 0) 's))) -- 'STR
+
+;; a LIST of mixed values and a LIST of vectors
+(type (lag L)) -- 'LIST
+(nil? (at (lag L) 0)) -- true
+(at (lag L) 1) -- [1 2]
+(at (lag L) 2) -- "two"
+(at (lead L) 0) -- "two"
+(at (lead L) 1) -- 'three
+(nil? (at (lead L) 2)) -- true
+(at (lag (list [1 2] [3] [])) 2) -- [3]
+(count (lag (list [1 2] [3] []))) -- 3
+(nil? (at (lag (list "x")) 0)) -- true
+(lag (list)) -- (list)
+
+;; in a query: select, update, where: and by:
+(at (select {from: T p: (lag s)}) 'p) -- ["" "x" "yy"]
+(at (update {from: T p: (lead s)}) 'p) -- ["yy" "a string past twelve bytes" ""]
+(at (update {from: T p: (lag s) by: k}) 'p) -- ["" "x" ""]
+(at (select {from: T p: (lag s) where: (> o 1)}) 'p) -- ["x"]
+(at (at (select {from: T p: (lead l)}) 'p) 0) -- "two"
+(nil? (at (at (update {from: T p: (lag l)}) 'p) 0)) -- true
+(at (at (select {from: T p: (lag l) where: (> o 1)}) 'p) 0) -- [1 2]
+(count (at (select {from: T p: (lag l) by: k}) 'p)) -- 2
+;; a LIST written as a new column under update where: or by: still
+;; raises, as on dev for any LIST there
+(update {from: T p: (lag l) where: (> o 1)}) !- type
+(update {from: T p: l where: (> o 1)}) !- type
+(update {from: T p: (lag l) by: k}) !- type
+(update {from: T p: l by: k}) !- type
+
+;; the types that answered still answer the same
+(lag (at T 'v)) -- [0Nl 10 20]
+(lead (as 'SYM ["a" "b"])) -- (as 'SYM ["b" ""])
+(lag [1 0Nl 3]) -- [0Nl 1 0Nl]

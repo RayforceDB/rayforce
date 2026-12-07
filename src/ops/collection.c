@@ -6710,7 +6710,43 @@ static inline bool ts_mean_as_timespan(uint16_t opcode, int8_t t) {
            (opcode == OP_AVGS || opcode == OP_MAVG || opcode == OP_MDEV);
 }
 
-static ray_t* ts_alloc_like(ray_t* x) {
+/* lag and lead of a STR or LIST vector: x moved `rows` rows (1 or more)
+ * back, or ahead when `lead`, as the window form moves a column
+ * (win_gather_rows).  Their cells are not fixed-width, so they are
+ * gathered, not copied.  A row with no source row is the empty string,
+ * null, in a STR and the null value in a LIST, which has no sentinel. */
+static __attribute__((noinline)) ray_t* shift_cells(ray_t* x, bool lead, int64_t rows) {
+    int64_t n = x->len;
+    if (n == 0) { ray_retain(x); return x; }
+    ray_t* ix_hdr = NULL;
+    int64_t* ix = (int64_t*)scratch_alloc(&ix_hdr, (size_t)n * sizeof(int64_t));
+    if (!ix) return ray_error("oom", NULL);
+    for (int64_t i = 0; i < n; i++) {
+        /* rows can be any positive int64: i + rows is not formed past the end */
+        int64_t src = lead ? (rows < n - i ? i + rows : -1) : i - rows;
+        ix[i] = src < 0 ? 0 : src;   /* row 0 stands in, replaced below */
+    }
+    ray_t* out = gather_by_idx(x, ix, n);
+    scratch_free(ix_hdr);
+    if (!out || RAY_IS_ERR(out)) return out ? out : ray_error("oom", NULL);
+    int64_t lo = lead ? (rows < n ? n - rows : 0) : 0;      /* the rows with no source */
+    int64_t hi = lead ? n : (rows < n ? rows : n);
+    for (int64_t i = lo; i < hi; i++) {
+        if (out->type == RAY_LIST) {
+            ray_t** cells = (ray_t**)ray_data(out);
+            if (cells[i]) ray_release(cells[i]);
+            ray_retain(RAY_NULL_OBJ);
+            cells[i] = RAY_NULL_OBJ;
+        } else {
+            out = ray_str_vec_set_take(out, i, "", 0);
+            if (!out || RAY_IS_ERR(out)) return out ? out : ray_error("oom", NULL);
+            ray_vec_set_null(out, i, true);
+        }
+    }
+    return out;
+}
+
+static inline __attribute__((always_inline)) ray_t* ts_alloc_like(ray_t* x) {
     ray_t* out = (x->type == RAY_SYM)
                ? ray_sym_vec_new(x->attrs & RAY_SYM_W_MASK, x->len)
                : ray_vec_new(x->type, x->len);
@@ -6738,6 +6774,7 @@ static void ts_set_boundary(ray_t* out, int64_t idx) {
 
 static ray_t* shift_vec_eager(ray_t* x, bool lead) {
     if (!x || RAY_IS_ERR(x)) return x;
+    if (x->type == RAY_STR || x->type == RAY_LIST) return shift_cells(x, lead, 1);
     if (!ray_is_vec(x)) return ray_error("type", "time-series shift expects a vector input");
     if (RAY_IS_PARTED(x->type)) {
         ray_t* flat = parted_to_flat_vec(x);
@@ -8529,7 +8566,7 @@ static ray_t* moving_minmax_vec_eager(ray_t* x, uint16_t opcode, int64_t window,
  * ts_input_error the error it gives for an input the test refuses. */
 static inline __attribute__((always_inline)) bool ts_input_ok(uint16_t opcode, int8_t t) {
     switch (opcode) {
-        case OP_LAG: case OP_LEAD:   return t != RAY_STR;
+        case OP_LAG: case OP_LEAD:   return true;   /* STR too (#2175) */
         case OP_DELTAS:              return ts_delta_type(t);
         case OP_RATIOS:              return ts_ratio_type(t);
         case OP_SUMS: case OP_AVGS: case OP_MINS: case OP_MAXS: case OP_PRDS:
@@ -8543,8 +8580,6 @@ static inline __attribute__((always_inline)) bool ts_input_ok(uint16_t opcode, i
 
 static __attribute__((noinline, cold)) ray_t* ts_input_refused(uint16_t opcode, int8_t t) {
     switch (opcode) {
-        case OP_LAG: case OP_LEAD:
-            return ray_error("type", "time-series shift: string vectors are not supported yet");
         case OP_DELTAS:
             return ray_error("type", "deltas expects a numeric or temporal vector, got %s", ray_type_name(t));
         case OP_RATIOS:
@@ -8717,6 +8752,7 @@ ray_t* ray_lag_fn(ray_t* x) {
     if (ray_is_lazy(x)) return ray_lazy_append(x, OP_LAG);
     if (ray_is_vec(x)) return ts_start_lazy_unary(x, OP_LAG, ray_lag_op);
     if (ray_is_empty_list(x)) { ray_retain(x); return x; }   /* (list) in, (list) out (#1790) */
+    if (x && x->type == RAY_LIST) return lag_vec_eager(x);   /* its cells move (#2175) */
     return ray_error("type", "lag expects a vector input, got %s", ray_type_name(x ? x->type : 0));
 }
 
@@ -8724,6 +8760,7 @@ ray_t* ray_lead_fn(ray_t* x) {
     if (ray_is_lazy(x)) return ray_lazy_append(x, OP_LEAD);
     if (ray_is_vec(x)) return ts_start_lazy_unary(x, OP_LEAD, ray_lead_op);
     if (ray_is_empty_list(x)) { ray_retain(x); return x; }   /* (list) in, (list) out (#1790) */
+    if (x && x->type == RAY_LIST) return lead_vec_eager(x);   /* its cells move (#2175) */
     return ray_error("type", "lead expects a vector input, got %s", ray_type_name(x ? x->type : 0));
 }
 
