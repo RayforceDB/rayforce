@@ -902,6 +902,33 @@ static int64_t heap_release_free_pages(ray_heap_t* h);
  * safe cross-heap buddy coalescing.
  * -------------------------------------------------------------------------- */
 
+/* The type a block carries while a freelist holds it (#2133).  A count of 0
+ * does not say a block is free: one whose last reference another thread is
+ * dropping reads 0 between ray_release_last and ray_free_node's store of 1,
+ * while that thread still reads and writes it, and it then goes to its
+ * owner's foreign list.  Merging it there corrupted the freelists and
+ * handed the block out twice.  No object has this type (an atom's is a
+ * negated vector type, -127 at the least), heap_insert_block sets it beside
+ * the order, and a block leaves a freelist only to be allocated, which
+ * clears the header, or to merge into a free block, inside which nothing
+ * reads it.  The pool header block has type 0.  So the type alone tells a
+ * free block, and the order and type are read as one 16-bit field: one
+ * load and compare where the count and the order took two. */
+#define RAY_FREE_TYPE ((int8_t)INT8_MIN)
+_Static_assert(offsetof(ray_t, type) == offsetof(ray_t, order) + 1,
+               "order and type are one 16-bit field for the free check");
+
+/* Is b a block of `order` on a freelist?  b is a block's start: a buddy
+ * address always is.  Only the heap's own thread inserts blocks, and no
+ * thread writes the order or type of a block it is releasing. */
+RAY_INLINE bool heap_block_free(const ray_t* b, uint8_t order) {
+    const uint8_t want[2] = { order, (uint8_t)RAY_FREE_TYPE };
+    uint16_t got, w;
+    memcpy(&got, &b->order, sizeof got);
+    memcpy(&w, want, sizeof w);
+    return got == w;
+}
+
 RAY_INLINE void heap_insert_block(ray_heap_t* h, ray_t* blk, uint8_t order) {
     dfd_add(blk);
     ray_fl_head_t* head = &h->freelist[order];
@@ -912,6 +939,7 @@ RAY_INLINE void heap_insert_block(ray_heap_t* h, ray_t* blk, uint8_t order) {
     head->fl_next = blk;
     ray_atomic_store(&blk->rc, 0);  /* free marker */
     blk->order = order;
+    blk->type  = RAY_FREE_TYPE;     /* on a freelist: see heap_block_free */
     /* Free-block AGE (page-release aging, see GC pass 5).  `attrs` is dead
      * state while a block is free — splits already leave garbage here and
      * every allocation rewrites the header — so it carries the number of
@@ -935,8 +963,8 @@ RAY_INLINE void heap_split_block(ray_heap_t* h, ray_t* blk,
 /* --------------------------------------------------------------------------
  * Coalescing: merge block with buddies up to pool_order
  *
- * Pool header at offset 0 has rc=1 and order=RAY_ORDER_MIN, so buddy
- * checks always fail before reaching the header. Safe sentinel.
+ * The pool header at offset 0 has type 0, never RAY_FREE_TYPE, so the
+ * buddy check (heap_block_free) always fails at the header. Safe sentinel.
  * -------------------------------------------------------------------------- */
 
 static void heap_coalesce(ray_heap_t* h, ray_t* blk,
@@ -947,14 +975,14 @@ static void heap_coalesce(ray_heap_t* h, ray_t* blk,
     /* During parallel execution, coalesce only same-pool buddies owned by
      * THIS heap.  blk is local (this path runs only for local frees), and
      * buddies stay in-pool (ray_buddy_of XORs within the pool), so a free
-     * (rc==0) buddy lives only on our own freelist — which only we touch
-     * during parallel.  rc!=0 excludes in-flight cross-thread frees.  The
+     * buddy lives only on our own freelist — which only we touch during
+     * parallel.  heap_block_free excludes in-flight cross-thread frees.  The
      * heap_id guard is belt-and-suspenders against unexpected aliasing. */
     if (atomic_load_explicit(&ray_parallel_flag, memory_order_relaxed) != 0) {
         for (;; order++) {
             if (order >= pool_order) break;
             ray_t* buddy = ray_buddy_of(blk, order, pool_base);
-            if (ray_atomic_load(&buddy->rc) != 0 || buddy->order != order) break;
+            if (!heap_block_free(buddy, order)) break;
             ray_pool_hdr_t* bphdr = ray_pool_of(buddy);
             if (!bphdr || bphdr->heap_id != h->id) break;
             fl_remove(buddy);
@@ -973,8 +1001,7 @@ static void heap_coalesce(ray_heap_t* h, ray_t* blk,
         ray_t* buddy = ray_buddy_of(blk, order, pool_base);
         __builtin_prefetch(buddy, 0, 1);
 
-        uint32_t buddy_rc = ray_atomic_load(&buddy->rc);
-        if (buddy_rc != 0 || buddy->order != order) break;
+        if (!heap_block_free(buddy, order)) break;
 
         fl_remove(buddy);
         if (fl_empty(&h->freelist[order]))
@@ -2675,8 +2702,8 @@ RAY_INLINE void ray_free_block(ray_t* v) {
         if (IS_SLAB_ORDER(order)) {
             int idx = SLAB_INDEX(order);
             if (h->slabs[idx].count < h->slab_cap[idx]) {
-                /* rc=1 so buddy coalescing skips slab-cached blocks (a buddy
-                 * freed concurrently reads rc; rc==0 would wrongly merge). */
+                /* rc=1 marks the block held. Coalescing skips it because
+                 * its type is never RAY_FREE_TYPE (heap_block_free). */
                 ray_atomic_store(&v->rc, 1);
                 dfd_add(v);
                 h->slabs[idx].stack[h->slabs[idx].count++] = v;
@@ -2738,8 +2765,9 @@ RAY_INLINE void ray_free_node(ray_t* v) {
     if (dfd_contains(v)) dfd_report("ray_free (double free)", v);
 #endif
 
-    /* Guard: keep rc=1 while releasing children so buddy coalescing
-     * won't merge this block prematurely (it checks buddy_rc==0). */
+    /* Guard: keep rc=1 while releasing children.  Coalescing also wants
+     * the free type (heap_block_free), so the moment ray_release_last left
+     * the count at 0 is no opening either. */
     ray_atomic_store(&v->rc, 1);
 
     /* A mapped block owning a shared region takes its descriptor now: aux
@@ -2887,7 +2915,8 @@ RAY_INLINE void ray_free_walk_enter(ray_t* v) {
 #ifdef DEBUG
     if (dfd_contains(v)) dfd_report("ray_free (double free)", v);
 #endif
-    /* rc=1 while the children go, so buddy coalescing skips the block. */
+    /* rc=1 while the children go.  Coalescing skips the block anyway: its
+     * type is not RAY_FREE_TYPE until heap_insert_block sets it. */
     ray_atomic_store(&v->rc, 1);
     /* A lambda's n_locals slot is not a reference.  The lambda is dying,
      * so clear it and let the loop take slots 0..CAPROWS as one run. */
@@ -3599,8 +3628,7 @@ static bool heap_reclaim_admits(const ray_pool_entry_t* pe, unsigned mode) {
  * stale), and otherwise one header per cascade offset settles a pool — the
  * offset is always the start of a block, never inside one, since only a
  * block starting at the pool header could span it.  A filter, not the test:
- * a block another thread is freeing into h right now reads rc 0 too, before
- * it is on any list of h's.  heap_find_empty_pools confirms.  A parked
+ * heap_find_empty_pools confirms.  A parked
  * pool is not a candidate: it is empty by construction, and its blocks are
  * on no list. */
 static uint32_t heap_empty_pool_candidates(ray_heap_t* h, unsigned mode,
@@ -3614,7 +3642,7 @@ static uint32_t heap_empty_pool_candidates(ray_heap_t* h, unsigned mode,
         int k = h->pools[p].pool_order - 1;
         for (; k >= RAY_ORDER_MIN; k--) {
             ray_t* b = (ray_t*)(pb + BSIZEOF(k));
-            if (ray_atomic_load(&b->rc) != 0 || b->order != k) break;
+            if (!heap_block_free(b, (uint8_t)k)) break;
         }
         if (k < RAY_ORDER_MIN) out[n++] = p;
     }
