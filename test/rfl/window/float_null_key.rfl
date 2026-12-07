@@ -1,0 +1,23 @@
+;; window form — two float nulls are one key, as two integer nulls are and
+;; as select by: groups them (#2169).  An F32 part: key with nulls, and an
+;; F64 or F32 one beside another key, gave every null row a partition of its
+;; own.
+;;   f, h : 1.0 null 1.0 null     v : 10 20 30 40
+(set H (table [k f h i v] (list ['a 'a 'a 'a] [1.0 0Nf 1.0 0Nf] (as 'F32 [1.0 0Nf 1.0 0Nf]) [1 0Nl 1 0Nl] [10 20 30 40])))
+(at (window {from: H part: [i] funcs: {s: (sum v)}}) 's) -- [40 60 40 60]
+(at (window {from: H part: [f] funcs: {s: (sum v)}}) 's) -- [40 60 40 60]
+(at (window {from: H part: [h] funcs: {s: (sum v)}}) 's) -- [40 60 40 60]
+(at (window {from: H part: [k f] funcs: {s: (sum v)}}) 's) -- [40 60 40 60]
+(at (window {from: H part: [k h] funcs: {s: (sum v)}}) 's) -- [40 60 40 60]
+(at (window {from: H part: [h] funcs: {c: (count v)}}) 'c) -- [2 2 2 2]
+(at (window {from: H part: [h] asc: [v] frame: 'running funcs: {s: (sum v)}}) 's) -- [10 20 40 60]
+(at (select {s: (sum v) from: H by: h}) 's) -- [40 60]
+
+;; the lines of #2169: rows 0 and 2 share the null key
+(set w [1 2 4])
+(set F (table [h v] (list (as 'F32 [0Nf 1.0 0Nf]) w)))
+(at (window {from: F part: [h] funcs: {s: (sum v)}}) 's) -- [5 2 5]
+(at (window {from: F part: [h] funcs: {s: (count v)}}) 's) -- [2 1 2]
+(at (select {s: (sum v) from: F by: h}) 's) -- [5 2]
+(set DK (table [k h v] (list ['x 'x 'x] [0Nf 1.0 0Nf] w)))
+(at (window {from: DK part: [k h] funcs: {s: (sum v)}}) 's) -- [5 2 5]

@@ -43,13 +43,13 @@ static inline bool win_keys_differ(ray_t* const* vecs, uint32_t n_keys,
         case RAY_F64: {
             double a = ((const double*)ray_data(col))[ra];
             double b = ((const double*)ray_data(col))[rb];
-            if (a != b) return true;
+            if (a != b && !(a != a && b != b)) return true;   /* two nulls (NaN) are equal */
             break;
         }
         case RAY_F32: {
             float a = ((const float*)ray_data(col))[ra];
             float b = ((const float*)ray_data(col))[rb];
-            if (a != b) return true;
+            if (a != b && !(a != a && b != b)) return true;   /* two nulls (NaN) are equal */
             break;
         }
         case RAY_I32: case RAY_DATE: case RAY_TIME:
@@ -1197,6 +1197,7 @@ ray_t* exec_window(ray_graph_t* g, ray_op_t* op, ray_t* tbl) {
      * value is, and the cells are gathered from the value column once every
      * partition is done (win_gather_rows).  by_row[f] keeps that column and
      * whether this call owns it. */
+    ray_t* fail = NULL;   /* the error a function's own call raised, for the oom: exit */
     ray_t** by_row = (ray_t**)calloc(n_funcs ? n_funcs : 1, 2 * sizeof(ray_t*) + 2);
     if (!by_row) {
         for (uint32_t j = 0; j < n_funcs; j++)
@@ -1828,6 +1829,34 @@ ray_t* exec_window(ray_graph_t* g, ray_op_t* op, ray_t* tbl) {
             }
         }
 
+        /* rank is the builtin's function over each partition's rows, taken
+         * in the partition's order: each row gets the builtin's answer for
+         * it.  It sorts and allocates, so it runs here and not in a worker. */
+        for (uint32_t f = 0; f < n_funcs; f++) {
+            if (ext->window.func_kinds[f] != RAY_WIN_FN_RANK || !func_vecs[f]) continue;
+            int64_t* out = (int64_t*)ray_data(result_vecs[f]);
+            for (int64_t p = 0; p < n_parts; p++) {
+                int64_t ps = part_offsets[p], len = part_offsets[p + 1] - ps;
+                ray_t* rows = gather_by_idx(func_vecs[f], sorted_idx + ps, len);
+                ray_t* r = rows && !RAY_IS_ERR(rows) ? ray_rank_fn(rows) : rows;
+                if (rows && !RAY_IS_ERR(rows)) ray_release(rows);
+                if (!r || RAY_IS_ERR(r) || r->type != RAY_I64 || r->len != len) {
+                    if (r && RAY_IS_ERR(r)) fail = r;
+                    else if (r) ray_release(r);
+                    for (uint32_t j = 0; j < n_funcs; j++) {
+                        ray_release(result_vecs[j]);
+                        result_vecs[j] = NULL;
+                    }
+                    scratch_free(poff_hdr);
+                    scratch_free(indices_hdr);
+                    goto oom;
+                }
+                const int64_t* rd = (const int64_t*)ray_data(r);
+                for (int64_t i = 0; i < len; i++) out[sorted_idx[ps + i]] = rd[i];
+                ray_release(r);
+            }
+        }
+
         /* Set RAY_ATTR_HAS_NULLS on vectors that actually received nulls */
         for (uint32_t f = 0; f < n_funcs; f++)
             win_finalize_nulls(result_vecs[f]);
@@ -1947,5 +1976,5 @@ oom:
     win_drop_by_row(by_row, by_row_owned, n_funcs);
     /* Same free-order rule as the success path above. */
     scratch_free(frame_hdr);
-    return ray_error("oom", NULL);
+    return fail ? fail : ray_error("oom", NULL);
 }

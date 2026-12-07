@@ -204,6 +204,29 @@ The `part:` keys group rows as `select`'s `by:` does: a float `-0.0` is
 the key `0.0`, for one key or several
 ([#2170](https://github.com/RayforceDB/rayforce/issues/2170)).
 
+Two float nulls are one key too, as two integer nulls are.
+
+`funcs:` also takes `rank`, the builtin of that name run over each
+partition's rows: a row's 0-based place in the ascending order of the column
+within its partition. The rows are read in the partition's order, so rows
+equal on the column are placed by `asc:` and `desc:`, and by the table's row
+order without them. `frame:` does not bear on it:
+
+```lisp
+(set T (table [k v] (list ['a 'a 'a 'b 'b 'b] [5 2 5 4 4 7])))
+(window {from: T
+         part: [k]
+         funcs: {r: (rank v)}})
+; k v r
+; -----
+; a 5 1
+; a 2 0
+; a 5 2
+; b 4 0
+; b 4 1
+; b 7 2
+```
+
 ### Rank and Order
 
 ```lisp

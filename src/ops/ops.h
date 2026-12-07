@@ -641,6 +641,7 @@ static inline bool agg_is_truth_agg(uint16_t op) {
 #define RAY_WIN_FIRST_VALUE  11
 #define RAY_WIN_LAST_VALUE   12
 #define RAY_WIN_NTH_VALUE   13
+#define RAY_WIN_FN_RANK     14  /* the builtin rank over the partition's rows */
 
 /* Frame types */
 #define RAY_FRAME_ROWS    0
