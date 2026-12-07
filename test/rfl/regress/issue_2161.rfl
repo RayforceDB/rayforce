@@ -1,0 +1,150 @@
+;; #2161: a closure whose body calls in or not-in answers as the query
+;; written with its twin, each capture the body reads written as its value
+;; when that value is an atom, by name, through a helper, through apply
+;; and in in's atom.  A capture of any other value (a vector, a list, a
+;; table, a function, a string), a capture as a call's head and a closure
+;; made in a query keep the call as before.
+(set t (table [s n k] (list ['x 'b 'ax] [1 2 3] [1 1 2])))
+(set mk (fn [a] (fn [v] (and (in v s) (== a 1)))))
+(set gc (mk 1))
+
+;; the issue's table
+(at (select {r: (gc 'x) from: t}) 'r) -- [true true true]
+(at (select {r: (gc 'x) m: n from: t}) 'r) -- [true true true]
+(at (select {r: (gc 'x) m: (sum n) from: t}) 'r) -- [true]
+(at (select {r: (gc 'x) from: t where: (> n 1)}) 'r) -- [false false]
+(at (update {r: (gc 'x) from: t where: (> n 1)}) 'r) -- [false false false]
+(at (select {r: (gc 'b) from: t where: (> n 1)}) 'r) -- [true true]
+(at (select {r: (gc 'b) from: t where: (> n 9)}) 'r) -- (at (select {r: (and (in 'b s) (== 1 1)) from: t where: (> n 9)}) 'r)
+(at (select {r: (gc 'b) from: (take t 0)}) 'r) -- (at (select {r: (and (in 'b s) (== 1 1)) from: (take t 0)}) 'r)
+(set gc0 (mk 0))
+(at (select {r: (gc0 'x) from: t}) 'r) -- (at (select {r: (and (in 'x s) (== 0 1)) from: t}) 'r)
+
+;; a symbol, a number
+(set mk3 (fn [a] (fn [v] (in a s))))
+(set g3 (mk3 'b))
+(at (select {r: (g3 0) from: t where: (> n 1)}) 'r) -- [true true]
+;; a symbol made at run time is written quoted too
+(set g3c (mk3 (as 'SYM "b")))
+(at (select {r: (g3c 0) from: t where: (> n 1)}) 'r) -- [true true]
+(set mk2 (fn [w] (fn [v] (in v w))))
+(set mkn (fn [a] (fn [v] (and (in v n) (== a 7)))))
+(set gn (mkn 7))
+(at (update {r: (gn 3) from: t where: (> n 1)}) 'r) -- (at (update {r: (and (in 3 n) (== 7 7)) from: t where: (> n 1)}) 'r)
+
+;; a captured symbol naming a column of the table: a query reads such a
+;; literal as the column, the closure reads the symbol: kept as before
+(set g3n (mk3 (as 'SYM "s")))
+(at (select {r: (g3n 0) from: t where: (> n 1)}) 'r) -- [false false]
+(set g3q (mk3 's))
+(at (update {r: (g3q 0) from: t where: (> n 1)}) 'r) -- [false false false]
+;; a capture read before an argument that may raise: the argument is still
+;; read first, so the call is written
+(set mkr (fn [a] (fn [v] (in (+ a v) n))))
+(set gr (mkr 1))
+(at (select {r: (gr (abs 1)) from: t where: (> n 1)}) 'r) -- [true true]
+
+;; a capture is read before a column or a global of its name
+(set mks (fn [s] (fn [v] (in v s))))
+(set gs (mks 'b))
+(at (select {r: (gs 'b) from: t where: (> n 1)}) 'r) -- [true true]
+(at (select {r: (gs 'x) from: t where: (> n 1)}) 'r) -- [false false]
+(set w 77)
+(set mkw (fn [w] (fn [v] (and (in v s) (== w 1)))))
+(set gw (mkw 1))
+(at (select {r: (gw 'b) from: t where: (> n 1)}) 'r) -- [true true]
+(set mkk (fn [n] (fn [v] (and (in v s) (== n 1)))))
+(set gk (mkk 1))
+(at (select {r: (gk 'b) from: t where: (> n 1)}) 'r) -- [true true]
+
+;; through a helper, a helper it calls, apply, not-in, a closure with no
+;; parameter, and in in's atom
+(set g (fn [v] (in v s)))
+(set mkh (fn [a] (fn [v] (and (g v) (== a 1)))))
+(set gh (mkh 1))
+(at (select {r: (gh 'b) from: t where: (> n 1)}) 'r) -- [true true]
+(set mkc (fn [a] (fn [v] (gc v))))
+(set gcc (mkc 1))
+(at (select {r: (gcc 'b) from: t where: (> n 1)}) 'r) -- [true true]
+(set mkf (fn [a] (fn [v w2] (and (in v s) (== a 1)))))
+(set gf (mkf 1))
+(at (select {r: (apply gf 'b 1) from: t where: (> n 1)}) 'r) -- [true true]
+(set mkd (fn [a] (fn [v] (and (not-in v s) (== a 1)))))
+(set gd (mkd 1))
+(at (update {r: (gd 'b) from: t where: (> n 1)}) 'r) -- [false false false]
+(set mk0 (fn [a] (fn [] (in a s))))
+(set g0 (mk0 'b))
+(at (select {r: (g0) from: t where: (> n 1)}) 'r) -- [true true]
+(set mka (fn [a] (fn [v] a)))
+(set ga (mka 'b))
+(at (select {r: (in (ga 0) s) from: t where: (> n 1)}) 'r) -- [true true]
+
+;; an argument that rebinds the closure's name: the twin holds the values
+;; it read, the call answers as written
+(set g3 (mk3 'b))
+(at (select {r: (g3 (first (list 0 (set g3 0)))) m: n from: t}) 'r) -- [true true true]
+g3 -- 0
+(set gc (mk 1))
+(at (update {r: (gc (first (list 'b (set gc 0)))) from: t where: (> n 1)}) 'r) -- [false true true]
+gc -- 0
+
+;; kept as before, dev's answer: a capture of a vector (written as its
+;; value, it would raise length under an aggregate, where the direct call
+;; answers: #2216), a list, a table, a function or a string, a
+;; capture as a call's head, by:
+(set mkvs (fn [u] (fn [v] (and (in v s) (== (count u) 2)))))
+(set gvs (mkvs [1 2]))
+(at (select {r: (gvs 'x) from: t}) 'r) -- [true false false]
+(at (update {r: (gvs 'b) from: t where: (> n 1)}) 'r) -- [false true true]
+(set mkv (fn [u] (fn [v] (if (first u) (first v) (first v)))))
+(set hg (mkv [true true]))
+(at (select {r: (in (hg s) s) from: t}) 'r) -- [true true true]
+(set gsv (mk2 ['b 'q]))
+(at (select {r: (gsv 'b) from: t where: (> n 1)}) 'r) -- [true true]
+(set mkl (fn [w] (fn [v] (and (in v s) (== (count w) 2)))))
+(set gl (mkl (list 1 'a)))
+(at (select {r: (gl 'b) from: t where: (> n 1)}) 'r) -- [true false]
+(set mkt (fn [w] (fn [v] (and (in v s) (== (count w) 3)))))
+(set gt (mkt t))
+(at (select {r: (gt 'b) from: t where: (> n 1)}) 'r) -- [true false]
+(set mkg (fn [h] (fn [v] (and (in v s) (h 1)))))
+(set gg (mkg (fn [x] (== x 1))))
+(at (select {r: (gg 'b) from: t where: (> n 1)}) 'r) -- [true false]
+;; a capture as a call's head is the captured function, not a global of
+;; its name: kept
+(set h in)
+(set mkm2 (fn [h] (fn [v] (and (in v s) (h v s)))))
+(set gm2 (mkm2 (fn [a b] false)))
+(at (select {r: (gm2 'b) from: t where: (> n 1)}) 'r) -- [false false]
+(set hh2 (fn [v] (in v s)))
+(set mkq (fn [hh2] (fn [v] (and (in v s) (hh2 v)))))
+(set gq2 (mkq (fn [x] false)))
+(at (select {r: (gq2 'b) from: t where: (> n 1)}) 'r) -- [false false]
+;; a captured atom named like in or like a global lambda, as a head: the
+;; atom is called, a type error, as the direct call raises
+(set mki (fn [in] (fn [v] (and (not-in v s) (in v s)))))
+(set gi1 (mki 1))
+(at (select {r: (gi1 'b) from: t where: (> n 1)}) 'r) !- type
+(set mkq1 (fn [hh2] (fn [v] (and (not-in v s) (hh2 v)))))
+(set gq1 (mkq1 1))
+(at (select {r: (gq1 'q) from: t where: (> n 1)}) 'r) !- type
+(set h 0)
+(set mkm (fn [h] (fn [v] (h v s))))
+(set gm (mkm in))
+(at (select {r: (gm 'b) from: t where: (> n 1)}) 'r) -- [true false]
+;; a string, which a query's in does not take where the direct call does
+(set gstr (mk2 "ab"))
+(at (select {r: (gstr "a") from: t}) 'r) -- (list [true] [true] [true])
+(set g3s (mk3 "x"))
+(at (select {r: (g3s 0) from: t where: (> n 1)}) 'r) -- [false false]
+;; a lambda written in place inside the closure's body, as inside a
+;; global helper's, is not written: dev's answer, the capture shadowed by
+;; the inner parameter too
+(set mkz (fn [a] (fn [v] ((fn [z] (and (in z s) (== a 1))) v))))
+(set gz (mkz 1))
+(at (select {r: (gz 'b) from: t where: (> n 1)}) 'r) -- [true false]
+(set mkz2 (fn [a] (fn [v] ((fn [a] (in a s)) v))))
+(set gz2 (mkz2 'x))
+(at (select {r: (gz2 'b) from: t where: (> n 1)}) 'r) -- [true false]
+(set gc (mk 1))
+(at (select {r: (gc 'b) from: t by: k}) 'r) -- [true false]

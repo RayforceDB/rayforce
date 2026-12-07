@@ -831,9 +831,21 @@ by its name is written in place in the twin, in the same class
 a lambda calling `g` answer as `(in 'x s)`, while a chain of calls is at
 most eight lambdas long, the query reaches at most eight distinct lambdas
 through one call, and the helpers written in place add at most 512 forms to
-the twin; past those limits the call keeps its answer. These keep their answers too: a lambda that captures a value of the function that
-made it ([#2161](https://github.com/RayforceDB/rayforce/issues/2161)), a
-helper reaching one of these through another, recursion and mutual
+the twin; past those limits the call keeps its answer. A lambda that
+captures values of the function that made it is taken in the same class
+when every value it captures (the names its body reads from the function
+that made it) is an atom, each written into the twin as that value
+([#2161](https://github.com/RayforceDB/rayforce/issues/2161)): with
+`(set mk (fn [a] (fn [v] (and (in v s) (== a 1)))))` and
+`(set gc (mk 1))`, `(gc 'x)` answers as `(and (in 'x s) (== 1 1))`, and a
+capture is read before a column or a global of its name, as the call reads
+it. These keep their answers too: a capture the body reads that holds a
+vector (written as its value under an aggregate it would raise `length`
+where the direct call answers,
+[#2216](https://github.com/RayforceDB/rayforce/issues/2216)), a list, a
+dict, a table, a function or a string (a string in a query's `in` is not
+supported), a capture as a call's head, a lambda made inside a
+query, a helper reaching one of these through another, recursion and mutual
 recursion, a body with a `let` or an effect, a
 body naming a local of the function the query is written in, an argument
 with an effect in a call by name, `apply` of `in` or of `not-in` itself,

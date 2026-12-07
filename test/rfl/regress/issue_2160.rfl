@@ -37,7 +37,7 @@
 (set gh (fn [v] (and (in v s) (h1 v))))
 (at (select {r: (gh 'x) from: t where: (> n 1)}) 'r) -- (at (select {r: (and (in 'x s) (== 'x 'x)) from: t where: (> n 1)}) 'r)
 
-;; kept as before: a callee with a let, a closure or an effect, recursion
+;; kept as before: a callee with a let or an effect, recursion
 ;; and mutual recursion, a callee a parameter or a column hides, by:
 (set gl (fn [v] (let u v) (in u s)))
 (set gl2 (fn [v] (gl v)))
@@ -45,7 +45,8 @@
 (set mk (fn [a] (fn [v] (and (in v s) (== a 1)))))
 (set gc (mk 1))
 (set gc2 (fn [v] (gc v)))
-(at (select {r: (gc2 'x) n: n from: t}) 'r) -- [true false false]
+;; a closure of atoms is written in place too (#2161)
+(at (select {r: (gc2 'x) n: n from: t}) 'r) -- (at (select {r: (and (in 'x s) (== 1 1)) n: n from: t}) 'r)
 (set cnt 0)
 (set ge (fn [v] (do (set cnt (+ cnt 1)) (in v s))))
 (set ge2 (fn [v] (ge v)))
