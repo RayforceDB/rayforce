@@ -8886,7 +8886,10 @@ static bool expr_nests_whole_verb_in(ray_t* e, ray_t* tbl, int depth, const wv_s
          * count (a recursion's base case, #2047) */
         if (sc && ray_is_cond_fn((const void*)(uintptr_t)fn->i64) && e->len >= 3) {
             for (int64_t i = 1; i + 1 < e->len; i += 2)
-                if (!wv_rowfree(es[i], sc, 0)) return false;
+                if (!wv_rowfree(es[i], sc, 0)) {
+                    if (agg) g_wv_sj_maybe = true;   /* its arms may join a column (#2168) */
+                    return false;
+                }
             for (int64_t i = 2; i < e->len; i++)
                 if ((i == e->len - 1 || !(i & 1)) &&
                     expr_nests_whole_verb_in(es[i], tbl, depth + 1, sc, agg)) return true;
@@ -17594,6 +17597,20 @@ static ray_t* nonagg_eval_per_group_impl(ray_t* expr, ray_t* tbl,
     return result;
 }
 
+/* Set by query_code_needs_group's walk with the verbs, and so by
+ * expr_names_group_code's, when it reaches a head holding str-join.  Its
+ * caller then tests the expression for a str-join of a column
+ * (qcng_sj_of_column), which joins the rows it is given, in an `if`'s arm
+ * or a helper too, so it is not read over all the rows and split by group
+ * (#2168).  It is false between walks: a caller that returns before the
+ * test clears it. */
+static _Thread_local bool g_qcng_sj;
+static __attribute__((noinline, cold)) bool qcng_sj_of_column(ray_t* e, ray_t* tbl) {
+    g_qcng_sj = false;
+    bool r = (expr_nests_helper_agg_sj(e, tbl, -1) & 6) != 0;
+    g_qcng_sj = false;
+    return r;
+}
 static ray_t* query_eval_rowwise_if(ray_t* e, ray_t* tbl);
 static void rw_swallow(ray_t* err);
 static bool rw_has_if(ray_t* e, ray_t* tbl, int depth);
@@ -17604,7 +17621,8 @@ static bool query_code_needs_group(ray_t* e, ray_t* tbl, bool head, int depth, i
  * value over the rows, split by group, is its value per group. */
 static bool expr_reads_own_row(ray_t* e, ray_t* tbl) {
     int budget = 4096;
-    return !query_code_needs_group(e, tbl, false, 0, &budget, true);
+    if (query_code_needs_group(e, tbl, false, 0, &budget, true)) { g_qcng_sj = false; return false; }
+    return !(RAY_UNLIKELY(g_qcng_sj) && qcng_sj_of_column(e, tbl));
 }
 
 static bool expr_names_group_code(ray_t* e, ray_t* tbl, bool head, int depth);
@@ -17616,7 +17634,8 @@ static bool expr_names_group_code(ray_t* e, ray_t* tbl, bool head, int depth);
  * budget runs out, which keeps a helper per group; a row-local expression
  * nested past its depth is not sent per group for that. */
 static bool expr_needs_group_rows(ray_t* e, ray_t* tbl) {
-    return expr_names_group_code(e, tbl, false, 0) && !expr_reads_own_row(e, tbl);
+    if (expr_names_group_code(e, tbl, false, 0)) return !expr_reads_own_row(e, tbl);
+    return RAY_UNLIKELY(g_qcng_sj) && qcng_sj_of_column(e, tbl);
 }
 
 /* A plain grouped output whose `if` chooses per row: evaluated once over
@@ -34390,6 +34409,8 @@ static bool query_code_needs_group_v(ray_t* e, ray_t* tbl, int depth, int* budge
         /* aggregates only (an update's helper): str-join joins the rows it
          * is given into one text, as an aggregate reduces them (#2120) */
         if (!verbs) return fp == (const void*)ray_str_join_fn && e->type == RAY_BINARY;
+        /* with the verbs, str-join is noted for the caller (g_qcng_sj) */
+        if (RAY_UNLIKELY(fp == (const void*)ray_str_join_fn) && e->type == RAY_BINARY) g_qcng_sj = true;
         for (size_t i = 0; i < sizeof query_whole_col_verbs / sizeof *query_whole_col_verbs; i++)
             if (query_whole_col_verbs[i] == fp) return true;
         return false;
@@ -34428,11 +34449,16 @@ static bool query_helper_call_hoists(ray_t* e, ray_t* tbl, ray_t* f) {
     /* and the functions passed to it, `(h reverse i)`; a verb called in an
      * argument is that argument's, as inline */
     int budget = 4096;
-    for (int64_t i = 1; i < e->len; i++)
-        if ((es[i]->type == -RAY_SYM || key_literal_is_fn(es[i])) &&
-            query_code_needs_group(es[i], tbl, false, 0, &budget, true)) return false;
-    return f->type == RAY_LAMBDA ? !query_code_needs_group_v(f, NULL, 0, &budget, true)
-                                 : !query_code_needs_group(f, NULL, false, 0, &budget, true);
+    bool needs = false;
+    for (int64_t i = 1; i < e->len && !needs; i++)
+        needs = (es[i]->type == -RAY_SYM || key_literal_is_fn(es[i])) &&
+                query_code_needs_group(es[i], tbl, false, 0, &budget, true);
+    if (!needs)
+        needs = f->type == RAY_LAMBDA ? query_code_needs_group_v(f, NULL, 0, &budget, true)
+                                      : query_code_needs_group(f, NULL, false, 0, &budget, true);
+    if (needs) { g_qcng_sj = false; return false; }
+    /* nor one joining a column it is given, in an `if`'s arm too (#2168) */
+    return !(RAY_UNLIKELY(g_qcng_sj) && qcng_sj_of_column(e, tbl));
 }
 
 /* Is `h`, the head of the call `e`, a lambda written in place, `(fn [x]
@@ -46556,6 +46582,8 @@ static bool update_dag_err_final(ray_t* out, ray_t* cerr, bool if_refused) {
  * whose error (a misspelt column) is the one reported. */
 static bool update_agg_is_cell(ray_t* expr, ray_t* tbl);
 static ray_t* update_cell_rows(ray_t* expr, ray_t* tbl, ray_t* val, int64_t n);
+static bool update_helper_or_str_join(ray_t* expr);
+static bool update_expr_has_str_join(ray_t* e, ray_t* tbl);
 
 /* A new column under where: from first/last of a LIST column: the cell is
  * a LIST value, which a new column under where: cannot take (it must be a
@@ -46706,6 +46734,11 @@ static ray_t* update_eval_on_impl(ray_t* sub, ray_t* expr, bool expand, bool* da
          * column, as written alone: the if then chooses per row over its
          * arms' whole values (query_eval_rowwise_if), as in a select (#2118) */
         if (per_row && query_count_running(expr, sub, false, 0) > 0) per_row = 0;
+        /* str-join of a column in an arm joins the rows, as in a select;
+         * row by row it joined each row's own cell (#2168) */
+        if (per_row && nrows > 0 && RAY_UNLIKELY(update_helper_or_str_join(expr)) &&
+            update_expr_has_str_join(expr, sub))
+            per_row = 0;
         if (per_row && expr_contains_agg_over_column(expr, sub)) {
             /* Per row, an aggregate over a column sees one cell:
              * `(if (> i (avg i)) ..)` would compare each row with itself.
@@ -46826,10 +46859,25 @@ static __attribute__((noinline, cold)) bool expr_has_str_join_call(ray_t* e, ray
     if (!fn || fn->type < RAY_UNARY || fn->type > RAY_VARY) return false;
     if (fn->type == RAY_BINARY && (const void*)(uintptr_t)fn->i64 == (const void*)ray_str_join_fn &&
         expr_is_str_join_call(e, tbl) && expr_refs_any_column(e, tbl)) return true;
-    if (!sub || (fn->attrs & RAY_FN_SPECIAL_FORM)) return false;
+    /* an `if`'s arms are read over the rows the query reads, as an
+     * aggregate in them is (#2168); another special form's are its own */
+    if (!sub || ((fn->attrs & RAY_FN_SPECIAL_FORM) &&
+                 !(fn->type == RAY_VARY && ray_is_cond_fn((const void*)(uintptr_t)fn->i64))))
+        return false;
     for (int64_t i = 1; i < e->len; i++)
         if (expr_has_str_join_call(es[i], tbl, depth + 1)) return true;
     return false;
+}
+
+/* Does the update expression `e`, its helpers written in place, call
+ * str-join of a column (#2168)?  Asked only when a head holds a helper or
+ * str-join (update_helper_or_str_join). */
+static __attribute__((noinline, cold)) bool update_expr_has_str_join(ray_t* e, ray_t* tbl) {
+    ray_t* x = select_out_inline_sj(e, tbl);
+    if (!x || RAY_IS_ERR(x)) { if (x) ray_error_free(x); return false; }
+    bool r = expr_has_str_join_call(x, tbl, 0);
+    ray_release(x);
+    return r;
 }
 
 /* The update expression `x`, its helpers inlined: does it aggregate a

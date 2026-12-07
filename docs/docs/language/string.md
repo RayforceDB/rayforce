@@ -205,9 +205,8 @@ rows under `by:`, into one text, as the direct call on the column does (see
 To join each cell on its own, map over the column:
 `(map (fn [x] (str-join x "-")) l)`. A call around the joined text gives
 what the same call around an aggregate gives, and a helper whose body
-joins a column answers as that body written in place. In an update's `if`
-that chooses per row it still joins each row's cell, and under `by:` with
-such an `if` it takes the whole table's join (see the same section).
+joins a column answers as that body written in place, in an arm of an `if`
+too.
 
 ### format
 
