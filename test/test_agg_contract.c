@@ -654,12 +654,12 @@ static test_result_t test_derived_key_per_symbol_route(void) {
      * workers from here on, whatever the host's count. */
     ray_pool_destroy();
     TEST_ASSERT_EQ_I(ray_pool_init_total(8), RAY_OK);
-    r = ray_eval_str("(do (.sys.exec \"rm -rf /tmp/rf_agg_contract_dkgate\") "
-                     "(set j (til 240000)) "
-                     "(set uu (as 'SYMBOL (map (fn [k] (format (if (== 0 (% k 2)) \"http://a/%.html\" \"https://b/%.php\") (% k 50000))) j))) "
-                     "(set ww (as 'SYMBOL (map (fn [k] (format \"w%\" k)) j))) "
-                     "(.db.splayed.set \"/tmp/rf_agg_contract_dkgate/t\" (table [w u v] (list ww uu (% j 7)))) "
-                     "(set TF (.db.splayed.get \"/tmp/rf_agg_contract_dkgate/t\")) 0)");
+    r = ray_eval_str(ray_test_tmp("(do (.sys.exec \"rm -rf /tmp/rf_agg_contract_dkgate\") "
+                                  "(set j (til 240000)) "
+                                  "(set uu (as 'SYMBOL (map (fn [k] (format (if (== 0 (% k 2)) \"http://a/%.html\" \"https://b/%.php\") (% k 50000))) j))) "
+                                  "(set ww (as 'SYMBOL (map (fn [k] (format \"w%\" k)) j))) "
+                                  "(.db.splayed.set \"/tmp/rf_agg_contract_dkgate/t\" (table [w u v] (list ww uu (% j 7)))) "
+                                  "(set TF (.db.splayed.get \"/tmp/rf_agg_contract_dkgate/t\")) 0)"));
     TEST_ASSERT_NOT_NULL(r); TEST_ASSERT_FALSE(RAY_IS_ERR(r)); ray_release(r);
     ray_derived_key_mem_budget_set_for_test(16 * 1024 * 1024);
     agg_route_reset();
@@ -728,9 +728,9 @@ static test_result_t test_derived_key_per_symbol_route(void) {
      * order of the texts, as the materialized inner select's do: a kind
      * the second half of the rows alone shows comes last, whatever task
      * coded its rows. */
-    r = ray_eval_str("(do (set u3 (as 'SYMBOL (map (fn [k] (format (if (== 0 (% k 2)) \"http://a/%.html\" (< k 120000) \"https://b/%.php\" \"https://c/%.jpg\") (% k 25000))) j))) "
-                     "(.db.splayed.set \"/tmp/rf_agg_contract_dkgate/t3\" (table [w u v] (list ww u3 (% j 7)))) "
-                     "(set TF3 (.db.splayed.get \"/tmp/rf_agg_contract_dkgate/t3\")) 0)");
+    r = ray_eval_str(ray_test_tmp("(do (set u3 (as 'SYMBOL (map (fn [k] (format (if (== 0 (% k 2)) \"http://a/%.html\" (< k 120000) \"https://b/%.php\" \"https://c/%.jpg\") (% k 25000))) j))) "
+                                  "(.db.splayed.set \"/tmp/rf_agg_contract_dkgate/t3\" (table [w u v] (list ww u3 (% j 7)))) "
+                                  "(set TF3 (.db.splayed.get \"/tmp/rf_agg_contract_dkgate/t3\")) 0)"));
     TEST_ASSERT_NOT_NULL(r); TEST_ASSERT_FALSE(RAY_IS_ERR(r)); ray_release(r);
     ray_derived_key_mem_budget_set_for_test(16 * 1024 * 1024);
     agg_route_reset();
@@ -767,7 +767,7 @@ static test_result_t test_derived_key_per_symbol_route(void) {
         TEST_ASSERT(r->type == -RAY_BOOL && r->b8, "the capped pass answers the same groups in the same order");
         ray_release(r);
     }
-    r = ray_eval_str("(.sys.exec \"rm -rf /tmp/rf_agg_contract_dkgate\")");
+    r = ray_eval_str(ray_test_tmp("(.sys.exec \"rm -rf /tmp/rf_agg_contract_dkgate\")"));
     if (r) ray_release(r);
 #endif
     /* A user lambda shadowing `substr` is what the compiled key would call. */
@@ -916,13 +916,13 @@ static test_result_t test_text_projection_budget_routes(void) {
      * of two partitions, whose column is no one vector: row-wise.  Both
      * the materialized select's groups (html rows 1000 per w, php 2000)
      * and distinct counts. */
-    r = ray_eval_str("(do (.sys.exec \"rm -rf /tmp/rf_agg_contract_tpb\") "
-                     "(.db.splayed.set \"/tmp/rf_agg_contract_tpb/s/t/\" T \"/tmp/rf_agg_contract_tpb/s/.sym\") "
-                     "(set TS (.db.splayed.get \"/tmp/rf_agg_contract_tpb/s/t/\" \"/tmp/rf_agg_contract_tpb/s/.sym\")) "
-                     "(.db.splayed.set \"/tmp/rf_agg_contract_tpb/p/2024.01.01/t/\" (take T 3000) \"/tmp/rf_agg_contract_tpb/p/.sym\") "
-                     "(.db.splayed.set \"/tmp/rf_agg_contract_tpb/p/2024.01.02/t/\" (take T -3000) \"/tmp/rf_agg_contract_tpb/p/.sym\") "
-                     "(set TP (.db.parted.get \"/tmp/rf_agg_contract_tpb/p/\" 't)) "
-                     "(set OS (select {from: MI by: [kind w] c: (count v) d: (count (distinct v)) asc: [kind w]})) 0)");
+    r = ray_eval_str(ray_test_tmp("(do (.sys.exec \"rm -rf /tmp/rf_agg_contract_tpb\") "
+                                  "(.db.splayed.set \"/tmp/rf_agg_contract_tpb/s/t/\" T \"/tmp/rf_agg_contract_tpb/s/.sym\") "
+                                  "(set TS (.db.splayed.get \"/tmp/rf_agg_contract_tpb/s/t/\" \"/tmp/rf_agg_contract_tpb/s/.sym\")) "
+                                  "(.db.splayed.set \"/tmp/rf_agg_contract_tpb/p/2024.01.01/t/\" (take T 3000) \"/tmp/rf_agg_contract_tpb/p/.sym\") "
+                                  "(.db.splayed.set \"/tmp/rf_agg_contract_tpb/p/2024.01.02/t/\" (take T -3000) \"/tmp/rf_agg_contract_tpb/p/.sym\") "
+                                  "(set TP (.db.parted.get \"/tmp/rf_agg_contract_tpb/p/\" 't)) "
+                                  "(set OS (select {from: MI by: [kind w] c: (count v) d: (count (distinct v)) asc: [kind w]})) 0)"));
     TEST_ASSERT_NOT_NULL(r); TEST_ASSERT_FALSE(RAY_IS_ERR(r)); ray_release(r);
     static const char* const stored[] = {
         "(set R (select {from: (select {from: TS lu: (lower URL) kind: (if (like lu \"*.html\") \"html\" \"php\") w: w v: v}) by: [kind w] c: (count v) d: (count (distinct v)) asc: [kind w]}))",
@@ -937,7 +937,7 @@ static test_result_t test_text_projection_budget_routes(void) {
         TEST_ASSERT_FMT(r->type == -RAY_BOOL && r->b8, "%s: the materialized select's groups", stored[c]);
         ray_release(r);
     }
-    r = ray_eval_str("(.sys.exec \"rm -rf /tmp/rf_agg_contract_tpb\")");
+    r = ray_eval_str(ray_test_tmp("(.sys.exec \"rm -rf /tmp/rf_agg_contract_tpb\")"));
     if (r) ray_release(r);
 #endif
     PASS();
@@ -1256,10 +1256,10 @@ static test_result_t test_if_coded_route(void) {
     ray_release(r);
 #ifndef RAY_OS_WINDOWS
     /* a parted table: row-wise, the same groups */
-    r = ray_eval_str("(do (.sys.exec \"rm -rf /tmp/rf_agg_contract_ifc\") "
-                     "(.db.splayed.set \"/tmp/rf_agg_contract_ifc/p/2024.01.01/t/\" (take T 36000) \"/tmp/rf_agg_contract_ifc/p/.sym\") "
-                     "(.db.splayed.set \"/tmp/rf_agg_contract_ifc/p/2024.01.02/t/\" (take T -36000) \"/tmp/rf_agg_contract_ifc/p/.sym\") "
-                     "(set TP (.db.parted.get \"/tmp/rf_agg_contract_ifc/p/\" 't)) 0)");
+    r = ray_eval_str(ray_test_tmp("(do (.sys.exec \"rm -rf /tmp/rf_agg_contract_ifc\") "
+                                  "(.db.splayed.set \"/tmp/rf_agg_contract_ifc/p/2024.01.01/t/\" (take T 36000) \"/tmp/rf_agg_contract_ifc/p/.sym\") "
+                                  "(.db.splayed.set \"/tmp/rf_agg_contract_ifc/p/2024.01.02/t/\" (take T -36000) \"/tmp/rf_agg_contract_ifc/p/.sym\") "
+                                  "(set TP (.db.parted.get \"/tmp/rf_agg_contract_ifc/p/\" 't)) 0)"));
     TEST_ASSERT_NOT_NULL(r); TEST_ASSERT_FALSE(RAY_IS_ERR(r)); ray_release(r);
     agg_route_reset();
     r = ray_eval_str("(set RP (select {from: (select {from: TP lu: (lower s) kind: (if (like lu \"*.html\") \"html\" (like lu \"*.php\") \"php\" \"other\") w: w x: x}) by: [kind w] c: (count x) asc: [kind w]}))");
@@ -1269,7 +1269,7 @@ static test_result_t test_if_coded_route(void) {
     TEST_ASSERT_NOT_NULL(r); TEST_ASSERT_FALSE(RAY_IS_ERR(r));
     TEST_ASSERT(r->type == -RAY_BOOL && r->b8, "the parted table's groups row-wise");
     ray_release(r);
-    r = ray_eval_str("(.sys.exec \"rm -rf /tmp/rf_agg_contract_ifc\")");
+    r = ray_eval_str(ray_test_tmp("(.sys.exec \"rm -rf /tmp/rf_agg_contract_ifc\")"));
     if (r) ray_release(r);
 #endif
     PASS();
