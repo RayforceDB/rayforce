@@ -644,6 +644,9 @@ typedef struct {
     uint8_t  locked    : 1;  /* locked against swap-out (heap_lock) */
     uint8_t  relock    : 1;  /* unlocked while parked; to be locked again
                               * once in service (heap_relock_pools) */
+    uint8_t  adopted   : 1;  /* held a live block of an ended thread's
+                              * when this heap's thread adopted it
+                              * (ray_heap_init, heap_adopt_record) */
 } ray_pool_entry_t;
 
 /* --------------------------------------------------------------------------
@@ -779,6 +782,12 @@ typedef struct ray_heap {
     ray_pool_entry_t pools[RAY_MAX_POOLS];         /* pool tracking for destroy/merge */
     struct ray_heap* pending_next;                /* link for pending-merge LIFO queue */
     struct ray_heap* idle_next;                   /* link for the abandoned-heap LIFO */
+    /* The blocks an ended thread left live in this heap when its thread
+     * adopted it, by address, ascending (ray_sys_alloc'd; NULL when there
+     * were none).  Read only by ray_heap_destroy, which keeps them (#2114),
+     * and released by it or by ray_heap_abandon. */
+    uintptr_t*      adopt_live;
+    uint64_t        adopt_n;
     char            swap_path[256];              /* dir for file-backed pool fallback (RAY_HEAP_SWAP env, default "./") */
 } ray_heap_t;
 

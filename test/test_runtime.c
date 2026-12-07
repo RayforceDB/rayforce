@@ -33,10 +33,12 @@
 #include "core/timer.h"     /* ray_timers_t, ray_timers_pump_for */
 #include "core/platform.h"  /* ray_os_cgroup_mem_limit */
 #include "mem/heap.h"       /* ray_heap_anon_watermark */
+#include "mem/cow.h"        /* ray_rc_sync */
 #include "lang/format.h"    /* ray_fmt for eval_err */
 #include "lang/eval.h"      /* ray_raise_render */
 #include "lang/env.h"       /* ray_fn_unary */
 #include "core/termesc.h"   /* ray_esc_write: error lines escaped (#1935) */
+#include <stdatomic.h>
 #include <stdio.h>
 #include <inttypes.h>
 #include <stdlib.h>
@@ -399,6 +401,28 @@ static int64_t own_heap_anon_pools(void) {
             if (!h->pools[i].backed) n += (int64_t)BSIZEOF(h->pools[i].pool_order);
     return n;
 }
+/* Of those, the ones that held no live block of an ended thread's when the
+ * thread adopted the heap: the pools a destroy gives back.  A pool that
+ * held one stays mapped through the destroy, the heap handed on idle again
+ * (#2114); earlier tests in the process leave such blocks. */
+static int64_t own_heap_anon_pools_returned(void) {
+    ray_heap_t* h = ray_tl_heap;
+    int64_t n = 0;
+    if (h)
+        for (uint32_t i = 0; i < h->pool_count; i++)
+            if (!h->pools[i].backed && !h->pools[i].adopted)
+                n += (int64_t)BSIZEOF(h->pools[i].pool_order);
+    return n;
+}
+/* Is the block at a in the calling thread's heap's record of the blocks an
+ * ended thread left live (#2114)? */
+static bool own_heap_records(const void* a) {
+    ray_heap_t* h = ray_tl_heap;
+    if (!h) return false;
+    for (uint64_t k = 0; k < h->adopt_n; k++)
+        if (h->adopt_live[k] == (uintptr_t)a) return true;
+    return false;
+}
 static test_result_t exec_area_cycles(bool adopts) {
     /* The worker pool is process-wide: the first kernel that may dispatch
      * creates it (task ring, worker slots, thread table: sys blocks) and
@@ -408,14 +432,16 @@ static test_result_t exec_area_cycles(bool adopts) {
     for (int pass = 0; pass < 3; pass++) {
         /* A thread with no heap adopts an idle one (a heap an ended thread
          * handed on) with the pools it still has, counted since before this
-         * pass, and destroying the runtime unmaps them.  Take the heap
-         * before the first read, so the pools it brings are known: the
-         * runtime must leave exactly them less. */
-        ray_heap_init();
-        int64_t held = own_heap_anon_pools();
-        /* the case set up for it: pass 0 takes the idle heap and its pool */
-        if (adopts && pass == 0) TEST_ASSERT_TRUE(held > 0);
+         * pass, and destroying the runtime unmaps those that hold no block
+         * the ended thread left live.  Read before the heap is taken (the
+         * adoption's record of such blocks goes with the destroy), then
+         * take it, so the pools it brings are known: the runtime must leave
+         * exactly the ones it gives back less. */
         int64_t base = ray_heap_anon_committed();
+        ray_heap_init();
+        int64_t held = own_heap_anon_pools_returned();
+        /* the case set up for it: pass 0 takes the idle heap and its pool */
+        if (adopts && pass == 0) TEST_ASSERT_TRUE(own_heap_anon_pools() > 0);
         ray_runtime_t* rt = ray_runtime_create(0, NULL);
         TEST_ASSERT_NOT_NULL(rt);
         ray_t* r = ray_eval_str(
@@ -452,13 +478,20 @@ static test_result_t exec_area_cycles(bool adopts) {
     PASS();
 }
 static test_result_t test_vm_exec_area_freed_with_runtime(void) {
+    (void)ray_pool_get();
+    /* Whatever heap an earlier test left this thread is handed on idle and
+     * taken back with a fresh record, so the measure does not depend on
+     * what that test did with it since (a recorded block it freed itself
+     * no longer keeps its pool). */
+    ray_heap_abandon();
     return exec_area_cycles(false);
 }
 
 /* A heap an ended thread handed on keeps a pool while a block of it is
- * live, and the pool stays counted.  The runtime the test creates next
- * adopts that heap and its destroy unmaps the pool: memory counted before
- * the pass, released inside it, which the check must not take for the
+ * live, and the pool stays counted.  The block is released on this thread,
+ * which has no heap, so it is left live (ray_free_block) and the runtime
+ * that adopts the heap next keeps its pool through the destroy: memory
+ * counted before the pass, which the check must not take for the
  * runtime's own. */
 static ray_t* g_idle_heap_blk;
 static int64_t g_idle_heap_pools;
@@ -477,9 +510,322 @@ static test_result_t test_vm_exec_area_freed_with_adopted_heap(void) {
     TEST_ASSERT_NOT_NULL(g_idle_heap_blk);
     /* the ended thread's heap is idle with a counted pool */
     TEST_ASSERT_TRUE(g_idle_heap_pools > 0);
-    ray_release(g_idle_heap_blk);   /* freed to the idle heap: the pool stays */
+    ray_release(g_idle_heap_blk);   /* no heap here: left live, the pool stays */
     g_idle_heap_blk = NULL;
     return exec_area_cycles(true);
+}
+
+/* A block an ended thread made and kept stays valid when a runtime that
+ * adopted the thread's idle heap is destroyed: the destroy unmaps the
+ * runtime's own pools and every empty one, frees the runtime's blocks in the
+ * pool it keeps, and hands the heap on idle again, as the heap stood before
+ * the runtime took it (#2114).  Once the block is released, the next
+ * runtime to adopt the heap gives the pool back with the rest.  Committed
+ * memory is read before the thread takes the heap, so the adoption's record
+ * of the live blocks, gone with the destroy, is not counted. */
+static ray_t* g_kept_blk;
+static void kept_heap_alloc(void* arg) {
+    (void)arg;
+    g_kept_blk = ray_vec_new(RAY_I64, 16);
+    if (!g_kept_blk || RAY_IS_ERR(g_kept_blk)) return;
+    for (int64_t i = 0; i < 16; i++) ((int64_t*)ray_data(g_kept_blk))[i] = i * 7;
+    g_kept_blk->len = 16;
+}
+static bool kept_blk_intact(ray_t* v) {
+    if (v->len != 16) return false;
+    for (int64_t i = 0; i < 16; i++)
+        if (((int64_t*)ray_data(v))[i] != i * 7) return false;
+    return true;
+}
+/* A runtime on this thread, from an adopted heap, that allocates and
+ * computes and is destroyed. */
+static bool adopted_runtime_cycle(void) {
+    ray_runtime_t* rt = ray_runtime_create(0, NULL);
+    if (!rt) return false;
+    ray_t* r = ray_eval_str("(do (set big (til 100000)) (set f (fn [x] (+ x 1))) (sum (map f (til 1000))))");
+    bool ok = r && !RAY_IS_ERR(r) && r->i64 == 500500;
+    if (r) { if (RAY_IS_ERR(r)) ray_error_free(r); else ray_release(r); }
+    ray_runtime_destroy(rt);
+    return ok;
+}
+static test_result_t test_runtime_destroy_keeps_adopted_live_block(void) {
+    (void)ray_pool_get();
+    ray_heap_abandon();   /* no heap on this thread: the runtime adopts */
+    ray_thread_t t;
+    TEST_ASSERT_TRUE(ray_thread_create(&t, kept_heap_alloc, NULL) == RAY_OK);
+    TEST_ASSERT_TRUE(ray_thread_join(t) == RAY_OK);
+    TEST_ASSERT_TRUE(g_kept_blk && !RAY_IS_ERR(g_kept_blk));
+    uint64_t recorded = 0;
+    for (int pass = 0; pass < 3; pass++) {
+        int64_t base = ray_heap_anon_committed();
+        ray_heap_init();
+        TEST_ASSERT_TRUE(own_heap_anon_pools() > 0);   /* the ended thread's heap */
+        TEST_ASSERT_TRUE(own_heap_records(g_kept_blk));
+        /* the runtime's own blocks die with it, in the kept pool too: the
+         * next adoption records what the ended thread left, no more */
+        if (pass == 0) recorded = ray_tl_heap->adopt_n;
+        TEST_ASSERT_FMT(ray_tl_heap->adopt_n == recorded, "pass %d: %llu blocks recorded, %llu at first",
+                        pass, (unsigned long long)ray_tl_heap->adopt_n, (unsigned long long)recorded);
+        TEST_ASSERT_TRUE(adopted_runtime_cycle());
+        /* the block, read after the destroy */
+        TEST_ASSERT_TRUE(kept_blk_intact(g_kept_blk));
+        /* its pool stays, the runtime's own are gone */
+        TEST_ASSERT_FMT(ray_heap_anon_committed() == base,
+                        "pass %d: %lld bytes left committed",
+                        pass, (long long)(ray_heap_anon_committed() - base));
+    }
+    /* released under a new runtime, which took the heap again */
+    int64_t base = ray_heap_anon_committed();
+    ray_heap_init();
+    /* every pool the heap brings but those an earlier ended thread's blocks
+     * keep; the block's own among them when no other such block is in it,
+     * as the block is released next */
+    int64_t held = own_heap_anon_pools_returned();
+    {
+        ray_heap_t* h = ray_tl_heap;
+        uintptr_t a = (uintptr_t)g_kept_blk;
+        for (uint32_t i = 0; i < h->pool_count; i++) {
+            uintptr_t pb = (uintptr_t)h->pools[i].base;
+            uintptr_t pe = pb + BSIZEOF(h->pools[i].pool_order);
+            if (a < pb || a >= pe || !h->pools[i].adopted || h->pools[i].backed) continue;
+            uint64_t others = 0;
+            for (uint64_t k = 0; k < h->adopt_n; k++)
+                if (h->adopt_live[k] >= pb && h->adopt_live[k] < pe && h->adopt_live[k] != a) others++;
+            if (others == 0) held += (int64_t)BSIZEOF(h->pools[i].pool_order);
+        }
+    }
+    ray_runtime_t* rt = ray_runtime_create(0, NULL);
+    TEST_ASSERT_NOT_NULL(rt);
+    ray_release(g_kept_blk);
+    g_kept_blk = NULL;
+    ray_runtime_destroy(rt);
+    /* nothing of the heap is live now: the destroy gives back all of it */
+    TEST_ASSERT_FMT(ray_heap_anon_committed() == base - held,
+                    "%lld bytes left committed",
+                    (long long)(ray_heap_anon_committed() - (base - held)));
+    PASS();
+}
+
+/* The bound of #2114's record: a block the ended thread left, which the
+ * adopting runtime frees and allocates again at the same address, reads as
+ * the ended thread's.  Its destroy keeps it and its pool mapped (the block
+ * reads as written), and runtimes created and destroyed after it keep
+ * exactly that pool: committed memory does not grow. */
+static test_result_t test_runtime_destroy_adopted_reuse_bounded(void) {
+    (void)ray_pool_get();
+    ray_heap_abandon();
+    ray_thread_t t;
+    TEST_ASSERT_TRUE(ray_thread_create(&t, kept_heap_alloc, NULL) == RAY_OK);
+    TEST_ASSERT_TRUE(ray_thread_join(t) == RAY_OK);
+    TEST_ASSERT_TRUE(g_kept_blk && !RAY_IS_ERR(g_kept_blk));
+    int64_t base = ray_heap_anon_committed();
+    ray_heap_init();
+    ray_runtime_t* rt = ray_runtime_create(0, NULL);
+    TEST_ASSERT_NOT_NULL(rt);
+    ray_t* old = g_kept_blk;
+    ray_release(g_kept_blk);
+    g_kept_blk = NULL;
+    ray_t* v = ray_vec_new(RAY_I64, 16);
+    TEST_ASSERT_TRUE(v == old);   /* the same address: the corner */
+    for (int64_t i = 0; i < 16; i++) ((int64_t*)ray_data(v))[i] = i * 7;
+    v->len = 16;
+    ray_runtime_destroy(rt);
+    TEST_ASSERT_TRUE(kept_blk_intact(v));   /* mapped, as written */
+    int64_t kept = ray_heap_anon_committed();
+    TEST_ASSERT_TRUE(kept == base);         /* the pool the block is in */
+    for (int cycle = 0; cycle < 5; cycle++) {
+        ray_heap_init();
+        TEST_ASSERT_TRUE(adopted_runtime_cycle());
+        TEST_ASSERT_TRUE(kept_blk_intact(v));
+        TEST_ASSERT_FMT(ray_heap_anon_committed() == kept,
+                        "cycle %d: %lld bytes more committed",
+                        cycle, (long long)(ray_heap_anon_committed() - kept));
+    }
+    PASS();
+}
+
+/* A block released on a thread with no heap is left: live, its pool kept.
+ * The free path does not hand it back to its owner (that branch costs the
+ * hot free path), so the next thread to take that heap finds the block
+ * still in use, keeps it through its runtime's destroy, and reads it as
+ * written.  A leak, and a known one (#2132); it never reads freed memory. */
+static test_result_t test_runtime_heapless_release_left(void) {
+    (void)ray_pool_get();
+    ray_heap_abandon();
+    ray_thread_t t;
+    TEST_ASSERT_TRUE(ray_thread_create(&t, kept_heap_alloc, NULL) == RAY_OK);
+    TEST_ASSERT_TRUE(ray_thread_join(t) == RAY_OK);
+    TEST_ASSERT_TRUE(g_kept_blk && !RAY_IS_ERR(g_kept_blk));
+    ray_t* blk = g_kept_blk;
+    ray_release(g_kept_blk);   /* no heap on this thread */
+    g_kept_blk = NULL;
+    ray_heap_init();
+    TEST_ASSERT_TRUE(own_heap_records(blk));   /* still live */
+    TEST_ASSERT_TRUE(adopted_runtime_cycle());
+    TEST_ASSERT_TRUE(kept_blk_intact(blk));    /* its pool kept */
+    ray_heap_init();
+    TEST_ASSERT_TRUE(own_heap_records(blk));
+    ray_release(blk);                          /* with a heap: freed */
+    PASS();
+}
+
+/* The moment the race below can only hit by chance, held still.  A block
+ * an ended thread left, released on another thread, reads a count of 0
+ * before it is on any list: ray_release_last took the count to 0 and
+ * ray_free_node has not yet stored 1 (#2114).  A destroy that reads it as
+ * free unmaps its pool, and the releasing thread then writes into memory
+ * that is gone.  The block here is the only one its pool holds and its
+ * buddy is free, so nothing but the count could keep that pool. */
+#define INFLIGHT_N (((int64_t)1 << 21) - 4)   /* one block of half a pool */
+static ray_t* g_if_blk;
+static ray_t* g_if_hold[2];
+static void inflight_alloc(void* arg) {
+    (void)arg;
+    g_if_hold[0] = ray_vec_new(RAY_I64, 16);           /* a pool for the rest */
+    g_if_hold[1] = ray_vec_new(RAY_I64, INFLIGHT_N);   /* fills its free half */
+    g_if_blk     = ray_vec_new(RAY_I64, INFLIGHT_N);   /* a fresh pool's halves */
+    ray_t* buddy = ray_vec_new(RAY_I64, INFLIGHT_N);
+    if (!g_if_blk || RAY_IS_ERR(g_if_blk) || !buddy || RAY_IS_ERR(buddy)) return;
+    g_if_blk->len = 3;
+    ray_release(buddy);
+}
+static ray_heap_t* g_if_heap;
+static size_t      g_if_bytes;
+static void inflight_finish(void* arg) {
+    (void)arg;
+    ray_heap_init();   /* the idle heap the destroy handed on */
+    ray_release(g_if_blk);
+    ray_release(g_if_hold[0]);
+    ray_release(g_if_hold[1]);
+    ray_mem_stats_t st;
+    ray_mem_stats(&st);
+    g_if_heap  = ray_tl_heap;
+    g_if_bytes = st.bytes_allocated;
+}
+static test_result_t test_runtime_destroy_adopted_inflight_keeps_pool(void) {
+    (void)ray_pool_get();
+    ray_heap_abandon();
+    ray_thread_t t;
+    TEST_ASSERT_TRUE(ray_thread_create(&t, inflight_alloc, NULL) == RAY_OK);
+    TEST_ASSERT_TRUE(ray_thread_join(t) == RAY_OK);
+    TEST_ASSERT_TRUE(g_if_blk && !RAY_IS_ERR(g_if_blk) && g_if_blk->len == 3);
+    ray_heap_init();
+    TEST_ASSERT_TRUE(own_heap_records(g_if_blk));
+    /* The setup holds: nothing else recorded in the block's pool. */
+    uintptr_t pb = (uintptr_t)ray_pool_of(g_if_blk);
+    uintptr_t pe = pb + BSIZEOF(ray_pool_of(g_if_blk)->pool_order);
+    int64_t others = 0;
+    for (uint64_t k = 0; k < ray_tl_heap->adopt_n; k++) {
+        uintptr_t a = ray_tl_heap->adopt_live[k];
+        others += a >= pb && a < pe && a != (uintptr_t)g_if_blk;
+    }
+    TEST_ASSERT_FMT(others == 0, "%lld other recorded blocks in its pool", (long long)others);
+    ray_runtime_t* rt = ray_runtime_create(0, NULL);
+    TEST_ASSERT_NOT_NULL(rt);
+    ray_heap_t* held = ray_tl_heap;
+    ray_atomic_store(&g_if_blk->rc, 0);   /* mid-release on another thread */
+    ray_runtime_destroy(rt);
+    TEST_ASSERT_TRUE(g_if_blk->len == 3);  /* its pool is still mapped */
+    ray_atomic_store(&g_if_blk->rc, 1);   /* ray_free_node's store, then the free */
+    TEST_ASSERT_TRUE(ray_thread_create(&t, inflight_finish, NULL) == RAY_OK);
+    TEST_ASSERT_TRUE(ray_thread_join(t) == RAY_OK);
+    /* The destroy counted the block in flight as held, so its free takes it
+     * off once: the books do not wrap below zero. */
+    TEST_ASSERT_TRUE(g_if_heap == held);   /* the heap the destroy handed on */
+    TEST_ASSERT_FMT(g_if_bytes < ((size_t)1 << 40), "%zu bytes allocated", g_if_bytes);
+    PASS();
+}
+
+/* Another thread releases the blocks an ended thread left while the
+ * runtime that adopted their heap is destroyed (#2114).  A block on its way
+ * to being freed (its count already 0, on no list yet) keeps its pool: the
+ * destroy counts a recorded block as gone only when a freelist holds it,
+ * so the releasing thread never writes into a pool unmapped under it.  The
+ * releases then land on the idle heap's foreign list, and the next thread
+ * to take that heap takes them back.
+ *
+ * The blocks come in buddy pairs, and only the first of each pair is
+ * released during the destroy; the second goes after it.  A free merges a
+ * block with a buddy whose count reads 0, and one being released reads 0
+ * before it is free, so a free next to it can take it while the releasing
+ * thread still writes it.  That holds for any free racing a release on
+ * another thread, not for the destroy alone (#2133).  With the buddy held
+ * live the destroy frees nothing next to a block in flight, so this runs
+ * the destroy against real releases, clean under the sanitizers; the
+ * moment itself, a pool whose only recorded block is in flight, is held
+ * still by the test above. */
+#define RACE_PAIRS 256
+static ray_t* g_race_a[RACE_PAIRS];
+static ray_t* g_race_b[RACE_PAIRS];
+static _Atomic int g_race_go;
+static void race_alloc(void* arg) {
+    (void)arg;
+    for (int i = 0; i < RACE_PAIRS; i++) {
+        g_race_a[i] = ray_vec_new(RAY_I64, 4);
+        g_race_b[i] = ray_vec_new(RAY_I64, 4);
+    }
+}
+static void race_release(void* arg) {
+    (void)arg;
+    ray_heap_init();      /* its frees go to the owner's foreign list: a
+                           * thread with no heap leaves the block */
+    ray_rc_sync = true;   /* counts another thread reads: atomic, as a worker's */
+    while (atomic_load_explicit(&g_race_go, memory_order_acquire) < 1) {}
+    for (int i = RACE_PAIRS; i-- > 0; ) ray_release(g_race_a[i]);
+    while (atomic_load_explicit(&g_race_go, memory_order_acquire) < 2) {}
+    for (int i = RACE_PAIRS; i-- > 0; ) ray_release(g_race_b[i]);
+}
+static test_result_t test_runtime_destroy_adopted_release_race(void) {
+    (void)ray_pool_get();
+    for (int iter = 0; iter < 16; iter++) {
+        ray_heap_abandon();
+        ray_thread_t t;
+        TEST_ASSERT_TRUE(ray_thread_create(&t, race_alloc, NULL) == RAY_OK);
+        TEST_ASSERT_TRUE(ray_thread_join(t) == RAY_OK);
+        for (int i = 0; i < RACE_PAIRS; i++)
+            TEST_ASSERT_TRUE(g_race_a[i] && !RAY_IS_ERR(g_race_a[i]) &&
+                             g_race_b[i] && !RAY_IS_ERR(g_race_b[i]));
+        ray_heap_init();
+        ray_runtime_t* rt = ray_runtime_create(0, NULL);
+        TEST_ASSERT_NOT_NULL(rt);
+        atomic_store_explicit(&g_race_go, 0, memory_order_relaxed);
+        ray_thread_t r;
+        TEST_ASSERT_TRUE(ray_thread_create(&r, race_release, NULL) == RAY_OK);
+        atomic_store_explicit(&g_race_go, 1, memory_order_release);
+        ray_runtime_destroy(rt);
+        atomic_store_explicit(&g_race_go, 2, memory_order_release);
+        TEST_ASSERT_TRUE(ray_thread_join(r) == RAY_OK);
+    }
+    PASS();
+}
+
+/* A heap that adopted an ended thread's blocks and is merged into another
+ * (ray_heap_merge) brings its record along: the destroy of the heap it
+ * joined keeps the block, as its own destroy would have (#2114). */
+static test_result_t test_runtime_merge_carries_adopted_record(void) {
+    (void)ray_pool_get();
+    ray_heap_abandon();
+    ray_thread_t t;
+    TEST_ASSERT_TRUE(ray_thread_create(&t, kept_heap_alloc, NULL) == RAY_OK);
+    TEST_ASSERT_TRUE(ray_thread_join(t) == RAY_OK);
+    TEST_ASSERT_TRUE(g_kept_blk && !RAY_IS_ERR(g_kept_blk));
+    ray_heap_init();                       /* takes the ended thread's heap */
+    ray_heap_t* adopted = ray_tl_heap;
+    TEST_ASSERT_TRUE(own_heap_records(g_kept_blk));
+    ray_tl_heap = NULL;
+    ray_heap_init();                       /* another heap for this thread */
+    TEST_ASSERT_TRUE(ray_tl_heap != adopted);
+    ray_heap_push_pending(adopted);
+    ray_heap_drain_pending();              /* merged into it */
+    TEST_ASSERT_TRUE(own_heap_records(g_kept_blk));
+    ray_runtime_t* rt = ray_runtime_create(0, NULL);
+    TEST_ASSERT_NOT_NULL(rt);
+    ray_runtime_destroy(rt);
+    TEST_ASSERT_TRUE(kept_blk_intact(g_kept_blk));
+    ray_heap_init();   /* released on a thread with no heap, it would be left */
+    ray_release(g_kept_blk);
+    g_kept_blk = NULL;
+    PASS();
 }
 
 /* Sym file whose stat st_size exceeds half of physical RAM must trigger the
@@ -523,6 +869,28 @@ static test_result_t test_create_with_sym_oversized_file(void) {
     unlink(path);
     rmdir(dir);
     free(dir);
+    PASS();
+}
+
+/* Test bodies run in a row in one process, as a worker of the suite runs
+ * them: each must leave the thread and its heap in a state the next can
+ * start from.  These orders failed every time once, a test's state
+ * reaching the next (#2114): the exec-area measure counted a pool whose
+ * recorded block the merge test had freed since, and the next order hands
+ * the streaming test a block an earlier test wrote. */
+#define RUNTIME_STEP(f) do { test_result_t r_ = (f)(); if (r_.status != TEST_PASS) return r_; } while (0)
+static test_result_t test_runtime_merge_then_exec_area(void) {
+    RUNTIME_STEP(test_runtime_merge_carries_adopted_record);
+    RUNTIME_STEP(test_vm_exec_area_freed_with_runtime);
+    PASS();
+}
+/* The adoption tests whose state the exec test that runs this follows
+ * (test_exec.c). */
+test_result_t ray_test_runtime_adoption_steps(void);
+test_result_t ray_test_runtime_adoption_steps(void) {
+    RUNTIME_STEP(test_runtime_destroy_adopted_reuse_bounded);
+    RUNTIME_STEP(test_runtime_merge_carries_adopted_record);
+    RUNTIME_STEP(test_create_with_sym_oversized_file);
     PASS();
 }
 
@@ -2045,6 +2413,13 @@ const test_entry_t runtime_entries[] = {
     { "runtime/in_twin_fn_id_per_runtime", test_in_twin_fn_id_per_runtime, NULL, NULL },
     { "runtime/vm_exec_area_freed_with_runtime", test_vm_exec_area_freed_with_runtime, NULL, NULL },
     { "runtime/vm_exec_area_freed_with_adopted_heap", test_vm_exec_area_freed_with_adopted_heap, NULL, NULL },
+    { "runtime/destroy_keeps_adopted_live_block", test_runtime_destroy_keeps_adopted_live_block, NULL, NULL },
+    { "runtime/destroy_adopted_reuse_bounded", test_runtime_destroy_adopted_reuse_bounded, NULL, NULL },
+    { "runtime/heapless_release_left", test_runtime_heapless_release_left, NULL, NULL },
+    { "runtime/destroy_adopted_inflight_keeps_pool", test_runtime_destroy_adopted_inflight_keeps_pool, NULL, NULL },
+    { "runtime/destroy_adopted_release_race", test_runtime_destroy_adopted_release_race, NULL, NULL },
+    { "runtime/merge_carries_adopted_record", test_runtime_merge_carries_adopted_record, NULL, NULL },
+    { "runtime/merge_then_exec_area", test_runtime_merge_then_exec_area, NULL, NULL },
     { "runtime/create_with_sym_oversized_file", test_create_with_sym_oversized_file, NULL, NULL },
     { "runtime/oom_sentinel_is_well_formed", test_oom_sentinel_is_well_formed, NULL, NULL },
     { "runtime/ram_limit_caps_total_ram", test_ram_limit_caps_total_ram, NULL, NULL },

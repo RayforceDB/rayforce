@@ -8871,11 +8871,15 @@ static test_result_t test_exec_streaming_mapcommon_too_short(void) {
      * build_segment_table checks col->len < 2 → schema error (L1864).  */
     int64_t kv_data[] = {100, 200};
     ray_t* kv = ray_vec_from_raw(RAY_I64, kv_data, 2);
-    ray_t* mc = ray_alloc(1 * sizeof(ray_t*));   /* only 1 pointer slot */
+    /* Two slots, as every MAPCOMMON is read and released, the second
+     * NULL: ray_alloc does not clear the data, and a block an earlier test
+     * used would hand its old pointer to the release as the counts. */
+    ray_t* mc = ray_alloc(2 * sizeof(ray_t*));
     TEST_ASSERT_NOT_NULL(mc);
     mc->type = RAY_MAPCOMMON;
     mc->len  = 1;                                /* < 2 → triggers L1864 */
     ((ray_t**)ray_data(mc))[0] = kv;
+    ((ray_t**)ray_data(mc))[1] = NULL;
     ray_retain(kv);  /* container owns a ref; teardown releases ours */
 
     int64_t col_k = ray_sym_intern("k", 1);
@@ -8901,6 +8905,16 @@ static test_result_t test_exec_streaming_mapcommon_too_short(void) {
     ray_sym_destroy();
     ray_heap_destroy();
     PASS();
+}
+
+/* The same after the runtime tests that adopt, merge and hand on heaps, in
+ * one process: the streaming test's blocks then come from a heap earlier
+ * tests used (test_runtime.c, ray_test_runtime_adoption_steps). */
+test_result_t ray_test_runtime_adoption_steps(void);
+static test_result_t test_exec_streaming_mapcommon_after_adoption(void) {
+    test_result_t r = ray_test_runtime_adoption_steps();
+    if (r.status != TEST_PASS) return r;
+    return test_exec_streaming_mapcommon_too_short();
 }
 
 /* ---- streaming: parted segment is NULL (a partition without the column,
@@ -18171,6 +18185,7 @@ const test_entry_t exec_entries[] = {
     { "exec/streaming_if_root",                test_exec_streaming_if_root,                NULL, NULL },
     { "exec/streaming_mismatched_seg_counts",  test_exec_streaming_mismatched_seg_counts,  NULL, NULL },
     { "exec/streaming_mapcommon_too_short",    test_exec_streaming_mapcommon_too_short,    NULL, NULL },
+    { "exec/streaming_mapcommon_after_adoption", test_exec_streaming_mapcommon_after_adoption, NULL, NULL },
     { "exec/streaming_parted_null_segment",    test_exec_streaming_parted_null_segment,    NULL, NULL },
     { "exec/streaming_mapcommon_i32_key",      test_exec_streaming_mapcommon_i32_key,      NULL, NULL },
     { "exec/streaming_mapcommon_kv_too_short", test_exec_streaming_mapcommon_kv_too_short, NULL, NULL },
