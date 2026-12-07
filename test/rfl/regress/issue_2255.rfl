@@ -1,0 +1,69 @@
+;; #2255: a closure that captures an aggregate builtin, or fold, reads the
+;; rows the same closure naming it reads: the kept rows in an update under
+;; where:, each group's rows in a select under by:.  It read the whole table.
+(set t (table [g x y] (list ['a 'a 'b 'a 'b 'b] [110 230 320 470 590 640] [3 1 4 1 5 9])))
+(set mk (fn [f] (fn [x] (f x))))
+(set C (mk sum))
+(at (update {r: (C x) from: t where: (> x 200)}) 'r) -- [0Nl 2250 2250 2250 2250 2250]
+(at (update {r: (+ y (C x)) from: t where: (> x 200)}) 'r) -- [0Nl 2251 2254 2251 2255 2259]
+(set mkd (fn [f] (fn [x] (- x (f x)))))
+(set D (mkd max))
+(set N ((fn [n] (fn [x] (- x (* n (max x))))) 1))
+(at (select {r: (D x) from: t by: g}) 'r) -- (list [-360 -240 0] [-320 -50 0])
+(at (select {r: (N x) from: t by: g}) 'r) -- (list [-360 -240 0] [-320 -50 0])
+(at (select {r: (sum (D x)) from: t by: g}) 'r) -- [-600 -370]
+(at (select {r: (D x) from: t by: g where: (> x 200)}) 'r) -- (list [-240 0] [-320 -50 0])
+(at (select {a: (sum y) r: (D x) from: t by: g}) 'r) -- (list [-360 -240 0] [-320 -50 0])
+(at (update {r: (D x) from: t where: (< x 600)}) 'r) -- [-480 -360 -270 -120 0 0Nl]
+
+;; used in a nested lambda, passed as a value, by two statements, and fold
+(set E ((fn [f] (fn [x] ((fn [z] (f z)) x))) sum))
+(at (update {r: (E x) from: t where: (> x 200)}) 'r) -- [0Nl 2250 2250 2250 2250 2250]
+(set P ((fn [f] (fn [x] ((fn [p q] (p q)) f x))) sum))
+(at (update {r: (P x) from: t where: (> x 200)}) 'r) -- [0Nl 2250 2250 2250 2250 2250]
+(set Q ((fn [f] (fn [x] (let q 1) (* q (f x)))) sum))
+(at (update {r: (Q x) from: t where: (> x 200)}) 'r) -- [0Nl 2250 2250 2250 2250 2250]
+(set F ((fn [f] (fn [x] (- x (f + 0 x)))) fold))
+(at (select {r: (F x) from: t by: g}) 'r) -- (list [-700 -580 -340] [-1230 -960 -910])
+(at (update {r: (F x) from: t where: (> x 200)}) 'r) -- [0Nl -2020 -1930 -1780 -1660 -1610]
+
+;; a running function beside the captured aggregate: the closure is called on
+;; the kept rows or the group, as the closure naming avg, a helper of two
+;; statements and the direct call on those rows answer; the helper of one
+;; statement, which the planner opens, runs sums over the whole table (#2245)
+(set K ((fn [f] (fn [x] (- (sums x) (f x)))) avg))
+(set KN ((fn [n] (fn [x] (- (sums x) (* n (avg x))))) 1))
+(set h1 (fn [x] (- (sums x) (avg x))))
+(set h2 (fn [x] 1 x (- (sums x) (avg x))))
+(h1 [230 320 470 590 640]) -- [-220.0 100.0 570.0 1160.0 1800.0]
+(at (update {r: (K x) from: t where: (> x 200)}) 'r) -- [0Nf -220.0 100.0 570.0 1160.0 1800.0]
+(at (update {r: (KN x) from: t where: (> x 200)}) 'r) -- [0Nf -220.0 100.0 570.0 1160.0 1800.0]
+(at (update {r: (h2 x) from: t where: (> x 200)}) 'r) -- [0Nf -220.0 100.0 570.0 1160.0 1800.0]
+(at (update {r: (h1 x) from: t where: (> x 200)}) 'r) -- [0Nf -110.0 210.0 680.0 1270.0 1910.0]
+(h1 [110 230 470]) -- [-160.0 70.0 540.0]
+(first (at (select {r: (K x) from: t by: g}) 'r)) -- [-160.0 70.0 540.0]
+(first (at (select {r: (KN x) from: t by: g}) 'r)) -- [-160.0 70.0 540.0]
+(first (at (select {r: (h2 x) from: t by: g}) 'r)) -- [-160.0 70.0 540.0]
+(first (at (select {r: (h1 x) from: t by: g}) 'r)) -- [-160.0 70.0 860.0]
+
+;; a closure naming avg whose capture is unused is opened as h1 is (#2245)
+(set KU ((fn [f] (fn [x] (- (sums x) (avg x)))) avg))
+(at (update {r: (KU x) from: t where: (> x 200)}) 'r) -- [0Nf -110.0 210.0 680.0 1270.0 1910.0]
+(first (at (select {r: (KU x) from: t by: g}) 'r)) -- [-160.0 70.0 860.0]
+
+;; unchanged, as a naming closure that uses its capture: called row by row
+;; in a select without by: (#2202), and an aggregate of it under by: answers
+(set CN ((fn [n] (fn [x] (* n (sum x)))) 1))
+(at (select {r: (C x) from: t}) 'r) -- [110 230 320 470 590 640]
+(at (select {r: (CN x) from: t}) 'r) -- [110 230 320 470 590 640]
+(at (select {r: (sum (C x)) from: t by: g}) 'r) -- [2430 4650]
+(at (select {r: (sum (CN x)) from: t by: g}) 'r) -- [2430 4650]
+
+;; unchanged: the two-argument max is no aggregate, so the running function
+;; beside it runs over the whole table, as with max by name
+(set M ((fn [f] (fn [x] (f (sums x) 300))) max))
+(set MN ((fn [n] (fn [x] (max (sums x) n))) 300))
+(at (update {r: (M x) from: t where: (> x 200)}) 'r) -- [0Nl 340 660 1130 1720 2360]
+(at (update {r: (MN x) from: t where: (> x 200)}) 'r) -- [0Nl 340 660 1130 1720 2360]
+(set R (mk reverse))
+(at (update {r: (R x) from: t where: (> x 200)}) 'r) -- (at (update {r: (reverse x) from: t where: (> x 200)}) 'r)

@@ -1020,6 +1020,12 @@ a column of indexes), and an aggregate inside a call such as
 - `update` with `by:`, the group, its answer written back to its rows;
   `update` with `where:`, the kept rows, written back to them.
 
+Under `by:` and in an `update` with `where:`, a closure that captures an
+aggregate or `fold` reads the rows the same closure naming it reads: with
+`(set d ((fn [f] (fn [x] (- x (f x)))) avg))`, `(d v)` by `g` subtracts each
+group's own mean. It read the whole table
+([#2255](https://github.com/RayforceDB/rayforce/issues/2255)).
+
 Each answers what the same expression gives outside the query on those rows'
 values, save that a query's `first` and `last` skip nulls, and that an
 aggregate of an aggregate of the group is still refused (`(count (til

@@ -35125,6 +35125,47 @@ static bool query_code_needs_group(ray_t* e, ray_t* tbl, bool head, int depth, i
     return false;
 }
 
+/* Does the body `e` of a closure use its capture `id`, the builtin `fn`,
+ * as an aggregate: is it one, called or passed as a value (min and max by
+ * their unary calls only), or fold, called (#2255)?  The test
+ * query_code_needs_group makes of a name, which finds no capture. */
+static bool body_aggregates_by_capture(ray_t* e, int64_t id, const ray_t* fn, bool head, int64_t nargs,
+                                       int depth, int* budget) {
+    if (!e) return false;
+    if (--*budget < 0 || depth > 16) return true;
+    if (e->type == -RAY_SYM) {
+        if (e->i64 != id || (e->attrs & ATTR_QUOTED)) return false;
+        uint16_t op = agg_kernel_of_fn(fn);
+        if (op == OP_MIN || op == OP_MAX) return head && nargs == 1;
+        return op ? !head || nargs > 0 : head && nargs > 1;      /* fold */
+    }
+    if (e->type != RAY_LIST || (e->attrs & ATTR_QUOTED)) return false;
+    ray_t** es = (ray_t**)ray_data(e);
+    for (int64_t i = 0; i < e->len; i++)
+        if (body_aggregates_by_capture(es[i], id, fn, i == 0, e->len - 1, depth + 1, budget)) return true;
+    return false;
+}
+
+/* Does the closure `f` aggregate by a builtin it captured? */
+__attribute__((noinline, cold))
+static bool closure_aggregates_by_capture(ray_t* f, ray_t* cl, int* budget) {
+    ray_t* k = ray_dict_keys(cl);
+    ray_t* v = ray_dict_vals(cl);
+    ray_t* body = QBODY(f);
+    if (!k || k->type != RAY_SYM || !v || v->type != RAY_LIST || k->len != v->len || !body || body->type != RAY_LIST)
+        return false;
+    ray_t** st = (ray_t**)ray_data(body);
+    for (int64_t i = 0; i < v->len; i++) {
+        ray_t* fn = ((ray_t**)ray_data(v))[i];
+        if (!fn || fn->type < RAY_UNARY || fn->type > RAY_VARY) continue;
+        if (!agg_kernel_of_fn(fn) && !(fn->type == RAY_VARY && fn_is_fold((const void*)(uintptr_t)fn->i64))) continue;
+        int64_t id = ray_read_sym(ray_data(k), i, RAY_SYM, k->attrs);
+        for (int64_t j = 0; j < body->len; j++)
+            if (body_aggregates_by_capture(st[j], id, fn, false, 0, 0, budget)) return true;
+    }
+    return false;
+}
+
 /* query_code_needs_group for a value: a builtin, by the C function behind
  * it, a lambda, by its body and the code it captures. */
 static bool query_code_needs_group_v(ray_t* e, ray_t* tbl, int depth, int* budget, bool verbs) {
@@ -35142,10 +35183,14 @@ static bool query_code_needs_group_v(ray_t* e, ray_t* tbl, int depth, int* budge
     if (e->type == RAY_LAMBDA) {
         ray_t* c = LAMBDA_CLOSURE(e);
         ray_t* cv = c ? ray_dict_vals(c) : NULL;
+        bool builtin = false;
         for (int64_t i = 0; cv && cv->type == RAY_LIST && i < cv->len; i++) {
             ray_t* v = ((ray_t**)ray_data(cv))[i];
-            if (query_value_is_code(v) && query_code_needs_group_v(v, NULL, depth + 1, budget, verbs)) return true;
+            if (!query_value_is_code(v)) continue;
+            if (query_code_needs_group_v(v, NULL, depth + 1, budget, verbs)) return true;
+            builtin |= v->type != RAY_LAMBDA;
         }
+        if (builtin && closure_aggregates_by_capture(e, c, budget)) return true;
         ray_t* body = QBODY(e);
         return body && query_code_needs_group(body, NULL, false, depth + 1, budget, verbs);
     }
