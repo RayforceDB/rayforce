@@ -1,0 +1,14 @@
+;; #2259: a closure that captures at reads the rows the same closure naming
+;; at reads: each group's under by:, the kept rows in an update under where:.
+;; A captured function never changes which rows the closure reads (#2255).
+(set t (table [g x y] (list ['a 'a 'b 'a 'b 'b] [110 230 320 470 590 640] [3 1 4 1 5 9])))
+(set A ((fn [f] (fn [x] (- x (f x 1)))) at))
+(set N ((fn [n] (fn [x] (- x (at x n)))) 1))
+(at (select {r: (A x) from: t by: g}) 'r) -- (list [-120 0 240] [-270 0 50])
+(at (select {r: (N x) from: t by: g}) 'r) -- (list [-120 0 240] [-270 0 50])
+(at (select {r: (A x) from: t by: g where: (> x 200)}) 'r) -- (list [-240 0] [-270 0 50])
+(at (select {r: (sum (A x)) from: t by: g}) 'r) -- [120 -220]
+(at (update {r: (A x) from: t where: (> x 200)}) 'r) -- [0Nl -90 0 150 270 320]
+(at (update {r: (N x) from: t where: (> x 200)}) 'r) -- [0Nl -90 0 150 270 320]
+(set F ((fn [f] (fn [x] (f x 0))) at))
+(at (update {r: (+ y (F x)) from: t where: (> x 200)}) 'r) -- [0Nl 231 234 231 235 239]

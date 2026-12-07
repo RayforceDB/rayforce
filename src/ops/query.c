@@ -34915,15 +34915,19 @@ static bool call_reads_group_whole(ray_t* e, ray_t* tbl) {
     return false;
 }
 
+/* Is the function `fn` the builtin fold or at? */
+static bool builtin_is_fold_or_at(const ray_t* fn) {
+    return (fn->type == RAY_BINARY && (ray_binary_fn)(uintptr_t)fn->i64 == ray_at_fn) ||
+           (fn->type == RAY_VARY && fn_is_fold((const void*)(uintptr_t)fn->i64));
+}
+
 /* Is `e` a call of the builtin fold or at (by a name still bound to it)? */
 static bool call_is_fold_or_at(ray_t* e) {
     if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len < 3) return false;
     ray_t* h = ((ray_t**)ray_data(e))[0];
     if (!h || h->type != -RAY_SYM || (h->attrs & ATTR_QUOTED)) return false;
     ray_t* fn = ray_env_get_head(h->i64);
-    if (!fn) return false;
-    return (fn->type == RAY_BINARY && (ray_binary_fn)(uintptr_t)fn->i64 == ray_at_fn) ||
-           (fn->type == RAY_VARY && fn_is_fold((const void*)(uintptr_t)fn->i64));
+    return fn && builtin_is_fold_or_at(fn);
 }
 
 /* Is `e` itself such a call giving one value: fold, or at at an index that
@@ -35131,30 +35135,37 @@ static bool query_code_needs_group(ray_t* e, ray_t* tbl, bool head, int depth, i
     return false;
 }
 
-/* Does the body `e` of a closure use its capture `id`, the builtin `fn`,
- * as an aggregate: is it one, called or passed as a value (min and max by
- * their unary calls only), or fold, called (#2255)?  The test
- * query_code_needs_group makes of a name, which finds no capture. */
-static bool body_aggregates_by_capture(ray_t* e, int64_t id, const ray_t* fn, bool head, int64_t nargs,
-                                       int depth, int* budget) {
+/* A call or a value use of the builtin `fn` in a helper's body: does it
+ * read the rows whole, by the test query_code_needs_group makes of a name
+ * holding it?  An aggregate called or passed as a value, min and max by
+ * their one-argument calls only (is_agg_expr), and fold and at called
+ * (call_is_fold_or_at).  `nargs` is a head's argument count, -1 for a
+ * value. */
+static bool builtin_use_reads_whole(const ray_t* fn, int64_t nargs) {
+    uint16_t op = agg_kernel_of_fn(fn);
+    if (op == OP_MIN || op == OP_MAX) return nargs == 1;
+    if (op) return nargs != 0;
+    return nargs > 1 && builtin_is_fold_or_at(fn);
+}
+
+/* Does the body `e` of a closure use its capture `id`, the builtin `fn`, so
+ * (#2255, #2259)?  A captured function never changes which rows the closure
+ * reads, so a capture is judged where the body uses it, as a name is. */
+static bool body_capture_reads_whole(ray_t* e, int64_t id, const ray_t* fn, int64_t nargs, int depth, int* budget) {
     if (!e) return false;
     if (--*budget < 0 || depth > 16) return true;
-    if (e->type == -RAY_SYM) {
-        if (e->i64 != id || (e->attrs & ATTR_QUOTED)) return false;
-        uint16_t op = agg_kernel_of_fn(fn);
-        if (op == OP_MIN || op == OP_MAX) return head && nargs == 1;
-        return op ? !head || nargs > 0 : head && nargs > 1;      /* fold */
-    }
+    if (e->type == -RAY_SYM)
+        return e->i64 == id && !(e->attrs & ATTR_QUOTED) && builtin_use_reads_whole(fn, nargs);
     if (e->type != RAY_LIST || (e->attrs & ATTR_QUOTED)) return false;
     ray_t** es = (ray_t**)ray_data(e);
     for (int64_t i = 0; i < e->len; i++)
-        if (body_aggregates_by_capture(es[i], id, fn, i == 0, e->len - 1, depth + 1, budget)) return true;
+        if (body_capture_reads_whole(es[i], id, fn, i == 0 ? e->len - 1 : -1, depth + 1, budget)) return true;
     return false;
 }
 
-/* Does the closure `f` aggregate by a builtin it captured? */
+/* Does the closure `f` read the rows whole by a builtin it captured? */
 __attribute__((noinline, cold))
-static bool closure_aggregates_by_capture(ray_t* f, ray_t* cl, int* budget) {
+static bool closure_capture_reads_whole(ray_t* f, ray_t* cl, int* budget) {
     ray_t* k = ray_dict_keys(cl);
     ray_t* v = ray_dict_vals(cl);
     ray_t* body = QBODY(f);
@@ -35164,10 +35175,10 @@ static bool closure_aggregates_by_capture(ray_t* f, ray_t* cl, int* budget) {
     for (int64_t i = 0; i < v->len; i++) {
         ray_t* fn = ((ray_t**)ray_data(v))[i];
         if (!fn || fn->type < RAY_UNARY || fn->type > RAY_VARY) continue;
-        if (!agg_kernel_of_fn(fn) && !(fn->type == RAY_VARY && fn_is_fold((const void*)(uintptr_t)fn->i64))) continue;
+        if (!agg_kernel_of_fn(fn) && !builtin_is_fold_or_at(fn)) continue;   /* no use of it can */
         int64_t id = ray_read_sym(ray_data(k), i, RAY_SYM, k->attrs);
         for (int64_t j = 0; j < body->len; j++)
-            if (body_aggregates_by_capture(st[j], id, fn, false, 0, 0, budget)) return true;
+            if (body_capture_reads_whole(st[j], id, fn, -1, 0, budget)) return true;
     }
     return false;
 }
@@ -35196,7 +35207,7 @@ static bool query_code_needs_group_v(ray_t* e, ray_t* tbl, int depth, int* budge
             if (query_code_needs_group_v(v, NULL, depth + 1, budget, verbs)) return true;
             builtin |= v->type != RAY_LAMBDA;
         }
-        if (builtin && closure_aggregates_by_capture(e, c, budget)) return true;
+        if (builtin && closure_capture_reads_whole(e, c, budget)) return true;
         ray_t* body = QBODY(e);
         return body && query_code_needs_group(body, NULL, false, depth + 1, budget, verbs);
     }
