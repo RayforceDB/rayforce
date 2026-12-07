@@ -38281,7 +38281,23 @@ typedef struct {
                          * it: the count(distinct) scatter reads it */
     ray_t* by_syms;     /* by: rewritten into an owned symbol vector (a by-dict,
                          * a quoted key symbol); by_expr points into it */
+    /* The rewritten wrappers of a select by:'s outputs that call around an
+     * aggregate, rw[0, n_rw): made before the group runs and read by the
+     * pass after it, whichever return the body takes between them (#2257).
+     * rw is rw_inline, or a scratch block (rw_hdr) for more outputs. */
+    ray_t** rw;
+    ray_t*  rw_hdr;
+    int     n_rw;
+    ray_t*  rw_inline[4];
 } select_owned_t;
+
+/* own->rw, room for cap wrappers: NULL when it cannot be allocated. */
+static ray_t** select_owned_rw(select_owned_t* own, int64_t cap) {
+    if (!own->rw)
+        own->rw = cap <= (int64_t)(sizeof own->rw_inline / sizeof own->rw_inline[0]) ? own->rw_inline
+                : (ray_t**)scratch_alloc(&own->rw_hdr, (size_t)cap * sizeof(ray_t*));
+    return own->rw;
+}
 
 static ray_t* ray_select_body(ray_t** args, int64_t n, unsigned plan,
                               select_owned_t* own);
@@ -39077,6 +39093,8 @@ static ray_t* ray_select_impl(ray_t** args, int64_t n, unsigned plan) {
     r = sym_text_columns_to_str(r);
     if (own.selection) ray_release(own.selection);
     if (own.by_syms) ray_release(own.by_syms);
+    for (int ci = 0; ci < own.n_rw; ci++) ray_release(own.rw[ci]);
+    if (own.rw_hdr) scratch_free(own.rw_hdr);
     /* A dispatch a cancel landed before ran none of its tasks: a stage that
      * read its unwritten output without checking answered from garbage.
      * The query was cancelled, whatever the stage made of it. */
@@ -40589,7 +40607,7 @@ by_dict_done:
      * at every return past here, so no per-exit free of a separate carve. */
     ray_t* sel_slots_hdr = NULL;
     int64_t* nonagg_names = (int64_t*)scratch_alloc(&sel_slots_hdr,
-        (size_t)n_out_max * (3 * sizeof(int64_t) + 2 * sizeof(ray_t*)) +
+        (size_t)n_out_max * (3 * sizeof(int64_t) + sizeof(ray_t*)) +
         (size_t)hidden_max * (sizeof(ray_t*) + sizeof(int64_t)) +
         (size_t)nk_max * sizeof(ray_op_t*) +
         (size_t)aggs_max * (2 * sizeof(ray_op_t*) + 2 * sizeof(int64_t) + sizeof(uint16_t)) +
@@ -40602,8 +40620,8 @@ by_dict_done:
     ray_t**  nonagg_exprs     = (ray_t**)(nonagg_names + n_out_max);
     int64_t* compound_names   = (int64_t*)(nonagg_exprs + n_out_max);
     int64_t* compound_pos     = (int64_t*)(compound_names + n_out_max);
-    ray_t**  compound_rw      = (ray_t**)(compound_pos + n_out_max);
-    ray_t**  hidden_agg_exprs = (ray_t**)(compound_rw + n_out_max);
+    ray_t**  compound_rw      = NULL;   /* own->rw, made at the first wrapper */
+    ray_t**  hidden_agg_exprs = (ray_t**)(compound_pos + n_out_max);
     int64_t* hidden_agg_names = (int64_t*)(hidden_agg_exprs + hidden_max);
     ray_op_t** key_ops        = (ray_op_t**)(hidden_agg_names + hidden_max);
     ray_op_t** agg_ins        = key_ops + nk_max;
@@ -43002,8 +43020,6 @@ by_dict_done:
                 int dag_safe = classifier_err ? 0
                              : is_group_dag_agg_expr_dag_safe(expr, tbl, &classifier_err);
                 if (classifier_err) {
-                    for (int ci = 0; ci < n_compound; ci++)
-                        ray_release(compound_rw[ci]);
                     ray_graph_free(g); ray_release(tbl);
                     scratch_free(sel_slots_hdr); DICT_VIEW_CLOSE(dv);
                     return classifier_err;
@@ -43030,13 +43046,19 @@ by_dict_done:
                         expr, tbl, hidden_agg_exprs, hidden_agg_names,
                         &n_hidden_aggs, (int)hidden_max);
                     if (rw) {
+                        if (!(compound_rw = select_owned_rw(own, n_out_max))) {
+                            ray_release(rw);
+                            ray_graph_free(g); ray_release(tbl);
+                            scratch_free(sel_slots_hdr); DICT_VIEW_CLOSE(dv);
+                            return ray_error("oom", NULL);
+                        }
                         for (int hi = h_before; hi < n_hidden_aggs; hi++)
                             if (!sg_agg_expr_ok(hidden_agg_exprs[hi]))
                                 sg_shapes_ok = 0;
                         compound_pos[n_compound] = i;
                         compound_names[n_compound] = kid;
                         compound_rw[n_compound] = rw;
-                        n_compound++;
+                        own->n_rw = ++n_compound;
                         n_grp_agg_outputs++;
                         continue;
                     }
@@ -43385,8 +43407,6 @@ by_dict_done:
             ray_t* classifier_err = NULL;
             int dag_safe = is_group_dag_agg_expr_dag_safe(val_expr, tbl, &classifier_err);
             if (classifier_err) {
-                for (int ci = 0; ci < n_compound; ci++)
-                    ray_release(compound_rw[ci]);
                 ray_graph_free(g); ray_release(tbl);
                 scratch_free(sel_slots_hdr); DICT_VIEW_CLOSE(dv);
                 return classifier_err;
@@ -43411,8 +43431,6 @@ by_dict_done:
                 agg_ins[n_aggs] = compile_agg_arg_dag(g, agg_arg);
                 agg_in_ids[n_aggs] = agg_ins[n_aggs] ? agg_ins[n_aggs]->id : RAY_OP_NONE;
                 if (!agg_ins[n_aggs]) {
-                    for (int ci = 0; ci < n_compound; ci++)
-                        ray_release(compound_rw[ci]);
                     ray_t* cerr = graph_take_compile_err(g);
                     ray_graph_free(g); ray_release(tbl); scratch_free(sel_slots_hdr); DICT_VIEW_CLOSE(dv);
                     return cerr ? cerr : ray_error("domain", "select by: failed to compile aggregation argument");
@@ -43434,8 +43452,6 @@ by_dict_done:
                     agg_ins2[n_aggs] = compile_agg_arg_dag(g, agg_elems[2]);
                     agg_in2_ids[n_aggs] = agg_ins2[n_aggs] ? agg_ins2[n_aggs]->id : RAY_OP_NONE;
                     if (!agg_ins2[n_aggs]) {
-                        for (int ci = 0; ci < n_compound; ci++)
-                            ray_release(compound_rw[ci]);
                         ray_t* cerr = graph_take_compile_err(g);
                         ray_graph_free(g); ray_release(tbl); scratch_free(sel_slots_hdr); DICT_VIEW_CLOSE(dv);
                         return cerr ? cerr : ray_error("domain", "select by: failed to compile binary aggregation second argument");
@@ -43501,8 +43517,6 @@ by_dict_done:
             agg_ins[n_aggs] = compile_agg_arg_dag(g, he[1]);
             agg_in_ids[n_aggs] = agg_ins[n_aggs] ? agg_ins[n_aggs]->id : RAY_OP_NONE;
             if (!agg_ins[n_aggs]) {
-                for (int ci = 0; ci < n_compound; ci++)
-                    ray_release(compound_rw[ci]);
                 ray_t* cerr = graph_take_compile_err(g);
                 ray_graph_free(g); ray_release(tbl);
                 scratch_free(sel_slots_hdr); DICT_VIEW_CLOSE(dv);
@@ -43511,8 +43525,6 @@ by_dict_done:
             if (dag_operand_type(g, agg_ins[n_aggs]) > 0 &&
                 !agg_type_admitted(hop, dag_operand_type(g, agg_ins[n_aggs]))) {
                 int8_t in_t = dag_operand_type(g, agg_ins[n_aggs]);
-                for (int ci = 0; ci < n_compound; ci++)
-                    ray_release(compound_rw[ci]);
                 ray_graph_free(g); ray_release(tbl);
                 scratch_free(sel_slots_hdr); DICT_VIEW_CLOSE(dv); return ray_error("type", "select by: aggregation does not admit input type %s", ray_type_name(in_t));
             }
@@ -43524,8 +43536,6 @@ by_dict_done:
                 agg_ins2[n_aggs] = compile_expr_dag(g, he[2]);
                 agg_in2_ids[n_aggs] = agg_ins2[n_aggs] ? agg_ins2[n_aggs]->id : RAY_OP_NONE;
                 if (!agg_ins2[n_aggs]) {
-                    for (int ci = 0; ci < n_compound; ci++)
-                        ray_release(compound_rw[ci]);
                     ray_t* cerr = graph_take_compile_err(g);
                     ray_graph_free(g); ray_release(tbl);
                     scratch_free(sel_slots_hdr); DICT_VIEW_CLOSE(dv);
@@ -43534,8 +43544,6 @@ by_dict_done:
                 if (dag_operand_type(g, agg_ins2[n_aggs]) > 0 &&
                     !agg_type_admitted(hop, dag_operand_type(g, agg_ins2[n_aggs]))) {
                     int8_t in_t = dag_operand_type(g, agg_ins2[n_aggs]);
-                    for (int ci = 0; ci < n_compound; ci++)
-                        ray_release(compound_rw[ci]);
                     ray_graph_free(g); ray_release(tbl);
                     scratch_free(sel_slots_hdr); DICT_VIEW_CLOSE(dv); return ray_error("type", "select by: binary aggregation does not admit second input type %s", ray_type_name(in_t));
                 }
@@ -43543,8 +43551,6 @@ by_dict_done:
             } else if (hop == OP_TOP_N || hop == OP_BOT_N) {
                 has_list_agg = 1;
                 if (ray_len(hidden_agg_exprs[hi]) < 3) {
-                    for (int ci = 0; ci < n_compound; ci++)
-                        ray_release(compound_rw[ci]);
                     ray_graph_free(g); ray_release(tbl);
                     scratch_free(sel_slots_hdr); DICT_VIEW_CLOSE(dv); return ray_error("arity", "select by: top/bot aggregation requires a K argument");
                 }
@@ -43554,14 +43560,10 @@ by_dict_done:
                 else if (k_expr->type == -RAY_I32)  k_val = (int64_t)(int32_t)k_expr->i64;
                 else if (agg_k_of_name(k_expr, tbl, &k_val)) {}   /* a name holding it (#2021) */
                 else {
-                    for (int ci = 0; ci < n_compound; ci++)
-                        ray_release(compound_rw[ci]);
                     ray_graph_free(g); ray_release(tbl);
                     scratch_free(sel_slots_hdr); DICT_VIEW_CLOSE(dv); return ray_error("type", "top/bot K must be integer literal");
                 }
                 if (k_val < 1 || k_val > 1024) {
-                    for (int ci = 0; ci < n_compound; ci++)
-                        ray_release(compound_rw[ci]);
                     ray_graph_free(g); ray_release(tbl);
                     scratch_free(sel_slots_hdr); DICT_VIEW_CLOSE(dv); return ray_error("range", "top/bot K must be between 1 and 1024");
                 }
@@ -43569,8 +43571,6 @@ by_dict_done:
                 has_agg_k = 1;
             } else if (hop == OP_QUANTILE) {
                 if (ray_len(hidden_agg_exprs[hi]) < 3) {
-                    for (int ci = 0; ci < n_compound; ci++)
-                        ray_release(compound_rw[ci]);
                     ray_graph_free(g); ray_release(tbl);
                     scratch_free(sel_slots_hdr); DICT_VIEW_CLOSE(dv); return ray_error("arity", "select by: quantile requires a probability argument");
                 }
@@ -43578,8 +43578,6 @@ by_dict_done:
                 if (!quantile_literal_prob(he[2],
                                            agg_name_is_percentile(he[0]->i64),
                                            &q_val)) {
-                    for (int ci = 0; ci < n_compound; ci++)
-                        ray_release(compound_rw[ci]);
                     ray_graph_free(g); ray_release(tbl);
                     scratch_free(sel_slots_hdr); DICT_VIEW_CLOSE(dv); return ray_error("domain", "select by: quantile probability must be a non-null numeric literal in range");
                 }
@@ -45448,8 +45446,6 @@ by_dict_done:
             ray_t** comp_cols = (ray_t**)scratch_calloc(&cc_hdr,
                     (size_t)(n_compound > 0 ? n_compound : 1) * sizeof(ray_t*));
             if (!comp_cols) {
-                for (int ci = 0; ci < n_compound; ci++)
-                    { ray_release(compound_rw[ci]); compound_rw[ci] = NULL; }
                 ray_release(result); ray_release(tbl);
                 scratch_free(sel_slots_hdr); DICT_VIEW_CLOSE(dv); return ray_error("oom", NULL);
             }
@@ -45510,8 +45506,6 @@ by_dict_done:
                     ray_env_pop_scope();
                 }
             }
-            for (int ci = 0; ci < n_compound; ci++)
-                { ray_release(compound_rw[ci]); compound_rw[ci] = NULL; }
             if (cerr) {
                 for (int ci = 0; ci < n_compound; ci++)
                     if (comp_cols[ci]) ray_release(comp_cols[ci]);
