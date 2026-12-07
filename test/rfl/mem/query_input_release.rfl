@@ -122,13 +122,13 @@
 
 
 ;; partitioned + ordered, trailing frame (the shape of the report)
-(probe (fn [p] (count (window {from: (mk p) part: [instrument] order: [rid] frame: 2 funcs: {prev: (first v) n: (count v)}}))) 5 60) -- true
+(probe (fn [p] (count (window {from: (mk p) part: [instrument] asc: [rid] frame: 2 funcs: {prev: (first v) n: (count v)}}))) 5 60) -- true
 ;; no part/order: the whole table is one partition
 (probe (fn [p] (count (window {from: (mk p) funcs: {n: (count v)}}))) 5 60) -- true
 ;; running frame
-(probe (fn [p] (count (window {from: (mk p) part: [instrument] order: [rid] frame: 'running funcs: {s: (sum v)}}))) 5 60) -- true
+(probe (fn [p] (count (window {from: (mk p) part: [instrument] asc: [rid] frame: 'running funcs: {s: (sum v)}}))) 5 60) -- true
 ;; a where: on the window input (from: is materialised before the window)
-(probe (fn [p] (count (window {from: (select {from: (mk p) where: (> rid 3)}) part: [instrument] order: [rid] funcs: {n: (count v)}}))) 5 60) -- true
+(probe (fn [p] (count (window {from: (select {from: (mk p) where: (> rid 3)}) part: [instrument] asc: [rid] funcs: {n: (count v)}}))) 5 60) -- true
 ;; the same guard sat under sort and limit: a sorted or limited select over
 ;; a table built for the call leaked it the same way
 (probe (fn [p] (count (select {from: (mk p) asc: rid}))) 5 60) -- true
@@ -244,10 +244,10 @@
 ;; the same table reused across calls must not be released twice: the
 ;; result is still right after many calls
 (set T (mk 1))
-(map (fn [p] (window {from: T part: [instrument] order: [rid] funcs: {n: (count v)}})) (til 50))
+(map (fn [p] (window {from: T part: [instrument] asc: [rid] funcs: {n: (count v)}})) (til 50))
 (count T) -- 786
-(count (window {from: T part: [instrument] order: [rid] funcs: {n: (count v)}})) -- 786
-(== (sum (at (window {from: T part: [instrument] order: [rid] frame: 'running funcs: {s: (sum v)}}) 's)) (sum (at (window {from: T part: [instrument] order: [rid] frame: 'running funcs: {s: (sum v)}}) 's))) -- true
+(count (window {from: T part: [instrument] asc: [rid] funcs: {n: (count v)}})) -- 786
+(== (sum (at (window {from: T part: [instrument] asc: [rid] frame: 'running funcs: {s: (sum v)}}) 's)) (sum (at (window {from: T part: [instrument] asc: [rid] frame: 'running funcs: {s: (sum v)}}) 's))) -- true
 ;; #757: the count-distinct rewrite ran its where: as a filter node and kept
 ;; the result, which is the input table itself with a reference of its own,
 ;; releasing it only on error.  A lone (count (distinct x)) under a where:

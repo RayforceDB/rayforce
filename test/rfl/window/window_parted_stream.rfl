@@ -40,11 +40,11 @@
 ;;   (d2,a) single row: cumsum 50.
 ;;   (d2,b) Ord=[1 2] V=[60 70]: cumsum 60,130.
 (set Bcs (at (.sys.mem) 'window-perpart-runs))
-(set RScs (window {from: Pt part: [date Sym] order: [Ord] frame: 'running funcs: {cs: (sum V)}}))
+(set RScs (window {from: Pt part: [date Sym] asc: [Ord] frame: 'running funcs: {cs: (sum V)}}))
 (set Acs (at (.sys.mem) 'window-perpart-runs))
 ;; streamed: one run per segment (2 day segments).
 (- Acs Bcs) -- 2
-(set RFcs (window {from: TF part: [date Sym] order: [Ord] frame: 'running funcs: {cs: (sum V)}}))
+(set RFcs (window {from: TF part: [date Sym] asc: [Ord] frame: 'running funcs: {cs: (sum V)}}))
 (at RScs 'cs) -- (at RFcs 'cs)
 (at RScs 'cs) -- [10 30 60 40 50 60 130]
 
@@ -69,10 +69,10 @@
 ;; ══════════════════════════════════════════════════════════════════════════
 
 (set Bcs2 (at (.sys.mem) 'window-perpart-runs))
-(set RScs2 (window {from: Pt part: [Sym] order: [Ord] frame: 'running funcs: {cs: (sum V)}}))
+(set RScs2 (window {from: Pt part: [Sym] asc: [Ord] frame: 'running funcs: {cs: (sum V)}}))
 (set Acs2 (at (.sys.mem) 'window-perpart-runs))
 (- Acs2 Bcs2) -- 0
-(set RFcs2 (window {from: TF part: [Sym] order: [Ord] frame: 'running funcs: {cs: (sum V)}}))
+(set RFcs2 (window {from: TF part: [Sym] asc: [Ord] frame: 'running funcs: {cs: (sum V)}}))
 (at RScs2 'cs) -- (at RFcs2 'cs)
 (at RScs2 'cs) -- [10 80 110 170 60 60 130]
 

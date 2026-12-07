@@ -6,10 +6,10 @@
 
 (set K [a a a b b c c])
 (set I (til 7))
-(set WN (fn [v] (at (window {from: (table [k i v] (list K I v)) part: [k] order: [i] funcs: {x: (min v)}}) 'x)))
-(set WX (fn [v] (at (window {from: (table [k i v] (list K I v)) part: [k] order: [i] funcs: {x: (max v)}}) 'x)))
-(set WR (fn [v] (at (window {from: (table [k i v] (list K I v)) part: [k] order: [i] frame: 'running funcs: {x: (min v)}}) 'x)))
-(set WT (fn [v] (at (window {from: (table [k i v] (list K I v)) part: [k] order: [i] frame: 2 funcs: {x: (max v)}}) 'x)))
+(set WN (fn [v] (at (window {from: (table [k i v] (list K I v)) part: [k] asc: [i] funcs: {x: (min v)}}) 'x)))
+(set WX (fn [v] (at (window {from: (table [k i v] (list K I v)) part: [k] asc: [i] funcs: {x: (max v)}}) 'x)))
+(set WR (fn [v] (at (window {from: (table [k i v] (list K I v)) part: [k] asc: [i] frame: 'running funcs: {x: (min v)}}) 'x)))
+(set WT (fn [v] (at (window {from: (table [k i v] (list K I v)) part: [k] asc: [i] frame: 2 funcs: {x: (max v)}}) 'x)))
 (WN (as 'I32 [3 0Nl 1 4 5 0Nl 0Nl])) -- (as 'I32 [1 1 1 4 4 0Nl 0Nl])
 (WX (as 'I16 [3 0Nl 1 4 5 0Nl 0Nl])) -- (as 'I16 [3 3 3 5 5 0Nl 0Nl])
 (WR (as 'F32 [3.0 0Nf 1.0 4.0 5.0 0Nf 0Nf])) -- (as 'F32 [3.0 3.0 1.0 4.0 4.0 0Nf 0Nf])
@@ -32,7 +32,7 @@
 
 ;; a LIST column has no order here: a type error, not cells read as numbers
 (set TL (table [k o v] (list [a a b] [2 1 0] (list [1 2] "x" 's))))
-(window {from: TL part: [k] order: [o] funcs: {x: (min v)}}) !- type
+(window {from: TL part: [k] asc: [o] funcs: {x: (min v)}}) !- type
 
 ;; many partitions (the pooled path), nulls included: the same as by:'s min / max
 (set n 60000)
@@ -40,7 +40,7 @@
 (set KK (% (til n) P))
 (set II (til n))
 (set base (% (* 7919 (til n)) 100003))
-(set chk (fn [v] (and (identical (at (window {from: (table [k i v] (list KK II v)) part: [k] order: [i] funcs: {x: (min v)}}) 'x) (at (at (select {m: (min v) from: (table [k v] (list KK v)) by: k asc: k}) 'm) KK)) (identical (at (window {from: (table [k i v] (list KK II v)) part: [k] order: [i] funcs: {x: (max v)}}) 'x) (at (at (select {m: (max v) from: (table [k v] (list KK v)) by: k asc: k}) 'm) KK)))))
+(set chk (fn [v] (and (identical (at (window {from: (table [k i v] (list KK II v)) part: [k] asc: [i] funcs: {x: (min v)}}) 'x) (at (at (select {m: (min v) from: (table [k v] (list KK v)) by: k asc: k}) 'm) KK)) (identical (at (window {from: (table [k i v] (list KK II v)) part: [k] asc: [i] funcs: {x: (max v)}}) 'x) (at (at (select {m: (max v) from: (table [k v] (list KK v)) by: k asc: k}) 'm) KK)))))
 (chk (as 'I32 base)) -- true
 (chk (as 'I16 (% base 30000))) -- true
 (chk (as 'F32 base)) -- true
@@ -57,6 +57,6 @@
 (.db.splayed.set "/tmp/rfl_window_min_max_types/2024.01.01/t/" (take T 3) "/tmp/rfl_window_min_max_types/.sym")
 (.db.splayed.set "/tmp/rfl_window_min_max_types/2024.01.02/t/" (drop T 3) "/tmp/rfl_window_min_max_types/.sym")
 (set PT (.db.parted.get "/tmp/rfl_window_min_max_types" 't))
-(at (window {from: PT part: [k] order: [i] funcs: {x: (min s)}}) 'x) -- (as 'SYM ["ab" "ab" "ab" "b" "b" "" ""])
-(at (window {from: PT part: [k] order: [i] funcs: {x: (max d)}}) 'x) -- (as 'DATE [3 3 3 5 5 0Nl 0Nl])
+(at (window {from: PT part: [k] asc: [i] funcs: {x: (min s)}}) 'x) -- (as 'SYM ["ab" "ab" "ab" "b" "b" "" ""])
+(at (window {from: PT part: [k] asc: [i] funcs: {x: (max d)}}) 'x) -- (as 'DATE [3 3 3 5 5 0Nl 0Nl])
 (.sys.exec "rm -rf /tmp/rfl_window_min_max_types") -- 0

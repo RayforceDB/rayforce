@@ -52,7 +52,7 @@
 (set W (table [k t v] (list ['a 'a 'b 'b 'a 'b] [1 2 3 4 5 6] [5 2 9 4 4 7])))
 (at (window {from: W part: [k] funcs: {x: (total v)}}) 'x) -- (at (window {from: W part: [k] funcs: {x: (sum v)}}) 'x)
 (at ((fn [m] (window {from: W part: [k] funcs: {x: (m v)}})) max) 'x) -- (at (window {from: W part: [k] funcs: {x: (max v)}}) 'x)
-(at ((fn [f] (window {from: W part: [k] order: [t] funcs: {x: (f v)}})) first) 'x) -- (at (window {from: W part: [k] order: [t] funcs: {x: (first v)}}) 'x)
+(at ((fn [f] (window {from: W part: [k] asc: [t] funcs: {x: (f v)}})) first) 'x) -- (at (window {from: W part: [k] asc: [t] funcs: {x: (first v)}}) 'x)
 ((fn [sum] (window {from: W part: [k] funcs: {x: (sum v)}})) til) !- domain
 (.sys.exec "rm -rf /tmp/rfl_agg_fn") -- 0
 
