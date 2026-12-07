@@ -1,0 +1,38 @@
+;; window form — asc: and desc: name the sort columns in the order written;
+;; asc: sorts ascending, desc: descending, as a select's asc: and desc: do.
+;;   k : x x x y y y     a : 1 2 2 0Nl 5 5     b : 3 1 2 1 2 1
+(set T (table [k a b v] (list ['x 'x 'x 'y 'y 'y] [1 2 2 0Nl 5 5] [3 1 2 1 2 1] [10 20 30 40 50 60])))
+
+;; desc: — partition x by a descending: 20 30 10 ; y: 50 60 40, the null last
+(at (window {from: T part: [k] desc: [a] frame: 'running funcs: {s: (sum v)}}) 's) -- [60 20 50 150 50 110]
+(at (window {from: T part: [k] desc: [a] funcs: {f: (first v)}}) 'f) -- [20 20 20 50 50 50]
+(at (window {from: T part: [k] desc: [a] funcs: {l: (last v)}}) 'l) -- [10 10 10 40 40 40]
+
+;; a column name alone is a clause too
+(at (window {from: T part: [k] desc: a frame: 'running funcs: {s: (sum v)}}) 's) -- [60 20 50 150 50 110]
+
+;; asc: — both columns ascending, the null first
+(at (window {from: T part: [k] asc: [a b] frame: 'running funcs: {s: (sum v)}}) 's) -- [10 30 60 40 150 100]
+
+;; mixed, in the order written: a descending, then b ascending
+(at (window {from: T part: [k] desc: [a] asc: [b] frame: 'running funcs: {s: (sum v)}}) 's) -- [60 20 50 150 110 60]
+;; a ascending, then b descending
+(at (window {from: T part: [k] asc: [a] desc: [b] frame: 'running funcs: {s: (sum v)}}) 's) -- [10 60 40 40 90 150]
+;; the first clause written is the first key: b descending, then a
+(at (window {from: T part: [k] desc: [b] asc: [a] frame: 'running funcs: {s: (sum v)}}) 's) -- [10 60 40 90 50 150]
+
+;; both columns descending
+(at (window {from: T part: [k] desc: [a b] frame: 'running funcs: {s: (sum v)}}) 's) -- [60 50 30 150 50 110]
+
+;; a trailing frame runs in the descending order
+(at (window {from: T part: [k] desc: [a] frame: 2 funcs: {s: (sum v)}}) 's) -- [40 20 50 100 50 110]
+
+;; no part:
+(at (window {from: T desc: [v] frame: 'running funcs: {s: (sum v)}}) 's) -- [210 200 180 150 110 60]
+
+;; the input columns and the row order stay
+(at (window {from: T part: [k] desc: [a] funcs: {f: (first v)}}) 'v) -- [10 20 30 40 50 60]
+
+;; order: is removed: refused, not passed over, so no query is answered unsorted
+(window {from: T part: [k] order: [a] frame: 'running funcs: {s: (sum v)}}) !- domain
+(window {from: T order: [a] desc: [b] funcs: {s: (sum v)}}) !- domain

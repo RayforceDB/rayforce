@@ -22448,16 +22448,27 @@ static uint8_t win_kind_from_fn(int64_t sym_id) {
     }
 }
 
+/* Which way a window's clause sorts by the columns it names: 0 ascending
+ * (asc:), 1 descending (desc:), -1 when the clause is no sort. */
+static int window_order_dir(ray_t* key) {
+    if (!key) return -1;
+    const char* p = ray_str_ptr(key);
+    size_t      n = ray_str_len(key);
+    if (n == 3 && memcmp(p, "asc", 3) == 0)   return 0;
+    if (n == 4 && memcmp(p, "desc", 4) == 0)  return 1;
+    return -1;
+}
+
 /*
- * (window {from: T part: [col …] order: [col …] frame: 'whole|'running|N
- *          funcs: {outname: (fn inputcol) …}})
+ * (window {from: T part: [col …] asc: [col …] desc: [col …]
+ *          frame: 'whole|'running|N funcs: {outname: (fn inputcol) …}})
  *
  * Builds a DAG OP_WINDOW node over the table T, executes it, then renames the
  * auto-generated _w0/_w1/… output columns to the user-supplied names.
  *
  * Special form: args[0] is the unevaluated dict literal AST.
  * `from:` is the only clause that requires full eval (it's a variable ref).
- * `part:`/`order:` arrive as RAY_SYM vectors or -RAY_SYM atoms (column refs).
+ * `part:`/`asc:`/`desc:` arrive as RAY_SYM vectors or -RAY_SYM atoms (column refs).
  * `frame:` is either a quoted -RAY_SYM atom ('whole or 'running), or a
  * positive integer N for a fixed trailing N-row frame including the current
  * row.
@@ -22473,6 +22484,11 @@ ray_t* ray_window_fn(ray_t** args, int64_t n) {
     if (!dict || dict->type != RAY_DICT)
         return ray_error("type", "window: argument must be a dict, got %s",
                          dict ? ray_type_name(dict->type) : "null");
+    /* order: sorted ascending before asc: did.  It is refused rather than
+     * passed over, as an unknown clause is: a query that still has it would
+     * be answered unsorted. */
+    if (dict_get(dict, "order"))
+        return ray_error("domain", "window: order: is removed, use asc:");
 
     /* ── from: ── */
     ray_t* from_expr = dict_get(dict, "from");
@@ -22571,12 +22587,19 @@ ray_t* ray_window_fn(ray_t** args, int64_t n) {
             }
         }
     }
-    /* order: – SYM vector or atom naming sort columns (all ascending).
-     * One carve holds both order_ops (pointers) and order_descs (bytes,
-     * trailing), sized the same way as part_ops. */
-    ray_t* oe = dict_get(dict, "order");
-    int64_t n_order_max = (oe && oe->type == RAY_SYM) ? oe->len : 1;
-    if (n_order_max < 1) n_order_max = 1;
+    /* asc: / desc: – each a SYM vector or atom naming sort columns, read in
+     * the order written, as a select's asc: and desc: are.  One carve holds
+     * both order_ops (pointers) and order_descs (bytes, trailing), sized by
+     * the columns the clauses name. */
+    ray_t* qkeys = ray_dict_keys(dict);
+    ray_t* qvals = ray_dict_vals(dict);
+    int64_t n_clauses = (qkeys && qkeys->type == RAY_SYM && qvals && qvals->type == RAY_LIST) ? qkeys->len : 0;
+    int64_t n_order_max = 1;
+    for (int64_t c = 0; c < n_clauses; c++) {
+        ray_t* oe = ((ray_t**)ray_data(qvals))[c];
+        if (window_order_dir(ray_sym_vec_cell(qkeys, c)) < 0 || !oe) continue;
+        n_order_max += oe->type == RAY_SYM ? oe->len : 1;
+    }
     ray_t* order_hdr = NULL;
     ray_op_t** order_ops = (ray_op_t**)scratch_alloc(&order_hdr,
             (size_t)n_order_max * (sizeof(ray_op_t*) + 1));
@@ -22587,15 +22610,18 @@ ray_t* ray_window_fn(ray_t** args, int64_t n) {
     uint8_t* order_descs = (uint8_t*)(order_ops + n_order_max);
     memset(order_descs, 0, (size_t)n_order_max);
     int64_t n_order = 0;
-    if (oe) {
+    for (int64_t c = 0; c < n_clauses; c++) {
+        ray_t* oe = ((ray_t**)ray_data(qvals))[c];
+        int dir = window_order_dir(ray_sym_vec_cell(qkeys, c));
+        if (dir < 0 || !oe) continue;
         if (oe->type == -RAY_SYM && !(oe->attrs & ATTR_QUOTED)) {
             ray_t* s = ray_sym_str(oe->i64);
-            if (s) order_ops[n_order++] = ray_scan(g, ray_str_ptr(s));
+            if (s) { order_descs[n_order] = (uint8_t)dir; order_ops[n_order++] = ray_scan(g, ray_str_ptr(s)); }
         } else if (oe->type == RAY_SYM) {
             for (int64_t i = 0; i < oe->len; i++) {
                 int64_t sid = sym_cell_runtime_id(oe, i);
                 ray_t*  s   = ray_sym_str(sid);
-                if (s) order_ops[n_order++] = ray_scan(g, ray_str_ptr(s));
+                if (s) { order_descs[n_order] = (uint8_t)dir; order_ops[n_order++] = ray_scan(g, ray_str_ptr(s)); }
             }
         }
     }
@@ -22665,7 +22691,7 @@ ray_t* ray_window_fn(ray_t** args, int64_t n) {
         if ((kind == RAY_WIN_FIRST_VALUE || kind == RAY_WIN_LAST_VALUE) && n_order == 0) {
             DICT_VIEW_CLOSE(fv); scratch_free(outname_hdr); scratch_free(funcs_hdr); scratch_free(order_hdr); scratch_free(part_hdr);
             ray_graph_free(g); ray_release(tbl);
-            return ray_error("domain", "window: first/last require order:");
+            return ray_error("domain", "window: first/last require asc: or desc:");
         }
         func_kinds[fi]  = kind;
         func_params[fi] = 0;

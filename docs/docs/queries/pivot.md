@@ -178,13 +178,27 @@ current row:
 ```lisp
 (window {from: trades
          part: [Sym]
-         order: [Time]
+         asc: [Time]
          frame: 3
          funcs: {avg3: (avg Price)}})
 ```
 
 Use `frame: 'running` for an unbounded cumulative frame and omit `frame:` (or
 use `frame: 'whole`) to aggregate over the whole partition.
+
+`asc:` and `desc:` name the sort columns, as they do in a `select`: the
+clauses are read in the order written, `asc:` sorting ascending and `desc:`
+descending:
+
+```lisp
+; the latest trade first within each symbol, ties by Price ascending
+(window {from: trades
+         part: [Sym]
+         desc: [Time]
+         asc: [Price]
+         frame: 'running
+         funcs: {total: (sum Price)}})
+```
 
 ### Rank and Order
 

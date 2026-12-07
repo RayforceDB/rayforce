@@ -5251,20 +5251,20 @@ static test_result_t test_eval_pivot_edge_by_row(void) {
 static test_result_t test_eval_window_sym_rank_map_small(void) {
     ray_t* r = ray_eval_str("(do (set many (as 'SYM (map (fn [j] (format \"rk1447_%\" j)) (til 200000)))) "
                             "(set T (table [k i s] (list [a a] [0 1] (at many [199999 199998])))) "
-                            "(at (window {from: T part: [k] order: [i] funcs: {x: (min s) y: (max s)}}) 'x))");
+                            "(at (window {from: T part: [k] asc: [i] funcs: {x: (min s) y: (max s)}}) 'x))");
     TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r) && r->type == RAY_SYM && r->len == 2);
     ray_release(r);
     TEST_ASSERT_FMT(ray_window_test_rank_slots() <= 4096, "rank map of %lld slots for a 2-row window",
                     (long long)ray_window_test_rank_slots());
-    ray_t* ok = ray_eval_str("(== (at (window {from: T part: [k] order: [i] funcs: {x: (min s)}}) 'x) (as 'SYM [\"rk1447_199998\" \"rk1447_199998\"]))");
+    ray_t* ok = ray_eval_str("(== (at (window {from: T part: [k] asc: [i] funcs: {x: (min s)}}) 'x) (as 'SYM [\"rk1447_199998\" \"rk1447_199998\"]))");
     TEST_ASSERT_TRUE(ok && !RAY_IS_ERR(ok));
     TEST_ASSERT_TRUE(ok->type == RAY_BOOL && ((bool*)ray_data(ok))[0] && ((bool*)ray_data(ok))[1]);
     ray_release(ok);
     /* 3000 rows of the newest symbols: the hash grows past its first 1024
      * slots, and min / max agree with by:'s */
     ray_t* big = ray_eval_str("(do (set n 3000) (set B (table [k i s] (list (% (til n) 37) (til n) (at many (- 199999 (% (* 7919 (til n)) 5000)))))) "
-                              "(and (identical (at (window {from: B part: [k] order: [i] funcs: {x: (min s)}}) 'x) (at (at (select {m: (min s) from: B by: k asc: k}) 'm) (at B 'k))) "
-                              "(identical (at (window {from: B part: [k] order: [i] funcs: {x: (max s)}}) 'x) (at (at (select {m: (max s) from: B by: k asc: k}) 'm) (at B 'k)))))");
+                              "(and (identical (at (window {from: B part: [k] asc: [i] funcs: {x: (min s)}}) 'x) (at (at (select {m: (min s) from: B by: k asc: k}) 'm) (at B 'k))) "
+                              "(identical (at (window {from: B part: [k] asc: [i] funcs: {x: (max s)}}) 'x) (at (at (select {m: (max s) from: B by: k asc: k}) 'm) (at B 'k)))))");
     TEST_ASSERT_TRUE(big && !RAY_IS_ERR(big) && big->type == -RAY_BOOL && big->b8);
     ray_release(big);
     TEST_ASSERT_FMT(ray_window_test_rank_slots() > 1024 && ray_window_test_rank_slots() <= 16384,
@@ -14871,9 +14871,9 @@ static test_result_t test_select_releases_input_table(void) {
     TEST_ASSERT_EQ_I(T->type, RAY_TABLE);
     uint32_t rc0 = ray_atomic_load(&T->rc);
     static const char* const shapes[] = {
-        "(window {from: __rl_T part: [instrument] order: [rid] frame: 2 funcs: {n: (count v)}})",
+        "(window {from: __rl_T part: [instrument] asc: [rid] frame: 2 funcs: {n: (count v)}})",
         "(window {from: __rl_T funcs: {n: (count v)}})",
-        "(window {from: __rl_T part: [instrument] order: [rid] frame: 'running funcs: {s: (sum v)}})",
+        "(window {from: __rl_T part: [instrument] asc: [rid] frame: 'running funcs: {s: (sum v)}})",
         "(select {from: __rl_T asc: rid})",
         "(select {from: __rl_T desc: v take: 5})",
         "(select {from: __rl_T where: (> rid 3) take: 5})",
