@@ -1,0 +1,26 @@
+;; @requires: posix
+;; str-join of a column of a parted table joins its rows into one text, as
+;; the direct call does (#2120): the whole table, each group's rows, the
+;; kept rows, "" over partitions with no rows.
+
+(.sys.exec "rm -rf rf_test_sj2120 rf_test_sj2120e")
+(set T (table [n s g] (list [1 2] ["a" "b"] ['u 'v])))
+(.db.splayed.set "rf_test_sj2120/2024.01.01/t/" T)
+(.db.splayed.set "rf_test_sj2120/2024.01.02/t/" T)
+(.db.splayed.set "rf_test_sj2120e/2024.01.01/t/" (take T 0))
+(.db.splayed.set "rf_test_sj2120e/2024.01.02/t/" (take T 0))
+(set P (.db.parted.get "rf_test_sj2120/" 't))
+(set E (.db.parted.get "rf_test_sj2120e/" 't))
+
+(at (select {r: (str-join s "-") from: P}) 'r) -- ["a-b-a-b"]
+(at (select {r: (str-join s "-") from: P by: g}) 'r) -- ["a-a" "b-b"]
+(at (select {r: (count (str-join s "-")) from: P by: g}) 'r) -- [3 3]
+(at (select {r: (str-join s "-") from: P where: (> n 1)}) 'r) -- ["b-b"]
+(at (select {r: (str-join s "-") from: E}) 'r) -- [""]
+(count (select {r: (str-join s "-") from: E by: g})) -- 0
+;; a call around the text: one value, as around (first s)
+(at (select {r: (upper (str-join s "-")) from: P}) 'r) -- ["A-B-A-B"]
+(at (select {r: (upper (str-join s "-")) from: P where: (> n 1)}) 'r) -- ["B-B"]
+(at (select {r: (upper (str-join s "-")) from: E}) 'r) -- [""]
+
+(.sys.exec "rm -rf rf_test_sj2120 rf_test_sj2120e")

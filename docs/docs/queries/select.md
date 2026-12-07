@@ -591,6 +591,49 @@ Names join row by row through strings, in every part of a query:
 (select {n: (count k) by: {g: (as 'SYM (concat (as 'STR y) "x"))} from: t})
 ```
 
+### Joining a column with `str-join`
+
+In a query `str-join` of a column joins the whole column into one text, as
+the direct call on the column does: it is one value, like an aggregate. A
+select gives one row of it, or the same text on every row beside a row
+output; under `by:` each group joins its own rows; under a `where:` the rows
+it keeps; and over no rows it is `""`, the direct call's answer on an empty
+column. An update writes the text to every row it updates. A call around
+the joined text, a helper's included, gives what the same call around an
+aggregate gives: one row in a keyless select, the value on every row beside
+a row output, the rows a `where:` keeps, and over no rows the call of `""`.
+A helper or a lambda written in place whose body joins a column, alone or
+inside another call, answers as its body written in place, in a call around
+it and in an arm of a select's `if` too: with `u` bound to
+`(fn [x] (upper (str-join x "-")))`, `(select {r: (u s) from: t})` gives one
+row. A builtin that calls a function it is given, such as `apply`, passes
+the text whole, as one value.
+A column of string lists raises `type`, as the direct call does, and so does
+a column given as the delimiter ([#2120](https://github.com/RayforceDB/rayforce/issues/2120)).
+
+```lisp
+(set t (table [g s l] (list ['u 'u 'v] (list "ax" "b" "c") (list ["a" "b"] ["c"] ["d" "e"]))))
+(at (select {r: (str-join s "-") from: t}) 'r)          ; ["ax-b-c"]
+(at (select {r: (str-join s "-") from: t by: g}) 'r)    ; ["ax-b" "c"]
+(at (update {r: (str-join s "-") from: t}) 'r)          ; ["ax-b-c" "ax-b-c" "ax-b-c"]
+(select {r: (str-join l "-") from: t})                  ; type error
+```
+
+To join each cell on its own, a list column's strings for instance, map
+over the column:
+
+```lisp
+(at (select {r: (map (fn [x] (str-join x "-")) l) from: t}) 'r)   ; ["a-b" "c" "d-e"]
+```
+
+Two forms still read `str-join` as before. In an update, an arm of an `if`
+that chooses per row joins each row's cell: `(if (> k 1) (str-join s "-")
+"z")` writes `"z"` or the row's own text, and under a `where:` an `if`
+whose condition is one value writes the whole table's join, not the kept
+rows'. Under `by:`, an `if` whose
+condition varies by row takes the whole table's join in every group, not
+the group's own.
+
 ### Membership of an atom in a column
 
 `(in a c)` with `a` one atom and `c` a column is one value: whether the atom

@@ -1,0 +1,178 @@
+;; In a query str-join of a column joins the whole column into one text, as
+;; the direct call on the column does: one value, as an aggregate is, the
+;; group's rows under by:, the kept rows under where:, "" over no rows
+;; (#2120).  A select ran it on each row's cell, ["ax" "b" "c" "d"].
+
+(set T (table [k s y l g] (list [1 2 3 4] (list "ax" "b" "c" "d") ['p 'q 'r 's] (list ["a" "b"] ["c"] ["d"] ["e"]) ['u 'u 'v 'v])))
+(set Z (take T 0))
+(set J (str-join (at T 's) "-"))
+J -- "ax-b-c-d"
+
+;; Keyless: one row, or the text on every row beside a row output.
+(at (select {r: (str-join s "-") from: T}) 'r) -- (enlist J)
+(at (select {r: (str-join y "-") from: T}) 'r) -- (enlist (str-join (at T 'y) "-"))
+(at (select {a: k r: (str-join s "-") from: T}) 'r) -- ["ax-b-c-d" "ax-b-c-d" "ax-b-c-d" "ax-b-c-d"]
+(at (select {r: (str-join s "-") n: (count k) from: T}) 'r) -- (enlist J)
+(at (select {r: (str-join s (first s)) from: T}) 'r) -- (enlist (str-join (at T 's) "ax"))
+
+;; by: each group's rows; where: the kept rows.
+(at (select {r: (str-join s "-") from: T by: g}) 'r) -- ["ax-b" "c-d"]
+(at (select {r: (str-join s "-") from: T where: (> k 2)}) 'r) -- ["c-d"]
+(at (select {r: (str-join s "-") from: T where: (> k 2) by: g}) 'r) -- ["c-d"]
+
+;; No rows: the direct call on an empty column.
+(str-join (at Z 's) "-") -- ""
+(at (select {r: (str-join s "-") from: Z}) 'r) -- [""]
+(at (select {r: (str-join s "-") from: T where: (> k 9)}) 'r) -- [""]
+(count (select {r: (str-join s "-") from: Z by: g})) -- 0
+
+;; update: the text on every row it updates, the kept rows' under where:.
+(at (update {r: (str-join s "-") from: T}) 'r) -- ["ax-b-c-d" "ax-b-c-d" "ax-b-c-d" "ax-b-c-d"]
+(at (update {r: (str-join s "-") from: T by: g}) 'r) -- ["ax-b" "ax-b" "c-d" "c-d"]
+(at (update {r: (str-join s "-") from: T where: (> k 2)}) 'r) -- ["" "" "c-d" "c-d"]
+
+;; Inside another call the joined text is one value, as an aggregate's
+;; is: a call around it gives what the same call around (first s) gives,
+;; one row in a keyless select, the value on every row beside a row
+;; output, the kept rows under where:, update's included.
+(set UP (fn [x] (upper x)))
+(set ID (fn [x] x))
+(at (select {r: (count (str-join s "-")) from: T}) 'r) -- [8]
+(at (select {r: (== (str-join s "-") J) from: T}) 'r) -- [true]
+(at (select {r: (upper (first s)) from: T}) 'r) -- ["AX"]
+(at (select {r: (upper (str-join s "-")) from: T}) 'r) -- ["AX-B-C-D"]
+(at (select {r: (concat (first s) "!") from: T}) 'r) -- ["ax!"]
+(at (select {r: (concat (str-join s "-") "!") from: T}) 'r) -- ["ax-b-c-d!"]
+(at (select {r: (type (str-join s "-")) from: T}) 'r) -- [str]
+(at (select {r: (enlist (first s)) from: T}) 'r) -- ["ax"]
+(at (select {r: (enlist (str-join s "-")) from: T}) 'r) -- (enlist J)
+(at (select {r: (at (str-join s "-") 0) from: T}) 'r) -- ["a"]
+(at (select {r: (lower (upper (str-join s "-"))) from: T}) 'r) -- (enlist J)
+(at (select {r: (UP (str-join s "-")) from: T}) 'r) -- ["AX-B-C-D"]
+(at (select {r: (ID (str-join s "-")) from: T}) 'r) -- (enlist J)
+(count (select {r: (reverse (str-join s "-")) from: T})) -- 1
+(count (select {r: (distinct (str-join s "-")) from: T})) -- 1
+(count (select {r: (upper (first s)) n: (count s) from: T})) -- 1
+(count (select {r: (upper (str-join s "-")) n: (count s) from: T})) -- 1
+(count (select {r: (UP (str-join s "-")) n: (count s) from: T})) -- 1
+(at (select {r: (upper (str-join s "-")) a: k from: T}) 'r) -- ["AX-B-C-D" "AX-B-C-D" "AX-B-C-D" "AX-B-C-D"]
+(at (select {r: (map upper (list (first s))) a: k from: T}) 'r) -- ["AX" "AX" "AX" "AX"]
+(at (select {r: (map upper (list (str-join s "-"))) a: k from: T}) 'r) -- ["AX-B-C-D" "AX-B-C-D" "AX-B-C-D" "AX-B-C-D"]
+(at (select {r: (upper (str-join s "-")) from: T where: (> k 1)}) 'r) -- ["B-C-D"]
+(at (select {r: (UP (str-join s "-")) from: T where: (> k 1)}) 'r) -- ["B-C-D"]
+(at (select {r: (upper (first s)) from: Z}) 'r) -- [""]
+(at (select {r: (upper (str-join s "-")) from: Z}) 'r) -- [""]
+(at (select {r: (upper (str-join s "-")) from: T where: (> k 9)}) 'r) -- [""]
+(at (select {r: (concat s (str-join s "-")) from: T}) 'r) -- ["axax-b-c-d" "bax-b-c-d" "cax-b-c-d" "dax-b-c-d"]
+;; an if's arm in a keyless select: the one text where the row takes it
+(at (select {r: (if (> k 1) (first s) "z") from: T}) 'r) -- ["z" "ax" "ax" "ax"]
+(at (select {r: (if (> k 1) (str-join s "-") "z") from: T}) 'r) -- ["z" "ax-b-c-d" "ax-b-c-d" "ax-b-c-d"]
+(at (select {r: (if (> k 1) (str-join s "-") "z") from: T where: (> k 1)}) 'r) -- ["b-c-d" "b-c-d" "b-c-d"]
+(at (select {r: (str-join (list (str-join s "-") "z") "+") from: T}) 'r) -- ["ax-b-c-d+z"]
+(at (select {r: (upper (str-join s "-")) from: T by: g}) 'r) -- ["AX-B" "C-D"]
+(at (select {r: (count (str-join s "-")) from: T where: (> k 2)}) 'r) -- [3]
+(at (select {r: (count (str-join s "-")) from: Z}) 'r) -- [0]
+;; count of the text under by: counts its characters, not the group's rows.
+(at (select {r: (count (str-join s "-")) from: T by: g}) 'r) -- [4 3]
+(at (select {r: (count (str-join s "-")) from: T where: (> k 1) by: g}) 'r) -- [1 3]
+(at (select {r: (count (upper (str-join s "-"))) from: T by: g}) 'r) -- [4 3]
+(at (update {r: (count (str-join s "-")) from: T by: g}) 'r) -- [4 4 3 3]
+(count (select {r: (count (str-join s "-")) from: Z by: g})) -- 0
+(count (select {r: (min (str-join s "-")) from: Z by: g})) -- 0
+(at (update {r: (upper (str-join s "-")) from: T}) 'r) -- ["AX-B-C-D" "AX-B-C-D" "AX-B-C-D" "AX-B-C-D"]
+(at (update {r: (upper (str-join s "-")) from: T where: (> k 2)}) 'r) -- ["" "" "C-D" "C-D"]
+;; The two forms that still read str-join as before: an update's if arm
+;; joins each row's cell, and an if under by: takes the whole table's join
+;; in every group.
+(at (update {r: (if (> k 1) (str-join s "-") "z") from: T}) 'r) -- ["z" "b" "c" "d"]
+(at (update {r: (if (> 1 0) (str-join s "-") "z") from: T where: (> k 2)}) 'r) -- ["" "" "ax-b-c-d" "ax-b-c-d"]
+(at (select {r: (if (> k 0) (str-join s "-") "") from: T by: g}) 'r) -- (list ["ax-b-c-d" "ax-b-c-d"] ["ax-b-c-d" "ax-b-c-d"])
+(set H2 (fn [x] (== (str-join x "-") "ax-b-c-d")))
+(at (select {r: (H2 s) from: T}) 'r) -- [true]
+
+;; A column of string lists, or a column as the delimiter: type, as the
+;; direct call.
+(str-join (at T 'l) "-") !- type
+(select {r: (str-join l "-") from: T}) !- type
+(select {r: (str-join l "-") from: T by: g}) !- type
+(update {r: (str-join l "-") from: T}) !- type
+(str-join "-" (at T 's)) !- type
+(select {r: (str-join "-" s) from: T}) !- type
+
+;; A helper, a lambda written in place, a select inside a lambda, and the
+;; quoted select through eval answer the same.
+(set H (fn [x] (str-join x "-")))
+(at (select {r: (H s) from: T}) 'r) -- (enlist J)
+(at (select {r: ((fn [x] (str-join x "-")) s) from: T}) 'r) -- (enlist J)
+(at (select {r: (H s) from: T by: g}) 'r) -- ["ax-b" "c-d"]
+;; under update's where: they join the kept rows, as inline.
+(set U (fn [x] (upper (str-join x "-"))))
+(at (update {r: (H s) from: T where: (> k 2)}) 'r) -- ["" "" "c-d" "c-d"]
+(at (update {r: ((fn [x] (str-join x "-")) s) from: T where: (> k 2)}) 'r) -- ["" "" "c-d" "c-d"]
+(at (update {r: (U s) from: T where: (> k 2)}) 'r) -- ["" "" "C-D" "C-D"]
+;; A call that holds the join in a helper's or a lambda's body, or around
+;; a helper's join, answers as that body written in place: one row keyless
+;; and beside an aggregate, the kept rows under where:, the call of "" over
+;; no rows, as (upper (first s)) through a helper does.
+(set HF (fn [x] (first x)))
+(set UF (fn [x] (upper (first x))))
+(at (select {r: (UF s) from: T}) 'r) -- ["AX"]
+(at (select {r: (U s) from: T}) 'r) -- ["AX-B-C-D"]
+(at (select {r: (upper (HF s)) from: T}) 'r) -- ["AX"]
+(at (select {r: (upper (H s)) from: T}) 'r) -- ["AX-B-C-D"]
+(at (select {r: (concat (H s) "!") from: T}) 'r) -- ["ax-b-c-d!"]
+(at (select {r: (upper ((fn [x] (str-join x "-")) s)) from: T}) 'r) -- ["AX-B-C-D"]
+(count (select {r: (UF s) n: (count s) from: T})) -- 1
+(count (select {r: (U s) n: (count s) from: T})) -- 1
+(count (select {r: (upper (H s)) n: (count s) from: T})) -- 1
+(at (select {r: (U s) a: k from: T}) 'r) -- ["AX-B-C-D" "AX-B-C-D" "AX-B-C-D" "AX-B-C-D"]
+(at (select {r: (UF s) from: T where: (> k 2)}) 'r) -- ["C"]
+(at (select {r: (U s) from: T where: (> k 2)}) 'r) -- ["C-D"]
+(at (select {r: (upper (H s)) from: T where: (> k 2)}) 'r) -- ["C-D"]
+(at (select {r: (UF s) from: Z}) 'r) -- [""]
+(at (select {r: (U s) from: Z}) 'r) -- [""]
+(at (select {r: (upper (H s)) from: Z}) 'r) -- [""]
+(at (select {r: (U s) from: T where: (> k 9)}) 'r) -- [""]
+(at (select {r: (U s) from: T by: g}) 'r) -- ["AX-B" "C-D"]
+;; a helper's join in a select's if arm: the one text, as inline
+(at (select {r: (if (> 1 0) (HF s) "z") from: T}) 'r) -- ["ax"]
+(at (select {r: (if (> 1 0) (H s) "z") from: T}) 'r) -- (enlist J)
+(at (select {r: (if (> 1 0) ((fn [x] (str-join x "-")) s) "z") from: T}) 'r) -- (enlist J)
+(at (select {r: (if (> k 1) (HF s) "z") from: T}) 'r) -- ["z" "ax" "ax" "ax"]
+(at (select {r: (if (> k 1) (H s) "z") from: T}) 'r) -- ["z" "ax-b-c-d" "ax-b-c-d" "ax-b-c-d"]
+(at (select {r: (if (> k 1) (U s) "z") from: T}) 'r) -- ["z" "AX-B-C-D" "AX-B-C-D" "AX-B-C-D"]
+(at (select {r: (if (> k 1) (H s) "z") from: T where: (> k 1)}) 'r) -- ["b-c-d" "b-c-d" "b-c-d"]
+;; a builtin that calls a function it is given passes the text whole: one
+;; call, one value, as the direct call (M s) is
+(set M (fn [x] (apply (fn [a b] (+ (count a) b)) (str-join x "-") 1)))
+(M (at T 's)) -- 9
+(at (select {r: (apply (fn [a b] (+ (count a) b)) (str-join s "-") 1) from: T}) 'r) -- [9]
+(at (select {r: (M s) from: T}) 'r) -- [9]
+(at (select {r: (M s) from: T where: (> k 2)}) 'r) -- [4]
+
+;; A head the walk cannot follow still has its arguments read for a join
+;; of a column: a computed head, a quoted name, a closure, a local beside a
+;; column of its name, and a name an earlier output binds.  A column that
+;; hides its head is called as the column, over the rows as on dev.
+(at (select {r: ((quote upper) (str-join s "-")) from: T}) 'r) -- ["AX-B-C-D"]
+(at (select {r: ('upper (str-join s "-")) from: T}) 'r) -- ["AX-B-C-D"]
+(set C2120 ((fn [z] (fn [x] (concat (upper x) z))) "!"))
+(C2120 "a") -- "A!"
+(C2120 "b") -- "B!"
+(at (select {r: (C2120 (str-join s "-")) from: T}) 'r) -- ["AX-B-C-D!"]
+((fn [k] (at (select {r: (k (str-join s "-")) from: T}) 'r)) upper) -- ["AX-B-C-D"]
+(set EF2120 (fn [x] (do (set NB2120 upper) x)))
+(select {a: (count (EF2120 s)) r: (NB2120 (str-join s "-")) from: T}) -- (table [a r] (list [4] ["AX-B-C-D"]))
+(try (select {r: (k (str-join s "-")) from: T}) (fn [e] (at e 'msg))) -- "head is not callable, got I64"
+(set SJ2120 str-join)
+(set T6 (table ['SJ2120 's] (list [1 2 3 4] (list "ax" "b" "c" "d"))))
+(try (select {r: (SJ2120 s "-") from: T6}) (fn [e] (at e 'msg))) -- "head is not callable, got i64"
+
+(set Q (fn [t] (select {r: (str-join s "-") from: t})))
+(at (Q T) 'r) -- (enlist J)
+(at (Q Z) 'r) -- [""]
+(at (eval (quote (select {r: (str-join s "-") from: T}))) 'r) -- (enlist J)
+
+;; Each cell joined on its own is written with map.
+(at (select {r: (map (fn [x] (str-join x "-")) l) from: T}) 'r) -- ["a-b" "c" "d" "e"]
+(at (update {r: (map (fn [x] (str-join x "-")) l) from: T}) 'r) -- ["a-b" "c" "d" "e"]
