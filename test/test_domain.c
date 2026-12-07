@@ -4618,6 +4618,117 @@ static test_result_t test_domain_ixh_sidecar(void) {
     PASS();
 }
 
+/* A sidecar whose header claims the image (its count, size, inode and
+ * file times) but holds another image's hashes: what is left when a file
+ * is replaced by another of the same size at the same inode within one
+ * tick of the file times, as the flushed ["", "fa", "fb"] and the next
+ * ["", "ga", "gb"] of test_domain_extend_after_flush were about half the
+ * time (#2200).  Made here by giving the first file's sidecar the second
+ * file's header identity.  The open does not take it: it hashes the
+ * records and writes the sidecar anew, so a later extend over the grown
+ * file compares its prefix with this image's hashes and is accepted. */
+static test_result_t test_domain_ixh_other_image(void) {
+    setenv("RAY_SYM_INDEX_MIN", "0", 1);
+    ix_unlink_all();
+    unlink(ray_test_tmp(TMP_DOM_SYM_PATH_LIT ".lk"));
+    const char* hp = ray_test_tmp(TMP_DOM_SYM_PATH_LIT ".ixh");
+    const char* first[] = { "", "fa", "fb" };
+    const char* base[]  = { "", "ga", "gb" };
+    TEST_ASSERT(write_symfile(TMP_DOM_SYM_PATH, first, 3), "first file");
+    ray_sym_domain_t* dom = ray_sym_domain_open(TMP_DOM_SYM_PATH);   /* its sidecar */
+    TEST_ASSERT_NOT_NULL(dom);
+    ray_sym_domain_release(dom);
+    size_t la = 0, lb = 0;
+    uint8_t* ha = slurp(hp, &la);
+    TEST_ASSERT(write_symfile(TMP_DOM_SYM_PATH, base, 3), "base file");
+    dom = ray_sym_domain_open(TMP_DOM_SYM_PATH);                     /* the base's sidecar */
+    TEST_ASSERT_NOT_NULL(dom);
+    ray_sym_domain_release(dom);
+    uint8_t* hb = slurp(hp, &lb);
+    TEST_ASSERT_TRUE(ha && hb && la == lb && la > 48);
+    memcpy(ha + 16, hb + 16, 32);   /* count, size, inode, file times: the base's */
+    TEST_ASSERT_TRUE(spit(hp, ha, la));
+    free(ha); free(hb);
+
+    int64_t c0 = ray_sym_domain_test_ixh_hashed();
+    dom = ray_sym_domain_open(TMP_DOM_SYM_PATH);
+    TEST_ASSERT_NOT_NULL(dom);
+    TEST_ASSERT_EQ_I(ray_sym_domain_test_ixh_hashed(), c0 + 1);   /* not taken: hashed */
+    TEST_ASSERT(dom_holds(dom, base, 3), "base read");
+    const char* grown[] = { "", "ga", "gb", "gc", "gd" };
+    TEST_ASSERT(write_symfile(TMP_DOM_SYM_PATH, grown, 5), "external growth");
+    ray_sym_domain_t* again = ray_sym_domain_open(TMP_DOM_SYM_PATH);
+    TEST_ASSERT_EQ_PTR(again, dom);
+    TEST_ASSERT(dom_holds(dom, grown, 5), "grown file extended");
+    ray_sym_domain_release(again);
+    ray_sym_domain_release(dom);
+
+    /* The extend's side: the grown file's index and sidecar, those of
+     * another file of the same lengths that differs only in the last block,
+     * claimed for it.  The prefix agrees, so the extend's check passes
+     * either way; a sidecar taken leaves that block's hash, another image's,
+     * as the domain's, and the next growth is refused against it. */
+    ix_unlink_all();
+    char w[70][4];
+    const char* bw[70];
+    const char* xw[70];
+    for (int i = 0; i < 70; i++) {
+        snprintf(w[i], sizeof w[i], "k%02d", i);
+        bw[i] = i ? w[i] : "";
+        xw[i] = bw[i];
+    }
+    xw[58] = "x58";
+    const char* other = ray_test_tmp(TMP_DOM_SYM_PATH_LIT "2");
+    char oix[320], oixh[320], gix[320];
+    snprintf(oix, sizeof oix, "%s.ix", other);
+    snprintf(oixh, sizeof oixh, "%s.ixh", other);
+    snprintf(gix, sizeof gix, "%s.ix", TMP_DOM_SYM_PATH);
+    TEST_ASSERT(write_symfile(other, xw, 60), "other file");
+    ray_sym_domain_t* od = ray_sym_domain_open(other);   /* its index and sidecar */
+    TEST_ASSERT_NOT_NULL(od);
+    ray_sym_domain_release(od);
+    TEST_ASSERT(write_symfile(TMP_DOM_SYM_PATH, bw, 40), "base of 40");
+    dom = ray_sym_domain_open(TMP_DOM_SYM_PATH);
+    TEST_ASSERT_NOT_NULL(dom);
+    TEST_ASSERT(write_symfile(TMP_DOM_SYM_PATH, bw, 60), "grown to 60");
+    size_t gsz = 0;
+    ray_file_id_t gid;
+    void* gm = ray_vm_map_file_id(TMP_DOM_SYM_PATH, &gsz, &gid);
+    TEST_ASSERT_TRUE(gm && gid.valid);
+    ray_vm_unmap_file(gm, gsz);
+    uint64_t gino = gid.ino;
+    uint64_t gstamp = (uint64_t)gid.mtime_ns ^ ((uint64_t)gid.ctime_ns * UINT64_C(0x9E3779B97F4A7C15));
+    const char* from[2] = { oix, oixh };
+    const char* to[2] = { gix, hp };
+    for (int f = 0; f < 2; f++) {   /* the grown file's identity: inode, then file times */
+        size_t l = 0;
+        uint8_t* c = slurp(from[f], &l);
+        TEST_ASSERT_TRUE(c && l > 48);
+        memcpy(c + 32, &gino, 8);
+        memcpy(c + 40, &gstamp, 8);
+        TEST_ASSERT_TRUE(spit(to[f], c, l));
+        free(c);
+    }
+    again = ray_sym_domain_open(TMP_DOM_SYM_PATH);
+    TEST_ASSERT_EQ_PTR(again, dom);
+    TEST_ASSERT(dom_holds(dom, bw, 60), "grown to 60, extended");
+    ray_sym_domain_release(again);
+    ix_unlink_all();
+    TEST_ASSERT(write_symfile(TMP_DOM_SYM_PATH, bw, 70), "grown to 70");
+    again = ray_sym_domain_open(TMP_DOM_SYM_PATH);
+    TEST_ASSERT_EQ_PTR(again, dom);
+    TEST_ASSERT(dom_holds(dom, bw, 70), "grown to 70, extended");
+    ray_sym_domain_release(again);
+    ray_sym_domain_release(dom);
+    unlink(other); unlink(oix); unlink(oixh);
+    unlink(ray_test_tmp(TMP_DOM_SYM_PATH_LIT "2.lk"));
+
+    unsetenv("RAY_SYM_INDEX_MIN");
+    ix_unlink_all();
+    unlink(ray_test_tmp(TMP_DOM_SYM_PATH_LIT ".lk"));
+    PASS();
+}
+
 /* An open takes the sidecar when its slots sum to its header (it reads no
  * records); a remount that sees growth sums them again:
  *  - a sidecar written over in place since the open, at its size, with
@@ -5062,6 +5173,7 @@ const test_entry_t domain_entries[] = {
     { "domain/inplace_rewrite",         test_domain_inplace_rewrite,         domain_setup, domain_teardown },
     { "domain/ixh_sidecar",             test_domain_ixh_sidecar,             domain_setup, domain_teardown },
     { "domain/ixh_lazy",                test_domain_ixh_lazy,                domain_setup, domain_teardown },
+    { "domain/ixh_other_image",         test_domain_ixh_other_image,         domain_setup, domain_teardown },
     { "domain/ixh_append",              test_domain_ixh_append,              domain_setup, domain_teardown },
     { "domain/ixh_held",                test_domain_ixh_held,                domain_setup, domain_teardown },
     { "domain/ixh_stale_open",          test_domain_ixh_stale_open,          domain_setup, domain_teardown },
