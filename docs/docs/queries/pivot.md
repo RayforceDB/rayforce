@@ -200,6 +200,10 @@ descending:
          funcs: {total: (sum Price)}})
 ```
 
+The `part:` keys group rows as `select`'s `by:` does: a float `-0.0` is
+the key `0.0`, for one key or several
+([#2170](https://github.com/RayforceDB/rayforce/issues/2170)).
+
 ### Rank and Order
 
 ```lisp

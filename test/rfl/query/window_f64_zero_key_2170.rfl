@@ -1,0 +1,17 @@
+;; A single F64 part: key holds 0.0 and -0.0 as one key (#2170), as
+;; select by:, ==, distinct and a part: key beside another take them.
+(set Z (table [h v] (list [0.0 1.0 -0.0] [1 2 4])))
+(at (window {from: Z part: [h] funcs: {s: (sum v)}}) 's) -- [5 2 5]
+(at (select {s: (sum v) from: Z by: h}) 's) -- [5 2]
+(set ZK (table [k h v] (list ['x 'x 'x] [0.0 1.0 -0.0] [1 2 4])))
+(at (window {from: ZK part: [k h] funcs: {s: (sum v)}}) 's) -- [5 2 5]
+
+;; a running frame orders the one partition's rows across both zeros
+(set ZO (table [h v o] (list [0.0 1.0 -0.0 -0.0 0.0] [1 2 4 8 16] [5 1 2 3 4])))
+(at (window {from: ZO part: [h] asc: [o] frame: 'running funcs: {cs: (sum v)}}) 'cs) -- [29 2 4 12 28]
+
+;; over enough rows for the parallel gather, one partition of every row
+(set N 200000)
+(set ZL (table [h v] (list (* (- (* 2.0 (% (til N) 2)) 1.0) 0.0) (til N))))
+(distinct (at (window {from: ZL part: [h] funcs: {c: (count v)}}) 'c)) -- [200000]
+(count (select {c: (count v) from: ZL by: h})) -- 1
