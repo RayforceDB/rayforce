@@ -4402,7 +4402,8 @@ static test_result_t test_substr_float_bounds_out_of_range(void) {
  * under by:) needs the rows' values and is dropped.  Repeated, through the
  * builtins and through select, nothing stays allocated, a swallowed probe
  * leaves no message over, and a select that raises raises each time; the
- * valid probe is the control. */
+ * valid probe is the control.  So with an output that is an if, whose first
+ * condition the probe runs over a copy of the query (#2105). */
 static test_result_t test_eval_empty_probe_error_ownership(void) {
     ray_t* setup = ray_eval_str("(set _EP (table [d i g] (list (as 'DATE []) (as 'I64 []) (as 'SYM []))))");
     TEST_ASSERT_NOT_NULL(setup);
@@ -4427,6 +4428,18 @@ static test_result_t test_eval_empty_probe_error_ownership(void) {
         /* the probe's domain error needs the rows' values: dropped */
         { "(at (select {x: (prior i) from: _EP by: g}) 'x)", false },
         { "(at (select {x: (prior i) from: _EP}) 'x)", false },
+        /* an if's first condition, run with its arms left out (#2105): the
+         * query copied with that output rewritten, a new column and an
+         * existing one written */
+        { "(at (update {x: (if (neg g) 1 0) from: _EP}) 'x)", true },
+        { "(at (select {x: (if (neg d) 1 0) from: _EP by: g}) 'x)", true },
+        { "(at (update {x: (if (== g 'x) (neg g) 0) from: _EP}) 'x)", false },
+        { "(at (update {i: (if (== g 'x) 1 0) from: _EP}) 'i)", false },
+        /* an arm or a later condition run alone over the row first: one
+         * that raises leaves the output as before, its error dropped */
+        { "(at (select {x: (if (neg d) (neg g) 0) from: _EP}) 'x)", false },
+        { "(at (update {x: (if (neg d) 1 (> (neg g) 0) 2 0) from: _EP}) 'x)", false },
+        { "(at (select {x: (if (neg d) (+ i 1) 0) from: _EP by: g}) 'x)", true },
     };
     for (size_t e = 0; e < sizeof(cases) / sizeof(cases[0]); e++) {
         const char* x = cases[e].expr;
@@ -4600,6 +4613,59 @@ static test_result_t test_eval_empty_select_builtin_sweep(void) {
     return empty_query_builtin_sweep(routes, 2, "selects");
 }
 
+/* What the run over rows of a query over no rows is left out for (#2105):
+ * each pair is a query the planner tells raises nothing, run for no row,
+ * and a twin it must run.  Without the test of what raises nothing the
+ * first runs;
+ * widened past what the planner types, the second runs for no row. */
+static test_result_t test_eval_empty_quiet_vs_run(void) {
+    ray_t* setup = ray_eval_str(
+        "(do (set _QE (take (table [a b y d k] (list [1 2] [1.5 2.5] ['p 'q] "
+        "[2024.01.01 2024.01.02] [1 2])) 0)) (set _QS ['x 'q]) (set _QV 3) 0)");
+    TEST_ASSERT_NOT_NULL(setup);
+    TEST_ASSERT_FMT(!RAY_IS_ERR(setup), "setup: %s", ray_error_msg());
+    ray_release(setup);
+    /* the quiet query, its twin, and whether the twin raises the rows'
+     * error, which it does where an earlier output or a by: key rebinds a
+     * name the quiet one reads */
+    static const struct { const char* quiet; const char* twin; bool raises; } pairs[] = {
+        { "(select {r: (if (> a 1) 1 0) from: _QE})",
+          "(select {a: (as 'STR a) r: (if (> a 1) 1 0) from: _QE})", true },
+        { "(select {r: (if (in y _QS) 1 0) from: _QE})",
+          "(select {r: (if (in y [1 2]) 1 0) from: _QE})", false },
+        { "(select {r: (if (not (> a 1)) 1 0) from: _QE})",
+          "(select {r: (if (not d) 1 0) from: _QE})", false },
+        { "(select {r: (if (> (/ a 2) 1) 1 0) from: _QE})",
+          "(select {a: (as 'STR a) r: (if (> (/ a 2) 1) 1 0) from: _QE})", true },
+        { "(select {r: (if (> (sum a) 0) 1 0) from: _QE})",
+          "(select {a: (as 'STR a) r: (if (> (sum a) 0) 1 0) from: _QE})", true },
+        { "(select {r: (if (> a 1) (sum b) 0) from: _QE})",
+          "(select {b: (as 'STR a) r: (if (> a 1) (sum b) 0) from: _QE})", false },
+        { "(select {r: (sum a) from: _QE by: k})",
+          "(select {a: (as 'STR a) r: (sum a) from: _QE by: k})", false },
+        { "(select {r: (if (> a _QV) 1 0) from: _QE by: k})",
+          "(select {r: (if (> a _QV) 1 0) from: _QE by: {_QV: (as 'STR a)}})", true },
+        { "(select {r: a from: _QE where: (> (% a 2) 0)})",
+          "(select {r: a from: _QE where: (% a 2)})", true },
+    };
+    for (size_t i = 0; i < sizeof pairs / sizeof pairs[0]; i++)
+        for (int twin = 0; twin < 2; twin++) {
+            const char* q = twin ? pairs[i].twin : pairs[i].quiet;
+            int64_t runs0 = ray_select_norows_runs_for_test;
+            ray_t* r = ray_eval_str(q);
+            TEST_ASSERT_NOT_NULL(r);
+            bool err = RAY_IS_ERR(r);
+            if (err) ray_error_free(r); else ray_release(r);
+            ray_error_clear();
+            int64_t runs = ray_select_norows_runs_for_test - runs0;
+            TEST_ASSERT_FMT(twin ? runs > 0 && err == pairs[i].raises : runs == 0 && !err,
+                            "%s: %lld runs over rows, %s", q, (long long)runs, err ? "raises" : "answers");
+        }
+    ray_t* drop = ray_eval_str("(do (set _QE 0) (set _QS 0) (set _QV 0))");
+    if (drop && !RAY_IS_ERR(drop)) ray_release(drop);
+    PASS();
+}
+
 /* The same over update, with by: and without, writing a new column and,
  * under by:, the existing I64 column i, and over the count of a
  * select and a delete whose where: is the expression (#2075): their plans
@@ -4611,6 +4677,31 @@ static test_result_t test_eval_empty_update_builtin_sweep(void) {
                                           "(update {r: %s from: %s by: k})",
                                           "(update {i: %s from: %s by: k})" };
     return empty_query_builtin_sweep(routes, 3, "updates");
+}
+
+/* The same with the expression as the condition of an if, which every row
+ * runs (#2105): an update evaluates an if row by row, so over no rows it
+ * evaluated nothing; a select and an update over no rows now raise the
+ * error the condition raises over a row, by: and without, writing a new
+ * column and the existing I64 column i. */
+static test_result_t test_eval_empty_if_builtin_sweep(void) {
+    static const char* const routes[] = { "(update {r: (if %s 1 0) from: %s})",
+                                          "(update {i: (if %s 1 0) from: %s by: k})",
+                                          "(select {r: (if %s 1 0) from: %s by: k})" };
+    return empty_query_builtin_sweep(routes, 3, "updates and selects of an if");
+}
+
+/* The same with an arm that raises over a symbol column, (neg y), or a
+ * later condition beside the first: the rows of such an if may take
+ * another route than one of constant arms (an arm that raises sends them
+ * row by row; an update refuses an aggregate condition beside a column),
+ * so the run raises only when the arms and later conditions raise nothing
+ * over the row, and what it raises the rows raise (#2105 review). */
+static test_result_t test_eval_empty_if_arm_builtin_sweep(void) {
+    static const char* const routes[] = { "(select {r: (if %s (neg y) 0) from: %s})",
+                                          "(update {r: (if %s 1 (> i 0) 2 0) from: %s})",
+                                          "(update {i: (if %s (neg i) 0) from: %s by: k})" };
+    return empty_query_builtin_sweep(routes, 3, "queries of an if with an arm or a later condition");
 }
 
 static test_result_t test_eval_empty_count_delete_builtin_sweep(void) {
@@ -18553,6 +18644,9 @@ const test_entry_t lang_entries[] = {
     { "lang/eval/empty_probe_error_ownership", test_eval_empty_probe_error_ownership, lang_setup, lang_teardown },
     { "lang/substr/float_bounds_out_of_range", test_substr_float_bounds_out_of_range, lang_setup, lang_teardown },
     { "lang/eval/empty_select_builtin_sweep", test_eval_empty_select_builtin_sweep, lang_setup, lang_teardown },
+    { "lang/eval/empty_quiet_vs_run", test_eval_empty_quiet_vs_run, lang_setup, lang_teardown },
+    { "lang/eval/empty_if_builtin_sweep", test_eval_empty_if_builtin_sweep, lang_setup, lang_teardown },
+    { "lang/eval/empty_if_arm_builtin_sweep", test_eval_empty_if_arm_builtin_sweep, lang_setup, lang_teardown },
     { "lang/eval/empty_vector_builtin_type_sweep", test_eval_empty_vector_builtin_type_sweep, lang_setup, lang_teardown },
     { "lang/eval/empty_update_builtin_sweep", test_eval_empty_update_builtin_sweep, lang_setup, lang_teardown },
     { "lang/eval/empty_count_delete_builtin_sweep", test_eval_empty_count_delete_builtin_sweep, lang_setup, lang_teardown },

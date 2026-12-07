@@ -1,0 +1,134 @@
+;; A query over no rows raises the error its first if condition raises
+;; over rows (#2105).  Every row runs an if's first condition, so its error
+;; is the query's; the arms are chosen by the condition's value, so an arm's
+;; error is not, and over no rows no arm is run.  An update runs an if row
+;; by row, and over no rows it ran nothing: the update answered a table of
+;; no rows where the same update over rows raised.
+
+(set T (table [s n] (list ['x 'b 'ax] [1 2 3])))
+(set s ['x 'q])
+(set E (take T 0))
+
+;; The issue's repro: over rows, over no rows, and the select agree.
+(update {r: (if (in (+ 'a 1) s) 1 0) from: T}) !- type
+(update {r: (if (in (+ 'a 1) s) 1 0) from: E}) !- type
+(update {r: (if (in (+ 'a 1) s) 1 0) from: (take T 0)}) !- type
+(update {r: (in (+ 'a 1) s) from: E}) !- type
+(select {r: (if (in (+ 'a 1) s) 1 0) from: E}) !- type
+(update {r: ((fn [v] (if (in v s) 1 0)) (+ 'a 1)) from: E}) !- type
+
+;; The issue's second form, which the empty-vector check of #2123 raises.
+(select {r: (count (in (+ s 1) s)) from: T where: (> n 9)}) !- type
+(select {r: (in (+ s 1) s) from: T where: (> n 9)}) !- type
+(select {r: (count (in (+ s 1) s)) from: E}) !- type
+(update {r: (count (in (+ s 1) s)) from: T where: (> n 9)}) !- type
+
+;; A condition that reads a column, under by: too, and an existing column
+;; written: over rows and over no rows alike.
+(update {r: (if (> (+ s 1) 0) 1 0) from: T}) !- type
+(update {r: (if (> (+ s 1) 0) 1 0) from: E}) !- type
+(update {r: (if (> (+ s 1) 0) 1 0) from: E by: n}) !- type
+(update {n: (if (neg s) 1 0) from: T by: s}) !- type
+(update {n: (if (neg s) 1 0) from: E by: s}) !- type
+(select {r: (if (neg s) 1 0) from: T}) !- type
+(select {r: (if (neg s) 1 0) from: E}) !- type
+(select {r: (if (neg s) 1 0) from: T where: (> n 9)}) !- type
+(select {r: (if (neg s) 1 0) from: E by: n}) !- type
+
+;; A condition the rows run without error: the arms are not run over no
+;; rows, so the arm's error that rows taking it raise is not raised.
+(update {r: (if (> n 0) (neg s) 0) from: T}) !- type
+(count (update {r: (if (> n 0) (neg s) 0) from: E})) -- 0
+(count (select {r: (if (> n 0) (neg s) 0) from: E})) -- 0
+
+;; The output's own column keeps its type in the run: a symbol written to
+;; the symbol column, as the rows write it, raises nothing.
+(at (update {s: (if (> n 1) 'y s) from: T}) 's) -- ['x 'y 'y]
+(count (update {s: (if (> n 1) 'y s) from: E})) -- 0
+(count (update {s: (if (> n 1) 'y s) from: E by: n})) -- 0
+
+;; A later condition is run only when the earlier ones are false, as its
+;; value chooses: not raised over no rows.
+(count (update {r: (if (> n 0) 1 (in (+ 'a 1) s) 2 0) from: E})) -- 0
+
+;; A condition of one value takes one arm for every row (#2099): the run of
+;; the condition agrees, raising only the condition's own error.
+(set U (table [i y] (list [3 1 4 1] ['p 'q 'p 'q])))
+(set UE (take U 0))
+(at (select {r: (if (> (count i) 99) i 1.5) from: UE}) 'r) -- [1.5]
+(select {r: (if (> (count i) 99) i (* i "p")) from: UE}) !- type
+(update {r: (if true (+ y 1) 0) from: UE}) !- type
+(update {r: (if (> (+ (count i) 'a) 99) i 1.5) from: U}) !- type
+(update {r: (if (> (+ (count i) 'a) 99) i 1.5) from: UE}) !- type
+(count (update {r: (if (> i 0) (+ y 1) 0) from: UE})) -- 0
+
+;; The run takes the route of an if of constant arms, so it is run only
+;; when the rows take it too (#2105 review): an arm or a later condition
+;; that raises over the row sends the rows row by row, where the condition
+;; meets one value at a time, and an update refuses an aggregate condition
+;; beside a column (nyi).  Those answer over no rows as before.
+(set V (table [i y g] (list [3 1 4 1] ['p 'q 'p 'q] [1 2 1 2])))
+(set VE (take V 0))
+(at (select {r: (if (> (not y) 0) (neg y) 0) from: V}) 'r) -- [0 0 0 0]
+(count (select {r: (if (> (not y) 0) (neg y) 0) from: VE})) -- 0
+(count (select {r: (if (> (not y) 0) (neg y) 0) from: V where: (> i 9)})) -- 0
+(update {r: (if (> (sum y) 0) 1 (> i 0) 2 0) from: V}) !- nyi
+(update {r: (if (> (sum y) 0) 1 (> i 0) 2 0) from: VE}) !- nyi
+(update {r: (if (> (sum y) 0) 1 (> i 0) 2 0) from: V by: g}) !- nyi
+(count (update {r: (if (> (sum y) 0) 1 (> i 0) 2 0) from: VE by: g})) -- 0
+(select {r: (if (> (deltas y) 0) (neg y) 0) from: V}) !- type
+(count (select {r: (if (> (deltas y) 0) (neg y) 0) from: VE})) -- 0
+(update {i: (if (> (til i) 0) (neg y) 0) from: V by: g}) !- type
+(count (update {i: (if (> (til i) 0) (neg y) 0) from: VE by: g})) -- 0
+;; an arm or a later condition that raises nothing keeps the run
+(select {r: (if (> (neg y) 0) (+ i 1) 0) from: V}) !- type
+(select {r: (if (> (neg y) 0) (+ i 1) 0) from: VE}) !- type
+(update {r: (if (> (neg y) 0) 1 (> i 0) 2 0) from: VE}) !- type
+(update {r: (if (> (sum y) 0) 1 0) from: V}) !- type
+(update {r: (if (> (sum y) 0) 1 0) from: VE}) !- type
+
+;; A value the planner knows raises nothing over rows (a comparison of a
+;; column with a value of its kind, not, in of a column and a vector of its
+;; kind, an aggregate or arithmetic of numbers, and an if whose condition is
+;; one and whose arms are such values) is left out of the run over a row:
+;; the answers are those of the run.
+(count (select {r: (if (> n 1) n 0) from: E})) -- 0
+(select {r: (if (> n 1) n 0) q: (in (+ s 1) s) from: E}) !- type
+(select {r: (if (> n 1) (+ n 1) (> n 2) (neg n) 0) q: (in (+ s 1) s) from: T where: (> n 9)}) !- type
+(select {r: (> n 1) q: (in (+ s 1) s) from: E}) !- type
+(select {r: n from: E where: (> (+ s 1) 0)}) !- type
+;; an arm that may raise keeps the if as before: the run is not taken
+(count (select {r: (if (> n 1) (neg s) 0) q: (in (+ s 1) s) from: E})) -- 0
+;; an update writing a column of another type raises over rows, and does
+(update {s: (> n 1) from: E}) !- type
+(update {s: (if (> n 1) (+ n 1) 0) from: E}) !- type
+(count (update {s: (if (> n 1) 'y s) from: E})) -- 0
+;; a later condition written into the column is no value of its type: its
+;; run raises, and the if keeps the error of the update over rows
+(update {s: (if (> (sums n) 1) 1 (> n 0) 2 0) from: E}) !- type
+(update {s: (if (> (sums n) 1) 1 (> n 0) 2 0) from: T}) !- type
+(count (update {s: (if (> (sums n) 1) 'a (> n 0) 'b 'c) from: E})) -- 0
+;; quiet by the builtins the heads call: in, not, / and an aggregate
+(count (select {r: (if (in s ['x 'q]) 1 0) from: E})) -- 0
+(count (select {r: (if (not (> n 1)) (sum n) 0) from: E})) -- 0
+(count (select {r: (if (> (/ n 2) 1) 1 0) from: T where: (> n 9)})) -- 0
+;; an update of an aggregate beside a column, which takes the planner's
+;; route over rows as the select's
+(at (update {r: (if (> (sum n) 1) (neg n) n) from: T}) 'r) -- [-1 -2 -3]
+(count (update {r: (if (> (sum n) 1) (neg n) n) from: E})) -- 0
+(count (update {r: (if (> n 1) (sum n) n) from: E by: s})) -- 0
+;; a name an earlier output binds is that output's value, not the source
+;; column: over rows the if compares text, and so over no rows it raises
+(select {n: (as 'STR n) r: (if (> n 1) 1 0) from: T}) !- type
+(select {n: (as 'STR n) r: (if (> n 1) 1 0) from: E}) !- type
+(select {n: (as 'STR n) r: (if (> n 1) 1 0) from: T where: (> n 9)}) !- type
+(select {s: (as 'STR n) r: (if (== s 'a) (neg n) 0) from: E}) !- type
+;; a where: that is no boolean raises over rows, and over none
+(select {r: n from: E where: (% n 2)}) !- type
+
+;; An aggregate is quiet only over a numeric column: sum, avg or med of a
+;; symbol column raises type under by: over no rows, as over rows.
+(select {r: (if (> (sum s) 0) 1 0) from: E by: n}) !- type
+(update {r: (if (> (avg s) 0) 1 0) from: E by: n}) !- type
+(select {r: (if (> (med s) 0) 1 0) from: T where: (> n 9) by: n}) !- type
+(select {r: (if (> (sum s) 0) 1 0) from: T by: n}) !- type

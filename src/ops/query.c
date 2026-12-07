@@ -29036,6 +29036,184 @@ static void norows_clause_names(ray_t* v, ray_t* tbl, int64_t* syms, int* n, int
     zero_row_col_names(v, tbl, syms, n, cap, 0);
 }
 
+/* The names that are no source column where the value tested reads them:
+ * the keys of the query's outputs before it, which it sees bound to their
+ * values, and a by: dict's keys (which name no source column: that raises
+ * domain).  norows_quiet_kind knows none of them, as (select {i: (as 'STR
+ * i) r: (if (> i 1) 1 0) from: E}) reads i as text. */
+typedef struct {
+    int64_t id[32];
+    int     n;
+    bool    over;                   /* more outputs than id holds: every name */
+    ray_t*  dict;                   /* the query, its by: dict's keys read once */
+    ray_t*  bykeys;                 /* when first needed; NULL: none */
+} norows_shadow_t;
+static _Thread_local norows_shadow_t* g_nq_shadow;
+
+static void norows_shadow_reset(norows_shadow_t* s, ray_t* dict) {
+    s->n = 0;                       /* id[] is read up to n only */
+    s->over = false;
+    s->dict = dict;
+    s->bykeys = NULL;
+}
+
+static bool norows_shadowed(int64_t id) {
+    norows_shadow_t* s = g_nq_shadow;
+    if (!s) return false;
+    if (s->over) return true;
+    for (int i = 0; i < s->n; i++) if (s->id[i] == id) return true;
+    if (s->dict) {                  /* the by: dict's keys, read once */
+        ray_t* keys = ray_dict_keys(s->dict);
+        ray_t** vs = (ray_t**)ray_data(ray_dict_vals(s->dict));
+        int64_t by = select_clause_ids()[2];
+        for (int64_t i = 0; i < keys->len; i++) {
+            if (sym_cell_runtime_id(keys, i) != by) continue;
+            ray_t* bk = vs[i] && vs[i]->type == RAY_DICT ? ray_dict_keys(vs[i]) : NULL;
+            s->bykeys = bk && bk->type == RAY_SYM && bk->len ? bk : NULL;
+        }
+        s->dict = NULL;
+    }
+    for (int64_t i = 0; s->bykeys && i < s->bykeys->len; i++)
+        if (sym_cell_runtime_id(s->bykeys, i) == id) return true;
+    return false;
+}
+
+static void norows_shadow_add(norows_shadow_t* s, int64_t id) {
+    if (s->n < (int)(sizeof s->id / sizeof s->id[0])) s->id[s->n++] = id;
+    else s->over = true;
+}
+
+/* The kind of the atom or vector type `t`: 1 a number, 2 a symbol, 3 + t a
+ * temporal value of the type t; 0 for any other */
+static int norows_type_kind(int8_t t) {
+    switch (t) {
+    case RAY_I16: case RAY_I32: case RAY_I64: case RAY_F32: case RAY_F64: return 1;
+    case RAY_SYM: return 2;
+    case RAY_DATE: case RAY_TIME: case RAY_TIMESTAMP: return 3 + t;
+    default: return 0;
+    }
+}
+
+/* The global the name `e` reads in a query over `tbl` (no column, no local,
+ * no earlier output), or NULL */
+static ray_t* norows_global(ray_t* e, ray_t* tbl) {
+    if (e->type != -RAY_SYM || (e->attrs & ATTR_QUOTED) || ray_sym_is_dotted(e->i64) ||
+        norows_shadowed(e->i64) || tbl_has_col(tbl, e->i64) || ray_env_has_lexical_local(e->i64))
+        return NULL;
+    ray_t* g = ray_env_get(e->i64);
+    return g && !RAY_IS_ERR(g) && !(g->type < 0 && (g->attrs & RAY_HANDLE_ATTRS)) ? g : NULL;
+}
+
+/* The kind of the elements of `e`, a vector the right operand of in reads:
+ * a typed vector literal, or a global name bound to one; 0 for any other */
+static int norows_vec_kind(ray_t* e, ray_t* tbl) {
+    if (!e) return 0;
+    if (e->type == -RAY_SYM) e = norows_global(e, tbl);
+    if (!e || e->type <= 0 || e->type == RAY_LIST || e->type == RAY_STR) return 0;
+    return norows_type_kind(e->type);
+}
+
+/* The kind of value `e` gives over the rows of `tbl` without raising, as a
+ * run over a row (select_norows_probe) would find: 1 a number, 2 a symbol,
+ * 3 + t a temporal value of the type t, 4 a boolean; 0 when it is not known
+ * to raise nothing.  A column of such a type, a literal of one or a global
+ * holding one, a quoted symbol; and a call of a builtin, known by its
+ * function object and its flags, over operands of the kinds it takes: an
+ * aggregate (count of any column, sum, avg, min, max, first, last, med, dev
+ * and var of a numeric column), neg and abs of a number, not of a number or
+ * a boolean, + - * / % div of two numbers, a comparison of two values of one
+ * kind, and in or not-in of a value and a vector of its kind (#2105).  A
+ * name an earlier output binds (norows_shadowed) is none of these. */
+static int norows_quiet_kind(ray_t* e, ray_t* tbl, int depth) {
+    if (!e || depth > 8) return 0;
+    if (e->type == -RAY_SYM) {
+        if (e->attrs & ATTR_QUOTED) return 2;
+        if (ray_sym_is_dotted(e->i64) || norows_shadowed(e->i64) || ray_env_has_lexical_local(e->i64))
+            return 0;
+        ray_col_meta_t m;
+        if (ray_table_col_meta(tbl, e->i64, &m)) return norows_type_kind(m.type);
+        ray_t* g = norows_global(e, tbl);
+        return g && g->type < 0 ? norows_type_kind((int8_t)-g->type) : 0;
+    }
+    if (e->type < 0) return e->attrs & RAY_HANDLE_ATTRS ? 0 : norows_type_kind((int8_t)-e->type);
+    if (e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || (e->len != 2 && e->len != 3)) return 0;
+    /* the operands first: most calls fail there, before any lookup */
+    ray_t** es = (ray_t**)ray_data(e);
+    if (!es[0] || es[0]->type != -RAY_SYM || (es[0]->attrs & ATTR_QUOTED)) return 0;
+    int kb = norows_quiet_kind(es[e->len - 1], tbl, depth + 1);
+    /* in and not-in read a vector on the right: a name or a typed vector */
+    int kv = e->len == 3 && !kb && es[2] && (es[2]->type == -RAY_SYM || (es[2]->type > 0 && es[2]->type != RAY_LIST))
+           ? norows_vec_kind(es[2], tbl) : 0;
+    if (!kb && !kv) return 0;
+    int ka = e->len == 3 ? norows_quiet_kind(es[1], tbl, depth + 1) : kb;
+    if (!ka || (e->len == 3 && ka != kb && ka != kv)) return 0;
+    if (norows_shadowed(es[0]->i64) || query_head_col_hides(tbl, es[0]->i64) ||
+        ray_env_has_lexical_local(es[0]->i64)) return 0;
+    ray_t* f = ray_env_get_head(es[0]->i64);
+    if (!f) return 0;
+    const void* fp = (const void*)(uintptr_t)f->i64;
+    if (e->len == 2) {
+        if (f->type != RAY_UNARY) return 0;
+        bool col = es[1]->type == -RAY_SYM && !(es[1]->attrs & ATTR_QUOTED) && tbl_has_col(tbl, es[1]->i64);
+        if (f->attrs & RAY_FN_AGGR) {
+            if (!col) return 0;
+            if (fp == (const void*)ray_count_fn) return 1;
+            if (ka == 1 && (fp == (const void*)ray_sum_fn || fp == (const void*)ray_avg_fn ||
+                            fp == (const void*)ray_min_fn || fp == (const void*)ray_max_fn ||
+                            fp == (const void*)ray_first_fn || fp == (const void*)ray_last_fn ||
+                            fp == (const void*)ray_med_fn || fp == (const void*)ray_dev_fn ||
+                            fp == (const void*)ray_var_fn)) return 1;
+            return 0;
+        }
+        if ((f->attrs & RAY_FN_ATOMIC) && (fp == (const void*)ray_neg_fn || fp == (const void*)ray_abs_fn))
+            return ka == 1 ? 1 : 0;
+        if (fp == (const void*)ray_not_fn) return ka == 1 || ka == 4 ? 4 : 0;
+        return 0;
+    }
+    if (f->type != RAY_BINARY) return 0;
+    if (kv) return fp == (const void*)ray_in_eval_fn || fp == (const void*)ray_not_in_fn ? 4 : 0;
+    if (!(f->attrs & RAY_FN_ATOMIC)) return 0;
+    if (fp == (const void*)ray_add_fn || fp == (const void*)ray_sub_fn || fp == (const void*)ray_mul_fn ||
+        fp == (const void*)ray_div_fn || fp == (const void*)ray_mod_fn || fp == (const void*)ray_idiv_fn)
+        return ka == 1 ? 1 : 0;
+    if (fp == (const void*)ray_gt_fn || fp == (const void*)ray_lt_fn || fp == (const void*)ray_gte_fn ||
+        fp == (const void*)ray_lte_fn || fp == (const void*)ray_eq_fn || fp == (const void*)ray_neq_fn)
+        return ka == 4 ? 0 : 4;
+    return 0;
+}
+
+/* Does the clause value `v`, a call, raise nothing over any rows of `tbl`,
+ * so that the run over a row has nothing to find in it?  A value
+ * norows_quiet_kind knows, and an if whose first condition is a boolean it
+ * knows and whose arms and later conditions are each no call or a value it
+ * knows: such an if takes the route of an if of constant arms over the
+ * rows, and over no rows no arm is run (#2105).  `writes`: the value is an
+ * update's output into a column of the table, where a value of another
+ * type raises, and only an if whose other parts are no call is passed (its
+ * run writes the column's own null).  `mask`: the value is a where:,
+ * which raises for any value but a boolean, and only a boolean is passed. */
+static bool norows_value_quiet(ray_t* v, ray_t* tbl, bool writes, bool mask) {
+    if (!v || v->type != RAY_LIST || (v->attrs & ATTR_QUOTED) || v->len < 2) return false;
+    ray_t** es = (ray_t**)ray_data(v);
+    ray_t* h = es[0];
+    if (!h || h->type != -RAY_SYM || (h->attrs & ATTR_QUOTED)) return false;
+    if (v->len < 4) {
+        int k = writes ? 0 : norows_quiet_kind(v, tbl, 0);
+        return k && (!mask || k == 4);
+    }
+    if (mask) return false;
+    if (norows_shadowed(h->i64) || query_head_col_hides(tbl, h->i64) || ray_env_has_lexical_local(h->i64))
+        return false;
+    ray_t* f = ray_env_get_head(h->i64);
+    if (f && f->type >= RAY_UNARY && f->type <= RAY_VARY && ray_is_cond_fn((const void*)(uintptr_t)f->i64)) {
+        if (norows_quiet_kind(es[1], tbl, 0) != 4) return false;
+        for (int64_t j = 2; j < v->len; j++)
+            if (empty_probe_is_call(es[j]) && (writes || !norows_quiet_kind(es[j], tbl, 0))) return false;
+        return true;
+    }
+    return false;
+}
+
 /* Does a clause value hold a call (empty_probe_is_call), itself or as a
  * value of its dict?  A name or a constant raises nothing over a row. */
 static bool norows_clause_calls(ray_t* v) {
@@ -29056,6 +29234,8 @@ static bool norows_clause_calls(ray_t* v) {
 int64_t ray_select_norows_raised_for_test;
 /* and the symbols those runs, with the walk that admits them, added */
 int64_t ray_select_norows_syms_for_test;
+/* and the runs over rows made: none when every clause raises nothing */
+int64_t ray_select_norows_runs_for_test;
 #endif
 
 /* The statement `kind` of the query `dict`, but for its clause `skip` (-1:
@@ -29067,6 +29247,9 @@ static ray_t* select_zero_rows_run(ray_t* dict, ray_t* tbl, const int64_t* syms,
                                    int64_t skip, int kind) {
     ray_t* rows = zero_rows_table(tbl, syms, ns, nr);
     if (!rows) return NULL;
+#ifdef DEBUG
+    ray_select_norows_runs_for_test++;
+#endif
     if (kind == NOROWS_COUNT) {   /* each call consumes its table */
         int handled = 0;
         ray_retain(rows);
@@ -29101,18 +29284,207 @@ static int64_t norows_from_id(void) {
     return id_from;
 }
 
-/* Does a clause of the select `dict` but from: and `skip` hold a call?  A
- * name or a constant raises nothing over a row. */
-static bool norows_any_call(ray_t* dict, int64_t skip) {
+/* Does a clause of the select `dict` but from: and `skip` hold a call that
+ * may raise?  A name or a constant raises nothing over a row, nor does a
+ * value norows_value_quiet passes. */
+static bool norows_any_call(ray_t* dict, ray_t* tbl, int64_t skip, int kind) {
     ray_t* keys = ray_dict_keys(dict);
     ray_t* vals = ray_dict_vals(dict);
     if (!keys || keys->type != RAY_SYM || !vals || vals->type != RAY_LIST) return false;
+    int64_t nd = ray_dict_len(dict);
     int64_t id_from = norows_from_id();
-    for (int64_t i = 0; i < ray_dict_len(dict); i++) {
-        int64_t kid = sym_cell_runtime_id(keys, i);
-        if (kid != id_from && kid != skip && norows_clause_calls(((ray_t**)ray_data(vals))[i])) return true;
+    const int64_t* rid = select_clause_ids();
+    ray_t** vs = (ray_t**)ray_data(vals);
+    /* the outputs first: one that may raise ends the walk before the
+     * clauses' (where:, by: ...), which see no output nor a by: key */
+    norows_shadow_t sh;
+    bool any = false;
+    for (int pass = 0; pass < 2 && !any; pass++) {
+        norows_shadow_reset(&sh, pass == 0 ? dict : NULL);
+        for (int64_t i = 0; i < nd && !any; i++) {
+            int64_t kid = sym_cell_runtime_id(keys, i);
+            if (kid == id_from || kid == skip || select_clause_key(rid, kid) != (pass == 1)) continue;
+            ray_t* v = vs[i];
+            if (norows_clause_calls(v)) {
+                /* of the clauses, a where: and a by: may be passed */
+                g_nq_shadow = &sh;
+                any = (pass == 1 && kid != rid[1] && kid != rid[2]) ||
+                      !norows_value_quiet(v, tbl, kind == NOROWS_UPDATE && tbl_has_col(tbl, kid),
+                                          kid == rid[1]);
+                g_nq_shadow = NULL;
+            }
+            if (pass == 0) norows_shadow_add(&sh, kid);
+        }
     }
-    return false;
+    return any;
+}
+
+static int expr_contains_agg_over_column(ray_t* expr, ray_t* tbl);
+
+/* An output `v` (of the key `kid`) that is a call of if, (if c a ...), as
+ * the run over a row runs it: (if c k k), its first condition, which every
+ * row runs, with the arms a value chooses replaced by the constant k, which
+ * keeps the route an if of constant arms takes: an update writing a
+ * column of `tbl` writes the null of its type (the first of its empty
+ * column), else k is 0.  NULL when `v` is no such call, its
+ * condition is not one a row may be run for (norows_clause_probeable), or
+ * the column holds no atoms (#2105). */
+static ray_t* norows_if_condition(ray_t* v, ray_t* tbl, int64_t kid, int kind, bool* reads_list) {
+    if (!v || v->type != RAY_LIST || (v->attrs & ATTR_QUOTED) || v->len < 3) return NULL;
+    ray_t** es = (ray_t**)ray_data(v);
+    ray_t* h = es[0];
+    if (!h || h->type != -RAY_SYM || (h->attrs & ATTR_QUOTED) || tbl_has_col(tbl, h->i64) ||
+        ray_env_has_lexical_local(h->i64)) return NULL;
+    ray_t* f = ray_env_get(h->i64);
+    if (!f || f->type < RAY_UNARY || f->type > RAY_VARY ||
+        !ray_is_cond_fn((const void*)(uintptr_t)f->i64)) return NULL;
+    if (!empty_probe_is_call(es[1]) || !norows_clause_probeable(es[1], tbl, reads_list)) return NULL;
+    /* an update refuses an if over a column that also aggregates one (nyi,
+     * #692), the rows' error, which the run of the condition alone raises
+     * only when the condition is such an expression itself: not when the
+     * column or the aggregate is in an arm or a later condition */
+    if (kind == NOROWS_UPDATE && expr_contains_agg_over_column(v, tbl) && expr_refs_row_column(v, tbl) &&
+        !(expr_contains_agg_over_column(es[1], tbl) && expr_refs_row_column(es[1], tbl)))
+        return NULL;
+    ray_t* k = NULL;
+    if (kind == NOROWS_UPDATE && tbl_has_col(tbl, kid)) {
+        ray_t* ev = ray_tbl_col_empty(tbl, kid);
+        if (ev && RAY_IS_ERR(ev)) { ray_error_free(ev); return NULL; }
+        k = ev && ev->type > 0 && ev->type != RAY_LIST ? ray_first_fn(ev) : NULL;
+        if (ev) ray_release(ev);
+        if (k && RAY_IS_ERR(k)) { ray_error_free(k); return NULL; }
+        if (!k || k->type >= 0 || k->rc != 1) { if (k) ray_release(k); return NULL; }
+        if (k->type == -RAY_SYM) k->attrs |= ATTR_QUOTED;   /* the symbol, not a name */
+    } else {
+        k = ray_i64(0);
+        if (!k || RAY_IS_ERR(k)) return NULL;
+    }
+    /* a fresh call, unquoted as `v` is: no flag of the parsed list */
+    ray_t* out = ray_list_new(4);
+    ray_t* const parts[4] = { h, es[1], k, k };
+    for (int i = 0; i < 4 && out && !RAY_IS_ERR(out); i++) {
+        ray_t* grown = ray_list_append(out, parts[i]);
+        if (!grown || RAY_IS_ERR(grown)) {   /* a failed append leaves `out` the caller's */
+            if (grown) empty_probe_err_drop(grown);
+            ray_release(out);
+            out = NULL;
+        } else {
+            out = grown;
+        }
+    }
+    ray_release(k);
+    if (!out || RAY_IS_ERR(out)) { if (out) empty_probe_err_drop(out); return NULL; }
+    return out;
+}
+
+/* Do the arms and later conditions of the if `v`, the output of the key
+ * `kid` of the query `dict`, each raise nothing run over the row as that
+ * output alone, with the query's clauses (#2105)?  Only then do its rows
+ * take the route of (if c k k): an arm that raises sends them row by row,
+ * where the condition meets one value at a time.  A part that is no call
+ * (a literal, a column) raises nothing; one the run may not take
+ * (norows_clause_probeable) is a no. */
+static bool norows_if_parts_quiet_runs(ray_t* dict, ray_t* v, ray_t* tbl, int64_t skip, int64_t kid, int kind) {
+    ray_t** es = (ray_t**)ray_data(v);
+    ray_t* keys = ray_dict_keys(dict);
+    ray_t* vals = ray_dict_vals(dict);
+    const int64_t* rid = select_clause_ids();
+    for (int64_t j = 2; j < v->len; j++) {
+        ray_t* a = es[j];
+        if (!empty_probe_is_call(a)) continue;
+        bool rl = false;
+        if (!norows_clause_probeable(a, tbl, &rl)) return false;
+        /* the query's clauses and this part as the output */
+        int64_t nd = ray_dict_len(dict);
+        ray_t* nk = ray_vec_new(RAY_SYM, nd);
+        ray_t* nv = ray_list_new((int32_t)nd);
+        if (!nk || RAY_IS_ERR(nk) || !nv || RAY_IS_ERR(nv)) {
+            if (nk && !RAY_IS_ERR(nk)) ray_release(nk); else if (nk) empty_probe_err_drop(nk);
+            if (nv && !RAY_IS_ERR(nv)) ray_release(nv); else if (nv) empty_probe_err_drop(nv);
+            return false;
+        }
+        for (int64_t i = 0; i < nd && nv && !RAY_IS_ERR(nv); i++) {
+            int64_t id = sym_cell_runtime_id(keys, i);
+            if (id != kid && !select_clause_key(rid, id)) continue;
+            ((int64_t*)ray_data(nk))[nk->len++] = id;
+            ray_t* grown = ray_list_append(nv, id == kid ? a : ((ray_t**)ray_data(vals))[i]);
+            if (!grown || RAY_IS_ERR(grown)) {   /* a failed append leaves `nv` ours */
+                if (grown) empty_probe_err_drop(grown);
+                ray_release(nv);
+                nv = NULL;
+            } else {
+                nv = grown;
+            }
+        }
+        if (!nv) { ray_release(nk); return false; }
+        ray_t* d = ray_dict_new(nk, nv);
+        if (!d || RAY_IS_ERR(d)) { if (d) empty_probe_err_drop(d); return false; }
+        ray_t* r = select_norows_probe(d, tbl, skip, kind);
+        ray_release(d);
+        if (r) { empty_probe_err_drop(r); return false; }
+    }
+    return true;
+}
+
+/* norows_if_parts_quiet_runs, the thread's last-error message and usage
+ * put back after it: a part's error it drops leaves none behind, nor a
+ * count of the runs that raised. */
+static bool norows_if_parts_quiet(ray_t* dict, ray_t* v, ray_t* tbl, int64_t skip, int64_t kid, int kind) {
+    ray_error_state_t es;
+    ray_error_state_save(&es);
+#ifdef DEBUG
+    int64_t raised0 = ray_select_norows_raised_for_test;
+#endif
+    bool quiet = norows_if_parts_quiet_runs(dict, v, tbl, skip, kid, kind);
+#ifdef DEBUG
+    ray_select_norows_raised_for_test = raised0;
+#endif
+    ray_error_state_restore(&es);
+    return quiet;
+}
+
+/* The output `v` of the key `kid` of the query `*run` (the query `dict`
+ * until one is rewritten) as norows_if_condition gives it, written into
+ * *run, a copy of the query; false when it is no call of if a row may be
+ * run for, or `kid` is a clause (where:, by: ...), or the query is a count
+ * or a delete, which run no output. */
+static __attribute__((noinline, cold)) bool norows_if_output(ray_t** run, ray_t* dict, ray_t* v, ray_t* tbl,
+                                                             int64_t skip, int64_t kid, int kind,
+                                                             bool* reads_list) {
+    if (kind == NOROWS_COUNT || kind == NOROWS_DELETE || select_clause_key(select_clause_ids(), kid))
+        return false;
+    ray_t* w = norows_if_condition(v, tbl, kid, kind, reads_list);
+    if (!w) return false;
+    if (!norows_if_parts_quiet(dict, v, tbl, skip, kid, kind)) { ray_release(w); return false; }
+    ray_t* k = ray_sym(kid);
+    if (!k || RAY_IS_ERR(k)) {   /* out of memory: no run */
+        if (k) empty_probe_err_drop(k);
+        ray_release(w);
+        return false;
+    }
+    if (!*run) { *run = dict; ray_retain(dict); }
+    *run = ray_dict_upsert(*run, k, w);
+    ray_release(k);
+    ray_release(w);
+    if (!*run || RAY_IS_ERR(*run)) { if (*run) empty_probe_err_drop(*run); *run = NULL; return false; }
+    return true;
+}
+
+/* *run, a copy of the query `dict` (made on first use), without the output
+ * `kid`; false, *run released, when out of memory. */
+static bool norows_without(ray_t** run, ray_t* dict, int64_t kid) {
+    ray_t* k = ray_sym(kid);
+    if (!k || RAY_IS_ERR(k)) {
+        if (k) empty_probe_err_drop(k);
+        if (*run) ray_release(*run);
+        *run = NULL;
+        return false;
+    }
+    if (!*run) { *run = dict; ray_retain(dict); }
+    *run = ray_dict_remove(*run, k);
+    ray_release(k);
+    if (!*run || RAY_IS_ERR(*run)) { if (*run) empty_probe_err_drop(*run); *run = NULL; return false; }
+    return true;
 }
 
 static ray_t* select_norows_probe_impl(ray_t* dict, ray_t* tbl, int64_t skip, int kind) {
@@ -29121,18 +29493,48 @@ static ray_t* select_norows_probe_impl(ray_t* dict, ray_t* tbl, int64_t skip, in
     ray_t* vals = ray_dict_vals(dict);
     int64_t id_from = norows_from_id();
     bool reads_list = false;
-    for (int64_t i = 0; i < ray_dict_len(dict); i++) {
+    /* the query as the run takes it: an output that is a call of if runs
+     * its first condition (norows_if_output) */
+    ray_t* run = NULL;
+    int64_t nd = ray_dict_len(dict);
+    /* the keys before an output, a clause's among them: a name a clause
+     * key spells is no column the if reads, which is only more run */
+    norows_shadow_t sh;
+    norows_shadow_reset(&sh, dict);
+    for (int64_t i = 0; i < nd; i++) {
         int64_t kid = sym_cell_runtime_id(keys, i);
         if (kid == id_from || kid == skip) continue;
-        if (!norows_clause_probeable(((ray_t**)ray_data(vals))[i], tbl, &reads_list)) return NULL;
+        ray_t* v = ((ray_t**)ray_data(vals))[i];
+        if (norows_clause_probeable(v, tbl, &reads_list)) {
+            norows_shadow_add(&sh, kid);
+            continue;
+        }
+        /* an if that raises nothing is left out of the run, which looks
+         * for an error only */
+        bool quiet = false;
+        if (v->type == RAY_LIST && v->len >= 4 && !select_clause_key(select_clause_ids(), kid)) {
+            g_nq_shadow = &sh;
+            quiet = norows_value_quiet(v, tbl, kind == NOROWS_UPDATE && tbl_has_col(tbl, kid), false);
+            g_nq_shadow = NULL;
+        }
+        norows_shadow_add(&sh, kid);
+        if (quiet) {
+            if (!norows_without(&run, dict, kid)) return NULL;
+            continue;
+        }
+        if (!norows_if_output(&run, dict, v, tbl, skip, kid, kind, &reads_list)) {
+            if (run) ray_release(run);
+            return NULL;
+        }
     }
+    if (run) { dict = run; keys = ray_dict_keys(run); vals = ray_dict_vals(run); }
     /* only the columns a clause names, in it or in a helper it calls, and
      * those an update writes: a value of another type raises */
     ray_t* src = tbl;
     int64_t nc = ray_table_ncols(src);
     ray_t* hdr = NULL;
     int64_t* syms = (int64_t*)scratch_alloc(&hdr, (size_t)nc * sizeof(int64_t));
-    if (!syms) return NULL;
+    if (!syms) { if (run) ray_release(run); return NULL; }
     int ns = 0;
     for (int64_t i = 0; i < ray_dict_len(dict); i++) {
         int64_t kid = sym_cell_runtime_id(keys, i);
@@ -29169,6 +29571,7 @@ static ray_t* select_norows_probe_impl(ray_t* dict, ray_t* tbl, int64_t skip, in
         break;
     }
     scratch_free(hdr);
+    if (run) ray_release(run);
     return raised;
 }
 
@@ -29176,7 +29579,7 @@ static ray_t* select_norows_probe_impl(ray_t* dict, ray_t* tbl, int64_t skip, in
  * the table is none the select's clauses hold (ray_sym_freeze). */
 static __attribute__((noinline, cold)) ray_t* select_norows_probe(ray_t* dict, ray_t* tbl, int64_t skip,
                                                                   int kind) {
-    if (!dict || dict->type != RAY_DICT || !norows_any_call(dict, skip)) return NULL;
+    if (!dict || dict->type != RAY_DICT || !norows_any_call(dict, tbl, skip, kind)) return NULL;
 #ifdef DEBUG
     uint32_t syms0 = ray_sym_count();
 #endif
