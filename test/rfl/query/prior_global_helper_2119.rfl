@@ -1,0 +1,47 @@
+;; A helper handed (prior f v) whose body reads a global's value answers
+;; as its body written in place, and as the direct call does (#2119): the
+;; quoted value no longer spreads (since 2099), and the call is still left
+;; as written, which answers so.  In an update a helper whose value is one
+;; value is spread before a call around it reads it (#2243).
+;; A quoted atom beside a one-value expression of a column is one value,
+;; as without the quote.
+(set t (table [v g] (list [1 2 3 4] [1 2 1 2])))
+(at (select {r: (+ (at v 0) 5) from: t}) 'r) -- [6]
+(at (select {r: (+ (at v 0) (quote 5)) from: t}) 'r) -- [6]
+(at (select {r: (+ (sum v) (quote 5)) from: t}) 'r) -- [15]
+(at (select {r: (+ (at (deltas v) 0) 5) from: t}) 'r) -- [0Nl]
+(at (select {r: (+ (at (deltas v) 0) (quote 5)) from: t}) 'r) -- [0Nl]
+;; a global holding an atom
+(set Y 5)
+(set hy (fn [x] 1 (+ (at x 0) Y)))
+(at (select {r: (hy v) from: t}) 'r) -- [6]
+(at (select {r: (hy (prior - v)) from: t}) 'r) -- [5]
+(at (select {r: (+ (at (prior - v) 0) Y) from: t}) 'r) -- [5]
+(at (select {r: (hy (prior - v)) from: t where: (> v 2)}) 'r) -- [6]
+(at (select {r: (+ (at (prior - v) 0) Y) from: t where: (> v 2)}) 'r) -- [6]
+(at (update {r: (hy (prior - v)) from: t}) 'r) -- [5 5 5 5]
+(at (select {r: (hy (prior - v)) from: t by: g}) 'r) -- [5 6]
+;; a global holding a vector: the vector, as the direct call gives it,
+;; not a list of one holding it
+(set Y [5 6 7 8])
+(hy (prior - (at t 'v))) -- [5 6 7 8]
+(at (select {r: (hy (prior - v)) from: t}) 'r) -- [5 6 7 8]
+(at (select {r: (+ (at (prior - v) 0) Y) from: t}) 'r) -- [5 6 7 8]
+(at (update {r: (hy (prior - v)) from: t}) 'r) -- [5 6 7 8]
+(set Y [5 6])
+(at (select {r: (hy (prior - v)) from: t where: (> v 2)}) 'r) -- [6 7]
+(at (select {r: (+ (at (prior - v) 0) Y) from: t where: (> v 2)}) 'r) -- [6 7]
+(at (select {r: (hy (prior - v)) from: t by: g}) 'r) -- (list [5 6] [6 7])
+;; a global holding a string, in a list the body builds
+(set Y "ab")
+(set hs (fn [x] 1 (list (at x 0) Y)))
+(hs (prior - (at t 'v))) -- (list 0 "ab")
+(at (select {r: (hs (prior - v)) from: t}) 'r) -- (list 0 "ab")
+(at (select {r: (list (at (prior - v) 0) Y) from: t}) 'r) -- (list 0 "ab")
+;; the guard in query_walk_impl that keeps a call holding a prior and a
+;; quoted value left as written: without it, an update of a helper over a
+;; global vector raises length where the direct call gives 18
+(set t2 (table [x k] (list [1 2 4 7 11 16] [0 1 0 1 0 1])))
+(set Y [5 6 7])
+(sum (hy (prior - (at t2 'x)))) -- 18
+(at (update {r: (sum (hy (prior - x))) from: t2}) 'r) -- [18 18 18 18 18 18]
