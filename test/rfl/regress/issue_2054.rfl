@@ -30,15 +30,16 @@
 ((fn [z] (at (select {r: ((fn [v] (in v s)) z) from: t}) 'r)) 'x) -- [true true true]
 (at (select {a: (in 'b s) r: ((fn [v] (in v s)) 'x) from: t}) 'r) -- [true true true]
 ;; a computed head giving such a lambda with nothing captured is that
-;; lambda written in place (#1815), so it answers as the twin too; a
-;; named helper and a head holding a lambda literal keep their answers
+;; lambda written in place (#1815), so it answers as the twin too, as a
+;; named helper does (#2062); a head holding a lambda literal keeps its
+;; answer
 (set L (list (fn [v] (in v s))))
 (set g (fn [v] (in v s)))
 (at (select {r: ((at L 0) 'x) from: t}) 'r) -- (at (select {r: (in 'x s) from: t}) 'r)
 (at (select {r: ((first L) 'x) from: t}) 'r) -- [true true true]
 (at (select {r: ((at L 0) 'x) from: t where: (> n 1)}) 'r) -- [false false]
 (at (update {r: ((at L 0) 'x) from: t}) 'r) -- [true true true]
-(at (select {r: (g 'x) from: t}) 'r) -- [true]
+(at (select {r: (g 'x) from: t}) 'r) -- (at (select {r: (in 'x s) from: t}) 'r)
 (at (select {r: ((first (list (fn [v] (in v s)))) 'x) from: t}) 'r) -- [true]
 (at (select {r: ((fn [] (in 'x s))) from: t}) 'r) -- [true true true]
 

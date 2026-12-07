@@ -1,0 +1,188 @@
+;; #2062: a call of a global lambda by its name, or apply of a lambda to two
+;; atoms written as such, answers as the query written with the call's twin
+;; in its place (the body with each parameter replaced by its argument),
+;; when the call is in the class #2054 and #2063 take: one body built from
+;; builtins no parameter, column or local hides, arguments without an
+;; effect, a keyless select or update output, a lambda that captures
+;; nothing, and a body whose other names are columns or globals.
+;; Every other call keeps its answer.  test/gen/in_twin_product.py
+;; --spell=named generates the product (issue_2062_product.rfl).
+;; @requires: posix  (a parted fixture under /tmp, removed by a shell)
+(set t (table [s n k] (list ['x 'b 'ax] [1 2 3] [1 1 2])))
+(set g (fn [v] (in v s)))
+(set h (fn [v] (not-in v n)))
+(set f2 (fn [v w] (in v s)))
+
+;; the issue's table: by name and through apply, as written
+(at (select {r: (g 'x) from: t}) 'r) -- [true true true]
+(at (select {r: (g 'x) m: (enlist n) from: t}) 'r) -- [true true true]
+(at (select {r: (g 'x) n: n from: t}) 'r) -- [true true true]
+(at (select {r: (g 'x) from: t where: (> n 1)}) 'r) -- [false false]
+(at (select {r: (g 'x) from: t where: (> n 9)}) 'r) -- (at (select {r: (in 'x s) from: t where: (> n 9)}) 'r)
+(at (update {r: (g 'x) from: t}) 'r) -- (at (update {r: (in 'x s) from: t}) 'r)
+(at (update {r: (g 'x) from: t where: (> n 1)}) 'r) -- (at (update {r: (in 'x s) from: t where: (> n 1)}) 'r)
+(at (select {r: (g 'x) m: (sum n) from: t}) 'r) -- (at (select {r: (in 'x s) m: (sum n) from: t}) 'r)
+(at (select {r: (h 7) from: t}) 'r) -- [true true true]
+(at (select {r: (h 2) from: t}) 'r) -- (at (select {r: (not-in 2 n) from: t}) 'r)
+(at (select {r: (f2 'x 1) from: t where: (> n 1)}) 'r) -- [false false]
+(at (select {r: (apply (fn [v w] (in v s)) 'x 1) from: t}) 'r) -- [true true true]
+(at (select {r: (apply (fn [v w] (in v s)) 'x 1) n: n from: t}) 'r) -- [true true true]
+(at (select {r: (apply f2 'x 1) from: t}) 'r) -- [true true true]
+(at (update {r: (apply f2 'x 1) from: t where: (> n 1)}) 'r) -- (at (update {r: (in 'x s) from: t where: (> n 1)}) 'r)
+;; the names are judged by the functions they hold
+(set ap apply)
+(at (select {r: (ap f2 'x 1) n: n from: t}) 'r) -- [true true true]
+(set g4 (fn [v] (in v s)))
+(at (select {r: (g4 'x) from: t}) 'r) -- [true true true]
+(set g4 (fn [v] (+ v n)))
+(at (select {r: (g4 1) from: t}) 'r) -- [2 3 4]
+(set gx (fn [v] (in v s)))
+(set gx 5)
+(at (select {r: (gx 'x) from: t}) 'r) !- type
+;; inside in's atom (#2063)
+(at (select {r: (in (g 'x) [true]) from: t}) 'r) -- (at (select {r: (in (in 'x s) [true]) from: t}) 'r)
+(at (select {r: (in (apply (fn [v w] v) 1 2) n) from: t}) 'r) -- [true true true]
+
+;; not taken, so as before: a helper calling a helper, a let, an argument
+;; with an effect, a closure (its argument rebinding the name too),
+;; recursion, apply of in to a column, apply over vectors or an enlisted
+;; aggregate, a column or a local hiding the name, by:
+(set g2 (fn [v] (g v)))
+(at (select {r: (g2 'x) from: t}) 'r) -- [true]
+(set g3 (fn [v] (let u v) (in u s)))
+(at (select {r: (g3 'x) n: n from: t}) 'r) -- [true false false]
+(set cnt 0)
+(at (select {r: (g (do (set cnt (+ cnt 1)) 'x)) from: t}) 'r) -- [true false false]
+cnt -- 3
+(set mk (fn [a] (fn [v] (and (in v s) (== a 1)))))
+(set gc (mk 1))
+(at (select {r: (gc 'x) m: n from: t}) 'r) -- [true false false]
+(at (select {r: (gc (first (list 'x (set gc 0)))) m: n from: t}) 'r) -- [true true true]
+;; a closure's captured name is not written into a twin: a global or a
+;; column of that name would be read in the capture's place
+(set a 2)
+(set gc (mk 1))
+(at (select {r: (gc 'x) from: t}) 'r) -- [true false false]
+(at (update {r: (gc 'x) from: t}) 'r) -- [true true true]
+(set mk2 (fn [w] (fn [v] (in w s))))
+(set w 'zz)
+(set gc2 (mk2 'x))
+(at (select {r: (gc2 'b) from: t}) 'r) -- [true false false]
+(set mk3 (fn [a] (fn [v] (in a n))))
+(set gc3 (mk3 1))
+(at (select {r: (in (gc3 0) [true]) from: t}) 'r) -- [true false false]
+;; a body of two statements: not taken, by name or through apply
+(set f9 (fn [v w] (in v s) 9))
+(at (select {r: (apply f9 'x 1) from: t}) 'r) -- [9 9 9]
+(at (update {r: (apply f9 'x 1) from: t}) 'r) -- [9 9 9]
+(at (select {r: (f9 'x 1) from: t}) 'r) -- [9 9 9]
+(set rc (fn [v d] (if (> d 0) (rc v (- d 1)) (in v s))))
+(at (select {r: (rc 'x 1) m: (sum n) from: t}) 'r) -- [true false false]
+(at (select {r: (rc 'x 1) from: (take t 0)}) 'r) -- (list)
+(at (select {r: (apply in 'x s) from: t}) 'r) -- [true false false]
+(at (update {r: (apply in 'x s) from: t}) 'r) !- type
+(at (select {r: (apply (fn [v w] (in v s)) ['x 'b] [1 2]) from: t}) 'r) -- (list [true false] [false true] [false false])
+(set fp (fn [v w] (in v s)))
+(at (select {r: (apply fp (enlist (sum n)) 1) from: t}) 'r) !- type
+(set u2 (table [s fp n] (list ['x 'b 'ax] [1 2 3] [1 2 3])))
+(at (select {r: (apply fp 'x 1) from: u2}) 'r) !- type
+(set s2 in)
+(set u3 (table [s s2 n] (list ['x 'b 'ax] [1 2 3] [1 2 3])))
+(at (update {r: (apply s2 'x s) from: u3}) 'r) !- type
+((fn [g] (at (select {r: (g 'x) from: t}) 'r)) 0) !- type
+(at (select {r: (g 'x) from: t by: k}) 'r) -- [true false]
+
+;; a lambda a call returns, capturing nothing, is a lambda as any other
+(set mk0 (fn [a] (fn [v] (in v s))))
+(set g0 (mk0 1))
+(at (select {r: (g0 'x) from: t where: (> n 1)}) 'r) -- [false false]
+;; a do in apply's argument runs once before the query, as before, and the
+;; call is apply over its value; apply over two strings pairs them: not taken
+(set cnt 0)
+(at (select {r: (apply f2 (do (set cnt (+ cnt 1)) 'x) 1) m: n from: t}) 'r) -- [true true true]
+cnt -- 1
+(at (select {r: (apply f2 "x" "y") m: n from: t}) 'r) -- [false false false]
+;; a body naming a local of the function the query is written in: not taken
+(set tb (table [s b] (list ['x 'b 'ax] [true true true])))
+(set hz (fn [b] (first z)))
+((fn [z] (at (select {r: (count (in (hz [true false]) b)) m: (first s) from: tb}) 'r)) ['x 'b]) !- length
+
+;; a parameter named like a column, on a parted table
+(.sys.exec "rm -rf /tmp/rfl_issue_2062")
+(.db.splayed.set "/tmp/rfl_issue_2062/2024.01.01/t/" (at t [0 1]) "/tmp/rfl_issue_2062/.sym")
+(.db.splayed.set "/tmp/rfl_issue_2062/2024.01.02/t/" (at t [2]) "/tmp/rfl_issue_2062/.sym")
+(set P (.db.parted.get "/tmp/rfl_issue_2062/" 't))
+(set gp (fn [n] (in n s)))
+(at (select {r: (gp 'x) from: P where: (> n 1)}) 'r) -- [false false]
+(at (select {r: (g 'x) from: P where: (> n 1)}) 'r) -- [false false]
+(.sys.exec "rm -rf /tmp/rfl_issue_2062") -- 0
+
+;; a named call of two arguments whose name shares in's bit in the gate's
+;; mask is a call of three the scan reads as a possible in: it is still
+;; taken.  64 names bound to in, interned in a row, set every bit.
+(set ia0 in)
+(set ia1 in)
+(set ia2 in)
+(set ia3 in)
+(set ia4 in)
+(set ia5 in)
+(set ia6 in)
+(set ia7 in)
+(set ia8 in)
+(set ia9 in)
+(set ia10 in)
+(set ia11 in)
+(set ia12 in)
+(set ia13 in)
+(set ia14 in)
+(set ia15 in)
+(set ia16 in)
+(set ia17 in)
+(set ia18 in)
+(set ia19 in)
+(set ia20 in)
+(set ia21 in)
+(set ia22 in)
+(set ia23 in)
+(set ia24 in)
+(set ia25 in)
+(set ia26 in)
+(set ia27 in)
+(set ia28 in)
+(set ia29 in)
+(set ia30 in)
+(set ia31 in)
+(set ia32 in)
+(set ia33 in)
+(set ia34 in)
+(set ia35 in)
+(set ia36 in)
+(set ia37 in)
+(set ia38 in)
+(set ia39 in)
+(set ia40 in)
+(set ia41 in)
+(set ia42 in)
+(set ia43 in)
+(set ia44 in)
+(set ia45 in)
+(set ia46 in)
+(set ia47 in)
+(set ia48 in)
+(set ia49 in)
+(set ia50 in)
+(set ia51 in)
+(set ia52 in)
+(set ia53 in)
+(set ia54 in)
+(set ia55 in)
+(set ia56 in)
+(set ia57 in)
+(set ia58 in)
+(set ia59 in)
+(set ia60 in)
+(set ia61 in)
+(set ia62 in)
+(set ia63 in)
+(at (select {r: (f2 'x 1) from: t where: (> n 1)}) 'r) -- [false false]
+(at (select {r: (f2 'x 1) n: n from: t}) 'r) -- [true true true]

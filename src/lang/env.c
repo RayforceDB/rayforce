@@ -1399,12 +1399,32 @@ static void env_member_count(int64_t sym_id, ray_t* old, ray_t* val, bool nv, bo
     if (a) env_mask_count(g_env_alias_cnt, &g_env_member_alias_mask, b, a);
 }
 
-/* The global `sym_id` held `old` and now holds `val` (either NULL:
- * unbound).  Two type tests unless one of them is a member builtin. */
-static inline __attribute__((always_inline)) void env_member_move(int64_t sym_id, ray_t* old, ray_t* val) {
+/* The globals bound to a lambda or to the apply builtin, counted the same
+ * way in g_env_callee_cnt: g_env_callee_mask (#2062), by the low six bits
+ * of the name's id, and g_env_callee_hi_mask by the next six, so a name
+ * passes only when both its bits are set.  g_env_head_mask is the first
+ * and g_env_member_mask together: the heads a query's scan looks at. */
+static uint32_t g_env_callee_cnt[64];
+static uint32_t g_env_callee_hi_cnt[64];
+uint64_t g_env_callee_mask;
+uint64_t g_env_callee_hi_mask;
+uint64_t g_env_head_mask;
+
+static inline bool env_is_callee(ray_t* v) {
+    return v && (v->type == RAY_LAMBDA ||
+                 (v->type == RAY_VARY && (const void*)(uintptr_t)v->i64 == (const void*)ray_apply_fn));
+}
+
+/* A function object: a lambda or a builtin. */
+static inline bool env_is_fn_obj(ray_t* v) {
+    return v && (uint8_t)(v->type - RAY_LAMBDA) <= (uint8_t)(RAY_VARY - RAY_LAMBDA);
+}
+
+__attribute__((noinline))
+static void env_fn_move(int64_t sym_id, ray_t* old, ray_t* val) {
     bool nv = env_is_member_fn(val), no = env_is_member_fn(old);
-    if (__builtin_expect(nv || no, 0)) env_member_count(sym_id, old, val, nv, no);
-    if (__builtin_expect((val && val->type == RAY_LAMBDA) || (old && old->type == RAY_LAMBDA), 0)) {
+    if (nv || no) env_member_count(sym_id, old, val, nv, no);
+    if ((val && val->type == RAY_LAMBDA) || (old && old->type == RAY_LAMBDA)) {
         __atomic_add_fetch(&g_env_lambda_gen, 1, __ATOMIC_RELEASE);
         int d = (int)env_is_leads_fn(val) - (int)env_is_leads_fn(old);
         if (d) {
@@ -1412,6 +1432,20 @@ static inline __attribute__((always_inline)) void env_member_move(int64_t sym_id
             env_mask_count(g_env_leads_cnt2, &g_env_leads_mask2, (uint32_t)(((uint64_t)sym_id >> 6) & 63), d);
         }
     }
+    int c = (int)env_is_callee(val) - (int)env_is_callee(old);
+    if (c) {
+        env_mask_count(g_env_callee_cnt, &g_env_callee_mask, (uint32_t)((uint64_t)sym_id & 63), c);
+        env_mask_count(g_env_callee_hi_cnt, &g_env_callee_hi_mask, (uint32_t)(((uint64_t)sym_id >> 6) & 63), c);
+    }
+    if (nv || no || c)
+        __atomic_store_n(&g_env_head_mask, __atomic_load_n(&g_env_member_mask, __ATOMIC_RELAXED) |
+                                           __atomic_load_n(&g_env_callee_mask, __ATOMIC_RELAXED), __ATOMIC_RELEASE);
+}
+
+/* The global `sym_id` held `old` and now holds `val` (either NULL:
+ * unbound).  Two type tests unless one of them is a function. */
+static inline __attribute__((always_inline)) void env_member_move(int64_t sym_id, ray_t* old, ray_t* val) {
+    if (__builtin_expect(env_is_fn_obj(old) || env_is_fn_obj(val), 0)) env_fn_move(sym_id, old, val);
 }
 
 static void env_member_reset(void) {
@@ -1424,6 +1458,11 @@ static void env_member_reset(void) {
     memset(g_env_alias_cnt, 0, sizeof g_env_alias_cnt);
     __atomic_store_n(&g_env_member_mask, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&g_env_member_alias_mask, 0, __ATOMIC_RELEASE);
+    memset(g_env_callee_cnt, 0, sizeof g_env_callee_cnt);
+    memset(g_env_callee_hi_cnt, 0, sizeof g_env_callee_hi_cnt);
+    __atomic_store_n(&g_env_callee_mask, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_env_callee_hi_mask, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_env_head_mask, 0, __ATOMIC_RELEASE);
 }
 
 static ray_err_t env_bind_global_impl(int64_t sym_id, ray_t* val, int is_user) {

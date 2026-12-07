@@ -14,10 +14,16 @@ body headed by a builtin no parameter, column or local hides, and no form
 that binds a name, runs statements or nests a query; no other name bound by
 a local of the query's frame; a keyless select or update output (no by:).
 
-Two spellings: a lambda whose body calls in (#2054), and a lambda called
-inside in's atom (#2063), whose twin is the atom it stands for.
+Three spellings: a lambda whose body calls in (#2054), a lambda called
+inside in's atom (#2063), whose twin is the atom it stands for, and both made
+through a named call (#2062): a global lambda called by its name (one a call
+returned, capturing nothing, among them), or apply of a lambda to two atoms
+written as such, beside ways not taken (a closure, a helper calling a
+helper, recursion).  A named lambda's body reads its other names as columns
+or globals, so one naming a local of the enclosing function is not taken.
+A do in apply's argument runs once before the query (apply_args).
 
-Usage (each takes --spell=body or --spell=atom to keep one spelling):
+Usage (each takes --spell=body, atom or named to keep one spelling):
   in_twin_product.py run BASE_BIN OUT_DIR          answers of the base build
   in_twin_product.py check BASE_DIR FIX_BIN [BASE_BIN]
                                                    a build against them; with
@@ -192,6 +198,28 @@ def subst(text, names, vals):
         out.append(m.get(t, t))
     return ''.join(out)
 
+def body_arglists(C, scope, bname, params, second_kinds=('vec', 'col', 'eff', 'novalue', 'raise', 'err')):
+    al = list(args(C, scope))
+    if len(params) == 0:
+        return [[]]
+    if len(params) == 1:
+        return [[a] for a in al]
+    if len(params) == 3:
+        pos = int(bname[-1])
+        rest = [x for x in al if x[0] in ('novalue', 'eff', 'vec')]
+        out = []
+        for a in al:
+            for b in rest:
+                l = [b, b, b]
+                l[pos] = a
+                out.append(l)
+        return out
+    # the second argument: a vector or the column, the first any; for two
+    # parameters of one name an atom, so the call answers on dev
+    if bname == 'dup':
+        second_kinds = ('atom', 'miss')
+    return [[a, b] for a in al for b in al if b[0] in second_kinds]
+
 def cells():
     for C in COLS:
         for scope in SCOPES:
@@ -200,28 +228,7 @@ def cells():
                 for bname, params, stmts, builtin in bodies(C, pa, pb):
                     if bname == 'local' and scope != 'fn':
                         continue
-                    arglists = []
-                    if len(params) == 0:
-                        arglists = [[]]
-                    elif len(params) == 1:
-                        arglists = [[a] for a in args(C, scope)]
-                    elif len(params) == 3:
-                        al = list(args(C, scope))
-                        pos = int(bname[-1])
-                        rest = [x for x in al if x[0] in ('novalue', 'eff', 'vec')]
-                        arglists = []
-                        for a in al:
-                            for b in rest:
-                                l = [b, b, b]
-                                l[pos] = a
-                                arglists.append(l)
-                    else:
-                        al = list(args(C, scope))
-                        # the second argument: a vector or the column, the first any
-                        second = [x for x in al if x[0] in (('atom', 'miss') if bname == 'dup' else
-                                                            ('vec', 'col', 'eff', 'novalue', 'raise', 'err'))]
-                        arglists = [[a, b] for a in al for b in second]
-                    for al in arglists:
+                    for al in body_arglists(C, scope, bname, params):
                         lam = '((fn [%s] %s)%s)' % (' '.join(params), ' '.join(stmts),
                                                     ''.join(' ' + a[1] for a in al))
                         twin = subst(stmts[-1], params, [a[1] for a in al]) if len(stmts) == 1 else None
@@ -309,6 +316,124 @@ def atom_cells():
                                                    form=tmpl.replace('TB', tb).replace('X', x),
                                                    twin=tmpl.replace('TB', tb).replace('X', xt) if xt else None)
 
+# ---- #2062: the same calls made through a name or apply ------------------
+def lit_atom(a):
+    """An argument written as an atom: apply over two of them calls once."""
+    return a[0] in ('atom', 'miss') and not a[1].startswith(('"', '['))
+
+def named_call(way, params, stmts, al):
+    """(definitions, call, taken by the class when the lambda is)."""
+    ps, body = ' '.join(params), ' '.join(stmts)
+    argt = ''.join(' ' + a[1] for a in al)
+    lam = '(fn [%s] %s)' % (ps, body)
+    if way == 'name':
+        return ['(set hg %s)' % lam], '(hg%s)' % argt, True
+    if way == 'returned':   # a lambda a call returns, capturing nothing: a lambda as any other
+        return ['(set hg ((fn [u] %s) 0))' % lam], '(hg%s)' % argt, True
+    if way == 'closure':    # one that captures u: not taken
+        return ['(set hg ((fn [u] (fn [%s] (if u %s %s))) true))' % (ps, body, body)], '(hg%s)' % argt, False
+    if way == 'helper2':
+        return ['(set hh %s)' % lam, '(set hg (fn [%s] (hh %s)))' % (ps, ps)], '(hg%s)' % argt, False
+    if way == 'recur':
+        rp = ' '.join(params + ['d9'])
+        return (['(set hg (fn [%s] (if (> d9 0) (hg %s (- d9 1)) %s)))' % (rp, ps, body)],
+                '(hg%s 1)' % argt, False)
+    lits = len(al) == 2 and all(lit_atom(a) for a in al)   # al: as the hoist leaves them (apply_args)
+    if way == 'apply-lit':
+        return [], '(apply %s%s)' % (lam, argt), lits
+    if way == 'apply-name':
+        return ['(set hg %s)' % lam], '(apply hg%s)' % argt, lits
+    if way == 'apply-alias':
+        return ['(set hg %s)' % lam, '(set ap apply)'], '(ap hg%s)' % argt, lits
+    raise ValueError(way)
+
+NAMED_WAYS = ('name', 'returned', 'closure', 'helper2', 'recur', 'apply-lit', 'apply-name', 'apply-alias')
+
+def apply_args(C, way, al):
+    """The arguments as the call reads them, and the effects run before the
+    query.  A do of several forms in a builtin's argument, apply's among
+    them, runs once before the query and leaves its value (dev's hoist,
+    query_hoist_do_dict): (apply f 'x (do E 'x)) is (apply f 'x 'x) after E."""
+    if not way.startswith('apply'):
+        return al, 0
+    atom = COLS[C][0]
+    return [('atom', atom, True) if a[0] == 'eff' else a for a in al], sum(a[0] == 'eff' for a in al)
+
+def named_cells():
+    for C in COLS:
+        atom, other, vec = COLS[C]
+        for scope in SCOPES:
+            for pa, pb in (('v', 'w'), (C, 'w')):
+                # a body calling in
+                for bname, params, stmts, builtin in bodies(C, pa, pb):
+                    if bname == 'local' and scope != 'fn':
+                        continue
+                    for way in NAMED_WAYS:
+                        if way.startswith('apply') != (len(params) == 2):
+                            continue
+                        if way.startswith('apply') and pa != 'v':
+                            continue   # a parameter named as the column: the body spelling has it
+                        if way in ('returned', 'closure', 'helper2', 'recur') and bname not in ('in', 'notin', 'two', 'zero'):
+                            continue
+                        kinds = ('miss', 'vec', 'eff', 'novalue') if way.startswith('apply') else \
+                            ('vec', 'col', 'eff', 'novalue', 'raise', 'err')
+                        for wal in body_arglists(C, scope, bname, params, kinds):
+                            al, neff = apply_args(C, way, wal)
+                            pre, x, _ = named_call(way, params, stmts, wal)
+                            wayok = named_call(way, params, stmts, al)[2]
+                            twin = subst(stmts[-1], params, [a[1] for a in al]) if len(stmts) == 1 else None
+                            if twin and '(fn ' in twin:
+                                twin = None
+                            bodyok = builtin and len(stmts) == 1 and bname != 'local'
+                            yield from named_ctx(['named', 'body', C, scope, pa, pb, bname, way,
+                                                  '+'.join(a[0] for a in wal) or '-'],
+                                                 scope, pre, x, twin, all(a[2] for a in al) and bodyok and wayok,
+                                                 (stmts[-1], params, al), neff)
+                # inside in's atom
+                if pb != 'w':
+                    continue
+                for bname, params, stmts, builtin in atom_bodies(C, pa):
+                    if bname == 'local' and scope != 'fn':
+                        continue
+                    for way in NAMED_WAYS:
+                        if way.startswith('apply') != (len(params) == 2):
+                            continue
+                        if way.startswith('apply') and pa != 'v':
+                            continue
+                        if way in ('returned', 'closure', 'helper2', 'recur') and bname not in ('id', 'first', 'const'):
+                            continue   # ways not taken: a few bodies
+                        kinds = ('miss', 'vec', 'eff', 'novalue')
+                        for wal in body_arglists(C, scope, bname, params, kinds):
+                            al, neff = apply_args(C, way, wal)
+                            pre, call, _ = named_call(way, params, stmts, wal)
+                            wayok = named_call(way, params, stmts, al)[2]
+                            bt = subst(stmts[-1], params, [a[1] for a in al]) if len(stmts) == 1 and '(fn ' not in stmts[-1] else None
+                            bodyok = builtin and len(stmts) == 1 and bname != 'local'
+                            for place in ('direct', 'notin'):
+                                ptmpl = ATOM_PLACES[place][0]
+                                x = ptmpl.replace('L', call).replace(' C)', ' %s)' % C)
+                                xt = ptmpl.replace('L', bt).replace(' C)', ' %s)' % C) if bt else None
+                                yield from named_ctx(['named', 'atom', C, scope, pa, bname, way, place,
+                                                      '+'.join(a[0] for a in wal) or '-'],
+                                                     scope, pre, x, xt, all(a[2] for a in al) and bodyok and wayok,
+                                                     (stmts[-1], params, al), neff)
+
+def named_ctx(idp, scope, pre, x, xt, ok, rk, neff=0):
+    """The cells of one call in every context; `neff` effects the hoist runs
+    before the query, which the twin runs first."""
+    stmt, params, al = rk
+    for ctx, (tmpl, ctx_ok) in CONTEXTS.items():
+        for tb in TABLES:
+            for sess in SESSIONS:
+                take = ok and ctx_ok and raise_ok(stmt, params, al, scope, sess)
+                yield dict(id='|'.join(idp + [ctx, tb, sess]), spell='named', scope=scope, sess=sess,
+                           take=take, pre=pre,
+                           form=tmpl.replace('TB', tb).replace('X', x),
+                           twin=hoisted(tmpl.replace('TB', tb).replace('X', xt), neff) if xt else None)
+
+def hoisted(q, neff):
+    return '(do (set cnt (+ cnt %d)) %s)' % (neff, q) if neff else q
+
 def probe(q, scope):
     body = '(do (set cnt 0) (set RR %s) (format "%%" (list RR cnt)))' % q
     return "((fn [z] %s) ['x 'b])" % body if scope == 'fn' else body
@@ -336,15 +461,17 @@ def run(binary, cs, root, gap=''):
             for kind in ('form', 'twin'):
                 if not c[kind]:
                     continue
-                keys.append((c['id'], kind))
-                lines.append('%s"@@%d"\n%s\ncnt\n"@@e"\n' % (gap, len(keys) - 1, probe(c[kind], c['scope'])))
+                keys.append((c['id'], kind, len(c.get('pre') or [])))
+                pre = ''.join(d + '\n' for d in c.get('pre') or [])   # one line of output each
+                lines.append('%s"@@%d"\n%s%s\ncnt\n"@@e"\n' % (gap, len(keys) - 1, pre, probe(c[kind], c['scope'])))
         out = subprocess.run([binary], input=''.join(lines), capture_output=True, text=True).stdout
         chunks = re.split(r'^"@@(\d+)"$', out, flags=re.M)
         for i in range(1, len(chunks), 2):
             body = [l for l in chunks[i + 1].split('"@@e"')[0].strip().split('\n') if l]
-            idx = int(chunks[i])
+            cid, kind, npre = keys[int(chunks[i])]
+            body = body[npre:]
             val, count = body[0] if body else '?', body[-1] if body else '?'
-            res[keys[idx]] = answer(val, count)
+            res[(cid, kind)] = answer(val, count)
     return res
 
 ERR = re.compile(r'(?:error|\u00d7 Error): ([a-z_]+)')
@@ -384,9 +511,10 @@ def expect(c, base):
 def all_cells():
     yield from cells()
     yield from atom_cells()
+    yield from named_cells()
 
 def main():
-    spell = None   # --spell=body (#2054) or --spell=atom (#2063); both when absent
+    spell = None   # --spell=body (#2054), atom (#2063) or named (#2062); all when absent
     for a in [a for a in sys.argv if a.startswith('--spell=')]:
         spell = a.split('=', 1)[1]
         sys.argv.remove(a)
@@ -435,8 +563,8 @@ def main():
         # its twin, both evaluated in the same run: the file pins no answer
         # of any build, so a change of dev's answer to a shape moves both
         # sides alike.  The cells the class keeps answer as dev; dev's own
-        # tests hold those answers, and issue_2054.rfl and issue_2063.rfl a
-        # few by hand.
+        # tests hold those answers, and issue_2054.rfl, issue_2063.rfl and
+        # issue_2062.rfl a few by hand.
         n = int(sys.argv[3]) if len(sys.argv) > 3 else 2000
         pick = sorted((c for c in cs if c['take']),
                       key=lambda c: hashlib.sha1(c['id'].encode()).hexdigest())[:n]
@@ -461,6 +589,7 @@ def main():
                 if sess == 'globals':
                     out.append(GLOBALS)
             out.append(';; %s\n' % c['id'])
+            out.extend(d + '\n' for d in c.get('pre') or [])
             out.append('%s -- %s\n' % (eq_probe(c['form'], c['scope']), eq_probe(c['twin'], c['scope'])))
         out.append('(.sys.exec "rm -rf %s") -- 0\n' % root)
         with open(sys.argv[2], 'w') as f:
