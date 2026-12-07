@@ -180,8 +180,10 @@
 (do (set g0 0) (set cnt 0) (list (at (select {a: (hAc v) b: (hO5 v) from: t}) 'b) cnt g0)) -- (list [41 42 43 44] 8 40)
 ;; a call whose written form the query gets wrong is left as written,
 ;; with dev's answer and count: a prior handed to a body reading a global's
-;; value (written quoted, it spreads, #2119), a reverse, asc or desc of a value not known to be a vector
-;; (#2117), each builtin known by its function, whatever its name
+;; value (written quoted, it spreads, #2119), a reverse, asc or desc of a
+;; value not known to be a vector (#2117), each builtin known by its
+;; function, whatever its name.  A prior under an if, and or or is written
+;; and read over the whole column, as the direct call reads it (#2118)
 (set T (table [v w g] (list [1 2 3 4] [10 20 30 40] [1 2 1 2])))
 (set Y 5)
 (set hq (fn [x] 1 (+ (at x 0) Y)))
@@ -189,8 +191,7 @@
 (at (select {r: (hq (prior - v)) from: T where: (> v 1)}) 'r) -- [6]
 ;; a let helper handed a prior of a builtin: the select evaluates the
 ;; prior into a column first and writes the helper as over a column, so
-;; it answers as the direct call and the update do (#2153), where the
-;; prior written under the if raises (#2118)
+;; it answers as the direct call and the update do (#2153)
 (set hpi (fn [x] (let y 2) (if (> (count x) 2) x y)))
 (at (select {r: (hpi (prior - v)) from: T}) 'r) -- (hpi (prior - (at T 'v)))
 (at (select {r: (hpi (prior - v)) from: T}) 'r) -- [0 1 1 1]
@@ -218,6 +219,7 @@
 (set hor (fn [x] (let y 2) (or (< (count x) 2) x)))
 (at (select {r: (hor (prior - v)) from: T}) 'r) -- (hor (prior - (at T 'v)))
 (at (select {r: (hor (prior - v)) from: T}) 'r) -- [false true true true]
+(at (update {r: (hor (prior - v)) from: T}) 'r) -- [false true true true]
 ;; a reverse of a column, of a prior of one, or of an atomic builtin over
 ;; one, is written: in the by: key its set runs once
 (set hrc (fn [x] (set cnt (+ cnt 1)) (let y 2) (reverse (+ x y))))
@@ -239,8 +241,9 @@
 (set hk (fn [x] (set cnt (+ cnt 1)) (reverse (+ x 2))))
 (do (set cnt 0) (list (count (select {n: (count v) from: T by: {k: (do (let a1 1) (let a2 1) (let a3 1) (let a4 1) (let a5 1) (let a6 1) (let a7 1) (let a8 1) (let a9 1) (let a10 1) (let a11 1) (let a12 1) (let a13 1) (let a14 1) (let a15 1) (let a16 1) (let v 5) (hk v))}})) cnt)) -- (list 1 4)
 (do (set cnt 0) (list (count (select {r: (do (let a1 1) (let a2 1) (let a3 1) (let a4 1) (let a5 1) (let a6 1) (let a7 1) (let a8 1) (let a9 1) (let a10 1) (let a11 1) (let a12 1) (let a13 1) (let a14 1) (let a15 1) (let a16 1) (let v 5) (hk v)) q: (hk w) from: T})) cnt)) -- (list 4 2)
-;; an update evaluates a value holding an if row by row, and a prior in
-;; it, beside the if or not, then raises (#2118): left as written
+;; an if beside a prior in an update: the prior is read over the whole
+;; column and an if of no row is one value, so the call is written and
+;; answers as before (#2118)
 (set hib (fn [x] (let y 2) (+ (if true 1 0) x)))
 (at (update {r: (hib (prior - v)) from: T}) 'r) -- [1 2 2 2]
 (at (update {r: (hib (prior - v)) from: T where: (> v 1)}) 'r) -- [0Nl 2 2 2]
