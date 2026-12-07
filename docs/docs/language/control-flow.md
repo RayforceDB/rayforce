@@ -204,8 +204,8 @@ each time the code around it runs, and its earlier forms run with it:
   A helper whose earlier forms bind nothing but a `let` of a pure
   expression and name no parameter is written in place in a `select` or an
   `update` as a `do` of its forms, in an output or, when the forms have an
-  effect, in the `by:` key, so they run once for the query, unless a name it
-  would copy there is a parameter or `let` of the caller that the query sees
+  effect, in the `by:` key, so they run once for the query and a form that
+  reads a column reads the whole column, or the rows `where:` keeps, unless a name it would copy there is a parameter or `let` of the caller that the query sees
   ([#2074](https://github.com/RayforceDB/rayforce/issues/2074),
   [#2092](https://github.com/RayforceDB/rayforce/issues/2092)).
 

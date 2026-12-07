@@ -4371,6 +4371,38 @@ bool ray_pmap_fn_pure(ray_t* fn) {
     return true;
 }
 
+/* The symbols of the forms the inline walks look for, interned once per
+ * symbol-table epoch (sym.h): the walks test them at every call node. */
+enum { LF_FN, LF_LET, LF_QUOTE, LF_DO, LF_TRY, LF_WHILE, LF_TIMES, LF_IF, LF_AND, LF_OR, LF_N };
+static const int64_t* lead_form_ids(void) {
+    static const char* const names[LF_N] = {
+        "fn", "let", "quote", "do", "try", "while", "times", "if", "and", "or",
+    };
+    static _Thread_local int64_t ids[LF_N];
+    static _Thread_local uint64_t epoch;
+    if (__builtin_expect(epoch != ray_sym_epoch() || !epoch, 0)) {
+        bool all = true;
+        for (int i = 0; i < LF_N; i++) {
+            ids[i] = ray_sym_intern(names[i], strlen(names[i]));
+            all = all && ids[i] >= 0;
+        }
+        /* a name not interned under ray_sym_freeze is looked for again */
+        epoch = all ? ray_sym_epoch() : 0;
+    }
+    return ids;
+}
+
+/* Does `expr` hold a call whose head is the symbol `a` or `b`? */
+static bool expr_contains_call_id2(ray_t* expr, int64_t a, int64_t b) {
+    if (!expr || expr->type != RAY_LIST || expr->len <= 0) return false;
+    ray_t** elems = (ray_t**)ray_data(expr);
+    if (elems[0] && elems[0]->type == -RAY_SYM && (elems[0]->i64 == a || elems[0]->i64 == b))
+        return true;
+    for (int64_t i = 0; i < expr->len; i++)
+        if (expr_contains_call_id2(elems[i], a, b)) return true;
+    return false;
+}
+
 /* Fallback can inline pure expressions even when the DAG cannot lower
  * their types or shapes. Never move effects or opaque user calls. */
 static bool query_inline_pure(ray_t* expr, int depth) {
@@ -4388,7 +4420,7 @@ static bool query_inline_pure(ray_t* expr, int depth) {
     ray_t** es = ray_data(expr);
     if (!es[0] || es[0]->type != -RAY_SYM) return false;
     int64_t id = es[0]->i64;
-    if (id == ray_sym_intern("quote", 5)) return expr->len == 2;
+    if (id == lead_form_ids()[LF_QUOTE]) return expr->len == 2;
     if (!query_inline_pure_builtin(id)) return false;
     for (int64_t i = 1; i < expr->len; i++)
         if (!query_inline_pure(es[i], depth + 1)) return false;
@@ -4532,7 +4564,7 @@ static bool key_is_form_here(int64_t id, const key_pure_ctx_t* ctx) {
 
 /* A lambda literal, `fn` being the special form where it is written. */
 static bool key_lit_fn(ray_t* v, const key_pure_ctx_t* ctx) {
-    return key_literal_is_fn(v) && key_is_form_here(ray_sym_intern("fn", 2), ctx);
+    return key_literal_is_fn(v) && key_is_form_here(lead_form_ids()[LF_FN], ctx);
 }
 
 /* Bind a callee's parameter names (a SYM vector, or `[]` parsed as an
@@ -4684,7 +4716,7 @@ static bool query_lead_arg_pure(ray_t* e, int depth) {
     if (e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || !e->len) return query_inline_pure(e, depth);
     ray_t** el = (ray_t**)ray_data(e);
     if (!el[0] || el[0]->type != -RAY_SYM) return false;
-    if (el[0]->i64 == ray_sym_intern("quote", 5)) return query_inline_pure(e, depth);
+    if (el[0]->i64 == lead_form_ids()[LF_QUOTE]) return query_inline_pure(e, depth);
     if (query_inline_pure_builtin(el[0]->i64)) {
         for (int64_t i = 1; i < e->len; i++)
             if (!query_lead_arg_pure(el[i], depth + 1)) return false;
@@ -4907,8 +4939,9 @@ static bool key_collect_lets(ray_t* expr, int64_t* names, int* nn, int depth, co
     ray_t** es = ray_data(expr);
     if (es[0] && es[0]->type == -RAY_SYM && !(es[0]->attrs & ATTR_QUOTED)) {
         int64_t id = es[0]->i64;
-        if ((id == ray_sym_intern("fn", 2) || id == ray_sym_intern("quote", 5)) && key_is_form_here(id, ctx)) return true;
-        if (id == ray_sym_intern("let", 3) && expr->len == 3 && es[1] && es[1]->type == -RAY_SYM) {
+        const int64_t* lf = lead_form_ids();
+        if ((id == lf[LF_FN] || id == lf[LF_QUOTE]) && key_is_form_here(id, ctx)) return true;
+        if (id == lf[LF_LET] && expr->len == 3 && es[1] && es[1]->type == -RAY_SYM) {
             bool seen = false;
             for (int i = 0; i < *nn && !seen; i++) seen = names[i] == es[1]->i64;
             if (!seen) {
@@ -4940,9 +4973,10 @@ static bool key_expr_pure(ray_t* expr, int depth, key_pure_ctx_t* ctx) {
     } else if (head->type == -RAY_SYM && !(head->attrs & ATTR_QUOTED)) {
         int64_t id = head->i64;
         if (key_pure_form(id) && key_is_form_here(id, ctx)) {
-            if (id == ray_sym_intern("quote", 5)) return true;
-            if (id == ray_sym_intern("fn", 2)) return key_literal_call_pure(expr, NULL, 0, depth, ctx);
-            if (id == ray_sym_intern("let", 3) && expr->len == 3 && es[1] && es[1]->type == -RAY_SYM &&
+            const int64_t* lf = lead_form_ids();
+            if (id == lf[LF_QUOTE]) return true;
+            if (id == lf[LF_FN]) return key_literal_call_pure(expr, NULL, 0, depth, ctx);
+            if (id == lf[LF_LET] && expr->len == 3 && es[1] && es[1]->type == -RAY_SYM &&
                 !(es[1]->attrs & ATTR_QUOTED)) {
                 /* Every `let` binds: a later call through the name means
                  * this value, never a global or capture of that name. */
@@ -4968,11 +5002,12 @@ static bool key_expr_pure(ray_t* expr, int depth, key_pure_ctx_t* ctx) {
      * not run: a `let` there is conditional.  In a try body a raise can
      * skip any `let`, so the whole form is. */
     bool is_form = head->type == -RAY_SYM && key_pure_form(head->i64) && key_is_form_here(head->i64, ctx);
-    bool is_try = is_form && head->i64 == ray_sym_intern("try", 3);
-    bool is_loop = is_form && (head->i64 == ray_sym_intern("while", 5) || head->i64 == ray_sym_intern("times", 5));
+    const int64_t* lf = lead_form_ids();
+    bool is_try = is_form && head->i64 == lf[LF_TRY];
+    bool is_loop = is_form && (head->i64 == lf[LF_WHILE] || head->i64 == lf[LF_TIMES]);
     bool branches = is_form &&
-        (head->i64 == ray_sym_intern("if", 2) ||
-         head->i64 == ray_sym_intern("and", 3) || head->i64 == ray_sym_intern("or", 2) ||
+        (head->i64 == lf[LF_IF] ||
+         head->i64 == lf[LF_AND] || head->i64 == lf[LF_OR] ||
          is_loop || is_try);
     int64_t cond_from = is_try ? first_arg : first_arg + 1;
     /* try calls its handler when it is a function: anything but a literal
@@ -5072,10 +5107,10 @@ static _Thread_local bool g_inline_wrote_leads;
 /* The calls written so, and those among them that keep a statement with an
  * effect (query_write_lead_helpers) */
 static _Thread_local int g_inline_lead_calls, g_inline_lead_fx_calls;
-/* the calls written with an effect that are a second call themselves (a
- * helper written inside the value), and the statements of the others,
- * looked at only when a query writes more than one call
- * (query_lead_sets_data) */
+/* the statements of the calls written with an effect, looked at only when
+ * a query writes more than one call, a helper written inside a value
+ * among them (query_lead_sets_data), and the calls whose statements did
+ * not fit */
 static _Thread_local int g_inline_lead_fx_unsafe;
 enum { LEAD_FX_STMTS_CAP = 16 };
 static _Thread_local struct { ray_t* const* leads; int64_t n; } g_lead_fx_stmts[LEAD_FX_STMTS_CAP];
@@ -5208,8 +5243,9 @@ static bool query_lead_names_param(ray_t* e, ray_t* params, int depth) {
     return false;
 }
 
-/* Does `e` name a column of `tbl` anywhere, quoted or not?  A statement
- * kept as written reads names in the query's scope. */
+/* Does `e` name a column of `tbl` anywhere, quoted or not?  Used only by
+ * the dev-only pass of query_write_lead_helpers (g_lead_dev_only): there a
+ * call is left as written when a statement with an effect names a column. */
 static bool query_lead_names_col(ray_t* e, ray_t* tbl, int depth) {
     if (!e || depth > 64) return true;
     if (e->type == -RAY_SYM) return ray_table_has_col(tbl, e->i64);
@@ -5378,15 +5414,15 @@ ray_t* query_walk_impl(ray_t* expr, ray_t* tbl,
         ray_retain(expr); return expr;
     }
     ray_t** es = ray_data(expr);
-    int64_t fn_id = ray_sym_intern("fn", 2);
+    const int64_t* lf = lead_form_ids();
+    int64_t fn_id = lf[LF_FN];
     /* A call through a formal of the body being expanded (named quote, if
      * or count as well): the expansion cannot hold it, the helper is
      * called instead. */
     if (es[0]->type == -RAY_SYM && !(es[0]->attrs & ATTR_QUOTED))
         for (int i = nb - 1; i >= 0; i--) if (bindings[i].name == es[0]->i64) return NULL;
     if (es[0]->type == -RAY_SYM &&
-        (es[0]->i64 == fn_id || es[0]->i64 == ray_sym_intern("let", 3) ||
-         es[0]->i64 == ray_sym_intern("quote", 5))) {
+        (es[0]->i64 == fn_id || es[0]->i64 == lf[LF_LET] || es[0]->i64 == lf[LF_QUOTE])) {
         if (lead_walk) query_watch(expr, 1, 0);
         ray_retain(expr); return expr;
     }
@@ -5453,19 +5489,21 @@ ray_t* query_walk_impl(ray_t* expr, ray_t* tbl,
     out->attrs = expr->attrs;
     if (!params || params->type != RAY_SYM || params->len != expr->len - 1 ||
         params->len > 64 ||
-        expr_contains_call_named(body, "let", 3) ||
-        expr_contains_call_named(body, "fn", 2)) return out;
+        expr_contains_call_id2(body, lf[LF_LET], fn_id)) return out;
     /* Statements before the value: each names no parameter, so the value
      * reads what the call gave it, and binds nothing but a `let` of a
      * name to a pure expression (#2092), which the do written in place
      * binds for the statements after it and the value, and nowhere else.
      * A pure one is written as the body's free names are; one with an
-     * effect only as g_inline_lead_fx allows, naming no column. */
+     * effect only as g_inline_lead_fx allows; a column it names it reads
+     * whole, or the rows where: keeps, as the do written in place does
+     * (#2092). */
     bool lead_fx = false;
     enum { LET_CAP = 16 };
     query_inline_binding_t lets[LET_CAP];
     int nlet = 0;
     uint64_t letbits = 0;                      /* which of the first 64 are lets */
+    uint64_t purebits = 0;                     /* and which of the others are pure */
     for (int64_t i = 0; lead_walk && i < nleads; i++) {
         int64_t ln = query_lead_let_name(leads[i]);
         if (ln >= 0) {
@@ -5475,21 +5513,24 @@ ray_t* query_walk_impl(ray_t* expr, ray_t* tbl,
             for (int64_t j = 0; j < params->len; j++) param |= sym_cell_runtime_id(params, j) == ln;
             /* a let named like a column: a do written in place reads the
              * column there, so the call is left as written */
-            if (param || nlet == LET_CAP || tbl_has_col(tbl, ln) || expr_contains_call_named(le, "let", 3) ||
-                expr_contains_call_named(le, "fn", 2) || query_lead_names_param(le, params, 0) ||
+            if (param || nlet == LET_CAP || tbl_has_col(tbl, ln) ||
+                expr_contains_call_id2(le, lf[LF_LET], fn_id) ||
+                query_lead_names_param(le, params, 0) ||
                 !query_inline_pure(le, 0))
                 return out;
             lets[nlet++] = (query_inline_binding_t){ ln, ((ray_t**)ray_data(leads[i]))[1] };   /* not-a-table */
             continue;
         }
-        if (expr_contains_call_named(leads[i], "let", 3) || expr_contains_call_named(leads[i], "fn", 2) ||
+        if (expr_contains_call_id2(leads[i], lf[LF_LET], fn_id) ||
             query_lead_names_param(leads[i], params, 0))
             return out;
-        if (!query_inline_pure(leads[i], 0)) {
-            /* copied as written: no name of it may read a column or a
-             * local of the caller in place of the helper's global */
-            if (!g_inline_lead_fx || query_lead_names_col(leads[i], tbl, 0) ||
-                query_names_local(leads[i], 0))
+        bool pure = query_inline_pure(leads[i], 0);
+        if (pure && i < 64) purebits |= 1ull << i;
+        if (!pure) {
+            /* copied as written: no name of it may read a local of the
+             * caller in place of the helper's global */
+            if (!g_inline_lead_fx || query_names_local(leads[i], 0) ||
+                (g_lead_dev_only && query_lead_names_col(leads[i], tbl, 0)))
                 return out;
             lead_fx = true;
         }
@@ -5523,7 +5564,6 @@ ray_t* query_walk_impl(ray_t* expr, ray_t* tbl,
     if (lead_fx) g_inline_no_globals = true;
     if (nleads > 0) g_inline_in_lead_body = true;
     g_inline_wrote_leads = false;
-    int calls0 = g_inline_lead_calls;           /* a call written inside the value */
     unsigned quoted0 = g_inline_quoted;
     int fxc0 = g_inline_lead_fx_calls;
     ray_t* expanded = (lead_walk ? query_lead_walk : query_inline_walk)(body, tbl, formals, (int)params->len + nlet,
@@ -5549,7 +5589,7 @@ ray_t* query_walk_impl(ray_t* expr, ray_t* tbl,
     ray_t* value = expanded;
     if (inner && expanded->type == RAY_LIST && expanded->len > 1 && !(expanded->attrs & ATTR_QUOTED)) {
         ray_t* h0 = ((ray_t**)ray_data(expanded))[0];
-        if (h0 && h0->type == -RAY_SYM && h0->i64 == ray_sym_intern("do", 2))
+        if (h0 && h0->type == -RAY_SYM && h0->i64 == lf[LF_DO])
             value = ((ray_t**)ray_data(expanded))[expanded->len - 1];
     }
     /* a prior argument or value (#2092) */
@@ -5598,7 +5638,7 @@ ray_t* query_walk_impl(ray_t* expr, ray_t* tbl,
         }
         ray_t** sd = ray_data(seq);
         seq->len = 0;
-        sd[seq->len++] = ray_sym(ray_sym_intern("do", 2));
+        sd[seq->len++] = ray_sym(lf[LF_DO]);
         int seen = 0;                          /* the lets bound so far */
         for (int64_t i = 0; i < nleads; i++) {
             ray_t* l;
@@ -5617,7 +5657,7 @@ ray_t* query_walk_impl(ray_t* expr, ray_t* tbl,
                 }
                 if (x) ray_release(x);
                 seen++;
-            } else if (query_inline_pure(leads[i], 0)) {
+            } else if (i < 64 ? (purebits >> i) & 1 : query_inline_pure(leads[i], 0)) {
                 l = (lead_walk ? query_lead_walk : query_inline_walk)(leads[i], tbl, lets, seen, depth + 1, budget, named || named_body, scope);
             } else if (g_inline_lead_fx == 1) {
                 continue;                          /* left out: the check */
@@ -5637,7 +5677,7 @@ ray_t* query_walk_impl(ray_t* expr, ray_t* tbl,
             int64_t had = expr_name_count(body, lets[k].name, 0);
             for (int64_t i = 0; i < nleads; i++)
                 if (g_inline_lead_fx != 1 || (i < 64 ? (letbits >> i) & 1 : query_lead_let_name(leads[i]) >= 0) ||
-                    query_inline_pure(leads[i], 0))
+                    (i < 64 ? (purebits >> i) & 1 : query_inline_pure(leads[i], 0)))
                     had += expr_name_count(leads[i], lets[k].name, 0);   /* a statement written */
             if (expr_name_count(seq, lets[k].name, 0) != had) {
                 ray_release(seq);
@@ -5650,10 +5690,11 @@ ray_t* query_walk_impl(ray_t* expr, ray_t* tbl,
         g_inline_lead_calls++;
         if (lead_fx && g_inline_lead_fx == 2) {
             g_inline_lead_fx_calls++;
-            /* a helper written inside its value stays a second call; the
-             * statements of another are looked at if the query writes more
-             * than one (they are the helper's, alive while it is bound) */
-            if (g_inline_lead_calls - 1 > calls0 || g_lead_fx_nstmts == LEAD_FX_STMTS_CAP)
+            /* looked at if the query writes more than one call, a helper
+             * written inside this value among them: only a set of data
+             * cannot rebind a helper another call wrote (they are the
+             * helper's, alive while it is bound) */
+            if (g_lead_fx_nstmts == LEAD_FX_STMTS_CAP)
                 g_inline_lead_fx_unsafe++;
             else
                 g_lead_fx_stmts[g_lead_fx_nstmts].leads = leads, g_lead_fx_stmts[g_lead_fx_nstmts++].n = nleads;
@@ -5684,8 +5725,8 @@ static bool query_expr_has_helper(ray_t* expr) {
     if (es[0]->type == RAY_LIST) return true;
     if (es[0]->type == -RAY_SYM) {
         int64_t id = es[0]->i64;
-        if (id == ray_sym_intern("quote", 5) || id == ray_sym_intern("fn", 2) ||
-            id == ray_sym_intern("let", 3)) return false;
+        const int64_t* lf = lead_form_ids();
+        if (id == lf[LF_QUOTE] || id == lf[LF_FN] || id == lf[LF_LET]) return false;
         ray_t* fn = ray_env_get(id);
         if (fn && fn->type == RAY_LAMBDA) return true;
     }

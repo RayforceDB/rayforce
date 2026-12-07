@@ -1,0 +1,66 @@
+;; A helper with statements before its value is written in place in a
+;; select or an update as (do <statements> <value>) (#2074, #2092).  These
+;; are written too: a statement with an effect that reads a column, and a
+;; helper with an effect whose value calls another helper.  Each answers
+;; as its body written in place, and its statements run once.
+(set t (table [v s g] (list [1 2 3 4] ['a 'b 'c 'd] ['p 'q 'p 'q])))
+(set cnt 0)
+
+;; a statement with an effect that reads a column reads the whole column,
+;; or the rows where: keeps, as in the do written in place
+(set hv (fn [x] (set cnt (+ cnt (first v))) (+ x 1)))
+(do (set cnt 0) (list (at (select {r: (hv v) from: t}) 'r) cnt)) -- (list [2 3 4 5] 1)
+(do (set cnt 0) (list (at (select {r: (do (set cnt (+ cnt (first v))) (+ v 1)) from: t}) 'r) cnt)) -- (list [2 3 4 5] 1)
+(do (set cnt 0) (list (at (select {r: (hv v) from: t where: (> v 2)}) 'r) cnt)) -- (list [4 5] 3)
+(do (set cnt 0) (list (at (select {r: (sum (hv v)) from: t by: g}) 'r) cnt)) -- (list [6 8] 1)
+(do (set cnt 0) (list (at (select {r: (sum (do (set cnt (+ cnt (first v))) (+ v 1))) from: t by: g}) 'r) cnt)) -- (list [6 8] 1)
+(do (set cnt 0) (list (at (update {r: (hv v) from: t}) 'r) cnt)) -- (list [2 3 4 5] 1)
+(do (set cnt 0) (list (at (select {r: (hv v) q: (hv v) from: t}) 'q) cnt)) -- (list [2 3 4 5] 2)
+(do (set cnt 0) (list (count (select {n: (count v) from: t by: {k: (hv v)}})) cnt)) -- (list 4 1)
+;; a statement that raises in place raises: (concat 0 s) is the type error
+(set ha (fn [x] (set cnt (concat cnt s)) x))
+(do (set cnt 0) (list (try (select {r: (ha v) from: t}) (fn [e] (at e 'code))) cnt)) -- (list 'type 0)
+;; a column an earlier output names, or a local of the caller hides: left
+;; as written, the statement run once per row
+(do (set cnt 0) (list (at (select {v: (+ v 100) r: (hv v) from: t}) 'r) cnt)) -- (list [102 103 104 105] 10)
+((fn [v] (set cnt 0) (list (at (select {a: v r: (hv 0) from: t}) 'r) cnt)) 7) -- (list [1 1 1 1] 10)
+
+;; a helper with an effect whose value calls another helper: the inner
+;; helper is written in place inside it
+(set hb (fn [x] (concat x 9)))
+(set hze (fn [x] (set cnt (+ cnt 1)) (hb x)))
+(do (set cnt 0) (list (at (select {r: (hze v) from: t}) 'r) cnt)) -- (list [1 2 3 4 9] 1)
+(do (set cnt 0) (list (at (select {r: (do (set cnt (+ cnt 1)) (concat v 9)) from: t}) 'r) cnt)) -- (list [1 2 3 4 9] 1)
+(set hn1 (fn [x] 1 (+ x 1)))
+(set hzn (fn [x] (set cnt (+ cnt 1)) (hn1 x)))
+(do (set cnt 0) (list (at (select {r: (hzn v) from: t}) 'r) cnt)) -- (list [2 3 4 5] 1)
+(do (set cnt 0) (list (at (update {r: (hzn v) from: t}) 'r) cnt)) -- (list [2 3 4 5] 1)
+(do (set cnt 0) (list (at (select {r: (sum (hzn v)) from: t by: g}) 'r) cnt)) -- (list [6 8] 1)
+(do (set cnt 0) (list (at (select {r: (hzn v) q: (hzn v) from: t}) 'q) cnt)) -- (list [2 3 4 5] 2)
+(do (set cnt 0) (list (count (select {n: (count v) from: t by: {k: (hzn v)}})) cnt)) -- (list 4 1)
+;; an inner helper with an effect would run once written inside, where
+;; the helper called runs it per row: left as written, with dev's count
+(set hzv (fn [x] (set cnt (+ cnt 1)) (hv x)))
+(do (set cnt 0) (list (at (select {r: (hzv v) from: t}) 'r) cnt)) -- (list [2 3 4 5] 14)
+;; a global the outer statement sets is read after it
+(set k 5)
+(set hk5 (fn [y] (+ y k)))
+(set hzk (fn [x] (set k 50) (hk5 x)))
+(at (select {r: (hzk v) from: t}) 'r) -- [51 52 53 54]
+;; a statement that rebinds the helper the value calls, or has another
+;; effect than a set of data, or names the parameter: left as written
+(set hb2 (fn [y] (concat y 9)))
+(set hb3 (fn [y] (+ y 100)))
+(set hzr (fn [x] (set hb2 hb3) (hb2 x)))
+(at (select {r: (hzr v) from: t}) 'r) -- [101 102 103 104]
+(set hza (fn [x] (alter 'cnt concat 1) (hn1 x)))
+(do (set cnt [0]) (list (at (select {r: (hza v) from: t}) 'r) cnt)) -- (list [2 3 4 5] [0 1 1 1 1])
+(set hzx (fn [x] (set cnt (+ cnt (count (enlist x)))) (hb x)))
+(do (set cnt 0) (list (at (select {r: (hzx v) from: t}) 'r) cnt)) -- (list (list [1 9] [2 9] [3 9] [4 9]) 4)
+;; beside a call left as written for its written form (a prior handed
+;; to a body reading a global, #2119), the second pass writes only the
+;; calls written before #2092, so a statement with an effect that reads a
+;; column is left as written, its set run once per row
+(set g0 0)
+(set hPp (fn [x] 1 (+ (at x 0) g0)))
+(do (set cnt 0) (list (at (select {a: (hv v) b: (hPp (prior - v)) from: t}) 'b) cnt)) -- (list [0 0 0 0] 10)
