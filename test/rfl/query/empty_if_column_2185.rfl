@@ -1,0 +1,44 @@
+;; A query over no rows raises the error of its output's if condition when
+;; the table has a column named if (#2185).  In a call's head the builtin
+;; wins over a column of its name (#2072), so over rows the if still runs
+;; and its first condition raises; over no rows the head was taken for the
+;; column and the condition was never run, so the query answered.
+
+(set T2 (table [i s if] (list [1 2 3 4] ['a 'b 'c 'd] [7 8 9 10])))
+(set E2 (take T2 0))
+
+;; The issue's repro: over rows and over no rows alike.
+(update {r: (if (in (+ 'a 1) s) 1 0) from: T2}) !- type
+(update {r: (if (in (+ 'a 1) s) 1 0) from: E2}) !- type
+(update {r: (if (in (+ 'a 1) s) 1 0) from: (take T2 0)}) !- type
+
+;; Under by:, under a where: that keeps no row, and in a select.
+(update {r: (if (in (+ 'a 1) s) 1 0) from: E2 by: s}) !- type
+(select {r: (if (> (neg s) 0) 1 0) from: T2}) !- type
+(select {r: (if (> (neg s) 0) 1 0) from: T2 where: (> i 9)}) !- type
+(select {r: (if (> (neg s) 0) 1 0) from: E2}) !- type
+
+;; A condition that raises nothing still answers, and the column is still
+;; read as a value.
+(count (update {r: (if (> i 1) 1 0) from: E2})) -- 0
+(count (update {r: (if (> if 8) 1 0) from: E2})) -- 0
+(at (update {r: (if (> if 8) 1 0) from: T2}) 'r) -- [0 0 1 1]
+
+;; A user's global bound to if stays hidden by a column of its name
+;; (#2070), over rows and over no rows alike.
+(set myif if)
+(set T3 (table [i s myif] (list [1 2 3 4] ['a 'b 'c 'd] [7 8 9 10])))
+(update {r: (myif (in (+ 'a 1) s) 1 0) from: T3}) !- type
+(update {r: (myif (in (+ 'a 1) s) 1 0) from: (take T3 0)}) !- type
+
+;; The column named if may be an outer query's, bound in a frame while an
+;; inner query over no rows reads a table without it: in a lambda called
+;; per row, or per group under by:.  The head is still the builtin, as the
+;; same inner query over rows has it.
+(set U (table [i s] (list [1 2] ['a 'b])))
+(set E0 (take U 0))
+(set T4 (table [i s if] (list [1 2] ['a 'b] [7 8])))
+(select {r: ((fn [x] (count (update {q: (if (in (+ 'a 1) s) 1 0) from: U}))) i) from: T4}) !- type
+(select {r: ((fn [x] (count (update {q: (if (in (+ 'a 1) s) 1 0) from: E0}))) i) from: T4}) !- type
+(select {r: (count (update {q: (if (in (+ 'a 1) s) 1 0) from: U})) from: T4 by: s}) !- type
+(select {r: (count (update {q: (if (in (+ 'a 1) s) 1 0) from: E0})) from: T4 by: s}) !- type
