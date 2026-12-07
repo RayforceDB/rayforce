@@ -857,8 +857,10 @@ static const ray_sig_entry_t own_sigs[] = {
     /* docs: ; a value that [repeats its parts](../data-types/collections.md#values-that-repeat-their-parts) beyond 1 GiB of extra output fails with `limit` */
     {"and", "(and <a: bool or num> <b: bool or num> ...)",
      "Logical AND; element-wise on vectors and lists, each element by its truthiness (zero, null and NaN are false), in a query too (lengths must match)"},
+    /* docs: ; under `by:`, an operand that reads a group's aggregate and gives one value over every group's values is a `domain` error wherever it stands, when a group reaches it ([select](../queries/select.md), [#2136](https://github.com/RayforceDB/rayforce/issues/2136)) */
     {"or", "(or <a: bool or num> <b: bool or num> ...)",
      "Logical OR; element-wise on vectors and lists, each element by its truthiness, in a query too (lengths must match)"},
+    /* docs: ; under `by:`, an operand that reads a group's aggregate and gives one value over every group's values is a `domain` error wherever it stands, when a group reaches it ([select](../queries/select.md), [#2136](https://github.com/RayforceDB/rayforce/issues/2136)) */
 };
 
 /* A builtin's registered name keeps at most 13 characters, so a longer name

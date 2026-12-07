@@ -1423,6 +1423,41 @@ static uint8_t resolve_head_reads(int64_t sym_id) {
     return e->reads;
 }
 
+/* What the post-pass asks of a call's head in an output (pp_heads): a
+ * name whose global is its builtin's registration names that builtin
+ * wherever no frame binds the name, as ray_env_get_head and agg_head_fn
+ * find it, so the builtin and what it is (an aggregate, how it reads its
+ * arguments, row by row or not, and or or) are read once per name and kept
+ * while g_builtin_epoch stands: a write of the global moves it, and so
+ * does a let of the name.  A name kept as no such builtin (NULL) is asked
+ * about as any other head is, which is right whatever it holds now. */
+typedef struct {
+    int64_t sym; uint64_t be; ray_t* fn;
+    uint16_t op; uint8_t reads; bool rowwise, logic;
+} pp_head_t;
+static _Thread_local pp_head_t g_pp_head[1 << AGG_CACHE_BITS];
+static __attribute__((noinline)) const pp_head_t* pp_head_fill(pp_head_t* e, int64_t sym_id,
+                                                               uint64_t be) {
+    e->sym = sym_id; e->be = be;
+    ray_t* g = ray_env_get_global(sym_id);
+    e->fn = g && (uint8_t)(g->type - RAY_UNARY) <= RAY_VARY - RAY_UNARY &&
+            ray_env_global_builtin(sym_id) ? g : NULL;
+    if (!e->fn) return NULL;
+    e->op = agg_kernel_of_fn(e->fn);
+    e->reads = head_reads_of_fn(e->fn);
+    e->rowwise = ray_fn_query_rowwise(e->fn);
+    ray_vary_fn f = (ray_vary_fn)(uintptr_t)e->fn->i64;
+    e->logic = e->fn->type == RAY_VARY && (f == ray_and_vary_fn || f == ray_or_vary_fn);
+    return e;
+}
+static inline const pp_head_t* pp_head_of(ray_t* h) {
+    uint32_t i = (uint32_t)(((uint64_t)h->i64 * UINT64_C(0x9E3779B97F4A7C15)) >> (64 - AGG_CACHE_BITS));
+    uint64_t be = atomic_load_explicit(&g_builtin_epoch, memory_order_acquire);
+    pp_head_t* e = &g_pp_head[i];
+    if (e->sym == h->i64 && e->be == be) return e->fn ? e : NULL;
+    return pp_head_fill(e, h->i64, be);
+}
+
 /* The two above, for the readers that plan a query over their source
  * (io/parquet.c): a head is judged by the function it names there too. */
 ray_t* ray_query_head_fn(int64_t sym_id) { return agg_head_fn(sym_id); }
@@ -22190,9 +22225,21 @@ static ray_t* atom_broadcast_vec(ray_t* a, int64_t n) {
  * whole.  A builtin that reduces what it is given, such as a sum of a
  * helper's argument, would give one value over every group's value, and a
  * lambda or a helper reads them however its body does. */
+static bool post_pass_builtins_ex(ray_t* e, ray_t* tbl, int depth, int logic);
 static bool post_pass_calls_builtins_only(ray_t* e, ray_t* tbl, int depth) {
+    return post_pass_builtins_ex(e, tbl, depth, 0);
+}
+/* `logic`: 1, a call of and or or counts as one too, its own operands
+ * checked apart (pp_wrap_logic); 2, it counts as one when its operands do */
+static bool post_pass_builtins_ex(ray_t* e, ray_t* tbl, int depth, int logic) {
     if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len == 0) return true;
     if (depth > 64) return false;
+    if (logic && expr_is_and_or_call(e)) {
+        if (logic == 1) return true;
+        for (int64_t i = 1; i < e->len; i++)
+            if (!post_pass_builtins_ex(((ray_t**)ray_data(e))[i], tbl, depth + 1, logic)) return false;
+        return true;
+    }
     ray_t** el = (ray_t**)ray_data(e);
     if (!el[0] || el[0]->type != -RAY_SYM || (el[0]->attrs & ATTR_QUOTED)) return false;
     int64_t h = el[0]->i64;
@@ -22208,8 +22255,275 @@ static bool post_pass_calls_builtins_only(ray_t* e, ray_t* tbl, int depth) {
     if (reads != HEAD_READS_ALL && (e->len < 3 || agg_head_reads_group_args(el, e->len, tbl, reads)))
         return false;
     for (int64_t i = 1; i < e->len; i++)
-        if (!post_pass_calls_builtins_only(el[i], tbl, depth + 1)) return false;
+        if (!post_pass_builtins_ex(el[i], tbl, depth + 1, logic)) return false;
     return true;
+}
+
+/* An operand of an and or an or in a by: output the post-pass evaluates
+ * over every group's values, that reads a group's aggregate and gives one
+ * value: it reduced every group's values, where each group's direct call
+ * reads its own, and the and or the or would spread that one value over
+ * the groups.  The operand alone is the domain error of the post-pass, so
+ * it is that error here too, whatever the order of the operands (#2136).
+ * An operand reading no aggregate, as a literal, is one value for every
+ * group.  g_pp_out: the output's name. */
+static _Thread_local int64_t g_pp_out;
+static ray_t* pp_one_per_group_fn(ray_t* v) {
+    if (!v || RAY_IS_ERR(v) || !ray_is_atom(v)) { if (v) ray_retain(v); return v; }
+    ray_t* nm = ray_sym_str(g_pp_out);
+    return ray_error("domain", "select by: output `%.*s` did not evaluate to one value per group",
+                     nm ? (int)ray_str_len(nm) : 1, nm ? ray_str_ptr(nm) : "?");
+}
+
+/* Does `e` name one of `params`, quoted or not?  Too deep is yes.  A
+ * helper's body does not see the query's columns, so a column's name there,
+ * as (count 'x), is part of the body's own value, not the groups'. */
+static bool pp_names_param(ray_t* e, ray_t* params, int depth) {
+    if (!e || depth > 64) return true;
+    if (e->type == -RAY_SYM || e->type == RAY_SYM) return query_lead_names_param(e, params, 0);
+    if (e->type == RAY_DICT)
+        return pp_names_param(ray_dict_keys(e), params, depth + 1) ||
+               pp_names_param(ray_dict_vals(e), params, depth + 1);
+    if (e->type != RAY_LIST) return false;
+    for (int64_t i = 0; i < e->len; i++)
+        if (pp_names_param(((ray_t**)ray_data(e))[i], params, depth + 1)) return true;
+    return false;
+}
+
+/* Is `e` a call of a lambda its head holds whose body names none of its
+ * parameters, as (fn [v] true) or a lambda another made, ((fn [n] (fn [v]
+ * n)) true): its value reads no argument, so it is the one value its body
+ * gives, as the lambda written in place is (#2136).  A column named like
+ * the head hides the helper. */
+static bool pp_const_helper_call(ray_t* e, ray_t* tbl) {
+    ray_t* h = ((ray_t**)ray_data(e))[0];
+    if (!h || h->type != -RAY_SYM || (h->attrs & ATTR_QUOTED)) return false;
+    if (tbl && ray_table_has_col(tbl, h->i64)) return false;
+    ray_t* fn = ray_env_get_head(h->i64);
+    if (!fn || RAY_IS_ERR(fn) || fn->type != RAY_LAMBDA) return false;
+    ray_t* params = LAMBDA_PARAMS(fn);
+    ray_t* body = LAMBDA_BODY(fn);
+    return params && params->type == RAY_SYM && body && !pp_names_param(body, params, 0);
+}
+
+static bool pp_mentions(ray_t* e, ray_t* tbl, const int64_t* names, int n, int depth) {
+    if (!e || depth > 256) return true;
+    if (e->type == -RAY_SYM) {
+        if (e->attrs & ATTR_QUOTED) return false;
+        for (int i = 0; i < n; i++) if (names[i] == e->i64) return true;
+        return false;
+    }
+    if (e->type != RAY_LIST || (e->attrs & ATTR_QUOTED)) return false;
+    /* the arguments of a call whose value reads none of them */
+    if (e->len >= 1 && pp_const_helper_call(e, tbl)) return false;
+    for (int64_t i = 0; i < e->len; i++)
+        if (pp_mentions(((ray_t**)ray_data(e))[i], tbl, names, n, depth + 1)) return true;
+    return false;
+}
+
+/* An and or an or holding such an operand runs as this: the builtin's
+ * operands in order, an atom that decides it returned as the builtin
+ * does, but an operand marked (a call of pp_one_per_group_fn) is skipped
+ * when every group is decided before it, as no group's own call reaches
+ * it, and is the domain error when it gives one value a group reaches. */
+static bool pp_is_marked(ray_t* a) {
+    if (!a || a->type != RAY_LIST || (a->attrs & ATTR_QUOTED) || a->len != 2) return false;
+    ray_t* h = ((ray_t**)ray_data(a))[0];
+    return h && h->type == RAY_UNARY && h->i64 == (int64_t)(uintptr_t)pp_one_per_group_fn;
+}
+static bool pp_all_decided(ray_t* acc, bool is_or) {
+    if (!acc || acc->type != RAY_BOOL || acc->len == 0) return false;
+    const bool* d = (const bool*)ray_data(acc);
+    for (int64_t i = 0; i < acc->len; i++) if (d[i] != is_or) return false;
+    return true;
+}
+static bool pp_atom_decides(ray_t* v, bool is_or) {
+    return ray_is_atom(v) && (bool)is_truthy(v) == is_or;
+}
+/* The row provenance of each operand evaluated, joined as the builtins
+ * join it (cmp.c logic_rows_join): one from the rows makes the result so,
+ * else an unknown one makes it unknown. */
+static ray_t* pp_logic_vary_impl(ray_t** args, int64_t n, bool is_or, int8_t* rows);
+static ray_t* pp_logic_vary(ray_t** args, int64_t n, bool is_or) {
+    int8_t rows = 0;
+    ray_t* r = pp_logic_vary_impl(args, n, is_or, &rows);
+    ray_eval_set_rows(rows);
+    return r;
+}
+static ray_t* pp_logic_vary_impl(ray_t** args, int64_t n, bool is_or, int8_t* rows) {
+    ray_t* acc = NULL;
+    for (int64_t i = 0; i < n; i++) {
+        bool marked = pp_is_marked(args[i]);
+        if (marked && acc && pp_all_decided(acc, is_or)) continue;
+        ray_t* v = ray_eval(marked ? ((ray_t**)ray_data(args[i]))[1] : args[i]);   /* not-a-table */
+        int8_t r = ray_eval_rows();
+        *rows = (*rows == 1 || r == 1) ? 1 : (*rows < 0 || r < 0) ? -1 : 0;
+        if (v && !RAY_IS_ERR(v) && ray_is_lazy(v)) v = ray_lazy_materialize(v);
+        if (!v || RAY_IS_ERR(v)) { if (acc) ray_release(acc); return v ? v : ray_error("oom", NULL); }
+        if (marked && ray_is_atom(v)) {
+            ray_t* err = pp_one_per_group_fn(v);
+            ray_release(v);
+            if (acc) ray_release(acc);
+            return err;
+        }
+        if (!acc) acc = v;
+        else {
+            ray_t* next = is_or ? ray_or_fn(acc, v) : ray_and_fn(acc, v);
+            ray_release(acc);
+            ray_release(v);
+            if (!next || RAY_IS_ERR(next)) return next ? next : ray_error("oom", NULL);
+            acc = next;
+        }
+        if (pp_atom_decides(acc, is_or)) {
+            if (acc->type == -RAY_BOOL) return acc;
+            ray_release(acc);
+            return ray_bool(is_or);
+        }
+    }
+    return acc;
+}
+static ray_t* pp_and_vary_fn(ray_t** args, int64_t n) { return pp_logic_vary(args, n, false); }
+static ray_t* pp_or_vary_fn(ray_t** args, int64_t n) { return pp_logic_vary(args, n, true); }
+
+/* The functions pp_wrap_logic writes, made on the first use. */
+typedef struct { ray_t* mark; ray_t* hand; ray_t* hor; } pp_fns_t;
+static ray_t* pp_fn_get(ray_t** slot, int which) {
+    if (!*slot)
+        *slot = which == 0 ? ray_fn_unary("one-per-group", RAY_FN_NONE, pp_one_per_group_fn)
+              : which == 1 ? ray_fn_vary("and", RAY_FN_SPECIAL_FORM, pp_and_vary_fn)
+              : ray_fn_vary("or", RAY_FN_SPECIAL_FORM, pp_or_vary_fn);
+    if (*slot && RAY_IS_ERR(*slot)) { ray_t* e = *slot; *slot = NULL; return e; }
+    return *slot ? *slot : ray_error("oom", NULL);
+}
+
+/* `e` with each such operand marked, its and or or running as
+ * pp_logic_vary, at any depth of the output; NULL when none is, an error
+ * on oom.  A quoted form is data. */
+static ray_t* pp_wrap_logic(ray_t* e, ray_t* tbl, const int64_t* names, int n, pp_fns_t* fns,
+                            int depth) {
+    if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len == 0 || depth > 256) return NULL;
+    /* by the function the head holds, an alias of and or or included */
+    bool logic = expr_is_and_or_call(e);
+    ray_t** es = (ray_t**)ray_data(e);
+    ray_t* out = NULL;
+    bool marked = false;
+    for (int64_t i = 1; i < e->len; i++) {
+        ray_t* sub = pp_wrap_logic(es[i], tbl, names, n, fns, depth + 1);
+        if (sub && RAY_IS_ERR(sub)) { if (out) ray_release(out); return sub; }
+        /* an operand of builtins that read each group's value gives one
+         * value per group (post_pass_calls_builtins_only): not checked;
+         * nor is an inner and or or, as a whole: its operands are, and one
+         * value from it stopped at a literal, as each group's call does */
+        if (logic && pp_mentions(es[i], tbl, names, n, 0) && !post_pass_builtins_ex(es[i], tbl, 0, 1)) {
+            ray_t* mk = pp_fn_get(&fns->mark, 0);
+            if (RAY_IS_ERR(mk)) { if (sub) ray_release(sub); if (out) ray_release(out); return mk; }
+            ray_t* w = ray_list_new(2);
+            ray_t* arg = sub ? sub : es[i];
+            if (w && !RAY_IS_ERR(w)) w = ray_list_append(w, mk);
+            if (w && !RAY_IS_ERR(w)) w = ray_list_append(w, arg);
+            if (sub) ray_release(sub);
+            if (!w || RAY_IS_ERR(w)) { if (out) ray_release(out); return w ? w : ray_error("oom", NULL); }
+            sub = w;
+            marked = true;
+        }
+        if (!sub) continue;
+        if (!out) {
+            out = ray_list_new(e->len);
+            for (int64_t j = 0; j < e->len && out && !RAY_IS_ERR(out); j++) {
+                ray_t* nx = ray_list_append(out, es[j]);
+                if (!nx || RAY_IS_ERR(nx)) ray_release(out);
+                out = nx;
+            }
+            if (!out || RAY_IS_ERR(out)) { ray_release(sub); return out ? out : ray_error("oom", NULL); }
+            out->attrs = e->attrs;
+        }
+        ray_t** os = (ray_t**)ray_data(out);
+        ray_release(os[i]);
+        os[i] = sub;
+    }
+    if (marked) {
+        bool is_or = (ray_vary_fn)(uintptr_t)ray_env_get_head(es[0]->i64)->i64 == ray_or_vary_fn;
+        ray_t* hd = pp_fn_get(is_or ? &fns->hor : &fns->hand, is_or ? 2 : 1);
+        if (RAY_IS_ERR(hd)) { ray_release(out); return hd; }
+        ray_t** os = (ray_t**)ray_data(out);
+        ray_release(os[0]);
+        ray_retain(hd);
+        os[0] = hd;
+    }
+    return out;
+}
+
+/* Does `e` hold a call of and or or, by the function its head holds? */
+static bool pp_has_and_or(ray_t* e, int depth) {
+    if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len == 0 || depth > 256) return false;
+    if (expr_is_and_or_call(e)) return true;
+    ray_t** es = (ray_t**)ray_data(e);
+    for (int64_t i = 1; i < e->len; i++) if (pp_has_and_or(es[i], depth + 1)) return true;
+    return false;
+}
+
+/* One walk of an output for pp_logic_checked, through pp_head_of: the
+ * names at the heads of its calls, each once in st->hs (up to PP_HEADS),
+ * when each is a builtin's registration; whether one is and or or with two
+ * operands or more (st->logic); and whether the output calls only
+ * builtins that read each group's value as its own, as
+ * post_pass_builtins_ex(e, tbl, 0, 2) asks (st->only), which an
+ * aggregate's arguments are left out of (`in_agg`).  False: a head is no
+ * such name, or there are too many, and the output is asked about as any
+ * other is. */
+enum { PP_HEADS = 16 };
+typedef struct { int64_t hs[PP_HEADS]; int n; bool logic, only; ray_t* tbl; } pp_heads_t;
+static bool pp_heads(ray_t* e, pp_heads_t* st, bool in_agg, int depth) {
+    if ((e->attrs & ATTR_QUOTED) || e->len == 0) return true;
+    if (depth > 64) return false;
+    ray_t** es = (ray_t**)ray_data(e);
+    const pp_head_t* ph = es[0] && es[0]->type == -RAY_SYM && !(es[0]->attrs & ATTR_QUOTED)
+                        ? pp_head_of(es[0]) : NULL;
+    if (!ph) return false;
+    int i = 0;
+    while (i < st->n && st->hs[i] != es[0]->i64) i++;
+    if (i == st->n) {
+        if (st->n == PP_HEADS) return false;
+        st->hs[st->n++] = es[0]->i64;
+    }
+    bool logic = ph->logic && e->len >= 3;
+    st->logic |= logic;
+    bool agg = in_agg;
+    if (!in_agg && !logic && st->only) {
+        if (ph->op) {
+            agg = true;
+            for (int64_t k = 1; k < e->len && st->only; k++)
+                if (expr_contains_agg(es[k])) st->only = false;
+        } else if (!((ph->fn->attrs & RAY_FN_ATOMIC) || ph->rowwise) ||
+                   (ph->reads != HEAD_READS_ALL &&
+                    (e->len < 3 || agg_head_reads_group_args(es, e->len, st->tbl, ph->reads)))) {
+            st->only = false;
+        }
+    }
+    for (int64_t k = 1; k < e->len; k++)
+        if (es[k] && es[k]->type == RAY_LIST && !pp_heads(es[k], st, agg, depth + 1)) return false;
+    return true;
+}
+
+/* The output `rw` of the post-pass with its operands checked: NULL when it
+ * holds no and or or, or none needs the check. */
+static __attribute__((noinline)) ray_t* pp_logic_checked(ray_t* rw, ray_t* tbl,
+                                                          const int64_t* names, int n) {
+    /* an output of builtins alone, and and or included, has no such operand */
+    pp_heads_t st;
+    st.n = 0; st.logic = false; st.only = true; st.tbl = tbl;
+    if (pp_heads(rw, &st, false, 0) && !ray_env_frames_bind_any(st.hs, st.n)) {
+        /* no frame binds a head: each is the builtin its global holds */
+        if (!st.logic || st.only) return NULL;
+    } else if (!pp_has_and_or(rw, 0) || post_pass_builtins_ex(rw, tbl, 0, 2)) {
+        return NULL;
+    }
+    pp_fns_t fns = { NULL, NULL, NULL };
+    ray_t* w = pp_wrap_logic(rw, tbl, names, n, &fns, 0);
+    if (fns.mark) ray_release(fns.mark);
+    if (fns.hand) ray_release(fns.hand);
+    if (fns.hor) ray_release(fns.hor);
+    return w;
 }
 
 /* A by: output the post-pass gives one boolean (#2106): an and or an or
@@ -42942,7 +43256,15 @@ by_dict_done:
                     g_active_query_table = result;
                     g_active_query_row = -1;
                     for (int ci = 0; ci < n_compound && !cerr; ci++) {
-                        ray_t* v = ray_eval(compound_rw[ci]);
+                        /* an output that is no call list, as [+ __ha0 __ha1], calls no and or or */
+                        ray_t* w = compound_rw[ci]->type != RAY_LIST ? NULL :
+                            pp_logic_checked(compound_rw[ci], tbl, hidden_agg_names, n_hidden_aggs);
+                        if (w && RAY_IS_ERR(w)) { cerr = w; break; }
+                        int64_t prev_out = g_pp_out;   /* a query the output runs sets it too */
+                        g_pp_out = compound_names[ci];
+                        ray_t* v = ray_eval(w ? w : compound_rw[ci]);
+                        g_pp_out = prev_out;
+                        if (w) ray_release(w);
                         if (!v || RAY_IS_ERR(v)) {
                             cerr = v ? v : ray_error("domain",
                                 "select by: failed to evaluate aggregate expression");

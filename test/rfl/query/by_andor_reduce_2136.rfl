@@ -1,0 +1,90 @@
+;; Under by:, an and or an or whose operand reads a group's aggregate and
+;; reduces it to one value is the domain error that operand alone is,
+;; whatever the order of the operands (#2136).  Over every group's values
+;; the operand reduced them all, and the and or the or spread that one
+;; value over the groups.
+(set T (table [k x] (list [1 1 2 2 3 3] [1 2 3 4 5 6])))
+(set f3 (fn [v] (in 4 v)))
+(set f5 (fn [v] (> v 2)))
+(set f6 (fn [v] (sum v)))
+(set fm (fn [v] 1 (> v 2)))
+(set E (fn [e] (at e 'code)))
+
+;; the operand alone
+(try (at (select {r: (f3 (max x)) from: T by: k}) 'r) E) -- 'domain
+;; after an operand that gives one value per group, as before it
+(try (at (select {r: (or false (f5 (max x)) (f3 (max x))) from: T by: k}) 'r) E) -- 'domain
+(try (at (select {r: (or false (> (max x) 2) (f3 (max x))) from: T by: k}) 'r) E) -- 'domain
+(try (at (select {r: (or false (f3 (max x)) (f5 (max x))) from: T by: k}) 'r) E) -- 'domain
+(try (at (select {r: (and (> (max x) 2) (f3 (max x))) from: T by: k}) 'r) E) -- 'domain
+(try (at (select {r: (and true (> (f6 (max x)) 5)) from: T by: k}) 'r) E) -- 'domain
+;; inside another and or or, or under not
+(try (at (select {r: (or false (and (> (max x) 2) (f3 (max x)))) from: T by: k}) 'r) E) -- 'domain
+(try (at (select {r: (and (> (max x) 2) (not (f3 (max x)))) from: T by: k}) 'r) E) -- 'domain
+;; with one group too, as the operand alone
+(try (at (select {r: (and (> (max x) 0) (f3 (max x))) from: T where: (< x 3) by: k}) 'r) E) -- 'domain
+
+;; operands that give one value per group, and literals, answer as before:
+;; each group's direct call
+(try (at (select {r: (or false (f5 (max x))) from: T by: k}) 'r) E) -- [false true true]
+(try (at (select {r: (or (fm (max x)) (> (max x) 9)) from: T by: k}) 'r) E) -- [false true true]
+(try (at (select {r: (and true (> (max x) 2) (< (sum x) 9)) from: T by: k}) 'r) E) -- [false true false]
+(map (fn [x] (and true (> (max x) 2) (< (sum x) 9))) (list [1 2] [3 4] [5 6])) -- [false true false]
+(try (at (select {r: (or false (> (max x) 2) (in 4 (max x))) from: T by: k}) 'r) E) -- [false true true]
+;; an operand the or does not reach is not evaluated
+(try (at (select {r: (or true (f3 (max x))) from: T by: k}) 'r) E) -- [true true true]
+(try (at (select {r: (and false (f3 (max x))) from: T by: k}) 'r) E) -- [false false false]
+
+;; and and or are known by the function the head holds: a name bound to
+;; either is checked as they are
+(set OR or)
+(set AND and)
+(try (at (select {r: (OR false (> (max x) 2) (f3 (max x))) from: T by: k}) 'r) E) -- 'domain
+(try (at (select {r: (AND (> (max x) 2) (f3 (max x))) from: T by: k}) 'r) E) -- 'domain
+(try (at (select {r: (or false (AND (> (max x) 2) (f3 (max x)))) from: T by: k}) 'r) E) -- 'domain
+(try (at (select {r: (OR false (f5 (max x))) from: T by: k}) 'r) E) -- [false true true]
+;; a name or bound to another function is that function, not checked
+((fn [or] (at (select {r: (or (max x) (f3 (max x))) from: T by: k}) 'r)) (fn [a b] (+ a b))) -- [3 5 7]
+
+;; a helper whose value reads none of its arguments is the one value its
+;; body gives, as the lambda written in place is: each group's direct call
+(set kt (fn [v] true))
+(set k7 (fn [v] 7))
+(try (at (select {r: (and (> (max x) 3) (kt (max x))) from: T by: k}) 'r) E) -- [false true true]
+(try (at (select {r: (and (> (max x) 3) ((fn [v] true) (max x))) from: T by: k}) 'r) E) -- [false true true]
+(try (at (select {r: (and true (> (k7 (max x)) 5)) from: T by: k}) 'r) E) -- [true true true]
+;; a helper another lambda made, and a body holding a column's name as
+;; data: neither reads its argument
+(set kc2 ((fn [n] (fn [v] n)) true))
+(set ky (fn [v] (count 'x)))
+(try (at (select {r: (and (> (max x) 3) (kc2 (max x))) from: T by: k}) 'r) E) -- [false true true]
+(try (at (select {r: (and (> (max x) 3) (> (ky (max x)) 0)) from: T by: k}) 'r) E) -- [false true true]
+
+;; an inner and or or that calls only builtins and stops at a literal gives
+;; each group's value, as the direct call: not checked
+(try (at (select {r: (or false (and false (> (max x) 3))) from: T by: k}) 'r) E) -- [false false false]
+(try (at (select {r: (and true (not (or true (> (max x) 3)))) from: T by: k}) 'r) E) -- [false false false]
+(try (at (select {r: (and (f5 (max x)) (not (and false (> (max x) 3)))) from: T by: k}) 'r) E) -- [false true true]
+;; an inner and or or that stops at a literal before a helper's operand:
+;; its one value is each group's, its operands are checked apart
+(try (at (select {r: (or false (and false (f5 (max x)))) from: T by: k}) 'r) E) -- [false false false]
+(try (at (select {r: (and true (not (or true (f5 (max x))))) from: T by: k}) 'r) E) -- [false false false]
+(try (at (select {r: (or false (and true (f3 (max x)))) from: T by: k}) 'r) E) -- 'domain
+;; an operand after the literal that stops the and or the or is reached by
+;; no group's call: not checked, wherever the literal stands
+(try (at (select {r: (or (> (max x) 2) true (f3 (max x))) from: T by: k}) 'r) E) -- [true true true]
+(try (at (select {r: (and (f5 (max x)) false (f3 (max x))) from: T by: k}) 'r) E) -- [false false false]
+(try (at (select {r: (or (> (max x) 2) (f3 (max x)) true) from: T by: k}) 'r) E) -- 'domain
+;; nor after operands that decide every group before it
+(try (at (select {r: (or (> (max x) 2) (kt (max x)) (f3 (max x))) from: T by: k}) 'r) E) -- [true true true]
+(try (at (select {r: (or (> (max x) 0) (f3 (max x))) from: T by: k}) 'r) E) -- [true true true]
+(try (at (select {r: (and (> (max x) 9) (f3 (max x))) from: T by: k}) 'r) E) -- [false false false]
+
+;; update by: answers each group's direct call, written back to its rows
+(try (at (update {r: (or false (> (max x) 2) (f3 (max x))) from: T by: k}) 'r) E) -- [false false true true true true]
+(try (at (update {r: (and (> (max x) 2) (f3 (max x))) from: T by: k}) 'r) E) -- [false false true true false false]
+
+;; a column named or leaves or the builtin, checked as it is
+(set TC (table [k x or] (list [1 1 2 2 3 3] [1 2 3 4 5 6] [7 7 7 7 7 7])))
+(try (at (select {r: (or false (> (max x) 2)) from: TC by: k}) 'r) E) -- [false true true]
+(try (at (select {r: (or false (> (max x) 2) (f3 (max x))) from: TC by: k}) 'r) E) -- 'domain

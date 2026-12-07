@@ -502,8 +502,8 @@ Boolean logic operators. Work on scalars and vectors alike.
 
 | Function | Type | Flags | Description | Example |
 |---|---|---|---|---|
-| `and` | binary | — | Logical AND; element-wise on vectors and lists, each element by its truthiness (zero, null and NaN are false), in a query too (lengths must match) | `(and true false)` → `false` |
-| `or` | binary | — | Logical OR; element-wise on vectors and lists, each element by its truthiness, in a query too (lengths must match) | `(or true false)` → `true` |
+| `and` | binary | — | Logical AND; element-wise on vectors and lists, each element by its truthiness (zero, null and NaN are false), in a query too (lengths must match); under `by:`, an operand that reads a group's aggregate and gives one value over every group's values is a `domain` error wherever it stands, when a group reaches it ([select](../queries/select.md), [#2136](https://github.com/RayforceDB/rayforce/issues/2136)) | `(and true false)` → `false` |
+| `or` | binary | — | Logical OR; element-wise on vectors and lists, each element by its truthiness, in a query too (lengths must match); under `by:`, an operand that reads a group's aggregate and gives one value over every group's values is a `domain` error wherever it stands, when a group reaches it ([select](../queries/select.md), [#2136](https://github.com/RayforceDB/rayforce/issues/2136)) | `(or true false)` → `true` |
 | `not` | unary | — | Logical NOT; element-wise over a BOOL, numeric or temporal vector (zero and null are not true) | `(not true)` → `false` |
 
 ```lisp

@@ -508,6 +508,23 @@ bool ray_env_any_lexical_local(void) {
     return false;
 }
 
+/* Does a frame a call's head is looked up through (ray_env_get_head, and
+ * the planner's agg_head_fn) bind one of the `n` names `syms`, or is a
+ * helper's call frame over a table among them (it binds columns as they
+ * are read)?  No: each of those names, as a head, is its global. */
+bool ray_env_frames_bind_any(const int64_t* syms, int n) {
+    if (!__VM) return false;
+    for (int32_t d = __VM->scope_depth - 1; d >= __VM->scope_base; d--) {
+        ray_scope_frame_t* f = &__VM->scope_stack[d];
+        if (f->kind == RAY_SCOPE_CALL && f->table) return true;
+        for (int32_t i = 0; i < f->count; i++)
+            for (int k = 0; k < n; k++)
+                if (f->keys[i] == syms[k]) return true;
+        if (f->kind == RAY_SCOPE_CALL) break;
+    }
+    return false;
+}
+
 ray_err_t ray_env_set_query_local(int64_t sym_id, ray_t* val) {
     if (ray_env_has_lexical_local(sym_id)) return RAY_OK;
     return ray_env_let_local_rows(sym_id, val, 1);
