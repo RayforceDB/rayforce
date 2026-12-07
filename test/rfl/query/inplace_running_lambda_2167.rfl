@@ -51,12 +51,11 @@
 (at (select {r: (sum ((fn [x] (prior - x)) i)) from: T by: k}) 'r) -- [3 -5]
 ;; a running builtin the planner inlines answers as before
 (at (select {r: ((fn [x] (msum 2 x)) i) from: T}) 'r) -- [3 4 5 5]
-;; given no column, the lambda written in place still runs row by row, a
-;; list per row, as on dev; the named helper and the direct call give one
-;; vector (the split is #2186)
-(at (select {r: ((fn [x] (msum 2 x)) (til 4)) from: T}) 'r) -- (list [0 1 3 5] [0 1 3 5] [0 1 3 5] [0 1 3 5])
-(at (select {r: ((fn [x] (prior - x)) (til 4)) from: T}) 'r) -- (list [0 1 1 1] [0 1 1 1] [0 1 1 1] [0 1 1 1])
-(at (select {r: ((fn [x] (prior - x)) (til 4)) from: T where: (> i 1)}) 'r) -- (list [0 1 1 1] [0 1 1 1])
+;; given no column, the lambda written in place answers as the named helper
+;; and the call written inline too (#2186; it ran row by row, a list per row)
+(at (select {r: ((fn [x] (msum 2 x)) (til 4)) from: T}) 'r) -- [0 1 3 5]
+(at (select {r: ((fn [x] (prior - x)) (til 4)) from: T}) 'r) -- [0 1 1 1]
+(at (select {r: ((fn [x] (prior - x)) (til 4)) from: T where: (> i 1)}) 'r) -- (at (select {r: (prior - (til 4)) from: T where: (> i 1)}) 'r)
 ;; a statement with an effect in the argument keeps the call where it is
 (set cnt2167 0)
 (select {r: ((fn [x] (prior - (do (set cnt2167 (+ cnt2167 1)) x))) i) from: T}) !- type

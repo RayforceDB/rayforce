@@ -896,11 +896,13 @@ running call, named or written in place: `((fn [x] (prior - x)) score)` and
 ([#2167](https://github.com/RayforceDB/rayforce/issues/2167); before, the one
 written in place ran row by row, and `prior` raised `type`). The running
 function is told by what it is, not by its name: with `ms` set to `msum`,
-`((fn [x] (ms 2 x)) score)` gives what `(msum 2 score)` gives. Written in
-place, it is taken so only when an argument reads a column: given none,
-`((fn [x] (msum 2 x)) (til 4))` still runs row by row, a list per row, where
-the named helper gives one vector
-([#2186](https://github.com/RayforceDB/rayforce/issues/2186)).
+`((fn [x] (ms 2 x)) score)` gives what `(msum 2 score)` gives. Given an
+argument that reads no column, the one written in place answers as the
+named helper and the call written inline do: `((fn [x] (msum 2 x)) (til 4))`
+is `[0 1 3 5]`, and under `where:` the kept rows' part of it, as
+`(msum 2 (til 4))` there
+([#2186](https://github.com/RayforceDB/rayforce/issues/2186); before, it
+ran row by row, a list per row).
 
 The [whole-column verbs](#whole-column-projections) (`distinct`, `asc`,
 `desc`, `reverse`, `iasc`, `idesc`, `rank`, `xrank`, `rotate`, `take`, `drop`,
