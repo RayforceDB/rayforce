@@ -577,6 +577,9 @@ through a name bound to `enlist`, which had given `[5]` alone and the
 with no parameters whose body calls `in` or `not-in`, such as `(g)` with
 `g` = `(fn [] (in 'q y))`, answers as its twin, `(in 'q y)`, one value over
 the kept rows ([#2062](https://github.com/RayforceDB/rayforce/issues/2062)).
+Under `by:` it is written in place, as a helper with parameters is, so
+`(sum (g))` answers as `(sum (in 'q y))` there, where it was evaluated per
+group ([#2184](https://github.com/RayforceDB/rayforce/issues/2184)).
 A lambda given an atom as its parameter list, `(fn 0 ...)`, is left as
 written ([#2126](https://github.com/RayforceDB/rayforce/issues/2126),
 [#2142](https://github.com/RayforceDB/rayforce/issues/2142)).
