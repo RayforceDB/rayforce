@@ -119,7 +119,18 @@ global, bind it to a different local name before the query, or pass it as a
 parameter to a helper. A local parameter or `let` named like a column hides
 that column. A call's head is the function its name holds, as outside a
 query: an aggregate is an aggregate under any name (an alias, a parameter, a
-`let`), and a name rebound to another function is that function. A column
+`let`), and a name rebound to another function is that function. In a
+`where:` and the outputs the planner compiles, the arithmetic, the
+comparisons, `and`, `or`, `in`, `like` and the unary builtins of its lowering
+tables (`neg`, `sums`, `deltas`, `ratios`, `fills`, `not`, `sqrt`, ...)
+are lowered by the function the name holds: an alias of `deltas` or `+` is
+lowered as the builtin, and `sums` bound to a function of the user's or
+`ratios` bound to `count` is called as that function
+([#2140](https://github.com/RayforceDB/rayforce/issues/2140)). `within`,
+`substr`, `replace`, `concat`, `xbar`, `trunc`, `fill` and `as` are still
+lowered by their spelling in a `where:`, so a function of the user's bound
+to one of those names runs the builtin there
+([#2157](https://github.com/RayforceDB/rayforce/issues/2157)). A column
 named like a builtin (`count`, `max`, `first`, `+`, `in`, `reverse`,
 `distinct`, `if`) does not hide the builtin a head names, on every route: a
 keyless `select`, an `update`, a `where:`, the outputs and keys of `by:`,

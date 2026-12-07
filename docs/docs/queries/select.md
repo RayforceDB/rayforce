@@ -125,7 +125,17 @@ groups' maxima. The planner knows such a builtin by the function a name
 holds, not by the name, so an alias of it, `(set dl deltas)` then
 `r: (dl (max n))`, answers the same where it raised `type`, and a user
 function bound to one of these names is that function, as under any other
-name ([#2115](https://github.com/RayforceDB/rayforce/issues/2115)).
+name ([#2115](https://github.com/RayforceDB/rayforce/issues/2115)). The
+same holds for the builtins of the planner's lowering tables (the
+arithmetic, the comparisons, `and`, `or`, `in`, `like` and its unary builtins), in a
+`where:` and in the outputs: with `ratios` bound to `count`,
+`(select {r: (ratios x) from: t})` gives `count`'s answer on every route,
+and a function of the user's bound to `sums` is called in `where: (> (sums
+x) 3)`, where the builtin `sums` ran before
+([#2140](https://github.com/RayforceDB/rayforce/issues/2140)). `within`,
+`substr`, `replace`, `concat`, `xbar`, `trunc`, `fill` and `as` are still
+lowered by their spelling in a `where:`
+([#2157](https://github.com/RayforceDB/rayforce/issues/2157)).
 
 Three rules follow from an alias being one value per group. Inside an
 aggregate's argument a name that is a source column is always the source

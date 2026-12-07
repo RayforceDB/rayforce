@@ -1,0 +1,127 @@
+;; A head the planner lowers to a DAG node is lowered by the function its
+;; name holds where the query reads it, not by its spelling (#2140): a
+;; function of the user's bound to a builtin's name is called as that
+;; function, and an alias of a lowered builtin is lowered as the builtin.
+;; an alias of a lowered builtin is lowered as the builtin
+(set T (table [x] (list [1 2 3 4])))
+(set dl deltas)
+(at (select {from: T where: (> (dl x) 0)}) 'x) -- [2 3 4]
+(set mi in)
+(at (select {from: T where: (mi x [2 3])}) 'x) -- [2 3]
+(set AND and)
+(at (select {from: T where: (AND (> x 1) (< x 4))}) 'x) -- [2 3]
+(at (select {from: T where: (AND (> x 1) (< x 4) (!= x 3))}) 'x) -- [2]
+(set OR or)
+(at (select {from: T where: (OR (== x 1) (== x 4))}) 'x) -- [1 4]
+;; a column of an alias's name hides the alias
+(set ng neg)
+(select {from: (table [x ng] (list [1 2 3 4] [5 6 7 8])) where: (> (ng x) -3)}) !- type
+;; a query-only builtin is lowered by its own name
+(at (select {from: (table [s] (list ["ab" "cd"])) where: (ilike s "A*")}) 's) -- ["ab"]
+;; a dict path holding a builtin is the evaluator's, as before
+(set zq (dict ['ng] (list neg)))
+(at (select {from: T where: (> (zq.ng x) -3)}) 'x) -- [1 2]
+;; a lowered builtin rebound to another builtin answers as that builtin
+(set T (table [x k] (list [1 2 3 4 0] [1 1 2 2 3])))
+(set ratios count)
+(at (select {r: (ratios x) from: T by: k}) 'r) -- [2 2 1]
+(at (select {r: (ratios x) from: T}) 'r) -- [5]
+(at (select {a: x r: (ratios x) from: T}) 'r) -- [5 5 5 5 5]
+(at (update {r: (ratios x) from: T}) 'r) -- [5 5 5 5 5]
+(at (select {from: T where: (> (ratios x) 1)}) 'x) -- [1 2 3 4 0]
+(set ratios neg)
+(at (select {r: (ratios x) from: T}) 'r) -- [-1 -2 -3 -4 0]
+(at (select {from: T where: (> (ratios x) -2)}) 'x) -- [1 0]
+(set sums deltas)
+(at (select {from: T where: (> (sums x) 1)}) 'x) -- []
+;; a function of the user's with an effect (not written in place) bound to
+;; a builtin's name is called as that function
+(set T (table [x] (list [1 2 3 4])))
+(set sums (fn [a] (set zz 1) (count a)))
+(at (select {from: T where: (> (sums x) 3)}) 'x) -- [1 2 3 4]
+(set neg (fn [a] (set zz 1) a))
+(at (select {from: T where: (> (neg x) 1)}) 'x) -- [2 3 4]
+(set + (fn [a b] (set zz 1) (* a b)))
+(at (select {from: T where: (> (+ x 2) 7)}) 'x) -- [4]
+;; and/or of any arity, and an or of == read as in, go by the function too
+(set and (fn [a b c] (set zz 1) c))
+(at (select {from: T where: (and (> x 1) (< x 4) (!= x 3))}) 'x) -- [1 2 4]
+(set or (fn [a b] (set zz 1) b))
+(at (select {from: T where: (or (== x 1) (== x 4))}) 'x) -- [4]
+;; a one-operand and/or is its operand only when the head holds and/or
+(set T (table [x] (list [1 2 3 4 0])))
+(set and (fn [a] (set zz 1) (not a)))
+(at (select {from: T where: (and (> x 1))}) 'x) -- [1 0]
+(set or (fn [a] (set zz 1) (not a)))
+(at (select {from: T where: (or (> x 1))}) 'x) -- [1 0]
+;; an alias keeps the builtin's own checks: a comparison of a symbol with a
+;; number, a rounding of a symbol
+(set GT >)
+(select {from: (table [s x] (list ['a 'b] [1 2])) where: (GT s 1)}) !- type
+(set RD round)
+(select {r: (RD s) from: (table [s] (list ['a 'b]))}) !- type
+;; an or of == read as in: only while == and or hold their builtins, and
+;; the in the planner writes is the builtin in, whatever the name in holds
+(set or OR)
+(set EQ ==)
+(set T (table [x] (list [1 2 3 4 0])))
+(set == >)
+(at (select {from: T where: (or (== x 1) (== x 3))}) 'x) -- [2 3 4]
+(at (select {r: (or (== x 1) (== x 3)) from: T}) 'r) -- [false true true true false]
+(set == (fn [a b] (set zz 1) (> a b)))
+(at (select {from: T where: (or (== x 1) (== x 3))}) 'x) -- [2 3 4]
+(or (== [1 2 3 4 0] 1) (== [1 2 3 4 0] 3)) -- [false true true true false]
+(set == EQ)
+(set in not-in)
+(at (select {from: T where: (or (== x 1) (== x 4))}) 'x) -- [1 4]
+(at (select {from: T where: (or (== x 1) (== x 4) (== x 0))}) 'x) -- [1 4 0]
+(at (select {r: (or (== x 1) (== x 4)) from: T}) 'r) -- [true false false true false]
+(set in mi)
+(set or AND)
+(at (select {from: T where: (OR (or (== x 1) (== x 3)) (== x 4))}) 'x) -- [4]
+(OR (or (== [1 2 3 4 0] 1) (== [1 2 3 4 0] 3)) (== [1 2 3 4 0] 4)) -- [false false false true false]
+;; a count over a where: compares by the function the head holds (#2140)
+(set S (table [x] (list [0 1 2 3 4 5 6])))
+(set == >)
+(count (select {from: S where: (== x 1)})) -- 5
+(set == (fn [a b] (set zz 1) (> a b)))
+(count (select {from: S where: (== x 1)})) -- 5
+(set == EQ)
+(count (select {from: S where: (== x 1)})) -- 1
+;; and a local of the name, as the where: reads it
+((fn [] (let == >) (count (select {from: S where: (== x 1)})))) -- 5
+((fn [==] (count (select {from: S where: (== x 1)}))) >) -- 5
+((fn [==] (count (select {from: S where: (== x 1)}))) (fn [a b] (set zz 1) (< a b))) -- 1
+((fn [==] (at (select {from: S where: (== x 1)}) 'x)) (fn [a b] (set zz 1) (< a b))) -- [0]
+;; a name a frame binds is read through the frame wherever the frame sits:
+;; a closure's capture, a let or parameter of the lambda the query runs in,
+;; a source column a helper reads (the planner's check of each head's name)
+(set or OR)
+(set == EQ)
+(set neg ng)
+(set S (table [x neg] (list [0 1 2 3 4 5 6] [9 8 7 6 5 4 3])))
+(set mk2 (fn [==] (fn [] (count (select {from: S where: (== x 2)})))))
+((mk2 >)) -- 4
+((fn [] (let neg abs) (at (select {r: (neg (- x 3)) from: S}) 'r))) -- [3 2 1 0 1 2 3]
+((fn [neg] (at (select {r: (neg (- x 3)) from: S}) 'r)) abs) -- [3 2 1 0 1 2 3]
+((fn [in] (at (select {from: S where: (or (== x 1) (== x 2))}) 'x)) not-in) -- [1 2]
+(do (let or AND) (count (select {from: S where: (or (== x 1) (== x 2))}))) -- 0
+(set hq (fn [a] (neg a)))
+(at (select {r: (hq x) from: S}) 'r) -- [0 -1 -2 -3 -4 -5 -6]
+;; a let in a frame under the one the query runs in, and a source column
+;; of the outer query a lambda it calls sees, are read by the inner query
+(set S (table [x k] (list [0 1 2 3 -1 5] [1 1 2 2 3 3])))
+(do (let == >) (do (let q 1) (count (select {from: S where: (== x 1)})))) -- 3
+(set S2 (table [x neg] (list [0 1 2 -3] [9 9 9 9])))
+(set neg abs)
+(set T2 (table [y] (list [1 -2 3])))
+(at (select {r: ((fn [a] (set zz 1) (at (select {r: (neg y) from: T2}) 'r)) x) from: S2}) 'r) !- type
+;; a builtin's own name rebound beside a source column of that name is the
+;; column (#2070), so the call is the type error on every route
+(set S3 (table [x k neg] (list [0 1 2 3] [1 1 2 2] [9 8 7 6])))
+(at (select {r: (neg x) from: S3}) 'r) !- type
+(count (select {from: S3 where: (> (neg x) 1)})) !- type
+(at (update {r: (neg x) from: S3 where: (> x 0)}) 'r) !- type
+(at (select {r: (neg x) from: S3 by: k}) 'r) !- type
+(set neg ng)
+(at (select {r: (neg x) from: S3}) 'r) -- [0 -1 -2 -3]

@@ -1383,6 +1383,15 @@ bool ray_query_rowwise_builtin(int64_t sym_id);
 /* Registration's question: is the builtin just bound to `sym_id` lowered
  * row by row?  Its answer sets RAY_FNQ_ROWWISE on the builtin. */
 bool ray_query_rowwise_at_registration(int64_t sym_id);
+/* Registration's record of the name a builtin the planner lowers is bound
+ * under (its own name, as opposed to an alias's), #2140. */
+void ray_query_lowered_own(ray_t* fn, int64_t sym_id);
+#ifdef DEBUG
+/* Checks, once the builtins are registered, that each builtin the planner
+ * lowers to a DAG node carries its place in the lowering tables
+ * (RAY_FNQ_LOWER); a query lowers a head by that mark (#2140). */
+void ray_query_check_lowered(void);
+#endif
 /* The per-row pass's `if`s with a written vector arm not as long as the
  * rows (#1991).  While ray_rowif_active (and ray_cond_rowif_hook is on),
  * the interpreter's `if` asks
