@@ -4839,6 +4839,11 @@ typedef struct { int64_t name; ray_t* expr; } query_inline_binding_t;
  * is then pure too (#2120). */
 static _Thread_local bool g_inline_str_join;
 
+/* Set while the eval fallback of a select without by: classes an output's
+ * helpers or writes them in place: a name bound to a builtin of the pure list is then
+ * that builtin (#2201). */
+static _Thread_local bool g_inline_alias;
+
 /* A builtin whose call can move from a helper body into the query
  * expression without changing what the program does: deterministic, no
  * effects, no input but its arguments, and never calling back into user
@@ -4861,20 +4866,29 @@ static bool query_inline_pure_builtin(int64_t id) {
         for (size_t i = 0; i < NPURE; i++) pure_ids[i] = ray_sym_intern(pure[i], strlen(pure[i]));
         epoch = ray_sym_epoch();
     }
-    bool known = ray_query_rowwise_builtin(id);
-    for (size_t i = 0; i < NPURE && !known; i++) known = pure_ids[i] == id;
-    if (RAY_UNLIKELY(!known && g_inline_str_join)) {
-        ray_t* sj = ray_env_get(id);
-        return sj && sj->type == RAY_BINARY && (const void*)(uintptr_t)sj->i64 == (const void*)ray_str_join_fn &&
-               !(sj->attrs & RAY_FN_RESTRICTED);
-    }
-    if (!known) return false;
     ray_t* fn = ray_env_get(id);
     if (!fn) return id == pure_ids[0];                 /* quote is a form */
-    if (fn->type == RAY_LAMBDA) return false;          /* shadowed by a user helper */
-    /* The builtin of that name, not another one bound to it. */
-    if (ray_env_builtin_sym(fn) != id) return false;
-    return !(fn->attrs & RAY_FN_RESTRICTED);
+    /* Judged by the function the name holds: an alias of a builtin on the
+     * list is pure (#2201), a user helper is not.  No builtin that is
+     * rowwise or on the list is restricted today; a restricted one is never
+     * written into a query, should one be registered so.  An alias must
+     * hold the same function here as globally: a helper's body means the
+     * global, and the call moved into the query is read where the query is,
+     * where a frame may bind the name to another function.  An alias of a
+     * rowwise builtin, and any alias where g_inline_alias is not set (under
+     * by:, in an update), is left as written: the call written in place
+     * there can answer apart from the direct call, which the helper run as
+     * written gives. */
+    if (fn->attrs & RAY_FN_RESTRICTED) return false;
+    if (ray_fn_query_rowwise(fn)) return ray_env_builtin_sym(fn) == id;
+    if (RAY_UNLIKELY(g_inline_str_join) && fn->type == RAY_BINARY &&
+        (const void*)(uintptr_t)fn->i64 == (const void*)ray_str_join_fn)
+        return true;
+    int64_t own = ray_env_builtin_own_sym(fn);
+    if (own != id && !(g_inline_alias && fn == ray_env_get_global(id))) return false;
+    for (size_t i = 1; i < NPURE; i++)
+        if (pure_ids[i] == own) return true;
+    return false;
 }
 
 /* ── pmap: functions proven safe to call on pool workers (#1248) ──
@@ -6145,6 +6159,15 @@ ray_t* query_walk_impl(ray_t* expr, ray_t* tbl,
     if (lead_walk && named_body && es[0]->type == -RAY_SYM && !(es[0]->attrs & ATTR_QUOTED) &&
         query_local_hides(es[0]->i64))
         return NULL;
+    /* a body's call of an alias (#2201) where the table the query reads, or
+     * an earlier output, has a column of the alias's name: written in place
+     * the name would be that column, so the helper is called instead */
+    if (g_inline_alias && bindings && es[0]->type == -RAY_SYM && !(es[0]->attrs & ATTR_QUOTED) &&
+        (tbl_has_col(tbl, es[0]->i64) ||
+         (scope && scope->table && !RAY_IS_ERR(scope->table) && tbl_has_col(scope->table, es[0]->i64)))) {
+        ray_t* fn = ray_env_get_global(es[0]->i64);
+        if (fn && fn->type >= RAY_UNARY && fn->type <= RAY_VARY && ray_env_builtin_own_sym(fn) != es[0]->i64) return NULL;
+    }
     ray_t* params = NULL, *body = NULL;
     ray_t* const* leads = NULL;    /* the statements before the value */
     int64_t nleads = 0;
@@ -9805,6 +9828,21 @@ static bool expr_is_enlist_call(ray_t* e, ray_t* tbl) {
     return fn && fn->type == RAY_VARY && (const void*)(uintptr_t)fn->i64 == (const void*)ray_enlist_fn;
 }
 
+/* Does `e` call an alias of a builtin named as an output before it, a key
+ * of elems[0 .. n)?  The fallback leaves such a helper as written. */
+static bool calls_hidden_alias(ray_t* e, ray_t** elems, int64_t n) {
+    if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len == 0) return false;
+    ray_t** es = (ray_t**)ray_data(e);
+    if (es[0] && es[0]->type == -RAY_SYM)
+        for (int64_t k = 0; k < n; k += 2)
+            if (elems[k]->i64 == es[0]->i64) {
+                ray_t* fn = ray_env_get_global(es[0]->i64);
+                if (fn && fn->type >= RAY_UNARY && fn->type <= RAY_VARY && ray_env_builtin_own_sym(fn) != es[0]->i64) return true;
+            }
+    for (int64_t k = 1; k < e->len; k++) if (calls_hidden_alias(es[k], elems, n)) return true;
+    return false;
+}
+
 /* Is the output `e` a call of a helper (named, with or without
  * parameters, or written in place) whose body written in place is a whole
  * enlist of the rows' aggregates and reads no row, as (enlist (count i))
@@ -9812,7 +9850,7 @@ static bool expr_is_enlist_call(ray_t* e, ray_t* tbl) {
  * per row (#2166).  Only a helper whose one statement calls enlist is
  * written in place to tell. */
 __attribute__((noinline, cold))
-static bool helper_whole_enlist(ray_t* e, ray_t* tbl) {
+static bool helper_whole_enlist(ray_t* e, ray_t* tbl, ray_t** elems, int64_t n) {
     if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len < 1) return false;
     ray_t* h = ((ray_t**)ray_data(e))[0];
     ray_t* body = NULL;
@@ -9827,9 +9865,13 @@ static bool helper_whole_enlist(ray_t* e, ray_t* tbl) {
         body = ((ray_t**)ray_data(bodies))[0];
     }
     if (!expr_is_enlist_call(body, tbl)) return false;
+    /* as the eval fallback writes it: an alias of enlist too (#2201) */
+    bool was = g_inline_alias;
+    g_inline_alias = true;
     ray_t* x = query_inline_helpers(e, tbl);
+    g_inline_alias = was;
     if (!x || RAY_IS_ERR(x)) { if (x) ray_error_free(x); return false; }
-    bool one = x != e && expr_is_enlist_call(x, tbl) && x->len >= 2 &&
+    bool one = x != e && !calls_hidden_alias(x, elems, n) && expr_is_enlist_call(x, tbl) && x->len >= 2 &&
                select_fallback_has_agg_bound(x) && !expr_refs_row_column(x, tbl);
     ray_release(x);
     return one;
@@ -37434,7 +37476,10 @@ static ray_t* select_if_twins_run(ray_t* dict, ray_t* tbl, unsigned plan) {
         if (select_clause_key(rid, sym_cell_runtime_id(keys, i)) ||
             !vs[i] || vs[i]->type != RAY_LIST || (vs[i]->attrs & ATTR_QUOTED) || !vs[i]->len || !if_twin_candidate(vs[i], &fr, 0)) continue;
         if (if_twin_own_agg(vs[i], 0) || expr_nests_helper_agg_sj(vs[i], tbl, -1)) continue;
+        bool was_alias = g_inline_alias;        /* as the fallback writes it (#2201) */
+        g_inline_alias = true;
         ray_t* x = query_inline_helpers(vs[i], tbl);
+        g_inline_alias = was_alias;
         if (x && RAY_IS_ERR(x)) { ray_error_free(x); x = NULL; }
         bool one = false;
         if (x && (x == vs[i] || query_expr_has_helper(x) || !if_twin_one(x, tbl, 0, &one) || !one ||
@@ -46376,7 +46421,7 @@ by_dict_done:
                     bool helper_one = nests_agg && helper_one_decided(e, tbl);
                     /* a helper whose body is a whole enlist of aggregates:
                      * one value, as written alone (#2166) */
-                    bool helper_enlist = nests_agg && !helper_one && helper_whole_enlist(e, tbl);
+                    bool helper_enlist = nests_agg && !helper_one && helper_whole_enlist(e, tbl, dict_elems, i);
                     bool group_scalar = helper_one || helper_enlist || (ray_table_nrows(tbl) > 0 &&
                         (expr_reads_group_whole(e, tbl) || helper_reads_group_whole(e, tbl) ||
                          /* at a one-value index of a whole-column verb's
@@ -46495,9 +46540,12 @@ by_dict_done:
                          * source schema so prior aliases cannot capture free
                          * names; actual arguments still evaluate in tbl. */
                         int inline_budget = 1024;
+                        bool was_alias = g_inline_alias;
+                        g_inline_alias = true;
                         expanded = !(reduced ? query_expr_has_helper(expr) : has_helper) || query_expr_effect_free(expr)
                                  ? query_inline_walk(expr, g->table, NULL, 0, 0, &inline_budget, false, &scope)
                                  : NULL;
+                        g_inline_alias = was_alias;
                         if (!expanded) { ray_retain(expr); expanded = expr; }
                         /* a helper's body written in place may bring in an
                          * aggregate of a source column it reads by name,
