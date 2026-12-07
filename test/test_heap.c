@@ -2027,68 +2027,97 @@ static test_result_t test_scratch_realloc_parted(void) {
 
 /* ---- ray_heap_merge foreign-block fallback (pidx < 0, phdr path) ----------
  *
- * When merging heap_b's foreign list into heap_a, if a foreign block's
- * pool is not in dst's pool table (pidx < 0), the code falls back to
- * deriving pb/po from phdr (lines 1486-1490 in ray_heap_merge).
+ * ray_heap_merge takes over src's foreign list before src's pools, so a
+ * foreign block's pool is not yet in dst's table (pidx < 0) and the merge
+ * finds it from the block's pool header instead.  The test builds that
+ * shape by hand: a block of a third heap, heap_c, put on heap_b's foreign
+ * list, heap_b merged into heap_a.  The block then lies on heap_a's lists,
+ * coalesced with any free buddies it has in heap_c's pool, so heap_c is
+ * merged into heap_a after it: every block heap_a lists is in a pool
+ * heap_a holds.  The test once destroyed heap_c instead, unmapping a pool
+ * heap_a still listed blocks in; heap_a's own teardown walks its freelists
+ * when it holds an adopted heap's pools, and faulted there.
  *
- * After push_pending/drain_pending the standard case already covers the
- * pidx >= 0 branch (pool transferred).  To hit pidx < 0 we need a block
- * whose pool is NOT yet in heap_a's pool table when heap_merge walks the
- * foreign list.
- *
- * Since merge transfers pools before processing the foreign list, the
- * pidx < 0 path is hit when a foreign block's pool belongs to a heap that
- * was destroyed (pool not tracked anywhere).  We simulate this by manually
- * pushing a foreign block from a heap_c pool that is not in heap_b's table
- * and then merging heap_b into heap_a.
- *
- * Simpler: allocate on heap_c, add it to heap_b->foreign without heap_b
- * knowing about heap_c's pool.  Then merge heap_b into heap_a.  heap_merge
- * walks src->foreign (= heap_b->foreign) and calls heap_find_pool(dst, fblk).
- * heap_a also doesn't know about heap_c's pool → pidx < 0 → phdr fallback.
- * Then heap_coalesce(dst, fblk, pb, po) works because the pool is mapped. */
+ * heap_b and heap_c come from ray_heap_init, which adopts an idle heap when
+ * there is one: a suite run leaves some behind.  So the test runs with none,
+ * one and two idle heaps of its own, each with a block still live, for
+ * heap_b and then heap_c to adopt (an idle heap of an earlier test may be
+ * taken first: the shapes stay the same). */
+
+/* Every block on h's freelists and in its slab caches lies in a pool of
+ * h's. */
+static bool merge_lists_in_own_pools(ray_heap_t* h) {
+    for (int o = RAY_ORDER_MIN; o < RAY_HEAP_FL_SIZE; o++) {
+        ray_fl_head_t* fh = &h->freelist[o];
+        for (ray_t* b = fh->fl_next; b != (ray_t*)fh; b = b->fl_next)
+            if (heap_find_pool(h, b) < 0) return false;
+    }
+    for (int i = 0; i < RAY_SLAB_ORDERS; i++)
+        for (uint32_t j = 0; j < h->slabs[i].count; j++)
+            if (heap_find_pool(h, h->slabs[i].stack[j]) < 0) return false;
+    return true;
+}
 
 static test_result_t test_merge_foreign_pool_fallback(void) {
     ray_heap_t* heap_a = ray_tl_heap;
 
-    /* Create heap_b (worker heap to be merged). */
-    ray_tl_heap = NULL;
-    ray_heap_init();
-    ray_heap_t* heap_b = ray_tl_heap;
-    TEST_ASSERT_NOT_NULL(heap_b);
+    for (int idle = 0; idle <= 2; idle++) {
+        /* Idle heaps, each with a block live and the rest of its run free:
+         * all made before any is abandoned, or the next would adopt it. */
+        ray_heap_t* made[2] = { NULL, NULL };
+        ray_t* kept[2] = { NULL, NULL };
+        for (int i = 0; i < idle; i++) {
+            ray_tl_heap = NULL;
+            ray_heap_init();
+            made[i] = ray_tl_heap;
+            TEST_ASSERT_NOT_NULL(made[i]);
+            ray_t* run[8];
+            for (int j = 0; j < 8; j++) { run[j] = ray_alloc(0); TEST_ASSERT_NOT_NULL(run[j]); }
+            kept[i] = run[3];
+            for (int j = 0; j < 8; j++) if (j != 3) ray_free(run[j]);
+        }
+        for (int i = 0; i < idle; i++) {
+            ray_tl_heap = made[i];
+            ray_heap_abandon();
+        }
 
-    /* Create heap_c (owner of the foreign block). */
-    ray_tl_heap = NULL;
-    ray_heap_init();
-    ray_heap_t* heap_c = ray_tl_heap;
-    TEST_ASSERT_NOT_NULL(heap_c);
+        /* heap_b, the heap merged; heap_c, the foreign block's owner. */
+        ray_tl_heap = NULL;
+        ray_heap_init();
+        ray_heap_t* heap_b = ray_tl_heap;
+        TEST_ASSERT_NOT_NULL(heap_b);
+        ray_tl_heap = NULL;
+        ray_heap_init();
+        ray_heap_t* heap_c = ray_tl_heap;
+        TEST_ASSERT_NOT_NULL(heap_c);
+        ray_t* cblk = ray_alloc(0);
+        TEST_ASSERT_NOT_NULL(cblk);
 
-    /* Allocate a block on heap_c. */
-    ray_t* cblk = ray_alloc(0);
-    TEST_ASSERT_NOT_NULL(cblk);
+        /* cblk on heap_b's foreign list: a real cross-thread free routes a
+         * block to its owner, so this shape has to be built by hand. */
+        cblk->fl_next = NULL;
+        atomic_store(&heap_b->foreign, cblk);
 
-    /* Manually enqueue cblk onto heap_b->foreign.
-     * heap_b doesn't own any of heap_c's pools — a real cross-thread free
-     * would route the block to heap_c, so this shape has to be built by
-     * hand to reach the merge fallback. */
-    ray_tl_heap = heap_b;
-    cblk->fl_next = NULL;
-    atomic_store(&heap_b->foreign, cblk);
+        /* Merge heap_b into heap_a: heap_c's pool is in neither table, so
+         * heap_find_pool(heap_a, cblk) is -1 and the merge reads phdr. */
+        ray_tl_heap = heap_a;
+        ray_heap_push_pending(heap_b);
+        ray_heap_drain_pending();
 
-    /* Now merge heap_b into heap_a.  heap_a also doesn't know about
-     * heap_c's pool, so heap_find_pool(heap_a, cblk) returns -1 → phdr. */
-    ray_tl_heap = heap_a;
-    ray_heap_push_pending(heap_b);
-    ray_heap_drain_pending();
+        ray_t* probe = ray_alloc(0);
+        TEST_ASSERT_NOT_NULL(probe);
+        ray_free(probe);
 
-    /* Heap_a should still function. */
-    ray_t* probe = ray_alloc(0);
-    TEST_ASSERT_NOT_NULL(probe);
-    ray_free(probe);
+        /* heap_c's pool holds blocks heap_a now lists: heap_a takes it. */
+        ray_heap_push_pending(heap_c);
+        ray_heap_drain_pending();
+        TEST_ASSERT_FMT(merge_lists_in_own_pools(heap_a),
+                        "%d idle heaps: heap_a lists a block outside its pools", idle);
 
-    /* Clean up heap_c. */
-    ray_tl_heap = heap_c;
-    ray_heap_destroy();
+        /* The idle heaps' live blocks, in pools heap_a holds now (or in an
+         * idle heap neither adopted). */
+        for (int i = 0; i < idle; i++) ray_free(kept[i]);
+    }
     ray_tl_heap = heap_a;
     PASS();
 }
