@@ -1380,7 +1380,6 @@ static ray_op_t* dag_bool_operand(ray_graph_t* g, ray_op_t* a, bool is_and) {
     case RAY_U8: case RAY_I16: case RAY_I32: case RAY_I64:
     case RAY_F32: case RAY_F64: case RAY_DATE: case RAY_TIME:
     case RAY_TIMESTAMP: case RAY_TIMESPAN: {
-        /* Node creation may realloc g->nodes: re-derive by id. */
         uint32_t a_id = a->id;
         ray_op_t* z = ray_const_i64(g, 0);
         if (!z) return NULL;
@@ -2943,12 +2942,6 @@ static ray_op_t* compile_const_str_expr(ray_graph_t* g, ray_t* expr) {
     return out;
 }
 
-/* Re-resolve a ray_op_t* by its stable node ID.  Use this whenever
- * a pointer to an op node has been held across another DAG-building
- * call (which may grow g->nodes via graph_alloc_node and invalidate
- * all previously-returned pointers).  The ID is stable; only the
- * backing address may change. */
-
 static int expr_contains_call_named(ray_t* expr, const char* name, size_t name_len);
 
 /* The RAY_EXTRACT_* field of a name bound to one of the temporal accessor
@@ -3170,8 +3163,7 @@ static bool in_set_names_global_value(ray_graph_t* g, ray_t* set) {
 
 
 /* Lower the arguments of an if chain (c1 r1 c2 r2 ... else), nargs odd and
- * >= 3, into nested OP_IF nodes.  Node creation may realloc g->nodes:
- * re-derive pointers from ids after compiling each arm.  The arms are
+ * >= 3, into nested OP_IF nodes.  The arms are
  * compiled under if_arm_depth, as the three-argument form's were. */
 static bool expr_one_value(ray_t* e, ray_t* tbl, int depth);
 
@@ -3870,11 +3862,8 @@ static ray_op_t* compile_expr_dag_node(ray_graph_t* g, ray_t* expr) {
             if (nf > 16) return NULL;                  /* too many formals */
             if (g->cexpr_env_top + (int)nf > 32) return NULL; /* env overflow */
 
-            /* Compile actuals in the CURRENT env, before pushing.
-             * Snapshot IDs, not pointers — g->nodes can realloc
-             * between successive compile_expr_dag calls so any
-             * raw ray_op_t* saved from an earlier iteration may
-             * dangle by the time we push it. */
+            /* Compile actuals in the CURRENT env, before pushing:
+             * the env holds ids. */
             uint32_t actual_ids[16];
             for (int64_t i = 0; i < nf; i++) {
                 ray_op_t* a = compile_expr_dag(g, elems[i + 1]);
@@ -40612,10 +40601,9 @@ by_dict_done:
     int64_t*   agg_names      = agg_k + aggs_max;
     dep_key_names             = agg_names + aggs_max;      /* [n_dep_keys] */
     dep_key_biases            = dep_key_names + n_dep_keys; /* [n_dep_keys] */
-    /* Node ids of key_ops / agg_ins / agg_ins2.  g->nodes grows by realloc
-     * as expressions compile, so a pointer taken from one compile is stale
-     * after the next; the ids are captured with each compile and the
-     * pointers re-resolved from them right before the group node is built. */
+    /* Node ids of key_ops / agg_ins / agg_ins2, captured with
+     * each compile; the pointers are resolved from them right before the
+     * group node is built. */
     uint32_t*  key_ids        = (uint32_t*)(dep_key_biases + n_dep_keys); /* [nk_max] */
     uint32_t*  agg_in_ids     = key_ids + nk_max;                         /* [aggs_max] */
     uint32_t*  agg_in2_ids    = agg_in_ids + aggs_max;                    /* [aggs_max] */
@@ -40775,7 +40763,6 @@ by_dict_done:
                         }
                         if (sp > 0) reorder_safe = 0;  /* truncated cost, not a proof */
                         if (!has_scan) { all_ok = 0; break; }
-                        /* Later conjunct compilation may grow g->nodes. */
                         compiled[i] = p->id;
                         cost[i] = c;
                     }
@@ -54063,7 +54050,7 @@ static ray_t* join_exec(ray_t** args, int64_t n, uint8_t join_type) {
         if (!name_str) { scratch_free(keyops_hdr); ray_graph_free(g); if (_bxk) ray_release(_bxk); return ray_error("domain", "join: unknown key symbol"); }
         lk[i] = ray_scan(g, ray_str_ptr(name_str));
         rk[i] = ray_scan(g, ray_str_ptr(name_str));
-        if (!lk[i] || !rk[i]) { scratch_free(keyops_hdr); ray_graph_free(g); if (_bxk) ray_release(_bxk); return ray_error("domain", "join: key column not found"); }
+        if (!lk[i] || !rk[i]) { scratch_free(keyops_hdr); if (_bxk) ray_release(_bxk); return ray_graph_free_err(g, "domain", "join: key column not found"); }
     }
 
     if (_bxk) ray_release(_bxk);
@@ -54071,7 +54058,7 @@ static ray_t* join_exec(ray_t** args, int64_t n, uint8_t join_type) {
     ray_op_t* jn = ray_join(g, left_node, lk, right_node, rk,
                            (uint32_t)nk, join_type);
     scratch_free(keyops_hdr);
-    if (!jn) { ray_graph_free(g); return ray_error("oom", NULL); }
+    if (!jn) return ray_graph_free_err(g, "oom", NULL);
 
     jn = ray_optimize(g, jn);
     ray_t* result = ray_execute(g, jn);
@@ -54204,14 +54191,14 @@ static ray_t* antijoin_impl(ray_t** args, int64_t n) {
         if (!name_str) { scratch_free(keyops_hdr); ray_graph_free(g); if (_bxk) ray_release(_bxk); return ray_error("domain", "antijoin: unknown key symbol"); }
         lk[i] = ray_scan(g, ray_str_ptr(name_str));
         rk[i] = ray_scan(g, ray_str_ptr(name_str));
-        if (!lk[i] || !rk[i]) { scratch_free(keyops_hdr); ray_graph_free(g); if (_bxk) ray_release(_bxk); return ray_error("domain", "antijoin: key column not found"); }
+        if (!lk[i] || !rk[i]) { scratch_free(keyops_hdr); if (_bxk) ray_release(_bxk); return ray_graph_free_err(g, "domain", "antijoin: key column not found"); }
     }
 
     if (_bxk) ray_release(_bxk);
 
     ray_op_t* jn = ray_antijoin(g, left_node, lk, right_node, rk, (uint32_t)nk);
     scratch_free(keyops_hdr);
-    if (!jn) { ray_graph_free(g); return ray_error("oom", NULL); }
+    if (!jn) return ray_graph_free_err(g, "oom", NULL);
 
     jn = ray_optimize(g, jn);
     ray_t* result = ray_execute(g, jn);
@@ -55383,7 +55370,7 @@ static ray_t* window_join_impl(ray_t** args, int64_t n, int mode) {
         ray_t* nm = ray_sym_str(eq_elems[i]->i64);
         if (!nm) { scratch_free(eqops_hdr); ray_graph_free(g); if (_bxeq) ray_release(_bxeq); return ray_error("domain", "window-join: unknown equality key symbol"); }
         eq_ops[i] = ray_scan(g, ray_str_ptr(nm));
-        if (!eq_ops[i]) { scratch_free(eqops_hdr); ray_graph_free(g); if (_bxeq) ray_release(_bxeq); return ray_error("domain", "window-join: equality key column not found"); }
+        if (!eq_ops[i]) { scratch_free(eqops_hdr); if (_bxeq) ray_release(_bxeq); return ray_graph_free_err(g, "domain", "window-join: equality key column not found"); }
         int8_t lct = join_i64_eq_key_type_of(left_tbl, eq_elems[i]->i64);
         int8_t rct = join_i64_eq_key_type_of(right_tbl, eq_elems[i]->i64);
         if (!join_i64_eq_key_supported(lct) ||
@@ -55401,7 +55388,7 @@ static ray_t* window_join_impl(ray_t** args, int64_t n, int mode) {
     ray_op_t* jn = ray_asof_join(g, left_node, right_node,
                                 time_op, eq_ops, (uint32_t)n_eq, 1);
     scratch_free(eqops_hdr);
-    if (!jn) { ray_graph_free(g); return ray_error("oom", NULL); }
+    if (!jn) return ray_graph_free_err(g, "oom", NULL);
 
     jn = ray_optimize(g, jn);
     ray_t* result = ray_execute(g, jn);
@@ -55503,7 +55490,7 @@ static ray_t* ray_asof_join_core(ray_t* keys_vec, ray_t* left_tbl, ray_t* right_
         ray_t* nm = ray_sym_str(eq_syms[i]->i64);
         if (!nm) { scratch_free(eqops_hdr); ray_graph_free(g); if (_bxk) ray_release(_bxk); return ray_error("domain", "asof-join: unknown equality key symbol"); }
         eq_ops[i] = ray_scan(g, ray_str_ptr(nm));
-        if (!eq_ops[i]) { scratch_free(eqops_hdr); ray_graph_free(g); if (_bxk) ray_release(_bxk); return ray_error("domain", "asof-join: equality key column not found"); }
+        if (!eq_ops[i]) { scratch_free(eqops_hdr); if (_bxk) ray_release(_bxk); return ray_graph_free_err(g, "domain", "asof-join: equality key column not found"); }
         /* The asof kernel reads equality keys through read_col_i64
          * (asof_eq_lread). Decline types it cannot represent instead of
          * returning silently corrupted matches. */
@@ -55523,7 +55510,7 @@ static ray_t* ray_asof_join_core(ray_t* keys_vec, ray_t* left_tbl, ray_t* right_
     ray_op_t* jn = ray_asof_join(g, left_node, right_node,
                                 time_op, eq_ops, (uint32_t)n_eq, 1);
     scratch_free(eqops_hdr);
-    if (!jn) { ray_graph_free(g); return ray_error("oom", NULL); }
+    if (!jn) return ray_graph_free_err(g, "oom", NULL);
 
     jn = ray_optimize(g, jn);
     ray_t* result = ray_execute(g, jn);

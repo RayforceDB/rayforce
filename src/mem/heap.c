@@ -3454,6 +3454,8 @@ extern void ray_nfo_line_cache_clear(void);
 extern void ray_try_trace_keys_clear(void);
 /* And the views of cells map gives its function (src/ops/collection.c). */
 extern void ray_iter_views_clear(void);
+/* And the node arrays kept for the next graphs (src/ops/graph.c). */
+extern void ray_graph_nodes_clear(void);
 
 void ray_heap_abandon(void) {
     ray_heap_t* h = ray_tl_heap;
@@ -3467,6 +3469,7 @@ void ray_heap_abandon(void) {
     ray_try_trace_keys_clear();
     ray_iter_views_clear();
     ray_parted_cache_clear();
+    ray_graph_nodes_clear();
 
     /* Take back whatever was freed to us while we ran, so the heap is
      * handed on with its memory on its freelists rather than on a list the
@@ -3502,6 +3505,7 @@ void ray_heap_destroy(void) {
     ray_try_trace_keys_clear();
     ray_iter_views_clear();
     ray_parted_cache_clear();
+    ray_graph_nodes_clear();
 
     /* FILE sym-domain string atoms used to live on the per-thread buddy
      * heap, requiring a drop here so the process-global cache never handed

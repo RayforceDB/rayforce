@@ -129,7 +129,7 @@ static void nth_element_i64(int64_t* a, int64_t lo, int64_t hi, int64_t k) {
 
 /* Build a one-op DAG over a single input vector and execute it. */
 #define AGG_VEC_VIA_DAG(x, ctor) do {                       \
-    ray_graph_t* g = ray_graph_new(NULL);                   \
+    ray_graph_t* g = ray_graph_new_small(NULL);              \
     if (!g) return ray_error("oom", NULL);                  \
     ray_op_t* in = ray_graph_input_vec(g, x);              \
     ray_op_t* op = ctor(g, in);                            \

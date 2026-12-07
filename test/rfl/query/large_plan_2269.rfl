@@ -1,0 +1,36 @@
+;; A query whose plan holds more than 4,096 nodes is planned and answers:
+;; its graph grows without moving (#2269).  With a
+;; where: such a select crashed, and without one it raised nyi.
+(set u (table [v k] (list [1 2 1024] [1 1 2])))
+;; (+ v v) written out to n levels: 2^n - 1 calls
+(set w (fn [n] (if (== n 0) "v" (do (let y (w (- n 1))) (format "(+ % %)" y y)))))
+(set q (fn [n s] (at (eval (parse (format "(select {r: % from: u%})" (w n) s))) 'r)))
+(q 10 " where: (> v 1)") -- [2048 1048576]
+(q 11 " where: (> v 1)") -- [4096 2097152]
+(q 12 " where: (> v 1)") -- [8192 4194304]
+(q 13 " where: (> v 1)") -- [16384 8388608]
+(q 11 "") -- [2048 4096 2097152]
+(q 12 "") -- [4096 8192 4194304]
+(at (eval (parse (format "(select {r: (sum %) from: u by: k})" (w 12)))) 'r) -- [12288 4194304]
+(at (eval (parse (format "(update {r: % from: u where: (> v 1)})" (w 12)))) 'r) -- [0Nl 8192 4194304]
+(count (eval (parse (format "(delete {from: u where: (> % 8192)})" (w 12))))) -- 2
+;; many outputs: past 2,048 the select crashed
+(set cols (fn [n e] (fold concat "" (map (fn [j] (format "a%: % " j (format e j))) (til n)))))
+(at (eval (parse (format "(select {% from: u})" (cols 1000 "(+ v %)")))) 'a999) -- [1000 1001 2023]
+(at (eval (parse (format "(select {% from: u})" (cols 2100 "(+ v %)")))) 'a2099) -- [2100 2101 3123]
+(eval (parse (format "(select {% from: u where: (> v 1)})" (cols 2100 "(+ v %)")))) !- limit
+;; a helper whose body is large
+(set hb (eval (parse (format "(fn [v] %)" (w 10)))))
+(at (select {a: (hb v) b: (hb k) c: (hb v) d: (hb k) e: (hb v) from: u where: (> v 1)}) 'e) -- [2048 1048576]
+;; the next query is planned as before
+(at (select {r: (+ v 1) from: u where: (> v 1)}) 'r) -- [3 1025]
+;; as many index columns or keys as the caller names
+(set P (table [k p v] (list [1 2] ['x 'y] [10 20])))
+(set L (table [k w] (list [1 2] [5 6])))
+(count (pivot P (take ['k] 4095) 'p 'v (fn [x] (sum x)))) -- 2
+(count (pivot P (take ['k] 5000) 'p 'v (fn [x] (sum x)))) -- 2
+(count (inner-join P L (take ['k] 5000))) -- 2
+(count (anti-join P L (take ['k] 5000))) -- 0
+;; a value stepped 6,000 times over
+(fold (fn [a j] (asc a)) [3 1 2] (til 6000)) -- [1 2 3]
+(sum (fold (fn [a j] (fills a)) [0 0 1] (til 6000))) -- 1

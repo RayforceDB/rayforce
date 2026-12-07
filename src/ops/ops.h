@@ -669,8 +669,7 @@ static inline bool agg_is_truth_agg(uint16_t op) {
 
 /* Sentinel node id for "no input".  Node id 0 is a valid node (the first
  * one allocated), so zero cannot mean "none" — use the max value.  All
- * graph edges are stable uint32 ids (indices into g->nodes), never raw
- * pointers, so g->nodes may realloc freely with no fixup. */
+ * graph edges are uint32 ids (indices into g->nodes), never raw pointers. */
 #define RAY_OP_NONE  ((uint32_t)0xFFFFFFFFu)
 
 /* Operation node (fits one cache line) */
@@ -792,15 +791,17 @@ typedef struct ray_op_ext {
 
 /* Operation graph */
 typedef struct ray_graph {
-    ray_op_t*       nodes;       /* array of op nodes (malloc'd) */
+    ray_op_t*       nodes;       /* array of op nodes; never moves (graph.c) */
     uint32_t       node_count;  /* number of nodes */
-    uint32_t       node_cap;    /* allocated capacity */
+    uint32_t       node_cap;    /* nodes it has memory for; grows in place */
+    uint32_t       node_max;    /* nodes it has address space for */
     ray_t*          table;       /* bound table (provides columns for OP_SCAN) */
     ray_t**         tables;      /* table registry (indexed by table_id) */
     uint16_t       n_tables;    /* number of registered tables */
     ray_op_ext_t**  ext_nodes;   /* tracked extended nodes for cleanup */
     uint32_t       ext_count;   /* number of extended nodes */
     uint32_t       ext_cap;     /* capacity of ext_nodes array */
+    uint32_t       ext_sorted;  /* ext_nodes known to lead in id order (opt.c) */
     ray_t*          selection;   /* RAY_SEL bitmap — lazy filter (NULL = all pass) */
     ray_t*          xbar_rows;   /* borrowed rowsel: the rows an xbar buckets when no
                                   * selection is installed (an update's where:);
@@ -828,10 +829,7 @@ typedef struct ray_graph {
      * entry, popped on exit.  Looked up BEFORE ray_scan so
      * formals shadow column names naturally.
      *
-     * Stores node IDs (uint32_t), not raw ray_op_t* — the
-     * g->nodes array is dynamically resized, so any realloc
-     * between push and lookup would dangle stored pointers.
-     * Lookup re-resolves &g->nodes[id] on every call. */
+     * Stores node ids: lookup resolves &g->nodes[id]. */
     struct {
         int64_t    sym;
         uint32_t   node_id;
@@ -1021,7 +1019,15 @@ bool ray_morsel_next(ray_morsel_t* m);
 
 /* ===== Operation Graph API ===== */
 
+/* The error of a builder that gave NULL: the graph's own, else oom, and the
+ * graph kept; or else `code`, and the graph freed. */
+ray_t* ray_graph_take_err(ray_graph_t* g);
+ray_t* ray_graph_free_err(ray_graph_t* g, const char* code, const char* msg);
+void ray_graph_nodes_clear(void);   /* this thread's kept node arrays */
 ray_graph_t* ray_graph_new(ray_t* tbl);
+/* For a plan known to be small, as a lazy value's, of which many live at
+ * once: at most 4,096 nodes, in a block of the heap. */
+ray_graph_t* ray_graph_new_small(ray_t* tbl);
 void        ray_graph_free(ray_graph_t* g);
 
 /* Source ops */

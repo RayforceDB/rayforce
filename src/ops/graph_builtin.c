@@ -341,7 +341,7 @@ ray_t* ray_graph_info_fn(ray_t* h) {
  * Algorithm wrappers — every one of them follows the same template:
  *   1. Unwrap the graph handle (and validate).
  *   2. Pull optional/positional algorithm parameters off args[].
- *   3. ray_graph_new(NULL) → builder → ray_execute → ray_graph_free.
+ *   3. ray_graph_new_small(NULL) → builder → ray_execute → ray_graph_free.
  *   4. Return the resulting table (or error verbatim).
  * -------------------------------------------------------------------------- */
 
@@ -383,7 +383,7 @@ ray_t* ray_graph_pagerank_fn(ray_t** args, int64_t n) {
         if (damping <= 0.0 || damping >= 1.0) return ray_error("domain", "graph.pagerank: damping must be in (0.0, 1.0)");
     }
 
-    ray_graph_t* g = ray_graph_new(NULL);
+    ray_graph_t* g = ray_graph_new_small(NULL);
     if (!g) return ray_error("oom", NULL);
     ray_op_t* op = ray_pagerank(g, rel, iters, damping);
     if (!op) { ray_graph_free(g); return ray_error("oom", NULL); }
@@ -398,7 +398,7 @@ ray_t* ray_graph_connected_fn(ray_t** args, int64_t n) {
     ray_rel_t* rel = graph_unwrap(args[0]);
     if (!rel) return ray_error("type", "graph.connected: expects a graph handle, got %s", args[0] ? ray_type_name(args[0]->type) : "null");
 
-    ray_graph_t* g = ray_graph_new(NULL);
+    ray_graph_t* g = ray_graph_new_small(NULL);
     if (!g) return ray_error("oom", NULL);
     ray_op_t* op = ray_connected_comp(g, rel);
     if (!op) { ray_graph_free(g); return ray_error("oom", NULL); }
@@ -437,7 +437,7 @@ ray_t* ray_graph_dijkstra_fn(ray_t** args, int64_t n) {
     const char* w_col = rel_weight_col_name(rel);
     if (!w_col) return ray_error("schema", "graph has no weight column");
 
-    ray_graph_t* g = ray_graph_new(NULL);
+    ray_graph_t* g = ray_graph_new_small(NULL);
     if (!g) return ray_error("oom", NULL);
     ray_op_t* src_op = ray_const_i64(g, src_id);
     ray_op_t* dst_op = (dst_id >= 0) ? ray_const_i64(g, dst_id) : NULL;
@@ -464,7 +464,7 @@ ray_t* ray_graph_louvain_fn(ray_t** args, int64_t n) {
         iters = (uint16_t)v;
     }
 
-    ray_graph_t* g = ray_graph_new(NULL);
+    ray_graph_t* g = ray_graph_new_small(NULL);
     if (!g) return ray_error("oom", NULL);
     ray_op_t* op = ray_louvain(g, rel, iters);
     if (!op) { ray_graph_free(g); return ray_error("oom", NULL); }
@@ -479,7 +479,7 @@ ray_t* ray_graph_degree_fn(ray_t** args, int64_t n) {
     ray_rel_t* rel = graph_unwrap(args[0]);
     if (!rel) return ray_error("type", "graph.degree: expects a graph handle, got %s", args[0] ? ray_type_name(args[0]->type) : "null");
 
-    ray_graph_t* g = ray_graph_new(NULL);
+    ray_graph_t* g = ray_graph_new_small(NULL);
     if (!g) return ray_error("oom", NULL);
     ray_op_t* op = ray_degree_cent(g, rel);
     if (!op) { ray_graph_free(g); return ray_error("oom", NULL); }
@@ -494,7 +494,7 @@ ray_t* ray_graph_topsort_fn(ray_t** args, int64_t n) {
     ray_rel_t* rel = graph_unwrap(args[0]);
     if (!rel) return ray_error("type", "graph.topsort: expects a graph handle, got %s", args[0] ? ray_type_name(args[0]->type) : "null");
 
-    ray_graph_t* g = ray_graph_new(NULL);
+    ray_graph_t* g = ray_graph_new_small(NULL);
     if (!g) return ray_error("oom", NULL);
     ray_op_t* op = ray_topsort(g, rel);
     if (!op) { ray_graph_free(g); return ray_error("oom", NULL); }
@@ -518,7 +518,7 @@ ray_t* ray_graph_dfs_fn(ray_t** args, int64_t n) {
         max_depth = (uint8_t)v;
     }
 
-    ray_graph_t* g = ray_graph_new(NULL);
+    ray_graph_t* g = ray_graph_new_small(NULL);
     if (!g) return ray_error("oom", NULL);
     ray_op_t* src_op = ray_const_i64(g, src_id);
     if (!src_op) { ray_graph_free(g); return ray_error("oom", NULL); }
@@ -535,7 +535,7 @@ ray_t* ray_graph_cluster_fn(ray_t** args, int64_t n) {
     ray_rel_t* rel = graph_unwrap(args[0]);
     if (!rel) return ray_error("type", "graph.cluster: expects a graph handle, got %s", args[0] ? ray_type_name(args[0]->type) : "null");
 
-    ray_graph_t* g = ray_graph_new(NULL);
+    ray_graph_t* g = ray_graph_new_small(NULL);
     if (!g) return ray_error("oom", NULL);
     ray_op_t* op = ray_cluster_coeff(g, rel);
     if (!op) { ray_graph_free(g); return ray_error("oom", NULL); }
@@ -557,7 +557,7 @@ ray_t* ray_graph_betweenness_fn(ray_t** args, int64_t n) {
         sample = (uint16_t)v;
     }
 
-    ray_graph_t* g = ray_graph_new(NULL);
+    ray_graph_t* g = ray_graph_new_small(NULL);
     if (!g) return ray_error("oom", NULL);
     ray_op_t* op = ray_betweenness(g, rel, sample);
     if (!op) { ray_graph_free(g); return ray_error("oom", NULL); }
@@ -579,7 +579,7 @@ ray_t* ray_graph_closeness_fn(ray_t** args, int64_t n) {
         sample = (uint16_t)v;
     }
 
-    ray_graph_t* g = ray_graph_new(NULL);
+    ray_graph_t* g = ray_graph_new_small(NULL);
     if (!g) return ray_error("oom", NULL);
     ray_op_t* op = ray_closeness(g, rel, sample);
     if (!op) { ray_graph_free(g); return ray_error("oom", NULL); }
@@ -596,7 +596,7 @@ ray_t* ray_graph_mst_fn(ray_t** args, int64_t n) {
     const char* w_col = rel_weight_col_name(rel);
     if (!w_col) return ray_error("schema", "graph has no weight column");
 
-    ray_graph_t* g = ray_graph_new(NULL);
+    ray_graph_t* g = ray_graph_new_small(NULL);
     if (!g) return ray_error("oom", NULL);
     ray_op_t* op = ray_mst(g, rel, w_col);
     if (!op) { ray_graph_free(g); return ray_error("oom", NULL); }
@@ -620,7 +620,7 @@ ray_t* ray_graph_random_walk_fn(ray_t** args, int64_t n) {
         walk_len = (uint16_t)v;
     }
 
-    ray_graph_t* g = ray_graph_new(NULL);
+    ray_graph_t* g = ray_graph_new_small(NULL);
     if (!g) return ray_error("oom", NULL);
     ray_op_t* src_op = ray_const_i64(g, src_id);
     if (!src_op) { ray_graph_free(g); return ray_error("oom", NULL); }
@@ -645,7 +645,7 @@ ray_t* ray_graph_k_shortest_fn(ray_t** args, int64_t n) {
     const char* w_col = rel_weight_col_name(rel);
     if (!w_col) return ray_error("schema", "graph has no weight column");
 
-    ray_graph_t* g = ray_graph_new(NULL);
+    ray_graph_t* g = ray_graph_new_small(NULL);
     if (!g) return ray_error("oom", NULL);
     ray_op_t* src_op = ray_const_i64(g, src_id);
     ray_op_t* dst_op = ray_const_i64(g, dst_id);
@@ -677,7 +677,7 @@ ray_t* ray_graph_shortest_path_fn(ray_t** args, int64_t n) {
         max_depth = (uint8_t)v;
     }
 
-    ray_graph_t* g = ray_graph_new(NULL);
+    ray_graph_t* g = ray_graph_new_small(NULL);
     if (!g) return ray_error("oom", NULL);
     ray_op_t* src_op = ray_const_i64(g, src_id);
     ray_op_t* dst_op = ray_const_i64(g, dst_id);
@@ -705,7 +705,7 @@ ray_t* ray_graph_expand_fn(ray_t** args, int64_t n) {
         direction = (uint8_t)v;
     }
 
-    ray_graph_t* g = ray_graph_new(NULL);
+    ray_graph_t* g = ray_graph_new_small(NULL);
     if (!g) return ray_error("oom", NULL);
     /* OP_EXPAND consumes a src-nodes vector input.  Pack the single seed
      * into a 1-element vec so the execution path matches multi-seed use. */
@@ -756,7 +756,7 @@ ray_t* ray_graph_var_expand_fn(ray_t** args, int64_t n) {
             return ray_error("nyi", "graph.var-expand: track-path is not supported (only start/end/depth endpoints are returned); pass track-path=false");
     }
 
-    ray_graph_t* g = ray_graph_new(NULL);
+    ray_graph_t* g = ray_graph_new_small(NULL);
     if (!g) return ray_error("oom", NULL);
     ray_t* seed_vec = ray_vec_from_raw(RAY_I64, &src_id, 1);
     if (!seed_vec || RAY_IS_ERR(seed_vec)) {

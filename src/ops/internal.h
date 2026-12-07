@@ -1145,7 +1145,7 @@ static inline bool pool_cancelled(ray_pool_t* pool) {
 ray_op_ext_t* graph_alloc_ext_node_ex(ray_graph_t* g, size_t extra);
 
 /* Allocate a plain 32-byte node, growing g->nodes if needed.  Defined in
- * graph.c.  Shared with opt.c (no second copy of the realloc logic). */
+ * graph.c.  Shared with opt.c (no second copy of the growth logic). */
 ray_op_t* graph_alloc_node(ray_graph_t* g);
 
 /* Compile a Rayfall AST sub-expression to a DAG node.  Defined in
@@ -1177,9 +1177,8 @@ static inline ray_op_ext_t* find_ext(ray_graph_t* g, uint32_t node_id) {
 }
 
 /* Resolve a node id to its ray_op_t* in g->nodes.  Returns NULL for the
- * RAY_OP_NONE sentinel.  Node ids are stable indices, so the returned
- * pointer is only valid until the next g->nodes realloc — never store it
- * across a node allocation; re-resolve from the id instead. */
+ * RAY_OP_NONE sentinel.  The array grows in place, so the
+ * pointer is good as long as the graph (#2269). */
 static inline ray_op_t* op_node(ray_graph_t* g, uint32_t id) {
     return id == RAY_OP_NONE ? NULL : &g->nodes[id];
 }

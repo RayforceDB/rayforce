@@ -152,6 +152,13 @@ typedef void (*ray_thread_fn)(void* arg);
  * -------------------------------------------------------------------------- */
 void* ray_vm_alloc(size_t size);
 void  ray_vm_free(void* ptr, size_t size);
+/* An array that grows in place: address space for `size` bytes, of which the
+ * first `n` can be used once committed (again with a larger n to grow), zero
+ * until written.  Only committed bytes count as memory.  Where address space
+ * cannot be held apart from memory (WASM), reserving takes the memory. */
+void* ray_vm_reserve(size_t size);
+bool  ray_vm_commit(void* ptr, size_t was, size_t n);
+void  ray_vm_unreserve(void* ptr, size_t size, size_t committed);
 void* ray_vm_map_file(const char* path, size_t* out_size);
 /* The identity of a mapped file, read from the descriptor the mapping was
  * made from (not the path, which may name another file by now): inode,
