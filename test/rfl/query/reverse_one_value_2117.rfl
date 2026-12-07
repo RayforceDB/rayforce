@@ -1,0 +1,71 @@
+;; #2117: a reverse, asc or desc of one value in a query gives the value
+;; itself, as the builtin does; a constant spreads to every row as the
+;; constant written alone does, and an aggregate's value is one row, as
+;; the aggregate alone is
+(set t (table [v w] (list [1 2 3 4] [5 6 7 8])))
+(at (select {r: 5 from: t}) 'r) -- [5 5 5 5]
+(at (select {r: (reverse 5) from: t}) 'r) -- [5 5 5 5]
+(at (select {r: (asc 5) from: t}) 'r) -- [5 5 5 5]
+(at (select {r: (desc 5) from: t}) 'r) -- [5 5 5 5]
+(at (select {r: (desc (at [5 6] 0)) from: t}) 'r) -- [5 5 5 5]
+(at (select {r: (asc (at [5 6] 0)) from: t}) 'r) -- [5 5 5 5]
+(at (select {r: (reverse "ab") from: t}) 'r) -- ["ab" "ab" "ab" "ab"]
+(at (select {r: (reverse 2.5) from: t}) 'r) -- [2.5 2.5 2.5 2.5]
+;; beside a column, before or after it
+(select {v: v r: (reverse 5) from: t}) -- (table [v r] (list [1 2 3 4] [5 5 5 5]))
+(select {r: (reverse 5) v: v from: t}) -- (table [r v] (list [5 5 5 5] [1 2 3 4]))
+(at (select {r: (reverse 5) from: t where: (> v 2)}) 'r) -- [5 5]
+(at (update {r: (reverse 5) from: t}) 'r) -- [5 5 5 5]
+;; an aggregate's one value
+(at (select {r: (sum v) from: t}) 'r) -- [10]
+(at (select {r: (reverse (sum v)) from: t}) 'r) -- [10]
+(at (select {r: (asc (sum v)) from: t}) 'r) -- [10]
+(at (select {r: (desc (max v)) from: t}) 'r) -- [4]
+(at (select {r: (reverse (first v)) from: t}) 'r) -- [1]
+(at (select {r: (reverse (sum v)) from: t where: (> v 1)}) 'r) -- [9]
+(select {v: v r: (reverse (sum v)) from: t}) -- (table [v r] (list [1 2 3 4] [10 10 10 10]))
+(at (update {r: (reverse (sum v)) from: t}) 'r) -- [10 10 10 10]
+(at (select {r: (reverse 5) from: t by: w}) 'r) -- [5 5 5 5]
+;; a vector keeps its order rule
+(at (select {r: (reverse v) from: t}) 'r) -- [4 3 2 1]
+(at (select {r: (asc (reverse v)) from: t}) 'r) -- [1 2 3 4]
+;; the builtin known by its function, whatever its name, and a helper as
+;; its body written in place
+(set rv reverse)
+(at (select {r: (rv 5) from: t}) 'r) -- [5 5 5 5]
+(set ds desc)
+(at (select {r: (ds (sum v)) from: t}) 'r) -- [10]
+(set f (fn [x] (reverse x)))
+(at (select {r: (f 5) from: t}) 'r) -- [5 5 5 5]
+(at (select {r: ((fn [x] (asc x)) 5) from: t}) 'r) -- [5 5 5 5]
+;; a column named like the verb is the column
+(set tr (table [reverse v] (list [1 2 3 4] [5 6 7 8])))
+(at (select {r: (+ reverse 1) from: tr}) 'r) -- [2 3 4 5]
+;; a helper with a let is left as written where its body holds a reverse,
+;; asc or desc of a value not known to be a vector, as on dev (#2112): the
+;; call answers as the direct call, its one value spread
+(set hl (fn [x] (let y 2) (reverse (+ x y))))
+(at (select {r: (hl 3) from: t}) 'r) -- [5 5 5 5]
+(set hs (fn [x] (let y 2) (asc (sum x))))
+(at (select {r: (hs v) from: t}) 'r) -- [10 10 10 10]
+(hs [1 2 3 4]) -- 10
+(set T (table [v s x g] (list [4 2 3 1] ['d 'b 'c 'a] (list "q" "r" "s" "t") [1 2 1 2])))
+(set HL (fn [x] (let y 2) (desc (first x))))
+(set HE (fn [x] (let y (+ 0 1)) (asc (sum x))))
+(at (select {r: (HE 5) from: T}) 'r) -- [5 5 5 5]
+(at (select {r: (HE (at [5 6] 0)) a: v from: T}) 'r) -- [5 5 5 5]
+(at (update {r: (HE (sum v)) from: T}) 'r) -- [10 10 10 10]
+(at (select {r: (HL [5 6]) from: T}) 'r) -- [5 5 5 5]
+(at (select {r: (HL x) from: T by: g}) 'r) -- ["q" "r"]
+(at (select {r: (HL "ab") from: T by: g}) 'r) -- ["a" "a"]
+(at (select {r: (HE "ab") from: T by: g}) 'r) -- ["ab" "ab"]
+;; the by: key is left as it was: a key of one value is a length error
+;; there, and such a call keeps its answer and count
+(set her (fn [x] (set cnt (+ cnt 1)) (reverse (+ x 2))))
+(do (set cnt 0) (list (count (select {n: (count v) from: t by: (her 3)})) cnt)) -- (list 1 4)
+(do (set cnt 0) (list (count (select {n: (count v) from: t by: {k: (her 3)}})) cnt)) -- (list 1 4)
+(count (select {n: (count v) from: t by: {k: (hl 3)}})) !- length
+;; a min or max of two values, one value too, spreads as before
+(at (select {v: v r: (min 1 2) from: t}) 'r) -- [1 1 1 1]
+(at (select {r: (min 1 2) from: t}) 'r) -- [1 1 1 1]
+(at (select {v: v r: (max 5 (at [7 8] 0)) from: t}) 'r) -- [7 7 7 7]

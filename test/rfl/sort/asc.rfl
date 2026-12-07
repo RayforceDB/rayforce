@@ -23,12 +23,13 @@ N -- (sum (<= (at S (til N)) (at S (+ 1 (til N)))))
 ;; idempotent
 (asc (asc V)) -- (asc V)
 
-;; OP_ASC vector-input guard: a lazy chain whose previous op is an
-;; aggregator (SUM, MAX) yields a scalar when materialised; the
-;; subsequent OP_ASC executor must reject the non-vec input rather
-;; than dispatching to asc_vec_eager.  Covers exec.c L1061.
-(asc (sum [1 2 3 4])) !- type
-(asc (max [1 2 3 4])) !- type
+;; a lazy chain whose previous op is an aggregator (SUM, MAX) yields an
+;; atom when materialised; OP_ASC gives it back, as (asc 10) does, never
+;; dispatching it to asc_vec_eager.  It was a type error until #2117: the
+;; chain answers as the builtin on the same value
+(asc (sum [1 2 3 4])) -- 10
+(asc (max [1 2 3 4])) -- 4
+(asc 10) -- 10
 
 ;; ──────────────────────────────────────────────────────────────────
 ;; Float / negatives / mixed
