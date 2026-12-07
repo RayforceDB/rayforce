@@ -1,0 +1,93 @@
+;; A select answers a lambda call as its body written in place (#2142), in
+;; the shapes #2126 left: an if whose one-value condition is a lambda call
+;; (with or without parameters, in place or named), and a lambda with no
+;; parameters whose body applies a verb to an aggregate or is a running
+;; call.  Each line sits beside its body written in place and its twin with
+;; one parameter.
+(set T (table [i y k] (list [3 1 4 1] ['p 'q 'p 'q] [1 2 1 2])))
+(set g (fn [] (== (first y) 'q)))
+(set g1 (fn [z] (== (first y) 'q)))
+
+;; 1. an if whose condition is a lambda call: one value, the arm it takes
+(at (select {r: (if (== (first y) 'q) (til 4) i) from: T}) 'r) -- [3 1 4 1]
+(at (select {r: (if ((fn [] (== (first y) 'q))) (til 4) i) from: T}) 'r) -- [3 1 4 1]
+(at (select {r: (if ((fn [z] (== (first y) 'q)) 0) (til 4) i) from: T}) 'r) -- [3 1 4 1]
+(at (select {r: (if (g) (til 4) i) from: T}) 'r) -- [3 1 4 1]
+(at (select {r: (if (g1 0) (til 4) i) from: T}) 'r) -- [3 1 4 1]
+(at (update {r: (if (g) (til 4) i) from: T}) 'r) -- [3 1 4 1]
+(at (select {r: (if (g) (til 4) i) from: T}) 'r) -- (at (select {r: (if (== (first y) 'q) (til 4) i) from: T}) 'r)
+
+;; 2. a verb applied to an aggregate in a lambda with no parameters
+(set tc (fn [] (til (count i))))
+(set tc1 (fn [w] (til (count i))))
+(at (select {r: (til (count i)) from: T}) 'r) -- [0 1 2 3]
+(at (select {r: (tc) from: T}) 'r) -- [0 1 2 3]
+(at (select {r: (tc1 0) from: T}) 'r) -- [0 1 2 3]
+(at (select {r: ((fn [] (til (count i)))) from: T}) 'r) -- [0 1 2 3]
+(at (select {r: (tc) from: T where: (> i 1)}) 'r) -- [0 1]
+(at (select {r: (til (count i)) from: T where: (> i 1)}) 'r) -- [0 1]
+(set h2 (fn [] (sum (reverse i))))
+(set h21 (fn [w] (sum (reverse i))))
+(at (select {r: (sum (reverse i)) from: T}) 'r) -- [9]
+(at (select {r: (h2) from: T}) 'r) -- [9]
+(at (select {r: (h21 0) from: T}) 'r) -- [9]
+(at (select {a: i r: (h2) from: T}) 'r) -- [9 9 9 9]
+(at (select {r: (h2) from: T where: (> i 1)}) 'r) -- [7]
+(at (select {r: (h2) from: T where: (> i 9)}) 'r) -- [0]
+(at (select {r: (sum (reverse i)) from: T where: (> i 9)}) 'r) -- [0]
+
+;; an enlist in such a helper answers as its twin and as update; the body
+;; written alone keeps one value, a split filed as #2166
+(set e0 (fn [] (enlist (count i))))
+(set e1 (fn [w] (enlist (count i))))
+(at (select {r: (e0) from: T}) 'r) -- [4 4 4 4]
+(at (select {r: (e1 0) from: T}) 'r) -- [4 4 4 4]
+(at (update {r: (e0) from: T}) 'r) -- [4 4 4 4]
+(at (select {a: i r: (enlist (count i)) from: T}) 'r) -- [4 4 4 4]
+(at (select {r: (e0) from: T where: (> i 1)}) 'r) -- [2 2]
+(at (select {r: (e1 0) from: T where: (> i 1)}) 'r) -- [2 2]
+(at (select {r: (e0) from: T where: (> i 9)}) 'r) -- (at (select {r: (e1 0) from: T where: (> i 9)}) 'r)
+(at (select {r: (enlist (count i)) from: T}) 'r) -- [4]
+(at (select {r: (enlist (count i)) from: T where: (> i 1)}) 'r) -- [2]
+(at (select {r: (enlist (count i)) from: T where: (> i 9)}) 'r) -- [0]
+
+;; 3. a running call in a helper with no parameters
+(set U (table [i y] (list [3 1 4 1 5 9] ['p 'q 'p 'q 'p 'q])))
+(set pm (fn [] (prior - i)))
+(set pm1 (fn [x] (prior - x)))
+(set ms (fn [] (msum 2 i)))
+(at (select {r: (prior - i) from: U}) 'r) -- [0 -2 3 -3 4 4]
+(at (select {r: (pm) from: U}) 'r) -- [0 -2 3 -3 4 4]
+(at (select {r: (pm1 i) from: U}) 'r) -- [0 -2 3 -3 4 4]
+(at (update {r: (pm) from: U}) 'r) -- [0 -2 3 -3 4 4]
+(at (select {r: (pm) from: U where: (> i 1)}) 'r) -- [0 3 4 4]
+(at (select {r: (prior - i) from: U where: (> i 1)}) 'r) -- [0 3 4 4]
+(at (select {r: (+ 0 (ms)) from: U where: (> i 1)}) 'r) -- [3 5 6 14]
+(at (select {r: (+ 0 (ms)) by: y from: U}) 'r) -- (list [3 5 6] [4 5 14])
+(at (select {r: (+ 0 (msum 2 i)) by: y from: U}) 'r) -- (list [3 5 6] [4 5 14])
+(at (select {r: (sum (ms)) by: y from: U}) 'r) -- [14 23]
+(at (select {r: (sum (pm)) by: k from: T}) 'r) -- [3 -5]
+(at (select {r: (sum (prior - i)) by: k from: T}) 'r) -- [3 -5]
+
+;; an atom as the parameter list is not a lambda with no parameters: as
+;; written, per row
+(at (select {r: ((fn 0 (til (count i)))) from: T}) 'r) -- (list [0] [0] [0] [0])
+(set ta (fn 0 (prior - i)))
+(select {r: (ta) from: U}) !- type
+
+;; a running call is read from a helper with one statement made by no other
+;; function: one with two statements, or a closure, answers as its twin, as
+;; on dev (where the twin and the body written in place differ, that split
+;; is not this issue's)
+(set hc (fn [] (msum 2 i) (prior - i)))
+(set hc1 (fn [o] (msum 2 i) (prior - i)))
+(at (select {r: (+ 0 (hc)) from: T by: y}) 'r) -- (list [0 1] [0 0])
+(at (select {r: (+ 0 (hc1 0)) from: T by: y}) 'r) -- (list [0 1] [0 0])
+(select {r: (hc) from: T}) !- type
+(select {r: (hc1 0) from: T}) !- type
+(set mc ((fn [n] (fn [] (msum n i))) 2))
+(set mc1 ((fn [n] (fn [o] (msum n i))) 2))
+(select {r: (mc) from: T}) !- type
+(select {r: (mc1 0) from: T}) !- type
+(select {r: (mc) from: T where: (> i 1)}) !- type
+(select {r: (mc1 0) from: T where: (> i 1)}) !- type
