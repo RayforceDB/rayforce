@@ -1049,6 +1049,26 @@ Expressions over aggregates work with any number of keys and with binary aggrega
 (select {from: trades r2: (pow (pearson_corr price size) 2) by: {sym: sym}})
 ```
 
+In a `select`, the outer expression runs once over all the groups' values,
+so a vector beside an aggregate there (a global, a parameter or a literal)
+is matched element by element to the groups. A vector as long as the groups
+is read per group, its first value with the first group. A vector of any
+other length is a `length` error: more or fewer values than groups, a
+vector as long as the table, a one-value vector, or any non-empty vector
+over an empty table. An `and` or an `or` whose operand is such an expression follows
+the same rule
+([#2137](https://github.com/RayforceDB/rayforce/issues/2137)). Over two
+rows each of groups `1`, `2`, `3`, with `x` `[1 2 3 4 5 6]` and `G` `[1 2 3]`:
+
+```lisp
+(at (select {r: (+ G (max x)) from: t by: k}) 'r)                    ; [3 6 9]
+(at (select {r: (and true (== (+ G (max x)) 6)) from: t by: k}) 'r)  ; [false true false]
+(at (select {r: (+ G (max x)) from: t where: (< x 3) by: k}) 'r)     ; error: length, one group
+```
+
+The rule is `select`'s. `update` with `by:` reads such a vector
+differently, see [#2158](https://github.com/RayforceDB/rayforce/issues/2158).
+
 A `by:` name that reads no column — a lambda parameter or a `let` (which
 hides a column of its name), or a global holding a vector — groups by the
 values it holds, under its own name. It must hold one value per row of the
