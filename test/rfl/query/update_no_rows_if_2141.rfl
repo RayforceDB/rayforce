@@ -126,8 +126,7 @@ cnt2141 -- 0
 (update {s: (if (asc i) f 'a) from: T}) !- type
 (at (update {s: (if (asc i) f 'a) from: E}) 's) -- (take ['a] 0)
 ;; an arm the planner gives no type before a row, such as an empty list,
-;; and a chain with no fallback, keep the type error the empty list raises,
-;; as over rows
+;; keeps the type error the empty list raises, as over rows
 (update {i: (if (asc i) (list) 0) from: T}) !- type
 (update {i: (if (asc i) (list) 0) from: E}) !- type
 (update {i: (if (asc i) (list) 1) from: T}) !- type
@@ -135,11 +134,146 @@ cnt2141 -- 0
 (update {s: (if (not s) (list) 0) from: T}) !- type
 (update {s: (if (not s) (list) 0) from: E}) !- type
 (update {i: (if (asc i) f (list)) from: E}) !- type
-(update {s: (if (> i 1) 1 2 0) from: T}) !- type
-(update {s: (if (> i 1) 1 2 0) from: E}) !- type
+;; An if with no fallback (#2164): a row that takes no arm stores the I64
+;; 0, and which arm a row takes, or none, its values choose; the rows do
+;; not type the arms.  Over no rows the column keeps its type and holds no
+;; row, after the first condition's error.
+(at (update {i: (if (not s) 1) from: T}) 'i) -- [0 0 0]
+(at (update {i: (if (not s) 1) from: E}) 'i) -- (take [0] 0)
+(at (update {f: (if (not s) 1) from: E}) 'f) -- (take [0.0] 0)
+(at (update {i: (if (> i 1) 7) from: T}) 'i) -- [0 7 7]
+(at (update {i: (if (> i 1) 7) from: E}) 'i) -- (take [0] 0)
+(at (update {i: (if (> i 1) 7 (> i 0) 8) from: E}) 'i) -- (take [0] 0)
+(at (update {i: (if (> i 1) 7) from: E where: (> i 0)}) 'i) -- (take [0] 0)
+;; an arm of a type the column does not take raises only for a row taking it
+(at (update {i: (if (> i 9) 'a) from: T}) 'i) -- [0 0 0]
+(update {i: (if (> i 0) 'a) from: T}) !- type
+(at (update {i: (if (> i 9) 'a) from: E}) 'i) -- (take [0] 0)
+(at (update {s: (if (> i 0) 'a) from: T}) 's) -- ['a 'a 'a]
+(update {s: (if (> i 1) 'a) from: T}) !- type
+(at (update {s: (if (> i 1) 'a) from: E}) 's) -- (take ['a] 0)
 (update {s: (if (> i 1) 'a 2 'b) from: T}) !- type
 (update {s: (if (> i 1) 'a 2 'b) from: E}) !- type
-(update {i: (if (not s) 1) from: E}) !- type
+(at (update {i: (if (> i 9) f) from: T}) 'i) -- [0 0 0]
+(at (update {i: (if (> i 9) f) from: E}) 'i) -- (take [0] 0)
+;; the first condition's error is the rows', and raised
+(update {i: (if (distinct i) 7) from: T}) !- type
+(update {i: (if (distinct i) 7) from: E}) !- type
+;; when neither the 0 nor any arm is of a type the column takes, every
+;; row raises, and so does the query over no rows
+(update {s: (if (> i 1) 1 2 0) from: T}) !- type
+(update {s: (if (> i 1) 1 2 0) from: E}) !- type
+(update {s: (if (> i 1) 1 (> i 0) 0) from: T}) !- type
+(update {s: (if (> i 1) 1 (> i 0) 0) from: E}) !- type
+(update {s: (if (> i 1) 2.5) from: E}) !- type
+;; each arm is typed by its value: a column's name by its column, a call
+;; by the type it compiles to over the table; an empty list is no atom
+(update {s: (if (> i 1) i) from: T}) !- type
+(update {s: (if (> i 99) i) from: T}) !- type
+(update {s: (if (> i 1) i) from: E}) !- type
+(update {d: (if (> i 1) (+ f 1)) from: T}) !- type
+(update {d: (if (> i 1) (+ f 1)) from: E}) !- type
+(update {b: (if (> i 1) f) from: E}) !- type
+(update {s: (if (> i 1) (list)) from: T}) !- type
+(update {s: (if (> i 1) (list)) from: E}) !- type
+(at (update {s: (if (> i 0) s) from: T}) 's) -- ['x 'y 'z]
+(at (update {s: (if (> i 1) s) from: E}) 's) -- (take ['a] 0)
+(at (update {c: (if (> i 1) c) from: E}) 'c) -- (at E 'c)
+(at (update {d: (if (> i 1) d) from: E}) 'd) -- (take [2024.01.01] 0)
+(at (update {f: (if (> i 1) (+ f 1)) from: E}) 'f) -- (take [0.0] 0)
+;; a quoted symbol is what the rows read: a SYM, and a column's name the
+;; column, as 'b reads the B8 column b
+(at (update {r: 'b from: T}) 'r) -- [true false true]
+(update {c: (if (> i 1) 'a) from: T}) !- type
+(update {c: (if (> i 1) 'a) from: E}) !- type
+(update {c: (if (> i 1) 'b) from: T}) !- type
+(update {c: (if (> i 1) 'b) from: E}) !- type
+(update {c: (if (> i 1) 'a (> i 2) 'b) from: E}) !- type
+(update {s: (if (> i 0) 'b) from: T}) !- type
+(update {s: (if (> i 1) 'b) from: E}) !- type
+(at (update {s: (if (> i 0) 'a) from: T}) 's) -- ['a 'a 'a]
+(at (update {s: (if (> i 1) 'a) from: E}) 's) -- (take ['a] 0)
+(at (update {b: (if (> i 0) 'b) from: T}) 'b) -- [true false true]
+(at (update {b: (if (> i 1) 'b) from: E}) 'b) -- (take [true] 0)
+;; the if is the special form by the value its name holds: a parameter
+;; named if bound to a lambda is that lambda, whose empty list over no rows
+;; keeps the type error, as over rows its call raises
+((fn [if] (update {i: (if (> i 1) 7) from: T})) (fn [c a] (list))) !- length
+((fn [if] (update {i: (if (> i 1) 7) from: E})) (fn [c a] (list))) !- type
+((fn [] (do (let if (fn [c a] (list))) (update {i: (if (> i 1) 7) from: E})))) !- type
+;; a global bound to if is the if (#2156), without a fallback too
+(set gif2164 if)
+(at (update {i: (gif2164 (> i 1) 7) from: T}) 'i) -- [0 7 7]
+(at (update {i: (gif2164 (> i 1) 7) from: E}) 'i) -- (take [0] 0)
+(update {s: (gif2164 (> i 1) 7) from: E}) !- type
+;; a first condition of one value takes one arm for every row: as before
+(update {i: (if true 'a (> i 2) 'b) from: T}) !- type
+(update {i: (if true 'a (> i 2) 'b) from: E}) !- type
+(update {i: (if true (list)) from: E}) !- length
+;; so does one that reads no column
+(update {i: (if (list 1) (list)) from: T}) !- length
+(update {i: (if (list 1) (list)) from: E}) !- length
+(at (update {i: (if (list 1) 7) from: T}) 'i) -- [7 7 7]
+(at (update {i: (if (list 1) 7) from: E}) 'i) -- (take [0] 0)
+(update {s: (if (list 1) (list)) from: E}) !- length
+(set V2164 [7 8])
+(update {i: (if V2164 (list)) from: T}) !- length
+(update {i: (if V2164 (list)) from: E}) !- length
+(update {i: (if V2164 (til i)) from: E}) !- type
+;; a later condition of one value for every row keeps the error too: a
+;; true one is a fallback in all but form, so no row stores the 0
+(update {i: (if (> i 1) 'a true 'b) from: T}) !- type
+(update {i: (if (> i 1) 'a true 'b) from: E}) !- type
+(update {i: (if (> i 1) 'a true 'b) from: E where: (> i 0)}) !- type
+(update {i: (if (> i 1) 'a 2 'b) from: E}) !- type
+(update {i: (if (> i 1) 2.5 true 1.5) from: T}) !- type
+(update {i: (if (> i 1) 2.5 true 1.5) from: E}) !- type
+(set K2164 1)
+(update {i: (if (> i 1) 'a K2164 'b) from: E}) !- type
+(update {i: (if (> i 1) 'a (> 2 1) 'b) from: E}) !- type
+(update {i: (if (> i 1) 'a (> i 0) 'b true 'c) from: E}) !- type
+;; and so does a later condition that gives a list, which every row takes
+(update {i: (if (> i 1) 'a (list i) 'b) from: T}) !- type
+(update {i: (if (> i 1) 'a (list i) 'b) from: E}) !- type
+(at (update {i: (if (> i 9) 'a (> i 8) 'b) from: T}) 'i) -- [0 0 0]
+(at (update {i: (if (> i 9) 'a (> i 8) 'b) from: E}) 'i) -- (take [0] 0)
+;; the answer needs a first condition known to give each row one atom: a
+;; boolean vector, which every row refuses, keeps the error
+(update {i: (if (in [1 2 3] i) 7) from: T}) !- domain
+(update {i: (if (in [1 2 3] i) 7) from: E}) !- type
+(update {i: (if (> i V2164) 7) from: T}) !- domain
+(update {i: (if (> i V2164) 7) from: E}) !- type
+((fn [k] (update {i: (if (> i k) 7) from: E})) V2164) !- type
+(at ((fn [k] (update {i: (if (> i k) 7) from: E})) 1) 'i) -- (take [0] 0)
+;; so does a list, which every row takes, so that no row stores the 0
+(update {i: (if (list i) 'a) from: T}) !- type
+(update {i: (if (list i) 'a) from: E}) !- type
+(update {i: (if (concat i 1) 'a) from: E}) !- type
+(update {i: (if (fill i 1) 'a) from: T}) !- type
+(update {i: (if (fill i 1) 'a) from: E}) !- type
+;; a parameter named like a column is read in its place
+(update {i: ((fn [i] (if (> i 1) 'a)) 5) from: E}) !- type
+((fn [i] (update {i: (if (> i 1) 'a) from: T})) 5) !- type
+((fn [i] (update {i: (if (> i 1) 'a) from: E})) 5) !- type
+;; a name holding a vector is no atom as an arm either
+(set VS2164 ['p 'q])
+(update {s: (if (> i 0) VS2164) from: T}) !- type
+(update {s: (if (> i 0) VS2164) from: E}) !- type
+(set AS2164 'p)
+(at (update {s: (if (> i 0) AS2164) from: T}) 's) -- ['p 'p 'p]
+(at (update {s: (if (> i 0) AS2164) from: E}) 's) -- (take ['a] 0)
+;; a condition the probe does not run keeps the type error
+(at (update {i: (if (at D2141 s) 1) from: T}) 'i) -- [1 1 1]
+(update {i: (if (at D2141 s) 1) from: E}) !- type
+;; With a fallback, an arm that reads a column, and a condition after the
+;; first, are run only for a row whose values reach them, and the rows
+;; whose values do not answer; over no rows nothing is run (#2052, #2164).
+(at (update {i: (if (> (asc i) 99) f 0) from: T}) 'i) -- [0 0 0]
+(update {i: (if (asc i) f 0) from: T}) !- type
+(at (update {i: (if (asc i) f 0) from: E}) 'i) -- (take [0] 0)
+(at (update {i: (if (> i 0) 1 (distinct i) 2 0) from: T}) 'i) -- [1 1 1]
+(update {i: (if (> i 99) 1 (distinct i) 2 0) from: T}) !- type
+(at (update {i: (if (> i 99) 1 (distinct i) 2 0) from: E}) 'i) -- (take [0] 0)
 ;; not an if run row by row: an empty list that reads no column is the
 ;; same value over rows, where it has no value for them: length
 (update {i: (list) from: T}) !- length
