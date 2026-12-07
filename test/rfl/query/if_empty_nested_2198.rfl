@@ -1,0 +1,68 @@
+;; A select over no rows of an `if` whose conditions are each one value for
+;; the whole column answers as the direct call (#2134) in three more
+;; spellings (#2198): the `if` one call down, as an argument of an
+;; elementwise builtin; an `if` with no fallback; and a helper with an
+;; effect in an arm, which the planner does not write in place.  The per-row
+;; pass read no row, so each gave () and ran nothing.
+
+(set T (table [i y] (list [3 1 4 1] ['p 'q 'p 'q])))
+(set TE (take T 0))
+
+;; One call down: the output evaluated once over the empty columns, its
+;; value shaped as beside a valid arm in the if's place.
+(+ 1 (if (> (count (at TE 'i)) 99) (at (at TE 'i) "zq9") 1.5)) -- 2.5
+(at (select {r: (+ 1 (if (> (count i) 99) (at i "zq9") 1.5)) from: TE}) 'r) -- [2.5]
+(at (select {r: (+ 1 (if (> (count i) 99) i 1.5)) from: TE}) 'r) -- [2.5]
+(at (select {r: (neg (if (> (count i) 99) (at i "zq9") 1.5)) from: TE}) 'r) -- [-1.5]
+(at (select {r: (+ (count i) (if (> (count i) 99) (at i "zq9") 1.5)) from: TE}) 'r) -- [1.5]
+(at (select {r: (+ i (if (> (count i) 99) (at i "zq9") 1.5)) from: TE}) 'r) -- []
+(at (select {r: (+ 1 (if (> (count i) 99) (at i "zq9") 1.5)) from: T where: (> i 9)}) 'r) -- []
+(at (select {r: (+ 1 (if (> (count i) 99) i 1.5)) from: T where: (> i 9)}) 'r) -- []
+;; the taken arm's error, as the direct call and the rows raise it
+(+ 1 (if (> (count (at TE 'i)) 99) (do 1 (at TE 'i)) (* (at TE 'i) "p"))) !- type
+(at (select {r: (+ 1 (if (> (count i) 99) (do (set N 1) i) (* i "p"))) from: T}) 'r) !- type
+(at (select {r: (+ 1 (if (> (count i) 99) (do (set N 1) i) (* i "p"))) from: TE}) 'r) !- type
+(at (select {r: (+ 1 (if (> (count i) 99) (do (set N 1) i) (* i "p"))) from: T where: (> i 9)}) 'r) !- type
+;; the effect in the arm taken runs once, as in the direct call
+(set N 0)
+(at (select {r: (+ 1 (if (> (count i) 99) (at i "zq9") (do (set N (+ N 1)) 1.5))) from: TE}) 'r) -- [2.5]
+N -- 1
+;; a call that is not elementwise reads the column whole, not row by row,
+;; and is left as it was
+(at (select {r: (count (if (> (count i) 99) (at i "zq9") 1.5)) from: TE}) 'r) -- [0]
+
+;; No fallback: the arm taken raises its error, as the direct call and the
+;; rows raise it; an arm's value answers as before.
+(if true (at (at TE 'i) "zq9")) !- type
+(at (select {r: (if true (at i "zq9")) from: T}) 'r) !- type
+(at (select {r: (if true (at i "zq9")) from: TE}) 'r) !- type
+(at (select {r: (if (< (count i) 99) (* i "p")) from: TE}) 'r) !- type
+(at (select {r: (+ 1 (if true (at i "zq9"))) from: TE}) 'r) !- type
+(at (select {r: (if false (at i "zq9")) from: TE}) 'r) -- ()
+(at (select {r: (if false i) from: TE}) 'r) -- ()
+;; with an effect the output is left as it was, and runs nothing
+(set N 0)
+(at (select {r: (if true (do (set N (+ N 1)) (at i "zq9"))) from: TE}) 'r) -- ()
+N -- 0
+
+;; A helper with an effect in an arm, named or written in place: called once
+;; as the direct call calls it, its value or its error, the effect run once.
+(set N 0)
+(set H2 (fn [x] (if (> (count x) 99) (at x "zq9") (do (set N (+ N 1)) 1.5))))
+(set H4 (fn [x] (if (> (count x) 99) (do (set N (+ N 1)) x) (* x "p"))))
+(H2 (at TE 'i)) -- 1.5
+N -- 1
+(at (select {r: (H2 i) from: TE}) 'r) -- [1.5]
+N -- 2
+(at (select {r: (H2 i) from: T}) 'r) -- [1.5]
+(H4 (at TE 'i)) !- type
+(at (select {r: (H4 i) from: T}) 'r) !- type
+(at (select {r: (H4 i) from: TE}) 'r) !- type
+(set N 0)
+(at (select {r: ((fn [x] (if (> (count x) 99) (at x "zq9") (do (set N (+ N 1)) 1.5))) i) from: TE}) 'r) -- [1.5]
+N -- 1
+(at (select {r: (if (> (count i) 99) (at i "zq9") (do (set N (+ N 1)) 1.5)) from: TE}) 'r) -- [1.5]
+N -- 2
+;; a helper whose condition is per row still reads no row
+(set H5 (fn [x] (if (> x 2) (do (set N (+ N 1)) x) (* x "p"))))
+(at (select {r: (H5 i) from: TE}) 'r) -- ()

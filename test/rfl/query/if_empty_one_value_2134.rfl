@@ -36,15 +36,14 @@
 (at (select {r: (H i) from: TE}) 'r) -- [1.5]
 (at (select {r: ((fn [x] (if (> (count x) 99) (at x "zq9") 1.5)) i) from: TE}) 'r) -- [1.5]
 (at (select {r: ((fn [x] (if (> (count x) 99) x 1.5)) i) from: TE}) 'r) -- [1.5]
-;; A helper with an effect in an arm is not inlined: it still reads no row
-;; and runs nothing, where the direct call gives 1.5 and runs the effect
-;; once (#2198).
+;; A helper with an effect in an arm is not inlined, but it is called once
+;; as the direct call calls it: 1.5, the effect run once (#2198).
 (set N 0)
 (set H2 (fn [x] (if (> (count x) 99) (at x "zq9") (do (set N (+ N 1)) 1.5))))
-(at (select {r: (H2 i) from: TE}) 'r) -- ()
-N -- 0
-(at (select {r: ((fn [x] (if (> (count x) 99) (at x "zq9") (do (set N (+ N 1)) 1.5))) i) from: TE}) 'r) -- ()
-N -- 0
+(at (select {r: (H2 i) from: TE}) 'r) -- [1.5]
+N -- 1
+(at (select {r: ((fn [x] (if (> (count x) 99) (at x "zq9") (do (set N (+ N 1)) 1.5))) i) from: TE}) 'r) -- [1.5]
+N -- 2
 
 ;; An arm the planner compiles, such as (upper d), with the if compiled
 ;; whole: the arm taken, as the direct call takes it.

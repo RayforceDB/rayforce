@@ -1681,12 +1681,25 @@ The value taken has the shape it has beside a valid arm in its place:
   that one row.
 
 Before, the select read no row and gave `()`
-([#2134](https://github.com/RayforceDB/rayforce/issues/2134)). Such an
-`if` one call down, `(+ 1 (if (> (count i) 99) (at i "zq9") 1.5))`, or
-one without a fallback, `(if true (at i "zq9"))`, still gives `()`, and
-a helper with an effect in an arm, which the planner does not inline,
-still gives `()` and runs nothing
-([#2198](https://github.com/RayforceDB/rayforce/issues/2198)).
+([#2134](https://github.com/RayforceDB/rayforce/issues/2134)). Three
+more spellings of such an `if` answer the same way
+([#2198](https://github.com/RayforceDB/rayforce/issues/2198)):
+- one call down, as an argument of an elementwise builtin whose other
+  arguments have no effect: the call is evaluated once over the empty
+  columns and shaped as above, so
+  `(+ 1 (if (> (count i) 99) (at i "zq9") 1.5))` is `[2.5]`, as
+  `(+ 1 (if (> (count i) 99) i 1.5))` is, and with `i` in place of `1` it is the empty
+  column; a call that reads the column whole, such as `count`, answers
+  as before;
+- without a fallback: the arm taken raises its error, so
+  `(if true (at i "zq9"))` raises `type`, as its rows and the direct call
+  do; an arm's value, and such an `if` with an effect, answer as before;
+- in a helper with an effect in an arm, which the planner does not
+  inline, named or written in place, with one statement and a parameter
+  for each argument: the helper is called once, as the direct call calls
+  it, so `((fn [x] (if (> (count x) 99) (at x "zq9") (do (set n 1) 1.5))) i)`
+  is `[1.5]` and its effect runs once. A helper whose condition is read
+  row by row still reads no row.
 
 An `update`, a `delete` and the `count` of a select over an empty table
 are run once more the same way, over a table of their own: the run writes
