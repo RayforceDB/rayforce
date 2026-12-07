@@ -1,0 +1,43 @@
+;; insert: every column of the payload adds the same number of rows
+(set T (table ['a 'b] (list [1 2] [3 4])))
+;; a named table grown in place keeps its value when refused
+(insert 'T (list [5 6] [7])) !- length
+T -- (table ['a 'b] (list [1 2] [3 4]))
+(insert 'T (list 5 [7 8])) !- length
+(insert 'T (dict ['a 'b] (list [5] [7 8]))) !- length
+(insert 'T (dict ['a] (list [5 6]))) !- length
+T -- (table ['a 'b] (list [1 2] [3 4]))
+(insert 'T (list [5 6] [7 8]))
+(insert 'T (list 9 9))
+T -- (table ['a 'b] (list [1 2 5 6 9] [3 4 7 8 9]))
+;; a shared table and a value target are rebuilt
+(set U T)
+(insert 'T (list [5 6] [7])) !- length
+(insert U (list [5] [7 8])) !- length
+T -- U
+(insert U (list [1 2] [3 4])) -- (table ['a 'b] (list [1 2 5 6 9 1 2] [3 4 7 8 9 3 4]))
+;; text columns, and a first row into an empty table
+(insert (table ['a 'b] (list ["x"] ["y"])) (list ["p" "q"] ["z"])) !- length
+(insert (table ['a 'b] (list (take [1] 0) (take [1] 0))) (list [5 6] [7])) !- length
+;; a list column takes a vector as one cell
+(insert (table ['a 'b] (list [1] (list [1 2]))) (list 2 [3 4 5])) -- (table ['a 'b] (list [1 2] (list [1 2] [3 4 5])))
+;; a list column in any place, in a value target, a shared and a sole named table
+(set LF (table ['a 'b] (list (list [1 2]) [1])))
+(set LS (table ['a 'b] (list [1] (list [1 2]))))
+(insert LF (list [3 4] 2)) -- (table ['a 'b] (list (list [1 2] [3 4]) [1 2]))
+(insert LF (list [3 4] [2 3])) !- length
+(insert LS (list [2 3] [3 4 5])) !- length
+(set KF LF)
+(set KS LS)
+(insert 'LF (list [3 4] [2 3])) !- length
+(insert 'LS (list [2 3] [3 4 5])) !- length
+(insert 'LF (list [3 4] 2))
+LF -- (table ['a 'b] (list (list [1 2] [3 4]) [1 2]))
+LS -- KS
+(insert 'LF (list [5 6] [2 3])) !- length
+(insert 'LF (list [5 6] 3))
+LF -- (table ['a 'b] (list (list [1 2] [3 4] [5 6]) [1 2 3]))
+KF -- (table ['a 'b] (list (list [1 2]) [1]))
+(insert (table ['a 'b] (list (list [1]) (list [2]))) (list [3 4] [5 6 7])) -- (table ['a 'b] (list (list [1] [3 4]) (list [2] [5 6 7])))
+;; a table as the row gives a list column its cells
+(insert KF (table ['a 'b] (list (list [3] [4]) [5 6]))) -- (table ['a 'b] (list (list [1 2] [3] [4]) [1 5 6]))

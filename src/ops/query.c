@@ -51380,6 +51380,14 @@ ray_t* ray_insert_fn(ray_t** args, int64_t n) {
     return ray_insert(args, n);
 }
 
+/* Every column of a table grows by the same rows: a payload column adding
+ * another count is refused, never kept as a ragged table. */
+__attribute__((noinline, cold))
+static ray_t* insert_rows_error(int64_t c, int64_t got, int64_t want) {
+    return ray_error("length", "insert: column %lld adds %lld rows, column 0 adds %lld",
+                     (long long)c, (long long)got, (long long)want);
+}
+
 ray_t* ray_insert(ray_t** args, int64_t n) {
     bool via_callee = ray_env_mutator_callee_take();   /* before anything else runs */
     if (n < 2) return ray_error("arity", "insert: expects a target and a value, got %lld args", (long long)n);
@@ -51959,6 +51967,9 @@ ray_t* ray_insert(ray_t** args, int64_t n) {
             if (RAY_IS_ERR(res)) err = res;
             else slots[c] = res;
         }
+        for (int64_t c = 1; c < ncols && !err; c++)
+            if (slots[c]->len != slots[0]->len)
+                err = insert_rows_error(c, slots[c]->len - nrows, slots[0]->len - nrows);
         if (err) {
             /* Roll the lengths back so the binding keeps its pre-insert
              * value.  The append helpers leave the passed vector alive on
@@ -52155,6 +52166,13 @@ ray_t* ray_insert(ray_t** args, int64_t n) {
 
     /* Cleanup dict_vals, tbl_row_list, and original row */
     INSERT_REBUILD_FREE();
+    /* every rebuilt column, a boxed one too */
+    for (int64_t c = 1; c < ncols; c++) {
+        int64_t want = ray_table_col_idx(result, 0)->len, got = ray_table_col_idx(result, c)->len;
+        if (got == want) continue;
+        ray_release(result);
+        return insert_rows_error(c, got - nrows, want - nrows);
+    }
     #undef INSERT_REBUILD_FREE
 
     /* In-place: store the new table in the env and return the symbol. */

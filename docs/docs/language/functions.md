@@ -338,7 +338,7 @@ These are **special forms** that bridge to the Rayforce DAG executor.
 |---|---|---|
 | `select` | variadic, special | Query table with optional filter, projection, grouping, and aggregation. A `by:` key whose value is one atom, such as `(at [5 6] 0)`, `(if true 5 6)` or a name holding `5`, is the key of every row: the rows form one group, written bare or as a by-dict value ([#2149](https://github.com/RayforceDB/rayforce/issues/2149)) |
 | `update` | variadic, special | Add or modify columns: `{from: 't …}` updates the named table in place, `{from: t …}` returns a new table |
-| `insert` | variadic, special | Append rows, or grow a parted table's in-memory live tail with an explicit partition key; a quoted target names the innermost visible local or parameter before a global, through a literal `insert` head or a global alias of it |
+| `insert` | variadic, special | Append rows, or grow a parted table's in-memory live tail with an explicit partition key; every column of the payload adds the same number of rows (`length` otherwise, and a named table keeps its value); a quoted target names the innermost visible local or parameter before a global, through a literal `insert` head or a global alias of it |
 | `upsert` | variadic, special | Insert or update flat-table rows by key match (target, key, row); a null key matches a null-keyed row for every key type, and a key value the key column cannot hold is a `domain` error |
 
 ```lisp
