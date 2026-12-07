@@ -280,9 +280,10 @@
 (select {v: i.dd from: TdX}) !- type
 (update {v: (hh i) from: TdX}) !- type
 (select {from: TdX where: (== (dd i) 1)}) !- type
-;; a column named like an accessor shadows it, as in eval
+;; a column named like an accessor does not hide it as a call's head
+;; (#2072), dd here set back to its own builtin above included (#2225)
 (set TdS (table [dd d] (list [10 20 30] [2024.01.15 2024.02.20 2024.03.31])))
-(select {r: (dd d) from: TdS}) !- type
+(at (select {r: (dd d) from: TdS}) 'r) -- [15 20 31]
 (at (select {r: (mm d) from: TdS}) 'r) -- [1 2 3]
 
 ;; long names (and col.dd access) over a non-temporal column are the

@@ -3079,7 +3079,11 @@ void* ray_realloc_raw(void* p, size_t n) {
 ray_t* ray_alloc_copy(ray_t* v) {
     if (!v || RAY_IS_ERR(v)) return NULL;
     size_t data_size;
-    if (v->attrs & RAY_ATTR_SLICE) {
+    if (v->type >= RAY_UNARY && v->type <= RAY_VARY) {
+        /* A builtin's registered name (ray_fn_own_sym).  Told by the type
+         * before the flags: a special form's is the slice's bit. */
+        data_size = sizeof(int64_t);
+    } else if (v->attrs & RAY_ATTR_SLICE) {
         /* Slice blocks are header-only views; their .len reflects the
          * slice extent on the parent, not their own storage.  A naive
          * len*esz would overrun the 32-byte header.  ray_retain_owned_refs

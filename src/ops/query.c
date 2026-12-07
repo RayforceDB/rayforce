@@ -1925,8 +1925,8 @@ static bool tbl_has_col(ray_t* tbl, int64_t sym) {
 }
 
 /* Does a column of `tbl` hide the name `sym` as a call's head?  Only
- * when the name's global is not the builtin registration put there: a
- * builtin wins over a column of its name in head position on every route
+ * when the name's global is not the builtin of that name, told by the
+ * object it holds (ray_env_global_builtin): a builtin wins over a column of its name in head position on every route
  * (#2072), as the evaluator calls it (ray_env_head_builtin), while a user's
  * global, an alias of a builtin included, stays hidden (#2070).  The
  * global is read only for a name a column has. */
@@ -32869,6 +32869,15 @@ static int norows_quiet_kind(ray_t* e, ray_t* tbl, int depth) {
     return 0;
 }
 
+/* The name a column of `tbl` would bind for the call head `sym`: a dotted
+ * name's first segment when it is a column (my.gif is the field gif of the
+ * column my), else the name, which a column may have whole, dot and all. */
+static int64_t norows_head_col_name(ray_t* tbl, int64_t sym) {
+    if (!ray_sym_is_dotted(sym)) return sym;
+    const int64_t* segs;
+    return ray_sym_segs(sym, &segs) >= 2 && tbl_has_col(tbl, segs[0]) ? segs[0] : sym;
+}
+
 /* Does the clause value `v`, a call, raise nothing over any rows of `tbl`,
  * so that the run over a row has nothing to find in it?  A value
  * norows_quiet_kind knows, and an if whose first condition is a boolean it
@@ -32891,6 +32900,8 @@ static bool norows_value_quiet(ray_t* v, ray_t* tbl, bool writes, bool mask) {
     if (mask) return false;
     if (norows_shadowed(h->i64) || query_head_col_hides(tbl, h->i64) || ray_env_has_lexical_local(h->i64))
         return false;
+    int64_t hc = norows_head_col_name(tbl, h->i64);
+    if (hc != h->i64) return false;   /* a column's field: the rows' call */
     ray_t* f = ray_env_get_head(h->i64);
     if (f && f->type >= RAY_UNARY && f->type <= RAY_VARY && ray_is_cond_fn((const void*)(uintptr_t)f->i64)) {
         if (norows_quiet_kind(es[1], tbl, 0) != 4) return false;
@@ -33020,24 +33031,47 @@ static int expr_contains_agg_over_column(ray_t* expr, ray_t* tbl);
  * column of `tbl` writes the null of its type (the first of its empty
  * column), else k is 0.  NULL when `v` is no such call, its
  * condition is not one a row may be run for (norows_clause_probeable), or
- * the column holds no atoms (#2105). */
-static ray_t* norows_if_condition(ray_t* v, ray_t* tbl, int64_t kid, int kind, bool* reads_list) {
+ * the column holds no atoms (#2105).  The head is judged by the value it
+ * holds, a parameter's or a let's included (#2225).  A head a typed column
+ * of `tbl` hides, the name or a dotted name's first segment, while its
+ * global holds if as a user's alias (#2070), is no call of if for the
+ * rows: each calls its cell, which no row can, and raises.  Then the call
+ * with that column and k as its arguments, *hidden set, so the run raises
+ * that error as the rows do (#2052, #2225). */
+static ray_t* norows_if_condition(ray_t* v, ray_t* tbl, int64_t kid, int kind, bool* reads_list,
+                                  bool* hidden) {
+    *hidden = false;
     if (!v || v->type != RAY_LIST || (v->attrs & ATTR_QUOTED) || v->len < 3) return NULL;
     ray_t** es = (ray_t**)ray_data(v);
     ray_t* h = es[0];
-    /* the head as the rows call it: a builtin wins over a column of its
-     * name (#2072), a user's global stays hidden by one (#2070) */
-    if (!h || h->type != -RAY_SYM || (h->attrs & ATTR_QUOTED) || query_head_col_hides(tbl, h->i64) ||
-        ray_env_has_lexical_local(h->i64)) return NULL;
-    ray_t* f = ray_env_get_head(h->i64);
-    if (!f || f->type < RAY_UNARY || f->type > RAY_VARY ||
-        !ray_is_cond_fn((const void*)(uintptr_t)f->i64)) return NULL;
-    if (!empty_probe_is_call(es[1]) || !norows_clause_probeable(es[1], tbl, reads_list)) return NULL;
+    if (!h || h->type != -RAY_SYM || (h->attrs & ATTR_QUOTED)) return NULL;
+    int64_t hc = norows_head_col_name(tbl, h->i64);   /* the column that may hide it */
+    /* the head as the rows call it: a parameter or a let first, a builtin
+     * wins over a column of its name (#2072), a user's global stays hidden
+     * by one (#2070) */
+    if (!ray_env_has_lexical_local(h->i64) && tbl_has_col(tbl, hc) &&
+        (hc != h->i64 || query_head_col_hides(tbl, hc))) {
+        if (ray_env_has_lexical_local(hc)) return NULL;
+        ray_t* g = ray_env_get(h->i64);
+        if (!g || g->type < RAY_UNARY || g->type > RAY_VARY ||
+            !ray_is_cond_fn((const void*)(uintptr_t)g->i64)) return NULL;
+        ray_t* ev = ray_tbl_col_empty(tbl, hc);
+        if (ev && RAY_IS_ERR(ev)) { ray_error_free(ev); return NULL; }
+        bool typed = ev && ev->type > 0 && ev->type != RAY_LIST;
+        if (ev) ray_release(ev);
+        if (!typed) return NULL;   /* a column of lists may hold a function */
+        *hidden = true;
+    } else {
+        ray_t* f = ray_env_get_head(h->i64);   /* a parameter or a let first */
+        if (!f || f->type < RAY_UNARY || f->type > RAY_VARY ||
+            !ray_is_cond_fn((const void*)(uintptr_t)f->i64)) return NULL;
+        if (!empty_probe_is_call(es[1]) || !norows_clause_probeable(es[1], tbl, reads_list)) return NULL;
+    }
     /* an update refuses an if over a column that also aggregates one (nyi,
      * #692), the rows' error, which the run of the condition alone raises
      * only when the condition is such an expression itself: not when the
      * column or the aggregate is in an arm or a later condition */
-    if (kind == NOROWS_UPDATE && expr_contains_agg_over_column(v, tbl) && expr_refs_row_column(v, tbl) &&
+    if (!*hidden && kind == NOROWS_UPDATE && expr_contains_agg_over_column(v, tbl) && expr_refs_row_column(v, tbl) &&
         !(expr_contains_agg_over_column(es[1], tbl) && expr_refs_row_column(es[1], tbl)))
         return NULL;
     ray_t* k = NULL;
@@ -33053,9 +33087,17 @@ static ray_t* norows_if_condition(ray_t* v, ray_t* tbl, int64_t kid, int kind, b
         k = ray_i64(0);
         if (!k || RAY_IS_ERR(k)) return NULL;
     }
+    /* a hidden head's first argument names the column that hides it, so
+     * the run's row holds that column (a dotted head names it only in its
+     * first segment); the call raises at its head before an argument */
+    ray_t* hcol = NULL;
+    if (*hidden) {
+        hcol = ray_sym(hc);
+        if (!hcol || RAY_IS_ERR(hcol)) { if (hcol) empty_probe_err_drop(hcol); ray_release(k); return NULL; }
+    }
     /* a fresh call, unquoted as `v` is: no flag of the parsed list */
     ray_t* out = ray_list_new(4);
-    ray_t* const parts[4] = { h, es[1], k, k };
+    ray_t* const parts[4] = { h, hcol ? hcol : es[1], k, k };
     for (int i = 0; i < 4 && out && !RAY_IS_ERR(out); i++) {
         ray_t* grown = ray_list_append(out, parts[i]);
         if (!grown || RAY_IS_ERR(grown)) {   /* a failed append leaves `out` the caller's */
@@ -33067,6 +33109,7 @@ static ray_t* norows_if_condition(ray_t* v, ray_t* tbl, int64_t kid, int kind, b
         }
     }
     ray_release(k);
+    if (hcol) ray_release(hcol);
     if (!out || RAY_IS_ERR(out)) { if (out) empty_probe_err_drop(out); return NULL; }
     return out;
 }
@@ -33147,9 +33190,11 @@ static __attribute__((noinline, cold)) bool norows_if_output(ray_t** run, ray_t*
                                                              bool* reads_list) {
     if (kind == NOROWS_COUNT || kind == NOROWS_DELETE || select_clause_key(select_clause_ids(), kid))
         return false;
-    ray_t* w = norows_if_condition(v, tbl, kid, kind, reads_list);
+    bool hidden;
+    ray_t* w = norows_if_condition(v, tbl, kid, kind, reads_list, &hidden);
     if (!w) return false;
-    if (!norows_if_parts_quiet(dict, v, tbl, skip, kid, kind)) { ray_release(w); return false; }
+    /* a hidden head raises before a part runs */
+    if (!hidden && !norows_if_parts_quiet(dict, v, tbl, skip, kid, kind)) { ray_release(w); return false; }
     ray_t* k = ray_sym(kid);
     if (!k || RAY_IS_ERR(k)) {   /* out of memory: no run */
         if (k) empty_probe_err_drop(k);

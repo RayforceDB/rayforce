@@ -151,6 +151,21 @@ parameter or `let` of the name is what it holds, called as the head
 (select {r: (+ reverse 1) from: t})       ; r is [11 21 31]
 ```
 
+Whether the global is the builtin is told by the object it holds, not by
+whether it was ever written: a name set back to its own builtin,
+`(set keep reverse) (set reverse keep)`, is still `reverse` and wins over a
+column of its name on every route, as before it was set, while an alias
+holds a builtin of another name and stays hidden
+([#2225](https://github.com/RayforceDB/rayforce/issues/2225)). Over no
+rows, and under a `where:` that keeps none, such a call raises what its
+rows raise ([#2052](https://github.com/RayforceDB/rayforce/issues/2052)):
+an alias of `if` a column hides, `(gif (> i 2) 1 0)` with `(set gif if)`
+over a table with a column `gif`, raises `head is not callable` as each row
+does (a dotted alias, `my.gif` under a column `my`, the `name` error), and
+an `if` a parameter or a `let` holds raises its condition's error, where
+each gave the empty column. A column of lists may hold a function a row
+calls, so a head it hides is left to the rows.
+
 A global bound to the special form `if`, `do`, `try`, `fn`, `quote`, `and`
 or `or`, such as `(set myif if)`, is that form in a query as it is outside
 one: a call whose head names it, in a clause or in a helper the query calls,

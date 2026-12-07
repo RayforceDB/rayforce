@@ -28,6 +28,7 @@
 #include <rayforce.h>
 #include <rayforce.h>
 #include "mem/heap.h"
+#include "core/block.h"
 #include <math.h>
 #include "store/part.h"
 #include "store/splay.h"
@@ -1430,6 +1431,39 @@ static test_result_t test_fn_vary(void) {
     TEST_ASSERT_EQ_I(fn->type, RAY_VARY);
     ray_release(fn);
 
+    PASS();
+}
+
+/* A copy of a builtin carries the name id its registration stored, and one
+ * of an unregistered function the -1 that says it has none, whatever the
+ * copy's block held before (#2225). */
+static test_result_t test_fn_copy_own_sym(void) {
+    const char* names[] = { "neg", "+", "list", "if" };   /* unary, binary, vary, special form */
+    for (size_t i = 0; i < sizeof names / sizeof *names; i++) {
+        int64_t sym = ray_sym_intern(names[i], strlen(names[i]));
+        ray_t* fn = ray_env_get(sym);
+        TEST_ASSERT_NOT_NULL(fn);
+        for (int block = 0; block < 2; block++) {
+            ray_t* dirty = ray_alloc(sizeof(int64_t));   /* the block the copy is likely to take */
+            TEST_ASSERT_NOT_NULL(dirty);
+            memset(ray_data(dirty), 0x5a, sizeof(int64_t));
+            ray_release(dirty);
+            ray_t* copy = block ? ray_block_copy(fn) : ray_alloc_copy(fn);
+            TEST_ASSERT_NOT_NULL(copy);
+            TEST_ASSERT_FALSE(RAY_IS_ERR(copy));
+            TEST_ASSERT_EQ_I(copy->type, fn->type);
+            TEST_ASSERT_EQ_I(ray_fn_own_sym(copy), sym);
+            TEST_ASSERT_EQ_I(ray_env_builtin_own_sym(copy), sym);
+            ray_release(copy);
+        }
+    }
+    ray_t* fn = ray_fn_unary("own_sym_none", RAY_FN_NONE, dummy_unary);
+    TEST_ASSERT_NOT_NULL(fn);
+    ray_t* copy = ray_alloc_copy(fn);
+    TEST_ASSERT_NOT_NULL(copy);
+    TEST_ASSERT_EQ_I(ray_fn_own_sym(copy), -1);
+    ray_release(copy);
+    ray_release(fn);
     PASS();
 }
 
@@ -18641,6 +18675,7 @@ const test_entry_t lang_entries[] = {
     { "lang/env/scope_frame_grows", test_env_scope_frame_grows, lang_setup, lang_teardown },
     { "lang/query/wide_table_over_64_cols", test_query_wide_table_over_64_cols, lang_setup, lang_teardown },
     { "lang/fn_unary", test_fn_unary, lang_setup, lang_teardown },
+    { "lang/fn_copy_own_sym", test_fn_copy_own_sym, lang_setup, lang_teardown },
     { "lang/fn_binary", test_fn_binary, lang_setup, lang_teardown },
     { "lang/fn_vary", test_fn_vary, lang_setup, lang_teardown },
     { "lang/lex/i64", test_lex_i64, lang_setup, lang_teardown },
