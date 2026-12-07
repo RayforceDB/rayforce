@@ -8172,10 +8172,43 @@ static bool in_atoms_test(ray_t** const* a, int n, ray_t* tbl) {
 
 static bool in_lambda_free_name(int64_t id);
 
-/* The lambda `f`, a global's value, as the twin takes it: no closure, no
- * trust of its own, one body.  Its parameters and that body. */
+/* A captured value the twin writes as a constant (#2161): an atom of a
+ * column type, not of the internal kinds RAY_SEL and RAY_ENCCOL.  Not a
+ * list, a dict, a table, a function, a string (a query's in does not take
+ * one where the direct call does), nor a vector, which a query reads under
+ * an aggregate as a value of another length than the rows, a length error
+ * where the direct call answers (#2216). */
+static bool in_lambda_cap_kind(ray_t* v) {
+    if (!v) return false;
+    int8_t t = v->type;
+    return t < 0 && t >= -RAY_TIMESPAN && t != -RAY_STR && t != -RAY_SEL && t != -RAY_ENCCOL;
+}
+
+/* The captures of the lambda `f` as the twin reads them (#2161): none, or
+ * a closure made outside a query, a dict of the names its body reads to
+ * their values, each of in_lambda_cap_kind.  The body reads a capture
+ * before any column, local or global of its name; the twin writes each
+ * one as its value (in_lambda_cap). */
+__attribute__((noinline, cold))
+static bool in_lambda_caps_dict_ok(ray_t* f, ray_t* cl) {
+    if (cl->type != RAY_DICT || LAMBDA_CAPROWS(f) || LAMBDA_CAPQ(f)) return false;
+    ray_t* k = ray_dict_keys(cl);
+    ray_t* v = ray_dict_vals(cl);
+    if (!k || !v || k->type != RAY_SYM || v->type != RAY_LIST || k->len != v->len) return false;
+    for (int64_t i = 0; i < v->len; i++)
+        if (!in_lambda_cap_kind(((ray_t**)ray_data(v))[i])) return false;
+    return true;
+}
+static inline bool in_lambda_caps_ok(ray_t* f) {
+    ray_t* cl = LAMBDA_CLOSURE(f);
+    return !cl || in_lambda_caps_dict_ok(f, cl);
+}
+
+/* The lambda `f`, a global's value, as the twin takes it: no capture other
+ * than in_lambda_caps_ok's, no trust of its own, one body.  Its parameters
+ * and that body. */
 static bool in_lambda_obj_parts(ray_t* f, ray_t** params, ray_t** body) {
-    if (!f || f->type != RAY_LAMBDA || LAMBDA_CLOSURE(f) || LAMBDA_TRUSTED(f)) return false;
+    if (!f || f->type != RAY_LAMBDA || LAMBDA_TRUSTED(f) || !in_lambda_caps_ok(f)) return false;
     ray_t* p = LAMBDA_PARAMS(f);
     ray_t* b = LAMBDA_BODY(f);
     if (!p || (p->type != RAY_SYM && !(p->type >= 0 && ray_len(p) == 0))) return false;
@@ -33094,11 +33127,39 @@ typedef struct {
     bool           named;    /* a named lambda's body (#2062): its free names are columns or globals */
     in_twin_nest_t* nest;
     const int*     argn;     /* a callee's arguments' sizes, each charged where it is read, or NULL */
+    ray_t*         caps;     /* the lambda's captures, a dict, or NULL (#2161) */
 } in_lambda_sub_t;
 
 static bool in_lambda_param(const in_lambda_sub_t* c, int64_t id, int64_t* at) {
     for (int64_t i = 0; i < c->np; i++) if (c->ids[i] == id) { *at = i; return true; }
     return false;
+}
+
+/* The value the lambda's capture `id` holds (borrowed), or NULL when it
+ * captures no such name. */
+__attribute__((noinline, cold))
+static ray_t* in_lambda_cap_find(const in_lambda_sub_t* c, int64_t id) {
+    ray_t* k = ray_dict_keys(c->caps);
+    ray_t* v = ray_dict_vals(c->caps);
+    for (int64_t i = 0; i < k->len; i++)
+        if (ray_read_sym(ray_data(k), i, RAY_SYM, k->attrs) == id) return ((ray_t**)ray_data(v))[i];
+    return NULL;
+}
+static inline ray_t* in_lambda_cap(const in_lambda_sub_t* c, int64_t id) {
+    return c->caps ? in_lambda_cap_find(c, id) : NULL;
+}
+
+/* The captured value `v`, of in_lambda_cap_kind (in_lambda_caps_ok took
+ * the lambda only so), written as a constant in the twin (#2161), a symbol
+ * quoted.  Owned. */
+static ray_t* in_lambda_cap_text(ray_t* v) {
+    if (v->type == -RAY_SYM) {
+        ray_t* q = ray_sym(v->i64);
+        if (q && !RAY_IS_ERR(q)) q->attrs |= ATTR_QUOTED;
+        return q;
+    }
+    ray_retain(v);
+    return v;
 }
 
 /* Is the name `id` read in place as the lambda's body reads it: no local of
@@ -33120,6 +33181,8 @@ static bool in_lambda_head(const in_lambda_sub_t* c, ray_t* h) {
     int64_t at;
     if (!h || h->type != -RAY_SYM || (h->attrs & ATTR_QUOTED)) return false;
     if (in_lambda_param(c, h->i64, &at) || !in_lambda_free_name(h->i64)) return false;
+    /* a capture of the name: the captured value is the head, not kept */
+    if (__builtin_expect(c->caps != NULL, 0) && in_lambda_cap_find(c, h->i64)) return false;
     if (in_atom_head_fn(h, c->tbl)) return true;   /* in, not-in, or an alias a column does not hide */
     if (c->tbl && c->tbl->type == RAY_TABLE && ray_table_slot(c->tbl, h->i64)) return false;
     ray_t* fn = ray_env_get_global(h->i64);
@@ -33130,7 +33193,7 @@ static bool in_lambda_head(const in_lambda_sub_t* c, ray_t* h) {
 
 static ray_t* in_lambda_sub(in_lambda_sub_t* c, ray_t* e, int depth);
 static ray_t* in_lambda_twin_nest(ray_t* params, ray_t* body, ray_t** args, int64_t na, ray_t* tbl, bool named,
-                                  in_twin_nest_t* nest, const int* argn);
+                                  in_twin_nest_t* nest, const int* argn, ray_t* caps);
 
 /* The forms of `e` as the twin spells it out, a shared argument once per
  * place, counted up to `cap`. */
@@ -33155,7 +33218,8 @@ static ray_t* in_lambda_sub_call(in_lambda_sub_t* c, ray_t* e, int depth) {
     ray_t* h = es[0];
     int64_t at;
     ray_t *f = NULL, *params, *body;
-    if (h && h->type == -RAY_SYM && !(h->attrs & ATTR_QUOTED) && !in_lambda_param(c, h->i64, &at))
+    if (h && h->type == -RAY_SYM && !(h->attrs & ATTR_QUOTED) && !in_lambda_param(c, h->i64, &at) &&
+        !in_lambda_cap(c, h->i64))
         f = in_named_fn(h, c->tbl);
     if (!f || !in_lambda_obj_parts(f, &params, &body) || c->nest->n == IN_TWIN_NEST) { c->ok = false; return NULL; }
     for (int i = 0; i < c->nest->n; i++)
@@ -33177,7 +33241,7 @@ static ray_t* in_lambda_sub_call(in_lambda_sub_t* c, ray_t* e, int depth) {
         ray_retain(f);
         c->nest->fns[c->nest->n++] = f;
         c->nest->depth += depth;
-        twin = in_lambda_twin_nest(params, body, args, na, c->tbl, true, c->nest, argn);
+        twin = in_lambda_twin_nest(params, body, args, na, c->tbl, true, c->nest, argn, LAMBDA_CLOSURE(f));
         c->nest->depth -= depth;
         c->nest->n--;
         ray_release(f);
@@ -33198,6 +33262,18 @@ static ray_t* in_lambda_sub(in_lambda_sub_t* c, ray_t* e, int depth) {
             if (c->argn && (c->nest->budget -= c->argn[at]) < 0) { c->ok = false; return NULL; }
             ray_retain(c->args[at]);
             return c->args[at];
+        }
+        ray_t* cv = in_lambda_cap(c, e->i64);
+        if (cv) {
+            /* a symbol naming a column of the table: a query reads such a
+             * literal as the column, the closure reads the symbol */
+            if (cv->type == -RAY_SYM && c->tbl && c->tbl->type == RAY_TABLE && ray_table_slot(c->tbl, cv->i64)) {
+                c->ok = false;
+                return NULL;
+            }
+            ray_t* k = in_lambda_cap_text(cv);
+            if (!k || RAY_IS_ERR(k)) c->ok = false;
+            return k;
         }
         if (!in_lambda_free_name(e->i64)) { c->ok = false; return NULL; }
         /* a named body's name the query's text would read otherwise: a
@@ -33254,7 +33330,7 @@ static int in_lambda_read_first(const in_lambda_sub_t* c, ray_t* e, int64_t id, 
     if (e->type == -RAY_SYM && !(e->attrs & ATTR_QUOTED)) {
         int64_t at;
         if (e->i64 == id) return IN_RD_READ;
-        if (in_lambda_param(c, e->i64, &at)) return IN_RD_CLEAN;
+        if (in_lambda_param(c, e->i64, &at) || in_lambda_cap(c, e->i64)) return IN_RD_CLEAN;
         if (c->tbl && c->tbl->type == RAY_TABLE && ray_table_slot(c->tbl, e->i64)) return IN_RD_CLEAN;
         return ray_env_get(e->i64) ? IN_RD_CLEAN : IN_RD_STOP;
     }
@@ -33274,7 +33350,7 @@ static int in_lambda_read_first(const in_lambda_sub_t* c, ray_t* e, int64_t id, 
 /* The twin of the lambda `params` `body` called with the `na` arguments
  * `args` (text), or NULL outside the class. */
 static ray_t* in_lambda_twin_nest(ray_t* params, ray_t* body, ray_t** args, int64_t na, ray_t* tbl, bool named,
-                                  in_twin_nest_t* nest, const int* argn) {
+                                  in_twin_nest_t* nest, const int* argn, ray_t* caps) {
     if (ray_len(params) != na) return NULL;
     const int64_t* ids = params->type == RAY_SYM ? (const int64_t*)ray_data(params) : NULL;
     int64_t np = ray_len(params);
@@ -33292,7 +33368,7 @@ static ray_t* in_lambda_twin_nest(ray_t* params, ray_t* body, ray_t** args, int6
         }
     }
     in_lambda_sub_t c = { .ids = ids, .args = args, .np = np, .tbl = tbl, .ok = true, .named = named, .nest = nest,
-                          .argn = argn };
+                          .argn = argn, .caps = caps };
     if (risky >= 0 && in_lambda_read_first(&c, body, ids[risky], 0) != IN_RD_READ) return NULL;
     ray_t* twin = in_lambda_sub(&c, body, 0);
     if (twin && RAY_IS_ERR(twin)) return twin;
@@ -33314,7 +33390,7 @@ static ray_t* in_lambda_twin_of(ray_t* params, ray_t* body, ray_t** args, int64_
     if (fn) nest.fns[nest.n++] = fn;
     nest.base = nest.n;
     nest.depth = 0;
-    return in_lambda_twin_nest(params, body, args, na, tbl, fn != NULL, &nest, NULL);
+    return in_lambda_twin_nest(params, body, args, na, tbl, fn != NULL, &nest, NULL, fn ? LAMBDA_CLOSURE(fn) : NULL);
 }
 
 static ray_t* in_lambda_twin(ray_t* e, ray_t* tbl) {

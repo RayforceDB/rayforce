@@ -48,32 +48,32 @@
 (set g2 (fn [v] (g v)))
 (at (select {r: (g2 'x) from: t}) 'r) -- (at (select {r: (in 'x s) from: t}) 'r)
 
-;; not taken, so as before: a let, an argument with an effect, a closure
-;; (its argument rebinding the name too), recursion, apply of in to a
-;; column, apply over vectors or an enlisted aggregate, a column or a local
-;; hiding the name, by:
+;; not taken, so as before: a let, an argument with an effect,
+;; recursion, apply of in to a column, apply over vectors or an enlisted
+;; aggregate, a column or a local hiding the name, by:
 (set g3 (fn [v] (let u v) (in u s)))
 (at (select {r: (g3 'x) n: n from: t}) 'r) -- [true false false]
 (set cnt 0)
 (at (select {r: (g (do (set cnt (+ cnt 1)) 'x)) from: t}) 'r) -- [true false false]
 cnt -- 3
+;; a closure whose captures are all atoms is written in place, each
+;; capture as its value (#2161), its argument rebinding the name too
 (set mk (fn [a] (fn [v] (and (in v s) (== a 1)))))
 (set gc (mk 1))
-(at (select {r: (gc 'x) m: n from: t}) 'r) -- [true false false]
+(at (select {r: (gc 'x) m: n from: t}) 'r) -- (at (select {r: (and (in 'x s) (== 1 1)) m: n from: t}) 'r)
 (at (select {r: (gc (first (list 'x (set gc 0)))) m: n from: t}) 'r) -- [true true true]
-;; a closure's captured name is not written into a twin: a global or a
-;; column of that name would be read in the capture's place
+;; a global or a column named as a capture is not read in its place
 (set a 2)
 (set gc (mk 1))
-(at (select {r: (gc 'x) from: t}) 'r) -- [true false false]
+(at (select {r: (gc 'x) from: t}) 'r) -- [true true true]
 (at (update {r: (gc 'x) from: t}) 'r) -- [true true true]
 (set mk2 (fn [w] (fn [v] (in w s))))
 (set w 'zz)
 (set gc2 (mk2 'x))
-(at (select {r: (gc2 'b) from: t}) 'r) -- [true false false]
+(at (select {r: (gc2 'b) from: t}) 'r) -- [true true true]
 (set mk3 (fn [a] (fn [v] (in a n))))
 (set gc3 (mk3 1))
-(at (select {r: (in (gc3 0) [true]) from: t}) 'r) -- [true false false]
+(at (select {r: (in (gc3 0) [true]) from: t}) 'r) -- (at (select {r: (in (in 1 n) [true]) from: t}) 'r)
 ;; a body of two statements: not taken, by name or through apply
 (set f9 (fn [v w] (in v s) 9))
 (at (select {r: (apply f9 'x 1) from: t}) 'r) -- [9 9 9]
