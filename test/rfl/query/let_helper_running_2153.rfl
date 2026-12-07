@@ -1,0 +1,41 @@
+;; A helper with statements before its value, handed a running call such as
+;; (msum 2 v), answers in a select as the direct call over the column: the
+;; select evaluates the running call over the whole table into a column and
+;; re-enters with the helper called on it, which now writes the helper in
+;; place as the select does for a column (#2153).  It was called per row
+;; and took the else arm for every row.
+(set t (table [v w g] (list [1 2 4 7 11] [5 4 3 2 1] [1 2 1 2 1])))
+(set h (fn [x] (let y 2) (if (> (count x) 2) x y)))
+(at (select {r: (h (msum 2 v)) from: t}) 'r) -- [1 3 6 11 18]
+(at (select {r: (if (> (count (msum 2 v)) 2) (msum 2 v) 2) from: t}) 'r) -- [1 3 6 11 18]
+(h (msum 2 (at t 'v))) -- [1 3 6 11 18]
+(at (update {r: (h (msum 2 v)) from: t}) 'r) -- [1 3 6 11 18]
+;; other running calls, a value that is no vector, a where:, beside another
+;; output, inside arithmetic
+(at (select {r: (h (mavg 2 v)) from: t}) 'r) -- [1.0 1.5 3.0 5.5 9.0]
+(at (select {r: (h (mmax 2 w)) from: t}) 'r) -- [5 5 4 3 2]
+(set k (fn [x] (let y 2) (if (> (count x) 2) 7 y)))
+(at (select {r: (k (msum 2 v)) from: t}) 'r) -- [7]
+(at (select {r: (h (msum 2 v)) from: t where: (> v 2)}) 'r) -- [6 11 18]
+(at (select {r: (h (msum 2 v)) n: (count v) from: t}) 'r) -- [1 3 6 11 18]
+(at (select {r: (+ 1 (h (msum 2 v))) from: t}) 'r) -- [2 4 7 12 19]
+(set z (fn [x] (let y 2) (let q 3) (if (> (count x) q) (+ x y) q)))
+(at (select {r: (z (msum 2 v)) from: t}) 'r) -- [3 5 8 13 20]
+;; a prior handed to such a helper
+(at (select {r: (h (prior + v)) from: t}) 'r) -- (h (prior + (at t 'v)))
+;; under by:, each group's value as with a column handed to it
+(at (select {r: (h (msum 2 v)) from: t by: g}) 'r) -- (at (select {r: (h m) from: (update {m: (msum 2 v) from: t}) by: g}) 'r)
+;; a helper with an effect runs once, as the direct call and as over a column
+(set N 0)
+(set e (fn [x] (set N (+ N 1)) (let y 2) (if (> (count x) 2) x y)))
+(at (select {r: (e (msum 2 v)) from: t}) 'r) -- [1 3 6 11 18]
+N -- 1
+(set N 0)
+(set e1 (fn [x] (set N (+ N 1)) (if (> (count x) 2) x 2)))
+(at (select {r: (e1 (msum 2 v)) from: t}) 'r) -- [1 3 6 11 18]
+N -- 1
+(set N 0)
+(at (select {r: (e (msum 2 v)) from: t by: g}) 'r) -- (list [1 6 18] 2)
+N -- 1
+;; over no rows, the typed empty column a column handed to it gives
+(at (select {r: (h (prior + v)) from: t where: (> v 100)}) 'r) -- (at (select {r: (h v) from: t where: (> v 100)}) 'r)

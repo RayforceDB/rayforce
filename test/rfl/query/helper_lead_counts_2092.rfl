@@ -69,11 +69,13 @@
 (do (set cnt 0) (list (at (update {z: (hfx (prior - v)) from: t}) 'z) cnt)) -- (list [0 1 1 1] 1)
 (set h2 (fn [x] 1 (concat x x)))
 (at (select {z: (h2 (prior - v)) from: t}) 'z) -- [0 1 1 1 0 1 1 1]
-;; a fold, whose one value the call spread, or prior of a lambda: left as
-;; written
+;; a fold, whose one value the call spread: left as written
 (do (set cnt 0) (list (at (select {z: (hfx (fold + v)) from: t}) 'z) cnt)) -- (list [10 10 10 10] 1)
 (set pl (fn [a b] (- a b)))
-(do (set cnt 0) (list (at (select {z: (hfx (prior pl v)) from: t}) 'z) cnt)) -- (list [0 1 1 1] 4)
+;; a prior of a lambda is evaluated over the whole table into a column
+;; first, and the helper handed that column is written in place: its
+;; statement runs once, as the direct call's (#2153)
+(do (set cnt 0) (list (at (select {z: (hfx (prior pl v)) from: t}) 'z) cnt)) -- (list [0 1 1 1] 1)
 
 ;; a call in the by: key
 (set hg (fn [x] (set cnt (+ cnt 1)) x))
@@ -83,11 +85,13 @@
 (do (set cnt 0) (list (at (select {n: (sum v) from: t by: (hg g) where: (> v 1)}) 'n) cnt)) -- (list [6 3] 1)
 (do (set cnt 0) (list (count (select {n: (count v) from: t by: {k: (hp v) j: (hg g)}})) cnt)) -- (list 4 2)
 ;; a by: dict key with an effect that calls no such helper, which could
-;; rebind a helper an output calls, leaves the query as written
+;; rebind a helper an output calls: the key is evaluated into a column
+;; first, and the query read again over it writes the helper in place, so
+;; its statement runs once, as the direct call's (#2153)
 (set hf (fn [x] 1 (concat x 9)))
-(do (set cnt 0) (list (at (select {r: (hf v) from: t by: {k: (do (set hf (fn [x] 1 (+ x 100))) g) z: (hp v)}}) 'r) cnt)) -- (list (list [101] [102] [103] [104]) 4)
+(do (set cnt 0) (list (at (select {r: (hf v) from: t by: {k: (do (set hf (fn [x] 1 (+ x 100))) g) z: (hp v)}}) 'r) cnt)) -- (list (list [101] [102] [103] [104]) 1)
 (set hf (fn [x] 1 (concat x 9)))
-(do (set cnt 0) (list (at (select {r: (hf v) from: t by: {z: (hp v) k: (do (set hf (fn [x] 1 (+ x 100))) g)}}) 'r) cnt)) -- (list (list [101] [102] [103] [104]) 4)
+(do (set cnt 0) (list (at (select {r: (hf v) from: t by: {z: (hp v) k: (do (set hf (fn [x] 1 (+ x 100))) g)}}) 'r) cnt)) -- (list (list [101] [102] [103] [104]) 1)
 ;; in a select, a bare key is named by its text: one whose written text
 ;; would name it otherwise, (hp v) as key where it is v, is left as written
 (do (set cnt 0) (list (key (select {n: (count v) from: t by: (hp v)})) cnt)) -- (list ['v 'n] 4)
@@ -176,16 +180,20 @@
 (do (set g0 0) (set cnt 0) (list (at (select {a: (hAc v) b: (hO5 v) from: t}) 'b) cnt g0)) -- (list [41 42 43 44] 8 40)
 ;; a call whose written form the query gets wrong is left as written,
 ;; with dev's answer and count: a prior handed to a body reading a global's
-;; value (written quoted, it spreads, #2119), a prior under an if, and or
-;; or (#2118), a reverse, asc or desc of a value not known to be a vector
+;; value (written quoted, it spreads, #2119), a reverse, asc or desc of a value not known to be a vector
 ;; (#2117), each builtin known by its function, whatever its name
 (set T (table [v w g] (list [1 2 3 4] [10 20 30 40] [1 2 1 2])))
 (set Y 5)
 (set hq (fn [x] 1 (+ (at x 0) Y)))
 (at (select {r: (hq (prior - v)) from: T}) 'r) -- [5]
 (at (select {r: (hq (prior - v)) from: T where: (> v 1)}) 'r) -- [6]
+;; a let helper handed a prior of a builtin: the select evaluates the
+;; prior into a column first and writes the helper as over a column, so
+;; it answers as the direct call and the update do (#2153), where the
+;; prior written under the if raises (#2118)
 (set hpi (fn [x] (let y 2) (if (> (count x) 2) x y)))
-(at (select {r: (hpi (prior - v)) from: T}) 'r) -- [2 2 2 2]
+(at (select {r: (hpi (prior - v)) from: T}) 'r) -- (hpi (prior - (at T 'v)))
+(at (select {r: (hpi (prior - v)) from: T}) 'r) -- [0 1 1 1]
 (at (update {r: (hpi (prior - v)) from: T}) 'r) -- [0 1 1 1]
 (set hrv (fn [x] (let y 2) (reverse (+ x y))))
 (at (select {r: (hrv 3) from: T}) 'r) -- [5 5 5 5]
@@ -202,11 +210,14 @@
 (set rv reverse)
 (set hrw (fn [x] (let y 2) (rv (+ x y))))
 (at (select {r: (hrw 3) from: T}) 'r) -- [5 5 5 5]
+;; and and or in such a helper handed a prior: as the direct call (#2153)
 (set hand (fn [x] (let y 2) (and (> (count x) 2) x)))
-(at (select {r: (hand (prior - v)) from: T}) 'r) -- [false false false false]
+(at (select {r: (hand (prior - v)) from: T}) 'r) -- (hand (prior - (at T 'v)))
+(at (select {r: (hand (prior - v)) from: T}) 'r) -- [false true true true]
 (at (update {r: (hand (prior - v)) from: T}) 'r) -- [false true true true]
 (set hor (fn [x] (let y 2) (or (< (count x) 2) x)))
-(at (select {r: (hor (prior - v)) from: T}) 'r) -- [true true true true]
+(at (select {r: (hor (prior - v)) from: T}) 'r) -- (hor (prior - (at T 'v)))
+(at (select {r: (hor (prior - v)) from: T}) 'r) -- [false true true true]
 ;; a reverse of a column, of a prior of one, or of an atomic builtin over
 ;; one, is written: in the by: key its set runs once
 (set hrc (fn [x] (set cnt (+ cnt 1)) (let y 2) (reverse (+ x y))))

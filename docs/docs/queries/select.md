@@ -391,7 +391,16 @@ read a column, which it reads whole, or the rows `where:` keeps, as the
 `do` written in place does:
 `(fn [x] (set n (+ n (first v))) (+ x 1))` adds the column's first value to
 `n` once, where called row by row it added each row's
-([#2092](https://github.com/RayforceDB/rayforce/issues/2092)).
+([#2092](https://github.com/RayforceDB/rayforce/issues/2092)). In a
+`select`, an argument that is a running call, such as `(msum 2 v)`, `(sums
+v)` or `prior` of a lambda, is first evaluated over the whole table into a
+column (see [Running functions under
+`where:`](#running-functions-under-where)), and the call is then written as
+it is when handed a column. `(fn [x] (let y 2) (if (> (count x) 2) x y))`
+handed `(msum 2 v)` gives the `msum` itself, as the direct call does, and a
+statement with an effect runs once. Before, the helper was called once per
+row, took the `else` arm in every row and ran its effect once per row
+([#2153](https://github.com/RayforceDB/rayforce/issues/2153)).
 
 ```lisp
 (set t (table [v] (list [1 2 3])))
@@ -413,7 +422,7 @@ in place, an aggregate of the name would read the column,
 [#2108](https://github.com/RayforceDB/rayforce/issues/2108)), binds a name
 to an expression with an effect, a `let` or a lambda, or binds a name the
 call's arguments or a helper written inside the value also name, when an
-argument is a scan, a fold, a map or `prior` of a lambda, when the value
+argument is a scan, a fold or a map, when the value
 holds a lambda,
 when a statement with an effect or the body reads a column, or the value
 after such a statement a global, that an earlier output of the `select`
