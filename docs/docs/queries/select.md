@@ -690,13 +690,17 @@ over the column:
 (at (select {r: (map (fn [x] (str-join x "-")) l) from: t}) 'r)   ; ["a-b" "c" "d-e"]
 ```
 
-Two forms still read `str-join` as before. In an update, an arm of an `if`
-that chooses per row joins each row's cell: `(if (> k 1) (str-join s "-")
-"z")` writes `"z"` or the row's own text, and under a `where:` an `if`
-whose condition is one value writes the whole table's join, not the kept
-rows'. Under `by:`, an `if` whose
-condition varies by row takes the whole table's join in every group, not
-the group's own.
+In an arm of an `if` the join reads the same rows, as an aggregate in that
+arm does, in a select and in an update, written inline, through a helper or
+as a lambda written in place: `(if (> k 1) (str-join s "-") "z")` writes
+`"z"` or the whole table's join, under a `where:` the kept rows' join, and
+under `by:` each group's own ([#2168](https://github.com/RayforceDB/rayforce/issues/2168)).
+
+```lisp
+(set t (table [k g s] (list [1 2 3] ['u 'u 'v] (list "ax" "b" "c"))))
+(at (update {r: (if (> k 1) (str-join s "-") "z") from: t}) 'r)          ; ["z" "ax-b-c" "ax-b-c"]
+(at (select {r: (if (> k 1) (str-join s "-") "z") from: t by: g}) 'r)    ; (["z" "ax-b"] ["c"])
+```
 
 ### Membership of an atom in a column
 

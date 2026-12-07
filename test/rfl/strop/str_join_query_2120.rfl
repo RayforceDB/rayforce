@@ -81,12 +81,11 @@ J -- "ax-b-c-d"
 (count (select {r: (min (str-join s "-")) from: Z by: g})) -- 0
 (at (update {r: (upper (str-join s "-")) from: T}) 'r) -- ["AX-B-C-D" "AX-B-C-D" "AX-B-C-D" "AX-B-C-D"]
 (at (update {r: (upper (str-join s "-")) from: T where: (> k 2)}) 'r) -- ["" "" "C-D" "C-D"]
-;; The two forms that still read str-join as before: an update's if arm
-;; joins each row's cell, and an if under by: takes the whole table's join
-;; in every group.
-(at (update {r: (if (> k 1) (str-join s "-") "z") from: T}) 'r) -- ["z" "b" "c" "d"]
-(at (update {r: (if (> 1 0) (str-join s "-") "z") from: T where: (> k 2)}) 'r) -- ["" "" "ax-b-c-d" "ax-b-c-d"]
-(at (select {r: (if (> k 0) (str-join s "-") "") from: T by: g}) 'r) -- (list ["ax-b-c-d" "ax-b-c-d"] ["ax-b-c-d" "ax-b-c-d"])
+;; In an if's arm the join reads the rows the query reads: the whole table,
+;; the kept rows under where:, each group's rows under by: (#2168).
+(at (update {r: (if (> k 1) (str-join s "-") "z") from: T}) 'r) -- ["z" "ax-b-c-d" "ax-b-c-d" "ax-b-c-d"]
+(at (update {r: (if (> 1 0) (str-join s "-") "z") from: T where: (> k 2)}) 'r) -- ["" "" "c-d" "c-d"]
+(at (select {r: (if (> k 0) (str-join s "-") "") from: T by: g}) 'r) -- (list ["ax-b" "ax-b"] ["c-d" "c-d"])
 (set H2 (fn [x] (== (str-join x "-") "ax-b-c-d")))
 (at (select {r: (H2 s) from: T}) 'r) -- [true]
 
