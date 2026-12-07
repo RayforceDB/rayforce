@@ -880,6 +880,19 @@ select them first:
 (select {s: (sums (- score (avg score))) from: a}) ; s: [7.5 0.0]
 ```
 
+A helper whose one statement is a running call over its parameters is that
+running call, named or written in place: `((fn [x] (prior - x)) score)` and
+`(pm score)` with `pm` set to `(fn [x] (prior - x))` give what
+`(prior - score)` gives, under `where:` too
+([#2167](https://github.com/RayforceDB/rayforce/issues/2167); before, the one
+written in place ran row by row, and `prior` raised `type`). The running
+function is told by what it is, not by its name: with `ms` set to `msum`,
+`((fn [x] (ms 2 x)) score)` gives what `(msum 2 score)` gives. Written in
+place, it is taken so only when an argument reads a column: given none,
+`((fn [x] (msum 2 x)) (til 4))` still runs row by row, a list per row, where
+the named helper gives one vector
+([#2186](https://github.com/RayforceDB/rayforce/issues/2186)).
+
 The [whole-column verbs](#whole-column-projections) (`distinct`, `asc`,
 `desc`, `reverse`, `iasc`, `idesc`, `rank`, `xrank`, `rotate`, `take`, `drop`,
 `where`, `filter`, `raze`) are different: they see the surviving rows only, and under `by:` each

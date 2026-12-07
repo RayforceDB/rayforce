@@ -1,0 +1,73 @@
+;; A lambda written in place whose one body is a running call over its
+;; parameter, ((fn [x] (prior - x)) i), answers in a select as the
+;; call written inline and as the named helper (#2167).  The planner does
+;; not inline it (prior takes a function as a value), and row by row prior
+;; saw one cell and raised type.  It is now taken as a running call over
+;; the whole table, as the named helper is.
+(set T (table [i y k] (list [3 1 4 1] ['p 'q 'p 'q] [1 2 1 2])))
+(set pm1 (fn [x] (prior - x)))
+(at (select {r: (prior - i) from: T}) 'r) -- [0 -2 3 -3]
+(at (select {r: (pm1 i) from: T}) 'r) -- [0 -2 3 -3]
+(at (select {r: ((fn [x] (prior - x)) i) from: T}) 'r) -- [0 -2 3 -3]
+(at (update {r: ((fn [x] (prior - x)) i) from: T}) 'r) -- [0 -2 3 -3]
+;; under where:, beside a row output, inside a call, over no kept row
+(at (select {r: ((fn [x] (prior - x)) i) from: T where: (> i 1)}) 'r) -- (at (select {r: (prior - i) from: T where: (> i 1)}) 'r)
+(at (select {r: ((fn [x] (prior - x)) i) from: T where: (> i 1)}) 'r) -- [0 3]
+(at (select {a: i r: ((fn [x] (prior - x)) i) from: T}) 'r) -- [0 -2 3 -3]
+(at (select {r: (+ 1 ((fn [x] (prior - x)) i)) from: T}) 'r) -- [1 -1 4 -2]
+(at (select {r: (+ 1 (prior - i)) from: T}) 'r) -- [1 -1 4 -2]
+(at (select {r: ((fn [x] (prior - x)) i) from: T where: (> i 9)}) 'r) -- (at (select {r: (prior - i) from: T where: (> i 9)}) 'r)
+;; other functions given to prior, and an argument computed from a column
+(at (select {r: ((fn [x] (prior + x)) i) from: T}) 'r) -- (at (select {r: (prior + i) from: T}) 'r)
+(at (select {r: ((fn [x] (prior max x)) i) from: T}) 'r) -- [3 3 4 4]
+(at (select {r: ((fn [x] (prior - x)) (+ i 1)) from: T}) 'r) -- (at (select {r: (prior - (+ i 1)) from: T}) 'r)
+(at (select {r: ((fn [f x] (prior f x)) - i) from: T}) 'r) -- [0 -2 3 -3]
+;; one parameter per argument, any of them: a parameter the body does not
+;; read changes nothing
+(at (select {r: ((fn [x y] (prior - x)) i 0) from: T}) 'r) -- [0 -2 3 -3]
+;; a count of arguments other than the parameters' is the call's arity error
+(select {r: ((fn [x y] (prior - x)) i) from: T}) !- arity
+;; the body's builtin is told by its function object: an alias of a running
+;; builtin is that builtin, as written inline and in the named helper
+(set ms msum)
+(set pr prior)
+(set hms (fn [x] (ms 2 x)))
+(at (select {r: ((fn [x] (ms 2 x)) i) from: T}) 'r) -- [3 4 5 5]
+(at (select {r: ((fn [x] (ms 2 x)) i) from: T}) 'r) -- (at (select {r: (msum 2 i) from: T}) 'r)
+(at (select {r: ((fn [x] (ms 2 x)) i) from: T}) 'r) -- (at (select {r: (hms i) from: T}) 'r)
+(at (select {r: ((fn [x] (ms 2 x)) i) from: T where: (> i 1)}) 'r) -- (at (select {r: (msum 2 i) from: T where: (> i 1)}) 'r)
+(at (select {r: ((fn [x] (pr - x)) i) from: T}) 'r) -- [0 -2 3 -3]
+(at (select {a: i r: ((fn [x] (pr - x)) i) from: T}) 'r) -- [0 -2 3 -3]
+;; a parameter named like the builtin is the parameter: given a builtin,
+;; the call keeps dev's answer, row by row
+(at (select {r: ((fn [x sums] (sums x)) i reverse) from: T}) 'r) -- [3 1 4 1]
+;; a body that calls no running builtin keeps dev's answer, row by row
+(select {r: ((fn [x] (map count x)) i) from: T}) !- type
+;; a column named like the builtin does not change the call
+(set U (table [i prior] (list [3 1 4 1] [9 9 9 9])))
+(at (select {r: ((fn [x] (prior - x)) i) from: U}) 'r) -- (at (select {r: (prior - i) from: U}) 'r)
+;; under by: it already answered per group, and still does
+(at (select {r: ((fn [x] (prior - x)) i) from: T by: k}) 'r) -- (list [0 3] [-2 -3])
+(at (select {r: (sum ((fn [x] (prior - x)) i)) from: T by: k}) 'r) -- [3 -5]
+;; a running builtin the planner inlines answers as before
+(at (select {r: ((fn [x] (msum 2 x)) i) from: T}) 'r) -- [3 4 5 5]
+;; given no column, the lambda written in place still runs row by row, a
+;; list per row, as on dev; the named helper and the direct call give one
+;; vector (the split is #2186)
+(at (select {r: ((fn [x] (msum 2 x)) (til 4)) from: T}) 'r) -- (list [0 1 3 5] [0 1 3 5] [0 1 3 5] [0 1 3 5])
+(at (select {r: ((fn [x] (prior - x)) (til 4)) from: T}) 'r) -- (list [0 1 1 1] [0 1 1 1] [0 1 1 1] [0 1 1 1])
+(at (select {r: ((fn [x] (prior - x)) (til 4)) from: T where: (> i 1)}) 'r) -- (list [0 1 1 1] [0 1 1 1])
+;; a statement with an effect in the argument keeps the call where it is
+(set cnt2167 0)
+(select {r: ((fn [x] (prior - (do (set cnt2167 (+ cnt2167 1)) x))) i) from: T}) !- type
+;; the head is fn by its function object: with fn rebound as a global,
+;; (fn [i] ...) is a call of the new value, and the call keeps dev's answers
+(set fn2167 fn)
+(set fn (fn [a b] sums))
+(select {r: ((fn [i] (prior - i)) i) from: T}) !- type
+(select {a: i r: ((fn [i] (prior - i)) i) from: T}) !- type
+(select {r: ((fn [i] (prior - i)) i) from: T where: (> i 1)}) !- type
+(select {r: (+ 1 ((fn [i] (prior - i)) i)) from: T}) !- type
+(at (update {r: ((fn [i] (prior - i)) i) from: T where: (> i 1)}) 'r) -- [3 0Nl 7 0Nl]
+(set fn fn2167)
+(at (select {r: ((fn [x] (prior - x)) i) from: T}) 'r) -- [0 -2 3 -3]
