@@ -677,15 +677,44 @@ static test_result_t test_runtime_heapless_release_left(void) {
  * that is gone.  The block here is the only one its pool holds and its
  * buddy is free, so nothing but the count could keep that pool. */
 #define INFLIGHT_N (((int64_t)1 << 21) - 4)   /* one block of half a pool */
-static ray_t* g_if_blk;
-static ray_t* g_if_hold[2];
+#define INFLIGHT_HOLDS 64
+static ray_t*  g_if_blk;
+static ray_t*  g_if_hold[INFLIGHT_HOLDS + 1];
+static int64_t g_if_nhold;
+/* Is blk in one of the n pools the heap had, [b[i], e[i])?  Told by its
+ * address, not its pool's header: gcc 12 at -O3, seeing the block just
+ * allocated, reads ray_pool_of's header load through it as a write into
+ * zero bytes (-Werror=stringop-overflow). */
+static bool inflight_in_old_pool(const ray_t* blk, const uintptr_t* b, const uintptr_t* e,
+                                 uint32_t n) {
+    uintptr_t a = (uintptr_t)blk;
+    for (uint32_t i = 0; i < n; i++)
+        if (a >= b[i] && a < e[i]) return true;
+    return false;
+}
 static void inflight_alloc(void* arg) {
     (void)arg;
-    g_if_hold[0] = ray_vec_new(RAY_I64, 16);           /* a pool for the rest */
-    g_if_hold[1] = ray_vec_new(RAY_I64, INFLIGHT_N);   /* fills its free half */
-    g_if_blk     = ray_vec_new(RAY_I64, INFLIGHT_N);   /* a fresh pool's halves */
+    g_if_nhold = 0;
+    g_if_hold[g_if_nhold++] = ray_vec_new(RAY_I64, 16);   /* a pool for the rest */
+    /* The heap this thread took may be one earlier tests left, its pools
+     * holding their live blocks.  Fill the free halves of the pools it has,
+     * so the block lands in a pool of its own. */
+    static uintptr_t old_b[RAY_MAX_POOLS], old_e[RAY_MAX_POOLS];
+    uint32_t nold = ray_tl_heap->pool_count;
+    for (uint32_t i = 0; i < nold; i++) {
+        old_b[i] = (uintptr_t)ray_tl_heap->pools[i].base;
+        old_e[i] = old_b[i] + BSIZEOF(ray_tl_heap->pools[i].pool_order);
+    }
+    g_if_blk = NULL;
+    while (g_if_nhold <= INFLIGHT_HOLDS) {
+        ray_t* v = ray_vec_new(RAY_I64, INFLIGHT_N);
+        if (!v || RAY_IS_ERR(v)) return;
+        if (!inflight_in_old_pool(v, old_b, old_e, nold)) { g_if_blk = v; break; }
+        g_if_hold[g_if_nhold++] = v;
+    }
+    if (!g_if_blk) return;
     ray_t* buddy = ray_vec_new(RAY_I64, INFLIGHT_N);
-    if (!g_if_blk || RAY_IS_ERR(g_if_blk) || !buddy || RAY_IS_ERR(buddy)) return;
+    if (!buddy || RAY_IS_ERR(buddy)) return;
     g_if_blk->len = 3;
     ray_release(buddy);
 }
@@ -695,12 +724,30 @@ static void inflight_finish(void* arg) {
     (void)arg;
     ray_heap_init();   /* the idle heap the destroy handed on */
     ray_release(g_if_blk);
-    ray_release(g_if_hold[0]);
-    ray_release(g_if_hold[1]);
+    for (int64_t i = 0; i < g_if_nhold; i++) ray_release(g_if_hold[i]);
+    g_if_blk   = NULL;
+    g_if_nhold = 0;
     ray_mem_stats_t st;
     ray_mem_stats(&st);
     g_if_heap  = ray_tl_heap;
     g_if_bytes = st.bytes_allocated;
+}
+/* A failed run returns before inflight_finish: release what it still
+ * holds, up to INFLIGHT_HOLDS + 1 blocks of half a pool and a small one,
+ * so the tests after it in this process do not take a heap that holds them.  On a thread with
+ * a heap: a release on one with none leaves the block live (#2132). */
+static void inflight_teardown(void) {
+    if (!g_if_blk && g_if_nhold == 0) return;
+    ray_heap_init();
+    if (g_if_blk) {
+        /* stopped between the two stores: as ray_free_node, then the free */
+        if (ray_atomic_load(&g_if_blk->rc) == 0) ray_atomic_store(&g_if_blk->rc, 1);
+        ray_release(g_if_blk);
+    }
+    for (int64_t i = 0; i < g_if_nhold; i++)
+        if (g_if_hold[i] && !RAY_IS_ERR(g_if_hold[i])) ray_release(g_if_hold[i]);
+    g_if_blk   = NULL;
+    g_if_nhold = 0;
 }
 static test_result_t test_runtime_destroy_adopted_inflight_keeps_pool(void) {
     (void)ray_pool_get();
@@ -708,7 +755,9 @@ static test_result_t test_runtime_destroy_adopted_inflight_keeps_pool(void) {
     ray_thread_t t;
     TEST_ASSERT_TRUE(ray_thread_create(&t, inflight_alloc, NULL) == RAY_OK);
     TEST_ASSERT_TRUE(ray_thread_join(t) == RAY_OK);
-    TEST_ASSERT_TRUE(g_if_blk && !RAY_IS_ERR(g_if_blk) && g_if_blk->len == 3);
+    TEST_ASSERT_FMT(g_if_blk != NULL, "no fresh pool after %lld half-pool blocks",
+                    (long long)(g_if_nhold - 1));
+    TEST_ASSERT_TRUE(g_if_blk->len == 3);
     ray_heap_init();
     TEST_ASSERT_TRUE(own_heap_records(g_if_blk));
     /* The setup holds: nothing else recorded in the block's pool. */
@@ -2416,7 +2465,7 @@ const test_entry_t runtime_entries[] = {
     { "runtime/destroy_keeps_adopted_live_block", test_runtime_destroy_keeps_adopted_live_block, NULL, NULL },
     { "runtime/destroy_adopted_reuse_bounded", test_runtime_destroy_adopted_reuse_bounded, NULL, NULL },
     { "runtime/heapless_release_left", test_runtime_heapless_release_left, NULL, NULL },
-    { "runtime/destroy_adopted_inflight_keeps_pool", test_runtime_destroy_adopted_inflight_keeps_pool, NULL, NULL },
+    { "runtime/destroy_adopted_inflight_keeps_pool", test_runtime_destroy_adopted_inflight_keeps_pool, NULL, inflight_teardown },
     { "runtime/destroy_adopted_release_race", test_runtime_destroy_adopted_release_race, NULL, NULL },
     { "runtime/merge_carries_adopted_record", test_runtime_merge_carries_adopted_record, NULL, NULL },
     { "runtime/merge_then_exec_area", test_runtime_merge_then_exec_area, NULL, NULL },
