@@ -1,0 +1,97 @@
+;; A global bound to a special form is that form in a query, as outside
+;; one: a call whose head names it is planned as the form written under its
+;; own name, in a clause and in a helper the planner reads (#2148).
+(set t (table [v g] (list [1 2 3 4] ['p 'q 'p 'q])))
+(set cnt 0)
+(set Mif if)
+(set Mdo do)
+(set Mtry try)
+(set Mfn fn)
+(set Mquote quote)
+(set Mand and)
+(set Mor or)
+(set Mlet let)
+
+;; outside a query each alias answers as its form
+(list (Mif true 1 2) (Mdo 1 2) (Mtry (raise 'x) 9) ((Mfn [x] (+ x 1)) 1) (Mquote a) (Mand true false) (Mor false true)) -- (list 1 2 9 2 'a false true)
+
+;; a helper whose value is an if: written in place, its set run once
+(set hI (fn [x] (set cnt (+ cnt 1)) (Mif true (+ x 1) 0)))
+(set hS (fn [x] (set cnt (+ cnt 1)) (if true (+ x 1) 0)))
+(do (set cnt 0) (list (at (select {r: (hI v) from: t}) 'r) cnt)) -- (list [2 3 4 5] 1)
+(do (set cnt 0) (list (at (select {r: (hS v) from: t}) 'r) cnt)) -- (list [2 3 4 5] 1)
+(do (set cnt 0) (list (at (update {r: (hI v) from: t}) 'r) cnt)) -- (list [2 3 4 5] 1)
+(do (set cnt 0) (list (at (select {r: (sum (hI v)) from: t by: g}) 'r) cnt)) -- (list [6 8] 1)
+
+;; a do written in an output: its statement runs once, as the do's does
+(do (set cnt 0) (list (at (select {r: (Mdo (set cnt (+ cnt 1)) (+ v 1)) from: t}) 'r) cnt)) -- (list [2 3 4 5] 1)
+(do (set cnt 0) (list (at (select {r: (do (set cnt (+ cnt 1)) (+ v 1)) from: t}) 'r) cnt)) -- (list [2 3 4 5] 1)
+(do (set cnt 0) (list (at (update {r: (Mdo (set cnt (+ cnt 1)) (+ v 1)) from: t}) 'r) cnt)) -- (list [2 3 4 5] 1)
+
+;; a helper whose statement is a do
+(set hD (fn [x] (Mdo (set cnt (+ cnt 1))) (+ x 1)))
+(do (set cnt 0) (list (at (select {r: (hD v) from: t}) 'r) cnt)) -- (list [2 3 4 5] 1)
+
+;; the other forms answer as written under their own names
+(at (select {r: (Mquote v) from: t}) 'r) -- (at (select {r: (quote v) from: t}) 'r)
+(at (select {r: (Mand (> v 1) (< v 4)) from: t}) 'r) -- [false true true false]
+(at (select {r: (Mor (> v 3) (< v 2)) from: t}) 'r) -- [true false false true]
+(at (select {r: (Mtry (+ v 'a) 0) from: t}) 'r) -- (at (select {r: (try (+ v 'a) 0) from: t}) 'r)
+(at (select {r: (map (Mfn [y] (* y 2)) v) from: t}) 'r) -- [2 4 6 8]
+(at (select {r: (sum v) from: t where: (Mand (> v 1) true) by: g}) 'r) -- [6 3]
+
+;; a name a let, a parameter or a local of the caller binds is its value
+(set hL (fn [x] (let Mif neg) (Mif x)))
+(at (select {r: (hL v) from: t}) 'r) -- [-1 -2 -3 -4]
+(set hP (fn [Mif x] (Mif x)))
+(at (select {r: (hP neg v) from: t}) 'r) -- [-1 -2 -3 -4]
+((fn [Mif] (at (select {r: (Mif true v 0) from: t}) 'r)) (fn [a b c] 99)) -- [99 99 99 99]
+
+;; from: runs once, whether the query uses an alias or not
+(do (set cnt 0) (list (at (select {r: (+ v 1) from: (do (set cnt (+ cnt 1)) t)}) 'r) cnt)) -- (list [2 3 4 5] 1)
+(do (set cnt 0) (list (at (select {r: (hI v) from: (do (set cnt (+ cnt 10)) t)}) 'r) cnt)) -- (list [2 3 4 5] 11)
+(do (set cnt 0) (list (at (update {r: (Mdo (set cnt (+ cnt 1)) (+ v 1)) from: (do (set cnt (+ cnt 10)) t)}) 'r) cnt)) -- (list [2 3 4 5] 11)
+(set tu (table [v] (list [1 2])))
+(update {r: (Mif true v 0) from: 'tu})
+(at tu 'r) -- [1 2]
+
+;; a column named like the alias hides it as a head, in a helper too (#2070)
+(set t2 (table [v Mif] (list [1 2 3] [10 20 30])))
+(set hC (fn [x] (Mif true (+ x 1) 0)))
+(try (at (select {r: (Mif true v 0) from: t2}) 'r) (fn [e] (at e 'code))) -- 'type
+(try (at (select {r: (hC v) from: t2}) 'r) (fn [e] (at e 'code))) -- 'type
+(try (at (update {r: (Mif true v 0) from: t2}) 'r) (fn [e] (at e 'code))) -- 'type
+
+;; an alias of let binds nothing, in a query as outside one
+(set hT (fn [x] (Mlet y 1) (+ x y)))
+(try (hT 1) (fn [e] (at e 'code))) -- 'name
+(try (at (select {r: (hT v) from: t}) 'r) (fn [e] (at e 'code))) -- 'name
+
+;; or rebound to a lambda is no longer the form: an alias of the or builtin
+;; is still or, and is not read as the call the name or now makes
+(set or (fn [a b] 42))
+(or 1 2) -- 42
+(Mor false true) -- true
+(at (select {r: (Mor (> v 3) (< v 2)) from: t}) 'r) -- [true false false true]
+
+;; a parameter or a let of the caller named like an alias is what it holds
+(set Ado do)
+((fn [Ado] (at (select {r: (Ado v) from: t}) 'r)) (fn [y] (* y 5))) -- [5 10 15 20]
+((fn [] (let Ado (fn [y] (* y 5))) (at (select {r: (Ado v) from: t}) 'r))) -- [5 10 15 20]
+((fn [Ado] (at (update {r: (Ado v) from: t}) 'r)) (fn [y] (* y 5))) -- [5 10 15 20]
+;; a parameter named like it anywhere in the query keeps that alias as
+;; written in the whole query; another alias is still its form
+(do (set cnt 0) (list (at (select {r: (Ado (set cnt (+ cnt 1)) v) s: ((fn [Ado] (Ado v)) neg) from: t}) 'r) cnt)) -- (list [1 2 3 4] 4)
+(do (set cnt 0) (list (at (select {r: (Ado (set cnt (+ cnt 1)) v) from: t}) 'r) cnt)) -- (list [1 2 3 4] 1)
+(do (set cnt 0) (list (at (select {r: (Mdo (set cnt (+ cnt 1)) v) s: ((fn [Ado] (Ado v)) neg) from: t}) 'r) cnt)) -- (list [1 2 3 4] 1)
+;; a quoted call is data: its head stays the name written
+(set Aquote quote)
+(first (first (at (select {r: (Aquote (Ado 1 2)) from: t}) 'r))) -- 'Ado
+(first (first (at (select {r: (quote (Ado 1 2)) from: t}) 'r))) -- 'Ado
+;; a helper walked while its head's global held no form is walked again
+;; once that global holds one
+(set Kif 7)
+(set hK (fn [x] (set cnt (+ cnt 1)) (Kif true (+ x 1) 0)))
+(at (select {r: (try (hK v) 0) from: t}) 'r) -- [0 0 0 0]
+(set Kif if)
+(do (set cnt 0) (list (at (select {r: (hK v) from: t}) 'r) cnt)) -- (list [2 3 4 5] 1)

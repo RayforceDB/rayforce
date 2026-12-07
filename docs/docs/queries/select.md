@@ -248,7 +248,16 @@ collapses duplicates, `where` keeps the positions of the true rows):
 The verb is the builtin the name holds, whatever it is spelled: a global
 alias `(set rv reverse)`, a lambda parameter or a `let` holding `reverse`
 reverses the column as `(reverse price)` does, and a name holding any other
-function keeps its row-by-row call (#1810).
+function keeps its row-by-row call (#1810). The special forms `if`, `do`,
+`try`, `fn`, `quote`, `and` and `or` are judged the same way: a global bound to
+one, `(set myif if)`, is that form in every clause and in every helper the
+query calls, so a helper whose value is `(myif c a b)` is written in place as
+the helper with `(if c a b)` is, and `(mydo s v)` in an output runs `s` once.
+A parameter, a `let`, a local of the caller or a column named like the global
+hides it, in the whole query: a `(fn [myif] ...)` in one output leaves
+`(myif c a b)` in every other clause as written, while another alias is still
+its form. A global bound to `let` binds nothing, as outside a query
+([#2148](https://github.com/RayforceDB/rayforce/issues/2148)).
 
 `reverse`, `asc` and `desc` of one value give the value itself, as the
 direct call does, and the output answers as that value written alone: a

@@ -151,6 +151,21 @@ parameter or `let` of the name is what it holds, called as the head
 (select {r: (+ reverse 1) from: t})       ; r is [11 21 31]
 ```
 
+A global bound to the special form `if`, `do`, `try`, `fn`, `quote`, `and`
+or `or`, such as `(set myif if)`, is that form in a query as it is outside
+one: a call whose head names it, in a clause or in a helper the query calls,
+is planned as the form written under its own name, so a helper whose value is
+`(myif c a b)` is written in place as one whose value is `(if c a b)`, and its
+statements run once. A parameter, a `let` or a local of the caller named like
+it, and a column of its name, hide it as for any other alias, and the hide
+reaches the whole query: a parameter or a `let` of that name anywhere in it
+plans every call of the alias in the query as written, while another alias
+is still its form. A global bound
+to `let` binds nothing, in a query and outside one: `(mylet y 1)` is a call
+and `y` stays unbound. A global bound to `and`, `or` or `quote` is that form
+even after the form's own name is rebound to something else
+([#2148](https://github.com/RayforceDB/rayforce/issues/2148)).
+
 A helper's body sees the source columns the same way, whether the
 query calls it directly or a higher-order builtin such as `map`, `fold` or
 `scan` calls it, and whether it is named or fetched at run time:
