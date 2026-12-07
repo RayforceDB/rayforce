@@ -654,6 +654,21 @@ static void pkey_gather_fn(void* arg, uint32_t wid,
     }
 }
 
+/* Drop the partition starts (part_offsets[1..n_parts]) of a single F64
+ * key's sorted bits `k` that fall between 0.0 and -0.0: they differ in the
+ * sign bit alone and are one key.  Reads the starts only.  The new count. */
+static __attribute__((noinline, cold)) int64_t win_f64_join_zeros(const uint64_t* k,
+                                                                  int64_t* part_offsets,
+                                                                  int64_t n_parts) {
+    int64_t w = 0;
+    for (int64_t j = 1; j <= n_parts; j++) {
+        int64_t i = part_offsets[j];
+        if (((k[i] | k[i - 1]) << 1) == 0) continue;
+        part_offsets[++w] = i;
+    }
+    return w;
+}
+
 /* Segment count of a parted table = length of any parted column's segs
  * array (mirrors build_segment_table's own read, exec.c:3377-3384). */
 static int64_t window_parted_seg_count(ray_t* tbl) {
@@ -1696,10 +1711,15 @@ ray_t* exec_window(ray_graph_t* g, ray_op_t* op, ray_t* tbl) {
             else
                 pkey_gather_fn(&gctx, 0, 0, nrows);
 
-            /* Sequential scan on contiguous data (no random access) */
+            /* Sequential scan on contiguous data (no random access).  A
+             * single F64 key's 0.0 and -0.0 differ in the sign bit alone
+             * and are one key, as the sort (radix_f64_ord) and select by:
+             * take them (#2170): the starts between the two are dropped after. */
             for (int64_t i = 1; i < nrows; i++)
                 if (pkey_sorted[i] != pkey_sorted[i - 1])
                     part_offsets[++n_parts] = i;
+            if (n_part == 1 && sort_vecs[0]->type == RAY_F64 && n_parts > 0)
+                n_parts = win_f64_join_zeros(pkey_sorted, part_offsets, n_parts);
 
             scratch_free(pkey_hdr);
         } else {

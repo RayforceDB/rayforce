@@ -593,7 +593,7 @@ static const ray_sig_entry_t own_sigs[] = {
      "Add or modify columns: `{from: 't …}` updates the named table in place, `{from: t …}` returns a new table"},
     {"window", "(window <query: dict with from:, part:, asc:, desc:, frame: and funcs:>)",
      "Partitioned window query"},
-    /* docs: . `frame:` is `'whole`, `'running`, or a positive trailing row count. `first` and `last` give the frame's first or last row, a null included, in the value column's type; `min` and `max` skip nulls and keep the value column's type too, ordering SYM and STR by text and GUID by bytes, as `min` and `max` do outside a window. `asc:` and `desc:` name the sort columns in the order written: `asc:` sorts ascending, `desc:` descending */
+    /* docs: . `frame:` is `'whole`, `'running`, or a positive trailing row count. `first` and `last` give the frame's first or last row, a null included, in the value column's type; `min` and `max` skip nulls and keep the value column's type too, ordering SYM and STR by text and GUID by bytes, as `min` and `max` do outside a window. `asc:` and `desc:` name the sort columns in the order written: `asc:` sorts ascending, `desc:` descending. The `part:` keys group rows as `select`'s `by:` does: a float `-0.0` is the key `0.0` ([#2170](https://github.com/RayforceDB/rayforce/issues/2170)) */
     {"inner-join", "(inner-join <keys: sym vector> <left: table> <right: table>)",
      "Inner join — only matching rows from both sides"},
     {"left-join", "(left-join <keys: sym vector> <left: table> <right: table>)",
