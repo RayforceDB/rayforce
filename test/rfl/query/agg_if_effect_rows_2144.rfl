@@ -1,0 +1,55 @@
+;; An aggregate of an if whose condition is one value reads the if's value
+;; as a source that stands for every row, in select and update, with or
+;; without an effect in an arm (#2144).  The direct call counts one value.
+(set t (table [v s k] (list [1 2 3 4] ['a 'b 'c 'd] [1 1 2 2])))
+(set n 0)
+
+;; the issue's four cells and the direct call
+(at (select {r: (count (if (> (count v) 9) (do (set n 1) v) 0)) from: t}) 'r) -- [4]
+(at (update {r: (count (if (> (count v) 9) (do (set n 1) v) 0)) from: t}) 'r) -- [4 4 4 4]
+(at (select {r: (count (if (> (count v) 9) v 0)) from: t}) 'r) -- [4]
+(at (update {r: (count (if (> (count v) 9) v 0)) from: t}) 'r) -- [4 4 4 4]
+(count (if (> (count (at t 'v)) 9) (do (set n 1) (at t 'v)) 0)) -- 1
+;; the arm with the effect not taken: it does not run
+n -- 0
+
+;; the arm with the effect taken runs once, and a vector is counted as it is
+(set n 0)
+(at (update {r: (count (if (> (count v) 0) (do (set n (+ n 1)) v) 0)) from: t}) 'r) -- [4 4 4 4]
+n -- 1
+(set n 0)
+(at (update {r: (sum (if (> (count v) 0) (do (set n (+ n 1)) 2) v)) from: t}) 'r) -- [8 8 8 8]
+n -- 1
+(at (update {r: (sum (if (> (count v) 0) 2 v)) from: t}) 'r) -- [8 8 8 8]
+;; a helper with an effect, as the do
+(set H (fn [x] (set n (+ n 1)) x))
+(at (update {r: (count (if (> (count v) 9) (H v) 0)) from: t}) 'r) -- [4 4 4 4]
+
+;; under a where: the kept rows, as the select
+(at (select {r: (count (if (> (count v) 9) (do (set n 1) v) 0)) from: t where: (> v 1)}) 'r) -- [3]
+(at (update {r: (count (if (> (count v) 9) (do (set n 1) v) 0)) from: t where: (> v 1)}) 'r) -- [0Nl 3 3 3]
+
+;; inside arithmetic and under by:, the one value is counted once with the
+;; effect, in select and update alike, as before
+(at (select {r: (+ 1 (count (if (> (count v) 9) (do (set n 1) v) 0))) from: t}) 'r) -- [2]
+(at (update {r: (+ 1 (count (if (> (count v) 9) (do (set n 1) v) 0))) from: t}) 'r) -- [2 2 2 2]
+(at (select {r: (count (if (> (count v) 9) (do (set n 1) v) 0)) from: t by: k}) 'r) -- [1 1]
+(at (update {r: (count (if (> (count v) 9) (do (set n 1) v) 0)) from: t by: k}) 'r) -- [1 1 1 1]
+;; a symbol cannot be summed: type, as without the effect
+(update {r: (sum (if true 'q s)) from: t}) !- type
+(update {r: (sum (if true (do (set n 1) 'q) s)) from: t}) !- type
+;; an arm the planner leaves to the evaluator without an effect is counted
+;; as before
+(at (update {r: (count (if (> (count v) 9) (at v "zq9") 0)) from: t}) 'r) -- [1 1 1 1]
+;; a call not known to have no effect counts as one: a nested query, eval,
+;; parse, a map of a helper, a table made in the arm
+(set P (fn [x] x))
+(at (update {r: (count (if true (count (select {from: t})) v)) from: t}) 'r) -- [4 4 4 4]
+(at (update {r: (count (if true (eval (quote 2)) v)) from: t}) 'r) -- [4 4 4 4]
+(at (update {r: (count (if true (parse "2") v)) from: t}) 'r) -- [4 4 4 4]
+(at (update {r: (count (if true (sum (map P [1 1])) v)) from: t}) 'r) -- [4 4 4 4]
+(at (update {r: (count (if true (count (table [z] (list [1 2]))) v)) from: t}) 'r) -- [4 4 4 4]
+;; a date cannot be summed either; a string is left as it was over rows
+(update {r: (sum (if true (H 2024.01.01) v)) from: t}) !- type
+(at (update {r: (sum (if true (do (set n 1) "abc") v)) from: t}) 'r) -- (list "abc" "abc" "abc" "abc")
+(update {r: (sum (if true (do (set n 1) "abc") v)) from: (take t 0)}) !- type
