@@ -198,7 +198,10 @@ key or an aggregate), a `do` of several forms runs its earlier forms **once per
 query**, in order, over the selected rows: the rows `where:` keeps, or every row
 without one. Its last form is then planned as if it stood alone, and the names a
 `let` among the earlier forms binds are visible to it. `from:` and `where:` are
-still evaluated once each.
+still evaluated once each. A global bound to `do`, `(set mydo do)`, is `do`
+here too: `(mydo s v)` runs `s` once per query, as `(do s v)` does, and the same
+holds for a global bound to `if`, `try`, `fn`, `quote`, `and` or `or`
+([#2148](https://github.com/RayforceDB/rayforce/issues/2148)).
 
 ```text
 ‣ (set T (table [a i g] (list ['x 'y 'x 'y] [1 2 3 4] [0 1 0 1])))

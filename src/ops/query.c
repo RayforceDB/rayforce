@@ -65,6 +65,344 @@
 #include <stdatomic.h>
 #include <assert.h>
 #include "ops/walkmemo.h"
+#include "mem/sys.h"
+
+/* ── A global name bound to a special form (#2148) ───────────────────────────
+ *
+ * The planner tells the forms if, do, try, fn, quote, and and or by the
+ * symbol at a call's head.  A builtin is judged by the object its name
+ * holds, so a global bound to one of these forms is that form: outside a
+ * query (Mif c a b) is (if c a b).  When such a global exists, the query is
+ * planned with each head naming one written as the form's own name, and so
+ * is each helper body the planner reads (QBODY).  Whether one exists is
+ * decided once per change of a global holding a builtin (g_builtin_epoch);
+ * with none, a query pays that one check.  A name a parameter, a let or a
+ * local of the caller binds, or a column of the source table names, keeps
+ * its own meaning, and an alias of let is a call, as the compiler takes
+ * it. */
+typedef struct { int64_t alias, form; } qfa_pair_t;
+enum { QFA_IF, QFA_DO, QFA_TRY, QFA_FN, QFA_QUOTE, QFA_AND, QFA_OR, QFA_N };
+static _Thread_local qfa_pair_t* g_qfa;
+static _Thread_local int32_t g_qfa_n;
+static _Thread_local uint64_t g_qfa_bepoch, g_qfa_sepoch;
+static _Thread_local int64_t g_qfa_ids[QFA_N], g_qfa_let;
+static _Thread_local uint64_t g_qfa_mask;   /* bit (alias id & 63) of each alias */
+
+/* The form whose builtin `v` is: its name's index in qfa_names, or -1. */
+static const char* const qfa_names[] = { "if", "do", "try", "fn", "quote", "and", "or" };
+static int qfa_form_of(ray_t* v) {
+    if (!v || RAY_IS_ERR(v) || !(v->attrs & RAY_FN_SPECIAL_FORM)) return -1;
+    const void* f = (const void*)(uintptr_t)v->i64;
+    if (v->type == RAY_BINARY) return f == (const void*)ray_try_fn ? QFA_TRY : -1;
+    if (v->type != RAY_VARY) return -1;
+    if (ray_is_cond_fn(f)) return QFA_IF;
+    if (f == (const void*)ray_do_fn) return QFA_DO;
+    if (f == (const void*)ray_fn) return QFA_FN;
+    if (f == (const void*)ray_quote_fn) return QFA_QUOTE;
+    if (f == (const void*)ray_and_vary_fn) return QFA_AND;
+    if (f == (const void*)ray_or_vary_fn) return QFA_OR;
+    return -1;
+}
+
+__attribute__((noinline))
+static void qfa_refresh(uint64_t be, uint64_t se) {
+    if (g_qfa) ray_sys_free(g_qfa);
+    g_qfa = NULL;
+    g_qfa_n = 0;
+    int64_t* ids = g_qfa_ids;
+    g_qfa_let = ray_sym_intern("let", 3);
+    bool ok = g_qfa_let >= 0;
+    for (int k = 0; k < QFA_N; k++) {
+        ids[k] = ray_sym_intern(qfa_names[k], strlen(qfa_names[k]));
+        ok = ok && ids[k] >= 0;
+    }
+    int32_t cap = ray_env_global_count();
+    int64_t* syms = ok && cap > 0 ? (int64_t*)ray_sys_alloc((size_t)cap * sizeof(int64_t)) : NULL;
+    ray_t** vals = syms ? (ray_t**)ray_sys_alloc((size_t)cap * sizeof(ray_t*)) : NULL;
+    int32_t n = syms && vals ? ray_env_list(syms, vals, cap) : 0;
+    int32_t na = 0;
+    int8_t* form = n > 0 ? (int8_t*)ray_sys_alloc((size_t)n) : NULL;
+    for (int32_t i = 0; form && i < n; i++) {
+        int k = qfa_form_of(vals[i]);
+        if (k < 0 || syms[i] == ids[k]) continue;
+        /* quote, and and or are resolved: rebound, the name is no form */
+        if (k >= QFA_QUOTE && qfa_form_of(ray_env_get_global(ids[k])) != k) continue;
+        syms[na] = syms[i];
+        form[na++] = (int8_t)k;
+    }
+    if (na > 0) {
+        g_qfa = (qfa_pair_t*)ray_sys_alloc((size_t)na * sizeof(qfa_pair_t));
+        for (int32_t i = 0; g_qfa && i < na; i++)
+            g_qfa[i] = (qfa_pair_t){ syms[i], ids[form[i]] };
+        g_qfa_n = g_qfa ? na : 0;
+    }
+    g_qfa_mask = 0;
+    for (int32_t i = 0; i < g_qfa_n; i++) g_qfa_mask |= UINT64_C(1) << ((uint64_t)g_qfa[i].alias & 63);
+    /* a name not interned, or a listing that failed, is looked for again */
+    bool done = ok && (cap <= 0 || (syms && vals)) && (n == 0 || form) && (na == 0 || g_qfa);
+    if (form) ray_sys_free(form);
+    if (syms) ray_sys_free(syms);
+    if (vals) ray_sys_free(vals);
+    g_qfa_bepoch = done ? be : 0;
+    g_qfa_sepoch = se;
+}
+
+/* The builtin epoch at which a listing found no global bound to a form,
+ * or 0: while g_builtin_epoch stays there, a query reads these two and no
+ * more.  Whether a global holds a form changes only with a write that
+ * moves that epoch. */
+static _Atomic uint64_t g_qfa_none_epoch;
+
+/* How many globals are bound to one of the forms. */
+__attribute__((noinline))
+static int32_t qfa_count_slow(void) {
+    uint64_t be = atomic_load_explicit(&g_builtin_epoch, memory_order_acquire);
+    uint64_t se = ray_sym_epoch();
+    if (be != g_qfa_bepoch || se != g_qfa_sepoch) qfa_refresh(be, se);
+    if (g_qfa_n == 0 && g_qfa_bepoch == be) atomic_store_explicit(&g_qfa_none_epoch, be, memory_order_relaxed);
+    return g_qfa_n;
+}
+static inline bool qfa_none(void) {
+    return atomic_load_explicit(&g_builtin_epoch, memory_order_relaxed) ==
+           atomic_load_explicit(&g_qfa_none_epoch, memory_order_relaxed);
+}
+
+/* The names an expression binds (a let's name, a lambda's parameters) that
+ * are aliases: those keep their own meaning wherever the expression is.
+ * One flag per alias of g_qfa, so every alias bound fits; `full` (a walk
+ * too deep, or no room for the flags) plans the expression as written. */
+typedef struct { uint8_t inl[64]; uint8_t* kept; bool full; } qfa_keep_t;
+static void qfa_keep_init(qfa_keep_t* k) {
+    k->full = false;
+    k->kept = g_qfa_n <= (int32_t)sizeof k->inl ? k->inl : (uint8_t*)ray_sys_alloc((size_t)g_qfa_n);
+    if (!k->kept) { k->kept = k->inl; k->full = true; return; }
+    memset(k->kept, 0, g_qfa_n <= (int32_t)sizeof k->inl ? sizeof k->inl : (size_t)g_qfa_n);
+}
+static void qfa_keep_free(qfa_keep_t* k) {
+    if (k->kept != k->inl) ray_sys_free(k->kept);
+}
+/* The source table of the query being planned: a column of it hides a
+ * global alias as a call's head, in a helper too (#2070). */
+static _Thread_local ray_t* g_qfa_tbl;
+static void qfa_keep_add(qfa_keep_t* k, int64_t id) {
+    for (int32_t i = 0; i < g_qfa_n; i++) {
+        if (g_qfa[i].alias != id) continue;
+        k->kept[i] = 1;
+        return;
+    }
+}
+static void qfa_keep_syms(qfa_keep_t* k, ray_t* v) {
+    if (!v) return;
+    if (v->type == -RAY_SYM) { qfa_keep_add(k, v->i64); return; }
+    if (v->type != RAY_SYM) return;
+    for (int64_t i = 0; i < v->len; i++)
+        qfa_keep_add(k, ray_read_sym(ray_data(v), i, RAY_SYM, v->attrs));
+}
+static void qfa_keep_walk(qfa_keep_t* k, ray_t* e, int depth) {
+    if (!e || depth > 256) { k->full = true; return; }
+    if (e->type == RAY_DICT) {
+        ray_t* vs = ray_dict_vals(e);
+        if (vs && vs->type == RAY_LIST)
+            for (int64_t i = 0; i < vs->len; i++) qfa_keep_walk(k, ((ray_t**)ray_data(vs))[i], depth + 1);
+        return;
+    }
+    if (e->type != RAY_LIST || e->len == 0) return;
+    ray_t** es = (ray_t**)ray_data(e);
+    if (e->len >= 2 && es[0] && es[0]->type == -RAY_SYM && !(es[0]->attrs & ATTR_QUOTED)) {
+        int64_t h = es[0]->i64;
+        bool fn = h == g_qfa_ids[QFA_FN];
+        for (int32_t i = 0; !fn && i < g_qfa_n; i++)
+            fn = g_qfa[i].alias == h && g_qfa[i].form == g_qfa_ids[QFA_FN];
+        if (h == g_qfa_let || fn) qfa_keep_syms(k, es[1]);   /* a let's name, a lambda's parameters */
+    }
+    for (int64_t i = 0; i < e->len; i++) qfa_keep_walk(k, es[i], depth + 1);
+}
+
+/* The form a head names, or -1. */
+static int64_t qfa_head_form(ray_t* h, const qfa_keep_t* k) {
+    if (!h || h->type != -RAY_SYM || (h->attrs & ATTR_QUOTED) || k->full) return -1;
+    for (int32_t i = 0; i < g_qfa_n; i++)
+        if (g_qfa[i].alias == h->i64)
+            return k->kept[i] || ray_env_get_local(h->i64) || ray_env_has_lexical_local(h->i64) ||
+                   (g_qfa_tbl && ray_table_has_col(g_qfa_tbl, h->i64)) ? -1 : g_qfa[i].form;
+    return -1;
+}
+
+static ray_t* qfa_canon(ray_t* e, const qfa_keep_t* k, bool stmts, int depth);
+
+/* Replace slot i of the copy *out of `e` (made on the first change) with
+ * `sub` (owned).  False on oom, *out then released and NULL. */
+static bool qfa_put(ray_t* e, ray_t** out, int64_t i, ray_t* sub) {
+    if (!*out) {
+        ray_t* c = ray_list_new(e->len);
+        if (c && RAY_IS_ERR(c)) { ray_error_free(c); c = NULL; }
+        for (int64_t j = 0; j < e->len && c; j++) {
+            ray_t* nx = ray_list_append(c, ((ray_t**)ray_data(e))[j]);
+            if (!nx || RAY_IS_ERR(nx)) {
+                ray_release(c);
+                if (nx) ray_error_free(nx);
+                c = NULL;
+                break;
+            }
+            c = nx;
+        }
+        if (!c) { ray_release(sub); *out = NULL; return false; }
+        c->attrs = e->attrs;
+        *out = c;
+    }
+    ray_t** os = (ray_t**)ray_data(*out);
+    ray_release(os[i]);
+    os[i] = sub;
+    return true;
+}
+
+/* `e` with each head naming a form's alias written as the form, or NULL
+ * when nothing changes; an error on oom.  `stmts`: `e` is a list of
+ * statements (a lambda's body), not a call. */
+static ray_t* qfa_canon(ray_t* e, const qfa_keep_t* k, bool stmts, int depth) {
+    if (!e || depth > 256) return NULL;
+    if (e->type == RAY_DICT) {
+        ray_t* vs = ray_dict_vals(e);
+        if (!vs || vs->type != RAY_LIST) return NULL;
+        ray_t* nv = qfa_canon(vs, k, true, depth + 1);
+        if (!nv || RAY_IS_ERR(nv)) return nv;
+        ray_t* ks = ray_dict_keys(e);
+        ray_retain(ks);
+        return ray_dict_new(ks, nv);
+    }
+    if (e->type != RAY_LIST || e->len == 0 || (e->attrs & ATTR_QUOTED)) return NULL;
+    ray_t** es = (ray_t**)ray_data(e);
+    ray_t* out = NULL;
+    int64_t i0 = 0;
+    if (!stmts) {
+        int64_t form = qfa_head_form(es[0], k);
+        int64_t head = form >= 0 ? form
+                     : es[0] && es[0]->type == -RAY_SYM && !(es[0]->attrs & ATTR_QUOTED) ? es[0]->i64 : -1;
+        if (form >= 0) {
+            ray_t* s = ray_sym(form);
+            if (!s || RAY_IS_ERR(s)) return s ? s : ray_error("oom", NULL);
+            if (!qfa_put(e, &out, 0, s)) return ray_error("oom", NULL);
+        }
+        if (head >= 0 && head == g_qfa_ids[QFA_QUOTE]) return out;   /* data */
+        i0 = head >= 0 ? 1 : 0;
+    }
+    for (int64_t i = i0; i < e->len; i++) {
+        ray_t* sub = qfa_canon(es[i], k, false, depth + 1);
+        if (!sub) continue;
+        if (RAY_IS_ERR(sub)) { if (out) ray_release(out); return sub; }
+        if (!qfa_put(e, &out, i, sub)) return ray_error("oom", NULL);
+    }
+    return out;
+}
+
+/* The helper bodies of the query being planned, written with the forms'
+ * names: set while a query runs with an alias bound, else NULL. */
+typedef struct { ray_t* lam; ray_t* body; } qfa_body_t;
+typedef struct { qfa_body_t* e; int32_t n, cap; } qfa_bodies_t;
+static _Thread_local qfa_bodies_t* g_qfa_bodies;
+static _Atomic int32_t g_qfa_scopes;   /* such queries running, on any thread */
+
+__attribute__((noinline))
+static ray_t* qfa_body(ray_t* lam) {
+    qfa_bodies_t* b = g_qfa_bodies;
+    ray_t* body = LAMBDA_BODY(lam);
+    for (int32_t i = 0; i < b->n; i++) if (b->e[i].lam == lam) return b->e[i].body;
+    qfa_keep_t k;
+    qfa_keep_init(&k);
+    qfa_keep_syms(&k, LAMBDA_PARAMS(lam));
+    qfa_keep_walk(&k, body, 0);
+    ray_t* nb = qfa_canon(body, &k, true, 0);
+    qfa_keep_free(&k);
+    if (nb && RAY_IS_ERR(nb)) { ray_error_free(nb); return body; }
+    if (!nb) { nb = body; ray_retain(nb); }   /* unchanged: kept, so it is walked once */
+    if (b->n == b->cap) {
+        int32_t cap = b->cap ? b->cap * 2 : 8;
+        qfa_body_t* ne = (qfa_body_t*)ray_sys_alloc((size_t)cap * sizeof(qfa_body_t));
+        if (!ne) { ray_release(nb); return body; }
+        if (b->n) memcpy(ne, b->e, (size_t)b->n * sizeof(qfa_body_t));
+        if (b->e) ray_sys_free(b->e);
+        b->e = ne;
+        b->cap = cap;
+    }
+    ray_retain(lam);   /* the pointer stays this lambda's while the query runs */
+    b->e[b->n++] = (qfa_body_t){ lam, nb };
+    return nb;
+}
+
+/* A helper's body as the planner reads it. */
+#define QBODY(lam) (RAY_UNLIKELY(atomic_load_explicit(&g_qfa_scopes, memory_order_relaxed) != 0) && \
+                    g_qfa_bodies ? qfa_body(lam) : LAMBDA_BODY(lam))
+
+/* The scope of one query with an alias bound: the query written with the
+ * forms' names (NULL when unchanged) and the bodies read while it runs. */
+static ray_t* dict_get(ray_t* dict, const char* key);
+typedef struct { qfa_bodies_t bodies; qfa_bodies_t* prev; ray_t* dict; ray_t* tbl; ray_t* prev_tbl; } qfa_scope_t;
+static ray_t* qfa_enter(qfa_scope_t* s, ray_t* dict) {
+    s->bodies = (qfa_bodies_t){ NULL, 0, 0 };
+    s->prev = g_qfa_bodies;
+    s->prev_tbl = g_qfa_tbl;
+    s->dict = s->tbl = NULL;
+    /* the source table, read as query_write_lead_helpers reads it, and
+     * written into the query in place of from:, so from: still runs once;
+     * with no table known the query is planned as written */
+    ray_t* from = dict->type == RAY_DICT ? dict_get(dict, "from") : NULL;
+    if (!from) return NULL;
+    ray_t* fv = ray_eval(from);
+    if (!fv || RAY_IS_ERR(fv)) return fv ? fv : ray_error("oom", NULL);
+    if (ray_is_lazy(fv)) {
+        fv = ray_lazy_materialize(fv);
+        if (!fv || RAY_IS_ERR(fv)) return fv ? fv : ray_error("oom", NULL);
+    }
+    ray_t* tbl = fv->type == -RAY_SYM ? ray_env_get(fv->i64) : fv;   /* an update in place: the name stays */
+    ray_t* d = NULL;
+    if (tbl && tbl->type == RAY_TABLE) {
+        ray_retain(tbl);
+        s->tbl = tbl;
+        g_qfa_tbl = tbl;
+        qfa_keep_t k;
+        qfa_keep_init(&k);
+        qfa_keep_walk(&k, dict, 0);
+        d = qfa_canon(dict, &k, false, 0);
+        qfa_keep_free(&k);
+        if (d && RAY_IS_ERR(d)) { ray_release(fv); return d; }
+    }
+    if (!d) { ray_retain(dict); d = dict; }
+    ray_t* key = ray_sym(ray_sym_intern("from", 4));
+    if (!key || RAY_IS_ERR(key)) {
+        ray_release(d);
+        ray_release(fv);
+        return key ? key : ray_error("oom", NULL);
+    }
+    d = ray_dict_upsert(d, key, fv);
+    ray_release(key);
+    ray_release(fv);
+    if (!d || RAY_IS_ERR(d)) return d ? d : ray_error("oom", NULL);
+    s->dict = d;
+    if (s->tbl) {
+        g_qfa_bodies = &s->bodies;
+        atomic_fetch_add_explicit(&g_qfa_scopes, 1, memory_order_relaxed);
+        /* the lead verdicts kept before (query_head_is_lead) read the
+         * bodies as written, and those kept while this runs read them with
+         * the forms' names: the generation moves on entry and exit */
+        __atomic_add_fetch(&g_env_lambda_gen, 1, __ATOMIC_RELEASE);
+    }
+    return NULL;
+}
+static void qfa_leave(qfa_scope_t* s) {
+    if (g_qfa_bodies == &s->bodies) {
+        atomic_fetch_sub_explicit(&g_qfa_scopes, 1, memory_order_relaxed);
+        __atomic_add_fetch(&g_env_lambda_gen, 1, __ATOMIC_RELEASE);
+    }
+    g_qfa_bodies = s->prev;
+    for (int32_t i = 0; i < s->bodies.n; i++) {
+        ray_release(s->bodies.e[i].body);
+        ray_release(s->bodies.e[i].lam);
+    }
+    if (s->bodies.e) ray_sys_free(s->bodies.e);
+    if (s->dict) ray_release(s->dict);
+    g_qfa_tbl = s->prev_tbl;
+    if (s->tbl) ray_release(s->tbl);
+}
 
 #ifdef DEBUG
 /* Test seam (ray_select_keys_alloc_fail_for_test): the nth allocation of
@@ -3270,7 +3608,7 @@ __attribute__((noinline, cold))
 static bool query_zero_param_named_in(ray_t* fn, ray_t* tbl) {
     ray_t* ps = LAMBDA_PARAMS(fn);
     if (!ps || ps->type == RAY_SYM) return false;
-    ray_t* bodies = LAMBDA_BODY(fn);
+    ray_t* bodies = QBODY(fn);
     if (!bodies || bodies->type != RAY_LIST) return false;
     for (int64_t i = 0; i < bodies->len; i++)
         if (in_lambda_body_in(((ray_t**)ray_data(bodies))[i], tbl, false)) return true;
@@ -3580,7 +3918,7 @@ static ray_op_t* compile_expr_dag_node(ray_graph_t* g, ray_t* expr) {
              * from the query, so it is always called. */
             if (gv && gv->type == RAY_LAMBDA && !LAMBDA_CLOSURE(gv) && !LAMBDA_TRUSTED(gv)) {
                 ray_t* formals  = LAMBDA_PARAMS(gv);
-                ray_t* body_lst = LAMBDA_BODY(gv);
+                ray_t* body_lst = QBODY(gv);
                 if (formals && formals->type != RAY_SYM) formals = query_named_params(gv, g->table);
                 if (formals && body_lst && body_lst->type == RAY_LIST &&
                     ray_len(body_lst) == 1 &&
@@ -4649,7 +4987,7 @@ bool ray_pmap_fn_pure(ray_t* fn) {
      * query's text, on the tree walker with the query's rules */
     if (LAMBDA_TRUSTED(fn) || LAMBDA_CAPQ(fn)) return false;
     ray_t* params = LAMBDA_PARAMS(fn);
-    ray_t* body = LAMBDA_BODY(fn);
+    ray_t* body = QBODY(fn);
     if (!body || body->type != RAY_LIST) return false;
     pmap_scope_t sc = { .n = 0, .closure = LAMBDA_CLOSURE(fn) };
     if (sc.closure && sc.closure->type != RAY_DICT) return false;
@@ -4888,7 +5226,7 @@ static bool key_lambda_call_pure(ray_t* lam, ray_t** args, int64_t nargs, int de
      * call reads.  An effect, which also keeps query_inline_walk from
      * expanding it into the query. */
     if (LAMBDA_TRUSTED(lam)) return false;
-    ray_t* body = LAMBDA_BODY(lam);
+    ray_t* body = QBODY(lam);
     if (!body || body->type != RAY_LIST) return false;
     key_bind_t binds[KEY_PURE_MAX_BIND];
     key_pure_ctx_t ctx = { LAMBDA_CLOSURE(lam), binds, 0, 0 };
@@ -5753,7 +6091,7 @@ ray_t* query_walk_impl(ray_t* expr, ray_t* tbl,
          * A trusted lambda never gets here: key_lambda_call_pure counts its
          * call an effect, and no expression with an effect is expanded. */
         if (fn && fn->type == RAY_LAMBDA && !LAMBDA_CLOSURE(fn)) {
-            ray_t* bodies = LAMBDA_BODY(fn);
+            ray_t* bodies = QBODY(fn);
             if (bodies && bodies->type == RAY_LIST && bodies->len >= 1 &&
                 (bodies->len == 1 || (lead_walk && !LAMBDA_TRUSTED(fn) && !LAMBDA_CAPQ(fn)))) {
                 params = LAMBDA_PARAMS(fn);
@@ -6379,7 +6717,7 @@ static int expr_helper_arg_reads_column(ray_t* expr, ray_t* tbl, int depth) {
         if (tbl_has_col(tbl, expr->i64) || ray_sym_is_dotted(expr->i64)) return 0;
         ray_t* fn = ray_env_get(expr->i64);
         if (!fn || fn->type != RAY_LAMBDA) return 0;
-        ray_t* body = LAMBDA_BODY(fn);
+        ray_t* body = QBODY(fn);
         if (!body || body->type != RAY_LIST) return 0;
         for (int64_t i = 0; i < body->len; i++) {
             ray_t* st = ((ray_t**)ray_data(body))[i];
@@ -6510,7 +6848,7 @@ static int expr_reads_rows_whole(ray_t* e, ray_t* tbl, bool row, bool in_body, i
         for (int64_t i = 1; i < e->len; i++)
             if (expr_reads_rows_whole(el[i], tbl, row, in_body, depth + 1)) return 1;
         if (LAMBDA_CLOSURE(fn)) return 0;
-        ray_t* body = LAMBDA_BODY(fn);
+        ray_t* body = QBODY(fn);
         for (int64_t i = 0; body && body->type == RAY_LIST && i < body->len; i++)
             if (expr_reads_rows_whole(((ray_t**)ray_data(body))[i], tbl, row, true, depth + 1)) return 1;
         return 0;
@@ -7193,7 +7531,7 @@ static __attribute__((noinline)) bool helper_call_is_sym_concat_pair(ray_t* e, r
         if (tbl_has_col(tbl, h->i64) || ray_env_has_lexical_local(h->i64)) return false;
         ray_t* fn = ray_env_get(h->i64);
         if (!fn || fn->type != RAY_LAMBDA || LAMBDA_CLOSURE(fn)) return false;
-        ray_t* bodies = LAMBDA_BODY(fn);
+        ray_t* bodies = QBODY(fn);
         if (!bodies || bodies->type != RAY_LIST || bodies->len != 1) return false;
         params = LAMBDA_PARAMS(fn); body = ((ray_t**)ray_data(bodies))[0];
     } else if (h->type == RAY_LIST && h->len == 3) {
@@ -7408,7 +7746,7 @@ static bool head_reads_no_column(ray_t* h, ray_t* tbl, const head_binds_t* binds
     if (fn->type == RAY_VARY && (const void*)(uintptr_t)fn->i64 == (const void*)ray_quote_fn) return true;
     if (fn->type == RAY_LAMBDA) {
         if (LAMBDA_CLOSURE(fn)) return false;
-        ray_t* body = LAMBDA_BODY(fn);
+        ray_t* body = QBODY(fn);
         if (!body || body->type != RAY_LIST) return false;
         for (int64_t i = 0; i < body->len; i++)
             if (!head_reads_no_column(((ray_t**)ray_data(body))[i], tbl, binds, depth + 1)) return false;
@@ -7469,7 +7807,7 @@ static ray_t* query_computed_head_fn(ray_t* h, ray_t* tbl, const head_binds_t* b
     if (failed) return NULL;
     bool lambda = v->type == RAY_LAMBDA && !LAMBDA_CLOSURE(v) && !LAMBDA_CAPROWS(v) &&
                   !LAMBDA_CAPQ(v) && !LAMBDA_TRUSTED(v) && LAMBDA_PARAMS(v) &&
-                  LAMBDA_BODY(v) && LAMBDA_BODY(v)->type == RAY_LIST && LAMBDA_BODY(v)->len > 0;
+                  QBODY(v) && QBODY(v)->type == RAY_LIST && QBODY(v)->len > 0;
     bool builtin = v->type >= RAY_UNARY && v->type <= RAY_VARY && !(v->attrs & RAY_FN_SPECIAL_FORM);
     if (!lambda && !builtin) {
         ray_release(v);
@@ -8107,7 +8445,7 @@ static unsigned query_text_scan_dict(ray_t* dict, ray_t* tbl, unsigned want) {
  * (one with an effect leaves the select as written,
  * select_plan_named_heads).  Owned; NULL on oom. */
 static ray_t* query_lambda_form(ray_t* lam) {
-    ray_t* body = LAMBDA_BODY(lam);
+    ray_t* body = QBODY(lam);
     ray_t* out = ray_list_new((int32_t)(body->len + 2));
     ray_t* fs = out && !RAY_IS_ERR(out) ? ray_sym(ray_sym_intern("fn", 2)) : NULL;
     if (!fs || RAY_IS_ERR(fs)) {
@@ -8630,7 +8968,7 @@ static bool wv_lambda_value(ray_t* v, bool in_body, ray_t** params, ray_t* const
     if (!v) return false;
     if (v->type == RAY_LAMBDA) {
         if (LAMBDA_CLOSURE(v)) return false;
-        ray_t* bodies = LAMBDA_BODY(v);
+        ray_t* bodies = QBODY(v);
         if (!bodies || bodies->type != RAY_LIST) return false;
         *params = LAMBDA_PARAMS(v); *body = (ray_t* const*)ray_data(bodies); *nbody = bodies->len;
         return true;
@@ -17289,7 +17627,7 @@ static bool empty_probe_walk(ray_t* e, ray_t* tbl, int depth, bool row);
 /* The body of the lambda `lam`: its forms, each walked as empty_probe_walk
  * walks an expression (the body is the list of them, not a call). */
 static bool empty_probe_walk_body(ray_t* lam, ray_t* tbl, int depth, bool row) {
-    ray_t* body = LAMBDA_BODY(lam);
+    ray_t* body = QBODY(lam);
     if (!body) return false;
     if (body->type != RAY_LIST) return empty_probe_walk(body, tbl, depth, row);
     ray_t** forms = (ray_t**)ray_data(body);
@@ -19992,11 +20330,11 @@ static void zero_row_col_names(ray_t* e, ray_t* tbl, int64_t* syms, int* n, int 
         if (ray_env_has_lexical_local(e->i64)) return;
         ray_t* v = ray_env_get(e->i64);
         if (v && !RAY_IS_ERR(v) && v->type == RAY_LAMBDA)
-            zero_row_col_names(LAMBDA_BODY(v), tbl, syms, n, cap, depth + 1);
+            zero_row_col_names(QBODY(v), tbl, syms, n, cap, depth + 1);
         return;
     }
     if (e->type == RAY_LAMBDA) {
-        zero_row_col_names(LAMBDA_BODY(e), tbl, syms, n, cap, depth + 1);
+        zero_row_col_names(QBODY(e), tbl, syms, n, cap, depth + 1);
         return;
     }
     if (e->type != RAY_LIST || (e->attrs & ATTR_QUOTED)) return;
@@ -28928,6 +29266,133 @@ static void query_scan_dict(ray_t* dict, bool* has_do, bool* lead) {
     }
 }
 
+/* Can the planner meet an alias planning `e`: does `e`, or the body of a
+ * helper a name in it holds, at any depth, name one?  A walk, nothing
+ * allocated: a query that cannot is planned as written, with no scope.  A
+ * name is looked up only when it may hold a lambda: a name the query's
+ * frames bind to a lambda, a list or a dict, or a global whose bits are in
+ * the callee masks (env.c).  A helper's body is walked without the
+ * frames: its free names are globals, and a lambda its parameters receive
+ * is named where it is passed.  What the walk cannot follow (a closure, a
+ * dotted name, a computed head, a walk too deep or too wide) answers yes.
+ * The verdict of a global helper is kept while g_env_lambda_gen and
+ * g_builtin_epoch stand: rebinding a global to or from a lambda, or to a
+ * form, moves one of them, and a lambda bound to a global lives while
+ * bound. */
+typedef struct { const qfa_pair_t* a; uint64_t mask; int32_t na; int32_t n; int64_t fn; int32_t inlam; int32_t nloc; int64_t loc[8]; ray_t* seen[16]; } qfa_seen_t;
+#define QFA_VCACHE 16
+typedef struct { uint64_t gen, be; int32_t n; ray_t* lam[QFA_VCACHE]; bool yes[QFA_VCACHE]; } qfa_vcache_t;
+static _Thread_local qfa_vcache_t g_qfa_vc;
+static bool qfa_mentions(ray_t* e, qfa_seen_t* sn, bool stmts, int depth);
+static bool qfa_mentions_lambda(ray_t* v, qfa_seen_t* sn, int depth) {
+    if (LAMBDA_CLOSURE(v)) return true;
+    for (int32_t i = 0; i < sn->n; i++) if (sn->seen[i] == v) return false;
+    if (sn->n == (int32_t)(sizeof sn->seen / sizeof sn->seen[0])) return true;
+    sn->seen[sn->n++] = v;
+    int32_t nloc = sn->nloc;
+    sn->nloc = 0;
+    sn->inlam++;
+    bool r = qfa_mentions(LAMBDA_BODY(v), sn, true, depth + 1);
+    sn->inlam--;
+    sn->nloc = nloc;
+    return r;
+}
+/* A global helper's verdict, from the cache or walked and kept. */
+static bool qfa_mentions_global(ray_t* v, qfa_seen_t* sn, int depth) {
+    qfa_vcache_t* c = &g_qfa_vc;
+    uint64_t gen = __atomic_load_n(&g_env_lambda_gen, __ATOMIC_ACQUIRE);
+    uint64_t be = atomic_load_explicit(&g_builtin_epoch, memory_order_acquire);
+    if (c->gen != gen || c->be != be) { c->gen = gen; c->be = be; c->n = 0; }
+    for (int32_t i = 0; i < c->n; i++) if (c->lam[i] == v) return c->yes[i];
+    bool top = sn->inlam == 0;
+    bool r = qfa_mentions_lambda(v, sn, depth);
+    /* inside another helper's walk, a lambda already being walked reads as
+     * no: only a helper walked from the query itself has a whole verdict */
+    if (top && c->n < QFA_VCACHE) {
+        c->lam[c->n] = v;
+        c->yes[c->n++] = r;
+    }
+    return r;
+}
+/* `stmts`: `e` is a list of statements (a lambda's body, a dict's values),
+ * not a call. */
+static bool qfa_mentions(ray_t* e, qfa_seen_t* sn, bool stmts, int depth) {
+    if (!e) return false;
+    if (depth > 64) return true;
+    int8_t t = e->type;
+    if (t == -RAY_SYM) {
+        int64_t id = e->i64;
+        if ((sn->mask >> ((uint64_t)id & 63)) & 1)
+            for (int32_t i = 0; i < sn->na; i++) if (sn->a[i].alias == id) return true;
+        if (e->attrs & ATTR_QUOTED) return false;
+        ray_t* v = NULL;
+        for (int32_t i = 0; i < sn->nloc && !v; i++)
+            if (sn->loc[i] == id || sn->loc[i] < 0) v = ray_env_get_local(id);
+        if (v) {
+            if (RAY_IS_ERR(v)) return false;
+            if (v->type == RAY_LIST || v->type == RAY_DICT) return true;
+            return v->type == RAY_LAMBDA && qfa_mentions_lambda(v, sn, depth);
+        }
+        uint64_t lo = __atomic_load_n(&g_env_callee_mask, __ATOMIC_ACQUIRE);
+        uint64_t hi = __atomic_load_n(&g_env_callee_hi_mask, __ATOMIC_ACQUIRE);
+        if (!((lo >> ((uint64_t)id & 63)) & 1) || !((hi >> (((uint64_t)id >> 6) & 63)) & 1))
+            return ray_sym_is_dotted(id);
+        v = ray_env_get_global(id);
+        if (!v || RAY_IS_ERR(v)) return false;
+        if (v->type == RAY_LIST || v->type == RAY_DICT) return true;
+        return v->type == RAY_LAMBDA && qfa_mentions_global(v, sn, depth);
+    }
+    if (t == RAY_LAMBDA) return qfa_mentions_lambda(e, sn, depth);
+    if (t == RAY_DICT) return qfa_mentions(ray_dict_vals(e), sn, true, depth + 1);
+    if (t != RAY_LIST || e->len == 0) return false;
+    ray_t** es = (ray_t**)ray_data(e);
+    /* a computed head: what it calls is known only when it runs, unless it
+     * is a lambda written in place */
+    ray_t* h = es[0];
+    if (!stmts && h && h->type == RAY_LIST && h->len > 0 && !(e->attrs & ATTR_QUOTED)) {
+        ray_t* hh = ((ray_t**)ray_data(h))[0];
+        if (!hh || hh->type != -RAY_SYM || hh->i64 != sn->fn) return true;
+    }
+    for (int64_t i = 0; i < e->len; i++) if (qfa_mentions(es[i], sn, false, depth + 1)) return true;
+    return false;
+}
+static bool qfa_query_mentions(ray_t* q) {
+    qfa_seen_t sn;
+    sn.a = g_qfa;
+    sn.na = g_qfa_n;
+    sn.mask = g_qfa_mask;
+    sn.fn = g_qfa_ids[QFA_FN];
+    sn.n = 0;
+    sn.inlam = 0;
+    /* the names the query's frames bind to a value that may hold a lambda:
+     * the others are no helper's (-1 in the last slot: too many to list,
+     * every name is looked up) */
+    sn.nloc = 0;
+    if (__VM)
+        for (int32_t d = __VM->scope_depth - 1; d >= __VM->scope_base; d--) {
+            ray_scope_frame_t* f = &__VM->scope_stack[d];
+            for (int32_t i = 0; i < f->count; i++) {
+                ray_t* v = f->vals[i];
+                if (!v || RAY_IS_ERR(v) || (v->type != RAY_LAMBDA && v->type != RAY_LIST && v->type != RAY_DICT))
+                    continue;
+                if (sn.nloc == 8) { sn.loc[7] = -1; break; }
+                sn.loc[sn.nloc++] = f->keys[i];
+            }
+            if (f->kind == RAY_SCOPE_CALL) break;
+        }
+    return qfa_mentions(q, &sn, false, 0);
+}
+
+static ray_t* ray_select_forms(ray_t** args, int64_t n);
+/* The query with each head naming a form's alias written as the form. */
+static __attribute__((noinline)) ray_t* ray_select_aliased(ray_t** args, int64_t n) {
+    qfa_scope_t qs;
+    ray_t* err = qfa_enter(&qs, args[0]);
+    ray_t* r = err ? err : ray_select_forms(qs.dict ? &qs.dict : args, n);
+    qfa_leave(&qs);
+    return r;
+}
+
 /* The select `args` with the helpers that have statements before their
  * value written in place and its `do`s hoisted, then run: from its entry
  * (`entry`, ray_select_lowered), or re-entered with the planning `plan`
@@ -28962,10 +29427,23 @@ ray_t* select_with_leads(ray_t** args, int64_t n, unsigned plan, const bool entr
     return r;
 }
 
-ray_t* ray_select(ray_t** args, int64_t n) {
+static __attribute__((noinline)) ray_t* ray_select_forms(ray_t** args, int64_t n) {
     ray_t* deep = query_too_deep(args, n, "select");
     if (deep) return deep;
     return select_with_leads(args, n, 0, true);
+}
+
+/* A global is bound to a form: the query is planned with the forms written
+ * in when it names one (qfa_query_mentions). */
+static __attribute__((noinline, cold)) ray_t* ray_select_qfa(ray_t** args, int64_t n) {
+    if (n == 1 && args[0] && qfa_count_slow() > 0 && qfa_query_mentions(args[0]))
+        return ray_select_aliased(args, n);
+    return ray_select_forms(args, n);
+}
+
+ray_t* ray_select(ray_t** args, int64_t n) {
+    if (RAY_UNLIKELY(!qfa_none())) return ray_select_qfa(args, n);
+    return ray_select_forms(args, n);
 }
 
 static __attribute__((noinline)) ray_t* select_reenter_leads(ray_t** args, unsigned plan) {
@@ -30266,7 +30744,7 @@ static bool fv_helper_arg_rows(ray_t* e, int64_t i, ray_t* tbl) {
     ray_t* fn = ray_env_get_head(h->i64);
     if (!fn || fn->type != RAY_LAMBDA || LAMBDA_CLOSURE(fn)) return false;
     ray_t* ps = LAMBDA_PARAMS(fn);
-    ray_t* body = LAMBDA_BODY(fn);
+    ray_t* body = QBODY(fn);
     if (!ps || ps->type != RAY_SYM || ps->len != e->len - 1 || !body || body->type != RAY_LIST ||
         body->len < 1) return false;
     int64_t param = ((int64_t*)ray_data(ps))[i - 1];
@@ -30577,7 +31055,7 @@ static inline bool fv_holds_private_c(ray_t* v, int depth) {
                fv_holds_private(ray_dict_vals(v), depth + 1);
     if (v->type == RAY_LAMBDA)   /* its code, constants and captured locals */
         return fv_holds_private(LAMBDA_PARAMS(v), depth + 1) ||
-               fv_holds_private(LAMBDA_BODY(v), depth + 1) ||
+               fv_holds_private(QBODY(v), depth + 1) ||
                fv_holds_private(LAMBDA_CONSTS(v), depth + 1) ||
                fv_holds_private(LAMBDA_CLOSURE(v), depth + 1);
     if (v->type == RAY_LIST)
@@ -32017,7 +32495,7 @@ static bool in_atom_reads_row(ray_t* e, ray_t* tbl, int depth) {
     return false;
 }
 static bool in_atom_lambda_reads(ray_t* fn, ray_t* tbl, int depth) {
-    ray_t* body = LAMBDA_BODY(fn);
+    ray_t* body = QBODY(fn);
     if (!body || body->type != RAY_LIST) return true;
     for (int64_t i = 0; i < body->len; i++)
         if (in_atom_reads_row(((ray_t**)ray_data(body))[i], tbl, depth)) return true;
@@ -33382,9 +33860,12 @@ static bool query_head_is_lead(ray_t* h, uint64_t mask, int depth, bool in_body)
         static _Thread_local lead_memo_t memo[64];
         uint64_t gen = __atomic_load_n(&g_env_lambda_gen, __ATOMIC_ACQUIRE);
         lead_memo_t* m = &memo[(uint64_t)h->i64 & 63];
+        /* a query planned with an alias of a form reads the bodies written
+         * with the forms' names (QBODY); qfa_enter and qfa_leave move the
+         * generation, so a verdict never crosses into or out of one */
         if (m->id != h->i64 || m->gen != gen || gen == 0) {
             ray_t* fn = ray_env_get_global(h->i64);
-            ray_t* b = fn && fn->type == RAY_LAMBDA && !LAMBDA_CLOSURE(fn) ? LAMBDA_BODY(fn) : NULL;
+            ray_t* b = fn && fn->type == RAY_LAMBDA && !LAMBDA_CLOSURE(fn) ? QBODY(fn) : NULL;
             bool lead = b && b->type == RAY_LIST &&
                         (b->len > 1 ||
                          /* a helper whose value calls one */
@@ -34231,7 +34712,7 @@ static bool expr_one_value(ray_t* e, ray_t* tbl, int depth) {
         /* not inlined (the same call back): the helper's body says */
         bool same = x->type == RAY_LIST && x->len > 0 && ((ray_t**)ray_data(x))[0] &&
                     ((ray_t**)ray_data(x))[0]->type == -RAY_SYM && ((ray_t**)ray_data(x))[0]->i64 == h->i64;
-        bool r = !same ? expr_one_value(x, tbl, depth + 1) : lambda_body_folds(LAMBDA_BODY(fn), 0);
+        bool r = !same ? expr_one_value(x, tbl, depth + 1) : lambda_body_folds(QBODY(fn), 0);
         ray_release(x);
         return r;
     }
@@ -34272,7 +34753,7 @@ static bool lambda_body_folds(ray_t* e, int depth) {
     ray_t** es = (ray_t**)ray_data(e);
     if (es[0] && es[0]->type == -RAY_SYM && !(es[0]->attrs & ATTR_QUOTED)) {
         ray_t* fn = ray_env_get_global(es[0]->i64);
-        if (fn && fn->type == RAY_LAMBDA && lambda_body_folds(LAMBDA_BODY(fn), depth + 1)) return true;
+        if (fn && fn->type == RAY_LAMBDA && lambda_body_folds(QBODY(fn), depth + 1)) return true;
     }
     for (int64_t i = 0; i < e->len; i++)
         if (lambda_body_folds(es[i], depth + 1)) return true;
@@ -34401,7 +34882,7 @@ static bool query_code_needs_group_v(ray_t* e, ray_t* tbl, int depth, int* budge
             ray_t* v = ((ray_t**)ray_data(cv))[i];
             if (query_value_is_code(v) && query_code_needs_group_v(v, NULL, depth + 1, budget, verbs)) return true;
         }
-        ray_t* body = LAMBDA_BODY(e);
+        ray_t* body = QBODY(e);
         return body && query_code_needs_group(body, NULL, false, depth + 1, budget, verbs);
     }
     return false;
@@ -34545,7 +35026,7 @@ static int query_running_call_kind_in(ray_t* e, ray_t* tbl, bool grouped, bool i
     if (!grouped && query_running_enters_form(fn)) return 0;
     if (fn->type == RAY_LAMBDA) {
         if (grouped && query_helper_call_hoists(e, tbl, fn)) return 1;
-        ray_t* bodies = LAMBDA_BODY(fn);
+        ray_t* bodies = QBODY(fn);
         ray_t* params = LAMBDA_PARAMS(fn);
         if (LAMBDA_CLOSURE(fn) || !bodies || bodies->type != RAY_LIST || bodies->len != 1 ||
             !params || params->type != RAY_SYM || params->len != e->len - 1)
@@ -47748,7 +48229,16 @@ __attribute__((noinline, cold)) static ray_t* ray_update_on_by(ray_t* dict, ray_
     return r;
 }
 
-ray_t* ray_update(ray_t** args, int64_t n) {
+static ray_t* ray_update_forms(ray_t** args, int64_t n);
+/* The query with each head naming a form's alias written as the form. */
+static __attribute__((noinline)) ray_t* ray_update_aliased(ray_t** args, int64_t n) {
+    qfa_scope_t qs;
+    ray_t* err = qfa_enter(&qs, args[0]);
+    ray_t* r = err ? err : ray_update_forms(qs.dict ? &qs.dict : args, n);
+    qfa_leave(&qs);
+    return r;
+}
+static __attribute__((noinline)) ray_t* ray_update_forms(ray_t** args, int64_t n) {
     ray_t* deep = query_too_deep(args, n, "update");
     if (deep) return deep;
     bool pushed = false;
@@ -47767,6 +48257,18 @@ ray_t* ray_update(ray_t** args, int64_t n) {
     if (pushed) ray_env_pop_scope();
     if (leads) ray_release(leads);
     return r;
+}
+
+/* ray_select_qfa for an update. */
+static __attribute__((noinline, cold)) ray_t* ray_update_qfa(ray_t** args, int64_t n) {
+    if (n == 1 && args[0] && qfa_count_slow() > 0 && qfa_query_mentions(args[0]))
+        return ray_update_aliased(args, n);
+    return ray_update_forms(args, n);
+}
+
+ray_t* ray_update(ray_t** args, int64_t n) {
+    if (RAY_UNLIKELY(!qfa_none())) return ray_update_qfa(args, n);
+    return ray_update_forms(args, n);
 }
 
 /* (count x) of an atom that reads no column is 1, as in select (#2005):

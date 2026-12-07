@@ -1461,8 +1461,11 @@ static inline bool env_is_fn_obj(ray_t* v) {
     return v && (uint8_t)(v->type - RAY_LAMBDA) <= (uint8_t)(RAY_VARY - RAY_LAMBDA);
 }
 
+/* True when `val` is a special form: a query plans a global holding one as
+ * the form (query.c qfa), so the caller moves g_builtin_epoch once `val` is
+ * in place (#2148). */
 __attribute__((noinline))
-static void env_fn_move(int64_t sym_id, ray_t* old, ray_t* val) {
+static bool env_fn_move(int64_t sym_id, ray_t* old, ray_t* val) {
     bool nv = env_is_member_fn(val), no = env_is_member_fn(old);
     if (nv || no) env_member_count(sym_id, old, val, nv, no);
     if ((val && val->type == RAY_LAMBDA) || (old && old->type == RAY_LAMBDA)) {
@@ -1485,12 +1488,14 @@ static void env_fn_move(int64_t sym_id, ray_t* old, ray_t* val) {
          * through it moves too (#2160) */
         __atomic_add_fetch(&g_env_lambda_gen, 1, __ATOMIC_RELEASE);
     }
+    return env_is_fn_obj(val) && val->type != RAY_LAMBDA && (val->attrs & RAY_FN_SPECIAL_FORM);
 }
 
 /* The global `sym_id` held `old` and now holds `val` (either NULL:
- * unbound).  Two type tests unless one of them is a function. */
-static inline __attribute__((always_inline)) void env_member_move(int64_t sym_id, ray_t* old, ray_t* val) {
-    if (__builtin_expect(env_is_fn_obj(old) || env_is_fn_obj(val), 0)) env_fn_move(sym_id, old, val);
+ * unbound).  Two type tests unless one of them is a function.  True when
+ * `val` is a special form (env_fn_move). */
+static inline __attribute__((always_inline)) bool env_member_move(int64_t sym_id, ray_t* old, ray_t* val) {
+    return __builtin_expect(env_is_fn_obj(old) || env_is_fn_obj(val), 0) && env_fn_move(sym_id, old, val);
 }
 
 static void env_member_reset(void) {
@@ -1545,11 +1550,11 @@ static ray_err_t env_bind_global_impl(int64_t sym_id, ray_t* val, int is_user) {
          * that holds it.  The same value is a no-op. */
         ray_t* old = g_env.vals[i];
         if (old != val) {
-            env_member_move(sym_id, old, val);
+            bool form = env_member_move(sym_id, old, val);
             ray_retain(val);
             g_env.vals[i] = val;
             atomic_store_explicit(&page->val[sym_id & LO], val, memory_order_release);
-            if (RAY_UNLIKELY(env_value_may_hold_builtin(old))) env_builtin_moved();
+            if (RAY_UNLIKELY(env_value_may_hold_builtin(old) || form)) env_builtin_moved();
             if (old) ray_release(old);
         } else if (RAY_UNLIKELY(env_value_may_hold_builtin(old))) {
             /* the same dictionary bound again may have changed in place */
@@ -1578,9 +1583,10 @@ static ray_err_t env_bind_global_impl(int64_t sym_id, ray_t* val, int is_user) {
     g_env.user[g_env.count] = is_user ? 1 : 0;
     atomic_store_explicit(&page->val[sym_id & LO], val, memory_order_release);
     page->slot[sym_id & LO] = (uint32_t)(g_env.count + 1);
-    env_member_move(sym_id, NULL, val);
+    bool form = env_member_move(sym_id, NULL, val);
     /* The slot, and the arrays it is in, before the count that reaches it. */
     __atomic_store_n(&g_env.count, g_env.count + 1, __ATOMIC_RELEASE);
+    if (RAY_UNLIKELY(form)) env_builtin_moved();
     env_unlock();
     return RAY_OK;
 }
