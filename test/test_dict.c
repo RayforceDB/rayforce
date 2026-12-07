@@ -53,6 +53,36 @@ static test_result_t test_dict_new_null_keys(void) {
     PASS();
 }
 
+/* An atom as a side is refused, the error naming its type: read before the
+ * side is released (#2275). */
+static test_result_t dict_new_names_type(ray_t* keys, ray_t* vals, const char* want) {
+    ray_t* d = ray_dict_new(keys, vals);   /* consumes both */
+    TEST_ASSERT_TRUE(RAY_IS_ERR(d));
+    const char* msg = ray_err_msg(d);
+    TEST_ASSERT_NOT_NULL(msg);
+    TEST_ASSERT_FMT(strcmp(msg, want) == 0, "got \"%s\", want \"%s\"", msg, want);
+    ray_error_free(d);
+    PASS();
+}
+/* An f64 atom in a block past the standard pool's size: its pool goes back
+ * to the system with it, so a read of it after its release faults.  A small
+ * block keeps its type byte once released, and would hide one. */
+static ray_t* dict_big_atom(void) {
+    ray_t* a = ray_alloc((size_t)64 << 20);
+    if (a && !RAY_IS_ERR(a)) { a->type = -RAY_F64; a->f64 = 1.5; }
+    return a;
+}
+static test_result_t test_dict_new_atom_keys(void) {
+    ray_t* a = dict_big_atom();
+    TEST_ASSERT_TRUE(a && !RAY_IS_ERR(a));
+    return dict_new_names_type(a, ray_list_new(0), "dict: keys must be list/vector-like, got f64");
+}
+static test_result_t test_dict_new_atom_vals(void) {
+    ray_t* a = dict_big_atom();
+    TEST_ASSERT_TRUE(a && !RAY_IS_ERR(a));
+    return dict_new_names_type(ray_vec_new(RAY_SYM, 0), a, "dict: vals must be list/vector-like, got f64");
+}
+
 /* NULL vals input — keys is released by ray_dict_new and an error returned. */
 static test_result_t test_dict_new_null_vals(void) {
     ray_t* keys = ray_sym_vec_new(RAY_SYM_W64, 0);
@@ -1389,6 +1419,8 @@ static test_result_t test_dict_upsert_empty_sym_keys_adopt_i64(void) {
 const test_entry_t dict_entries[] = {
     { "dict/new_null_keys",                test_dict_new_null_keys,                dict_setup, dict_teardown },
     { "dict/new_null_vals",                test_dict_new_null_vals,                dict_setup, dict_teardown },
+    { "dict/new_atom_keys",                test_dict_new_atom_keys,                dict_setup, dict_teardown },
+    { "dict/new_atom_vals",                test_dict_new_atom_vals,                dict_setup, dict_teardown },
     { "dict/new_err_keys",                 test_dict_new_err_keys,                 dict_setup, dict_teardown },
     { "dict/new_err_vals",                 test_dict_new_err_vals,                 dict_setup, dict_teardown },
     { "dict/new_both_errors",              test_dict_new_both_errors,              dict_setup, dict_teardown },
