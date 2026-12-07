@@ -35109,20 +35109,20 @@ static bool query_helper_call_hoists(ray_t* e, ray_t* tbl, ray_t* f) {
     return !(RAY_UNLIKELY(g_qcng_sj) && qcng_sj_of_column(e, tbl));
 }
 
-/* Is `h`, the head of the call `e`, a lambda written in place, `(fn [x]
+/* Is `h`, the head of a call, a lambda written in place, `(fn [x]
  * BODY)`, whose one body is a call of a running builtin
  * (query_running_builtin, by its function object, so an alias of one is
- * one) not named by a parameter, given an argument that reads the rows?
- * Then `e` is a running call, as a named helper with that body is
- * (query_running_call_kind): the planner does not inline it when the
- * builtin takes a function as a value, as (fn [x] (prior - x)) does, and
- * row by row the builtin saw one cell (#2167).  Given no column,
- * `((fn [x] (msum 2 x)) (til 4))`, the call stays row by row, a list per
- * row, as on dev.  The head is `fn` by its function object; how many
+ * one) not named by a parameter?  Then the call is a running one, as a named
+ * helper with that body is (query_running_call_kind), whatever its
+ * arguments read: the planner does not inline it when the builtin takes a
+ * function as a value, as (fn [x] (prior - x)) does, and row by row the
+ * builtin saw one cell (#2167), or, given no column,
+ * `((fn [x] (msum 2 x)) (til 4))`, made the whole value on every row
+ * (#2186).  The head is `fn` by its function object; how many
  * arguments the lambda takes is left to the call itself, which raises its
  * arity error either way. */
 __attribute__((noinline, cold))
-static bool query_inplace_running(ray_t* e, ray_t* h, ray_t* tbl) {
+static bool query_inplace_running(ray_t* h) {
     if (h->len != 3) return false;
     ray_t** hs = (ray_t**)ray_data(h);
     ray_t* params = hs[1];
@@ -35144,9 +35144,7 @@ static bool query_inplace_running(ray_t* e, ray_t* h, ray_t* tbl) {
     ray_t* f0 = ray_env_get_global(h0->i64);
     if (!f0 || f0->type != RAY_VARY || (const void*)(uintptr_t)f0->i64 != (const void*)ray_fn)
         return false;
-    for (int64_t i = 1; i < e->len; i++)
-        if (expr_refs_row_column(((ray_t**)ray_data(e))[i], tbl)) return true;
-    return false;
+    return true;
 }
 
 /* Is the function `fn` the head `sym` holds a form the hoist enters in a
@@ -35209,7 +35207,7 @@ static int query_running_call_kind_in(ray_t* e, ray_t* tbl, bool grouped, bool i
     ray_t* h = ((ray_t**)ray_data(e))[0];
     if (h && h->type == RAY_LIST) {                 /* `((fn [x] ...) i)` */
         if (grouped) return key_literal_is_fn(h) && query_helper_call_hoists(e, tbl, h) ? 1 : 0;
-        return inplace && query_inplace_running(e, h, tbl) ? 1 : 0;
+        return inplace && query_inplace_running(h) ? 1 : 0;
     }
     if (!h || h->type != -RAY_SYM || (h->attrs & ATTR_QUOTED)) return -1;
     if (query_head_col_hides(tbl, h->i64)) return -1;
