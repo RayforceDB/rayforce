@@ -1,0 +1,136 @@
+;; window form — lag and lead: the value a number of rows back or ahead in
+;; the partition's order, in the value column's type, null where the
+;; partition has no such row.
+;;   k : a a a b b       o : 3 1 2 1 2
+;; partition a in order: rows 1 2 0 ; partition b: rows 3 4
+(set T (table [k o i f d s t b e] (list ['a 'a 'a 'b 'b] [3 1 2 1 2] (as 'I32 [30 10 20 1 2]) (as 'F32 [3.5 1.5 2.5 0.5 1.0]) [2026.01.03 2026.01.01 2026.01.02 2025.01.01 2025.01.02] ['z 'x 'y 'p 'q] ["c" "a" "b" "p" "q"] [true false true true false] [3.0 1.0 0Nf 5.0 6.0])))
+(set W (window {from: T part: [k] asc: [o] funcs: {o1: (lag o) o2: (lead o) i1: (lag i) f1: (lead f) d1: (lag d) s1: (lag s) t1: (lead t) b1: (lag b) e1: (lag e)}}))
+
+;; I64
+(at W 'o1) -- [2 0Nl 1 0Nl 1]
+(at W 'o2) -- [0Nl 2 3 2 0Nl]
+
+;; the value column's type is kept
+(type (at W 'i1)) -- 'I32
+(at W 'i1) -- (as 'I32 [20 0Nl 10 0Nl 1])
+(type (at W 'f1)) -- 'F32
+(at W 'f1) -- (as 'F32 [0Nf 2.5 3.5 1.0 0Nf])
+(type (at W 'd1)) -- 'DATE
+(at W 'd1) -- [2026.01.02 0Nd 2026.01.01 0Nd 2025.01.01]
+(type (at W 's1)) -- 'SYM
+(nil? (at W 's1)) -- [false true false true false]
+(at (at W 's1) 0) -- 'y
+(at (at W 's1) 2) -- 'x
+(at (at W 's1) 4) -- 'p
+(type (at W 't1)) -- 'STR
+(at W 't1) -- ["" "b" "c" "q" ""]
+(type (at W 'b1)) -- 'B8
+(at W 'b1) -- [true false false false true]
+
+;; a null value is carried as a null
+(at W 'e1) -- [0Nf 0Nf 1.0 0Nf 5.0]
+
+;; a second argument is the number of rows; past the partition's end is null
+(set N (window {from: T part: [k] asc: [o] funcs: {p: (lag o 2) q: (lead o 2) r: (lag o 9)}}))
+(at N 'p) -- [1 0Nl 0Nl 0Nl 0Nl]
+(at N 'q) -- [0Nl 3 0Nl 0Nl 0Nl]
+(at N 'r) -- [0Nl 0Nl 0Nl 0Nl 0Nl]
+;; however large the count: no row is read from outside the partition
+(at (window {from: T part: [k] funcs: {x: (lead o 9223372036854775807)}}) 'x) -- [0Nl 0Nl 0Nl 0Nl 0Nl]
+(at (window {from: T part: [k] funcs: {x: (lead e 9223372036854775807)}}) 'x) -- [0Nf 0Nf 0Nf 0Nf 0Nf]
+(at (window {from: T part: [k] funcs: {x: (lag o 9223372036854775807)}}) 'x) -- [0Nl 0Nl 0Nl 0Nl 0Nl]
+;; the count is an I64, an I32 or an I16
+(at (window {from: T part: [k] asc: [o] funcs: {x: (lead o 2i)}}) 'x) -- [0Nl 3 0Nl 0Nl 0Nl]
+(at (window {from: T part: [k] asc: [o] funcs: {x: (lag o 1h)}}) 'x) -- [2 0Nl 1 0Nl 1]
+
+;; no asc: or desc: — the table's rows, within the partition
+(at (window {from: T part: [k] funcs: {x: (lag o)}}) 'x) -- [0Nl 3 1 0Nl 1]
+;; no part: — the whole table
+(at (window {from: T asc: [o] funcs: {x: (lead i)}}) 'x) -- (as 'I32 [0Nl 1 2 20 30])
+
+;; frame: does not bear on them, and they stand beside aggregates
+(set M (window {from: T part: [k] asc: [o] frame: 2 funcs: {x: (lag o) sm: (sum o)}}))
+(at M 'x) -- [2 0Nl 1 0Nl 1]
+(at M 'sm) -- [5 1 3 1 3]
+
+;; known by the builtin the name holds, as the aggregates are
+(set prev lag)
+(at (window {from: T part: [k] asc: [o] funcs: {x: (prev o)}}) 'x) -- [2 0Nl 1 0Nl 1]
+
+;; the row count is a positive integer
+(window {from: T funcs: {x: (lag o 0)}}) !- range
+(window {from: T funcs: {x: (lead o -1)}}) !- range
+(window {from: T funcs: {x: (lag o 1.5)}}) !- domain
+(window {from: T funcs: {x: (lag o 0Nl)}}) !- domain
+(window {from: T funcs: {x: (lead o 0Ni)}}) !- domain
+(window {from: T funcs: {x: (lag o 1 2)}}) !- arity
+
+;; a LIST column: the cell is null where the partition has no such row
+;; a mixed list — partition a in order: rows 2 0 1 ; partition b: rows 3 4
+(set L (table [k o l] (list ['a 'a 'a 'b 'b] [2 3 1 1 2] (list [1 2] "two" 'three 4.5 [true false]))))
+(set X (window {from: L part: [k] asc: [o] funcs: {p1: (lag l) n1: (lead l) p2: (lag l 2) n2: (lead l 2)}}))
+(type (at X 'p1)) -- 'LIST
+(at X 'p1) -- (list 'three [1 2] null null 4.5)
+(at X 'n1) -- (list "two" null [1 2] [true false] null)
+(at X 'p2) -- (list null 'three null null null)
+(at X 'n2) -- (list null null "two" null null)
+(map nil? (at X 'p2)) -- (list true false true true true)
+;; a list of GUID vectors — partition a in order: rows 1 2 4 ; partition b: rows 3 0
+(set G (guid 5))
+(set U (table [k o g] (list ['b 'a 'a 'b 'a] [2 1 2 1 3] (list (take G 1) (take (at G 1) 1) (take (at G 2) 1) (take (at G 3) 1) (take (at G 4) 1)))))
+(set Y (window {from: U part: [k] asc: [o] funcs: {p1: (lag g) n1: (lead g) p2: (lag g 2) n2: (lead g 2)}}))
+(type (at Y 'p1)) -- 'LIST
+(at Y 'p1) -- (list (at (at U 'g) 3) null (at (at U 'g) 1) null (at (at U 'g) 2))
+(at Y 'n1) -- (list null (at (at U 'g) 2) (at (at U 'g) 4) (at (at U 'g) 0) null)
+(at Y 'p2) -- (list null null null null (at (at U 'g) 1))
+(at Y 'n2) -- (list null (at (at U 'g) 4) null null null)
+(map nil? (at Y 'p2)) -- (list true true true true [false])
+;; the window form's row count is evaluated once, as the direct call's
+;; argument is: a global, a call, a cast, a helper and a lambda's
+;; parameter, each beside the direct call over the column; the same errors
+;; at 0, -1 and a null count, and three arguments are an arity error.  A
+;; count that reads a column of the table, by its name or in a helper, is
+;; refused; a name the helper or a do binds itself is no column.
+(set V (table [k i] (list ['a 'a 'a 'b 'b] [5 0Nl 7 8 9])))
+(set N 2)
+(set Z 0Nl)
+(set h2 (fn [] 2))
+(lag (at V 'i) N) -- [0Nl 0Nl 5 0Nl 7]
+(at (window {from: V funcs: {r: (lag i N)}}) 'r) -- [0Nl 0Nl 5 0Nl 7]
+(at (window {from: V funcs: {r: (lag i (+ 1 1))}}) 'r) -- (lag (at V 'i) (+ 1 1))
+(at (window {from: V funcs: {r: (lag i (as 'I32 2))}}) 'r) -- (lag (at V 'i) (as 'I32 2))
+(at (window {from: V funcs: {r: (lag i (h2))}}) 'r) -- (lag (at V 'i) (h2))
+(at (window {from: V funcs: {r: (lead i N)}}) 'r) -- (lead (at V 'i) N)
+((fn [m] (at (window {from: V funcs: {r: (lag i m)}}) 'r)) 2) -- ((fn [m] (lag (at V 'i) m)) 2)
+((fn [m] (at (window {from: V part: [k] funcs: {r: (lead i m)}}) 'r)) 1) -- [0Nl 7 0Nl 9 0Nl]
+(lag (at V 'i) (- 0 1)) !- range
+(at (window {from: V funcs: {r: (lag i (- 0 1))}}) 'r) !- range
+(at (window {from: V funcs: {r: (lag i (- 1 1))}}) 'r) !- range
+(lag (at V 'i) Z) !- domain
+(at (window {from: V funcs: {r: (lag i Z)}}) 'r) !- domain
+(lag (at V 'i) 1 2) !- arity
+(at (window {from: V funcs: {r: (lag i 1 2)}}) 'r) !- arity
+(at (window {from: V funcs: {r: (lag i (count i))}}) 'r) !- domain
+(at (window {from: V funcs: {r: (lag i (sum [1 1]))}}) 'r) -- (lag (at V 'i) (sum [1 1]))
+(at (window {from: V funcs: {r: (lag i (first (reverse [1 2])))}}) 'r) -- [0Nl 0Nl 5 0Nl 7]
+(set hN (fn [] N))
+(set hhN (fn [] (hN)))
+(set VN (table [k i N] (list ['a 'a 'a 'b 'b] [5 0Nl 7 8 9] [1 1 1 1 1])))
+(at (window {from: V funcs: {r: (lag i (hhN))}}) 'r) -- [0Nl 0Nl 5 0Nl 7]
+(window {from: VN funcs: {r: (lag i N)}}) !- domain
+(window {from: VN funcs: {r: (lag i (hN))}}) !- domain
+(window {from: VN funcs: {r: (lag i (hhN))}}) !- domain
+(set hp (fn [N] N))
+(set hl (fn [x] (let N x) N))
+(set hr (fn [x] (if (> x 1) x (hr (+ x 1)))))
+(set hc ((fn [N] (fn [] N)) 2))
+(at (window {from: VN funcs: {r: (lag i (hp 2))}}) 'r) -- [0Nl 0Nl 5 0Nl 7]
+(at (window {from: VN funcs: {r: (lag i (hl 2))}}) 'r) -- [0Nl 0Nl 5 0Nl 7]
+(at (window {from: VN funcs: {r: (lag i (hr 0))}}) 'r) -- [0Nl 0Nl 5 0Nl 7]
+(at (window {from: VN funcs: {r: (lag i (hc))}}) 'r) -- [0Nl 0Nl 5 0Nl 7]
+(at (window {from: VN funcs: {r: (lag i ((fn [N] N) 2))}}) 'r) -- [0Nl 0Nl 5 0Nl 7]
+(at (window {from: VN funcs: {r: (lag i (do (let N 2) N))}}) 'r) -- [0Nl 0Nl 5 0Nl 7]
+;; once for the query, not once a partition
+(set calls 0)
+(at (window {from: V part: [k] funcs: {r: (lag i (do (set calls (+ calls 1)) 1))}}) 'r) -- [0Nl 5 0Nl 0Nl 8]
+calls -- 1

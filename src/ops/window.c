@@ -449,7 +449,8 @@ static void win_compute_partition(
             if (is_f64[f]) {
                 double* out = (double*)ray_data(rvec);
                 for (int64_t i = ps; i < pe; i++) {
-                    int64_t src = i + offset;
+                    /* offset can be any int64: i + offset is not formed past the end */
+                    int64_t src = offset < pe - i ? i + offset : pe;
                     if (src < pe) {
                         out[sorted_idx[i]] = win_read_f64(fvec, sorted_idx[src]);
                         if (ray_vec_is_null(fvec, sorted_idx[src]))
@@ -462,7 +463,8 @@ static void win_compute_partition(
             } else {
                 int64_t* out = (int64_t*)ray_data(rvec);
                 for (int64_t i = ps; i < pe; i++) {
-                    int64_t src = i + offset;
+                    /* offset can be any int64: i + offset is not formed past the end */
+                    int64_t src = offset < pe - i ? i + offset : pe;
                     if (src < pe) {
                         out[sorted_idx[i]] = win_read_i64(fvec, sorted_idx[src]);
                         if (ray_vec_is_null(fvec, sorted_idx[src]))
@@ -710,7 +712,8 @@ static ray_t* win_row_numbers(ray_t* v, int64_t n) {
 }
 
 /* The cells of `v` at the rows `rows` names, in v's type; a null row is
- * that type's null. */
+ * that type's null.  A LIST has no sentinel: its null cell is the
+ * value-null, as a left join's miss is (join_gather_list_col). */
 static ray_t* win_gather_rows(ray_t* v, ray_t* rows) {
     int64_t n = rows->len;
     ray_t* ix_hdr = NULL;
@@ -724,9 +727,20 @@ static ray_t* win_gather_rows(ray_t* v, ray_t* rows) {
         ix[i] = nl ? 0 : r[i];
     }
     ray_t* out = gather_by_idx(v, ix, n);
-    if (out && !RAY_IS_ERR(out) && any)
-        for (int64_t i = 0; i < n; i++)
-            if (r[i] == NULL_I64) ray_vec_set_null(out, i, true);
+    if (out && !RAY_IS_ERR(out) && any) {
+        if (out->type == RAY_LIST) {
+            ray_t** cells = (ray_t**)ray_data(out);
+            for (int64_t i = 0; i < n; i++) {
+                if (r[i] != NULL_I64) continue;
+                if (cells[i]) ray_release(cells[i]);   /* row 0's, gathered as a stand-in */
+                ray_retain(RAY_NULL_OBJ);
+                cells[i] = RAY_NULL_OBJ;
+            }
+        } else {
+            for (int64_t i = 0; i < n; i++)
+                if (r[i] == NULL_I64) ray_vec_set_null(out, i, true);
+        }
+    }
     scratch_free(ix_hdr);
     return out ? out : ray_error("oom", NULL);
 }
@@ -1190,7 +1204,7 @@ ray_t* exec_window(ray_graph_t* g, ray_op_t* op, ray_t* tbl) {
         }
     }
 
-    /* first / last keep the value's type (#1443).  The kernels below write
+    /* first / last, and lag / lead, keep the value's type (#1443).  The kernels below write
      * I64 or F64.  A fixed-width type (and SYM, read as runtime ids) is
      * narrowed back from that result (win_narrow).  STR, GUID and LIST, which
      * the kernels cannot carry, run over the rows' numbers, null where the
@@ -1218,7 +1232,8 @@ ray_t* exec_window(ray_graph_t* g, ray_op_t* op, ray_t* tbl) {
     for (uint32_t f = 0; f < n_funcs; f++) {
         uint8_t kind = ext->window.func_kinds[f];
         ray_t* fv = func_vecs[f];
-        bool edge = kind == RAY_WIN_FIRST_VALUE || kind == RAY_WIN_LAST_VALUE;
+        bool edge = kind == RAY_WIN_FIRST_VALUE || kind == RAY_WIN_LAST_VALUE ||
+                    kind == RAY_WIN_LAG || kind == RAY_WIN_LEAD;
         bool ext_m = kind == RAY_WIN_MIN || kind == RAY_WIN_MAX;
         if (ext_m && fv && fv->type == RAY_LIST) {
             win_drop_by_row(by_row, by_row_owned, n_funcs);
@@ -1889,6 +1904,7 @@ cancelled:
         }
         ray_t* fv = by_row[f] ? by_row[f] : func_vecs[f];
         bool keeps = kind == RAY_WIN_FIRST_VALUE || kind == RAY_WIN_LAST_VALUE ||
+                     kind == RAY_WIN_LAG || kind == RAY_WIN_LEAD ||
                      kind == RAY_WIN_MIN || kind == RAY_WIN_MAX;
         if (!keeps || !fv || fv->type == RAY_I64 || fv->type == RAY_F64) continue;
         if (by_perm[f]) win_rank_rows(result_vecs[f], by_perm[f]);

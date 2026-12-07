@@ -840,6 +840,7 @@ static bool expr_rebinds_nothing(ray_t* e, int depth) {
     if (!pure && fn->type == RAY_VARY) {
         ray_vary_fn vf = (ray_vary_fn)(uintptr_t)fn->i64;
         pure = vf == ray_and_vary_fn || vf == ray_or_vary_fn ||
+               vf == ray_lag_fn || vf == ray_lead_fn ||
                ray_is_cond_fn((const void*)vf) || vf == ray_select;
     }
     if (!pure) return false;
@@ -8285,8 +8286,8 @@ static void ray_register_builtins(void) {
     register_binary("fill",    RAY_FN_ATOMIC, ray_fill_fn);
     register_unary("reverse",  RAY_FN_NONE | RAY_FN_LAZY_AWARE | RAY_REG_ROWWISE, ray_reverse_fn);
     register_unary("til",      RAY_FN_NONE, ray_til_fn);
-    register_unary_op("lag",    RAY_FN_NONE | RAY_FN_LAZY_AWARE | RAY_REG_ROWWISE | RAY_REG_LOWER(RAY_DAGU_LAG), ray_lag_fn,    OP_LAG);
-    register_unary_op("lead",   RAY_FN_NONE | RAY_FN_LAZY_AWARE | RAY_REG_ROWWISE | RAY_REG_LOWER(RAY_DAGU_LEAD), ray_lead_fn,   OP_LEAD);
+    register_vary("lag",    RAY_FN_NONE | RAY_FN_LAZY_AWARE | RAY_REG_ROWWISE | RAY_REG_LOWER(RAY_DAGU_LAG) | RAY_REG_LOWER_UNARY, ray_lag_fn);
+    register_vary("lead",   RAY_FN_NONE | RAY_FN_LAZY_AWARE | RAY_REG_ROWWISE | RAY_REG_LOWER(RAY_DAGU_LEAD) | RAY_REG_LOWER_UNARY, ray_lead_fn);
     register_unary_op("deltas", RAY_FN_NONE | RAY_FN_LAZY_AWARE | RAY_REG_ROWWISE | RAY_REG_LOWER(RAY_DAGU_DELTAS), ray_deltas_fn, OP_DELTAS);
     register_unary_op("ratios", RAY_FN_NONE | RAY_FN_LAZY_AWARE | RAY_REG_ROWWISE | RAY_REG_LOWER(RAY_DAGU_RATIOS), ray_ratios_fn, OP_RATIOS);
     register_unary_op("fills",  RAY_FN_NONE | RAY_FN_LAZY_AWARE | RAY_REG_ROWWISE | RAY_REG_LOWER(RAY_DAGU_FILLS), ray_fills_fn,  OP_FILLS);
