@@ -1,0 +1,74 @@
+;; A one-value `if` wrapped in another call, beside a builtin that reads
+;; the whole column, answers in a keyless select or update as the direct
+;; call (#2208), as an `if` that is itself the argument does (#2131).  The
+;; call raised length; it answers since #2178 reads such an output over
+;; the whole columns.
+
+(set T (table [i y] (list [3 1 4 1] ['p 'q 'p 'q])))
+
+;; one call around the `if`
+(+ (neg (if true 1 0)) (reverse (at T 'i))) -- [0 3 0 2]
+(at (select {r: (+ (neg (if true 1 0)) (reverse i)) from: T}) 'r) -- [0 3 0 2]
+(at (update {r: (+ (neg (if true 1 0)) (reverse i)) from: T}) 'r) -- [0 3 0 2]
+(at (select {r: (+ (neg (if true 1 0)) (reverse i)) from: T where: (> i 0)}) 'r) -- [0 3 0 2]
+(at (select {r: (+ (neg (if true 1 0)) (prior - i)) from: T}) 'r) -- [-1 -3 2 -4]
+(at (update {r: (+ (neg (if true 1 0)) (sums i)) from: T}) 'r) -- [2 3 7 8]
+
+;; two and three calls deep, and on either side
+(at (select {r: (+ (neg (+ 1 (if true 1 0))) (reverse i)) from: T}) 'r) -- [-1 2 -1 1]
+(at (update {r: (+ (reverse i) (abs (neg (- (if false 1 5) 2)))) from: T}) 'r) -- [4 7 4 6]
+
+;; a let, a pair of ifs, a helper, and a helper folding two of them
+(at (select {r: (+ (let a (if true 1 0)) (reverse i)) from: T}) 'r) -- [2 5 2 4]
+(at (select {r: (+ (reverse i) (+ (if true 1 0) (if true 2 0))) from: T}) 'r) -- [4 7 4 6]
+(set H (fn [v] (neg v)))
+(at (select {r: (+ (H (if true 1 0)) (reverse i)) from: T}) 'r) -- [0 3 0 2]
+(set F3 (fn [a b c] (+ a (+ b c))))
+(at (select {r: (F3 (reverse i) (if true 1 0) (if true 1 0)) from: T}) 'r) -- [3 6 3 5]
+(at (update {r: (F3 (reverse i) (if true 1 0) (if true 1 0)) from: T}) 'r) -- [3 6 3 5]
+
+;; the select reads such an output over the whole columns, as it reads the
+;; `if` unwrapped (#2131): beside (til 4) the direct call's vector, not a
+;; copy of it per row; beside (reverse i) under a condition on a count,
+;; the whole column reversed, not each cell
+(at (select {r: (+ (if true 1 0) (til 4)) from: T}) 'r) -- [1 2 3 4]
+(at (select {r: (+ (neg (if true 1 0)) (til 4)) from: T}) 'r) -- [-1 0 1 2]
+(at (select {r: (+ (let a (if true 1 0)) (til 4)) from: T}) 'r) -- [1 2 3 4]
+(at (select {r: (+ (neg (if (> (count i) 2) 1 0)) (reverse i)) from: T}) 'r) -- [0 3 0 2]
+
+;; a taken arm that reads the column, beside a builtin that reads the
+;; whole column: the direct call, where each cell was read alone
+((fn [i y] (+ (neg (if true (first i) 0)) (reverse i))) (at T 'i) (at T 'y)) -- [-2 1 -2 0]
+(at (select {r: (+ (neg (if true (first i) 0)) (reverse i)) from: T}) 'r) -- [-2 1 -2 0]
+(at (select {r: (+ (neg (if true (sum i) 0)) (reverse i)) from: T}) 'r) -- [-8 -5 -8 -6]
+;; such an if in a let beside a column, a running sum or prior: the direct
+;; call, and under where: beside prior or sums, which read the whole table
+;; there (#2245), what the if unwrapped gives
+(at (select {r: (+ (let a (if true (count i) 0)) i) from: T}) 'r) -- [7 5 8 5]
+(at (select {r: (+ (let a (if true (count i) 0)) (sums i)) from: T}) 'r) -- [7 8 12 13]
+(at (select {r: (+ (let a (if true (first i) 0)) (prior - i)) from: T}) 'r) -- [3 1 6 0]
+(at (select {r: (+ (let a (if true (count i) 0)) (prior - i)) from: T where: (> i 1)}) 'r) -- (at (select {r: (+ (if true (count i) 0) (prior - i)) from: T where: (> i 1)}) 'r)
+(at (select {r: (+ (let a (if true (count i) 0)) (prior - i)) from: T where: (> i 1)}) 'r) -- [2 5]
+(at (select {r: (+ (let a (if true (first i) 0)) (sums i)) from: T where: (> i 1)}) 'r) -- (at (select {r: (+ (if true (first i) 0) (sums i)) from: T where: (> i 1)}) 'r)
+(at (select {r: (+ (let a (if true (first i) 0)) (sums i)) from: T where: (> i 1)}) 'r) -- [6 11]
+
+;; under by: each group, as (+ (neg 1) (til 4)) reads there
+(at (select {r: (+ (neg 1) (til 4)) from: T by: y}) 'r) -- (list [-1 1] [0 2])
+(at (select {r: (+ (neg (if true 1 0)) (til 4)) from: T by: y}) 'r) -- (list [-1 1] [0 2])
+
+;; a condition per row still chooses per row
+(at (select {r: (+ (neg (if (> i 2) 1 0)) (reverse i)) from: T}) 'r) -- [0 4 0 3]
+
+;; a helper with an effect beside such an if runs once
+(set G (fn [v] (set n (+ n 1)) (reverse v)))
+(set n 0)
+(at (select {r: (+ (neg (if true 1 0)) (G i)) from: T}) 'r) -- [0 3 0 2]
+n -- 1
+(set n 0)
+(at (update {r: (+ (neg (if true 1 0)) (G i)) from: T}) 'r) -- [0 3 0 2]
+n -- 1
+
+;; an arm the wrapping call cannot take raises the direct call's error
+(+ (neg (if true 'a 'b)) (reverse (at T 'i))) !- type
+(select {r: (+ (neg (if true 'a 'b)) (reverse i)) from: T}) !- type
+(update {r: (+ (neg (if true 'a 'b)) (reverse i)) from: T}) !- type
