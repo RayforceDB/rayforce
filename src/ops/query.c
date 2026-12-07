@@ -28466,9 +28466,14 @@ static void query_scan_dict(ray_t* dict, bool* has_do, bool* lead) {
     }
 }
 
-ray_t* ray_select(ray_t** args, int64_t n) {
-    ray_t* deep = query_too_deep(args, n, "select");
-    if (deep) return deep;
+/* The select `args` with the helpers that have statements before their
+ * value written in place and its `do`s hoisted, then run: from its entry
+ * (`entry`, ray_select_lowered), or re-entered with the planning `plan`
+ * already made (ray_select_impl), as the running hoist re-enters it with
+ * an output's running call replaced by its column, (h (msum 2 v)) as
+ * (h #run0): the helper is then written as it is over a column (#2153). */
+static inline __attribute__((always_inline))
+ray_t* select_with_leads(ray_t** args, int64_t n, unsigned plan, const bool entry) {
     bool pushed = false;
     int64_t key_names[2] = { -1, -1 };
     /* helpers with statements before their value written in place (#2074) */
@@ -28480,7 +28485,8 @@ ray_t* ray_select(ray_t** args, int64_t n) {
     ray_t* hoisted = has_do || leads ? query_hoist_do_dict(args[0], &pushed, key_names, true) : NULL;
     ray_t* r;
     if (hoisted && RAY_IS_ERR(hoisted)) r = hoisted;
-    else r = ray_select_lowered(hoisted ? &hoisted : args, n);
+    else r = entry ? ray_select_lowered(hoisted ? &hoisted : args, n)
+                   : ray_select_impl(hoisted ? &hoisted : args, n, plan);
     if (r && !RAY_IS_ERR(r) && r->type == RAY_TABLE && key_names[0] != key_names[1] &&
         ray_table_ncols(r) > 0 && ray_table_col_name(r, 0) == key_names[0]) {
         /* the key column first, named as the written `by:` names it */
@@ -28492,6 +28498,16 @@ ray_t* ray_select(ray_t** args, int64_t n) {
     if (pushed) ray_env_pop_scope();
     if (leads) ray_release(leads);
     return r;
+}
+
+ray_t* ray_select(ray_t** args, int64_t n) {
+    ray_t* deep = query_too_deep(args, n, "select");
+    if (deep) return deep;
+    return select_with_leads(args, n, 0, true);
+}
+
+static __attribute__((noinline)) ray_t* select_reenter_leads(ray_t** args, unsigned plan) {
+    return select_with_leads(args, 1, plan, false);
 }
 
 /* ── Sort and take before the projection of a parted table (#1692) ───────────
@@ -33937,7 +33953,7 @@ static ray_t* select_running_fallback(ray_t* dict, ray_t* tbl, unsigned plan, bo
     if (plan & SELECT_RUNNING_PLANNED) return NULL;
     ray_t* engine = select_plan_running_where(dict, tbl, grouped);
     if (!engine || RAY_IS_ERR(engine)) return engine;
-    ray_t* r = ray_select_impl(&engine, 1, plan | SELECT_RUNNING_PLANNED);
+    ray_t* r = select_reenter_leads(&engine, plan | SELECT_RUNNING_PLANNED);
     ray_release(engine);
     return r ? r : ray_error("oom", NULL);
 }

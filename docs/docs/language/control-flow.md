@@ -257,7 +257,10 @@ each time the code around it runs, and its earlier forms run with it:
   effect, in the `by:` key, so they run once for the query and a form that
   reads a column reads the whole column, or the rows `where:` keeps, unless a name it would copy there is a parameter or `let` of the caller that the query sees
   ([#2074](https://github.com/RayforceDB/rayforce/issues/2074),
-  [#2092](https://github.com/RayforceDB/rayforce/issues/2092)).
+  [#2092](https://github.com/RayforceDB/rayforce/issues/2092)). This holds
+  as well for a helper that a `select` hands a running call such as
+  `(msum 2 v)`: its forms run once, as in the direct call
+  ([#2153](https://github.com/RayforceDB/rayforce/issues/2153)).
 
 Its earlier forms run there, so their effects happen and their errors are
 raised. The one exception is an `if` arm in `update` that would otherwise
