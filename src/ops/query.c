@@ -19720,9 +19720,156 @@ static void zero_row_col_names(ray_t* e, ray_t* tbl, int64_t* syms, int* n, int 
 }
 
 
-static ray_t* select_fallback_empty_col(ray_t* expr, ray_t* tbl) {
+/* Does the call `e` name a column of `tbl` among its arguments, or theirs,
+ * outside a quoted form?  A head is the function called, not read. */
+static bool empty_if_names_column(ray_t* e, ray_t* tbl, int depth) {
+    if (depth > 32 || (e->attrs & ATTR_QUOTED)) return false;
+    ray_t** es = (ray_t**)ray_data(e);
+    for (int64_t i = 1; i < e->len; i++) {
+        ray_t* x = es[i];
+        if (!x) continue;
+        if (x->type == -RAY_SYM ? !(x->attrs & ATTR_QUOTED) && ray_table_slot(tbl, x->i64)
+                                : x->type == RAY_LIST && empty_if_names_column(x, tbl, depth + 1))
+            return true;
+    }
+    return false;
+}
+
+/* Is `e` an `if` chain whose conditions are each one value for the whole
+ * column?  It takes one arm for every row, so over no rows it is that
+ * arm over the empty columns, as the direct call (#2134).  `agg`: the
+ * output holds an aggregate or a helper that folds; without one, a
+ * condition that is a call naming a column reads it per row, which a
+ * plain walk tells before expr_one_value and rw_if_kind run, so an `if`
+ * of a condition per row pays little. */
+static __attribute__((noinline, cold)) bool empty_if_one_value(ray_t* e, ray_t* tbl, bool agg) {
+    if (e->len < 4 || (e->len & 1)) return false;
+    ray_t** es = (ray_t**)ray_data(e);
+    /* a call not headed `if` is left at once; rw_if_kind below tells the
+     * `if` by its function */
+    static _Thread_local int64_t if_id;
+    static _Thread_local uint64_t epoch;   /* ids do not survive a re-init (sym.h) */
+    if (RAY_UNLIKELY(epoch != ray_sym_epoch() || !epoch)) {
+        if_id = ray_sym_intern("if", 2);
+        epoch = ray_sym_epoch();
+    }
+    if (!es[0] || es[0]->type != -RAY_SYM || (es[0]->attrs & ATTR_QUOTED) || es[0]->i64 != if_id)
+        return false;
+    for (int64_t i = 1; i + 1 < e->len; i += 2)
+        if (!es[i] || (!agg && es[i]->type == RAY_LIST && empty_if_names_column(es[i], tbl, 0))) return false;
+    for (int64_t i = 1; i + 1 < e->len; i += 2)
+        if (!expr_one_value(es[i], tbl, 0)) return false;
+    return rw_if_kind(e, tbl);
+}
+
+/* Does the one value an `if` of empty_if_one_value takes read a column?
+ * Beside an arm of its type the planner gives such a value one row over
+ * no rows, and a value read from no column (a condition and an arm
+ * without one, `(if true 1.5 x)`) none, as `1.5` alone.  The conditions
+ * read no column up to the arm taken are tested again, which only those
+ * without an effect may be; with one, one row. */
+static __attribute__((noinline, cold)) bool empty_if_reads_column(ray_t* e, ray_t* tbl) {
+    ray_t** es = (ray_t**)ray_data(e);
+    int64_t i = 1;
+    for (; i + 1 < e->len; i += 2) {
+        if (!expr_reads_no_column(es[i], tbl) || !query_expr_effect_free(es[i])) return true;
+        ray_t* c = eval_expr_whole_column_impl(es[i], tbl);
+        if (c && !RAY_IS_ERR(c) && ray_is_lazy(c)) c = ray_lazy_materialize(c);
+        if (!c || RAY_IS_ERR(c) || !ray_is_atom(c)) {
+            if (c && RAY_IS_ERR(c)) ray_error_free(c);
+            else if (c) ray_release(c);
+            return true;
+        }
+        int t = is_truthy(c);
+        ray_release(c);
+        if (t) return !expr_reads_no_column(es[i + 1], tbl);
+    }
+    return i < e->len && !expr_reads_no_column(es[i], tbl);
+}
+
+/* The `if` `e` of empty_if_one_value over the empty columns of `tbl`,
+ * evaluated as the direct call evaluates it: its conditions each one
+ * value, the evaluator's `if` takes one arm and runs only that.  Not by
+ * query_eval_bound, whose planned `if` gives the rows' empty column
+ * whatever arm it takes, (if (> (count d) 99) (upper d) 1.5) [] where the
+ * direct call gives 1.5, and which costs a plan. */
+static __attribute__((noinline, cold)) ray_t* empty_if_eval(ray_t* e, ray_t* tbl) {
+    if (ray_env_push_query_scope() != RAY_OK) return ray_error("oom", NULL);
+    ray_t* bind_err = NULL;
+    ray_t* aqt = bind_referenced_query(tbl, &e, 1, &bind_err);
+    int64_t aqr = g_active_query_row;
+    g_active_query_row = -1;
+    ray_t* v = bind_err ? bind_err : ray_eval(e);
+    if (v && !RAY_IS_ERR(v) && ray_is_lazy(v)) v = ray_lazy_materialize(v);
+    g_active_query_table = aqt;
+    g_active_query_row = aqr;
+    ray_env_pop_scope();
+    return v;
+}
+
+/* Does an arm of the `if` read a column row by row?  Under a where: that
+ * kept none of the rows, the planner gives such an `if` the kept rows, so
+ * none, where over a table of no rows it gives one: (if (> (count i) 99)
+ * i 1.5) is [] there and [1.5] here. */
+static __attribute__((noinline, cold)) bool empty_if_arm_reads_rows(ray_t* e, ray_t* tbl) {
+    ray_t** es = (ray_t**)ray_data(e);
+    for (int64_t i = 2; i < e->len; i += 2)
+        if (expr_refs_row_column(es[i], tbl)) return true;
+    return (e->len & 1) == 0 && expr_refs_row_column(es[e->len - 1], tbl);
+}
+
+/* `src`: the output as written, before select_fallback_prereduce folded
+ * its aggregates to values; whether the value taken reads a column is
+ * read from it, as `(count i)` folded to 0 reads none.  `pre_rows`: the
+ * rows before a where: that kept none of them, or -1 with no where:.
+ * `agg`: empty_if_one_value's.  `*one`: 2 when an `if`'s one value taken
+ * reads a column, 1 when not. */
+static ray_t* select_fallback_empty_col(ray_t* expr, ray_t* src, ray_t* tbl, int64_t pre_rows, bool agg, int* one) {
     ray_t* sf = sf_sym_atom_err(expr, tbl, 0);
     if (sf) return sf;
+    /* an `if` taking one arm for every row: that arm over the empty
+     * columns, its error or its value, an effect in it run once, as the
+     * update and the direct call run it (#2134) */
+    if (RAY_UNLIKELY(expr && expr->type == RAY_LIST) && empty_if_one_value(expr, tbl, agg)) {
+        ray_t* v = empty_if_eval(expr, tbl);
+        if (!v || RAY_IS_ERR(v)) return v ? v : ray_error("oom", NULL);
+        /* one value taken: as beside an arm of its type, a column of one
+         * row when it reads a column, else spread as a constant is (2, 1) */
+        if (ray_is_atom(v)) {
+            if (!src || src->type != RAY_LIST || src->len != expr->len || !rw_if_kind(src, tbl)) src = expr;
+            /* under a where: that kept none of the rows, an arm reading a
+             * column row by row gives the if the kept rows, none: a column
+             * of no rows, which an output of one value beside it does not
+             * make one row */
+            if (pre_rows > 0 && empty_if_arm_reads_rows(src, tbl)) {
+                ray_t* zero = ray_i64(0);
+                ray_t* none = zero && !RAY_IS_ERR(zero) ? ray_take_fn(v, zero) : zero;
+                if (zero && !RAY_IS_ERR(zero)) ray_release(zero);
+                ray_release(v);
+                return none ? none : ray_error("oom", NULL);
+            }
+            *one = empty_if_reads_column(src, tbl) ? 2 : 1;
+            return v;
+        }
+        /* under a where:, a collection taken whole is read against the
+         * rows before it, as the planner reads such an arm: of that
+         * length it keeps none of them, of another it raises */
+        int64_t len = ray_len(v);
+        if (pre_rows > 0 && len > 0) {
+            if (len != pre_rows) {
+                ray_release(v);
+                return ray_error("length",
+                    "select: collection projection has %lld rows; where requires %lld input-aligned rows",
+                    (long long)len, (long long)pre_rows);
+            }
+            ray_t* zero = ray_i64(0);
+            ray_t* kept = zero && !RAY_IS_ERR(zero) ? ray_take_fn(v, zero) : zero;
+            if (zero && !RAY_IS_ERR(zero)) ray_release(zero);
+            ray_release(v);
+            return kept ? kept : ray_error("oom", NULL);
+        }
+        return v;
+    }
     if (update_expr_elementwise(expr, tbl, true)) {
         ray_t* col = eval_expr_whole_column_impl(expr, tbl);
         if (col && !RAY_IS_ERR(col) && ray_is_vec(col) && ray_len(col) == 0)
@@ -42725,6 +42872,8 @@ by_dict_done:
                 if (!any_agg) any_row_proj = 1;
                 int64_t bcast_len = any_row_proj ? nrows : 1;
                 int64_t out_len = -1;   /* common non-scalar column length */
+                bool empty_one_seen = false;   /* an output of one value reading a column, over no rows */
+                bool empty_if_seen = false;    /* an `if`'s one value over no rows (#2134) */
                 /* Compilation was abandoned; reuse its alias-id scratch. */
                 uint32_t* scalar_cols = alias_ids;
                 int64_t output_col = 0;
@@ -42790,6 +42939,7 @@ by_dict_done:
                                                             : expr_refs_row_column(expr, tbl))) ||
                                      (ray_is_atom(expr) && expr->type != -RAY_SYM));
                     bool scalar_col = false;
+                    int empty_one = 0;   /* select_fallback_empty_col's one value (#2134) */
                     /* A row column mixed with an aggregate in one
                      * expression: its aggregates are reduced once over
                      * the whole table before the scatter, which would
@@ -42803,6 +42953,7 @@ by_dict_done:
                     }
                     ray_t* col;
                     ray_t* expanded = NULL;
+                    ray_t* expanded_src = NULL;   /* a helper's body in place, before its aggregates fold */
                     query_inline_scope_t scope = { .table = tbl };
                     /* A helper called from this output reads source columns,
                      * not the aliases bound into the evaluation table. */
@@ -42830,7 +42981,9 @@ by_dict_done:
                             select_fallback_has_agg(expanded)) {
                             select_fallback_prereduce_ctx_t pc2 = { tbl };
                             ray_t* r2 = select_fallback_prereduce(expanded, &pc2);
-                            if (r2 && !RAY_IS_ERR(r2)) { ray_release(expanded); expanded = r2; }
+                            /* the body as written in place, unfolded, is kept
+                             * for select_fallback_empty_col to read (#2134) */
+                            if (r2 && !RAY_IS_ERR(r2)) { expanded_src = expanded; expanded = r2; }
                             else if (r2) ray_error_free(r2);
                         }
                         expr = expanded;
@@ -42861,7 +43014,8 @@ by_dict_done:
                                     ? eval_whole_edge_skip(expr, eval_tbl)   /* #1674, #1673 */
                                     : (whole_verb || one_value)
                                     ? eval_expr_whole_column_impl(expr, eval_tbl)
-                                    : nrows == 0 ? select_fallback_empty_col(expr, eval_tbl)
+                                    : nrows == 0 ? select_fallback_empty_col(expr, expanded_src ? expanded_src : dict_elems[i + 1], eval_tbl, rowif_pre_rows,
+                                                                                 expr_agg || helper_agg, &empty_one)
                                     : g->if_mix_one ? select_per_row_mix(expr, eval_tbl, nrows)
                                     : eval_expr_per_row_impl(expr, eval_tbl, nrows);
                                 bool enlist_scalar = whole_verb && expr->type == RAY_LIST &&
@@ -42913,7 +43067,7 @@ by_dict_done:
                                     col = cell ? cell : ray_error("oom", NULL);
                                     whole_atom = col && !RAY_IS_ERR(col);
                                 }
-                                scalar_col = col && !RAY_IS_ERR(col) && (one_value || enlist_scalar || whole_atom) &&
+                                scalar_col = col && !RAY_IS_ERR(col) && (one_value || enlist_scalar || whole_atom || empty_one) &&
                                     (ray_is_atom(col) || (ray_is_vec(col) && ray_len(col) == 1) ||
                                      (whole_atom && col->type == RAY_LIST && col->len == 1));
                                 if (scalar_col) col = select_fallback_broadcast(col, 1);
@@ -42923,6 +43077,7 @@ by_dict_done:
                     }
                     if (scope.owned && scope.table) ray_release(scope.table);
                     if (expanded) ray_release(expanded);
+                    if (RAY_UNLIKELY(expanded_src != NULL)) ray_release(expanded_src);
                     if (expr_in) ray_release(expr_in);
                     g_query_source_table = prev_source;
                     g_rowif_pre_rows = prev_pre_rows;
@@ -42940,6 +43095,13 @@ by_dict_done:
                      * yield a ragged table.  Reject rather than emit one. */
                     int64_t col_len = ray_len(col);
                     scalar_cols[output_col++] = scalar_col;
+                    /* beside an `if`'s one value over no rows, an
+                     * output of one value that reads a column, such as
+                     * (count i), gives one row too (#2134) */
+                    if (RAY_UNLIKELY(nrows == 0) && scalar_col) {
+                        empty_one_seen |= empty_one == 2 || (!empty_one && !expr_reads_no_column(dict_elems[i + 1], g->table));
+                        empty_if_seen |= empty_one != 0;
+                    }
                     if (!scalar_col && out_len < 0) {
                         out_len = col_len;
                     } else if (!scalar_col && col_len != out_len) {
@@ -42986,8 +43148,11 @@ by_dict_done:
                         scratch_free(sel_slots_hdr); DICT_VIEW_CLOSE(dv); return result;
                     }
                 }
+                /* outputs of one value each, one of them an `if`'s taken
+                 * over no rows: one row, as with an arm of its type (#2134) */
                 result = select_fallback_finish_columns(result, scalar_cols,
-                                                          out_len >= 0 ? out_len : bcast_len);
+                                                          out_len >= 0 ? out_len
+                                                          : RAY_UNLIKELY(empty_if_seen && empty_one_seen) ? 1 : bcast_len);
                 /* A sort key the projections do not output (`desc: n` over
                  * `{c: ...}`) is a source column; the DAG sorts before it
                  * projects, so it can read one.  Carry such a key into the
