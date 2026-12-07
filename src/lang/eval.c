@@ -8005,12 +8005,19 @@ static ray_t* dict_get_or_create_subdict(ray_t* parent, ray_t* key,
  * holds (#2140).  Every lowered builtin is lowered row by row too. */
 #define RAY_REG_LOWER(i) ((uint32_t)(i) << 9)
 #define RAY_REG_LOWER_MASK (0x3fu << 9)
+/* With RAY_REG_LOWER(RAY_DAGU_*) on a variadic builtin: its place is in the
+ * unary table, its call of one argument lowered there (RAY_FNQ_LOWER_UNARY).
+ * The place and this bit sit 8 bits above their aux[15] marks, so one shift
+ * moves both. */
+#define RAY_REG_LOWER_UNARY 0x8000u
+_Static_assert((RAY_REG_LOWER_MASK >> 8) == RAY_FNQ_LOWER && (RAY_REG_LOWER_UNARY >> 8) == RAY_FNQ_LOWER_UNARY,
+               "a registration's lowering bits sit 8 bits above their aux[15] marks");
 static void reg_set_flags(const char* name, ray_t* obj, uint32_t attrs) {
     if (!(attrs & RAY_REG_ROWWISE)) return;
     reg_check(strlen(name) < RAY_FN_NAME_INLINE, name,
               "a builtin lowered row by row needs a name shorter than the inline name");
     obj->aux[15] |= RAY_FNQ_ROWWISE |
-                    (uint8_t)(((attrs & RAY_REG_LOWER_MASK) >> 9) << RAY_FNQ_LOWER_SHIFT);
+                    (uint8_t)((attrs & (RAY_REG_LOWER_MASK | RAY_REG_LOWER_UNARY)) >> 8);
 }
 
 static void reg_bind(const char* name, ray_t* obj) {

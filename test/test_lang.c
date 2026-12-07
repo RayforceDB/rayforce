@@ -40,6 +40,7 @@
 #include "table/sym.h"
 #include "lang/internal.h"
 #include "lang/callprof.h"
+#include "lang/env.h"
 #include "core/pool.h"
 #include <string.h>
 #include <stddef.h>
@@ -12639,6 +12640,35 @@ static test_result_t test_eval_vary_materializes_interpreter(void) {
     PASS();
 }
 
+/* A variadic builtin with a place in the planner's unary table
+ * (RAY_FNQ_LOWER_UNARY): a query lowers its call of one argument to that
+ * place's node, and sends a call of any other arity to the evaluator,
+ * never to the binary table's place of the same number.  Its own function
+ * answers 77, so the answer tells which ran: the place is neg's, and the
+ * binary table's place of that number is -. */
+static ray_t* vary_lower_unary_fn(ray_t** args, int64_t n) {
+    (void)args; (void)n;
+    return ray_i64(77);
+}
+
+static test_result_t test_eval_vary_lower_unary_place(void) {
+    ray_t* fn = ray_fn_vary("vneg", RAY_FN_NONE, vary_lower_unary_fn);
+    fn->aux[15] |= RAY_FNQ_ROWWISE | (uint8_t)(RAY_DAGU_NEG << RAY_FNQ_LOWER_SHIFT) | RAY_FNQ_LOWER_UNARY;
+    ray_env_set(ray_sym_intern("vneg", 4), fn);
+    ray_release(fn);
+    ASSERT_EQ("(set t (table [x] (list [1 2 3])))", "t");
+    ASSERT_EQ("(vneg 5)", "77");
+    ASSERT_EQ("(vneg 5 1)", "77");
+    /* one argument: lowered to neg, in an output and in a where: */
+    ASSERT_EQ("(at (select {r: (vneg x) from: t}) 'r)", "[-1 -2 -3]");
+    ASSERT_EQ("(at (select {r: x from: t where: (< (vneg x) -1)}) 'r)", "[2 3]");
+    /* two arguments: the evaluator, not the binary place 2 (-) */
+    ASSERT_EQ("(at (select {r: (vneg x 1) from: t}) 'r)", "[77 77 77]");
+    ASSERT_EQ("(at (select {r: x from: t where: (== (vneg x 1) 77)}) 'r)", "[1 2 3]");
+    ray_env_set(ray_sym_intern("vneg", 4), NULL);
+    PASS();
+}
+
 /* --- vm: nested lambda call chain via op_callf --- */
 static test_result_t test_eval_vm_callf_lambda(void) {
     ASSERT_EQ(
@@ -18912,6 +18942,7 @@ const test_entry_t lang_entries[] = {
     { "lang/eval/vary_materializes_op_calln", test_eval_vary_materializes_op_calln, lang_setup, lang_teardown },
     { "lang/eval/vary_materializes_op_callf", test_eval_vary_materializes_op_callf, lang_setup, lang_teardown },
     { "lang/eval/vary_materializes_interpreter", test_eval_vary_materializes_interpreter, lang_setup, lang_teardown },
+    { "lang/eval/vary_lower_unary_place", test_eval_vary_lower_unary_place, lang_setup, lang_teardown },
     { "lang/eval/vm_callf_lambda", test_eval_vm_callf_lambda, lang_setup, lang_teardown },
     { "lang/sort/sym_narrow", test_eval_sort_sym_narrow, lang_setup, lang_teardown },
     { "lang/eval/table_list_nested_vec", test_eval_table_list_nested_vec, lang_setup, lang_teardown },

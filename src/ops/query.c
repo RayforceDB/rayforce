@@ -1188,14 +1188,28 @@ _Static_assert(DAG_N_BINARY <= (RAY_FNQ_LOWER >> RAY_FNQ_LOWER_SHIFT) + 1 &&
                DAG_N_UNARY <= (RAY_FNQ_LOWER >> RAY_FNQ_LOWER_SHIFT) + 1,
                "a lowered builtin's mark must fit RAY_FNQ_LOWER");
 
+/* A place is in the unary table for a unary builtin, or for a variadic
+ * one marked RAY_FNQ_LOWER_UNARY (its call of one argument is lowered
+ * there; the readers of that table see only such).  Registration sets
+ * that bit, the top one of aux[15], on a variadic builtin only, so a mark
+ * read with it, aux[15] >> RAY_FNQ_LOWER_SHIFT, reads past every place
+ * of the binary table: the readers below need no test of their own. */
+_Static_assert(RAY_FNQ_LOWER_UNARY == 0x80 && RAY_FNQ_LOWER_SHIFT == 1 &&
+               DAG_N_BINARY <= (RAY_FNQ_LOWER_UNARY >> RAY_FNQ_LOWER_SHIFT),
+               "a variadic builtin's unary place reads past every binary place");
+
 #ifdef DEBUG
+static bool dag_place_unary(ray_t* fn) {
+    return fn->type == RAY_UNARY || (fn->type == RAY_VARY && (fn->aux[15] & RAY_FNQ_LOWER_UNARY));
+}
+
 /* Each place's builtin, under its own name, carries that place: the
  * registration's RAY_REG_LOWER agrees with the tables. */
 static void check_lowered(const char* name, int i, bool unary) {
     int64_t sym = ray_sym_intern(name, strlen(name));
     ray_t* fn = ray_env_get_global(sym);
     if (!fn) fn = ray_env_query_only_fn(sym);
-    assert(fn && (unary ? fn->type == RAY_UNARY : (fn->type == RAY_BINARY || fn->type == RAY_VARY)) &&
+    assert(fn && (unary ? dag_place_unary(fn) : (fn->type == RAY_BINARY || fn->type == RAY_VARY) && !dag_place_unary(fn)) &&
            ((fn->aux[15] & RAY_FNQ_LOWER) >> RAY_FNQ_LOWER_SHIFT) == i &&
            "a lowered builtin's RAY_REG_LOWER differs from its place in the tables");
     (void)fn;
@@ -1213,9 +1227,13 @@ void ray_query_check_lowered(void) {
 static int64_t g_dag_own_b[RAY_DAGB_N], g_dag_own_u[RAY_DAGU_N];
 
 void ray_query_lowered_own(ray_t* fn, int64_t sym) {
-    int i = (fn->aux[15] & RAY_FNQ_LOWER) >> RAY_FNQ_LOWER_SHIFT;
-    if (fn->type == RAY_UNARY) { if (i < DAG_N_UNARY) g_dag_own_u[i] = sym; }
-    else if (i < DAG_N_BINARY) g_dag_own_b[i] = sym;
+    /* a variadic builtin's unary place reads past every binary place */
+    size_t i = (size_t)fn->aux[15] >> RAY_FNQ_LOWER_SHIFT;
+    if (fn->type != RAY_UNARY) {
+        if (i < DAG_N_BINARY) { g_dag_own_b[i] = sym; return; }
+        i &= RAY_FNQ_LOWER >> RAY_FNQ_LOWER_SHIFT;
+    }
+    if (i < DAG_N_UNARY) g_dag_own_u[i] = sym;
 }
 
 /* A head `sym_id` that holds the builtin at place `i` of a lowering table
@@ -1247,8 +1265,10 @@ static ray_t* dag_head_fn(int64_t sym_id) {
 static inline __attribute__((always_inline))
 const dag_binary_entry_t* binary_entry_of(ray_t* fn, int64_t sym_id, ray_t* tbl) {
     if (!fn || (fn->type != RAY_BINARY && fn->type != RAY_VARY)) return NULL;
-    int i = (fn->aux[15] & RAY_FNQ_LOWER) >> RAY_FNQ_LOWER_SHIFT;
-    if (!i || i >= DAG_N_BINARY) return NULL;
+    /* a variadic builtin's unary place reads past every binary place; the
+     * mark 0 wraps past them too */
+    size_t i = (size_t)fn->aux[15] >> RAY_FNQ_LOWER_SHIFT;
+    if (i - 1 >= (size_t)DAG_N_BINARY - 1) return NULL;
     const dag_binary_entry_t* e = &k_dag_binary[i];
     return dag_head_lowers(sym_id, tbl, i, false) ? e : NULL;
 }
@@ -1270,9 +1290,22 @@ static dag_binary_ctor resolve_binary_dag(int64_t sym_id, ray_t* tbl) {
     return e ? e->ctor : NULL;
 }
 
-/* binary_entry_of for a unary head (k_dag_unary). */
+/* resolve_unary_entry_fn for a head that holds no unary builtin: a
+ * variadic builtin's place, when it is marked RAY_FNQ_LOWER_UNARY. */
+static __attribute__((noinline, cold))
+const dag_unary_entry_t* resolve_vary_unary_entry(ray_t* fn, int64_t sym_id, ray_t* tbl) {
+    if (fn->type != RAY_VARY || !(fn->aux[15] & RAY_FNQ_LOWER_UNARY)) return NULL;
+    int i = (fn->aux[15] & RAY_FNQ_LOWER) >> RAY_FNQ_LOWER_SHIFT;
+    if (!i || i >= DAG_N_UNARY) return NULL;
+    return dag_head_lowers(sym_id, tbl, i, true) ? &k_dag_unary[i] : NULL;
+}
+
+/* binary_entry_of for a head of one argument (k_dag_unary): a unary
+ * builtin, or a variadic one marked RAY_FNQ_LOWER_UNARY.  Its callers ask
+ * only of a call of one argument. */
 static const dag_unary_entry_t* resolve_unary_entry_fn(ray_t* fn, int64_t sym_id, ray_t* tbl) {
-    if (!fn || fn->type != RAY_UNARY) return NULL;
+    if (!fn) return NULL;
+    if (fn->type != RAY_UNARY) return resolve_vary_unary_entry(fn, sym_id, tbl);
     int i = (fn->aux[15] & RAY_FNQ_LOWER) >> RAY_FNQ_LOWER_SHIFT;
     if (!i || i >= DAG_N_UNARY) return NULL;
     const dag_unary_entry_t* e = &k_dag_unary[i];

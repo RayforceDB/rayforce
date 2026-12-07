@@ -50,8 +50,13 @@ static inline const char* ray_fn_name(const ray_t* fn) {
  * (RAY_REG_LOWER in eval.c, #2140). */
 #define RAY_FNQ_LOWER 0x7e
 #define RAY_FNQ_LOWER_SHIFT 1
+/* RAY_FNQ_LOWER_UNARY: a variadic builtin's place is in the unary table,
+ * read for a call of one argument only; a call of any other arity goes to
+ * the evaluator (RAY_REG_LOWER_UNARY in eval.c). */
+#define RAY_FNQ_LOWER_UNARY 0x80
 /* The places in the lowering tables: a binary (or variadic) builtin's in
- * the binary table, a unary builtin's in the unary table.  Registration
+ * the binary table, a unary builtin's, or a variadic one's marked
+ * RAY_FNQ_LOWER_UNARY, in the unary table.  Registration
  * gives each lowered builtin its place (RAY_REG_LOWER). */
 enum {
     RAY_DAGB_ADD = 1, RAY_DAGB_SUB, RAY_DAGB_MUL, RAY_DAGB_DIV, RAY_DAGB_MOD,
