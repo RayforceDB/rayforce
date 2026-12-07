@@ -9139,6 +9139,51 @@ static bool helper_result_one_value(ray_t* e, ray_t* tbl, const wv_scope_t* sc, 
     return true;
 }
 
+static int select_fallback_has_agg_bound(ray_t* expr);
+
+/* Is `e` a call of enlist, told by the function object behind its head,
+ * so a name bound to enlist is one too (#2166)? */
+static bool expr_is_enlist_call(ray_t* e, ray_t* tbl) {
+    if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len < 1) return false;
+    ray_t* h = ((ray_t**)ray_data(e))[0];
+    if (!h || h->type != -RAY_SYM || (h->attrs & ATTR_QUOTED)) return false;
+    /* a local holding enlist is enlist, as a global bound to it is */
+    bool local = ray_env_has_lexical_local(h->i64);
+    if (!local && query_head_col_hides(tbl, h->i64)) return false;
+    ray_t* fn = local ? ray_env_get(h->i64) : ray_env_get_head(h->i64);
+    return fn && fn->type == RAY_VARY && (const void*)(uintptr_t)fn->i64 == (const void*)ray_enlist_fn;
+}
+
+/* Is the output `e` a call of a helper (named, with or without
+ * parameters, or written in place) whose body written in place is a whole
+ * enlist of the rows' aggregates and reads no row, as (enlist (count i))
+ * written alone is?  Then it is one value, as written alone, and not one
+ * per row (#2166).  Only a helper whose one statement calls enlist is
+ * written in place to tell. */
+__attribute__((noinline, cold))
+static bool helper_whole_enlist(ray_t* e, ray_t* tbl) {
+    if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len < 1) return false;
+    ray_t* h = ((ray_t**)ray_data(e))[0];
+    ray_t* body = NULL;
+    if (h && h->type == RAY_LIST && !(h->attrs & ATTR_QUOTED)) {        /* ((fn [x] ..) i) */
+        if (!key_literal_is_fn(h) || h->len != 3) return false;
+        body = ((ray_t**)ray_data(h))[2];
+    } else if (h && h->type == -RAY_SYM && !(h->attrs & ATTR_QUOTED) &&
+               !ray_env_has_lexical_local(h->i64) && !query_head_col_hides(tbl, h->i64)) {
+        ray_t* fn = ray_env_get_head(h->i64);
+        ray_t* bodies = fn && fn->type == RAY_LAMBDA && !LAMBDA_CLOSURE(fn) ? LAMBDA_BODY(fn) : NULL;
+        if (!bodies || bodies->type != RAY_LIST || bodies->len != 1) return false;
+        body = ((ray_t**)ray_data(bodies))[0];
+    }
+    if (!expr_is_enlist_call(body, tbl)) return false;
+    ray_t* x = query_inline_helpers(e, tbl);
+    if (!x || RAY_IS_ERR(x)) { if (x) ray_error_free(x); return false; }
+    bool one = x != e && expr_is_enlist_call(x, tbl) && x->len >= 2 &&
+               select_fallback_has_agg_bound(x) && !expr_refs_row_column(x, tbl);
+    ray_release(x);
+    return one;
+}
+
 /* helper_result_one_value of the query's output `e`, and false when its
  * shape depends on what planning cannot see (g_hr_unsure) */
 static bool helper_one_decided(ray_t* e, ray_t* tbl) {
@@ -42756,7 +42801,10 @@ by_dict_done:
                      * ends in one value: an aggregate, as written
                      * inline (#1673) */
                     bool helper_one = nests_agg && helper_one_decided(e, tbl);
-                    bool group_scalar = helper_one || (ray_table_nrows(tbl) > 0 &&
+                    /* a helper whose body is a whole enlist of aggregates:
+                     * one value, as written alone (#2166) */
+                    bool helper_enlist = nests_agg && !helper_one && helper_whole_enlist(e, tbl);
+                    bool group_scalar = helper_one || helper_enlist || (ray_table_nrows(tbl) > 0 &&
                         (expr_reads_group_whole(e, tbl) || helper_reads_group_whole(e, tbl) ||
                          /* at a one-value index of a whole-column verb's
                           * value, `(at (reverse c) 0)`: one value too (#1654) */
@@ -42915,8 +42963,7 @@ by_dict_done:
                                     : nrows == 0 ? select_fallback_empty_col(expr, eval_tbl)
                                     : g->if_mix_one ? select_per_row_mix(expr, eval_tbl, nrows)
                                     : eval_expr_per_row_impl(expr, eval_tbl, nrows);
-                                bool enlist_scalar = whole_verb && expr->type == RAY_LIST &&
-                                    ((ray_t**)ray_data(expr))[0]->i64 == ray_sym_intern("enlist", 6);
+                                bool enlist_scalar = whole_verb && expr_is_enlist_call(expr, eval_tbl);
                                 /* fold over a column, (at v 0): one value of
                                  * the whole (kept) column, as an aggregate
                                  * gives one (#1429) */

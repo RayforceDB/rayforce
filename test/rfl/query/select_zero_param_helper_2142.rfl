@@ -36,17 +36,21 @@
 (at (select {r: (h2) from: T where: (> i 9)}) 'r) -- [0]
 (at (select {r: (sum (reverse i)) from: T where: (> i 9)}) 'r) -- [0]
 
-;; an enlist in such a helper answers as its twin and as update; the body
-;; written alone keeps one value, a split filed as #2166
+;; an enlist in such a helper answers as its twin and as the body written
+;; alone: a whole enlist as the only output is one value (#2166, which moved
+;; these from [4 4 4 4], [2 2] and []); beside a row output and in update
+;; it is one per row
 (set e0 (fn [] (enlist (count i))))
 (set e1 (fn [w] (enlist (count i))))
-(at (select {r: (e0) from: T}) 'r) -- [4 4 4 4]
-(at (select {r: (e1 0) from: T}) 'r) -- [4 4 4 4]
+(at (select {r: (e0) from: T}) 'r) -- [4]
+(at (select {r: (e1 0) from: T}) 'r) -- [4]
 (at (update {r: (e0) from: T}) 'r) -- [4 4 4 4]
 (at (select {a: i r: (enlist (count i)) from: T}) 'r) -- [4 4 4 4]
-(at (select {r: (e0) from: T where: (> i 1)}) 'r) -- [2 2]
-(at (select {r: (e1 0) from: T where: (> i 1)}) 'r) -- [2 2]
-(at (select {r: (e0) from: T where: (> i 9)}) 'r) -- (at (select {r: (e1 0) from: T where: (> i 9)}) 'r)
+(at (select {a: i r: (e0) from: T}) 'r) -- [4 4 4 4]
+(at (select {r: (e0) from: T where: (> i 1)}) 'r) -- [2]
+(at (select {r: (e1 0) from: T where: (> i 1)}) 'r) -- [2]
+(at (select {r: (e0) from: T where: (> i 9)}) 'r) -- [0]
+(at (select {r: (e1 0) from: T where: (> i 9)}) 'r) -- [0]
 (at (select {r: (enlist (count i)) from: T}) 'r) -- [4]
 (at (select {r: (enlist (count i)) from: T where: (> i 1)}) 'r) -- [2]
 (at (select {r: (enlist (count i)) from: T where: (> i 9)}) 'r) -- [0]

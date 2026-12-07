@@ -542,10 +542,19 @@ first `y` is not `q`. A lambda with no parameters whose body applies a verb to
 an aggregate, or is a running call, answers as its body written in place:
 `(til (count i))` is `[0 1 2 3]`, `(sum (reverse v))` one value, and
 `(prior - i)` or `(msum 2 i)` read the whole (kept) column, or each group's
-rows under `by:`. `(enlist (count i))` in such a helper is the count on every
-row, `[4 4 4 4]`, as its twin with one parameter and `update` give; written
-alone as an output, `(enlist (count i))` is kept as one value, `[4]`
-([#2166](https://github.com/RayforceDB/rayforce/issues/2166)). A named helper
+rows under `by:`. A whole `enlist` of aggregates as a select's only output
+is one value, `[4]` for `(enlist (count i))`, the value the call gives
+outside a query, whether written alone, through a name bound to `enlist`,
+in a helper with or without parameters, or in a lambda written in place;
+under `where:` it is the kept rows' `[2]`, over no kept row `[0]`. Beside
+another output of one value, such as `q: (count i)`, it is one value too and
+the select one row, as written alone. Beside a
+row output, under `by:` and in `update` it is that value on every row,
+`[4 4 4 4]` ([#2166](https://github.com/RayforceDB/rayforce/issues/2166);
+before, every spelling but the one written alone gave one value per row). A
+constant's `enlist`, `(enlist 5)`, is a constant: every row holds it, also
+through a name bound to `enlist`, which had given `[5]` alone and the
+`length` error beside a row output. A named helper
 with no parameters whose body calls `in` or `not-in`, such as `(g)` with
 `g` = `(fn [] (in 'q y))`, answers as its twin, `(in 'q y)`, one value over
 the kept rows ([#2062](https://github.com/RayforceDB/rayforce/issues/2062)).
