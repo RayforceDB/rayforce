@@ -19966,6 +19966,142 @@ static __attribute__((noinline, cold)) bool empty_if_arm_reads_rows(ray_t* e, ra
     return (e->len & 1) == 0 && expr_refs_row_column(es[e->len - 1], tbl);
 }
 
+/* Is `e` an `if` without a fallback, (if c1 r1 ... cn rn), whose
+ * conditions are each one value for the whole column?  It takes one arm
+ * for every row or none.  Its head is told by the function it calls. */
+static __attribute__((noinline, cold)) bool empty_if_no_fallback(ray_t* e, ray_t* tbl, bool agg) {
+    if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len < 3 || !(e->len & 1)) return false;
+    ray_t** es = (ray_t**)ray_data(e);
+    ray_t* h = es[0];
+    if (!h || h->type != -RAY_SYM || (h->attrs & ATTR_QUOTED) ||
+        query_head_col_hides(tbl, h->i64) || ray_env_has_lexical_local(h->i64)) return false;
+    ray_t* fn = ray_env_get_head(h->i64);
+    if (!fn || fn->type != RAY_VARY || !(fn->attrs & RAY_FN_SPECIAL_FORM) ||
+        !ray_is_cond_fn((const void*)(uintptr_t)fn->i64)) return false;
+    for (int64_t i = 1; i + 1 < e->len; i += 2)
+        if (!es[i] || (!agg && es[i]->type == RAY_LIST && empty_if_names_column(es[i], tbl, 0))) return false;
+    for (int64_t i = 1; i + 1 < e->len; i += 2)
+        if (!expr_one_value(es[i], tbl, 0)) return false;
+    return true;
+}
+
+/* The body `e` of a helper with the parameters `ps` read as the arguments
+ * `args`, for empty_if_find to judge.  NULL where it cannot be read so: a
+ * lambda written inside it, whose parameters may hide one, or, in a named
+ * helper's body, a free name a column of `tbl` has, which there is its
+ * global and here would read the column. */
+static __attribute__((noinline, cold)) ray_t* empty_if_subst(ray_t* e, ray_t* ps, ray_t** args, ray_t* tbl,
+                                                             bool named, int depth) {
+    if (!e || depth > 32) return NULL;
+    if (e->type == -RAY_SYM && !(e->attrs & ATTR_QUOTED)) {
+        for (int64_t j = 0; j < ps->len; j++)
+            if (sym_cell_runtime_id(ps, j) == e->i64) { ray_retain(args[j]); return args[j]; }
+        if (named && tbl_has_col(tbl, e->i64)) return NULL;
+        ray_retain(e);
+        return e;
+    }
+    if (e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len == 0) { ray_retain(e); return e; }
+    ray_t** es = (ray_t**)ray_data(e);
+    if (es[0] && es[0]->type == -RAY_SYM && !(es[0]->attrs & ATTR_QUOTED) && es[0]->i64 == lead_form_ids()[LF_FN])
+        return NULL;
+    ray_t* out = ray_list_new(e->len);
+    if (!out || RAY_IS_ERR(out)) { if (out) ray_error_free(out); return NULL; }
+    for (int64_t i = 0; i < e->len; i++) {
+        ray_t* x = empty_if_subst(es[i], ps, args, tbl, named, depth + 1);
+        if (!x) { ray_release(out); return NULL; }
+        ray_t* grown = ray_list_append(out, x);
+        ray_release(x);
+        if (!grown || RAY_IS_ERR(grown)) {
+            if (grown) ray_error_free(grown);
+            ray_release(out);
+            return NULL;
+        }
+        out = grown;
+    }
+    return out;
+}
+
+/* The `if` of one value an output over no rows holds where the per-row
+ * pass, reading no row, neither raises nor answers it (#2198): an argument
+ * of an elementwise builtin's call, whose other arguments have no effect,
+ * or the body of a helper the planner does not write in place (one with
+ * an effect), read with its arguments in place.  The output is then
+ * evaluated once over the empty columns, as the direct call evaluates it.
+ * `*isrc`: the `if` as written, from `src` where it matches; `*rest`: 1
+ * when another argument reads a column, 2 when one reads it row by row;
+ * `*held`: the helper's body in place, the caller's to release;
+ * `*nofb`: the `if` has no fallback. */
+static __attribute__((noinline, cold)) ray_t* empty_if_find(ray_t* expr, ray_t* src, ray_t* tbl, bool agg,
+                                                            ray_t** isrc, int* rest, ray_t** held, bool* nofb) {
+    ray_t** es = (ray_t**)ray_data(expr);
+    if (rw_call_kind(expr, tbl) == RW_CALL_BUILTIN) {
+        ray_t* fn = ray_env_get_head(es[0]->i64);
+        if (!fn || !(fn->attrs & RAY_FN_ATOMIC)) return NULL;
+        int64_t k = -1;
+        bool nf = false;
+        for (int64_t i = 1; i < expr->len; i++) {
+            ray_t* x = es[i];
+            if (!x || x->type != RAY_LIST) continue;
+            bool one = empty_if_one_value(x, tbl, agg);
+            bool none = !one && empty_if_no_fallback(x, tbl, agg);
+            if (!one && !none) continue;
+            if (k >= 0) return NULL;
+            k = i;
+            nf = none;
+        }
+        if (k < 0) return NULL;
+        ray_t** ss = src && src->type == RAY_LIST && !(src->attrs & ATTR_QUOTED) && src->len == expr->len
+                   ? (ray_t**)ray_data(src) : es;
+        for (int64_t i = 1; i < expr->len; i++) {
+            if (i == k) continue;
+            if (!query_expr_effect_free(es[i])) return NULL;
+            if (!expr_reads_no_column(ss[i], tbl)) *rest |= 1;
+            if (expr_refs_row_column(ss[i], tbl)) *rest |= 2;
+        }
+        ray_t* s = ss[k];
+        *isrc = s && s->type == RAY_LIST && s->len == es[k]->len &&
+                (nf ? empty_if_no_fallback(s, tbl, true) : rw_if_kind(s, tbl)) ? s : es[k];
+        *nofb = nf;
+        return es[k];
+    }
+    if (!query_expr_has_helper(expr) || query_expr_effect_free(expr)) return NULL;
+    /* a helper with an effect, which no walk writes in place: its body,
+     * one statement, with the arguments in place of its parameters */
+    ray_t* params = NULL;
+    ray_t* body = NULL;
+    bool named = false;
+    if (es[0]->type == -RAY_SYM && !(es[0]->attrs & ATTR_QUOTED) &&
+        !query_head_col_hides(tbl, es[0]->i64) && !ray_env_has_lexical_local(es[0]->i64)) {
+        ray_t* fn = ray_env_get_head(es[0]->i64);
+        if (fn && fn->type == RAY_LAMBDA && !LAMBDA_CLOSURE(fn)) {
+            ray_t* bodies = LAMBDA_BODY(fn);
+            if (bodies && bodies->type == RAY_LIST && bodies->len == 1) {
+                params = query_named_params(fn, tbl);
+                body = ((ray_t**)ray_data(bodies))[0];
+                named = true;
+            }
+        }
+    } else if (es[0]->type == RAY_LIST && !(es[0]->attrs & ATTR_QUOTED) && es[0]->len == 3) {
+        ray_t** hd = (ray_t**)ray_data(es[0]);
+        if (hd[0] && hd[0]->type == -RAY_SYM && !(hd[0]->attrs & ATTR_QUOTED) && hd[0]->i64 == lead_form_ids()[LF_FN]) {
+            params = query_lambda_params(hd[1]);
+            body = hd[2];
+        }
+    }
+    if (!params || params->type != RAY_SYM || params->len != expr->len - 1 || params->len > 64 ||
+        !body || body->type != RAY_LIST || (body->attrs & ATTR_QUOTED))
+        return NULL;
+    ray_t* y = empty_if_subst(body, params, es + 1, tbl, named, 0);
+    if (!y) return NULL;
+    bool one = empty_if_one_value(y, tbl, true);
+    bool none = !one && empty_if_no_fallback(y, tbl, true);
+    if (!one && !none) { ray_release(y); return NULL; }
+    *held = y;
+    *isrc = y;
+    *nofb = none;
+    return y;
+}
+
 /* `src`: the output as written, before select_fallback_prereduce folded
  * its aggregates to values; whether the value taken reads a column is
  * read from it, as `(count i)` folded to 0 reads none.  `pre_rows`: the
@@ -19978,27 +20114,58 @@ static ray_t* select_fallback_empty_col(ray_t* expr, ray_t* src, ray_t* tbl, int
     /* an `if` taking one arm for every row: that arm over the empty
      * columns, its error or its value, an effect in it run once, as the
      * update and the direct call run it (#2134) */
-    if (RAY_UNLIKELY(expr && expr->type == RAY_LIST) && empty_if_one_value(expr, tbl, agg)) {
+    ray_t* iff = NULL;
+    ray_t* held = NULL;
+    int rest = 0;
+    bool nofb = false;
+    if (RAY_UNLIKELY(expr && expr->type == RAY_LIST)) {
+        if (empty_if_one_value(expr, tbl, agg)) {
+            iff = expr;
+            if (!src || src->type != RAY_LIST || src->len != expr->len || !rw_if_kind(src, tbl)) src = expr;
+        } else if (expr->len >= 2 && !(expr->attrs & ATTR_QUOTED)) {
+            /* one level down, or a helper's body, or no fallback (#2198) */
+            ray_t* isrc = NULL;
+            iff = empty_if_no_fallback(expr, tbl, agg) ? (nofb = true, expr)
+                : empty_if_find(expr, src, tbl, agg, &isrc, &rest, &held, &nofb);
+            src = isrc ? isrc : expr;
+            /* without a fallback only the error moves: an output with an
+             * effect is left as it was, which runs none of it */
+            if (iff && nofb && !query_expr_effect_free(expr)) {
+                if (held) { ray_release(held); held = NULL; }
+                iff = NULL;
+            }
+        }
+    }
+    if (iff) {
         ray_t* v = empty_if_eval(expr, tbl);
-        if (!v || RAY_IS_ERR(v)) return v ? v : ray_error("oom", NULL);
+        if (!v || RAY_IS_ERR(v)) { if (held) ray_release(held); return v ? v : ray_error("oom", NULL); }
+        /* without a fallback, an arm's error is the rows' error; its value
+         * answers as before, as the same if with a valid arm does */
+        if (nofb) {
+            ray_release(v);
+            if (held) ray_release(held);
+            return eval_expr_per_row_impl(expr, tbl, 0);
+        }
         /* one value taken: as beside an arm of its type, a column of one
          * row when it reads a column, else spread as a constant is (2, 1) */
         if (ray_is_atom(v)) {
-            if (!src || src->type != RAY_LIST || src->len != expr->len || !rw_if_kind(src, tbl)) src = expr;
             /* under a where: that kept none of the rows, an arm reading a
              * column row by row gives the if the kept rows, none: a column
              * of no rows, which an output of one value beside it does not
              * make one row */
-            if (pre_rows > 0 && empty_if_arm_reads_rows(src, tbl)) {
+            if (pre_rows > 0 && ((rest & 2) || empty_if_arm_reads_rows(src, tbl))) {
+                if (held) ray_release(held);
                 ray_t* zero = ray_i64(0);
                 ray_t* none = zero && !RAY_IS_ERR(zero) ? ray_take_fn(v, zero) : zero;
                 if (zero && !RAY_IS_ERR(zero)) ray_release(zero);
                 ray_release(v);
                 return none ? none : ray_error("oom", NULL);
             }
-            *one = empty_if_reads_column(src, tbl) ? 2 : 1;
+            *one = (rest & 1) || empty_if_reads_column(src, tbl) ? 2 : 1;
+            if (held) ray_release(held);
             return v;
         }
+        if (held) ray_release(held);
         /* under a where:, a collection taken whole is read against the
          * rows before it, as the planner reads such an arm: of that
          * length it keeps none of them, of another it raises */
