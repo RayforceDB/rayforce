@@ -43,6 +43,8 @@
 #include "ops/internal.h"
 #include "table/sym.h"
 #include "lang/internal.h"
+#include "lang/env.h"     /* ray_env_set */
+#include "core/pool.h"    /* ray_pool_test_cancel_at */
 #include <string.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -1972,7 +1974,284 @@ static test_result_t test_time_key_width_rank_budget(void) {
 
 /* ─── Entry table ────────────────────────────────────────────────── */
 
+
+/* ---- A cancel landing at any dispatch of a sort --------------------------
+ * The pool skips every task of a cancelled dispatch, so a sort's histogram,
+ * scatter, key build or encode leaves its output unwritten.  The sort used
+ * to answer the permutation anyway: iasc and idesc a wrong one, rank wrote
+ * through it, the string sort read strings through rows it never wrote, the
+ * multi-key rank compose wrote through an inner permutation, and the gather
+ * of a sorted select added up counts it never wrote.  Each query here is
+ * cancelled at its k-th dispatch, by a cancel request and by the pool's
+ * flag alone, with fresh blocks scribbled, and must answer either cancel or
+ * the right result, leaving no block behind.  A GUID key and a window over
+ * a string key take the merge sort, whose rounds after a cancelled one
+ * merged through its unwritten output. */
+#define SC_N 300000
+#define SC_M 20000    /* the merge sort's rows: past its parallel threshold */
+static int64_t g_sc_keys[SC_N];
+static uint64_t g_sc_word;   /* the scribble's word, 0 for 0xA5 */
+
+/* Blocks live over every heap: a worker's block the main thread frees
+ * counts its alloc on one heap and its free on another. */
+static int64_t sc_live_blocks(void) {
+    int64_t live = 0;
+    for (int h = 0; h < RAY_HEAP_REGISTRY_SIZE; h++) {
+        ray_heap_t* hp = ray_heap_registry[h];
+        if (hp) live += (int64_t)hp->stats.alloc_count - (int64_t)hp->stats.free_count;
+    }
+    return live;
+}
+
+static bool sc_perm_ok(ray_t* idx, int64_t n, bool desc) {
+    if (!idx || RAY_IS_ERR(idx) || idx->type != RAY_I64 || idx->len != n) return false;
+    const int64_t* d = (const int64_t*)ray_data(idx);
+    uint8_t* seen = calloc((size_t)n, 1);
+    bool ok = seen != NULL;
+    for (int64_t i = 0; ok && i < n; i++) {
+        if (d[i] < 0 || d[i] >= n || seen[d[i]]) { ok = false; break; }
+        seen[d[i]] = 1;
+        if (i && (desc ? g_sc_keys[d[i - 1]] < g_sc_keys[d[i]]
+                       : g_sc_keys[d[i - 1]] > g_sc_keys[d[i]])) ok = false;
+    }
+    free(seen);
+    return ok;
+}
+
+/* rank is the inverse of iasc: its inverse must be an ascending permutation */
+static bool sc_rank_ok(ray_t* r, int64_t n) {
+    if (!r || RAY_IS_ERR(r) || r->type != RAY_I64 || r->len != n) return false;
+    ray_t* inv = ray_vec_new(RAY_I64, n);
+    if (!inv || RAY_IS_ERR(inv)) return false;
+    inv->len = n;
+    int64_t* p = (int64_t*)ray_data(inv);
+    for (int64_t i = 0; i < n; i++) p[i] = -1;
+    const int64_t* d = (const int64_t*)ray_data(r);
+    bool ok = true;
+    for (int64_t i = 0; ok && i < n; i++) {
+        if (d[i] < 0 || d[i] >= n || p[d[i]] >= 0) ok = false;
+        else p[d[i]] = i;
+    }
+    ok = ok && sc_perm_ok(inv, n, false);
+    ray_release(inv);
+    return ok;
+}
+
+static bool sc_col_sorted(ray_t* tbl, const char* name, int64_t n) {
+    if (!tbl || RAY_IS_ERR(tbl)) return false;
+    ray_t* c = ray_table_col(tbl, ray_sym_intern(name, strlen(name)));
+    if (!c || c->type != RAY_F64 || c->len != n) return false;
+    const double* d = (const double*)ray_data(c);
+    for (int64_t i = 1; i < n; i++) if (d[i - 1] > d[i]) return false;
+    return true;
+}
+
+/* the window's max of v over each (k, g) partition, row by row */
+static bool sc_win_ok(ray_t* r, int64_t n) {
+    if (!r || RAY_IS_ERR(r)) return false;
+    ray_t* c = ray_table_col(r, ray_sym_intern("mx", 2));
+    if (!c || c->type != RAY_I64 || c->len != n) return false;
+    static int64_t mx[1000][7];
+    for (int a = 0; a < 1000; a++) for (int b = 0; b < 7; b++) mx[a][b] = -1;
+    for (int64_t i = 0; i < n; i++) {
+        int64_t* m = &mx[g_sc_keys[i] % 1000][i % 7];
+        if (i > *m) *m = i;
+    }
+    const int64_t* d = (const int64_t*)ray_data(c);
+    for (int64_t i = 0; i < n; i++)
+        if (d[i] != mx[g_sc_keys[i] % 1000][i % 7]) return false;
+    return true;
+}
+
+/* the window's max of v over each partition of the string key k1, the
+ * text of the key mod 1000 */
+static bool sc_win1_ok(ray_t* r, int64_t n) {
+    if (!r || RAY_IS_ERR(r)) return false;
+    ray_t* c = ray_table_col(r, ray_sym_intern("mx", 2));
+    if (!c || c->type != RAY_I64 || c->len != n) return false;
+    static int64_t mx[1000];
+    for (int a = 0; a < 1000; a++) mx[a] = -1;
+    for (int64_t i = 0; i < n; i++)
+        if (i > mx[g_sc_keys[i] % 1000]) mx[g_sc_keys[i] % 1000] = i;
+    const int64_t* d = (const int64_t*)ray_data(c);
+    for (int64_t i = 0; i < n; i++)
+        if (d[i] != mx[g_sc_keys[i] % 1000]) return false;
+    return true;
+}
+
+static ray_t* sc_f64(double scale, bool rev) {
+    ray_t* v = ray_vec_new(RAY_F64, SC_N);
+    if (!v || RAY_IS_ERR(v)) return v;
+    v->len = SC_N;
+    double* d = (double*)ray_data(v);
+    for (int64_t i = 0; i < SC_N; i++) d[i] = scale * (double)(rev ? -i : g_sc_keys[i]);
+    return v;
+}
+
+static test_result_t sc_run(int q0, int q1) {
+    ray_runtime_t* rt = ray_runtime_create(0, NULL);
+    TEST_ASSERT_NOT_NULL(rt);
+    ray_pool_destroy();
+    TEST_ASSERT_EQ_I(ray_pool_init_total(4), RAY_OK);
+    for (int64_t i = 0; i < SC_N; i++) g_sc_keys[i] = (i * 7919) % 300007;
+    ray_t* w = ray_vec_new(RAY_I64, SC_N);
+    TEST_ASSERT_TRUE(w && !RAY_IS_ERR(w));
+    w->len = SC_N;
+    memcpy(ray_data(w), g_sc_keys, sizeof g_sc_keys);
+    ray_t* s = ray_vec_new(RAY_STR, SC_N);   /* the keys as text, in key order */
+    TEST_ASSERT_TRUE(s && !RAY_IS_ERR(s));
+    for (int64_t i = 0; i < SC_N; i++) {
+        char b[32];
+        int l = snprintf(b, sizeof b, "key-%07lld-of-the-string-sort", (long long)g_sc_keys[i]);
+        s = ray_str_vec_append(s, b, (size_t)l);
+        TEST_ASSERT_TRUE(s && !RAY_IS_ERR(s));
+    }
+    ray_t* a = sc_f64(0.5, false);
+    ray_t* b = sc_f64(0.25, true);
+    ray_t* t = ray_table_new(2);
+    t = ray_table_add_col(t, ray_sym_intern("a", 1), a);
+    t = ray_table_add_col(t, ray_sym_intern("b", 1), b);
+    TEST_ASSERT_TRUE(t && !RAY_IS_ERR(t));
+    ray_release(a); ray_release(b);
+    TEST_ASSERT_EQ_I(ray_env_set(ray_sym_intern("T", 1), t), RAY_OK);
+    ray_t* wk = ray_vec_new(RAY_I64, SC_N);
+    ray_t* wg = ray_vec_new(RAY_I64, SC_N);
+    ray_t* wv = ray_vec_new(RAY_I64, SC_N);
+    TEST_ASSERT_TRUE(wk && wg && wv && !RAY_IS_ERR(wk) && !RAY_IS_ERR(wg) && !RAY_IS_ERR(wv));
+    wk->len = wg->len = wv->len = SC_N;
+    for (int64_t i = 0; i < SC_N; i++) {
+        ((int64_t*)ray_data(wk))[i] = g_sc_keys[i] % 1000;
+        ((int64_t*)ray_data(wg))[i] = i % 7;
+        ((int64_t*)ray_data(wv))[i] = i;
+    }
+    ray_t* wt = ray_table_new(3);
+    wt = ray_table_add_col(wt, ray_sym_intern("k", 1), wk);
+    wt = ray_table_add_col(wt, ray_sym_intern("g", 1), wg);
+    wt = ray_table_add_col(wt, ray_sym_intern("v", 1), wv);
+    TEST_ASSERT_TRUE(wt && !RAY_IS_ERR(wt));
+    ray_release(wk); ray_release(wg); ray_release(wv);
+    TEST_ASSERT_EQ_I(ray_env_set(ray_sym_intern("W", 1), wt), RAY_OK);
+    ray_release(wt);
+    ray_t* keys = ray_eval_str("[a b]");
+    TEST_ASSERT_TRUE(keys && !RAY_IS_ERR(keys));
+    /* the keys as GUIDs, in key order (big-endian in the last bytes) */
+    ray_t* gu = ray_vec_new(RAY_GUID, SC_M);
+    TEST_ASSERT_TRUE(gu && !RAY_IS_ERR(gu));
+    gu->len = SC_M;
+    for (int64_t i = 0; i < SC_M; i++) {
+        uint8_t* g = (uint8_t*)ray_data(gu) + 16 * i;
+        memset(g, 0, 16);
+        g[0] = 1;   /* not the null GUID */
+        for (int j = 0; j < 8; j++) g[15 - j] = (uint8_t)((uint64_t)g_sc_keys[i] >> (8 * j));
+    }
+    /* a window partitioned by a string key */
+    ray_t* ks = ray_vec_new(RAY_STR, SC_M);
+    TEST_ASSERT_TRUE(ks && !RAY_IS_ERR(ks));
+    for (int64_t i = 0; i < SC_M; i++) {
+        char kb[16];
+        int l = snprintf(kb, sizeof kb, "p%03lld", (long long)(g_sc_keys[i] % 1000));
+        ks = ray_str_vec_append(ks, kb, (size_t)l);
+        TEST_ASSERT_TRUE(ks && !RAY_IS_ERR(ks));
+    }
+    ray_t* wsv = ray_vec_new(RAY_I64, SC_M);
+    TEST_ASSERT_TRUE(wsv && !RAY_IS_ERR(wsv));
+    wsv->len = SC_M;
+    for (int64_t i = 0; i < SC_M; i++) ((int64_t*)ray_data(wsv))[i] = i;
+    ray_t* ws = ray_table_new(2);
+    ws = ray_table_add_col(ws, ray_sym_intern("k1", 2), ks);
+    ws = ray_table_add_col(ws, ray_sym_intern("v", 1), wsv);
+    TEST_ASSERT_TRUE(ws && !RAY_IS_ERR(ws));
+    ray_release(ks); ray_release(wsv);
+    TEST_ASSERT_EQ_I(ray_env_set(ray_sym_intern("WS", 2), ws), RAY_OK);
+    ray_release(ws);
+    ray_heap_test_scribble(true);
+    ray_heap_test_scribble_word(g_sc_word);
+    int cancelled = 0;
+    for (int q = q0; q <= q1; q++)
+        for (int mode = 0; mode < 2; mode++)
+            for (uint32_t k = 1; k <= 24; k++) {
+                int64_t live0 = sc_live_blocks();
+                ray_pool_test_cancel_at(k, mode == 1);
+                ray_t* got = q == 0 ? ray_iasc_fn(w)
+                           : q == 1 ? ray_idesc_fn(w)
+                           : q == 2 ? ray_rank_fn(w)
+                           : q == 3 ? ray_iasc_fn(s)
+                           : q == 4 ? ray_idesc_fn(s)
+                           : q == 5 ? ray_xasc_fn(t, keys)
+                           : q == 6 ? ray_eval_str("(select {from: T asc: a})")
+                           : q == 7 ? ray_eval_str("(window {from: W part: [k g] funcs: {mx: (max v)}})")
+                           : q == 8 ? ray_iasc_fn(gu)
+                           : ray_eval_str("(window {from: WS part: [k1] funcs: {mx: (max v)}})");
+                ray_pool_test_cancel_at(0, false);
+                ray_clear_interrupt();
+                TEST_ASSERT_NOT_NULL(got);
+                if (RAY_IS_ERR(got)) {
+                    bool is_cancel = strcmp(ray_err_code(got), "cancel") == 0;
+                    ray_error_free(got);
+                    TEST_ASSERT_FMT(is_cancel, "query %d, mode %d, cancel at dispatch %u: an error other than cancel", q, mode, k);
+                    int64_t left = sc_live_blocks() - live0;
+                    TEST_ASSERT_FMT(left == 0, "query %d, mode %d, cancel at dispatch %u: %lld blocks left", q, mode, k, (long long)left);
+                    cancelled++;
+                    continue;
+                }
+                bool ok = q == 0 || q == 3 ? sc_perm_ok(got, SC_N, false)
+                        : q == 1 || q == 4 ? sc_perm_ok(got, SC_N, true)
+                        : q == 2 ? sc_rank_ok(got, SC_N)
+                        : q == 7 ? sc_win_ok(got, SC_N)
+                        : q == 8 ? sc_perm_ok(got, SC_M, false)
+                        : q == 9 ? sc_win1_ok(got, SC_M)
+                        : sc_col_sorted(got, "a", SC_N);
+                ray_release(got);
+                TEST_ASSERT_FMT(ok, "query %d, mode %d, cancel at dispatch %u: not the answer", q, mode, k);
+            }
+    ray_heap_test_scribble(false);
+    ray_heap_test_scribble_word(0);
+    TEST_ASSERT_TRUE(cancelled > 0);
+    ray_release(gu);
+    ray_release(keys); ray_release(t); ray_release(s); ray_release(w);
+    ray_runtime_destroy(rt);
+    PASS();
+}
+/* iasc / idesc: sort_indices_ex's own answer */
+static test_result_t test_sort_cancel_iasc(void)     { return sc_run(0, 1); }
+/* rank writes through the permutation */
+static test_result_t test_sort_cancel_rank(void)     { return sc_run(2, 2); }
+/* the string sort reads strings through its keys' rows */
+static test_result_t test_sort_cancel_str(void)      { return sc_run(3, 4); }
+/* two float keys: the rank compose writes through each key's permutation */
+static test_result_t test_sort_cancel_multikey(void) { return sc_run(5, 5); }
+/* a sorted select gathers through partitioned_gather's counts */
+static test_result_t test_sort_cancel_gather(void)   { return sc_run(6, 6); }
+/* a window over two 64-bit partition keys compares them through the sort's
+ * indices, row by row */
+static test_result_t test_sort_cancel_window(void)   { return sc_run(7, 7); }
+/* the string sort's key build skipped, its block holding one key over and
+ * over: a key of 8 bytes at row 0xFFFFFFF0, which reads as one ascending
+ * run, so the descending sort would read each string through that row */
+static test_result_t test_sort_cancel_str_one_run(void) {
+    g_sc_word = 0x00000008FFFFFFF0ull;   /* row 0xFFFFFFF0, length 8 */
+    test_result_t r = sc_run(4, 4);
+    g_sc_word = 0;
+    return r;
+}
+/* a GUID key takes the merge sort: a round after a cancelled one merged
+ * through its unwritten output */
+static test_result_t test_sort_cancel_merge(void)    { return sc_run(8, 8); }
+/* the window's merge sort over a string partition key */
+static test_result_t test_sort_cancel_window_merge(void) { return sc_run(9, 9); }
+/* a failed assertion leaves the cancel hook and the scribble armed */
+static void sc_teardown(void) { g_sc_word = 0; ray_test_hooks_off(); }
+
 const test_entry_t sort_entries[] = {
+    { "sort/cancel_iasc",               test_sort_cancel_iasc,          NULL, sc_teardown },
+    { "sort/cancel_rank",               test_sort_cancel_rank,          NULL, sc_teardown },
+    { "sort/cancel_str",                test_sort_cancel_str,           NULL, sc_teardown },
+    { "sort/cancel_multikey",           test_sort_cancel_multikey,      NULL, sc_teardown },
+    { "sort/cancel_gather",             test_sort_cancel_gather,        NULL, sc_teardown },
+    { "sort/cancel_window",             test_sort_cancel_window,        NULL, sc_teardown },
+    { "sort/cancel_str_one_run",        test_sort_cancel_str_one_run,   NULL, sc_teardown },
+    { "sort/cancel_merge",              test_sort_cancel_merge,         NULL, sc_teardown },
+    { "sort/cancel_window_merge",       test_sort_cancel_window_merge,  NULL, sc_teardown },
     { "sort/time_key_width_rank_budget", test_time_key_width_rank_budget, NULL, NULL },
     { "sort/time_key_width_parallel", test_time_key_width_parallel, NULL, NULL },
     { "sort/time_key_width", test_time_key_width, NULL, NULL },

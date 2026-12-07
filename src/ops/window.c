@@ -1641,7 +1641,9 @@ ray_t* exec_window(ray_graph_t* g, ray_op_t* op, ray_t* tbl) {
                 int64_t run_size = chunk_size;
                 int64_t* src = indices;
                 int64_t* dst = tmp;
-                while (run_size < nrows) {
+                /* a cancelled round leaves its output unwritten: stop, as
+                 * the check after the sort answers cancel */
+                while (run_size < nrows && !pool_cancelled(pool)) {
                     int64_t n_pairs = (nrows + 2 * run_size - 1) / (2 * run_size);
                     sort_merge_ctx_t mctx = {
                         .cmp_ctx = &cmp_ctx, .src = src, .dst = dst,
@@ -1665,9 +1667,13 @@ ray_t* exec_window(ray_graph_t* g, ray_op_t* op, ray_t* tbl) {
         }
     }
 
+    /* A cancel skips the sort's dispatched passes, so sorted_idx holds no
+     * rows: the partition scan below compares keys through it.  Stop here. */
+    ray_t* poff_hdr = NULL;
+    if (pool_cancelled(ray_pool_get())) goto cancelled;
+
     /* --- Pass 2: Find partition boundaries --- */
     /* Overallocate part_offsets to worst case (single-pass, no counting pass) */
-    ray_t* poff_hdr = NULL;
     int64_t* part_offsets = (int64_t*)scratch_alloc(&poff_hdr,
                                 (size_t)(nrows + 1) * sizeof(int64_t));
     if (!part_offsets) { scratch_free(indices_hdr); goto oom; }
@@ -1743,6 +1749,7 @@ ray_t* exec_window(ray_graph_t* g, ray_op_t* op, ray_t* tbl) {
     {
         ray_pool_t* cpool = ray_pool_get();
         if (pool_cancelled(cpool)) {
+cancelled:
             scratch_free(poff_hdr);
             scratch_free(indices_hdr);
             if (radix_itmp_hdr) scratch_free(radix_itmp_hdr);

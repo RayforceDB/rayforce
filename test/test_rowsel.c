@@ -669,6 +669,48 @@ static test_result_t test_rowsel_head(void) {
     PASS();
 }
 
+/* A cancel landing at ray_rowsel_to_indices's dispatch still answers every
+ * index.  The pool skips the tasks of a cancelled dispatch, and the function
+ * used to return the block unwritten: whatever it held (scribbled here), which
+ * its callers then read rows at.  Both kinds of cancel. */
+/* a failed assertion leaves the cancel hook and the scribble armed */
+static void rs_cancel_teardown(void) { ray_test_hooks_off(); }
+
+static test_result_t test_rowsel_to_indices_cancel(void) {
+    ray_heap_init();
+    ray_pool_destroy();
+    TEST_ASSERT_EQ_I(ray_pool_init_total(4), RAY_OK);
+    int64_t nrows = RAY_PARALLEL_THRESHOLD * 2 + 173;   /* the fill dispatches */
+    ray_t* buf = ray_alloc((size_t)nrows);
+    uint8_t* bytes = (uint8_t*)ray_data(buf);
+    for (int64_t i = 0; i < nrows; i++) bytes[i] = (i % 7 == 0);
+    ray_t* pred = make_pred(bytes, nrows);
+    ray_t* sel = ray_rowsel_from_pred(pred);
+    TEST_ASSERT_TRUE(sel && !RAY_IS_ERR(sel));
+    int64_t pass = ray_rowsel_meta(sel)->total_pass;
+    TEST_ASSERT_EQ_I(pass, naive_popcount(bytes, nrows));
+    ray_heap_test_scribble(true);
+    for (int pool_only = 0; pool_only < 2; pool_only++) {
+        ray_pool_test_cancel_at(1, pool_only != 0);
+        ray_t* ix = ray_rowsel_to_indices(sel);
+        ray_pool_test_cancel_at(0, false);
+        ray_clear_interrupt();
+        TEST_ASSERT_TRUE(ix && !RAY_IS_ERR(ix));
+        const int64_t* d = (const int64_t*)ray_data(ix);
+        for (int64_t j = 0; j < pass; j++)
+            TEST_ASSERT_FMT(d[j] == j * 7, "%s: index %lld is %lld, not %lld",
+                            pool_only ? "the pool's flag" : "a cancel request",
+                            (long long)j, (long long)d[j], (long long)(j * 7));
+        ray_release(ix);
+    }
+    ray_heap_test_scribble(false);
+    ray_rowsel_release(sel);
+    ray_release(pred);
+    ray_release(buf);
+    ray_heap_destroy();
+    PASS();
+}
+
 /* ──────────────────────────────────────────────────────────────────
  * Suite registration
  * ────────────────────────────────────────────────────────────────── */
@@ -690,6 +732,7 @@ const test_entry_t rowsel_entries[] = {
     { "rowsel/emit_equiv", test_rowsel_emit_equiv, NULL, NULL },
     { "rowsel/emit_runs_equiv", test_rowsel_emit_runs_equiv, NULL, NULL },
     { "rowsel/head", test_rowsel_head, NULL, NULL },
+    { "rowsel/to_indices_cancel", test_rowsel_to_indices_cancel, NULL, rs_cancel_teardown },
     { NULL, NULL, NULL, NULL },
 };
 

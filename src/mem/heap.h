@@ -419,6 +419,7 @@ int64_t ray_heap_spill_discard_count(void);
  * Compiled only under DEBUG, as the test objects are. */
 #ifdef DEBUG
 void ray_heap_test_scribble(bool on);
+void ray_heap_test_scribble_word(uint64_t w);
 /* Direct blocks advised for transparent huge pages so far (the advice
  * taken): a fresh anonymous block over the direct cache's budget, on a
  * memory budget of 48 GB and up, where every NUMA node has the free huge

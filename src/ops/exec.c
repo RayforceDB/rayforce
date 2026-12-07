@@ -533,6 +533,9 @@ void partitioned_gather(ray_pool_t* pool, const int64_t* idx, int64_t n,
         .n = n, .n_tasks = nw,
     };
     ray_pool_dispatch_n(pool, pg_hist_fn, &hctx, nw);
+    /* A cancel skips the histogram, and with it every pass after: no prefix
+     * over unwritten counts.  The caller's query answers cancel. */
+    if (pool_cancelled(pool)) goto out;
 
     /* Pass 2: prefix sum → per-task scatter offsets + partition boundaries */
     int64_t running = 0;
@@ -560,6 +563,7 @@ void partitioned_gather(ray_pool_t* pool, const int64_t* idx, int64_t n,
     };
     ray_pool_dispatch_n(pool, pg_block_fn, &bctx, (uint32_t)n_parts);
 
+out:
     scratch_free(hist_hdr);
     scratch_free(off_hdr);
     scratch_free(rdest_hdr);
