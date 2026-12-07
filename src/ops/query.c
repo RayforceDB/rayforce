@@ -28949,12 +28949,17 @@ static ray_t* fv_bind_ex(ray_t* dict, ray_t* tbl, bool aliases, ray_t** work, un
  * reads it ((max (+ W 0)) slices W by the group).  Not under a call that
  * indexes it, (at W i), where the whole vector is meant.  The vector, or
  * NULL. */
+/* Set while an update under a where: reads its vectors (#2100): a name a
+ * let or a parameter binds is read as the kept rows too, as the select
+ * reads it. */
+static _Thread_local bool g_row_globals_locals;
+
 static ray_t* row_global_value(ray_t* e, ray_t* tbl) {
     ray_t* b = NULL;
     if (e->type == -RAY_SYM) {
         int64_t s = e->i64;
         if ((e->attrs & ATTR_QUOTED) || tbl_has_col(tbl, s) || ray_sym_is_dotted(s) ||
-            ray_env_has_lexical_local(s)) return NULL;
+            (!g_row_globals_locals && ray_env_has_lexical_local(s))) return NULL;
         b = ray_env_get(s);
     } else if (e->type > 0 && e->type != RAY_LIST) {
         b = e;
@@ -28982,13 +28987,106 @@ static bool head_reads_rows_elementwise(ray_t* e) {
            (fn->attrs & RAY_FN_ATOMIC);
 }
 
+static ray_t* update_eval_on(ray_t* sub, ray_t* expr);
+/* Does the select's if read the arm `a` row by row: a vector as long as
+ * the table, a literal atom, a column, a name holding an atom, or an
+ * elementwise builtin (known by its function's atomic flag, never an
+ * aggregate) over such operands?  An arm it reads whole (reverse, a
+ * cast, a helper, a raise) is not. */
+static bool row_globals_arm_rowwise(ray_t* a, ray_t* tbl, int depth) {
+    if (!a || depth > 16) return false;
+    if (row_global_value(a, tbl)) return true;
+    if (a->type == -RAY_SYM) {
+        if (a->attrs & ATTR_QUOTED) return true;
+        if (tbl_has_col(tbl, a->i64)) return true;
+        ray_t* v = ray_env_get(a->i64);
+        return v && ray_is_atom(v) && v->type != -RAY_SYM;
+    }
+    if (a->type < 0) return true;
+    if (a->type != RAY_LIST || (a->attrs & ATTR_QUOTED) || a->len < 2) return false;
+    ray_t* h = ((ray_t**)ray_data(a))[0];
+    if (!h || h->type != -RAY_SYM || (h->attrs & ATTR_QUOTED) || tbl_has_col(tbl, h->i64) ||
+        is_agg_expr(a)) return false;
+    ray_t* fn = ray_env_get_head(h->i64);
+    if (!fn || !(fn->type == RAY_UNARY || fn->type == RAY_BINARY || fn->type == RAY_VARY) ||
+        !(fn->attrs & RAY_FN_ATOMIC)) return false;
+    for (int64_t i = 1; i < a->len; i++)
+        if (!row_globals_arm_rowwise(((ray_t**)ray_data(a))[i], tbl, depth + 1)) return false;
+    return true;
+}
+
+/* The type of an if's arm: a literal atom's, a vector's as long as the
+ * table, or for another arm the select's if reads row by row
+ * (row_globals_arm_rowwise) the type of its value over the table; 0 when
+ * the value has no one type (a LIST, an error) or the arm is read whole.
+ * The run leaves the VM as it found it: a raise, a return, an error trace
+ * or a tested condition of the arm's is dropped, the caller's kept. */
+static int8_t row_globals_arm_type(ray_t* a, ray_t* tbl) {
+    if (!a) return 0;
+    ray_t* b = row_global_value(a, tbl);
+    if (b) return b->type;
+    if (a->type < 0 && a->type != -RAY_SYM) return (int8_t)-a->type;
+    if (a->type == -RAY_SYM && (a->attrs & ATTR_QUOTED)) return RAY_SYM;
+    if (!tbl || tbl->type != RAY_TABLE || !row_globals_arm_rowwise(a, tbl, 0)) return 0;
+    /* and one the plan holds, as the select's if reads it: one it declines
+     * (a DATE vector plus a number) the select runs per kept row, each
+     * reading the vector whole */
+    if (a->type == RAY_LIST) {
+        ray_graph_t* g = ray_graph_new(tbl);
+        if (!g) return 0;
+        bool planned = compile_expr_dag(g, a) != NULL;
+        ray_graph_free(g);
+        if (!planned) return 0;
+    }
+    /* off while the arm runs: a query inside it reads locals as it does
+     * anywhere else, and another update's walk leaves it as it found it */
+    bool locals = g_row_globals_locals;
+    g_row_globals_locals = false;
+    ray_vm_t* vm = __VM;
+    ray_t* raised = vm->raise_val;
+    ray_t* returned = vm->return_val;
+    ray_t* trace = vm->trace;
+    int32_t conds = vm->rows_cond;
+    vm->raise_val = vm->return_val = vm->trace = NULL;
+    ray_t* v = update_eval_on(tbl, a);
+    if (vm->raise_val) ray_release(vm->raise_val);
+    if (vm->return_val) ray_release(vm->return_val);
+    if (vm->trace) ray_release(vm->trace);
+    vm->raise_val = raised;
+    vm->return_val = returned;
+    vm->trace = trace;
+    vm->rows_cond = conds;
+    g_row_globals_locals = locals;
+    if (!v) return 0;
+    if (RAY_IS_ERR(v)) { ray_error_free(v); return 0; }
+    int8_t t = v->type < 0 ? (int8_t)-v->type : v->type;
+    ray_release(v);
+    return t == RAY_LIST ? 0 : t;
+}
+
+/* Is `e` an if, (if c x y), whose arms have one type?  Its operands
+ * are then read as the kept rows, as the select's if reads them; arms of
+ * two types, which the select's if refuses or widens, are not, and the
+ * update keeps the answer it gave before. */
+static bool row_globals_if_arms_agree(ray_t* e, ray_t* tbl) {
+    ray_t** el = (ray_t**)ray_data(e);
+    if (e->len != 4 || !ray_is_cond_fn(walk_head_form(el[0]))) return false;
+    int8_t t2 = row_globals_arm_type(el[2], tbl), t3 = row_globals_arm_type(el[3], tbl);
+    return t2 != 0 && t2 == t3;
+}
+
 /* Collects into elem[] the row globals `e` reads elementwise, into other[]
- * those it reads any other way.  A lambda or let body is not descended. */
-static void row_globals_walk(ray_t* e, ray_t* tbl, bool elementwise,
+ * those it reads any other way.  A lambda or let body is not descended.
+ * `arms`: an if's operands are read elementwise too where its arms have
+ * one type; where they have not, the select's if reads the arm it takes
+ * whole, and every row global inside the arms is read another way
+ * (`opaque`). */
+static void row_globals_walk(ray_t* e, ray_t* tbl, bool elementwise, bool arms, bool opaque,
                              ray_t** elem, int* ne, ray_t** other, int* no, int cap) {
     if (!e) return;
     ray_t* b = row_global_value(e, tbl);
     if (b) {
+        if (opaque) elementwise = false;
         ray_t** set = elementwise ? elem : other;
         int* n = elementwise ? ne : no;
         for (int i = 0; i < *n; i++) if (set[i] == b) return;
@@ -28998,16 +29096,19 @@ static void row_globals_walk(ray_t* e, ray_t* tbl, bool elementwise,
     if (e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len < 1) return;
     ray_t** el = (ray_t**)ray_data(e);
     if (select_alias_skip_form(el[0])) return;
-    bool ew = head_reads_rows_elementwise(e);
+    bool cond = arms && e->len == 4 && ray_is_cond_fn(walk_head_form(el[0]));
+    bool agree = cond && row_globals_if_arms_agree(e, tbl);
+    bool ew = head_reads_rows_elementwise(e) || agree;
     for (int64_t i = 1; i < e->len; i++)
-        row_globals_walk(el[i], tbl, ew, elem, ne, other, no, cap);
+        row_globals_walk(el[i], tbl, ew, arms, opaque || (cond && !agree && i >= 2),
+                         elem, ne, other, no, cap);
 }
 
 /* The row globals `e` reads only elementwise, into out[0..cap). */
-static int row_globals_of(ray_t* e, ray_t* tbl, ray_t** out, int cap) {
+static int row_globals_of(ray_t* e, ray_t* tbl, ray_t** out, int cap, bool arms) {
     ray_t* other[16];
     int ne = 0, no = 0;
-    row_globals_walk(e, tbl, false, out, &ne, other, &no, cap < 16 ? cap : 16);
+    row_globals_walk(e, tbl, false, arms, false, out, &ne, other, &no, cap < 16 ? cap : 16);
     int n = 0;
     for (int i = 0; i < ne; i++) {
         bool clash = false;
@@ -31366,7 +31467,7 @@ static ray_t* select_plan_row_globals(ray_t* dict, ray_t* tbl) {
         ray_t* x = NULL;
         if (!v || v->type != RAY_LIST || !grouped_nested_agg_inlined(v, tbl, false, &x)) continue;
         ray_t* rg[8];
-        int n = row_globals_of(x ? x : v, tbl, rg, 8);
+        int n = row_globals_of(x ? x : v, tbl, rg, 8, false);
         if (x) ray_release(x);
         for (int j = 0; j < n && ns < 8; j++) {
             bool seen = false;
@@ -44284,7 +44385,115 @@ static bool update_expr_aggregates(ray_t* e, ray_t* tbl) {
  * (select_plan_running_where), then the expression over the kept rows of
  * the table and those columns.  Owned: an atom or one value per kept row. */
 static bool update_expr_has_spread(ray_t* e, int depth);
-static ray_t* update_eval_kept(ray_t* tbl, ray_t* expr, ray_t* kept) {
+
+/* A vector as long as the table that the aggregating expression `x` reads
+ * elementwise or as an if's arm, a literal or a name's, stands for the
+ * table's rows, as it does in a select under the same where: (#2100):
+ * (+ [100 200 300] (count a)) adds each kept row's own value.  Over the
+ * table of the kept rows alone it kept every row and was the length error.
+ * Each such vector is a hidden column of `src`, gathered with the rows, and
+ * `x` reads that column (select_plan_row_globals does the same under by:).
+ * The table with those columns, *x_out the expression reading them; NULL
+ * when `x` reads none. */
+static ray_t* update_kept_row_globals(ray_t* src, ray_t* x, ray_t** x_out) {
+    ray_t* rg[16];
+    /* a helper's body is read as written in its place, as select reads it */
+    ray_t* xi = NULL;
+    if (query_expr_has_helper(x)) {
+        xi = query_inline_helpers(x, src);
+        if (!xi || RAY_IS_ERR(xi)) { if (xi) ray_error_free(xi); xi = NULL; }
+        else x = xi;
+    }
+    /* the walk keeps at most 16: at 16 more may have been left out, and
+     * the expression keeps its first value rather than read some of them
+     * as the kept rows */
+    g_row_globals_locals = true;
+    int n = row_globals_of(x, src, rg, 16, true);
+    if (n == 0 || n == 16) { g_row_globals_locals = false; if (xi) ray_release(xi); return NULL; }
+    int64_t names[16];
+    ray_t* base = src;
+    ray_retain(base);
+    for (int i = 0; i < n && base && !RAY_IS_ERR(base); i++) {
+        /* a name no column and no name of the expression holds: the
+         * vector's column never meets the user's */
+        for (int64_t j = i;; j += 16) {
+            char buf[32];
+            int bn = snprintf(buf, sizeof buf, "__rg %lld", (long long)j);
+            names[i] = ray_sym_intern(buf, (size_t)bn);
+            if (!tbl_has_col(base, names[i]) && !expr_holds_sym(x, names[i], 0)) break;
+        }
+        base = ray_table_add_col(base, names[i], rg[i]);
+    }
+    if (!base || RAY_IS_ERR(base)) {
+        g_row_globals_locals = false;
+        if (xi) ray_release(xi);
+        return base ? base : ray_error("oom", NULL);
+    }
+    ray_t* nx = row_globals_subst(x, src, rg, names, n);
+    g_row_globals_locals = false;
+    if (xi) ray_release(xi);
+    if (!nx || RAY_IS_ERR(nx)) { ray_release(base); return nx ? nx : ray_error("oom", NULL); }
+    *x_out = nx;
+    return base;
+}
+
+static ray_t* update_eval_kept_once(ray_t* tbl, ray_t* expr, ray_t* kept);
+
+/* `e` with each spread update_spread_walk wrote, (<spread> x), as its
+ * argument x: the spread has no effect, and the effect walk takes a
+ * function object as a head for a callee it cannot see.  A new reference;
+ * NULL when out of memory. */
+static ray_t* update_unspread(ray_t* e, int depth) {
+    if (!e || e->type != RAY_LIST || e->len == 0 || (e->attrs & ATTR_QUOTED) || depth > 64)
+        { if (e) ray_retain(e); return e; }
+    ray_t** el = (ray_t**)ray_data(e);
+    if (e->len == 2 && update_spread_head(el[0])) return update_unspread(el[1], depth + 1);
+    ray_t* out = ray_list_new(e->len);
+    for (int64_t i = 0; i < e->len && out && !RAY_IS_ERR(out); i++) {
+        ray_t* c = update_unspread(el[i], depth + 1);
+        if (!c) { ray_release(out); return NULL; }
+        out = ray_list_append_take(out, c);
+        ray_release(c);
+    }
+    if (!out || RAY_IS_ERR(out)) { if (out) ray_error_free(out); return NULL; }
+    out->attrs = e->attrs;
+    return out;
+}
+
+/* Has `expr`, an update value, no effect (query_expr_effect_free, its
+ * spreads read as their arguments)? */
+static bool update_expr_effect_free(ray_t* expr) {
+    if (!update_expr_has_spread(expr, 0)) return query_expr_effect_free(expr);
+    ray_t* x = update_unspread(expr, 0);
+    bool pure = x && query_expr_effect_free(x);
+    if (x) ray_release(x);
+    return pure;
+}
+
+/* update_eval_kept's second evaluation: `v` (owned), the first value, when
+ * the expression reads no such vector, else the expression's value with
+ * each read as the kept rows, and *again set.  Only an expression with no
+ * effect is evaluated again: one with an effect keeps its first value, so
+ * no effect runs twice.  *again, not the pointers, tells the two apart: the
+ * new value may take the freed first value's block. */
+static __attribute__((noinline, cold)) ray_t* update_eval_kept_rows(ray_t* tbl, ray_t* expr, ray_t* kept, ray_t* v,
+                                                                   bool* again) {
+    *again = false;
+    if (!v || (RAY_IS_ERR(v) && strcmp(ray_err_code(v), "length") != 0)) return v;
+    if (!update_expr_effect_free(expr)) return v;
+    ray_t* x = NULL;
+    ray_t* t = update_kept_row_globals(tbl, expr, &x);
+    if (!t) return v;
+    *again = true;
+    if (RAY_IS_ERR(v)) ray_error_free(v); else ray_release(v);
+    if (RAY_IS_ERR(t)) return t;
+    ray_t* w = update_eval_kept_once(t, x, kept);
+    ray_release(x);
+    ray_release(t);
+    return w;
+}
+
+static ray_t* update_eval_kept_once(ray_t* tbl, ray_t* expr, ray_t* kept) {
     int64_t name = ray_sym_intern("#upd", 4);
     ray_t* keys = ray_vec_new(RAY_SYM, 1);
     ray_t* vals = ray_list_new(1);
@@ -44337,6 +44546,77 @@ static ray_t* update_eval_kept(ray_t* tbl, ray_t* expr, ray_t* kept) {
     if (narrow) ray_release(narrow);
     if (plan) ray_release(plan);
     return v;
+}
+
+/* update_eval_kept_once, and when its value has not one value per kept row,
+ * as when it read a vector as long as the table elementwise beside an
+ * aggregate (the length error), the expression again with each such vector
+ * read as the kept rows (update_kept_row_globals, #2100).  An expression
+ * that reads no such vector keeps its value; one with one value per kept
+ * row is never evaluated twice. */
+static ray_t* update_eval_kept(ray_t* tbl, ray_t* expr, ray_t* kept) {
+    ray_t* v = update_eval_kept_once(tbl, expr, kept);
+    if (RAY_LIKELY(v && !RAY_IS_ERR(v) && (ray_is_atom(v) || ray_len(v) == kept->len)))
+        return v;
+    bool again;
+    return update_eval_kept_rows(tbl, expr, kept, v, &again);
+}
+
+static ray_t* update_spread_kept(ray_t* v, const uint8_t* m, int64_t n);
+static ray_t* update_value_check(ray_t* col, ray_t* val, int64_t k);
+
+/* A caller's value `v` (owned) that failed: an error, or not one value per
+ * kept row.  update_eval_kept_rows evaluates the expression again with
+ * each vector as long as the table read as the kept rows; its value is
+ * given the caller's cell handling (`cells`: update_cell_rows, else
+ * update_cell_collapse).  `v` itself, with *again clear, when it is not
+ * evaluated again.  The callers ask only on their failure branch, so a
+ * value with one value per kept row costs nothing more. */
+static __attribute__((noinline, cold)) ray_t* update_kept_again(ray_t* tbl, ray_t* expr, ray_t* kept,
+                                                               ray_t* v, bool cells, bool* again) {
+    ray_t* w = update_eval_kept_rows(tbl, expr, kept, v, again);
+    if (!*again || !w || RAY_IS_ERR(w) || ray_is_atom(w)) return w;
+    return cells ? update_cell_rows(expr, tbl, w, kept->len) : update_cell_collapse(expr, tbl, w);
+}
+
+/* update_where_value_c's failure branch: `v` (owned) an error or not one
+ * value per kept row, evaluated again (update_kept_again), then spread over
+ * the mask as that function spreads a value, or the error it raised.
+ * Consumes `kept`. */
+static __attribute__((noinline, cold)) ray_t* update_where_kept_fail(ray_t* tbl, ray_t* expr, ray_t* kept,
+                                                                    ray_t* mask, ray_t* v, bool cells) {
+    int64_t k = kept->len;
+    bool again;
+    v = update_kept_again(tbl, expr, kept, v, cells, &again);
+    ray_release(kept);
+    if (!v || RAY_IS_ERR(v)) return v ? v : ray_error("oom", NULL);
+    if (ray_is_atom(v)) return v;
+    if (ray_len(v) != k) {
+        int64_t got = ray_len(v);
+        ray_release(v);
+        return ray_error("length", "update: expression yields %lld values for %lld matched rows",
+                         (long long)got, (long long)k);
+    }
+    ray_t* out = update_spread_kept(v, (const uint8_t*)ray_data(mask), mask->len);
+    ray_release(v);
+    return out;
+}
+
+/* The multi-output update's failure branch: `err` (owned) the check of
+ * *v against `col`; when it is the length error, *v evaluated again
+ * (update_kept_again) and checked again.  The check's error, or NULL. */
+static __attribute__((noinline, cold)) ray_t* update_multi_kept_again(ray_t* tbl, ray_t* expr, ray_t* kept,
+                                                                     ray_t** v, ray_t* err, ray_t* col,
+                                                                     int64_t k) {
+    if (strcmp(ray_err_code(err), "length") != 0) return err;
+    bool again;
+    ray_t* w = update_kept_again(tbl, expr, kept, *v, true, &again);
+    if (!again) return err;
+    ray_error_free(err);
+    *v = w;
+    if (!w) return ray_error("oom", NULL);
+    if (RAY_IS_ERR(w)) { *v = NULL; return w; }
+    return update_value_check(col, w, k);
 }
 
 /* The cell width of a fixed-width numeric or temporal vector type, whose
@@ -44474,19 +44754,15 @@ static ray_t* update_where_value_c(ray_t* tbl, ray_t* expr, ray_t* mask, bool ce
         ray_t* w = update_eval_where(tbl, expr, mask);
         return cells ? update_cell_rows(expr, tbl, w, ray_table_nrows(tbl)) : update_cell_collapse(expr, tbl, w);
     }
-    ray_t* v = update_eval_kept(tbl, expr, kept);
-    ray_release(kept);
-    if (!v || RAY_IS_ERR(v) || ray_is_atom(v)) return v;
+    ray_t* v = update_eval_kept_once(tbl, expr, kept);
+    if (RAY_UNLIKELY(!v || RAY_IS_ERR(v))) return update_where_kept_fail(tbl, expr, kept, mask, v, cells);
+    if (ray_is_atom(v)) { ray_release(kept); return v; }
     /* first/last of a LIST column: one cell, held by every kept row */
     v = cells ? update_cell_rows(expr, tbl, v, k) : update_cell_collapse(expr, tbl, v);
-    if (v && !RAY_IS_ERR(v) && ray_is_atom(v)) return v;
-    if (!v || RAY_IS_ERR(v)) return v ? v : ray_error("oom", NULL);
-    if (ray_len(v) != k) {
-        int64_t got = ray_len(v);
-        ray_release(v);
-        return ray_error("length", "update: expression yields %lld values for %lld matched rows",
-                         (long long)got, (long long)k);
-    }
+    if (v && !RAY_IS_ERR(v) && ray_is_atom(v)) { ray_release(kept); return v; }
+    if (!v || RAY_IS_ERR(v)) { ray_release(kept); return v ? v : ray_error("oom", NULL); }
+    if (RAY_UNLIKELY(ray_len(v) != k)) return update_where_kept_fail(tbl, expr, kept, mask, v, cells);
+    ray_release(kept);
     ray_t* out = update_spread_kept(v, (const uint8_t*)ray_data(mask), mask->len);
     ray_release(v);
     return out;
@@ -44826,11 +45102,17 @@ static ray_t* update_where_inplace(ray_t* tbl, int64_t inplace_sym, ray_t* dict,
         }
     }
     for (int64_t u = 0; u < nu && !err; u++) {
-        ray_t* v = uagg[u] ? update_eval_kept(tbl, uexpr[u], idxv) : update_eval_on(sub, uexpr[u]);
+        ray_t* v = uagg[u] ? update_eval_kept_once(tbl, uexpr[u], idxv) : update_eval_on(sub, uexpr[u]);
         /* first/last of a LIST column: one cell, for every kept row */
         v = update_cell_rows(uexpr[u], tbl, v, k);
-        if (RAY_IS_ERR(v)) { err = v; break; }
+        /* not one value per kept row: read as the kept rows (#2100) */
+        if (RAY_UNLIKELY(RAY_IS_ERR(v))) {
+            bool again;
+            if (uagg[u]) v = update_kept_again(tbl, uexpr[u], idxv, v, true, &again);
+            if (RAY_IS_ERR(v)) { err = v; break; }
+        }
         err = update_value_check(slots[ucol[u]], v, k);
+        if (RAY_UNLIKELY(err != NULL) && uagg[u]) err = update_multi_kept_again(tbl, uexpr[u], idxv, &v, err, slots[ucol[u]], k);
         if (!err) {                       /* a widening is stored at the column's type */
             v = update_conform(v, slots[ucol[u]]->type);
             if (RAY_IS_ERR(v)) { err = v; v = NULL; }
