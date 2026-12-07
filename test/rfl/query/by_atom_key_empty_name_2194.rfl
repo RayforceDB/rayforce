@@ -1,0 +1,41 @@
+;; A by: key that is a literal atom is one group, named `_k0` over rows.
+;; Over a table with no rows its column has that name too, where it had
+;; the empty symbol: the fallback grouping read the constant's value as a
+;; column name (#2194).
+
+(set t (table [v g] (list [1 2 3 4] [1 2 1 2])))
+(set z (take t 0))
+
+;; Over rows and over no rows, the same names.
+(key (select {n: (count v) from: t by: 5})) -- [_k0 n]
+(key (select {n: (count v) from: z by: 5})) -- [_k0 n]
+(key (select {n: (count v) from: z by: 1.5})) -- [_k0 n]
+(key (select {n: (count v) from: z by: true})) -- [_k0 n]
+(key (select {n: (count v) from: z by: 2024.01.01})) -- [_k0 n]
+(key (select {n: (count v) from: z by: 0Nl})) -- [_k0 n]
+(key (select {n: (count v) s: (sum v) from: z by: 5})) -- [_k0 n s]
+(count (select {n: (count v) from: z by: 5})) -- 0
+
+;; A where: that keeps no rows already gave the name; it still does.
+(key (select {n: (count v) from: t where: (> v 9) by: 5})) -- [_k0 n]
+
+;; A column named _k0 moves the name to __k0, over rows and over none.
+(set t2 (table [v _k0] (list [1 2 3 4] [1 2 1 2])))
+(key (select {n: (count v) from: t2 by: 5})) -- [__k0 n]
+(key (select {n: (count v) from: (take t2 0) by: 5})) -- [__k0 n]
+
+;; The other key forms keep their names over no rows.
+(set G 5)
+(key (select {n: (count v) from: z by: G})) -- [G n]
+(key (select {n: (count v) from: z by: (+ 3 2)})) -- [key n]
+(key (select {n: (count v) from: z by: g})) -- [g n]
+(key (select {n: (count v) from: z by: {kk: g}})) -- [kk n]
+
+;; Over enough rows for the parallel radix pass, with more than one
+;; worker, a float literal key took the same wrong name there, with rows
+;; and under a where: that keeps none.
+(set B (table [v g] (list (til 200000) (% (til 200000) 7))))
+(key (select {m: (sum v) from: B by: 1.5})) -- [_k0 m]
+(key (select {m: (sum v) from: B where: (> v 999999999) by: 1.5})) -- [_k0 m]
+(key (select {m: (sum v) from: B by: 0Nf})) -- [_k0 m]
+(key (select {m: (sum v) from: (table [v _k0] (list (til 200000) (til 200000))) by: 1.5})) -- [__k0 m]

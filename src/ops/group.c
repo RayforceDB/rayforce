@@ -16586,6 +16586,20 @@ static int64_t grp_synth_name(ray_t* tbl, const char* base, uint32_t i, char* bu
     return -1;
 }
 
+/* The name of the result's key column k, whose node is key_id: the column
+ * a scan reads, else, for a constant, the synthetic `_k<k>` the expression
+ * path gives it over rows (grp_synth_name).  A constant's extension holds
+ * its value, not a name: read as a symbol id, a literal key over a table
+ * with no rows was named with the empty symbol (#2194). */
+static int64_t grp_key_out_name(ray_graph_t* g, uint32_t key_id, ray_t* tbl, uint32_t k) {
+    ray_op_t* kn = op_node(g, key_id);
+    ray_op_ext_t* key_ext = find_ext(g, key_id);
+    if (!kn || kn->opcode != OP_CONST) return key_ext ? key_ext->sym : (int64_t)k;
+    char buf[24];
+    int64_t s = grp_synth_name(tbl, "_k", k, buf, sizeof buf);
+    return s >= 0 ? s : (int64_t)k;
+}
+
 /* An xbar key with a positive integer literal bucket: `(xbar x b)` lowers to
  * x - (x mod b), cast back to x's type when x is temporal (query.c).  Its
  * values are b apart, so a range-sized dense slab of them is b times larger
@@ -22839,8 +22853,7 @@ v2_emit:;
         /* Add key columns to result */
         for (uint32_t k = 0; k < n_keys; k++) {
             if (!key_cols[k]) continue;
-            ray_op_ext_t* key_ext = find_ext(g, ext->keys[k]);
-            int64_t name_id = key_ext ? key_ext->sym : k;
+            int64_t name_id = grp_key_out_name(g, ext->keys[k], tbl, k);
             result = ray_table_add_col(result, name_id, key_cols[k]);
             ray_release(key_cols[k]);
         }
@@ -23025,8 +23038,7 @@ sequential_fallback:;
             }
         }
 
-        ray_op_ext_t* key_ext = find_ext(g, ext->keys[k]);
-        int64_t name_id = key_ext ? key_ext->sym : k;
+        int64_t name_id = grp_key_out_name(g, ext->keys[k], tbl, k);
         result = ray_table_add_col(result, name_id, new_col);
         ray_release(new_col);
     }
