@@ -1478,9 +1478,13 @@ static void env_fn_move(int64_t sym_id, ray_t* old, ray_t* val) {
         env_mask_count(g_env_callee_cnt, &g_env_callee_mask, (uint32_t)((uint64_t)sym_id & 63), c);
         env_mask_count(g_env_callee_hi_cnt, &g_env_callee_hi_mask, (uint32_t)(((uint64_t)sym_id >> 6) & 63), c);
     }
-    if (nv || no || c)
+    if (nv || no || c) {
         __atomic_store_n(&g_env_head_mask, __atomic_load_n(&g_env_member_mask, __ATOMIC_RELAXED) |
                                            __atomic_load_n(&g_env_callee_mask, __ATOMIC_RELAXED), __ATOMIC_RELEASE);
+        /* a name of in, not-in or apply moved: what a lambda's body reaches
+         * through it moves too (#2160) */
+        __atomic_add_fetch(&g_env_lambda_gen, 1, __ATOMIC_RELEASE);
+    }
 }
 
 /* The global `sym_id` held `old` and now holds `val` (either NULL:
