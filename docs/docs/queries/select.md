@@ -562,7 +562,19 @@ statement that reads a column runs once over the column. An `if` whose
 condition is a lambda call, in place or named, with or without parameters,
 takes one arm for every row as the condition written in place does:
 `(if (g) (til 4) i)` with `g` = `(fn [] (== (first y) 'q))` is `i` when the
-first `y` is not `q`. A lambda with no parameters whose body applies a verb to
+first `y` is not `q`. A helper whose one statement is an `if` on conditions of
+aggregates answers as that `if` written in the query, alone or inside
+elementwise builtins: with `g` = `(fn [] (if (> (sum i) 5) (sum i) (sum s)))`
+over a symbol column `s`, `(g)` is `[9]`, `[7]` under `where: (> i 1)`,
+`(+ 1 (g))` is `[10]`, and beside a row output the value stands on every row
+([#2179](https://github.com/RayforceDB/rayforce/issues/2179)). The helper keeps
+its old route, mostly row by row, when the `if` written in the query raises
+(`(fn [] (if (> (sum i) 5) (sum s) i))` is `[3 1 4 1]`), when an arm holds an
+`if` or reads a column other than elementwise (`(reverse i)`, `(sums i)`),
+when the output holds an aggregate of its own (`(+ (max i) (h i))`), when the
+body names an earlier output, when the helper has an effect, or over an empty
+table when an arm reads a column
+([#2223](https://github.com/RayforceDB/rayforce/issues/2223)). A lambda with no parameters whose body applies a verb to
 an aggregate, or is a running call, answers as its body written in place:
 `(til (count i))` is `[0 1 2 3]`, `(sum (reverse v))` one value, and
 `(prior - i)` or `(msum 2 i)` read the whole (kept) column, or each group's
