@@ -1358,6 +1358,20 @@ static void dom_blk_bh_mapped(dom_blk_t* b, const uint64_t* bh, const ray_file_i
     b->bh_last = x->last;
 }
 
+/* Does the sidecar's last-block hash `x->last` hash the last block of the
+ * image `map` (`size` bytes) as `b` reads it?  Its header's identity
+ * (inode, times, size, count) is the same for another image written at
+ * the same inode within one tick of the file times (a file replaced, its
+ * inode taken again for the next one at the same size), whose hashes the
+ * sidecar then holds: refused, the records are hashed anew.  One block,
+ * at most DOM_IX_STRIDE records, is read. */
+static bool dom_ixh_last_matches(const dom_blk_t* b, const uint8_t* map, size_t size,
+                                 const dom_ixhh_t* x) {
+    if (!b || b->n <= 0 || !b->ib) return false;
+    uint64_t lo = b->ib[b->n - 1].off, hi = dom_blk_lim(b, b->n - 1);
+    return lo <= hi && hi <= size && dom_bh_of(map + lo, hi - lo) == x->last;
+}
+
 /* Before a remount compares against the hashes of the image a domain
  * read: false when the sidecar the domain mapped was written over in place
  * since it was opened, which no writer does: the remount is refused.  An
@@ -1749,6 +1763,10 @@ static bool dom_index_image(ray_sym_domain_t* d, int64_t count) {
         ray_file_id_t hid;
         dom_ixhh_t hh;
         const uint64_t* bh = dom_ixh_load(d->path, count, &d->map_id, &hm, &hs, &hid, &hh);
+        if (bh && !dom_ixh_last_matches(b, map, size, &hh)) {
+            ray_vm_unmap_file(hm, hs);
+            bh = NULL;
+        }
         if (bh) {
             dom_blk_bh_mapped(b, bh, &hid, hs, &hh);
             dom_keep_map(d, hm, hs);
@@ -1874,6 +1892,10 @@ static bool dom_extend_from_file_locked(ray_sym_domain_t* d, size_t st_size) {
             ray_file_id_t hid;
             dom_ixhh_t hh;
             const uint64_t* bh = dom_ixh_load(d->path, fresh_count, &nid, &hm, &hs, &hid, &hh);
+            if (bh && !dom_ixh_last_matches(nb, nbase, map_size, &hh)) {
+                ray_vm_unmap_file(hm, hs);
+                bh = NULL;
+            }
             if (bh) {
                 dom_blk_bh_mapped(nb, bh, &hid, hs, &hh);
                 if (nixh) ray_vm_unmap_file(nixh, nixhs);
