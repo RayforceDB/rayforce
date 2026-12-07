@@ -231,6 +231,14 @@ extern uint64_t g_env_leads_mask, g_env_leads_mask2;
 /* Moved each time a global is bound to a lambda or stops being bound to one:
  * what is known of the global lambdas holds while it stays. */
 extern uint64_t g_env_lambda_gen;
+/* The global names bound to a lambda or to the apply builtin, kept the same
+ * way: a call through one may reach in or not-in (#2062). */
+extern uint64_t g_env_callee_mask;
+/* The same names by the next six bits of their ids: a name is one only
+ * when it has its bit in both. */
+extern uint64_t g_env_callee_hi_mask;
+/* g_env_member_mask | g_env_callee_mask: a head either may be. */
+extern uint64_t g_env_head_mask;
 /* Bind a local with a row-provenance flag (0 no, 1 rows, 2 unknown). */
 ray_err_t ray_env_set_local_rows(int64_t sym_id, ray_t* val, uint8_t rows);
 /* Provenance flag of the binding `sym_id` resolves to, or -1 if unbound. */

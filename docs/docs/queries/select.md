@@ -523,8 +523,9 @@ row, `[4 4 4 4]`, as its twin with one parameter and `update` give; written
 alone as an output, `(enlist (count i))` is kept as one value, `[4]`
 ([#2166](https://github.com/RayforceDB/rayforce/issues/2166)). A named helper
 with no parameters whose body calls `in` or `not-in`, such as `(g)` with
-`g` = `(fn [] (in 'q y))`, still runs row by row and keeps its earlier answer,
-and a lambda given an atom as its parameter list, `(fn 0 ...)`, is left as
+`g` = `(fn [] (in 'q y))`, answers as its twin, `(in 'q y)`, one value over
+the kept rows ([#2062](https://github.com/RayforceDB/rayforce/issues/2062)).
+A lambda given an atom as its parameter list, `(fn 0 ...)`, is left as
 written ([#2126](https://github.com/RayforceDB/rayforce/issues/2126),
 [#2142](https://github.com/RayforceDB/rayforce/issues/2142)).
 
@@ -753,10 +754,9 @@ an effect or several statements, a twin with an effect of its own
 (`rand` in the body), two parameters of one name, a nested lambda, a name
 the enclosing function binds, an argument that may raise and that the body
 does not read on every path first (or two such), a lambda inside a
-`where:`, any call under `by:`, a call of a helper bound to a name,
-`(g 'x)` ([#2062](https://github.com/RayforceDB/rayforce/issues/2062)), and
-a computed head that holds a lambda literal,
-`((first (list (fn [v] (in v s)))) 'x)`.
+`where:`, any call under `by:`, and a computed head that holds a lambda
+literal, `((first (list (fn [v] (in v s)))) 'x)`. A call of a helper bound
+to a name is taken too, as below.
 
 A call of a lambda written in place inside the atom of `in` or `not-in`,
 its first argument, is taken in the same class and written as its twin
@@ -770,6 +770,27 @@ and a lambda in the column's place keep their answers. A computed head
 that gives a lambda with nothing captured is that lambda written in place,
 as above: with `L` holding `(fn [z] z)`, `(in ((at L 0) 1) n)` answers as
 `(in 1 n)`.
+
+A call of a global lambda by its name, and `apply` of a lambda to two atoms
+written as such, which calls it once, are taken in the same class, in both
+places ([#2062](https://github.com/RayforceDB/rayforce/issues/2062)): with
+`(set g (fn [v] (in v s)))`, `(g 'x)` answers as `(in 'x s)`, under a
+`where:` too, and so does `(apply (fn [v w] (in v s)) 'x 1)`, through a
+lambda written in place or by name, and through any name bound to `apply`.
+The names are judged by the functions they hold when the query runs: a
+name rebound to another function answers as that function, and a column or
+a local of the same name hides the global. Every other name in a global
+lambda's body is a column of the table or a bound global. A `do` of
+several forms in `apply`'s argument runs once before the query, as before,
+and the call is then `apply` over its value. These keep their answers: a
+lambda that captures a value of the function that made it
+([#2161](https://github.com/RayforceDB/rayforce/issues/2161)), a helper
+calling another helper
+([#2160](https://github.com/RayforceDB/rayforce/issues/2160)), recursion, a body with a `let` or an effect, a
+body naming a local of the function the query is written in, an argument
+with an effect in a call by name, `apply` of `in` or of `not-in` itself,
+and `apply` to anything but two atoms written as such: a column, a vector,
+an enlisted aggregate, a string.
 
 ### Filtering with `where:`
 
