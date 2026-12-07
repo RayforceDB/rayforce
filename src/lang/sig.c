@@ -317,6 +317,7 @@ static const ray_sig_entry_t sigs[] = {
      "Extract single row from table as dict"},
     {"dict", "(dict <keys: vector> <values: vector or list>)",
      "Create dictionary from evaluated keys and values vectors"},
+    /* docs: . A value vector needs a value for every key (`length` otherwise); a list leaves the rest null, and values past the last key are dropped */
     {"remove", "(remove <d: dict> <key>)",
      "Remove key from dictionary"},
     {"unify", "(unify <a: dict or table> <b: dict or table>)",
