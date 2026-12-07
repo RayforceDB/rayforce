@@ -3247,18 +3247,48 @@ static test_result_t test_domain_compress_torn_tail(void) {
  * used to write the window anyway, from lengths of zero, and rename the
  * file over the domain, so the domain kept its count and lost its records.
  * It now answers RAY_ERR_CANCEL and leaves the plain file in place; or,
- * with no cancel, compresses it whole.  Both kinds of cancel. */
-static test_result_t test_domain_compress_cancel(void) {
-    char p[256], q[256];
-    snprintf(p, sizeof p, "%s", ray_test_tmp(TMP_DOM_SYM_PATH_LIT "_zccan"));
-    snprintf(q, sizeof q, "%s", ray_test_tmp(TMP_DOM_SYM_PATH_LIT "_zccan_run"));
+ * with no cancel, compresses it whole.  Both kinds of cancel.  On two
+ * workers a window is four chunks of some 2 MiB, so the 600,000 strings
+ * here take three windows, and a cancel lands on each of their dispatches.
+ * Neither answer leaves the temporary file behind. */
+#define ZC_N 600000
+static uint32_t g_zc_total;   /* the pool the test found, threads with main; 0 for none */
+static bool g_zc_saved;
+static void dom_zc_paths(char* p, char* q, char* tp) {
+    snprintf(p, 256, "%s", ray_test_tmp(TMP_DOM_SYM_PATH_LIT "_zccan"));
+    snprintf(q, 256, "%s", ray_test_tmp(TMP_DOM_SYM_PATH_LIT "_zccan_run"));
+    /* the temporary file ray_sym_domain_compress writes beside the domain */
+    snprintf(tp, 512, "%s.z.%llu.tmp", q, (unsigned long long)getpid());
+}
+/* What the test leaves when it fails early: its files, and the pool it
+ * replaced, put back as it found it. */
+static void domain_zc_teardown(void) {
+    char p[256], q[256], tp[512];
+    dom_zc_paths(p, q, tp);
     dom_app_clean(p);
+    dom_app_clean(q);
+    unlink(tp);
+    ray_pool_test_cancel_at(0, false);
+    if (g_zc_saved) {
+        ray_pool_destroy();
+        if (g_zc_total) (void)ray_pool_init_total(g_zc_total);
+        g_zc_saved = false;
+    }
+    domain_teardown();
+}
+static test_result_t test_domain_compress_cancel(void) {
+    char p[256], q[256], tp[512];
+    dom_zc_paths(p, q, tp);
+    dom_app_clean(p);
+    ray_pool_t* found = ray_pool_live();
+    g_zc_total = found ? ray_pool_total_workers(found) : 0;
+    g_zc_saved = true;
     ray_pool_destroy();
-    TEST_ASSERT_EQ_I(ray_pool_init_total(4), RAY_OK);
+    TEST_ASSERT_EQ_I(ray_pool_init_total(2), RAY_OK);
     char buf[64];
     ray_sym_domain_t* d = ray_sym_domain_open_or_create(p);
     TEST_ASSERT_NOT_NULL(d);
-    for (int i = 0; i < 200000; i++) {   /* some 7 MiB: several windows */
+    for (int i = 0; i < ZC_N; i++) {   /* some 21 MiB: three windows */
         int l = snprintf(buf, sizeof(buf), "compress-cancel-%06d-some-text", i);
         TEST_ASSERT_TRUE(ray_sym_domain_intern(d, buf, (size_t)l) >= 0);
     }
@@ -3267,8 +3297,8 @@ static test_result_t test_domain_compress_cancel(void) {
     ray_sym_domain_release(d);
     uint8_t* img = NULL; long n = 0;
     TEST_ASSERT_TRUE(dom_file_bytes(p, &img, &n));
-    int cancelled = 0;
-    for (int mode = 0; mode < 2; mode++)
+    for (int mode = 0; mode < 2; mode++) {
+        uint32_t last = 0;   /* the last dispatch a cancel stopped */
         for (uint32_t k = 1; k <= 8; k++) {
             dom_app_clean(q);
             FILE* f = fopen(q, "wb");
@@ -3279,6 +3309,7 @@ static test_result_t test_domain_compress_cancel(void) {
             ray_err_t e = ray_sym_domain_compress(q);
             ray_pool_test_cancel_at(0, false);
             ray_clear_interrupt();
+            TEST_ASSERT_FMT(access(tp, F_OK) != 0, "mode %d, cancel at dispatch %u: the temporary file is left", mode, k);
             uint8_t* now = NULL; long nn = 0;
             TEST_ASSERT_TRUE(dom_file_bytes(q, &now, &nn));
             bool coded = nn >= 4 && !memcmp(now, "STRZ", 4);
@@ -3287,7 +3318,7 @@ static test_result_t test_domain_compress_cancel(void) {
             if (e != RAY_OK) {
                 TEST_ASSERT_FMT(e == RAY_ERR_CANCEL, "mode %d, cancel at dispatch %u: error %d, not cancel", mode, k, (int)e);
                 TEST_ASSERT_FMT(same, "mode %d, cancel at dispatch %u: the file changed", mode, k);
-                cancelled++;
+                last = k;
             } else {
                 TEST_ASSERT_FMT(coded, "mode %d, cancel at dispatch %u: not compressed", mode, k);
             }
@@ -3295,17 +3326,17 @@ static test_result_t test_domain_compress_cancel(void) {
             TEST_ASSERT_FMT(d != NULL, "mode %d, cancel at dispatch %u (answer %d, %s): the domain does not open",
                             mode, k, (int)e, coded ? "compressed" : same ? "unchanged" : "changed");
             TEST_ASSERT_EQ_I(ray_sym_domain_count(d), n0);
-            for (int i = 0; i < 200000; i += 9973) {
+            for (int i = 0; i < ZC_N; i += 9973) {
                 int l = snprintf(buf, sizeof(buf), "compress-cancel-%06d-some-text", i);
                 TEST_ASSERT_FMT(ray_sym_domain_find(d, buf, (size_t)l) == i + 1,
                                 "mode %d, cancel at dispatch %u: %s not found", mode, k, buf);
             }
             ray_sym_domain_release(d);
         }
+        /* a cancel stopped a window past the first */
+        TEST_ASSERT_FMT(last >= 2, "mode %d: a cancel stopped dispatch %u at most", mode, last);
+    }
     ray_sys_free(img);
-    TEST_ASSERT_TRUE(cancelled > 0);
-    dom_app_clean(q);
-    dom_app_clean(p);
     PASS();
 }
 
@@ -5255,7 +5286,7 @@ const test_entry_t domain_entries[] = {
     { "domain/held_torn_tail", test_domain_held_torn_tail, domain_setup, domain_teardown },
     { "domain/append_sync_order", test_domain_append_sync_order, domain_setup, domain_teardown },
     { "domain/compress_torn_tail", test_domain_compress_torn_tail, domain_setup, domain_teardown },
-    { "domain/compress_cancel", test_domain_compress_cancel, domain_setup, domain_teardown },
+    { "domain/compress_cancel", test_domain_compress_cancel, domain_setup, domain_zc_teardown },
     { "domain/append_failed", test_domain_append_failed, domain_setup, domain_teardown },
     { "domain/import_dict", test_domain_import_dict, domain_setup, domain_teardown },
     { "domain/import_dict_reclaim", test_domain_import_dict_reclaim, domain_setup, domain_teardown },
