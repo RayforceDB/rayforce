@@ -2892,6 +2892,44 @@ static void graph_compile_failure(ray_graph_t* g, ray_t* err) {
         ray_error_free(err);
 }
 
+/* The builtins compile_expr_dag_node lowers outside the lowering tables,
+ * known by the function the head holds, as the tables' heads are (#2140,
+ * #2157): a name of theirs bound to another function is that function. */
+enum { DNB_NONE, DNB_XBAR, DNB_TRUNC, DNB_FILL, DNB_SUBSTR, DNB_REPLACE, DNB_CONCAT, DNB_AS,
+       DNB_WITHIN, DNB_N };
+
+/* Which of them the function `fn` is */
+static inline __attribute__((always_inline)) int dnb_of_fn(const ray_t* fn) {
+    const void* p = (const void*)(uintptr_t)fn->i64;
+    if (fn->type == RAY_BINARY)
+        return p == (const void*)ray_xbar_fn ? DNB_XBAR : p == (const void*)ray_cast_fn ? DNB_AS :
+               p == (const void*)ray_within_fn ? DNB_WITHIN : p == (const void*)ray_concat_fn ? DNB_CONCAT :
+               p == (const void*)ray_fill_fn ? DNB_FILL : p == (const void*)ray_trunc_fn ? DNB_TRUNC : DNB_NONE;
+    return fn->type != RAY_VARY ? DNB_NONE : p == (const void*)ray_substr_fn ? DNB_SUBSTR :
+           p == (const void*)ray_replace_fn ? DNB_REPLACE : DNB_NONE;
+}
+
+/* The own name of each, as registration binds it: written while the
+ * builtins are registered, read-only afterwards (g_dag_own_b). */
+static int64_t g_dnb_own[DNB_N];
+
+void ray_query_named_own(ray_t* fn, int64_t sym) {
+    int k = dnb_of_fn(fn);
+    if (k) g_dnb_own[k] = sym;
+}
+
+/* Which of them the head `sym`, holding the function `fn` (dag_head_fn),
+ * calls under the builtin's own name; DNB_NONE for any other.  An alias is
+ * left to the evaluator, which answers it as the direct call: lowered, an
+ * alias of concat or substr in an if's arm would raise as their own names
+ * do.  None of them has a place in the lowering tables (RAY_FNQ_LOWER), so
+ * a builtin that has one is answered at once. */
+static inline __attribute__((always_inline)) int dag_named_builtin(ray_t* fn, int64_t sym) {
+    if (!fn || fn->type < RAY_UNARY || fn->type > RAY_VARY || (fn->aux[15] & RAY_FNQ_LOWER)) return DNB_NONE;
+    int k = dnb_of_fn(fn);
+    return sym == g_dnb_own[k] ? k : DNB_NONE;
+}
+
 static int const_str_expr_len(ray_t* expr, size_t* out_len) {
     if (!expr || !out_len) return 0;
     if (expr->type == -RAY_STR && !(expr->attrs & ATTR_QUOTED)) {
@@ -2901,10 +2939,8 @@ static int const_str_expr_len(ray_t* expr, size_t* out_len) {
     if (expr->type != RAY_LIST || ray_len(expr) < 2) return 0;
     ray_t** elems = (ray_t**)ray_data(expr);
     if (!elems[0] || elems[0]->type != -RAY_SYM) return 0;
-    ray_t* head = ray_sym_str(elems[0]->i64);
-    if (!head || ray_str_len(head) != 6
-        || memcmp(ray_str_ptr(head), "concat", 6) != 0)
-        return 0;
+    /* a concat by the function its head holds (#2157) */
+    if (dag_named_builtin(dag_head_fn(elems[0]->i64), elems[0]->i64) != DNB_CONCAT) return 0;
     for (int64_t i = 1; i < ray_len(expr); i++)
         if (!const_str_expr_len(elems[i], out_len)) return 0;
     return 1;
@@ -4106,7 +4142,14 @@ static ray_op_t* compile_expr_dag_node(ray_graph_t* g, ray_t* expr) {
             return NULL;
         }
 
-        if (fname_len == 4 && memcmp(fname, "xbar", 4) == 0) {
+        /* The function the head holds, asked once: the builtins below, and
+         * and/or and the lowering tables further down, go by it, not by the
+         * head's spelling (#2140, #2157). */
+        bool hframed;
+        ray_t* hfn = dag_head_fn_framed(fn_sym, &hframed);
+        int dnb = dag_named_builtin(hfn, fn_sym);
+
+        if (dnb == DNB_XBAR) {
             if (n != 3) return NULL;
             ray_op_t* col = compile_expr_dag(g, elems[1]);
             if (!col) return NULL;
@@ -4189,7 +4232,7 @@ static ray_op_t* compile_expr_dag_node(ray_graph_t* g, ray_t* expr) {
          * The unit is a quoted symbol, 'month or (quote month); an unknown
          * unit, or a column whose type the unit does not fit, declines the
          * compile so the evaluator raises the error. */
-        if (fname_len == 5 && memcmp(fname, "trunc", 5) == 0) {
+        if (dnb == DNB_TRUNC) {
             if (n != 3) return NULL;
             ray_t* u = elems[1];
             bool quoted = u && u->type == -RAY_SYM && (u->attrs & ATTR_QUOTED);
@@ -4227,11 +4270,8 @@ static ray_op_t* compile_expr_dag_node(ray_graph_t* g, ray_t* expr) {
          * projection of a fill ran the per-row evaluator, one call a row.
          * Any other k (another type, which ray_fill_fn casts, or a vector)
          * is left to the evaluator. */
-        if (fname_len == 4 && memcmp(fname, "fill", 4) == 0) {
+        if (dnb == DNB_FILL) {
             if (n != 3) return NULL;
-            ray_t* b = ray_env_get_head(fn_sym);
-            if (!b || b->type != RAY_BINARY ||
-                (ray_binary_fn)(uintptr_t)b->i64 != ray_fill_fn) return NULL;
             /* A column or an earlier output named fill binds before the
              * global on the evaluator, so the head is that value there. */
             if ((g->table && g->table->type == RAY_TABLE &&
@@ -4259,7 +4299,7 @@ static ray_op_t* compile_expr_dag_node(ray_graph_t* g, ray_t* expr) {
         }
 
         /* (substr str start len) — 4 elements. */
-        if (fname_len == 6 && memcmp(fname, "substr", 6) == 0) {
+        if (dnb == DNB_SUBSTR) {
             if (n != 4) return NULL;
             ray_op_t* str = compile_expr_dag(g, elems[1]);
             if (!str) return NULL;
@@ -4275,7 +4315,7 @@ static ray_op_t* compile_expr_dag_node(ray_graph_t* g, ray_t* expr) {
         }
 
         /* (replace str from to) — 4 elements. */
-        if (fname_len == 7 && memcmp(fname, "replace", 7) == 0) {
+        if (dnb == DNB_REPLACE) {
             if (n != 4) return NULL;
             ray_op_t* str = compile_expr_dag(g, elems[1]);
             if (!str) return NULL;
@@ -4291,7 +4331,7 @@ static ray_op_t* compile_expr_dag_node(ray_graph_t* g, ray_t* expr) {
         }
 
         /* (concat a b ...) — variadic string concat. */
-        if (fname_len == 6 && memcmp(fname, "concat", 6) == 0) {
+        if (dnb == DNB_CONCAT) {
             ray_op_t* folded = compile_const_str_expr(g, expr);
             if (folded) return folded;
             if (g->compile_err) return NULL;
@@ -4358,7 +4398,7 @@ static ray_op_t* compile_expr_dag_node(ray_graph_t* g, ray_t* expr) {
          * the same inputs: the quote spelling, once kept to numeric inputs,
          * refused a temporal one to U8 on the per-row path where the eager
          * cast answers (#1586). */
-        if (fname_len == 2 && memcmp(fname, "as", 2) == 0) {
+        if (dnb == DNB_AS) {
             if (n != 3) return NULL;
             ray_t* type_expr = elems[1];
             int64_t type_sym = type_expr->type == -RAY_SYM ? type_expr->i64
@@ -4410,7 +4450,7 @@ static ray_op_t* compile_expr_dag_node(ray_graph_t* g, ray_t* expr) {
          *   2. a constant 2-element vector literal — e.g. `[2 4]`.
          * Anything else returns NULL so the select falls back to the
          * eval-level `within` builtin. */
-        if (fname_len == 6 && memcmp(fname, "within", 6) == 0) {
+        if (dnb == DNB_WITHIN) {
             if (n != 3) return NULL;
             ray_op_t* col = compile_expr_dag(g, elems[1]);
             if (!col) return NULL;
@@ -4561,11 +4601,6 @@ static ray_op_t* compile_expr_dag_node(ray_graph_t* g, ray_t* expr) {
          * eval-level monoid identity rule in ray_and_vary_fn /
          * ray_or_vary_fn; without it, `where: (and X)` would fall
          * through to compile_expr_dag returning NULL → domain error. */
-        /* The function the head holds, asked once for the lowering below:
-         * and/or and the tables go by it, not by the head's spelling
-         * (#2140). */
-        bool hframed;
-        ray_t* hfn = dag_head_fn_framed(fn_sym, &hframed);
         const dag_binary_entry_t* be = binary_entry_of(hfn, fn_sym, g->table);
         bool head_and = be && be->ctor == ray_and, head_or = be && be->ctor == ray_or;
         if (n == 2) {
@@ -12261,12 +12296,16 @@ static bool derived_key_expr_ok(ray_t* e, ray_t* tbl, int64_t col_sym, int64_t* 
      * global lambda of that name ahead of the builtin, and a let-bound
      * name shadows it too. */
     for (int i = 0; i < nbound; i++) if (bound[i] == el[0]->i64) return false;
-    {
-        ray_t* gv = ray_env_get_head(el[0]->i64);          /* borrowed */
-        if (gv && gv->type == RAY_LAMBDA) return false;
-    }
     ray_t* hs = ray_sym_str(el[0]->i64);
     size_t hl = ray_str_len(hs);
+    {
+        /* and so does another builtin bound to the name (#2157): the key's
+         * program is built by the names */
+        ray_t* gv = ray_env_get_head(el[0]->i64);          /* borrowed */
+        if (!gv || gv->type < RAY_UNARY || gv->type > RAY_VARY) return false;
+        const char* own = ray_fn_name(gv);
+        if (strlen(own) != hl || memcmp(own, ray_str_ptr(hs), hl) != 0) return false;
+    }
     const char* hp = ray_str_ptr(hs);
     if (hl == 3 && memcmp(hp, "let", 3) == 0) {
         if (n != 4 || el[1]->type != -RAY_SYM || nbound >= 32) return false;

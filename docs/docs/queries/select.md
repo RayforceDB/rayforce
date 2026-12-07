@@ -132,10 +132,13 @@ arithmetic, the comparisons, `and`, `or`, `in`, `like` and its unary builtins), 
 `(select {r: (ratios x) from: t})` gives `count`'s answer on every route,
 and a function of the user's bound to `sums` is called in `where: (> (sums
 x) 3)`, where the builtin `sums` ran before
-([#2140](https://github.com/RayforceDB/rayforce/issues/2140)). `within`,
-`substr`, `replace`, `concat`, `xbar`, `trunc`, `fill` and `as` are still
-lowered by their spelling in a `where:`
-([#2157](https://github.com/RayforceDB/rayforce/issues/2157)).
+([#2140](https://github.com/RayforceDB/rayforce/issues/2140)), and so do
+`within`, `substr`, `replace`, `concat`, `xbar`, `trunc`, `fill` and `as`:
+with `within` bound to a function of the user's, `where: (within x [2 3])`
+keeps the rows that function picks, and with `within` bound to `==`,
+`(within s ['a 'b])` raises `length` over a longer column in a `where:`, an
+output and an `update`, as the direct call does, where the range test ran
+before ([#2157](https://github.com/RayforceDB/rayforce/issues/2157)).
 
 Three rules follow from an alias being one value per group. Inside an
 aggregate's argument a name that is a source column is always the source
