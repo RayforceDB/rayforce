@@ -1126,6 +1126,21 @@ key meets the rows the filter keeps):
 (select {s: (sum x) by: K3 from: t})                       ; error: length
 ```
 
+A key whose value is one atom is the key of every row: the rows form one
+group, under that value. This holds for a literal, a name holding an atom
+and any expression whose direct call is one value, `(at [5 6] 0)`,
+`(reverse 5)`, `(if true 5 6)`, `(sum K)`, a helper's call or a value of
+the rows' columns as a whole, `(if (> (count x) 5) 'a 'b)`, written bare or
+as a by-dict value, beside other keys too
+([#2149](https://github.com/RayforceDB/rayforce/issues/2149)):
+
+```lisp
+(select {s: (sum x) by: (at [5 6] 0) from: t})            ; key [5], s [45]
+(select {s: (sum x) by: {k: 5} from: t})                   ; k [5], s [45]
+(select {s: (sum x) by: {k: 5 g: g} from: t})              ; k [5 5 5], g [a b c], s [1 9 35]
+(select {s: (sum x) by: {k: (> (count x) 5)} from: t})     ; k [true], s [45]
+```
+
 A keyless `prod` whose rows are all null is the empty product, `1` (`1.0`
 for a float input), as the builtin `(prod [0Nl 0Nl])` is, with or without
 `where:`. Under `by:` a group whose rows are all null keeps the null

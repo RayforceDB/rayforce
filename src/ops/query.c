@@ -33790,6 +33790,12 @@ static ray_t* select_plan_computed_key(ray_t* dict, ray_t* tbl, int64_t* key_nam
             }
             if (keyvec && !RAY_IS_ERR(keyvec) && ray_is_lazy(keyvec)) keyvec = ray_lazy_materialize(keyvec);
             if (!keyvec || RAY_IS_ERR(keyvec)) { ray_release(base); return keyvec ? keyvec : ray_error("oom", NULL); }
+            /* One value is the key of every row: one group, as a literal
+             * key is (#2149). */
+            if (ray_is_atom(keyvec)) {
+                keyvec = scalar_atom_rows(keyvec, nrows);
+                if (RAY_IS_ERR(keyvec)) { ray_release(base); return keyvec; }
+            }
             if (!(ray_is_vec(keyvec) || keyvec->type == RAY_LIST) || ray_len(keyvec) != nrows) {
                 ray_release(keyvec); ray_release(base);
                 return ray_error("length", "select by: key expression must yield one value per row");
@@ -39462,9 +39468,24 @@ static ray_t* ray_select_body(ray_t** args, int64_t n, unsigned plan,
             ray_opt_and_or_rows = and_or_rows;
             g_active_query_table = aqt;
             if (col_vec && !RAY_IS_ERR(col_vec) && ray_is_lazy(col_vec)) col_vec = ray_lazy_materialize(col_vec);
+            /* A value that is no key of one value per row is its direct
+             * call (#2149): (if true 5 6) is 5 and (if (> (count v) 2) 5 6)
+             * is 5 or 6, where the row-wise evaluation gave each one cell. */
+            if (!per_row && col_vec && !RAY_IS_ERR(col_vec) && !ray_is_atom(col_vec) &&
+                ray_len(col_vec) != expected_len) {
+                ray_release(col_vec);
+                col_vec = ray_eval(v);
+                if (col_vec && !RAY_IS_ERR(col_vec) && ray_is_lazy(col_vec)) col_vec = ray_lazy_materialize(col_vec);
+            }
             if (!col_vec || RAY_IS_ERR(col_vec)) {
                 fail_err = col_vec ? col_vec : ray_error("domain", "by-dict val eval");
                 failed = true; break;
+            }
+            /* One value is the key of every row: one group, as a bare
+             * by: key of one value is (#2149). */
+            if (ray_is_atom(col_vec)) {
+                col_vec = scalar_atom_rows(col_vec, expected_len);
+                if (RAY_IS_ERR(col_vec)) { fail_err = col_vec; failed = true; break; }
             }
             /* a LIST column groups by its cells, as `by: l` does */
             if (!(ray_is_vec(col_vec) || col_vec->type == RAY_LIST) ||

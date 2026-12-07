@@ -2,7 +2,8 @@
 ;; (and n 0), as a by: key: one value per row, as the builtin answers
 ;; (or [1 2 3] 5), which groups the rows; it was folded to the bare
 ;; constant, which a by: key refused (#2006).  With the constant first the
-;; builtin stops at it, (or 5 [1 2 3]) is true, and the key stays refused.
+;; builtin stops at it, (or 5 [1 2 3]) is true: one value, the key of
+;; every row, so one group (#2149).
 (set t (table [k n b] (list ['a 'b 'a] [1 2 3] [true false true])))
 (set x 5) (set z 0Nl)
 
@@ -17,11 +18,12 @@
 (value (select {c: (sum n) from: t by: {g: (or n 5)}})) -- (list [true] [6])
 (or [1 2 3] 5) -- [true true true]
 
-;; the constant first: the builtin's one value, refused as a key on every route
+;; the constant first: the builtin's one value, one group bare or in a by-dict
 (or 5 [1 2 3]) -- true
-(select {c: (count n) from: t by: {g: (or 5 n)}}) !- length
-(select {c: (count n) from: t by: {g: (or (at [5] 0) n)}}) !- length
-(select {c: (count n) from: t by: {g: (and 0 n)}}) !- length
+(value (select {c: (count n) from: t by: {g: (or 5 n)}})) -- (list [true] [3])
+(value (select {c: (count n) from: t by: {g: (or (at [5] 0) n)}})) -- (list [true] [3])
+(value (select {c: (count n) from: t by: {g: (and 0 n)}})) -- (list [false] [3])
+(value (select {c: (count n) from: t by: (or 5 n)})) -- (list [true] [3])
 
 ;; unchanged: outputs, where:, update, and the identity arm
 (at (select {r: (or n 5) from: t}) 'r) -- [true true true]
