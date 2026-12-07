@@ -5143,7 +5143,9 @@ static ray_t* exec_node_inner(ray_graph_t* g, ray_op_t* op) {
         case OP_MCOUNT: case OP_MVAR: case OP_MDEV: {
             ray_t* input = exec_node_all_rows(g, op_child(g, op, 0));
             if (!input || RAY_IS_ERR(input)) return input;
-            if (!ray_is_vec(input)) {
+            /* lag and lead move a LIST's cells too (#2175) */
+            if (!ray_is_vec(input) &&
+                !(input->type == RAY_LIST && (op->opcode == OP_LAG || op->opcode == OP_LEAD))) {
                 ray_release(input);
                 return ray_error("type", "%s expects a vector input", ray_opcode_name(op->opcode));
             }

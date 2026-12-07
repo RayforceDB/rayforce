@@ -7,15 +7,14 @@
 (set Y (as 'SYM ["a" "b"]))
 (set M (fn [e] (at e 'msg)))
 
-;; the issue's forms
-(do (lag S) 5) !- type
-((fn [x] (do (lag x) 5)) S) !- type
-(try (do (lag S) 5) 0) -- 0
-(try (do (lag S) 5) M) -- "time-series shift: string vectors are not supported yet"
+;; the issue's forms, written with deltas: lag and lead take a string
+;; vector since #2175
+(do (deltas S) 5) !- type
+((fn [x] (do (deltas x) 5)) S) !- type
+(try (do (deltas S) 5) 0) -- 0
 
 ;; every time-series builtin, its value thrown away, gives the error its
 ;; run gives
-(try (do (lead S) 5) M) -- "time-series shift: string vectors are not supported yet"
 (try (do (deltas S) 5) M) -- "deltas expects a numeric or temporal vector, got STR"
 (try (do (ratios S) 5) M) -- "ratios expects a numeric vector, got STR"
 (try (do (sums S) 5) M) -- "sums expects a numeric vector, got STR"
@@ -36,7 +35,7 @@
 (try (count (sums Y)) M) -- "sums expects a numeric vector, got SYM"
 
 ;; what each builtin takes still answers
-(do (lag Y) (lead Y) 5) -- 5
+(do (lag Y) (lead Y) (lag S) (lead S) 5) -- 5
 (do (fills S) (fills Y) (mcount 2 S) (mcount 2 Y) 5) -- 5
 (do (differ S) 5) -- 5
 (mins [2024.01.01 2024.01.02]) -- [2024.01.01 2024.01.01]
