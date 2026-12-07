@@ -103,14 +103,15 @@ cnt -- 3
 cnt -- 4
 (value (select {r: (not-in (fe) n) from: t where: (> n 1)})) -- (list [true true])
 cnt -- 5
-;; under by: the call runs once per group, as before: three groups' calls
-;; in select, two in update
+;; under by: the helper's statement with an effect runs once for the query,
+;; as (do (set cnt ...) 1) written in place and the one-parameter twin
+;; (fn [z] (set cnt ...) 1) do (#2126; was once per group: 3 and 2)
 (set cnt 0)
 (value (select {r: (in (fe) n) from: t by: k})) -- (list [a b] [true false])
-cnt -- 3
+cnt -- 1
 (set cnt 0)
 (at (update {r: (in (fe) n) from: t by: k}) 'r) -- [true false true]
-cnt -- 2
+cnt -- 1
 ;; unchanged: an atom that differs by row, a column on the left, a vector on
 ;; the left, in outside a query, and in as a where: filter
 (value (select {r: (in (+ n 0) w) from: t})) -- (list [false true false])

@@ -29,14 +29,15 @@
 (msg (quote (select {r: (str-find xs s) from: t}))) -- "str-find: pattern must be string or symbol atom"
 (msg (quote (select {r: (str-find (at ['x] 0) s) from: t}))) -- "str-find: pattern must be string or symbol atom"
 (msg (quote (select {r: (str-find (at ['x] 0) s) from: t where: (> n 9)}))) -- "str-find: pattern must be string or symbol atom"
-;; an atom with an effect is evaluated until the error, once; over no row,
-;; not at all, and the query answers no row as before
+;; an atom with an effect is evaluated until the error, once
 (set cnt 0)
 (set fe (fn [] (set cnt (+ cnt 1)) 'x))
 (select {r: (str-find (fe) s) from: t}) !- type
 cnt -- 1
-(value (select {r: (str-find (fe) s) from: t where: (> n 9)})) -- (list ())
-cnt -- 1
+;; over no kept row the helper's value is evaluated and refused, as
+;; written in place and as its one-parameter twin (#2126; was no row, not run)
+(select {r: (str-find (fe) s) from: t where: (> n 9)}) !- type
+cnt -- 2
 ;; unchanged: the column first (the string pairs are #2031's)
 (value (select {r: (str-find s 'x) from: t})) -- (list [0 0Nl 0])
 (value (select {r: (str-find s (at ['x] 0)) from: t})) -- (list [0 0Nl 0])

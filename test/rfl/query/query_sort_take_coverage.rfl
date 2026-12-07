@@ -646,8 +646,13 @@
 (set hx (fn [] i))
 (select {by: {k: (hx)} from: Prn}) -- (select {by: {k: (hx)} from: Mrn})
 (set hr2 (fn [] __row))
-(select {by: {k: (hr2)} from: Mrn}) !- name
-(select {by: {k: (hr2)} from: Prn}) !- name
+;; a helper with no parameters is written in place, as its twin with one
+;; is (#2126): the name is a column the table does not have
+(select {by: {k: (hr2)} from: Mrn}) !- schema
+(select {by: {k: (hr2)} from: Prn}) !- schema
+(set hr3 (fn [w] __row))
+(select {by: {k: (hr3 0)} from: Mrn}) !- schema
+(select {by: {k: (hr3 0)} from: Prn}) !- schema
 (select {by: {k: (eval (parse "__row"))} from: Mrn}) !- name
 (select {by: {k: (eval (parse "__row"))} from: Prn}) !- name
 (select {by: {k: (eval (as 'SYMBOL "__row"))} from: Mrn}) !- name

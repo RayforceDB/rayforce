@@ -501,6 +501,27 @@ over the table and once per group. A call whose argument has an effect
 is left as it was, and runs its effects once
 ([#2078](https://github.com/RayforceDB/rayforce/issues/2078)).
 
+A helper with no parameters, `(fn [] (count i))`, is written in place as one
+with parameters is: written in place, `((fn [] (count i)))` over four rows is
+`[4]`, as `(count i)` is, under `where:` the count of the kept rows, and
+beside a row output that value spread over the rows; in an `update` it is
+the same as a condition of an `if`, so `(if ((fn [] (== (first y) 'q))) (til 4) i)`
+takes one arm for every row. A named helper with no parameters is written
+in place too: with one statement, `(s)` with `s` = `(fn [] (sum i))` is `[9]`,
+as `(sum i)` is, and under `by:` in an aggregate it answers as `(sum i)` there;
+with statements before its value, it is written as `(do ...)`, as above, and a
+statement that reads a column runs once over the column. These cases still run
+row by row in a `select`: an `if` whose condition is a lambda call; a named
+helper with no parameters whose body calls `in` or `not-in`, such as `(g)` with
+`g` = `(fn [] (in 'q y))`, which keeps its earlier answer; and a lambda with no
+parameters, in place or named, whose body applies a verb to an aggregate, such
+as `(til (count i))`, `(enlist (count i))` or `(sum (reverse v))`; and a
+named helper with no parameters whose body is a running call, such as `(zp)`
+with `zp` = `(fn [] (prior - i))`, which keeps its earlier `type` error where
+`(prior - i)` written in place reads the whole column
+([#2126](https://github.com/RayforceDB/rayforce/issues/2126),
+[#2142](https://github.com/RayforceDB/rayforce/issues/2142)).
+
 ```lisp
 (set T (table [i c] (list [10 20 30] [true false true])))
 (set D (dict ['f 'r] (list filter reverse)))
@@ -597,7 +618,11 @@ just as `(in 2 w)` there is false; `(sum c)` with `c` bound to `2` is `6`
 over three rows, as [Aggregate sources](#aggregate-sources) says.
 Any other atom (a literal, a name, `(at [1] 0)`, a lambda's value) is
 evaluated once per keyless query, so a lambda with an effect runs once, not
-once per row, even when no row is kept; under `by:` it runs as before. An
+once per row, even when no row is kept. Under `by:` a helper whose
+statements before its value have the effect, `(fn [] (set cnt (+ cnt 1)) 1)`,
+runs them once for the query, as they run written in place
+([#2126](https://github.com/RayforceDB/rayforce/issues/2126)); any other
+runs as before. An
 expression that reads a row's cell outside
 an aggregate, `(in (+ n 0) w)`, is no one atom: it is compared row by row as
 before.
