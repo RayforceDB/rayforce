@@ -20742,6 +20742,12 @@ static ray_t* select_fallback_empty_col(ray_t* expr, ray_t* src, ray_t* tbl, int
              * make one row */
             if (pre_rows > 0 && ((rest & 2) || empty_if_arm_reads_rows(src, tbl))) {
                 if (held) ray_release(held);
+                /* a string's take is its characters: no rows of a string
+                 * is the empty STR column, as the planned if gives (#2251) */
+                if (v->type == -RAY_STR) {
+                    ray_release(v);
+                    return ray_vec_new(RAY_STR, 0);
+                }
                 ray_t* zero = ray_i64(0);
                 ray_t* none = zero && !RAY_IS_ERR(zero) ? ray_take_fn(v, zero) : zero;
                 if (zero && !RAY_IS_ERR(zero)) ray_release(zero);
