@@ -1,0 +1,124 @@
+;; an if whose condition is one value over the whole columns, with an effect
+;; in an arm, is read over the whole columns in a select and its effect runs
+;; once, as in the direct call and the update
+(set T (table [i y] (list [3 1 4 1] ['p 'q 'p 'q])))
+
+;; the issue's form: a taken arm of one value with an effect is spread
+(set N 0)
+(at (select {r: (if (> (count i) 99) i (do (set N (+ N 1)) 1.5)) from: T}) 'r) -- [1.5 1.5 1.5 1.5]
+N -- 1
+(set N 0)
+(at (update {r: (if (> (count i) 99) i (do (set N (+ N 1)) 1.5)) from: T}) 'r) -- [1.5 1.5 1.5 1.5]
+N -- 1
+
+;; a symbol, under a where:, beside another output and inside arithmetic
+(set N 0)
+(at (select {r: (if (> (count i) 99) i (do (set N (+ N 1)) 'x)) from: T}) 'r) -- ['x 'x 'x 'x]
+N -- 1
+(set N 0)
+(at (select {r: (if (> (count i) 99) i (do (set N (+ N 1)) 1.5)) from: T where: (> i 1)}) 'r) -- [1.5 1.5]
+N -- 1
+(set N 0)
+(at (select {r: (if (> (count i) 99) i (do (set N (+ N 1)) 1.5)) s: i from: T}) 's) -- [3 1 4 1]
+N -- 1
+(set N 0)
+(at (select {r: (+ 1 (if (> (count i) 99) i (do (set N (+ N 1)) 2))) from: T}) 'r) -- [3 3 3 3]
+N -- 1
+
+;; a taken arm of the rows' length is the answer, over the kept rows under a where:
+(set N 0)
+(at (select {r: (if (> (count i) 0) (do (set N (+ N 1)) (sums i)) 0) from: T}) 'r) -- [3 4 8 9]
+N -- 1
+(set N 0)
+(at (select {r: (if (> (count i) 0) (do (set N (+ N 1)) (sums i)) 0) from: T where: (> i 1)}) 'r) -- [3 7]
+N -- 1
+
+;; another length raises length as the update does, the effect run once;
+;; without the effect the select still reads it row by row and raises type
+(set N 0)
+(select {r: (if (> (count i) 0) (do (set N (+ N 1)) (distinct i)) 0) from: T}) !- length
+N -- 1
+(update {r: (if (> (count i) 0) (do (set N (+ N 1)) (distinct i)) 0) from: T}) !- length
+(select {r: (if (> (count i) 0) (distinct i) 0) from: T}) !- type
+
+;; an expression that reads no column past its conditions gives its value
+;; to every row, a condition that calls a lambda too
+(set N 0)
+(at (select {r: (if true (do (set N (+ N 1)) (til 2)) 0) from: T}) 'r) -- (list [0 1] [0 1] [0 1] [0 1])
+N -- 1
+(set N 0)
+(at (select {r: (if ((fn [] true)) (do (set N (+ N 1)) (til 2)) 0) from: T}) 'r) -- (list [0 1] [0 1] [0 1] [0 1])
+N -- 1
+;; only the arm taken counts: the other reading a column, and a helper
+;; whose body reads none, give the value to every row as well
+(set N 0)
+(at (select {r: (if true (do (set N (+ N 1)) (til 2)) i) from: T}) 'r) -- (list [0 1] [0 1] [0 1] [0 1])
+N -- 1
+(set G (fn [v] (set N (+ N 1)) (reverse v)))
+(set N 0)
+(at (select {r: (if ((fn [] true)) (G [1 2]) i) from: T}) 'r) -- (list [2 1] [2 1] [2 1] [2 1])
+N -- 1
+(set N 0)
+(select {r: (if ((fn [] true)) (G i) 0) from: T where: (> i 1)}) -- (table [r] (list [4 3]))
+N -- 1
+
+;; a condition that reads the row, no rows, and by: are read as before
+(set N 0)
+(at (select {r: (if (> i 1) i (do (set N (+ N 1)) 0)) from: T}) 'r) -- [3 0 4 0]
+N -- 2
+(set N 0)
+;; over no rows the if is evaluated once over the empty columns (#2134)
+(count (at (select {r: (if (> (count i) 99) i (do (set N (+ N 1)) 1.5)) from: T where: (> i 100)}) 'r)) -- 0
+N -- 1
+(set N 0)
+(at (select {r: (if (> (count i) 99) i (do (set N (+ N 1)) 1.5)) from: T by: y}) 'r) -- [1.5 1.5]
+N -- 2
+
+;; the arm's effect changes what the condition reads: the arm that ran
+;; decides, and the condition is read once
+(set N 0)
+(select {r: (if (< N (count i)) (do (set N (+ N 99)) (distinct i)) 0) from: T}) !- length
+N -- 99
+(set N 0)
+(at (select {r: (if (< N (count i)) (do (set N (+ N 99)) (til 2)) i) from: T}) 'r) -- (list [0 1] [0 1] [0 1] [0 1])
+N -- 99
+;; the same in an if inside the arm taken, and in a chain's second arm
+(set N 0)
+(select {r: (if true (do (set N (+ N 1)) (if (< N 2) (do (set N 9) (distinct i)) 0)) 0) from: T}) !- length
+N -- 9
+(set N 0)
+(at (select {r: (if (> N 0) i (< N (count i)) (do (set N 99) (til 2)) i) from: T}) 'r) -- (list [0 1] [0 1] [0 1] [0 1])
+;; a condition with an effect is read row by row, as before
+(set N 0)
+(set C (fn [] (set N (+ N 1)) true))
+(at (select {r: (if (C) (do (set N (+ N 10)) (til 2)) i) from: T}) 'r) -- (list [0 1] [0 1] [0 1] [0 1])
+N -- 44
+;; an arm that reads no column through a lambda written in place or a helper
+(at (select {r: (if true (do (set N 1) ((fn [a] (if (< N 9) (til 2) a)) 1)) i) from: T}) 'r) -- (list [0 1] [0 1] [0 1] [0 1])
+(set P2 (fn [a] (if (< N 9) (til 2) a)))
+(at (select {r: (if true (do (set N 1) (P2 1)) i) from: T}) 'r) -- (list [0 1] [0 1] [0 1] [0 1])
+(select {r: (if true (do (set N 1) ((fn [a] (distinct a)) i)) 0) from: T}) !- length
+(set cl ((fn [z] (fn [a] (+ a z))) [5 6]))
+(at (select {r: (if true (do (set N 1) (cl 1)) i) from: T}) 'r) -- (list [6 7] [6 7] [6 7] [6 7])
+;; one that reads a column and gives another length raises length, also
+;; where each row had a value of its own
+(select {r: (if true (do (set N 1) (take i 2)) i) from: T}) !- length
+;; an arm whose value is null, as println gives, or a function: one in each
+;; row, as before, the effect run once
+(set N 0)
+(at (select {r: (if true (do (set N (+ N 1)) null) i) from: T}) 'r) -- (list null null null null)
+N -- 1
+(at (select {r: (if true (println "once") i) from: T}) 'r) -- (list null null null null)
+(set PN (fn [] (set N (+ N 1)) null))
+(set N 0)
+(at (select {r: (if (> (count i) 1) (PN) i) from: T where: (> i 1)}) 'r) -- (list null null)
+N -- 1
+(set N 0)
+(count (at (select {r: (if true (do (set N (+ N 1)) neg) i) from: T}) 'r)) -- 4
+(count (at (select {r: (if true (do (set N (+ N 1)) (fn [x] x)) i) from: T}) 'r)) -- 4
+N -- 2
+;; a vector of one element is one value, spread as in the update and as
+;; without the effect
+(at (select {r: (if true [1] i) from: T}) 'r) -- [1 1 1 1]
+(at (select {r: (if true (do (set N 1) [1]) i) from: T}) 'r) -- [1 1 1 1]
+(at (update {r: (if true (do (set N 1) [1]) i) from: T}) 'r) -- [1 1 1 1]
