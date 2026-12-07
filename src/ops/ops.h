@@ -900,6 +900,14 @@ typedef struct ray_graph {
      * retry, since the interpreter's `if` tests one truth value and would
      * write the then-branch to every row. */
     bool            if_refused;
+    /* Set when an `if` whose arms have no common type is left to the
+     * evaluator, its condition one value (compile_if_chain_dag, #2104) */
+    bool            if_mix_one;
+    /* ray_if's refusal of arms of no common type, for compile_if_chain_dag
+     * to take back (#2104): set by the refusal, with the error it recorded
+     * (NULL when one was there); compile_if_mix clears it */
+    bool            if_mix;
+    ray_t*          if_mix_err;
     /* The rows that reach the `if` being executed: the conditions and
      * sides of the enclosing `if`s whose arm it runs in, up to the first
      * arm that is not row-wise (if_reach_end), or NULL for every row.

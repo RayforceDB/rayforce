@@ -2784,6 +2784,7 @@ ray_t* exec_k_shortest(ray_graph_t* g, ray_op_t* op,
 
 /* ── pivot_exec.c ── */
 ray_t* exec_if(ray_graph_t* g, ray_op_t* op);
+bool   ray_if_text_mix(ray_graph_t* g, ray_op_t* op);
 
 /* Is a descriptor view worth rebuilding over its own bytes (string.c)? */
 bool ray_str_view_should_compact(uint64_t pooled_bytes, int64_t pool_len);

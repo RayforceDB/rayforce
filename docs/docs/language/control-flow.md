@@ -94,6 +94,41 @@ error: type: if: branches mix DATE and I64
 ‣ (select {from: t r: (if (> g 0) (as 'I64 d) 0)})     ; the raw day count
 ```
 
+A condition that is one value for the whole column, such as `(> (count s)
+2)`, takes one arm for every row, as outside a query, so its arms need no
+common type: the `if` is the arm it takes, on every route
+([#2104](https://github.com/RayforceDB/rayforce/issues/2104)). Such an `if`
+answers as one whose other arm had the taken arm's type: a single value
+taken beside a column arm is spread over the rows, so an aggregate of it
+reads one value per row, as `(sum 1)` does. An `if` with a condition per
+row still needs a common type for its own arms: in the arm taken it raises as
+above, in the arm not taken it is not run, and around such an `if` it raises
+when that `if` gives the other type. Under `where:`, an arm written as a
+vector, a literal such as `[1 2]` or a name holding one, still raises `type`
+beside an arm of no common type, since such an arm is read against the rows
+before the `where:`. A chain of several pairs reads as the `if`s it nests:
+`(if (> (count v) 9) 0 (> (count v) 2) s 0)` is `[a b c d]`. Under `by:` a
+condition that reads a column is read over each group's rows and may differ
+from group to group, so there only one that reads no column, such as `true`,
+lets the arms differ in type; any other raises as above. An `if` whose
+arms are all constants, inside another's arm, keeps its earlier answer, the
+arm taken spread over the rows: `(if (> (count v) 2) 'x (if (> (count v) 9)
+0 'x))` is `[x x x x]`:
+
+```lisp
+‣ (set t (table [v s] (list [1 2 3 4] ['a 'b 'c 'd])))
+‣ (count (select {from: t where: (in s (if (> (count s) 2) s 0))}))
+4
+‣ (at (select {r: (if (> (count v) 9) s 0) from: t}) 'r)
+[0 0 0 0]
+‣ (at (update {r: (if (> (count v) 2) s 0) from: t}) 'r)
+[a b c d]
+‣ (select {r: (if (> (count v) 2) (if (> v 2) s 0) v) from: t})
+error: type: if: branches mix SYM and I64
+‣ (at (select {r: (if (> (count v) 9) (if (> v 2) s 0) v) from: t}) 'r)
+[1 2 3 4]
+```
+
 Text arms keep the type of the text. String literals (`(if c "a" "b")`, the
 same chain, or a nested `(if (> n 2) "a" (if (> n 1) "b" "c"))`) give a string (`STR`)
 column, as a string literal standing alone in a select does, so the two
