@@ -79,16 +79,16 @@ ray_t* ray_dict_new(ray_t* keys, ray_t* vals) {
         return vals ? vals : ray_error("type", "dict: vals vector is null");
     }
     if (!dict_side_is_list_or_vec(keys)) {
+        int8_t t = keys->type;
         ray_release(keys);
         ray_release(vals);
-        return ray_error("domain", "dict: keys must be list/vector-like, got %s",
-                         ray_type_name(keys->type));
+        return ray_error("domain", "dict: keys must be list/vector-like, got %s", ray_type_name(t));
     }
     if (!dict_side_is_list_or_vec(vals)) {
+        int8_t t = vals->type;
         ray_release(keys);
         ray_release(vals);
-        return ray_error("domain", "dict: vals must be list/vector-like, got %s",
-                         ray_type_name(vals->type));
+        return ray_error("domain", "dict: vals must be list/vector-like, got %s", ray_type_name(t));
     }
     if (keys->len != vals->len) {
         int64_t klen = keys->len;

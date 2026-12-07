@@ -831,7 +831,7 @@ Create and manipulate tables, dictionaries, and their metadata.
 |---|---|---|---|---|
 | `list` | variadic | — | A list of its arguments, of any types | `(list [1 2] ['a 'b])` |
 | `table` | binary | — | Create table from column names and list of vectors. A LIST of numeric atoms of one type keeps that type; mixed numeric atoms use the wider type (BOOL < U8 < I16 < I32 < I64 < F64); F32 atoms alone give F32, and F32 mixed with any other numeric type gives F64. Typed nulls stay null except in BOOL and U8 columns, which store false and zero respectively; a list of string atoms that repeats shared strings beyond 1 GiB of extra data ([values that repeat their parts](../data-types/collections.md#values-that-repeat-their-parts)) fails with `limit` | `(table [x y] (list [1 2] ['a 'b]))` |
-| `dict` | binary | — | Create dictionary from evaluated keys and values vectors | `(dict ['a 'b] [1 2])` |
+| `dict` | binary | — | Create dictionary from evaluated keys and values vectors. A value vector needs a value for every key (`length` otherwise); a list leaves the rest null, and values past the last key are dropped | `(dict ['a 'b] [1 2])` |
 | `key` | unary | — | Get column names (table) or keys (dict) | `(key trades)` → `[sym price size]` |
 | `cols` | unary | — | Get table column names | `(cols trades)` → `[sym price size time date]` |
 | `value` | unary | — | Get column data (table) or values (dict) | `(value d)` |

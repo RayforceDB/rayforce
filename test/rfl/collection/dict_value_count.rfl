@@ -1,0 +1,15 @@
+;; (dict keys vals): a value vector needs a value for every key
+(dict ['a 'b 'c] [1 2 3]) -- {a:1 b:2 c:3}
+(dict ['a 'b 'c] [1 2]) !- length
+(dict ['a 'b] (take [1] 0)) !- length
+(dict ['a 'b 'c] ['x 'y]) !- length
+(dict ['a 'b 'c] ["x" "y"]) !- length
+(dict ['a 'b 'c] [1.5 2.5]) !- length
+(dict (til 100000) [1]) !- length
+;; a list leaves the rest null, an atom and a string are every key's value,
+;; and values past the last key are dropped
+(dict ['a 'b 'c] (list 1 2)) -- {a:1 b:2 c:0Nl}
+(dict ['a 'b 'c] 7) -- {a:7 b:7 c:7}
+(dict ['a 'b 'c] "xy") -- {a:"xy" b:"xy" c:"xy"}
+(dict ['a 'b] [1 2 3]) -- {a:1 b:2}
+(dict (take ['a] 0) (take [1] 0)) -- {}

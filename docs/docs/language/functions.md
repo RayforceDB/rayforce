@@ -309,7 +309,7 @@ The time-series vector functions above are lazy-aware DAG operations for vector 
 | `key` | unary | Get column names (table) or keys (dict) | `(key trades)` → `[sym price size]` |
 | `cols` | unary | Get table column names | `(cols trades)` → `[sym price size]` |
 | `value` | unary | Get column data (table) or values (dict) | `(value trades)` |
-| `dict` | binary | Create dictionary from evaluated keys and values vectors | `(dict [a b] [1 2])` |
+| `dict` | binary | Create dictionary from evaluated keys and values vectors. A value vector needs a value for every key (`length` otherwise); a list leaves the rest null, and values past the last key are dropped | `(dict [a b] [1 2])` |
 | `get` | binary | Lookup key in dict or column in table | `(get d 'a)` → `1` |
 | `remove` | binary | Remove key from dictionary | `(remove d 'a)` |
 | `row` | binary | Extract single row from table as dict | `(row trades 0)` |

@@ -3312,12 +3312,15 @@ as_list:;
 }
 
 /* (dict keys vals) -> dict.  Wraps two parallel containers as a [keys,
- * vals] block.  When vals is shorter than keys, the tail is filled with
- * typed null I64.  Both inputs are copied (refs retained) — caller keeps
- * ownership of the originals. */
+ * vals] block.  When vals is a list shorter than keys, the tail is filled
+ * with typed null I64; a vector shorter than keys is a length error.  Both
+ * inputs are copied (refs retained) — caller keeps ownership of the
+ * originals. */
 ray_t* ray_dict_fn(ray_t* keys, ray_t* vals) {
     if (!ray_is_vec(keys)) return ray_error("type", "dict: keys must be a vector, got %s", ray_type_name(keys->type));
     int64_t n = keys->len;
+    if (ray_is_vec(vals) && vals->type != RAY_LIST && vals->len < n)
+        return ray_error("length", "dict: %lld keys, %lld values", (long long)n, (long long)vals->len);
 
     /* Hold a fresh ref to keys so ownership is transferred into the dict. */
     ray_retain(keys);
