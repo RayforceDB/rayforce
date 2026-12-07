@@ -32,9 +32,10 @@
 (at (update {p: (if (> v 1) (lag l) v) from: T}) 'p) -- (list 1 [1 2] "two")
 (at (update {p: (if (> v 1) v (lead l)) from: T}) 'p) -- (list "two" 2 3)
 
-;; under by:, each group's rows; update by: cannot store a LIST group
+;; under by:, each group's rows; update by: boxes each group's lag into
+;; its rows, as its direct call on the group's rows gives it (#2230)
 (at (select {p: (if true (lag l) v) from: T by: k}) 'p) -- (list (list null [1 2]) (list "two"))
-(update {p: (if true (lag l) v) from: T by: k}) !- type
+(at (update {p: (if true (lag l) v) from: T by: k}) 'p) -- (list null [1 2] null)
 
 ;; a BOOL literal condition reads only the branch it takes: an atom
 ;; taken beside a lag or lead stays on the planned route, as before (#2251)

@@ -25,16 +25,16 @@
 (at (update {r: (count L) from: T where: (> v 2)}) 'r) -- [0Nl 0Nl 5 5 5]
 (at (select {r: (count V) from: T by: g}) 'r) -- [2 2 1]
 (at (update {r: (count V) from: T where: (> v 2)}) 'r) -- [0Nl 0Nl 3 3 3]
-;; update: every row takes the whole list, as it takes an atom; a LIST
-;; value into a typed column, and a new column of one under by: or where:,
-;; are the errors any LIST value gives there
+;; update: every row takes the whole list, as it takes an atom, a new
+;; column under by: too (#2230); a LIST value into a typed column, and a new
+;; column of one under where:, are the errors any LIST value gives there
 (at (update {r: L from: T}) 'r) -- (list L L L L L)
 (at (update {r: L3 from: T}) 'r) -- (list L3 L3 L3 L3 L3)
 (at (update {l: L from: T}) 'l) -- (list L L L L L)
 (at (update {l: L from: T where: (> v 2)}) 'l) -- (list [1] [2] L L L)
 (at (update {l: L from: T by: g}) 'l) -- (list L L L L L)
 (do (set M T) (update {l: L from: 'M}) (at M 'l)) -- (list L L L L L)
-(update {r: L from: T by: g}) !- type
+(at (update {r: L from: T by: g}) 'r) -- (list L L L L L)
 (update {r: L from: T where: (> v 2)}) !- type
 (update {v: L from: T}) !- type
 (at (update {r: V from: T}) 'r) -- V

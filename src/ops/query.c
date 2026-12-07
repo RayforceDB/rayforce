@@ -47733,6 +47733,77 @@ static ray_t* update_by_store(ray_t* col, int64_t row, ray_t* cell) {
     return col;
 }
 
+/* The group's rows `idxs` all take the atom `atom`.  Out of line, so that
+ * its loop's registers do not depend on the rest of the update by: loop.
+ * Return the column (a STR column may be a new one), with the error, owned,
+ * in *err. */
+__attribute__((noinline))
+static ray_t* update_by_fill(ray_t* col, ray_t* atom, const int64_t* idxs, int64_t gsize, ray_t** err) {
+    if (col->type != RAY_STR) {   /* update_by_store's typed cell, the column unchanged */
+        for (int64_t r = 0; r < gsize; r++) store_typed_elem(col, idxs[r], atom);
+        return col;
+    }
+    for (int64_t r = 0; r < gsize; r++) {
+        ray_t* nc = update_by_store(col, idxs[r], atom);
+        if (RAY_UNLIKELY(RAY_IS_ERR(nc))) { *err = nc; break; }
+        col = nc;
+    }
+    return col;
+}
+
+/* The group's rows `idxs` take the cells of its typed result `res`, as
+ * long as the group, by update_by_store's stores; out of line, as
+ * update_by_fill.  Return the column, with the error, owned, in *err. */
+__attribute__((noinline))
+static ray_t* update_by_scatter(ray_t* col, ray_t* res, const int64_t* idxs, int64_t gsize, ray_t** err) {
+    for (int64_t r = 0; r < gsize; r++) {
+        int alloc = 0;
+        ray_t* cell = collection_elem(res, r, &alloc);
+        /* a typed vector's cell is always boxed here (alloc) */
+        if (RAY_UNLIKELY(!cell || RAY_IS_ERR(cell))) {   /* never a NULL cell stored (#1854) */
+            *err = cell ? cell : ray_error("oom", NULL);   /* boxed here: owned, answered by the caller */
+            break;
+        }
+        ray_t* nc = update_by_store(col, idxs[r], cell);
+        if (alloc) ray_release(cell);
+        if (RAY_UNLIKELY(RAY_IS_ERR(nc))) { *err = nc; break; }
+        col = nc;
+    }
+    return col;
+}
+
+/* A LIST column's rows `idxs` take the group's result `res` boxed: one
+ * value (`atom`, an atom, or a LIST of one cell, spread over the rows as a
+ * one-value typed result is, #2230) on every row, else its cells, as long
+ * as the group.  Out of line, as update_by_scatter.  -2 once stored; a
+ * result of another length stores nothing and gives its length, or -1
+ * for no collection (the length error); an allocation failure is -1 with
+ * the error, owned, in *err.  `res` is borrowed. */
+__attribute__((noinline))
+static int64_t update_by_box(ray_t* col, ray_t* res, bool atom, const int64_t* idxs, int64_t gsize, ray_t** err) {
+    atom = atom || ray_is_atom(res);
+    if (!atom && res->type == RAY_LIST && ray_len(res) == 1) {
+        res = ((ray_t**)ray_data(res))[0];
+        atom = true;
+    }
+    if (!atom && !((ray_is_vec(res) || res->type == RAY_LIST) && ray_len(res) == gsize))
+        return ray_is_vec(res) || res->type == RAY_LIST ? ray_len(res) : -1;
+    ray_t** d = (ray_t**)ray_data(col);
+    for (int64_t r = 0; r < gsize; r++) {
+        int alloc = 0;
+        ray_t* cell = atom ? res : collection_elem(res, r, &alloc);
+        if (alloc && (!cell || RAY_IS_ERR(cell))) {   /* never a NULL cell (#1854) */
+            ray_error_free(cell);                     /* boxed here, owned here */
+            *err = ray_error("oom", NULL);
+            return -1;
+        }
+        if (!alloc) ray_retain(cell);
+        ray_release(d[idxs[r]]);
+        d[idxs[r]] = cell;
+    }
+    return -2;
+}
+
 /* True iff `expr` reads a column of `tbl` anywhere in its subtree — unlike
  * expr_refs_row_column it looks inside aggregates too. */
 static int expr_refs_any_column(ray_t* expr, ray_t* tbl) {
@@ -49635,6 +49706,98 @@ static ray_t* update_by_select_col(ray_t* tbl, ray_t* by_expr, ray_t* expr, ray_
     return col ? col : ray_error("oom", NULL);
 }
 
+/* update by: group `gi` gave a typed result `res` of another type than the
+ * column, which stores it cast (a promotion casts the groups before it).
+ * Keep, in *kept (two slots a group, null until kept), what the groups'
+ * direct calls gave, so that a LIST from a later group boxes them as given,
+ * without evaluating them again (#2230): this group's own result, and, before
+ * a promotion (`promote`), the column itself for the groups before it that
+ * hold their own values there.  Out of line and cold: only a group of another
+ * type comes here.  NULL, or the error, owned; `col` and `res` are borrowed. */
+__attribute__((noinline, cold))
+static ray_t* update_by_keep(ray_t** kept, int64_t ngroups, int64_t gi, ray_t* col, ray_t* res,
+                             bool promote) {
+    if (!*kept) {
+        ray_t* k = ray_list_new((int32_t)(ngroups * 2));
+        if (!k || RAY_IS_ERR(k)) return k ? k : ray_error("oom", NULL);
+        ray_t** d = (ray_t**)ray_data(k);
+        for (int64_t i = 0; i < ngroups * 2; i++) { ray_retain(RAY_NULL_OBJ); d[i] = RAY_NULL_OBJ; }
+        k->len = ngroups * 2;
+        *kept = k;
+    }
+    ray_t** d = (ray_t**)ray_data(*kept);
+    if (promote)
+        for (int64_t g = 0; g < gi; g++)
+            if (d[g * 2] == RAY_NULL_OBJ && d[g * 2 + 1] == RAY_NULL_OBJ) {
+                ray_retain(col);
+                ray_release(d[g * 2 + 1]);
+                d[g * 2 + 1] = col;
+            }
+    ray_retain(res);
+    ray_release(d[gi * 2]);
+    d[gi * 2] = res;
+    return NULL;
+}
+
+/* update by: group `gi` gives `res`, a LIST of one cell or of one cell per
+ * row, and the column is new, so the column becomes a LIST, as the direct
+ * call on each group's rows answers (#2230).  The rows of the groups before
+ * `gi` hold their cells boxed, as each group gave them: from `col`, or from
+ * what update_by_keep kept of a group stored cast (`kept`, NULL if none).
+ * The group's rows take its cells (one cell is on every row, as a one-value
+ * typed result is), and the other rows hold null until their group writes
+ * them.  Out of line and cold: the typed path pays nothing.  Owned; `col`,
+ * `res` and `kept` are borrowed. */
+__attribute__((noinline, cold))
+static ray_t* update_by_list_col(ray_t* tbl, int64_t kid, ray_t* col, ray_t* res, ray_t** gdata,
+                                 int64_t gi, int64_t nrows, ray_t* kept) {
+    ray_col_meta_t m;
+    /* an existing typed column keeps its type, as without by: */
+    if (ray_table_col_meta(tbl, kid, &m))
+        return ray_error("type", "update by: a group gives a LIST, which a typed column cannot hold");
+    int64_t gsize = ray_len(gdata[gi * 2 + 1]);
+    if (ray_len(res) != gsize && ray_len(res) != 1) return NULL;   /* the length error */
+    ray_t* out = ray_list_new((int32_t)nrows);
+    if (!out || RAY_IS_ERR(out)) return out ? out : ray_error("oom", NULL);
+    ray_t** d = (ray_t**)ray_data(out);
+    for (int64_t r = 0; r < nrows; r++) { ray_retain(RAY_NULL_OBJ); d[r] = RAY_NULL_OBJ; }
+    out->len = nrows;
+    ray_t** kd = kept ? (ray_t**)ray_data(kept) : NULL;
+    for (int64_t g = 0; g < gi; g++) {
+        ray_t* idx = gdata[g * 2 + 1];
+        int64_t* ix = (int64_t*)ray_data(idx);
+        int64_t n = ray_len(idx);
+        /* the group's own result, or the column that holds its values */
+        ray_t* own = kd && kd[g * 2] != RAY_NULL_OBJ ? kd[g * 2] : NULL;
+        ray_t* src = kd && kd[g * 2 + 1] != RAY_NULL_OBJ ? kd[g * 2 + 1] : col;
+        for (int64_t r = 0; r < n; r++) {
+            int alloc = 0;
+            ray_t* cell = own && ray_is_atom(own) ? own
+                        : own ? collection_elem(own, r, &alloc)
+                              : collection_elem(src, ix[r], &alloc);
+            if (!cell || RAY_IS_ERR(cell)) {   /* never a NULL cell (#1854) */
+                if (alloc) ray_error_free(cell);
+                ray_release(out);
+                return ray_error("oom", NULL);
+            }
+            if (!alloc) ray_retain(cell);
+            ray_release(d[ix[r]]);
+            d[ix[r]] = cell;
+        }
+    }
+    ray_t* idx = gdata[gi * 2 + 1];
+    int64_t* ix = (int64_t*)ray_data(idx);
+    ray_t** cells = (ray_t**)ray_data(res);
+    bool one = ray_len(res) != ray_len(idx);
+    for (int64_t r = 0, n = ray_len(idx); r < n; r++) {
+        ray_t* cell = cells[one ? 0 : r];
+        ray_retain(cell);
+        ray_release(d[ix[r]]);
+        d[ix[r]] = cell;
+    }
+    return out;
+}
+
 /* update by:: a group whose value is a vector neither one value nor as
  * long as the group, `got` values against `gsize` rows.  An output with no
  * effect is read as select reads it, once over the groups, when select
@@ -49734,7 +49897,9 @@ static ray_t* ray_update_on(ray_t* dict, ray_t* tbl, int64_t inplace_sym) {
 
         ray_t* prepared_expr = NULL;
         query_dependency_cache_t dependencies = {0};
+        ray_t* by_kept = NULL;   /* update_by_keep's groups, of one column */
         #define UPDATE_BY_CLEANUP_COLS() do {                                      \
+            if (by_kept) { ray_release(by_kept); by_kept = NULL; }                \
             for (int64_t _ui = 0; _ui < n_updates; _ui++)                          \
                 if (upd_cols[_ui]) ray_release(upd_cols[_ui]);                     \
             if (prepared_expr) { ray_release(prepared_expr); prepared_expr = NULL; } \
@@ -49901,34 +50066,18 @@ static ray_t* ray_update_on(ray_t* dict, ray_t* tbl, int64_t inplace_sym) {
                         out_col->len = nrows2;
                         first_group = 0;
                     }
-                    bool atom = agg_cell || ray_is_atom(agg_result);
-                    if (!atom && !((ray_is_vec(agg_result) || agg_result->type == RAY_LIST) &&
-                                   ray_len(agg_result) == gsize)) {
-                        int64_t got = ray_is_vec(agg_result) || agg_result->type == RAY_LIST ? ray_len(agg_result) : -1;
-                        ray_release(agg_result);
-                        ray_t* sc = update_by_length_col(dict, tbl, dict_elems[d + 1], groups,
+                    ray_t* box_err = NULL;
+                    int64_t got = update_by_box(out_col, agg_result, agg_cell, (int64_t*)ray_data(idx_vec), gsize, &box_err);
+                    ray_release(agg_result);
+                    if (RAY_UNLIKELY(got != -2)) {
+                        ray_t* sc = box_err ? box_err
+                                  : update_by_length_col(dict, tbl, dict_elems[d + 1], groups,
                                                          nrows2, target_list, got, gsize);
                         if (!RAY_IS_ERR(sc)) { ray_release(out_col); out_col = sc; break; }
                         ray_release(out_col);
                         UPDATE_BY_CLEANUP_COLS(); ray_release(groups); ray_release(tbl); DICT_VIEW_CLOSE(updv);
                         return sc;
                     }
-                    ray_t** d = (ray_t**)ray_data(out_col);
-                    int64_t* lidxs = (int64_t*)ray_data(idx_vec);
-                    for (int64_t r = 0; r < gsize; r++) {
-                        int alloc = 0;
-                        ray_t* cell = atom ? agg_result : collection_elem(agg_result, r, &alloc);
-                        if (alloc && (!cell || RAY_IS_ERR(cell))) {   /* never a NULL cell (#1854) */
-                            ray_error_free(cell);                     /* boxed here, owned here */
-                            ray_release(agg_result); ray_release(out_col);   /* both owned here */
-                            UPDATE_BY_CLEANUP_COLS(); ray_release(groups); ray_release(tbl); DICT_VIEW_CLOSE(updv);
-                            return ray_error("oom", NULL);
-                        }
-                        if (!alloc) ray_retain(cell);
-                        ray_release(d[lidxs[r]]);
-                        d[lidxs[r]] = cell;
-                    }
-                    ray_release(agg_result);
                     continue;
                 }
 
@@ -49965,6 +50114,10 @@ static ray_t* ray_update_on(ray_t* dict, ray_t* tbl, int64_t inplace_sym) {
                             UPDATE_BY_CLEANUP_COLS(); ray_release(groups); ray_release(tbl); DICT_VIEW_CLOSE(updv);
                             return ray_error("type", "update by: output `%.*s` group result type %s does not match %s", (int)(ray_sym_str(kid) ? ray_str_len(ray_sym_str(kid)) : 1), ray_sym_str(kid) ? ray_str_ptr(ray_sym_str(kid)) : "?", ray_type_name(rt), ray_type_name(out_type));
                         }
+                        /* each group's own values, in case a later group
+                         * gives a LIST (#2230) */
+                        ray_t* ke = update_by_keep(&by_kept, ngroups, gi, out_col, agg_result, rr > orr);
+                        if (RAY_UNLIKELY(ke != NULL)) { ray_release(agg_result); ray_release(out_col); UPDATE_BY_CLEANUP_COLS(); ray_release(groups); ray_release(tbl); DICT_VIEW_CLOSE(updv); return ke; }
                         if (rr > orr) {
                             ray_t* promoted = update_by_promote(out_col, rt);
                             if (RAY_IS_ERR(promoted)) { ray_release(agg_result); ray_release(out_col); UPDATE_BY_CLEANUP_COLS(); ray_release(groups); ray_release(tbl); DICT_VIEW_CLOSE(updv); return promoted; }
@@ -49976,31 +50129,40 @@ static ray_t* ray_update_on(ray_t* dict, ray_t* tbl, int64_t inplace_sym) {
                 }
                 int64_t* idxs = (int64_t*)ray_data(idx_vec);
                 ray_t* store_err = NULL;
+                ray_t* list_col;
                 if (ray_is_atom(agg_result)) {
-                    for (int64_t r = 0; r < gsize && !store_err; r++) {
-                        ray_t* nc = update_by_store(out_col, idxs[r], agg_result);
-                        if (RAY_IS_ERR(nc)) store_err = nc; else out_col = nc;
-                    }
+                    if (gsize == 1 && out_col->type != RAY_STR)   /* update_by_fill's one row */
+                        store_typed_elem(out_col, idxs[0], agg_result);
+                    else
+                        out_col = update_by_fill(out_col, agg_result, idxs, gsize, &store_err);
                 } else if (ray_is_vec(agg_result) && ray_len(agg_result) == gsize) {
-                    for (int64_t r = 0; r < gsize && !store_err; r++) {
+                    if (gsize == 1) {   /* update_by_scatter's one row, without the call */
                         int alloc = 0;
-                        ray_t* cell = collection_elem(agg_result, r, &alloc);
-                        /* a typed vector's cell is always boxed here (alloc) */
+                        ray_t* cell = collection_elem(agg_result, 0, &alloc);
                         if (RAY_UNLIKELY(!cell || RAY_IS_ERR(cell))) {   /* never a NULL cell stored (#1854) */
                             store_err = cell ? cell : ray_error("oom", NULL);   /* boxed here: owned, answered below */
-                            break;
+                        } else {
+                            ray_t* nc = update_by_store(out_col, idxs[0], cell);
+                            if (alloc) ray_release(cell);
+                            if (RAY_IS_ERR(nc)) store_err = nc; else out_col = nc;
                         }
-                        ray_t* nc = update_by_store(out_col, idxs[r], cell);
-                        if (RAY_IS_ERR(nc)) store_err = nc; else out_col = nc;
-                        if (alloc) ray_release(cell);
+                    } else {
+                        out_col = update_by_scatter(out_col, agg_result, idxs, gsize, &store_err);
                     }
-                } else if (agg_result->type == RAY_LIST) {
-                    /* a boxed per-group result has no typed cell to store */
-                    ray_release(agg_result); ray_release(out_col);
-                    UPDATE_BY_CLEANUP_COLS(); ray_release(groups); ray_release(tbl); DICT_VIEW_CLOSE(updv);
-                    return ray_error("type", "update by: a group gives a LIST, which a typed column cannot hold");
+                } else if (agg_result->type == RAY_LIST &&
+                           (list_col = update_by_list_col(tbl, kid, out_col, agg_result, gdata, gi,
+                                                          nrows2, by_kept)) != NULL) {
+                    /* A new column takes a LIST (#2230); the next groups are
+                     * boxed into it.  NULL: a LIST of another length, the
+                     * length error below. */
+                    ray_release(agg_result);
+                    if (RAY_IS_ERR(list_col)) { ray_release(out_col); UPDATE_BY_CLEANUP_COLS(); ray_release(groups); ray_release(tbl); DICT_VIEW_CLOSE(updv); return list_col; }
+                    ray_release(out_col);
+                    out_col = list_col;
+                    target_list = true;
+                    continue;
                 } else {
-                    int64_t got = ray_is_vec(agg_result) ? ray_len(agg_result) : -1;
+                    int64_t got = ray_is_vec(agg_result) || agg_result->type == RAY_LIST ? ray_len(agg_result) : -1;
                     ray_release(agg_result);
                     ray_t* sc = update_by_length_col(dict, tbl, dict_elems[d + 1], groups,
                                                      nrows2, target_list, got, gsize);
@@ -50017,6 +50179,7 @@ static ray_t* ray_update_on(ray_t* dict, ray_t* tbl, int64_t inplace_sym) {
                 }
             }
 
+            if (by_kept) { ray_release(by_kept); by_kept = NULL; }
             upd_names[upd_i] = kid;
             upd_cols[upd_i] = out_col;
             upd_i++;
