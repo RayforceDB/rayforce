@@ -1,0 +1,31 @@
+;; Under by:, a vector beside an aggregate in an output is matched element
+;; by element to the groups (#2137): one as long as the groups gives each
+;; group its own element, any other length is the length error, and an and
+;; or an or over such an operand follows the same rule.
+(set T (table [k x] (list [1 1 2 2 3 3] [1 2 3 4 5 6])))
+(set T4 (table [k x] (list [1 1 2 2 3 3 4 4] [1 2 3 4 5 6 7 8])))
+(set E (fn [e] (at e 'code)))
+(set G [1 2 3])
+
+;; as long as the groups: read per group, a global, a literal, a parameter
+(at (select {r: (+ G (max x)) from: T by: k}) 'r) -- [3 6 9]
+(at (select {r: (+ [10 20 30] (max x)) from: T by: k}) 'r) -- [12 24 36]
+((fn [V] (at (select {r: (+ V (max x)) from: T by: k}) 'r)) [1 2 3]) -- [3 6 9]
+(at (select {r: (== (+ G (max x)) 6) from: T by: k}) 'r) -- [false true false]
+(at (select {s: (sum x) r: (+ G s) from: T by: k}) 'r) -- [4 9 14]
+(at (select {r: (+ G (max x)) from: T by: {a: k b: k}}) 'r) -- [3 6 9]
+(at (select {r: (+ G (max x)) from: T where: (> x 1) by: k}) 'r) -- [3 6 9]
+
+;; and and or follow it
+(at (select {r: (and true (== (+ G (max x)) 6)) from: T by: k}) 'r) -- [false true false]
+(at (select {r: (or false (== (+ G (max x)) 6)) from: T by: k}) 'r) -- [false true false]
+
+;; any other length: more groups, fewer groups, a table-length vector, one
+;; value, an empty table
+(try (at (select {r: (+ G (max x)) from: T4 by: k}) 'r) E) -- 'length
+(try (at (select {r: (and true (== (+ G (max x)) 6)) from: T4 by: k}) 'r) E) -- 'length
+(try (at (select {r: (or false (== (+ G (max x)) 6)) from: T4 by: k}) 'r) E) -- 'length
+(try (at (select {r: (+ G (max x)) from: T where: (< x 3) by: k}) 'r) E) -- 'length
+(try (at (select {r: (+ [1 1 1 1 1 1] (max x)) from: T by: k}) 'r) E) -- 'length
+(try (at (select {r: (+ [5] (max x)) from: T by: k}) 'r) E) -- 'length
+(try (at (select {r: (+ G (max x)) from: (take T 0) by: k}) 'r) E) -- 'length
