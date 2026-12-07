@@ -1,0 +1,68 @@
+;; #2063: in or not-in whose atom holds a call of a lambda written in place
+;; answers as the call written with that call's twin in its place, the
+;; body with each parameter replaced by its argument, when the call is in
+;; the class #2054 takes (in_lambda_twin): one body built from builtins no
+;; parameter, column or local hides, arguments without an effect, at
+;; most one of them able to raise and that one read first on every path,
+;; a keyless select or update output.  Every other call keeps its answer.
+;; test/gen/in_twin_product.py --spell=atom generates the product;
+;; issue_2063_product.rfl holds 2,000 of its taken cells, each against its
+;; twin in the same run.
+(set t (table [s n k] (list ['x 'b 'ax] [1 2 3] [1 1 2])))
+(set id (fn [z] z))
+(set cnt 0)
+;; the issue's forms
+(at (select {r: (in (id 1) n) from: t}) 'r) -- [true true true]
+(at (select {r: (in ((fn [z] z) 1) n) from: t}) 'r) -- [true true true]
+(at (select {r: (in ((fn [] 1)) n) from: t}) 'r) -- [true true true]
+(at (select {r: (in ((fn [z] z) 1) n) m: n from: t}) 'r) -- [true true true]
+(at (select {r: (in ((fn [z] z) 1) n) from: t where: (> n 1)}) 'r) -- (at (select {r: (in 1 n) from: t where: (> n 1)}) 'r)
+(at (update {r: (in ((fn [z] z) 1) n) from: t where: (> n 1)}) 'r) -- (at (update {r: (in 1 n) from: t where: (> n 1)}) 'r)
+(at (select {r: (not-in ((fn [z] (+ z 1)) 6) n) from: t}) 'r) -- (at (select {r: (not-in (+ 6 1) n) from: t}) 'r)
+(at (select {r: (in (first (list ((fn [z] z) 'x))) s) from: t}) 'r) -- (at (select {r: (in (first (list 'x)) s) from: t}) 'r)
+(at (select {r: (in ((fn [s] s) 'q) s) m: (sum n) from: t}) 'r) -- (at (select {r: (in 'q s) m: (sum n) from: t}) 'r)
+(at (select {r: (in ((fn [v] (first s)) 0) s) from: t}) 'r) -- (at (select {r: (in (first s) s) from: t}) 'r)
+;; a lambda in the atom of a later in, after another in was seen, and
+;; one in the atom beside a lambda outside any atom
+(at (select {a: (in 3 n) r: (in ((fn [z] z) 1) n) from: t}) 'r) -- [true true true]
+(at (update {a: (in 3 n) r: (in ((fn [z] z) 1) n) from: t}) 'r) -- [true true true]
+(at (select {a: ((fn [z] (+ z n)) 1) r: (in ((fn [z] z) 1) n) from: t}) 'r) -- [true true true]
+(at (select {a: (in 3 n) r: ((fn [z] (+ z n)) 1) from: t}) 'r) -- [2 3 4]
+;; two ins, the lambda in the second's atom: the twin of each
+(at (select {a: (in 'q s) r: (in ((fn [] 1)) n) from: t}) 'r) -- (at (select {a: (in 'q s) r: (in 1 n) from: t}) 'r)
+(at (select {r: (and (in 3 n) (in ((fn [z] z) 1) n)) from: t}) 'r) -- (at (select {r: (and (in 3 n) (in 1 n)) from: t}) 'r)
+;; an atom that is a call without a lambda before one with it: an atom is
+;; read for a lambda only once the walk has met a call whose head is a
+;; list, which an update meets after the call of in
+(at (select {a: (in (til 2) n) r: (in ((fn [z] z) 1) n) from: t}) 'r) -- (at (select {a: (in (til 2) n) r: (in 1 n) from: t}) 'r)
+(at (update {a: (in (first [2]) n) r: (in ((fn [z] z) 1) n) from: t where: (> n 1)}) 'r) -- (at (update {a: (in (first [2]) n) r: (in 1 n) from: t where: (> n 1)}) 'r)
+;; an empty list as the atom holds no call: as before
+(at (select {r: (in () n) from: t}) 'r) -- (list [] [] [])
+(at (select {r: (not-in () n) from: t}) 'r) -- (list [] [] [])
+(update {r: (in () n) from: t}) !- length
+(update {r: (not-in () n) from: t}) !- length
+;; an argument that may raise and is read first is taken; a select's
+;; from: is evaluated once, a nested query too
+(at (select {r: (in ((fn [z] z) (first n)) n) from: t}) 'r) -- [true true true]
+(at (select {r: (in ((fn [z w] z) (first n) 2) n) from: t}) 'r) -- [true true true]
+(at (update {r: (in ((fn [z] z) (first n)) n) from: t}) 'r) -- [true true true]
+(try (at (select {r: (in ((fn [z] z) (raise "boom")) n) from: t}) 'r) (fn [e] e)) -- "boom"
+(at (select {r: (in ((fn [v] (first s)) 0) s) from: (select {s: s from: t})}) 'r) -- [true true true]
+;; one unread, read only in a branch, or one of two keeps the call's error
+(try (at (select {r: (in ((fn [z w] z) 1 (raise "boom")) n) from: t}) 'r) (fn [e] e)) -- "boom"
+(try (at (select {r: (in ((fn [z w] (if (> z 0) z w)) 1 (raise "boom")) n) from: t}) 'r) (fn [e] e)) -- "boom"
+(try (at (select {r: (in ((fn [z w] (+ w z)) (raise "first") (raise "second")) n) from: t}) 'r) (fn [e] e)) -- "first"
+;; outside the class: as before
+(set cnt 0)
+(at (select {r: (in ((fn [z] (do (set cnt (+ cnt 10)) z)) 1) n) from: t}) 'r) -- [true false false]
+cnt -- 30
+(set cnt 0)
+(at (select {r: (in ((fn [z] z) (do (set cnt (+ cnt 1)) 1)) n) from: t}) 'r) -- [true false false]
+cnt -- 3
+(at (select {r: (in ((fn [z] (let w z) w) 1) n) from: t}) 'r) -- [true false false]
+(at (select {r: (in ((first (list (fn [z] z))) 1) n) from: t}) 'r) -- [true false false]
+;; a computed head giving the lambda is that lambda written in place (#1815)
+(set L (list (fn [z] z)))
+(at (select {r: (in ((at L 0) 1) n) from: t}) 'r) -- (at (select {r: (in 1 n) from: t}) 'r)
+(at (update {r: (in ((at L 0) 1) n) from: t}) 'r) -- (at (update {r: (in 1 n) from: t}) 'r)
+(at (select {r: (count (in ((fn [z] z) 1) n)) by: k from: t}) 'r) -- [2 1]

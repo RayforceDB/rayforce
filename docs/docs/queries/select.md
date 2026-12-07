@@ -709,6 +709,19 @@ does not read on every path first (or two such), a lambda inside a
 a computed head that holds a lambda literal,
 `((first (list (fn [v] (in v s)))) 'x)`.
 
+A call of a lambda written in place inside the atom of `in` or `not-in`,
+its first argument, is taken in the same class and written as its twin
+([#2063](https://github.com/RayforceDB/rayforce/issues/2063)):
+`(in ((fn [z] z) 1) n)` answers as `(in 1 n)`, `[true true true]`, and
+`(in ((fn [] 1)) n)` too, as a named helper's call `(in (id 1) n)` already
+did. Its errors are its twin's, as above. A call whose body or argument has an effect, an argument that may
+raise and is not read first on every path, a body with a `let`, a
+computed head that holds a lambda literal, `((first (list (fn [z] z))) 1)`,
+and a lambda in the column's place keep their answers. A computed head
+that gives a lambda with nothing captured is that lambda written in place,
+as above: with `L` holding `(fn [z] z)`, `(in ((at L 0) 1) n)` answers as
+`(in 1 n)`.
+
 ### Filtering with `where:`
 
 The `where:` clause accepts any predicate expression. Predicates are pushed down through the DAG for early elimination of rows:
