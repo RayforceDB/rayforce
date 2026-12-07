@@ -533,10 +533,16 @@ ray_t* ray_rowsel_to_indices(ray_t* sel) {
         .nrows        = nrows,
     };
     ray_pool_t* pool = ray_pool_get();
-    if (pool && nrows >= RAY_PARALLEL_THRESHOLD)
+    if (pool && nrows >= RAY_PARALLEL_THRESHOLD) {
         ray_pool_dispatch(pool, rowsel_to_idx_fn, &ctx, (int64_t)n_segs);
-    else
+        /* A cancel skips the tasks, and every caller reads the indices at
+         * once: write them here instead, so none reads an unwritten one.
+         * The query answers cancel at its next check. */
+        if (pool_cancelled(pool))
+            rowsel_to_idx_fn(&ctx, 0, 0, (int64_t)n_segs);
+    } else {
         rowsel_to_idx_fn(&ctx, 0, 0, (int64_t)n_segs);
+    }
 
     ray_release(fo_block);
     return block;

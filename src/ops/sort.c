@@ -1800,6 +1800,9 @@ static bool sort_str_msd_inplace(int64_t* sorted_idx, int64_t nrows,
                                 (size_t)n_live * sizeof(ray_strkey_t));
         if (!keys) return false;
         strsort_build_keys(keys, n_live, sorted_idx, elems, pool, parts);
+        /* A cancel skips the build: the keys hold no row, and every walk
+         * below reads a string through one.  The caller answers cancel. */
+        if (pool_cancelled(pool_p)) { scratch_free(keys_hdr); return true; }
 
         /* --- Vergesort run detection on packed keys. ---
          * Early-aborts on the first inversion (so random input pays O(1)).
@@ -1926,7 +1929,10 @@ static bool sort_str_msd_inplace(int64_t* sorted_idx, int64_t nrows,
                 }
             }
 
-            if (!desc) {
+            /* A cancel skips the scatter: the records hold no row. */
+            if (pool_cancelled(pool_p)) {
+                /* sorted_idx keeps its own rows; the caller answers cancel */
+            } else if (!desc) {
                 /* Scatter row indices back (ASC order, parallel). */
                 strsort_emit_ctx_t ectx = { sorted_idx, keys_sorted };
                 if (go_parallel)
@@ -2803,7 +2809,11 @@ static ray_t* sort_indices_ex(ray_t** cols, uint8_t* descs, uint8_t* nulls_first
                                                          nf_arg, 1, nrows,
                                                          NULL, NULL,
                                                          enum_ranks + k);
-                        if (!sk_idx || RAY_IS_ERR(sk_idx)) { rank_ok = false; break; }
+                        if (!sk_idx || RAY_IS_ERR(sk_idx)) {
+                            if (sk_idx) ray_error_free(sk_idx);   /* a cancel or oom: the outer sort answers its own */
+                            rank_ok = false;
+                            break;
+                        }
                         int64_t* sk_idx_data = (int64_t*)ray_data(sk_idx);
                         uint32_t* r = (uint32_t*)scratch_alloc(&rank_hdrs[k],
                                           (size_t)nrows * sizeof(uint32_t));
@@ -2993,7 +3003,9 @@ static ray_t* sort_indices_ex(ray_t** cols, uint8_t* descs, uint8_t* nulls_first
     }
 
     /* --- Merge sort fallback ------------------------------------------------ */
-    if (!radix_done) {
+    /* A cancel skipped the encode, so the indices are no rows: compare none.
+     * Only a sort of more than 64 rows dispatches. */
+    if (!radix_done && !(nrows > 64 && pool_cancelled(ray_pool_get()))) {
         if (!iota_done)
             for (int64_t i = 0; i < nrows; i++) indices[i] = i;
         /* No default array is built: a NULL nulls_first already means the
@@ -3041,7 +3053,10 @@ static ray_t* sort_indices_ex(ray_t** cols, uint8_t* descs, uint8_t* nulls_first
                 int64_t* src = indices;
                 int64_t* dst = tmp;
 
-                while (run_size < nrows) {
+                /* A cancel skips a dispatched round, leaving its output
+                 * unwritten, and a later round on this thread would merge
+                 * through it: stop.  The check below answers cancel. */
+                while (run_size < nrows && !pool_cancelled(pool)) {
                     int64_t n_pairs = (nrows + 2 * run_size - 1) / (2 * run_size);
                     sort_merge_ctx_t mctx = {
                         .cmp_ctx = &cmp_ctx, .src = src, .dst = dst,
@@ -3065,6 +3080,21 @@ static ray_t* sort_indices_ex(ray_t** cols, uint8_t* descs, uint8_t* nulls_first
     }
 
 str_msd_done:;
+    /* A cancel skips dispatched passes, so sorted_idx is no permutation:
+     * answer cancel rather than hand a caller indices it writes through.
+     * Only a sort of more than 64 rows dispatches (and has the pool). */
+    if (nrows > 64 && pool_cancelled(ray_pool_get())) {
+        if (sorted_keys_out && *sorted_keys_out && keys_hdr_out)
+            scratch_free(*keys_hdr_out);
+        if (sorted_keys_out) *sorted_keys_out = NULL;
+        if (keys_hdr_out) *keys_hdr_out = NULL;
+        for (uint32_t k = 0; k < n_cols; k++)
+            scratch_free(enum_rank_hdrs[k]);
+        scratch_free(enum_rank_hdrs_hdr);
+        scratch_free(radix_itmp_hdr);
+        scratch_free(indices_hdr);
+        return ray_error("cancel", NULL);
+    }
     /* If sorted_keys_out was requested but never set, null it out */
     if (sorted_keys_out && !*sorted_keys_out) {
         *sorted_keys_out = NULL;

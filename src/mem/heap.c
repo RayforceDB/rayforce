@@ -2337,14 +2337,23 @@ ray_t* ray_alloc_admitted(size_t data_size, size_t limit, size_t* charge) {
 }
 
 
-/* Test hook (ray_heap_test_scribble): fresh blocks filled with 0xA5.
+/* Test hook (ray_heap_test_scribble): fresh blocks filled with 0xA5, or
+ * with the 8-byte word ray_heap_test_scribble_word set (0: 0xA5 again).
  * Test/debug objects only: a release ray_alloc carries no trace of it. */
 #ifdef DEBUG
 static _Atomic(bool) g_heap_test_scribble;
+static _Atomic(uint64_t) g_heap_test_scribble_word;
 void ray_heap_test_scribble(bool on) { atomic_store_explicit(&g_heap_test_scribble, on, memory_order_relaxed); }
+void ray_heap_test_scribble_word(uint64_t w) { atomic_store_explicit(&g_heap_test_scribble_word, w, memory_order_relaxed); }
 static inline void heap_test_scribble(ray_t* v, size_t data_size) {
-    if (RAY_UNLIKELY(atomic_load_explicit(&g_heap_test_scribble, memory_order_relaxed)) && v && data_size)
+    if (RAY_UNLIKELY(atomic_load_explicit(&g_heap_test_scribble, memory_order_relaxed)) && v && data_size) {
+        uint64_t w = atomic_load_explicit(&g_heap_test_scribble_word, memory_order_relaxed);
         memset(ray_data(v), 0xA5, data_size);
+        if (w) {
+            uint8_t* p = (uint8_t*)ray_data(v);
+            for (size_t i = 0; i + 8 <= data_size; i += 8) memcpy(p + i, &w, 8);
+        }
+    }
 }
 #else
 static inline void heap_test_scribble(ray_t* v, size_t data_size) { (void)v; (void)data_size; }
