@@ -165,8 +165,12 @@
 (R (select {from: t by: s r: (+ (rank v) (sum (at (select {from: u by: k x: (first (reverse 'v))}) 'x)))})) -- (list [2102 2100 2101] [2100 2101])
 (R (select {from: t by: g r: (+ (at (at (select {from: u by: k x: (first (reverse 'v))}) 'x) 0) (reverse 'v))})) -- (list [720 710 730] [707 705])
 (R (select {from: t by: s r: (+ (at (at (select {from: u by: k x: (first (reverse 'v))}) 'x) 0) (reverse 'v))})) -- (list [720 710 730] [707 705])
-(R (select {from: t by: g r: (+ (rank v) (first (at (select {from: u x: (h2)}) 'x)))})) -- (list [102 100 101] [100 101])
-(R (select {from: t by: s r: (+ (rank v) (first (at (select {from: u x: (h2)}) 'x)))})) -- (list [102 100 101] [100 101])
+;; (h2), a helper with no parameters whose body applies sum to a whole
+;; column verb, answers as its body written in place, once over the column
+;; (#2142): the inner select's x is [3600]
+(R (select {from: t by: g r: (+ (rank v) (first (at (select {from: u x: (h2)}) 'x)))})) -- (list [3602 3600 3601] [3600 3601])
+(R (select {from: t by: s r: (+ (rank v) (first (at (select {from: u x: (h2)}) 'x)))})) -- (list [3602 3600 3601] [3600 3601])
+(R (select {from: t by: g r: (+ (rank v) (first (at (select {from: u x: (sum (reverse v))}) 'x)))})) -- (list [3602 3600 3601] [3600 3601])
 ;; a small inner table under larger outer groups: the outer indices are
 ;; never used to read it (this read past the inner column)
 (set t40 (table [g v] (list (% (til 40) 2) (til 40))))

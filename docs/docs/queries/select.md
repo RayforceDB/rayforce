@@ -510,16 +510,22 @@ takes one arm for every row. A named helper with no parameters is written
 in place too: with one statement, `(s)` with `s` = `(fn [] (sum i))` is `[9]`,
 as `(sum i)` is, and under `by:` in an aggregate it answers as `(sum i)` there;
 with statements before its value, it is written as `(do ...)`, as above, and a
-statement that reads a column runs once over the column. These cases still run
-row by row in a `select`: an `if` whose condition is a lambda call; a named
-helper with no parameters whose body calls `in` or `not-in`, such as `(g)` with
-`g` = `(fn [] (in 'q y))`, which keeps its earlier answer; and a lambda with no
-parameters, in place or named, whose body applies a verb to an aggregate, such
-as `(til (count i))`, `(enlist (count i))` or `(sum (reverse v))`; and a
-named helper with no parameters whose body is a running call, such as `(zp)`
-with `zp` = `(fn [] (prior - i))`, which keeps its earlier `type` error where
-`(prior - i)` written in place reads the whole column
-([#2126](https://github.com/RayforceDB/rayforce/issues/2126),
+statement that reads a column runs once over the column. An `if` whose
+condition is a lambda call, in place or named, with or without parameters,
+takes one arm for every row as the condition written in place does:
+`(if (g) (til 4) i)` with `g` = `(fn [] (== (first y) 'q))` is `i` when the
+first `y` is not `q`. A lambda with no parameters whose body applies a verb to
+an aggregate, or is a running call, answers as its body written in place:
+`(til (count i))` is `[0 1 2 3]`, `(sum (reverse v))` one value, and
+`(prior - i)` or `(msum 2 i)` read the whole (kept) column, or each group's
+rows under `by:`. `(enlist (count i))` in such a helper is the count on every
+row, `[4 4 4 4]`, as its twin with one parameter and `update` give; written
+alone as an output, `(enlist (count i))` is kept as one value, `[4]`
+([#2166](https://github.com/RayforceDB/rayforce/issues/2166)). A named helper
+with no parameters whose body calls `in` or `not-in`, such as `(g)` with
+`g` = `(fn [] (in 'q y))`, still runs row by row and keeps its earlier answer,
+and a lambda given an atom as its parameter list, `(fn 0 ...)`, is left as
+written ([#2126](https://github.com/RayforceDB/rayforce/issues/2126),
 [#2142](https://github.com/RayforceDB/rayforce/issues/2142)).
 
 ```lisp

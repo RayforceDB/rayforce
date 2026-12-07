@@ -86,11 +86,11 @@ cnt -- 5
 (at (select {r: (count (g0)) from: Tk by: k}) 'r) -- [2 2]
 (at (select {r: (sum (g0)) from: Tk by: k}) 'r) -- [0 2]
 ;; a named helper with no parameters whose body is a running call, such as
-;; prior, still runs row by row and keeps dev's error, where its twin with
-;; one parameter and its body give the column's answer: left to #2142
+;; prior, answers as its twin with one parameter and its body, over the
+;; whole column (#2142)
 (set zp (fn [] (prior - i)))
 (set op (fn [w] (prior - i)))
-(select {r: (zp) from: Tk}) !- type
+(at (select {r: (zp) from: Tk}) 'r) -- [0 -2 3 -3]
 (at (select {r: (op 0) from: Tk}) 'r) -- [0 -2 3 -3]
 (at (select {r: (prior - i) from: Tk}) 'r) -- [0 -2 3 -3]
 ;; a statement before the value that reads a column runs once, as the do

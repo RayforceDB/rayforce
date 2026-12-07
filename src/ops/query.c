@@ -8371,8 +8371,17 @@ static _Thread_local bool g_wv_sj_maybe;
 /* `agg`: find, instead of a whole-column verb, an aggregate applied in a
  * helper's body to its argument (#1673); the query's own aggregates do not
  * count, they are classified as written. */
+/* Is `fnv` a lambda (the walk's kind) whose parameter list is an empty
+ * vector, `[]`? */
+__attribute__((noinline, cold))
+static bool wv_no_param_lambda(ray_t* fnv, const wv_scope_t* lex) {
+    ray_t* p = NULL; ray_t* const* b; int64_t nb;
+    if (!fnv || !wv_lambda_value(fnv, lex != NULL || fnv->type == RAY_LAMBDA, &p, &b, &nb)) return false;
+    return p && p->type > 0 && p->len == 0;
+}
+
 static bool expr_nests_whole_verb_in(ray_t* e, ray_t* tbl, int depth, const wv_scope_t* sc, bool agg) {
-    if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len < 2 || depth > WV_MAX_DEPTH) return false;
+    if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len < 1 || depth > WV_MAX_DEPTH) return false;
     ray_t** es = (ray_t**)ray_data(e);
     ray_t* h = es[0];
     ray_t* fnv = NULL;
@@ -8409,6 +8418,11 @@ static bool expr_nests_whole_verb_in(ray_t* e, ray_t* tbl, int depth, const wv_s
             }
         }
     }
+    /* a call with no argument: only a lambda with no parameters (`[]`,
+     * an empty vector), whose body reads the columns by their names (#2142);
+     * a builtin, or a lambda given an atom as its parameter list, is left
+     * as written */
+    if (RAY_UNLIKELY(e->len < 2) && !wv_no_param_lambda(fnv, lex)) return false;
     if (fnv) {
         /* A helper the planner does not inline, whose body reaches a
          * whole-column verb on the same paths over its argument: called with
@@ -32801,8 +32815,31 @@ static bool query_helper_call_hoists(ray_t* e, ray_t* tbl, ray_t* f) {
  * evaluated where it stands: it chooses per row over its arms' whole
  * columns (query_eval_rowwise_if), so a running call in an arm sees the
  * whole table as one written alone does. */
+/* query_running_call_kind's call with no argument: a running call when it
+ * calls a helper with no parameters (`[]`, an empty vector) whose one body
+ * is a running call, as the DAG runs it written in place (#2142); any
+ * other is not looked into, as before. */
+__attribute__((noinline, cold))
+static int query_running_noarg_kind(ray_t* e, ray_t* tbl) {
+    if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len != 1) return -1;
+    ray_t* h = ((ray_t**)ray_data(e))[0];
+    if (!h || h->type != -RAY_SYM || (h->attrs & ATTR_QUOTED) || query_head_col_hides(tbl, h->i64)) return -1;
+    ray_t* fn = ray_env_get_head(h->i64);
+    if (!fn || fn->type != RAY_LAMBDA || LAMBDA_CLOSURE(fn)) return -1;
+    ray_t* bodies = LAMBDA_BODY(fn);
+    ray_t* params = LAMBDA_PARAMS(fn);
+    if (!bodies || bodies->type != RAY_LIST || bodies->len != 1 ||
+        !params || params->type <= 0 || params->len != 0) return -1;
+    ray_t* b = ((ray_t**)ray_data(bodies))[0];
+    if (!b || b->type != RAY_LIST || (b->attrs & ATTR_QUOTED) || b->len < 2) return -1;
+    ray_t* bh = ((ray_t**)ray_data(b))[0];
+    if (!bh || bh->type != -RAY_SYM || (bh->attrs & ATTR_QUOTED)) return -1;
+    return query_running_builtin(ray_env_get_global(bh->i64)) ? 1 : -1;
+}
+
 static int query_running_call_kind(ray_t* e, ray_t* tbl, bool grouped) {
-    if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len < 2) return -1;
+    if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len < 2)
+        return RAY_UNLIKELY(e && e->len == 1) ? query_running_noarg_kind(e, tbl) : -1;
     if (grouped && rw_if_kind(e, tbl)) return 0;
     ray_t* h = ((ray_t**)ray_data(e))[0];
     if (h && h->type == RAY_LIST)                   /* `((fn [x] ...) i)` */
@@ -42191,6 +42228,17 @@ by_dict_done:
                                  ? query_inline_walk(expr, g->table, NULL, 0, 0, &inline_budget, false, &scope)
                                  : NULL;
                         if (!expanded) { ray_retain(expr); expanded = expr; }
+                        /* a helper's body written in place may bring in an
+                         * aggregate of a source column it reads by name,
+                         * such as an if's condition (#2142): reduced once
+                         * over the whole table, as written in place */
+                        if (RAY_UNLIKELY(expanded != expr) && !whole_verb && !one_value &&
+                            select_fallback_has_agg(expanded)) {
+                            select_fallback_prereduce_ctx_t pc2 = { tbl };
+                            ray_t* r2 = select_fallback_prereduce(expanded, &pc2);
+                            if (r2 && !RAY_IS_ERR(r2)) { ray_release(expanded); expanded = r2; }
+                            else if (r2) ray_error_free(r2);
+                        }
                         expr = expanded;
                         ray_t* eval_tbl = scope.table;
                         /* A helper may expose a collection concat that must
