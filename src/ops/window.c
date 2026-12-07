@@ -82,6 +82,10 @@ static inline bool win_keys_differ(ray_t* const* vecs, uint32_t n_keys,
             if (!ray_str_t_eq(&elems[ra], pool, &elems[rb], pool)) return true;
             break;
         }
+        case RAY_GUID:
+            if (memcmp((const uint8_t*)ray_data(col) + ra * 16,
+                       (const uint8_t*)ray_data(col) + rb * 16, 16) != 0) return true;
+            break;
         default: break;
         }
     }

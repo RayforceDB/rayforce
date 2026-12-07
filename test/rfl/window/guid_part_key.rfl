@@ -1,0 +1,28 @@
+;; window form — a GUID part: key: each id is a partition of its own, as
+;; select by: groups them (#2169).
+;;   g : ..3 ..2 ..3 ..1     v : 10 20 30 40
+(set G (table [g v] (list (as 'GUID ["00000000-0000-0000-0000-000000000003" "00000000-0000-0000-0000-000000000002" "00000000-0000-0000-0000-000000000003" "00000000-0000-0000-0000-000000000001"]) [10 20 30 40])))
+(at (window {from: G part: [g] funcs: {s: (sum v)}}) 's) -- [40 20 40 40]
+(at (window {from: G part: [g] funcs: {s: (count v)}}) 's) -- [2 1 2 1]
+(at (window {from: G part: [g] asc: [v] funcs: {s: (first v)}}) 's) -- [10 20 10 40]
+(at (window {from: G part: [g] asc: [v] frame: 'running funcs: {s: (sum v)}}) 's) -- [10 20 40 40]
+(at (select {s: (sum v) from: G by: g}) 's) -- [40 20 40]
+
+;; the lines of #2169: rows 0 and 2 share an id
+(set G3 (table [g v] (list (as 'GUID ["00000000-0000-0000-0000-000000000001" "00000000-0000-0000-0000-000000000002" "00000000-0000-0000-0000-000000000001"]) [1 2 4])))
+(at (window {from: G3 part: [g] funcs: {s: (sum v)}}) 's) -- [5 2 5]
+(at (window {from: G3 part: [g] funcs: {s: (count v)}}) 's) -- [2 1 2]
+(at (window {from: G3 part: [g] asc: [v] funcs: {s: (first v)}}) 's) -- [1 2 1]
+(at (select {s: (sum v) from: G3 by: g}) 's) -- [5 2]
+
+;; beside another key
+(set GK (table [k g v] (list ['x 'y 'x 'x] (at G 'g) [10 20 30 40])))
+(at (window {from: GK part: [k g] funcs: {s: (sum v)}}) 's) -- [40 20 40 40]
+(at (window {from: GK part: [g k] funcs: {s: (sum v)}}) 's) -- [40 20 40 40]
+
+;; a null id is a key of its own
+(set GN (table [g v] (list (as 'GUID ["00000000-0000-0000-0000-000000000003" "" "00000000-0000-0000-0000-000000000003" ""]) [10 20 30 40])))
+(at (window {from: GN part: [g] funcs: {s: (sum v)}}) 's) -- [40 60 40 60]
+
+;; a GUID sort key under a frame is as it was
+(at (window {from: G asc: [g] frame: 'running funcs: {s: (sum v)}}) 's) -- [70 60 100 40]
