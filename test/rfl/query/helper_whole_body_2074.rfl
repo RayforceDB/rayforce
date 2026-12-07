@@ -146,10 +146,16 @@ cnt -- 1
 (set hcol (fn [x] 1 (+ x v)))
 (at (select {v: (+ v 100) r: (hcol 0) from: t}) 'r) -- [1 2 3]
 
-;; a helper with an effect whose value calls another helper: as written
+;; a helper with an effect whose value calls another helper: written, the
+;; inner one inside it (#2092); with a statement naming its parameter, as
+;; written
 (set cnt 0)
 (set he2 (fn [x] (set cnt (+ cnt 1)) (hi1 x)))
-(at (select {r: (he2 v) from: t}) 'r) -- (list [1 9] [2 9] [3 9])
+(at (select {r: (he2 v) from: t}) 'r) -- [1 2 3 9]
+cnt -- 1
+(set cnt 0)
+(set he2x (fn [x] (set cnt (+ cnt (count (enlist x)))) (hi1 x)))
+(at (select {r: (he2x v) from: t}) 'r) -- (list [1 9] [2 9] [3 9])
 cnt -- 3
 ;; a helper held by a parameter or a `let`: called as before, whatever
 ;; globals are bound

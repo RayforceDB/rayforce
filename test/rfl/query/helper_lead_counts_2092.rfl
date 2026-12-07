@@ -116,14 +116,20 @@
 (set f (fn [x] 1 (+ x 100)))
 (set hrb2 (fn [x] (set f (fn [y] 1 (+ y 1))) (+ x 1)))
 (at (select {r: (hrb2 v) q: (f v) from: t}) 'q) -- [2 3 4 5]
-;; a helper with an effect whose value calls a helper with statements:
-;; left as written, alone or beside another call
+;; a helper with an effect whose value calls a helper with statements,
+;; alone or beside another call: written, each statement run once; with a
+;; statement naming its parameter, left as written, and so is the other
+;; call
 (set hn1 (fn [x] 1 (+ x 1)))
 (set hze (fn [x] (set cnt (+ cnt 1)) (hn1 x)))
-(do (set cnt 0) (list (at (select {r: (hze v) from: t}) 'r) cnt)) -- (list [2 3 4 5] 4)
-(set hb (fn [x] (concat x 9)))
+(do (set cnt 0) (list (at (select {r: (hze v) from: t}) 'r) cnt)) -- (list [2 3 4 5] 1)
+(set hzex (fn [x] (set cnt (+ cnt (count (enlist x)))) (hn1 x)))
+(do (set cnt 0) (list (at (select {r: (hzex v) from: t}) 'r) cnt)) -- (list [2 3 4 5] 4)
+(set hb (fn [x] (* x 9)))
 (set hzb (fn [x] (set cnt (+ cnt 1)) (hb x)))
-(do (set cnt 0) (list (at (select {r: (hzb v) q: (hp v) from: t}) 'q) cnt)) -- (list [2 3 4 5] 8)
+(do (set cnt 0) (list (at (select {r: (hzb v) q: (hp v) from: t}) 'q) cnt)) -- (list [2 3 4 5] 2)
+(set hzbx (fn [x] (set cnt (+ cnt (count (enlist x)))) (hb x)))
+(do (set cnt 0) (list (at (select {r: (hzbx v) q: (hp v) from: t}) 'q) cnt)) -- (list [2 3 4 5] 8)
 ;; a caller's local or an earlier output the second call's names would
 ;; read is not captured
 (do (set cnt 0) (list ((fn [cnt] (list cnt (at (select {a: cnt r: (hp v) q: (hp v) from: t}) 'q))) 50) cnt)) -- (list (list 50 [2 3 4 5]) 8)
