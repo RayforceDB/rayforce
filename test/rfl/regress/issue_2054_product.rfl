@@ -3,7 +3,7 @@
 ;; 2000 taken cells of the product, chosen by a fixed hash of their ids,
 ;; each the query with the lambda against the query written with its
 ;; twin, evaluated here: value, effect count and error class.
-;; Regenerate with: python3 test/gen/in_twin_product.py emit
+;; Regenerate with: python3 test/gen/in_twin_product.py --spell=body emit
 ;;   test/rfl/regress/issue_2054_product.rfl 2000
 (set errclass (fn [e] (if (== (type e) 'DICT) (at e 'code) e)))
 (set t (table [s c n k f d i g b p m] (list ['x 'b 'ax] (list "ax" "b" "xa") [1 2 3] [1 1 2] [1.5 0Nf 3.0] [2024.01.01 2024.01.02 0Nd] [1i 0Ni 3i] [1.5e 0Ne 3.0e] [true true true] [2024.01.01D10:00:00.000000000 0Np 2024.01.03D10:00:00.000000000] [10:00:00.000 0Nt 12:00:00.000])))

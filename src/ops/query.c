@@ -7225,7 +7225,14 @@ static inline bool agg_atom_param_shape(ray_t* e) {
  * not walked into).  `want` holds the bits still looked for, `seen` the
  * ones found; the walk ends when none is left. */
 enum { QT_LIST_HEAD = 1, QT_FREE_AGG = 2, QT_IN_ATOM = 4, QT_AGG_ATOM = 8, QT_IN_LAMBDA = 16,
-       QT_WALKED = QT_LIST_HEAD | QT_FREE_AGG | QT_IN_ATOM | QT_IN_LAMBDA };
+       QT_WALKED = QT_LIST_HEAD | QT_FREE_AGG | QT_IN_ATOM | QT_IN_LAMBDA,
+       /* never wanted: the walk has met a call whose head is a list.  A
+        * lambda called in the atom of in or not-in is one (#2063), met by
+        * the atom's walk before the call of in is tested, so an atom is
+        * read for one (in_atoms_test) only after such a call: an atom
+        * with none, the common form, is walked once. */
+       QT_LIST_CALL = 32 };
+
 typedef struct { const int64_t* ids; int64_t nc; ray_t* tbl; unsigned want, seen; int64_t no_in; uint64_t in_mask; } qt_ctx_t;
 
 static inline void qt_saw(qt_ctx_t* c, unsigned bit) { c->seen |= bit; c->want &= ~bit; }
@@ -7268,7 +7275,11 @@ static inline uint64_t in_atom_gate_mask(void) {
 
 __attribute__((noinline))
 static void qt_in_atom(ray_t* h, qt_ctx_t* c) {
-    if (in_atom_head_fn(h, c->tbl)) { qt_saw(c, QT_IN_ATOM); c->in_mask = 0; }
+    if (in_atom_head_fn(h, c->tbl)) {
+        qt_saw(c, QT_IN_ATOM);
+        /* a later call of in may still hold a lambda in its atom */
+        if (!(c->want & QT_IN_LAMBDA)) c->in_mask = 0;
+    }
     else c->no_in = h->i64;   /* the next call it heads asks no more */
 }
 
@@ -7335,12 +7346,12 @@ static bool in_lambda_body_in(ray_t* e, ray_t* tbl, uint64_t mask) {
 
 /* The head `h` of a call, itself a list: a lambda literal whose body calls
  * in or not-in, which query_in_twins may write as its twin? */
-__attribute__((noinline))
 __attribute__((noinline, cold))
 static bool qt_in_lambda_parts(ray_t* h) {
     ray_t *params, *body;
     return in_lambda_parts(h, &params, &body);
 }
+__attribute__((noinline))
 static bool qt_in_lambda(ray_t* h, ray_t* tbl) {
     /* the text first: (fn [..] body), a body that is a call holding one */
     if ((h->attrs & ATTR_QUOTED) || h->len != 3) return false;
@@ -7348,9 +7359,55 @@ static bool qt_in_lambda(ray_t* h, ray_t* tbl) {
     if (!hs[0] || hs[0]->type != -RAY_SYM || hs[0]->i64 != in_lambda_fn_name()) return false;
     ray_t* body = hs[2];
     if (!body || body->type != RAY_LIST) return false;
-    if (RAY_LIKELY(!in_lambda_body_in(body, tbl, in_atom_gate_mask())))
-        return false;
+    if (RAY_LIKELY(!in_lambda_body_in(body, tbl, in_atom_gate_mask()))) return false;
     return qt_in_lambda_parts(h);
+}
+
+/* Is a lambda literal, (fn ...), called anywhere in `e`, the atom of a call
+ * of in or not-in (#2063)?  Its text only, asked of an atom that is a call
+ * once a call whose head is a list is met (in_atoms_test): query_in_twins
+ * may write such a call as its twin. */
+__attribute__((noinline, cold))
+static bool in_atom_calls_fn(ray_t* e) {
+    /* the atom itself as the walk takes every call below it: () holds no
+     * head to read, and a quoted list is data */
+    if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len == 0) return false;
+    ray_t* stk[64];
+    int sp = 0;
+    stk[sp++] = e;
+    int64_t fn = in_lambda_fn_name();
+    while (sp > 0) {
+        ray_t* x = stk[--sp];
+        ray_t** xs = (ray_t**)ray_data(x);
+        ray_t* h = xs[0];
+        if (h && h->type == RAY_LIST && !(h->attrs & ATTR_QUOTED) && h->len == 3) {
+            ray_t* h0 = ((ray_t**)ray_data(h))[0];
+            if (h0 && h0->type == -RAY_SYM && h0->i64 == fn) return true;
+        }
+        for (int64_t i = 0; i < x->len; i++) {
+            ray_t* y = xs[i];
+            if (y && y->type == RAY_LIST && !(y->attrs & ATTR_QUOTED) && y->len > 0) {
+                if (sp == 64) return false;
+                stk[sp++] = y;
+            }
+        }
+    }
+    return false;
+}
+
+/* Is one of the `n` calls `a` (the items of each, a call of three whose
+ * head's bit is set) a call of in or not-in whose atom calls a lambda
+ * literal and whose second argument is a name or a call?  The answer is
+ * the text's. */
+__attribute__((noinline, cold))
+static bool in_atoms_test(ray_t** const* a, int n, ray_t* tbl) {
+    for (int j = 0; j < n; j++) {
+        ray_t** es = a[j];
+        if (es[2] && (es[2]->type == -RAY_SYM || es[2]->type == RAY_LIST) &&
+            in_atom_calls_fn(es[1]) && in_atom_head_fn(es[0], tbl))
+            return true;
+    }
+    return false;
 }
 
 /* Is the call `a` (a list, not quoted) given a column of the walk's table
@@ -7398,6 +7455,7 @@ static bool query_text_scan(ray_t* e, qt_ctx_t* c, int depth) {
     if (h && h->type == -RAY_SYM) {
         if (n == 3 && ((c->in_mask >> ((uint64_t)h->i64 & 63)) & 1)) return query_text_scan_in3(e, c, depth);
     } else if (h && h->type == RAY_LIST && depth <= 32) {
+        c->seen |= QT_LIST_CALL;
         if (c->want & QT_LIST_HEAD) qt_list_head(h, c);
         if ((c->want & QT_IN_LAMBDA) && qt_in_lambda(h, c->tbl)) qt_saw(c, QT_IN_LAMBDA);
     }
@@ -7431,9 +7489,15 @@ static bool query_text_scan_in3(ray_t* e, qt_ctx_t* c, int depth) {
         } else if (x->type == RAY_LIST && !(x->attrs & ATTR_QUOTED) && x->len > 0 && depth < 64) {
             cols |= query_text_scan(x, c, depth + 1);
         }
-        if (i == 1 && h->i64 != c->no_in && (c->want & QT_IN_ATOM) &&
-            (!cols || x->type == RAY_LIST) && es[2] && (es[2]->type == -RAY_SYM || es[2]->type == RAY_LIST))
-            qt_in_atom(h, c);
+        if (i == 1 && h->i64 != c->no_in && (!cols || x->type == RAY_LIST) && es[2] &&
+            (es[2]->type == -RAY_SYM || es[2]->type == RAY_LIST)) {
+            if (c->want & QT_IN_ATOM) qt_in_atom(h, c);
+            /* a lambda called in the atom (#2063): its text is read only
+             * once the walk has met a call whose head is a list */
+            if ((c->seen & QT_LIST_CALL) && x->type == RAY_LIST && (c->want & QT_IN_LAMBDA) &&
+                h->i64 != c->no_in && in_atoms_test(&es, 1, c->tbl))
+                qt_saw(c, QT_IN_LAMBDA);
+        }
     }
     if (!cols && (c->want & QT_FREE_AGG)) qt_free_agg(e, c);
     return cols;
@@ -28662,10 +28726,17 @@ enum { UPD_BY = 1, UPD_SPREAD = 2, UPD_REFOLD = 4, UPD_IN_ATOM = 8, UPD_IN_LAMBD
  * its head up, and `g->no_in` holds the last head found to be neither,
  * which the calls it heads after do not look up again.  Once one is found,
  * UPD_IN_ATOM is set in `g->seen` and the mask cleared, so no head passes
- * the test.  A lambda literal whose body calls in or not-in sets
- * UPD_IN_LAMBDA (query_in_twins writes its twin); the walk looks for both
- * until both are seen (UPD_IN_FOUND). */
-typedef struct { uint64_t mask; int64_t no_in; uint8_t seen; } upd_in_gate_t;
+ * the test under a form update_scan does not enter.  A lambda literal whose
+ * body calls in or not-in, or one called in the atom of in or not-in
+ * (#2063), sets UPD_IN_LAMBDA (query_in_twins writes its twin); the walk
+ * looks for both until both are seen (UPD_IN_FOUND).  The walk meets the
+ * call of in before its atom, so an atom that is a call is kept (`atoms`,
+ * `natoms`) and read (in_atoms_test) only when the walk meets a call whose
+ * head is a list, which a lambda called in it is: an atom with none, the
+ * common form, costs the store of it.  Each kept atom is read once; past
+ * IN_ATOMS_CAP, an atom is read when it is met. */
+enum { IN_ATOMS_CAP = 8 };
+typedef struct { uint64_t mask; int64_t no_in; uint8_t seen, natoms; ray_t** atoms[IN_ATOMS_CAP]; } upd_in_gate_t;
 #define UPD_IN_FOUND(g) ((g)->seen == UPD_IN_BOTH)
 __attribute__((noinline))
 static bool update_in_call(ray_t** el, ray_t* tbl, upd_in_gate_t* g) {
@@ -28680,18 +28751,43 @@ static bool update_in_call(ray_t** el, ray_t* tbl, upd_in_gate_t* g) {
     return false;
 }
 
+/* update_in_try past IN_ATOMS_CAP kept calls: the atom is read now. */
+__attribute__((noinline, cold))
+static void update_in_try_full(ray_t** el, ray_t* tbl, upd_in_gate_t* g) {
+    if (in_atoms_test(&el, 1, tbl)) g->seen |= UPD_IN_LAMBDA;
+    if (!(g->seen & UPD_IN_ATOM)) (void)update_in_call(el, tbl, g);
+}
+
 /* The rest of the test of a call of three whose head's bit is set. */
 __attribute__((noinline))
 static void update_in_try(ray_t** el, ray_t* tbl, upd_in_gate_t* g) {
-    if (!(g->seen & UPD_IN_ATOM) && el[0]->i64 != g->no_in && el[1] && el[2] && (el[2]->type == -RAY_SYM || el[2]->type == RAY_LIST))
-        (void)update_in_call(el, tbl, g);
+    if (el[0]->i64 == g->no_in || !el[1] || !el[2] || (el[2]->type != -RAY_SYM && el[2]->type != RAY_LIST)) return;
+    /* a lambda called in the atom (#2063): the atom is kept, its text read
+     * when the walk meets a call whose head is a list */
+    if (!(g->seen & UPD_IN_LAMBDA) && el[1]->type == RAY_LIST) {
+        if (__builtin_expect(g->natoms >= IN_ATOMS_CAP, 0)) { update_in_try_full(el, tbl, g); return; }
+        g->atoms[g->natoms++] = el;
+    }
+    if (!(g->seen & UPD_IN_ATOM)) (void)update_in_call(el, tbl, g);
 }
 
+static void update_in_lambda(ray_t* h, ray_t* tbl, upd_in_gate_t* g);
+/* update_in_lambda with atoms kept: they are read first, once. */
+__attribute__((noinline, cold))
+static void update_in_lambda_atoms(ray_t* h, ray_t* tbl, upd_in_gate_t* g) {
+    int n = g->natoms;
+    g->natoms = 0;
+    if (in_atoms_test(g->atoms, n, tbl)) g->seen |= UPD_IN_LAMBDA;
+    else update_in_lambda(h, tbl, g);
+}
 /* The head `h` of a call, a list: a lambda literal whose body calls in or
- * not-in marks the update (query_in_twins). */
+ * not-in marks the update (query_in_twins), after the atoms kept, which a
+ * lambda called in one is met after. */
 __attribute__((noinline, cold))
 static void update_in_lambda(ray_t* h, ray_t* tbl, upd_in_gate_t* g) {
-    if (!(g->seen & UPD_IN_LAMBDA) && qt_in_lambda(h, tbl)) g->seen |= UPD_IN_LAMBDA;
+    if (g->seen & UPD_IN_LAMBDA) return;
+    if (__builtin_expect(g->natoms != 0, 0)) { update_in_lambda_atoms(h, tbl, g); return; }
+    if (qt_in_lambda(h, tbl)) g->seen |= UPD_IN_LAMBDA;
 }
 
 /* The bit test of one call `e` (a list, not quoted, not empty). */
@@ -28900,7 +28996,8 @@ static ray_t* fv_bind_ex(ray_t* dict, ray_t* tbl, bool aliases, ray_t** work, un
     fv_cols_t fc = { .aliases = al };
     ray_t* engine = NULL;
     ray_t* err = NULL;
-    upd_in_gate_t in_gate = { .mask = uflags ? in_atom_gate_mask() : 0, .no_in = -1, .seen = 0 };
+    upd_in_gate_t in_gate;   /* member by member: `atoms` is written before it is read */
+    in_gate.mask = uflags ? in_atom_gate_mask() : 0; in_gate.no_in = -1; in_gate.seen = 0; in_gate.natoms = 0;
     for (int64_t i = 0; i < nd && !err; i++) {
         int64_t kid = sym_cell_runtime_id(keys, i);
         if (uflags && kid == rid[2]) *uflags |= UPD_BY;
@@ -30355,17 +30452,23 @@ static ray_t* in_lambda_twin(ray_t* e, ray_t* tbl) {
 }
 
 /* `e`, an output, with each call of the class written as its twin, the
- * arguments first; `e` itself (retained) when none is.  *n counts them. */
-static ray_t* in_lambda_walk(ray_t* e, ray_t* tbl, int* n, int depth) {
+ * arguments first; `e` itself (retained) when none is.  *n counts them.
+ * Taken: a call whose body calls in or not-in (#2054), and any call inside
+ * the atom, the first argument, of a call of in or not-in (`atom`, #2063),
+ * whose twin is then the atom that call stands for. */
+static ray_t* in_lambda_walk(ray_t* e, ray_t* tbl, int* n, int depth, bool atom) {
     if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len == 0 || depth > 32) {
         if (e) ray_retain(e);
         return e;
     }
     ray_t** el = (ray_t**)ray_data(e);
     if (walk_keeps_form(el[0])) { ray_retain(e); return e; }
+    /* a call of in or not-in: its first argument is the atom */
+    bool member = e->len == 3 && el[0] && el[0]->type == -RAY_SYM &&
+                  ((in_atom_gate_mask() >> ((uint64_t)el[0]->i64 & 63)) & 1) && in_atom_head_fn(el[0], tbl);
     ray_t* out = NULL;
     for (int64_t i = 1; i < e->len; i++) {
-        ray_t* c = in_lambda_walk(el[i], tbl, n, depth + 1);
+        ray_t* c = in_lambda_walk(el[i], tbl, n, depth + 1, atom || (member && i == 1));
         if (!c || RAY_IS_ERR(c)) { if (out) ray_release(out); return c ? c : ray_error("oom", NULL); }
         if (!out && c != el[i]) {
             out = ray_list_new((int32_t)e->len);
@@ -30377,7 +30480,7 @@ static ray_t* in_lambda_walk(ray_t* e, ray_t* tbl, int* n, int depth) {
     }
     if (out) out->attrs = e->attrs;
     ray_t* call = out ? out : e;
-    if (el[0] && el[0]->type == RAY_LIST && qt_in_lambda(el[0], tbl)) {
+    if (el[0] && el[0]->type == RAY_LIST && (atom || qt_in_lambda(el[0], tbl))) {
         ray_t* twin = in_lambda_twin(call, tbl);
         if (twin) {
             if (out) ray_release(out);
@@ -30411,7 +30514,7 @@ static ray_t* query_in_twins(ray_t* dict, ray_t* tbl, bool update) {
         int64_t kid = sym_cell_runtime_id(keys, i);
         if (select_clause_key(rid, kid)) continue;
         int n = 0;
-        ray_t* w = in_lambda_walk(((ray_t**)ray_data(vals))[i], tbl, &n, 0);
+        ray_t* w = in_lambda_walk(((ray_t**)ray_data(vals))[i], tbl, &n, 0, false);
         if (!w || RAY_IS_ERR(w)) { if (engine) ray_release(engine); return w ? w : ray_error("oom", NULL); }
         if (n == 0) { ray_release(w); continue; }
         if (!engine) { engine = dict; ray_retain(engine); }
@@ -35978,8 +36081,9 @@ static ray_t* ray_select_body(ray_t** args, int64_t n, unsigned plan,
     /* A lambda literal or an atom's membership in a column: one test of
      * the scan's two bits, so a query with neither pays dev's one. */
     if (qt_seen & (QT_IN_LAMBDA | QT_IN_ATOM)) {
-        /* A lambda literal whose body calls in or not-in, its twin (#2054):
-         * the select run again as written with the twins. */
+        /* A lambda literal whose body calls in or not-in, or one called
+         * beside a call of in or not-in with an atom, its twin (#2054,
+         * #2063): the select run again as written with the twins. */
         if (__builtin_expect((qt_seen & QT_IN_LAMBDA) != 0, 0)) {
             ray_t* engine = query_in_twins(dict, tbl, false);
             if (engine) {
