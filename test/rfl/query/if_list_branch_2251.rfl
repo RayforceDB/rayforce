@@ -1,0 +1,55 @@
+;; #2251: an if whose branch is a lag or lead of a LIST column, in a select
+;; or an update, answers as the direct call does.  The LIST has no typed
+;; fill, so the if declines the typed column and falls back; the typed path
+;; read the cells' pointers as numbers.
+
+(set T (table [k v l] (list ['a 'a 'b] [1 2 3] (list [1 2] "two" 'three))))
+(set L (at T 'l))
+(set Lag (lag L))
+(set Lead (lead L))
+
+;; the direct calls this answers as
+(if true (lag L) 0) -- Lag
+(if false 0 (lead L)) -- Lead
+
+;; a condition of one value, either branch, select and update
+(at (select {p: (if true (lag l) v) from: T}) 'p) -- Lag
+(at (select {p: (if true (lead l) v) from: T}) 'p) -- Lead
+(at (select {p: (if false v (lag l)) from: T}) 'p) -- Lag
+(at (select {p: (if true (lag l) 0) from: T}) 'p) -- Lag
+(at (select {p: (if false 'x (lead l)) from: T}) 'p) -- Lead
+(at (update {p: (if true (lag l) v) from: T}) 'p) -- Lag
+(at (update {p: (if false v (lead l)) from: T}) 'p) -- Lead
+(at (select {p: (if true (lag (lead l)) v) from: T}) 'p) -- (lag Lead)
+(at (select {p: (if true (lag l) v) from: T where: (> v 1)}) 'p) -- (list null "two")
+(type (at (select {p: (if true (lag l) v) from: (take T 0)}) 'p)) -- 'LIST
+
+;; the arm not taken is a value of the data, never a pointer
+(at (select {p: (if false (lag l) v) from: T}) 'p) -- [1 2 3]
+(at (update {p: (if false (lead l) v) from: T}) 'p) -- [1 2 3]
+
+;; a condition per row takes each row's cell of the whole-column lag
+(at (update {p: (if (> v 1) (lag l) v) from: T}) 'p) -- (list 1 [1 2] "two")
+(at (update {p: (if (> v 1) v (lead l)) from: T}) 'p) -- (list "two" 2 3)
+
+;; under by:, each group's rows; update by: cannot store a LIST group
+(at (select {p: (if true (lag l) v) from: T by: k}) 'p) -- (list (list null [1 2]) (list "two"))
+(update {p: (if true (lag l) v) from: T by: k}) !- type
+
+;; a BOOL literal condition reads only the branch it takes: an atom
+;; taken beside a lag or lead stays on the planned route, as before (#2251)
+(at (select {p: (if true 'x (lag l)) from: T by: k}) 'p) -- (list ['x 'x] ['x])
+(at (select {p: (if false (lead l) 0) from: T by: k}) 'p) -- (list [0 0] [0])
+(at (select {p: (if true 'x (lag l)) from: T}) 'p) -- ['x 'x 'x]
+
+;; first and last of a LIST give one cell, not the column's cells, and keep
+;; their route
+(at (update {p: (if (> v 2) v (first l)) from: T by: k}) 'p) -- [1 2 3]
+(at (update {p: (if (> v 2) (first l) "q") from: T where: (> v 1)}) 'p) -- ["" "q" "two"]
+(at (select {p: (if true (first l) v) from: T}) 'p) -- [1 2]
+
+;; a string taken over no rows kept by where: is the empty STR column, as
+;; beside a lag it was before; beside the column itself it raised domain
+(type (at (select {p: (if (> (count v) 2) (lag l) "q") from: T where: (> v 100)}) 'p)) -- 'STR
+(at (select {p: (if (> (count v) 2) l "q") from: T where: (> v 100)}) 'p) -- (at (select {p: (if (> (count v) 2) v "q") from: T where: (> v 100)}) 'p)
+(type (at (select {p: (if (> (count v) 2) l "q") from: T where: (> v 100)}) 'p)) -- 'STR

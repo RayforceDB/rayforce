@@ -758,6 +758,24 @@ static bool if_branch_is_list_scan(ray_graph_t* g, ray_op_t* b) {
     return ray_table_col_meta(g->table, ext->sym, &m) && m.type == RAY_LIST;
 }
 
+/* Is `b` a lag or lead of a LIST column (of a chain of them), which carries
+ * the column's cells into other rows (#2251)? */
+static bool if_branch_is_list_shift(ray_graph_t* g, ray_op_t* b) {
+    if (!b || (b->opcode != OP_LAG && b->opcode != OP_LEAD)) return false;
+    while (b && (b->opcode == OP_LAG || b->opcode == OP_LEAD) && b->arity == 1)
+        b = &g->nodes[b->in_id[0]];
+    return if_branch_is_list_scan(g, b);
+}
+
+/* The value of node `id` if it is a BOOL literal: 1 or 0; else -1. */
+static int if_const_bool(ray_graph_t* g, uint32_t id) {
+    ray_op_t* b = &g->nodes[id];
+    if (b->opcode != OP_CONST) return -1;
+    ray_op_ext_t* bx = find_ext(g, id);
+    if (!bx || !bx->literal || bx->literal->type != -RAY_BOOL) return -1;
+    return bx->literal->b8 ? 1 : 0;
+}
+
 /* Is node `id` a bare null atom literal (`0N`, `0Nf`, `0Ni`, ...)? */
 static bool if_const_null_atom(ray_graph_t* g, uint32_t id) {
     ray_op_t* b = &g->nodes[id];
@@ -814,6 +832,14 @@ ray_op_t* ray_if(ray_graph_t* g, ray_op_t* cond, ray_op_t* then_val, ray_op_t* e
      * No fill exists for ragged cells: decline so the projection falls back. */
     if (if_branch_is_list_scan(g, then_val) || if_branch_is_list_scan(g, else_val))
         return NULL;
+    /* A lag or lead of one carries the same cells (#2251), with the LIST
+     * type.  A BOOL literal condition reads only the branch it takes. */
+    if (RAY_UNLIKELY(tt == RAY_LIST || et == RAY_LIST)) {
+        int c = if_const_bool(g, cond_id);
+        if ((c != 0 && if_branch_is_list_shift(g, then_val)) ||
+            (c != 1 && if_branch_is_list_shift(g, else_val)))
+            return NULL;
+    }
     /* IF preserves string types: promote() handles RAY_STR (wins over SYM);
      * SYM override only applies when neither side is RAY_STR */
     if (out_type != RAY_STR &&
