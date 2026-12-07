@@ -23429,8 +23429,9 @@ ray_t* ray_select_fn(ray_t** args, int64_t n) {
 /* The RAY_WIN_* kind of the function a window's `(fn col)` names: by the
  * aggregate the name holds (agg_kernel_of_fn), as a select's aggregates are
  * judged (#1814), so an alias of sum windows as sum and a name rebound to
- * another function does not.  Only the 7 spec-exposed kernels are reachable:
- * min/max/sum/avg/count/first/last.  255 when it holds none of them. */
+ * another function does not.  The kernels reachable are the seven
+ * aggregates, min/max/sum/avg/count/first/last, and rank.  255 when it
+ * holds none of them. */
 static uint8_t win_kind_from_fn(int64_t sym_id) {
     switch (resolve_agg_opcode(sym_id)) {
     case OP_SUM:   return RAY_WIN_SUM;
@@ -23440,8 +23441,15 @@ static uint8_t win_kind_from_fn(int64_t sym_id) {
     case OP_LAST:  return RAY_WIN_LAST_VALUE;
     case OP_COUNT: return RAY_WIN_COUNT;
     case OP_FIRST: return RAY_WIN_FIRST_VALUE;
-    default:       return 255;
+    default:       break;
     }
+    /* rank is no aggregate: it is known by the builtin the name holds, as
+     * the aggregates above are, and the window calls that builtin over each
+     * partition's rows. */
+    ray_t* fn = agg_head_fn(sym_id);
+    if (fn && fn->type == RAY_UNARY &&
+        (ray_unary_fn)(uintptr_t)fn->i64 == ray_rank_fn) return RAY_WIN_FN_RANK;
+    return 255;
 }
 
 /* Which way a window's clause sorts by the columns it names: 0 ascending
@@ -23688,6 +23696,13 @@ ray_t* ray_window_fn(ray_t** args, int64_t n) {
             DICT_VIEW_CLOSE(fv); scratch_free(outname_hdr); scratch_free(funcs_hdr); scratch_free(order_hdr); scratch_free(part_hdr);
             ray_graph_free(g); ray_release(tbl);
             return ray_error("domain", "window: first/last require asc: or desc:");
+        }
+        /* rank takes one argument, as the builtin it calls does */
+        if (kind == RAY_WIN_FN_RANK && ray_len(val_expr) != 2) {
+            DICT_VIEW_CLOSE(fv); scratch_free(outname_hdr); scratch_free(funcs_hdr); scratch_free(order_hdr); scratch_free(part_hdr);
+            ray_graph_free(g); ray_release(tbl);
+            return ray_error("arity", "window: %s takes one column, got %lld arguments",
+                             ray_str_ptr(fn_s), (long long)ray_len(val_expr) - 1);
         }
         func_kinds[fi]  = kind;
         func_params[fi] = 0;
