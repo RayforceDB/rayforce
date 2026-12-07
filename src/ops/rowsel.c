@@ -29,6 +29,7 @@
 #include "ops/rowsel.h"
 #include "ops/ops.h"
 #include "core/pool.h"
+#include "ops/internal.h"   /* pool_cancelled */
 
 #include <stdint.h>
 #include <stdbool.h>
@@ -154,10 +155,18 @@ ray_t* ray_rowsel_from_pred(ray_t* pred) {
         .popcount  = popcount,
     };
     ray_pool_t* pool = ray_pool_get();
-    if (pool && nrows >= RAY_PARALLEL_THRESHOLD)
+    if (pool && nrows >= RAY_PARALLEL_THRESHOLD) {
         ray_pool_dispatch(pool, rowsel_pass1_fn, &p1, (int64_t)n_segs);
-    else
+        /* A cancelled dispatch skips its tasks: the counts it left unwritten
+         * are whatever the block held, and a selection built from them
+         * sends its readers to rows that are not there. */
+        if (pool_cancelled(pool)) {
+            ray_release(pop_block);
+            return ray_error("cancel", NULL);
+        }
+    } else {
         rowsel_pass1_fn(&p1, 0, 0, (int64_t)n_segs);
+    }
 
     /* Single sweep: classify each segment and accumulate both
      * total_pass (ALL + MIX rows, for meta) and idx_count (MIX rows
@@ -227,10 +236,16 @@ ray_t* ray_rowsel_from_pred(ray_t* pred) {
             .seg_offsets = seg_offsets,
             .idx         = ray_rowsel_idx(block),
         };
-        if (pool && nrows >= RAY_PARALLEL_THRESHOLD)
+        if (pool && nrows >= RAY_PARALLEL_THRESHOLD) {
             ray_pool_dispatch(pool, rowsel_pass2_fn, &p2, (int64_t)n_segs);
-        else
+            if (pool_cancelled(pool)) {   /* idx[] not written: see pass 1 */
+                ray_release(pop_block);
+                ray_release(block);
+                return ray_error("cancel", NULL);
+            }
+        } else {
             rowsel_pass2_fn(&p2, 0, 0, (int64_t)n_segs);
+        }
     }
 
     ray_release(pop_block);

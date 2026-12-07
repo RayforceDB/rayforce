@@ -152,6 +152,9 @@ void ray_rowsel_release(ray_t* block);
  *     none-pass case (zero-length idx, all flags NONE).
  *   - An `oom` error when a buffer fails to allocate: never NULL, which
  *     would keep every row (#1818).
+ *   - A `cancel` error when the query is cancelled at either pass's
+ *     dispatch: its skipped tasks leave the counts or the positions
+ *     unwritten.
  *
  * The build runs in two parallel passes when nrows is large enough
  * to benefit (>= RAY_PARALLEL_THRESHOLD): pass 1 computes per-segment
