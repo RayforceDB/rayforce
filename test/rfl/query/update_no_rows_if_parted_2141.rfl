@@ -1,0 +1,24 @@
+;; @requires: posix
+;; An update over a parted table with no rows writes an existing column
+;; with an `if` run row by row as its rows do (#2141): the column keeps its
+;; type, and arms it does not take raise the rows' type error.  The
+;; partitioned shape takes the update's route without where:, which types
+;; the column by its base type.
+(.sys.exec "rm -rf /tmp/rfl_upd_no_rows_if_2141 /tmp/rfl_upd_no_rows_if_2141r")
+(set D (table [i s] (list [1 2 3] ['x 'y 'z])))
+(.db.splayed.set "/tmp/rfl_upd_no_rows_if_2141/2024.01.01/t/" (take D 0))
+(.db.splayed.set "/tmp/rfl_upd_no_rows_if_2141/2024.01.02/t/" (take D 0))
+(set P (.db.parted.get "/tmp/rfl_upd_no_rows_if_2141/" 't))
+(.db.splayed.set "/tmp/rfl_upd_no_rows_if_2141r/2024.01.01/t/" D)
+(set Q (.db.parted.get "/tmp/rfl_upd_no_rows_if_2141r/" 't))
+(count P) -- 0
+;; the rows
+(at (update {i: (if (not s) 1 0) from: Q}) 'i) -- [0 0 0]
+(update {i: (if (asc i) 1.5 0) from: Q}) !- type
+;; no rows: the column empty and of its type, or the rows' error
+(count (update {i: (if (not s) 1 0) from: P})) -- 0
+(type (at (update {i: (if (not s) 1 0) from: P}) 'i)) -- 'I64
+(update {i: (if (asc i) 1.5 0) from: P}) !- type
+(update {i: (list) from: Q}) !- length
+(update {i: (list) from: P}) !- length
+(.sys.exec "rm -rf /tmp/rfl_upd_no_rows_if_2141 /tmp/rfl_upd_no_rows_if_2141r")

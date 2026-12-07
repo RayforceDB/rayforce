@@ -44810,6 +44810,114 @@ static bool update_widens(int8_t ct, int8_t vt) {
     }
 }
 
+/* The error each row of `tbl` (no rows) would raise in the `if` `expr`
+ * before its value is stored, as a query over no rows raises it (#2052):
+ * the first condition, which every row evaluates before its arm, run over
+ * one row of ones (zero_rows_table), as the per-row pass runs it over each
+ * row; an error that follows from the types (empty_input_err_raises), such
+ * as a builtin refusing the cell's type or an unbound name.  Over a column
+ * of lists the row holds no cell of the rows' type, so only a name or an
+ * arity error is the rows' (as select_norows_probe takes it).  Any other
+ * error is dropped with the VM's state (empty_probe_err_drop), so no later
+ * `try` sees it.  *probed: whether the condition was run; it is not when
+ * it has an effect, reads a value as a key or chooses by a value
+ * (empty_probe_row_safe), or no such row can be built. */
+static ray_t* update_no_rows_row_err(ray_t* expr, ray_t* tbl, bool* probed) {
+    *probed = false;
+    ray_t* c = ((ray_t**)ray_data(expr))[1];   /* not-a-table */
+    /* An effect the row-safe walk lets through, such as a print in a
+     * lambda given to map, is not run for a row that does not exist. */
+    if (!empty_probe_effect_free(c) || !empty_probe_row_safe(c, tbl)) return NULL;
+    int64_t nc = ray_table_ncols(tbl);
+    if (nc <= 0) return NULL;
+    ray_t* hdr = NULL;
+    int64_t* names = (int64_t*)scratch_alloc(&hdr, (size_t)nc * sizeof(int64_t));
+    if (!names) return NULL;
+    for (int64_t k = 0; k < nc; k++) names[k] = ray_table_col_name(tbl, k);
+    bool was = ray_sym_freeze(true);
+    ray_t* one = zero_rows_table(tbl, names, nc, 1);
+    scratch_free(hdr);
+    ray_t* r = NULL;
+    if (one && !RAY_IS_ERR(one)) {
+        *probed = true;
+        r = eval_expr_per_row(c, one, 1);
+    }
+    ray_sym_freeze(was);
+    if (one) { if (RAY_IS_ERR(one)) empty_probe_err_drop(one); else ray_release(one); }
+    if (!r) return NULL;
+    if (!RAY_IS_ERR(r)) { ray_release(r); return NULL; }
+    bool raises = expr_reads_untyped_col(c, tbl)
+        ? !strcmp(ray_err_code(r), "name") || !strcmp(ray_err_code(r), "arity")
+        : empty_input_err_raises(r);
+    if (raises) return r;
+    empty_probe_err_drop(r);
+    return NULL;
+}
+
+/* Over no rows, a value that is the empty list `v` (owned) written to an
+ * existing typed column (type ct) answers as the same update over rows
+ * (#2141):
+ * - an expression that reads no column gives the same empty list over
+ *   rows, where it has no value for them: the rows' `length` error;
+ * - an `if` with a fallback that the evaluator runs row by row
+ *   (rw_if_chain_kind) gives no row's value, so the column keeps its type
+ *   and holds no row.  Its arms are typed first, as the planned `if` types
+ *   them before a row is read, after the error the rows would raise
+ *   evaluating it (update_no_rows_row_err): arms with no common type raise the
+ *   planner's `type` error, and an arm of a type the column does not take
+ *   raises the column's; a null arm is of its own type, as the row taking
+ *   it stores it.  An arm that reads a column has a type only a row tells,
+ *   so it is not checked; a condition whose error needs a row raises nothing (#2164).
+ * NULL for any other value, and for an `if` with an arm the planner cannot
+ * type or without a fallback (whose fallback it does not type): those keep
+ * update_conform's error. */
+__attribute__((noinline, cold))
+static ray_t* update_no_rows_if(ray_t* expr, ray_t* tbl, ray_t* v, int8_t ct) {
+    if (!v || v->type != RAY_LIST || v->len != 0 || ct <= 0 || ct == RAY_LIST ||
+        !expr || !tbl || tbl->type != RAY_TABLE)
+        return NULL;
+    if (!rw_if_chain_kind(expr, tbl)) {
+        if (!expr_reads_no_column(expr, tbl)) return NULL;
+        ray_release(v);
+        return ray_error("length", "update: an empty list has no value for the rows of a %s column",
+                         ray_type_name(ct));
+    }
+    if (expr->len & 1) return NULL;   /* no fallback */
+    /* the rows' own error first, as each row raises it before its value
+     * is stored: a condition's type error, an unbound name */
+    bool probed;
+    ray_t* rerr = update_no_rows_row_err(expr, tbl, &probed);
+    if (rerr) { ray_release(v); return rerr; }
+    if (!probed) return NULL;   /* a condition not run keeps the error */
+    ray_t** es = (ray_t**)ray_data(expr);
+    bool row_arm = false;
+    for (int64_t i = 2; i < expr->len; i++) {
+        if ((i & 1) && i != expr->len - 1) continue;   /* a condition */
+        ray_t* arm = es[i];
+        if (!expr_reads_no_column(arm, tbl)) { row_arm = true; continue; }
+        bool nul;
+        if (!rowif_arm_type(arm, tbl, &nul)) return NULL;
+    }
+    int8_t a = 0, b = 0;
+    if (!row_arm) rowif_arm_mix(es, expr->len, tbl, &a, &b);
+    if (a) {
+        ray_release(v);
+        return ray_error("type", "if: branches mix %s and %s", ray_type_name(a), ray_type_name(b));
+    }
+    for (int64_t i = 2; i < expr->len; i++) {
+        if (((i & 1) && i != expr->len - 1) || !expr_reads_no_column(es[i], tbl)) continue;
+        bool nul;
+        int8_t t = rowif_arm_type(es[i], tbl, &nul);
+        if (!t || t == ct || update_widens(ct, t)) continue;
+        ray_release(v);
+        return ray_error("type", "update: expression type %s does not match %s column",
+                         ray_type_name(t), ray_type_name(ct));
+    }
+    ray_release(v);
+    ray_t* w = ray_vec_new(ct, 0);
+    return w ? w : ray_error("oom", NULL);
+}
+
 /* `v` (owned: an atom or a vector) as a value of the column type ct, or the
  * type error.  The value is consumed either way. */
 static ray_t* update_conform(ray_t* v, int8_t ct) {
@@ -45890,7 +45998,10 @@ static ray_t* ray_update_on(ray_t* dict, ray_t* tbl, int64_t inplace_sym) {
                 }
                 /* The column keeps its type (#1458): a widening is stored at
                  * it, any other type (F64 into I64 included) is an error. */
-                expr_vec = update_conform(expr_vec, ct);
+                if (RAY_UNLIKELY(nrows == 0 && expr_vec->type == RAY_LIST)) {
+                    ray_t* nv = update_no_rows_if(update_expr, tbl, expr_vec, ct);
+                    expr_vec = nv ? nv : update_conform(expr_vec, ct);
+                } else expr_vec = update_conform(expr_vec, ct);
                 if (RAY_IS_ERR(expr_vec)) { ray_release(new_col); ray_release(result); ray_release(mask_vec); ray_release(tbl); DICT_VIEW_CLOSE(updw); return expr_vec; }
 
                 /* A LIST column: a boxed list, each kept row taking its cell
@@ -46226,7 +46337,11 @@ static ray_t* ray_update_on(ray_t* dict, ray_t* tbl, int64_t inplace_sym) {
             }
             /* The column keeps its type (#1458): a widening is stored at it,
              * any other type is an error. */
-            expr_vec = update_conform(expr_vec, RAY_IS_PARTED(oct) ? (int8_t)RAY_PARTED_BASETYPE(oct) : oct);
+            int8_t bct = RAY_IS_PARTED(oct) ? (int8_t)RAY_PARTED_BASETYPE(oct) : oct;
+            if (RAY_UNLIKELY(expr_vec->type == RAY_LIST && ray_table_nrows(tbl) == 0)) {
+                ray_t* nv = update_no_rows_if(update_expr, tbl, expr_vec, bct);
+                expr_vec = nv ? nv : update_conform(expr_vec, bct);
+            } else expr_vec = update_conform(expr_vec, bct);
             if (RAY_IS_ERR(expr_vec)) { ray_release(result); ray_release(tbl); DICT_VIEW_CLOSE(upda); return expr_vec; }
 
             /* Broadcast scalar atom to full column vector if needed */

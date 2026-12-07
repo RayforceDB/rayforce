@@ -37,6 +37,21 @@ An arm written as a vector, a literal such as `[1 2]` or a name holding a typed 
 
 A `where:` predicate or a `by:` output that the planner leaves to the evaluator chooses per row as well, because the evaluator's `if` chooses per row for a boolean-vector condition (below). That covers a side effect in the expression (a lambda that sets a global, `set`, a `try` handler that raises), an `if` inside a helper the planner does not inline (several statements, a closure, recursion), a nested query in an arm or beside the `if` such as `(== a (if c (first (at (select {k: k from: U}) 'k)) 'y))`, and a `by:` output where a `let` in one aggregate's argument binds a name the rest of the output also reads: that output is evaluated per group as written, and each group's `if` chooses per row within the group. A side effect in an arm runs once per evaluation, whatever the condition holds, since both arms are evaluated (but see the second evaluation under a `try` above).
 
+An `update` that writes an existing column over a table with no rows, with an `if` the evaluator runs row by row (a condition that gives a vector for each row, such as `(if (not s) 1 0)` over a symbol column `s`), answers as it does over rows: no row gives a value, so the column keeps its type and holds no row ([#2141](https://github.com/RayforceDB/rayforce/issues/2141)).
+
+The error each row would raise comes first, as for any query over no rows ([#2052](https://github.com/RayforceDB/rayforce/issues/2052)): the first condition, which every row evaluates, is run over one row of the column types, so `(if (distinct i) 1 0)` or `(if (drop 1 i) 1 0)` over an integer column, or a condition calling an unbound name, raises the rows' error with their text.
+
+- Over a column of lists the row holds no list of the rows' type, so only a name or an arity error counts there: `(if (reverse l) 1 0)` over no rows is the empty column, as over rows.
+- An error the row raises that the types do not make, such as `(til (- i 2))` refusing a negative count, is not the rows' and is dropped, and a `try` later in the statement catches its own error.
+- A condition that sets a value, reads a value as a key or chooses by a value, such as `(at d s)` with `d` a dictionary, or a nested `if`, `and` or `or`, is not run, and the update raises its `type` error for the empty list, as before ([#2164](https://github.com/RayforceDB/rayforce/issues/2164)).
+
+Then the arms are typed, as the planned `if` types them before it reads a row, so over no rows every arm counts, not only the arms rows would take: arms whose types mix raise the `if`'s `type` error, and an arm of a type the column does not take raises the `type` error rows taking it raise, such as `1.5` beside `0` into an integer column, `0` beside `true` into a boolean column (which over rows that all take `true` gives the column of `true`), or a null of another type, `0Nl` into a date column.
+
+- An arm that reads a column, such as `f` or `(+ f 1)`, has a type only a row tells, so it is not checked, and over no rows the column is empty where rows taking it raise; so it is for a later condition in a chain, which a row reaches only by its values ([#2164](https://github.com/RayforceDB/rayforce/issues/2164)).
+- When an arm reads no column and has no type the planner gives before a row, such as `(list)`, or the chain has no fallback, such as `(if (> i 1) 1 2 0)`, the update raises its `type` error for the empty list, as before.
+
+An empty list that reads no column, `(update {i: (list) from: E})` or `()`, is the `length` error it is over rows, under `where:` too; a new column over no rows is the empty list, as before.
+
 A name a `let` in an earlier form of a `do` binds is seen by its last form: `(select {from: T where: (do (let k (if (== act 'New) 'x 'y)) (== a k))})` keeps the rows whose `a` equals that row's arm, since the earlier forms run once over the rows first ([#1612](https://github.com/RayforceDB/rayforce/issues/1612); see [`do` inside a query](#do-inside-a-query)).
 
 ### A boolean vector as the condition
