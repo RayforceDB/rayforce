@@ -66,3 +66,15 @@ N -- 2
 ;; a helper whose condition is per row still reads no row
 (set H5 (fn [x] (if (> x 2) (do (set N (+ N 1)) x) (* x "p"))))
 (at (select {r: (H5 i) from: TE}) 'r) -- ()
+;; a named helper whose body reads a free name that is also a column of the
+;; table is not written in place over no rows: the name is the column in the
+;; query and the global in the direct call.  It reads no row and runs nothing.
+(set N 0)
+(set y 1.5)
+(set H6 (fn [x] (if (> (count x) 99) (at x "zq9") (do (set N (+ N 1)) y))))
+(at (select {r: (H6 i) from: TE}) 'r) -- ()
+N -- 0
+;; deeper spellings still read no row: two calls down, and a helper with an
+;; effect inside a call (#2242)
+(at (select {r: (+ 1 (neg (if (> (count i) 99) (at i "zq9") 1.5))) from: TE}) 'r) -- ()
+(at (select {r: (+ 1 (H2 i)) from: TE}) 'r) -- ()
