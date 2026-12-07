@@ -29,7 +29,20 @@
  * Window function execution
  * ============================================================================ */
 
-/* Compare rows ra and rb on the given key columns. Returns true if any differ. */
+/* Two GUID cells, apart from the loop below so that its other key types
+ * do not pay for their offsets. */
+static __attribute__((noinline)) bool win_guids_differ(ray_t* col, int64_t ra, int64_t rb) {
+    const uint8_t* g = (const uint8_t*)ray_data(col);
+    uint64_t a[2], b[2];
+    memcpy(a, g + (size_t)ra * 16, 16);
+    memcpy(b, g + (size_t)rb * 16, 16);
+    return ((a[0] ^ b[0]) | (a[1] ^ b[1])) != 0;
+}
+
+/* Compare rows ra and rb on the given key columns. Returns true if any differ.
+ * Two floats are the same key when they are equal or both NaN, a null
+ * included, as select by: groups them (0.0 and -0.0 are equal); two GUIDs
+ * when their 16 bytes are (#2169). */
 static inline bool win_keys_differ(ray_t* const* vecs, uint32_t n_keys,
                                     int64_t ra, int64_t rb) {
     for (uint32_t k = 0; k < n_keys; k++) {
@@ -82,6 +95,9 @@ static inline bool win_keys_differ(ray_t* const* vecs, uint32_t n_keys,
             if (!ray_str_t_eq(&elems[ra], pool, &elems[rb], pool)) return true;
             break;
         }
+        case RAY_GUID:
+            if (win_guids_differ(col, ra, rb)) return true;
+            break;
         default: break;
         }
     }
