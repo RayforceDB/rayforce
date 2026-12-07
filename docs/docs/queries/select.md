@@ -492,9 +492,14 @@ goes, or, in an `update`, anywhere beside an `if`, which makes the `update`
 evaluate the whole value row by row (a `type` error in a `select`, `nyi` or
 `type` in an `update`,
 [#2118](https://github.com/RayforceDB/rayforce/issues/2118)), and a call
-handed a `prior` whose body reads a global's value, which written as that
-value spreads it to every row
-([#2119](https://github.com/RayforceDB/rayforce/issues/2119)). When a call
+handed a `prior` whose body reads a global's value, which a `select`
+answers as the direct call, the global's value an atom, a vector or a
+string
+([#2119](https://github.com/RayforceDB/rayforce/issues/2119)); in an
+`update` such a call whose value is one value is spread over the rows
+before a call around it reads it, `(sum (h (prior - x)))` adding a copy
+per row
+([#2243](https://github.com/RayforceDB/rayforce/issues/2243)). When a call
 with a `let` or a `prior` argument, a call in the `by:` key, or several
 calls one of which keeps an effect, are left as written, the query's other
 calls are written only as they were before
