@@ -5097,6 +5097,8 @@ static ray_t* exec_node_inner(ray_graph_t* g, ray_op_t* op) {
         case OP_ASC: {
             ray_t* input = exec_node_all_rows(g, op_child(g, op, 0));
             if (!input || RAY_IS_ERR(input)) return input;
+            /* one value (an aggregate's): itself, as the builtin gives (#2117) */
+            if (ray_is_atom(input)) return input;
             if (!ray_is_vec(input)) {
                 ray_release(input);
                 return ray_error("type", "OP_ASC expects a vector input");
@@ -5109,6 +5111,8 @@ static ray_t* exec_node_inner(ray_graph_t* g, ray_op_t* op) {
         case OP_DESC: {
             ray_t* input = exec_node_all_rows(g, op_child(g, op, 0));
             if (!input || RAY_IS_ERR(input)) return input;
+            /* one value (an aggregate's): itself, as the builtin gives (#2117) */
+            if (ray_is_atom(input)) return input;
             if (!ray_is_vec(input)) {
                 ray_release(input);
                 return ray_error("type", "OP_DESC expects a vector input");
@@ -5121,6 +5125,8 @@ static ray_t* exec_node_inner(ray_graph_t* g, ray_op_t* op) {
         case OP_REVERSE: {
             ray_t* input = exec_node_all_rows(g, op_child(g, op, 0));
             if (!input || RAY_IS_ERR(input)) return input;
+            /* one value (an aggregate's): itself, as the builtin gives (#2117) */
+            if (ray_is_atom(input)) return input;
             if (!ray_is_vec(input)) {
                 ray_release(input);
                 return ray_error("type", "OP_REVERSE expects a vector input");

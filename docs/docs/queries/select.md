@@ -226,6 +226,14 @@ alias `(set rv reverse)`, a lambda parameter or a `let` holding `reverse`
 reverses the column as `(reverse price)` does, and a name holding any other
 function keeps its row-by-row call (#1810).
 
+`reverse`, `asc` and `desc` of one value give the value itself, as the
+direct call does, and the output answers as that value written alone: a
+constant such as `(reverse 5)` or `(asc (at [5 6] 0))` is `5` in every row,
+alone, beside a column, in `update` and under `by:`, and an aggregate's
+value such as `(reverse (sum v))` is one row alone and spread beside a row
+output, as `(sum v)` is
+([#2117](https://github.com/RayforceDB/rayforce/issues/2117)).
+
 A `where:` clause is applied first, so the verb only sees the surviving rows.
 The positions `where` returns count those rows, not the table's:
 
@@ -441,9 +449,11 @@ too, with the answer and count they had: a call with a `let` or a `prior`
 argument, a call in the `by:` key, and calls beside another that keeps an
 effect, whose written form holds a `reverse`, `asc` or `desc` of a value not
 known to be a vector (only a column, a vector literal, a `let` of one, a
-`prior` over one and an atomic builtin such as `+` over one are known; one
-value is an internal error or spread to every row,
-[#2117](https://github.com/RayforceDB/rayforce/issues/2117)) or a `prior`
+`prior` over one and an atomic builtin such as `+` over one are known;
+written in place, the body can answer apart from the direct call, as
+`(asc (sum x))` handed `5` reads `(sum 5)` over the rows, or a `desc` of a
+group's value under `by:` reorders the groups,
+[#2150](https://github.com/RayforceDB/rayforce/issues/2150)) or a `prior`
 under `if`, `and`, `or` or another form that evaluates its operands as it
 goes, or, in an `update`, anywhere beside an `if`, which makes the `update`
 evaluate the whole value row by row (a `type` error in a `select`, `nyi` or

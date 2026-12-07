@@ -925,18 +925,23 @@ Sorting and ranking operations for vectors and tables.
 
 ### `(asc x)`
 
-Sort a vector in ascending order.
+Sort a vector in ascending order. One value, an atom, is itself; in a
+query output it answers as that value written alone
+([whole-column projections](../queries/select.md#whole-column-projections)).
 
 ```lisp
 (asc [3 1 2])  ; [1 2 3]
+(asc 5)        ; 5
 ```
 
 ### `(desc x)`
 
-Sort a vector in descending order.
+Sort a vector in descending order. One value, an atom, is itself, in a
+query output too, as for `asc`.
 
 ```lisp
 (desc [3 1 2])  ; [3 2 1]
+(desc 5)        ; 5
 ```
 
 ### `(iasc x)`
@@ -1008,12 +1013,16 @@ Take the first `n` elements from a vector, or repeat/cycle `x` to length `n`.
 
 Reverse a vector, a table's rows, or a dictionary's entries. A table keeps
 its column names and types; a dictionary's keys and values move together.
+One value, an atom, is itself: in a query output `(reverse 5)` is `5` in
+every row and `(reverse (sum v))` is `(sum v)`
+([#2117](https://github.com/RayforceDB/rayforce/issues/2117)).
 
 ```lisp
 (reverse [1 2 3])  ; [3 2 1]
 (set t (table [a b] (list [1 2 3] ["x" "y" "z"])))
 (at (reverse t) 'a)  ; [3 2 1]
 (reverse (dict ['a 'b 'c] [10 20 30]))  ; {c:30 b:20 a:10}
+(reverse 5)  ; 5
 ```
 
 ### `(where x)`

@@ -23,11 +23,13 @@ N -- (sum (>= (at S (til N)) (at S (+ 1 (til N)))))
 (first (desc V)) -- (max V)
 (last (desc V)) -- (min V)
 
-;; OP_DESC vector-input guard: lazy chain whose previous op is an
-;; aggregator yields a scalar at materialisation; OP_DESC must
-;; reject the non-vec input.  Covers exec.c L1073.
-(desc (sum [1 2 3 4])) !- type
-(desc (max [1 2 3 4])) !- type
+;; a lazy chain whose previous op is an aggregator yields an atom at
+;; materialisation; OP_DESC gives it back, as (desc 10) does.  It was a
+;; type error until #2117: the chain answers as the builtin on the same
+;; value
+(desc (sum [1 2 3 4])) -- 10
+(desc (max [1 2 3 4])) -- 4
+(desc 10) -- 10
 
 ;; ---- RAY_IS_ERR propagation: desc(erroring arg) ----
 (desc (round "x"))     !- type

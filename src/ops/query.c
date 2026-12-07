@@ -7616,18 +7616,6 @@ static inline bool substr_call_whole(ray_t* expr, ray_t* fn, ray_t* tbl) {
            substr_call_whole_of(expr, tbl);
 }
 
-/* Is `expr` a call of three whose head holds substr?  The atom such a
- * call gives over the whole column (a null start or length beside a start
- * or length per row: the direct call's one empty text) is one value for
- * every row, as the plain select and update spread it (#2084). */
-static __attribute__((noinline, cold)) bool expr_is_substr_call(ray_t* expr, ray_t* tbl) {
-    if (!expr || expr->type != RAY_LIST || (expr->attrs & ATTR_QUOTED) || ray_len(expr) != 4) return false;
-    ray_t* h = ((ray_t**)ray_data(expr))[0];   /* not-a-table */
-    if (!h || h->type != -RAY_SYM || (h->attrs & ATTR_QUOTED) || query_head_col_hides(tbl, h->i64)) return false;
-    ray_t* fn = ray_env_get_head(h->i64);
-    return fn && fn->type == RAY_VARY && (const void*)(uintptr_t)fn->i64 == (const void*)ray_substr_fn;
-}
-
 static int is_whole_column_projection(ray_t* expr, ray_t* tbl) {
     if (!expr || expr->type != RAY_LIST) return 0;
     if (ray_len(expr) < 2) return 0;
@@ -41528,10 +41516,14 @@ by_dict_done:
                                     ray_release(col);
                                     col = cell ? cell : ray_error("oom", NULL);
                                 }
+                                /* a whole-column verb that gives one value
+                                 * (substr's empty text, reverse of a
+                                 * constant): that value for every row, as
+                                 * any one value spreads (#2084, #2117) */
                                 bool whole_atom = whole_verb && col && !RAY_IS_ERR(col) &&
-                                    ((gwhole && (ray_is_atom(col) || (col->type == RAY_LIST && col->len == 1 &&
-                                                                      expr_one_value(expr, eval_tbl, 0)))) ||
-                                     ((nested_whole || helper_agg) && ray_is_atom(col)));
+                                    (ray_is_atom(col) ||
+                                     (gwhole && col->type == RAY_LIST && col->len == 1 &&
+                                      expr_one_value(expr, eval_tbl, 0)));
                                 /* a helper whose value is one value of the
                                  * rows, as its body written inline: a
                                  * collection (top, bot) is one cell */
@@ -41543,8 +41535,6 @@ by_dict_done:
                                     whole_atom = col && !RAY_IS_ERR(col);
                                 }
                                 if (whole_atom) one_value = 1;
-                                if (whole_verb && !whole_atom && col && !RAY_IS_ERR(col) && ray_is_atom(col) &&
-                                    expr_is_substr_call(expr, eval_tbl)) whole_atom = true;
                                 /* an aggregate whose one value is a collection
                                  * (top, bot): one cell, as the planned route
                                  * holds it, never a column of its length (#1676) */
