@@ -8368,9 +8368,6 @@ static bool wv_walk_stmts(ray_t* const* sts, int64_t nst, ray_t* tbl, int depth,
  * for a str-join of a column (#2120). */
 static _Thread_local bool g_wv_sj_maybe;
 #define WV_SJ_SKIP() do { if (agg && !sc) g_wv_sj_maybe = true; } while (0)
-/* `agg`: find, instead of a whole-column verb, an aggregate applied in a
- * helper's body to its argument (#1673); the query's own aggregates do not
- * count, they are classified as written. */
 /* Is `fnv` a lambda (the walk's kind) whose parameter list is an empty
  * vector, `[]`? */
 __attribute__((noinline, cold))
@@ -8380,6 +8377,9 @@ static bool wv_no_param_lambda(ray_t* fnv, const wv_scope_t* lex) {
     return p && p->type > 0 && p->len == 0;
 }
 
+/* `agg`: find, instead of a whole-column verb, an aggregate applied in a
+ * helper's body to its argument (#1673); the query's own aggregates do not
+ * count, they are classified as written. */
 static bool expr_nests_whole_verb_in(ray_t* e, ray_t* tbl, int depth, const wv_scope_t* sc, bool agg) {
     if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len < 1 || depth > WV_MAX_DEPTH) return false;
     ray_t** es = (ray_t**)ray_data(e);
@@ -32798,23 +32798,46 @@ static bool query_helper_call_hoists(ray_t* e, ray_t* tbl, ray_t* f) {
                                  : !query_code_needs_group(f, NULL, false, 0, &budget, true);
 }
 
-/* What the call `e` is to the hoist: 1 a running call, 0 a call whose
- * arguments are evaluated where it stands (a builtin, a lambda), -1 one
- * that is not looked into (a form that quotes, binds or chooses what it
- * evaluates, an unknown name), or no call at all.  A call of a helper whose
- * one body is a running call over its parameters is a running call too,
- * as the DAG, which inlines it, runs it: `(fn [x] (prior - x))` is not
- * inlined here (a builtin passed as a value stops the inliner), and
- * `(fn [x] (msum 3 x))` is not either.  In a grouped select (`grouped`)
- * any other helper call with an argument that reads the rows is one too:
- * what is left of it after inlining is a helper the planner cannot open
- * (several statements, a closure), which may run over other rows than its
- * own, and it sees the whole table as a running builtin does (#1249).  One
- * given an aggregate (`(f i (avg i))`) is not: that aggregate is the
- * group's, as it is inline.  Grouped, an `if` is a call whose arguments are
- * evaluated where it stands: it chooses per row over its arms' whole
- * columns (query_eval_rowwise_if), so a running call in an arm sees the
- * whole table as one written alone does. */
+/* Is `h`, the head of the call `e`, a lambda written in place, `(fn [x]
+ * BODY)`, whose one body is a call of a running builtin
+ * (query_running_builtin, by its function object, so an alias of one is
+ * one) not named by a parameter, given an argument that reads the rows?
+ * Then `e` is a running call, as a named helper with that body is
+ * (query_running_call_kind): the planner does not inline it when the
+ * builtin takes a function as a value, as (fn [x] (prior - x)) does, and
+ * row by row the builtin saw one cell (#2167).  Given no column,
+ * `((fn [x] (msum 2 x)) (til 4))`, the call stays row by row, a list per
+ * row, as on dev.  The head is `fn` by its function object; how many
+ * arguments the lambda takes is left to the call itself, which raises its
+ * arity error either way. */
+__attribute__((noinline, cold))
+static bool query_inplace_running(ray_t* e, ray_t* h, ray_t* tbl) {
+    if (h->len != 3) return false;
+    ray_t** hs = (ray_t**)ray_data(h);
+    ray_t* params = hs[1];
+    ray_t* b = hs[2];
+    if (!params || params->type != RAY_SYM) return false;
+    if (!b || b->type != RAY_LIST || (b->attrs & ATTR_QUOTED) || b->len < 2) return false;
+    ray_t* bh = ((ray_t**)ray_data(b))[0];
+    if (!bh || bh->type != -RAY_SYM || (bh->attrs & ATTR_QUOTED)) return false;
+    /* the body's builtin first: most lambdas written in place are no
+     * running call, and this is the cheapest way to tell */
+    if (!query_running_builtin(ray_env_get_global(bh->i64))) return false;
+    /* a parameter named like the builtin is the parameter */
+    for (int64_t i = 0; i < params->len; i++)
+        if (sym_cell_runtime_id(params, i) == bh->i64) return false;
+    /* the head is fn by its function object: a global rebound to another
+     * function makes `(fn [x] ...)` a call of that function */
+    ray_t* h0 = hs[0];
+    if (!h0 || h0->type != -RAY_SYM || (h0->attrs & ATTR_QUOTED)) return false;
+    ray_t* f0 = ray_env_get_global(h0->i64);
+    if (!f0 || f0->type != RAY_VARY || (const void*)(uintptr_t)f0->i64 != (const void*)ray_fn)
+        return false;
+    for (int64_t i = 1; i < e->len; i++)
+        if (expr_refs_row_column(((ray_t**)ray_data(e))[i], tbl)) return true;
+    return false;
+}
+
 /* query_running_call_kind's call with no argument: a running call when it
  * calls a helper with no parameters (`[]`, an empty vector) whose one body
  * is a running call, as the DAG runs it written in place (#2142); any
@@ -32837,14 +32860,36 @@ static int query_running_noarg_kind(ray_t* e, ray_t* tbl) {
     return query_running_builtin(ray_env_get_global(bh->i64)) ? 1 : -1;
 }
 
-static int query_running_call_kind(ray_t* e, ray_t* tbl, bool grouped) {
+/* What the call `e` is to the hoist: 1 a running call, 0 a call whose
+ * arguments are evaluated where it stands (a builtin, a lambda), -1 one
+ * that is not looked into (a form that quotes, binds or chooses what it
+ * evaluates, an unknown name), or no call at all.  A call of a helper whose
+ * one body is a running call over its parameters is a running call too,
+ * as the DAG, which inlines it, runs it: `(fn [x] (prior - x))` is not
+ * inlined here (a builtin passed as a value stops the inliner), and
+ * `(fn [x] (msum 3 x))` is not either; so is such a lambda written in
+ * place (query_inplace_running).  In a grouped select (`grouped`)
+ * any other helper call with an argument that reads the rows is one too:
+ * what is left of it after inlining is a helper the planner cannot open
+ * (several statements, a closure), which may run over other rows than its
+ * own, and it sees the whole table as a running builtin does (#1249).  One
+ * given an aggregate (`(f i (avg i))`) is not: that aggregate is the
+ * group's, as it is inline.  Grouped, an `if` is a call whose arguments are
+ * evaluated where it stands: it chooses per row over its arms' whole
+ * columns (query_eval_rowwise_if), so a running call in an arm sees the
+ * whole table as one written alone does. */
+/* `inplace`: whether a lambda written in place is looked into
+ * (query_inplace_running); query_may_run, to which any such call may run,
+ * does not. */
+static int query_running_call_kind_in(ray_t* e, ray_t* tbl, bool grouped, bool inplace) {
     if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len < 2)
         return RAY_UNLIKELY(e && e->len == 1) ? query_running_noarg_kind(e, tbl) : -1;
     if (grouped && rw_if_kind(e, tbl)) return 0;
     ray_t* h = ((ray_t**)ray_data(e))[0];
-    if (h && h->type == RAY_LIST)                   /* `((fn [x] ...) i)` */
-        return grouped && key_literal_is_fn(h) && query_helper_call_hoists(e, tbl, h)
-               ? 1 : 0;
+    if (h && h->type == RAY_LIST) {                 /* `((fn [x] ...) i)` */
+        if (grouped) return key_literal_is_fn(h) && query_helper_call_hoists(e, tbl, h) ? 1 : 0;
+        return inplace && query_inplace_running(e, h, tbl) ? 1 : 0;
+    }
     if (!h || h->type != -RAY_SYM || (h->attrs & ATTR_QUOTED)) return -1;
     if (query_head_col_hides(tbl, h->i64)) return -1;
     ray_t* fn = ray_env_get_head(h->i64);
@@ -32867,6 +32912,10 @@ static int query_running_call_kind(ray_t* e, ray_t* tbl, bool grouped) {
     }
     if (fn->type < RAY_UNARY || fn->type > RAY_VARY || (fn->attrs & RAY_FN_SPECIAL_FORM)) return -1;
     return 0;
+}
+
+static inline int query_running_call_kind(ray_t* e, ray_t* tbl, bool grouped) {
+    return query_running_call_kind_in(e, tbl, grouped, true);
 }
 
 /* The outermost running calls of `e` the hoist takes (query_hoist_running
@@ -32897,7 +32946,9 @@ static int64_t query_count_running_all(ray_t* e, ray_t* tbl, bool grouped, int d
 /* Could `e` hold a running call, before its helpers are inlined?  A call of
  * a helper may hide one in its body. */
 static bool query_may_run(ray_t* e, ray_t* tbl, int depth) {
-    int k = depth > 32 ? -1 : rw_if_kind(e, tbl) ? 0 : query_running_call_kind(e, tbl, false);
+    /* a lambda written in place may run, whatever it is (below): not
+     * looked into (query_inplace_running) */
+    int k = depth > 32 ? -1 : rw_if_kind(e, tbl) ? 0 : query_running_call_kind_in(e, tbl, false, false);
     if (k > 0) return true;
     if (k < 0) return false;
     ray_t** es = (ray_t**)ray_data(e);
