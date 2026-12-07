@@ -117,7 +117,16 @@ common type: the `if` is the arm it takes, on every route
 ([#2104](https://github.com/RayforceDB/rayforce/issues/2104)). Such an `if`
 answers as one whose other arm had the taken arm's type: a single value
 taken beside a column arm is spread over the rows, so an aggregate of it
-reads one value per row, as `(sum 1)` does. An `if` with a condition per
+reads one value per row, as `(sum 1)` does. The same holds with an
+effect in an arm. Over four rows, `(count (if (> (count v) 9) (do (set n 1)
+v) 0))` is `[4]` in a select and `[4 4 4 4]` in an `update`
+([#2144](https://github.com/RayforceDB/rayforce/issues/2144)). In the
+`update` an effect in the arm taken runs once; the select runs it once per
+row ([#2265](https://github.com/RayforceDB/rayforce/issues/2265)). What counts as
+an effect is any call not known to have none, such as a nested query, `eval`,
+`rand` or a `map` of a helper. The direct call counts the one value: `1`. Inside
+arithmetic or under `by:`, such an output with an effect counts the one
+value once, in a select and an `update` alike. An `if` with a condition per
 row still needs a common type for its own arms: in the arm taken it raises as
 above, in the arm not taken it is not run, and around such an `if` it raises
 when that `if` gives the other type. Under `where:`, an arm written as a

@@ -47440,6 +47440,37 @@ static bool update_if_reads_row(ray_t* e, ray_t* tbl, int depth) {
     return false;
 }
 
+/* `expr`, the whole output of an update without by: that the evaluator
+ * reads, with its argument spread over the rows (update_spread_fn) when it
+ * is an aggregate of an `if` with an effect (#2144): the if's one value
+ * stands for every row, as in select and as the planner reads it without
+ * the effect, so (count (if (> (count v) 9) (do (set n 1) v) 0)) over four
+ * rows is 4.  NULL for any other output.  The planner keeps a form with no
+ * effect, so it never pays for this. */
+static __attribute__((noinline, cold)) ray_t* update_spread_if_effect(ray_t* expr, ray_t* tbl) {
+    if (!expr || expr->type != RAY_LIST || expr->len != 2) return NULL;
+    ray_t** es = (ray_t**)ray_data(expr);
+    if (!es[1] || es[1]->type != RAY_LIST || !es[1]->len) return NULL;
+    ray_t* h = ((ray_t**)ray_data(es[1]))[0];
+    if (h && h->type == RAY_UNARY) return NULL;   /* spread already (update_spread_walk) */
+    if (update_spread_kind(expr, NULL) != 1 || ray_env_has_lexical_local(es[0]->i64) ||
+        !rw_has_if(es[1], tbl, 0) || query_expr_effect_free(es[1])) return NULL;
+    ray_t* fn = ray_fn_unary("spread", RAY_FN_NONE, update_spread_fn);
+    if (!fn || RAY_IS_ERR(fn)) return fn ? fn : ray_error("oom", NULL);
+    ray_t* w = ray_list_new(2);
+    if (w && !RAY_IS_ERR(w)) w = ray_list_append_take(w, fn);
+    ray_release(fn);
+    if (w && !RAY_IS_ERR(w)) w = ray_list_append_take(w, es[1]);
+    if (!w || RAY_IS_ERR(w)) return w ? w : ray_error("oom", NULL);
+    ray_t* out = ray_list_new(2);
+    if (out && !RAY_IS_ERR(out)) out = ray_list_append_take(out, es[0]);
+    if (out && !RAY_IS_ERR(out)) out = ray_list_append_take(out, w);
+    ray_release(w);
+    if (!out || RAY_IS_ERR(out)) return out ? out : ray_error("oom", NULL);
+    out->attrs = expr->attrs;
+    return out;
+}
+
 static ray_t* update_eval_on_impl(ray_t* sub, ray_t* expr, bool expand, bool* dag_declined,
                                   ray_t* mask) {
     ray_t* out = NULL;
@@ -47538,8 +47569,13 @@ static ray_t* update_eval_on_impl(ray_t* sub, ray_t* expr, bool expand, bool* da
             /* An `if` under an aggregate, `(first (if c a b))`, chooses
              * per row as in a select (query_eval_bound); the evaluator's
              * `if` took one arm for the whole group (#1488). */
-            out = bind_err ? NULL : expand ? eval_query_bound(expr, sub)
-                                           : query_eval_bound(expr, sub);
+            /* under by: an aggregate is never expanded: it counts the one
+             * value, as select by: does */
+            ray_t* spread = !bind_err && expand ? update_spread_if_effect(expr, sub) : NULL;
+            if (spread && RAY_IS_ERR(spread)) out = spread;
+            else out = bind_err ? NULL : expand ? eval_query_bound(spread ? spread : expr, sub)
+                                                : query_eval_bound(expr, sub);
+            if (spread && !RAY_IS_ERR(spread)) ray_release(spread);
             g_active_query_table = prev_table;
             ray_env_pop_scope();
             if (bind_err) {
