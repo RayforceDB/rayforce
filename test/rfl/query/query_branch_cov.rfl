@@ -65,8 +65,8 @@
 ;; by-dict val evaluates to wrong-length vector → length error (5500).
 ;; (til 2) is length-2, not nrows (5) → length error.
 (select {s: (sum v) by: {q: (til 2)} from: TBD}) !- length
-;; by-dict val that is an atom (not a vector) → length error.
-(select {s: (sum v) by: {q: 7} from: TBD}) !- length
+;; by-dict val that is an atom: the key of every row, one group (#2149).
+(select {s: (sum v) by: {q: 7} from: TBD}) -- (select {s: (sum v) by: {q: [7 7 7 7 7]} from: TBD})
 
 ;; ====================================================================
 ;; §3  non-group-by take variants — query.c:8655-8711

@@ -59,12 +59,12 @@
 (at (select {r: (HL x) from: T by: g}) 'r) -- ["q" "r"]
 (at (select {r: (HL "ab") from: T by: g}) 'r) -- ["a" "a"]
 (at (select {r: (HE "ab") from: T by: g}) 'r) -- ["ab" "ab"]
-;; the by: key is left as it was: a key of one value is a length error
-;; there, and such a call keeps its answer and count
+;; the by: key is left as it was: such a call keeps its answer and count,
+;; and a key of one value is one group there (#2149)
 (set her (fn [x] (set cnt (+ cnt 1)) (reverse (+ x 2))))
 (do (set cnt 0) (list (count (select {n: (count v) from: t by: (her 3)})) cnt)) -- (list 1 4)
 (do (set cnt 0) (list (count (select {n: (count v) from: t by: {k: (her 3)}})) cnt)) -- (list 1 4)
-(count (select {n: (count v) from: t by: {k: (hl 3)}})) !- length
+(count (select {n: (count v) from: t by: {k: (hl 3)}})) -- 1
 ;; a min or max of two values, one value too, spreads as before
 (at (select {v: v r: (min 1 2) from: t}) 'r) -- [1 1 1 1]
 (at (select {r: (min 1 2) from: t}) 'r) -- [1 1 1 1]

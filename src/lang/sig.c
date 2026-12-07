@@ -589,6 +589,7 @@ static const ray_sig_entry_t own_sigs[] = {
      "Insert or update flat-table rows by key match (target, key, row); a null key matches a null-keyed row for every key type, and a key value the key column cannot hold is a `domain` error"},
     {"select", "(select <query: dict with from:, and optionally by:, where:, take:, and named columns>)",
      "Query table with optional filter, projection, grouping, and aggregation"},
+    /* docs: . A `by:` key whose value is one atom, such as `(at [5 6] 0)`, `(if true 5 6)` or a name holding `5`, is the key of every row: the rows form one group, written bare or as a by-dict value ([#2149](https://github.com/RayforceDB/rayforce/issues/2149)) */
     {"update", "(update <query: dict with from:, and optionally by:, where:, and named columns>)",
      "Add or modify columns: `{from: 't …}` updates the named table in place, `{from: t …}` returns a new table"},
     {"window", "(window <query: dict with from:, part:, asc:, desc:, frame: and funcs:>)",

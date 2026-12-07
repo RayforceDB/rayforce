@@ -801,8 +801,8 @@
 ;; by-dict alias shadows existing column → domain error (line 1513-1516).
 (select {from: TBd by: {b: a}}) !- domain
 
-;; by-dict val that's not a column vector (atom) → length error (line 1527-1530).
-(select {from: TBd by: {g: 5}}) !- length
+;; by-dict val that is an atom: the key of every row, one group (#2149).
+(count (select {from: TBd by: {g: 5}})) -- 1
 
 ;; by-dict val that's a vector of wrong length → length error.
 (select {from: TBd by: {g: [1 2 3]}}) !- length

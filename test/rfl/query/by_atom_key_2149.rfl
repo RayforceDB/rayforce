@@ -1,0 +1,69 @@
+;; A by: key whose value is one atom is the key of every row: one group, as
+;; a literal key is, bare or in a by-dict (#2149).  The direct call of each
+;; key below is 5.
+(set t (table [v w g] (list [1 2 3 4] [10 20 30 40] [1 2 1 2])))
+(set K 5)
+(set cnt 0)
+(set h2 (fn [x] (set cnt (+ cnt 1)) (+ x 2)))
+(set hat (fn [x] (set cnt (+ cnt 1)) (at [5 6] x)))
+(set K4 [1 1 2 2])
+(at [5 6] 0) -- 5
+(reverse 5) -- 5
+(if true 5 6) -- 5
+
+;; bare keys that raised length
+(select {n: (count v) from: t by: (at [5 6] 0)}) -- (table [key n] (list [5] [4]))
+(select {n: (count v) from: t by: (reverse 5)}) -- (table [key n] (list [5] [4]))
+(select {n: (count v) from: t by: (hat 0)}) -- (table [key n] (list [5] [4]))
+(select {s: (sum w) from: t by: (at [5 6] 0)}) -- (table [key s] (list [5] [100]))
+;; a literal key, as before
+(select {n: (count v) from: t by: 5}) -- (table [_k0 n] (list [5] [4]))
+
+;; by-dict keys, each raised length
+(select {n: (count v) from: t by: {k: 5}}) -- (table [k n] (list [5] [4]))
+(select {n: (count v) from: t by: {k: K}}) -- (table [k n] (list [5] [4]))
+(select {n: (count v) from: t by: {k: (+ 3 2)}}) -- (table [k n] (list [5] [4]))
+(select {n: (count v) from: t by: {k: (at [5 6] 0)}}) -- (table [k n] (list [5] [4]))
+(select {n: (count v) from: t by: {k: (first [5 6])}}) -- (table [k n] (list [5] [4]))
+(select {n: (count v) from: t by: {k: (reverse 5)}}) -- (table [k n] (list [5] [4]))
+(select {n: (count v) from: t by: {k: (if true 5 6)}}) -- (table [k n] (list [5] [4]))
+(select {n: (count v) from: t by: {k: (if (> 2 1) 5 6)}}) -- (table [k n] (list [5] [4]))
+(select {n: (count v) from: t by: {k: ((fn [x] (+ x 2)) 3)}}) -- (table [k n] (list [5] [4]))
+(select {n: (count v) from: t by: {k: (h2 3)}}) -- (table [k n] (list [5] [4]))
+(select {n: (count v) from: t by: {k: (hat 0)}}) -- (table [k n] (list [5] [4]))
+(select {n: (count v) from: t by: {k: (max v)}}) -- (table [k n] (list [4] [4]))
+(select {n: (count v) from: t by: {k: 'x}}) -- (table [k n] (list [x] [4]))
+(select {n: (count v) from: t by: {k: 2.5}}) -- (table [k n] (list [2.5] [4]))
+(select {n: (count v) from: t by: {k: "ab"}}) -- (table [k n] (list ["ab"] [4]))
+(select {n: (count v) from: t by: {k: 0Nl}}) -- (table [k n] (list [0Nl] [4]))
+(select {n: (count v) from: t by: {k: (if true 'a 'b)}}) -- (table [k n] (list [a] [4]))
+(select {n: (count v) from: t by: {k: (sum K4)}}) -- (table [k n] (list [6] [4]))
+(select {n: (count v) from: t by: {k: (count K4)}}) -- (table [k n] (list [4] [4]))
+(select {from: t by: {k: (if true "a" "b")}}) -- (table [k v w g] (list ["a"] [1] [10] [1]))
+((fn [p] (select {n: (count v) from: t by: {k: (+ p 2)}})) 3) -- (table [k n] (list [5] [4]))
+;; a key that reads a column and gives one value: one group, as bare
+(select {n: (count v) from: t by: (if (> (count v) 2) 5 6)}) -- (table [key n] (list [5] [4]))
+(select {n: (count v) from: t by: {k: (if (> (count v) 2) 5 6)}}) -- (table [k n] (list [5] [4]))
+(select {n: (count v) from: t by: {k: (+ (count v) 1)}}) -- (table [k n] (list [5] [4]))
+(select {n: (count v) from: t by: {k: (> (count v) 2)}}) -- (table [k n] (list [true] [4]))
+(select {n: (count v) from: t by: {k: (if (> (max v) 2) 'a 'b)}}) -- (table [k n] (list [a] [4]))
+(select {from: t by: {k: (if (any (> v 3)) 1 0)}}) -- (table [k v w g] (list [1] [1] [10] [1]))
+(select {n: (count v) from: t where: (> v 1) by: {k: (if (> (count v) 2) 5 6)}}) -- (table [k n] (list [5] [3]))
+(select {n: (count v) from: t where: (> v 3) by: {k: (if (> (count v) 2) 5 6)}}) -- (table [k n] (list [6] [1]))
+;; aggregates, other keys beside it, a where:, no row, keys alone
+(select {s: (sum w) a: (avg v) from: t by: {k: 5}}) -- (table [k s a] (list [5] [100] [2.5]))
+(select {n: (count v) s: (sum w) from: t by: {k: 5 g: g}}) -- (table [k g n s] (list [5 5] [1 2] [2 2] [40 60]))
+(select {n: (count v) from: t where: (> v 2) by: {k: (if true 5 6)}}) -- (table [k n] (list [5] [2]))
+(select {n: (count v) from: t where: (> v 9) by: {k: 5}}) -- (table [k n] (list [] []))
+(select {from: t by: {k: 5}}) -- (table [k v w g] (list [5] [1] [10] [1]))
+
+;; a column-free key of one value per row keeps its groups
+(select {n: (count v) from: t by: {k: [1 1 2 2]}}) -- (table [k n] (list [1 2] [2 2]))
+(select {n: (count v) from: t by: {k: (if true [1 1 2 2] [3 3 3 3])}}) -- (table [k n] (list [1 2] [2 2]))
+(select {n: (count v) from: t by: {k: 'v}}) -- (table [k n] (list [1 2 3 4] [1 1 1 1]))
+;; and, or over a vector give one key per row there (#2006)
+(select {n: (count v) from: t by: {k: (and true K4)}}) -- (table [k n] (list [1 2] [2 2]))
+(select {n: (count v) from: t by: {k: (or false K4)}}) -- (table [k n] (list [1 2] [2 2]))
+;; a key of another length still raises
+(select {n: (count v) from: t by: {k: [5 6]}}) !- length
+(select {n: (count v) from: t by: (at (list [5 6] [7 8]) 0)}) !- length
