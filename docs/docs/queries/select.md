@@ -1097,8 +1097,13 @@ rows each of groups `1`, `2`, `3`, with `x` `[1 2 3 4 5 6]` and `G` `[1 2 3]`:
 (at (select {r: (+ G (max x)) from: t where: (< x 3) by: k}) 'r)     ; error: length, one group
 ```
 
-The rule is `select`'s. `update` with `by:` reads such a vector
-differently, see [#2158](https://github.com/RayforceDB/rayforce/issues/2158).
+An `update` with `by:` whose output a group reads as a `length` error reads
+it the same way and writes each group's value to the group's rows:
+`(update {r: (+ G (max x)) from: t by: k})` gives `r` `[3 3 6 6 9 9]`. A
+vector of another length stays the `length` error. An `update` keeps the
+answers it gave before: a one-value vector is spread over every group, and
+when every group has as many rows as the vector, the group's direct call
+reads it per row ([#2158](https://github.com/RayforceDB/rayforce/issues/2158)).
 
 A `by:` name that reads no column — a lambda parameter or a `let` (which
 hides a column of its name), or a global holding a vector — groups by the

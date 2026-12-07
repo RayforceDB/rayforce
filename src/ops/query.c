@@ -46942,6 +46942,116 @@ static ray_t* update_eval_group(ray_t* sub, ray_t* expr, bool expand, bool* dag_
     return r;
 }
 
+/* update by:: the output `expr` that a group read as the length error,
+ * read as select reads it under the same by: (#2158): once over the
+ * groups' values, so a vector beside an aggregate as long as the groups
+ * gives each group its own element.  The groups' values, one per group in
+ * the order of `groups` (the pair list of the key column `grp_col`), when
+ * select answers one value per group whose keys are the groups' keys in
+ * that order; else NULL, and the update keeps its error. */
+__attribute__((noinline, cold))
+static ray_t* update_by_group_values(ray_t* tbl, ray_t* by_expr, ray_t* expr,
+                                     ray_t* groups, ray_t* grp_col) {
+    const int64_t* rid = select_clause_ids();
+    int64_t hid = split_hidden_id(tbl, SPLIT_HIDDEN_HB, 0);
+    ray_t* kv = ray_sym_vec_new(RAY_SYM_W64, 3);
+    ray_t* vl = ray_list_new(3);
+    int64_t nk = 0;
+    bool good = kv && !RAY_IS_ERR(kv) && vl && !RAY_IS_ERR(vl) &&
+                split_push(kv, &vl, &nk, rid[0], tbl) && split_push(kv, &vl, &nk, rid[2], by_expr) &&
+                split_push(kv, &vl, &nk, hid, expr);
+    if (!good) {
+        if (kv && !RAY_IS_ERR(kv)) ray_release(kv);
+        if (vl && !RAY_IS_ERR(vl)) ray_release(vl);
+        return NULL;
+    }
+    ray_t* d = ray_dict_new(kv, vl);
+    if (!d || RAY_IS_ERR(d)) { if (d) ray_error_free(d); return NULL; }
+    ray_t* r = ray_select(&d, 1);
+    ray_release(d);
+    if (r && !RAY_IS_ERR(r) && ray_is_lazy(r)) r = ray_lazy_materialize(r);
+    if (!r || RAY_IS_ERR(r)) { if (r) ray_error_free(r); return NULL; }
+    int64_t ngroups = groups->len / 2;
+    ray_t* keys = r->type == RAY_TABLE && ray_table_ncols(r) == 2 ? ray_table_col_idx(r, 0) : NULL;
+    ray_t* vals = r->type == RAY_TABLE && ray_table_ncols(r) == 2 ? ray_table_col(r, hid) : NULL;
+    good = keys && !RAY_IS_ERR(keys) && vals && !RAY_IS_ERR(vals) && ray_is_vec(vals) &&
+           vals->len == ngroups && keys->len == ngroups && keys->type == grp_col->type;
+    ray_t** gdata = (ray_t**)ray_data(groups);
+    for (int64_t gi = 0; good && gi < ngroups; gi++) {
+        ray_t* idx_vec = gdata[gi * 2 + 1];
+        if (ray_len(idx_vec) < 1) { good = false; break; }
+        int ga = 0, sa = 0;
+        ray_t* g = collection_elem(grp_col, ((int64_t*)ray_data(idx_vec))[0], &ga);
+        ray_t* s = collection_elem(keys, gi, &sa);
+        good = g && !RAY_IS_ERR(g) && s && !RAY_IS_ERR(s) && atom_eq(g, s);
+        if (ga && g) { if (RAY_IS_ERR(g)) ray_error_free(g); else ray_release(g); }
+        if (sa && s) { if (RAY_IS_ERR(s)) ray_error_free(s); else ray_release(s); }
+    }
+    if (good) ray_retain(vals);
+    ray_release(r);
+    return good ? vals : NULL;
+}
+
+/* update by:: the column of `nrows` rows the output `expr` writes when a
+ * group read it as the length error (#2158): each group's value from
+ * update_by_group_values on the group's rows, one cell per row when the
+ * column is a LIST (`as_list`).  NULL when select gives no value per group
+ * (the update keeps its error); else the column, or an error. */
+__attribute__((noinline, cold))
+static ray_t* update_by_select_col(ray_t* tbl, ray_t* by_expr, ray_t* expr, ray_t* groups,
+                                   ray_t* grp_col, int64_t nrows, bool as_list) {
+    ray_t* vals = update_by_group_values(tbl, by_expr, expr, groups, grp_col);
+    if (!vals) return NULL;
+    ray_t* gi_of = ray_vec_new(RAY_I64, nrows);
+    if (!gi_of || RAY_IS_ERR(gi_of)) { ray_release(vals); return gi_of ? gi_of : ray_error("oom", NULL); }
+    gi_of->len = nrows;
+    int64_t* g = (int64_t*)ray_data(gi_of);
+    memset(g, 0, (size_t)nrows * sizeof(int64_t));
+    ray_t** gdata = (ray_t**)ray_data(groups);
+    for (int64_t gi = 0; gi < groups->len / 2; gi++) {
+        ray_t* idx_vec = gdata[gi * 2 + 1];
+        const int64_t* idx = (const int64_t*)ray_data(idx_vec);
+        for (int64_t r = 0; r < ray_len(idx_vec); r++) g[idx[r]] = gi;
+    }
+    ray_t* col;
+    if (!as_list) {
+        col = ray_at_fn(vals, gi_of);
+    } else {
+        col = ray_list_new((int32_t)nrows);
+        for (int64_t r = 0; r < nrows && col && !RAY_IS_ERR(col); r++) {
+            int alloc = 0;
+            ray_t* cell = collection_elem(vals, g[r], &alloc);
+            if (!cell || RAY_IS_ERR(cell)) { ray_release(col); col = cell ? cell : ray_error("oom", NULL); break; }
+            if (!alloc) ray_retain(cell);
+            col = ray_list_append_take(col, cell);
+            ray_release(cell);
+        }
+    }
+    ray_release(gi_of);
+    ray_release(vals);
+    return col ? col : ray_error("oom", NULL);
+}
+
+/* update by:: a group whose value is a vector neither one value nor as
+ * long as the group, `got` values against `gsize` rows.  An output with no
+ * effect is read as select reads it, once over the groups, when select
+ * answers one value per group (#2158): the column made from those values
+ * (update_by_select_col), and the remaining groups are not evaluated.
+ * Otherwise the length error, and an effect has run once.  One call, out
+ * of line, so the group loop is laid out as before. */
+__attribute__((noinline, cold))
+static ray_t* update_by_length_col(ray_t* dict, ray_t* tbl, ray_t* expr, ray_t* groups,
+                                   int64_t nrows, bool as_list, int64_t got, int64_t gsize) {
+    /* the key and its column as the update found them (a column name) */
+    ray_t* by_expr = dict_get(dict, "by");
+    ray_t* grp_col = by_expr && by_expr->type == -RAY_SYM ? ray_table_col(tbl, by_expr->i64) : NULL;
+    ray_t* col = grp_col && !RAY_IS_ERR(grp_col) && query_expr_effect_free(expr)
+        ? update_by_select_col(tbl, by_expr, expr, groups, grp_col, nrows, as_list) : NULL;
+    if (col) return col;
+    return ray_error("length", "update by: expression result length %lld does not match group size %lld",
+                     (long long)got, (long long)gsize);
+}
+
 static ray_t* ray_update_on(ray_t* dict, ray_t* tbl, int64_t inplace_sym) {
     ray_t* where_expr = dict_get(dict, "where");
     ray_t* by_expr = dict_get(dict, "by");
@@ -47190,9 +47300,13 @@ static ray_t* ray_update_on(ray_t* dict, ray_t* tbl, int64_t inplace_sym) {
                     if (!atom && !((ray_is_vec(agg_result) || agg_result->type == RAY_LIST) &&
                                    ray_len(agg_result) == gsize)) {
                         int64_t got = ray_is_vec(agg_result) || agg_result->type == RAY_LIST ? ray_len(agg_result) : -1;
-                        ray_release(agg_result); ray_release(out_col);
+                        ray_release(agg_result);
+                        ray_t* sc = update_by_length_col(dict, tbl, dict_elems[d + 1], groups,
+                                                         nrows2, target_list, got, gsize);
+                        if (!RAY_IS_ERR(sc)) { ray_release(out_col); out_col = sc; break; }
+                        ray_release(out_col);
                         UPDATE_BY_CLEANUP_COLS(); ray_release(groups); ray_release(tbl); DICT_VIEW_CLOSE(updv);
-                        return ray_error("length", "update by: expression result length %lld does not match group size %lld", (long long)got, (long long)gsize);
+                        return sc;
                     }
                     ray_t** d = (ray_t**)ray_data(out_col);
                     int64_t* lidxs = (int64_t*)ray_data(idx_vec);
@@ -47282,9 +47396,13 @@ static ray_t* ray_update_on(ray_t* dict, ray_t* tbl, int64_t inplace_sym) {
                     return ray_error("type", "update by: a group gives a LIST, which a typed column cannot hold");
                 } else {
                     int64_t got = ray_is_vec(agg_result) ? ray_len(agg_result) : -1;
-                    ray_release(agg_result); ray_release(out_col);
+                    ray_release(agg_result);
+                    ray_t* sc = update_by_length_col(dict, tbl, dict_elems[d + 1], groups,
+                                                     nrows2, target_list, got, gsize);
+                    if (!RAY_IS_ERR(sc)) { ray_release(out_col); out_col = sc; break; }
+                    ray_release(out_col);
                     UPDATE_BY_CLEANUP_COLS(); ray_release(groups); ray_release(tbl); DICT_VIEW_CLOSE(updv);
-                    return ray_error("length", "update by: expression result length %lld does not match group size %lld", (long long)got, (long long)gsize);
+                    return sc;
                 }
                 ray_release(agg_result);
                 if (store_err) {
