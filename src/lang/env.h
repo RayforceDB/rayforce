@@ -305,6 +305,7 @@ ray_t*    ray_env_read_bound(int64_t sym_id, ray_t* lazy);
 ray_t*    ray_env_get_lexical_local_callee(int64_t sym_id);
 bool      ray_env_has_lexical_local(int64_t sym_id);
 bool      ray_env_any_lexical_local(void);
+bool      ray_env_frames_bind_any(const int64_t* syms, int n);
 int32_t   ray_env_lexical_scope_depth(int64_t sym_id);
 ray_err_t ray_env_set_query_local(int64_t sym_id, ray_t* val);
 ray_t*    ray_env_capture_locals(void);
