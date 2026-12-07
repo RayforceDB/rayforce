@@ -4119,8 +4119,14 @@ ray_err_t ray_sym_domain_compress(const char* path) {
             int64_t nc = (n - k0 + cb - 1) / cb;
             if (nc > wn) nc = wn;
             x.k0 = k0;
-            if (pool && nc > 1) ray_pool_dispatch_n(pool, dom_zc_chunk_fn, &x, (uint32_t)nc);
-            else dom_zc_chunk_fn(&x, 0, 0, nc);
+            if (pool && nc > 1) {
+                ray_pool_dispatch_n(pool, dom_zc_chunk_fn, &x, (uint32_t)nc);
+                /* a cancel skips the tasks: their records were never coded,
+                 * and the file must not take the domain's place */
+                if (dom_batch_cancelled(pool)) { err = RAY_ERR_CANCEL; break; }
+            } else {
+                dom_zc_chunk_fn(&x, 0, 0, nc);
+            }
             if (atomic_load_explicit(&x.oom, memory_order_relaxed)) { err = RAY_ERR_OOM; break; }
             for (int64_t c = 0; c < nc; c++) {
                 int64_t ka = k0 + c * cb, kb = ka + cb < n ? ka + cb : n;
