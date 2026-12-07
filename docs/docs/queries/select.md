@@ -744,7 +744,14 @@ row: `{r: (in 1 n) s: (sum n)}` gives `[true]` and `[6]`, as
 one value: `(count (in 1 n))` is `1`, as the count of any atom is, and
 `(sum (in 1 n))` is `3`, `true` spread over three rows. Under `by:` each
 group answers with its own rows (`[true false]` over groups `a` = `[1 3]`
-and `b` = `[2]`). The same holds over parted and splayed tables. The column
+and `b` = `[2]`). So does an aggregate of it, the direct call over each
+group's rows, on every spelling (written in place, a lambda, a helper with
+or without parameters) and in a select and an `update` alike: a builtin
+aggregate reads the group's one value as one row, in the type it gives over
+any other argument, so `(sum (in 1 n))` is `[1 0]` and `(count (in 1 n))`
+is `[1 1]`, and a user aggregate is called with the value itself, `false`
+or `true`; an `update` writes each group's value to its rows
+([#2238](https://github.com/RayforceDB/rayforce/issues/2238)). The same holds over parted and splayed tables. The column
 on the left, `(in n [1 5])`, is one answer per row as before, and so is `in`
 used as a `where:` filter
 ([#2008](https://github.com/RayforceDB/rayforce/issues/2008)).
