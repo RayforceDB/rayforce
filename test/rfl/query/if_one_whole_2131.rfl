@@ -1,0 +1,80 @@
+;; A keyless select or update whose output holds an `if` with conditions
+;; each one value for the whole column, beside or around a builtin that
+;; reads the whole column (til, reverse, prior), answers as the direct
+;; call over the whole columns (#2131).  The select read such an output
+;; row by row, so a verb saw one cell: (til 4) was a copy per row and
+;; (reverse i) was i; and an `if` of one value read by the planner was a
+;; one-element vector, so beside such a verb the call raised length.
+
+(set T (table [i y] (list [3 1 4 1] ['p 'q 'p 'q])))
+
+;; the taken arm computed in place
+(if (> 4 2) (til 4) [3 1 4 1]) -- [0 1 2 3]
+(at (select {r: (if (> (count i) 2) (til 4) i) from: T}) 'r) -- [0 1 2 3]
+(at (update {r: (if (> (count i) 2) (til 4) i) from: T}) 'r) -- [0 1 2 3]
+(at (select {r: (if true (reverse i) i) from: T}) 'r) -- [1 4 1 3]
+(at (update {r: (if true (reverse i) i) from: T}) 'r) -- [1 4 1 3]
+
+;; a one-value `if` beside a whole-column verb
+(+ (if true 1 0) (til 4)) -- [1 2 3 4]
+(at (select {r: (+ (if true 1 0) (til 4)) from: T}) 'r) -- [1 2 3 4]
+(at (update {r: (+ (if true 1 0) (til 4)) from: T}) 'r) -- [1 2 3 4]
+(+ (if true 1 0) (reverse (at T 'i))) -- [2 5 2 4]
+(at (select {r: (+ (if true 1 0) (reverse i)) from: T}) 'r) -- [2 5 2 4]
+(at (update {r: (+ (if true 1 0) (reverse i)) from: T}) 'r) -- [2 5 2 4]
+(at (select {r: (+ (if (> (count i) 2) 1 0) (reverse i)) from: T}) 'r) -- [2 5 2 4]
+(at (update {r: (+ (if (> (count i) 2) 1 0) (reverse i)) from: T}) 'r) -- [2 5 2 4]
+(+ (if true 1 0) (prior - (at T 'i))) -- [1 -1 4 -2]
+(at (select {r: (+ (if true 1 0) (prior - i)) from: T}) 'r) -- [1 -1 4 -2]
+(at (update {r: (+ (if true 1 0) (prior - i)) from: T}) 'r) -- [1 -1 4 -2]
+
+;; a condition per row still chooses per row
+(at (select {r: (if (> i 2) i 0) from: T}) 'r) -- [3 0 4 0]
+(at (select {r: (+ (if (> i 2) 1 0) (reverse i)) from: T}) 'r) -- [2 4 2 3]
+;; so does one reached through a let
+(at (select {r: (+ (if (let k (> i 2)) 1 0) (reverse i)) from: T}) 'r) -- [2 4 2 3]
+
+;; a value over the whole columns of another length than the rows' is read
+;; row by row in the select, and the update raises length
+(at (select {r: (if true (til 2) i) from: T}) 'r) -- (list [0 1] [0 1] [0 1] [0 1])
+(update {r: (if true (til 2) i) from: T}) !- length
+
+;; an expression with an effect is read row by row in the select, so a
+;; helper with one sees each cell and runs once per row
+(set G (fn [v] (set n (+ n 1)) (reverse v)))
+(set n 0)
+(at (select {r: (if true (G i) i) from: T}) 'r) -- [3 1 4 1]
+n -- 4
+;; beside such an if, a helper with an effect runs once, never again on
+;; the retry that reads the if as its arm
+(set n 0)
+(at (select {r: (+ (if true 1 0) (G i)) from: T}) 'r) -- [2 5 2 4]
+n -- 1
+(set n 0)
+(at (update {r: (+ (if true 1 0) (G i)) from: T}) 'r) -- [2 5 2 4]
+n -- 1
+
+;; the arm taken that the call cannot take raises the direct call's error,
+;; not the length of the one-element vector
+(+ (if true 'a 'b) (reverse (at T 'i))) !- type
+(select {r: (+ (if true 'a 'b) (reverse i)) from: T}) !- type
+(update {r: (+ (if true 'a 'b) (reverse i)) from: T}) !- type
+(select {r: (+ (if true 'a 'b) (reverse i)) from: T where: (> i 0)}) !- type
+
+;; under by: each group reads the arm taken as one value, as (+ 1 (til 4))
+(at (select {r: (+ 1 (til 4)) from: T by: y}) 'r) -- (list [1 3] [2 4])
+(at (select {r: (+ (if true 1 0) (til 4)) from: T by: y}) 'r) -- (list [1 3] [2 4])
+;; a group of one row too
+(set T1 (table [i y] (list [3] ['p])))
+(at (select {r: (+ 1 (til 4)) from: T1 by: y}) 'r) -- (list [1 2 3 4])
+(at (select {r: (+ (if true 1 0) (til 4)) from: T1 by: y}) 'r) -- (list [1 2 3 4])
+
+;; many arguments of one-value ifs beside a whole-column builtin
+(set F (fn [a b c d e f g h k m] (+ a (+ b (+ c (+ d (+ e (+ f (+ g (+ h (+ k m)))))))))))
+(at (select {r: (F (if true 1 0) (if true 1 0) (if true 1 0) (if true 1 0) (if true 1 0) (if true 1 0) (if true 1 0) (if true 1 0) (if true 1 0) (reverse i)) from: T}) 'r) -- [10 13 10 12]
+(at (update {r: (F (if true 1 0) (if true 1 0) (if true 1 0) (if true 1 0) (if true 1 0) (if true 1 0) (if true 1 0) (if true 1 0) (if true 1 0) (reverse i)) from: T}) 'r) -- [10 13 10 12]
+
+;; a written arm of one element is one value for every row, in the select
+;; as in the update
+(at (select {r: (+ (if true [5] i) (til 4)) from: T}) 'r) -- [5 6 7 8]
+(at (update {r: (+ (if true [5] i) (til 4)) from: T}) 'r) -- [5 6 7 8]

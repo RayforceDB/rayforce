@@ -19261,6 +19261,36 @@ static ray_t* rw_chain(ray_t* e, int64_t i, const uint8_t* reach, rw_ctx_t* c, i
     return out;
 }
 
+static ray_t* rw_chain(ray_t* e, int64_t i, const uint8_t* reach, rw_ctx_t* c, int depth);
+
+/* rw_eval_call's call `x` of `e` again, after it raised length (`err`),
+ * each hidden name of an argument `if` the planner gave as a one-element
+ * vector over several rows bound instead to the arm that `if` takes, as
+ * the direct call takes it (rw_chain): its atom where the arm is one.  Its
+ * answer, or its error, which is the direct call's: (+ (if true 'a 'b)
+ * (reverse i)) raises type.  `err` when no such argument is found. */
+static __attribute__((noinline, cold)) ray_t* rw_eval_call_taken(ray_t* e, ray_t* x, ray_t* err, rw_ctx_t* c,
+                                                                 int depth) {
+    ray_t** es = (ray_t**)ray_data(e);
+    ray_t** xs = (ray_t**)ray_data(x);
+    bool any = false;
+    ray_t* out = NULL;
+    for (int64_t i = 1; i < e->len && i < x->len && !out; i++) {
+        if (xs[i] == es[i] || xs[i]->type != -RAY_SYM) continue;   /* not a hidden name */
+        ray_t* v = ray_env_get_local(xs[i]->i64);
+        if (!v || !ray_is_vec(v) || v->len != 1 || !rw_if_kind(es[i], c->tbl)) continue;
+        if (!any) rw_swallow(err);   /* the first error is not the answer */
+        any = true;
+        v = rw_chain(es[i], 1, NULL, c, depth + 1);
+        if (!v || RAY_IS_ERR(v)) { out = v ? v : ray_error("oom", NULL); break; }
+        ray_err_t berr = ray_env_set_local_rows(xs[i]->i64, v, 1);
+        ray_release(v);
+        if (berr != RAY_OK) out = ray_error(ray_err_code_str(berr), "row-wise: cannot bind a local (%s)", ray_err_code_str(berr));
+    }
+    if (!any) return err;
+    return out ? out : rw_force(ray_eval(x));
+}
+
 /* `e`, a builtin call with such an `if` in an argument: the arguments are
  * evaluated in the evaluator's order, left to right, those up to the last
  * such one here, each bound under a hidden name (`#` names no parsed
@@ -19282,6 +19312,7 @@ static ray_t* rw_eval_call(ray_t* e, rw_ctx_t* c, int depth) {
     ray_t* x = ray_list_new((int32_t)e->len);
     if (!x || RAY_IS_ERR(x)) return x ? x : ray_error("oom", NULL);
     ray_t* out = NULL;
+    bool one = false;   /* an `if` argument of one value over several rows */
     for (int64_t i = 0; i < e->len && !out; i++) {
         ray_t* a = es[i];
         ray_t* hid = NULL;
@@ -19301,6 +19332,11 @@ static ray_t* rw_eval_call(ray_t* e, rw_ctx_t* c, int depth) {
             char nm[32];
             int ln = snprintf(nm, sizeof nm, "#if%lld", (long long)c->next++);
             int64_t s = ray_sym_intern(nm, (size_t)ln);
+            /* one value, as the planner gives an `if` of a one-value
+             * condition: read as the arm it takes if the call raises
+             * length (below), over one row too, where (til 4) beside it
+             * is longer than the rows */
+            one |= has_if && ray_is_vec(v) && v->len == 1;
             ray_err_t berr = ray_env_set_local_rows(s, v, rows);
             ray_release(v);
             if (berr != RAY_OK) { out = ray_error(ray_err_code_str(berr), "row-wise: cannot bind a local (%s)", ray_err_code_str(berr)); break; }
@@ -19316,6 +19352,13 @@ static ray_t* rw_eval_call(ray_t* e, rw_ctx_t* c, int depth) {
     if (!out) {
         x->attrs = e->attrs;
         out = rw_force(ray_eval(x));
+        /* An `if` argument of one value the planner gave as a one-element
+         * vector, beside one that reads the whole column, (+ (if true 1
+         * 0) (til 4)): the length a builtin cannot match, where the direct
+         * call reads the arm the `if` takes, an atom 1 (#2131).  Read so
+         * once more. */
+        if (RAY_UNLIKELY(one) && RAY_IS_ERR(out) && strcmp(ray_err_code(out), "length") == 0)
+            out = rw_eval_call_taken(e, x, out, c, depth);
     }
     ray_release(x);
     return out;
@@ -19764,6 +19807,66 @@ static void zero_row_col_names(ray_t* e, ray_t* tbl, int64_t* syms, int* n, int 
     for (int64_t i = 0; i < e->len; i++) zero_row_col_names(es[i], tbl, syms, n, cap, depth + 1);
 }
 
+
+static bool update_if_reads_row(ray_t* e, ray_t* tbl, int depth);
+static ray_t* update_eval_on_impl(ray_t* sub, ray_t* expr, bool expand, bool* dag_declined, ray_t* mask);
+
+/* Does an `if` in `e` have a condition naming a column of `tbl`, in it or
+ * in a call in it, outside a quoted form?  With the output's aggregates
+ * folded to values, such a condition reads the column row by row; a plain
+ * walk, by name, tells it before select_if_one_whole looks further. */
+static bool if_cond_names_column_at(ray_t* e, ray_t* tbl, int64_t if_id, bool cond, bool* seen, int depth) {
+    ray_t** es = (ray_t**)ray_data(e);
+    bool is_if = es[0] && es[0]->type == -RAY_SYM && es[0]->i64 == if_id && !(es[0]->attrs & ATTR_QUOTED);
+    *seen |= is_if;
+    for (int64_t i = 1; i < e->len; i++) {
+        ray_t* x = es[i];
+        if (!x || (x->attrs & ATTR_QUOTED)) continue;
+        bool c = cond || (is_if && (i & 1) && i + 1 < e->len);
+        if (x->type == -RAY_SYM ? c && ray_table_slot(tbl, x->i64)
+                                : x->type == RAY_LIST && x->len > 0 && depth < 64 &&
+                                  if_cond_names_column_at(x, tbl, if_id, c, seen, depth + 1))
+            return true;
+    }
+    return false;
+}
+
+/* Not an `if` candidate for select_if_one_whole: no call named `if` in
+ * `e`, or one whose condition names a column (if_cond_names_column_at). */
+static bool if_cond_names_column(ray_t* e, ray_t* tbl) {
+    static _Thread_local int64_t if_id;
+    static _Thread_local uint64_t epoch;   /* ids do not survive a re-init (sym.h) */
+    if (RAY_UNLIKELY(epoch != ray_sym_epoch() || !epoch)) {
+        if_id = ray_sym_intern("if", 2);
+        epoch = ray_sym_epoch();
+    }
+    bool seen = false;
+    return e->len == 0 || (e->attrs & ATTR_QUOTED) || if_cond_names_column_at(e, tbl, if_id, false, &seen, 0) || !seen;
+}
+
+/* `expr`, a select's output holding an `if` whose conditions are each one
+ * value, read over the whole columns, as update and the direct call read
+ * it (#2131): row by row, a whole-column builtin beside or in the arm it
+ * takes saw one cell, so (if (> (count i) 2) (til 4) i) gave a copy of
+ * [0 1 2 3] per row and (if true (reverse i) i) gave i.  It is the
+ * update's value for the expression (update_eval_on_impl), so the two
+ * agree.  Only an expression without an effect, whose value has one cell
+ * per row; NULL for any other, or an error, which leaves it to the
+ * per-row pass. */
+static __attribute__((noinline, cold)) ray_t* select_if_one_whole(ray_t* expr, ray_t* tbl, int64_t nrows) {
+    if (if_cond_names_column(expr, tbl) || !rw_has_if(expr, tbl, 0) ||
+        update_if_reads_row(expr, tbl, 0) || !rw_pure(expr, tbl, 0)) return NULL;
+    /* whole columns, also inside a nested select one of whose outer
+     * select's outputs is being read row by row */
+    int64_t aqr = g_active_query_row;
+    g_active_query_row = -1;
+    ray_t* v = update_eval_on_impl(tbl, expr, false, NULL, NULL);
+    g_active_query_row = aqr;
+    if (v && RAY_IS_ERR(v)) { rw_swallow(v); return NULL; }
+    if (v && (ray_is_vec(v) || v->type == RAY_LIST) && v->len == nrows) return v;
+    if (v) ray_release(v);
+    return NULL;
+}
 
 /* Does the call `e` name a column of `tbl` among its arguments, or theirs,
  * outside a quoted form?  A head is the function called, not read. */
@@ -43550,6 +43653,8 @@ by_dict_done:
                                     : nrows == 0 ? select_fallback_empty_col(expr, expanded_src ? expanded_src : dict_elems[i + 1], eval_tbl, rowif_pre_rows,
                                                                                  expr_agg || helper_agg, &empty_one)
                                     : g->if_mix_one ? select_per_row_mix(expr, eval_tbl, nrows)
+                                    : RAY_UNLIKELY(expr->type == RAY_LIST) && (col = select_if_one_whole(expr, eval_tbl, nrows))
+                                    ? col
                                     : eval_expr_per_row_impl(expr, eval_tbl, nrows);
                                 bool enlist_scalar = whole_verb && expr_is_enlist_call(expr, eval_tbl);
                                 /* fold over a column, (at v 0): one value of

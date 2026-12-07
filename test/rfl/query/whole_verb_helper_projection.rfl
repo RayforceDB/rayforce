@@ -264,11 +264,14 @@ cnt -- 1
 ;; answers equal update and by: for the same expression
 (at (update {v: (H c) from: T}) 'v) -- [9 5 1 4 1 3]
 (at (select {v: (H c) from: T by: g}) 'v) -- (list [5 4 3] [9 1 1])
-;; unchanged: a closure, and a verb in an if arm, are called per row
+;; unchanged: a closure is called per row
 (set H ((fn [z] (fn [v] (let q z) (reverse v))) 1))
 (at (select {v: (H c) from: T}) 'v) -- [3 1 4 1 5 9]
+;; a verb in the arm an if of a one-value condition takes reads the whole
+;; column, as update and the direct call read it (#2131)
 (set H (fn [v] (let q 1) (if (> (count v) 0) (reverse v) v)))
-(at (select {v: (H c) from: T}) 'v) -- [3 1 4 1 5 9]
+(at (select {v: (H c) from: T}) 'v) -- [9 5 1 4 1 3]
+(at (update {v: (H c) from: T}) 'v) -- [9 5 1 4 1 3]
 
 ;; a lambda literal of several statements is such a helper too
 (set T2 (table [i b f L] (list (til 4) [5 2 7 1] [2.5 0.5 3.5 1.5] (list [1 2] [3] [4 5 6] [7]))))
