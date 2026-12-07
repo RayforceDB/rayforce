@@ -777,6 +777,13 @@ static bool if_const_str_atom(ray_graph_t* g, uint32_t id) {
     return bx && bx->literal && bx->literal->type == -RAY_STR;
 }
 
+void ray_if_mix_refuse(ray_graph_t* g, int8_t tt, int8_t et) {
+    ray_t* err = ray_error("type", "if: branches mix %s and %s",
+                           ray_type_name(tt), ray_type_name(et));
+    g->if_mix_err = g->compile_err ? NULL : err;
+    graph_compile_failure(g, err);
+}
+
 ray_op_t* ray_if(ray_graph_t* g, ray_op_t* cond, ray_op_t* then_val, ray_op_t* else_val) {
     if (!cond || !then_val || !else_val) return NULL;   /* an input that failed to build */
     /* 3-input node: cond, then, else — needs ext node */
@@ -802,10 +809,8 @@ ray_op_t* ray_if(ray_graph_t* g, ray_op_t* cond, ray_op_t* then_val, ray_op_t* e
     if (out_type == IF_TYPE_MIX) {
         g->if_mix = true;
         g->if_refused = true;
-        ray_t* err = ray_error("type", "if: branches mix %s and %s",
-                               ray_type_name(tt), ray_type_name(et));
-        g->if_mix_err = g->compile_err ? NULL : err;
-        graph_compile_failure(g, err);
+        if (g->if_mix_defer) { g->if_mix_tt = tt; g->if_mix_et = et; return NULL; }
+        ray_if_mix_refuse(g, tt, et);
         return NULL;
     }
     if (out_type < 0) return NULL;

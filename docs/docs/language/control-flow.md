@@ -125,9 +125,13 @@ vector, a literal such as `[1 2]` or a name holding one, still raises `type`
 beside an arm of no common type, since such an arm is read against the rows
 before the `where:`. A chain of several pairs reads as the `if`s it nests:
 `(if (> (count v) 9) 0 (> (count v) 2) s 0)` is `[a b c d]`. Under `by:` a
-condition that reads a column is read over each group's rows and may differ
-from group to group, so there only one that reads no column, such as `true`,
-lets the arms differ in type; any other raises as above. An `if` whose
+condition that is one value of the rows it reads, such as `(== (first s)
+'a)`, is read over each group's rows: each group takes its own arm, as the
+call over that group's rows does, so a `select` answers one cell per group
+and an aggregate of the `if` reads the arm its group took
+([#2162](https://github.com/RayforceDB/rayforce/issues/2162)). An `update`
+keeps one type for its column, so groups that took arms of two types raise
+its group type error. An `if` whose
 arms are all constants, inside another's arm, keeps its earlier answer, the
 arm taken spread over the rows: `(if (> (count v) 2) 'x (if (> (count v) 9)
 0 'x))` is `[x x x x]`:

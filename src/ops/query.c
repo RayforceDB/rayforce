@@ -3204,9 +3204,49 @@ static bool expr_reads_no_column(ray_t* expr, ray_t* tbl);
  * `left`: how many `if`s compile_if_mix left to the evaluator in the
  * running select or update, from 0 at its start (ray_select_lowered,
  * ray_update_lowered) and back to the count around it when it ends; with
- * none, no evaluator pass looks for one. */
-typedef struct { int by; uint32_t left; } if_mix_state_t;
+ * none, no evaluator pass looks for one.
+ * `upd_out`: the output of the running update by: whose groups are being
+ * evaluated (ray_update_on), restored around the run (ray_update_on_by);
+ * `upd_rows`, whether it reads a local bound from the rows
+ * (expr_reads_rows_local), -1 until a group's compile first asks, then
+ * kept for the output's later groups.
+ * `rowarm`: how many arms of an `if` whose condition is per row the
+ * evaluator is in (rw_chain). */
+typedef struct { int by; uint32_t left; ray_t* upd_out; int8_t upd_rows; int rowarm; } if_mix_state_t;
+/* Does `e` read a local, no column of `tbl`, bound from the rows of a
+ * table (ray_env_binding_rows): a query's `do` binds its `let`s so, from
+ * the whole table before the groups (hoist_do_expr), where a group's direct
+ * call reads its own rows (#2240). */
+static bool expr_reads_rows_local(ray_t* e, ray_t* tbl, int depth) {
+    if (!e || (e->attrs & ATTR_QUOTED) || depth > 256) return false;
+    if (e->type == -RAY_SYM)
+        return !(tbl && tbl->type == RAY_TABLE && ray_table_has_col(tbl, e->i64)) &&
+               ray_env_binding_rows(e->i64) == 1;
+    if (e->type != RAY_LIST) return false;
+    ray_t** es = (ray_t**)ray_data(e);
+    for (int64_t i = 0; i < e->len; i++)
+        if (expr_reads_rows_local(es[i], tbl, depth + 1)) return true;
+    return false;
+}
 static _Thread_local if_mix_state_t g_if_mix;
+/* The conditions of the `if`s whose arms the planner is compiling,
+ * innermost first (compile_if_chain_dag), read only by compile_if_mix;
+ * a nested select or update starts its own (ray_select_lowered,
+ * ray_update_lowered). */
+typedef struct if_cond_link { ray_t* cond; ray_t* tbl; struct if_cond_link* up; } if_cond_link_t;
+static _Thread_local if_cond_link_t* g_if_conds;
+/* Is an `if` being compiled or evaluated in an arm of one whose condition
+ * is per row? */
+static bool if_in_row_arm(void) {
+    if (g_if_mix.rowarm > 0) return true;
+    for (if_cond_link_t* l = g_if_conds; l; l = l->up)
+        if (!expr_one_value(l->cond, l->tbl, 0)) return true;
+    return false;
+}
+static bool upd_out_reads_rows_local(ray_t* tbl) {
+    if (g_if_mix.upd_rows < 0) g_if_mix.upd_rows = expr_reads_rows_local(g_if_mix.upd_out, tbl, 0);
+    return g_if_mix.upd_rows;
+}
 __attribute__((noinline, cold)) static ray_op_t*
 compile_if_mix(ray_graph_t* g, ray_t** a, int64_t nargs, ray_op_t* r, uint32_t t_id, uint32_t e_id) {
     if (r && ((if_arm_text(&g->nodes[t_id]) && if_arm_text(&g->nodes[e_id])) || !ray_if_text_mix(g, r)))
@@ -3222,7 +3262,21 @@ compile_if_mix(ray_graph_t* g, ray_t** a, int64_t nargs, ray_op_t* r, uint32_t t
     }
     g->if_mix = false;
     if (!expr_one_value(a[0], g->table, 0)) return r;
-    if ((g_if_mix.by || select_running_by()) && !expr_reads_no_column(a[0], g->table)) return r;
+    /* Under an update by: the graph reads one group's rows, where the
+     * condition is one value: it takes its arm, as the group's direct call
+     * does (#2162).  A text `if` the planner made keeps its answer, and so
+     * does an output that reads a local bound from the whole table's rows,
+     * which a group does not read from its own rows (#2240), and an `if`
+     * in an arm of one whose condition is per row, which the rows of a
+     * group blend with its other arm as dev did: the refusal stays. */
+    if ((r && g_if_mix.by) || select_running_by() ||
+        (g_if_mix.by && if_in_row_arm()) ||
+        (g_if_mix.by && g_if_mix.upd_out && upd_out_reads_rows_local(g->table))) {
+        if (!expr_reads_no_column(a[0], g->table)) {
+            if (!r && select_running_by()) g->if_mix_by = true;
+            return r;
+        }
+    }
     bool filtered = false;
     for (uint32_t i = 0; i < g->node_count && !filtered; i++) filtered = g->nodes[i].opcode == OP_FILTER;
     if (filtered) {
@@ -3238,6 +3292,8 @@ compile_if_mix(ray_graph_t* g, ray_t** a, int64_t nargs, ray_op_t* r, uint32_t t
     }
     g->if_mix_err = NULL;   /* freed above, or another's: never read again */
     g->if_mix_one = true;
+    /* left only because the update by: graph reads one group's rows */
+    if (g_if_mix.by && !expr_reads_no_column(a[0], g->table)) g->if_mix_group = true;
     g_if_mix.left++;
     return NULL;
 }
@@ -3247,9 +3303,19 @@ compile_if_mix(ray_graph_t* g, ray_t** a, int64_t nargs, ray_op_t* r, uint32_t t
 __attribute__((noinline)) static ray_op_t*
 compile_if_typed(ray_graph_t* g, ray_t** a, int64_t nargs, ray_op_t* c, ray_op_t* t, ray_op_t* e) {
     uint32_t t_id = t->id, e_id = e->id;
+    g->if_mix_defer = true;
     ray_op_t* r = ray_if(g, c, t, e);
-    if (RAY_UNLIKELY(r ? r->out_type == RAY_SYM || r->out_type == RAY_STR : g->if_mix))
-        return compile_if_mix(g, a, nargs, r, t_id, e_id);
+    g->if_mix_defer = false;
+    if (RAY_UNLIKELY(r ? r->out_type == RAY_SYM || r->out_type == RAY_STR : g->if_mix)) {
+        /* a refusal's error is built only when compile_if_mix keeps it,
+         * not for an `if` it leaves to the evaluator (one more left) */
+        bool refused = !r && g->if_mix;
+        int8_t tt = g->if_mix_tt, et = g->if_mix_et;
+        uint32_t left = g_if_mix.left;
+        ray_op_t* out = compile_if_mix(g, a, nargs, r, t_id, e_id);
+        if (refused && g_if_mix.left == left) ray_if_mix_refuse(g, tt, et);
+        return out;
+    }
     return r;
 }
 
@@ -3258,11 +3324,15 @@ static ray_op_t* compile_if_chain_dag(ray_graph_t* g, ray_t** a, int64_t nargs) 
     ray_op_t* c = compile_expr_dag(g, a[0]);
     if (!c) return NULL;
     uint32_t c_id = c->id;
+    if_cond_link_t** conds = &g_if_conds;
+    if_cond_link_t link = { a[0], g->table, *conds };
+    *conds = &link;
     g->if_arm_depth++;
     ray_op_t* t = compile_expr_dag(g, a[1]);
     uint32_t t_id = t ? t->id : 0;
     ray_op_t* e = t ? compile_if_chain_dag(g, a + 2, nargs - 2) : NULL;
     g->if_arm_depth--;
+    *conds = link.up;
     if (!t || !e) return NULL;
     c = &g->nodes[c_id];
     t = &g->nodes[t_id];
@@ -7052,6 +7122,12 @@ static ray_t* nested_agg_compile_err(ray_t* expr, ray_t* tbl) {
     ray_graph_t* g = ray_graph_new(tbl);
     if (!g) return ray_error("oom", NULL);
     ray_op_t* op = compile_expr_dag(g, expr);
+    /* an `if` refused only for a condition that is one value per group:
+     * the output's evaluation per group takes each group's arm (#2162) */
+    if (!op && g->if_mix_by && g->compile_err && g->compile_err == g->if_mix_err) {
+        ray_graph_free(g);
+        return NULL;
+    }
     ray_t* err = graph_take_compile_err(g);
     for (uint32_t i = 0; op && !err && i < g->node_count; i++) {
         if (g->nodes[i].opcode != OP_SCAN || !(g->nodes[i].flags & OP_FLAG_INVALID_SCAN))
@@ -18741,11 +18817,24 @@ static ray_t* rw_if_cells_check(ray_t* expr, ray_t* tbl, ray_t* res) {
 static ray_t* eval_expr_per_row_impl(ray_t* expr, ray_t* tbl, int64_t nrows);
 static ray_t* eval_expr_per_row_core(ray_t* expr, ray_t* tbl, int64_t nrows);
 static int64_t query_count_running(ray_t* e, ray_t* tbl, bool grouped, int depth);
-static ray_t* rw_inner_ifs_check(ray_t* e, ray_t* tbl, int64_t nrows, int depth) {
+static bool expr_one_value(ray_t* e, ray_t* tbl, int depth);
+static bool expr_reads_no_column(ray_t* expr, ray_t* tbl);
+/* Each condition of the `if` chain `e` one value of the rows it is given
+ * that reads a column, such as (== (first s) 'a): over one group's rows of
+ * an update by: it takes that group's arm, as the group's direct call and
+ * select by: do (#2162), so the whole table's rows do not judge its arms. */
+static bool rw_if_group_conds(ray_t* e, ray_t* tbl) {
+    ray_t** es = (ray_t**)ray_data(e);
+    for (int64_t i = 1; i < e->len - 1; i += 2)
+        if (!expr_one_value(es[i], tbl, 0) || expr_reads_no_column(es[i], tbl)) return false;
+    return true;
+}
+
+static ray_t* rw_inner_ifs_check(ray_t* e, ray_t* tbl, int64_t nrows, int depth, bool by) {
     if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len < 2 || depth > 32)
         return NULL;
     if (depth > 0 && rw_if_kind(e, tbl)) {
-        if (!rw_pure(e, tbl, 0)) return NULL;
+        if (!rw_pure(e, tbl, 0) || (by && rw_if_group_conds(e, tbl))) return NULL;
         /* a running call in it reads its whole column, not one cell
          * (#2118): its rows are not run one by one here */
         if (query_count_running(e, tbl, false, 0) > 0) return NULL;
@@ -18762,7 +18851,7 @@ static ray_t* rw_inner_ifs_check(ray_t* e, ray_t* tbl, int64_t nrows, int depth)
     if (kind == RW_CALL_NONE || kind == RW_CALL_TRY) return NULL;
     ray_t** es = (ray_t**)ray_data(e);
     for (int64_t i = 1; i < e->len; i++) {
-        ray_t* err = rw_inner_ifs_check(es[i], tbl, nrows, depth + 1);
+        ray_t* err = rw_inner_ifs_check(es[i], tbl, nrows, depth + 1, by);
         if (err) return err;
     }
     return NULL;
@@ -19032,7 +19121,7 @@ static ray_t* eval_expr_per_row_core(ray_t* expr, ray_t* tbl, int64_t nrows) {
      * gives one BOOL column even when the arms mix (#1488). */
     if (!RAY_IS_ERR(result) && tbl && tbl->type == RAY_TABLE &&
         !rw_if_kind(expr, tbl) && rw_has_if(expr, tbl, 0)) {
-        ray_t* err = rw_inner_ifs_check(expr, tbl, nrows, 0);
+        ray_t* err = rw_inner_ifs_check(expr, tbl, nrows, 0, false);
         if (err) { ray_release(result); return err; }
     }
     return rw_if_cells_check(expr, tbl, result);
@@ -19691,12 +19780,15 @@ static bool rw_if_mix_one(ray_t* e, ray_t* tbl) {
 }
 
 /* Is the `if` chain `e` one the planner leaves to the evaluator for arms of
- * no common type and a one-value condition, whatever its arms read? */
+ * no common type and a one-value condition, whatever its arms read?  Not
+ * one it leaves only because an update by: reads one group's rows
+ * (g->if_mix_group): there the chain is read as the group's direct call
+ * reads it, each arm as it stands, neither spread nor nested. */
 static bool rw_if_mix_left(ray_t* e, ray_t* tbl) {
     ray_t* x = edge_skip_unwrap(e, 0);   /* the planner reads first and last by name */
     if (!x) return false;
     ray_graph_t* g = ray_graph_new(tbl);
-    bool mix = g && !compile_expr_dag(g, x) && g->if_mix_one;
+    bool mix = g && !compile_expr_dag(g, x) && g->if_mix_one && !g->if_mix_group;
     if (g) ray_graph_free(g);
     ray_release(x);
     return mix;
@@ -19754,6 +19846,9 @@ static ray_t* rw_chain(ray_t* e, int64_t i, const uint8_t* reach, rw_ctx_t* c, i
     if (!t) { ray_release(cv); return ray_error("oom", NULL); }
     if (!rw_truth(cv, nr, t)) { scratch_free(thdr); ray_release(cv); return ray_error("oom", NULL); }
     bool sel_t = nr == 0, sel_f = nr == 0;
+    /* its arms blend per row: a one-value `if` in one keeps its refusal
+     * under an update by: (compile_if_mix) */
+    g_if_mix.rowarm++;
     for (int64_t r = 0; r < nr; r++) {
         bool in = !reach || reach[r];
         sel_t |= in && t[r];
@@ -19787,6 +19882,7 @@ static ray_t* rw_chain(ray_t* e, int64_t i, const uint8_t* reach, rw_ctx_t* c, i
             else out = rw_blend(cv, tv, ev, be, next == n - 1 ? es[n - 1] : NULL, c);
         }
     }
+    g_if_mix.rowarm--;
     scratch_free(thdr);
     return out;
 }
@@ -29887,10 +29983,15 @@ static ray_t* ray_select_lowered(ray_t** args, int64_t n) {
     exec_scan_init(&ss.defer);
     const ray_pool_scan_t* prev_scan = ray_pool_scan_get();
     t_select_scan = &ss;
-    uint32_t mix_left = g_if_mix.left;   /* this select's own count from 0 (#2104) */
-    g_if_mix.left = 0;
+    /* this select's own state, from none (#2104): a select run inside an
+     * update by: does not read one group's rows (#2162) */
+    if_mix_state_t mix_prev = g_if_mix;
+    if_cond_link_t* conds_prev = g_if_conds;
+    g_if_mix = (if_mix_state_t){ .upd_rows = -1 };
+    g_if_conds = NULL;
     ray_t* r = ray_select_impl(args, n, 0);
-    g_if_mix.left = mix_left;
+    g_if_mix = mix_prev;
+    g_if_conds = conds_prev;
     fv_assert_no_private(r);
     t_select_scan = prev_ss;
     ray_pool_scan_set(prev_scan);
@@ -48436,9 +48537,13 @@ static ray_t* ray_update_lowered(ray_t** args, int64_t n);
 static ray_t* ray_update_on(ray_t* dict, ray_t* tbl, int64_t inplace_sym);
 /* An update with a `by:` counts it in g_if_mix.by while it runs (#2104). */
 __attribute__((noinline, cold)) static ray_t* ray_update_on_by(ray_t* dict, ray_t* tbl, int64_t inplace_sym) {
+    ray_t* prev_out = g_if_mix.upd_out;   /* set per output (ray_update_on) */
+    int8_t prev_rows = g_if_mix.upd_rows;
     g_if_mix.by++;
     ray_t* r = ray_update_on(dict, tbl, inplace_sym);
     g_if_mix.by--;
+    g_if_mix.upd_out = prev_out;
+    g_if_mix.upd_rows = prev_rows;
     return r;
 }
 
@@ -48660,11 +48765,16 @@ static ray_t* ray_update_lowered(ray_t** args, int64_t n) {
     }
     if (sp_dict) q = sp_dict;
     if (fv_dict) ray_release(tbl);
-    uint32_t mix_left = g_if_mix.left;   /* this update's own count from 0 (#2104) */
-    g_if_mix.left = 0;
+    /* this update's own state, from none (#2104): one run inside an
+     * update by: reads its own table, not one group's rows (#2162) */
+    if_mix_state_t mix_prev = g_if_mix;
+    if_cond_link_t* conds_prev = g_if_conds;
+    g_if_mix = (if_mix_state_t){ .upd_rows = -1 };
+    g_if_conds = NULL;
     ray_t* r = RAY_UNLIKELY(uflags & UPD_BY) ? ray_update_on_by(q, qt, inplace_sym)
                                              : ray_update_on(q, qt, inplace_sym);
-    g_if_mix.left = mix_left;
+    g_if_mix = mix_prev;
+    g_if_conds = conds_prev;
     if (sp_dict) ray_release(sp_dict);
     if (fv_dict) ray_release(fv_dict);
     fv_assert_no_private(r);
@@ -48909,6 +49019,8 @@ static ray_t* ray_update_on(ray_t* dict, ray_t* tbl, int64_t inplace_sym) {
             }
             bool cache_dependencies = (prepared_expr ? pure_expansion : query_inline_pure(agg_expr, 0));
             bool dag_declined = false;   /* the planner declined this expression for a group */
+            g_if_mix.upd_out = agg_expr;  /* the output its groups compile (compile_if_mix) */
+            g_if_mix.upd_rows = -1;
 
             /* We need to evaluate the aggregate per group.
              * Build the result column by evaluating the expression on each group's subset. */
@@ -49022,7 +49134,7 @@ static ray_t* ray_update_on(ray_t* dict, ray_t* tbl, int64_t inplace_sym) {
                 if (gi == 0 && dag_declined && !RAY_IS_ERR(agg_result) &&
                     rw_has_if(agg_expr, tbl, 0)) {
                     ray_t* x = expand ? query_inline_helpers(agg_expr, tbl) : (ray_retain(agg_expr), agg_expr);
-                    ray_t* err = rw_inner_ifs_check(x, tbl, nrows2, 0);
+                    ray_t* err = rw_inner_ifs_check(x, tbl, nrows2, 0, true);
                     ray_release(x);
                     if (err) { ray_release(agg_result); agg_result = err; }
                 }
@@ -49105,7 +49217,7 @@ static ray_t* ray_update_on(ray_t* dict, ray_t* tbl, int64_t inplace_sym) {
                         if (!rr || !orr) {
                             ray_release(agg_result); ray_release(out_col);
                             UPDATE_BY_CLEANUP_COLS(); ray_release(groups); ray_release(tbl); DICT_VIEW_CLOSE(updv);
-                            return ray_error("type", "update by: group result type %s does not match %s", ray_type_name(rt), ray_type_name(out_type));
+                            return ray_error("type", "update by: output `%.*s` group result type %s does not match %s", (int)(ray_sym_str(kid) ? ray_str_len(ray_sym_str(kid)) : 1), ray_sym_str(kid) ? ray_str_ptr(ray_sym_str(kid)) : "?", ray_type_name(rt), ray_type_name(out_type));
                         }
                         if (rr > orr) {
                             ray_t* promoted = update_by_promote(out_col, rt);
@@ -49162,6 +49274,9 @@ static ray_t* ray_update_on(ray_t* dict, ray_t* tbl, int64_t inplace_sym) {
             upd_names[upd_i] = kid;
             upd_cols[upd_i] = out_col;
             upd_i++;
+            /* the output, a helper expansion maybe, ends here: nothing
+             * borrows it past its groups */
+            g_if_mix.upd_out = NULL;
             if (prepared_expr) { ray_release(prepared_expr); prepared_expr = NULL; }
             for (int di = 0; di < dependencies.n; di++) ray_release(dependencies.exprs[di]);
             dependencies.n = 0;
