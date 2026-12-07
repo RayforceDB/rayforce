@@ -824,11 +824,17 @@ name rebound to another function answers as that function, and a column or
 a local of the same name hides the global. Every other name in a global
 lambda's body is a column of the table or a bound global. A `do` of
 several forms in `apply`'s argument runs once before the query, as before,
-and the call is then `apply` over its value. These keep their answers: a
-lambda that captures a value of the function that made it
-([#2161](https://github.com/RayforceDB/rayforce/issues/2161)), a helper
-calling another helper
-([#2160](https://github.com/RayforceDB/rayforce/issues/2160)), recursion, a body with a `let` or an effect, a
+and the call is then `apply` over its value. A global lambda a body calls
+by its name is written in place in the twin, in the same class
+([#2160](https://github.com/RayforceDB/rayforce/issues/2160)): with
+`(set g2 (fn [v] (g v)))`, `(g2 'x)`, `((fn [v] (g v)) 'x)` and `apply` of
+a lambda calling `g` answer as `(in 'x s)`, while a chain of calls is at
+most eight lambdas long, the query reaches at most eight distinct lambdas
+through one call, and the helpers written in place add at most 512 forms to
+the twin; past those limits the call keeps its answer. These keep their answers too: a lambda that captures a value of the function that
+made it ([#2161](https://github.com/RayforceDB/rayforce/issues/2161)), a
+helper reaching one of these through another, recursion and mutual
+recursion, a body with a `let` or an effect, a
 body naming a local of the function the query is written in, an argument
 with an effect in a call by name, `apply` of `in` or of `not-in` itself,
 and `apply` to anything but two atoms written as such: a column, a vector,

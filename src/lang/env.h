@@ -262,8 +262,9 @@ extern uint64_t g_env_member_alias_mask;
  * and by the next six bits of their ids: a name is one of them only when
  * both its bits are set. */
 extern uint64_t g_env_leads_mask, g_env_leads_mask2;
-/* Moved each time a global is bound to a lambda or stops being bound to one:
- * what is known of the global lambdas holds while it stays. */
+/* Moved each time a global is bound to a lambda or stops being bound to one,
+ * or a name of in, not-in or apply moves: what is known of the global
+ * lambdas holds while it stays. */
 extern uint64_t g_env_lambda_gen;
 /* The global names bound to a lambda or to the apply builtin, kept the same
  * way: a call through one may reach in or not-in (#2062). */

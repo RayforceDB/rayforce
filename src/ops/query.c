@@ -3226,21 +3226,21 @@ static ray_t* query_lambda_params(ray_t* p) {
 }
 
 static inline uint64_t in_atom_gate_mask(void);
-static bool in_lambda_body_in(ray_t* e, ray_t* tbl, uint64_t mask);
+static bool in_lambda_body_in(ray_t* e, ray_t* tbl, bool follow);
 /* A named helper with no parameters whose body calls in or not-in (judged
  * by function object, in_lambda_body_in): the inliners leave its call as
  * written, as before #2126.  An atom's membership written in place is one
  * value over the kept rows (#2008), which a call of the helper written in
- * place would not give; named helpers reaching in are #2142's. */
+ * place would not give; query_in_twins writes such a call as its twin
+ * (#2062). */
 __attribute__((noinline, cold))
 static bool query_zero_param_named_in(ray_t* fn, ray_t* tbl) {
     ray_t* ps = LAMBDA_PARAMS(fn);
     if (!ps || ps->type == RAY_SYM) return false;
     ray_t* bodies = LAMBDA_BODY(fn);
     if (!bodies || bodies->type != RAY_LIST) return false;
-    uint64_t mask = in_atom_gate_mask();
     for (int64_t i = 0; i < bodies->len; i++)
-        if (in_lambda_body_in(((ray_t**)ray_data(bodies))[i], tbl, mask)) return true;
+        if (in_lambda_body_in(((ray_t**)ray_data(bodies))[i], tbl, false)) return true;
     return false;
 }
 
@@ -7531,6 +7531,7 @@ static void qt_free_agg(ray_t* e, qt_ctx_t* c) {
 /* The call `e` of three, its first argument naming no column: a call of
  * in or not-in, judged by the function object its head holds? */
 static ray_t* (*in_atom_head_fn_any(ray_t* h))(ray_t*, ray_t*);
+static bool in_atom_head_fn_any_global(ray_t* h);
 static inline ray_t* (*in_atom_head_fn(ray_t* h, ray_t* tbl))(ray_t*, ray_t*);
 
 /* The heads a gate may look up: only a global name bound directly to in
@@ -7599,33 +7600,124 @@ static inline int64_t in_lambda_fn_name(void) {
 
 /* Does `e`, a lambda literal's body, call in or not-in anywhere?  One
  * pass over its calls with a stack of the calls still to read, no call per
- * call: only a call of three whose head's bit `mask` (in_atom_gate_mask:
- * in, not-in and the names bound to them) sets is looked up.  A body with
- * more calls waiting than the stack holds is read as calling neither, so
- * its call stays as written. */
+ * call: only a call whose head's bit `mask` sets is looked up.  `mask` is
+ * in_atom_gate_mask (in, not-in and the names bound to them), or
+ * in_head_gate_mask, which adds the global lambdas: a call of one is
+ * read as its body (#2160), each lambda once per walk, so a helper calling
+ * itself or another is read once.  A body with more calls waiting than the
+ * stack holds, or more lambdas than the walk remembers, is read as calling
+ * neither, so its call stays as written. */
+/* The global lambdas found to reach no in or not-in whatever the table or
+ * frame (#2160): one entry per slot, kept while g_env_lambda_gen stays,
+ * which moves when any global lambda or name of in, not-in or apply does,
+ * so a helper called in many queries is walked once.  Asked only of the
+ * lambda a query's call names (in_named_kind), whose whole answer it is:
+ * an entry is made only by a walk that read every lambda it reached within
+ * its limits, so a walk from that lambda alone finds no in either. */
+typedef struct { ray_t* fn; uint64_t gen; } in_no_memo_t;
+static _Thread_local in_no_memo_t in_no_memo[16];
+static inline in_no_memo_t* in_no_slot(ray_t* f) { return &in_no_memo[((uintptr_t)f >> 6) & 15]; }
+static inline bool in_no_known(ray_t* f) {
+    uint64_t gen = __atomic_load_n(&g_env_lambda_gen, __ATOMIC_ACQUIRE);
+    in_no_memo_t* m = in_no_slot(f);
+    return m->fn == f && m->gen == gen && gen != 0;
+}
+
+enum { IN_BODY_STK = 64, IN_BODY_SEEN = 8 };
+typedef struct {
+    ray_t* stk[IN_BODY_STK];
+    int    sp;
+    int    nseen;
+    bool   dep;   /* a column or a local hid a name of in, not-in or a global lambda */
+    bool   follow;   /* the bodies of the global lambdas called are read too */
+    ray_t* seen[IN_BODY_SEEN];
+} in_body_walk_t;
+
+static bool in_lambda_obj_parts(ray_t* f, ray_t** params, ray_t** body);
+static ray_t* in_named_fn(ray_t* h, ray_t* tbl);
+
+/* The walk at a call of `n` whose head `h` has its bit in the walk's mask:
+ * 1 when it is a call of in or not-in, -1 when the walk must stop, 0 to go
+ * on, with the body of a global lambda it names pushed when it is one the
+ * twin may write (no closure, one body) and the walk has not read. */
 __attribute__((noinline, cold))
-static bool in_lambda_head_in(ray_t* h, ray_t* tbl) { return in_atom_head_fn(h, tbl) != NULL; }
-static bool in_lambda_body_in(ray_t* e, ray_t* tbl, uint64_t mask) {
+static int in_lambda_head_in(ray_t* h, int64_t n, ray_t* tbl, in_body_walk_t* w) {
+    if (n == 3 && ((in_atom_gate_mask() >> ((uint64_t)h->i64 & 63)) & 1)) {
+        if (in_atom_head_fn(h, tbl)) return 1;
+        /* in or not-in hidden here: the answer is this table's and frame's */
+        if (in_atom_head_fn_any_global(h)) w->dep = true;
+    }
+    if (!w->follow || !in_call_gate(h->i64)) return 0;
+    /* in_no_memo is not asked here: a callee skipped as known would not be
+     * counted toward the walk's limits, nor would the lambdas it calls, so
+     * the walk would stop where it did not before, and the answer would
+     * depend on which queries ran first */
+    ray_t* f = in_named_fn(h, tbl);
+    ray_t *params, *body;
+    if (!f) {
+        ray_t* g = ray_env_get_global(h->i64);
+        if (g && g->type == RAY_LAMBDA) w->dep = true;
+        return 0;
+    }
+    if (!in_lambda_obj_parts(f, &params, &body)) return 0;
+    for (int i = 0; i < w->nseen; i++) if (w->seen[i] == f) return 0;
+    if (w->nseen == IN_BODY_SEEN) return -1;
+    w->seen[w->nseen++] = f;
+    if (body && body->type == RAY_LIST && !(body->attrs & ATTR_QUOTED) && body->len > 0) {
+        if (w->sp == IN_BODY_STK) return -1;
+        w->stk[w->sp++] = body;
+    }
+    return 0;
+}
+static bool in_lambda_body_in_dep(ray_t* e, ray_t* tbl, bool follow, bool* dep) {
     if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len == 0) return false;
-    ray_t* stk[64];
-    int sp = 0;
-    stk[sp++] = e;
-    while (sp > 0) {
-        ray_t* x = stk[--sp];
+    in_body_walk_t w;
+    w.sp = 0;
+    w.nseen = 0;
+    w.dep = false;
+    w.follow = follow;
+    w.stk[w.sp++] = e;
+    /* the generation the walk reads under, read first: a function moved
+     * during the walk leaves what it recorded stale */
+    uint64_t gen = __atomic_load_n(&g_env_lambda_gen, __ATOMIC_ACQUIRE);
+    uint64_t mm = in_atom_gate_mask();
+    uint64_t cm = follow ? in_call_gate_mask() : 0;
+    uint64_t hm = follow ? __atomic_load_n(&g_env_callee_hi_mask, __ATOMIC_ACQUIRE) : 0;
+    while (w.sp > 0) {
+        ray_t* x = w.stk[--w.sp];
         ray_t** xs = (ray_t**)ray_data(x);
         int64_t n = x->len;
         ray_t* h = xs[0];
-        if (n == 3 && h && h->type == -RAY_SYM && ((mask >> ((uint64_t)h->i64 & 63)) & 1) && in_lambda_head_in(h, tbl))
-            return true;
+        bool sym = h && h->type == -RAY_SYM;
+        uint64_t id = sym ? (uint64_t)h->i64 : 0;
+        /* in or not-in by its bit, or a global lambda by both of its bits */
+        if (sym && ((n == 3 && ((mm >> (id & 63)) & 1)) || (((cm >> (id & 63)) & 1) && ((hm >> ((id >> 6) & 63)) & 1)))) {
+            int r = in_lambda_head_in(h, n, tbl, &w);
+            if (r) { *dep = true; return r > 0; }
+        }
         for (int64_t i = 0; i < n; i++) {
             ray_t* y = xs[i];
             if (y && y->type == RAY_LIST && !(y->attrs & ATTR_QUOTED) && y->len > 0) {
-                if (sp == 64) return false;
-                stk[sp++] = y;
+                if (w.sp == IN_BODY_STK) { *dep = true; return false; }
+                w.stk[w.sp++] = y;
             }
         }
     }
+    *dep = w.dep;
+    /* every lambda the walk read was read whole, its callees too: none
+     * reaches in or not-in, whatever hid nothing */
+    if (!w.dep && w.nseen) {
+        for (int i = 0; i < w.nseen; i++) {
+            in_no_memo_t* m = in_no_slot(w.seen[i]);
+            m->fn = w.seen[i];
+            m->gen = gen;
+        }
+    }
     return false;
+}
+static bool in_lambda_body_in(ray_t* e, ray_t* tbl, bool follow) {
+    bool dep;
+    return in_lambda_body_in_dep(e, tbl, follow, &dep);
 }
 
 /* The head `h` of a call, itself a list: a lambda literal whose body calls
@@ -7643,7 +7735,7 @@ static bool qt_in_lambda(ray_t* h, ray_t* tbl) {
     if (!hs[0] || hs[0]->type != -RAY_SYM || hs[0]->i64 != in_lambda_fn_name()) return false;
     ray_t* body = hs[2];
     if (!body || body->type != RAY_LIST) return false;
-    if (RAY_LIKELY(!in_lambda_body_in(body, tbl, in_atom_gate_mask()))) return false;
+    if (RAY_LIKELY(!in_lambda_body_in(body, tbl, true))) return false;
     return qt_in_lambda_parts(h);
 }
 
@@ -7764,31 +7856,64 @@ static bool in_named_parts(ray_t* e, ray_t* tbl, in_call_parts_t* p) {
 
 /* Does the body `b` of a lambda call in or not-in (in_lambda_body_in)? */
 static bool in_body_calls_in(ray_t* b, ray_t* tbl) {
-    return b && b->type == RAY_LIST && in_lambda_body_in(b, tbl, in_atom_gate_mask());
+    return b && b->type == RAY_LIST && in_lambda_body_in(b, tbl, true);
 }
 
 /* The call `e`, its head a name whose bit in_call_gate_mask sets: a named
  * call (in_named_parts) whose body calls in or not-in, as qt_in_lambda
  * asks of a lambda literal?  The text first: only a body that calls in has
  * the name's other tests, so a helper without one costs a lookup and a
- * walk of its body.  `*no` holds the last lambda found not to call in, so
- * a query calling one helper often walks it once. */
+ * walk of its body, once while no global function moves (in_no_memo).
+ * Two records, for two lifetimes: in_no_memo keeps, across queries, a
+ * lambda that reaches neither whatever hides a name; `*no`, the scan's own,
+ * keeps for this one query the last lambda found not to call in here,
+ * also when a column or a local of this query decided it, so a query
+ * calling such a helper often walks it once. */
+/* in_named_kind past what is known: the lambda `f` (or apply's) walked. */
 __attribute__((noinline, cold))
-static bool in_named_kind(ray_t* e, ray_t* tbl, ray_t** no) {
-    ray_t* f = ray_env_get_global(((ray_t**)ray_data(e))[0]->i64);
-    if (!f) return false;
+static bool in_named_kind_walk(ray_t* e, ray_t* f, ray_t* tbl, ray_t** no) {
+    uint64_t gen = __atomic_load_n(&g_env_lambda_gen, __ATOMIC_ACQUIRE);   /* before the walk */
     if (f->type == RAY_LAMBDA) {
-        if (f == *no) return false;
         ray_t* b = LAMBDA_BODY(f);
-        if (!b || b->type != RAY_LIST || b->len != 1 || !in_body_calls_in(((ray_t**)ray_data(b))[0], tbl)) {
+        bool dep = false;
+        if (!b || b->type != RAY_LIST || b->len != 1 ||
+            !in_lambda_body_in_dep(((ray_t**)ray_data(b))[0], tbl, true, &dep)) {
             *no = f;
+            if (!dep) {
+                in_no_memo_t* m = in_no_slot(f);
+                m->fn = f;
+                m->gen = gen;
+            }
             return false;
         }
-    } else if (f->type != RAY_VARY || (const void*)(uintptr_t)f->i64 != (const void*)ray_apply_fn) {
-        return false;
     }
     in_call_parts_t p;
-    return in_named_parts(e, tbl, &p) && in_body_calls_in(p.body, tbl);
+    if (!in_named_parts(e, tbl, &p)) return false;
+    bool dep = false;
+    if (p.body && p.body->type == RAY_LIST && in_lambda_body_in_dep(p.body, tbl, true, &dep))
+        return true;
+    if (p.fn && !dep) {
+        in_no_memo_t* m = in_no_slot(p.fn);
+        m->fn = p.fn;
+        m->gen = gen;
+    }
+    return false;
+}
+__attribute__((noinline))
+static bool in_named_kind(ray_t* e, ray_t* tbl, ray_t** no) {
+    ray_t** el = (ray_t**)ray_data(e);
+    ray_t* f = ray_env_get_global(el[0]->i64);
+    if (!f) return false;
+    if (f->type == RAY_LAMBDA) {
+        if (f == *no || in_no_known(f)) { *no = f; return false; }
+    } else if (f->type != RAY_VARY || (const void*)(uintptr_t)f->i64 != (const void*)ray_apply_fn) {
+        return false;
+    } else if (e->len == 4 && el[1] && el[1]->type == -RAY_SYM) {
+        /* apply of a global lambda known to reach neither */
+        ray_t* g = ray_env_get_global(el[1]->i64);
+        if (g && g->type == RAY_LAMBDA && in_no_known(g)) return false;
+    }
+    return in_named_kind_walk(e, f, tbl, no);
 }
 
 /* The select's scan at a call whose head's bit in_call_gate_mask sets: a
@@ -31080,6 +31205,14 @@ static ray_t* query_count_atoms(ray_t* dict, ray_t* tbl) {
  * answer, a boolean atom, which every route spreads over the kept rows as
  * it spreads `true`. */
 
+/* Is the global `h` names in or not-in, whatever a frame or table hides? */
+static bool in_atom_head_fn_any_global(ray_t* h) {
+    ray_t* fn = ray_env_get_global(h->i64);
+    if (!fn || fn->type != RAY_BINARY) return false;
+    const void* f = (const void*)(uintptr_t)fn->i64;
+    return f == (const void*)ray_in_eval_fn || f == (const void*)ray_not_in_fn;
+}
+
 /* The membership builtin `h` heads, judged by its function object: a
  * global name bound directly to in or not-in, as the evaluator resolves
  * it; NULL for any other head, a dotted path, a name only a frame binds to
@@ -31527,6 +31660,25 @@ static ray_t* in_atom_walk(in_atom_ctx_t* x, ray_t* e, int64_t at, int* n, int d
  *  - the body with the arguments in place has no effect either.
  * in_lambda_twin answers the twin of the call `e` (owned), or NULL when
  * `e` is not in the class. */
+/* The lambdas a twin is being written from, outermost first, and the
+ * nodes the callees written in place may still add (#2160): a global
+ * lambda called in a body is written in place in it unless it is already
+ * being written (recursion), the callees would add more than the budget,
+ * or the twin would nest deeper than IN_TWIN_DEPTH; each keeps the call as
+ * before.  A callee's forms and, at each place it reads one, its
+ * argument's forms are counted, so a parameter read several times in each
+ * of a chain of callees cannot grow the twin past the budget.  The body
+ * the twin starts from is not counted: its size is bounded as before
+ * #2160, by its depth. */
+enum { IN_TWIN_NEST = 8, IN_TWIN_NODES = 512, IN_TWIN_DEPTH = 64 };
+typedef struct {
+    ray_t* fns[IN_TWIN_NEST];
+    int    n;
+    int    base;     /* n for the body the twin starts from */
+    int    budget;
+    int    depth;    /* the depth of the call being written, in the twin */
+} in_twin_nest_t;
+
 typedef struct {
     const int64_t* ids;   /* the parameters */
     ray_t**        args;  /* their arguments' text (borrowed) */
@@ -31534,6 +31686,8 @@ typedef struct {
     ray_t*         tbl;
     bool           ok;
     bool           named;    /* a named lambda's body (#2062): its free names are columns or globals */
+    in_twin_nest_t* nest;
+    const int*     argn;     /* a callee's arguments' sizes, each charged where it is read, or NULL */
 } in_lambda_sub_t;
 
 static bool in_lambda_param(const in_lambda_sub_t* c, int64_t id, int64_t* at) {
@@ -31568,14 +31722,77 @@ static bool in_lambda_head(const in_lambda_sub_t* c, ray_t* h) {
     return !walk_keeps_form(h);
 }
 
+static ray_t* in_lambda_sub(in_lambda_sub_t* c, ray_t* e, int depth);
+static ray_t* in_lambda_twin_nest(ray_t* params, ray_t* body, ray_t** args, int64_t na, ray_t* tbl, bool named,
+                                  in_twin_nest_t* nest, const int* argn);
+
+/* The forms of `e` as the twin spells it out, a shared argument once per
+ * place, counted up to `cap`. */
+static int in_twin_size(ray_t* e, int cap, int depth) {
+    if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || cap <= 0 || depth > IN_TWIN_DEPTH) return 0;
+    int n = 1;
+    ray_t** es = (ray_t**)ray_data(e);
+    for (int64_t i = 0; i < e->len && n <= cap; i++) n += in_twin_size(es[i], cap - n, depth + 1);
+    return n;
+}
+
+/* The call `e` in a body, its head no builtin the class takes: a call of a
+ * global lambda by its name, written in place as its own twin (#2160).
+ * The name is read as the query reads it, as in_named_fn does (no
+ * parameter, column or local hides it), the lambda is one the twin takes
+ * (in_lambda_obj_parts), its arguments are this body's text with the
+ * parameters replaced, and its twin is written from its body as a named
+ * call's is.  Any other call clears c->ok.  Owned. */
+__attribute__((noinline, cold))
+static ray_t* in_lambda_sub_call(in_lambda_sub_t* c, ray_t* e, int depth) {
+    ray_t** es = (ray_t**)ray_data(e);
+    ray_t* h = es[0];
+    int64_t at;
+    ray_t *f = NULL, *params, *body;
+    if (h && h->type == -RAY_SYM && !(h->attrs & ATTR_QUOTED) && !in_lambda_param(c, h->i64, &at))
+        f = in_named_fn(h, c->tbl);
+    if (!f || !in_lambda_obj_parts(f, &params, &body) || c->nest->n == IN_TWIN_NEST) { c->ok = false; return NULL; }
+    for (int i = 0; i < c->nest->n; i++)
+        if (c->nest->fns[i] == f) { c->ok = false; return NULL; }
+    int64_t na = e->len - 1;
+    if (na > 16) { c->ok = false; return NULL; }
+    ray_t* args[16];
+    int argn[16] = {0};
+    int64_t k = 0;
+    ray_t* twin = NULL;
+    for (; k < na; k++) {
+        args[k] = in_lambda_sub(c, es[k + 1], depth + 1);
+        if (!args[k] || RAY_IS_ERR(args[k])) { twin = args[k]; break; }
+        /* an argument read in several places is spelled out in each: its
+         * size is charged to the budget at each read */
+        argn[k] = in_twin_size(args[k], IN_TWIN_NODES + 1, 0);
+    }
+    if (k == na) {
+        ray_retain(f);
+        c->nest->fns[c->nest->n++] = f;
+        c->nest->depth += depth;
+        twin = in_lambda_twin_nest(params, body, args, na, c->tbl, true, c->nest, argn);
+        c->nest->depth -= depth;
+        c->nest->n--;
+        ray_release(f);
+    }
+    for (int64_t j = 0; j < k; j++) ray_release(args[j]);
+    if (!twin) c->ok = false;
+    return twin;
+}
+
 /* The body `e` with the parameters replaced by their arguments' text; the
  * walk clears c->ok on a form outside the class.  Owned. */
 static ray_t* in_lambda_sub(in_lambda_sub_t* c, ray_t* e, int depth) {
     if (!c->ok) return NULL;
-    if (!e || depth > 32) { c->ok = false; return NULL; }
+    if (!e || depth > 32 || depth + c->nest->depth > IN_TWIN_DEPTH) { c->ok = false; return NULL; }
     if (e->type == -RAY_SYM && !(e->attrs & ATTR_QUOTED)) {
         int64_t at;
-        if (in_lambda_param(c, e->i64, &at)) { ray_retain(c->args[at]); return c->args[at]; }
+        if (in_lambda_param(c, e->i64, &at)) {
+            if (c->argn && (c->nest->budget -= c->argn[at]) < 0) { c->ok = false; return NULL; }
+            ray_retain(c->args[at]);
+            return c->args[at];
+        }
         if (!in_lambda_free_name(e->i64)) { c->ok = false; return NULL; }
         /* a named body's name the query's text would read otherwise: a
          * local of a function the query is written in, compiled into its
@@ -31586,7 +31803,9 @@ static ray_t* in_lambda_sub(in_lambda_sub_t* c, ray_t* e, int depth) {
         return e;
     }
     if (e->type != RAY_LIST || (e->attrs & ATTR_QUOTED)) { ray_retain(e); return e; }
-    if (e->len == 0 || !in_lambda_head(c, ((ray_t**)ray_data(e))[0])) { c->ok = false; return NULL; }
+    if (e->len == 0) { c->ok = false; return NULL; }
+    if (c->nest->n > c->nest->base && --c->nest->budget < 0) { c->ok = false; return NULL; }
+    if (!in_lambda_head(c, ((ray_t**)ray_data(e))[0])) return in_lambda_sub_call(c, e, depth);
     ray_t** es = (ray_t**)ray_data(e);
     ray_t* out = ray_list_new((int32_t)e->len);
     for (int64_t i = 0; i < e->len && out && !RAY_IS_ERR(out); i++) {
@@ -31648,7 +31867,8 @@ static int in_lambda_read_first(const in_lambda_sub_t* c, ray_t* e, int64_t id, 
 
 /* The twin of the lambda `params` `body` called with the `na` arguments
  * `args` (text), or NULL outside the class. */
-static ray_t* in_lambda_twin_of(ray_t* params, ray_t* body, ray_t** args, int64_t na, ray_t* tbl, bool named) {
+static ray_t* in_lambda_twin_nest(ray_t* params, ray_t* body, ray_t** args, int64_t na, ray_t* tbl, bool named,
+                                  in_twin_nest_t* nest, const int* argn) {
     if (ray_len(params) != na) return NULL;
     const int64_t* ids = params->type == RAY_SYM ? (const int64_t*)ray_data(params) : NULL;
     int64_t np = ray_len(params);
@@ -31665,7 +31885,8 @@ static ray_t* in_lambda_twin_of(ray_t* params, ray_t* body, ray_t** args, int64_
             risky = i;
         }
     }
-    in_lambda_sub_t c = { .ids = ids, .args = args, .np = np, .tbl = tbl, .ok = true, .named = named };
+    in_lambda_sub_t c = { .ids = ids, .args = args, .np = np, .tbl = tbl, .ok = true, .named = named, .nest = nest,
+                          .argn = argn };
     if (risky >= 0 && in_lambda_read_first(&c, body, ids[risky], 0) != IN_RD_READ) return NULL;
     ray_t* twin = in_lambda_sub(&c, body, 0);
     if (twin && RAY_IS_ERR(twin)) return twin;
@@ -31677,11 +31898,24 @@ static ray_t* in_lambda_twin_of(ray_t* params, ray_t* body, ray_t** args, int64_
     return twin;
 }
 
+/* The twin of a lambda called in the query's text: `fn` the global lambda
+ * (NULL for one written in place), so a call of it in its own body, or in
+ * a body it calls, keeps the call as written. */
+static ray_t* in_lambda_twin_of(ray_t* params, ray_t* body, ray_t** args, int64_t na, ray_t* tbl, ray_t* fn) {
+    in_twin_nest_t nest;
+    nest.n = 0;
+    nest.budget = IN_TWIN_NODES;
+    if (fn) nest.fns[nest.n++] = fn;
+    nest.base = nest.n;
+    nest.depth = 0;
+    return in_lambda_twin_nest(params, body, args, na, tbl, fn != NULL, &nest, NULL);
+}
+
 static ray_t* in_lambda_twin(ray_t* e, ray_t* tbl) {
     ray_t** el = (ray_t**)ray_data(e);
     ray_t *params, *body;
     if (!in_lambda_parts(el[0], &params, &body)) return NULL;
-    return in_lambda_twin_of(params, body, el + 1, e->len - 1, tbl, false);
+    return in_lambda_twin_of(params, body, el + 1, e->len - 1, tbl, NULL);
 }
 
 /* The twin of the named call `e` (in_named_parts, #2062): taken when its
@@ -31693,7 +31927,7 @@ static ray_t* in_named_twin(ray_t* e, ray_t* tbl, bool atom) {
     if (!in_named_parts(e, tbl, &p)) return NULL;
     if (!atom && !in_body_calls_in(p.body, tbl)) return NULL;
     if (p.fn) ray_retain(p.fn);
-    ray_t* twin = in_lambda_twin_of(p.params, p.body, p.args, p.na, tbl, p.fn != NULL);
+    ray_t* twin = in_lambda_twin_of(p.params, p.body, p.args, p.na, tbl, p.fn);
     if (p.fn) ray_release(p.fn);
     return twin;
 }

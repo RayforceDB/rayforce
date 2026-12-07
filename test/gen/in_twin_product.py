@@ -18,12 +18,15 @@ Three spellings: a lambda whose body calls in (#2054), a lambda called
 inside in's atom (#2063), whose twin is the atom it stands for, and both made
 through a named call (#2062): a global lambda called by its name (one a call
 returned, capturing nothing, among them), or apply of a lambda to two atoms
-written as such, beside ways not taken (a closure, a helper calling a
-helper, recursion).  A named lambda's body reads its other names as columns
-or globals, so one naming a local of the enclosing function is not taken.
+written as such, beside ways not taken (a closure, recursion).  A named
+lambda's body reads its other names as columns or globals, so one naming a
+local of the enclosing function is not taken.  A fourth spelling (#2160,
+helper) calls a helper that calls the lambda: by name, two levels down,
+through a lambda written in place and through apply; the callee is written
+in place in the caller's twin, and mutual recursion keeps its call.
 A do in apply's argument runs once before the query (apply_args).
 
-Usage (each takes --spell=body, atom or named to keep one spelling):
+Usage (each takes --spell=body, atom, named or helper to keep one spelling):
   in_twin_product.py run BASE_BIN OUT_DIR          answers of the base build
   in_twin_product.py check BASE_DIR FIX_BIN [BASE_BIN]
                                                    a build against them; with
@@ -332,8 +335,20 @@ def named_call(way, params, stmts, al):
         return ['(set hg ((fn [u] %s) 0))' % lam], '(hg%s)' % argt, True
     if way == 'closure':    # one that captures u: not taken
         return ['(set hg ((fn [u] (fn [%s] (if u %s %s))) true))' % (ps, body, body)], '(hg%s)' % argt, False
+    # a helper calling a helper (#2160): the callee is written in place in
+    # the caller's twin, by name, through a lambda written in place, two
+    # levels down, and through apply; mutual recursion keeps its call
     if way == 'helper2':
-        return ['(set hh %s)' % lam, '(set hg (fn [%s] (hh %s)))' % (ps, ps)], '(hg%s)' % argt, False
+        return ['(set hh %s)' % lam, '(set hg (fn [%s] (hh %s)))' % (ps, ps)], '(hg%s)' % argt, True
+    if way == 'helper3':
+        return (['(set hh %s)' % lam, '(set hm (fn [%s] (hh %s)))' % (ps, ps), '(set hg (fn [%s] (hm %s)))' % (ps, ps)],
+                '(hg%s)' % argt, True)
+    if way == 'inplace-helper':
+        return ['(set hh %s)' % lam], '((fn [%s] (hh %s))%s)' % (ps, ps, argt), True
+    if way == 'mutual':
+        rp = ' '.join(params + ['d9'])
+        return (['(set hg (fn [%s] (if (> d9 0) (hm %s (- d9 1)) %s)))' % (rp, ps, body),
+                 '(set hm (fn [%s] (hg %s d9)))' % (rp, ps)], '(hg%s 1)' % argt, False)
     if way == 'recur':
         rp = ' '.join(params + ['d9'])
         return (['(set hg (fn [%s] (if (> d9 0) (hg %s (- d9 1)) %s)))' % (rp, ps, body)],
@@ -345,9 +360,16 @@ def named_call(way, params, stmts, al):
         return ['(set hg %s)' % lam], '(apply hg%s)' % argt, lits
     if way == 'apply-alias':
         return ['(set hg %s)' % lam, '(set ap apply)'], '(ap hg%s)' % argt, lits
+    if way == 'apply-helper':
+        return ['(set hh %s)' % lam, '(set hg (fn [%s] (hh %s)))' % (ps, ps)], '(apply hg%s)' % argt, lits
     raise ValueError(way)
 
-NAMED_WAYS = ('name', 'returned', 'closure', 'helper2', 'recur', 'apply-lit', 'apply-name', 'apply-alias')
+NAMED_WAYS = ('name', 'returned', 'closure', 'helper2', 'helper3', 'inplace-helper', 'mutual', 'recur',
+              'apply-lit', 'apply-name', 'apply-alias', 'apply-helper')
+# the ways of #2160, a spelling of their own
+HELPER_WAYS = ('helper2', 'helper3', 'inplace-helper', 'mutual', 'apply-helper')
+# the ways read over a few bodies only
+FEW_WAYS = ('returned', 'closure', 'helper2', 'helper3', 'inplace-helper', 'mutual', 'recur')
 
 def apply_args(C, way, al):
     """The arguments as the call reads them, and the effects run before the
@@ -373,7 +395,7 @@ def named_cells():
                             continue
                         if way.startswith('apply') and pa != 'v':
                             continue   # a parameter named as the column: the body spelling has it
-                        if way in ('returned', 'closure', 'helper2', 'recur') and bname not in ('in', 'notin', 'two', 'zero'):
+                        if way in FEW_WAYS and bname not in ('in', 'notin', 'two', 'zero'):
                             continue
                         kinds = ('miss', 'vec', 'eff', 'novalue') if way.startswith('apply') else \
                             ('vec', 'col', 'eff', 'novalue', 'raise', 'err')
@@ -388,7 +410,7 @@ def named_cells():
                             yield from named_ctx(['named', 'body', C, scope, pa, pb, bname, way,
                                                   '+'.join(a[0] for a in wal) or '-'],
                                                  scope, pre, x, twin, all(a[2] for a in al) and bodyok and wayok,
-                                                 (stmts[-1], params, al), neff)
+                                                 (stmts[-1], params, al), neff, way)
                 # inside in's atom
                 if pb != 'w':
                     continue
@@ -400,7 +422,7 @@ def named_cells():
                             continue
                         if way.startswith('apply') and pa != 'v':
                             continue
-                        if way in ('returned', 'closure', 'helper2', 'recur') and bname not in ('id', 'first', 'const'):
+                        if way in FEW_WAYS and bname not in ('id', 'first', 'const'):
                             continue   # ways not taken: a few bodies
                         kinds = ('miss', 'vec', 'eff', 'novalue')
                         for wal in body_arglists(C, scope, bname, params, kinds):
@@ -416,17 +438,18 @@ def named_cells():
                                 yield from named_ctx(['named', 'atom', C, scope, pa, bname, way, place,
                                                       '+'.join(a[0] for a in wal) or '-'],
                                                      scope, pre, x, xt, all(a[2] for a in al) and bodyok and wayok,
-                                                     (stmts[-1], params, al), neff)
+                                                     (stmts[-1], params, al), neff, way)
 
-def named_ctx(idp, scope, pre, x, xt, ok, rk, neff=0):
+def named_ctx(idp, scope, pre, x, xt, ok, rk, neff=0, way=None):
     """The cells of one call in every context; `neff` effects the hoist runs
     before the query, which the twin runs first."""
     stmt, params, al = rk
+    spell = 'helper' if way in HELPER_WAYS else 'named'
     for ctx, (tmpl, ctx_ok) in CONTEXTS.items():
         for tb in TABLES:
             for sess in SESSIONS:
                 take = ok and ctx_ok and raise_ok(stmt, params, al, scope, sess)
-                yield dict(id='|'.join(idp + [ctx, tb, sess]), spell='named', scope=scope, sess=sess,
+                yield dict(id='|'.join(idp + [ctx, tb, sess]), spell=spell, scope=scope, sess=sess,
                            take=take, pre=pre,
                            form=tmpl.replace('TB', tb).replace('X', x),
                            twin=hoisted(tmpl.replace('TB', tb).replace('X', xt), neff) if xt else None)
@@ -514,7 +537,7 @@ def all_cells():
     yield from named_cells()
 
 def main():
-    spell = None   # --spell=body (#2054), atom (#2063) or named (#2062); all when absent
+    spell = None   # --spell=body (#2054), atom (#2063), named (#2062) or helper (#2160); all when absent
     for a in [a for a in sys.argv if a.startswith('--spell=')]:
         spell = a.split('=', 1)[1]
         sys.argv.remove(a)

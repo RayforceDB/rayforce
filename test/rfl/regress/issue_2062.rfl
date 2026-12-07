@@ -43,12 +43,15 @@
 (at (select {r: (in (g 'x) [true]) from: t}) 'r) -- (at (select {r: (in (in 'x s) [true]) from: t}) 'r)
 (at (select {r: (in (apply (fn [v w] v) 1 2) n) from: t}) 'r) -- [true true true]
 
-;; not taken, so as before: a helper calling a helper, a let, an argument
-;; with an effect, a closure (its argument rebinding the name too),
-;; recursion, apply of in to a column, apply over vectors or an enlisted
-;; aggregate, a column or a local hiding the name, by:
+;; a helper calling a helper is written in place too (#2160,
+;; issue_2160.rfl)
 (set g2 (fn [v] (g v)))
-(at (select {r: (g2 'x) from: t}) 'r) -- [true]
+(at (select {r: (g2 'x) from: t}) 'r) -- (at (select {r: (in 'x s) from: t}) 'r)
+
+;; not taken, so as before: a let, an argument with an effect, a closure
+;; (its argument rebinding the name too), recursion, apply of in to a
+;; column, apply over vectors or an enlisted aggregate, a column or a local
+;; hiding the name, by:
 (set g3 (fn [v] (let u v) (in u s)))
 (at (select {r: (g3 'x) n: n from: t}) 'r) -- [true false false]
 (set cnt 0)
