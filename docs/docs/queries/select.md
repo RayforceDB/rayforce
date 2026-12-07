@@ -1537,7 +1537,9 @@ selects are not run again, so they answer as before:
   applied, a call of a local's value, and `as` or `format` whose type or
   pattern is read from a text column;
 - a clause with an effect, which no row runs; keyless or under `by:` alike,
-  the select answers an empty column and runs no effect but a leading one;
+  the select answers an empty column and runs no effect but a leading one
+  (a keyless `if` whose conditions are each one value is the exception,
+  below);
 - a keyless aggregate under a `where:` that keeps none, which answers one
   row of nulls.
 
@@ -1547,6 +1549,34 @@ a row of those values gives, which may not be the one other rows give
 first: with a `BOOL` column `b`, `(select {from: z where: (xbar 1 b)})`
 raises the `type` error a row of `true` gives, while over rows holding a
 `false` the same select raises the `domain` error of its zero bucket.
+
+A keyless `if` whose conditions are each one value for the whole column,
+such as `true` or `(> (count i) 99)`, takes one arm for every row. Over no
+rows it is evaluated once over the empty columns, as `update` and the
+direct call evaluate it, also when an arm is one the planner leaves to the
+evaluator: one with an effect, a `raise` or `(at i "zq9")`. The arm it
+takes raises its error, or gives its value; an effect in that arm runs
+once, and one in the other arm does not run. An arm the planner would
+compile, such as `(upper d)`, is not run either when not taken, so
+`(if (> (count d) 99) (upper d) 1.5)` is `[1.5]`. A helper the planner
+inlines (a pure one-statement lambda) whose body is such an `if`, named
+or written in place, answers as its body in place:
+`((fn [x] (if (> (count x) 99) (at x "zq9") 1.5)) i)` is `[1.5]`.
+The value taken has the shape it has beside a valid arm in its place:
+- one row when the `if` reads a column, so `(if (> (count i) 99) (at i "zq9") 1.5)` is `[1.5]`, as `(if (> (count i) 99) i 1.5)` is;
+- none when it reads no column, as `(if true 1.5 1.5)`;
+- none under a `where:` that kept none of the rows when an arm reads a
+  column row by row, as the planner gives such an `if` the kept rows;
+  an output of one value beside it, such as `s: (sum i)`, does not make
+  that one row.
+
+Before, the select read no row and gave `()`
+([#2134](https://github.com/RayforceDB/rayforce/issues/2134)). Such an
+`if` one call down, `(+ 1 (if (> (count i) 99) (at i "zq9") 1.5))`, or
+one without a fallback, `(if true (at i "zq9"))`, still gives `()`, and
+a helper with an effect in an arm, which the planner does not inline,
+still gives `()` and runs nothing
+([#2198](https://github.com/RayforceDB/rayforce/issues/2198)).
 
 An `update`, a `delete` and the `count` of a select over an empty table
 are run once more the same way, over a table of their own: the run writes

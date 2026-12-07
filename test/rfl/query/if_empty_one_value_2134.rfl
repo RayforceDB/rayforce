@@ -1,0 +1,100 @@
+;; A select over no rows of an `if` whose condition is one value for the
+;; whole column, with an arm the planner leaves to the evaluator (an
+;; effect, a raise, an `at` of text), answers as the direct call and the
+;; update: the `if` is evaluated once over the empty columns, so the arm
+;; it takes raises its error or gives its value (#2134).  Before the fix
+;; the per-row pass read no row and gave ().  The value taken is shaped as
+;; beside an arm of its type: one row when the `if` reads a column, as
+;; (if (> (count i) 99) i 1.5) is [1.5]; spread over no rows when it reads
+;; none, as (if true 1.5 1.5) is [].
+
+(set T (table [i y] (list [3 1 4 1] ['p 'q 'p 'q])))
+(set TE (take T 0))
+
+;; The taken arm's error, as the direct call raises it.
+(if (> (count (at TE 'i)) 99) (do 1 (at TE 'i)) (* (at TE 'i) "p")) !- type
+(at (select {r: (if (> (count i) 99) (do (set N 1) i) (* i "p")) from: TE}) 'r) !- type
+(at (update {r: (if (> (count i) 99) (do (set N 1) i) (* i "p")) from: TE}) 'r) !- type
+(at (select {r: (if (> (count i) 99) i (* i "p")) from: TE}) 'r) !- type
+(at (select {r: (if true (+ y 1) (+ i (raise "boom"))) from: TE}) 'r) !- type
+(at (select {r: (if true (+ y 1) i) from: TE}) 'r) !- type
+(at (select {r: (if (> (count i) 99) i (at i "zq9")) from: TE}) 'r) !- type
+(at (select {r: (if (> (count i) 99) i (at i "zq9")) q: (count i) from: TE}) 'r) !- type
+(at (select {r: (if (> (count i) 99) i (at i "zq9")) from: T where: (> i 9)}) 'r) !- type
+
+;; The taken value, as beside an arm of its type.
+(if (> (count (at TE 'i)) 99) (at (at TE 'i) "zq9") 1.5) -- 1.5
+(at (select {r: (if (> (count i) 99) i 1.5) from: TE}) 'r) -- [1.5]
+(at (select {r: (if (> (count i) 99) (at i "zq9") 1.5) from: TE}) 'r) -- [1.5]
+(at (select {r: (if (> (count i) 99) (+ i (raise "boom")) 1.5) from: TE}) 'r) -- [1.5]
+(at (select {r: (if (< (count i) 99) 'z (at i "zq9")) from: TE}) 'r) -- [z]
+
+;; A helper, named or written in place, answers as its body in place: its
+;; condition reads the column it is given.
+(set H (fn [x] (if (> (count x) 99) (at x "zq9") 1.5)))
+(H (at TE 'i)) -- 1.5
+(at (select {r: (H i) from: TE}) 'r) -- [1.5]
+(at (select {r: ((fn [x] (if (> (count x) 99) (at x "zq9") 1.5)) i) from: TE}) 'r) -- [1.5]
+(at (select {r: ((fn [x] (if (> (count x) 99) x 1.5)) i) from: TE}) 'r) -- [1.5]
+;; A helper with an effect in an arm is not inlined: it still reads no row
+;; and runs nothing, where the direct call gives 1.5 and runs the effect
+;; once (#2198).
+(set N 0)
+(set H2 (fn [x] (if (> (count x) 99) (at x "zq9") (do (set N (+ N 1)) 1.5))))
+(at (select {r: (H2 i) from: TE}) 'r) -- ()
+N -- 0
+(at (select {r: ((fn [x] (if (> (count x) 99) (at x "zq9") (do (set N (+ N 1)) 1.5))) i) from: TE}) 'r) -- ()
+N -- 0
+
+;; An arm the planner compiles, such as (upper d), with the if compiled
+;; whole: the arm taken, as the direct call takes it.
+(set TD (take (table [i d] (list [3 1] [2024.01.01 2024.01.02])) 0))
+(if (> (count (at TD 'd)) 99) (upper (at TD 'd)) 1.5) -- 1.5
+(at (select {r: (if (> (count d) 99) (upper d) 1.5) from: TD}) 'r) -- [1.5]
+(at (select {r: (if (> (count i) 99) (upper d) 1.5) from: TD}) 'r) -- [1.5]
+(at (select {r: (if (> (count i) 0) 1.5 (upper d)) from: TD}) 'r) !- type
+
+;; Under a where: that kept none of the rows, an `if` with an arm reading
+;; a column row by row has the kept rows, none, as with an arm of its type;
+;; over a table of no rows, or with arms of one value, it has one.
+(at (select {r: (if (> (count i) 99) i 1.5) from: T where: (> i 9)}) 'r) -- []
+(at (select {r: (if (> (count i) 99) (at i "zq9") 1.5) from: T where: (> i 9)}) 'r) -- []
+(at (select {r: (if (> (count i) 99) i 1.5) from: TE where: (> i 9)}) 'r) -- [1.5]
+(at (select {r: (if (> (count i) 99) (at i "zq9") 1.5) from: TE where: (> i 9)}) 'r) -- [1.5]
+(at (select {r: (if (> (count i) 99) 1.5 2.5) from: T where: (> i 9)}) 'r) -- [2.5]
+(at (select {r: (if (> (count i) 99) (do (set N 0) 1.5) 2.5) from: T where: (> i 9)}) 'r) -- [2.5]
+;; an output of one value beside it does not make that one row
+(count (select {r: (if (> (count i) 99) (at i "zq9") 1.5) s: (sum i) from: T where: (> i 9)})) -- 0
+(count (select {r: (if (> (count i) 99) i 1.5) s: (sum i) from: T where: (> i 9)})) -- 0
+(count (select {r: (if (> (count i) 99) (at i "zq9") 1.5) s: (count i) from: T where: (> i 9)})) -- 0
+
+;; A value that reads no column is spread over no rows, as a constant is;
+;; beside an output that reads a column through an aggregate, one row.
+(at (select {r: (if true 1.5 1.5) from: TE}) 'r) -- []
+(at (select {r: (if true 1.5 (at i "zq9")) from: TE}) 'r) -- []
+(at (select {r: (if true 1.5 1.5) q: (count i) from: TE}) 'r) -- [1.5]
+(at (select {r: (if true 1.5 (at i "zq9")) q: (count i) from: TE}) 'r) -- [1.5]
+(at (select {q: (count i) r: (if true 'z (at i "zq9")) from: TE}) 'r) -- [z]
+(count (select {r: (if true 1.5 (at i "zq9")) q: 2 from: TE})) -- 0
+(count (select {a: 1.5 r: (if true 1.5 (at i "zq9")) b: a from: TE})) -- 0
+
+;; An effect in the taken arm runs once, as in the update and the direct
+;; call; one in the arm not taken does not run.
+(set N 0)
+(at (select {r: (if (> (count i) 99) i (do (set N (+ N 1)) 1.5)) from: TE}) 'r) -- [1.5]
+N -- 1
+(at (select {r: (if true 'z (do (set N (+ N 1)) i)) q: (count i) from: TE}) 'r) -- [z]
+N -- 1
+(at (select {r: (if false i (do (set N (+ N 1)) 1.5)) from: TE}) 'r) -- []
+N -- 2
+
+;; A taken collection under a where: is read against the rows before it,
+;; as the planner reads such an arm: of another length it raises.
+(at (select {r: (if (> (count i) 99) i [1 2]) from: T where: (> i 9)}) 'r) !- length
+(at (select {r: (if (> (count i) 99) i [1 2 3 4]) from: T where: (> i 9)}) 'r) -- []
+;; an arm left to the evaluator reaches the fallback with its collection
+(at (select {r: (if (> (count i) 99) i (do (set N 1) [1 2])) from: T where: (> i 9)}) 'r) !- length
+(at (select {r: (if (> (count i) 99) i (do (set N 1) [1 2 3 4])) from: T where: (> i 9)}) 'r) -- []
+
+;; A condition per row still reads no row over no rows.
+(at (select {r: (if (> i 2) i (at i "zq9")) from: TE}) 'r) -- ()
