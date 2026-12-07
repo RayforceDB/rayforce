@@ -29333,9 +29333,11 @@ static ray_t* norows_if_condition(ray_t* v, ray_t* tbl, int64_t kid, int kind, b
     if (!v || v->type != RAY_LIST || (v->attrs & ATTR_QUOTED) || v->len < 3) return NULL;
     ray_t** es = (ray_t**)ray_data(v);
     ray_t* h = es[0];
-    if (!h || h->type != -RAY_SYM || (h->attrs & ATTR_QUOTED) || tbl_has_col(tbl, h->i64) ||
+    /* the head as the rows call it: a builtin wins over a column of its
+     * name (#2072), a user's global stays hidden by one (#2070) */
+    if (!h || h->type != -RAY_SYM || (h->attrs & ATTR_QUOTED) || query_head_col_hides(tbl, h->i64) ||
         ray_env_has_lexical_local(h->i64)) return NULL;
-    ray_t* f = ray_env_get(h->i64);
+    ray_t* f = ray_env_get_head(h->i64);
     if (!f || f->type < RAY_UNARY || f->type > RAY_VARY ||
         !ray_is_cond_fn((const void*)(uintptr_t)f->i64)) return NULL;
     if (!empty_probe_is_call(es[1]) || !norows_clause_probeable(es[1], tbl, reads_list)) return NULL;
