@@ -5568,6 +5568,17 @@ static int query_lead_if_prior(ray_t* e, int depth) {
     return r;
 }
 
+/* Is the special form `f` one whose running calls a select or an update
+ * reads over the whole column: an if or its kin, and, or (#2118)?  A call
+ * of a helper holding a prior under one is still left as written by the
+ * lead pass (query_lead_written_bug), which answers as the direct call
+ * at less cost than writing it in place and hoisting the prior. */
+static bool query_lead_hoist_enters(const ray_t* f) {
+    const void* p = (const void*)(uintptr_t)f->i64;
+    return f->type == RAY_VARY && (ray_is_cond_fn(p) || p == (const void*)ray_and_vary_fn ||
+                                   p == (const void*)ray_or_vary_fn);
+}
+
 /* Does the written call `e` hold a form the query gets wrong, where the
  * call left as written answers?  A reverse, asc or desc of a form not
  * known to hold a vector (query_lead_vec), which may be an atom, raises
@@ -18214,11 +18225,15 @@ static ray_t* rw_if_cells_check(ray_t* expr, ray_t* tbl, ray_t* res) {
  * error, a mix among them, is the query's; NULL when none is found. */
 static ray_t* eval_expr_per_row_impl(ray_t* expr, ray_t* tbl, int64_t nrows);
 static ray_t* eval_expr_per_row_core(ray_t* expr, ray_t* tbl, int64_t nrows);
+static int64_t query_count_running(ray_t* e, ray_t* tbl, bool grouped, int depth);
 static ray_t* rw_inner_ifs_check(ray_t* e, ray_t* tbl, int64_t nrows, int depth) {
     if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len < 2 || depth > 32)
         return NULL;
     if (depth > 0 && rw_if_kind(e, tbl)) {
         if (!rw_pure(e, tbl, 0)) return NULL;
+        /* a running call in it reads its whole column, not one cell
+         * (#2118): its rows are not run one by one here */
+        if (query_count_running(e, tbl, false, 0) > 0) return NULL;
         /* the cells only: an arm of the wrong length is the pass's to
          * raise, after an error of the call around it (#1991) */
         ray_t* v = eval_expr_per_row_core(e, tbl, nrows);
@@ -19422,6 +19437,21 @@ static __attribute__((noinline, cold)) ray_t* rw_nest_chain(ray_t* e) {
     return in;
 }
 
+/* `out`, the plan's one element for `e`, a value of no row: the
+ * evaluator's value when that is an atom, else `out` (consumed).  Both
+ * routes here admit only an `e` free of effects (query_eval_rowwise_if by
+ * rw_pure, scalar_edge_src_whole by its atomic builtins or
+ * query_expr_effect_free); one with an effect keeps the plan's element
+ * all the same, so evaluating `e` again never runs an effect twice. */
+static __attribute__((noinline)) ray_t* rw_one_value(ray_t* e, ray_t* out) {
+    if (!query_expr_effect_free(e)) return out;
+    ray_t* v = ray_eval(e);
+    if (v && !RAY_IS_ERR(v) && ray_is_lazy(v)) v = ray_lazy_materialize(v);
+    if (v && !RAY_IS_ERR(v) && ray_is_atom(v)) { ray_release(out); return v; }
+    if (v) { if (RAY_IS_ERR(v)) ray_error_free(v); else ray_release(v); }
+    return out;
+}
+
 /* `e` over c->tbl, an `if` in it choosing per row: the whole expression on
  * the DAG when it compiles, an `if` chain blended from its pieces, a call
  * over its arguments' values, anything else through the evaluator.  Owned
@@ -19443,6 +19473,15 @@ static ray_t* rw_value(ray_t* e, rw_ctx_t* c, int depth) {
         if (cerr) ray_error_free(cerr);
     }
     ray_graph_free(g);
+    /* A value of no row the plan gives as one element is one value when
+     * the evaluator's is an atom, decided from the value rather than from
+     * how it is written (#2118): `(if true 1 0)`, `(do 7)` or a helper
+     * giving one is spread by a call beside a column, as 1 is, and a
+     * vector, `[7]` or a global holding one, stays a vector.  An `e` with
+     * an effect keeps the plan's element (rw_one_value). */
+    if (out && !RAY_IS_ERR(out) && out->type > 0 && out->type != RAY_LIST && ray_len(out) == 1 &&
+        !expr_refs_row_column(e, c->tbl))
+        out = rw_one_value(e, out);
     if (out) return out;
     if (depth <= 32 && rw_if_kind(e, c->tbl)) {
         if (RAY_UNLIKELY(g_if_mix.left && e->len >= 6 && !(e->len & 1)) && rw_if_mix_left(e, c->tbl)) {
@@ -34058,6 +34097,16 @@ static bool query_inplace_running(ray_t* e, ray_t* h, ray_t* tbl) {
     return false;
 }
 
+/* Is the function `fn` the head `sym` holds a form the hoist enters in a
+ * select without by:: a conditional (`if` and its kin) or `and` / `or`,
+ * known by the function, whatever its name.  The select evaluates such a
+ * form row by row, so a running call in it saw one cell (`prior` raised
+ * type, #2118); taken out over the whole table, it is read as its column,
+ * as the direct call reads the whole vector. */
+static bool query_running_enters_form(ray_t* fn) {
+    return (fn->attrs & RAY_FN_SPECIAL_FORM) && query_lead_hoist_enters(fn);
+}
+
 /* query_running_call_kind's call with no argument: a running call when it
  * calls a helper with no parameters (`[]`, an empty vector) whose one body
  * is a running call, as the DAG runs it written in place (#2142); any
@@ -34115,6 +34164,7 @@ static int query_running_call_kind_in(ray_t* e, ray_t* tbl, bool grouped, bool i
     ray_t* fn = ray_env_get_head(h->i64);
     if (!fn) return -1;
     if (query_running_builtin(fn)) return 1;
+    if (!grouped && query_running_enters_form(fn)) return 0;
     if (fn->type == RAY_LAMBDA) {
         if (grouped && query_helper_call_hoists(e, tbl, fn)) return 1;
         ray_t* bodies = LAMBDA_BODY(fn);
@@ -46257,6 +46307,10 @@ static ray_t* update_eval_on_impl(ray_t* sub, ray_t* expr, bool expand, bool* da
          * select, each `if` in it choosing per row (query_eval_bound), as
          * the planner reads it when the arms have a type (#2104) */
         if (per_row && mix_one && rw_pure(expr, sub, 0)) per_row = 0;
+        /* a running call (prior, deltas, msum, ...) in it reads the whole
+         * column, as written alone: the if then chooses per row over its
+         * arms' whole values (query_eval_rowwise_if), as in a select (#2118) */
+        if (per_row && query_count_running(expr, sub, false, 0) > 0) per_row = 0;
         if (per_row && expr_contains_agg_over_column(expr, sub)) {
             /* Per row, an aggregate over a column sees one cell:
              * `(if (> i (avg i)) ..)` would compare each row with itself.

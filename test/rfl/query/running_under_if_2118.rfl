@@ -1,0 +1,149 @@
+;; #2118: a running call (prior, deltas, msum, sums) inside an if, an and or
+;; an or reads the same rows as written outside it and as the direct call
+;; over the column: it runs over the whole column and the if picks per row.
+(set t (table [v w g] (list [1 2 4 7 11] [5 4 3 2 1] [1 2 1 2 1])))
+(set V [1 2 4 7 11])
+;; the direct call
+(if (> V 2) (prior - V) 0) -- [0 0 2 3 4]
+(if (> (count (prior - V)) 2) (prior - V) 0) -- [0 1 2 3 4]
+;; a prior under an if: the select, beside a column, under where:, update
+(at (select {r: (if (> v 2) (prior - v) 0) from: t}) 'r) -- [0 0 2 3 4]
+(at (select {a: v r: (if (> v 2) (prior - v) 0) from: t}) 'r) -- [0 0 2 3 4]
+(at (select {r: (if (> v 2) (prior - v) 0) from: t where: (> v 1)}) 'r) -- [0 2 3 4]
+(at (update {r: (if (> v 2) (prior - v) 0) from: t}) 'r) -- [0 0 2 3 4]
+(at (update {r: (if (> v 2) (prior - v) 0) from: t where: (> v 1)}) 'r) -- [0Nl 0 2 3 4]
+(at (select {r: (if (> (count (prior - v)) 2) (prior - v) 0) from: t}) 'r) -- [0 1 2 3 4]
+;; under where: a prior in an if reads the whole column, as deltas there
+;; does: [1 2 3 4], where it gave [0 2 3 4]
+(at (select {r: (if (> (count v) 2) (prior - v) 0) from: t where: (> v 1)}) 'r) -- [1 2 3 4]
+(at (select {r: (if (> (count v) 2) (prior - v) (count v)) from: t where: (> v 1)}) 'r) -- [1 2 3 4]
+(at (select {r: (if (> (count v) 2) (deltas v) 0) from: t where: (> v 1)}) 'r) -- [1 2 3 4]
+(at (select {r: (if (> v 2) 0 (prior - v)) from: t}) 'r) -- [0 1 0 0 0]
+(at (select {r: (if (> v 2) (+ 1 (prior - v)) (- (prior - v) 1)) from: t}) 'r) -- [-1 0 3 4 5]
+(at (select {r: (if true (prior + w) 0) from: t}) 'r) -- [10 9 7 5 3]
+;; and / or
+(at (select {r: (and (> (count v) 2) (prior - v)) from: t}) 'r) -- [false true true true true]
+(at (select {r: (or (< (count v) 2) (prior - v)) from: t}) 'r) -- [false true true true true]
+(at (select {r: (and (> (count v) 2) (prior + w)) from: t where: (> v 1)}) 'r) -- [true true true true]
+;; an if beside a prior in an update
+(at (update {r: (+ (if true 1 0) (prior - v)) from: t}) 'r) -- [1 2 3 4 5]
+(at (update {r: (+ (if (> v 2) 1 0) (prior - v)) from: t}) 'r) -- [0 1 3 4 5]
+(at (update {r: (+ (if (> v 2) 1 0) (prior - v)) from: t where: (> v 1)}) 'r) -- [0Nl 1 3 4 5]
+;; an update under where: reads the whole column, as the select does
+(at (select {r: (if (> (count (deltas v)) 2) (deltas v) 0) from: t where: (> v 1)}) 'r) -- [1 2 3 4]
+(at (update {r: (if (> (count (deltas v)) 2) (deltas v) 0) from: t where: (> v 1)}) 'r) -- [0Nl 1 2 3 4]
+(at (update {r: (if (> (count (msum 2 v)) 2) (msum 2 v) 0) from: t where: (> v 1)}) 'r) -- [0Nl 3 6 11 18]
+(at (update {r: (if (> (count (sums w)) 2) (sums w) 0) from: t where: (> v 1)}) 'r) -- [0Nl 9 12 14 15]
+(at (update {r: (and (> (count v) 2) (deltas v)) from: t where: (> v 1)}) 'r) -- [false true true true true]
+(at (update {r: (or (< (count v) 2) (deltas v)) from: t where: (> v 1)}) 'r) -- [false true true true true]
+(at (update {r: (and (> (count v) 2) (prior - v)) from: t where: (> v 1)}) 'r) -- [false true true true true]
+;; an alias of if or and is known by its function
+(set iff if)
+(set &&& and)
+(at (select {r: (iff (> (count (deltas v)) 2) (deltas v) 0) from: t}) 'r) -- [0Nl 1 2 3 4]
+(at (select {r: (iff (> (count (msum 2 v)) 2) (msum 2 v) 0) from: t where: (> v 1)}) 'r) -- [3 6 11 18]
+(at (select {r: (&&& (> v 2) (sums w)) from: t}) 'r) -- [false false true true true]
+(at (update {r: (iff (> (count (prior - v)) 2) (prior - v) 0) from: t where: (> v 1)}) 'r) -- [0Nl 1 2 3 4]
+;; a helper with a let handed a prior is written in place and reads it so
+(set h (fn [x] (let y 2) (if (> (count x) 2) x y)))
+(at (select {r: (h (prior - v)) from: t}) 'r) -- [0 1 2 3 4]
+(at (update {r: (h (prior - v)) from: t}) 'r) -- [0 1 2 3 4]
+(h (prior - V)) -- [0 1 2 3 4]
+;; an if of no row is one value only when its value is an atom, decided
+;; from the value, not from how it is written: a vector of one stays a
+;; vector, as written without the if
+(set V7 [7])
+(at (select {r: (if true [7] [8]) from: t by: g}) 'r) -- (list [7] [7])
+(at (select {r: (if true V7 V7) from: t by: g}) 'r) -- (list [7] [7])
+(at (select {r: [7] from: t by: g}) 'r) -- (list [7] [7])
+(at (select {a: (sum v) r: (if (> 2 1) [7] [8]) from: t by: g}) 'r) -- (list [7] [7])
+(at (select {r: (if true 1 0) from: t by: g}) 'r) -- (list 1 1)
+(at (select {r: (+ 1 2) from: t by: g}) 'r) -- (list 3 3)
+;; an atom from a helper, a do, a global or a parameter holding a symbol,
+;; each beside its twin written without the if
+(set H7 (fn [] 7))
+(at (select {r: (if true (H7) 0) from: t by: g}) 'r) -- (list 7 7)
+(at (select {r: ((fn [] 7)) from: t by: g}) 'r) -- (list 7 7)
+(at (select {r: (do 7) from: t by: g}) 'r) -- (list 7 7)
+(at (select {r: 7 from: t by: g}) 'r) -- (list 7 7)
+(set Q 'x)
+(at (select {r: (if true Q 'y) from: t by: g}) 'r) -- (list 'x 'x)
+((fn [P] (at (select {r: (if true P 'y) from: t by: g}) 'r)) 'x) -- (list 'x 'x)
+(at (select {r: 'x from: t by: g}) 'r) -- (list 'x 'x)
+(at (select {r: (if true (do 1.5) 0.0) from: t by: g}) 'r) -- (list 1.5 1.5)
+(at (select {r: (do 1.5) from: t by: g}) 'r) -- (list 1.5 1.5)
+;; over a one-row table, as the twin: an atom spread, a vector of one kept
+(set t1 (table [g v] (list [1] [5])))
+(at (select {r: (if true 1 0) a: v from: t1}) 'r) -- [1]
+(at (select {r: 1 a: v from: t1}) 'r) -- [1]
+(at (select {r: (if true 1 0) a: v from: t1 by: g}) 'r) -- (list 1)
+(at (select {r: 1 a: v from: t1 by: g}) 'r) -- (list 1)
+(at (select {r: (if true [7] [8]) a: v from: t1 by: g}) 'r) -- (list [7])
+(at (select {r: [7] a: v from: t1 by: g}) 'r) -- (list [7])
+(at (update {r: (enlist (if true 7 8)) from: t}) 'r) -- [7 7 7 7 7]
+;; an update by: reads a running call under an if inside an and, an or or
+;; a builtin call over the group, as each group's direct call does
+(at (update {r: (and (> (count v) 2) (if (> v 2) (prior - v) 0)) from: t by: g}) 'r) -- [false false true false true]
+(at (update {r: (or (< (count v) 2) (if (> v 2) (prior - v) 0)) from: t by: g}) 'r) -- [false false true true true]
+(at (update {r: (+ (count v) (if (> v 2) (prior - v) 0)) from: t by: g}) 'r) -- [3 2 6 7 10]
+(at (update {r: (and (> (count v) 2) (if (> v 2) (deltas v) 0)) from: t by: g}) 'r) -- [false false true false true]
+;; a helper holding a prior under an and, an or or an if, under by:, reads
+;; each group's rows, as each group's direct call: (hp [1 4 11]) is
+;; [false true true] and (hp [2 7]) is [false true]
+(set hp (fn [x] (and (> (count x) 1) (prior - x))))
+(set ho (fn [x] (or (< (count x) 2) (prior - x))))
+(set hif (fn [x] (if (> (count x) 2) (prior - x) 0)))
+(at (select {r: (hp v) from: t by: g}) 'r) -- (list [false true true] [false true])
+(at (select {r: (ho v) from: t by: g}) 'r) -- (list [false true true] [false true])
+(at (select {r: (hif v) from: t by: g}) 'r) -- (list [0 3 7] 0)
+(at (update {r: (hp v) from: t by: g}) 'r) -- [false false true true true]
+(at (update {r: (ho v) from: t by: g}) 'r) -- [false false true true true]
+;; a running call in an arm no row takes is still read over the whole
+;; column, as the direct call evaluates both arms over a vector condition:
+;; over a SYM column it raises type, in the select as before and in the
+;; update, which gave [0 0 0 0 0]; an arm a literal condition never takes
+;; is not read
+(set ts (table [v s] (list [1 2 4 7 11] ['a 'b 'c 'd 'e])))
+(if (> V 100) (sums ['a 'b 'c 'd 'e]) 0) !- type
+(at (select {r: (if (> v 100) (sums s) 0) from: ts}) 'r) !- type
+(at (update {r: (if (> v 100) (sums s) 0) from: ts}) 'r) !- type
+(at (update {r: (if (> v 100) (deltas s) 0) from: ts}) 'r) !- type
+(at (select {r: (if false (sums s) 0) from: ts}) 'r) -- [0 0 0 0 0]
+(at (update {r: (if false (sums s) 0) from: ts}) 'r) -- [0 0 0 0 0]
+;; an if or an and held by a parameter or a let is known by its function
+((fn [cc] (at (select {r: (cc (> v 2) (prior - v) 0) from: t}) 'r)) if) -- [0 0 2 3 4]
+((fn [cc] (at (select {r: (cc (> (count v) 2) (prior - v)) from: t}) 'r)) and) -- [false true true true true]
+((fn [] (let cc if) (at (select {r: (cc (> v 2) (prior - v) 0) from: t}) 'r))) -- [0 0 2 3 4]
+((fn [cc] (cc (> V 2) (prior - V) 0)) if) -- [0 0 2 3 4]
+;; left out (#2153): under an update where:, a helper or a lambda written
+;; in place whose body holds prior, a windowed call, an alias of deltas or
+;; prior, or a let is not written in place, so its running call reads the
+;; kept rows, where the if written in place reads the whole column
+(set H (fn [x] (if (> (count (prior - x)) 2) (prior - x) 0)))
+(at (update {r: (if (> (count (prior - v)) 2) (prior - v) 0) from: t where: (> v 1)}) 'r) -- [0Nl 1 2 3 4]
+(at (update {r: (H v) from: t where: (> v 1)}) 'r) -- [0Nl 0 2 3 4]
+(at (update {r: ((fn [x] (if (> (count (prior - x)) 2) (prior - x) 0)) v) from: t where: (> v 1)}) 'r) -- [0Nl 0 2 3 4]
+(set Hm (fn [x] (if (> (count (msum 2 x)) 2) (msum 2 x) 0)))
+(at (update {r: (Hm v) from: t where: (> v 1)}) 'r) -- [0Nl 2 6 11 18]
+(set DL deltas)
+(set Hd (fn [x] (if (> (count (DL x)) 2) (DL x) 0)))
+(at (update {r: (Hd v) from: t where: (> v 1)}) 'r) -- [0Nl 0Nl 2 3 4]
+(set Hl (fn [x] (let y 2) (if (> (count (prior - x)) 2) (prior - x) y)))
+(at (update {r: (do (let y 2) (if (> (count (prior - v)) 2) (prior - v) y)) from: t where: (> v 1)}) 'r) -- [0Nl 1 2 3 4]
+(at (update {r: (Hl v) from: t where: (> v 1)}) 'r) -- [0Nl 0 2 3 4]
+;; a unary call the planner writes in place follows the written form
+(set H2 (fn [x] (if (> (count (deltas x)) 2) (deltas x) 0)))
+(at (update {r: (H2 v) from: t where: (> v 1)}) 'r) -- [0Nl 1 2 3 4]
+;; left out (#2236): in a select without by:, a helper or a lambda written
+;; in place holding a prior under an if or an and is left as written and
+;; answers as on dev, apart from its direct call ((hn V) is [0 1 2 3 4])
+(set hn (fn [x] (if (> (count x) 2) (prior - x) 0)))
+(set hs (fn [x] (set Q 1) (if (> (count x) 2) (prior - x) 0)))
+(set hl2 (fn [x] (let y 0) (if (> (count x) 2) (prior - x) y)))
+(set ha (fn [x] (and (> (count x) 2) (prior - x))))
+(hn V) -- [0 1 2 3 4]
+(at (select {r: (hn v) from: t}) 'r) -- [0 0 0 0 0]
+(at (select {r: (hs v) from: t}) 'r) -- [0 0 0 0 0]
+(at (select {r: (hl2 v) from: t}) 'r) -- [0 0 0 0 0]
+(at (select {r: ((fn [x] (if (> (count x) 2) (prior - x) 0)) v) from: t}) 'r) -- [0 0 0 0 0]
+(at (select {r: (ha v) from: t}) 'r) -- [false false false false false]

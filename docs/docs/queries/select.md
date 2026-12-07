@@ -488,9 +488,10 @@ written in place, the body can answer apart from the direct call, as
 group's value under `by:` reorders the groups,
 [#2150](https://github.com/RayforceDB/rayforce/issues/2150)) or a `prior`
 under `if`, `and`, `or` or another form that evaluates its operands as it
-goes, or, in an `update`, anywhere beside an `if`, which makes the `update`
-evaluate the whole value row by row (a `type` error in a `select`, `nyi` or
-`type` in an `update`,
+goes, or, in an `update`, anywhere beside an `if` (under another such form
+the written form raises `type` in a `select` and `nyi` or `type` in an
+`update`; under `if`, `and` and `or` it reads the whole column and answers
+as the call left as written, which costs less,
 [#2118](https://github.com/RayforceDB/rayforce/issues/2118)), and a call
 handed a `prior` whose body reads a global's value, which written as that
 value spreads it to every row
@@ -910,6 +911,52 @@ place, it is taken so only when an argument reads a column: given none,
 `((fn [x] (msum 2 x)) (til 4))` still runs row by row, a list per row, where
 the named helper gives one vector
 ([#2186](https://github.com/RayforceDB/rayforce/issues/2186)).
+
+A running call inside an `if`, an `and` or an `or`
+reads the same rows as written outside it, as the direct call over the
+column does: the call runs over the whole column, and the `if` then picks
+per row between its arms' values. Over `v` `[1 2 4 7 11]`,
+`(select {r: (if (> v 2) (prior - v) 0) from: t})` gives `[0 0 2 3 4]` and
+`(and (> (count v) 2) (deltas v))` gives `[false true true true true]`, in a
+`select`, beside a column, under `where:`, in an `update` and through an
+alias of `if` or `and`. Before, a `prior` there raised `type` (in an update
+`nyi`), and in an `update` under `where:` a running call under such a form
+read only the kept rows, where the same `select` reads the whole column:
+`(update {r: (if (> (count (deltas v)) 2) (deltas v) 0) from: t where: (> v
+1)})` gives `[0Nl 1 2 3 4]` where it gave `[0Nl 0Nl 2 3 4]`
+([#2118](https://github.com/RayforceDB/rayforce/issues/2118)), and in a
+`select` under `where:` a `prior` under an `if` on a count read the kept
+rows, where `(deltas v)` there reads the whole column: `(select {r: (if (>
+(count v) 2) (prior - v) 0) from: t where: (> v 1)})` gives `[1 2 3 4]`
+where it gave `[0 2 3 4]`. In an
+`update` under `by:`, the call reads each group's rows, inside an `and`, an
+`or` or a builtin call around the `if` too: `(update {r: (and (> (count v)
+2) (if (> v 2) (prior - v) 0)) from: t by: g})` gives each group's direct
+call. An `if` or an `and` held by a parameter or a `let` is known by its
+function, as the global is. An `if` that reads no row is one value only
+when its value is an atom, however that value is written: beside a column
+`(if true 1 0)` spreads `1`, as do `(if true (h) 0)` with `h` bound to
+`(fn [] 7)`, `(do 7)` and a global or a parameter holding `'x`, each as
+written without the `if`, and `(if true [7] [8])` is the vector `[7]`, as
+`[7]` written alone is. A running call in an arm no row takes is read over
+the whole column too, as the direct call reads both arms over a vector
+condition: over a `SYM` column `s`, `(update {r: (if (> v 100) (sums s) 0)
+from: t})` raises `type`, as the `select` and the direct call do, where it
+gave `[0 0 0 0 0]`; an arm a literal condition never takes, `(if false
+(sums s) 0)`, is not read.
+Not yet covered
+([#2153](https://github.com/RayforceDB/rayforce/issues/2153)): in an
+`update` under `where:`, a helper or a lambda written in place whose body
+holds `prior`, a windowed call (`msum`, `mavg`, ...), an alias of `deltas`
+or `prior`, or a `let` beside a `prior`, is not written in place, so its
+running call reads only the kept rows. In a `select` without `by:`
+([#2236](https://github.com/RayforceDB/rayforce/issues/2236)), a helper or
+a lambda written in place holding a `prior` under an `if`, an `and` or an
+`or` is left as written and evaluated row by row, apart from its direct
+call: `(select {r: (hn v) from: t})` with `hn` bound to `(fn [x] (if (>
+(count x) 2) (prior - x) 0))` gives `[0 0 0 0 0]` where `(hn v)` over the
+column gives `[0 1 2 3 4]`; in an `update` and under `by:` such a call
+answers as the direct call.
 
 The [whole-column verbs](#whole-column-projections) (`distinct`, `asc`,
 `desc`, `reverse`, `iasc`, `idesc`, `rank`, `xrank`, `rotate`, `take`, `drop`,
