@@ -26,6 +26,7 @@
 #include <rayforce.h>
 #include "mem/heap.h"
 #include "vec/str.h"
+#include "vec/vec.h"
 #include "ops/ops.h"
 #include "table/sym.h"
 #include <string.h>
@@ -403,6 +404,72 @@ static test_result_t test_str_vec_set_oob(void) {
     ray_t* r = ray_str_vec_set(v, 5, "x", 1);
     TEST_ASSERT_TRUE(RAY_IS_ERR(r));
 
+    ray_release(v);
+    PASS();
+}
+
+/* ray_str_vec_reserve checks the range before it allocates: on a column
+ * with no pool, a request past UINT32_MAX attaches none, and the error is
+ * ray_str_vec_set's (#2310). */
+static test_result_t test_str_vec_reserve_range(void) {
+    ray_t* v = ray_vec_new(RAY_STR, 4);
+    v = ray_str_vec_append(v, "hello", 5);
+    TEST_ASSERT_TRUE(v->str_pool == NULL);
+    ray_t* r = ray_str_vec_reserve(v, (size_t)UINT32_MAX + 1);
+    TEST_ASSERT_TRUE(r && RAY_IS_ERR(r));
+    TEST_ASSERT_STR_EQ(ray_err_code(r), "range");
+    TEST_ASSERT_TRUE(strstr(ray_error_msg(), "pool offset exceeds") != NULL);
+    ray_error_free(r);
+    TEST_ASSERT_TRUE(v->str_pool == NULL);
+    TEST_ASSERT_TRUE(ray_str_vec_reserve(v, 0) == v);
+    TEST_ASSERT_TRUE(v->str_pool == NULL);
+    TEST_ASSERT_TRUE(ray_str_vec_reserve(v, 40) == v);
+    TEST_ASSERT_TRUE(v->str_pool != NULL && ray_block_data_bytes(v->str_pool) >= 40);
+    ray_release(v);
+    PASS();
+}
+
+/* ray_str_vec_reserve is a growing write like ray_str_vec_set: a vector
+ * another holder shares comes back as a copy with room of its own, and the
+ * shared one, its pool and its text stay as they were; a pool another
+ * vector shares is copied, never grown under it (#2310). */
+static test_result_t test_str_vec_reserve_shared(void) {
+    const char* t = "a string longer than the inline twelve";
+    size_t tl = strlen(t);
+    ray_t* v = ray_vec_new(RAY_STR, 4);
+    v = ray_str_vec_append(v, t, tl);
+    TEST_ASSERT_TRUE(v && !RAY_IS_ERR(v) && v->str_pool != NULL);
+    ray_t* pool0 = v->str_pool;
+    int64_t used0 = pool0->len;
+    size_t cap0 = ray_block_data_bytes(pool0);
+
+    ray_retain(v);                         /* a second holder of v */
+    ray_t* w = ray_str_vec_reserve(v, cap0 + 100);
+    TEST_ASSERT_TRUE(w && !RAY_IS_ERR(w));
+    TEST_ASSERT_TRUE(w != v);
+    TEST_ASSERT_TRUE(v->str_pool == pool0 && pool0->len == used0);
+    TEST_ASSERT_TRUE(ray_block_data_bytes(pool0) == cap0);
+    TEST_ASSERT_TRUE(w->str_pool != pool0);
+    TEST_ASSERT_TRUE(ray_block_data_bytes(w->str_pool) >= (size_t)used0 + cap0 + 100);
+    size_t n = 0;
+    const char* s = ray_str_vec_get(w, 0, &n);
+    TEST_ASSERT_TRUE(n == tl && memcmp(s, t, tl) == 0);
+    s = ray_str_vec_get(v, 0, &n);
+    TEST_ASSERT_TRUE(n == tl && memcmp(s, t, tl) == 0);
+    ray_release(w);
+
+    /* a vector of its own whose pool another vector shares */
+    ray_t* u = ray_vec_new(RAY_STR, 4);
+    u = ray_str_vec_append(u, "x", 1);
+    ray_retain(pool0);
+    if (u->str_pool) ray_release(u->str_pool);
+    u->str_pool = pool0;
+    ray_t* u2 = ray_str_vec_reserve(u, cap0 + 100);
+    TEST_ASSERT_TRUE(u2 == u);
+    TEST_ASSERT_TRUE(u->str_pool != pool0 && v->str_pool == pool0);
+    TEST_ASSERT_TRUE(ray_block_data_bytes(pool0) == cap0 && pool0->len == used0);
+    TEST_ASSERT_TRUE(u->str_pool->len == used0);
+    ray_release(u);
     ray_release(v);
     PASS();
 }
@@ -1926,6 +1993,8 @@ const test_entry_t str_entries[] = {
     { "str/vec_set_i2i", test_str_vec_set_inline_to_inline, str_setup, str_teardown },
     { "str/vec_set_p2p", test_str_vec_set_pooled_to_pooled, str_setup, str_teardown },
     { "str/vec_set_oob", test_str_vec_set_oob, str_setup, str_teardown },
+    { "str/vec_reserve_range", test_str_vec_reserve_range, str_setup, str_teardown },
+    { "str/vec_reserve_shared", test_str_vec_reserve_shared, str_setup, str_teardown },
     { "str/vec_set_i2p", test_str_vec_set_inline_to_pooled, str_setup, str_teardown },
     { "str/vec_set_p2i", test_str_vec_set_pooled_to_inline, str_setup, str_teardown },
     { "str/vec_get_neg", test_str_vec_get_negative, str_setup, str_teardown },

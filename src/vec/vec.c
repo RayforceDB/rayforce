@@ -1270,6 +1270,71 @@ ray_err_t ray_str_pool_reserve(ray_t** pool, size_t len, int64_t* off) {
     return str_pool_reserve(pool, len, off);
 }
 
+/* Room for len more pool bytes in the STR vector vec, its pool its own
+ * (also when len is 0: ray_str_vec_set makes it its own on every call), so
+ * that ray_str_vec_set of strings totalling len bytes allocates nothing.
+ * A growing write, as ray_str_vec_set and its family (#1942): it takes vec
+ * and answers it, or the copy a shared vec is written in; on failure it
+ * answers the error and the caller keeps vec as it was, its pool included.
+ * The range is checked before anything is allocated, with
+ * ray_str_vec_set's error, and a shared or mapped pool is copied once, at
+ * the size it needs. */
+ray_t* ray_str_vec_reserve(ray_t* vec, size_t len) {
+    if (!vec || RAY_IS_ERR(vec)) return vec;
+    if (vec->type != RAY_STR) return ray_error("type", "str_vec_reserve: expects a str vector, got %s", ray_type_name(vec->type));
+    ray_t* pool = vec->str_pool;
+    int64_t used = pool ? pool->len : 0;
+    if (used < 0 || (uint64_t)used > UINT32_MAX || (uint64_t)len > UINT32_MAX - (uint64_t)used)
+        return ray_error("range", "str_vec_set: pool offset exceeds %lld bytes", (long long)UINT32_MAX);
+    ray_t* original = vec;
+    vec = ray_cow(vec);
+    if (!vec || RAY_IS_ERR(vec)) return vec ? vec : ray_error("oom", NULL);   /* the input untouched */
+    pool = vec->str_pool;
+    size_t need = (size_t)used + len;
+    if (pool && ray_atomic_load(&pool->rc) <= 1 && pool->mmod == 0) {
+        if (need <= ray_block_data_bytes(pool)) return vec;
+        size_t cap = ray_block_data_bytes(pool);
+        if (cap == 0) cap = 256;
+        while (cap < need) {
+            if (cap > SIZE_MAX / 2) goto fail_oom;
+            cap *= 2;
+        }
+        ray_t* np = ray_scratch_realloc(pool, cap);   /* a failure leaves the block */
+        if (!np || RAY_IS_ERR(np)) goto fail_oom;
+        vec->str_pool = np;
+        return vec;
+    }
+    if (!pool) {
+        if (len == 0) return vec;
+        ray_t* np = ray_alloc(len < 256 ? 256 : len * 2);
+        if (!np || RAY_IS_ERR(np)) goto fail_oom;
+        np->type = RAY_U8;
+        np->len = 0;
+        vec->str_pool = np;
+        return vec;
+    }
+    /* shared or mapped: str_pool_cow's copy, made at the room it needs */
+    {
+        size_t size = pool->mmod == 0 ? ray_block_data_bytes(pool)
+                                      : ((size_t)used > 64 ? (size_t)used : 64);
+        if (size < need) size = need;
+        ray_t* np = ray_alloc(size);
+        if (!np || RAY_IS_ERR(np)) goto fail_oom;
+        uint8_t saved_order = np->order, saved_mmod = np->mmod;
+        memcpy(np, pool, 32 + (size_t)used);
+        np->order = saved_order;
+        np->mmod  = saved_mmod;
+        ray_atomic_store(&np->rc, 1);
+        if (pool->mmod == 3 && vec->mmod == 1) ray_file_map_register(vec, pool->file_map);
+        ray_release(pool);
+        vec->str_pool = np;
+        return vec;
+    }
+fail_oom:
+    ray_cow_abandon(vec, original);   /* the caller keeps its vec (#1857) */
+    return ray_error("oom", NULL);
+}
+
 /* --------------------------------------------------------------------------
  * ray_str_vec_append — append a string to a RAY_STR vector
  *

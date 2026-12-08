@@ -88,6 +88,13 @@ bool ray_raw_is_null(int8_t type, uint8_t attrs, const void* base, int64_t idx);
  * when the end would pass UINT32_MAX, RAY_ERR_OOM (*pool unchanged). */
 ray_err_t ray_str_pool_reserve(ray_t** pool, size_t len, int64_t* off);
 
+/* Room for len more pool bytes in the STR vector vec, its pool its own:
+ * ray_str_vec_set of strings totalling len bytes then allocates nothing.
+ * A growing write (#1942): takes vec and answers it or its copy; on an oom
+ * or range error (the range checked first, with ray_str_vec_set's message)
+ * the caller keeps vec as it was. */
+ray_t* ray_str_vec_reserve(ray_t* vec, size_t len);
+
 /* Copy null bits from src to dst (sentinel-based). dst and src must have
  * the same length. Internal helper. */
 ray_err_t ray_vec_copy_nulls(ray_t* dst, const ray_t* src);

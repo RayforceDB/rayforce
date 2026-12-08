@@ -53641,6 +53641,79 @@ static double update_cell_f64(ray_t* v, int64_t i) {
     }
 }
 
+/* The pool bytes val, a STR atom or a STR vector of k rows, needs beyond
+ * each row's inline cell. */
+static size_t update_str_need(int64_t k, ray_t* val) {
+    if (val->type < 0) {
+        size_t sl = ray_str_len(val);
+        return sl > RAY_STR_INLINE_MAX ? sl * (size_t)k : 0;
+    }
+    const ray_t* vo = (val->attrs & RAY_ATTR_SLICE) ? val->slice_parent : val;
+    const ray_str_t* e = (const ray_str_t*)ray_data((ray_t*)vo)
+        + ((val->attrs & RAY_ATTR_SLICE) ? val->slice_offset : 0);
+    size_t need = 0;
+    for (int64_t i = 0; i < k; i++)
+        if (e[i].len > RAY_STR_INLINE_MAX) need += e[i].len;
+    return need;
+}
+
+/* Make the nu target columns slots[ucol[u]] ready for update_scatter of
+ * uval[u] at k rows, so that no scatter of any column allocates and
+ * nothing is written before everything that can fail is done (#2310).
+ * Each column's index is taken off (ray_index_write_take, #2327) and a
+ * STR column's pool made its own with room for every row's bytes beyond
+ * its inline cell (ray_str_vec_reserve: a STR column's pool shares the
+ * bytes the index occupies, so the index comes off first).  A failure puts
+ * every index and attribute back as it was, allocating nothing, and is
+ * the answer: the table is as it was, though a pool reserved before the
+ * failure keeps its larger room.  Then, nothing left to fail, each index
+ * is dropped, as a written cell drops it.  A LIST column needs none.
+ * keep holds nu entries.  NULL, or the error. */
+static __attribute__((noinline)) ray_t* update_prepare(ray_t** slots, const int64_t* ucol, int64_t nu,
+                                                       int64_t k, ray_t** uval, ray_index_keep_t* keep) {
+    ray_t* err = NULL;
+    int64_t u = 0;
+    for (; u < nu; u++) {
+        ray_t* col = slots[ucol[u]];
+        if (col->type == RAY_LIST) continue;
+        (void)ray_index_write_take(col, &keep[u]);
+        if (col->type != RAY_STR) continue;
+        ray_t* r = ray_str_vec_reserve(col, update_str_need(k, uval[u]));
+        if (RAY_IS_ERR(r)) { err = r; break; }
+        slots[ucol[u]] = r;
+    }
+    if (RAY_UNLIKELY(err != NULL)) {
+        for (int64_t i = u; i >= 0; i--)
+            if (slots[ucol[i]]->type != RAY_LIST) ray_index_write_restore(slots[ucol[i]], &keep[i]);
+        return err;
+    }
+    for (u = 0; u < nu; u++) {
+        if (slots[ucol[u]]->type == RAY_LIST) continue;
+        keep[u].cells = true;
+        ray_index_write_commit(slots[ucol[u]], &keep[u]);
+    }
+    return NULL;
+}
+
+/* update_scatter of a STR column: a constant's text read once.  The pool
+ * has room for every row (update_prepare), so no write allocates. */
+static __attribute__((noinline)) ray_t* update_scatter_str(ray_t** slots, int64_t c, const int64_t* rows,
+                                                           int64_t k, ray_t* val) {
+    ray_t* col = slots[c];
+    bool atom = val->type < 0;
+    const char* ap = atom ? ray_str_ptr(val) : NULL;
+    size_t al = atom ? ray_str_len(val) : 0;
+    for (int64_t i = 0; i < k; i++) {
+        const char* sp; size_t sl;
+        if (atom) { sp = ap; sl = al; }
+        else      { sl = 0; sp = ray_str_vec_get(val, i, &sl); }
+        ray_t* res = ray_str_vec_set(col, rows[i], sp ? sp : "", sp ? sl : 0);
+        if (RAY_IS_ERR(res)) return res;
+        slots[c] = col = res;
+    }
+    return NULL;
+}
+
 /* Scatter `val` (checked) into slots[c] at rows[0..k). */
 static ray_t* update_scatter(ray_t** slots, int64_t c, const int64_t* rows, int64_t k, ray_t* val) {
     ray_t* col = slots[c];
@@ -53656,22 +53729,12 @@ static ray_t* update_scatter(ray_t** slots, int64_t c, const int64_t* rows, int6
         }
         return NULL;
     }
-    ray_index_drop(&slots[c]);
-    col = slots[c];
-    if (RAY_IS_ERR(col)) return col;
+    /* update_prepare dropped the index and made the pool room: nothing
+     * here allocates (a SYM value is of the runtime vocabulary: a file's
+     * does not reach an in-place update) */
     col->attrs &= (uint8_t)~RAY_ATTR_SORTED;
 
-    if (ct == RAY_STR) {
-        for (int64_t i = 0; i < k; i++) {
-            const char* sp; size_t sl;
-            if (val->type < 0) { sp = ray_str_ptr(val); sl = ray_str_len(val); }
-            else               { sl = 0; sp = ray_str_vec_get(val, i, &sl); }
-            ray_t* res = ray_str_vec_set(col, rows[i], sp ? sp : "", sp ? sl : 0);
-            if (RAY_IS_ERR(res)) return res;
-            slots[c] = col = res;
-        }
-        return NULL;
-    }
+    if (ct == RAY_STR) return update_scatter_str(slots, c, rows, k, val);
 
     size_t esz = ray_sym_elem_size(ct, col->attrs);
     uint8_t* d = (uint8_t*)ray_data(col);
@@ -53885,6 +53948,16 @@ static ray_t* update_where_inplace(ray_t* tbl, int64_t inplace_sym, ray_t* dict,
         name = ray_sym(inplace_sym);
         if (!name || RAY_IS_ERR(name)) { if (name) ray_error_free(name); name = NULL; err = ray_error("oom", NULL); }
     }
+    /* every column made ready before the first is written */
+    ray_index_keep_t keep_small[8];
+    ray_t* keep_hdr = NULL;
+    ray_index_keep_t* keep = keep_small;
+    if (!err && nu > 8) {
+        keep = (ray_index_keep_t*)scratch_alloc(&keep_hdr, (size_t)nu * sizeof *keep);
+        if (!keep) err = ray_error("oom", NULL);
+    }
+    if (!err) err = update_prepare(slots, ucol, nu, k, uval, keep);
+    if (keep_hdr) scratch_free(keep_hdr);
     for (int64_t u = 0; u < nu && !err; u++)
         err = update_scatter(slots, ucol[u], rows, k, uval[u]);
 
