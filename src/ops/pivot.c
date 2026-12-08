@@ -1895,6 +1895,85 @@ static bool if_untaken_err(ray_graph_t* g, ray_t** un, ray_t* tk, bool refused) 
     return true;
 }
 
+#define IF_CELL_MSG "if: an arm gives a cell of a LIST column that the plan does not read"
+
+/* if_cell_check's error has a code of its own, which a copy of the error
+ * keeps (the error a pool worker or a shared lazy value hands back), so
+ * that the caller knows it by its code and never by its text: "ifcell",
+ * or "ifcell1" when each cell left is one value. */
+#define IF_CELL_CODE "ifcell"
+#define IF_CELL_ONE_CODE "ifcell1"
+
+/* Is `e` the error if_cell_check returns? */
+bool ray_if_cell_is(ray_t* e) {
+    if (!e || !RAY_IS_ERR(e)) return false;
+    const char* c = ray_err_code(e);
+    return c && (strcmp(c, IF_CELL_CODE) == 0 || strcmp(c, IF_CELL_ONE_CODE) == 0);
+}
+
+/* Is `e` that error for cells that are each one value, of a type the plan
+ * does not hold (a string in a SYM `if`)? */
+bool ray_if_cell_one(ray_t* e) {
+    const char* c = ray_if_cell_is(e) ? ray_err_code(e) : NULL;
+    return c && strcmp(c, IF_CELL_ONE_CODE) == 0;
+}
+
+/* Does an `if` with this condition take its arm `side` (1 then, 0 else) on
+ * some row?  `untaken`: 2, a one-value condition that takes then; 1, one
+ * that takes else; 0, per row. */
+static bool if_side_taken(ray_t* cond_v, int untaken, int side) {
+    if (untaken) return side ? untaken == 2 : untaken == 1;
+    int64_t n = ray_len(cond_v);
+    for (int64_t i = 0; i < n; i++)
+        if ((if_cond_cell(cond_v, i) != 0) == (side != 0)) return true;
+    return false;
+}
+
+/* Does the fill read a cell of type `t` as the value of an `if` of type
+ * `out`, as it reads the cell written in place: its own type, a number the
+ * type holds, as 7 in an F64 `if` (the type the two give,
+ * ray_if_arm_promote, is `out`), or one text value in an `if` of the other
+ * text type (`one`: an atom, or a vector with one element)? */
+static bool if_cell_reads(int8_t t, int8_t out, bool one) {
+    if (t == out) return true;
+    if ((t == RAY_SYM && out == RAY_STR) || (t == RAY_STR && out == RAY_SYM)) return one;
+    bool tn = t == RAY_BOOL || t == RAY_U8 || t == RAY_I16 || t == RAY_I32 || t == RAY_I64 ||
+              t == RAY_F32 || t == RAY_F64;
+    bool on = out == RAY_BOOL || out == RAY_U8 || out == RAY_I16 || out == RAY_I32 ||
+              out == RAY_I64 || out == RAY_F32 || out == RAY_F64;
+    return tn && on && ray_if_arm_promote(t, out) == out;
+}
+
+/* An arm planned as a cell of a LIST column (first, last, at, a helper
+ * over them, #2264): `v`, its value.  The fill reads a taken cell as the
+ * `if`'s type, which is right only for a cell it reads as it reads the
+ * cell written in place, as [5] (if_cell_reads).  Any other taken cell,
+ * and a cell no row takes whose length would set the result's (under a
+ * condition of one value), leaves the output to the evaluator: the error
+ * returned, which the caller recognises (ray_if_cell_is), and which says
+ * whether each such cell is one value (ray_if_cell_one).  A lag or lead
+ * of the column (#2251) gives its cells, no cell, by its plan, whatever
+ * the length of a cell.  NULL to fill. */
+static __attribute__((noinline, cold))
+ray_t* if_cell_check(ray_graph_t* g, ray_op_t* op, ray_t* cond_v, int untaken,
+                     ray_op_t* then_op, ray_t* then_v, ray_op_t* else_op, ray_t* else_v) {
+    int bad = 0;   /* 1: each cell left is one value; 2: one is not */
+    for (int side = 1; side >= 0; side--) {
+        ray_op_t* arm = side ? then_op : else_op;
+        ray_t* v = side ? then_v : else_v;
+        if (!arm || arm->out_type != RAY_LIST || !v) continue;
+        if (if_branch_is_list_shift(g, arm)) continue;   /* the column's cells, #2251 */
+        bool single = ray_is_atom(v) || v->len == 1;
+        bool reads = if_cell_reads(ray_is_atom(v) ? -v->type : v->type, op->out_type, single);
+        bool taken = if_side_taken(cond_v, untaken, side);
+        /* an arm no row takes sets the length under a condition of one
+         * value only: per row it plays no part (#1991) */
+        if (taken ? !reads : untaken && !single) bad = single && bad < 2 ? 1 : 2;
+    }
+    if (!bad) return NULL;
+    return ray_error(bad == 1 ? IF_CELL_ONE_CODE : IF_CELL_CODE, IF_CELL_MSG);
+}
+
 static ray_t* exec_if_eager(ray_graph_t* g, ray_op_t* op, ray_t* cond_in) {
     /* cond = inputs[0], then = inputs[1], else_id stored in ext->third_in */
     ray_t* cond_v = cond_in ? cond_in : exec_node(g, op_child(g, op, 0));
@@ -1955,6 +2034,14 @@ static ray_t* exec_if_eager(ray_graph_t* g, ray_op_t* op, ray_t* cond_in) {
         !(untaken == 2 && if_untaken_err(g, &else_v, then_v, refused))) {
         ray_release(cond_v); ray_release(then_v);
         return else_v;
+    }
+    if (RAY_UNLIKELY(op->out_type != RAY_LIST &&
+                     (then_op->out_type == RAY_LIST || else_op->out_type == RAY_LIST))) {
+        ray_t* d = if_cell_check(g, op, cond_v, untaken, then_op, then_v, else_op, else_v);
+        if (d) {
+            ray_release(cond_v); ray_release(then_v); ray_release(else_v);
+            return d;
+        }
     }
 
     /* The fills below read the condition as one BOOL byte per row.  A scalar
@@ -2321,7 +2408,14 @@ ray_t* exec_if(ray_graph_t* g, ray_op_t* op) {
     ray_t* cond_v = exec_node(g, op_child(g, op, 0));
     if (!cond_v || RAY_IS_ERR(cond_v)) return cond_v;
 
-    ray_t* selected = exec_if_selected(g, op, cond_v);
+    /* an arm that gives a cell of a LIST column is checked in the eager
+     * arm, which reads it whole (if_cell_check) */
+    ray_op_t* t_arm = op_child(g, op, 1);
+    ray_op_ext_t* x_ext = find_ext(g, op->id);
+    ray_op_t* e_arm = x_ext ? op_node(g, x_ext->third_in) : NULL;
+    bool cell = op->out_type != RAY_LIST &&
+                ((t_arm && t_arm->out_type == RAY_LIST) || (e_arm && e_arm->out_type == RAY_LIST));
+    ray_t* selected = RAY_UNLIKELY(cell) ? NULL : exec_if_selected(g, op, cond_v);
     if (selected) {
         ray_release(cond_v);
         return selected;

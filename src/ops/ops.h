@@ -902,6 +902,22 @@ typedef struct ray_graph {
     /* Set when an `if` whose arms have no common type is left to the
      * evaluator, its condition one value (compile_if_chain_dag, #2104) */
     bool            if_mix_one;
+    /* Set when ray_if leaves an `if` with an arm that gives a cell of a
+     * LIST column to the evaluator (#2264) */
+    bool            if_cell;
+    /* With it, the text type (RAY_SYM, RAY_STR) its other arm gave the
+     * `if` in the planner, else 0 */
+    int8_t          if_cell_text;
+    /* Set by a caller that reads exec_if's signal for such a cell
+     * (ray_if_cell_is) while it compiles: a select's outputs, an update's
+     * output, rw_value, select_cell_plan.  Any other plan (a where:, a by:
+     * key, a join, a count of a select, a delete, the window form) leaves
+     * such an `if` to the evaluator from ray_if. */
+    bool            if_cell_catch;
+    /* Set when ray_if left such an `if` to the evaluator for want of
+     * if_cell_catch: the evaluator then reads it as the plan would
+     * (if_cell_direct), an aggregate of it counting the rows (#2144) */
+    bool            if_cell_left;
     /* ray_if's refusal of arms of no common type, for compile_if_chain_dag
      * to take back (#2104): set by the refusal, with the error it recorded
      * (NULL when one was there); compile_if_mix clears it */
@@ -1436,6 +1452,16 @@ ray_t* ray_query_rowif_check(ray_t** args, int64_t slot);
 extern _Thread_local uint32_t ray_if_len_seen;
 /* The length of the last such arm. */
 extern _Thread_local int64_t ray_if_len_arm;
+/* An `if` with an arm that gives a cell of a LIST column (#2264): while
+ * nonzero, ray_if leaves such an `if` to the evaluator (a select's outputs
+ * over the rows it kept, after exec_if met a cell its plan does not read). */
+extern _Thread_local uint32_t ray_if_cell_decline;
+/* Is `e` the error exec_if returns for such a cell, which sends the output
+ * to the evaluator? */
+bool ray_if_cell_is(ray_t* e);
+bool ray_if_cell_one(ray_t* e);
+/* Is the arm `b` a lag or lead of a LIST column (graph.c)? */
+bool if_branch_is_list_shift(ray_graph_t* g, ray_op_t* b);
 /* pmap (#1248): can `fn` be called on pool workers?  A builtin that is
  * deterministic, has no effect and never calls back into user code, or a
  * lambda built only from such calls, its locals and data (see query.c). */

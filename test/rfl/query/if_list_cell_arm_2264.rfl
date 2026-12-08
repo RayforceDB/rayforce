@@ -1,0 +1,276 @@
+;; #2264, #2268: an if with an arm that gives a cell of a LIST column
+;; (first, last, at, a helper over them), with a condition of one value or
+;; one per row, in a select or an update, with or without where: or by:,
+;; alone, under a call or beside other outputs.  The typed fill read the
+;; cell's bytes as the if's type: a symbol id, an unwritten buffer, or the
+;; end of the process.  A cell the plan reads as the cell written in place
+;; is read so; any other cell leaves the output to the evaluator, which
+;; answers as the direct call on those rows does, or raises what it raises.
+
+(set T (table [k v l s] (list ['a 'a 'b 'c 'c] [1 2 3 4 5] (list [1 2] "two" 'three 0N [7 8 9]) ["s1" "s2" "s3" "s4" "s5"])))
+(set U (table [k v l] (list ['a 'a 'b] [1 2 3] (list [5] 'three "two"))))
+(set W (update {l: (concat (list 2.5) (list 7 'x [3 4])) from: (table [k v] (list ['a 'b 'b 'c] [1 2 3 4]))}))
+(set F (fn [x] (first x)))
+(set GT true)
+(set N 0)
+(set E (fn [x] (do (set N (+ N 1)) x)))
+(set PQ (fn [R] (format "% % | % % | % %" (type (at R 'p)) (at R 'p) (type (at R 'q)) (at R 'q) (type (at R 'r)) (at R 'r))))
+
+;; a cell of one value: its value, as (if true [1 2] 2.5) and (if true [1 2] "q") give
+(at (select {p: (if true (first l) "q") from: T}) 'p) -- [1 2]
+(at (select {p: (if true (first l) 'x) from: T}) 'p) -- [1 2]
+(at (select {p: (if true (last l) "q") from: T}) 'p) -- [7 8 9]
+(at (select {p: (if GT (F l) "q") from: T}) 'p) -- [1 2]
+(at (select {p: (if (> (sum v) 0) (first l) 'x) from: T}) 'p) -- [1 2]
+(at (select {p: (if false "q" (first (reverse l))) from: T}) 'p) -- [7 8 9]
+(at (select {p: (if true (at l 0) 0) from: T}) 'p) -- [1 2]
+(at (select {p: (if true (first l) 2.5) from: T}) 'p) -- [1.0 2.0]
+(at (select {p: (if true [1 2] 2.5) from: T}) 'p) -- [1.0 2.0]
+;; a number the if's type holds is read as that type, as written in place
+(at (select {p: (if (> v 2) (first l) 2.5) from: W where: (> v 1)}) 'p) -- [2.5 7.0 7.0]
+(at (update {p: (if (> v 2) (F l) 2.5) from: W where: (> v 1)}) 'p) -- [0Nf 2.5 7.0 7.0]
+(at (update {p: (if (== k 'a) 2.5 (F l)) from: W where: (> v 1)}) 'p) -- [0Nf 7.0 7.0 7.0]
+(at (update {p: (if true (first l) 2.5) from: U}) 'p) -- [5.0 5.0 5.0]
+(at (update {p: (if (> v 1) (first l) 2.5) from: U}) 'p) -- [2.5 5.0 5.0]
+(at (update {p: (if (> v 1) [5] 2.5) from: U}) 'p) -- [2.5 5.0 5.0]
+(at (select {p: (if (> v 1) (first l) 2.5) from: U}) 'p) -- [2.5 5.0 5.0]
+;; a text cell in an if of the other text type, as written in place
+(at (update {p: (if (> v 2) (F l) 'x) from: T where: (> v 1)}) 'p) -- (at (update {p: (if (> v 2) "two" 'x) from: T where: (> v 1)}) 'p)
+(at (update {p: (if (> v 2) (first l) 'x) from: T where: (> v 1)}) 'p) -- (at (update {p: (if (> v 2) "two" 'x) from: T where: (> v 1)}) 'p)
+(at (update {p: (if (== k 'a) "q" (F l)) from: U where: (> v 1)}) 'p) -- ["" "q" "three"]
+(at (select {p: (if true (last l) 'x) from: U}) 'p) -- [two]
+;; beside an arm that reads the rows, its rows of the cell
+(at (select {p: (if true (first l) v) from: T where: (> v 1)}) 'p) -- ["two" "two" "two" "two"]
+(at (select {p: (if true (first l) 2.5) from: T where: (> v 1)}) 'p) -- ["two"]
+(at (update {p: (if true (first l) v) from: T where: (> v 1)}) 'p) -- ["" "two" "two" "two" "two"]
+(at (select {p: (if (== k 'a) 2.5 (first l)) from: W where: (> v 1)}) 'p) -- [7.0 7.0 7.0]
+;; an untaken cell sets no row count, as beside (first v)
+(at (select {p: (if true 0 (first l)) from: T}) 'p) -- [0]
+(at (select {p: (if true 0 (first v)) from: T}) 'p) -- [0]
+(at (update {p: (if true 0 (first l)) from: T}) 'p) -- [0 0 0 0 0]
+;; a vector cell taken beside an atom in a plain update raised and raises
+(at (update {p: (if true (first l) 0) from: T}) 'p) !- length
+;; a taken cell the fill read keeps the answer the direct call gives
+(at (select {p: (if true v (first l)) from: W}) 'p) -- [1 2 3 4]
+(at (select {p: (if (> (sum v) 0) v (F l)) from: W}) 'p) -- [1 2 3 4]
+(at (select {p: (if true (F l) 0) from: U}) 'p) -- [5]
+(at (select {p: (if false 0N (F l)) from: U}) 'p) -- [5]
+;; the plan reading a one-element cell as its value is kept
+(at (update {p: (if (> v 2) (first l) v) from: U}) 'p) -- [1 2 5]
+(at (select {p: (if (> v 2) (first l) v) from: U}) 'p) -- [1 2 5]
+(at (update {p: (if (> v 2) v (first l)) from: U by: k}) 'p) -- [5 5 3]
+(at (select {p: (if true (first l) v) from: U}) 'p) -- [5 5 5]
+;; a helper row by row in a plain update, as before
+(at (update {p: (if (> v 2) (F l) v) from: T}) 'p) -- (list 1 2 'three 0Nl 7)
+(at (update {p: (if (> v 2) (F l) 'x) from: T}) 'p) -- (list 'x 'x 'three 0Nl 7)
+;; under a call: what the call gives on the cell, or its raise
+(at (select {p: (neg (if true (first l) v)) from: T}) 'p) -- [-1 -2]
+(at (select {p: (neg (if true (first l) v)) from: T where: (> v 1)}) 'p) !- type
+(at (select {p: (abs (if true (first l) v)) from: U where: (> v 1)}) 'p) !- type
+(at (select {p: (first (if true (last l) "q")) from: T where: (> v 1)}) 'p) -- [7]
+(at (select {p: (if (> (sum v) 100) "a" (> (sum v) 0) (first l) "q") from: T}) 'p) -- [1 2]
+(at (select {p: (if (> (sum v) 100) "a" (if (> (sum v) 0) (first l) "q")) from: T}) 'p) -- [1 2]
+(at (select {p: (if (> (sum v) 100) 'a (> (sum v) 0) (first l) 'q) from: U where: (> v 1)}) 'p) -- [three]
+(at (update {p: (concat (if (> v 2) "q" (last l)) "s") from: U by: k}) 'p) -- ["threes" "threes" "qs"]
+;; an if in an if: the inner one's cell, under where: too
+(at (update {p: (if true (if (> (sum v) 0) (first l) (last l)) "z") from: U where: (> v 1)}) 'p) -- (at (update {p: (if true 'three "z") from: U where: (> v 1)}) 'p)
+(at (update {p: (if false "z" (if (> (sum v) 0) (first l) (last l))) from: U where: (> v 1)}) 'p) -- (at (update {p: (if true 'three "z") from: U where: (> v 1)}) 'p)
+(at (update {p: (if (< (sum v) 100) (if (> (sum v) 0) (last l) (first l)) "b") from: U where: (> v 1)}) 'p) -- ["" "two" "two"]
+(at (select {p: (if true (if (> (sum v) 0) (first l) (last l)) "z") from: U where: (> v 1)}) 'p) -- [three]
+;; a condition per row: the cell's length against the rows, or the arms' types, raise as the direct call does
+(at (select {p: (count (if (> v 2) (first l) v)) from: T}) 'p) !- length
+(at (select {p: (if (> v 2) (first l) v) from: T where: (> v 1)}) 'p) !- type
+(at (select {p: (if (> v 2) (first l) (first l)) from: T}) 'p) !- length
+(at (select {p: (if (> v 2) (last l) (first l)) from: U}) 'p) !- length
+(at (select {p: (if (> v 3) (first l) (first l)) from: T where: (> v 1)}) 'p) -- ["two" "two" "two" "two"]
+(at (select {p: (if (> v 2) (first l) (first l)) from: U where: (> v 1)}) 'p) -- [three three]
+;; the update forms that answered keep their answers
+(at (update {p: (if (> v 2) (first l) "q") from: T where: (> v 1)}) 'p) -- ["" "q" "two" "two" "two"]
+(at (update {p: (if (> v 2) "q" (first l)) from: T where: (> v 1)}) 'p) -- ["" "two" "q" "q" "q"]
+(at (update {p: (if (== k 'a) (first l) "q") from: T where: (> v 1)}) 'p) -- ["" "two" "q" "q" "q"]
+(at (update {p: (if (== k 'a) "q" (first l)) from: T where: (> v 1)}) 'p) -- ["" "q" "two" "two" "two"]
+(at (update {p: (if (> v 2) v (first l)) from: T by: k}) 'p) -- [1 2 3 4 5]
+(at (update {p: (if (> v 2) (first l) v) from: T}) 'p) !- nyi
+(at (update {p: (if (> v 2) 0 (last l)) from: W by: k}) 'p) !- type
+;; an arm no row takes per row plays no part, whatever its length
+(at (select {p: (if (> v 0) v (last l)) from: T}) 'p) -- [1 2 3 4 5]
+(at (select {p: (if (> v 0) v (first l)) from: T}) 'p) -- [1 2 3 4 5]
+(at (select {q: (as 'STR k) p: (if (> v 0) v (last l)) from: T}) 'p) -- [1 2 3 4 5]
+(at (select {p: (if (> v 0) v (last l)) q: (as 'STR k) from: T}) 'p) -- [1 2 3 4 5]
+;; a plan declined for arms of no common type around the if is read as before
+(at (select {p: (if (> (sum v) 0) (if (> v 2) (last l) 'x) v) from: U}) 'p) -- [x x two]
+(at (select {p: (if (> (sum v) 0) (if (> v 2) (last l) 'x) v) q: (if true (first l) "q") from: U}) 'p) -- [x x two]
+;; an aggregate of an if of one value counts the rows its value stands for (#2144)
+(at (select {p: (count (if true (first l) v)) from: T where: (> v 1)}) 'p) -- [4]
+(at (update {p: (count (if true (first l) v)) from: T where: (> v 1)}) 'p) -- [0Nl 4 4 4 4]
+(at (select {p: (count (if (> (sum v) 0) (last l) v)) from: U where: (> v 1)}) 'p) -- [2]
+;; two one-value cells chosen per row: their type's column, as written in place
+(at (select {p: (if (> v 2) (first l) (first l)) from: U}) 'p) -- [5 5 5]
+(at (select {p: (+ (if (> v 2) (first l) (first l)) 1) from: U}) 'p) -- [6 6 6]
+(at (update {p: (+ (if (> v 2) (first l) (first l)) 1) from: U}) 'p) -- [6 6 6]
+(at (update {p: (sum (if (> v 2) (first l) (first l))) from: U}) 'p) -- [15 15 15]
+;; several outputs: each gives what it gives alone, in either order, with its type
+(PQ (select {p: (if true (first l) 2.5) q: (if true (last l) "q") r: (if true (F l) 0) from: U})) -- "F64 [5.0] | STR [\"two\"] | I64 [5]"
+(PQ (select {r: (if true (F l) 0) q: (if true (last l) "q") p: (if true (first l) 2.5) from: U})) -- "F64 [5.0] | STR [\"two\"] | I64 [5]"
+(PQ (select {p: (as 'STR (if (> v 0) k (first l))) q: (if (> v 0) v (last l)) r: (F l) from: T})) -- "STR [\"a\" \"a\" \"b\" \"c\" \"c\"] | I64 [1 2 3 4 5] | LIST (list [1 2] [1 2] [1 2] [1 2] [1 2])"
+(PQ (select {r: (F l) q: (if (> v 0) v (last l)) p: (as 'STR (if (> v 0) k (first l))) from: T})) -- "STR [\"a\" \"a\" \"b\" \"c\" \"c\"] | I64 [1 2 3 4 5] | LIST (list [1 2] [1 2] [1 2] [1 2] [1 2])"
+(PQ (select {p: (as 'STR (if (> v 0) k (first l))) q: (as 'SYM (if (> v 0) "z" (last l))) r: (if (> v 0) v (first l)) from: T})) -- "STR [\"a\" \"a\" \"b\" \"c\" \"c\"] | SYM [z z z z z] | I64 [1 2 3 4 5]"
+(PQ (select {r: (if (> v 0) v (first l)) q: (as 'SYM (if (> v 0) "z" (last l))) p: (as 'STR (if (> v 0) k (first l))) from: T})) -- "STR [\"a\" \"a\" \"b\" \"c\" \"c\"] | SYM [z z z z z] | I64 [1 2 3 4 5]"
+(PQ (select {p: (if (> v 2) (first l) "q") q: (if (> v 2) "q" (first l)) r: (if true (first l) v) from: T where: (> v 1)})) -- "STR [\"q\" \"two\" \"two\" \"two\"] | STR [\"two\" \"q\" \"q\" \"q\"] | STR [\"two\" \"two\" \"two\" \"two\"]"
+(PQ (select {r: (if true (first l) v) q: (if (> v 2) "q" (first l)) p: (if (> v 2) (first l) "q") from: T where: (> v 1)})) -- "STR [\"q\" \"two\" \"two\" \"two\"] | STR [\"two\" \"q\" \"q\" \"q\"] | STR [\"two\" \"two\" \"two\" \"two\"]"
+(PQ (update {p: (if (> v 2) (first l) "q") q: (if (> v 2) "q" (first l)) r: (if true (first l) v) from: T where: (> v 1)})) -- "STR [\"\" \"q\" \"two\" \"two\" \"two\"] | STR [\"\" \"two\" \"q\" \"q\" \"q\"] | STR [\"\" \"two\" \"two\" \"two\" \"two\"]"
+(PQ (update {r: (if true (first l) v) q: (if (> v 2) "q" (first l)) p: (if (> v 2) (first l) "q") from: T where: (> v 1)})) -- "STR [\"\" \"q\" \"two\" \"two\" \"two\"] | STR [\"\" \"two\" \"q\" \"q\" \"q\"] | STR [\"\" \"two\" \"two\" \"two\" \"two\"]"
+(PQ (update {p: (if (> v 0) k (first l)) q: (first s) r: (if (> v 2) v (first l)) from: T by: k})) -- "SYM [a a b c c] | STR [\"s1\" \"s1\" \"s3\" \"s4\" \"s4\"] | I64 [1 2 3 4 5]"
+(PQ (update {r: (if (> v 2) v (first l)) q: (first s) p: (if (> v 0) k (first l)) from: T by: k})) -- "SYM [a a b c c] | STR [\"s1\" \"s1\" \"s3\" \"s4\" \"s4\"] | I64 [1 2 3 4 5]"
+(PQ (update {p: (if (> v 2) "q" (last l)) q: (if (> v 0) k (last l)) r: (if (> v 2) v (first l)) from: U by: k})) -- "STR [\"three\" \"three\" \"q\"] | SYM [a a b] | I64 [5 5 3]"
+(PQ (update {r: (if (> v 2) v (first l)) q: (if (> v 0) k (last l)) p: (if (> v 2) "q" (last l)) from: U by: k})) -- "STR [\"three\" \"three\" \"q\"] | SYM [a a b] | I64 [5 5 3]"
+(PQ (update {p: (if (> v 2) (first l) v) q: (if (> v 2) v (first l)) r: (if (> v 2) "q" (last l)) from: U})) -- "I64 [1 2 5] | I64 [5 5 3] | STR [\"two\" \"two\" \"q\"]"
+(PQ (update {r: (if (> v 2) "q" (last l)) q: (if (> v 2) v (first l)) p: (if (> v 2) (first l) v) from: U})) -- "I64 [1 2 5] | I64 [5 5 3] | STR [\"two\" \"two\" \"q\"]"
+;; nothing is read twice: from: once, an output's call once (once a group
+;; under by:)
+(do (set N 0) (format "% %" (at (select {p: (if (> v 2) (first l) "q") from: (do (set N (+ N 1)) T) where: (> v 1)}) 'p) N)) -- "[\"q\" \"two\" \"two\" \"two\"] 1"
+(do (set N 0) (format "% %" (at (select {p: (if true (first l) "q") from: (do (set N (+ N 1)) T)}) 'p) N)) -- "[1 2] 1"
+(do (set N 0) (format "% %" (at (update {p: (if true (E (first l)) "z") from: U where: (> v 1)}) 'p) N)) -- "[' three three] 1"
+(do (set N 0) (format "% %" (at (select {p: (if true (first l) "q") q: (E (sum v)) from: T}) 'q) N)) -- "[15 15] 1"
+(do (set N 0) (format "% %" (at (update {p: (if true (first l) 'x) q: (E v) from: W}) 'q) N)) -- "[1 2 3 4] 1"
+(do (set N 0) (format "% %" (at (update {p: (if true (first l) "q") q: (E v) from: T where: (> v 1)}) 'q) N)) -- "[0Nl 2 3 4 5] 1"
+(do (set N 0) (format "% %" (at (update {p: (if (> v 2) (first l) "q") from: (do (set N (+ N 1)) T) where: (> v 1)}) 'p) N)) -- "[\"\" \"q\" \"two\" \"two\" \"two\"] 1"
+(do (set N 0) (format "% %" (at (update {p: (if (> v 2) "q" (last l)) q: (E v) from: U by: k}) 'q) N)) -- "[1 2 3] 2"
+
+;; a cell the plan cannot read runs its outputs once more over the rows
+;; kept: where:, take:, from:, by: and an output with an effect run once
+(do (set N 0) (format "% %" (at (select {p: (if true (first l) 0) from: T take: (do (set N (+ N 1)) 1)}) 'p) N)) -- "[1] 1"
+(do (set N 0) (format "% %" (at (select {p: (if true (first l) 0) from: T where: (do (set N (+ N 1)) (> v 1))}) 'p) N)) -- "[\"two\"] 1"
+(do (set N 0) (format "% %" (at (select {p: (if true (first l) 0) from: T where: (do (set N (+ N 1)) (> v 1)) take: (do (set N (+ N 10)) 2)}) 'p) N)) -- "[\"two\"] 11"
+(do (set N 0) (format "% %" (at (select {p: (if true (first l) 0) from: (do (set N (+ N 1)) T) where: (> v 1)}) 'p) N)) -- "[\"two\"] 1"
+(do (set N 0) (format "% %" (at (select {p: (if true (first l) 0) from: T by: (do (set N (+ N 1)) k)}) 'p) N)) -- "(list [1 2] three 0Nl) 1"
+(do (set N 0) (format "% %" (at (select {p: (if true (first l) 0) q: (E (first v)) from: T}) 'p) N)) -- "[1 2] 1"
+
+;; a cell that is itself a LIST as long as the table is a cell, not a lag
+;; or lead of the column: its value, as the direct call gives it
+(set X (table [v l] (list [1 2 3] (list (list 1 'a "b") 2 3))))
+(at (select {p: (if true (first l) 0) from: X}) 'p) -- (list 1 'a "b")
+(at (update {p: (if true (first l) 0) from: X}) 'p) -- (list 1 'a "b")
+(at (select {p: (if true (first l) 'z) from: X}) 'p) -- (list 1 'a "b")
+(at (select {p: (if (> (sum v) 0) (first l) 0) from: X}) 'p) -- (list 1 'a "b")
+(at (update {p: (if (> (sum v) 0) (first l) 0) from: X}) 'p) -- (list 1 'a "b")
+(at (select {p: (if (> v 1) (first l) 0) from: X}) 'p) !- type
+(at (update {p: (if (> v 1) (first l) 0) from: X}) 'p) -- (list 0 'a "b")
+(at (select {p: (if true (lag l) 0) from: X}) 'p) -- (list null (list 1 'a "b") 2)
+
+;; a select holds no more than its rows: over a table made for the call,
+;; the peak is the table and its result, as before
+(set NM 1048576)
+(set CM (* 8 NM))
+(< (at (.mem.ts (select {p: (sum v) from: (table [v] (list (til NM)))})) 'peak-live-bytes) (* 3 CM)) -- true
+(< (at (.mem.ts (select {p: (+ v 1) from: (table [v] (list (til NM)))})) 'peak-live-bytes) (* 5 CM)) -- true
+(< (at (.mem.ts (select {p: (+ v 1) from: (table [v] (list (til NM))) where: (> v 10)})) 'peak-live-bytes) (* 6 CM)) -- true
+
+;; W's LIST starts with 2.5 beside a symbol arm: these ended the process
+(at (select {p: (if true (first l) 'x) from: W}) 'p) -- [2.5]
+(at (update {p: (if true (first l) 'x) from: W}) 'p) -- [2.5 2.5 2.5 2.5]
+(at (select {p: (if false 'x (first l)) from: W}) 'p) -- [2.5]
+(at (update {p: (if false 'x (first l)) from: W}) 'p) -- [2.5 2.5 2.5 2.5]
+(at (select {p: (if (> (sum v) 0) (first l) 'x) from: W}) 'p) -- [2.5]
+(at (update {p: (if (> (sum v) 0) (first l) 'x) from: W}) 'p) -- [2.5 2.5 2.5 2.5]
+(at (select {p: (if GT (first l) 'x) from: W}) 'p) -- [2.5]
+(at (update {p: (if GT (first l) 'x) from: W}) 'p) -- [2.5 2.5 2.5 2.5]
+(at (select {p: (if (> v 2) (first l) 'x) from: W}) 'p) !- type
+(at (update {p: (if (> v 2) (first l) 'x) from: W}) 'p) -- (list 'x 'x 2.5 2.5)
+(at (select {p: (if (> v 2) 'x (first l)) from: W}) 'p) !- type
+(at (update {p: (if (> v 2) 'x (first l)) from: W}) 'p) -- (list 2.5 2.5 'x 'x)
+(at (select {p: (if (== k 'a) (first l) 'x) from: W}) 'p) !- type
+(at (update {p: (if (== k 'a) (first l) 'x) from: W}) 'p) -- (list 2.5 'x 'x 'x)
+(at (select {p: (if (== k 'a) 'x (first l)) from: W}) 'p) !- type
+(at (update {p: (if (== k 'a) 'x (first l)) from: W}) 'p) -- (list 'x 2.5 2.5 2.5)
+(at (select {p: (if (> (count v) 100) 'x (first l)) from: W}) 'p) -- [2.5]
+(at (update {p: (if (> (count v) 100) 'x (first l)) from: W}) 'p) -- [2.5 2.5 2.5 2.5]
+(at (select {p: (if true (first l) k) from: W}) 'p) -- [2.5 2.5 2.5 2.5]
+(at (update {p: (if true (first l) k) from: W}) 'p) -- [2.5 2.5 2.5 2.5]
+(at (select {p: (if false k (first l)) from: W}) 'p) -- [2.5 2.5 2.5 2.5]
+(at (update {p: (if false k (first l)) from: W}) 'p) -- [2.5 2.5 2.5 2.5]
+(at (select {p: (if (> (sum v) 0) (first l) k) from: W}) 'p) -- [2.5 2.5 2.5 2.5]
+(at (update {p: (if (> (sum v) 0) (first l) k) from: W}) 'p) -- [2.5 2.5 2.5 2.5]
+(at (select {p: (if GT (first l) k) from: W}) 'p) -- [2.5 2.5 2.5 2.5]
+(at (update {p: (if GT (first l) k) from: W}) 'p) -- [2.5 2.5 2.5 2.5]
+(at (select {p: (if (> v 2) (first l) k) from: W}) 'p) !- type
+(at (update {p: (if (> v 2) (first l) k) from: W}) 'p) -- (list 'a 'b 2.5 2.5)
+(at (select {p: (if (> v 2) k (first l)) from: W}) 'p) !- type
+(at (update {p: (if (> v 2) k (first l)) from: W}) 'p) -- (list 2.5 2.5 'b 'c)
+(at (select {p: (if (== k 'a) (first l) k) from: W}) 'p) !- type
+(at (update {p: (if (== k 'a) (first l) k) from: W}) 'p) -- (list 2.5 'b 'b 'c)
+(at (select {p: (if (== k 'a) k (first l)) from: W}) 'p) !- type
+(at (update {p: (if (== k 'a) k (first l)) from: W}) 'p) -- (list 'a 2.5 2.5 2.5)
+(at (select {p: (if (> (count v) 100) k (first l)) from: W}) 'p) -- [2.5 2.5 2.5 2.5]
+(at (update {p: (if (> (count v) 100) k (first l)) from: W}) 'p) -- [2.5 2.5 2.5 2.5]
+(at (select {p: (if true (F l) 'x) from: W}) 'p) -- [2.5 2.5 2.5 2.5]
+(at (update {p: (if true (F l) 'x) from: W}) 'p) -- [2.5 2.5 2.5 2.5]
+(at (select {p: (if false 'x (F l)) from: W}) 'p) -- [2.5 2.5 2.5 2.5]
+(at (update {p: (if false 'x (F l)) from: W}) 'p) -- [2.5 2.5 2.5 2.5]
+(at (select {p: (if (> (sum v) 0) (F l) 'x) from: W}) 'p) -- [2.5 2.5 2.5 2.5]
+(at (update {p: (if (> (sum v) 0) (F l) 'x) from: W}) 'p) -- [2.5 2.5 2.5 2.5]
+(at (select {p: (if GT (F l) 'x) from: W}) 'p) -- [2.5 2.5 2.5 2.5]
+(at (update {p: (if GT (F l) 'x) from: W}) 'p) -- [2.5 2.5 2.5 2.5]
+(at (select {p: (if (> v 2) (F l) 'x) from: W}) 'p) !- type
+(at (update {p: (if (> v 2) (F l) 'x) from: W}) 'p) -- (list 'x 'x 2.5 2.5)
+(at (select {p: (if (> v 2) 'x (F l)) from: W}) 'p) !- type
+(at (update {p: (if (> v 2) 'x (F l)) from: W}) 'p) -- (list 2.5 2.5 'x 'x)
+(at (select {p: (if (== k 'a) (F l) 'x) from: W}) 'p) !- type
+(at (update {p: (if (== k 'a) (F l) 'x) from: W}) 'p) -- (list 2.5 'x 'x 'x)
+(at (select {p: (if (== k 'a) 'x (F l)) from: W}) 'p) !- type
+(at (update {p: (if (== k 'a) 'x (F l)) from: W}) 'p) -- (list 'x 2.5 2.5 2.5)
+(at (select {p: (if (> (count v) 100) 'x (F l)) from: W}) 'p) -- [2.5 2.5 2.5 2.5]
+(at (update {p: (if (> (count v) 100) 'x (F l)) from: W}) 'p) -- [2.5 2.5 2.5 2.5]
+(at (select {p: (if true (F l) k) from: W}) 'p) -- [2.5 2.5 2.5 2.5]
+(at (update {p: (if true (F l) k) from: W}) 'p) -- [2.5 2.5 2.5 2.5]
+(at (select {p: (if false k (F l)) from: W}) 'p) -- [2.5 2.5 2.5 2.5]
+(at (update {p: (if false k (F l)) from: W}) 'p) -- [2.5 2.5 2.5 2.5]
+(at (select {p: (if (> (sum v) 0) (F l) k) from: W}) 'p) -- [2.5 2.5 2.5 2.5]
+(at (update {p: (if (> (sum v) 0) (F l) k) from: W}) 'p) -- [2.5 2.5 2.5 2.5]
+(at (select {p: (if GT (F l) k) from: W}) 'p) -- [2.5 2.5 2.5 2.5]
+(at (update {p: (if GT (F l) k) from: W}) 'p) -- [2.5 2.5 2.5 2.5]
+(at (select {p: (if (> v 2) (F l) k) from: W}) 'p) !- type
+(at (update {p: (if (> v 2) (F l) k) from: W}) 'p) -- (list 'a 'b 2.5 2.5)
+(at (select {p: (if (> v 2) k (F l)) from: W}) 'p) !- type
+(at (update {p: (if (> v 2) k (F l)) from: W}) 'p) -- (list 2.5 2.5 'b 'c)
+(at (select {p: (if (== k 'a) (F l) k) from: W}) 'p) !- type
+(at (update {p: (if (== k 'a) (F l) k) from: W}) 'p) -- (list 2.5 'b 'b 'c)
+(at (select {p: (if (== k 'a) k (F l)) from: W}) 'p) !- type
+(at (update {p: (if (== k 'a) k (F l)) from: W}) 'p) -- (list 'a 2.5 2.5 2.5)
+(at (select {p: (if (> (count v) 100) k (F l)) from: W}) 'p) -- [2.5 2.5 2.5 2.5]
+(at (update {p: (if (> (count v) 100) k (F l)) from: W}) 'p) -- [2.5 2.5 2.5 2.5]
+
+;; outside a select's outputs (where:, a by: key, a count of a select,
+;; update and delete) such an if answers as in an output: an aggregate of
+;; an if of one value counts the rows (#2144), and an if per row whose arm
+;; is no column raises as the direct call does
+(set Y (table [k v l] (list ['a 'a 'b 'c] [1 2 3 4] (list [1.5] 7 'x [3 4]))))
+(count (select {from: Y where: (> v (count (if true (first l) v)))})) -- 0
+(at (select {q: (+ v 1) from: Y where: (> v (count (if true (first l) v)))}) 'q) -- []
+(count (select {q: (+ v 1) from: Y where: (> v (count (if GT (F l) v)))})) -- 0
+(at (update {v: (+ v 1) from: Y where: (> v (count (if true (first l) v)))}) 'v) -- [1 2 3 4]
+(count (delete {from: Y where: (> v (count (if true (first l) v)))})) -- 4
+(at (update {p: (count (if true (first l) v)) from: U by: k}) 'p) -- [2 2 1]
+(at (select {s: (sum v) from: Y by: (count (if true (first l) v))}) 's) -- [10]
+(at (select {s: (sum v) from: Y by: {b: (count (if true (first l) v))}}) 's) -- [10]
+(if (> (at Y 'v) 2) (first (at Y 'l)) (at Y 'v)) !- length
+(select {from: Y where: (> v (if (> v 2) (first l) v))}) !- length
+(count (select {from: Y where: (> v (if (> v 2) (first l) v))})) !- length
+(update {v: 0 from: Y where: (> v (if (> v 2) (first l) v))}) !- length
+(delete {from: Y where: (> v (if (> v 2) (first l) v))}) !- length
+(select {s: (sum v) from: Y by: (if (> v 2) (first l) v)}) !- length
+(select {s: (sum v) from: Y by: {b: (if (> v 2) (first l) v)}}) !- length
+(at (select {r: (count (if true (last l) 0)) from: U}) 'r) -- [3]
+(at (select {v: v from: U where: (> v (count (if true (last l) 0)))}) 'v) -- []
+(at (delete {from: U where: (> v (count (if true (last l) 0)))}) 'v) -- [1 2 3]
+(at (update {v: 0 from: U where: (> v (count (if true (last l) 0)))}) 'v) -- [1 2 3]
+(at (select {v: v from: U where: (> v (if true (last l) 0))}) 'v) !- type
+
+;; no query answers with the plan's private signal: each if form in each
+;; place gives an answer or the error its direct call gives
+(set IFS ["(if true (first l) v)" "(if false v (last l))" "(if GT (F l) v)" "(if (> v 2) (first l) v)" "(if (> (sum v) 0) (at l 0) 0)" "(count (if true (first l) v))" "(count (if (> v 2) (first l) v))" "(type (if true (last l) 0))"])
+(set POS (list (fn [t i] (format "(select {from: % where: (> v %)})" t i)) (fn [t i] (format "(select {q: (+ v 1) from: % where: (> v %)})" t i)) (fn [t i] (format "(count (select {from: % where: (> v %)}))" t i)) (fn [t i] (format "(select {s: (sum v) from: % by: %})" t i)) (fn [t i] (format "(select {s: (sum v) from: % by: {b: %}})" t i)) (fn [t i] (format "(update {v: (+ v 1) from: % where: (> v %)})" t i)) (fn [t i] (format "(delete {from: % where: (> v %)})" t i)) (fn [t i] (format "(update {s: (sum v) from: % by: %})" t i)) (fn [t i] (format "(select {p: % from: %})" i t)) (fn [t i] (format "(update {p: % from: %})" i t)) (fn [t i] (format "(select {p: % from: % by: k})" i t)) (fn [t i] (format "(update {p: % from: % by: k})" i t))))
+(set Q (raze (map (fn [p] (raze (map (fn [t] (map (fn [i] (p t i)) IFS)) ["T" "U" "Y"]))) POS)))
+(count Q) -- 288
+(set C (fn [s] (try (do (eval (parse s)) 'ok) (fn [e] (at e 'code)))))
+(sum (in (map C Q) ['ifcell 'ifcell1])) -- 0
