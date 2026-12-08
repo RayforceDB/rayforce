@@ -4689,9 +4689,13 @@ static bool sorted_check_run(ray_t** key_cols, int64_t n_keys,
     } else if (has_sym) {
         parallel = false;
     }
-    if (parallel)
+    if (parallel) {
+        uint64_t skips = ray_pool_skips(pool);
         ray_pool_dispatch(pool, sorted_check_fn, &sctx, nrows);
-    else
+        /* a task a cancel skipped compared nothing: not known in order
+         * (#2210) */
+        if (ray_pool_skipped(pool, skips)) return false;
+    } else
         sorted_check_fn(&sctx, 0, start, nrows);
     return atomic_load_explicit(&ordered, memory_order_relaxed) != 0;
 }
@@ -4923,8 +4927,17 @@ ray_t* sort_table_by_keys(ray_t* tbl, ray_t* keys, uint8_t descending) {
                 detectable = false;
         }
         if (detectable) {
-            if (sorted_check_run(key_cols, n_keys, descending, nrows,
-                                 prepared_ranks, prepared_hdrs)) {
+            ray_pool_t* cpool = ray_pool_get();
+            uint64_t cskips = ray_pool_skips(cpool);
+            bool ordered = sorted_check_run(key_cols, n_keys, descending, nrows,
+                                            prepared_ranks, prepared_hdrs);
+            /* the check cancelled: answer cancel, not a sort (#2210) */
+            if (ray_pool_skipped(cpool, cskips)) {
+                for (int64_t k = 0; k < n_keys; k++) scratch_free(prepared_hdrs[k]);
+                scratch_free(k_hdr);
+                return ray_error("cancel", NULL);
+            }
+            if (ordered) {
                 ray_t* out = (descending || n_keys <= 1) ? NULL
                     : sort_stamp_ordered_table(tbl, key_ids[0], key_cols[0],
                                                n_keys > 1 ? key_ids[1] : -1);
@@ -5055,6 +5068,7 @@ ray_t* sort_table_by_keys(ray_t* tbl, ray_t* keys, uint8_t descending) {
     /* Gather remaining non-LIST, non-decode columns in batches.
      * Single-key sorts use the radix-partitioned gather; multi-key
      * fallback to the multi_gather pool dispatch. */
+    uint64_t gskips = ray_pool_skips(gather_pool);
     for (int64_t base = 0; base < ncols; ) {
         char*   g_srcs[MGATHER_MAX_COLS];
         char*   g_dsts[MGATHER_MAX_COLS];
@@ -5085,6 +5099,19 @@ ray_t* sort_table_by_keys(ray_t* tbl, ray_t* keys, uint8_t descending) {
             else
                 multi_gather_fn(&mg, 0, 0, nrows);
         }
+    }
+
+    /* A cancel skips the gather: the columns hold no row, and the key
+     * column would be stamped sorted below.  Answer cancel (#2210). */
+    if (ray_pool_skipped(gather_pool, gskips)) {
+        for (int64_t c = 0; c < ncols; c++)
+            if (new_cols[c]) ray_release(new_cols[c]);
+        scratch_free(nc_hdr);
+        scratch_free(cn_hdr);
+        if (sorted_keys_hdr) scratch_free(sorted_keys_hdr);
+        scratch_free(k_hdr);
+        ray_release(idx);
+        return ray_error("cancel", NULL);
     }
 
     /* Propagate str_pool / null bitmaps from source columns.

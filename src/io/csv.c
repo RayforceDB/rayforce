@@ -1324,8 +1324,10 @@ static int64_t build_row_offsets_par(const char* buf, size_t buf_size,
     /* Pass 1 is the bandwidth-bound count; pass 2 is the byte-at-a-time state
      * machine.  Measured 0.90 s / 3.42 s of the scan on the 8 GB file. */
     ray_progress_span_phase("scan: quotes", prog_base, prog_len / 5);
+    /* a task a cancel skipped counted nothing (#2210) */
+    uint64_t skips = ray_pool_skips(pool);
     ray_pool_dispatch_n(pool, csv_scan_count_fn, &ctx, (uint32_t)n_chunks);
-    if (ray_interrupted()) { ray_sys_free(blk); return -1; }
+    if (ray_pool_skipped(pool, skips) || ray_interrupted()) { ray_sys_free(blk); return -1; }
 
     uint64_t total_q = 0, total_term = 0;
     for (int64_t i = 0; i < n_chunks; i++) {
@@ -1371,7 +1373,7 @@ static int64_t build_row_offsets_par(const char* buf, size_t buf_size,
     ray_progress_span_phase("scan: rows", prog_base + prog_len / 5,
                             prog_len - prog_len / 5);
     ray_pool_dispatch_n(pool, csv_scan_rows_fn, &ctx, (uint32_t)n_chunks);
-    if (ray_interrupted()) {
+    if (ray_pool_skipped(pool, skips) || ray_interrupted()) {
         scratch_free(hdr);
         ray_sys_free(blk);
         return -1;
@@ -2403,6 +2405,7 @@ typedef struct {
     bool*             empties;     /* [n_cols] SYM/STR column wrote a null */
     bool              intern_ok;
     struct ray_sym_domain_s* dom;  /* SYM target domain, NULL = runtime */
+    bool              skipped;     /* a cancel skipped a task of the run */
 } csv_finalize_ctx_t;
 
 /* dispatch 1: [0, n_fill) fill a RAY_STR column, [n_fill, n_fill+n_sym) dedupe
@@ -2495,13 +2498,15 @@ static bool csv_finalize_run(csv_finalize_ctx_t* ctx, int* fill_cols,
     par = par && n_tasks > 0 && n_tasks <= (int64_t)RAY_POOL_INIT_TASKS;
 
     if (prog_len) ray_progress_span_phase("finalize", prog_base, w1);
+    uint64_t skips = ray_pool_skips(pool);
     if (par) ray_pool_dispatch_n(pool, csv_finalize_task, ctx, (uint32_t)n_tasks);
     else for (int64_t i = 0; i < n_tasks; i++) csv_finalize_task(ctx, 0, i, i + 1);
     /* Cancellation drains the ticket queue WITHOUT running fn, so a skipped
      * dedupe leaves dicts[i].done == false and codes unwritten.  Bail here
      * rather than letting step B fall back on 105 columns' worth of scratch we
-     * are about to throw away. */
-    if (ray_interrupted()) goto fail;
+     * are about to throw away; the pool's flag alone skips them too, and the
+     * load then answers cancel (ctx->skipped, #2210). */
+    if ((ctx->skipped = ray_pool_skipped(pool, skips)) || ray_interrupted()) goto fail;
 
     if (prog_len) ray_progress_span_phase("intern", prog_base + w1, w2);
     ctx->intern_ok = csv_intern_dicts(&ctx->dd, n_sym, ctx->sym_max_ids,
@@ -2516,7 +2521,7 @@ static bool csv_finalize_run(csv_finalize_ctx_t* ctx, int* fill_cols,
                                      (uint32_t)n_sym);
         else for (int64_t i = 0; i < n_sym; i++)
             csv_dedup_map_task(&ctx->dd, 0, i, i + 1);
-        if (ray_interrupted()) goto fail;
+        if ((ctx->skipped = ray_pool_skipped(pool, skips)) || ray_interrupted()) goto fail;
     }
 
     for (int i = 0; i < n_sym * n_part; i++) csv_dedup_release(&dicts[i]);
@@ -3395,7 +3400,9 @@ CSV_NOINLINE static bool csv_parse_serial(const char* buf, size_t buf_size,
  * smallest row any worker saw, so the parallel answer is the serial one.
  * -------------------------------------------------------------------------- */
 
-static void csv_parse_all(csv_par_ctx_t* ctx, bool strict, csv_bad_t* bad) {
+/* False when a cancel skipped a task of the parse: its rows hold nothing
+ * (#2210). */
+static bool csv_parse_all(csv_par_ctx_t* ctx, bool strict, csv_bad_t* bad) {
     bad->row = INT64_MAX; bad->col = -1; bad->kind = 0;
     bool* col_had_null = ctx->worker_had_null;
     csv_esc_block_t** esc_out = ctx->worker_esc;
@@ -3420,8 +3427,10 @@ static void csv_parse_all(csv_par_ctx_t* ctx, bool strict, csv_bad_t* bad) {
                 pctx.worker_bad = (csv_bad_t*)(void*)scratch;
                 for (uint32_t w = 0; w < n_workers; w++) pctx.worker_bad[w] = *bad;
             }
+            uint64_t skips = ray_pool_skips(pool);
             ray_pool_dispatch(pool, strict ? csv_parse_fn_strict : csv_parse_fn,
                               &pctx, ctx->n_rows);
+            bool all = !ray_pool_skipped(pool, skips);
             for (uint32_t w = 0; w < n_workers; w++) {
                 for (int c = 0; c < ncols; c++) {
                     if (pctx.worker_had_null[(size_t)w * (size_t)ncols + (size_t)c])
@@ -3437,7 +3446,7 @@ static void csv_parse_all(csv_par_ctx_t* ctx, bool strict, csv_bad_t* bad) {
                 if (strict && pctx.worker_bad[w].row < bad->row) *bad = pctx.worker_bad[w];
             }
             ray_sys_free(scratch);
-            return;
+            return all;
         }
     }
     if (strict) {
@@ -3450,6 +3459,7 @@ static void csv_parse_all(csv_par_ctx_t* ctx, bool strict, csv_bad_t* bad) {
                                ctx->resolved_types, ctx->col_data, ctx->str_refs,
                                col_had_null, esc_out, ctx->esc_oom);
     }
+    return true;
 }
 
 /* Text for a strict error, written to `out` (NUL-terminated) in at most
@@ -3911,6 +3921,7 @@ static ray_t* csv_materialize_rows(const char* path,
     }
 
     csv_bad_t bad;
+    bool skipped = false;   /* a cancel skipped a task of the parse */
     {
         csv_par_ctx_t ctx = {
             .buf                = buf,
@@ -3928,10 +3939,10 @@ static ray_t* csv_materialize_rows(const char* path,
             .worker_esc         = &esc,
             .esc_oom            = &esc_oom,
         };
-        csv_parse_all(&ctx, strict, &bad);
+        skipped = !csv_parse_all(&ctx, strict, &bad);
     }
 
-    if (ray_interrupted()) {
+    if (skipped || ray_interrupted()) {
         csv_esc_free(esc);
         for (int c = 0; c < ncols; c++) scratch_free(str_ref_hdrs[c]);
         for (int c = 0; c < ncols; c++) ray_release(col_vecs[c]);
@@ -3972,11 +3983,12 @@ static ray_t* csv_materialize_rows(const char* path,
         /* No progress span on the conversion path — pass a zero-length slice. */
         bool fin_ok = csv_finalize_run(&fctx, fill_cols, fill_ok,
                                        sym_cols, col_wrote_null, 0, 0);
-        if (!fin_ok || ray_interrupted()) {
+        bool cancel = fctx.skipped || ray_interrupted();
+        if (!fin_ok || cancel) {
             csv_esc_free(esc);
             for (int c = 0; c < ncols; c++) scratch_free(str_ref_hdrs[c]);
             for (int c = 0; c < ncols; c++) ray_release(col_vecs[c]);
-            return ray_interrupted() ? ray_error("cancel", "interrupted") : NULL;
+            return cancel ? ray_error("cancel", "interrupted") : NULL;
         }
     }
 
@@ -4383,6 +4395,7 @@ static ray_t* csv_read_named_opts_inner(const char* path, char delimiter, bool h
 
     ray_progress_span_phase("parse", prog_scan_end, prog_parse_end - prog_scan_end);
     csv_bad_t bad;
+    bool skipped = false;   /* a cancel skipped a task of the parse */
     {
         csv_par_ctx_t ctx = {
             .buf                = buf,
@@ -4400,10 +4413,10 @@ static ray_t* csv_read_named_opts_inner(const char* path, char delimiter, bool h
             .worker_esc         = &esc,
             .esc_oom            = &esc_oom,
         };
-        csv_parse_all(&ctx, strict, &bad);
+        skipped = !csv_parse_all(&ctx, strict, &bad);
     }
 
-    if (ray_interrupted()) goto fail_parsed_cancel;
+    if (skipped || ray_interrupted()) goto fail_parsed_cancel;
     if (RAY_UNLIKELY(atomic_load_explicit(&esc_oom, memory_order_relaxed))) {
         result = ray_error("oom", NULL);
         goto fail_parsed;
@@ -4442,8 +4455,9 @@ static ray_t* csv_read_named_opts_inner(const char* path, char delimiter, bool h
                                        sym_cols, col_wrote_null,
                                        prog_parse_end,
                                        (uint64_t)file_size - prog_parse_end);
-        if (!fin_ok || ray_interrupted()) {
-            if (ray_interrupted()) goto fail_parsed_cancel;
+        bool cancel = fctx.skipped || ray_interrupted();
+        if (!fin_ok || cancel) {
+            if (cancel) goto fail_parsed_cancel;
             csv_esc_free(esc);
             for (int c = 0; c < ncols; c++) scratch_free(str_ref_hdrs[c]);
             for (int c = 0; c < ncols; c++) ray_release(col_vecs[c]);

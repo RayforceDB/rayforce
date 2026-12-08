@@ -155,6 +155,7 @@ static inline bool pool_claim(ray_pool_t* pool, uint64_t* out_idx) {
 /* Run one claimed ticket (or skip it when cancelled) and retire it. */
 static inline void pool_exec(ray_pool_t* pool, uint32_t worker_id, uint32_t ticket) {
     if (RAY_UNLIKELY(atomic_load_explicit(&pool->cancelled, memory_order_relaxed))) {
+        atomic_fetch_add_explicit(&pool->skipped, 1, memory_order_relaxed);
         atomic_fetch_sub_explicit(&pool->pending, 1, memory_order_acq_rel);
         return;
     }
@@ -547,6 +548,7 @@ static void worker_loop(void* arg) {
             /* Skip execution if query was cancelled */
             if (RAY_UNLIKELY(atomic_load_explicit(&pool->cancelled,
                                                   memory_order_relaxed))) {
+                atomic_fetch_add_explicit(&pool->skipped, 1, memory_order_relaxed);
                 atomic_fetch_sub_explicit(&pool->pending, 1,
                                           memory_order_acq_rel);
                 continue;
@@ -610,6 +612,7 @@ static ray_err_t ray_pool_create_impl(ray_pool_t* pool, uint32_t n_workers,
     atomic_init(&pool->task_limit, 0);
     atomic_init(&pool->pending, 0);
     atomic_init(&pool->cancelled, 0);
+    atomic_init(&pool->skipped, 0);
     atomic_init(&pool->win_state, 0);
 
     /* Claiming mode and tracing, read once here so one binary can be A/B'd:
@@ -828,19 +831,29 @@ void ray_pool_test_ring_fail(uint32_t cap) { atomic_store_explicit(&g_pool_test_
  * no trace of it. */
 #ifdef DEBUG
 static _Atomic(uint32_t) g_pool_test_cancel_at, g_pool_test_dispatches;
-static _Atomic(bool) g_pool_test_cancel_pool_only;
+static _Atomic(bool) g_pool_test_cancel_pool_only, g_pool_test_cancel_end;
 void ray_cancel_reset(void);   /* ops/ops.h; below */
-void ray_pool_test_cancel_at(uint32_t nth, bool pool_only) {
+static void pool_test_cancel_arm(uint32_t nth, bool pool_only, bool end) {
     /* disarming ends the cancel: nothing else resets a pool-only flag (a
      * cancel request's is cleared with the interrupt) */
     if (!nth) ray_cancel_reset();
     atomic_store_explicit(&g_pool_test_dispatches, 0, memory_order_relaxed);
     atomic_store_explicit(&g_pool_test_cancel_pool_only, pool_only, memory_order_relaxed);
+    atomic_store_explicit(&g_pool_test_cancel_end, end, memory_order_relaxed);
     atomic_store_explicit(&g_pool_test_cancel_at, nth, memory_order_relaxed);
 }
-static inline void pool_test_cancel_tick(ray_pool_t* pool) {
+void ray_pool_test_cancel_at(uint32_t nth, bool pool_only) {
+    pool_test_cancel_arm(nth, pool_only, false);
+}
+void ray_pool_test_cancel_after(uint32_t nth, bool pool_only) {
+    pool_test_cancel_arm(nth, pool_only, true);
+}
+/* end: the call at a dispatch's end, which counts only when armed by
+ * ray_pool_test_cancel_after (the one at its start, by _at) */
+static inline void pool_test_cancel_tick(ray_pool_t* pool, bool end) {
     uint32_t at = atomic_load_explicit(&g_pool_test_cancel_at, memory_order_relaxed);
     if (RAY_LIKELY(!at)) return;
+    if (atomic_load_explicit(&g_pool_test_cancel_end, memory_order_relaxed) != end) return;
     if (atomic_fetch_add_explicit(&g_pool_test_dispatches, 1, memory_order_relaxed) + 1 != at) return;
     if (atomic_load_explicit(&g_pool_test_cancel_pool_only, memory_order_relaxed))
         atomic_store_explicit(&pool->cancelled, 1, memory_order_release);
@@ -848,7 +861,7 @@ static inline void pool_test_cancel_tick(ray_pool_t* pool) {
         ray_request_interrupt();
 }
 #else
-static inline void pool_test_cancel_tick(ray_pool_t* pool) { (void)pool; }
+static inline void pool_test_cancel_tick(ray_pool_t* pool, bool end) { (void)pool; (void)end; }
 #endif
 
 /* Tasks one round may take: the ring, or the test hook's smaller cap. */
@@ -1017,12 +1030,15 @@ static void pool_dispatch_at(ray_pool_t* pool, ray_pool_fn fn, void* ctx,
     if (total_elems <= 0) return;
     if (RAY_UNLIKELY(pool_nested())) {
         for (int64_t s0 = 0; s0 < total_elems; s0 += grain) {
-            if (atomic_load_explicit(&pool->cancelled, memory_order_relaxed)) return;
+            if (atomic_load_explicit(&pool->cancelled, memory_order_relaxed)) {
+                atomic_fetch_add_explicit(&pool->skipped, 1, memory_order_relaxed);
+                return;
+            }
             fn(ctx, 0, s0, total_elems - s0 < grain ? total_elems : s0 + grain);
         }
         return;
     }
-    pool_test_cancel_tick(pool);
+    pool_test_cancel_tick(pool, false);
 
     /* Calculate number of tasks.
      * Overflow guard: total_elems + grain - 1 could wrap for extreme values. */
@@ -1048,13 +1064,15 @@ static void pool_dispatch_at(ray_pool_t* pool, ray_pool_fn fn, void* ctx,
      * skipped anyway, and the rounds left can number in the hundreds. */
     const uint32_t cap = pool_round_cap(pool);
     for (int64_t first = 0; first < n_tasks; ) {
-        if (RAY_UNLIKELY(atomic_load_explicit(&pool->cancelled, memory_order_relaxed)))
+        if (RAY_UNLIKELY(atomic_load_explicit(&pool->cancelled, memory_order_relaxed))) {
+            atomic_fetch_add_explicit(&pool->skipped, 1, memory_order_relaxed);
             break;
+        }
         int64_t batch = n_tasks - first;
         if (batch > (int64_t)cap) batch = cap;
         dispatch_round(pool, fn, ctx, total_elems, grain, first, (uint32_t)batch, prog);
         first += batch;
-    }
+    }    pool_test_cancel_tick(pool, true);
 }
 
 void ray_pool_dispatch(ray_pool_t* pool, ray_pool_fn fn, void* ctx,
@@ -1105,12 +1123,15 @@ void ray_pool_dispatch_n(ray_pool_t* pool, ray_pool_fn fn, void* ctx,
     if (n_tasks == 0) return;
     if (RAY_UNLIKELY(pool_nested())) {   /* see pool_dispatch_at */
         for (uint32_t i = 0; i < n_tasks; i++) {
-            if (atomic_load_explicit(&pool->cancelled, memory_order_relaxed)) return;
+            if (atomic_load_explicit(&pool->cancelled, memory_order_relaxed)) {
+                atomic_fetch_add_explicit(&pool->skipped, 1, memory_order_relaxed);
+                return;
+            }
             fn(ctx, 0, i, i + 1);
         }
         return;
     }
-    pool_test_cancel_tick(pool);
+    pool_test_cancel_tick(pool, false);
 
     pool_ring_grow(pool, (int64_t)n_tasks);
 
@@ -1126,13 +1147,15 @@ void ray_pool_dispatch_n(ray_pool_t* pool, ray_pool_fn fn, void* ctx,
      * every task past the cap silently.  A cancelled query runs no further
      * round (see ray_pool_dispatch). */
     for (uint32_t first = 0; first < n_tasks; ) {
-        if (RAY_UNLIKELY(atomic_load_explicit(&pool->cancelled, memory_order_relaxed)))
+        if (RAY_UNLIKELY(atomic_load_explicit(&pool->cancelled, memory_order_relaxed))) {
+            atomic_fetch_add_explicit(&pool->skipped, 1, memory_order_relaxed);
             break;
+        }
         uint32_t batch = n_tasks - first;
         if (batch > pool->task_cap) batch = pool->task_cap;
         dispatch_n_round(pool, fn, ctx, first, batch, prog);
         first += batch;
-    }
+    }    pool_test_cancel_tick(pool, true);
 }
 
 /* --------------------------------------------------------------------------

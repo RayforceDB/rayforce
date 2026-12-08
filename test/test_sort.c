@@ -2079,6 +2079,96 @@ static bool sc_win1_ok(ray_t* r, int64_t n) {
     return true;
 }
 
+/* The table T sorted by a (its keys are distinct): a is 0.5 times the
+ * keys in ascending order and b is -0.25 times each row's original
+ * position, cell for cell.  A gather a cancel skipped leaves the block's
+ * scribble, which a test of order alone takes for a sorted column. */
+static bool sc_tbl_exact(ray_t* tbl, int64_t n) {
+    if (!tbl || RAY_IS_ERR(tbl)) return false;
+    ray_t* a = ray_table_col(tbl, ray_sym_intern("a", 1));
+    ray_t* b = ray_table_col(tbl, ray_sym_intern("b", 1));
+    if (!a || !b || a->type != RAY_F64 || b->type != RAY_F64 || a->len != n || b->len != n)
+        return false;
+    int64_t* pos = malloc((size_t)300007 * sizeof(int64_t));
+    if (!pos) return false;
+    for (int64_t i = 0; i < 300007; i++) pos[i] = -1;
+    for (int64_t i = 0; i < n; i++) pos[g_sc_keys[i]] = i;
+    const double* da = (const double*)ray_data(a);
+    const double* db = (const double*)ray_data(b);
+    bool ok = true;
+    int64_t j = 0;
+    for (int64_t key = 0; ok && key < 300007; key++) {
+        if (pos[key] < 0) continue;
+        if (da[j] != 0.5 * (double)key || db[j] != -0.25 * (double)pos[key]) ok = false;
+        j++;
+    }
+    free(pos);
+    return ok && j == n;
+}
+
+/* (like S "key-00*"): the rows whose key is below 100000 */
+static bool sc_like_ok(ray_t* r, int64_t n) {
+    if (!r || RAY_IS_ERR(r) || r->type != RAY_BOOL || r->len != n) return false;
+    const uint8_t* d = (const uint8_t*)ray_data(r);
+    for (int64_t i = 0; i < n; i++)
+        if (d[i] != (g_sc_keys[i] < 100000 ? 1 : 0)) return false;
+    return true;
+}
+
+/* the window's max of v over each partition of k alone */
+static bool sc_win_k_ok(ray_t* r, int64_t n) {
+    if (!r || RAY_IS_ERR(r)) return false;
+    ray_t* c = ray_table_col(r, ray_sym_intern("mx", 2));
+    if (!c || c->type != RAY_I64 || c->len != n) return false;
+    static int64_t mx[1000];
+    for (int a = 0; a < 1000; a++) mx[a] = -1;
+    for (int64_t i = 0; i < n; i++)
+        if (i > mx[g_sc_keys[i] % 1000]) mx[g_sc_keys[i] % 1000] = i;
+    const int64_t* d = (const int64_t*)ray_data(c);
+    for (int64_t i = 0; i < n; i++)
+        if (d[i] != mx[g_sc_keys[i] % 1000]) return false;
+    return true;
+}
+
+/* xasc of X by k: k ascending, each row's v naming the row it came from */
+static bool sc_xasc_ok(ray_t* r, int64_t n) {
+    if (!r || RAY_IS_ERR(r)) return false;
+    ray_t* k = ray_table_col(r, ray_sym_intern("k", 1));
+    ray_t* v = ray_table_col(r, ray_sym_intern("v", 1));
+    if (!k || !v || k->type != RAY_I64 || v->type != RAY_I64 || k->len != n || v->len != n)
+        return false;
+    const int64_t* kd = (const int64_t*)ray_data(k);
+    const int64_t* vd = (const int64_t*)ray_data(v);
+    for (int64_t j = 0; j < n; j++) {
+        if (j > 0 && kd[j] <= kd[j - 1]) return false;
+        if (vd[j] < 0 || vd[j] >= n || g_sc_keys[vd[j]] != kd[j]) return false;
+    }
+    return true;
+}
+
+/* like over a parted column of two segments, each the keys' text */
+static bool sc_like2_ok(ray_t* r, int64_t n) {
+    if (!r || RAY_IS_ERR(r) || r->type != RAY_BOOL || r->len != 2 * n) return false;
+    const uint8_t* d = (const uint8_t*)ray_data(r);
+    for (int64_t i = 0; i < 2 * n; i++)
+        if (d[i] != (g_sc_keys[i % n] < 100000 ? 1 : 0)) return false;
+    return true;
+}
+
+/* a parted column of two segments, both `seg` */
+static ray_t* sc_parted2(ray_t* seg) {
+    ray_t* col = ray_alloc(2 * sizeof(ray_t*));
+    if (!col || RAY_IS_ERR(col)) return col;
+    col->type = (int8_t)(RAY_PARTED_BASE + seg->type);
+    col->len = 2;
+    col->attrs = 0;
+    memset(col->aux, 0, sizeof(col->aux));
+    ray_t** ptrs = (ray_t**)ray_data(col);
+    ray_retain(seg); ray_retain(seg);
+    ptrs[0] = seg; ptrs[1] = seg;
+    return col;
+}
+
 static ray_t* sc_f64(double scale, bool rev) {
     ray_t* v = ray_vec_new(RAY_F64, SC_N);
     if (!v || RAY_IS_ERR(v)) return v;
@@ -2163,25 +2253,88 @@ static test_result_t sc_run(int q0, int q1) {
     TEST_ASSERT_TRUE(ws && !RAY_IS_ERR(ws));
     ray_release(ks); ray_release(wsv);
     TEST_ASSERT_EQ_I(ray_env_set(ray_sym_intern("WS", 2), ws), RAY_OK);
+    TEST_ASSERT_EQ_I(ray_env_set(ray_sym_intern("S", 1), s), RAY_OK);
     ray_release(ws);
+    /* xasc over one unsorted integer key, and like over parted columns */
+    ray_t *xt = NULL, *xk = NULL, *pstr = NULL, *psym = NULL, *pat = NULL;
+    if (q1 >= 14) {
+        ray_t* xkc = ray_vec_new(RAY_I64, SC_N);
+        ray_t* xvc = ray_vec_new(RAY_I64, SC_N);
+        TEST_ASSERT_TRUE(xkc && xvc && !RAY_IS_ERR(xkc) && !RAY_IS_ERR(xvc));
+        xkc->len = xvc->len = SC_N;
+        memcpy(ray_data(xkc), g_sc_keys, sizeof g_sc_keys);
+        for (int64_t i = 0; i < SC_N; i++) ((int64_t*)ray_data(xvc))[i] = i;
+        xt = ray_table_new(2);
+        xt = ray_table_add_col(xt, ray_sym_intern("k", 1), xkc);
+        xt = ray_table_add_col(xt, ray_sym_intern("v", 1), xvc);
+        TEST_ASSERT_TRUE(xt && !RAY_IS_ERR(xt));
+        ray_release(xkc); ray_release(xvc);
+        xk = ray_eval_str("[k]");
+        TEST_ASSERT_TRUE(xk && !RAY_IS_ERR(xk));
+        pstr = sc_parted2(s);
+        TEST_ASSERT_TRUE(pstr && !RAY_IS_ERR(pstr));
+        ray_t* sy = ray_eval_str("(as 'SYMBOL S)");
+        TEST_ASSERT_TRUE(sy && !RAY_IS_ERR(sy) && RAY_IS_SYM(sy->type) && sy->len == SC_N);
+        psym = sc_parted2(sy);
+        ray_release(sy);
+        TEST_ASSERT_TRUE(psym && !RAY_IS_ERR(psym));
+        pat = ray_str("key-00*", 7);
+        TEST_ASSERT_TRUE(pat && !RAY_IS_ERR(pat));
+    }
     ray_heap_test_scribble(true);
     ray_heap_test_scribble_word(g_sc_word);
     int cancelled = 0;
-    for (int q = q0; q <= q1; q++)
-        for (int mode = 0; mode < 2; mode++)
-            for (uint32_t k = 1; k <= 24; k++) {
+#define SC_QUERY(q) ( \
+    q == 0 ? ray_iasc_fn(w) \
+    : q == 1 ? ray_idesc_fn(w) \
+    : q == 2 ? ray_rank_fn(w) \
+    : q == 3 ? ray_iasc_fn(s) \
+    : q == 4 ? ray_idesc_fn(s) \
+    : q == 5 ? ray_xasc_fn(t, keys) \
+    : q == 6 ? ray_eval_str("(select {from: T asc: a})") \
+    : q == 7 ? ray_eval_str("(window {from: W part: [k g] funcs: {mx: (max v)}})") \
+    : q == 8 ? ray_iasc_fn(gu) \
+    : q == 9 ? ray_eval_str("(window {from: WS part: [k1] funcs: {mx: (max v)}})") \
+    : q == 10 ? ray_eval_str("(select {from: T asc: [a b]})") \
+    : q == 11 ? ray_xasc_fn(t, keys) \
+    : q == 12 ? ray_eval_str("(window {from: W part: [k] funcs: {mx: (max v)}})") \
+    : q == 13 ? ray_eval_str("(like S \"key-00*\")") \
+    : q == 14 ? ray_xasc_fn(xt, xk) \
+    : q == 15 ? ray_like_vec(pstr, pat, NULL) \
+    : ray_like_vec(psym, pat, NULL))
+    for (int q = q0; q <= q1; q++) {
+        /* A query of many dispatches (q >= 10) is cancelled at each up to
+         * its last, found by halving: a run whose interrupt came at
+         * dispatch k skipped a task iff the query made k dispatches.  The
+         * two sorts by two keys, at their first ones and their last three,
+         * where they gather: the radix passes between are q 5's. */
+        uint32_t last = 24;
+        if (q >= 10) {
+            uint32_t lo = 1, hi = 64;   /* lo made, hi + 1 not */
+            ray_pool_t* pool = ray_pool_get();
+            while (lo < hi) {
+                uint32_t mid = (lo + hi + 1) / 2;
+                uint64_t skips = ray_pool_skips(pool);
+                ray_pool_test_cancel_at(mid, false);
+                ray_t* got = SC_QUERY(q);
+                ray_pool_test_cancel_at(0, false);
+                ray_clear_interrupt();
+                TEST_ASSERT_NOT_NULL(got);
+                if (RAY_IS_ERR(got)) ray_error_free(got); else ray_release(got);
+                if (ray_pool_skipped(pool, skips)) lo = mid; else hi = mid - 1;
+            }
+            last = lo;
+        }
+        /* mode 2: the cancel lands as dispatch k returns, its tasks all run
+         * (a single-key sort gathers by passes that must see it) */
+        int modes = q == 6 || q == 14 ? 3 : 2;
+        for (int mode = 0; mode < modes; mode++)
+            for (uint32_t k = 1; k <= last; k++) {
+                if ((q == 10 || q == 11) && k > 8 && k + 3 <= last) continue;
                 int64_t live0 = sc_live_blocks();
-                ray_pool_test_cancel_at(k, mode == 1);
-                ray_t* got = q == 0 ? ray_iasc_fn(w)
-                           : q == 1 ? ray_idesc_fn(w)
-                           : q == 2 ? ray_rank_fn(w)
-                           : q == 3 ? ray_iasc_fn(s)
-                           : q == 4 ? ray_idesc_fn(s)
-                           : q == 5 ? ray_xasc_fn(t, keys)
-                           : q == 6 ? ray_eval_str("(select {from: T asc: a})")
-                           : q == 7 ? ray_eval_str("(window {from: W part: [k g] funcs: {mx: (max v)}})")
-                           : q == 8 ? ray_iasc_fn(gu)
-                           : ray_eval_str("(window {from: WS part: [k1] funcs: {mx: (max v)}})");
+                if (mode == 2) ray_pool_test_cancel_after(k, true);
+                else ray_pool_test_cancel_at(k, mode == 1);
+                ray_t* got = SC_QUERY(q);
                 ray_pool_test_cancel_at(0, false);
                 ray_clear_interrupt();
                 TEST_ASSERT_NOT_NULL(got);
@@ -2200,13 +2353,25 @@ static test_result_t sc_run(int q0, int q1) {
                         : q == 7 ? sc_win_ok(got, SC_N)
                         : q == 8 ? sc_perm_ok(got, SC_M, false)
                         : q == 9 ? sc_win1_ok(got, SC_M)
+                        : q == 10 || q == 11 ? sc_tbl_exact(got, SC_N)
+                        : q == 12 ? sc_win_k_ok(got, SC_N)
+                        : q == 13 ? sc_like_ok(got, SC_N)
+                        : q == 14 ? sc_xasc_ok(got, SC_N)
+                        : q == 15 || q == 16 ? sc_like2_ok(got, SC_N)
                         : sc_col_sorted(got, "a", SC_N);
                 ray_release(got);
                 TEST_ASSERT_FMT(ok, "query %d, mode %d, cancel at dispatch %u: not the answer", q, mode, k);
             }
+    }
+#undef SC_QUERY
     ray_heap_test_scribble(false);
     ray_heap_test_scribble_word(0);
     TEST_ASSERT_TRUE(cancelled > 0);
+    if (xt) ray_release(xt);
+    if (xk) ray_release(xk);
+    if (pstr) ray_release(pstr);
+    if (psym) ray_release(psym);
+    if (pat) ray_release(pat);
     ray_release(gu);
     ray_release(keys); ray_release(t); ray_release(s); ray_release(w);
     ray_runtime_destroy(rt);
@@ -2239,6 +2404,27 @@ static test_result_t test_sort_cancel_str_one_run(void) {
 static test_result_t test_sort_cancel_merge(void)    { return sc_run(8, 8); }
 /* the window's merge sort over a string partition key */
 static test_result_t test_sort_cancel_window_merge(void) { return sc_run(9, 9); }
+/* two sort keys: xasc gathers every column through the permutation by one
+ * dispatch, whose output a cancel leaves unwritten (#2210); the sorted
+ * select gathers so inside a query, which answers cancel at its end.  Each
+ * answer is checked cell for cell. */
+static test_result_t test_sort_cancel_multi_gather(void) { return sc_run(10, 11); }
+/* a window over one packable partition key gathers the keys, then runs
+ * the partitions, each by a dispatch a cancel skips: the query answers
+ * cancel at its end, never the rows read after it (#2210) */
+static test_result_t test_sort_cancel_window_parts(void) { return sc_run(12, 12); }
+/* like over a string column: its rows' booleans by one dispatch (#2210) */
+static test_result_t test_sort_cancel_like(void) { return sc_run(13, 13); }
+/* xasc over one unsorted integer key first asks whether the rows are in
+ * order, by one dispatch: a check a cancel skipped found no row out of
+ * order, so xasc answered the rows unsorted (#2210) */
+/* ...and then gathers by partitioned_gather, whose histogram ran whole
+ * before a cancel: it left on the flag with nothing skipped, so xasc
+ * stamped the key sorted over unwritten columns (#2210) */
+static test_result_t test_sort_cancel_xasc_check(void) { return sc_run(14, 14); }
+/* like over a parted string column and a parted symbol column: each
+ * segment's booleans by a dispatch of its own (#2210) */
+static test_result_t test_sort_cancel_like_parted(void) { return sc_run(15, 16); }
 /* a failed assertion leaves the cancel hook and the scribble armed */
 static void sc_teardown(void) { g_sc_word = 0; ray_test_hooks_off(); }
 
@@ -2252,6 +2438,11 @@ const test_entry_t sort_entries[] = {
     { "sort/cancel_str_one_run",        test_sort_cancel_str_one_run,   NULL, sc_teardown },
     { "sort/cancel_merge",              test_sort_cancel_merge,         NULL, sc_teardown },
     { "sort/cancel_window_merge",       test_sort_cancel_window_merge,  NULL, sc_teardown },
+    { "sort/cancel_multi_gather",       test_sort_cancel_multi_gather,  NULL, sc_teardown },
+    { "sort/cancel_window_parts",       test_sort_cancel_window_parts,  NULL, sc_teardown },
+    { "sort/cancel_like",               test_sort_cancel_like,          NULL, sc_teardown },
+    { "sort/cancel_xasc_check",         test_sort_cancel_xasc_check,    NULL, sc_teardown },
+    { "sort/cancel_like_parted",        test_sort_cancel_like_parted,   NULL, sc_teardown },
     { "sort/time_key_width_rank_budget", test_time_key_width_rank_budget, NULL, NULL },
     { "sort/time_key_width_parallel", test_time_key_width_parallel, NULL, NULL },
     { "sort/time_key_width", test_time_key_width, NULL, NULL },

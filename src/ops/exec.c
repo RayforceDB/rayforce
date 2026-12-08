@@ -532,10 +532,15 @@ void partitioned_gather(ray_pool_t* pool, const int64_t* idx, int64_t n,
         .idx = idx, .hist = hist, .n_parts = n_parts,
         .n = n, .n_tasks = nw,
     };
+    uint64_t skips = ray_pool_skips(pool);
     ray_pool_dispatch_n(pool, pg_hist_fn, &hctx, nw);
-    /* A cancel skips the histogram, and with it every pass after: no prefix
-     * over unwritten counts.  The caller's query answers cancel. */
-    if (pool_cancelled(pool)) goto out;
+    /* A cancel that skipped a task of the histogram skips every pass after:
+     * no prefix over unwritten counts.  Only a skip of its own: a cancel
+     * that came after the histogram ran whole is seen by the route and
+     * block passes, which skip and count, so the caller's own skip mark
+     * (sort_table_by_keys) sees it; leaving on the flag alone handed the
+     * caller unwritten columns with nothing counted. */
+    if (ray_pool_skipped(pool, skips)) goto out;
 
     /* Pass 2: prefix sum → per-task scatter offsets + partition boundaries */
     int64_t running = 0;
