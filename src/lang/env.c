@@ -49,32 +49,35 @@ static void fn_set_name(ray_t* obj, const char* name) {
 }
 
 ray_t* ray_fn_unary(const char* name, uint8_t fn_attrs, ray_unary_fn fn) {
-    ray_t* obj = ray_alloc(0);
+    ray_t* obj = ray_alloc(sizeof(int64_t));   /* the registered name's id */
     if (!obj) return ray_error("oom", NULL);
     obj->type = RAY_UNARY;
     obj->attrs = fn_attrs;
     obj->i64 = (int64_t)(uintptr_t)fn;
     fn_set_name(obj, name);
+    ray_fn_set_own_sym(obj, -1);
     return obj;
 }
 
 ray_t* ray_fn_binary(const char* name, uint8_t fn_attrs, ray_binary_fn fn) {
-    ray_t* obj = ray_alloc(0);
+    ray_t* obj = ray_alloc(sizeof(int64_t));   /* the registered name's id */
     if (!obj) return ray_error("oom", NULL);
     obj->type = RAY_BINARY;
     obj->attrs = fn_attrs;
     obj->i64 = (int64_t)(uintptr_t)fn;
     fn_set_name(obj, name);
+    ray_fn_set_own_sym(obj, -1);
     return obj;
 }
 
 ray_t* ray_fn_vary(const char* name, uint8_t fn_attrs, ray_vary_fn fn) {
-    ray_t* obj = ray_alloc(0);
+    ray_t* obj = ray_alloc(sizeof(int64_t));   /* the registered name's id */
     if (!obj) return ray_error("oom", NULL);
     obj->type = RAY_VARY;
     obj->attrs = fn_attrs;
     obj->i64 = (int64_t)(uintptr_t)fn;
     fn_set_name(obj, name);
+    ray_fn_set_own_sym(obj, -1);
     return obj;
 }
 
@@ -276,6 +279,20 @@ static void env_frame_unshadow(ray_scope_frame_t* f) {
 static inline ray_t* env_global_lookup(int64_t sym_id);
 static bool env_global_is_builtin_registration(int64_t sym_id);
 
+/* The builtin the global `sym_id` holds when it is the builtin of that
+ * name, judged by the object: a builtin whose own registered name
+ * (ray_env_builtin_own_sym, a load from the object) is `sym_id`.  So `if`
+ * set back to its own object, (set if2 if) (set if if2), is still the
+ * builtin, and wins over a column of its name in head position as an
+ * untouched one does (#2072, #2225), while a user's alias of it, (set gif
+ * if), holds a builtin of another name and stays hidden by a column of
+ * its own (#2070).  Borrowed; NULL for anything else. */
+static ray_t* env_global_own_builtin(int64_t sym_id) {
+    ray_t* v = env_global_lookup(sym_id);
+    if (!v || (v->type != RAY_UNARY && v->type != RAY_BINARY && v->type != RAY_VARY)) return NULL;
+    return ray_env_builtin_own_sym(v) == sym_id ? v : NULL;
+}
+
 /* `head` is one of the names frame `f`'s `let`s hide, until it is popped. */
 static void env_frame_note(ray_scope_frame_t* f, int64_t head) {
     if (RAY_UNLIKELY(f->n_shadows == f->shadows_cap)) {
@@ -401,6 +418,7 @@ int64_t ray_env_builtin_sym(const ray_t* fn) {
 int64_t ray_env_builtin_own_sym(const ray_t* fn) {
     if (!fn || (fn->type != RAY_UNARY && fn->type != RAY_BINARY && fn->type != RAY_VARY))
         return -1;
+    if (ray_fn_own_sym(fn) >= 0) return ray_fn_own_sym(fn);   /* registered */
     const char* nm = ray_fn_name(fn);
     size_t n = 0;
     while (n < RAY_FN_NAME_INLINE && nm[n]) n++;
@@ -847,7 +865,7 @@ ray_t* ray_env_query_only_head(int64_t sym_id) {
 
 /* A call head whose name binds a value a query gave it, a column, its
  * cell or its group's rows, an output or a local of the query's text,
- * while the name's global still holds the builtin registration put there:
+ * while the name's global holds the builtin of its name (env_global_own_builtin):
  * the builtin, owned, which wins over the column in head position on every
  * route, as an aggregate's name does on the planned one (#2072).  NULL
  * when the name is a function's parameter, a `let` of a lambda's body or a
@@ -877,8 +895,8 @@ ray_t* ray_env_head_builtin(int64_t sym_id, bool in_callee) {
             break;
         }
     }
-    if (!column || !env_global_is_builtin_registration(sym_id)) return NULL;
-    ray_t* fn = env_global_lookup(sym_id);
+    if (!column) return NULL;
+    ray_t* fn = env_global_own_builtin(sym_id);
     if (fn) ray_retain(fn);
     return fn;
 }
@@ -938,12 +956,11 @@ ray_t* ray_env_get_query_head(int64_t sym_id, bool* framed) {
 }
 
 bool ray_env_global_builtin(int64_t sym_id) {
-    return env_global_is_builtin_registration(sym_id);
+    return env_global_own_builtin(sym_id) != NULL;
 }
 
 ray_t* ray_env_builtin_global(int64_t sym_id) {
-    if (!env_global_is_builtin_registration(sym_id)) return NULL;
-    ray_t* fn = env_global_lookup(sym_id);
+    ray_t* fn = env_global_own_builtin(sym_id);
     if (fn) ray_retain(fn);
     return fn;
 }

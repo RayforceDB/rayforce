@@ -8038,6 +8038,7 @@ static void reg_set_flags(const char* name, ray_t* obj, uint32_t attrs) {
 
 static void reg_bind(const char* name, ray_t* obj) {
     int64_t sym = ray_sym_intern(name, strlen(name));
+    if (obj->type >= RAY_UNARY && obj->type <= RAY_VARY) ray_fn_set_own_sym(obj, sym);
     if (name[0] == '.' && ray_sym_is_dotted(sym)) {
         const int64_t* segs;
         int nsegs = ray_sym_segs(sym, &segs);
@@ -8438,6 +8439,7 @@ static void ray_register_builtins(void) {
         ray_t* obj = ray_fn_binary("ilike", RAY_FN_NONE, ray_ilike_fn);
         reg_check(obj && !RAY_IS_ERR(obj), "ilike", "out of memory");
         reg_set_flags("ilike", obj, RAY_REG_ROWWISE | RAY_REG_LOWER(RAY_DAGB_ILIKE));
+        ray_fn_set_own_sym(obj, ray_sym_intern("ilike", 5));
         ray_env_bind_query_only(ray_sym_intern("ilike", 5), obj);
         ray_query_lowered_own(obj, ray_sym_intern("ilike", 5));
 #ifdef DEBUG

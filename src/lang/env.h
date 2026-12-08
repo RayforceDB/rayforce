@@ -39,6 +39,17 @@ static inline const char* ray_fn_name(const ray_t* fn) {
     return (const char*)fn->aux + 2;
 }
 
+/* A builtin's own registered name, interned once where it is registered
+ * (reg_bind) and kept in the first word of the block's data, which the
+ * smallest block has past the header; -1 for a function object no
+ * registration named.  A load, where reading the name back interned it. */
+static inline int64_t ray_fn_own_sym(const ray_t* fn) {
+    return ((const int64_t*)(const void*)fn->data)[0];
+}
+static inline void ray_fn_set_own_sym(ray_t* fn, int64_t sym) {
+    ((int64_t*)(void*)fn->data)[0] = sym;
+}
+
 /* aux[15] of a builtin: its query flags, set where the builtins are
  * registered.  The byte also ends a name of RAY_FN_NAME_INLINE bytes, so
  * only a builtin whose name is shorter carries one (registration checks).
@@ -218,8 +229,9 @@ int64_t ray_env_builtin_sym(const ray_t* fn);
 /* A builtin's own registered name, read from the function object: after
  * (set first raise) the object `first` holds reports `raise`, where
  * ray_env_builtin_sym answers the first global holding it.  A name longer
- * than the object inlines is completed from the global env.  -1 when `fn`
- * is no builtin. */
+ * than the object inlines is completed from the global env; a registered
+ * builtin's is the id its registration stored (ray_fn_own_sym).  -1 when
+ * `fn` is no builtin. */
 #define RAY_FN_NAME_INLINE 13
 int64_t ray_env_builtin_own_sym(const ray_t* fn);
 
@@ -249,10 +261,10 @@ ray_t*    ray_env_get_head(int64_t sym_id);
  * answer; `*framed` is false when no frame the lookup reads binds the name,
  * so no lexical local does either (ray_env_has_lexical_local is false). */
 ray_t*    ray_env_get_query_head(int64_t sym_id, bool* framed);
-/* The name's global still holds the builtin registration put there (no
- * user write to it). */
+/* The name's global holds the builtin of its name, judged by the object
+ * (its own registered name), whether or not a user wrote it back there. */
 bool      ray_env_global_builtin(int64_t sym_id);
-/* That builtin, owned, or NULL when the global no longer holds it. */
+/* That builtin, owned, or NULL when the global holds another value. */
 ray_t*    ray_env_builtin_global(int64_t sym_id);
 
 /* The global names bound directly to the in or not-in builtin (#2008),
