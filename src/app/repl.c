@@ -772,6 +772,7 @@ void ray_repl_destroy(ray_repl_t* repl) {
 extern void ray_lang_print(FILE* fp, ray_t* val);
 
 static int64_t      g_remote_handle    = -1;
+static uint64_t     g_remote_serial    = 0;    /* the session's connection: its handle may be another's by now */
 static char         g_remote_addr[128] = {0};
 /* The currently-running interactive REPL's terminal, set by
  * ray_repl_run before entering the line loop.  Used by .repl.connect /
@@ -806,11 +807,10 @@ ray_t* ray_repl_connect_fn(ray_t* host_port_str) {
 
     int64_t h = (opened->type == -RAY_I64) ? opened->i64 : opened->i32;
 
-    /* Drop any prior session before swapping the handle — leaving the
-     * old socket open would leak the server-side connection slot. */
-    if (g_remote_handle >= 0 && g_remote_handle != h)
-        ray_ipc_close(g_remote_handle);
+    int64_t  old        = g_remote_handle;
+    uint64_t old_serial = g_remote_serial;
     g_remote_handle = h;
+    g_remote_serial = ray_ipc_handle_serial(h);
 
     size_t n = ray_str_len(host_port_str);
     if (n >= sizeof(g_remote_addr)) n = sizeof(g_remote_addr) - 1;
@@ -818,16 +818,20 @@ ray_t* ray_repl_connect_fn(ray_t* host_port_str) {
     g_remote_addr[n] = '\0';
 
     if (g_active_term) ray_term_set_prompt_prefix(g_active_term, g_remote_addr);
+    /* Drop any prior session: leaving its socket open would leak the
+     * server-side connection slot. */
+    ray_ipc_close_serial(old, old_serial);
     return opened;
 }
 
 ray_t* ray_repl_disconnect_fn(ray_t** args, int64_t n) {
     (void)args; (void)n;
     if (g_remote_handle < 0) return RAY_NULL_OBJ;
-    ray_ipc_close(g_remote_handle);
+    int64_t h = g_remote_handle;
     g_remote_handle    = -1;
     g_remote_addr[0]   = '\0';
     if (g_active_term) ray_term_set_prompt_prefix(g_active_term, NULL);
+    ray_ipc_close_serial(h, g_remote_serial);
     return RAY_NULL_OBJ;
 }
 
@@ -898,7 +902,8 @@ static void eval_and_print_remote(const char* input) {
         return;
     }
 
-    ray_t* resp = ray_ipc_send_verbose(g_remote_handle, msg);
+    bool   open = ray_ipc_handle_serial(g_remote_handle) == g_remote_serial;
+    ray_t* resp = ray_ipc_send_verbose(open ? g_remote_handle : -1, msg);
     ray_release(msg);
 
     if (!resp) {

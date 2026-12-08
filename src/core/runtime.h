@@ -151,6 +151,7 @@ typedef struct {
     int32_t          scope_base;
     /* ── warm: per-dispatch context (core/ipc.c saves/restores) */
     int64_t          ipc_handle; /* connection handle of the hook/eval on this stack; -1 = none */
+    uint64_t         ipc_serial; /* that connection's serial: the handle may be another's by now */
     void            *ipc_poll;   /* opaque ray_poll_t* that dispatched it; NULL = none */
     /* ── projection-pushdown hint (query eval): a consuming select publishes the
      * column syms it references before evaluating its `from:`; the first nested

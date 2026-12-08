@@ -144,7 +144,7 @@ Returns the null object on a successful local send. Errors: `type` (`h` not an `
 
 ## `.ipc.close` { #ipc-close }
 
-Signature: `(.ipc.close h)`. Closes the connection for the handle — either an outbound handle from `.ipc.open` or an inbound one a server-side hook received (a server can kick a client). Closing an inbound connection fires `.ipc.on.close` as usual. Returns the null object.
+Signature: `(.ipc.close h)`. Closes the connection for the handle — either an outbound handle from `.ipc.open` or an inbound one a server-side hook received (a server can kick a client). Closing an inbound connection fires `.ipc.on.close` as usual. Returns the null object. A handle that is closed, or is being closed, is left as it is: `.ipc.close` of one does nothing, so a close hook may close its own handle or any other, and the hook runs once for each connection. While its close hook runs, a handle still answers `(.ipc.handle h)`, and `.ipc.post` and `.ipc.send` on it work while the peer is there, over TCP and over shared memory alike. In the hook of a connection that ends over what the peer did (it closed, or its queue was full), `.ipc.post` raises `io` instead of waiting for the peer to read.
 
 ```text
 (.ipc.close h)

@@ -121,6 +121,8 @@ int64_t ray_poll_register(ray_poll_t* poll, ray_poll_reg_t* reg)
 
     sel->fd       = reg->fd;
     sel->id       = id;
+    sel->round    = poll->round;
+    sel->serial   = ray_poll_next_serial();
     sel->type     = reg->type;
     sel->data     = reg->data;
     sel->open_fn  = reg->open_fn;
@@ -151,8 +153,7 @@ int64_t ray_poll_register(ray_poll_t* poll, ray_poll_reg_t* reg)
 
 void ray_poll_deregister(ray_poll_t* poll, int64_t id)
 {
-    if (!poll || id < 0 || (uint32_t)id >= poll->n_sels) return;
-    ray_selector_t* sel = poll->sels[id];
+    ray_selector_t* sel = ray_poll_close_begin(poll, id);
     if (!sel) return;
 
     struct kevent kev;
@@ -161,13 +162,8 @@ void ray_poll_deregister(ray_poll_t* poll, int64_t id)
     EV_SET(&kev, (uintptr_t)sel->fd, EVFILT_WRITE, EV_DELETE, 0, 0, NULL);
     kevent((int)poll->fd, &kev, 1, NULL, 0, NULL);
 
-    ray_poll_xport_detach(poll, sel);
     if (sel->close_fn) sel->close_fn(poll, sel);
-    if (sel->rx.buf) ray_poll_buf_free(sel->rx.buf);
-    ray_poll_buf_free(sel->tx.buf);
-    ray_sys_free(sel);
-    poll->sels[id] = NULL;
-    if (poll->n_live > 0) poll->n_live--;
+    ray_poll_close_end(poll, sel);
 }
 
 int64_t ray_poll_run_for(ray_poll_t* poll, int timeout_ms)
@@ -228,6 +224,7 @@ int64_t ray_poll_run_for(ray_poll_t* poll, int timeout_ms)
 
         int n = kevent((int)poll->fd, NULL, 0, events,
                        RAY_POLL_MAX_EVENTS, timeout);
+        poll->round++;
         if (n < 0) {
             if (errno == EINTR) continue;
             return -1;
@@ -235,10 +232,7 @@ int64_t ray_poll_run_for(ray_poll_t* poll, int timeout_ms)
 
         for (int i = 0; i < n; i++) {
             uint64_t eid = (uint64_t)(uintptr_t)events[i].udata;
-            ray_selector_t* sel = NULL;
-
-            if (eid < poll->n_sels)
-                sel = poll->sels[eid];
+            ray_selector_t* sel = ray_poll_event_sel(poll, eid);
             if (!sel) continue;
 
             /* EV_ERROR without data — fatal, skip directly */
@@ -279,24 +273,24 @@ int64_t ray_poll_run_for(ray_poll_t* poll, int timeout_ms)
                     ray_t* obj = sel->rx.read_fn(poll, sel);
 
                     /* Re-validate: read_fn may have deregistered this selector */
-                    if (eid >= poll->n_sels || !poll->sels[eid]) goto next_event;
-                    sel = poll->sels[eid];
+                    sel = ray_poll_event_sel(poll, eid);
+                    if (!sel) goto next_event;
 
                     if (obj && sel->data_fn)
                         sel->data_fn(poll, sel, obj);
-                    if (eid >= poll->n_sels || !poll->sels[eid]) goto next_event;
-                    sel = poll->sels[eid];
+                    sel = ray_poll_event_sel(poll, eid);
+                    if (!sel) goto next_event;
                     if (!sel->rx.buf) break;
                     if (sel->rx.buf->offset >= sel->rx.buf->size) continue;
                 }
             }
 
             if (events[i].filter == EVFILT_WRITE) {
-                if (eid >= poll->n_sels || !poll->sels[eid]) goto next_event;
-                sel = poll->sels[eid];
+                sel = ray_poll_event_sel(poll, eid);
+                if (!sel) goto next_event;
                 if (ray_poll_tx_flush(poll, sel) < 0) {
-                    if (eid < poll->n_sels && poll->sels[eid]) {
-                        sel = poll->sels[eid];
+                    sel = ray_poll_event_sel(poll, eid);
+                    if (sel) {
                         if (sel->error_fn)
                             sel->error_fn(poll, sel);
                         else
@@ -308,8 +302,8 @@ int64_t ray_poll_run_for(ray_poll_t* poll, int timeout_ms)
 
             /* EOF / error — after data is drained */
             if (events[i].flags & (EV_EOF | EV_ERROR)) {
-                if (eid < poll->n_sels && poll->sels[eid]) {
-                    sel = poll->sels[eid];
+                sel = ray_poll_event_sel(poll, eid);
+                if (sel) {
                     if (sel->type == RAY_SEL_STDIN) goto next_event; /* Ctrl-D handled by read_fn */
                     if (sel->error_fn)
                         sel->error_fn(poll, sel);

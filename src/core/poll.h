@@ -149,6 +149,22 @@ struct ray_selector {
      * until the peer's last TCP frame (core/ipc.c, XP_SWITCHED) has come.
      * Bytes the peer puts on the transport meanwhile wait in it. */
     bool             rx_on_sock;
+    /* Being deregistered: its close_fn runs, and what that calls still finds
+     * the selector in the table.  `gone` once it was deregistered again
+     * meanwhile (a write or a read on it failed): ray_poll_get no longer
+     * answers it.  Released once, when close_fn is back. */
+    bool             closing;
+    bool             gone;
+    /* A frame may have gone out in part and its rest never will: the peer
+     * would take the next bytes for that rest, so nothing is written any
+     * more.  Set by whatever stops writing a frame before its end, and looked
+     * at by every writer: ray_poll_sel_send, and in core/ipc.c conn_send_all,
+     * upgrade_send and ray_ipc_try_send_frame. */
+    bool             tx_cut;
+    bool             by_us;            /* closed by this side's own choice, not over what the peer did */
+    uint64_t         round;            /* poll->round when it was registered */
+    uint64_t         serial;           /* this selector's alone, 1.. : its id and its memory are used again */
+    uint64_t         xport_serial;     /* of the selector at xport_id */
 };
 
 /* ===== Registration ===== */
@@ -189,6 +205,7 @@ struct ray_poll {
     void*            mcast;            /* opaque ray_mcast_t*; lazily allocated */
     int64_t          tx_hwm_bytes;     /* largest backlog ever queued on any connection */
     uint32_t         n_xport;          /* connections on a transport right now */
+    uint64_t         round;            /* waits for events returned so far */
     bool             hooks_off;        /* ray_poll_empty: no close hook runs any more */
 };
 
@@ -222,7 +239,19 @@ void            ray_poll_deregister(ray_poll_t* poll, int64_t id);
 int64_t         ray_poll_run(ray_poll_t* poll);
 int64_t         ray_poll_run_for(ray_poll_t* poll, int timeout_ms);
 void            ray_poll_exit(ray_poll_t* poll, int64_t code);
+/* The start and the end of every backend's deregister: the selector, marked
+ * closing, or NULL when there is none or it is closing already; and its slot
+ * emptied and its memory released. */
+ray_selector_t* ray_poll_close_begin(ray_poll_t* poll, int64_t id);
+void            ray_poll_close_end(ray_poll_t* poll, ray_selector_t* sel);
+/* The selector an event of this round is for, or NULL: one registered since
+ * the wait returned may have the id of one closed since. */
+ray_selector_t* ray_poll_event_sel(ray_poll_t* poll, uint64_t id);
 ray_selector_t* ray_poll_get(ray_poll_t* poll, int64_t id);
+/* ray_poll_get for an id kept while other code ran (an evaluation, a hook):
+ * NULL also when the id has gone to another selector since. */
+ray_selector_t* ray_poll_still(ray_poll_t* poll, int64_t id, uint64_t serial);
+uint64_t        ray_poll_next_serial(void);
 
 ray_poll_buf_t* ray_poll_buf_new(int64_t size);
 void            ray_poll_buf_free(ray_poll_buf_t* buf);
