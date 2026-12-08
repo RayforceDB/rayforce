@@ -9825,10 +9825,19 @@ static bool expr_reads_no_column(ray_t* expr, ray_t* tbl) {
  * `(count (distinct col))` is semantically an aggregate, but `distinct`
  * is not a row-aligned DAG input inside GROUP.  Route it through the
  * per-group eval fallback so `distinct` sees each group's slice. */
+/* Set when the probe below could not build its plan because an
+ * allocation failed: not "the planner cannot lower it", which routes the
+ * aggregate to the per-group evaluation and answers otherwise (#2298).
+ * is_group_dag_agg_expr_dag_safe clears it, asks, and raises oom. */
+static _Thread_local bool g_plan_probe_oom;
+
 static bool expr_is_constant_collection(ray_t* expr, ray_t* tbl, bool* lowered) {
     ray_graph_t* g = ray_graph_new(tbl);
-    if (!g) return false;
+    if (!g) { g_plan_probe_oom = true; return false; }
     ray_op_t* op = compile_expr_dag(g, expr);
+    if (!op && g->compile_err && RAY_IS_ERR(g->compile_err) &&
+        strcmp(ray_err_code(g->compile_err), "oom") == 0)
+        g_plan_probe_oom = true;
     if (lowered) *lowered = op != NULL;
     bool collection = op && op_tree_is_scalar(g, op->id) &&
                       !op_tree_is_atom(g, op->id);
@@ -10053,7 +10062,14 @@ static bool agg_reads_list_col(ray_t* expr, ray_t* tbl) {
 static inline bool in_by_one_row_call(ray_t* e);
 static int is_group_dag_agg_expr_dag_safe(ray_t* expr, ray_t* tbl, ray_t** out_err) {
     *out_err = NULL;
-    if (!is_group_dag_agg_expr(expr, tbl)) return 0;
+    g_plan_probe_oom = false;
+    bool dag = is_group_dag_agg_expr(expr, tbl);
+    if (g_plan_probe_oom) {   /* out of memory, not another route */
+        g_plan_probe_oom = false;
+        *out_err = ray_error("oom", NULL);
+        return 0;
+    }
+    if (!dag) return 0;
 
     ray_t** elems = (ray_t**)ray_data(expr);
     uint16_t op = resolve_agg_opcode(elems[0]->i64);
@@ -30693,6 +30709,11 @@ static ray_t* select_norows_probe_impl(ray_t* dict, ray_t* tbl, int64_t skip, in
     return raised;
 }
 
+/* Nonzero while the probe of a query over no rows runs it over one row
+ * (select_norows_probe): a rewrite that would evaluate part of the query
+ * ahead, or change the type its column has over no rows, is skipped. */
+static _Thread_local int g_norows_probe_depth;
+
 /* The walk that admits the run, and the run, add no symbol: a name not in
  * the table is none the select's clauses hold (ray_sym_freeze). */
 static __attribute__((noinline, cold)) ray_t* select_norows_probe(ray_t* dict, ray_t* tbl, int64_t skip,
@@ -30702,7 +30723,9 @@ static __attribute__((noinline, cold)) ray_t* select_norows_probe(ray_t* dict, r
     uint32_t syms0 = ray_sym_count();
 #endif
     bool was = ray_sym_freeze(true);
+    g_norows_probe_depth++;
     ray_t* raised = select_norows_probe_impl(dict, tbl, skip, kind);
+    g_norows_probe_depth--;
     ray_sym_freeze(was);
 #ifdef DEBUG
     ray_select_norows_syms_for_test += (int64_t)ray_sym_count() - (int64_t)syms0;
@@ -31748,6 +31771,21 @@ static ray_t* update_spread_walk(ray_t* e, ray_t* tbl, ray_t** sp, int depth) {
     return out;
 }
 
+/* ray_dict_upsert(d, k, v) for a key `k` just made, which this takes:
+ * when making it failed, `d` is released and the answer is that failure,
+ * as a failed upsert answers, never `d` without the entry (the query
+ * would run as written). */
+static ray_t* query_dict_upsert_key(ray_t* d, ray_t* k, ray_t* v) {
+    if (!k || RAY_IS_ERR(k)) {
+        if (d && !RAY_IS_ERR(d)) ray_release(d);
+        return k ? k : ray_error("oom", NULL);
+    }
+    ray_t* r = ray_dict_upsert(d, k, v);
+    ray_release(k);
+    return r;
+}
+
+
 
 static ray_t* refold_error(ray_t* dict, ray_t* tbl, const char* verb);
 
@@ -31771,8 +31809,7 @@ static ray_t* update_spread_dict(ray_t* dict, ray_t* tbl, bool grouped) {
         if (!nv || RAY_IS_ERR(nv)) { if (out) ray_release(out); out = nv ? nv : ray_error("oom", NULL); break; }
         if (!out) { out = dict; ray_retain(out); }
         ray_t* k = ray_sym(sym_cell_runtime_id(keys, i));
-        out = k && !RAY_IS_ERR(k) ? ray_dict_upsert(out, k, nv) : out;
-        if (k) ray_release(k);
+        out = query_dict_upsert_key(out, k, nv);
         ray_release(nv);
         if (!out || RAY_IS_ERR(out)) { out = out ? out : ray_error("oom", NULL); break; }
     }
@@ -31823,8 +31860,7 @@ static ray_t* fv_bind_ex(ray_t* dict, ray_t* tbl, bool aliases, ray_t** work, un
         if (RAY_IS_ERR(nv)) { err = nv; break; }
         if (!engine) { engine = dict; ray_retain(engine); }
         ray_t* k = ray_sym(kid);
-        engine = k && !RAY_IS_ERR(k) ? ray_dict_upsert(engine, k, nv) : engine;
-        if (k) ray_release(k);
+        engine = query_dict_upsert_key(engine, k, nv);
         ray_release(nv);
         if (!engine || RAY_IS_ERR(engine)) { err = engine ? engine : ray_error("oom", NULL); engine = NULL; }
     }
@@ -32740,8 +32776,7 @@ static ray_t* query_count_atoms(ray_t* dict, ray_t* tbl) {
         if (n == 0) { ray_release(w); continue; }
         if (!engine) { engine = dict; ray_retain(engine); }
         ray_t* k = ray_sym(kid);
-        engine = k && !RAY_IS_ERR(k) ? ray_dict_upsert(engine, k, w) : engine;
-        if (k) ray_release(k);
+        engine = query_dict_upsert_key(engine, k, w);
         ray_release(w);
         if (!engine || RAY_IS_ERR(engine)) return engine ? engine : ray_error("oom", NULL);
     }
@@ -33555,9 +33590,9 @@ static ray_t* in_lambda_walk(ray_t* e, ray_t* tbl, int* n, int depth, bool atom)
         if (!c || RAY_IS_ERR(c)) { if (out) ray_release(out); return c ? c : ray_error("oom", NULL); }
         if (!out && c != el[i]) {
             out = ray_list_new((int32_t)e->len);
-            for (int64_t j = 0; j < i && out && !RAY_IS_ERR(out); j++) out = ray_list_append(out, el[j]);
+            for (int64_t j = 0; j < i && out && !RAY_IS_ERR(out); j++) out = ray_list_append_take(out, el[j]);
         }
-        if (out && !RAY_IS_ERR(out)) out = ray_list_append(out, c);
+        if (out && !RAY_IS_ERR(out)) out = ray_list_append_take(out, c);
         ray_release(c);
         if (out && RAY_IS_ERR(out)) return out;
     }
@@ -33604,15 +33639,13 @@ static ray_t* query_in_twins(ray_t* dict, ray_t* tbl, bool update) {
         if (n == 0) { ray_release(w); continue; }
         if (!engine) { engine = dict; ray_retain(engine); }
         ray_t* k = ray_sym(kid);
-        engine = k && !RAY_IS_ERR(k) ? ray_dict_upsert(engine, k, w) : engine;
-        if (k) ray_release(k);
+        engine = query_dict_upsert_key(engine, k, w);
         ray_release(w);
         if (!engine || RAY_IS_ERR(engine)) return engine ? engine : ray_error("oom", NULL);
     }
     if (engine && !update) {
         ray_t* kf = ray_sym(rid[0]);
-        engine = kf && !RAY_IS_ERR(kf) ? ray_dict_upsert(engine, kf, tbl) : engine;
-        if (kf) ray_release(kf);
+        engine = query_dict_upsert_key(engine, kf, tbl);
         if (!engine || RAY_IS_ERR(engine)) return engine ? engine : ray_error("oom", NULL);
     }
     return engine;
@@ -33653,21 +33686,16 @@ static ray_t* query_in_atoms(ray_t* dict, ray_t* tbl, bool update) {
         if (n == 0) { ray_release(w); continue; }
         if (!engine) { engine = dict; ray_retain(engine); }
         ray_t* k = ray_sym(kid);
-        engine = k && !RAY_IS_ERR(k) ? ray_dict_upsert(engine, k, w) : engine;
-        if (k) ray_release(k);
+        engine = query_dict_upsert_key(engine, k, w);
         ray_release(w);
         if (!engine || RAY_IS_ERR(engine)) { err = engine ? engine : ray_error("oom", NULL); engine = NULL; }
     }
     /* the query reads the rows the where: was evaluated for */
     if (!err && engine && x.src && (x.wsym || x.src != tbl)) {
-        ray_t* kf = ray_sym(rid[0]);
-        ray_t* kw = x.wsym ? ray_sym(rid[1]) : NULL;
         ray_t* mask = x.wsym && update ? ray_table_col(x.src, x.wsym->i64) : NULL;
-        if (kf && !RAY_IS_ERR(kf) && !update) engine = ray_dict_upsert(engine, kf, x.src);
-        if (kw && !RAY_IS_ERR(kw) && engine && !RAY_IS_ERR(engine))
-            engine = ray_dict_upsert(engine, kw, update ? mask : x.wsym);
-        if (kf) ray_release(kf);
-        if (kw) ray_release(kw);
+        if (!update) engine = query_dict_upsert_key(engine, ray_sym(rid[0]), x.src);
+        if (x.wsym && engine && !RAY_IS_ERR(engine))
+            engine = query_dict_upsert_key(engine, ray_sym(rid[1]), update ? mask : x.wsym);
         if (!engine || RAY_IS_ERR(engine)) { err = engine ? engine : ray_error("oom", NULL); engine = NULL; }
     }
     if (x.src) ray_release(x.src);
@@ -33842,6 +33870,104 @@ static ray_t* in_by_one_pass(ray_t* e, ray_t* tw, ray_t* tbl) {
     return err ? err : ray_error("oom", NULL);
 }
 
+/* Does the query read rows for percentile and quantile to be rewritten:
+ * over no rows, a where: that keeps none among them, and in the probe that
+ * runs such a query over one row, they answer as written, the atom not
+ * evaluated ahead and the column of the type it has over no rows. */
+static _Thread_local ray_t* g_in_by_where;   /* the where: of the select walked, borrowed */
+static _Thread_local ray_t* g_in_by_dict;    /* and that select, borrowed */
+static _Thread_local int g_in_by_rows;         /* -1 unread, 0 none, 1 rows, 2 out of memory */
+
+#ifdef DEBUG
+/* Test seam: the where: masks in_by_where_keeps evaluated, none for a
+ * query without a percentile or quantile of a membership. */
+int64_t ray_in_by_where_runs_for_test;
+int64_t ray_in_by_where_rows_for_test;    /* the rows those masks read */
+#endif
+
+/* Does the where: `w` of the select `dict`, with no effect, keep a row of
+ * `tbl`?  The partitions it rules out are pruned as the select's own run
+ * prunes them (select_prune_partitions), then its mask over the rest is
+ * evaluated and counted: no column is gathered.  It runs again with the
+ * select, as one with an effect would show.  2: out of memory. */
+static int in_by_where_keeps(ray_t* dict, ray_t* tbl, ray_t* w) {
+    if (!query_expr_effect_free(w)) return 0;
+    /* pruned for a select of its rows alone: a count reads no output, so
+     * no output's shape keeps a partition the where: rules out */
+    ray_t* pruned = NULL;
+    if (dict && table_has_parted_columns(tbl)) {
+        int64_t id_from = select_clause_ids()[0], id_where = ray_sym_intern("where", 5);
+        ray_t* ks = ray_vec_new(RAY_SYM, 2);
+        if (!ks || RAY_IS_ERR(ks)) { if (ks) ray_error_free(ks); return 2; }
+        ray_t* vs = ray_list_new(2);
+        if (!vs || RAY_IS_ERR(vs)) { if (vs) ray_error_free(vs); ray_release(ks); return 2; }
+        ks = ray_vec_append_take(ks, &id_from);
+        if (ks && !RAY_IS_ERR(ks)) ks = ray_vec_append_take(ks, &id_where);
+        vs = ray_list_append_take(vs, tbl);
+        if (vs && !RAY_IS_ERR(vs)) vs = ray_list_append_take(vs, w);
+        if (!ks || RAY_IS_ERR(ks) || !vs || RAY_IS_ERR(vs)) {
+            if (ks && RAY_IS_ERR(ks)) ray_error_free(ks); else if (ks) ray_release(ks);
+            if (vs && RAY_IS_ERR(vs)) ray_error_free(vs); else if (vs) ray_release(vs);
+            return 2;
+        }
+        ray_t* q = ray_dict_new(ks, vs);
+        if (!q || RAY_IS_ERR(q)) { if (q) ray_error_free(q); return 2; }
+        pruned = select_prune_partitions(q, tbl, w);
+        ray_release(q);
+    }
+    if (pruned && RAY_IS_ERR(pruned)) {
+        int oom = strcmp(ray_err_code(pruned), "oom") == 0;
+        ray_error_free(pruned);
+        if (!oom) ray_clear_error_trace();
+        return oom ? 2 : 0;       /* the select as written raises it */
+    }
+    ray_t* src = pruned ? pruned : tbl;
+    if (ray_table_nrows(src) == 0) { if (pruned) ray_release(pruned); return 0; }
+#ifdef DEBUG
+    ray_in_by_where_runs_for_test++;
+    ray_in_by_where_rows_for_test += ray_table_nrows(src);
+#endif
+    ray_t* m = eval_where_mask(w, src, "select");
+    if (pruned) ray_release(pruned);
+    if (!m) return 2;
+    if (RAY_IS_ERR(m)) {
+        int oom = strcmp(ray_err_code(m), "oom") == 0;
+        ray_error_free(m);
+        if (!oom) ray_clear_error_trace();
+        return oom ? 2 : 0;       /* the select as written raises it */
+    }
+    int keeps = 0;
+    if (m->type == RAY_BOOL) {
+        const uint8_t* b = (const uint8_t*)ray_data(m);
+        for (int64_t i = 0; i < m->len && !keeps; i++) keeps = b[i] != 0;
+    }
+    ray_release(m);
+    return keeps;
+}
+
+static bool in_by_quantile_rows(ray_t* tbl) {
+    if (g_norows_probe_depth != 0 || !tbl || tbl->type != RAY_TABLE || ray_table_nrows(tbl) == 0) return false;
+    if (!g_in_by_where) return true;
+    if (g_in_by_rows < 0) g_in_by_rows = in_by_where_keeps(g_in_by_dict, tbl, g_in_by_where);
+    return g_in_by_rows == 1;
+}
+
+/* Is the head percentile or quantile, told by the function it holds,
+ * with `p` a literal number?  Their second argument is a probability, one
+ * value for every group, so each group's call reads its membership as one
+ * row as a one-argument aggregate does (#2287).  A probability given by a
+ * name or a call already takes each group's call, and keeps its column
+ * type over no groups.  wavg, wsum, top and bot pair or count their
+ * argument against another, and keep dev's reading. */
+static bool in_by_quantile_head(ray_t* h, ray_t* p) {
+    if (!h || h->type != -RAY_SYM || (h->attrs & ATTR_QUOTED)) return false;
+    if (!p || p->type >= 0 || p->type == -RAY_SYM) return false;
+    ray_t* fn = agg_head_fn(h->i64);
+    return fn && fn->type == RAY_BINARY &&
+           ((const void*)(uintptr_t)fn->i64 == (const void*)ray_percentile_fn ||
+            (const void*)(uintptr_t)fn->i64 == (const void*)ray_quantile_fn);
+}
+
 /* `e`, a by: output, with the argument of each builtin aggregate that
  * holds such a membership read as one row through `one`, the argument's
  * helper calls written as their twins; `e` itself (retained) when none
@@ -33853,36 +33979,41 @@ static ray_t* in_by_walk(ray_t* e, ray_t* tbl, ray_t* one, int* n, int depth) {
     }
     ray_t** el = (ray_t**)ray_data(e);
     if (walk_keeps_form(el[0])) { ray_retain(e); return e; }
-    if (e->len == 2 && is_agg_expr(e)) {
+    /* an aggregate, its first argument the values: a second only for
+     * percentile and quantile with a literal probability, kept as written
+     * (with any other probability the planner already evaluates each
+     * group's call); any other aggregate of two arguments is left as on
+     * dev */
+    bool q3 = e->len == 3 && in_by_quantile_head(el[0], el[2]);
+    if ((e->len == 2 || q3) && is_agg_expr(e)) {
         int k = 0;
         ray_t* tw = in_lambda_walk(el[1], tbl, &k, 0, false);
         if (!tw || RAY_IS_ERR(tw)) return tw ? tw : ray_error("oom", NULL);
-        if (in_by_holds_member(tw, tbl, 0) && !one) {
+        /* a percentile or quantile of a membership, and only it, asks
+         * whether the query has rows to read */
+        bool member = in_by_holds_member(tw, tbl, 0) && (!q3 || in_by_quantile_rows(tbl));
+        if (member && !one) {
             /* inside a call the group evaluates on its own rows: the call
              * written, which it reads as the group's */
             if (tw == el[1]) { ray_release(tw); return (ray_retain(e), e); }
-            ray_t* out = in_by_list(el[0], tw, NULL);
+            ray_t* out = in_by_list(el[0], tw, e->len == 3 ? el[2] : NULL);
             ray_release(tw);
             if (out && !RAY_IS_ERR(out)) { out->attrs = e->attrs; (*n)++; }
             return out;
         }
-        if (in_by_holds_member(tw, tbl, 0)) {
+        if (member) {
             /* the output is such an aggregate or splits into them
              * (in_by_wraps): one pass over the group's rows */
-            ray_t* fast = in_by_one_pass(e, tw, tbl);
+            ray_t* fast = e->len == 2 ? in_by_one_pass(e, tw, tbl) : NULL;
             if (fast) {
                 ray_release(tw);
                 if (!RAY_IS_ERR(fast)) (*n)++;
                 return fast;
             }
-            ray_t* arg = ray_list_new(2);
-            if (arg && !RAY_IS_ERR(arg)) arg = ray_list_append(arg, one);
-            if (arg && !RAY_IS_ERR(arg)) arg = ray_list_append(arg, tw);
+            ray_t* arg = in_by_list(one, tw, NULL);
             ray_release(tw);
             if (!arg || RAY_IS_ERR(arg)) return arg ? arg : ray_error("oom", NULL);
-            ray_t* out = ray_list_new(2);
-            if (out && !RAY_IS_ERR(out)) out = ray_list_append(out, el[0]);
-            if (out && !RAY_IS_ERR(out)) out = ray_list_append(out, arg);
+            ray_t* out = in_by_list(el[0], arg, e->len == 3 ? el[2] : NULL);
             ray_release(arg);
             if (!out || RAY_IS_ERR(out)) return out ? out : ray_error("oom", NULL);
             out->attrs = e->attrs;
@@ -33897,9 +34028,9 @@ static ray_t* in_by_walk(ray_t* e, ray_t* tbl, ray_t* one, int* n, int depth) {
         if (!c || RAY_IS_ERR(c)) { if (out) ray_release(out); return c ? c : ray_error("oom", NULL); }
         if (!out && c != el[i]) {
             out = ray_list_new((int32_t)e->len);
-            for (int64_t j = 0; j < i && out && !RAY_IS_ERR(out); j++) out = ray_list_append(out, el[j]);
+            for (int64_t j = 0; j < i && out && !RAY_IS_ERR(out); j++) out = ray_list_append_take(out, el[j]);
         }
-        if (out && !RAY_IS_ERR(out)) out = ray_list_append(out, c);
+        if (out && !RAY_IS_ERR(out)) out = ray_list_append_take(out, c);
         ray_release(c);
         if (out && RAY_IS_ERR(out)) return out;
     }
@@ -33934,14 +34065,81 @@ static bool in_by_member_agg(ray_t* e, ray_t* tbl, bool under, int depth) {
     return false;
 }
 
+/* Does `e` call an aggregate anywhere? */
+static bool in_by_calls_agg(ray_t* e, int depth) {
+    if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len == 0 || depth > 32) return false;
+    if (is_agg_expr(e)) return true;
+    for (int64_t i = 0; i < e->len; i++)
+        if (in_by_calls_agg(((ray_t**)ray_data(e))[i], depth + 1)) return true;
+    return false;
+}
+
+/* `e` with the atom of each call of in or not-in written as its value
+ * when it is a call that reads no row, calls no aggregate and has no
+ * effect, as (as 'I32 4): the update's own evaluation under by: reads a
+ * literal atom as one value a group, and a call there as a value a row
+ * (#2287).  The atom is judged by its value: one the call does not give
+ * (an error other than oom, a vector) leaves the call as written.  `e` itself (retained)
+ * when nothing is written. */
+static ray_t* in_by_atom_values(ray_t* e, ray_t* tbl, int depth) {
+    if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len == 0 || depth > 32) {
+        if (e) ray_retain(e);
+        return e;
+    }
+    ray_t** el = (ray_t**)ray_data(e);
+    if (walk_keeps_form(el[0])) { ray_retain(e); return e; }
+    /* an aggregate of two arguments or more other than percentile or
+     * quantile with a literal probability, as top, wavg or wsum, keeps its
+     * atoms as written, as in a select (#2296) */
+    if (e->len >= 3 && is_agg_expr(e) && !in_by_quantile_head(el[0], e->len == 3 ? el[2] : NULL)) {
+        ray_retain(e);
+        return e;
+    }
+    bool member = e->len == 3 && el[0] && el[0]->type == -RAY_SYM &&
+                  ((in_atom_gate_mask() >> ((uint64_t)el[0]->i64 & 63)) & 1) && in_atom_head_fn(el[0], tbl);
+    ray_t* out = NULL;
+    for (int64_t i = 1; i < e->len; i++) {
+        ray_t* c = NULL;
+        ray_t* a = el[i];
+        if (member && i == 1 && a && a->type == RAY_LIST && !(a->attrs & ATTR_QUOTED) && a->len > 0 &&
+            !in_atom_reads_row(a, tbl, 0) && !in_by_calls_agg(a, 0) && query_expr_effect_free(a)) {
+            ray_t* v = ray_eval(a);
+            if (v && !RAY_IS_ERR(v) && v->type < 0 && v->type != -RAY_SYM) c = v;
+            else if (v && !RAY_IS_ERR(v) && v->type == -RAY_SYM) {
+                c = ray_sym(v->i64);             /* a symbol written quoted, not a name */
+                if (c && !RAY_IS_ERR(c)) c->attrs |= ATTR_QUOTED;
+                ray_release(v);
+            } else if (!v || (RAY_IS_ERR(v) && strcmp(ray_err_code(v), "oom") == 0)) {
+                if (out) ray_release(out);   /* out of memory: not the atom's answer */
+                return v ? v : ray_error("oom", NULL);
+            } else {
+                if (RAY_IS_ERR(v)) ray_error_free(v); else ray_release(v);
+                ray_clear_error_trace();
+            }
+        }
+        if (!c) c = in_by_atom_values(a, tbl, depth + 1);
+        if (!c || RAY_IS_ERR(c)) { if (out) ray_release(out); return c ? c : ray_error("oom", NULL); }
+        if (!out && c != a) {
+            out = ray_list_new((int32_t)e->len);
+            for (int64_t j = 0; j < i && out && !RAY_IS_ERR(out); j++) out = ray_list_append_take(out, el[j]);
+        }
+        if (out && !RAY_IS_ERR(out)) out = ray_list_append_take(out, c);
+        ray_release(c);
+        if (out && RAY_IS_ERR(out)) return out;
+    }
+    if (!out) { ray_retain(e); return e; }
+    out->attrs = e->attrs;
+    return out;
+}
+
 /* Does the update output `v` hold such an aggregate, builtin or not, with
  * no effect?  Its helper calls are read as their twins. */
-static bool in_by_update_output(ray_t* v, ray_t* tbl) {
-    if (!in_by_maybe(v, 0) || !query_expr_effect_free(v)) return false;
+static int in_by_update_output(ray_t* v, ray_t* tbl) {
+    if (!in_by_maybe(v, 0) || !query_expr_effect_free(v)) return 0;
     int n = 0;
     ray_t* tw = in_lambda_walk(v, tbl, &n, 0, false);
-    if (!tw || RAY_IS_ERR(tw)) { if (tw) ray_error_free(tw); return false; }
-    bool hit = in_by_member_agg(tw, tbl, false, 0);
+    if (!tw || RAY_IS_ERR(tw)) { if (tw) ray_error_free(tw); return -1; }   /* -1: oom */
+    int hit = in_by_member_agg(tw, tbl, false, 0);
     ray_release(tw);
     return hit;
 }
@@ -33951,14 +34149,16 @@ static bool in_by_update_output(ray_t* v, ray_t* tbl) {
  * over the groups' result, as (+ 1 (sum (in 'q y))), its helper calls
  * read as their twins?  Inside any other call the group evaluates the
  * call on its own rows, as written. */
-static bool in_by_wraps(ray_t* v, ray_t* tbl) {
-    if (!v || v->type != RAY_LIST || (v->attrs & ATTR_QUOTED) || v->len == 0) return false;
-    if (is_agg_expr(v)) return true;
+static int in_by_wraps(ray_t* v, ray_t* tbl) {
+    if (!v || v->type != RAY_LIST || (v->attrs & ATTR_QUOTED) || v->len == 0) return 0;
+    if (is_agg_expr(v)) return 1;
     int n = 0;
     ray_t* tw = in_lambda_walk(v, tbl, &n, 0, false);
-    if (!tw || RAY_IS_ERR(tw)) { if (tw) ray_error_free(tw); return true; }
-    bool split = is_decomposable_agg_compound(tw, tbl);
+    if (!tw || RAY_IS_ERR(tw)) { if (tw) ray_error_free(tw); return -1; }
+    g_agg_arith_oom = false;
+    int split = is_decomposable_agg_compound(tw, tbl);
     ray_release(tw);
+    if (g_agg_arith_oom) { g_agg_arith_oom = false; return -1; }   /* -1: oom */
     return split;
 }
 
@@ -33966,7 +34166,28 @@ static bool in_by_wraps(ray_t* v, ray_t* tbl) {
  * to be run again from the start, from: the table it gave here; NULL when
  * no output holds such an aggregate. */
 __attribute__((noinline, cold))
+static ray_t* query_in_by_impl(ray_t* dict, ray_t* tbl);
+
 static ray_t* query_in_by(ray_t* dict, ray_t* tbl) {
+    ray_t* was_w = g_in_by_where;
+    ray_t* was_d = g_in_by_dict;
+    int was_r = g_in_by_rows;
+    g_in_by_where = dict_get(dict, "where");
+    g_in_by_dict = dict;
+    g_in_by_rows = -1;
+    ray_t* r = query_in_by_impl(dict, tbl);
+    if (g_in_by_rows == 2) {          /* the where: ran out of memory */
+        if (r && !RAY_IS_ERR(r)) ray_release(r);
+        else if (r) ray_error_free(r);
+        r = ray_error("oom", NULL);
+    }
+    g_in_by_where = was_w;
+    g_in_by_dict = was_d;
+    g_in_by_rows = was_r;
+    return r;
+}
+
+static ray_t* query_in_by_impl(ray_t* dict, ray_t* tbl) {
     ray_t* keys = ray_dict_keys(dict);
     ray_t* vals = ray_dict_vals(dict);
     if (!keys || keys->type != RAY_SYM || !vals || vals->type != RAY_LIST) return NULL;
@@ -33983,21 +34204,21 @@ static ray_t* query_in_by(ray_t* dict, ray_t* tbl) {
         }
         int n = 0;
         ray_t* v = ((ray_t**)ray_data(vals))[i];
-        ray_t* w = in_by_walk(v, tbl, in_by_wraps(v, tbl) ? one : NULL, &n, 0);
+        int wraps = in_by_wraps(v, tbl);
+        if (wraps < 0) { ray_release(one); if (engine) ray_release(engine); return ray_error("oom", NULL); }
+        ray_t* w = in_by_walk(v, tbl, wraps ? one : NULL, &n, 0);
         if (!w || RAY_IS_ERR(w)) { ray_release(one); if (engine) ray_release(engine); return w ? w : ray_error("oom", NULL); }
         if (n == 0) { ray_release(w); continue; }
         if (!engine) { engine = dict; ray_retain(engine); }
         ray_t* k = ray_sym(kid);
-        engine = k && !RAY_IS_ERR(k) ? ray_dict_upsert(engine, k, w) : engine;
-        if (k) ray_release(k);
+        engine = query_dict_upsert_key(engine, k, w);
         ray_release(w);
         if (!engine || RAY_IS_ERR(engine)) { ray_release(one); return engine ? engine : ray_error("oom", NULL); }
     }
     if (one) ray_release(one);
     if (engine) {
         ray_t* kf = ray_sym(rid[0]);
-        engine = kf && !RAY_IS_ERR(kf) ? ray_dict_upsert(engine, kf, tbl) : engine;
-        if (kf) ray_release(kf);
+        engine = query_dict_upsert_key(engine, kf, tbl);
         if (!engine || RAY_IS_ERR(engine)) return engine ? engine : ray_error("oom", NULL);
     }
     return engine;
@@ -34917,14 +35138,11 @@ static ray_t* select_plan_row_globals(ray_t* dict, ray_t* tbl) {
         if (x) ray_release(x);
         if (!nv || RAY_IS_ERR(nv)) { ray_release(engine); engine = nv; break; }
         ray_t* k = ray_sym(kid);
-        engine = k && !RAY_IS_ERR(k) ? ray_dict_upsert(engine, k, nv) : engine;
-        if (k) ray_release(k);
+        engine = query_dict_upsert_key(engine, k, nv);
         ray_release(nv);
     }
-    ray_t* k_from = ray_sym(rid[0]);
-    if (engine && !RAY_IS_ERR(engine) && k_from && !RAY_IS_ERR(k_from))
-        engine = ray_dict_upsert(engine, k_from, base);
-    if (k_from) ray_release(k_from);
+    if (engine && !RAY_IS_ERR(engine))
+        engine = query_dict_upsert_key(engine, ray_sym(rid[0]), base);
     ray_release(base);
     return engine ? engine : ray_error("oom", NULL);
 }
@@ -49197,8 +49415,7 @@ static ray_t* update_count_atoms(ray_t* dict, ray_t** tblp, int64_t inplace_sym)
     if (!engine) return NULL;
     if (!RAY_IS_ERR(engine) && inplace_sym < 0) {
         ray_t* kf = ray_sym(select_clause_ids()[0]);
-        engine = kf && !RAY_IS_ERR(kf) ? ray_dict_upsert(engine, kf, tbl) : engine;
-        if (kf) ray_release(kf);
+        engine = query_dict_upsert_key(engine, kf, tbl);
     }
     ray_release(tbl);
     *tblp = NULL;
@@ -49219,8 +49436,7 @@ static ray_t* update_in_atoms(ray_t* dict, ray_t** tblp, int64_t inplace_sym) {
     if (!engine) return NULL;
     if (!RAY_IS_ERR(engine) && inplace_sym < 0) {
         ray_t* kf = ray_sym(select_clause_ids()[0]);
-        engine = kf && !RAY_IS_ERR(kf) ? ray_dict_upsert(engine, kf, tbl) : engine;
-        if (kf) ray_release(kf);
+        engine = query_dict_upsert_key(engine, kf, tbl);
     }
     ray_release(tbl);
     *tblp = NULL;
@@ -49241,8 +49457,7 @@ static ray_t* update_in_twins(ray_t* dict, ray_t** tblp, int64_t inplace_sym) {
     if (!engine) return NULL;
     if (!RAY_IS_ERR(engine) && inplace_sym < 0) {
         ray_t* kf = ray_sym(select_clause_ids()[0]);
-        engine = kf && !RAY_IS_ERR(kf) ? ray_dict_upsert(engine, kf, tbl) : engine;
-        if (kf) ray_release(kf);
+        engine = query_dict_upsert_key(engine, kf, tbl);
     }
     ray_release(tbl);
     *tblp = NULL;
@@ -49347,7 +49562,9 @@ static __attribute__((noinline, cold)) ray_t* update_in_by_run(ray_t* dict, ray_
         if (update_clause_key(rid, kid)) continue;
         nout++;
         ray_t* v = ((ray_t**)ray_data(vals))[i];
-        if (!in_by_update_output(v, tbl)) continue;
+        int hit = in_by_update_output(v, tbl);
+        if (hit < 0) { err = ray_error("oom", NULL); break; }
+        if (!hit) continue;
         ray_t* col = NULL;
         ray_t* h = ((ray_t**)ray_data(v))[0];
         if (is_agg_expr(v) || head_calls_user_fn(h)) {
@@ -49365,8 +49582,8 @@ static __attribute__((noinline, cold)) ray_t* update_in_by_run(ray_t* dict, ray_
         }
         if (col) {
             if (!cols) { cols = ray_list_new(4); kids = ray_vec_new(RAY_I64, 4); }
-            if (cols && !RAY_IS_ERR(cols)) cols = ray_list_append(cols, col);
-            if (kids && !RAY_IS_ERR(kids)) kids = ray_vec_append(kids, &kid);
+            if (cols && !RAY_IS_ERR(cols)) cols = ray_list_append_take(cols, col);
+            if (kids && !RAY_IS_ERR(kids)) kids = ray_vec_append_take(kids, &kid);
             ray_release(col);
             if (!cols || RAY_IS_ERR(cols) || !kids || RAY_IS_ERR(kids))
                 err = cols && RAY_IS_ERR(cols) ? cols : kids && RAY_IS_ERR(kids) ? kids : ray_error("oom", NULL);
@@ -49377,11 +49594,14 @@ static __attribute__((noinline, cold)) ray_t* update_in_by_run(ray_t* dict, ray_
         int n = 0;
         ray_t* tw = in_lambda_walk(v, tbl, &n, 0, false);
         if (!tw || RAY_IS_ERR(tw)) { err = tw ? tw : ray_error("oom", NULL); break; }
+        ray_t* av = in_by_atom_values(tw, tbl, 0);
+        ray_release(tw);
+        if (!av || RAY_IS_ERR(av)) { err = av ? av : ray_error("oom", NULL); break; }
+        tw = av;
         if (tw == v) { ray_release(tw); continue; }
         if (!engine) { engine = dict; ray_retain(engine); }
         ray_t* ks = ray_sym(kid);
-        engine = ks && !RAY_IS_ERR(ks) ? ray_dict_upsert(engine, ks, tw) : engine;
-        if (ks) ray_release(ks);
+        engine = query_dict_upsert_key(engine, ks, tw);
         ray_release(tw);
         if (!engine || RAY_IS_ERR(engine)) { err = engine ? engine : ray_error("oom", NULL); engine = NULL; }
     }
@@ -49440,9 +49660,13 @@ static __attribute__((noinline, cold)) ray_t* update_in_by_run(ray_t* dict, ray_
             work = ray_table_add_col(work, pid, cv[j]);
             ray_t* ks = ray_sym(kv[j]);
             ray_t* ps = ray_sym(pid);
-            eng = ks && !RAY_IS_ERR(ks) && ps && !RAY_IS_ERR(ps) ? ray_dict_upsert(eng, ks, ps) : eng;
-            if (ks) ray_release(ks);
-            if (ps) ray_release(ps);
+            if (ps && !RAY_IS_ERR(ps)) {
+                eng = query_dict_upsert_key(eng, ks, ps);
+                ray_release(ps);
+            } else {
+                if (ks && RAY_IS_ERR(ks)) ray_error_free(ks); else if (ks) ray_release(ks);
+                eng = query_dict_upsert_key(eng, ps, NULL);
+            }
         }
         if (!work || RAY_IS_ERR(work) || !eng || RAY_IS_ERR(eng)) {
             r = work && RAY_IS_ERR(work) ? work : eng && RAY_IS_ERR(eng) ? eng : ray_error("oom", NULL);
@@ -49640,8 +49864,8 @@ static ray_t* update_by_group_values(ray_t* tbl, ray_t* by_expr, ray_t* expr,
                 split_push(kv, &vl, &nk, rid[0], tbl) && split_push(kv, &vl, &nk, rid[2], by_expr) &&
                 split_push(kv, &vl, &nk, hid, expr);
     if (!good) {
-        if (kv && !RAY_IS_ERR(kv)) ray_release(kv);
-        if (vl && !RAY_IS_ERR(vl)) ray_release(vl);
+        if (kv && RAY_IS_ERR(kv)) ray_error_free(kv); else if (kv) ray_release(kv);
+        if (vl && RAY_IS_ERR(vl)) ray_error_free(vl); else if (vl) ray_release(vl);
         return strict ? ray_error("oom", NULL) : NULL;
     }
     ray_t* d = ray_dict_new(kv, vl);

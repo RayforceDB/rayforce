@@ -1,0 +1,95 @@
+;; Under by:, a call that splits whole into aggregates of an atom's
+;; membership answers each group's direct call in an update as in a
+;; select, however the atom is spelled (#2287).  The update read a cast
+;; atom, (as 'I32 4), as one membership a row and summed the group's rows:
+;; (- 10 (sum (in (as 'I32 4) j))) was [8 8 8 8 10].  A two-argument
+;; aggregate, percentile or quantile, reads the membership as one row too:
+;; the select answered the membership over the whole table, [1.0 1.0 1.0],
+;; and the update took the select's.
+
+(set T (table [k j y] (list ['a 'a 'b 'b 'c] [4 0 4 4 7] ['p 'q 'q 'q 'p])))
+(set A 4)
+
+;; the direct call per group: a [4 0], b [4 4], c [7]
+(- 10 (sum (in (as 'I32 4) [4 0]))) -- 9
+(- 10 (sum (in (as 'I32 4) [7]))) -- 10
+(percentile (in 4 [7]) 50) -- 0.0
+
+;; a cast atom, in an update and a select
+(at (update {r: (- 10 (sum (in (as 'I32 4) j))) from: T by: k}) 'r) -- [9 9 9 9 10]
+(at (select {r: (- 10 (sum (in (as 'I32 4) j))) from: T by: k}) 'r) -- [9 9 10]
+(at (update {r: (- 10 (sum (in (as 'I16 4) j))) from: T by: k}) 'r) -- [9 9 9 9 10]
+(at (update {r: (- 10 (sum (in (as 'F64 4) j))) from: T by: k}) 'r) -- [9 9 9 9 10]
+(at (update {r: (- 10 (sum (in (as 'I64 4.0) j))) from: T by: k}) 'r) -- [9 9 9 9 10]
+(at (update {r: (- 10 (sum (in (as 'I32 (+ 2 2)) j))) from: T by: k}) 'r) -- [9 9 9 9 10]
+(at (update {r: (- 10 (count (in (as 'I32 4) j))) from: T by: k}) 'r) -- [9 9 9 9 9]
+(at (update {r: (- 10 (sum (not-in (as 'I32 4) j))) from: T by: k}) 'r) -- [10 10 10 10 9]
+(at (update {r: (- 10 (avg (in (as 'I32 4) j))) from: T by: k}) 'r) -- [9.0 9.0 9.0 9.0 10.0]
+(at (update {r: (- (sum (in (as 'I32 4) j)) (count j)) from: T by: k}) 'r) -- [-1 -1 -1 -1 -1]
+(at (update {r: (- 10 (sum (in (as 'SYM "q") y))) from: T by: k}) 'r) -- [9 9 9 9 10]
+
+;; the other spellings answered so already, and still do
+(at (update {r: (- 10 (sum (in 4 j))) from: T by: k}) 'r) -- [9 9 9 9 10]
+(at (update {r: (- 10 (sum (in (+ 0 4) j))) from: T by: k}) 'r) -- [9 9 9 9 10]
+(at (update {r: (- 10 (sum (in (first [4]) j))) from: T by: k}) 'r) -- [9 9 9 9 10]
+(at (update {r: (- 10 (sum (in A j))) from: T by: k}) 'r) -- [9 9 9 9 10]
+(at (update {r: (- 10 (sum (in (abs -4) j))) from: T by: k}) 'r) -- [9 9 9 9 10]
+(at (update {r: (- 10 (sum (in (quote q) y))) from: T by: k}) 'r) -- [9 9 9 9 10]
+
+;; beside a row column the update keeps its own evaluation
+(at (update {r: (- j (sum (in (as 'I32 4) j))) from: T by: k}) 'r) -- [3 -1 3 3 7]
+
+;; a named in-place target
+(set Tn T)
+(update {r: (- 10 (sum (in (as 'I32 4) j))) from: 'Tn by: k})
+(at Tn 'r) -- [9 9 9 9 10]
+
+;; percentile and quantile, the probability as written
+(at (select {r: (percentile (in 4 j) 50) from: T by: k}) 'r) -- [1.0 1.0 0.0]
+(at (update {r: (percentile (in 4 j) 50) from: T by: k}) 'r) -- [1.0 1.0 1.0 1.0 0.0]
+(at (select {r: (percentile (in 'q y) 0.5) from: T by: k}) 'r) -- [1.0 1.0 0.0]
+(at (select {r: (quantile (in 4 j) 0.5) from: T by: k}) 'r) -- [1.0 1.0 0.0]
+(at (update {r: (quantile (in 4 j) 0.5) from: T by: k}) 'r) -- [1.0 1.0 1.0 1.0 0.0]
+(at (select {r: (- 1 (percentile (in 4 j) 50)) from: T by: k}) 'r) -- [0.0 0.0 1.0]
+(at (select {r: (percentile (in (as 'I32 4) j) 50) from: T by: k}) 'r) -- [1.0 1.0 0.0]
+
+;; a probability given by a name already took each group's call, and
+;; over no groups its column keeps the type it had: an empty LIST, as the
+;; written forms give; with a literal it is F64, as on dev
+(set P 50)
+(at (select {r: (percentile (in 4 j) P) from: T by: k}) 'r) -- [1.0 1.0 0.0]
+(type (at (select {r: (percentile (in 4 j) P) from: (take T 0) by: k}) 'r)) -- 'LIST
+(type (at (select {r: (percentile (in 4 j) 50) from: (take T 0) by: k}) 'r)) -- 'F64
+
+;; over no rows, or a where: that keeps none, nothing is evaluated ahead:
+;; the atom is read as written, the column keeps the type it has, and an
+;; effect runs as often as on dev
+(type (at (select {r: (percentile (in (first [4]) j) 50) from: (take T 0) by: k}) 'r)) -- 'LIST
+(type (at (select {r: (percentile (in (first [4]) j) 50) from: T where: (> j 100) by: k}) 'r)) -- 'LIST
+(type (at (select {r: (quantile (in (at [4 5] 0) j) 0.5) from: T where: (> j 100) by: k}) 'r)) -- 'LIST
+(type (at (select {r: (percentile (in (as 'SYM "p") y) 50) from: T where: (> j 100) by: k}) 'r)) -- 'LIST
+(type (at (select {r: (percentile (in (max j) j) 50) from: (take T 0) by: k}) 'r)) -- 'LIST
+(set cnt 0)
+(set EF (fn [] (set cnt (+ cnt 1)) 4))
+(count (at (select {r: (percentile (in (EF) j) 50) from: T where: (> j 100) by: k}) 'r)) -- 0
+cnt -- 1
+(at (select {r: (percentile (in 4 j) 50) from: T where: (> j 0) by: k}) 'r) -- [1.0 1.0 0.0]
+
+;; the other aggregates of two arguments are not rewritten: as on dev,
+;; apart from each group's direct call (#2296)
+(at (select {r: (wavg (in 4 j) j) from: T by: k}) 'r) -- [2.0 4.0 7.0]
+(at (select {r: (top (in 4 j) 1) from: T by: k}) 'r) -- (list [true] [true] [true])
+(at (update {r: (wsum (in 4 j) j) from: T by: k}) 'r) -- [4.0 4.0 8.0 8.0 7.0]
+
+;; nor is an atom of theirs read ahead in an update: an if is evaluated
+;; with each group's call, as on dev
+(at (update {r: (top (in (if true 4 5) j) 1) from: T by: k}) 'r) -- [true true true true false]
+(at (update {r: (bot (in (if true 4 5) j) 1) from: T by: k}) 'r) -- [true true true true false]
+(at (update {r: (wavg j (in (if true 4 5) j)) from: T by: k}) 'r) -- [1.0 1.0 1.0 1.0 1.0]
+(at (update {r: (wsum j (in (if true 4 5) j)) from: T by: k}) 'r) -- [4.0 4.0 8.0 8.0 7.0]
+
+;; an aggregate over a constant set is a constant's, spread over the
+;; group's rows as (sum true) is: no column, no membership to read
+(at (select {r: (sum true) from: T by: k}) 'r) -- [2 2 1]
+(at (select {r: (sum (in 3 [1 2 3])) from: T by: k}) 'r) -- [2 2 1]
+(at (update {r: (sum (in 3 [1 2 3])) from: T by: k}) 'r) -- [2 2 2 2 1]
