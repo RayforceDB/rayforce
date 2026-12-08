@@ -41883,11 +41883,6 @@ static int8_t prune_if_projection(ray_t* e, ray_t* tbl, int* budget, int depth) 
     return (a && a == prune_if_projection(el[3], tbl, budget, depth + 1)) ? a : 0;
 }
 
-/* Under by:, an atom's membership in a column, (in a c) or (not-in a c)
- * by the function its head holds, `a` reading no row and `c` elementwise:
- * the argument of an aggregate that query_in_by reads as each group's one
- * row over the rows the where keeps (#2238), so no row of a partition the
- * where rules out (#2304). */
 /* The atom of such a membership, proven to read the same over the
  * partitions the where keeps as over all of them: a literal, a quoted
  * symbol that is no column, a name bound to an atom, or an aggregate of a
@@ -41915,6 +41910,11 @@ static bool prune_in_by_atom(ray_t* a, ray_t* tbl) {
     return slot && !RAY_IS_ERR(slot);
 }
 
+/* Under by:, an atom's membership in a column, (in a c) or (not-in a c)
+ * by the function its head holds, `a` reading no row and `c` elementwise:
+ * the argument of an aggregate that query_in_by reads as each group's one
+ * row over the rows the where keeps (#2238), so no row of a partition the
+ * where rules out (#2304). */
 static bool prune_in_by_member(ray_t* a, ray_t* tbl) {
     if (!a || a->type != RAY_LIST || (a->attrs & ATTR_QUOTED) || a->len != 3) return false;
     ray_t** al = (ray_t**)ray_data(a);

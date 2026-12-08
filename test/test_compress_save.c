@@ -5195,6 +5195,13 @@ static test_result_t test_select_parted_in_by_where_prunes(void) {
     PASS();
 }
 
+/* The names test_select_parted_in_by_prunes binds, unbound. */
+static void in_by_prunes_unbind(void) {
+    ray_env_set(ray_sym_intern("_pm_pp", 6), NULL);
+    ray_env_set(ray_sym_intern("_pm_w", 5), NULL);
+    ray_env_set(ray_sym_intern("_pm_w2", 6), NULL);
+}
+
 /* Under by:, an aggregate of an atom's membership in a column prunes the
  * partitions its where: rules out, as the plain aggregate does (#2304):
  * one prune run of the select, two partitions dropped for one kept date.
@@ -5205,24 +5212,26 @@ static test_result_t test_select_parted_in_by_where_prunes(void) {
  * whose atom may read the table's row count (an aggregate of a global
  * vector: as long as the table, it answers; as long as the pruned table,
  * it raises length, as dev does), and one beside an output reading a
- * global vector; an aggregate of a column prunes.  Each answer, or error,
- * equals the select with pruning off, (or false p p), and the flat
+ * global vector; an aggregate of a column prunes.  A where: that keeps no
+ * partition drops all three and answers an empty table.  Each answer, or
+ * error, equals the select with pruning off, (or false p p), and the flat
  * table's. */
 static test_result_t test_select_parted_in_by_prunes(void) {
-    static const struct { const char* pred; const char* by; const char* outputs; uint64_t runs, pruned; } cases[] = {
-        { "(== date 2024.01.02)", "act", "s:(sum (in 7 g))", 1, 2 },
-        { "(== date 2024.01.02)", "act", "s:(med (in 7 g))", 1, 2 },
-        { "(== date 2024.01.02)", "act", "s:(percentile (in 7 g) 50)", 2, 3 },
-        { "(== date 2024.01.02)", "act", "s:(count (in 9 g)) t:(avg (not-in 8 g))", 1, 2 },
-        { "(== date 2024.01.02)", "g", "s:(sum (in 'New act)) m:(sum qty)", 1, 2 },
-        { "(>= date 2024.01.02)", "act", "s:(sum (in 7 g)) f:(first (in 8 g))", 1, 1 },
-        { "(and (== date 2024.01.03) (> x 0))", "act", "s:(max (in 9 g))", 1, 2 },
-        { "(== date 2024.01.02)", "act", "s:(sum (in 7 g)) p:(percentile (in 7 g) _pm_pp)", 0, 0 },
-        { "(== date 2024.01.02)", "act", "s:(sum (+ 1 (in 7 g)))", 0, 0 },
-        { "(== date 2024.01.02)", "act", "s:(sum (in (max g) g))", 1, 2 },
-        { "(== date 2024.01.02)", "act", "s:(sum (in (max _pm_w) g))", 0, 0 },
-        { "(== date 2024.01.02)", "act", "s:(sum (in (max _pm_w2) g))", 0, 0 },
-        { "(== date 2024.01.02)", "act", "s:(sum (in 7 g)) w:(sum (+ x _pm_w))", 0, 0 },
+    static const struct { const char* pred; const char* by; const char* outputs; uint64_t runs, pruned; bool empty; } cases[] = {
+        { "(== date 2024.01.02)", "act", "s:(sum (in 7 g))", 1, 2, false },
+        { "(== date 2024.01.02)", "act", "s:(med (in 7 g))", 1, 2, false },
+        { "(== date 2024.01.02)", "act", "s:(percentile (in 7 g) 50)", 2, 3, false },
+        { "(== date 2024.01.02)", "act", "s:(count (in 9 g)) t:(avg (not-in 8 g))", 1, 2, false },
+        { "(== date 2024.01.02)", "g", "s:(sum (in 'New act)) m:(sum qty)", 1, 2, false },
+        { "(>= date 2024.01.02)", "act", "s:(sum (in 7 g)) f:(first (in 8 g))", 1, 1, false },
+        { "(and (== date 2024.01.03) (> x 0))", "act", "s:(max (in 9 g))", 1, 2, false },
+        { "(== date 2024.01.02)", "act", "s:(sum (in 7 g)) p:(percentile (in 7 g) _pm_pp)", 0, 0, false },
+        { "(== date 2024.01.02)", "act", "s:(sum (+ 1 (in 7 g)))", 0, 0, false },
+        { "(== date 2024.01.02)", "act", "s:(sum (in (max g) g))", 1, 2, false },
+        { "(== date 2024.01.02)", "act", "s:(sum (in (max _pm_w) g))", 0, 0, false },
+        { "(== date 2024.01.02)", "act", "s:(sum (in (max _pm_w2) g))", 0, 0, false },
+        { "(== date 2024.01.02)", "act", "s:(sum (in 7 g)) w:(sum (+ x _pm_w))", 0, 0, false },
+        { "(== date 2030.01.01)", "act", "s:(sum (in 7 g))", 1, 3, true },   /* keeps no partition */
     };
     char root[256];
     snprintf(root, sizeof root, "%s/in_by_prunes", ray_test_tmp(CS_TMP));
@@ -5253,7 +5262,7 @@ static test_result_t test_select_parted_in_by_prunes(void) {
         ray_t* f = ray_eval_str(flat);
         bool counted = runs1 - runs0 == cases[i].runs && parts1 - parts0 == cases[i].pruned &&
                        runs2 == runs1 && parts2 == parts1;
-        bool values = r && !RAY_IS_ERR(r) && r->type == RAY_TABLE && ray_table_nrows(r) > 0 &&
+        bool values = r && !RAY_IS_ERR(r) && r->type == RAY_TABLE && (ray_table_nrows(r) > 0) != cases[i].empty &&
                       t29_same(r, u) && t29_same(r, f);
         /* or the same error from all three */
         if (r && RAY_IS_ERR(r) && u && RAY_IS_ERR(u) && f && RAY_IS_ERR(f))
@@ -5261,16 +5270,14 @@ static test_result_t test_select_parted_in_by_prunes(void) {
         drop_out(r); drop_out(u); drop_out(f);
         if (!values || !counted) {
             pdb_mix_unbind();
-            ray_env_set(ray_sym_intern("_pm_pp", 6), NULL);
+            in_by_prunes_unbind();
             TEST_ASSERT_FMT(values && counted, "case %zu: values=%d pruned %llu in %llu runs, want %llu in %llu: %s",
                             i, (int)values, (unsigned long long)(parts1 - parts0), (unsigned long long)(runs1 - runs0),
                             (unsigned long long)cases[i].pruned, (unsigned long long)cases[i].runs, q);
         }
     }
     pdb_mix_unbind();
-    ray_env_set(ray_sym_intern("_pm_pp", 6), NULL);
-    ray_env_set(ray_sym_intern("_pm_w", 5), NULL);
-    ray_env_set(ray_sym_intern("_pm_w2", 6), NULL);
+    in_by_prunes_unbind();
     PASS();
 }
 
