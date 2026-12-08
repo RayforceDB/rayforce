@@ -65,4 +65,6 @@ cnt -- 3
 (set L (list (fn [z] z)))
 (at (select {r: (in ((at L 0) 1) n) from: t}) 'r) -- (at (select {r: (in 1 n) from: t}) 'r)
 (at (update {r: (in ((at L 0) 1) n) from: t}) 'r) -- (at (update {r: (in 1 n) from: t}) 'r)
-(at (select {r: (count (in ((fn [z] z) 1) n)) by: k from: t}) 'r) -- [2 1]
+;; under by: an aggregate of the membership is each group's own, read as
+;; one row (#2238)
+(at (select {r: (count (in ((fn [z] z) 1) n)) by: k from: t}) 'r) -- [1 1]

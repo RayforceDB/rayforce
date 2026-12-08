@@ -97,7 +97,9 @@ cnt -- 3
 cnt -- 30
 (at (select {r: ((fn [v] ((fn [w] (in w s)) v)) 'x) from: t}) 'r) -- [true]
 ((fn [z] (at (select {r: ((fn [v] (in v z)) 'x) from: t}) 'r)) ['x]) -- [true true true]
-(at (select {r: (count ((fn [v] (in v s)) 'x)) by: k from: t}) 'r) -- [2 1]
+;; under by: an aggregate of the membership is each group's own, read as
+;; one row (#2238)
+(at (select {r: (count ((fn [v] (in v s)) 'x)) by: k from: t}) 'r) -- [1 1]
 ;; a written in keeps its answer, an aggregate with an effect after another
 ;; output included
 (set cnt 0)

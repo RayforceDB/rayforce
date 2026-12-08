@@ -76,15 +76,17 @@ cnt -- 5
 (at (select {r: (d0) from: Tk}) 'r) -- [3 1 4 1]
 ;; a named helper with no parameters whose body calls in is written as its
 ;; twin (#2062): one value over the kept rows, as in written in place is
-;; (#2008).  Under by:, inside an aggregate, it answers as before, not the
-;; type error of one value indexed per group.
+;; (#2008).  Under by:, inside an aggregate, it is each group's own
+;; membership, read as one row, as the direct call over the group's rows
+;; gives it and as in written in place does there (#2238).
 (set g0 (fn [] (in 'q y)))
 (at (select {r: (g0) from: Tk}) 'r) -- [true true true true]
 (at (select {r: (g0) from: Tk}) 'r) -- (at (select {r: (in 'q y) from: Tk}) 'r)
 (at (select {r: (g0) from: Tk where: (> i 1)}) 'r) -- [false false]
 (at (select {r: (g0) from: Tk where: (> i 9)}) 'r) -- (at (select {r: (in 'q y) from: Tk where: (> i 9)}) 'r)
-(at (select {r: (count (g0)) from: Tk by: k}) 'r) -- [2 2]
-(at (select {r: (sum (g0)) from: Tk by: k}) 'r) -- [0 2]
+(at (select {r: (count (g0)) from: Tk by: k}) 'r) -- [1 1]
+(at (select {r: (sum (g0)) from: Tk by: k}) 'r) -- [0 1]
+(at (select {r: (sum (g0)) from: Tk by: k}) 'r) -- (at (select {r: (sum (in 'q y)) from: Tk by: k}) 'r)
 ;; a named helper with no parameters whose body is a running call, such as
 ;; prior, answers as its twin with one parameter and its body, over the
 ;; whole column (#2142)

@@ -1,0 +1,202 @@
+;; Under by:, an aggregate of an atom's membership in a column is each
+;; group's own membership, as the direct call over the group's rows gives
+;; it, on every spelling, in a select and an update (#2238).  A builtin
+;; aggregate reads it as one row, in the column type it has over any other
+;; argument; a user aggregate is called with the value itself.  The select
+;; read the membership over the whole table and spread it over the rows,
+;; (sum (in 'q y)) [2 3]; the update's written call already answered per
+;; group, its other spellings spread each group's.
+
+(set Tk (table [i y k] (list [3 1 4 1 5] ['p 'q 'p 'q 'q] [1 2 1 2 2])))
+(set T0 (take Tk 0))
+(set U (fn [v] (sum v)))
+(set g0 (fn [] (in 'q y)))
+(set g1 (fn [v] (in v y)))
+(set gg0 (fn [] (g0)))
+(set gg1 (fn [v] (g1 v)))
+(set h0 (fn [] (not-in 'q y)))
+
+;; the direct call per group: [p p] and [q q q]
+(sum (in 'q ['p 'p])) -- false
+(sum (in 'q ['q 'q 'q])) -- true
+(count (in 'q ['q 'q 'q])) -- 1
+
+;; select by:, every spelling
+(at (select {r: (sum (in 'q y)) from: Tk by: k}) 'r) -- [0 1]
+(type (at (select {r: (sum (in 'q y)) from: Tk by: k}) 'r)) -- 'I64
+(at (select {r: (sum ((fn [] (in 'q y)))) from: Tk by: k}) 'r) -- [0 1]
+(at (select {r: (sum (g0)) from: Tk by: k}) 'r) -- [0 1]
+(at (select {r: (sum (g1 'q)) from: Tk by: k}) 'r) -- [0 1]
+(at (select {r: (sum (gg0)) from: Tk by: k}) 'r) -- [0 1]
+(at (select {r: (sum (gg1 'q)) from: Tk by: k}) 'r) -- [0 1]
+(at (select {r: (sum (in ((fn [z] z) 'q) y)) from: Tk by: k}) 'r) -- [0 1]
+(set mk (fn [a] (fn [] (in a y))))
+(set gc (mk 'q))
+(at (select {r: (sum (gc)) from: Tk by: k}) 'r) -- [0 1]
+
+;; each builtin aggregate in its own column type, a user aggregate as called
+(at (select {r: (count (in 'q y)) from: Tk by: k}) 'r) -- [1 1]
+(at (select {r: (first (in 'q y)) from: Tk by: k}) 'r) -- [false true]
+(at (select {r: (max (g1 'q)) from: Tk by: k}) 'r) -- [false true]
+(at (select {r: (avg (in 'q y)) from: Tk by: k}) 'r) -- [0.0 1.0]
+(at (select {r: (U (in 'q y)) from: Tk by: k}) 'r) -- [false true]
+(at (select {r: (U (g0)) from: Tk by: k}) 'r) -- [false true]
+(at (select {r: (+ 1 (sum (in 'q y))) from: Tk by: k}) 'r) -- [1 2]
+
+;; not-in, and an atom no row holds
+(at (select {r: (sum (not-in 'q y)) from: Tk by: k}) 'r) -- [1 0]
+(at (select {r: (sum (h0)) from: Tk by: k}) 'r) -- [1 0]
+(at (select {r: (sum (in 'z y)) from: Tk by: k}) 'r) -- [0 0]
+(at (select {r: (count (not-in 'z y)) from: Tk by: k}) 'r) -- [1 1]
+
+;; under where:, each group's kept rows: [p p] and [q]
+(at (select {r: (sum (in 'q y)) from: Tk by: k where: (> i 1)}) 'r) -- [0 1]
+(at (select {r: (sum (g1 'q)) from: Tk by: k where: (> i 1)}) 'r) -- [0 1]
+
+;; a computed key: [p p q] and [q q] both hold q
+(at (select {r: (sum (in 'q y)) from: Tk by: (> i 2)}) 'r) -- [1 1]
+
+;; update by: the select's value written to each group's rows
+(at (update {r: (sum (in 'q y)) from: Tk by: k}) 'r) -- [0 1 0 1 1]
+(at (update {r: (sum (g0)) from: Tk by: k}) 'r) -- [0 1 0 1 1]
+(at (update {r: (sum ((fn [] (in 'q y)))) from: Tk by: k}) 'r) -- [0 1 0 1 1]
+(at (update {r: (count (g1 'q)) from: Tk by: k}) 'r) -- [1 1 1 1 1]
+(at (update {r: (U (in 'q y)) from: Tk by: k}) 'r) -- [false true false true true]
+(at (update {r: (U (g1 'q)) from: Tk by: k}) 'r) -- [false true false true true]
+(at (update {r: (sum (gc)) from: Tk by: k}) 'r) -- [0 1 0 1 1]
+
+;; every builtin aggregate, an integer column, and the atom of another
+;; type, which the group's own evaluation reads
+(at (select {r: (last (in 'q y)) from: Tk by: k}) 'r) -- [false true]
+(at (select {r: (any (in 'q y)) from: Tk by: k}) 'r) -- [false true]
+(at (select {r: (all (not-in 'q y)) from: Tk by: k}) 'r) -- [true false]
+(at (select {r: (avg (not-in 'q y)) from: Tk by: k}) 'r) -- [1.0 0.0]
+(at (select {r: (sum (in 4 i)) from: Tk by: k}) 'r) -- [1 0]
+(at (select {r: (sum (in 4.0 i)) from: Tk by: k}) 'r) -- (at (select {r: (sum (in 4 i)) from: Tk by: k}) 'r)
+(at (select {r: (count (in 4 i)) from: Tk by: k where: (> i 3)}) 'r) -- [1 1]
+
+;; a float column with -0.0 and a null, a number of another type, a text
+;; column and a boolean one, each group's own
+(set Tx (table [k x s b] (list [1 2 1 2 2] [1.5 -0.0 2.0 1.5 0Nf] ["a" "b" "a" "" "c"] [true false true false false])))
+(at (select {r: (sum (in 0.0 x)) from: Tx by: k}) 'r) -- [0 1]
+(at (select {r: (sum (in 2 x)) from: Tx by: k}) 'r) -- [1 0]
+(at (select {r: (first (not-in 1.5 x)) from: Tx by: k}) 'r) -- [false false]
+(at (select {r: (sum (in "a" s)) c: (count (in "a" s)) from: Tx by: k}) 'r) -- [1 0]
+(at (select {r: (avg (in true b)) from: Tx by: k}) 'r) -- [1.0 0.0]
+(at (update {r: (sum (in "b" s)) from: Tx by: k}) 'r) -- [0 1 0 1 1]
+
+;; an update by: with other outputs: each in its place, a column it names
+;; in that column's type, new ones in the order written
+(cols (update {a: (sum i) r: (sum (in 'q y)) b: (+ i 1) from: Tk by: k})) -- ['i 'y 'k 'a 'r 'b]
+(at (update {a: (sum i) r: (sum (in 'q y)) from: Tk by: k}) 'a) -- [7 7 7 7 7]
+(at (update {a: (sum i) r: (sum (in 'q y)) b: (+ i 1) from: Tk by: k}) 'b) -- [4 2 5 2 6]
+(at (update {i: (sum (in 'q y)) a: (count y) from: Tk by: k}) 'i) -- [0 1 0 1 1]
+(at (update {r: (sum (in 'q y)) a: (avg i) from: Tk by: k}) 'r) -- [0 1 0 1 1]
+(at (update {r: (sum (in 'q y)) c: (count 7) from: Tk by: k}) 'c) -- [1 1 1 1 1]
+(at (update {r: (sum (g0)) c: (count 7) from: Tk by: k}) 'r) -- [0 1 0 1 1]
+(at (update {r: (sum (not-in 'q y)) c: (count 7) from: Tk by: k}) 'r) -- [1 0 1 0 0]
+
+;; the same on a named table, updated in place
+(set Tn Tk)
+(update {r: (sum (in 'q y)) c: (count 7) from: 'Tn by: k}) -- 'Tn
+(at Tn 'r) -- [0 1 0 1 1]
+(at Tn 'c) -- [1 1 1 1 1]
+(set Tn Tk)
+(update {r: (sum (g0)) b: (+ i 1) from: 'Tn by: k}) -- 'Tn
+(cols Tn) -- ['i 'y 'k 'r 'b]
+(at Tn 'r) -- [0 1 0 1 1]
+(set Tn Tk)
+(update {i: (sum (g0)) c: (count 7) from: 'Tn by: k}) -- 'Tn
+(at Tn 'i) -- [0 1 0 1 1]
+(cols Tn) -- ['i 'y 'k 'c]
+(set Tn Tk)
+(update {r: (sum (in 'q y)) from: 'Tn by: k}) -- 'Tn
+(at Tn 'r) -- [0 1 0 1 1]
+(at Tk 'i) -- [3 1 4 1 5]
+
+;; past 64 outputs, a later one still writes the column it names in place
+(set Tw (table [i y k] (list [3 1 4 1 5] ['p 'q 'p 'q 'q] [1 2 1 2 2])))
+(set W (eval (parse (concat "(update {" (concat (str-join (map (fn [j] (concat "o" (concat (as 'STR j) ": (sum (in 'q y))"))) (til 70)) " ") " i: (sum (g0)) from: Tw by: k})")))))
+(count (cols W)) -- 73
+(at W 'i) -- [0 1 0 1 1]
+(first (cols W)) -- 'i
+
+;; take, asc, desc and nearest are columns an update writes, beside such
+;; an output: new, and existing on a value and on a named table
+(set Tq (table [i y k take asc] (list [3 1 4 1 5] ['p 'q 'p 'q 'q] [1 2 1 2 2] [9 9 9 9 9] [8 8 8 8 8])))
+(set Uq (update {r: (sum (in 'q y)) take: (count i) asc: (sum i) from: Tq by: k}))
+(at Uq 'take) -- [2 3 2 3 3]
+(at Uq 'asc) -- [7 7 7 7 7]
+(at Uq 'r) -- [0 1 0 1 1]
+(set Uq (update {r: (sum (g0)) desc: (count i) nearest: (+ i 1) take: (sum i) from: Tk by: k}))
+(cols Uq) -- ['i 'y 'k 'r 'desc 'nearest 'take]
+(at Uq 'desc) -- [2 3 2 3 3]
+(at Uq 'nearest) -- [4 2 5 2 6]
+(at Uq 'take) -- [7 7 7 7 7]
+(update {r: (sum (in 'q y)) take: (count i) desc: (sum i) from: 'Tq by: k}) -- 'Tq
+(at Tq 'take) -- [2 3 2 3 3]
+(at Tq 'desc) -- [7 7 7 7 7]
+(at Tq 'asc) -- [8 8 8 8 8]
+(at Tq 'r) -- [0 1 0 1 1]
+
+;; over a parted and a splayed table, as over the table in memory
+(set d (trim (at (.sys.exec "mktemp -d \"${TMPDIR:-/tmp}/rfl_in_by_2238.XXXXXX\"" 'out) 'out)))
+(.db.splayed.set (concat d "/p/2024.01.01/t/") (take Tk 2) (concat d "/p/.sym"))
+(.db.splayed.set (concat d "/p/2024.01.02/t/") (take Tk -3) (concat d "/p/.sym"))
+(set P (.db.parted.get (concat d "/p/") 't))
+(.db.splayed.set (concat d "/s/") Tk)
+(set S (.db.splayed.get (concat d "/s/")))
+(at (select {r: (sum (in 'q y)) from: P by: k}) 'r) -- [0 1]
+(at (select {r: (sum (g0)) c: (count (g0)) from: P by: k}) 'r) -- [0 1]
+(at (select {r: (- i (sum (g0))) from: P by: k}) 'r) -- (list [3 4] [0 0 4])
+(at (update {r: (sum (g0)) from: P by: k}) 'r) -- [0 1 0 1 1]
+(at (update {r: (- i (sum (g0))) from: P by: k}) 'r) -- [3 0 4 0 4]
+(at (select {r: (sum (in 'q y)) from: S by: k}) 'r) -- [0 1]
+(at (select {r: (sum (g0)) from: S by: k}) 'r) -- [0 1]
+(at (update {r: (sum (g0)) from: S by: k}) 'r) -- [0 1 0 1 1]
+(at (update {r: (- i (sum (g0))) from: S by: k}) 'r) -- [3 0 4 0 4]
+(set P 0)
+(set S 0)
+(.sys.exec (concat "rm -rf " d)) -- 0
+
+;; keys a select by: and the update group alike: nulls, -0.0
+(set Tz (table [i y k] (list [3 1 4 1 5] ['p 'q 'p 'q 'q] [1 0Nl 1 0Nl 2])))
+(at (update {r: (sum (g0)) from: Tz by: k}) 'r) -- [0 1 0 1 1]
+(set Tf (table [i y k] (list [3 1 4 1 5] ['p 'q 'p 'q 'q] [0.0 -0.0 1.0 -0.0 0Nf])))
+(at (update {r: (sum (g0)) from: Tf by: k}) 'r) -- (at (update {r: (sum (in 'q y)) from: Tf by: k}) 'r)
+
+;; inside another call, each group's direct call, on every spelling, in
+;; a select and an update: an if, a row column beside it, til, an atom of
+;; another type than its column
+(at (select {r: (if (> (sum (in 'q y)) 0) 1 0) from: Tk by: k}) 'r) -- [0 1]
+(at (select {r: (if (> (sum (g0)) 0) 1 0) from: Tk by: k}) 'r) -- [0 1]
+(at (select {r: (- i (sum (in 'q y))) from: Tk by: k}) 'r) -- (list [3 4] [0 0 4])
+(at (select {r: (- i (sum (g0))) from: Tk by: k}) 'r) -- (list [3 4] [0 0 4])
+(at (select {r: (til (count (in 'q y))) from: Tk by: k}) 'r) -- (list [0] [0])
+(at (select {r: (til (count (gg0))) from: Tk by: k}) 'r) -- (list [0] [0])
+(at (update {r: (if (> (sum (g0)) 0) 1 0) from: Tk by: k}) 'r) -- [0 1 0 1 1]
+(at (update {r: (- i (sum (in 'q y))) from: Tk by: k}) 'r) -- [3 0 4 0 4]
+(at (update {r: (- i (sum (g0))) from: Tk by: k}) 'r) -- [3 0 4 0 4]
+(at (update {r: (- i (sum (gc))) from: Tk by: k}) 'r) -- [3 0 4 0 4]
+(at (update {r: (+ i (count ((fn [] (in 'q y))))) from: Tk by: k}) 'r) -- [4 2 5 2 6]
+(at (update {r: (til (count (g1 'q))) from: Tk by: k}) 'r) -- [0 0 0 0 0]
+(at (update {r: (+ i (sum (in 4.0 i))) from: Tk by: k}) 'r) -- [4 1 5 1 5]
+(at (update {r: (- i (sum (in 'q y))) s: (sum (g0)) from: Tk by: k}) 'r) -- [3 0 4 0 4]
+(at (select {r: (sum (in 4.0 i)) c: (count (in 4.0 i)) from: Tk by: k}) 'r) -- [1 0]
+
+;; over no rows: the written call's typed empty column, every spelling
+(type (at (select {r: (sum (in 'q y)) from: T0 by: k}) 'r)) -- 'I64
+(type (at (select {r: (sum (g0)) from: T0 by: k}) 'r)) -- 'I64
+(type (at (select {r: (first (g0)) from: T0 by: k}) 'r)) -- 'B8
+(at (update {r: (sum (in 'q y)) from: T0 by: k}) 'r) -- []
+(at (update {r: (sum (g0)) from: T0 by: k}) 'r) -- []
+(at (update {r: (sum (gc)) from: T0 by: k}) 'r) -- []
+(at (update {r: (count (gc)) c: (count 7) from: T0 by: k}) 'r) -- []
+(type (at (select {r: (sum (gc)) from: T0 by: k}) 'r)) -- 'I64
+
+;; unchanged: the membership alone, a vector's membership, and a keyless
+;; query, where it is one value over the kept rows (#2008)
+(at (select {r: (in 'q y) from: Tk by: k}) 'r) -- [false true]
+(at (select {r: (sum (in y ['q])) from: Tk by: k}) 'r) -- [0 3]
+(at (select {r: (sum (in 'q y)) from: Tk}) 'r) -- [5]
+(at (update {r: (sum (in 'q y)) from: Tk}) 'r) -- [5 5 5 5 5]
