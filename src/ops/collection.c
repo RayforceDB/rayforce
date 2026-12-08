@@ -5040,6 +5040,28 @@ static ray_t* take_table_col(ray_t* tbl, ray_t* col, ray_t* n_obj) {
     return out;
 }
 
+/* The take `out` (owned) of `n` rows of a table without rows: a typed
+ * column has n, an empty list none.  Beside a typed column a LIST column
+ * gets n nulls, so that every column has the same number of rows. */
+static __attribute__((noinline, cold)) ray_t* take_fill_lists(ray_t* out, int64_t n) {
+    int64_t ncols = ray_table_ncols(out), lists = 0;
+    for (int64_t i = 0; i < ncols; i++) lists += ray_table_slot_idx(out, i)->type == RAY_LIST;
+    if (lists == 0 || lists == ncols) return out;
+    ray_t* nulls = ray_list_new(n);
+    for (int64_t i = 0; i < n && nulls && !RAY_IS_ERR(nulls); i++) nulls = ray_list_append_take(nulls, RAY_NULL_OBJ);
+    if (!nulls || RAY_IS_ERR(nulls)) { ray_release(out); return nulls ? nulls : ray_error("oom", NULL); }
+    for (int64_t i = 0; i < ncols; i++) {
+        if (ray_table_slot_idx(out, i)->type != RAY_LIST) continue;
+        if (ray_table_set_col_idx(out, i, nulls) != RAY_OK || ray_table_slot_idx(out, i) != nulls) {
+            ray_release(nulls);
+            ray_release(out);
+            return ray_error("oom", NULL);   /* a column not replaced is the failure (#1864) */
+        }
+    }
+    ray_release(nulls);
+    return out;
+}
+
 /* Error for a bad (take|drop|rotate collection count) call.  Says which
  * argument is wrong and what the call should look like; when the count was
  * given first and the collection second (the usual slip) it says so. */
@@ -5317,6 +5339,8 @@ ray_t* ray_take_fn(ray_t* vec, ray_t* n_obj) {
             ray_release(taken);
             if (RAY_IS_ERR(result)) return result;
         }
+        if (RAY_UNLIKELY(ray_table_nrows(vec) == 0) && as_i64(n_obj) != 0)
+            return take_fill_lists(result, as_i64(n_obj) < 0 ? -as_i64(n_obj) : as_i64(n_obj));
         return result;
     }
     /* Dict take: apply take to keys and vals in parallel.  Wrapping for
