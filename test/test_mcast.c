@@ -9,6 +9,7 @@
 #define _GNU_SOURCE
 
 #include "test.h"
+#include "ipc_harness.h"
 #include <rayforce.h>
 #include "core/ipc.h"
 #include "core/poll.h"
@@ -830,138 +831,65 @@ static test_result_t test_mcast_shared_frame_across_subscribers(void) {
  * subscriber with a per-connection override large enough to hold the
  * frame keeps receiving.  The active limits and the high-water mark are
  * readable from .mc.stats and per handle from (.ipc.handle h). */
-static test_result_t test_mcast_txlimit_overflow_disconnects(void) {
-#if defined(_WIN32)
-    /* The backlog this test needs never forms on Windows: Winsock accepts a
-     * single non-blocking send() larger than SO_SNDBUF whole (it pins the
-     * caller's buffer), so the 800 KiB frame leaves at once and no
-     * subscriber crosses its tx limit. */
-    SKIP("Winsock accepts oversized sends whole; no tx backlog forms");
-#endif
-    ray_t* r = ray_eval_str(
-        "(set _mc_count 0)"
-        "(set _mc_close_count 0)"
-        "(set _mc_handles [])"
-        "(set upd (fn [topic seq payload] (set _mc_count (+ _mc_count 1))))"
-        "(set .ipc.on.open (fn [h] (set _mc_handles (concat _mc_handles h))))"
-        "(set .ipc.on.close (fn [h] (set _mc_close_count (+ _mc_close_count 1))))");
-    TEST_ASSERT_NOT_NULL(r);
-    TEST_ASSERT_FALSE(RAY_IS_ERR(r));
-    if (r != RAY_NULL_OBJ) ray_release(r);
+#if !defined(RAY_OS_WINDOWS)
+/* A subscriber past its backlog limit is disconnected, and both sides' close
+ * hooks say so; one with a higher limit of its own gets the message.  The
+ * message is larger than the socket buffers, and nobody reads meanwhile. */
+static test_result_t txlimit_overflow_on(uint16_t port) {
+    ray_ipc_xport_policy_set(RAY_IPC_XPORT_TCP);
+    TEST_ASSERT_EQ_I(eval_i64("(do (set _n 0) (set _out 0) (set upd (fn [t s v] (set _n (+ _n (count v)))))"
+                              " (set .ipc.on.close (fn [h] (set _out (+ _out 1)))) 1)"), 1);
+    int64_t h1 = connect_retry(port), h2 = connect_retry(port), hp = connect_retry(port);
+    TEST_ASSERT_TRUE(h1 >= 0 && h2 >= 0 && hp >= 0);
+    TEST_ASSERT_EQ_I(send_i64(hp, "(do (set _in 0) (set .ipc.on.close (fn [h] (set _in (+ _in 1)))) 1)"), 1);
+    TEST_ASSERT_EQ_I(send_i64(h1, "(.mc.sub \"cap\" null)"), 1);
+    TEST_ASSERT_EQ_I(send_i64(h2, "(.mc.sub \"cap\" null)"), 1);
 
-    ray_poll_t* poll;
-    ray_vm_t* vm;
-    uint16_t port;
-    ray_thread_t tid;
-    test_result_t sr = start_server(&poll, &port, &vm, &tid);
-    if (sr.status != TEST_PASS) return sr;
-
-    int64_t h1 = ray_ipc_connect("127.0.0.1", port, NULL, NULL, 0);
-    int64_t h2 = ray_ipc_connect("127.0.0.1", port, NULL, NULL, 0);
-    int64_t hp = ray_ipc_connect("127.0.0.1", port, NULL, NULL, 0);
-    TEST_ASSERT((h1) >= (0), "h1 connected");
-    TEST_ASSERT((h2) >= (0), "h2 connected");
-    TEST_ASSERT((hp) >= (0), "publisher connected");
-    for (int i = 0; i < 2; i++) {
-        ray_t* msg = ray_str("(.mc.sub \"cap\" null)", strlen("(.mc.sub \"cap\" null)"));
-        ray_t* sub = ray_ipc_send(i == 0 ? h1 : h2, msg);
-        ray_release(msg);
-        TEST_ASSERT_NOT_NULL(sub);
-        TEST_ASSERT_FALSE(RAY_IS_ERR(sub));
-        ray_release(sub);
-    }
-
-    ray_t* server_hs = ray_env_get(ray_sym_intern("_mc_handles", 11));
-    TEST_ASSERT_NOT_NULL(server_hs);
-    TEST_ASSERT((ray_len(server_hs)) >= (2), "two server-side subscriber handles");
-    int64_t s1 = ((int64_t*)ray_data(server_hs))[0];
-    int64_t s2 = ((int64_t*)ray_data(server_hs))[1];
-    for (int i = 0; i < 2; i++) {
-        ray_selector_t* ssel = ray_poll_get(poll, i == 0 ? s1 : s2);
-        TEST_ASSERT_NOT_NULL(ssel);
-        int sndbuf = 4096;
-        setsockopt((ray_sock_t)ssel->fd, SOL_SOCKET, SO_SNDBUF, (const char*)&sndbuf, sizeof(sndbuf));
-    }
-
-    /* Process default: 64 KiB.  h2 alone may hold 4 MiB. */
-    ray_t* msg = ray_str("(.ipc.txlimit 65536 0)", strlen("(.ipc.txlimit 65536 0)"));
-    ray_t* lim = ray_ipc_send(hp, msg);
-    ray_release(msg);
-    TEST_ASSERT_NOT_NULL(lim);
-    TEST_ASSERT_FALSE(RAY_IS_ERR(lim));
+    /* process default 64 KiB; h2 alone may hold 64 MiB */
+    ray_t* lim = send_str(hp, "(.ipc.txlimit 65536 0)");
+    TEST_ASSERT_TRUE(lim && !RAY_IS_ERR(lim));
     TEST_ASSERT_EQ_I(dict_i64(lim, "bytes"), 65536);
     TEST_ASSERT_EQ_I(dict_i64(lim, "frames"), 0);
     ray_release(lim);
-    char src[96];
-    int n = snprintf(src, sizeof(src), "(.ipc.txlimit %lld 4194304 0)", (long long)s2);
-    TEST_ASSERT((n) > (0) && (size_t)n < sizeof(src), "format override");
-    msg = ray_str(src, (size_t)n);
-    lim = ray_ipc_send(hp, msg);
-    ray_release(msg);
-    TEST_ASSERT_NOT_NULL(lim);
-    TEST_ASSERT_FALSE(RAY_IS_ERR(lim));
-    TEST_ASSERT_EQ_I(dict_i64(lim, "bytes"), 4194304);
+    lim = send_str(h2, "(do (set _h2 (.ipc.handle)) (.ipc.txlimit _h2 67108864 0))");
+    TEST_ASSERT_TRUE(lim && !RAY_IS_ERR(lim));
+    TEST_ASSERT_EQ_I(dict_i64(lim, "bytes"), 67108864);
     ray_release(lim);
 
-    /* ~800 KiB on the wire: over h1's 64 KiB, under h2's 4 MiB. */
-    const char* pub_src = "(.mc.pub \"cap\" (+ (* (til 100000) 1103515245) 12345))";
-    msg = ray_str(pub_src, strlen(pub_src));
-    ray_t* pub = ray_ipc_send(hp, msg);
-    ray_release(msg);
-    TEST_ASSERT_NOT_NULL(pub);
-    TEST_ASSERT_FALSE(RAY_IS_ERR(pub));
-    ray_release(pub);
+    TEST_ASSERT_EQ_I(send_i64(hp, "(.mc.pub \"cap\" (til 5000000))"), 1);
+    TEST_ASSERT_EQ_I(send_i64(hp, "_in"), 1);
+    TEST_ASSERT_EQ_I(pump_until("_n", 5000000), 5000000);   /* h2's alone */
+    TEST_ASSERT_EQ_I(pump_until("_out", 1), 1);             /* h1 hears of it (#503) */
 
-    TEST_ASSERT_TRUE(pump_until_env_i64_at_least("_mc_count", 9, 1, 2000));
-    /* Two closes: the server dropping h1 (inbound), and h1's own side
-     * seeing the EOF (outbound, #503) — the signal a subscriber needs
-     * to notice it was evicted and reconnect. */
-    TEST_ASSERT_TRUE(pump_until_env_i64_at_least("_mc_close_count", 15, 2, 2000));
-    ray_t* c = ray_env_get(ray_sym_intern("_mc_count", 9));
-    TEST_ASSERT_NOT_NULL(c);
-    TEST_ASSERT_EQ_I(c->i64, 1);              /* only h2 received it */
-
-    msg = ray_str("(.mc.stats)", strlen("(.mc.stats)"));
-    ray_t* st = ray_ipc_send(hp, msg);
-    ray_release(msg);
-    TEST_ASSERT_NOT_NULL(st);
-    TEST_ASSERT_FALSE(RAY_IS_ERR(st));
+    ray_t* st = send_str(hp, "(.mc.stats)");
+    TEST_ASSERT_TRUE(st && !RAY_IS_ERR(st));
     TEST_ASSERT_EQ_I(dict_i64(st, "subscriptions"), 1);
     TEST_ASSERT_EQ_I(dict_i64(st, "delivered"), 1);
     TEST_ASSERT_EQ_I(dict_i64(st, "dropped"), 1);
     TEST_ASSERT_EQ_I(dict_i64(st, "tx_limit_bytes"), 65536);
     TEST_ASSERT_EQ_I(dict_i64(st, "tx_limit_frames"), 0);
     TEST_ASSERT((dict_i64(st, "tx_hwm_bytes")) > (65536), "the override let a larger backlog form");
-    TEST_ASSERT((dict_i64(st, "tx_hwm_bytes")) <= (4194304), "never past the override");
+    TEST_ASSERT((dict_i64(st, "tx_hwm_bytes")) <= (67108864), "never past the override");
     ray_release(st);
 
-    n = snprintf(src, sizeof(src), "(.ipc.handle %lld)", (long long)s2);
-    msg = ray_str(src, (size_t)n);
-    ray_t* info = ray_ipc_send(hp, msg);
-    ray_release(msg);
-    TEST_ASSERT_NOT_NULL(info);
-    TEST_ASSERT_FALSE(RAY_IS_ERR(info));
-    TEST_ASSERT_EQ_I(dict_i64(info, "handle"), s2);
-    TEST_ASSERT_EQ_I(dict_i64(info, "limit_bytes"), 4194304);
+    ray_t* info = send_str(hp, "(.ipc.handle _h2)");
+    TEST_ASSERT_TRUE(info && !RAY_IS_ERR(info));
+    TEST_ASSERT_EQ_I(dict_i64(info, "handle"), send_i64(hp, "_h2"));
+    TEST_ASSERT_EQ_I(dict_i64(info, "limit_bytes"), 67108864);
     TEST_ASSERT_EQ_I(dict_i64(info, "limit_frames"), 0);
     TEST_ASSERT((dict_i64(info, "hwm_bytes")) > (65536), "per-handle high-water mark");
     TEST_ASSERT((dict_i64(info, "queued_bytes")) >= (0), "queue drained or draining");
     ray_release(info);
-
-    /* Restore the process default so later tests see the built-in limit. */
-    msg = ray_str("(.ipc.txlimit 268435456 0)", strlen("(.ipc.txlimit 268435456 0)"));
-    lim = ray_ipc_send(hp, msg);
-    ray_release(msg);
-    TEST_ASSERT_NOT_NULL(lim);
-    TEST_ASSERT_FALSE(RAY_IS_ERR(lim));
-    ray_release(lim);
-
-    ray_ipc_close(h1);
+    TEST_ASSERT_EQ_I(eval_i64("_n"), 5000000);
+    TEST_ASSERT_EQ_I(eval_i64("_out"), 1);
     ray_ipc_close(h2);
     ray_ipc_close(hp);
-    stop_server(poll, port, vm, tid);
     PASS();
 }
+static test_result_t test_mcast_txlimit_overflow_disconnects(void) { return with_server("/tmp/mcast_txlimit", txlimit_overflow_on); }
+#else
+static test_result_t test_mcast_txlimit_overflow_disconnects(void) { SKIP("test/serve.sh needs a POSIX shell"); }
+#endif
 
 /* .ipc.on.close fires for outbound connections too (#503), once per
  * established connection on any teardown: the peer's orderly close, a
@@ -1011,110 +939,52 @@ static test_result_t test_ipc_connect_compress_override(void) {
     PASS();
 }
 
-static test_result_t test_mcast_failed_send_defers_close(void) {
-    ray_t* r = ray_eval_str(
-        "(set _mc_count 0)"
-        "(set _mc_sum 0)"
-        "(set _mc_open_count 0)"
-        "(set _mc_dead_handle -1)"
-        "(set upd (fn [topic seq payload] "
-        "  (set _mc_count (+ _mc_count 1))"
-        "  (set _mc_sum (+ _mc_sum payload))))"
-        "(set .ipc.on.open (fn [h] "
-        "  (do "
-        "    (set _mc_open_count (+ _mc_open_count 1))"
-        "    (if (== _mc_open_count 1) (set _mc_dead_handle h) 0))))"
-        "(set .ipc.on.close (fn [h] "
-        "  (do "
-        "    (.mc.sub \"hook-grow\" null)"
-        "    (.mc.unsub \"hook-grow\")"
-        "    null)))");
-    TEST_ASSERT_NOT_NULL(r);
-    TEST_ASSERT_FALSE(RAY_IS_ERR(r));
-    if (r != RAY_NULL_OBJ) ray_release(r);
-
-    ray_poll_t* poll;
-    ray_vm_t* vm;
-    uint16_t port;
-    ray_thread_t tid;
-    test_result_t sr = start_server(&poll, &port, &vm, &tid);
-    if (sr.status != TEST_PASS) return sr;
-
-    int64_t h1 = ray_ipc_connect("127.0.0.1", port, NULL, NULL, 0);
-    int64_t h2 = ray_ipc_connect("127.0.0.1", port, NULL, NULL, 0);
-    TEST_ASSERT((h1) >= (0), "h1 connected");
-    TEST_ASSERT((h2) >= (0), "h2 connected");
-
+#if !defined(RAY_OS_WINDOWS)
+/* A send that fails while a publication goes round: the subscriber is closed
+ * after the round, and its close hook may then grow the topic table (the
+ * eight topics fill it).  In the middle of the publishing request the server
+ * has the client reset the first subscriber, so it has not seen the hang-up. */
+static test_result_t failed_send_on(uint16_t port) {
+    ray_ipc_xport_policy_set(RAY_IPC_XPORT_TCP);   /* a reset is the socket's */
+    TEST_ASSERT_EQ_I(eval_i64("(do (set _n 0) (set _sum 0)"
+                              " (set upd (fn [t s v] (set _n (+ _n 1)) (set _sum (+ _sum v)))) 1)"), 1);
+    int64_t h1 = connect_retry(port), h2 = connect_retry(port);
+    TEST_ASSERT_TRUE(h1 >= 0 && h2 >= 0);
+    TEST_ASSERT_EQ_I(send_i64(h2, "(do (set _in 0) (set .ipc.on.close (fn [h]"
+                                  " (.mc.sub \"hook-grow\" null) (.mc.unsub \"hook-grow\") (set _in (+ _in 1)))) 1)"), 1);
+    char src[160];
     for (int i = 0; i < 7; i++) {
-        char src[64];
-        int n = snprintf(src, sizeof(src), "(.mc.sub \"fill%d\" null)", i);
-        TEST_ASSERT((n) > (0), "format filler sub");
-        TEST_ASSERT((size_t)n < sizeof(src), "filler sub fits buffer");
-        ray_t* msg = ray_str(src, (size_t)n);
-        ray_t* sub = ray_ipc_send(h2, msg);
-        ray_release(msg);
-        TEST_ASSERT_NOT_NULL(sub);
-        TEST_ASSERT_FALSE(RAY_IS_ERR(sub));
-        ray_release(sub);
+        snprintf(src, sizeof src, "(.mc.sub \"fill%d\" null)", i);
+        TEST_ASSERT_EQ_I(send_i64(h2, src), 1);
     }
+    TEST_ASSERT_EQ_I(send_i64(h1, "(.mc.sub \"target\" null)"), 1);
+    TEST_ASSERT_EQ_I(send_i64(h2, "(.mc.sub \"target\" null)"), 1);
 
-    ray_t* msg = ray_str("(.mc.sub \"target\" null)", strlen("(.mc.sub \"target\" null)"));
-    ray_t* sub = ray_ipc_send(h1, msg);
-    ray_release(msg);
-    TEST_ASSERT_NOT_NULL(sub);
-    TEST_ASSERT_FALSE(RAY_IS_ERR(sub));
-    ray_release(sub);
+    struct linger reset = { 1, 0 };
+    ray_selector_t* sel = ray_poll_get((ray_poll_t*)ray_runtime_get_poll(), h1);
+    TEST_ASSERT_NOT_NULL(sel);
+    TEST_ASSERT_EQ_I(setsockopt((int)sel->fd, SOL_SOCKET, SO_LINGER, &reset, sizeof reset), 0);
+    snprintf(src, sizeof src, "(do (.ipc.send (.ipc.handle) \"(do (.ipc.close %lld) 1)\") (.mc.pub \"target\" 7))", (long long)h1);
+    TEST_ASSERT_EQ_I(send_i64(h2, src), 1);
+    TEST_ASSERT_EQ_I(send_i64(h2, "_in"), 1);
+    TEST_ASSERT_EQ_I(pump_until("_n", 1), 1);
+    TEST_ASSERT_EQ_I(eval_i64("_sum"), 7);
 
-    msg = ray_str("(.mc.sub \"target\" null)", strlen("(.mc.sub \"target\" null)"));
-    sub = ray_ipc_send(h2, msg);
-    ray_release(msg);
-    TEST_ASSERT_NOT_NULL(sub);
-    TEST_ASSERT_FALSE(RAY_IS_ERR(sub));
-    ray_release(sub);
-
-    ray_t* dead_v = ray_env_get(ray_sym_intern("_mc_dead_handle", 15));
-    TEST_ASSERT_NOT_NULL(dead_v);
-    TEST_ASSERT_EQ_I(dead_v->type, -RAY_I64);
-    ray_selector_t* dead_sel = ray_poll_get(poll, dead_v->i64);
-    TEST_ASSERT_NOT_NULL(dead_sel);
-    ray_sock_t old_dead_fd = (ray_sock_t)dead_sel->fd;
-    TEST_ASSERT(old_dead_fd != RAY_INVALID_SOCK, "dead selector has fd");
-    dead_sel->fd = RAY_INVALID_SOCK;
-
-    msg = ray_str("(.mc.pub \"target\" 7)", strlen("(.mc.pub \"target\" 7)"));
-    ray_t* pub = ray_ipc_send(h2, msg);
-    ray_release(msg);
-    TEST_ASSERT_NOT_NULL(pub);
-    TEST_ASSERT_FALSE(RAY_IS_ERR(pub));
-    TEST_ASSERT_EQ_I(pub->i64, 1);
-    ray_release(pub);
-    pump_client();
-
-    ray_t* c = ray_env_get(ray_sym_intern("_mc_count", 9));
-    ray_t* sum = ray_env_get(ray_sym_intern("_mc_sum", 7));
-    TEST_ASSERT_NOT_NULL(c);
-    TEST_ASSERT_NOT_NULL(sum);
-    TEST_ASSERT_EQ_I(c->i64, 1);
-    TEST_ASSERT_EQ_I(sum->i64, 7);
-
-    msg = ray_str("(.mc.stats)", strlen("(.mc.stats)"));
-    ray_t* st = ray_ipc_send(h2, msg);
-    ray_release(msg);
-    TEST_ASSERT_NOT_NULL(st);
-    TEST_ASSERT_FALSE(RAY_IS_ERR(st));
+    ray_t* st = send_str(h2, "(.mc.stats)");
+    TEST_ASSERT_TRUE(st && !RAY_IS_ERR(st));
     TEST_ASSERT_EQ_I(dict_i64(st, "topics"), 8);
     TEST_ASSERT_EQ_I(dict_i64(st, "subscriptions"), 8);
     TEST_ASSERT_EQ_I(dict_i64(st, "published"), 1);
     TEST_ASSERT_EQ_I(dict_i64(st, "delivered"), 1);
     TEST_ASSERT_EQ_I(dict_i64(st, "dropped"), 1);
     ray_release(st);
-
-    ray_sock_close(old_dead_fd);
-    ray_ipc_close(h1);
     ray_ipc_close(h2);
-    stop_server(poll, port, vm, tid);
     PASS();
 }
+static test_result_t test_mcast_failed_send_defers_close(void) { return with_server("/tmp/mcast_failed_send", failed_send_on); }
+#else
+static test_result_t test_mcast_failed_send_defers_close(void) { SKIP("test/serve.sh needs a POSIX shell"); }
+#endif
 
 /* Regression: a sync request from a subscriber whose multicast frame is still
  * queued must not corrupt the stream.  test_mcast_large_payload_queues drains

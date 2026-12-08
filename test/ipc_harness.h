@@ -59,6 +59,8 @@
 #include <sys/socket.h>
 #endif
 #include <time.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 static inline void ray_test_sleep_ms(long ms) {
@@ -185,5 +187,87 @@ static inline void ray_test_server_stop(ray_test_server_t* s) {
 
 #define RAY_TEST_SERVER_START_OPTS(s, secret, restricted) \
     TEST_ASSERT_EQ_I(ray_test_server_start_opts(&(s), (secret), (restricted)), 0)
+
+/* ---- A server in a process of its own --------------------------------------
+ * A runtime has one evaluating thread, so a test whose client evaluates too
+ * (hooks, updates) takes its server from here (#2352, #2357). */
+#if !defined(RAY_OS_WINDOWS)
+/* A ./rayforce server on a free port of its own, through test/serve.sh (as
+ * the .rfl tests start theirs, #1140): `dir` (a "/tmp/..." path, moved under
+ * this process's root) receives its port and pid, and its watchdog stops it
+ * if this process ends first.  The port, or 0 when it did not come up. */
+static inline uint16_t serve_server(const char* dir) {
+    char cmd[512], path[512];
+    snprintf(cmd, sizeof cmd, "rm -rf %s; test/serve.sh %s", dir, dir);
+    if (system(ray_test_tmp(cmd)) != 0) return 0;
+    snprintf(path, sizeof path, "%s/port", dir);
+    FILE* f = fopen(ray_test_tmp(path), "r");
+    unsigned port = 0;
+    if (f) { if (fscanf(f, "%u", &port) != 1) port = 0; fclose(f); }
+    return (uint16_t)port;
+}
+
+/* Stop the server serve_server started in `dir`, by its pid, and wait. */
+static inline void serve_stop(const char* dir) {
+    char cmd[512];
+    snprintf(cmd, sizeof cmd, "test/serve.sh --stop %s; rm -rf %s", dir, dir);
+    if (system(ray_test_tmp(cmd)) != 0) { /* gone either way: --stop failing leaves it to the watchdog */ }
+}
+
+static inline int64_t connect_retry(uint16_t port) {
+    int64_t h = -1;
+    for (int i = 0; i < 100 && h < 0; i++) {
+        h = ray_ipc_connect("127.0.0.1", port, NULL, NULL, 1000);
+        if (h < 0) ray_test_sleep_ms(50);
+    }
+    return h;
+}
+
+static inline ray_t* send_str(int64_t h, const char* q) {
+    ray_t* msg = ray_str(q, strlen(q));
+    ray_t* r = ray_ipc_send_timeout(h, msg, 20000);
+    ray_release(msg);
+    return r;
+}
+static inline void drop(ray_t* r) {
+    if (!r) return;
+    if (RAY_IS_ERR(r)) ray_error_free(r); else ray_release(r);
+}
+static inline int64_t send_i64(int64_t h, const char* q) {
+    ray_t* r = send_str(h, q);
+    int64_t v = r && r->type == -RAY_I64 ? r->i64 : r && r->type == -RAY_BOOL ? r->b8 : INT64_MIN;
+    if (v == INT64_MIN) fprintf(stderr, "%s: %s\n", q, r && RAY_IS_ERR(r) ? ray_err_code(r) : "no integer");
+    drop(r);
+    return v;
+}
+static inline int64_t eval_i64(const char* q) {
+    ray_t* r = ray_eval_str(q);
+    int64_t v = r && r->type == -RAY_I64 ? r->i64 : INT64_MIN;
+    drop(r);
+    return v;
+}
+/* Ask the server for q until it answers at least want, 10 s at most. */
+static inline int64_t send_until(int64_t h, const char* q, int64_t want) {
+    int64_t v = INT64_MIN;
+    for (int i = 0; i < 1000 && (v = send_i64(h, q)) < want; i++) ray_test_sleep_ms(10);
+    return v;
+}
+/* Serve this side's poll until q is at least want, 10 s at most. */
+static inline int64_t pump_until(const char* q, int64_t want) {
+    int64_t v = INT64_MIN;
+    for (int i = 0; i < 1000 && (v = eval_i64(q)) < want; i++)
+        ray_poll_run_for((ray_poll_t*)ray_runtime_get_poll(), 10);
+    return v;
+}
+
+static inline test_result_t with_server(const char* dir, test_result_t (*fn)(uint16_t)) {
+    uint16_t port = serve_server(dir);
+    if (!port) { serve_stop(dir); FAIL("the server did not come up"); }
+    test_result_t r = fn(port);
+    ray_ipc_xport_policy_set(RAY_IPC_XPORT_AUTO);
+    serve_stop(dir);
+    return r;
+}
+#endif
 
 #endif /* RAY_TEST_IPC_HARNESS_H */
