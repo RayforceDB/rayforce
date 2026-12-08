@@ -174,6 +174,16 @@ static inline bool ray_int_key_type(int8_t t) {
     default: return false;
     }
 }
+/* Is `x` an integer-count atom holding its type's null (0N of I64, I32 or
+ * I16)?  U8 and BOOL have no null.  A count or index builtin reads it the
+ * same whatever the integer width, so a typed null must raise what 0N
+ * raises, not be read as a huge negative magnitude (#take-null). */
+static inline bool ray_count_atom_null(ray_t* x) {
+    switch (x->type) {
+    case -RAY_I64: case -RAY_I32: case -RAY_I16: return RAY_ATOM_IS_NULL(x);
+    default: return false;
+    }
+}
 static inline bool ray_int_key(ray_t* k) {
     switch (k->type) {
     case -RAY_I64: case -RAY_I32: case -RAY_I16: case -RAY_U8: return true;
