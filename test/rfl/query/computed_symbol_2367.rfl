@@ -1,0 +1,248 @@
+;; A symbol a query computes is written into it as the symbol, never as the
+;; column, the output or the name it spells (issue 2367).
+(set T0 (table [b s g] (list [1 2 3 4] ['q 'q 'z 'q] [1 1 2 2])))
+(set T (table [b s g q] (list [1 2 3 4] ['q 'q 'z 'q] [1 1 2 2] ['m 'm 'm 'm])))
+(set Tq (table [b s g q quote] (list [1 2 3 4] ['q 'q 'z 'q] [1 1 2 2] ['m 'm 'm 'm] [5 6 7 8])))
+(set V ['q 'z])
+(set D (dict ['q 'z] [10 20]))
+(set e1 (fn [] (do (set zz2 1) (at V 0))))
+(set h (fn [b s] (if (> (max b) 3) (first s) (+ b (sum (til 10))))))
+(set h2 (fn [b s] (if (> (max b) 3) (first s) b)))
+
+;; a column, or an earlier output, of the symbol's name
+(at (select {r: (h b s) from: T}) 'r) -- ['q 'q 'q 'q]
+(at (select {r: (h b s) from: T where: (> b 1)}) 'r) -- ['q 'q 'q]
+(at (update {r: (h b s) from: T}) 'r) -- ['q 'q 'q 'q]
+(at (select {q: (+ b 100) r: (h b s) from: T0}) 'r) -- ['q 'q 'q 'q]
+(at (select {r: (h2 b s) from: T}) 'r) -- ['q 'q 'q 'q]
+(at (select {r: (h2 b s) from: T where: (> b 1)}) 'r) -- ['q 'q 'q]
+(at (update {r: (h2 b s) from: T}) 'r) -- ['q 'q 'q 'q]
+(at (select {q: (+ b 100) r: (h2 b s) from: T0}) 'r) -- ['q 'q 'q 'q]
+(at (select {r: (if (> (max b) 3) (first s) b) from: T}) 'r) -- ['q 'q 'q 'q]
+(at (select {r: (if (> (max b) 3) (first s) b) from: T where: (> b 1)}) 'r) -- ['q 'q 'q]
+(at (update {r: (if (> (max b) 3) (first s) b) from: T}) 'r) -- ['q 'q 'q 'q]
+(at (select {q: (+ b 100) r: (if (> (max b) 3) (first s) b) from: T0}) 'r) -- ['q 'q 'q 'q]
+(at (select {r: (list b (first s) (last s)) from: T}) 'r) -- (list (list 1 'q 'q) (list 2 'q 'q) (list 3 'q 'q) (list 4 'q 'q))
+(at (select {r: (list b (first s) (last s)) from: T where: (> b 1)}) 'r) -- (list (list 2 'q 'q) (list 3 'q 'q) (list 4 'q 'q))
+(at (select {q: (+ b 100) r: (list b (first s) (last s)) from: T0}) 'r) -- (list (list 1 'q 'q) (list 2 'q 'q) (list 3 'q 'q) (list 4 'q 'q))
+(at (select {r: (+ b (at D (first s))) from: T}) 'r) -- [11 12 13 14]
+(at (select {r: (+ b (at D (first s))) from: T where: (> b 1)}) 'r) -- [12 13 14]
+(at (update {r: (+ b (at D (first s))) from: T}) 'r) -- [11 12 13 14]
+(at (select {q: (+ b 100) r: (+ b (at D (first s))) from: T0}) 'r) -- [11 12 13 14]
+(at (select {r: (if (> (first b) 0) (concat (first s) 'z) b) from: T}) 'r) -- (list ['q 'z] ['q 'z] ['q 'z] ['q 'z])
+(at (select {r: (if (> (first b) 0) (concat (first s) 'z) b) from: T where: (> b 1)}) 'r) -- (list ['q 'z] ['q 'z] ['q 'z])
+(at (select {q: (+ b 100) r: (if (> (first b) 0) (concat (first s) 'z) b) from: T0}) 'r) -- (list ['q 'z] ['q 'z] ['q 'z] ['q 'z])
+(at (select {r: (in (first s) s) from: T}) 'r) -- [true true true true]
+(at (select {r: (in (first s) s) from: T where: (> b 1)}) 'r) -- [true true true]
+(at (update {r: (in (first s) s) from: T}) 'r) -- [true true true true]
+(at (select {q: (+ b 100) r: (in (first s) s) from: T0}) 'r) -- [true true true true]
+(at (select {r: (not-in (first s) s) from: T}) 'r) -- [false false false false]
+(at (select {r: (not-in (first s) s) from: T where: (> b 1)}) 'r) -- [false false false]
+(at (update {r: (not-in (first s) s) from: T}) 'r) -- [false false false false]
+(at (select {q: (+ b 100) r: (not-in (first s) s) from: T0}) 'r) -- [false false false false]
+(at (select {r: (in (at V 0) s) from: T}) 'r) -- [true true true true]
+(at (select {r: (in (at V 0) s) from: T where: (> b 1)}) 'r) -- [true true true]
+(at (update {r: (in (at V 0) s) from: T}) 'r) -- [true true true true]
+(at (select {q: (+ b 100) r: (in (at V 0) s) from: T0}) 'r) -- [true true true true]
+(at (select {r: (in (e1) s) from: T}) 'r) -- [true true true true]
+(at (select {r: (in (e1) s) from: T where: (> b 1)}) 'r) -- [true true true]
+(at (update {r: (in (e1) s) from: T}) 'r) -- [true true true true]
+(at (select {q: (+ b 100) r: (in (e1) s) from: T0}) 'r) -- [true true true true]
+(at (select {r: (if (in (first s) s) (first s) 'w) from: T}) 'r) -- ['q]
+(at (select {r: (if (in (first s) s) (first s) 'w) from: T where: (> b 1)}) 'r) -- ['q]
+(at (update {r: (if (in (first s) s) (first s) 'w) from: T}) 'r) -- ['q 'q 'q 'q]
+(at (select {q: (+ b 100) r: (if (in (first s) s) (first s) 'w) from: T0}) 'r) -- ['q 'q 'q 'q]
+(at (select {r: (first (at V 0)) from: T by: g}) 'r) -- ['q 'q]
+(at (select {q: (sum b) r: (first (at V 0)) from: T0 by: g}) 'r) -- ['q 'q]
+(at (select {r: (max (at V 0)) from: T by: g}) 'r) -- ['q 'q]
+(at (select {q: (sum b) r: (max (at V 0)) from: T0 by: g}) 'r) -- ['q 'q]
+(at (update {r: (sum (in (at V 0) s)) from: T by: g}) 'r) -- [1 1 1 1]
+
+;; a column named quote too
+(at (select {r: (h b s) from: Tq}) 'r) -- ['q 'q 'q 'q]
+(at (select {r: (h2 b s) from: Tq}) 'r) -- ['q 'q 'q 'q]
+(at (select {r: (if (> (max b) 3) (first s) b) from: Tq}) 'r) -- ['q 'q 'q 'q]
+(at (select {r: (list b (first s) (last s)) from: Tq}) 'r) -- (list (list 1 'q 'q) (list 2 'q 'q) (list 3 'q 'q) (list 4 'q 'q))
+(at (select {r: (+ b (at D (first s))) from: Tq}) 'r) -- [11 12 13 14]
+(at (select {r: (if (> (first b) 0) (concat (first s) 'z) b) from: Tq}) 'r) -- (list ['q 'z] ['q 'z] ['q 'z] ['q 'z])
+(at (select {r: (in (first s) s) from: Tq}) 'r) -- [true true true true]
+(at (select {r: (not-in (first s) s) from: Tq}) 'r) -- [false false false false]
+(at (select {r: (in (at V 0) s) from: Tq}) 'r) -- [true true true true]
+(at (select {r: (in (e1) s) from: Tq}) 'r) -- [true true true true]
+(at (select {r: (if (in (first s) s) (first s) 'w) from: Tq}) 'r) -- ['q]
+(at (select {r: (first (at V 0)) from: Tq by: g}) 'r) -- ['q 'q]
+
+;; a let of the symbol's name, or of quote
+((fn [x] (do (let q 55) (at (select {r: (h b s) from: T0}) 'r))) 1) -- ['q 'q 'q 'q]
+((fn [x] (do (let q 55) (at (select {r: (h b s) from: T}) 'r))) 1) -- ['q 'q 'q 'q]
+((fn [x] (do (let q 55) (at (select {r: (list b (first s)) from: T0}) 'r))) 1) -- (list (list 1 'q) (list 2 'q) (list 3 'q) (list 4 'q))
+((fn [x] (do (let q 55) (at (select {r: (list b (first s)) from: T}) 'r))) 1) -- (list (list 1 'q) (list 2 'q) (list 3 'q) (list 4 'q))
+((fn [x] (do (let q 55) (at (select {r: (in (first s) s) from: T0}) 'r))) 1) -- [true true true true]
+((fn [x] (do (let q 55) (at (select {r: (in (first s) s) from: T}) 'r))) 1) -- [true true true true]
+((fn [x] (do (let quote 55) (at (select {r: (h b s) from: T0}) 'r))) 1) -- ['q 'q 'q 'q]
+((fn [x] (do (let quote 55) (at (select {r: (h b s) from: T}) 'r))) 1) -- ['q 'q 'q 'q]
+((fn [x] (do (let quote 55) (at (select {r: (list b (first s)) from: T0}) 'r))) 1) -- (list (list 1 'q) (list 2 'q) (list 3 'q) (list 4 'q))
+((fn [x] (do (let quote 55) (at (select {r: (list b (first s)) from: T}) 'r))) 1) -- (list (list 1 'q) (list 2 'q) (list 3 'q) (list 4 'q))
+((fn [x] (do (let quote 55) (at (select {r: (in (first s) s) from: T0}) 'r))) 1) -- [true true true true]
+((fn [x] (do (let quote 55) (at (select {r: (in (first s) s) from: T}) 'r))) 1) -- [true true true true]
+
+;; a global of the symbol's name, or of quote
+(set q 55)
+(at (select {r: (h b s) from: T0}) 'r) -- ['q 'q 'q 'q]
+(at (select {r: (h b s) from: T}) 'r) -- ['q 'q 'q 'q]
+(at (select {r: (in (first s) s) from: T}) 'r) -- [true true true true]
+(set Q0 quote)
+(set quote 7)
+(at (select {r: (h b s) from: T}) 'r) -- ['q 'q 'q 'q]
+(at (select {r: (list b (first s)) from: T}) 'r) -- (list (list 1 'q) (list 2 'q) (list 3 'q) (list 4 'q))
+(at (select {r: (first (at V 0)) from: T by: g}) 'r) -- ['q 'q]
+(set quote Q0)
+
+;; a quoted symbol the program writes still names the column, if there is one
+(at (select {r: (if (> (max b) 3) 'q b) from: T}) 'r) -- ['m 'm 'm 'm]
+(at (select {r: (if (> (max b) 3) 'q b) from: T0}) 'r) -- ['q 'q 'q 'q]
+
+;; an update under by: over a table with a column named quote
+(at (update {r: (sum (in (at V 0) s)) from: Tq by: g}) 'r) -- [1 1 1 1]
+(at (update {r: (max (in (at V 1) s)) from: Tq by: g}) 'r) -- [false false true true]
+(at (update {r: (+ (sum quote) (in (at V 0) s)) from: Tq by: g}) 'r) -- [12 12 16 16]
+(at (update {r: (sum b) from: Tq by: quote}) 'r) -- [1 2 3 4]
+
+;; an empty list made by (list), after small vectors are freed, is an operand
+;; like any other: its length is checked before its head is read
+(set Te (table [g b] (list [1 1 2 2] [1 2 3 4])))
+(set vs (map (fn [i] (+ i [1 2])) (til 3000)))
+(set vs 0)
+(set es (map (fn [i] (list)) (til 1000)))
+(set ask (fn [e] (at (eval (list 'select (dict ['r 'from 'by] (list (list 'sum 'b) Te (list '+ 'g (list 'count e)))))) 'r)))
+(count es) -- 1000
+(distinct (map (fn [e] (sum (* [1 10] (ask e)))) es)) -- [73]
+
+;; a symbol folded from a constant collection or atom under by:, the name of a
+;; column, an earlier output, the output itself, the key and a clause: each has
+;; the type and the value of a symbol that names nothing
+(set Y (fn [t] (list (type (at t 'r)) (at t 'r))))
+(set G0 (table [g b k j] (list [1 1 2 3] [1 2 3 4] ["a" "a" "bb" "c"] ['u 'u 'v 'v])))
+(set Gq (table [g b k j q] (list [1 1 2 3] [1 2 3 4] ["a" "a" "bb" "c"] ['u 'u 'v 'v] ['m 'n 'o 'p])))
+(set Wq (list ['q 'z]))
+(set We (list ['e 'z]))
+(set Wr (list ['r 'z]))
+(set Wg (list ['g 'z]))
+(set Wfrom (list ['from 'z]))
+;; beside an aggregate, one vector for the groups
+(format "%" (Y (select {n: (count b) r: (first (at Wq 0)) from: Gq by: g}))) -- "(list SYM [q q q])"
+(format "%" (Y (select {n: (count b) r: (first (at (at Wq 0) 0)) from: Gq by: g}))) -- "(list SYM [q q q])"
+(format "%" (Y (select {n: (count b) r: (first (at Wr 0)) from: G0 by: g}))) -- "(list SYM [r r r])"
+(format "%" (Y (select {n: (count b) r: (first (at (at Wr 0) 0)) from: G0 by: g}))) -- "(list SYM [r r r])"
+(format "%" (Y (select {n: (count b) r: (first (at Wg 0)) from: G0 by: g}))) -- "(list SYM [g g g])"
+(format "%" (Y (select {n: (count b) r: (first (at (at Wg 0) 0)) from: G0 by: g}))) -- "(list SYM [g g g])"
+(format "%" (Y (select {n: (count b) r: (first (at Wfrom 0)) from: G0 by: g}))) -- "(list SYM [from from from])"
+(format "%" (Y (select {n: (count b) r: (first (at (at Wfrom 0) 0)) from: G0 by: g}))) -- "(list SYM [from from from])"
+;; over no group
+(format "%" (Y (select {n: (count b) r: (first (at Wq 0)) from: Gq where: (> b 9) by: g}))) -- "(list SYM [])"
+(format "%" (Y (select {n: (count b) r: (first (at (at Wq 0) 0)) from: Gq where: (> b 9) by: g}))) -- "(list SYM [])"
+(format "%" (Y (select {n: (count b) r: (first (at Wr 0)) from: G0 where: (> b 9) by: g}))) -- "(list SYM [])"
+(format "%" (Y (select {n: (count b) r: (first (at (at Wr 0) 0)) from: G0 where: (> b 9) by: g}))) -- "(list SYM [])"
+(format "%" (Y (select {n: (count b) r: (first (at Wg 0)) from: G0 where: (> b 9) by: g}))) -- "(list SYM [])"
+(format "%" (Y (select {n: (count b) r: (first (at (at Wg 0) 0)) from: G0 where: (> b 9) by: g}))) -- "(list SYM [])"
+(format "%" (Y (select {n: (count b) r: (first (at Wfrom 0)) from: G0 where: (> b 9) by: g}))) -- "(list SYM [])"
+(format "%" (Y (select {n: (count b) r: (first (at (at Wfrom 0) 0)) from: G0 where: (> b 9) by: g}))) -- "(list SYM [])"
+;; the only output
+(format "%" (Y (select {r: (first (at Wq 0)) from: Gq by: g}))) -- "(list SYM [q q q])"
+(format "%" (Y (select {r: (first (at (at Wq 0) 0)) from: Gq by: g}))) -- "(list SYM [q q q])"
+(format "%" (Y (select {r: (first (at Wr 0)) from: G0 by: g}))) -- "(list SYM [r r r])"
+(format "%" (Y (select {r: (first (at (at Wr 0) 0)) from: G0 by: g}))) -- "(list SYM [r r r])"
+(format "%" (Y (select {r: (first (at Wg 0)) from: G0 by: g}))) -- "(list SYM [g g g])"
+(format "%" (Y (select {r: (first (at (at Wg 0) 0)) from: G0 by: g}))) -- "(list SYM [g g g])"
+(format "%" (Y (select {r: (first (at Wfrom 0)) from: G0 by: g}))) -- "(list SYM [from from from])"
+(format "%" (Y (select {r: (first (at (at Wfrom 0) 0)) from: G0 by: g}))) -- "(list SYM [from from from])"
+;; under a STR key
+(format "%" (Y (select {e: (sum b) r: (first (at Wq 0)) from: Gq by: k}))) -- "(list SYM [q q q])"
+(format "%" (Y (select {e: (sum b) r: (first (at (at Wq 0) 0)) from: Gq by: k}))) -- "(list SYM [q q q])"
+(format "%" (Y (select {e: (sum b) r: (first (at We 0)) from: G0 by: k}))) -- "(list SYM [e e e])"
+(format "%" (Y (select {e: (sum b) r: (first (at (at We 0) 0)) from: G0 by: k}))) -- "(list SYM [e e e])"
+(format "%" (Y (select {e: (sum b) r: (first (at Wr 0)) from: G0 by: k}))) -- "(list SYM [r r r])"
+(format "%" (Y (select {e: (sum b) r: (first (at (at Wr 0) 0)) from: G0 by: k}))) -- "(list SYM [r r r])"
+(format "%" (Y (select {e: (sum b) r: (first (at Wg 0)) from: G0 by: k}))) -- "(list SYM [g g g])"
+(format "%" (Y (select {e: (sum b) r: (first (at (at Wg 0) 0)) from: G0 by: k}))) -- "(list SYM [g g g])"
+(format "%" (Y (select {e: (sum b) r: (first (at Wfrom 0)) from: G0 by: k}))) -- "(list SYM [from from from])"
+(format "%" (Y (select {e: (sum b) r: (first (at (at Wfrom 0) 0)) from: G0 by: k}))) -- "(list SYM [from from from])"
+;; under several keys
+(format "%" (Y (select {e: (sum b) r: (first (at Wq 0)) from: Gq by: [k j]}))) -- "(list SYM [q q q])"
+(format "%" (Y (select {e: (sum b) r: (first (at (at Wq 0) 0)) from: Gq by: [k j]}))) -- "(list SYM [q q q])"
+(format "%" (Y (select {e: (sum b) r: (first (at We 0)) from: G0 by: [k j]}))) -- "(list SYM [e e e])"
+(format "%" (Y (select {e: (sum b) r: (first (at (at We 0) 0)) from: G0 by: [k j]}))) -- "(list SYM [e e e])"
+(format "%" (Y (select {e: (sum b) r: (first (at Wr 0)) from: G0 by: [k j]}))) -- "(list SYM [r r r])"
+(format "%" (Y (select {e: (sum b) r: (first (at (at Wr 0) 0)) from: G0 by: [k j]}))) -- "(list SYM [r r r])"
+(format "%" (Y (select {e: (sum b) r: (first (at Wg 0)) from: G0 by: [k j]}))) -- "(list SYM [g g g])"
+(format "%" (Y (select {e: (sum b) r: (first (at (at Wg 0) 0)) from: G0 by: [k j]}))) -- "(list SYM [g g g])"
+(format "%" (Y (select {e: (sum b) r: (first (at Wfrom 0)) from: G0 by: [k j]}))) -- "(list SYM [from from from])"
+(format "%" (Y (select {e: (sum b) r: (first (at (at Wfrom 0) 0)) from: G0 by: [k j]}))) -- "(list SYM [from from from])"
+;; under a computed key
+(format "%" (Y (select {e: (sum b) r: (first (at Wq 0)) from: Gq by: (+ g 1)}))) -- "(list SYM [q q q])"
+(format "%" (Y (select {e: (sum b) r: (first (at (at Wq 0) 0)) from: Gq by: (+ g 1)}))) -- "(list SYM [q q q])"
+(format "%" (Y (select {e: (sum b) r: (first (at We 0)) from: G0 by: (+ g 1)}))) -- "(list SYM [e e e])"
+(format "%" (Y (select {e: (sum b) r: (first (at (at We 0) 0)) from: G0 by: (+ g 1)}))) -- "(list SYM [e e e])"
+(format "%" (Y (select {e: (sum b) r: (first (at Wr 0)) from: G0 by: (+ g 1)}))) -- "(list SYM [r r r])"
+(format "%" (Y (select {e: (sum b) r: (first (at (at Wr 0) 0)) from: G0 by: (+ g 1)}))) -- "(list SYM [r r r])"
+(format "%" (Y (select {e: (sum b) r: (first (at Wg 0)) from: G0 by: (+ g 1)}))) -- "(list SYM [g g g])"
+(format "%" (Y (select {e: (sum b) r: (first (at (at Wg 0) 0)) from: G0 by: (+ g 1)}))) -- "(list SYM [g g g])"
+(format "%" (Y (select {e: (sum b) r: (first (at Wfrom 0)) from: G0 by: (+ g 1)}))) -- "(list SYM [from from from])"
+(format "%" (Y (select {e: (sum b) r: (first (at (at Wfrom 0) 0)) from: G0 by: (+ g 1)}))) -- "(list SYM [from from from])"
+;; beside an output of each group's rows, a cell a group
+(format "%" (Y (select {e: (reverse b) r: (first (at Wq 0)) from: Gq by: g}))) -- "(list LIST [q q q])"
+(format "%" (Y (select {e: (reverse b) r: (first (at (at Wq 0) 0)) from: Gq by: g}))) -- "(list SYM [q q q])"
+(format "%" (Y (select {e: (reverse b) r: (first (at We 0)) from: G0 by: g}))) -- "(list LIST [e e e])"
+(format "%" (Y (select {e: (reverse b) r: (first (at (at We 0) 0)) from: G0 by: g}))) -- "(list SYM [e e e])"
+(format "%" (Y (select {e: (reverse b) r: (first (at Wr 0)) from: G0 by: g}))) -- "(list LIST [r r r])"
+(format "%" (Y (select {e: (reverse b) r: (first (at (at Wr 0) 0)) from: G0 by: g}))) -- "(list SYM [r r r])"
+(format "%" (Y (select {e: (reverse b) r: (first (at Wg 0)) from: G0 by: g}))) -- "(list LIST [g g g])"
+(format "%" (Y (select {e: (reverse b) r: (first (at (at Wg 0) 0)) from: G0 by: g}))) -- "(list SYM [g g g])"
+(format "%" (Y (select {e: (reverse b) r: (first (at Wfrom 0)) from: G0 by: g}))) -- "(list LIST [from from from])"
+(format "%" (Y (select {e: (reverse b) r: (first (at (at Wfrom 0) 0)) from: G0 by: g}))) -- "(list SYM [from from from])"
+;; the same over no group
+(format "%" (Y (select {e: (reverse b) r: (first (at Wq 0)) from: Gq where: (> b 9) by: g}))) -- "(list SYM [])"
+(format "%" (Y (select {e: (reverse b) r: (first (at (at Wq 0) 0)) from: Gq where: (> b 9) by: g}))) -- "(list SYM [])"
+(format "%" (Y (select {e: (reverse b) r: (first (at We 0)) from: G0 where: (> b 9) by: g}))) -- "(list SYM [])"
+(format "%" (Y (select {e: (reverse b) r: (first (at (at We 0) 0)) from: G0 where: (> b 9) by: g}))) -- "(list SYM [])"
+(format "%" (Y (select {e: (reverse b) r: (first (at Wr 0)) from: G0 where: (> b 9) by: g}))) -- "(list SYM [])"
+(format "%" (Y (select {e: (reverse b) r: (first (at (at Wr 0) 0)) from: G0 where: (> b 9) by: g}))) -- "(list SYM [])"
+(format "%" (Y (select {e: (reverse b) r: (first (at Wg 0)) from: G0 where: (> b 9) by: g}))) -- "(list SYM [])"
+(format "%" (Y (select {e: (reverse b) r: (first (at (at Wg 0) 0)) from: G0 where: (> b 9) by: g}))) -- "(list SYM [])"
+(format "%" (Y (select {e: (reverse b) r: (first (at Wfrom 0)) from: G0 where: (> b 9) by: g}))) -- "(list SYM [])"
+(format "%" (Y (select {e: (reverse b) r: (first (at (at Wfrom 0) 0)) from: G0 where: (> b 9) by: g}))) -- "(list SYM [])"
+;; beside a running function
+(format "%" (Y (select {e: (sum b) r: (first (at Wq 0)) l: (sums b) from: Gq by: g}))) -- "(list LIST [q q q])"
+(format "%" (Y (select {e: (sum b) r: (first (at (at Wq 0) 0)) l: (sums b) from: Gq by: g}))) -- "(list SYM [q q q])"
+(format "%" (Y (select {e: (sum b) r: (first (at We 0)) l: (sums b) from: G0 by: g}))) -- "(list LIST [e e e])"
+(format "%" (Y (select {e: (sum b) r: (first (at (at We 0) 0)) l: (sums b) from: G0 by: g}))) -- "(list SYM [e e e])"
+(format "%" (Y (select {e: (sum b) r: (first (at Wr 0)) l: (sums b) from: G0 by: g}))) -- "(list LIST [r r r])"
+(format "%" (Y (select {e: (sum b) r: (first (at (at Wr 0) 0)) l: (sums b) from: G0 by: g}))) -- "(list SYM [r r r])"
+(format "%" (Y (select {e: (sum b) r: (first (at Wg 0)) l: (sums b) from: G0 by: g}))) -- "(list LIST [g g g])"
+(format "%" (Y (select {e: (sum b) r: (first (at (at Wg 0) 0)) l: (sums b) from: G0 by: g}))) -- "(list SYM [g g g])"
+(format "%" (Y (select {e: (sum b) r: (first (at Wfrom 0)) l: (sums b) from: G0 by: g}))) -- "(list LIST [from from from])"
+(format "%" (Y (select {e: (sum b) r: (first (at (at Wfrom 0) 0)) l: (sums b) from: G0 by: g}))) -- "(list SYM [from from from])"
+;; beside an and that a literal stops
+(format "%" (Y (select {e: (and false (> (sum b) 1)) r: (first (at Wq 0)) from: Gq by: g}))) -- "(list SYM [q q q])"
+(format "%" (Y (select {e: (and false (> (sum b) 1)) r: (first (at (at Wq 0) 0)) from: Gq by: g}))) -- "(list SYM [q q q])"
+(format "%" (Y (select {e: (and false (> (sum b) 1)) r: (first (at We 0)) from: G0 by: g}))) -- "(list SYM [e e e])"
+(format "%" (Y (select {e: (and false (> (sum b) 1)) r: (first (at (at We 0) 0)) from: G0 by: g}))) -- "(list SYM [e e e])"
+(format "%" (Y (select {e: (and false (> (sum b) 1)) r: (first (at Wr 0)) from: G0 by: g}))) -- "(list SYM [r r r])"
+(format "%" (Y (select {e: (and false (> (sum b) 1)) r: (first (at (at Wr 0) 0)) from: G0 by: g}))) -- "(list SYM [r r r])"
+(format "%" (Y (select {e: (and false (> (sum b) 1)) r: (first (at Wg 0)) from: G0 by: g}))) -- "(list SYM [g g g])"
+(format "%" (Y (select {e: (and false (> (sum b) 1)) r: (first (at (at Wg 0) 0)) from: G0 by: g}))) -- "(list SYM [g g g])"
+(format "%" (Y (select {e: (and false (> (sum b) 1)) r: (first (at Wfrom 0)) from: G0 by: g}))) -- "(list SYM [from from from])"
+(format "%" (Y (select {e: (and false (> (sum b) 1)) r: (first (at (at Wfrom 0) 0)) from: G0 by: g}))) -- "(list SYM [from from from])"
+;; beside a count of distinct values
+(format "%" (Y (select {e: (count (distinct b)) r: (first (at Wq 0)) from: Gq by: g}))) -- "(list LIST [q q q])"
+(format "%" (Y (select {e: (count (distinct b)) r: (first (at (at Wq 0) 0)) from: Gq by: g}))) -- "(list SYM [q q q])"
+(format "%" (Y (select {e: (count (distinct b)) r: (first (at We 0)) from: G0 by: g}))) -- "(list LIST [e e e])"
+(format "%" (Y (select {e: (count (distinct b)) r: (first (at (at We 0) 0)) from: G0 by: g}))) -- "(list SYM [e e e])"
+(format "%" (Y (select {e: (count (distinct b)) r: (first (at Wr 0)) from: G0 by: g}))) -- "(list LIST [r r r])"
+(format "%" (Y (select {e: (count (distinct b)) r: (first (at (at Wr 0) 0)) from: G0 by: g}))) -- "(list SYM [r r r])"
+(format "%" (Y (select {e: (count (distinct b)) r: (first (at Wg 0)) from: G0 by: g}))) -- "(list LIST [g g g])"
+(format "%" (Y (select {e: (count (distinct b)) r: (first (at (at Wg 0) 0)) from: G0 by: g}))) -- "(list SYM [g g g])"
+(format "%" (Y (select {e: (count (distinct b)) r: (first (at Wfrom 0)) from: G0 by: g}))) -- "(list LIST [from from from])"
+(format "%" (Y (select {e: (count (distinct b)) r: (first (at (at Wfrom 0) 0)) from: G0 by: g}))) -- "(list SYM [from from from])"
+;; a (quote x) the program writes as an output keeps its type
+(type (at (select {n: (count b) r: (quote x) from: G0 by: g}) 'r)) -- 'LIST
