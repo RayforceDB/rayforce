@@ -39,6 +39,7 @@
 #include "lang/eval.h"      /* ray_exec_t: a worker VM's exec area */
 #include "core/profile.h"   /* ray_profile_now_ns: pmap times its first call */
 #include "lang/callprof.h"  /* ray_callprof_on: pmap runs as map under .sys.profile */
+#include "lang/sig.h"       /* ray_sig_arity: lag and lead take one argument or two */
 #include "store/enccol.h"   /* ray_enccol_is_parted: (at tbl 'col) on an encoded slot */
 #include <stdatomic.h>
 #include <math.h>
@@ -6795,14 +6796,16 @@ static void ts_set_boundary(ray_t* out, int64_t idx) {
     }
 }
 
-static ray_t* shift_vec_eager(ray_t* x, bool lead) {
+/* x moved `rows` rows (1 or more) back, or ahead when `lead`: the rows with
+ * no source row are the boundary. */
+static ray_t* shift_vec_eager(ray_t* x, bool lead, int64_t rows) {
     if (!x || RAY_IS_ERR(x)) return x;
-    if (x->type == RAY_STR || x->type == RAY_LIST) return shift_cells(x, lead, 1);
+    if (x->type == RAY_STR || x->type == RAY_LIST) return shift_cells(x, lead, rows);
     if (!ray_is_vec(x)) return ray_error("type", "time-series shift expects a vector input");
     if (RAY_IS_PARTED(x->type)) {
         ray_t* flat = parted_to_flat_vec(x);
         if (!flat || RAY_IS_ERR(flat)) return flat ? flat : ray_error("oom", NULL);
-        ray_t* out = shift_vec_eager(flat, lead);
+        ray_t* out = shift_vec_eager(flat, lead, rows);
         ray_release(flat);
         return out;
     }
@@ -6813,8 +6816,8 @@ static ray_t* shift_vec_eager(ray_t* x, bool lead) {
     ray_t* out = ts_alloc_like(x);
     if (!out || RAY_IS_ERR(out)) return out;
     if (n == 0) return out;
-    if (n == 1) {
-        ts_set_boundary(out, 0);
+    if (rows >= n) {
+        for (int64_t i = 0; i < n; i++) ts_set_boundary(out, i);
         return out;
     }
 
@@ -6826,23 +6829,23 @@ static ray_t* shift_vec_eager(ray_t* x, bool lead) {
         .src = x,
         .dst = out,
         .pool = pool,
-        .src_off = lead ? 1 : 0,
-        .dst_off = lead ? 0 : 1,
+        .src_off = lead ? rows : 0,
+        .dst_off = lead ? 0 : rows,
         .esz = esz
     };
-    ray_pool_dispatch(pool, ts_shift_copy_fn, &ctx, n - 1);
+    ray_pool_dispatch(pool, ts_shift_copy_fn, &ctx, n - rows);
     if (pool_cancelled(pool)) { ray_release(out); return ray_error("cancel", "interrupted"); }
-    ts_set_boundary(out, lead ? n - 1 : 0);
+    for (int64_t i = 0; i < rows; i++) ts_set_boundary(out, lead ? n - 1 - i : i);
     if (x->attrs & RAY_ATTR_HAS_NULLS) out->attrs |= RAY_ATTR_HAS_NULLS;
     return out;
 }
 
 ray_t* lag_vec_eager(ray_t* x) {
-    return shift_vec_eager(x, false);
+    return shift_vec_eager(x, false, 1);
 }
 
 ray_t* lead_vec_eager(ray_t* x) {
-    return shift_vec_eager(x, true);
+    return shift_vec_eager(x, true, 1);
 }
 
 static bool ts_delta_type(int8_t t) {
@@ -8771,21 +8774,63 @@ ray_t* ts_moving_fn(ray_t* n, ray_t* x, uint16_t opcode) {
     return ray_error("type", "%s expects a vector input, got %s", ts_moving_name(opcode), ray_type_name(x ? x->type : 0));
 }
 
-ray_t* ray_lag_fn(ray_t* x) {
-    if (ray_is_lazy(x)) return ray_lazy_append(x, OP_LAG);
-    if (ray_is_vec(x)) return ts_start_lazy_unary(x, OP_LAG, ray_lag_op);
-    if (ray_is_empty_list(x)) { ray_retain(x); return x; }   /* (list) in, (list) out (#1790) */
-    if (x && x->type == RAY_LIST) return lag_vec_eager(x);   /* its cells move (#2175) */
-    return ray_error("type", "lag expects a vector input, got %s", ray_type_name(x ? x->type : 0));
+/* The row count of lag and lead, as a call or a window's funcs: gives it: an
+ * I64, I32 or I16 atom, not null, 1 or more; a lazy one is worked out first.
+ * NULL with *out set, or the error, which names the caller `who`. */
+ray_t* ray_shift_rows_arg(ray_t* c, const char* who, int64_t* out) {
+    ray_t* own = NULL;
+    if (c && ray_is_lazy(c)) {
+        ray_retain(c);
+        own = c = ray_lazy_materialize(c);   /* consumes the ref */
+        if (!c || RAY_IS_ERR(c)) return c ? c : ray_error("oom", NULL);
+    }
+    bool ok = c && !RAY_ATOM_IS_NULL(c);
+    int64_t rows = 0;
+    switch (ok ? c->type : 0) {
+        case -RAY_I64: rows = c->i64; break;
+        case -RAY_I32: rows = c->i32; break;
+        case -RAY_I16: rows = c->i16; break;
+        default: ok = false;
+    }
+    if (own) ray_release(own);
+    if (!ok) return ray_error("domain", "%s takes a positive integer row count", who);
+    if (rows < 1) return ray_error("range", "%s moves by 1 row or more", who);
+    *out = rows;
+    return NULL;
 }
 
-ray_t* ray_lead_fn(ray_t* x) {
-    if (ray_is_lazy(x)) return ray_lazy_append(x, OP_LEAD);
-    if (ray_is_vec(x)) return ts_start_lazy_unary(x, OP_LEAD, ray_lead_op);
+/* (lag x) and (lead x) move x one row; (lag x n) and (lead x n) move it n
+ * rows, n a positive integer.  One row starts or extends a lazy chain; any
+ * other count is answered at once. */
+static ray_t* ts_shift_fn(ray_t** args, int64_t n, bool lead) {
+    const char* name = lead ? "lead" : "lag";
+    if (n < 1 || n > 2) return ray_sig_arity(name, "1 or 2", (int)n);
+    ray_t* x = args[0];
+    int64_t rows = 1;
+    if (n == 2) {
+        ray_t* err = ray_shift_rows_arg(args[1], name, &rows);
+        if (err) return err;
+    }
+    if (rows == 1) {
+        if (ray_is_lazy(x)) return ray_lazy_append(x, lead ? OP_LEAD : OP_LAG);
+        if (ray_is_vec(x)) return ts_start_lazy_unary(x, lead ? OP_LEAD : OP_LAG, lead ? ray_lead_op : ray_lag_op);
+    } else if (ray_is_lazy(x)) {
+        ray_retain(x);
+        ray_t* v = ray_lazy_materialize(x);   /* consumes the ref */
+        if (!v || RAY_IS_ERR(v)) return v ? v : ray_error("type", "%s: a lazy argument answered no value", name);
+        ray_t* r = ts_shift_fn((ray_t*[]){ v, args[1] }, 2, lead);
+        ray_release(v);
+        return r;
+    } else if (ray_is_vec(x)) {
+        return shift_vec_eager(x, lead, rows);
+    }
     if (ray_is_empty_list(x)) { ray_retain(x); return x; }   /* (list) in, (list) out (#1790) */
-    if (x && x->type == RAY_LIST) return lead_vec_eager(x);   /* its cells move (#2175) */
-    return ray_error("type", "lead expects a vector input, got %s", ray_type_name(x ? x->type : 0));
+    if (x && x->type == RAY_LIST) return shift_vec_eager(x, lead, rows);   /* its cells move (#2175) */
+    return ray_error("type", "%s expects a vector input, got %s", name, ray_type_name(x ? x->type : 0));
 }
+
+ray_t* ray_lag_fn(ray_t** args, int64_t n)  { return ts_shift_fn(args, n, false); }
+ray_t* ray_lead_fn(ray_t** args, int64_t n) { return ts_shift_fn(args, n, true); }
 
 ray_t* ray_deltas_fn(ray_t* x) {
     if (ray_is_lazy(x)) return ray_lazy_append(x, OP_DELTAS);

@@ -27007,8 +27007,8 @@ ray_t* ray_select_fn(ray_t** args, int64_t n) {
  * aggregate the name holds (agg_kernel_of_fn), as a select's aggregates are
  * judged (#1814), so an alias of sum windows as sum and a name rebound to
  * another function does not.  The kernels reachable are the seven
- * aggregates, min/max/sum/avg/count/first/last, and rank.  255 when it
- * holds none of them. */
+ * aggregates, min/max/sum/avg/count/first/last, rank, and lag and lead.
+ * 255 when it holds none of them. */
 static uint8_t win_kind_from_fn(int64_t sym_id) {
     switch (resolve_agg_opcode(sym_id)) {
     case OP_SUM:   return RAY_WIN_SUM;
@@ -27026,6 +27026,13 @@ static uint8_t win_kind_from_fn(int64_t sym_id) {
     ray_t* fn = agg_head_fn(sym_id);
     if (fn && fn->type == RAY_UNARY &&
         (ray_unary_fn)(uintptr_t)fn->i64 == ray_rank_fn) return RAY_WIN_FN_RANK;
+    /* lag and lead are no aggregates: they are known by the builtin the
+     * name holds, as the aggregates above are. */
+    if (fn && fn->type == RAY_VARY) {
+        const void* f = (const void*)(uintptr_t)fn->i64;
+        if (f == (const void*)ray_lag_fn)  return RAY_WIN_LAG;
+        if (f == (const void*)ray_lead_fn) return RAY_WIN_LEAD;
+    }
     return 255;
 }
 
@@ -27038,6 +27045,95 @@ static int window_order_dir(ray_t* key) {
     if (n == 3 && memcmp(p, "asc", 3) == 0)   return 0;
     if (n == 4 && memcmp(p, "desc", 4) == 0)  return 1;
     return -1;
+}
+
+/* The names a lambda's frame binds while win_count_reads_col reads its
+ * body: its parameters, what it captured and its `let`s. */
+typedef struct win_names_s {
+    const struct win_names_s* up;       /* where a literal was written */
+    const struct win_names_s* caller;   /* the read that reached this body */
+    const ray_t* id;                    /* the lambda read, against re-entry */
+    ray_t* params;
+    ray_t* captured;
+    ray_t* body;
+} win_names_t;
+
+/* Does `e` hold (let name ...), outside a lambda literal? */
+static bool win_binds_let(ray_t* e, int64_t name) {
+    if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len < 1) return false;
+    ray_t** es = (ray_t**)ray_data(e);
+    if (wv_head_is_let(es[0]) && e->len > 1 && es[1] && es[1]->type == -RAY_SYM && es[1]->i64 == name) return true;
+    if (wv_head_native(es[0], NULL) == (const void*)ray_fn) return false;
+    for (int64_t i = 0; i < e->len; i++)
+        if (win_binds_let(es[i], name)) return true;
+    return false;
+}
+
+static bool win_name_bound(const win_names_t* w, int64_t name) {
+    for (; w; w = w->up) {
+        ray_t* v[2] = { w->params, w->captured };
+        for (int k = 0; k < 2; k++)
+            for (int64_t i = 0; v[k] && v[k]->type == RAY_SYM && i < v[k]->len; i++)
+                if (sym_cell_runtime_id(v[k], i) == name) return true;
+        if (win_binds_let(w->body, name)) return true;
+    }
+    return false;
+}
+
+/* Does the row count `e` of a window's lag or lead read a column of `tbl`:
+ * by a name in it, or in the body of a helper it names, which sees the
+ * columns before the globals?  A name the body binds itself is its own.
+ * `left` bounds the read of helpers that call helpers. */
+static bool win_count_reads_col(ray_t* e, ray_t* tbl, const win_names_t* w, int64_t* left) {
+    if (!e || --*left < 0) return false;
+    if (e->type == -RAY_SYM) {
+        if (win_name_bound(w, e->i64)) return false;
+        if (tbl_has_col(tbl, e->i64)) return true;
+        if (e->attrs & ATTR_QUOTED) return false;
+        const int64_t* segs;
+        if (ray_sym_is_dotted(e->i64) && ray_sym_segs(e->i64, &segs) >= 1)
+            return !win_name_bound(w, segs[0]) && tbl_has_col(tbl, segs[0]);
+        ray_t* f = ray_env_get(e->i64);
+        if (!f || f->type != RAY_LAMBDA) return false;
+        for (const win_names_t* c = w; c; c = c->caller) if (c->id == f) return false;
+        ray_t* cap = LAMBDA_CLOSURE(f);
+        win_names_t in = { NULL, w, f, LAMBDA_PARAMS(f), cap && cap->type == RAY_DICT ? ray_dict_keys(cap) : NULL, LAMBDA_BODY(f) };
+        return win_count_reads_col(LAMBDA_BODY(f), tbl, &in, left);
+    }
+    if (e->type != RAY_LIST || (e->attrs & ATTR_QUOTED)) return false;
+    ray_t** es = (ray_t**)ray_data(e);
+    const void* form = e->len ? wv_head_native(es[0], NULL) : NULL;
+    if (form == (const void*)ray_quote_fn) return false;
+    bool lit = form == (const void*)ray_fn && e->len > 2;
+    win_names_t in = { w, w, NULL, lit ? es[1] : NULL, NULL, e };
+    for (int64_t i = lit ? 2 : 0; i < e->len; i++) {
+        if (lit) in.body = es[i];
+        if (win_count_reads_col(es[i], tbl, lit ? &in : w, left)) return true;
+    }
+    return false;
+}
+
+/* The row count of a window's (lag col n) or (lead col n), the call `e`:
+ * evaluated once, as the direct call's argument is, a literal, a name, a
+ * parameter or a call.  One that reads a column of the table has no one
+ * value for the window and is refused.  NULL with *out set, or the error. */
+static __attribute__((noinline)) ray_t* win_shift_rows(ray_t* e, const char* name, ray_t* tbl, int64_t* out) {
+    if (ray_len(e) > 3)
+        return ray_error("arity", "window: %s takes a column and a row count, got %lld arguments",
+                         name, (long long)ray_len(e) - 1);
+    char who[64];
+    snprintf(who, sizeof who, "window: %s", name);
+    ray_t* c = ((ray_t**)ray_data(e))[2];
+    if (c && ray_is_atom(c) && c->type != -RAY_SYM) return ray_shift_rows_arg(c, who, out);
+    win_names_t top = { NULL, NULL, NULL, NULL, NULL, c };   /* a do's lets */
+    int64_t left = 65536;
+    if (win_count_reads_col(c, tbl, &top, &left))
+        return ray_error("domain", "%s takes a row count that reads no column of the table", who);
+    ray_t* v = ray_eval(c);
+    if (!v || RAY_IS_ERR(v)) return v ? v : ray_error("oom", NULL);
+    ray_t* err = ray_shift_rows_arg(v, who, out);
+    ray_release(v);
+    return err;
 }
 
 /*
@@ -27279,6 +27375,18 @@ static __attribute__((noinline)) ray_t* window_run(ray_t** args, int64_t n) {
         }
         func_kinds[fi]  = kind;
         func_params[fi] = 0;
+        /* lag and lead take the number of rows back or ahead as a second
+         * argument; one row when it is left out */
+        if (kind == RAY_WIN_LAG || kind == RAY_WIN_LEAD) {
+            func_params[fi] = 1;
+            ray_t* err = ray_len(val_expr) > 2
+                       ? win_shift_rows(val_expr, ray_str_ptr(fn_s), tbl, &func_params[fi]) : NULL;
+            if (err) {
+                DICT_VIEW_CLOSE(fv); scratch_free(outname_hdr); scratch_free(funcs_hdr); scratch_free(order_hdr); scratch_free(part_hdr);
+                ray_graph_free(g); ray_release(tbl);
+                return err;
+            }
+        }
 
         /* Input column name */
         if (!col_expr || col_expr->type != -RAY_SYM) {
@@ -41463,6 +41571,23 @@ static ray_t* query_hoist_running(ray_t* e, run_hoist_t* h, int depth) {
     return out;
 }
 
+/* Is the call `e`, its head the builtin itself, a lag or lead with a row
+ * count, or a lag or lead of one?  Over a LIST column it gives the column's
+ * cells in other rows, one per row.  A call of one argument alone is the
+ * planner's, or is left where it stands (#2251). */
+static bool query_call_shifts_by(ray_t* e) {
+    while (e && e->type == RAY_LIST && !(e->attrs & ATTR_QUOTED) && e->len >= 2) {
+        ray_t** es = (ray_t**)ray_data(e);
+        ray_t* h = es[0];
+        ray_t* fn = h && h->type == -RAY_SYM ? ray_env_get_head(h->i64) : NULL;
+        if (!fn || fn->type != RAY_VARY || ((ray_vary_fn)(uintptr_t)fn->i64 != ray_lag_fn &&
+                                            (ray_vary_fn)(uintptr_t)fn->i64 != ray_lead_fn)) return false;
+        if (e->len == 3) return true;
+        e = es[1];
+    }
+    return false;
+}
+
 /* The select with every outermost running call of its outputs evaluated
  * over the whole table into a hidden column of a new from: table, when the
  * select falls back to the evaluator; a where: then keeps that column's
@@ -41618,7 +41743,8 @@ static ray_t* select_plan_running_where(ray_t* dict, ray_t* tbl, bool grouped, u
             }
             first[ncols] = h.calls[j];
             cols[ncols] = NULL;
-            if (col && !RAY_IS_ERR(col) && ray_is_vec(col) && col->type != RAY_LIST && col->len == nrows) {
+            if (col && !RAY_IS_ERR(col) && col->len == nrows &&
+                (col->type == RAY_LIST ? query_call_shifts_by(h.calls[j]) : ray_is_vec(col))) {
                 cols[ncols++] = col;
                 continue;
             }

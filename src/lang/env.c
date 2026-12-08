@@ -1229,6 +1229,12 @@ static ray_t* env_resolve_impl(int64_t sym_id, uint8_t* rows, bool in_callee) {
     return env_walk_path(root, segs, n);
 }
 
+/* Is `fn` an accessor a dotted name calls: a unary builtin, or a variadic
+ * one whose call of one argument is in the unary table (lag, lead)? */
+RAY_INLINE bool env_fn_takes_one(const ray_t* fn) {
+    return fn->type == RAY_UNARY || (fn->type == RAY_VARY && (fn->aux[15] & RAY_FNQ_LOWER_UNARY));
+}
+
 /* The dotted walk below a resolved head `v` (borrowed): segs[1..n-1] as
  * linked-column derefs, container probes or unary accessors, in that
  * order.  An owned result, NULL when a segment names nothing, or the error
@@ -1278,7 +1284,7 @@ RAY_INLINE ray_t* env_walk_path(ray_t* v, const int64_t* segs, int n) {
          * segment resolution going through the normal function
          * registration path instead of a bespoke table.
          *
-         * Walk both scope and global env looking for a RAY_UNARY
+         * Walk both scope and global env looking for such a
          * binding — a local non-callable (e.g. a column named `ss`
          * pushed into scope by the select fallback) must not shadow
          * the globally-registered accessor function. */
@@ -1287,7 +1293,7 @@ RAY_INLINE ray_t* env_walk_path(ray_t* v, const int64_t* segs, int n) {
             ray_scope_frame_t* f = &__VM->scope_stack[d];
             for (int32_t k = 0; k < f->count; k++) {
                 if (f->keys[k] == segs[i] && f->vals[k]
-                    && f->vals[k]->type == RAY_UNARY) {
+                    && env_fn_takes_one(f->vals[k])) {
                     fn = f->vals[k];
                     break;
                 }
@@ -1296,11 +1302,11 @@ RAY_INLINE ray_t* env_walk_path(ray_t* v, const int64_t* segs, int n) {
         }
         if (!fn) {
             ray_t* g = env_global_lookup(segs[i]);
-            if (g && g->type == RAY_UNARY) fn = g;
+            if (g && env_fn_takes_one(g)) fn = g;
         }
         if (fn) {
-            ray_unary_fn f = (ray_unary_fn)(uintptr_t)fn->i64;
-            ray_t* r = f(v);
+            ray_t* r = fn->type == RAY_UNARY ? ((ray_unary_fn)(uintptr_t)fn->i64)(v)
+                                             : ((ray_vary_fn)(uintptr_t)fn->i64)(&v, 1);
             if (fresh) ray_release(v);
             if (!r || RAY_IS_ERR(r)) return NULL;
             v = r;

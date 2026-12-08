@@ -200,6 +200,30 @@ descending:
          funcs: {total: (sum Price)}})
 ```
 
+`funcs:` also takes `lag` and `lead`: the value one row back or ahead in the
+partition's order, or `n` rows away with a second argument. The result keeps
+the value column's type and is null where the partition has no such row.
+`frame:` does not bear on them. The count is evaluated once, as the direct
+call's argument is: a literal, a global, a call such as `(+ 1 1)` or a
+lambda's parameter, with the direct call's errors (`range` below 1, `domain`
+for a null or a count that is no integer, `arity` for a third argument); a
+count that reads a column of the table is a `domain` error:
+
+```lisp
+(set T (table [k o v] (list ['a 'a 'a 'b 'b] [3 1 2 1 2] [30 10 20 1 2])))
+(window {from: T
+         part: [k]
+         asc: [o]
+         funcs: {prev: (lag v) next: (lead v) prev2: (lag v 2)}})
+; k o v  prev next prev2
+; ----------------------
+; a 3 30 20   0Nl  10
+; a 1 10 0Nl  20   0Nl
+; a 2 20 10   30   0Nl
+; b 1 1  0Nl  2    0Nl
+; b 2 2  1    0Nl  0Nl
+```
+
 The `part:` keys group rows as `select`'s `by:` does: a float `-0.0` is
 the key `0.0`, for one key or several
 ([#2170](https://github.com/RayforceDB/rayforce/issues/2170)).
