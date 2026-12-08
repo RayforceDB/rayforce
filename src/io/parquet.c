@@ -2862,8 +2862,11 @@ static bool pq_seed_intern(pq_seed_job* j, pq_seed_state* st) {
          * under the dictionary's lock */
         pq_seed_find f = {imp,st->strs,st->lens,st->hashes,st->ids};
         ray_pool_t* pool = ray_pool_get();
+        uint64_t skips = ray_pool_skips(pool);
         if (ray_pool_par_dispatch_ok(pool,m,16384)) ray_pool_dispatch(pool,pq_seed_find_task,&f,m);
         else pq_seed_find_task(&f,0,0,m);
+        /* a skipped task looked up nothing: its ids are unwritten (#2210) */
+        if (ray_pool_skipped(pool,skips)) { st->err = "scan interrupted"; return false; }
         int64_t q = 0;
         for (int64_t k = 0; k < m; k++) if (st->ids[k] < 0) {
             st->miss[q] = k; st->strs[q] = st->strs[k]; st->lens[q] = st->lens[k]; st->hashes[q] = st->hashes[k]; q++;
@@ -2880,7 +2883,7 @@ static void pq_seed_commit(pq_seed_job* jobs, int64_t b0, int64_t b1, pq_seed_st
     for (int64_t t = b0; !st->err && t < b1; t++) {
         pq_seed_job* j = &jobs[t];
         if (j->err) { st->err = j->err; st->bad = t; break; }
-        if (!pq_seed_intern(j,st)) { st->err = PQ_OOM_SYM_DOMAIN; st->bad = t; break; }
+        if (!pq_seed_intern(j,st)) { if (!st->err) st->err = PQ_OOM_SYM_DOMAIN; st->bad = t; break; }
         j->count = ray_sym_domain_count(j->r->schema[j->c].import_domain);
         if (j->values) {   /* the rows' entries to their positions */
             const int64_t* pos = j->list->pos;
@@ -2947,9 +2950,12 @@ static const char* pq_seed_chunks(pq_seed_job* jobs, int64_t n, int64_t* bad) {
         if (!k && !pk) break;
         pq_seed_work work = {jobs,base,pb,pipe ? pb+pk : pb,&st};
         int64_t tasks = k + (pipe && pk > 0);
+        uint64_t skips = ray_pool_skips(pool);
         if (tasks > 1 && ray_pool_par_dispatch_ok(pool,tasks,1)) ray_pool_dispatch_n(pool,pq_seed_task,&work,(uint32_t)tasks);
         else pq_seed_task(&work,0,0,tasks);
-        if (ray_interrupted()) { err = "scan interrupted"; *bad = base; break; }
+        /* a skipped task read no page, and the window is committed below
+         * or by the next dispatch (#2210) */
+        if (ray_pool_skipped(pool,skips) || ray_interrupted()) { err = "scan interrupted"; *bad = base; break; }
         if (!pipe) pq_seed_commit(jobs,base,base+k,&st);
         pb = base; pk = pipe ? k : 0; base += k;
     }
@@ -5240,6 +5246,9 @@ static void pq_sym_grouped(pq_direct_work* dw, ray_symgrp_t* g, ray_symimp_t* im
                            int groups, int par, int64_t budget, int64_t workers, bool trace, pq_symb* sb) {
     ray_parquet_t* r = dw->parent;
     ray_pool_t* pool = ray_pool_get();
+    /* a task a cancel skipped wrote nothing the passes after it read: the
+     * import answers cancel (#2210) */
+    uint64_t skips = ray_pool_skips(pool);
     pq_gwork w = {.dw = dw, .c = c, .g = g, .imp = imp, .hmask = UINT64_MAX, .sb = sb};
     w.acap = budget/4/workers;
     if (w.acap < ((int64_t)4 << 20)) w.acap = (int64_t)4 << 20;
@@ -5273,10 +5282,14 @@ static void pq_sym_grouped(pq_direct_work* dw, ray_symgrp_t* g, ray_symimp_t* im
         else pq_g1_task(&w,0,0,tasks);
     }
     for (int64_t t = 0; t < tasks; t++) if (dw->errors[t]) goto out;
-    if (ray_interrupted()) goto out;
+    if (ray_pool_skipped(pool,skips) || ray_interrupted()) { dw->errors[0] = ray_error("cancel","parquet conversion interrupted"); goto out; }
     if (trace) { io1 = pq_io_now(); t1 = ray_profile_now_ns(); }
     /* the verdicts, group by group */
-    if (pq_g_inject("p2") || !ray_symgrp_resolve(g,par)) { dw->errors[0] = pq_g_error(dw->parent,"symbol dictionary allocation or file growth failed",-1); goto out; }
+    if (pq_g_inject("p2") || !ray_symgrp_resolve(g,par)) {
+        dw->errors[0] = ray_pool_skipped(pool,skips) ? ray_error("cancel","parquet conversion interrupted")
+                      : pq_g_error(dw->parent,"symbol dictionary allocation or file growth failed",-1);
+        goto out;
+    }
     if (trace) { io2 = pq_io_now(); t2 = ray_profile_now_ns(); }
     /* second decode, window by window: the candidates' records of a window
      * (from earlier passes and windows) in half the budget */
@@ -5296,7 +5309,7 @@ static void pq_sym_grouped(pq_direct_work* dw, ray_symgrp_t* g, ray_symimp_t* im
         if (ray_pool_par_dispatch_ok(pool,tb-ta,2)) ray_pool_dispatch_n(pool,pq_g2_task,&w,(uint32_t)(tb-ta));
         else pq_g2_task(&w,0,0,tb-ta);
         for (int64_t t = ta; t < tb; t++) if (dw->errors[t]) goto out;
-        if (ray_interrupted()) goto out;
+        if (ray_pool_skipped(pool,skips) || ray_interrupted()) { dw->errors[ta] = ray_error("cancel","parquet conversion interrupted"); goto out; }
         int64_t* redo = NULL; int64_t nredo = 0;
         pq_tio_t sa = pq_tio_now(trace);
         if (pq_g_inject("settle") || !ray_symgrp_settle(g,&redo,&nredo)) { dw->errors[ta] = pq_g_error(dw->parent,"symbol comparison failed",-1); goto out; }
@@ -5743,7 +5756,13 @@ static ray_t* pq_write_direct(ray_parquet_t* r, ray_col_stream_t* writers) {
         seed0 = pq_imp_count(writers,order,nnum,r->ncols);
         const char* se = seed_direct ? pq_seed_direct(r,order,nnum,nd,&entries,&bad_col,&sdicts)
                                      : pq_seed_dicts(r,order,nnum,nd,&entries,&bad_col);
-        if (se) { err = ray_interrupted() ? ray_error("cancel","parquet conversion interrupted") : pq_col_error(r,se,bad_col); goto done; }
+        if (se) {
+            /* "scan interrupted": a cancel, by a request or by the pool's
+             * flag alone (#2210) */
+            err = ray_interrupted() || !strcmp(se,"scan interrupted") ? ray_error("cancel","parquet conversion interrupted")
+                                                                      : pq_col_error(r,se,bad_col);
+            goto done;
+        }
         work.dicts = sdicts;
         seeded = pq_imp_count(writers,order,nnum,r->ncols);
         if (trace) fprintf(stderr,"parquet symseed: cols=%lld groups=%lld entries=%lld ms=%.1f\n",(long long)(nd-nnum),

@@ -494,7 +494,11 @@ bool ray_symgrp_resolve(ray_symgrp_t* g, int par) {
     if (ok && nb > 1) {
         sg_par_t x = { .g = g, .b = gb, .ng = ng };
         atomic_init(&x.next, 0);
+        uint64_t skips = ray_pool_skips(pool);
         ray_pool_dispatch_n(pool, sg_resolve_task, &x, (uint32_t)nb);
+        /* a cancel that skipped every task resolved no group: fail, and
+         * the import answers cancel (#2210) */
+        ok = !ray_pool_skipped(pool, skips);
         for (int64_t t = 0; t < g->ntasks; t++) nown += g->tasks[t].owned;
     } else {
         for (int gi = 0; ok && gi < ng; gi++) ok = sg_resolve_group(g, gi, &gb[0], &owners, &nown);

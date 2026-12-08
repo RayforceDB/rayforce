@@ -278,12 +278,15 @@ static int64_t parted_row_count(ray_t* input) {
     return total;
 }
 
-static void exec_like_parted_str(ray_t* input, uint8_t* dst,
+/* False when a cancel skipped a task: its rows' booleans are unwritten
+ * (#2210).  So for exec_like_parted_sym. */
+static bool exec_like_parted_str(ray_t* input, uint8_t* dst,
                                  const ray_glob_compiled_t* pc,
                                  bool use_simple,
                                  const char* pat_str, size_t pat_len) {
     ray_t** segs = (ray_t**)ray_data(input);
     ray_pool_t* pool = ray_pool_get();
+    uint64_t skips = ray_pool_skips(pool);
     int64_t out_off = 0;
 
     for (int64_t s = 0; s < input->len; s++) {
@@ -310,9 +313,10 @@ static void exec_like_parted_str(ray_t* input, uint8_t* dst,
         }
         out_off += seg_len;
     }
+    return !ray_pool_skipped(pool, skips);
 }
 
-static void exec_like_parted_sym(ray_t* input, uint8_t* dst,
+static bool exec_like_parted_sym(ray_t* input, uint8_t* dst,
                                  const ray_glob_compiled_t* pc,
                                  bool use_simple,
                                  const char* pat_str, size_t pat_len,
@@ -344,6 +348,7 @@ static void exec_like_parted_sym(ray_t* input, uint8_t* dst,
     uint8_t* lut = dict_n > 0 ? (uint8_t*)scratch_calloc(&lut_hdr, (size_t)dict_n) : NULL;
 
     ray_pool_t* pool = ray_pool_get();
+    uint64_t skips = ray_pool_skips(pool);
     if (lut) {
         /* One LUT for every segment: the partitions share the domain, so a
          * symbol resolved in one segment is known in the next. */
@@ -372,7 +377,7 @@ static void exec_like_parted_sym(ray_t* input, uint8_t* dst,
         }
         if (raw_ok) ray_sym_domain_raw_unpin(dom);
         scratch_free(lut_hdr);
-        return;
+        return !ray_pool_skipped(pool, skips);
     }
 
     if (lut_hdr) scratch_free(lut_hdr);
@@ -399,6 +404,7 @@ static void exec_like_parted_sym(ray_t* input, uint8_t* dst,
     }
     if (out_off < total_len)
         memset(dst + out_off, 0, (size_t)(total_len - out_off));
+    return true;
 }
 
 static ray_t* exec_like_input(ray_graph_t* g, ray_op_t* input_op) {
@@ -553,6 +559,11 @@ ray_t* ray_like_vec(ray_t* input, ray_t* pat_v, ray_t* selection) {
     int8_t in_type = input->type;
     bool in_parted = RAY_IS_PARTED(in_type);
     int8_t base_type = in_parted ? (int8_t)RAY_PARTED_BASETYPE(in_type) : in_type;
+    /* a pass below that dispatches: its pool and the tasks skipped before
+     * it, and whether every task of a parted pass ran (#2210) */
+    ray_pool_t* dpool = NULL;
+    uint64_t skips = 0;
+    bool all = true;
 
     /* Get pattern string */
     const char* pat_str = ray_str_ptr(pat_v);
@@ -574,9 +585,9 @@ ray_t* ray_like_vec(ray_t* input, ray_t* pat_v, ray_t* selection) {
     uint8_t* dst = (uint8_t*)ray_data(result);
 
     if (in_parted && base_type == RAY_STR) {
-        exec_like_parted_str(input, dst, &pc, use_simple, pat_str, pat_len);
+        all = exec_like_parted_str(input, dst, &pc, use_simple, pat_str, pat_len);
     } else if (in_parted && RAY_IS_SYM(base_type)) {
-        exec_like_parted_sym(input, dst, &pc, use_simple, pat_str, pat_len, empty_match, len);
+        all = exec_like_parted_sym(input, dst, &pc, use_simple, pat_str, pat_len, empty_match, len);
     } else if (in_type == RAY_STR) {
         /* Parallel substring/glob match over RAY_STR.  Wide text scans
          * over URL/title-like columns are memory-bandwidth bound; the
@@ -596,6 +607,7 @@ ray_t* ray_like_vec(ray_t* input, ray_t* pat_v, ray_t* selection) {
         };
         ray_pool_t* str_pool = ray_pool_get();
         if (ray_pool_par_dispatch_ok(str_pool, len, LIKE_PAR_MIN_ROWS_STR)) {
+            dpool = str_pool; skips = ray_pool_skips(str_pool);
             ray_pool_dispatch(str_pool, str_like_par_fn, &lctx, len);
         } else {
             str_like_par_fn(&lctx, 0, 0, len);
@@ -641,6 +653,7 @@ ray_t* ray_like_vec(ray_t* input, ray_t* pat_v, ray_t* selection) {
             rctx.raw_ok = dom ? ray_sym_domain_raw_pin(dom, &rctx.raw) : false;
             ray_pool_t* pool = ray_pool_get();
             bool par = ray_pool_par_dispatch_ok(pool, len, LIKE_PAR_MIN_ROWS_SYM);
+            if (par) { dpool = pool; skips = ray_pool_skips(pool); }
             /* A big FILE dictionary: mark the codes the rows name, resolve
              * them in dictionary order, then fill the rows from the table. */
             if (rctx.raw_ok && dict_n >= 65536 && work >= LIKE_SWEEP_MIN_ROWS &&
@@ -689,6 +702,12 @@ ray_t* ray_like_vec(ray_t* input, ray_t* pat_v, ray_t* selection) {
         }
     }
 
+    /* A cancel skips rows of the passes above: their booleans are unwritten
+     * (#2210).  The query answers cancel. */
+    if (!all || (dpool && ray_pool_skipped(dpool, skips))) {
+        ray_release(result);
+        return ray_error("cancel", NULL);
+    }
     return result;
 }
 
