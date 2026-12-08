@@ -2398,6 +2398,7 @@ static void pass_partition_pruning(ray_graph_t* g, ray_op_t* root) {
 
 ray_op_t* ray_optimize(ray_graph_t* g, ray_op_t* root) {
     if (!g || !root) return root;
+    if (RAY_UNLIKELY(g->cexpr_notes != NULL)) ray_graph_notes_free(g);
 
     ray_profile_span_start("optimize");
 

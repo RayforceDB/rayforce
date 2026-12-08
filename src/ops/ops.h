@@ -845,6 +845,13 @@ typedef struct ray_graph {
      * column rule for literals. */
     int             cexpr_helper_depth;
     uint32_t        cexpr_depth;   /* nested compile_expr_dag calls under way */
+    /* The nodes of the forms the text compiled so far shares, NULL until it
+     * has shared many (query.c, compile_shared, #2271); dropped by
+     * ray_optimize, which may rewrite them */
+    struct form_notes_s* cexpr_notes;
+    uint32_t        cexpr_shared;  /* shared forms met */
+    ray_t*          cexpr_root;    /* the outermost expression being compiled */
+    int8_t          cexpr_plain;   /* may its forms share nodes (compile_text_plain): 1, 0, or -1 not asked */
     bool            count_args_run;   /* exec_group ran the arguments of its counts (#2250) */
 
     /* Output aliases of the select being compiled (src/ops/query.c):
@@ -1063,6 +1070,8 @@ bool ray_morsel_next(ray_morsel_t* m);
 ray_t* ray_graph_take_err(ray_graph_t* g);
 ray_t* ray_graph_free_err(ray_graph_t* g, const char* code, const char* msg);
 void ray_graph_nodes_clear(void);   /* this thread's kept node arrays */
+/* Drops what compile_expr_dag noted of the forms its text shares (query.c). */
+void ray_graph_notes_free(ray_graph_t* g);
 ray_graph_t* ray_graph_new(ray_t* tbl);
 /* For a plan known to be small, as a lazy value's, of which many live at
  * once: at most 4,096 nodes, in a block of the heap. */

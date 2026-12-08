@@ -3416,6 +3416,114 @@ static ray_op_t* compile_agg_arg_dag(ray_graph_t* g, ray_t* expr) {
     return r && (r->flags & OP_FLAG_TEMPORAL_INT) ? NULL : r;
 }
 
+/* ---- a form the text shares, walked once (#2271) -------------------------
+ * A helper written in place holds its argument at every read of the
+ * parameter: one form, shared.  A walk of the text met it once per read, so
+ * with helpers nested in one another its cost grew by the number of reads
+ * at each level.  Here a walk notes what it found at a shared form and
+ * answers from the note when it meets the form again.  A note is found by
+ * the form and by all else the answer hangs on: `key`, a pointer, and `at`,
+ * the depth and the walk's flags.  The notes are one walk's own, so no name
+ * changes its value under them.  A query asks for none until FORM_READS
+ * calls have been written in place of parameters in one text, and a walk
+ * takes none until it has met FORM_NOTES_PLAIN shared forms, so a small text
+ * pays nothing; when there is no room for them the walk goes on without. */
+#define FORM_READS       16
+#define FORM_NOTES_PLAIN 64
+/* Calls so written in the text under way; from FORM_READS on it stays, to
+ * the end of the outermost query. */
+static _Thread_local uint32_t g_form_reads;
+static inline void form_reads_begin(void) { if (g_form_reads < FORM_READS) g_form_reads = 0; }
+typedef struct { ray_t* e; uintptr_t key; int64_t v; int64_t at; } form_note_t;
+typedef int64_t (*form_walk_t)(ray_t* e, int64_t at, void* arg);
+typedef struct form_notes_s {
+    form_note_t* notes;
+    ray_t*       hdr;
+    uint32_t     cap, n;    /* cap: a power of two, or 0 */
+    uint32_t     met;       /* shared forms met */
+    bool         own;       /* v is a text, retained */
+    form_walk_t  walk;      /* whose notes these are */
+} form_notes_t;
+static _Thread_local form_notes_t* g_form_notes;
+
+static inline bool form_shared(const ray_t* e) {
+    return e && e->type == RAY_LIST && __atomic_load_n(&e->rc, __ATOMIC_RELAXED) > 1 && RAY_UNLIKELY(g_form_reads >= FORM_READS);
+}
+/* The note of `e`, or the free slot for it. */
+static form_note_t* form_note_at(const form_notes_t* f, const ray_t* e, uintptr_t key, int64_t at) {
+    uint64_t h = (((uintptr_t)e >> 5) + (uint64_t)at * 31) * 0x9E3779B97F4A7C15ull;
+    for (uint32_t i = (uint32_t)(h >> 32);; i++) {
+        form_note_t* t = &f->notes[i & (f->cap - 1)];
+        if (!t->e || (t->e == e && t->at == at && t->key == key)) return t;
+    }
+}
+static bool form_note_get(const form_notes_t* f, const ray_t* e, uintptr_t key, int64_t at, int64_t* v) {
+    if (!f->n) return false;
+    const form_note_t* t = form_note_at(f, e, key, at);
+    if (t->e) *v = t->v;
+    return t->e != NULL;
+}
+/* The form is retained: a text made on the way and dropped leaves no note
+ * of another form at its address. */
+static void form_note_put(form_notes_t* f, ray_t* e, uintptr_t key, int64_t at, int64_t v) {
+    if (f->n * 2 >= f->cap) {
+        form_notes_t w = { .cap = f->cap ? f->cap * 2 : 64 };
+        w.notes = (form_note_t*)scratch_calloc(&w.hdr, w.cap * sizeof(form_note_t));
+        if (!w.notes) return;
+        for (uint32_t i = 0; i < f->cap; i++) {
+            const form_note_t* t = &f->notes[i];
+            if (t->e) *form_note_at(&w, t->e, t->key, t->at) = *t;
+        }
+        if (f->hdr) scratch_free(f->hdr);
+        f->notes = w.notes; f->hdr = w.hdr; f->cap = w.cap;
+    }
+    form_note_t* t = form_note_at(f, e, key, at);
+    if (t->e) return;
+    ray_retain(e);
+    if (f->own) ray_retain((ray_t*)(intptr_t)v);
+    *t = (form_note_t){ e, key, v, at };
+    f->n++;
+}
+static void form_notes_free(form_notes_t* f) {
+    for (uint32_t i = 0; i < f->cap; i++) {
+        if (!f->notes[i].e) continue;
+        if (f->own) ray_release((ray_t*)(intptr_t)f->notes[i].v);
+        ray_release(f->notes[i].e);
+    }
+    if (f->hdr) scratch_free(f->hdr);
+}
+static __attribute__((noinline)) int64_t form_notes_open(ray_t* e, int64_t at, form_walk_t walk, void* arg, bool own) {
+    form_notes_t* up = g_form_notes;
+    form_notes_t f = { .walk = walk, .met = 1, .own = own };
+    g_form_notes = &f;
+    int64_t v = walk(e, at, arg);
+    g_form_notes = up;
+    form_notes_free(&f);
+    return v;
+}
+/* walk(e, at, arg) of a shared form `e`.  It goes no deeper than the walk
+ * did, whose levels are those of the text. */
+static __attribute__((noinline)) int64_t form_once_v(ray_t* e, uintptr_t key, int64_t at, form_walk_t walk, void* arg, bool own) {
+    form_notes_t* f = g_form_notes;
+    if (!f || f->walk != walk) return form_notes_open(e, at, walk, arg, own);
+    int64_t v;
+    if (form_note_get(f, e, key, at, &v)) {
+        if (own) ray_retain((ray_t*)(intptr_t)v);
+        return v;
+    }
+    f->met++;
+    v = walk(e, at, arg);
+    if (f->met > FORM_NOTES_PLAIN && (!own || (v && !RAY_IS_ERR((ray_t*)(intptr_t)v)))) form_note_put(f, e, key, at, v);
+    return v;
+}
+static inline int64_t form_once(ray_t* e, const void* key, int64_t at, form_walk_t walk, void* arg) {
+    return form_once_v(e, (uintptr_t)key, at, walk, arg, false);
+}
+/* The same of a walk that gives a text, owned. */
+static inline ray_t* form_once_text(ray_t* e, const void* key, int64_t at, form_walk_t walk, void* arg) {
+    return (ray_t*)(intptr_t)form_once_v(e, (uintptr_t)key, at, walk, arg, true);
+}
+
 /* compile_expr_dag_node, with the readers of a lowered temporal +/- integer
  * held to dag_temporal_int_readers_ok at each level. */
 static bool query_inline_pure(ray_t* expr, int depth);
@@ -3654,17 +3762,145 @@ static ray_t* query_depth_limit(ray_t* r, const char* verb) {
  * written before it, so an update and a delete ask g_query_stack_short
  * before they write one. */
 static inline ray_t* query_depth_end(ray_t* r, const char* verb) {
-    return --g_query_under_way == 0 && RAY_UNLIKELY(g_query_stack_short) ? query_depth_limit(r, verb) : r;
+    if (--g_query_under_way != 0) return r;
+    g_form_reads = 0;
+    return RAY_UNLIKELY(g_query_stack_short) ? query_depth_limit(r, verb) : r;
 }
+/* Compiling a text with its helpers written in place, the plan grew as the
+ * walks did.  A shared form is compiled once, and once more in an `if` arm
+ * (a check that refuses the expression stays quiet there), and its readers
+ * share the node, as a helper's reads of its parameter do where the call
+ * itself is compiled.
+ *
+ * Only in an expression where one reader and several read alike: numbers
+ * and booleans, each one value or one per row, under the builtins below.
+ * With a vector of another length in it, whether an `if` raises hangs on
+ * the rows its reader needs, and a shared `if` is judged by every row
+ * (if_arm_lengths, #1991).  A name is a column or a global atom; the set of
+ * in may be a vector; a helper called by its name is read by its body. */
+static bool compile_type_plain(int8_t t) {
+    return t == RAY_BOOL || t == RAY_U8 || t == RAY_I16 || t == RAY_I32 || t == RAY_I64 || t == RAY_F32 || t == RAY_F64;
+}
+static bool compile_head_plain(int64_t id, bool* member) {
+    static const char* const names[] = {
+        "in", "not-in", "if", "+", "-", "*", "/", "%", "==", "!=", "<", "<=", ">", ">=", "and", "or", "not",
+        "neg", "abs", "floor", "ceil", "round", "sqrt", "nil?", "sum", "min", "max", "count", "avg", "first", "last",
+    };
+    enum { N = sizeof names / sizeof *names };
+    static _Thread_local int64_t ids[N];
+    static _Thread_local uint64_t epoch;
+    if (RAY_UNLIKELY(epoch != ray_sym_epoch() || !epoch)) {
+        bool all = true;
+        for (size_t i = 0; i < N; i++) all &= (ids[i] = ray_sym_intern(names[i], strlen(names[i]))) >= 0;
+        epoch = all ? ray_sym_epoch() : 0;
+    }
+    for (size_t i = 0; i < N; i++) {
+        if (ids[i] != id) continue;
+        *member = i < 2;
+        ray_t* fn = ray_env_get_head(id);
+        if (fn != ray_env_get_compiled(id)) return false;   /* as a helper's body finds it */
+        return fn && fn->type >= RAY_UNARY && fn->type <= RAY_VARY && ray_env_builtin_own_sym(fn) == id;
+    }
+    return false;
+}
+typedef struct { ray_t* tbl; ray_t* params; } compile_plain_t;   /* params: of the helper whose body is read, or NULL */
+static int64_t compile_text_plain_walk(ray_t* e, int64_t at, void* arg);
+/* `at`: the helpers' bodies around `e`. */
+static bool compile_text_plain(ray_t* e, int64_t at, compile_plain_t* c) {
+    if (!e) return false;
+    if (e->type < 0 && e->type != -RAY_SYM) return compile_type_plain((int8_t)-e->type);
+    if (e->type == -RAY_SYM) {
+        if (e->attrs & ATTR_QUOTED) return false;
+        for (int64_t i = 0; c->params && i < c->params->len; i++)
+            if (sym_cell_runtime_id(c->params, i) == e->i64) return true;   /* its argument is asked where it is written */
+        if (ray_env_has_lexical_local(e->i64)) return false;
+        ray_col_meta_t m;
+        if (ray_table_col_meta(c->tbl, e->i64, &m)) return compile_type_plain(m.type);
+        ray_t* v = ray_env_get_global(e->i64);
+        return v && v->type < 0 && compile_type_plain((int8_t)-v->type);
+    }
+    return form_shared(e) ? form_once(e, c->params, at, compile_text_plain_walk, c) != 0 : compile_text_plain_walk(e, at, c) != 0;
+}
+static int64_t compile_text_plain_walk(ray_t* e, int64_t at, void* arg) {
+    compile_plain_t* c = (compile_plain_t*)arg;
+    bool member = false;
+    if (e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len < 2 || ray_stack_short()) return false;
+    ray_t** es = (ray_t**)ray_data(e);
+    if (!es[0] || es[0]->type != -RAY_SYM || (es[0]->attrs & ATTR_QUOTED) || tbl_has_col(c->tbl, es[0]->i64) ||
+        ray_env_has_lexical_local(es[0]->i64)) return false;
+    for (int64_t i = 0; c->params && i < c->params->len; i++)
+        if (sym_cell_runtime_id(c->params, i) == es[0]->i64) return false;
+    if (!compile_head_plain(es[0]->i64, &member)) {
+        ray_t* f = ray_env_get_head(es[0]->i64);
+        if (!f || f->type != RAY_LAMBDA || f != ray_env_get_compiled(es[0]->i64) || LAMBDA_CLOSURE(f) || LAMBDA_TRUSTED(f) || at >= 4) return false;
+        ray_t* ps = LAMBDA_PARAMS(f);
+        ray_t* body = QBODY(f);
+        if (!ps || ps->type != RAY_SYM || ps->len != e->len - 1 || !body || body->type != RAY_LIST || body->len != 1) return false;
+        compile_plain_t in = { c->tbl, ps };
+        if (!compile_text_plain(((ray_t**)ray_data(body))[0], at + 1, &in)) return false;
+    }
+    for (int64_t i = 1; i < e->len; i++)
+        if (!(member && i == 2 && es[i] && ray_is_vec(es[i]) && compile_type_plain(es[i]->type)) &&
+            !compile_text_plain(es[i], at, c)) return false;
+    return true;
+}
+/* Not in the body of a call or beside an earlier output, where a name may
+ * be the call's or the output's. */
+static bool compile_shares(ray_graph_t* g, const ray_t* e) {
+    if ((e->attrs & ATTR_QUOTED) || g->cexpr_env_top || g->cexpr_helper_depth || g->sel_alias_n ||
+        g->cexpr_shared <= FORM_NOTES_PLAIN) return false;
+    if (g->cexpr_plain < 0) {
+        compile_plain_t c = { g->table, NULL };
+        g->cexpr_plain = g->table && g->table->type == RAY_TABLE && compile_text_plain(g->cexpr_root, 0, &c);
+    }
+    return g->cexpr_plain > 0;
+}
+static __attribute__((noinline)) ray_op_t* compile_shared(ray_graph_t* g, ray_t* e) {
+    int64_t id;
+    if (g->cexpr_shared <= FORM_NOTES_PLAIN) g->cexpr_shared++;
+    if (!g->cexpr_notes || !compile_shares(g, e) ||
+        !form_note_get(g->cexpr_notes, e, (uintptr_t)g->table, g->if_arm_depth > 0, &id) || (g->nodes[id].flags & OP_FLAG_DEAD)) return NULL;
+    return &g->nodes[id];
+}
+static __attribute__((noinline)) void compile_share(ray_graph_t* g, ray_t* e, const ray_op_t* r) {
+    /* a literal may be retyped in place by the `if` it is an arm of */
+    if (r->opcode == OP_CONST || !compile_shares(g, e)) return;
+    if (!g->cexpr_notes) {
+        ray_t* hdr = NULL;
+        form_notes_t* f = (form_notes_t*)scratch_calloc(&hdr, sizeof *f + sizeof hdr);
+        if (!f) return;
+        *(ray_t**)(f + 1) = hdr;
+        g->cexpr_notes = f;
+    }
+    form_note_put(g->cexpr_notes, e, (uintptr_t)g->table, g->if_arm_depth > 0, r->id);
+}
+void ray_graph_notes_free(ray_graph_t* g) {
+    ray_t* hdr = *(ray_t**)(g->cexpr_notes + 1);
+    form_notes_free(g->cexpr_notes);
+    g->cexpr_notes = NULL;
+    scratch_free(hdr);
+}
+
 ray_op_t* compile_expr_dag(ray_graph_t* g, ray_t* expr) {
+    bool shared = form_shared(expr);
+    if (g->cexpr_depth == 0) { g->cexpr_root = expr; g->cexpr_plain = -1; }
+    if (RAY_UNLIKELY(shared)) {
+        ray_op_t* made = compile_shared(g, expr);
+        if (made) return made;
+    }
     uint32_t base = g->node_count;
     /* every fourth level: a level takes about 3 KB, and the reserve is 64 KB
      * or more */
     if (RAY_UNLIKELY((++g->cexpr_depth & 3) == 0 && ray_stack_short())) { g->cexpr_depth--; return compile_expr_too_deep(g); }
     ray_op_t* r = compile_expr_dag_node(g, expr);
     g->cexpr_depth--;
-    if (!r || !g->temporal_int_nodes) return r;
-    return dag_temporal_int_readers_ok(g, base) ? &g->nodes[r->id] : NULL;
+    if (!r) return r;
+    if (g->temporal_int_nodes) {
+        if (!dag_temporal_int_readers_ok(g, base)) return NULL;
+        r = &g->nodes[r->id];
+    }
+    if (RAY_UNLIKELY(shared && g->cexpr_shared > FORM_NOTES_PLAIN)) compile_share(g, expr, r);
+    return r;
 }
 
 /* A name the query compiles that holds a lazy value (a local a compiled
@@ -5207,7 +5443,13 @@ static bool expr_contains_call_id2(ray_t* expr, int64_t a, int64_t b) {
 
 /* Fallback can inline pure expressions even when the DAG cannot lower
  * their types or shapes. Never move effects or opaque user calls. */
+static bool query_inline_pure_form(ray_t* expr, int depth);
+static int64_t query_inline_pure_walk(ray_t* e, int64_t at, void* arg) { (void)arg; return query_inline_pure_form(e, (int)at); }
 static bool query_inline_pure(ray_t* expr, int depth) {
+    return RAY_UNLIKELY(form_shared(expr)) ? (form_once(expr, NULL, depth, query_inline_pure_walk, NULL)) != 0
+                                        : query_inline_pure_form(expr, depth);
+}
+static bool query_inline_pure_form(ray_t* expr, int depth) {
     if (!expr || depth > 24) return false;
     if (expr->type == -RAY_SYM && !(expr->attrs & ATTR_QUOTED)) {
         /* A name standing for a user function may be called by whatever
@@ -7314,6 +7556,7 @@ ray_t* query_walk_impl(ray_t* expr, ray_t* tbl,
         return query_quote_value(expr);
     if (expr->type == -RAY_SYM && !(expr->attrs & ATTR_QUOTED)) {
         for (int i = nb - 1; i >= 0; i--) if (bindings[i].name == expr->i64) {
+            if (bindings[i].expr->type == RAY_LIST) g_form_reads++;
             ray_retain(bindings[i].expr);
             return bindings[i].expr;
         }
@@ -7675,7 +7918,13 @@ static ray_t* query_lead_walk(ray_t* expr, ray_t* tbl,
     return query_walk_impl(expr, tbl, bindings, nb, depth, budget, named_body, scope, true);
 }
 
+static bool query_expr_has_helper_form(ray_t* expr);
+static int64_t query_expr_has_helper_walk(ray_t* e, int64_t at, void* arg) { (void)at; (void)arg; return query_expr_has_helper_form(e); }
 static bool query_expr_has_helper(ray_t* expr) {
+    return RAY_UNLIKELY(form_shared(expr)) ? (form_once(expr, NULL, 0, query_expr_has_helper_walk, NULL)) != 0
+                                        : query_expr_has_helper_form(expr);
+}
+static bool query_expr_has_helper_form(ray_t* expr) {
     if (!expr || expr->type != RAY_LIST || (expr->attrs & ATTR_QUOTED) || !expr->len)
         return false;
     ray_t** es = ray_data(expr);
@@ -7753,6 +8002,7 @@ static ray_t* query_inline_helpers(ray_t* expr, ray_t* tbl) {
         return expr;
     }
     int budget = 1024;
+    form_reads_begin();
     ray_t* expanded = query_inline_walk(expr, tbl, NULL, 0, 0, &budget, false, NULL);
     if (!expanded) { ray_retain(expr); expanded = expr; }
     return expanded;
@@ -7990,7 +8240,13 @@ static int is_agg_expr(ray_t* expr);  /* defined below */
  * body IS row-preserving but returns a mismatched-length result,
  * but that's a niche case compared to the common "lambda wrapping
  * an agg" pattern users actually write. */
+static int expr_refs_row_column_form(ray_t* expr, ray_t* tbl);
+static int64_t expr_refs_row_column_walk(ray_t* e, int64_t at, void* arg) { (void)at; return expr_refs_row_column_form(e, (ray_t*)arg); }
 static int expr_refs_row_column(ray_t* expr, ray_t* tbl) {
+    return RAY_UNLIKELY(form_shared(expr)) ? (int)form_once(expr, tbl, 0, expr_refs_row_column_walk, tbl)
+                                        : expr_refs_row_column_form(expr, tbl);
+}
+static int expr_refs_row_column_form(ray_t* expr, ray_t* tbl) {
     if (!expr) return 0;
     if (expr->type == -RAY_SYM && !(expr->attrs & ATTR_QUOTED)) {
         if (ray_env_has_lexical_local(expr->i64)) return 0;
@@ -8210,7 +8466,13 @@ static int is_agg_expr(ray_t* expr) {
  * `(- (max v1) (min v2))`) — those must be evaluated per-group
  * rather than broadcast from a single full-table eval, otherwise the
  * inner aggs collapse globally and every group gets the same value. */
+static int expr_contains_agg_form(ray_t* expr);
+static int64_t expr_contains_agg_walk(ray_t* e, int64_t at, void* arg) { (void)at; (void)arg; return expr_contains_agg_form(e); }
 static int expr_contains_agg(ray_t* expr) {
+    return RAY_UNLIKELY(form_shared(expr)) ? (int)form_once(expr, NULL, 0, expr_contains_agg_walk, NULL)
+                                        : expr_contains_agg_form(expr);
+}
+static int expr_contains_agg_form(ray_t* expr) {
     if (!expr) return 0;
     if (expr->type != RAY_LIST) return 0;
     if (is_agg_expr(expr)) return 1;
@@ -12386,8 +12648,23 @@ static int64_t count_agg_subexprs(ray_t* expr, ray_t* tbl) {
  * segment.  Caps at `max_out` entries (16 is plenty for s: clauses);
  * returns the count gathered.  Used by the per-group fallback to slice
  * each ref exactly once per group instead of re-walking the AST. */
+typedef struct { ray_t* tbl; int64_t* out; int max, n; bool flag; } col_refs_arg_t;
+static int collect_col_refs_form(ray_t* expr, ray_t* tbl, int64_t* out_syms, int max_out, int n);
+static int64_t collect_col_refs_once(ray_t* e, int64_t at, void* arg) {
+    (void)at;
+    col_refs_arg_t* a = (col_refs_arg_t*)arg;
+    return a->n = collect_col_refs_form(e, a->tbl, a->out, a->max, a->n);
+}
 static int collect_col_refs(ray_t* expr, ray_t* tbl,
                             int64_t* out_syms, int max_out, int n) {
+    if (RAY_LIKELY(!form_shared(expr))) return collect_col_refs_form(expr, tbl, out_syms, max_out, n);
+    /* met again, it adds no name */
+    col_refs_arg_t a = { tbl, out_syms, max_out, n, false };
+    form_once(expr, out_syms, 0, collect_col_refs_once, &a);
+    return a.n;
+}
+static int collect_col_refs_form(ray_t* expr, ray_t* tbl,
+                                 int64_t* out_syms, int max_out, int n) {
     if (!expr || n >= max_out) return n;
     if (expr->type == -RAY_SYM && !(expr->attrs & ATTR_QUOTED)) {
         int64_t want = -1;
@@ -18890,7 +19167,18 @@ static bool edge_skip_effect_free(ray_t* e) {
 /* `e` with each such call's head replaced by `fsk` / `lsk`; `e` itself
  * (retained) when none is.  A lambda, a quoted form or a nested query keeps
  * its own rule and is not entered. */
+static ray_t* edge_skip_walk_form(ray_t* e, ray_t* tbl, ray_t* fsk, ray_t* lsk);
+static int64_t edge_skip_walk_walk(ray_t* e, int64_t at, void* arg) {
+    (void)at;
+    ray_t** a = (ray_t**)arg;
+    return (int64_t)(intptr_t)edge_skip_walk_form(e, a[0], a[1], a[2]);
+}
 static ray_t* edge_skip_walk(ray_t* e, ray_t* tbl, ray_t* fsk, ray_t* lsk) {
+    if (RAY_LIKELY(!form_shared(e))) return edge_skip_walk_form(e, tbl, fsk, lsk);
+    ray_t* a[3] = { tbl, fsk, lsk };
+    return form_once_text(e, fsk, 0, edge_skip_walk_walk, a);
+}
+static ray_t* edge_skip_walk_form(ray_t* e, ray_t* tbl, ray_t* fsk, ray_t* lsk) {
     if (!e || e->type != RAY_LIST || e->len == 0 || (e->attrs & ATTR_QUOTED)) { ray_retain(e); return e; }
     ray_t** es = (ray_t**)ray_data(e);
     ray_t* h = es[0];
@@ -18969,7 +19257,15 @@ static ray_t* helper_spread_fn(ray_t* x) {
  * (one query_inline_helpers could not expand) wrapped in `sp`; `e` itself
  * (retained) when none is.  A lambda, a quoted form or a nested query keeps
  * its own rule and is not entered. */
+static ray_t* helper_spread_walk_form(ray_t* e, ray_t* sp);
+static int64_t helper_spread_walk_walk(ray_t* e, int64_t at, void* arg) {
+    (void)at;
+    return (int64_t)(intptr_t)helper_spread_walk_form(e, (ray_t*)arg);
+}
 static ray_t* helper_spread_walk(ray_t* e, ray_t* sp) {
+    return RAY_UNLIKELY(form_shared(e)) ? form_once_text(e, sp, 0, helper_spread_walk_walk, sp) : helper_spread_walk_form(e, sp);
+}
+static ray_t* helper_spread_walk_form(ray_t* e, ray_t* sp) {
     if (!e || e->type != RAY_LIST || e->len == 0 || (e->attrs & ATTR_QUOTED)) { ray_retain(e); return e; }
     ray_t** es = (ray_t**)ray_data(e);
     ray_t* h = es[0];
@@ -27756,8 +28052,24 @@ static ray_t* nested_select_table(ray_t* d, ray_t* tbl) {
     return v;
 }
 
+static int collect_col_refs_walk_form(ray_t* expr, ray_t* tbl, int64_t* out_syms,
+                                      int max_out, int n, bool sym_vecs_data);
+static int64_t collect_col_refs_walk_once(ray_t* e, int64_t at, void* arg) {
+    (void)at;
+    col_refs_arg_t* a = (col_refs_arg_t*)arg;
+    return a->n = collect_col_refs_walk_form(e, a->tbl, a->out, a->max, a->n, a->flag);
+}
 static int collect_col_refs_walk(ray_t* expr, ray_t* tbl, int64_t* out_syms,
                                  int max_out, int n, bool sym_vecs_data) {
+    /* in a nested select the names are read in its scope: walked each time */
+    if (RAY_LIKELY(!form_shared(expr)) || g_nested_scope_n > 0)
+        return collect_col_refs_walk_form(expr, tbl, out_syms, max_out, n, sym_vecs_data);
+    col_refs_arg_t a = { tbl, out_syms, max_out, n, sym_vecs_data };
+    form_once(expr, out_syms, 0, collect_col_refs_walk_once, &a);
+    return a.n;
+}
+static int collect_col_refs_walk_form(ray_t* expr, ray_t* tbl, int64_t* out_syms,
+                                      int max_out, int n, bool sym_vecs_data) {
     if (!expr || n >= max_out) return n;
     if (expr->type == -RAY_SYM && g_nested_scope_n > 0 && nested_scope_shadows(expr->i64))
         return n;                              /* the nested select's own name */
@@ -29231,7 +29543,17 @@ static bool select_alias_head_is_agg(ray_t* head, int64_t nargs) {
  * value per group, so the outer one has no rows left to fold; evaluated
  * anyway it collapses over the whole table and every group gets the same
  * number.  A lambda or let body is its own scope and is not descended. */
+static ray_t* grouped_output_nested_agg_form(ray_t* expr, bool inside_agg);
+static int64_t grouped_output_nested_agg_walk(ray_t* e, int64_t at, void* arg) {
+    (void)arg;
+    return (int64_t)(intptr_t)grouped_output_nested_agg_form(e, at != 0);
+}
 static ray_t* grouped_output_nested_agg(ray_t* expr, bool inside_agg) {
+    return RAY_UNLIKELY(form_shared(expr))
+        ? (ray_t*)(intptr_t)form_once(expr, NULL, inside_agg, grouped_output_nested_agg_walk, NULL)
+        : grouped_output_nested_agg_form(expr, inside_agg);
+}
+static ray_t* grouped_output_nested_agg_form(ray_t* expr, bool inside_agg) {
     if (!expr || expr->type != RAY_LIST || expr->len < 1) return NULL;
     ray_t** el = (ray_t**)ray_data(expr);
     if (select_alias_skip_form(el[0])) return NULL;
@@ -36597,6 +36919,7 @@ static ray_t* in_lambda_sub(in_lambda_sub_t* c, ray_t* e, int depth) {
         int64_t at;
         if (in_lambda_param(c, e->i64, &at)) {
             if (c->argn && (c->nest->budget -= c->argn[at]) < 0) { c->ok = false; return NULL; }
+            if (c->args[at]->type == RAY_LIST) g_form_reads++;
             ray_retain(c->args[at]);
             return c->args[at];
         }
@@ -40561,7 +40884,13 @@ static inline int query_running_call_kind(ray_t* e, ray_t* tbl, bool grouped) {
 
 /* The outermost running calls of `e` the hoist takes (query_hoist_running
  * replaces exactly these). */
+static int64_t query_count_running_form(ray_t* e, ray_t* tbl, bool grouped, int depth);
+static int64_t query_count_running_walk(ray_t* e, int64_t at, void* arg) {  return query_count_running_form(e, (ray_t*)arg, at & 1, (int)(at >> 1)); }
 static int64_t query_count_running(ray_t* e, ray_t* tbl, bool grouped, int depth) {
+    return RAY_UNLIKELY(form_shared(e)) ? form_once(e, tbl, depth * 2 + grouped, query_count_running_walk, tbl)
+                                        : query_count_running_form(e, tbl, grouped, depth);
+}
+static int64_t query_count_running_form(ray_t* e, ray_t* tbl, bool grouped, int depth) {
     int k = depth > 32 ? -1 : query_running_call_kind(e, tbl, grouped);
     if (k > 0 && query_expr_effect_free(e)) return 1;
     if (k < 0) return 0;
@@ -43381,7 +43710,13 @@ static bool sym_binding_runs_code(ray_t* b, bool quoted, bool containers) {
  * run time, whatever it is called (and through one name hop); a call whose
  * callee is computed; and, when `containers`, a name bound to a container
  * that may hold lambdas?  A name of a column of `tbl` is the column. */
+static bool clause_runs_code_in_form(ray_t* v, ray_t* tbl, bool containers);
+static int64_t clause_runs_code_in_walk(ray_t* e, int64_t at, void* arg) {  return clause_runs_code_in_form(e, (ray_t*)arg, at != 0); }
 static bool clause_runs_code_in(ray_t* v, ray_t* tbl, bool containers) {
+    return RAY_UNLIKELY(form_shared(v)) ? (form_once(v, tbl, containers, clause_runs_code_in_walk, tbl)) != 0
+                                        : clause_runs_code_in_form(v, tbl, containers);
+}
+static bool clause_runs_code_in_form(ray_t* v, ray_t* tbl, bool containers) {
     if (!v || RAY_IS_ERR(v)) return false;
     if (v->type == RAY_LAMBDA || builtin_runs_code(v)) return true;   /* an object in the AST */
     if (v->type == -RAY_SYM) {   /* a dotted path too: ray_env_get walks it */
@@ -50758,6 +51093,7 @@ by_dict_done:
                          * source schema so prior aliases cannot capture free
                          * names; actual arguments still evaluate in tbl. */
                         int inline_budget = 1024;
+                        form_reads_begin();
                         bool was_alias = g_inline_alias;
                         g_inline_alias = true;
                         expanded = !(reduced ? query_expr_has_helper(expr) : has_helper) || query_expr_effect_free(expr)
@@ -53437,7 +53773,13 @@ static int expr_refs_any_column(ray_t* expr, ray_t* tbl) {
  * shape a per-row pass cannot evaluate, since the aggregate would see one
  * cell.  An aggregate over a global or a literal is the same value on
  * every row and is fine per row. */
+static int expr_contains_agg_over_column_form(ray_t* expr, ray_t* tbl);
+static int64_t expr_contains_agg_over_column_walk(ray_t* e, int64_t at, void* arg) { (void)at; return expr_contains_agg_over_column_form(e, (ray_t*)arg); }
 static int expr_contains_agg_over_column(ray_t* expr, ray_t* tbl) {
+    return RAY_UNLIKELY(form_shared(expr)) ? (int)form_once(expr, tbl, 0, expr_contains_agg_over_column_walk, tbl)
+                                        : expr_contains_agg_over_column_form(expr, tbl);
+}
+static int expr_contains_agg_over_column_form(ray_t* expr, ray_t* tbl) {
     if (!expr || expr->type != RAY_LIST) return 0;
     if (is_agg_expr(expr)) return expr_refs_any_column(expr, tbl);
     ray_t** elems = (ray_t**)ray_data(expr);
@@ -53799,7 +54141,13 @@ static bool update_helper_or_str_join(ray_t* expr) {
  * read only for a call of three or one with a call among its arguments,
  * as a global, and only str-join's is checked further, where a local or a
  * column of its name hides it (expr_is_str_join_call). */
+static __attribute__((noinline, cold)) bool expr_has_str_join_call_form(ray_t* e, ray_t* tbl, int depth);
+static int64_t expr_has_str_join_call_walk(ray_t* e, int64_t at, void* arg) {  return expr_has_str_join_call_form(e, (ray_t*)arg, (int)at); }
 static __attribute__((noinline, cold)) bool expr_has_str_join_call(ray_t* e, ray_t* tbl, int depth) {
+    return RAY_UNLIKELY(form_shared(e)) ? (form_once(e, tbl, depth, expr_has_str_join_call_walk, tbl)) != 0
+                                        : expr_has_str_join_call_form(e, tbl, depth);
+}
+static __attribute__((noinline, cold)) bool expr_has_str_join_call_form(ray_t* e, ray_t* tbl, int depth) {
     if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len < 2 || depth > 32) return false;
     ray_t** es = (ray_t**)ray_data(e);
     bool sub = false;

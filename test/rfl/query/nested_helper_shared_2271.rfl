@@ -1,0 +1,22 @@
+;; Nested calls of a helper that reads its parameter several times: the
+;; planner visits the argument the calls share once, not once per read, and
+;; the plan holds it once (#2271).  Nine levels took seconds to minutes.
+(set T (table [n k] (list [1 2 3] [1 1 2])))
+(set g (fn [x] (if (> x 1) (+ x x) x)))
+(set S (fn [x] (- (+ x x) x)))
+(at (update {r: (g (g (g (g (g (g (g (g (g n))))))))) from: T by: k}) 'r) -- [1 1024 1536]
+(at (update {r: (sum (g (g (g (g (g (g (g (g (g n)))))))))) from: T by: k}) 'r) -- [1025 1025 1536]
+(at (select {r: (sum (g (g (g (g (g (g (g (g (g n)))))))))) from: T by: k}) 'r) -- [1025 1536]
+(at (select {r: (in (g (g (g (g (g (g (g (g (g n))))))))) n) from: T}) 'r) -- [true false false]
+(at (select {r: (in (S (S (S (S (S (S (S (S (S (+ n 1)))))))))) n) from: T}) 'r) -- [true true false]
+(at (update {r: (g (g (g (g (g (g (g (g (g 1))))))))) from: T where: (> n 1)}) 'r) -- [0Nl 1 1]
+;; an if whose arm is not as long as the group, shared or not: the error of
+;; one level
+(set w (fn [x] (if (> x 1) (+ x x) [7 8 9])))
+(update {r: (w n) from: T by: k}) !- length
+(update {r: (w (w (w (w (w n))))) from: T by: k}) !- length
+;; a helper with an effect runs as often as it is called
+(set C 0)
+(set e (fn [x] (do (set C (+ C 1)) (if (> x 1) (+ x x) x))))
+(at (update {r: (e (e (e n))) from: T by: k}) 'r) -- [1 16 24]
+C -- 6
