@@ -1,0 +1,32 @@
+;; A select inside another select's output runs with its own count of
+;; groups.  Over no group, an and or an or operand it deferred (#2235) is
+;; refused as the operand alone, even where the outer select applied a
+;; take: to groups it has.  Over groups, it answers as it does alone.
+;; The inner select runs inside the outer one's per-group evaluation after
+;; a take: (two keys, a take: of 2), which counts the groups before it.
+(set T (table [k j x] (list [1 1 2 2 3 3 4] [1 2 1 2 1 2 1] [1 2 3 4 5 6 9])))
+(set M (fn [e] (at e 'msg)))
+(set I0 (fn [] (select {r: (+ 1 (as 'I64 (and (< (max x) 0) (> ((fn [v] (sum v)) (max x)) 5)))) from: T where: (> x 100) by: [k j]})))
+(set I1 (fn [] (select {r: (and false (> (sum (max x)) 5)) from: T where: (> x 100) by: k})))
+(set G (fn [] (select {r: (+ 1 (as 'I64 (and (< (max x) 0) (> ((fn [v] (sum v)) (max x)) 5)))) from: T by: [k j] take: 2})))
+
+;; alone
+(try (I0) M) -- "select by: output `r` aggregates an aggregate of the group"
+(try (I1) M) -- "select by: output `r` aggregates an aggregate of the group"
+(at (G) 'r) -- [1 1]
+
+;; over no group, inside an outer select with a take: over groups
+(try (select {s: (count (I0)) from: T by: [k j] take: 2}) M) -- "select by: output `r` aggregates an aggregate of the group"
+(try (select {s: ((fn [v] (count (I0))) x) from: T by: [k j] take: 2}) M) -- "select by: output `r` aggregates an aggregate of the group"
+(try (select {r: (+ 1 (as 'I64 (and (< (max x) 0) (> ((fn [v] (sum v)) (max x)) 5)))) s: ((fn [v] (count (I0))) x) from: T by: [k j] take: 2}) M) -- "select by: output `r` aggregates an aggregate of the group"
+(try (select {r: (and false (> (sum (max x)) 5)) s: (count (I1)) from: T by: k take: 2}) M) -- "select by: output `r` aggregates an aggregate of the group"
+;; in from:
+(try (select {r: (and false (> (sum (max x)) 5)) from: (I0) by: k}) M) -- "select by: output `r` aggregates an aggregate of the group"
+;; the inner one leaves the outer one's count as it found it
+(try (I0) M) -- "select by: output `r` aggregates an aggregate of the group"
+
+;; the reverse: over groups with a take:, inside an outer select over
+;; groups, and over no group
+(at (select {s: ((fn [v] (count (G))) x) from: T by: [k j] take: 2}) 's) -- [2 2]
+(cols (select {s: ((fn [v] (count (G))) x) from: T where: (> x 100) by: [k j]})) -- [k j s]
+(try (select {r: (+ 1 (as 'I64 (and (< (max x) 0) (> ((fn [v] (sum v)) (max x)) 5)))) s: ((fn [v] (count (G))) x) from: T where: (> x 100) by: [k j]}) M) -- "select by: output `r` aggregates an aggregate of the group"
