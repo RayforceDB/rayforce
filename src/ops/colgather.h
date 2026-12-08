@@ -61,10 +61,22 @@ ray_t* ray_col_gather_span(ray_col_src_t* src, int64_t lo, int64_t hi, ray_t** o
  * (by_rows true), released.  NULL with *out set, or an owned error. */
 ray_t* ray_col_gather_slot(ray_t* enc);
 ray_t* ray_col_gather_enc(ray_t* enc, ray_t* sel, bool by_rows, const int64_t* ids, int64_t n, ray_t** out);
-/* Test hook: selection gathers run as several pool tasks since process
- * start (a selection of at least RAY_PARALLEL_THRESHOLD rows with a
- * pool: each task gathers its segments into the output range the
- * selection's counts give it, STR pools appended in row order). */
+/* The encoded slots encs[0, n) (ray_col_gather_slot's; NULL entries
+ * skipped) under selection sel, gathered at once into outs[0, n) when the
+ * pool can take them a column a task: at least two of them, a selection
+ * below RAY_PARALLEL_THRESHOLD rows whose rows fall in many vectors (each
+ * column's gather is then a decode of most of its vectors, too little to
+ * split by rows for a STR column).  Each column is gathered as
+ * ray_col_gather_enc gathers it, on its task's thread.  Otherwise outs
+ * stays NULL and the caller gathers each column itself.  NULL, or the
+ * error of the first failing column with outs released. */
+ray_t* ray_col_gather_sel_cols(ray_t* const* encs, int64_t n, ray_t* sel, ray_t** outs);
+/* Test hook: selection and ascending row-list gathers run as several
+ * pool tasks since process start (with a pool, rows reaching
+ * RAY_PARALLEL_THRESHOLD or falling in at least that many rows' worth of
+ * vectors, RAY_PARALLEL_THRESHOLD / RAY_MORSEL_ELEMS: each task gathers
+ * its segments or positions into its own output range, STR pools
+ * appended in row order). */
 uint64_t ray_col_test_gather_par(void);
 /* Rows ids[0..n) of `src`, in that order, repeats included, as a new plain
  * vector.  Ids are bucketed by vector; each touched vector is range-read

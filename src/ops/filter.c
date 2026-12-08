@@ -1552,6 +1552,18 @@ ray_t* sel_compact(ray_graph_t* g, ray_t* tbl, ray_t* sel,
     memset(new_cols, 0, sizeof new_cols);
     ray_t* plan_hdr = NULL;
     ray_t* sc_err = NULL;
+    /* The generation-2 slots, at once when the pool takes them a column a
+     * task (#2279); the loop below gathers any left NULL */
+    {
+        ray_t* encs[ncols];
+        bool any_enc = false;
+        for (int64_t c = 0; c < ncols; c++) {
+            encs[c] = use_keep && !sel_compact_keep(ray_table_col_name(tbl, c), keep_syms, keep_n) ? NULL
+                    : ray_col_gather_slot(ray_table_get_col_enc_idx(tbl, c));
+            any_enc |= encs[c] != NULL;
+        }
+        if (any_enc && (sc_err = ray_col_gather_sel_cols(encs, ncols, sel, new_cols)) != NULL) goto sc_fail;
+    }
 
 
     for (int64_t c = 0; c < ncols; c++) {
@@ -1569,9 +1581,10 @@ ray_t* sel_compact(ray_graph_t* g, ray_t* tbl, ray_t* sel,
          * below skip it. */
         ray_t* enc = ray_col_gather_slot(ray_table_get_col_enc_idx(tbl, c));
         if (enc) {
+            if (new_cols[c]) continue;           /* gathered with the others */
             ray_t* ge = ray_col_gather_enc(enc, sel, false, NULL, 0, &new_cols[c]);
             if (ge) {
-                for (int64_t k = 0; k < c; k++)
+                for (int64_t k = 0; k < ncols; k++)
                     if (new_cols[k]) ray_release(new_cols[k]);
                 scratch_free(idx_hdr);
                 ray_release(out);
@@ -1581,7 +1594,7 @@ ray_t* sel_compact(ray_graph_t* g, ray_t* tbl, ray_t* sel,
         }
         ray_t* col = ray_table_col_idx(tbl, c);
         if (col && RAY_IS_ERR(col)) {
-            for (int64_t k = 0; k < c; k++)
+            for (int64_t k = 0; k < ncols; k++)
                 if (new_cols[k]) ray_release(new_cols[k]);
             scratch_free(idx_hdr);
             ray_release(out);

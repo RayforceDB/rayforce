@@ -2234,6 +2234,111 @@ static test_result_t test_gather_rows_parallel(void) {
     PASS();
 }
 
+/* #2279: an encoded gather's dispatch follows the vectors its rows fall
+ * in, not the rows it keeps.  Over 300000 rows, a selection of about 600
+ * rows spread over 293 vectors is gathered by pool tasks, as a selection
+ * and as an ascending row list, but for a STR column (whose task pools
+ * would be copied into one); 2000 rows in two vectors and 50 rows in 50
+ * vectors stay on this thread.  Every gather equals generation 0's `at`
+ * (nulls, pooled and inline STR, SYM), and a select over the spread rows
+ * answers as generation 0, row for row. */
+#define AW_GW_WIDE   "(or (== 0 (% (til 300000) 1000)) (== 7 (% (til 300000) 997)))"
+#define AW_GW_NARROW "(< (til 300000) 2000)"
+#define AW_GW_FEW    "(== 0 (% (til 300000) 6000))"
+static test_result_t test_gather_wide_parallel(void) {
+    aw_save("gw", "(table [k i s y] (list (til 300000) "
+            "(+ (* (til 300000) 3) (at [0 0N] (+ 0 (== 0 (% (til 300000) 7))))) "
+            "(map (fn [j] (if (== 0 (% j 5)) \"\" (if (== 0 (% j 2)) \"short\" (format \"a pooled string of row %\" j)))) (til 300000)) "
+            "(as 'SYMBOL (take (map (fn [j] (if (== 0 (% j 13)) \"\" (format \"k%\" (% j 300)))) (til 3900)) 300000))))", -1);
+    AW_RULE("(at W 'i)", "(map (fn [j] (if (== 0 (% j 7)) 0Nl (* j 3))) AWR)", "[0 1 7 1000 299999]");
+    ray_t* t0 = aw_load("gw", 0); ray_t* t2 = aw_load("gw", 2);
+    TEST_ASSERT_TRUE(t0 && t2);
+    static const char* preds[] = { AW_GW_WIDE, AW_GW_NARROW, AW_GW_FEW };
+    static const char* cols[] = { "i", "s", "y" };
+    for (int p = 0; p < 3; p++) {
+        ray_t* pred = aw_eval(preds[p]);
+        TEST_ASSERT_TRUE(pred && !RAY_IS_ERR(pred) && pred->type == RAY_BOOL);
+        ray_t* sel = ray_rowsel_from_pred(pred);
+        TEST_ASSERT_NOT_NULL(sel);
+        const int64_t n = ray_rowsel_meta(sel)->total_pass;
+        TEST_ASSERT_TRUE(n >= 50 && n < RAY_PARALLEL_THRESHOLD);
+        ray_t* idv = ray_vec_new(RAY_I64, n); idv->len = n;
+        int64_t* ids = (int64_t*)ray_data(idv), q = 0;
+        for (int64_t r = 0; r < pred->len; r++) if (((uint8_t*)ray_data(pred))[r]) ids[q++] = r;
+        TEST_ASSERT_EQ_I(q, n);
+        for (int c = 0; c < 3; c++) {
+            /* only the spread rows go to the pool, and not a STR column's */
+            const uint64_t want = p == 0 && cols[c][0] != 's';
+            int64_t nm = ray_sym_intern(cols[c], 1);
+            char qs[512];
+            snprintf(qs, sizeof qs, "(at (at (.db.splayed.get \"" AW_TMP "/gw0/\") '%s) (where %s))", cols[c], preds[p]);
+            ray_t* ref = aw_eval(qs);
+            TEST_ASSERT_FMT(ref && !RAY_IS_ERR(ref), "%s: %s", qs, ray_error_msg());
+            for (int by_rows = 0; by_rows < 2; by_rows++) {
+                ray_col_src_t sr;
+                TEST_ASSERT_NULL(ray_table_col_src(t2, nm, &sr));
+                ray_t* got = NULL;
+                uint64_t p0 = ray_col_test_gather_par();
+                TEST_ASSERT_NULL(by_rows ? ray_col_gather_rows(&sr, ids, n, &got) : ray_col_gather_sel(&sr, sel, &got));
+                TEST_ASSERT_FMT(ray_col_test_gather_par() == p0 + want, "%s %s by_rows %d: %llu pool gathers, want %llu",
+                                preds[p], cols[c], by_rows, (unsigned long long)(ray_col_test_gather_par() - p0),
+                                (unsigned long long)want);
+                ray_col_src_release(&sr);
+                AW_GATHER_REF(got, ref, false, cols[c]);
+                ray_release(got);
+            }
+            ray_release(ref);
+        }
+        ray_release(idv); ray_rowsel_release(sel); ray_release(pred);
+    }
+    ray_release(t0); ray_release(t2);
+    AW_SAME("gw", "(select {from: T where: (or (== 0 (% k 1000)) (== 7 (% k 997)))})", 0);
+    AW_SAME("gw", "(select {k: k s: s y: y from: T where: (or (== 0 (% k 1000)) (== 7 (% k 997))) take: 400})", 0);
+    /* the select's four columns: one pool dispatch, a column a task, each
+     * gathered on its task's thread (T is generation 2, as aw_same leaves it) */
+    const char* q = "(select {from: T where: (or (== 0 (% k 1000)) (== 7 (% k 997)))})";
+    uint64_t p0 = ray_col_test_gather_par();
+    ray_t* r = aw_eval(q);
+    TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r) && ray_table_ncols(r) == 4);
+    TEST_ASSERT_EQ_U(ray_col_test_gather_par(), p0 + 1);
+    ray_release(r);
+    /* the narrow selection: each column on this thread, no dispatch */
+    p0 = ray_col_test_gather_par();
+    r = aw_eval("(select {from: T where: (< k 2000)})");
+    TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r) && ray_table_nrows(r) == 2000);
+    TEST_ASSERT_EQ_U(ray_col_test_gather_par(), p0);
+    ray_release(r);
+    /* cancelled, the column tasks are skipped: `cancel`, nothing kept */
+    ray_t* sel_pred = aw_eval(AW_GW_WIDE);
+    ray_t* sel = ray_rowsel_from_pred(sel_pred);
+    TEST_ASSERT_NOT_NULL(sel);
+    ray_t* encs[3]; ray_t* outs[3];
+    static const char* ecols[] = { "i", "s", "y" };
+    t2 = aw_load("gw", 2);
+    for (int c = 0; c < 3; c++) encs[c] = ray_col_gather_slot(ray_table_get_col_enc(t2, ray_sym_intern(ecols[c], 1)));
+    TEST_ASSERT_TRUE(encs[0] && encs[1] && encs[2]);
+    ray_mem_stats_t m0, m1; ray_mem_stats(&m0);
+    ray_cancel();
+    ray_t* e = ray_col_gather_sel_cols(encs, 3, sel, outs);
+    ray_cancel_reset();
+    TEST_ASSERT_TRUE(e && RAY_IS_ERR(e) && !outs[0] && !outs[1] && !outs[2]);
+    TEST_ASSERT_STR_EQ(ray_err_code(e), "cancel");
+    ray_error_free(e);
+    ray_mem_stats(&m1);
+    TEST_ASSERT_EQ_U(m1.bytes_allocated, m0.bytes_allocated);
+    /* and gathered, each column equals its own gather */
+    TEST_ASSERT_NULL(ray_col_gather_sel_cols(encs, 3, sel, outs));
+    for (int c = 0; c < 3; c++) {
+        ray_t* one = NULL;
+        TEST_ASSERT_NULL(ray_col_gather_enc(encs[c], sel, false, NULL, 0, &one));
+        test_result_t rr = aw_vec_same(outs[c], one, ecols[c]);
+        if (rr.status != TEST_PASS) return rr;
+        ray_release(one); ray_release(outs[c]);
+    }
+    ray_rowsel_release(sel); ray_release(sel_pred); ray_release(t2);
+    PASS();
+}
+
 /* A chained filter built through the API, the q41 order: FILTER(in or
  * not in of `col` against `set`, FILTER(k < 3000, T)), unoptimized so the
  * membership test arrives over the first filter's selection (1.5% of the
@@ -7812,6 +7917,7 @@ const test_entry_t aware_entries[] = {
     { "aware/refine_on_views",    test_refine_on_views,    aw_setup, aw_teardown },
     { "aware/eq_on_runs",         test_eq_runs_lack,       aw_setup, aw_teardown },
     { "aware/gather_rows_parallel", test_gather_rows_parallel, aw_setup, aw_teardown },
+    { "aware/gather_wide_parallel", test_gather_wide_parallel, aw_setup, aw_teardown },
     { "aware/sum_extremes",      test_sum_extremes,      aw_setup, aw_teardown },
     { "aware/sum_parted_dir",    test_sum_parted_dir,    aw_setup, aw_teardown },
     { "aware/sum_parted_ragged", test_sum_parted_ragged, aw_setup, aw_teardown },
