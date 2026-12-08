@@ -1,0 +1,122 @@
+;; @also-unfused
+;; A count under by: gives the error its argument raises, as a sum does; a
+;; list or a type of columns is each group's own value; an if of one-value
+;; parts is one value (#2250).
+(set t (table [v s w g] (list [1 2 4 7 11] ['a 'b 'a 'b 'c] [0 2 4 7 11] [1 2 1 2 1])))
+(set hs (fn [x] (let y 1) (count (ss x))))
+(set hl (fn [x] (let y 1) (count (list x))))
+(set hy (fn [x] (let y 1) (count (type x))))
+
+;; an argument that raises
+(select {r: (sum (ss v)) from: t by: g}) !- type
+(select {r: (count (ss v)) from: t by: g}) !- type
+(select {r: (hs v) from: t by: g}) !- type
+(select {r: ((fn [x] (let y 1) (count (ss x))) v) from: t by: g}) !- type
+(select {r: (count (ss v)) from: t by: g where: (> v 1)}) !- type
+(select {r: (count (ss v)) from: t by: [g s]}) !- type
+(select {r: (count (upper v)) from: t by: g}) !- type
+(select {r: (count (strlen v)) from: t by: g}) !- type
+(select {r: (count (like v "a")) from: t by: g}) !- type
+(select {a: (sum v) r: (count (ss v)) from: t by: g}) !- type
+(select {a: (count (neg v)) r: (count (ss v)) from: t by: g}) !- type
+(update {r: (count (ss v)) from: t by: g}) !- type
+;; an error of a value, not of a type
+(select {r: (count (xbar v w)) from: t by: g}) !- domain
+(select {r: (count (xbar v 0)) from: t by: g}) !- domain
+;; a vector that is no column may not have the rows' length
+(set V2 [1 2])
+(set V5 [1 2 3 4 5])
+(select {r: (sum (+ v [1 2])) from: t by: g}) !- length
+(select {r: (count (+ v [1 2])) from: t by: g}) !- length
+(select {r: (count (+ v V2)) from: t by: g}) !- length
+(select {r: (count (not (> (+ v 1) V2))) from: t by: g}) !- length
+(select {r: (count (+ v V2)) from: t by: g where: (> v 1)}) !- length
+(at (select {r: (count (+ v V5)) from: t by: g}) 'r) -- [3 2]
+(at (select {r: (count (+ v V5)) from: t by: g where: (> v 1)}) 'r) -- [2 2]
+(at (select {r: (count (+ v [7])) from: t by: g}) 'r) -- [3 2]
+;; a trunc unit the type does not have
+(set tt (table [d z g] (list [2024.01.01 2024.02.02 2024.03.03] [10:00:00.000 11:00:00.000 12:00:00.000] [1 2 1])))
+(select {r: (count (trunc 'hour d)) from: tt by: g}) !- type
+(select {r: (count (trunc 'month z)) from: tt by: g}) !- type
+(select {r: (count (dd (trunc 'hour d))) from: tt by: g}) !- type
+(at (select {r: (count (trunc 'month d)) from: tt by: g}) 'r) -- [2 1]
+(at (select {r: (count (trunc 'hour z)) from: tt by: g}) 'r) -- [2 1]
+;; builtins that are not proven at all
+(select {r: (count (sin s)) from: t by: g}) !- type
+(select {r: (count (substr v 0 1)) from: t by: g}) !- type
+(at (select {r: (count (sin v)) from: t by: g}) 'r) -- [3 2]
+;; over the kept rows only, on the routes that defer the where: too
+(at (select {r: (count (xbar v w)) from: t by: g where: (> w 0)}) 'r) -- [2 2]
+(at (select {r: (count (xbar v w)) from: t by: g where: (> w 0) take: 2}) 'r) -- [2 2]
+(at (select {r: (count (xbar v w)) from: t by: g where: (> w 0) take: 1}) 'r) -- [2]
+(set u (table [v w s] (list [1 2 3 4] [0 2 0 4] (.idx.hash ['a 'b 'a 'b]))))
+(at (select {r: (count (xbar v w)) from: u by: s where: (== s 'b)}) 'r) -- [2]
+(at (select {r: (count (xbar v w)) from: u by: s where: (in s ['b 'c])}) 'r) -- [2]
+(select {r: (count (xbar v w)) from: u by: s where: (== s 'a)}) !- domain
+;; an argument that answers
+(at (select {r: (count (+ v 1)) from: t by: g}) 'r) -- [3 2]
+(at (select {r: (count (upper s)) from: t by: g}) 'r) -- [3 2]
+(at (select {r: (count (xbar v 2)) from: t by: g}) 'r) -- [3 2]
+(at (select {a: (sum (xbar v 2)) r: (count (xbar v 2)) from: t by: g}) 'r) -- [3 2]
+;; one that cannot raise, by its types, is not evaluated: no column is made
+(set big (table [v g] (list (til 100000) (% (til 100000) 10))))
+(< (at (.mem.ts (select {r: (count (+ v 1)) from: big by: g})) 'allocated-bytes) 700000) -- true
+(set bigd (table [d g] (list (+ 2000.01.01 (% (til 100000) 999)) (% (til 100000) 10))))
+(< (at (.mem.ts (select {r: (count (trunc 'month d)) from: bigd by: g})) 'allocated-bytes) 350000) -- true
+;; each form: below the 800 KB one I64 column takes
+(set big (update {w: (+ 1 (% v 7)) f: (as 'F64 v) b: (> v 9) s: (at ['a 'b 'c] (% v 3)) q: (at ["a" "b" "a longer string"] (% v 3)) d: (+ 2000.01.01 (% v 99)) z: (+ 00:00:00.000 (% v 99)) p: (as 'TIMESTAMP v) from: big}))
+(set A (fn [f] (f 0) (at (.mem.ts (f 0)) 'allocated-bytes)))
+(< (max (list (A (fn [x] (select {r: (count (xbar v 5)) from: big by: g}))) (A (fn [x] (select {r: (count (xbar p 60)) from: big by: g}))) (A (fn [x] (select {r: (count (% v 7)) from: big by: g}))) (A (fn [x] (select {r: (count (div v w)) from: big by: g}))) (A (fn [x] (select {r: (count (pow f 2)) from: big by: g}))) (A (fn [x] (select {r: (count (round f)) from: big by: g}))) (A (fn [x] (select {r: (count (sin v)) from: big by: g}))) (A (fn [x] (select {r: (count (as 'F64 v)) from: big by: g}))))) 300000) -- true
+(< (max (list (A (fn [x] (select {r: (count (== s 'a)) from: big by: g}))) (A (fn [x] (select {r: (count (== q "a")) from: big by: g}))) (A (fn [x] (select {r: (count (in q ["a" "b"])) from: big by: g}))) (A (fn [x] (select {r: (count (like q "a*")) from: big by: g}))) (A (fn [x] (select {r: (count (if b v 0)) from: big by: g}))))) 300000) -- true
+(< (max (list (A (fn [x] (select {r: (count (replace q "a" "b")) from: big by: g}))) (A (fn [x] (select {r: (count (concat q "x" q)) from: big by: g}))) (A (fn [x] (select {r: (count (sums v)) from: big by: g}))) (A (fn [x] (select {r: (count (msum 3 v)) from: big by: g}))))) 300000) -- true
+;; one that may meet a zero is evaluated
+(> (A (fn [x] (select {r: (count (xbar v w)) from: big by: g}))) 700000) -- true
+;; the types decide: the same forms over other operands raise
+(select {r: (count (% s 7)) from: t by: g}) !- type
+(select {r: (count (pow s 2)) from: t by: g}) !- type
+(select {r: (count (round s)) from: t by: g}) !- type
+(select {r: (count (sums s)) from: t by: g}) !- type
+(select {r: (count (like v "a*")) from: t by: g}) !- type
+(select {r: (count (+ d d)) from: tt by: g}) !- type
+(select {r: (count (msum 0 v)) from: t by: g}) !- range
+;; a name that is no column: (and 0 zz) is false without it, as the direct call
+(select {r: (count (and v zz)) from: t by: g}) !- schema
+(count (and 0 zz)) -- 1
+(at (select {r: (count (and 0 zz)) from: t by: g}) 'r) -- [1 1]
+;; its effect runs once
+(set n 0)
+(set bump (fn [x] (set n (+ n 1)) x))
+(at (select {r: (count (xbar (bump v) 2)) from: t by: g}) 'r) -- [3 2]
+n -- 1
+(select {r: (count (ss (bump v))) from: t by: g}) !- type
+n -- 2
+
+;; list and type of columns; enlist of a column is a value a row
+(set L list)
+(count (list [1 4 11])) -- 1
+(at (select {r: (count (list v)) from: t by: g}) 'r) -- [1 1]
+(at (select {r: (count (list v v)) from: t by: g}) 'r) -- [2 2]
+(at (select {r: (count (L v)) from: t by: g}) 'r) -- [1 1]
+(at (select {r: (hl v) from: t by: g}) 'r) -- [1 1]
+(at (select {r: ((fn [x] (let y 1) (count (list x))) v) from: t by: g}) 'r) -- [1 1]
+(at (select {r: (count (list v)) from: t by: g where: (> v 1)}) 'r) -- [1 1]
+(at (select {r: (count (type v)) from: t by: g}) 'r) -- [1 1]
+(at (select {r: (hy v) from: t by: g}) 'r) -- [1 1]
+(at (select {r: (count (enlist v)) from: t by: g}) 'r) -- [3 2]
+((fn [list] (at (select {r: (count (list v)) from: t by: g}) 'r)) neg) -- [3 2]
+;; no group: the column keeps its type
+(type (at (select {r: (count (list s)) from: t by: g where: (> v 99)}) 'r)) -- 'I64
+(type (at (select {r: (count (type s)) from: t by: g where: (> v 99)}) 'r)) -- 'I64
+
+;; an if whose parts are each one value
+(set h5 (fn [x] (if (> (count (at x 2)) 2) (at x 2) 0)))
+(h5 [1 2 4 7 11]) -- 0
+(at (select {r: (if (> (count (at v 2)) 2) (at v 2) 0) from: t}) 'r) -- [0]
+(at (select {r: (h5 v) from: t}) 'r) -- [0]
+(at (select {r: ((fn [x] (if (> (count (at x 2)) 2) (at x 2) 0)) v) from: t}) 'r) -- [0]
+(at (select {r: (h5 v) from: t where: (> v 1)}) 'r) -- [0]
+(at (select {r: (if (> (at v 2) 2) (at v 2) 0) from: t}) 'r) -- [4]
+(at (select {a: v r: (h5 v) from: t}) 'r) -- [0 0 0 0 0]
+
+;; the atom side of wavg keeps its rule
+(at (select {r: (wavg v 2) from: t by: g}) 'r) -- [2.0 2.0]

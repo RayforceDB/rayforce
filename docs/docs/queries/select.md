@@ -575,7 +575,12 @@ its old route, mostly row by row, when the `if` written in the query raises
 when the output holds an aggregate of its own (`(+ (max i) (h i))`), when the
 body names an earlier output, when the helper has an effect, or over an empty
 table when an arm reads a column
-([#2223](https://github.com/RayforceDB/rayforce/issues/2223)). A lambda with no parameters whose body applies a verb to
+([#2223](https://github.com/RayforceDB/rayforce/issues/2223)). An `if` with a
+fallback whose condition and arms are each one value, `(at i 2)` or a
+constant, is one value, written in the query or in a helper: over five rows
+`(if (> (count (at v 2)) 2) (at v 2) 0)` is `[0]`, where it gave `0` on
+every row
+([#2250](https://github.com/RayforceDB/rayforce/issues/2250)). A lambda with no parameters whose body applies a verb to
 an aggregate, or is a running call, answers as its body written in place:
 `(til (count i))` is `[0 1 2 3]`, `(sum (reverse v))` one value, and
 `(prior - i)` or `(msum 2 i)` read the whole (kept) column, or each group's
@@ -1357,7 +1362,17 @@ expression over columns, gives one value per row, and each group aggregates
 its own rows. A set verb over a column, `except`, `sect` or `union`, gives
 no value per row; under `by:` it is applied to each group's rows, so
 `(count (except s 'b))` counts each group's cells other than `b` and
-`(sum (except v 10))` sums each group's values other than 10. An argument that reads no column follows one of two rules,
+`(sum (except v 10))` sums each group's values other than 10. A `list` or a
+`type` of columns is each group's own value as well: `(count (list v))` is
+`1` in every group and `(count (list v v))` is `2`, as outside a query,
+also through a name bound to `list`. An `enlist` of a column is read as one
+value a row, with and without `by:`, so `(count (enlist v))` is each
+group's row count. `count` reads no value of its argument, but an error in
+the argument is the query's, as it is for `sum`: with integers in `v`,
+`(count (ss v))` and `(count (upper v))` under `by:` raise `type`, and over
+five rows `(count (+ v [1 2]))` raises `length`. Until
+2026-12 such a count, and one of a `list`, gave each group's row count
+([#2250](https://github.com/RayforceDB/rayforce/issues/2250)). An argument that reads no column follows one of two rules,
 depending on whether it is written as a value or computed.
 
 A keyless select of aggregates answers one row whatever rows it reads.

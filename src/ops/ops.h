@@ -845,6 +845,7 @@ typedef struct ray_graph {
      * column rule for literals. */
     int             cexpr_helper_depth;
     uint32_t        cexpr_depth;   /* nested compile_expr_dag calls under way */
+    bool            count_args_run;   /* exec_group ran the arguments of its counts (#2250) */
 
     /* Output aliases of the select being compiled (src/ops/query.c):
      * the projections compiled so far, in order.  A name reference or a
