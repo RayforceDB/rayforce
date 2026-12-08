@@ -46,6 +46,7 @@
 #include "core/poll.h"
 #include "core/sock.h"
 #include "core/runtime.h"
+#include "mem/heap.h"
 #include "mem/sys.h"
 #include "lang/internal.h"
 #ifdef RAY_OS_WINDOWS
@@ -53,6 +54,8 @@
 #include <ws2tcpip.h>
 #else
 #include <netinet/in.h>
+#include <pthread.h>
+#include <signal.h>
 #include <sys/socket.h>
 #endif
 #include <time.h>
@@ -96,6 +99,37 @@ static inline void ray_test_server_thread(void* arg) {
     ray_poll_run(s->poll);        /* returns once poll->code >= 0 */
 }
 
+/* Run ray_test_server_thread with the 8 MB stack a server's main thread has.
+ * A thread gets 512 KB by default on macOS, and there an unoptimized
+ * sanitizer build raises limit two calls into a request.  Otherwise as
+ * ray_thread_create: SIGURG blocked, the thread's heap handed on at its end. */
+#ifndef RAY_OS_WINDOWS
+static inline void* ray_test_server_main(void* arg) {
+    sigset_t urg;
+    sigemptyset(&urg);
+    sigaddset(&urg, SIGURG);
+    pthread_sigmask(SIG_BLOCK, &urg, NULL);
+    ray_test_server_thread(arg);
+    ray_heap_abandon();
+    return NULL;
+}
+static inline int ray_test_server_spawn(ray_test_server_t* s) {
+    pthread_attr_t attr;
+    pthread_t t;
+    if (pthread_attr_init(&attr) != 0) return -1;
+    int rc = pthread_attr_setstacksize(&attr, (size_t)8 << 20);
+    if (rc == 0) rc = pthread_create(&t, &attr, ray_test_server_main, s);
+    pthread_attr_destroy(&attr);
+    if (rc != 0) return -1;
+    s->tid = (ray_thread_t)t;
+    return 0;
+}
+#else
+static inline int ray_test_server_spawn(ray_test_server_t* s) {
+    return ray_thread_create(&s->tid, ray_test_server_thread, s) == RAY_OK ? 0 : -1;
+}
+#endif
+
 /* Stand up a listener on an ephemeral port and run its poll on a thread.
  * auth_secret NULL means no -u; restricted mirrors -U.  Both must be set
  * before ray_ipc_listen, which is why they are parameters rather than
@@ -124,7 +158,7 @@ static inline int ray_test_server_start_opts(ray_test_server_t* s,
     if (!s->vm) return -1;
     ray_vm_init(s->vm, 99);
 
-    ray_thread_create(&s->tid, ray_test_server_thread, s);
+    if (ray_test_server_spawn(s) != 0) return -1;
     ray_test_sleep_ms(20);        /* let the thread reach poll_run */
     return 0;
 }
