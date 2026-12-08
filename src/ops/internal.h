@@ -2803,6 +2803,11 @@ typedef struct {
     uint32_t  n;
     ray_t*    hdr;
     ray_t*    table;
+    /* its values kept with rows made from a stand-in, the stand-ins
+     * added before the sub-evaluation (#2268) */
+    struct ray_if_taint_s* taint;
+    ray_t*    taint_hdr;
+    uint32_t  nrec;
 } ray_exec_memo_save_t;
 void ray_exec_memo_push(ray_graph_t* g, ray_op_t* root, ray_exec_memo_save_t* save);
 void ray_exec_memo_pop(ray_graph_t* g, const ray_exec_memo_save_t* save);

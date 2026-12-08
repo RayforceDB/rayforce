@@ -931,6 +931,22 @@ typedef struct ray_graph {
      * exec_if_eager asks it
      * whether a row needs an arm of the wrong length (#1991). */
     const struct ray_if_reach_s* if_reach;
+    /* Per node of the memo, NULL until a shared value with rows made from
+     * a stand-in is kept (#2268): the value and those rows, checked
+     * against the reach of each other consumer the memo hands it to
+     * (pivot.c ray_if_taint_hit); freed with the memo. */
+    struct ray_if_taint_s* if_taint;
+    ray_t*          if_taint_hdr;
+    /* The stand-ins given an `if`'s fill for a cell rows of its own take
+     * but no row of the reach does, in order (pivot.c if_record): a shared
+     * value made while one was added holds rows made from it
+     * (ray_if_keep); kept only while a memo is open, freed when the
+     * outermost one ends. */
+    struct ray_if_rec_s* if_recs;
+    uint32_t        if_nrec, if_caprec;
+    /* The sub-evaluations open (ray_exec_memo_push), whose memo sets the
+     * outer one aside */
+    uint32_t        if_sub;
 
     /* Set by exec_group_parted around an in-place concat group: the
      * table's parted columns are grouped from their segments (no flatten);
@@ -1435,6 +1451,8 @@ extern _Thread_local int ray_rowif_active;
  * when they have none and it raises `type` (graph.c). */
 int8_t ray_if_arm_promote(int8_t a, int8_t b);
 ray_t* ray_query_rowif_check(ray_t** args, int64_t slot);
+/* Is the arm `b` of an `if` a lag or lead of a LIST column (graph.c)? */
+bool if_branch_is_list_shift(ray_graph_t* g, ray_op_t* b);
 /* Counts the `if`s OP_IF found under a condition per row with an arm of
  * the wrong length that used to set the result's length (#1991), raised
  * or not: a grouped select that reads a whole-table value per group
@@ -1443,6 +1461,33 @@ ray_t* ray_query_rowif_check(ray_t** args, int64_t slot);
 extern _Thread_local uint32_t ray_if_len_seen;
 /* The length of the last such arm. */
 extern _Thread_local int64_t ray_if_len_arm;
+/* Bumped each time an `if` raises type over a cell of a LIST column that
+ * the fill does not read (pivot.c if_cell_check): that error is the
+ * expression's answer, never retried row by row. */
+extern _Thread_local uint32_t ray_if_cell_seen;
+/* A shared value kept with rows made from a stand-in (#2268): `mask`, a
+ * BOOL vector of its rows or a BOOL atom for every row; t, out and side,
+ * the cell's type, the `if`'s, the arm, for the error */
+typedef struct ray_if_taint_s {
+    ray_t*  val;
+    ray_t*  mask;
+    int8_t  t, out;
+    uint8_t side;
+} ray_if_taint_t;
+/* exec_node, the memo handing over a value kept so: the value, or the
+ * type error the consumer's reach gives when a row of it takes the
+ * stand-in (pivot.c) */
+ray_t* ray_if_taint_hit(ray_graph_t* g, ray_op_t* op);
+/* exec_node, a shared value `v` made after an `if` had a stand-in: kept
+ * for the other consumers, with the rows made from the stand-ins added
+ * while it was made, or not kept when they cannot be told (each consumer
+ * makes its own) */
+void ray_if_keep(ray_graph_t* g, ray_op_t* op, ray_t* v);
+/* the memo's kept values freed; the stand-ins from `from` on, made over a
+ * sub-evaluation's rows, marked as rows not told; all of them freed */
+void ray_if_taint_free(ray_graph_t* g);
+void ray_if_recs_opaque(ray_graph_t* g, uint32_t from);
+void ray_if_recs_free(ray_graph_t* g);
 /* pmap (#1248): can `fn` be called on pool workers?  A builtin that is
  * deterministic, has no effect and never calls back into user code, or a
  * lambda built only from such calls, its locals and data (see query.c). */

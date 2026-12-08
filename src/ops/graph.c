@@ -827,7 +827,7 @@ static bool if_branch_is_list_scan(ray_graph_t* g, ray_op_t* b) {
 
 /* Is `b` a lag or lead of a LIST column (of a chain of them), which carries
  * the column's cells into other rows (#2251)? */
-static bool if_branch_is_list_shift(ray_graph_t* g, ray_op_t* b) {
+bool if_branch_is_list_shift(ray_graph_t* g, ray_op_t* b) {
     if (!b || (b->opcode != OP_LAG && b->opcode != OP_LEAD)) return false;
     while (b && (b->opcode == OP_LAG || b->opcode == OP_LEAD) && b->arity == 1)
         b = &g->nodes[b->in_id[0]];
