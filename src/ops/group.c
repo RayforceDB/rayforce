@@ -18722,6 +18722,23 @@ static ray_t* exec_group_run(ray_graph_t* g, ray_op_t* op, ray_t* tbl,
         return rerr;
     }
 
+    /* An input that names a column may still hold another number of values
+     * than the rows: an `if` whose condition is a short vector gives that
+     * many when no row takes the arm of the column.  The loops below read an
+     * input at every row, so it is the length error a constant one is
+     * (group_const_inputs_check), with the same exceptions. */
+    for (uint32_t a = 0; a < n_aggs && nrows > 0; a++) {
+        ray_t* in[2] = { agg_owned[a] && ext->agg_ops[a] != OP_COUNT ? agg_vecs[a] : NULL,
+                         agg_owned2[a] ? agg_vecs2[a] : NULL };
+        for (int k = 0; k < 2; k++) {
+            if (!in[k] || !(ray_is_vec(in[k]) || in[k]->type == RAY_LIST) ||
+                in[k]->len == 1 || in[k]->len == nrows) continue;
+            rerr = ray_error("length", "aggregate input has %lld values for %lld rows",
+                             (long long)in[k]->len, (long long)nrows);
+            goto resolve_fail;
+        }
+    }
+
     /* Normalize scalar agg inputs to full-length vectors.
      * Constants and scalar sub-expressions (len=1) must be broadcast to nrows
      * before row-wise aggregation loops. */
