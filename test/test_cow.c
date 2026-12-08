@@ -1454,6 +1454,58 @@ static test_result_t test_cow_window_join_tables_first(void) {
     PASS();
 }
 
+/* A keys-first window join whose intervals are not [lo hi] vectors raises
+ * domain, and, when an allocation of its interval check fails, oom: under
+ * each failed allocation it raises domain or oom and keeps nothing. */
+static test_result_t test_cow_window_join_intervals_fail(void) {
+    ray_t* r = ray_eval_str(
+        "(do (set Ki (table [s t p] (list [1 1 2] [100 200 300] [10 20 30])))"
+        " (set Kj (table [s t b] (list [1 1 2] [50 150 250] [5 15 25]))))");
+    TEST_ASSERT(r && !RAY_IS_ERR(r), "setup");
+    ray_release(r);
+    static const char* const qs[] = {
+        "(window-join [s t] [1 2] Ki Kj {mb: (min b)})",
+        "(window-join1 [s t] [1 2] Ki Kj {mb: (min b)})",
+    };
+    int bad = 0, ooms = 0;
+    for (size_t i = 0; i < sizeof qs / sizeof *qs && !bad; i++) {
+        ray_t* parsed = ray_parse(qs[i]);
+        TEST_ASSERT(parsed && !RAY_IS_ERR(parsed), "parse");
+        for (int64_t n = 0; n <= 20000; n++) {
+            ray_heap_gc();
+            bool traced = ray_mem_trace_begin();
+            ray_clear_error_trace();
+            ray_raise_clear();
+            ray_alloc_fail_set_for_test(n, n ? 1 : 0);
+            ray_t* got = ray_eval(parsed);
+            ray_eval_request_end();
+            bool fired = n && ray_alloc_fail_armed_for_test() == 0;
+            ray_alloc_fail_set_for_test(0, 0);
+            ray_clear_error_trace();
+            const char* code = got && RAY_IS_ERR(got) ? ray_err_code(got) : NULL;
+            bool ok = code && (strcmp(code, "domain") == 0 || (n && strcmp(code, "oom") == 0));
+            if (code && strcmp(code, "oom") == 0) ooms++;
+            if (!ok) fprintf(stderr, "  %s, allocation %lld fails: %s\n", qs[i], (long long)n, code ? code : "an answer");
+            if (got && RAY_IS_ERR(got)) ray_error_free(got); else if (got) ray_release(got);
+            ray_clear_error_trace();
+            ray_heap_gc();
+            ray_mem_trace_t tr = {0};
+            if (traced) ray_mem_trace_end(&tr);
+            if (ok && n && tr.net_bytes != 0) {   /* run 0 warms what a run caches */
+                fprintf(stderr, "  %s, allocation %lld fails: %lld bytes kept\n", qs[i], (long long)n, (long long)tr.net_bytes);
+                ok = false;
+            }
+            if (!ok) { bad++; break; }
+            if (n && !fired) break;
+        }
+        ray_release(parsed);
+    }
+    ray_t* z = ray_eval_str("(do (set Ki 0) (set Kj 0))");
+    if (z && !RAY_IS_ERR(z)) ray_release(z);
+    TEST_ASSERT_FMT(bad == 0 && ooms > 0, "%d joins raised other than domain or oom, or kept bytes (%d oom)", bad, ooms);
+    PASS();
+}
+
 /* The consuming `_take` writes in the overwrite form (#1864), a site of
  * each file that has one and that a query reaches: on a failure the input
  * is released, never kept, and the answer is the answer or `oom`. */
@@ -1734,6 +1786,7 @@ const test_entry_t cow_entries[] = {
     { "cow/by_verb_fail", test_cow_by_verb_fail, cow_rt_setup, cow_rt_teardown },
     { "cow/asof_join_fail", test_cow_asof_join_fail, cow_rt_setup, cow_rt_teardown },
     { "cow/window_join_tables_first", test_cow_window_join_tables_first, cow_rt_setup, cow_rt_teardown },
+    { "cow/window_join_intervals_fail", test_cow_window_join_intervals_fail, cow_rt_setup, cow_rt_teardown },
     { "cow/plan_fail", test_cow_plan_fail, cow_rt_setup, cow_rt_teardown },
     { "cow/closure_fail", test_cow_closure_fail, cow_rt_setup, cow_rt_teardown },
     { "cow/plan_fail_write", test_cow_plan_fail_write, cow_rt_setup, cow_rt_teardown },
