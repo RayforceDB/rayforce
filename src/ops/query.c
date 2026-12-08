@@ -50495,7 +50495,9 @@ by_dict_done:
                     for (int ci = 0; ci < n_compound && !cerr; ci++) {
                         int64_t prev_out = g_pp_out;   /* a query the output runs sets it too */
                         int64_t prev_dout = g_pp_deferred_out;
-                        int64_t dout = RAY_UNLIKELY(own->deferred) ? refold_deferred_out(compound_rw[ci], 0) : -1;
+                        /* not own->deferred: a rewrite of the by: key runs
+                         * the deferring select's query again */
+                        int64_t dout = RAY_UNLIKELY(g_refold_deferring) ? refold_deferred_out(compound_rw[ci], 0) : -1;
                         g_pp_deferred_out = dout;   /* the wrap reads it too */
                         /* an output that is no call list, as [+ __ha0 __ha1], calls no and or or */
                         ray_t* w = compound_rw[ci]->type != RAY_LIST ? NULL :
