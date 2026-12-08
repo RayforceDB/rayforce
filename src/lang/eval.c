@@ -8430,6 +8430,13 @@ static void ray_register_builtins(void) {
 #endif
         ray_release(obj);
     }
+    {   /* what a query's own rewrite reads a running call through (#2285) */
+        ray_t* read = ray_fn_read_new();
+        if (read && !RAY_IS_ERR(read)) {
+            ray_env_bind_query_only(ray_sym_intern("#read", 5), read);
+            ray_release(read);
+        }
+    }
 
     /* Temporal clocks */
     register_unary("date",       RAY_FN_NONE, ray_date_clock_fn);

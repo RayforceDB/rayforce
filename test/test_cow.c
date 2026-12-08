@@ -766,6 +766,32 @@ static test_result_t test_cow_if_twin_fail(void) {
     PASS();
 }
 
+/* A builtin handed a function in a plan (#2285): a failed allocation anywhere
+ * answers the answer or `oom` and keeps nothing. */
+static test_result_t test_cow_fn_call_fail(void) {
+    static const char* const setup[] = {
+        "(set Tf (table [k x n b] (list [1 2 3] [5 6 7] [0Nl 0Nl 0Nl] [false true true])))",
+        "(set cf neg)",
+        "(set f1 (fn [x b] (if (first b) (+ (xbar x 5) cf) x)))",
+        "(set f2 (fn [x n] (if (!= cf n) x n)))",
+        "(f1 [1 2] [false true])", "(f2 [1 2] [0Nl 0Nl])",
+    };
+    for (size_t i = 0; i < sizeof setup / sizeof *setup; i++) {
+        ray_t* r = ray_eval_str(setup[i]);
+        if (r && RAY_IS_ERR(r)) ray_error_free(r); else if (r) ray_release(r);
+    }
+    static const char* const qs[] = {
+        "(update {r: (f1 x b) from: Tf})",
+        "(update {r: (f2 x n) from: Tf})",
+    };
+    int bad = 0;
+    for (size_t i = 0; i < sizeof qs / sizeof *qs; i++) if (take_sweep_one(qs[i], false) <= 0) bad++;
+    ray_t* z = ray_eval_str("(do (set Tf 0) (set cf 0) (set f1 0) (set f2 0))");
+    if (z && !RAY_IS_ERR(z)) ray_release(z);
+    TEST_ASSERT_FMT(bad == 0, "%d queries answered other than the answer or oom keeping nothing", bad);
+    PASS();
+}
+
 /* The consuming `_take` writes in the overwrite form (#1864), a site of
  * each file that has one and that a query reaches: on a failure the input
  * is released, never kept, and the answer is the answer or `oom`. */
@@ -1037,6 +1063,7 @@ const test_entry_t cow_entries[] = {
     { "cow/if_twin_fail", test_cow_if_twin_fail, cow_rt_setup, cow_rt_teardown },
     { "cow/plan_fail", test_cow_plan_fail, cow_rt_setup, cow_rt_teardown },
     { "cow/plan_fail_write", test_cow_plan_fail_write, cow_rt_setup, cow_rt_teardown },
+    { "cow/fn_call_fail", test_cow_fn_call_fail, cow_rt_setup, cow_rt_teardown },
     { "cow/take_forms_fail", test_cow_take_forms_fail, cow_setup, cow_teardown },
     { "cow/insert_inplace_fail", test_cow_insert_inplace_fail, cow_rt_setup, cow_rt_teardown },
 #endif

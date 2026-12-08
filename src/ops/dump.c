@@ -113,6 +113,7 @@ const char* ray_opcode_name(uint16_t op) {
         case OP_STDDEV_POP:    return "STDDEV_POP";
         case OP_VAR_K:         return "VAR_K";
         case OP_VAR_D:         return "VAR_D";
+        case OP_FN_CALL:       return "FN_CALL";
         case OP_VAR:           return "VAR";
         case OP_VAR_POP:       return "VAR_POP";
         case OP_PEARSON_CORR:  return "PEARSON_CORR";

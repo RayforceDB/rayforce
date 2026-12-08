@@ -580,6 +580,7 @@ ray_t* ray_lead_fn(ray_t* x);
 ray_t* ray_deltas_fn(ray_t* x);
 ray_t* ray_ratios_fn(ray_t* x);
 ray_t* ray_fills_fn(ray_t* x);
+ray_t* ray_fn_read_new(void);   /* query.c */
 ray_t* ray_sums_fn(ray_t* x);
 ray_t* ray_avgs_fn(ray_t* x);
 ray_t* ray_mins_fn(ray_t* x);

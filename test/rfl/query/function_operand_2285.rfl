@@ -1,0 +1,543 @@
+;; before any other query of this file: what a query answers does not depend
+;; on the ones before it
+(set tf (table [k x] (list [1 2 3 4] [5 6 7 8])))
+(update {r: (if (> k 9) (do 1 (+ x +)) x) from: tf}) -- (table [k x r] (list [1 2 3 4] [5 6 7 8] [5 6 7 8]))
+(set sf (fn [a] a))
+(at (update {r: (if (> k 2) (do (let sf 5) (+ x sf)) x) from: tf}) 'r) -- [5 6 12 13]
+(select {r: (+ x sf) from: tf}) !- type
+(at (update {r: (if (> k 2) (do (let sf 5) (+ x sf)) x) from: tf}) 'r) -- [5 6 12 13]
+;; names a let, a parameter or a set binds over a global function
+(set d1 (fn [k x] (do (let sf 5) (do (let sf +) 0) (if (> k 2) (+ x sf) x))))
+(at (select {r: (d1 k x) from: tf}) 'r) -- [5 6 12 13]
+(set d2 (fn [k x] ((fn [sf] (if (> k 2) (+ x sf) x)) 5)))
+(at (select {r: (d2 k x) from: tf}) 'r) -- [5 6 12 13]
+(set d3 (fn [k x] (do (set sg 5) (if (> k 2) (+ x sg) x))))
+(set sg neg)
+(at (select {r: (d3 k x) from: tf}) 'r) -- [5 6 12 13]
+(set d4 (fn [k x] (do (set sg neg) (if (> k 9) (+ x sg) x))))
+(at (select {r: (d4 k x) from: tf}) 'r) -- [5 6 7 8]
+;; nothing after a return or a raise is read
+(set d5 (fn [k x] (return x) (+ x +)))
+(at (select {r: (d5 k x) from: tf}) 'r) -- [5 6 7 8]
+(at (update {r: (d5 k x) from: tf}) 'r) -- [5 6 7 8]
+(set d6 (fn [k x] (if (> (count x) 0) (return x) 0) (+ x +)))
+(at (update {r: (d6 k x) from: tf}) 'r) -- [5 6 7 8]
+(set d7 (fn [k x] (raise 7) (+ x +)))
+(try (select {r: (d7 k x) from: tf}) (fn [e] e)) -- 7
+;; arithmetic and comparison of a function raise type, as the direct call
+;; does, also where the function is named in a helper (#2285)
+(set t (table [g x] (list ['a 'a 'b] [110 230 320])))
+(set f (fn [x] (+ + x)))
+(f [110 230 320]) !- type
+(update {r: (f x) from: t by: g}) !- type
+(select {r: (f x) from: t}) !- type
+(select {r: (f x) from: t by: g}) !- type
+(update {r: (((fn [c0] (fn [x] (+ + x))) 1) x) from: t by: g}) !- type
+;; a global holding a builtin or a lambda, beside a running sum
+(set gb +)
+(set gl (fn [q] q))
+(set h1 (fn [x] (+ gb (sums x))))
+(set h2 (fn [x] (* (sums x) gl)))
+(set h3 (fn [x] (> x gb)))
+(set h4 (fn [x] (sum (- x gl))))
+(select {r: (h1 x) from: t}) !- type
+(select {r: (h2 x) from: t where: (> x 100)}) !- type
+(update {r: (h3 x) from: t by: g}) !- type
+(update {r: (h4 x) from: t by: g}) !- type
+;; an if with a function as an arm no row takes answers, its type included
+(set td (table [k d f] (list [1 2 3] [2024.01.01 2024.01.02 2024.01.03] (as 'F32 [1.5 2 3]))))
+(set hd (fn [k x] (if (> k 9) + x)))
+(at (update {r: (hd k d) from: td}) 'r) -- (as 'I32 [8766 8767 8768])
+(type (at (update {r: (hd k f) from: td}) 'r)) -- 'F64
+(set ho (fn [k x] (if (> k 2) + x)))
+(at (update {r: (ho k k) from: td where: (< k 3)}) 'r) -- [1 2 0Nl]
+(at (select {k: k from: td where: (and (< k 3) (ho k k))}) 'k) -- [1 2]
+;; arithmetic on a function inside an arm raises type once a kept row takes
+;; the arm; one no kept row takes answers
+(set tq (table [g k x] (list ['a 'a 'b 'b] [1 2 3 4] [5 6 7 8])))
+(set qa (fn [k x] (if (> k 2) (+ x +) x)))
+(qa [1 2] [5 6]) !- type
+(update {r: (qa k x) from: tq where: (< k 3)}) -- (table [g k x r] (list [a a b b] [1 2 3 4] [5 6 7 8] [5 6 0Nl 0Nl]))
+(select {k: k from: tq where: (and (< k 3) (qa k x))}) -- (table [k] (list [1 2]))
+(update {r: (qa k x) from: tq by: g}) !- type
+;; select, update and the direct call: an arm a kept row takes raises type in
+;; all three; one no kept row takes raises in the direct call alone
+(set q2 (fn [k x] (if (> k 2) (+ x +) x)))
+(set q9 (fn [k x] (if (> k 9) (+ x +) x)))
+(set l9 (fn [k x] (let y 1) (if (> k 9) (* 2 (- gb x)) x)))
+(set c9 ((fn [o] (fn [k x] (if (> k 9) (neg o) x))) neg))
+(q2 [3 4] [7 8]) !- type
+(q9 [1 2 3 4] [5 6 7 8]) !- type
+(select {r: (q2 k x) from: tq}) !- type
+(update {r: (q2 k x) from: tq}) !- type
+(select {r: (q2 k x) from: tq where: (< k 3)}) -- (table [r] (list [5 6]))
+(update {r: (q2 k x) from: tq where: (< k 3)}) -- (table [g k x r] (list [a a b b] [1 2 3 4] [5 6 7 8] [5 6 0Nl 0Nl]))
+(count (at (select {r: (q2 k x) from: tq where: (> k 9)}) 'r)) -- 0
+(update {r: (q2 k x) from: tq where: (> k 9)}) -- (table [g k x r] (list [a a b b] [1 2 3 4] [5 6 7 8] [0Nl 0Nl 0Nl 0Nl]))
+(select {r: (q9 k x) from: tq}) -- (table [r] (list [5 6 7 8]))
+(update {r: (q9 k x) from: tq}) -- (table [g k x r] (list [a a b b] [1 2 3 4] [5 6 7 8] [5 6 7 8]))
+(select {r: (q9 k x) from: tq where: (< k 3)}) -- (table [r] (list [5 6]))
+(update {r: (q9 k x) from: tq where: (< k 3)}) -- (table [g k x r] (list [a a b b] [1 2 3 4] [5 6 7 8] [5 6 0Nl 0Nl]))
+(count (at (select {r: (q9 k x) from: tq where: (> k 9)}) 'r)) -- 0
+(update {r: (q9 k x) from: tq where: (> k 9)}) -- (table [g k x r] (list [a a b b] [1 2 3 4] [5 6 7 8] [0Nl 0Nl 0Nl 0Nl]))
+(select {r: (l9 k x) from: tq}) -- (table [r] (list [5 6 7 8]))
+(update {r: (l9 k x) from: tq}) -- (table [g k x r] (list [a a b b] [1 2 3 4] [5 6 7 8] [5 6 7 8]))
+(select {r: (l9 k x) from: tq where: (< k 3)}) -- (table [r] (list [5 6]))
+(update {r: (l9 k x) from: tq where: (< k 3)}) -- (table [g k x r] (list [a a b b] [1 2 3 4] [5 6 7 8] [5 6 0Nl 0Nl]))
+(select {r: (l9 k x) from: tq where: (> k 9)}) -- (table [r] (list []))
+(update {r: (l9 k x) from: tq where: (> k 9)}) -- (table [g k x r] (list [a a b b] [1 2 3 4] [5 6 7 8] [0Nl 0Nl 0Nl 0Nl]))
+(select {r: (c9 k x) from: tq}) -- (table [r] (list [5 6 7 8]))
+(update {r: (c9 k x) from: tq}) !- type
+(select {r: (c9 k x) from: tq where: (< k 3)}) -- (table [r] (list [5 6]))
+(update {r: (c9 k x) from: tq where: (< k 3)}) !- type
+(count (at (select {r: (c9 k x) from: tq where: (> k 9)}) 'r)) -- 0
+(update {r: (c9 k x) from: tq where: (> k 9)}) !- type
+(select {r: (if (> k 9) (+ x +) x) from: tq}) -- (table [r] (list [5 6 7 8]))
+(update {r: (if (> k 9) (+ x +) x) from: tq}) -- (table [g k x r] (list [a a b b] [1 2 3 4] [5 6 7 8] [5 6 7 8]))
+(select {r: (sum (q9 k x)) from: tq}) -- (table [r] (list [26]))
+(select {r: (sum (+ (sums x) (q9 k x))) from: tq by: g}) !- type
+(update {r: (q9 k x) from: tq by: g}) -- (table [g k x r] (list [a a b b] [1 2 3 4] [5 6 7 8] [5 6 7 8]))
+(select {r: (and (> k 9) (> x gb)) from: tq}) -- (table [r] (list [false false false false]))
+;; an aggregate in the arm
+(set qs (fn [k x] (if (> k 9) (sum (+ x +)) x)))
+(update {r: (qs k x) from: tq by: g}) -- (table [g k x r] (list [a a b b] [1 2 3 4] [5 6 7 8] [5 6 7 8]))
+(update {r: (qs k x) from: tq}) -- (table [g k x r] (list [a a b b] [1 2 3 4] [5 6 7 8] [5 6 7 8]))
+;; where the direct call does not reach the operand, all answer
+(set qc (fn [k x] (if (> (count k) 99) (+ x +) x)))
+(qc [1 2] [5 6]) -- [5 6]
+(at (select {r: (qc k x) from: tq}) 'r) -- [5 6 7 8]
+(at (update {r: (qc k x) from: tq}) 'r) -- [5 6 7 8]
+(set qt (fn [k x] (try (if (> k 2) (+ x +) x) 5)))
+(qt [1 2] [5 6]) -- 5
+(set qf (fn [k x] (let y 1) (if false (sum (+ x gb)) x)))
+(qf [1 2] [5 6]) -- [5 6]
+(at (select {r: (qf k x) from: tq}) 'r) -- [5 6 7 8]
+(set qi (fn [k x] (let y 1) (if (> k 2) (if (nil? gb) (sum (+ x gb)) x) x)))
+(at (update {r: (qi k x) from: tq where: (< k 3)}) 'r) -- [5 6 0Nl 0Nl]
+;; numbers in the same places answer as before
+(set gn 2)
+(set h7 (fn [x] (+ gn (sums x))))
+(at (select {r: (h7 x) from: t}) 'r) -- [112 342 662]
+(set h8 (fn [x] (* gn x)))
+(at (update {r: (h8 x) from: t by: g}) 'r) -- [220 460 640]
+;; what each builtin does with a function in each argument, by the direct
+;; call: it refuses it with type, gives it back, or takes it as any value.
+;; A query calls the builtin itself once a row reaches it (exec_fn_call).
+(set refuse1 ["neg" "abs" "sqrt" "log" "exp" "ceil" "floor" "round" "sin" "asin" "cos" "acos" "tan" "atan" "reciprocal" "signum" "upper" "lower" "strlen" "trim" "med" "stddev" "dev" "var" "var_pop" "all" "any" "sums" "avgs" "mins" "maxs" "prds" "deltas" "ratios" "fills" "differ"])
+(set refuse2 ["+" "-" "*" "/" "%" "div" "pow" "==" "!=" "<" "<=" ">" ">=" "like" "str-find" "wavg" "wsum" "cov" "scov" "pearson_corr" "xbar" "msum" "mavg" "mmin" "mmax" "mcount" "mvar" "mdev" "top" "bot"])
+(set give1 ["first" "last" "sum" "avg" "prod" "min" "max" "mode" "asc" "desc" "reverse"])
+(set take1 ["not" "nil?" "count"])
+(set take2 ["and" "or" "in" "not-in"])
+(set ev (fn [s] (try (do (eval (parse s)) 'ok) (fn [e] (at e 'code)))))
+(set each (fn [names f] (distinct (map f names))))
+(each refuse1 (fn [b] (ev (concat (concat "(" b) " gb)")))) -- ['type]
+(each refuse2 (fn [b] (ev (concat (concat "(" b) " [1 2 3] gb)")))) -- ['type]
+(each refuse2 (fn [b] (ev (concat (concat "(" b) " gb [1 2 3])")))) -- ['type]
+(each give1 (fn [b] (== (type (eval (parse (concat (concat "(" b) " gb)")))) (type gb)))) -- [true]
+(each take1 (fn [b] (ev (concat (concat "(" b) " gb)")))) -- ['ok]
+(each take2 (fn [b] (ev (concat (concat "(" b) " [1 2 3] gb)")))) -- ['ok]
+(each take2 (fn [b] (ev (concat (concat "(" b) " gb [1 2 3])")))) -- ['ok]
+;; and in a query, the call as the condition of an if beside a running sum:
+;; the direct call's error or its answer
+(do (set hq (fn [x] (+ (sums x) (if (neg gb) x 0)))) (at (select {r: (hq x) from: t}) 'r)) !- type
+(do (set hq (fn [x] (+ (sums x) (if (abs gb) x 0)))) (at (select {r: (hq x) from: t}) 'r)) !- type
+(do (set hq (fn [x] (+ (sums x) (if (sqrt gb) x 0)))) (at (select {r: (hq x) from: t}) 'r)) !- type
+(do (set hq (fn [x] (+ (sums x) (if (log gb) x 0)))) (at (select {r: (hq x) from: t}) 'r)) !- type
+(do (set hq (fn [x] (+ (sums x) (if (exp gb) x 0)))) (at (select {r: (hq x) from: t}) 'r)) !- type
+(do (set hq (fn [x] (+ (sums x) (if (ceil gb) x 0)))) (at (select {r: (hq x) from: t}) 'r)) !- type
+(do (set hq (fn [x] (+ (sums x) (if (floor gb) x 0)))) (at (select {r: (hq x) from: t}) 'r)) !- type
+(do (set hq (fn [x] (+ (sums x) (if (round gb) x 0)))) (at (select {r: (hq x) from: t}) 'r)) !- type
+(do (set hq (fn [x] (+ (sums x) (if (sin gb) x 0)))) (at (select {r: (hq x) from: t}) 'r)) !- type
+(do (set hq (fn [x] (+ (sums x) (if (asin gb) x 0)))) (at (select {r: (hq x) from: t}) 'r)) !- type
+(do (set hq (fn [x] (+ (sums x) (if (cos gb) x 0)))) (at (select {r: (hq x) from: t}) 'r)) !- type
+(do (set hq (fn [x] (+ (sums x) (if (acos gb) x 0)))) (at (select {r: (hq x) from: t}) 'r)) !- type
+(do (set hq (fn [x] (+ (sums x) (if (tan gb) x 0)))) (at (select {r: (hq x) from: t}) 'r)) !- type
+(do (set hq (fn [x] (+ (sums x) (if (atan gb) x 0)))) (at (select {r: (hq x) from: t}) 'r)) !- type
+(do (set hq (fn [x] (+ (sums x) (if (reciprocal gb) x 0)))) (at (select {r: (hq x) from: t}) 'r)) !- type
+(do (set hq (fn [x] (+ (sums x) (if (signum gb) x 0)))) (at (select {r: (hq x) from: t}) 'r)) !- type
+(do (set hq (fn [x] (+ (sums x) (if (upper gb) x 0)))) (at (select {r: (hq x) from: t}) 'r)) !- type
+(do (set hq (fn [x] (+ (sums x) (if (lower gb) x 0)))) (at (select {r: (hq x) from: t}) 'r)) !- type
+(do (set hq (fn [x] (+ (sums x) (if (strlen gb) x 0)))) (at (select {r: (hq x) from: t}) 'r)) !- type
+(do (set hq (fn [x] (+ (sums x) (if (trim gb) x 0)))) (at (select {r: (hq x) from: t}) 'r)) !- type
+(do (set hq (fn [x] (+ (sums x) (if (sums gb) x 0)))) (at (select {r: (hq x) from: t}) 'r)) !- type
+(do (set hq (fn [x] (+ (sums x) (if (deltas gb) x 0)))) (at (select {r: (hq x) from: t}) 'r)) !- type
+(do (set hq (fn [x] (+ (sums x) (if (fills gb) x 0)))) (at (select {r: (hq x) from: t}) 'r)) !- type
+(do (set hq (fn [x] (+ (sums x) (if (differ gb) x 0)))) (at (select {r: (hq x) from: t}) 'r)) !- type
+(do (set hq (fn [x] (+ (sums x) (if (+ x gb) x 0)))) (at (select {r: (hq x) from: t}) 'r)) !- type
+(do (set hq (fn [x] (+ (sums x) (if (+ gb x) x 0)))) (at (select {r: (hq x) from: t}) 'r)) !- type
+(do (set hq (fn [x] (+ (sums x) (if (- x gb) x 0)))) (at (select {r: (hq x) from: t}) 'r)) !- type
+(do (set hq (fn [x] (+ (sums x) (if (- gb x) x 0)))) (at (select {r: (hq x) from: t}) 'r)) !- type
+(do (set hq (fn [x] (+ (sums x) (if (* x gb) x 0)))) (at (select {r: (hq x) from: t}) 'r)) !- type
+(do (set hq (fn [x] (+ (sums x) (if (* gb x) x 0)))) (at (select {r: (hq x) from: t}) 'r)) !- type
+(do (set hq (fn [x] (+ (sums x) (if (/ x gb) x 0)))) (at (select {r: (hq x) from: t}) 'r)) !- type
+(do (set hq (fn [x] (+ (sums x) (if (/ gb x) x 0)))) (at (select {r: (hq x) from: t}) 'r)) !- type
+(do (set hq (fn [x] (+ (sums x) (if (% x gb) x 0)))) (at (select {r: (hq x) from: t}) 'r)) !- type
+(do (set hq (fn [x] (+ (sums x) (if (% gb x) x 0)))) (at (select {r: (hq x) from: t}) 'r)) !- type
+(do (set hq (fn [x] (+ (sums x) (if (div x gb) x 0)))) (at (select {r: (hq x) from: t}) 'r)) !- type
+(do (set hq (fn [x] (+ (sums x) (if (div gb x) x 0)))) (at (select {r: (hq x) from: t}) 'r)) !- type
+(do (set hq (fn [x] (+ (sums x) (if (pow x gb) x 0)))) (at (select {r: (hq x) from: t}) 'r)) !- type
+(do (set hq (fn [x] (+ (sums x) (if (pow gb x) x 0)))) (at (select {r: (hq x) from: t}) 'r)) !- type
+(do (set hq (fn [x] (+ (sums x) (if (== x gb) x 0)))) (at (select {r: (hq x) from: t}) 'r)) !- type
+(do (set hq (fn [x] (+ (sums x) (if (== gb x) x 0)))) (at (select {r: (hq x) from: t}) 'r)) !- type
+(do (set hq (fn [x] (+ (sums x) (if (!= x gb) x 0)))) (at (select {r: (hq x) from: t}) 'r)) !- type
+(do (set hq (fn [x] (+ (sums x) (if (!= gb x) x 0)))) (at (select {r: (hq x) from: t}) 'r)) !- type
+(do (set hq (fn [x] (+ (sums x) (if (< x gb) x 0)))) (at (select {r: (hq x) from: t}) 'r)) !- type
+(do (set hq (fn [x] (+ (sums x) (if (< gb x) x 0)))) (at (select {r: (hq x) from: t}) 'r)) !- type
+(do (set hq (fn [x] (+ (sums x) (if (<= x gb) x 0)))) (at (select {r: (hq x) from: t}) 'r)) !- type
+(do (set hq (fn [x] (+ (sums x) (if (<= gb x) x 0)))) (at (select {r: (hq x) from: t}) 'r)) !- type
+(do (set hq (fn [x] (+ (sums x) (if (> x gb) x 0)))) (at (select {r: (hq x) from: t}) 'r)) !- type
+(do (set hq (fn [x] (+ (sums x) (if (> gb x) x 0)))) (at (select {r: (hq x) from: t}) 'r)) !- type
+(do (set hq (fn [x] (+ (sums x) (if (>= x gb) x 0)))) (at (select {r: (hq x) from: t}) 'r)) !- type
+(do (set hq (fn [x] (+ (sums x) (if (>= gb x) x 0)))) (at (select {r: (hq x) from: t}) 'r)) !- type
+(do (set hq (fn [x] (+ (sums x) (if (like x gb) x 0)))) (at (select {r: (hq x) from: t}) 'r)) !- type
+(do (set hq (fn [x] (+ (sums x) (if (like gb x) x 0)))) (at (select {r: (hq x) from: t}) 'r)) !- type
+(do (set hq (fn [x] (+ (sums x) (if (str-find x gb) x 0)))) (at (select {r: (hq x) from: t}) 'r)) !- type
+(do (set hq (fn [x] (+ (sums x) (if (str-find gb x) x 0)))) (at (select {r: (hq x) from: t}) 'r)) !- type
+(do (set hq (fn [x] (+ (sums x) (if (xbar x gb) x 0)))) (at (select {r: (hq x) from: t}) 'r)) !- type
+(do (set hq (fn [x] (+ (sums x) (if (xbar gb x) x 0)))) (at (select {r: (hq x) from: t}) 'r)) !- type
+(do (set hq (fn [x] (+ (sums x) (if gb x 0)))) (at (select {r: (hq x) from: t}) 'r)) -- [220 570 980]
+(do (set hq (fn [x] (+ (sums x) (if (count gb) x 0)))) (at (select {r: (hq x) from: t}) 'r)) -- [220 570 980]
+(do (set hq (fn [x] (+ (sums x) (if (first (reverse gb)) x 0)))) (at (select {r: (hq x) from: t}) 'r)) -- [220 570 980]
+(do (set hq (fn [x] (+ (sums x) (if (not (nil? gb)) x 0)))) (at (select {r: (hq x) from: t}) 'r)) -- [220 570 980]
+(do (set hq (fn [x] (+ (sums x) (if (not (not gb)) x 0)))) (at (select {r: (hq x) from: t}) 'r)) -- [220 570 980]
+(do (set hq (fn [x] (+ (sums x) (if (and 1 gb) x 0)))) (at (select {r: (hq x) from: t}) 'r)) -- [220 570 980]
+(do (set hq (fn [x] (+ (sums x) (if (or 0 gb) x 0)))) (at (select {r: (hq x) from: t}) 'r)) -- [220 570 980]
+(do (set hq (fn [x] (+ (sums x) (if (not-in 2 gb) x 0)))) (at (select {r: (hq x) from: t}) 'r)) -- [220 570 980]
+(do (set hq (fn [x] (+ (sums x) (if (nil? gb) x 0)))) (at (select {r: (hq x) from: t}) 'r)) -- [110 340 660]
+(do (set hq (fn [x] (+ (sums x) (if (not gb) x 0)))) (at (select {r: (hq x) from: t}) 'r)) -- [110 340 660]
+(do (set hq (fn [x] (+ (sums x) (if (in 2 gb) x 0)))) (at (select {r: (hq x) from: t}) 'r)) -- [110 340 660]
+;; a function given back is still one to the call around it
+(set hg (fn [x] (+ (sums x) (+ 1 (reverse gb)))))
+(select {r: (hg x) from: t}) !- type
+;; in and not-in of one value give one value, so one arm runs
+(set it (table [x] (list [5 6 7])))
+(set iO ['fast 'safe])
+(set iV [5 6 9])
+(set io neg)
+(if (not (in 'fast iO)) (* [5 6 7] io) (io [5 6 7])) -- [-5 -6 -7]
+(at (select {r: (if (not (in 'fast iO)) (* x io) (io x)) from: it}) 'r) -- [-5 -6 -7]
+(at (update {r: (if (not (in 'fast iO)) (* x io) (io x)) from: it}) 'r) -- [-5 -6 -7]
+(at (select {r: (if (== (in 5 iV) false) (* x io) x) from: it}) 'r) -- [5 6 7]
+(at (update {r: (if (== (in 5 iV) false) (* x io) x) from: it}) 'r) -- [5 6 7]
+(at (select {r: (if (not (in 99 x)) x (+ x +)) from: (table [x y] (list [99 6] [1 2])) where: (< x 9)}) 'r) -- [6]
+(set ic (fn [x] (if (not (in 99 x)) x (+ x +))))
+(ic [5 6 7]) -- [5 6 7]
+(set id (fn [x] (if (== (in 99 x) false) x (+ x +))))
+(id [5 6 7]) -- [5 6 7]
+(at (update {r: (if (sums (> 99 iV)) x (+ x +)) from: it}) 'r) -- [5 6 7]
+;; with a vector first argument the rows choose
+(select {r: (if (not (in x iV)) (* x io) x) from: it}) !- type
+(update {r: (if (in x [99]) (* x io) x) from: it}) -- (table [x r] (list [5 6 7] [5 6 7]))
+;; a call the evaluator runs row by row
+(at (select {r: (if (> x 99) (upper io) x) from: it}) 'r) -- [5 6 7]
+;; == and != take a function beside a null
+(== io 0Nl) -- false
+(if (> [5 6 7] 5) (if (== io 0Nl) 0 (io [5 6 7])) [5 6 7]) -- [5 -6 -7]
+(at (select {r: (if (> x 5) (if (== io 0Nl) 0 (io x)) x) from: it}) 'r) -- [5 -6 -7]
+(at (update {r: (if (> x 5) (if (== io 0Nl) 0 (io x)) x) from: it}) 'r) -- [5 -6 -7]
+(at (select {r: (if (> x 5) (if (!= io null) (io x) 0) x) from: it}) 'r) -- [5 -6 -7]
+(at (update {r: (if (> x 5) (if (!= io null) (io x) 0) x) from: it}) 'r) -- [5 -6 -7]
+(set ih (fn [x] (+ (sums x) (if (== io 0Nl) 0 x))))
+(at (select {r: (ih x) from: it}) 'r) -- [10 17 25]
+;; a column as in's set, in a select and an update
+(at (select {r: (if (not (in 99 x)) x (+ x +)) from: it}) 'r) -- [5 6 7]
+(at (update {r: (if (not (in 99 x)) x (+ x +)) from: it}) 'r) -- [5 6 7]
+(at (select {r: (if (== (in 99 x) false) x (+ x +)) from: it}) 'r) -- [5 6 7]
+(at (update {r: (if (== (in 99 x) false) x (+ x +)) from: it}) 'r) -- [5 6 7]
+;; the rows are those the direct call reads: the kept ones, or a group's
+(set rT (table [g k x] (list ['a 'a 'b 'b] [1 2 3 99] [5 6 7 8])))
+(set r1 (fn [k x] (if (in 99 k) (if (> k 500) (+ x +) x) x)))
+(at (select {r: (r1 k x) from: rT where: (< k 3)}) 'r) -- [5 6]
+(at (update {r: (r1 k x) from: rT where: (< k 3)}) 'r) -- [5 6 0Nl 0Nl]
+(update {r: (r1 k x) from: rT where: (> k 2)}) -- (table [g k x r] (list [a a b b] [1 2 3 99] [5 6 7 8] [0Nl 0Nl 7 8]))
+(update {r: (r1 k x) from: rT by: g}) -- (table [g k x r] (list [a a b b] [1 2 3 99] [5 6 7 8] [5 6 7 8]))
+;; true of the table and of no group: each group's call answers
+(at (select {r: (if (and (in 1 k) (in 3 k)) (if (> k 500) (+ x +) x) x) from: rT by: g}) 'r) -- (list [5 6] [7 8])
+(select {r: (if (> k 500) (+ x +) x) from: rT by: g}) -- (table [g r] (list [a b] (list [5 6] [7 8])))
+;; each effect runs once
+(set eN 0)
+(set eS (fn [a] (do (set eN (+ eN 1)) a)))
+(at (select {r: (do (set eN (+ eN 1)) (if (> x 99) (count io) x)) from: it}) 'r) -- [5 6 7]
+eN -- 1
+(set eN 0)
+(at (select {r: (if (> (eS x) 99) (count io) x) from: it}) 'r) -- [5 6 7]
+eN -- 3
+(set eN 0)
+(at (select {r: (if (> x 5) (do (eS x) (count io)) x) from: it}) 'r) -- [5 1 1]
+eN -- 2
+(set eN 0)
+(at (select {r: (if (> x 99) (eS io) (eS x)) from: it}) 'r) -- [5 6 7]
+eN -- 3
+(set eN 0)
+(at (select {r: (+ (if (nil? io) 1 x) (eS 1)) from: it}) 'r) -- [6 7 8]
+eN -- 3
+;; an arm not taken changes nothing, over the table, under by:, with no row
+;; kept or after an operand that decides
+(set nT (table [k x g] (list [1 2 3 4] [5 6 7 8] [1 1 2 2])))
+(set n1 (fn [k x] (sum (if (and (in 2 k) (in 4 k)) (+ x gb) (sums k)))))
+(at (select {r: (n1 k x) from: nT by: g}) 'r) -- [4 10]
+(set n2 (fn [k x] (sum (if (> (max k) 3) (sums k) (+ x gb)))))
+(at (select {r: (n2 k x) from: nT}) 'r) -- [20]
+(at (select {r: (or (!= (sum x) 1) (+ (first 5) gb)) from: nT}) 'r) -- [true]
+(set n3 (fn [k x] (if (> (max k) 3) (+ x gb) 0)))
+(at (update {r: (n3 k x) from: nT where: (> k 9)}) 'r) -- [0Nl 0Nl 0Nl 0Nl]
+(update {r: (n3 k x) from: nT}) !- type
+(set n4 (fn [k x] (if (> (count k) 0) (+ x gb) x)))
+(at (update {r: (n4 k x) from: nT where: (> k 9)}) 'r) -- [0Nl 0Nl 0Nl 0Nl]
+(select {r: (n4 k x) from: nT}) !- type
+(set n5 (fn [k x] (+ (sums k) (if (> k 2) (+ x gb) x))))
+(select {r: (n5 k x) from: nT where: (< k 3)}) -- (table [r] (list [6 9]))
+(at (select {r: (+ (sums k) (if (> (max k) 99) (+ x gb) x)) from: nT where: (< k 3)}) 'r) -- [6 9]
+;; a vector of numbers as the condition: type where a row takes the function,
+;; never nyi
+(set n6 (fn [k x] (if (- k 1) (max x) (sum (+ x gb)))))
+(update {r: (n6 k x) from: nT by: g}) !- type
+(set n7 (fn [k x] (if (- k 1) (> x gb) (max x))))
+(update {r: (n7 k x) from: nT by: g}) !- type
+;; a select by: tests it whole for each group when an arm aggregates
+(set n8 (fn [k x] (sum (if (- k 1) x (sum (+ x gb))))))
+(at (select {r: (n8 k x) from: nT by: g}) 'r) -- [11 15]
+;; with xbar or like beside the function or in the where:
+(set uT (table [k x s] (list [1 2 3 4] [5 16 27 38] ["ab" "ac" "b" "c"])))
+(set u1 (fn [x] (+ (sums x) (+ gb (xbar x 10)))))
+(select {r: (u1 x) from: uT}) !- type
+(update {r: (u1 x) from: uT}) !- type
+(set u2 (fn [x] (+ gb (sums x))))
+(select {r: (u2 x) from: uT where: (like s "a*")}) !- type
+(select {r: (u2 x) from: uT where: (like s "z*")}) -- (table [r] (list []))
+(set u3 (fn [s x] (if (like s "a*") (+ gb x) x)))
+(update {r: (u3 s x) from: uT}) !- type
+(select {r: (sum (u3 s x)) from: uT}) !- type
+(select {r: (sum (u3 s x)) from: uT by: k}) !- type
+(set u4 (fn [s x] (if (like s "z*") (+ gb x) x)))
+(at (update {r: (u4 s x) from: uT}) 'r) -- [5 16 27 38]
+(at (select {r: (sum (u4 s x)) from: uT}) 'r) -- [86]
+(select {r: (sum (u4 s x)) from: uT by: k}) !- type
+(at (update {r: (u3 s x) from: uT where: (like s "[bc]*")}) 'r) -- [0Nl 0Nl 27 38]
+(update {r: (u3 s x) from: uT where: (like s "a*")}) !- type
+(set u5 (fn [s x] (or (like s "*") (> (+ gb x) 3))))
+(at (select {r: (u5 s x) from: uT}) 'r) -- [true true true true]
+;; an update whose where: keeps no row, with a condition true of the table
+(set u6 (fn [k x] (if (> (max k) 3) (+ x gb) (reverse x))))
+(at (update {r: (u6 k x) from: uT where: (> k 99)}) 'r) -- [0Nl 0Nl 0Nl 0Nl]
+(set u7 (fn [k x] (if (> (count k) 2) (+ x gb) (asc 3))))
+(at (update {r: (u7 k x) from: uT where: (> k 99)}) 'r) -- [0Nl 0Nl 0Nl 0Nl]
+(set u8 (fn [k x] (if (> (count k) 2) (+ x gb) (first (list x 1)))))
+(at (update {r: (u8 k x) from: uT where: (> k 99)}) 'r) -- [0Nl 0Nl 0Nl 0Nl]
+(update {r: (u6 k x) from: uT}) !- type
+;; a query inside an update's output reads its own rows, not those of the
+;; update's where: over the same table
+(set u9 (fn [k x] (if (> (max k) 3) x (+ x gb))))
+(at (update {r: (do (set uN 1) (+ x (sum (at (select {v: (if (> k 9) (reverse (u9 k x)) (u9 k x)) from: uT}) 'v)))) from: uT where: (< k 3)}) 'r) -- [91 102 0Nl 0Nl]
+(at (update {r: (do (set uN 1) (+ x (sum (at (update {v: (u9 k x) from: uT}) 'v)))) from: uT where: (< k 3)}) 'r) -- [91 102 0Nl 0Nl]
+;; every operand of a concat is looked at
+(set uC (fn [s x] (concat s s s s s s s s s s s s s s s s s s s s s s s s s s s s s s s s s s s s s s s (if (> (+ x gb) 3) "p" "q"))))
+(update {r: (uC s x) from: uT}) !- type
+;; an update inside a select, in its from: or an output, reads its own rows
+(at (select {r: (+ v 0) from: (update {v: (u9 k x) from: uT}) where: (< k 3)}) 'r) -- [5 16]
+(set uW (fn [k x] (if (> (max k) 3) (> x 0) (> (+ x gb) 1))))
+(at (select {r: (+ v 0) from: (update {v: 1 from: uT where: (uW k x)}) where: (< k 3)}) 'r) -- [1 1]
+(at (select {r: (+ x (sum (at (update {v: (u9 k x) from: uT}) 'v))) from: uT where: (< k 3)}) 'r) -- [91 102]
+(at (select {r: (+ x (sum (at (update {v: 1 from: uT where: (uW k x)}) 'v))) from: uT where: (< k 3)}) 'r) -- [9 20]
+;; which rows reach the step is exact through nested ifs, whatever the size of
+;; the arm: the inner if sends row 1 to the function, the outer rows 3 and 4
+;; to the inner
+(set uS (fn [k x] (if (* (xbar k 1) (> k 2)) (if (< (xbar k 1) 2) (+ (xbar x 1) gb) x) 0)))
+(at (update {r: (uS k x) from: uT}) 'r) -- [0 0 27 38]
+(set uS (fn [k x] (if (* (xbar k 1) (> k 2)) (if (< (xbar k 1) 4) (+ (xbar x 1) gb) x) 0)))
+(update {r: (uS k x) from: uT}) !- type
+(set uS (fn [k x] (if (* (xbar k 1) (> k 2)) (+ (+ (+ (+ (+ (+ (+ (* k 0) (* k 0)) (+ (* k 0) (* k 0))) (+ (+ (* k 0) (* k 0)) (+ (* k 0) (* k 0)))) (+ (+ (+ (* k 0) (* k 0)) (+ (* k 0) (* k 0))) (+ (+ (* k 0) (* k 0)) (+ (* k 0) (* k 0))))) (+ (+ (+ (+ (* k 0) (* k 0)) (+ (* k 0) (* k 0))) (+ (+ (* k 0) (* k 0)) (+ (* k 0) (* k 0)))) (+ (+ (+ (* k 0) (* k 0)) (+ (* k 0) (* k 0))) (+ (+ (* k 0) (* k 0)) (+ (* k 0) (* k 0)))))) (+ (+ (+ (+ (+ (* k 0) (* k 0)) (+ (* k 0) (* k 0))) (+ (+ (* k 0) (* k 0)) (+ (* k 0) (* k 0)))) (+ (+ (+ (* k 0) (* k 0)) (+ (* k 0) (* k 0))) (+ (+ (* k 0) (* k 0)) (+ (* k 0) (* k 0))))) (+ (+ (+ (+ (* k 0) (* k 0)) (+ (* k 0) (* k 0))) (+ (+ (* k 0) (* k 0)) (+ (* k 0) (* k 0)))) (+ (+ (* k 0) (* k 0)) (+ (* k 0) (* k 0)))))) (if (< (xbar k 1) 2) (+ (xbar x 1) gb) x)) 0)))
+(at (update {r: (uS k x) from: uT}) 'r) -- [0 0 27 38]
+(set uS (fn [k x] (if (* (xbar k 1) (> k 2)) (+ (+ (+ (+ (+ (+ (+ (* k 0) (* k 0)) (+ (* k 0) (* k 0))) (+ (+ (* k 0) (* k 0)) (+ (* k 0) (* k 0)))) (+ (+ (+ (* k 0) (* k 0)) (+ (* k 0) (* k 0))) (+ (+ (* k 0) (* k 0)) (+ (* k 0) (* k 0))))) (+ (+ (+ (+ (* k 0) (* k 0)) (+ (* k 0) (* k 0))) (+ (+ (* k 0) (* k 0)) (+ (* k 0) (* k 0)))) (+ (+ (+ (* k 0) (* k 0)) (+ (* k 0) (* k 0))) (+ (+ (* k 0) (* k 0)) (+ (* k 0) (* k 0)))))) (+ (+ (+ (+ (+ (* k 0) (* k 0)) (+ (* k 0) (* k 0))) (+ (+ (* k 0) (* k 0)) (+ (* k 0) (* k 0)))) (+ (+ (+ (* k 0) (* k 0)) (+ (* k 0) (* k 0))) (+ (+ (* k 0) (* k 0)) (+ (* k 0) (* k 0))))) (+ (+ (+ (+ (* k 0) (* k 0)) (+ (* k 0) (* k 0))) (+ (+ (* k 0) (* k 0)) (+ (* k 0) (* k 0)))) (+ (+ (+ (* k 0) (* k 0)) (+ (* k 0) (* k 0))) (+ (* k 0) (* k 0)))))) (if (< (xbar k 1) 2) (+ (xbar x 1) gb) x)) 0)))
+(at (update {r: (uS k x) from: uT}) 'r) -- [0 0 27 38]
+(set uS (fn [k x] (if (* (xbar k 1) (> k 2)) (+ (+ (+ (+ (+ (+ (+ (* k 0) (* k 0)) (+ (* k 0) (* k 0))) (+ (+ (* k 0) (* k 0)) (+ (* k 0) (* k 0)))) (+ (+ (+ (* k 0) (* k 0)) (+ (* k 0) (* k 0))) (+ (+ (* k 0) (* k 0)) (+ (* k 0) (* k 0))))) (+ (+ (+ (+ (* k 0) (* k 0)) (+ (* k 0) (* k 0))) (+ (+ (* k 0) (* k 0)) (+ (* k 0) (* k 0)))) (+ (+ (+ (* k 0) (* k 0)) (+ (* k 0) (* k 0))) (+ (+ (* k 0) (* k 0)) (+ (* k 0) (* k 0)))))) (+ (+ (+ (+ (+ (* k 0) (* k 0)) (+ (* k 0) (* k 0))) (+ (+ (* k 0) (* k 0)) (+ (* k 0) (* k 0)))) (+ (+ (+ (* k 0) (* k 0)) (+ (* k 0) (* k 0))) (+ (+ (* k 0) (* k 0)) (+ (* k 0) (* k 0))))) (+ (+ (+ (+ (* k 0) (* k 0)) (+ (* k 0) (* k 0))) (+ (+ (* k 0) (* k 0)) (+ (* k 0) (* k 0)))) (+ (+ (+ (* k 0) (* k 0)) (+ (* k 0) (* k 0))) (+ (+ (* k 0) (* k 0)) (* k 0)))))) (if (< (xbar k 1) 2) (+ (xbar x 1) gb) x)) 0)))
+(at (update {r: (uS k x) from: uT}) 'r) -- [0 0 27 38]
+(set uS (fn [k x] (if (* (xbar k 1) (> k 2)) (+ (+ (+ (+ (+ (+ (+ (* k 0) (* k 0)) (+ (* k 0) (* k 0))) (+ (+ (* k 0) (* k 0)) (+ (* k 0) (* k 0)))) (+ (+ (+ (* k 0) (* k 0)) (+ (* k 0) (* k 0))) (+ (+ (* k 0) (* k 0)) (+ (* k 0) (* k 0))))) (+ (+ (+ (+ (* k 0) (* k 0)) (+ (* k 0) (* k 0))) (+ (+ (* k 0) (* k 0)) (+ (* k 0) (* k 0)))) (+ (+ (+ (* k 0) (* k 0)) (+ (* k 0) (* k 0))) (+ (+ (* k 0) (* k 0)) (+ (* k 0) (* k 0)))))) (+ (+ (+ (+ (+ (* k 0) (* k 0)) (+ (* k 0) (* k 0))) (+ (+ (* k 0) (* k 0)) (+ (* k 0) (* k 0)))) (+ (+ (+ (* k 0) (* k 0)) (+ (* k 0) (* k 0))) (+ (+ (* k 0) (* k 0)) (+ (* k 0) (* k 0))))) (+ (+ (+ (+ (* k 0) (* k 0)) (+ (* k 0) (* k 0))) (+ (+ (* k 0) (* k 0)) (+ (* k 0) (* k 0)))) (+ (+ (+ (* k 0) (* k 0)) (+ (* k 0) (* k 0))) (+ (+ (* k 0) (* k 0)) (+ (* k 0) (* k 0))))))) (if (< (xbar k 1) 2) (+ (xbar x 1) gb) x)) 0)))
+(at (update {r: (uS k x) from: uT}) 'r) -- [0 0 27 38]
+(set uS (fn [k x] (if (* (xbar k 1) (> k 2)) (+ (+ (+ (+ (+ (+ (+ (+ (* k 0) (* k 0)) (+ (* k 0) (* k 0))) (+ (+ (* k 0) (* k 0)) (+ (* k 0) (* k 0)))) (+ (+ (+ (* k 0) (* k 0)) (+ (* k 0) (* k 0))) (+ (+ (* k 0) (* k 0)) (+ (* k 0) (* k 0))))) (+ (+ (+ (+ (* k 0) (* k 0)) (+ (* k 0) (* k 0))) (+ (+ (* k 0) (* k 0)) (+ (* k 0) (* k 0)))) (+ (+ (+ (* k 0) (* k 0)) (+ (* k 0) (* k 0))) (+ (+ (* k 0) (* k 0)) (+ (* k 0) (* k 0)))))) (+ (+ (+ (+ (+ (* k 0) (* k 0)) (+ (* k 0) (* k 0))) (+ (+ (* k 0) (* k 0)) (+ (* k 0) (* k 0)))) (+ (+ (+ (* k 0) (* k 0)) (+ (* k 0) (* k 0))) (+ (+ (* k 0) (* k 0)) (+ (* k 0) (* k 0))))) (+ (+ (+ (+ (* k 0) (* k 0)) (+ (* k 0) (* k 0))) (+ (+ (* k 0) (* k 0)) (+ (* k 0) (* k 0)))) (+ (+ (+ (* k 0) (* k 0)) (+ (* k 0) (* k 0))) (+ (+ (* k 0) (* k 0)) (+ (* k 0) (* k 0))))))) (* k 0)) (if (< (xbar k 1) 2) (+ (xbar x 1) gb) x)) 0)))
+(at (update {r: (uS k x) from: uT}) 'r) -- [0 0 27 38]
+(set uS (fn [k x] (if (* (xbar k 1) (> k 2)) (+ (+ (+ (+ (+ (+ (+ (+ (* k 0) (* k 0)) (+ (* k 0) (* k 0))) (+ (+ (* k 0) (* k 0)) (+ (* k 0) (* k 0)))) (+ (+ (+ (* k 0) (* k 0)) (+ (* k 0) (* k 0))) (+ (+ (* k 0) (* k 0)) (+ (* k 0) (* k 0))))) (+ (+ (+ (+ (* k 0) (* k 0)) (+ (* k 0) (* k 0))) (+ (+ (* k 0) (* k 0)) (+ (* k 0) (* k 0)))) (+ (+ (+ (* k 0) (* k 0)) (+ (* k 0) (* k 0))) (+ (+ (* k 0) (* k 0)) (+ (* k 0) (* k 0)))))) (+ (+ (+ (+ (+ (* k 0) (* k 0)) (+ (* k 0) (* k 0))) (+ (+ (* k 0) (* k 0)) (+ (* k 0) (* k 0)))) (+ (+ (+ (* k 0) (* k 0)) (+ (* k 0) (* k 0))) (+ (+ (* k 0) (* k 0)) (+ (* k 0) (* k 0))))) (+ (+ (+ (+ (* k 0) (* k 0)) (+ (* k 0) (* k 0))) (+ (+ (* k 0) (* k 0)) (+ (* k 0) (* k 0)))) (+ (+ (+ (* k 0) (* k 0)) (+ (* k 0) (* k 0))) (+ (+ (* k 0) (* k 0)) (+ (* k 0) (* k 0))))))) (+ (* k 0) (* k 0))) (if (< (xbar k 1) 2) (+ (xbar x 1) gb) x)) 0)))
+(at (update {r: (uS k x) from: uT}) 'r) -- [0 0 27 38]
+(set uS (fn [k x] (if (* (xbar k 1) (> k 2)) (+ (+ (+ (+ (+ (+ (+ (+ (+ (* k 0) (* k 0)) (+ (* k 0) (* k 0))) (+ (+ (* k 0) (* k 0)) (+ (* k 0) (* k 0)))) (+ (+ (+ (* k 0) (* k 0)) (+ (* k 0) (* k 0))) (+ (+ (* k 0) (* k 0)) (+ (* k 0) (* k 0))))) (+ (+ (+ (+ (* k 0) (* k 0)) (+ (* k 0) (* k 0))) (+ (+ (* k 0) (* k 0)) (+ (* k 0) (* k 0)))) (+ (+ (+ (* k 0) (* k 0)) (+ (* k 0) (* k 0))) (+ (+ (* k 0) (* k 0)) (+ (* k 0) (* k 0)))))) (+ (+ (+ (+ (+ (* k 0) (* k 0)) (+ (* k 0) (* k 0))) (+ (+ (* k 0) (* k 0)) (+ (* k 0) (* k 0)))) (+ (+ (+ (* k 0) (* k 0)) (+ (* k 0) (* k 0))) (+ (+ (* k 0) (* k 0)) (+ (* k 0) (* k 0))))) (+ (+ (+ (+ (* k 0) (* k 0)) (+ (* k 0) (* k 0))) (+ (+ (* k 0) (* k 0)) (+ (* k 0) (* k 0)))) (+ (+ (+ (* k 0) (* k 0)) (+ (* k 0) (* k 0))) (+ (+ (* k 0) (* k 0)) (+ (* k 0) (* k 0))))))) (+ (+ (+ (+ (+ (+ (* k 0) (* k 0)) (+ (* k 0) (* k 0))) (+ (+ (* k 0) (* k 0)) (+ (* k 0) (* k 0)))) (+ (+ (+ (* k 0) (* k 0)) (+ (* k 0) (* k 0))) (+ (+ (* k 0) (* k 0)) (+ (* k 0) (* k 0))))) (+ (+ (+ (+ (* k 0) (* k 0)) (+ (* k 0) (* k 0))) (+ (+ (* k 0) (* k 0)) (+ (* k 0) (* k 0)))) (+ (+ (+ (* k 0) (* k 0)) (+ (* k 0) (* k 0))) (+ (+ (* k 0) (* k 0)) (+ (* k 0) (* k 0)))))) (+ (+ (+ (+ (+ (* k 0) (* k 0)) (+ (* k 0) (* k 0))) (+ (+ (* k 0) (* k 0)) (+ (* k 0) (* k 0)))) (+ (+ (+ (* k 0) (* k 0)) (+ (* k 0) (* k 0))) (+ (+ (* k 0) (* k 0)) (+ (* k 0) (* k 0))))) (+ (+ (+ (+ (* k 0) (* k 0)) (+ (* k 0) (* k 0))) (+ (+ (* k 0) (* k 0)) (+ (* k 0) (* k 0)))) (+ (+ (+ (* k 0) (* k 0)) (+ (* k 0) (* k 0))) (+ (+ (* k 0) (* k 0)) (+ (* k 0) (* k 0)))))))) (+ (+ (+ (+ (+ (+ (+ (* k 0) (* k 0)) (+ (* k 0) (* k 0))) (+ (+ (* k 0) (* k 0)) (+ (* k 0) (* k 0)))) (+ (+ (+ (* k 0) (* k 0)) (+ (* k 0) (* k 0))) (+ (+ (* k 0) (* k 0)) (+ (* k 0) (* k 0))))) (+ (+ (+ (+ (* k 0) (* k 0)) (+ (* k 0) (* k 0))) (+ (+ (* k 0) (* k 0)) (+ (* k 0) (* k 0)))) (+ (+ (+ (* k 0) (* k 0)) (+ (* k 0) (* k 0))) (+ (+ (* k 0) (* k 0)) (+ (* k 0) (* k 0)))))) (+ (+ (+ (+ (+ (* k 0) (* k 0)) (+ (* k 0) (* k 0))) (+ (+ (* k 0) (* k 0)) (+ (* k 0) (* k 0)))) (+ (+ (+ (* k 0) (* k 0)) (+ (* k 0) (* k 0))) (+ (+ (* k 0) (* k 0)) (+ (* k 0) (* k 0))))) (+ (+ (+ (+ (* k 0) (* k 0)) (+ (* k 0) (* k 0))) (+ (+ (* k 0) (* k 0)) (+ (* k 0) (* k 0)))) (+ (+ (+ (* k 0) (* k 0)) (+ (* k 0) (* k 0))) (+ (+ (* k 0) (* k 0)) (+ (* k 0) (* k 0))))))) (+ (+ (+ (* k 0) (* k 0)) (+ (* k 0) (* k 0))) (+ (+ (* k 0) (* k 0)) (+ (* k 0) (* k 0)))))) (if (< (xbar k 1) 2) (+ (xbar x 1) gb) x)) 0)))
+(at (update {r: (uS k x) from: uT}) 'r) -- [0 0 27 38]
+(set uS (fn [k x] (if (* (xbar k 1) (> k 2)) (+ (+ (+ (+ (+ (+ (+ (+ (* k 0) (* k 0)) (+ (* k 0) (* k 0))) (+ (+ (* k 0) (* k 0)) (+ (* k 0) (* k 0)))) (+ (+ (+ (* k 0) (* k 0)) (+ (* k 0) (* k 0))) (+ (+ (* k 0) (* k 0)) (+ (* k 0) (* k 0))))) (+ (+ (+ (+ (* k 0) (* k 0)) (+ (* k 0) (* k 0))) (+ (+ (* k 0) (* k 0)) (+ (* k 0) (* k 0)))) (+ (+ (+ (* k 0) (* k 0)) (+ (* k 0) (* k 0))) (+ (+ (* k 0) (* k 0)) (+ (* k 0) (* k 0)))))) (+ (+ (+ (+ (+ (* k 0) (* k 0)) (+ (* k 0) (* k 0))) (+ (+ (* k 0) (* k 0)) (+ (* k 0) (* k 0)))) (+ (+ (+ (* k 0) (* k 0)) (+ (* k 0) (* k 0))) (+ (+ (* k 0) (* k 0)) (+ (* k 0) (* k 0))))) (+ (+ (+ (+ (* k 0) (* k 0)) (+ (* k 0) (* k 0))) (+ (+ (* k 0) (* k 0)) (+ (* k 0) (* k 0)))) (+ (+ (+ (* k 0) (* k 0)) (+ (* k 0) (* k 0))) (+ (+ (* k 0) (* k 0)) (+ (* k 0) (* k 0))))))) (+ (* k 0) (* k 0))) (if (< (xbar k 1) 4) (+ (xbar x 1) gb) x)) 0)))
+(update {r: (uS k x) from: uT}) !- type
+;; the builtin's own rule decides, from the values the rows have: == and !=
+;; take a function beside a null, written, computed or in a column
+(set vT (table [k x g n] (list [1 2 3 4] [5 0Nl 7 1] [1 1 2 2] [0Nl 0Nl 0Nl 0Nl])))
+(set v1 (fn [k x n] (if (!= gb n) x 0)))
+(at (select {r: (v1 k x n) from: vT}) 'r) -- [5 0Nl 7 1]
+(at (update {r: (v1 k x n) from: vT where: (< k 3)}) 'r) -- [5 0Nl 0Nl 0Nl]
+(set v1 (fn [k x n] (if (nil? x) 0 (!= gb (+ 0Nl 1)))))
+(at (update {r: (v1 k x n) from: vT}) 'r) -- [1 0 1 1]
+(set v1 (fn [k x n] (if (== gb (+ 0Nl 1)) x 0)))
+(at (update {r: (v1 k x n) from: vT}) 'r) -- [0 0 0 0]
+(set v1 (fn [k x n] (!= gb n)))
+(at (update {r: (v1 k x n) from: vT by: g}) 'r) -- [true true true true]
+(set v1 (fn [k x n] (!= gb (max n))))
+(at (update {r: (v1 k x n) from: vT by: g}) 'r) -- [true true true true]
+(set v1 (fn [k x n] (!= gb x)))
+(update {r: (v1 k x n) from: vT by: g}) !- type
+(set v1 (fn [k x n] (if (nil? x) (!= gb x) false)))
+(at (update {r: (v1 k x n) from: vT}) 'r) -- [false true false false]
+;; and, or take one an aggregate gives back
+(set v1 (fn [k x n] (or (> k 9) (sum gb))))
+(at (update {r: (v1 k x n) from: vT by: g}) 'r) -- [true true true true]
+(set v1 (fn [k x n] (if (> k 9) 1 (and (> k 0) (sum gb)))))
+(at (update {r: (v1 k x n) from: vT}) 'r) -- [1 1 1 1]
+(set v1 (fn [k x n] (+ 1 (first gb))))
+(update {r: (v1 k x n) from: vT by: g}) !- type
+;; a where: that keeps no row gives no rows
+(set v1 (fn [k x n] (if (> k 2) (!= gb n) (== k 1))))
+(count (at (select {r: (v1 k x n) from: vT where: (> k 99)}) 'r)) -- 0
+(count (at (select {r: (if (> k 9) 3 (!= (first 1) 1) (pow k gb) x) from: vT where: (> k 99)}) 'r)) -- 0
+(set v1 (fn [k x n] (if (> (max k) 3) 0 (sum (+ x gb)))))
+(count (at (select {r: (v1 k x n) from: vT where: (> k 99)}) 'r)) -- 0
+;; the column's type is the one the rows have
+(set v1 (fn [k x n] (if (and (> (max k) 9) (< k 0)) (/ gb k) 3)))
+(at (update {r: (v1 k x n) from: vT}) 'r) -- [3 3 3 3]
+(at (update {r: (v1 k x n) from: vT where: (< k 3)}) 'r) -- [3 3 0Nl 0Nl]
+;; beside a running call, an arm no kept row takes
+(set v1 (fn [k x] (+ (sums k) (if (> k 2) (sum (+ x gb)) x))))
+(at (select {r: (v1 k x) from: tq where: (< k 3)}) 'r) -- [6 9]
+(set v1 (fn [k x] (if (- k 1) 0 (sums (+ x gb)))))
+(at (update {r: (v1 k x) from: tq where: (> k 2)}) 'r) -- [0Nl 0Nl 0 0]
+(update {r: (v1 k x) from: tq}) !- type
+;; an empty do beside one
+(set v1 (fn [x] (if (> x 5) (if (== neg 0Nl) 0 (+ x (do))) x)))
+(at (update {r: (v1 x) from: vT}) 'r) -- [5 0Nl 7 1]
+(set v1 (fn [x] (if (> x 5) (if (and true (do)) 1 2) x)))
+(at (update {r: (v1 x) from: vT}) 'r) -- [5 0Nl 2 1]
+;; a function reached through a name that a lambda binds
+(set bH (fn [x] +))
+(set bG (fn [o y] ((fn [a b] (+ a b)) o y)))
+(update {r: (bG (bH x) x) from: vT by: g}) !- type
+(update {r: ((fn [a b] (+ b a)) (bH x) x) from: vT by: g}) !- type
+(set bG (fn [o y] ((fn [a b] (if (> b 99) (+ a b) b)) o y)))
+(at (update {r: (bG (bH x) x) from: vT by: g}) 'r) -- [5 0Nl 7 1]
+;; over no rows the one value a select gives is read
+(set zT (table [k x g v] (list [1 2 3 4] [5 0Nl 7 1] [1 1 2 2] [1.5 0.0 2.5 9.0])))
+(set z1 (fn [k x] (if (== (count k) 0) (+ 3 gb) 1)))
+(select {r: (z1 k x) from: zT where: (> k 9)}) !- type
+(set z1 (fn [k x] (if (> (sum k) 9) 1 (+ 3 gb))))
+(select {r: (z1 k x) from: zT where: (> k 9)}) !- type
+(select {r: (z1 k x) from: (select {k: k x: x from: zT where: (> k 9)})}) !- type
+(set z1 (fn [k x] (if true (+ 3 gb) (sum k))))
+(select {r: (z1 k x) from: zT where: (> k 9)}) !- type
+;; a call that reads no column in an arm only dropped rows take
+(set zU (table [k x g] (list [1 2 3 4 5 6] [5 0Nl 7 1 2 9] [1 1 2 2 3 3])))
+(set z1 (fn [k x] (if (> k 3) (* 2 gb) x)))
+(at (update {r: (z1 k x) from: zU where: (< k 4)}) 'r) -- [5 0Nl 7 0Nl 0Nl 0Nl]
+(update {r: (z1 k x) from: zU}) !- type
+;; an and whose first operand is one value of the group
+(set z1 (fn [k x] (and (> (max k) 99) (> x gb))))
+(at (update {r: (z1 k x) from: zU by: g}) 'r) -- [false false false false false false]
+(set z1 (fn [k x] (and (> (last k) 3) (> x gb))))
+(update {r: (z1 k x) from: zU by: g}) !- type
+;; a running call in an arm no kept row takes, and in one a kept row does
+(set z1 (fn [k x] (if (> k 4) (sums (if (> k 5) x (if (> k 4) k (+ x gb)))) k)))
+(at (select {r: (z1 k x) from: zU by: g where: (< k 4)}) 'r) -- (list [1 2] [3])
+(at (select {r: (z1 k x) from: zU where: (< k 4)}) 'r) -- [1 2 3]
+(at (select {r: (z1 k x) from: zU where: (> k 99)}) 'r) -- []
+(select {r: (z1 k x) from: zU by: g where: (> k 3)}) !- type
+;; a refusal is the answer: no other route is asked
+(set z1 (fn [v x] (or (>= (reverse v) v) (+ (if (< 2 3) 0Nl x) gb))))
+(select {r: (z1 v x) from: zT}) !- type
+(update {r: (z1 v x) from: zT}) !- type
+;; a running call is computed over the whole table, ahead of the rows that
+;; read it: only a row made of a refused step raises, however often and
+;; beside whatever the call is written
+(set zR (table [k x g w i] (list [1 2 3 4 5 6] [5 0Nl 7 1 2 9] [1 1 2 2 3 3] [1.0 2.0 3.0 4.0 5.0 6.0] (as 'I32 [3 1 2 6 5 4]))))
+(set z1 (fn [k x] (+ 1 (sums (if (> k 3) (+ x gb) x)))))
+(set z2 (fn [k x] (if (> k 4) (sums (if (> k 3) (+ x gb) x)) (+ 1 (sums (if (> k 3) (+ x gb) x))))))
+(at (select {r: (z1 k x) from: zR by: g where: (< k 4)}) 'r) -- (list [6 6] [13])
+(at (select {r: (z2 k x) from: zR by: g where: (< k 4)}) 'r) -- (list [6 6] [13])
+(at (select {r: (z2 k x) from: zR where: (< k 4)}) 'r) -- [6 6 13]
+(select {r: (z1 k x) s: (z1 k x) from: zR where: (< k 4)}) -- (table [r s] (list [6 6 13] [6 6 13]))
+(select {r: (z1 k x) s: (z2 k x) from: zR where: (< k 5)}) !- type
+(select {r: (z1 k x) from: zR by: g where: (< k 5)}) !- type
+(set ex (fn [x] (count (sums (til 2)))))
+(select {r: (z1 k x) s: (ex x) from: zR by: g where: (< k 4)}) -- (table [g r s] (list [1 2] (list [6 6] [13]) [2 2]))
+(set ex (fn [x] (sums (take x 1))))
+(select {r: (z1 k x) s: (ex x) from: zR by: g where: (< k 4)}) -- (table [g r s] (list [1 2] (list [6 6] [13]) (list [5] [7])))
+(select {r: (z1 k x) s: (ex x) from: zR by: g where: (< k 5)}) !- type
+(select {r: (z1 k x) from: zR by: g where: (> k 9)}) -- (table [g r] (list [] ()))
+;; the kept rows hold a refused one, and none of them reads it
+(set z1 (fn [k x] (if (< k 4) (sums (if (> k 3) (+ x gb) x)) k)))
+(at (select {r: (z1 k x) from: zR where: (> k 1)}) 'r) -- [5 12 4 5 6]
+(at (update {r: (z1 k x) from: zR where: (> k 1)}) 'r) -- [0Nl 5 12 4 5 6]
+;; how far along a running call reads: all before it, one row, a window
+(set z1 (fn [k x] (sums (sums (if (> k 3) (+ x gb) x)))))
+(at (select {r: (z1 k x) from: zR where: (< k 4)}) 'r) -- [5 10 22]
+(at (update {r: (z1 k x) from: zR where: (< k 4)}) 'r) -- [5 10 22 0Nl 0Nl 0Nl]
+(update {r: (z1 k x) from: zR where: (< k 5)}) !- type
+(set z1 (fn [k x] (deltas (deltas (if (< k 2) (+ x gb) k)))))
+(at (select {r: (z1 k x) from: zR where: (> k 3)}) 'r) -- [0 0 0]
+(at (update {r: (z1 k x) from: zR where: (> k 3)}) 'r) -- [0Nl 0Nl 0Nl 0 0 0]
+(select {r: (z1 k x) from: zR where: (> k 2)}) !- type
+(update {r: (z1 k x) from: zR where: (> k 2)}) !- type
+(set z1 (fn [k x] (sums (reverse (if (> k 5) (+ k gb) k)))))
+(select {r: (z1 k x) from: zR where: (> k 2)}) !- type
+(update {r: (z1 k x) from: zR where: (> k 2)}) !- type
+(set z1 (fn [k x] (sums (reverse (if (< k 2) (+ k gb) k)))))
+(at (select {r: (z1 k x) from: zR where: (< k 6)}) 'r) -- [6 11 15 18 20]
+(at (update {r: (z1 k x) from: zR where: (< k 6)}) 'r) -- [6 11 15 18 20 0Nl]
+(set z1 (fn [k x] (if (> k 4) (sums (reverse (if (< k 2) (+ k gb) k))) k)))
+(update {r: (z1 k x) from: zR where: (> k 2)}) !- type
+;; the column keeps its type
+(set z1 (fn [k w] (if (> k 4) (sums (if (> k 3) k (/ w gb))) k)))
+(at (select {r: (z1 k w) from: zR where: (< k 4)}) 'r) -- [1.0 2.0 3.0]
+(at (select {r: (z1 k w) from: zR by: g where: (< k 4)}) 'r) -- (list [1.0 2.0] [3.0])
+(at (update {r: (z1 k w) from: zR where: (< k 4)}) 'r) -- [1.0 2.0 3.0 0Nf 0Nf 0Nf]
+(set z1 (fn [k i] (maxs (if (> k 3) (+ i gb) i))))
+(type (at (select {r: (z1 k i) from: zR where: (< k 4)}) 'r)) -- 'I32
+;; over no rows an expression with a value for each row reads none
+(set z1 (fn [k x] (if (> (sum k) (count k)) x (* 2 gb))))
+(at (select {r: (z1 k x) from: zR where: (> k 9)}) 'r) -- []
+;; a function that an if of one value gives, a let or a helper's result
+(set z1 (fn [k x] (+ x (if true gb 0))))
+(select {r: (z1 k x) from: zR}) !- type
+(update {r: (z1 k x) from: zR}) !- type
+(set z1 (fn [k x] (* x (if (> (max k) 3) gb 0))))
+(select {r: (z1 k x) from: zR}) !- type
+(update {r: (z1 k x) from: zR}) !- type
+(at (select {r: (z1 k x) from: zR where: (< k 4)}) 'r) -- [0 0Nl 0]
+(set zh (fn [q] (if q gb 0)))
+(set z1 (fn [k x] (+ x (zh true))))
+(select {r: (z1 k x) from: zR}) !- type
+(set z1 (fn [k x] (+ x (zh false))))
+(at (select {r: (z1 k x) from: zR}) 'r) -- [5 0Nl 7 1 2 9]
+;; an if with a condition for each row gives a column, a zero for the
+;; function, in the direct call too
+(set z1 (fn [k x] (+ x (if (> k 4) gb 1))))
+(z1 [1 2 5] [5 6 7]) -- [6 7 7]
+(at (update {r: (z1 k x) from: zR}) 'r) -- [6 0Nl 8 2 2 9]
+;; a value both arms of an outer if read, each over its own rows, as many in
+;; one as in the other, then not; no row takes the arm with the function
+(set zS (table [g k x] (list [1 1 1 1] [1 2 3 4] [10 20 30 40])))
+(set zz (fn [k x] (+ x (if (> k 9) gb 1))))
+(set zs (fn [k y] ((fn [q] (if (> k 2) (* q 2) (- q 1))) y)))
+(at (update {r: (zs k (zz k x)) from: zS by: g}) 'r) -- [10 20 62 82]
+(at (update {r: (zs k (zz k x)) from: zS}) 'r) -- [10 20 62 82]
+(at (select {r: (zs k (zz k x)) from: zS}) 'r) -- [10 20 62 82]
+(at (select {r: (zs k (zz k x)) from: zS where: (> k 1)}) 'r) -- [20 62 82]
+(set zs (fn [k y] ((fn [q] (if (> k 3) (* q 2) (if (> k 1) (if (> k 2) (+ q 5) q) (- q 1)))) y)))
+(at (update {r: (zs k (zz k x)) from: zS by: g}) 'r) -- [10 21 36 82]
+(select {r: (zs k (zz k x)) s: (zs k (zz k x)) from: zS} ) -- (table [r s] (list [10 21 36 82] [10 21 36 82]))
+(set zz (fn [k x] (+ x (if (> (max k) 9) gb 1))))
+(at (update {r: (zs k (zz k x)) from: zS by: g}) 'r) -- [10 21 36 82]
+;; groups of one size
+(set zE (table [g k x] (list [1 1 2 2] [1 2 3 4] [10 20 30 40])))
+(at (select {r: (sum (zs k (zz k x))) from: zE by: g}) 'r) -- [31 118]
+(at (update {r: (zs k (zz k x)) from: zE by: g}) 'r) -- [10 21 36 82]
+;; an aggregate that a refused step is under is no aggregate of one cell
+(set z1 (fn [k x] (if (> k 2) (count (if (> k 1) (* 1 k) (* gb 1))) k)))
+(select {r: (z1 k x) from: zS}) !- type
+(at (select {r: (z1 k x) from: zS where: (> k 1)}) 'r) -- [2 3 3]
+;; one value beside a column
+(set z1 (fn [k x] (- (+ 1 (if (> k 99) gb 1)) (if (> (max k) 9) gb 0))))
+(at (update {r: (z1 k x) from: zS by: g}) 'r) -- [2 2 2 2]
+;; whatever the program binds to the names of the builtins
+(set z1 (fn [k x] (if (< k 4) (sums (if (> k 3) (+ x gb) x)) k)))
+(set zh (fn [if +] (select {r: (z1 k x) from: zR where: (> k 1)})))
+(at (zh 1 2) 'r) -- [5 12 4 5 6]

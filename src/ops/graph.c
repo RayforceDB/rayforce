@@ -265,6 +265,8 @@ void ray_graph_free(ray_graph_t* g) {
     if (g->sg_col)        { ray_release(g->sg_col); g->sg_col = NULL; }
     if (g->sg_slices_hdr) { ray_free(g->sg_slices_hdr); g->sg_slices_hdr = NULL; }
 
+    if (g->fn_made) ray_release(g->fn_made);
+    if (g->fn_roots) ray_release(g->fn_roots);
     /* M6: Release OP_CONST literal values before freeing ext nodes */
     for (uint32_t i = 0; i < g->ext_count; i++) {
         ray_op_ext_t* ext = g->ext_nodes[i];
@@ -473,6 +475,8 @@ ray_op_t* ray_const_atom(ray_graph_t* g, ray_t* atom) {
     ext->literal = atom;
     ray_retain(atom);
 
+    /* a function: what it is handed to is an OP_FN_CALL (compile_expr_counted) */
+    if (RAY_UNLIKELY(ext->literal->type >= RAY_LAMBDA && ext->literal->type <= RAY_VARY)) g->temporal_int_nodes++;
     g->nodes[ext->base.id] = ext->base;
     return &g->nodes[ext->base.id];
 }
@@ -812,6 +816,14 @@ ray_op_t* ray_gt(ray_graph_t* g, ray_op_t* a, ray_op_t* b) { return make_cmp(g, 
 ray_op_t* ray_ge(ray_graph_t* g, ray_op_t* a, ray_op_t* b) { return make_cmp(g, OP_GE, a, b); }
 ray_op_t* ray_and(ray_graph_t* g, ray_op_t* a, ray_op_t* b){ return make_binary(g, OP_AND, a, b, RAY_BOOL); }
 ray_op_t* ray_or(ray_graph_t* g, ray_op_t* a, ray_op_t* b) { return make_binary(g, OP_OR, a, b, RAY_BOOL); }
+ray_op_t* ray_fn_call(ray_graph_t* g, ray_op_t* planned, ray_op_t* args) {
+    int8_t t = planned ? planned->out_type : 0;
+    ray_op_t* r = make_binary(g, OP_FN_CALL, planned, args, t);
+    if (!r) return NULL;
+    r->out_type = t;
+    r->flags |= OP_FLAG_XBAR;   /* raises per row, as an xbar does: the passes that mind its rows do */
+    return r;
+}
 ray_op_t* ray_min2(ray_graph_t* g, ray_op_t* a, ray_op_t* b){ return a && b ? make_binary(g, OP_MIN2, a, b, promote(a->out_type, b->out_type)) : NULL; }
 ray_op_t* ray_max2(ray_graph_t* g, ray_op_t* a, ray_op_t* b){ return a && b ? make_binary(g, OP_MAX2, a, b, promote(a->out_type, b->out_type)) : NULL; }
 ray_op_t* ray_in(ray_graph_t* g, ray_op_t* col, ray_op_t* set){ return make_binary(g, OP_IN, col, set, RAY_BOOL); }
@@ -1041,11 +1053,16 @@ ray_op_t* ray_replace(ray_graph_t* g, ray_op_t* str, ray_op_t* from, ray_op_t* t
 }
 
 ray_op_t* ray_concat(ray_graph_t* g, ray_op_t** args, int n) {
+    return n > 256 ? NULL : ray_concat_held(g, args, n);
+}
+
+/* ray_concat, with room for a builtin before its operands (ray_fn_call) */
+ray_op_t* ray_concat_held(ray_graph_t* g, ray_op_t** args, int n) {
     if (!graph_ins_ok(args, (uint32_t)n)) return NULL;
     /* Variadic: first 2 in inputs[], rest in trailing IDs */
     if (!args || n < 2) return NULL;
     /* M4: Guard VLA upper bound */
-    if (n > 256) return NULL;
+    if (n > 257) return NULL;
     size_t n_args = (size_t)n;
     if (n_args > (SIZE_MAX / sizeof(uint32_t))) return NULL;
     size_t extra = (n > 2) ? (size_t)(n - 2) * sizeof(uint32_t) : 0;

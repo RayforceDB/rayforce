@@ -314,6 +314,10 @@ static inline bool ray_has_timespan(const ray_t* x) {
  * K + D is the mean to the spread's precision at any magnitude. */
 #define OP_VAR_K       148
 #define OP_VAR_D       149
+/* A builtin handed a function (#2285), binary: the step as planned, and an
+ * OP_CONCAT that only holds the builtin and its operands.  Once a row reaches
+ * it the builtin itself is called on the operands' values. */
+#define OP_FN_CALL      150
 #define OP_ALL          131  /* truthy-all reduction (nulls skipped) */
 #define OP_ANY          132  /* truthy-any reduction (nulls skipped) */
 #define OP_COV          133  /* population covariance per group (binary input) */
@@ -874,8 +878,23 @@ typedef struct ray_graph {
     /* Temporal +/- integer pairs compile_expr_dag lowered into this graph
      * (OP_FLAG_TEMPORAL_INT, #1302): while nonzero every compile level
      * holds the nodes it made to the pair's reader rule, an alias of an
-     * earlier projection included. */
+     * earlier projection included.  A function written in as a value counts
+     * here too (compile_expr_counted). */
     uint32_t        temporal_int_nodes;
+
+    /* What compile_expr_dag made of each expression since a function was
+     * written in as a value (#2285): pairs of the expression and its node
+     * (fn_made_t), in order; NULL until then. */
+    ray_t*          fn_made;
+    ray_t*          fn_roots;     /* each node's root (fn_call_place, fn_root_of) */
+    ray_t*          fn_sel;       /* borrowed: the selection a running step put aside (exec_node_all_rows) */
+    bool            fn_whole;     /* the graph is of ray_fn_collect.of, not of a part */
+    bool            fn_collect;   /* ray_fn_collect is for this graph */
+    /* While an `if` arm runs over the rows that take it: a byte for each, set
+     * when the row counts in the plan around the `if` (exec_fn_call) */
+    const uint8_t*  fn_in;
+    int64_t         fn_in_n;
+    bool            fn_in_piece;  /* they are the rows of a piece the evaluator runs (rw_value) */
 
     /* Result memo for shared nodes (exec.c, exec_node): a node with more
      * than one consumer in the graph is executed once and its result is
@@ -1106,6 +1125,8 @@ ray_op_t* ray_gt(ray_graph_t* g, ray_op_t* a, ray_op_t* b);
 ray_op_t* ray_ge(ray_graph_t* g, ray_op_t* a, ray_op_t* b);
 ray_op_t* ray_and(ray_graph_t* g, ray_op_t* a, ray_op_t* b);
 ray_op_t* ray_or(ray_graph_t* g, ray_op_t* a, ray_op_t* b);
+ray_op_t* ray_fn_call(ray_graph_t* g, ray_op_t* planned, ray_op_t* args);
+ray_op_t* ray_concat_held(ray_graph_t* g, ray_op_t** args, int n);
 ray_op_t* ray_min2(ray_graph_t* g, ray_op_t* a, ray_op_t* b);
 ray_op_t* ray_max2(ray_graph_t* g, ray_op_t* a, ray_op_t* b);
 ray_op_t* ray_in(ray_graph_t* g, ray_op_t* col, ray_op_t* set);

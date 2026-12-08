@@ -3720,11 +3720,6 @@ static ray_t* exec_pushed_group_filter(ray_graph_t* g, ray_op_t* filter_op) {
 /* Opcodes handled by the elementwise case of exec_node_inner — must
  * match its case labels (ROUND sits at 9, outside NEG..CAST; IDIV at
  * 49, outside ADD..MAX2; extra unary math starts at 137). */
-static inline bool op_is_elementwise(uint16_t o) {
-    return o == OP_ROUND || (o >= OP_NEG && o <= OP_CAST)
-        || (o >= OP_ADD && o <= OP_MAX2) || o == OP_POW || o == OP_IDIV
-        || (o >= OP_SIN && o <= OP_SIGNUM);
-}
 
 static int collect_scan_syms(ray_graph_t* g, const uint32_t* roots, int nroots,
                              int64_t* syms, int max, bool* has_expr) {
@@ -4180,6 +4175,27 @@ static inline bool op_memoizable(uint16_t o) {
     }
 }
 
+/* An OP_FN_CALL asks which rows reach it at each place it is read, so it and
+ * what is made of it are run for each reader; every other node is shared as
+ * in any plan.  The condition of an `if` that may give a function is read
+ * once more, by fn_of. */
+static __attribute__((noinline, cold)) void exec_memo_fn(ray_graph_t* g, uint32_t* uses, uint32_t n) {
+    bool again = false;
+    for (uint32_t i = 0; i < n && !again; i++) again = ray_op_fn_call(g->nodes[i].opcode);
+    if (!again) return;
+    for (uint32_t i = 0; i < n; i++)
+        if (g->nodes[i].opcode == OP_IF && ray_op_gives_fn(g, i) && g->nodes[i].in_id[0] < n) uses[g->nodes[i].in_id[0]]++;
+    for (uint32_t i = 0; i < n; i++) if (ray_op_fn_call(g->nodes[i].opcode)) uses[i] = 0;
+    while (again) {   /* a node mostly comes after those it reads: two passes */
+        again = false;
+        for (uint32_t i = 0; i < n; i++) {
+            uint32_t* kid;
+            for (int k = 0; uses[i] && (kid = ray_op_kid(g, &g->nodes[i], k)); k++)
+                if (*kid < n && !uses[*kid]) { uses[i] = 0; again = true; }
+        }
+    }
+}
+
 /* Count each node's consumers over the in_id edges (plus one for the
  * root's return) and arm the memo when some memoizable node has more than
  * one.  The memo keeps its own ref on every stored value until
@@ -4231,6 +4247,7 @@ static bool exec_memo_begin(ray_graph_t* g, ray_op_t* root) {
         }
     }
     if (root && root->id < nc) uses[root->id]++;
+    if (RAY_UNLIKELY(g->fn_made != NULL)) exec_memo_fn(g, uses, nc);
     bool any = false;
     for (uint32_t i = 0; i < nc && !any; i++)
         any = uses[i] > 1 && op_memoizable(g->nodes[i].opcode);
@@ -4851,12 +4868,15 @@ static ray_t* exec_node_all_rows(ray_graph_t* g, ray_op_t* child) {
     ray_t* saved = g->selection;
     if (!saved) return exec_node(g, child);
     g->selection = NULL;
+    ray_t* fn_sel = g->fn_sel;
+    g->fn_sel = saved;   /* whose rows read what is made of them */
     ray_exec_memo_save_t memo_save;
     ray_exec_memo_push(g, child, &memo_save);
     ray_t* v = exec_node(g, child);
     ray_exec_memo_pop(g, &memo_save);
     if (g->selection) ray_release(g->selection);
     g->selection = saved;
+    g->fn_sel = fn_sel;
     return v;
 }
 
@@ -6758,6 +6778,10 @@ static ray_t* exec_node_inner(ray_graph_t* g, ray_op_t* op) {
 
         case OP_IF: {
             return exec_if(g, op);
+        }
+
+        case OP_FN_CALL: {
+            return exec_fn_call(g, op);
         }
 
         case OP_LIKE: {

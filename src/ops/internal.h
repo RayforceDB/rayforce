@@ -1896,6 +1896,11 @@ ray_t* exec_str_refine_selection(ray_graph_t* g, ray_op_t* pred, ray_t* sel, boo
 uint64_t ray_exec_test_str_sel(int within);
 ray_t* exec_elementwise_unary(ray_graph_t* g, ray_op_t* op, ray_t* input);
 ray_t* exec_elementwise_binary(ray_graph_t* g, ray_op_t* op, ray_t* lhs, ray_t* rhs);
+static inline bool op_is_elementwise(uint16_t o) {
+    return o == OP_ROUND || (o >= OP_NEG && o <= OP_CAST)
+        || (o >= OP_ADD && o <= OP_MAX2) || o == OP_POW || o == OP_IDIV
+        || (o >= OP_SIN && o <= OP_SIGNUM);
+}
 ray_t* exec_sym_order(uint16_t opcode, ray_t* lhs, ray_t* rhs,
                       bool l_scalar, bool r_scalar);
 
@@ -2789,6 +2794,31 @@ ray_t* exec_k_shortest(ray_graph_t* g, ray_op_t* op,
 
 /* ── pivot_exec.c ── */
 ray_t* exec_if(ray_graph_t* g, ray_op_t* op);
+ray_t* exec_fn_call(ray_graph_t* g, ray_op_t* op);
+extern _Thread_local uint32_t ray_fn_refused;   /* errors exec_fn_call has raised */
+extern _Thread_local bool ray_fn_norows;        /* a select over no rows has a step no row reaches that refuses a function (select_norows_after) */
+/* While `on`, a builtin that refuses a function raises nothing: the rows made
+ * of one it refuses are marked in rows[0, n) (none: NULL), or `all` when they
+ * cannot be told, and the planned value stands, which no one may read (fn_running_taint) */
+typedef struct {
+    uint8_t* rows; int64_t n;
+    const ray_t* of;    /* the expression the rows are of */
+    const ray_t* tbl;   /* it stands for the plans over this table, held by the caller, */
+    int query;          /* that the query at this depth makes; NULL: for every plan */
+    bool on, all;
+} ray_fn_collect_t;
+extern _Thread_local ray_fn_collect_t ray_fn_collect;
+ray_t* ray_fn_call_builtin(ray_t* f, ray_t** a, int64_t n);   /* query.c, as the next four */
+ray_t* ray_fn_call_kept(ray_t* v, ray_t* mask);
+ray_t* ray_fn_call_cell(ray_t* v);
+ray_t* ray_fn_call_one(ray_t* v);
+enum { FN_READS_ALL, FN_READS_CELLS, FN_READS_KEPT };
+int    ray_fn_call_reads(const ray_t* f);
+bool   ray_op_rowwise(uint16_t opc);
+bool   ray_op_gives_fn(ray_graph_t* g, uint32_t id);
+void   ray_fn_rows_spread(uint8_t* in, int64_t n, int64_t lo, int64_t hi);
+uint32_t* ray_op_kid(ray_graph_t* g, ray_op_t* o, int k);
+static inline bool ray_op_fn_call(uint16_t opc) { return opc == OP_FN_CALL; }
 bool   ray_if_text_mix(ray_graph_t* g, ray_op_t* op);
 
 /* Is a descriptor view worth rebuilding over its own bytes (string.c)? */

@@ -111,6 +111,37 @@ static bool if_op_rowwise(uint16_t opc) {
     }
 }
 
+/* The k-th node `o` reads, a slot to read or change (RAY_OP_NONE in it: no
+ * node), or NULL after the last */
+uint32_t* ray_op_kid(ray_graph_t* g, ray_op_t* o, int k) {
+    if (k < 2) return k < o->arity ? &o->in_id[k] : NULL;
+    ray_op_ext_t* x = o->opcode == OP_IF || o->opcode == OP_SUBSTR || o->opcode == OP_REPLACE || o->opcode == OP_CONCAT ? find_ext(g, o->id) : NULL;
+    if (x && o->opcode == OP_CONCAT) return k < (int)x->sym ? (uint32_t*)EXT_TRAIL(x) + k - 2 : NULL;
+    return x && k == 2 ? &x->third_in : NULL;
+}
+
+/* May the value of node `id` be a function: a constant that is one, what a
+ * builtin handed one gives, unless it goes cell by cell, or an `if` arm that
+ * is such? */
+bool ray_op_gives_fn(ray_graph_t* g, uint32_t id) {
+    for (int depth = 0; depth < 4096 && id < g->node_count; depth++) {
+        ray_op_t* o = &g->nodes[id];
+        if (ray_op_fn_call(o->opcode)) return ray_fn_call_reads(find_ext(g, g->nodes[o->in_id[1]].in_id[0])->literal) != FN_READS_CELLS;
+        ray_op_ext_t* x = o->opcode == OP_CONST || o->opcode == OP_IF ? find_ext(g, id) : NULL;
+        if (o->opcode == OP_CONST) return x && x->literal && x->literal->type >= RAY_LAMBDA && x->literal->type <= RAY_VARY;
+        if (o->opcode == OP_ALIAS) { id = o->in_id[0]; continue; }
+        if (o->opcode != OP_IF || !x) return false;
+        if (ray_stack_short() || ray_op_gives_fn(g, o->in_id[1])) return true;
+        id = x->third_in;   /* the chain's rest */
+    }
+    return false;
+}
+
+/* if_op_rowwise, and the steps that hand on their input's value */
+bool ray_op_rowwise(uint16_t opc) {
+    return if_op_rowwise(opc) || opc == OP_ALIAS || opc == OP_MATERIALIZE || ray_op_fn_call(opc);
+}
+
 static bool if_collect_branch(ray_graph_t* g, ray_op_t* op,
                               if_branch_plan_t* plan, uint64_t* visited) {
     if (!g || !op) return false;
@@ -135,7 +166,7 @@ static bool if_collect_branch(ray_graph_t* g, ray_op_t* op,
         if (stored_table_id != 0) return false;
         return if_plan_add_sym(plan, ext->sym);
     }
-    if (!if_op_rowwise(opc)) return false;
+    if (!if_op_rowwise(opc) && !ray_op_fn_call(opc)) return false;
 
     for (uint8_t i = 0; i < op->arity && i < 2; i++) {
         if (op->in_id[i] == RAY_OP_NONE) continue;
@@ -273,10 +304,15 @@ static bool if_split_ids(const uint8_t* cond, int64_t nrows, ray_t* outer_sel,
     return !pool_cancelled(pool);
 }
 
+static ray_t* fn_arm_rows(ray_graph_t* g, ray_op_t* branch, uint32_t op, const int64_t* ids, int64_t count, int64_t nrows);
+
 static ray_t* if_eval_branch(ray_graph_t* g, ray_op_t* branch,
                              const if_branch_plan_t* plan,
-                             int64_t* ids, int64_t count, int64_t nrows) {
+                             int64_t* ids, int64_t count, int64_t nrows, uint32_t op) {
     if (count <= 0) return NULL;
+    /* the rows of the arm that count, for a builtin handed a function in it */
+    ray_t* in = RAY_UNLIKELY(g->fn_made != NULL) ? fn_arm_rows(g, branch, op, ids, count, nrows) : NULL;
+    if (in && RAY_IS_ERR(in)) return in;
     ray_t* saved_table = g->table;
     ray_t* saved_sel = g->selection;
     ray_t* sub = NULL;
@@ -284,10 +320,10 @@ static ray_t* if_eval_branch(ray_graph_t* g, ray_op_t* branch,
 
     if (plan->n_syms > 0 && count != nrows) {
         sel = ray_index_rowsel_from_ids(nrows, ids, count);
-        if (!sel) return ray_error("oom", NULL);
+        if (!sel) { if (in) ray_release(in); return ray_error("oom", NULL); }
         sub = sel_compact(g, saved_table, sel, plan->syms, plan->n_syms);
         ray_release(sel);
-        if (!sub || RAY_IS_ERR(sub)) return sub ? sub : ray_error("oom", NULL);
+        if (!sub || RAY_IS_ERR(sub)) { if (in) ray_release(in); return sub ? sub : ray_error("oom", NULL); }
     } else {
         sub = saved_table;
         ray_retain(sub);
@@ -303,7 +339,13 @@ static ray_t* if_eval_branch(ray_graph_t* g, ray_op_t* branch,
      * node (a lower-cased column every condition of a chain reads) is
      * computed once, not once per arm. */
     ray_exec_memo_seed(g, &memo_save, branch, saved_table, ids, count, nrows);
+    const struct ray_if_reach_s* reach = g->if_reach;
+    const uint8_t* fn_in = g->fn_in;
+    int64_t fn_in_n = g->fn_in_n;
+    bool piece = g->fn_in_piece;
+    if (in) { g->if_reach = NULL; g->fn_in = (const uint8_t*)ray_data(in); g->fn_in_n = count; g->fn_in_piece = false; }
     ray_t* value = exec_node(g, branch);
+    if (in) { g->if_reach = reach; g->fn_in = fn_in; g->fn_in_n = fn_in_n; g->fn_in_piece = piece; ray_release(in); }
     ray_exec_memo_pop(g, &memo_save);
     if (g->selection) {
         ray_release(g->selection);
@@ -946,6 +988,8 @@ static bool if_lazy_supported_type(int8_t out_type) {
  * EXPRESSION whose evaluation is worth restricting to its passing rows. */
 static bool if_branch_trivial(ray_graph_t* g, ray_op_t* op) {
     if (!op) return false;
+    /* a hoisted column with refused rows (fn_running_reader) is a column */
+    if (op->opcode == OP_IF && ray_op_fn_call(op_child(g, op, 1)->opcode) && op_child(g, op_child(g, op, 1), 0)->opcode == OP_SCAN) return true;
     if (op->opcode == OP_ALIAS || op->opcode == OP_MATERIALIZE)
         return if_branch_trivial(g, op_child(g, op, 0));
     if (op->opcode == OP_SCAN) return true;
@@ -976,6 +1020,8 @@ static bool if_branch_cheap(ray_graph_t* g, ray_op_t* op, int depth) {
     case OP_ALIAS: case OP_MATERIALIZE:
         return if_branch_cheap(g, op_child(g, op, 0), depth + 1);
     case OP_SCAN: return true;
+    case OP_FN_CALL:   /* as planned */
+        return if_branch_cheap(g, op_child(g, op, 0), depth + 1);
     case OP_CONST: {
         ray_op_ext_t* ext = find_ext(g, op->id);
         return ext && ext->literal && ray_is_atom(ext->literal);
@@ -1026,6 +1072,7 @@ static bool if_type_eager_ok(int8_t bt, int8_t out) {
 static __attribute__((noinline)) ray_t* exec_if_selected(ray_graph_t* g, ray_op_t* op, ray_t* cond_v) {
     if (!g || !g->table || !cond_v || cond_v->type != RAY_BOOL)
         return NULL;
+    if (RAY_UNLIKELY(g->fn_collect) && ray_fn_collect.rows) return NULL;   /* the rows as they stand in the table */
     int64_t nrows = ray_table_nrows(g->table);
     if (cond_v->len != nrows) return NULL;
 
@@ -1119,9 +1166,9 @@ static __attribute__((noinline)) ray_t* exec_if_selected(ray_graph_t* g, ray_op_
     int64_t* true_ids = ids;
     int64_t* false_ids = ids ? ids + true_count : NULL;
 
-    ray_t* then_v = if_eval_branch(g, then_op, &then_plan, true_ids, true_count, nrows);
+    ray_t* then_v = if_eval_branch(g, then_op, &then_plan, true_ids, true_count, nrows, op->id);
     if (then_v && RAY_IS_ERR(then_v)) { scratch_free(ids_hdr); return then_v; }
-    ray_t* else_v = if_eval_branch(g, else_op, &else_plan, false_ids, false_count, nrows);
+    ray_t* else_v = if_eval_branch(g, else_op, &else_plan, false_ids, false_count, nrows, op->id);
     if (else_v && RAY_IS_ERR(else_v)) {
         if (then_v) ray_release(then_v);
         scratch_free(ids_hdr);
@@ -1728,6 +1775,7 @@ typedef struct ray_if_reach_s {
     ray_op_t* arm;   /* its arm the `if`s below are in */
     uint8_t   side;  /* 1: its then arm, 0: its else arm */
     int8_t    ok;    /* if_arm_reach_ok(arm), -1 until asked */
+    uint32_t  op;    /* the enclosing `if` */
 } if_reach_t;
 
 /* Does row i of a len-row value reach the `if` under `r` (up to `end`)?
@@ -1790,15 +1838,483 @@ static const if_reach_t* if_reach_end(ray_graph_t* g, const if_reach_t* r) {
     return NULL;
 }
 
+/* Row r of a value is made of the rows [r - back, r + ahead] of another */
+#define FN_SPAN_ALL ((int64_t)1 << 40)
+typedef struct { int64_t back, ahead; } fn_span_t;
+
+static fn_span_t fn_span_step(ray_graph_t* g, ray_op_t* o) {
+    if (ray_op_rowwise(o->opcode)) return (fn_span_t){ 0, 0 };
+    switch (o->opcode) {
+    case OP_SUMS: case OP_AVGS: case OP_MINS: case OP_MAXS: case OP_PRDS: case OP_FILLS: return (fn_span_t){ FN_SPAN_ALL, 0 };
+    case OP_LAG: case OP_DELTAS: case OP_RATIOS: case OP_DIFFER: return (fn_span_t){ 1, 0 };
+    case OP_LEAD: return (fn_span_t){ 0, 1 };
+    case OP_MSUM: case OP_MAVG: case OP_MMIN: case OP_MMAX: case OP_MCOUNT: case OP_MVAR: case OP_MDEV: {
+        ray_op_ext_t* x = find_ext(g, o->id);
+        if (x && x->param > 0 && x->param < FN_SPAN_ALL) return (fn_span_t){ x->param - 1, 0 };
+        break;
+    }
+    default: break;
+    }
+    return (fn_span_t){ FN_SPAN_ALL, FN_SPAN_ALL };
+}
+
+/* The rows of node `to` that a row of node `from` is made of, the most over
+ * every way from one to the other.  False: out of memory. */
+static bool fn_span(ray_graph_t* g, uint32_t from, uint32_t to, fn_span_t* out) {
+    uint32_t n = g->node_count, head = 0, held = 1;
+    *out = (fn_span_t){ 0, 0 };
+    if (from == to || from >= n) return true;
+    ray_t* h = ray_alloc((size_t)n * (sizeof(fn_span_t) + sizeof(uint32_t) + 1));
+    if (!h || RAY_IS_ERR(h)) { if (h) ray_error_free(h); return false; }
+    fn_span_t* d = (fn_span_t*)ray_data(h);
+    uint32_t* ring = (uint32_t*)(d + n);   /* a node is in it once at most */
+    uint8_t* in = (uint8_t*)(ring + n);
+    memset(in, 0, n);
+    for (uint32_t i = 0; i < n; i++) d[i].back = d[i].ahead = -1;
+    d[from] = (fn_span_t){ 0, 0 };
+    ring[0] = from;
+    in[from] = 1;
+    while (held) {
+        ray_op_t* o = &g->nodes[ring[head]];
+        head = head + 1 == n ? 0 : head + 1;
+        held--;
+        in[o->id] = 0;
+        if (o->id == to) continue;
+        fn_span_t s = fn_span_step(g, o);
+        s.back = s.back + d[o->id].back < FN_SPAN_ALL ? s.back + d[o->id].back : FN_SPAN_ALL;
+        s.ahead = s.ahead + d[o->id].ahead < FN_SPAN_ALL ? s.ahead + d[o->id].ahead : FN_SPAN_ALL;
+        uint32_t* kid;
+        for (int k = 0; (kid = ray_op_kid(g, o, k)); k++) {
+            if (*kid >= n || (s.back <= d[*kid].back && s.ahead <= d[*kid].ahead)) continue;
+            if (s.back > d[*kid].back) d[*kid].back = s.back;
+            if (s.ahead > d[*kid].ahead) d[*kid].ahead = s.ahead;
+            if (in[*kid]) continue;
+            in[*kid] = 1;
+            ring[(uint32_t)(((uint64_t)head + held++) % n)] = *kid;
+        }
+    }
+    *out = d[to].back >= 0 ? d[to] : (fn_span_t){ FN_SPAN_ALL, FN_SPAN_ALL };
+    ray_release(h);
+    return true;
+}
+
+/* in[i] for each i that lies at most `lo` before or `hi` after a set one */
+void ray_fn_rows_spread(uint8_t* in, int64_t n, int64_t lo, int64_t hi) {
+    if (!lo && !hi) return;
+    int64_t at = -1;
+    for (int64_t i = 0; i < n; i++) {
+        if (in[i] & 1) at = i;
+        if (at >= 0 && i - at <= hi) in[i] |= 2;
+    }
+    at = -1;
+    for (int64_t i = n; i-- > 0; ) {
+        if (in[i] & 1) at = i;
+        in[i] = (in[i] & 2) || (at >= 0 && at - i <= lo);
+    }
+}
+
+/* Does every row there is reach what runs now? */
+static bool fn_all_rows(const ray_graph_t* g) { return !g->if_reach && !g->selection && !g->fn_sel && !g->xbar_rows && !g->fn_in; }
+
+/* What fn_call_place kept for node `id`: the root of its expression, and
+ * whether that, or the node itself, gives a value for each row */
+static uint32_t fn_root_of(const ray_graph_t* g, uint32_t id, bool* root_rows, bool* rows) {
+    uint32_t v = g->fn_roots && id < g->fn_roots->len ? ((const uint32_t*)ray_data(g->fn_roots))[id] : 0;
+    if (root_rows) *root_rows = v & 1;
+    if (rows) *rows = v & 2;
+    return v ? (v >> 2) - 1 : RAY_OP_NONE;
+}
+
+/* The n rows there are, a byte each, set for one that is read: in an arm run
+ * over its rows those of g->fn_in, else those the selection keeps, put aside
+ * by a running step (g->fn_sel) or not, else those
+ * an update's where: keeps.  `agg`: as the argument of an aggregate reads
+ * them, which in an update and in a piece the evaluator runs is every row.
+ * *none: no row is kept, whoever reads the value. */
+static ray_t* fn_rows_there(ray_graph_t* g, int64_t n, bool agg, bool* none) {
+    ray_t* h = ray_alloc((size_t)(n > 0 ? n : 1));
+    if (!h || RAY_IS_ERR(h)) return h ? h : ray_error("oom", NULL);
+    uint8_t* in = (uint8_t*)ray_data(h);
+    *none = n == 0;
+    if (g->fn_in) {   /* an arm that reads no column runs over the whole table */
+        bool any = memchr(g->fn_in, 1, (size_t)g->fn_in_n) != NULL;
+        if (any && g->fn_in_n == n && !(agg && g->fn_in_piece)) memcpy(in, g->fn_in, (size_t)n);
+        else memset(in, any, (size_t)n);
+        *none = !any;
+        return h;
+    }
+    ray_t* dom = g->selection ? g->selection : g->fn_sel ? g->fn_sel : g->xbar_rows;
+    if (dom && ray_rowsel_meta(dom)->nrows != n) dom = NULL;
+    if (dom) *none |= !ray_rowsel_meta(dom)->total_pass;
+    if (!g->selection && agg && !*none) dom = NULL;
+    memset(in, dom == NULL, (size_t)n);
+    ray_t* ids = dom ? ray_rowsel_to_indices(dom) : NULL;
+    if (dom && (!ids || RAY_IS_ERR(ids))) { ray_release(h); return ids ? ids : ray_error("oom", NULL); }
+    for (int64_t k = 0; dom && k < ray_rowsel_meta(dom)->total_pass; k++) in[((const int64_t*)ray_data(ids))[k]] = 1;
+    if (ids) ray_release(ids);
+    return h;
+}
+
+/* Which of the n rows there are does a row that is read (fn_rows_there) need
+ * of the node `at`: from the root down, an `if` of g->if_reach hands on the
+ * rows that take its arm, and a step that is not row-wise the rows each of
+ * its own is made of.  With `up` the other way: up[] holds rows of `at`, and
+ * becomes the rows of the root made of one.  A byte for each row, owned
+ * (NULL with `up`), or an error; *m: how many. */
+static ray_t* fn_rows_reached(ray_graph_t* g, uint32_t at, int64_t n, int64_t* m, bool* none, uint8_t* up) {
+    ray_t* h = up ? NULL : fn_rows_there(g, n, false, none);
+    if (m) *m = 0;
+    if (h && (RAY_IS_ERR(h) || *none)) return h;
+    uint8_t* in = up ? up : (uint8_t*)ray_data(h);
+    if (!up && fn_all_rows(g)) { *m = n; return h; }
+    int64_t nr = 0, k = 0;
+    for (const if_reach_t* r = g->if_reach; r; r = r->up) nr++;
+    ray_t* hr = ray_alloc((size_t)(nr + 1) * sizeof(if_reach_t*));
+    ray_t* keep = !up && g->selection ? fn_rows_there(g, n, false, none) : NULL;   /* a select reads no other row */
+    bool ok = hr && !RAY_IS_ERR(hr) && !(keep && RAY_IS_ERR(keep));
+    if (ok) {
+        const if_reach_t** rs = (const if_reach_t**)ray_data(hr);   /* the outermost first */
+        for (const if_reach_t* r = g->if_reach; r; r = r->up) rs[nr - ++k] = r;
+        /* stretch k lies above rs[k], or above `at`; an arm run over its own
+         * rows is row-wise */
+        for (int64_t j = 0; j <= nr && ok; j++) {
+            k = up ? nr - j : j;
+            uint32_t from = k ? rs[k - 1]->arm->id : g->fn_in && !g->fn_in_piece ? RAY_OP_NONE : fn_root_of(g, at, NULL, NULL);
+            fn_span_t s;
+            if (!(ok = fn_span(g, from, k < nr ? rs[k]->op : at, &s))) break;
+            if (up) ray_fn_rows_spread(in, n, s.ahead, s.back);
+            if (k) for (int64_t i = 0; i < n; i++) in[i] = in[i] && if_row_reached(rs[k - 1], rs[k - 1]->up, i, n);
+            if (!up) ray_fn_rows_spread(in, n, s.back, s.ahead);
+            if (keep) for (int64_t i = 0; i < n; i++) in[i] &= ((const uint8_t*)ray_data(keep))[i];
+        }
+    }
+    if (hr) { if (RAY_IS_ERR(hr)) ray_error_free(hr); else ray_release(hr); }
+    if (keep) { if (RAY_IS_ERR(keep)) ray_error_free(keep); else ray_release(keep); }
+    if (!ok) { if (h) ray_release(h); return ray_error("oom", NULL); }
+    if (m) for (int64_t i = 0; i < n; i++) *m += in[i];
+    return h;
+}
+
+/* Is a builtin handed a function in `arm`?  -1: out of memory. */
+static int fn_call_in(ray_graph_t* g, ray_op_t* arm) {
+    uint32_t n = g->node_count, sp = 0;
+    ray_t* h = ray_alloc((size_t)n * (sizeof(uint32_t) + 1));
+    if (!h || RAY_IS_ERR(h)) { if (h) ray_error_free(h); return -1; }
+    uint32_t* stk = (uint32_t*)ray_data(h);
+    uint8_t* seen = (uint8_t*)(stk + n);
+    memset(seen, 0, n);
+    stk[sp++] = arm->id;
+    seen[arm->id] = 1;
+    int found = 0;
+    while (sp && !found) {
+        ray_op_t* o = &g->nodes[stk[--sp]];
+        if (ray_op_fn_call(o->opcode)) { found = 1; break; }
+        uint32_t* kid;
+        for (int k = 0; (kid = ray_op_kid(g, o, k)); k++) {
+            if (*kid < n && !seen[*kid]) { seen[*kid] = 1; stk[sp++] = *kid; }
+        }
+    }
+    ray_release(h);
+    return found;
+}
+
+/* For the arm `branch` of the `if` node `op`, run over the rows ids[0, count)
+ * of nrows: g->fn_in, owned; NULL when no builtin in it is handed a
+ * function, or each of its rows counts. */
+static ray_t* fn_arm_rows(ray_graph_t* g, ray_op_t* branch, uint32_t op, const int64_t* ids, int64_t count, int64_t nrows) {
+    int call = fn_call_in(g, branch);
+    if (call < 0) return ray_error("oom", NULL);
+    if (!call || fn_all_rows(g)) return NULL;
+    bool none = false;
+    int64_t m;
+    ray_t* all = fn_rows_reached(g, op, nrows, &m, &none, NULL);
+    if (RAY_IS_ERR(all)) return all;
+    ray_t* in = ray_alloc((size_t)count);
+    for (int64_t j = 0; in && !RAY_IS_ERR(in) && j < count; j++) ((uint8_t*)ray_data(in))[j] = ((const uint8_t*)ray_data(all))[ids[j]];
+    ray_release(all);
+    return in ? in : ray_error("oom", NULL);
+}
+
+static ray_t* fn_call_value(ray_graph_t* g, ray_op_t* op, bool* planned);
+
+/* The operands of `op`: how many, and the node of the k-th */
+static int64_t fn_operands(ray_graph_t* g, ray_op_t* op) { return find_ext(g, op->in_id[1])->sym - 1; }
+static ray_op_t* fn_operand(ray_graph_t* g, ray_op_t* op, int64_t k) {
+    return &g->nodes[k ? ((const uint32_t*)EXT_TRAIL(find_ext(g, op->in_id[1])))[k - 1] : g->nodes[op->in_id[1]].in_id[1]];
+}
+static ray_t* fn_builtin(ray_graph_t* g, ray_op_t* op) { return find_ext(g, g->nodes[op->in_id[1]].in_id[0])->literal; }
+
+static bool fn_is(const ray_t* v) { return v && v->type >= RAY_LAMBDA && v->type <= RAY_VARY; }
+
+/* The function that the value of node `o` is, owned; NULL when it is none;
+ * or an error.  A constant; the arm that an `if` of one value takes, whose
+ * condition alone is run; or what a builtin gives of such values and
+ * literals, as (first gb).  With a condition for each row the value is a
+ * column, and a function in it a zero, in the evaluator too (#2294). */
+static ray_t* fn_of(ray_graph_t* g, ray_op_t* o) {
+    while (ray_op_gives_fn(g, o->id)) {
+        if (o->opcode == OP_ALIAS) { o = op_child(g, o, 0); continue; }
+        if (o->opcode == OP_IF) {
+            ray_op_t* co = op_child(g, o, 0);
+            bool rows;
+            fn_root_of(g, co->id, NULL, &rows);
+            ray_t* c = rows ? NULL : exec_node(g, co);
+            if (!c || RAY_IS_ERR(c)) return c;
+            int side = ray_is_atom(c) ? if_cond_atom(c) : c->len == 1 && if_cond_type_ok(c->type) ? if_cond_cell(c, 0) : -1;
+            ray_release(c);
+            if (side < 0) return NULL;
+            o = side ? op_child(g, o, 1) : op_node(g, find_ext(g, o->id)->third_in);
+            continue;
+        }
+        if (o->opcode == OP_CONST) { ray_t* f = find_ext(g, o->id)->literal; ray_retain(f); return f; }
+        if (ray_stack_short()) return ray_error("limit", "a call nested too deep");
+        int64_t na = fn_operands(g, o);
+        ray_t* a = ray_list_new(na);
+        bool known = true;
+        for (int64_t k = 0; k < na && known && a && !RAY_IS_ERR(a); k++) {
+            ray_op_t* p = fn_operand(g, o, k);
+            ray_t* v = fn_of(g, p);
+            if (v && RAY_IS_ERR(v)) { ray_release(a); return v; }
+            if (!v && p->opcode == OP_CONST && (v = find_ext(g, p->id)->literal)) ray_retain(v);
+            known = v != NULL;
+            if (!v) break;
+            a = ray_list_append_take(a, v);
+            ray_release(v);
+        }
+        if (!a || RAY_IS_ERR(a)) return a ? a : ray_error("oom", NULL);
+        ray_t* v = known ? ray_fn_call_builtin(fn_builtin(g, o), (ray_t**)ray_data(a), na) : NULL;
+        ray_release(a);
+        if (!v || fn_is(v)) return v;
+        if (!RAY_IS_ERR(v)) ray_release(v);
+        else if (strcmp(ray_err_code(v), "oom") == 0 || strcmp(ray_err_code(v), "cancel") == 0) return v;
+        else ray_error_free(v);   /* raised when the call itself runs */
+        return NULL;
+    }
+    return NULL;
+}
+
+/* The values of the operands of `op`, each run once: a list, owned; NULL when
+ * none is a function or what such a call gives, with nothing run but the
+ * conditions fn_of reads; or an error. */
+static ray_t* fn_call_args(ray_graph_t* g, ray_op_t* op) {
+    int64_t na = fn_operands(g, op);
+    ray_t* a = ray_list_new(na);
+    bool any = false;
+    for (int64_t k = 0; k < na && a && !RAY_IS_ERR(a); k++) {
+        ray_op_t* o = fn_operand(g, op, k);
+        ray_t* v = fn_of(g, o);
+        if (v && RAY_IS_ERR(v)) { ray_release(a); return v; }
+        any |= v || ray_op_fn_call(o->opcode);
+        a = ray_list_append_take(a, v ? v : RAY_NULL_OBJ);
+        if (v) ray_release(v);
+    }
+    if (!a || RAY_IS_ERR(a)) return a ? a : ray_error("oom", NULL);
+    if (!any) { ray_release(a); return NULL; }
+    for (int64_t k = 0; k < na; k++) {
+        ray_t** slot = (ray_t**)ray_data(a) + k;
+        if (fn_is(*slot)) continue;
+        ray_op_t* o = fn_operand(g, op, k);
+        ray_op_ext_t* c = o->opcode == OP_CONST ? find_ext(g, o->id) : NULL;
+        bool planned = false;
+        ray_t* v = c && c->literal ? (ray_retain(c->literal), c->literal) : ray_op_fn_call(o->opcode) ? fn_call_value(g, o, &planned) : exec_node(g, o);
+        if (!v || RAY_IS_ERR(v)) { ray_release(a); return v ? v : ray_error("oom", NULL); }
+        bool rows;
+        fn_root_of(g, o->id, NULL, &rows);
+        if (!rows && ray_is_vec(v) && v->len == 1 && o->opcode != OP_CONST) {   /* one value, which a plan may hold as a vector */
+            ray_t* c = ray_fn_call_cell(v);
+            ray_release(v);
+            if (!c || RAY_IS_ERR(c)) { ray_release(a); return c ? c : ray_error("oom", NULL); }
+            v = c;
+        }
+        ray_release(*slot);
+        *slot = v;   /* owned */
+    }
+    return a;
+}
+
+/* What the builtin of `op` gives of `args` for the rows in[], m of n; zero
+ * stands on the others, which do not read it.  One called cell by cell reads
+ * those rows, an aggregate the rows the selection keeps, any other the whole
+ * column. */
+static ray_t* fn_call_rows(ray_graph_t* g, ray_op_t* op, ray_t* args, const uint8_t* in, int64_t m, int64_t n) {
+    ray_t* f = fn_builtin(g, op);
+    int reads = ray_fn_call_reads(f);
+    ray_t* kept = NULL;
+    if (reads == FN_READS_KEPT) {
+        bool none = false;
+        kept = fn_rows_there(g, n, true, &none);
+        if (RAY_IS_ERR(kept)) return kept;
+        in = (const uint8_t*)ray_data(kept);
+        m = 0;
+        for (int64_t i = 0; i < n; i++) m += in[i];
+    }
+    ray_t* h = ray_list_new(args->len);
+    ray_t* mask = NULL;
+    for (int64_t k = 0; k < args->len && h && !RAY_IS_ERR(h); k++) {
+        ray_t* v = ((ray_t**)ray_data(args))[k];
+        bool part = reads != FN_READS_ALL && ray_is_vec(v) && v->len == n && m < n;
+        if (part && !mask) {
+            mask = ray_vec_new(RAY_BOOL, n);
+            if (!mask || RAY_IS_ERR(mask)) { ray_release(h); h = mask; mask = NULL; break; }
+            mask->len = n;
+            memcpy(ray_data(mask), in, (size_t)n);
+        }
+        if (part) v = ray_fn_call_kept(v, mask);
+        if (!v || RAY_IS_ERR(v)) { ray_release(h); h = v; break; }
+        h = ray_list_append_take(h, v);
+        if (part) ray_release(v);
+    }
+    ray_t* v = !h ? ray_error("oom", NULL) : RAY_IS_ERR(h) ? h : ray_fn_call_builtin(f, (ray_t**)ray_data(h), args->len);
+    if (h && !RAY_IS_ERR(h)) ray_release(h);
+    if (kept) ray_release(kept);
+    bool some = mask != NULL;
+    if (mask) ray_release(mask);
+    if (RAY_IS_ERR(v) || !some || reads != FN_READS_CELLS || !ray_is_vec(v)) return v;
+    ray_t* out = v->len == m && v->type != RAY_STR && v->type != RAY_LIST && v->type != RAY_SYM && v->type != RAY_GUID ? ray_vec_new(v->type, n) : NULL;
+    if (!out || RAY_IS_ERR(out)) { ray_release(v); return out ? out : ray_error("type", "a function is no operand here"); }
+    out->len = n;
+    out->attrs |= v->attrs & RAY_ATTR_HAS_NULLS;
+    memset(ray_data(out), 0, (size_t)n * col_esz(out));
+    uint8_t esz = col_esz(out);
+    for (int64_t i = 0, k = 0; i < n; i++)
+        if (in[i]) memcpy((char*)ray_data(out) + i * esz, (const char*)ray_data(v) + k++ * esz, esz);
+    ray_release(v);
+    return out;
+}
+
+/* The planned step of `op`, handed the values `args` of its operands when it
+ * is one that takes them, so that nothing runs twice */
+static ray_t* fn_call_planned(ray_graph_t* g, ray_op_t* op, ray_t* args) {
+    ray_op_t* p = op_child(g, op, 0);
+    ray_t** a = (ray_t**)ray_data(args);
+    bool takes = args->len == 2 && op_is_elementwise(p->opcode) && p->arity == 2 &&
+                 p->in_id[0] == fn_operand(g, op, 0)->id && p->in_id[1] == fn_operand(g, op, 1)->id;
+    return takes ? exec_elementwise_binary(g, p, a[0], a[1]) : exec_node(g, p);
+}
+
+/* `op` refuses some row in[]: its planned value, with the builtin's own on
+ * the rows it answers, and ray_fn_collect told the rows made of one it
+ * refuses.  Cells alike in which operands are null are answered or refused
+ * alike, so each such kind is asked once. */
+static __attribute__((noinline, cold)) ray_t* fn_call_collect(ray_graph_t* g, ray_op_t* op, ray_t* args, const uint8_t* in, int64_t n) {
+    ray_t* p = fn_call_planned(g, op, args);
+    if (!p || RAY_IS_ERR(p)) return p ? p : ray_error("oom", NULL);
+    ray_t* h = ray_alloc((size_t)(n > 0 ? n : 1) * 3);
+    if (!h || RAY_IS_ERR(h)) { ray_release(p); return h ? h : ray_error("oom", NULL); }
+    uint8_t *kind = (uint8_t*)ray_data(h), *now = kind + n, *no = now + n;   /* no: refused */
+    memset(kind, 0, (size_t)n);
+    memcpy(no, in, (size_t)n);
+    ray_t* e = NULL;
+    bool cells = ray_fn_call_reads(fn_builtin(g, op)) == FN_READS_CELLS && args->len <= 4 && ray_is_vec(p) && p->len == n;
+    bool had[16] = { false };
+    for (int64_t k = 0; cells && k < args->len; k++) {
+        ray_t* v = ((ray_t**)ray_data(args))[k];
+        bool col = ray_is_vec(v) && v->type != RAY_LIST && v->len == n;
+        for (int64_t i = 0; col && i < n; i++) if (ray_vec_is_null(v, i)) kind[i] |= (uint8_t)(1 << k);
+    }
+    for (int64_t i = 0; cells && i < n; i++) if (in[i]) had[kind[i]] = true;
+    for (int c = 0; cells && c < 16 && !e; c++) {
+        if (!had[c]) continue;
+        int64_t m = 0;
+        for (int64_t i = 0; i < n; i++) m += now[i] = in[i] && kind[i] == c;
+        ray_t* v = fn_call_rows(g, op, args, now, m, n);
+        if (RAY_IS_ERR(v)) {
+            if (strcmp(ray_err_code(v), "type") == 0) ray_error_free(v); else e = v;
+            continue;
+        }
+        for (int64_t i = 0; i < n; i++) if (now[i]) no[i] = 0;
+        bool same = (ray_is_atom(v) ? v->type == -p->type : v->type == p->type && v->len == n) && p->type != RAY_STR && p->type != RAY_SYM && p->type != RAY_GUID;
+        if (same && p->rc != 1) {
+            ray_t* q = ray_alloc_copy(p);
+            if (q && !RAY_IS_ERR(q)) { ray_release(p); p = q; } else e = q ? q : ray_error("oom", NULL);
+        }
+        uint8_t esz = col_esz(p);
+        for (int64_t i = 0; same && !e && i < n; i++)
+            if (now[i]) memcpy((char*)ray_data(p) + i * esz, ray_is_atom(v) ? (const char*)&v->i64 : (const char*)ray_data(v) + i * esz, esz);
+        if (same && !e && (ray_is_atom(v) ? RAY_ATOM_IS_NULL(v) : (v->attrs & RAY_ATTR_HAS_NULLS) != 0)) p->attrs |= RAY_ATTR_HAS_NULLS;
+        ray_release(v);
+    }
+    if (!e && ray_fn_collect.rows) {
+        if (n != ray_fn_collect.n || g->fn_in || !g->fn_whole) ray_fn_collect.all = true;
+        else if (!(e = fn_rows_reached(g, op->id, n, NULL, NULL, no))) for (int64_t i = 0; i < n; i++) ray_fn_collect.rows[i] |= no[i];
+    }
+    ray_release(h);
+    if (e) { ray_release(p); return e; }
+    return p;
+}
+
+/* The value of `op`: the builtin's own once a row reaches it, a function
+ * maybe; else as planned (*planned), which no row reads. */
+static ray_t* fn_call_value(ray_graph_t* g, ray_op_t* op, bool* planned) {
+    int64_t n = g->table ? ray_table_nrows(g->table) : 1;
+    bool none = false;
+    int64_t m;
+    ray_t* rows = fn_rows_reached(g, op->id, n, &m, &none, NULL);
+    if (RAY_IS_ERR(rows)) return rows;
+    bool one = false;   /* one value, held as a vector */
+    ray_t* v = m ? NULL : exec_node(g, op_child(g, op, 0));
+    if (none && !g->fn_in && v && !RAY_IS_ERR(v) && (ray_is_atom(v) || v->len == 1)) {
+        /* over no rows one value is still read, unless the expression gives
+         * one for each row, or a condition, one value too, leaves it out */
+        bool rows_each, read = true;
+        fn_root_of(g, op->id, &rows_each, NULL);
+        for (const if_reach_t* r = g->if_reach; r && read; r = r->up)
+            read = ray_is_atom(r->cond) ? if_cond_atom(r->cond) == r->side : r->cond->len == 1 && if_cond_cell(r->cond, 0) == r->side;
+        if (read && rows_each) {
+            /* unless the arm an `if` takes gives one after all: then the
+             * answer has a row (select_norows_after) */
+            ray_t* args = fn_call_args(g, op);
+            if (args && RAY_IS_ERR(args)) ray_error_free(args);
+            else if (args) { ray_fn_norows = true; ray_release(args); }
+            read = false;
+        }
+        if (read) { one = !ray_is_atom(v); ray_release(v); v = NULL; m = n; }
+    }
+    *planned = v != NULL;
+    if (!v) {
+        ray_t* args = fn_call_args(g, op);
+        if (args && RAY_IS_ERR(args)) { ray_release(rows); return args; }   /* an operand's own error */
+        if (!args) { ray_release(rows); v = exec_node(g, op_child(g, op, 0)); return v ? v : ray_error("oom", NULL); }
+        const uint8_t* in = (const uint8_t*)ray_data(rows);
+        v = fn_call_rows(g, op, args, in, m, n);
+        if (g->fn_collect && RAY_IS_ERR(v) && strcmp(ray_err_code(v), "type") == 0) {
+            ray_error_free(v);
+            v = fn_call_collect(g, op, args, in, n);
+            *planned = true;
+        } else if (RAY_IS_ERR(v)) {   /* the answer: no other route is asked */
+            g->if_refused = true;
+            if (strcmp(ray_err_code(v), "type") == 0) ray_fn_refused++;
+        }
+        ray_release(args);
+        if (one && !RAY_IS_ERR(v) && v->type < 0) v = ray_fn_call_one(v);
+    }
+    ray_release(rows);
+    return v;
+}
+
+_Thread_local uint32_t ray_fn_refused;
+_Thread_local bool ray_fn_norows;
+_Thread_local ray_fn_collect_t ray_fn_collect;
+
+ray_t* exec_fn_call(ray_graph_t* g, ray_op_t* op) {
+    bool planned = false;
+    ray_t* v = fn_call_value(g, op, &planned);
+    if (!v || RAY_IS_ERR(v) || planned || !fn_is(v)) return v;
+    /* a function no builtin reads, as the value of an `if`'s arm: as planned
+     * (#2294) */
+    ray_release(v);
+    return exec_node(g, op_child(g, op, 0));
+}
+
 /* The arm `arm` of an `if` with condition `cond` runs with `r` (its side
  * of cond) as the reach of the `if`s in it, or with none.  Whether the
  * arm is row-wise is asked only by an `if` with an arm of another length
  * (if_reach_end), so a valid one walks nothing. */
 static inline __attribute__((always_inline))
 ray_t* if_exec_arm(ray_graph_t* g, ray_op_t* arm, bool untaken,
-                          ray_t* cond, uint8_t side) {
+                          ray_t* cond, uint8_t side, uint32_t op) {
     const if_reach_t* saved = g->if_reach;
-    if_reach_t r = { saved, cond, arm, side, -1 };
+    if_reach_t r = { saved, cond, arm, side, -1, op };
     g->if_reach = (cond && !RAY_IS_ERR(cond)) ? &r : NULL;
     ray_t* v = untaken ? exec_if_untaken(g, arm) : exec_node(g, arm);
     g->if_reach = saved;
@@ -1918,8 +2434,8 @@ static ray_t* exec_if_eager(ray_graph_t* g, ray_op_t* op, ray_t* cond_in) {
      * arm that is one value needs the other arm's length for the fill. */
     ray_op_t* then_op = op_child(g, op, 1);
     ray_op_t* else_op = op_node(g, else_id);
-    ray_t* then_v = untaken == 1 ? NULL : if_exec_arm(g, then_op, false, cond_v, 1);
-    ray_t* else_v = untaken == 2 ? NULL : if_exec_arm(g, else_op, false, cond_v, 0);
+    ray_t* then_v = untaken == 1 ? NULL : if_exec_arm(g, then_op, false, cond_v, 1, op->id);
+    ray_t* else_v = untaken == 2 ? NULL : if_exec_arm(g, else_op, false, cond_v, 0, op->id);
     bool refused = g->if_refused;
     bool un_raised = false;
     if (untaken) {
@@ -1935,7 +2451,7 @@ static ray_t* exec_if_eager(ray_graph_t* g, ray_op_t* op, ray_t* cond_in) {
             return tk;
         }
         ray_t* un_v = if_exec_arm(g, untaken == 1 ? then_op : else_op, true, cond_v,
-                                  untaken == 1 ? 1 : 0);
+                                  untaken == 1 ? 1 : 0, op->id);
         if (untaken == 1) then_v = un_v; else else_v = un_v;
         un_raised = !un_v || RAY_IS_ERR(un_v);
     }
