@@ -81,6 +81,7 @@ bool ray_select_keys_alloc_fail_fired_for_test(void);
 /* Test seam (query.c): the selects over no rows that raised the error of
  * their run over rows of zeros (#2052). */
 extern int64_t ray_select_norows_raised_for_test;
+int ray_if_twin_forms_for_test(ray_t* form, ray_t* tbl);
 extern int64_t ray_select_norows_syms_for_test;   /* symbols those runs added */
 extern int64_t ray_select_norows_runs_for_test;   /* the runs over rows made */
 /* Test seam (query.c): the where: masks evaluated to tell whether a

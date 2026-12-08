@@ -36,10 +36,10 @@
 (set h (fn [x] (if (== 1 (count gb)) x 0)))
 (at (select {r: (h x) from: t}) 'r) -- [110 230 320]
 (at (select {r: ((fn [x] (if (== 1 (count gb)) x 0)) x) from: t}) 'r) -- [110 230 320]
-(set h (fn [x] (if (> (max x) 3) (+ x (count gb)) x)))
+(set h (fn [x] (if (> (max x) 300) (+ x (count gb)) x)))
 (at (select {r: (h x) from: t}) 'r) -- [111 231 321]
 ;; in the arm not taken
-(set h (fn [x] (if (> (max x) 3) x (first gb))))
+(set h (fn [x] (if (> (max x) 300) x (first gb))))
 (at (select {r: (h x) from: t}) 'r) -- [110 230 320]
 ;; aggregates of other values stay as they were
 (set gt (table [a] (list [1 2])))

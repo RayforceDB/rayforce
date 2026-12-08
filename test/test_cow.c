@@ -389,6 +389,7 @@ static test_result_t test_cow_assert_fact_fail(void) {
 }
 
 #include "lang/parse.h"
+#include "ops/internal.h"   /* ray_if_twin_forms_for_test */
 /* One query under an allocation failure, for every n it reaches: of the
  * parsed tree, or of the text (parse included) when `text`.  Each run
  * answers the unfailed answer or `oom`, keeping nothing.  The oom count,
@@ -810,6 +811,68 @@ static test_result_t test_cow_plan_fail_write(void) {
     PASS();
 }
 
+/* Each function of the rewrite of a helper's if (#2335) takes any form: what
+ * the reader makes, what evaluation makes, and each of those in every place
+ * of a call.  None reads one as what it is not, and nothing is kept. */
+static test_result_t test_cow_if_twin_forms(void) {
+#ifdef DEBUG
+    ray_t* t = ray_eval_str("(table [a b s] (list [1 2 3 4] [1 2 3 4] ['p 'q 'p 'q]))");
+    TEST_ASSERT(t && !RAY_IS_ERR(t), "setup");
+    static const char* const read[] = {   /* forms as the reader gives them */
+        "5", "2.5", "true", "0Nl", "\"abc\"", "\"\"", "'zz", "'b", "b", "nosuch", "null", "2024.01.01", "[1 2]", "[]", "[p q]", "\"a\"", "()", "(b)", "(5)", "(())",
+        "'(if 1 2 3)", "(quote (if 1 2 3))", "(quote b)", "{x: 1}", "{}", "(if)", "(if b)", "(if (max b))", "(if (max b) 1)", "(if (max b) 1 2)", "(if (> (max b) 3) 5 b)",
+        "(if (> (max b) 3) (sum (til 3)) b)", "(if (> (max b) 3) 5 (sum (til 3)))", "(if (> (max b) 9) 5 (> (max b) 3) (til 4) 6)", "(+ 1 (if (> (max b) 3) 5 (+ b (sum (til 3)))))",
+        "(if (> (max s) 3) 5 b)", "(sum (til 3))", "(max b)", "(count count)", "((fn [x] (if (max x) 1 2)) b)", "(fn [x] x)", "(do (let q 1) q)", "(map (fn [x] x) b)", "(at b 1)",
+    };
+    static const char* const made[] = {   /* values */
+        "+", "neg", "if", "max", "(fn [x] (if x 1 2))", "(list)", "(list 1 2)", "(list + 1)", "(list if 1 2 3)", "(list max 'b)", "(list (list if) 1)", "(dict ['x] [1])", "(table [x] (list [1]))",
+    };
+    static const char* const around[] = { "Z", "(if Z 1 2)", "(if (> (max b) 3) Z b)", "(if (> (max b) 9) 1 Z)", "(if (> (max b) 3) Z (sum (til 3)))", "(+ 1 Z)", "(Z 1 2)", "(max Z)", "(if (max Z) Z Z)", "(+ (if (> (max b) 3) Z 1) Z)" };
+    enum { NR = sizeof read / sizeof *read, NM = sizeof made / sizeof *made, NA = sizeof around / sizeof *around };
+    int bad = 0, made_n = 0;
+    for (int i = 0; i < NR + NM; i++)
+        for (int a = 0; a < NA; a++) {
+            ray_t* z = i < NR ? ray_parse(read[i]) : ray_eval_str(made[i - NR]);
+            if (z && !RAY_IS_ERR(z) && ray_is_lazy(z)) z = ray_lazy_materialize(z);
+            if (!z || RAY_IS_ERR(z)) { if (z) ray_error_free(z); continue; }
+            ray_t* form = ray_parse(around[a]);
+            TEST_ASSERT(form && !RAY_IS_ERR(form), "a form to put it in");
+            int64_t id = ray_sym_intern("Z", 1);
+            if (!a) { ray_release(form); form = z; ray_retain(z); }
+            /* the Zs, two lists down at most */
+            for (int64_t k = 0; a && k < form->len; k++) {
+                ray_t** e = (ray_t**)ray_data(form) + k;
+                if (*e && (*e)->type == -RAY_SYM && (*e)->i64 == id) { ray_retain(z); ray_release(*e); *e = z; continue; }
+                for (int64_t j = 0; *e && *e != z && (*e)->type == RAY_LIST && j < (*e)->len; j++) {
+                    ray_t** d = (ray_t**)ray_data(*e) + j;
+                    if (*d && (*d)->type == -RAY_SYM && (*d)->i64 == id) { ray_retain(z); ray_release(*d); *d = z; }
+                }
+            }
+            for (int pass = 0; pass < 2; pass++) {   /* the first compiles what is called */
+                ray_heap_gc();
+                bool traced = ray_mem_trace_begin();
+                int n = ray_if_twin_forms_for_test(form, t);
+                ray_clear_error_trace();
+                ray_raise_clear();
+                ray_heap_gc();
+                ray_mem_trace_t tr = {0};
+                if (traced) ray_mem_trace_end(&tr);
+                if (n < 0 || (pass && tr.net_bytes != 0)) {
+                    fprintf(stderr, "  %s in %s: %d, %lld bytes kept\n", i < NR ? read[i] : made[i - NR], around[a], n, (long long)tr.net_bytes);
+                    bad++;
+                    break;
+                }
+                made_n += n;
+            }
+            ray_release(form);
+            ray_release(z);
+        }
+    ray_release(t);
+    TEST_ASSERT_FMT(bad == 0 && made_n > 0, "%d forms misread or kept", bad);
+#endif
+    PASS();
+}
+
 /* A helper whose if a select may write in place (#2203), with a function
  * under an aggregate (#2328): a failed allocation anywhere answers the answer or `oom` and keeps
  * nothing. */
@@ -820,7 +883,12 @@ static test_result_t test_cow_if_twin_fail(void) {
         "(set fw (list + neg))",
         "(set w3 (fn [x] (if (== 1 (count (at fw 0))) x 0)))",
         "(set w4 (fn [x] (if (> (max x) 3) (+ x 1) (count gw))))",
-        "(w3 [1 2])", "(w4 [1 2])",
+        "(set Tv (table [x s] (list [1 2 3 4] ['p 'q 'p 'q])))",
+        /* its one value on each row, beside the hidden rows; and an arm not
+         * taken that raises, so that each is asked again (#2335, #2342) */
+        "(set w5 (fn [x] (if (> (max x) 3) 5 (+ x (sum (til 3))))))",
+        "(set w6 (fn [x s] (if (> (max x) 9) (+ (sum s) (sum (til 3))) 7)))",
+        "(w3 [1 2])", "(w4 [1 2])", "(w5 [1 2])", "(w6 [1 2] [1 2])",
     };
     for (size_t i = 0; i < sizeof setup / sizeof *setup; i++) {
         ray_t* r = ray_eval_str(setup[i]);
@@ -830,10 +898,12 @@ static test_result_t test_cow_if_twin_fail(void) {
     static const char* const qs[] = {
         "(select {r: (w3 x) from: Tw})",
         "(select {r: (w4 x) from: Tw})",
+        "(select {r: (w5 x) from: Tv})",
+        "(select {r: (w5 x) q: (w6 x s) from: Tv})",
     };
     int bad = 0;
     for (size_t i = 0; i < sizeof qs / sizeof *qs; i++) if (take_sweep_one(qs[i], false) <= 0) bad++;
-    ray_t* z = ray_eval_str("(do (set Tw 0) (set gw 0) (set fw 0) (set w3 0) (set w4 0))");
+    ray_t* z = ray_eval_str("(do (set Tw 0) (set gw 0) (set fw 0) (set w3 0) (set w4 0) (set w5 0) (set w6 0) (set Tv 0))");
     if (z && !RAY_IS_ERR(z)) ray_release(z);
     TEST_ASSERT_FMT(bad == 0, "%d queries answered other than the answer or oom keeping nothing", bad);
     PASS();
@@ -1260,6 +1330,7 @@ const test_entry_t cow_entries[] = {
     { "cow/by_compound_fail", test_cow_by_compound_fail, cow_rt_setup, cow_rt_teardown },
     { "cow/in_by_fail", test_cow_in_by_fail, cow_rt_setup, cow_rt_teardown },
     { "cow/if_twin_fail", test_cow_if_twin_fail, cow_rt_setup, cow_rt_teardown },
+    { "cow/if_twin_forms", test_cow_if_twin_forms, cow_rt_setup, cow_rt_teardown },
     { "cow/plan_fail", test_cow_plan_fail, cow_rt_setup, cow_rt_teardown },
     { "cow/closure_fail", test_cow_closure_fail, cow_rt_setup, cow_rt_teardown },
     { "cow/plan_fail_write", test_cow_plan_fail_write, cow_rt_setup, cow_rt_teardown },

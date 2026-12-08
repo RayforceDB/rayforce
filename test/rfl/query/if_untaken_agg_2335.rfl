@@ -1,0 +1,130 @@
+;; #2335: a select through a helper does not run an aggregate of a call that
+;; reads no column in the arm its if does not take
+(set t (table [x] (list [1 2 3 4])))
+(set h (fn [x] (if (> (max x) 3) x (sum (til 1000000)))))
+(h [1 2 3 4]) -- [1 2 3 4]
+(at (select {r: (h x) from: t}) 'r) -- [1 2 3 4]
+(< (at (.mem.ts (select {r: (h x) from: t})) 'allocated-bytes) 1000000) -- true
+(at (select {r: (+ 1 (h x)) from: t}) 'r) -- [2 3 4 5]
+(< (at (.mem.ts (select {r: (+ 1 (h x)) from: t})) 'allocated-bytes) 1000000) -- true
+(< (at (.mem.ts (select {r: (h x) from: t where: (> x 1)})) 'allocated-bytes) 1000000) -- true
+(< (at (.mem.ts (select {r: ((fn [x] (if (> (max x) 3) x (sum (til 1000000)))) x) from: t})) 'allocated-bytes) 1000000) -- true
+;; the arm taken is run
+(at (select {r: (h x) from: t where: (< x 3)}) 'r) -- [499999500000 499999500000]
+(set h (fn [x] (if (> (max x) 3) (sum x) (sum (til 1000000)))))
+(at (select {r: (h x) from: t}) 'r) -- [10]
+(< (at (.mem.ts (select {r: (h x) from: t})) 'allocated-bytes) 1000000) -- true
+;; one value beside an arm of rows stands on each row
+(set gv [4 5 6])
+(set h (fn [x] (if (> (max x) 3) (first (reverse gv)) x)))
+(at (select {r: (h x) from: t}) 'r) -- [6 6 6 6]
+;; the taken arm's type is its own
+(set h (fn [x] (if (> (max x) 3) x (avg (til 3)))))
+(at (select {r: (h x) from: t}) 'r) -- [1 2 3 4]
+;; a literal in the arm taken: its one value, or one for each row
+(set h (fn [x] (if (> (max x) 3) 5 (sum (til 1000000)))))
+(at (select {r: (h x) from: t}) 'r) -- [5]
+(< (at (.mem.ts (select {r: (h x) from: t})) 'allocated-bytes) 1000000) -- true
+(set h (fn [x] (if (> (max x) 3) 5 (+ x (sum (til 1000000))))))
+(at (select {r: (h x) from: t}) 'r) -- [5 5 5 5]
+(< (at (.mem.ts (select {r: (h x) from: t})) 'allocated-bytes) 1000000) -- true
+(set h (fn [x] (if (> (max x) 3) (sum x) (+ x (sum (til 1000000))))))
+(at (select {r: (h x) from: t}) 'r) -- [10 10 10 10]
+(set h (fn [x] (if (> (max x) 100) (sum (til 1000000)) (> (max x) 3) 5 0)))
+(at (select {r: (h x) from: t}) 'r) -- [5]
+(at (select {x: x r: (h x) from: t}) 'r) -- [5 5 5 5]
+(at (select {r: (h x) from: t where: (< x 3)}) 'r) -- [0]
+(at (select {r: (+ 0 ((fn [x] (if (> (max x) 3) 5 (sum (til 1000000)))) x)) from: t}) 'r) -- [5]
+;; #2342: an arm not taken that raises
+(set T (table [i s k] (list [3 1 4 1] ['p 'q 'p 'q] [1 2 1 2])))
+(set c (fn [] (if (> (sum i) 50) (+ (sum s) (sum (til 3))) (> (sum i) 5) 7 0)))
+(at (select {r: (c) from: T}) 'r) -- [7]
+(set d (fn [i s] (if (> (sum i) 50) (+ (sum s) (sum (til 3))) (> (sum i) 5) 7 0)))
+(d [3 1 4 1] ['p 'q 'p 'q]) -- 7
+(at (select {r: (d i s) from: T}) 'r) -- [7]
+(at (select {r: (d i s) from: T where: (< i 3)}) 'r) -- [0]
+(at (select {i: i r: (d i s) from: T}) 'r) -- [7 7 7 7]
+(set d (fn [i s] (if (> (sum i) 50) (+ (sum s) (sum (til 3))) (> (sum i) 20) 1 (> (sum i) 5) (max i) 0)))
+(at (select {r: (d i s) from: T}) 'r) -- [4]
+(set d (fn [i s] (if (> (sum i) 5) 7 (+ (sum s) (sum (til 3))))))
+(at (select {r: (d i s) from: T}) 'r) -- [7]
+(select {r: (d i s) from: T where: (< i 3)}) !- type
+;; a collection in the arm taken is no one value: as before
+(set h (fn [x] (if (> (max x) 3) [7 8 9 10] (sum (til 1000)))))
+(at (select {r: (h x) from: t}) 'r) -- [7 8 9 10]
+;; a function in the arm taken is the output, as before
+(set gb +)
+(set h (fn [x] (if (> (max x) 99) 0 (first gb))))
+(count (at (select {r: (h x) from: t}) 'r)) -- 4
+(type (at (at (select {r: (h x) from: t}) 'r) 0)) -- 'BINARY
+;; the rows an answer stands on are read by no name: an earlier output, a let,
+;; a parameter and a global named as the table's first column
+(set u (table [a b s] (list [1 2 3 4] [1 2 3 4] ['p 'q 'p 'q])))
+(set h (fn [b] (if (> (max b) 3) 5 (+ b (sum (til 10))))))
+(set o (fn [b] (if (> (max b) 3) 5 (sum (til 10)))))
+(set c (fn [b s] (if (> (max b) 3) 5 (+ b (+ (sum s) (sum (til 3)))))))
+(set d (fn [b s] (if (> (max b) 3) 5 (+ (sum s) (sum (til 3))))))
+(select {a: (max a) r: (h b) from: u}) -- (table [a r] (list [4 4 4 4] [5 5 5 5]))
+(select {a: (max a) r: (h b) from: u where: (> b 1)}) -- (table [a r] (list [4 4 4] [5 5 5]))
+(select {a: (max a) r: (c b s) from: u}) -- (table [a r] (list [4 4 4 4] [5 5 5 5]))
+(select {a: (max a) r: (o b) from: u}) -- (table [a r] (list [4] [5]))
+(select {a: (max a) r: (d b s) from: u}) -- (table [a r] (list [4] [5]))
+(select {a: (+ a 1) r: (o b) from: u}) -- (table [a r] (list [2 3 4 5] [5 5 5 5]))
+(at ((fn [z] (do (let a 7) (select {r: (h b) from: u}))) 1) 'r) -- [5 5 5 5]
+(at ((fn [z] (do (let a [7 8]) (select {r: (d b s) from: u}))) 1) 'r) -- [5]
+(at ((fn [a] (select {r: (c b s) from: u})) [1 2]) 'r) -- [5 5 5 5]
+(at ((fn [a] (select {r: (o b) from: u})) 9) 'r) -- [5]
+(set a 99)
+(at (select {r: (h b) from: u}) 'r) -- [5 5 5 5]
+(at (select {r: (d b s) from: u}) 'r) -- [5]
+(select {count: (max a) r: (o b) from: u}) -- (table [count r] (list [4] [5]))
+;; nor does a column, a let or a global named as a builtin change an answer
+(set oh (fn [z] (list (at (select {r: (o b) from: ut}) 'r) (at (select {r: (h b) from: ut}) 'r))))
+(set dc (fn [z] (list (at (select {r: (d b s) from: ut}) 'r) (at (select {r: (c b s) from: ut}) 'r))))
+(set ut (table [b s count] (list [1 2 3 4] ['p 'q 'p 'q] [0 0 0 0])))
+(oh 0) -- (list [5] [5 5 5 5])
+(dc 0) -- (list [5] [5 5 5 5])
+(set ut (table [b s if] (list [1 2 3 4] ['p 'q 'p 'q] [0 0 0 0])))
+(oh 0) -- (list [5] [5 5 5 5])
+(dc 0) -- (list [5] [5 5 5 5])
+(set ut (table [nil? b s] (list [0 0 0 0] [1 2 3 4] ['p 'q 'p 'q])))
+(oh 0) -- (list [5] [5 5 5 5])
+(dc 0) -- (list [5] [5 5 5 5])
+(set ut (table (list 'b 's '>) (list [1 2 3 4] ['p 'q 'p 'q] [0 0 0 0])))
+(oh 0) -- (list [5] [5 5 5 5])
+(dc 0) -- (list [5] [5 5 5 5])
+(set ut u)
+((fn [z] (do (let count 5) (let nil? 6) (oh 0))) 1) -- (list [5] [5 5 5 5])
+(at ((fn [count] (select {r: (d b s) from: u})) 5) 'r) -- [5]
+(at ((fn [nil?] (select {r: (c b s) from: u})) 5) 'r) -- [5 5 5 5]
+(at ((fn [if] (select {r: (o b) from: u})) 5) 'r) -- [5]
+;; an output answers alike beside one whose arm raises
+(set y (fn [b] (if (> (max b) 3) b (avg b))))
+(at (select {r: (y b) from: u}) 'r) -- [1.0 2.0 3.0 4.0]
+(at (select {r: (y b) q: (d b s) from: u}) 'r) -- [1.0 2.0 3.0 4.0]
+(at (select {q: (c b s) r: (y b) from: u}) 'r) -- [1.0 2.0 3.0 4.0]
+(set y (fn [b] (if (> (max b) 3) (max b) (avg b))))
+(at (select {r: (y b) from: u}) 'r) -- [4.0]
+(at (select {r: (y b) q: (d b s) from: u}) 'r) -- [4.0]
+(set nil? 8)
+(set count 9)
+(oh 0) -- (list [5] [5 5 5 5])
+(dc 0) -- (list [5] [5 5 5 5])
+;; a program can write a name that starts with #
+(select {#rows: (max a) r: (h b) from: (select {a: a b: b from: u})}) -- (table [#rows r] (list [4 4 4 4] [5 5 5 5]))
+;; an output that is its one value beside another that raises
+(set w5 (fn [b] (if (> (max b) 3) 1000 (+ b (sum (til 10))))))
+(set w6 (fn [b] (if (> (max b) 3) 2.5 (+ b (sum (til 10))))))
+(set w7 (fn [b] (if (> (max b) 3) "abc" (+ b (sum (til 10))))))
+(set w8 (fn [b] (if (> (max b) 3) 'zz (+ b (sum (til 10))))))
+(select {r: (w5 b) q: (+ s 1) from: u}) !- type
+(select {r: (w6 b) q: (+ s 1) from: u}) !- type
+(select {r: (w7 b) q: (+ s 1) from: u}) !- type
+(select {r: (w8 b) q: (+ s 1) from: u}) !- type
+(select {q: (+ s 1) r: (w5 b) z: (d b s) from: u}) !- type
+(select {r: (w5 b) q: (d b s) z: (w8 b) from: u}) -- (table [r q z] (list [1000 1000 1000 1000] [5 5 5 5] ['zz 'zz 'zz 'zz]))
+;; a collection in the arm taken beside a costly arm: the written form
+(set w5 (fn [b] (if (> (max b) 3) (list 1 2) (sum (til 10)))))
+(at (select {r: (w5 b) from: u}) 'r) -- [1 2]
+(set w5 (fn [b s] (if (> (max b) 3) (til 4) (+ (sum s) (sum (til 3))))))
+(at (select {r: (w5 b s) from: u}) 'r) -- [0 1 2 3]

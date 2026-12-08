@@ -18735,6 +18735,7 @@ static ray_t* exec_group_run(ray_graph_t* g, ray_op_t* op, ray_t* tbl,
         if (!needs_broadcast) continue;
 
         ray_t* bcast = materialize_broadcast_input(agg_vecs[a], nrows);
+        const char* tn = bcast ? NULL : ray_type_name(agg_vecs[a]->type);
         if (!bcast || RAY_IS_ERR(bcast)) {
             for (uint32_t i = 0; i < n_aggs; i++) {
                 { if (agg_owned[i] && agg_vecs[i]) ray_release(agg_vecs[i]); if (agg_owned2[i] && agg_vecs2[i]) ray_release(agg_vecs2[i]); }
@@ -18744,7 +18745,7 @@ static ray_t* exec_group_run(ray_graph_t* g, ray_op_t* op, ray_t* tbl,
             }
             AGG_OWN_SRC_RELEASE();
             scratch_free(vla_hdr);
-            return bcast ? bcast : ray_error("type", "an aggregate of a value no column holds");
+            return bcast ? bcast : ray_error("type", "an aggregate here does not take a %s", tn);
         }
 
         if (agg_owned[a]) ray_release(agg_vecs[a]);
@@ -18761,6 +18762,7 @@ static ray_t* exec_group_run(ray_graph_t* g, ray_op_t* op, ray_t* tbl,
         if (!needs_broadcast) continue;
 
         ray_t* bcast = materialize_broadcast_input(agg_vecs2[a], nrows);
+        const char* tn = bcast ? NULL : ray_type_name(agg_vecs2[a]->type);
         if (!bcast || RAY_IS_ERR(bcast)) {
             for (uint32_t i = 0; i < n_aggs; i++) {
                 { if (agg_owned[i] && agg_vecs[i]) ray_release(agg_vecs[i]); if (agg_owned2[i] && agg_vecs2[i]) ray_release(agg_vecs2[i]); }
@@ -18768,8 +18770,9 @@ static ray_t* exec_group_run(ray_graph_t* g, ray_op_t* op, ray_t* tbl,
             for (uint32_t k = 0; k < n_keys; k++) {
                 if (key_owned[k] && key_vecs[k]) ray_release(key_vecs[k]);
             }
+            AGG_OWN_SRC_RELEASE();
             scratch_free(vla_hdr);
-            return bcast ? bcast : ray_error("type", "an aggregate of a value no column holds");
+            return bcast ? bcast : ray_error("type", "an aggregate here does not take a %s", tn);
         }
 
         if (agg_owned2[a]) ray_release(agg_vecs2[a]);

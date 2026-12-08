@@ -39945,8 +39945,15 @@ static ray_t* select_running_fallback(ray_t* dict, ray_t* tbl, unsigned plan, bo
     return r ? r : ray_error("oom", NULL);
 }
 
-/* Does `e` hold a call of if, by its function object?  With no global
- * bound to a form (qfa_none), only the name if can hold it. */
+/* Is `e` a call: a list, not quoted, with a head?  Every function below
+ * takes any form the reader makes or a rewrite leaves, an atom, a vector, a
+ * dict, a quoted or an empty list, a function or a list as the head, and
+ * looks into it only when it is one; for anything else the answer is that
+ * there is nothing for it there. */
+static inline bool if_twin_is_call(const ray_t* e) { return e && e->type == RAY_LIST && !(e->attrs & ATTR_QUOTED) && e->len > 0; }
+
+/* Does the call `e` hold a call of if, by its function object?  With no
+ * global bound to a form (qfa_none), only the name if can hold it. */
 static bool if_twin_has_if_at(ray_t* e, int64_t only, int depth) {
     if (depth > 24) return false;
     ray_t** el = (ray_t**)ray_data(e);
@@ -39960,7 +39967,7 @@ static bool if_twin_has_if_at(ray_t* e, int64_t only, int depth) {
     return false;
 }
 static bool if_twin_has_if(ray_t* e) {
-    if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len == 0) return false;
+    if (!if_twin_is_call(e)) return false;
     return if_twin_has_if_at(e, qfa_none() ? lead_form_ids()[LF_IF] : -1, 0);
 }
 
@@ -39981,11 +39988,11 @@ static if_twin_frames_t if_twin_frames(void) {
     return r;
 }
 
-/* Does the call `e` (a list, not quoted, not empty) hold a call of a
- * helper, named or written in place, whose one statement holds an if?  A
+/* Does the call `e` hold a call of a helper, named or written in place, whose one statement holds an if?  A
  * head is looked up only when it may hold a lambda: its bits in the callee
  * gate, or a frame's. */
 static bool if_twin_candidate(ray_t* e, const if_twin_frames_t* fr, int depth) {
+    if (!if_twin_is_call(e)) return false;
     ray_t** el = (ray_t**)ray_data(e);
     ray_t* h = el[0];
     if (h && h->type == -RAY_SYM) {
@@ -40018,7 +40025,7 @@ static bool if_twin_elementwise(ray_t* e, ray_t* tbl, bool cols, int depth) {
     if (e->len < 2 || (e->attrs & ATTR_QUOTED)) return false;
     if (is_agg_expr(e)) return !expr_refs_row_column(e, tbl);
     ray_t** el = (ray_t**)ray_data(e);
-    ray_t* fn = el[0] && el[0]->type == -RAY_SYM && !(el[0]->attrs & ATTR_QUOTED) && !tbl_has_col(tbl, el[0]->i64)
+    ray_t* fn = el[0] && el[0]->type == -RAY_SYM && !(el[0]->attrs & ATTR_QUOTED) && !query_head_col_hides(tbl, el[0]->i64)
                 ? ray_env_get_head(el[0]->i64) : NULL;
     if (!fn || fn->type < RAY_UNARY || fn->type > RAY_VARY || !(fn->attrs & RAY_FN_ATOMIC)) return false;
     for (int64_t i = 1; i < e->len; i++) if (!if_twin_elementwise(el[i], tbl, cols, depth + 1)) return false;
@@ -40056,6 +40063,7 @@ static bool if_twin_one(ray_t* e, ray_t* tbl, int depth, bool* found) {
     if (e->len == 0 || depth > 24) return false;
     ray_t** el = (ray_t**)ray_data(e);
     if (ray_is_cond_fn(walk_head_form(el[0]))) {
+        if (e->len < 3) return false;   /* no condition and arm */
         for (int64_t j = 1; j + 1 < e->len; j += 2)
             if (!select_fallback_has_agg(el[j]) || !if_twin_elementwise(el[j], tbl, false, 0)) return false;
         for (int64_t j = 2; j < e->len; j += j + 2 < e->len ? 2 : 1)
@@ -40065,7 +40073,7 @@ static bool if_twin_one(ray_t* e, ray_t* tbl, int depth, bool* found) {
     }
     if (!if_twin_has_if(e)) return true;
     ray_t* fn = el[0] && el[0]->type == -RAY_SYM && !(el[0]->attrs & ATTR_QUOTED) && !is_agg_expr(e) &&
-                !tbl_has_col(tbl, el[0]->i64) ? ray_env_get_head(el[0]->i64) : NULL;
+                !query_head_col_hides(tbl, el[0]->i64) ? ray_env_get_head(el[0]->i64) : NULL;
     if (!fn || fn->type < RAY_UNARY || fn->type > RAY_VARY || !(fn->attrs & RAY_FN_ATOMIC)) return false;
     for (int64_t i = 1; i < e->len; i++) if (!if_twin_one(el[i], tbl, depth + 1, found)) return false;
     return true;
@@ -40143,23 +40151,38 @@ static bool if_twin_reads_fn(ray_t* e, ray_t* tbl, int depth) {
 static ray_t* if_twin_value(ray_t* e, ray_t** err) {
     ray_error_state_t es;
     ray_error_state_save(&es);
+    ray_t* trace0 = __VM ? __VM->trace : NULL;
+    if (trace0) ray_retain(trace0);
     ray_t* v = ray_eval(e);
     if (v && !RAY_IS_ERR(v) && ray_is_lazy(v)) v = ray_lazy_materialize(v);
+    bool dropped = v && RAY_IS_ERR(v) && strcmp(ray_err_code(v), "oom") != 0 && strcmp(ray_err_code(v), "cancel") != 0;
+    if (dropped && __VM && __VM->trace != trace0) {   /* as if_twin_run */
+        if (__VM->trace) ray_release(__VM->trace);
+        __VM->trace = trace0;
+        trace0 = NULL;
+    }
+    if (trace0) ray_release(trace0);
     if (v && !RAY_IS_ERR(v)) return v;
     if (!v || strcmp(ray_err_code(v), "oom") == 0 || strcmp(ray_err_code(v), "cancel") == 0) { if (!*err) *err = v ? v : ray_error("oom", NULL); else if (v) ray_error_free(v); }
     else { ray_error_free(v); ray_error_state_restore(&es); }
     return NULL;
 }
 
+/* A literal, a quoted value or a name: read at no cost */
+static bool if_twin_plain(ray_t* a) {
+    return !a || a->type != RAY_LIST || (a->attrs & ATTR_QUOTED) || !a->len || walk_head_form(((ray_t**)ray_data(a))[0]) == (const void*)ray_quote_fn;
+}
+
 /* Is `a`, handed to an aggregate, fit to write in the query (#2328)?  When
  * it reads no column its value decides: no function, none held in it, and
  * no one value that a call gives, which the written form reads as one for
- * each row. */
-static bool if_twin_arg_fit(ray_t* a, ray_t* tbl, ray_t** err) {
+ * each row.  A call is run for that only in an arm known to be taken
+ * (`run`), as the direct call runs it; in another it may take any memory. */
+static bool if_twin_arg_fit(ray_t* a, ray_t* tbl, bool run, ray_t** err) {
     if (!a || !expr_reads_no_column(a, tbl)) return !if_twin_reads_fn(a, tbl, 0);
-    bool call = a->type == RAY_LIST && !(a->attrs & ATTR_QUOTED) && a->len > 0 && walk_head_form(((ray_t**)ray_data(a))[0]) != (const void*)ray_quote_fn;
-    ray_t* v = if_twin_value(a, err);
-    bool fit = v && !if_twin_holds_fn(v, 0) && !(call && ray_is_atom(v));
+    bool plain = if_twin_plain(a);
+    ray_t* v = plain || run ? if_twin_value(a, err) : NULL;
+    bool fit = v && !if_twin_holds_fn(v, 0) && (plain || !ray_is_atom(v));
     if (v) ray_release(v);
     return fit;
 }
@@ -40169,15 +40192,17 @@ static bool if_twin_arg_fit(ray_t* a, ray_t* tbl, ray_t** err) {
  * query it is an aggregate of the rows.  `arm`: `e` is all of an arm; one
  * whose value is a function is the output, which only the written form
  * answers. */
-static bool if_twin_agg_fn(ray_t* e, ray_t* tbl, bool arm, int depth, ray_t** err) {
+static bool if_twin_agg_fn(ray_t* e, ray_t* tbl, bool arm, bool run, int depth, ray_t** err) {
     if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || !e->len) return false;
     if (depth > 64) return true;
     ray_t** el = (ray_t**)ray_data(e);
     bool agg = e->len > 1 && is_agg_expr(e), cond = ray_is_cond_fn(walk_head_form(el[0]));
     if (agg) {
         bool fit = true;
-        for (int64_t i = 1; i < e->len && fit; i++) fit = if_twin_arg_fit(el[i], tbl, err);
-        if (!fit && arm && !*err && expr_reads_no_column(e, tbl)) {
+        for (int64_t i = 1; i < e->len && fit; i++) fit = if_twin_arg_fit(el[i], tbl, run, err);
+        bool plain = !fit && arm && !*err && expr_reads_no_column(e, tbl);
+        for (int64_t i = 1; i < e->len; i++) plain = plain && (run || if_twin_plain(el[i]));
+        if (plain) {
             ray_t* v = if_twin_value(e, err);
             fit = v && v->type >= RAY_LAMBDA && v->type <= RAY_VARY;
             if (v) ray_release(v);
@@ -40186,23 +40211,57 @@ static bool if_twin_agg_fn(ray_t* e, ray_t* tbl, bool arm, int depth, ray_t** er
         if (!fit) return true;
     }
     for (int64_t i = 0; i < e->len; i++)
-        if (if_twin_agg_fn(el[i], tbl, cond && i && (i % 2 == 0 || i + 1 == e->len), depth + 1, err)) return true;
+        if (if_twin_agg_fn(el[i], tbl, cond && i && (i % 2 == 0 || i + 1 == e->len), run, depth + 1, err)) return true;
     return false;
 }
 
-static ray_t* if_twin_alone(ray_t* dict, ray_t* tbl, int64_t kid, ray_t* x, bool beside, unsigned plan);
+static ray_t* if_twin_alone(ray_t* dict, ray_t* tbl, int64_t kid, ray_t* x, int64_t beside, unsigned plan);
+
+/* The table the written forms read: `tbl`, and once a form needs the rows
+ * themselves, the same columns with the first of them again under the
+ * private id `rows` (table/sym.h).  No output, let, parameter, global or
+ * column can have that name. */
+typedef struct { ray_t* tbl; int64_t rows; } if_twin_tbl_t;
+
+/* False: no column, or *err. */
+static bool if_twin_rows(if_twin_tbl_t* w, ray_t** err) {
+    if (w->rows >= 0) return true;
+    int64_t nc = ray_table_ncols(w->tbl), k = 0;
+    ray_t* col = nc ? ray_table_slot_idx(w->tbl, 0) : NULL;   /* as stored: not decoded */
+    if (!col || RAY_IS_ERR(col)) return false;
+    while (tbl_has_col(w->tbl, ray_sym_private(k))) k++;
+    ray_retain(w->tbl);
+    ray_t* t = ray_table_add_col(w->tbl, ray_sym_private(k), col);   /* a copy: the table is shared */
+    if (!t || RAY_IS_ERR(t)) { *err = t ? t : ray_error("oom", NULL); return false; }
+    ray_release(w->tbl);
+    w->tbl = t;
+    w->rows = ray_sym_private(k);
+    return true;
+}
+
+/* Is an aggregate in `e` handed a call that reads no column? */
+static bool if_twin_free_call(ray_t* e, ray_t* tbl, int depth) {
+    if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || !e->len) return false;
+    if (depth > 64) return true;
+    ray_t** el = (ray_t**)ray_data(e);
+    bool agg = e->len > 1 && is_agg_expr(e);
+    for (int64_t i = 0; i < e->len; i++)
+        if ((agg && i && !if_twin_plain(el[i]) && expr_reads_no_column(el[i], tbl)) || if_twin_free_call(el[i], tbl, depth + 1)) return true;
+    return false;
+}
 
 /* `e` with each `if` (if_twin_one) replaced by the arm it takes over the
  * rows `dict` keeps, owned; NULL when a condition is not fit to write in,
- * or raises.  *err: the query's error. */
-static ray_t* if_twin_taken(ray_t* e, ray_t* dict, ray_t* tbl, int64_t kid, unsigned plan, ray_t** err) {
+ * or raises.  *costly: an arm not taken aggregates a call that reads no
+ * column, which may take any memory.  *err: the query's error. */
+static ray_t* if_twin_taken(ray_t* e, ray_t* dict, ray_t* tbl, int64_t kid, unsigned plan, bool* costly, ray_t** err) {
     if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || !e->len || !if_twin_has_if(e)) { if (e) ray_retain(e); return e; }
     ray_t** el = (ray_t**)ray_data(e);
-    if (ray_is_cond_fn(walk_head_form(el[0]))) {
+    if (ray_is_cond_fn(walk_head_form(el[0])) && e->len > 2) {
         int64_t j = 1;
         for (; j + 1 < e->len; j += 2) {
-            if (if_twin_agg_fn(el[j], tbl, false, 0, err) || *err) return NULL;
-            ray_t* t = if_twin_alone(dict, tbl, kid, el[j], false, plan);
+            if (if_twin_agg_fn(el[j], tbl, false, true, 0, err) || *err) return NULL;
+            ray_t* t = if_twin_alone(dict, tbl, kid, el[j], -1, plan);
             if (!t || RAY_IS_ERR(t)) { if (t && !*err) *err = t; else if (t) ray_error_free(t); return NULL; }
             ray_t* c = t->type == RAY_TABLE ? ray_table_col(t, kid) : NULL;
             int alloc = 0;
@@ -40215,6 +40274,7 @@ static ray_t* if_twin_taken(ray_t* e, ray_t* dict, ray_t* tbl, int64_t kid, unsi
         }
         if (j >= e->len) return NULL;
         ray_t* a = el[j + 1 < e->len ? j + 1 : j];
+        for (int64_t i = 2; i < e->len; i += i + 2 < e->len ? 2 : 1) *costly |= el[i] != a && if_twin_free_call(el[i], tbl, 0);
         if (a) ray_retain(a);
         return a;
     }
@@ -40222,7 +40282,7 @@ static ray_t* if_twin_taken(ray_t* e, ray_t* dict, ray_t* tbl, int64_t kid, unsi
     if (!out || RAY_IS_ERR(out)) { if (!*err) *err = out ? out : ray_error("oom", NULL); return NULL; }
     ray_t** os = (ray_t**)ray_data(out);
     for (int64_t i = 1; i < out->len; i++) {
-        ray_t* a = if_twin_taken(os[i], dict, tbl, kid, plan, err);
+        ray_t* a = if_twin_taken(os[i], dict, tbl, kid, plan, costly, err);
         if (!a && os[i]) { ray_release(out); return NULL; }
         if (os[i]) ray_release(os[i]);
         os[i] = a;   /* owned */
@@ -40230,15 +40290,79 @@ static ray_t* if_twin_taken(ray_t* e, ray_t* dict, ray_t* tbl, int64_t kid, unsi
     return out;
 }
 
+static ray_t* query_value_literal(ray_t* v);
+
+/* The first if in `x` with a condition and an arm, borrowed; NULL: none */
+static ray_t* if_twin_first(ray_t* x) {
+    if (!if_twin_has_if(x)) return NULL;   /* a call, no deeper than that looks */
+    ray_t** el = (ray_t**)ray_data(x);
+    if (ray_is_cond_fn(walk_head_form(el[0]))) return x->len > 2 ? x : NULL;
+    ray_t* f = NULL;
+    for (int64_t i = 1; i < x->len && !f; i++) f = if_twin_first(el[i]);
+    return f;
+}
+
+/* Is the written form `x` the one value that stands on each row, which
+ * if_twin_shaped gives: an atom that is no name? */
+static bool if_twin_literal(const ray_t* x) { return x && x->type < 0 && (x->type != -RAY_SYM || (x->attrs & ATTR_QUOTED)); }
+
+/* The arm `t` (consumed) that `x` takes, in the shape x gives: t itself when
+ * it reads a column and both or neither give one value for each row; else its
+ * one value v.  For each row that is the literal v, beside a hidden output of
+ * the rows (if_twin_all); once, it is (if c v v), with the if and the
+ * condition x has.  So no name is written that x does not hold.  NULL when
+ * t raises or is no one value (a collection, a function), or x holds no if.  *err: the query's error. */
+static ray_t* if_twin_shaped(ray_t* t, ray_t* x, ray_t* dict, ray_t* tbl, int64_t kid, unsigned plan, ray_t** err) {
+    bool rows = expr_refs_row_column(x, tbl), trows = expr_refs_row_column(t, tbl);
+    if (!expr_reads_no_column(t, tbl) && rows == trows) return t;
+    if (trows) { ray_release(t); return NULL; }
+    ray_t* v = NULL;
+    if (expr_reads_no_column(t, tbl)) v = if_twin_value(t, err);   /* the direct call runs it too */
+    else {
+        ray_t* a = if_twin_alone(dict, tbl, kid, t, -1, plan);
+        ray_t* c = a && !RAY_IS_ERR(a) && a->type == RAY_TABLE ? ray_table_col(a, kid) : NULL;
+        int alloc = 0;
+        v = c && !RAY_IS_ERR(c) && ray_len(c) == 1 ? collection_elem(c, 0, &alloc) : NULL;
+        if (v && !RAY_IS_ERR(v) && !alloc) ray_retain(v);
+        if (a && RAY_IS_ERR(a)) *err = a; else if (a) ray_release(a);
+        if (v && RAY_IS_ERR(v)) { *err = v; v = NULL; }
+    }
+    ray_release(t);
+    ray_t* f = rows ? NULL : if_twin_first(x);
+    if (v && (v->type >= 0 || (!rows && !f))) { ray_release(v); v = NULL; }   /* a collection, as (til 4) gives, null or a function */
+    if (!v) return NULL;
+    ray_t* lit = query_value_literal(v);
+    if (!lit || RAY_IS_ERR(lit)) { *err = lit ? lit : ray_error("oom", NULL); return NULL; }
+    if (rows) return lit;
+    ray_t* out = ray_list_new(4);
+    for (int i = 0; i < 4 && out && !RAY_IS_ERR(out); i++) out = ray_list_append_take(out, i < 2 ? ((ray_t**)ray_data(f))[i] : lit);
+    ray_release(lit);
+    if (!out || RAY_IS_ERR(out)) { *err = out ? out : ray_error("oom", NULL); return NULL; }
+    return out;
+}
+
 /* The form to write for `x` (consumed), or NULL to leave the output as it
- * was.  With no function under an aggregate it is x.  With one only in an
- * arm not taken it is the arm taken, or x when that reads no column. */
-static ray_t* if_twin_form(ray_t* x, ray_t* dict, ray_t* tbl, int64_t kid, unsigned plan, ray_t** err) {
-    bool fn = if_twin_agg_fn(x, tbl, false, 0, err);
-    if (!fn && !*err) return x;
-    ray_t* t = *err ? NULL : if_twin_taken(x, dict, tbl, kid, plan, err);
-    bool fit = t && !*err && !if_twin_agg_fn(t, tbl, true, 0, err) && !*err;
-    if (fit && !expr_reads_no_column(t, tbl)) { ray_release(x); return t; }
+ * was.  With each aggregate in it fit, it is x, unless x raised (`raised`).
+ * Else, when those in the arm taken are fit, it is x if that runs no costly
+ * arm, or the arm taken in x's shape.  Without an if it is x, or NULL when
+ * that raised. */
+static ray_t* if_twin_form(ray_t* x, ray_t* dict, ray_t* tbl, int64_t kid, unsigned plan, bool raised, ray_t** err) {
+    if (!if_twin_has_if(x)) {
+        if (!raised) return x;
+        if (x) ray_release(x);
+        return NULL;
+    }
+    if (!raised && !if_twin_agg_fn(x, tbl, false, false, 0, err) && !*err) return x;
+    bool costly = raised;
+    ray_t* t = *err ? NULL : if_twin_taken(x, dict, tbl, kid, plan, &costly, err);
+    bool fit = t && !*err && !if_twin_agg_fn(t, tbl, true, true, 0, err) && !*err;
+    if (fit && !expr_reads_no_column(t, tbl) && !expr_refs_row_column(t, tbl) == !expr_refs_row_column(x, tbl)) { ray_release(x); return t; }
+    if (fit && costly) {
+        t = if_twin_shaped(t, x, dict, tbl, kid, plan, err);
+        if (!t && !raised && !*err) return x;   /* no one value: the written form, as ever */
+        ray_release(x);
+        return t;
+    }
     if (t) ray_release(t);
     if (fit) return x;
     ray_release(x);
@@ -40304,21 +40428,40 @@ static ray_t* if_twin_run(ray_t* engine, unsigned plan) {
     return r;
 }
 
-/* The select `base` with each output `xs` holds written so, run once */
-static ray_t* if_twin_all(ray_t* base, ray_t* keys, ray_t** xs, int64_t nd, unsigned plan) {
+/* The select `base` with each output `xs` holds written so, run once.  With a
+ * literal among them the rows themselves are an output too, under their
+ * private id, left out of the answer: a program can spell any other name. */
+static ray_t* if_twin_all(ray_t* base, ray_t* keys, ray_t** xs, int64_t nd, if_twin_tbl_t* w, unsigned plan) {
     ray_t* engine = base;
     ray_retain(engine);
-    for (int64_t i = 0; i < nd && !RAY_IS_ERR(engine); i++)
+    bool rows = false;
+    for (int64_t i = 0; i < nd && !RAY_IS_ERR(engine); i++) {
         if (xs[i]) engine = if_twin_put(engine, sym_cell_runtime_id(keys, i), xs[i]);
+        rows |= if_twin_literal(xs[i]);
+    }
+    ray_t* err = NULL;
+    if (rows && !RAY_IS_ERR(engine)) {
+        if (!if_twin_rows(w, &err)) { ray_release(engine); return err; }   /* no column: no rows */
+        engine = if_twin_put(engine, select_clause_ids()[0], w->tbl);
+        ray_t* s = RAY_IS_ERR(engine) ? NULL : ray_sym(w->rows);
+        if (s && !RAY_IS_ERR(s)) { engine = if_twin_put(engine, w->rows, s); ray_release(s); }
+        else if (s) { ray_release(engine); engine = s; }
+    }
     if (RAY_IS_ERR(engine)) return engine;
     ray_t* r = if_twin_run(engine, plan);
     ray_release(engine);
-    return r;
+    if (!rows || !r || RAY_IS_ERR(r) || r->type != RAY_TABLE) return r;
+    ray_t* out = ray_table_new(ray_table_ncols(r));
+    for (int64_t c = 0; c < ray_table_ncols(r) && out && !RAY_IS_ERR(out); c++)
+        if (ray_table_col_name(r, c) != w->rows) out = ray_table_add_col(out, ray_table_col_name(r, c), ray_table_slot_idx(r, c));
+    ray_release(r);
+    return out ? out : ray_error("oom", NULL);
 }
 
 /* The output `x` named `kid` as the one output over the rows `dict` reads,
- * or after a column of `tbl` (`beside`): its table, NULL when it raises. */
-static ray_t* if_twin_alone(ray_t* dict, ray_t* tbl, int64_t kid, ray_t* x, bool beside, unsigned plan) {
+ * or after the column `beside` of `tbl` (-1: none), an if_twin_rows id: its
+ * table, NULL when it raises. */
+static ray_t* if_twin_alone(ray_t* dict, ray_t* tbl, int64_t kid, ray_t* x, int64_t beside, unsigned plan) {
     const int64_t* rid = select_clause_ids();
     ray_t* where = dict_get(dict, "where");
     ray_t* kv = ray_sym_vec_new(RAY_SYM_W64, 4);
@@ -40326,14 +40469,10 @@ static ray_t* if_twin_alone(ray_t* dict, ray_t* tbl, int64_t kid, ray_t* x, bool
     int64_t nk = 0;
     bool good = kv && !RAY_IS_ERR(kv) && vl && !RAY_IS_ERR(vl) && split_push(kv, &vl, &nk, rid[0], tbl) &&
                 (!where || split_push(kv, &vl, &nk, rid[1], where));
-    /* a column under its own name, which hides nothing */
-    for (int64_t c = 0; good && beside && c < ray_table_ncols(tbl); c++) {
-        int64_t id = ray_table_col_name(tbl, c);
-        if (id == kid) continue;
-        ray_t* col = ray_sym(id);
-        good = col && !RAY_IS_ERR(col) && split_push(kv, &vl, &nk, id, col);
-        if (col) ray_release(col);
-        break;
+    if (good && beside >= 0) {
+        ray_t* col = ray_sym(beside);
+        good = col && !RAY_IS_ERR(col) && split_push(kv, &vl, &nk, beside, col);
+        if (col) { if (RAY_IS_ERR(col)) ray_error_free(col); else ray_release(col); }
     }
     good = good && split_push(kv, &vl, &nk, kid, x);
     if (!good) {
@@ -40347,6 +40486,46 @@ static ray_t* if_twin_alone(ray_t* dict, ray_t* tbl, int64_t kid, ray_t* x, bool
     ray_release(d);
     return r;
 }
+
+#ifdef DEBUG
+/* Test seam (cow/if_twin_forms): hands `form` to each function of the
+ * rewrite, over `tbl`, whatever it is.  How many made a form of it; -1: one
+ * that must give it back, or leave it, did not. */
+int ray_if_twin_forms_for_test(ray_t* form, ray_t* tbl) {
+    ray_t* dict = ray_dict_new(ray_sym_vec_new(RAY_SYM_W64, 1), ray_list_new(1));
+    if (!dict || RAY_IS_ERR(dict)) return -1;
+    dict = if_twin_put(dict, select_clause_ids()[0], tbl);
+    if (RAY_IS_ERR(dict)) return -1;
+    int64_t kid = ray_sym_intern("r", 1);
+    int made = 0;
+    bool call = if_twin_is_call(form), has = if_twin_has_if(form), found = false, costly = false;
+    if_twin_frames_t fr = if_twin_frames();
+    (void)if_twin_candidate(form, &fr, 0);
+    (void)if_twin_own_agg(form, 0);
+    (void)if_twin_one(form, tbl, 0, &found);
+    (void)if_twin_arm(form, tbl);
+    (void)if_twin_holds_fn(form, 0);
+    (void)if_twin_named_fn(form, tbl);
+    (void)if_twin_reads_fn(form, tbl, 0);
+    (void)if_twin_plain(form);
+    (void)if_twin_free_call(form, tbl, 0);
+    ray_t* err = NULL;
+    for (int run = 0; run < 2; run++) { (void)if_twin_agg_fn(form, tbl, true, run, 0, &err); (void)if_twin_arg_fit(form, tbl, run, &err); }
+    bool ok = (call || !has) && (has || (!found && !if_twin_first(form)));
+    for (int k = 0; k < 4 && !err; k++) {
+        if (form) ray_retain(form);
+        ray_t* x = k == 0 ? if_twin_taken(form, dict, tbl, kid, 0, &costly, &err)
+                 : k == 3 ? (form ? if_twin_shaped(form, form, dict, tbl, kid, 0, &err) : NULL)
+                 : if_twin_form(form, dict, tbl, kid, 0, k == 2, &err);
+        if (k == 0 && form) ray_release(form);   /* not consumed */
+        if (!has && k < 3 && x != (k == 2 ? NULL : form)) ok = false;
+        if (x) { made++; if (RAY_IS_ERR(x)) ok = false; else ray_release(x); }
+    }
+    if (err) { ok = ok && strcmp(ray_err_code(err), "oom") == 0; ray_error_free(err); }
+    ray_release(dict);
+    return ok ? made : -1;
+}
+#endif
 
 /* The keyless select `dict` over `tbl`, about to be evaluated row by row,
  * with each output that calls a helper whose if is one value of the rows
@@ -40368,15 +40547,19 @@ static ray_t* select_if_twins_run(ray_t* dict, ray_t* tbl, unsigned plan) {
         if (kid != rid[0] && !query_expr_effect_free(vs[i])) return NULL;
     }
     ray_t* hdr = NULL;
-    ray_t** xs = (ray_t**)scratch_alloc(&hdr, (size_t)nd * sizeof(ray_t*));
+    ray_t** xs = (ray_t**)scratch_alloc(&hdr, (size_t)nd * (sizeof(ray_t*) + sizeof(bool)));
     if (!xs) return ray_error("oom", NULL);
+    bool* red = (bool*)(xs + nd);   /* a form if_twin_form made of it, which it is not handed again */
     ray_t* r = NULL;
     ray_t* base = dict;
     ray_retain(base);
     base = if_twin_put(base, rid[0], tbl);
     if_twin_frames_t fr = if_twin_frames();
+    if_twin_tbl_t w = { tbl, -1 };
+    ray_retain(tbl);
     for (int64_t i = 0; i < nd; i++) {
         xs[i] = NULL;
+        red[i] = false;
         if (select_clause_key(rid, sym_cell_runtime_id(keys, i)) ||
             !vs[i] || vs[i]->type != RAY_LIST || (vs[i]->attrs & ATTR_QUOTED) || !vs[i]->len || !if_twin_candidate(vs[i], &fr, 0)) continue;
         if (if_twin_own_agg(vs[i], 0) || expr_nests_helper_agg_sj(vs[i], tbl, -1)) continue;
@@ -40391,32 +40574,49 @@ static ray_t* select_if_twins_run(ray_t* dict, ray_t* tbl, unsigned plan) {
                    * arm reads a column; the helper gives the arm taken */
                   (ray_table_nrows(tbl) == 0 && expr_refs_row_column(x, tbl)) ||
                   if_twin_captured(x, keys, vs, i, rid, 0))) { ray_release(x); x = NULL; }
-        if (x && !r) x = if_twin_form(x, dict, tbl, sym_cell_runtime_id(keys, i), plan, &r);
+        if (x && !r) {
+            ray_retain(x);   /* so that another form is another block */
+            ray_t* f = if_twin_form(x, dict, tbl, sym_cell_runtime_id(keys, i), plan, false, &r);
+            red[i] = f != x;
+            ray_release(x);
+            x = f;
+        }
         xs[i] = x;
         nx += x != NULL;
     }
     if (RAY_IS_ERR(base)) { if (r) ray_error_free(base); else r = base; base = NULL; }
     if (nx && base && !r) {
-        r = if_twin_all(base, keys, xs, nd, plan);
-        /* one of several raises: each is asked on its own, once, and the
-         * select run with those that answer; when that raises too, a
-         * collection of one standing beside rows, each is asked once more
-         * beside a column.  So n such outputs cost 2n selects of one
-         * output and three of them all, at most. */
-        for (int beside = 0; beside < 2 && !r && nx > 1; beside++) {
-            int64_t kept = 0;
+        r = if_twin_all(base, keys, xs, nd, &w, plan);
+        /* Something raises.  First each written output is asked alone.  One
+         * that answers stays as it is, so it answers alike whatever is
+         * beside it.  One that raises may have run an arm it does not take:
+         * it is the arm taken alone, once (`red`), and not read cell by
+         * cell, its condition an aggregate of one cell (#2342); else it is
+         * left as the query has it.  Then, when that raises too, a
+         * collection of one standing beside rows, each is asked beside a
+         * column.  The select runs again only when an output changed: at
+         * most 2n selects of one output and three of them all. */
+        for (int beside = 0; beside < 2 && !r && nx > beside; beside++) {
+            if (beside && !if_twin_rows(&w, &r)) break;
+            bool changed = false;
             for (int64_t i = 0; i < nd && !r; i++) {
                 if (!xs[i]) continue;
-                ray_t* t = if_twin_alone(dict, tbl, sym_cell_runtime_id(keys, i), xs[i], beside, plan);
-                if (t && RAY_IS_ERR(t)) r = t;
-                else if (t) { ray_release(t); kept++; }
-                else { ray_release(xs[i]); xs[i] = NULL; }
+                int64_t kid = sym_cell_runtime_id(keys, i);
+                ray_t* t = if_twin_alone(dict, w.tbl, kid, xs[i], beside ? w.rows : -1, plan);
+                if (t && RAY_IS_ERR(t)) { r = t; break; }
+                if (t) { ray_release(t); continue; }
+                changed = true;
+                ray_t* x = xs[i];
+                xs[i] = NULL;
+                if (beside || red[i]) ray_release(x);
+                else { xs[i] = if_twin_form(x, dict, tbl, kid, plan, true, &r); red[i] = true; }
+                nx -= !xs[i];
             }
-            nx = kept;
-            if (!r && nx) r = if_twin_all(base, keys, xs, nd, plan);
+            if (!r && nx && changed) r = if_twin_all(base, keys, xs, nd, &w, plan);
         }
     }
     if (base) ray_release(base);
+    ray_release(w.tbl);
     for (int64_t i = 0; i < nd; i++) if (xs[i]) ray_release(xs[i]);
     scratch_free(hdr);
     return r;
@@ -49683,6 +49883,7 @@ by_dict_done:
                          * source schema so prior aliases cannot capture free
                          * names; actual arguments still evaluate in tbl. */
                         int inline_budget = 1024;
+                        ray_t* pre_err = NULL;
                         bool was_alias = g_inline_alias;
                         g_inline_alias = true;
                         expanded = !(reduced ? query_expr_has_helper(expr) : has_helper) || query_expr_effect_free(expr)
@@ -49701,13 +49902,15 @@ by_dict_done:
                             /* the body as written in place, unfolded, is kept
                              * for select_fallback_empty_col to read (#2134) */
                             if (r2 && !RAY_IS_ERR(r2)) { expanded_src = expanded; expanded = r2; }
+                            else if (r2 && (strcmp(ray_err_code(r2), "oom") == 0 || strcmp(ray_err_code(r2), "cancel") == 0)) pre_err = r2;   /* the query's */
                             else if (r2) ray_error_free(r2);
                         }
                         expr = expanded;
                         ray_t* eval_tbl = scope.table;
                         /* A helper may expose a collection concat that must
                          * consume its complete operands, just like inline. */
-                        if (!eval_tbl || RAY_IS_ERR(eval_tbl)) {
+                        if (RAY_UNLIKELY(pre_err != NULL)) col = pre_err;
+                        else if (!eval_tbl || RAY_IS_ERR(eval_tbl)) {
                             col = eval_tbl ? eval_tbl : ray_error("oom", NULL);
                             scope.owned = false;
                         } else {
