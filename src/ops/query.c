@@ -20550,22 +20550,194 @@ static bool if_cond_names_column(ray_t* e, ray_t* tbl) {
  * takes saw one cell, so (if (> (count i) 2) (til 4) i) gave a copy of
  * [0 1 2 3] per row and (if true (reverse i) i) gave i.  It is the
  * update's value for the expression (update_eval_on_impl), so the two
- * agree.  Only an expression without an effect, whose value has one cell
- * per row; NULL for any other, or an error, which leaves it to the
- * per-row pass. */
+ * agree.  Without an effect, only a value with one cell per row; NULL for
+ * any other, or an error, which leaves it to the per-row pass.  With one,
+ * the expression is read once, so its effect runs once, as in the update
+ * (#2152): one value is spread over the rows, a value of another length
+ * raises length as the update does when the arm it takes, with the
+ * expression around it, reads a column (rw_if_taken), and is each row's
+ * value when it reads none, as the per-row pass gives it; an error is the
+ * select's. */
+static ray_t* select_fallback_broadcast(ray_t* v, int64_t n);
+
+/* Which arm each `if` of an expression took is noted while it is evaluated,
+ * once (#2152): an arm's effect may change what a condition reads, so no
+ * condition is read again after.  Each arm is written (took i arm), a
+ * special form that sets the `ran` of record i and evaluates the arm. */
+typedef struct { int64_t at, arm, ran; } rw_took_t;   /* the `if`, by its address; the arm's index in it */
+enum { RW_TOOK_N = sizeof(rw_took_t) / sizeof(int64_t) };
+static _Thread_local ray_t* g_rw_took;                /* rw_took_t over an I64 vector */
+
+static ray_t* rw_took_fn(ray_t** args, int64_t n) {
+    if (n != 2 || !g_rw_took) return ray_error("domain", "if: an arm outside its query");
+    ((rw_took_t*)ray_data(g_rw_took))[args[0]->i64].ran = 1;
+    return ray_eval(args[1]);
+}
+
+/* Not entered: a quoted form and a lambda literal, which a call compiles */
+static bool rw_took_opaque(ray_t* e, int depth) {
+    if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len < 2 || depth > 32) return true;
+    ray_t* h = ((ray_t**)ray_data(e))[0];
+    return h && h->type == -RAY_SYM && (h->i64 == ray_sym_intern("fn", 2) || h->i64 == ray_sym_intern("quote", 5));
+}
+
+/* `e` with the arms of each `if` in it (rw_if_kind) written so, their
+ * records appended to *recs.  A new reference; NULL when out of memory. */
+static ray_t* rw_took_write(ray_t* e, ray_t* tbl, int depth, ray_t* took, ray_t** recs) {
+    if (rw_took_opaque(e, depth)) { if (e) ray_retain(e); return e; }
+    ray_t** es = (ray_t**)ray_data(e);
+    bool is_if = rw_if_kind(e, tbl) != 0;
+    ray_t* out = ray_list_new((int32_t)e->len);
+    for (int64_t i = 0; i < e->len && out && !RAY_IS_ERR(out); i++) {
+        ray_t* c = i == 0 ? (ray_retain(es[0]), es[0]) : rw_took_write(es[i], tbl, depth + 1, took, recs);
+        if (c && is_if && i > 0 && (!(i & 1) || i == e->len - 1)) {
+            rw_took_t r = { (int64_t)(uintptr_t)e, i, 0 };
+            ray_t* id = ray_i64((*recs)->len / RW_TOOK_N);
+            ray_t* v = ray_vec_append_raw_take(*recs, &r, RW_TOOK_N);
+            *recs = v && !RAY_IS_ERR(v) ? v : NULL;
+            if (v && !*recs) ray_error_free(v);
+            ray_t* w = ray_list_new(3);
+            ray_t* part[3] = { took, id, c };
+            for (int k = 0; k < 3 && w && !RAY_IS_ERR(w); k++)
+                if (part[k] && !RAY_IS_ERR(part[k])) w = ray_list_append_take(w, part[k]);
+            if (id && !RAY_IS_ERR(id)) ray_release(id); else if (id) ray_error_free(id);
+            ray_release(c);
+            c = w && !RAY_IS_ERR(w) && w->len == 3 && *recs ? w : NULL;
+            if (!c && w) { if (RAY_IS_ERR(w)) ray_error_free(w); else ray_release(w); }
+        }
+        if (!c) { ray_release(out); return NULL; }
+        out = ray_list_append_take(out, c);
+        ray_release(c);
+        if (!*recs) { if (out && !RAY_IS_ERR(out)) ray_release(out); return NULL; }
+    }
+    if (!out || RAY_IS_ERR(out)) { if (out) ray_error_free(out); return NULL; }
+    out->attrs = e->attrs;
+    return out;
+}
+
+/* `e` with each `if` in it written as the arm it took, by the records of
+ * its evaluation: whether that arm reads a column decides whether the
+ * expression's value is the same for every row.  0 for an `if` that did
+ * not run; one that took several arms, in a loop, stays whole.  A new
+ * reference; NULL when out of memory. */
+static ray_t* rw_if_taken(ray_t* e, ray_t* tbl, int depth, ray_t* recs) {
+    if (rw_took_opaque(e, depth)) { if (e) ray_retain(e); return e; }
+    ray_t** es = (ray_t**)ray_data(e);
+    if (rw_if_kind(e, tbl)) {
+        const rw_took_t* r = (const rw_took_t*)ray_data(recs);
+        int64_t arm = 0, ran = 0;
+        for (int64_t i = 0; i < recs->len / RW_TOOK_N; i++)
+            if (r[i].at == (int64_t)(uintptr_t)e && r[i].ran) { ran += arm != r[i].arm; arm = r[i].arm; }
+        if (ran == 1) return rw_if_taken(es[arm], tbl, depth + 1, recs);
+        if (!ran) return ray_i64(0);
+        ray_retain(e);
+        return e;
+    }
+    ray_t* out = ray_list_new((int32_t)e->len);
+    for (int64_t i = 0; i < e->len && out && !RAY_IS_ERR(out); i++) {
+        ray_t* c = i == 0 ? (ray_retain(es[0]), es[0]) : rw_if_taken(es[i], tbl, depth + 1, recs);
+        if (!c || RAY_IS_ERR(c)) { if (c) ray_error_free(c); ray_release(out); return NULL; }
+        out = ray_list_append_take(out, c);
+        ray_release(c);
+    }
+    if (!out || RAY_IS_ERR(out)) { if (out) ray_error_free(out); return NULL; }
+    out->attrs = e->attrs;
+    return out;
+}
+
+/* Can `e` read a column of `tbl`: does it, a lambda literal in it or the
+ * body of a helper it names hold a column's name, quoted or not, or a call
+ * that reads by a name made as it runs?  Said of what is 32 levels down. */
+static bool rw_may_read_column(ray_t* e, ray_t* tbl, int depth) {
+    if (!e) return false;
+    if (depth > 32) return true;
+    if (e->type == -RAY_SYM) {
+        if (tbl_has_col(tbl, e->i64) || ray_sym_is_dotted(e->i64)) return true;
+        ray_t* f = e->attrs & ATTR_QUOTED ? NULL : ray_env_get_head(e->i64);
+        if (f && f->type >= RAY_UNARY && f->type <= RAY_VARY) {
+            const char* nm = ray_fn_name(f);
+            return strcmp(nm, "eval") == 0 || strcmp(nm, "resolve") == 0 || strcmp(nm, "env") == 0 || strcmp(nm, "get") == 0;
+        }
+        return f && f->type == RAY_LAMBDA && rw_may_read_column(f, tbl, depth + 1);
+    }
+    if (e->type == RAY_LAMBDA) {
+        /* what a closure captured is data, but for a function it may call */
+        ray_t* cv = LAMBDA_CLOSURE(e) && LAMBDA_CLOSURE(e)->type == RAY_DICT ? ray_dict_vals(LAMBDA_CLOSURE(e)) : NULL;
+        for (int64_t i = 0; cv && cv->type == RAY_LIST && i < cv->len; i++) {
+            ray_t* c = ((ray_t**)ray_data(cv))[i];
+            if (c && c->type == RAY_LAMBDA && rw_may_read_column(c, tbl, depth + 1)) return true;
+        }
+        return rw_may_read_column(LAMBDA_BODY(e), tbl, depth + 1);
+    }
+    if (e->type == RAY_SYM) {
+        for (int64_t i = 0; i < e->len; i++) if (tbl_has_col(tbl, sym_cell_runtime_id(e, i))) return true;
+        return false;
+    }
+    if (e->type == RAY_DICT) return rw_may_read_column(ray_dict_keys(e), tbl, depth + 1) || rw_may_read_column(ray_dict_vals(e), tbl, depth + 1);
+    for (int64_t i = 0; e->type == RAY_LIST && i < e->len; i++)
+        if (rw_may_read_column(((ray_t**)ray_data(e))[i], tbl, depth + 1)) return true;
+    return false;
+}
+
 static __attribute__((noinline, cold)) ray_t* select_if_one_whole(ray_t* expr, ray_t* tbl, int64_t nrows) {
     if (if_cond_names_column(expr, tbl) || !rw_has_if(expr, tbl, 0) ||
-        update_if_reads_row(expr, tbl, 0) || !rw_pure(expr, tbl, 0)) return NULL;
+        update_if_reads_row(expr, tbl, 0)) return NULL;
+    bool pure = rw_pure(expr, tbl, 0);
     /* whole columns, also inside a nested select one of whose outer
      * select's outputs is being read row by row */
+    ray_t* recs = NULL;
+    ray_t* read = expr;
+    if (!pure) {
+        /* named `do`, whose value is its last form's, as the arm's is */
+        ray_t* took = ray_fn_vary("do", RAY_FN_SPECIAL_FORM, rw_took_fn);
+        recs = ray_vec_new(RAY_I64, 4 * RW_TOOK_N);
+        if (recs && RAY_IS_ERR(recs)) { ray_error_free(recs); recs = NULL; }
+        read = recs && took && !RAY_IS_ERR(took) ? rw_took_write(expr, tbl, 0, took, &recs) : NULL;
+        if (took && !RAY_IS_ERR(took)) ray_release(took); else if (took) ray_error_free(took);
+        if (!read) { if (recs) ray_release(recs); return ray_error("oom", NULL); }
+    }
     int64_t aqr = g_active_query_row;
+    ray_t* outer = g_rw_took;
     g_active_query_row = -1;
-    ray_t* v = update_eval_on_impl(tbl, expr, false, NULL, NULL);
+    g_rw_took = recs;
+    ray_t* v = update_eval_on_impl(tbl, read, false, NULL, NULL);
+    g_rw_took = outer;
     g_active_query_row = aqr;
-    if (v && RAY_IS_ERR(v)) { rw_swallow(v); return NULL; }
-    if (v && (ray_is_vec(v) || v->type == RAY_LIST) && v->len == nrows) return v;
-    if (v) ray_release(v);
-    return NULL;
+    if (pure) {
+        if (v && RAY_IS_ERR(v)) { rw_swallow(v); return NULL; }
+        if (v && (ray_is_vec(v) || v->type == RAY_LIST) && v->len == nrows) return v;
+        if (v) ray_release(v);
+        return NULL;
+    }
+    ray_release(read);
+    bool row_each = v && !RAY_IS_ERR(v) && (ray_is_vec(v) || v->type == RAY_LIST) && v->len == nrows;
+    /* null and a function are no typed atom: one in each row's cell, below */
+    bool boxed = v && !RAY_IS_ERR(v) && ray_is_atom(v) && v->type >= 0;
+    if (!v || RAY_IS_ERR(v) || (ray_is_atom(v) && !boxed) || row_each) {
+        ray_release(recs);
+        return !v ? ray_error("oom", NULL) : RAY_IS_ERR(v) || row_each ? v : select_fallback_broadcast(v, nrows);
+    }
+    ray_t* body = boxed ? NULL : rw_if_taken(expr, tbl, 0, recs);
+    ray_release(recs);
+    if (body && RAY_IS_ERR(body)) { ray_error_free(body); body = NULL; }
+    /* a helper is read as written in place, its statements first, where
+     * it can be (query_inline_lead_effects): its body shows what it reads */
+    ray_t* inl = body ? query_inline_lead_effects(body, tbl) : NULL;
+    if (inl && !RAY_IS_ERR(inl)) { ray_release(body); body = inl; }
+    else if (inl) ray_error_free(inl);
+    bool reads = !boxed && (!body || (!expr_reads_no_column(body, tbl) && rw_may_read_column(body, tbl, 0)));
+    if (body) ray_release(body);
+    if (reads) {
+        int64_t len = ray_len(v);
+        ray_release(v);
+        return ray_error("length", "select: an if with an effect gives %lld values for %lld rows",
+                         (long long)len, (long long)nrows);
+    }
+    ray_t* out = ray_list_new((int32_t)nrows);
+    if (!out) out = ray_error("oom", NULL);
+    for (int64_t r = 0; r < nrows && !RAY_IS_ERR(out); r++) out = ray_list_append_take(out, v);
+    ray_release(v);
+    return out;
 }
 
 /* Does the call `e` name a column of `tbl` among its arguments, or theirs,
