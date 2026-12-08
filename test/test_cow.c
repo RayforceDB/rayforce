@@ -442,6 +442,81 @@ static int take_sweep_one(const char* q, bool text) {
     return ooms;
 }
 
+/* q raises `code`, with no allocation failing, and keeps nothing: its
+ * second run is traced (the first warms what a run caches). */
+static bool raise_keeps_nothing(const char* q, const char* code) {
+    ray_t* parsed = ray_parse(q);
+    if (!parsed || RAY_IS_ERR(parsed)) return false;
+    bool ok = true;
+    for (int run = 0; run < 2 && ok; run++) {
+        ray_heap_gc();
+        bool traced = run && ray_mem_trace_begin();
+        ray_clear_error_trace();
+        ray_raise_clear();
+        ray_t* got = ray_eval(parsed);
+        ray_eval_request_end();
+        ok = got && RAY_IS_ERR(got) && strcmp(ray_err_code(got), code) == 0;
+        if (!ok) fprintf(stderr, "  %s: %s, not %s\n", q, got && RAY_IS_ERR(got) ? ray_err_code(got) : "an answer", code);
+        if (got && RAY_IS_ERR(got)) ray_error_free(got); else if (got) ray_release(got);
+        ray_clear_error_trace();
+        ray_heap_gc();
+        ray_mem_trace_t tr = {0};
+        if (traced) ray_mem_trace_end(&tr);
+        if (ok && tr.net_bytes != 0) {
+            fprintf(stderr, "  %s: %lld bytes kept\n", q, (long long)tr.net_bytes);
+            ok = false;
+        }
+    }
+    ray_release(parsed);
+    return ok;
+}
+
+/* An output that calls around an aggregate under by: is rewritten before
+ * it is evaluated; a failed allocation anywhere in the query answers `oom`
+ * and keeps nothing of the rewrite, and neither does a query that raises
+ * after the rewrite: the select's owned references hold it (#2257). */
+static test_result_t test_cow_by_compound_fail(void) {
+    static const char* const setup[] = {
+        "(set T8 (table [v g h] (list [1 2 3 4 5 6] [1 1 2 2 3 3] ['a 'b 'a 'a 'b 'b])))",
+        "(set in8 (fn [x] (let y (neg x)) (+ y 1)))",
+        "(set pl8 (fn [x] (+ (in8 x) ((fn [z] (neg z)) x))))",
+        "(set hh8 (fn [x y] (pl8 (- x y))))",
+    };
+    for (size_t i = 0; i < sizeof setup / sizeof *setup; i++) {
+        ray_t* r = ray_eval_str(setup[i]);
+        TEST_ASSERT(r && !RAY_IS_ERR(r), "setup");
+        ray_release(r);
+    }
+    static const char* const qs[] = {
+        "(select {r: (neg (sum v)) from: T8 by: g})",
+        "(select {r: (pl8 (sum v)) from: T8 by: g})",
+        "(select {r: (+ (neg (sum v)) (abs (max v))) from: T8 by: g})",
+        "(select {r: (neg (sum v)) s: (pl8 (max v)) from: T8 by: g})",
+        "(select {a: (sum v) c: v r: (neg (sum v)) s: (pl8 (max v)) from: T8 by: g})",
+        "(select {r: (neg (sum v)) from: T8 by: g desc: r take: 2})",
+        "(select {r: (neg (sum v)) s: (pl8 (max v)) from: T8 by: [g h]})",
+        "(select {r: (+ (neg (sum v)) (pl8 (count v))) s: (hh8 (sum v) (avg v)) from: T8 by: g})",
+        "(select {r: (neg (sum v)) from: (select {v: v g: g from: T8 where: (> v 1)}) by: g})",
+        "(update {r: (neg (sum v)) from: T8 by: g})",
+        "(select {r: (neg (sum v)) from: T8 where: (> v 1) by: g})",
+        "(select {s: (- (max v) (min v)) from: T8 where: (> v 1) by: g})",
+        "(select {r: (neg (sum v)) s: (pl8 (max v)) from: T8 where: (> v 1) by: g})",
+        "(select {r: (neg (sum v)) s: (hh8 (max v) (min v)) from: T8 where: (> v 1) by: g})",
+    };
+    for (size_t i = 0; i < sizeof qs / sizeof *qs; i++)
+        TEST_ASSERT_FMT(take_sweep_one(qs[i], false) > 0, "%s: an allocation failure answered other than the answer or oom keeping nothing", qs[i]);
+    static const struct { const char* q; const char* code; } raising[] = {
+        { "(select {r: (neg (sum v)) from: T8 where: (> nosuch 1) by: g})", "schema" },
+        { "(select {r: (neg (sum v)) from: T8 by: g take: 'x})", "domain" },
+        { "(select {r: (neg (sum v)) s: (top v 0) from: T8 by: g})", "range" },
+    };
+    for (size_t i = 0; i < sizeof raising / sizeof *raising; i++)
+        TEST_ASSERT_FMT(raise_keeps_nothing(raising[i].q, raising[i].code), "%s: not %s keeping nothing", raising[i].q, raising[i].code);
+    ray_t* z = ray_eval_str("(do (set T8 0) (set in8 0) (set pl8 0) (set hh8 0))");
+    if (z && !RAY_IS_ERR(z)) ray_release(z);
+    PASS();
+}
+
 /* The consuming `_take` writes in the overwrite form (#1864), a site of
  * each file that has one and that a query reaches: on a failure the input
  * is released, never kept, and the answer is the answer or `oom`. */
@@ -660,6 +735,7 @@ const test_entry_t cow_entries[] = {
     { "cow/table_add_col_fail", test_cow_table_add_col_fail, cow_rt_setup, cow_rt_teardown },
     { "cow/assert_fact_fail", test_cow_assert_fact_fail, cow_rt_setup, cow_rt_teardown },
     { "cow/take_sites_fail", test_cow_take_sites_fail, cow_rt_setup, cow_rt_teardown },
+    { "cow/by_compound_fail", test_cow_by_compound_fail, cow_rt_setup, cow_rt_teardown },
     { "cow/take_forms_fail", test_cow_take_forms_fail, cow_setup, cow_teardown },
     { "cow/insert_inplace_fail", test_cow_insert_inplace_fail, cow_rt_setup, cow_rt_teardown },
 #endif
