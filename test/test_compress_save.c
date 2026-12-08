@@ -5195,6 +5195,85 @@ static test_result_t test_select_parted_in_by_where_prunes(void) {
     PASS();
 }
 
+/* Under by:, an aggregate of an atom's membership in a column prunes the
+ * partitions its where: rules out, as the plain aggregate does (#2304):
+ * one prune run of the select, two partitions dropped for one kept date.
+ * A percentile's row check (#2293) then asks its where: of the pruned
+ * table and drops its stand-in partition: a second run.  A membership
+ * query_in_by does not read per group (a probability given by a name, a
+ * membership inside arithmetic) prunes as before, none.  So does one
+ * whose atom may read the table's row count (an aggregate of a global
+ * vector: as long as the table, it answers; as long as the pruned table,
+ * it raises length, as dev does), and one beside an output reading a
+ * global vector; an aggregate of a column prunes.  Each answer, or error,
+ * equals the select with pruning off, (or false p p), and the flat
+ * table's. */
+static test_result_t test_select_parted_in_by_prunes(void) {
+    static const struct { const char* pred; const char* by; const char* outputs; uint64_t runs, pruned; } cases[] = {
+        { "(== date 2024.01.02)", "act", "s:(sum (in 7 g))", 1, 2 },
+        { "(== date 2024.01.02)", "act", "s:(med (in 7 g))", 1, 2 },
+        { "(== date 2024.01.02)", "act", "s:(percentile (in 7 g) 50)", 2, 3 },
+        { "(== date 2024.01.02)", "act", "s:(count (in 9 g)) t:(avg (not-in 8 g))", 1, 2 },
+        { "(== date 2024.01.02)", "g", "s:(sum (in 'New act)) m:(sum qty)", 1, 2 },
+        { "(>= date 2024.01.02)", "act", "s:(sum (in 7 g)) f:(first (in 8 g))", 1, 1 },
+        { "(and (== date 2024.01.03) (> x 0))", "act", "s:(max (in 9 g))", 1, 2 },
+        { "(== date 2024.01.02)", "act", "s:(sum (in 7 g)) p:(percentile (in 7 g) _pm_pp)", 0, 0 },
+        { "(== date 2024.01.02)", "act", "s:(sum (+ 1 (in 7 g)))", 0, 0 },
+        { "(== date 2024.01.02)", "act", "s:(sum (in (max g) g))", 1, 2 },
+        { "(== date 2024.01.02)", "act", "s:(sum (in (max _pm_w) g))", 0, 0 },
+        { "(== date 2024.01.02)", "act", "s:(sum (in (max _pm_w2) g))", 0, 0 },
+        { "(== date 2024.01.02)", "act", "s:(sum (in 7 g)) w:(sum (+ x _pm_w))", 0, 0 },
+    };
+    char root[256];
+    snprintf(root, sizeof root, "%s/in_by_prunes", ray_test_tmp(CS_TMP));
+    if (!pdb_mix_bind(root, false)) { pdb_mix_unbind(); FAIL("parted fixture"); }
+    ray_t* pp = ray_eval_str("(set _pm_pp 50)");
+    drop_out(pp);
+    /* a global vector as long as the table, and one as long as the table
+     * pruned to the kept date with its stand-in row */
+    pp = ray_eval_str("(set _pm_w (til (count _pm_f)))");
+    drop_out(pp);
+    pp = ray_eval_str("(set _pm_w2 (til (+ 1 (count (select {from: _pm_f where: (== date 2024.01.02)})))))");
+    drop_out(pp);
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        char key[32], q[512], ref[768], flat[512];
+        snprintf(key, sizeof key, "'%s", cases[i].by);
+        snprintf(q, sizeof q, "(xasc (select {from:_pm_p where:%s by:%s %s}) %s)",
+                 cases[i].pred, cases[i].by, cases[i].outputs, key);
+        snprintf(ref, sizeof ref, "(xasc (select {from:_pm_p where:(or false %s %s) by:%s %s}) %s)",
+                 cases[i].pred, cases[i].pred, cases[i].by, cases[i].outputs, key);
+        snprintf(flat, sizeof flat, "(xasc (select {from:_pm_f where:%s by:%s %s}) %s)",
+                 cases[i].pred, cases[i].by, cases[i].outputs, key);
+        uint64_t runs0, parts0, runs1, parts1, runs2, parts2;
+        ray_query_test_part_prune(&runs0, &parts0);
+        ray_t* r = ray_eval_str(q);
+        ray_query_test_part_prune(&runs1, &parts1);
+        ray_t* u = ray_eval_str(ref);
+        ray_query_test_part_prune(&runs2, &parts2);
+        ray_t* f = ray_eval_str(flat);
+        bool counted = runs1 - runs0 == cases[i].runs && parts1 - parts0 == cases[i].pruned &&
+                       runs2 == runs1 && parts2 == parts1;
+        bool values = r && !RAY_IS_ERR(r) && r->type == RAY_TABLE && ray_table_nrows(r) > 0 &&
+                      t29_same(r, u) && t29_same(r, f);
+        /* or the same error from all three */
+        if (r && RAY_IS_ERR(r) && u && RAY_IS_ERR(u) && f && RAY_IS_ERR(f))
+            values = strcmp(ray_err_code(r), ray_err_code(u)) == 0 && strcmp(ray_err_code(r), ray_err_code(f)) == 0;
+        drop_out(r); drop_out(u); drop_out(f);
+        if (!values || !counted) {
+            pdb_mix_unbind();
+            ray_env_set(ray_sym_intern("_pm_pp", 6), NULL);
+            TEST_ASSERT_FMT(values && counted, "case %zu: values=%d pruned %llu in %llu runs, want %llu in %llu: %s",
+                            i, (int)values, (unsigned long long)(parts1 - parts0), (unsigned long long)(runs1 - runs0),
+                            (unsigned long long)cases[i].pruned, (unsigned long long)cases[i].runs, q);
+        }
+    }
+    pdb_mix_unbind();
+    ray_env_set(ray_sym_intern("_pm_pp", 6), NULL);
+    ray_env_set(ray_sym_intern("_pm_w", 5), NULL);
+    ray_env_set(ray_sym_intern("_pm_w2", 6), NULL);
+    PASS();
+}
+
 /* A grouped sum(if) over a table partitioned by a TIMESTAMP key (directories
  * YYYY.MM.DD.HH.MM.SS): a comparison of the key with a timestamp prunes as a
  * DATE key's does (#1604); a date literal against it stays declined in the
@@ -6361,6 +6440,7 @@ const test_entry_t compress_entries[] = {
     { "compress/select_parted_prunes_grouped_if_ts_key", test_select_parted_prunes_grouped_if_ts_key, rt_setup, rt_teardown },
     { "compress/select_parted_prunes_grouped_if_mixed", test_select_parted_prunes_grouped_if_mixed, rt_setup, rt_teardown },
     { "compress/select_parted_in_by_where_prunes", test_select_parted_in_by_where_prunes, rt_setup, rt_teardown },
+    { "compress/select_parted_in_by_prunes", test_select_parted_in_by_prunes, rt_setup, rt_teardown },
     { "compress/select_parted_prunes_group_limits", test_select_parted_prunes_group_limits, rt_setup, rt_teardown },
     { "compress/select_parted_prunes_if_symbols", test_select_parted_prunes_if_symbols, rt_setup, rt_teardown },
     { "compress/select_parted_prunes_if_limits", test_select_parted_prunes_if_limits, rt_setup, rt_teardown },

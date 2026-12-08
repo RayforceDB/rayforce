@@ -41844,8 +41844,51 @@ static int8_t prune_if_projection(ray_t* e, ray_t* tbl, int* budget, int depth) 
     return (a && a == prune_if_projection(el[3], tbl, budget, depth + 1)) ? a : 0;
 }
 
+/* Under by:, an atom's membership in a column, (in a c) or (not-in a c)
+ * by the function its head holds, `a` reading no row and `c` elementwise:
+ * the argument of an aggregate that query_in_by reads as each group's one
+ * row over the rows the where keeps (#2238), so no row of a partition the
+ * where rules out (#2304). */
+/* The atom of such a membership, proven to read the same over the
+ * partitions the where keeps as over all of them: a literal, a quoted
+ * symbol that is no column, a name bound to an atom, or an aggregate of a
+ * column of the table, which the select reads over the rows the where
+ * keeps.  Anything else (an aggregate of a global vector, whose length the
+ * select meets with the table's, a helper's call) is not, and the select
+ * is pruned as dev prunes it. */
+static bool prune_in_by_atom(ray_t* a, ray_t* tbl) {
+    if (!a || RAY_IS_ERR(a)) return false;
+    if (a->type == -RAY_SYM) {
+        if (a->attrs & ATTR_QUOTED) return !ray_table_slot(tbl, a->i64);
+        return prune_bound_const(a, tbl, false) != NULL;
+    }
+    if (a->type < 0) return true;
+    if (prune_quote_sym(a, tbl)) return true;
+    if (a->type != RAY_LIST || (a->attrs & ATTR_QUOTED) || ray_len(a) != 2) return false;
+    ray_t** el = (ray_t**)ray_data(a);
+    if (!el[0] || el[0]->type != -RAY_SYM || (el[0]->attrs & ATTR_QUOTED)) return false;
+    ray_t* fn = prune_head_fn(el[0], tbl);
+    ray_t* c = el[1];
+    if (!fn || fn->type != RAY_UNARY || !(fn->attrs & RAY_FN_AGGR) || (fn->attrs & RAY_FN_SPECIAL_FORM) ||
+        !c || c->type != -RAY_SYM || (c->attrs & ATTR_QUOTED) || ray_env_has_lexical_local(c->i64))
+        return false;
+    ray_t* slot = ray_table_slot(tbl, c->i64);
+    return slot && !RAY_IS_ERR(slot);
+}
+
+static bool prune_in_by_member(ray_t* a, ray_t* tbl) {
+    if (!a || a->type != RAY_LIST || (a->attrs & ATTR_QUOTED) || a->len != 3) return false;
+    ray_t** al = (ray_t**)ray_data(a);
+    return al[0] && al[0]->type == -RAY_SYM && !(al[0]->attrs & ATTR_QUOTED) &&
+           ((in_atom_gate_mask() >> ((uint64_t)al[0]->i64 & 63)) & 1) && in_atom_head_fn(al[0], tbl) &&
+           prune_in_by_atom(al[1], tbl) && in_by_atom(al[1], tbl) && prune_where_elementwise(al[2], tbl);
+}
+
 /* An output reads only the rows the where keeps: elementwise, or an
- * aggregate (RAY_FN_AGGR builtin) of elementwise arguments. */
+ * aggregate (RAY_FN_AGGR builtin) of elementwise arguments, or, under
+ * by:, of a membership (prune_in_by_member) as its one argument or as a
+ * percentile's or quantile's with a literal probability, the aggregates
+ * query_in_by reads per group. */
 static bool prune_output_ok(ray_t* e, ray_t* tbl, bool grouped) {
     if (prune_where_elementwise(e, tbl)) return true;
     if (!e || e->type != RAY_LIST || ray_len(e) < 2) return false;
@@ -41874,6 +41917,9 @@ static bool prune_output_ok(ray_t* e, ray_t* tbl, bool grouped) {
             }
         }
     }
+    if (grouped && (ray_len(e) == 2 || (ray_len(e) == 3 && in_by_quantile_head(el[0], el[2]))) &&
+        prune_in_by_member(el[1], tbl))
+        return true;
     for (int64_t i = 1; i < ray_len(e); i++)
         if (!prune_where_elementwise(el[i], tbl)) return false;
     return true;
@@ -44141,13 +44187,30 @@ static ray_t* ray_select_body(ray_t** args, int64_t n, unsigned plan,
         /* Under by:, an aggregate of an atom's membership in a column,
          * each group's own, read as one row (#2238). */
         if (by_expr && !(plan & SELECT_IN_BY)) {
-            ray_t* engine = query_in_by(dict, tbl);
+            /* Over the partitions the where: keeps, as a plain aggregate
+             * reads: the rewrite reads the membership through a function
+             * the pruning of its run does not know, so it is pruned here,
+             * by the select as written (#2304).  A table whose first column
+             * is neither the key nor parted is no parted table. */
+            ray_t* c0 = where_expr && !(plan & SELECT_NO_PRUNE) ? ray_table_slot_idx(tbl, 0) : NULL;
+            ray_t* pruned = c0 && (c0->type == RAY_MAPCOMMON || RAY_IS_PARTED(c0->type))
+                          ? select_prune_partitions(dict, tbl, where_expr) : NULL;
+            if (pruned && RAY_IS_ERR(pruned)) { ray_release(tbl); return pruned; }
+            ray_t* engine = query_in_by(dict, pruned ? pruned : tbl);
             if (engine) {
+                if (pruned) ray_release(pruned);   /* the engine holds it as its from: */
                 ray_release(tbl);
                 if (RAY_IS_ERR(engine)) return engine;
-                ray_t* r = ray_select_impl(&engine, 1, plan | SELECT_IN_BY);
+                ray_t* r = ray_select_impl(&engine, 1, plan | SELECT_IN_BY | (pruned ? SELECT_NO_PRUNE : 0u));
                 ray_release(engine);
                 return r;
+            }
+            /* not rewritten: the select goes on over the table pruned
+             * here, pruned once */
+            if (pruned) {
+                ray_release(tbl);
+                tbl = pruned;
+                plan |= SELECT_NO_PRUNE;
             }
         }
         /* A lambda literal whose body calls in or not-in, or one called
