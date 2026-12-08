@@ -857,8 +857,8 @@ static bool objsize_push_children(ray_objsize_walk_t* w, ray_t* v) {
             OBJSIZE_PUSH(v->obj);
         return true;
     }
-    if (v->type == RAY_ENCCOL) {          /* the decoded cache (and its index), the parted wrapper */
-        ray_t* kids[2];
+    if (v->type == RAY_ENCCOL) {          /* the decoded cache (and its index), the parted wrapper, the rows a take: kept */
+        ray_t* kids[3];
         int nk = ray_enccol_children(v, kids);
         for (int i = 0; i < nk; i++) OBJSIZE_PUSH(kids[i]);
         return true;

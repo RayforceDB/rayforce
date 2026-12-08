@@ -98,6 +98,11 @@ typedef struct ray_enccol_s {
     _Atomic(bool)   dec_listed;
     _Atomic(uint64_t) dec_used;     /* the statement that last asked for the decode */
     _Atomic(uint64_t) decoded_bytes;  /* bytes produced by this column's vector decodes */
+    /* the first rows a take: read, whole vectors decoded (ray_enccol_head_put):
+     * at most RAY_ENCCOL_HEAD_MAX rows and RAY_ENCCOL_HEAD_BYTES, under the
+     * decode list's lock, counted, trimmed and walked as the decode is */
+    _Atomic(ray_t*) head;           /* written under the lock, read outside it too */
+    int64_t         head_over;      /* the fewest rows whose head was refused as too big, 0 none */
     _Atomic(uint8_t)* touch_ok;     /* per chunk: its RAW payloads read through (ray_enccol_raw_view) */
     /* single file: ray_enccol_dir_totals' cache; totals_state 0 none,
      * 1 being stored, 2 stored (acquire before reading totals) */
@@ -131,7 +136,7 @@ void    ray_enccol_payload_retain(ray_t* v);
 void    ray_enccol_payload_release(ray_t* v);
 void    ray_enccol_payload_detach(ray_t* v);
 size_t  ray_enccol_own_bytes(ray_t* v);
-int     ray_enccol_children(ray_t* v, ray_t* out[2]);
+int     ray_enccol_children(ray_t* v, ray_t* out[3]);
 
 /* Chunk c's 64 descriptors, in place in the mapping (valid while the
  * column is).  The file is ours: they are read as written. */
@@ -273,6 +278,32 @@ ray_t* ray_enccol_materialize(ray_t* encv);
 /* The cached plain column when the materialization has completed, else NULL;
  * never decodes and is safe against a concurrent materialize. */
 ray_t* ray_enccol_decoded_peek(ray_t* encv);
+
+/* The decoded first rows of the column a take: kept (ray_enccol_head_put),
+ * retained, when they are at least n rows; else NULL.  Never decodes. */
+ray_t* ray_enccol_head_get(ray_t* encv, int64_t n);
+/* Keep v, the column's first v->len rows decoded, for the takes after it,
+ * when it is longer than the rows kept, no longer than RAY_ENCCOL_HEAD_MAX
+ * rows (64 vectors) nor RAY_ENCCOL_HEAD_BYTES with its STR pool, and no
+ * whole decode of the column is kept.  It is counted in the decode cache's
+ * bytes (ray_enccol_cache_bytes), dropped by ray_enccol_cache_trim as a
+ * decode is and when a whole decode is kept, walked as the column's child
+ * (ray_enccol_children), and released with the column.  v is retained,
+ * never written. */
+#define RAY_ENCCOL_HEAD_MAX ((int64_t)65536)
+#define RAY_ENCCOL_HEAD_BYTES ((int64_t)2 << 20)
+void ray_enccol_head_put(ray_t* encv, ray_t* v);
+/* Whether the column's first n rows, decoded, would be kept by
+ * ray_enccol_head_put: estimated from metadata (each segment's decode
+ * bytes in proportion to its rows read, a STR pool with its slots), and
+ * false once a head of no more rows was refused as too big.  A take past
+ * it reads the column as a whole decode, kept and trimmed as any. */
+bool ray_enccol_head_fits(ray_t* encv, int64_t n);
+/* Note that the first n rows decoded are past RAY_ENCCOL_HEAD_BYTES (the
+ * estimate missed: rows much wider than the column's mean, or texts a
+ * dictionary stores once and a row-wise copy repeats): ray_enccol_head_fits
+ * is false from here for n rows or more. */
+void ray_enccol_head_refuse(ray_t* encv, int64_t n);
 
 /* Whether a whole decode of the column would stay cached from one
  * statement to the next: its generation-0 bytes (a STR column's pool with

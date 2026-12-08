@@ -2598,6 +2598,65 @@ static int64_t cell_i64(ray_t* v, int64_t i) {
     }
 }
 
+/* ray_col_gather_head under a byte cap (#2273): the cap counts what
+ * ray_enccol_head_put keeps, the result vector's block, a STR pool's header
+ * and the texts copied, so a gather that finishes fits it and one that
+ * would not stops, frees what it built and the error it stopped with, and
+ * sets *over.  10,000 stopped gathers leave the heap as it was. */
+static test_result_t test_gather_head_cap(void) {
+    const int64_t n = 4096;
+    ray_t* v = ray_vec_new(RAY_STR, n);
+    TEST_ASSERT_NOT_NULL(v);
+    char txt[200];
+    for (int64_t i = 0; i < n; i++) {
+        memset(txt, 'a' + (int)(i % 26), sizeof txt);
+        snprintf(txt, 16, "%lld", (long long)i);
+        txt[strlen(txt)] = '-';
+        v = ray_str_vec_append(v, txt, sizeof txt);
+        TEST_ASSERT_TRUE(v && !RAY_IS_ERR(v));
+    }
+    TEST_ASSERT_EQ_I(ray_col_save_gen(v, ray_test_tmp(ENCCOL_TMP "/ghc"), 2), RAY_OK);
+    ray_t* enc = ray_col_mmap(ray_test_tmp(ENCCOL_TMP "/ghc"));
+    TEST_ASSERT_TRUE(enc && !RAY_IS_ERR(enc) && enc->type == RAY_ENCCOL);
+    const int64_t vec = 32 + n * 16, take = 1000;
+    bool over = false;
+    ray_t* out = NULL;
+    /* a cap the whole result fits: gathered, and within it as head_put counts */
+    ray_t* err = ray_col_gather_head(enc, take, (int64_t)2 << 20, &over, &out);
+    TEST_ASSERT_TRUE(!err && !over && out && out->len == take);
+    int64_t b = (int64_t)ray_block_size(out) + (out->str_pool ? (int64_t)ray_block_size(out->str_pool) : 0);
+    TEST_ASSERT_TRUE(b <= ((int64_t)2 << 20));
+    for (int64_t i = 0; i < take; i++) {
+        size_t la = 0, lb = 0;
+        const char* a = ray_str_vec_get(out, i, &la);
+        const char* c = ray_str_vec_get(v, i, &lb);
+        TEST_ASSERT_TRUE(la == lb && memcmp(a, c, la) == 0);
+    }
+    ray_release(out);
+    /* exactly what it builds: kept; a byte less: stopped */
+    err = ray_col_gather_head(enc, take, b, &over, &out);
+    TEST_ASSERT_TRUE(!err && !over && out);
+    ray_release(out);
+    err = ray_col_gather_head(enc, take, b - 1, &over, &out);
+    TEST_ASSERT_TRUE(!err && over && !out);
+    /* a cap the vector alone passes: stopped before any text */
+    err = ray_col_gather_head(enc, n, vec - 1, &over, &out);
+    TEST_ASSERT_TRUE(!err && over && !out);
+    /* stopped gathers free all they built */
+    ray_mem_stats_t m0, m1;
+    ray_mem_stats(&m0);
+    for (int k = 0; k < 10000; k++) {
+        err = ray_col_gather_head(enc, take, vec + 32 + 1000, &over, &out);
+        TEST_ASSERT_TRUE(!err && over && !out);
+    }
+    ray_mem_stats(&m1);
+    TEST_ASSERT_EQ_U(m1.bytes_allocated, m0.bytes_allocated);
+    TEST_ASSERT_NULL(ray_enccol_decoded_peek(enc));
+    ray_release(enc);
+    ray_release(v);
+    PASS();
+}
+
 /* ray_col_gather_span reads rows [lo, hi) of a generation-2 column as a
  * plain vector equal to those rows of the source — nulls (HAS_NULLS where
  * the rows hold one), STR pools, spans that cross the 64 K-row chunks, end
@@ -2699,6 +2758,7 @@ const test_entry_t enccol_entries[] = {
     { "enccol/take_show_read_window", test_take_show_read_window, enccol_setup, enccol_teardown },
     { "enccol/decode_kept_budget",    test_decode_kept_budget,    enccol_setup, enccol_teardown },
     { "enccol/gather_span_bounded_read_window", test_gather_span_bounded_read_window, enccol_setup, enccol_teardown },
+    { "enccol/gather_head_cap", test_gather_head_cap, enccol_setup, enccol_teardown },
     { "enccol/cache_trim_at_boundary", test_cache_trim_at_boundary, enccol_setup, enccol_teardown },
     { "enccol/cache_trim_str_pool",   test_cache_trim_str_pool,   enccol_setup, enccol_teardown },
     { "enccol/cache_trim_parted",     test_cache_trim_parted,     enccol_setup, enccol_teardown },

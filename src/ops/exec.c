@@ -6409,8 +6409,49 @@ static ray_t* exec_node_inner(ray_graph_t* g, ray_op_t* op) {
                 ray_t* result = ray_table_new(ncols);
                 if (!result || RAY_IS_ERR(result)) { ray_release(input); return result ? result : ray_error("oom", NULL); }
                 for (int64_t c = 0; c < ncols && !RAY_IS_ERR(result); c++) {
-                    ray_t* col = ray_table_col_idx(input, c);
                     int64_t name_id = ray_table_col_name(input, c);
+                    /* an encoded column, single file or parted: only the
+                     * vectors the first n rows lie in are read, not the
+                     * column decoded whole (#2273), unless a decode of it
+                     * is already kept, which is copied from as before.  Up
+                     * to one cancel block, polled once; a longer take is
+                     * copied below, polling per block (#1983). */
+                    ray_t* sl = ray_table_slot_idx(input, c);
+                    ray_t* enc = sl && sl->type == RAY_ENCCOL && n >= 0 && n <= RAY_CANCEL_ROWS &&
+                                 !ray_enccol_decoded_peek(sl)
+                               ? ray_col_gather_slot(sl) : NULL;
+                    if (enc && ray_cancel_poll()) {
+                        ray_release(result); ray_release(input);
+                        return ray_error("cancel", "interrupted");
+                    }
+                    /* the rows read are kept with the column (at most
+                     * 65,536 of them, 64 vectors): a take of as many is
+                     * that vector, and a shorter one copies from it, as
+                     * from a kept decode */
+                    ray_t* kept = enc ? ray_enccol_head_get(enc, n) : NULL;
+                    /* rows past the bound read the column as a whole
+                     * decode, kept and trimmed as it always was, so the
+                     * takes after it copy from that */
+                    if (enc && !kept && ray_enccol_head_fits(enc, n)) {
+                        /* the estimate is not the only guard: the texts
+                         * copied stop at the bound, and the take then
+                         * reads as past it */
+                        bool over = false;
+                        ray_t* ge = ray_col_gather_head(enc, n, RAY_ENCCOL_HEAD_BYTES, &over, &kept);
+                        if (over) ray_enccol_head_refuse(enc, n);
+                        else if (ge || !kept) {
+                            ray_release(result); ray_release(input);
+                            return ge ? ge : ray_error("oom", NULL);
+                        }
+                        else ray_enccol_head_put(enc, kept);
+                    }
+                    if (kept && kept->len == n) {
+                        result = ray_table_add_col(result, name_id, kept);
+                        ray_release(kept);
+                        continue;
+                    }
+                    /* a plain slot is the column itself, as ray_table_col_idx gives */
+                    ray_t* col = kept ? kept : sl && sl->type != RAY_ENCCOL ? sl : ray_table_col_idx(input, c);
                     if (col && RAY_IS_ERR(col)) {
                         ray_release(result);
                         ray_release(input);
@@ -6483,6 +6524,7 @@ static ray_t* exec_node_inner(ray_graph_t* g, ray_op_t* op) {
                         ray_release(head_vec);
                     } else if (col->type == RAY_LIST) {
                         ray_t* lcol = list_slice_retain(col, 0, n);
+                        if (kept) ray_release(kept);
                         if (!lcol || RAY_IS_ERR(lcol)) {
                             ray_release(result); ray_release(input);
                             return lcol ? lcol : ray_error("oom", NULL);
@@ -6497,7 +6539,15 @@ static ray_t* exec_node_inner(ray_graph_t* g, ray_op_t* op) {
                             head_vec->len = n;
                             memcpy(ray_data(head_vec), ray_data(col),
                                    (size_t)n * esz);
-                            col_propagate_nulls_range(head_vec, 0, col, 0, n);
+                            if (col != kept) col_propagate_nulls_range(head_vec, 0, col, 0, n);
+                            else if (ray_vec_may_have_nulls(col)) {
+                                /* the same nulls, by the raw sentinel test:
+                                 * the kept rows are never a slice */
+                                const void* kd = ray_data(col);
+                                for (int64_t r = 0; r < n; r++)
+                                    if (ray_raw_is_null(col->type, col->attrs, kd, r))
+                                        ray_vec_set_null(head_vec, r, true);
+                            }
                             /* raw SYM cell-id copy — adopt the source's
                              * dictionary (sym-domain Phase 2) */
                             if (col->type == RAY_SYM)
@@ -6507,6 +6557,7 @@ static ray_t* exec_node_inner(ray_graph_t* g, ray_op_t* op) {
                             if (col->type == RAY_STR)
                                 col_propagate_str_pool(head_vec, col);
                         }
+                        if (kept) ray_release(kept);
                         if (!head_vec || RAY_IS_ERR(head_vec)) {
                             ray_release(result); ray_release(input);
                             return head_vec ? head_vec : ray_error("oom", NULL);

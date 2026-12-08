@@ -1,0 +1,146 @@
+;; @requires: posix  (fixtures are written through a POSIX shell via .sys.exec)
+;; #2273: a select's take: over compressed columns reads only the vectors
+;; the rows it takes lie in, as (take t n) does, rather than decoding every
+;; column whole in every partition.  Every answer is the uncompressed one.
+;; Fixtures use the rf_test_enctake_ prefix.
+(.sys.exec "rm -rf rf_test_enctake_p rf_test_enctake_u rf_test_enctake_s") -- 0
+(set n 65536)
+(set mk (fn [p] (table [k v w s] (list (+ (* p n) (til n)) (as 'f64 (til n)) (rand n 1000000) (at ['AA 'BB 'CC] (% (til n) 3))))))
+(set X (map mk (til 4)))
+(map (fn [p] (.db.splayed.set (format "rf_test_enctake_p/%/t" (+ 2024.01.01 p)) (at X p) "rf_test_enctake_p/.sym" {compress: true})) (til 4))
+(map (fn [p] (.db.splayed.set (format "rf_test_enctake_u/%/t" (+ 2024.01.01 p)) (at X p) "rf_test_enctake_u/.sym")) (til 4))
+(.db.splayed.set "rf_test_enctake_s/t/" (at X 0) "rf_test_enctake_s/.sym" {compress: true})
+(set P (.db.parted.get "rf_test_enctake_p/" 't))
+(set U (.db.parted.get "rf_test_enctake_u/" 't))
+(set S (.db.splayed.get "rf_test_enctake_s/t/" "rf_test_enctake_s/.sym"))
+;; measured before anything else reads the table: a decoded column is kept
+;; between statements
+(set tk (at (.mem.ts (take P 1)) 'peak-live-bytes))
+(set sel (at (.mem.ts (select {from: P take: 1})) 'peak-live-bytes))
+(<= sel (* 4 tk)) -- true
+(set ss (at (.mem.ts (select {from: S take: 1})) 'peak-live-bytes))
+(<= ss (* 4 tk)) -- true
+
+;; the answers: within a partition, across partitions, the whole table and
+;; past it, none, negative, with where:, by: and asc:
+(identical (select {from: P take: 3}) (select {from: U take: 3})) -- true
+(identical (select {from: P take: 3}) (take P 3)) -- true
+(identical (select {from: P take: 70000}) (select {from: U take: 70000})) -- true
+(identical (select {from: P take: 262144}) (select {from: U take: 262144})) -- true
+(identical (select {from: P take: 300000}) (select {from: U take: 300000})) -- true
+(identical (select {from: P take: 0}) (select {from: U take: 0})) -- true
+(identical (select {from: P take: -3}) (select {from: U take: -3})) -- true
+(identical (select {from: P where: (> w 500000) take: 5}) (select {from: U where: (> w 500000) take: 5})) -- true
+(identical (select {from: P take: 2 by: s}) (select {from: U take: 2 by: s})) -- true
+(identical (select {from: P take: 2 asc: w}) (select {from: U take: 2 asc: w})) -- true
+(identical (select {from: P k: k s: s take: 5}) (select {from: U k: k s: s take: 5})) -- true
+(identical (select {from: S take: 1000}) (take (at X 0) 1000)) -- true
+(at (select {from: S take: 3}) 's) -- ['AA 'BB 'CC]
+;; the rows a take read are kept with the column, at most 65,536 of them:
+;; a take of as many is that vector, a shorter one copies from it (nulls
+;; too), a longer one reads again; an answer changed after it leaves the
+;; kept rows as they were, and repeated takes hold no more memory
+(.sys.exec "rm -rf rf_test_enctake_q rf_test_enctake_qu") -- 0
+(set QT (table [f i s] (list (at [1.5 0Nf 2.5 3.5] (% (til n) 4)) (at [7 0N 9] (% (til n) 3)) (at ['AA 'BB 'CC] (% (til n) 3)))))
+(.db.splayed.set "rf_test_enctake_q/t/" QT "rf_test_enctake_q/.sym" {compress: true})
+(set Q (.db.splayed.get "rf_test_enctake_q/t/" "rf_test_enctake_q/.sym"))
+(identical (select {from: Q take: 1000}) (take QT 1000)) -- true
+(identical (select {from: Q take: 1000}) (take QT 1000)) -- true
+(identical (select {from: Q take: 7}) (take QT 7)) -- true
+(identical (select {from: Q take: 1}) (take QT 1)) -- true
+(identical (select {from: Q take: 5000}) (take QT 5000)) -- true
+(identical (select {from: Q take: 1000}) (take QT 1000)) -- true
+(set a (select {from: Q take: 5000}))
+(update {f: 0.0 i: 0 from: 'a})
+(at a 'f) -- (take (as 'f64 [0 0 0]) 5000)
+(identical (select {from: Q take: 5000}) (take QT 5000)) -- true
+(identical (select {from: Q take: 3}) (take QT 3)) -- true
+(set p1 (at (.mem.ts (select {from: Q take: 5000})) 'peak-live-bytes))
+(do (set j 0) (while (< j 50) (select {from: Q take: 5000}) (set j (+ j 1))))
+(<= (at (.mem.ts (select {from: Q take: 5000})) 'peak-live-bytes) p1) -- true
+;; the kept rows go with the column they were read from: the table written
+;; again over the same path and mounted again reads the new rows
+(set QT2 (table [f i s] (list (at [8.5 9.5] (% (til n) 2)) (at [1 2 0N 4] (% (til n) 4)) (at ['XX 'YY] (% (til n) 2)))))
+(.db.splayed.set "rf_test_enctake_q/t/" QT2 "rf_test_enctake_q/.sym" {compress: true})
+(set Q (.db.splayed.get "rf_test_enctake_q/t/" "rf_test_enctake_q/.sym"))
+(identical (select {from: Q take: 1000}) (take QT2 1000)) -- true
+(identical (select {from: Q take: 10}) (take QT2 10)) -- true
+(.sys.exec "rm -rf rf_test_enctake_q") -- 0
+;; the kept rows are under the decode cache's accounting: counted in
+;; decode-cache-bytes and in the table's object size alike, at most 2 MiB
+;; with the string pool, dropped when a whole decode of the column is kept,
+;; and dropped by the statement boundary's trim under a low anon watermark:
+;; a child REPL under -m 2M, whose budget is 512 KB, holds no more
+;; allocated after a take of 1 MB of texts than k's rows
+(.sys.exec "rm -rf rf_test_enctake_w") -- 0
+(set W (table [k s] (list (% (til 4096) 7) (map (fn [j] (concat (format "%" j) (take "abcdefghij" 1000))) (til 4096)))))
+(.db.splayed.set "rf_test_enctake_w/t/" W "rf_test_enctake_w/.sym" {compress: true})
+(set V (.db.splayed.get "rf_test_enctake_w/t/" "rf_test_enctake_w/.sym"))
+(set c0 (at (.sys.mem) 'decode-cache-bytes))
+(set o0 (.mem.objsize V))
+;; 1,000 rows of 1 KB texts: kept, and counted, the column not decoded
+(identical (select {from: V take: 1000}) (take W 1000)) -- true
+(set c1 (- (at (.sys.mem) 'decode-cache-bytes) c0))
+(> c1 1024000) -- true
+(- (.mem.objsize V) o0) -- c1
+(at (.idx.info V 's) 'materialized) -- false
+;; 4,096 such rows are past 2 MiB: the take reads s as a whole decode, kept
+;; as any (the rows kept before are dropped), and the takes after it copy
+;; from that decode
+(identical (select {from: V take: 4096}) W) -- true
+(at (.idx.info V 's) 'materialized) -- true
+(< (- (- (at (.sys.mem) 'decode-cache-bytes) c0) (at (.idx.info V 's) 'raw_bytes)) 65536) -- true
+(identical (select {from: V take: 3000}) (take W 3000)) -- true
+(identical (select {from: V take: 1000}) (take W 1000)) -- true
+;; rows wider than the column's mean: the estimate says 1,000 rows fit,
+;; the copy of their texts stops at 2 MiB and the take reads the whole
+;; decode, which the takes after it copy from
+(set Y (table [s] (list (map (fn [j] (if (< j 1024) (take "abcdefghij" 3000) "x")) (til 4096)))))
+(.db.splayed.set "rf_test_enctake_w/y/" Y "rf_test_enctake_w/.sym" {compress: true})
+(set Z (.db.splayed.get "rf_test_enctake_w/y/" "rf_test_enctake_w/.sym"))
+(identical (select {from: Z take: 1000}) (take Y 1000)) -- true
+(at (.idx.info Z 's) 'materialized) -- true
+(identical (select {from: Z take: 1000}) (take Y 1000)) -- true
+(identical (select {from: Z take: 10}) (take Y 10)) -- true
+(set Z 0)
+;; a dictionary stores each of 4 distinct 1 KB texts once, a read row by
+;; row copies one per row: the estimate says 65,536 rows fit, the copy
+;; stops at 2 MiB and the take reads the whole decode, so it holds no
+;; more than that decode does and a few MiB for what it stopped at (on the code
+;; without the stop, 100 MB)
+(set D (table [k s] (list (til n) (at (map (fn [j] (concat (format "%" j) (take "abcdefghij" 1000))) (til 4)) (% (til n) 4)))))
+(.db.splayed.set "rf_test_enctake_w/d/" D "rf_test_enctake_w/.sym" {compress: true})
+(set DZ (.db.splayed.get "rf_test_enctake_w/d/" "rf_test_enctake_w/.sym"))
+(set whole (at (.mem.ts (at DZ 's)) 'peak-live-bytes))
+(set DZ (.db.splayed.get "rf_test_enctake_w/d/" "rf_test_enctake_w/.sym"))
+(<= (at (.mem.ts (select {from: DZ take: 65536})) 'peak-live-bytes) (+ whole 8388608)) -- true
+(at (.idx.info DZ 's) 'materialized) -- true
+(identical (select {from: DZ take: 65536}) D) -- true
+(set DZ (.db.splayed.get "rf_test_enctake_w/d/" "rf_test_enctake_w/.sym"))
+(<= (at (.mem.ts (select {from: DZ take: 30000})) 'peak-live-bytes) (+ whole 8388608)) -- true
+(identical (select {from: DZ take: 30000}) (take D 30000)) -- true
+(identical (select {from: DZ take: 1000}) (take D 1000)) -- true
+;; fewer rows than the stop: read by range and kept
+(set DZ (.db.splayed.get "rf_test_enctake_w/d/" "rf_test_enctake_w/.sym"))
+(identical (select {from: DZ take: 1000}) (take D 1000)) -- true
+(at (.idx.info DZ 's) 'materialized) -- false
+(set DZ 0)
+;; the gather's budget counts the vector with the texts, as the rows kept
+;; are counted: a take is either kept from its first read or stops in it
+;; and reads the whole decode, never answered and dropped so that its
+;; second run decodes (1,100 wide rows, the rest narrow; 1,039 to 1,045
+;; rows straddle the bound)
+(set BT (table [s] (list (map (fn [j] (if (< j 1100) (concat (format "%" j) (take "abcdefghij" 2000)) "a")) (til 70000)))))
+(.db.splayed.set "rf_test_enctake_w/b/" BT "rf_test_enctake_w/.sym" {compress: true})
+(set band (fn [m] (do (set BZ (.db.splayed.get "rf_test_enctake_w/b/" "rf_test_enctake_w/.sym")) (set a1 (select {from: BZ take: m})) (set m1 (at (.idx.info BZ 's) 'materialized)) (set c1 (at (.sys.mem) 'decode-cache-bytes)) (set a2 (select {from: BZ take: m})) (and (identical a1 (take BT m)) (identical a2 (take BT m)) (== m1 (at (.idx.info BZ 's) 'materialized)) (or m1 (> c1 2000000))))))
+(map band [1000 1039 1040 1042 1045 1100]) -- [true true true true true true]
+(set BZ 0)
+(.sys.exec "printf '%s\n' '(set V (.db.splayed.get \"rf_test_enctake_w/t/\" \"rf_test_enctake_w/.sym\"))' '(set b0 (at (.sys.mem) (quote bytes-allocated)))' '(count (select {from: V take: 1000}))' '(println (< (- (at (.sys.mem) (quote bytes-allocated)) b0) 65536))' '(println (== (at (select {from: V take: 3}) (quote k)) [0 1 2]))' | ./rayforce -m 2M > rf_test_enctake_w/q.out 2>&1; [ $(grep -c '^true$' rf_test_enctake_w/q.out) -eq 1 ] && grep -q '^\[true true true\]$' rf_test_enctake_w/q.out") -- 0
+(set V 0)
+(.sys.exec "rm -rf rf_test_enctake_w") -- 0
+;; once a whole select has decoded the columns and the decode is kept,
+;; a take copies from it, the same rows
+(count (select {from: S})) -- 65536
+(identical (select {from: S take: 1000}) (take (at X 0) 1000)) -- true
+(identical (select {from: P take: 70000}) (select {from: U take: 70000})) -- true
+(.sys.exec "rm -rf rf_test_enctake_p rf_test_enctake_u rf_test_enctake_s") -- 0

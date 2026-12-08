@@ -5391,7 +5391,7 @@ static size_t retained_walk(const ray_t* root, ptrset_t* seen) {
         }
         n += own;
         if (v->type == RAY_ENCCOL) {
-            ray_t* kids[2];
+            ray_t* kids[3];
             int nk = ray_enccol_children((ray_t*)v, kids);
             for (int i = 0; i < nk; i++) rw_push(&st, kids[i]);
             continue;
