@@ -757,6 +757,27 @@ on the left, `(in n [1 5])`, is one answer per row as before, and so is `in`
 used as a `where:` filter
 ([#2008](https://github.com/RayforceDB/rayforce/issues/2008)).
 
+Under `by:` an atom written as a cast, a quoted form or a call of pure
+builtins that are no aggregates, such as `(as 'I32 1)`, `(quote q)` or
+`(+ 0 1)`, is the atom its value is: an `update` writes
+`(- 10 (sum (in (as 'I32 1) n)))` as `(- 10 (sum (in 1 n)))`, `9` to the
+rows of `a` and `10` to the row of `b`, not 10 less the count of the
+group's rows ([#2287](https://github.com/RayforceDB/rayforce/issues/2287)).
+An atom with an effect, one an aggregate gives, or one through `eval` or a
+recursive helper keeps the reading it had. `percentile` and `quantile` with
+a literal probability, `(percentile (in 1 n) 50)`, read the membership as
+one row in the same way, `[1.0 0.0]`, as they already did with a
+probability given by a name or a call, when the query has rows to read:
+over no rows, or a `where:` that keeps none, they answer as written and
+their column keeps the type it has. Under a `where:` with an effect, such
+as one calling a helper that sets a global, they keep the answer they had:
+the call as written. `wavg`, `wsum`, `top` and `bot` of a
+membership, and the atoms in them, answer as they did
+([#2296](https://github.com/RayforceDB/rayforce/issues/2296)). A membership over a constant set, `(in 3 [1 2 3])`,
+reads no column: it is a constant, and its aggregate is the constant's,
+`(sum (in 3 [1 2 3]))` under `by:` is `true` spread over each group's rows,
+`[2 1]`, as `(sum true)` is.
+
 The rule is taken by `in`, `not-in` and any global name bound directly to
 either, `(set myin in)`, inside a function too. Such a name is judged by the
 function it holds, so it answers as `in` or `not-in` written by name,

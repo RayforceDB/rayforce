@@ -4667,6 +4667,39 @@ static test_result_t test_eval_empty_quiet_vs_run(void) {
     PASS();
 }
 
+/* Under by: with a where:, only a percentile or quantile of a membership,
+ * with a literal probability, asks whether the where: keeps a row (#2287):
+ * its mask is evaluated once, no column gathered.  A query without one, a
+ * membership's aggregate or a call of two arguments among them, never
+ * evaluates it. */
+static test_result_t test_eval_in_by_where_runs(void) {
+    ray_t* t = ray_eval_str("(set _WT (table [k j p q] (list [1 1 2 2 3] [4 0 4 4 7] [1 2 3 4 5] [5 4 3 2 1])))");
+    TEST_ASSERT_FMT(t && !RAY_IS_ERR(t), "setup");
+    ray_release(t);
+    static const struct { const char* q; int64_t runs; } cases[] = {
+        { "(select {r: (sum j) from: _WT where: (> j 0) by: k})", 0 },
+        { "(select {r: (- 10 (sum (in 4 j))) from: _WT where: (> j 0) by: k})", 0 },
+        { "(select {r: (sum (* p q)) from: _WT where: (in (% j 10) [4 7]) by: k})", 0 },
+        { "(select {r: (percentile j 50) from: _WT where: (> j 0) by: k})", 0 },
+        { "(select {r: (wavg j (in 4 j)) from: _WT where: (> j 0) by: k})", 0 },
+        { "(select {r: (percentile (in 4 j) 50) from: _WT by: k})", 0 },
+        { "(select {r: (percentile (in 4 j) 50) from: _WT where: (> j 0) by: k})", 1 },
+        { "(select {r: (quantile (in 4 j) 0.5) from: _WT where: (> j 100) by: k})", 1 },
+    };
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        int64_t runs0 = ray_in_by_where_runs_for_test;
+        ray_t* r = ray_eval_str(cases[i].q);
+        TEST_ASSERT_FMT(r && !RAY_IS_ERR(r), "%s: no answer", cases[i].q);
+        ray_release(r);
+        int64_t runs = ray_in_by_where_runs_for_test - runs0;
+        TEST_ASSERT_FMT(runs == cases[i].runs, "%s: the where: mask evaluated %lld times, not %lld",
+                        cases[i].q, (long long)runs, (long long)cases[i].runs);
+    }
+    ray_t* drop = ray_eval_str("(set _WT 0)");
+    if (drop && !RAY_IS_ERR(drop)) ray_release(drop);
+    PASS();
+}
+
 /* The same over update, with by: and without, writing a new column and,
  * under by:, the existing I64 column i, and over the count of a
  * select and a delete whose where: is the expression (#2075): their plans
@@ -18679,6 +18712,7 @@ const test_entry_t lang_entries[] = {
     { "lang/eval/empty_if_arm_builtin_sweep", test_eval_empty_if_arm_builtin_sweep, lang_setup, lang_teardown },
     { "lang/eval/empty_vector_builtin_type_sweep", test_eval_empty_vector_builtin_type_sweep, lang_setup, lang_teardown },
     { "lang/eval/empty_update_builtin_sweep", test_eval_empty_update_builtin_sweep, lang_setup, lang_teardown },
+    { "lang/eval/in_by_where_runs", test_eval_in_by_where_runs, lang_setup, lang_teardown },
     { "lang/eval/empty_count_delete_builtin_sweep", test_eval_empty_count_delete_builtin_sweep, lang_setup, lang_teardown },
     { "lang/eval/select_where_in_i64", test_eval_select_where_in_i64, lang_setup, lang_teardown },
     { "lang/eval/select_where_in_mixed_numeric", test_eval_select_where_in_mixed_numeric, lang_setup, lang_teardown },

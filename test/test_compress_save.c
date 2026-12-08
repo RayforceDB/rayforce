@@ -5153,6 +5153,48 @@ static void pdb_mix_unbind(void) {
         ray_env_set(ray_sym_intern(names[i], strlen(names[i])), NULL);
 }
 
+/* Under by:, a percentile of a membership asks whether its where: keeps a
+ * row (#2287).  Over a parted table it prunes the partitions the where:
+ * rules out first, by the where: alone, so its mask reads the kept
+ * partitions' rows and the one stand-in row pruning keeps: no more than
+ * the select itself reads, which prunes none for this shape, as on dev.
+ * Each answer is the in-memory table's. */
+static test_result_t test_select_parted_in_by_where_prunes(void) {
+    static const struct { const char* pred; int64_t rows; } cases[] = {
+        { "(== date 2024.01.02)", 9 },
+        { "(>= date 2024.01.02)", 17 },
+        { "(and (== date 2024.01.03) (> x 0))", 9 },
+        { "(== date 2024.01.09)", 1 },
+        { "(> x 0)", 24 },
+    };
+    char root[256];
+    snprintf(root, sizeof root, "%s/in_by_where", ray_test_tmp(CS_TMP));
+    if (!pdb_mix_bind(root, false)) { pdb_mix_unbind(); FAIL("parted fixture"); }
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        char q[512], f[512];
+        snprintf(q, sizeof q, "(xasc (select {from:_pm_p where:%s by:act s:(percentile (in 7 g) 50)}) 'act)",
+                 cases[i].pred);
+        snprintf(f, sizeof f, "(xasc (select {from:_pm_f where:%s by:act s:(percentile (in 7 g) 50)}) 'act)",
+                 cases[i].pred);
+        int64_t rows0 = ray_in_by_where_rows_for_test;
+        ray_t* r = ray_eval_str(q);
+        int64_t rows = ray_in_by_where_rows_for_test - rows0;
+        ray_t* u = ray_eval_str(f);
+        ray_t* rf = r && !RAY_IS_ERR(r) ? ray_fmt(r, 1) : NULL;
+        ray_t* uf = u && !RAY_IS_ERR(u) ? ray_fmt(u, 1) : NULL;
+        bool same = rf && uf && !RAY_IS_ERR(rf) && !RAY_IS_ERR(uf) && ray_str_len(rf) == ray_str_len(uf) &&
+                    memcmp(ray_str_ptr(rf), ray_str_ptr(uf), ray_str_len(rf)) == 0;
+        drop_out(rf); drop_out(uf); drop_out(r); drop_out(u);
+        if (!same || rows != cases[i].rows) {
+            pdb_mix_unbind();
+            FAILF("%s: %lld rows read by the where: mask, not %lld; answers %s",
+                  cases[i].pred, (long long)rows, (long long)cases[i].rows, same ? "match" : "differ");
+        }
+    }
+    pdb_mix_unbind();
+    PASS();
+}
+
 /* A grouped sum(if) over a table partitioned by a TIMESTAMP key (directories
  * YYYY.MM.DD.HH.MM.SS): a comparison of the key with a timestamp prunes as a
  * DATE key's does (#1604); a date literal against it stays declined in the
@@ -6318,6 +6360,7 @@ const test_entry_t compress_entries[] = {
     { "compress/select_parted_prunes_grouped_if", test_select_parted_prunes_grouped_if, rt_setup, rt_teardown },
     { "compress/select_parted_prunes_grouped_if_ts_key", test_select_parted_prunes_grouped_if_ts_key, rt_setup, rt_teardown },
     { "compress/select_parted_prunes_grouped_if_mixed", test_select_parted_prunes_grouped_if_mixed, rt_setup, rt_teardown },
+    { "compress/select_parted_in_by_where_prunes", test_select_parted_in_by_where_prunes, rt_setup, rt_teardown },
     { "compress/select_parted_prunes_group_limits", test_select_parted_prunes_group_limits, rt_setup, rt_teardown },
     { "compress/select_parted_prunes_if_symbols", test_select_parted_prunes_if_symbols, rt_setup, rt_teardown },
     { "compress/select_parted_prunes_if_limits", test_select_parted_prunes_if_limits, rt_setup, rt_teardown },

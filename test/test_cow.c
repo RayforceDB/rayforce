@@ -523,6 +523,45 @@ static test_result_t test_cow_by_compound_fail(void) {
     PASS();
 }
 
+/* Under by:, an aggregate of an atom's membership is rewritten before
+ * the query runs (#2238, #2287): its one pass, its one-row wrapper, its
+ * helpers' twins, and in an update the select's value per group.  A
+ * failed allocation anywhere answers the answer or `oom` and keeps no
+ * byte of the rewritten forms. */
+static test_result_t test_cow_in_by_fail(void) {
+    static const char* const setup[] = {
+        "(set Tq (table [i y k j] (list [3 1 4 1 5] ['p 'q 'p 'q 'q] [1 2 1 2 2] [4 0 4 4 7])))",
+        "(set Uq (fn [v] (sum v)))",
+        "(set g0q (fn [] (in 'q y)))",
+        "(set g1q (fn [v] (in v y)))",
+        /* each helper run once as written: a run that falls back to it
+         * compiles it, and that body is its own, not the query's */
+        "(Uq [1 2])",
+    };
+    for (size_t i = 0; i < sizeof setup / sizeof *setup; i++) {
+        ray_t* r = ray_eval_str(setup[i]);
+        TEST_ASSERT(r && !RAY_IS_ERR(r), "setup");
+        ray_release(r);
+    }
+    static const char* const qs[] = {
+        "(select {r: (sum (in 'q y)) from: Tq by: k})",
+        "(select {r: (sum (in 3 [1 2 3])) from: Tq by: k})",
+        "(select {r: (Uq (in 'q y)) s: (count (g0q)) from: Tq by: k})",
+        "(select {r: (+ 1 (sum (g1q 'q))) from: Tq by: k})",
+        "(select {r: (- i (sum (g0q))) from: Tq by: k})",
+        "(select {r: (percentile (in 4 j) 50) s: (sum (in (as 'I32 4) j)) from: Tq by: k})",
+        "(select {r: (quantile (in 4 j) 0.5) from: Tq where: (> j 0) by: k})",
+        "(update {r: (sum (in 'q y)) s: (sum i) from: Tq by: k})",
+        "(update {r: (- 10 (sum (in (as 'I32 4) j))) from: Tq by: k})",
+        "(update {r: (- i (sum (g1q 'q))) s: (count (g0q)) from: Tq by: k})",
+    };
+    for (size_t i = 0; i < sizeof qs / sizeof *qs; i++)
+        TEST_ASSERT_FMT(take_sweep_one(qs[i], false) > 0, "%s: an allocation failure answered other than the answer or oom keeping nothing", qs[i]);
+    ray_t* z = ray_eval_str("(do (set Tq 0) (set Uq 0) (set g0q 0) (set g1q 0))");
+    if (z && !RAY_IS_ERR(z)) ray_release(z);
+    PASS();
+}
+
 /* The consuming `_take` writes in the overwrite form (#1864), a site of
  * each file that has one and that a query reaches: on a failure the input
  * is released, never kept, and the answer is the answer or `oom`. */
@@ -742,6 +781,7 @@ const test_entry_t cow_entries[] = {
     { "cow/assert_fact_fail", test_cow_assert_fact_fail, cow_rt_setup, cow_rt_teardown },
     { "cow/take_sites_fail", test_cow_take_sites_fail, cow_rt_setup, cow_rt_teardown },
     { "cow/by_compound_fail", test_cow_by_compound_fail, cow_rt_setup, cow_rt_teardown },
+    { "cow/in_by_fail", test_cow_in_by_fail, cow_rt_setup, cow_rt_teardown },
     { "cow/take_forms_fail", test_cow_take_forms_fail, cow_setup, cow_teardown },
     { "cow/insert_inplace_fail", test_cow_insert_inplace_fail, cow_rt_setup, cow_rt_teardown },
 #endif
