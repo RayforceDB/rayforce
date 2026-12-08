@@ -716,10 +716,14 @@ void ray_table_ukey_drop(ray_t* tbl);
 
 /* ===== Introspection ===== */
 
+/* Does `v`, a vector or a table (its key map), have an index?  No other
+ * type has one. */
+static inline bool ray_index_bit(const ray_t* v) {
+    return (v->attrs & RAY_ATTR_HAS_INDEX) && (ray_is_vec(v) || v->type == RAY_TABLE);
+}
+
 static inline bool ray_index_has(const ray_t* v) {
-    return v && !RAY_IS_ERR((ray_t*)v) &&
-           (v->attrs & RAY_ATTR_HAS_INDEX) &&
-           v->index != NULL;
+    return v && !RAY_IS_ERR((ray_t*)v) && ray_index_bit(v) && v->index != NULL;
 }
 
 /* Returns RAY_IDX_NONE if no index is attached. */

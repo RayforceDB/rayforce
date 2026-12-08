@@ -1,0 +1,26 @@
+;; .attr.get, .attr.drop, .idx.info, .idx.drop and .col.unlink read and
+;; change attributes of vectors only: a function answers as any other value
+;; that is not a vector
+(.attr.get 5) -- (.attr.get [2 1])
+(map .attr.get (list sum neg count)) -- (map .attr.get (list 5 "ab" {a: 1}))
+(.idx.info 5) -- null
+(map nil? (map .idx.info (list sum neg count 5))) -- [true true true true]
+(map .idx.has? (list sum neg count 5)) -- [false false false false]
+((.attr.drop sum) [1 2 3]) -- 6
+((.attr.drop count) [1 2 3]) -- 3
+((.attr.drop neg) [1 2]) -- [-1 -2]
+((.idx.drop sum) [1 2 3]) -- 6
+((.idx.drop count) [1 2 3]) -- 3
+((.col.unlink neg) [1 2]) -- [-1 -2]
+((.col.unlink sum) [1 2 3]) -- 6
+(.attr.drop (list 1 'a)) -- (list 1 'a)
+(.col.unlink "ab") -- "ab"
+;; a vector as before
+(set v (.attr.set 'sorted [1 2 3]))
+(.attr.get v) -- ['sorted]
+(count (.attr.get (.attr.drop v))) -- 0
+(set h (.idx.hash [1 2 1]))
+(.idx.has? h) -- true
+(.attr.get h) -- ['grouped]
+(.idx.has? (.idx.drop h)) -- false
+(.idx.has? (.attr.drop h)) -- false

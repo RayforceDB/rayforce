@@ -5150,7 +5150,7 @@ ray_t* ray_index_attach_part(ray_t** vp) {
 ray_t* ray_index_drop(ray_t** vp) {
     if (!vp || !*vp || RAY_IS_ERR(*vp)) return *vp;
     ray_t* v = *vp;
-    if (!(v->attrs & RAY_ATTR_HAS_INDEX)) return v;
+    if (!ray_index_bit(v)) return v;
 
     /* Detach mutates the parent in place; require sole ownership. */
     v = ray_cow(v);
@@ -5775,11 +5775,11 @@ ray_t* ray_attr_drop_fn(ray_t* v) {
     if (!v || RAY_IS_ERR(v)) return v;
     ray_t* w = v;
     ray_retain(w);
-    if (w->attrs & RAY_ATTR_HAS_INDEX) {
+    if (ray_index_bit(w)) {
         ray_t* r = ray_index_drop(&w);
         if (RAY_IS_ERR(r)) { ray_release(w); return r; }
     }
-    if (w->attrs & RAY_ATTR_SORTED) {
+    if (ray_attr_is_sorted(w)) {
         ray_t* c = ray_cow(w);
         if (!c || RAY_IS_ERR(c)) return c ? c : ray_error("oom", NULL);
         c->attrs &= ~RAY_ATTR_SORTED;
