@@ -301,6 +301,7 @@ int64_t ray_poll_sel_send(ray_selector_t* sel, const uint8_t* buf, int64_t len)
     if (!sel->tx.send_fn) { errno = EPIPE; return -1; }
     int64_t n = sel->tx.send_fn(sel->fd, (uint8_t*)buf, len);
     if (n == 0 || (n < 0 && errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK)) sel->tx_cut = true;
+    if (n < 0 && (errno == EPIPE || errno == ECONNRESET)) sel->peer_gone = true;
     return n;
 }
 

@@ -589,7 +589,10 @@ static int64_t conn_send_all(ray_selector_t* sel, const uint8_t* buf, size_t len
 {
     if (sel->tx_cut) { errno = EPIPE; return -1; }
     int64_t n = conn_send_all_raw(sel, buf, len, deadline_ms);
-    if (n < 0) sel->tx_cut = true;
+    if (n < 0) {
+        sel->tx_cut = true;
+        if (!sel->xport && (errno == EPIPE || errno == ECONNRESET)) sel->peer_gone = true;
+    }
     return n;
 }
 
@@ -3199,7 +3202,12 @@ void ray_ipc_drop(int64_t handle, uint64_t serial)
 {
     ray_poll_t* poll;
     ray_selector_t* sel = conn_resolve(&poll, handle);
-    if (sel && sel->serial == serial) ray_poll_deregister(poll, handle);
+    if (!sel || sel->serial != serial) return;
+    /* A peer that wrote and went: the poll loop runs what it wrote, then
+     * ends the connection on the hangup. */
+    char b;
+    if (sel->peer_gone && recv((ray_sock_t)sel->fd, &b, 1, MSG_PEEK) > 0) return;
+    ray_poll_deregister(poll, handle);
 }
 
 /* Sync round-trip on any connection handle.  Writes a SYNC frame, then

@@ -161,6 +161,7 @@ struct ray_selector {
      * at by every writer: ray_poll_sel_send, and in core/ipc.c conn_send_all,
      * upgrade_send and ray_ipc_try_send_frame. */
     bool             tx_cut;
+    bool             peer_gone;        /* a write on its socket found the peer gone: the loop gets the hangup */
     bool             by_us;            /* closed by this side's own choice, not over what the peer did */
     bool             rx_cut;           /* its last turn ended before its input did */
     uint64_t         round;            /* poll->round when it was registered */
