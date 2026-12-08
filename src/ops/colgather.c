@@ -31,6 +31,7 @@
 #include "store/enccol.h"      /* ray_enc_cellbuf_t */
 #include "vec/str.h"
 #include "vec/vec.h"           /* ray_str_pool_reserve, ray_raw_is_null */
+#include "core/block.h"         /* ray_block_size: the budget counts as head_put does */
 #include <assert.h>
 #include <stdatomic.h>
 #include <string.h>
@@ -45,9 +46,16 @@ uint64_t ray_col_test_gather_par(void) { return atomic_load_explicit(&g_par_gath
  * the task writes only its own output positions and its own pool, and
  * notes a null in `nulls` instead of the output's attrs, which only the
  * finish sets (after the join). */
+/* A cap on the STR pool bytes one gather copies, shared by its tasks:
+ * once spent, a copy fails (`limit`) and the gather is abandoned. */
+typedef struct {
+    _Atomic(int64_t) left;
+} gather_budget_t;
+
 typedef struct {
     ray_t*  out;
     ray_t*  pool;
+    gather_budget_t* budget;   /* NULL: no cap */
     uint8_t ow;          /* SYM: the output's width class */
     bool    nulls;       /* a null was written: HAS_NULLS at the finish */
 } gather_acc_t;
@@ -78,6 +86,9 @@ static void acc_abort(gather_acc_t* a) {
  * is created and grown as ray_str_vec_append's (ray_str_pool_reserve);
  * `range` when it would cross UINT32_MAX, as for any STR pool. */
 static ray_t* acc_pool_put(gather_acc_t* a, const char* p, uint32_t len, uint32_t* off) {
+    if (a->budget &&
+        atomic_fetch_sub_explicit(&a->budget->left, (int64_t)len, memory_order_relaxed) < (int64_t)len)
+        return ray_error("limit", "gather: past its byte budget");
     int64_t at;
     ray_err_t pe = ray_str_pool_reserve(&a->pool, len, &at);
     if (pe == RAY_ERR_RANGE)
@@ -793,7 +804,7 @@ ray_t* ray_col_gather_sel(ray_col_src_t* src, ray_t* sel, ray_t** out) {
     return acc_finish(&a, src, out);
 }
 
-ray_t* ray_col_gather_span(ray_col_src_t* src, int64_t lo, int64_t hi, ray_t** out) {
+static ray_t* gather_span(ray_col_src_t* src, int64_t lo, int64_t hi, gather_budget_t* budget, ray_t** out) {
     *out = NULL;
     if (lo < 0 || hi < lo || hi > src->len || lo % RAY_MORSEL_ELEMS)
         return ray_error("range", "gather: rows [%lld, %lld) of %lld", (long long)lo, (long long)hi, (long long)src->len);
@@ -801,6 +812,16 @@ ray_t* ray_col_gather_span(ray_col_src_t* src, int64_t lo, int64_t hi, ray_t** o
     gather_acc_t a;
     ray_t* err = acc_open(&a, src, n);
     if (err) return err;
+    a.budget = budget;
+    /* the budget counts what ray_enccol_head_put will: the vector, then a
+     * STR pool's header and texts, so a gather that finishes is kept */
+    if (budget) {
+        int64_t fixed = (int64_t)ray_block_size(a.out) + (src->type == RAY_STR ? 32 : 0);
+        if (atomic_fetch_sub_explicit(&budget->left, fixed, memory_order_relaxed) < fixed) {
+            acc_abort(&a);
+            return ray_error("limit", "gather: past its byte budget");
+        }
+    }
     /* every row of every vector is read: no point reads */
     gsel_in_t in = { .src = src, .end = hi };
     const int64_t s_lo = lo / RAY_MORSEL_ELEMS, s_hi = (hi + RAY_MORSEL_ELEMS - 1) / RAY_MORSEL_ELEMS;
@@ -829,7 +850,7 @@ ray_t* ray_col_gather_span(ray_col_src_t* src, int64_t lo, int64_t hi, ray_t** o
         for (int64_t t = 0; t < ntask; t++) pos0[t] = (s_lo + t * spt) * RAY_MORSEL_ELEMS - lo;
         pos0[ntask] = n;
         gsel_par_t c = { .in = in, .s_base = s_lo, .nseg = s_hi, .spt = spt, .pos0 = pos0, .acc = acc };
-        for (int64_t t = 0; t < ntask; t++) { acc[t].out = a.out; acc[t].ow = a.ow; }
+        for (int64_t t = 0; t < ntask; t++) { acc[t].out = a.out; acc[t].ow = a.ow; acc[t].budget = budget; }
         ray_scan_fail_init(&c.fail);
         ray_pool_dispatch_n(pool, gsel_task, &c, (uint32_t)ntask);
         err = ray_scan_fail_finish(&c.fail, pool);
@@ -841,6 +862,10 @@ ray_t* ray_col_gather_span(ray_col_src_t* src, int64_t lo, int64_t hi, ray_t** o
     }
     if (err) { acc_abort(&a); return err; }
     return acc_finish(&a, src, out);
+}
+
+ray_t* ray_col_gather_span(ray_col_src_t* src, int64_t lo, int64_t hi, ray_t** out) {
+    return gather_span(src, lo, hi, NULL, out);
 }
 
 /* Several encoded columns under one selection, one pool task a column
@@ -899,6 +924,27 @@ ray_t* ray_col_gather_sel_cols(ray_t* const* encs, int64_t n, ray_t* sel, ray_t*
 
 ray_t* ray_col_gather_slot(ray_t* enc) {
     return (enc && enc->type == RAY_ENCCOL && !(enc->attrs & RAY_ATTR_SLICE)) ? enc : NULL;
+}
+
+ray_t* ray_col_gather_head(ray_t* enc, int64_t n, int64_t pool_cap, bool* over, ray_t** out) {
+    *out = NULL;
+    *over = false;
+    ray_col_src_t s;
+    ray_t* err = ray_col_src_bind(enc, &s);
+    if (err) return err;
+    gather_budget_t b;
+    atomic_init(&b.left, pool_cap);
+    err = gather_span(&s, 0, n < s.len ? n : s.len, &b, out);
+    ray_col_src_release(&s);
+    /* the budget spent: whatever else failed with it, nothing is kept and
+     * the caller reads the column another way */
+    if (atomic_load_explicit(&b.left, memory_order_relaxed) < 0) {
+        if (err) ray_error_free(err);
+        if (*out) { ray_release(*out); *out = NULL; }
+        *over = true;
+        return NULL;
+    }
+    return err;
 }
 
 ray_t* ray_col_gather_enc(ray_t* enc, ray_t* sel, bool by_rows, const int64_t* ids, int64_t n, ray_t** out) {

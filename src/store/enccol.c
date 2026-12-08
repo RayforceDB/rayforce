@@ -81,7 +81,23 @@ static void dec_unlink(ray_enccol_t* e) {   /* under the lock */
  * its own segment's cache and by this vector: the segments count here while
  * the parted decode holds them (rc 2), and under their own entries once it
  * is dropped (rc 1), so each is counted once whichever holds it. */
+/* Bytes the first rows a take: kept hold (ray_enccol_head_put), counted as
+ * a decode is: none while an answer holds them too, a STR pool with its
+ * slots. */
+static int64_t head_bytes(const ray_t* h) {
+    if (!h || ray_atomic_load(&h->rc) > 1) return 0;
+    int64_t b = (int64_t)ray_block_size((ray_t*)h);
+    if (h->type == RAY_STR && h->str_pool && ray_atomic_load(&h->str_pool->rc) == 1)
+        b += (int64_t)ray_block_size(h->str_pool);
+    return b;
+}
+
+static int64_t dec_bytes_whole(const ray_enccol_t* e);
 static int64_t dec_bytes(const ray_enccol_t* e) {
+    return dec_bytes_whole(e) + head_bytes(e->head);
+}
+
+static int64_t dec_bytes_whole(const ray_enccol_t* e) {
     ray_t* d = e->decoded;
     if (!d || ray_atomic_load(&d->rc) > 1) return 0;
     int64_t b = (int64_t)ray_block_size(d);
@@ -99,19 +115,27 @@ static int64_t dec_bytes(const ray_enccol_t* e) {
     return b;
 }
 
+static void dec_link(ray_enccol_t* e) {   /* under the lock */
+    if (atomic_load_explicit(&e->dec_listed, memory_order_relaxed) || (!e->decoded && !e->head)) return;
+    e->dec_prev = NULL;
+    e->dec_next = g_dec_head;
+    if (g_dec_head) g_dec_head->dec_prev = e;
+    g_dec_head = e;
+    atomic_store_explicit(&e->dec_listed, true, memory_order_release);
+}
+
 static void dec_note(ray_enccol_t* e) {
     atomic_store_explicit(&e->dec_used, atomic_load_explicit(&g_dec_stmt, memory_order_relaxed),
                           memory_order_relaxed);
-    if (atomic_load_explicit(&e->dec_listed, memory_order_acquire)) return;
+    if (atomic_load_explicit(&e->dec_listed, memory_order_acquire) &&
+        !atomic_load_explicit(&e->head, memory_order_acquire)) return;
     dec_lock();
-    if (!atomic_load_explicit(&e->dec_listed, memory_order_relaxed) && e->decoded) {
-        e->dec_prev = NULL;
-        e->dec_next = g_dec_head;
-        if (g_dec_head) g_dec_head->dec_prev = e;
-        g_dec_head = e;
-        atomic_store_explicit(&e->dec_listed, true, memory_order_release);
-    }
+    /* a whole decode kept: the first rows a take kept are in it */
+    ray_t* h = e->decoded ? e->head : NULL;
+    if (h) e->head = NULL;
+    dec_link(e);
     dec_unlock();
+    if (h) ray_release(h);
 }
 
 static int64_t dec_total_locked(void) {
@@ -147,12 +171,17 @@ void ray_enccol_cache_trim(void) {
         }
         if (!v) break;
         ray_t* d = v->decoded;
-        bool parted = v->kind == RAY_ENCCOL_PARTED;
+        ray_t* h = v->head;                   /* the first rows a take kept go too */
+        bool parted = d && v->kind == RAY_ENCCOL_PARTED;
         v->decoded = NULL;
-        ray_enc_once_init(&v->once);          /* the next read decodes again */
+        v->head = NULL;
+        if (d) ray_enc_once_init(&v->once);   /* the next read decodes again */
         dec_unlink(v);
-        ray_idx_lazy_forget(d);               /* a lazy hash goes with its object */
-        ray_release(d);
+        if (d) {
+            ray_idx_lazy_forget(d);           /* a lazy hash goes with its object */
+            ray_release(d);
+        }
+        if (h) ray_release(h);
         /* Releasing a parted decode moves its segments' bytes to their own
          * entries: sum again then; otherwise the drop's bytes come off. */
         total = parted ? dec_total_locked() : total - vb;
@@ -166,17 +195,67 @@ void ray_enccol_test_cache_drop_all(void) {
     while (g_dec_head) {
         ray_enccol_t* v = g_dec_head;
         ray_t* d = v->decoded;
+        ray_t* h = v->head;
         v->decoded = NULL;
+        v->head = NULL;
         ray_enc_once_init(&v->once);
         dec_unlink(v);
         if (d) { ray_idx_lazy_forget(d); ray_release(d); }
+        if (h) ray_release(h);
     }
     dec_unlock();
+}
+
+/* The first rows a take: kept live under the decode list's lock, counted
+ * and trimmed with the decodes (dec_bytes, ray_enccol_cache_trim). */
+ray_t* ray_enccol_head_get(ray_t* encv, int64_t n) {
+    ray_enccol_t* e = encv && encv->type == RAY_ENCCOL ? ray_enccol_of(encv) : NULL;
+    if (!e || !atomic_load_explicit(&e->head, memory_order_acquire)) return NULL;
+    dec_lock();
+    ray_t* h = atomic_load_explicit(&e->head, memory_order_relaxed);
+    if (h && h->len < n) h = NULL;
+    if (h) {
+        ray_retain(h);
+        atomic_store_explicit(&e->dec_used, atomic_load_explicit(&g_dec_stmt, memory_order_relaxed),
+                              memory_order_relaxed);
+    }
+    dec_unlock();
+    return h;
+}
+
+void ray_enccol_head_refuse(ray_t* encv, int64_t n) {
+    ray_enccol_t* e = encv && encv->type == RAY_ENCCOL ? ray_enccol_of(encv) : NULL;
+    if (!e || n <= 0) return;
+    dec_lock();
+    if (!e->head_over || n < e->head_over) e->head_over = n;
+    dec_unlock();
+}
+
+void ray_enccol_head_put(ray_t* encv, ray_t* v) {
+    ray_enccol_t* e = encv && encv->type == RAY_ENCCOL ? ray_enccol_of(encv) : NULL;
+    if (!e || !v || RAY_IS_ERR(v) || v->len > RAY_ENCCOL_HEAD_MAX) return;
+    /* its bytes, as dec_bytes will count them once the take's answer is gone */
+    int64_t b = (int64_t)ray_block_size(v);
+    if (v->type == RAY_STR && v->str_pool) b += (int64_t)ray_block_size(v->str_pool);
+    if (b > RAY_ENCCOL_HEAD_BYTES) { ray_enccol_head_refuse(encv, v->len); return; }
+    ray_t* old = NULL;
+    dec_lock();
+    if (!e->decoded && (!e->head || e->head->len < v->len)) {
+        old = e->head;
+        ray_retain(v);
+        e->head = v;
+        atomic_store_explicit(&e->dec_used, atomic_load_explicit(&g_dec_stmt, memory_order_relaxed),
+                              memory_order_relaxed);
+        dec_link(e);
+    }
+    dec_unlock();
+    if (old) ray_release(old);
 }
 
 static void enccol_free(ray_enccol_t* e) {
     atomic_fetch_sub_explicit(&g_enccol_live, 1, memory_order_relaxed);
     if (atomic_load_explicit(&e->dec_listed, memory_order_acquire)) { dec_lock(); dec_unlink(e); dec_unlock(); }
+    if (e->head) ray_release(e->head);
     ray_idx_lazy_forget_enc(e);              /* a pending probe count goes with the payload */
     if (e->decoded) {
         ray_idx_lazy_forget(e->decoded);     /* a lazy hash goes with its object */
@@ -220,12 +299,14 @@ size_t ray_enccol_own_bytes(ray_t* v) {
     return (e && e->map) ? e->map->len : 0;
 }
 
-int ray_enccol_children(ray_t* v, ray_t* out[2]) {
+int ray_enccol_children(ray_t* v, ray_t* out[3]) {
     ray_enccol_t* e = ray_enccol_of(v);
     int n = 0;
     if (!e) return 0;
     if (e->decoded) out[n++] = e->decoded;
     if (e->wrapper) out[n++] = e->wrapper;
+    ray_t* h = atomic_load_explicit(&e->head, memory_order_acquire);
+    if (h) out[n++] = h;
     return n;
 }
 
@@ -2823,6 +2904,42 @@ static double enc_decode_bytes(ray_t* encv) {
     double b = (double)e->len * (double)ray_enccol_esz(e);
     if (e->type == RAY_STR && !e->synthetic) b += (double)e->hdr.str_pool_bytes;
     return b;
+}
+
+/* Bytes the first n rows of the column decoded would occupy, from
+ * metadata: each segment read in order, its decode bytes in proportion to
+ * the rows taken of it. */
+static double enc_head_bytes(ray_t* encv, int64_t n) {
+    ray_enccol_t* e = ray_enccol_of(encv);
+    if (!e || n <= 0) return 0;
+    if (e->kind == RAY_ENCCOL_PARTED) {
+        double b = 0;
+        for (int64_t i = 0, ns = e->wrapper ? e->wrapper->len : 0; i < ns && n > 0; i++) {
+            ray_t* s = ray_enccol_seg(encv, i);
+            if (!s) continue;
+            int64_t sl = s->type == RAY_ENCCOL ? ray_enccol_of(s)->len : s->len;
+            if (sl <= 0) continue;
+            int64_t r = n < sl ? n : sl;
+            double sb = s->type == RAY_ENCCOL ? enc_decode_bytes(s) : (double)ray_enccol_plain_bytes(s);
+            b += sb * (double)r / (double)sl;
+            n -= r;
+        }
+        return b;
+    }
+    if (e->len <= 0) return 0;
+    if (n > e->len) n = e->len;
+    return enc_decode_bytes(encv) * (double)n / (double)e->len;
+}
+
+bool ray_enccol_head_fits(ray_t* encv, int64_t n) {
+    ray_enccol_t* e = encv && encv->type == RAY_ENCCOL ? ray_enccol_of(encv) : NULL;
+    if (!e || n > RAY_ENCCOL_HEAD_MAX) return false;
+    dec_lock();
+    int64_t over = e->head_over;
+    dec_unlock();
+    if (over && n >= over) return false;
+    /* the vector's header and a STR pool's */
+    return enc_head_bytes(encv, n) + 64.0 <= (double)RAY_ENCCOL_HEAD_BYTES;
 }
 
 bool ray_enccol_decode_kept(ray_t* encv) {

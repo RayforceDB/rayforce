@@ -61,6 +61,15 @@ ray_t* ray_col_gather_span(ray_col_src_t* src, int64_t lo, int64_t hi, ray_t** o
  * (by_rows true), released.  NULL with *out set, or an owned error. */
 ray_t* ray_col_gather_slot(ray_t* enc);
 ray_t* ray_col_gather_enc(ray_t* enc, ray_t* sel, bool by_rows, const int64_t* ids, int64_t n, ray_t** out);
+/* The first n rows (all, if fewer) of the slot `enc` (ray_col_gather_slot),
+ * read by range: only the vectors they lie in are read, so a head of a
+ * compressed column does not decode it whole.  At most pool_cap bytes are
+ * built, counted as ray_enccol_head_put counts them: the result vector's
+ * block first, then a STR pool's header and the texts copied into it a row
+ * at a time.  Past it the gather is abandoned, what it built freed, and
+ * *over set with *out NULL.  NULL with *out set, NULL with *over, or an owned
+ * error. */
+ray_t* ray_col_gather_head(ray_t* enc, int64_t n, int64_t pool_cap, bool* over, ray_t** out);
 /* The encoded slots encs[0, n) (ray_col_gather_slot's; NULL entries
  * skipped) under selection sel, gathered at once into outs[0, n) when the
  * pool can take them a column a task: at least two of them, a selection
