@@ -1968,14 +1968,75 @@ static bool tbl_has_col(ray_t* tbl, int64_t sym) {
     return ray_table_col_meta(tbl, sym, &m);
 }
 
+/* The clauses of the select or update being run, the innermost; NULL in a
+ * delete, and outside a query. */
+static _Thread_local ray_t* g_query_clauses;
+
+/* Does `e` use a function written elsewhere, not a closure, whose body, or
+ * that of a function it names, has a name that is none of its parameters
+ * and that the query's caller has a local for?  In the body it is a column
+ * or a global; written in place in the query it would be the local.  `in`
+ * is NULL in the query's own text, else the function whose body it is.
+ * Also true past `*left` names and lists, which keeps the plan of before
+ * #2370. */
+static bool query_helper_meets_local(ray_t* e, ray_t* in, int depth, int* left) {
+    if (!e) return false;
+    if (e->type == RAY_LAMBDA)
+        return !LAMBDA_CLOSURE(e) && query_helper_meets_local(QBODY(e), e, depth + 1, left);
+    if (e->attrs & ATTR_QUOTED) return false;
+    if (e->type == RAY_DICT) return query_helper_meets_local(ray_dict_vals(e), in, depth, left);
+    if (e->type != -RAY_SYM && e->type != RAY_LIST) return false;
+    if (depth > 64 || --*left < 0) return true;
+    if (e->type == RAY_LIST) {
+        ray_t** es = (ray_t**)ray_data(e);   /* not-a-table */
+        for (int64_t i = 0; i < e->len; i++)
+            if (query_helper_meets_local(es[i], in, depth + 1, left)) return true;
+        return false;
+    }
+    if (in) {
+        int64_t id = e->i64;
+        const int64_t* segs;
+        if (ray_sym_is_dotted(id) && ray_sym_segs(id, &segs) >= 1) id = segs[0];
+        ray_t* ps = LAMBDA_PARAMS(in);
+        for (int64_t i = 0; ps && ps->type == RAY_SYM && i < ps->len; i++)
+            if (sym_cell_runtime_id(ps, i) == id) return false;
+        if (ray_env_has_lexical_local(id)) return true;
+    }
+    ray_t* fn = in ? ray_env_get_global(e->i64) : ray_env_get_head(e->i64);
+    return fn && fn->type == RAY_LAMBDA && query_helper_meets_local(fn, NULL, depth, left);
+}
+
+/* Does a local of the name `sym`, which a column has too, take the call's
+ * head from the column?  Only in a select or an update, and not in one with
+ * by:, nor in one that uses a function whose body has a name the caller has
+ * a local for, which is not that local: these, and a delete, are planned as
+ * before #2370. */
+static __attribute__((noinline, cold)) bool query_head_local_wins(int64_t sym) {
+    if (!ray_env_has_lexical_local(sym)) return false;
+    ray_t* d = g_query_clauses;
+    if (!d || d->type != RAY_DICT) return false;
+    int left = 4096;
+    return !dict_get(d, "by") && !query_helper_meets_local(d, NULL, 0, &left);
+}
+
 /* Does a column of `tbl` hide the name `sym` as a call's head?  Only
  * when the name's global is not the builtin of that name, told by the
- * object it holds (ray_env_global_builtin): a builtin wins over a column of its name in head position on every route
- * (#2072), as the evaluator calls it (ray_env_head_builtin), while a user's
- * global, an alias of a builtin included, stays hidden (#2070).  The
- * global is read only for a name a column has. */
+ * object it holds (ray_env_global_builtin): a builtin wins over a column
+ * of its name in head position on every route (#2072), as the evaluator
+ * calls it (ray_env_head_builtin), while a user's global, an alias of a
+ * builtin included, stays hidden (#2070).  Nor when a parameter, a `let`
+ * or a captured variable has the name, in a query without by:: the call
+ * is of what it holds (query_head_local_wins).  Both are read only for a name a
+ * column has. */
 static inline __attribute__((always_inline)) bool query_head_col_hides(ray_t* tbl, int64_t sym) {
-    return tbl_has_col(tbl, sym) && !ray_env_global_builtin(sym);
+    return tbl_has_col(tbl, sym) && !ray_env_global_builtin(sym) && !query_head_local_wins(sym);
+}
+
+/* query_head_col_hides for a head in the body of a named helper (`body`):
+ * its free names are columns and globals, never a local of the query's
+ * caller. */
+static inline bool query_head_col_hides_in(ray_t* tbl, int64_t sym, bool body) {
+    return body ? tbl_has_col(tbl, sym) && !ray_env_global_builtin(sym) : query_head_col_hides(tbl, sym);
 }
 
 /* A name, no column of `tbl`, bound to a list: one whole value inside a
@@ -6001,7 +6062,7 @@ static clo_val_t clo_of_fn(ray_t* v) {
 static ray_t* clo_outer(int64_t id, clo_walk_t* w) {
     ray_t* v = w->body ? NULL : ray_env_get_lexical_local(id);
     if (v) return RAY_IS_ERR(v) ? NULL : v;
-    bool hidden = query_head_col_hides(w->tbl, id);
+    bool hidden = query_head_col_hides_in(w->tbl, id, w->body);
     for (int64_t i = 0; i < w->n_keys && !hidden; i++) hidden = sym_cell_runtime_id(w->keys, i) == id;
     if (hidden) {
         ray_t* g = ray_env_get_global(id);
@@ -7666,7 +7727,7 @@ ray_t* query_walk_impl(ray_t* expr, ray_t* tbl,
     int64_t nleads = 0;
     bool named = false;
     if (es[0]->type == -RAY_SYM && !(es[0]->attrs & ATTR_QUOTED) &&
-        !query_head_col_hides(tbl, es[0]->i64) && !query_head_bound(es[0]->i64)) {
+        !query_head_col_hides_in(tbl, es[0]->i64, named_body) && !query_head_bound(es[0]->i64)) {
         /* written as (do ...) only through a global: a parameter or `let`
          * of the query's scope is left to the call (#2074) */
         ray_t* fn = !lead_walk ? ray_env_get_head(es[0]->i64)
@@ -11137,7 +11198,7 @@ static bool expr_nests_whole_verb_in(ray_t* e, ray_t* tbl, int depth, const wv_s
             if (k < 0 || !at->fnv[k]) return false;
             fnv = at->fnv[k]; lex = at->fnsc[k];
         } else {
-            bool col = query_head_col_hides(tbl, h->i64);
+            bool col = query_head_col_hides_in(tbl, h->i64, sc != NULL);
             if (col && (sc || !ray_env_has_lexical_local(h->i64))) { WV_SJ_SKIP(); return false; }
             ray_t* v = sc ? ray_env_get_global(h->i64) : ray_env_get_head(h->i64);
             if (!v) { WV_SJ_SKIP(); return false; }
@@ -33584,8 +33645,11 @@ static __attribute__((noinline)) ray_t* update_bind_named(int64_t sym, ray_t* r)
 }
 ray_t* ray_select(ray_t** args, int64_t n) {
     bool was = plan_oom_begin();
-    if (RAY_UNLIKELY(!qfa_none())) return plan_oom_end(ray_select_qfa(args, n), was);
-    return plan_oom_end(ray_select_forms(args, n), was);
+    ray_t* outer = g_query_clauses;
+    g_query_clauses = n == 1 ? args[0] : NULL;
+    ray_t* r = RAY_UNLIKELY(!qfa_none()) ? ray_select_qfa(args, n) : ray_select_forms(args, n);
+    g_query_clauses = outer;
+    return plan_oom_end(r, was);
 }
 
 static __attribute__((noinline)) ray_t* select_reenter_leads(ray_t** args, unsigned plan) {
@@ -56358,8 +56422,11 @@ static __attribute__((noinline, cold)) ray_t* ray_update_qfa(ray_t** args, int64
 
 ray_t* ray_update(ray_t** args, int64_t n) {
     bool was = plan_oom_begin();
-    if (RAY_UNLIKELY(!qfa_none())) return plan_oom_end(ray_update_qfa(args, n), was);
-    return plan_oom_end(ray_update_forms(args, n), was);
+    ray_t* outer = g_query_clauses;
+    g_query_clauses = n == 1 ? args[0] : NULL;
+    ray_t* r = RAY_UNLIKELY(!qfa_none()) ? ray_update_qfa(args, n) : ray_update_forms(args, n);
+    g_query_clauses = outer;
+    return plan_oom_end(r, was);
 }
 
 /* (count x) of an atom that reads no column is 1, as in select (#2005):
@@ -64989,7 +65056,11 @@ ray_t* ray_delete(ray_t** args, int64_t n) {
     g_query_under_way++;
     /* planned as an update is: the plan's oom flag read as there (#2330) */
     bool was = plan_oom_begin();
-    return plan_oom_end(query_depth_end(delete_run(args, n), "delete"), was);
+    ray_t* outer = g_query_clauses;
+    g_query_clauses = NULL;   /* a delete is planned as before #2370 */
+    ray_t* r = query_depth_end(delete_run(args, n), "delete");
+    g_query_clauses = outer;
+    return plan_oom_end(r, was);
 }
 
 static ray_t* ray_delete_hoisted(ray_t** args, int64_t n) {
