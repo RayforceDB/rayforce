@@ -2283,109 +2283,6 @@ static test_result_t test_ipc_send_lazy_msg(void) {
     PASS();
 }
 
-/* ---- test_ipc_hooks_lifecycle ------------------------------------------- */
-/*
- * End-to-end exercise of the `.ipc.on.*` connection hooks on the
- * server path.  Three hooks are installed via `set`; a single round-trip
- * (open → SYNC eval → close) drives them all.  We track side effects
- * through plain user-bound globals that hooks mutate, then read those
- * globals back after the connection lifecycle has completed.
- *
- * Covers: the reserved-namespace allow-list for .ipc.on.*, hook_lookup,
- * hook_call_lifecycle, the sync-message dispatch replacement in
- * eval_payload_core, and `.ipc.handle` thread-local set/restore around
- * the eval window.  The "_hook_sync_handle" assertion is the cross-
- * thread piece: the server thread writes through ray_env_set into the
- * same global env the test thread reads via ray_env_resolve.
- */
-static test_result_t test_ipc_hooks_lifecycle(void) {
-    /* Wire up counters + hooks BEFORE the server thread starts so the
-     * very first `.ipc.on.open` fired sees the binding. */
-    const char* setup =
-        "(set _hook_open 0)"
-        "(set _hook_close 0)"
-        "(set _hook_sync_handle (- 0 99))"
-        "(set _hook_sync_msg 0)"
-        /* Lifecycle hooks: just bump counters.  Return value ignored. */
-        "(set .ipc.on.open  (fn [h] (set _hook_open  (+ _hook_open  1))))"
-        "(set .ipc.on.close (fn [h] (set _hook_close (+ _hook_close 1))))"
-        /* Sync hook: capture the handle visible via `.ipc.handle`, then
-         * parse + eval the inbound message and return its result so the
-         * client still gets a sensible response.  We use `parse + eval`
-         * because Rayfall's `eval` operates on a parsed AST, while the
-         * client sends a string source — the dual-path the default in
-         * eval_payload_core handles is now the user's responsibility. */
-        "(set .ipc.on.sync  (fn [m] "
-        "  (set _hook_sync_handle (.ipc.handle)) "
-        "  (set _hook_sync_msg 1) "
-        "  (eval (parse m))))";
-    ray_t* r = ray_eval_str(setup);
-    TEST_ASSERT_NOT_NULL(r);
-    TEST_ASSERT_FALSE(RAY_IS_ERR(r));
-    if (r != RAY_NULL_OBJ) ray_release(r);
-
-    ray_test_server_t srv;
-    RAY_TEST_SERVER_START(srv);
-    uint16_t port = srv.port;
-
-    int64_t h = ray_ipc_connect("127.0.0.1", port, NULL, NULL, 0);
-    TEST_ASSERT((h) >= (0), "h >= 0");
-
-    /* One SYNC round-trip — drives on.open (after handshake), on.sync
-     * (during eval), and on.close (on client-side close below). */
-    ray_t* msg = ray_str("(+ 2 3)", 7);
-    ray_t* resp = ray_ipc_send(h, msg);
-    ray_release(msg);
-    TEST_ASSERT_NOT_NULL(resp);
-    TEST_ASSERT_FALSE(RAY_IS_ERR(resp));
-    TEST_ASSERT_EQ_I(resp->type, -RAY_I64);
-    TEST_ASSERT_EQ_I(resp->i64, 5);
-    ray_release(resp);
-
-    /* Trigger on.close on the SERVER side by tearing the connection
-     * down from underneath the poll loop.  Closing the client socket
-     * makes the server's recv return 0, which routes through conn_close
-     * → hook_call_lifecycle(CLOSE). */
-    ray_ipc_close(h);
-    sleep_ms(50);
-
-    /* Stop the server before reading hook side effects — guarantees
-     * the close hook has fired (otherwise we'd race the poll loop). */
-    ray_test_server_stop(&srv);
-
-    /* Read counters back through the global env.  on.open + on.sync
-     * fired exactly once; on.close fired twice — once on the client for
-     * its own outbound handle (ray_ipc_close, #503) and once on the
-     * server for the inbound one.  `_hook_sync_handle` records
-     * `.ipc.handle` as seen INSIDE the sync hook.  A handle is the
-     * connection's selector id, so assert it is a real handle rather
-     * than a fixed number — the exact id depends on selector allocation
-     * (the listener takes one first). */
-    int64_t sym_open  = ray_sym_intern("_hook_open",        strlen("_hook_open"));
-    int64_t sym_close = ray_sym_intern("_hook_close",       strlen("_hook_close"));
-    int64_t sym_h     = ray_sym_intern("_hook_sync_handle", strlen("_hook_sync_handle"));
-    int64_t sym_msg   = ray_sym_intern("_hook_sync_msg",    strlen("_hook_sync_msg"));
-
-    ray_t* v_open  = ray_env_get(sym_open);   TEST_ASSERT_NOT_NULL(v_open);
-    ray_t* v_close = ray_env_get(sym_close);  TEST_ASSERT_NOT_NULL(v_close);
-    ray_t* v_h     = ray_env_get(sym_h);      TEST_ASSERT_NOT_NULL(v_h);
-    ray_t* v_msg   = ray_env_get(sym_msg);    TEST_ASSERT_NOT_NULL(v_msg);
-
-    TEST_ASSERT_EQ_I(v_open->i64,  1);
-    TEST_ASSERT_EQ_I(v_close->i64, 2);
-    TEST_ASSERT_EQ_I(v_msg->i64,   1);
-    TEST_ASSERT((v_h->i64) >= (0), "sync hook saw a real handle, not -1");
-
-    /* `.ipc.handle` outside any hook reads back -1. */
-    ray_t* handle_outside = ray_eval_str("(.ipc.handle)");
-    TEST_ASSERT_NOT_NULL(handle_outside);
-    TEST_ASSERT_FALSE(RAY_IS_ERR(handle_outside));
-    TEST_ASSERT_EQ_I(handle_outside->type, -RAY_I64);
-    TEST_ASSERT_EQ_I(handle_outside->i64, -1);
-    if (handle_outside != RAY_NULL_OBJ) ray_release(handle_outside);
-    PASS();
-}
-
 /* ---- test_ipc_hooks_auth_narrow ----------------------------------------- */
 /*
  * Poll-based server with `-u` auth + a `.ipc.on.auth` hook that rejects
@@ -2447,7 +2344,7 @@ static test_result_t test_ipc_hooks_auth_narrow(void) {
  * ordering barrier (TCP guarantees the async message is drained first).
  * We then read `_async_got` back from the shared global env to prove
  * delivery, and assert the builtin returned the null object on a good
- * local send.  Mirrors test_ipc_hooks_lifecycle's server setup.
+ * local send.
  */
 static test_result_t test_ipc_post_delivery(void) {
     const char* setup =
@@ -4875,6 +4772,124 @@ static void drop(ray_t* r) {
 }
 #endif
 
+/* ---- The .ipc.on.* hooks of a server and of its client --------------------
+ * The server is a process of its own (#2352, #1675): a runtime has one
+ * evaluating thread, and the two sides' hooks run at the same time. */
+#if !defined(RAY_OS_WINDOWS)
+static int64_t send_i64(int64_t h, const char* q) {
+    ray_t* r = send_str(h, q);
+    int64_t v = r && r->type == -RAY_I64 ? r->i64 : r && r->type == -RAY_BOOL ? r->b8 : INT64_MIN;
+    if (v == INT64_MIN) fprintf(stderr, "%s: %s\n", q, r && RAY_IS_ERR(r) ? ray_err_code(r) : "no integer");
+    drop(r);
+    return v;
+}
+static int64_t eval_i64(const char* q) {
+    ray_t* r = ray_eval_str(q);
+    int64_t v = r && r->type == -RAY_I64 ? r->i64 : INT64_MIN;
+    drop(r);
+    return v;
+}
+/* Ask the server for q until it answers at least want, 10 s at most. */
+static int64_t send_until(int64_t h, const char* q, int64_t want) {
+    int64_t v = INT64_MIN;
+    for (int i = 0; i < 1000 && (v = send_i64(h, q)) < want; i++) sleep_ms(10);
+    return v;
+}
+/* Serve this side's poll until q is at least want, 10 s at most. */
+static int64_t pump_until(const char* q, int64_t want) {
+    int64_t v = INT64_MIN;
+    for (int i = 0; i < 1000 && (v = eval_i64(q)) < want; i++)
+        ray_poll_run_for((ray_poll_t*)ray_runtime_get_poll(), 10);
+    return v;
+}
+
+/* A connection's life on the server: on.open once, on.sync in place of the
+ * evaluation with the connection's handle in (.ipc.handle), on.close once. */
+static test_result_t hooks_lifecycle_on(uint16_t port) {
+    int64_t hc = connect_retry(port);
+    TEST_ASSERT_TRUE(hc >= 0);
+    TEST_ASSERT_EQ_I(send_i64(hc,
+        "(do (set _open 0) (set _close 0) (set _handle -99) (set _msgs 0)"
+        " (set .ipc.on.open (fn [h] (set _open (+ _open 1))))"
+        " (set .ipc.on.close (fn [h] (set _close (+ _close 1)))) 1)"), 1);
+    int64_t h = connect_retry(port);
+    TEST_ASSERT_TRUE(h >= 0);
+    TEST_ASSERT_EQ_I(send_i64(hc,
+        "(do (set .ipc.on.sync (fn [m] (set _handle (.ipc.handle)) (set _msgs (+ _msgs 1)) (eval (parse m)))) 1)"), 1);
+    TEST_ASSERT_EQ_I(send_i64(h, "(+ 2 3)"), 5);
+    TEST_ASSERT_EQ_I(send_i64(hc, "_msgs"), 2);   /* this message is the second */
+    int64_t seen = send_i64(h, "_handle");
+    TEST_ASSERT_TRUE(seen >= 0);
+    TEST_ASSERT_TRUE(send_i64(hc, "_handle") != seen);
+    ray_ipc_close(h);
+    TEST_ASSERT_EQ_I(send_until(hc, "_close", 1), 1);
+    TEST_ASSERT_EQ_I(send_i64(hc, "_open"), 1);
+    ray_ipc_close(hc);
+    TEST_ASSERT_EQ_I(eval_i64("(.ipc.handle)"), -1);   /* outside any hook */
+    PASS();
+}
+
+/* on.close fires for an outbound connection too (#503), once however it
+ * ends: closed by the peer, reset by it, or closed here.  on.open is the
+ * accepting side's only. */
+static test_result_t outbound_close_hook_on(uint16_t port) {
+    ray_ipc_xport_policy_set(RAY_IPC_XPORT_TCP);   /* a reset is the socket's */
+    TEST_ASSERT_EQ_I(eval_i64(
+        "(do (set _open 0) (set _out 0) (set .ipc.on.open (fn [h] (set _open (+ _open 1))))"
+        " (set .ipc.on.close (fn [h] (if (at (.ipc.handle h) 'inbound) (set _out -1000) (set _out (+ _out 1))))) 1)"), 1);
+    int64_t hc = connect_retry(port);
+    TEST_ASSERT_TRUE(hc >= 0);
+    TEST_ASSERT_EQ_I(send_i64(hc,
+        "(do (set _open 0) (set _in 0) (set .ipc.on.open (fn [h] (set _open (+ _open 1))))"
+        " (set .ipc.on.close (fn [h] (if (at (.ipc.handle h) 'inbound) (set _in (+ _in 1)) (set _in -1000)))) 1)"), 1);
+    int64_t h1 = connect_retry(port), h2 = connect_retry(port), h3 = connect_retry(port);
+    TEST_ASSERT_TRUE(h1 >= 0 && h2 >= 0 && h3 >= 0);
+    TEST_ASSERT_EQ_I(send_until(hc, "_open", 3), 3);
+    TEST_ASSERT_EQ_I(send_i64(hc, "(at (.ipc.handle (.ipc.handle)) 'inbound)"), 1);
+    ray_ipc_tx_info_t ti;
+    TEST_ASSERT_EQ_I(ray_ipc_tx_info(h1, &ti), RAY_OK);
+    TEST_ASSERT_FALSE(ti.inbound);
+
+    /* the peer closes h1 */
+    char src[64];
+    snprintf(src, sizeof src, "(do (.ipc.close %lld) 1)", (long long)send_i64(h1, "(.ipc.handle)"));
+    TEST_ASSERT_EQ_I(send_i64(hc, src), 1);
+    TEST_ASSERT_EQ_I(pump_until("_out", 1), 1);
+
+    /* the peer resets h2: it closes it with a second message unread, sent
+     * while it sleeps */
+    const char* slow = "(do (.time.sleep 100) (.ipc.close (.ipc.handle)))";
+    ray_t* m = ray_str(slow, strlen(slow));
+    TEST_ASSERT_EQ_I(ray_ipc_send_async(h2, m), RAY_OK);
+    TEST_ASSERT_EQ_I(ray_ipc_send_async(h2, m), RAY_OK);
+    ray_release(m);
+    TEST_ASSERT_EQ_I(pump_until("_out", 2), 2);
+
+    /* closed here */
+    ray_ipc_close(h3);
+    TEST_ASSERT_EQ_I(pump_until("_out", 3), 3);
+    TEST_ASSERT_EQ_I(send_until(hc, "_in", 3), 3);
+    TEST_ASSERT_EQ_I(eval_i64("_open"), 0);
+    TEST_ASSERT_EQ_I(eval_i64("_out"), 3);
+    ray_ipc_close(hc);
+    PASS();
+}
+
+static test_result_t with_server(const char* dir, test_result_t (*fn)(uint16_t)) {
+    uint16_t port = serve_server(dir);
+    if (!port) { serve_stop(dir); FAIL("the server did not come up"); }
+    test_result_t r = fn(port);
+    ray_ipc_xport_policy_set(RAY_IPC_XPORT_AUTO);
+    serve_stop(dir);
+    return r;
+}
+static test_result_t test_ipc_hooks_lifecycle(void)     { return with_server("/tmp/ipc_hooks_life", hooks_lifecycle_on); }
+static test_result_t test_ipc_outbound_close_hook(void) { return with_server("/tmp/ipc_out_close", outbound_close_hook_on); }
+#else
+static test_result_t test_ipc_hooks_lifecycle(void)     { SKIP("test/serve.sh needs a POSIX shell"); }
+static test_result_t test_ipc_outbound_close_hook(void) { SKIP("test/serve.sh needs a POSIX shell"); }
+#endif
+
 /* ---- #1489: a client's cancel ends a (.time.sleep) on the server -------
  * A sleep is one long request on a single-threaded server: the client's
  * cancel (the out-of-band byte its Ctrl-C sends) must end it promptly with
@@ -5866,6 +5881,7 @@ const test_entry_t ipc_entries[] = {
     { "ipc/journal_restricted",          test_ipc_journal_restricted,             ipc_setup, ipc_teardown },
     { "ipc/send_lazy_msg",               test_ipc_send_lazy_msg,                  ipc_setup, ipc_teardown },
     { "ipc/hooks_lifecycle",             test_ipc_hooks_lifecycle,                ipc_setup, ipc_teardown },
+    { "ipc/outbound_close_hook",         test_ipc_outbound_close_hook,            ipc_setup, ipc_teardown },
     { "ipc/hooks_auth_narrow",           test_ipc_hooks_auth_narrow,              ipc_setup, ipc_teardown },
     { "ipc/post_delivery",               test_ipc_post_delivery,                  ipc_setup, ipc_teardown },
     { "ipc/post_invalid_handle",         test_ipc_post_invalid_handle,            ipc_setup, ipc_teardown },
