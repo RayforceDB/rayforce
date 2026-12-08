@@ -862,6 +862,74 @@ static test_result_t test_ipc_poll_based_listen(void) {
     PASS();
 }
 
+/* ---- This process the server, its client a process of its own ------------
+ * For a test that looks into the server (its globals, its journal): the
+ * requests run on this thread, as the runtime's one evaluating thread does
+ * it (#2357).  `body` is Rayfall run after (set P "127.0.0.1:<port>").  What
+ * it printed, or NULL when it did not end within 30 s; valid until the next
+ * call. */
+#if !defined(RAY_OS_WINDOWS)
+#define NEEDS_CLIENT_PROCESS()
+static const char* client_run(bool restricted, const char* body) {
+    static char text[4096];
+    ray_poll_t* poll = (ray_poll_t*)ray_runtime_get_poll();
+    ray_poll_set_restricted(poll, restricted);
+    int64_t id = ray_ipc_listen(poll, 0);
+    if (id < 0) return NULL;
+    char base[200], path[300], cmd[1000];
+    snprintf(base, sizeof base, "%s", ray_test_tmp("/tmp/ipc_client"));
+    snprintf(path, sizeof path, "%s.done", base);
+    remove(path);
+    snprintf(path, sizeof path, "%s.rfl", base);
+    FILE* f = fopen(path, "w");
+    if (!f) return NULL;
+    fprintf(f, "(set P \"127.0.0.1:%u\")\n%s\n", (unsigned)get_listen_port((ray_sock_t)ray_poll_get(poll, id)->fd), body);
+    fclose(f);
+    snprintf(cmd, sizeof cmd, "(./rayforce %s.rfl </dev/null >%s.out 2>&1; touch %s.done) &", base, base, base);
+    if (system(cmd) != 0) return NULL;
+    snprintf(path, sizeof path, "%s.done", base);
+    for (int i = 0; i < 3000 && access(path, F_OK) != 0; i++) ray_poll_run_for(poll, 10);
+    bool done = access(path, F_OK) == 0;
+    ray_poll_run_for(poll, 0);
+    ray_poll_deregister(poll, id);
+    remove(path);
+    snprintf(path, sizeof path, "%s.out", base);
+    f = fopen(path, "r");
+    text[f ? fread(text, 1, sizeof text - 1, f) : 0] = 0;
+    if (f) fclose(f);
+    remove(path);
+    snprintf(path, sizeof path, "%s.rfl", base);
+    remove(path);
+    return done ? text : NULL;
+}
+#else
+#define NEEDS_CLIENT_PROCESS() SKIP("starts its client through a POSIX shell")
+static const char* client_run(bool restricted, const char* body) { (void)restricted; (void)body; return NULL; }
+#endif
+
+/* Requests on one connection, each answered by an integer, or by `access`
+ * where -1 is wanted. */
+static bool client_asks(bool restricted, const char* const* asks, const int64_t* wants, int n) {
+    char body[3000] = "(set h (.ipc.open P 10000))\n";
+    for (int i = 0; i < n; i++) {
+        size_t at = strlen(body);
+        snprintf(body + at, sizeof body - at, "(println (format \"%%\" (try (.ipc.send h \"%s\" 10000) (fn [e] e))))\n", asks[i]);
+    }
+    const char* out = client_run(restricted, body);
+    int bad = out ? 0 : 1;
+    for (int i = 0; out && i < n; i++) {
+        char want[32];
+        snprintf(want, sizeof want, wants[i] < 0 ? "{code:access " : "%lld\n", (long long)wants[i]);
+        const char* nl = strchr(out, '\n');
+        if (strncmp(out, want, strlen(want)) != 0 || !nl) {
+            bad++;
+            fprintf(stderr, "  request %s: unexpected answer %.*s\n", asks[i], nl ? (int)(nl - out) : 80, out);
+        }
+        out = nl ? nl + 1 : "";
+    }
+    return bad == 0;
+}
+
 /* ---- test_ipc_poll_public_restricted ----------------------------------- */
 /*
  * An embedder can make `.sys.listen` connections read-only without
@@ -871,63 +939,22 @@ static test_result_t test_ipc_poll_based_listen(void) {
  * as an embedder's is, and the client a process of its own (#2357).
  */
 static test_result_t test_ipc_poll_public_restricted(void) {
-#if !defined(RAY_OS_WINDOWS)
-    ray_poll_t* poll = (ray_poll_t*)ray_runtime_get_poll();
+    NEEDS_CLIENT_PROCESS();
     ray_poll_set_restricted(NULL, true); /* documented no-op */
-    ray_poll_set_restricted(poll, true);
-    int64_t listener_id = ray_ipc_listen(poll, 0);
-    TEST_ASSERT((listener_id) >= (0), "listener_id >= 0");
-    uint16_t port = get_listen_port((ray_sock_t)ray_poll_get(poll, listener_id)->fd);
-    TEST_ASSERT((port) > (0), "port > 0");
     ray_t* hook_before = ray_env_get(ray_sym_intern(".ipc.on.close", 13));
-
     /* A request's top-level `let` would bind a global: refused like `set`,
      * for a plain name and for a connection hook alike.  A `let` inside
      * `do` stays local and runs. */
-    static const struct { const char *ask, *want; } reqs[] = {
-        { "(+ 3 4)", "7" },
-        { "((fn [x] (set '__rf_issue_371_ipc_injected 1)) 0)", "{code:access" },
-        { "(let __rf_ipc_let_global 1)", "{code:access" },
-        { "(let .ipc.on.close (fn [h] 0))", "{code:access" },
-        { "(do (let y 20) (+ y 1))", "21" },
-    };
-    enum { NREQ = sizeof reqs / sizeof reqs[0] };
-    char script[300], out[300], done[300], cmd[1000], line[512];
-    snprintf(script, sizeof script, "%s", ray_test_tmp("/tmp/ipc_pub_restricted.rfl"));
-    snprintf(out, sizeof out, "%s", ray_test_tmp("/tmp/ipc_pub_restricted.out"));
-    snprintf(done, sizeof done, "%s", ray_test_tmp("/tmp/ipc_pub_restricted.done"));
-    remove(done);
-    FILE* f = fopen(script, "w");
-    TEST_ASSERT_NOT_NULL(f);
-    fprintf(f, "(set h (.ipc.open \"127.0.0.1:%u\" 10000))\n", (unsigned)port);
-    for (int i = 0; i < NREQ; i++)
-        fprintf(f, "(println (format \"%%\" (try (.ipc.send h \"%s\" 10000) (fn [e] e))))\n", reqs[i].ask);
-    fclose(f);
-    snprintf(cmd, sizeof cmd, "(./rayforce %s </dev/null >%s 2>&1; touch %s) &", script, out, done);
-    TEST_ASSERT_EQ_I(system(cmd), 0);
-    for (int i = 0; i < 3000 && access(done, F_OK) != 0; i++) ray_poll_run_for(poll, 10);
-
-    int bad = 0;
-    f = fopen(out, "r");
-    TEST_ASSERT_NOT_NULL(f);
-    for (int i = 0; i < NREQ; i++) {
-        bool got = fgets(line, sizeof line, f) != NULL;
-        if (!got || strncmp(line, reqs[i].want, strlen(reqs[i].want)) != 0) {
-            bad++;
-            fprintf(stderr, "  request %s: unexpected answer %s\n", reqs[i].ask, got ? line : "(none)");
-        }
-    }
-    fclose(f);
-    remove(script); remove(out); remove(done);
-    TEST_ASSERT_EQ_I(bad, 0);
+    static const char* const asks[] = { "(+ 3 4)", "((fn [x] (set '__rf_issue_371_ipc_injected 1)) 0)",
+                                        "(let __rf_ipc_let_global 1)", "(let .ipc.on.close (fn [h] 0))",
+                                        "(do (let y 20) (+ y 1))" };
+    static const int64_t wants[] = { 7, -1, -1, -1, 21 };
+    TEST_ASSERT_TRUE(client_asks(true, asks, wants, 5));
     TEST_ASSERT_NULL(ray_env_get(ray_sym_intern("__rf_issue_371_ipc_injected", 27)));
     TEST_ASSERT_NULL(ray_env_get(ray_sym_intern("__rf_ipc_let_global", 19)));
     TEST_ASSERT(ray_env_get(ray_sym_intern(".ipc.on.close", 13)) == hook_before,
                 "restricted let left .ipc.on.close as it was");
     PASS();
-#else
-    SKIP("starts its client through a POSIX shell");
-#endif
 }
 
 /* ---- test_ipc_restricted_trusted_verb ---------------------------------- */
@@ -1019,25 +1046,6 @@ static test_result_t test_ipc_restricted_trusted_verb(void) {
  */
 static void ipc_rm_journal(const char* jbase);
 
-static bool rf787_replay_reqs(uint16_t port, const char* const* asks, const int64_t* wants, int n) {
-    int64_t h = ray_ipc_connect("127.0.0.1", port, NULL, NULL, 0);
-    if (h < 0) return false;
-    int bad = 0;
-    for (int i = 0; i < n; i++) {
-        ray_t* msg = ray_str(asks[i], strlen(asks[i]));
-        ray_t* got = ray_ipc_send(h, msg);
-        ray_release(msg);
-        bool ok = got && (wants[i] < 0
-            ? RAY_IS_ERR(got) && strcmp(ray_err_code(got), "access") == 0
-            : !RAY_IS_ERR(got) && got->type == -RAY_I64 && got->i64 == wants[i]);
-        if (!ok) { bad++; fprintf(stderr, "  request %s: unexpected answer\n", asks[i]); }
-        if (got && RAY_IS_ERR(got)) ray_error_free(got);
-        else if (got) ray_release(got);
-    }
-    ray_ipc_close(h);
-    return bad == 0;
-}
-
 static int64_t rf787_replay_global(const char* name) {
     ray_t* v = ray_env_get_global(ray_sym_intern(name, strlen(name)));
     return v && v->type == -RAY_I64 ? v->i64 : -1;
@@ -1054,6 +1062,7 @@ static void rf787_replay_fresh(void) {
 }
 
 static test_result_t test_ipc_restricted_trusted_replay(void) {
+    NEEDS_CLIENT_PROCESS();
     const char* jbase = ray_test_tmp("/tmp/rayforce_test_ipc_trust_replay");
     ipc_rm_journal(jbase);
     const char* defs =
@@ -1084,12 +1093,9 @@ static test_result_t test_ipc_restricted_trusted_replay(void) {
     ray_t* b = ray_eval_str(boot_a);
     TEST_ASSERT_TRUE(b && !RAY_IS_ERR(b));
     ray_release(b);
-    ray_test_server_t srv;
-    RAY_TEST_SERVER_START_OPTS(srv, NULL, true);
     const char* asks1[] = { "(__rf787_put 5)", "(__rf787_chg 5)", "(__rf787_snap)" };
     const int64_t wants1[] = { 5, 5, 0 };
-    bool run1 = rf787_replay_reqs(srv.port, asks1, wants1, 3);
-    ray_test_server_stop(&srv);
+    bool run1 = client_asks(true, asks1, wants1, 3);
     TEST_ASSERT_EQ_I(ray_journal_close(), RAY_OK);
     TEST_ASSERT_TRUE(run1);
 
@@ -1100,15 +1106,13 @@ static test_result_t test_ipc_restricted_trusted_replay(void) {
     b = ray_eval_str(boot_b);
     TEST_ASSERT_TRUE(b && !RAY_IS_ERR(b));
     ray_release(b);
-    RAY_TEST_SERVER_START_OPTS(srv, NULL, true);
     const char* asks2[] = { "(__rf787_put 6)", "(__rf787_good 7)", "(do (__rf787_good 8) (__rf787_put 9))",
                             "(last (map __rf787_good (+ 10 (til 10))))", "(__rf787_tw2 6)",
                             "(do (try (__rf787_tw2 7) (fn [e] 0)) (__rf787_tw 8))",
                             "(do (try (__rf787_w2 7) (fn [e] 0)) (__rf787_w1 8))", "(__rf787_chg 6)",
                             "(__rf787_wc 5)", "(__rf787_ns.v 4)" };
     const int64_t wants2[] = { -1, 7, -1, 19, -1, 8, 8, 6, 5, 4 };
-    bool run2 = rf787_replay_reqs(srv.port, asks2, wants2, 10);
-    ray_test_server_stop(&srv);
+    bool run2 = client_asks(true, asks2, wants2, 10);
     int64_t kv_live = rf787_replay_global("__rf787_kv"), kv2_live = rf787_replay_global("__rf787_kv2");
     int64_t kv3_live = rf787_replay_global("__rf787_kv3");
     int64_t kv4_live = rf787_replay_global("__rf787_kv4"), kv5_live = rf787_replay_global("__rf787_kv5");
@@ -1415,32 +1419,18 @@ static int64_t j1006_hits(void) {
 }
 
 static test_result_t j1006_run(void) {
+    NEEDS_CLIENT_PROCESS();
     const char* jbase = ray_test_tmp("/tmp/rayforce_test_ipc_j1006");
     ipc_rm_journal(jbase);
     j1006_boot();
     TEST_ASSERT_EQ_I(ray_journal_open(jbase, RAY_JOURNAL_ASYNC), RAY_OK);
-    ray_test_server_t srv;
-    RAY_TEST_SERVER_START(srv);
-    int64_t h = ray_ipc_connect("127.0.0.1", srv.port, NULL, NULL, 0);
-    TEST_ASSERT((h) >= (0), "h >= 0");
     /* a head bound to a global that is not a function, an unbound head, a
      * head naming a builtin (called live: `in` gives false) */
-    static const char* const reqs[] = {
-        "(list '__j1006_upd (list '__j1006_a 1 \"s\"))",
-        "(list '__j1006_upd (list '__j1006_unbound 1 2))",
-        "(list '__j1006_upd (list 'in 1 2))",
-    };
-    bool sent = true;
-    for (int i = 0; i < 3; i++) {
-        ray_t* m = ray_eval_str(reqs[i]);
-        TEST_ASSERT_TRUE(m && !RAY_IS_ERR(m));
-        ray_t* r = ray_ipc_send(h, m);
-        ray_release(m);
-        sent &= r && !RAY_IS_ERR(r) && r->type == -RAY_I64 && r->i64 == i + 1;
-        if (r && RAY_IS_ERR(r)) ray_error_free(r); else if (r) ray_release(r);
-    }
-    ray_ipc_close(h);
-    ray_test_server_stop(&srv);
+    const char* out = client_run(false, "(set h (.ipc.open P 10000))\n"
+        "(println (.ipc.send h (list '__j1006_upd (list '__j1006_a 1 \"s\")) 10000))\n"
+        "(println (.ipc.send h (list '__j1006_upd (list '__j1006_unbound 1 2)) 10000))\n"
+        "(println (.ipc.send h (list '__j1006_upd (list 'in 1 2)) 10000))");
+    bool sent = out && strcmp(out, "1\n2\n3\n") == 0;
     ray_t* live = j1006_state();
     int64_t live_hits = j1006_hits();
     TEST_ASSERT_EQ_I(ray_journal_close(), RAY_OK);
@@ -1517,30 +1507,16 @@ static ray_t* j1609_state(void) {
 }
 
 static test_result_t test_ipc_journal_snapshot_literal_args(void) {
+    NEEDS_CLIENT_PROCESS();
     const char* jbase = ray_test_tmp("/tmp/rayforce_test_ipc_j1609");
     ipc_rm_journal(jbase);
     j1609_boot();
     TEST_ASSERT_EQ_I(ray_journal_open(jbase, RAY_JOURNAL_ASYNC), RAY_OK);
-    ray_test_server_t srv;
-    RAY_TEST_SERVER_START(srv);
-    int64_t h = ray_ipc_connect("127.0.0.1", srv.port, NULL, NULL, 0);
-    TEST_ASSERT((h) >= (0), "h >= 0");
     /* a head bound to a global that is not a function, flat and nested */
-    static const char* const reqs[] = {
-        "(list '__j1609_keep (list '__j1609_a 1 2))",
-        "(list '__j1609_keep (list '__j1609_a (list '__j1609_a 3) 2))",
-    };
-    bool sent = true;
-    for (int i = 0; i < 2; i++) {
-        ray_t* m = ray_eval_str(reqs[i]);
-        TEST_ASSERT_TRUE(m && !RAY_IS_ERR(m));
-        ray_t* r = ray_ipc_send(h, m);
-        ray_release(m);
-        sent &= r && !RAY_IS_ERR(r) && r->type == -RAY_I64 && r->i64 == i + 1;
-        if (r && RAY_IS_ERR(r)) ray_error_free(r); else if (r) ray_release(r);
-    }
-    ray_ipc_close(h);
-    ray_test_server_stop(&srv);
+    const char* out = client_run(false, "(set h (.ipc.open P 10000))\n"
+        "(println (.ipc.send h (list '__j1609_keep (list '__j1609_a 1 2)) 10000))\n"
+        "(println (.ipc.send h (list '__j1609_keep (list '__j1609_a (list '__j1609_a 3) 2)) 10000))");
+    bool sent = out && strcmp(out, "1\n2\n") == 0;
     ray_t* live = j1609_state();
     ray_err_t snap = ray_journal_snapshot();
     TEST_ASSERT_EQ_I(ray_journal_close(), RAY_OK);
@@ -1595,24 +1571,6 @@ static ray_t* j1608_state(void) {
     return j1608_eval("(repr (list __j1608_seq __j1608_hits))");
 }
 
-static bool j1608_post(int64_t h, const char* q, bool list) {
-    ray_t* m = list ? ray_eval_str(q) : ray_str(q, strlen(q));
-    if (!m || RAY_IS_ERR(m)) { j1608_drop(m); return false; }
-    ray_err_t e = ray_ipc_send_async(h, m);
-    ray_release(m);
-    return e == RAY_OK;
-}
-
-static bool j1608_send(int64_t h, const char* q) {
-    ray_t* m = ray_eval_str(q);
-    if (!m || RAY_IS_ERR(m)) { j1608_drop(m); return false; }
-    ray_t* r = ray_ipc_send(h, m);
-    ray_release(m);
-    bool ok = r && !RAY_IS_ERR(r);
-    j1608_drop(r);
-    return ok;
-}
-
 /* (.log.posts on): true when the verb and (.log.status) agree on it */
 static bool j1608_posts(int on) {
     char q[96];
@@ -1630,32 +1588,27 @@ static bool j1608_posts(int on) {
 #define J1608_SEQ "(list (as 'SYM \"A1\") (list (as 'SYM \"__j1608_a\") (as 'SYM \"A2\")) (as 'SYM \"S1\") (as 'SYM \"S2\") (as 'SYM \"A4\") (as 'SYM \"S3\") (as 'SYM \"S4\"))"
 
 static test_result_t test_ipc_journal_async_requests(void) {
+    NEEDS_CLIENT_PROCESS();
     const char* jbase = ray_test_tmp("/tmp/rayforce_test_ipc_j1608");
     ipc_rm_journal(jbase);
     j1608_boot();
     TEST_ASSERT_TRUE(j1608_posts(1));
     TEST_ASSERT_EQ_I(ray_journal_open(jbase, RAY_JOURNAL_ASYNC), RAY_OK);
-    ray_test_server_t srv;
-    RAY_TEST_SERVER_START(srv);
-    int64_t h1 = ray_ipc_connect("127.0.0.1", srv.port, NULL, NULL, 0);
-    int64_t h2 = ray_ipc_connect("127.0.0.1", srv.port, NULL, NULL, 0);
-    TEST_ASSERT((h1) >= (0) && (h2) >= (0), "connected");
     /* Interleaved across two connections; a sync request on a connection
      * returns after every request posted before it on that connection ran.
      * A1 is a string, A2 a list whose argument is a data list (its head is
      * a global that is not a function), A3 a string that does not parse. */
-    bool ok = true;
-    ok &= j1608_post(h1, "(__j1608_upd 'A1)", false);
-    ok &= j1608_post(h1, "(list '__j1608_upd (list '__j1608_a 'A2))", true);
-    ok &= j1608_send(h1, "(list '__j1608_upd (list 'quote 'S1))");
-    ok &= j1608_send(h2, "(list '__j1608_upd (list 'quote 'S2))");
-    ok &= j1608_post(h2, "(__j1608_upd 'A3", false);
-    ok &= j1608_post(h2, "(__j1608_upd 'A4)", false);
-    ok &= j1608_send(h2, "(list '__j1608_upd (list 'quote 'S3))");
-    ok &= j1608_send(h1, "(list '__j1608_upd (list 'quote 'S4))");
-    ray_ipc_close(h1);
-    ray_ipc_close(h2);
-    ray_test_server_stop(&srv);
+    const char* out = client_run(false, "(set h1 (.ipc.open P 10000)) (set h2 (.ipc.open P 10000))\n"
+        "(.ipc.post h1 \"(__j1608_upd 'A1)\")\n"
+        "(.ipc.post h1 (list '__j1608_upd (list '__j1608_a 'A2)))\n"
+        "(.ipc.send h1 (list '__j1608_upd (list 'quote 'S1)) 10000)\n"
+        "(.ipc.send h2 (list '__j1608_upd (list 'quote 'S2)) 10000)\n"
+        "(.ipc.post h2 \"(__j1608_upd 'A3\")\n"
+        "(.ipc.post h2 \"(__j1608_upd 'A4)\")\n"
+        "(.ipc.send h2 (list '__j1608_upd (list 'quote 'S3)) 10000)\n"
+        "(.ipc.send h1 (list '__j1608_upd (list 'quote 'S4)) 10000)\n"
+        "(println \"ok\")");
+    bool ok = out && strcmp(out, "ok\n") == 0;
     ray_t* live = j1608_state();
     bool off = j1608_posts(0);   /* replay does not read the switch */
     TEST_ASSERT_EQ_I(ray_journal_close(), RAY_OK);
@@ -1707,6 +1660,7 @@ static test_result_t test_ipc_journal_async_requests(void) {
  * sync requests only, as it always did, and .log.write inside an async
  * request writes its own entry, which replay evaluates. */
 static test_result_t test_ipc_journal_async_off(void) {
+    NEEDS_CLIENT_PROCESS();
     const char* jbase = ray_test_tmp("/tmp/rayforce_test_ipc_j1608o");
     ipc_rm_journal(jbase);
     j1608_boot();
@@ -1716,15 +1670,12 @@ static test_result_t test_ipc_journal_async_off(void) {
     j1608_drop(st);
     TEST_ASSERT_TRUE(dflt);
     TEST_ASSERT_EQ_I(ray_journal_open(jbase, RAY_JOURNAL_ASYNC), RAY_OK);
-    ray_test_server_t srv;
-    RAY_TEST_SERVER_START(srv);
-    int64_t h = ray_ipc_connect("127.0.0.1", srv.port, NULL, NULL, 0);
-    TEST_ASSERT((h) >= (0), "connected");
-    bool ok = j1608_post(h, "(__j1608_upd 'A1)", false);
-    ok &= j1608_post(h, "(set __j1608_w (type (.log.write (quote (__j1608_upd 'W)))))", false);
-    ok &= j1608_send(h, "(list '__j1608_upd (list 'quote 'S1))");
-    ray_ipc_close(h);
-    ray_test_server_stop(&srv);
+    const char* out = client_run(false, "(set h (.ipc.open P 10000))\n"
+        "(.ipc.post h \"(__j1608_upd 'A1)\")\n"
+        "(.ipc.post h \"(set __j1608_w (type (.log.write (quote (__j1608_upd 'W)))))\")\n"
+        "(.ipc.send h (list '__j1608_upd (list 'quote 'S1)) 10000)\n"
+        "(println \"ok\")");
+    bool ok = out && strcmp(out, "ok\n") == 0;
     ray_t* live = j1608_state();
     ray_t* w = j1608_eval("(repr __j1608_w)");
     TEST_ASSERT_EQ_I(ray_journal_close(), RAY_OK);
@@ -1763,19 +1714,17 @@ static test_result_t test_ipc_journal_async_off(void) {
 /* A restricted connection's async request the server refused live is
  * refused on replay too: it is journaled with the restricted mark. */
 static test_result_t test_ipc_journal_async_restricted(void) {
+    NEEDS_CLIENT_PROCESS();
     const char* jbase = ray_test_tmp("/tmp/rayforce_test_ipc_j1608r");
     ipc_rm_journal(jbase);
     (void)unsetenv("RF_J1608");
     TEST_ASSERT_TRUE(j1608_posts(1));
     TEST_ASSERT_EQ_I(ray_journal_open(jbase, RAY_JOURNAL_ASYNC), RAY_OK);
-    ray_test_server_t srv;
-    RAY_TEST_SERVER_START_OPTS(srv, NULL, true);
-    int64_t h = ray_ipc_connect("127.0.0.1", srv.port, NULL, NULL, 0);
-    TEST_ASSERT((h) >= (0), "connected");
-    bool ok = j1608_post(h, "(.os.setenv \"RF_J1608\" \"1\")", false);
-    ok &= j1608_send(h, "(+ 1 2)");          /* the post ran before this answer */
-    ray_ipc_close(h);
-    ray_test_server_stop(&srv);
+    /* the post runs before the answer */
+    const char* out = client_run(true, "(set h (.ipc.open P 10000))\n"
+        "(.ipc.post h \"(.os.setenv \\\"RF_J1608\\\" \\\"1\\\")\")\n"
+        "(println (.ipc.send h (list '+ 1 2) 10000))");
+    bool ok = out && strcmp(out, "3\n") == 0;
     const char* live = getenv("RF_J1608");
     bool off = j1608_posts(0);
     TEST_ASSERT_EQ_I(ray_journal_close(), RAY_OK);
