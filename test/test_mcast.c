@@ -90,16 +90,6 @@ static bool pump_until_env_i64_at_least(const char* name, size_t len,
     return false;
 }
 
-/* Pump until `want` updates have arrived (pump_client's 20 rounds at
- * most), then one round more, in which a duplicate right behind them would
- * still land before the caller checks the count. */
-static void pump_delivered(int64_t want) {
-    ray_poll_t* poll = (ray_poll_t*)ray_runtime_get_poll();
-    if (!poll) return;
-    if (pump_until_env_i64_at_least("_mc_count", 9, want, 20))
-        ray_poll_run_for(poll, 10);
-}
-
 static uint16_t get_listen_port(ray_sock_t fd) {
     struct sockaddr_in addr;
     socklen_t len = sizeof(addr);
@@ -137,15 +127,6 @@ static int64_t dict_i64(ray_t* d, const char* key) {
     return out;
 }
 
-static test_result_t assert_ok(ray_t* x, const char* label) {
-    TEST_ASSERT_NOT_NULL(x);
-    if (RAY_IS_ERR(x)) {
-        const char* code = ray_err_code(x);
-        TEST_ASSERT_FMT(false, "%s returned error: %s", label, code ? code : "error");
-    }
-    PASS();
-}
-
 /* Most of these tests drive the socket itself — a shrunk SO_SNDBUF to
  * force queueing, an invalidated fd to make a send fail — so their
  * connections stay on TCP: on one host they would otherwise move to
@@ -156,7 +137,7 @@ static bool g_on_rings;
 
 static test_result_t start_server(ray_poll_t** poll_out, uint16_t* port_out,
                                   ray_vm_t** vm_out, ray_thread_t* tid_out) {
-    ray_ipc_xport_policy_set(g_on_rings ? RAY_IPC_XPORT_AUTO : RAY_IPC_XPORT_TCP);
+    ray_ipc_xport_policy_set(RAY_IPC_XPORT_TCP);
     ray_poll_t* poll = ray_poll_create();
     TEST_ASSERT_NOT_NULL(poll);
     int64_t listener_id = ray_ipc_listen(poll, 0);
@@ -187,320 +168,130 @@ static void stop_server(ray_poll_t* poll, uint16_t port, ray_vm_t* vm, ray_threa
     ray_sys_free(vm);
 }
 
-static test_result_t test_mcast_single_client_pub(void) {
-    ray_t* r = ray_eval_str(
-        "(set _mc_count 0)"
-        "(set _mc_last_seq 0)"
-        "(set _mc_last_topic \"\")"
-        "(set _mc_last_payload 0)"
-        "(set upd (fn [topic seq payload] "
-        "  (set _mc_count (+ _mc_count 1))"
-        "  (set _mc_last_seq seq)"
-        "  (set _mc_last_topic topic)"
-        "  (set _mc_last_payload payload)))");
-    TEST_ASSERT_NOT_NULL(r);
-    TEST_ASSERT_FALSE(RAY_IS_ERR(r));
-    if (r != RAY_NULL_OBJ) ray_release(r);
+#if !defined(RAY_OS_WINDOWS)
+/* A subscriber's updates come on its connection ahead of the next reply
+ * there, so a round trip on it is all the waiting these tests need. */
+static int64_t mc_policy(void) {
+    ray_ipc_xport_policy_set(g_on_rings ? RAY_IPC_XPORT_AUTO : RAY_IPC_XPORT_TCP);
+    return eval_i64("(do (set _n 0) (set _seq 0) (set _topic \"\") (set _v 0)"
+                    " (set upd (fn [t s v] (set _n (+ _n 1)) (set _seq s) (set _topic t) (set _v v))) 1)");
+}
+static test_result_t mc_stats_are(int64_t h, int64_t topics, int64_t subs, int64_t published, int64_t delivered) {
+    ray_t* st = send_str(h, "(.mc.stats)");
+    TEST_ASSERT_TRUE(st && !RAY_IS_ERR(st));
+    TEST_ASSERT_EQ_I(dict_i64(st, "topics"), topics);
+    TEST_ASSERT_EQ_I(dict_i64(st, "subscriptions"), subs);
+    TEST_ASSERT_EQ_I(dict_i64(st, "published"), published);
+    TEST_ASSERT_EQ_I(dict_i64(st, "delivered"), delivered);
+    ray_release(st);
+    PASS();
+}
+#define MC_STATS(...) do { test_result_t sr = mc_stats_are(__VA_ARGS__); if (sr.status != TEST_PASS) return sr; } while (0)
 
-    ray_poll_t* poll;
-    ray_vm_t* vm;
-    uint16_t port;
-    ray_thread_t tid;
-    test_result_t sr = start_server(&poll, &port, &vm, &tid);
-    if (sr.status != TEST_PASS) return sr;
-
-    int64_t h = ray_ipc_connect("127.0.0.1", port, NULL, NULL, 0);
-    TEST_ASSERT((h) >= (0), "client connected");
+/* One subscriber: each publication once, with its number, topic and payload
+ * (an integer, a symbol, a list that is not evaluated). */
+static test_result_t single_client_pub_on(uint16_t port) {
+    TEST_ASSERT_EQ_I(mc_policy(), 1);
+    int64_t h = connect_retry(port);
+    TEST_ASSERT_TRUE(h >= 0);
 #if defined(__linux__)
     ray_ipc_tx_info_t info;
     TEST_ASSERT_EQ_I(ray_ipc_tx_info(h, &info), RAY_OK);
     TEST_ASSERT_EQ_I(info.transport, g_on_rings ? RAY_XPORT_SHM : RAY_XPORT_TCP);
 #endif
-
-    ray_t* sub_msg = ray_str("(.mc.sub \"ticks\" null)", strlen("(.mc.sub \"ticks\" null)"));
-    ray_t* sub = ray_ipc_send(h, sub_msg);
-    ray_release(sub_msg);
-    test_result_t ok = assert_ok(sub, "sub");
-    if (ok.status != TEST_PASS) return ok;
-    TEST_ASSERT_EQ_I(sub->i64, 1);
-    ray_release(sub);
-
-    ray_t* pub_msg = ray_str("(.mc.pub \"ticks\" 42)", strlen("(.mc.pub \"ticks\" 42)"));
-    ray_t* pub = ray_ipc_send(h, pub_msg);
-    ray_release(pub_msg);
-    ok = assert_ok(pub, "pub");
-    if (ok.status != TEST_PASS) return ok;
-    TEST_ASSERT_EQ_I(pub->i64, 1);
-    ray_release(pub);
-    pump_delivered(1);
-
-    ray_t* c = ray_env_get(ray_sym_intern("_mc_count", 9));
-    ray_t* s = ray_env_get(ray_sym_intern("_mc_last_seq", 12));
-    ray_t* t = ray_env_get(ray_sym_intern("_mc_last_topic", 14));
-    ray_t* p = ray_env_get(ray_sym_intern("_mc_last_payload", 16));
-    TEST_ASSERT_NOT_NULL(c);
-    TEST_ASSERT_NOT_NULL(s);
-    TEST_ASSERT_NOT_NULL(t);
-    TEST_ASSERT_NOT_NULL(p);
-    TEST_ASSERT_EQ_I(c->i64, 1);
-    TEST_ASSERT_EQ_I(s->i64, 1);
-    TEST_ASSERT_EQ_I(t->type, -RAY_STR);
-    TEST_ASSERT_STR_EQ(ray_str_ptr(t), "ticks");
-    TEST_ASSERT_EQ_I(p->i64, 42);
-
-    pub_msg = ray_str("(.mc.pub \"ticks\" 'IBM)", strlen("(.mc.pub \"ticks\" 'IBM)"));
-    pub = ray_ipc_send(h, pub_msg);
-    ray_release(pub_msg);
-    ok = assert_ok(pub, "pub symbol");
-    if (ok.status != TEST_PASS) return ok;
-    TEST_ASSERT_EQ_I(pub->i64, 2);
-    ray_release(pub);
-    pump_delivered(2);
-
-    c = ray_env_get(ray_sym_intern("_mc_count", 9));
-    s = ray_env_get(ray_sym_intern("_mc_last_seq", 12));
-    p = ray_env_get(ray_sym_intern("_mc_last_payload", 16));
-    TEST_ASSERT_NOT_NULL(c);
-    TEST_ASSERT_NOT_NULL(s);
-    TEST_ASSERT_NOT_NULL(p);
-    TEST_ASSERT_EQ_I(c->i64, 2);
-    TEST_ASSERT_EQ_I(s->i64, 2);
-    TEST_ASSERT_EQ_I(p->type, -RAY_SYM);
-    ray_t* ps = ray_sym_str(p->i64);
-    TEST_ASSERT_NOT_NULL(ps);
-    TEST_ASSERT_STR_EQ(ray_str_ptr(ps), "IBM");
-
-    pub_msg = ray_str("(.mc.pub \"ticks\" (list (first ['+]) 20 22))",
-                      strlen("(.mc.pub \"ticks\" (list (first ['+]) 20 22))"));
-    pub = ray_ipc_send(h, pub_msg);
-    ray_release(pub_msg);
-    ok = assert_ok(pub, "pub list payload");
-    if (ok.status != TEST_PASS) return ok;
-    TEST_ASSERT_EQ_I(pub->i64, 3);
-    ray_release(pub);
-    pump_delivered(3);
-
-    c = ray_env_get(ray_sym_intern("_mc_count", 9));
-    s = ray_env_get(ray_sym_intern("_mc_last_seq", 12));
-    p = ray_env_get(ray_sym_intern("_mc_last_payload", 16));
-    TEST_ASSERT_NOT_NULL(c);
-    TEST_ASSERT_NOT_NULL(s);
-    TEST_ASSERT_NOT_NULL(p);
-    TEST_ASSERT_EQ_I(c->i64, 3);
-    TEST_ASSERT_EQ_I(s->i64, 3);
-    TEST_ASSERT_EQ_I(p->type, RAY_LIST);
-    TEST_ASSERT_EQ_I(ray_len(p), 3);
-
+    TEST_ASSERT_EQ_I(send_i64(h, "(.mc.sub \"ticks\" null)"), 1);
+    static const char* const pubs[3] = { "(.mc.pub \"ticks\" 42)", "(.mc.pub \"ticks\" 'IBM)",
+                                         "(.mc.pub \"ticks\" (list (first ['+]) 20 22))" };
+    for (int i = 0; i < 3; i++) {
+        TEST_ASSERT_EQ_I(send_i64(h, pubs[i]), i + 1);
+        TEST_ASSERT_EQ_I(send_i64(h, "0"), 0);
+        TEST_ASSERT_EQ_I(eval_i64("_n"), i + 1);
+        TEST_ASSERT_EQ_I(eval_i64("_seq"), i + 1);
+        ray_t* t = ray_env_get(ray_sym_intern("_topic", 6));
+        ray_t* v = ray_env_get(ray_sym_intern("_v", 2));
+        TEST_ASSERT_TRUE(t && v);
+        TEST_ASSERT_EQ_I(t->type, -RAY_STR);
+        TEST_ASSERT_STR_EQ(ray_str_ptr(t), "ticks");
+        TEST_ASSERT_EQ_I(v->type, i == 0 ? -RAY_I64 : i == 1 ? -RAY_SYM : RAY_LIST);
+        if (i == 0) TEST_ASSERT_EQ_I(v->i64, 42);
+        if (i == 1) TEST_ASSERT_STR_EQ(ray_str_ptr(ray_sym_str(v->i64)), "IBM");
+        if (i == 2) TEST_ASSERT_EQ_I(ray_len(v), 3);
+    }
     ray_ipc_close(h);
-    stop_server(poll, port, vm, tid);
     PASS();
 }
 
-static test_result_t test_mcast_two_clients_unsub_close_stats(void) {
-    ray_t* r = ray_eval_str(
-        "(set _mc_count 0)"
-        "(set upd (fn [topic seq payload] (set _mc_count (+ _mc_count payload))))");
-    TEST_ASSERT_NOT_NULL(r);
-    TEST_ASSERT_FALSE(RAY_IS_ERR(r));
-    if (r != RAY_NULL_OBJ) ray_release(r);
+/* Two subscribers: one that unsubscribed gets nothing, and one that closed
+ * is no longer counted. */
+static test_result_t two_clients_on(uint16_t port) {
+    TEST_ASSERT_EQ_I(mc_policy(), 1);
+    int64_t h1 = connect_retry(port), h2 = connect_retry(port);
+    TEST_ASSERT_TRUE(h1 >= 0 && h2 >= 0);
+    TEST_ASSERT_EQ_I(send_i64(h1, "(.mc.sub \"ticks\" null)"), 1);
+    TEST_ASSERT_EQ_I(send_i64(h2, "(.mc.sub \"ticks\" null)"), 1);
+    MC_STATS(h1, 1, 2, 0, 0);
+    TEST_ASSERT_EQ_I(send_i64(h2, "(do (.mc.unsub \"ticks\") 1)"), 1);
+    TEST_ASSERT_EQ_I(send_i64(h1, "(.mc.pub \"ticks\" 5)"), 1);
+    TEST_ASSERT_EQ_I(send_i64(h1, "0"), 0);
+    TEST_ASSERT_EQ_I(send_i64(h2, "0"), 0);
+    TEST_ASSERT_EQ_I(eval_i64("_n"), 1);
+    TEST_ASSERT_EQ_I(eval_i64("_v"), 5);
 
-    ray_poll_t* poll;
-    ray_vm_t* vm;
-    uint16_t port;
-    ray_thread_t tid;
-    test_result_t sr = start_server(&poll, &port, &vm, &tid);
-    if (sr.status != TEST_PASS) return sr;
-
-    int64_t h1 = ray_ipc_connect("127.0.0.1", port, NULL, NULL, 0);
-    int64_t h2 = ray_ipc_connect("127.0.0.1", port, NULL, NULL, 0);
-    TEST_ASSERT((h1) >= (0), "h1 connected");
-    TEST_ASSERT((h2) >= (0), "h2 connected");
-
-    ray_t* msg = ray_str("(.mc.sub \"ticks\" null)", strlen("(.mc.sub \"ticks\" null)"));
-    ray_t* r1 = ray_ipc_send(h1, msg);
-    ray_t* r2 = ray_ipc_send(h2, msg);
-    ray_release(msg);
-    TEST_ASSERT_NOT_NULL(r1); TEST_ASSERT_FALSE(RAY_IS_ERR(r1)); ray_release(r1);
-    TEST_ASSERT_NOT_NULL(r2); TEST_ASSERT_FALSE(RAY_IS_ERR(r2)); ray_release(r2);
-
-    ray_t* st_msg = ray_str("(.mc.stats)", strlen("(.mc.stats)"));
-    ray_t* st = ray_ipc_send(h1, st_msg);
-    ray_release(st_msg);
-    TEST_ASSERT_NOT_NULL(st);
-    TEST_ASSERT_FALSE(RAY_IS_ERR(st));
-    TEST_ASSERT_EQ_I(dict_i64(st, "topics"), 1);
-    TEST_ASSERT_EQ_I(dict_i64(st, "subscriptions"), 2);
-    ray_release(st);
-
-    ray_t* unsub_msg = ray_str("(.mc.unsub \"ticks\")", strlen("(.mc.unsub \"ticks\")"));
-    ray_t* ur = ray_ipc_send(h2, unsub_msg);
-    ray_release(unsub_msg);
-    TEST_ASSERT_NOT_NULL(ur);
-    TEST_ASSERT_FALSE(RAY_IS_ERR(ur));
-    ray_release(ur);
-
-    ray_t* pub_msg = ray_str("(.mc.pub \"ticks\" 5)", strlen("(.mc.pub \"ticks\" 5)"));
-    ray_t* pub = ray_ipc_send(h1, pub_msg);
-    ray_release(pub_msg);
-    TEST_ASSERT_NOT_NULL(pub);
-    TEST_ASSERT_FALSE(RAY_IS_ERR(pub));
-    ray_release(pub);
-    pump_client();
-
-    ray_t* barrier_msg = ray_str("(+ 0 0)", strlen("(+ 0 0)"));
-    ray_t* barrier = ray_ipc_send(h2, barrier_msg);
-    ray_release(barrier_msg);
-    TEST_ASSERT_NOT_NULL(barrier);
-    TEST_ASSERT_FALSE(RAY_IS_ERR(barrier));
-    ray_release(barrier);
-
-    ray_t* c = ray_env_get(ray_sym_intern("_mc_count", 9));
-    TEST_ASSERT_NOT_NULL(c);
-    TEST_ASSERT_EQ_I(c->i64, 5);
-
-    msg = ray_str("(.mc.sub \"ticks\" null)", strlen("(.mc.sub \"ticks\" null)"));
-    r2 = ray_ipc_send(h2, msg);
-    ray_release(msg);
-    TEST_ASSERT_NOT_NULL(r2); TEST_ASSERT_FALSE(RAY_IS_ERR(r2)); ray_release(r2);
+    TEST_ASSERT_EQ_I(send_i64(h2, "(.mc.sub \"ticks\" null)"), 2);
+    MC_STATS(h1, 1, 2, 1, 1);
     ray_ipc_close(h2);
-    sleep_ms(50);
-
-    st_msg = ray_str("(.mc.stats)", strlen("(.mc.stats)"));
-    st = ray_ipc_send(h1, st_msg);
-    ray_release(st_msg);
-    TEST_ASSERT_NOT_NULL(st);
-    TEST_ASSERT_FALSE(RAY_IS_ERR(st));
-    TEST_ASSERT_EQ_I(dict_i64(st, "subscriptions"), 1);
-    ray_release(st);
-
+    TEST_ASSERT_EQ_I(send_until(h1, "(- 2 (at (.mc.stats) 'subscriptions))", 1), 1);
     ray_ipc_close(h1);
-    stop_server(poll, port, vm, tid);
     PASS();
 }
 
-static test_result_t test_mcast_duplicate_sub_is_idempotent(void) {
-    ray_t* r = ray_eval_str(
-        "(set _mc_count 0)"
-        "(set upd (fn [topic seq payload] (set _mc_count (+ _mc_count 1))))");
-    TEST_ASSERT_NOT_NULL(r);
-    TEST_ASSERT_FALSE(RAY_IS_ERR(r));
-    if (r != RAY_NULL_OBJ) ray_release(r);
-
-    ray_poll_t* poll;
-    ray_vm_t* vm;
-    uint16_t port;
-    ray_thread_t tid;
-    test_result_t sr = start_server(&poll, &port, &vm, &tid);
-    if (sr.status != TEST_PASS) return sr;
-
-    int64_t h = ray_ipc_connect("127.0.0.1", port, NULL, NULL, 0);
-    TEST_ASSERT((h) >= (0), "client connected");
-
-    ray_t* msg = ray_str("(.mc.sub \"dup\" null)", strlen("(.mc.sub \"dup\" null)"));
-    ray_t* sub1 = ray_ipc_send(h, msg);
-    ray_t* sub2 = ray_ipc_send(h, msg);
-    ray_release(msg);
-    TEST_ASSERT_NOT_NULL(sub1); TEST_ASSERT_FALSE(RAY_IS_ERR(sub1)); ray_release(sub1);
-    TEST_ASSERT_NOT_NULL(sub2); TEST_ASSERT_FALSE(RAY_IS_ERR(sub2)); ray_release(sub2);
-
-    msg = ray_str("(.mc.stats)", strlen("(.mc.stats)"));
-    ray_t* st = ray_ipc_send(h, msg);
-    ray_release(msg);
-    TEST_ASSERT_NOT_NULL(st);
-    TEST_ASSERT_FALSE(RAY_IS_ERR(st));
-    TEST_ASSERT_EQ_I(dict_i64(st, "topics"), 1);
-    TEST_ASSERT_EQ_I(dict_i64(st, "subscriptions"), 1);
-    ray_release(st);
-
-    msg = ray_str("(.mc.pub \"dup\" 1)", strlen("(.mc.pub \"dup\" 1)"));
-    ray_t* pub = ray_ipc_send(h, msg);
-    ray_release(msg);
-    TEST_ASSERT_NOT_NULL(pub);
-    TEST_ASSERT_FALSE(RAY_IS_ERR(pub));
-    TEST_ASSERT_EQ_I(pub->i64, 1);
-    ray_release(pub);
-    pump_client();
-
-    ray_t* c = ray_env_get(ray_sym_intern("_mc_count", 9));
-    TEST_ASSERT_NOT_NULL(c);
-    TEST_ASSERT_EQ_I(c->i64, 1);
-
+/* Subscribing twice is one subscription and one delivery. */
+static test_result_t duplicate_sub_on(uint16_t port) {
+    TEST_ASSERT_EQ_I(mc_policy(), 1);
+    int64_t h = connect_retry(port);
+    TEST_ASSERT_TRUE(h >= 0);
+    TEST_ASSERT_EQ_I(send_i64(h, "(.mc.sub \"dup\" null)"), 1);
+    TEST_ASSERT_EQ_I(send_i64(h, "(.mc.sub \"dup\" null)"), 1);
+    MC_STATS(h, 1, 1, 0, 0);
+    TEST_ASSERT_EQ_I(send_i64(h, "(.mc.pub \"dup\" 1)"), 1);
+    TEST_ASSERT_EQ_I(send_i64(h, "0"), 0);
+    TEST_ASSERT_EQ_I(eval_i64("_n"), 1);
     ray_ipc_close(h);
-    stop_server(poll, port, vm, tid);
     PASS();
 }
 
-static test_result_t test_mcast_multi_topic_routing(void) {
-    ray_t* r = ray_eval_str(
-        "(set _mc_count 0)"
-        "(set _mc_sum 0)"
-        "(set _mc_last_topic \"\")"
-        "(set upd (fn [topic seq payload] "
-        "  (set _mc_count (+ _mc_count 1))"
-        "  (set _mc_sum (+ _mc_sum payload))"
-        "  (set _mc_last_topic topic)))");
-    TEST_ASSERT_NOT_NULL(r);
-    TEST_ASSERT_FALSE(RAY_IS_ERR(r));
-    if (r != RAY_NULL_OBJ) ray_release(r);
-
-    ray_poll_t* poll;
-    ray_vm_t* vm;
-    uint16_t port;
-    ray_thread_t tid;
-    test_result_t sr = start_server(&poll, &port, &vm, &tid);
-    if (sr.status != TEST_PASS) return sr;
-
-    int64_t h = ray_ipc_connect("127.0.0.1", port, NULL, NULL, 0);
-    TEST_ASSERT((h) >= (0), "client connected");
-
-    ray_t* msg = ray_str("(.mc.sub 'alpha null)", strlen("(.mc.sub 'alpha null)"));
-    ray_t* sub = ray_ipc_send(h, msg);
-    ray_release(msg);
-    TEST_ASSERT_NOT_NULL(sub); TEST_ASSERT_FALSE(RAY_IS_ERR(sub)); ray_release(sub);
-
-    msg = ray_str("(.mc.sub \"beta\" null)", strlen("(.mc.sub \"beta\" null)"));
-    sub = ray_ipc_send(h, msg);
-    ray_release(msg);
-    TEST_ASSERT_NOT_NULL(sub); TEST_ASSERT_FALSE(RAY_IS_ERR(sub)); ray_release(sub);
-
-    msg = ray_str("(.mc.pub \"alpha\" 11)", strlen("(.mc.pub \"alpha\" 11)"));
-    ray_t* pub = ray_ipc_send(h, msg);
-    ray_release(msg);
-    TEST_ASSERT_NOT_NULL(pub); TEST_ASSERT_FALSE(RAY_IS_ERR(pub)); ray_release(pub);
-    pump_client();
-
-    msg = ray_str("(.mc.pub 'beta 13)", strlen("(.mc.pub 'beta 13)"));
-    pub = ray_ipc_send(h, msg);
-    ray_release(msg);
-    TEST_ASSERT_NOT_NULL(pub); TEST_ASSERT_FALSE(RAY_IS_ERR(pub)); ray_release(pub);
-    pump_client();
-
-    ray_t* c = ray_env_get(ray_sym_intern("_mc_count", 9));
-    ray_t* sum = ray_env_get(ray_sym_intern("_mc_sum", 7));
-    ray_t* topic = ray_env_get(ray_sym_intern("_mc_last_topic", 14));
-    TEST_ASSERT_NOT_NULL(c);
-    TEST_ASSERT_NOT_NULL(sum);
-    TEST_ASSERT_NOT_NULL(topic);
-    TEST_ASSERT_EQ_I(c->i64, 2);
-    TEST_ASSERT_EQ_I(sum->i64, 24);
-    TEST_ASSERT_EQ_I(topic->type, -RAY_STR);
-    TEST_ASSERT_STR_EQ(ray_str_ptr(topic), "beta");
-
-    msg = ray_str("(.mc.stats)", strlen("(.mc.stats)"));
-    ray_t* st = ray_ipc_send(h, msg);
-    ray_release(msg);
-    TEST_ASSERT_NOT_NULL(st);
-    TEST_ASSERT_FALSE(RAY_IS_ERR(st));
-    TEST_ASSERT_EQ_I(dict_i64(st, "topics"), 2);
-    TEST_ASSERT_EQ_I(dict_i64(st, "subscriptions"), 2);
-    TEST_ASSERT_EQ_I(dict_i64(st, "published"), 2);
-    TEST_ASSERT_EQ_I(dict_i64(st, "delivered"), 2);
-    ray_release(st);
-
+/* Two topics, each named by a symbol on one side and a string on the other. */
+static test_result_t multi_topic_on(uint16_t port) {
+    TEST_ASSERT_EQ_I(mc_policy(), 1);
+    int64_t h = connect_retry(port);
+    TEST_ASSERT_TRUE(h >= 0);
+    TEST_ASSERT_EQ_I(send_i64(h, "(.mc.sub 'alpha null)"), 1);
+    TEST_ASSERT_EQ_I(send_i64(h, "(.mc.sub \"beta\" null)"), 1);
+    static const char* const pubs[2] = { "(.mc.pub \"alpha\" 11)", "(.mc.pub 'beta 13)" };
+    static const char* const names[2] = { "alpha", "beta" };
+    for (int i = 0; i < 2; i++) {
+        TEST_ASSERT_EQ_I(send_i64(h, pubs[i]), 1);
+        TEST_ASSERT_EQ_I(send_i64(h, "0"), 0);
+        TEST_ASSERT_EQ_I(eval_i64("_n"), i + 1);
+        TEST_ASSERT_EQ_I(eval_i64("_v"), 11 + 2 * i);
+        ray_t* t = ray_env_get(ray_sym_intern("_topic", 6));
+        TEST_ASSERT_TRUE(t && t->type == -RAY_STR);
+        TEST_ASSERT_STR_EQ(ray_str_ptr(t), names[i]);
+    }
+    MC_STATS(h, 2, 2, 2, 2);
     ray_ipc_close(h);
-    stop_server(poll, port, vm, tid);
     PASS();
 }
+static test_result_t test_mcast_single_client_pub(void)             { return with_server("/tmp/mcast_single", single_client_pub_on); }
+static test_result_t test_mcast_two_clients_unsub_close_stats(void) { return with_server("/tmp/mcast_two", two_clients_on); }
+static test_result_t test_mcast_duplicate_sub_is_idempotent(void)   { return with_server("/tmp/mcast_dup", duplicate_sub_on); }
+static test_result_t test_mcast_multi_topic_routing(void)           { return with_server("/tmp/mcast_topics", multi_topic_on); }
+#else
+static test_result_t test_mcast_single_client_pub(void)             { SKIP("test/serve.sh needs a POSIX shell"); }
+static test_result_t test_mcast_two_clients_unsub_close_stats(void) { SKIP("test/serve.sh needs a POSIX shell"); }
+static test_result_t test_mcast_duplicate_sub_is_idempotent(void)   { SKIP("test/serve.sh needs a POSIX shell"); }
+static test_result_t test_mcast_multi_topic_routing(void)           { SKIP("test/serve.sh needs a POSIX shell"); }
+#endif
 
 static test_result_t test_mcast_no_subscribers_and_api_errors(void) {
     ray_poll_t* poll;
