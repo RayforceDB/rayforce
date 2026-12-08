@@ -31,6 +31,7 @@
 #include "vec/str.h"
 #include "lang/eval.h"
 #include "core/runtime.h"
+#include "ops/internal.h"
 
 /* ---- Setup / Teardown -------------------------------------------------- */
 
@@ -414,6 +415,12 @@ static int take_sweep_one(const char* q, bool text) {
         ray_alloc_fail_set_for_test(0, 0);
         ray_clear_error_trace();
         bool ok;
+        if (ray_query_test_plan_oom()) {
+            fprintf(stderr, "  %s, allocation %lld fails: the plan's oom flag left set\n", q, (long long)n);
+            if (got && RAY_IS_ERR(got)) ray_error_free(got); else if (got) ray_release(got);
+            ray_release(rf); ray_release(parsed);
+            return -1;
+        }
         if (got && RAY_IS_ERR(got)) {
             ok = strcmp(ray_err_code(got), "oom") == 0;
             if (!ok) fprintf(stderr, "  %s, allocation %lld fails: %s, not oom\n", q, (long long)n, ray_err_code(got));
@@ -742,6 +749,10 @@ static int plan_fail_write_sweep(const char* setup, const char* q, const char* n
         bool fired = ray_alloc_fail_armed_for_test() == 0;
         ray_alloc_fail_set_for_test(0, 0);
         ray_clear_error_trace();
+        if (ray_query_test_plan_oom()) {
+            fprintf(stderr, "  %s, allocation %lld fails: the plan's oom flag left set\n", q, (long long)n);
+            bad = 1;
+        }
         ray_t* now = plan_fail_text_of(name);
         if (got && RAY_IS_ERR(got)) {
             if (strcmp(ray_err_code(got), "oom") != 0) {
@@ -1070,6 +1081,79 @@ static test_result_t test_cow_write_fail(void) {
     PASS();
 }
 
+/* A constant folded while a query is planned (opt.c, fold_unary_const and
+ * fold_binary_const): when the folded value cannot be made, the node is
+ * left as written and the oom the allocation gave is freed, not kept.  A
+ * helper inlined: when its expansion cannot be built, or an aggregate its
+ * body brings cannot be reduced, the query raises oom; evaluated as
+ * written, the helper's call could answer otherwise (hy reads the column
+ * yv inlined, the global yv called).  The count of a select plans as the
+ * select does and follows the same rule.  Each run answers the answer or
+ * oom, keeping nothing, and leaves the plan's oom flag clear (#2330). */
+static test_result_t test_cow_fold_fail(void) {
+    static const char* const setup[] = {
+        "(set Tf (table [x] (list [11 23 32 45 101 7])))",
+        "(set cf neg)",
+        "(set gf (fn [x] (if (> (max x) 99) (cf (xbar x 5)) x)))",
+        "(set hf (fn [x] (+ x (neg (+ 2 3)))))",
+        "(set kf (fn [x] (if (> (xbar x 5) 50) (cf (xbar x 5)) (or (< x 9) (> (cf (xbar x 5)) -12)))))",
+        "(set Tk (table [x] (list [3 6 8 12 20 30])))",
+        "(set yv 1000)",
+        "(set Ty (table [x yv] (list [1 2 3 4 5 6] [10 20 30 40 50 60])))",
+        "(set hy (fn [a] (+ a yv)))",
+        "(set apf (fn [f v] (f v)))",
+        "(set g1 (fn [x] (if (> (max x) 99) (map cf (xbar x 5)) x)))",
+        "(set g2 (fn [x] (if (> (max x) 99) (apf cf (xbar x 5)) x)))",
+        "(set g4 (fn [x] (if (> (max x) 99) (+ (xbar x 5) (count (list cf))) x)))",
+        "(g1 [1 2])", "(g2 [1 2])", "(g4 [1 2])",
+        "(set gy (fn [x] (if (> (max x) 3) (+ (xbar x 5) yv) x)))",
+        "(gf [1 2])", "(hf [1 2])", "(kf [1 2])", "(hy 1)", "(gy [1 2])",
+    };
+    for (size_t i = 0; i < sizeof setup / sizeof *setup; i++) {
+        ray_t* r = ray_eval_str(setup[i]);
+        TEST_ASSERT(r && !RAY_IS_ERR(r), "setup");
+        ray_release(r);
+    }
+    static const char* const qs[] = {
+        "(select {r: (gf x) from: Tf})",
+        "(select {r: (hf x) from: Tf})",
+        "(select {r: (+ x (* 2 3)) from: Tf})",
+        "(select {r: (+ x (neg 4)) from: Tf where: (> x (abs -10))})",
+        "(update {r: (kf x) from: Tk where: (> x 5)})",
+        "(count (select {from: Tf where: (> (gf x) -30)}))",
+        "(count (select {from: Tf where: (> (hf x) 10)}))",
+        "(count (select {from: Tf where: (> (g1 x) -30)}))",
+        "(count (select {from: Tf where: (> (g2 x) -30)}))",
+        "(count (select {from: Tf where: (> (g4 x) 30)}))",
+        "(select {r: (hy x) from: Ty})",
+        "(count (select {from: Ty where: (> (hy x) 40)}))",
+        "(select {r: (gy x) from: Ty})",
+        "(count (select {from: Ty where: (> (gy x) 40)}))",
+    };
+    int bad = 0;
+    for (size_t i = 0; i < sizeof qs / sizeof *qs; i++) if (take_sweep_one(qs[i], false) <= 0) bad++;
+    /* a delete plans as an update does: in place, and of a value */
+    static const char* const qd[] = {
+        "(delete {from: 'Td where: (> (g1 x) -30)})",
+        "(delete {from: 'Td where: (> (g4 x) 30)})",
+        "(delete {from: 'Td where: (> (hy x) 40)})",
+        "(delete {from: 'Td where: (> (gy x) 40)})",
+    };
+    for (size_t i = 0; i < sizeof qd / sizeof *qd; i++)
+        if (plan_fail_write_sweep("(set Td (table [x yv] (list [11 23 32 45 101 7] [10 20 30 40 50 60])))", qd[i], "Td") <= 0) bad++;
+    for (size_t i = 0; i < sizeof qd / sizeof *qd; i++) {
+        char q[160];
+        snprintf(q, sizeof q, "(count %s)", qd[i]);
+        q[strlen("(count (delete {from: ")] = ' ';   /* 'Td -> Td: a value */
+        if (take_sweep_one(q, false) <= 0) bad++;
+    }
+    ray_t* z = ray_eval_str("(do (set Tf 0) (set Tk 0) (set Ty 0) (set Td 0) (set cf 0) (set gf 0) (set hf 0) (set kf 0) (set hy 0) (set gy 0) (set yv 0)"
+                            " (set g1 0) (set g2 0) (set g4 0) (set apf 0))");
+    if (z && !RAY_IS_ERR(z)) ray_release(z);
+    TEST_ASSERT_FMT(bad == 0, "%d queries answered other than the answer or oom keeping nothing", bad);
+    PASS();
+}
+
 /* The consuming `_take` writes in the overwrite form (#1864), a site of
  * each file that has one and that a query reaches: on a failure the input
  * is released, never kept, and the answer is the answer or `oom`. */
@@ -1346,6 +1430,7 @@ const test_entry_t cow_entries[] = {
     { "cow/by_compound_fail", test_cow_by_compound_fail, cow_rt_setup, cow_rt_teardown },
     { "cow/in_by_fail", test_cow_in_by_fail, cow_rt_setup, cow_rt_teardown },
     { "cow/if_twin_fail", test_cow_if_twin_fail, cow_rt_setup, cow_rt_teardown },
+    { "cow/fold_fail", test_cow_fold_fail, cow_rt_setup, cow_rt_teardown },
     { "cow/plan_fail", test_cow_plan_fail, cow_rt_setup, cow_rt_teardown },
     { "cow/closure_fail", test_cow_closure_fail, cow_rt_setup, cow_rt_teardown },
     { "cow/plan_fail_write", test_cow_plan_fail_write, cow_rt_setup, cow_rt_teardown },

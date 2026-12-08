@@ -6775,16 +6775,48 @@ static bool key_expr_pure(ray_t* expr, int depth, key_pure_ctx_t* ctx) {
     return true;
 }
 
+/* g_plan_oom: a probe that could not build what it reads for lack of
+ * memory (see below, where the rule is stated).  The inlining walk
+ * (query_walk_impl) sets it too: an expansion it could not build is not
+ * "left as written", whose call may answer otherwise (#2330).  Every entry
+ * that plans or inlines (a select, an update, the count of a select)
+ * clears it first and reads it last.
+ *
+ * The answer `r` of a query whose planning began with the flag `was`
+ * (plan_oom_begin): oom, keeping nothing of `r`, when a probe ran out of
+ * memory while it was planned (plan_oom_end). */
+static inline bool plan_oom_begin(void) {
+    bool was = g_plan_oom;
+    g_plan_oom = false;
+    return was;
+}
+static __attribute__((noinline, cold)) ray_t* plan_oom_raise(ray_t* r) {
+    if (r && RAY_IS_ERR(r)) {
+        if (strcmp(ray_err_code(r), "oom") == 0) return r;
+        ray_error_free(r);
+    } else if (r) {
+        ray_release(r);
+    }
+    return ray_error("oom", NULL);
+}
+static inline ray_t* plan_oom_end(ray_t* r, bool was) {
+    if (RAY_UNLIKELY(g_plan_oom)) r = plan_oom_raise(r);
+    g_plan_oom = was;
+    return r;
+}
+
 static ray_t* query_quote_value(ray_t* value) {
     ray_t* quoted = ray_list_new(2);
     if (!quoted || RAY_IS_ERR(quoted)) {
         if (quoted) ray_error_free(quoted);
+        g_plan_oom = true;
         return NULL;
     }
     ray_t** q = ray_data(quoted);
     q[0] = ray_sym(ray_sym_intern("quote", 5));
     if (!q[0] || RAY_IS_ERR(q[0])) {
         if (q[0]) ray_error_free(q[0]);
+        g_plan_oom = true;
         quoted->len = 0; ray_release(quoted); return NULL;
     }
     q[1] = value; ray_retain(value); quoted->len = 2;
@@ -6815,8 +6847,10 @@ static ray_t* query_inline_source_col(query_inline_scope_t* scope, ray_t* col) {
     } while (ray_table_has_col(scope->table, id) || ray_env_get(id));
     if (!scope->owned) { ray_retain(scope->table); scope->owned = true; }
     scope->table = ray_table_add_col(scope->table, id, col);
-    if (!scope->table || RAY_IS_ERR(scope->table)) return NULL;
-    return ray_sym(id);
+    if (!scope->table || RAY_IS_ERR(scope->table)) { g_plan_oom = true; return NULL; }
+    ray_t* s = ray_sym(id);
+    if (!s || RAY_IS_ERR(s)) { if (s) ray_error_free(s); g_plan_oom = true; return NULL; }
+    return s;
 }
 
 /* A helper whose body has statements before its value is written in place
@@ -7243,6 +7277,7 @@ ray_t* query_walk_impl(ray_t* expr, ray_t* tbl,
     ray_t* out = ray_list_new(expr->len);
     if (!out || RAY_IS_ERR(out)) {
         if (out) ray_error_free(out);
+        g_plan_oom = true;
         return NULL;
     }
     ray_t** dst = ray_data(out);
@@ -7403,12 +7438,21 @@ ray_t* query_walk_impl(ray_t* expr, ray_t* tbl,
         ray_t* seq = ray_list_new(nleads + 2);
         if (!seq || RAY_IS_ERR(seq)) {
             if (seq) ray_error_free(seq);
+            g_plan_oom = true;
             ray_release(expanded);
             return query_watch_keep(out, snap, nw);
         }
         ray_t** sd = ray_data(seq);
         seq->len = 0;
-        sd[seq->len++] = ray_sym(lf[LF_DO]);
+        ray_t* dosym = ray_sym(lf[LF_DO]);
+        if (!dosym || RAY_IS_ERR(dosym)) {
+            if (dosym) ray_error_free(dosym);
+            g_plan_oom = true;
+            ray_release(seq);
+            ray_release(expanded);
+            return query_watch_keep(out, snap, nw);
+        }
+        sd[seq->len++] = dosym;
         int seen = 0;                          /* the lets bound so far */
         for (int64_t i = 0; i < nleads; i++) {
             ray_t* l;
@@ -7418,6 +7462,7 @@ ray_t* query_walk_impl(ray_t* expr, ray_t* tbl,
                 ray_t* x = (lead_walk ? query_lead_walk : query_inline_walk)(le[2], tbl, lets, seen, depth + 1, budget, named || named_body, scope);
                 l = x ? ray_list_new(3) : NULL;
                 if (l && RAY_IS_ERR(l)) { ray_error_free(l); l = NULL; }
+                if (x && !l) g_plan_oom = true;
                 if (l) {
                     ray_t** ld = ray_data(l);
                     ld[0] = le[0]; ray_retain(le[0]);
@@ -8349,8 +8394,8 @@ static __attribute__((noinline, cold)) bool agg_head_reads_group_args(ray_t** el
  * expr_is_constant_collection): the outermost select or update then
  * raises oom, keeping nothing of its answer (plan_oom_end), whatever
  * route the probe's false answer took.  A caller that raises oom itself
- * at once saves it, clears it and puts it back. */
-static _Thread_local bool g_plan_oom;
+ * at once saves it, clears it and puts it back.  Declared before
+ * query_quote_value, which the inlining walk reaches. */
 
 static bool query_expr_same(ray_t* a, ray_t* b, int depth);
 /* The first hidden slot of the output agg_arith_decompose rewrites. */
@@ -18675,7 +18720,7 @@ static bool edge_skip_effect_free(ray_t* e) {
     if (query_expr_effect_free(e)) return true;
     if (RAY_LIKELY(!g_edge_skip_live) || !edge_skip_any(e, 0)) return false;
     ray_t* x = edge_skip_unwrap(e, 0);
-    if (!x) return false;
+    if (!x) { g_plan_oom = true; return false; }   /* not read: oom, not `e` as written (#2330) */
     bool pure = query_expr_effect_free(x);
     ray_release(x);
     return pure;
@@ -21534,7 +21579,10 @@ static ray_t* rw_value(ray_t* e, rw_ctx_t* c, int depth) {
         out = op ? rw_force(ray_execute(g, op)) : NULL;
     } else {
         ray_t* cerr = graph_take_compile_err(g);
-        if (cerr) ray_error_free(cerr);
+        /* not compiled for lack of memory: oom, not another route's
+         * answer, which may differ (#2330) */
+        if (cerr && strcmp(ray_err_code(cerr), "oom") == 0) out = cerr;
+        else if (cerr) ray_error_free(cerr);
     }
     ray_graph_free(g);
     /* A value of no row the plan gives as one element is one value when
@@ -21580,16 +21628,19 @@ static bool rw_pure(ray_t* e, ray_t* tbl, int depth) {
         bool ok = x && !RAY_IS_ERR(x);
         ray_t* zero = ok ? ray_i64(0) : NULL;
         ok = ok && zero && !RAY_IS_ERR(zero);
+        /* not read for lack of memory: the query raises oom rather than
+         * evaluate `e` as written, whose answer may differ (#2330) */
+        if (!ok) g_plan_oom = true;
         for (int64_t i = 0; i < e->len && ok; i++) {
             bool sub = i > 0 && rw_has_if(es[i], tbl, depth + 1);
             if (sub && !rw_pure(es[i], tbl, depth + 1)) { ok = false; break; }
             ray_t* nx = ray_list_append(x, sub ? zero : es[i]);
-            if (!nx || RAY_IS_ERR(nx)) { ray_error_free(nx); ok = false; break; }
+            if (!nx || RAY_IS_ERR(nx)) { ray_error_free(nx); g_plan_oom = true; ok = false; break; }
             x = nx;
         }
         if (ok) { x->attrs = e->attrs; ok = query_expr_effect_free(x); }
-        if (zero && !RAY_IS_ERR(zero)) ray_release(zero);
-        if (x && !RAY_IS_ERR(x)) ray_release(x);
+        if (zero) { if (RAY_IS_ERR(zero)) ray_error_free(zero); else ray_release(zero); }
+        if (x) { if (RAY_IS_ERR(x)) ray_error_free(x); else ray_release(x); }
         return ok;
     }
     if (!kind) return edge_skip_effect_free(e);
@@ -21605,8 +21656,16 @@ static bool rw_pure(ray_t* e, ray_t* tbl, int depth) {
  * NULL only when the blend must not run: no such `if`, or an effect in
  * `e` (evaluated as before, once). */
 static ray_t* query_eval_rowwise_if(ray_t* e, ray_t* tbl) {
-    if (!tbl || tbl->type != RAY_TABLE || !rw_has_if(e, tbl, 0) || !rw_pure(e, tbl, 0))
-        return NULL;
+    if (!tbl || tbl->type != RAY_TABLE || !rw_has_if(e, tbl, 0)) return NULL;
+    /* rw_pure not read for lack of memory: oom, never `e` evaluated as
+     * written, whose answer may differ (#2330) */
+    bool was = g_plan_oom;
+    g_plan_oom = false;
+    bool pure = rw_pure(e, tbl, 0);
+    bool oom = g_plan_oom;
+    g_plan_oom = was || oom;
+    if (RAY_UNLIKELY(oom)) return ray_error("oom", NULL);
+    if (!pure) return NULL;
     rw_ctx_t c = { .tbl = tbl, .nrows = ray_table_nrows(tbl) };
     /* the scope of the hidden names and of a `let` in `e` (rw_eval_call) */
     if (ray_env_push_scope() != RAY_OK) return ray_error("oom", NULL);
@@ -27163,8 +27222,22 @@ static ray_t* count_select_on(ray_t* tbl, ray_t* where_expr, int* handled);
 static ray_t* count_select_over(ray_t* dict, ray_t* src);
 static ray_t* select_prune_partitions(ray_t* dict, ray_t* tbl, ray_t* where);
 
+static ray_t* count_select_expr(ray_t* expr, int* handled);
+
+/* The count of a select plans and inlines as the select does, so it reads
+ * the plan's oom flag as the select does: a failure while it was planned
+ * raises oom, and the flag is never left set (#2330). */
 ray_t* ray_try_count_select_expr(ray_t* expr, int* handled) {
-    if (handled) *handled = 0;
+    int h = 0;
+    bool was = plan_oom_begin();
+    ray_t* r = count_select_expr(expr, &h);
+    if (RAY_UNLIKELY(g_plan_oom)) h = 1;
+    if (handled) *handled = h;
+    return h ? plan_oom_end(r, was) : (g_plan_oom = was, r);
+}
+
+static ray_t* count_select_expr(ray_t* expr, int* handled) {
+    *handled = 0;
     ray_t* dict = select_form_dict(expr);
     if (!dict) return NULL;
 
@@ -32277,23 +32350,6 @@ static __attribute__((noinline, cold)) ray_t* ray_select_qfa(ray_t** args, int64
     return ray_select_forms(args, n);
 }
 
-/* The answer `r` of a select or an update whose planning began with the
- * flag `was` (plan_oom_begin): oom, keeping nothing of `r`, when a probe
- * ran out of memory while it was planned (g_plan_oom). */
-static inline bool plan_oom_begin(void) {
-    bool was = g_plan_oom;
-    g_plan_oom = false;
-    return was;
-}
-static __attribute__((noinline, cold)) ray_t* plan_oom_raise(ray_t* r) {
-    if (r && RAY_IS_ERR(r)) {
-        if (strcmp(ray_err_code(r), "oom") == 0) return r;
-        ray_error_free(r);
-    } else if (r) {
-        ray_release(r);
-    }
-    return ray_error("oom", NULL);
-}
 /* A write's table `r` (consumed) bound to the name `sym`, the answer the
  * name: the name is made first, so a write that cannot make its answer
  * raises oom having bound nothing.  Out of line: the writers'
@@ -32338,12 +32394,6 @@ static __attribute__((noinline)) ray_t* update_bind_named(int64_t sym, ray_t* r)
     if (RAY_UNLIKELY(g_plan_oom)) return plan_oom_raise(r);
     return write_bind_named(sym, r);
 }
-static inline ray_t* plan_oom_end(ray_t* r, bool was) {
-    if (RAY_UNLIKELY(g_plan_oom)) r = plan_oom_raise(r);
-    g_plan_oom = was;
-    return r;
-}
-
 ray_t* ray_select(ray_t** args, int64_t n) {
     bool was = plan_oom_begin();
     if (RAY_UNLIKELY(!qfa_none())) return plan_oom_end(ray_select_qfa(args, n), was);
@@ -42158,6 +42208,9 @@ static bool prune_shape_ok(ray_t* dict, ray_t* tbl, ray_t* where) {
 /* Counts the selects whose source was pruned, and the partitions they
  * dropped, since process start (test hook). */
 static _Atomic(uint64_t) g_part_prune_runs, g_part_prune_parts;
+/* The plan's oom flag on this thread: clear between queries (#2330). */
+bool ray_query_test_plan_oom(void) { return g_plan_oom; }
+
 void ray_query_test_part_prune(uint64_t* runs, uint64_t* pruned_parts) {
     *runs = atomic_load_explicit(&g_part_prune_runs, memory_order_relaxed);
     *pruned_parts = atomic_load_explicit(&g_part_prune_parts, memory_order_relaxed);
@@ -49711,7 +49764,12 @@ by_dict_done:
                             /* the body as written in place, unfolded, is kept
                              * for select_fallback_empty_col to read (#2134) */
                             if (r2 && !RAY_IS_ERR(r2)) { expanded_src = expanded; expanded = r2; }
-                            else if (r2) ray_error_free(r2);
+                            else {
+                                /* out of memory: the select raises oom, not
+                                 * the unreduced body's answer (#2330) */
+                                if (!r2 || strcmp(ray_err_code(r2), "oom") == 0) g_plan_oom = true;
+                                if (r2) ray_error_free(r2);
+                            }
                         }
                         expr = expanded;
                         ray_t* eval_tbl = scope.table;
@@ -62293,7 +62351,15 @@ static ray_t* asof_carry_recompute(ray_t* qtab, ray_t* template,
  * shape (flat / non-parted / non-select operands, mismatched partitioning)
  * falls back to exactly the pre-spike behaviour: evaluate both operands and
  * run ray_asof_join_core over the flattened tables. */
+static ray_t* asof_join_run(ray_t** args, int64_t n);
+/* asof-join plans the selects of its operands itself (asof_empty_right):
+ * it reads the plan's oom flag as a select does (#2330). */
 ray_t* ray_asof_join_fn(ray_t** args, int64_t n) {
+    bool was = plan_oom_begin();
+    return plan_oom_end(asof_join_run(args, n), was);
+}
+
+static ray_t* asof_join_run(ray_t** args, int64_t n) {
     if (n < 3) return ray_error("arity", "asof-join: expects keys, left table and right table, got %lld args", (long long)n);
 
     ray_t* keys_vec = ray_eval(args[0]);
@@ -62655,7 +62721,9 @@ ray_t* ray_delete(ray_t** args, int64_t n) {
     ray_t* deep = query_too_deep(args, n, "delete");
     if (deep) return deep;
     g_query_under_way++;
-    return query_depth_end(delete_run(args, n), "delete");
+    /* planned as an update is: the plan's oom flag read as there (#2330) */
+    bool was = plan_oom_begin();
+    return plan_oom_end(query_depth_end(delete_run(args, n), "delete"), was);
 }
 
 static ray_t* ray_delete_hoisted(ray_t** args, int64_t n) {
@@ -62765,6 +62833,13 @@ static ray_t* ray_delete_hoisted(ray_t** args, int64_t n) {
         if (rows_hdr) scratch_free(rows_hdr);
         ray_release(tbl);
         return query_stack_error("delete");
+    }
+    /* nothing is removed when the delete was planned out of memory: its
+     * rows may be another route's (#2330) */
+    if (RAY_UNLIKELY(g_plan_oom)) {
+        if (rows_hdr) scratch_free(rows_hdr);
+        ray_release(tbl);
+        return ray_error("oom", NULL);
     }
 
     /* Nothing matched: the in-place form leaves the binding and its map
