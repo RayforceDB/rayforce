@@ -2228,10 +2228,12 @@ Pass a quoted table symbol for in-place mutation:
 An in-place `insert`, `upsert` or `delete` that raises an error, `oom`
 included, leaves the table as it was: no row is appended, written or
 removed, each column keeps its index and attributes, and the name is not
-rebound. A string the write added to a column's string pool stays there
-unused, and a hash index's slot table it grew stays grown (a larger
-`capacity` in `.idx.info`); the values, and every lookup through the
-index, are as before. One that answers has written the table
+rebound. A column whose string pool the write replaced (one another
+column shared) gets its old pool back, so an index it shares with
+another column stays on it too. A string the write added to a column's
+own string pool stays there unused, and a hash index's slot table it
+grew stays grown (a larger `capacity` in `.idx.info`); the values, and
+every lookup through the index, are as before. One that answers has written the table
 exactly once; a hash index on a column it only appended to is extended
 over the new rows.
 

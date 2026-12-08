@@ -943,9 +943,12 @@ void   ray_index_append_extend(ray_t* v, ray_t* idx, int64_t n0);
  * notes SORTED and HAS_NULLS), so its appends neither extend nor drop it.
  * When every row is written, ray_index_write_extend extends a hash index
  * over the appended rows (the index itself when the column holds it alone,
- * else a private copy) folding nothing, so that it can be undone: RAY_OK
- * (extended, or an index the commit drops, as an append drops any other
- * kind or a hash index a numeric null reaches), RAY_ERR_OOM (as it was).
+ * else a private copy), folding its delta into the CSR when it is due as
+ * an append folds it, so the delta stays bounded; a fold keeps the delta
+ * the write began with (old_delta) so that the extension can be undone:
+ * RAY_OK (extended, or an index the commit drops, as an append drops any
+ * other kind or a hash index a numeric null reaches), RAY_ERR_OOM (as it
+ * was; a fold that runs out of memory fails the write).
  * A write that raises cuts its rows and calls ray_index_write_restore,
  * which puts the index and the notes back as they were, allocating
  * nothing; one that answers calls ray_index_write_commit, which attaches
@@ -959,7 +962,13 @@ typedef struct {
     int64_t order_sym;
     uint8_t attrs;      /* SORTED and HAS_NULLS before the write */
     uint8_t markers;
+    ray_t*  pool;       /* a STR column's shared pool before the write,
+                         * held: the index's saved aux names it, so a write
+                         * that raises after replacing it puts it back */
+    ray_t*  old_delta;  /* the delta before the write, held once a fold
+                         * of the extension took its entries; NULL else */
     bool    had_delta;
+    bool    folded;     /* the extension folded: the CSR holds new rows */
     bool    grown;      /* ext went through the extension */
     bool    cells;      /* the write overwrote a cell: the commit drops */
 } ray_index_keep_t;
