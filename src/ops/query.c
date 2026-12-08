@@ -29004,29 +29004,76 @@ static bool expr_reads_named_columns_only(ray_t* e, ray_t* tbl) {
 
 /* Bind the columns of `tbl` as query locals for evaluating exprs[0..n): every
  * plain column, as always, and an encoded one only when some expression names
- * it (collect_col_refs_set) and no expression can reach a column otherwise
- * (expr_reads_named_columns_only), so the evaluation decodes just the columns
- * it reads.  NULL, or the owned error of a column that fails to materialize
+ * it (collect_col_refs_set, and a symbol literal's name, collect_sym_lit_cols) and
+ * no expression can reach a column otherwise (expr_reads_named_columns_only,
+ * or its RN_LITS | RN_CALLS rule where a symbol literal declined that), so
+ * the evaluation decodes just the columns it reads.  NULL, or the owned
+ * error of a column that fails to materialize
  * (or of the scratch carve).  The caller has pushed the query scope. */
+static int collect_sym_lits(ray_t* e, int64_t* out, int max, int n);
+static int64_t count_sym_lits(ray_t* e);
+static int collect_sym_lit_cols(ray_t* e, ray_t* tbl, int64_t* out, int max, int n);
+/* Does `e` hold a form spelled `(quote x)` whose head is not the quote
+ * builtin (a user rebound the name, (set quote f))?  The collectors skip a
+ * quote-spelled form by its spelling, so the column binding cannot see the
+ * columns such a rebound call reads; the clause then declines to the
+ * full-column path, as the first judgement did, rather than read a global
+ * of a column's name (#2274 review). */
+static bool clause_has_foreign_quote(ray_t* e, ray_t* tbl, int depth) {
+    /* a form too deep to classify is treated as foreign, so the clause
+     * declines to the full-column path rather than risk reading a global
+     * of a column's name through a rebound quote (#2274 review) */
+    if (depth > 64) return true;
+    if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED)) return false;
+    ray_t** el = (ray_t**)ray_data(e);
+    if (ray_len(e) == 2 && el[0] && el[0]->type == -RAY_SYM && !(el[0]->attrs & ATTR_QUOTED) &&
+        el[0]->i64 == ray_sym_intern("quote", 5)) {
+        ray_t* qh = !ray_env_has_lexical_local(el[0]->i64) && !query_head_col_hides(tbl, el[0]->i64)
+                  ? ray_env_get_head(el[0]->i64) : NULL;
+        if (!(qh && qh->type == RAY_VARY && (ray_vary_fn)(uintptr_t)qh->i64 == ray_quote_fn)) return true;
+    }
+    for (int64_t i = 0; i < ray_len(e); i++)
+        if (clause_has_foreign_quote(el[i], tbl, depth + 1)) return true;
+    return false;
+}
 static ray_t* bind_referenced_columns(ray_t* tbl, ray_t* const* exprs, int64_t n) {
     int64_t nc = ray_table_ncols(tbl);
     ray_t* refs_hdr = NULL;
     int64_t* refs = NULL;
     int n_refs = -1;                          /* collected on the first encoded slot */
     bool narrow = true;
+    bool lits = false;                        /* judged with the symbol literals as data */
     for (int64_t c = 0; c < nc; c++) {
         int64_t cn = ray_table_col_name(tbl, c);
         if (narrow && ray_table_get_col_enc_idx(tbl, c)) {
             if (n_refs < 0) {
                 for (int64_t e = 0; e < n && narrow; e++)
                     narrow = expr_reads_named_columns_only(exprs[e], tbl);
+                /* A symbol literal, 'ZZ beside a SYM column or the 'GUID
+                 * of a cast, is judged as projection pushdown judges it
+                 * (#1746): it reads at most the column it names, which is
+                 * bound, and every call is to a builtin known by identity,
+                 * so eval, a helper or a table reached by name still binds
+                 * every column (#2274) */
+                if (!narrow) {
+                    narrow = lits = true;
+                    for (int64_t e = 0; e < n && narrow; e++)
+                        narrow = expr_reads_named_columns_only_at(exprs[e], NULL, RN_LITS | RN_CALLS) &&
+                                 !clause_has_foreign_quote(exprs[e], tbl, 0);
+                }
             }
             if (narrow && n_refs < 0) {
+                /* bounded by the column count: a literal that names no
+                 * column binds none, so only those that do are kept, and
+                 * a where: with many distinct inline symbols is not
+                 * quadratic (#2274) */
                 refs = (int64_t*)scratch_alloc(&refs_hdr, (size_t)nc * sizeof(int64_t));
                 if (!refs) return ray_error("oom", NULL);
                 n_refs = 0;
                 for (int64_t e = 0; e < n; e++)
                     n_refs = collect_col_refs_set(exprs[e], tbl, refs, (int)nc, n_refs);
+                for (int64_t e = 0; lits && e < n; e++)
+                    n_refs = collect_sym_lit_cols(exprs[e], tbl, refs, (int)nc, n_refs);
             }
             bool named = !narrow;
             for (int i = 0; i < n_refs && !named; i++) named = refs[i] == cn;
@@ -29184,6 +29231,48 @@ static int collect_sym_lits(ray_t* e, int64_t* out, int max, int n) {
         }
     }
     if (one >= 0) n = sym_lit_add(out, max, n, one);
+    return n;
+}
+
+/* collect_sym_lits, but keeping only a literal that names a column of
+ * `tbl` (its dotted first segment too), so the set is bounded by the
+ * table's columns however many distinct symbols a `where:` writes inline
+ * (#2274): a literal that names no column binds none, so dropping it here
+ * changes nothing.  Used where the bound set is sized by the column count. */
+static int sym_lit_add_col(ray_t* tbl, int64_t* out, int max, int n, int64_t s) {
+    for (int k = 0; k < 2 && n < max; k++) {
+        if (tbl_has_col(tbl, s)) n = col_refs_add(out, max, n, s);
+        const int64_t* segs;
+        if (!ray_sym_is_dotted(s) || ray_sym_segs(s, &segs) < 1) break;
+        s = segs[0];
+    }
+    return n;
+}
+static int collect_sym_lit_cols(ray_t* e, ray_t* tbl, int64_t* out, int max, int n) {
+    if (!e || n >= max) return n;
+    int64_t one = -1;
+    if (e->type == -RAY_SYM && (e->attrs & ATTR_QUOTED)) one = e->i64;
+    else if (e->type == RAY_SYM) {
+        for (int64_t i = 0; i < ray_len(e) && n < max; i++)
+            n = sym_lit_add_col(tbl, out, max, n, ray_read_sym(ray_data(e), i, RAY_SYM, e->attrs));
+        return n;
+    } else if (e->type == RAY_LIST) {
+        ray_t** el = (ray_t**)ray_data(e);
+        for (int64_t i = 0; i < ray_len(e) && n < max; i++) {
+            ray_t* x = el[i];
+            if (i == 1 && ray_len(e) == 2 && el[0] && el[0]->type == -RAY_SYM &&
+                !(el[0]->attrs & ATTR_QUOTED) && el[0]->i64 == ray_sym_intern("quote", 5) &&
+                x && x->type == -RAY_SYM) { one = x->i64; break; }
+            n = collect_sym_lit_cols(x, tbl, out, max, n);
+        }
+    } else if (e->type == RAY_DICT) {
+        ray_t* vals = ray_dict_vals(e);
+        if (vals && vals->type == RAY_LIST) {
+            ray_t** v = (ray_t**)ray_data(vals);
+            for (int64_t i = 0; i < ray_len(vals) && n < max; i++) n = collect_sym_lit_cols(v[i], tbl, out, max, n);
+        }
+    }
+    if (one >= 0) n = sym_lit_add_col(tbl, out, max, n, one);
     return n;
 }
 
