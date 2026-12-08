@@ -1,0 +1,30 @@
+;; Over no group, an aggregate of an atom's membership in a column (#2238)
+;; keeps the type it has over the empty columns.  Beside it, an and or an
+;; or operand no group reaches (#2235) is refused as the operand alone:
+;; alone, inside another select's output after a take: over groups, and
+;; after a select whose take: counted groups there are.
+(set T (table [k j x] (list [1 1 2 2 3 3 4] [1 2 1 2 1 2 1] [1 2 3 4 5 6 9])))
+(set M (fn [e] (at e 'msg)))
+(set G (fn [] (select {r: (+ 1 (as 'I64 (and (< (max x) 0) (> ((fn [v] (sum v)) (max x)) 5)))) from: T by: [k j] take: 2})))
+
+;; the membership alone, over no group
+(cols (select {r: (- 10 (sum (in 4 x))) from: T where: (> x 100) by: k})) -- [k r]
+(cols (select {r: (first (in 4 x)) s: 5 from: T where: (> x 100) by: k})) -- [k r s]
+
+;; beside a deferred operand, in a sibling and in the same output
+(try (select {r: (- 10 (sum (in 4 x))) s: (and false (> (sum (max x)) 5)) from: T where: (> x 100) by: k}) M) -- "select by: output `s` aggregates an aggregate of the group"
+(try (select {r: (+ (as 'I64 (first (in 4 x))) (as 'I64 (and false (> (sum (max x)) 5)))) from: T where: (> x 100) by: k}) M) -- "select by: output `r` aggregates an aggregate of the group"
+(try (select {r: (and (first (in 4 x)) (> (sum (max x)) 5)) from: T where: (> x 100) by: k}) M) -- "select by: output `r` aggregates an aggregate of the group"
+(try (select {r: (+ (- 10 (sum (in 4 x))) (as 'I64 (and false (> (sum (max x)) 5)))) from: T where: (> x 100) by: [k j]}) M) -- "select by: output `r` aggregates an aggregate of the group"
+
+;; after a select whose take: of 2 counted 7 groups
+(count (G)) -- 2
+(try (select {r: (- 10 (sum (in 4 x))) s: (and false (> (sum (max x)) 5)) from: T where: (> x 100) by: k}) M) -- "select by: output `s` aggregates an aggregate of the group"
+(try (select {r: (+ (- 10 (sum (in 4 x))) (as 'I64 (and false (> (sum (max x)) 5)))) from: T where: (> x 100) by: [k j]}) M) -- "select by: output `r` aggregates an aggregate of the group"
+
+;; inside an outer select's output, over two keys with a take: of 2
+(try (select {s: ((fn [v] (count (select {r: (- 10 (sum (in 4 x))) s: (and false (> (sum (max x)) 5)) from: T where: (> x 100) by: k}))) x) from: T by: [k j] take: 2}) M) -- "select by: output `s` aggregates an aggregate of the group"
+(try (select {s: ((fn [v] (count (select {r: (+ (- 10 (sum (in 4 x))) (as 'I64 (and false (> (sum (max x)) 5)))) from: T where: (> x 100) by: [k j]}))) x) from: T by: [k j] take: 2}) M) -- "select by: output `r` aggregates an aggregate of the group"
+
+;; a take: of none over groups there are: the empty table
+(cols (select {r: (- 10 (sum (in 4 x))) s: (and false (> (sum (max x)) 5)) from: T by: [k j] take: 0})) -- [k j r s]
