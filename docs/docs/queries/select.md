@@ -639,6 +639,19 @@ lambda written in place, whose body is such a `concat` answers as the
 `concat` written in its place, under `by:` too, whether its arguments are
 columns or computed (a cast among them).
 
+In a select without `by:`, a helper's body may call `concat`, `enlist`,
+`til`, `distinct` and the other collection builtins the planner does not
+lower row by row through any name that holds them: the builtin is judged by
+the function, not the name. With `cc` bound to
+`concat`, `(fn [x] (cc x 9))` answers as `(fn [x] (concat x 9))` does, as
+`(concat v 9)`, where it ran row by row, a list per row; with `en` bound to
+`enlist`, `(fn [x] (en 5))` is `[5 5 5 5]` over four rows, as with `enlist`
+([#2201](https://github.com/RayforceDB/rayforce/issues/2201)). Under `by:`, in an `update`, and for a
+builtin the planner lowers row by row (`sums`, `top`, `at`), a helper calling
+an alias runs as written ([#2250](https://github.com/RayforceDB/rayforce/issues/2250)), and so
+does one whose alias is also the name of a column or of an earlier output. A name a frame around the select binds to another function is not
+the helper's: the body still calls the global builtin.
+
 In a query (`where:`, an output, `update` or `by:`) the direct call's
 value is then read by the query's own rules: a list mixing strings and
 symbols is a set of symbols to `in`, each string the symbol it spells
@@ -898,7 +911,11 @@ about 505 nested calls or 64 nested `do`s, and an aggregate from about 505 neste
 calls of a helper or a lambda, raise `limit`. The depth can still matter for a
 lambda or a helper called around `in` in an update with `where:` or under `by:`, and
 where helper calls nested in one another, written in place, pass 256 forms in an
-atom or 1,024 outside one: such a call is left as written. A lambda that
+atom or 1,024 outside one: such a call is left as written. Beside a column an atom of
+aggregates answers as without that column: over `n` `[2 1 3]`,
+`(select {a: n r: (in (first (asc n)) n) from: t})` gives `[true true true]` for `r`, as
+without `a: n` ([#2252](https://github.com/RayforceDB/rayforce/issues/2252)); one that
+has an effect or runs a lambda that is not written in place keeps its answer. A lambda that
 captures values of the function that made it is taken in the same class
 when every value it captures (the names its body reads from the function
 that made it) is an atom, each written into the twin as that value
