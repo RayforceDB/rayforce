@@ -18707,7 +18707,7 @@ static ray_t* exec_group_run(ray_graph_t* g, ray_op_t* op, ray_t* tbl,
             }
             AGG_OWN_SRC_RELEASE();
             scratch_free(vla_hdr);
-            return bcast && RAY_IS_ERR(bcast) ? bcast : ray_error("oom", NULL);
+            return bcast ? bcast : ray_error("type", "an aggregate of a value no column holds");
         }
 
         if (agg_owned[a]) ray_release(agg_vecs[a]);
@@ -18732,7 +18732,7 @@ static ray_t* exec_group_run(ray_graph_t* g, ray_op_t* op, ray_t* tbl,
                 if (key_owned[k] && key_vecs[k]) ray_release(key_vecs[k]);
             }
             scratch_free(vla_hdr);
-            return bcast && RAY_IS_ERR(bcast) ? bcast : ray_error("oom", NULL);
+            return bcast ? bcast : ray_error("type", "an aggregate of a value no column holds");
         }
 
         if (agg_owned2[a]) ray_release(agg_vecs2[a]);

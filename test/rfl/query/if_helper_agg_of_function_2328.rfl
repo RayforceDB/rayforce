@@ -1,0 +1,74 @@
+;; #2328: an if in a helper whose condition or arm aggregates a function
+;; answers as the direct call, in a select, as it did before #2203.  Written
+;; in the query such an aggregate is one of the rows.
+(set t (table [x] (list [110 230 320])))
+(set gb +)
+(set gl (fn [a] a))
+(set gc ((fn [k] (fn [a] (+ a k))) 1))
+(set ap (fn [f y] (f y)))
+(set h (fn [x] (if (first gb) x 0)))
+(h [110 230 320]) -- [110 230 320]
+(at (select {r: (h x) from: t}) 'r) -- [110 230 320]
+(at (select {r: (h x) from: t where: (> x 200)}) 'r) -- [230 320]
+(at (select {r: (+ 1 (h x)) from: t}) 'r) -- [111 231 321]
+(at (select {r: (ap h x) from: t}) 'r) -- [110 230 320]
+(at (select {r: ((fn [x] (if (first gb) x 0)) x) from: t}) 'r) -- [110 230 320]
+(at (update {r: (h x) from: t}) 'r) -- [110 230 320]
+(set h (fn [x] (if (last neg) x 0)))
+(at (select {r: (h x) from: t}) 'r) -- [110 230 320]
+(set h (fn [x] (if (sum gb) x 0)))
+(at (select {r: (h x) from: t}) 'r) -- [110 230 320]
+(set h (fn [x] (if (max (reverse gb)) x 0)))
+(at (select {r: (h x) from: t}) 'r) -- [110 230 320]
+(set h (fn [x] (if (first gl) x 0)))
+(at (select {r: (h x) from: t}) 'r) -- [110 230 320]
+(set h (fn [x] (if (first gc) x 0)))
+(at (select {r: (h x) from: t}) 'r) -- [110 230 320]
+;; the error of one that refuses it is the direct call's
+(set h (fn [x] (if (== 1 (first gb)) x 0)))
+(h [1]) !- type
+(select {r: (h x) from: t}) !- type
+(set h (fn [x] (if (== 1 (first gc)) x 0)))
+(select {r: (h x) from: t}) !- type
+(set h (fn [x] (if (med gb) x 0)))
+(select {r: (h x) from: t}) !- type
+;; count of a function is 1, not the rows (the helper's half of #2329)
+(set h (fn [x] (if (== 1 (count gb)) x 0)))
+(at (select {r: (h x) from: t}) 'r) -- [110 230 320]
+(at (select {r: ((fn [x] (if (== 1 (count gb)) x 0)) x) from: t}) 'r) -- [110 230 320]
+(set h (fn [x] (if (> (max x) 3) (+ x (count gb)) x)))
+(at (select {r: (h x) from: t}) 'r) -- [111 231 321]
+;; in the arm not taken
+(set h (fn [x] (if (> (max x) 3) x (first gb))))
+(at (select {r: (h x) from: t}) 'r) -- [110 230 320]
+;; aggregates of other values stay as they were
+(set gt (table [a] (list [1 2])))
+(set gd (dict ['a] [1]))
+(set h (fn [x] (if (== 2 (count gt)) x 0)))
+(at (select {r: (h x) from: t}) 'r) -- [110 230 320]
+(set h (fn [x] (if (== 1 (count gd)) x 0)))
+(at (select {r: (h x) from: t}) 'r) -- [110 230 320]
+;; whatever gives the function: its value decides
+(set T4 (table [x] (list [110 230 320 450])))
+(set fs (list + neg))
+(set h (fn [x] (if (== 1 (count (if true gb 0))) x 0)))
+(at (select {r: (h x) from: T4}) 'r) -- [110 230 320 450]
+(set h (fn [x] (if (first (if (> (max x) 3) gb 0)) x 0)))
+(at (select {r: (h x) from: T4}) 'r) -- [110 230 320 450]
+(at (select {r: ((fn [x] (if (== 1 (count (at fs 0))) x 0)) x) from: T4}) 'r) -- [110 230 320 450]
+(set h (fn [x] (if (== 1 (sum (and true gb))) x 0)))
+(at (select {r: (h x) from: T4}) 'r) -- [110 230 320 450]
+;; one value a call gives is one, not one for each row
+(set gv [4 5 6])
+(set h (fn [x] (if (> (max x) 300) (+ x (sum (at gv 0))) x)))
+(at (select {r: (h x) from: T4}) 'r) -- [114 234 324 454]
+;; the output that is the function itself
+(format "%" (at (select {r: ((fn [x] (if (> (max x) 300) (first gb) x)) x) from: T4}) 'r)) -- "[<+> <+> <+> <+>]"
+(format "%" (at (select {r: ((fn [x] (if (> (max x) 300) (last fs) x)) x) from: T4}) 'r)) -- "[<neg> <neg> <neg> <neg>]"
+;; the condition is read over the column, and an arm not taken is not run
+(set h (fn [x] (if (> (max x) 300) x (med gb))))
+(at (select {r: (h x) from: T4}) 'r) -- [110 230 320 450]
+(at (select {r: (h x) from: T4 where: (< x 300)}) 'r) !- type
+(set h (fn [x] (if (> (max x) 300) (max x) (count gb))))
+(at (select {r: (h x) from: T4}) 'r) -- [450]
+(at (select {r: (h x) from: T4 where: (< x 300)}) 'r) -- [1 1]
