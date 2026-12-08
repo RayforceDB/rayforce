@@ -1,0 +1,23 @@
+;; Nested calls of a helper built on if over one value: the executor's walks
+;; of the plan visit the argument the calls share once, not once per read
+;; (#2288).  At 30 levels a walk per read does not end.
+(set T (table [n k] (list [1 2 3] [1 1 2])))
+(set ge (fn [x] (if (== x x) x x)))
+(set g (fn [x] (if (> x 1) (+ x x) x)))
+(set h (fn [x] (if (> x 9) x (+ (- x x) x))))
+(at (select {r: (ge (ge (ge (ge (ge (ge (ge (ge (ge (ge (ge (ge (ge (ge (ge (ge (ge (ge (ge (ge (ge (ge (ge (ge (ge (ge (ge (ge (ge (ge (first n))))))))))))))))))))))))))))))) from: T}) 'r) -- [1]
+(at (select {r: (g (g (g (g (g (g (g (g (g (g (g (g (g (g (g (g (g (g (g (g (g (g (g (g (g (g (g (g (g (g (first n))))))))))))))))))))))))))))))) from: T}) 'r) -- [1]
+(at (select {r: (g (g (g (g (g (g (g (g (g (g (g (g (g (g (g (g (g (g (g (g (g (g (g (g (g (g (g (g (g (g (last n))))))))))))))))))))))))))))))) from: T}) 'r) -- [3221225472]
+(at (update {r: (g (g (g (g (g (g (g (g (g (g (g (g (g (g (g (g (g (g (g (g (g (g (g (g (g (g (g (g (g (g 2)))))))))))))))))))))))))))))) from: T where: (> n 1)}) 'r) -- [0Nl 2147483648 2147483648]
+(at (select {r: (h (h (h (h (h (h (h (h (h (h (h (h (h (h (h (h (h (h (h (h (first n))))))))))))))))))))) from: T}) 'r) -- [1]
+;; an xbar under the shared argument: its zero bucket raises at any depth in
+;; the arm the rows take, and at none in the other
+(update {r: (if (== (first n) 2) (ge (xbar (first n) 0)) 7) from: T where: (> n 1)}) !- domain
+(at (update {r: (if (== (first n) 1) (ge (xbar (first n) 0)) 7) from: T where: (> n 1)}) 'r) -- [0Nl 7 7]
+(at (select {r: (if (== (first n) 2) (ge (xbar n 0)) n) from: T}) 'r) -- [1 2 3]
+(update {r: (if (== (first n) 2) (ge (ge (ge (ge (xbar (first n) 0))))) 7) from: T where: (> n 1)}) !- domain
+(at (update {r: (if (== (first n) 1) (ge (ge (ge (ge (xbar (first n) 0))))) 7) from: T where: (> n 1)}) 'r) -- [0Nl 7 7]
+(at (select {r: (if (== (first n) 2) (ge (ge (ge (ge (xbar n 0))))) n) from: T}) 'r) -- [1 2 3]
+(update {r: (if (== (first n) 2) (ge (ge (ge (ge (ge (ge (ge (ge (ge (ge (ge (ge (ge (ge (ge (ge (ge (ge (ge (ge (xbar (first n) 0))))))))))))))))))))) 7) from: T where: (> n 1)}) !- domain
+(at (update {r: (if (== (first n) 1) (ge (ge (ge (ge (ge (ge (ge (ge (ge (ge (ge (ge (ge (ge (ge (ge (ge (ge (ge (ge (xbar (first n) 0))))))))))))))))))))) 7) from: T where: (> n 1)}) 'r) -- [0Nl 7 7]
+(at (select {r: (if (== (first n) 2) (ge (ge (ge (ge (ge (ge (ge (ge (ge (ge (ge (ge (ge (ge (ge (ge (ge (ge (ge (ge (xbar n 0))))))))))))))))))))) n) from: T}) 'r) -- [1 2 3]

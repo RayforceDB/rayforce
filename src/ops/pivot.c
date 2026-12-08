@@ -1675,19 +1675,43 @@ static ray_t* if_str_text_build(ray_t* result, const uint8_t* cond, int64_t len,
 /* `cond_in`: the condition exec_if already evaluated (ownership passes
  * here), or NULL to evaluate it. */
 /* Whether an arm holds an xbar (OP_FLAG_XBAR), whose zero bucket raises
- * per row.  Deeper than the walk looks counts as holding one. */
-static bool if_arm_has_xbar(ray_graph_t* g, ray_op_t* n, int depth) {
+ * per row.  Deeper than the walk looks counts as holding one.  *below: the
+ * levels under `n`, when it holds none. */
+static bool if_arm_xbar_at(ray_graph_t* g, ray_op_t* n, int depth, ray_dag_walk_t* w, int* below) {
+    *below = -1;                        /* no node: no level either */
     if (!n) return false;
+    *below = 0;
     if (n->flags & OP_FLAG_XBAR) return true;
-    if (depth > 64) return true;
-    for (int k = 0; k < n->arity && k < 2; k++)
-        if (n->in_id[k] != RAY_OP_NONE && if_arm_has_xbar(g, op_node(g, n->in_id[k]), depth + 1))
-            return true;
+    if (depth > RAY_DAG_WALK_DEPTH) return true;
+    uint8_t* room = ray_dag_walk_room(w, g);
+    if (room && n->id < w->n && room[n->id]) {
+        *below = room[n->id] - 1;
+        return depth + *below > RAY_DAG_WALK_DEPTH;
+    }
+    int b, most = 0;
+    for (int k = 0; k < n->arity && k < 2; k++) {
+        if (n->in_id[k] == RAY_OP_NONE) continue;
+        if (if_arm_xbar_at(g, op_node(g, n->in_id[k]), depth + 1, w, &b)) return true;
+        if (b + 1 > most) most = b + 1;
+    }
     if (n->opcode == OP_IF) {
         ray_op_ext_t* e = find_ext(g, n->id);
-        if (e && if_arm_has_xbar(g, op_node(g, e->third_in), depth + 1)) return true;
+        if (e) {
+            if (if_arm_xbar_at(g, op_node(g, e->third_in), depth + 1, w, &b)) return true;
+            if (b + 1 > most) most = b + 1;
+        }
     }
+    if (w->room && n->id < w->n) w->room[n->id] = (uint8_t)(most + 1);
+    *below = most;
     return false;
+}
+
+static bool if_arm_has_xbar(ray_graph_t* g, ray_op_t* n) {
+    ray_dag_walk_t w = {0};
+    int below;
+    bool has = if_arm_xbar_at(g, n, 0, &w, &below);
+    if (w.hdr) scratch_free(w.hdr);
+    return has;
 }
 
 /* An arm a scalar condition does not take, evaluated for its shape and type
@@ -1696,7 +1720,7 @@ static bool if_arm_has_xbar(ray_graph_t* g, ray_op_t* n, int depth) {
  * selection that keeps no row (the xbar kernels' row domain); every other
  * arm runs as it is. */
 static ray_t* exec_if_untaken(ray_graph_t* g, ray_op_t* arm) {
-    if (!g->table || !if_arm_has_xbar(g, arm, 0)) return exec_node(g, arm);
+    if (!g->table || !if_arm_has_xbar(g, arm)) return exec_node(g, arm);
     int64_t nrows = ray_table_nrows(g->table);
     ray_t* none = ray_rowsel_new(nrows, 0, 0);
     if (!none) return ray_error("oom", NULL);

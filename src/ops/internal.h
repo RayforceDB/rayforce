@@ -2797,6 +2797,29 @@ bool   ray_if_text_mix(ray_graph_t* g, ray_op_t* op);
 /* Is a descriptor view worth rebuilding over its own bytes (string.c)? */
 bool ray_str_view_should_compact(uint64_t pooled_bytes, int64_t pool_len);
 
+/* A yes/no walk over a plan that stops 64 levels down and visits a node the
+ * plan shares once.  `room` holds, per node walked to its end without a
+ * stop, 1 + the levels below it: met again further down it needs no second
+ * walk, only the same look at the depth.  It is made once the walk has made
+ * RAY_DAG_WALK_PLAIN visits, so a small plan allocates nothing; when it
+ * cannot be made the walk goes on as a plain one. */
+#define RAY_DAG_WALK_DEPTH 64
+#define RAY_DAG_WALK_PLAIN 64
+typedef struct {
+    uint8_t* room;
+    ray_t*   hdr;
+    uint32_t n;
+    uint32_t visits;
+} ray_dag_walk_t;
+
+static inline uint8_t* ray_dag_walk_room(ray_dag_walk_t* w, const ray_graph_t* g) {
+    if (w->visits <= RAY_DAG_WALK_PLAIN && ++w->visits > RAY_DAG_WALK_PLAIN) {
+        w->room = (uint8_t*)scratch_calloc(&w->hdr, g->node_count);
+        w->n = w->room ? g->node_count : 0;
+    }
+    return w->room;
+}
+
 /* Shared-node memo around a sub-evaluation over a swapped g->table
  * (exec.c): push sets the outer memo aside and arms one for the current
  * table and sub-root; pop tears it down and restores the outer one. */

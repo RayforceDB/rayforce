@@ -3569,9 +3569,12 @@ done:
 }
 
 /* True when every leaf of the op tree under `id` is a constant or, with
- * `reduced`, sits under a reduction. */
-static bool op_tree_leaves(ray_graph_t* g, uint32_t id, bool reduced, bool atoms_only, int depth) {
-    if (id >= g->node_count || depth > 64) return false;
+ * `reduced`, sits under a reduction.  *below: the levels under `id`, when
+ * true. */
+static bool op_tree_leaves_at(ray_graph_t* g, uint32_t id, bool reduced, bool atoms_only, int depth,
+                              ray_dag_walk_t* w, int* below) {
+    *below = 0;
+    if (id >= g->node_count || depth > RAY_DAG_WALK_DEPTH) return false;
     ray_op_t* n = &g->nodes[id];
     switch (n->opcode) {
     case OP_CONST: {
@@ -3588,20 +3591,40 @@ static bool op_tree_leaves(ray_graph_t* g, uint32_t id, bool reduced, bool atoms
     default: break;
     }
     if (n->arity == 0) return false;
-    for (uint32_t i = 0; i < n->arity && i < 2; i++)
-        if (!op_tree_leaves(g, n->in_id[i], reduced, atoms_only, depth + 1)) return false;
+    uint8_t* room = ray_dag_walk_room(w, g);
+    if (room && id < w->n && room[id]) {
+        *below = room[id] - 1;
+        return depth + *below <= RAY_DAG_WALK_DEPTH;
+    }
+    int b, most = 0;
+    #define LEAVES_OF(in) do {                                                            \
+        if (!op_tree_leaves_at(g, (in), reduced, atoms_only, depth + 1, w, &b)) return false; \
+        if (b + 1 > most) most = b + 1;                                                   \
+    } while (0)
+    for (uint32_t i = 0; i < n->arity && i < 2; i++) LEAVES_OF(n->in_id[i]);
     if (n->opcode == OP_IF) {           /* the else branch rides in the ext */
         ray_op_ext_t* x = find_ext(g, id);
-        if (!x || !op_tree_leaves(g, x->third_in, reduced, atoms_only, depth + 1)) return false;
+        if (!x) return false;
+        LEAVES_OF(x->third_in);
     }
     if (n->opcode == OP_CONCAT) {
         ray_op_ext_t* x = find_ext(g, id);
         if (!x) return false;
         uint32_t* extra = (uint32_t*)(x + 1);
-        for (int64_t i = 2; i < x->sym; i++)
-            if (!op_tree_leaves(g, extra[i - 2], reduced, atoms_only, depth + 1)) return false;
+        for (int64_t i = 2; i < x->sym; i++) LEAVES_OF(extra[i - 2]);
     }
+    #undef LEAVES_OF
+    if (w->room && id < w->n) w->room[id] = (uint8_t)(most + 1);
+    *below = most;
     return true;
+}
+
+static bool op_tree_leaves(ray_graph_t* g, uint32_t id, bool reduced, bool atoms_only) {
+    ray_dag_walk_t w = {0};
+    int below;
+    bool all = op_tree_leaves_at(g, id, reduced, atoms_only, 0, &w, &below);
+    if (w.hdr) scratch_free(w.hdr);
+    return all;
 }
 
 /* True when the op tree under `id` carries none of the input's rows: every
@@ -3609,18 +3632,18 @@ static bool op_tree_leaves(ray_graph_t* g, uint32_t id, bool reduced, bool atoms
  * column (`(+ (sum x) 0)`) from a one-row one, which the column lengths
  * cannot on a one-row table (#675). */
 bool op_tree_is_scalar(ray_graph_t* g, uint32_t id) {
-    return op_tree_leaves(g, id, true, false, 0);
+    return op_tree_leaves(g, id, true, false);
 }
 
 /* As above, but vector constants do not count as scalar atoms. */
 bool op_tree_is_atom(ray_graph_t* g, uint32_t id) {
-    return op_tree_leaves(g, id, true, true, 0);
+    return op_tree_leaves(g, id, true, true);
 }
 
 /* True when the op tree under `id` reads no column at all, not even under a
  * reduction: a literal, or an expression over literals. */
 static bool op_tree_is_const(ray_graph_t* g, uint32_t id) {
-    return op_tree_leaves(g, id, false, false, 0);
+    return op_tree_leaves(g, id, false, false);
 }
 
 /* The rows ids[0..n) (ascending, distinct rows of g->table) that the filter
