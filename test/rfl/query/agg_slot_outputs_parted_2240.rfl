@@ -1,0 +1,13 @@
+;; @requires: posix  (fixtures are written through a POSIX shell via .sys.exec)
+;; Two outputs of a select by: over a parted table that each write the same
+;; aggregate keep their own slots and answer as over the same rows in
+;; memory (#2240).  Fixtures use the rf_test_aso2240_ prefix.
+(.sys.exec "rm -rf rf_test_aso2240") -- 0
+(set N 3000)
+(set t (table [v g] (list (til N) (% (til N) 7))))
+(.db.splayed.set "rf_test_aso2240/2024.01.01/t/" (select {from: t where: (< v 1500)}))
+(.db.splayed.set "rf_test_aso2240/2024.01.02/t/" (select {from: t where: (>= v 1500)}))
+(set P (.db.parted.get "rf_test_aso2240/" 't))
+(identical (select {a: (+ (sum v) 1) b: (* (sum v) 2) from: P by: g}) (select {a: (+ (sum v) 1) b: (* (sum v) 2) from: t by: g})) -- true
+(identical (select {a: (+ (sum v) (sum v)) b: (* (sum v) 2) from: P by: g}) (select {a: (+ (sum v) (sum v)) b: (* (sum v) 2) from: t by: g})) -- true
+(.sys.exec "rm -rf rf_test_aso2240") -- 0

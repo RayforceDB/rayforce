@@ -843,7 +843,7 @@ static const ray_sig_entry_t own_sigs[] = {
      "Send a value over an IPC handle (sync request); optional third argument is a deadline in ms"},
     {"do", "(do <expr>...)",
      "Sequential execution, returns last value"},
-    /* docs: . Inside a query the earlier forms run once per query, over the selected rows, and the last form is planned as if alone, seeing their `let`s ([`do` inside a query](../language/control-flow.md#do-inside-a-query)) */
+    /* docs: . Inside a query the earlier forms run once per query, over the selected rows, and the last form is planned as if alone, seeing their `let`s; under `by:` a `do` holding a `let` of a group's value (an aggregate of the rows) answers as the direct call over each group's rows ([`do` inside a query](../language/control-flow.md#do-inside-a-query)) */
     {"list", "(list <x: any>...)",
      "A list of its arguments, of any types"},
     {"enlist", "(enlist <x: any>...)",

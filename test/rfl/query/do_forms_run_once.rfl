@@ -126,12 +126,11 @@ cnt -- 1
 ;; a name read before the form that binds it is unknown
 (select {c: (count i) by: (do (reverse qk2) (let qk2 i)) from: T}) !- name
 
-;; ── under by:, a let bound to an aggregate is a whole-selection value ──
-;; (sum i) in the earlier form is the sum over every selected row, 15, not
-;; each group's: each group's own sum (6, 9) plus 15 gives [21 24], where
-;; reading the let per group gave [12 18]
-(at (select {v: (do (let s (sum i)) (+ (sum i) s)) from: T by: g}) 'v) -- [21 24]
-(at (select {v: (do (let s (sum i)) (+ i s)) from: T by: g}) 'v) -- (list [15 17 19] [16 18 20])
+;; ── under by:, a let bound to an aggregate is each group's value (#2240) ──
+;; as the direct call over a group's rows binds it: each group's own sum
+;; (6, 9) twice gives [12 18], not the whole selection's 15 added
+(at (select {v: (do (let s (sum i)) (+ (sum i) s)) from: T by: g}) 'v) -- [12 18]
+(at (select {v: (do (let s (sum i)) (+ i s)) from: T by: g}) 'v) -- (list [6 8 10] [10 12 14])
 
 ;; #1612: a let read by a later form of its do, where an if chooses per row
 (at (select {from: T where: (do (let kk (if (== a 'x) 'x 'y)) (== a kk))}) 'i) -- [0 1 3 4]

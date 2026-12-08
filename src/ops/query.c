@@ -3204,7 +3204,10 @@ static bool expr_reads_no_column(ray_t* expr, ray_t* tbl);
  * kept for the output's later groups.
  * `rowarm`: how many arms of an `if` whose condition is per row the
  * evaluator is in (rw_chain). */
-typedef struct { int by; uint32_t left; ray_t* upd_out; int8_t upd_rows; int rowarm; } if_mix_state_t;
+typedef struct do_bound_s do_bound_t;
+/* upd_db: the names an update by: output's group do binds, gathered at its
+ * first group (update_eval_group) while upd_do is -1 */
+typedef struct { int by; uint32_t left; ray_t* upd_out; int8_t upd_rows; int8_t upd_do; int rowarm; do_bound_t* upd_db; } if_mix_state_t;
 /* Does `e` read a local, no column of `tbl`, bound from the rows of a
  * table (ray_env_binding_rows): a query's `do` binds its `let`s so, from
  * the whole table before the groups (hoist_do_expr), where a group's direct
@@ -6068,6 +6071,19 @@ static bool query_lead_written_bug(ray_t* e, ray_t* tbl, const lead_lets_t* L, b
     return false;
 }
 
+/* The names a group's `do` binds (a `let` anywhere in it, a lambda's body
+ * and a quoted form aside) while its groups are evaluated as written
+ * (nonagg_eval_per_group_core, update_eval_group, #2240): a call whose
+ * head is one of them calls the bound value, so the rewrites that read a
+ * head by its name (a helper inlined, first and last read as their
+ * null-skipping forms, a helper's scalar spread) leave it as written, as
+ * a lambda's own locals. */
+static _Thread_local const int64_t* g_do_bound;
+static _Thread_local int g_do_bound_n;
+static inline bool query_head_bound(int64_t id) {
+    for (int i = 0; i < g_do_bound_n; i++) if (g_do_bound[i] == id) return true;
+    return false;
+}
 /* Source schema and evaluation schema differ after aliases/group outputs.
  * Free names use the former; actual arguments keep their calling scope. */
 static ray_t* query_inline_walk(ray_t* expr, ray_t* tbl,
@@ -6150,7 +6166,7 @@ ray_t* query_walk_impl(ray_t* expr, ray_t* tbl,
     int64_t nleads = 0;
     bool named = false;
     if (es[0]->type == -RAY_SYM && !(es[0]->attrs & ATTR_QUOTED) &&
-        !query_head_col_hides(tbl, es[0]->i64)) {
+        !query_head_col_hides(tbl, es[0]->i64) && !query_head_bound(es[0]->i64)) {
         /* written as (do ...) only through a global: a parameter or `let`
          * of the query's scope is left to the call (#2074) */
         ray_t* fn = !lead_walk ? ray_env_get_head(es[0]->i64)
@@ -6443,7 +6459,7 @@ static bool query_expr_has_helper(ray_t* expr) {
         int64_t id = es[0]->i64;
         const int64_t* lf = lead_form_ids();
         if (id == lf[LF_QUOTE] || id == lf[LF_FN] || id == lf[LF_LET]) return false;
-        ray_t* fn = ray_env_get(id);
+        ray_t* fn = query_head_bound(id) ? NULL : ray_env_get(id);
         if (fn && fn->type == RAY_LAMBDA) return true;
     }
     for (int64_t i = 1; i < expr->len; i++)
@@ -7294,6 +7310,9 @@ static __attribute__((noinline, cold)) bool agg_head_reads_group_args(ray_t** el
  * oom as "not decomposable" clears it first and reads it after. */
 static _Thread_local bool g_agg_arith_oom;
 
+static bool query_expr_same(ray_t* a, ray_t* b, int depth);
+/* The first hidden slot of the output agg_arith_decompose rewrites. */
+static _Thread_local int g_agg_share_base;
 static ray_t* agg_arith_rewrite(ray_t* expr, ray_t* tbl,
                                 ray_t** hexprs, int64_t* hnames,
                                 int* n_hidden, int cap, int* ok, bool any_agg) {
@@ -7320,6 +7339,12 @@ static ray_t* agg_arith_rewrite(ray_t* expr, ray_t* tbl,
         if (expr_contains_agg(el[1])) { *ok = 0; return NULL; }
         if (ray_len(expr) > 2 && expr_contains_agg(el[2])) { *ok = 0; return NULL; }
         if (hidden_agg_arg_declines(el[1], tbl)) { *ok = 0; return NULL; }
+        /* an aggregate written twice in one output, as (+ c c) of
+         * (let c (sum v)) writes it (hoist_do_group_write), is one slot,
+         * computed once; another output's slots are its own */
+        for (int j = g_agg_share_base; j < *n_hidden; j++)
+            if (query_expr_same(hexprs[j], expr, 0) && query_inline_pure(expr, 0))
+                return ray_sym(hnames[j]);
         if (*n_hidden >= cap) { *ok = 0; return NULL; }
         char buf[24];
         int bn = snprintf(buf, sizeof buf, "__ha%d", *n_hidden);
@@ -7422,8 +7447,11 @@ static ray_t* agg_arith_decompose(ray_t* val_expr, ray_t* tbl,
     if (!expr_contains_agg(val_expr)) return NULL;
     int ok = 1;
     int saved = *n_hidden;
+    int base0 = g_agg_share_base;
+    g_agg_share_base = saved;
     ray_t* rw = agg_arith_rewrite(val_expr, tbl, hexprs, hnames,
                                   n_hidden, cap, &ok, any_agg);
+    g_agg_share_base = base0;
     if (rw && RAY_IS_ERR(rw)) g_agg_arith_oom = true;
     if (!ok || !rw || *n_hidden == saved) {
         *n_hidden = saved;
@@ -17587,7 +17615,8 @@ static ray_t* edge_skip_walk(ray_t* e, ray_t* tbl, ray_t* fsk, ray_t* lsk) {
                      h->i64 == ray_sym_intern("select", 6) || h->i64 == ray_sym_intern("update", 6) ||
                      h->i64 == ray_sym_intern("exec", 4))) { ray_retain(e); return e; }
     ray_t* swap = NULL;
-    if (head_sym && e->len == 2 && !ray_env_has_lexical_local(h->i64) && !query_head_col_hides(tbl, h->i64)) {
+    if (head_sym && e->len == 2 && !ray_env_has_lexical_local(h->i64) && !query_head_col_hides(tbl, h->i64) &&
+        !query_head_bound(h->i64)) {
         ray_t* fn = ray_env_get_head(h->i64);
         if (fn && fn->type == RAY_UNARY && !expr_reads_no_column(es[1], tbl)) {
             void* fp = (void*)(uintptr_t)fn->i64;
@@ -17664,7 +17693,8 @@ static ray_t* helper_spread_walk(ray_t* e, ray_t* sp) {
         (h->i64 == ray_sym_intern("fn", 2) || h->i64 == ray_sym_intern("quote", 5) ||
          h->i64 == ray_sym_intern("select", 6) || h->i64 == ray_sym_intern("update", 6) ||
          h->i64 == ray_sym_intern("exec", 4))) { ray_retain(e); return e; }
-    bool agg = is_agg_expr(e) && !ray_env_has_lexical_local(h->i64);
+    bool agg = is_agg_expr(e) && !ray_env_has_lexical_local(h->i64) &&
+               !(h && h->type == -RAY_SYM && query_head_bound(h->i64));
     ray_t* out = ray_list_new(e->len);
     if (!out || RAY_IS_ERR(out)) return out ? out : ray_error("oom", NULL);
     ray_t** os = (ray_t**)ray_data(out);
@@ -18396,10 +18426,88 @@ static bool expr_is_and_or_call(ray_t* expr) {
     return f == ray_and_vary_fn || f == ray_or_vary_fn;
 }
 
+/* The names a `let` anywhere in `e` binds (a lambda's body and a quoted
+ * form aside), each once, into out[0..cap); the count of them (all of them
+ * when out is NULL). */
+static int do_bound_names(ray_t* e, int64_t* out, int n, int cap) {
+    if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len == 0) return n;
+    ray_t** es = (ray_t**)ray_data(e);
+    const int64_t* lf = lead_form_ids();
+    if (es[0] && es[0]->type == -RAY_SYM && (es[0]->i64 == lf[LF_FN] || es[0]->i64 == lf[LF_QUOTE])) return n;
+    if (e->len == 3 && es[0] && es[0]->type == -RAY_SYM && es[0]->i64 == lf[LF_LET] &&
+        es[1] && es[1]->type == -RAY_SYM) {
+        bool seen = false;
+        for (int k = 0; out && k < n && !seen; k++) seen = out[k] == es[1]->i64;
+        if (!out) n++;
+        else if (!seen && n < cap) out[n++] = es[1]->i64;
+    }
+    for (int64_t i = 1; i < e->len; i++) n = do_bound_names(es[i], out, n, cap);
+    return n;
+}
+/* The names `e` binds, gathered once (do_bound_fill, do_bound_free), and
+ * g_do_bound set to them for the while of one evaluation (do_bound_push,
+ * do_bound_pop) */
+struct do_bound_s {
+    int64_t one[64];
+    int64_t* bound;
+    int n;
+    const int64_t* prev;
+    int prev_n;
+};
+static bool do_bound_fill(do_bound_t* b, ray_t* e) {
+    int nb = do_bound_names(e, NULL, 0, 0);
+    b->bound = nb <= 64 ? b->one : (int64_t*)ray_sys_alloc((size_t)nb * sizeof(int64_t));
+    if (!b->bound) return false;
+    b->n = do_bound_names(e, b->bound, 0, nb);
+    return true;
+}
+static void do_bound_free(do_bound_t* b) {
+    if (b->bound && b->bound != b->one) ray_sys_free(b->bound);
+    b->bound = NULL;
+}
+/* a do_bound_t of its own, filled (do_bound_new), or NULL out of memory;
+ * released and the pointer cleared (do_bound_drop) */
+static do_bound_t* do_bound_new(ray_t* e) {
+    do_bound_t* b = (do_bound_t*)ray_sys_alloc(sizeof(do_bound_t));
+    if (!b) return NULL;
+    if (!do_bound_fill(b, e)) { ray_sys_free(b); return NULL; }
+    return b;
+}
+static void do_bound_drop(do_bound_t** b) {
+    if (!*b) return;
+    do_bound_free(*b);
+    ray_sys_free(*b);
+    *b = NULL;
+}
+static void do_bound_set(do_bound_t* b) {
+    b->prev = g_do_bound;
+    b->prev_n = g_do_bound_n;
+    g_do_bound = b->bound;
+    g_do_bound_n = b->n;
+}
+static void do_bound_unset(const do_bound_t* b) {
+    g_do_bound = b->prev;
+    g_do_bound_n = b->prev_n;
+}
+static bool do_bound_push(do_bound_t* b, ray_t* e) {
+    if (!do_bound_fill(b, e)) return false;
+    do_bound_set(b);
+    return true;
+}
+static void do_bound_pop(do_bound_t* b) {
+    if (!b->bound) return;
+    do_bound_unset(b);
+    do_bound_free(b);
+}
+
+static bool hoist_do_per_group(ray_t* e, ray_t* tbl);
 static ray_t* nonagg_eval_per_group_core(ray_t* expr, ray_t* tbl,
                                          idx_feeder_fn feeder, void* fstate,
                                          int64_t n_groups) {
-    ray_t* split = nonagg_rowwise_if_split(expr, tbl, feeder, fstate, n_groups);
+    /* an output's `do` each group evaluates as its direct call (#2240):
+     * nothing of it is read over the whole table, its `if`s included */
+    bool group_do = hoist_do_per_group(expr, tbl);
+    ray_t* split = group_do ? NULL : nonagg_rowwise_if_split(expr, tbl, feeder, fstate, n_groups);
     if (split) return split;
     /* the caller's expression and table: the hoist below swaps both for
      * objects this function owns and drops before it returns */
@@ -18408,7 +18516,7 @@ static ray_t* nonagg_eval_per_group_core(ray_t* expr, ray_t* tbl,
     /* an `if` beside or under an aggregate: its column over the rows */
     if_hoist_t hs = { .tbl = tbl, .root = expr };
     ray_t* hoisted = NULL;
-    if (rw_has_if(expr, tbl, 0)) {
+    if (!group_do && rw_has_if(expr, tbl, 0)) {
         hoisted = nonagg_hoist_if(expr, &hs, 0);
         if (!hoisted || RAY_IS_ERR(hoisted)) {
             if (hs.out) ray_release(hs.out);
@@ -18423,6 +18531,15 @@ static ray_t* nonagg_eval_per_group_core(ray_t* expr, ray_t* tbl,
     query_dependency_cache_t cache = { .table = tbl };
     query_dependency_cache_t* prev = g_query_dependencies;
     g_query_dependencies = &cache;
+    /* a group's do: a head it binds is read as the bound value by every
+     * rewrite below (query_head_bound); the rewrites themselves apply */
+    do_bound_t db = { .bound = NULL };
+    if (group_do && !do_bound_push(&db, expr)) {
+        if (hoisted) ray_release(hoisted);
+        if (hs.out) ray_release(hs.out);
+        g_query_dependencies = prev;
+        return ray_error("oom", NULL);
+    }
     ray_t* expanded = query_inline_helpers(expr, tbl);
     ray_t* fsk = ray_fn_unary("first", RAY_FN_NONE, first_skip_fn);
     ray_t* lsk = ray_fn_unary("last", RAY_FN_NONE, last_skip_fn);
@@ -18434,7 +18551,7 @@ static ray_t* nonagg_eval_per_group_core(ray_t* expr, ray_t* tbl,
             if (hoisted) ray_release(hoisted);
             if (hs.out) ray_release(hs.out);
             for (int i = 0; i < cache.n; i++) ray_release(cache.exprs[i]);
-            g_query_dependencies = prev;
+            g_query_dependencies = prev; do_bound_pop(&db);
             return edged ? edged : ray_error("oom", NULL);
         }
         ray_release(expanded);
@@ -18448,7 +18565,7 @@ static ray_t* nonagg_eval_per_group_core(ray_t* expr, ray_t* tbl,
             if (hoisted) ray_release(hoisted);
             if (hs.out) ray_release(hs.out);
             for (int i = 0; i < cache.n; i++) ray_release(cache.exprs[i]);
-            g_query_dependencies = prev;
+            g_query_dependencies = prev; do_bound_pop(&db);
             return sp ? sp : ray_error("oom", NULL);
         }
         ray_t* spread = helper_spread_walk(edged, sp);
@@ -18459,7 +18576,7 @@ static ray_t* nonagg_eval_per_group_core(ray_t* expr, ray_t* tbl,
             if (hoisted) ray_release(hoisted);
             if (hs.out) ray_release(hs.out);
             for (int i = 0; i < cache.n; i++) ray_release(cache.exprs[i]);
-            g_query_dependencies = prev;
+            g_query_dependencies = prev; do_bound_pop(&db);
             return edged ? edged : ray_error("oom", NULL);
         }
     }
@@ -18470,7 +18587,7 @@ static ray_t* nonagg_eval_per_group_core(ray_t* expr, ray_t* tbl,
     if (hoisted) ray_release(hoisted);
     if (hs.out) ray_release(hs.out);
     for (int i = 0; i < cache.n; i++) ray_release(cache.exprs[i]);
-    g_query_dependencies = prev;
+    g_query_dependencies = prev; do_bound_pop(&db);
     return rw_if_cells_check(expr0, tbl0, result);
 }
 
@@ -19642,6 +19759,20 @@ static int rw_call_kind(ray_t* e, ray_t* tbl) {
     if (fn->type == RAY_BINARY && e->len == 3 && f == (void*)ray_let_fn &&
         es[1]->type == -RAY_SYM) return RW_CALL_LET;
     return RW_CALL_NONE;
+}
+
+/* Does `e` call `let` (the special form its head holds) where the walk
+ * reaches: in itself, or an argument of a call rw_call_kind enters. */
+static bool expr_binds_let(ray_t* e, ray_t* tbl, int depth) {
+    if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len < 2 || depth > 32)
+        return false;
+    int kind = rw_call_kind(e, tbl);
+    if (kind == RW_CALL_LET) return true;
+    if (kind == RW_CALL_NONE) return false;
+    ray_t** es = (ray_t**)ray_data(e);
+    for (int64_t i = 1; i < e->len; i++)
+        if (expr_binds_let(es[i], tbl, depth + 1)) return true;
+    return false;
 }
 
 /* Does `e` hold such an `if` where the walk reaches: itself, or an argument
@@ -29310,7 +29441,17 @@ static bool hoist_has_do(ray_t* e, int depth) {
 }
 
 static bool hoist_is_head(ray_t* h, const char* nm, size_t nl) {
-    return h && h->type == -RAY_SYM && !(h->attrs & ATTR_QUOTED) && h->i64 == ray_sym_intern(nm, nl);
+    if (!h || h->type != -RAY_SYM || (h->attrs & ATTR_QUOTED)) return false;
+    /* the few names asked, interned once per symbol epoch */
+    enum { HC = 8 };
+    static _Thread_local struct { const char* p; int64_t id; } hc[HC];
+    static _Thread_local uint64_t epoch;
+    if (epoch != ray_sym_epoch() || !epoch) { memset(hc, 0, sizeof hc); epoch = ray_sym_epoch(); }
+    for (int i = 0; i < HC; i++) {
+        if (hc[i].p == nm) return h->i64 == hc[i].id;
+        if (!hc[i].p) { hc[i].p = nm; hc[i].id = ray_sym_intern(nm, nl); return h->i64 == hc[i].id; }
+    }
+    return h->i64 == ray_sym_intern(nm, nl);
 }
 
 /* The names a `let` (and, with `with_set`, a `set`) binds along the forms
@@ -29422,6 +29563,12 @@ typedef struct {
      * where: is dropped, and a `let`'s value of the rows is a column of it
      * as it stands */
     bool     kept_only;
+    /* an output under by:, read over each group's rows: a `do` holding
+     * a `let` of a group's value is written in or left for each group to
+     * evaluate, as the direct call over its rows (hoist_do_group, #2240) */
+    bool     group_lets;
+    /* an output's `do` already found HD_ORDERED over `tbl` */
+    ray_t*   ordered;
     bool     keep_all;
     int      nkeep;
     int64_t  keep[64];
@@ -29557,6 +29704,359 @@ static ray_t* hoist_rows_table(hoist_ctx_t* c, ray_t* const* es, int64_t n) {
     return out ? out : ray_error("oom", NULL);
 }
 
+/* Does `x` read one of the names `nm[0..n)`, outside a quoted list? */
+static bool hoist_reads_name(ray_t* x, const int64_t* nm, int n, int depth) {
+    if (!x || (x->attrs & ATTR_QUOTED)) return false;
+    if (depth > 256) return n > 0;   /* too deep to tell: it may */
+    if (x->type == -RAY_SYM) {
+        for (int i = 0; i < n; i++) if (nm[i] == x->i64) return true;
+        return false;
+    }
+    if (x->type != RAY_LIST) return false;
+    ray_t** xs = (ray_t**)ray_data(x);
+    for (int64_t i = 0; i < x->len; i++)
+        if (hoist_reads_name(xs[i], nm, n, depth + 1)) return true;
+    return false;
+}
+
+/* Does one of the forms xs[1..n-1) call an aggregate?  A `let`'s bound
+ * expression is looked at, not its head: no aggregate called, no group's
+ * value bound (hoist_do_shape). */
+static bool hoist_forms_call_agg(ray_t* const* xs, int64_t n) {
+    static _Thread_local int64_t let_id;
+    static _Thread_local uint64_t epoch;
+    if (epoch != ray_sym_epoch() || !epoch) { let_id = ray_sym_intern("let", 3); epoch = ray_sym_epoch(); }
+    for (int64_t i = 1; i < n - 1; i++) {
+        ray_t* f = xs[i];
+        bool let = f && f->type == RAY_LIST && f->len == 3 && !(f->attrs & ATTR_QUOTED) &&
+                   ((ray_t**)ray_data(f))[0]->type == -RAY_SYM && ((ray_t**)ray_data(f))[0]->i64 == let_id;
+        if (expr_contains_agg(let ? ((ray_t**)ray_data(f))[2] : f)) return true;
+    }
+    return false;
+}
+
+/* Is `x` a group's value: does it read the rows (a column of `tbl`, or a
+ * name of `rn[0..nr)` bound one value per row) only inside an aggregate's
+ * call, and at least once (`*rows`)?  (sum v), (hk (sum v)) and
+ * (max (sum v)) are; (/ v w), (- v (sum v)) and (+ v G) are one value per
+ * row, as the hoist binds them, and 5 reads no row. */
+static bool hoist_group_value(ray_t* x, ray_t* tbl, const int64_t* rn, int nr, bool under,
+                              bool* rows, int depth) {
+    if (!x || (x->attrs & ATTR_QUOTED)) return true;
+    /* too deep to tell: a group's, which each group evaluates as its
+     * direct call, whatever it is */
+    if (depth > 256) { *rows = true; return true; }
+    if (x->type == -RAY_SYM) {
+        bool r = false;
+        for (int i = 0; i < nr && !r; i++) r = rn[i] == x->i64;
+        ray_col_meta_t m;
+        if (!r) r = ray_table_col_meta(tbl, x->i64, &m) && !ray_env_has_lexical_local(x->i64);
+        if (!r) return true;
+        *rows = true;
+        return under;
+    }
+    if (x->type != RAY_LIST || x->len == 0) return true;
+    ray_t** xs = (ray_t**)ray_data(x);
+    bool u = under || is_agg_expr(x);
+    for (int64_t i = 0; i < x->len; i++)
+        if (!hoist_group_value(xs[i], tbl, rn, nr, u, rows, depth + 1)) return false;
+    return true;
+}
+
+/* The builtins the written-in shape is made of (hoist_do_shape), judged
+ * by the function object a head resolves to: a local, a lambda or a name
+ * rebound to another builtin is none of them.  HW_ARITH and HW_CMP of two
+ * numbers, HW_AGG of one. */
+enum { HW_NONE, HW_ARITH, HW_CMP, HW_AGG };
+static int hoist_wl_op(ray_t* h) {
+    static const char* const nm[] = { "+", "-", "*", "/", "%",
+                                      "==", "!=", "<", ">", "<=", ">=",
+                                      "sum", "avg", "min", "max", "count", "first", "last",
+                                      "med", "dev", "var" };
+    enum { N = sizeof nm / sizeof nm[0], NA = 5, NC = 11 };
+    static _Thread_local int64_t ids[N];
+    static _Thread_local uint64_t epoch;
+    if (!h || h->type != -RAY_SYM || (h->attrs & ATTR_QUOTED)) return HW_NONE;
+    if (epoch != ray_sym_epoch() || !epoch) {
+        for (int i = 0; i < N; i++) ids[i] = ray_sym_intern(nm[i], strlen(nm[i]));
+        epoch = ray_sym_epoch();
+    }
+    int i = 0;
+    while (i < N && ids[i] != h->i64) i++;
+    if (i == N || ray_env_has_lexical_local(h->i64)) return HW_NONE;
+    ray_t* fn = ray_env_get_head(h->i64);
+    if (!fn || fn->type < RAY_UNARY || fn->type > RAY_VARY || ray_env_builtin_own_sym(fn) != h->i64)
+        return HW_NONE;
+    return i < NA ? HW_ARITH : i < NC ? HW_CMP : HW_AGG;
+}
+
+static bool hoist_wl_num(int8_t t) {
+    return t == RAY_I64 || t == RAY_I32 || t == RAY_I16 || t == RAY_U8 || t == RAY_F64 || t == RAY_F32;
+}
+
+/* Is `x` a numeric column of `tbl`, read by a name no local binds? */
+static bool hoist_wl_col(ray_t* x, ray_t* tbl) {
+    if (ray_env_has_lexical_local(x->i64)) return false;
+    ray_col_meta_t m;
+    if (!ray_table_col_meta(tbl, x->i64, &m)) return false;
+    return hoist_wl_num(RAY_IS_PARTED(m.type) ? (int8_t)RAY_PARTED_BASETYPE(m.type) : m.type);
+}
+
+/* Is `x` an aggregate's argument of the written-in shape: a numeric
+ * column, or arithmetic of such columns and numeric literals, reading a
+ * column (`*col`) and no name of `nm[0..n)`, the names the do binds? */
+static bool hoist_wl_arg(ray_t* x, ray_t* tbl, const int64_t* nm, int n, bool* col, int depth) {
+    if (!x || depth > 64) return false;
+    if (x->type == -RAY_SYM) {
+        if (x->attrs & ATTR_QUOTED) return false;
+        for (int k = 0; k < n; k++) if (nm[k] == x->i64) return false;
+        return *col = hoist_wl_col(x, tbl);
+    }
+    if (x->type < 0) return hoist_wl_num((int8_t)-x->type);
+    if (x->type != RAY_LIST || x->len != 3 || (x->attrs & ATTR_QUOTED)) return false;
+    ray_t** xs = (ray_t**)ray_data(x);
+    return hoist_wl_op(xs[0]) == HW_ARITH &&
+           hoist_wl_arg(xs[1], tbl, nm, n, col, depth + 1) && hoist_wl_arg(xs[2], tbl, nm, n, col, depth + 1);
+}
+
+/* Is `x` (AGG EXPR): a builtin aggregate of hoist_wl_arg's argument? */
+static bool hoist_wl_agg(ray_t* x, ray_t* tbl, const int64_t* nm, int n) {
+    if (!x || x->type != RAY_LIST || x->len != 2 || (x->attrs & ATTR_QUOTED)) return false;
+    ray_t** xs = (ray_t**)ray_data(x);
+    bool col = false;
+    return hoist_wl_op(xs[0]) == HW_AGG && hoist_wl_arg(xs[1], tbl, nm, n, &col, 0) && col;
+}
+
+/* What the last form `x` of the written-in shape is: 'n' a number per row
+ * or per group, 'b' a comparison of two, 0 not the shape.  It reads the
+ * names `nm[0..n)` (each marked in `seen`) only through arithmetic and
+ * comparisons, which every evaluation runs, beside numeric columns,
+ * numeric literals and hoist_wl_agg's aggregates of the columns. */
+static int hoist_wl_last(ray_t* x, ray_t* tbl, const int64_t* nm, int n, bool* seen, int depth) {
+    if (!x || depth > 64) return 0;
+    if (x->type == -RAY_SYM) {
+        if (x->attrs & ATTR_QUOTED) return 0;
+        for (int k = 0; k < n; k++) if (nm[k] == x->i64) { seen[k] = true; return 'n'; }
+        return hoist_wl_col(x, tbl) ? 'n' : 0;
+    }
+    if (x->type < 0) return hoist_wl_num((int8_t)-x->type) ? 'n' : 0;
+    if (x->type != RAY_LIST || (x->attrs & ATTR_QUOTED)) return 0;
+    if (hoist_wl_agg(x, tbl, nm, n)) return 'n';
+    if (x->len != 3) return 0;
+    ray_t** xs = (ray_t**)ray_data(x);
+    int op = hoist_wl_op(xs[0]);
+    if (op != HW_ARITH && op != HW_CMP) return 0;
+    if (hoist_wl_last(xs[1], tbl, nm, n, seen, depth + 1) != 'n' ||
+        hoist_wl_last(xs[2], tbl, nm, n, seen, depth + 1) != 'n')
+        return 0;
+    return op == HW_ARITH ? 'n' : 'b';
+}
+
+/* How an output's `do` (the multi-form `e`) under by: is evaluated
+ * (#2240).  A `let` of a group's value (hoist_group_value), or of a name
+ * bound so, is a group's `let`:
+ *   HD_ORDERED   none: its forms run once over the rows in order, as
+ *                before;
+ *   HD_WRITE     every earlier form is (let NAME (AGG EXPR)), AGG a
+ *                builtin aggregate and EXPR numbers of the table's columns
+ *                (hoist_wl_agg), each NAME bound once, no column's
+ *                name and no call's head (hoist_heads_name), and the
+ *                last form reads each NAME through
+ *                arithmetic and comparisons only (hoist_wl_last): written
+ *                as its last form, (do (let c (sum v)) (- v c)) as
+ *                (- v (sum v)), the grouped aggregate it is;
+ *   HD_PER_GROUP else, and a do whose last form holds a do binding a
+ *                group's value (hoist_nested_group_let): evaluated per
+ *                group, every form over each group's rows, the direct call
+ *                over them; nothing run first.
+ * Its arrays are as long as the do (on the stack up to HD_FORMS forms). */
+enum { HD_WRITE, HD_PER_GROUP, HD_ORDERED };
+enum { HD_FORMS = 66 };
+
+/* Is one of `nm[0..n)` the head of a call in `x`?  A name the do binds
+ * that a call uses as its function is that name's value when the call
+ * runs, not the builtin it names before the do (hoist_do_shape). */
+static bool hoist_heads_name(ray_t* x, const int64_t* nm, int n, int depth) {
+    if (!x || x->type != RAY_LIST || x->len == 0 || (x->attrs & ATTR_QUOTED)) return false;
+    if (depth > 256) return true;
+    ray_t** xs = (ray_t**)ray_data(x);
+    if (xs[0] && xs[0]->type == -RAY_SYM && !(xs[0]->attrs & ATTR_QUOTED))
+        for (int k = 0; k < n; k++) if (nm[k] == xs[0]->i64) return true;
+    for (int64_t i = 0; i < x->len; i++)
+        if (hoist_heads_name(xs[i], nm, n, depth + 1)) return true;
+    return false;
+}
+
+/* Does `x`, on the paths the hoist reaches (hoist_has_do), hold a `do`
+ * with a group's `let` (hoist_group_value), the rows read through the
+ * columns of `tbl`, the names `rn[0..nr)` the do around it binds one value
+ * per row, and the nested do's own such `let`s?  The last form of
+ * (do (let r (* v 2)) (do (let c (sum r)) (- r c))) holds one. */
+static bool hoist_nested_group_let(ray_t* x, ray_t* tbl, const int64_t* rn, int nr, int depth) {
+    if (!x || x->type != RAY_LIST || x->len < 2 || (x->attrs & ATTR_QUOTED)) return false;
+    if (depth > 64) return true;   /* too deep to tell: per group, the direct call */
+    ray_t** xs = (ray_t**)ray_data(x);
+    switch (hoist_head_kind(x)) {
+    case HK_DO: break;
+    case HK_LET: return x->len == 3 && hoist_nested_group_let(xs[2], tbl, rn, nr, depth + 1);
+    case HK_IF: case HK_AND: case HK_OR: return hoist_nested_group_let(xs[1], tbl, rn, nr, depth + 1);
+    case HK_BUILTIN:
+        for (int64_t i = 1; i < x->len; i++)
+            if (hoist_nested_group_let(xs[i], tbl, rn, nr, depth + 1)) return true;
+        return false;
+    default: return false;
+    }
+    if (nr + x->len > HD_FORMS) return true;
+    int64_t r2[HD_FORMS];
+    int n2 = nr;
+    for (int k = 0; k < nr; k++) r2[k] = rn[k];
+    for (int64_t i = 1; i < x->len - 1; i++) {
+        ray_t* f = xs[i];
+        if (!(f && f->type == RAY_LIST && f->len == 3 && hoist_head_kind(f) == HK_LET &&
+              ((ray_t**)ray_data(f))[1]->type == -RAY_SYM))   /* not-a-table */
+            continue;
+        bool rows = false;
+        if (hoist_group_value(((ray_t**)ray_data(f))[2], tbl, r2, n2, false, &rows, 0) && rows) return true;
+        if (rows) r2[n2++] = ((ray_t**)ray_data(f))[1]->i64;   /* not-a-table */
+    }
+    return hoist_nested_group_let(xs[x->len - 1], tbl, r2, n2, depth + 1);
+}
+/* hoist_do_shape over its arrays of e->len entries: nm, kn and rn the
+ * names bound, of a group's value and one per row; seen the names the
+ * last form reads. */
+static int hoist_do_shape_in(ray_t* e, ray_t* tbl, int64_t* nm, int64_t* kn, int64_t* rn, bool* seen) {
+    int n = 0, nk = 0, nr = 0;
+    ray_t** es = (ray_t**)ray_data(e);
+    bool lets = true, dup = false;
+    for (int64_t i = 1; i < e->len - 1; i++) {
+        ray_t* f = es[i];
+        if (!(f && f->type == RAY_LIST && f->len == 3 && hoist_head_kind(f) == HK_LET &&
+              ((ray_t**)ray_data(f))[1]->type == -RAY_SYM)) {   /* not-a-table */
+            lets = false;
+            continue;
+        }
+        int64_t name = ((ray_t**)ray_data(f))[1]->i64;   /* not-a-table */
+        ray_t* be = ((ray_t**)ray_data(f))[2];
+        for (int j = 0; j < n; j++) dup = dup || nm[j] == name;
+        /* `rows`: it reads a column or a name bound one per row */
+        bool rows = false;
+        if ((nk > 0 && hoist_reads_name(be, kn, nk, 0)) ||
+            (hoist_group_value(be, tbl, rn, nr, false, &rows, 0) && rows))
+            kn[nk++] = name;
+        else if (rows)
+            rn[nr++] = name;
+        nm[n++] = name;
+    }
+    if (nk == 0) {
+        /* its last form holding a do that binds a group's value, of its
+         * rows or of the names this do binds one per row: per group */
+        return hoist_nested_group_let(es[e->len - 1], tbl, nr ? rn : NULL, nr, 0) ? HD_PER_GROUP : HD_ORDERED;
+    }
+    if (!lets || dup || nk != n) return HD_PER_GROUP;
+    /* a name bound and called: its value is the function, as it runs */
+    if (hoist_heads_name(e, nm, n, 0)) return HD_PER_GROUP;
+    for (int64_t i = 1; i < e->len - 1; i++) {
+        ray_t* f = es[i];
+        ray_col_meta_t m;
+        if (ray_table_col_meta(tbl, nm[i - 1], &m) || !hoist_wl_agg(((ray_t**)ray_data(f))[2], tbl, nm, n))
+            return HD_PER_GROUP;
+        seen[i - 1] = false;
+    }
+    if (!hoist_wl_last(es[e->len - 1], tbl, nm, n, seen, 0)) return HD_PER_GROUP;
+    for (int k = 0; k < n; k++) if (!seen[k]) return HD_PER_GROUP;
+    return HD_WRITE;
+}
+
+/* May the do of the forms xs[0..n) bind a group's value: does an earlier
+ * form call an aggregate (hoist_forms_call_agg), or its last form hold a
+ * do, which may bind one of its rows (hoist_nested_group_let)? */
+static bool hoist_do_may_group(ray_t* const* xs, int64_t n) {
+    return n > 1 && (hoist_forms_call_agg(xs, n) || hoist_has_do(xs[n - 1], 0));
+}
+
+static int hoist_do_shape(ray_t* e, ray_t* tbl) {
+    ray_t** es = (ray_t**)ray_data(e);
+    /* no aggregate called, no group's value: the hoist's, at once */
+    if (!hoist_do_may_group(es, e->len)) return HD_ORDERED;
+    if (e->len <= HD_FORMS) {
+        int64_t nm[HD_FORMS], kn[HD_FORMS], rn[HD_FORMS];
+        bool seen[HD_FORMS];
+        return hoist_do_shape_in(e, tbl, nm, kn, rn, seen);
+    }
+    /* a longer do: arrays of its own length */
+    size_t ln = (size_t)e->len;
+    int64_t* w = (int64_t*)ray_sys_alloc(ln * (3 * sizeof(int64_t) + sizeof(bool)));
+    if (!w) return HD_PER_GROUP;   /* evaluated per group, the direct call */
+    int r = hoist_do_shape_in(e, tbl, w, w + ln, w + 2 * ln, (bool*)(w + 3 * ln));
+    ray_sys_free(w);
+    return r;
+}
+
+/* Is `e` an output's `do` that each group evaluates as its direct call
+ * (HD_PER_GROUP): what an update by: hands a group, read once over the
+ * group's columns, never row by row (update_eval_on_impl). */
+static bool hoist_do_per_group(ray_t* e, ray_t* tbl) {
+    if (!e || e->type != RAY_LIST || e->len <= 2 || (e->attrs & ATTR_QUOTED)) return false;
+    /* the head's name first: no lookup for any other call */
+    static _Thread_local int64_t do_id;
+    static _Thread_local uint64_t epoch;
+    if (epoch != ray_sym_epoch() || !epoch) { do_id = ray_sym_intern("do", 2); epoch = ray_sym_epoch(); }
+    ray_t* h = ((ray_t**)ray_data(e))[0];
+    if (!h || h->type != -RAY_SYM || h->i64 != do_id) return false;
+    return hoist_head_kind(e) == HK_DO && hoist_do_shape(e, tbl) == HD_PER_GROUP;
+}
+
+/* `x` with each name the `let`s `es[1..last)` bind read as its bound
+ * expression.  Owned, NULL out of memory. */
+static ray_t* hoist_wl_subst(ray_t* x, ray_t* const* es, int64_t last) {
+    if (x->type == -RAY_SYM && !(x->attrs & ATTR_QUOTED)) {
+        for (int64_t i = 1; i < last; i++) {
+            ray_t** fs = (ray_t**)ray_data(es[i]);
+            if (fs[1]->i64 == x->i64) { ray_retain(fs[2]); return fs[2]; }   /* not-a-table */
+        }
+    }
+    if (x->type != RAY_LIST || (x->attrs & ATTR_QUOTED)) { ray_retain(x); return x; }
+    ray_t* out = ray_list_new((int32_t)x->len);
+    if (!out || RAY_IS_ERR(out)) { if (out) ray_error_free(out); return NULL; }
+    ray_t** xs = (ray_t**)ray_data(x);
+    for (int64_t i = 0; i < x->len; i++) {
+        ray_t* y = hoist_wl_subst(xs[i], es, last);
+        if (!y) { ray_release(out); return NULL; }
+        ray_t* nx = ray_list_append(out, y);
+        ray_release(y);
+        if (!nx || RAY_IS_ERR(nx)) { ray_release(out); if (nx) ray_error_free(nx); return NULL; }
+        out = nx;
+    }
+    out->attrs = x->attrs;
+    return out;
+}
+
+/* The `do` `e` of HD_WRITE as its last form, each name written in. */
+static ray_t* hoist_do_group_write(ray_t* e) {
+    return hoist_wl_subst(((ray_t**)ray_data(e))[e->len - 1], (ray_t**)ray_data(e), e->len - 1);
+}
+
+/* Under by:, the `do` `e` holding a group's `let` (hoist_do_shape): its
+ * last form with each name written in (HD_WRITE), else `e` itself, which
+ * each group evaluates over its rows.  NULL to hoist as before: no group's
+ * `let`, or no rows, over which a do is evaluated once. */
+static ray_t* hoist_do_group(ray_t* e, hoist_ctx_t* c, int depth) {
+    int shape = hoist_do_shape(e, c->tbl);
+    if (shape == HD_ORDERED) return NULL;
+    /* evaluated per group only as the output itself: a do inside a call
+     * (an argument of + or of an aggregate) keeps the hoist, as before */
+    if (shape == HD_PER_GROUP && depth > 0) return NULL;
+    if (c->where && !c->mask) {
+        ray_t* re = hoist_need_rows(c);
+        if (re) return re;
+    }
+    if ((c->idx ? ray_len(c->idx) : ray_table_nrows(c->tbl)) == 0) return NULL;
+    ray_t* x = shape == HD_WRITE ? hoist_do_group_write(e) : NULL;
+    if (x) return x;
+    ray_retain(e);   /* per group; out of memory writing in too */
+    return e;
+}
+
 /* `e` with each multi-form `do` on its always-evaluated paths replaced by
  * its last form, the earlier forms evaluated once over the clause's rows and
  * their `let`s bound under hidden names in the innermost scope (the one the
@@ -29567,6 +30067,12 @@ static ray_t* hoist_do_expr(ray_t* e, hoist_ctx_t* c, int depth) {
     int kind = hoist_head_kind(e);
     if (kind == HK_DO) {
         if (e->len == 2) return hoist_do_expr(es[1], c, depth + 1);
+        /* under by:, a `do` binding a group's value: written in, or
+         * evaluated per group as its direct call (hoist_do_group) */
+        if (c->group_lets && e != c->ordered) {
+            ray_t* g = hoist_do_group(e, c, depth);
+            if (g) return g;
+        }
         int64_t nforms = e->len - 2;
         int64_t names[HOIST_MAX_LETS + 1];
         int nl = 0;
@@ -29753,18 +30259,78 @@ static ray_t* query_hoist_do_dict(ray_t* dict, bool* pushed, int64_t* key_names,
         ids_epoch = ray_sym_epoch();
     }
     int64_t id_where = id_where_c, id_from = id_from_c, id_by = ray_sym_intern("by", 2);
-    bool any = false, rest = false;
+    bool any = false, rest = false, by = false;
     int64_t where_i = -1, from_i = -1;
+    bool by_col = false;   /* by: a column's name, which an update takes */
+    ray_t* ordered = NULL, *ordered_tbl = NULL;   /* a do found HD_ORDERED, over this table */
+    uint64_t hasm = 0;   /* the clauses holding a do, of the first 64 */
+    for (int64_t i = 0; i < nd && !by; i++) {
+        by = sym_cell_runtime_id(keys, i) == id_by;
+        by_col = by && vs[i]->type == -RAY_SYM && !(vs[i]->attrs & ATTR_QUOTED);
+    }
     for (int64_t i = 0; i < nd; i++) {
         int64_t k = sym_cell_runtime_id(keys, i);
         if (k == id_where) where_i = i;
         if (k == id_from) from_i = i;
         if (hoist_clause_skipped(k)) continue;
         bool has = hoist_value_has_do(vs[i]);
+        if (has && i < 64) hasm |= UINT64_C(1) << i;
         any |= has;
         if (has && k != id_where) rest = true;
     }
     if (!any || from_i < 0) return NULL;
+    if (by && where_i < 0 && (kept_only || by_col)) {
+        /* outputs under by: each a `do` written as its last form or
+         * evaluated per group (hoist_do_shape), over a named table with
+         * rows: nothing runs here, the scope and from: left to the verb */
+        ray_t* ft = NULL;
+        bool fast = true;
+        ray_t* pre[64] = { 0 };   /* the outputs written in, of the first 64 */
+        bool npre = false;
+        for (int64_t i = 0; i < nd && fast; i++) {
+            int64_t k = sym_cell_runtime_id(keys, i);
+            if (hoist_clause_skipped(k) || k == id_from || !(i < 64 ? (hasm >> i) & 1 : hoist_value_has_do(vs[i])))
+                continue;
+            /* a do binding no group's value is the hoist's (hoist_do_shape) */
+            bool agg = vs[i]->type == RAY_LIST && hoist_do_may_group((ray_t**)ray_data(vs[i]), vs[i]->len);
+            if (!agg) ordered = vs[i];   /* over any table */
+            fast = k != id_by && agg && vs[i]->len > 2;
+            if (fast && !ft) {
+                ray_t* fv = vs[from_i];
+                ft = fv->type == -RAY_SYM ? ray_env_get(fv->i64) : NULL;
+                fast = ft && ft->type == RAY_TABLE && ray_table_nrows(ft) > 0;
+            }
+            fast = fast && hoist_head_kind(vs[i]) == HK_DO;
+            int shape = fast ? hoist_do_shape(vs[i], ft) : HD_ORDERED;
+            if (fast && shape == HD_ORDERED) { ordered = vs[i]; ordered_tbl = ft; }
+            fast = fast && shape != HD_ORDERED;
+            /* written in, or else evaluated per group: no hoist */
+            if (fast && shape == HD_WRITE && i < 64) {
+                pre[i] = hoist_do_group_write(vs[i]);
+                npre |= pre[i] != NULL;
+            }
+        }
+        ray_t* fnv = fast ? ray_list_new((int32_t)nd) : NULL;
+        for (int64_t i = 0; i < nd && fnv && !RAY_IS_ERR(fnv); i++) {
+            int64_t k = sym_cell_runtime_id(keys, i);
+            bool sub = !hoist_clause_skipped(k) && k != id_from && hoist_value_has_do(vs[i]);
+            ray_t* x = i < 64 ? pre[i] : sub && hoist_do_shape(vs[i], ft) == HD_WRITE
+                                       ? hoist_do_group_write(vs[i]) : NULL;
+            if (i < 64) pre[i] = NULL;   /* owned by x now */
+            if (!x) { ray_retain(vs[i]); x = vs[i]; }
+            ray_t* nx = ray_list_append(fnv, x);
+            ray_release(x);
+            if (!nx || RAY_IS_ERR(nx)) { ray_release(fnv); fnv = nx ? nx : ray_error("oom", NULL); break; }
+            fnv = nx;
+        }
+        for (int i = 0; npre && i < 64; i++) if (pre[i]) ray_release(pre[i]);
+        if (fnv && RAY_IS_ERR(fnv)) return fnv;
+        if (fnv) {
+            ray_retain(keys);
+            ray_t* out = ray_dict_new(keys, fnv);
+            return out ? out : ray_error("oom", NULL);
+        }
+    }
     /* the scope the hidden names are bound in, popped by the verb */
     if (ray_env_push_scope() != RAY_OK) return ray_error("oom", NULL);
     *pushed = true;
@@ -29826,6 +30392,9 @@ static ray_t* query_hoist_do_dict(ray_t* dict, bool* pushed, int64_t* key_names,
     for (int64_t i = 0; i < nd && !err && rest; i++) {
         int64_t k = sym_cell_runtime_id(keys, i);
         if (hoist_clause_skipped(k) || k == id_where) continue;
+        /* an update refuses by: with where: (nyis), after the forms ran */
+        sel.group_lets = by && k != id_by && (kept_only || (where_i < 0 && by_col));
+        sel.ordered = !ordered_tbl || ordered_tbl == tbl ? ordered : NULL;
         ray_t* x = hoist_value(ns[i], &sel);
         if (!x || RAY_IS_ERR(x)) { err = x ? x : ray_error("oom", NULL); break; }
         if (k == id_by && key_names && x != ns[i] && ns[i]->type == RAY_LIST) {
@@ -32095,6 +32664,13 @@ static ray_t* update_spread_walk(ray_t* e, ray_t* tbl, ray_t** sp, int depth) {
     const int64_t* ids = NULL;
     if (!update_spread_needed(e, tbl, ids, depth)) { ray_retain(e); return e; }
     ray_t** es = (ray_t**)ray_data(e);
+    /* under by:, a `do` each group evaluates is its direct call over its rows
+     * (hoist_do_shape, #2240): (sum k) of its (let k 2) is 2, as a select
+     * by: reads it */
+    if (sp[2] && e->len > 2 && hoist_head_kind(e) == HK_DO && hoist_do_shape(e, tbl) == HD_PER_GROUP) {
+        ray_retain(e);
+        return e;
+    }
     bool agg = update_spread_kind(e, ids) == 1 && !ray_env_has_lexical_local(es[0]->i64);
     ray_t* out = ray_list_new(e->len);
     if (!out || RAY_IS_ERR(out)) return out ? out : ray_error("oom", NULL);
@@ -44398,7 +44974,8 @@ by_dict_done:
                      * or a helper whose code uses one sees its group's
                      * rows, not the whole table's split: per group */
                     if (is_agg_expr(val_expr_item) ||
-                        expr_needs_group_rows(val_expr_item, eval_tbl)) {
+                        expr_needs_group_rows(val_expr_item, eval_tbl) ||
+                        hoist_do_per_group(val_expr_item, eval_tbl)) {
                         ray_t* per_group = nonagg_eval_per_group(
                             val_expr_item, eval_tbl, groups, n_groups);
                         if (RAY_IS_ERR(per_group)) {
@@ -44790,7 +45367,8 @@ by_dict_done:
                 if (n_compound < n_out_max) {
                     int h_before = n_hidden_aggs;
                     g_agg_arith_oom = false;
-                    ray_t* rw = try_decompose_agg_arith(
+                    /* a do each group evaluates (#2240) is no arithmetic of aggregates */
+                    ray_t* rw = hoist_do_per_group(expr, tbl) ? NULL : try_decompose_agg_arith(
                         expr, tbl, hidden_agg_exprs, hidden_agg_names,
                         &n_hidden_aggs, (int)hidden_max);
                     /* out of memory, not ineligible: the other routes
@@ -48168,7 +48746,8 @@ by_dict_done:
                      * ranks across the groups. */
                     if (is_agg_expr(nonagg_exprs[ni]) ||
                         expr_contains_agg(nonagg_exprs[ni]) ||
-                        expr_needs_group_rows(nonagg_exprs[ni], tbl)) {
+                        expr_needs_group_rows(nonagg_exprs[ni], tbl) ||
+                        hoist_do_per_group(nonagg_exprs[ni], tbl)) {
                         ray_t* per_group = nonagg_eval_per_group_buf(
                             nonagg_exprs[ni], tbl, idx_buf, offsets, grp_cnt, n_groups);
                         if (RAY_IS_ERR(per_group)) {
@@ -49289,6 +49868,17 @@ static __attribute__((noinline, cold)) ray_t* update_spread_if_effect(ray_t* exp
     return out;
 }
 
+/* query_inline_helpers of an update by:'s output, a group's do with the
+ * names it binds read as bound (query_head_bound) */
+static ray_t* update_inline_helpers_do(ray_t* expr, ray_t* tbl) {
+    if (!hoist_do_per_group(expr, tbl)) return query_inline_helpers(expr, tbl);
+    do_bound_t db;
+    if (!do_bound_push(&db, expr)) return ray_error("oom", NULL);
+    ray_t* r = query_inline_helpers(expr, tbl);
+    do_bound_pop(&db);
+    return r;
+}
+
 static ray_t* update_eval_on_impl(ray_t* sub, ray_t* expr, bool expand, bool* dag_declined,
                                   ray_t* mask) {
     ray_t* out = NULL;
@@ -49352,6 +49942,16 @@ static ray_t* update_eval_on_impl(ray_t* sub, ray_t* expr, bool expand, bool* da
          * select, each `if` in it choosing per row (query_eval_bound), as
          * the planner reads it when the arms have a type (#2104) */
         if (per_row && mix_one && rw_pure(expr, sub, 0)) per_row = 0;
+        /* A `do` an update by: evaluates per group, binding its `let`s
+         * from the group's rows (hoist_do_shape, #2240): row by row each
+         * `let` would see one cell, so the whole expression is read as in
+         * a select, each `let` bound over the group's columns in turn */
+        if (per_row && expr_binds_let(expr, sub, 0) && rw_pure(expr, sub, 0)) per_row = 0;
+        /* and such a `do` with an effect, or too deep to judge pure: it is
+         * the group's direct call, evaluated once over the group's columns,
+         * each `if` in it choosing per row, its effect run once */
+        bool group_do = per_row && hoist_do_per_group(expr, sub);
+        if (group_do) per_row = 0;
         /* a running call (prior, deltas, msum, ...) in it reads the whole
          * column, as written alone: the if then chooses per row over its
          * arms' whole values (query_eval_rowwise_if), as in a select (#2118) */
@@ -50420,10 +51020,16 @@ __attribute__((noinline, cold)) static ray_t* ray_update_on_by(ray_t* dict, ray_
     ray_t* prev_out = g_if_mix.upd_out;   /* set per output (ray_update_on) */
     int8_t prev_rows = g_if_mix.upd_rows;
     g_if_mix.by++;
+    do_bound_t* prev_db = g_if_mix.upd_db;
+    int8_t prev_do = g_if_mix.upd_do;
+    g_if_mix.upd_db = NULL;
     ray_t* r = ray_update_on(dict, tbl, inplace_sym);
     g_if_mix.by--;
     g_if_mix.upd_out = prev_out;
     g_if_mix.upd_rows = prev_rows;
+    do_bound_drop(&g_if_mix.upd_db);
+    g_if_mix.upd_db = prev_db;
+    g_if_mix.upd_do = prev_do;
     return r;
 }
 
@@ -50830,6 +51436,7 @@ static inline __attribute__((always_inline)) ray_t* ray_update_planned(ray_t* di
     g_if_conds = NULL;
     ray_t* r = RAY_UNLIKELY(uflags & UPD_BY) ? ray_update_on_by(q, qt, inplace_sym)
                                              : ray_update_on(q, qt, inplace_sym);
+    do_bound_drop(&g_if_mix.upd_db);
     g_if_mix = mix_prev;
     g_if_conds = conds_prev;
     if (sp_dict) ray_release(sp_dict);
@@ -50901,7 +51508,20 @@ __attribute__((noinline))
 static ray_t* update_eval_group(ray_t* sub, ray_t* expr, bool expand, bool* dag_declined,
                                 int64_t gsize) {
     uint32_t len_seen = ray_if_len_seen;
+    if (RAY_UNLIKELY(g_if_mix.upd_do < 0)) {
+        do_bound_drop(&g_if_mix.upd_db);
+        g_if_mix.upd_do = hoist_do_per_group(expr, sub);
+        if (g_if_mix.upd_do && !(g_if_mix.upd_db = do_bound_new(expr))) {
+            g_if_mix.upd_do = -1;
+            return ray_error("oom", NULL);
+        }
+    }
+    do_bound_t* db = g_if_mix.upd_db;
+    /* a group's do: the names it binds read as bound by every rewrite of
+     * its heads (query_head_bound), as the select's groups read them */
+    if (db) do_bound_set(db);
     ray_t* r = update_eval_on_impl(sub, expr, expand, dag_declined, NULL);
+    if (db) do_bound_unset(db);
     if (RAY_UNLIKELY(ray_if_len_seen != len_seen) && r && !RAY_IS_ERR(r)) {
         ray_release(r);
         r = ray_error("length", "update by: expression result length %lld does not match group size %lld",
@@ -51233,7 +51853,8 @@ static ray_t* ray_update_on(ray_t* dict, ray_t* tbl, int64_t inplace_sym) {
             bool expand = false;
             bool pure_expansion = false;
             if (query_expr_has_helper(agg_expr)) {
-                ray_t* candidate = query_inline_helpers(agg_expr, tbl);
+                /* a group's do: a head it binds is not a helper to expand */
+                ray_t* candidate = update_inline_helpers_do(agg_expr, tbl);
                 prepared_expr = candidate;
                 agg_expr = candidate;
                 pure_expansion = query_inline_pure(candidate, 0);
@@ -51242,6 +51863,7 @@ static ray_t* ray_update_on(ray_t* dict, ray_t* tbl, int64_t inplace_sym) {
             bool dag_declined = false;   /* the planner declined this expression for a group */
             g_if_mix.upd_out = agg_expr;  /* the output its groups compile (compile_if_mix) */
             g_if_mix.upd_rows = -1;
+            g_if_mix.upd_do = -1;  /* its group do's names, at its first group */
 
             /* We need to evaluate the aggregate per group.
              * Build the result column by evaluating the expression on each group's subset. */
@@ -51351,9 +51973,12 @@ static ray_t* ray_update_on(ray_t* dict, ray_t* tbl, int64_t inplace_sym) {
                 /* An `if` under a call, `(first (if c a b))`, evaluated a
                  * group at a time sees one group's arms only: arms that mix
                  * across groups raise as `select ... by:` raises, judged
-                 * once over the whole table (#1488). */
+                 * once over the whole table (#1488).  Not an output that
+                 * binds a `let`: its groups bind it from their own rows
+                 * (hoist_do_shape), which the whole table does not give
+                 * the `if`, and a select by: reads it per group too (#2240). */
                 if (gi == 0 && dag_declined && !RAY_IS_ERR(agg_result) &&
-                    rw_has_if(agg_expr, tbl, 0)) {
+                    rw_has_if(agg_expr, tbl, 0) && !expr_binds_let(agg_expr, tbl, 0)) {
                     ray_t* x = expand ? query_inline_helpers(agg_expr, tbl) : (ray_retain(agg_expr), agg_expr);
                     ray_t* err = rw_inner_ifs_check(x, tbl, nrows2, 0, true);
                     ray_release(x);

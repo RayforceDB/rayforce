@@ -71,9 +71,9 @@
 (set F (fn [] (count (at (select {x: (if (== (first s) 'a) v d) from: t}) 'x))))
 (at (update {r: (F) from: t by: g}) 'r) -- [4 4 4 4]
 
-;; a `let` in a query's `do` binds over the whole table before the groups
-;; (#2240), so a group does not read it from its own rows: an update by:
-;; output that reads such a local keeps the refusal, as on dev
+;; a `let` in a query's `do` binds from each group's own rows (#2240):
+;; group 1 takes the v arm (I64), group 2 the d arm (DATE), and an update
+;; by: column cannot hold both, so the output is refused
 (update {r: (do (let c (== (first s) 'a)) (if c v (any (== s 'b)) d v)) from: t by: g}) !- type
 (update {r: (first (do (let c (== (first s) 'a)) (if c v (any (== s 'b)) d v))) from: t by: g}) !- type
 
