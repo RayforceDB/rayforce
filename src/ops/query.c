@@ -29992,17 +29992,81 @@ static bool hoist_group_value(ray_t* x, ray_t* tbl, const int64_t* rn, int nr, b
     return true;
 }
 
+/* Is `fn` a builtin that reads its arguments element by element: an atomic
+ * one (arithmetic, comparison), and, or, not, a cast, nil? or an
+ * element-wise unary?  An aggregate, a running or ordering call (sums,
+ * reverse, deltas), a lambda and any other builtin are not. */
+static bool hoist_fn_elementwise(ray_t* fn) {
+    if (!fn || fn->type < RAY_UNARY || fn->type > RAY_VARY || (fn->attrs & RAY_FN_AGGR)) return false;
+    const void* f = (const void*)(uintptr_t)fn->i64;
+    /* fill is atomic, yet over two types gives a list, no value per row */
+    if (f == (const void*)ray_fill_fn) return false;
+    if (fn->attrs & RAY_FN_ATOMIC) return true;
+    static const void* const elem[] = {
+        (const void*)ray_and_vary_fn, (const void*)ray_or_vary_fn, (const void*)ray_not_fn,
+        (const void*)ray_cast_fn, (const void*)ray_nil_fn,
+        (const void*)ray_sin_fn, (const void*)ray_asin_fn, (const void*)ray_cos_fn,
+        (const void*)ray_acos_fn, (const void*)ray_tan_fn, (const void*)ray_atan_fn,
+        (const void*)ray_reciprocal_fn, (const void*)ray_signum_fn,
+    };
+    for (size_t k = 0; k < sizeof elem / sizeof *elem; k++) if (elem[k] == f) return true;
+    return false;
+}
+
+/* Does `x` read the rows: a column of `tbl` no local hides, or a name of
+ * `rn[0..nr)` bound one value per row? */
+static bool hoist_reads_rows(ray_t* x, ray_t* tbl, const int64_t* rn, int nr, int depth) {
+    if (!x || (x->attrs & ATTR_QUOTED)) return false;
+    if (depth > 256) return true;
+    if (x->type == -RAY_SYM) {
+        for (int i = 0; i < nr; i++) if (rn[i] == x->i64) return true;
+        ray_col_meta_t m;
+        return tbl && ray_table_col_meta(tbl, x->i64, &m) && !ray_env_has_lexical_local(x->i64);
+    }
+    if (x->type != RAY_LIST) return false;
+    ray_t** xs = (ray_t**)ray_data(x);
+    for (int64_t i = 0; i < x->len; i++)
+        if (hoist_reads_rows(xs[i], tbl, rn, nr, depth + 1)) return true;
+    return false;
+}
+
+/* Is `x`, a `let`'s value that reads the rows outside an aggregate, one
+ * value per row that each row computes from itself alone, so that binding
+ * it over the whole selection gives each group the value its own rows
+ * would (#2309)?  Every call reading the rows is an element-wise builtin
+ * (hoist_fn_elementwise), an if, and or or; a call reading no row is a
+ * constant.  With `tbl` NULL every name may be a column. */
+static bool hoist_rowwise(ray_t* x, ray_t* tbl, const int64_t* rn, int nr, int depth) {
+    if (!x || (x->attrs & ATTR_QUOTED) || x->type != RAY_LIST || x->len == 0) return true;
+    if (depth > 64) return false;
+    if (tbl && !hoist_reads_rows(x, tbl, rn, nr, 0)) return true;   /* a constant */
+    ray_t** xs = (ray_t**)ray_data(x);
+    int kind = hoist_head_kind(x);
+    bool ok = kind == HK_IF || kind == HK_AND || kind == HK_OR;
+    if (!ok && kind == HK_BUILTIN) {
+        ray_t* h = xs[0];
+        if (h && h->type == -RAY_SYM && !(h->attrs & ATTR_QUOTED) &&
+            !(tbl && query_head_col_hides(tbl, h->i64)) && !ray_env_has_lexical_local(h->i64))
+            ok = hoist_fn_elementwise(ray_env_get_head(h->i64));
+    }
+    if (!ok) return false;
+    for (int64_t i = 1; i < x->len; i++)
+        if (!hoist_rowwise(xs[i], tbl, rn, nr, depth + 1)) return false;
+    return true;
+}
+
 /* The builtins the written-in shape is made of (hoist_do_shape), judged
  * by the function object a head resolves to: a local, a lambda or a name
  * rebound to another builtin is none of them.  HW_ARITH and HW_CMP of two
  * numbers, HW_AGG of one. */
-enum { HW_NONE, HW_ARITH, HW_CMP, HW_AGG };
+enum { HW_NONE, HW_ARITH, HW_CMP, HW_AGG, HW_ORD };
 static int hoist_wl_op(ray_t* h) {
     static const char* const nm[] = { "+", "-", "*", "/", "%",
                                       "==", "!=", "<", ">", "<=", ">=",
                                       "sum", "avg", "min", "max", "count", "first", "last",
-                                      "med", "dev", "var" };
-    enum { N = sizeof nm / sizeof nm[0], NA = 5, NC = 11 };
+                                      "med", "dev", "var",
+                                      "asc", "desc", "reverse", "iasc", "idesc", "rank" };
+    enum { N = sizeof nm / sizeof nm[0], NA = 5, NC = 11, NG = 21 };
     static _Thread_local int64_t ids[N];
     static _Thread_local uint64_t epoch;
     if (!h || h->type != -RAY_SYM || (h->attrs & ATTR_QUOTED)) return HW_NONE;
@@ -30016,7 +30080,7 @@ static int hoist_wl_op(ray_t* h) {
     ray_t* fn = ray_env_get_head(h->i64);
     if (!fn || fn->type < RAY_UNARY || fn->type > RAY_VARY || ray_env_builtin_own_sym(fn) != h->i64)
         return HW_NONE;
-    return i < NA ? HW_ARITH : i < NC ? HW_CMP : HW_AGG;
+    return i < NA ? HW_ARITH : i < NC ? HW_CMP : i < NG ? HW_AGG : HW_ORD;
 }
 
 static bool hoist_wl_num(int8_t t) {
@@ -30056,12 +30120,24 @@ static bool hoist_wl_agg(ray_t* x, ray_t* tbl, const int64_t* nm, int n) {
     return hoist_wl_op(xs[0]) == HW_AGG && hoist_wl_arg(xs[1], tbl, nm, n, &col, 0) && col;
 }
 
+/* Is `x` (ORD EXPR): a whole-column verb (asc, desc, reverse, iasc, idesc,
+ * rank) of hoist_wl_arg's argument?  Under by: the verb reads each group's
+ * rows, as an aggregate does, under an element-wise call and inside an
+ * aggregate's argument too (select.md, Whole-column projections), so
+ * written in it is each group's direct call (#2309). */
+static bool hoist_wl_ord(ray_t* x, ray_t* tbl, const int64_t* nm, int n) {
+    if (!x || x->type != RAY_LIST || x->len != 2 || (x->attrs & ATTR_QUOTED)) return false;
+    ray_t** xs = (ray_t**)ray_data(x);
+    bool col = false;
+    return hoist_wl_op(xs[0]) == HW_ORD && hoist_wl_arg(xs[1], tbl, nm, n, &col, 0) && col;
+}
+
 /* What the last form `x` of the written-in shape is: 'n' a number per row
  * or per group, 'b' a comparison of two, 0 not the shape.  It reads the
  * names `nm[0..n)` (each marked in `seen`) only through arithmetic and
  * comparisons, which every evaluation runs, beside numeric columns,
  * numeric literals and hoist_wl_agg's aggregates of the columns. */
-static int hoist_wl_last(ray_t* x, ray_t* tbl, const int64_t* nm, int n, bool* seen, int depth) {
+static int hoist_wl_last(ray_t* x, ray_t* tbl, const int64_t* nm, int n, const bool* ord, bool* seen, int depth) {
     if (!x || depth > 64) return 0;
     if (x->type == -RAY_SYM) {
         if (x->attrs & ATTR_QUOTED) return 0;
@@ -30071,12 +30147,18 @@ static int hoist_wl_last(ray_t* x, ray_t* tbl, const int64_t* nm, int n, bool* s
     if (x->type < 0) return hoist_wl_num((int8_t)-x->type) ? 'n' : 0;
     if (x->type != RAY_LIST || (x->attrs & ATTR_QUOTED)) return 0;
     if (hoist_wl_agg(x, tbl, nm, n)) return 'n';
-    if (x->len != 3) return 0;
     ray_t** xs = (ray_t**)ray_data(x);
+    /* (AGG NAME), NAME a whole-column verb's: the aggregate of the
+     * group's verb, as inside an aggregate's argument */
+    if (x->len == 2 && hoist_wl_op(xs[0]) == HW_AGG && xs[1] && xs[1]->type == -RAY_SYM &&
+        !(xs[1]->attrs & ATTR_QUOTED))
+        for (int k = 0; k < n; k++)
+            if (nm[k] == xs[1]->i64 && ord[k]) { seen[k] = true; return 'n'; }
+    if (x->len != 3) return 0;
     int op = hoist_wl_op(xs[0]);
     if (op != HW_ARITH && op != HW_CMP) return 0;
-    if (hoist_wl_last(xs[1], tbl, nm, n, seen, depth + 1) != 'n' ||
-        hoist_wl_last(xs[2], tbl, nm, n, seen, depth + 1) != 'n')
+    if (hoist_wl_last(xs[1], tbl, nm, n, ord, seen, depth + 1) != 'n' ||
+        hoist_wl_last(xs[2], tbl, nm, n, ord, seen, depth + 1) != 'n')
         return 0;
     return op == HW_ARITH ? 'n' : 'b';
 }
@@ -30145,7 +30227,11 @@ static bool hoist_nested_group_let(ray_t* x, ray_t* tbl, const int64_t* rn, int 
               ((ray_t**)ray_data(f))[1]->type == -RAY_SYM))   /* not-a-table */
             continue;
         bool rows = false;
-        if (hoist_group_value(((ray_t**)ray_data(f))[2], tbl, r2, n2, false, &rows, 0) && rows) return true;
+        ray_t* be = ((ray_t**)ray_data(f))[2];
+        if (hoist_group_value(be, tbl, r2, n2, false, &rows, 0) && rows) return true;
+        /* rows read beside an aggregate or by a call that is not
+         * element-wise: a group's too (#2309) */
+        if (rows && !hoist_rowwise(be, tbl, r2, n2, 0)) return true;
         if (rows) r2[n2++] = ((ray_t**)ray_data(f))[1]->i64;   /* not-a-table */
     }
     return hoist_nested_group_let(xs[x->len - 1], tbl, r2, n2, depth + 1);
@@ -30170,7 +30256,8 @@ static int hoist_do_shape_in(ray_t* e, ray_t* tbl, int64_t* nm, int64_t* kn, int
         /* `rows`: it reads a column or a name bound one per row */
         bool rows = false;
         if ((nk > 0 && hoist_reads_name(be, kn, nk, 0)) ||
-            (hoist_group_value(be, tbl, rn, nr, false, &rows, 0) && rows))
+            (hoist_group_value(be, tbl, rn, nr, false, &rows, 0) && rows) ||
+            (rows && !hoist_rowwise(be, tbl, rn, nr, 0)))   /* #2309 */
             kn[nk++] = name;
         else if (rows)
             rn[nr++] = name;
@@ -30184,14 +30271,20 @@ static int hoist_do_shape_in(ray_t* e, ray_t* tbl, int64_t* nm, int64_t* kn, int
     if (!lets || dup || nk != n) return HD_PER_GROUP;
     /* a name bound and called: its value is the function, as it runs */
     if (hoist_heads_name(e, nm, n, 0)) return HD_PER_GROUP;
+    /* each `let` an aggregate or a whole-column verb of the columns; ord
+     * marks the verbs' (rn's array, no longer read) */
+    bool* ord = (bool*)rn;
     for (int64_t i = 1; i < e->len - 1; i++) {
         ray_t* f = es[i];
         ray_col_meta_t m;
-        if (ray_table_col_meta(tbl, nm[i - 1], &m) || !hoist_wl_agg(((ray_t**)ray_data(f))[2], tbl, nm, n))
+        ray_t* be = ((ray_t**)ray_data(f))[2];
+        if (ray_table_col_meta(tbl, nm[i - 1], &m)) return HD_PER_GROUP;
+        ord[i - 1] = false;
+        if (!hoist_wl_agg(be, tbl, nm, n) && !(ord[i - 1] = hoist_wl_ord(be, tbl, nm, n)))
             return HD_PER_GROUP;
         seen[i - 1] = false;
     }
-    if (!hoist_wl_last(es[e->len - 1], tbl, nm, n, seen, 0)) return HD_PER_GROUP;
+    if (!hoist_wl_last(es[e->len - 1], tbl, nm, n, ord, seen, 0)) return HD_PER_GROUP;
     for (int k = 0; k < n; k++) if (!seen[k]) return HD_PER_GROUP;
     return HD_WRITE;
 }
@@ -30200,7 +30293,17 @@ static int hoist_do_shape_in(ray_t* e, ray_t* tbl, int64_t* nm, int64_t* kn, int
  * form call an aggregate (hoist_forms_call_agg), or its last form hold a
  * do, which may bind one of its rows (hoist_nested_group_let)? */
 static bool hoist_do_may_group(ray_t* const* xs, int64_t n) {
-    return n > 1 && (hoist_forms_call_agg(xs, n) || hoist_has_do(xs[n - 1], 0));
+    if (n <= 1) return false;
+    if (hoist_forms_call_agg(xs, n) || hoist_has_do(xs[n - 1], 0)) return true;
+    /* a `let` calling what is not element-wise, which may read the rows
+     * (hoist_rowwise without the table): a group's when it does (#2309) */
+    for (int64_t i = 1; i < n - 1; i++) {
+        ray_t* f = xs[i];
+        if (f && f->type == RAY_LIST && f->len == 3 && hoist_head_kind(f) == HK_LET &&
+            !hoist_rowwise(((ray_t**)ray_data(f))[2], NULL, NULL, 0, 0))
+            return true;
+    }
+    return false;
 }
 
 static int hoist_do_shape(ray_t* e, ray_t* tbl) {
