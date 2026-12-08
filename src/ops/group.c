@@ -15621,7 +15621,7 @@ static int8_t count_arg_type(ray_graph_t* g, ray_t* tbl, uint32_t id, int* left)
     case OP_REVERSE: return op_tree_is_scalar(g, n->in_id[0]) ? 0 : a;
     case OP_LAG: case OP_LEAD: case OP_DELTAS: case OP_RATIOS: case OP_FILLS: case OP_SUMS: case OP_AVGS:
     case OP_MINS: case OP_MAXS: case OP_PRDS: case OP_DIFFER:
-    case OP_MSUM: case OP_MAVG: case OP_MMIN: case OP_MMAX: case OP_MVAR: case OP_MDEV: {
+    case OP_MSUM: case OP_MAVG: case OP_MMIN: case OP_MMAX: case OP_MCOUNT: case OP_MVAR: case OP_MDEV: {
         ray_op_ext_t* x = n->opcode >= OP_MSUM ? find_ext(g, id) : NULL;
         if (n->opcode >= OP_MSUM && (!x || x->param < 1)) return 0;
         int8_t t = op_tree_is_scalar(g, n->in_id[0]) ? 0 : ray_ts_result_type(n->opcode, a);
@@ -15650,6 +15650,42 @@ static bool count_arg_may_raise(ray_graph_t* g, ray_t* tbl, uint32_t id) {
     int left = 64;
     return count_arg_type(g, tbl, id, &left) == 0;
 }
+/* Are nodes x and y one elementwise expression: the same operations over the
+ * same columns and atoms?  No is always safe. */
+static bool count_arg_same(ray_graph_t* g, uint32_t x, uint32_t y, int* left) {
+    if (x == y) return true;
+    if (x >= g->node_count || y >= g->node_count || (*left)-- <= 0) return false;
+    const ray_op_t* a = &g->nodes[x];
+    const ray_op_t* b = &g->nodes[y];
+    if (a->opcode != b->opcode || a->out_type != b->out_type || a->flags != b->flags || a->arity != b->arity) return false;
+    if (a->opcode == OP_SCAN) {
+        ray_op_ext_t* p = find_ext(g, x);
+        ray_op_ext_t* q = find_ext(g, y);
+        return p && q && p->sym == q->sym && memcmp(p->base.pad, q->base.pad, sizeof(uint16_t)) == 0;
+    }
+    if (a->opcode == OP_CONST) {
+        ray_t* p = count_arg_atom(g, x);
+        ray_t* q = count_arg_atom(g, y);
+        return p && q && p->type == q->type && (p->type == -RAY_I64 || p->type == -RAY_F64) && p->i64 == q->i64 &&
+               RAY_ATOM_IS_NULL(p) == RAY_ATOM_IS_NULL(q);
+    }
+    if (!((a->opcode >= OP_NEG && a->opcode <= OP_MAX2) || a->opcode == OP_ROUND || a->opcode == OP_IDIV) ||
+        a->arity < 1 || a->arity > 2) return false;
+    return count_arg_same(g, a->in_id[0], b->in_id[0], left) &&
+           (a->arity == 1 || count_arg_same(g, a->in_id[1], b->in_id[1], left));
+}
+
+/* Does another aggregate run the argument of count `a`: one that reads its
+ * values, or an earlier count, which has run it? */
+static bool count_arg_shared(ray_graph_t* g, const ray_op_ext_t* ext, uint32_t a) {
+    for (uint32_t b = 0; b < ext->n_aggs; b++) {
+        int left = 64;
+        if (b != a && ext->agg_ins[b] != RAY_OP_NONE && (b < a || ext->agg_ops[b] != OP_COUNT) &&
+            count_arg_same(g, ext->agg_ins[a], ext->agg_ins[b], &left)) return true;
+    }
+    return false;
+}
+
 /* A count reads no value of its argument, but an error in it is the
  * query's, as a sum's is (#2250): an argument that may raise is run once,
  * over the table as the other aggregates' are.  NULL, or the error. */
@@ -15658,6 +15694,7 @@ static __attribute__((noinline)) ray_t* group_count_args(ray_graph_t* g, ray_op_
     for (uint32_t a = 0; a < ext->n_aggs; a++) {
         if (ext->agg_ops[a] != OP_COUNT || ext->agg_ins[a] == RAY_OP_NONE) continue;
         if (op_node(g, ext->agg_ins[a])->opcode == OP_SCAN || !count_arg_may_raise(g, tbl, ext->agg_ins[a])) continue;
+        if (count_arg_shared(g, ext, a)) continue;
         if (!g->count_args_run && group_tbl_parted(tbl)) return NULL;
         /* over the kept rows: a where: still to be tested at the rows read
          * runs first (the caller's decline), one resolved to index slices

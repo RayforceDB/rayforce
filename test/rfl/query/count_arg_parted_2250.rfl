@@ -1,7 +1,7 @@
 ;; @requires: posix
 ;; A count under by: over a parted table gives the error its argument
 ;; raises, on the route that reads the segments in place too (#2250).
-(.sys.exec "rm -rf /tmp/rf_count_arg_2250")
+(.sys.exec "rm -rf /tmp/rf_count_arg_2250 /tmp/rf_count_arg2_2250")
 (set t (table [v w d k] (list [1 2 4 7 11] [0 2 4 7 11] [2024.01.01 2024.02.02 2024.03.03 2024.04.04 2024.05.05] [1 2 1 2 1])))
 (.db.splayed.set "/tmp/rf_count_arg_2250/2024.01.01/t/" t)
 (.db.splayed.set "/tmp/rf_count_arg_2250/2024.01.02/t/" t)
@@ -23,4 +23,14 @@
 (at (select {r: (count (+ v 1)) from: P by: k}) 'r) -- [6 4]
 (at (select {r: (count (xbar v 2)) from: P by: k}) 'r) -- [6 4]
 (at (select {r: (count (list v)) from: P by: k}) 'r) -- [1 1]
-(.sys.exec "rm -rf /tmp/rf_count_arg_2250")
+;; a zero bucket in the second partition only
+(.db.splayed.set "/tmp/rf_count_arg2_2250/2024.01.01/t/" (update {w: 1 from: t}))
+(.db.splayed.set "/tmp/rf_count_arg2_2250/2024.01.02/t/" t)
+(set Q (.db.parted.get "/tmp/rf_count_arg2_2250/" 't))
+(select {r: (count (xbar v w)) from: Q by: k}) !- domain
+(select {r: (count (xbar v w)) from: Q by: date}) !- domain
+(select {a: (sum (xbar v w)) r: (count (xbar v w)) from: Q by: k}) !- domain
+(select {a: (med v) r: (count (xbar v w)) from: Q by: k}) !- domain
+(at (select {r: (count (xbar v w)) from: Q by: k where: (> w 0)}) 'r) -- [5 4]
+(at (select {r: (count (xbar v w)) from: Q by: k where: (== date 2024.01.01)}) 'r) -- [3 2]
+(.sys.exec "rm -rf /tmp/rf_count_arg_2250 /tmp/rf_count_arg2_2250")
