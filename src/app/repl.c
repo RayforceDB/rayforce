@@ -831,6 +831,11 @@ ray_t* ray_repl_disconnect_fn(ray_t** args, int64_t n) {
     return RAY_NULL_OBJ;
 }
 
+void ray_repl_runtime_end(void) {
+    g_remote_handle  = -1;
+    g_remote_addr[0] = '\0';
+}
+
 /* strcmp comparator over char* cells, for sorting completion candidates. */
 static int repl_comp_cmp(const void* a, const void* b) {
     return strcmp(*(const char* const*)a, *(const char* const*)b);

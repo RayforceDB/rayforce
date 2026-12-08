@@ -125,6 +125,9 @@ size_t ray_ipc_decompress(const uint8_t* src, size_t clen,
 
 int         ray_ipc_xport_policy_get(void);
 bool        ray_ipc_xport_policy_set(int policy);
+/* The transport policy and the transmit limits back to their defaults
+ * (ray_runtime_destroy). */
+void        ray_ipc_settings_reset(void);
 /* "auto" / "tcp" / "shm" / "rdma" for a policy; "tcp" / "shm" / "rdma"
  * for a transport kind (RAY_XPORT_*).  NULL for anything else. */
 const char* ray_ipc_xport_policy_name(int policy);

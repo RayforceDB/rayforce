@@ -329,7 +329,7 @@ logging is enabled with the `-Q` startup flag or `(.sys.querylog.enable 1)`.
 
 | Column | Meaning |
 |---|---|
-| `seq` | The row's number among all queries logged since the process started: 1, 2, 3, … with no gap and no repeat, whichever connection a query came from. |
+| `seq` | The row's number among all queries logged since the runtime started (for a server, the process): 1, 2, 3, … with no gap and no repeat, whichever connection a query came from. |
 | `time` | Wall-clock time the query finished (timestamp, nanosecond resolution). |
 | `duration-ms` | Total wall time to answer the query. |
 | `result-rows` | Rows in the result (a scalar counts as 1). |

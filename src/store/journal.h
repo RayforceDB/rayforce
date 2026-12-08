@@ -95,7 +95,7 @@ bool ray_journal_in_replay(void);
 
 /* The posts switch (#1608): when on, an open journal also records inbound
  * async IPC requests (.ipc.post), as request frames replay evaluates like
- * sync ones.  Off by default.  A process setting: opening, closing, rolling
+ * sync ones.  Off by default.  A setting of the runtime: opening, closing, rolling
  * or purging a journal does not change it, and replay does not read it. */
 bool ray_journal_posts(void);
 void ray_journal_set_posts(bool on);
@@ -103,7 +103,7 @@ void ray_journal_set_posts(bool on);
 /* Snapshot of the journal state, for introspection.  `open` is the same
  * answer as ray_journal_is_open(): a handle is present, not proof that the
  * last append reached the disk.  `opened_ok` is true once a journal was
- * opened successfully in this process (cleared by ray_journal_purge).
+ * opened successfully in this runtime (cleared by ray_journal_purge).
  * `mode` and `path` describe the last SUCCESSFULLY opened journal: they are
  * committed only when an open succeeds, so a failed open never changes
  * them, and they survive ray_journal_close and a ray_journal_roll that lost
@@ -175,6 +175,8 @@ ray_err_t ray_journal_sync(void);
 
 /* Close the active journal.  No-op if none is open. */
 ray_err_t ray_journal_close(void);
+/* At ray_runtime_destroy: closed, its identity forgotten, posts off. */
+void ray_journal_runtime_end(void);
 
 /* Close the active journal (if open) and unlink EVERY on-disk file of the
  * current journal base: the active <base>.log, every rolled
@@ -184,7 +186,7 @@ ray_err_t ray_journal_close(void);
  * Resets module state to OFF so a later .log.open starts clean.
  * Best-effort: a missing file is not an error; returns RAY_ERR_IO if an
  * existing file cannot be removed, RAY_ERR_DOMAIN if no journal base is
- * known (none ever opened this process). */
+ * known (none ever opened in this runtime). */
 ray_err_t ray_journal_purge(void);
 
 #endif /* RAY_JOURNAL_H */

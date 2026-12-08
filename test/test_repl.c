@@ -1472,6 +1472,43 @@ static test_result_t test_repl_remote_connect_disconnect(void) {
     PASS();
 }
 
+/* A session left open ends with its runtime (#2341): in the next one
+ * disconnect closes nothing, though another connection has its handle's
+ * number. */
+static test_result_t test_repl_remote_per_runtime(void) {
+    repl_server_t s;
+    if (repl_start_server(&s) != 0) FAIL("server start failed");
+    ray_t* addr = mk_addr_str(s.port);
+    ray_t* opened = ray_repl_connect_fn(addr);
+    TEST_ASSERT_FALSE(RAY_IS_ERR(opened));
+    int64_t was = ray_repl_remote_handle();
+    ray_release(opened);
+    ray_release(addr);
+    ray_poll_t* p = (ray_poll_t*)ray_runtime_get_poll();
+    ray_runtime_set_poll(NULL);
+    ray_poll_destroy(p);
+    repl_stop_server(&s);
+    ray_runtime_destroy(__RUNTIME);
+
+    repl_setup();
+    if (repl_start_server(&s) != 0) FAIL("server start failed");
+    TEST_ASSERT_FALSE(ray_repl_remote_active());
+    TEST_ASSERT_NULL(ray_repl_remote_addr());
+    int64_t h = ray_ipc_connect("127.0.0.1", s.port, NULL, NULL, 0);
+    TEST_ASSERT_EQ_I(h, was);
+    ray_t* args = NULL;
+    TEST_ASSERT_EQ_PTR(ray_repl_disconnect_fn(&args, 0), RAY_NULL_OBJ);
+    ray_t* q = ray_str("(+ 1 2)", 7);
+    ray_t* r = ray_ipc_send(h, q);
+    ray_release(q);
+    TEST_ASSERT_FALSE(RAY_IS_ERR(r));
+    TEST_ASSERT_EQ_I(r->i64, 3);
+    ray_release(r);
+    ray_ipc_close(h);
+    repl_stop_server(&s);
+    PASS();
+}
+
 /* Disconnect when no session is active — must short-circuit and
  * still return RAY_NULL_OBJ without touching ipc_close. */
 static test_result_t test_repl_remote_disconnect_when_inactive(void) {
@@ -3697,6 +3734,7 @@ const test_entry_t repl_entries[] = {
 
     /* Remote-REPL session — ray_repl_connect_fn / ray_repl_disconnect_fn */
     { "repl/remote/connect_disconnect", test_repl_remote_connect_disconnect,     repl_setup, repl_teardown },
+    { "repl/remote/per_runtime",        test_repl_remote_per_runtime,            repl_setup, repl_teardown },
     { "repl/remote/disconnect_inactive", test_repl_remote_disconnect_when_inactive, repl_setup, repl_teardown },
     { "repl/remote/connect_type_error", test_repl_remote_connect_type_error,     repl_setup, repl_teardown },
     { "repl/remote/connect_null_arg",   test_repl_remote_connect_null_arg,       repl_setup, repl_teardown },

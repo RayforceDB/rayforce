@@ -27,6 +27,8 @@
 #include <rayforce.h>
 #include <rayforce.h>
 #include "core/runtime.h"   /* ray_runtime_t, ray_runtime_create*, __RUNTIME */
+#include "core/qlog.h"      /* ray_qlog_begin */
+#include "store/enccol.h"   /* ray_enccol_cache_bytes */
 #include "core/pool.h"      /* ray_pool_get: the process-wide worker pool */
 #include "core/sock.h"      /* ray_sock_* */
 #include "core/poll.h"      /* ray_poll_t, ray_poll_create/destroy */
@@ -250,6 +252,68 @@ static test_result_t test_lambda_self_sym_per_runtime(void) {
     /* Guard the premise: with equal IDs a stale cache would go unnoticed. */
     TEST_ASSERT(self_ids[0] != self_ids[1],
                 "padding must give \"self\" a different ID in each runtime");
+    PASS();
+}
+
+/* What a builtin set in one runtime is not there in the next (#2341). */
+static test_result_t state_is(const char* expr, const char* want) {
+    ray_t* r = ray_eval_str(expr);
+    TEST_ASSERT_NOT_NULL(r);
+    ray_t* s = ray_fmt(r, 0);
+    bool same = s && !RAY_IS_ERR(s) && ray_str_len(s) == strlen(want) && memcmp(ray_str_ptr(s), want, strlen(want)) == 0;
+    if (!same) fprintf(stderr, "%s: %.*s, not %s\n", expr, s ? (int)ray_str_len(s) : 0, s ? ray_str_ptr(s) : "", want);
+    if (s) ray_release(s);
+    if (RAY_IS_ERR(r)) ray_error_free(r); else ray_release(r);
+    TEST_ASSERT(same, "a setting differs");
+    PASS();
+}
+#define STATE_IS(e, w) do { test_result_t t_ = state_is(e, w); if (t_.status != TEST_PASS) return t_; } while (0)
+static test_result_t test_settings_per_runtime(void) {
+    char log[512], open[600], save[1400];
+    snprintf(log, sizeof log, "%s", ray_test_tmp("/tmp/rf_settings_2341"));
+    snprintf(open, sizeof open, "(do (.log.open 'async \"%s\") 1)", log);
+    snprintf(save, sizeof save, "(do (.db.splayed.set \"%s_t/\" (table [v] (list (%% (til 200000) 7))) {compress: true}) "
+             "(set D (.db.splayed.get \"%s_t/\")) (count (reverse (at D 'v))) D)", log, log);
+    for (int pass = 0; pass < 3; pass++) {
+        ray_runtime_t* rt = ray_runtime_create(0, NULL);
+        TEST_ASSERT_NOT_NULL(rt);
+        TEST_ASSERT_FALSE(ray_interrupted());
+        TEST_ASSERT_FALSE(ray_qlog_enabled());
+        TEST_ASSERT_EQ_I(ray_enccol_cache_bytes(), 0);
+        /* not counting: the first call answers no use of the index */
+        STATE_IS("(do (set T (table [k] (list (.idx.hash (% (til 100000) 977))))) (set S (select {from: T where: (== k 5)})) (count S))", "103");
+        STATE_IS("(count (.idx.uses T))", "0");
+        STATE_IS("(do (set S (select {from: T where: (== k 5)})) (count S))", "103");
+        STATE_IS("(at (.sys.querylog.stats) 'next)", "1");
+        STATE_IS("(.ipc.txlimit)", "{bytes:268435456 frames:0}");
+        STATE_IS("(.ipc.transport)", "auto");
+        STATE_IS("(.log.posts)", "0");
+        STATE_IS("(at (.log.status) 'open)", "false");
+        STATE_IS("(at (.log.status) 'opened_ok)", "false");
+        STATE_IS("(nil? (at (.log.status) 'path))", "true");
+        STATE_IS("(try (do (.log.purge) 0) (fn [e] 1))", "1");
+        STATE_IS("(.sys.join.par.min)", "8193");
+        STATE_IS("(count (.sys.querylog))", "0");
+        STATE_IS("(count (.sys.prof))", "0");
+        STATE_IS("(do (.ipc.txlimit 2097152 7) (.ipc.transport 'tcp) 1)", "1");
+        STATE_IS("(do (.log.posts 1) (.sys.join.par.min 65536) (.sys.profile.enable 1) 1)", "1");
+        STATE_IS(open, "1");
+        STATE_IS("(.sys.querylog.enable 1)", "1");
+        ray_qlog_ctx_t qc;
+        ray_qlog_begin(&qc);
+        ray_qlog_end(&qc, "1", 1, RAY_NULL_OBJ);
+        STATE_IS("(count (.sys.querylog))", "1");
+        STATE_IS("(.ipc.txlimit)", "{bytes:2097152 frames:7}");
+        STATE_IS("(at (.log.status) 'open)", "true");
+        /* a compressed table still held, its column decoded */
+        ray_t* held = ray_eval_str(save);
+        TEST_ASSERT_FALSE(RAY_IS_ERR(held));
+        ray_t* col = ray_table_col_idx(held, 0);
+        TEST_ASSERT(col && !RAY_IS_ERR(col), "no column");
+        TEST_ASSERT(ray_enccol_cache_bytes() > 0, "the column is not decoded");
+        ray_request_interrupt();
+        ray_runtime_destroy(rt);
+    }
     PASS();
 }
 
@@ -2458,6 +2522,7 @@ const test_entry_t runtime_entries[] = {
     { "runtime/create_with_sym_corrupt_file", test_create_with_sym_corrupt_file, NULL, NULL },
     { "runtime/create_with_sym_load_preserves_user_ids", test_create_with_sym_load_preserves_user_ids, NULL, NULL },
     { "runtime/lambda_self_sym_per_runtime", test_lambda_self_sym_per_runtime, NULL, NULL },
+    { "runtime/settings_per_runtime", test_settings_per_runtime, NULL, NULL },
     { "runtime/member_own_name_per_runtime", test_member_own_name_per_runtime, NULL, NULL },
     { "runtime/in_twin_fn_id_per_runtime", test_in_twin_fn_id_per_runtime, NULL, NULL },
     { "runtime/vm_exec_area_freed_with_runtime", test_vm_exec_area_freed_with_runtime, NULL, NULL },

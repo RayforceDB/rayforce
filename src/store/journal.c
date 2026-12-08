@@ -401,8 +401,9 @@ static ray_t* eval_one(ray_t* msg) {
 
 bool ray_journal_is_open(void) { return g_journal.fp != NULL; }
 
-/* Whether async IPC requests are journaled (#1608).  A process setting, not
- * part of a journal: it survives .log.close, .log.roll and .log.purge. */
+/* Whether async IPC requests are journaled (#1608).  A setting of the
+ * runtime, not part of a journal: it survives .log.close, .log.roll and
+ * .log.purge, and ray_runtime_destroy turns it off. */
 static bool g_journal_posts = false;
 
 bool ray_journal_posts(void) { return g_journal_posts; }
@@ -979,6 +980,19 @@ ray_err_t ray_journal_close(void) {
     return r;
 }
 
+/* Close the journal and forget which one it was: the next runtime's
+ * .log.status reports none and its .log.purge has none to remove. */
+void ray_journal_runtime_end(void) {
+    (void)ray_journal_close();   /* a failure is on stderr */
+    g_journal_posts     = false;
+    g_journal.mode      = RAY_JOURNAL_OFF;
+    g_journal.in_replay = false;
+    g_journal.log_gen   = 0;
+    g_journal.opened_ok = false;
+    g_journal.ok_mode   = RAY_JOURNAL_OFF;
+    g_journal.base[0] = g_journal.log_path[0] = g_journal.ok_path[0] = '\0';
+}
+
 static ray_err_t journal_close_fp(void) {
     if (!g_journal.fp) return RAY_OK;
     /* Check both fflush and fclose return — buffered ENOSPC slips
@@ -1003,7 +1017,7 @@ static void purge_one(const char* path, ray_err_t* result) {
 }
 
 ray_err_t ray_journal_purge(void) {
-    /* No base means no journal was ever opened in this process — there is
+    /* No base means no journal was ever opened in this runtime — there is
      * nothing to act on, and (unlike .log.close) we cannot derive a path. */
     if (!g_journal.base[0]) return RAY_ERR_DOMAIN;
 

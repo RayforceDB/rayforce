@@ -252,6 +252,12 @@ void ray_enccol_head_put(ray_t* encv, ray_t* v) {
     if (old) ray_release(old);
 }
 
+void ray_enccol_runtime_end(void) {
+    dec_lock();
+    while (g_dec_head) dec_unlink(g_dec_head);
+    dec_unlock();
+}
+
 static void enccol_free(ray_enccol_t* e) {
     atomic_fetch_sub_explicit(&g_enccol_live, 1, memory_order_relaxed);
     if (atomic_load_explicit(&e->dec_listed, memory_order_acquire)) { dec_lock(); dec_unlink(e); dec_unlock(); }
