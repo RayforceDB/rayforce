@@ -475,7 +475,10 @@ static bool fold_unary_const(ray_graph_t* g, ray_op_t* node) {
             return false;
     }
 
-    if (!folded || RAY_IS_ERR(folded)) return false;
+    /* not folded for lack of memory: the node stays as written, and the
+     * oom is freed, not kept (#2330) */
+    if (!folded) return false;
+    if (RAY_IS_ERR(folded)) { ray_error_free(folded); return false; }
     if (!replace_with_const(g, node, folded)) {
         ray_release(folded);
         return false;
@@ -639,7 +642,10 @@ static bool fold_binary_const(ray_graph_t* g, ray_op_t* node) {
             return false;
     }
 
-    if (!folded || RAY_IS_ERR(folded)) return false;
+    /* not folded for lack of memory: the node stays as written, and the
+     * oom is freed, not kept (#2330) */
+    if (!folded) return false;
+    if (RAY_IS_ERR(folded)) { ray_error_free(folded); return false; }
     if (!replace_with_const(g, node, folded)) {
         ray_release(folded);
         return false;
