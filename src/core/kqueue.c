@@ -72,39 +72,10 @@ ray_poll_t* ray_poll_create(void)
 void ray_poll_destroy(ray_poll_t* poll)
 {
     if (!poll) return;
-
-    for (uint32_t i = 0; i < poll->n_sels; i++) {
-        ray_selector_t* sel = poll->sels[i];
-        if (!sel) continue;
-        if (sel->close_fn) sel->close_fn(poll, sel);
-        /* A transport goes with its connection; its wake selector is
-         * freed by this same loop (the transport closes the descriptor). */
-        if (sel->xport) {
-            ray_xport_t* x = sel->xport;
-            sel->xport = NULL;
-            x->ops->destroy(x);
-        }
-        struct kevent kev;
-        EV_SET(&kev, (uintptr_t)sel->fd, EVFILT_READ, EV_DELETE, 0, 0, NULL);
-        kevent((int)poll->fd, &kev, 1, NULL, 0, NULL);
-        EV_SET(&kev, (uintptr_t)sel->fd, EVFILT_WRITE, EV_DELETE, 0, 0, NULL);
-        kevent((int)poll->fd, &kev, 1, NULL, 0, NULL);
-        if (sel->rx.buf) ray_poll_buf_free(sel->rx.buf);
-        ray_poll_buf_free(sel->tx.buf);
-        ray_sys_free(sel);
-        poll->sels[i] = NULL;
-    }
-
+    ray_poll_empty(poll);
     if (poll->sels) ray_sys_free(poll->sels);
     close((int)poll->fd);
-    if (poll->timers) {
-        ray_timers_destroy((ray_timers_t*)poll->timers);
-        poll->timers = NULL;
-    }
-    if (poll->mcast) {
-        ray_mcast_destroy((ray_mcast_t*)poll->mcast);
-        poll->mcast = NULL;
-    }
+    ray_poll_detach(poll);
     ray_sys_free(poll);
 }
 

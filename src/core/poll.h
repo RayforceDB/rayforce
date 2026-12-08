@@ -189,6 +189,7 @@ struct ray_poll {
     void*            mcast;            /* opaque ray_mcast_t*; lazily allocated */
     int64_t          tx_hwm_bytes;     /* largest backlog ever queued on any connection */
     uint32_t         n_xport;          /* connections on a transport right now */
+    bool             hooks_off;        /* ray_poll_empty: no close hook runs any more */
 };
 
 /* ===== API ===== */
@@ -203,6 +204,12 @@ bool            ray_poll_idle(ray_poll_t* poll);
  * process alive once its timers are spent. */
 void            ray_poll_drain_timers(ray_poll_t* poll);
 void            ray_poll_destroy(ray_poll_t* poll);
+/* Close every connection and listener, running the close hooks, and drop
+ * the timers and multicast state; the poll itself stays.  ray_poll_destroy,
+ * and ray_runtime_destroy of a poll still attached. */
+void            ray_poll_empty(ray_poll_t* poll);
+/* The runtime no longer holds poll, if it did: the end of ray_poll_destroy. */
+void            ray_poll_detach(const ray_poll_t* poll);
 void            ray_poll_set_restricted(ray_poll_t* poll, bool restricted);
 void            ray_poll_auth_set(ray_poll_t* poll, const char* password, bool restricted);
 bool            ray_poll_auth_check(const ray_poll_t* poll, const uint8_t* credentials, size_t len);
