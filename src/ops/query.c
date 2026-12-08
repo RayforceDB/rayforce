@@ -3483,10 +3483,12 @@ static ray_op_t* compile_if_chain_dag(ray_graph_t* g, ray_t** a, int64_t nargs) 
 
 static ray_op_t* compile_expr_dag_node(ray_graph_t* g, ray_t* expr);
 
-/* The symbol X of a call (quote X), or -1 for anything else. */
+/* The symbol X of a call (quote X), as written or as the query
+ * writes a value (query_value_fn), or -1 for anything else. */
 static int64_t quote_call_sym(ray_t* e) {
     if (!e || e->type != RAY_LIST || ray_len(e) != 2 || (e->attrs & ATTR_QUOTED)) return -1;
     ray_t** q = (ray_t**)ray_data(e);   /* not-a-table */
+    if (value_fn_head(q[0])) return q[1] && q[1]->type == -RAY_SYM ? q[1]->i64 : -1;
     if (!q[0] || q[0]->type != -RAY_SYM || (q[0]->attrs & ATTR_QUOTED) ||
         q[0]->i64 != ray_sym_intern("quote", 5) || !q[1] || q[1]->type != -RAY_SYM) return -1;
     return q[1]->i64;
@@ -10329,6 +10331,7 @@ static void qt_named(ray_t* e, qt_ctx_t* c) {
  * is that).  A local named like a column is not asked about, which would
  * cost a frame walk per output: such an argument stays as written. */
 static inline bool qt_arg_reads_col(ray_t* a, const qt_ctx_t* c) {
+    if (query_value_atom(a) != a) return false;
     ray_t** as = (ray_t**)ray_data(a);
     for (int64_t j = 1; j < a->len; j++) {
         ray_t* y = as[j];
@@ -10378,6 +10381,8 @@ static bool query_text_scan(ray_t* e, qt_ctx_t* c, int depth) {
         c->seen |= QT_LIST_CALL;
         if ((c->want & QT_LIST_HEAD) && depth <= 32) qt_list_head(h, c);
         if ((c->want & QT_IN_LAMBDA) && qt_in_lambda(h, c->tbl)) qt_saw(c, QT_IN_LAMBDA);
+    } else if (value_fn_head(h)) {
+        return false;   /* a symbol the query wrote, no column's name */
     }
     bool cols = false;
     for (int64_t i = 1; i < n && (c->want & QT_WALKED); i++) {
@@ -26703,6 +26708,7 @@ static ray_t* scalar_result_col(ray_t* value) {
  * pass builds: an elementwise expression (update_expr_elementwise), each
  * `if` in it at any depth chosen per row by the blend (query_eval_bound). */
 static bool scalar_edge_src_vectorizes(ray_t* e, ray_t* tbl, int depth) {
+    e = query_value_atom(e);
     if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || ray_len(e) < 2)
         return update_expr_elementwise(e, tbl, true);
     if (depth > 32) return false;
@@ -26754,6 +26760,7 @@ static ray_t* scalar_atom_rows(ray_t* a, int64_t nrows) {
  * is the argument `by:` gives one group, `(at v (til 4))` and `(except v
  * 'b)` included, which the per-row pass feeds one cell. */
 static bool scalar_edge_src_builtin(ray_t* e, ray_t* tbl, int depth) {
+    e = query_value_atom(e);
     if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len == 0) return true;
     if (depth > QUERY_MAX_NEST) return false;   /* 32 levels when begun at QUERY_MAX_NEST - 32 */
     ray_t** es = (ray_t**)ray_data(e);
@@ -36615,7 +36622,7 @@ static bool expr_names_output(ray_t* e, ray_t* outs, int depth) {
             if (sym_cell_runtime_id(outs, i) == e->i64) return true;
         return false;
     }
-    if (e->type != RAY_LIST) return false;
+    if (e->type != RAY_LIST || query_value_atom(e) != e) return false;
     ray_t** el = (ray_t**)ray_data(e);
     for (int64_t i = 0; i < e->len; i++)
         if (expr_names_output(el[i], outs, depth + 1)) return true;
@@ -36867,7 +36874,7 @@ static bool in_atom_reads_row_in(ray_t* e, ray_t* tbl, int depth, const in_reads
     if (e->type == RAY_LAMBDA) return in_atom_lambda_reads(e, tbl, depth, up);
     if (builtin_runs_code(e)) return true;
     if (e->type == -RAY_SYM) {
-        if (e->attrs & ATTR_QUOTED) return tbl_has_col(tbl, e->i64);
+        if (e->attrs & ATTR_QUOTED) return !up && tbl_has_col(tbl, e->i64);   /* in a function's body, the symbol */
         if (sym_names_col(tbl, e->i64)) return true;
         ray_t* b = sym_binding(e->i64);
         if (!b) return false;
@@ -36877,7 +36884,7 @@ static bool in_atom_reads_row_in(ray_t* e, ray_t* tbl, int depth, const in_reads
     if (e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len == 0) return false;
     ray_t** el = (ray_t**)ray_data(e);
     const void* form = walk_head_form(el[0]);
-    if (form == (const void*)ray_quote_fn) return false;
+    if (form == (const void*)ray_quote_fn || value_fn_head(el[0])) return false;
     if (el[0] && el[0]->type == RAY_LIST) return true;   /* a computed callee */
     if (is_agg_expr(e)) return false;
     /* a lambda literal, (fn [x] body...): its body */
@@ -37338,6 +37345,11 @@ static bool in_big_reads(ray_t* a, ray_t* tbl);
 static ray_t* in_by_list(ray_t* h, ray_t* a, ray_t* b);
 static bool in_by_atom(ray_t* a, ray_t* tbl);
 #define IN_OLD_BIT(at) (UINT64_C(1) << ((at) < 63 ? (at) : 63))
+/* The keys of the query whose calls are written in place, borrowed, and
+ * the place of the output being written: the outputs before it are read by
+ * their names. */
+static _Thread_local ray_t* g_in_twin_outs;
+static _Thread_local int64_t g_in_twin_at;
 static ray_t* in_lambda_walk_old(ray_t* e, ray_t* tbl, int* n);
 /* Does the call text `e` call a lambda? */
 static bool in_calls_user(ray_t* e) {
@@ -37436,7 +37448,13 @@ static ray_t* in_atom_walk(in_atom_ctx_t* x, ray_t* e, int64_t at, int* n, int d
         }
         /* as before #2176, and the memberships inside it */
         int k = 0;
+        ray_t* outs = g_in_twin_outs;
+        int64_t was = g_in_twin_at;
+        g_in_twin_outs = x->keys;
+        g_in_twin_at = at;
         ray_t* w = in_lambda_walk_old(e, x->tbl, &k);
+        g_in_twin_outs = outs;
+        g_in_twin_at = was;
         if (!w || RAY_IS_ERR(w)) return w ? w : ray_error("oom", NULL);
         if (k) (*n)++;
         uint64_t old = x->old;
@@ -37462,9 +37480,10 @@ static ray_t* in_atom_walk(in_atom_ctx_t* x, ray_t* e, int64_t at, int* n, int d
         }
         ray_t* v = NULL;
         bool ran = false;
-        if (a->type < 0 && (a->type != -RAY_SYM || (a->attrs & ATTR_QUOTED))) {
-            ray_retain(a);
-            v = a;
+        ray_t* held = query_value_atom(a);
+        if (held->type < 0 && (held->type != -RAY_SYM || (held->attrs & ATTR_QUOTED))) {
+            ray_retain(held);
+            v = held;
         } else if (expr_contains_agg(a) &&
                    ((v = in_atom_agg_value(x, a, at)) || collect_col_refs_walk(a, x->tbl, &ref, 1, 0, true) > 0)) {
             /* the aggregate's one value over the kept rows; one that reads
@@ -37605,17 +37624,22 @@ static inline ray_t* in_lambda_cap(const in_lambda_sub_t* c, int64_t id) {
     return c->caps ? in_lambda_cap_find(c, id) : NULL;
 }
 
-/* The captured value `v`, of in_lambda_cap_kind (in_lambda_caps_ok took
- * the lambda only so), written as a constant in the twin (#2161), a symbol
- * quoted.  Owned. */
-static ray_t* in_lambda_cap_text(ray_t* v) {
-    if (v->type == -RAY_SYM) {
-        ray_t* q = ray_sym(v->i64);
-        if (q && !RAY_IS_ERR(q)) q->attrs |= ATTR_QUOTED;
-        return q;
-    }
+/* The atom `v` a function holds, a literal of its body or a captured value
+ * of in_lambda_cap_kind (in_lambda_caps_ok took the lambda only so),
+ * written as a constant in the twin (#2161): a symbol is the symbol, never
+ * the column or the earlier output of that name (#2368).  Owned. */
+static ray_t* in_lambda_held(const in_lambda_sub_t* c, ray_t* v) {
     ray_retain(v);
-    return v;
+    if (v->type != -RAY_SYM) return v;
+    bool taken = c->tbl && c->tbl->type == RAY_TABLE && tbl_has_col(c->tbl, v->i64);
+    for (int64_t i = 0; g_in_twin_outs && i < g_in_twin_at && !taken; i++)
+        taken = sym_cell_runtime_id(g_in_twin_outs, i) == v->i64 && !select_clause_key(select_clause_ids(), v->i64);
+    int64_t id = v->i64;
+    ray_release(v);
+    ray_t* q = ray_sym(id);
+    if (!q || RAY_IS_ERR(q)) return q ? q : ray_error("oom", NULL);
+    q->attrs |= ATTR_QUOTED;
+    return taken ? query_value_text(q, false) : q;
 }
 
 /* Is the name `id` read in place as the lambda's body reads it: no local of
@@ -37654,7 +37678,7 @@ static ray_t* in_lambda_twin_nest(ray_t* params, ray_t* body, ray_t** args, int6
 /* The forms of `e` as the twin spells it out, a shared argument once per
  * place, counted up to `cap`. */
 static int in_twin_size(ray_t* e, int cap, int depth) {
-    if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || cap <= 0) return 0;
+    if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || cap <= 0 || query_value_atom(e) != e) return 0;
     if (RAY_UNLIKELY(g_in_twin_old) && depth > IN_OLD_TWIN) return 0;
     if (depth >= QUERY_MAX_NEST) return cap + 1;   /* too deep: as too many */
     int n = 1;
@@ -37728,13 +37752,13 @@ static ray_t* in_lambda_sub(in_lambda_sub_t* c, ray_t* e, int depth) {
         }
         ray_t* cv = in_lambda_cap(c, e->i64);
         if (cv) {
-            /* a symbol naming a column of the table: a query reads such a
-             * literal as the column, the closure reads the symbol */
+            /* a symbol naming a column of the table: the closure is called as
+             * written, once over the rows */
             if (cv->type == -RAY_SYM && c->tbl && c->tbl->type == RAY_TABLE && ray_table_slot(c->tbl, cv->i64)) {
                 c->ok = false;
                 return NULL;
             }
-            ray_t* k = in_lambda_cap_text(cv);
+            ray_t* k = in_lambda_held(c, cv);
             if (!k || RAY_IS_ERR(k)) c->ok = false;
             return k;
         }
@@ -37747,6 +37771,9 @@ static ray_t* in_lambda_sub(in_lambda_sub_t* c, ray_t* e, int depth) {
         ray_retain(e);
         return e;
     }
+    /* a lambda written in the query is the query's text, whose quoted symbol
+     * names a column */
+    if (c->named && e->type == -RAY_SYM) return in_lambda_held(c, e);
     if (e->type != RAY_LIST || (e->attrs & ATTR_QUOTED)) { ray_retain(e); return e; }
     if (e->len == 0) { c->ok = false; return NULL; }
     if (c->nest->n > c->nest->base && --c->nest->budget < 0) { c->ok = false; return NULL; }
@@ -37768,6 +37795,7 @@ static ray_t* in_lambda_sub(in_lambda_sub_t* c, ray_t* e, int depth) {
 /* Can the argument `a` not raise, by its form alone: a constant, a quoted
  * form, or a name the query binds (a column of `tbl`, a local, a global)? */
 static bool in_lambda_arg_safe(ray_t* a, ray_t* tbl) {
+    a = query_value_atom(a);
     if (!a) return false;
     if (a->type == -RAY_SYM) {
         if (a->attrs & ATTR_QUOTED) return true;
@@ -38068,6 +38096,7 @@ static ray_t* query_in_twins_walk(ray_t* dict, ray_t* tbl, bool update) {
         int n = 0;
         bool seen = g_in_big_seen;
         g_in_twin_rows = false;
+        g_in_twin_at = i;
         ray_t* w = in_lambda_walk(((ray_t**)ray_data(vals))[i], tbl, &n, 0, false);
         if (RAY_UNLIKELY(g_in_twin_big)) {       /* no atom around it */
             if (w && RAY_IS_ERR(w)) ray_error_free(w); else if (w) ray_release(w);
@@ -38100,7 +38129,12 @@ static ray_t* query_in_twins_walk(ray_t* dict, ray_t* tbl, bool update) {
 static ray_t* query_in_twins(ray_t* dict, ray_t* tbl, bool update, in_left_t* left) {
     g_in_twin_big = g_in_big_seen = false;
     g_in_old_outs = 0;
+    ray_t* outs = g_in_twin_outs;
+    g_in_twin_outs = ray_dict_keys(dict);
+    int64_t at = g_in_twin_at;
     ray_t* r = query_in_twins_walk(dict, tbl, update);
+    g_in_twin_outs = outs;
+    g_in_twin_at = at;
     *left = (in_left_t){ g_in_big_seen, g_in_old_outs };
     g_in_twin_big = g_in_big_seen = false;
     return r;
@@ -38287,6 +38321,8 @@ static ray_t* in_by_one_pass(ray_t* e, ray_t* tw, ray_t* tbl) {
     /* the atom: a literal, not null, of the column's type, or a number
      * on a column of numbers, which == compares as in does: exactly, and
      * -0.0 with 0.0 */
+    ray_t* text = a;
+    a = query_value_atom(a);
     if (!a || RAY_IS_ERR(a) || !ray_is_atom(a) || ray_atom_is_null_fn(a)) return NULL;
     bool num_col = m.type == RAY_I64 || m.type == RAY_I32 || m.type == RAY_I16 || m.type == RAY_F64;
     bool num_atom = a->type == -RAY_I64 || a->type == -RAY_I32 || a->type == -RAY_I16 || a->type == -RAY_F64;
@@ -38319,7 +38355,7 @@ static ray_t* in_by_one_pass(ray_t* e, ray_t* tw, ray_t* tbl) {
     ray_t* fo = ray_fn_unary("in", RAY_FN_NONE, pf);
     ray_t* eh = fo && !RAY_IS_ERR(fo) ? ray_sym(eq_id) : NULL;
     ray_t* sh = eh && !RAY_IS_ERR(eh) ? ray_sym(sum_id) : NULL;
-    ray_t* eq = !sh || RAY_IS_ERR(sh) ? NULL : cnt ? (ray_retain(c), c) : in_by_list(eh, c, a);
+    ray_t* eq = !sh || RAY_IS_ERR(sh) ? NULL : cnt ? (ray_retain(c), c) : in_by_list(eh, c, text);
     ray_t* ss = eq && !RAY_IS_ERR(eq) ? in_by_list(sh, eq, NULL) : NULL;
     ray_t* out = ss && !RAY_IS_ERR(ss) ? in_by_list(fo, ss, NULL) : NULL;
     ray_t* err = !fo || RAY_IS_ERR(fo) ? fo : !eh || RAY_IS_ERR(eh) ? eh : !sh || RAY_IS_ERR(sh) ? sh :
@@ -38636,7 +38672,12 @@ static ray_t* query_in_by(ray_t* dict, ray_t* tbl) {
     g_in_by_where = dict_get(dict, "where");
     g_in_by_dict = dict;
     g_in_by_rows = -1;
+    ray_t* outs = g_in_twin_outs;
+    g_in_twin_outs = ray_dict_keys(dict);
+    int64_t at = g_in_twin_at;
     ray_t* r = query_in_by_impl(dict, tbl);
+    g_in_twin_outs = outs;
+    g_in_twin_at = at;
     if (g_in_by_rows == 2) {          /* the where: ran out of memory */
         if (r && !RAY_IS_ERR(r)) ray_release(r);
         else if (r) ray_error_free(r);
@@ -38665,6 +38706,7 @@ static ray_t* query_in_by_impl(ray_t* dict, ray_t* tbl) {
         }
         int n = 0;
         ray_t* v = ((ray_t**)ray_data(vals))[i];
+        g_in_twin_at = i;
         int wraps = in_by_wraps(v, tbl);
         if (wraps < 0) { ray_release(one); if (engine) ray_release(engine); return ray_error("oom", NULL); }
         ray_t* w = in_by_walk(v, tbl, wraps ? one : NULL, &n, 0);
