@@ -1,0 +1,77 @@
+;; Each operator whose plan holds as many nodes as the caller names keys or
+;; columns, swept across the sizes where a graph grows: it answers at each
+;; of them (#2269).
+(set N [2045 2046 2047 2048 4094 4095 4096 4097])
+(set P (table [k p v t] (list [1 2] ['x 'y] [10 20] [1 2])))
+(set L (table [k w t] (list [1 2] [5 6] [1 2])))
+(set ks (fn [n] (take ['k] n)))
+(set C (fn [e] (at e 'code)))
+;; the answers, or the code of an error, over the sweep
+(set over (fn [f] (distinct (map (fn [n] (try (f n) C)) N))))
+(over (fn [n] (count (inner-join P L (ks n))))) -- [2]
+(over (fn [n] (count (left-join P L (ks n))))) -- [2]
+(over (fn [n] (count (anti-join P L (ks n))))) -- [0]
+(over (fn [n] (count (asof-join (concat (ks n) ['t]) P L)))) -- [2]
+(over (fn [n] (count (pivot P (ks n) 'p 'v (fn [x] (sum x)))))) -- [2]
+;; pivot with a builtin aggregate has a limit of its own on the keys
+(all (in (over (fn [n] (try (count (pivot P (ks n) 'p 'v sum)) (fn [e] (if (== (at e 'code) 'limit) 2 -1))))) [2])) -- true
+;; the window join
+(set iv (list [0 1] [1 2]))
+(set wj (fn [n] (count (eval (parse (format "(window-join [%t] iv P L {m: (max w)})" (fold concat "" (map (fn [j] "k ") (til n)))))))))
+(wj 1) -- 2
+(over wj) -- [2]
+
+;; helpers whose bodies need a larger plan, beside an effect in an output,
+;; a where:, a dict clause, from: or a nested query: the query answers and the
+;; effect runs once
+(set u (table [v k] (list [1 2 1024] [1 1 2])))
+(set w (fn [n] (if (== n 0) "v" (do (let y (w (- n 1))) (format "(+ % %)" y y)))))
+(set hc (eval (parse (format "(fn [v] %)" (w 11)))))
+(set n 0)
+(set e1 (fn [x] (set n (+ n 1)) x))
+(at (select {a: (sum (hc v)) b: (sum (hc k)) c: (max (hc v)) d: (max (hc k)) from: u by: {g: k}}) 'c) -- [4096 2097152]
+(at (select {a: (sum (hc v)) b: (sum (hc k)) c: (max (hc v)) d: (max (hc k)) from: u by: {g: (e1 k)}}) 'c) -- [4096 2097152]
+n -- 1
+(at (select {a: (sum (hc v)) b: (sum (hc k)) c: (max (hc v)) d: (max (hc k)) from: u by: {g: (do (set n (+ n 1)) k)}}) 'c) -- [4096 2097152]
+n -- 2
+(at (select {a: (hc v) b: (hc k) c: (hc v) d: (hc k) e: (e1 v) from: u where: (> v 1)}) 'd) -- [2048 4096]
+n -- 3
+(at (select {a: (hc v) b: (hc k) c: (hc v) d: (hc k) from: (e1 u) where: (> v 1)}) 'd) -- [2048 4096]
+n -- 4
+(at (select {a: (hc v) b: (hc k) c: (hc v) d: (hc k) from: (select {v: v k: (e1 k) from: u}) where: (> v 1)}) 'd) -- [2048 4096]
+n -- 5
+(at (select {a: (hc v) b: (hc k) c: (hc v) d: (hc k) from: u where: (> (e1 v) 1)}) 'd) -- [2048 4096]
+n -- 6
+
+;; helpers that call helpers, 4, 6 and 8 deep, in 2 to 128 outputs
+(set t (table [v g] (list [1 2 3 4] [1 1 2 2])))
+(set one (fn [x] (+ (* x 2) (- x 1))))
+(set d1 (fn [x] (+ (one x) (one (+ x 1)))))
+(set d2 (fn [x] (+ (d1 x) (d1 (+ x 1)))))
+(set d3 (fn [x] (+ (d2 x) (d2 (+ x 1)))))
+(set d4 (fn [x] (+ (d3 x) (d3 (+ x 1)))))
+(set d5 (fn [x] (+ (d4 x) (d4 (+ x 1)))))
+(set d6 (fn [x] (+ (d5 x) (d5 (+ x 1)))))
+(set d7 (fn [x] (+ (d6 x) (d6 (+ x 1)))))
+(set d8 (fn [x] (+ (d7 x) (d7 (+ x 1)))))
+;; the last of n outputs e
+(set of (fn [m e s] (at (eval (parse (format "(select {% from: t %})" (fold concat "" (map (fn [j] (format "a%: % " j e)) (til m))) s))) (as 'SYM (format "a%" (- m 1))))))
+(of 32 "(sum (d4 v))" "by: g") -- [304 496]
+(of 64 "(sum (d4 v))" "by: g") -- [304 496]
+(of 64 "(+ (sum (d4 v)) 1)" "by: g") -- [305 497]
+(of 32 "(sum (d6 v))" "by: g") -- [1600 2368]
+(of 4 "(sum (d8 v))" "by: g") -- [7936 11008]
+(of 128 "(sum (d4 v))" "by: g") !- limit
+(of 20 "(d5 v)" "") -- [304 400 496 592]
+(of 32 "(d4 v)" "where: (> v 1)") -- [176 224 272]
+(of 64 "(d4 v)" "where: (> v 1)") -- [176 224 272]
+(of 128 "(d4 v)" "where: (> v 1)") -- [176 224 272]
+(of 32 "(d6 v)" "where: (> v 1)") -- [896 1088 1280]
+(of 2 "(d8 v)" "where: (> v 1)") -- [4352 5120 5888]
+;; an effect runs as often as it does beside 64 small outputs
+(set n 0)
+(of 64 "v" "z: (e1 v)") -- [1 2 3 4]
+(set once n)
+(set n 0)
+(of 64 "(d4 v)" "z: (e1 v)") -- [128 176 224 272]
+(== n once) -- true

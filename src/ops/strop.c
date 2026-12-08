@@ -278,7 +278,7 @@ static ray_t* string_unary_fn(ray_t* x, uint16_t opcode,
         return ray_error("type", "string transform: expected string or symbol, got %s", ray_type_name(x->type));
     }
 
-    ray_graph_t* g = ray_graph_new(NULL);
+    ray_graph_t* g = ray_graph_new_small(NULL);
     if (!g) return ray_error("oom", NULL);
     ray_op_t* in = ray_graph_input_vec(g, x);
     ray_op_t* op = in ? ctor(g, in) : NULL;
@@ -441,7 +441,7 @@ static ray_t* substr_impl(ray_t* str, ray_t* start, ray_t* len) {
         ray_op_t* s = const_node_from_obj(g, start);
         ray_op_t* l = const_node_from_obj(g, len);
         ray_op_t* op = (s && l) ? ray_substr(g, prev, s, l) : NULL;
-        if (!op) { ray_release(own); return ray_error("oom", NULL); }
+        if (!op) { ray_t* err = ray_graph_take_err(g); ray_release(own); return err; }
         RAY_LAZY_OP(own) = op;
         return own;
     }
@@ -451,7 +451,7 @@ static ray_t* substr_impl(ray_t* str, ray_t* start, ray_t* len) {
 
     if (!ray_is_vec(str) || (str->type != RAY_STR && str->type != RAY_SYM))
         return ray_error("type", "substr: expected string or symbol, got %s", ray_type_name(str->type));
-    ray_graph_t* g = ray_graph_new(NULL);
+    ray_graph_t* g = ray_graph_new_small(NULL);
     if (!g) return ray_error("oom", NULL);
     ray_op_t* in = ray_graph_input_vec(g, str);
     ray_op_t* s = const_node_from_obj(g, start);
@@ -544,7 +544,7 @@ ray_t* ray_replace_fn(ray_t** args, int64_t n) {
         ray_op_t* f = const_node_from_obj(g, from);
         ray_op_t* t = const_node_from_obj(g, to);
         ray_op_t* op = (f && t) ? ray_replace(g, prev, f, t) : NULL;
-        if (!op) { ray_release(own); return ray_error("oom", NULL); }
+        if (!op) { ray_t* err = ray_graph_take_err(g); ray_release(own); return err; }
         RAY_LAZY_OP(own) = op;
         return own;
     }
@@ -554,7 +554,7 @@ ray_t* ray_replace_fn(ray_t** args, int64_t n) {
 
     if (!ray_is_vec(str) || (str->type != RAY_STR && str->type != RAY_SYM))
         return ray_error("type", "replace: expected string or symbol, got %s", ray_type_name(str->type));
-    ray_graph_t* g = ray_graph_new(NULL);
+    ray_graph_t* g = ray_graph_new_small(NULL);
     if (!g) return ray_error("oom", NULL);
     ray_op_t* in = ray_graph_input_vec(g, str);
     ray_op_t* f = const_node_from_obj(g, from);
@@ -746,7 +746,7 @@ static ray_t* str_find_impl(ray_t* hay, ray_t* pattern) {
         }
         ray_op_t* p = const_node_from_obj(g, pattern);
         ray_op_t* op = p ? ray_str_find_op(g, prev, p) : NULL;
-        if (!op) { ray_release(own); return ray_error("oom", NULL); }
+        if (!op) { ray_t* err = ray_graph_take_err(g); ray_release(own); return err; }
         RAY_LAZY_OP(own) = op;
         return own;
     }

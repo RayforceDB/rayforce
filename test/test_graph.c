@@ -26,8 +26,15 @@
 #include <rayforce.h>
 #include "mem/heap.h"
 #include "ops/ops.h"
+#include "ops/opt.h"
+#include "lang/internal.h"
 #include <string.h>
 #include <math.h>
+#if defined(__linux__)
+#include <stdio.h>
+#include <sys/resource.h>
+#include <unistd.h>
+#endif
 
 /* --------------------------------------------------------------------------
  * Helper: create a test table with columns id1(I64), v1(I64), v3(F64)
@@ -94,6 +101,215 @@ static test_result_t test_scan_sum(void) {
 /* --------------------------------------------------------------------------
  * Test: scan + filter + count
  * -------------------------------------------------------------------------- */
+
+/* A graph's nodes never move: each time it grows, up to the most it holds,
+ * the array and every node a caller kept are where they were.  One more is
+ * the limit error (#2269). */
+static test_result_t test_node_room(void) {
+    ray_heap_init();
+    ray_t* tbl = make_test_table();
+    TEST_ASSERT_NOT_NULL(tbl);
+    ray_graph_t* g = ray_graph_new(tbl);
+    TEST_ASSERT_NOT_NULL(g);
+    ray_op_t* nodes = g->nodes;
+    uint32_t init = g->node_cap, max = g->node_max;
+    TEST_ASSERT_TRUE(max > init);
+    ray_op_t* kept[32];
+    uint32_t ids[32], n = 0;
+    kept[n] = ray_scan(g, "v1");
+    TEST_ASSERT_NOT_NULL(kept[0]);
+    ids[n++] = kept[0]->id;
+    while (g->node_count < max) {
+        uint32_t cap = g->node_cap;
+        ray_op_t* op = ray_neg(g, kept[0]);
+        TEST_ASSERT_NOT_NULL(op);
+        if (g->node_cap == cap) continue;
+        TEST_ASSERT_TRUE(n < 32);
+        kept[n] = op;
+        ids[n++] = op->id;
+        TEST_ASSERT_EQ_PTR(g->nodes, nodes);
+        for (uint32_t i = 0; i < n; i++) {
+            TEST_ASSERT_EQ_PTR(kept[i], &g->nodes[ids[i]]);
+            TEST_ASSERT_EQ_U(kept[i]->id, ids[i]);
+            TEST_ASSERT_EQ_I(kept[i]->opcode, i ? OP_NEG : OP_SCAN);
+        }
+    }
+    TEST_ASSERT_TRUE(n > 2);
+    TEST_ASSERT_NULL(g->compile_err);
+    TEST_ASSERT_NULL(ray_neg(g, kept[0]));
+    TEST_ASSERT_NULL(ray_const_i64(g, 1));
+    TEST_ASSERT_EQ_PTR(g->nodes, nodes);
+    TEST_ASSERT_EQ_U(g->node_count, max);
+    ray_t* err = ray_graph_free_err(g, "oom", NULL);   /* the graph's own error */
+    TEST_ASSERT_STR_EQ(ray_err_code(err), "limit");
+    ray_error_free(err);
+
+    /* the next graphs start small again, more at once than are kept */
+    ray_graph_t* gs[20];
+    for (int round = 0; round < 2; round++) {
+        for (int i = 0; i < 20; i++) {
+            gs[i] = ray_graph_new(tbl);
+            TEST_ASSERT_NOT_NULL(gs[i]);
+            TEST_ASSERT_EQ_U(gs[i]->node_cap, init);
+            TEST_ASSERT_EQ_U(gs[i]->node_count, 0);
+            for (int k = 0; k < i; k++) TEST_ASSERT_TRUE(gs[k]->nodes != gs[i]->nodes);
+            TEST_ASSERT_NOT_NULL(ray_scan(gs[i], "v1"));
+        }
+        for (int i = 0; i < 20; i++) ray_graph_free(gs[i]);
+    }
+    ray_release(tbl);
+    ray_sym_destroy();
+    ray_heap_destroy();
+    PASS();
+}
+
+#if defined(__linux__)
+/* With little address space left (ulimit -v) an array takes a small part of
+ * it, and with none the array is a block of the heap that does not grow. */
+static test_result_t test_node_little_space(void) {
+    ray_heap_init();
+    (void)ray_sym_init();
+    ray_graph_nodes_clear();
+    unsigned long pages = 0;
+    FILE* f = fopen("/proc/self/statm", "r");
+    TEST_ASSERT_NOT_NULL(f);
+    int got = fscanf(f, "%lu", &pages);
+    fclose(f);
+    TEST_ASSERT_EQ_I(got, 1);
+    struct rlimit was, lim;
+    TEST_ASSERT_EQ_I(getrlimit(RLIMIT_AS, &was), 0);
+    if (was.rlim_cur != RLIM_INFINITY) SKIP("the process has a limit already");
+    size_t now = pages * (size_t)sysconf(_SC_PAGESIZE);
+    size_t left[2] = { (size_t)200 << 20, 0 };
+    ray_graph_t* g[2] = { NULL, NULL };
+    int set = 0;
+    for (int i = 0; i < 2; i++) {
+        lim = was;
+        lim.rlim_cur = now + left[i];
+        set += setrlimit(RLIMIT_AS, &lim) == 0;
+        g[i] = ray_graph_new(NULL);
+        set += setrlimit(RLIMIT_AS, &was) == 0;
+    }
+    TEST_ASSERT_EQ_I(set, 4);
+    TEST_ASSERT_NOT_NULL(g[0]);
+    TEST_ASSERT_NOT_NULL(g[1]);
+
+    /* 1,000 lazy values alive at once: each a block of the heap */
+    ray_t* v = ray_vec_new(RAY_I64, 3);
+    for (int64_t i = 0; i < 3; i++) v = ray_vec_append(v, &i);
+    TEST_ASSERT_FALSE(RAY_IS_ERR(v));
+    ray_t* lazy[1000];
+    int ok = 0;
+    lim = was;
+    lim.rlim_cur = now + ((size_t)400 << 20);
+    set += setrlimit(RLIMIT_AS, &lim) == 0;
+    for (int i = 0; i < 1000; i++) {
+        lazy[i] = ray_reverse_fn(v);
+        ok += lazy[i] && !RAY_IS_ERR(lazy[i]) && ray_is_lazy(lazy[i]) &&
+              RAY_LAZY_GRAPH(lazy[i])->node_max == RAY_LAZY_GRAPH(lazy[i])->node_cap;
+    }
+    set += setrlimit(RLIMIT_AS, &was) == 0;
+    TEST_ASSERT_EQ_I(set, 6);
+    TEST_ASSERT_EQ_I(ok, 1000);
+    for (int i = 0; i < 1000; i++) ray_release(lazy[i]);
+    ray_release(v);
+
+    TEST_ASSERT_TRUE(g[0]->node_max > g[0]->node_cap);
+    TEST_ASSERT_TRUE((size_t)g[0]->node_max * sizeof(ray_op_t) <= left[0] / 16);
+    TEST_ASSERT_EQ_U(g[1]->node_max, g[1]->node_cap);
+    for (int i = 0; i < 2; i++) {
+        ray_op_t* nodes = g[i]->nodes;
+        while (g[i]->node_count < g[i]->node_max) TEST_ASSERT_NOT_NULL(ray_const_i64(g[i], 1));
+        TEST_ASSERT_NULL(ray_const_i64(g[i], 1));
+        TEST_ASSERT_EQ_PTR(g[i]->nodes, nodes);
+        ray_t* err = ray_graph_free_err(g[i], "oom", NULL);
+        TEST_ASSERT_STR_EQ(ray_err_code(err), "limit");
+        ray_error_free(err);
+    }
+    ray_sym_destroy();
+    ray_heap_destroy();
+    PASS();
+}
+#endif
+
+/* find_ext on a graph of many extended nodes answers what a search from the
+ * start does, also after the optimizer added some for older nodes (#2284). */
+static test_result_t test_find_ext_many(void) {
+    ray_heap_init();
+    ray_t* tbl = make_test_table();
+    ray_graph_t* g = ray_graph_new(tbl);
+    TEST_ASSERT_NOT_NULL(g);
+    ray_op_t* sum = ray_scan(g, "v1");
+    for (int i = 0; i < 100; i++) sum = ray_add(g, sum, ray_neg(g, ray_const_i64(g, i)));
+    TEST_ASSERT_NOT_NULL(sum);
+    for (int round = 0; round < 2; round++) {
+        uint32_t last = 0;
+        bool ordered = true;
+        TEST_ASSERT_TRUE(g->ext_count > 100);
+        for (uint32_t i = 0; i < g->ext_count; i++) {
+            ordered = ordered && g->ext_nodes[i]->base.id >= last;
+            last = g->ext_nodes[i]->base.id;
+        }
+        TEST_ASSERT_EQ_I(ordered, round == 0);
+        for (uint32_t id = 0; id < g->node_count + 2; id++) {
+            ray_op_ext_t* want = NULL;
+            for (uint32_t i = 0; i < g->ext_count && !want; i++)
+                if (g->ext_nodes[i]->base.id == id) want = g->ext_nodes[i];
+            TEST_ASSERT_EQ_PTR(find_ext(g, id), want);
+        }
+        if (round == 0) TEST_ASSERT_NOT_NULL(ray_optimize(g, sum));
+    }
+    ray_graph_free(g);
+    ray_release(tbl);
+    ray_sym_destroy();
+    ray_heap_destroy();
+    PASS();
+}
+
+/* A lazy chain with no room for another step answers limit, for each kind
+ * of step, and leaves the handle as it was (#2269).  Run, a chain that long
+ * is the limit error too. */
+static test_result_t test_lazy_full(void) {
+    ray_heap_init();
+    (void)ray_sym_init();
+    ray_t* v = ray_vec_new(RAY_STR, 2);
+    v = ray_str_vec_append(v, "abc", 3);
+    v = ray_str_vec_append(v, "b", 1);
+    TEST_ASSERT_FALSE(RAY_IS_ERR(v));
+    ray_graph_t* g = ray_graph_new(NULL);
+    TEST_ASSERT_NOT_NULL(g);
+    uint32_t cap = g->node_cap, max = g->node_max;
+    g->node_max = cap;                           /* full at its first size */
+    ray_t* lazy = ray_lazy_wrap(g, ray_graph_input_vec(g, v));
+    TEST_ASSERT_FALSE(RAY_IS_ERR(lazy));
+    while (g->node_count < cap) {
+        ray_t* next = ray_lazy_append(lazy, OP_REVERSE);
+        TEST_ASSERT_TRUE(next == lazy);
+        ray_release(next);                       /* the append retained it */
+    }
+    ray_t* pat = ray_str("b", 1);
+    ray_t* one = ray_i64(1);
+    ray_t* errs[] = { ray_lazy_append(lazy, OP_REVERSE), ray_lazy_append_param(lazy, OP_MCOUNT, 2),
+                      ray_substr_fn((ray_t*[]){ lazy, one, one }, 3),
+                      ray_replace_fn((ray_t*[]){ lazy, pat, pat }, 3) };
+    for (size_t i = 0; i < sizeof errs / sizeof *errs; i++) {
+        TEST_ASSERT_TRUE(RAY_IS_ERR(errs[i]));
+        TEST_ASSERT_STR_EQ(ray_err_code(errs[i]), "limit");
+        ray_error_free(errs[i]);
+    }
+    TEST_ASSERT_EQ_U(g->node_count, cap);
+    g->node_max = max;
+    ray_t* r = ray_lazy_materialize(lazy);
+    TEST_ASSERT_TRUE(RAY_IS_ERR(r));
+    TEST_ASSERT_STR_EQ(ray_err_code(r), "limit");
+    ray_error_free(r);
+    ray_release(pat);
+    ray_release(one);
+    ray_release(v);
+    ray_sym_destroy();
+    ray_heap_destroy();
+    PASS();
+}
 
 static test_result_t test_filter_count(void) {
     ray_heap_init();
@@ -633,6 +849,12 @@ static test_result_t test_group_affine_agg_input(void) {
 const test_entry_t graph_entries[] = {
     { "graph/lifecycle", test_graph_lifecycle, NULL, NULL },
     { "graph/scan_sum", test_scan_sum, NULL, NULL },
+    { "graph/node_room", test_node_room, NULL, NULL },
+#if defined(__linux__)
+    { "graph/node_little_space", test_node_little_space, NULL, NULL },
+#endif
+    { "graph/find_ext_many", test_find_ext_many, NULL, NULL },
+    { "graph/lazy_full", test_lazy_full, NULL, NULL },
     { "graph/filter_count", test_filter_count, NULL, NULL },
     { "graph/arithmetic", test_arithmetic, NULL, NULL },
     { "graph/group_sum", test_group_sum, NULL, NULL },

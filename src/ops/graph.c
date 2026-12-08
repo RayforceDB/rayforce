@@ -37,7 +37,74 @@
  * Graph allocation helpers
  * -------------------------------------------------------------------------- */
 
+/* The nodes a graph holds.  A builder's caller keeps the node it was given
+ * (ray_select_op(g, root, ...) after the outputs are built), so the array
+ * never moves: it has address space for GRAPH_MAX_CAP nodes, memory for
+ * GRAPH_INIT_CAP, and grows in place.  A plan that needs more than it can
+ * hold raises limit (#2269). */
 #define GRAPH_INIT_CAP 4096
+#if defined(RAY_OS_WASM)
+#define GRAPH_MAX_CAP   (1u << 17)  /* reserving takes the memory here */
+#define GRAPH_AS_SHARE  1
+#else
+#define GRAPH_MAX_CAP   (1u << 22)
+#define GRAPH_AS_SHARE  16
+#endif
+
+/* Arrays of graphs that were freed, kept for the next ones: a query makes no
+ * system call for its nodes.  Each has GRAPH_MAX_CAP nodes of address space
+ * and GRAPH_INIT_CAP of memory; a graph that grew gives its array back. */
+#define GRAPH_KEEP 8
+static RAY_TLS ray_op_t* t_nodes[GRAPH_KEEP];
+static RAY_TLS uint32_t  t_nodes_n;
+
+static bool graph_nodes_heap(ray_graph_t* g) {
+    g->nodes = (ray_op_t*)ray_alloc_raw(GRAPH_INIT_CAP * sizeof(ray_op_t));
+    g->node_max = GRAPH_INIT_CAP;
+    return g->nodes != NULL;
+}
+
+/* A process may have little address space (ulimit -v), and queries nest: an
+ * array takes at most 1/GRAPH_AS_SHARE of what is left, so the stack and the
+ * heap have room to grow.  With less than that for any, or no memory for it,
+ * the array is a block of the heap, as a small graph's is: node_max is
+ * GRAPH_INIT_CAP and it does not grow. */
+__attribute__((noinline, cold))
+static bool graph_nodes_reserve(ray_graph_t* g) {
+    for (uint32_t max = GRAPH_MAX_CAP; max > GRAPH_INIT_CAP; max /= 4) {
+        size_t size = (size_t)max * sizeof(ray_op_t);
+        if (GRAPH_AS_SHARE > 1) {
+            void* room = ray_vm_reserve(size * GRAPH_AS_SHARE);
+            if (!room) continue;
+            ray_vm_unreserve(room, size * GRAPH_AS_SHARE, 0);
+        }
+        ray_op_t* nodes = (ray_op_t*)ray_vm_reserve(size);
+        if (!nodes) continue;
+        if (!ray_vm_commit(nodes, 0, GRAPH_INIT_CAP * sizeof(ray_op_t))) {
+            ray_vm_unreserve(nodes, size, 0);
+            break;
+        }
+        g->nodes = nodes;
+        g->node_max = max;
+        return true;
+    }
+    return graph_nodes_heap(g);
+}
+
+static void graph_nodes_free(ray_graph_t* g) {
+    if (RAY_LIKELY(g->node_cap == GRAPH_INIT_CAP && g->node_max == GRAPH_MAX_CAP && t_nodes_n < GRAPH_KEEP)) {
+        t_nodes[t_nodes_n++] = g->nodes;
+        return;
+    }
+    if (g->node_max == GRAPH_INIT_CAP) { ray_free_raw(g->nodes); return; }
+    ray_vm_unreserve(g->nodes, (size_t)g->node_max * sizeof(ray_op_t), (size_t)g->node_cap * sizeof(ray_op_t));
+}
+
+/* This thread's kept arrays go with its heap (src/mem/heap.c). */
+void ray_graph_nodes_clear(void) {
+    while (t_nodes_n)
+        ray_vm_unreserve(t_nodes[--t_nodes_n], (size_t)GRAPH_MAX_CAP * sizeof(ray_op_t), GRAPH_INIT_CAP * sizeof(ray_op_t));
+}
 
 /* Keep the first owned failure. NULL here means a known allocation failed,
  * not an unsupported lowering. Errors are not refcounted literals. */
@@ -60,27 +127,25 @@ static inline bool graph_ins_ok(ray_op_t* const* ins, uint32_t n) {
     return true;
 }
 
-/* Graph edges are stable uint32 node ids (indices into g->nodes), so a
-   realloc of g->nodes needs no pointer fixups — the former graph_fix_ptr /
-   graph_fixup_ptrs / graph_fixup_ext_ptrs machinery is gone entirely. */
-
-/* L3: node_count is uint32_t — theoretical overflow at 2^32 nodes is
-   unreachable in practice (would require ~128 GB for the nodes array). */
-ray_op_t* graph_alloc_node(ray_graph_t* g) {
-    if (g->node_count >= g->node_cap) {
-        /* H2: Overflow guard — if node_cap is already > UINT32_MAX/2,
-           doubling would wrap around to a smaller value. */
-        if (g->node_cap > UINT32_MAX / 2) {
-            graph_compile_failure(g, ray_error("limit", "graph node capacity exhausted"));
-            return NULL;
-        }
-        uint32_t new_cap = g->node_cap * 2;
-        ray_op_t* new_nodes = (ray_op_t*)ray_realloc_raw(g->nodes,
-                                                      new_cap * sizeof(ray_op_t));
-        if (!new_nodes) { graph_compile_failure(g, NULL); return NULL; }
-        g->nodes = new_nodes;
-        g->node_cap = new_cap;
+/* Twice the nodes, in place; a full graph is the limit error, recorded as a
+ * failed allocation is. */
+__attribute__((noinline, cold))
+static bool graph_grow(ray_graph_t* g) {
+    if (g->node_cap >= g->node_max) {
+        graph_compile_failure(g, ray_error("limit", "query plan holds more than %u nodes", (unsigned)g->node_max));
+        return false;
     }
+    size_t was = (size_t)g->node_cap * sizeof(ray_op_t);
+    if (!ray_vm_commit(g->nodes, was, was * 2)) { graph_compile_failure(g, NULL); return false; }
+    g->node_cap *= 2;
+    return true;
+}
+static inline bool graph_has_room(ray_graph_t* g) {
+    return RAY_LIKELY(g->node_count < g->node_cap) || graph_grow(g);
+}
+
+ray_op_t* graph_alloc_node(ray_graph_t* g) {
+    if (!graph_has_room(g)) return NULL;
     ray_op_t* n = &g->nodes[g->node_count];
     memset(n, 0, sizeof(ray_op_t));
     n->id = g->node_count;
@@ -97,23 +162,7 @@ ray_op_ext_t* graph_alloc_ext_node_ex(ray_graph_t* g, size_t extra) {
     ext->third_in = RAY_OP_NONE;
 
     /* Also add a placeholder in the nodes array for ID tracking */
-    if (g->node_count >= g->node_cap) {
-        if (g->node_cap > UINT32_MAX / 2) {
-            ray_free_raw(ext);
-            graph_compile_failure(g, ray_error("limit", "graph node capacity exhausted"));
-            return NULL;
-        }
-        uint32_t new_cap = g->node_cap * 2;
-        ray_op_t* new_nodes = (ray_op_t*)ray_realloc_raw(g->nodes,
-                                                      new_cap * sizeof(ray_op_t));
-        if (!new_nodes) {
-            ray_free_raw(ext);
-            graph_compile_failure(g, NULL);
-            return NULL;
-        }
-        g->nodes = new_nodes;
-        g->node_cap = new_cap;
-    }
+    if (!graph_has_room(g)) { ray_free_raw(ext); return NULL; }
     ext->base.id = g->node_count;
     /* H4: Do NOT copy ext->base to nodes[] here — the caller fills in
        fields first and then syncs via g->nodes[ext->base.id] = ext->base. */
@@ -158,12 +207,16 @@ static ray_op_ext_t* graph_alloc_ext_node(ray_graph_t* g) {
  * ray_graph_new / ray_graph_free
  * -------------------------------------------------------------------------- */
 
-ray_graph_t* ray_graph_new(ray_t* tbl) {
+static ray_graph_t* graph_new(ray_t* tbl, bool small) {
     ray_graph_t* g = (ray_graph_t*)ray_calloc_raw(sizeof(ray_graph_t));
     if (!g) return NULL;
 
-    g->nodes = (ray_op_t*)ray_alloc_raw(GRAPH_INIT_CAP * sizeof(ray_op_t));
-    if (!g->nodes) { ray_free_raw(g); return NULL; }
+    if (small) {
+        if (!graph_nodes_heap(g)) { ray_free_raw(g); return NULL; }
+    } else if (RAY_LIKELY(t_nodes_n)) {
+        g->nodes = t_nodes[--t_nodes_n];
+        g->node_max = GRAPH_MAX_CAP;
+    } else if (!graph_nodes_reserve(g)) { ray_free_raw(g); return NULL; }
     g->node_cap = GRAPH_INIT_CAP;
     g->node_count = 0;
     g->table = tbl;
@@ -183,6 +236,22 @@ ray_graph_t* ray_graph_new(ray_t* tbl) {
     g->cexpr_env_top = 0;  /* compile-time lambda/let env, initially empty */
 
     return g;
+}
+
+ray_graph_t* ray_graph_new(ray_t* tbl) { return graph_new(tbl, false); }
+ray_graph_t* ray_graph_new_small(ray_t* tbl) { return graph_new(tbl, true); }
+
+ray_t* ray_graph_take_err(ray_graph_t* g) {
+    ray_t* err = g->compile_err;
+    g->compile_err = NULL;
+    return err ? err : ray_error("oom", NULL);
+}
+
+ray_t* ray_graph_free_err(ray_graph_t* g, const char* code, const char* msg) {
+    ray_t* err = g->compile_err;
+    g->compile_err = NULL;
+    ray_graph_free(g);
+    return err ? err : msg ? ray_error(code, "%s", msg) : ray_error(code, NULL);
 }
 
 void ray_graph_free(ray_graph_t* g) {
@@ -234,7 +303,7 @@ void ray_graph_free(ray_graph_t* g) {
     }
     ray_free_raw(g->ext_nodes);
 
-    ray_free_raw(g->nodes);
+    graph_nodes_free(g);
     if (g->table) ray_release(g->table);
 
     /* Release table registry */
@@ -428,12 +497,11 @@ ray_op_t* ray_const_table(ray_graph_t* g, ray_t* tbl) {
 
 static ray_op_t* make_unary(ray_graph_t* g, uint16_t opcode, ray_op_t* a, int8_t out_type) {
     if (!a) return NULL;   /* an input that failed to build */
-    /* Save ID before alloc — realloc may invalidate the pointer */
     uint32_t a_id = a->id;
     uint32_t est = a->est_rows;
     ray_op_t* n = graph_alloc_node(g);
     if (!n) return NULL;
-    a = &g->nodes[a_id];  /* re-resolve after potential realloc */
+    a = &g->nodes[a_id];
 
     n->opcode = opcode;
     n->arity = 1;
@@ -465,13 +533,12 @@ static ray_op_t* make_unary_param(ray_graph_t* g, uint16_t opcode, ray_op_t* a,
 
 static ray_op_t* make_binary(ray_graph_t* g, uint16_t opcode, ray_op_t* a, ray_op_t* b, int8_t out_type) {
     if (!a || !b) return NULL;   /* an input that failed to build */
-    /* Save IDs before alloc — realloc may invalidate the pointers */
     uint32_t a_id = a->id;
     uint32_t b_id = b->id;
     uint32_t est = a->est_rows > b->est_rows ? a->est_rows : b->est_rows;
     ray_op_t* n = graph_alloc_node(g);
     if (!n) return NULL;
-    a = &g->nodes[a_id];  /* re-resolve after potential realloc */
+    a = &g->nodes[a_id];
     b = &g->nodes[b_id];
 
     n->opcode = opcode;
@@ -889,7 +956,7 @@ ray_op_t* ray_if(ray_graph_t* g, ray_op_t* cond, ray_op_t* then_val, ray_op_t* e
     ray_op_ext_t* ext = graph_alloc_ext_node(g);
     if (!ext) return NULL;
 
-    /* Re-resolve after potential realloc (else_val stored as index, not pointer) */
+    /* else_val is stored as an id, not a pointer */
     cond = &g->nodes[cond_id];
     then_val = &g->nodes[then_id];
 
@@ -1502,14 +1569,12 @@ ray_op_t* ray_window_op(ray_graph_t* g, ray_op_t* table_node,
     size_t fp_sz    = (size_t)n_funcs * sizeof(int64_t);
     size_t total    = fp_off + fp_sz;
 
-    /* Save IDs before alloc — realloc may invalidate pointers */
     uint32_t table_id = table_node->id;
     uint32_t est   = table_node->est_rows;
 
     ray_op_ext_t* ext = graph_alloc_ext_node_ex(g, total);
     if (!ext) { scratch_free(ids_hdr); return NULL; }
 
-    /* Re-resolve table_node after potential realloc */
     table_node = &g->nodes[table_id];
 
     ext->base.opcode   = OP_WINDOW;
@@ -1636,7 +1701,7 @@ ray_op_t* ray_extract(ray_graph_t* g, ray_op_t* col, int64_t field) {
 
     ray_op_ext_t* ext = graph_alloc_ext_node(g);
     if (!ext) return NULL;
-    col = &g->nodes[col_id];  /* re-resolve after potential realloc */
+    col = &g->nodes[col_id];
 
     ext->base.opcode = OP_EXTRACT;
     ext->base.arity = 1;
@@ -1667,7 +1732,7 @@ ray_op_t* ray_date_trunc(ray_graph_t* g, ray_op_t* col, int64_t field) {
 
     ray_op_ext_t* ext = graph_alloc_ext_node(g);
     if (!ext) return NULL;
-    col = &g->nodes[col_id];  /* re-resolve after potential realloc */
+    col = &g->nodes[col_id];
 
     ext->base.opcode = OP_DATE_TRUNC;
     ext->base.arity = 1;
@@ -1858,7 +1923,6 @@ ray_op_t* ray_dijkstra(ray_graph_t* g, ray_op_t* src, ray_op_t* dst,
                       uint8_t max_depth) {
     if (!g || !src || !rel || !weight_col) return NULL;
 
-    /* Save IDs before alloc — realloc may invalidate the pointers */
     uint32_t src_id = src->id;
     uint32_t dst_id = dst ? dst->id : 0;
 
@@ -2018,7 +2082,6 @@ ray_op_t* ray_astar(ray_graph_t* g, ray_op_t* src, ray_op_t* dst,
     if (!g || !src || !dst || !rel || !weight_col || !lat_col || !lon_col || !node_props)
         return NULL;
 
-    /* Save IDs before alloc — realloc may invalidate the pointers */
     uint32_t src_id = src->id;
     uint32_t dst_id = dst->id;
 
@@ -2051,7 +2114,6 @@ ray_op_t* ray_k_shortest(ray_graph_t* g, ray_op_t* src, ray_op_t* dst,
                        ray_rel_t* rel, const char* weight_col, uint16_t k) {
     if (!g || !src || !dst || !rel || !weight_col || k == 0) return NULL;
 
-    /* Save IDs before alloc — realloc may invalidate the pointers */
     uint32_t src_id = src->id;
     uint32_t dst_id = dst->id;
 
@@ -2236,7 +2298,7 @@ ray_t* ray_lazy_promote(ray_t* lazy) {
         return ray_error("domain", "lazy column: name not scannable");
     memcpy(nb, ray_str_ptr(nm), nl);
     nb[nl] = '\0';                                      /* ray_scan interns strlen(name) bytes */
-    ray_graph_t* g = ray_graph_new(tbl);                /* retains tbl */
+    ray_graph_t* g = ray_graph_new_small(tbl);           /* retains tbl */
     if (!g) return ray_error("oom", NULL);
     ray_op_t* sc = ray_scan(g, nb);
     if (!sc) { ray_graph_free(g); return ray_error("oom", NULL); }
@@ -2339,7 +2401,7 @@ static ray_t* lazy_fresh(ray_t* lazy) {
     ray_t* r = NULL;
     ray_t* err = lazy_settle(lazy, &r);
     if (err) return err;
-    ray_graph_t* g = ray_graph_new(NULL);
+    ray_graph_t* g = ray_graph_new_small(NULL);
     ray_op_t* c = !g ? NULL : r->type == RAY_TABLE ? ray_const_table(g, r)
                 : ray_is_atom(r) ? ray_const_atom(g, r) : ray_const_vec(g, r);
     if (c && ray_is_vec(r)) ray_op_note_run_type(c, r->type);   /* #2064 */
@@ -2480,7 +2542,7 @@ ray_t* ray_lazy_append(ray_t* lazy, uint16_t opcode) {
     }
 
     ray_op_t* op = make_unary(g, opcode, prev, out_type);
-    if (!op) return ray_error("oom", NULL);
+    if (!op) return ray_graph_take_err(g);
     if (rt > 0) ray_op_note_run_type(op, rt);
     RAY_LAZY_OP(lazy) = op;
     /* The VM's op_call1 always releases arg after calling fn(arg).  Since
@@ -2526,7 +2588,7 @@ ray_t* ray_lazy_append_param(ray_t* lazy, uint16_t opcode, int64_t param) {
     }
 
     ray_op_t* op = make_unary_param(g, opcode, prev, out_type, param);
-    if (!op) return ray_error("oom", NULL);
+    if (!op) return ray_graph_take_err(g);
     if (rt > 0) ray_op_note_run_type(op, rt);
     RAY_LAZY_OP(lazy) = op;
     ray_retain(lazy);

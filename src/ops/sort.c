@@ -4400,7 +4400,7 @@ ray_t* ray_asc_fn(ray_t* x) {
     if (n <= 1) { ray_retain(x); return x; }
 
     /* Concrete vector: start a fresh chain. */
-    ray_graph_t* g = ray_graph_new(NULL);
+    ray_graph_t* g = ray_graph_new_small(NULL);
     if (!g) return ray_error("oom", NULL);
     ray_op_t* in = ray_graph_input_vec(g, x);
     ray_op_t* op = ray_asc_op(g, in);
@@ -4430,7 +4430,7 @@ ray_t* ray_desc_fn(ray_t* x) {
     if (n <= 1) { ray_retain(x); return x; }
 
     /* Concrete vector: start a fresh chain. */
-    ray_graph_t* g = ray_graph_new(NULL);
+    ray_graph_t* g = ray_graph_new_small(NULL);
     if (!g) return ray_error("oom", NULL);
     ray_op_t* in = ray_graph_input_vec(g, x);
     ray_op_t* op = ray_desc_op(g, in);

@@ -3309,7 +3309,7 @@ static inline __attribute__((always_inline)) ray_t* atomic_map_binary_op_c(ray_b
         }
 
         if (can_dag) {
-                ray_graph_t* g = ray_graph_new(NULL);
+                ray_graph_t* g = ray_graph_new_small(NULL);
                 if (g) {
                     /* A scalar on the left of a comparison with a vector is
                      * the mirrored comparison with the scalar on the right
@@ -3987,7 +3987,7 @@ __attribute__((noinline)) static ray_t* unary_kernel_vec(ray_unary_fn fn, ray_t*
     if ((fn == ray_floor_fn || fn == ray_ceil_fn) &&
         v->type != RAY_F64 && v->type != RAY_F32)
         return out_type == v->type ? int_vec_copy(v, len) : NULL;
-    ray_graph_t* g = ray_graph_new(NULL);
+    ray_graph_t* g = ray_graph_new_small(NULL);
     if (!g) return NULL;
     ray_op_t* in = ray_const_vec(g, v);
     /* round answers a float for an integer cell (as it does for an atom):
@@ -5001,7 +5001,7 @@ ray_t* ray_cond_rows(ray_t* mask, ray_t* then_v, ray_t* else_v) {
             return ray_error("length", "if: condition has %lld rows, %s arm has %lld",
                              (long long)len, k ? "else" : "then", (long long)a->len);
     }
-    ray_graph_t* g = ray_graph_new(NULL);
+    ray_graph_t* g = ray_graph_new_small(NULL);
     if (!g) return ray_error("oom", NULL);
     ray_op_t* ops[3] = { ray_const_vec(g, mask), NULL, NULL };
     for (int k = 0; k < 2 && ops[0]; k++)

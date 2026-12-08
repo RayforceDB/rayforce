@@ -96,6 +96,23 @@ void ray_vm_free(void* ptr, size_t size) {
     ray_sys_track_sub((int64_t)size);
 }
 
+void* ray_vm_reserve(size_t size) {
+    void* p = mmap(NULL, size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    return p == MAP_FAILED ? NULL : p;
+}
+
+bool ray_vm_commit(void* ptr, size_t was, size_t n) {
+    if (mprotect(ptr, n, PROT_READ | PROT_WRITE) != 0) return false;
+    ray_sys_track_add((int64_t)(n - was));
+    return true;
+}
+
+void ray_vm_unreserve(void* ptr, size_t size, size_t committed) {
+    if (!ptr) return;
+    munmap(ptr, size);
+    ray_sys_track_sub((int64_t)committed);
+}
+
 void* ray_vm_map_file(const char* path, size_t* out_size) {
     return ray_vm_map_file_id(path, out_size, NULL);
 }
@@ -1430,6 +1447,23 @@ void ray_vm_free(void* ptr, size_t size) {
     ray_sys_track_sub((int64_t)size);
 }
 
+void* ray_vm_reserve(size_t size) {
+    return VirtualAlloc(NULL, size, MEM_RESERVE, PAGE_READWRITE);
+}
+
+bool ray_vm_commit(void* ptr, size_t was, size_t n) {
+    if (!VirtualAlloc(ptr, n, MEM_COMMIT, PAGE_READWRITE)) return false;
+    ray_sys_track_add((int64_t)(n - was));
+    return true;
+}
+
+void ray_vm_unreserve(void* ptr, size_t size, size_t committed) {
+    (void)size;
+    if (!ptr) return;
+    VirtualFree(ptr, 0, MEM_RELEASE);
+    ray_sys_track_sub((int64_t)committed);
+}
+
 /* No file identity here: the record index never takes the shortcut. */
 void* ray_vm_map_file_id(const char* path, size_t* out_size, ray_file_id_t* id) {
     if (id) memset(id, 0, sizeof(*id));
@@ -1763,6 +1797,11 @@ void ray_vm_free(void* ptr, size_t size) {
     if (munmap(ptr, size) != 0) ray_free_raw(ptr);
     ray_sys_track_sub((int64_t)size);
 }
+
+/* ray_vm_alloc counts the whole size, so committing adds nothing */
+void* ray_vm_reserve(size_t size) { return ray_vm_alloc(size); }
+bool  ray_vm_commit(void* ptr, size_t was, size_t n) { (void)ptr; (void)was; (void)n; return true; }
+void  ray_vm_unreserve(void* ptr, size_t size, size_t committed) { (void)committed; ray_vm_free(ptr, size); }
 
 /* No file identity here: the record index never takes the shortcut. */
 void* ray_vm_map_file_id(const char* path, size_t* out_size, ray_file_id_t* id) {

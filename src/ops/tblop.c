@@ -671,25 +671,7 @@ static ray_t* pivot_fn_impl(ray_t* tbl, ray_t* index_arg, ray_t* pivot_col_name,
     if (dag_ok) {
         ray_graph_t* g = ray_graph_new(tbl);
         if (!g) { scratch_free(ic_hdr); return ray_error("oom", NULL); }
-        /* Same user-length hazard as idx_syms/icols above: heap-carve.
-         *
-         * SECOND, independent hazard uncovered by lifting the index-count
-         * cap: ray_scan() appends a node to `g`, which grows g->nodes via
-         * realloc once node_count crosses node_cap (GRAPH_INIT_CAP=4096,
-         * doubling) — moving the whole array.  Any ray_op_t* returned by an
-         * EARLIER ray_scan() call in the loop below is a pointer into the
-         * OLD (now freed) g->nodes block once a LATER call in the same
-         * loop crosses that boundary — exactly the hazard op_node's own
-         * contract warns about ("never store [a node pointer] across a
-         * node allocation; re-resolve from the id instead").  n_idx used
-         * to be capped well under 4096, so this was unreachable; a 5000+
-         * duplicated-index pivot now reaches it and segfaults inside
-         * exec_group on a garbage node id read through the stale pointer.
-         * Fix: collect each scan's stable ->id through every ray_scan call
-         * in this block, and only resolve id -> pointer in ONE pass after
-         * the LAST scan call (v_op below) — that resolve reads the FINAL
-         * g->nodes block, and nothing after it grows the graph again
-         * before ray_pivot_op consumes the pointers. */
+        /* Same user-length hazard as idx_syms/icols above: heap-carve. */
         ray_t* iids_hdr = NULL;
         ray_op_t** idx_ops = (ray_op_t**)scratch_alloc(&iids_hdr,
                 (size_t)vla_idx * (sizeof(ray_op_t*) + sizeof(uint32_t)));
@@ -708,9 +690,6 @@ static ray_t* pivot_fn_impl(ray_t* tbl, ray_t* index_arg, ray_t* pivot_col_name,
         ray_t* vs = ray_sym_str(value_col_name->i64);
         ray_op_t* v_op = (vs && p_scan) ? ray_scan(g, ray_str_ptr(vs)) : NULL;
         if (v_op) {
-            /* Resolve now: v_op (the LAST scan call above) is still fresh;
-             * idx_ops/p_op must be re-read from their ids (see comment
-             * above — their own earlier pointers may already be stale). */
             for (int64_t i = 0; i < n_idx; i++) idx_ops[i] = op_node(g, idx_ids[i]);
             ray_op_t* p_op = op_node(g, p_id);
             ray_op_t* root = ray_pivot_op(g, idx_ops, (uint32_t)n_idx, p_op, v_op, agg_op);
@@ -735,11 +714,7 @@ static ray_t* pivot_fn_impl(ray_t* tbl, ray_t* index_arg, ray_t* pivot_col_name,
     if (!g) { scratch_free(ic_hdr); return ray_error("oom", NULL); }
 
     uint32_t n_keys = (uint32_t)n_idx + 1;
-    /* Same two hazards as the DAG fast path above (user-length heap-carve
-     * + stale ray_op_t* across a reallocating ray_scan loop): collect ids
-     * through every scan call, resolve to pointers in one pass right
-     * before ray_group — val_scan below is the LAST scan call in this
-     * function, so it stays fresh without needing the id round-trip. */
+    /* user-length, as idx_syms above: heap-carve */
     ray_t* kids_hdr = NULL;
     ray_op_t** key_ops = (ray_op_t**)scratch_alloc(&kids_hdr,
             (size_t)n_keys * (sizeof(ray_op_t*) + sizeof(uint32_t)));
@@ -760,14 +735,14 @@ static ray_t* pivot_fn_impl(ray_t* tbl, ray_t* index_arg, ray_t* pivot_col_name,
     /* Value column scan for COUNT (just need a column ref for group) */
     ray_t* vs = ray_sym_str(value_col_name->i64);
     ray_op_t* val_scan = (vs && ok) ? ray_scan(g, ray_str_ptr(vs)) : NULL;
-    if (!val_scan) { scratch_free(kids_hdr); ray_graph_free(g); scratch_free(ic_hdr); return ray_error("domain", "pivot: failed to build DAG"); }
+    if (!val_scan) { scratch_free(kids_hdr); scratch_free(ic_hdr); return ray_graph_free_err(g, "domain", "pivot: failed to build DAG"); }
     for (uint32_t i = 0; i < n_keys; i++) key_ops[i] = op_node(g, key_ids[i]);
 
     uint16_t grp_agg_ops[1] = { OP_COUNT };
     ray_op_t* grp_agg_ins[1] = { val_scan };
     ray_op_t* grp_root = ray_group(g, key_ops, n_keys, grp_agg_ops, grp_agg_ins, 1);
     scratch_free(kids_hdr);
-    if (!grp_root) { ray_graph_free(g); scratch_free(ic_hdr); return ray_error("oom", NULL); }
+    if (!grp_root) { scratch_free(ic_hdr); return ray_graph_free_err(g, "oom", NULL); }
 
     ray_t* grouped = ray_execute(g, grp_root);
     ray_graph_free(g);
@@ -2445,12 +2420,12 @@ ray_t* ray_table_distinct_fn(ray_t* tbl) {
         ray_t* name_str = ray_sym_str(name_id);
         if (!name_str) { scratch_free(keys_hdr); ray_graph_free(g); return ray_error("domain", "table-distinct: column name symbol not found at index %lld", (long long)c); }
         keys[c] = ray_scan(g, ray_str_ptr(name_str));
-        if (!keys[c]) { scratch_free(keys_hdr); ray_graph_free(g); return ray_error("oom", NULL); }
+        if (!keys[c]) { scratch_free(keys_hdr); return ray_graph_free_err(g, "oom", NULL); }
     }
 
     ray_op_t* root = ray_distinct(g, keys, (uint32_t)ncols);
     scratch_free(keys_hdr);
-    if (!root) { ray_graph_free(g); return ray_error("oom", NULL); }
+    if (!root) return ray_graph_free_err(g, "oom", NULL);
 
     ray_t* result = ray_execute(g, root);
     ray_graph_free(g);

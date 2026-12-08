@@ -3744,7 +3744,7 @@ ray_t* ray_distinct_fn(ray_t* x) {
     /* Typed vector path: start a fresh lazy chain.  The DAG executor will
      * call distinct_vec_eager() when the chain is materialised. */
     if (ray_is_vec(x)) {
-        ray_graph_t* g = ray_graph_new(NULL);
+        ray_graph_t* g = ray_graph_new_small(NULL);
         if (!g) return ray_error("oom", NULL);
         ray_op_t* in = ray_graph_input_vec(g, x);
         ray_op_t* op = ray_distinct_op(g, in);
@@ -8672,7 +8672,7 @@ static inline __attribute__((always_inline)) void ts_note_start(ray_op_t* op, ra
 }
 
 static inline __attribute__((always_inline)) ray_t* ts_lazy_unary_build(ray_t* x, ray_op_t* (*ctor)(ray_graph_t*, ray_op_t*)) {
-    ray_graph_t* g = ray_graph_new(NULL);
+    ray_graph_t* g = ray_graph_new_small(NULL);
     if (!g) return ray_error("oom", NULL);
     ray_op_t* in = ray_graph_input_vec(g, x);
     ray_op_t* op = ctor(g, in);
@@ -8681,7 +8681,7 @@ static inline __attribute__((always_inline)) ray_t* ts_lazy_unary_build(ray_t* x
 }
 
 static inline __attribute__((always_inline)) ray_t* ts_lazy_moving_build(ray_t* x, uint16_t opcode, int64_t window) {
-    ray_graph_t* g = ray_graph_new(NULL);
+    ray_graph_t* g = ray_graph_new_small(NULL);
     if (!g) return ray_error("oom", NULL);
     ray_op_t* in = ray_graph_input_vec(g, x);
     ray_op_t* op = NULL;
@@ -8912,7 +8912,7 @@ ray_t* ray_reverse_fn(ray_t* x) {
     /* Typed vector path: start a fresh lazy chain.  The DAG executor will
      * call reverse_vec_eager() when the chain is materialised. */
     if (ray_is_vec(x)) {
-        ray_graph_t* g = ray_graph_new(NULL);
+        ray_graph_t* g = ray_graph_new_small(NULL);
         if (!g) return ray_error("oom", NULL);
         ray_op_t* in = ray_graph_input_vec(g, x);
         ray_op_t* op = ray_reverse_op(g, in);

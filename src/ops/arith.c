@@ -36,7 +36,7 @@ static bool arith_numeric_vec_type(int8_t t) {
 }
 
 static ray_t* arith_unary_dag_vec(ray_t* x, arith_unary_ctor ctor) {
-    ray_graph_t* g = ray_graph_new(NULL);
+    ray_graph_t* g = ray_graph_new_small(NULL);
     if (!g) return ray_error("oom", "unary math: graph alloc failed");
     ray_op_t* in = ray_const_vec(g, x);
     ray_op_t* root = in ? ctor(g, in) : NULL;

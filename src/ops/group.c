@@ -15383,8 +15383,8 @@ grp_done:
  * a TIMESPAN column here, once, whichever engine produced it.  Output columns
  * are the keys followed by the aggregates, in order.  (MEDIAN comes out of
  * ray_median_per_group_buf already typed.) */
-/* Takes the group op's id, not the op: running the group may re-plan and
- * realloc g->nodes, so a pointer into it taken before the run can dangle. */
+/* Takes the group op's id, not the op: a run that re-plans the group works on
+ * ids. */
 static ray_t* group_retag_duration_means(ray_graph_t* g, uint32_t gid, ray_t* result) {
     if (!result || RAY_IS_ERR(result) || result->type != RAY_TABLE) return result;
     ray_op_ext_t* ext = find_ext(g, gid);
@@ -16849,8 +16849,7 @@ static ray_t* exec_group_v2_exprs_run(ray_graph_t* g, ray_op_t* op, ray_t* tbl,
     if (ok) {
         /* Shadow GROUP node: original key/scan/second inputs by node,
          * expression keys and inputs replaced by scans of the synthetic
-         * columns.  Build all scans BEFORE the group node — node creation
-         * may realloc g->nodes and dangle earlier ray_op_t pointers. */
+         * columns.  Build all scans BEFORE the group node. */
         uint32_t in_ids[na];
         uint32_t key_ids[nkk];
         bool has2 = false, hask = false;
@@ -17896,9 +17895,9 @@ static ray_t* exec_group_run(ray_graph_t* g, ray_op_t* op, ray_t* tbl,
      * v2 kernels only.  A group bound for the legacy engine is re-planned
      * with each such slot as SUM over a not-null indicator of the same input
      * (SUM over BOOL emits I64), so the op is valid whichever route the group
-     * takes and no caller has to predict it.  Node creation may realloc
-     * g->nodes: work on ids, build the pointer arrays after the last new
-     * node, and return straight away (`op` itself may dangle). */
+     * takes and no caller has to predict it.  Work on
+     * ids, build the pointer arrays after the last new node, and return
+     * straight away. */
     for (uint32_t a = 0; a < ext->n_aggs; a++) {
         if (ext->agg_ops[a] != OP_COUNT_NN) continue;
         uint32_t na = ext->n_aggs, nk = ext->n_keys;
