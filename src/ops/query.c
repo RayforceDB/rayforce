@@ -88,6 +88,23 @@ static _Thread_local uint64_t g_qfa_bepoch, g_qfa_sepoch;
 static _Thread_local int64_t g_qfa_ids[QFA_N], g_qfa_let;
 static _Thread_local uint64_t g_qfa_mask;   /* bit (alias id & 63) of each alias */
 
+/* The head of a value the query writes into its own text where a name
+ * would not do (query_value_text): quote, as a function no program holds. */
+static ray_t* query_value_fn(ray_t** args, int64_t n) { return ray_quote_fn(args, n); }
+
+/* Is the call head `h` that function object? */
+static bool value_fn_head(const ray_t* h) {
+    return h && h->type == RAY_VARY && (const void*)(uintptr_t)h->i64 == (const void*)query_value_fn;
+}
+
+/* `e`, or the atom it holds when the query wrote it as such a value: a
+ * constant of the planner as the atom itself is. */
+static ray_t* query_value_atom(ray_t* e) {
+    if (!e || e->type != RAY_LIST || e->len != 2) return e;
+    ray_t** el = (ray_t**)ray_data(e);
+    return value_fn_head(el[0]) ? el[1] : e;
+}
+
 /* The form whose builtin `v` is: its name's index in qfa_names, or -1. */
 static const char* const qfa_names[] = { "if", "do", "try", "fn", "quote", "and", "or" };
 static int qfa_form_of(ray_t* v) {
@@ -4109,6 +4126,7 @@ static ray_op_t* compile_expr_dag_node(ray_graph_t* g, ray_t* expr) {
         int64_t fn_sym;
         if (head->type == -RAY_SYM) fn_sym = head->i64;
         else if (quote_call_sym(head) == ray_sym_intern("as", 2)) fn_sym = quote_call_sym(head);
+        else if (value_fn_head(head)) fn_sym = ray_sym_intern("quote", 5);
         else return NULL;
 
         /* Check for xbar */
@@ -5202,7 +5220,7 @@ static bool query_inline_pure(ray_t* expr, int depth) {
     if (expr->type != RAY_LIST || (expr->attrs & ATTR_QUOTED)) return true;
     if (!expr->len) return true;
     ray_t** es = ray_data(expr);
-    if (!es[0] || es[0]->type != -RAY_SYM) return false;
+    if (!es[0] || es[0]->type != -RAY_SYM) return value_fn_head(es[0]) && expr->len == 2;
     int64_t id = es[0]->i64;
     if (id == lead_form_ids()[LF_QUOTE]) return expr->len == 2;
     if (!query_inline_pure_builtin(id)) return false;
@@ -6753,6 +6771,7 @@ static bool key_expr_pure(ray_t* expr, int depth, key_pure_ctx_t* ctx) {
             if (!key_name_pure(id, es + 1, expr->len - 1, depth, ctx)) return false;
         }
     } else {
+        if (value_fn_head(head)) return true;
         ray_t* marked = closure_out(expr);
         if (!marked) return false;
         bool clo = ctx->clo;
@@ -25135,6 +25154,7 @@ static ray_t* rgid_build_multikey(ray_t* tbl, ray_t* result, ray_t* by_expr,
  * eagerly broadcast the column reference and skip the per-group gather
  * the chained passthrough relies on. */
 static int can_atom_broadcast(ray_t* a) {
+    a = query_value_atom(a);
     if (!a || !ray_is_atom(a)) return 0;
     if (a->type == -RAY_SYM && !(a->attrs & ATTR_QUOTED)) return 0;
     int8_t vt = (int8_t)(-a->type);
@@ -25163,6 +25183,7 @@ static int can_atom_broadcast(ray_t* a) {
  * allocate is an `oom` error, never NULL: the LIST path would answer a
  * column of another type. */
 static ray_t* atom_broadcast_vec(ray_t* a, int64_t n) {
+    a = query_value_atom(a);
     /* n == 0 is a legitimate request, not a failure: a grouped select that
      * matched no row still owes its caller a typed, empty column for every
      * literal projection.  Returning NULL here made the sole call site
@@ -27672,6 +27693,7 @@ static int collect_col_refs_walk(ray_t* expr, ray_t* tbl, int64_t* out_syms,
             !(elems[0]->attrs & ATTR_QUOTED) &&
             elems[0]->i64 == ray_sym_intern("quote", 5))
             return n;
+        if (cnt == 2 && RAY_UNLIKELY(value_fn_head(elems[0]))) return n;
         /* (select D) with a table the planner sees: D's clauses in its
          * scope, from: in the enclosing one */
         if (cnt == 2 && elems[0] && elems[0]->type == -RAY_SYM && !(elems[0]->attrs & ATTR_QUOTED) &&
@@ -27922,6 +27944,7 @@ static bool expr_reads_named_columns_only_at(ray_t* e, ray_t* tbl, int mode) {
     }
     if (e->type == RAY_LIST) {
         ray_t** el = (ray_t**)ray_data(e);
+        if (ray_len(e) == 2 && value_fn_head(el[0])) return true;   /* a value, never looked up */
         /* a quoted form names no column for collect_col_refs_set, which
          * skips it, yet its symbols may be looked up at run time */
         if (ray_len(e) == 2 && el[0] && el[0]->type == -RAY_SYM &&
@@ -28278,6 +28301,9 @@ static bool select_text_projection_ok(int64_t kid) {
 
 static bool select_sym_is(ray_t* e, const char* name, size_t len);
 static bool select_lambda_form(ray_t* e);
+/* Is the call head `h` the name quote, or the head of a value the query
+ * wrote (query_value_fn)? */
+static bool select_quote_head(ray_t* h) { return select_sym_is(h, "quote", 5) || value_fn_head(h); }
 /* `e` with every earlier output alias of this select replaced by its
  * expression (names[i] -> exprs[i]), outside let / quote / fn forms; owned.
  * For the per-symbol evaluation of a projection that reads an alias
@@ -28291,7 +28317,7 @@ static ray_t* select_inline_aliases(ray_t* e, const int64_t* names, ray_t** expr
     }
     if (e->type != RAY_LIST || e->len < 1) { ray_retain(e); return e; }
     ray_t** el = (ray_t**)ray_data(e);
-    if (select_sym_is(el[0], "let", 3) || select_sym_is(el[0], "quote", 5) || select_lambda_form(e)) { ray_retain(e); return e; }
+    if (select_sym_is(el[0], "let", 3) || select_quote_head(el[0]) || select_lambda_form(e)) { ray_retain(e); return e; }
     ray_t* out = ray_list_new(e->len);
     if (!out || RAY_IS_ERR(out)) return out ? out : ray_error("oom", NULL);
     for (int64_t i = 0; i < e->len; i++) {
@@ -28941,6 +28967,7 @@ static ray_t* select_fallback_finish_columns(ray_t* result, uint32_t* scalar_col
 }
 
 static bool select_alias_skip_form(ray_t* head) {
+    if (value_fn_head(head)) return true;
     if (!head || head->type != -RAY_SYM || (head->attrs & ATTR_QUOTED)) return false;
     ray_t* s = ray_sym_str(head->i64);
     if (!s) return false;
@@ -29422,7 +29449,7 @@ static bool select_expr_reads_col(ray_t* expr, ray_t* tbl, const int64_t* shadow
     }
     if (expr->type != RAY_LIST || expr->len < 1) return false;
     ray_t** el = (ray_t**)ray_data(expr);
-    if (select_sym_is(el[0], "quote", 5)) return false;
+    if (select_quote_head(el[0])) return false;
     if (select_lambda_form(expr)) {
         int64_t nf = ray_len(el[1]);
         ray_t* hdr = NULL;
@@ -29525,7 +29552,7 @@ static ray_t* select_where_shield_alias_literals(ray_t* e, void* vctx) {
     }
     if (e->type != RAY_LIST || e->len < 1) { ray_retain(e); return e; }
     ray_t** el = (ray_t**)ray_data(e);
-    if (select_sym_is(el[0], "quote", 5)) { ray_retain(e); return e; }
+    if (select_quote_head(el[0])) { ray_retain(e); return e; }
     return select_alias_map_list(e, 0, select_where_shield_alias_literals, c);
 }
 
@@ -29551,7 +29578,7 @@ typedef struct {
     bool   taken;    /* select_prereduce_taken: an if's arm not taken stays as written */
 } select_fallback_prereduce_ctx_t;
 
-static ray_t* query_value_literal(ray_t* v);
+static ray_t* query_value_literal(ray_t* v, ray_t* tbl, ray_t* outs);
 static ray_t* prereduce_if_taken(ray_t* expr, select_fallback_prereduce_ctx_t* c);
 static ray_t* select_fallback_prereduce(ray_t* expr, void* vctx) {
     select_fallback_prereduce_ctx_t* c = (select_fallback_prereduce_ctx_t*)vctx;
@@ -29577,7 +29604,7 @@ static ray_t* select_fallback_prereduce(ray_t* expr, void* vctx) {
         if (!a || RAY_IS_ERR(a)) return a ? a : ray_error("oom", NULL);
         v = a;
     }
-    return query_value_literal(v);
+    return query_value_literal(v, c->tbl, NULL);
 }
 
 /* An if whose condition reads an aggregate and no row column (#2179): one
@@ -29607,7 +29634,7 @@ static ray_t* prereduce_if_taken(ray_t* expr, select_fallback_prereduce_ctx_t* c
             if (out && !RAY_IS_ERR(out)) out = ray_list_append_take(out, el[0]);
             if (!out || RAY_IS_ERR(out)) { ray_release(v); return out ? out : ray_error("oom", NULL); }
         }
-        ray_t* lit = query_value_literal(v);
+        ray_t* lit = query_value_literal(v, c->tbl, NULL);
         if (!lit || RAY_IS_ERR(lit)) { ray_release(out); return lit ? lit : ray_error("oom", NULL); }
         out = ray_list_append_take(out, lit);
         ray_release(lit);
@@ -29747,7 +29774,7 @@ static ray_t* select_alias_subst(ray_t* expr, void* vctx) {
         return m;
     }
     ray_t** el = (ray_t**)ray_data(expr);
-    if (select_sym_is(el[0], "let", 3) || select_sym_is(el[0], "quote", 5)) { ray_retain(expr); return expr; }
+    if (select_sym_is(el[0], "let", 3) || select_quote_head(el[0])) { ray_retain(expr); return expr; }
     if (select_lambda_form(expr)) {
         int64_t nf = ray_len(el[1]);
         ray_t* sh_hdr = NULL;
@@ -29830,7 +29857,7 @@ static ray_t* select_extract_aggs(ray_t* expr, void* vctx) {
     select_extract_ctx_t* c = (select_extract_ctx_t*)vctx;
     if (!expr || expr->type != RAY_LIST || expr->len < 1) { ray_retain(expr); return expr; }
     ray_t** el = (ray_t**)ray_data(expr);
-    if (select_sym_is(el[0], "let", 3) || select_sym_is(el[0], "quote", 5)) { ray_retain(expr); return expr; }
+    if (select_sym_is(el[0], "let", 3) || select_quote_head(el[0])) { ray_retain(expr); return expr; }
     if (select_lambda_form(expr)) {
         int64_t nf = ray_len(el[1]);
         ray_t* hdr = NULL;
@@ -30951,7 +30978,7 @@ static bool hoist_is_head(ray_t* h, const char* nm, size_t nl) {
 static int hoist_bound_names(ray_t* e, int64_t* names, int n, int cap, bool with_set, int depth) {
     if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len < 2 || depth > 256) return n;
     ray_t** es = (ray_t**)ray_data(e);
-    if (hoist_is_head(es[0], "fn", 2) || hoist_is_head(es[0], "quote", 5) || hoist_is_head(es[0], "do", 2))
+    if (hoist_is_head(es[0], "fn", 2) || hoist_is_head(es[0], "quote", 5) || value_fn_head(es[0]) || hoist_is_head(es[0], "do", 2))
         return n;
     if ((hoist_is_head(es[0], "let", 3) || (with_set && hoist_is_head(es[0], "set", 3))) &&
         e->len == 3 && es[1]->type == -RAY_SYM) {
@@ -30989,7 +31016,7 @@ static ray_t* hoist_rename(ray_t* e, hoist_ren_t r, int depth) {
     }
     ray_t** es = (ray_t**)ray_data(e);
     ray_t* h = es[0];
-    if (hoist_is_head(h, "quote", 5)) { ray_retain(e); return e; }
+    if (hoist_is_head(h, "quote", 5) || value_fn_head(h)) { ray_retain(e); return e; }
     int64_t from = 0;
     if (hoist_is_head(h, "fn", 2) && e->len >= 2) {
         /* the parameters are the lambda's own */
@@ -35664,27 +35691,58 @@ static bool in_atom_holds(const char* name, const void* f) {
     return fn && fn->type >= RAY_UNARY && fn->type <= RAY_VARY && (const void*)(uintptr_t)fn->i64 == f;
 }
 
-/* `v` (consumed) as text that evaluates to it: a symbol quoted, a list
- * under quote, any other value itself. */
-static ray_t* query_value_literal(ray_t* v) {
-    if (v->type == -RAY_SYM) {
-        /* a literal copy (ray_quote_fn's shape): no name resolution, and
-         * collect_col_refs does not take it for a column of the same name */
-        ray_t* q = ray_sym(v->i64);
-        ray_release(v);
-        if (!q || RAY_IS_ERR(q)) return q ? q : ray_error("oom", NULL);
-        q->attrs |= ATTR_QUOTED;
-        return q;
-    }
-    if (v->type != RAY_LIST) return v;
-    ray_t* head = ray_sym(ray_sym_intern("quote", 5));
+/* Is `id` a column of `tbl` or an output among `outs` (either may be NULL),
+ * which a query reads a quoted symbol of that name as? */
+static bool query_literal_taken(int64_t id, ray_t* tbl, ray_t* outs) {
+    if (tbl && tbl_has_col(tbl, id)) return true;
+    for (int64_t i = 0; outs && i < ray_len(outs); i++)
+        if (sym_cell_runtime_id(outs, i) == id) return true;
+    return false;
+}
+
+/* `v` (consumed) under quote, or with `named` false under the query's own
+ * function object (query_value_fn). */
+static ray_t* query_value_text(ray_t* v, bool named) {
+    ray_t* head = named ? ray_sym(ray_sym_intern("quote", 5)) : ray_fn_vary("quote", RAY_FN_SPECIAL_FORM, query_value_fn);
     ray_t* wrap = head && !RAY_IS_ERR(head) ? ray_list_new(2) : NULL;
     if (wrap && !RAY_IS_ERR(wrap)) wrap = ray_list_append_take(wrap, head);
     if (wrap && !RAY_IS_ERR(wrap)) wrap = ray_list_append_take(wrap, v);
     if (head && !RAY_IS_ERR(head)) ray_release(head);
     ray_release(v);
-    if (!wrap || RAY_IS_ERR(wrap)) return wrap ? wrap : ray_error("oom", NULL);
-    return wrap;
+    return wrap ? wrap : ray_error("oom", NULL);
+}
+
+/* `v` (consumed) as text that evaluates to it in a query over `tbl` with
+ * the outputs `outs`: a list under quote, and a symbol quoted, under quote
+ * too when it names a column or an output, which a quoted symbol alone is
+ * read as; any other value itself.  Where the name quote is a column, an
+ * output or not the builtin, the head is query_value_fn. */
+static ray_t* query_value_literal(ray_t* v, ray_t* tbl, ray_t* outs) {
+    if (v->type == -RAY_SYM) {
+        /* a literal copy (ray_quote_fn's shape): no name resolution */
+        ray_t* q = ray_sym(v->i64);
+        ray_release(v);
+        if (!q || RAY_IS_ERR(q)) return q ? q : ray_error("oom", NULL);
+        q->attrs |= ATTR_QUOTED;
+        if (!query_literal_taken(q->i64, tbl, outs)) return q;
+        v = q;
+    } else if (v->type != RAY_LIST) return v;
+    int64_t id = ray_sym_intern("quote", 5);
+    ray_t* fn = ray_env_get_head(id);
+    return query_value_text(v, fn && fn->type == RAY_VARY && (const void*)(uintptr_t)fn->i64 == (const void*)ray_quote_fn &&
+                               !query_literal_taken(id, tbl, outs));
+}
+
+/* The symbol or other atom `v` (consumed) as a constant of a grouped
+ * select, an output or an aggregate's operand: one whose name is taken
+ * under query_value_fn, which the planner reads as the atom. */
+static ray_t* query_value_const(ray_t* v, ray_t* tbl, ray_t* outs) {
+    if (v->type != -RAY_SYM) return v;
+    ray_t* q = ray_sym(v->i64);
+    ray_release(v);
+    if (!q || RAY_IS_ERR(q)) return q ? q : ray_error("oom", NULL);
+    q->attrs |= ATTR_QUOTED;
+    return query_literal_taken(q->i64, tbl, outs) ? query_value_text(q, false) : q;
 }
 
 /* The rows a keyless query reads, for the memberships and the atoms taken
@@ -35954,11 +36012,13 @@ static ray_t* in_atom_member(in_atom_ctx_t* x, ray_t* (*mf)(ray_t*, ray_t*), ray
     int small = named ? in_atom_scan_small(x, v, c->i64) : -1;
     if (small >= 0) return make_bool((mf == ray_not_in_fn) != (small == 1) ? 1 : 0);
     int64_t hid = split_hidden_id(x->src, SPLIT_HIDDEN_HA, 0);
-    if (named && in_atom_scan_type(x->src, c->i64, v) && in_atom_holds("==", (const void*)ray_eq_fn) &&
+    /* a symbol that names a column would be read as it in the scan's where: */
+    if (named && !(v->type == -RAY_SYM && tbl_has_col(x->src, v->i64)) &&
+        in_atom_scan_type(x->src, c->i64, v) && in_atom_holds("==", (const void*)ray_eq_fn) &&
         in_atom_holds("count", (const void*)ray_count_fn) &&
         (!x->wsym && !x->where ? true : in_atom_holds("and", (const void*)ray_and_vary_fn))) {
         ray_retain(v);
-        ray_t* lit = query_value_literal(v);
+        ray_t* lit = query_value_literal(v, NULL, NULL);   /* names no column: checked above */
         ray_t* eq = lit && !RAY_IS_ERR(lit) ? in_atom_call_new("==", 3) : NULL;
         if (eq && !RAY_IS_ERR(eq)) eq = ray_list_append_take(eq, c);
         if (eq && !RAY_IS_ERR(eq)) eq = ray_list_append_take(eq, lit);
@@ -36092,7 +36152,7 @@ static ray_t* in_big_fold(in_atom_ctx_t* x, ray_t* e, int64_t at) {
             ray_error_clear();
             return NULL;
         }
-        return v ? query_value_literal(v) : NULL;   /* takes v */
+        return v ? query_value_literal(v, x->tbl, x->keys) : NULL;   /* takes v */
     }
     ray_t* out = e;
     for (int64_t i = 1; i < e->len; i++) {
@@ -36218,7 +36278,7 @@ static ray_t* in_atom_walk(in_atom_ctx_t* x, ray_t* e, int64_t at, int* n, int d
         if (b) { ray_release(v); (*n)++; return b; }
         if (!ran) { if (v) ray_release(v); ray_retain(e); return e; }
         /* the call as written, its atom the value the effect gave */
-        ray_t* lit = v ? query_value_literal(v) : NULL;
+        ray_t* lit = v ? query_value_literal(v, x->tbl, x->keys) : NULL;
         if (!lit || RAY_IS_ERR(lit)) return lit ? lit : ray_error("oom", NULL);
         ray_t* out = ray_list_new(3);
         if (out && !RAY_IS_ERR(out)) out = ray_list_append(out, h);
@@ -37291,11 +37351,9 @@ static ray_t* in_by_atom_values(ray_t* e, ray_t* tbl, int depth) {
             in_by_atom(a, tbl) && !in_by_calls_agg(a, 0) && query_expr_effect_free(a)) {
             ray_t* v = ray_eval(a);
             if (v && !RAY_IS_ERR(v) && v->type < 0 && v->type != -RAY_SYM) c = v;
-            else if (v && !RAY_IS_ERR(v) && v->type == -RAY_SYM) {
-                c = ray_sym(v->i64);             /* a symbol written quoted, not a name */
-                if (c && !RAY_IS_ERR(c)) c->attrs |= ATTR_QUOTED;
-                ray_release(v);
-            } else if (!v || (RAY_IS_ERR(v) && strcmp(ray_err_code(v), "oom") == 0)) {
+            else if (v && !RAY_IS_ERR(v) && v->type == -RAY_SYM)
+                c = query_value_literal(v, tbl, NULL);   /* the symbol, not a name */
+            else if (!v || (RAY_IS_ERR(v) && strcmp(ray_err_code(v), "oom") == 0)) {
                 if (out) ray_release(out);   /* out of memory: not the atom's answer */
                 return v ? v : ray_error("oom", NULL);
             } else {
@@ -39784,16 +39842,6 @@ static ray_t* select_plan_computed_key(ray_t* dict, ray_t* tbl, int64_t* key_nam
     return engine;
 }
 
-/* A literal of value `v` for a query dict: a symbol is quoted, so it is
- * not read as a name.  Consumes `v`. */
-static ray_t* select_literal_of(ray_t* v) {
-    if (!v || RAY_IS_ERR(v) || v->type != -RAY_SYM) return v;
-    ray_t* q = ray_sym(v->i64);
-    ray_release(v);
-    if (q && !RAY_IS_ERR(q)) q->attrs |= ATTR_QUOTED;
-    return q;
-}
-
 /* ---- Running functions in a select off the DAG (#916, #1243, #1249) ----
  * A running, moving or shift function runs over the whole table under a
  * where: and the select keeps the where: rows of what it gave (docs:
@@ -41479,7 +41527,7 @@ static ray_t* select_plan_column_free_aggs(ray_t* dict, ray_t* tbl) {
         if (!val || RAY_IS_ERR(val)) { if (engine) ray_release(engine); return val ? val : ray_error("oom", NULL); }
         ray_t* out;
         if (ray_is_atom(val)) {
-            ray_t* lit = select_literal_of(val);
+            ray_t* lit = query_value_const(val, tbl, keys);
             out = lit && !RAY_IS_ERR(lit) ? ray_list_new(2) : lit;
             if (out && !RAY_IS_ERR(out)) out = ray_list_append_take(out, el[0]);
             if (out && !RAY_IS_ERR(out)) out = ray_list_append_take(out, lit);
@@ -41506,7 +41554,7 @@ static ray_t* select_plan_column_free_aggs(ray_t* dict, ray_t* tbl) {
                 if (q) ray_release(q);
             } else {
                 ray_release(val);
-                out = select_literal_of(agg);
+                out = agg && !RAY_IS_ERR(agg) ? query_value_const(agg, tbl, keys) : agg;
             }
         }
         if (!out || RAY_IS_ERR(out)) { if (engine) ray_release(engine); return out ? out : ray_error("oom", NULL); }
@@ -43431,6 +43479,7 @@ static bool expr_holds_vector_const(ray_t* expr, ray_t* tbl) {
             !(el[0]->attrs & ATTR_QUOTED) &&
             el[0]->i64 == ray_sym_intern("quote", 5))
             return false;
+        if (n == 2 && value_fn_head(el[0])) return false;
         for (int64_t i = 0; i < n; i++)
             if (expr_holds_vector_const(el[i], tbl)) return true;
         return false;
