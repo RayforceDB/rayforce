@@ -11,6 +11,7 @@ docs_dir: docs
 site_dir: site
 exclude_docs: |
   superpowers/
+  !/.well-known/atproto-did
 
 # about.md is a marketing-style page reachable from the pill nav and
 # the marketing footer — intentionally outside the docs sidebar.
