@@ -1313,6 +1313,79 @@ static test_result_t test_compile_plan_depth_small_stack(void) {
 }
 
 /* ════════════════════════════════════════════════════════════════════
+ * 29a'. helpers inside each other, each with 900 nested calls in its body
+ *     (#2315): the query's own text is one call deep.  It answers or raises
+ *     limit on the main thread, and raises limit on a 1 MB thread.
+ * ════════════════════════════════════════════════════════════════════ */
+#if !defined(RAY_OS_WINDOWS) && !defined(RAY_OS_WASM)
+enum { PDEEP_LEVELS = 900, PDEEP_HELPERS = 5 };
+static const plan_depth_q_t plan_deep_qs[] = {
+    { "(at (select {r: (pdE2 ", "", ") from: pdT}) 'r)", { 1, 2, 3 } },
+    { "(at (select {r: (pdE3 ", "", ") from: pdT}) 'r)", { 1, 2, 3 } },
+    { "(at (select {r: (pdE5 ", "", ") from: pdT}) 'r)", { 1, 2, 3 } },
+    { "(at (select {r: n from: pdT where: (> (pdE3 ", "", ") 0)}) 'r)", { 1, 2, 3 } },
+    { "(at (select {r: (+ 1 (sum (pdE3 ", "", "))) from: pdT by: k}) 'r)", { 2, 3, 4 } },
+    { "(at (update {r: (pdE3 ", "", ") from: pdT}) 'r)", { 1, 2, 3 } },
+    { "(at (update {r: (pdE5 ", "", ") from: pdT where: (> n 0)}) 'r)", { 1, 2, 3 } },
+};
+enum { PDEEP_N = sizeof plan_deep_qs / sizeof *plan_deep_qs };
+static bool plan_deep_define(void) {
+    size_t cap = PDEEP_LEVELS * 6 + 64;
+    char* text = malloc(cap);
+    if (!text) return false;
+    bool ok = true;
+    for (int h = 1; ok && h <= PDEEP_HELPERS; h++) {
+        char* p = text + snprintf(text, cap, "(set pdE%d (fn [x] ", h);
+        for (int i = 0; i < PDEEP_LEVELS; i++, p += 5) memcpy(p, "(+ 0 ", 5);
+        size_t room = cap - (size_t)(p - text);
+        p += h == 1 ? snprintf(p, room, "x") : snprintf(p, room, "(pdE%d x)", h - 1);
+        memset(p, ')', PDEEP_LEVELS + 2);
+        p[PDEEP_LEVELS + 2] = '\0';
+        ray_t* r = ray_eval_str(text);
+        ok = r && !RAY_IS_ERR(r);
+        if (ok) ray_release(r); else ray_error_free(r);
+    }
+    free(text);
+    return ok;
+}
+static void* plan_deep_worker(void* out) {
+    int* got = out;
+    ray_vm_t* vm = malloc(sizeof *vm);
+    if (!vm) return NULL;
+    ray_vm_init(vm, -1);
+    __VM = vm;
+    for (int k = 0; k < PDEEP_N; k++) got[k] = plan_depth_run(&plan_deep_qs[k], 0);
+    if (vm->raise_val) ray_release(vm->raise_val);
+    if (vm->return_val) ray_release(vm->return_val);
+    if (vm->trace) ray_release(vm->trace);
+    __VM = NULL;
+    free(vm);
+    return NULL;
+}
+#endif
+static test_result_t test_compile_plan_depth_helpers(void) {
+#if !defined(RAY_OS_WINDOWS) && !defined(RAY_OS_WASM)
+    EVAL_OK("(set pdT (table [n k] (list [1 2 3] [1 2 3])))");
+    TEST_ASSERT_TRUE(plan_deep_define());
+    for (int k = 0; k < PDEEP_N; k++)
+        TEST_ASSERT_FMT(plan_depth_run(&plan_deep_qs[k], 0) >= 0, "query %d neither answers nor raises limit", k);
+    pthread_attr_t attr; pthread_t worker; int got[PDEEP_N];
+    for (int k = 0; k < PDEEP_N; k++) got[k] = -1;
+    TEST_ASSERT_EQ_I(pthread_attr_init(&attr), 0);
+    int rc = pthread_attr_setstacksize(&attr, 1024 * 1024);
+    if (!rc) rc = pthread_create(&worker, &attr, plan_deep_worker, got);
+    pthread_attr_destroy(&attr);
+    TEST_ASSERT_EQ_I(rc, 0);
+    TEST_ASSERT_EQ_I(pthread_join(worker, NULL), 0);
+    for (int k = 0; k < PDEEP_N; k++) TEST_ASSERT_FMT(got[k] == 0, "query %d on a 1 MB stack: %d", k, got[k]);
+    EVAL_I64("(count (select {r: (+ n 1) from: pdT}))", 3);
+    PASS();
+#else
+    SKIP("requires POSIX thread stack attributes");
+#endif
+}
+
+/* ════════════════════════════════════════════════════════════════════
  * 29b. the scan for a window that may bind a name (#2081) holds the guard
  *     too: it walks the body before any of it compiles, through the forms
  *     in tail position and then into each, so on a 128 KB thread the
@@ -1941,6 +2014,7 @@ const test_entry_t compile_entries[] = {
     { "compile/default_switch_case", test_compile_default_switch_case, compile_setup, compile_teardown },
     { "compile/depth_guard_small_stack", test_compile_depth_guard_small_stack, compile_setup, compile_teardown },
     { "compile/plan_depth_small_stack", test_compile_plan_depth_small_stack, compile_setup, compile_teardown },
+    { "compile/plan_depth_helpers", test_compile_plan_depth_helpers, compile_setup, compile_teardown },
     { "compile/window_scan_small_stack", test_compile_window_scan_small_stack, compile_setup, compile_teardown },
     { "compile/window_spill_alloc_fail", test_compile_window_spill_alloc_fail, compile_setup, compile_teardown },
     { "compile/rebind_other_thread", test_compile_rebind_other_thread, compile_setup, compile_teardown },
