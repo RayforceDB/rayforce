@@ -1856,7 +1856,8 @@ ray_t* ray_group_gather(ray_t* src_col, const int64_t* first_row, int64_t n) {
         ray_t* out = ray_list_new(n);
         if (!out || RAY_IS_ERR(out)) return out;
         for (int64_t i = 0; i < n; i++) {
-            ray_t* value = first_row[i] < 0 ? NULL : ray_list_get(src_col, first_row[i]);
+            /* no row (a group whose cells are all null): the null value */
+            ray_t* value = first_row[i] < 0 ? RAY_NULL_OBJ : ray_list_get(src_col, first_row[i]);
             /* A failed append returns an error and leaves `out`, with the
              * items it already retained, to the caller. */
             ray_t* next = ray_list_append(out, value);
