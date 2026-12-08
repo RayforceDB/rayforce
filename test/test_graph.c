@@ -257,6 +257,10 @@ static test_result_t test_find_ext_many(void) {
                 if (g->ext_nodes[i]->base.id == id) want = g->ext_nodes[i];
             TEST_ASSERT_EQ_PTR(find_ext(g, id), want);
         }
+        /* nodes added after a search are found too */
+        ray_op_t* more = ray_const_i64(g, round);
+        TEST_ASSERT_NOT_NULL(more);
+        TEST_ASSERT_EQ_PTR(find_ext(g, more->id), g->ext_nodes[g->ext_count - 1]);
         if (round == 0) TEST_ASSERT_NOT_NULL(ray_optimize(g, sum));
     }
     ray_graph_free(g);

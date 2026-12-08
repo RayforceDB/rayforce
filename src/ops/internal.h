@@ -1169,6 +1169,7 @@ ray_t* query_cd_gate_where_rows(ray_t* tbl, ray_t* where_expr, int64_t n_table,
 #define EXT_TRAIL(ext) ((char*)((ext) + 1))
 
 static inline ray_op_ext_t* find_ext(ray_graph_t* g, uint32_t node_id) {
+    if (RAY_UNLIKELY(g->ext_count > RAY_EXT_FEW)) return ray_graph_ext_many(g, node_id);
     for (uint32_t i = 0; i < g->ext_count; i++) {
         if (g->ext_nodes[i] && g->ext_nodes[i]->base.id == node_id)
             return g->ext_nodes[i];

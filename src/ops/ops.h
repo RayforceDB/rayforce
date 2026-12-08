@@ -946,6 +946,11 @@ typedef struct ray_graph {
     bool            firstn_declined;
 } ray_graph_t;
 
+/* The extended record of `node_id`, or NULL, in a graph of more than
+ * RAY_EXT_FEW of them: each find_ext's search of a large plan (#2284). */
+#define RAY_EXT_FEW 64
+ray_op_ext_t* ray_graph_ext_many(ray_graph_t* g, uint32_t node_id);
+
 /* ===== Morsel Iterator ===== */
 
 typedef struct {
