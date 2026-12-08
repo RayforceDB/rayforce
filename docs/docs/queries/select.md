@@ -1096,8 +1096,54 @@ group's own mean. It read the whole table
 Each answers what the same expression gives outside the query on those rows'
 values, save that a query's `first` and `last` skip nulls, and that an
 aggregate of an aggregate of the group is still refused (`(count (til
-(count v)))` by `g` raises `domain`). `at` over a vector that is no column
-is a lookup and reads that vector whole, its index the group's rows:
+(count v)))` by `g` raises `domain`). In a `select`, an operand of `and` or
+`or` that no group reaches is not checked, as in the `and`/`or` rule
+above. After a literal that decides, after operands that decided every
+group, or over one group that does not reach it, the operand is left out:
+`(and false (> (sum (max x)) 5))` by `k` is `false` for each group, and
+`(and (> (max x) 2) (> (sum (max x)) 5))` over one group whose maximum is
+`2` is `[false]`. An inner `and` or `or` is read the same way:
+`(and (> (max x) 2) (and false (> (sum (max x)) 5)))` is `false` for each
+group, and the outer one leaves out an inner one that holds the operand
+once every group is decided. Where a group reaches the operand, and over
+no group, it is refused as before, and an `update` refuses it everywhere
+([#2235](https://github.com/RayforceDB/rayforce/issues/2235)). It is
+refused as before, too, where whether a group reaches it is not known from
+each group's own values:
+
+- in an output that binds a name with `let` or `set`;
+- where an `and` or `or` before the operand gives one value rather than
+  one per group, as `(and (> 0 1) ...)`: that one value does not say
+  whether it is each group's;
+- where an inner `and` or `or` holds the operand and its own earlier
+  operands decide only the groups the outer one leaves, as
+  `(and (> (max x) 2) (and (<= (max x) 2) (> (sum (max x)) 5)))`: the
+  inner one runs over every group's values at once;
+- beside the operand in its output, over a group's aggregate: a helper
+  or a lambda the select writes in place, a one-statement helper such
+  as `(fn [v] (> v 2))` (by name, in place, or through `apply`), or a
+  builtin not known to read the groups' values one by one. Known by
+  their function object, those that do are the atomic builtins
+  (arithmetic, comparison), the aggregates, `and`, `or`, `do`, `not`,
+  `as`, `nil?`, the element-wise unaries (`sin`, `signum`, ...), `in`,
+  `not-in` and `within` with that value tested, and `apply` of one of
+  these. Any
+  other builtin, a running call (`sums`), `within` or `in` reading that
+  value as its range or set, `norm`, would read every group's value at
+  once, where each group's call reads its own. A builtin over values
+  known from the text, `(count (til 3))`, is no such reading.
+
+A helper the select calls on each group's own value, as one of more than
+one statement, `(fn [v] 1 (> v 2))`, is not refused. In a sibling output,
+an output that holds no such operand, a builtin is not judged, as it
+gives that output's value as the select does without the operand; a
+helper there keeps the refusal.
+
+Any other error such a select raises is its own, as the same select with
+the operand a literal raises it: a sort key that is no output, or a
+`take:` that is no count, is that clause's error.
+
+`at` over a vector that is no column is a lookup and reads that vector whole, its index the group's rows:
 `(sum (at W i))` reads `W` at the group's `i` (#1492); so is `at` of a
 column at an index read from such a vector, `(at v (- (div W 100) 1))`,
 which picks rows of the whole column by position. A

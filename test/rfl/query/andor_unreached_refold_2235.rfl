@@ -1,0 +1,236 @@
+;; Under by:, an and or an or operand that aggregates an aggregate of the
+;; group, (> (sum (max x)) 5), is the refold error (#1682) only where a
+;; group reaches it (#2235, #2215).  After a literal that decides, after
+;; operands that decide every group before it, or over one group that does
+;; not reach it, the operand is not checked: each group's direct call.
+(set T (table [k x] (list [1 1 2 2 3 3 4] [1 2 3 4 5 6 9])))
+(set f3 (fn [v] (in 4 v)))
+(set f5 (fn [v] (> v 2)))
+(set f6 (fn [v] (sum v)))
+(set fm (fn [v] 1 (> v 2)))
+(set E (fn [e] (at e 'code)))
+(set M (fn [e] (at e 'msg)))
+
+;; after a literal that decides, written, through a helper, in a lambda
+(try (at (select {r: (and false (> (sum (max x)) 5)) from: T by: k}) 'r) E) -- [false false false false]
+(try (at (select {r: (and false (> (f6 (max x)) 5)) from: T by: k}) 'r) E) -- [false false false false]
+(try (at (select {r: (and false (> ((fn [v] (sum v)) (max x)) 5)) from: T by: k}) 'r) E) -- [false false false false]
+(try (at (select {r: (or true (> (sum (max x)) 5)) from: T by: k}) 'r) E) -- [true true true true]
+(try (at (select {r: (or true (> (f6 (max x)) 5)) from: T by: k}) 'r) E) -- [true true true true]
+(try (at (select {r: (and false (> (sum (max x)) 9)) from: T by: k}) 'r) E) -- [false false false false]
+(try (at (select {r: (or true (> (sum (max x)) 9)) from: T by: k}) 'r) E) -- [true true true true]
+;; the same select inside a lambda
+(try ((fn [] (at (select {r: (and false (> (f6 (max x)) 5)) from: T by: k}) 'r))) E) -- [false false false false]
+(try ((fn [] (at (select {r: (or true (> (sum (max x)) 9)) from: T by: k}) 'r))) E) -- [true true true true]
+
+;; over one group that does not reach it: its max is 2
+(try (at (select {r: (and (> (max x) 2) (> (sum (max x)) 5)) from: T where: (< x 3) by: k}) 'r) E) -- [false]
+(try (at (select {r: (and (fm (max x)) (> (f6 (max x)) 5)) from: T where: (< x 3) by: k}) 'r) E) -- [false]
+(try (at (select {r: (or (< (sum x) 9) (> (f6 (max x)) 5)) from: T where: (< x 3) by: k}) 'r) E) -- [true]
+
+;; a helper or a lambda over the groups' aggregates beside the operand,
+;; in the first operand too: the post-pass gives it every group's values
+;; at once, so the refusal stays, dev's answer (#2111)
+(try (at (select {r: (and (f5 (max x)) (> (f6 (max x)) 5)) from: T where: (< x 3) by: k}) 'r) E) -- 'domain
+(try (at (select {r: (and ((fn [v] (in 4 v)) (max x)) (> ((fn [v] (sum v)) (max x)) 5)) from: T where: (< x 3) by: k}) 'r) E) -- 'domain
+(try (at (select {r: (+ (f6 (max x)) (as 'I64 (and (< (max x) 0) (> (sum (max x)) 5)))) from: T by: k}) 'r) E) -- 'domain
+(try (at (select {r: (+ (as 'I64 (and (< (max x) 0) (> (sum (max x)) 5))) (f6 (max x))) from: T by: k}) 'r) E) -- 'domain
+(try (at (select {r: (+ (as 'I64 (f3 (max x))) (as 'I64 (and (< (max x) 0) (> (sum (max x)) 5)))) from: T by: k}) 'r) E) -- 'domain
+(try (at (select {r: (f6 (+ (max x) (as 'I64 (and (< (max x) 0) (> (sum (max x)) 5))))) from: T by: k}) 'r) E) -- 'domain
+(try (at (select {r: (and (> (f6 (max x)) 5) (< (max x) 0) (> (sum (max x)) 5)) from: T by: k}) 'r) E) -- 'domain
+(try (at (select {r: (+ (apply (fn [a b] (sum a)) (max x) 0) (as 'I64 (and (< (max x) 0) (> (sum (max x)) 5)))) from: T by: k}) 'r) E) -- 'domain
+(try (select {r: (and (< (max x) 0) (> (sum (max x)) 5)) s: (f6 (max x)) from: T by: k}) E) -- 'domain
+(try (select {r: (and (< (max x) 0) (> (sum (max x)) 5)) s: (as 'I64 (f3 (max x))) from: T by: k}) E) -- 'domain
+;; beside it, over a group's aggregate, a builtin that is not known to
+;; read the groups' values one by one: a running call, a set or a range
+;; read whole, any builtin off the list (norm): it would read every
+;; group's value, where each group's call reads its own
+(set W within)
+(try (at (select {r: (and (or (> (max x) 0) (> (sum (max x)) 5)) (within 7 (max x))) from: T where: (> x 4) by: k}) 'r) E) -- 'domain
+(try (at (select {r: (and (or (> (max x) 0) (> (sum (max x)) 5)) (W 7 (max x))) from: T where: (> x 4) by: k}) 'r) E) -- 'domain
+(try (at (select {r: (+ (as 'I64 (and (< (max x) 0) (> (sum (max x)) 5))) (norm (max x))) from: T by: k}) 'r) E) -- 'domain
+(try (at (select {r: (and (or (> (max x) 0) (> (sum (max x)) 5)) (> (sums (max x)) 3)) from: T by: k}) 'r) E) -- 'domain
+(try (at (select {r: (+ (as 'I64 (and (< (max x) 0) (> (sum (max x)) 5))) (reverse (max x))) from: T by: k}) 'r) E) -- 'domain
+(try (at (select {r: (and (in 4 (max x)) (> (sum (max x)) 5)) from: T where: (< x 3) by: k}) 'r) E) -- 'domain
+(try (at (select {r: (+ (as 'I64 (and (< (max x) 0) (> (sum (max x)) 5))) (msum 2 (max x))) from: T by: k}) 'r) E) -- 'domain
+(try (at (select {r: (+ (as 'I64 (and (< (max x) 0) (> (sum (max x)) 5))) (as 'I64 (apply sums (list (max x))))) from: T by: k}) 'r) E) -- 'domain
+;; in a sibling output, not beside the operand: as its twin, its error
+;; included
+(try (select {r: (and false (> (sum (max x)) 5)) s: (norm (max x)) from: T by: k}) E) -- 'type
+(try (select {r: (and (> (norm 3) 0) (> (sum (max x)) 5)) from: T by: k}) E) -- 'type
+(try (select {r: (and false (> (sum (max x)) 5)) s: (sums (sum x)) from: T where: (< x 3) by: k}) E) -- (try (select {r: (and false false) s: (sums (sum x)) from: T where: (< x 3) by: k}) E)
+(at (select {r: (and false (> (sum (max x)) 5)) s: (sums (sum x)) from: T by: k}) 's) -- (at (select {r: (and false false) s: (sums (sum x)) from: T by: k}) 's)
+;; one that reads them one by one, or one over values known from the
+;; text: deferred
+(at (select {r: (+ (as 'I64 (and (< (max x) 0) (> (sum (max x)) 5))) (count (til 3))) from: T by: k}) 'r) -- [3 3 3 3]
+;; the type of as is its value, however it is spelled
+(at (select {r: (+ (as 'I64 (and (< (max x) 0) (> (sum (max x)) 5))) (as 'I64 (not (> (max x) 2)))) from: T by: k}) 'r) -- (at (select {r: (+ (as (quote I64) (and (< (max x) 0) (> (sum (max x)) 5))) (as (quote I64) (not (> (max x) 2)))) from: T by: k}) 'r)
+(at (select {r: (+ (as (quote I64) (and (< (max x) 0) (> (sum (max x)) 5))) (as (quote I64) (not (> (max x) 2)))) from: T by: k}) 'r) -- [1 0 0 0]
+(at (select {r: (+ 1 (as (quote I64) (and (< (max x) 0) (> (sum (max x)) 5)))) from: T by: k}) 'r) -- [1 1 1 1]
+(at (select {r: (and (or (> (max x) 0) (> (sum (max x)) 5)) (within (max x) [5 7])) from: T where: (> x 4) by: k}) 'r) -- [true false]
+(at (select {r: (and (apply and false (> (max x) 2)) (> (sum (max x)) 5)) from: T by: k}) 'r) -- [false false false false]
+(at (select {r: (+ (as 'I64 (and (< (max x) 0) (> (sum (max x)) 5))) (as 'I64 (not (> (max x) 2)))) from: T by: k}) 'r) -- [1 0 0 0]
+(at (select {r: (and (in (max x) [2 4]) (< (max x) 0) (> (sum (max x)) 5)) from: T by: k}) 'r) -- [false false false false]
+(at (select {r: (and (within (max x) [5 9]) (< (max x) 0) (> (sum (max x)) 5)) from: T by: k}) 'r) -- [false false false false]
+;; a helper the select calls on each group's own value, of more than one
+;; statement: deferred
+(at (select {r: (+ (as 'I64 (and (< (max x) 0) (> (sum (max x)) 5))) (as 'I64 ((fn [v] 1 (> v 2)) (max x)))) from: T by: k}) 'r) -- [0 1 1 1]
+;; the same with a written aggregate beside it: deferred
+(at (select {r: (+ (max x) (as 'I64 (and (< (max x) 0) (> (sum (max x)) 5)))) from: T by: k}) 'r) -- [2 4 6 9]
+
+;; a helper that reads every group's value at once, behind a literal that
+;; decides, through a named helper (#2215)
+(try (at (select {r: (+ 1 (or true (f3 (max x)))) from: T by: k}) 'r) E) -- [2 2 2 2]
+(try (at (select {r: (or false (and false (f3 (max x)))) from: T by: k}) 'r) E) -- [false false false false]
+(try (at (select {r: (+ 1 (and false (f3 (max x)))) from: T where: (< x 3) by: k}) 'r) E) -- [1]
+(try (at (select {r: (not (or true (f3 (max x)))) from: T by: k}) 'r) E) -- [false false false false]
+(try ((fn [] (at (select {r: (+ 1 (or true (f3 (max x)))) from: T by: k}) 'r))) E) -- [2 2 2 2]
+
+;; where a group reaches it, the refold error, its message as before
+(try (at (select {r: (and (> (max x) 2) (> (sum (max x)) 5)) from: T by: k}) 'r) M) -- "select by: output `r` aggregates an aggregate of the group"
+(try (at (select {r: (and (f5 (max x)) (> (f6 (max x)) 5)) from: T by: k}) 'r) M) -- "select by: output `r` aggregates an aggregate of the group"
+
+;; an and or an or that gives one value, not one per group, before the
+;; operand: whether that value is each group's is not known from it, so
+;; the refusal as before, whether it is the same for every group or not
+(set FT false)
+(set C (fn [v] v))
+(try (at (select {r: (and (f3 (max x)) (> (f6 (max x)) 5)) from: T by: k}) 'r) M) -- "select by: output `r` aggregates an aggregate of the group"
+(try (at (select {r: (and FT (> (sum (max x)) 5)) from: T by: k}) 'r) M) -- "select by: output `r` aggregates an aggregate of the group"
+(try (at (select {r: (and (> 0 1) (> (sum (max x)) 5)) from: T by: k}) 'r) M) -- "select by: output `r` aggregates an aggregate of the group"
+(try (at (select {r: (or (not FT) (> (sum (max x)) 5)) from: T by: k}) 'r) M) -- "select by: output `r` aggregates an aggregate of the group"
+(try (at (select {r: (and (C false) (> (sum (max x)) 5)) from: T by: k}) 'r) M) -- "select by: output `r` aggregates an aggregate of the group"
+(try (at (select {r: (+ 1 (as 'I64 (and FT (> (sum (max x)) 5)))) from: T by: k}) 'r) M) -- "select by: output `r` aggregates an aggregate of the group"
+
+;; a name a let or a set binds in the output is read over the whole table
+;; (#2240), so such an output keeps the refusal, wherever the let stands
+(try (at (select {r: (do (let w (< (sum x) 9)) (and w (> (count (til (count x))) 1))) from: T by: k}) 'r) M) -- "select by: output `r` aggregates an aggregate of the group"
+(try (at (select {r: (do (let w (< (sum x) 0)) (and w (> (sum (max x)) 5))) from: T by: k}) 'r) M) -- "select by: output `r` aggregates an aggregate of the group"
+(try (at (select {r: (do (set w (< (sum x) 9)) (and w (> (count (til (count x))) 1))) from: T by: k}) 'r) M) -- "select by: output `r` aggregates an aggregate of the group"
+(try (at (select {r: (do (let z 1) (and false (> (sum (max x)) 5))) from: T by: k}) 'r) M) -- "select by: output `r` aggregates an aggregate of the group"
+(set G2 (fn [v] (let w (< v 9)) w))
+(try (at (select {r: (and (G2 (sum x)) (> (count (til (count x))) 1)) from: T by: k}) 'r) M) -- "select by: output `r` aggregates an aggregate of the group"
+;; a do that binds a group's value (#2281), before, inside or around the
+;; and/or, reached or not: the refusal, as on dev, where its twin answers
+(try (at (select {r: (do (let w (max x)) (and (< (max x) 0) (> (sum (max x)) 5))) from: T by: k}) 'r) E) -- 'domain
+(at (select {r: (do (let w (max x)) (and (< (max x) 0) true)) from: T by: k}) 'r) -- [false false false false]
+(try (at (select {r: (and (< (max x) 0) (do (let w (max x)) (> (sum (max x)) 5))) from: T by: k}) 'r) E) -- 'domain
+(try (at (select {r: (do (let w (max x)) (and (or (< (max x) 0) (< w -100)) (> (sum (max x)) 5))) from: T by: k}) 'r) E) -- 'domain
+(try (at (select {r: (do (let w (sum x)) (and (> (max x) 2) (> (sum (max x)) 5))) from: T by: k}) 'r) E) -- 'domain
+;; a statement that binds nothing is no let
+(at (select {r: (do 1 (and false (> (sum (max x)) 5))) from: T by: k}) 'r) -- [false false false false]
+
+;; an inner and or or that holds the operand is deferred whole: each
+;; group's call stops before it as before any other operand
+(at (select {r: (and (< (max x) 0) (and true (> (sum (max x)) 5))) from: T by: k}) 'r) -- [false false false false]
+(at (select {r: (and (< (max x) 0) (and (> (max x) 0) (> (sum (max x)) 5))) from: T by: k}) 'r) -- [false false false false]
+(at (select {r: (and (< (max x) 0) (or (< (max x) 0) (> (sum (max x)) 5))) from: T by: k}) 'r) -- [false false false false]
+(at (select {r: (or (> (max x) 0) (and (> (sum (max x)) 5) true)) from: T by: k}) 'r) -- [true true true true]
+(at (select {r: (and (> (max x) 2) (and false (> (sum (max x)) 5))) from: T by: k}) 'r) -- [false false false false]
+(at (select {r: (and (> (max x) 2) (and false false)) from: T by: k}) 'r) -- [false false false false]
+(at (select {r: (or (> (max x) 2) (or true (> (sum (max x)) 5))) from: T by: k}) 'r) -- [true true true true]
+(at (select {r: (and false (and (> (sum (max x)) 5) true)) from: T by: k}) 'r) -- [false false false false]
+(at (select {r: (and (> (max x) 2) (or (< (max x) 50) (> (sum (max x)) 5))) from: T by: k}) 'r) -- [false true true true]
+(try (at (select {r: (and (> (max x) 2) (or (< (max x) 5) (> (sum (max x)) 5))) from: T by: k}) 'r) M) -- "select by: output `r` aggregates an aggregate of the group"
+(try (at (select {r: (and (> (max x) 2) (and true (> (sum (max x)) 5))) from: T by: k}) 'r) M) -- "select by: output `r` aggregates an aggregate of the group"
+;; an inner one whose earlier operands decide only the groups the outer
+;; one leaves runs over every group's values at once: refused
+(try (at (select {r: (and (> (max x) 2) (and (<= (max x) 2) (> (sum (max x)) 5))) from: T by: k}) 'r) M) -- "select by: output `r` aggregates an aggregate of the group"
+
+;; over no group, as the operand alone
+;; with any number of keys, by a dict too, and on every route
+(try (select {r: (+ 1 (as 'I64 (and (< (max x) 0) (> ((fn [v] (sum v)) (max x)) 5)))) from: T where: (> x 100) by: k}) M) -- "select by: output `r` aggregates an aggregate of the group"
+(try (select {r: (+ 1 (as 'I64 (and (< (max x) 0) (> ((fn [v] (sum v)) (max x)) 5)))) from: T where: (> x 100) by: [k x]}) M) -- "select by: output `r` aggregates an aggregate of the group"
+(try (select {r: (+ 1 (as 'I64 (and (< (max x) 0) (> ((fn [v] (sum v)) (max x)) 5)))) from: T where: (> x 100) by: {a: k b: x}}) M) -- "select by: output `r` aggregates an aggregate of the group"
+(try (select {r: (+ 1 (as 'I64 (and (< (max x) 0) (> ((fn [v] (sum v)) (max x)) 5)))) from: (take T 0) by: [k x]}) M) -- "select by: output `r` aggregates an aggregate of the group"
+(try (select {r: (and (< (max x) 0) (> (sum (max x)) 5)) from: T where: (> x 100) by: [k x]}) M) -- "select by: output `r` aggregates an aggregate of the group"
+(try (select {r: (and false (> (sum (max x)) 5)) from: T where: (> x 100) by: {a: k b: x}}) M) -- "select by: output `r` aggregates an aggregate of the group"
+(at (select {r: (+ 1 (as 'I64 (and (< (max x) 0) (> ((fn [v] (sum v)) (max x)) 5)))) from: T by: [k x]}) 'r) -- [1 1 1 1 1 1 1]
+(try (at (select {r: (and false (> (sum (max x)) 5)) from: T where: (> x 100) by: k}) 'r) M) -- "select by: output `r` aggregates an aggregate of the group"
+(try (at (select {r: (or true (> (f6 (max x)) 5)) from: T where: (> x 100) by: k}) 'r) E) -- 'domain
+;; an update refolds as before (select.md, the refold rule)
+(try (at (update {r: (and false (> (sum (max x)) 5)) from: T by: k}) 'r) M) -- "update by: output `r` aggregates an aggregate of the group"
+
+;; nothing is evaluated twice: each clause and output runs once whether the
+;; select answers or is refused, on its one path
+(set n 0)
+(set C (fn [v] (set n (+ n 1)) v))
+(at (select {r: (and false (> (sum (max x)) 5)) from: (C T) by: k}) 'r) -- [false false false false]
+n -- 1
+(set n 0)
+(try (at (select {r: (and (> (max x) 2) (> (sum (max x)) 5)) from: (C T) by: k}) 'r) E) -- 'domain
+n -- 1
+(set n 0)
+(at (select {r: (and false (> (sum (max x)) 5)) from: T where: (C (> x 0)) by: k}) 'r) -- [false false false false]
+n -- 1
+(set n 0)
+(at (select {r: (and false (> (sum (max x)) 5)) from: T by: (C k)}) 'r) -- [false false false false]
+n -- 1
+(set n 0)
+(at (select {r: (and false (> (sum (max x)) 5)) s: (C (sum x)) from: T by: k}) 's) -- [3 7 11 9]
+n -- 1
+(set n 0)
+(at (select {r: (and (> (max x) 0) false (> (sum (max x)) 5)) s: (C (sum x)) from: T by: k}) 'r) -- [false false false false]
+n -- 1
+;; an output whose helper sets a name keeps the refusal; the helper's
+;; statement ran once, as on dev
+(set n 0)
+(try (at (select {r: (and (C false) (> (sum (max x)) 5)) from: T by: k}) 'r) E) -- 'domain
+n -- 1
+(set n 0)
+(at (select {r: (and false (> (sum (max x)) 5)) from: T by: k take: (C 2)}) 'k) -- [1 2]
+n -- 1
+
+;; take:, asc: and desc: apply to the groups: no group is told from them
+(count (select {r: (and false (> (sum (max x)) 5)) from: T by: k take: 0})) -- 0
+(at (select {r: (and false (> (sum (max x)) 5)) s: (sum x) from: T by: k desc: s take: 2}) 'k) -- [3 4]
+(at (select {r: (and false (> (sum (max x)) 5)) s: (sum x) from: T by: k asc: s take: -1}) 'k) -- [3]
+(try (select {r: (and false (> (sum (max x)) 5)) from: T where: (> x 100) by: k take: 0}) E) -- 'domain
+;; a take: of none over groups there are: the empty table, with any number
+;; of keys
+(set T2 (table [k j x] (list [3 1 3 2] [1 1 1 2] [5 1 6 3])))
+(cols (select {r: (+ 1 (as 'I64 (and (< (max x) 0) (> (sum (max x)) 5)))) from: T2 by: [k j] take: 0})) -- [k j r]
+(count (select {r: (+ 1 (as 'I64 (and (< (max x) 0) (> (sum (max x)) 5)))) from: T2 by: [k j] take: 0})) -- 0
+(count (select {r: (+ 1 (as 'I64 (and (< (max x) 0) (> (sum (max x)) 5)))) from: T2 by: k take: 0})) -- 0
+(try (select {r: (+ 1 (as 'I64 (and (< (max x) 0) (> (sum (max x)) 5)))) from: T2 where: (> x 100) by: [k j] take: 0}) E) -- 'domain
+;; in the order written, which is the sort's priority, each as often as
+;; written: as its twin with the operand a literal
+(at (select {r: (and false (> (sum (max x)) 5)) s: (sum x) from: T by: k desc: s asc: k}) 'k) -- [3 4 2 1]
+(at (select {r: (and false false) s: (sum x) from: T by: k desc: s asc: k}) 'k) -- [3 4 2 1]
+(at (select {r: (and false (> (sum (max x)) 5)) s: (sum x) from: T by: k asc: k desc: s}) 'k) -- [1 2 3 4]
+(at (select {r: (and false (> (sum (max x)) 5)) s: (sum x) from: T by: k desc: s asc: k take: 2}) 'k) -- [3 4]
+(at (select {r: (and false (> (sum (max x)) 5)) s: (sum x) from: T by: k take: 2 desc: s asc: k}) 'k) -- [3 4]
+(at (select {r: (and false (> (sum (max x)) 5)) s: (sum x) from: T by: k asc: k take: 2 desc: s}) 'k) -- [1 2]
+(at (select {r: (and false (> (sum (max x)) 5)) s: (sum x) from: T by: k asc: k desc: s asc: s}) 'k) -- [1 2 3 4]
+(at (select {r: (and false (> (sum (max x)) 5)) s: (sum x) from: T by: k desc: s take: [1 2]}) 'k) -- [4 2]
+(at (select {r: (and false (> (sum (max x)) 5)) s: (sum x) from: T by: {kk: k} asc: kk take: 2}) 'kk) -- [1 2]
+
+;; a raise in a helper beside a deferred operand: the helper keeps the
+;; refusal, as on dev; a raise written in place is the select's error, as
+;; its twin's
+(set B (fn [v] (raise 'boom)))
+(try (at (select {r: (and (> (max x) 2) (B 1) (> (sum (max x)) 5)) from: T by: k}) 'r) M) -- "select by: output `r` aggregates an aggregate of the group"
+(try (at (select {r: (and (> (max x) 2) (raise 'boom) (> (sum (max x)) 5)) from: T by: k}) 'r) (fn [e] e)) -- 'boom
+(try (at (select {r: (and (> (max x) 2) (raise 'boom) true) from: T by: k}) 'r) (fn [e] e)) -- 'boom
+
+;; a clause's own error, where no group reaches the operand, is the
+;; select's, as its twin's: a sort key that is no output, a take: that is
+;; no count (dev refused both before reading them)
+(try (select {r: (and false (> (sum (max x)) 5)) s: (sum x) from: T by: k asc: c}) E) -- 'schema
+(try (select {r: (and false false) s: (sum x) from: T by: k asc: c}) E) -- 'schema
+(try (select {r: (and false (> (sum (max x)) 5)) s: (sum x) from: T by: k take: 'a}) M) -- (try (select {r: (and false false) s: (sum x) from: T by: k take: 'a}) M)
+(try (select {r: (and false (> (sum (max x)) 5)) s: (sum x) from: T by: k take: 'a}) E) -- 'domain
+
+;; an output written twice under one name, the deferred one in either
+;; position, or both deferred: as its twin, each by its position
+(set P (fn [t] (map (fn [c] (at t c)) (cols t))))
+(P (select {r: (and false (> (sum (max x)) 5)) r: (sum x) from: T by: k})) -- (P (select {r: (and false false) r: (sum x) from: T by: k}))
+(P (select {r: (and false (> (sum (max x)) 5)) r: (sum x) from: T by: k})) -- (list [1 2 3 4] [3 7 11 9] [3 7 11 9])
+(P (select {r: (sum x) r: (and false (> (sum (max x)) 5)) from: T by: k})) -- (P (select {r: (sum x) r: (and false false) from: T by: k}))
+(P (select {r: (and false (> (sum (max x)) 5)) r: (or true (> (sum (max x)) 5)) from: T by: k})) -- (P (select {r: (and false false) r: (or true true) from: T by: k}))
+(P (select {r: (and false (> (sum (max x)) 5)) r: (or true (> (sum (max x)) 5)) from: T by: k})) -- (list [1 2 3 4] [false false false false] [false false false false])
+(try (select {r: (and (> (max x) 2) (> (sum (max x)) 5)) r: (and false (> (sum (max x)) 5)) from: T by: k}) M) -- "select by: output `r` aggregates an aggregate of the group"
+(try (select {r: (and false (> (sum (max x)) 5)) r: (sum x) from: T where: (> x 100) by: k}) M) -- "select by: output `r` aggregates an aggregate of the group"
+;; two outputs deferred, one a group reaches: the refusal names that one
+(P (select {r: (and false (> (sum (max x)) 5)) s: (or true (> (sum (max x)) 5)) from: T by: k})) -- (list [1 2 3 4] [false false false false] [true true true true])
+(try (select {r: (and false (> (sum (max x)) 5)) s: (and (> (max x) 2) (> (sum (max x)) 5)) from: T by: k}) M) -- "select by: output `s` aggregates an aggregate of the group"
