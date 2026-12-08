@@ -5264,7 +5264,7 @@ ray_t* ray_take_fn(ray_t* vec, ray_t* n_obj) {
      * — symmetric with drop and the window verbs — rather than letting a null
      * count through.  Float counts are already rejected above, so is_numeric
      * here only admits integer atoms (and implies ray_is_atom). */
-    if (is_numeric(n_obj) && as_i64(n_obj) == INT64_MIN)
+    if (ray_count_atom_null(n_obj))
         return ray_error("type", "take: count is null or out of range");
     /* Char take: (take 'a' n) → string of n copies of char */
     if (ray_is_atom(vec) && vec->type == -RAY_STR && ray_str_len(vec) == 1 && ray_is_atom(n_obj) && is_numeric(n_obj)) {
@@ -5520,12 +5520,11 @@ ray_t* ray_drop_fn(ray_t* vec, ray_t* n_obj) {
     if (!collection_count(vec, &len))
         return ray_error("type", "drop: expected a collection, got %s", vec ? ray_type_name(vec->type) : "null");
 
-    int64_t n = as_i64(n_obj);
-    /* INT64_MIN is the i64 null sentinel (0N) and `-INT64_MIN` is signed-
-     * overflow UB; reject it as a type error, symmetric with take, rather
-     * than silently dropping the whole collection. */
-    if (n == INT64_MIN)
+    /* A null count (0N of any integer width) is not a drop amount; reject
+     * it, symmetric with take, rather than read it as a huge magnitude. */
+    if (ray_count_atom_null(n_obj))
         return ray_error("type", "drop: count is null or out of range");
+    int64_t n = as_i64(n_obj);
     int64_t start = 0;
     int64_t amount = len;
     if (n >= 0) {
