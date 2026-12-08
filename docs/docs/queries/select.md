@@ -694,7 +694,9 @@ outside the query does on those rows, in a `select` and in an `update`
   its argument and hands to itself by `self`; a ninth or later argument of a
   helper. The search stops at 128
   helpers (each counted once for the functions it is handed), 256 names in
-  scope and 65,536 forms.
+  scope and 65,536 forms. Past any of these the call is not found either, with
+  no message: a closure called under 256 names in scope is called once, under
+  257 once per row.
 - **Under `by:`, an output that reads a closure's output reads its value**, each
   group's own: in `{m: (hs i) n: (+ m 1)}` the closure runs once per group.
 - **An aggregate around the call** reads the closure's value: `(sum (hs i))` is 9.

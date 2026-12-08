@@ -706,12 +706,13 @@ static test_result_t test_cow_closure_fail(void) {
         "(set me (fn [n] (fn [x] (+ n x))))",
         "(set cS (mk 2))",
         "(set cE (me 2))",
+        "(set cR ((fn [n] (fn [x] (if (> x n) (- x 1) 0))) 2))",
         "(set pS (fn [x] (+ 2 (sum x))))",
         "(set ap (fn [f y] (f y)))",
         "(set H (fn [x] (let f (mk 2)) (f x)))",
         "(set fs (list pS cS))",
         /* each run once: its compiled body is its own, not the query's */
-        "(list (cS L) (cE L) (pS L) (ap cS L) (H L) ((mk 3) L))",
+        "(list (cS L) (cE L) (cR L) (pS L) (ap cS L) (H L) ((mk 3) L))",
     };
     for (size_t i = 0; i < sizeof setup / sizeof *setup; i++) {
         ray_t* r = ray_eval_str(setup[i]);
@@ -733,11 +734,17 @@ static test_result_t test_cow_closure_fail(void) {
         "(update {r: (cE x) from: Tc})",
         "(update {x: (+ L (cE x)) from: Tc where: (> k 2)})",
         "(update {r: ((mk 3) x) from: Tc by: g})",
+        /* proven a function of each row (clo_row) */
+        "(select {r: (cR x) from: Tc by: g})",
+        "(select {m: (cR x) n: (+ m (cS x)) from: Tc where: (> k 2) by: g})",
+        "(update {x: (cR x) from: Tc where: (> k 2)})",
+        "(update {x: (cR x) r: (cE x) from: Tc where: (> k 5)})",
+        "(update {r: (cR x) from: Tc by: g})",
     };
     int bad = 0;
     for (size_t i = 0; i < sizeof qs / sizeof *qs; i++)
         if (take_sweep_one(qs[i], false) <= 0) bad++;
-    ray_t* z = ray_eval_str("(do (set Tc 0) (set L 0) (set cS 0) (set cE 0) (set fs 0))");
+    ray_t* z = ray_eval_str("(do (set Tc 0) (set L 0) (set cS 0) (set cE 0) (set cR 0) (set fs 0))");
     if (z && !RAY_IS_ERR(z)) ray_release(z);
     TEST_ASSERT_FMT(bad == 0, "%d queries answered other than the answer or oom keeping nothing", bad);
     PASS();

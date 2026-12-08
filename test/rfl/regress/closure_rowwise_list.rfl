@@ -1,0 +1,83 @@
+;; The closures evaluated once over the table under by:, and over every row in
+;; an update whose where: keeps more than a quarter of them, are those proven a
+;; function of each row: built of the builtins in clo_row_ops (query.c).  Every
+;; builtin here is called in a closure and in its twin, whose `do` is never
+;; proven, so the twin is called per group and over the kept rows alone.  A
+;; builtin put in the list that is not element-wise gives another answer.
+;; One update keeps rows 1 to 10 of 12: the rows dropped hold the first, last,
+;; largest and smallest cell, the one false of b and the one true of a.  The
+;; other drops rows at one end only, which a reverse or a median sees.
+(set T (table [i f b a h g k] (list [9 3 0N 8 2 5 4 7 7 4 6 1] [9.5 -2.0 0.0 0Nf 3.5 9.0 -1.0 0.5 2.5 4.0 0.0 -7.5] [true true true true true true true true true true true false] [true false false false false false false false false false false false] [9 3 2 8 2 5 4 7 7 4 6 1] [1 2 1 3 2 1 2 2 1 2 2 4] (til 12))))
+(set er (fn [e] (format "ERR %" (at e 'code))))
+;; what the global XC answers by group and in the update.  By name: a closure
+;; that a local holds is never proven
+(set XC 0)
+(set ans (fn [] (str-join (list (format "%" (try (select {r: (XC i) from: T by: g}) er)) (format "%" (try (update {r: (XC i) from: T where: (in k (+ 1 (til 10)))}) er)) (format "%" (try (update {r: (XC i) from: T where: (> k 2)}) er)) (format "%" (try (select {r: (XC f) from: T by: g}) er)) (format "%" (try (update {r: (XC f) from: T where: (in k (+ 1 (til 10)))}) er)) (format "%" (try (update {r: (XC f) from: T where: (> k 2)}) er)) (format "%" (try (select {r: (XC b) from: T by: g}) er)) (format "%" (try (update {r: (XC b) from: T where: (in k (+ 1 (til 10)))}) er)) (format "%" (try (update {r: (XC b) from: T where: (> k 2)}) er)) (format "%" (try (select {r: (XC a) from: T by: g}) er)) (format "%" (try (update {r: (XC a) from: T where: (in k (+ 1 (til 10)))}) er)) (format "%" (try (update {r: (XC a) from: T where: (> k 2)}) er)) (format "%" (try (select {r: (XC h) from: T by: g}) er)) (format "%" (try (update {r: (XC h) from: T where: (in k (+ 1 (til 10)))}) er)) (format "%" (try (update {r: (XC h) from: T where: (> k 2)}) er))) " ")))
+;; the text of a check of the call c.  Each lambda names n, or it would hold
+;; nothing and be no closure
+(set V "2")
+(set chk (fn [c] (format "(set XC ((fn [n] (fn [x] (let z n) %)) %)) (set A1 (ans)) (set XC ((fn [n] (fn [x] (do n %))) %)) (if (== A1 (ans)) 0 (set BAD (concat BAD (enlist \"%\"))))" c V c V c)))
+(set run (fn [cs] (concat (concat "(do " (str-join (map chk cs) " ")) " 0)")))
+(set BAD [])
+;; one argument: those in the list, then those that are not element-wise
+(eval (parse (run (map (fn [b] (format "(% x)" b)) ["neg" "abs" "floor" "ceil" "signum" "round" "sqrt" "log" "exp" "reciprocal" "sin" "cos" "tan" "asin" "acos" "atan" "not" "nil?"])))) -- 0
+BAD -- []
+(eval (parse (run (map (fn [b] (format "(% x)" b)) ["count" "sum" "prod" "avg" "min" "max" "first" "last" "med" "mode" "all" "any" "dev" "stddev" "var" "var_pop"])))) -- 0
+BAD -- []
+(eval (parse (run (map (fn [b] (format "(% x)" b)) ["reverse" "asc" "desc" "iasc" "idesc" "rank" "distinct" "group" "where" "enlist" "list" "type" "raze"])))) -- 0
+BAD -- []
+(eval (parse (run (map (fn [b] (format "(% x)" b)) ["lag" "lead" "deltas" "ratios" "fills" "sums" "avgs" "mins" "maxs" "prds" "differ"])))) -- 0
+BAD -- []
+;; two arguments: those in the list, then others, the column on either side or both
+(eval (parse (run (map (fn [b] (format "(% x n)" b)) ["+" "-" "*" "/" "%%" "==" "!=" "<" "<=" ">" ">="])))) -- 0
+(eval (parse (run (map (fn [b] (format "(% n x)" b)) ["+" "-" "*" "/" "%%" "==" "!=" "<" "<=" ">" ">="])))) -- 0
+(eval (parse (run (map (fn [b] (format "(% x x)" b)) ["+" "-" "*" "/" "%%" "==" "!=" "<" "<=" ">" ">="])))) -- 0
+(eval (parse (run (map (fn [b] (format "(% x n)" b)) ["at" "bin" "binr" "concat" "cov" "cut" "drop" "except" "fill" "filter" "find" "in" "mavg" "mcount" "mdev" "mmax"])))) -- 0
+(eval (parse (run (map (fn [b] (format "(% n x)" b)) ["at" "bin" "binr" "concat" "cov" "cut" "drop" "except" "fill" "filter" "find" "in" "mavg" "mcount" "mdev" "mmax"])))) -- 0
+(eval (parse (run (map (fn [b] (format "(% x x)" b)) ["at" "bin" "binr" "concat" "cov" "cut" "drop" "except" "fill" "filter" "find" "in" "mavg" "mcount" "mdev" "mmax"])))) -- 0
+(eval (parse (run (map (fn [b] (format "(% x n)" b)) ["mmin" "msum" "mvar" "not-in" "pearson_corr" "percentile" "quantile" "rotate" "scov" "sect" "take" "union" "wavg" "wsum" "xbar" "xrank"])))) -- 0
+(eval (parse (run (map (fn [b] (format "(% n x)" b)) ["mmin" "msum" "mvar" "not-in" "pearson_corr" "percentile" "quantile" "rotate" "scov" "sect" "take" "union" "wavg" "wsum" "xbar" "xrank"])))) -- 0
+(eval (parse (run (map (fn [b] (format "(% x x)" b)) ["mmin" "msum" "mvar" "not-in" "pearson_corr" "percentile" "quantile" "rotate" "scov" "sect" "take" "union" "wavg" "wsum" "xbar" "xrank"])))) -- 0
+;; a captured 9 is only in a dropped row; 1 and 0.5 give one value of the rows
+(set V "9")
+(eval (parse (run ["(in n x)" "(not-in n x)" "(except x n)" "(find x n)" "(sect x n)"]))) -- 0
+(set V "1")
+(eval (parse (run ["(take x n)" "(top x n)" "(bot x n)" "(drop x n)" "(norm x)"]))) -- 0
+(set V "0.5")
+(eval (parse (run ["(quantile x n)" "(percentile x n)" "(get x x)" "(split x x)" "(mmu x x)" "(cross x x)"]))) -- 0
+(set V "2")
+BAD -- []
+;; an if per row, its arms of two types, nested and with a listed call; one of
+;; one value, one that reads the rows whole
+(eval (parse (run ["(if (> x n) x 0)" "(if (> x n) x 0.5)" "(if (nil? x) n (sqrt x))" "(if (> x n) (if (< x 7) 1 2) (neg x))" "(if (not (> x n)) x n)" "(if (> (count x) n) x 0)" "(if (> x (avg x)) x 0)" "(if (> x n) (sums x) 0)" "(if (> x n) (count x) 0)" "(if (> x n) x (first x))"]))) -- 0
+BAD -- []
+
+;; the answers themselves
+(set col (fn [r] (at r 'r)))
+(set mk2 (fn [n] (fn [x] (+ n (count x)))))
+(col (select {r: ((mk2 0) i) from: T by: g})) -- [4 6 1 1]
+(col (update {r: ((mk2 0) i) from: T where: (in k (+ 1 (til 10)))})) -- [0N 10 10 10 10 10 10 10 10 10 10 0N]
+(col (select {r: (((fn [n] (fn [x] (if (> x n) (- x n) 0))) 4) f) from: T by: g})) -- (list [5.5 0.0 5.0 0.0] [0.0 0.0 0.0 0.0 0.0 0.0] [0.0] [0.0])
+;; a captured vector is not proven, though it is as long as the table: each
+;; group, and the kept rows, meet the whole of it
+(set VI ((fn [n] (fn [x] (if (> x n) x 0))) [1 1 1 1 1 1 1 1 1 1 1 1]))
+(set VA ((fn [n] (fn [x] (+ x n))) [1 1 1 1 1 1 1 1 1 1 1 1]))
+(select {r: (VI i) from: T by: g}) !- length
+(select {r: (VA i) from: T by: g}) !- length
+(update {r: (VI i) from: T where: (> k 2)}) !- length
+(update {r: (VA i) from: T where: (> k 2)}) !- length
+;; nor is an if in the query's own text: over no group it keeps its column
+(set cE ((fn [n] (fn [x] (+ n x))) 2))
+(type (col (select {r: (if (> i 1) (cE i) 0) from: T where: (> i 99) by: g}))) -- 'LIST
+;; some builtins take a null date and refuse a value, or compare it with a
+;; number: what is raised depends on the rows read, which stay those of a call
+;; over the kept rows for floor, and every row for == and neg
+(set TD (table [d k] (list [0Nd 0Nd 2024.01.01 0Nd 2024.01.02] [1 1 0 1 0])))
+(set FD ((fn [n] (fn [x] (let z n) (floor x))) 2))
+(set ED ((fn [n] (fn [x] (== x n))) 2))
+(set ND ((fn [n] (fn [x] (let z n) (neg x))) 2))
+(sum (nil? (col (update {r: (FD d) from: TD where: (== k 1)})))) -- 5
+(update {r: (FD d) from: TD where: (== k 0)}) !- type
+(update {r: (ED d) from: TD where: (== k 1)}) !- type
+(update {r: (ND d) from: TD where: (== k 1)}) !- type
+(update {r: (ED d) from: TD where: (> k 9)}) !- type

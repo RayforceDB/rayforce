@@ -5660,6 +5660,9 @@ typedef struct {
     clo_val_t out;
     bool      global, plain, takes;
 } clo_memo_t;
+/* The forms of the text from the closure's call found up to the whole text,
+ * innermost first; `max` + 1 of them: too many to hold. */
+typedef struct { const ray_t** form; int max; } clo_path_t;
 typedef struct {
     ray_t*           tbl;      /* its columns hide globals */
     ray_t*           keys;     /* and so do the first n_keys names here: */
@@ -5670,6 +5673,9 @@ typedef struct {
     int              n_env, n_pin, n_sets, next_id, n_memo, n_own, nodes;
     bool             body;     /* in a helper's body: no caller's local */
     bool             takes;    /* it may call a function it is handed */
+    bool             binds;    /* the text's let, or a set, bound a name */
+    const clo_path_t* path;    /* NULL, or where the way to the closure is written */
+    int              n_path;
     bool             hidden;   /* the verdict is this query's: a column or an output
                                 * hid a global lambda, or a dotted name was read */
     ray_t*           own[CLO_OWN];
@@ -5688,7 +5694,9 @@ static void clo_walk_init(clo_walk_t* w, ray_t* tbl, ray_t* keys, int64_t n_keys
     w->ret = clo_none;
     w->n_env = w->n_pin = w->n_sets = w->n_memo = w->n_own = w->nodes = 0;
     w->next_id = 1;
-    w->body = w->takes = w->hidden = false;
+    w->body = w->takes = w->hidden = w->binds = false;
+    w->path = NULL;
+    w->n_path = 0;
 }
 static void clo_stop(clo_walk_t* w) { w->nodes = CLO_NODES + 1; }
 /* One more form or call read: false past a bound of the walk, or when the
@@ -5991,7 +5999,7 @@ static bool clo_if(ray_t** es, int64_t n, clo_walk_t* w, int depth, clo_val_t* o
 }
 
 /* Does evaluating `e` call a closure?  *out: the function it gives. */
-static bool clo_calls(ray_t* e, clo_walk_t* w, int depth, clo_val_t* out) {
+static bool clo_calls_at(ray_t* e, clo_walk_t* w, int depth, clo_val_t* out) {
     *out = clo_none;
     if (!e) return false;
     if (e->type != RAY_LIST) { *out = clo_value(e, w); return false; }
@@ -6012,6 +6020,7 @@ static bool clo_calls(ray_t* e, clo_walk_t* w, int depth, clo_val_t* out) {
     if ((clo_is_form(f, (const void*)ray_let_fn) || clo_is_form(f, (const void*)ray_set_fn)) &&
         na == 2 && es[1] && es[1]->type == -RAY_SYM) {
         if (clo_calls(es[2], w, depth + 1, out)) return true;
+        w->binds |= !w->body || clo_is_form(f, (const void*)ray_set_fn);
         if (clo_is_form(f, (const void*)ray_let_fn)) w->env = clo_node(w, w->env, es[1]->i64, *out);
         else if (w->n_env + w->n_sets == CLO_ENV) clo_stop(w);
         else {
@@ -6061,6 +6070,15 @@ static bool clo_calls(ray_t* e, clo_walk_t* w, int depth, clo_val_t* out) {
     if (!(f.p->attrs & (RAY_FN_ATOMIC | RAY_FN_SPECIAL_FORM)) && clo_is_const(e, w))
         *out = (clo_val_t){ .kind = CV_EXPR, .p = e };
     return false;
+}
+static bool clo_calls(ray_t* e, clo_walk_t* w, int depth, clo_val_t* out) {
+    bool text = !w->body;
+    if (!clo_calls_at(e, w, depth, out)) return false;
+    if (w->path && text && w->n_path <= w->path->max) {
+        if (w->n_path < w->path->max) w->path->form[w->n_path] = e;
+        w->n_path++;
+    }
+    return true;
 }
 
 /* The global helpers found to call no closure and to give no function, kept
@@ -6123,12 +6141,14 @@ static bool clo_may_call(ray_t* e, const clo_names_t* c) {
 
 /* Does the output `e` over `tbl`, `keys` the query's names and the first
  * `n_keys` of them outputs or clauses before it, call a closure? */
-static __attribute__((noinline)) bool query_calls_closure(ray_t* e, ray_t* tbl, ray_t* keys, int64_t n_keys) {
+static __attribute__((noinline)) bool query_calls_closure_path(ray_t* e, ray_t* tbl, ray_t* keys, int64_t n_keys,
+                                                              const clo_path_t* path, int* n_path) {
     if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || closure_out(e)) return false;
     clo_names_t names = clo_names();
     if (!clo_may_call(e, &names)) return false;
     clo_walk_t w;
     clo_walk_init(&w, tbl, keys, n_keys);
+    w.path = path;
     uint64_t gen = __atomic_load_n(&g_env_lambda_gen, __ATOMIC_ACQUIRE);
     if (g_clo_none.gen != gen) { g_clo_none.gen = gen; g_clo_none.n = 0; }
     /* the helpers kept do not shorten the walk: its bounds would then depend
@@ -6147,7 +6167,11 @@ static __attribute__((noinline)) bool query_calls_closure(ray_t* e, ray_t* tbl, 
             g_clo_none.lam[g_clo_none.n++] = m->fn;
         }
     while (w.n_own > 0) ray_release(w.own[--w.n_own]);
+    if (path) *n_path = w.binds || w.n_path > path->max ? 0 : w.n_path;
     return r;
+}
+static bool query_calls_closure(ray_t* e, ray_t* tbl, ray_t* keys, int64_t n_keys) {
+    return query_calls_closure_path(e, tbl, keys, n_keys, NULL, NULL);
 }
 
 /* Does the head `h` call anything but a builtin that calls none of its
@@ -6160,20 +6184,40 @@ static __attribute__((noinline)) bool clo_head_runs(ray_t* h, ray_t* tbl, ray_t*
 }
 
 /* The output `e` with each call through which it calls a closure written as
- * the name `hole`: what stands around the closure's value.  Owned, or the
- * error. */
-static ray_t* closure_out_around(ray_t* e, int64_t hole, ray_t* tbl, ray_t* keys, int64_t n_keys, int depth) {
-    if (depth > CLO_DEPTH || !query_calls_closure(e, tbl, keys, n_keys)) { ray_retain(e); return e; }
+ * the name `hole`: what stands around the closure's value.  Every form is
+ * asked alone whether it calls one (query_calls_closure), or the answer is
+ * known from the form around it.  That search stopped at the first call and
+ * left its way there (n of path): each form on the way calls one, and what
+ * stands before it calls none, as long as no name was bound meanwhile, which
+ * a form asked alone would not see.  So no form is read again for each one
+ * around it.  Owned, or the error. */
+static ray_t* closure_around(ray_t* e, int64_t hole, ray_t* tbl, ray_t* keys, int64_t n_keys, clo_path_t* path, int n, int depth) {
+    if (depth > CLO_DEPTH || (n == 0 && !query_calls_closure_path(e, tbl, keys, n_keys, path, &n))) { ray_retain(e); return e; }
     ray_t** es = (ray_t**)ray_data(e);
     if (clo_head_runs(es[0], tbl, keys, n_keys)) { ray_t* h = ray_sym(hole); return h ? h : ray_error("oom", NULL); }
+    const ray_t* way = n > 1 ? path->form[n - 2] : NULL;
     ray_t* out = ray_list_new((int32_t)e->len);
     for (int64_t i = 0; i < e->len && out && !RAY_IS_ERR(out); i++) {
-        ray_t* x = i ? closure_out_around(es[i], hole, tbl, keys, n_keys, depth + 1) : (ray_retain(es[0]), es[0]);
+        ray_t* x = es[i];
+        if (i == 0 || !x || (way && x != way)) { if (x) ray_retain(x); }
+        else {
+            x = closure_around(x, hole, tbl, keys, n_keys, path, way ? n - 1 : 0, depth + 1);
+            way = NULL;        /* what stands after it was not searched */
+        }
         if (!x || RAY_IS_ERR(x)) { ray_release(out); return x ? x : ray_error("oom", NULL); }
         out = ray_list_append_take(out, x);
         ray_release(x);
     }
     return out ? out : ray_error("oom", NULL);
+}
+static ray_t* closure_out_around(ray_t* e, int64_t hole, ray_t* tbl, ray_t* keys, int64_t n_keys) {
+    ray_t* hdr = NULL;
+    clo_path_t path = { .max = CLO_DEPTH + 1 };
+    path.form = (const ray_t**)scratch_alloc(&hdr, (size_t)path.max * sizeof(ray_t*));
+    if (!path.form) return ray_error("oom", NULL);
+    ray_t* out = closure_around(e, hole, tbl, keys, n_keys, &path, 0, 0);
+    scratch_free(hdr);
+    return out;
 }
 
 /* Does `e` read the name `id`, one its own lambdas' parameters do not hide? */
@@ -6214,25 +6258,39 @@ static bool expr_reads_name(ray_t* e, int64_t id, int depth) {
  *   captured by a closure;
  * - a call of a builtin in clo_row_ops, known by its C function, on such
  *   operands;
+ * - in a lambda, an `if` of one condition and two arms: the condition a boolean per row,
+ *   which picks each row's cell, and the arms such values, both I64 or F64
+ *   or both of one type, so that the arms' types alone give the value's;
  * - a call of a lambda on such operands whose body is lets of such values or
  *   of lambdas, and one such value: an object a name holds, one written in
  *   place, or one such a call gives;
  * - a name the body itself binds, or, for the output's own text, a column.
  * Anything else is not proven: a builtin not in the list, a captured vector,
- * a free name, a list, an `if`, a symbol or a string.  So nothing here reads
+ * a free name, a list, an `if` of one value, a symbol or a string.  So nothing here reads
  * its operand as a whole or has an effect, what is read does not change
  * between two calls, and an error and the type of the value come from the
  * operands' types, which every group shares. */
-static const struct { void* fn; int8_t na; } clo_row_ops[] = {
-    { (void*)ray_add_fn, 2 }, { (void*)ray_sub_fn, 2 }, { (void*)ray_mul_fn, 2 }, { (void*)ray_div_fn, 2 },
-    { (void*)ray_mod_fn, 2 }, { (void*)ray_eq_fn, 2 },  { (void*)ray_neq_fn, 2 }, { (void*)ray_lt_fn, 2 },
-    { (void*)ray_lte_fn, 2 }, { (void*)ray_gt_fn, 2 },  { (void*)ray_gte_fn, 2 }, { (void*)ray_neg_fn, 1 },
-    { (void*)ray_abs_fn, 1 },
+/* what a builtin's value is of, its operands I64 or F64 */
+enum { RT_ARITH,     /* I64 of I64s, else F64 */
+       RT_F64, RT_BOOL,
+       RT_SAME };    /* its one operand's type */
+static const struct { void* fn; int8_t na; uint8_t rt; } clo_row_ops[] = {
+    { (void*)ray_add_fn, 2, RT_ARITH },  { (void*)ray_sub_fn, 2, RT_ARITH },    { (void*)ray_mul_fn, 2, RT_ARITH },
+    { (void*)ray_mod_fn, 2, RT_ARITH },  { (void*)ray_div_fn, 2, RT_F64 },      { (void*)ray_eq_fn, 2, RT_BOOL },
+    { (void*)ray_neq_fn, 2, RT_BOOL },   { (void*)ray_lt_fn, 2, RT_BOOL },      { (void*)ray_lte_fn, 2, RT_BOOL },
+    { (void*)ray_gt_fn, 2, RT_BOOL },    { (void*)ray_gte_fn, 2, RT_BOOL },     { (void*)ray_neg_fn, 1, RT_SAME },
+    { (void*)ray_abs_fn, 1, RT_SAME },   { (void*)ray_floor_fn, 1, RT_SAME },   { (void*)ray_ceil_fn, 1, RT_SAME },
+    { (void*)ray_signum_fn, 1, RT_SAME }, { (void*)ray_round_fn, 1, RT_F64 },   { (void*)ray_sqrt_fn, 1, RT_F64 },
+    { (void*)ray_log_fn, 1, RT_F64 },    { (void*)ray_exp_fn, 1, RT_F64 },      { (void*)ray_reciprocal_fn, 1, RT_F64 },
+    { (void*)ray_sin_fn, 1, RT_F64 },    { (void*)ray_cos_fn, 1, RT_F64 },      { (void*)ray_tan_fn, 1, RT_F64 },
+    { (void*)ray_asin_fn, 1, RT_F64 },   { (void*)ray_acos_fn, 1, RT_F64 },     { (void*)ray_atan_fn, 1, RT_F64 },
+    { (void*)ray_not_fn, 1, RT_BOOL },   { (void*)ray_nil_fn, 1, RT_BOOL },
 };
 enum { CR_NOT, CR_ATOM, CR_ROWS, CR_FN };   /* not proven, an atom, a value per row, a lambda */
 typedef struct clo_row_env clo_row_env_t;
 typedef struct {
     uint8_t              kind;
+    int8_t               t;       /* the type of its cells, 0: not known */
     ray_t*               fn;      /* CR_FN: the object, or */
     ray_t*               lit;     /* the lambda written so, in the scope env */
     const clo_row_env_t* env;
@@ -6242,14 +6300,24 @@ typedef struct {
     ray_t* tbl;
     ray_t* keys; int64_t n_keys;  /* the outputs and clauses before it, whose names hide columns */
     int n, steps;
+    bool every;                   /* it reads what may be a date or a time: evaluated over
+                                   * every row, in an update too, whatever it keeps */
     clo_row_env_t e[64];
 } clo_row_t;
 static size_t update_fixed_esz(int8_t t);
 static const clo_row_val_t clo_row_not = { .kind = CR_NOT };
-static inline clo_row_val_t clo_row_is(uint8_t kind, ray_t* fn, ray_t* lit, const clo_row_env_t* env) {
-    clo_row_val_t v = { kind, fn, lit, env };
+static inline clo_row_val_t clo_row_is(uint8_t kind, int8_t t) {
+    clo_row_val_t v = { kind, t, NULL, NULL, NULL };
     return v;
 }
+static inline clo_row_val_t clo_row_fn(ray_t* fn, ray_t* lit, const clo_row_env_t* env) {
+    clo_row_val_t v = { CR_FN, 0, fn, lit, env };
+    return v;
+}
+static inline bool clo_row_is_num(int8_t t) {
+    return t == RAY_BOOL || t == RAY_U8 || t == RAY_I16 || t == RAY_I32 || t == RAY_I64 || t == RAY_F32 || t == RAY_F64;
+}
+static inline bool clo_row_num(int8_t t) { return t == RAY_I64 || t == RAY_F64; }
 static const clo_row_env_t* clo_row_bind(clo_row_t* c, const clo_row_env_t* up, int64_t name, clo_row_val_t v) {
     if (c->n == 64) { c->steps = 0; return up; }
     c->e[c->n] = (clo_row_env_t){ up, name, v };
@@ -6276,7 +6344,7 @@ static clo_row_val_t clo_row_call(clo_row_val_t f, const clo_row_val_t* args, in
         for (int64_t i = 0; hk && i < hk->len; i++) {
             ray_t* v = ((ray_t**)ray_data(hv))[i];
             bool atom = v && v->type < 0 && update_fixed_esz((int8_t)-v->type);
-            env = clo_row_bind(c, env, sym_cell_runtime_id(hk, i), atom ? clo_row_is(CR_ATOM, NULL, NULL, NULL) : clo_row_not);
+            env = clo_row_bind(c, env, sym_cell_runtime_id(hk, i), atom ? clo_row_is(CR_ATOM, (int8_t)-v->type) : clo_row_not);
         }
     } else {
         ray_t** ls = (ray_t**)ray_data(f.lit);
@@ -6302,8 +6370,8 @@ static clo_row_val_t clo_row_call(clo_row_val_t f, const clo_row_val_t* args, in
  * name may be a column. */
 static clo_row_val_t clo_row(ray_t* e, clo_row_t* c, const clo_row_env_t* env, bool text, int depth) {
     if (!e || depth > 32 || --c->steps <= 0) return clo_row_not;
-    if (e->type == -RAY_I64 || e->type == -RAY_F64) return clo_row_is(CR_ATOM, NULL, NULL, NULL);
-    if (e->type == RAY_LAMBDA) return clo_row_is(CR_FN, e, NULL, NULL);
+    if (e->type == -RAY_I64 || e->type == -RAY_F64) return clo_row_is(CR_ATOM, (int8_t)-e->type);
+    if (e->type == RAY_LAMBDA) return clo_row_fn(e, NULL, NULL);
     if (e->type == -RAY_SYM) {
         if ((e->attrs & ATTR_QUOTED) || ray_sym_is_dotted(e->i64)) return clo_row_not;
         for (const clo_row_env_t* b = env; b; b = b->up) if (b->name == e->i64) return b->v;
@@ -6311,12 +6379,12 @@ static clo_row_val_t clo_row(ray_t* e, clo_row_t* c, const clo_row_env_t* env, b
         if (text && ray_env_has_lexical_local(e->i64)) return clo_row_not;
         if (tbl_has_col(c->tbl, e->i64)) {
             ray_col_meta_t m;
-            bool col = text && ray_table_col_meta(c->tbl, e->i64, &m) &&
-                       update_fixed_esz(RAY_IS_PARTED(m.type) ? (int8_t)RAY_PARTED_BASETYPE(m.type) : m.type);
-            return col ? clo_row_is(CR_ROWS, NULL, NULL, NULL) : clo_row_not;
+            if (!text || !ray_table_col_meta(c->tbl, e->i64, &m)) return clo_row_not;
+            int8_t t = RAY_IS_PARTED(m.type) ? (int8_t)RAY_PARTED_BASETYPE(m.type) : m.type;
+            return update_fixed_esz(t) ? clo_row_is(CR_ROWS, t) : clo_row_not;
         }
         ray_t* g = ray_env_get_global(e->i64);
-        return g && g->type == RAY_LAMBDA ? clo_row_is(CR_FN, g, NULL, NULL) : clo_row_not;
+        return g && g->type == RAY_LAMBDA ? clo_row_fn(g, NULL, NULL) : clo_row_not;
     }
     if (e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len < 2 || e->len > 9) return clo_row_not;
     ray_t** es = (ray_t**)ray_data(e);
@@ -6328,10 +6396,10 @@ static clo_row_val_t clo_row(ray_t* e, clo_row_t* c, const clo_row_env_t* env, b
         for (int64_t i = 0; i < c->n_keys && g; i++) if (sym_cell_runtime_id(c->keys, i) == es[0]->i64) g = NULL;
     }
     if (g && (void*)(uintptr_t)g->i64 == (void*)ray_fn)
-        return e->len >= 3 && !text ? clo_row_is(CR_FN, NULL, e, env) : clo_row_not;
+        return e->len >= 3 && !text ? clo_row_fn(NULL, e, env) : clo_row_not;
     clo_row_val_t f = g ? clo_row_not : clo_row(es[0], c, env, text, depth + 1);
     if (!g && f.kind != CR_FN) return clo_row_not;
-    clo_row_val_t a[8];
+    clo_row_val_t a[8] = { { 0 } };
     uint8_t top = CR_ATOM;
     for (int64_t i = 1; i < e->len; i++) {
         a[i - 1] = clo_row(es[i], c, env, text, depth + 1);
@@ -6339,21 +6407,40 @@ static clo_row_val_t clo_row(ray_t* e, clo_row_t* c, const clo_row_env_t* env, b
         if (a[i - 1].kind == CR_ROWS) top = CR_ROWS;
     }
     if (!g) return clo_row_call(f, a, e->len - 1, c, depth);
-    for (size_t i = 0; i < sizeof clo_row_ops / sizeof *clo_row_ops; i++)
-        if (clo_row_ops[i].fn == (void*)(uintptr_t)g->i64 && clo_row_ops[i].na == e->len - 1) return clo_row_is(top, NULL, NULL, NULL);
+    int8_t t = a[0].t, t2 = e->len > 2 ? a[e->len - 2].t : t;   /* the first and the last operand's */
+    if (ray_is_cond_fn((void*)(uintptr_t)g->i64)) {
+        t = a[1].t;
+        /* in the output's own text an if over no group gives another empty column */
+        if (text || e->len != 4 || a[0].kind != CR_ROWS || a[0].t != RAY_BOOL || !t ||
+            (t != t2 && !(clo_row_num(t) && clo_row_num(t2)))) return clo_row_not;
+        return clo_row_is(CR_ROWS, t == t2 ? t : RAY_F64);
+    }
+    for (size_t i = 0; i < sizeof clo_row_ops / sizeof *clo_row_ops; i++) {
+        if (clo_row_ops[i].fn != (void*)(uintptr_t)g->i64 || clo_row_ops[i].na != e->len - 1) continue;
+        uint8_t rt = clo_row_ops[i].rt;
+        bool num = clo_row_num(t) && clo_row_num(t2);
+        /* a date or a time: some take a null and refuse a value, so the
+         * error depends on the rows read */
+        if (!clo_row_is_num(t) || !clo_row_is_num(t2)) {
+            if (e->len == 2 && rt != RT_BOOL && clo_row_ops[i].fn != (void*)ray_neg_fn && clo_row_ops[i].fn != (void*)ray_abs_fn)
+                return clo_row_not;
+            c->every = true;
+        }
+        return clo_row_is(top, rt == RT_BOOL ? RAY_BOOL : !num ? 0 : rt == RT_F64 ? RAY_F64 : t == t2 ? t : RAY_F64);
+    }
     return clo_row_not;
 }
-static __attribute__((noinline)) bool clo_rowwise(ray_t* e, ray_t* tbl, ray_t* keys, int64_t n_keys) {
+static __attribute__((noinline)) bool clo_rowwise(ray_t* e, ray_t* tbl, ray_t* keys, int64_t n_keys, bool* every) {
     clo_row_t c;
-    c.tbl = tbl; c.keys = keys; c.n_keys = n_keys; c.n = 0;
+    c.tbl = tbl; c.keys = keys; c.n_keys = n_keys; c.n = 0; c.every = false;
     c.steps = 512;
     clo_row_val_t v = clo_row(e, &c, NULL, true, 0);
+    *every = c.every;
     return c.steps > 0 && v.kind == CR_ROWS;
 }
 
 /* The query `dict` over `tbl` with each output that calls a closure marked
- * (closure_out), or NULL when none does or all are.  Under by: and in an
- * update one that is a function of each row alone (clo_row) is not.  `by`: a select with
+ * (closure_out), or NULL when none does or all are.  Under by: one that is a function of each row alone (clo_row) is not.  `by`: a select with
  * by:, where an output that reads a marked one is marked too.  Owned, or
  * the error. */
 static ray_t* closure_out_readers(ray_t* e, ray_t* tbl, const int64_t* names, ray_t** outs, int n);
@@ -6386,11 +6473,12 @@ static __attribute__((noinline)) ray_t* query_mark_closures(ray_t* dict, ray_t* 
         const int64_t* rid = select_clause_ids();
         int64_t kid = sym_cell_runtime_id(keys, i);
         if (select ? select_clause_key(rid, kid) : kid == rid[0] || kid == rid[1] || kid == rid[2]) continue;
-        bool oom = g_plan_oom;
+        bool oom = g_plan_oom, every;
         bool calls = !is && query_calls_closure(v, tbl, keys, select ? i : 0);   /* an update's outputs read no output */
         if (RAY_UNLIKELY(g_plan_oom && !oom)) { err = ray_error("oom", NULL); break; }
-        /* proven a function of each row: the planner's own one evaluation */
-        if (calls && (by || !select) && clo_rowwise(v, tbl, keys, select ? i : 0)) calls = false;
+        /* proven a function of each row, under by: the planner's own one
+         * evaluation (an update's where: decides when its rows are known) */
+        if (calls && (by || (!select && dict_get(dict, "by"))) && clo_rowwise(v, tbl, keys, select ? i : 0, &every)) calls = false;
         if (!by) {
             if (!calls) continue;
             ray_t* m = closure_out_mark(v, kid, NULL, NULL, 0);
@@ -50497,7 +50585,7 @@ by_dict_done:
                          * the rows, as a literal does: (c 5), (in (c x) x) */
                         if (!closure_out(e)) continue;
                         scalars[n_scalars] = ray_sym_intern("#closure", 8);
-                        ray_t* around = closure_out_around(closure_out(e), scalars[n_scalars], tbl, ray_dict_keys(dict), i / 2, 0);
+                        ray_t* around = closure_out_around(closure_out(e), scalars[n_scalars], tbl, ray_dict_keys(dict), i / 2);
                         if (RAY_IS_ERR(around)) { around_err = around; break; }
                         int agg = select_closure_names_rows(e, tbl, dict_elems, i);
                         bool one;
@@ -54169,7 +54257,12 @@ typedef struct { const uint8_t* m; int64_t n, k, lo; bool run; } kept_mask_t;
 static kept_mask_t kept_mask_of(ray_t* mask) {
     const uint8_t* m = (const uint8_t*)ray_data(mask);
     int64_t n = mask->len, k = 0, lo = 0, hi = n - 1;
-    for (int64_t r = 0; r < n; r++) k += m[r] != 0;
+    for (int64_t r = 0; r < n;) {        /* in byte sums of at most 255 rows */
+        int64_t end = n - r > 255 ? r + 255 : n;
+        uint8_t b = 0;
+        for (; r < end; r++) b = (uint8_t)(b + (m[r] != 0));
+        k += b;
+    }
     while (k && !m[lo]) lo++;
     while (k && !m[hi]) hi--;
     return (kept_mask_t){ m, n, k, lo, k == 0 || hi - lo + 1 == k };
@@ -54295,12 +54388,22 @@ static ray_t* closure_kept_rows(ray_t* src, ray_t* x, ray_t* mask, const kept_ma
  * kept row holds no value to write: it takes the type of the column the
  * output writes, I64 for a new one.  `orig` (NULL: none): the column the
  * output updates; *merged is set when the answer is that column updated. */
-static __attribute__((noinline, cold)) ray_t* update_where_closure(ray_t* tbl, ray_t* e, ray_t* mask, ray_t* orig, bool* merged) {
+static __attribute__((noinline)) ray_t* update_where_closure(ray_t* tbl, ray_t* e, ray_t* mask, ray_t* orig, bool* merged) {
     kept_mask_t q = kept_mask_of(mask);
     int64_t k = q.k;
     ray_t* src = tbl;
     ray_retain(src);
     ray_t* x = closure_row_globals(closure_out(e), &src, NULL);
+    /* a function of each row alone, most rows kept: called over every row,
+     * which costs less than taking the kept ones out; the caller reads the
+     * value at those */
+    bool every = false;
+    if (!RAY_IS_ERR(x) && k < q.n && clo_rowwise(closure_out(e), tbl, NULL, 0, &every) && (every || k > q.n / 4)) {
+        ray_t* all = closure_out_eval(x, src, NULL, NULL);
+        ray_release(src);
+        ray_release(x);
+        return all;
+    }
     ray_t* sub = RAY_IS_ERR(x) ? x : closure_kept_rows(src, x, mask, &q);
     ray_release(src);
     if (!sub || RAY_IS_ERR(sub)) {
@@ -54363,7 +54466,7 @@ static __attribute__((noinline)) ray_t* update_merge_fixed(ray_t* out, ray_t* o,
     }
     return out;
 }
-static __attribute__((noinline, cold)) ray_t* update_where_marked(ray_t* tbl, ray_t* expr, ray_t* mask) {
+static __attribute__((noinline)) ray_t* update_where_marked(ray_t* tbl, ray_t* expr, ray_t* mask) {
     /* the column it updates; NULL for a new one */
     ray_t* orig = ray_table_col(tbl, closure_out_name(expr));
     if (orig && RAY_IS_ERR(orig)) return orig;
