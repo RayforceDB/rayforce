@@ -171,6 +171,20 @@ LOG -- [1 1 1 1]
 (set g1 (fn [] (if (> (sum i) 5) (sum i) (sum s))))
 (value (select {a: (HS i) r: (g1) from: T})) -- (list [9] [9])
 
+;; a let that hides a closure's name: the call of the local is none, so the
+;; output keeps the rows whatever the local is called
+(col (select {r: (if (> (count i) 0) (sum (D i)) (do (let D neg) (D i))) from: T})) -- [13 13 13 13]
+(col (select {r: (if (> (count i) 0) (sum (D i)) (do (let d neg) (d i))) from: T})) -- [13 13 13 13]
+(col (select {r: (or (sum (D i)) (do (let D neg) (D i))) from: T})) -- [true true true true]
+(col (select {r: (and (sum (D i)) (do (let D neg) (D i))) from: T where: (> i 9)})) -- []
+(col (select {r: (if (> (count i) 0) (sum (D i)) (do (let D HS) (D i))) from: T})) -- [13]
+;; a let that gives a closure a name no global has: as with the name above
+(col (select {r: (if (> (count i) 0) (sum (D i)) (do (let lc D) (lc i))) from: T})) -- [13 13 13 13]
+(col (select {r: (or (sum (D i)) (do (let lc D) (lc i))) from: T where: (> i 1)})) -- [true true]
+;; and the calls around one, on either side and nested
+(col (select {r: (+ (+ 0 (sum (D i))) (+ (max i) (+ 1 (HS i)))) from: T})) -- [27]
+(col (select {r: (+ (+ 0 (sum (D i))) (+ i (+ 1 (HS i)))) from: T})) -- [26 24 27 24]
+
 ;; ── once, in the order written ──
 (set GV 1)
 (set BG ((fn [u] (fn [x] (+ u (* GV (sum x))))) 1))
@@ -364,6 +378,17 @@ LOG -- [1]
 (col (select {r: (EW i) from: T where: (> i 9) by: k})) -- ()
 (col (update {r: (EW i) from: T where: (> i 1)})) -- [5 0N 7 0N]
 (value (select {m: (EW i) n: (sum m) from: T by: k})) -- (list [1 2] (list [5 1] [7 1]) [6 8])
+;; an if per row and the one-argument arithmetic, the arms' types alone giving
+;; the value's: a group of one arm's rows keeps the type
+(set RF ((fn [n] (fn [x] (if (> x n) x 0.5))) 2))
+(col (select {r: (RF i) from: T by: k})) -- (list [3.0 0.5] [4.0 0.5])
+(col (select {r: (RF i) from: T where: (< i 2) by: k})) -- (list [0.5] [0.5])
+(col (update {r: (RF i) from: T where: (> i 1)})) -- [3.0 0Nf 4.0 0Nf]
+(col (update {r: (RF i) from: T where: (in k [1 2])})) -- [3.0 0.5 4.0 0.5]
+(col (select {r: (((fn [n] (fn [x] (if (== x 1) n (floor (sqrt (* x x)))))) 7.0) i) from: T by: k})) -- (list [3.0 7.0] [4.0 7.0])
+;; a condition of one value, and one that reads the rows whole, are per group
+(col (select {r: (((fn [n] (fn [x] (if (> (count x) n) x (neg x)))) 1) i) from: T where: (!= i 3) by: k})) -- (list [-1] [4 1])
+(col (select {r: (((fn [n] (fn [x] (if (== x (max x)) n x))) 0) i) from: T by: k})) -- (list [0 1] [0 1])
 ;; not proven: what reads the argument whole, a captured vector, an effect, a
 ;; builtin's name bound to another function, an earlier output's name
 (col (select {r: (((fn [n] (fn [x] (- x (+ n (first x))))) 0) i) from: T by: k})) -- (list [0 -2] [0 -3])
