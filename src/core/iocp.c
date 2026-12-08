@@ -213,7 +213,9 @@ static void poll_dispatch(ray_poll_t* poll, uint64_t eid, int events)
         /* Loop: read data -> call read_fn -> if state advanced, read more.
          * Handles multi-phase protocols (handshake -> header -> payload)
          * arriving in a single wakeup. */
-        for (;;) {
+        sel->rx_cut = false;
+        for (int turn = 0;; turn++) {
+            if (turn >= RAY_POLL_RX_TURN) { sel->rx_cut = true; return; }   /* more to read before a write or a hangup */
             if (sel->rx.recv_fn && sel->rx.buf) {
                 while (sel->rx.buf->offset < sel->rx.buf->size) {
                     int64_t nr = sel->rx.recv_fn(
@@ -436,6 +438,8 @@ int64_t ray_poll_run_for(ray_poll_t* poll, int timeout_ms)
         ray_sys_free(sevs);
         if (failed) return -1;
 
+        if (timeout_ms == 0 || poll->code >= 0) ray_poll_finish_turns(poll);
+
         if (poll->timers) {
             if (ray_timers_fire_expired((ray_timers_t*)poll->timers) > 0)
                 ray_heap_note_activity();
@@ -444,7 +448,9 @@ int64_t ray_poll_run_for(ray_poll_t* poll, int timeout_ms)
         if (bounded) break;
     }
 
-    return poll->code >= 0 ? poll->code : 0;
+    if (poll->code < 0) return 0;
+    ray_poll_finish_turns(poll);
+    return poll->code;
 }
 
 int64_t ray_poll_run(ray_poll_t* poll)

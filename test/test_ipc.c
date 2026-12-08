@@ -6356,7 +6356,98 @@ static test_result_t test_ipc_timer_fills_table(void)    { SKIP("shares the help
 static test_result_t test_ipc_read_before_close(void)    { SKIP("shares the helpers above"); }
 #endif
 
+/* ---- Connections take turns ------------------------------------------------ */
+#if !defined(RAY_OS_WINDOWS)
+static test_result_t turns_on(uint16_t port) {
+    ray_poll_t* p = (ray_poll_t*)ray_runtime_get_poll();
+    for (int tcp = 0; tcp < 2; tcp++) {
+        ray_ipc_xport_policy_set(tcp ? RAY_IPC_XPORT_TCP : RAY_IPC_XPORT_AUTO);
+        int64_t hc = connect_retry(port), a = connect_retry(port), b = connect_retry(port);
+        TEST_ASSERT_TRUE(hc >= 0 && a >= 0 && b >= 0);
+        char src[400];
+        /* While the server waits for an answer on hc, a writes 1000 messages
+         * and closes, and b writes one: b's runs after a turn or two of a's,
+         * and all of a's run. */
+        snprintf(src, sizeof src, "(do (set FLOOD (fn [x] (map (fn [i] (.ipc.post %lld \"(set Q (+ Q 1))\")) (til 1000))"
+                 " (.ipc.post %lld \"(set SEEN Q)\") (.ipc.close %lld) 1)) 1)", (long long)a, (long long)b, (long long)a);
+        TEST_ASSERT_EQ_I(eval_i64(src), 1);
+        TEST_ASSERT_EQ_I(send_i64(hc, "(do (set Q 0) (set SEEN -1) (.ipc.send (.ipc.handle) \"(FLOOD 0)\"))"), 1);
+        TEST_ASSERT_EQ_I(send_until(hc, "Q", 1000), 1000);
+        TEST_ASSERT_TRUE(send_until(hc, "SEEN", 0) >= 0);
+        TEST_ASSERT_TRUE(send_i64(hc, "SEEN") <= 128);
+
+        /* A sync send runs what came before its reply and behind it, in
+         * order, before it returns.  The first message has the server write
+         * the second hundred, so all of it is there by then. */
+        snprintf(src, sizeof src, "(do (set L []) (set IN (fn [i] (if (== i 0) (.ipc.send %lld \"(POST 100)\") 0) (set L (concat L i)))) 1)", (long long)hc);
+        TEST_ASSERT_EQ_I(eval_i64(src), 1);
+        TEST_ASSERT_EQ_I(send_i64(b, "(do (set B (.ipc.handle)) (set POST (fn [n]"
+                                     " (map (fn [i] (.ipc.post B (list 'IN (+ n i)))) (til 100)) 5)) 1)"), 1);
+        TEST_ASSERT_EQ_I(send_i64(b, "(POST 0)"), 5);
+        TEST_ASSERT_EQ_I(eval_i64("(count L)"), 200);
+        TEST_ASSERT_EQ_I(eval_i64("(sum (as 'I64 (== L (til 200))))"), 200);
+
+        /* So too when they take longer than the send's time limit: the reply
+         * is there.  The second hundred is sent before it this time. */
+        snprintf(src, sizeof src, "(do (set L []) (set IN (fn [i] (if (== i 0) (do (.ipc.send %lld \"1\") (.time.sleep 2100)) 0) (set L (concat L i)))) 1)", (long long)hc);
+        TEST_ASSERT_EQ_I(eval_i64(src), 1);
+        snprintf(src, sizeof src, "(.ipc.send %lld \"(do (POST 0) (POST 100))\" 2000)", (long long)b);
+        TEST_ASSERT_EQ_I(eval_i64(src), 5);
+        TEST_ASSERT_EQ_I(eval_i64("(count L)"), 200);
+
+        /* a has 300 messages, and every fourth has the server send one on b.  A
+         * call without a wait reads a to its end and does not go round again
+         * for b's; one with a wait gives a its turn.  After ray_poll_exit,
+         * and after the last timer of a run that stays only for its timers,
+         * the rest of a's still run. */
+        for (int k = 0; k < 4; k++) {
+            a = connect_retry(port);
+            TEST_ASSERT_EQ_I(send_i64(a, "(do (set A (.ipc.handle)) (set ONE (fn [x] (.ipc.post B \"(set M (+ M 1))\") 1)) 1)"), 1);
+            snprintf(src, sizeof src, "(do (set M 0) (set N 0) (set GO (fn [i] (if (== 0 (%% i 4)) (.ipc.send %lld \"(ONE 0)\") 0) (set N (+ N 1)))) 1)", (long long)hc);
+            TEST_ASSERT_EQ_I(eval_i64(src), 1);
+            TEST_ASSERT_EQ_I(send_i64(hc, "(do (map (fn [i] (.ipc.post A (list 'GO i))) (til 300)) 5)"), 5);
+            if (k == 3) {
+                TEST_ASSERT_EQ_I(eval_i64("(do (set TM 0) (.time.timer.set 1 1 (fn [x] (set TM (+ TM 1)))) (.time.sleep 5) 1)"), 1);
+                ray_poll_drain_timers(p);
+                TEST_ASSERT_EQ_I(eval_i64("TM"), 1);
+                TEST_ASSERT_EQ_I(eval_i64("N"), 300);
+            } else {
+                ray_poll_run_for(p, k ? 1000 : 0);
+            }
+            if (k == 0) {
+                TEST_ASSERT_EQ_I(eval_i64("N"), 300);
+                TEST_ASSERT_TRUE(eval_i64("M") < 75);
+            } else if (k < 3) {
+                TEST_ASSERT_TRUE(eval_i64("N") > 0 && eval_i64("N") <= 128);
+            }
+            if (k == 2) {
+                ray_poll_exit(p, 0);
+                ray_poll_run(p);
+                p->code = -1;
+                TEST_ASSERT_EQ_I(eval_i64("N"), 300);
+            }
+            TEST_ASSERT_EQ_I(pump_until("M", 75), 75);
+            TEST_ASSERT_EQ_I(eval_i64("N"), 300);
+            ray_ipc_close(a);
+        }
+
+        /* One call without a wait serves all there is. */
+        TEST_ASSERT_EQ_I(eval_i64("(do (set L [-1]) 1)"), 1);
+        TEST_ASSERT_EQ_I(send_i64(hc, "(do (POST 200) (POST 300) (POST 400))"), 5);
+        ray_poll_run_for(p, 0);
+        TEST_ASSERT_EQ_I(eval_i64("(count L)"), 301);
+        ray_ipc_close(b);
+        ray_ipc_close(hc);
+    }
+    PASS();
+}
+static test_result_t test_ipc_turns(void) { return with_server("/tmp/ipc_turns", turns_on); }
+#else
+static test_result_t test_ipc_turns(void) { SKIP("test/serve.sh needs a POSIX shell"); }
+#endif
+
 const test_entry_t ipc_entries[] = {
+    { "ipc/turns",                       test_ipc_turns,                          ipc_setup, ipc_teardown },
     { "ipc/callbacks_close_open",        test_ipc_callbacks_close_open,           ipc_setup, ipc_teardown },
     { "ipc/read_before_close",           test_ipc_read_before_close,              ipc_setup, ipc_teardown },
     { "ipc/timer_fills_table",           test_ipc_timer_fills_table,              ipc_setup, ipc_teardown },

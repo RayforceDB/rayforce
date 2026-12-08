@@ -1232,7 +1232,11 @@ int64_t ray_poll_run(ray_poll_t* poll);
 
 /* Serve events and timers for at most timeout_ms milliseconds.
  * A negative timeout preserves ray_poll_run's blocking behavior; zero
- * performs one non-blocking drain.  Returns 0 (or an exit code) normally
+ * performs one non-blocking drain: each connection with input is read until
+ * it is found empty once.  Connections take turns of 64 messages.  With a
+ * timeout above zero a connection gets one turn in a call (two are possible
+ * on shared memory), and what it has left waits for the next call; messages
+ * that run long can still take the call past its timeout.  Returns 0 (or an exit code) normally
  * and -1 when poll is NULL or the platform event queue fails. */
 int64_t ray_poll_run_for(ray_poll_t* poll, int timeout_ms);
 

@@ -282,7 +282,7 @@ A common pattern is one data server with multiple query clients. Each client con
 
 !!! note "Note"
 
-    The server is single-threaded. Client queries are processed sequentially in the order they arrive. For CPU-intensive workloads, consider partitioning data across multiple server processes.
+    The server is single-threaded: it runs one message at a time, each connection's in the order they were sent. Connections take turns: after 64 messages from one, the others are looked at before its next. New connections, timers, and the open and close hooks of other connections can therefore run between one connection's messages. A message that ends the server (`(exit 0)`) or closes another connection can likewise run while messages sent earlier on that other connection still wait; those are then not run. For CPU-intensive workloads, consider partitioning data across multiple server processes.
 
 ## 7a. Fast Transports
 
@@ -388,6 +388,12 @@ ray_t* listener = ray_eval_str("(.sys.listen 7701)");
 ray_poll_run_for(poll, 200);
 ray_release(listener);
 ```
+
+In a call with a timeout above zero a connection gets one turn of 64 messages
+(two are possible on shared memory); what it has left waits for the next call.
+With zero, each connection with input is read until it is found empty once. On
+shared memory, the close hook of a peer that left more than a turn's messages and
+went can run in the next call.
 
 The restriction applies to connections created after the setter call;
 existing connections keep their original evaluation mode.

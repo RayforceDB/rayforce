@@ -162,6 +162,7 @@ struct ray_selector {
      * upgrade_send and ray_ipc_try_send_frame. */
     bool             tx_cut;
     bool             by_us;            /* closed by this side's own choice, not over what the peer did */
+    bool             rx_cut;           /* its last turn ended before its input did */
     uint64_t         round;            /* poll->round when it was registered */
     uint64_t         serial;           /* this selector's alone, 1.. : its id and its memory are used again */
     uint64_t         xport_serial;     /* of the selector at xport_id */
@@ -280,11 +281,22 @@ int             ray_poll_xport_attach(ray_poll_t* poll, ray_selector_t* sel,
  * errno EAGAIN), -1 with errno (EAGAIN when nothing is there yet). */
 int64_t         ray_poll_sel_recv(ray_selector_t* sel, uint8_t* buf, int64_t len);
 int64_t         ray_poll_sel_send(ray_selector_t* sel, const uint8_t* buf, int64_t len);
+/* Connections take turns: one is read this many times (two to a message,
+ * header and body) before the others are looked at.  The rest waits in its
+ * socket, whose event is raised again (no backend is edge-triggered), or in
+ * its ring, which the loop looks into before it waits. */
+#define RAY_POLL_RX_TURN 128
 /* Fill the selector's rx buffer and run its read_fn for every phase it
  * completes, until the stream has nothing more right now.  Returns 0 then,
- * or -1 when the selector was deregistered (peer gone, protocol error).
+ * 1 when its turn was over first (the rest is served on the next round), or
+ * -1 when the selector was deregistered (peer gone, protocol error).
  * The one rx pump: the poll backends and the sync-send wait share it. */
 int             ray_poll_serve_rx(ray_poll_t* poll, int64_t id);
+/* Reads on the connections whose last turn was cut, in turns, until each has
+ * been found empty once: what a run without a wait, and one that ends
+ * (ray_poll_exit), still owe them.  Takes up no other connection's input, so
+ * it ends when theirs does. */
+void            ray_poll_finish_turns(ray_poll_t* poll);
 /* Write what the queue holds and the stream takes; -1 when the selector
  * was deregistered on a write error. */
 int             ray_poll_serve_tx(ray_poll_t* poll, int64_t id);
