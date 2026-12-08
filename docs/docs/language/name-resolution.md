@@ -127,9 +127,13 @@ are lowered by the function the name holds: an alias of `deltas` or `+` is
 lowered as the builtin, and `sums` bound to a function of the user's or
 `ratios` bound to `count` is called as that function
 ([#2140](https://github.com/RayforceDB/rayforce/issues/2140)). `within`,
-`substr`, `replace`, `concat`, `xbar`, `trunc`, `fill` and `as` are still
-lowered by their spelling in a `where:`, so a function of the user's bound
-to one of those names runs the builtin there
+`substr`, `replace`, `concat`, `xbar`, `trunc`, `fill` and `as` go by the
+function too, in a `where:`, the outputs and an `update`: their own names
+are lowered while they hold the builtin, an alias of one is called by the
+evaluator, and a function of the user's bound to one of those names is
+called there, and `within` bound to `==` is `==`,
+`(within s ['a 'b])` raising `length` over a longer column as the direct
+call does, where the builtin ran before
 ([#2157](https://github.com/RayforceDB/rayforce/issues/2157)). A column
 named like a builtin (`count`, `max`, `first`, `+`, `in`, `reverse`,
 `distinct`, `if`) does not hide the builtin a head names, on every route: a

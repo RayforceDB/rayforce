@@ -8111,6 +8111,8 @@ static void reg_bind(const char* name, ray_t* obj) {
     reg_check(ray_env_bind(sym, obj) == RAY_OK, name, "binding failed");
     if (obj->type >= RAY_UNARY && obj->type <= RAY_VARY && (obj->aux[15] & RAY_FNQ_LOWER))
         ray_query_lowered_own(obj, sym);
+    else
+        ray_query_named_own(obj, sym);
 #ifdef DEBUG
     /* the flag is the planner's rule for the name that now holds it */
     assert(ray_fn_query_rowwise(obj) == (obj->type >= RAY_UNARY && obj->type <= RAY_VARY &&

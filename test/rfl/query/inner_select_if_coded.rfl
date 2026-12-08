@@ -110,12 +110,14 @@
 (at (try (select {from: T6 by: {k: (if (== s ['vqc 'vqb 'vqa]) "y" "n")} c: (count x)}) (fn [e] e)) 'msg) -- "expr eval: binary op operand lengths must match, got 6 and 3"
 ;; a head is the builtin it holds, not its spelling: with within
 ;; rebound to ==, the coded if does not take the bounds for a range, and
-;; the select answers as over the materialized inner select
+;; the select answers as the direct call, == of six rows against two
+;; (#2157), as the materialized inner select does
 (set W0 within)
 (set within ==)
 (set TW (table [s x] (list (take ['wqa 'wqb] 6) (til 6))))
-(set MWW (select {from: TW k: (if (within s ['wqa 'wqb]) "y" "n") x: x}))
-(at (select {from: (select {from: TW k: (if (within s ['wqa 'wqb]) "y" "n") x: x}) by: k c: (count x) asc: k}) 'c) -- (at (select {from: MWW by: k c: (count x) asc: k}) 'c)
+(within (at TW 's) ['wqa 'wqb]) !- length
+(select {from: TW k: (if (within s ['wqa 'wqb]) "y" "n") x: x}) !- length
+(select {from: (select {from: TW k: (if (within s ['wqa 'wqb]) "y" "n") x: x}) by: k c: (count x) asc: k}) !- length
 (set within W0)
 (at (select {from: (select {from: TW k: (if (within x [1 3]) "y" "n") x: x}) by: k c: (count x) asc: k}) 'c) -- [3 3]
 ;; parameters spelled like the builtins the checks know answer as the

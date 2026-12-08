@@ -1434,6 +1434,9 @@ bool ray_query_rowwise_at_registration(int64_t sym_id);
 /* Registration's record of the name a builtin the planner lowers is bound
  * under (its own name, as opposed to an alias's), #2140. */
 void ray_query_lowered_own(ray_t* fn, int64_t sym_id);
+/* The same for the builtins the planner lowers outside those tables
+ * (within, xbar, as, ...; #2157). */
+void ray_query_named_own(ray_t* fn, int64_t sym_id);
 #ifdef DEBUG
 /* Checks, once the builtins are registered, that each builtin the planner
  * lowers to a DAG node carries its place in the lowering tables
