@@ -5911,6 +5911,13 @@ static _Thread_local bool g_inline_in_lead_body;
  * query, read by a helper as a column or a global, or in a statement kept
  * as written.  An argument is counted once, where the query wrote it,
  * however often the parameter it binds is used. */
+static _Thread_local int64_t g_watch_ids_buf[64];
+static _Thread_local int64_t g_watch_hits_buf[64];
+/* The watch, held in those arrays rather than in a caller's frame: the
+ * walk reads it again after query_lead_write_value sets it, so a local's
+ * address stored here would outlive its scope (gcc -Wall reports it with
+ * -Wdangling-pointer).  One watch per thread, and none nested in another,
+ * as the pointers are thread-local. */
 static _Thread_local const int64_t* g_watch_ids;
 static _Thread_local int64_t* g_watch_hits;
 static _Thread_local int g_watch_n;
@@ -36723,7 +36730,7 @@ static ray_t* query_lead_write_value(ray_t* v, ray_t* tbl, const int64_t* wids, 
     g_inline_wrote_leads = false;
     g_inline_lead_calls = g_inline_lead_fx_calls = g_inline_lead_fx_unsafe = 0;
     int nstmts0 = g_lead_fx_nstmts;
-    int64_t ids[64], whits[64];
+    int64_t* ids = g_watch_ids_buf, *whits = g_watch_hits_buf;
     for (int j = 0; j < nwatch; j++) { ids[j] = wids[j]; whits[j] = 0; }
     g_watch_ids = ids; g_watch_hits = whits; g_watch_n = nwatch;
     bool pure = query_expr_effect_free(v);
