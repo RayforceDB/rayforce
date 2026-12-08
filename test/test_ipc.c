@@ -72,6 +72,7 @@
 #include "core/runtime.h"
 #include "core/poll.h"
 #include "core/timer.h"
+#include "app/repl.h"
 #include "store/serde.h"
 #include "mem/sys.h"
 #include "store/journal.h"
@@ -5803,7 +5804,519 @@ static test_result_t test_ipc_error_message_roundtrip(void) {
     PASS();
 }
 
+/* ---- Callbacks that close and open connections ----------------------------
+ * A hook or a request may close its own handle or others and open new ones.
+ * The server is a process of its own. */
+#if !defined(RAY_OS_WINDOWS)
+static int64_t hk_i64(ray_t* r, const char* q) {
+    int64_t v = r && r->type == -RAY_I64 ? r->i64 : INT64_MIN;
+    if (v == INT64_MIN) fprintf(stderr, "%.60s: %s\n", q, r && RAY_IS_ERR(r) ? ray_err_code(r) : "no integer");
+    drop(r);
+    return v;
+}
+#define HK_EVAL(q)    hk_i64(ray_eval_str(q), q)
+#define HK_SEND(h, q) hk_i64(send_str(h, q), q)
+static int64_t hk_wait(int64_t h, const char* q, int64_t want) {
+    int64_t v = 0;
+    for (int i = 0; i < 1000 && (v = HK_SEND(h, q)) != want; i++) sleep_ms(10);
+    return v;
+}
+static bool hk_closed(int64_t h) {
+    ray_t* r = send_str(h, "1");
+    bool closed = r && RAY_IS_ERR(r) && strcmp(ray_err_code(r), "io") == 0;
+    drop(r);
+    return closed;
+}
+
+/* on.close closing its own handle, then every other: once per connection. */
+static test_result_t close_in_hook_client(uint16_t port) {
+    TEST_ASSERT_EQ_I(HK_EVAL("(do (set C 0) (set .ipc.on.close (fn [h] (set C (+ C 1)) (.ipc.close h) (.ipc.close h))) 1)"), 1);
+    int64_t a = connect_retry(port);
+    ray_ipc_close(a);
+    TEST_ASSERT_EQ_I(HK_EVAL("C"), 1);
+    TEST_ASSERT_TRUE(hk_closed(a));
+    TEST_ASSERT_EQ_I(HK_EVAL("(do (set C 0) (set .ipc.on.close (fn [h] (set C (+ C 1)) (map (fn [k] (.ipc.close k)) (at (.ipc.handles) 'handle)))) 1)"), 1);
+    a = connect_retry(port);
+    int64_t b = connect_retry(port);
+    ray_ipc_close(a);
+    TEST_ASSERT_EQ_I(HK_EVAL("C"), 2);
+    TEST_ASSERT_TRUE(hk_closed(a) && hk_closed(b));
+    /* while the hook runs the handle still sends, posts and answers (.ipc.handle h),
+     * on the transport the connection has moved to as on TCP */
+    for (int tcp = 0; tcp < 2; tcp++) {
+    ray_ipc_xport_policy_set(tcp ? RAY_IPC_XPORT_TCP : RAY_IPC_XPORT_AUTO);
+    TEST_ASSERT_EQ_I(HK_EVAL("(do (set C 0) (set .ipc.on.close (fn [h] (.ipc.close h) (.ipc.post h \"(set P 5)\")"
+                             " (set C (+ (at (.ipc.handle h) 'handle) (* 100 (.ipc.send h \"P\")))))) 1)"), 1);
+    a = connect_retry(port);
+    TEST_ASSERT_EQ_I(HK_SEND(a, "(set P 0)"), 0);
+    ray_ipc_close(a);
+    TEST_ASSERT_EQ_I(HK_EVAL("C"), 500 + a);
+    }
+    /* on a handle closed here, a message larger than the peer's buffers waits for it */
+    for (int tcp = 0; tcp < 2; tcp++) {
+        ray_ipc_xport_policy_set(tcp ? RAY_IPC_XPORT_TCP : RAY_IPC_XPORT_AUTO);
+        a = connect_retry(port);
+        TEST_ASSERT_EQ_I(HK_SEND(a, "(do (set P 0) (set LEN (fn [v] (set P (+ P (count v))))) 1)"), 1);
+        TEST_ASSERT_EQ_I(HK_EVAL("(do (set .ipc.on.close (fn [h] (.ipc.post h (list 'LEN (til 4000000))))) 1)"), 1);
+        ray_ipc_close(a);
+        TEST_ASSERT_EQ_I(HK_EVAL("(do (set .ipc.on.close (fn [h] 0)) 1)"), 1);
+        a = connect_retry(port);
+        TEST_ASSERT_EQ_I(hk_wait(a, "P", 4000000), 4000000);
+        ray_ipc_close(a);
+    }
+    /* what the hook subscribes the handle to ends with it */
+    TEST_ASSERT_EQ_I(HK_EVAL("(do (set .ipc.on.close (fn [h] (.mc.sub \"t\" null))) 1)"), 1);
+    ray_ipc_close(connect_retry(port));
+    TEST_ASSERT_EQ_I(HK_EVAL("(at (.mc.stats) 'subscriptions)"), 0);
+    ray_ipc_xport_policy_set(RAY_IPC_XPORT_AUTO);
+    TEST_ASSERT_EQ_I(HK_EVAL("(do (set .ipc.on.close (fn [h] 0)) 1)"), 1);
+    PASS();
+}
+
+static test_result_t close_in_hook_server(uint16_t port) {
+    int64_t hc = connect_retry(port);
+    TEST_ASSERT_TRUE(hc >= 0);
+    /* its own handle; a send on it finds the client gone */
+    TEST_ASSERT_EQ_I(HK_SEND(hc, "(do (set C 0) (set .ipc.on.close (fn [h] (set C (+ C 1)) (.ipc.close h)"
+                                 " (try (.ipc.send h \"1\" 5000) (fn [e] 0)))) 1)"), 1);
+    ray_ipc_close(connect_retry(port));
+    TEST_ASSERT_EQ_I(hk_wait(hc, "C", 1), 1);
+    /* the other client's */
+    TEST_ASSERT_EQ_I(HK_SEND(hc, "(do (set C 0) (set K (.ipc.handle)) (set .ipc.on.close (fn [h] (set C (+ C 1))"
+                                 " (map (fn [k] (if (== k K) 0 (do (.ipc.close k) 0))) (at (.ipc.handles) 'handle)))) 1)"), 1);
+    int64_t a = connect_retry(port), b = connect_retry(port);
+    ray_ipc_close(a);
+    TEST_ASSERT_EQ_I(hk_wait(hc, "C", 2), 2);
+    TEST_ASSERT_TRUE(hk_closed(b));
+    /* a send on the closing handle reads what is no message */
+    TEST_ASSERT_EQ_I(HK_SEND(hc, "(do (set C 0) (set L 0) (set .ipc.on.open (fn [h] (set L h)))"
+                                 " (set .ipc.on.close (fn [h] (try (.ipc.send h \"1\" 5000) (fn [e] 0)) (set C (+ C 1)))) 1)"), 1);
+    ray_sock_t k = ray_sock_connect("127.0.0.1", port, 1000);
+    TEST_ASSERT_TRUE(k != RAY_INVALID_SOCK);
+    uint8_t hello[2] = { RAY_SERDE_WIRE_VERSION, 0 }, junk[64] = {0};
+    TEST_ASSERT_EQ_I(ray_sock_send(k, hello, 2), 2);
+    TEST_ASSERT_EQ_I(ray_sock_recv(k, hello, 2), 2);
+    hk_wait(hc, "(if (> L 0) 1 0)", 1);
+    ray_t* shut = ray_str("(do (.time.sleep 100) (.ipc.close L))", 37);
+    TEST_ASSERT_EQ_I(ray_ipc_send_async(hc, shut), RAY_OK);
+    ray_release(shut);
+    TEST_ASSERT_EQ_I(ray_sock_send(k, junk, sizeof junk), (int64_t)sizeof junk);
+    TEST_ASSERT_EQ_I(hk_wait(hc, "C", 1), 1);
+    ray_sock_close(k);
+    TEST_ASSERT_EQ_I(HK_SEND(hc, "(do (set .ipc.on.close (fn [h] 0)) (set .ipc.on.open (fn [h] 0)) 1)"), 1);
+    ray_ipc_close(hc);
+    PASS();
+}
+
+/* A request that closes its connection and opens another, which takes the
+ * same handle: its reply goes to no one, and the hang-up of the old
+ * connection does not end the new one. */
+static test_result_t reopen_in_request(uint16_t port, uint16_t peer, const char* peer_log) {
+    ray_ipc_xport_policy_set(RAY_IPC_XPORT_TCP);
+    int64_t hc = connect_retry(port);
+    TEST_ASSERT_TRUE(hc >= 0);
+    char src[512];
+    snprintf(src, sizeof src, "(do (.ipc.transport 'tcp) (set O 0) (set C 0)"
+             " (set .ipc.on.close (fn [h] (if (at (.ipc.handle h) 'inbound) 0 (set C (+ C 1)))))"
+             " (set R (fn [w] (.time.sleep w) (.ipc.close (.ipc.handle)) (set N (.ipc.open \"127.0.0.1:%u\")) (set O (+ O 1)) 5)) 1)", (unsigned)peer);
+    TEST_ASSERT_EQ_I(HK_SEND(hc, src), 1);
+    int64_t h = connect_retry(port);
+    ray_t* r = send_str(h, "(R 0)");
+    TEST_ASSERT_TRUE(r && RAY_IS_ERR(r));
+    drop(r);
+    TEST_ASSERT_EQ_I(hk_wait(hc, "O", 1), 1);
+    TEST_ASSERT_EQ_I(HK_SEND(hc, "(.ipc.send N \"(+ 1 2)\")"), 3);   /* the peer has read what came before */
+    FILE* f = fopen(ray_test_tmp(peer_log), "r");
+    TEST_ASSERT_NOT_NULL(f);
+    char line[256];
+    bool stray = false;
+    while (fgets(line, sizeof line, f)) stray |= strstr(line, "unexpected response") != NULL;
+    fclose(f);
+    TEST_ASSERT_FALSE(stray);
+    /* the server sleeps while the requests and the hang-ups come in, so each
+     * pair is one event to it */
+    int64_t hs[16];
+    for (int i = 0; i < 16; i++) TEST_ASSERT_TRUE((hs[i] = connect_retry(port)) >= 0);
+    ray_t* nap = ray_str("(.time.sleep 100)", 17);
+    TEST_ASSERT_EQ_I(ray_ipc_send_async(hc, nap), RAY_OK);
+    ray_release(nap);
+    ray_t* m = ray_str("(R 0)", 5);
+    for (int i = 0; i < 16; i++) {
+        TEST_ASSERT_EQ_I(ray_ipc_send_async(hs[i], m), RAY_OK);
+        ray_ipc_close(hs[i]);
+    }
+    ray_release(m);
+    TEST_ASSERT_EQ_I(hk_wait(hc, "O", 17), 17);
+    TEST_ASSERT_EQ_I(HK_SEND(hc, "C"), 0);
+    ray_ipc_close(hc);
+    PASS();
+}
+
+/* A peer that does not read does not hold up the close hook that posts to
+ * it: the post raises io. */
+static test_result_t post_to_stuck_peer(uint16_t port) {
+    for (int tcp = 0; tcp < 2; tcp++) {
+        ray_ipc_xport_policy_set(tcp ? RAY_IPC_XPORT_TCP : RAY_IPC_XPORT_AUTO);
+        int64_t hc = connect_retry(port);
+        TEST_ASSERT_EQ_I(HK_SEND(hc, "(do (.ipc.transport 'auto) (set E 0) (set M 0)"
+                                     " (set .ipc.on.close (fn [h] (set E (try (do (.ipc.post h M) 1) (fn [e] 7))))) 1)"), 1);
+        /* dropped for its full queue */
+        int64_t a = connect_retry(port);
+        TEST_ASSERT_TRUE(HK_SEND(a, "(.mc.sub \"t\" null)") > 0);
+        TEST_ASSERT_TRUE(HK_SEND(hc, "(do (.ipc.txlimit 200000) (.mc.pub \"t\" (til 5000000)))") > 0);
+        TEST_ASSERT_EQ_I(HK_SEND(hc, "E"), 7);
+        ray_ipc_close(a);
+        /* and for one that holds whole messages */
+        a = connect_retry(port);
+        TEST_ASSERT_TRUE(HK_SEND(a, "(.mc.sub \"t\" null)") > 0);
+        TEST_ASSERT_EQ_I(HK_SEND(hc, "(do (set E 0) (set i 0) (while (and (== E 0) (< i 5000)) (.mc.pub \"t\" (til 10000)) (set i (+ i 1))) E)"), 7);
+        ray_ipc_close(a);
+        /* gone one way, with nothing queued: a message larger than its buffers */
+        TEST_ASSERT_EQ_I(HK_SEND(hc, "(do (set E 0) (set M (til 5000000)) 1)"), 1);
+        a = connect_retry(port);
+        shutdown((int)ray_poll_get((ray_poll_t*)ray_runtime_get_poll(), a)->fd, SHUT_WR);
+        TEST_ASSERT_EQ_I(hk_wait(hc, "E", 7), 7);
+        ray_ipc_close(a);
+        TEST_ASSERT_EQ_I(HK_SEND(hc, "(do (set .ipc.on.close (fn [h] 0)) 1)"), 1);
+        ray_ipc_close(hc);
+    }
+    PASS();
+}
+
+/* A publication cut short by the queue limit: the close hook sends and posts
+ * as many bytes as are missing while the subscriber reads.  Each raises, and
+ * none is taken for the rest of the message. */
+static test_result_t send_after_cut(uint16_t port) {
+    for (int tcp = 0; tcp < 2; tcp++) {
+        ray_ipc_xport_policy_set(tcp ? RAY_IPC_XPORT_TCP : RAY_IPC_XPORT_AUTO);
+        int64_t hc = connect_retry(port), a = connect_retry(port);
+        TEST_ASSERT_EQ_I(HK_SEND(hc, "(do (.ipc.transport 'auto) (.ipc.txlimit 65536) (set C 0) (set E 0)"
+            " (set .ipc.on.close (fn [h] (.time.sleep 200) (try (do (.ipc.send h (til 2300000) 3000) (set E (+ E 100))) (fn [e] 0))"
+            " (map (fn [i] (.time.sleep 10) (try (do (.ipc.post h (til 200000)) (set E (+ E 1))) (fn [e] 0))) (til 12)) (set C 1))) 1)"), 1);
+        TEST_ASSERT_EQ_I(HK_EVAL("(do (set U 0) (set upd (fn [t s v] (set U (+ U 1)))) 1)"), 1);
+        TEST_ASSERT_TRUE(HK_SEND(a, "(.mc.sub \"t\" null)") > 0);
+        ray_t* pub = ray_str("(.mc.pub \"t\" (til 2130000))", 28);
+        TEST_ASSERT_EQ_I(ray_ipc_send_async(hc, pub), RAY_OK);
+        ray_release(pub);
+        sleep_ms(100);
+        for (int i = 0; i < 1000 && ray_ipc_handle_serial(a); i++) ray_poll_run_for((ray_poll_t*)ray_runtime_get_poll(), 10);
+        TEST_ASSERT_EQ_I(hk_wait(hc, "C", 1), 1);
+        TEST_ASSERT_EQ_I(HK_SEND(hc, "E"), 0);
+        TEST_ASSERT_EQ_I(HK_EVAL("U"), 0);
+        TEST_ASSERT_EQ_I(HK_SEND(hc, "(do (set .ipc.on.close (fn [h] 0)) 1)"), 1);
+        ray_ipc_close(hc);
+    }
+    PASS();
+}
+
+/* The same for a request cut short by its time limit: the server sleeps past
+ * it, then reads while the hook posts or sends. */
+static test_result_t send_after_expiry(uint16_t port) {
+    for (int k = 0; k < 4; k++) {
+        bool tcp = k & 1, send = k & 2;
+        ray_ipc_xport_policy_set(tcp ? RAY_IPC_XPORT_TCP : RAY_IPC_XPORT_AUTO);
+        int64_t hc = connect_retry(port), a = connect_retry(port);
+        TEST_ASSERT_EQ_I(HK_SEND(hc, "(do (set Q 0) (set CUT (fn [v] (set Q (+ Q 1)))) 1)"), 1);
+        TEST_ASSERT_EQ_I(HK_EVAL(send
+            ? "(do (set E 0) (set .ipc.on.close (fn [h] (.time.sleep 400) (try (do (.ipc.send h (til 2300000) 1000) (set E 1)) (fn [e] 0)))) 1)"
+            : "(do (set E 0) (set .ipc.on.close (fn [h] (.time.sleep 400)"
+              " (map (fn [i] (.time.sleep 10) (try (do (.ipc.post h (til 200000)) (set E (+ E 1))) (fn [e] 0))) (til 12)))) 1)"), 1);
+        ray_t* nap = ray_str("(.time.sleep 300)", 17);
+        TEST_ASSERT_EQ_I(ray_ipc_send_async(hc, nap), RAY_OK);
+        ray_release(nap);
+        char src[128];
+        snprintf(src, sizeof src, "(try (do (.ipc.send %lld (list 'CUT (til 2130000)) 100) 1) (fn [e] 0))", (long long)a);
+        TEST_ASSERT_EQ_I(HK_EVAL(src), 0);
+        TEST_ASSERT_EQ_I(HK_EVAL("E"), 0);
+        TEST_ASSERT_EQ_I(HK_EVAL("(do (set .ipc.on.close (fn [h] 0)) 1)"), 1);
+        TEST_ASSERT_EQ_I(HK_SEND(hc, "Q"), 0);
+        ray_ipc_close(hc);
+    }
+    PASS();
+}
+
+/* A close hook that sends with a time limit on its own handle (#2365), as
+ * the peer hangs up and as the poll is destroyed, the server busy. */
+static test_result_t send_in_hook(uint16_t port) {
+    for (int k = 0; k < 4; k++) {
+        ray_ipc_xport_policy_set(k & 1 ? RAY_IPC_XPORT_TCP : RAY_IPC_XPORT_AUTO);
+        ray_poll_t* p = (ray_poll_t*)ray_runtime_get_poll();
+        int64_t a = connect_retry(port);
+        TEST_ASSERT_TRUE(a >= 0);
+        TEST_ASSERT_EQ_I(HK_EVAL("(do (set C 0) (set .ipc.on.close (fn [h] (set C (+ C 1)) (.ipc.send h \"1\" 50))) 1)"), 1);
+        const char* q = k & 2 ? "(.time.sleep 200)" : "(.ipc.close (.ipc.handle))";
+        ray_t* m = ray_str(q, strlen(q));
+        TEST_ASSERT_EQ_I(ray_ipc_send_async(a, m), RAY_OK);
+        ray_release(m);
+        if (k & 2) {
+            ray_poll_destroy(p);
+            ray_runtime_set_poll(ray_poll_create());
+        } else {
+            for (int i = 0; i < 1000 && HK_EVAL("C") == 0; i++) ray_poll_run_for(p, 10);
+        }
+        TEST_ASSERT_EQ_I(HK_EVAL("C"), 1);
+        TEST_ASSERT_EQ_I(HK_EVAL("(do (set .ipc.on.close (fn [h] 0)) 1)"), 1);
+    }
+    PASS();
+}
+
+/* A request, or one evaluated inside it, closes the connection it came on
+ * and opens another, which gets the same descriptor: the new peer's cancel
+ * byte does not cancel it. */
+static test_result_t cancel_after_reopen(uint16_t port, uint16_t peer) {
+    ray_sock_t ls = ray_sock_listen(0), o = ray_sock_connect("127.0.0.1", port, 1000);
+    TEST_ASSERT_TRUE(ls != RAY_INVALID_SOCK && o != RAY_INVALID_SOCK);
+    uint8_t hello[2] = { RAY_SERDE_WIRE_VERSION, 0 }, in[2];
+    TEST_ASSERT_EQ_I(ray_sock_send(o, hello, 2), 2);
+    TEST_ASSERT_EQ_I(ray_sock_recv(o, in, 2), 2);
+    for (int k = 0; k < 4; k++) {
+        bool tcp = k & 1, nested = k & 2;
+        ray_ipc_xport_policy_set(tcp ? RAY_IPC_XPORT_TCP : RAY_IPC_XPORT_AUTO);
+        int64_t hc = connect_retry(port);
+        char src[768];
+        snprintf(src, sizeof src, "(do (.ipc.transport 'auto) (set A 0) (set W (.ipc.open \"127.0.0.1:%u\"))"
+                 " (set IN (fn [x] (.ipc.close X) (set N (.ipc.open \"127.0.0.1:%u\")) 1))"
+                 " (set R (fn [x] (set X (.ipc.handle)) %s (set A 1) (set i 0) (while (< i 20) (.time.sleep 20) (set i (+ i 1))) (set A 2))) 1)",
+                 (unsigned)peer, (unsigned)get_listen_port(ls),
+                 nested ? "(.ipc.send W \"(.ipc.send (.ipc.handle) \\\"(IN 0)\\\")\")" : "(IN 0)");
+        TEST_ASSERT_EQ_I(HK_SEND(hc, src), 1);
+        drop(send_str(connect_retry(port), "(R 0)"));   /* ends with its connection */
+        ray_sock_t c = ray_sock_accept(ls);
+        TEST_ASSERT_TRUE(c != RAY_INVALID_SOCK);
+        TEST_ASSERT_EQ_I(ray_sock_recv(c, in, 2), 2);
+        TEST_ASSERT_EQ_I(ray_sock_send(c, hello, 2), 2);
+        sleep_ms(50);
+        ray_sock_send_oob(c, tcp ? '!' : 1);
+        sleep_ms(50);
+        ray_sock_send_oob(o, '!');   /* the signal */
+        TEST_ASSERT_EQ_I(hk_wait(hc, "(if (== i 20) A 0)", 2), 2);
+        ray_sock_close(c);
+        ray_ipc_close(hc);
+    }
+    ray_sock_close(o);
+    ray_sock_close(ls);
+    PASS();
+}
+
+/* A handle's number kept while the connection closed and another took it. */
+static test_result_t kept_handles(uint16_t port, uint16_t peer) {
+    ray_ipc_xport_policy_set(RAY_IPC_XPORT_TCP);
+    int64_t hc = connect_retry(port), hp = connect_retry(peer);
+    char src[640];
+    /* one publication drops two subscribers; the close hook of the first
+     * closes the second and opens a connection, which stays */
+    snprintf(src, sizeof src, "(do (set N -1) (set L []) (.ipc.transport 'tcp) (.ipc.txlimit 200000)"
+             " (set .ipc.on.close (fn [h] (if (and (< N 0) (== (count L) 2)) (do (map (fn [k] (.ipc.close k) 0) L)"
+             " (set N (.ipc.open \"127.0.0.1:%u\"))) 0))) 1)", (unsigned)peer);
+    TEST_ASSERT_EQ_I(HK_SEND(hc, src), 1);
+    int64_t a = connect_retry(port), b = connect_retry(port);
+    static const char sub[] = "(do (set L (concat L (.ipc.handle))) (.mc.sub \"t\" null))";
+    TEST_ASSERT_TRUE(HK_SEND(a, sub) > 0 && HK_SEND(b, sub) > 0);
+    TEST_ASSERT_TRUE(HK_SEND(hc, "(.mc.pub \"t\" (til 2000000))") > 0);
+    TEST_ASSERT_EQ_I(HK_SEND(hc, "(.ipc.send N \"(+ 1 2)\")"), 3);
+    ray_ipc_close(a);
+    ray_ipc_close(b);
+    /* a request that closed its connection neither subscribes nor
+     * unsubscribes the one that took its handle */
+    snprintf(src, sizeof src, "(do (set D 0) (set E 0) (set R (fn [x] (.ipc.close (.ipc.handle)) (set N (.ipc.open \"127.0.0.1:%u\"))"
+             " (set E (try (.mc.sub \"q\" null) (fn [e] 77)))"
+             " (.ipc.send N \"(.ipc.send (.ipc.handle) \\\"(.mc.sub (quote r) null)\\\")\") (.mc.unsub \"r\") (set D 1))) 1)", (unsigned)peer);
+    TEST_ASSERT_EQ_I(HK_SEND(hc, src), 1);
+    drop(send_str(connect_retry(port), "(R 0)"));
+    TEST_ASSERT_EQ_I(hk_wait(hc, "D", 1), 1);
+    TEST_ASSERT_EQ_I(HK_SEND(hc, "E"), 77);
+    TEST_ASSERT_EQ_I(HK_SEND(hc, "(at (.mc.stats) 'subscriptions)"), 1);
+    /* the remote REPL's session */
+    snprintf(src, sizeof src, "127.0.0.1:%u", (unsigned)port);
+    ray_t *addr = ray_str(src, strlen(src)), *none = NULL;
+    for (int again = 0; again < 2; again++) {
+        drop(ray_repl_connect_fn(addr));
+        int64_t h = ray_repl_remote_handle();
+        ray_ipc_close(h);
+        TEST_ASSERT_EQ_I(connect_retry(peer), h);
+        if (again) drop(ray_repl_connect_fn(addr));
+        drop(ray_repl_disconnect_fn(&none, 0));
+        TEST_ASSERT_EQ_I(HK_SEND(h, "(+ 1 2)"), 3);
+        ray_ipc_close(h);
+    }
+    ray_release(addr);
+    TEST_ASSERT_EQ_I(HK_SEND(hp, "(set P 0)"), 0);
+    snprintf(src, sizeof src, "(echo '(set .ipc.on.close (fn [h] (.time.timer.set 1 1 (fn [x] (.ipc.open \"127.0.0.1:%u\")))))';"
+             " echo '(.repl.connect \"127.0.0.1:%u\")'; echo '(.ipc.close (.ipc.handle))'; sleep 0.5; echo '(set P 99)'; echo '(.repl.disconnect)'; echo '(exit 0)')"
+             " | ./rayforce >/dev/null 2>&1", (unsigned)peer, (unsigned)port);
+    TEST_ASSERT_EQ_I(system(src), 0);
+    TEST_ASSERT_EQ_I(HK_SEND(hp, "P"), 0);
+    TEST_ASSERT_EQ_I(HK_SEND(hc, "(do (set .ipc.on.close (fn [h] 0)) 1)"), 1);
+    ray_ipc_close(hc);
+    ray_ipc_close(hp);
+    PASS();
+}
+
+/* ray_poll_serve_rx whose read_fn closes its selector and registers another
+ * at the same id: the new one is left to its own event. */
+static int g_rx2;
+static int64_t g_rx_fd;
+static ray_t* rx2_read(ray_poll_t* p, ray_selector_t* s) { (void)p; (void)s; g_rx2++; return NULL; }
+static ray_t* rx1_read(ray_poll_t* p, ray_selector_t* s) {
+    ray_poll_deregister(p, s->id);
+    ray_poll_reg_t reg = { .fd = g_rx_fd, .type = RAY_SEL_SOCKET, .read_fn = rx2_read };
+    ray_poll_register(p, &reg);
+    return NULL;
+}
+static test_result_t serve_rx_replaced(void) {
+    int fds[2];
+    TEST_ASSERT_EQ_I(pipe(fds), 0);
+    g_rx_fd = fds[0];
+    g_rx2 = 0;
+    ray_poll_t* p = (ray_poll_t*)ray_runtime_get_poll();
+    ray_poll_reg_t reg = { .fd = fds[0], .type = RAY_SEL_SOCKET, .read_fn = rx1_read };
+    int64_t id = ray_poll_register(p, &reg);
+    TEST_ASSERT_EQ_I(ray_poll_serve_rx(p, id), -1);
+    TEST_ASSERT_EQ_I(g_rx2, 0);
+    ray_poll_deregister(p, id);
+    close(fds[0]);
+    close(fds[1]);
+    PASS();
+}
+
+#ifdef __linux__
+/* This process's eventfds and ring mappings. */
+static int rings_held(void) {
+    FILE* f = popen("ls -l /proc/$PPID/fd | grep -c eventfd; grep -c rayforce-ring /proc/$PPID/maps", "r");
+    int fds = -1, maps = -1;
+    if (f) { if (fscanf(f, "%d %d", &fds, &maps) != 2) fds = -1; pclose(f); }
+    return fds < 0 ? -1 : 1000 * fds + maps;
+}
+
+/* Over shared memory: what closes while it moves, what is posted just
+ * before the close, and the selector of a transport when the poll ends. */
+static test_result_t close_on_rings(uint16_t port) {
+    ray_ipc_xport_policy_set(RAY_IPC_XPORT_AUTO);
+    int64_t hc = connect_retry(port);
+    TEST_ASSERT_EQ_I(HK_SEND(hc, "(do (.ipc.transport 'auto) 1)"), 1);
+    ray_ipc_close(hc);
+    hc = connect_retry(port);
+    /* the server posts a message that closes the connection, now and then
+     * between the client's rings and the server's switch to them, which the
+     * hook's send then reads */
+    char src[512];
+    int held = rings_held();
+    TEST_ASSERT_TRUE(held > 0);
+    TEST_ASSERT_EQ_I(HK_SEND(hc, "(do (set K (.ipc.handle)) (set T (.time.timer.set 1 0 (fn [x] (map (fn [k] (if (== k K) 0"
+                                 " (try (.ipc.post k \"(.ipc.close (.ipc.handle))\") (fn [e] 0)))) (at (.ipc.handles) 'handle))))) 1)"), 1);
+    snprintf(src, sizeof src, "(do (set .ipc.on.close (fn [h] (try (.ipc.send h \"1\" 5000) (fn [e] 0)))) (set i 0)"
+             " (while (< i 1000) (try (.ipc.close (.ipc.open \"127.0.0.1:%u\")) (fn [e] 0)) (set i (+ i 1)))"
+             " (set .ipc.on.close (fn [h] 0)) i)", (unsigned)port);
+    TEST_ASSERT_EQ_I(HK_EVAL(src), 1000);
+    TEST_ASSERT_EQ_I(rings_held(), held);
+    TEST_ASSERT_EQ_I(HK_SEND(hc, "(do (.time.timer.del T) (set P 0) 1)"), 1);
+    /* y keeps the server busy until x's request is in; while the server runs
+     * that one, a, which it has looked at before x, posts and closes */
+    int64_t a = connect_retry(port), x = connect_retry(port), y = connect_retry(port);
+    ray_t *nap = ray_str("(.time.sleep 100)", 17), *nap2 = ray_str("(.time.sleep 300)", 17), *set = ray_str("(set P 7)", 9);
+    TEST_ASSERT_EQ_I(ray_ipc_send_async(y, nap), RAY_OK);
+    sleep_ms(30);
+    TEST_ASSERT_EQ_I(ray_ipc_send_async(x, nap2), RAY_OK);
+    sleep_ms(200);
+    TEST_ASSERT_EQ_I(ray_ipc_send_async(a, set), RAY_OK);
+    ray_ipc_close(a);
+    ray_release(nap); ray_release(nap2); ray_release(set);
+    TEST_ASSERT_EQ_I(hk_wait(hc, "P", 7), 7);
+    ray_ipc_close(x);
+    ray_ipc_close(y);
+    /* a message of the server's closes `a` while b is opened, so the selector
+     * of b's transport takes a's place, ahead of b's; as the poll ends it is
+     * closed first, and what b's hook opens there is not closed for it */
+    a = connect_retry(port);
+    snprintf(src, sizeof src, "(do (set .ipc.on.open (fn [h] (.ipc.post h \"(.ipc.close %lld)\"))) 1)", (long long)a);
+    TEST_ASSERT_EQ_I(HK_SEND(hc, src), 1);
+    int64_t b = connect_retry(port);
+    ray_poll_t* p = (ray_poll_t*)ray_runtime_get_poll();
+    TEST_ASSERT_TRUE(b > a && ray_poll_get(p, b)->xport_id == a);
+    TEST_ASSERT_EQ_I(HK_SEND(hc, "(do (set .ipc.on.open (fn [h] 0)) 1)"), 1);
+    ray_ipc_close(hc);
+    ray_ipc_xport_policy_set(RAY_IPC_XPORT_TCP);
+    snprintf(src, sizeof src, "(do (set C 0) (set .ipc.on.close (fn [h] (set C (+ C 1))"
+             " (map (fn [i] (.ipc.open \"127.0.0.1:%u\")) (til 4)))) 1)", (unsigned)port);
+    TEST_ASSERT_EQ_I(HK_EVAL(src), 1);
+    ray_poll_destroy(p);
+    TEST_ASSERT_EQ_I(HK_EVAL("C"), 1);
+    TEST_ASSERT_EQ_I(HK_EVAL("(do (set .ipc.on.close (fn [h] 0)) 1)"), 1);
+    ray_runtime_set_poll(ray_poll_create());
+    PASS();
+}
+#else
+static test_result_t close_on_rings(uint16_t port) { (void)port; PASS(); }
+#endif
+
+/* ray_poll_destroy with a close hook that opens connections, one into a free
+ * slot ahead: the hook runs for what was there, not for those. */
+static test_result_t reopen_at_destroy(uint16_t port) {
+    ray_ipc_xport_policy_set(RAY_IPC_XPORT_TCP);
+    char src[256];
+    snprintf(src, sizeof src, "(do (set C 0) (set .ipc.on.close (fn [h] (set C (+ C 1)) (.ipc.post h (list 'LEN (til 4000000))) (.ipc.open \"127.0.0.1:%u\"))) 1)", (unsigned)port);
+    int64_t a = connect_retry(port), b = connect_retry(port), c = connect_retry(port);
+    TEST_ASSERT_EQ_I(HK_SEND(a, "(set P 0)"), 0);
+    TEST_ASSERT_TRUE(a >= 0 && b > a && c > b);
+    ray_ipc_close(b);
+    TEST_ASSERT_EQ_I(HK_EVAL(src), 1);
+    ray_poll_destroy((ray_poll_t*)ray_runtime_get_poll());
+    TEST_ASSERT_EQ_I(HK_EVAL("C"), 2);
+    TEST_ASSERT_EQ_I(HK_EVAL("(do (set .ipc.on.close (fn [h] 0)) 1)"), 1);
+    ray_runtime_set_poll(ray_poll_create());
+    TEST_ASSERT_EQ_I(hk_wait(connect_retry(port), "P", 8000000), 8000000);
+    PASS();
+}
+
+static test_result_t test_ipc_callbacks_close_open(void) {
+    static const char dir[] = "/tmp/ipc_cb_close", dir2[] = "/tmp/ipc_cb_peer";
+    uint16_t port = serve_server(dir), peer = serve_server(dir2);
+    test_result_t r = { TEST_FAIL, "a server did not come up" };
+    if (port && peer) {
+        r = close_in_hook_client(port);
+        if (r.status == TEST_PASS) r = close_in_hook_server(port);
+        if (r.status == TEST_PASS) r = reopen_in_request(port, peer, "/tmp/ipc_cb_peer/server.log");
+        if (r.status == TEST_PASS) r = cancel_after_reopen(port, peer);
+        if (r.status == TEST_PASS) r = post_to_stuck_peer(port);
+        if (r.status == TEST_PASS) r = send_after_cut(port);
+        if (r.status == TEST_PASS) r = kept_handles(port, peer);
+        if (r.status == TEST_PASS) r = send_after_expiry(port);
+        if (r.status == TEST_PASS) r = send_in_hook(port);
+        if (r.status == TEST_PASS) r = serve_rx_replaced();
+        if (r.status == TEST_PASS) r = close_on_rings(port);
+        if (r.status == TEST_PASS) r = reopen_at_destroy(port);
+    }
+    ray_ipc_xport_policy_set(RAY_IPC_XPORT_AUTO);
+    serve_stop(dir);
+    serve_stop(dir2);
+    return r;
+}
+
+/* A timer's callback that fills the timers' table: the timer is set again
+ * within it. */
+static test_result_t test_ipc_timer_fills_table(void) {
+    ray_poll_t* poll = (ray_poll_t*)ray_runtime_get_poll();
+    TEST_ASSERT_EQ_I(HK_EVAL("(do (set TT 0) (set FILL 0) (.time.timer.set 1 2 (fn [x]"
+                             " (map (fn [i] (.time.timer.set 1000000 1 (fn [y] y))) (til FILL)) (set FILL 0) (set TT (+ TT 1)))) 1)"), 1);
+    ray_timers_t* t = (ray_timers_t*)poll->timers;
+    char src[32];
+    snprintf(src, sizeof src, "(set FILL %lld)", (long long)t->cap);
+    HK_EVAL(src);
+    for (int i = 0; i < 1000 && HK_EVAL("TT") < 2; i++) {
+        ray_poll_run_for(poll, 5);
+        TEST_ASSERT_TRUE(t->n <= t->cap);
+    }
+    TEST_ASSERT_EQ_I(HK_EVAL("TT"), 2);
+    PASS();
+}
+#else
+static test_result_t test_ipc_callbacks_close_open(void) { SKIP("test/serve.sh needs a POSIX shell"); }
+static test_result_t test_ipc_timer_fills_table(void)    { SKIP("shares the helpers above"); }
+#endif
+
 const test_entry_t ipc_entries[] = {
+    { "ipc/callbacks_close_open",        test_ipc_callbacks_close_open,           ipc_setup, ipc_teardown },
+    { "ipc/timer_fills_table",           test_ipc_timer_fills_table,              ipc_setup, ipc_teardown },
     { "ipc/error_message_roundtrip", test_ipc_error_message_roundtrip, ipc_setup, ipc_teardown },
     { "ipc/connect/no_poll", test_ipc_connect_no_poll, ipc_setup, ipc_teardown },
     { "ipc/connect/codes_stable", test_ipc_connect_codes_stable, ipc_setup, ipc_teardown },

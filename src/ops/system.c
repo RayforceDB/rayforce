@@ -2476,6 +2476,8 @@ ray_t* ray_mc_sub_fn(ray_t** args, int64_t n) {
         return ray_error("domain", ".mc.sub expects 1 or 2 arguments");
     if (!ray_ipc_context_poll())
         return ray_error("domain", ".mc.sub requires a poll IPC context");
+    if (!ray_ipc_current_open())
+        return ray_error("domain", ".mc.sub requires an active IPC connection");
     ray_t* filter = (n == 2) ? args[1] : RAY_NULL_OBJ;
     return ray_mcast_sub(ray_ipc_active_poll(), ray_ipc_current_handle(), args[0], filter);
 }
@@ -2483,6 +2485,7 @@ ray_t* ray_mc_sub_fn(ray_t** args, int64_t n) {
 ray_t* ray_mc_unsub_fn(ray_t* topic) {
     if (!ray_ipc_context_poll())
         return ray_error("domain", ".mc.unsub requires a poll IPC context");
+    if (!ray_ipc_current_open()) return RAY_NULL_OBJ;   /* its subscriptions went with it */
     return ray_mcast_unsub(ray_ipc_active_poll(), ray_ipc_current_handle(), topic);
 }
 

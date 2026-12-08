@@ -170,6 +170,9 @@ int         ray_ipc_xport_policy_parse(const char* s, size_t n);
  * class keeps the value scoped to the dispatch thread should that ever
  * change. */
 int64_t ray_ipc_current_handle(void);
+/* Whether the connection ray_ipc_current_handle names is still open: a
+ * request may have closed its own. */
+bool ray_ipc_current_open(void);
 ray_poll_t* ray_ipc_active_poll(void);
 ray_poll_t* ray_ipc_context_poll(void);
 bool ray_ipc_auto_journal_eval(void);
@@ -265,6 +268,14 @@ ray_t*    ray_ipc_parse_open_opts_full(ray_t* arg, ray_ipc_open_opts_t* out);
  * RAY_IPC_COMPRESS_AUTO if the handle does not resolve. */
 size_t    ray_ipc_handle_threshold(int64_t handle);
 void      ray_ipc_close(int64_t handle);
+/* A handle kept for later, told from a later connection with the same
+ * number: the serial of the open connection at `handle`, 0 for none, and a
+ * close that does nothing when the handle has another serial by now. */
+uint64_t  ray_ipc_handle_serial(int64_t handle);
+void      ray_ipc_close_serial(int64_t handle, uint64_t serial);
+/* The same for a peer that does not keep up: a post in the close hook does
+ * not wait for it. */
+void      ray_ipc_drop(int64_t handle, uint64_t serial);
 ray_t*    ray_ipc_send(int64_t handle, ray_t* msg);
 /* Sends the cancel a client sends on Ctrl-C for the sync request
  * outstanding on `handle` (one urgent byte; see ipc.c).  0; -1 for a

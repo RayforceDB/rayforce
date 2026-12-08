@@ -127,6 +127,8 @@ int64_t ray_poll_register(ray_poll_t* poll, ray_poll_reg_t* reg)
 
     sel->fd       = reg->fd;
     sel->id       = id;
+    sel->round    = poll->round;
+    sel->serial   = ray_poll_next_serial();
     sel->type     = reg->type;
     sel->data     = reg->data;
     sel->open_fn  = reg->open_fn;
@@ -167,18 +169,12 @@ void ray_poll_tx_cancel(ray_poll_t* poll, ray_selector_t* sel)
 
 void ray_poll_deregister(ray_poll_t* poll, int64_t id)
 {
-    if (!poll || id < 0 || (uint32_t)id >= poll->n_sels) return;
-    ray_selector_t* sel = poll->sels[id];
+    ray_selector_t* sel = ray_poll_close_begin(poll, id);
     if (!sel) return;
 
     epoll_ctl((int)poll->fd, EPOLL_CTL_DEL, (int)sel->fd, NULL);
-    ray_poll_xport_detach(poll, sel);
     if (sel->close_fn) sel->close_fn(poll, sel);
-    if (sel->rx.buf) ray_poll_buf_free(sel->rx.buf);
-    ray_poll_buf_free(sel->tx.buf);
-    ray_sys_free(sel);
-    poll->sels[id] = NULL;
-    if (poll->n_live > 0) poll->n_live--;
+    ray_poll_close_end(poll, sel);
 }
 
 /* ===== Transports: what no descriptor announces =====
@@ -339,6 +335,7 @@ int64_t ray_poll_run_for(ray_poll_t* poll, int timeout_ms)
          * server reading its script from a pipe took that for an exit request and
          * ended with status 0. */
         int wait_errno = errno;
+        poll->round++;
         if (poll->n_xport > 0) xport_woke(poll);
         if (n < 0) {
             if (wait_errno == EINTR) continue;
@@ -347,10 +344,7 @@ int64_t ray_poll_run_for(ray_poll_t* poll, int timeout_ms)
 
         for (int i = 0; i < n; i++) {
             uint64_t eid = events[i].data.u64;
-            ray_selector_t* sel = NULL;
-
-            if (eid < poll->n_sels)
-                sel = poll->sels[eid];
+            ray_selector_t* sel = ray_poll_event_sel(poll, eid);
             if (!sel) continue;
 
             /* The socket of an upgraded connection carries nothing but the
@@ -361,6 +355,11 @@ int64_t ray_poll_run_for(ray_poll_t* poll, int timeout_ms)
              * standing.  Before that frame it is read as before. */
             if (sel->xport && !sel->rx_on_sock && (events[i].events & EPOLLIN) &&
                 xport_sock_spoke(sel)) {
+                /* What the peer wrote before it went is in the ring. */
+                if (sel->xport->ops->pending(sel->xport) &&
+                    ray_poll_serve_rx(poll, (int64_t)eid) < 0) goto next_event;
+                sel = ray_poll_event_sel(poll, eid);
+                if (!sel) goto next_event;
                 if (sel->error_fn) sel->error_fn(poll, sel);
                 else ray_poll_deregister(poll, sel->id);
                 goto next_event;
@@ -380,8 +379,8 @@ int64_t ray_poll_run_for(ray_poll_t* poll, int timeout_ms)
             /* Error / hangup — after data is drained */
             if (events[i].events & (EPOLLERR | EPOLLHUP | EPOLLRDHUP)) {
                 /* Re-check: selector may have been freed by data_fn */
-                if (eid < poll->n_sels && poll->sels[eid]) {
-                    sel = poll->sels[eid];
+                sel = ray_poll_event_sel(poll, eid);
+                if (sel) {
                     if (sel->error_fn)
                         sel->error_fn(poll, sel);
                     else

@@ -256,7 +256,8 @@ uint32_t ray_timers_fire_expired(ray_timers_t* t) {
          * timer T/tic deadlines behind, and this loop would fire it that
          * many times back-to-back before the poll loop served any I/O.
          * Missed intervals are skipped, not replayed. */
-        if (!dead && (timer->num == 0 || timer->num > 1)) {
+        /* The callback may have set timers into the room this one left. */
+        if (!dead && (timer->num == 0 || timer->num > 1) && (t->n < t->cap || heap_grow(t))) {
             if (timer->num > 1) timer->num--;
             now = ray_time_now_ms();
             timer->exp_ms += timer->tic_ms;

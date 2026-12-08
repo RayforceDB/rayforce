@@ -87,7 +87,7 @@ The argument `h` passed to `on.open` / `on.close` always equals `(.ipc.handle)` 
 
 A handle read here stays valid for the connection's lifetime: store it and `.ipc.post` to it later (publish/subscribe), or `.ipc.close` it to drop the client. After the connection closes, the integer may be reused by a future connection — don't cache handles across `on.close`.
 
-Inside `on.close` the handle still resolves — `(.ipc.handle h)` answers, with `inbound` saying which direction closed — but the peer is gone or going, so sending on it is pointless. The hook runs inside the poller's teardown of that connection; reconnect from a timer (`.time.timer.set`) rather than from inside the hook.
+Inside `on.close` the handle still resolves — `(.ipc.handle h)` answers, with `inbound` saying which direction closed — and a connection closed on this side still sends: the peer gets what the hook posts, and answers it, before the close. When the connection ends over what the peer did (it closed, or it was dropped because its queue was full), `.ipc.post` does not wait for the peer to read: a message that cannot go out at once raises `io`. Give an `.ipc.send` there a time limit. The hook runs inside the poller's teardown of that connection; reconnect from a timer (`.time.timer.set`) rather than from inside the hook.
 
 ```lisp
 ;; a subscriber that notices its publisher dropped it

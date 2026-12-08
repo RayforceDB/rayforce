@@ -322,10 +322,10 @@ ray_t* ray_mcast_pub(ray_poll_t* poll, ray_t* topic, ray_t* payload) {
 
     int32_t dead_cap = t->n_subs;
     int32_t dead_n = 0;
-    int64_t* dead_handles = NULL;
+    struct { int64_t handle; uint64_t serial; }* dead = NULL;   /* a close hook may give a handle to a new connection */
     if (dead_cap > 0) {
-        dead_handles = (int64_t*)ray_sys_alloc((size_t)dead_cap * sizeof(int64_t));
-        if (!dead_handles) {
+        dead = ray_sys_alloc((size_t)dead_cap * sizeof *dead);
+        if (!dead) {
             ray_release(msg);
             return ray_error("oom", NULL);
         }
@@ -361,11 +361,11 @@ ray_t* ray_mcast_pub(ray_poll_t* poll, ray_t* topic, ray_t* payload) {
             mc->delivered++;
             i++;
         } else {
-            int64_t dead = t->subs[i].handle;
+            dead[dead_n].handle   = t->subs[i].handle;
+            dead[dead_n++].serial = ray_ipc_handle_serial(t->subs[i].handle);
             t->subs[i].dropped++;
             mc->dropped++;
             remove_sub(t, i);
-            dead_handles[dead_n++] = dead;
         }
     }
     for (int32_t f = 0; f < n_framings; f++)
@@ -376,7 +376,7 @@ ray_t* ray_mcast_pub(ray_poll_t* poll, ray_t* topic, ray_t* payload) {
          * delivered and no subscriber was dropped (dead_n is 0 here).
          * Report the failure instead of returning a sequence number for a
          * publication that never fanned out. */
-        if (dead_handles) ray_sys_free(dead_handles);
+        if (dead) ray_sys_free(dead);
         return ferr == RAY_ERR_OOM ? ray_error("oom", NULL)
                                    : ray_error("io", ".mc.pub could not frame the payload");
     }
@@ -385,8 +385,8 @@ ray_t* ray_mcast_pub(ray_poll_t* poll, ray_t* topic, ray_t* payload) {
         if (ti >= 0) remove_topic(mc, ti);
     }
     for (int32_t i = 0; i < dead_n; i++)
-        ray_ipc_close(dead_handles[i]);
-    if (dead_handles) ray_sys_free(dead_handles);
+        ray_ipc_drop(dead[i].handle, dead[i].serial);
+    if (dead) ray_sys_free(dead);
 
     return ray_i64(seq);
 }
