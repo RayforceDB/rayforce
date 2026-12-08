@@ -3611,6 +3611,39 @@ ray_err_t ray_ipc_frame_async_at(ray_t* msg, size_t compress_threshold,
     return RAY_OK;
 }
 
+/* A publication behind a standing queue first lets the queue take the
+ * room its peer has made since it formed.  Only the loop's wait and a
+ * reply's drain wrote it otherwise, so a request that kept publishing left
+ * it standing until it ended, while the subscriber sat idle on an empty
+ * ring or socket.
+ *
+ * A transport tells its room by a read of shared memory, so every
+ * publication tries it.  A socket tells it only by a send, so a try that
+ * moves nothing doubles the number of publications that pass before the
+ * next, up to RAY_IPC_TX_RETRY_MAX, and one that moves something makes
+ * the next publication try again: a peer that does not read costs a send
+ * per RAY_IPC_TX_RETRY_MAX publications, and one that reads again is
+ * written within that many.  -1 when the write failed. */
+#define RAY_IPC_TX_RETRY_MAX 64
+
+static int conn_tx_retry(ray_poll_t* poll, ray_selector_t* sel)
+{
+    if (!sel->xport && sel->tx.retry_skip > 0) {
+        sel->tx.retry_skip--;
+        return 0;
+    }
+    ray_poll_buf_t* head = sel->tx.buf;
+    int64_t at = head->offset;
+    if (ray_poll_tx_flush(poll, sel) < 0) return -1;
+    /* the head is still queued, and so still allocated, when it is the head */
+    if (sel->tx.buf != head || head->offset != at)
+        sel->tx.retry_gap = 0;
+    else if (sel->tx.retry_gap < RAY_IPC_TX_RETRY_MAX)
+        sel->tx.retry_gap = sel->tx.retry_gap ? (uint16_t)(sel->tx.retry_gap * 2) : 1;
+    sel->tx.retry_skip = sel->tx.retry_gap;
+    return 0;
+}
+
 ray_err_t ray_ipc_try_send_frame(int64_t handle, ray_poll_frame_t* frame)
 {
     if (!frame) return RAY_ERR_TYPE;
@@ -3622,6 +3655,11 @@ ray_err_t ray_ipc_try_send_frame(int64_t handle, ray_poll_frame_t* frame)
     ray_poll_buf_t* node = ray_poll_buf_from_frame(frame);
     if (!node) return RAY_ERR_OOM;
 
+    if (sel->tx.buf && conn_tx_retry(poll, sel) < 0) {
+        ray_poll_buf_free(node);
+        return RAY_ERR_IO;
+    }
+
     int rc = 0;
     if (sel->tx.buf) {
         rc = 1;                         /* keep ordering behind queued bytes */
@@ -3632,6 +3670,8 @@ ray_err_t ray_ipc_try_send_frame(int64_t handle, ray_poll_frame_t* frame)
     if (rc == 0) {
         ray_poll_buf_free(node);
     } else if (rc > 0) {
+        if (!sel->tx.buf)               /* a new queue starts trying at once */
+            sel->tx.retry_gap = sel->tx.retry_skip = 0;
         if (conn_tx_append(poll, sel, node) < 0) {
             if (node->offset > 0) sel->tx_cut = true;
             ray_poll_buf_free(node);

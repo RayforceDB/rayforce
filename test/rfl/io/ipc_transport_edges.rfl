@@ -17,6 +17,9 @@
 ;;   - a server makes at most RAY_SHM_BUDGET of rings: 63 connections at
 ;;     the default ring, the next one stays on TCP, and a closed one makes
 ;;     room again;
+;;   - a subscriber's queue behind a full ring or socket moves while the
+;;     request that publishes to it still runs, and a publication that
+;;     finds its peer gone drops the subscriber;
 ;;   - a client blocked on a full ring notices the server's death.
 ;;
 ;; Readiness probe: completes a real handshake (see log_journal.rfl).
@@ -99,6 +102,79 @@ m -- 400
 (get (.ipc.handle t) 'transport) -- 'shm
 (.ipc.close t)
 (map (fn [x] (.ipc.close x)) (drop hs 1))
+
+;; ── a standing queue moves while its request publishes ─────────────
+;; h subscribes; a request on c publishes 800 KB frames to it until 4
+;; stand queued behind its full ring or socket (about 20 publications on
+;; the rings, a handful on TCP), then 200 small ones, which leave a socket
+;; retrying only every 64 publications.  This client reads only c
+;; meanwhile, so the queue stands and the loop has nothing to move.  A
+;; second request on c notes the queue, then posts this client a call
+;; that waits on h, so the client reads h only from then on, while that
+;; request runs: what leaves the queue now, only its own publications can
+;; have moved.  It publishes small frames until less than one large
+;; frame's bytes stay queued, then every eighth turn until no frame stays
+;; queued, which a frame held at the head of the queue would never let
+;; happen.  Every frame arrives once, in order.  Each loop gives up after
+;; a count of turns, several times what it takes, never after a
+;; time.  On the rings, then on TCP, each with a topic of its own.
+(set mcnt 0)
+(set mbad 0)
+(set mnxt -1)
+(set upd (fn [t q p] (do (if (or (== mnxt -1) (== q mnxt)) 0 (set mbad (+ mbad 1))) (set mnxt (+ q 1)) (set mcnt (+ mcnt 1)))))
+(set mread (fn [] (set mr (.ipc.send h "0"))))
+(set c (open-shm))
+(.ipc.send c "(set mcbig (til 100000))")
+(.ipc.send c "(set mcfill (fn [s q] (do (set mk 0) (while (and (< (get (.ipc.handle s) 'queued_frames) 4) (< mk 200)) (do (.mc.pub q mcbig) (set mk (+ mk 1)))) (set mq (get (.ipc.handle s) 'queued_frames)) (times [i 200] (.mc.pub q 0)) (list (+ mk 200) mq))))")
+(.ipc.send c "(set mcdrain (fn [s q] (do (set q0 (get (.ipc.handle s) 'queued_bytes)) (.ipc.post (.ipc.handle) \"(mread)\") (set mn 0) (while (and (>= (get (.ipc.handle s) 'queued_bytes) 800000) (< mn 4000)) (do (.mc.pub q 0) (set mn (+ mn 1)))) (set m1 mn) (set mi 0) (while (and (> (get (.ipc.handle s) 'queued_frames) 0) (< mi 32000)) (do (if (== 0 (% mi 8)) (do (.mc.pub q 0) (set mn (+ mn 1))) 0) (set mi (+ mi 1)))) (list q0 m1 (get (.ipc.handle s) 'queued_frames) mn))))")
+(set h (open-shm))
+(get (.ipc.handle h) 'transport) -- 'shm
+(.ipc.send h "(.mc.sub 'q)")
+(set s (.ipc.send h "(.ipc.handle)"))
+(set f (.ipc.send c (format "(mcfill % 'q)" s)))
+(at f 1) -- 4
+(set mr -1)
+(set r (.ipc.send c (format "(mcdrain % 'q)" s)))
+(>= (first r) 1600000) -- true
+(> (at r 1) 0) -- true
+(at r 2) -- 0
+mr -- 0
+mbad -- 0
+mcnt -- (+ (first f) (at r 3))
+(.ipc.close h)
+(set mcnt 0)
+(set mnxt -1)
+(set h (.ipc.open addr (dict ['transport] ['tcp])))
+(get (.ipc.handle h) 'transport) -- 'tcp
+(.ipc.send h "(.mc.sub 'qt)")
+(set s (.ipc.send h "(.ipc.handle)"))
+(set f (.ipc.send c (format "(mcfill % 'qt)" s)))
+(at f 1) -- 4
+(set mr -1)
+(set r (.ipc.send c (format "(mcdrain % 'qt)" s)))
+(>= (first r) 1600000) -- true
+(> (at r 1) 0) -- true
+(at r 2) -- 0
+mr -- 0
+mbad -- 0
+mcnt -- (+ (first f) (at r 3))
+(.ipc.close h)
+
+;; ── a standing queue whose peer dies ────────────────────────────────
+;; With 4 frames of 800 KB queued for h on TCP, a request on c has this
+;; client close h, which it does in its wait for that request's answer,
+;; and then publishes small frames until the multicast drops a
+;; subscriber, giving up after 4000.  A publication that finds the peer
+;; gone drops it from inside the request: the loop never runs to see the
+;; close.
+(set h (.ipc.open addr (dict ['transport] ['tcp])))
+(.ipc.send h "(.mc.sub 'qd)")
+(set s (.ipc.send h "(.ipc.handle)"))
+(set f (.ipc.send c (format "(mcfill % 'qd)" s)))
+(at f 1) -- 4
+(.ipc.send c "(set mcdead (fn [q] (do (set d0 (get (.mc.stats) 'dropped)) (.ipc.post (.ipc.handle) \"(.ipc.close h)\") (set mn 0) (while (and (== (get (.mc.stats) 'dropped) d0) (< mn 4000)) (do (.mc.pub q 0) (set mn (+ mn 1)))) (list (- (get (.mc.stats) 'dropped) d0) mn))))")
+(first (.ipc.send c "(mcdead 'qd)")) -- 1
+(.ipc.close c)
 
 ;; ── a full ring and a dead peer ─────────────────────────────────────
 ;; The server busies itself, so a 48 MB request fills the 16 MB ring and
