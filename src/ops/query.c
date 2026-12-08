@@ -63154,7 +63154,10 @@ static ray_t* window_join_impl(ray_t** args, int64_t n, int mode) {
         ray_t* agg_dict = eargs[4];      /* unevaluated dict */
 
         int64_t nkeys = ray_len(keys_vec);
-        if (nkeys < 2) return ray_error("domain", "window-join: keys must contain at least one equality key plus a time key, got %lld", (long long)nkeys);
+        if (nkeys < 2) {
+            for (int i = 0; i < 4; i++) ray_release(eargs[i]);
+            return ray_error("domain", "window-join: keys must contain at least one equality key plus a time key, got %lld", (long long)nkeys);
+        }
 
         /* Last key is the time key, rest are equality keys.  keys_vec is
          * an EVALUATED user vec (any width, any domain) — read cells via
