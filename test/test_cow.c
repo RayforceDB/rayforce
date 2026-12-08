@@ -791,6 +791,85 @@ static test_result_t test_cow_plan_fail_write(void) {
     int bad = 0;
     for (size_t i = 0; i < sizeof qs / sizeof *qs; i++)
         if (plan_fail_write_sweep(mk, qs[i], "T") < 0) bad++;
+    /* a string column written in place: a string that does not fit its
+     * cell goes to the column's pool, which grows as the rows are written;
+     * at lengths 20 to 400, one of the writes after the first grows it */
+    for (int len = 20; len <= 400; len += 20) {
+        char su[512], cell[401];
+        memset(cell, 'x', (size_t)len);
+        cell[len] = 0;
+        snprintf(su, sizeof su, "(update {s: \"%s\" from: 'T where: (> v 1)})", cell);
+        if (plan_fail_write_sweep("(set T (table [s v] (list (list \"a\" \"b\" \"c\" \"d\" \"e\") [1 2 3 4 5])))", su, "T") < 0) bad++;
+    }
+    /* several target columns: every one is made ready (its index dropped,
+     * its pool its own with room for its rows) before the first is
+     * written, so a failure in a later column leaves an earlier one as it
+     * was; a numeric column before a string column, two string columns,
+     * and a numeric, a string, a SYM and a LIST target in every order,
+     * over a table with its columns in two orders */
+    static const char* const mkm[] = {
+        "(set T (table [v s y l w] (list [1 2 3 4 5] (list \"a\" \"b\" \"c\" \"d\" \"e\") ['a 'b 'c 'd 'e]"
+        " (list [1 2] \"b\" 'c [4] [5]) (list \"p\" \"q\" \"r\" \"s\" \"t\"))))",
+        "(set T (table [l w y s v] (list (list [1 2] \"b\" 'c [4] [5]) (list \"p\" \"q\" \"r\" \"s\" \"t\")"
+        " ['a 'b 'c 'd 'e] (list \"a\" \"b\" \"c\" \"d\" \"e\") [1 2 3 4 5])))",
+    };
+    static const char* const tg[] = {
+        "v: (+ v 10)", "s: \"a string longer than twelve bytes\"", "y: 'z", "l: 9",
+    };
+    /* a column whose pool another table's column shares (take): a short
+     * string needs no pool bytes, but the pool is made the column's own
+     * before any column is written */
+    if (plan_fail_write_sweep("(do (set S (table [v s] (list [1 2 3 4 5] [\"a string longer than twelve bytes\""
+                              " \"b\" \"c\" \"d\" \"e\"]))) (set T (take S 5)))",
+                              "(update {v: (+ v 10) s: \"x\" from: 'T where: (> v 1)})", "(list T S)") < 0) bad++;
+    /* indexed targets: a failed update leaves every target column its
+     * index (.idx.info but its capacity), its attributes and a lookup of
+     * every key as they were; a numeric and a string target, two numeric
+     * ones beside a string one, over a small table and one whose string
+     * pool must grow */
+    static const char* const sti =
+        "(do (.idx.uses T) (list T (map (fn [c] (map (fn [x] (find (at T c) x)) (at T c))) (key T)) (.idx.uses T)"
+        " (map (fn [c] (do (let i (.idx.info (at T c))) (if (nil? i) i (at i ['kind 'length 'n_keys 'n_groups 'delta])))) (key T))"
+        " (map (fn [c] (.attr.get (at T c))) (key T))))";
+    static const char* const mki[] = {
+        "(set T (table [v s w f] (list (.idx.hash [1 2 3 4 5 6]) (.idx.hash [\"a\" \"b\" \"c\" \"d\" \"e\" \"f\"])"
+        " (.idx.hash [10 20 30 40 50 60]) [1.5 2.5 3.5 4.5 5.5 6.5])))",
+        "(set T (table [v s] (list (.idx.hash (til 300))"
+        " (.idx.hash (take [\"alpha\" \"beta\" \"a string longer than twelve\"] 300)))))",
+    };
+    static const char* const qi[] = {
+        "(update {v: (+ v 10) s: \"%s\" from: 'T where: (> v 2)})",
+        "(update {s: \"%s\" v: (+ v 1) from: 'T where: (> v 2)})",
+        "(update {s: \"%.20s\" from: 'T where: (> v 2)})",
+        "(update {v: (+ v 1) s: \"%.20s\" from: 'T where: (> v 2)})",
+        "(update {w: (+ w 1) s: \"%s\" v: (* v 2) from: 'T where: (> v 2)})",
+    };
+    {
+        char cell[101];
+        for (int i = 0; i < 100; i++) cell[i] = (char)('a' + i % 26);
+        cell[100] = 0;
+        for (size_t m = 0; m < sizeof mki / sizeof *mki; m++)
+            for (size_t i = 0; i < sizeof qi / sizeof *qi; i++) {
+                if (m == 1 && i == 4) continue;   /* no w */
+                char su[512];
+                snprintf(su, sizeof su, qi[i], cell);
+                if (plan_fail_write_sweep(mki[m], su, sti) <= 0) bad++;
+            }
+    }
+    for (size_t m = 0; m < sizeof mkm / sizeof *mkm; m++) {
+        char su[512];
+        snprintf(su, sizeof su, "(update {%s %s from: 'T where: (> v 1)})", tg[0], tg[1]);
+        if (plan_fail_write_sweep(mkm[m], su, "T") < 0) bad++;
+        snprintf(su, sizeof su, "(update {%s w: \"another string beyond the cell\" from: 'T where: (> v 1)})", tg[1]);
+        if (plan_fail_write_sweep(mkm[m], su, "T") < 0) bad++;
+        /* the 24 orders of the four targets */
+        for (int a = 0; a < 4; a++) for (int b = 0; b < 4; b++) for (int c = 0; c < 4; c++) {
+            int d = 6 - a - b - c;
+            if (a == b || a == c || b == c || d < 0 || d > 3 || d == a || d == b || d == c) continue;
+            snprintf(su, sizeof su, "(update {%s %s %s %s from: 'T where: (> v 1)})", tg[a], tg[b], tg[c], tg[d]);
+            if (plan_fail_write_sweep(mkm[m], su, "T") < 0) bad++;
+        }
+    }
     /* the same over a splayed table read from disk */
     const char* dir = ray_test_tmp("/tmp/rf_cow_planw");
     (void)ray_test_rm_rf(dir);
@@ -1208,6 +1287,13 @@ static test_result_t test_cow_in_atom_fail(void) {
         { "(at (select {r: (in ", "(IH ", "1", " n) from: IT}) 'r)", 10 },
         { "(at (select {r: (in ", "(+ 0 ", "1", " n) from: IT}) 'r)", 40 },
         { "(at (update {r: (in ", "(+ 0 ", "(first n)", " n) from: IT}) 'r)", 20 },
+        /* under where: (#2310) */
+        { "(at (select {r: (in ", "", "1", " n) from: IT where: (> n 1)}) 'r)", 0 },
+        { "(at (select {r: (in ", "", "(first n)", " n) from: IT where: (> n 1)}) 'r)", 0 },
+        { "(at (select {r: (in ", "(IH ", "(first n)", " n) from: IT where: (> n 1)}) 'r)", 10 },
+        { "(at (select {r: (in ", "(+ 0 ", "1", " n) from: IT where: (> n 1)}) 'r)", 20 },
+        { "(at (update {r: (in ", "(+ 0 ", "1", " n) from: IT where: (> n 1)}) 'r)", 20 },
+        { "(at (update {r: (in ", "(+ 0 ", "(first n)", " n) from: IT where: (> n 1)}) 'r)", 20 },
     };
     for (size_t qi = 0; qi < sizeof qs / sizeof *qs; qi++) {
         char q[1024];
@@ -1217,7 +1303,7 @@ static test_result_t test_cow_in_atom_fail(void) {
         for (int k = 0; k < qs[qi].levels; k++) at += (size_t)snprintf(q + at, sizeof q - at, ")");
         snprintf(q + at, sizeof q - at, "%s", qs[qi].tail);
         ray_t* want = ray_eval_str(q);
-        TEST_ASSERT(want && !RAY_IS_ERR(want) && want->type == RAY_BOOL && want->len == 3, "the answer");
+        TEST_ASSERT_FMT(want && !RAY_IS_ERR(want) && want->type == RAY_BOOL && want->len >= 1, "query %d: the answer", (int)qi);
         int ooms = 0;
         for (int64_t n = 1; n <= 20000; n++) {
             ray_alloc_fail_set_for_test(n, 1);
