@@ -19,7 +19,7 @@
 (select {p: (if (> v 2) (first l) (first l)) from: T where: (> v 1)}) !- type
 (update {p: (if (> v 2) (first l) (first l)) from: T where: (> v 1)}) !- type
 (update {p: (if (> v 2) (first l) (first l)) from: T by: k}) !- type
-(select {p: (if (== k 'a) (last l) (F l)) from: T}) !- type
+(select {p: (if (== k 'a) (last l) (F l)) from: T}) !- length
 
 ;; a cell of another type than the if's: a number in a SYM if ended the
 ;; process, a vector in a STR if read its bytes as text
@@ -85,9 +85,10 @@
 ;; 2.5 in an I64 if was read as 2
 (select {p: (if true (first l) 0) from: W}) !- type
 
-;; a cell no row takes is not read
-(at (select {p: (if true 0 (first l)) from: T}) 'p) -- [0 0]
-(at (select {p: (if false (first l) 1) from: X}) 'p) -- [1 1 1]
+;; a cell no row takes is not read, nor run: it sets no row count, as
+;; (if true 0 (first v)) gives (#2270)
+(at (select {p: (if true 0 (first l)) from: T}) 'p) -- [0]
+(at (select {p: (if false (first l) 1) from: X}) 'p) -- [1]
 ;; nor a cell only rows the where: drops take, or rows an enclosing if
 ;; sends to its other arm
 (at (select {q: (if (> v 1) "z" (last l)) from: T where: (> v 1)}) 'q) -- ["z" "z" "z" "z"]
@@ -163,7 +164,7 @@ N -- 1
 (select {q: (let x (+ 1 (if (> v 2) (first l) 7)) (+ (if (< v 2) x 0) (if (> v 2) x 0))) from: U2}) !- type
 (at (select {q: (let x (+ 1 (if (> v 2) (first l) 7)) (+ (if (< v 2) x 0) (if (== v 2) x 0))) from: U2}) 'q) -- [8 8 0]
 (at (select {q: (let x (+ 1 (if (> v 2) (first l) 7)) (if (< v 2) (+ (sum x) x) 0)) from: U}) 'q) -- [30 0 0]
-(select {q: (let x (+ 1 (if (> v 2) (first l) 7)) (if (< v 2) (+ (sum x) x) 0)) from: U2}) !- type
+(select {q: (let x (+ 1 (if (> v 2) (first l) 7)) (if (< v 2) (+ (sum x) x) 0)) from: U2}) !- length
 (at (select {q: (let x (+ 1 (if (> v 5) (first l) 7)) (if (< v 2) (+ (sum x) x) 0)) from: U2}) 'q) -- [32 0 0]
 (set F2 (fn [x w] (+ (if (< w 2) x 0) (if (> w 2) x 0))))
 (at (select {q: (F2 (+ 1 (if (> v 2) (first l) 7)) v) from: U}) 'q) -- [8 0 6]
