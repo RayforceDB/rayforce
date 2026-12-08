@@ -562,6 +562,181 @@ static test_result_t test_cow_in_by_fail(void) {
     PASS();
 }
 
+/* A failed allocation while a query is planned answers `oom` and keeps
+ * nothing: a classifier that could not build what it reads is not told
+ * "not this shape" (#2301), and a helper whose inlining fails keeps none of
+ * what the walk built (#2302). */
+static test_result_t test_cow_plan_fail(void) {
+    static const char* const setup[] = {
+        "(set Tq (table [i y k j] (list [3 1 4 1 5] ['p 'q 'p 'q 'q] [1 2 1 2 2] [4 0 4 4 7])))",
+        "(set Th (table [g v l] (list ['a 'a 'b 'c 'c] [1 2 3 4 5] (list [1 2] \"two\" 'three 4 \"five\"))))",
+        "(set Hh (fn [g v l] (if (== (first g) 'a) v (if (== (first g) 'b) (* 1.5 v) (reverse l)))))",
+        /* each helper run once as written: a run that falls back to it
+         * compiles it, and that body is its own, not the query's */
+        "(set Hn (fn [g v l] (if (== (first g) 'a) (as 'I32 v) (if (== (first g) 'b) v (reverse l)))))",
+        "(Hh ['a] [1] (list 1))",
+        "(Hn ['a] [1] (list 1))",
+    };
+    for (size_t i = 0; i < sizeof setup / sizeof *setup; i++) {
+        ray_t* r = ray_eval_str(setup[i]);
+        TEST_ASSERT(r && !RAY_IS_ERR(r), "setup");
+        ray_release(r);
+    }
+    static const char* const qs[] = {
+        "(select {r: (+ 1 (sum (in 3 [1 2 3]))) from: Tq by: k})",
+        "(select {r: (+ 1 (sum true)) from: Tq by: k})",
+        "(select {r: (count (in 3 [1 2 3])) from: Tq by: k})",
+        "(update {r: (sum (in 3 [1 2 3])) from: Tq by: k})",
+        "(select {r: (in (first y) y) from: Tq where: (> j 0)})",
+        "(update {r: (in (first y) y) from: Tq where: (> j 0)})",
+        "(update {l: (Hh g v l) from: Th by: g})",
+        "(update {p: (Hh g v l) from: Th by: g})",
+        "(update {p: (Hn g v l) from: Th by: g})",
+        "(update {l: (Hn g v l) from: Th by: g})",
+    };
+    int bad = 0;
+    for (size_t i = 0; i < sizeof qs / sizeof *qs; i++)
+        if (take_sweep_one(qs[i], false) <= 0) bad++;
+    /* a helper's first run compiles its body, which the helper holds: the
+     * bytes go when the helper is dropped (#2302) */
+    ray_t* hu = ray_eval_str("(set Hu 0)");   /* the name interned before the trace */
+    if (hu && !RAY_IS_ERR(hu)) ray_release(hu);
+    ray_heap_gc();
+    bool traced = ray_mem_trace_begin();
+    hu = ray_eval_str("(set Hu (fn [g v l] (if (== (first g) 'a) v (if (== (first g) 'b) (* 1.5 v) (reverse l)))))");
+    TEST_ASSERT(hu && !RAY_IS_ERR(hu), "setup");
+    ray_release(hu);
+    ray_t* ur = ray_eval_str("(update {p: (Hu g v l) from: Th by: g})");
+    bool answered = ur && !RAY_IS_ERR(ur);
+    if (ur && RAY_IS_ERR(ur)) ray_error_free(ur); else if (ur) ray_release(ur);
+    ray_t* drop = ray_eval_str("(set Hu 0)");
+    if (drop && !RAY_IS_ERR(drop)) ray_release(drop);
+    ray_heap_gc();
+    ray_mem_trace_t tr = {0};
+    if (traced) ray_mem_trace_end(&tr);
+    TEST_ASSERT_FMT(answered, "the unwarmed helper's update did not answer");
+    TEST_ASSERT_FMT(!traced || tr.net_bytes == 0, "%lld bytes kept after the helper was dropped", (long long)tr.net_bytes);
+    ray_t* z = ray_eval_str("(do (set Tq 0) (set Th 0) (set Hh 0) (set Hn 0))");
+    if (z && !RAY_IS_ERR(z)) ray_release(z);
+    TEST_ASSERT_FMT(bad == 0, "%d queries answered other than the answer or oom keeping nothing", bad);
+    PASS();
+}
+
+/* The text of the value `name` holds, owned; NULL when it cannot be made. */
+static ray_t* plan_fail_text_of(const char* name) {
+    ray_t* v = ray_eval_str(name);
+    if (!v || RAY_IS_ERR(v)) { if (v) ray_error_free(v); return NULL; }
+    if (ray_is_lazy(v)) v = ray_lazy_materialize(v);
+    ray_t* f = v && !RAY_IS_ERR(v) ? ray_fmt(v, 1) : NULL;
+    if (v && !RAY_IS_ERR(v)) ray_release(v);
+    if (f && RAY_IS_ERR(f)) { ray_error_free(f); return NULL; }
+    return f;
+}
+static bool plan_fail_same_text(ray_t* a, ray_t* b) {
+    return a && b && ray_str_len(a) == ray_str_len(b) && memcmp(ray_str_ptr(a), ray_str_ptr(b), ray_str_len(a)) == 0;
+}
+
+/* `q` writes the table `name` names, made afresh by `setup` before each
+ * run.  With each allocation failed in turn: a run that raises raises oom
+ * and has written nothing, and a run that answers answers as with none
+ * failing and has written the table exactly once (#2301).  -1 on a
+ * failure, else the number of runs that raised. */
+static int plan_fail_write_sweep(const char* setup, const char* q, const char* name) {
+    ray_t* r = ray_eval_str(setup);
+    if (!r || RAY_IS_ERR(r)) { fprintf(stderr, "  %s: no setup\n", setup); return -1; }
+    ray_release(r);
+    ray_t* before = plan_fail_text_of(name);
+    ray_t* ans = ray_eval_str(q);
+    ray_t* ansf = ans && !RAY_IS_ERR(ans) ? ray_fmt(ans, 1) : NULL;
+    if (ans && RAY_IS_ERR(ans)) ray_error_free(ans); else if (ans) ray_release(ans);
+    ray_t* after = plan_fail_text_of(name);
+    if (!before || !ansf || RAY_IS_ERR(ansf) || !after || plan_fail_same_text(before, after)) {
+        fprintf(stderr, "  %s: no reference\n", q);
+        return -1;
+    }
+    ray_t* parsed = ray_parse(q);
+    if (!parsed || RAY_IS_ERR(parsed)) return -1;
+    int ooms = 0, bad = 0;
+    for (int64_t n = 1; n <= 20000 && !bad; n++) {
+        r = ray_eval_str(setup);
+        if (!r || RAY_IS_ERR(r)) { bad = 1; break; }
+        ray_release(r);
+        ray_clear_error_trace();
+        ray_raise_clear();
+        ray_alloc_fail_set_for_test(n, 1);
+        ray_t* got = ray_eval(parsed);
+        ray_eval_request_end();
+        bool fired = ray_alloc_fail_armed_for_test() == 0;
+        ray_alloc_fail_set_for_test(0, 0);
+        ray_clear_error_trace();
+        ray_t* now = plan_fail_text_of(name);
+        if (got && RAY_IS_ERR(got)) {
+            if (strcmp(ray_err_code(got), "oom") != 0) {
+                fprintf(stderr, "  %s, allocation %lld fails: %s, not oom\n", q, (long long)n, ray_err_code(got));
+                bad = 1;
+            } else if (!plan_fail_same_text(now, before)) {
+                fprintf(stderr, "  %s, allocation %lld fails: oom, and %s was written\n", q, (long long)n, name);
+                bad = 1;
+            }
+            ray_error_free(got);
+            ooms++;
+        } else {
+            ray_t* gf = got ? ray_fmt(got, 1) : NULL;
+            if (!plan_fail_same_text(gf, ansf)) {
+                fprintf(stderr, "  %s, allocation %lld fails: an answer, not the reference\n", q, (long long)n);
+                bad = 1;
+            } else if (!plan_fail_same_text(now, after)) {
+                fprintf(stderr, "  %s, allocation %lld fails: %s not written exactly once\n", q, (long long)n, name);
+                bad = 1;
+            }
+            if (gf && RAY_IS_ERR(gf)) ray_error_free(gf); else if (gf) ray_release(gf);
+            if (got) ray_release(got);
+        }
+        if (now) ray_release(now);
+        if (!fired) break;
+    }
+    ray_release(parsed);
+    ray_release(before);
+    ray_release(ansf);
+    ray_release(after);
+    return bad ? -1 : ooms;
+}
+
+/* An update of a named table that raises oom while it is planned has
+ * written nothing: the table in memory, and one read from disk (#2301). */
+static test_result_t test_cow_plan_fail_write(void) {
+    static const char* const mk =
+        "(set T (table [i y k j v] (list [3 1 4 1 5] ['p 'q 'p 'q 'q] [1 2 1 2 2] [4 0 4 4 7] [10 20 30 40 50])))";
+    static const char* const qs[] = {
+        "(update {r: (in (first y) y) v: (+ v 1) from: 'T where: (> j 0)})",
+        "(update {v: (+ v 1) r: (in (first y) y) from: 'T where: (> j 0)})",
+        "(update {r: (in (first y) y) v: (+ v 1) from: 'T})",
+        "(update {r: (sum (in 3 [1 2 3])) v: (+ v (count (in 3 [1 2 3]))) from: 'T by: k})",
+        "(update {v: (+ v (sum (in 3 [1 2 3]))) from: 'T by: k})",
+        "(update {v: (+ 1 v) from: 'T where: (in (first y) y)})",
+    };
+    int bad = 0;
+    for (size_t i = 0; i < sizeof qs / sizeof *qs; i++)
+        if (plan_fail_write_sweep(mk, qs[i], "T") < 0) bad++;
+    /* the same over a splayed table read from disk */
+    const char* dir = ray_test_tmp("/tmp/rf_cow_planw");
+    (void)ray_test_rm_rf(dir);
+    char q[512];
+    snprintf(q, sizeof q, "(.db.splayed.set \"%s/t/\" (table [i y k j v] (list [3 1 4 1 5] ['p 'q 'p 'q 'q] [1 2 1 2 2] [4 0 4 4 7] [10 20 30 40 50])))", dir);
+    ray_t* w = ray_eval_str(q);
+    TEST_ASSERT_FMT(w && !RAY_IS_ERR(w), "the splayed table is written");
+    ray_release(w);
+    char mkd[512];
+    snprintf(mkd, sizeof mkd, "(set T (.db.splayed.get \"%s/t/\"))", dir);
+    for (size_t i = 0; i < 2; i++)
+        if (plan_fail_write_sweep(mkd, qs[i], "T") < 0) bad++;
+    ray_t* z = ray_eval_str("(set T 0)");
+    if (z && !RAY_IS_ERR(z)) ray_release(z);
+    (void)ray_test_rm_rf(dir);
+    TEST_ASSERT_FMT(bad == 0, "%d updates raised having written, or wrote other than once", bad);
+    PASS();
+}
+
 /* The consuming `_take` writes in the overwrite form (#1864), a site of
  * each file that has one and that a query reaches: on a failure the input
  * is released, never kept, and the answer is the answer or `oom`. */
@@ -830,6 +1005,8 @@ const test_entry_t cow_entries[] = {
     { "cow/take_sites_fail", test_cow_take_sites_fail, cow_rt_setup, cow_rt_teardown },
     { "cow/by_compound_fail", test_cow_by_compound_fail, cow_rt_setup, cow_rt_teardown },
     { "cow/in_by_fail", test_cow_in_by_fail, cow_rt_setup, cow_rt_teardown },
+    { "cow/plan_fail", test_cow_plan_fail, cow_rt_setup, cow_rt_teardown },
+    { "cow/plan_fail_write", test_cow_plan_fail_write, cow_rt_setup, cow_rt_teardown },
     { "cow/take_forms_fail", test_cow_take_forms_fail, cow_setup, cow_teardown },
     { "cow/insert_inplace_fail", test_cow_insert_inplace_fail, cow_rt_setup, cow_rt_teardown },
 #endif

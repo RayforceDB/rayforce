@@ -7367,10 +7367,14 @@ static __attribute__((noinline, cold)) bool agg_head_reads_group_args(ray_t** el
     }
     return reads_group;
 }
-/* Set when agg_arith_rewrite gave up because an allocation failed, not
- * because the expression is ineligible: a caller that must not read an
- * oom as "not decomposable" clears it first and reads it after. */
-static _Thread_local bool g_agg_arith_oom;
+/* Planning ran out of memory (#2301).  A probe that classifies a query's
+ * shape and could not build what it reads for lack of memory sets it
+ * rather than answer "not this shape" (agg_arith_rewrite,
+ * expr_is_constant_collection): the outermost select or update then
+ * raises oom, keeping nothing of its answer (plan_oom_end), whatever
+ * route the probe's false answer took.  A caller that raises oom itself
+ * at once saves it, clears it and puts it back. */
+static _Thread_local bool g_plan_oom;
 
 static bool query_expr_same(ray_t* a, ray_t* b, int depth);
 /* The first hidden slot of the output agg_arith_decompose rewrites. */
@@ -7465,7 +7469,7 @@ static ray_t* agg_arith_rewrite(ray_t* expr, ray_t* tbl,
             { *ok = 0; return NULL; }
     }
     ray_t* out = ray_list_new(0);
-    if (!out || RAY_IS_ERR(out)) { ray_error_free(out); g_agg_arith_oom = true; *ok = 0; return NULL; }   /* NULL: ineligible, the error is not returned */
+    if (!out || RAY_IS_ERR(out)) { ray_error_free(out); g_plan_oom = true; *ok = 0; return NULL; }   /* NULL: ineligible, the error is not returned */
     for (int64_t i = 0; i < n && *ok; i++) {
         ray_t* child = el[i];
         ray_t* rep = NULL;
@@ -7476,7 +7480,7 @@ static ray_t* agg_arith_rewrite(ray_t* expr, ray_t* tbl,
             rep_owned = 1;
             /* a hidden name that failed to allocate: ineligible, never an
              * element of the rewrite */
-            if (rep && RAY_IS_ERR(rep)) { ray_error_free(rep); rep = NULL; g_agg_arith_oom = true; *ok = 0; }
+            if (rep && RAY_IS_ERR(rep)) { ray_error_free(rep); rep = NULL; g_plan_oom = true; *ok = 0; }
         } else if (child && child->type == -RAY_SYM &&
                    !(child->attrs & ATTR_QUOTED) && i > 0) {
             /* bare symbol argument: a table column reference outside an
@@ -7491,7 +7495,7 @@ static ray_t* agg_arith_rewrite(ray_t* expr, ray_t* tbl,
         }
         if (*ok && rep) {
             ray_t* grown = ray_list_append(out, rep);   /* a failed append leaves out */
-            if (!grown || RAY_IS_ERR(grown)) { ray_error_free(grown); g_agg_arith_oom = true; *ok = 0; }
+            if (!grown || RAY_IS_ERR(grown)) { ray_error_free(grown); g_plan_oom = true; *ok = 0; }
             else out = grown;
         }
         if (rep_owned && rep) ray_release(rep);
@@ -7514,10 +7518,10 @@ static ray_t* agg_arith_decompose(ray_t* val_expr, ray_t* tbl,
     ray_t* rw = agg_arith_rewrite(val_expr, tbl, hexprs, hnames,
                                   n_hidden, cap, &ok, any_agg);
     g_agg_share_base = base0;
-    if (rw && RAY_IS_ERR(rw)) g_agg_arith_oom = true;
+    if (rw && RAY_IS_ERR(rw)) { g_plan_oom = true; ray_error_free(rw); rw = NULL; }
     if (!ok || !rw || *n_hidden == saved) {
         *n_hidden = saved;
-        if (rw && !RAY_IS_ERR(rw)) ray_release(rw);
+        if (rw) ray_release(rw);
         return NULL;
     }
     return rw;
@@ -9971,19 +9975,14 @@ static bool expr_reads_no_column(ray_t* expr, ray_t* tbl) {
  * `(count (distinct col))` is semantically an aggregate, but `distinct`
  * is not a row-aligned DAG input inside GROUP.  Route it through the
  * per-group eval fallback so `distinct` sees each group's slice. */
-/* Set when the probe below could not build its plan because an
- * allocation failed: not "the planner cannot lower it", which routes the
- * aggregate to the per-group evaluation and answers otherwise (#2298).
- * is_group_dag_agg_expr_dag_safe clears it, asks, and raises oom. */
-static _Thread_local bool g_plan_probe_oom;
-
 static bool expr_is_constant_collection(ray_t* expr, ray_t* tbl, bool* lowered) {
     ray_graph_t* g = ray_graph_new(tbl);
-    if (!g) { g_plan_probe_oom = true; return false; }
+    if (!g) { g_plan_oom = true; return false; }
     ray_op_t* op = compile_expr_dag(g, expr);
-    if (!op && g->compile_err && RAY_IS_ERR(g->compile_err) &&
-        strcmp(ray_err_code(g->compile_err), "oom") == 0)
-        g_plan_probe_oom = true;
+    /* a plan it could not build for lack of memory is no argument it
+     * cannot lower (#2298, #2301) */
+    if (!op && g->compile_err && RAY_IS_ERR(g->compile_err) && strcmp(ray_err_code(g->compile_err), "oom") == 0)
+        g_plan_oom = true;
     if (lowered) *lowered = op != NULL;
     bool collection = op && op_tree_is_scalar(g, op->id) &&
                       !op_tree_is_atom(g, op->id);
@@ -10208,10 +10207,14 @@ static bool agg_reads_list_col(ray_t* expr, ray_t* tbl) {
 static inline bool in_by_one_row_call(ray_t* e);
 static int is_group_dag_agg_expr_dag_safe(ray_t* expr, ray_t* tbl, ray_t** out_err) {
     *out_err = NULL;
-    g_plan_probe_oom = false;
+    /* a probe that could not build its plan for lack of memory is no
+     * answer that the planner cannot lower it (#2298, #2301) */
+    bool plan_oom0 = g_plan_oom;
+    g_plan_oom = false;
     bool dag = is_group_dag_agg_expr(expr, tbl);
-    if (g_plan_probe_oom) {   /* out of memory, not another route */
-        g_plan_probe_oom = false;
+    bool oom = g_plan_oom;
+    g_plan_oom = plan_oom0;
+    if (oom) {
         *out_err = ray_error("oom", NULL);
         return 0;
     }
@@ -27662,8 +27665,9 @@ static ray_t* select_fallback_broadcast(ray_t* v, int64_t n) {
     }
     if (v->type <= 0 || !ray_is_vec(v) || v->len != 1 || n == 1) return v;
     ray_t* n_obj = make_i64(n);
-    ray_t* wide = n_obj ? ray_take_fn(v, n_obj) : ray_error("oom", NULL);
-    if (n_obj) ray_release(n_obj);
+    if (!n_obj || RAY_IS_ERR(n_obj)) { if (n_obj) ray_error_free(n_obj); ray_release(v); return ray_error("oom", NULL); }
+    ray_t* wide = ray_take_fn(v, n_obj);
+    ray_release(n_obj);
     ray_release(v);
     return wide;
 }
@@ -30927,9 +30931,50 @@ static __attribute__((noinline, cold)) ray_t* ray_select_qfa(ray_t** args, int64
     return ray_select_forms(args, n);
 }
 
+/* The answer `r` of a select or an update whose planning began with the
+ * flag `was` (plan_oom_begin): oom, keeping nothing of `r`, when a probe
+ * ran out of memory while it was planned (g_plan_oom). */
+static inline bool plan_oom_begin(void) {
+    bool was = g_plan_oom;
+    g_plan_oom = false;
+    return was;
+}
+static __attribute__((noinline, cold)) ray_t* plan_oom_raise(ray_t* r) {
+    if (r && RAY_IS_ERR(r)) {
+        if (strcmp(ray_err_code(r), "oom") == 0) return r;
+        ray_error_free(r);
+    } else if (r) {
+        ray_release(r);
+    }
+    return ray_error("oom", NULL);
+}
+/* The update's table `r` (consumed) bound to the name `sym`, its answer
+ * the name; oom, binding nothing, when the update was planned out of
+ * memory or the answer cannot be made, so an update that raises has
+ * written nothing (#2301). Out of line: the update's own loops keep
+ * their registers. */
+static __attribute__((noinline)) ray_t* update_bind_named(int64_t sym, ray_t* r) {
+    if (RAY_UNLIKELY(g_plan_oom)) return plan_oom_raise(r);
+    ray_t* name = ray_sym(sym);
+    if (!name || RAY_IS_ERR(name)) {
+        if (name) ray_error_free(name);
+        ray_release(r);
+        return ray_error("oom", NULL);
+    }
+    ray_env_set(sym, r);
+    ray_release(r);
+    return name;
+}
+static inline ray_t* plan_oom_end(ray_t* r, bool was) {
+    if (RAY_UNLIKELY(g_plan_oom)) r = plan_oom_raise(r);
+    g_plan_oom = was;
+    return r;
+}
+
 ray_t* ray_select(ray_t** args, int64_t n) {
-    if (RAY_UNLIKELY(!qfa_none())) return ray_select_qfa(args, n);
-    return ray_select_forms(args, n);
+    bool was = plan_oom_begin();
+    if (RAY_UNLIKELY(!qfa_none())) return plan_oom_end(ray_select_qfa(args, n), was);
+    return plan_oom_end(ray_select_forms(args, n), was);
 }
 
 static __attribute__((noinline)) ray_t* select_reenter_leads(ray_t** args, unsigned plan) {
@@ -32969,7 +33014,8 @@ static ray_t* update_spread_dict(ray_t* dict, ray_t* tbl, bool grouped) {
         ray_release(nv);
         if (!out || RAY_IS_ERR(out)) { out = out ? out : ray_error("oom", NULL); break; }
     }
-    for (int f = 0; f < 5; f++) if (f != 2 && sp[f] && !RAY_IS_ERR(sp[f])) ray_release(sp[f]);
+    for (int f = 0; f < 5; f++)
+        if (f != 2 && sp[f]) { if (RAY_IS_ERR(sp[f])) ray_error_free(sp[f]); else ray_release(sp[f]); }
     return out;
 }
 
@@ -33783,7 +33829,8 @@ static bool expr_names_output(ray_t* e, ray_t* outs, int depth) {
 }
 
 /* The value of `arg`, a pure expression that reads no column, evaluated
- * here, speculatively: a failure leaves no trace and gives NULL. */
+ * here, speculatively: a failure leaves no trace and gives NULL, and one
+ * for lack of memory sets g_plan_oom. */
 static ray_t* query_spec_eval(ray_t* arg) {
     ray_error_state_t es;
     ray_error_state_save(&es);
@@ -33794,6 +33841,9 @@ static ray_t* query_spec_eval(ray_t* arg) {
     ray_t* v = ray_eval(arg);
     if (v && !RAY_IS_ERR(v) && ray_is_lazy(v)) v = ray_lazy_materialize(v);
     if (!v || RAY_IS_ERR(v)) {
+        /* out of memory is no value the probe may read as "not known":
+         * the query raises it (#2301) */
+        if (!v || strcmp(ray_err_code(v), "oom") == 0) g_plan_oom = true;
         if (v) ray_error_free(v);
         v = NULL;
         ray_error_state_restore(&es);
@@ -33881,19 +33931,26 @@ static ray_t* count_atom_walk(ray_t* e, ray_t* tbl, ray_t* outs, int* n, int dep
             if (c >= 0) {
                 /* the call of the til builtin itself, a function object, so
                  * no name of the query's frame or the globals is read for it */
-                ray_t* tl = ray_list_new(2);
                 ray_t* ts = ray_fn_unary("til", RAY_FN_NONE, ray_til_fn);
-                ray_t* ci = ray_i64(c);
-                if (tl && !RAY_IS_ERR(tl) && ts && !RAY_IS_ERR(ts)) tl = ray_list_append(tl, ts);
-                else if (tl && !RAY_IS_ERR(tl)) { ray_release(tl); tl = ray_error("oom", NULL); }
-                if (tl && !RAY_IS_ERR(tl)) tl = ray_list_append(tl, ci);
-                if (ts && !RAY_IS_ERR(ts)) ray_release(ts);
-                ray_release(ci);
+                ray_t* ci = ts && !RAY_IS_ERR(ts) ? ray_i64(c) : NULL;
+                ray_t* tl = ci && !RAY_IS_ERR(ci) ? ray_list_new(2) : NULL;
                 ray_t* out = tl && !RAY_IS_ERR(tl) ? ray_list_new(2) : NULL;
-                if (out && !RAY_IS_ERR(out)) out = ray_list_append(out, h);
-                if (out && !RAY_IS_ERR(out)) out = ray_list_append(out, tl);
-                if (tl && !RAY_IS_ERR(tl)) ray_release(tl);
-                if (!out || RAY_IS_ERR(out)) return out ? out : ray_error("oom", NULL);
+                if (!out || RAY_IS_ERR(out)) {     /* each failed one an error object, freed */
+                    ray_t* parts[] = { ts, ci, tl, out };
+                    for (int p = 0; p < 4; p++) {
+                        if (parts[p] && RAY_IS_ERR(parts[p])) ray_error_free(parts[p]);
+                        else if (parts[p]) ray_release(parts[p]);
+                    }
+                    return ray_error("oom", NULL);
+                }
+                /* within the capacity each list was made with: no append fails */
+                tl = ray_list_append(tl, ts);
+                tl = ray_list_append(tl, ci);
+                ray_release(ts);
+                ray_release(ci);
+                out = ray_list_append(out, h);
+                out = ray_list_append(out, tl);
+                ray_release(tl);
                 (*n)++;
                 return out;
             }
@@ -34095,10 +34152,13 @@ typedef struct {
     ray_t*  wsym;      /* the hidden mask's name (owned), or NULL */
     bool big;       /* an atom may be too big to write in place (in_big_atom) */
     uint64_t old;   /* the outputs kept to the limits before #2176 (IN_OLD_BIT) */
+    bool oom;       /* the source could not be prepared for lack of memory */
 } in_atom_ctx_t;
 
 /* Prepares the rows read: false when the where: cannot be evaluated here,
- * and the query then runs as it stands and raises it in its own words. */
+ * and the query then runs as it stands and raises it in its own words.
+ * False for lack of memory too, with x->oom set: the walk then raises oom
+ * before the query runs or writes, never answers as written (#2301). */
 static bool in_atom_prepare(in_atom_ctx_t* x) {
     if (x->ready) return x->src != NULL;
     x->ready = true;
@@ -34113,23 +34173,49 @@ static bool in_atom_prepare(in_atom_ctx_t* x) {
     if (x->where) {
         ray_graph_t* pg = ray_graph_new(src);
         bool rejected = false;
-        if (pg) { (void)compile_expr_dag(pg, x->where); rejected = pg->compile_err != NULL; ray_graph_free(pg); }
+        if (pg) {
+            (void)compile_expr_dag(pg, x->where);
+            rejected = pg->compile_err != NULL;
+            if (rejected && RAY_IS_ERR(pg->compile_err) && !strcmp(ray_err_code(pg->compile_err), "oom"))
+                x->oom = true;
+            ray_graph_free(pg);
+        } else {
+            x->oom = true;
+            rejected = true;
+        }
         ray_t* mask = rejected || where_names_missing_col(x->where, src) ? NULL
                     : eval_where_mask(x->where, src, "where");
         if (!mask || RAY_IS_ERR(mask)) {
-            if (mask) ray_error_free(mask);
+            if (mask) {
+                if (!strcmp(ray_err_code(mask), "oom")) x->oom = true;
+                ray_error_free(mask);
+            }
             ray_release(src);
             return false;
         }
         int64_t wid = split_hidden_id(src, SPLIT_HIDDEN_HB, 0);
         src = ray_table_add_col(src, wid, mask);   /* consumes src */
         ray_release(mask);
-        if (!src || RAY_IS_ERR(src)) { if (src) ray_error_free(src); return false; }
+        if (!src || RAY_IS_ERR(src)) { if (src) ray_error_free(src); x->oom = true; return false; }
         x->wsym = ray_sym(wid);
-        if (!x->wsym || RAY_IS_ERR(x->wsym)) { x->wsym = NULL; ray_release(src); return false; }
+        if (!x->wsym || RAY_IS_ERR(x->wsym)) {
+            if (x->wsym) ray_error_free(x->wsym);
+            x->wsym = NULL; ray_release(src); x->oom = true; return false;
+        }
     }
     x->src = src;
     return true;
+}
+
+/* A new list of `cap` cells headed by the name `nm`, or oom. */
+static ray_t* in_atom_call_new(const char* nm, int32_t cap) {
+    ray_t* l = ray_list_new(cap);
+    if (!l || RAY_IS_ERR(l)) return l ? l : ray_error("oom", NULL);
+    ray_t* h = ray_sym(ray_sym_intern(nm, strlen(nm)));
+    if (!h || RAY_IS_ERR(h)) { if (h) ray_error_free(h); ray_release(l); return ray_error("oom", NULL); }
+    l = ray_list_append_take(l, h);
+    ray_release(h);   /* the list holds it */
+    return l;
 }
 
 /* The where: of the selects below: the query's (as a hidden mask or as
@@ -34141,11 +34227,9 @@ static ray_t* in_atom_where(in_atom_ctx_t* x, ray_t* extra) {
         if (r) ray_retain(r);
         return r;
     }
-    ray_t* l = ray_list_new(3);
-    ray_t* h = l && !RAY_IS_ERR(l) ? ray_sym(ray_sym_intern("and", 3)) : NULL;
-    if (h && !RAY_IS_ERR(h)) l = ray_list_append_take(l, h);
-    if (l && !RAY_IS_ERR(l)) l = ray_list_append(l, w);
-    if (l && !RAY_IS_ERR(l)) l = ray_list_append(l, extra);
+    ray_t* l = in_atom_call_new("and", 3);
+    if (l && !RAY_IS_ERR(l)) l = ray_list_append_take(l, w);
+    if (l && !RAY_IS_ERR(l)) l = ray_list_append_take(l, extra);
     return l;
 }
 
@@ -34157,6 +34241,7 @@ static ray_t* in_atom_select(in_atom_ctx_t* x, ray_t* where, int64_t upto, int64
     const int64_t* rid = select_clause_ids();
     ray_t* vals = ray_dict_vals(x->dict);
     int64_t nd = ray_dict_len(x->dict);
+    if (where && RAY_IS_ERR(where)) return where;   /* the where: could not be built */
     ray_t* kv = ray_sym_vec_new(RAY_SYM_W64, nd + 3);
     ray_t* vl = ray_list_new((int32_t)(nd + 3));
     int64_t nk = 0;
@@ -34169,8 +34254,8 @@ static ray_t* in_atom_select(in_atom_ctx_t* x, ray_t* where, int64_t upto, int64
     if (good) good = split_push(kv, &vl, &nk, hid, e);
     if (where) ray_release(where);
     if (!good) {
-        if (kv && !RAY_IS_ERR(kv)) ray_release(kv);
-        if (vl && !RAY_IS_ERR(vl)) ray_release(vl);
+        if (kv) { if (RAY_IS_ERR(kv)) ray_error_free(kv); else ray_release(kv); }
+        if (vl) { if (RAY_IS_ERR(vl)) ray_error_free(vl); else ray_release(vl); }
         return ray_error("oom", NULL);
     }
     ray_t* d = ray_dict_new(kv, vl);
@@ -34321,21 +34406,18 @@ static ray_t* in_atom_member(in_atom_ctx_t* x, ray_t* (*mf)(ray_t*, ray_t*), ray
         (!x->wsym && !x->where ? true : in_atom_holds("and", (const void*)ray_and_vary_fn))) {
         ray_retain(v);
         ray_t* lit = query_value_literal(v);
-        ray_t* eq = lit && !RAY_IS_ERR(lit) ? ray_list_new(3) : NULL;
-        ray_t* h = eq && !RAY_IS_ERR(eq) ? ray_sym(ray_sym_intern("==", 2)) : NULL;
-        if (h && !RAY_IS_ERR(h)) eq = ray_list_append_take(eq, h);
-        if (eq && !RAY_IS_ERR(eq)) eq = ray_list_append(eq, c);
-        if (eq && !RAY_IS_ERR(eq)) eq = ray_list_append(eq, lit);
-        if (lit && !RAY_IS_ERR(lit)) ray_release(lit);
-        ray_t* cnt = eq && !RAY_IS_ERR(eq) ? ray_list_new(2) : NULL;
-        ray_t* ch = cnt && !RAY_IS_ERR(cnt) ? ray_sym(ray_sym_intern("count", 5)) : NULL;
-        if (ch && !RAY_IS_ERR(ch)) cnt = ray_list_append_take(cnt, ch);
-        if (cnt && !RAY_IS_ERR(cnt)) cnt = ray_list_append(cnt, c);
+        ray_t* eq = lit && !RAY_IS_ERR(lit) ? in_atom_call_new("==", 3) : NULL;
+        if (eq && !RAY_IS_ERR(eq)) eq = ray_list_append_take(eq, c);
+        if (eq && !RAY_IS_ERR(eq)) eq = ray_list_append_take(eq, lit);
+        if (lit && !RAY_IS_ERR(lit)) ray_release(lit); else if (lit) ray_error_free(lit);
+        ray_t* cnt = eq && !RAY_IS_ERR(eq) ? in_atom_call_new("count", 2) : NULL;
+        if (cnt && !RAY_IS_ERR(cnt)) cnt = ray_list_append_take(cnt, c);
         ray_t* w = cnt && !RAY_IS_ERR(cnt) ? in_atom_where(x, eq) : NULL;
-        if (eq && !RAY_IS_ERR(eq)) ray_release(eq);
+        if (eq) { if (RAY_IS_ERR(eq)) ray_error_free(eq); else ray_release(eq); }
         if (!w || RAY_IS_ERR(w)) {
-            if (cnt && !RAY_IS_ERR(cnt)) ray_release(cnt);
-            return w && RAY_IS_ERR(w) ? w : ray_error("oom", NULL);
+            if (cnt) { if (RAY_IS_ERR(cnt)) ray_error_free(cnt); else ray_release(cnt); }
+            if (w) ray_error_free(w);
+            return ray_error("oom", NULL);
         }
         ray_t* r = in_atom_select(x, w, 0, hid, cnt);
         ray_release(cnt);
@@ -34513,7 +34595,9 @@ static ray_t* in_atom_walk(in_atom_ctx_t* x, ray_t* e, int64_t at, int* n, int d
             (collect_col_refs_walk(el[2], x->tbl, &ref, 1, 0, true) > 0 || (!x->update && expr_names_output(el[2], x->keys, IN_NAMES_DEPTH)));
         bool reads = member && in_big_reads(a, x->tbl);
         if (g_in_oom) { g_in_oom = false; return ray_error("oom", NULL); }
-        if (member && !reads && !expr_names_output(a, x->keys, IN_NAMES_DEPTH) && in_atom_prepare(x)) {
+        bool ready = member && !reads && !expr_names_output(a, x->keys, IN_NAMES_DEPTH) && in_atom_prepare(x);
+        if (RAY_UNLIKELY(x->oom)) return ray_error("oom", NULL);   /* before the query runs (#2301) */
+        if (ready) {
             ray_t* v = in_big_value(x, a, at);
             if (v && RAY_IS_ERR(v)) return v;
             ray_t* b = v && v->type < 0 && !(v->type <= -RAY_LAMBDA && v->type >= -RAY_VARY) ? in_atom_member(x, mf, v, el[2], at) : NULL;
@@ -34544,7 +34628,11 @@ static ray_t* in_atom_walk(in_atom_ctx_t* x, ray_t* e, int64_t at, int* n, int d
         ((depth <= IN_OLD_WALK && in_by_atom(a, x->tbl)) ||
          (!(x->old & IN_OLD_BIT(at)) && (a->type != RAY_LIST ? !in_atom_reads_row(a, x->tbl) :
                                          (deep = !in_atom_reads_row(a, x->tbl) && expr_deep_ok(a, x->tbl)))))) {
-        if (!in_atom_prepare(x)) { ray_retain(e); return e; }
+        if (!in_atom_prepare(x)) {
+            if (RAY_UNLIKELY(x->oom)) return ray_error("oom", NULL);   /* before the query runs (#2301) */
+            ray_retain(e);
+            return e;
+        }
         ray_t* v = NULL;
         bool ran = false;
         if (a->type < 0 && (a->type != -RAY_SYM || (a->attrs & ATTR_QUOTED))) {
@@ -35700,11 +35788,13 @@ static int in_by_wraps(ray_t* v, ray_t* tbl) {
     int n = 0;
     ray_t* tw = in_lambda_walk_old(v, tbl, &n);
     if (!tw || RAY_IS_ERR(tw)) { if (tw) ray_error_free(tw); return -1; }
-    g_agg_arith_oom = false;
+    bool plan_oom0 = g_plan_oom;
+    g_plan_oom = false;
     int split = is_decomposable_agg_compound(tw, tbl);
     ray_release(tw);
-    if (g_agg_arith_oom) { g_agg_arith_oom = false; return -1; }   /* -1: oom */
-    return split;
+    bool oom = g_plan_oom;
+    g_plan_oom = plan_oom0;
+    return oom ? -1 : split;   /* -1: oom */
 }
 
 /* The select `dict` under by: over `tbl` with in_by_walk over each output,
@@ -45947,15 +46037,16 @@ by_dict_done:
                 if (is_simple_cd) { has_cd_output = 1; continue; }
                 if (n_compound < n_out_max) {
                     int h_before = n_hidden_aggs;
-                    g_agg_arith_oom = false;
+                    bool plan_oom0 = g_plan_oom;
+                    g_plan_oom = false;
                     /* a do each group evaluates (#2240) is no arithmetic of aggregates */
                     ray_t* rw = hoist_do_per_group(expr, tbl) ? NULL : try_decompose_agg_arith(
                         expr, tbl, hidden_agg_exprs, hidden_agg_names,
                         &n_hidden_aggs, (int)hidden_max);
                     /* out of memory, not ineligible: the other routes
                      * answer otherwise (a LIST column over no rows) */
-                    bool rw_oom = g_agg_arith_oom || (rw && RAY_IS_ERR(rw));
-                    g_agg_arith_oom = false;
+                    bool rw_oom = g_plan_oom || (rw && RAY_IS_ERR(rw));
+                    g_plan_oom = plan_oom0;
                     if (rw || rw_oom) {
                         if (rw_oom || !(compound_rw = select_owned_rw(own, n_out_max))) {
                             if (rw && RAY_IS_ERR(rw)) ray_error_free(rw); else if (rw) ray_release(rw);
@@ -51579,6 +51670,14 @@ static ray_t* update_where_inplace(ray_t* tbl, int64_t inplace_sym, ray_t* dict,
         uval[u] = v;
     }
     if (!err && RAY_UNLIKELY(g_query_stack_short)) err = query_stack_error("update");
+    /* nothing is written when the update was planned out of memory, nor
+     * when its answer, the name, cannot be made */
+    if (!err && RAY_UNLIKELY(g_plan_oom)) err = ray_error("oom", NULL);
+    ray_t* name = NULL;
+    if (!err) {
+        name = ray_sym(inplace_sym);
+        if (!name || RAY_IS_ERR(name)) { if (name) ray_error_free(name); name = NULL; err = ray_error("oom", NULL); }
+    }
     for (int64_t u = 0; u < nu && !err; u++)
         err = update_scatter(slots, ucol[u], rows, k, uval[u]);
 
@@ -51588,8 +51687,8 @@ static ray_t* update_where_inplace(ray_t* tbl, int64_t inplace_sym, ray_t* dict,
     if (rows_hdr) scratch_free(rows_hdr);
     scratch_free(ucol_hdr); scratch_free(uexpr_hdr); scratch_free(uval_hdr);
     DICT_VIEW_CLOSE(updf);
-    if (err) return err;
-    return ray_sym(inplace_sym);
+    if (err) { if (name) ray_release(name); return err; }
+    return name;
 }
 
 /* A restricted request (-U, ray_poll_set_restricted) may run update, delete,
@@ -51671,8 +51770,9 @@ static __attribute__((noinline, cold)) ray_t* ray_update_qfa(ray_t** args, int64
 }
 
 ray_t* ray_update(ray_t** args, int64_t n) {
-    if (RAY_UNLIKELY(!qfa_none())) return ray_update_qfa(args, n);
-    return ray_update_forms(args, n);
+    bool was = plan_oom_begin();
+    if (RAY_UNLIKELY(!qfa_none())) return plan_oom_end(ray_update_qfa(args, n), was);
+    return plan_oom_end(ray_update_forms(args, n), was);
 }
 
 /* (count x) of an atom that reads no column is 1, as in select (#2005):
@@ -51952,11 +52052,7 @@ static __attribute__((noinline, cold)) ray_t* update_in_by_run(ray_t* dict, ray_
             ray_release(eng);
         }
     }
-    if (r && !RAY_IS_ERR(r) && inplace_sym >= 0 && !g_query_stack_short) {
-        ray_env_set(inplace_sym, r);
-        ray_release(r);
-        r = ray_sym(inplace_sym);
-    }
+    if (r && !RAY_IS_ERR(r) && inplace_sym >= 0 && !g_query_stack_short) r = update_bind_named(inplace_sym, r);
     ray_release(engine);
     if (cols) ray_release(cols);
     if (kids) ray_release(kids);
@@ -52775,10 +52871,8 @@ static ray_t* ray_update_on(ray_t* dict, ray_t* tbl, int64_t inplace_sym) {
         /* Store in-place and return the symbol if amending by name. */
         result = fv_strip_private(result);   /* the working table's private columns stay behind */
         if (inplace_sym >= 0 && result && !RAY_IS_ERR(result) && !g_query_stack_short) {
-            ray_env_set(inplace_sym, result);
-            ray_release(result);
             ray_release(tbl);
-            DICT_VIEW_CLOSE(updv); return ray_sym(inplace_sym);
+            DICT_VIEW_CLOSE(updv); return update_bind_named(inplace_sym, result);
         }
         ray_release(tbl);
         DICT_VIEW_CLOSE(updv); return result;
@@ -53107,8 +53201,13 @@ static ray_t* ray_update_on(ray_t* dict, ray_t* tbl, int64_t inplace_sym) {
                     wide = broadcast_scalar(v, nrows);
                 } else {
                     ray_t* n_obj = make_i64(nrows);
-                    wide = n_obj ? ray_take_fn(v, n_obj) : ray_error("oom", NULL);
-                    if (n_obj) ray_release(n_obj);
+                    if (!n_obj || RAY_IS_ERR(n_obj)) {
+                        if (n_obj) ray_error_free(n_obj);
+                        wide = ray_error("oom", NULL);
+                    } else {
+                        wide = ray_take_fn(v, n_obj);
+                        ray_release(n_obj);
+                    }
                 }
                 ray_release(v);
                 v = wide;
@@ -53173,10 +53272,8 @@ static ray_t* ray_update_on(ray_t* dict, ray_t* tbl, int64_t inplace_sym) {
         /* the columns kept from `from:` keep the order notes they had there */
         if (result && !RAY_IS_ERR(result)) ray_table_carry_order_notes(result, tbl);
         if (inplace_sym >= 0 && result && !RAY_IS_ERR(result) && !g_query_stack_short) {
-            ray_env_set(inplace_sym, result);
-            ray_release(result);
             ray_release(tbl);
-            DICT_VIEW_CLOSE(updw); return ray_sym(inplace_sym);
+            DICT_VIEW_CLOSE(updw); return update_bind_named(inplace_sym, result);
         }
         ray_release(tbl);
         DICT_VIEW_CLOSE(updw); return result;
@@ -53449,10 +53546,8 @@ no_where_add_col:
     /* Store in-place and return the symbol if amending by name (from: 't). */
     result = fv_strip_private(result);   /* the working table's private columns stay behind */
     if (inplace_sym >= 0 && result && !RAY_IS_ERR(result) && !g_query_stack_short) {
-        ray_env_set(inplace_sym, result);
-        ray_release(result);
         ray_release(tbl);
-        DICT_VIEW_CLOSE(upda); return ray_sym(inplace_sym);
+        DICT_VIEW_CLOSE(upda); return update_bind_named(inplace_sym, result);
     }
     ray_release(tbl);
     DICT_VIEW_CLOSE(upda); return result;
