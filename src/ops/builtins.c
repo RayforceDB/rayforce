@@ -4695,7 +4695,7 @@ ray_t* ray_concat_fn(ray_t* a, ray_t* b) {
         ray_t* r = ray_vec_concat(a, b);
         /* An append onto an indexed vector keeps the index when every
          * appended key is new (see ray_index_carry_append). */
-        if (r && !RAY_IS_ERR(r) && ray_index_has(a)) ray_index_carry_append(a, r);
+        if (r && !RAY_IS_ERR(r) && ray_index_has(a)) (void)ray_index_carry_append(a, r);
         return r;
     }
     /* Concat typed vec + boxed list or boxed list + typed vec -> boxed list */
@@ -4828,7 +4828,7 @@ ray_t* ray_concat_fn(ray_t* a, ray_t* b) {
          * and null-ness of the trailing atom (sentinel written raw at na). */
         if (ray_vec_may_have_nulls(a) || RAY_ATOM_IS_NULL(b))
             result->attrs |= RAY_ATTR_HAS_NULLS;
-        if (ray_index_has(a)) ray_index_carry_append(a, result);
+        if (ray_index_has(a)) (void)ray_index_carry_append(a, result);
         return result;
     }
     /* Atom + atom of same type -> 2-element vector */

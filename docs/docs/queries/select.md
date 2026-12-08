@@ -2147,6 +2147,16 @@ Pass a quoted table symbol for in-place mutation:
 (insert 't (dict [Value Name ID] (list 200.0 'Tom 20)))
 ```
 
+An in-place `insert`, `upsert` or `delete` that raises an error, `oom`
+included, leaves the table as it was: no row is appended, written or
+removed, each column keeps its index and attributes, and the name is not
+rebound. A string the write added to a column's string pool stays there
+unused, and a hash index's slot table it grew stays grown (a larger
+`capacity` in `.idx.info`); the values, and every lookup through the
+index, are as before. One that answers has written the table
+exactly once; a hash index on a column it only appended to is extended
+over the new rows.
+
 ## Upsert
 
 The `upsert` function inserts new rows or updates existing ones based on a composite key formed from the table's leading columns. The second argument is the **key count** — the number of leading columns used as the match key. It must be in the range `1..min(ncols, 16)`; passing `0` is an error.

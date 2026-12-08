@@ -31011,13 +31011,31 @@ static __attribute__((noinline, cold)) ray_t* plan_oom_raise(ray_t* r) {
     }
     return ray_error("oom", NULL);
 }
-/* The update's table `r` (consumed) bound to the name `sym`, its answer
- * the name; oom, binding nothing, when the update was planned out of
- * memory or the answer cannot be made, so an update that raises has
- * written nothing (#2301). Out of line: the update's own loops keep
- * their registers. */
-static __attribute__((noinline)) ray_t* update_bind_named(int64_t sym, ray_t* r) {
-    if (RAY_UNLIKELY(g_plan_oom)) return plan_oom_raise(r);
+/* A write's table `r` (consumed) bound to the name `sym`, the answer the
+ * name: the name is made first, so a write that cannot make its answer
+ * raises oom having bound nothing.  Out of line: the writers'
+ * loops keep their registers. */
+/* The indexes and order notes of an in-place write's columns, taken off
+ * before its first row or cell is written (ray_index_write_take): NULL when
+ * no column has an index or a sorted attribute (nothing to put back),
+ * WRITE_KEEP_OOM when the notes cannot be held, else one per column in a
+ * scratch block (*hdr); *any_idx says whether a column had an index. */
+#define WRITE_KEEP_OOM ((ray_index_keep_t*)(uintptr_t)1)
+static __attribute__((noinline, cold)) ray_index_keep_t*
+write_keep_take_slow(ray_t** slots, int64_t ncols, ray_t** hdr, bool* any_idx) {
+    ray_index_keep_t* keep = (ray_index_keep_t*)scratch_alloc(hdr, (size_t)ncols * sizeof(ray_index_keep_t));
+    if (!keep) return WRITE_KEEP_OOM;
+    for (int64_t c = 0; c < ncols; c++) *any_idx |= ray_index_write_take(slots[c], &keep[c]);
+    return keep;
+}
+/* `attrs`: every column's attributes or'd, read by the caller's gate. */
+static inline ray_index_keep_t* write_keep_take(ray_t** slots, int64_t ncols, uint8_t attrs,
+                                                ray_t** hdr, bool* any_idx) {
+    if (RAY_LIKELY(!(attrs & (RAY_ATTR_HAS_INDEX | RAY_ATTR_SORTED)))) return NULL;
+    return write_keep_take_slow(slots, ncols, hdr, any_idx);
+}
+
+static __attribute__((noinline)) ray_t* write_bind_named(int64_t sym, ray_t* r) {
     ray_t* name = ray_sym(sym);
     if (!name || RAY_IS_ERR(name)) {
         if (name) ray_error_free(name);
@@ -31027,6 +31045,15 @@ static __attribute__((noinline)) ray_t* update_bind_named(int64_t sym, ray_t* r)
     ray_env_set(sym, r);
     ray_release(r);
     return name;
+}
+
+/* The update's table `r` (consumed) bound to the name `sym`, its answer
+ * the name; oom, binding nothing, when the update was planned out of
+ * memory or the answer cannot be made, so an update that raises has
+ * written nothing (#2301). */
+static __attribute__((noinline)) ray_t* update_bind_named(int64_t sym, ray_t* r) {
+    if (RAY_UNLIKELY(g_plan_oom)) return plan_oom_raise(r);
+    return write_bind_named(sym, r);
 }
 static inline ray_t* plan_oom_end(ray_t* r, bool was) {
     if (RAY_UNLIKELY(g_plan_oom)) r = plan_oom_raise(r);
@@ -50274,6 +50301,25 @@ static ray_t* append_atom_to_col_take(ray_t* col_vec, ray_t* atom) {
     return out ? out : ray_error("oom", NULL);
 }
 
+/* The column's null appended, as append_atom_to_col appends a null atom;
+ * oom, the column left as it was, when the null cannot be made. */
+static ray_t* append_null_to_col(ray_t* col_vec, int8_t ct) {
+    ray_t* na = ray_typed_null(-ct);
+    if (!na || RAY_IS_ERR(na)) {
+        if (na) ray_error_free(na);
+        return ray_error("oom", NULL);
+    }
+    ray_t* out = append_atom_to_col(col_vec, na);
+    ray_release(na);
+    return out;
+}
+/* The same consuming the column, as append_atom_to_col_take. */
+static ray_t* append_null_to_col_take(ray_t* col_vec, int8_t ct) {
+    ray_t* out = append_null_to_col(col_vec, ct);
+    if (out != col_vec && (!out || RAY_IS_ERR(out))) ray_release(col_vec);
+    return out ? out : ray_error("oom", NULL);
+}
+
 /* Build a fresh boxed LIST column.  A table payload supplies a LIST column
  * whose slots are rows and is therefore spliced; positional LIST/DICT rows
  * append their value as one boxed cell.  Every copied pointer gets its own
@@ -55117,6 +55163,27 @@ static ray_t* insert_parted_rows(ray_t* tbl, ray_t* key, ray_t* rows, bool sole)
  * insert arm needs it here. */
 static void ukey_extend_after_append(ray_t* tbl, int64_t nrows0);
 
+/* A write's table `result` (consumed) bound to its target, the answer
+ * the target's name: the name is made before the bind, so a write that
+ * cannot make its answer raises oom having written nothing.  Out of line,
+ * as write_bind_named. */
+static __attribute__((noinline)) ray_t* write_target_bind(const ray_env_target_t* target, ray_t* result,
+                                                          int64_t sym, const char* what) {
+    ray_t* name = ray_sym(sym);
+    if (!name || RAY_IS_ERR(name)) {
+        if (name) ray_error_free(name);
+        ray_release(result);
+        return ray_error("oom", NULL);
+    }
+    ray_err_t err = ray_env_target_set(target, result);
+    ray_release(result);
+    if (err != RAY_OK) {
+        ray_release(name);
+        return ray_error(ray_err_code_str(err), "%s: cannot publish target", what);
+    }
+    return name;
+}
+
 ray_t* ray_insert_fn(ray_t** args, int64_t n) {
     return ray_insert(args, n);
 }
@@ -55338,10 +55405,7 @@ ray_t* ray_insert(ray_t** args, int64_t n) {
 
         if (inplace_sym >= 0 && result && !RAY_IS_ERR(result)) {
             /* In-place amend stores the new value and returns the symbol. */
-            ray_err_t err = ray_env_target_set(&target, result);
-            ray_release(result);
-            return err == RAY_OK ? ray_sym(inplace_sym)
-                : ray_error(ray_err_code_str(err), "insert: cannot publish target");
+            return write_target_bind(&target, result, inplace_sym, "insert");
         }
         return result;
     }
@@ -55562,11 +55626,13 @@ ray_t* ray_insert(ray_t** args, int64_t n) {
      * vector path.  Any gate miss falls through to the rebuild, which
      * keeps its copy semantics.
      *
-     * On a mid-batch failure the appended lengths are rolled back, so the
-     * table keeps its pre-insert value; unlike the rebuild, already-grown
-     * capacity and dropped accelerator indexes are not restored. */
+     * On a mid-batch failure the appended lengths are rolled back, and the
+     * indexes and order notes taken off before the first row put back
+     * (ray_index_write_restore), so the table keeps its pre-insert value;
+     * unlike the rebuild, already-grown capacity is not given back. */
     bool inplace_ok = inplace_sym >= 0 && ray_env_target_sole(&target, tbl, 1);
     ray_t* live_cols = NULL;
+    uint8_t col_attrs = 0;     /* every column's attributes, or'd */
     if (inplace_ok) {
         live_cols = ray_table_cols_inplace(tbl);         /* NULL: an encoded slot */
         if (!live_cols || live_cols->rc != 1 || live_cols->len != ncols)
@@ -55590,6 +55656,7 @@ ray_t* ray_insert(ray_t** args, int64_t n) {
             inplace_ok = false;
             break;
         }
+        col_attrs |= col->attrs;
         /* The rebuild normalizes SYM columns to W64 runtime-domain ids;
          * appending into a narrow or store-domain column would not. */
         if (col->type == RAY_SYM &&
@@ -55602,6 +55669,22 @@ ray_t* ray_insert(ray_t** args, int64_t n) {
     if (inplace_ok) {
         ray_t** slots = (ray_t**)ray_data(live_cols);
         ray_t* err = NULL;
+        /* the answer, the name, made before the first row is appended */
+        ray_t* name = ray_sym(inplace_sym);
+        if (!name || RAY_IS_ERR(name)) {
+            if (name) ray_error_free(name);
+            name = NULL;
+            err = ray_error("oom", NULL);
+        }
+        /* each column's index and order notes, taken off before the first
+         * row is appended and put back if the insert raises */
+        ray_t* keep_hdr = NULL;
+        ray_index_keep_t* keep = NULL;
+        bool any_idx = false;
+        if (!err) {
+            keep = write_keep_take(slots, ncols, col_attrs, &keep_hdr, &any_idx);
+            if (keep == WRITE_KEEP_OOM) { keep = NULL; err = ray_error("oom", NULL); }
+        }
         for (int64_t c = 0; c < ncols && !err; c++) {
             ray_t* col = slots[c];
             ray_t* pay = row_elems[c];
@@ -55629,9 +55712,7 @@ ray_t* ray_insert(ray_t** args, int64_t n) {
                     res = ray_list_append(col, pay ? pay : RAY_NULL_OBJ);
                 }
             } else if (!pay) {
-                ray_t* null_atom = ray_typed_null(-ct);
-                res = append_atom_to_col(col, null_atom);
-                ray_release(null_atom);
+                res = append_null_to_col(col, ct);
             } else if (ray_is_atom(pay)) {
                 res = append_atom_to_col(col, pay);
             } else if (pay->type == ct && ct == RAY_STR) {
@@ -55693,9 +55774,7 @@ ray_t* ray_insert(ray_t** args, int64_t n) {
                         break;
                     }
                     if (!e) {
-                        ray_t* na = ray_typed_null(-ct);
-                        res = append_atom_to_col(res, na);
-                        ray_release(na);
+                        res = append_null_to_col(res, ct);
                     } else {
                         res = append_atom_to_col(res, e);
                         if (alloc) ray_release(e);
@@ -55706,7 +55785,15 @@ ray_t* ray_insert(ray_t** args, int64_t n) {
                 res = append_atom_to_col(col, pay);
             }
             if (RAY_IS_ERR(res)) err = res;
-            else slots[c] = res;
+            else {
+                slots[c] = res;
+                /* the column's hash index extended over its new rows, so a
+                 * failure is undone with them; here, not after the last
+                 * column, so a slot table it grows from is free for the
+                 * next column's append, as an append frees it */
+                if (any_idx && ray_index_write_extend(res, &keep[c]) != RAY_OK)
+                    err = ray_error("oom", NULL);
+            }
         }
         for (int64_t c = 1; c < ncols && !err; c++)
             if (slots[c]->len != slots[0]->len)
@@ -55724,19 +55811,16 @@ ray_t* ray_insert(ray_t** args, int64_t n) {
                         if (cells[k]) ray_release(cells[k]);
                 }
                 col->len = nrows;
-                /* An append extended the column's hash index over the rows
-                 * just undone (ray_index_append_extend): drop it. */
-                if (ray_index_has(col) && ray_index_payload(col->index)->built_for_len != nrows) {
-                    ray_t* d = ray_index_drop(&col);
-                    if (d && !RAY_IS_ERR(d)) slots[c] = d;
-                }
+                if (keep) ray_index_write_restore(col, &keep[c]);
             }
         } else {
+            for (int64_t c = 0; any_idx && c < ncols; c++) ray_index_write_commit(slots[c], &keep[c]);
             /* insert appends without consulting keys, and in ascending row
              * order, so the map's "duplicates answer lowest row first"
              * invariant survives entering the new rows as they landed. */
             ukey_extend_after_append(tbl, nrows);
         }
+        if (keep) scratch_free(keep_hdr);
         if (dict_vals) {
             ray_t** dv = (ray_t**)ray_data(dict_vals);
             for (int64_t c = 0; c < ncols; c++) if (dv[c]) ray_release(dv[c]);
@@ -55751,7 +55835,8 @@ ray_t* ray_insert(ray_t** args, int64_t n) {
         }
         ray_release(tbl);
         ray_release(row_orig);
-        return err ? err : ray_sym(inplace_sym);
+        if (err) { if (name) ray_release(name); return err; }
+        return name;
     }
 
     /* The rebuild copies every column: read them all first, so a column
@@ -55855,9 +55940,7 @@ ray_t* ray_insert(ray_t** args, int64_t n) {
         /* Append new row value(s) — atom for single row, vector for multi-row */
         if (!row_elems[c]) {
             /* NULL = null value for this column type */
-            ray_t* null_atom = ray_typed_null(-ct);
-            new_col = append_atom_to_col_take(new_col, null_atom);
-            ray_release(null_atom);
+            new_col = append_null_to_col_take(new_col, ct);
         } else if (ray_is_atom(row_elems[c])) {
             new_col = append_atom_to_col_take(new_col, row_elems[c]);
         } else if (row_elems[c]->type == ct) {
@@ -55881,9 +55964,7 @@ ray_t* ray_insert(ray_t** args, int64_t n) {
                     break;
                 }
                 if (!e) {
-                    ray_t* na = ray_typed_null(-ct);
-                    new_col = append_atom_to_col_take(new_col, na);
-                    ray_release(na);
+                    new_col = append_null_to_col_take(new_col, ct);
                 } else {
                     new_col = append_atom_to_col_take(new_col, e);
                     if (alloc) ray_release(e);
@@ -55897,8 +55978,14 @@ ray_t* ray_insert(ray_t** args, int64_t n) {
 
         /* The rebuilt column holds orig_col's rows, then the new ones: its
          * hash index extended over them, as concat carries one
-         * (ray_index_carry_append; best-effort). */
-        if (ray_index_has(orig_col)) ray_index_carry_append(orig_col, new_col);
+         * (ray_index_carry_append).  An index not carried for want of
+         * memory is the insert's oom: it would answer without it. */
+        if (ray_index_has(orig_col) && ray_index_carry_append(orig_col, new_col) != RAY_OK) {
+            ray_release(new_col);
+            ray_release(result);
+            INSERT_REBUILD_FREE();
+            return ray_error("oom", NULL);
+        }
 
         result = ray_table_add_col(result, col_name, new_col);
         ray_release(new_col);
@@ -55917,12 +56004,8 @@ ray_t* ray_insert(ray_t** args, int64_t n) {
     #undef INSERT_REBUILD_FREE
 
     /* In-place: store the new table in the env and return the symbol. */
-    if (inplace_sym >= 0 && result && !RAY_IS_ERR(result)) {
-        ray_err_t err = ray_env_target_set(&target, result);
-        ray_release(result);
-        return err == RAY_OK ? ray_sym(inplace_sym)
-            : ray_error(ray_err_code_str(err), "insert: cannot publish target");
-    }
+    if (inplace_sym >= 0 && result && !RAY_IS_ERR(result))
+        return write_target_bind(&target, result, inplace_sym, "insert");
     return result;
 }
 
@@ -56113,6 +56196,15 @@ static uint64_t upsert_hash_row(ray_t** slots, const int64_t* kci, int64_t nk, i
     return h;
 }
 
+/* The same, forced inline into upsert_map_fill: no call a row. */
+static inline __attribute__((always_inline)) uint64_t
+upsert_hash_row_inl(ray_t** slots, const int64_t* kci, int64_t nk, int64_t r) {
+    uint64_t h = UPSERT_HASH_SEED;
+    for (int64_t k = 0; k < nk; k++)
+        h = ray_hash_combine(h, upsert_hash_cell(slots[kci[k]], r));
+    return h;
+}
+
 static uint64_t upsert_hash_atoms(ray_t** slots, const int64_t* kci, int64_t nk, ray_t** cells) {
     uint64_t h = UPSERT_HASH_SEED;
     for (int64_t k = 0; k < nk; k++)
@@ -56203,6 +56295,15 @@ static void ukey_extend_after_append(ray_t* tbl, int64_t nrows0) {
         // cppcheck-suppress uninitvar // the loop above fills every slot the count passed with it reads; with a zero count nothing is read
         upsert_map_put(&map, upsert_hash_row(slots, kci, nk, r), r);
     ix->u.ukey.nrows = n;
+}
+
+/* Enter the table's rows [0, n) in the key map.  Out of line, with the
+ * row hash inlined: the per-row loop is laid out on its own, whatever
+ * upsert_apply holds around it. */
+static __attribute__((noinline)) void
+upsert_map_fill(upsert_map_t* mp, ray_t** slots, const int64_t* kci, int64_t nk, int64_t n) {
+    for (int64_t r = 0; r < n; r++)
+        upsert_map_put(mp, upsert_hash_row_inl(slots, kci, nk, r), r);
 }
 
 /* Does this table-resident map still describe the table, and can it take
@@ -56359,9 +56460,10 @@ static ray_t* upsert_write_cell(ray_t** slots, int64_t c, int64_t row, ray_t* ce
         if (old) ray_release(old);
         return NULL;
     }
-    ray_index_drop(&slots[c]);
-    col = slots[c];
-    if (RAY_IS_ERR(col)) return col;
+    /* through a copy of the slot: a failed drop leaves the column there */
+    ray_t* dropped = ray_index_drop(&col);
+    if (!dropped || RAY_IS_ERR(dropped)) return dropped ? dropped : ray_error("oom", NULL);
+    slots[c] = col = dropped;
     col->attrs &= (uint8_t)~RAY_ATTR_SORTED;
     ray_t* res;
     if (col->type == RAY_STR) {
@@ -56383,6 +56485,99 @@ static ray_t* upsert_write_cell(ray_t** slots, int64_t c, int64_t row, ray_t* ce
     return NULL;
 }
 
+/* The matched rows' cells before an in-place upsert writes them, so a
+ * batch that fails later can put them back without allocating: per matched
+ * row its row, and each written column's cell, column by column, at the
+ * cell's own width (a boxed cell's object, retained; a STR cell's
+ * descriptor: its pooled bytes stay where they are, the pool only grows).
+ * off[c] is column c's place in bytes; esz[c] its cell width, 0 for a key
+ * column, with UPSERT_UNDO_BOXED for a boxed one. */
+#define UPSERT_UNDO_BOXED 0x80
+typedef struct {
+    int64_t* rows;
+    int64_t* off;
+    uint8_t* esz;
+    uint8_t* bytes;
+    int64_t  n;
+    bool     boxed;     /* a boxed column: its saved cells hold references */
+} upsert_undo_t;
+
+static bool upsert_is_key(const int64_t* kci, int64_t nk, int64_t c) {
+    for (int64_t k = 0; k < nk; k++) if (kci[k] == c) return true;
+    return false;
+}
+
+static inline size_t upsert_undo_esz(const ray_t* col) {
+    return col->type == RAY_LIST ? sizeof(ray_t*) : ray_sym_elem_size(col->type, col->attrs);
+}
+
+/* One cell's bytes, at the widths a column has: a fixed-size copy, not a
+ * call. */
+static inline void upsert_undo_cpy(void* d, const void* s, size_t esz) {
+    switch (esz) {
+    case 1:  memcpy(d, s, 1);  break;
+    case 2:  memcpy(d, s, 2);  break;
+    case 4:  memcpy(d, s, 4);  break;
+    case 8:  memcpy(d, s, 8);  break;
+    default: memcpy(d, s, 16); break;
+    }
+}
+
+static void upsert_undo_save(ray_t** slots, int64_t ncols, int64_t row, upsert_undo_t* u) {
+    int64_t i = u->n++;
+    u->rows[i] = row;
+    for (int64_t c = 0; c < ncols; c++) {
+        uint8_t e = u->esz[c];
+        if (!e) continue;
+        size_t esz = e & (uint8_t)~UPSERT_UNDO_BOXED;
+        const uint8_t* cell = (const uint8_t*)ray_data(slots[c]) + (size_t)row * esz;
+        upsert_undo_cpy(u->bytes + u->off[c] + (size_t)i * esz, cell, esz);
+        if (RAY_UNLIKELY(e & UPSERT_UNDO_BOXED)) {
+            ray_t* old = *(ray_t* const*)cell;
+            if (old) ray_retain(old);
+        }
+    }
+}
+
+/* Put the saved cells back, last written first; then nothing of the
+ * batch's writes to matched rows is left. */
+static void upsert_undo_apply(ray_t** slots, int64_t ncols, upsert_undo_t* u) {
+    for (int64_t i = u->n - 1; i >= 0; i--) {
+        int64_t row = u->rows[i];
+        for (int64_t c = 0; c < ncols; c++) {
+            uint8_t e = u->esz[c];
+            if (!e) continue;
+            ray_t* col = slots[c];
+            size_t esz = e & (uint8_t)~UPSERT_UNDO_BOXED;
+            uint8_t* at = u->bytes + u->off[c] + (size_t)i * esz;
+            if (e & UPSERT_UNDO_BOXED) {
+                ray_t** cells = (ray_t**)ray_data(col);
+                ray_t* cur = cells[row];
+                ray_t* old;
+                memcpy(&old, at, sizeof old);
+                cells[row] = old;                /* the saved reference moves in */
+                if (cur) ray_release(cur);
+                continue;
+            }
+            upsert_undo_cpy((uint8_t*)ray_data(col) + (size_t)row * esz, at, esz);
+        }
+    }
+}
+
+static void upsert_undo_release(ray_t** slots, int64_t ncols, upsert_undo_t* u) {
+    if (!u->boxed) return;
+    for (int64_t c = 0; c < ncols; c++) {
+        if (!(u->esz[c] & UPSERT_UNDO_BOXED)) continue;
+        const uint8_t* at = u->bytes + u->off[c];
+        for (int64_t i = 0; i < u->n; i++) {
+            ray_t* old;
+            memcpy(&old, at, sizeof old);
+            at += sizeof old;
+            if (old) ray_release(old);
+        }
+    }
+}
+
 /* Append one row; a NULL cell lands as the column's null (the null object
  * for a boxed column), mirroring the legacy insert arm. */
 static ray_t* upsert_append_row(ray_t** slots, int64_t ncols, ray_t** cells) {
@@ -56393,9 +56588,7 @@ static ray_t* upsert_append_row(ray_t** slots, int64_t ncols, ray_t** cells) {
         if (col->type == RAY_LIST) {
             res = ray_list_append(col, cell ? cell : RAY_NULL_OBJ);
         } else if (!cell) {
-            ray_t* na = ray_typed_null(-col->type);
-            res = append_atom_to_col(col, na);
-            ray_release(na);
+            res = append_null_to_col(col, col->type);
         } else {
             res = append_atom_to_col(col, cell);
         }
@@ -56663,7 +56856,8 @@ static void upsert_resolve_ahead(upsert_map_t* map, ray_t** slots, const int64_t
 static ray_t* upsert_apply_vectors(ray_t** slots, int64_t ncols,
                                    const int64_t* kci, int64_t nk,
                                    ray_t** src, int64_t m, int64_t nrows0,
-                                   upsert_map_t* map, int64_t* nrows) {
+                                   upsert_map_t* map, int64_t* nrows,
+                                   ray_index_keep_t* keep) {
     ray_t* dst_hdr = NULL; ray_t* app_hdr = NULL; ray_t* buf_hdr = NULL;
     int64_t* dst = (int64_t*)scratch_alloc(&dst_hdr, (size_t)m * sizeof(int64_t));
     int64_t* app = dst ? (int64_t*)scratch_alloc(&app_hdr, (size_t)m * sizeof(int64_t)) : NULL;
@@ -56713,13 +56907,32 @@ static ray_t* upsert_apply_vectors(ray_t** slots, int64_t ncols,
         }
     }
 
+    /* In place, the indexes taken off: a matched row's write drops a
+     * non-key column's, the others are extended over the appended rows,
+     * before a matched cell is written, which nothing undoes. */
+    for (int64_t c = 0; keep && c < ncols; c++) {
+        bool is_key = false;
+        for (int64_t k = 0; k < nk; k++) if (kci[k] == c) { is_key = true; break; }
+        if (nhit > 0 && !is_key) keep[c].cells = true;
+        else if (ray_index_write_extend(slots[c], &keep[c]) != RAY_OK) { err = ray_error("oom", NULL); goto out; }
+    }
+
     if (nhit > 0) {
+        /* every index a matched row's write drops goes before a cell is
+         * written: a drop that fails leaves the matched rows as they were */
+        for (int64_t c = 0; c < ncols; c++) {
+            bool is_key = false;
+            for (int64_t k = 0; k < nk; k++) if (kci[k] == c) { is_key = true; break; }
+            if (is_key) continue;
+            ray_t* col = slots[c];
+            ray_t* d = ray_index_drop(&col);
+            if (!d || RAY_IS_ERR(d)) { err = d ? d : ray_error("oom", NULL); goto out; }
+            slots[c] = d;
+        }
         for (int64_t c = 0; c < ncols; c++) {
             bool is_key = false;
             for (int64_t k = 0; k < nk; k++) if (kci[k] == c) { is_key = true; break; }
             if (is_key) continue;           /* matched: already equal */
-            ray_index_drop(&slots[c]);
-            if (RAY_IS_ERR(slots[c])) { err = slots[c]; goto out; }
             slots[c]->attrs &= (uint8_t)~RAY_ATTR_SORTED;
             ray_t* col = slots[c];
             if ((size_t)col->len * ray_sym_elem_size(col->type, col->attrs) >= UPSERT_PF_MIN_BYTES)
@@ -56948,8 +57161,7 @@ static ray_t* upsert_apply(ray_t* tbl, int64_t inplace_sym,
                     if (ukey) {
                         map.slot = (int64_t*)ray_data(ukey->u.ukey.slots);
                         map.mask = ukey->u.ukey.mask;
-                        for (int64_t r = 0; r < nrows0 && !err; r++)
-                            upsert_map_put(&map, upsert_hash_row(slots, kci, nk, r), r);
+                        upsert_map_fill(&map, slots, kci, nk, nrows0);
                         ukey->u.ukey.nrows = nrows0;
                     }
                 }
@@ -56963,14 +57175,75 @@ static ray_t* upsert_apply(ray_t* tbl, int64_t inplace_sym,
          * thrown away.  A single row keeps the scan. */
         if (!ukey && !err && m > 1) {
             if (!upsert_map_init(&map, nrows0 + m)) err = ray_error("oom", NULL);
-            for (int64_t r = 0; r < nrows0 && !err; r++)
-                upsert_map_put(&map, upsert_hash_row(slots, kci, nk, r), r);
+            if (!err) upsert_map_fill(&map, slots, kci, nk, nrows0);
         }
+    }
+
+    /* the answer, the name, made before a cell is written (here, after the
+     * key map is built: the map loop keeps its registers) */
+    ray_t* name = NULL;
+    if (!err && inplace_sym >= 0) {
+        name = ray_sym(inplace_sym);
+        if (!name || RAY_IS_ERR(name)) {
+            if (name) ray_error_free(name);
+            name = NULL;
+            err = ray_error("oom", NULL);
+        }
+    }
+
+    /* In place, the matched rows' cells before they are written, so a
+     * batch that fails later writes nothing: room for every row of the
+     * batch, each column's cells at their width. */
+    uint64_t undo_small[32];       /* a row of a few columns: no allocation */
+    ray_t* undo_hdr = NULL;
+    upsert_undo_t undo = { NULL, NULL, NULL, NULL, 0, false };
+    if (inplace && !vec_path && !err) {
+        /* the key columns, a bit each (past 63: the search) */
+        uint64_t keym = 0;
+        for (int64_t k = 0; k < nk; k++) if (kci[k] < 64) keym |= (uint64_t)1 << kci[k];
+        #define UNDO_IS_KEY(c_) ((c_) < 64 ? ((keym >> (c_)) & 1) != 0 : upsert_is_key(kci, nk, (c_)))
+        size_t cellb = 0;            /* a matched row's written cells */
+        for (int64_t c = 0; c < ncols; c++)
+            if (!UNDO_IS_KEY(c)) cellb += upsert_undo_esz(slots[c]);
+        size_t need = (size_t)ncols * (sizeof(int64_t) + 1) + (size_t)m * (sizeof(int64_t) + cellb);
+        uint8_t* ub = need <= sizeof undo_small ? (uint8_t*)undo_small
+                                                : (uint8_t*)scratch_alloc(&undo_hdr, need);
+        if (!ub) err = ray_error("oom", NULL);
+        else {
+            undo.off = (int64_t*)ub;
+            undo.rows = undo.off + ncols;
+            undo.bytes = (uint8_t*)(undo.rows + m);
+            undo.esz = undo.bytes + (size_t)m * cellb;
+            int64_t at = 0;
+            for (int64_t c = 0; c < ncols; c++) {
+                undo.off[c] = at;
+                if (UNDO_IS_KEY(c)) { undo.esz[c] = 0; continue; }
+                size_t w = upsert_undo_esz(slots[c]);
+                bool boxed = slots[c]->type == RAY_LIST;
+                undo.boxed |= boxed;
+                undo.esz[c] = (uint8_t)(w | (boxed ? UPSERT_UNDO_BOXED : 0));
+                at += m * (int64_t)w;
+            }
+        }
+        #undef UNDO_IS_KEY
+    }
+    /* each column's index and order notes, taken off before the first
+     * cell is written and put back if the batch raises */
+    ray_t* keep_hdr = NULL;
+    ray_index_keep_t* keep = NULL;
+    bool any_idx = false;
+    if (inplace && !err) {
+        /* read here, not with the gate above: a value live across the key
+         * map's loop costs that loop an instruction a row */
+        uint8_t col_attrs = 0;
+        for (int64_t c = 0; c < ncols; c++) col_attrs |= slots[c]->attrs;
+        keep = write_keep_take(slots, ncols, col_attrs, &keep_hdr, &any_idx);
+        if (keep == WRITE_KEEP_OOM) { keep = NULL; err = ray_error("oom", NULL); }
     }
 
     int64_t nrows = nrows0;
     if (vec_path && !err)
-        err = upsert_apply_vectors(slots, ncols, kci, nk, src_cols, m, nrows0, &map, &nrows);
+        err = upsert_apply_vectors(slots, ncols, kci, nk, src_cols, m, nrows0, &map, &nrows, any_idx ? keep : NULL);
     for (int64_t r = 0; r < m && !err && !vec_path; r++) {
         ray_t** rc = cells + (size_t)r * ncols;
         uint64_t h = 0;
@@ -56982,11 +57255,13 @@ static ray_t* upsert_apply(ray_t* tbl, int64_t inplace_sym,
             hit = upsert_find_row(slots, kci, nk, rc, nrows);
         }
         if (hit >= 0) {
+            if (undo.rows) upsert_undo_save(slots, ncols, hit, &undo);
             for (int64_t c = 0; c < ncols && !err; c++) {
                 if (!rc[c]) continue;               /* partial payload: keep */
                 bool is_key = false;
                 for (int64_t k = 0; k < nk; k++) if (kci[k] == c) { is_key = true; break; }
                 if (is_key) continue;               /* matched: already equal */
+                if (any_idx) keep[c].cells = true;
                 err = upsert_write_cell(slots, c, hit, rc[c]);
             }
         } else {
@@ -56998,7 +57273,25 @@ static ray_t* upsert_apply(ray_t* tbl, int64_t inplace_sym,
         }
     }
 
+    if (any_idx && !err && !vec_path) {
+        /* every row written: the hash indexes extended over the appended
+         * ones, so that a failure is undone with the rows (the column by
+         * column path extends them before its matched cells) */
+        for (int64_t c = 0; c < ncols && !err; c++)
+            if (!keep[c].cells && ray_index_write_extend(slots[c], &keep[c]) != RAY_OK)
+                err = ray_error("oom", NULL);
+    }
+    if (undo.rows) {
+        if (err) upsert_undo_apply(slots, ncols, &undo);
+        else upsert_undo_release(slots, ncols, &undo);
+        if (undo_hdr) scratch_free(undo_hdr);
+    }
     if (err && slots) upsert_rollback_appends(slots, ncols, nrows0);
+    if (keep) {
+        if (err) for (int64_t c = 0; c < ncols; c++) ray_index_write_restore(slots[c], &keep[c]);
+        else for (int64_t c = 0; any_idx && c < ncols; c++) ray_index_write_commit(slots[c], &keep[c]);
+        scratch_free(keep_hdr);
+    }
 
     /* A rolled-back batch leaves the map naming rows that no longer exist and
      * a half-built one names nothing, so a failed call must not leave it on
@@ -57016,13 +57309,14 @@ static ray_t* upsert_apply(ray_t* tbl, int64_t inplace_sym,
     *handled = true;
     if (err) {
         if (work) ray_release(work);
+        if (name) ray_release(name);
         return err;
     }
-    if (inplace) return ray_sym(inplace_sym);
+    if (inplace) return name;
     if (inplace_sym >= 0) {
         ray_env_set(inplace_sym, work);
         ray_release(work);
-        return ray_sym(inplace_sym);
+        return name;
     }
     return work;
 }
@@ -57235,9 +57529,7 @@ ray_t* ray_upsert(ray_t** args, int64_t n) {
         ray_release(key_sym);
         ray_release(row);
         if (inplace_sym >= 0 && cur_tbl && !RAY_IS_ERR(cur_tbl)) {
-            ray_env_set(inplace_sym, cur_tbl);
-            ray_release(cur_tbl);
-            return ray_sym(inplace_sym);
+            return write_bind_named(inplace_sym, cur_tbl);
         }
         return cur_tbl;
     }
@@ -57417,9 +57709,7 @@ ray_t* ray_upsert(ray_t** args, int64_t n) {
         ray_release(key_sym);
         ray_release(row);
         if (inplace_sym >= 0 && cur_tbl && !RAY_IS_ERR(cur_tbl)) {
-            ray_env_set(inplace_sym, cur_tbl);
-            ray_release(cur_tbl);
-            return ray_sym(inplace_sym);
+            return write_bind_named(inplace_sym, cur_tbl);
         }
         return cur_tbl;
     }
@@ -57526,9 +57816,7 @@ ray_t* ray_upsert(ray_t** args, int64_t n) {
         ray_release(key_sym);
         ray_release(row);
         if (inplace_sym >= 0 && result && !RAY_IS_ERR(result)) {
-            ray_env_set(inplace_sym, result);
-            ray_release(result);
-            return ray_sym(inplace_sym);
+            return write_bind_named(inplace_sym, result);
         }
         return result;
     }
@@ -57611,9 +57899,7 @@ ray_t* ray_upsert(ray_t** args, int64_t n) {
     ray_release(row);
 
     if (inplace_sym >= 0 && result && !RAY_IS_ERR(result)) {
-        ray_env_set(inplace_sym, result);
-        ray_release(result);
-        return ray_sym(inplace_sym);
+        return write_bind_named(inplace_sym, result);
     }
     return result;
 }
@@ -60255,11 +60541,15 @@ ray_t* ray_asof_join_fn(ray_t** args, int64_t n) {
  * an attached accelerator index does not, and is dropped. */
 static ray_t* delete_compact_cols(ray_t** slots, int64_t ncols, int64_t nrows,
                                   const int64_t* rows, int64_t k) {
+    /* every index dropped before a row moves: a drop that fails leaves
+     * the rows as they were */
     for (int64_t c = 0; c < ncols; c++) {
         if (slots[c]->attrs & RAY_ATTR_HAS_INDEX) {
             ray_t* drop_r = ray_index_drop(&slots[c]);
             if (RAY_IS_ERR(drop_r)) return drop_r;
         }
+    }
+    for (int64_t c = 0; c < ncols; c++) {
         ray_t* col = slots[c];
         size_t esz = (col->type == RAY_LIST) ? sizeof(ray_t*)
                                              : ray_sym_elem_size(col->type, col->attrs);
@@ -60480,13 +60770,20 @@ static ray_t* ray_delete_hoisted(ray_t** args, int64_t n) {
     }
 
     if (inplace) {
+        /* the answer, the name, made before a row is removed */
+        ray_t* name = ray_sym(inplace_sym);
+        if (!name || RAY_IS_ERR(name)) {
+            if (name) ray_error_free(name);
+            scratch_free(rows_hdr); ray_release(tbl);
+            return ray_error("oom", NULL);
+        }
         ray_t** slots = (ray_t**)ray_data(live_cols);
         ray_t* cerr = delete_compact_cols(slots, ncols, nrows0, rows, k);
-        if (cerr) { scratch_free(rows_hdr); ray_release(tbl); return cerr; }
+        if (cerr) { ray_release(name); scratch_free(rows_hdr); ray_release(tbl); return cerr; }
         ukey_patch_after_delete(tbl, rows, k, nrows0);
         scratch_free(rows_hdr);
         ray_release(tbl);
-        return ray_sym(inplace_sym);
+        return name;
     }
 
     /* Functional form (and the fallback when a gate misses): private copies of
@@ -60523,9 +60820,7 @@ static ray_t* ray_delete_hoisted(ray_t** args, int64_t n) {
      * this path.  Returning the table instead left the binding with all its
      * rows and handed the caller a value it did not ask for. */
     if (inplace_sym >= 0) {
-        ray_env_set(inplace_sym, work);
-        ray_release(work);
-        return ray_sym(inplace_sym);
+        return write_bind_named(inplace_sym, work);
     }
     return work;
 }

@@ -597,6 +597,31 @@ static test_result_t test_cow_plan_fail(void) {
     int bad = 0;
     for (size_t i = 0; i < sizeof qs / sizeof *qs; i++)
         if (take_sweep_one(qs[i], false) <= 0) bad++;
+    /* the membership queries over a parted table read from disk */
+    {
+        const char* dir = ray_test_tmp("/tmp/rf_cow_planp");
+        (void)ray_test_rm_rf(dir);
+        char q[512];
+        for (int p = 1; p <= 2; p++) {
+            snprintf(q, sizeof q, "(.db.splayed.set \"%s/2024.01.0%d/t/\" (table [i y k j] (list [3 1 4 1 5] ['p 'q 'p 'q 'q] [1 2 1 2 2] [4 0 4 4 7])) \"%s/.sym\")", dir, p, dir);
+            ray_t* w = ray_eval_str(q);
+            TEST_ASSERT_FMT(w && !RAY_IS_ERR(w), "a partition is written");
+            ray_release(w);
+        }
+        snprintf(q, sizeof q, "(set Tp (.db.parted.get \"%s\" 't))", dir);
+        ray_t* w = ray_eval_str(q);
+        TEST_ASSERT_FMT(w && !RAY_IS_ERR(w), "the parted table is read");
+        ray_release(w);
+        static const char* const pqs[] = {
+            "(select {r: (count (in 3 [1 2 3])) from: Tp by: k})",
+            "(select {r: (+ 1 (sum (in 3 [1 2 3]))) from: Tp by: k})",
+        };
+        for (size_t i = 0; i < sizeof pqs / sizeof *pqs; i++)
+            if (take_sweep_one(pqs[i], false) <= 0) bad++;
+        ray_t* z = ray_eval_str("(set Tp 0)");
+        if (z && !RAY_IS_ERR(z)) ray_release(z);
+        (void)ray_test_rm_rf(dir);
+    }
     /* a helper's first run compiles its body, which the helper holds: the
      * bytes go when the helper is dropped (#2302) */
     ray_t* hu = ray_eval_str("(set Hu 0)");   /* the name interned before the trace */
@@ -763,6 +788,158 @@ static test_result_t test_cow_if_twin_fail(void) {
     ray_t* z = ray_eval_str("(do (set Tw 0) (set gw 0) (set fw 0) (set w3 0) (set w4 0))");
     if (z && !RAY_IS_ERR(z)) ray_release(z);
     TEST_ASSERT_FMT(bad == 0, "%d queries answered other than the answer or oom keeping nothing", bad);
+    PASS();
+}
+
+/* An insert, upsert or delete of a named table that raises oom has written
+ * nothing, and one that answers has written the table exactly once: in
+ * memory, splayed on disk and parted, a value at each column type the
+ * writers treat apart (a boxed and a STR cell, a hash index) included. */
+static test_result_t test_cow_write_fail(void) {
+    static const char* const mk =
+        "(set G (table [k s v t] (list [1 2 3] ['a 'b 'c] [10 20 30] (list \"p\" \"q\" \"r\"))))";
+    static const char* const qs[] = {
+        "(insert 'G (list 4 'd 40 \"s\"))",
+        "(insert 'G (table [k s v t] (list [4 5] ['d 'e] [40 50] (list \"s\" \"u\"))))",
+        "(insert 'G (table [k s v t] (list (til 100) (take ['x] 100) (til 100) (take (list \"s\") 100))))",
+        "(upsert 'G 1 (list 2 'w 99 \"s\"))",
+        "(upsert 'G 1 (list 7 'w 99 \"s\"))",
+        "(upsert 'G 1 (table [k s v t] (list [2 8] ['x 'y] [1 2] (list \"s\" \"u\"))))",
+        /* a matched row written before the appends that follow it, and after */
+        "(upsert 'G 1 (table [k s v t] (list (concat [2] (+ 10 (til 40))) (take ['x] 41) (til 41) (take (list \"s\") 41))))",
+        "(upsert 'G 1 (table [k s v t] (list (concat (+ 10 (til 40)) [2]) (take ['x] 41) (til 41) (take (list \"s\") 41))))",
+        /* a column left out: its null */
+        "(upsert 'G 1 (table [k s v] (list [2 8] ['x 'y] [1 2])))",
+        "(delete {from: 'G where: (> k 1)})",
+    };
+    /* the column by column upsert, and columns with a hash index */
+    static const char* const mkv =
+        "(set G (table [k v w] (list [1 2 3] (.idx.hash [10 20 30]) [1.5 2.5 3.5])))";
+    static const char* const qv[] = {
+        "(upsert 'G 1 (table [k v w] (list [2 8 9] [7 8 9] [0.5 0.25 0.125])))",
+        "(upsert 'G 1 (table [k v w] (list (+ 10 (til 40)) (til 40) (take [0.5] 40))))",
+        "(insert 'G (table [k v w] (list [4 5] [40 50] [4.5 5.5])))",
+        "(delete {from: 'G where: (> k 1)})",
+    };
+    int bad = 0;
+    for (size_t i = 0; i < sizeof qs / sizeof *qs; i++)
+        if (plan_fail_write_sweep(mk, qs[i], "G") <= 0) bad++;
+    for (size_t i = 0; i < sizeof qv / sizeof *qv; i++)
+        if (plan_fail_write_sweep(mkv, qv[i], "G") <= 0) bad++;
+
+    /* A hash index on the key and a sorted column, and a hash index on a
+     * column a matched row writes: compared with the values, each column's
+     * index (.idx.info but its capacity, which a failed write may leave
+     * grown) and attributes, and a lookup of every key, each counted as a
+     * use of the index.  A write that raises leaves them as they were; one
+     * that answers, as the single write leaves them. */
+    static const char* const mkh =
+        "(set G (table [k v w] (list (.idx.hash [1 2 3]) (.attr.set 'sorted [10 20 30]) [1.5 2.5 3.5])))";
+    static const char* const sth =
+        "(do (.idx.uses G) (list G (map (fn [x] (find (at G 'k) x)) (at G 'k)) (.idx.uses G)"
+        " (map (fn [c] (do (let i (.idx.info (at G c))) (if (nil? i) i (at i ['kind 'length 'n_keys 'n_groups 'delta])))) (key G)) (map (fn [c] (.attr.get (at G c))) (key G))))";
+    static const char* const qh[] = {
+        "(insert 'G (list 4 40 4.5))",
+        "(insert 'G (list 2 40 4.5))",                    /* a key held: the index's delta */
+        "(insert 'G (table [k v w] (list [4 5] [40 50] [4.5 5.5])))",
+        /* the index's slot table grows */
+        "(insert 'G (table [k v w] (list (+ 10 (til 100)) (+ 100 (til 100)) (take [0.5] 100))))",
+        "(upsert 'G 1 (list 2 99 9.5))",
+        "(upsert 'G 1 (list 7 99 9.5))",
+        "(upsert 'G 1 (table [k v w] (list [2 8 9] [7 8 9] [0.5 0.25 0.125])))",
+        "(upsert 'G 1 (table [k v w] (list (+ 10 (til 40)) (til 40) (take [0.5] 40))))",
+        /* cell by cell: a payload column of another type */
+        "(upsert 'G 1 (table [k v w] (list [2 8] (as 'I32 [7 8]) [0.5 0.25])))",
+        "(upsert 'G 1 (table [k v w] (list [8 9] (as 'I32 [7 8]) [0.5 0.25])))",
+        "(delete {from: 'G where: (> k 1)})",
+    };
+    static const char* const mkh2 =
+        "(set G (table [k v] (list [1 2 3] (.idx.hash [10 20 30]))))";
+    static const char* const sth2 =
+        "(do (.idx.uses G) (list G (map (fn [x] (find (at G 'v) x)) (at G 'v)) (.idx.uses G)"
+        " (map (fn [c] (do (let i (.idx.info (at G c))) (if (nil? i) i (at i ['kind 'length 'n_keys 'n_groups 'delta])))) (key G)) (map (fn [c] (.attr.get (at G c))) (key G))))";
+    static const char* const qh2[] = {
+        "(insert 'G (list 4 40))",
+        "(upsert 'G 1 (list 2 99))",
+        "(upsert 'G 1 (list 7 99))",
+        "(upsert 'G 1 (table [k v] (list [2 8] [7 8])))",
+        "(upsert 'G 1 (table [k v] (list [8 9] [7 8])))",
+    };
+    for (size_t i = 0; i < sizeof qh / sizeof *qh; i++)
+        if (plan_fail_write_sweep(mkh, qh[i], sth) <= 0) bad++;
+    for (size_t i = 0; i < sizeof qh2 / sizeof *qh2; i++)
+        if (plan_fail_write_sweep(mkh2, qh2[i], sth2) <= 0) bad++;
+
+    /* splayed on disk, and parted: the files are never written */
+    const char* dir = ray_test_tmp("/tmp/rf_cow_wfail");
+    (void)ray_test_rm_rf(dir);
+    char q[512];
+    snprintf(q, sizeof q, "(.db.splayed.set \"%s/s/\" (table [k s v] (list [1 2 3] ['a 'b 'c] [10 20 30])))", dir);
+    ray_t* w = ray_eval_str(q);
+    TEST_ASSERT_FMT(w && !RAY_IS_ERR(w), "the splayed table is written");
+    ray_release(w);
+    for (int p = 1; p <= 2; p++) {
+        snprintf(q, sizeof q, "(.db.splayed.set \"%s/p/2024.01.0%d/t/\" (table [k s v] (list [1 2 3] ['a 'b 'c] [10 20 30])) \"%s/p/.sym\")", dir, p, dir);
+        w = ray_eval_str(q);
+        TEST_ASSERT_FMT(w && !RAY_IS_ERR(w), "a partition is written");
+        ray_release(w);
+    }
+    char mks[512], mkp[512], mkl[512];
+    snprintf(mks, sizeof mks, "(set G (.db.splayed.get \"%s/s/\"))", dir);
+    snprintf(mkp, sizeof mkp, "(set G (.db.parted.get \"%s/p\" 't))", dir);
+    /* a live tail the binding alone holds: a same-key insert appends in place */
+    snprintf(mkl, sizeof mkl, "(do (set G (.db.parted.get \"%s/p\" 't)) (insert 'G 2024.01.03 (list 9 'z 90)))", dir);
+    static const char* const qsp[] = {
+        "(insert 'G (list 4 'd 40))",
+        "(insert 'G (table [k s v] (list [4 5] ['d 'e] [40 50])))",
+        "(upsert 'G 1 (list 2 'w 99))",
+        "(upsert 'G 1 (list 7 'w 99))",
+        "(upsert 'G 1 (table [k s v] (list [2 8] ['x 'y] [1 2])))",
+        "(delete {from: 'G where: (> k 1)})",
+    };
+    for (size_t i = 0; i < sizeof qsp / sizeof *qsp; i++)
+        if (plan_fail_write_sweep(mks, qsp[i], "G") <= 0) bad++;
+    static const char* const qp[] = {
+        "(insert 'G 2024.01.03 (list 4 'd 40))",
+        "(insert 'G 2024.01.03 (table [k s v] (list [4 5] ['d 'e] [40 50])))",
+        "(insert 'G 2024.01.04 (list 4 'd 40))",
+        "(delete {from: 'G where: (> k 1)})",
+    };
+    for (size_t i = 0; i < sizeof qp / sizeof *qp; i++) {
+        if (plan_fail_write_sweep(mkp, qp[i], "G") <= 0) bad++;
+        if (plan_fail_write_sweep(mkl, qp[i], "G") <= 0) bad++;
+    }
+    /* the same with a hash index on k and a sorted v, written with them */
+    snprintf(q, sizeof q, "(.db.splayed.set \"%s/hs/\" (table [k v w] (list (.idx.hash [1 2 3]) (.attr.set 'sorted [10 20 30]) [1.5 2.5 3.5])))", dir);
+    w = ray_eval_str(q);
+    TEST_ASSERT_FMT(w && !RAY_IS_ERR(w), "the indexed splayed table is written");
+    ray_release(w);
+    for (int p = 1; p <= 2; p++) {
+        snprintf(q, sizeof q, "(.db.splayed.set \"%s/hp/2024.01.0%d/t/\" (table [k v] (list (.idx.hash [1 2 3]) (.attr.set 'sorted [10 20 30]))) \"%s/hp/.sym\")", dir, p, dir);
+        w = ray_eval_str(q);
+        TEST_ASSERT_FMT(w && !RAY_IS_ERR(w), "an indexed partition is written");
+        ray_release(w);
+    }
+    snprintf(mks, sizeof mks, "(set G (.db.splayed.get \"%s/hs/\"))", dir);
+    for (size_t i = 0; i < 5; i++)
+        if (plan_fail_write_sweep(mks, qh[i], sth) <= 0) bad++;
+    static const char* const stp =
+        "(list G (find (at G 'k) 2) (map (fn [c] (.attr.get (at G c))) (key G)))";
+    snprintf(mkp, sizeof mkp, "(set G (.db.parted.get \"%s/hp\" 't))", dir);
+    snprintf(mkl, sizeof mkl, "(do (set G (.db.parted.get \"%s/hp\" 't)) (insert 'G 2024.01.03 (list 9 90)))", dir);
+    static const char* const qhp[] = {
+        "(insert 'G 2024.01.03 (list 4 40))",
+        "(insert 'G 2024.01.03 (table [k v] (list [4 5] [40 50])))",
+        "(delete {from: 'G where: (> k 1)})",
+    };
+    for (size_t i = 0; i < sizeof qhp / sizeof *qhp; i++) {
+        if (plan_fail_write_sweep(mkp, qhp[i], stp) <= 0) bad++;
+        if (plan_fail_write_sweep(mkl, qhp[i], stp) <= 0) bad++;
+    }
+    ray_t* z = ray_eval_str("(set G 0)");
+    if (z && !RAY_IS_ERR(z)) ray_release(z);
+    (void)ray_test_rm_rf(dir);
+    TEST_ASSERT_FMT(bad == 0, "%d writes raised having written, or wrote other than once", bad);
     PASS();
 }
 
@@ -1037,6 +1214,7 @@ const test_entry_t cow_entries[] = {
     { "cow/if_twin_fail", test_cow_if_twin_fail, cow_rt_setup, cow_rt_teardown },
     { "cow/plan_fail", test_cow_plan_fail, cow_rt_setup, cow_rt_teardown },
     { "cow/plan_fail_write", test_cow_plan_fail_write, cow_rt_setup, cow_rt_teardown },
+    { "cow/write_fail", test_cow_write_fail, cow_rt_setup, cow_rt_teardown },
     { "cow/take_forms_fail", test_cow_take_forms_fail, cow_setup, cow_teardown },
     { "cow/insert_inplace_fail", test_cow_insert_inplace_fail, cow_rt_setup, cow_rt_teardown },
 #endif

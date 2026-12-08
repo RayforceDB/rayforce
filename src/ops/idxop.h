@@ -905,8 +905,10 @@ int ray_index_find_vec(ray_t* col, ray_t* needles, int64_t* out, bool* any_miss)
  * (ray_index_append_extend's rules: a new key adds a group, a repeated key
  * goes to the delta).  A STR column, a SYM domain change, a
  * null appended to a numeric column or OOM leave dst unindexed (the caller
- * re-attaches if it wants one).  Best-effort: never fails the append. */
-void ray_index_carry_append(ray_t* src, ray_t* dst);
+ * re-attaches if it wants one).  Never fails the append: RAY_ERR_OOM says
+ * the index was not carried for want of memory (a caller that answers a
+ * write with dst raises it), RAY_OK that it was or could not be. */
+ray_err_t ray_index_carry_append(ray_t* src, ray_t* dst);
 
 /* ===== Hash index kept through an in-place append =====
  *
@@ -933,6 +935,60 @@ void ray_index_carry_append(ray_t* src, ray_t* dst);
  * stays unindexed, as every append left it before).  Never fails the append. */
 ray_t* ray_index_append_take(ray_t* v);
 void   ray_index_append_extend(ray_t* v, ray_t* idx, int64_t n0);
+
+/* ===== An index kept through a write that may be undone (#2327) =====
+ *
+ * An insert or upsert of a named table in place takes each column's index
+ * off before its first row is written (ray_index_write_take, which also
+ * notes SORTED and HAS_NULLS), so its appends neither extend nor drop it.
+ * When every row is written, ray_index_write_extend extends a hash index
+ * over the appended rows (the index itself when the column holds it alone,
+ * else a private copy) folding nothing, so that it can be undone: RAY_OK
+ * (extended, or an index the commit drops, as an append drops any other
+ * kind or a hash index a numeric null reaches), RAY_ERR_OOM (as it was).
+ * A write that raises cuts its rows and calls ray_index_write_restore,
+ * which puts the index and the notes back as they were, allocating
+ * nothing; one that answers calls ray_index_write_commit, which attaches
+ * the extended index, or drops it when the caller set `cells` (a written
+ * cell drops any index) or when it was not extended. */
+typedef struct {
+    ray_t*  idx;        /* the column's index, taken off; NULL without */
+    ray_t*  ext;        /* the index extended: idx, or a private copy */
+    int64_t n0;         /* the column's rows before the write */
+    int64_t ng, nk, dn; /* groups, keys and delta entries before extending */
+    int64_t order_sym;
+    uint8_t attrs;      /* SORTED and HAS_NULLS before the write */
+    uint8_t markers;
+    bool    had_delta;
+    bool    grown;      /* ext went through the extension */
+    bool    cells;      /* the write overwrote a cell: the commit drops */
+} ray_index_keep_t;
+
+void      ray_index_write_take_slow(ray_t* v, ray_index_keep_t* k);
+ray_err_t ray_index_write_extend_slow(ray_t* v, ray_index_keep_t* k);
+void      ray_index_write_restore_slow(ray_t* v, ray_index_keep_t* k);
+void      ray_index_write_commit_slow(ray_t* v, ray_index_keep_t* k);
+
+/* Returns whether v had an index: a write with none skips the extension
+ * and the commit. */
+static inline bool ray_index_write_take(ray_t* v, ray_index_keep_t* k) {
+    uint8_t a = v->attrs;
+    k->attrs = a & (RAY_ATTR_SORTED | RAY_ATTR_HAS_NULLS);
+    k->idx = NULL;
+    k->cells = false;
+    if (__builtin_expect((a & RAY_ATTR_HAS_INDEX) != 0, 0)) { ray_index_write_take_slow(v, k); return true; }
+    return false;
+}
+static inline ray_err_t ray_index_write_extend(ray_t* v, ray_index_keep_t* k) {
+    return k->idx ? ray_index_write_extend_slow(v, k) : RAY_OK;
+}
+static inline void ray_index_write_restore(ray_t* v, ray_index_keep_t* k) {
+    v->attrs = (uint8_t)((v->attrs & ~(RAY_ATTR_SORTED | RAY_ATTR_HAS_NULLS)) | k->attrs);
+    if (__builtin_expect(k->idx != NULL, 0)) ray_index_write_restore_slow(v, k);
+}
+static inline void ray_index_write_commit(ray_t* v, ray_index_keep_t* k) {
+    if (__builtin_expect(k->idx != NULL, 0)) ray_index_write_commit_slow(v, k);
+}
 
 /* Does `col`'s attached index carry a delta (a hash an append extended
  * under a key it already held)? */
