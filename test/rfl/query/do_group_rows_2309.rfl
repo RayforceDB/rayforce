@@ -1,0 +1,54 @@
+;; #2309: under by:, a do's let that reads the rows beside an aggregate,
+;; through a running or ordering call or through a lambda binds each
+;; group's value, as the direct call over each group's rows does; an
+;; element-wise let is bound over the whole selection as before
+(set t (table [v w g] (list [1 2 3 4] [5 6 7 8] [1 2 1 2])))
+(at (select {r: (do (let d (- v (avg v))) (sum d)) from: t by: g}) 'r) -- [0.0 0.0]
+(at (select {r: (do (let d (- v (avg v))) (let n (count v)) (sum d)) from: t by: g}) 'r) -- [0.0 0.0]
+(at (select {r: (do (let d (/ v (sum v))) (sum d)) from: t by: g}) 'r) -- [1.0 1.0]
+(at (select {r: (do (let d (- v (max v))) (sum d)) from: t by: g}) 'r) -- [-2 -2]
+(at (update {r: (do (let d (- v (max v))) d) from: t by: g}) 'r) -- [-2 -2 0 0]
+;; a lambda's aggregate
+(set t2 (table [v w g] (list [1 2 3 4 5 6] [5 6 7 8 9 10] [1 2 1 2 3 3])))
+(set f (fn [x] (sum x)))
+(at (select {r: (do (let c (f v)) (- v c)) from: t2 by: g}) 'r) -- (list [-3 -1] [-4 -2] [-6 -5])
+(at (select {r: (do (let c (f v)) c) from: t2 by: g}) 'r) -- [4 6 11]
+(at (update {r: (do (let c (f v)) (- v c)) from: t2 by: g}) 'r) -- [-3 -4 -1 -2 -6 -5]
+;; running and ordering calls, flat and nested alike
+(set T (table [g v w] (list [1 1 2 2 3 3] [1 3 2 4 5 6] [1 2 3 4 5 6])))
+(at (select {r: (do (let r (* v 2)) (let c (sums r)) c) from: T by: g}) 'r) -- (list [2 8] [4 12] [10 22])
+(at (select {r: (do (let r (reverse v)) (let c (* r 10)) (+ c v)) from: T by: g}) 'r) -- (list [31 13] [42 24] [65 56])
+(at (select {r: (do (let r (* v 2)) (let c (- r (sum r))) c) from: T by: g}) 'r) -- (list [-6 -2] [-8 -4] [-12 -10])
+(at (select {r: (do (let c (deltas v)) (last c)) from: T by: g}) 'r) -- [2 2 1]
+(at (select {r: (do (let c (sums v)) (last c)) from: T where: (> w 1) by: g}) 'r) -- [3 6 11]
+;; element-wise lets: the whole selection, the same answer per group
+(at (select {r: (do (let c (* v 2)) (sum c)) from: T by: g}) 'r) -- [8 12 22]
+(at (select {r: (do (let c (if (> v 2) v 0)) (sum c)) from: T by: g}) 'r) -- [3 4 11]
+(at (update {r: (do (let c (+ v w)) c) from: T by: g}) 'r) -- [2 5 5 8 10 12]
+;; a lambda with an effect in such a let runs once per group, as the direct call runs it
+(set N 0)
+(set e (fn [x] (do (set N (+ N 1)) (sum x))))
+(at (select {r: (do (let c (e v)) (- v c)) from: T by: g}) 'r) -- (list [-3 -1] [-4 -2] [-6 -5])
+N -- 3
+;; a let of a whole-column verb (asc, desc, reverse, iasc, idesc, rank)
+;; read by the last form through arithmetic, a comparison or an aggregate:
+;; written in, each group's verb, as the direct call
+(at (select {r: (do (let c (asc (* v -1))) (last c)) from: T by: g}) 'r) -- [-1 -2 -5]
+(at (select {r: (do (let c (reverse v)) (- (first c) (last c))) from: T by: g}) 'r) -- [2 2 1]
+(at (select {r: (do (let c (rank w)) (let m (max v)) (+ m (sum c))) from: T where: (> w 1) by: g}) 'r) -- [3 5 7]
+(at (select {r: (do (let c (idesc v)) c) from: T by: g}) 'r) -- (list [1 0] [1 0] [1 0])
+(at (select {r: (do (let r (asc v)) (do (let c (desc v)) (- (first r) (first c)))) from: T by: g}) 'r) -- [-2 -2 -1]
+;; a nested do reading the outer do's SYM and STR lets under update with where:
+(set U (table [v s t] (list [1 2 3 4] ['a 'b 'c 'd] (list "aa" "bb" "cc" "dd"))))
+(at (update {r: (do (let q s) (do (let c q) c)) from: U where: (> v 2)}) 'r) -- [' ' 'c 'd]
+(at (update {r: (do (let q t) (do (let c q) c)) from: U where: (> v 2)}) 'r) -- (list "" "" "cc" "dd")
+(at (update {r: (do (let q s) (do (let c (== q 'c)) c)) from: U where: (> v 1)}) 'r) -- [false false true false]
+;; fill over two types gives a list, no value per row: a group's let
+(set F (table [g i s] (list [1 2 1 3 2 1] [1 2 3 4 5 6] (list "a" "" "c" "" "e" ""))))
+(map count (at (select {r: (do (let c (fill i s)) c) from: F by: g}) 'r)) -- [3 2 1]
+(at (at (select {r: (do (let c (fill i s)) c) from: F by: g}) 'r) 2) -- (list 4)
+;; a vector as long as the table, beside a group's let, is read whole, as
+;; the direct call reads it; as a column of the table it is read per row
+(set W [10 20 30 40 50 60])
+(try (select {r: (do (let c (sums i)) (let d W) (+ i d)) from: F by: g}) (fn [e] (at e 'code))) -- 'length
+(at (select {r: (do (let c (sums i)) (let d w) (+ i d)) from: (update {w: W from: F}) by: g}) 'r) -- (list [11 33 66] [22 55] [44])

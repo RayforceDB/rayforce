@@ -249,13 +249,19 @@ holds for a global bound to `if`, `try`, `fn`, `quote`, `and` or `or`
   `(do (let r (* v 2)) (do (let c (* r 3)) c))` is the direct call's
   `(* v 6)`, with `where:` and `by:` too
   ([#2307](https://github.com/RayforceDB/rayforce/issues/2307)).
+  A nested `do`'s `let` that binds no group's value runs over the whole
+  selection, as the flat form does.
 - **Under `by:`, a `do` holding a `let` of a group's value is each
   group's.** A `let` in an output's `do` whose expression reads the rows
   only inside an aggregate (`(sum v)`, `(hk (sum v))`), or reads such a
   name, binds a group's value
-  ([#2240](https://github.com/RayforceDB/rayforce/issues/2240)). A `do`
-  holding one is evaluated as the direct call over each group's rows binds
-  and reads it:
+  ([#2240](https://github.com/RayforceDB/rayforce/issues/2240)). So does a
+  `let` that reads the rows beside an aggregate (`(- v (avg v))`) or
+  through a call that is not element-wise: a running call (`sums`,
+  `deltas`), a whole-column verb (`asc`, `reverse`, `rank`) or a helper
+  (`(f v)`) ([#2309](https://github.com/RayforceDB/rayforce/issues/2309)).
+  A `do` holding one is evaluated as the direct call over each group's
+  rows binds and reads it:
   - When every earlier form is `(let NAME (AGG EXPR))`, with `AGG` a
     builtin aggregate (`sum`, `avg`, `min`, `max`, `count`, `first`,
     `last`, `med`, `dev`, `var`) and `EXPR` a numeric column or arithmetic
@@ -267,6 +273,13 @@ holds for a global bound to `if`, `try`, `fn`, `quote`, `and` or `or`
     `(do (let c (sum v)) (- v c))` runs as `(- v (sum v))` does. It is
     written in inside a call too: `(sum (do (let c (sum v)) (- v c)))` is
     each group's `(sum (- v (sum v)))`.
+    A `let` may also be `(let NAME (VERB EXPR))`, with `VERB` a
+    whole-column verb `asc`, `desc`, `reverse`, `iasc`, `idesc` or `rank`,
+    which reads each group's rows under `by:`
+    ([Whole-column projections](../queries/select.md#whole-column-projections)); the last form then
+    reads its `NAME` through arithmetic and comparisons as above, or as the
+    argument of a builtin aggregate: `(do (let c (asc v)) (last c))` runs as
+    `(last (asc v))` does.
   - Every other such `do` is evaluated for each group, all its forms over
     the group's rows: an effect in it runs once per group, in group order.
     An `update` with `by:` reads it so too, once over each group's
@@ -284,9 +297,32 @@ holds for a global bound to `if`, `try`, `fn`, `quote`, `and` or `or`
     a `do` too: `(do (let r (* v 2)) (do (let c (sum r)) (- r c)))` is
     each group's `r` less its sum.
 
-  A `do` whose `let`s bind no group's value (`(/ v w)`, `(+ v G)`, a
-  row-wise helper's call) is evaluated as before, its earlier forms once
-  over the whole selection, and so is a `do` over no rows.
+  A `do` whose `let`s bind no group's value (`(/ v w)`, `(+ v G)`, an
+  element-wise builtin's call as `(abs v)`) is evaluated as before, its
+  earlier forms once over the whole selection, and so is a `do` over no
+  rows.
+
+  A running call keeps its rule outside a `do`: written in an output under
+  `by:` it runs over the whole table
+  ([Running functions under `where:`](../queries/select.md#running-functions-under-where)),
+  while bound by a `do`'s `let` it reads each group's rows, as the direct
+  call does. With `k` `[1 2 1 2 1 2]` and `v` `[1 10 2 20 3 30]`, by `k`:
+
+  | call | bound by a `let`, then `last` | written in the output, `last` | direct call per group |
+  |---|---|---|---|
+  | `sums` | `[6 60]` | `[36 66]` | `[6 60]` |
+  | `(prior - v)` | `[1 10]` | `[-17 27]` | `[1 10]` |
+  | `deltas` | `[1 10]` | `[-17 27]` | `[1 10]` |
+
+  A `do` evaluated for each group reads a vector as long as the table, a
+  global or a parameter, as the direct call reads it: whole, beside the
+  group's rows, so `(do (let c (sums i)) (let d W) (+ i d))` raises
+  `length`. Make such a vector a column of the table, `(update {w: W
+  from: T})`, and read the column.
+
+  Two forms still read the whole selection: a `do` inside a lambda
+  written in place, and a group's value bound by `set` rather than `let`,
+  `(do (set GG (max v)) (let r (* v GG)) r)`.
 
   ```text
   ‣ (set T6 (table [i g] (list (til 6) (% (til 6) 2))))
