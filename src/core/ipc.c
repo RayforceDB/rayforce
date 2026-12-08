@@ -2485,6 +2485,7 @@ static int upgrade_wait(ray_poll_t* poll, int64_t id, int64_t deadline, ray_poll
         int rc = ray_poll_serve_rx(poll, id);
         sel = ray_poll_still(poll, id, serial);
         if (!sel) return -1;
+        if (rc > 0) continue;   /* all that has come, as a sync send's wait below */
         if (cd->upgrade_resp) {
             *reply = cd->upgrade_resp;
             cd->upgrade_resp    = NULL;
@@ -2813,7 +2814,8 @@ static ray_selector_t* conn_resolve(ray_poll_t** poll_out, int64_t handle)
  * Mirrors the per-event rx loop in the poll backends; used by sync
  * sends to wait for their RESP while still dispatching any interleaved
  * frames (pushed ASYNCs, nested SYNC requests).  Returns 0 when the
- * socket has no more data right now, -1 if the selector was
+ * socket has no more data right now, 1 when there may be more (its turn
+ * ended: call again), -1 if the selector was
  * deregistered (peer closed or protocol error). */
 static int conn_pump(ray_poll_t* poll, int64_t id)
 {
@@ -3382,6 +3384,10 @@ static ray_t* sync_send_wait(int64_t handle, ray_t* msg, uint8_t extra_flags,
         sel = ray_poll_still(poll, id, serial);
         if (!sel)
             return ray_error("io", "connection closed");
+        /* All that has come is run first, however many turns it takes: what
+         * is behind the reply before the send returns, and a reply behind
+         * other messages is found before the deadline is looked at. */
+        if (rc > 0) continue;
         if (cd->sync_ready) {
             ray_t* result = cd->sync_resp;
             cd->sync_resp    = NULL;

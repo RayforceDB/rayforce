@@ -247,7 +247,7 @@ int64_t ray_poll_run_for(ray_poll_t* poll, int timeout_ms)
             /* Process readable data first — even if EOF is also set.
              * A client may send a message and close simultaneously. */
             if (events[i].filter == EVFILT_READ) {
-                if (ray_poll_serve_rx(poll, (int64_t)eid) < 0) goto next_event;
+                if (ray_poll_serve_rx(poll, (int64_t)eid) != 0) goto next_event;   /* gone, or more to read first */
             }
 
             /* The peer may have written before it went, and that is an event
@@ -256,7 +256,7 @@ int64_t ray_poll_run_for(ray_poll_t* poll, int timeout_ms)
             if (events[i].filter == EVFILT_WRITE) {
                 if (ray_poll_tx_flush(poll, sel) >= 0 && !(events[i].flags & EV_EOF))
                     goto next_event;
-                if (ray_poll_serve_rx(poll, (int64_t)eid) < 0) goto next_event;
+                if (ray_poll_serve_rx(poll, (int64_t)eid) != 0) goto next_event;
                 sel = ray_poll_event_sel(poll, eid);
                 if (!sel) goto next_event;
                 if (sel->error_fn) sel->error_fn(poll, sel);
@@ -279,6 +279,8 @@ int64_t ray_poll_run_for(ray_poll_t* poll, int timeout_ms)
         next_event:;
         }
 
+        if (timeout_ms == 0 || poll->code >= 0) ray_poll_finish_turns(poll);
+
         if (poll->timers) {
             /* A fired timer is work, and on a timer-driven server it is the
              * only work there is: without this stamp the decay sees an idle
@@ -297,7 +299,9 @@ int64_t ray_poll_run_for(ray_poll_t* poll, int timeout_ms)
         if (bounded) break;
     }
 
-    return poll->code >= 0 ? poll->code : 0;
+    if (poll->code < 0) return 0;
+    ray_poll_finish_turns(poll);
+    return poll->code;
 }
 
 int64_t ray_poll_run(ray_poll_t* poll)

@@ -200,6 +200,7 @@ void ray_poll_drain_timers(ray_poll_t* poll)
          * the wait to it) or for any selector event, fires what is due. */
         if (ray_poll_run_for(poll, 1000) < 0) break;
     }
+    ray_poll_finish_turns(poll);   /* no pass follows to read the rest */
 }
 
 ray_poll_buf_t* ray_poll_buf_new(int64_t size)
@@ -317,7 +318,9 @@ int ray_poll_serve_rx(ray_poll_t* poll, int64_t id)
     ray_selector_t* sel = ray_poll_get(poll, id);
     if (!sel) return -1;
     const uint64_t serial = sel->serial;
-    for (;;) {
+    sel->rx_cut = false;
+    for (int turn = 0;; turn++) {
+        if (turn >= RAY_POLL_RX_TURN) { sel->rx_cut = true; return 1; }
         if (sel->rx.buf && (sel->rx.recv_fn || sel->xport)) {
             while (sel->rx.buf->offset < sel->rx.buf->size) {
                 int64_t nr = ray_poll_sel_recv(sel,
@@ -358,6 +361,17 @@ int ray_poll_serve_rx(ray_poll_t* poll, int64_t id)
         if (!sel->rx.buf) return 0;
         /* The buffer already holds enough for the next phase: loop; else
          * try reading more (may EAGAIN → done for now). */
+    }
+}
+
+void ray_poll_finish_turns(ray_poll_t* poll)
+{
+    for (bool more = true; more;) {
+        more = false;
+        for (uint32_t i = 0; i < poll->n_sels; i++) {
+            ray_selector_t* sel = poll->sels[i];
+            if (sel && sel->rx_cut && !sel->closing && ray_poll_serve_rx(poll, (int64_t)i) > 0) more = true;
+        }
     }
 }
 
