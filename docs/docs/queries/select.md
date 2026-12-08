@@ -1926,7 +1926,14 @@ more spellings of such an `if` answer the same way
   for each argument: the helper is called once, as the direct call calls
   it, so `((fn [x] (if (> (count x) 99) (at x "zq9") (do (set n 1) 1.5))) i)`
   is `[1.5]` and its effect runs once. A helper whose condition is read
-  row by row still reads no row.
+  row by row still reads no row, and so does a named helper whose body
+  reads a free name that is also a column of the table.
+
+Deeper spellings still give `()` and run nothing: such an `if` two calls
+down, `(+ 1 (neg (if (> (count i) 99) (at i "zq9") 1.5)))`, and a helper
+with an effect inside a call, `(+ 1 (H2 i))` with `H2` set to the helper
+above, `(fn [x] (if (> (count x) 99) (at x "zq9") (do (set n 1) 1.5)))`
+([#2242](https://github.com/RayforceDB/rayforce/issues/2242)).
 
 An `update`, a `delete` and the `count` of a select over an empty table
 are run once more the same way, over a table of their own: the run writes
