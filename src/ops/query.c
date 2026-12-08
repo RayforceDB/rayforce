@@ -3566,9 +3566,48 @@ static ray_t* or_eq_as_in(ray_t* e, ray_graph_t* g, bool framed) {
     return in;
 }
 
+/* An expression nested past what this thread's stack holds.  A caller that
+ * gets no plan may read the expression another way, which can answer apart,
+ * so the outermost query under way raises the limit error at its end,
+ * whatever came of it (query_depth_end). */
+static _Thread_local bool g_query_stack_short;
+static _Thread_local int g_query_under_way;   /* queries nested in one another */
+__attribute__((noinline, cold))
+static ray_op_t* compile_expr_too_deep(ray_graph_t* g) {
+    if (g_query_under_way > 0) g_query_stack_short = true;
+    if (!g->compile_err) g->compile_err = ray_error("limit", "query: expression nested too deep for this thread's stack");
+    return NULL;
+}
+static ray_t* query_stack_error(const char* verb) {
+    return ray_error("limit", "%s: expression nested too deep for this thread's stack", verb);
+}
+/* The query's answer `r`, or limit when an expression of it was nested too
+ * deep to plan. */
+__attribute__((noinline, cold))
+static ray_t* query_depth_limit(ray_t* r, const char* verb) {
+    g_query_stack_short = false;
+    if (r && RAY_IS_ERR(r)) {
+        /* oom too: the evaluator answers it when its scopes run out */
+        if (strcmp(ray_err_code(r), "cancel") == 0) return r;
+        ray_error_free(r);
+        ray_clear_error_trace();
+        ray_error_clear();
+    } else if (r) ray_release(r);
+    return query_stack_error(verb);
+}
+/* Every query runs between g_query_under_way++ and this.  A named table is
+ * written before it, so an update and a delete ask g_query_stack_short
+ * before they write one. */
+static inline ray_t* query_depth_end(ray_t* r, const char* verb) {
+    return --g_query_under_way == 0 && RAY_UNLIKELY(g_query_stack_short) ? query_depth_limit(r, verb) : r;
+}
 ray_op_t* compile_expr_dag(ray_graph_t* g, ray_t* expr) {
     uint32_t base = g->node_count;
+    /* every fourth level: a level takes about 3 KB, and the reserve is 64 KB
+     * or more */
+    if (RAY_UNLIKELY((++g->cexpr_depth & 3) == 0 && ray_stack_short())) { g->cexpr_depth--; return compile_expr_too_deep(g); }
     ray_op_t* r = compile_expr_dag_node(g, expr);
+    g->cexpr_depth--;
     if (!r || !g->temporal_int_nodes) return r;
     return dag_temporal_int_readers_ok(g, base) ? &g->nodes[r->id] : NULL;
 }
@@ -24986,11 +25025,7 @@ static int window_order_dir(ray_t* key) {
  * `funcs:` is a nested RAY_DICT whose values are list expressions (fn col).
  */
 static ray_t* query_too_deep(ray_t** args, int64_t n, const char* verb);
-ray_t* ray_window_fn(ray_t** args, int64_t n) {
-    if (n < 1)
-        return ray_error("arity", "window: expects a query dict, got %lld args", (long long)n);
-    ray_t* deep = query_too_deep(args, n, "window");
-    if (deep) return deep;
+static __attribute__((noinline)) ray_t* window_run(ray_t** args, int64_t n) {
     ray_t* dict = args[0];
     if (!dict || dict->type != RAY_DICT)
         return ray_error("type", "window: argument must be a dict, got %s",
@@ -25262,6 +25297,14 @@ ray_t* ray_window_fn(ray_t** args, int64_t n) {
     scratch_free(outname_hdr);
 
     return result;
+}
+ray_t* ray_window_fn(ray_t** args, int64_t n) {
+    if (n < 1)
+        return ray_error("arity", "window: expects a query dict, got %lld args", (long long)n);
+    ray_t* deep = query_too_deep(args, n, "window");
+    if (deep) return deep;
+    g_query_under_way++;
+    return query_depth_end(window_run(args, n), "window");
 }
 
 typedef enum {
@@ -30693,7 +30736,8 @@ ray_t* select_with_leads(ray_t** args, int64_t n, unsigned plan, const bool entr
 static __attribute__((noinline)) ray_t* ray_select_forms(ray_t** args, int64_t n) {
     ray_t* deep = query_too_deep(args, n, "select");
     if (deep) return deep;
-    return select_with_leads(args, n, 0, true);
+    g_query_under_way++;
+    return query_depth_end(select_with_leads(args, n, 0, true), "select");
 }
 
 /* A global is bound to a form: the query is planned with the forms written
@@ -50983,6 +51027,7 @@ static ray_t* update_where_inplace(ray_t* tbl, int64_t inplace_sym, ray_t* dict,
         }
         uval[u] = v;
     }
+    if (!err && RAY_UNLIKELY(g_query_stack_short)) err = query_stack_error("update");
     for (int64_t u = 0; u < nu && !err; u++)
         err = update_scatter(slots, ucol[u], rows, k, uval[u]);
 
@@ -51042,9 +51087,7 @@ static __attribute__((noinline)) ray_t* ray_update_aliased(ray_t** args, int64_t
     qfa_leave(&qs);
     return r;
 }
-static __attribute__((noinline)) ray_t* ray_update_forms(ray_t** args, int64_t n) {
-    ray_t* deep = query_too_deep(args, n, "update");
-    if (deep) return deep;
+static __attribute__((noinline)) ray_t* update_forms_run(ray_t** args, int64_t n) {
     bool pushed = false;
     /* helpers with statements before their value written in place (#2074) */
     bool has_do = false, lead = false;
@@ -51061,6 +51104,12 @@ static __attribute__((noinline)) ray_t* ray_update_forms(ray_t** args, int64_t n
     if (pushed) ray_env_pop_scope();
     if (leads) ray_release(leads);
     return r;
+}
+static __attribute__((noinline)) ray_t* ray_update_forms(ray_t** args, int64_t n) {
+    ray_t* deep = query_too_deep(args, n, "update");
+    if (deep) return deep;
+    g_query_under_way++;
+    return query_depth_end(update_forms_run(args, n), "update");
 }
 
 /* ray_select_qfa for an update. */
@@ -51352,7 +51401,7 @@ static __attribute__((noinline, cold)) ray_t* update_in_by_run(ray_t* dict, ray_
             ray_release(eng);
         }
     }
-    if (r && !RAY_IS_ERR(r) && inplace_sym >= 0) {
+    if (r && !RAY_IS_ERR(r) && inplace_sym >= 0 && !g_query_stack_short) {
         ray_env_set(inplace_sym, r);
         ray_release(r);
         r = ray_sym(inplace_sym);
@@ -52174,7 +52223,7 @@ static ray_t* ray_update_on(ray_t* dict, ray_t* tbl, int64_t inplace_sym) {
         if (result && !RAY_IS_ERR(result)) ray_table_carry_order_notes(result, tbl);
         /* Store in-place and return the symbol if amending by name. */
         result = fv_strip_private(result);   /* the working table's private columns stay behind */
-        if (inplace_sym >= 0 && result && !RAY_IS_ERR(result)) {
+        if (inplace_sym >= 0 && result && !RAY_IS_ERR(result) && !g_query_stack_short) {
             ray_env_set(inplace_sym, result);
             ray_release(result);
             ray_release(tbl);
@@ -52572,7 +52621,7 @@ static ray_t* ray_update_on(ray_t* dict, ray_t* tbl, int64_t inplace_sym) {
         result = fv_strip_private(result);   /* the working table's private columns stay behind */
         /* the columns kept from `from:` keep the order notes they had there */
         if (result && !RAY_IS_ERR(result)) ray_table_carry_order_notes(result, tbl);
-        if (inplace_sym >= 0 && result && !RAY_IS_ERR(result)) {
+        if (inplace_sym >= 0 && result && !RAY_IS_ERR(result) && !g_query_stack_short) {
             ray_env_set(inplace_sym, result);
             ray_release(result);
             ray_release(tbl);
@@ -52848,7 +52897,7 @@ no_where_add_col:
 
     /* Store in-place and return the symbol if amending by name (from: 't). */
     result = fv_strip_private(result);   /* the working table's private columns stay behind */
-    if (inplace_sym >= 0 && result && !RAY_IS_ERR(result)) {
+    if (inplace_sym >= 0 && result && !RAY_IS_ERR(result) && !g_query_stack_short) {
         ray_env_set(inplace_sym, result);
         ray_release(result);
         ray_release(tbl);
@@ -59398,10 +59447,7 @@ ray_t* ray_delete_fn(ray_t** args, int64_t n) {
 static ray_t* ray_delete_hoisted(ray_t** args, int64_t n);
 static ray_t* query_hoist_do_dict(ray_t* dict, bool* pushed, int64_t* key_names, bool kept_only);
 
-ray_t* ray_delete(ray_t** args, int64_t n) {
-    if (n < 1) return ray_error("arity", "delete: expects a query dict, got %lld args", (long long)n);
-    ray_t* deep = query_too_deep(args, n, "delete");
-    if (deep) return deep;
+static __attribute__((noinline)) ray_t* delete_run(ray_t** args, int64_t n) {
     bool pushed = false;
     ray_t* hoisted = n == 1 ? query_hoist_do_dict(args[0], &pushed, NULL, false) : NULL;
     ray_t* r;
@@ -59411,6 +59457,13 @@ ray_t* ray_delete(ray_t** args, int64_t n) {
     if (hoisted && !RAY_IS_ERR(hoisted)) ray_release(hoisted);
     if (pushed) ray_env_pop_scope();
     return r;
+}
+ray_t* ray_delete(ray_t** args, int64_t n) {
+    if (n < 1) return ray_error("arity", "delete: expects a query dict, got %lld args", (long long)n);
+    ray_t* deep = query_too_deep(args, n, "delete");
+    if (deep) return deep;
+    g_query_under_way++;
+    return query_depth_end(delete_run(args, n), "delete");
 }
 
 static ray_t* ray_delete_hoisted(ray_t** args, int64_t n) {
@@ -59514,6 +59567,12 @@ static ray_t* ray_delete_hoisted(ray_t** args, int64_t n) {
         else for (int64_t r = 0; r < mlen; r++) if (m[r]) rows[k++] = r;
         ray_release(mask);
         if (err) { ray_release(tbl); return err; }
+    }
+
+    if (RAY_UNLIKELY(g_query_stack_short)) {
+        if (rows_hdr) scratch_free(rows_hdr);
+        ray_release(tbl);
+        return query_stack_error("delete");
     }
 
     /* Nothing matched: the in-place form leaves the binding and its map
