@@ -1644,6 +1644,50 @@ static test_result_t test_cow_in_atom_fail(void) {
     }
     PASS();
 }
+
+/* A window join written keys first with no equality key,
+ * (window-join [t] iv L R aggs), raises domain and frees its evaluated
+ * arguments: rounds that make the tables, run it and drop them keep no
+ * bytes, as rounds of the join with an equality key do. */
+static int64_t wj_keys_round_net(const char* q) {
+    ray_heap_gc();
+    if (!ray_mem_trace_begin()) return -1;
+    ray_clear_error_trace();
+    ray_raise_clear();
+    ray_t* r = ray_eval_str(
+        "(do (set Kt (table [s t p] (list [1 1 2] [100 200 300] [10 20 30])))"
+        " (set Kq (table [s t b] (list [1 1 2] [50 150 250] [5 15 25]))))");
+    if (r && RAY_IS_ERR(r)) ray_error_free(r); else if (r) ray_release(r);
+    r = ray_eval_str(q);
+    bool raised = r && RAY_IS_ERR(r) && strcmp(ray_err_code(r), "domain") == 0;
+    if (r && RAY_IS_ERR(r)) ray_error_free(r); else if (r) ray_release(r);
+    r = ray_eval_str("(do (set Kt 0) (set Kq 0))");
+    if (r && RAY_IS_ERR(r)) ray_error_free(r); else if (r) ray_release(r);
+    ray_clear_error_trace();
+    ray_heap_gc();
+    ray_mem_trace_t tr = {0};
+    ray_mem_trace_end(&tr);
+    return raised || strstr(q, "[s t]") ? (int64_t)tr.net_bytes : -2;
+}
+
+static test_result_t test_cow_window_join_one_key(void) {
+    static const char* const qs[] = {
+        "(window-join [t] (map-left + [-60 60] (at Kt 't)) Kt Kq {mb: (min b)})",
+        "(window-join1 [t] (map-left + [-60 60] (at Kt 't)) Kt Kq {mb: (min b)})",
+        "(window-join [s t] (map-left + [-60 60] (at Kt 't)) Kt Kq {mb: (min b)})",
+    };
+    int bad = 0;
+    for (size_t i = 0; i < sizeof qs / sizeof *qs; i++) {
+        (void)wj_keys_round_net(qs[i]);   /* warms what a round caches */
+        for (int k = 0; k < 3; k++) {
+            int64_t net = wj_keys_round_net(qs[i]);
+            if (net == -2) { fprintf(stderr, "  %s: not domain\n", qs[i]); bad++; break; }
+            if (net != 0) { fprintf(stderr, "  %s: %lld bytes kept\n", qs[i], (long long)net); bad++; break; }
+        }
+    }
+    TEST_ASSERT_FMT(bad == 0, "%d window joins kept bytes or raised other than domain", bad);
+    PASS();
+}
 #endif
 
 const test_entry_t cow_entries[] = {
@@ -1673,6 +1717,7 @@ const test_entry_t cow_entries[] = {
     { "cow/insert_undo_frees_delta", test_cow_insert_undo_frees_delta, cow_rt_setup, cow_rt_teardown },
     { "cow/take_forms_fail", test_cow_take_forms_fail, cow_setup, cow_teardown },
     { "cow/insert_inplace_fail", test_cow_insert_inplace_fail, cow_rt_setup, cow_rt_teardown },
+    { "cow/window_join_one_key", test_cow_window_join_one_key, cow_rt_setup, cow_rt_teardown },
 #endif
     { NULL, NULL, NULL, NULL },
 };
