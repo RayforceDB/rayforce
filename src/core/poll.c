@@ -22,6 +22,8 @@
  */
 
 #include "core/poll.h"
+#include "core/mcast.h"
+#include "core/runtime.h"   /* ray_runtime_get_poll */
 #include "core/timer.h"
 #include "mem/sys.h"
 #include <errno.h>
@@ -122,6 +124,28 @@ bool ray_poll_idle(ray_poll_t* poll)
     if (poll->n_live > 0) return false;
     if (!poll->timers) return true;
     return ray_timers_next_deadline_ms((ray_timers_t*)poll->timers) == INT64_MAX;
+}
+
+void ray_poll_empty(ray_poll_t* poll)
+{
+    if (!poll) return;
+    /* A close hook may open connections: the first pass covers the slots
+     * there were, the second closes the rest with the hooks off. */
+    for (int pass = 0; pass < 2; pass++) {
+        poll->hooks_off = pass > 0;
+        uint32_t n = poll->n_sels;
+        for (uint32_t i = 0; i < n; i++) ray_poll_deregister(poll, i);
+    }
+    poll->hooks_off = false;
+    ray_timers_destroy((ray_timers_t*)poll->timers);
+    poll->timers = NULL;
+    ray_mcast_destroy((ray_mcast_t*)poll->mcast);
+    poll->mcast = NULL;
+}
+
+void ray_poll_detach(const ray_poll_t* poll)
+{
+    if (ray_runtime_get_poll() == (const void*)poll) ray_runtime_set_poll(NULL);
 }
 
 void ray_poll_drain_timers(ray_poll_t* poll)

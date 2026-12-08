@@ -90,7 +90,7 @@ What a runtime gave out is valid until `ray_runtime_destroy`. Release everything
 - the array of `ray_sym_strings_borrow`;
 - symbol ids, unless the next runtime is created from this one's symbol table, saved with `ray_sym_save` (`ray_runtime_create_with_sym`): the saved ids are kept then.
 
-A poll, and the connection handles that live in it, inbound or outbound, end earlier: detach it with `ray_runtime_set_poll(NULL)` and destroy it with `ray_poll_destroy` before destroying the runtime.
+A poll, and the connection handles that live in it, inbound or outbound, end earlier: detach it with `ray_runtime_set_poll(NULL)` and destroy it with `ray_poll_destroy` before destroying the runtime. A poll still attached when `ray_runtime_destroy` is called is emptied by that call: its connections and listeners are closed, which runs the close hooks, and its timers and multicast subscriptions are dropped. `ray_poll_destroy` may then follow. In both calls, a connection that a close hook opens meanwhile is closed too, without a close hook of its own. A poll detached but not destroyed is not known to the runtime: destroy it before.
 
 Still valid afterwards are the static `RAY_NULL_OBJ` and `RAY_OOM_OBJ`, the static texts of `ray_err_code`, `ray_err_code_str`, `ray_error_usage`, `ray_version_string` and `ray_git_commit`, and `ray_error_msg` under its own rule (until the next error on the thread, or `ray_error_clear`). A callback given to `ray_progress_set_callback` stays registered, in the next runtime too, until it is replaced: keep its `user` valid as long. Append-only logs (`ray_aof_*`) do not depend on a runtime.
 

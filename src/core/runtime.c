@@ -24,6 +24,7 @@
 #include "runtime.h"
 #include "core/platform.h"   /* ray_file_writeback_errors — the writeback thread joined */
 #include "core/ipc.h"       /* ray_ipc_settings_reset */
+#include "core/poll.h"      /* ray_poll_empty */
 #include "core/qlog.h"      /* ray_qlog_reset */
 #include "core/profile.h"   /* g_ray_profile rings — dropped on destroy */
 #include "mem/heap.h"
@@ -573,6 +574,10 @@ int64_t ray_vec_get_sym_id(ray_t* vec, int64_t idx) {
 
 void ray_runtime_destroy(ray_runtime_t* rt) {
     if (!rt) return;
+
+    /* A poll still attached is emptied while everything its connections,
+     * hooks and timers use is there; the host's ray_poll_destroy ends it. */
+    ray_poll_empty((ray_poll_t*)rt->poll);
 
     /* What a builtin set in this runtime ends with it (#2341): the next one
      * starts from the defaults, with no journal open and no interrupt

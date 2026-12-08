@@ -46,6 +46,7 @@
 #include "app/repl.h"
 #include "core/profile.h"
 #include "core/ipc.h"
+#include "core/mcast.h"
 #include "core/sock.h"
 #include "core/platform.h"
 #include "core/pool.h"      /* ray_pool_default_total: the -c warning test */
@@ -1507,6 +1508,63 @@ static test_result_t test_repl_remote_per_runtime(void) {
     ray_ipc_close(h);
     repl_stop_server(&s);
     PASS();
+}
+
+/* A poll with a connection, a listener, a timer and a subscription ends
+ * with its runtime in either order.  Destroyed first, the runtime empties
+ * the poll still attached, and the poll is destroyed after it; destroyed
+ * first, the poll is let go of by the runtime.  The close hook runs once,
+ * and the listener it opens, in a slot already passed, is closed too. */
+static test_result_t poll_and_runtime(bool runtime_first) {
+    repl_server_t s, s2;
+    if (repl_start_server(&s2) != 0) FAIL("server start failed");
+    if (repl_start_server(&s) != 0) FAIL("server start failed");
+    int64_t first = ray_ipc_connect("127.0.0.1", s.port, NULL, NULL, 0);
+    int64_t h = ray_ipc_connect("127.0.0.1", s.port, NULL, NULL, 0);
+    TEST_ASSERT_TRUE(first >= 0 && h > first);
+    ray_ipc_close(first);   /* the hook's listener takes this slot */
+    repl_stop_server(&s);
+    repl_stop_server(&s2);
+    char src[512], var[32];
+    snprintf(var, sizeof var, "RF_CLOSE_HOOK_%d", runtime_first);
+    snprintf(src, sizeof src,
+        "(do (set .ipc.on.close (fn [h] (.sys.listen %u) (.os.setenv \"%s\" (concat (.os.getenv \"%s\") \"x\"))))"
+        " (.os.setenv \"%s\" \"ran\") (.time.timer.set 100000 1 (fn [x] x)) (.sys.listen %u) 1)",
+        (unsigned)s2.port, var, var, var, (unsigned)s.port);
+    ray_t* r = ray_eval_str(src);
+    TEST_ASSERT_NOT_NULL(r);
+    TEST_ASSERT_FMT(!RAY_IS_ERR(r), "setup: %s %s", ray_err_code(r), ray_err_msg(r) ? ray_err_msg(r) : "");
+    ray_release(r);
+    ray_poll_t* p = (ray_poll_t*)ray_runtime_get_poll();
+    ray_t* topic = ray_sym(ray_sym_intern("topic", 5));
+    r = ray_mcast_sub(p, h, topic, RAY_NULL_OBJ);
+    TEST_ASSERT_FALSE(r && RAY_IS_ERR(r));
+    if (r) ray_release(r);
+    ray_release(topic);
+    TEST_ASSERT_TRUE(p->n_live >= 2 && p->timers && p->mcast);
+    if (runtime_first) {
+        ray_runtime_destroy(__RUNTIME);
+        TEST_ASSERT_EQ_I(p->n_live, 0);
+        TEST_ASSERT_NULL(p->timers);
+        TEST_ASSERT_NULL(p->mcast);
+        ray_poll_destroy(p);
+    } else {
+        ray_poll_destroy(p);
+        TEST_ASSERT_NULL(ray_runtime_get_poll());
+        ray_runtime_destroy(__RUNTIME);
+    }
+    const char* ran = getenv(var);
+    TEST_ASSERT_FMT(ran && strcmp(ran, "ranx") == 0, "the close hook: %s", ran ? ran : "(unset)");
+    ray_sock_t k = ray_sock_connect("127.0.0.1", s2.port, 200);
+    bool open = k != RAY_INVALID_SOCK;
+    if (open) ray_sock_close(k);
+    TEST_ASSERT(!open, "the listener the hook opened is still there");
+    repl_setup();
+    PASS();
+}
+static test_result_t test_poll_and_runtime(void) {
+    test_result_t r = poll_and_runtime(true);
+    return r.status == TEST_PASS ? poll_and_runtime(false) : r;
 }
 
 /* Disconnect when no session is active — must short-circuit and
@@ -3735,6 +3793,7 @@ const test_entry_t repl_entries[] = {
     /* Remote-REPL session — ray_repl_connect_fn / ray_repl_disconnect_fn */
     { "repl/remote/connect_disconnect", test_repl_remote_connect_disconnect,     repl_setup, repl_teardown },
     { "repl/remote/per_runtime",        test_repl_remote_per_runtime,            repl_setup, repl_teardown },
+    { "repl/remote/poll_and_runtime",   test_poll_and_runtime,                   repl_setup, repl_teardown },
     { "repl/remote/disconnect_inactive", test_repl_remote_disconnect_when_inactive, repl_setup, repl_teardown },
     { "repl/remote/connect_type_error", test_repl_remote_connect_type_error,     repl_setup, repl_teardown },
     { "repl/remote/connect_null_arg",   test_repl_remote_connect_null_arg,       repl_setup, repl_teardown },

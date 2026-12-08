@@ -1148,6 +1148,11 @@ ray_runtime_t* ray_runtime_create_with_sym_err(const char* sym_path,
  * A poll, and the connection handles that live in it, inbound or outbound,
  * end earlier: destroy the poll first.  Detach it, ray_poll_destroy, then
  * this call (Host-Driven Event Loop API, below).
+ * A poll still attached at this call is emptied by it: its connections and
+ * listeners are closed, which runs the close hooks, and its timers and
+ * multicast subscriptions are dropped, as ray_poll_destroy does it.
+ * ray_poll_destroy may then follow.
+ * A poll detached but not destroyed is not known here: destroy it before.
  *
  * Still valid afterwards: the static RAY_NULL_OBJ and RAY_OOM_OBJ; the
  * static texts of ray_err_code, ray_err_code_str, ray_error_usage,
@@ -1167,9 +1172,11 @@ void ray_runtime_destroy(ray_runtime_t* rt);
 typedef struct ray_poll ray_poll_t;
 
 ray_poll_t* ray_poll_create(void);
-/* Closes the poll's connections and listeners and drops its timers.  The
- * order is: detach the poll (ray_runtime_set_poll(NULL)), ray_poll_destroy,
- * then ray_runtime_destroy. */
+/* Closes the poll's connections and listeners, running the close hooks, and
+ * drops its timers.  A connection a close hook opens meanwhile is closed
+ * too, without a close hook of its own.  The order is: detach the poll
+ * (ray_runtime_set_poll(NULL)), ray_poll_destroy, then
+ * ray_runtime_destroy. */
 void        ray_poll_destroy(ray_poll_t* poll);
 
 /* Mark IPC evaluations on connections subsequently created by poll as

@@ -385,6 +385,7 @@ static void ipc_drop(ray_t* r) {
  * in, exposed thread-locally so the hook body can use the handle with
  * `.ipc.post` / `.ipc.send` / `.ipc.close`. */
 static void hook_call_lifecycle(ray_poll_t* poll, int idx, int64_t handle) {
+    if (poll && poll->hooks_off) return;
     ray_t* fn = hook_lookup(idx);
     if (!fn) return;
     hook_vm_t hv;
