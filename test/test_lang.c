@@ -4700,6 +4700,41 @@ static test_result_t test_eval_in_by_where_runs(void) {
     PASS();
 }
 
+/* A select by: the refold check refuses goes on with each and/or operand
+ * no group may reach deferred (#2235): a cancel after the refusal is the
+ * cancel, not the refusal it otherwise gives way to. */
+static ray_t* refold_irq_fn(ray_t* x) {
+    ray_request_interrupt();
+    ray_retain(x);
+    return x;
+}
+static test_result_t test_eval_refold_deferred_cancel(void) {
+    ray_t* t = ray_eval_str("(set _RT (table [k x] (list [1 1 2 2 3 3 4] [1 2 3 4 5 6 9])))");
+    TEST_ASSERT_FMT(t && !RAY_IS_ERR(t), "setup");
+    ray_release(t);
+    ray_t* f = ray_fn_unary("_rirq", RAY_FN_ATOMIC, refold_irq_fn);
+    TEST_ASSERT_FMT(f && !RAY_IS_ERR(f), "builtin");
+    ray_env_set(ray_sym_intern("_rirq", 5), f);
+    ray_release(f);
+    ray_t* r = ray_eval_str("(select {r: (and (> (max x) 3) (_rirq (> (max x) 4)) (> (sum (max x)) 5)) from: _RT by: k})");
+    bool still = ray_interrupted();
+    ray_clear_interrupt();
+    TEST_ASSERT_FMT(r && RAY_IS_ERR(r), "answered under a cancel");
+    TEST_ASSERT_STR_EQ(ray_err_code(r), "cancel");
+    TEST_ASSERT_FMT(still, "the interrupt was cleared");
+    ray_error_free(r);
+    ray_error_clear();
+    /* with no cancel, the refusal where a group reaches the operand */
+    r = ray_eval_str("(select {r: (and (> (max x) 3) (> (max x) 4) (> (sum (max x)) 5)) from: _RT by: k})");
+    TEST_ASSERT_FMT(r && RAY_IS_ERR(r), "answered a reached refold");
+    TEST_ASSERT_STR_EQ(ray_err_code(r), "domain");
+    ray_error_free(r);
+    ray_error_clear();
+    ray_t* drop = ray_eval_str("(do (set _RT 0) (set _rirq 0))");
+    if (drop && !RAY_IS_ERR(drop)) ray_release(drop);
+    PASS();
+}
+
 /* The same over update, with by: and without, writing a new column and,
  * under by:, the existing I64 column i, and over the count of a
  * select and a delete whose where: is the expression (#2075): their plans
@@ -18713,6 +18748,7 @@ const test_entry_t lang_entries[] = {
     { "lang/eval/empty_vector_builtin_type_sweep", test_eval_empty_vector_builtin_type_sweep, lang_setup, lang_teardown },
     { "lang/eval/empty_update_builtin_sweep", test_eval_empty_update_builtin_sweep, lang_setup, lang_teardown },
     { "lang/eval/in_by_where_runs", test_eval_in_by_where_runs, lang_setup, lang_teardown },
+    { "lang/eval/refold_deferred_cancel", test_eval_refold_deferred_cancel, lang_setup, lang_teardown },
     { "lang/eval/empty_count_delete_builtin_sweep", test_eval_empty_count_delete_builtin_sweep, lang_setup, lang_teardown },
     { "lang/eval/select_where_in_i64", test_eval_select_where_in_i64, lang_setup, lang_teardown },
     { "lang/eval/select_where_in_mixed_numeric", test_eval_select_where_in_mixed_numeric, lang_setup, lang_teardown },

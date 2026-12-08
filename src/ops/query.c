@@ -18543,9 +18543,26 @@ static void do_bound_pop(do_bound_t* b) {
 }
 
 static bool hoist_do_per_group(ray_t* e, ray_t* tbl);
+static int64_t refold_deferred_out(ray_t* e, int depth);
+static ray_t* refold_deferred_err(int64_t out);
+/* Set while a select whose and/or operands were deferred (#2235) runs:
+ * only then does an output hold one */
+static _Thread_local int g_refold_deferring;
+/* Set when such a select returns, for the select that ran it */
+static _Thread_local int g_refold_deferred_ran;
+/* The groups there are, before a take: the caller applied first; -1 when
+ * the caller applied none */
+static _Thread_local int64_t g_pg_groups_before_take = -1;
 static ray_t* nonagg_eval_per_group_core(ray_t* expr, ray_t* tbl,
                                          idx_feeder_fn feeder, void* fstate,
                                          int64_t n_groups) {
+    /* over no group, an and/or operand deferred (#2235) is refused, as
+     * the operand alone, on this route as in the layout pass: the groups
+     * counted before a take: that keeps none of them */
+    if (RAY_UNLIKELY(n_groups == 0 && g_refold_deferring) && g_pg_groups_before_take <= 0) {
+        int64_t ro = refold_deferred_out(expr, 0);
+        if (ro >= 0) return refold_deferred_err(ro);
+    }
     /* an output's `do` each group evaluates as its direct call (#2240):
      * nothing of it is read over the whole table, its `if`s included */
     bool group_do = hoist_do_per_group(expr, tbl);
@@ -18644,6 +18661,15 @@ static ray_t* nonagg_eval_per_group(ray_t* expr, ray_t* tbl,
                                     ray_t* groups, int64_t n_groups) {
     groups_state_t st = { .items = (ray_t**)ray_data(groups) };
     return nonagg_eval_per_group_core(expr, tbl, groups_idx_feed, &st, n_groups);
+}
+/* The same over the first `n_out` of `n_all` groups, a take: applied */
+static ray_t* nonagg_eval_per_group_taken(ray_t* expr, ray_t* tbl, ray_t* groups,
+                                          int64_t n_out, int64_t n_all) {
+    int64_t prev = g_pg_groups_before_take;
+    g_pg_groups_before_take = n_all;
+    ray_t* r = nonagg_eval_per_group(expr, tbl, groups, n_out);
+    g_pg_groups_before_take = prev;
+    return r;
 }
 
 /* idx_feeder for the DAG fast-path's idx_buf+offsets+grp_cnt layout.
@@ -24045,8 +24071,12 @@ static bool post_pass_builtins_ex(ray_t* e, ray_t* tbl, int depth, int logic) {
  * An operand reading no aggregate, as a literal, is one value for every
  * group.  g_pp_out: the output's name. */
 static _Thread_local int64_t g_pp_out;
+/* The output whose deferred operand (#2235) the output the post-pass
+ * evaluates holds, -1 for none: one value there is refused, as on dev. */
+static _Thread_local int64_t g_pp_deferred_out = -1;
 static ray_t* pp_one_per_group_fn(ray_t* v) {
     if (!v || RAY_IS_ERR(v) || !ray_is_atom(v)) { if (v) ray_retain(v); return v; }
+    if (RAY_UNLIKELY(g_pp_deferred_out >= 0)) return refold_deferred_err(g_pp_deferred_out);
     ray_t* nm = ray_sym_str(g_pp_out);
     return ray_error("domain", "select by: output `%.*s` did not evaluate to one value per group",
                      nm ? (int)ray_str_len(nm) : 1, nm ? ray_str_ptr(nm) : "?");
@@ -24121,6 +24151,15 @@ static bool pp_atom_decides(ray_t* v, bool is_or) {
  * join it (cmp.c logic_rows_join): one from the rows makes the result so,
  * else an unknown one makes it unknown. */
 static ray_t* pp_logic_vary_impl(ray_t** args, int64_t n, bool is_or, int8_t* rows);
+static ray_t* pp_and_vary_fn(ray_t** args, int64_t n);
+static ray_t* pp_or_vary_fn(ray_t** args, int64_t n);
+static bool pp_is_logic_call(ray_t* e) {
+    if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len == 0) return false;
+    if (expr_is_and_or_call(e)) return true;
+    ray_t* h = ((ray_t**)ray_data(e))[0];
+    return h && h->type == RAY_VARY && (h->i64 == (int64_t)(uintptr_t)pp_and_vary_fn ||
+                                        h->i64 == (int64_t)(uintptr_t)pp_or_vary_fn);
+}
 static ray_t* pp_logic_vary(ray_t** args, int64_t n, bool is_or) {
     int8_t rows = 0;
     ray_t* r = pp_logic_vary_impl(args, n, is_or, &rows);
@@ -24137,7 +24176,9 @@ static ray_t* pp_logic_vary_impl(ray_t** args, int64_t n, bool is_or, int8_t* ro
         *rows = (*rows == 1 || r == 1) ? 1 : (*rows < 0 || r < 0) ? -1 : 0;
         if (v && !RAY_IS_ERR(v) && ray_is_lazy(v)) v = ray_lazy_materialize(v);
         if (!v || RAY_IS_ERR(v)) { if (acc) ray_release(acc); return v ? v : ray_error("oom", NULL); }
-        if (marked && ray_is_atom(v)) {
+        /* one value from an inner and or or stopped where each group's
+         * call stops: each group's value */
+        if (marked && ray_is_atom(v) && !pp_is_logic_call(((ray_t**)ray_data(args[i]))[1])) {   /* not-a-table */
             ray_t* err = pp_one_per_group_fn(v);
             ray_release(v);
             if (acc) ray_release(acc);
@@ -24173,6 +24214,7 @@ static ray_t* pp_fn_get(ray_t** slot, int which) {
     return *slot ? *slot : ray_error("oom", NULL);
 }
 
+static int pp_literal_stop(ray_t* e, ray_t* tbl, int depth);
 /* `e` with each such operand marked, its and or or running as
  * pp_logic_vary, at any depth of the output; NULL when none is, an error
  * on oom.  A quoted form is data. */
@@ -24190,8 +24232,15 @@ static ray_t* pp_wrap_logic(ray_t* e, ray_t* tbl, const int64_t* names, int n, p
         /* an operand of builtins that read each group's value gives one
          * value per group (post_pass_calls_builtins_only): not checked;
          * nor is an inner and or or, as a whole: its operands are, and one
-         * value from it stopped at a literal, as each group's call does */
-        if (logic && pp_mentions(es[i], tbl, names, n, 0) && !post_pass_builtins_ex(es[i], tbl, 0, 1)) {
+         * value from it stopped at a literal, as each group's call does;
+         * nor one whose value is known from the text (pp_literal_stop),
+         * as an inner (and false ..) (#2235) */
+        /* an operand holding a deferred one (#2235) is marked whatever it
+         * reads, so that the outer one skips it once every group is
+         * decided */
+        bool held = RAY_UNLIKELY(g_pp_deferred_out >= 0) && refold_deferred_out(es[i], 0) >= 0;
+        if (logic && (held || (pp_mentions(es[i], tbl, names, n, 0) && !post_pass_builtins_ex(es[i], tbl, 0, 1))) &&
+            pp_literal_stop(es[i], tbl, 0) < 0) {
             ray_t* mk = pp_fn_get(&fns->mark, 0);
             if (RAY_IS_ERR(mk)) { if (sub) ray_release(sub); if (out) ray_release(out); return mk; }
             ray_t* w = ray_list_new(2);
@@ -24332,6 +24381,45 @@ static __attribute__((noinline, cold)) bool post_pass_bool_spreads(ray_t* expr, 
     }
     ray_release(x);
     return spreads;
+}
+
+/* The value an output gives when every and or or in it stops at a
+ * literal boolean before any operand that reads the groups, under calls of
+ * atomic builtins over such values and literals, as (+ 1 (or true ..)) or
+ * (not (and false ..)): 0 or 1 for a boolean known from the text, 2 for
+ * another value the same for every group, -1 for an output that is not
+ * one (#2215).  Each group's direct call stops at the same literal, so the
+ * one value the post-pass gives is each group's. */
+static int pp_literal_stop(ray_t* e, ray_t* tbl, int depth) {
+    if (!e || depth > 32) return -1;
+    if (e->type == -RAY_BOOL) return e->b8 ? 1 : 0;
+    if (e->type != RAY_LIST) return can_atom_broadcast(e) ? 2 : -1;
+    if ((e->attrs & ATTR_QUOTED) || e->len < 2) return -1;
+    ray_t** el = (ray_t**)ray_data(e);
+    if (expr_is_and_or_call(e)) {
+        bool is_or = (ray_vary_fn)(uintptr_t)ray_env_get_head(el[0]->i64)->i64 == ray_or_vary_fn;
+        int v = -1;
+        for (int64_t i = 1; i < e->len; i++) {
+            v = pp_literal_stop(el[i], tbl, depth + 1);
+            if (v != 0 && v != 1) return -1;
+            if ((v == 1) == is_or) return v;   /* it decides: the rest is not reached */
+        }
+        return v;
+    }
+    ray_t* h = el[0];
+    if (!h || h->type != -RAY_SYM || (h->attrs & ATTR_QUOTED)) return -1;
+    if (query_head_col_hides(tbl, h->i64) || ray_env_has_lexical_local(h->i64) ||
+        resolve_agg_opcode(h->i64))
+        return -1;
+    ray_t* fn = ray_env_get_head(h->i64);
+    if (!fn || (fn->type != RAY_UNARY && fn->type != RAY_BINARY && fn->type != RAY_VARY) ||
+        !((fn->attrs & (RAY_FN_ATOMIC | RAY_FN_LEFT_ATOMIC | RAY_FN_RIGHT_ATOMIC)) ||
+          ray_query_rowwise_builtin(h->i64)) ||
+        (fn->attrs & (RAY_FN_AGGR | RAY_FN_SPECIAL_FORM)))
+        return -1;
+    for (int64_t i = 1; i < e->len; i++)
+        if (pp_literal_stop(el[i], tbl, depth + 1) < 0) return -1;
+    return 2;
 }
 
 /* `b` (consumed) spread over the n groups, an empty B8 for none. */
@@ -27940,10 +28028,11 @@ static bool agg_source_is_scalar(ray_t* e, ray_t* tbl) {
     return src_rank(((ray_t**)ray_data(e))[1], tbl, 0) < 1;   /* not-a-table */
 }
 
+static bool refold_is_deferred(ray_t* e);
 static ray_t* grouped_output_refolds_agg_in(ray_t* expr, ray_t* root, ray_t* tbl) {
     if (!expr || expr->type != RAY_LIST || expr->len < 1) return NULL;
     ray_t** el = (ray_t**)ray_data(expr);
-    if (select_alias_skip_form(el[0])) return NULL;
+    if (select_alias_skip_form(el[0]) || refold_is_deferred(expr)) return NULL;
     if (is_agg_expr(expr) && grouped_output_nested_agg(expr, false)) {
         bool rows = false;
         for (int64_t i = 1; i < expr->len && !rows; i++)
@@ -28669,6 +28758,13 @@ static ray_t* select_apply_derived(ray_t* result, ray_t* dict, select_alias_plan
     if (result->type != RAY_TABLE) return result;
     int64_t n_groups = ray_table_nrows(result);
     if (RAY_UNLIKELY(n_groups == 0)) {
+        /* over no group, an and/or operand deferred (#2235) is refused,
+         * as the operand alone */
+        ray_t* dv = dict && g_refold_deferring ? ray_dict_vals(dict) : NULL;
+        for (int64_t i = 0; dv && dv->type == RAY_LIST && i < ray_len(dv); i++) {
+            int64_t ro = refold_deferred_out(((ray_t**)ray_data(dv))[i], 0);
+            if (ro >= 0) { ray_release(result); return refold_deferred_err(ro); }
+        }
         result = select_empty_and_or_b8(result, dict, source);
         if (!result || RAY_IS_ERR(result)) return result ? result : ray_error("oom", NULL);
     }
@@ -28694,6 +28790,8 @@ static ray_t* select_apply_derived(ray_t* result, ray_t* dict, select_alias_plan
         if (!(ray_is_vec(col) || col->type == RAY_LIST) || ray_len(col) != n_groups) {
             ray_t* nm = ray_sym_str(plan->derived_names[d]);
             ray_release(col); ray_release(result);
+            int64_t dout = g_refold_deferring ? refold_deferred_out(expr, 0) : -1;   /* as the post-pass (#2235) */
+            if (RAY_UNLIKELY(dout >= 0)) return refold_deferred_err(dout);
             return ray_error("domain", "select by: output `%.*s` did not evaluate to one value per group",
                              nm ? (int)ray_str_len(nm) : 1, nm ? ray_str_ptr(nm) : "?");
         }
@@ -30704,6 +30802,34 @@ static __attribute__((noinline)) ray_t* ray_select_aliased(ray_t** args, int64_t
  * already made (ray_select_impl), as the running hoist re-enters it with
  * an output's running call replaced by its column, (h (msum 2 v)) as
  * (h #run0): the helper is then written as it is over a column (#2153). */
+/* The outputs, by name, of the select running with its `do`s hoisted
+ * that hold a `let` or a `set`: their statements were evaluated over the
+ * table, not each group (#2240), so a refold in them keeps its refusal
+ * (#2235).  `all`: every output, when there are more than are counted. */
+typedef struct { int n; bool all; int64_t ids[16]; } hoist_binds_t;
+static _Thread_local hoist_binds_t g_hoist_binds;
+static bool head_binds_collect(ray_t* e, head_binds_t* b, int depth);
+static inline bool select_clause_key(const int64_t* rid, int64_t kid);
+static const int64_t* select_clause_ids(void);
+static __attribute__((noinline, cold)) void hoist_binds_of(ray_t* dict, hoist_binds_t* hb) {
+    ray_t* keys = dict && dict->type == RAY_DICT ? ray_dict_keys(dict) : NULL;
+    ray_t* vals = dict && dict->type == RAY_DICT ? ray_dict_vals(dict) : NULL;
+    if (!keys || keys->type != RAY_SYM || !vals || vals->type != RAY_LIST) { hb->all = true; return; }
+    const int64_t* rid = select_clause_ids();
+    for (int64_t i = 0; i < ray_len(vals) && !hb->all; i++) {
+        int64_t kid = sym_cell_runtime_id(keys, i);
+        if (select_clause_key(rid, kid)) continue;
+        head_binds_t b = { .n = 0 };
+        if (head_binds_collect(((ray_t**)ray_data(vals))[i], &b, 0) && b.n == 0) continue;
+        if (hb->n == 16) hb->all = true;
+        else hb->ids[hb->n++] = kid;
+    }
+}
+static bool hoist_binds_out(int64_t kid) {
+    if (g_hoist_binds.all) return true;
+    for (int i = 0; i < g_hoist_binds.n; i++) if (g_hoist_binds.ids[i] == kid) return true;
+    return false;
+}
 static inline __attribute__((always_inline))
 ray_t* select_with_leads(ray_t** args, int64_t n, unsigned plan, const bool entry) {
     bool pushed = false;
@@ -30717,8 +30843,19 @@ ray_t* select_with_leads(ray_t** args, int64_t n, unsigned plan, const bool entr
     ray_t* hoisted = has_do || leads ? query_hoist_do_dict(args[0], &pushed, key_names, true) : NULL;
     ray_t* r;
     if (hoisted && RAY_IS_ERR(hoisted)) r = hoisted;
-    else r = entry ? ray_select_lowered(hoisted ? &hoisted : args, n)
-                   : ray_select_impl(hoisted ? &hoisted : args, n, plan);
+    else {
+        /* a select its outputs run sees its own */
+        bool hb_own = hoisted || RAY_UNLIKELY(g_hoist_binds.n || g_hoist_binds.all);
+        hoist_binds_t prev_hb;
+        if (hb_own) {
+            prev_hb = g_hoist_binds;
+            g_hoist_binds = (hoist_binds_t){ .n = 0 };
+            if (hoisted) hoist_binds_of(args[0], &g_hoist_binds);
+        }
+        r = entry ? ray_select_lowered(hoisted ? &hoisted : args, n)
+                  : ray_select_impl(hoisted ? &hoisted : args, n, plan);
+        if (hb_own) g_hoist_binds = prev_hb;
+    }
     if (r && !RAY_IS_ERR(r) && r->type == RAY_TABLE && key_names[0] != key_names[1] &&
         ray_table_ncols(r) > 0 && ray_table_col_name(r, 0) == key_names[0]) {
         /* the key column first, named as the written `by:` names it */
@@ -36007,6 +36144,327 @@ static ray_t* refold_error(ray_t* dict, ray_t* tbl, const char* verb) {
     return NULL;
 }
 
+/* ── An aggregate of an aggregate no group reaches (#2235) ─────────────
+ *
+ * Under by:, an operand of an and or an or after its first is reached only
+ * by the groups the operands before it leave undecided, as each group's
+ * direct call reaches it.  One that aggregates an aggregate of the group
+ * is refused (refold_error) only where a group reaches it: the select
+ * runs with such an operand written as (refold-deferred 'out operand), a
+ * form that evaluates nothing and is the refold error when it runs.  The
+ * per-group evaluation runs it for a group its and or or reaches; the
+ * post-pass marks it as any operand giving one value over every group's
+ * values (pp_wrap_logic) and runs it when a group is left undecided before
+ * it.  A select that gives no group is the refold error, as the operand
+ * alone is.  Decided from the text, once per query. */
+static ray_t* refold_deferred_err(int64_t out) {
+    ray_t* nm = out >= 0 ? ray_sym_str(out) : NULL;
+    return ray_error("domain", "select by: output `%.*s` aggregates an aggregate of the group",
+                     nm ? (int)ray_str_len(nm) : 1, nm ? ray_str_ptr(nm) : "?");
+}
+static ray_t* refold_deferred_fn(ray_t** args, int64_t n) {
+    return refold_deferred_err(n > 0 && args[0] && args[0]->type == -RAY_SYM ? args[0]->i64 : -1);
+}
+static bool refold_is_deferred(ray_t* e) {
+    ray_t* h = e && e->type == RAY_LIST && e->len > 0 ? ((ray_t**)ray_data(e))[0] : NULL;
+    return h && h->type == RAY_VARY && h->i64 == (int64_t)(uintptr_t)refold_deferred_fn;
+}
+/* The output whose deferred operand `e` holds, -1 when it holds none:
+ * over no group the select refuses it, as the operand alone. */
+static int64_t refold_deferred_out(ray_t* e, int depth) {
+    if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len == 0 || depth > 64) return -1;
+    ray_t** el = (ray_t**)ray_data(e);
+    if (refold_is_deferred(e)) return e->len > 1 && el[1] && el[1]->type == -RAY_SYM ? el[1]->i64 : -1;
+    for (int64_t i = 0; i < e->len; i++) {
+        int64_t o = refold_deferred_out(el[i], depth + 1);
+        if (o >= 0) return o;
+    }
+    return -1;
+}
+
+/* Does the operand `o`, its helpers written in place, aggregate an
+ * aggregate of the group? */
+static bool refold_operand(ray_t* o, ray_t* tbl) {
+    if (!o || o->type != RAY_LIST || (o->attrs & ATTR_QUOTED)) return false;
+    ray_t* x = NULL;
+    if (!grouped_nested_agg_inlined(o, tbl, false, &x)) return false;
+    bool hit = grouped_output_refolds_agg(x ? x : o, tbl) != NULL;
+    if (x) ray_release(x);
+    return hit;
+}
+
+/* `e` with each such operand written as the deferred form, `mk` its head
+ * and `q` the output's name quoted; `e` itself (retained) when none is,
+ * an error on oom.  A quoted form is data; a lambda's body is its own. */
+static ray_t* refold_defer_walk(ray_t* e, ray_t* tbl, ray_t* mk, ray_t* q, int depth) {
+    if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len == 0 || depth > 64 ||
+        walk_keeps_form(((ray_t**)ray_data(e))[0])) {
+        if (e) ray_retain(e);
+        return e;
+    }
+    ray_t** el = (ray_t**)ray_data(e);
+    bool logic = expr_is_and_or_call(e);
+    ray_t* out = NULL;
+    for (int64_t i = 1; i < e->len; i++) {
+        ray_t* c;
+        /* an inner and or or is walked first, its own operands deferred;
+         * if it still refolds (its first operand does), it is deferred
+         * whole, as any other operand.  The outer one skips it, as any
+         * operand, once every group is decided (pp_wrap_logic) */
+        bool defer = logic && i >= 2 && refold_operand(el[i], tbl);
+        c = defer && !expr_is_and_or_call(el[i]) ? NULL : refold_defer_walk(el[i], tbl, mk, q, depth + 1);
+        if (defer && c && !RAY_IS_ERR(c) && refold_operand(c, tbl)) { ray_release(c); c = NULL; }
+        if (defer && !c) {
+            c = ray_list_new(3);
+            if (c && !RAY_IS_ERR(c)) c = ray_list_append_take(c, mk);
+            if (c && !RAY_IS_ERR(c)) c = ray_list_append_take(c, q);
+            if (c && !RAY_IS_ERR(c)) c = ray_list_append_take(c, el[i]);
+        }
+        if (!c || RAY_IS_ERR(c)) { if (out) ray_release(out); return c ? c : ray_error("oom", NULL); }
+        if (!out && c != el[i]) {
+            out = ray_list_new((int32_t)e->len);
+            for (int64_t j = 0; j < i && out && !RAY_IS_ERR(out); j++) out = ray_list_append_take(out, el[j]);
+        }
+        if (out && !RAY_IS_ERR(out)) out = ray_list_append_take(out, c);
+        ray_release(c);
+        if (out && RAY_IS_ERR(out)) return out;
+    }
+    if (!out) { ray_retain(e); return e; }
+    out->attrs = e->attrs;
+    return out;
+}
+
+/* The select `dict` with each output that refold_error refuses written so
+ * that only the operands no group's and or or reaches are left: NULL when
+ * an output would still be refused so (its refolding aggregate stands
+ * where every group reaches it), else the dict, or an error. */
+/* `e` with each deferred operand written as the literal true, `e` itself
+ * (retained) when it holds none, NULL on oom: the output as the refold
+ * check would read it were those operands not there. */
+static ray_t* refold_lit_walk(ray_t* e, int depth) {
+    if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len == 0 || depth > 64) {
+        if (e) ray_retain(e);
+        return e;
+    }
+    if (refold_is_deferred(e)) {
+        ray_t* t = ray_bool(true);
+        return t && !RAY_IS_ERR(t) ? t : NULL;
+    }
+    ray_t** el = (ray_t**)ray_data(e);
+    ray_t* out = NULL;
+    for (int64_t i = 0; i < e->len; i++) {
+        ray_t* c = refold_lit_walk(el[i], depth + 1);
+        if (!c) { if (out) ray_release(out); return NULL; }
+        if (!out && c != el[i]) {
+            out = ray_list_new((int32_t)e->len);
+            for (int64_t j = 0; j < i && out && !RAY_IS_ERR(out); j++) out = ray_list_append_take(out, el[j]);
+        }
+        if (out && !RAY_IS_ERR(out)) out = ray_list_append_take(out, c);
+        ray_release(c);
+        if (out && RAY_IS_ERR(out)) { ray_error_free(out); return NULL; }
+    }
+    if (!out) { ray_retain(e); return e; }
+    out->attrs = e->attrs;
+    return out;
+}
+
+/* Does `e` call a user function, by its value: a lambda as a call's head,
+ * written in place or named, or passed to a builtin as `apply` takes it?
+ * Over the groups' aggregates the post-pass gives it every group's values
+ * at once, where each group's direct call gives it its own (#2111). */
+static bool refold_user_fn_in(ray_t* e, int depth) {
+    if (!e || depth > 64) return depth > 64;
+    if (e->type == -RAY_SYM && !(e->attrs & ATTR_QUOTED)) {
+        ray_t* f = ray_env_has_lexical_local(e->i64) ? NULL : ray_env_get(e->i64);
+        return f && f->type == RAY_LAMBDA;
+    }
+    if (e->type == RAY_LAMBDA) return true;
+    if (e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len == 0) return false;
+    ray_t** el = (ray_t**)ray_data(e);
+    if (el[0] && el[0]->type == -RAY_SYM && !(el[0]->attrs & ATTR_QUOTED)) {
+        const int64_t* lf = lead_form_ids();
+        if (el[0]->i64 == lf[LF_FN]) return true;   /* a lambda written in place */
+        if (el[0]->i64 == lf[LF_QUOTE]) return false;
+    }
+    for (int64_t i = 0; i < e->len; i++)
+        if (refold_user_fn_in(el[i], depth + 1)) return true;
+    return false;
+}
+
+/* Is `e` a call of quote, known by the function its head holds?  Its
+ * value is its argument, however it is spelled: 'I64 or (quote I64). */
+static bool refold_quote_call(ray_t* e, ray_t* tbl) {
+    if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len != 2) return false;
+    ray_t* h = ((ray_t**)ray_data(e))[0];
+    if (h && h->type == -RAY_SYM && !(h->attrs & ATTR_QUOTED)) {
+        if (query_head_col_hides(tbl, h->i64) || ray_env_has_lexical_local(h->i64)) return false;
+        h = ray_env_get_head(h->i64);
+    }
+    return h && h->type == RAY_VARY && (const void*)(uintptr_t)h->i64 == (const void*)ray_quote_fn;
+}
+/* Is `e` a value known from the text alone: a literal, a quoted name or
+ * form, a vector?  A name may be a column, a call reads anything. */
+static bool refold_text_const(ray_t* e, ray_t* tbl) {
+    if (!e) return false;
+    if ((e->attrs & ATTR_QUOTED) || refold_quote_call(e, tbl)) return true;
+    if (e->type == -RAY_SYM || e->type == RAY_LIST || e->type == RAY_DICT || e->type == RAY_TABLE) return false;
+    return e->type < 0 || ray_is_vec(e);
+}
+/* Does `e` read a column of `tbl` or an aggregate? */
+static bool refold_reads_group(ray_t* e, ray_t* tbl, int depth) {
+    if (!e || depth > 64) return true;
+    if (e->type == -RAY_SYM) return !(e->attrs & ATTR_QUOTED) && tbl && ray_table_has_col(tbl, e->i64);
+    if (e->type != RAY_LIST || (e->attrs & ATTR_QUOTED)) return false;
+    if (expr_contains_agg(e)) return true;
+    for (int64_t i = 0; i < e->len; i++)
+        if (refold_reads_group(((ray_t**)ray_data(e))[i], tbl, depth + 1)) return true;
+    return false;
+}
+static bool refold_elementwise_in(ray_t* e, ray_t* tbl, int depth);
+/* Does the builtin `fn` over `args` read the groups' values one by one,
+ * each group's as its own call does?  Known by its function object: an
+ * atomic builtin (arithmetic, comparison), an aggregate of the group's
+ * rows, and, or, do, not, as, nil?, an element-wise unary, in, not-in
+ * and within with the value tested, and apply of one of these.  Any other builtin
+ * reads them so only when its arguments are known from the text. */
+static bool refold_fn_elementwise(ray_t* fn, ray_t** args, int64_t na, ray_t* tbl, int depth) {
+    if (!fn || fn->type < RAY_UNARY || fn->type > RAY_VARY) return false;
+    const void* f = (const void*)(uintptr_t)fn->i64;
+    static const void* const one_by_one[] = {
+        (const void*)ray_and_vary_fn, (const void*)ray_or_vary_fn, (const void*)ray_do_fn,
+        (const void*)ray_not_fn, (const void*)ray_cast_fn, (const void*)ray_nil_fn,
+        (const void*)ray_sin_fn, (const void*)ray_asin_fn, (const void*)ray_cos_fn,
+        (const void*)ray_acos_fn, (const void*)ray_tan_fn, (const void*)ray_atan_fn,
+        (const void*)ray_reciprocal_fn, (const void*)ray_signum_fn,
+    };
+    bool listed = (fn->attrs & (RAY_FN_ATOMIC | RAY_FN_AGGR)) != 0;
+    for (size_t k = 0; !listed && k < sizeof one_by_one / sizeof *one_by_one; k++)
+        listed = one_by_one[k] == f;
+    if (!listed && (f == (const void*)ray_in_eval_fn || f == (const void*)ray_not_in_fn ||
+                    f == (const void*)ray_within_fn))
+        listed = na == 2 && !refold_reads_group(args[1], tbl, 0);   /* the set or range read whole */
+    if (!listed && f == (const void*)ray_apply_fn && na >= 1) {
+        ray_t* g = args[0];
+        if (g && g->type == -RAY_SYM && !(g->attrs & ATTR_QUOTED) &&
+            !query_head_col_hides(tbl, g->i64) && !ray_env_has_lexical_local(g->i64))
+            g = ray_env_get_head(g->i64);
+        if (!refold_fn_elementwise(g, args + 1, na - 1, tbl, depth + 1)) return false;
+        listed = true;
+    }
+    if (!listed)
+        for (int64_t i = 0; i < na; i++)
+            if (!refold_text_const(args[i], tbl)) return false;
+    for (int64_t i = 0; i < na; i++)
+        if (!refold_elementwise_in(args[i], tbl, depth + 1)) return false;
+    return true;
+}
+/* Does every builtin `e` calls read the groups' values one by one
+ * (refold_fn_elementwise)?  A helper is judged by refold_user_fn_in. */
+static bool refold_elementwise_in(ray_t* e, ray_t* tbl, int depth) {
+    if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len == 0) return true;
+    if (refold_quote_call(e, tbl)) return true;   /* data */
+    if (depth > 64) return false;
+    ray_t** el = (ray_t**)ray_data(e);
+    ray_t* h = el[0];
+    ray_t* fn = h;
+    if (h && h->type == -RAY_SYM && !(h->attrs & ATTR_QUOTED)) {
+        if (query_head_col_hides(tbl, h->i64) || ray_env_has_lexical_local(h->i64)) return false;
+        fn = ray_env_get_head(h->i64);
+    }
+    if (fn && (fn->type == RAY_LAMBDA || (fn->type == RAY_LIST && fn == h))) {
+        for (int64_t i = 1; i < e->len; i++)
+            if (!refold_elementwise_in(el[i], tbl, depth + 1)) return false;
+        return true;
+    }
+    return refold_fn_elementwise(fn, el + 1, e->len - 1, tbl, depth);
+}
+
+/* Does the refold check still refuse the select `dict` (its keys) with the
+ * values `nv`, the deferred operands taken out?  Then something beside
+ * them, a helper over the groups' aggregates or another refold, is what
+ * it refused too, and the select keeps the refusal.  -1 on oom. */
+static int refold_beside_deferred(ray_t* dict, ray_t* nv, ray_t* tbl) {
+    int64_t nd = ray_len(nv);
+    ray_t* lv = ray_list_new((int32_t)nd);
+    for (int64_t j = 0; j < nd && lv && !RAY_IS_ERR(lv); j++) {
+        ray_t* c = refold_lit_walk(((ray_t**)ray_data(nv))[j], 0);
+        if (!c) { ray_release(lv); return -1; }
+        lv = ray_list_append_take(lv, c);
+        ray_release(c);
+    }
+    if (!lv || RAY_IS_ERR(lv)) { if (lv) ray_error_free(lv); return -1; }
+    /* a user function, or a builtin not known to read the groups' values
+     * one by one, beside the deferred operands, over the groups'
+     * aggregates: the refusal covered what it gives, so it stays */
+    ray_t* dk = ray_dict_keys(dict);
+    const int64_t* rid = select_clause_ids();
+    for (int64_t j = 0; j < nd; j++) {
+        ray_t* v = ((ray_t**)ray_data(lv))[j];
+        if (select_clause_key(rid, sym_cell_runtime_id(dk, j))) continue;
+        /* a builtin judged only where it stands beside a deferred operand
+         * in one output: a sibling output's value is its twin's */
+        if (expr_contains_agg(v) &&
+            (refold_user_fn_in(v, 0) ||
+             (refold_deferred_out(((ray_t**)ray_data(nv))[j], 0) >= 0 && !refold_elementwise_in(v, tbl, 0)))) {
+            ray_release(lv);
+            return 1;
+        }
+    }
+    ray_t* keys = ray_dict_keys(dict);
+    ray_retain(keys);
+    ray_t* d = ray_dict_new(keys, lv);
+    if (!d || RAY_IS_ERR(d)) { if (d) ray_error_free(d); return -1; }
+    ray_t* e = refold_error(d, tbl, "select");
+    ray_release(d);
+    if (!e) return 0;
+    ray_error_free(e);
+    return 1;
+}
+
+static __attribute__((noinline, cold)) ray_t* select_refold_deferred(ray_t* dict, ray_t* tbl) {
+    ray_t* keys = ray_dict_keys(dict);
+    ray_t* vals = ray_dict_vals(dict);
+    if (!keys || keys->type != RAY_SYM || !vals || vals->type != RAY_LIST) return NULL;
+    const int64_t* rid = select_clause_ids();
+    int64_t nd = ray_dict_len(dict);
+    ray_t* mk = ray_fn_vary("refold-deferred", RAY_FN_SPECIAL_FORM, refold_deferred_fn);
+    if (!mk || RAY_IS_ERR(mk)) { if (mk) ray_error_free(mk); return ray_error("oom", NULL); }
+    ray_t* nv = NULL;          /* the values, each output at its own position */
+    bool refused = false;
+    for (int64_t i = 0; i < nd && !refused; i++) {
+        int64_t kid = sym_cell_runtime_id(keys, i);
+        ray_t* v = ((ray_t**)ray_data(vals))[i];
+        if (select_clause_key(rid, kid) || !refold_operand(v, tbl)) continue;
+        /* a name a let or set binds in the output is read over the whole
+         * table, not the group (#2240): such an output keeps the refusal */
+        head_binds_t hb = { .n = 0 };
+        if (!head_binds_collect(v, &hb, 0) || hb.n > 0 || hoist_binds_out(kid)) { refused = true; break; }
+        ray_t* q = ray_sym(kid);
+        if (!q || RAY_IS_ERR(q)) { if (q) ray_error_free(q); if (nv) ray_release(nv); ray_release(mk); return ray_error("oom", NULL); }
+        q->attrs |= ATTR_QUOTED;
+        ray_t* w = refold_defer_walk(v, tbl, mk, q, 0);
+        ray_release(q);
+        if (!w || RAY_IS_ERR(w)) { if (nv) ray_release(nv); ray_release(mk); return w ? w : ray_error("oom", NULL); }
+        if (w == v || refold_operand(w, tbl)) { ray_release(w); refused = true; break; }
+        if (!nv) {
+            nv = ray_list_new((int32_t)nd);
+            for (int64_t j = 0; j < nd && nv && !RAY_IS_ERR(nv); j++)
+                nv = ray_list_append_take(nv, ((ray_t**)ray_data(vals))[j]);
+            if (!nv || RAY_IS_ERR(nv)) { ray_release(w); ray_release(mk); return nv ? nv : ray_error("oom", NULL); }
+        }
+        ray_t** slots = (ray_t**)ray_data(nv);
+        ray_release(slots[i]);
+        slots[i] = w;          /* takes the hold */
+    }
+    ray_release(mk);
+    if (refused || !nv) { if (nv) ray_release(nv); return NULL; }
+    int beside = refold_beside_deferred(dict, nv, tbl);
+    if (beside != 0) { ray_release(nv); return beside < 0 ? ray_error("oom", NULL) : NULL; }
+    ray_retain(keys);
+    ray_t* d = ray_dict_new(keys, nv);
+    return d ? d : ray_error("oom", NULL);
+}
+
 /* Add to `b` each name a `let` or `set` in `e` binds, wherever it stands
  * (an `fn` body too: its lets are local, but a set is not, and the name is
  * taken either way).  False when `b` is full or the walk too deep. */
@@ -40646,6 +41104,9 @@ typedef struct {
     ray_t*  rw_hdr;
     int     n_rw;
     ray_t*  rw_inline[4];
+    ray_t*  deferred;   /* the query with its unreached and/or operands
+                         * deferred, which the body reads (#2235) */
+    int     prev_deferring;   /* g_refold_deferring before it was set */
 } select_owned_t;
 
 /* own->rw, room for cap wrappers: NULL when it cannot be allocated. */
@@ -41447,9 +41908,14 @@ static ray_t* select_fold_cast_bounds(ray_t* dict, ray_t* tbl, ray_t* where) {
 static ray_t* ray_select_impl(ray_t** args, int64_t n, unsigned plan) {
     select_owned_t own = {0};
     ray_t* r = ray_select_body(args, n, plan, &own);
+    if (RAY_UNLIKELY(own.deferred)) {
+        g_refold_deferring = own.prev_deferring;
+        g_refold_deferred_ran = 1;   /* the select that ran this one lays out its result */
+    }
     r = sym_text_columns_to_str(r);
     if (own.selection) ray_release(own.selection);
     if (own.by_syms) ray_release(own.by_syms);
+    if (own.deferred) ray_release(own.deferred);
     for (int ci = 0; ci < own.n_rw; ci++) ray_release(own.rw[ci]);
     if (own.rw_hdr) scratch_free(own.rw_hdr);
     /* A dispatch a cancel landed before ran none of its tasks: a stage that
@@ -41671,8 +42137,17 @@ static ray_t* ray_select_body(ray_t** args, int64_t n, unsigned plan,
         ray_t* engine = select_plan_grouped_aliases(dict, tbl, &aplan);
         if (engine && RAY_IS_ERR(engine)) { ray_release(tbl); return engine; }
         if (engine) {
+            int prev_ran = g_refold_deferred_ran;
+            if (aplan.n_derived > 0) g_refold_deferred_ran = 0;
             ray_t* r = ray_select_impl(&engine, 1, plan | SELECT_ALIASES_RESOLVED);
-            if (aplan.n_derived > 0) r = select_apply_derived(r, dict, &aplan, tbl);
+            if (aplan.n_derived > 0) {
+                /* the operands the select it ran deferred are this one's */
+                int prev_deferring = g_refold_deferring;
+                g_refold_deferring |= g_refold_deferred_ran;
+                r = select_apply_derived(r, dict, &aplan, tbl);
+                g_refold_deferring = prev_deferring;
+                g_refold_deferred_ran = prev_ran;
+            }
             select_alias_plan_free(&aplan);
             ray_release(engine);
             ray_release(tbl);
@@ -41682,7 +42157,23 @@ static ray_t* ray_select_body(ray_t** args, int64_t n, unsigned plan,
 
     {
         ray_t* err = select_refold_error(dict, tbl);
-        if (err) { ray_release(tbl); return err; }
+        if (err) {
+            /* refused only where a group reaches the operand (#2235): each
+             * and/or operand no group may reach is written, in its place,
+             * as the form that raises the refusal when evaluated, and the
+             * select goes on with them on its one path.  Nothing has been
+             * evaluated but from:.  Over no group the layout pass refuses
+             * it (select_apply_derived); any other error is the select's
+             * own, as its twin with the operand a literal raises it. */
+            ray_t* d2 = dict_get(dict, "nearest") ? NULL : select_refold_deferred(dict, tbl);
+            if (!d2) { ray_release(tbl); return err; }
+            ray_error_free(err);
+            if (RAY_IS_ERR(d2)) { ray_release(tbl); return d2; }
+            own->deferred = d2;
+            own->prev_deferring = g_refold_deferring;
+            g_refold_deferring = 1;
+            dict = d2;
+        }
         ray_t* engine = select_plan_row_globals(dict, tbl);
         if (engine && RAY_IS_ERR(engine)) { ray_release(tbl); return engine; }
         if (engine) {
@@ -44317,7 +44808,8 @@ by_dict_done:
                         agg_results[n_agg_out] = agg_vec;
                         n_agg_out++;
                     } else {
-                        ray_t* per_group = nonagg_eval_per_group(val_expr_item, eval_tbl, groups, out_groups);
+                        ray_t* per_group = nonagg_eval_per_group_taken(val_expr_item, eval_tbl, groups,
+                                                                       out_groups, n_groups);
                         if (!per_group || RAY_IS_ERR(per_group)) {
                             for (int ai = 0; ai < n_agg_out; ai++) if (agg_results[ai]) ray_release(agg_results[ai]);
                             scratch_free(aggnames_hdr); scratch_free(aggres_hdr); scratch_free(keycols_hdr);
@@ -47852,14 +48344,18 @@ by_dict_done:
                     g_active_query_table = result;
                     g_active_query_row = -1;
                     for (int ci = 0; ci < n_compound && !cerr; ci++) {
+                        int64_t prev_out = g_pp_out;   /* a query the output runs sets it too */
+                        int64_t prev_dout = g_pp_deferred_out;
+                        int64_t dout = RAY_UNLIKELY(own->deferred) ? refold_deferred_out(compound_rw[ci], 0) : -1;
+                        g_pp_deferred_out = dout;   /* the wrap reads it too */
                         /* an output that is no call list, as [+ __ha0 __ha1], calls no and or or */
                         ray_t* w = compound_rw[ci]->type != RAY_LIST ? NULL :
                             pp_logic_checked(compound_rw[ci], tbl, hidden_agg_names, n_hidden_aggs);
-                        if (w && RAY_IS_ERR(w)) { cerr = w; break; }
-                        int64_t prev_out = g_pp_out;   /* a query the output runs sets it too */
+                        if (w && RAY_IS_ERR(w)) { g_pp_deferred_out = prev_dout; cerr = w; break; }
                         g_pp_out = compound_names[ci];
                         ray_t* v = ray_eval(w ? w : compound_rw[ci]);
                         g_pp_out = prev_out;
+                        g_pp_deferred_out = prev_dout;
                         if (w) ray_release(w);
                         if (!v || RAY_IS_ERR(v)) {
                             cerr = v ? v : ray_error("domain",
@@ -47871,10 +48367,17 @@ by_dict_done:
                         } else if (RAY_UNLIKELY(v->type == -RAY_BOOL) && post_pass_bool_spreads(dict_elems[compound_pos[ci] + 1], tbl) &&
                                    (v = compound_spread_bool(v, n_groups), !v || RAY_IS_ERR(v))) {
                             cerr = v ? v : ray_error("oom", NULL);
+                        } else if (ray_is_atom(v) && n_groups > 0 &&
+                                   pp_literal_stop(dict_elems[compound_pos[ci] + 1], tbl, 0) >= 0 &&
+                                   (v = compound_spread_bool(v, n_groups), !v || RAY_IS_ERR(v))) {
+                            cerr = v ? v : ray_error("oom", NULL);
                         } else if (!(ray_is_vec(v) || v->type == RAY_LIST) ||
                                    ray_len(v) != n_groups) {
+                            /* one value, not one per group, where an operand
+                             * is deferred: whether it is each group's is not
+                             * known from it, so the refusal, as on dev */
                             ray_t* nm = ray_sym_str(compound_names[ci]);
-                            cerr = ray_error("domain",
+                            cerr = dout >= 0 ? refold_deferred_err(dout) : ray_error("domain",
                                 "select by: output `%.*s` did not evaluate to one value per group",
                                 nm ? (int)ray_str_len(nm) : 1, nm ? ray_str_ptr(nm) : "?");
                             ray_release(v);
