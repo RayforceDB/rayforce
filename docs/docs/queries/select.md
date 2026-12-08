@@ -187,8 +187,8 @@ as `r: (min (sum x))` still raises `domain` in a grouped select.
 A literal symbol inside a select resolves to an earlier alias or a source
 column of that name, in that order; one naming neither stays a constant
 symbol. A symbol the query computes, or a function it
-calls holds, is always the symbol, whatever the columns
-and outputs are named: with a column `q`, `(list b (first s))` pairs each `b`
+calls holds, is always the symbol, whatever the columns,
+the outputs and the keys of a `by:` dict are named: with a column `q`, `(list b (first s))` pairs each `b`
 with the first symbol of `s`, `q` included. The bare name `null` is the null value inside a select, update,
 `where:`, `take:` or `by:` (a key expression too), as outside a query, unless
 the table has a column named `null`: `(if (> v 1) v null)` keeps each row's

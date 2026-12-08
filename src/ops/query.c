@@ -37263,6 +37263,15 @@ static bool in_atom_holds(const char* name, const void* f) {
     return fn && fn->type >= RAY_UNARY && fn->type <= RAY_VARY && (const void*)(uintptr_t)fn->i64 == f;
 }
 
+/* Does the by: clause `by`, a dict, name a key `id`?  A quoted symbol of
+ * that name is read as the key (#2419). */
+static bool query_by_names(ray_t* by, int64_t id) {
+    ray_t* k = by && by->type == RAY_DICT ? ray_dict_keys(by) : NULL;
+    for (int64_t i = 0; k && k->type == RAY_SYM && i < k->len; i++)
+        if (sym_cell_runtime_id(k, i) == id) return true;
+    return false;
+}
+
 /* Is `id` a column of `tbl` or an output among `outs` (either may be NULL),
  * which a query reads a quoted symbol of that name as? */
 static bool query_literal_taken(int64_t id, ray_t* tbl, ray_t* outs) {
@@ -37308,13 +37317,13 @@ static ray_t* query_value_literal(ray_t* v, ray_t* tbl, ray_t* outs) {
 /* The symbol or other atom `v` (consumed) as a constant of a grouped
  * select, an output or an aggregate's operand: one whose name is taken
  * under query_value_fn, which the planner reads as the atom. */
-static ray_t* query_value_const(ray_t* v, ray_t* tbl, ray_t* outs) {
+static ray_t* query_value_const(ray_t* v, ray_t* tbl, ray_t* outs, ray_t* by) {
     if (v->type != -RAY_SYM) return v;
     ray_t* q = ray_sym(v->i64);
     ray_release(v);
     if (!q || RAY_IS_ERR(q)) return q ? q : ray_error("oom", NULL);
     q->attrs |= ATTR_QUOTED;
-    return query_literal_taken(q->i64, tbl, outs) ? query_value_text(q, false) : q;
+    return query_literal_taken(q->i64, tbl, outs) || query_by_names(by, q->i64) ? query_value_text(q, false) : q;
 }
 
 /* The rows a keyless query reads, for the memberships and the atoms taken
@@ -37701,6 +37710,7 @@ static bool in_by_atom(ray_t* a, ray_t* tbl);
  * their names. */
 static _Thread_local ray_t* g_in_twin_outs;
 static _Thread_local int64_t g_in_twin_at;
+static _Thread_local ray_t* g_in_twin_by;   /* its by:, borrowed, or NULL */
 static ray_t* in_lambda_walk_old(ray_t* e, ray_t* tbl, int* n);
 /* Does the call text `e` call a lambda? */
 static bool in_calls_user(ray_t* e) {
@@ -37985,6 +37995,7 @@ static ray_t* in_lambda_held(const in_lambda_sub_t* c, ray_t* v) {
     bool taken = c->tbl && c->tbl->type == RAY_TABLE && tbl_has_col(c->tbl, v->i64);
     for (int64_t i = 0; g_in_twin_outs && i < g_in_twin_at && !taken; i++)
         taken = sym_cell_runtime_id(g_in_twin_outs, i) == v->i64 && !select_clause_key(select_clause_ids(), v->i64);
+    taken = taken || query_by_names(g_in_twin_by, v->i64);
     int64_t id = v->i64;
     ray_release(v);
     ray_t* q = ray_sym(id);
@@ -38483,7 +38494,10 @@ static ray_t* query_in_twins(ray_t* dict, ray_t* tbl, bool update, in_left_t* le
     ray_t* outs = g_in_twin_outs;
     g_in_twin_outs = ray_dict_keys(dict);
     int64_t at = g_in_twin_at;
+    ray_t* by = g_in_twin_by;
+    g_in_twin_by = NULL;
     ray_t* r = query_in_twins_walk(dict, tbl, update);
+    g_in_twin_by = by;
     g_in_twin_outs = outs;
     g_in_twin_at = at;
     *left = (in_left_t){ g_in_big_seen, g_in_old_outs };
@@ -39026,7 +39040,10 @@ static ray_t* query_in_by(ray_t* dict, ray_t* tbl) {
     ray_t* outs = g_in_twin_outs;
     g_in_twin_outs = ray_dict_keys(dict);
     int64_t at = g_in_twin_at;
+    ray_t* by = g_in_twin_by;
+    g_in_twin_by = dict_get(dict, "by");
     ray_t* r = query_in_by_impl(dict, tbl);
+    g_in_twin_by = by;
     g_in_twin_outs = outs;
     g_in_twin_at = at;
     if (g_in_by_rows == 2) {          /* the where: ran out of memory */
@@ -43166,7 +43183,7 @@ static ray_t* select_plan_column_free_aggs(ray_t* dict, ray_t* tbl) {
         if (!val || RAY_IS_ERR(val)) { if (engine) ray_release(engine); return val ? val : ray_error("oom", NULL); }
         ray_t* out;
         if (ray_is_atom(val)) {
-            ray_t* lit = query_value_const(val, tbl, keys);
+            ray_t* lit = query_value_const(val, tbl, keys, dict_get(dict, "by"));
             out = lit && !RAY_IS_ERR(lit) ? ray_list_new(2) : lit;
             if (out && !RAY_IS_ERR(out)) out = ray_list_append_take(out, el[0]);
             if (out && !RAY_IS_ERR(out)) out = ray_list_append_take(out, lit);
@@ -43193,7 +43210,7 @@ static ray_t* select_plan_column_free_aggs(ray_t* dict, ray_t* tbl) {
                 if (q) ray_release(q);
             } else {
                 ray_release(val);
-                out = agg && !RAY_IS_ERR(agg) ? query_value_const(agg, tbl, keys) : agg;
+                out = agg && !RAY_IS_ERR(agg) ? query_value_const(agg, tbl, keys, dict_get(dict, "by")) : agg;
             }
         }
         if (!out || RAY_IS_ERR(out)) { if (engine) ray_release(engine); return out ? out : ray_error("oom", NULL); }
