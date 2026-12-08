@@ -23,12 +23,17 @@
 
 #include "runtime.h"
 #include "core/platform.h"   /* ray_file_writeback_errors — the writeback thread joined */
+#include "core/ipc.h"       /* ray_ipc_settings_reset */
+#include "core/qlog.h"      /* ray_qlog_reset */
 #include "core/profile.h"   /* g_ray_profile rings — dropped on destroy */
 #include "mem/heap.h"
 #include "mem/sys.h"
 #include "table/sym.h"
 #include "ops/idxop.h"     /* ray_idx_lazy_clear — the lazy hash cache */
 #include "ops/internal.h"  /* ray_dict_cd_runtime_gone — the group-by DICT code stash */
+#include "app/repl.h"      /* ray_repl_runtime_end */
+#include "store/enccol.h"  /* ray_enccol_runtime_end */
+#include "store/journal.h" /* ray_journal_runtime_end */
 #include "store/part.h"
 #include <stdarg.h>
 #include <stdatomic.h>
@@ -569,6 +574,18 @@ int64_t ray_vec_get_sym_id(ray_t* vec, int64_t idx) {
 void ray_runtime_destroy(ray_runtime_t* rt) {
     if (!rt) return;
 
+    /* What a builtin set in this runtime ends with it (#2341): the next one
+     * starts from the defaults, with no journal open and no interrupt
+     * pending.  The journal may hold an error object, so it goes before the
+     * heap. */
+    ray_journal_runtime_end();
+    ray_ipc_settings_reset();
+    ray_qlog_reset();
+    ray_join_set_par_min(RAY_JOIN_PAR_MIN_DEFAULT);
+    ray_clear_interrupt();
+    ray_repl_runtime_end();
+    ray_idx_uses_reset();
+
     /* The lazy hash cache holds column references: release them while the
      * heap and the globals that share those columns are still alive. */
     ray_idx_lazy_clear();
@@ -608,6 +625,7 @@ void ray_runtime_destroy(ray_runtime_t* rt) {
 
     ray_parted_cache_clear();
     ray_sym_destroy();
+    ray_enccol_runtime_end();
     ray_heap_destroy();
 
     /* the writebacks the runtime handed over served, their thread joined */

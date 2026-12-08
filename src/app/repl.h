@@ -61,6 +61,9 @@ const char* ray_repl_remote_addr(void);
 
 ray_t* ray_repl_connect_fn(ray_t* host_port_str);
 ray_t* ray_repl_disconnect_fn(ray_t** args, int64_t n);
+/* At ray_runtime_destroy: the session is forgotten.  Its connection ended
+ * with the poll, and the next poll gives the handle's number out again. */
+void ray_repl_runtime_end(void);
 ray_t* ray_repl_complete_fn(ray_t* prefix_str);
 
 #endif /* RAY_IO_REPL_H */

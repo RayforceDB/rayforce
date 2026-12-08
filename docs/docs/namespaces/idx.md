@@ -100,7 +100,7 @@ Signature: `(.idx.info table 'col)`. Describes a table column's on-disk format w
 
 Signature: `(.idx.uses t)`. Returns a dict from column name to the number of times an index on that column answered a query since the previous call, and resets the counts. Columns whose index was not used are left out, so the result is `{}` when nothing was used. `t` must be a table; anything else raises `type`.
 
-Counting is off until `.idx.uses` has been called once in the process, so the first call arms it and always returns `{}`. Use it to check that a workload really reaches the indexes you built, rather than assuming it does.
+Counting is off until `.idx.uses` has been called once in the runtime (for a server, the process), so the first call arms it and always returns `{}`. Use it to check that a workload really reaches the indexes you built, rather than assuming it does.
 
 ```lisp
 (set t (table [a b] (list (.idx.hash (til 100000)) (til 100000))))

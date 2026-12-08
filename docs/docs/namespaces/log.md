@@ -53,7 +53,7 @@ Signature: `(.log.status)`. Returns a dict describing the journal; read-only, an
 | Key | Type | Meaning |
 |---|---|---|
 | `open` | bool | a journal handle is present. Not proof of append health or durability: a failed append is not reflected here, and writes are also suppressed during replay |
-| `opened_ok` | bool | a journal was opened successfully at least once in this process; false after a failed first open, and after [`.log.purge`](#log-purge) |
+| `opened_ok` | bool | a journal was opened successfully at least once in this runtime; false after a failed first open, and after [`.log.purge`](#log-purge) |
 | `path` | string, or null | the last **successfully** opened log file (`<base>.log`); null if there was none |
 | `mode` | sym, or null | `'sync` or `'async` of that journal; null if there was none |
 | `bytes` | i64, or null | size of the active log in bytes; `0` when `open` is false, null if the size could not be read |
@@ -108,7 +108,7 @@ Errors: `type` (`flag` not an `i64`), `domain` (more than one argument).
 (.log.posts 0)    ;; => 0
 ```
 
-The switch belongs to the process, not to a journal: opening, closing, rolling or purging a journal leaves it as it is. Replay does not change it either: while a log replays, `.log.posts` only reads the switch, so a journaled `(.log.posts 1)` or `(.log.posts 0)` has no effect on recovery. `--log-posts` is applied after the `-l`/`-L` startup replay, so the server runs with what the flag says; without the flag the switch stays off.
+The switch belongs to the runtime (for a server, the process), not to a journal: opening, closing, rolling or purging a journal leaves it as it is. Replay does not change it either: while a log replays, `.log.posts` only reads the switch, so a journaled `(.log.posts 1)` or `(.log.posts 0)` has no effect on recovery. `--log-posts` is applied after the `-l`/`-L` startup replay, so the server runs with what the flag says; without the flag the switch stays off.
 
 **Off** (the default), the journal holds the sync requests and the `.log.write` entries, as it always has. An async request is evaluated without being journaled, so its effects are lost on recovery, and `.log.write` inside it appends an entry of its own.
 
@@ -233,7 +233,7 @@ Signature: `(.log.close)`. Flushes and closes the active journal. Returns null. 
 
 ## `.log.purge` { #log-purge }
 
-Signature: `(.log.purge)`. Closes the active journal (if open) and deletes its **entire** on-disk footprint: the active `<base>.log`, every rolled `<base>.<stamp>.log` archive, the `<base>.qdb` snapshot, a stray `<base>.qdb.tmp` and the `<base>.lk` lock file. It fails with `io` while another process has the journal open. Takes no path argument — it acts on the current journal, the same one `.log.open` / `.log.write` / `.log.close` operate on (the base survives `.log.close`, so purge works after a close). Returns null on success; errors with `domain` if no journal has been opened in this process. Best-effort delete: a missing file is not an error.
+Signature: `(.log.purge)`. Closes the active journal (if open) and deletes its **entire** on-disk footprint: the active `<base>.log`, every rolled `<base>.<stamp>.log` archive, the `<base>.qdb` snapshot, a stray `<base>.qdb.tmp` and the `<base>.lk` lock file. It fails with `io` while another process has the journal open. Takes no path argument — it acts on the current journal, the same one `.log.open` / `.log.write` / `.log.close` operate on (the base survives `.log.close`, so purge works after a close). Returns null on success; errors with `domain` if no journal has been opened in this runtime. Best-effort delete: a missing file is not an error.
 
 ```
 (.log.close)

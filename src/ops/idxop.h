@@ -310,6 +310,9 @@ void   ray_idx_note_use(const ray_t* col);
  * under the RAY_ENCCOL object itself. */
 void   ray_idx_note_use_enc(const ray_t* encv);
 ray_t* ray_idx_uses_fn(ray_t* tbl);
+/* Counting off and no counts (ray_runtime_destroy): they are kept by the
+ * address of a column's index. */
+void ray_idx_uses_reset(void);
 
 /* ===== Lazy in-memory HASH (index policy) =====
  *

@@ -51,7 +51,7 @@ uint64_t ray_idx_hits[IDX_SITE__N];
 #define IDX_USE_SLOTS 512
 static struct { const void* key; _Atomic uint64_t n; } g_idx_use[IDX_USE_SLOTS];
 static atomic_flag g_idx_use_lock = ATOMIC_FLAG_INIT;
-/* Counting is off until `.idx.uses` has been called once in the process, so
+/* Counting is off until `.idx.uses` has been called once in the runtime, so
  * a server that never asks pays one relaxed load per index use. */
 static atomic_bool g_idx_use_armed;
 
@@ -84,6 +84,13 @@ void ray_idx_note_use_enc(const ray_t* encv) {
         const ray_enccol_t* e = ray_enccol_of((ray_t*)encv);
         if (e) idx_use_add(e);
     }
+}
+
+void ray_idx_uses_reset(void) {
+    atomic_store_explicit(&g_idx_use_armed, false, memory_order_relaxed);
+    while (atomic_flag_test_and_set_explicit(&g_idx_use_lock, memory_order_acquire)) { }
+    memset(g_idx_use, 0, sizeof g_idx_use);
+    atomic_flag_clear_explicit(&g_idx_use_lock, memory_order_release);
 }
 
 static const void* lazy_use_key(const ray_t* col);   /* the lazy hash cache, below */

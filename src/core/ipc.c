@@ -1152,6 +1152,13 @@ static int g_xport_policy = RAY_IPC_XPORT_AUTO;
 
 int ray_ipc_xport_policy_get(void) { return g_xport_policy; }
 
+void ray_ipc_settings_reset(void)
+{
+    g_tx_limit_bytes  = RAY_IPC_TX_DEFAULT_BYTES;
+    g_tx_limit_frames = 0;
+    g_xport_policy    = RAY_IPC_XPORT_AUTO;
+}
+
 bool ray_ipc_xport_policy_set(int policy)
 {
     if (policy < RAY_IPC_XPORT_AUTO || policy > RAY_IPC_XPORT_RDMA) return false;

@@ -1095,7 +1095,17 @@ ray_t*  ray_dict_remove(ray_t* d, ray_t* key_atom);             /* COW; consumes
  * Single-runtime: only one ray_runtime_t may be live at a time in the
  * same process. Creating a second without destroying the first is
  * undefined.  Symbols, env, and builtins are process-global; the
- * runtime owns their lifetime. */
+ * runtime owns their lifetime.
+ *
+ * What a builtin set ends with the runtime too: .ipc.txlimit,
+ * .ipc.transport, .log.posts, .sys.join.par.min, .idx.uses, the query log
+ * and the profiler start from their defaults in the next runtime, which has
+ * no journal open, no .repl.connect session and no interrupt pending.  These
+ * belong to the process and carry over: rand's stream, guid's state and the
+ * random state HNSW indexes are built with, ray_heap_set_anon_watermark, the
+ * worker pool, ray_progress_set_callback, the environment variables
+ * .os.setenv sets, and the counters .sys.mem reports since process
+ * start. */
 
 typedef struct ray_runtime_s ray_runtime_t;
 
@@ -1136,8 +1146,8 @@ ray_runtime_t* ray_runtime_create_with_sym_err(const char* sym_path,
  *     table, saved with ray_sym_save (ray_runtime_create_with_sym): the
  *     saved ids are kept then.
  * A poll, and the connection handles that live in it, inbound or outbound,
- * end earlier: detach and destroy it before this call (Host-Driven Event
- * Loop API, below).
+ * end earlier: destroy the poll first.  Detach it, ray_poll_destroy, then
+ * this call (Host-Driven Event Loop API, below).
  *
  * Still valid afterwards: the static RAY_NULL_OBJ and RAY_OOM_OBJ; the
  * static texts of ray_err_code, ray_err_code_str, ray_error_usage,
@@ -1157,6 +1167,9 @@ void ray_runtime_destroy(ray_runtime_t* rt);
 typedef struct ray_poll ray_poll_t;
 
 ray_poll_t* ray_poll_create(void);
+/* Closes the poll's connections and listeners and drops its timers.  The
+ * order is: detach the poll (ray_runtime_set_poll(NULL)), ray_poll_destroy,
+ * then ray_runtime_destroy. */
 void        ray_poll_destroy(ray_poll_t* poll);
 
 /* Mark IPC evaluations on connections subsequently created by poll as

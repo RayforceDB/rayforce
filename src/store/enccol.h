@@ -331,6 +331,9 @@ void   ray_enccol_test_cache_drop_all(void);
  * (a request served from inside a statement's sync send) or a dispatch is in
  * flight, and without a watermark. */
 void   ray_enccol_cache_trim(void);
+/* At ray_runtime_destroy, before the heap goes: no column the host did not
+ * release stays on the trim's list. */
+void   ray_enccol_runtime_end(void);
 /* Bytes of the whole-column decodes currently kept ((.sys.mem) 'decode-cache-bytes). */
 int64_t ray_enccol_cache_bytes(void);
 
