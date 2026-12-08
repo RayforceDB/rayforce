@@ -1,0 +1,36 @@
+;; An aggregate's input that names a column may hold another number of
+;; values than the rows: an if whose condition is a vector of two gives two
+;; when neither takes the arm of the column.  The aggregate read a value at
+;; every row; it is the length error a vector of two is (#2404).
+(set t (table [n k f1] (list [1 2 3 0 7] [1 1 2 2 2] [1.5 2.5 0Nf 4.0 1.0])))
+(set f (fn [x] (fills (if (!= x 1) x f1))))
+(select {r: (sum (f [7 8])) from: t by: k}) !- length
+(select {r: (sum (fills (if (!= [7 8] 1) [7 8] f1))) from: t by: k}) !- length
+(select {r: (sum (fills [7 8])) from: t by: k}) !- length
+;; the other aggregates, the second input of a pair, the other running calls
+(select {r: (avg (f [7 8])) from: t by: k}) !- length
+(select {r: (max (f [7 8])) from: t by: k}) !- length
+(select {r: (first (f [7 8])) from: t by: k}) !- length
+(select {r: (last (f [7 8])) from: t by: k}) !- length
+(select {r: (med (f [7 8])) from: t by: k}) !- length
+(select {r: (dev (f [7 8])) from: t by: k}) !- length
+(select {r: (top (f [7 8]) 2) from: t by: k}) !- length
+(select {r: (wsum n (f [7 8])) from: t by: k}) !- length
+(select {r: (wsum (f [7 8]) n) from: t by: k}) !- length
+(select {r: (sum (sums (if (!= [7 8] 1) [7 8] n))) from: t by: k}) !- length
+(select {r: (sum (deltas (if (!= [7 8 9] 1) [7 8 9] n))) from: t by: k}) !- length
+;; two keys, a where:, several aggregates with no key
+(select {r: (sum (f [7 8])) from: t by: [k n]}) !- length
+(select {r: (sum (f [7 8])) from: t by: k where: (> n 0)}) !- length
+(select {r: (sum (f [7 8])) q: (max (f [7 8])) from: t}) !- length
+;; a vector of the table's length is read as its rows, one value is spread,
+;; a count reads no value, and over no rows nothing is read
+(at (select {r: (sum (f [7 8 9 1 2])) from: t by: k}) 'r) -- [15.0 15.0]
+(at (select {r: (sum (f [7])) from: t by: k}) 'r) -- [14.0 21.0]
+(at (select {r: (sum (f n)) from: t by: k}) 'r) -- [3.5 10.0]
+(at (select {r: (count (f [7 8])) from: t by: k}) 'r) -- [2 3]
+(count (select {r: (sum (f [7 8])) from: (select {from: t where: (> n 100)}) by: k})) -- 0
+;; over many rows
+(set b (table [n k f1] (list (til 100000) (% (til 100000) 7) (* 1.0 (til 100000)))))
+(select {r: (sum (f [7 8])) from: b by: k}) !- length
+(select {r: (sum (f [7 8])) from: b by: k where: (> n 99000)}) !- length
