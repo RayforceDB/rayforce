@@ -12,7 +12,9 @@
 (at (select {r: (sm (max x)) from: T by: k}) 'r) -- [2 6]
 (at (select {r: (sums (max x)) from: T by: k}) 'r) -- [2 6]
 (set rv reverse)
-(at (select {r: (rv (max x)) from: T by: k}) 'r) -- [4 2]
+;; reverse of each group's one value is that value, as the spelled call (#2150)
+(at (select {r: (rv (max x)) from: T by: k}) 'r) -- [2 4]
+(at (select {r: (reverse (max x)) from: T by: k}) 'r) -- [2 4]
 (set ac asc)
 (at (select {r: (ac (max x)) from: T by: k}) 'r) -- [2 4]
 (set lg lag)
