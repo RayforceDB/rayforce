@@ -6833,8 +6833,8 @@ static bool key_expr_pure(ray_t* expr, int depth, key_pure_ctx_t* ctx) {
  * memory (see below, where the rule is stated).  The inlining walk
  * (query_walk_impl) sets it too: an expansion it could not build is not
  * "left as written", whose call may answer otherwise (#2330).  Every entry
- * that plans or inlines (a select, an update, the count of a select)
- * clears it first and reads it last.
+ * that plans or inlines (a select, an update, the count of a select, a
+ * delete, an asof-join) clears it first and reads it last.
  *
  * The answer `r` of a query whose planning began with the flag `was`
  * (plan_oom_begin): oom, keeping nothing of `r`, when a probe ran out of
@@ -62572,6 +62572,7 @@ static ray_t* ray_asof_join_core(ray_t* keys_vec, ray_t* left_tbl, ray_t* right_
      * any preceding keys are equality (partition) keys. */
     ray_t* _bxk = NULL;
     keys_vec = unbox_vec_arg(keys_vec, &_bxk);
+    if (RAY_IS_ERR(keys_vec)) return keys_vec;
     if (!is_list(keys_vec) || ray_len(keys_vec) < 1) {
         if (_bxk) ray_release(_bxk);
         return ray_error("domain", "asof-join: keys must be a non-empty symbol list");
@@ -63320,10 +63321,15 @@ static ray_t* asof_carry_recompute(ray_t* qtab, ray_t* template,
         ray_t* cref = ray_sym(nm);
         ray_t* agg  = ray_list_new(2);
         if (!head || RAY_IS_ERR(head) || !cref || RAY_IS_ERR(cref) || !agg || RAY_IS_ERR(agg)) {
-            if (head && !RAY_IS_ERR(head)) ray_release(head);
-            if (cref && !RAY_IS_ERR(cref)) ray_release(cref);
-            build_err = (agg && RAY_IS_ERR(agg)) ? agg : ray_error("oom", NULL);
-            if (agg && !RAY_IS_ERR(agg)) ray_release(agg);
+            /* the first error raised, the others freed */
+            ray_t* part[3] = { head, cref, agg };
+            for (int p = 0; p < 3; p++) {
+                if (!part[p]) continue;
+                if (!RAY_IS_ERR(part[p])) ray_release(part[p]);
+                else if (!build_err) build_err = part[p];
+                else ray_error_free(part[p]);
+            }
+            if (!build_err) build_err = ray_error("oom", NULL);
             break;
         }
         agg->len = 2;
@@ -63430,6 +63436,10 @@ static ray_t* asof_join_run(ray_t** args, int64_t n) {
          * (AAPL,NASDAQ) carried quote. */
         ray_t* eqn_kbx = NULL;
         ray_t* eqn_kv  = unbox_vec_arg(keys_vec, &eqn_kbx);
+        if (RAY_IS_ERR(eqn_kv)) {
+            ray_release(lparted); ray_release(rparted); ray_release(keys_vec);
+            return eqn_kv;
+        }
         int64_t  n_eq_c  = (is_list(eqn_kv) && ray_len(eqn_kv) >= 1) ? ray_len(eqn_kv) - 1 : 0;
         ray_t*   eqn_hdr = NULL;
         int64_t* eq_names = (int64_t*)scratch_alloc(&eqn_hdr,

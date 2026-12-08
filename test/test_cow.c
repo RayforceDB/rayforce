@@ -1341,6 +1341,51 @@ static test_result_t test_cow_fold_fail(void) {
     PASS();
 }
 
+/* asof-join, flat and streamed a day at a time over parted tables: a
+ * failed allocation answers the join or raises oom, keeping nothing,
+ * whichever allocation it is (#2359). */
+static test_result_t test_cow_asof_join_fail(void) {
+    static const char* const setup[] = {
+        "(set La (table [s t p] (list ['a 'b 'a 'b] [1 2 3 4] [10 20 30 40])))",
+        "(set Ra (table [s t q] (list ['a 'a 'b 'b] [0 2 1 3] [5 6 7 8])))",
+    };
+    for (size_t i = 0; i < sizeof setup / sizeof *setup; i++) {
+        ray_t* r = ray_eval_str(setup[i]);
+        TEST_ASSERT(r && !RAY_IS_ERR(r), "setup");
+        ray_release(r);
+    }
+    static const char* const qs[] = {
+        "(asof-join [s t] La Ra)",
+        "(asof-join [t] La Ra)",
+    };
+    int bad = 0;
+    for (size_t i = 0; i < sizeof qs / sizeof *qs; i++) if (take_sweep_one(qs[i], false) <= 0) bad++;
+    /* the per-day streaming join of two parted tables */
+    const char* dir = ray_test_tmp("/tmp/rf_cow_asof");
+    (void)ray_test_rm_rf(dir);
+    static const char* const parts[] = {
+        "(.db.splayed.set \"%s/t/2024.01.01/t/\" (table [s t p] (list ['a 'b] [1 2] [10 20])))",
+        "(.db.splayed.set \"%s/t/2024.01.02/t/\" (table [s t p] (list ['a 'b] [3 4] [30 40])))",
+        "(.db.splayed.set \"%s/q/2024.01.01/q/\" (table [s t q] (list ['a 'b] [0 1] [5 6])))",
+        "(.db.splayed.set \"%s/q/2024.01.02/q/\" (table [s t q] (list ['a] [2] [7])))",
+        "(set Pl (.db.parted.get \"%s/t/\" 't))",
+        "(set Pr (.db.parted.get \"%s/q/\" 'q))",
+    };
+    for (size_t i = 0; i < sizeof parts / sizeof *parts; i++) {
+        char q[512];
+        snprintf(q, sizeof q, parts[i], dir);
+        ray_t* r = ray_eval_str(q);
+        TEST_ASSERT_FMT(r && !RAY_IS_ERR(r), "the parted tables are written");
+        ray_release(r);
+    }
+    if (take_sweep_one("(asof-join [s t] (select {from: Pl}) (select {from: Pr}))", false) <= 0) bad++;
+    ray_t* z = ray_eval_str("(do (set La 0) (set Ra 0) (set Pl 0) (set Pr 0))");
+    if (z && !RAY_IS_ERR(z)) ray_release(z);
+    (void)ray_test_rm_rf(dir);
+    TEST_ASSERT_FMT(bad == 0, "%d joins answered other than the answer or oom keeping nothing", bad);
+    PASS();
+}
+
 /* The consuming `_take` writes in the overwrite form (#1864), a site of
  * each file that has one and that a query reaches: on a failure the input
  * is released, never kept, and the answer is the answer or `oom`. */
@@ -1619,6 +1664,7 @@ const test_entry_t cow_entries[] = {
     { "cow/if_twin_fail", test_cow_if_twin_fail, cow_rt_setup, cow_rt_teardown },
     { "cow/fold_fail", test_cow_fold_fail, cow_rt_setup, cow_rt_teardown },
     { "cow/by_verb_fail", test_cow_by_verb_fail, cow_rt_setup, cow_rt_teardown },
+    { "cow/asof_join_fail", test_cow_asof_join_fail, cow_rt_setup, cow_rt_teardown },
     { "cow/plan_fail", test_cow_plan_fail, cow_rt_setup, cow_rt_teardown },
     { "cow/closure_fail", test_cow_closure_fail, cow_rt_setup, cow_rt_teardown },
     { "cow/plan_fail_write", test_cow_plan_fail_write, cow_rt_setup, cow_rt_teardown },
