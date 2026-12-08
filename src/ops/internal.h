@@ -83,6 +83,12 @@ bool ray_select_keys_alloc_fail_fired_for_test(void);
 extern int64_t ray_select_norows_raised_for_test;
 extern int64_t ray_select_norows_syms_for_test;   /* symbols those runs added */
 extern int64_t ray_select_norows_runs_for_test;   /* the runs over rows made */
+/* Test seam (query.c): how many names the planner may still make on this
+ * thread; the next one fails at 0.  Below 0: no limit.  And the names
+ * refused: past 100,000 the process stops, so a search that does not end
+ * at a refusal fails its test at once. */
+extern _Thread_local int64_t ray_plan_names_left_for_test;
+extern _Thread_local int64_t ray_plan_names_refused_for_test;
 /* Test seam (query.c): the where: masks evaluated to tell whether a
  * percentile or quantile of a membership under by: has rows to read. */
 extern int64_t ray_in_by_where_runs_for_test;
