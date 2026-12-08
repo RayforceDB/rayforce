@@ -500,7 +500,13 @@ int64_t  ray_heap_anon_peak(void);
  * for the calling thread: in a process that serves IPC on one thread
  * while another waits on a sync send, an interrupt requested meanwhile is
  * the waiting send's (it forwards it to its server), and a client's cancel
- * of a served request stops only that request. */
+ * of a served request stops only that request.  That pair is within the
+ * rule of one evaluating thread (ray_runtime_create) only as far as the
+ * wait goes: the waiting thread does not evaluate meanwhile.  It would
+ * evaluate a message the server it waits for sends besides the reply, and
+ * an .ipc.on.close hook if the connection ends.  So the server it waits for
+ * must send it nothing but the reply, no such hook may be set, the value
+ * sent must be materialised, and the two threads must use different polls. */
 
 void     ray_request_interrupt(void);
 void     ray_clear_interrupt(void);
@@ -1110,7 +1116,17 @@ ray_t*  ray_dict_remove(ray_t* d, ray_t* key_atom);             /* COW; consumes
 typedef struct ray_runtime_s ray_runtime_t;
 
 /* Create a runtime with an empty symbol table. argc/argv are forwarded
- * so embedders can hand off CLI flags; pass 0/NULL when not applicable. */
+ * so embedders can hand off CLI flags; pass 0/NULL when not applicable.
+ *
+ * One thread evaluates in a runtime at a time.  Evaluating is ray_eval_str,
+ * ray_select and the like, and also whatever runs Rayfall code for a
+ * caller: ray_poll_run and ray_poll_run_for (requests, hooks, timers);
+ * ray_poll_destroy, ray_ipc_close and ray_runtime_destroy with a poll still
+ * attached (close hooks); ray_ipc_connect and a sync send, which evaluate
+ * what the server sends meanwhile, and the close hook if the connection
+ * ends; and any send of a lazy value, which is evaluated first.  The
+ * engine's own worker threads are its affair.  Another thread may stop an
+ * evaluation with ray_request_interrupt. */
 ray_runtime_t* ray_runtime_create(int argc, char** argv);
 
 /* Create a runtime and pre-load the persisted symbol table at sym_path.

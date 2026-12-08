@@ -80,6 +80,19 @@ int main(int argc, char** argv) {
 }
 ```
 
+#### One evaluating thread
+
+One thread evaluates in a runtime at a time. Evaluating is `ray_eval_str`, `ray_select` and the like, and also whatever runs Rayfall code for a caller:
+
+- `ray_poll_run` and `ray_poll_run_for`, which serve requests, hooks and timers;
+- `ray_poll_destroy`, `ray_ipc_close`, and `ray_runtime_destroy` with a poll still attached, which run close hooks;
+- `ray_ipc_connect` and a sync send (`ray_ipc_send`), which evaluate what the server sends meanwhile, and the close hook if the connection ends;
+- any send of a lazy value, sync or async, which is evaluated first.
+
+The engine's own worker threads are its affair. Another thread may stop an evaluation with `ray_request_interrupt`.
+
+A process may serve IPC on one thread while another waits on a sync send only because the waiting thread does not evaluate meanwhile. The server it waits for must therefore send it nothing but the reply, no `.ipc.on.close` hook may be set (it would run on the waiting thread if the connection ended), the value sent must be materialised, and the two threads must use different polls. An interrupt requested during the wait is the waiting send's, which forwards it to its server; a client's cancel of a served request stops only that request.
+
 #### What ends with the runtime
 
 What a runtime gave out is valid until `ray_runtime_destroy`. Release everything before calling it. Afterwards the following are invalid, whatever their reference counts and whichever thread made or holds them, a copy kept in static or thread-local storage included:
