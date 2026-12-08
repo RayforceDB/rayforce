@@ -62287,6 +62287,8 @@ static bool join_i64_eq_key_supported(int8_t t) {
     }
 }
 
+static __attribute__((noinline)) ray_t* window_join_tables_first(ray_t* left_tbl, ray_t* right_tbl,
+                                                                 ray_t* eq_keys, ray_t* time_sym);
 static ray_t* window_join_impl(ray_t** args, int64_t n, int mode) {
     if (n < 4) return ray_error("domain", "window-join: expects keys, intervals, left and right tables, got %lld args", (long long)n);
 
@@ -62901,11 +62903,17 @@ static ray_t* window_join_impl(ray_t** args, int64_t n, int mode) {
         return result;
     }
 
-    ray_t* left_tbl  = eargs[0];
-    ray_t* right_tbl = eargs[1];
-    ray_t* eq_keys   = eargs[2];
-    ray_t* time_sym  = eargs[3];
+    /* (window-join left right eq-keys 'time): the evaluated arguments are
+     * released whatever the join answers */
+    ray_t* res = window_join_tables_first(eargs[0], eargs[1], eargs[2], eargs[3]);
+    for (int i = 0; i < 4; i++) ray_release(eargs[i]);
+    return res;
+}
 
+/* The two-tables-first form, its arguments borrowed.  Not inlined, so that
+ * the other form's code in window_join_impl is laid out as it was. */
+static __attribute__((noinline)) ray_t* window_join_tables_first(ray_t* left_tbl, ray_t* right_tbl,
+                                                                 ray_t* eq_keys, ray_t* time_sym) {
     if (left_tbl->type != RAY_TABLE || right_tbl->type != RAY_TABLE)
         return ray_error("type", "window-join: both operands must be tables, got %s and %s",
                          ray_type_name(left_tbl->type), ray_type_name(right_tbl->type));
@@ -62916,6 +62924,7 @@ static ray_t* window_join_impl(ray_t** args, int64_t n, int mode) {
     ray_t** eq_elems = NULL;
     ray_t* _bxeq = NULL;
     eq_keys = unbox_vec_arg(eq_keys, &_bxeq);
+    if (RAY_IS_ERR(eq_keys)) return eq_keys;
     if (is_list(eq_keys)) {
         n_eq = ray_len(eq_keys);
         eq_elems = (ray_t**)ray_data(eq_keys);

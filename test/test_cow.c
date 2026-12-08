@@ -1393,6 +1393,67 @@ static test_result_t test_cow_asof_join_fail(void) {
     PASS();
 }
 
+/* A window join written two tables first, (window-join left right keys
+ * 'time), frees its evaluated arguments: rounds that make the tables, join
+ * them and drop them keep no bytes, whether the join answers or raises,
+ * and a failed allocation answers the join or raises oom. */
+static int64_t wj_round_net(const char* q) {
+    ray_heap_gc();
+    if (!ray_mem_trace_begin()) return -1;
+    ray_clear_error_trace();
+    ray_raise_clear();
+    ray_t* r = ray_eval_str(
+        "(do (set Wt (table [s t p] (list [1 1 2] [100 200 300] [10 20 30])))"
+        " (set Wq (table [s t b] (list [1 1 2] [50 150 250] [5 15 25]))))");
+    if (r && RAY_IS_ERR(r)) ray_error_free(r); else if (r) ray_release(r);
+    r = ray_eval_str(q);
+    if (r && RAY_IS_ERR(r)) ray_error_free(r); else if (r) ray_release(r);
+    r = ray_eval_str("(do (set Wt 0) (set Wq 0))");
+    if (r && RAY_IS_ERR(r)) ray_error_free(r); else if (r) ray_release(r);
+    ray_clear_error_trace();
+    ray_heap_gc();
+    ray_mem_trace_t tr = {0};
+    ray_mem_trace_end(&tr);
+    return (int64_t)tr.net_bytes;
+}
+
+static test_result_t test_cow_window_join_tables_first(void) {
+    static const char* const qs[] = {
+        "(window-join Wt Wq ['s] 't)",
+        "(window-join Wt Wq (list 's) 't)",
+        "(window-join Wt Wq [] 't)",
+        "(window-join Wt 1 ['s] 't)",         /* type: not a table */
+        "(window-join Wt Wq ['s] 1)",         /* type: time key */
+        "(window-join Wt Wq (list 1) 't)",    /* type: equality key */
+        "(window-join Wt Wq ['z] 't)",        /* nyi: no such column */
+    };
+    int bad = 0;
+    for (size_t i = 0; i < sizeof qs / sizeof *qs; i++) {
+        (void)wj_round_net(qs[i]);   /* warms what a round caches */
+        for (int k = 0; k < 3; k++) {
+            int64_t net = wj_round_net(qs[i]);
+            if (net != 0) { fprintf(stderr, "  %s: %lld bytes kept\n", qs[i], (long long)net); bad++; break; }
+        }
+    }
+    /* the answer: each trade's prevailing quote */
+    ray_t* r = ray_eval_str(
+        "(do (set Wt (table [s t p] (list [1 1 2] [100 200 300] [10 20 30])))"
+        " (set Wq (table [s t b] (list [1 1 2] [50 150 250] [5 15 25])))"
+        " (at (window-join Wt Wq ['s] 't) 'b))");
+    ray_t* f = r && !RAY_IS_ERR(r) ? ray_fmt(r, 1) : NULL;
+    bool same = f && !RAY_IS_ERR(f) && ray_str_len(f) == 9 && memcmp(ray_str_ptr(f), "[5 15 25]", 9) == 0;
+    if (!same && f && !RAY_IS_ERR(f)) fprintf(stderr, "  answer: %.*s\n", (int)ray_str_len(f), ray_str_ptr(f));
+    if (f && RAY_IS_ERR(f)) ray_error_free(f); else if (f) ray_release(f);
+    if (r && RAY_IS_ERR(r)) ray_error_free(r); else if (r) ray_release(r);
+    /* and under each failed allocation: the answer or oom, keeping nothing */
+    if (take_sweep_one("(window-join Wt Wq ['s] 't)", false) <= 0) bad++;
+    ray_t* z = ray_eval_str("(do (set Wt 0) (set Wq 0))");
+    if (z && !RAY_IS_ERR(z)) ray_release(z);
+    TEST_ASSERT_FMT(same, "the join answers each trade's prevailing quote");
+    TEST_ASSERT_FMT(bad == 0, "%d window joins kept bytes or raised other than oom", bad);
+    PASS();
+}
+
 /* The consuming `_take` writes in the overwrite form (#1864), a site of
  * each file that has one and that a query reaches: on a failure the input
  * is released, never kept, and the answer is the answer or `oom`. */
@@ -1672,6 +1733,7 @@ const test_entry_t cow_entries[] = {
     { "cow/fold_fail", test_cow_fold_fail, cow_rt_setup, cow_rt_teardown },
     { "cow/by_verb_fail", test_cow_by_verb_fail, cow_rt_setup, cow_rt_teardown },
     { "cow/asof_join_fail", test_cow_asof_join_fail, cow_rt_setup, cow_rt_teardown },
+    { "cow/window_join_tables_first", test_cow_window_join_tables_first, cow_rt_setup, cow_rt_teardown },
     { "cow/plan_fail", test_cow_plan_fail, cow_rt_setup, cow_rt_teardown },
     { "cow/closure_fail", test_cow_closure_fail, cow_rt_setup, cow_rt_teardown },
     { "cow/plan_fail_write", test_cow_plan_fail_write, cow_rt_setup, cow_rt_teardown },
