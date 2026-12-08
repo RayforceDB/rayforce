@@ -1935,6 +1935,33 @@ static bool list_minmax_mix(ray_t* v) {
     return ((seen & 2) && (seen & 13)) || ((seen & 4) && (seen & 8));
 }
 
+/* The symbol of a name the planner makes for a column or a local of its
+ * own, -1 when out of memory.  Made in the run of a query over no rows too,
+ * which adds no other symbol (ray_sym_freeze): the names are the same few
+ * for every query, and the query over rows makes them.  A caller that looks
+ * for a name nothing has must stop at -1. */
+#ifdef DEBUG
+_Thread_local int64_t ray_plan_names_left_for_test = -1;
+_Thread_local int64_t ray_plan_names_refused_for_test;
+static int64_t plan_name_refused(void) {
+    if (++ray_plan_names_refused_for_test > 100000) abort();
+    return -1;
+}
+#endif
+static __attribute__((noinline)) int64_t plan_name_intern(const char* name, int len) {
+#ifdef DEBUG
+    if (ray_plan_names_left_for_test == 0) return plan_name_refused();
+    if (ray_plan_names_left_for_test > 0) ray_plan_names_left_for_test--;
+#endif
+    bool was = ray_sym_freeze(false);
+    int64_t id = ray_sym_intern(name, (size_t)len);
+    ray_sym_freeze(was);
+#ifdef DEBUG
+    if (id < 0) return plan_name_refused();
+#endif
+    return id;
+}
+
 /* Column presence by name, from metadata: an encoded column stays encoded. */
 static bool tbl_has_col(ray_t* tbl, int64_t sym) {
     ray_col_meta_t m;
@@ -6985,7 +7012,8 @@ static ray_t* query_inline_source_col(query_inline_scope_t* scope, ray_t* col) {
     int64_t id;
     do {
         int len = snprintf(name, sizeof name, "__query_source_%d", scope->next++);
-        id = ray_sym_intern(name, len);
+        id = plan_name_intern(name, len);
+        if (id < 0) { g_plan_oom = true; return NULL; }
     } while (ray_table_has_col(scope->table, id) || ray_env_get(id));
     if (!scope->owned) { ray_retain(scope->table); scope->owned = true; }
     scope->table = ray_table_add_col(scope->table, id, col);
@@ -8433,7 +8461,8 @@ static int64_t split_hidden_id(ray_t* tbl, int kind, int64_t k) {
     for (int64_t j = k;; j += 64) {
         char buf[32];
         int bn = snprintf(buf, sizeof buf, kind == SPLIT_HIDDEN_HA ? "__ha %lld" : "__hb %lld", (long long)j);
-        int64_t id = ray_sym_intern(buf, (size_t)bn);
+        int64_t id = plan_name_intern(buf, bn);
+        if (id < 0) { g_plan_oom = true; return id; }
         if (tbl && tbl->type == RAY_TABLE && tbl_has_col(tbl, id)) continue;
         if (split_query && expr_holds_sym(split_query, id, 0)) continue;
         bool given = false;
@@ -19615,7 +19644,8 @@ static ray_t* nonagg_hoist_if(ray_t* e, if_hoist_t* h, int depth) {
         while (sym < 0) {
             char nm[32];
             int ln = snprintf(nm, sizeof nm, "#ifcol%lld", (long long)h->next++);
-            int64_t cand = ray_sym_intern(nm, (size_t)ln);
+            int64_t cand = plan_name_intern(nm, ln);
+            if (cand < 0) { ray_release(v); return ray_error("oom", NULL); }
             if (!tbl_has_col(h->tbl, cand)) sym = cand;
         }
         if (!h->out) { ray_retain(h->tbl); h->out = h->tbl; }
@@ -21573,7 +21603,8 @@ static ray_t* rw_eval_call(ray_t* e, rw_ctx_t* c, int depth) {
             if (RAY_IS_ERR(v)) { out = v; break; }
             char nm[32];
             int ln = snprintf(nm, sizeof nm, "#if%lld", (long long)c->next++);
-            int64_t s = ray_sym_intern(nm, (size_t)ln);
+            int64_t s = plan_name_intern(nm, ln);
+            if (s < 0) { ray_release(v); out = ray_error("oom", NULL); break; }
             /* one value, as the planner gives an `if` of a one-value
              * condition: read as the arm it takes if the call raises
              * length (below), over one row too, where (til 4) beside it
@@ -28913,8 +28944,9 @@ static ray_t* try_temporal_group_materialize(ray_t* dict, ray_t* tbl, unsigned p
             char name[48]; int64_t sym;
             do {
                 int len = snprintf(name, sizeof(name), "_temporal_agg_%u", seq++);
-                sym = ray_sym_intern(name, (size_t)len);
-            } while (tbl_has_col(extended, sym));
+                sym = plan_name_intern(name, len);
+            } while (sym >= 0 && tbl_has_col(extended, sym));
+            if (sym < 0) { ray_release(value); ray_release(extended); extended = ray_error("oom", NULL); MAT_CHECK(extended); }
             extended = ray_table_add_col(extended, sym, value); ray_release(value);
             MAT_CHECK(extended);
             if (!replacement) {
@@ -31873,7 +31905,8 @@ static ray_t* hoist_do_expr(ray_t* e, hoist_ctx_t* c, int depth) {
             }
             char nm[40];
             int ln = snprintf(nm, sizeof nm, "#do%lld", (long long)(*c->next)++);
-            int64_t hid = ray_sym_intern(nm, (size_t)ln);
+            int64_t hid = plan_name_intern(nm, ln);
+            if (hid < 0) { err = ray_error("oom", NULL); break; }
             bool as_col = c->cols && brows[k] == 1 && (ray_is_vec(v) || v->type == RAY_LIST) &&
                           ray_len(v) == (c->kept_only && c->idx ? ray_table_nrows(*c->cols)
                                                                  : ray_table_nrows(c->tbl)) &&
@@ -38141,7 +38174,8 @@ static ray_t* verb_bind(verb_out_t* x, ray_t* v, int kind) {
     do {
         char buf[32];
         int n = snprintf(buf, sizeof buf, "__hr %d", x->k++);
-        id = ray_sym_intern(buf, (size_t)n);
+        id = plan_name_intern(buf, n);
+        if (id < 0) { ray_release(v); x->err = ray_error("oom", NULL); return NULL; }
     } while (tbl_has_col(x->result, id) || expr_holds_sym(x->rw, id, 0));
     x->vals = ray_list_append_take(x->vals, v);
     x->oom |= !x->vals || RAY_IS_ERR(x->vals);   /* not read again: every later call is oom */
@@ -39582,7 +39616,7 @@ static int64_t closure_line_col(ray_t* v, closure_line_t* c, ray_t** err) {
     for (int64_t k = 0; name < 0; k++) {
         char buf[32];
         int bn = snprintf(buf, sizeof buf, "__rg %lld", (long long)k);
-        name = ray_sym_intern(buf, (size_t)bn);
+        name = plan_name_intern(buf, bn);
         if (name < 0) { *err = ray_error("oom", NULL); return -1; }
         if (tbl_has_col(c->base, name)) name = -1;
     }
@@ -40701,7 +40735,8 @@ static ray_t* query_hoist_running(ray_t* e, run_hoist_t* h, int depth) {
         while (s < 0) {
             char nm[32];
             int ln = snprintf(nm, sizeof nm, "#run%lld", (long long)h->next++);
-            int64_t c = ray_sym_intern(nm, (size_t)ln);
+            int64_t c = plan_name_intern(nm, ln);
+            if (c < 0) return ray_error("oom", NULL);
             bool used = tbl_has_col(h->src, c);
             for (int64_t j = 0; h->keys && j < h->keys->len && !used; j++)
                 used = sym_cell_runtime_id(h->keys, j) == c;
@@ -53900,9 +53935,10 @@ static ray_t* update_kept_row_globals(ray_t* src, ray_t* x, ray_t** x_out) {
         for (int64_t j = i;; j += 16) {
             char buf[32];
             int bn = snprintf(buf, sizeof buf, "__rg %lld", (long long)j);
-            names[i] = ray_sym_intern(buf, (size_t)bn);
-            if (!tbl_has_col(base, names[i]) && !expr_holds_sym(x, names[i], 0)) break;
+            names[i] = plan_name_intern(buf, bn);
+            if (names[i] < 0 || (!tbl_has_col(base, names[i]) && !expr_holds_sym(x, names[i], 0))) break;
         }
+        if (names[i] < 0) { ray_release(base); base = ray_error("oom", NULL); break; }
         base = ray_table_add_col(base, names[i], rg[i]);
     }
     if (!base || RAY_IS_ERR(base)) {

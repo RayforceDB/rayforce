@@ -4701,6 +4701,58 @@ static test_result_t test_eval_empty_quiet_vs_run(void) {
     PASS();
 }
 
+/* Each query over no rows, or under a where: that keeps none, returns,
+ * asking the planner for at most NAMES names: it answers, or raises the
+ * code given.  The table has had no query over its rows before the first
+ * round.  Then each query, over rows too, with no name to be had, or the
+ * second or third refused: it answers or raises. */
+static test_result_t test_eval_empty_query_returns(void) {
+    enum { NAMES = 64 };
+    ray_t* setup = ray_eval_str(
+        "(do (set _RT (table [s n m t] (list ['a 'b 'a 'b] [1 2 3 4] [5 6 7 8] "
+        "[10:00:00.000 10:01:00.000 10:02:00.000 10:03:00.000]))) (set _RV [1 2 3 4]) "
+        "(set _RD (fn [x] (do (let k (sums x)) (+ k 1)))) 0)");
+    TEST_ASSERT_FMT(setup && !RAY_IS_ERR(setup), "setup: %s", ray_error_msg());
+    ray_release(setup);
+    static const struct { const char* outs; const char* code; } cases[] = {
+        { "n: (sum n) r: (if (> (+ n 'q) 0) (sums n) 0)", "type" },
+        { "n: (sum n) r: (if (> n 0) (sums n) (sums n))", NULL },
+        { "n: (sum n) r: (if (> (+ n 'q) 0) (+ (last (sums n)) (last (msum 2 n))) 0)", "type" },
+        { "n: (sum n) r: (if (> n 0) (_RD n) (_RD n))", NULL },
+        { "r: (+ (sum (if (> n 2) n m)) (max (if (> m 6) m n)))", NULL },
+        { "r: (+ (do (let a (* n 2)) (sum a)) (do (let b (* m 2)) (sum b)))", NULL },
+        { "r: (+ (first (asc n)) (last (desc m)))", NULL },
+        { "r: (reverse (- (max n) (min n)))", NULL },
+        { "r: (list (max (+ t 1)) (min (+ t 2)))", NULL },
+        { "r: (+ (- (max n) (min n)) (- (max m) (min m)))", NULL },
+    };
+    static const char* const froms[] = { "from: (take _RT 0) by: s", "from: _RT by: s where: (> n 99)",
+                                         "from: _RT by: s", "from: _RT" };
+    static const int64_t lefts[] = { NAMES, 0, 1, 2 };
+    char q[256];
+    for (size_t l = 0; l < sizeof lefts / sizeof lefts[0]; l++)
+    for (size_t f = 0; f < (l ? 4 : 2); f++)
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        snprintf(q, sizeof q, "(select {%s %s})", cases[i].outs, froms[f]);
+        ray_plan_names_left_for_test = lefts[l];
+        ray_plan_names_refused_for_test = 0;
+        ray_t* r = ray_eval_str(q);
+        int64_t left = ray_plan_names_left_for_test;
+        ray_plan_names_left_for_test = -1;
+        TEST_ASSERT_FMT(r != NULL, "%s: no value", q);
+        char code[16] = "";
+        if (RAY_IS_ERR(r)) { snprintf(code, sizeof code, "%s", ray_err_code(r)); ray_error_free(r); }
+        else ray_release(r);
+        ray_error_clear();
+        if (l) continue;
+        TEST_ASSERT_FMT(left > 0, "%s: asked for %d names", q, NAMES);
+        TEST_ASSERT_FMT(strcmp(code, cases[i].code ? cases[i].code : "") == 0, "%s: %s", q, code[0] ? code : "answers");
+    }
+    ray_t* drop = ray_eval_str("(do (set _RT 0) (set _RV 0) (set _RD 0))");
+    if (drop && !RAY_IS_ERR(drop)) ray_release(drop);
+    PASS();
+}
+
 /* Under by: with a where:, only a percentile or quantile of a membership,
  * with a literal probability, asks whether the where: keeps a row (#2287):
  * its mask is evaluated once, no column gathered.  A query without one, a
@@ -18822,6 +18874,7 @@ const test_entry_t lang_entries[] = {
     { "lang/substr/float_bounds_out_of_range", test_substr_float_bounds_out_of_range, lang_setup, lang_teardown },
     { "lang/eval/empty_select_builtin_sweep", test_eval_empty_select_builtin_sweep, lang_setup, lang_teardown },
     { "lang/eval/empty_quiet_vs_run", test_eval_empty_quiet_vs_run, lang_setup, lang_teardown },
+    { "lang/eval/empty_query_returns", test_eval_empty_query_returns, lang_setup, lang_teardown },
     { "lang/eval/empty_if_builtin_sweep", test_eval_empty_if_builtin_sweep, lang_setup, lang_teardown },
     { "lang/eval/empty_if_arm_builtin_sweep", test_eval_empty_if_arm_builtin_sweep, lang_setup, lang_teardown },
     { "lang/eval/empty_vector_builtin_type_sweep", test_eval_empty_vector_builtin_type_sweep, lang_setup, lang_teardown },
