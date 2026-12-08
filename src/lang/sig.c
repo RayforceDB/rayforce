@@ -251,7 +251,7 @@ static const ray_sig_entry_t sigs[] = {
      "Smallest N elements (ascending); a `LIST` of atoms of one numeric or temporal type as its vector"},
     {"take", "(take <collection: vector, list, str, dict or table> <count: int, or a [start amount] range>)",
      "Take first N elements (negative N takes from end); past the length it cycles"},
-    /* docs:  (`select … take:` stops at the table's length). A float or boolean count is a `type` error, as for `drop`. A parted table handle (`.db.parted.get`) is taken as its flat table: the same rows `(at table (til n))` returns, cycling past the row count */
+    /* docs:  (`select … take:` stops at the table's length). A float or boolean count is a `type` error, as for `drop`. A parted table handle (`.db.parted.get`) is taken as its flat table: the same rows `(at table (til n))` returns, cycling past the row count. From a table without rows, a count fills each column, a `LIST` column beside others with nulls */
     {"drop", "(drop <collection: vector, list, str, dict or table> <count: int>)",
      "Drop first N elements (negative N drops from end)"},
     {"rotate", "(rotate <collection: vector, list, str, dict or table> <count: int>)",

@@ -1,0 +1,25 @@
+;; take of a count from a table without rows: every column of the result has
+;; that many rows, a LIST column nulls beside the other columns' fill
+(set t (table [k l s y d] (list [2 7] (list [1 2] 'b) ["a" "bb"] ['p 'q] [2024.01.01 2024.01.02])))
+(set e (take t 0))
+(set rows (fn [x] (distinct (map count (value x)))))
+(rows (take e 3)) -- [3]
+(rows (take e -4)) -- [4]
+(at (take e 3) 'k) -- [0 0 0]
+(at (take e 3) 'l) -- (list null null null)
+(at (take e -2) 'l) -- (list null null)
+(at (take e 2) 's) -- ["" ""]
+(reverse (take e 3)) -- (take e 3)
+(count (concat (take e 3) t)) -- 5
+;; the LIST column first, two of them, and a table cut by where:
+(set e2 (select {l: l m: l k: k from: t where: (> k 99)}))
+(rows (take e2 3)) -- [3]
+(count (take e2 3)) -- 3
+(at (take e2 3) 'm) -- (list null null null)
+;; unchanged: no rows asked for, a range, LIST columns alone, a list
+(rows (take e 0)) -- [0]
+(rows (take e [0 3])) -- [0]
+(count (take (select {l: l from: e}) 3)) -- 0
+(take (list) 3) -- (list)
+;; with rows the take cycles
+(at (take t 3) 'l) -- (list [1 2] 'b [1 2])
