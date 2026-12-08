@@ -5154,6 +5154,16 @@ typedef struct key_pure_ctx {
 
 enum { KEY_PURE_MAX_BIND = 32 };
 
+/* The planner walks a query's expressions with recursion per level and
+ * no error path, and an expression can be built at run time nested
+ * arbitrarily deep (a dict passed to `select` through `eval`): a query
+ * nested deeper than text can be (the parser's 1024 levels) is refused
+ * (query_too_deep), so no walk ever meets one (#1591).  The walks that
+ * decide a membership (in, not-in) read the query's text to this depth, so
+ * how deep an atom is nested never changes its answer (#2176); a lambda's
+ * body they follow is bounded by the lambdas on the way, not by depth. */
+#define QUERY_MAX_NEST 1024
+
 static bool key_expr_pure(ray_t* expr, int depth, key_pure_ctx_t* ctx);
 
 static bool key_pure_form(int64_t id) {
@@ -5291,6 +5301,7 @@ static bool key_lambda_call_pure(ray_t* lam, ray_t** args, int64_t nargs, int de
     key_pure_ctx_t ctx = { LAMBDA_CLOSURE(lam), binds, 0, 0 };
     if (!key_bind_params(LAMBDA_PARAMS(lam), args, nargs, KB_UNKNOWN, caller, &ctx)) return false;
     ray_t** es = ray_data(body);
+    if (depth < 0) depth = 0;   /* query_text_effect_free: out of the query's text */
     for (int64_t i = 0; i < body->len; i++)
         if (!key_expr_pure(es[i], depth + 1, &ctx)) return false;
     return true;
@@ -5307,6 +5318,7 @@ static bool key_literal_call_kind(ray_t* lit, ray_t** args, int64_t nargs, uint8
     key_pure_ctx_t ctx = { outer->closure, binds, outer->n, 0 };
     for (int i = 0; i < outer->n; i++) binds[i] = outer->binds[i];
     if (!key_bind_params(le[1], args, nargs, kind, outer, &ctx)) return false;
+    if (depth < 0) depth = 0;   /* as in key_lambda_call_pure */
     for (int64_t i = 2; i < lit->len; i++)
         if (!key_expr_pure(le[i], depth + 1, &ctx)) return false;
     return true;
@@ -6449,6 +6461,16 @@ static bool query_expr_effect_free(ray_t* expr) {
     key_bind_t binds[KEY_PURE_MAX_BIND];
     key_pure_ctx_t ctx = { NULL, binds, 0, 0 };
     return key_expr_pure(expr, 0, &ctx);
+}
+
+/* query_expr_effect_free, the query's own text read to the depth a query
+ * may nest (QUERY_MAX_NEST) and the bodies it calls as deep as before: the
+ * walk counts up from below zero, and entering a lambda's body starts it
+ * at zero (#2176). */
+static bool query_text_effect_free(ray_t* expr) {
+    key_bind_t binds[KEY_PURE_MAX_BIND];
+    key_pure_ctx_t ctx = { NULL, binds, 0, 0 };
+    return key_expr_pure(expr, -QUERY_MAX_NEST, &ctx);
 }
 
 /* query_expr_effect_free for a probe of a query over no rows (#2052): a
@@ -8451,6 +8473,7 @@ static bool qt_agg_atom(ray_t* e, const qt_ctx_t* c) {
  * bit c->in_mask sets (in_head_gate_mask): a query that names neither in,
  * not-in, a global lambda nor apply looks up no head. */
 static bool query_text_scan_in3(ray_t* e, qt_ctx_t* c, int depth);
+static void query_text_scan_deep(ray_t* e, qt_ctx_t* c);
 static bool query_text_scan(ray_t* e, qt_ctx_t* c, int depth) {
     ray_t** es = (ray_t**)ray_data(e);
     int64_t n = e->len;
@@ -8465,9 +8488,9 @@ static bool query_text_scan(ray_t* e, qt_ctx_t* c, int depth) {
             if (n == 3 && ((in_atom_gate_mask() >> b) & 1)) return query_text_scan_in3(e, c, depth);
             if (__builtin_expect(in_call_gate(h->i64), 0)) qt_named(e, c);
         }
-    } else if (h && h->type == RAY_LIST && depth <= 32) {
+    } else if (h && h->type == RAY_LIST) {
         c->seen |= QT_LIST_CALL;
-        if (c->want & QT_LIST_HEAD) qt_list_head(h, c);
+        if ((c->want & QT_LIST_HEAD) && depth <= 32) qt_list_head(h, c);
         if ((c->want & QT_IN_LAMBDA) && qt_in_lambda(h, c->tbl)) qt_saw(c, QT_IN_LAMBDA);
     }
     bool cols = false;
@@ -8476,12 +8499,25 @@ static bool query_text_scan(ray_t* e, qt_ctx_t* c, int depth) {
         if (!x) continue;
         if (x->type == -RAY_SYM) {
             for (int64_t k = 0; k < c->nc && !cols; k++) cols = c->ids[k] == x->i64;
-        } else if (x->type == RAY_LIST && !(x->attrs & ATTR_QUOTED) && x->len > 0 && depth < 64) {
-            cols |= query_text_scan(x, c, depth + 1);
+        } else if (x->type == RAY_LIST && !(x->attrs & ATTR_QUOTED) && x->len > 0) {
+            if (RAY_LIKELY(depth < 64)) cols |= query_text_scan(x, c, depth + 1);
+            else query_text_scan_deep(x, c);
         }
     }
     if (!cols && (c->want & QT_FREE_AGG) && n >= 2 && h) qt_free_agg(e, c);
     return cols;
+}
+
+/* The call `e` past the depth query_text_scan reads: only the bits of in
+ * and not-in are asked after, so the depth of a membership changes nothing
+ * (#2176) and the other passes see what they saw. */
+__attribute__((noinline, cold))
+static void query_text_scan_deep(ray_t* e, qt_ctx_t* c) {
+    unsigned in = QT_IN_ATOM | QT_IN_LAMBDA, want = c->want;
+    if (!(want & in)) return;
+    c->want = want & in;
+    (void)query_text_scan(e, c, 0);
+    c->want = (want & ~in) | (c->want & in);
 }
 
 /* query_text_scan of the call `e` of three, its head a name whose bit
@@ -8497,8 +8533,9 @@ static bool query_text_scan_in3(ray_t* e, qt_ctx_t* c, int depth) {
         if (!x) continue;
         if (x->type == -RAY_SYM) {
             for (int64_t k = 0; k < c->nc && !cols; k++) cols = c->ids[k] == x->i64;
-        } else if (x->type == RAY_LIST && !(x->attrs & ATTR_QUOTED) && x->len > 0 && depth < 64) {
-            cols |= query_text_scan(x, c, depth + 1);
+        } else if (x->type == RAY_LIST && !(x->attrs & ATTR_QUOTED) && x->len > 0) {
+            if (RAY_LIKELY(depth < 64)) cols |= query_text_scan(x, c, depth + 1);
+            else query_text_scan_deep(x, c);
         }
         if (i == 1 && h->i64 != c->no_in && (!cols || x->type == RAY_LIST) && es[2] &&
             (es[2]->type == -RAY_SYM || es[2]->type == RAY_LIST)) {
@@ -24284,7 +24321,7 @@ static ray_t* scalar_atom_rows(ray_t* a, int64_t nrows) {
  * 'b)` included, which the per-row pass feeds one cell. */
 static bool scalar_edge_src_builtin(ray_t* e, ray_t* tbl, int depth) {
     if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len == 0) return true;
-    if (depth > 32) return false;
+    if (depth > QUERY_MAX_NEST) return false;   /* 32 levels when begun at QUERY_MAX_NEST - 32 */
     ray_t** es = (ray_t**)ray_data(e);
     if (!rw_if_kind(e, tbl)) {
         ray_t* h = es[0];
@@ -24316,6 +24353,42 @@ static bool scalar_edge_src_builtin(ray_t* e, ray_t* tbl, int depth) {
     return true;
 }
 
+static int query_running_call_kind_in(ray_t* e, ray_t* tbl, bool grouped, bool inplace);
+/* Does `e` hold a running call (sums, prior, ...)?  Under where: one reads
+ * the whole table only when query_hoist_running takes it, and that walk
+ * gives up by depth (32 levels to the call, 16 in it).  So every walk that
+ * #2176 reads deeper asks this one test, and keeps an expression that holds
+ * one to the limits there were. */
+static bool query_running_builtin(const ray_t* fn);
+static bool expr_holds_running_in(ray_t* e, ray_t* tbl, int fns) {
+    if (!e) return false;
+    if (e->type == -RAY_SYM && !(e->attrs & ATTR_QUOTED)) {        /* a helper, or a builtin handed on */
+        if (query_head_col_hides(tbl, e->i64)) return false;
+        e = ray_env_get_head(e->i64);
+        if (!e || e->type == -RAY_SYM || e->type == RAY_LIST) return false;
+    }
+    if (e->type == RAY_LAMBDA) {
+        ray_t* b = QBODY(e);
+        if (fns == 8 || !b || b->type != RAY_LIST) return true;    /* recursion too */
+        for (int64_t i = 0; i < b->len; i++)
+            if (expr_holds_running_in(((ray_t**)ray_data(b))[i], tbl, fns + 1)) return true;
+        return false;
+    }
+    if (e->type != RAY_LIST) return query_running_builtin(e);
+    if ((e->attrs & ATTR_QUOTED) || e->len == 0) return false;
+    if (query_running_call_kind_in(e, tbl, false, true) > 0) return true;
+    ray_t** es = (ray_t**)ray_data(e);
+    if (walk_head_form(es[0]) == (const void*)ray_quote_fn) return false;
+    for (int64_t i = 0; i < e->len; i++) if (expr_holds_running_in(es[i], tbl, fns)) return true;
+    return false;
+}
+static bool expr_holds_running(ray_t* e, ray_t* tbl) { return expr_holds_running_in(e, tbl, 0); }
+/* May an expression past those limits be read as one within them: it has no
+ * effect and holds no running call? */
+static bool expr_deep_ok(ray_t* e, ray_t* tbl) {
+    return query_text_effect_free(e) && !expr_holds_running(e, tbl);
+}
+
 /* first/last's argument over the rows in one pass, where the answer is the
  * one the compiled route or `by:` gives.  An elementwise argument is the
  * column the compiled route computes, so its error is the query's (an `if`
@@ -24334,7 +24407,8 @@ static bool scalar_edge_src_builtin(ray_t* e, ray_t* tbl, int depth) {
  * (format "%" c))` is "[".  NULL leaves the argument to the per-row pass. */
 static ray_t* scalar_edge_src_whole(ray_t* e, ray_t* tbl, int64_t nrows, bool spread) {
     bool elementwise = scalar_edge_src_vectorizes(e, tbl, 0);
-    if (!elementwise && !(scalar_edge_src_builtin(e, tbl, 0) && query_expr_effect_free(e)))
+    if (!elementwise && !(scalar_edge_src_builtin(e, tbl, QUERY_MAX_NEST - 32) && query_expr_effect_free(e)) &&
+        !(scalar_edge_src_builtin(e, tbl, 0) && expr_deep_ok(e, tbl)))
         return NULL;
     /* eval_expr_whole_column_impl, the DAG tried before the evaluator over
      * a LIST column */
@@ -29170,12 +29244,6 @@ static ray_t* select_check_key_named_outputs(ray_t* dict) {
     return NULL;
 }
 
-/* The planner walks a query's expressions with recursion per level and
- * no error path, and an expression can be built at run time nested
- * arbitrarily deep (a dict passed to `select` through `eval`): a query
- * nested deeper than text can be (the parser's 1024 levels) is refused,
- * so no walk ever meets one (#1591). */
-#define QUERY_MAX_NEST 1024
 static ray_t* query_too_deep(ray_t** args, int64_t n, const char* verb) {
     for (int64_t i = 0; i < n; i++)
         if (ray_nests_deeper_than(args[i], QUERY_MAX_NEST))
@@ -31911,7 +31979,7 @@ static void update_in_below(ray_t* e, ray_t* tbl, upd_in_gate_t* g, int depth) {
     ray_t** el = (ray_t**)ray_data(e);
     for (int64_t k = 1; k < e->len && !UPD_IN_FOUND(g); k++) {
         ray_t* x = el[k];
-        if (!x || x->type != RAY_LIST || x->len == 0 || (x->attrs & ATTR_QUOTED) || depth >= 64) continue;
+        if (!x || x->type != RAY_LIST || x->len == 0 || (x->attrs & ATTR_QUOTED) || depth >= QUERY_MAX_NEST) continue;
         update_in_node(x, tbl, g);
         if (!UPD_IN_FOUND(g)) update_in_below(x, tbl, g, depth + 1);
     }
@@ -31931,7 +31999,14 @@ static unsigned update_scan(ray_t* e, ray_t* tbl, bool in_agg, int depth);
 static unsigned update_scan_in(ray_t* e, ray_t* tbl, bool in_agg, int depth, uint64_t mask, upd_in_gate_t* g);
 static inline __attribute__((always_inline))
 unsigned update_scan_body(ray_t* e, ray_t* tbl, bool in_agg, int depth, bool with_in, uint64_t mask, upd_in_gate_t* g) {
-    if (!e || e->type != RAY_LIST || e->len == 0 || (e->attrs & ATTR_QUOTED) || depth > 64) return 0;
+    if (!e || e->type != RAY_LIST || e->len == 0 || (e->attrs & ATTR_QUOTED)) return 0;
+    if (__builtin_expect(depth > 64, 0)) {   /* only a membership is asked after (#2176) */
+        if (with_in && !UPD_IN_FOUND(g)) {
+            update_in_node(e, tbl, g);
+            if (!UPD_IN_FOUND(g)) update_in_below(e, tbl, g, 0);
+        }
+        return 0;
+    }
     ray_t** el = (ray_t**)ray_data(e);
     if (with_in && el[0] && el[0]->type == -RAY_SYM) {
         if (__builtin_expect((mask >> ((uint64_t)el[0]->i64 & 63)) & 1, 0)) update_in_sym(e, tbl, g);
@@ -32888,6 +32963,9 @@ done:
     return result;
 }
 
+/* Where a membership starts expr_names_output, to read as deep as a query
+ * nests. */
+enum { IN_NAMES_DEPTH = 32 - QUERY_MAX_NEST };
 /* Does `e` name, as a name or a quoted symbol, one of the select's output
  * keys `outs`?  Such a name is the output (an alias), which reads the
  * rows, not a global of its name. */
@@ -33124,17 +33202,26 @@ static inline ray_t* (*in_atom_head_fn(ray_t* h, ray_t* tbl))(ray_t*, ray_t*) {
  * read as a whole, and a quoted form and a lambda literal's parameters
  * read none. */
 static ray_t* sym_binding(int64_t s);
-static bool in_atom_lambda_reads(ray_t* fn, ray_t* tbl, int depth);
-static bool in_atom_reads_row(ray_t* e, ray_t* tbl, int depth) {
-    if (!e || RAY_IS_ERR(e) || depth > 16) return true;
-    if (e->type == RAY_LAMBDA) return in_atom_lambda_reads(e, tbl, depth + 1);
+/* The lambdas whose bodies the walk is in, innermost first.  Text is read
+ * as deep as a query nests (#2176); a lambda already on the way (recursion)
+ * or past IN_READS_NEST of them is taken to read a row. */
+enum { IN_READS_NEST = 8 };
+/* Set while a walk of a membership keeps the limits there were before
+ * #2176 (IN_OLD_*): under by:, and where a twin is too big. */
+static _Thread_local bool g_in_twin_old;
+typedef struct in_reads_fn { ray_t* fn; int n; const struct in_reads_fn* up; } in_reads_fn_t;
+enum { IN_OLD_READS = 16, IN_OLD_WALK = 32 };
+static bool in_atom_lambda_reads(ray_t* fn, ray_t* tbl, int depth, const in_reads_fn_t* up);
+static bool in_atom_reads_row_in(ray_t* e, ray_t* tbl, int depth, const in_reads_fn_t* up) {
+    if (!e || RAY_IS_ERR(e) || depth > (g_in_twin_old ? IN_OLD_READS : QUERY_MAX_NEST)) return true;
+    if (e->type == RAY_LAMBDA) return in_atom_lambda_reads(e, tbl, depth, up);
     if (builtin_runs_code(e)) return true;
     if (e->type == -RAY_SYM) {
         if (e->attrs & ATTR_QUOTED) return tbl_has_col(tbl, e->i64);
         if (sym_names_col(tbl, e->i64)) return true;
         ray_t* b = sym_binding(e->i64);
         if (!b) return false;
-        if (b->type == RAY_LAMBDA) return in_atom_lambda_reads(b, tbl, depth + 1);
+        if (b->type == RAY_LAMBDA) return in_atom_lambda_reads(b, tbl, depth, up);
         return builtin_runs_code(b);
     }
     if (e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len == 0) return false;
@@ -33146,15 +33233,20 @@ static bool in_atom_reads_row(ray_t* e, ray_t* tbl, int depth) {
     /* a lambda literal, (fn [x] body...): its body */
     int64_t from = form == (const void*)ray_fn ? 2 : 0;
     for (int64_t i = from; i < e->len; i++)
-        if (in_atom_reads_row(el[i], tbl, depth + 1)) return true;
+        if (in_atom_reads_row_in(el[i], tbl, depth + 1, up)) return true;
     return false;
 }
-static bool in_atom_lambda_reads(ray_t* fn, ray_t* tbl, int depth) {
+static bool in_atom_lambda_reads(ray_t* fn, ray_t* tbl, int depth, const in_reads_fn_t* up) {
     ray_t* body = QBODY(fn);
-    if (!body || body->type != RAY_LIST) return true;
+    if (!body || body->type != RAY_LIST || (up && up->n == IN_READS_NEST)) return true;
+    for (const in_reads_fn_t* f = up; f; f = f->up) if (f->fn == fn) return true;
+    in_reads_fn_t me = { fn, up ? up->n + 1 : 1, up };
     for (int64_t i = 0; i < body->len; i++)
-        if (in_atom_reads_row(((ray_t**)ray_data(body))[i], tbl, depth)) return true;
+        if (in_atom_reads_row_in(((ray_t**)ray_data(body))[i], tbl, g_in_twin_old ? depth + 1 : 0, &me)) return true;
     return false;
+}
+static bool in_atom_reads_row(ray_t* e, ray_t* tbl) {
+    return in_atom_reads_row_in(e, tbl, 0, NULL);
 }
 
 /* Does the name `id` hold the builtin `f`, as the evaluator resolves it? */
@@ -33202,6 +33294,8 @@ typedef struct {
     bool    ready;     /* the source below is prepared */
     ray_t*  src;       /* the table the selects read (owned once ready) */
     ray_t*  wsym;      /* the hidden mask's name (owned), or NULL */
+    bool big;       /* an atom may be too big to write in place (in_big_atom) */
+    uint64_t old;   /* the outputs kept to the limits before #2176 (IN_OLD_BIT) */
 } in_atom_ctx_t;
 
 /* Prepares the rows read: false when the where: cannot be evaluated here,
@@ -33289,12 +33383,43 @@ static ray_t* in_atom_select(in_atom_ctx_t* x, ray_t* where, int64_t upto, int64
     return r ? r : ray_error("oom", NULL);
 }
 
-/* The atom `a` as an output of its own over the rows read: an aggregate's
- * one value (#1975), taken over the kept rows.  NULL when it is not one
- * value; else the atom, or an error. */
-static ray_t* in_atom_agg_value(in_atom_ctx_t* x, ray_t* a, int64_t upto) {
+/* May `e` run code of the user's: does it call, or name to hand on, a
+ * lambda, or hold a builtin that runs code, by the object each name holds? */
+static bool in_runs_user(ray_t* e, ray_t* tbl) {
+    if (!e) return false;
+    if (e->type == RAY_LAMBDA || builtin_runs_code(e)) return true;
+    if (e->type == -RAY_SYM) {
+        if ((e->attrs & ATTR_QUOTED) || sym_names_col(tbl, e->i64)) return false;
+        ray_t* b = sym_binding(e->i64);
+        return b && (b->type == RAY_LAMBDA || builtin_runs_code(b));
+    }
+    if (e->type == RAY_DICT) return true;                 /* a nested query */
+    if (e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len == 0) return false;
+    ray_t** el = (ray_t**)ray_data(e);
+    const void* form = walk_head_form(el[0]);
+    if (form == (const void*)ray_quote_fn) return false;
+    if (form == (const void*)ray_fn || (el[0] && el[0]->type == RAY_LIST)) return true;
+    for (int64_t i = 0; i < e->len; i++) if (in_runs_user(el[i], tbl)) return true;
+    return false;
+}
+
+/* The atom `a` of the output at `at` over the rows read: an aggregate's one
+ * value (#1975), taken over the kept rows.  `a` names no output, so one that
+ * runs no code of the user's and has no effect is read with no output beside
+ * it: a row output there gave the value on every row, no one value (#2252).
+ * Any other, and one that raises alone, is read beside the outputs before
+ * it, as before.  NULL when it is not one value; else the atom, or an
+ * error. */
+static ray_t* in_atom_agg_value(in_atom_ctx_t* x, ray_t* a, int64_t at) {
     int64_t hid = split_hidden_id(x->src, SPLIT_HIDDEN_HB, 1);
-    ray_t* r = in_atom_select(x, in_atom_where(x, NULL), upto, hid, a);
+    bool alone = !x->update && at > 0 && !in_runs_user(a, x->tbl) && query_text_effect_free(a);
+    ray_t* r = in_atom_select(x, in_atom_where(x, NULL), alone ? 0 : at, hid, a);
+    if (alone && r && RAY_IS_ERR(r) && strcmp(ray_err_code(r), "cancel") != 0 && strcmp(ray_err_code(r), "oom") != 0) {
+        ray_error_free(r);
+        ray_clear_error_trace();
+        ray_error_clear();
+        r = in_atom_select(x, in_atom_where(x, NULL), at, hid, a);
+    }
     if (!r || RAY_IS_ERR(r)) return r;
     ray_t* col = ray_table_nrows(r) == 1 ? ray_table_col(r, hid) : NULL;
     ray_t* v = NULL;
@@ -33384,7 +33509,7 @@ static int in_atom_scan_small(in_atom_ctx_t* x, ray_t* v, int64_t id) {
  * membership itself over a select of `c`.  NULL when `c` names an output
  * of an update; else the boolean atom, or an error. */
 static ray_t* in_atom_member(in_atom_ctx_t* x, ray_t* (*mf)(ray_t*, ray_t*), ray_t* v, ray_t* c, int64_t upto) {
-    bool alias = expr_names_output(c, x->keys, 0);
+    bool alias = expr_names_output(c, x->keys, IN_NAMES_DEPTH);
     if (alias && x->update) return NULL;
     /* in a query, a null atom is a member of no column, nor its negation */
     if (RAY_ATOM_IS_NULL(v)) return make_bool(0);
@@ -33440,6 +33565,130 @@ static ray_t* in_atom_member(in_atom_ctx_t* x, ray_t* (*mf)(ray_t*, ray_t*), ray
     return b;
 }
 
+/* The dos nested in one another in `e`. */
+static int in_do_nest(ray_t* e) {
+    if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len == 0) return 0;
+    ray_t** el = (ray_t**)ray_data(e);
+    int most = 0;
+    for (int64_t i = 0; i < e->len; i++) { int d = in_do_nest(el[i]); if (d > most) most = d; }
+    return most + (walk_head_form(el[0]) == (const void*)ray_do_fn);
+}
+
+/* The value of the pure atom `a`, evaluated once.  The limit error when it
+ * nests deeper than the evaluator has room for (frames, stack, scopes),
+ * since the route that reads it row by row would answer apart from its
+ * value (#2176), and oom when an allocation failed.  NULL when it raises
+ * another error, which the query then raises where it evaluates the atom. */
+static ray_t* in_atom_eval(ray_t* a, bool update) {
+    ray_error_state_t es;
+    ray_error_state_save(&es);
+    ray_t* trace0 = __VM ? __VM->trace : NULL;
+    ray_t* raise0 = __VM ? __VM->raise_val : NULL;
+    if (trace0) ray_retain(trace0);
+    if (raise0) ray_retain(raise0);
+    ray_t* v = ray_eval(a);
+    if (v && !RAY_IS_ERR(v) && ray_is_lazy(v)) v = ray_lazy_materialize(v);
+    bool oom = !v, deep = false;
+    if (!v || RAY_IS_ERR(v)) {
+        if (v) {
+            oom = strcmp(ray_err_code(v), "oom") == 0;
+            /* the evaluator answers oom too when its scopes run out, one a
+             * nested do */
+            if (oom && __VM && __VM->scope_depth + in_do_nest(a) >= RAY_SCOPE_CAP) { oom = false; deep = true; }
+            else deep = strcmp(ray_err_code(v), "limit") == 0;
+            deep = deep && ray_nests_deeper_than(a, 32);
+            ray_error_free(v);
+        }
+        v = NULL;
+        ray_error_state_restore(&es);
+        if (__VM && __VM->trace != trace0) {
+            if (__VM->trace) ray_release(__VM->trace);
+            __VM->trace = trace0; trace0 = NULL;
+        }
+        if (__VM && __VM->raise_val != raise0) {
+            if (__VM->raise_val) ray_release(__VM->raise_val);
+            __VM->raise_val = raise0; raise0 = NULL;
+        }
+        if (oom) v = ray_error("oom", NULL);
+        else if (deep) v = ray_error("limit", "%s: in: first argument nested too deep to evaluate", update ? "update" : "select");
+    }
+    if (trace0) ray_release(trace0);
+    if (raise0) ray_release(raise0);
+    return v;
+}
+
+/* What query_in_twins leaves for query_in_atoms: was an atom too big to
+ * write in place (in_big_atom), and the outputs kept to the limits before
+ * #2176 (IN_OLD_BIT). */
+typedef struct { bool big; uint64_t old; } in_left_t;
+static _Thread_local uint64_t g_in_old_outs;   /* both set in a walk of query_in_twins alone */
+static _Thread_local bool g_in_oom;   /* in_big_reads or in_big_atom ran out of memory: the caller answers oom */
+static _Thread_local bool g_in_big_seen;
+enum { IN_BIG_ATOM_FORMS = 1 << 8 };
+static bool in_big_atom(ray_t* a, ray_t* tbl);
+static bool in_big_reads(ray_t* a, ray_t* tbl);
+static ray_t* in_by_list(ray_t* h, ray_t* a, ray_t* b);
+static bool in_by_atom(ray_t* a, ray_t* tbl);
+#define IN_OLD_BIT(at) (UINT64_C(1) << ((at) < 63 ? (at) : 63))
+static ray_t* in_lambda_walk_old(ray_t* e, ray_t* tbl, int* n);
+/* Does the call text `e` call a lambda? */
+static bool in_calls_user(ray_t* e) {
+    if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len == 0) return false;
+    ray_t** el = (ray_t**)ray_data(e);
+    if (head_calls_user_fn(el[0])) return true;
+    for (int64_t i = 1; i < e->len; i++) if (in_calls_user(el[i])) return true;
+    return false;
+}
+/* The big atom `e` with each aggregate in its text written as its one value
+ * over the rows read, so that the calls around it are evaluated once, on
+ * that value, instead of planned; `e` itself (retained) when it holds none.
+ * NULL when an aggregate has no one value, raises, or is of a lambda's call. */
+static ray_t* in_big_fold(in_atom_ctx_t* x, ray_t* e, int64_t at) {
+    ray_retain(e);
+    if (e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len == 0) return e;
+    ray_t** el = (ray_t**)ray_data(e);
+    if (walk_keeps_form(el[0])) return e;
+    if (is_agg_expr(e)) {
+        ray_t* v = in_calls_user(e) ? NULL : in_atom_agg_value(x, e, at);
+        ray_release(e);
+        if (v && RAY_IS_ERR(v)) {
+            if (strcmp(ray_err_code(v), "cancel") == 0 || strcmp(ray_err_code(v), "oom") == 0) return v;
+            ray_error_free(v);
+            ray_clear_error_trace();
+            ray_error_clear();
+            return NULL;
+        }
+        return v ? query_value_literal(v) : NULL;   /* takes v */
+    }
+    ray_t* out = e;
+    for (int64_t i = 1; i < e->len; i++) {
+        ray_t* c = in_big_fold(x, el[i], at);
+        if (!c || RAY_IS_ERR(c)) { ray_release(out); return c; }
+        if (c != el[i]) {
+            if (out == e) {
+                out = ray_list_new((int32_t)e->len);
+                for (int64_t j = 0; j < e->len && out && !RAY_IS_ERR(out); j++) out = ray_list_append_take(out, el[j]);
+                ray_release(e);
+                if (!out || RAY_IS_ERR(out)) { ray_release(c); return out ? out : ray_error("oom", NULL); }
+                out->attrs = e->attrs;
+            }
+            ray_release(((ray_t**)ray_data(out))[i]);
+            ((ray_t**)ray_data(out))[i] = c;
+        } else ray_release(c);
+    }
+    return out;
+}
+/* The value of the big atom `a`, which reads no row through a helper
+ * (in_big_reads); NULL when it has none or raises. */
+static ray_t* in_big_value(in_atom_ctx_t* x, ray_t* a, int64_t at) {
+    ray_t* f = in_big_fold(x, a, at);
+    if (!f || RAY_IS_ERR(f)) return f;
+    bool pure = query_text_effect_free(f);
+    ray_t* v = pure ? in_atom_eval(f, x->update) : NULL;
+    ray_release(f);
+    return v;
+}
+
 /* `e`, an output of the query read through `x` (the one at `at`), with
  * each membership of an atom in a column written as its answer over the
  * rows read; `e` itself (retained) when none is.  A lambda or helper call,
@@ -33448,7 +33697,7 @@ static ray_t* in_atom_member(in_atom_ctx_t* x, ray_t* (*mf)(ray_t*, ray_t*), ray
  * once: its value stands in the call's text when the membership is not
  * taken here. */
 static ray_t* in_atom_walk(in_atom_ctx_t* x, ray_t* e, int64_t at, int* n, int depth) {
-    if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len == 0 || depth > 32) {
+    if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len == 0 || depth > QUERY_MAX_NEST) {
         if (e) ray_retain(e);
         return e;
     }
@@ -33458,9 +33707,44 @@ static ray_t* in_atom_walk(in_atom_ctx_t* x, ray_t* e, int64_t at, int* n, int d
     ray_t* (*mf)(ray_t*, ray_t*) = e->len == 3 ? in_atom_head_fn(h, x->tbl) : NULL;
     int64_t ref;
     ray_t* a = mf ? el[1] : NULL;
-    if (a && !ray_env_has_lexical_local(h->i64) &&
-        (collect_col_refs_walk(el[2], x->tbl, &ref, 1, 0, true) > 0 || (!x->update && expr_names_output(el[2], x->keys, 0))) &&
-        !expr_names_output(a, x->keys, 0) && !in_atom_reads_row(a, x->tbl, 0)) {
+    bool big = RAY_UNLIKELY(x->big) && a && !(x->old & IN_OLD_BIT(at)) && in_big_atom(a, x->tbl);
+    if (RAY_UNLIKELY(g_in_oom)) { g_in_oom = false; return ray_error("oom", NULL); }
+    if (RAY_UNLIKELY(big)) {
+        bool member = !ray_env_has_lexical_local(h->i64) &&
+            (collect_col_refs_walk(el[2], x->tbl, &ref, 1, 0, true) > 0 || (!x->update && expr_names_output(el[2], x->keys, IN_NAMES_DEPTH)));
+        bool reads = member && in_big_reads(a, x->tbl);
+        if (g_in_oom) { g_in_oom = false; return ray_error("oom", NULL); }
+        if (member && !reads && !expr_names_output(a, x->keys, IN_NAMES_DEPTH) && in_atom_prepare(x)) {
+            ray_t* v = in_big_value(x, a, at);
+            if (v && RAY_IS_ERR(v)) return v;
+            ray_t* b = v && v->type < 0 && !(v->type <= -RAY_LAMBDA && v->type >= -RAY_VARY) ? in_atom_member(x, mf, v, el[2], at) : NULL;
+            if (v) ray_release(v);
+            if (b) { if (!RAY_IS_ERR(b)) (*n)++; return b; }
+            /* no one value, or an error, which is the query's only where a
+             * row needs it: constants as written */
+            if (collect_col_refs_walk(a, x->tbl, &ref, 1, 0, true) == 0) { ray_retain(e); return e; }
+        }
+        /* as before #2176, and the memberships inside it */
+        int k = 0;
+        ray_t* w = in_lambda_walk_old(e, x->tbl, &k);
+        if (!w || RAY_IS_ERR(w)) return w ? w : ray_error("oom", NULL);
+        if (k) (*n)++;
+        uint64_t old = x->old;
+        x->old |= IN_OLD_BIT(at);
+        ray_t* r = in_atom_walk(x, w, at, n, depth);
+        x->old = old;
+        ray_release(w);
+        return r;
+    }
+    bool deep = false;   /* taken past the limits there were */
+    if (a && !ray_env_has_lexical_local(h->i64) && (depth <= IN_OLD_WALK || !expr_holds_running(el[2], x->tbl)) &&
+        (collect_col_refs_walk(el[2], x->tbl, &ref, 1, 0, true) > 0 || (!x->update && expr_names_output(el[2], x->keys, IN_NAMES_DEPTH))) &&
+        !expr_names_output(a, x->keys, IN_NAMES_DEPTH) &&
+        /* past those limits only one with no effect is taken, its effect
+         * running no more often than it did, and no running call */
+        ((depth <= IN_OLD_WALK && in_by_atom(a, x->tbl)) ||
+         (!(x->old & IN_OLD_BIT(at)) && (a->type != RAY_LIST ? !in_atom_reads_row(a, x->tbl) :
+                                         (deep = !in_atom_reads_row(a, x->tbl) && expr_deep_ok(a, x->tbl)))))) {
         if (!in_atom_prepare(x)) { ray_retain(e); return e; }
         ray_t* v = NULL;
         bool ran = false;
@@ -33471,8 +33755,17 @@ static ray_t* in_atom_walk(in_atom_ctx_t* x, ray_t* e, int64_t at, int* n, int d
                    ((v = in_atom_agg_value(x, a, at)) || collect_col_refs_walk(a, x->tbl, &ref, 1, 0, true) > 0)) {
             /* the aggregate's one value over the kept rows; one that reads
              * no column and is no atom as an output is evaluated below */
-        } else if (query_expr_effect_free(a)) {
-            v = query_spec_eval(a);
+            /* nested too deep for a select of its own: an update reduces the
+             * aggregate over the kept rows itself, the same value */
+            if (x->update && v && RAY_IS_ERR(v) && strcmp(ray_err_code(v), "limit") == 0 && query_text_effect_free(a)) {
+                ray_error_free(v);
+                ray_clear_error_trace();
+                ray_error_clear();
+                ray_retain(e);
+                return e;
+            }
+        } else if (deep || query_text_effect_free(a)) {
+            v = in_atom_eval(a, x->update);
         } else {
             v = ray_eval(a);   /* once: its effect runs here, not per row */
             if (v && !RAY_IS_ERR(v) && ray_is_lazy(v)) v = ray_lazy_materialize(v);
@@ -33539,13 +33832,26 @@ static ray_t* in_atom_walk(in_atom_ctx_t* x, ray_t* e, int64_t at, int* n, int d
  * nodes the callees written in place may still add (#2160): a global
  * lambda called in a body is written in place in it unless it is already
  * being written (recursion), the callees would add more than the budget,
- * or the twin would nest deeper than IN_TWIN_DEPTH; each keeps the call as
- * before.  A callee's forms and, at each place it reads one, its
+ * or the twin would nest deeper than a query may (QUERY_MAX_NEST); each
+ * keeps the call as before.  A callee's forms and, at each place it reads one, its
  * argument's forms are counted, so a parameter read several times in each
  * of a chain of callees cannot grow the twin past the budget.  The body
- * the twin starts from is not counted: its size is bounded as before
- * #2160, by its depth. */
-enum { IN_TWIN_NEST = 8, IN_TWIN_NODES = 512, IN_TWIN_DEPTH = 64 };
+ * the twin starts from is not counted there.  Calls nested in the query's
+ * text each write their argument's twin at every read, (dbl (dbl ... 1))
+ * with dbl (fn [x] (+ x x)) doubling at each level, so every twin's forms
+ * as spelled out are bounded before anything walks it: in an atom by
+ * IN_TWIN_ATOM, about what the planner takes in one output, since the atom
+ * can be evaluated as written instead (in_big_atom); elsewhere by
+ * IN_TWIN_TEXT.  Past it, or past the depth of a query, g_in_twin_big is
+ * set and the call stays as written. */
+enum { IN_TWIN_NEST = 8, IN_TWIN_NODES = 512, IN_TWIN_ATOM = IN_BIG_ATOM_FORMS, IN_TWIN_TEXT = 1 << 10, IN_TWIN_FLAT = 4 };
+static _Thread_local bool g_in_twin_big;
+/* An output whose call is no atom and whose twin is too big is walked again
+ * with the limits there were before #2176, by depth, so it keeps its
+ * answer.  One that then holds IN_OLD_MOST forms or more did not end. */
+enum { IN_OLD_TWIN = 64, IN_OLD_FORMS = 1 << 17, IN_OLD_MOST = 1 << 16 };
+static _Thread_local bool g_in_twin_rows;  /* it is an atom that reads the rows */
+static _Thread_local int g_in_twin_cap;   /* the bound where the walk is */
 typedef struct {
     ray_t* fns[IN_TWIN_NEST];
     int    n;
@@ -33634,7 +33940,9 @@ static ray_t* in_lambda_twin_nest(ray_t* params, ray_t* body, ray_t** args, int6
 /* The forms of `e` as the twin spells it out, a shared argument once per
  * place, counted up to `cap`. */
 static int in_twin_size(ray_t* e, int cap, int depth) {
-    if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || cap <= 0 || depth > IN_TWIN_DEPTH) return 0;
+    if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || cap <= 0) return 0;
+    if (RAY_UNLIKELY(g_in_twin_old) && depth > IN_OLD_TWIN) return 0;
+    if (depth >= QUERY_MAX_NEST) return cap + 1;   /* too deep: as too many */
     int n = 1;
     ray_t** es = (ray_t**)ray_data(e);
     for (int64_t i = 0; i < e->len && n <= cap; i++) n += in_twin_size(es[i], cap - n, depth + 1);
@@ -33691,7 +33999,11 @@ static ray_t* in_lambda_sub_call(in_lambda_sub_t* c, ray_t* e, int depth) {
  * walk clears c->ok on a form outside the class.  Owned. */
 static ray_t* in_lambda_sub(in_lambda_sub_t* c, ray_t* e, int depth) {
     if (!c->ok) return NULL;
-    if (!e || depth > 32 || depth + c->nest->depth > IN_TWIN_DEPTH) { c->ok = false; return NULL; }
+    if (!e || depth + c->nest->depth > QUERY_MAX_NEST ||
+        (RAY_UNLIKELY(g_in_twin_old) && (depth > IN_OLD_WALK || depth + c->nest->depth > IN_OLD_TWIN))) {
+        c->ok = false;
+        return NULL;
+    }
     if (e->type == -RAY_SYM && !(e->attrs & ATTR_QUOTED)) {
         int64_t at;
         if (in_lambda_param(c, e->i64, &at)) {
@@ -33762,7 +34074,7 @@ enum { IN_RD_CLEAN, IN_RD_READ, IN_RD_STOP };
  * arguments cannot raise (in_lambda_twin), and neither can a name the
  * query binds. */
 static int in_lambda_read_first(const in_lambda_sub_t* c, ray_t* e, int64_t id, int depth) {
-    if (!e || depth > 32) return IN_RD_STOP;
+    if (!e || depth > (g_in_twin_old ? IN_OLD_WALK : QUERY_MAX_NEST)) return IN_RD_STOP;
     if (e->type == -RAY_SYM && !(e->attrs & ATTR_QUOTED)) {
         int64_t at;
         if (e->i64 == id) return IN_RD_READ;
@@ -33808,11 +34120,18 @@ static ray_t* in_lambda_twin_nest(ray_t* params, ray_t* body, ray_t** args, int6
     if (risky >= 0 && in_lambda_read_first(&c, body, ids[risky], 0) != IN_RD_READ) return NULL;
     ray_t* twin = in_lambda_sub(&c, body, 0);
     if (twin && RAY_IS_ERR(twin)) return twin;
+    /* with the old limits the purity walk is the cheaper of the two */
+    if (twin && c.ok && g_in_twin_old && !query_expr_effect_free(twin)) { ray_release(twin); return NULL; }
+    if (twin && c.ok && in_twin_size(twin, g_in_twin_cap + 1, 0) > g_in_twin_cap) {
+        g_in_twin_big = !g_in_twin_old;
+        ray_release(twin);
+        return NULL;
+    }
     /* a twin with an effect would run it once where the call runs it per
      * row, or not where the call runs it once: refused.  An argument with
      * an effect is never safe (in_lambda_arg_safe), so it is the one the
      * body must read first, and its effect stands in the twin. */
-    if (!twin || !c.ok || !query_expr_effect_free(twin)) { if (twin) ray_release(twin); return NULL; }
+    if (!twin || !c.ok || (!g_in_twin_old && !query_expr_effect_free(twin) && !expr_deep_ok(twin, c.tbl))) { if (twin) ray_release(twin); return NULL; }
     return twin;
 }
 
@@ -33850,6 +34169,16 @@ static ray_t* in_named_twin(ray_t* e, ray_t* tbl, bool atom) {
     return twin;
 }
 
+/* Does the twin `e` nest calls deeper than `left` levels? */
+static bool in_twin_nests(ray_t* e, int left) {
+    if (left == 0) return true;
+    for (int64_t i = 1; i < e->len; i++) {
+        ray_t* x = ((ray_t**)ray_data(e))[i];
+        if (x && x->type == RAY_LIST && x->len > 0 && in_twin_nests(x, left - 1)) return true;
+    }
+    return false;
+}
+
 /* `e`, an output, with each call of the class written as its twin, the
  * arguments first; `e` itself (retained) when none is.  *n counts them.
  * Taken: a call whose body calls in or not-in (#2054), and any call inside
@@ -33857,10 +34186,11 @@ static ray_t* in_named_twin(ray_t* e, ray_t* tbl, bool atom) {
  * whose twin is then the atom that call stands for; the call is of a lambda
  * written in place, or a named call (in_named_parts, #2062). */
 static ray_t* in_lambda_walk(ray_t* e, ray_t* tbl, int* n, int depth, bool atom) {
-    if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len == 0 || depth > 32) {
+    if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len == 0 || depth > (g_in_twin_old ? IN_OLD_WALK : QUERY_MAX_NEST)) {
         if (e) ray_retain(e);
         return e;
     }
+    if (RAY_UNLIKELY(depth == IN_OLD_WALK + 1) && expr_holds_running(e, tbl)) { ray_retain(e); return e; }
     ray_t** el = (ray_t**)ray_data(e);
     if (walk_keeps_form(el[0])) { ray_retain(e); return e; }
     /* a call of in or not-in: its first argument is the atom */
@@ -33868,8 +34198,24 @@ static ray_t* in_lambda_walk(ray_t* e, ray_t* tbl, int* n, int depth, bool atom)
                   ((in_atom_gate_mask() >> ((uint64_t)el[0]->i64 & 63)) & 1) && in_atom_head_fn(el[0], tbl);
     ray_t* out = NULL;
     for (int64_t i = 1; i < e->len; i++) {
+        int n0 = *n;
         ray_t* c = in_lambda_walk(el[i], tbl, n, depth + 1, atom || (member && i == 1));
         if (!c || RAY_IS_ERR(c)) { if (out) ray_release(out); return c ? c : ray_error("oom", NULL); }
+        if (RAY_UNLIKELY(g_in_twin_big)) {
+            /* a twin too big to spell out: the whole atom it is in stays as
+             * written, and query_in_atoms evaluates it (in_big_atom) */
+            ray_release(c);
+            *n = n0;
+            /* one with an effect too: only the old limits run it as often */
+            bool rows = member && i == 1 && (!expr_deep_ok(el[1], tbl) || in_big_reads(el[1], tbl));
+            if (RAY_UNLIKELY(g_in_oom)) { g_in_oom = false; if (out) ray_release(out); return ray_error("oom", NULL); }
+            g_in_twin_rows |= rows;
+            if (rows || !(member && i == 1)) { if (out) ray_release(out); ray_retain(e); return e; }
+            g_in_twin_big = false;
+            g_in_big_seen = true;
+            c = el[i];
+            ray_retain(c);
+        }
         if (!out && c != el[i]) {
             out = ray_list_new((int32_t)e->len);
             for (int64_t j = 0; j < i && out && !RAY_IS_ERR(out); j++) out = ray_list_append_take(out, el[j]);
@@ -33881,17 +34227,106 @@ static ray_t* in_lambda_walk(ray_t* e, ray_t* tbl, int* n, int depth, bool atom)
     if (out) out->attrs = e->attrs;
     ray_t* call = out ? out : e;
     ray_t* twin = NULL;
+    g_in_twin_cap = g_in_twin_old ? IN_OLD_FORMS : atom ? IN_TWIN_ATOM : IN_TWIN_TEXT;
     if (el[0] && el[0]->type == RAY_LIST && (atom || qt_in_lambda(el[0], tbl)))
         twin = in_lambda_twin(call, tbl);
     else if (el[0] && el[0]->type == -RAY_SYM && in_call_gate(el[0]->i64))
         twin = in_named_twin(call, tbl, atom);
     if (twin) {
         if (out) ray_release(out);
-        if (!RAY_IS_ERR(twin)) (*n)++;
+        if (RAY_IS_ERR(twin)) return twin;
+        /* an atom of it that will be too big and reads the rows is found
+         * here, while the call is as written */
+        if (!atom && twin->type == RAY_LIST && RAY_UNLIKELY(in_twin_nests(twin, IN_TWIN_FLAT))) {
+            int k = 0;
+            bool seen = g_in_big_seen;
+            ray_t* w = in_lambda_walk(twin, tbl, &k, depth, false);
+            if (!w || RAY_IS_ERR(w)) { ray_release(twin); return w ? w : ray_error("oom", NULL); }
+            ray_release(w);
+            g_in_big_seen = seen;
+            if (g_in_twin_big) { ray_release(twin); ray_retain(e); return e; }
+        }
+        (*n)++;
         return twin;
+    }
+    if (RAY_UNLIKELY(g_in_twin_big)) {
+        if (out) ray_release(out);
+        ray_retain(e);
+        return e;
     }
     if (!out) ray_retain(e);
     return call;
+}
+
+/* May the atom `a`, too big to write in place, read a row?  No is a proof,
+ * since it is then evaluated once, before the columns are bound: each call
+ * of a lambda in it is in the class written in place, with any argument
+ * that holds a call standing as (+ 1 1), and the body so written reads no
+ * row and holds no aggregate, which `a` would not show. */
+__attribute__((noinline, cold))
+static bool in_big_reads(ray_t* a, ray_t* tbl) {
+    if (!a || a->type != RAY_LIST || (a->attrs & ATTR_QUOTED) || a->len == 0) return in_atom_reads_row(a, tbl);
+    ray_t** el = (ray_t**)ray_data(a);
+    bool lit = el[0] && el[0]->type == RAY_LIST;
+    if (!lit && !head_calls_user_fn(el[0])) {
+        if (walk_keeps_form(el[0])) return in_atom_reads_row(a, tbl);
+        /* an aggregate in its text is taken over the rows first (in_big_fold):
+         * one of a column or of elementwise calls, so that it is one value */
+        if (is_agg_expr(a)) {
+            for (int64_t i = 1; i < a->len; i++)
+                if (in_calls_user(el[i]) || !scalar_edge_src_vectorizes(el[i], tbl, 0)) return true;
+            return false;
+        }
+        if (builtin_runs_code(el[0]) || in_atom_reads_row(el[0], tbl)) return true;
+        for (int64_t i = 1; i < a->len; i++) if (in_big_reads(el[i], tbl)) return true;
+        return false;
+    }
+    ray_t* call = ray_list_new((int32_t)a->len);
+    for (int64_t i = 0; i < a->len && call && !RAY_IS_ERR(call); i++) {
+        if (i == 0 || !el[i] || el[i]->type != RAY_LIST) { call = ray_list_append_take(call, el[i]); continue; }
+        ray_t* plus = ray_sym(ray_sym_intern("+", 1));
+        ray_t* one = ray_i64(1);
+        ray_t* arg = plus && !RAY_IS_ERR(plus) && one && !RAY_IS_ERR(one) ? in_by_list(plus, one, one) : ray_error("oom", NULL);
+        if (plus) ray_release(plus);
+        if (one) ray_release(one);
+        if (arg && RAY_IS_ERR(arg)) { ray_release(call); call = arg; break; }
+        call = ray_list_append_take(call, arg);
+        ray_release(arg);
+    }
+    if (!call || RAY_IS_ERR(call)) { if (call) ray_error_free(call); g_in_oom = true; return true; }
+    bool big = g_in_twin_big;
+    g_in_twin_cap = IN_TWIN_ATOM;
+    ray_t* tw = lit ? in_lambda_twin(call, tbl) : in_named_twin(call, tbl, true);
+    g_in_twin_big = big;
+    ray_release(call);
+    if (!tw || RAY_IS_ERR(tw)) { if (tw) { ray_error_free(tw); g_in_oom = true; } return true; }
+    bool reads = in_atom_reads_row(tw, tbl) || expr_contains_agg(tw);
+    ray_release(tw);
+    for (int64_t i = 1; i < a->len && !reads; i++) reads = in_big_reads(el[i], tbl);
+    return reads;
+}
+
+/* in_lambda_walk of `e`, an output or a part of one, with the limits there
+ * were before #2176. */
+static ray_t* in_lambda_walk_old(ray_t* e, ray_t* tbl, int* n) {
+    g_in_twin_old = true;
+    ray_t* w = in_lambda_walk(e, tbl, n, 0, false);
+    g_in_twin_old = false;
+    return w;
+}
+
+/* Is the atom `a` one whose twin is too big to spell out (g_in_twin_big)?
+ * Asked only when query_in_twins met one in this query. */
+__attribute__((noinline, cold))
+static bool in_big_atom(ray_t* a, ray_t* tbl) {
+    int n = 0;
+    bool seen = g_in_big_seen;
+    ray_t* w = in_lambda_walk(a, tbl, &n, 0, true);
+    if (w && RAY_IS_ERR(w)) { ray_error_free(w); g_in_oom = true; } else if (w) ray_release(w);
+    bool big = g_in_twin_big;
+    g_in_twin_big = false;
+    g_in_big_seen = seen;
+    return big;
 }
 
 /* The keyless query `dict` (a select's, or an update's under `update`)
@@ -33900,7 +34335,7 @@ static ray_t* in_lambda_walk(ray_t* e, ray_t* tbl, int* n, int depth, bool atom)
  * start; a select's from: is the table it gave here, so it runs once.
  * NULL when none is written. */
 __attribute__((noinline))
-static ray_t* query_in_twins(ray_t* dict, ray_t* tbl, bool update) {
+static ray_t* query_in_twins_walk(ray_t* dict, ray_t* tbl, bool update) {
     ray_t* keys = ray_dict_keys(dict);
     ray_t* vals = ray_dict_vals(dict);
     if (!keys || keys->type != RAY_SYM || !vals || vals->type != RAY_LIST) return NULL;
@@ -33916,7 +34351,21 @@ static ray_t* query_in_twins(ray_t* dict, ray_t* tbl, bool update) {
         int64_t kid = sym_cell_runtime_id(keys, i);
         if (select_clause_key(rid, kid)) continue;
         int n = 0;
+        bool seen = g_in_big_seen;
+        g_in_twin_rows = false;
         ray_t* w = in_lambda_walk(((ray_t**)ray_data(vals))[i], tbl, &n, 0, false);
+        if (RAY_UNLIKELY(g_in_twin_big)) {       /* no atom around it */
+            if (w && RAY_IS_ERR(w)) ray_error_free(w); else if (w) ray_release(w);
+            g_in_twin_big = false;
+            g_in_big_seen = seen;
+            n = 0;
+            w = in_lambda_walk_old(((ray_t**)ray_data(vals))[i], tbl, &n);
+            g_in_old_outs |= IN_OLD_BIT(i);
+            if (w && !RAY_IS_ERR(w) && !g_in_twin_rows && in_twin_size(w, IN_OLD_MOST, 0) >= IN_OLD_MOST) {
+                ray_release(w);
+                w = ray_error("limit", "in: helper calls written in place pass %d forms", IN_OLD_MOST - 1);
+            }
+        }
         if (!w || RAY_IS_ERR(w)) { if (engine) ray_release(engine); return w ? w : ray_error("oom", NULL); }
         if (n == 0) { ray_release(w); continue; }
         if (!engine) { engine = dict; ray_retain(engine); }
@@ -33932,6 +34381,15 @@ static ray_t* query_in_twins(ray_t* dict, ray_t* tbl, bool update) {
     }
     return engine;
 }
+/* *left: what it left for query_in_atoms. */
+static ray_t* query_in_twins(ray_t* dict, ray_t* tbl, bool update, in_left_t* left) {
+    g_in_twin_big = g_in_big_seen = false;
+    g_in_old_outs = 0;
+    ray_t* r = query_in_twins_walk(dict, tbl, update);
+    *left = (in_left_t){ g_in_big_seen, g_in_old_outs };
+    g_in_twin_big = g_in_big_seen = false;
+    return r;
+}
 
 /* The keyless query `dict` (a select's, or an update's under `update`)
  * over `tbl` with in_atom_walk over each output, in order, so an output
@@ -33941,7 +34399,7 @@ static ray_t* query_in_twins(ray_t* dict, ray_t* tbl, bool update) {
  * update the mask as its where:.  Out of the callers' frames: a query
  * without such a call pays nothing past the walk of its text. */
 __attribute__((noinline))
-static ray_t* query_in_atoms(ray_t* dict, ray_t* tbl, bool update) {
+static ray_t* query_in_atoms(ray_t* dict, ray_t* tbl, bool update, in_left_t left) {
     ray_t* keys = ray_dict_keys(dict);
     ray_t* vals = ray_dict_vals(dict);
     if (!keys || keys->type != RAY_SYM || !vals || vals->type != RAY_LIST) return NULL;
@@ -33954,7 +34412,7 @@ static ray_t* query_in_atoms(ray_t* dict, ray_t* tbl, bool update) {
         if (kid == rid[2] || kid == rid[6]) return NULL;
         if (kid == rid[1]) where = ((ray_t**)ray_data(vals))[i];
     }
-    in_atom_ctx_t x = { .dict = dict, .keys = keys, .tbl = tbl, .where = where, .update = update };
+    in_atom_ctx_t x = { .dict = dict, .keys = keys, .tbl = tbl, .where = where, .update = update, .big = left.big, .old = left.old };
     ray_t* engine = NULL;
     ray_t* err = NULL;
     for (int64_t i = 0; i < nd && !err; i++) {
@@ -34020,6 +34478,12 @@ static bool in_by_has_one_row(ray_t* e, int depth) {
     return false;
 }
 
+static bool in_by_atom(ray_t* a, ray_t* tbl) {
+    g_in_twin_old = true;
+    bool r = !in_atom_reads_row(a, tbl);
+    g_in_twin_old = false;
+    return r;
+}
 /* Does `e` call in or not-in with an atom, an argument reading no row
  * (in_atom_reads_row), by the function object its head holds? */
 static bool in_by_holds_member(ray_t* e, ray_t* tbl, int depth) {
@@ -34028,7 +34492,7 @@ static bool in_by_holds_member(ray_t* e, ray_t* tbl, int depth) {
     if (walk_keeps_form(el[0])) return false;
     if (e->len == 3 && el[0] && el[0]->type == -RAY_SYM &&
         ((in_atom_gate_mask() >> ((uint64_t)el[0]->i64 & 63)) & 1) && in_atom_head_fn(el[0], tbl) &&
-        !in_atom_reads_row(el[1], tbl, 0))
+        in_by_atom(el[1], tbl))
         return true;
     for (int64_t i = 0; i < e->len; i++)
         if (in_by_holds_member(el[i], tbl, depth + 1)) return true;
@@ -34269,7 +34733,7 @@ static ray_t* in_by_walk(ray_t* e, ray_t* tbl, ray_t* one, int* n, int depth) {
     bool q3 = e->len == 3 && in_by_quantile_head(el[0], el[2]);
     if ((e->len == 2 || q3) && is_agg_expr(e)) {
         int k = 0;
-        ray_t* tw = in_lambda_walk(el[1], tbl, &k, 0, false);
+        ray_t* tw = in_lambda_walk_old(el[1], tbl, &k);
         if (!tw || RAY_IS_ERR(tw)) return tw ? tw : ray_error("oom", NULL);
         /* a percentile or quantile of a membership, and only it, asks
          * whether the query has rows to read */
@@ -34384,7 +34848,7 @@ static ray_t* in_by_atom_values(ray_t* e, ray_t* tbl, int depth) {
         ray_t* c = NULL;
         ray_t* a = el[i];
         if (member && i == 1 && a && a->type == RAY_LIST && !(a->attrs & ATTR_QUOTED) && a->len > 0 &&
-            !in_atom_reads_row(a, tbl, 0) && !in_by_calls_agg(a, 0) && query_expr_effect_free(a)) {
+            in_by_atom(a, tbl) && !in_by_calls_agg(a, 0) && query_expr_effect_free(a)) {
             ray_t* v = ray_eval(a);
             if (v && !RAY_IS_ERR(v) && v->type < 0 && v->type != -RAY_SYM) c = v;
             else if (v && !RAY_IS_ERR(v) && v->type == -RAY_SYM) {
@@ -34419,7 +34883,7 @@ static ray_t* in_by_atom_values(ray_t* e, ray_t* tbl, int depth) {
 static int in_by_update_output(ray_t* v, ray_t* tbl) {
     if (!in_by_maybe(v, 0) || !query_expr_effect_free(v)) return 0;
     int n = 0;
-    ray_t* tw = in_lambda_walk(v, tbl, &n, 0, false);
+    ray_t* tw = in_lambda_walk_old(v, tbl, &n);
     if (!tw || RAY_IS_ERR(tw)) { if (tw) ray_error_free(tw); return -1; }   /* -1: oom */
     int hit = in_by_member_agg(tw, tbl, false, 0);
     ray_release(tw);
@@ -34435,7 +34899,7 @@ static int in_by_wraps(ray_t* v, ray_t* tbl) {
     if (!v || v->type != RAY_LIST || (v->attrs & ATTR_QUOTED) || v->len == 0) return 0;
     if (is_agg_expr(v)) return 1;
     int n = 0;
-    ray_t* tw = in_lambda_walk(v, tbl, &n, 0, false);
+    ray_t* tw = in_lambda_walk_old(v, tbl, &n);
     if (!tw || RAY_IS_ERR(tw)) { if (tw) ray_error_free(tw); return -1; }
     g_agg_arith_oom = false;
     int split = is_decomposable_agg_compound(tw, tbl);
@@ -40504,8 +40968,9 @@ static ray_t* ray_select_body(ray_t** args, int64_t n, unsigned plan,
         /* A lambda literal whose body calls in or not-in, or one called
          * beside a call of in or not-in with an atom, its twin (#2054,
          * #2063): the select run again as written with the twins. */
+        in_left_t in_left = { 0 };
         if (__builtin_expect((qt_seen & QT_IN_LAMBDA) != 0, 0)) {
-            ray_t* engine = query_in_twins(dict, tbl, false);
+            ray_t* engine = query_in_twins(dict, tbl, false, &in_left);
             if (engine) {
                 ray_release(tbl);
                 if (RAY_IS_ERR(engine)) return engine;
@@ -40517,7 +40982,7 @@ static ray_t* ray_select_body(ray_t** args, int64_t n, unsigned plan,
 
         /* An atom's membership in a column: one value over the kept rows (#2008). */
         if (qt_seen & QT_IN_ATOM) {
-            ray_t* engine = query_in_atoms(dict, tbl, false);
+            ray_t* engine = query_in_atoms(dict, tbl, false, in_left);
             if (engine) {
                 ray_release(tbl);
                 if (RAY_IS_ERR(engine)) return engine;
@@ -50034,9 +50499,9 @@ static ray_t* update_count_atoms(ray_t* dict, ray_t** tblp, int64_t inplace_sym)
  * table read here (a named target keeps its name).  NULL when none is
  * written; else the update's result, and *tblp is released. */
 __attribute__((noinline))
-static ray_t* update_in_atoms(ray_t* dict, ray_t** tblp, int64_t inplace_sym) {
+static ray_t* update_in_atoms(ray_t* dict, ray_t** tblp, int64_t inplace_sym, in_left_t left) {
     ray_t* tbl = *tblp;
-    ray_t* engine = query_in_atoms(dict, tbl, true);
+    ray_t* engine = query_in_atoms(dict, tbl, true, left);
     if (!engine) return NULL;
     if (!RAY_IS_ERR(engine) && inplace_sym < 0) {
         ray_t* kf = ray_sym(select_clause_ids()[0]);
@@ -50055,9 +50520,9 @@ static ray_t* update_in_atoms(ray_t* dict, ray_t** tblp, int64_t inplace_sym) {
  * (a named target keeps its name).  NULL when none is written; else the
  * update's result, and *tblp is released. */
 __attribute__((noinline))
-static ray_t* update_in_twins(ray_t* dict, ray_t** tblp, int64_t inplace_sym) {
+static ray_t* update_in_twins(ray_t* dict, ray_t** tblp, int64_t inplace_sym, in_left_t* left) {
     ray_t* tbl = *tblp;
-    ray_t* engine = query_in_twins(dict, tbl, true);
+    ray_t* engine = query_in_twins(dict, tbl, true, left);
     if (!engine) return NULL;
     if (!RAY_IS_ERR(engine) && inplace_sym < 0) {
         ray_t* kf = ray_sym(select_clause_ids()[0]);
@@ -50196,7 +50661,7 @@ static __attribute__((noinline, cold)) ray_t* update_in_by_run(ray_t* dict, ray_
         /* inside another call, or a value select does not give one per
          * group: the update's own, the helpers' calls as written */
         int n = 0;
-        ray_t* tw = in_lambda_walk(v, tbl, &n, 0, false);
+        ray_t* tw = in_lambda_walk_old(v, tbl, &n);
         if (!tw || RAY_IS_ERR(tw)) { err = tw ? tw : ray_error("oom", NULL); break; }
         ray_t* av = in_by_atom_values(tw, tbl, 0);
         ray_release(tw);
@@ -50319,10 +50784,11 @@ static inline __attribute__((always_inline)) ray_t* ray_update_planned(ray_t* di
         /* the twins first (#2054), then dev's pass where the walk saw an atom */
         ray_t* r;
         if (__builtin_expect((uflags & UPD_IN_LAMBDA) != 0, 0)) {
-            r = update_in_twins(dict, &tbl, inplace_sym);
-            if (!r && (uflags & UPD_IN_ATOM)) r = update_in_atoms(dict, &tbl, inplace_sym);
+            in_left_t left = { 0 };
+            r = update_in_twins(dict, &tbl, inplace_sym, &left);
+            if (!r && (uflags & UPD_IN_ATOM)) r = update_in_atoms(dict, &tbl, inplace_sym, left);
         } else {
-            r = update_in_atoms(dict, &tbl, inplace_sym);
+            r = update_in_atoms(dict, &tbl, inplace_sym, (in_left_t){ 0 });
         }
         if (r) {
             if (fv_dict && RAY_IS_ERR(fv_dict)) ray_error_free(fv_dict);

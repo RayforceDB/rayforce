@@ -766,6 +766,53 @@ static test_result_t test_cow_insert_inplace_fail(void) {
     if (z && !RAY_IS_ERR(z)) ray_release(z);
     PASS();
 }
+
+/* An atom of in nested deep, in calls that read their parameter twice or in
+ * plain ones, when an allocation fails: the query answers its answer or oom,
+ * never another answer or the limit error of one nested too deep (#2176). */
+static test_result_t test_cow_in_atom_fail(void) {
+    ray_t* b = ray_eval_str("(do (set IT (table [n] (list [1 2 3]))) (set IH (fn [x] (div (+ x x) 2))))");
+    TEST_ASSERT(b && !RAY_IS_ERR(b), "setup");
+    ray_release(b);
+    struct { const char* head; const char* wrap; const char* atom; const char* tail; int levels; } qs[] = {
+        { "(at (select {r: (in ", "(IH ", "(first n)", " n) from: IT}) 'r)", 10 },
+        { "(at (select {r: (in ", "(IH ", "1", " n) from: IT}) 'r)", 10 },
+        { "(at (select {r: (in ", "(+ 0 ", "1", " n) from: IT}) 'r)", 40 },
+        { "(at (update {r: (in ", "(+ 0 ", "(first n)", " n) from: IT}) 'r)", 20 },
+    };
+    for (size_t qi = 0; qi < sizeof qs / sizeof *qs; qi++) {
+        char q[1024];
+        size_t at = (size_t)snprintf(q, sizeof q, "%s", qs[qi].head);
+        for (int k = 0; k < qs[qi].levels; k++) at += (size_t)snprintf(q + at, sizeof q - at, "%s", qs[qi].wrap);
+        at += (size_t)snprintf(q + at, sizeof q - at, "%s", qs[qi].atom);
+        for (int k = 0; k < qs[qi].levels; k++) at += (size_t)snprintf(q + at, sizeof q - at, ")");
+        snprintf(q + at, sizeof q - at, "%s", qs[qi].tail);
+        ray_t* want = ray_eval_str(q);
+        TEST_ASSERT(want && !RAY_IS_ERR(want) && want->type == RAY_BOOL && want->len == 3, "the answer");
+        int ooms = 0;
+        for (int64_t n = 1; n <= 20000; n++) {
+            ray_alloc_fail_set_for_test(n, 1);
+            ray_t* r = ray_eval_str(q);
+            bool fired = ray_alloc_fail_armed_for_test() == 0;
+            ray_alloc_fail_set_for_test(0, 0);
+            ray_clear_error_trace();
+            TEST_ASSERT_FMT(r != NULL, "query %d, allocation %lld: C NULL", (int)qi, (long long)n);
+            if (RAY_IS_ERR(r)) {
+                TEST_ASSERT_FMT(strcmp(ray_err_code(r), "oom") == 0, "query %d, allocation %lld fails: %s, not oom", (int)qi, (long long)n, ray_err_code(r));
+                ray_error_free(r);
+                ooms++;
+            } else {
+                TEST_ASSERT_FMT(r->type == RAY_BOOL && r->len == want->len && memcmp(ray_data(r), ray_data(want), (size_t)want->len) == 0,
+                                "query %d, allocation %lld fails: another answer, %lld rows", (int)qi, (long long)n, (long long)r->len);
+                ray_release(r);
+            }
+            if (!fired) break;
+        }
+        TEST_ASSERT_FMT(ooms > 0, "query %d: no failure reached", (int)qi);
+        ray_release(want);
+    }
+    PASS();
+}
 #endif
 
 const test_entry_t cow_entries[] = {
@@ -778,6 +825,7 @@ const test_entry_t cow_entries[] = {
 #ifdef DEBUG
     { "cow/failed_write_keeps_input", test_cow_failed_write_keeps_input, cow_setup, cow_teardown },
     { "cow/table_add_col_fail", test_cow_table_add_col_fail, cow_rt_setup, cow_rt_teardown },
+    { "cow/in_atom_fail", test_cow_in_atom_fail, cow_rt_setup, cow_rt_teardown },
     { "cow/assert_fact_fail", test_cow_assert_fact_fail, cow_rt_setup, cow_rt_teardown },
     { "cow/take_sites_fail", test_cow_take_sites_fail, cow_rt_setup, cow_rt_teardown },
     { "cow/by_compound_fail", test_cow_by_compound_fail, cow_rt_setup, cow_rt_teardown },

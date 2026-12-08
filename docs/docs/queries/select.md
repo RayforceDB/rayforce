@@ -891,7 +891,14 @@ by its name is written in place in the twin, in the same class
 a lambda calling `g` answer as `(in 'x s)`, while a chain of calls is at
 most eight lambdas long, the query reaches at most eight distinct lambdas
 through one call, and the helpers written in place add at most 512 forms to
-the twin; past those limits the call keeps its answer. A lambda that
+the twin; past those limits the call keeps its answer. How deep the atom or a lambda's
+body nests changes no answer
+([#2176](https://github.com/RayforceDB/rayforce/issues/2176)); a constant atom from
+about 505 nested calls or 64 nested `do`s, and an aggregate from about 505 nested
+calls of a helper or a lambda, raise `limit`. The depth can still matter for a
+lambda or a helper called around `in` in an update with `where:` or under `by:`, and
+where helper calls nested in one another, written in place, pass 256 forms in an
+atom or 1,024 outside one: such a call is left as written. A lambda that
 captures values of the function that made it is taken in the same class
 when every value it captures (the names its body reads from the function
 that made it) is an atom, each written into the twin as that value
