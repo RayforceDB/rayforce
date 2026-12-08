@@ -30,6 +30,7 @@
 #include "ops/colbind.h"  /* ray_graph_unbind_table */
 #include "table/domain.h"   /* raw vocabulary snapshot for if_sym_side_t */
 #include "core/pool.h"
+#include "store/part.h"   /* ray_null_fill */
 #include "lang/format.h"    /* ray_type_name (error context) */
 
 /* Resolved string atom (borrowed) of a SYM-scalar broadcast input
@@ -1720,15 +1721,23 @@ static ray_t* exec_if_untaken(ray_graph_t* g, ray_op_t* arm) {
  * of the arm's length. */
 
 _Thread_local uint32_t ray_if_len_seen;
+_Thread_local uint32_t ray_if_cell_seen;
 _Thread_local int64_t ray_if_len_arm;
 
 typedef struct ray_if_reach_s {
     const struct ray_if_reach_s* up;
     ray_t*    cond;  /* the enclosing `if`'s condition */
-    ray_op_t* arm;   /* its arm the `if`s below are in */
-    uint8_t   side;  /* 1: its then arm, 0: its else arm */
+    ray_op_t* ifop;  /* the enclosing `if` */
+    uint8_t   side;  /* 1: its then arm, 0: its else arm, the `if`s below are in */
     int8_t    ok;    /* if_arm_reach_ok(arm), -1 until asked */
 } if_reach_t;
+
+/* The arm of the enclosing `if` of `r` the `if`s below are in */
+static ray_op_t* if_reach_arm(ray_graph_t* g, const if_reach_t* r) {
+    if (r->side) return op_child(g, r->ifop, 1);
+    ray_op_ext_t* ext = find_ext(g, r->ifop->id);
+    return ext && ext->third_in != RAY_OP_NONE ? op_node(g, ext->third_in) : NULL;
+}
 
 /* Does row i of a len-row value reach the `if` under `r` (up to `end`)?
  * A condition of another length (an arm through an op that changes the
@@ -1783,7 +1792,7 @@ static const if_reach_t* if_reach_end(ray_graph_t* g, const if_reach_t* r) {
         if_reach_t* m = (if_reach_t*)r;
         if (m->ok < 0) {
             int budget = 256;
-            m->ok = if_arm_reach_ok(g, m->arm, &budget) ? 1 : 0;
+            m->ok = if_arm_reach_ok(g, if_reach_arm(g, m), &budget) ? 1 : 0;
         }
         if (!m->ok) return r;
     }
@@ -1795,10 +1804,10 @@ static const if_reach_t* if_reach_end(ray_graph_t* g, const if_reach_t* r) {
  * arm is row-wise is asked only by an `if` with an arm of another length
  * (if_reach_end), so a valid one walks nothing. */
 static inline __attribute__((always_inline))
-ray_t* if_exec_arm(ray_graph_t* g, ray_op_t* arm, bool untaken,
+ray_t* if_exec_arm(ray_graph_t* g, ray_op_t* op, ray_op_t* arm, bool untaken,
                           ray_t* cond, uint8_t side) {
     const if_reach_t* saved = g->if_reach;
-    if_reach_t r = { saved, cond, arm, side, -1 };
+    if_reach_t r = { saved, cond, op, side, -1 };
     g->if_reach = (cond && !RAY_IS_ERR(cond)) ? &r : NULL;
     ray_t* v = untaken ? exec_if_untaken(g, arm) : exec_node(g, arm);
     g->if_reach = saved;
@@ -1895,6 +1904,465 @@ static bool if_untaken_err(ray_graph_t* g, ray_t** un, ray_t* tk, bool refused) 
     return true;
 }
 
+/* How the `if` `target` sits in the arm `n`, over every path to it (a
+ * value the plan shares reaches it by more than one): 1, through row-wise
+ * ops alone, so that row i of the arm's value comes from row i of
+ * target's; 0, through an op that is not row-wise on some path (an
+ * aggregate reads every row of it), so every row counts; -1, not found.
+ * `seen`, one byte a node, 0 or the node's answer + 2: a node the plan
+ * shares is walked once, so the walk is linear in the plan.  *budget
+ * below 0: too large to tell. */
+static int if_path_rowwise(ray_graph_t* g, ray_op_t* n, ray_op_t* target, int* budget,
+                           int8_t* seen) {
+    if (!n) return -1;
+    if (n == target) return 1;
+    if (n->id < g->node_count && seen[n->id]) return seen[n->id] - 2;
+    if (--*budget < 0) return -1;
+    uint16_t opc = n->opcode;
+    if (opc == OP_CONST || opc == OP_SCAN) return -1;
+    int got = -1;   /* -1 none, 1 row-wise paths only, 0 some other path */
+    #define IF_PATH_JOIN(child) do {                                        \
+        int r_ = if_path_rowwise(g, (child), target, budget, seen);        \
+        if (r_ >= 0) got = (got < 0) ? r_ : (got && r_);                  \
+    } while (0)
+    for (uint8_t i = 0; i < n->arity && i < 2; i++)
+        if (n->in_id[i] != RAY_OP_NONE) IF_PATH_JOIN(op_child(g, n, i));
+    ray_op_ext_t* ext = find_ext(g, n->id);
+    if ((opc == OP_IF || opc == OP_SUBSTR || opc == OP_REPLACE) && ext &&
+        ext->third_in != RAY_OP_NONE) {
+        IF_PATH_JOIN(op_node(g, ext->third_in));
+    } else if (opc == OP_CONCAT && ext) {
+        int n_args = (int)ext->sym;
+        uint32_t* trail = (uint32_t*)((char*)(ext + 1));
+        for (int i = 2; i < n_args; i++) IF_PATH_JOIN(op_node(g, trail[i - 2]));
+    }
+    #undef IF_PATH_JOIN
+    if (got == 1 && !if_op_rowwise(opc)) got = 0;
+    if (*budget >= 0 && n->id < g->node_count) seen[n->id] = (int8_t)(got + 2);
+    return got;
+}
+
+/* Is a byte of b[0..n) set?  Words or'd a block at a time, which
+ * vectorises. */
+static bool if_any_set(const uint8_t* b, int64_t n) {
+    int64_t k = 0;
+    for (; k + 256 <= n; k += 256) {
+        uint64_t acc = 0;
+        for (int j = 0; j < 32; j++) {
+            uint64_t w;
+            memcpy(&w, b + k + 8 * j, sizeof(w));
+            acc |= w;
+        }
+        if (acc) return true;
+    }
+    for (; k < n; k++)
+        if (b[k]) return true;
+    return false;
+}
+
+/* d[i] &= does row i of a len-row value take arm `side` of `cond`: one
+ * value for every row, or one per row.  false: a condition of another
+ * length, d untouched. */
+static bool if_and_cond(uint8_t* d, int64_t len, ray_t* cond, int side) {
+    if (ray_is_atom(cond) || ray_len(cond) == 1) {
+        uint8_t v = ray_is_atom(cond) ? if_cond_atom(cond) : if_cond_cell(cond, 0);
+        if ((v != 0) != (side != 0)) memset(d, 0, (size_t)len);
+        return true;
+    }
+    if (ray_len(cond) != len) return false;
+    if (cond->type == RAY_BOOL) {
+        const uint8_t* b = (const uint8_t*)ray_data(cond);
+        if (side) for (int64_t i = 0; i < len; i++) d[i] &= (uint8_t)(b[i] != 0);
+        else      for (int64_t i = 0; i < len; i++) d[i] &= (uint8_t)(b[i] == 0);
+    } else
+        for (int64_t i = 0; i < len; i++)
+            d[i] &= (uint8_t)((if_cond_cell(cond, i) != 0) == (side != 0));
+    return true;
+}
+
+/* Is there a row that takes arm `side` of condition `c` (every row:
+ * `any`) and the arms of the enclosing `if`s from `r` up to `end`, the
+ * same row through each: a row the where: keeps, when the selection has
+ * the rows' count? */
+static bool if_rows_take(ray_graph_t* g, ray_t* c, int side, bool any,
+                         const if_reach_t* r, const if_reach_t* end) {
+    int64_t len = -1;
+    if (!any) {
+        if (ray_is_atom(c)) {
+            if ((if_cond_atom(c) != 0) != (side != 0)) return false;
+            any = true;
+        } else if (ray_len(c) == 1) {
+            if ((if_cond_cell(c, 0) != 0) != (side != 0)) return false;
+            any = true;
+        } else len = ray_len(c);
+    }
+    if (len < 0)   /* one value here: the rows are those of a level above */
+        for (const if_reach_t* q = r; q != end; q = q->up)
+            if (!ray_is_atom(q->cond) && ray_len(q->cond) > 1) { len = ray_len(q->cond); break; }
+    if (len < 0) return if_row_reached(r, end, 0, 1);
+    ray_t* idx_blk = NULL;
+    const int64_t* idx = NULL;
+    int64_t n = len;
+    if (g->selection) {
+        ray_rowsel_t* sm = ray_rowsel_meta(g->selection);
+        if (sm && sm->nrows == len) {
+            idx_blk = ray_rowsel_to_indices(g->selection);
+            if (idx_blk && !RAY_IS_ERR(idx_blk)) {
+                idx = (const int64_t*)ray_data(idx_blk);
+                n = sm->total_pass;
+            } else idx_blk = NULL;
+        }
+    }
+    bool taken = false;
+    if (!idx && r == end && (any || c->type == RAY_BOOL)) {
+        /* every row, no enclosing condition: the first row with this side */
+        if (any) taken = n > 0;
+        else {
+            const uint8_t* b = (const uint8_t*)ray_data(c);
+            if (side) taken = if_any_set(b, n);
+            else taken = memchr(b, 0, (size_t)n) != NULL;
+        }
+        return taken;
+    }
+    /* the rows as bytes, each condition and'd in whole */
+    ray_t* dh = NULL;
+    uint8_t* d = (uint8_t*)scratch_alloc(&dh, (size_t)len);
+    if (d) {
+        memset(d, 1, (size_t)len);
+        if (!any) (void)if_and_cond(d, len, c, side);
+        for (const if_reach_t* q = r; q != end; q = q->up)
+            (void)if_and_cond(d, len, q->cond, q->side);   /* another length: says nothing */
+        if (!idx) taken = if_any_set(d, len);
+        else for (int64_t k = 0; k < n && !taken; k++) taken = d[idx[k]] != 0;
+        scratch_free(dh);
+    } else
+        for (int64_t k = 0; k < n && !taken; k++) {
+            int64_t i = idx ? idx[k] : k;
+            taken = (any || (if_cond_cell(c, i) != 0) == (side != 0)) && if_row_reached(r, end, i, len);
+        }
+    if (idx_blk) ray_release(idx_blk);
+    return taken;
+}
+
+/* Does a row of the result take the arm `side` (1 then, 0 else) of the
+ * `if` `op` with this condition, as its fill writes the rows: a row the
+ * fill writes from that arm, which every enclosing `if` takes the same row
+ * for, through the row-wise ops between them?  `any`: every row takes
+ * it (a one-value condition that takes it).  Past an op that is
+ * not row-wise (an aggregate) every row of the arm counts, and the `if`
+ * that op is in must be taken by a row of its own.  Where the reach cannot
+ * be told (an arm too large to walk), the arm counts as taken: its cell
+ * is checked.  IF_TAKEN, taken; IF_UNTAKEN, no row of this `if` takes
+ * it, so no reach does and its value never holds the arm's rows;
+ * IF_UNREACHED, rows of this `if` take it but no row of the reach does,
+ * so its value holds them for rows another consumer may read.  Asked
+ * also of a shared value `op` with rows made from a stand-in, `cond_v`
+ * those rows (ray_if_taint_hit). */
+enum { IF_UNTAKEN, IF_TAKEN, IF_UNREACHED };
+static int if_side_taken(ray_graph_t* g, ray_op_t* op, ray_t* cond_v, bool any, int side) {
+    ray_op_t* target = op;
+    ray_t* c = cond_v;
+    int s = side;
+    const if_reach_t* lv = g->if_reach;
+    if (!lv) return if_rows_take(g, c, s, any, NULL, NULL) ? IF_TAKEN : IF_UNTAKEN;
+    if (!if_rows_take(g, c, s, any, NULL, NULL)) return IF_UNTAKEN;
+    ray_t* hdr = NULL;
+    int8_t* seen = (int8_t*)scratch_calloc(&hdr, g->node_count ? g->node_count : 1);
+    if (!seen) return IF_TAKEN;
+    int got = IF_TAKEN;
+    for (;;) {
+        const if_reach_t* end = lv;
+        int budget = 1 << 16;
+        while (end) {
+            int rw = if_path_rowwise(g, if_reach_arm(g, end), target, &budget, seen);
+            if (rw < 0 || budget < 0) goto done;   /* checked */
+            if (rw == 0) break;
+            end = end->up;
+        }
+        if (!if_rows_take(g, c, s, any, lv, end)) { got = IF_UNREACHED; goto done; }
+        if (!end) goto done;
+        target = end->ifop;
+        c = end->cond;
+        s = end->side;
+        any = false;
+        lv = end->up;
+        memset(seen, 0, g->node_count);   /* the answers were for the last target */
+    }
+done:
+    scratch_free(hdr);
+    return got;
+}
+
+/* Does the fill read a cell of type `t` as the value of an `if` of type
+ * `out`, as it reads the cell written in place: its own type, a number the
+ * type holds, as 7 in an F64 `if` (the type the two give,
+ * ray_if_arm_promote, is `out`), or one text value in an `if` of the other
+ * text type (`one`: an atom, or a vector with one element)? */
+static bool if_cell_reads(int8_t t, int8_t out, bool one) {
+    if (t == out) return true;
+    if ((t == RAY_SYM && out == RAY_STR) || (t == RAY_STR && out == RAY_SYM)) return one;
+    bool tn = t == RAY_BOOL || t == RAY_U8 || t == RAY_I16 || t == RAY_I32 || t == RAY_I64 ||
+              t == RAY_F32 || t == RAY_F64;
+    bool on = out == RAY_BOOL || out == RAY_U8 || out == RAY_I16 || out == RAY_I32 ||
+              out == RAY_I64 || out == RAY_F32 || out == RAY_F64;
+    return tn && on && ray_if_arm_promote(t, out) == out;
+}
+
+/* The type error of an `if` over a cell its fill does not read (#2268):
+ * the expression's answer, no retry by the evaluator. */
+static ray_t* if_cell_err(ray_graph_t* g, int8_t t, int8_t out, int side) {
+    g->if_refused = true;
+    ray_if_cell_seen++;
+    return ray_error("type", "if: the %s arm gives a cell of a LIST column, %s, that an if of %s does not hold",
+                     side ? "then" : "else", ray_type_name(t), ray_type_name(out));
+}
+
+/* A stand-in given an `if`'s fill (#2268): the rows of `target`'s value
+ * where `c` takes `s` (every row: `any`), and the reach it was given
+ * under, innermost first, each level by its address while it is open;
+ * `opaque`, made over a sub-evaluation's rows. */
+typedef struct {
+    const if_reach_t* id;
+    ray_t*            cond;
+    uint8_t           side;
+} if_lv_t;
+typedef struct ray_if_rec_s {
+    ray_op_t* target;
+    ray_t*    c;
+    uint8_t   s;
+    bool      any, opaque;
+    int8_t    t, out;
+    uint8_t   side;
+    uint32_t  nlv;
+    if_lv_t*  lv;
+} if_rec_t;
+
+/* Adds such a stand-in; false: out of memory. */
+static bool if_record(ray_graph_t* g, ray_op_t* target, ray_t* c, int s, bool any,
+                      int8_t t, int8_t out, int side) {
+    /* no memo, none set aside: no shared value is being made */
+    if (!g->memo_uses && !g->if_sub) return true;
+    if (g->if_nrec == g->if_caprec) {
+        uint32_t cap = g->if_caprec ? g->if_caprec * 2 : 8;
+        if_rec_t* nr = (if_rec_t*)ray_calloc_raw((size_t)cap * sizeof(if_rec_t));
+        if (!nr) return false;
+        if (g->if_recs) {
+            memcpy(nr, g->if_recs, (size_t)g->if_nrec * sizeof(if_rec_t));
+            ray_free_raw(g->if_recs);
+        }
+        g->if_recs = nr;
+        g->if_caprec = cap;
+    }
+    uint32_t nlv = 0;
+    for (const if_reach_t* q = g->if_reach; q; q = q->up) nlv++;
+    if_lv_t* lv = NULL;
+    if (nlv) {
+        lv = (if_lv_t*)ray_calloc_raw((size_t)nlv * sizeof(if_lv_t));
+        if (!lv) return false;
+        uint32_t k = 0;
+        for (const if_reach_t* q = g->if_reach; q; q = q->up, k++) {
+            lv[k].id = q; lv[k].cond = q->cond; lv[k].side = q->side;
+            ray_retain(q->cond);
+        }
+    }
+    ray_retain(c);
+    g->if_recs[g->if_nrec++] = (if_rec_t){ target, c, (uint8_t)s, any, false, t, out,
+                                           (uint8_t)side, nlv, lv };
+    return true;
+}
+
+void ray_if_recs_opaque(ray_graph_t* g, uint32_t from) {
+    for (uint32_t k = from; k < g->if_nrec; k++) g->if_recs[k].opaque = true;
+}
+
+void ray_if_recs_free(ray_graph_t* g) {
+    for (uint32_t k = 0; k < g->if_nrec; k++) {
+        if_rec_t* r = &g->if_recs[k];
+        for (uint32_t j = 0; j < r->nlv; j++) ray_release(r->lv[j].cond);
+        if (r->lv) ray_free_raw(r->lv);
+        ray_release(r->c);
+    }
+    if (g->if_recs) ray_free_raw(g->if_recs);
+    g->if_recs = NULL; g->if_nrec = 0; g->if_caprec = 0;
+}
+
+/* The rows of the value of `op`, made under the reach g->if_reach, made
+ * from the stand-in `r` (row i through the enclosing `if`s from the
+ * stand-in up to `op` that take row i): NULL for none, a BOOL atom for
+ * every row of a value of one, else a BOOL vector; *told false where
+ * that cannot be told (an op between them that is not row-wise,
+ * conditions of other lengths, a reach not open here). */
+static ray_t* if_rec_rows(ray_graph_t* g, const if_rec_t* r, ray_op_t* op, int8_t* seen,
+                          bool* told) {
+    *told = false;
+    if (r->opaque) return NULL;
+    uint32_t j = 0;
+    while (j < r->nlv && r->lv[j].id != g->if_reach) j++;
+    if (g->if_reach && j == r->nlv) return NULL;
+    int budget = 1 << 16;
+    memset(seen, 0, g->node_count);
+    if (if_path_rowwise(g, op, r->target, &budget, seen) != 1 || budget < 0) return NULL;
+    int64_t len = (!r->any && !ray_is_atom(r->c) && ray_len(r->c) > 1) ? ray_len(r->c) : -1;
+    for (uint32_t k = 0; k < j; k++) {
+        ray_t* q = r->lv[k].cond;
+        if (ray_is_atom(q) || ray_len(q) <= 1) continue;
+        if (len < 0) len = ray_len(q);
+        else if (ray_len(q) != len) return NULL;
+    }
+    int64_t n = len < 0 ? 1 : len;
+    ray_t* m = ray_vec_new(RAY_BOOL, n);
+    if (!m || RAY_IS_ERR(m)) return NULL;
+    m->len = n;
+    uint8_t* d = (uint8_t*)ray_data(m);
+    memset(d, 1, (size_t)n);
+    if (!r->any) (void)if_and_cond(d, n, r->c, r->s);
+    for (uint32_t k = 0; k < j; k++) (void)if_and_cond(d, n, r->lv[k].cond, r->lv[k].side);
+    *told = true;
+    if (!if_any_set(d, n)) { ray_release(m); return NULL; }
+    if (len < 0) { ray_release(m); return ray_bool(true); }
+    return m;
+}
+
+void ray_if_keep(ray_graph_t* g, ray_op_t* op, ray_t* v) {
+    /* the stand-ins added before the value began, marked in its count of
+     * consumers (exec_node), or none */
+    uint32_t u = g->memo_uses[op->id];
+    uint32_t from = (u & 0x80000000u) ? (u & 0x7fffffffu) : 0;
+    if (g->if_nrec == from) {   /* none since: kept as any other */
+        ray_retain(v);
+        g->memo_vals[op->id] = v;
+        return;
+    }
+    ray_t* hdr = NULL;
+    int8_t* seen = (int8_t*)scratch_calloc(&hdr, g->node_count ? g->node_count : 1);
+    if (!seen) return;   /* not kept: each consumer makes its own */
+    ray_t* mask = NULL;
+    const if_rec_t* first = NULL;
+    bool told = true;
+    for (uint32_t k = from; k < g->if_nrec && told; k++) {
+        ray_t* m = if_rec_rows(g, &g->if_recs[k], op, seen, &told);
+        if (!m) continue;
+        if (!first) first = &g->if_recs[k];
+        if (!mask) mask = m;
+        else if (ray_is_atom(mask)) ray_release(m);
+        else if (ray_is_atom(m)) { ray_release(mask); mask = m; }
+        else if (m->len != mask->len) { ray_release(m); told = false; }
+        else {
+            uint8_t* d = (uint8_t*)ray_data(mask);
+            const uint8_t* q = (const uint8_t*)ray_data(m);
+            for (int64_t i = 0; i < m->len; i++) d[i] |= q[i];
+            ray_release(m);
+        }
+    }
+    scratch_free(hdr);
+    /* a mask of the value's rows, or of every row */
+    if (told && mask && !ray_is_atom(mask) && (ray_is_atom(v) || ray_len(v) != mask->len)) told = false;
+    if (!told) { if (mask) ray_release(mask); return; }
+    if (!mask) {   /* no row of it made from one: kept as any other */
+        ray_retain(v);
+        g->memo_vals[op->id] = v;
+        return;
+    }
+    if (!g->if_taint) {
+        g->if_taint = (ray_if_taint_t*)scratch_calloc(&g->if_taint_hdr,
+                                                      (size_t)g->memo_n * sizeof(ray_if_taint_t));
+        if (!g->if_taint) { g->if_taint_hdr = NULL; ray_release(mask); return; }
+    }
+    ray_retain(v);
+    g->if_taint[op->id] = (ray_if_taint_t){ v, mask, first->t, first->out, first->side };
+}
+
+void ray_if_taint_free(ray_graph_t* g) {
+    for (uint32_t i = 0; i < g->memo_n; i++)
+        if (g->if_taint[i].val) {
+            ray_release(g->if_taint[i].val);
+            ray_release(g->if_taint[i].mask);
+        }
+    scratch_free(g->if_taint_hdr);
+    g->if_taint = NULL; g->if_taint_hdr = NULL;
+}
+
+ray_t* ray_if_taint_hit(ray_graph_t* g, ray_op_t* op) {
+    ray_if_taint_t tn = g->if_taint[op->id];
+    bool all = ray_is_atom(tn.mask);
+    int got = if_side_taken(g, op, tn.mask, all, 1);
+    if (got == IF_TAKEN) return if_cell_err(g, tn.t, tn.out, tn.side);
+    /* read by none of this consumer's rows: they are rows of the shared
+     * values being made from it */
+    if (got == IF_UNREACHED && !if_record(g, op, tn.mask, 1, all, tn.t, tn.out, tn.side))
+        return ray_error("oom", NULL);
+    ray_retain(tn.val);
+    return tn.val;
+}
+
+/* An arm planned as a cell of a LIST column (first, last, at, a helper
+ * over them, #2268): `v`, its value.  The fill reads the cell as the
+ * `if`'s type, which is right only for a cell it reads as it reads the
+ * cell written in place, as [5] (if_cell_reads): such a cell, and a null,
+ * is the fill's, taken or not.  Any other cell a row takes raises type,
+ * where the fill read its bytes.  A cell no row takes is not read: the
+ * fill gets zeros in its place, and where rows of this `if` take it but
+ * no row of the reach does, the stand-in is recorded for the shared
+ * values made from it (if_record, ray_if_keep).  A lag or lead of the column (#2251) gives the
+ * column's cells, not a cell, by its plan, whatever the length of a
+ * cell.  NULL to fill. */
+static __attribute__((noinline, cold))
+ray_t* if_cell_check(ray_graph_t* g, ray_op_t* op, ray_t* cond_v, int untaken,
+                     ray_op_t* then_op, ray_t** then_v, ray_op_t* else_op, ray_t** else_v) {
+    for (int side = 1; side >= 0; side--) {
+        ray_op_t* arm = side ? then_op : else_op;
+        ray_t** vp = side ? then_v : else_v;
+        ray_t* v = *vp;
+        if (!arm || arm->out_type != RAY_LIST || !v) continue;
+        if (if_branch_is_list_shift(g, arm)) continue;   /* the column's cells, #2251 */
+        /* a null, typed or not, alone or the one element of a vector, is
+         * the if's null (false, 0x00 in an if of a type with none), as the
+         * null written in place gives: the fill is given that null */
+        if (RAY_IS_NULL(v) || (ray_is_atom(v) ? RAY_ATOM_IS_NULL(v)
+                                              : v->type > 0 && v->len == 1 && ray_vec_is_null(v, 0))) {
+            ray_t* n = op->out_type == RAY_STR ? ray_str("", 0) : ray_typed_null((int8_t)-op->out_type);
+            if (!n || RAY_IS_ERR(n)) return n ? n : ray_error("oom", NULL);
+            if (!RAY_IS_NULL(v)) ray_release(v);
+            *vp = n;
+            continue;
+        }
+        int8_t t = ray_is_atom(v) ? (int8_t)-v->type : v->type;
+        if (if_cell_reads(t, op->out_type, ray_is_atom(v) || v->len == 1)) {
+            /* the one text of a vector in a SYM if: the fill reads a text
+             * atom, the symbol it spells */
+            if (op->out_type == RAY_SYM && t == RAY_STR && !ray_is_atom(v)) {
+                size_t sl = 0;
+                const char* sp = ray_str_vec_get(v, 0, &sl);
+                ray_t* a = ray_str(sp ? sp : "", sp ? sl : 0);
+                if (!a || RAY_IS_ERR(a)) return a ? a : ray_error("oom", NULL);
+                ray_release(v);
+                *vp = a;
+            }
+            continue;
+        }
+        int taken = (untaken && (side ? untaken != 2 : untaken != 1))
+                        ? IF_UNTAKEN : if_side_taken(g, op, cond_v, untaken != 0, side);
+        if (taken == IF_TAKEN) return if_cell_err(g, t, op->out_type, side);
+        /* no row takes it: the fill is given zeros of the if's type in its
+         * place (the empty symbol or text in a SYM or STR if), as many as
+         * the cell holds, and never reads the cell.  Not nulls: the rows
+         * the fill writes from it are rows an enclosing if drops, but a
+         * row-wise op between them marks its output as holding nulls from
+         * them, and a by: key with that mark orders its groups otherwise.
+         * The output's own null mark stays the cell's. */
+        ray_t* n = ray_null_fill(op->out_type, ray_is_atom(v) ? 1 : v->len, NULL);
+        if (!n || RAY_IS_ERR(n)) return n ? n : ray_error("oom", NULL);
+        memset(ray_data(n), 0, (size_t)n->len * ray_sym_elem_size(n->type, n->attrs));
+        if (if_val_has_null(v)) n->attrs |= RAY_ATTR_HAS_NULLS;
+        else n->attrs &= (uint8_t)~RAY_ATTR_HAS_NULLS;
+        ray_release(v);
+        *vp = n;
+        if (taken == IF_UNREACHED && !if_record(g, op, cond_v, side, untaken != 0, t, op->out_type, side))
+            return ray_error("oom", NULL);
+    }
+    return NULL;
+}
+
 static ray_t* exec_if_eager(ray_graph_t* g, ray_op_t* op, ray_t* cond_in) {
     /* cond = inputs[0], then = inputs[1], else_id stored in ext->third_in */
     ray_t* cond_v = cond_in ? cond_in : exec_node(g, op_child(g, op, 0));
@@ -1918,8 +2386,8 @@ static ray_t* exec_if_eager(ray_graph_t* g, ray_op_t* op, ray_t* cond_in) {
      * arm that is one value needs the other arm's length for the fill. */
     ray_op_t* then_op = op_child(g, op, 1);
     ray_op_t* else_op = op_node(g, else_id);
-    ray_t* then_v = untaken == 1 ? NULL : if_exec_arm(g, then_op, false, cond_v, 1);
-    ray_t* else_v = untaken == 2 ? NULL : if_exec_arm(g, else_op, false, cond_v, 0);
+    ray_t* then_v = untaken == 1 ? NULL : if_exec_arm(g, op, then_op, false, cond_v, 1);
+    ray_t* else_v = untaken == 2 ? NULL : if_exec_arm(g, op, else_op, false, cond_v, 0);
     bool refused = g->if_refused;
     bool un_raised = false;
     if (untaken) {
@@ -1934,7 +2402,7 @@ static ray_t* exec_if_eager(ray_graph_t* g, ray_op_t* op, ray_t* cond_in) {
             ray_release(cond_v);
             return tk;
         }
-        ray_t* un_v = if_exec_arm(g, untaken == 1 ? then_op : else_op, true, cond_v,
+        ray_t* un_v = if_exec_arm(g, op, untaken == 1 ? then_op : else_op, true, cond_v,
                                   untaken == 1 ? 1 : 0);
         if (untaken == 1) then_v = un_v; else else_v = un_v;
         un_raised = !un_v || RAY_IS_ERR(un_v);
@@ -1955,6 +2423,20 @@ static ray_t* exec_if_eager(ray_graph_t* g, ray_op_t* op, ray_t* cond_in) {
         !(untaken == 2 && if_untaken_err(g, &else_v, then_v, refused))) {
         ray_release(cond_v); ray_release(then_v);
         return else_v;
+    }
+    if (RAY_UNLIKELY(((then_op->out_type == RAY_LIST) | (else_op->out_type == RAY_LIST)) &&
+                     op->out_type != RAY_LIST)) {
+        /* copies: the arms' own values are not taken by address, which
+         * would keep them in memory on every path */
+        ray_t* tv = then_v;
+        ray_t* ev = else_v;
+        ray_t* d = if_cell_check(g, op, cond_v, untaken, then_op, &tv, else_op, &ev);
+        then_v = tv;
+        else_v = ev;
+        if (d) {
+            ray_release(cond_v); ray_release(then_v); ray_release(else_v);
+            return d;
+        }
     }
 
     /* The fills below read the condition as one BOOL byte per row.  A scalar

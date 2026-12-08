@@ -4353,6 +4353,7 @@ void ray_exec_memo_seed(ray_graph_t* g, const ray_exec_memo_save_t* outer, ray_o
 
 static void exec_memo_end(ray_graph_t* g) {
     if (!g || !g->memo_uses) return;
+    if (g->if_taint) ray_if_taint_free(g);
     for (uint32_t i = 0; i < g->memo_n; i++)
         if (g->memo_vals[i]) ray_release(g->memo_vals[i]);
     scratch_free(g->memo_hdr);
@@ -4368,8 +4369,11 @@ static void exec_memo_end(ray_graph_t* g) {
 void ray_exec_memo_push(ray_graph_t* g, ray_op_t* root, ray_exec_memo_save_t* save) {
     save->vals = g->memo_vals; save->uses = g->memo_uses; save->n = g->memo_n;
     save->hdr = g->memo_hdr; save->table = g->memo_table;
+    save->taint = g->if_taint; save->taint_hdr = g->if_taint_hdr; save->nrec = g->if_nrec;
     g->memo_vals = NULL; g->memo_uses = NULL; g->memo_n = 0; g->memo_hdr = NULL;
     g->memo_table = NULL;
+    g->if_taint = NULL; g->if_taint_hdr = NULL;
+    g->if_sub++;
     (void)exec_memo_begin(g, root);
 }
 
@@ -4377,6 +4381,12 @@ void ray_exec_memo_pop(ray_graph_t* g, const ray_exec_memo_save_t* save) {
     exec_memo_end(g);
     g->memo_vals = save->vals; g->memo_uses = save->uses; g->memo_n = save->n;
     g->memo_hdr = save->hdr; g->memo_table = save->table;
+    g->if_taint = save->taint; g->if_taint_hdr = save->taint_hdr;
+    /* a stand-in made over the sub-evaluation's rows: the rows of the
+     * shared values being made from it are not told */
+    if (RAY_UNLIKELY(g->if_nrec != save->nrec)) ray_if_recs_opaque(g, save->nrec);
+    /* none set aside under it: no value is made under a memo */
+    if (--g->if_sub == 0 && !g->memo_uses && g->if_nrec) ray_if_recs_free(g);
 }
 
 /* Row filters being executed on this thread, the outermost first. */
@@ -4398,6 +4408,15 @@ ray_t* exec_node(ray_graph_t* g, ray_op_t* op) {
         return v;
     }
     bool memo_shared = memo_on && g->memo_uses[op->id] > 1;
+    if (memo_shared && RAY_UNLIKELY(g->if_nrec != 0)) {
+        /* An `if` has had a stand-in (#2268): a value kept with rows made
+         * from one is checked against this consumer's reach; the
+         * stand-ins added from here on are in the value, their count so
+         * far kept, marked, in its count of consumers (read only as more
+         * than one from here). */
+        if (g->if_taint && g->if_taint[op->id].val) return ray_if_taint_hit(g, op);
+        g->memo_uses[op->id] = 0x80000000u | g->if_nrec;
+    }
 
     /* Per-op cancellation checkpoint. Long fused pipelines iterate
      * exec_node many times; this catches Ctrl-C between operators
@@ -4450,12 +4469,17 @@ ray_t* exec_node(ray_graph_t* g, ray_op_t* op) {
             _prof_result->type == RAY_TABLE ? ray_table_nrows(_prof_result) : 0);
 
     /* First consumer of a shared node: keep a ref for the others (a lazy
-     * value is not kept — materialising it is the consumer's business). */
+     * value is not kept — materialising it is the consumer's business).
+     * One made while an `if` had a stand-in is kept with the rows made
+     * from it, or not at all (ray_if_keep). */
     if (memo_shared && _prof_result && !RAY_IS_ERR(_prof_result) &&
         !ray_is_lazy(_prof_result) && g->memo_uses && g->table == g->memo_table &&
         !g->memo_vals[op->id]) {
-        ray_retain(_prof_result);
-        g->memo_vals[op->id] = _prof_result;
+        if (RAY_UNLIKELY(g->if_nrec != 0)) ray_if_keep(g, op, _prof_result);
+        else {
+            ray_retain(_prof_result);
+            g->memo_vals[op->id] = _prof_result;
+        }
     }
 
     if (profiling) {
@@ -8028,7 +8052,12 @@ static ray_t* ray_execute_inner(ray_graph_t* g, ray_op_t* root, bool reset_cance
          * execution of the same graph leaves the outer memo alone. */
         bool memo_armed = exec_memo_begin(g, root);
         ray_t* result = exec_node(g, root);
-        if (memo_armed) exec_memo_end(g);
+        if (memo_armed) {
+            exec_memo_end(g);
+            /* the stand-ins are read only while a value is made under a
+             * memo: the outermost has ended (#2268) */
+            if (RAY_UNLIKELY(g->if_nrec != 0) && g->if_sub == 0) ray_if_recs_free(g);
+        }
         if (g->selection && result && !RAY_IS_ERR(result)
             && result->type == RAY_TABLE) {
             /* Projection-aware compaction: a select publishes the columns
