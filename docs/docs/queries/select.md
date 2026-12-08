@@ -1350,6 +1350,25 @@ Group by multiple keys:
 ; GOOG Buy    125
 ```
 
+Under `by:`, an output whose groups each give an atom, all of one type,
+is a column of that type, decided from the values: `7`, `(+ 3 4)`, a name
+holding 7, `(h7)` with `h7` bound to `(fn [] 7)`, `(do (let y 7) y)` or
+`(first x)` are each an `I64` column, alone or beside any other output
+([#2163](https://github.com/RayforceDB/rayforce/issues/2163)). Over no
+group a computed output stays an empty LIST, as it is not evaluated to
+learn a type ([#2011](https://github.com/RayforceDB/rayforce/issues/2011)),
+and a literal is the empty column of its type. Groups whose atoms are
+numbers of several widths widen to one, as `1` and `1.5` give an `F64`
+column; atoms of unrelated types, a symbol and a string, stay a LIST, as
+does any output whose groups give vectors:
+
+```lisp
+(set t (table [k x] (list [1 1 2 2 2 3] [1 2 3 4 5 6])))
+(select {r: (+ 3 4) y: x from: t by: k})        ; r [7 7 7], an I64 column
+(select {r: (+ 3 4) from: (take t 0) by: k})    ; r is an empty LIST
+(select {r: (take x 1) from: t by: k})          ; r is a LIST of vectors
+```
+
 An output that projects a key column as itself (`sym: sym`) is the key
 column: it is not repeated after the keys, and the result is exactly the
 select without the projections, the same columns and the same rows in the
