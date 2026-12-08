@@ -29898,7 +29898,9 @@ static ray_t* hoist_spread(ray_t* v, hoist_ctx_t* c) {
 /* The columns of `c->tbl` the forms es[0..n) read, at the kept rows: a
  * table of them, owned, or the error. */
 static ray_t* hoist_rows_table(hoist_ctx_t* c, ray_t* const* es, int64_t n) {
-    ray_t* tbl = c->tbl;
+    /* the table with the hidden columns an outer do added, when there is
+     * one: the same rows, and a nested do's forms read those names (#2307) */
+    ray_t* tbl = c->cols && *c->cols ? *c->cols : c->tbl;
     int64_t refs[256];
     int nref = 0;
     bool all = false;
@@ -30323,7 +30325,9 @@ static ray_t* hoist_do_expr(ray_t* e, hoist_ctx_t* c, int depth) {
             rows = parted_flatten_expr_cols(e, c->tbl);
             if (!rows || RAY_IS_ERR(rows)) return rows ? rows : ray_error("oom", NULL);
         } else {
-            ray_retain(c->tbl); rows = c->tbl;
+            /* with the hidden columns an outer do added (#2307) */
+            rows = c->cols && *c->cols ? *c->cols : c->tbl;
+            ray_retain(rows);
         }
         int64_t nrows_seen = ray_table_nrows(rows);
         if (ray_env_push_query_scope() != RAY_OK) { ray_release(rows); return ray_error("oom", NULL); }

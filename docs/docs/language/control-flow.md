@@ -242,6 +242,13 @@ holds for a global bound to `if`, `try`, `fn`, `quote`, `and` or `or`
   The name is never read as a column, and a `let` of a name the query also has
   as a column or a global hides it in that `do`'s last form only: the other
   clauses still read the column or the global.
+- **A nested `do` reads the outer `do`'s names.** When the last form is,
+  or holds, another `do`, that `do`'s earlier forms run once over the
+  selected rows too, after the outer ones, and read the names the outer
+  `let`s bound, over in-memory tables as over partitioned ones:
+  `(do (let r (* v 2)) (do (let c (* r 3)) c))` is the direct call's
+  `(* v 6)`, with `where:` and `by:` too
+  ([#2307](https://github.com/RayforceDB/rayforce/issues/2307)).
 - **Under `by:`, a `do` holding a `let` of a group's value is each
   group's.** A `let` in an output's `do` whose expression reads the rows
   only inside an aggregate (`(sum v)`, `(hk (sum v))`), or reads such a
