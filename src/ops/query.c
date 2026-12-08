@@ -53619,6 +53619,78 @@ static ray_t* update_no_rows_row_err(ray_t* expr, ray_t* tbl, bool* probed) {
     return NULL;
 }
 
+/* Is `e` proven to give every row of `tbl` one atom?  A literal atom; a
+ * column of atoms, by its name, quoted or not, as a row reads it ('b over a
+ * column b is that column); a symbol; a name holding an atom, a parameter
+ * or a `let` before a column of the name; and a call of an atomic builtin,
+ * `not` or `nil?`, told by the function the head holds, over such values.
+ * Not `fill`: (fill i 1) reads i and is 1 for every row.
+ * *col: it reads a column.  Any other value, a list, a vector, or a call
+ * that may give one, (list i), (> i V) with V a vector, is not (#2164). */
+static bool update_row_atom(ray_t* e, ray_t* tbl, bool* col, int depth) {
+    if (!e || RAY_IS_ERR(e) || depth > 32) return false;
+    if (e->type == -RAY_SYM) {
+        bool quoted = (e->attrs & ATTR_QUOTED) != 0, local = ray_env_has_lexical_local(e->i64);
+        if (!local && ray_table_slot(tbl, e->i64)) {
+            int8_t t = tbl_col_base_type(tbl, e->i64);
+            if (t < RAY_BOOL || t > RAY_TIMESPAN) return false;   /* a cell of a list is any value */
+            *col = true;
+            return true;
+        }
+        if (quoted) return !local;
+        ray_t* v = ray_env_get(e->i64);
+        return v && !RAY_IS_ERR(v) && v->type < 0;
+    }
+    if (e->type < 0) return true;
+    if (rw_call_kind(e, tbl) != RW_CALL_BUILTIN) return false;
+    ray_t** es = (ray_t**)ray_data(e);   /* not-a-table */
+    ray_t* fn = ray_env_get_head(es[0]->i64);
+    const void* f = fn ? (const void*)(uintptr_t)fn->i64 : NULL;
+    if (!fn || (!(fn->attrs & RAY_FN_ATOMIC) && f != (const void*)ray_not_fn && f != (const void*)ray_nil_fn) ||
+        f == (const void*)ray_fill_fn || e->len != (fn->type == RAY_UNARY ? 2 : 3)) return false;
+    for (int64_t i = 1; i < e->len; i++)
+        if (!update_row_atom(es[i], tbl, col, depth + 1)) return false;
+    return true;
+}
+/* `(if c1 a1 ... cn an)`, no fallback, its head the `if` special form by
+ * the value it holds, as rw_if_kind judges it, and every condition proven
+ * to read a column and give each row one atom: the row's values choose
+ * which arm it takes, or none.  A condition of one value for every row is
+ * not: the last one of (if c a true b) is a fallback in all but form, so
+ * no row stores the 0.  Nor is a boolean vector, which every row refuses,
+ * or a list, which every row takes. */
+static bool update_if_no_fallback(ray_t* e, ray_t* tbl) {
+    if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len < 3 || !(e->len & 1)) return false;
+    ray_t** es = (ray_t**)ray_data(e);   /* not-a-table */
+    ray_t* h = es[0];
+    if (!h || h->type != -RAY_SYM || (h->attrs & ATTR_QUOTED) || !rw_head_is(h, "if", 2) ||
+        query_head_col_hides(tbl, h->i64) || ray_env_has_lexical_local(h->i64)) return false;
+    ray_t* fn = ray_env_get_head(h->i64);
+    if (!fn || fn->type != RAY_VARY || !(fn->attrs & RAY_FN_SPECIAL_FORM) ||
+        !ray_is_cond_fn((const void*)(uintptr_t)fn->i64)) return false;
+    for (int64_t i = 1; i < e->len; i += 2) {
+        bool col = false;
+        if (!update_row_atom(es[i], tbl, &col, 0) || !col) return false;
+    }
+    return true;
+}
+/* The type of the atom the arm `arm` of an `if` over `tbl` gives each row,
+ * 0 when it is not proven to give one (update_row_atom): a column's, an
+ * atom's own, and for a call the type the planner compiles it to. */
+static int8_t update_no_fallback_arm_type(ray_t* arm, ray_t* tbl) {
+    bool col = false;
+    if (!update_row_atom(arm, tbl, &col, 0)) return 0;
+    if (arm->type == RAY_LIST) {
+        int8_t t = select_proj_type(arm, tbl);
+        return t > 0 ? t : 0;
+    }
+    if (arm->type != -RAY_SYM) return (int8_t)-arm->type;
+    if (col) return tbl_col_base_type(tbl, arm->i64);
+    if (arm->attrs & ATTR_QUOTED) return RAY_SYM;
+    ray_t* v = ray_env_get(arm->i64);
+    return v ? (int8_t)-v->type : 0;
+}
+
 /* Over no rows, a value that is the empty list `v` (owned) written to an
  * existing typed column (type ct) answers as the same update over rows
  * (#2141):
@@ -53633,27 +53705,50 @@ static ray_t* update_no_rows_row_err(ray_t* expr, ray_t* tbl, bool* probed) {
  *   raises the column's; a null arm is of its own type, as the row taking
  *   it stores it.  An arm that reads a column has a type only a row tells,
  *   so it is not checked; a condition whose error needs a row raises nothing (#2164).
+ * - an `if` without a fallback, `(if c a)` or a chain ending in an arm,
+ *   gives no row's value either.  When each of its conditions is proven
+ *   to read a column and give each row one atom (update_if_no_fallback), the
+ *   rows' values choose which arm a row stores, or the I64 0 of a row that
+ *   takes none, so (if (> i 99) 'a) over rows of an I64 column answers and
+ *   only a row taking the arm raises: the column keeps its type and holds
+ *   no row, after the rows' error from the first condition, when it takes the
+ *   0 or an arm proven to be an atom (#2164).
  * NULL for any other value, and for an `if` with an arm the planner cannot
- * type or without a fallback (whose fallback it does not type): those keep
- * update_conform's error. */
+ * type, or whose first condition is not run: those keep update_conform's
+ * error. */
 __attribute__((noinline, cold))
 static ray_t* update_no_rows_if(ray_t* expr, ray_t* tbl, ray_t* v, int8_t ct) {
     if (!v || v->type != RAY_LIST || v->len != 0 || ct <= 0 || ct == RAY_LIST ||
         !expr || !tbl || tbl->type != RAY_TABLE)
         return NULL;
-    if (!rw_if_chain_kind(expr, tbl)) {
+    bool nofb = update_if_no_fallback(expr, tbl);
+    if (!rw_if_chain_kind(expr, tbl) && !nofb) {
         if (!expr_reads_no_column(expr, tbl)) return NULL;
         ray_release(v);
         return ray_error("length", "update: an empty list has no value for the rows of a %s column",
                          ray_type_name(ct));
     }
-    if (expr->len & 1) return NULL;   /* no fallback */
+    if (!nofb && (expr->len & 1)) return NULL;
     /* the rows' own error first, as each row raises it before its value
      * is stored: a condition's type error, an unbound name */
     bool probed;
     ray_t* rerr = update_no_rows_row_err(expr, tbl, &probed);
     if (rerr) { ray_release(v); return rerr; }
     if (!probed) return NULL;   /* a condition not run keeps the error */
+    if (nofb) {
+        /* A row that takes no arm stores the `if`'s I64 0.  The column is
+         * empty when it takes that 0 or an arm proven to be an atom;
+         * otherwise update_conform's error stands. */
+        bool takes = update_widens(ct, RAY_I64);
+        for (int64_t i = 2; i < expr->len && !takes; i += 2) {
+            int8_t t = update_no_fallback_arm_type(((ray_t**)ray_data(expr))[i], tbl);
+            takes = t && update_widens(ct, t);
+        }
+        if (!takes) return NULL;
+        ray_release(v);
+        ray_t* w = ray_vec_new(ct, 0);
+        return w ? w : ray_error("oom", NULL);
+    }
     ray_t** es = (ray_t**)ray_data(expr);
     bool row_arm = false;
     for (int64_t i = 2; i < expr->len; i++) {
