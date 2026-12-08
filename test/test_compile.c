@@ -1203,7 +1203,8 @@ static test_result_t test_compile_depth_guard_small_stack(void) {
  * 29a. a query's expression nested past what the stack holds raises limit:
  *     on a 1 MB thread each query answers up to some level and raises limit
  *     from the next one on, never another answer, and the main thread
- *     answers past that level.
+ *     answers past that level.  In a build with large frames the parser
+ *     refuses the deepest texts first, with its own error.
  * ════════════════════════════════════════════════════════════════════ */
 typedef struct { const char* head; const char* wrap; const char* tail; int64_t want[3]; } plan_depth_q_t;
 static const plan_depth_q_t plan_depth_qs[] = {
@@ -1225,7 +1226,7 @@ static const plan_depth_q_t plan_depth_ws[] = {
 };
 static const plan_depth_q_t plan_depth_look = { "(at (if (== (count (key pdW)) 1) pdW (table [z] (list [1]))) '", "", ")", { 1, 2, 3 } };
 enum { PLAN_DEPTH_W = sizeof plan_depth_ws / sizeof *plan_depth_ws };
-/* 1 the answer, 0 limit, -1 anything else */
+/* 1 the answer, 0 limit, 2 the parser's refusal of the text, -1 anything else */
 static int plan_depth_run(const plan_depth_q_t* q, int levels) {
     size_t cap = strlen(q->head) + strlen(q->tail) + (size_t)levels * (strlen(q->wrap) + 1) + 8;
     char* text = malloc(cap);
@@ -1243,6 +1244,7 @@ static int plan_depth_run(const plan_depth_q_t* q, int levels) {
     int got = -1;
     if (r && RAY_IS_ERR(r)) {
         if (strcmp(ray_err_code(r), "limit") == 0) got = 0;
+        else if (strcmp(ray_err_code(r), "parse") == 0) got = 2;
         ray_error_free(r);
         ray_clear_error_trace();
     } else if (r) {
@@ -1260,15 +1262,17 @@ static void* plan_depth_worker(void* out) {
     __VM = vm;
     for (int k = 0; k < PLAN_DEPTH_N; k++) {
         const plan_depth_q_t* q = &plan_depth_qs[k];
-        int lo = 8, hi = 1000;
+        int lo = 8, hi = 1000, top;
+        while (hi > 2 * lo && plan_depth_run(q, hi) == 2) hi = hi * 3 / 4;   /* a level the parser takes */
+        top = hi;
         bool ok = plan_depth_run(q, lo) == 1 && plan_depth_run(q, hi) == 0;
         while (ok && hi - lo > 1) {
             int mid = (lo + hi) / 2, got = plan_depth_run(q, mid);
             if (got == 1) lo = mid; else if (got == 0) hi = mid; else ok = false;
         }
         /* one level under the bound, at it and past it */
-        for (int d = -4; ok && d <= 8; d++) ok = plan_depth_run(q, hi + d) == (d < 0);
-        for (int d = hi + 40; ok && d < 1000; d += 120) ok = plan_depth_run(q, d) == 0;
+        for (int d = -4; ok && d <= 8 && hi + d <= top; d++) ok = plan_depth_run(q, hi + d) == (d < 0);
+        for (int d = hi + 40; ok && d < top; d += 120) ok = plan_depth_run(q, d) == 0;
         bound[k] = ok ? hi : -1;
     }
     /* a named table is written by the query that answers, not by one that
@@ -1277,7 +1281,9 @@ static void* plan_depth_worker(void* out) {
     for (int k = 0; k < PLAN_DEPTH_W; k++) {
         ray_t* s = ray_eval_str("(set pdW (table [n] (list [1 2 3])))");
         if (s && !RAY_IS_ERR(s)) ray_release(s);
-        if (plan_depth_run(&plan_depth_ws[k], 900) != 0) bound[PLAN_DEPTH_N] = -2 - k;
+        int d = 900, got;
+        while ((got = plan_depth_run(&plan_depth_ws[k], d)) == 2 && d > 16) d = d * 3 / 4;
+        if (got != 0) bound[PLAN_DEPTH_N] = -2 - k;
         if (plan_depth_run(&plan_depth_look, 0) != 1) bound[PLAN_DEPTH_N] = -12 - k;
     }
     if (vm->raise_val) ray_release(vm->raise_val);

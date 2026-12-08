@@ -1302,11 +1302,12 @@ static char* stack_nest(const char* pre, const char* open, int n, const char* le
     char* s = malloc(cap);
     if (!s) return NULL;
     char* w = s;
-    w += sprintf(w, "%s", pre);
-    for (int i = 0; i < n; i++) w += sprintf(w, "%s", open);
-    w += sprintf(w, "%s", leaf);
-    for (int i = 0; i < n; i++) w += sprintf(w, "%s", close);
-    sprintf(w, "%s", post);
+    const char* end = s + cap;
+    w += snprintf(w, (size_t)(end - w), "%s", pre);
+    for (int i = 0; i < n; i++) w += snprintf(w, (size_t)(end - w), "%s", open);
+    w += snprintf(w, (size_t)(end - w), "%s", leaf);
+    for (int i = 0; i < n; i++) w += snprintf(w, (size_t)(end - w), "%s", close);
+    snprintf(w, (size_t)(end - w), "%s", post);
     return s;
 }
 typedef struct { stack_case_t* cases; int n; int bad; char why[256]; } stack_run_t;
