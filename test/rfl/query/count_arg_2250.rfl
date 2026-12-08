@@ -68,9 +68,19 @@
 (set A (fn [f] (f 0) (at (.mem.ts (f 0)) 'allocated-bytes)))
 (< (max (list (A (fn [x] (select {r: (count (xbar v 5)) from: big by: g}))) (A (fn [x] (select {r: (count (xbar p 60)) from: big by: g}))) (A (fn [x] (select {r: (count (% v 7)) from: big by: g}))) (A (fn [x] (select {r: (count (div v w)) from: big by: g}))) (A (fn [x] (select {r: (count (pow f 2)) from: big by: g}))) (A (fn [x] (select {r: (count (round f)) from: big by: g}))) (A (fn [x] (select {r: (count (sin v)) from: big by: g}))) (A (fn [x] (select {r: (count (as 'F64 v)) from: big by: g}))))) 300000) -- true
 (< (max (list (A (fn [x] (select {r: (count (== s 'a)) from: big by: g}))) (A (fn [x] (select {r: (count (== q "a")) from: big by: g}))) (A (fn [x] (select {r: (count (in q ["a" "b"])) from: big by: g}))) (A (fn [x] (select {r: (count (like q "a*")) from: big by: g}))) (A (fn [x] (select {r: (count (if b v 0)) from: big by: g}))))) 300000) -- true
-(< (max (list (A (fn [x] (select {r: (count (replace q "a" "b")) from: big by: g}))) (A (fn [x] (select {r: (count (concat q "x" q)) from: big by: g}))) (A (fn [x] (select {r: (count (sums v)) from: big by: g}))) (A (fn [x] (select {r: (count (msum 3 v)) from: big by: g}))))) 300000) -- true
+(< (max (list (A (fn [x] (select {r: (count (replace q "a" "b")) from: big by: g}))) (A (fn [x] (select {r: (count (concat q "x" q)) from: big by: g}))) (A (fn [x] (select {r: (count (sums v)) from: big by: g}))) (A (fn [x] (select {r: (count (msum 3 v)) from: big by: g}))) (A (fn [x] (select {r: (count (mcount 3 v)) from: big by: g}))))) 300000) -- true
 ;; one that may meet a zero is evaluated
 (> (A (fn [x] (select {r: (count (xbar v w)) from: big by: g}))) 700000) -- true
+;; beside another aggregate of the same argument it is evaluated for that one
+;; only, and its error is still the query's
+(set one (A (fn [x] (select {a: (sum (xbar v w)) from: big by: g}))))
+(< (A (fn [x] (select {a: (sum (xbar v w)) r: (count (xbar v w)) from: big by: g}))) (+ one 100000)) -- true
+(< (A (fn [x] (select {a: (count (xbar v w)) r: (count (xbar v w)) from: big by: g}))) (+ one 100000)) -- true
+(> (A (fn [x] (select {a: (sum (xbar v w)) r: (count (xbar f w)) from: big by: g}))) (+ one 700000)) -- true
+(at (select {a: (sum (xbar v w)) r: (count (xbar v w)) from: t by: g where: (> w 0)}) 'r) -- [2 2]
+(select {a: (sum (xbar v w)) r: (count (xbar v w)) from: t by: g}) !- domain
+(select {r: (count (xbar v w)) a: (count (xbar v w)) from: t by: g}) !- domain
+(select {a: (sum (xbar v v)) r: (count (xbar v w)) from: t by: g}) !- domain
 ;; the types decide: the same forms over other operands raise
 (select {r: (count (% s 7)) from: t by: g}) !- type
 (select {r: (count (pow s 2)) from: t by: g}) !- type
@@ -79,6 +89,7 @@
 (select {r: (count (like v "a*")) from: t by: g}) !- type
 (select {r: (count (+ d d)) from: tt by: g}) !- type
 (select {r: (count (msum 0 v)) from: t by: g}) !- range
+(select {r: (count (mcount 0 v)) from: t by: g}) !- range
 ;; a name that is no column: (and 0 zz) is false without it, as the direct call
 (select {r: (count (and v zz)) from: t by: g}) !- schema
 (count (and 0 zz)) -- 1
