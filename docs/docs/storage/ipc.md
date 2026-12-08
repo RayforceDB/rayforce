@@ -261,7 +261,7 @@ A subscriber receives each publication as an asynchronous call of a function it 
 ;; each later .mc.pub on the publisher now calls upd here
 ```
 
-A publication is serialized once for each distinct compression policy among the subscribers, not once per subscriber. Each connection queues what its socket cannot take immediately, bounded by [`.ipc.txlimit`](#ipctxlimit): a subscriber whose backlog would exceed the limit is removed from the topic and its connection is closed, so a lagging consumer finds out instead of silently missing updates. `.mc.stats` reports:
+A publication is serialized once for each distinct compression policy among the subscribers, not once per subscriber. Each connection queues what its socket cannot take immediately, bounded by [`.ipc.txlimit`](#ipctxlimit): a subscriber whose backlog would exceed the limit is removed from the topic and its connection is closed, so a lagging consumer finds out instead of silently missing updates. A subscriber that has closed its side is removed too; messages it sent before that and the server has not read yet still run, then its connection ends. `.mc.stats` reports:
 
 | Key | Meaning |
 |---|---|

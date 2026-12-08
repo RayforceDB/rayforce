@@ -755,8 +755,9 @@ static test_result_t failed_send_on(uint16_t port) {
     ray_selector_t* sel = ray_poll_get((ray_poll_t*)ray_runtime_get_poll(), h1);
     TEST_ASSERT_NOT_NULL(sel);
     TEST_ASSERT_EQ_I(setsockopt((int)sel->fd, SOL_SOCKET, SO_LINGER, &reset, sizeof reset), 0);
-    snprintf(src, sizeof src, "(do (.ipc.send (.ipc.handle) \"(do (.ipc.close %lld) 1)\") (.mc.pub \"target\" 7))", (long long)h1);
+    snprintf(src, sizeof src, "(do (.ipc.send (.ipc.handle) \"(do (.ipc.close %lld) 1)\") (set _pub (.mc.pub \"target\" 7)) (set _at _in) _pub)", (long long)h1);
     TEST_ASSERT_EQ_I(send_i64(h2, src), 1);
+    TEST_ASSERT_EQ_I(send_i64(h2, "_at"), 1);   /* nothing unread: closed before .mc.pub is back */
     TEST_ASSERT_EQ_I(send_i64(h2, "_in"), 1);
     TEST_ASSERT_EQ_I(pump_until("_n", 1), 1);
     TEST_ASSERT_EQ_I(eval_i64("_sum"), 7);
@@ -772,8 +773,35 @@ static test_result_t failed_send_on(uint16_t port) {
     ray_ipc_close(h2);
     PASS();
 }
+/* A subscriber writes a message and closes, and the server publishes to it
+ * before it has read that: it runs, then the connection ends.  (One message:
+ * of several, its system may still hold some back, and drops them.) */
+static test_result_t drop_unread_on(uint16_t port) {
+    ray_ipc_xport_policy_set(RAY_IPC_XPORT_TCP);
+    for (int post = 0; post < 2; post++) {   /* a post finds it gone first */
+        int64_t hc = connect_retry(port), a = connect_retry(port);
+        TEST_ASSERT_TRUE(hc >= 0 && a >= 0);
+        TEST_ASSERT_EQ_I(send_i64(a, "(do (set A (.ipc.handle)) (.mc.sub \"t\" null))"), 1);
+        char src[400];
+        snprintf(src, sizeof src, "(do (set LEAVE (fn [x] (.ipc.post %lld \"(set Q (+ Q 1))\") (.ipc.close %lld) 1)) 1)",
+                 (long long)a, (long long)a);
+        TEST_ASSERT_EQ_I(eval_i64(src), 1);
+        snprintf(src, sizeof src, "(do (set Q 0) (set C -1) (set D (at (.mc.stats) 'dropped)) (set .ipc.on.close (fn [h] (set C Q)))"
+                 " (.ipc.send (.ipc.handle) \"(LEAVE 0)\")%s"
+                 " (map (fn [i] (.mc.pub \"t\" i) (.time.sleep 1)) (til 50)) (- (at (.mc.stats) 'dropped) D))",
+                 post ? " (map (fn [i] (try (.ipc.post A \"0\") (fn [e] 0)) (.time.sleep 1)) (til 50))" : "");
+        TEST_ASSERT_EQ_I(send_i64(hc, src), 1);
+        TEST_ASSERT_EQ_I(send_until(hc, "C", 0), 1);
+        TEST_ASSERT_EQ_I(send_i64(hc, "(count (.ipc.handles))"), 1);
+        TEST_ASSERT_EQ_I(send_i64(hc, "(do (set .ipc.on.close (fn [h] 0)) 1)"), 1);
+        ray_ipc_close(hc);
+    }
+    PASS();
+}
+static test_result_t test_mcast_drop_unread(void) { return with_server("/tmp/mcast_drop_unread", drop_unread_on); }
 static test_result_t test_mcast_failed_send_defers_close(void) { return with_server("/tmp/mcast_failed_send", failed_send_on); }
 #else
+static test_result_t test_mcast_drop_unread(void)              { SKIP("test/serve.sh needs a POSIX shell"); }
 static test_result_t test_mcast_failed_send_defers_close(void) { SKIP("test/serve.sh needs a POSIX shell"); }
 #endif
 
@@ -904,6 +932,7 @@ const test_entry_t mcast_entries[] = {
     { "mcast/sub_requires_ipc_context",   test_mcast_requires_ipc_context_for_sub, mcast_setup, mcast_teardown },
     { "mcast/large_payload_queues",       test_mcast_large_payload_queues_until_writable, mcast_setup, mcast_teardown },
     { "mcast/sync_reply_after_queued",    test_mcast_sync_reply_after_queued_frame, mcast_setup, mcast_teardown },
+    { "mcast/drop_unread",               test_mcast_drop_unread,                mcast_setup, mcast_teardown },
     { "mcast/failed_send_defers_close",   test_mcast_failed_send_defers_close,   mcast_setup, mcast_teardown },
     { "mcast/shared_frame_across_subs",   test_mcast_shared_frame_across_subscribers, mcast_setup, mcast_teardown },
     { "mcast/txlimit_overflow_disconnects", test_mcast_txlimit_overflow_disconnects, mcast_setup, mcast_teardown },

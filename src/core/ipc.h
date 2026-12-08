@@ -274,7 +274,8 @@ void      ray_ipc_close(int64_t handle);
 uint64_t  ray_ipc_handle_serial(int64_t handle);
 void      ray_ipc_close_serial(int64_t handle, uint64_t serial);
 /* The same for a peer that does not keep up: a post in the close hook does
- * not wait for it. */
+ * not wait for it.  One that has gone with messages unread is left to the
+ * poll loop, which runs them and then ends the connection. */
 void      ray_ipc_drop(int64_t handle, uint64_t serial);
 ray_t*    ray_ipc_send(int64_t handle, ray_t* msg);
 /* Sends the cancel a client sends on Ctrl-C for the sync request
